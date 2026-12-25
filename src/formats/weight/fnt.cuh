@@ -7,11 +7,19 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <cstddef>
+#include <cstdint>
+
 namespace tqllm_cuda {
 struct Trellis {
     int kb = 4;
     int group = 640;
     bool mix = false;
+    // Expert slots that carry their own rate (fnt_slots.hpp): kb 0, group 512; w / wb are the banks (no scale pointers),
+    // `stride` the bytes per slot and at / at_b the slots' byte offsets on the device (null: slot * stride).
+    size_t stride = 0;
+    const uint64_t * at = nullptr, * at_b = nullptr;
+    bool slots() const { return kb == 0; }
 };
 // stacked experts [experts * rows][cols], ids [n * topk] (null: expert 0), y [n * topk][rows]
 void fnt_expert_matvec(Trellis, const void * w, const __half * sc, const __half * x, __nv_bfloat16 * y, int rows, int cols,

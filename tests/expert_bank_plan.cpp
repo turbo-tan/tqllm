@@ -375,6 +375,17 @@ int main() {
            "the only bank is built all the same");
         ok(!bank_makes_room(80 * MB, 78 * MB, 0, true), "no keep: only a failed allocation drops a bank");
     }
+    {   // slots=auto over what the banks cost: slots of their own size, and the full bank that costs less than one slot fewer
+        const uint32_t w = 4 * uint32_t(MB), h = 2 * uint32_t(MB);
+        const auto own = std::make_shared<const tqllm::SizedSlots>(std::vector<tqllm::SizedSlots::Size>{{w, w, w}, {w, w, w}, {h, h, h}, {h, h, h}}, 2);
+        const std::vector<tqllm::LayerBankBytes> two(2, {12 * MB, own});
+        ok(tqllm::auto_expert_slots(72 * MB, 0, two, 4) == 4, "slots=auto: the full bank costs what its experts cost (36 MB a layer)");
+        ok(tqllm::auto_expert_slots(60 * MB, 0, two, 4) == 3, "slots=auto: two widest slots and a narrow one (30 MB a layer)");
+        ok(tqllm::auto_expert_slots(59 * MB, 0, two, 4) == 2, "slots=auto: one byte class short");
+        const std::vector<tqllm::LayerBankBytes> flat(3, {5 * MB, nullptr});
+        for (size_t fr : {0, 14, 15, 44, 45, 61, 4000})
+            ok(tqllm::auto_expert_slots(fr * MB, 1 * MB, flat, 16) == tqllm::auto_expert_slots(fr * MB, 1 * MB, 15 * MB, 16), "uniform banks: the same count as by slot bytes");
+    }
     std::printf(fails ? "EXPERT_BANK_PLAN FAIL\n" : "EXPERT_BANK_PLAN PASS\n");
     return fails ? 1 : 0;
 }

@@ -305,7 +305,7 @@ void tqt_launch(const uint8_t * w, const __half * sc, const __half * xh, OUT * y
         } else {
             const dim3 grid(unsigned((rows + 3) / 4), unsigned((nc + 7) / 8), 1u);
             volta_trellis::ex_simt_mv_k<fntk::Tqt3Code, 0, OUT, false, true, false, false><<<grid, 128, 0, s>>>(
-                reinterpret_cast<const uint32_t *>(w), sc, nullptr, nullptr, xh, y, nullptr,
+                {reinterpret_cast<const uint32_t *>(w), sc}, {nullptr, nullptr}, xh, y, nullptr,
                 rows, k, ldy, 1, nullptr, nc, 1, 1, nullptr, 0);
         }
         return;
@@ -549,7 +549,7 @@ void tqt3_gemm_h(const uint8_t * w, const __half * sc, const __half * xh, __nv_b
     if (!tqllm::has_mma_m16n8()) {
         const dim3 grid(unsigned((rows + 3) / 4), unsigned((n + 7) / 8), 1u);
         volta_trellis::ex_simt_mv_k<fntk::Tqt3Code, 0, __nv_bfloat16, false, true, false, false><<<grid, 128, 0, s>>>(
-            reinterpret_cast<const uint32_t *>(w), sc, nullptr, nullptr, xh, y, nullptr,
+            {reinterpret_cast<const uint32_t *>(w), sc}, {nullptr, nullptr}, xh, y, nullptr,
             rows, k, ldy ? ldy : rows, 1, nullptr, n, 1, 1, nullptr, 0);
         return;
     }

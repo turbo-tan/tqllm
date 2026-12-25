@@ -1,5 +1,6 @@
 #pragma once
 // Shared trellis device primitives for FNT (640 / 512 / kX) and TQT experts (fnt_kernels.cuh, volta_trellis.cuh).
+#include "fnt_slots.hpp"
 #include "common.cuh"
 #include "tqt_decode.cuh"
 
@@ -31,6 +32,8 @@ __device__ __forceinline__ uint32_t code16(uint32_t w) {  // FNT c2 on the low 1
 // KB stream bits per pair, NB blocks per scale group, WIN window bits (16: FNT, 18: TQT)
 template <int KB_, int NB_, int WIN> struct Code {
     static constexpr int KB = KB_, NB = NB_, G = NB_ * 128;
+    static constexpr bool kAnyRate = false;
+    static_assert(KB >= 2 && KB <= 8, "trellis rate");
     static_assert(WIN == 16 || WIN == 18, "trellis window");
     static __device__ __forceinline__ uint32_t dec(uint32_t v) {
         if constexpr (WIN == 18) return tqllm_cuda::tqtk::pair_win(v);
@@ -39,6 +42,9 @@ template <int KB_, int NB_, int WIN> struct Code {
 };
 template <int KB> using FntCode = Code<KB, 5, 16>;
 template <int KB> using Fnt512Code = Code<KB, 4, 16>;
+// FNT over 512-weight groups at the rate each expert's slot names (fnt_slots.hpp): decoded by Fnt512Code<k> of that slot.
+// The group is common to every k; KB only sets the launch bound (an odd rate's).
+struct FntAnyRate : Fnt512Code<7> { static constexpr bool kAnyRate = true; };
 using TqtCode  = Code<8, 1, 18>;
 using Tqt3Code = Code<6, 1, 18>;
 using Tqt2Code = Code<4, 1, 16>;
@@ -145,12 +151,17 @@ template <class T> __device__ __forceinline__ T out_cast(float v) {
     else return __float2bfloat16_rn(v);
 }
 
+// Word j < 2 * NW (NW 4: any j) of a circular block of NW words. No division: for the small range ptxas 12.9 (sm_86) gives
+// 5 / 6 = 1 and with it word -1 (test fnt_format).
+template <int NW> __device__ __forceinline__ int wrap_word(int j) {
+    return NW == 4 ? j & 3 : j >= NW ? j - NW : j;
+}
 template <int KB> __device__ __forceinline__ void seg_words(const uint32_t * __restrict__ blk, int t, uint32_t (&E)[5]) {
     constexpr int NW = 2 * KB;
     const int bw = (t * KB) >> 1;
     uint32_t r[6];
 #pragma unroll
-    for (int i = 0; i < 6; ++i) { int j = bw + i; j -= j >= NW ? NW : 0; r[i] = __ldg(blk + j); }
+    for (int i = 0; i < 6; ++i) r[i] = __ldg(blk + wrap_word<NW>(bw + i));
     if ((t * KB) & 1) {
 #pragma unroll
         for (int i = 0; i < 5; ++i) E[i] = __funnelshift_r(r[i], r[i + 1], 16);
@@ -163,6 +174,49 @@ template <int KB> __device__ __forceinline__ void seg_words(const uint32_t * __r
 template <class C> __device__ __forceinline__ uint32_t seg_pair(const uint32_t (&E)[5], int j) {
     const int o = j * C::KB;
     return C::dec(__funnelshift_r(E[o >> 5], E[(o >> 5) + 1], o & 31));
+}
+
+// Where a launch finds the experts' streams and scales: one stack of every expert at the code's rate, or slots that name
+// their rate (FntAnyRate).
+struct StackBank { const uint32_t * w; const __half * sc; };
+struct SlotBank {
+    const char * base; size_t stride; const uint64_t * at;
+    __device__ __forceinline__ const tqllm::FntSlot * slot(int e) const {
+        return reinterpret_cast<const tqllm::FntSlot *>(base + (at ? size_t(at[e]) : size_t(e) * stride));
+    }
+};
+template <class C> using BankOf = std::conditional_t<C::kAnyRate, SlotBank, StackBank>;
+// f(code) with the code of a slot's rate k; false: no such rate
+template <class F> __device__ __forceinline__ bool with_rate(uint32_t k, F && f) {
+    switch (k) {
+        case 2: f(Fnt512Code<2>{}); return true;
+        case 3: f(Fnt512Code<3>{}); return true;
+        case 4: f(Fnt512Code<4>{}); return true;
+        case 5: f(Fnt512Code<5>{}); return true;
+        case 6: f(Fnt512Code<6>{}); return true;
+        case 7: f(Fnt512Code<7>{}); return true;
+        case 8: f(Fnt512Code<8>{}); return true;
+        default: return false;
+    }
+}
+template <class C> __device__ __forceinline__ StackBank slot_planes(const tqllm::FntSlot * s, int rows, int cols) {
+    const uint32_t * w = reinterpret_cast<const uint32_t *>(s + 1);
+    return {w, reinterpret_cast<const __half *>(w + size_t(rows) * size_t(cols / 128) * 2 * C::KB)};
+}
+// f(code, a, b, erow0) for expert e of a bank (and of its pair): the streams of e's code and e's first row in them;
+// false: a slot without a valid rate, or a pair of different rates
+template <class C, bool PAIR, class F>
+__device__ __forceinline__ bool with_experts(const BankOf<C> & a, const BankOf<C> & b, int e, int rows, int cols, F && f) {
+    if constexpr (C::kAnyRate) {
+        const tqllm::FntSlot * sa = a.slot(e), * sb = PAIR ? b.slot(e) : sa;
+        return sa->k == sb->k && with_rate(sa->k, [&](auto code) {
+            using K = decltype(code);
+            f(code, slot_planes<K>(sa, rows, cols), slot_planes<K>(sb, rows, cols), int64_t(0));
+        });
+    } else {
+        f(C{}, a, b, int64_t(e) * rows);
+        return true;
+    }
 }
 
 }  // namespace tqllm_cuda::fntk

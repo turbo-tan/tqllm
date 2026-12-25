@@ -339,6 +339,46 @@ int main() {
         const auto c_lo = prefill_choice(q4, tune_49k, 49500, r_lo.room, mtp_b, 0, 32768, 2048);
         expect(c_hi.chunk == c_lo.chunk && c_hi.block == c_lo.block,
                "--exact on: 49.5K prompt chooses identical chunk and selection block across transient free_bytes values");
+        {   // another program took GPU memory after the start: the plan on the fixed room is refused by the ledger, and the
+            // plan on what is free then fits (8 GB card, 27.6K prompt: "5222 MB needed, 4797 MB free after releasing 40 banks")
+            const auto tune_8g = [&](int chunk, int block) {
+                PrefillTuning t = tune_49k(chunk, block);
+                t.context_bytes = prefill_context_bytes(28672, block, 11, 2, 256, 128);
+                return t;
+            };
+            const int tokens = 27582;
+            const auto start = prefill_choice(q4, tune_8g, tokens, 9216 * MB, mtp_b, 0, 16384, 2048);
+            expect(start.need > 0, "in hand: the prompt has a plan on the room of the start");
+            const auto refused = [&](size_t need, size_t free) {
+                BankLedger::Ops o;
+                o.lru_layers = [] { return std::vector<int>{}; }; o.bank_bytes = [](int) { return size_t(0); };
+                o.release = [](int) {}; o.free_bytes = [free] { return free; };
+                BankLedger ledger(std::move(o));
+                try { ledger.borrow(0, BorrowMode::All, 0, need); } catch (const PlanShort & e) { return e.free_bytes; }
+                return size_t(0);
+            };
+            bool all = true, smaller = true;
+            for (const size_t taken : {200 * MB, 700 * MB, 1500 * MB}) {
+                const size_t free = refused(start.need, start.need - taken);
+                all = all && free == start.need - taken;
+                const auto again = prefill_choice_in_hand(q4, tune_8g, tokens, room_in_hand(q4, free, mtp_b).room, mtp_b, 16384, 2048, 2048);
+                smaller = smaller && again.chunk < start.chunk && again.need > 0 && !refused(again.need, free);
+            }
+            // every later step of the plan (the groups of chunks run layer by layer) asks for the same room, the MTP bank on top
+            expect(room_in_hand(q4, 4797 * MB, 104 * MB, 104 * MB).room + prefill_scratch_bytes(q4, 0) == 4797 * MB &&
+                       !room_in_hand(q4, 4797 * MB, 104 * MB).from_budget, "in hand: the room is what is free, not the start's");
+            expect(prefill_choice(q4, tune_8g, tokens, plan_room(9216 * MB, 100 * MB, 7000 * MB, 0, 0, 0, true).room, mtp_b, 0, 16384, 2048).need == start.need,
+                   "in hand: the fixed room plans the refused size again (why every long prompt failed)");
+            expect(all, "in hand: a short plan names the memory that was free");
+            expect(smaller, "in hand: planned on it, the prompt takes smaller chunks and the ledger accepts");
+            const auto other = plan_short_message(4825 * MB, 3697 * MB, 5224 * MB), own = plan_short_message(3977 * MB, 3296 * MB, 3176 * MB);
+            expect(other.find("4825 MB needed, 3697 MB free") != std::string::npos && other.find("took 1527 MB") != std::string::npos &&
+                       other.find("smaller --vram-budget") != std::string::npos, "in hand: the refusal names what another program took and what to do");
+            expect(own.find("Another program") == std::string::npos && own.find("larger --vram-budget") != std::string::npos,
+                   "in hand: with nothing taken the refusal points at the budget");
+            const auto least = prefill_choice_in_hand(q4, tune_8g, tokens, room_in_hand(q4, 100 * MB, mtp_b).room, mtp_b, 16384, 2048, 2048);
+            expect(least.chunk == 2048 && least.block == 512, "in hand: with no plan that fits, the smallest one goes to the ledger");
+        }
         {   // #211: --prefill-chunk 1024 and a 66,284-token chat prompt. main passed (1024, turn_min_chunk = 2048), which
             // prefill_choice refuses ("no tokens or no chunk"); the engine's pair is now (1024, prefill_min_chunk)
             bool threw_main = false;
@@ -524,6 +564,28 @@ int main() {
         expect(lent, "free memory and the lent banks cover the plan at every free size");
         expect(same, "from 5,500 tokens the plan is unchanged");
         expect(capped, "never asks for more than every bank lent gives");
+    }
+    {
+        // compact_stage_need vs widest uniform staging: smaller when experts carry their own rates
+        std::vector<SizedSlots::Size> sizes(16, {4000, 4000, 8000});
+        sizes[0] = {9008, 9008, 12000};
+        const SizedSlots ss(std::move(sizes), 4);
+        const size_t piece[6] = {9008, 0, 9008, 0, 12000, 0};
+        const size_t c8 = compact_stage_need(ss, 8), u8 = stage_need(piece, 8);
+        const size_t c16 = compact_stage_need(ss, 16), u16 = stage_need(piece, 16);
+        expect(c8 < u8 && c16 < u16, "compact_stage_need shrinks staging below uniform widest slots");
+        // a plan's staging is what the upload checks for its own number of experts: counted by the smallest stage's mean, a
+        // plan with more experts per stage asked for room it does not use and lowered the selection block
+        PrefillShape s = shape(); s.experts = 16; s.expert_block_bytes = compact_stage_need(ss, 16) / 16;
+        s.own_sizes = {std::make_shared<const SizedSlots>(ss)};
+        bool same = true, uniform = true;
+        for (int k : {1, 2, 4, 8, 16}) {
+            PrefillTuning t; t.stage = k;
+            same &= prefill_chunk_bytes(s, t, 4096).staging == 2 * compact_stage_need(ss, k);
+            uniform &= prefill_chunk_bytes(shape(), t, 4096).staging == 2 * align256(size_t(k) * shape().expert_block_bytes);
+        }
+        expect(same, "slots of their own size: every plan counts exactly the staging its uploads need");
+        expect(uniform, "one slot size: staging is the number of experts times their size");
     }
     std::printf(fails ? "PREFILL_PLAN FAIL\n" : "PREFILL_PLAN PASS\n");
     return fails ? 1 : 0;

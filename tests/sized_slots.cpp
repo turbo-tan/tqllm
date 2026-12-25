@@ -196,6 +196,36 @@ int main() {
         for (int n = 0; n <= kE; ++n) same = same && u.bytes(n) == size_t(n) * SizedSlots::total(x3_size(24, 24));
         ok(same, "experts of one size: slot size times slots");
     }
+    {  // `block`: any so many experts have an arrangement, with fewer widest slots than one per expert of the block
+        std::mt19937 rng(7);
+        const uint32_t w[3] = {100, 150, 200}, d[3] = {60, 90, 160};
+        bool holds = true, cheaper = true, tight = true, never_less = true;
+        for (int round = 0; round < 24; ++round) {
+            const int experts = 40, one = 4, block = 12, rare = 2 + int(rng() % 14);  // `rare` experts at the widest sizes
+            std::vector<Size> v;
+            for (int e = 0; e < experts; ++e) { const uint32_t g = w[e < rare ? 2 : rng() % 2]; v.push_back({g, g, d[e < rare / 2 ? 2 : rng() % 2]}); }
+            const SizedSlots t(v, one, block), flat(v, block), least(v, one);
+            for (int n = one; n < experts; ++n) {
+                const auto tab = t.table(n); const int k = std::min(n, block);
+                never_less = never_less && t.bytes(n) >= least.bytes(n) && t.bytes(n) <= flat.bytes(n);
+                std::vector<int> ids(static_cast<size_t>(experts)); std::iota(ids.begin(), ids.end(), 0);
+                const auto fit = [&](const std::vector<Size> & slots) {  // the widest experts together, then random blocks
+                    std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return SizedSlots::total(v[size_t(a)]) > SizedSlots::total(v[size_t(b)]); });
+                    for (int q = 0; q < 6; ++q, std::shuffle(ids.begin(), ids.end(), rng)) {
+                        const auto at = t.place(slots, std::vector<int>(ids.begin(), ids.begin() + k));
+                        if (std::find(at.begin(), at.end(), SizedSlots::kFree) != at.end()) return false;
+                    }
+                    return true;
+                };
+                holds = holds && fit(tab);
+                if (n > 30) cheaper = cheaper && t.bytes(n) < flat.bytes(n);
+            }
+            tight = tight && t.bytes(experts) == least.bytes(experts);
+        }
+        ok(holds, "any block of experts fits together in a bank of every size");
+        ok(cheaper, "with fewer widest slots than a block has experts");
+        ok(never_less && tight, "never fewer than one token needs; the full bank stays one slot per expert");
+    }
     int threw = 0;
     try { SizedSlots bad({}, 1); } catch (const std::invalid_argument &) { ++threw; }
     try { SizedSlots bad({x3_size(16, 16)}, 2); } catch (const std::invalid_argument &) { ++threw; }

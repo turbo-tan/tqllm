@@ -683,7 +683,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // F39 rule (decode_rules.hpp): a verify block takes the split path whenever its distinct experts fit
     constexpr bool old_rule = false;  // F39 rule: np > 1 text equals np 1
     const bool hot_trunk = trunk && cp.rt.hot_map != nullptr;
-    if (tqllm::flashnext::reads_routes_for_waves(hot_trunk, full_slots != nullptr, n, c.topk, cache.slots(layer), spec)) {  // incl. prompt chunks and wide MTP verify blocks
+    // sure_slots first: it plans the bank of a layer without one, and slots(layer) below then is that bank's size
+    if (tqllm::flashnext::reads_routes_for_waves(hot_trunk, full_slots != nullptr, n, c.topk, cache.sure_slots(layer), spec)) {  // incl. prompt chunks and wide MTP verify blocks
         wave_ids = routed.get();
         if (predict && hot_trunk && cp.cold_prefetch) cp.cold_prefetch(layer + 1, next_ids->get());
         if (hot_trunk) for (int id : wave_ids) if (id < 0 || id >= c.experts) {
@@ -693,8 +694,10 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             throw std::runtime_error("hot/cold invalid route: layer=" + std::to_string(layer) + " id=" + std::to_string(id) +
                     " nonfinite_logits=" + std::to_string(bad_l) + " nonfinite_input=" + std::to_string(bad_x));
         }
-        // one wave when the unique experts fit: the split path's miss accounting assumes small steps
-        if (!hot_trunk && !tqllm::flashnext::layer_takes_waves(wave_ids, n, c.topk, cache.slots(layer), spec, old_rule)) wave_ids.clear();
+        // one wave when the unique experts fit, by number and, in slots of their own size, by size (a wide copy block may not):
+        // the split path's miss accounting assumes small steps
+        if (!hot_trunk && !tqllm::flashnext::layer_takes_waves(wave_ids, n, c.topk, cache.slots(layer), spec, old_rule) &&
+            cache.fits_together(layer, wave_ids)) wave_ids.clear();
     }
     if (trunk) cp.rt.trace_min_slots = std::min(cp.rt.trace_min_slots, cache.slots(layer));
     if (!wave_ids.empty()) {
@@ -720,8 +723,9 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             // greedy text with the slot count (a 23-token prompt: 230 rows, ~8 per expert).
             constexpr int gemm_avg = 8;  // waves use the grouped GEMM from 8 tokens per expert on average
             const bool wave_gemm = gemm_avg > 0 && A > c.experts && A >= gemm_avg * int(u.size());
-            for (size_t w0 = 0; w0 < bank_ids.size(); w0 += size_t(W)) {
-                const std::vector<int> wave(bank_ids.begin() + long(w0), bank_ids.begin() + long(std::min(bank_ids.size(), w0 + size_t(W))));
+            for (size_t w0 = 0, wn = 0; w0 < bank_ids.size(); w0 += wn) {
+                wn = selected.fit_prefix(layer, bank_ids, w0, size_t(W));
+                const std::vector<int> wave(bank_ids.begin() + long(w0), bank_ids.begin() + long(w0 + wn));
                 if (bank_index) selected.set_miss_stream(miss_stream);
                 const auto wslots = selected.prepare(layer, wave);
                 if (selected.split()) selected.wait_misses();
@@ -781,7 +785,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                             std::string("prefill waves: no grouped kernel for ") + md_w.fmt->name());
                 // Same-bank waves still wait before reusing slots. The separate cold bank may prepare
                 // its demand reads and DMA while the final hot wave remains in flight.
-                if (!cp.cold_overlap || !cp.rt.hot_map || !trunk || bank_index != 0 || w0 + size_t(W) < bank_ids.size())
+                if (!cp.cold_overlap || !cp.rt.hot_map || !trunk || bank_index != 0 || w0 + wn < bank_ids.size())
                     ck(cudaStreamSynchronize(nullptr));
         }
         }
