@@ -1262,12 +1262,13 @@ constexpr bool kCpuMissPoolBuilt = false;
 // skip 8 with the pool ran 75-118 tok/s, without it 77-119 (11-20, 2 rounds each), and on .188 the pool beside the copy
 // engine's DMA is the platform fault's trigger (20261120_skip3). Small cards keep it (their CPU-owned experts, F26).
 // Whether CpuMissPool can compute an expert projection of GGUF tensor type `type`: supports all non-trellis GGUF
-// formats plus GGML_TQT (306), excluding trellis formats without a fast CPU decoder (TQT2=307, TQT3=308, FNT=330..341).
+// formats plus GGML_TQT (306), excluding trellis formats without a fast CPU decoder (TQT2=307, TQT3=308, FNT=330..346).
 inline bool cpu_miss_supports_type(int type) {
     if (type < 0) return false;
     if (type == 307 || type == 308) return false;        // GGML_TQT2, GGML_TQT3
-    if (type >= 330 && type <= 341) return false;        // GGML_FNT4..7, FNT4G512..7G512, FNT4X..7X
+    if (type >= 330 && type <= 346) return false;        // GGML_FNT*: 640- and 512-weight groups, FNT-kX
     if (type >= 350 && type <= 364) return false;        // GGML_FITQ_* / GGML_FITQ2_*
+    if (type == 1023) return false;                      // GGML_FNT_SLOTS
     return true;
 }
 // MTP expert slots on a small card: 64 on sm_80+; below sm_80 every expert of a <= 256-expert quantised trunk
@@ -1391,13 +1392,21 @@ inline std::vector<int> bank_experts_tail(const std::vector<int> & tail_count, c
 // them all (with a pack file only resident experts go through the bank); experts read from the GGUF on demand (no pack: a
 // 31 GB RAM box) send every routed expert through it, more than it holds for any chunk of 256+ tokens (.77 rc170d: "mixed
 // cache: active set exceeds slots" on every such prompt): resident ones first (no load), then cap at a time.
-template <class Resident> inline std::vector<std::vector<int>> bank_passes(const std::vector<int> & experts, size_t cap, Resident resident) {
-    if (experts.size() <= cap || cap == 0) return {experts};
+// `fit(ids, first, count)`: how many of them the bank holds together (MixedExpertCache::fit_prefix).
+template <class Resident, class Fit>
+inline std::vector<std::vector<int>> bank_passes(const std::vector<int> & experts, size_t cap, Resident resident, Fit fit) {
+    if (cap == 0 || (experts.size() <= cap && fit(experts, size_t(0), experts.size()) == experts.size())) return {experts};
     std::vector<int> order(experts);
     std::stable_partition(order.begin(), order.end(), [&](int e) { return bool(resident(e)); });
     std::vector<std::vector<int>> passes;
-    for (size_t i = 0; i < order.size(); i += cap) passes.emplace_back(order.begin() + long(i), order.begin() + long(std::min(order.size(), i + cap)));
+    for (size_t i = 0, n = 0; i < order.size(); i += n) {
+        n = std::max<size_t>(1, fit(order, i, std::min(order.size() - i, cap)));
+        passes.emplace_back(order.begin() + long(i), order.begin() + long(i + n));
+    }
     return passes;
+}
+template <class Resident> inline std::vector<std::vector<int>> bank_passes(const std::vector<int> & experts, size_t cap, Resident resident) {
+    return bank_passes(experts, cap, resident, [](const std::vector<int> &, size_t, size_t count) { return count; });
 }
 
 // Packed experts (one contiguous block per expert in the decode cache's row layout, so a cache miss is one copy): read
@@ -1507,7 +1516,10 @@ inline bool warm_prefill_chunk(const std::vector<int> & packed_on_rank) {
 // pages dropped each new token waited on the disk (3090: chats 79-88 instead of 94-103 tok/s, 32K first token +2.7 s).
 inline bool drop_after_pack(const std::string & tensor) {
     const auto exps = tensor.find("_exps.weight");
-    return tensor.rfind("blk.", 0) == 0 && exps != std::string::npos && exps + 12 == tensor.size();
+    if (tensor.rfind("blk.", 0) != 0 || exps == std::string::npos) return false;
+    const size_t tail = tensor.size() - (exps + 12);
+    return tail == 0 || (tail == 2 && tensor[exps + 12] == '.' &&
+                         (tensor[exps + 13] == '1' || tensor[exps + 13] == '2'));
 }
 inline bool drop_layer_after_pack(const std::string & tensor, int layer) {
     return tensor.rfind("blk." + std::to_string(layer) + ".", 0) == 0 && drop_after_pack(tensor);

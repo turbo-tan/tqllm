@@ -820,6 +820,9 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
         int K = 0; size_t half_bytes = 0; char * half[2] = {nullptr, nullptr};
         cudaStream_t copy = nullptr; cudaEvent_t ready[2] = {}, done[2] = {};
         PinnedInts idx_host, ids_host;
+        struct CompactWave { bool compact = false; size_t piece_off[3] = {}, meta_off[3] = {}; };
+        CompactWave wave[2] = {};
+        std::vector<tqllm::StagedBlock<uint64_t>> meta_ring;
         const MixedExpertCache * cache = nullptr; int layer = -1; std::vector<int> plan; int issued = 0;  // copies queued ahead
         double copy_bytes = 0;
         // experts read from the GGUF on demand: the routed experts the host tier lacks are read into this pinned ring (one

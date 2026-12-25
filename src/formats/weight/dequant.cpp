@@ -532,7 +532,7 @@ void dequantize_host(uint32_t type, const void * src, float * dst, int64_t n) {
             return;
         }
         case GGML_FNT4: case GGML_FNT5: case GGML_FNT6: case GGML_FNT7:
-        case GGML_FNT4X: case GGML_FNT5X: case GGML_FNT6X: case GGML_FNT7X:
+        case GGML_FNT4X: case GGML_FNT5X: case GGML_FNT6X: case GGML_FNT7X: case GGML_FNT2: case GGML_FNT3: case GGML_FNT2G512: case GGML_FNT3G512:
         case GGML_FNT4G512: case GGML_FNT5G512: case GGML_FNT6G512: case GGML_FNT7G512: case GGML_FNT8G512: {
             // docs/reference/formats.md "FNT" (fnt-c2w16-v1): decoded, scaled (FP32 product), for FNT-kX unmixed across the
             // group's 5 blocks (fnt.cu mix5: FMA chain in block order) and rotated back to the plain basis with fnt.cu's

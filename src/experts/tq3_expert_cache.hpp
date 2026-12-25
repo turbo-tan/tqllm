@@ -3,6 +3,7 @@
 #include "expert_route_history.hpp"
 #include "host_expert_tier.hpp"
 #include "os_file.hpp"
+#include "expert_bank_plan.hpp"
 #include "sized_slots.hpp"
 #include "weight_format.hpp"
 #include "gguf_mapped.hpp"
@@ -115,8 +116,8 @@ public:
     // the slots: a caller that prepares such a set asks fit_prefix first and splits the set.
     void set_sized_slots(int layer, std::shared_ptr<const SizedSlots> slots);
     // How many of ids[first ..] (at most `count`) one prepare can hold together, whatever the bank holds now: top-k or
-    // more. Uniform slots: `count`.
-    size_t fit_prefix(int layer, const std::vector<int> & ids, size_t first, size_t count);
+    // more. Uniform slots: `count`. `slots`: of a bank of that size (a temporary one) instead of the layer's.
+    size_t fit_prefix(int layer, const std::vector<int> & ids, size_t first, size_t count, int slots = 0);
     // `ids` (most important first) without the ones that find no slot beside the earlier ones; empty_only: in the bank's
     // empty slots, nothing evicted. Uniform slots: `ids`.
     std::vector<int> fit_subset(int layer, const std::vector<int> & ids, bool empty_only = false);
@@ -362,6 +363,7 @@ public:
     std::vector<int> hot_resident_experts(int layer) const;  // resident experts ordered hottest first
     // every expert of the layer sits in its bank with no copy pending: slot_of[expert] = its slot (no side effects)
     bool full_bank(int layer, std::vector<int> & slot_of) const;
+    LayerBankBytes layer_bank_bytes(int layer) const;       // what a bank of any slot count takes; no layout yet: nothing
     BankLayout bank_layout(int layer) const;                // piece sizes; src0 set when a prepacked source exists
     BankState bank_state(int layer) const;                  // waits for pending host-side copies first
     void bank_import(int layer, const BankState &);

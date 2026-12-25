@@ -719,4 +719,35 @@ void FlashNextEngine::return_device_memory() noexcept {
     }
 }
 
+void FlashNextEngine::ledger(const char * at) const {
+    size_t fr = 0, tot = 0; ck(cudaMemGetInfo(&fr, &tot));
+    cudaMemPool_t pool; uint64_t res = 0, used = 0; ck(cudaDeviceGetDefaultMemPool(&pool, 0));
+    ck(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &res)); ck(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used));
+    const double M = 1048576.0, trunk = f_.cache->stats().device_bytes / M, mtp = (f_.mtp_cache ? f_.mtp_cache->stats().device_bytes : 0) / M,
+                 stage = 2.0 * DecodeModel::stage().half_bytes / M, arena = f_.arena.size / M, gdn = tqllm_cuda::fn_gdn_workspace_bytes() / M,
+                 inuse = (tot - fr) / M, other = inuse - res / M - trunk - mtp - stage - arena - gdn;
+    size_t kv = 0; for (const auto & sl : slots_) if (sl.model_) kv += sl.model_->kv_device_bytes();
+    // other, split: the slots' attention K/V on the device, and every tracked device allocation (K/V pages included)
+    std::fprintf(stderr, "LEDGER %s: in use %.0f = pool %.0f (used %.0f) + trunk banks %.0f + MTP banks %.0f + staging %.0f + arena %.0f + "
+                 "GDN ws %.0f + other %.0f (K/V %.0f, tracked %.0f) | free %.0f\n", at, inuse, res / M, used / M, trunk, mtp, stage, arena,
+                 gdn, other, kv / M, tqllm_cuda::dev_bytes_counter().load() / M, fr / M);
+    if (std::strncmp(at, "request start", 13) == 0) {  // the largest tracked allocations: what a request start still holds
+        std::vector<size_t> sz; { std::lock_guard<std::mutex> lock(tqllm_cuda::dev_mutex()); for (const auto & e : tqllm_cuda::dev_sizes()) sz.push_back(e.second); }
+        std::sort(sz.rbegin(), sz.rend()); std::string top;
+        for (size_t i = 0; i < std::min<size_t>(sz.size(), 12); ++i) top += " " + std::to_string(sz[i] >> 20);
+        std::fprintf(stderr, "LEDGER tracked: %zu allocations, largest (MB):%s\n", sz.size(), top.c_str());
+        // the prompt cache's kept states (pool memory, not in the tracked list): snapshot, idle-prefill (alt), grid, block
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const auto & s = slots_[i];
+            const auto kb = [M](const auto & a, const auto & b, const auto & c) {
+                return (SlotState::kept_bytes(a) + SlotState::kept_bytes(b) + SlotState::kept_bytes(c)) / M; };
+            const double snap = kb(s.snap_state_, s.snap_conv_, s.snap_ple_), alt = kb(s.alt_state_, s.alt_conv_, s.alt_ple_),
+                         grid = kb(s.grid_state_, s.grid_conv_, s.grid_ple_), block = kb(s.block_state_, s.block_conv_, s.block_ple_);
+            if (snap + alt + grid + block > 0)
+                std::fprintf(stderr, "LEDGER kept states, slot %zu: snapshot %.0f MB (at %d), alt %.0f, grid %.0f (at %d), block %.0f (at %d)\n",
+                             i, snap, s.snap_, alt, grid, s.grid_snap_, block, s.block_snap_);
+        }
+    }
+}
+
 }  // namespace tqllm::flashnext

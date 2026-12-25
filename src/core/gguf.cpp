@@ -143,6 +143,7 @@ bool gguf_block_layout(uint32_t type, uint64_t & elems, uint64_t & bytes) {
     if (const auto it = plugin_types().find(type); it != plugin_types().end()) { elems = it->second.first; bytes = it->second.second; return true; }
     switch (type) {
         case GGML_F32:    elems = 1;   bytes = 4;   return true;
+        case GGML_I8:     elems = 1;   bytes = 1;   return true;
         case GGML_F16:
         case GGML_BF16:
         case GGML_I16:    elems = 1;   bytes = 2;   return true;
@@ -182,9 +183,10 @@ bool gguf_block_layout(uint32_t type, uint64_t & elems, uint64_t & bytes) {
         case GGML_TQT2:   elems = 128; bytes = 34;  return true;  // TQLLM: FP16 scale + 32 B 2-bit trellis stream
         case GGML_TQT3:   elems = 128; bytes = 50;  return true;  // TQLLM: FP16 scale + 48 B 3-bit trellis stream
         case GGML_FNT4: case GGML_FNT5: case GGML_FNT6: case GGML_FNT7:  // TQLLM: FP16 scale + 5 x k * 8 B trellis streams
-        case GGML_FNT4X: case GGML_FNT5X: case GGML_FNT6X: case GGML_FNT7X:
+        case GGML_FNT4X: case GGML_FNT5X: case GGML_FNT6X: case GGML_FNT7X: case GGML_FNT2: case GGML_FNT3:
             elems = 640; bytes = 2 + 40 * uint64_t(gguf_fnt_kb(type)); return true;
         case GGML_FNT4G512: case GGML_FNT5G512: case GGML_FNT6G512: case GGML_FNT7G512: case GGML_FNT8G512:  // FP16 scale + 4 x k * 8 B
+        case GGML_FNT2G512: case GGML_FNT3G512:
             elems = 512; bytes = 2 + 32 * uint64_t(gguf_fnt_kb(type)); return true;
         // Stream bytes only. FitqMat payloads carry headers, signs and scales separately.
         case GGML_FITQ_T2: case GGML_FITQ_T2P5: case GGML_FITQ_T3: case GGML_FITQ_T3P5:
@@ -224,6 +226,7 @@ GgufTensor gguf_expert_slice(const GgufTensor & t, uint64_t idx, const std::stri
     if (idx >= n_experts)
         throw std::runtime_error(name + ": expert index " + std::to_string(idx) +
                                  " out of range (" + std::to_string(n_experts) + " experts)");
+    if (t.rate_groups) return gguf_expert_slice(t.rate_groups->parts[t.rate_groups->group[idx]], t.rate_groups->index[idx], name);
 
     uint64_t blk, bpb;
     if (!gguf_block_layout(t.type, blk, bpb))
@@ -294,7 +297,12 @@ std::string GgufFile::str(const std::string & key) const {
 
 bool GgufFile::has(const std::string & key) const { return kv.count(key) != 0; }
 
+uint32_t gguf_expert_type(const GgufTensor & t, uint64_t idx) {
+    return t.rate_groups ? t.rate_groups->parts.at(t.rate_groups->group.at(idx)).type : t.type;
+}
+
 std::vector<char> GgufFile::read(const GgufTensor & t) const {
+    if (t.rate_groups) throw std::runtime_error("an expert stack with rate groups has no single payload");
     if (t.make) {
         auto buf = t.make();
         if (buf.size() != t.bytes) throw std::runtime_error("built GGUF tensor byte-count mismatch");
@@ -382,6 +390,55 @@ bool peek_split_shard0(const std::string & path, uint64_t count, GgufDialect dia
     return true;
 }
 
+// Joins `<name>`, `<name>.1`, ... and `<name>.group` into the stack `<name>` (GgufRateGroups). The records of the other
+// groups stay in the file's table, so code that walks stored bytes (page release, warm-up, sizes) sees each byte once.
+void attach_rate_groups(GgufFile & f) {
+    const std::string suffix = "_exps.weight.group";
+    for (const auto & [map_name, map] : f.tensors) {
+        if (map_name.size() <= suffix.size() || map_name.compare(map_name.size() - suffix.size(), suffix.size(), suffix)) continue;
+        const std::string name = map_name.substr(0, map_name.size() - 6);
+        const auto bad = [&](const std::string & why) { throw std::runtime_error("GGUF rate groups of " + name + ": " + why); };
+        const auto base = f.tensors.find(name);
+        if (base == f.tensors.end()) bad("the stack itself is not in this shard");
+        if (map.type != GGML_I8 || map.ne.size() != 1) bad("the group map is not a 1-D I8 tensor");
+        auto groups = std::make_shared<GgufRateGroups>();
+        for (size_t g = 0;; ++g) {
+            const auto it = g ? f.tensors.find(name + "." + std::to_string(g)) : base;
+            if (it == f.tensors.end()) break;
+            const GgufTensor & part = it->second;
+            uint64_t el = 0, by = 0, el0 = 0, by0 = 0;
+            if (g == GgufRateGroups::kMax) bad("more than " + std::to_string(GgufRateGroups::kMax) + " groups");
+            if (!gguf_block_layout(part.type, el, by) || !gguf_expert_count(part)) bad("group " + std::to_string(g) + " is not an expert stack");
+            if (part.ne[0] != base->second.ne[0] || part.ne[1] != base->second.ne[1]) bad("group " + std::to_string(g) + " has another expert shape");
+            if (g && gguf_block_layout(groups->parts.back().type, el0, by0) && by * el0 >= by0 * el) bad("groups are not ordered from the widest type down");
+            groups->parts.push_back(part);
+        }
+        if (groups->parts.size() < 2) bad("only one group");
+        const std::vector<char> ids = f.read(map);
+        std::vector<uint32_t> used(groups->parts.size(), 0);
+        for (const char id : ids) {
+            const auto g = uint8_t(id);
+            if (g >= used.size()) bad("group " + std::to_string(g) + " does not exist");
+            groups->group.push_back(g); groups->index.push_back(used[g]++);
+        }
+        for (size_t g = 0; g < used.size(); ++g)
+            if (used[g] != groups->parts[g].ne[2]) bad("the map gives group " + std::to_string(g) + " " + std::to_string(used[g]) + " experts, its tensor holds " + std::to_string(groups->parts[g].ne[2]));
+        base->second.ne[2] = ids.size();
+        base->second.rate_groups = std::move(groups);
+    }
+    // gate and up run in one kernel launch over one list of experts: same rate for each expert
+    for (const auto & [name, up] : f.tensors) {
+        const size_t at = name.rfind("ffn_up_exps.weight");
+        if (at == std::string::npos || at + 18 != name.size()) continue;
+        const auto gate = f.tensors.find(name.substr(0, at) + "ffn_gate_exps.weight");
+        if (gate == f.tensors.end() || (!up.rate_groups && !gate->second.rate_groups)) continue;
+        bool same = up.rate_groups && gate->second.rate_groups && up.rate_groups->group == gate->second.rate_groups->group;
+        for (size_t g = 0; same && g < up.rate_groups->parts.size(); ++g)
+            same = g < gate->second.rate_groups->parts.size() && up.rate_groups->parts[g].type == gate->second.rate_groups->parts[g].type;
+        if (!same) throw std::runtime_error("GGUF rate groups of " + name + ": gate and up give an expert different rates");
+    }
+}
+
 GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHints hints) {
     GgufFile f;
     f.path = path;
@@ -420,7 +477,7 @@ GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHin
     const bool tqt3_c1 = tqt3 != f.kv.end();
     if (tqt3_c1 && tqt3->second.str != "tqt3-c1-v1")
         throw std::runtime_error("GGUF " + path + ": TQT3 code \"" + tqt3->second.str + "\" is not supported (this build has tqt3-c1-v1)");
-    // FNT files: tensor types 330-342 + the code tag
+    // FNT files: tensor types 330-346 + the code tag
     const auto fnt = f.kv.find("tqllm.fnt.code");
     const bool fnt_c2 = fnt != f.kv.end();
     if (fnt_c2 && fnt->second.str != "fnt-c2w16-v1")
@@ -549,6 +606,7 @@ GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHin
         if (t.bytes > size - t.offset) throw std::runtime_error("GGUF tensor out of bounds: " + name);
         f.tensors.emplace(name, std::move(t));
     }
+    attach_rate_groups(f);
     return f;
 }
 }  // namespace

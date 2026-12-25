@@ -113,8 +113,10 @@ struct MixedExpertCache::State {
     std::vector<int> layer_plan;  // the targets set_layer_tiers set (shrink_to_free lowers layer_target for one request's state)
     std::vector<char> planned;  // plan_slots sized the layer's next bank: prepare builds it at that size (no second decision)
     size_t slot_bytes(int layer) const {
-        const auto it = saved_piece.find(layer); if (it == saved_piece.end()) return 0;
-        size_t b = 0; for (size_t x : it->second) b += x; return b;
+        const auto it = saved_piece.find(layer);
+        if (it != saved_piece.end()) { size_t b = 0; for (size_t x : it->second) b += x; return b; }
+        if (const auto own = sized(layer)) return size_t(own->widest()[0]) + own->widest()[1] + own->widest()[2];
+        return 0;
     }
     size_t bank_span_bytes(int layer, int cap) const {
         if (cap <= 0) return 0;

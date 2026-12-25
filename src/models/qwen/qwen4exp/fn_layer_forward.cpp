@@ -720,8 +720,9 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             // greedy text with the slot count (a 23-token prompt: 230 rows, ~8 per expert).
             constexpr int gemm_avg = 8;  // waves use the grouped GEMM from 8 tokens per expert on average
             const bool wave_gemm = gemm_avg > 0 && A > c.experts && A >= gemm_avg * int(u.size());
-            for (size_t w0 = 0; w0 < bank_ids.size(); w0 += size_t(W)) {
-                const std::vector<int> wave(bank_ids.begin() + long(w0), bank_ids.begin() + long(std::min(bank_ids.size(), w0 + size_t(W))));
+            for (size_t w0 = 0, wn = 0; w0 < bank_ids.size(); w0 += wn) {
+                wn = selected.fit_prefix(layer, bank_ids, w0, size_t(W));
+                const std::vector<int> wave(bank_ids.begin() + long(w0), bank_ids.begin() + long(w0 + wn));
                 if (bank_index) selected.set_miss_stream(miss_stream);
                 const auto wslots = selected.prepare(layer, wave);
                 if (selected.split()) selected.wait_misses();
@@ -781,7 +782,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                             std::string("prefill waves: no grouped kernel for ") + md_w.fmt->name());
                 // Same-bank waves still wait before reusing slots. The separate cold bank may prepare
                 // its demand reads and DMA while the final hot wave remains in flight.
-                if (!cp.cold_overlap || !cp.rt.hot_map || !trunk || bank_index != 0 || w0 + size_t(W) < bank_ids.size())
+                if (!cp.cold_overlap || !cp.rt.hot_map || !trunk || bank_index != 0 || w0 + wn < bank_ids.size())
                     ck(cudaStreamSynchronize(nullptr));
         }
         }

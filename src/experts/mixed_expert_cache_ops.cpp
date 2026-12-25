@@ -340,12 +340,12 @@ void MixedExpertCache::set_sized_slots(int layer, std::shared_ptr<const SizedSlo
     s.sized_slots.resize(size_t(s.layers));
     s.sized_slots[size_t(layer)] = std::move(slots);
 }
-size_t MixedExpertCache::fit_prefix(int layer, const std::vector<int> & ids, size_t first, size_t count) {
+size_t MixedExpertCache::fit_prefix(int layer, const std::vector<int> & ids, size_t first, size_t count, int slots) {
     auto & s = *state_;
     count = first < ids.size() ? std::min(count, ids.size() - first) : 0;
     const auto own = layer >= 0 && layer < s.layers ? s.sized(layer) : nullptr;
     if (!own || count <= size_t(own->at_once())) return count;
-    const int cap = s.banks.count(layer) ? s.banks.at(layer)->cap : plan_slots(layer);
+    const int cap = slots > 0 ? slots : s.banks.count(layer) ? s.banks.at(layer)->cap : plan_slots(layer);
     if (cap >= s.experts) return count;
     std::vector<int> uniq; std::vector<size_t> pos;  // distinct experts and where each first appears
     for (size_t i = 0; i < count; ++i)
@@ -896,9 +896,9 @@ uint64_t MixedExpertCache::bank_gen(int layer) const {
     const auto & s = *state_;
     return (layer >= 0 && size_t(layer) < s.layer_gen.size()) ? s.layer_gen[size_t(layer)] : 0;
 }
+LayerBankBytes MixedExpertCache::layer_bank_bytes(int layer) const { return state_->bank_cost(layer); }
 MixedExpertCache::BankLayout MixedExpertCache::bank_layout(int layer) const {
     auto & s = *state_;
-    if (s.sized(layer)) throw std::logic_error("mixed cache: a bank with slots of their own size has no uniform layout");
     if (!s.banks.count(layer)) {  // evicted: the remembered layout, no device pointers
         BankLayout l; const auto & sp = s.saved_piece.at(layer);
         for (int i = 0; i < 6; ++i) { l.piece[i] = sp[size_t(i)]; l.block += sp[size_t(i)]; }
