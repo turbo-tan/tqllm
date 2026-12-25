@@ -7,6 +7,7 @@
 #include "nemochonk_pattern.hpp"
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -259,6 +260,51 @@ HfBlockOrder householder_order(int H, int R, uint64_t block) {
     return o;
 }
 
+// Pearson correlation of log|a| and log|b| over the entries where both are non-zero (0 when there is no spread).
+double log_correlation(const std::vector<float> & a, const std::vector<float> & b) {
+    double n = 0, sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double x = std::log(std::fabs(double(a[i]))), y = std::log(std::fabs(double(b[i])));
+        if (!std::isfinite(x) || !std::isfinite(y)) continue;
+        n += 1; sa += x; sb += y; saa += x * x; sbb += y * y; sab += x * y;
+    }
+    const double va = n * saa - sa * sa, vb = n * sbb - sb * sb;
+    return va > 0 && vb > 0 ? (n * sab - sa * sb) / std::sqrt(va * vb) : 0.0;
+}
+
+// EXL3 folders store the GDP projections wk / wv in one of two row orders: Mistral's (head, householder), or already in
+// the engine's (householder, head) order while the convolutions and w_beta keep Mistral's. No metadata says which.
+// The weights do: EXL3's output scale of a row (svh) follows the size of that row, and so does the unquantised
+// convolution of the same channel. In the right order the two correlate (0.59 to 0.90 per layer in the published Nano
+// and Flash folders), in the wrong one they do not (at most 0.18). Returns true for (householder, head).
+bool exl3_gdp_rows_reordered(const HfFolder & h, const std::string & module, const std::string & conv,
+                             int H, int R, int d, int conv_k) {
+    const uint64_t rows = uint64_t(H) * uint64_t(R) * uint64_t(d);
+    const auto svh_raw = h.values(module + ".svh", GGML_F32, {rows}).make();
+    const auto conv_raw = h.values(conv, GGML_F32, {rows, uint64_t(conv_k)}).make();
+    std::vector<float> svh(rows), taps(rows * uint64_t(conv_k)), size(rows), size_rh(rows);
+    std::memcpy(svh.data(), svh_raw.data(), svh_raw.size());
+    std::memcpy(taps.data(), conv_raw.data(), conv_raw.size());
+    for (uint64_t i = 0; i < rows; ++i) {
+        float ss = 0.0f;
+        for (int k = 0; k < conv_k; ++k) {
+            const float v = taps[i * uint64_t(conv_k) + uint64_t(k)];
+            ss += v * v;
+        }
+        size[i] = std::sqrt(ss);
+    }
+    const HfBlockOrder o = householder_order(H, R, uint64_t(d));
+    for (uint64_t i = 0; i < rows; ++i) size_rh[i] = size[uint64_t(o.order[i / o.block]) * o.block + i % o.block];
+    const double hr = log_correlation(svh, size), rh = log_correlation(svh, size_rh);
+    constexpr double kMinRight = 0.4, kMinGap = 0.3;
+    if (hr >= kMinRight && hr - rh >= kMinGap) return false;
+    if (rh >= kMinRight && rh - hr >= kMinGap) return true;
+    char num[96];
+    std::snprintf(num, sizeof(num), "%.2f as (head, householder), %.2f as (householder, head)", hr, rh);
+    throw std::runtime_error("nemochonk hf: cannot tell the row order of " + module + ": its EXL3 scales match " + conv +
+                             " in neither order (correlation " + num + "). Not loaded: a wrong order gives garbage text");
+}
+
 // Merge q_conv1d [H*d, k], k_conv1d [H*R*d, k], and v_conv1d [H*R*v, k] with their chosen block orders
 // -> F32 [k, total_channels].
 GgufTensor make_merged_conv1d(const HfFolder & h, const std::string & q_name, const std::string & k_name,
@@ -369,6 +415,15 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     // Detect model-wide GDP (H, R) layout when quantized projections cannot be row-permuted offline by 128-blocks.
     bool v_hr_order = false;
     bool beta_hr_order = false;
+    if (const Json * pre = root.get("nemochonk_gdp_reordered"); pre && pre->kind == Json::Bool && pre->num != 0)
+        throw std::runtime_error("nemochonk hf: nemochonk_gdp_reordered = true (GDP convolutions and w_beta already in "
+                                 "(householder, head) order) is not supported");
+    int k_rh = -1, v_rh = -1;  // EXL3 wk / wv stored in (householder, head) order: -1 no EXL3 matrix, else 0 / 1
+    auto same_order = [](int & model, bool layer, const std::string & name) {
+        if (model >= 0 && model != int(layer))
+            throw std::runtime_error("nemochonk hf: " + name + " has another row order than the GDP layers before it");
+        model = int(layer);
+    };
     for (int b = 0; b < n_blocks; ++b) {
         if (!blocks[size_t(b)].is_gdp) continue;
         const std::string sm = "layers." + std::to_string(blocks[size_t(b)].mixer_megatron) + ".";
@@ -377,7 +432,15 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
         const bool wb_blk128 = h.has(sm + "attention.w_beta.trellis") || h.has_fitq2_packed(sm + "attention.w_beta");
         if (wk_blk128 && (gdp_dk % 128) != 0)
             throw std::runtime_error("nemochonk hf: quantized attention.wk requires qk_head_dim multiple of 128");
-        if (wv_blk128 && (gdp_dv % 128) != 0) v_hr_order = true;
+        if (h.has(sm + "attention.wk.trellis"))
+            same_order(k_rh, exl3_gdp_rows_reordered(h, sm + "attention.wk", sm + "attention.k_conv1d.weight",
+                                                     gdp_h, gdp_r, gdp_dk, gdp_conv), sm + "attention.wk");
+        if (h.has(sm + "attention.wv.trellis"))
+            same_order(v_rh, exl3_gdp_rows_reordered(h, sm + "attention.wv", sm + "attention.v_conv1d.weight",
+                                                     gdp_h, gdp_r, gdp_dv, gdp_conv), sm + "attention.wv");
+        else if (wv_blk128 && (gdp_dv % 128) != 0)
+            same_order(v_rh, false, sm + "attention.wv");  // FITQ 2.0 keeps Mistral's order
+        if (wv_blk128 && (gdp_dv % 128) != 0 && v_rh != 1) v_hr_order = true;
         if (wb_blk128) beta_hr_order = true;
     }
 
@@ -512,8 +575,10 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
 
         if (blk.is_gdp) {
             T[d + "attn_q.weight"] = h.matrix(sm + "attention.wq");
-            T[d + "attn_k.weight"] = h.matrix(sm + "attention.wk", k_order, {});
-            T[d + "attn_v.weight"] = h.matrix(sm + "attention.wv", v_order, {});
+            const bool k_done = k_rh == 1 && h.has(sm + "attention.wk.trellis");
+            const bool v_done = v_rh == 1 && h.has(sm + "attention.wv.trellis");
+            T[d + "attn_k.weight"] = h.matrix(sm + "attention.wk", k_done ? HfBlockOrder{} : k_order, {});
+            T[d + "attn_v.weight"] = h.matrix(sm + "attention.wv", v_done ? HfBlockOrder{} : v_order, {});
             T[d + "attn_output.weight"] = h.matrix(sm + "attention.wo");
             T[d + "attn_gate.weight"] = h.matrix(sm + "attention.wo_gate");
             T[d + "ssm_alpha.weight"] = h.matrix(sm + "attention.w_decay");

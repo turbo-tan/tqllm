@@ -3,6 +3,13 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Fixed
+- **NemoChonk EXL3 folders whose GDP `wk` / `wv` rows are already in the engine's order loaded without an error and wrote garbage.** The
+  loader now reads the row order from the weights (EXL3 row scales against the unquantised convolution of the same channels). A folder
+  whose order cannot be decided stops with a message instead of loading.
+
 ## 3.8.0 (2026-12-25)
 
 ### New
