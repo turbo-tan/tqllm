@@ -5,6 +5,7 @@
 #include "device_caps.hpp"
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
+#include "fitq_v2.hpp"
 #include "formats/weight/nvfp4_mma_experts.cuh"
 #include "os_file.hpp"
 #include "quant_kernels.cuh"
@@ -553,6 +554,17 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
     };
 
     const int quant_fuse_max_rows = std::max({cfg.ff_dense_default, cfg.n_head * cfg.head_dim, cfg.shared_ff(), cfg.max_ff_exp()});
+    bool rank_has_moe = (hi == cfg.n_layer && mtp_enabled);
+    for (int blk = lo; blk < hi && !rank_has_moe; ++blk) {
+        if (cfg.layers[size_t(blk)].has_moe) rank_has_moe = true;
+    }
+    // FITQ 2.0 never allocates dequant_half, so fused dense projections add 0 VRAM while staying within layer_scratch_b.
+    const int64_t moe_scratch_f32_rows = rank_has_moe
+        ? (int64_t(std::max(1, cfg.n_expert_used)) * int64_t(std::max(1, cfg.max_ff_exp()))) / 2
+        : 0;
+    const int fitq2_fuse_max_rows = std::max(
+        quant_fuse_max_rows,
+        int(std::min<int64_t>(moe_scratch_f32_rows, int64_t(std::numeric_limits<int>::max()))));
     constexpr size_t kX3MaxFusedParts = 4u;
     auto can_fuse_type = [](uint32_t ty, int cols) {
         if (ty == GGML_BF16 || ty == GGML_F16 || ty == GGML_F32) return true;
@@ -561,6 +573,7 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         if (ty == GGML_Q6_K) return (cols % 256) == 0;
         if (ty == GGML_X3) return (cols % 128) == 0;
         if (ty == GGML_NVFP4G) return (cols % 128) == 0;
+        if (gguf_is_fitq2(ty) && ty != GGML_FITQ2_EXPS) return (cols % 128) == 0;
         return false;
     };
     struct FusedPart {
@@ -584,19 +597,41 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
             if (!can_fuse_type(t.type, cols)) return {};
             const int rows = int(elements(t) / size_t(cols));
             if (t.type == GGML_X3 && (rows % 128) != 0) return {};
+            if (gguf_is_fitq2(t.type)) {
+                if ((rows % 128) != 0) return {};
+                if (p.reorder_hh && cfg.dialect == NemoChonkDialect::Maya) return {};
+            }
             if (first) { common_type = t.type; common_cols = cols; first = false; }
             else if (t.type != common_type || cols != common_cols) return {};
             total_rows += rows;
             total_bytes += size_t(t.bytes);
         }
+        const bool is_fitq2 = gguf_is_fitq2(common_type);
         const bool will_quant = (dense_quant_mode != NemoChonkDenseQuant::Off) &&
                                 (common_type == GGML_BF16 || common_type == GGML_F16) && !all_sensitive;
         // A group that keeps its float weights as a whole is fused as without dense_quant (one GEMM shape, same rounding).
         if (will_quant && has_sensitive) return {};
         if (common_type == GGML_X3 && parts.size() > kX3MaxFusedParts) return {};
-        // Keep quantized fused projections within the unfused dense row bound so dequant_half never grows.
+        // Keep quantized fused projections within the unfused dense row bound so dequant_half / layer_scratch never grows.
         const bool is_quant = (common_type != GGML_BF16 && common_type != GGML_F16 && common_type != GGML_F32);
-        if ((is_quant || will_quant) && total_rows > quant_fuse_max_rows) return {};
+        const int max_fuse_rows = is_fitq2 ? fitq2_fuse_max_rows : quant_fuse_max_rows;
+        if ((is_quant || will_quant) && total_rows > max_fuse_rows) return {};
+        if (is_fitq2) {
+            std::vector<std::vector<char>> fitq2_parts;
+            fitq2_parts.reserve(parts.size());
+            std::vector<std::span<const char>> spans;
+            spans.reserve(parts.size());
+            for (const auto & p : parts) {
+                int rows = 0, cols = 0;
+                uint32_t type = 0;
+                auto & buf = fitq2_parts.emplace_back();
+                read_named_raw_into(resolve_name(p.role), p.reorder_hh, p.hh_block, rows, cols, type, buf);
+                spans.emplace_back(buf.data(), buf.size());
+            }
+            if (!fitq::try_concat_fitq2_dense_payloads(spans, fused_scratch)) return {};
+            if (out_first_part) *out_first_part = std::move(fitq2_parts[0]);
+            return upload_mat(fused_scratch, common_type, total_rows, common_cols, label, /*is_lm_head=*/false, all_sensitive);
+        }
         fused_scratch.clear();
         if (fused_scratch.capacity() < total_bytes) fused_scratch.reserve(total_bytes);
         bool saved_first = false;
@@ -769,34 +804,47 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
                 {NemoChonkRole::SsmBeta, true, 1},
             });
             if (!w.gdp_fused.p) {
-                w.gdp_qk_fused = try_load_fused(blk, {
-                    {NemoChonkRole::AttnQ, false, 0},
-                    {NemoChonkRole::AttnK, true, cfg.gdp_dk},
-                });
-                w.gdp_v_fused = try_load_fused(blk, {
-                    {NemoChonkRole::AttnV, true, cfg.gdp_dv},
-                    {NemoChonkRole::AttnGate, false, 0},
-                    {NemoChonkRole::SsmAlpha, false, 0},
-                    {NemoChonkRole::SsmBeta, true, 1},
-                });
-                std::vector<std::vector<char>> gdp_keys(6);
-                if (!w.gdp_qk_fused.p) {
-                    w.wq = load_role_mat(blk, NemoChonkRole::AttnQ, false, 0, false, nullptr, &gdp_keys[0]);
-                    w.wk = load_role_mat(blk, NemoChonkRole::AttnK, /*reorder_hh=*/true, cfg.gdp_dk, false, nullptr, &gdp_keys[1]);
-                }
-                if (!w.gdp_v_fused.p) {
-                    w.gdp_vg_fused = try_load_fused(blk, {
+                const auto q_it = g.tensors.find(nemochonk_tensor_name(cfg, blk, NemoChonkRole::AttnQ));
+                if (q_it != g.tensors.end() && gguf_is_fitq2(q_it->second.type)) {
+                    w.gdp_qkvg_fused = try_load_fused(blk, {
+                        {NemoChonkRole::AttnQ, false, 0},
+                        {NemoChonkRole::AttnK, true, cfg.gdp_dk},
                         {NemoChonkRole::AttnV, true, cfg.gdp_dv},
                         {NemoChonkRole::AttnGate, false, 0},
                     });
+                }
+                std::vector<std::vector<char>> gdp_keys(6);
+                if (!w.gdp_qkvg_fused.p) {
+                    w.gdp_qk_fused = try_load_fused(blk, {
+                        {NemoChonkRole::AttnQ, false, 0},
+                        {NemoChonkRole::AttnK, true, cfg.gdp_dk},
+                    });
+                    w.gdp_v_fused = try_load_fused(blk, {
+                        {NemoChonkRole::AttnV, true, cfg.gdp_dv},
+                        {NemoChonkRole::AttnGate, false, 0},
+                        {NemoChonkRole::SsmAlpha, false, 0},
+                        {NemoChonkRole::SsmBeta, true, 1},
+                    });
+                    if (!w.gdp_qk_fused.p) {
+                        w.wq = load_role_mat(blk, NemoChonkRole::AttnQ, false, 0, false, nullptr, &gdp_keys[0]);
+                        w.wk = load_role_mat(blk, NemoChonkRole::AttnK, /*reorder_hh=*/true, cfg.gdp_dk, false, nullptr, &gdp_keys[1]);
+                    }
+                    if (!w.gdp_v_fused.p) {
+                        w.gdp_vg_fused = try_load_fused(blk, {
+                            {NemoChonkRole::AttnV, true, cfg.gdp_dv},
+                            {NemoChonkRole::AttnGate, false, 0},
+                        });
+                        if (!w.gdp_vg_fused.p) {
+                            w.wv = load_role_mat(blk, NemoChonkRole::AttnV, /*reorder_hh=*/true, cfg.gdp_dv, false, nullptr, &gdp_keys[2]);
+                            w.wg = load_role_mat(blk, NemoChonkRole::AttnGate, false, 0, false, nullptr, &gdp_keys[3]);
+                        }
+                    }
+                }
+                if (w.gdp_qkvg_fused.p || !w.gdp_v_fused.p) {
                     w.gdp_ab_fused = try_load_fused(blk, {
                         {NemoChonkRole::SsmAlpha, false, 0},
                         {NemoChonkRole::SsmBeta, true, 1},
                     });
-                    if (!w.gdp_vg_fused.p) {
-                        w.wv = load_role_mat(blk, NemoChonkRole::AttnV, /*reorder_hh=*/true, cfg.gdp_dv, false, nullptr, &gdp_keys[2]);
-                        w.wg = load_role_mat(blk, NemoChonkRole::AttnGate, false, 0, false, nullptr, &gdp_keys[3]);
-                    }
                     if (!w.gdp_ab_fused.p) {
                         w.w_alpha = load_role_mat(blk, NemoChonkRole::SsmAlpha, false, 0, false, nullptr, &gdp_keys[4]);
                         w.w_beta = load_role_mat(blk, NemoChonkRole::SsmBeta, /*reorder_hh=*/true, 1, false, nullptr, &gdp_keys[5]);
@@ -951,11 +999,14 @@ void NemoChonkCuda::allocate_state() {
     // Activation scratch (gate optional buffers on local layer presence to save VRAM)
     const bool any_dense = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) { return l.has_dense_ffn; });
     const bool any_gdp_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) {
-        return l.gdp_fused.p != nullptr || l.gdp_qk_fused.p != nullptr || l.gdp_v_fused.p != nullptr ||
-               l.gdp_vg_fused.p != nullptr || l.gdp_ab_fused.p != nullptr;
+        return l.gdp_fused.p != nullptr || l.gdp_qkvg_fused.p != nullptr || l.gdp_qk_fused.p != nullptr ||
+               l.gdp_v_fused.p != nullptr || l.gdp_vg_fused.p != nullptr || l.gdp_ab_fused.p != nullptr;
     });
     const bool any_gdp_full_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) {
         return l.gdp_fused.p != nullptr;
+    });
+    const bool any_gdp_qkvg_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) {
+        return l.gdp_qkvg_fused.p != nullptr;
     });
     const bool any_dsa_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) {
         return l.dsa_fused.p != nullptr || l.dsa_qkv_fused.p != nullptr || l.dsa_idx_fused.p != nullptr;
@@ -1041,11 +1092,12 @@ void NemoChonkCuda::allocate_state() {
     if (!gdp_states.empty() && any_gdp_fused) {
         const size_t qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
         const size_t kd = size_t(cfg.gdp_r) * qd, vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
+        const size_t gdp_qkvg_w = qd + kd + vd + size_t(cfg.gdp_inner);
         const size_t gdp_v_w = vd + size_t(cfg.gdp_inner) + size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head);
         const size_t gdp_full_w = qd + kd + gdp_v_w;
         const size_t need_el = any_gdp_full_fused
             ? (C * gdp_full_w)
-            : std::max(gdp_full_w, C * std::max(qd + kd, gdp_v_w));
+            : std::max(gdp_full_w, C * std::max({qd + kd, gdp_v_w, any_gdp_qkvg_fused ? gdp_qkvg_w : size_t(0)}));
         layer_scratch_b = std::max(layer_scratch_b, need_el * sizeof(float));
     }
     if (!attn_caches.empty()) {

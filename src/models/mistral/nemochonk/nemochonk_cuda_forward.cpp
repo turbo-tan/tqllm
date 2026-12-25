@@ -344,6 +344,8 @@ void NemoChonkCuda::run_gdp_layer(const NemoChonkLayer & w, int n, const __half 
     const float * g_p = gdp_gate;
     const float * a_p = gdp_alpha;
     const float * b_p = gdp_beta;
+    int qkv_stride = 0;
+    int gate_stride = 0;
 
     if (w.gdp_fused.p) {
         project(w.gdp_fused, x_buf, x_h, gdp_fused_out, n);
@@ -357,6 +359,41 @@ void NemoChonkCuda::run_gdp_layer(const NemoChonkLayer & w, int n, const __half 
         } else {
             nemochonk_cuda::split_6_f32(gdp_fused_out, gdp_q_raw, qd, gdp_k_raw, kd, gdp_v_raw, vd,
                                         gdp_gate, gd, gdp_alpha, ad, gdp_beta, bd, n, s());
+        }
+    } else if (w.gdp_qkvg_fused.p) {
+        project(w.gdp_qkvg_fused, x_buf, x_h, gdp_fused_out, n);
+        // Zero-copy strided prefill: when !save_verify, feed [q, k, v, g] straight from gdp_fused_out
+        // (using disjoint unused gdp_q_raw as scratch for tiny gdp_ab_fused when ad + bd <= qd).
+        const bool strided_qkvg = (n == 1) || (!save_verify && (!w.gdp_ab_fused.p || (ad + bd) <= qd));
+        if (strided_qkvg) {
+            q_p = gdp_fused_out;
+            k_p = q_p + qd;
+            v_p = k_p + kd;
+            g_p = v_p + vd;
+            if (n > 1) {
+                qkv_stride = qd + kd + vd + gd;
+                gate_stride = qkv_stride;
+            }
+        } else {
+            nemochonk_cuda::split_4_f32(gdp_fused_out, gdp_q_raw, qd, gdp_k_raw, kd, gdp_v_raw, vd, gdp_gate, gd, n, s());
+        }
+        if (w.gdp_ab_fused.p) {
+            float * ab_dst = (n == 1) ? (gdp_fused_out + qd + kd + vd + gd)
+                                      : (strided_qkvg ? gdp_q_raw : gdp_fused_out);
+            project(w.gdp_ab_fused, x_buf, x_h, ab_dst, n);
+            if (n == 1) {
+                a_p = ab_dst;
+                b_p = a_p + ad;
+            } else {
+                nemochonk_cuda::split_2_f32(ab_dst, gdp_alpha, ad, gdp_beta, bd, n, s());
+            }
+        } else {
+            A8Act gdp_a8{};
+            const Mat * const ms[2] = {&w.w_alpha, &w.w_beta};
+            const uint8_t ab_mask = uint8_t((w.mixer_a8_share >> 4) & 0x3u);
+            const bool has_gdp_a8 = prepare_shared_a8(ms, 2, ab_mask, x_buf, n, gdp_a8);
+            project(w.w_alpha, x_buf, x_h, gdp_alpha, n, (has_gdp_a8 && (ab_mask & 1u)) ? &gdp_a8 : nullptr);
+            project(w.w_beta, x_buf, x_h, gdp_beta, n, (has_gdp_a8 && (ab_mask & 2u)) ? &gdp_a8 : nullptr);
         }
     } else {
         if (!x_h && n > 16 && w.gdp_qk_fused.p &&
@@ -450,12 +487,13 @@ void NemoChonkCuda::run_gdp_layer(const NemoChonkLayer & w, int n, const __half 
 
     nemochonk_cuda::gdp_conv1d_silu(q_p, k_p, v_p, w.conv_w, gs.conv,
                                     gdp_q_act, gdp_k_act, gdp_v_act,
-                                    cfg.gdp_n_head, cfg.gdp_dk, cfg.gdp_dv, cfg.gdp_r, cfg.gdp_conv_k, n, s());
+                                    cfg.gdp_n_head, cfg.gdp_dk, cfg.gdp_dv, cfg.gdp_r, cfg.gdp_conv_k, n, s(),
+                                    qkv_stride);
     nemochonk_cuda::gdp_recurrence_mamba2(gdp_q_act, gdp_k_act, gdp_v_act, g_p, a_p, b_p,
                                           w.ssm_a, w.dt_bias, w.ssm_norm, gs.s, gdp_out,
                                           cfg.gdp_n_head, cfg.gdp_dk, cfg.gdp_dv, cfg.gdp_r,
                                           cfg.gdp_decay_min, cfg.rms_eps, n, s(),
-                                          cfg.gdp_v_hr_order, cfg.gdp_beta_hr_order);
+                                          cfg.gdp_v_hr_order, cfg.gdp_beta_hr_order, gate_stride);
     project(w.wo, gdp_out, nullptr, y_buf, n);
 }
 
@@ -600,6 +638,10 @@ void NemoChonkCuda::run_mixer(const NemoChonkLayer & w, int pos, int n, bool sav
     if (w.is_gdp) {
         if (w.gdp_fused.p) {
             attn_h = mat_wants_half(w.gdp_fused, n);
+        } else if (w.gdp_qkvg_fused.p) {
+            attn_h = mat_wants_half(w.gdp_qkvg_fused, n) ||
+                     (w.gdp_ab_fused.p ? mat_wants_half(w.gdp_ab_fused, n)
+                                       : (mat_wants_half(w.w_alpha, n) || mat_wants_half(w.w_beta, n)));
         } else {
             attn_h = (w.gdp_qk_fused.p ? mat_wants_half(w.gdp_qk_fused, n)
                                        : (mat_wants_half(w.wq, n) || mat_wants_half(w.wk, n))) ||
@@ -624,6 +666,13 @@ void NemoChonkCuda::run_mixer(const NemoChonkLayer & w, int pos, int n, bool sav
 void NemoChonkCuda::run_2mat_ffn(const Mat & up, const Mat & down, float * out, int n, const __half * x_h) {
     const int F = up.rows;
     project(up, x_buf, x_h, ffn_hid_buf, n);
+    if (down.fmt && down.fmt->has_a8()) {
+        const size_t need_ws = down.fmt->a8_workspace_bytes(down, n, /*has_shared_act=*/false);
+        if (down.fmt->project_a8_clamped_relu_sqr(down, ffn_hid_buf, out, A8OutMode::F32, n, cfg.relu_clamp, s(),
+                                                  a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need_ws))) {
+            return;
+        }
+    }
     const bool dn_half = down.fmt && !down.fmt->has_a8() &&
                          (mat_wants_half(down, n) ||
                           (down.type != GGML_BF16 && size_t(n) * size_t(down.cols) <= input_half_elems));
