@@ -591,7 +591,7 @@ inline constexpr bool nemochonk_host_tier_high_cap(uint64_t model_experts_bytes,
 }
 
 // Whether the start reads the experts into VRAM and pinned RAM. Above the 60 % cap only when both together hold all of them:
-// an expert left in the file is read during a request, and how far those reads are picks CPU or GPU, so the output bits (#382).
+// without it the first requests after a start read them from the file while they run (#382).
 inline constexpr bool nemochonk_tier_preload(bool high_cap, size_t tier_bytes, size_t missing_block_bytes) noexcept {
     return !high_cap || (missing_block_bytes > 0 && tier_bytes >= missing_block_bytes);
 }
