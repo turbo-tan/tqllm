@@ -1373,6 +1373,34 @@ int main() {
             const auto k3_1 = select_expert_path({ExpertDispatchMode::FullSlots, k3, k3, k3, true, 1, 2048, 768, true, false});
             check(k3_1.gate == GateUpKernel::Matvec && k3_1.down == DownKernel::Matvec, "K3 has no matvec2 at rows=1");
 
+            // FullSlots device dedup maps cap at 1024 assignments (moe_dedup_maps): A > 1024 must decline dedup
+            check(full_slots_dedup_allowed(false, false, 128, 8) &&
+                  full_slots_dedup_allowed(false, false, 102, 10) &&
+                  !full_slots_dedup_allowed(false, false, 129, 8) &&
+                  !full_slots_dedup_allowed(false, false, 103, 10) &&
+                  !full_slots_dedup_allowed(false, false, 128, 10) &&
+                  !full_slots_dedup_allowed(false, false, 1025, 1) &&
+                  !full_slots_dedup_allowed(false, false, 0, 8) &&
+                  !full_slots_dedup_allowed(false, false, 4, 0) &&
+                  !full_slots_dedup_allowed(true, false, 4, 8) &&
+                  !full_slots_dedup_allowed(false, true, 4, 8),
+                  "full_slots_dedup_allowed enforces A <= 1024 and excludes grouped GEMM");
+            const auto k4_1024 = select_expert_path({ExpertDispatchMode::FullSlots, k4, k4, k4, true, 128, 2048, 768,
+                                                     full_slots_dedup_allowed(false, false, 128, 8), false});
+            const auto k4_wide = select_expert_path({ExpertDispatchMode::FullSlots, k4, k4, k4, true, 128, 2048, 768,
+                                                     full_slots_dedup_allowed(false, false, 128, 10), false});
+            check(k4_1024.dedup_gu && k4_1024.dedup_dn &&
+                  !k4_wide.dedup_gu && !k4_wide.dedup_dn &&
+                  k4_wide.gate == GateUpKernel::Matvec2 && k4_wide.down == DownKernel::Matvec,
+                  "FullSlots K4 keeps dedup at A=1024 and falls back to Matvec2/Matvec at A>1024");
+            const auto tqt = expert_fmt_caps(ExpertFormatKind::Tqt, cc);
+            const auto tqt_wide = select_expert_path({ExpertDispatchMode::FullSlots, tqt, tqt, tqt, true, 128, 2048, 768,
+                                                      full_slots_dedup_allowed(false, false, 128, 10), false});
+            check(!tqt_wide.dedup_gu && !tqt_wide.dedup_dn &&
+                  tqt_wide.gate == (mma ? GateUpKernel::Matvec2Rot : GateUpKernel::Matvec2) &&
+                  tqt_wide.down == (mma ? DownKernel::MatvecRot : DownKernel::Matvec),
+                  "FullSlots TQT declines dedup at A>1024");
+
             // GSQ_Q2_0 grouped GEMM at cols%64==0 vs X3 plain Matvec even at 65 rows; Waves switches between Dedup and Gemm
             const auto gsq = expert_fmt_caps(ExpertFormatKind::GsqQ2, cc);
             const auto x3 = expert_fmt_caps(ExpertFormatKind::X3, cc);
