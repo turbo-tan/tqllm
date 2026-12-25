@@ -395,6 +395,8 @@ int main() {
                 expect(chunk_for_block(q4, tune_np4, 13973, need - mtp_b, mtp_b, 8192, 2048, 2048) == 8192 &&
                            chunk_for_block(q4, tune_np4, 13973, 100 * MB, mtp_b, 8192, 2048, 2048) == 0,
                        "#542: a chunk that fits stays; none is named when none fits");
+                expect(chunk_for_block(q4, tune_np4, 7014, 100 * MB, mtp_b, 7168, 2048, 2048) == 7168,
+                       "#542: a prompt that one chunk holds is not split");
                 expect(plan_again_in_hand(0, false, false), "#542: with four slots and nothing else running a short plan is made again");
                 expect(plan_again_in_hand(0, false, false) && !plan_again_in_hand(1, false, false) && !plan_again_in_hand(0, true, false) &&
                            !plan_again_in_hand(0, false, true),
