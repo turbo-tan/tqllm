@@ -972,7 +972,7 @@ void test_dspark_gpu_experts_supported() {
             throw std::runtime_error(std::string("ds41_dspark_gpu_experts_supported mismatch: ") + label);
     };
     check_case({tqllm::GGML_MXFP4}, true, "MXFP4");
-    check_case({tqllm::GGML_X3}, true, "X3");
+    check_case({tqllm::GGML_X3}, tqllm::has_mma_m16n8(), "X3");
     check_case({tqllm::GGML_Q4_K}, true, "Q4_K loader -> K4 runtime");
     check_case({tqllm::GGML_Q5_K}, true, "Q5_K loader -> K5 runtime");
     check_case({tqllm::GGML_Q6_K}, true, "Q6_K loader -> K6 runtime");
