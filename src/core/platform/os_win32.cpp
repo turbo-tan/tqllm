@@ -106,6 +106,7 @@ struct ReadFile::Impl { HANDLE file = INVALID_HANDLE_VALUE; };
 ReadFile::ReadFile(const std::string & path) : impl_(std::make_unique<Impl>()) { impl_->file = open_read(path); }
 ReadFile::~ReadFile() { if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file); }
 bool ReadFile::ok() const { return impl_->file != INVALID_HANDLE_VALUE; }
+bool ReadFile::direct_io_available() const noexcept { return false; }
 void ReadFile::advise_random() const noexcept {}  // open_read already requests random access
 int64_t ReadFile::read_at(void * dst, size_t bytes, uint64_t offset) const {
     char * out = static_cast<char *>(dst);
@@ -126,6 +127,25 @@ int64_t ReadFile::read_direct_at(void * dst, size_t bytes, uint64_t offset, bool
     return read_at(dst, bytes, offset);
 }
 bool ReadFile::drop_cache(uint64_t, uint64_t) const noexcept { return false; }
+
+bool read_direct_batch_available() noexcept { return false; }
+
+bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got, bool * used_async) {
+    if (used_async) *used_async = false;
+    if (count == 0) return true;
+    if (!ops) return false;
+    bool all_ok = true;
+    for (size_t i = 0; i < count; ++i) {
+        const DirectReadOp & op = ops[i];
+        int64_t r = -1;
+        if (op.file && op.file->ok()) {
+            r = (op.bytes == 0) ? 0 : (op.dst ? op.file->read_direct_at(op.dst, op.bytes, op.offset) : -1);
+        }
+        if (got) got[i] = r;
+        if (r < 0) all_ok = false;
+    }
+    return all_ok;
+}
 
 void * load_library(const std::string & path) {
     HMODULE h = LoadLibraryW(wide(path).c_str());
