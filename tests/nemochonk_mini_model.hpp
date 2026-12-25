@@ -138,4 +138,17 @@ inline GgufWriter mini_nemochonk(int latent, int ff_exp, int context,
     return g;
 }
 
+// Stack `name` with rate groups: experts[e] is stored as types[group[e]] (types: widest first).
+inline void add_rate_groups(GgufWriter & g, const std::string & name, uint64_t cols, uint64_t rows, const std::vector<uint32_t> & types,
+                            const std::vector<char> & group, const std::vector<std::vector<char>> & experts) {
+    for (size_t p = 0; p < types.size(); ++p) {
+        std::vector<char> bytes;
+        uint64_t n = 0;
+        for (size_t e = 0; e < group.size(); ++e)
+            if (size_t(group[e]) == p) { bytes.insert(bytes.end(), experts[e].begin(), experts[e].end()); ++n; }
+        g.add_tensor(p ? name + "." + std::to_string(p) : name, types[p], {cols, rows, n}, std::move(bytes));
+    }
+    g.add_tensor(name + ".group", tqllm::GGML_I8, {uint64_t(group.size())}, group);
+}
+
 }  // namespace nemochonk_test

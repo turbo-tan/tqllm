@@ -4,6 +4,7 @@
 #include "cpu_kquant.hpp"
 #include "expert_bank_plan.hpp"
 #include "fitq_rules.hpp"
+#include "fnt_slots.hpp"
 #include "graph_plan.hpp"
 #include "host_expert_tier_plan.hpp"
 #include "image_cache_key.hpp"
@@ -68,7 +69,10 @@ inline std::shared_ptr<const SizedSlots> nemochonk_sized_slots(const GgufTensor 
     const auto bytes = [n_expert](const GgufTensor & t, bool mixed, uint64_t slot, size_t e) {
         if (!mixed) return uint32_t(slot);
         if (int(t.slice_layouts->size()) != n_expert) throw std::invalid_argument("nemochonk: expert layouts per expert expected");
-        return uint32_t(x3_padded_slot_bytes(int(t.ne[1]), int(t.ne[0]), uint32_t((*t.slice_layouts)[e]) * 8));
+        const int rows = int(t.ne[1]), cols = int(t.ne[0]), layout = (*t.slice_layouts)[e];
+        if (t.type == GGML_FNT_SLOTS || t.type == GGML_FNT_SLOTS768)
+            return uint32_t(fnt_slot_bytes(rows, cols, layout, t.type == GGML_FNT_SLOTS ? 512 : 768));
+        return uint32_t(x3_padded_slot_bytes(rows, cols, uint32_t(layout) * 8));
     };
     std::vector<SizedSlots::Size> size;
     for (size_t e = 0; e < size_t(n_expert); ++e)

@@ -4,8 +4,11 @@
 #include "nemochonk_plan.hpp"
 
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <vector>
+
+namespace nemochonk_test { void run_nemochonk_rate_group_tests(const std::filesystem::path & dir); }  // nemochonk_rate_groups.cpp
 
 namespace {
 
@@ -1741,6 +1744,8 @@ int main() {
         check(nemochonk_fitq2_scratch_bytes(g4, cfg4, 8) == (act8_5632 + 8u * 12544u * 2u * 4u + 16u) + act8_5632,
               "nemochonk_fitq2_scratch_bytes: joined gdp_qkvg above 8192 rows reserves two splits");
     }
+
+    nemochonk_test::run_nemochonk_rate_group_tests(std::filesystem::temp_directory_path());
 
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);

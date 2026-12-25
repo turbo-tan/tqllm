@@ -143,6 +143,7 @@ one type, `[cols, rows, experts of the group]` with ascending expert ids: `blk.L
 type, `.weight.1` and `.weight.2` the narrower ones. The 1-D I8 tensor `blk.L.ffn_*_exps.weight.group` gives the group
 (0, 1, 2) of every expert; a layer with one rate has no such tensor. Gate and up have the same map, down its own; the
 tensors of one stack are in one shard. Maps that do not match the tensors are refused (tests/rate_groups.cpp).
+Architectures `qwen4exp` and `nemochonk` (up and down only, each with its own map, on the CUDA engine).
 
 The encoder (BlockLDLQ with a tail-biting Viterbi search per 128 weights, per-expert Hessians from captured routed
 inputs, `tools/convert/qwen4exp/fnt_quant.py`) and the measurements are in the [FNT guide](../guides/fnt.md). On

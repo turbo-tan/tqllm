@@ -405,7 +405,8 @@ void attach_rate_groups(GgufFile & f) {
         const std::string name = map_name.substr(0, map_name.size() - 6);
         const auto bad = [&](const std::string & why) { throw std::runtime_error("GGUF rate groups of " + name + ": " + why); };
         // the other engines take the stack's type for every expert
-        if (f.has("general.architecture") && f.str("general.architecture") != "qwen4exp") bad("only qwen4exp models can have them");
+        const std::string arch = f.has("general.architecture") ? f.str("general.architecture") : "qwen4exp";
+        if (arch != "qwen4exp" && arch != "nemochonk") bad("only qwen4exp and nemochonk models can have them");
         const auto base = f.tensors.find(name);
         if (base == f.tensors.end()) bad("the stack itself is not in this shard");
         if (map.type != GGML_I8 || map.ne.size() != 1) bad("the group map is not a 1-D I8 tensor");

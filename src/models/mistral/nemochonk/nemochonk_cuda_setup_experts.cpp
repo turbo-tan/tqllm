@@ -126,7 +126,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 for (size_t e = 0; e < t.slice_layouts->size(); ++e)
                     if (!wf->expert_layout_supported((*t.slice_layouts)[e]))
                         throw std::runtime_error("nemochonk: expert " + std::to_string(e) + " of " + tname + " is stored at " +
-                                                 std::to_string((*t.slice_layouts)[e] * 0.5).substr(0, 4) +
+                                                 std::to_string((*t.slice_layouts)[e] * (t.type == GGML_X3 ? 0.5 : 1.0)).substr(0, 4) +
                                                  " bits per weight, a width this build has no expert kernels for");
                 padded_expert_fmt = wf;
             }

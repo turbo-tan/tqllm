@@ -10,6 +10,7 @@
 #include "nemochonk_config.hpp"
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_plan.hpp"
+#include "rate_group_slots.hpp"
 
 #include <algorithm>
 #include <array>
@@ -227,6 +228,7 @@ void register_nemochonk() {
                              throw std::invalid_argument("NemoChonk: -md and --no-mtp are exclusive");
                          const auto t_load_all0 = std::chrono::steady_clock::now();
                          GgufFile g = gguf_open(m);
+                         rate_groups_as_slots(g);
                          std::string sidecar = o.draft_model;
                          if (sidecar.empty() && !o.no_mtp) {
                              const NemoChonkConfig base_cfg = nemochonk_parse_config(g);

@@ -41,21 +41,26 @@ inline FntSlot fnt_slot_header(const char * slot, size_t bytes, int rows, int co
         throw std::invalid_argument("FNT slot: the header does not match the bank");
     return h;
 }
-// One expert's stored bytes (groups of an FP16 scale + one stream per 128 weights) as a slot of `slot_bytes`.
-inline std::vector<char> fnt_slot(const char * raw, size_t raw_bytes, uint32_t type, int rows, int cols, size_t slot_bytes) {
+// Writes one expert's stored bytes (groups of an FP16 scale + one stream per 128 weights) as a slot of `slot_bytes` to `out`.
+inline void fnt_slot_write(const char * raw, size_t raw_bytes, uint32_t type, int rows, int cols, char * out, size_t slot_bytes) {
     const int group = gguf_fnt_group(type);
     if (!fnt_slots_type(type) || rows <= 0 || cols <= 0 || cols % group) throw std::invalid_argument("FNT slot: unsupported type or shape");
     const int k = gguf_fnt_kb(type);
     const size_t streams = size_t(k) * size_t(group / 16), groups = size_t(rows) * size_t(cols / group);
     if (raw_bytes != groups * (2 + streams) || slot_bytes < fnt_slot_bytes(rows, cols, k, group)) throw std::invalid_argument("FNT slot: byte count differs");
-    std::vector<char> out(slot_bytes, 0);
     const FntSlot h{fnt_slot_magic(group), uint32_t(k), uint32_t(rows), uint32_t(cols)};
-    std::memcpy(out.data(), &h, sizeof h);
-    char * w = out.data() + sizeof h, * sc = w + groups * streams;
+    std::memcpy(out, &h, sizeof h);
+    char * w = out + sizeof h, * sc = w + groups * streams;
     for (size_t g = 0; g < groups; ++g) {
         std::memcpy(sc + 2 * g, raw + g * (2 + streams), 2);
         std::memcpy(w + g * streams, raw + g * (2 + streams) + 2, streams);
     }
+    const size_t used = fnt_slot_bytes(rows, cols, k, group);
+    std::memset(out + used, 0, slot_bytes - used);
+}
+inline std::vector<char> fnt_slot(const char * raw, size_t raw_bytes, uint32_t type, int rows, int cols, size_t slot_bytes) {
+    std::vector<char> out(slot_bytes);
+    fnt_slot_write(raw, raw_bytes, type, rows, cols, out.data(), slot_bytes);
     return out;
 }
 

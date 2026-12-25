@@ -1,4 +1,4 @@
-// NemoChonk with trellis-coded experts (FNT with groups of 512 and 768, TQT, TQT3) against the same weights stored as F32, a partial
+// NemoChonk with trellis-coded experts (FNT with groups of 512 and 768, one rate or rate groups, TQT, TQT3) against the same weights stored as F32, a partial
 // bank against a full one, and the expert input capture. Part of test-nemochonk-cuda-parity (CUDA only).
 #include "nemochonk_mini_model.hpp"
 
@@ -6,6 +6,7 @@
 #include "moe_dump.hpp"
 #include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_plan.hpp"
+#include "rate_group_slots.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -191,10 +192,73 @@ void check_model(const std::filesystem::path & dir, const char * label, const Tr
     }
     CHECK(m > 0 && std::sqrt(d / m) < 1e-3);
 }
+// Up at 5 / 3 / 2 bits (groups of 768) and down at 6 / 4 / 2 (groups of 512), each with its own map, against the same weights as
+// F32: with every expert on the card, with a part of them, and with the rest in RAM.
+void check_rate_groups(const std::filesystem::path & dir) {
+    constexpr int context = 1200, block = MiniDims::moe_block, n_exp = MiniDims::n_exp, latent = 768, ff = 512;
+    const std::vector<uint32_t> ut{GGML_FNT5G768, GGML_FNT3G768, GGML_FNT2G768}, dt{GGML_FNT6G512, GGML_FNT4G512, GGML_FNT2G512};
+    const std::vector<char> um{2, 0, 1, 2, 1, 2}, dm{1, 2, 2, 0, 1, 2};
+    const auto path = [&](bool as_f32) { return dir / (as_f32 ? "nemochonk_groups_f32.gguf" : "nemochonk_groups.gguf"); };
+    for (const bool as_f32 : {false, true}) {
+        GgufWriter g = mini_nemochonk(latent, ff, context, [&](GgufWriter & gw, Rng &, const std::string & prefix) {
+            Rng own{0x7c15f39cc0605cedull};
+            const auto side = [&](const std::string & name, uint64_t cols, uint64_t rows, const std::vector<uint32_t> & types, const std::vector<char> & map) {
+                std::vector<std::vector<char>> experts;
+                std::vector<char> all;
+                for (const char m : map) {
+                    const uint32_t type = types[size_t(m)];
+                    const int group = gguf_fnt_group(type);
+                    const Trellis t{type, group, 2 + size_t(group / 16) * size_t(gguf_fnt_kb(type))};
+                    experts.push_back(random_groups(own, t, size_t(cols * rows)));
+                    const auto f = plain_f32(t, experts.back());
+                    all.insert(all.end(), f.begin(), f.end());
+                }
+                if (as_f32) gw.add_tensor(name, GGML_F32, {cols, rows, uint64_t(n_exp)}, all);
+                else add_rate_groups(gw, name, cols, rows, types, map, experts);
+            };
+            side(prefix + "ffn_up_exps.weight", latent, ff, ut, um);
+            side(prefix + "ffn_down_exps.weight", ff, latent, dt, dm);
+        });
+        g.kv_str("tqllm.fnt.code", "fnt-c2w16-v1");
+        g.write(path(as_f32));
+    }
+    GgufFile gc = gguf_open(path(false).string());
+    const GgufFile gf = gguf_open(path(true).string());
+    rate_groups_as_slots(gc);
+    const NemoChonkConfig cc = nemochonk_parse_config(gc), cf = nemochonk_parse_config(gf);
+    nemochonk_validate_schema(gc, cc);
+    const auto vram = nemochonk_plan_vram(gc, cc, context);
+    auto engine = [&](const GgufFile & g, const NemoChonkConfig & c, size_t budget) {
+        return make_nemochonk_engine(g, c, context, {0, uint32_t(c.n_layer)}, {}, budget, size_t(64) << 20, nullptr, 0,
+                                     /*enable_mtp=*/false, /*prompt_cache=*/false);
+    };
+    const std::vector<uint32_t> small = prompt_ids(150), large = prompt_ids(1100);
+    auto reference = engine(gf, cf, size_t(64) << 20);
+    const auto ref_small = logits_of(*reference, small), ref_large = logits_of(*reference, large);
+    reference.reset();
+    auto full = engine(gc, cc, size_t(64) << 20);
+    CHECK(nemochonk_bank_capacity(*full, block) == n_exp);
+    const auto full_small = logits_of(*full, small), full_large = logits_of(*full, large);
+    full.reset();
+    const double e_small = relative_error(full_small, ref_small), e_large = relative_error(full_large, ref_large);
+    std::fprintf(stderr, "nemochonk rate groups: against F32 %.5f (150 tokens) %.5f (1100 tokens)\n", e_small, e_large);
+    CHECK(e_small < 1e-2 && e_large < 1e-2);
+    for (const bool ram : {false, true}) {
+        auto part = engine(gc, cc, size_t(vram.max_expert_slot_bytes) * 3);
+        const int cap = nemochonk_bank_capacity(*part, block);
+        CHECK(cap >= MiniDims::k_used && cap < n_exp);
+        if (ram) nemochonk_fit_host_tier(*part);
+        const bool tier = static_cast<NemoChonkCuda &>(*part).bank->host_tier() != nullptr;
+        const double p_small = relative_error(logits_of(*part, small), full_small), p_large = relative_error(logits_of(*part, large), full_large);
+        std::fprintf(stderr, "nemochonk rate groups: %d of %d slots%s against all %.7f %.7f\n", cap, n_exp, tier ? ", the rest in RAM" : "", p_small, p_large);
+        CHECK(p_small < 1e-4 && p_large < 1e-4);
+    }
+}
 }  // namespace
 
 void run_nemochonk_trellis_expert_tests(const std::filesystem::path & dir) {
     const Trellis tqt{GGML_TQT, 128, 66}, tqt3{GGML_TQT3, 128, 50};
+    check_rate_groups(dir);
     auto fnt = [](uint32_t bits) { return Trellis{bits == 8 ? uint32_t(GGML_FNT8G512) : GGML_FNT4G512 + bits - 4, 512, 2 + 32 * size_t(bits)}; };
     for (uint32_t bits = 4; bits <= 8; ++bits)
         check_model(dir, ("FNT" + std::to_string(bits)).c_str(), fnt(bits), fnt(bits), 512, 512);
