@@ -85,4 +85,10 @@ std::vector<char> reorder_fitq2_payload(std::span<const char> raw,
                                         const std::vector<uint32_t> & row_order, uint64_t row_block, uint64_t row_offset,
                                         const std::vector<uint32_t> & col_order, uint64_t col_block, uint64_t col_offset);
 
+// Vertically concatenate >= 2 validated dense FITQ 2.0 FitqMat payloads (slot_bytes == 0) that share identical
+// code, cols, rot_in_log2, rot_out_log2, flags, unit, centre, and input sign bits.
+// Safe even if any part aliases `out`. Returns false (clearing `out`) if invalid, incompatible, or overflowing 32-bit header fields.
+bool try_concat_fitq2_dense_payloads(std::span<const std::span<const char>> parts,
+                                     std::vector<char> & out);
+
 }  // namespace tqllm::fitq

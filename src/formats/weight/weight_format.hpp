@@ -147,6 +147,13 @@ struct WeightFormat {
     virtual size_t a8_workspace_bytes(const Mat &, int /*tokens*/, bool /*has_shared_act*/ = false) const { return 0; }
     virtual void project_a8(const Mat &, const float * /*x*/, void * /*y*/, A8OutMode, int /*tokens*/, cudaStream_t,
                             void * /*workspace*/ = nullptr, const A8Act * /*shared_act*/ = nullptr) const;
+    // Optional fused pre-activation y = (clamp_scale > 0 ? clamp_scale * tanh(max(x, 0) / clamp_scale) : max(x, 0))^2
+    // (0 for x <= 0 or NaN) + dynamic A8 activation + dense projection. Returns false if unsupported (no GPU work launched);
+    // when supported, uses the same a8_workspace_bytes(m, tokens, false) contract as project_a8().
+    virtual bool project_a8_clamped_relu_sqr(const Mat &, const float * /*x*/, void * /*y*/, A8OutMode, int /*tokens*/,
+                                             float /*clamp_scale*/, cudaStream_t, void * /*workspace*/ = nullptr) const {
+        return false;
+    }
     // Extract a subset of rows (in caller order) from a host payload before load() (e.g. a draft-vocabulary sub-head).
     virtual std::vector<char> slice_host_rows(const char * /*raw*/, size_t /*bytes*/, const uint32_t * /*ids*/, size_t /*count*/) const;
     // Output rows ldy apart (y [n][ldy], first m.rows written); false: not supported (callers copy instead).
@@ -219,6 +226,16 @@ struct WeightFormat {
     virtual void expert_down_a8(const Mat & /*d*/, int /*rows*/, const __half * /*x*/, const A8ExpertRoutes &,
                                 A8ExpertOutput /*ed*/, bool /*bf16*/, cudaStream_t, void * /*workspace*/ = nullptr,
                                 void * /*extra_workspace*/ = nullptr) const;
+    // Optional fused pre-activation y = half((clamp_scale > 0 ? clamp_scale * tanh(max(bf16(x), 0) / clamp_scale)
+    // : max(bf16(x), 0))^2) (0 for x <= 0 or NaN, rounded to FP16) + dynamic A8 activation + routed down projection.
+    // Returns false if unsupported (no GPU work launched); uses identical workspace/extra_workspace contracts as expert_down_a8().
+    virtual bool expert_down_a8_bf16_clamped_relu_sqr(const Mat & /*d*/, int /*rows*/, const __nv_bfloat16 * /*x*/,
+                                                      float /*clamp_scale*/, const A8ExpertRoutes &,
+                                                      A8ExpertOutput /*ed*/, bool /*bf16*/, cudaStream_t,
+                                                      void * /*workspace*/ = nullptr,
+                                                      void * /*extra_workspace*/ = nullptr) const {
+        return false;
+    }
     virtual void expert_moe_a8_fused(const Mat & /*g*/, const Mat & /*u*/, const Mat & /*d*/, int /*ff*/, int /*hidden*/,
                                      const float * /*x*/, const A8ExpertRoutes &, __nv_bfloat16 * /*ed*/, cudaStream_t,
                                      void * /*gate_ws*/, void * /*down_ws*/, A8Act /*shared*/, void * /*extra_ws*/) const;

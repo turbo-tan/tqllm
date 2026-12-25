@@ -745,4 +745,97 @@ std::vector<char> reorder_fitq2_payload(std::span<const char> raw,
     return out;
 }
 
+bool try_concat_fitq2_dense_payloads(std::span<const std::span<const char>> parts,
+                                     std::vector<char> & out) {
+    if (parts.size() < 2u) {
+        out.clear();
+        return false;
+    }
+    FitqMat base{};
+    if (!try_validate_fitq2_header(parts[0].data(), parts[0].size(), 0, 0, -1, /*require_expert=*/0, base)) {
+        out.clear();
+        return false;
+    }
+    const uint32_t tile_b = fitq_tile_bytes(base.code);
+    const char * base_in_signs = parts[0].data() + sizeof(FitqMat);
+
+    struct PartInfo {
+        FitqMat hdr;
+        const char * stream = nullptr;
+        uint64_t chunk_bytes = 0;
+    };
+    std::vector<PartInfo> info(parts.size());
+    info[0] = {base, parts[0].data() + fitq_stream_offset(base, false), (uint64_t(base.rows) / 16u) * uint64_t(tile_b)};
+    uint64_t total_rows = base.rows;
+    for (size_t i = 1; i < parts.size(); ++i) {
+        FitqMat h{};
+        if (!try_validate_fitq2_header(parts[i].data(), parts[i].size(), 0, int64_t(base.cols),
+                                       int(base.code), /*require_expert=*/0, h) ||
+            h.rot_out_log2 != base.rot_out_log2 || h.unit != base.unit ||
+            std::memcmp(parts[i].data() + sizeof(FitqMat), base_in_signs, base.sign_bytes) != 0 ||
+            total_rows > uint64_t(std::numeric_limits<uint32_t>::max()) - uint64_t(h.rows)) {
+            out.clear();
+            return false;
+        }
+        total_rows += h.rows;
+        info[i] = {h, parts[i].data() + fitq_stream_offset(h, false), (uint64_t(h.rows) / 16u) * uint64_t(tile_b)};
+    }
+
+    const bool has_out = base.rot_out_log2 != 0;
+    const uint64_t row_scale_b = total_rows * 4u;
+    const uint64_t out_sign_b = has_out ? (total_rows / 8u) : 0u;
+    const uint64_t kt = uint64_t(base.cols) / 16u;
+    const uint64_t total_nt = total_rows / 16u;
+    if (row_scale_b > std::numeric_limits<uint32_t>::max() ||
+        out_sign_b > std::numeric_limits<uint32_t>::max() ||
+        kt > (uint64_t(std::numeric_limits<uint32_t>::max()) / uint64_t(tile_b)) / total_nt) {
+        out.clear();
+        return false;
+    }
+    const uint64_t stream_b = kt * total_nt * uint64_t(tile_b);
+
+    FitqMat merged = base;
+    merged.rows = uint32_t(total_rows);
+    merged.row_scale_bytes = uint32_t(row_scale_b);
+    merged.out_sign_bytes = uint32_t(out_sign_b);
+    merged.stream_bytes = uint32_t(stream_b);
+    merged.slot_bytes = 0;
+
+    const uint64_t st_off = fitq_stream_offset(merged, false);
+    if (st_off > std::numeric_limits<size_t>::max() - stream_b) {
+        out.clear();
+        return false;
+    }
+    // Build into a fresh buffer so callers may safely pass spans aliasing `out`.
+    std::vector<char> tmp(size_t(st_off + stream_b));
+    std::memcpy(tmp.data(), &merged, sizeof(merged));
+    std::memcpy(tmp.data() + sizeof(FitqMat), base_in_signs, merged.sign_bytes);
+
+    const uint64_t sr_dst_base = sizeof(FitqMat) + uint64_t(merged.sign_bytes);
+    const uint64_t out_dst_base = sr_dst_base + row_scale_b;
+    uint64_t sr_pos = 0, os_pos = 0;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const auto & h = info[i].hdr;
+        const char * src = parts[i].data();
+        const uint64_t sr_src = sizeof(FitqMat) + uint64_t(h.sign_bytes);
+        std::memcpy(tmp.data() + sr_dst_base + sr_pos, src + sr_src, h.row_scale_bytes);
+        sr_pos += h.row_scale_bytes;
+        if (has_out) {
+            std::memcpy(tmp.data() + out_dst_base + os_pos, src + sr_src + h.row_scale_bytes, h.out_sign_bytes);
+            os_pos += h.out_sign_bytes;
+        }
+    }
+
+    char * dst = tmp.data() + st_off;
+    for (uint64_t k = 0; k < kt; ++k) {
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const uint64_t cb = info[i].chunk_bytes;
+            std::memcpy(dst, info[i].stream + k * cb, size_t(cb));
+            dst += cb;
+        }
+    }
+    out = std::move(tmp);
+    return true;
+}
+
 }  // namespace tqllm::fitq

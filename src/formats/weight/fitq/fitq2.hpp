@@ -128,6 +128,7 @@ void v2_mma_fq6(const Mat &, A8Act, int tokens, int tile, int splits, float * ac
                 void * out, A8OutMode mode, cudaStream_t);
 
 void v2_activate(const Mat &, const float * x, int tokens, A8Act act, cudaStream_t);
+void v2_activate_clamped_relu_sqr(const Mat &, const float * x, float clamp_scale, int tokens, A8Act act, cudaStream_t);
 void v2_activate_h(const Mat &, const __half * x, int tokens, A8Act act, cudaStream_t);
 void v2_epilogue(const Mat &, const float * accum, void * out, A8OutMode mode, int tokens, int splits, cudaStream_t);
 void v2_dequantize(const Mat &, __half * out, cudaStream_t);
@@ -139,6 +140,9 @@ void v2_expert_gateup_a8(const Mat & g, const Mat & u, int rows, const float * x
 void v2_expert_down_a8(const Mat & d, int rows, const __half * x, const A8ExpertRoutes & routes,
                        A8ExpertOutput ed, bool bf16, cudaStream_t s,
                        void * workspace = nullptr, void * extra_workspace = nullptr);
+void v2_expert_down_a8_bf16_clamped_relu_sqr(const Mat & d, int rows, const __nv_bfloat16 * x, float clamp_scale,
+                                             const A8ExpertRoutes & routes, A8ExpertOutput ed, bool bf16,
+                                             cudaStream_t s, void * workspace = nullptr, void * extra_workspace = nullptr);
 void v2_expert_project_h(const Mat & m, int rows, const __half * x, const A8ExpertRoutes & routes,
                          __nv_bfloat16 * y, bool per_assignment, cudaStream_t s);
 

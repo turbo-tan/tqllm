@@ -33,6 +33,7 @@ __device__ __forceinline__ const FitqSlot & v2_slot_header(V2BankRef bank, int s
 }
 
 __device__ __forceinline__ void v2_check_slot(const FitqSlot & h, int rows, int cols, uint32_t slot_bytes) {
+    int bad = 0;
     if (threadIdx.x == 0) {
         const bool code_ok = (h.code == 3u || h.code == 5u || h.code == kFitqCodeFq6);
         const bool rot_ok = (h.rot_in_log2 == 7u) && (h.rot_out_log2 == 0u || h.rot_out_log2 == 7u);
@@ -41,17 +42,17 @@ __device__ __forceinline__ void v2_check_slot(const FitqSlot & h, int rows, int 
         const uint64_t want_stream =
             code_ok ? (uint64_t(rows >> 4) * uint64_t(cols >> 4) * uint64_t(fitq_tile_bytes(h.code))) : 0ull;
         const uint64_t end_off = fitq_stream_offset(h, false) + want_stream;
-        if (slot_bytes == 0u || (slot_bytes & 63u) != 0u || h.magic != 0x51544946u || !code_ok || !rot_ok ||
-            h.flags != want_flags || h.rows != uint32_t(rows) || h.cols != uint32_t(cols) ||
-            h.slot_bytes != slot_bytes || h.sign_bytes != uint32_t(cols >> 3) ||
-            uint64_t(h.row_scale_bytes) != uint64_t(rows) * 4ull || h.out_sign_bytes != want_out_signs ||
-            uint64_t(h.stream_bytes) != want_stream || end_off > uint64_t(slot_bytes) ||
-            !isfinite(h.unit) || h.unit <= 0.f || h.centre != fitq_code_centre(h.code)) {
-            __trap();
-        }
+        bad = (slot_bytes == 0u || (slot_bytes & 63u) != 0u || h.magic != 0x51544946u || !code_ok || !rot_ok ||
+               h.flags != want_flags || h.rows != uint32_t(rows) || h.cols != uint32_t(cols) ||
+               h.slot_bytes != slot_bytes || h.sign_bytes != uint32_t(cols >> 3) ||
+               uint64_t(h.row_scale_bytes) != uint64_t(rows) * 4ull || h.out_sign_bytes != want_out_signs ||
+               uint64_t(h.stream_bytes) != want_stream || end_off > uint64_t(slot_bytes) ||
+               !isfinite(h.unit) || h.unit <= 0.f || h.centre != fitq_code_centre(h.code))
+                  ? 1
+                  : 0;
     }
-    // Reconverge warp 0 so subsequent warp shuffles stay inline without divergent-call overhead or spills.
-    __syncwarp();
+    // Warp-uniform trap in warp 0 preserves convergence analysis so downstream shuffles stay inline without spills.
+    if (threadIdx.x < 32u && __shfl_sync(0xffffffffu, bad, 0)) __trap();
 }
 
 __device__ __forceinline__ Mat v2_checked_slot_matrix(
@@ -133,11 +134,11 @@ __global__ void fitq2_build_tiles_k(A8ExpertRoutes routes, int4 * tiles, int * t
 }
 
 // Block-128 activation for routed experts: 4 warps/CTA = 512 cols/CTA, zero shared memory.
-template<class T>
+template<class T, V2PreAct PreAct = V2PreAct::None>
 __global__ void __launch_bounds__(128) fitq2_expert_act_k(
     Mat b0, Mat b1, int rows, const T * __restrict__ input, A8ExpertRoutes routes,
     const int2 * __restrict__ active_assigns, const int * __restrict__ active_count,
-    bool per_assignment, A8Act act0, A8Act act1, int y0) {
+    bool per_assignment, A8Act act0, A8Act act1, int y0, float clamp_scale) {
     const int nb = b0.cols >> 7;
     const int b = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
     if (b >= nb) return;
@@ -156,8 +157,8 @@ __global__ void __launch_bounds__(128) fitq2_expert_act_k(
     const auto & h = v2_slot_header(bank, slot);
     v2_check_slot(h, rows, bank.cols, bank.layout);
     const int row = per_assignment ? assignment : assignment / routes.topk;
-    v2_activate_block128(input + size_t(row) * size_t(bank.cols), b, nb, in_signs(h),
-                         blockIdx.z ? act1 : act0, idx, int(threadIdx.x) & 31);
+    v2_activate_block128<T, PreAct>(input + size_t(row) * size_t(bank.cols), b, nb, in_signs(h),
+                                    blockIdx.z ? act1 : act0, idx, int(threadIdx.x) & 31, clamp_scale);
 }
 
 // ---- Flat decode path (routes.counts == nullptr, !routes.dedup) ----
@@ -585,23 +586,54 @@ void check_v2_output_ptrs(const A8ExpertOutput & out, bool bf16) {
         throw std::invalid_argument("FITQ2 experts: null or misaligned output pointer");
 }
 
-template<class T>
+template<class T, V2PreAct PreAct = V2PreAct::None>
 void launch_v2_expert_act(const Mat & b0, const Mat & b1, int rows, const T * input,
                           const A8ExpertRoutes & routes, const int2 * active_assigns, const int * active_count,
-                          bool per_assignment, A8Act act0, A8Act act1, int total_y, int projections, cudaStream_t s) {
+                          bool per_assignment, A8Act act0, A8Act act1, int total_y, int projections, cudaStream_t s,
+                          float clamp_scale = 0.0f) {
     const int gx = ((b0.cols >> 7) + 3) / 4;
     for (int y0 = 0; y0 < total_y; y0 += kMaxGridY) {
         const int ny = std::min(kMaxGridY, total_y - y0);
-        fitq2_expert_act_k<T><<<dim3(gx, ny, projections), 128, 0, s>>>(
-            b0, b1, rows, input, routes, active_assigns, active_count, per_assignment, act0, act1, y0);
+        fitq2_expert_act_k<T, PreAct><<<dim3(gx, ny, projections), 128, 0, s>>>(
+            b0, b1, rows, input, routes, active_assigns, active_count, per_assignment, act0, act1, y0, clamp_scale);
     }
     check_cuda(cudaGetLastError());
 }
 
-template<class T>
-void v2_project(const Mat & b0, const Mat & b1, int rows, const T * input, const A8ExpertRoutes & routes,
-                A8ExpertOutput o0, A8ExpertOutput o1, bool bf16, bool per_assignment, cudaStream_t s,
-                void * workspace, A8Act shared, void * extra_workspace) {
+enum class V2ExpertActKind : uint8_t {
+    F32 = 0,
+    F16 = 1,
+    Bf16ClampedReluSqrF16 = 2,
+};
+
+void dispatch_v2_expert_act(const Mat & b0, const Mat & b1, int rows, const void * input, V2ExpertActKind act_kind,
+                            const A8ExpertRoutes & routes, const int2 * active_assigns, const int * active_count,
+                            bool per_assignment, A8Act act0, A8Act act1, int total_y, int projections,
+                            cudaStream_t s, float clamp_scale) {
+    switch (act_kind) {
+        case V2ExpertActKind::F32:
+            launch_v2_expert_act<float, V2PreAct::None>(
+                b0, b1, rows, static_cast<const float *>(input), routes, active_assigns, active_count,
+                per_assignment, act0, act1, total_y, projections, s, 0.0f);
+            return;
+        case V2ExpertActKind::F16:
+            launch_v2_expert_act<__half, V2PreAct::None>(
+                b0, b1, rows, static_cast<const __half *>(input), routes, active_assigns, active_count,
+                per_assignment, act0, act1, total_y, projections, s, 0.0f);
+            return;
+        case V2ExpertActKind::Bf16ClampedReluSqrF16:
+            launch_v2_expert_act<__nv_bfloat16, V2PreAct::ClampedReluSqrF16>(
+                b0, b1, rows, static_cast<const __nv_bfloat16 *>(input), routes, active_assigns, active_count,
+                per_assignment, act0, act1, total_y, projections, s, clamp_scale);
+            return;
+    }
+    throw std::invalid_argument("FITQ2 experts: unknown activation kind");
+}
+
+void v2_project(const Mat & b0, const Mat & b1, int rows, const void * input, V2ExpertActKind act_kind,
+                const A8ExpertRoutes & routes, A8ExpertOutput o0, A8ExpertOutput o1, bool bf16,
+                bool per_assignment, cudaStream_t s, void * workspace, A8Act shared,
+                void * extra_workspace, float clamp_scale = 0.0f) {
     if (routes.tokens == 0 || (routes.counts && routes.slot_count == 0)) return;
     if (rows <= 0 || (rows & 127) != 0 || routes.tokens < 0 || routes.topk <= 0 ||
         (!shared.q && !input) ||
@@ -618,10 +650,13 @@ void v2_project(const Mat & b0, const Mat & b1, int rows, const T * input, const
     if (routes.shared_row_map && (!routes.counts || !shared.q ||
                                   (reinterpret_cast<uintptr_t>(routes.shared_row_map) & 3u) != 0u))
         throw std::invalid_argument("FITQ2 experts: shared_row_map requires grouped routes, shared A8, and 4B alignment");
+    const int64_t a64 = int64_t(routes.tokens) * int64_t(routes.topk);
+    if (a64 > std::numeric_limits<int>::max())
+        throw std::invalid_argument("FITQ2 experts: assignment count overflows int32");
     require_v2_s8("FITQ2 experts");
 
     const int projections = b1.p ? 2 : 1;
-    const int a = routes.size(), cols = b0.cols;
+    const int a = int(a64), cols = b0.cols;
     auto a0 = shared, a1 = shared;
 
     if (routes.counts) {
@@ -644,8 +679,8 @@ void v2_project(const Mat & b0, const Mat & b1, int rows, const T * input, const
         if (!shared.q) {
             a0 = make_v2_act_view(act_ws.as<char>(), cols, bounds.active);
             if (b1.p) a1 = make_v2_act_view(act_ws.as<char>() + act_bytes, cols, bounds.active);
-            launch_v2_expert_act(b0, b1, rows, input, routes, active_dev, counts_dev + 1,
-                                 per_assignment, a0, a1, bounds.active, projections, s);
+            dispatch_v2_expert_act(b0, b1, rows, input, act_kind, routes, active_dev, counts_dev + 1,
+                                   per_assignment, a0, a1, bounds.active, projections, s, clamp_scale);
         }
         const int gy = rows / kV2RowTile;
         if (gy > kMaxGridY) throw std::invalid_argument("FITQ2 experts: row count exceeds gridDim.y");
@@ -668,7 +703,8 @@ void v2_project(const Mat & b0, const Mat & b1, int rows, const T * input, const
     if (!shared.q) {
         a0 = make_v2_act_view(act_ws.as<char>(), cols, a);
         if (b1.p) a1 = make_v2_act_view(act_ws.as<char>() + act_bytes, cols, a);
-        launch_v2_expert_act(b0, b1, rows, input, routes, nullptr, nullptr, per_assignment, a0, a1, a, projections, s);
+        dispatch_v2_expert_act(b0, b1, rows, input, act_kind, routes, nullptr, nullptr, per_assignment, a0, a1, a,
+                               projections, s, clamp_scale);
     }
 
     const int splits = v2_decode_splits(rows, cols, a, projections);
@@ -740,17 +776,24 @@ void v2_expert_gateup_a8(const Mat & g, const Mat & u, int rows, const float * x
     const Mat & b1 = (g.p && u.p) ? u : Mat{};
     const A8ExpertOutput o0 = g.p ? eg : eu;
     const A8ExpertOutput o1 = (g.p && u.p) ? eu : A8ExpertOutput{};
-    v2_project(b0, b1, rows, x, routes, o0, o1, bf16, false, s, workspace, shared, extra_workspace);
+    v2_project(b0, b1, rows, x, V2ExpertActKind::F32, routes, o0, o1, bf16, false, s, workspace, shared, extra_workspace);
 }
 
 void v2_expert_down_a8(const Mat & d, int rows, const __half * x, const A8ExpertRoutes & routes,
                        A8ExpertOutput ed, bool bf16, cudaStream_t s, void * workspace, void * extra_workspace) {
-    v2_project(d, {}, rows, x, routes, ed, {}, bf16, true, s, workspace, {}, extra_workspace);
+    v2_project(d, {}, rows, x, V2ExpertActKind::F16, routes, ed, {}, bf16, true, s, workspace, {}, extra_workspace);
+}
+
+void v2_expert_down_a8_bf16_clamped_relu_sqr(const Mat & d, int rows, const __nv_bfloat16 * x, float clamp_scale,
+                                             const A8ExpertRoutes & routes, A8ExpertOutput ed, bool bf16,
+                                             cudaStream_t s, void * workspace, void * extra_workspace) {
+    v2_project(d, {}, rows, x, V2ExpertActKind::Bf16ClampedReluSqrF16,
+               routes, ed, {}, bf16, true, s, workspace, {}, extra_workspace, clamp_scale);
 }
 
 void v2_expert_project_h(const Mat & m, int rows, const __half * x, const A8ExpertRoutes & routes,
                          __nv_bfloat16 * y, bool per_assignment, cudaStream_t s) {
-    v2_project(m, {}, rows, x, routes, {y}, {}, true, per_assignment, s, nullptr, {}, nullptr);
+    v2_project(m, {}, rows, x, V2ExpertActKind::F16, routes, {y}, {}, true, per_assignment, s, nullptr, {}, nullptr);
 }
 
 } // namespace tqllm::fitq
