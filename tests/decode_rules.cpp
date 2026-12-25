@@ -818,6 +818,9 @@ int main() {
         const uint64_t G = uint64_t(1) << 30, rows = 8192, kv = 24576;
         check(prompt_host_bytes(131072, rows, kv, 32768) == 131072 * rows + 98304 * kv && prompt_host_bytes(32768, rows, kv, 32768) == 32768 * rows &&
               prompt_host_bytes(131072, rows, kv, 0) == 131072 * rows, "prompt host bytes: rows + the K/V tail past 32K");
+        check(tile_full_banks(true, false, false, true) && !tile_full_banks(true, true, false, true) && !tile_full_banks(false, false, false, true) &&
+              !tile_full_banks(true, false, true, true) && !tile_full_banks(true, false, false, false),
+              "full banks are tiled once: never when the host tier filled them tiled");
         check(host_tier_chunks(G * 3) == 10 && host_tier_chunks(0) == 4, "elastic chunks: buffers + 2 GB in 512 MB chunks");
         check(warm_host_tier(24569, 24576) && !warm_host_tier(8441, 24576) && warm_host_tier(22119, 24576) && !warm_host_tier(22118, 24576),
               "the tier is filled at start only when it holds 90 % of the experts (64 GB yes, 31 GB no)");
