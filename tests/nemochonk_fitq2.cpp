@@ -201,7 +201,7 @@ void test_mixed_expert_cache_layer_ff() {
     std::printf("  mixed_expert_cache set_layer_ff OK\n");
 }
 
-GgufFile make_synthetic_fitq2_nemochonk() {
+GgufFile make_synthetic_fitq2_nemochonk(bool all_shared_in = false) {
     constexpr int V = 256, D = 256, S = 3, nh = 2, nkv = 1, hd = 128;
     constexpr int ih = 2, id = 16, itk = 4;
     constexpr int gh = 4, gdk = 32, gdv = 32, ginner = gh * gdv, gr = 3, gck = 4;
@@ -388,7 +388,7 @@ GgufFile make_synthetic_fitq2_nemochonk() {
             add_vec(pl + "ffn_routed_norm.weight", latent, 1.0f, 0.05f);
             add_fitq2(pl + "ffn_up_shexp.weight", GGML_FITQ2_FQ5, ff_sh, D, true);
             add_fitq2(pl + "ffn_down_shexp.weight", GGML_FITQ2_FQ5, D, ff_sh, true);
-            add_fitq2_experts(pl, ff_exp_per_layer[b], /*emit_shared_in=*/b != 3);
+            add_fitq2_experts(pl, ff_exp_per_layer[b], /*emit_shared_in=*/all_shared_in || b != 3);
         }
     }
 
@@ -577,6 +577,32 @@ void test_fitq2_nemochonk_end_to_end() {
                     msw.cosine, msw.rel_rmse, t_sw, t_sw_ref);
         CHK(msw_pf.cosine > 0.999999 && msw_pf.max_abs == 0.0 && t_sw == t_sw_full);
         CHK(msw.cosine > 0.999 && msw.rel_rmse < 0.03 && t_sw == t_sw_ref);
+
+        // 4b2. All-shared FITQ2 super-window (arena whole_a8, whole_lat_h==nullptr) + skip_final_moe parity!
+        {
+            GgufFile g_all = make_synthetic_fitq2_nemochonk(/*all_shared_in=*/true);
+            const NemoChonkConfig cfg_all = nemochonk_parse_config(g_all);
+            NemoChonkCuda gpu_all_ref(g_all, cfg_all, 256, {0, uint32_t(cfg_all.n_layer)}, nullptr,
+                                      size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+            NemoChonkCuda gpu_all_sw(g_all, cfg_all, 256, {0, uint32_t(cfg_all.n_layer)}, nullptr,
+                                     part_budget, size_t(64) << 20, nullptr, 0, false, false);
+            for (int mi = 0; mi < 3; ++mi) CHK(gpu_all_sw.moe_a8_in_desc[size_t(mi)].meta != nullptr);
+            const uint32_t t_a_ref = gpu_all_ref.forward(sw_p.data(), 0, int(sw_p.size()), true, nullptr, true, false, false);
+            const auto log_a_ref = download_logits(gpu_all_ref);
+            const uint32_t t_a_sw = gpu_all_sw.prefill_super_window(sw_p.data(), 0, int(sw_p.size()), true, false, false, false);
+            const auto log_a_sw = download_logits(gpu_all_sw);
+            const auto ma = compare_vecs(log_a_ref, log_a_sw);
+            CHK(ma.cosine > 0.999 && ma.rel_rmse < 0.03 && t_a_sw == t_a_ref);
+
+            // do_sample=false, ingest_mtp=false exercises skip_final_moe==true on the last MoE layer, followed by step().
+            (void)gpu_all_sw.prefill_super_window(sw_p.data(), 0, int(sw_p.size()) - 1, false, false, false, false);
+            const uint32_t t_skip = gpu_all_sw.step(sw_p.back(), uint32_t(sw_p.size() - 1), true, nullptr);
+            const auto log_skip = download_logits(gpu_all_sw);
+            const auto ms = compare_vecs(log_a_ref, log_skip);
+            std::printf("  all-shared FITQ2 arena_a8 SW + skip_final_moe (W=72): sw_cos=%.6f skip_cos=%.6f tok=%u/%u/%u\n",
+                        ma.cosine, ms.cosine, t_a_ref, t_a_sw, t_skip);
+            CHK(ms.cosine > 0.999 && ms.rel_rmse < 0.03 && t_skip == t_a_ref);
+        }
 
         // 4c. Partial-VRAM PerLayerGraphRunner decode + verify parity vs eager (decode_graph_stats stays 0, layer_graph_stats replays > 0).
         NemoChonkCuda gpu_peag(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,

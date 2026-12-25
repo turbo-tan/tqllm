@@ -900,13 +900,14 @@ bool NemoChonkCuda::drain_streams() noexcept {
     const auto main_err = stream ? cudaStreamSynchronize(stream.get()) : cudaSuccess;
     const auto miss_err = bank_miss_stream ? cudaStreamSynchronize(bank_miss_stream)
                                            : (miss_stream ? cudaStreamSynchronize(miss_stream.get()) : cudaSuccess);
+    const auto d2h_err = d2h_stream ? cudaStreamSynchronize(d2h_stream.get()) : cudaSuccess;
     const bool drip_ok = bank ? bank->quiesce_drip_noexcept() : true;
     cpu_out_up.settle();
     mtp_embed_up.settle();
     graph_pos_up.settle();
     for (auto & f : lot_slots_up) f.settle();
     for (auto & f : x3_dedup_up) f.settle();
-    return main_err == cudaSuccess && miss_err == cudaSuccess && drip_ok;
+    return main_err == cudaSuccess && miss_err == cudaSuccess && d2h_err == cudaSuccess && drip_ok;
 }
 
 void NemoChonkCuda::clear_pending_verify() noexcept {
