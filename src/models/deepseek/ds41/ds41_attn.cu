@@ -56,7 +56,8 @@ __device__ __forceinline__ int lower_bound_dev(const int * arr, int n, int val) 
 __device__ void radix_topk_threshold(const float * arr, int N, int K, uint32_t * hist,
                                      uint32_t & thresh_out, int & eq_take_out,
                                      const int * active_blks = nullptr, int blk_size = 0,
-                                     int valid_len_cap = 0) {
+                                     int valid_len_cap = 0, const uint8_t * cand_mask_row = nullptr,
+                                     int max_blocks_stride = 0) {
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_mask;
     __shared__ uint32_t s_warp[8];
@@ -75,7 +76,8 @@ __device__ void radix_topk_threshold(const float * arr, int N, int K, uint32_t *
     }
     __syncthreads();
 
-    const bool blk8 = (active_blks != nullptr && blk_size == 8);
+    const bool is_blk8 = (blk_size == 8);
+    const bool blk8 = (active_blks != nullptr && is_blk8);
     for (int shift = 24; shift >= 0; shift -= 8) {
         hist[tid] = 0u;
         __syncthreads();
@@ -92,7 +94,12 @@ __device__ void radix_topk_threshold(const float * arr, int N, int K, uint32_t *
                     ? (blk8 ? ((active_blks[i >> 3] << 3) | (i & 7))
                             : (active_blks[i / blk_size] * blk_size + (i % blk_size)))
                     : i;
-                const float val = (active_blks && src_k >= valid_len_cap) ? -INFINITY : arr[src_k];
+                bool masked_out = false;
+                if (!active_blks && cand_mask_row && blk_size > 0) {
+                    const int blk = is_blk8 ? (src_k >> 3) : (src_k / blk_size);
+                    masked_out = (blk >= max_blocks_stride || !cand_mask_row[blk]);
+                }
+                const float val = ((active_blks && src_k >= valid_len_cap) || masked_out) ? -INFINITY : arr[src_k];
                 const uint32_t u = float_to_sortable_u32(val);
                 if ((u & msk) == pref) {
                     active = true;
@@ -322,9 +329,15 @@ __global__ void k_idx_cand_blocks(const float * scores, float * bmax_buf, uint8_
     const float * sc = scores + size_t(t) * max_valid_stride;
     float * bmax = bmax_buf + size_t(t) * size_t(bmax_stride);
 
+    const bool blk8_aligned = (cand_blk_size == 8) && ((reinterpret_cast<uintptr_t>(sc) & 15u) == 0u);
     for (int b = threadIdx.x; b < nb; b += 256) {
         if (b == nb - 1) {
             bmax[b] = INFINITY;  // force newest visible block
+        } else if (blk8_aligned) {
+            const float4 * p4 = reinterpret_cast<const float4 *>(sc + (b << 3));
+            const float4 a = p4[0], c = p4[1];
+            bmax[b] = fmaxf(fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w)),
+                            fmaxf(fmaxf(c.x, c.y), fmaxf(c.z, c.w)));
         } else {
             float m = -INFINITY;
             const int end = min(valid_len, (b + 1) * cand_blk_size);
@@ -366,7 +379,8 @@ __global__ void k_idx_cand_blocks(const float * scores, float * bmax_buf, uint8_
 
 __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_count_out,
                            int top_k, int ratio, int pos0, int max_valid_stride, const int * d_pos,
-                           const uint8_t * cand_blk_in, int cand_blk_size, int max_blocks_stride) {
+                           const uint8_t * cand_blk_in, int cand_blk_size, int max_blocks_stride,
+                           bool mask_unwritten = false) {
     constexpr int kHist12 = 4096;
     constexpr int kMaxBinCand = 2048;
     constexpr int kMaxFastTopK = 1024;
@@ -404,8 +418,10 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
     const int * use_active = nullptr;
     int scan_N = valid_len;
     int n_act = 0;
-    if (cand_blk_in && cand_blk_size > 0 && max_blocks_stride > 0) {
-        const uint8_t * crow = cand_blk_in + size_t(t) * size_t(max_blocks_stride);
+    const uint8_t * crow = (cand_blk_in && cand_blk_size > 0 && max_blocks_stride > 0)
+        ? (cand_blk_in + size_t(t) * size_t(max_blocks_stride))
+        : nullptr;
+    if (crow) {
         const int nb = min(max_blocks_stride, (valid_len + cand_blk_size - 1) / cand_blk_size);
         bool overflow = false;
         for (int base = 0; base < nb; base += 256) {
@@ -435,12 +451,20 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
 
     const float * sc = scores + size_t(t) * max_valid_stride;
     const bool blk8 = (use_active != nullptr && cand_blk_size == 8);
+    auto read_sc = [&](int k) -> float {
+        if (k >= valid_len) return -INFINITY;
+        if (!use_active && mask_unwritten && crow) {
+            const int b = (cand_blk_size == 8) ? (k >> 3) : (k / cand_blk_size);
+            if (b >= max_blocks_stride || !crow[b]) return -INFINITY;
+        }
+        return sc[k];
+    };
     if (k_take <= kMaxFastTopK) {
         for (int b = tid; b < kHist12; b += 256) s_u.hist12[b] = 0u;
         __syncthreads();
 
         const bool sc_aligned = (reinterpret_cast<uintptr_t>(sc) & 15u) == 0u;
-        if (!use_active && sc_aligned) {
+        if (!use_active && !mask_unwritten && sc_aligned) {
             const int n_vec4 = scan_N >> 2;
             const float4 * sc4 = reinterpret_cast<const float4 *>(sc);
             for (int vi = tid; vi < n_vec4; vi += 256) {
@@ -477,7 +501,7 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
                     ? (blk8 ? ((use_active[i >> 3] << 3) | (i & 7))
                             : (use_active[i / cand_blk_size] * cand_blk_size + (i % cand_blk_size)))
                     : i;
-                const float val = (use_active && src_k >= valid_len) ? -INFINITY : sc[src_k];
+                const float val = read_sc(src_k);
                 atomicAdd(&s_u.hist12[float_to_sortable_u32(val) >> 20], 1u);
             }
         }
@@ -546,7 +570,7 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
                                     : (use_active[idx / cand_blk_size] * cand_blk_size + (idx % cand_blk_size)))
                             : idx;
                         if (k < valid_len) {
-                            const uint32_t u = float_to_sortable_u32(sc[k]);
+                            const uint32_t u = float_to_sortable_u32(read_sc(k));
                             const uint32_t b12 = u >> 20;
                             if (b12 >= uint32_t(bin_t)) {
                                 us[sub] = u;
@@ -691,13 +715,16 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
 
     uint32_t thresh = 0u;
     int eq_take = 0;
-    radix_topk_threshold(sc, scan_N, k_take, hist, thresh, eq_take, use_active, cand_blk_size, valid_len);
+    const uint8_t * fb_mask = mask_unwritten ? crow : nullptr;
+    radix_topk_threshold(sc, scan_N, k_take, hist, thresh, eq_take, use_active, cand_blk_size, valid_len,
+                         fb_mask, max_blocks_stride);
     if (use_active && thresh <= float_to_sortable_u32(-INFINITY)) {
         use_active = nullptr;
         scan_N = valid_len;
         // The retry reinitializes the radix helper's shared state.
         __syncthreads();
-        radix_topk_threshold(sc, scan_N, k_take, hist, thresh, eq_take);
+        radix_topk_threshold(sc, scan_N, k_take, hist, thresh, eq_take, nullptr, cand_blk_size, valid_len,
+                             fb_mask, max_blocks_stride);
     }
 
     const bool fallback_blk8 = (use_active != nullptr && cand_blk_size == 8);
@@ -711,7 +738,7 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
                              : (use_active[idx / cand_blk_size] * cand_blk_size + (idx % cand_blk_size)))
             : idx;
         const bool valid_k = in_range && (k < valid_len);
-        const uint32_t u = valid_k ? float_to_sortable_u32(sc[k]) : 0u;
+        const uint32_t u = valid_k ? float_to_sortable_u32(read_sc(k)) : 0u;
         const int is_gt = valid_k && (u > thresh);
         const int is_eq = valid_k && (u == thresh);
         int eq_off = 0;
@@ -834,8 +861,11 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
                          bool is_cand_src, bool use_cand_mask, int ratio, int pos0,
                          int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s,
                          int bmax_stride, bool ik_fp4, bool iq_fp4,
-                         const int * d_pos, int max_valid_cap, const __half * ik_f16) {
+                         const int * d_pos, int max_valid_cap, const __half * ik_f16,
+                         bool skip_masked_writes) {
     if (T <= 0) return;
+    if (use_cand_mask && !cand_blk_in)
+        throw std::invalid_argument("ds41_indexer_select: use_cand_mask requires cand_blk_in");
     if (ik_fp4 && (idx_d <= 0 || (idx_d % 32) != 0))
         throw std::runtime_error("ds41_indexer_select: ik_fp4 requires idx_d multiple of 32");
     const int max_valid = (d_pos && max_valid_cap > 0) ? max_valid_cap : (pos0 + T) / ratio;
@@ -849,12 +879,15 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
         if (need_blocks > size_t(max_blocks_stride) || need_blocks > size_t(bm_stride))
             throw std::runtime_error("ds41_indexer_select: candidate blocks exceed stride");
     }
+    const bool allow_skip_masked =
+        skip_masked_writes && use_cand_mask && !is_cand_src && cand_blk_in != nullptr &&
+        cand_blk_size > 0 && max_blocks_stride > 0;
     if (max_valid > 0 && (is_cand_src || max_valid > top_k)) {
         if (!(ik_fp4 && iq_fp4 &&
               ds41_idx_score_tc_fp4(iq, iw, ik_cache, cand_blk_in, scores_scratch,
                                     idx_h, idx_d, cand_blk_size, use_cand_mask,
                                     ratio, pos0, max_valid, max_valid_stride, max_blocks_stride, T, s, d_pos,
-                                    ik_f16))) {
+                                    ik_f16, allow_skip_masked))) {
             if (d_pos)
                 throw std::logic_error("ds41_indexer_select: d_pos requires TC FP4 indexer path");
             const int warps_per_blk = 4;
@@ -889,9 +922,17 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
                                                       cand_blk_size, cand_top_k_blocks, ratio, pos0,
                                                       max_valid_stride, max_blocks_stride, bm_stride, d_pos);
     }
+    // When this layer produces cand_blk_out (is_cand_src, unmasked) with cand_top_k_blocks > top_k
+    // (at most top_k - 1 strictly better blocks + the top_k-th key's block + 1 forced newest block = top_k + 1)
+    // and <= 2048 (active_blks cap), the exact top_k keys (including lowest-index tie breaks) are guaranteed to lie
+    // inside cand_blk_out whenever >= top_k keys exceed -inf; k_idx_topk falls back to the full row otherwise.
+    const bool reuse_cand_out = is_cand_src && !use_cand_mask && cand_blk_out != nullptr && cand_blk_size > 0 &&
+                                cand_top_k_blocks > top_k && cand_top_k_blocks <= 2048;
+    const uint8_t * topk_cand_mask = use_cand_mask ? cand_blk_in : (reuse_cand_out ? cand_blk_out : nullptr);
     k_idx_topk<<<unsigned(T), 256, 0, s>>>(scores_scratch, topk_out, topk_count_out,
                                            top_k, ratio, pos0, max_valid_stride, d_pos,
-                                           use_cand_mask ? cand_blk_in : nullptr, cand_blk_size, max_blocks_stride);
+                                           topk_cand_mask, cand_blk_size, max_blocks_stride,
+                                           allow_skip_masked);
 }
 
 void ds41_sparse_attn(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
