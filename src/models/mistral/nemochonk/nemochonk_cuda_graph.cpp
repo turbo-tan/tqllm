@@ -32,22 +32,16 @@ bool NemoChonkCuda::graph_trace_on() noexcept {
     return on;
 }
 
-void NemoChonkCuda::drain_or_fail() noexcept {
-    if (!drain_streams()) {
-        unusable = true;
-        if (tp) tp->shutdown();
-    }
-}
-
-size_t NemoChonkCuda::layer_graph_live_count(bool include_mtp) const noexcept {
+size_t NemoChonkCuda::layer_graph_live_count() const noexcept {
     size_t live = 0;
-    for_each_layer_slot(decode_graphs, include_mtp, [&](const auto & sl) noexcept { live += size_t(sl.live()); });
+    for_each_layer_slot(decode_graphs, /*include_mtp=*/true,
+                        [&](const auto & sl) noexcept { live += size_t(sl.live()); });
     return live;
 }
 
-void NemoChonkCuda::clear_layer_graphs(bool include_mtp) noexcept {
+void NemoChonkCuda::clear_layer_graphs() noexcept {
     size_t live = 0;
-    for_each_layer_slot(decode_graphs, include_mtp, [&](auto & sl) noexcept {
+    for_each_layer_slot(decode_graphs, /*include_mtp=*/true, [&](auto & sl) noexcept {
         live += size_t(sl.live());
         sl.clear();
     });
@@ -55,23 +49,18 @@ void NemoChonkCuda::clear_layer_graphs(bool include_mtp) noexcept {
 }
 
 void NemoChonkCuda::clear_selective_decode_graphs(uint32_t flag_mask) noexcept {
-    auto match = [flag_mask](const GraphSlot<DecodeGraphState::LayerGraphKey, uint64_t> & sl) noexcept {
-        return sl.live() && ((uint32_t(sl.key()) & flag_mask) != 0u);
-    };
-    size_t hit = decode_graphs.runner.plan().live_count();
-    for_each_layer_slot(decode_graphs, /*include_mtp=*/true,
-                        [&](const auto & sl) noexcept { hit += size_t(match(sl)); });
-    if (hit == 0u) return;
-
-    drain_or_fail();
-    decode_graphs.runner.clear();
-    size_t cleared_lg = 0;
-    for_each_layer_slot(decode_graphs, /*include_mtp=*/true, [&](auto & sl) noexcept {
-        if (match(sl)) {
-            sl.clear();
-            ++cleared_lg;
-        }
-    });
+    const bool runner_live = decode_graphs.runner.plan().live_count() > 0u;
+    const size_t cleared_lg = decode_graphs.layer_runner.invalidate_slots(
+        s(),
+        [&](auto && fn) {
+            for_each_layer_slot(decode_graphs, /*include_mtp=*/true, [&](auto & sl) {
+                if (sl.live() && ((uint32_t(sl.key()) & flag_mask) != 0u)) fn(sl);
+            });
+        },
+        "before selective decode graph invalidation",
+        /*force_drain=*/runner_live,
+        /*rethrow_on_fatal=*/false);
+    if (runner_live || cleared_lg > 0u) decode_graphs.runner.clear();
     if (cleared_lg > 0u) ++decode_graphs.layer_invalidations;
 }
 
@@ -94,9 +83,8 @@ void NemoChonkCuda::upload_layer_graph_pos(int pos, int n, const char * what) {
 
 void NemoChonkCuda::clear_stale_partial_slot(DecodeGraphState::LayerGraphPair & lg) {
     if (!lg.post.live()) return;
-    drain_or_fail();
-    require_usable();
-    lg.clear();
+    decode_graphs.layer_runner.invalidate_slots(
+        s(), [&](auto && fn) { lg.for_each(fn); }, "before partial-to-full graph replacement");
     ++decode_graphs.layer_invalidations;
 }
 
@@ -140,12 +128,16 @@ void NemoChonkCuda::init_decode_graphs() {
 }
 
 void NemoChonkCuda::clear_decode_graphs(bool release_pos) noexcept {
-    if (decode_graphs.runner.plan().live_count() > 0 || layer_graph_live_count() > 0 ||
-        graph_pos_up.busy() || release_pos) {
-        drain_or_fail();
-    }
+    const bool extra_drain = decode_graphs.runner.plan().live_count() > 0u ||
+                             graph_pos_up.busy() || release_pos;
+    const size_t cleared_lg = decode_graphs.layer_runner.invalidate_slots(
+        s(),
+        [&](auto && fn) { for_each_layer_slot(decode_graphs, /*include_mtp=*/true, fn); },
+        "before decode graph teardown",
+        /*force_drain=*/extra_drain,
+        /*rethrow_on_fatal=*/false);
     decode_graphs.runner.clear();
-    clear_layer_graphs();
+    if (cleared_lg > 0u) ++decode_graphs.layer_invalidations;
     if (release_pos) {
         graph_pos_up = CopyFence{};
         decode_graphs.d_pos = nullptr;
@@ -220,10 +212,11 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
     }
 
     // Reclaim any superseded partial-VRAM trunk/head layer graphs now that full-step capture owns the trunk.
-    if (layer_graph_live_count(/*include_mtp=*/false) > 0) {
-        drain_or_fail();
-        require_usable();
-        clear_layer_graphs(/*include_mtp=*/false);
+    if (decode_graphs.layer_runner.invalidate_slots(
+            s(),
+            [&](auto && fn) { for_each_layer_slot(decode_graphs, /*include_mtp=*/false, fn); },
+            "before full-step graph capture") > 0u) {
+        ++decode_graphs.layer_invalidations;
     }
 
     const bool is_head_rank = (hi == cfg.n_layer);

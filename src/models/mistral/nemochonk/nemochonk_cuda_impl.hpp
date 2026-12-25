@@ -653,9 +653,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
         decode_graphs.layer_runner.set_disabled(v);
     }
     static bool graph_trace_on() noexcept;
-    void drain_or_fail() noexcept;
-    size_t layer_graph_live_count(bool include_mtp = true) const noexcept;
-    void clear_layer_graphs(bool include_mtp = true) noexcept;
+    size_t layer_graph_live_count() const noexcept;
+    void clear_layer_graphs() noexcept;
     void clear_selective_decode_graphs(uint32_t flag_mask) noexcept;
     void clear_bank_decode_graphs() noexcept { clear_selective_decode_graphs(DecodeGraphState::kLgFullGpu); }
     void clear_dsa_decode_graphs() noexcept { clear_selective_decode_graphs(DecodeGraphState::kLgDsaSparse); }
@@ -665,13 +664,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     void upload_layer_graph_pos(int pos, int n, const char * what);
     void clear_stale_partial_slot(DecodeGraphState::LayerGraphPair & lg);
     void record_stream_event(cudaEvent_t ev, const char * what) const {
-        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-        nemochonk_check(cudaStreamIsCapturing(s(), &st), what);
-        if (st == cudaStreamCaptureStatusActive) {
-            nemochonk_check(cudaEventRecordWithFlags(ev, s(), cudaEventRecordExternal), what);
-        } else {
-            nemochonk_check(cudaEventRecord(ev, s()), what);
-        }
+        nemochonk_check(tqllm::record_stream_event(ev, s()), what);
     }
     void wait_cpu_x() const {
         nemochonk_check(cudaEventSynchronize(cpu_x_ev.get()), "waiting for CPU latent inputs");
