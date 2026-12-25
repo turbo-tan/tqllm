@@ -252,7 +252,7 @@ void test_argmax() {
     std::vector<float> mr(3 * 65 + 4, -5.f);
     mr[1 + 0 * 65 + 64] = 9.0f;
     mr[1 + 1 * 65 + 1] = 3.0f; mr[1 + 1 * 65 + 60] = 3.0f;
-    mr[1 + 2 * 65 + 0] = -std::numeric_limits<float>::infinity();
+    std::fill_n(mr.begin() + 1 + 2 * 65, 65, -std::numeric_limits<float>::infinity());
     DevBuf<float> dmr(mr.size()); DevBuf<int> dmr_o(3);
     dmr.put(mr);
     tqllm_cuda::common::argmax_rows(dmr.p + 1, 65, 3, dmr_o.p, nullptr);
