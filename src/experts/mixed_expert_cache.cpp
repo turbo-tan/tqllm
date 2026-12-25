@@ -656,7 +656,8 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         bank->scan_transient[size_t(target)] = (!tier_do_release && scan_bypass) ? 1u : 0u;
         const char * packed_src = item.prepacked;  // resolved and validated once before sizing and upload
         // a host tier lends its blocks to the copy path only (the loader would upload an untiled layout into tiled banks)
-        if (s.tier && !packed_src && pick_space < 0) throw std::runtime_error("mixed cache: no host tier block for a miss (tier too small)");
+        if (s.tier && !packed_src && pick_space < 0) throw std::runtime_error("not enough free system memory: the RAM kept for experts is smaller than one layer needs; "
+            "close other programs or use a smaller --context");
         if ((packed_src || pick_space >= 0) && s.registered && split && (tier_copy_back || !host_coherent())) {
             // F25: on a PCIe GPU split-mode misses go by the copy engine straight into the slot on the miss stream: zero-copy kernels
             // beside the compute stream faulted / hung the 3090's front end in long decodes, and in compute-stream order they cost ~10 %

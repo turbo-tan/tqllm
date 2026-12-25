@@ -372,9 +372,17 @@ private:
         if (job->req.observation) job->req.observation->finish("cancelled");
         if (phase_[size_t(s)] == SlotPhase::Decoding) {  // the answer ends here: spec_finish would decode on to max_tokens
             job->cancel.store(true, std::memory_order_relaxed);
-            model_.select_slot(s);
-            model_.spec_stop();
-            finish_slot(s);
+            try {
+                model_.select_slot(s);
+                model_.spec_stop();
+                finish_slot(s);
+            } catch (const std::exception & e) {  // the request is lost, not the server: this runs on the engine thread
+                job->result.error = std::string("generation failed: ") + e.what();
+                abort_slot(s);
+                phase_[size_t(s)] = SlotPhase::Idle;
+                complete(job);
+                if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
+            }
             return;
         }
         job->result.finish_reason = "cancelled";

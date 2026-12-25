@@ -701,7 +701,15 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                                                             f_.tier_kv_per_token, kv_host ? kv_keep : 0);
             // the prefill stream ring grows on first use: what it still lacks is kept too
             const uint64_t ring_left = 2 * (f_.tier_ring_half - std::min<uint64_t>(f_.tier_ring_half, DecodeModel::stage().ring_half_bytes()));
-            f_.fit_tier(tqllm::flashnext::host_tier_keep(prompt.size() > size_t(16384), prompt_host) + ring_left);
+            const bool long_prompt = prompt.size() > size_t(16384);
+            const uint64_t attn = uint64_t(f_.cp->count_attention_slots());
+            const bool host_pages = kv_host && tqllm::flashnext::kv_vmm_pages(
+                tqllm::has_mma_m16n8(), std::max(seq_rows, size_t(f_.kv_capacity_full)), kv_keep, 1, f_.cp->run.parallel && caching());
+            const uint64_t own = reuse_model ? 0 : tqllm::flashnext::sequence_host_bytes(
+                seq_rows, !host_pages ? 0 : f_.mem_shape.kv_pos_bytes ? attn * f_.mem_shape.kv_pos_bytes : f_.tier_kv_per_token,
+                attn * uint64_t(f_.cp->config.index_dim) * sizeof(float),
+                long_prompt ? prompt_host - uint64_t(prompt.size() + count) * f_.tier_rows_per_token : 0);
+            f_.fit_tier(tqllm::flashnext::host_tier_keep(long_prompt, prompt_host) + own + ring_left);
         }
         ck(tqllm::trim_device_pool());
         const auto g0 = std::chrono::steady_clock::now();
@@ -1421,6 +1429,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                              double(spans[0].second - spans[0].first) * per_token / 1048576.0, room / 1048576.0);
             }
         }
+        if (planned && f_.cp->run.small_card && !all_res) {
+            const size_t fr = free_now() + (T > chunk && f_.mtp_cache ? f_.mtp_cache->stats().device_bytes : 0);  // cleared below
+            tqllm::count_short_chunk_scratch(plan, arena_req, sh, std::min(T, chunk), fr, fr + banks_total - banks_total / 64);  // a lent bank frees a little less
+        }
         // small cards release every bank for a multi-chunk prompt: a kept bank grows by its misses during the prompt
         // (slots=auto banks start below their cap) and OOMed at "expert bank upload ... 54 MiB free"
         const bool borrow_all = tqllm::flashnext::small_card_borrows_all_banks(
@@ -1577,6 +1589,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
         mem_note("residual host buffer ready"); stamp("KV + residual host buffer ready");
         if ((turn ? turn_lm : T >= 256) && chunk >= 256) arena_resize(arena_req);  // layer-major prefill; decode shrinks it again
+        g_arena_overflow.reset();
         stamp("KV + arena ready");
         mem_note("prefill arena ready");
         S().model_->keep_embeddings = kv_inline && P <= 262144 && (host_res || T >= kLayerMajorChunkMin) && (!checkpoint.gpu_embd_q5k() || !cur_imgs.empty());
@@ -1854,6 +1867,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         mem_note("after MTP catch-up");
         if (tqllm::debug_cstr("profile_req")) std::fprintf(stderr, "tqllm: req +%.3f s after MTP catch-up\n", std::chrono::duration<double>(pclk::now() - p0).count());
     }
+    g_arena_overflow.last_prompt = g_arena_overflow.high.load();
+    if (tqllm::debug_on("mem")) std::fprintf(stderr, "LEDGER scratch past the arena: %.0f MB\n", g_arena_overflow.last_prompt.load() / 1048576.0);
     if (kPrefillLog) std::fprintf(stderr, "tqllm: prefill %d tokens %.1f s: trunk %.1f s (QSA %.1f s), MTP catch-up %.1f s\n", P,
         std::chrono::duration<double>(pclk::now() - p0).count(), trunk_ms / 1000, f_.cp->rt.qsa_ms / 1000, mtp_ms / 1000);
     if (!host_res && kv_inline) {  // a turn prompt in one chunk: the whole MTP layer for its last position

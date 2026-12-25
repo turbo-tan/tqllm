@@ -304,6 +304,25 @@ inline bool should_commit_resident_no_borrow(bool exact, const PrefillPlan & p_l
 // text, stay as planned. Small cards size their banks their own way.
 inline size_t borrow_spare_bytes(const PrefillPlan & p, bool small_card) { return p.release && !small_card ? size_t(384) << 20 : 0; }
 
+// The scratch (arena and what spills past it into the pool) the layers of a chunk of `rows` tokens hold at once; a short
+// chunk's is more than prefill_arena_bytes counts. Three parts: the wide and two plain fp32 row sets every layer finds there
+// (whole chunk), the rows of one sub-chunk (at most 2,048) and weight matrices; the last two fitted. Counted live, Qwen4-35B TQX_M on an
+// RTX 5060 Ti, MB: 609 rows 365, 1,080 483, 1,672 589, 2,169 836, 3,435 816 (the arena rule: 283, 354, 443, 518, 708).
+inline size_t prefill_scratch_bytes(const PrefillShape & s, int rows) {
+    const size_t h = size_t(s.hidden), hc = size_t(s.hc);
+    // held over all layers: the chunk's wide rows and two row sets of width h, fp32 (hidden 2,048: 48 KB a token)
+    return size_t(std::max(rows, 0)) * h * (hc + 2) * 4 + size_t(std::clamp(rows, 0, 2048)) * h * hc * 36 + h * h * 42;
+}
+// A small card's banks are lent to the last byte the plan names (larger cards lend borrow_spare_bytes more), so what a short
+// chunk's scratch takes past the arena is added once chunk and block are chosen: the text follows those, not the banks lent.
+// A prompt of 1,861 tokens had 3 MB to spare and stopped with "out of memory". `most`: free memory with every bank lent.
+inline void count_short_chunk_scratch(PrefillPlan & p, size_t & arena, const PrefillShape & s, int rows, size_t free_bytes, size_t most) {
+    const size_t want = prefill_scratch_bytes(s, rows);
+    if (want <= arena || p.need >= most) return;
+    const size_t extra = std::min(want - arena, most - p.need);
+    arena += extra; p.chunk.arena += extra; p.trunk_peak += extra; p.catchup_peak += extra; p.need += extra;
+    p.release = std::max(p.release, p.need > free_bytes ? p.need - free_bytes : 0);
+}
 // the plan's own two numbers, as the shared bank arithmetic names them
 inline int banks_to_borrow(const PrefillPlan & p, const std::vector<size_t> & bank_bytes_lru, BorrowMode mode, int count = 0) {
     return banks_to_borrow(p.release, bank_bytes_lru, mode, count);

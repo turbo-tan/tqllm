@@ -26,6 +26,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <new>
 #include <stdexcept>
 #include <thread>
@@ -40,7 +41,7 @@
 namespace tqllm {
 
 // The tier's memory and its drive reads. Layers whose experts have the same bank-layout size share one size class (an
-// index and a slice of the memory, the slices in proportion to their layers' expert bytes): one block size for every
+// index and a slice of the memory, the slices in proportion to their layers' expert bytes, a whole layer at least): one block size for every
 // layer wasted 30 % of the RAM on Flash-Next GSQ IQ3_S (1.5-2.66 MB experts). `load(layer, expert, dst)` writes one
 // expert's bank-layout bytes (thread-safe: up to `readers` run at once).
 // Elastic part: `chunks` chunks of `chunk_bytes` (each split over the classes as the base memory is) that start detached;
@@ -80,7 +81,7 @@ public:
         const auto weights = has_deficit ? class_weights(layer_bytes, counts, class_of_, experts_per_layer, layer_vram_slots)
                                          : counts;
         const auto caps = class_caps(weights, has_deficit, target_chunks);
-        const auto base_blocks = host_tier_pack_class_blocks(bytes, sizes, weights);
+        const auto base_blocks = host_tier_base_class_blocks(bytes, sizes, weights, experts);
         const auto chunk_blocks = host_tier_pack_class_blocks(chunk_bytes, sizes, weights, caps);
         char * at = memory; size_t chunk_at = 0;
         for (size_t k = 0; k < sizes.size(); ++k) {
@@ -198,6 +199,13 @@ public:
                           int experts_per_layer = 0, const std::vector<int> & layer_vram_slots = {},
                           double max_class_ratio = 1.0, int target_chunks = 0) {
         return pack_chunk(layer_bytes, bytes, experts_per_layer, layer_vram_slots, max_class_ratio, target_chunks).total_blocks;
+    }
+    // the smallest base memory that holds a whole layer of every size class: with less, one layer call can miss more experts
+    // than its class has blocks
+    static size_t least_bytes(const std::vector<size_t> & layer_bytes, int experts) {
+        std::vector<size_t> sizes, counts;
+        group_size_classes(layer_bytes, sizes, counts);
+        return std::accumulate(sizes.begin(), sizes.end(), size_t(0)) * size_t(std::max(0, experts));
     }
     // Backing slot stride of `layer`'s size class (>= layer_bytes(layer) when classes are coalesced).
     size_t block_bytes(int layer) const { return cls(layer).bytes; }

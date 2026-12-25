@@ -326,8 +326,10 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         const int want = tqllm::flashnext::host_tier_blocks(avail, prompt_host + mtp_pack, ring, tqllm::flashnext::kHostTierReserve, mean,
                                                             uint64_t(c.layers) * uint64_t(c.experts), 2 * c.experts);
         size_t bytes = size_t(want) * mean;
+        const size_t least = std::max(size_t(2 * c.experts) * block, tqllm::HostExpertTier::least_bytes(layer_bytes, c.experts));
+        if (bytes < tqllm::HostExpertTier::least_bytes(layer_bytes, c.experts)) bytes = 0;  // no tier: experts go to the card as read
         while (bytes && cudaMallocHost(reinterpret_cast<void **>(&f.tier_mem), bytes) != cudaSuccess) {
-            (void) cudaGetLastError(); bytes = bytes / 8 * 7; if (bytes < size_t(2 * c.experts) * block) bytes = 0;
+            (void) cudaGetLastError(); bytes = bytes / 8 * 7; if (bytes < least) bytes = 0;
         }
         int blocks = bytes ? tqllm::HostExpertTier::blocks_for(layer_bytes, bytes) : 0;
         if (blocks > 0) {
@@ -1142,7 +1144,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           // every bank full (a GB10 keeps every expert resident, no pack): tile them in place as a pack is tiled, so the expert
           // kernels read lane-contiguous tiles (same bits; IQ gate/up -30 % per call at 40-110 groups, expert-dedup-bench 11-11).
           const bool mtp_full = f.mtp_cache && preload_all_experts(f.mtp_cache->slots(), c.experts);
-          if (!f.packed.tiled && tile_banks && f.experts.empty() && full_layers == c.layers + (mtp_full ? 1 : 0) && (!f.mtp_cache || mtp_full)) {
+          if (tqllm::flashnext::tile_full_banks(tile_banks, f.packed.tiled || run.tile_experts, !f.experts.empty(),
+                                                full_layers == c.layers + (mtp_full ? 1 : 0) && (!f.mtp_cache || mtp_full))) {
               const auto t1 = pclk::now();
               std::vector<int> all(size_t(c.experts)); for (int e = 0; e < c.experts; ++e) all[size_t(e)] = e;
               auto banks = [&](auto && fn) {

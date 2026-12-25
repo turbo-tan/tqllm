@@ -20,7 +20,21 @@ int main() {
     reader.profile(true);
     assert(reader.load(1,2)==raw);
     assert(reader.stats().loads==1 && reader.stats().bytes==54);
-    assert(reader.stats().read_ns>0 && reader.stats().checksum_ns>0);
+    {   // macOS ARM64 steady_clock ticks at 24 MHz (~42 ns), so 54 bytes can checksum in 0 ns; time a larger payload cleanly
+        const auto timed_root = root / "timed";
+        std::filesystem::create_directories(timed_root);
+        constexpr size_t kTimedPart = 18 * 16384;
+        std::array<std::vector<char>,3> big;
+        for (int i = 0; i < 3; ++i) big[i] = std::vector<char>(kTimedPart, char(i + 1));
+        tqllm::ColdExpertStore tw(timed_root.string(), kTimedPart, "source-map-v1", true);
+        tw.save(0, 0, big);
+        tw.finish();
+        tqllm::ColdExpertStore tr(timed_root.string(), kTimedPart, "source-map-v1");
+        tr.profile(true);
+        assert(tr.load(0, 0) == big);
+        assert(tr.stats().loads == 1 && tr.stats().bytes == 3 * kTimedPart);
+        assert(tr.stats().read_ns > 0 && tr.stats().checksum_ns > 0);
+    }
     reader.profile(false); assert(reader.load(1,2)==raw); assert(reader.stats().loads==1);
     rejects([&]{reader.load(1,3);});
     std::filesystem::copy_file(writer.path(1,2),writer.path(1,3)); rejects([&]{reader.load(1,3);});
