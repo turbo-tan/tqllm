@@ -73,6 +73,11 @@ def norm(name):
     return HASHED.sub(lambda m: b"_#" + m[1] + b"#", b"".join(out))
 
 
+def norm_helper(name):
+    """also without ptxas's running number of a division or square root routine inside a kernel ($__internal_3_$...)"""
+    return re.sub(r"\$__internal_\d+_\$", "$__internal_#_$", norm(name))
+
+
 def digest(*parts):
     h = hashlib.sha256()
     for p in parts:
@@ -132,7 +137,7 @@ class Elf:
             if r[1] >> 32 >= len(syms):
                 raise Bad(f"{s['name']}: symbol number out of range")
             name, value, shndx, _ = syms[r[1] >> 32]
-            out.append((r[0], r[1] & 0xffffffff, norm(name.replace(alias, "<self>") if alias else name), value if shndx else -1,
+            out.append((r[0], r[1] & 0xffffffff, norm_helper(name.replace(alias, "<self>") if alias else name), value if shndx else -1,
                         r[2] if rela else 0))
         return sorted(out)
 
@@ -169,6 +174,7 @@ def read_cubin(data):
     # a kernel is a function with its own parameter block; everything else in .text.* is a function that was not inlined
     params = {m[1] for s in e.sec if (m := re.fullmatch(r"\.nv\.constant0\.(.+)", s["name"], re.S))}
     kernels = [t for t in texts if t in with_info and t in params]
+    number = {s["name"]: i for i, s in enumerate(e.sec)}
     known, parts, module, toolkit = set(kernels), collections.defaultdict(list), [], []
 
     def info_part(s, name, table):
@@ -190,16 +196,16 @@ def read_cubin(data):
         if name in (".nv.info", ".nv.merc.nv.info"):  # per function: registers, stack, frame, with the symbol number first
             table = syms if name == ".nv.info" else e.symbols(merc) if merc is not None else []
             for fmt, attr, val in nv_info(e.data(s)):
-                number = struct.unpack_from("<I", val)[0] if fmt == 4 and len(val) >= 4 else -1
-                sym = table[number][0] if 0 <= number < len(table) else ""
+                n = struct.unpack_from("<I", val)[0] if fmt == 4 and len(val) >= 4 else -1
+                sym = table[n][0] if 0 <= n < len(table) else ""
                 if sym in known:
                     parts[sym].append((name, fmt, attr, val[4:]))
                 elif sym:
                     # an entry of a kernel's helper symbol (a local function, a label): counted for the kernel it is in
-                    where = table[number][2]
+                    where = table[n][2]
                     sect = e.sec[where]["name"] if where < len(e.sec) else ""
                     owner = KERNEL_PART.fullmatch(sect)
-                    row = (name, fmt, attr, norm(sym.replace(owner[2], "<self>") if owner else sym), val[4:])
+                    row = (name, fmt, attr, norm_helper(sym.replace(owner[2], "<self>") if owner else sym), val[4:])
                     (parts[owner[2]] if owner and owner[2] in known else module).append(row)
                 else:
                     module.append((name, fmt, attr, val))
@@ -213,7 +219,10 @@ def read_cubin(data):
                 rows.append(tuple(norm(syms[x][0]) if 0 < x < len(syms) else x for x in (a, b)))
             module.append((name, sorted(map(repr, rows))))
         else:
-            body = (s["size"], s["type"] == SHT_NOBITS, e.data(s))
+            data = e.data(s)
+            if k and name.startswith(".nv.capmerc.text.") and data[:4] == struct.pack("<I", number.get(".text." + k, 0)):
+                data = data[4:]  # the section number of .text.K comes first
+            body = (s["size"], s["type"] == SHT_NOBITS, data)
             if k:
                 # sh_info of a code section: barriers and registers in the top byte, the symbol number below
                 parts[k].append((name[:-len(k)], s["info"] >> 24 if ".text." in name else 0, *body))

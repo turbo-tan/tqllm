@@ -24,8 +24,8 @@ build base
 build rebuilt
 build comment
 build order -DORDER
+build added -DADDED
 archs="86"
 build table -DTABLE
 build renamed -DRENAMED
-build added -DADDED
 ls -l "$out"

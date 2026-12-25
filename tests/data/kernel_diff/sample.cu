@@ -1,5 +1,5 @@
 // Source of the samples in this folder (tests/test_kernel_diff.py), compiled by make_samples.sh. Four kernels and what they
-// can share: an unnamed namespace, a constant table, shared memory, a device function that is not inlined.
+// can share: an unnamed namespace, a constant table, shared memory, a division (a routine ptxas numbers per file).
 #include <cstdint>
 #if defined(TABLE)
 __constant__ float table[4] = {1.f, 2.f, 3.f, 5.f};
@@ -7,10 +7,15 @@ __constant__ float table[4] = {1.f, 2.f, 3.f, 5.f};
 __constant__ float table[4] = {1.f, 2.f, 3.f, 4.f};
 #endif
 namespace {
+#if defined(ADDED)
+__global__ void mean_k(float * y, int n) {
+    if (int(threadIdx.x) < n) y[threadIdx.x] = y[threadIdx.x] / y[0];
+}
+#endif
 template <int N>
 __global__ void scale_k(const float * x, float * y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = x[i] * table[i & 3] + float(N);
+    if (i < n) y[i] = x[i] / table[i & 3] + float(N);
 }
 #if defined(RENAMED)
 #define SUM_K total_k
@@ -29,17 +34,12 @@ __global__ void __launch_bounds__(128) SUM_K(const float * x, float * y) {
 #endif
     if (threadIdx.x == 0) y[blockIdx.x] = s;
 }
-#if defined(ADDED)
-__global__ void clear_k(float * y, int n) {
-    if (int(threadIdx.x) < n) y[threadIdx.x] = 0.f;
-}
-#endif
 }  // namespace
 void launch(const float * x, float * y, int n, cudaStream_t s) {
     scale_k<1><<<(n + 255) / 256, 256, 0, s>>>(x, y, n);
     scale_k<2><<<(n + 255) / 256, 256, 0, s>>>(x, y, n);
     SUM_K<<<n / 128, 128, 0, s>>>(x, y);
 #if defined(ADDED)
-    clear_k<<<1, 256, 0, s>>>(y, n);
+    mean_k<<<1, 256, 0, s>>>(y, n);
 #endif
 }

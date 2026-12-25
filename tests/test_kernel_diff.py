@@ -70,10 +70,13 @@ class KernelDiff(unittest.TestCase):
         r = self.diff(self.build("base", ["86"]), self.build("base", ["86"], objects=["b.cu.o"]))["86"]
         self.assertEqual((r["same"], self.counts(r)), (0, {**self.NOTHING, "moved": 3}))
 
-    def test_added_and_removed(self):
-        a, b = self.build("base", ["86"]), self.build("added", ["86"])
-        self.assertEqual([len(self.diff(a, b)["86"][c]) for c in ("changed", "added", "removed")], [0, 1, 0])
-        self.assertEqual([len(self.diff(b, a)["86"][c]) for c in ("changed", "added", "removed")], [0, 0, 1])
+    def test_added_and_removed_leave_the_other_kernels_alone(self):
+        # a kernel more moves the section numbers and ptxas's numbers of the division routines of all others
+        a, b = self.build("base"), self.build("added")
+        for arch, r in self.diff(a, b).items():
+            self.assertEqual((r["same"], self.counts(r)), (3, {**self.NOTHING, "added": 1}), arch)
+        for arch, r in self.diff(b, a).items():
+            self.assertEqual((r["same"], self.counts(r)), (3, {**self.NOTHING, "removed": 1}), arch)
 
     def test_one_flipped_byte_of_code_or_kernel_information_counts(self):
         for section in (".text.", ".nv.info."):
