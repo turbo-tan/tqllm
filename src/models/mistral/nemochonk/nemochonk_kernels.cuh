@@ -100,24 +100,28 @@ void moe_combine_rmsnorm_f32(const float * routed_lat, const float * weights, co
                              int n, cudaStream_t s);
 
 // ---- Gated DeltaProduct (GDP) ----
-// Causal depthwise conv1d (k=4) + SiLU directly from separate [q_raw, k_raw, v_raw] projections.
+// Causal depthwise conv1d (k=4) + SiLU directly from separate [q_raw, k_raw, v_raw] projections
+// (or row-strided slices inside a fused projection buffer when `qkv_in_stride > 0`).
 // Updates conv_state [channels, conv_k - 1] in place.
 void gdp_conv1d_silu(const float * q_raw, const float * k_raw, const float * v_raw,
                      const float * conv_w, float * conv_state,
                      float * q_act, float * k_act, float * v_act,
-                     int H, int dk, int dv, int R, int conv_k, int n, cudaStream_t s);
+                     int H, int dk, int dv, int R, int conv_k, int n, cudaStream_t s,
+                     int qkv_in_stride = 0);
 
 // Fused 3-Householder rectangular recurrence (S [H, dk, dv] FP32) + Mamba2 gate + per-head RMSNorm.
 // Updates state in place. When `gdp_out == nullptr` (verify rollback replay), skips readout/gate/norm.
 // `v_hr_order` / `beta_hr_order`: true when v_act / beta_raw stay in Mistral (H, R) head-major order
 // (e.g. EXL3 wv with dv=64 not 128-aligned for offline Hadamard row permutation).
+// `gate_row_stride`: row stride in floats for `gate_raw` (0 uses packed `H * dv`).
 void gdp_recurrence_mamba2(const float * q_act, const float * k_act, const float * v_act,
                            const float * gate_raw, const float * alpha_raw, const float * beta_raw,
                            const float * ssm_a, const float * dt_bias, const float * ssm_norm,
                            float * state, float * gdp_out,
                            int H, int dk, int dv, int R, float decay_min, float rms_eps,
                            int n, cudaStream_t s,
-                           bool v_hr_order = false, bool beta_hr_order = false);
+                           bool v_hr_order = false, bool beta_hr_order = false,
+                           int gate_row_stride = 0);
 
 // ---- DSA Lightning Indexer + NoPE Sparse MQA ----
 inline constexpr int kDsaTopkBlocks = 32;

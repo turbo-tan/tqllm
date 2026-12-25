@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <random>
 #include <span>
@@ -31,6 +32,13 @@ void check(bool cond, const std::string & msg) {
 
 void ck(cudaError_t err) {
     if (err != cudaSuccess) throw std::runtime_error(std::string("FITQ2 test CUDA error: ") + cudaGetErrorString(err));
+}
+
+template<class Fn>
+void expect_throw(Fn && fn, const char * label) {
+    bool threw = false;
+    try { fn(); } catch (const std::exception &) { threw = true; }
+    check(threw, std::string("expected throw: ") + label);
 }
 
 template<class T>
@@ -1371,12 +1379,6 @@ void test_negative_contracts() {
     const auto * efmt = weight_format(GGML_FITQ2_EXPS);
     OwnedPool pool;
 
-    auto expect_throw = [](auto && fn, const char * label) {
-        bool threw = false;
-        try { fn(); } catch (const std::exception &) { threw = true; }
-        check(threw, std::string("expected throw: ") + label);
-    };
-
     auto bad = make_v2_payload(5, 128, 128, true, false, 1111u);
     bad[0] = 'X';
     expect_throw([&] { (void) fmt->load(bad, 128, 128, pool.uploader(), nullptr); }, "bad magic");
@@ -1442,6 +1444,412 @@ void test_negative_contracts() {
         A8ExpertRoutes r_f1{nullptr, d_sl.p, d_sl.p, 1, 1, 1, 1, nullptr, 0, nullptr, d_sl.p};
         expect_throw([&] { fitq1_efmt->expert_gateup_a8(slot_m, {}, 128, d_out.p, r_f1, {d_out.p}, {}, false, nullptr); },
                      "FITQ 1.0 rejects shared_row_map loudly");
+    }
+}
+
+__device__ __forceinline__ float ref_clamped_relu_sqr_val(float x, float clamp_scale) {
+    if (!(x > 0.0f)) return 0.0f;
+    const float c = (clamp_scale > 0.0f) ? (clamp_scale * tanhf(x / clamp_scale)) : x;
+    return c * c;
+}
+
+__global__ void ref_clamped_relu_sqr_f32_k(const float * in, float * out, int n, float clamp_scale) {
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) out[i] = ref_clamped_relu_sqr_val(in[i], clamp_scale);
+}
+
+__global__ void ref_clamped_relu_sqr_bf16_to_half_k(const __nv_bfloat16 * in, __half * out, int n, float clamp_scale) {
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) out[i] = __float2half(ref_clamped_relu_sqr_val(__bfloat162float(in[i]), clamp_scale));
+}
+
+void test_fused_clamped_relu_sqr_parity() {
+    std::printf("-- test_fused_clamped_relu_sqr_parity --\n");
+    OwnedPool pool;
+    auto up = pool.uploader();
+
+    auto check_finite_nonzero_f32 = [](const std::vector<float> & v, const char * msg) {
+        bool any_nz = false;
+        for (float x : v) {
+            check(std::isfinite(x), std::string(msg) + " (non-finite)");
+            if (x != 0.0f) any_nz = true;
+        }
+        check(any_nz, std::string(msg) + " (all zeros)");
+    };
+    auto check_finite_nonzero_bf16 = [](const std::vector<__nv_bfloat16> & v, const char * msg) {
+        bool any_nz = false;
+        for (__nv_bfloat16 b : v) {
+            const float x = __bfloat162float(b);
+            check(std::isfinite(x), std::string(msg) + " (non-finite)");
+            if (x != 0.0f) any_nz = true;
+        }
+        check(any_nz, std::string(msg) + " (all zeros)");
+    };
+
+    // 1. Dense project_a8_clamped_relu_sqr across fq3p5/fq5/fq6, rot_out={true,false}, decode (n=1,5) + prefill32 (n=16) + wide128 (n=64,133),
+    //    unaligned scalar (!in_vec) input, all-zero warp skip, edge IEEE-754 inputs, BF16 output mode, and CUDA graph capture.
+    const struct { uint32_t gguf; uint8_t code; int rows; int cols; bool rot_out; } dcases[] = {
+        {GGML_FITQ2_FQ3P5, 3, 256, 256, true},
+        {GGML_FITQ2_FQ5,   5, 256, 512, false},
+        {GGML_FITQ2_FQ6,   kFitqCodeFq6, 128, 384, true},
+    };
+    uint32_t seed = 6100u;
+    for (const auto & dc : dcases) {
+        const auto * fmt = weight_format(dc.gguf);
+        check(fmt != nullptr, "FITQ2 dense format registered");
+        const auto raw = make_v2_payload(dc.code, dc.rows, dc.cols, dc.rot_out, false, seed++);
+        const Mat m = fmt->load(raw, dc.rows, dc.cols, up, nullptr);
+        for (int n : {1, 5, 16, 64, 133}) {
+            auto xh = make_inputs(dc.cols, n, seed++);
+            for (size_t i = 0; i < xh.size(); i += 7) xh[i] *= 8.0f;
+            if (xh.size() >= 12) {
+                xh[0] = -2.5f;
+                xh[1] = 0.0f;
+                xh[2] = -0.0f;
+                xh[3] = 15.0f;
+                xh[4] = std::numeric_limits<float>::quiet_NaN();
+                xh[5] = -std::numeric_limits<float>::infinity();
+            }
+            // Add +1 leading pad so we can also test unaligned (!in_vec) input at dx.p + 1.
+            std::vector<float> x_pad(xh.size() + 1u, 0.0f);
+            std::memcpy(x_pad.data() + 1, xh.data(), xh.size() * sizeof(float));
+            DevBuf<float> dx(xh.size()), dx_unaligned(x_pad.size()), dx_act(xh.size());
+            DevBuf<float> dy_ref(size_t(n) * dc.rows), dy_fused(size_t(n) * dc.rows);
+            dx.put(xh);
+            dx_unaligned.put(x_pad);
+            const size_t ws_b = fmt->a8_workspace_bytes(m, n, false);
+            DevBuf<char> dws(std::max<size_t>(ws_b, 16));
+            std::vector<float> y_clamp7, y_clamp0;
+            for (float clamp : {7.0f, 0.0f, -7.0f}) {
+                const int total = int(xh.size());
+                ref_clamped_relu_sqr_f32_k<<<(total + 255) / 256, 256>>>(dx.p, dx_act.p, total, clamp);
+                ck(cudaGetLastError());
+                fmt->project_a8(m, dx_act.p, dy_ref.p, A8OutMode::F32, n, nullptr, dws.p, nullptr);
+                check(fmt->project_a8_clamped_relu_sqr(m, dx.p, dy_fused.p, A8OutMode::F32, n, clamp, nullptr, dws.p),
+                      "FITQ2 project_a8_clamped_relu_sqr returns true");
+                ck(cudaDeviceSynchronize());
+                const auto r = dy_ref.get(size_t(n) * dc.rows);
+                const auto f = dy_fused.get(size_t(n) * dc.rows);
+                check_finite_nonzero_f32(f, "dense fused clamped_relu_sqr");
+                check(std::memcmp(r.data(), f.data(), r.size() * sizeof(float)) == 0,
+                      "project_a8_clamped_relu_sqr matches clamped_relu_sqr_f32 + project_a8 bitwise");
+                if (clamp == 7.0f) y_clamp7 = f;
+                else if (clamp == 0.0f) y_clamp0 = f;
+                if (n == 5 && clamp == 7.0f) {
+                    // Unaligned scalar fallback (!in_vec) + BF16 output mode.
+                    check(fmt->project_a8_clamped_relu_sqr(m, dx_unaligned.p + 1, dy_fused.p, A8OutMode::F32, n, clamp, nullptr, dws.p),
+                          "unaligned dense project_a8_clamped_relu_sqr returns true");
+                    ck(cudaDeviceSynchronize());
+                    const auto fu = dy_fused.get(size_t(n) * dc.rows);
+                    check(std::memcmp(r.data(), fu.data(), r.size() * sizeof(float)) == 0,
+                          "unaligned (!in_vec) project_a8_clamped_relu_sqr matches bitwise");
+                    DevBuf<__nv_bfloat16> dbf_ref(size_t(n) * dc.rows), dbf_fus(size_t(n) * dc.rows);
+                    fmt->project_a8(m, dx_act.p, dbf_ref.p, A8OutMode::BF16, n, nullptr, dws.p, nullptr);
+                    check(fmt->project_a8_clamped_relu_sqr(m, dx.p, dbf_fus.p, A8OutMode::BF16, n, clamp, nullptr, dws.p),
+                          "dense BF16 project_a8_clamped_relu_sqr returns true");
+                    ck(cudaDeviceSynchronize());
+                    const auto br = dbf_ref.get(size_t(n) * dc.rows), bf = dbf_fus.get(size_t(n) * dc.rows);
+                    check_finite_nonzero_bf16(bf, "dense BF16 fused clamped_relu_sqr");
+                    check(std::memcmp(br.data(), bf.data(), br.size() * sizeof(__nv_bfloat16)) == 0,
+                          "dense BF16 project_a8_clamped_relu_sqr matches bitwise");
+                }
+            }
+            check(y_clamp7 != y_clamp0, "clamp_scale=7.0f produces distinct output from unclamped 0.0f");
+            if (n == 1 && dc.code == 5) {
+                // All-nonpositive block exercises warp-uniform __any_sync skip + +Inf clamp_scale edge case.
+                std::vector<float> x_zero(size_t(dc.cols), -1.0f);
+                x_zero[0] = 0.0f;
+                x_zero[1] = -0.0f;
+                x_zero[2] = -std::numeric_limits<float>::infinity();
+                x_zero[3] = std::numeric_limits<float>::quiet_NaN();
+                dx.put(x_zero);
+                check(fmt->project_a8_clamped_relu_sqr(m, dx.p, dy_fused.p, A8OutMode::F32, 1,
+                                                       std::numeric_limits<float>::infinity(), nullptr, dws.p),
+                      "all-nonpositive +Inf clamp_scale returns true");
+                ck(cudaDeviceSynchronize());
+                const auto fz = dy_fused.get(size_t(dc.rows));
+                for (float v : fz) check(v == 0.0f, "all-nonpositive block produces exact zero output");
+            }
+        }
+    }
+
+    // 2. Routed expert_down_a8_bf16_clamped_relu_sqr across flat decode, dedup (splits=1 & splits=2),
+    //    grouped-32, grouped-wide128, unaligned (!in_vec) BF16 input, rot_out={false,true}, and F32/BF16 outputs.
+    const auto * efmt = weight_format(GGML_FITQ2_EXPS);
+    check(efmt != nullptr, "FITQ2 experts format registered");
+    const int L = 256, F = 384, S = 4;
+    const auto slot0 = make_v2_payload(3, L, F, false, true, 6300u);
+    std::vector<char> bank_h(size_t(S) * slot0.size());
+    for (int s = 0; s < S; ++s) {
+        const auto sp3 = make_v2_payload(3, L, F, false, true, 6300u + uint32_t(s));
+        std::memcpy(bank_h.data() + size_t(s) * slot0.size(), sp3.data(), slot0.size());
+    }
+    const Mat d_bank{up(bank_h.data(), bank_h.size()), GGML_FITQ2_EXPS, L * S, F, nullptr, efmt, nullptr, uint32_t(slot0.size())};
+
+    auto make_bf16_inputs = [&](int cols, int rows, uint32_t s_seed) {
+        auto xf = make_inputs(cols, rows, s_seed);
+        std::vector<__nv_bfloat16> xb(xf.size());
+        for (size_t i = 0; i < xf.size(); ++i) {
+            float v = xf[i] * ((i % 5 == 0) ? 10.0f : 2.0f);
+            if (i == 0) v = -4.0f;
+            else if (i == 1) v = 0.0f;
+            else if (i == 2) v = 14.0f;
+            else if (i == 3) v = std::numeric_limits<float>::quiet_NaN();
+            else if (i == 4) v = -std::numeric_limits<float>::infinity();
+            else if (i == 5) v = 1.0078125f;  // exercises FP16-vs-BF16 intermediate rounding
+            xb[i] = __float2bfloat16(v);
+        }
+        return xb;
+    };
+
+    // 2a. Flat decode (n=4, topk=2 -> a=8, with a skipped -1 slot) + unaligned BF16 + dedup splits=1
+    {
+        const int n = 4, topk = 2, a = n * topk;
+        const std::vector<int> slots_h = {0, 2, -1, 1, 2, 0, 1, 3};
+        DevBuf<int> d_slots(a);
+        d_slots.put(slots_h);
+        const auto xb = make_bf16_inputs(F, a, 6401u);
+        std::vector<__nv_bfloat16> xb_pad(xb.size() + 1u, __float2bfloat16(0.0f));
+        std::memcpy(xb_pad.data() + 1, xb.data(), xb.size() * sizeof(__nv_bfloat16));
+        DevBuf<__nv_bfloat16> dxb(xb.size()), dxb_unaligned(xb_pad.size()), dy_ref(size_t(a) * L), dy_fus(size_t(a) * L);
+        DevBuf<__half> dxh(xb.size());
+        dxb.put(xb);
+        dxb_unaligned.put(xb_pad);
+        const A8ExpertRoutes r_flat{d_slots.p, nullptr, nullptr, n, topk};
+        DevBuf<char> dws(efmt->a8_act_bytes(F, a));
+        DevBuf<char> dex(std::max<size_t>(efmt->expert_a8_extra_bytes(L, F, r_flat, false), 16));
+        // Dedup map matching slots_h = {0, 2, -1, 1, 2, 0, 1, 3} + trailing -1 sentinel group
+        constexpr int kDedupStrideTest = 18;
+        std::vector<int> dedup_h(5u * kDedupStrideTest, 0);
+        auto set_grp = [&](int g, int sl, std::initializer_list<int> asgs) {
+            int * p = dedup_h.data() + size_t(g) * kDedupStrideTest;
+            p[0] = sl;
+            p[1] = int(asgs.size());
+            int k = 0;
+            for (int a_idx : asgs) {
+                p[2 + k] = a_idx / topk;
+                p[10 + k] = a_idx;
+                ++k;
+            }
+        };
+        set_grp(0, 0, {0, 5});
+        set_grp(1, 1, {3, 6});
+        set_grp(2, 2, {1, 4});
+        set_grp(3, 3, {7});
+        set_grp(4, -1, {});
+        DevBuf<int> d_dedup(dedup_h.size());
+        d_dedup.put(dedup_h);
+        const A8ExpertRoutes r_dedup{d_slots.p, nullptr, nullptr, n, topk, 0, 0, d_dedup.p, 5};
+        const __nv_bfloat16 sentinel_bf16 = __float2bfloat16(-13.5f);
+        std::vector<__nv_bfloat16> init_buf(size_t(a) * L, sentinel_bf16);
+        for (float clamp : {7.0f, 0.0f}) {
+            dy_ref.put(init_buf);
+            dy_fus.put(init_buf);
+            const int total = int(xb.size());
+            ref_clamped_relu_sqr_bf16_to_half_k<<<(total + 255) / 256, 256>>>(dxb.p, dxh.p, total, clamp);
+            ck(cudaGetLastError());
+            efmt->expert_down_a8(d_bank, L, dxh.p, r_flat, {dy_ref.p}, true, nullptr, dws.p, dex.p);
+            check(efmt->expert_down_a8_bf16_clamped_relu_sqr(d_bank, L, dxb.p, clamp, r_flat, {dy_fus.p}, true, nullptr, dws.p, dex.p),
+                  "FITQ2 flat expert_down_a8_bf16_clamped_relu_sqr returns true");
+            ck(cudaDeviceSynchronize());
+            const auto r = dy_ref.get(size_t(a) * L);
+            const auto f = dy_fus.get(size_t(a) * L);
+            check_finite_nonzero_bf16(f, "flat routed fused clamped_relu_sqr");
+            check(std::memcmp(r.data(), f.data(), r.size() * sizeof(__nv_bfloat16)) == 0,
+                  "expert_down_a8_bf16_clamped_relu_sqr flat decode matches bitwise");
+            // Verify skipped slot (assign 2) kept untouched sentinel bytes.
+            for (int r_i = 0; r_i < L; ++r_i) {
+                check(std::memcmp(&f[2u * L + size_t(r_i)], &sentinel_bf16, sizeof(sentinel_bf16)) == 0,
+                      "skipped slot -1 row preserved untouched");
+            }
+            // Unaligned BF16 input (!in_vec -> v2_input_float(__nv_bfloat16)).
+            dy_fus.put(init_buf);
+            check(efmt->expert_down_a8_bf16_clamped_relu_sqr(d_bank, L, dxb_unaligned.p + 1, clamp, r_flat, {dy_fus.p}, true, nullptr, dws.p, dex.p),
+                  "unaligned BF16 expert_down_a8_bf16_clamped_relu_sqr returns true");
+            ck(cudaDeviceSynchronize());
+            const auto fu = dy_fus.get(size_t(a) * L);
+            check(std::memcmp(r.data(), fu.data(), r.size() * sizeof(__nv_bfloat16)) == 0,
+                  "unaligned (!in_vec) BF16 expert_down_a8_bf16_clamped_relu_sqr matches bitwise");
+            // Dedup splits == 1 (fitq2_expert_dedup_fused_k).
+            dy_ref.put(init_buf);
+            dy_fus.put(init_buf);
+            efmt->expert_down_a8(d_bank, L, dxh.p, r_dedup, {dy_ref.p}, true, nullptr, dws.p, dex.p);
+            check(efmt->expert_down_a8_bf16_clamped_relu_sqr(d_bank, L, dxb.p, clamp, r_dedup, {dy_fus.p}, true, nullptr, dws.p, dex.p),
+                  "FITQ2 dedup splits=1 expert_down_a8_bf16_clamped_relu_sqr returns true");
+            ck(cudaDeviceSynchronize());
+            const auto rd = dy_ref.get(size_t(a) * L), fd = dy_fus.get(size_t(a) * L);
+            check(std::memcmp(rd.data(), fd.data(), rd.size() * sizeof(__nv_bfloat16)) == 0,
+                  "expert_down_a8_bf16_clamped_relu_sqr dedup splits=1 matches bitwise");
+        }
+        // Dedup splits == 2 (F=1024 >= 1024, fq5, rot_out=true, F32 output) -> fitq2_expert_dot_dedup_k + epilogue.
+        const int F2 = 1024;
+        const auto s2_0 = make_v2_payload(5, L, F2, true, true, 6450u);
+        std::vector<char> bank2_h(size_t(S) * s2_0.size());
+        for (int s = 0; s < S; ++s) {
+            const auto sp5 = make_v2_payload(5, L, F2, true, true, 6450u + uint32_t(s));
+            std::memcpy(bank2_h.data() + size_t(s) * s2_0.size(), sp5.data(), s2_0.size());
+        }
+        const Mat d_bank2{up(bank2_h.data(), bank2_h.size()), GGML_FITQ2_EXPS, L * S, F2, nullptr, efmt, nullptr, uint32_t(s2_0.size())};
+        const auto xb2 = make_bf16_inputs(F2, a, 6460u);
+        DevBuf<__nv_bfloat16> dxb2(xb2.size());
+        DevBuf<__half> dxh2(xb2.size());
+        DevBuf<float> dy2_ref(size_t(a) * L), dy2_fus(size_t(a) * L);
+        dxb2.put(xb2);
+        DevBuf<char> dws2(efmt->a8_act_bytes(F2, a));
+        DevBuf<char> dex2(efmt->expert_a8_extra_bytes(L, F2, r_dedup, false));
+        ck(cudaMemset(dy2_ref.p, 0, size_t(a) * L * sizeof(float)));
+        ck(cudaMemset(dy2_fus.p, 0, size_t(a) * L * sizeof(float)));
+        ref_clamped_relu_sqr_bf16_to_half_k<<<(int(xb2.size()) + 255) / 256, 256>>>(dxb2.p, dxh2.p, int(xb2.size()), 7.0f);
+        ck(cudaGetLastError());
+        efmt->expert_down_a8(d_bank2, L, dxh2.p, r_dedup, {dy2_ref.p}, /*bf16=*/false, nullptr, dws2.p, dex2.p);
+        check(efmt->expert_down_a8_bf16_clamped_relu_sqr(d_bank2, L, dxb2.p, 7.0f, r_dedup, {dy2_fus.p}, /*bf16=*/false, nullptr, dws2.p, dex2.p),
+              "FITQ2 dedup splits=2 F32 expert_down_a8_bf16_clamped_relu_sqr returns true");
+        ck(cudaDeviceSynchronize());
+        const auto r2 = dy2_ref.get(size_t(a) * L), f2 = dy2_fus.get(size_t(a) * L);
+        check_finite_nonzero_f32(f2, "dedup splits=2 F32 fused clamped_relu_sqr");
+        check(std::memcmp(r2.data(), f2.data(), r2.size() * sizeof(float)) == 0,
+              "expert_down_a8_bf16_clamped_relu_sqr dedup splits=2 (F=1024, fq5, rot_out=true, F32) matches bitwise");
+    }
+
+    // 2b. Grouped 32-col (avg=10) and grouped wide-128 (avg=68) + CUDA graph capture/replay
+    for (int active_a : {40, 272}) {
+        std::vector<int> counts(size_t(S), 0);
+        const int cap = (active_a + S - 1) / S + 4;
+        std::vector<int> groups(size_t(S) * cap, 0);
+        for (int i = 0; i < active_a; ++i) {
+            const int sl = i % S;
+            groups[size_t(sl) * cap + counts[size_t(sl)]++] = i;
+        }
+        DevBuf<int> d_cnt(S), d_grp(groups.size());
+        d_cnt.put(counts);
+        d_grp.put(groups);
+        const auto xb = make_bf16_inputs(F, active_a, 6500u + uint32_t(active_a));
+        DevBuf<__nv_bfloat16> dxb(xb.size()), dy_ref(size_t(active_a) * L), dy_fus(size_t(active_a) * L);
+        DevBuf<__half> dxh(xb.size());
+        dxb.put(xb);
+        const A8ExpertRoutes r_grp{nullptr, d_cnt.p, d_grp.p, active_a, 1, S, cap, nullptr, 0, counts.data(), nullptr};
+        DevBuf<char> dws(efmt->a8_act_bytes(F, active_a));
+        DevBuf<char> dex(efmt->expert_a8_extra_bytes(L, F, r_grp, false));
+        for (float clamp : {7.0f, 0.0f}) {
+            const int total = int(xb.size());
+            ref_clamped_relu_sqr_bf16_to_half_k<<<(total + 255) / 256, 256>>>(dxb.p, dxh.p, total, clamp);
+            ck(cudaGetLastError());
+            efmt->expert_down_a8(d_bank, L, dxh.p, r_grp, {dy_ref.p}, true, nullptr, dws.p, dex.p);
+            check(efmt->expert_down_a8_bf16_clamped_relu_sqr(d_bank, L, dxb.p, clamp, r_grp, {dy_fus.p}, true, nullptr, dws.p, dex.p),
+                  "FITQ2 grouped expert_down_a8_bf16_clamped_relu_sqr returns true");
+            ck(cudaDeviceSynchronize());
+            const auto r = dy_ref.get(size_t(active_a) * L);
+            const auto f = dy_fus.get(size_t(active_a) * L);
+            check_finite_nonzero_bf16(f, "grouped routed fused clamped_relu_sqr");
+            check(std::memcmp(r.data(), f.data(), r.size() * sizeof(__nv_bfloat16)) == 0,
+                  "expert_down_a8_bf16_clamped_relu_sqr grouped matches bitwise");
+        }
+    }
+
+    // 2c. CUDA graph capture/replay for both fused entry points (succeeds with workspace, throws with null workspace).
+    {
+        cudaStream_t gs = nullptr;
+        ck(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+        const auto * f5 = weight_format(GGML_FITQ2_FQ5);
+        const Mat m5 = f5->load(make_v2_payload(5, 128, 256, true, false, 6580u), 128, 256, up, gs);
+        DevBuf<float> gx(256), gy_eager(128), gy_graph(128);
+        gx.put(make_inputs(256, 1, 6581u));
+        DevBuf<char> gws(f5->a8_workspace_bytes(m5, 1, false));
+        check(f5->project_a8_clamped_relu_sqr(m5, gx.p, gy_eager.p, A8OutMode::F32, 1, 7.0f, gs, gws.p),
+              "dense eager graph ref");
+        ck(cudaStreamSynchronize(gs));
+
+        const std::vector<int> sl1 = {0};
+        DevBuf<int> d_sl1(1);
+        d_sl1.put(sl1);
+        const auto xb1 = make_bf16_inputs(F, 1, 6582u);
+        DevBuf<__nv_bfloat16> gxb(xb1.size()), gye_eager(L), gye_graph(L);
+        gxb.put(xb1);
+        const A8ExpertRoutes r1{d_sl1.p, nullptr, nullptr, 1, 1};
+        DevBuf<char> gews(efmt->a8_act_bytes(F, 1));
+        DevBuf<char> geex(std::max<size_t>(efmt->expert_a8_extra_bytes(L, F, r1, false), 16));
+        check(efmt->expert_down_a8_bf16_clamped_relu_sqr(d_bank, L, gxb.p, 7.0f, r1, {gye_eager.p}, true, gs, gews.p, geex.p),
+              "expert eager graph ref");
+        ck(cudaStreamSynchronize(gs));
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
+        check(f5->project_a8_clamped_relu_sqr(m5, gx.p, gy_graph.p, A8OutMode::F32, 1, 7.0f, gs, gws.p),
+              "dense graph capture");
+        check(efmt->expert_down_a8_bf16_clamped_relu_sqr(d_bank, L, gxb.p, 7.0f, r1, {gye_graph.p}, true, gs, gews.p, geex.p),
+              "expert graph capture");
+        ck(cudaStreamEndCapture(gs, &graph));
+        ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        ck(cudaGraphLaunch(exec, gs));
+        ck(cudaStreamSynchronize(gs));
+        ck(cudaGraphExecDestroy(exec));
+        ck(cudaGraphDestroy(graph));
+
+        const auto de = gy_eager.get(128), dg = gy_graph.get(128);
+        check(std::memcmp(de.data(), dg.data(), de.size() * sizeof(float)) == 0,
+              "dense project_a8_clamped_relu_sqr CUDA graph replay bitwise exact");
+        const auto ee = gye_eager.get(L), eg = gye_graph.get(L);
+        check(std::memcmp(ee.data(), eg.data(), ee.size() * sizeof(__nv_bfloat16)) == 0,
+              "expert_down_a8_bf16_clamped_relu_sqr CUDA graph replay bitwise exact");
+
+        // Null workspace inside capture must throw cleanly.
+        ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
+        expect_throw([&] { (void)f5->project_a8_clamped_relu_sqr(m5, gx.p, gy_graph.p, A8OutMode::F32, 1, 7.0f, gs, nullptr); },
+                     "dense project_a8_clamped_relu_sqr throws on null workspace in capture");
+        cudaGraph_t dummy = nullptr;
+        (void)cudaStreamEndCapture(gs, &dummy);
+        if (dummy) (void)cudaGraphDestroy(dummy);
+        ck(cudaStreamDestroy(gs));
+    }
+
+    // 3. Negative checks: invalid inputs/shapes throw on FITQ2; non-FITQ2 formats cleanly return false.
+    const auto * f5 = weight_format(GGML_FITQ2_FQ5);
+    const Mat m5 = f5->load(make_v2_payload(5, 128, 128, true, false, 6600u), 128, 128, up, nullptr);
+    DevBuf<float> dout(128);
+    check(f5->project_a8_clamped_relu_sqr(m5, nullptr, nullptr, A8OutMode::F32, 0, 7.0f, nullptr, nullptr),
+          "project_a8_clamped_relu_sqr tokens=0 is a safe no-op");
+    expect_throw([&] { (void)f5->project_a8_clamped_relu_sqr(m5, nullptr, dout.p, A8OutMode::F32, 1, 7.0f, nullptr, nullptr); },
+                 "project_a8_clamped_relu_sqr rejects null x");
+    expect_throw([&] { (void)f5->project_a8_clamped_relu_sqr(m5, dout.p, nullptr, A8OutMode::F32, 1, 7.0f, nullptr, nullptr); },
+                 "project_a8_clamped_relu_sqr rejects null y");
+    Mat bad_m = m5;
+    bad_m.rows = 0;
+    expect_throw([&] { (void)f5->project_a8_clamped_relu_sqr(bad_m, dout.p, dout.p, A8OutMode::F32, 1, 7.0f, nullptr, nullptr); },
+                 "project_a8_clamped_relu_sqr rejects rows==0 without hanging");
+    bad_m = m5;
+    bad_m.meta = nullptr;
+    expect_throw([&] { (void)f5->project_a8_clamped_relu_sqr(bad_m, dout.p, dout.p, A8OutMode::F32, 1, 7.0f, nullptr, nullptr); },
+                 "project_a8_clamped_relu_sqr rejects null meta");
+    DevBuf<int> d_sl_neg(1);
+    const std::array<int, 1> z0{0};
+    d_sl_neg.put(z0);
+    const A8ExpertRoutes r_neg{d_sl_neg.p, nullptr, nullptr, 1, 1};
+    expect_throw([&] { (void)efmt->expert_down_a8_bf16_clamped_relu_sqr(d_bank, L, nullptr, 7.0f, r_neg, {dout.p}, true, nullptr); },
+                 "FITQ2 experts reject null x");
+    expect_throw([&] { (void)efmt->expert_down_a8_bf16_clamped_relu_sqr(d_bank, L, reinterpret_cast<const __nv_bfloat16 *>(dout.p), 7.0f, r_neg, {nullptr}, true, nullptr); },
+                 "FITQ2 experts reject null ed.values");
+    expect_throw([&] { (void)efmt->expert_down_a8_bf16_clamped_relu_sqr(d_bank, L, reinterpret_cast<const __nv_bfloat16 *>(dout.p), 7.0f, r_neg, {dout.p, d_sl_neg.p}, true, nullptr); },
+                 "FITQ2 experts reject non-null ed.dots");
+    A8ExpertRoutes r_rmap = r_neg;
+    r_rmap.shared_row_map = d_sl_neg.p;
+    expect_throw([&] { (void)efmt->expert_down_a8_bf16_clamped_relu_sqr(d_bank, L, reinterpret_cast<const __nv_bfloat16 *>(dout.p), 7.0f, r_rmap, {dout.p}, true, nullptr); },
+                 "FITQ2 experts reject shared_row_map on fused down");
+    const auto * f1 = weight_format(GGML_FITQ_T4);
+    if (f1) {
+        check(!f1->project_a8_clamped_relu_sqr(m5, dout.p, dout.p, A8OutMode::F32, 1, 7.0f, nullptr, nullptr),
+              "FITQ 1.0 returns false for project_a8_clamped_relu_sqr");
+    }
+    const auto * bf16_fmt = weight_format(GGML_BF16);
+    if (bf16_fmt) {
+        check(!bf16_fmt->project_a8_clamped_relu_sqr(m5, dout.p, dout.p, A8OutMode::F32, 1, 7.0f, nullptr, nullptr),
+              "BF16 returns false for project_a8_clamped_relu_sqr");
+    }
+    const auto * e1 = weight_format(GGML_FITQ_EXPS);
+    if (e1) {
+        A8ExpertRoutes r1{nullptr, nullptr, nullptr, 1, 1};
+        check(!e1->expert_down_a8_bf16_clamped_relu_sqr(d_bank, L, nullptr, 7.0f, r1, {dout.p}, true, nullptr),
+              "FITQ 1.0 experts return false for expert_down_a8_bf16_clamped_relu_sqr");
     }
 }
 
@@ -1547,6 +1955,7 @@ int main(int argc, char ** argv) {
     test_routed_experts_all_modes();
     test_wide128_dense_and_grouped_parity();
     test_decode_fused_norot_and_splitk();
+    test_fused_clamped_relu_sqr_parity();
     test_negative_contracts();
     if (do_bench) bench_422b_prefill_shapes();
     std::printf("\nPASS: FITQ 2.0 CUDA kernels (dense, shared A8, graph capture, routed experts, contracts)\n");

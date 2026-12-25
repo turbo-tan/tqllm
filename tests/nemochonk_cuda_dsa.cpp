@@ -1221,7 +1221,97 @@ void test_gdp_smem_prefill_parity() {
             else CHECK(std::isfinite(sample));
         }
     }
-    std::fprintf(stderr, "nemochonk-cuda: GDP half-warp B=16 prefill parity (16/17/31/512/clamp/NaN/null_out/unaligned/R=2) OK\n");
+
+    // Verify strided zero-copy fused [q, k, v, g] input (qkv_in_stride > 0, gate_row_stride > 0) matches split_4_f32 bitwise
+    // across both small-n (n=5 -> non-SMEM path) and prefill (n=19 -> half-warp B=16 SMEM path).
+    for (int n : {5, 19}) {
+        constexpr int H = 4, R = 3, conv_k = 4;
+        const int qd = H * dk, kd = R * H * dk, vd = R * H * dv, gd = H * dv;
+        const int stride = qd + kd + vd + gd;
+        const int conv_c = qd + kd + vd;
+        const auto fused = rng.vec(size_t(n) * size_t(stride), 0.35f);
+        const auto cw = rng.vec(size_t(conv_c) * conv_k, 0.3f);
+        const auto cs0 = rng.vec(size_t(conv_c) * (conv_k - 1), 0.25f);
+        const auto al = rng.vec(size_t(n) * H, 0.4f);
+        const auto be = rng.vec(size_t(n) * R * H, 0.4f);
+        std::vector<float> sa(H, -0.8f), dt(H, 0.1f), sn(size_t(H) * dv, 1.05f);
+        const auto s0 = rng.vec(size_t(H) * dk * dv, 0.2f);
+
+        DevBuf<float> d_fus(fused.size()), d_cw(cw.size());
+        DevBuf<float> d_qr(size_t(n) * qd), d_kr(size_t(n) * kd), d_vr(size_t(n) * vd), d_gr(size_t(n) * gd);
+        DevBuf<float> d_cs_ref(cs0.size()), d_cs_str(cs0.size());
+        DevBuf<float> d_qa_r(size_t(n) * qd), d_ka_r(size_t(n) * kd), d_va_r(size_t(n) * vd);
+        DevBuf<float> d_qa_s(size_t(n) * qd), d_ka_s(size_t(n) * kd), d_va_s(size_t(n) * vd);
+        DevBuf<float> d_al(al.size()), d_be(be.size()), d_sa(H), d_dt(H), d_sn(sn.size());
+        DevBuf<float> d_s_ref(s0.size()), d_s_str(s0.size()), d_o_ref(size_t(n) * gd), d_o_str(size_t(n) * gd);
+        d_fus.upload(fused); d_cw.upload(cw); d_cs_ref.upload(cs0); d_cs_str.upload(cs0);
+        d_al.upload(al); d_be.upload(be); d_sa.upload(sa); d_dt.upload(dt); d_sn.upload(sn);
+        d_s_ref.upload(s0); d_s_str.upload(s0);
+
+        split_4_f32(d_fus.p, d_qr.p, qd, d_kr.p, kd, d_vr.p, vd, d_gr.p, gd, n, nullptr);
+        gdp_conv1d_silu(d_qr.p, d_kr.p, d_vr.p, d_cw.p, d_cs_ref.p, d_qa_r.p, d_ka_r.p, d_va_r.p, H, dk, dv, R, conv_k, n, nullptr);
+        gdp_recurrence_mamba2(d_qa_r.p, d_ka_r.p, d_va_r.p, d_gr.p, d_al.p, d_be.p, d_sa.p, d_dt.p, d_sn.p,
+                              d_s_ref.p, d_o_ref.p, H, dk, dv, R, -20.0f, 1e-5f, n, nullptr, true, true);
+
+        gdp_conv1d_silu(d_fus.p, d_fus.p + qd, d_fus.p + qd + kd, d_cw.p, d_cs_str.p, d_qa_s.p, d_ka_s.p, d_va_s.p,
+                        H, dk, dv, R, conv_k, n, nullptr, stride);
+        gdp_recurrence_mamba2(d_qa_s.p, d_ka_s.p, d_va_s.p, d_fus.p + qd + kd + vd, d_al.p, d_be.p, d_sa.p, d_dt.p, d_sn.p,
+                              d_s_str.p, d_o_str.p, H, dk, dv, R, -20.0f, 1e-5f, n, nullptr, true, true, stride);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+        CHECK(d_cs_ref.download(cs0.size()) == d_cs_str.download(cs0.size()));
+        CHECK(d_qa_r.download(size_t(n) * qd) == d_qa_s.download(size_t(n) * qd));
+        CHECK(d_ka_r.download(size_t(n) * kd) == d_ka_s.download(size_t(n) * kd));
+        CHECK(d_va_r.download(size_t(n) * vd) == d_va_s.download(size_t(n) * vd));
+        CHECK(d_s_ref.download(s0.size()) == d_s_str.download(s0.size()));
+        CHECK(d_o_ref.download(size_t(n) * gd) == d_o_str.download(size_t(n) * gd));
+
+        // Also verify gdp_out == nullptr with gate_row_stride > 0 leaves state bitwise identical.
+        d_s_ref.upload(s0); d_s_str.upload(s0);
+        gdp_recurrence_mamba2(d_qa_r.p, d_ka_r.p, d_va_r.p, nullptr, d_al.p, d_be.p, d_sa.p, d_dt.p, d_sn.p,
+                              d_s_ref.p, nullptr, H, dk, dv, R, -20.0f, 1e-5f, n, nullptr, true, true, 0);
+        gdp_recurrence_mamba2(d_qa_s.p, d_ka_s.p, d_va_s.p, nullptr, d_al.p, d_be.p, d_sa.p, d_dt.p, d_sn.p,
+                              d_s_str.p, nullptr, H, dk, dv, R, -20.0f, 1e-5f, n, nullptr, true, true, stride);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(d_s_ref.download(s0.size()) == d_s_str.download(s0.size()));
+    }
+    // Generic (dk != 128 || dv != 64) strided zero-copy parity + conv_k != 4 fallback check.
+    {
+        constexpr int H = 2, gdk = 32, gdv = 16, R = 2, conv_k = 3, n = 19;
+        const int qd = H * gdk, kd = R * H * gdk, vd = R * H * gdv, gd = H * gdv;
+        const int stride = qd + kd + vd + gd;
+        const int conv_c = qd + kd + vd;
+        const auto fused = rng.vec(size_t(n) * size_t(stride), 0.35f);
+        const auto cw = rng.vec(size_t(conv_c) * conv_k, 0.3f);
+        const auto cs0 = rng.vec(size_t(conv_c) * (conv_k - 1), 0.25f);
+        const auto al = rng.vec(size_t(n) * H, 0.4f);
+        const auto be = rng.vec(size_t(n) * R * H, 0.4f);
+        std::vector<float> sa(H, -0.8f), dt(H, 0.1f), sn(size_t(H) * gdv, 1.05f);
+        const auto s0 = rng.vec(size_t(H) * gdk * gdv, 0.2f);
+        DevBuf<float> d_fus(fused.size()), d_cw(cw.size());
+        DevBuf<float> d_qr(size_t(n) * qd), d_kr(size_t(n) * kd), d_vr(size_t(n) * vd), d_gr(size_t(n) * gd);
+        DevBuf<float> d_cs_ref(cs0.size()), d_cs_str(cs0.size());
+        DevBuf<float> d_qa_r(size_t(n) * qd), d_ka_r(size_t(n) * kd), d_va_r(size_t(n) * vd);
+        DevBuf<float> d_qa_s(size_t(n) * qd), d_ka_s(size_t(n) * kd), d_va_s(size_t(n) * vd);
+        DevBuf<float> d_al(al.size()), d_be(be.size()), d_sa(H), d_dt(H), d_sn(sn.size());
+        DevBuf<float> d_s_ref(s0.size()), d_s_str(s0.size()), d_o_ref(size_t(n) * gd), d_o_str(size_t(n) * gd);
+        d_fus.upload(fused); d_cw.upload(cw); d_cs_ref.upload(cs0); d_cs_str.upload(cs0);
+        d_al.upload(al); d_be.upload(be); d_sa.upload(sa); d_dt.upload(dt); d_sn.upload(sn);
+        d_s_ref.upload(s0); d_s_str.upload(s0);
+        split_4_f32(d_fus.p, d_qr.p, qd, d_kr.p, kd, d_vr.p, vd, d_gr.p, gd, n, nullptr);
+        gdp_conv1d_silu(d_qr.p, d_kr.p, d_vr.p, d_cw.p, d_cs_ref.p, d_qa_r.p, d_ka_r.p, d_va_r.p, H, gdk, gdv, R, conv_k, n, nullptr);
+        gdp_recurrence_mamba2(d_qa_r.p, d_ka_r.p, d_va_r.p, d_gr.p, d_al.p, d_be.p, d_sa.p, d_dt.p, d_sn.p,
+                              d_s_ref.p, d_o_ref.p, H, gdk, gdv, R, -20.0f, 1e-5f, n, nullptr, true, true);
+        gdp_conv1d_silu(d_fus.p, d_fus.p + qd, d_fus.p + qd + kd, d_cw.p, d_cs_str.p, d_qa_s.p, d_ka_s.p, d_va_s.p,
+                        H, gdk, gdv, R, conv_k, n, nullptr, stride);
+        gdp_recurrence_mamba2(d_qa_s.p, d_ka_s.p, d_va_s.p, d_fus.p + qd + kd + vd, d_al.p, d_be.p, d_sa.p, d_dt.p, d_sn.p,
+                              d_s_str.p, d_o_str.p, H, gdk, gdv, R, -20.0f, 1e-5f, n, nullptr, true, true, stride);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(d_cs_ref.download(cs0.size()) == d_cs_str.download(cs0.size()));
+        CHECK(d_s_ref.download(s0.size()) == d_s_str.download(s0.size()));
+        CHECK(d_o_ref.download(size_t(n) * gd) == d_o_str.download(size_t(n) * gd));
+    }
+    std::fprintf(stderr, "nemochonk-cuda: GDP half-warp B=16 prefill parity (16/17/31/512/clamp/NaN/null_out/unaligned/R=2/strided/generic) OK\n");
 }
 
 void test_super_work_arena_a8_and_d2h_stream() {

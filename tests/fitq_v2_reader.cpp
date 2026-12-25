@@ -302,6 +302,151 @@ void test_codec_and_a8_matvec() {
     std::memcpy(bad_scale.data() + sizeof(FitqMat) + hdr.sign_bytes, &zero_f, 4);
     check_throws([&] { fitq::decode_mat_original(5, bad_scale, 384, 256, w_orig.data()); },
                  "decode_mat_original rejects zero F32 row scale");
+
+    // Dense vertical concatenation: 2/3/4 parts across fq3p5/fq5/fq6 and rot_out={false,true}.
+    {
+        auto copy_in_signs = [](std::vector<char> & dst, const std::vector<char> & src) {
+            FitqMat hs{};
+            std::memcpy(&hs, src.data(), sizeof hs);
+            std::memcpy(dst.data() + sizeof(FitqMat), src.data() + sizeof(FitqMat), hs.sign_bytes);
+        };
+        struct ConcatCase { uint8_t code; uint32_t cols; bool rot_out; std::vector<uint32_t> part_rows; };
+        const ConcatCase ccases[] = {
+            {5, 256, true,  {128, 384, 256, 128}},  // 4-way GDP Q+K+V+G
+            {5, 256, true,  {256, 128, 128}},       // 3-way DSA Q+K+V
+            {3, 256, true,  {128, 256}},            // 2-way fq3p5
+            {8, 256, false, {128, 256, 128}},       // 3-way fq6 rot_out=1
+        };
+        uint32_t cseed = 1234;
+        for (const auto & cc : ccases) {
+            std::vector<std::vector<char>> parts;
+            std::vector<std::span<const char>> spans;
+            uint32_t tot_r = 0;
+            for (size_t i = 0; i < cc.part_rows.size(); ++i) {
+                auto p = make_fitq2_payload_mem(cc.code, cc.part_rows[i], cc.cols, cc.rot_out, cseed += 29, false);
+                if (i > 0) copy_in_signs(p, parts[0]);
+                parts.push_back(std::move(p));
+                tot_r += cc.part_rows[i];
+            }
+            for (const auto & p : parts) spans.emplace_back(p.data(), p.size());
+            std::vector<char> merged;
+            check(fitq::try_concat_fitq2_dense_payloads(spans, merged),
+                  "try_concat_fitq2_dense_payloads succeeds on compatible dense parts");
+            FitqMat merged_hdr{};
+            std::memcpy(&merged_hdr, merged.data(), sizeof(merged_hdr));
+            check(merged_hdr.slot_bytes == 0 && merged_hdr.rows == tot_r && merged_hdr.cols == cc.cols,
+                  "try_concat_fitq2_dense_payloads preserves dense slot_bytes == 0 and merged dims");
+
+            std::vector<float> w_merged(size_t(tot_r) * size_t(cc.cols), 0.0f);
+            fitq::decode_mat_original(cc.code, merged, tot_r, cc.cols, w_merged.data());
+            uint32_t r_off = 0;
+            float max_wdiff = 0.0f;
+            for (size_t i = 0; i < parts.size(); ++i) {
+                std::vector<float> wp(size_t(cc.part_rows[i]) * size_t(cc.cols), 0.0f);
+                fitq::decode_mat_original(cc.code, parts[i], cc.part_rows[i], cc.cols, wp.data());
+                for (size_t j = 0; j < wp.size(); ++j) {
+                    max_wdiff = std::max(max_wdiff, std::fabs(w_merged[size_t(r_off) * cc.cols + j] - wp[j]));
+                }
+                r_off += cc.part_rows[i];
+            }
+            check(max_wdiff == 0.0f, "try_concat_fitq2_dense_payloads decoded weights bit-exact");
+
+            std::vector<float> x(cc.cols);
+            uint32_t xs = cseed + 5;
+            for (uint32_t c = 0; c < cc.cols; ++c) x[c] = float(int(lcg(xs) & 1023u) - 512) / 256.0f;
+            std::vector<float> y_merged(tot_r, 0.0f);
+            fitq::fitq2_a8_block128_matvec(merged, x.data(), y_merged.data(), tot_r, cc.cols);
+            r_off = 0;
+            float max_ydiff = 0.0f;
+            for (size_t i = 0; i < parts.size(); ++i) {
+                std::vector<float> yp(cc.part_rows[i], 0.0f);
+                fitq::fitq2_a8_block128_matvec(parts[i], x.data(), yp.data(), cc.part_rows[i], cc.cols);
+                for (uint32_t r = 0; r < cc.part_rows[i]; ++r) {
+                    max_ydiff = std::max(max_ydiff, std::fabs(y_merged[r_off + r] - yp[r]));
+                }
+                r_off += cc.part_rows[i];
+            }
+            check(max_ydiff == 0.0f, "try_concat_fitq2_dense_payloads A8 matvec bit-exact");
+        }
+
+        auto p0 = make_fitq2_payload_mem(5, 128, 256, true, 9001, false);
+        auto p1 = make_fitq2_payload_mem(5, 128, 256, true, 9055, false);
+        std::vector<char> out_bad(16, 1);
+        check(!fitq::try_concat_fitq2_dense_payloads({}, out_bad) && out_bad.empty(),
+              "try_concat_fitq2_dense_payloads rejects 0 parts and clears out");
+        out_bad.assign(16, 2);
+        const std::array<std::span<const char>, 1> one_span{{{p0.data(), p0.size()}}};
+        check(!fitq::try_concat_fitq2_dense_payloads(one_span, out_bad) && out_bad.empty(),
+              "try_concat_fitq2_dense_payloads rejects <2 parts");
+        out_bad.assign(16, 3);
+        const std::array<std::span<const char>, 2> mismatch_signs{{{p0.data(), p0.size()}, {p1.data(), p1.size()}}};
+        check(!fitq::try_concat_fitq2_dense_payloads(mismatch_signs, out_bad) && out_bad.empty(),
+              "try_concat_fitq2_dense_payloads rejects mismatched in_signs and clears out");
+        auto p_fq6 = make_fitq2_payload_mem(8, 128, 256, true, 9099, false);
+        copy_in_signs(p_fq6, p0);
+        const std::array<std::span<const char>, 2> mismatch_code{{{p0.data(), p0.size()}, {p_fq6.data(), p_fq6.size()}}};
+        check(!fitq::try_concat_fitq2_dense_payloads(mismatch_code, out_bad),
+              "try_concat_fitq2_dense_payloads rejects mismatched code");
+        auto p_no_out = make_fitq2_payload_mem(5, 128, 256, false, 9111, false);
+        copy_in_signs(p_no_out, p0);
+        const std::array<std::span<const char>, 2> mismatch_rot{{{p0.data(), p0.size()}, {p_no_out.data(), p_no_out.size()}}};
+        check(!fitq::try_concat_fitq2_dense_payloads(mismatch_rot, out_bad),
+              "try_concat_fitq2_dense_payloads rejects mismatched rot_out");
+        auto p_cols = make_fitq2_payload_mem(5, 128, 384, true, 9122, false);
+        const std::array<std::span<const char>, 2> mismatch_cols{{{p0.data(), p0.size()}, {p_cols.data(), p_cols.size()}}};
+        check(!fitq::try_concat_fitq2_dense_payloads(mismatch_cols, out_bad),
+              "try_concat_fitq2_dense_payloads rejects mismatched cols");
+        copy_in_signs(p1, p0);
+        // Self-aliasing safety: part 0 views `out` itself.
+        {
+            std::vector<char> alias_out = p0;
+            const std::array<std::span<const char>, 2> alias_parts{{{alias_out.data(), alias_out.size()}, {p1.data(), p1.size()}}};
+            check(fitq::try_concat_fitq2_dense_payloads(alias_parts, alias_out),
+                  "try_concat_fitq2_dense_payloads handles self-aliasing out");
+            std::vector<char> ref_out;
+            const std::array<std::span<const char>, 2> ref_parts{{{p0.data(), p0.size()}, {p1.data(), p1.size()}}};
+            check(fitq::try_concat_fitq2_dense_payloads(ref_parts, ref_out) && alias_out == ref_out,
+                  "try_concat_fitq2_dense_payloads self-alias output is bit-exact");
+        }
+        auto p_unit = p1;
+        FitqMat hu{};
+        std::memcpy(&hu, p_unit.data(), sizeof hu);
+        hu.unit *= 1.25f;
+        std::memcpy(p_unit.data(), &hu, sizeof hu);
+        const std::array<std::span<const char>, 2> mismatch_unit{{{p0.data(), p0.size()}, {p_unit.data(), p_unit.size()}}};
+        check(!fitq::try_concat_fitq2_dense_payloads(mismatch_unit, out_bad),
+              "try_concat_fitq2_dense_payloads rejects mismatched unit");
+        auto p_trunc = p1;
+        p_trunc.resize(p_trunc.size() - 4);
+        const std::array<std::span<const char>, 2> trunc_parts{{{p0.data(), p0.size()}, {p_trunc.data(), p_trunc.size()}}};
+        check(!fitq::try_concat_fitq2_dense_payloads(trunc_parts, out_bad),
+              "try_concat_fitq2_dense_payloads rejects truncated part");
+        auto p_v1 = p1;
+        FitqMat hv1{};
+        std::memcpy(&hv1, p_v1.data(), sizeof hv1);
+        hv1.flags &= uint8_t(~kFitqV2Flags);
+        std::memcpy(p_v1.data(), &hv1, sizeof hv1);
+        const std::array<std::span<const char>, 2> v1_parts{{{p0.data(), p0.size()}, {p_v1.data(), p_v1.size()}}};
+        check(!fitq::try_concat_fitq2_dense_payloads(v1_parts, out_bad),
+              "try_concat_fitq2_dense_payloads rejects FITQ 1.0 flags");
+        auto p_slot0 = make_fitq2_payload_mem(5, 128, 256, true, 9200, true);
+        auto p_slot1 = make_fitq2_payload_mem(5, 128, 256, true, 9210, true);
+        copy_in_signs(p_slot1, p_slot0);
+        const std::array<std::span<const char>, 2> slot_parts{{{p_slot0.data(), p_slot0.size()}, {p_slot1.data(), p_slot1.size()}}};
+        check(!fitq::try_concat_fitq2_dense_payloads(slot_parts, out_bad),
+              "try_concat_fitq2_dense_payloads rejects expert slots");
+        copy_in_signs(p_slot1, p0);
+        const std::array<std::span<const char>, 2> mixed_slot{{{p0.data(), p0.size()}, {p_slot1.data(), p_slot1.size()}}};
+        check(!fitq::try_concat_fitq2_dense_payloads(mixed_slot, out_bad),
+              "try_concat_fitq2_dense_payloads rejects mixed dense + expert slot");
+        // 32-bit stream_bytes overflow: 210,000 copies of 128x256 fq5 (20,480 B stream each = 4.30 GB > UINT32_MAX).
+        {
+            std::vector<std::span<const char>> many(210000u, std::span<const char>{p0.data(), p0.size()});
+            out_bad.assign(8, 7);
+            check(!fitq::try_concat_fitq2_dense_payloads(many, out_bad) && out_bad.empty(),
+                  "try_concat_fitq2_dense_payloads rejects 32-bit stream_bytes overflow");
+        }
+    }
 }
 
 void test_nemochonk_fitq2_folder() {

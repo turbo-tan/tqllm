@@ -280,6 +280,11 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
     const std::string out_name = nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output);
     const std::string emb_name = nemochonk_tensor_name(cfg, -1, NemoChonkRole::TokenEmbd);
     uint64_t dense_ws = 0;
+    // Conservative rot_out=128 (7<<8) upper bound: GGUF header does not expose per-tensor rot_out.
+    auto note_dense_ws = [&](uint64_t r, uint64_t c, uint64_t lim) {
+        dense_ws = std::max(dense_ws, uint64_t(fitq::v2_dense_workspace_bytes(clamp_i(r), clamp_i(c), clamp_i(lim),
+                                                                              false, 7u << 8)));
+    };
     for (const auto & kv : g.tensors) {
         const auto & t = kv.second;
         if (!gguf_is_fitq2(t.type)) continue;
@@ -288,9 +293,7 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
         } else if (kv.first != emb_name && t.ne.size() == 2 && t.ne[0] > 0 && t.ne[1] > 0) {
             any_dense = true;
             const uint64_t lim = (kv.first == out_name) ? 8u : C;
-            // Conservative rot_out=128 (7<<8) upper bound: GGUF header does not expose per-tensor rot_out.
-            dense_ws = std::max(dense_ws, uint64_t(fitq::v2_dense_workspace_bytes(
-                                              clamp_i(t.ne[1]), clamp_i(t.ne[0]), clamp_i(lim), false, 7u << 8)));
+            note_dense_ws(t.ne[1], t.ne[0], lim);
         }
     }
     if (!any_dense && !any_exp) return 0u;
@@ -298,6 +301,26 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
     const uint64_t L = uint64_t(cfg.moe_latent_dim);
     const uint64_t K = uint64_t(std::max(1, cfg.n_expert_used));
     const uint64_t E = uint64_t(std::max(1, cfg.n_expert));
+    if (any_dense && H > 0 && (H % 128u) == 0) {
+        auto note_fused = [&](uint64_t r) {
+            if (r > 0u && (r % 128u) == 0u) note_dense_ws(r, H, C);
+        };
+        if (cfg.n_gdp_layers() > 0) {
+            const uint64_t qd = uint64_t(cfg.gdp_n_head) * uint64_t(cfg.gdp_dk);
+            const uint64_t kd = uint64_t(cfg.gdp_r) * qd;
+            const uint64_t vd = uint64_t(cfg.gdp_r) * uint64_t(cfg.gdp_inner);
+            const uint64_t gd = uint64_t(cfg.gdp_inner);
+            note_fused(qd + kd + vd + gd);
+            note_fused(qd + kd);
+            note_fused(vd + gd);
+        }
+        if (cfg.n_attn_layers() > 0 || cfg.has_mtp) {
+            note_fused(uint64_t(cfg.n_head) * uint64_t(cfg.head_dim) + 2u * uint64_t(cfg.head_dim));
+        }
+        if (cfg.n_moe_layers() > 0 || cfg.has_mtp) {
+            note_fused(E + L);
+        }
+    }
     const uint64_t F_exp = uint64_t(std::max(1, cfg.max_ff_exp()));
     // Matches finalize_a8_workspaces (max of flat small-batch split-K and grouped bounds) + shared a8_shared_act_buf.
     auto flat_extra = [&](uint64_t rows, uint64_t cols) -> uint64_t {
@@ -960,6 +983,55 @@ inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
     };
     const auto w = largest_prefill_window(capped, chunk, [&](int n) { return fits(n) ? std::optional(n) : std::nullopt; });
     return w ? *w : 0;
+}
+
+inline constexpr int kNemoChonkSuperPipelineMinTokens = 16384;
+
+// Plan balanced super-window pass widths covering `total` tokens, each <= `agreed_cap`:
+// - Single-chunk (`total <= chunk`): `{total}`.
+// - Unavoidable multi-pass (`total > agreed_cap`): `ceil(n_sub / max_sub)` chunk-aligned balanced passes
+//   executed inside one super-window allocation (eliminates lopsided tails and inter-pass barriers on 2+ GPUs).
+// - Warm multi-GPU (`world_ranks >= 2 && all_warm && total >= pipeline_min_tokens`): splits single-pass windows
+//   into 2 balanced pipelined passes so Rank 0 Pass 1 overlaps Rank 1 Pass 0 across devices.
+inline std::vector<int> nemochonk_plan_super_passes(int total, int chunk, int agreed_cap,
+                                                    int world_ranks, bool all_warm,
+                                                    int pipeline_min_tokens = kNemoChonkSuperPipelineMinTokens) {
+    if (total <= 0 || chunk <= 0 || agreed_cap <= 0) return {};
+    if (total <= chunk) return (agreed_cap >= total) ? std::vector<int>{total} : std::vector<int>{};
+    if (agreed_cap <= chunk) return {};
+    const int n_sub = (total + chunk - 1) / chunk;
+    const int max_sub = std::max(1, agreed_cap / chunk);
+    int n_passes = 1;
+    if (total > agreed_cap) {
+        n_passes = std::max(2, (n_sub + max_sub - 1) / max_sub);
+    } else if (world_ranks >= 2 && all_warm && pipeline_min_tokens > 0 &&
+               total >= pipeline_min_tokens && n_sub >= 2) {
+        n_passes = 2;
+    }
+    if (n_passes == 1) return {total};
+    std::vector<int> passes;
+    passes.reserve(size_t(n_passes));
+    int rem_tok = total;
+    int rem_sub = n_sub;
+    for (int p = 0; p < n_passes; ++p) {
+        const int left_p = n_passes - p;
+        if (left_p == 1) {
+            passes.push_back(rem_tok);
+            break;
+        }
+        int take_sub = std::clamp((rem_sub + left_p - 1) / left_p, 1, max_sub);
+        int take_tok = take_sub * chunk;
+        if (left_p == 2 && rem_tok - take_tok < chunk && take_sub > 1 &&
+            int64_t(rem_tok - (take_sub - 1) * chunk) <= int64_t(agreed_cap)) {
+            --take_sub;
+            take_tok = take_sub * chunk;
+        }
+        take_tok = std::min(take_tok, rem_tok - (left_p - 1));
+        passes.push_back(take_tok);
+        rem_tok -= take_tok;
+        rem_sub = (rem_tok + chunk - 1) / chunk;
+    }
+    return passes;
 }
 
 // Per-rank snapshot for closed-loop cross-rank HostExpertTier RAM rebalancing on multi-GPU `--split layer`.

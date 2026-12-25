@@ -581,6 +581,34 @@ int main() {
                                             uint64_t(250) << 20, uint64_t(2) << 30, 512, nvme_ring,
                                             /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 0,
               "single-chunk SW: respects 256 MiB VRAM spare floor");
+
+        // Multi-pass & warm 2-GPU pipelined super-window pass planner.
+        check(nemochonk_plan_super_passes(0, 512, 32768, 2, true).empty(), "super_passes: empty on total=0");
+        check(nemochonk_plan_super_passes(431, 512, 431, 2, true) == std::vector<int>{431},
+              "super_passes: single-chunk stays 1 pass");
+        check(nemochonk_plan_super_passes(12997, 512, 12997, 2, true) == std::vector<int>{12997},
+              "super_passes: below pipeline threshold stays 1 pass");
+        check(nemochonk_plan_super_passes(30061, 512, 30061, 2, false) == std::vector<int>{30061},
+              "super_passes: cold 2-GPU stays 1 pass (no extra NVMe sweep)");
+        check(nemochonk_plan_super_passes(30061, 512, 30061, 1, true) == std::vector<int>{30061},
+              "super_passes: 1-GPU stays 1 pass");
+        check(nemochonk_plan_super_passes(30061, 512, 30061, 2, true) == std::vector<int>({15360, 14701}),
+              "super_passes: warm 2-GPU 30K splits into 2 balanced chunk-aligned passes");
+        check(nemochonk_plan_super_passes(48500, 512, 32768, 2, false) == std::vector<int>({24576, 23924}),
+              "super_passes: unavoidable 2-pass balances evenly even when cold");
+        check(nemochonk_plan_super_passes(100000, 512, 32768, 2, true) ==
+                  std::vector<int>({25088, 25088, 25088, 24736}),
+              "super_passes: 100K balances cleanly across 4 passes <= 32768");
+        check(nemochonk_plan_super_passes(1025, 512, 1024, 2, false) == std::vector<int>({512, 513}),
+              "super_passes: avoids 1-token trailing pass when balanced split fits agreed_cap");
+        check(nemochonk_plan_super_passes(400, 512, 200, 2, true).empty(),
+              "super_passes: empty when single-chunk total exceeds agreed_cap");
+        check(nemochonk_plan_super_passes(1024, 512, 512, 2, true).empty(),
+              "super_passes: empty when multi-chunk agreed_cap <= chunk");
+        check(nemochonk_plan_super_passes(20000, 512, 12000, 2, true) == std::vector<int>({10240, 9760}),
+              "super_passes: non-chunk-multiple agreed_cap stays <= agreed_cap");
+        check(nemochonk_plan_super_passes(30061, 512, 30061, 4, true) == std::vector<int>({15360, 14701}),
+              "super_passes: world_ranks=4 warm split produces 2 balanced passes");
     }
 
     // 8. Pure indexer-score sizing, shrink-keep cap, MTP continuation gate, and nemochonk_plan_vram union/conditionals.
@@ -1685,6 +1713,33 @@ int main() {
         check(nemochonk_host_tier_attach_reserve(kRes64, kChunkSz, false, 0, 2, std::numeric_limits<size_t>::max()) ==
                   std::numeric_limits<size_t>::max(),
               "attach_reserve: saturates cleanly on huge local_ranks");
+    }
+
+    {
+        // Small-C (C=8) fused dense mixer (GDP qkvg=7680x5632 -> splits8=4, ws_8=983,040+47,872+16=1,030,928 > unfused 2048x5632).
+        GgufFile g4;
+        g4.tensors["blk.0.attn_q.weight"].type = GGML_FITQ2_FQ5;
+        g4.tensors["blk.0.attn_q.weight"].ne = {5632, 2048};
+        NemoChonkConfig cfg4;
+        cfg4.hidden = 5632;
+        cfg4.n_layer = 1;
+        cfg4.layers.resize(1);
+        cfg4.layers[0].is_gdp = true;
+        cfg4.gdp_n_head = 16;
+        cfg4.gdp_dk = 128;
+        cfg4.gdp_dv = 64;
+        cfg4.gdp_r = 1;
+        cfg4.gdp_inner = 1024;
+        // gdp_qkvg_r = 2048 + 2048 + 1024 + 1024 = 6144 <= 8192 -> splits8=4 -> accum = 8*6144*4*4 = 786,432 > unfused 8*2048*8*4 = 524,288.
+        const uint64_t fused_c8 = nemochonk_fitq2_scratch_bytes(g4, cfg4, 8);
+        const uint64_t act8_5632 = 8u * 5632u + 8u * 44u * 4u + 8u * 44u * 4u;  // 47,872 (16B aligned)
+        check(fused_c8 == (act8_5632 + 8u * 6144u * 4u * 4u + 16u) + act8_5632,
+              "nemochonk_fitq2_scratch_bytes: covers fused gdp_qkvg split-K workspace at C=8");
+        // A joined matrix above 8192 rows still runs split 2 (v2_split_k): the plan has to follow the kernels' rule. Both parts
+        // of qkvg need less here: q + k = 4096 rows in 4 splits, v + g = 8448 rows in 2.
+        cfg4.gdp_inner = 4224;  // 2048 + 2048 + 4224 + 4224 = 12544 rows
+        check(nemochonk_fitq2_scratch_bytes(g4, cfg4, 8) == (act8_5632 + 8u * 12544u * 2u * 4u + 16u) + act8_5632,
+              "nemochonk_fitq2_scratch_bytes: joined gdp_qkvg above 8192 rows reserves two splits");
     }
 
     if (fails) {
