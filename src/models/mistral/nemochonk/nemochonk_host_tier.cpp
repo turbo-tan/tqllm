@@ -46,18 +46,18 @@ bool host_tier_high_cap(size_t model_experts_b, size_t model_total_b) noexcept {
 }
 
 #if defined(__linux__)
-bool nemochonk_linux_thp_sync_defrag() noexcept {
-    static const bool sync_defrag = []() noexcept -> bool {
+NemoChonkThpDefrag nemochonk_linux_thp_defrag() noexcept {
+    static const NemoChonkThpDefrag mode = []() noexcept -> NemoChonkThpDefrag {
         try {
             std::ifstream f("/sys/kernel/mm/transparent_hugepage/defrag");
             std::string s;
-            if (!f || !std::getline(f, s)) return true;  // fail closed
-            return nemochonk_parse_thp_sync_defrag(s);
+            if (!f || !std::getline(f, s)) return NemoChonkThpDefrag::Always;  // fail closed
+            return nemochonk_parse_thp_defrag(s);
         } catch (...) {
-            return true;
+            return NemoChonkThpDefrag::Always;
         }
     }();
-    return sync_defrag;
+    return mode;
 }
 
 uint64_t nemochonk_linux_hpage_pmd_bytes() noexcept {
@@ -186,17 +186,24 @@ static char * alloc_raw_host_tier_chunk(size_t bytes, size_t reserve_b, bool all
     // Request 2 MiB THP while unfragmented RAM remains (>= reserve + bytes + 4 GiB) on hosts > 32 GiB
     // so both ranks get ~100% 2 MiB huge pages without triggering synchronous compaction or OS swap.
     bool want_thp = false;
-    if (allow_thp && nemochonk_linux_thp_available() && bytes >= kThpAlign) {
+    const bool thp_avail = nemochonk_linux_thp_available();
+    const NemoChonkThpDefrag defrag_mode = thp_avail ? nemochonk_linux_thp_defrag() : NemoChonkThpDefrag::Async;
+    if (allow_thp && thp_avail && bytes >= kThpAlign) {
         try {
             const uint64_t hpage_pmd_b = nemochonk_linux_hpage_pmd_bytes();
             const uint64_t total_b = total_hint ? uint64_t(total_hint) : uint64_t(host_ram_bytes());
             const uint64_t avail_b = avail_hint ? uint64_t(avail_hint) : uint64_t(host_available_ram_bytes());
             if (nemochonk_should_use_thp(bytes, reserve_b, avail_b, total_b,
                                          /*sync_defrag=*/false, std::nullopt, hpage_pmd_b)) {
-                const bool sync_defrag = nemochonk_linux_thp_sync_defrag();
-                const auto free_thp = sync_defrag ? nemochonk_linux_free_thp_bytes(hpage_pmd_b) : std::nullopt;
-                want_thp = nemochonk_should_use_thp(bytes, reserve_b, avail_b, total_b,
-                                                    sync_defrag, free_thp, hpage_pmd_b);
+                const bool sync_defrag = (defrag_mode != NemoChonkThpDefrag::Async);
+                if (nemochonk_should_use_thp(bytes, reserve_b, avail_b, total_b,
+                                             sync_defrag, std::nullopt, hpage_pmd_b)) {
+                    want_thp = true;
+                } else {
+                    const auto free_thp = nemochonk_linux_free_thp_bytes(hpage_pmd_b);
+                    want_thp = nemochonk_should_use_thp(bytes, reserve_b, avail_b, total_b,
+                                                        sync_defrag, free_thp, hpage_pmd_b);
+                }
             }
         } catch (...) {
             want_thp = false;
@@ -212,8 +219,10 @@ static char * alloc_raw_host_tier_chunk(size_t bytes, size_t reserve_b, bool all
             // Fault 1 byte per 2 MiB stride so Linux backs the VMA with 2 MiB THP before CUDA pins it.
             auto * cp = static_cast<volatile char *>(p);
             for (size_t off = 0; off < mapped_b; off += kThpAlign) cp[off] = 0;
-        } else {
+        } else if (thp_avail && defrag_mode == NemoChonkThpDefrag::Always) {
 #ifdef MADV_NOHUGEPAGE
+            // Under defrag=[always], un-advised VMAs still trigger direct synchronous compaction on fault;
+            // under [madvise]/[defer+madvise], leaving the VMA un-advised lets it take free 2 MiB pages without compacting.
             (void) madvise(p, mapped_b, MADV_NOHUGEPAGE);
 #endif
         }
@@ -471,7 +480,7 @@ void NemoChonkCuda::fit_host_tier() {
     const bool want_detach = before > 0 && cur_avail < host_tier_reserve_b;
     const size_t rem_downstream = (local_ranks > 1u && tp) ? size_t(std::max(0, tp->local_downstream())) : 0u;
     const size_t attach_reserve = nemochonk_host_tier_attach_reserve(
-        host_tier_reserve_b, chunk_b, !first_fit, rem_downstream, host_tier_min_viable_chunks);
+        host_tier_reserve_b, chunk_b, !first_fit, rem_downstream, host_tier_min_viable_chunks, local_ranks);
     const int target_add = !want_detach
         ? host_tier_attach_chunks(before, max_target, host_tier_min_viable_chunks,
                                   uint64_t(cur_avail), uint64_t(attach_reserve), uint64_t(chunk_b),

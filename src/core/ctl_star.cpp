@@ -3,6 +3,7 @@
 #include "platform/sock.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -12,7 +13,9 @@ namespace tqllm {
 namespace {
 constexpr uint32_t kMagic = 0x74716c32;  // "tql2"
 struct Hello { uint32_t magic; int32_t rank, world; char host[64]; char tag[64]; };
-struct Reply { int32_t ok, local, local_down; uint32_t blob; char err[188]; };
+struct Reply { int32_t ok, local; uint32_t blob; char err[188]; int32_t local_down; };
+static_assert(sizeof(Reply) == 204 && offsetof(Reply, err) == 12,
+              "Reply wire offsets must stay compatible with older builds");
 
 void full_io(sock::fd_t fd, void * p, size_t n, bool send) {
     auto * c = static_cast<char *>(p);

@@ -610,16 +610,30 @@ inline HostTierPlan nemochonk_plan_host_tier(size_t host_avail, size_t host_tota
                           rank_tier_weight, total_tier_weight, 0, direct_io_supported, high_cap);
 }
 
-// Parse Linux /sys/kernel/mm/transparent_hugepage/defrag text.
-// Returns false only when [defer] or [never] is explicitly active; fails closed (true) for [always],
-// [madvise], [defer+madvise], or empty/unrecognized text (any mode that can synchronously compact MADV_HUGEPAGE).
-inline constexpr bool nemochonk_parse_thp_sync_defrag(std::string_view text) noexcept {
+// Linux /sys/kernel/mm/transparent_hugepage/defrag policy:
+// - Async: [defer] or [never] (no direct synchronous compaction on MADV_HUGEPAGE)
+// - Madvise: [madvise] or [defer+madvise] (direct compaction only on MADV_HUGEPAGE VMAs; un-advised VMAs may still
+//   receive already-free 2 MiB pages when enabled=[always] without direct compaction)
+// - Always: [always] or unreadable/unrecognized text (fail closed: direct compaction even on un-advised VMAs)
+enum class NemoChonkThpDefrag : uint8_t {
+    Async = 0,
+    Madvise = 1,
+    Always = 2,
+};
+
+inline constexpr NemoChonkThpDefrag nemochonk_parse_thp_defrag(std::string_view text) noexcept {
     const size_t l = text.find('[');
-    if (l == std::string_view::npos) return true;
+    if (l == std::string_view::npos) return NemoChonkThpDefrag::Always;
     const size_t r = text.find(']', l + 1u);
-    if (r == std::string_view::npos) return true;
+    if (r == std::string_view::npos) return NemoChonkThpDefrag::Always;
     const std::string_view active = text.substr(l + 1u, r - (l + 1u));
-    return active != "defer" && active != "never";
+    if (active == "defer" || active == "never") return NemoChonkThpDefrag::Async;
+    if (active == "madvise" || active == "defer+madvise") return NemoChonkThpDefrag::Madvise;
+    return NemoChonkThpDefrag::Always;
+}
+
+inline constexpr bool nemochonk_parse_thp_sync_defrag(std::string_view text) noexcept {
+    return nemochonk_parse_thp_defrag(text) != NemoChonkThpDefrag::Async;
 }
 
 // Parse Linux /proc/buddyinfo text and sum free bytes in order >= min_order contiguous blocks (>= thp_bytes)
@@ -709,8 +723,9 @@ inline std::optional<uint64_t> nemochonk_parse_buddyinfo_thp_bytes(
 // Decide whether a Linux HostTier chunk allocation should request 2 MiB THP (MADV_HUGEPAGE).
 // Requires the kernel PMD THP size (`thp_bytes`) to match the 2 MiB mapping/fault stride.
 // Under synchronous THP compaction (defrag=[madvise]/[always]/[defer+madvise]), allows THP whenever
-// /proc/buddyinfo shows >= chunk_bytes + 2 GiB of already-free pinnable 2 MiB buddy blocks, falling back
-// to `avail >= host_ram / 2` when /proc/buddyinfo is unavailable.
+// `avail >= host_ram / 2` (covering freshly copied models where RAM is mostly clean reclaimable page cache
+// and /proc/buddyinfo shows few free order-9 blocks) OR /proc/buddyinfo shows >= chunk_bytes + 2 GiB of
+// already-free pinnable 2 MiB buddy blocks.
 inline constexpr bool nemochonk_should_use_thp(uint64_t chunk_bytes, uint64_t reserve_bytes,
                                                uint64_t host_avail_bytes, uint64_t host_total_bytes,
                                                bool sync_defrag,
@@ -726,23 +741,32 @@ inline constexpr bool nemochonk_should_use_thp(uint64_t chunk_bytes, uint64_t re
         return false;
     }
     if (!sync_defrag) return true;
-    if (free_thp_bytes) {
-        return *free_thp_bytes >= kBuddyMargin && *free_thp_bytes - kBuddyMargin >= chunk_bytes;
-    }
-    return host_avail_bytes >= host_total_bytes / 2u;
+    if (host_avail_bytes >= host_total_bytes / 2u) return true;
+    return free_thp_bytes && *free_thp_bytes >= kBuddyMargin && *free_thp_bytes - kBuddyMargin >= chunk_bytes;
 }
 
 // Available-RAM reserve floor used when attaching elastic HostTier chunks:
-// - Post-startup (drain_idle): 1-chunk hysteresis above `reserve_bytes` to prevent oscillation.
+// - Multi-rank hosts (`local_ranks > 1`) enforce at least 2.5 GiB per local rank so post-startup prompt
+//   buffers (`avail_host = host_avail / local_ranks`) keep super-window headroom on 3-4 GPU 64 GiB hosts
+//   without raising the floor on 2-GPU 128 GiB hosts where `reserve_bytes` already exceeds 5 GiB.
+// - Post-startup (drain_idle): 1-chunk hysteresis above the floor to prevent oscillation.
 // - First fit on upstream multi-GPU ranks (`rem_downstream > 0`): leaves each downstream local rank its
 //   minimum viable chunk floor plus 1 chunk of headroom.
-// - First fit on single-GPU or the final local rank (`rem_downstream == 0`): exact `reserve_bytes`
+// - First fit on single-GPU or the final local rank (`rem_downstream == 0`): exact floor
 //   (attach loop itself still checks `avail >= floor + chunk_bytes`).
 inline constexpr size_t nemochonk_host_tier_attach_reserve(
     size_t reserve_bytes, size_t chunk_bytes, bool fitted_once,
-    size_t rem_downstream, int min_viable_chunks) noexcept {
+    size_t rem_downstream, int min_viable_chunks, size_t local_ranks = 1u) noexcept {
     if (chunk_bytes == 0u) return reserve_bytes;
     constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    constexpr size_t kPromptHeadroomPerRank = size_t(2560) << 20;  // 2.5 GiB per local rank
+    size_t floor_bytes = reserve_bytes;
+    if (local_ranks > 1u) {
+        const size_t rank_floor = (local_ranks > kMax / kPromptHeadroomPerRank)
+                                      ? kMax
+                                      : (local_ranks * kPromptHeadroomPerRank);
+        if (rank_floor > floor_bytes) floor_bytes = rank_floor;
+    }
     size_t extra_chunks = 0u;
     if (fitted_once) {
         extra_chunks = 1u;
@@ -751,9 +775,9 @@ inline constexpr size_t nemochonk_host_tier_attach_reserve(
         if (per_down > kMax / rem_downstream) return kMax;
         extra_chunks = rem_downstream * per_down;
     }
-    if (extra_chunks == 0u) return reserve_bytes;
-    if (extra_chunks > (kMax - reserve_bytes) / chunk_bytes) return kMax;
-    return reserve_bytes + extra_chunks * chunk_bytes;
+    if (extra_chunks == 0u) return floor_bytes;
+    if (extra_chunks > (kMax - floor_bytes) / chunk_bytes) return kMax;
+    return floor_bytes + extra_chunks * chunk_bytes;
 }
 
 // Whether VRAM covers < 60% of a rank's routed experts (heavy HostTier RAM offload):
