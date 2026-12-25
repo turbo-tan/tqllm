@@ -21,14 +21,16 @@ struct OneTokenEngine : Engine {
     void set_penalties(float repeat, float frequency) override { sp_.repeat = repeat; sp_.frequency = frequency; }
 
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override {
+        gen_ = Gen{};  // a request that fails here leaves nothing behind
         check_prompt(prompt);
         const auto t0 = Clock::now();
         read_prompt(prompt);
-        gen_ = Gen{};
-        gen_.count = count; gen_.pos = uint32_t(prompt.size()); gen_.done = count == 0;
-        gen_.tok = pick({});
-        gen_.t1 = Clock::now();
-        gen_.prefill_us = us(gen_.t1 - t0);
+        Gen g;
+        g.count = count; g.pos = uint32_t(prompt.size()); g.done = count == 0;
+        g.tok = pick({});
+        g.t1 = Clock::now();
+        g.prefill_us = us(g.t1 - t0);
+        gen_ = std::move(g);
     }
     bool spec_advance() override {
         if (gen_.done) return false;
@@ -51,6 +53,7 @@ struct OneTokenEngine : Engine {
         gen_ = Gen{};
         return out;
     }
+    void spec_abort(int) override { gen_ = Gen{}; }
     const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
 
 protected:
