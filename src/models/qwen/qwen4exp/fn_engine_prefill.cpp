@@ -1270,9 +1270,14 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 // 480 MB safety headroom for dynamic KV/dense-pool/prefill allocations so tight cards cannot OOM;
                 // >16K prompts (e.g. Issue #170 28K) borrow banks and use large chunks instead of small chunks.
                 constexpr size_t kNoBorrowHeadroom = size_t(480) << 20;
+                constexpr int kLongNoBorrowMinChunk = 4096;
                 bool picked_no_borrow = false;
-                if (all_res && !f_.cp->run.tune.chunk_set && (!turn || T <= 16896 || (!gsnap && !bsnap)) &&
-                    T > 1024 && T <= 16896 && p_sized.release > 0) {
+                const bool allow_long_no_borrow = !f_.cp->run.exact || !turn || (!gsnap && !bsnap) || turn_fast;
+                if (all_res && !f_.cp->run.tune.chunk_set &&
+                    ((T > 1024 && T <= 16896 && (!turn || (!gsnap && !bsnap) || T <= 16896)) ||
+                     (T > 16896 && allow_long_no_borrow)) &&
+                    p_sized.release > 0) {
+                    const int no_borrow_min = (T > 16896) ? kLongNoBorrowMinChunk : tqllm::flashnext::kLayerMajorChunkMin;
                     const size_t fixed_free = std::max(base_room.room, banks_total) - banks_total;
                     const size_t fixed_mtp = mtp_bank;
                     auto make_tn = [&](int c_try, bool keep_mtp) {
@@ -1294,7 +1299,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                     const size_t room_p1 = fixed_free > kNoBorrowHeadroom ? fixed_free - kNoBorrowHeadroom : 0;
                     auto picked = room_p1 > 0
                         ? tqllm::pick_resident_no_borrow_chunk(
-                              sh, T, room_p1, chunk, tqllm::flashnext::kLayerMajorChunkMin,
+                              sh, T, room_p1, chunk, no_borrow_min,
                               [&](int c_try) { return make_tn(c_try, true); })
                         : tqllm::ResidentNoBorrowChoice{};
                     bool drop_mtp = false;
@@ -1302,7 +1307,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                         const size_t room_p2 = fixed_free + fixed_mtp > kNoBorrowHeadroom ? fixed_free + fixed_mtp - kNoBorrowHeadroom : 0;
                         if (room_p2 > 0) {
                             picked = tqllm::pick_resident_no_borrow_chunk(
-                                sh, T, room_p2, chunk, tqllm::flashnext::kLayerMajorChunkMin,
+                                sh, T, room_p2, chunk, no_borrow_min,
                                 [&](int c_try) { return make_tn(c_try, false); });
                             if (picked.chunk > 0) drop_mtp = true;
                         }
