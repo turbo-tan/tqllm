@@ -72,7 +72,7 @@ public:
     bool drop_cache(uint64_t offset, uint64_t bytes) const noexcept;
 
 private:
-    friend bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got);
+    friend bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got, bool * used_async);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -91,9 +91,12 @@ bool read_direct_batch_available() noexcept;
 // Execute `count` positioned direct reads (bypassing OS page cache where supported) with high queue depth
 // on Linux via thread-local io_uring when offset, bytes, and dst are kDirectIoAlign-aligned and the file
 // supports O_DIRECT, falling back to ReadFile::read_direct_at() otherwise or on short/interrupted reads.
-// Writes per-op byte count (short at EOF, or -1 on error) to `got[i]` when non-null. Returns true iff every
-// op completed without error (got[i] >= 0); callers that require exact byte counts must pass `got` and check it.
-bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got = nullptr);
+// Writes per-op byte count (short at EOF, or -1 on error) to `got[i]` when non-null. On a short read
+// (including EOF), bytes in `ops[i].dst` beyond `got[i]` are undefined (filesystems such as ext4 may zero
+// the remainder of an O_DIRECT block). When `used_async` is non-null, writes true iff at least one op
+// completed on the asynchronous ring without aborting. Returns true iff every op completed without error
+// (got[i] >= 0); callers that require exact byte counts must pass `got` and check it.
+bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got = nullptr, bool * used_async = nullptr);
 
 // Shared libraries (plugins, optional runtimes).
 void * load_library(const std::string & path);  // nullptr on failure, reason in library_error()

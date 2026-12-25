@@ -364,7 +364,7 @@ thread_local bool g_uring_destroyed = false;
 
 bool probe_uring_available() noexcept {
     struct io_uring_params p{};
-    const int fd = int(syscall(__NR_io_uring_setup, 8u, &p));
+    const int fd = int(syscall(__NR_io_uring_setup, kUringEntries, &p));
     if (fd < 0) {
         const int err = errno;
         if (err == ENOSYS || err == EPERM || err == EACCES) {
@@ -555,7 +555,8 @@ bool read_direct_batch_available() noexcept {
 #endif
 }
 
-bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got) {
+bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got, bool * used_async) {
+    if (used_async) *used_async = false;
     if (count == 0) return true;
     if (!ops) return false;
     constexpr uint64_t kOffMax = uint64_t(std::numeric_limits<off_t>::max());
@@ -634,6 +635,7 @@ bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got) {
             uint32_t tail = ring_load_rlx(ring.sq_tail);
             const uint32_t dropped_before = ring_load_acq(ring.sq_dropped);
             bool ring_aborted = false;
+            bool any_ring_cqe = false;
             int abort_err = 0;
             int busy_retries = 0;
 
@@ -656,6 +658,7 @@ bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got) {
                     if (c_res == int32_t(op.bytes) || c_res == 0) {
                         res[op_i] = int64_t(c_res);
                         op_state[qidx] = 1u;
+                        any_ring_cqe = true;
                     } else if (c_res > 0) {
                         const size_t got_b = size_t(c_res);
                         if (got_b >= op.bytes || (got_b & (kDirectAlign - 1)) != 0) {
@@ -666,6 +669,7 @@ bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got) {
                             tail_got[qidx] = got_b;
                             op_state[qidx] = 3u;
                         }
+                        any_ring_cqe = true;
                     } else if (c_res == -EINTR || c_res == -EAGAIN || c_res == -EINVAL ||
                                c_res == -EOPNOTSUPP || c_res == -ECANCELED) {
                         if (c_res == -EOPNOTSUPP) g_uring_state.store(-1, std::memory_order_release);
@@ -673,6 +677,7 @@ bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got) {
                     } else {
                         res[op_i] = -1;
                         op_state[qidx] = 4u;
+                        any_ring_cqe = true;
                         all_ok = false;
                     }
                 }
@@ -786,13 +791,27 @@ bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got) {
                             sched_yield();
                             continue;
                         }
-#if defined(__NR_io_uring_register) && defined(IORING_REGISTER_SYNC_CANCEL) && \
-    defined(IORING_ASYNC_CANCEL_ANY) && defined(IORING_ASYNC_CANCEL_ALL)
-                        struct io_uring_sync_cancel_reg reg{};
-                        reg.flags = IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL;
-                        reg.timeout.tv_sec = 30;
-                        (void) syscall(__NR_io_uring_register, ring.ring_fd,
-                                       unsigned(IORING_REGISTER_SYNC_CANCEL), &reg, 1u);
+#if defined(__NR_io_uring_register)
+                        // Linux 6.0+ UAPI: IORING_REGISTER_SYNC_CANCEL is an enum member (not a macro), so define
+                        // the fixed ABI locally so older headers compile and 6.0+ kernels execute sync cancel.
+                        constexpr unsigned kIoringRegisterSyncCancel = 24u;
+                        constexpr uint32_t kIoringAsyncCancelAll = 1u << 0;
+                        constexpr uint32_t kIoringAsyncCancelAny = 1u << 2;
+                        struct SyncCancelReg {
+                            uint64_t addr;
+                            int32_t fd;
+                            uint32_t flags;
+                            int64_t tv_sec;
+                            int64_t tv_nsec;
+                            uint8_t opcode;
+                            uint8_t pad[7];
+                            uint64_t pad2[3];
+                        };
+                        static_assert(sizeof(SyncCancelReg) == 64);
+                        SyncCancelReg reg{};
+                        reg.flags = kIoringAsyncCancelAny | kIoringAsyncCancelAll;
+                        reg.tv_sec = 30;
+                        (void) syscall(__NR_io_uring_register, ring.ring_fd, kIoringRegisterSyncCancel, &reg, 1u);
                         (void) reap_cqes();
                         k_in = kernel_inflight_now();
 #endif
@@ -808,6 +827,8 @@ bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got) {
                 for (size_t qidx = 0; qidx < n_q; ++qidx) {
                     if (op_state[qidx] == 0u) op_state[qidx] = 2u;
                 }
+            } else if (used_async && any_ring_cqe) {
+                *used_async = true;
             }
 
             for (size_t qidx = 0; qidx < n_q; ++qidx) {

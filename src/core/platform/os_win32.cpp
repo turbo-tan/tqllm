@@ -130,7 +130,8 @@ bool ReadFile::drop_cache(uint64_t, uint64_t) const noexcept { return false; }
 
 bool read_direct_batch_available() noexcept { return false; }
 
-bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got) {
+bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got, bool * used_async) {
+    if (used_async) *used_async = false;
     if (count == 0) return true;
     if (!ops) return false;
     bool all_ok = true;
