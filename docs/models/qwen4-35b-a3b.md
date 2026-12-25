@@ -12,6 +12,7 @@ them active per token. It has its own sparse attention for long contexts and an 
 |---|---|---|
 | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), `UD-IQ4_XS`, two parts | 32.0 GB | tested on RTX 3090, RTX 5060 Ti, V100 and GB10 |
 | [YTan2000/Qwen4-35B-A3B-TQX](https://huggingface.co/YTan2000/Qwen4-35B-A3B-TQX), `TQX_M` (3.89 bpw), two parts | 39.3 GB, of which 21.8 GB is a word table that stays in system memory | for 16 GB cards and up; tested on RTX 3090 and RTX 5060 Ti |
+| the same repo, `TQX_mini`, two parts | 30.7 GB, of which 21.8 GB is the same word table | for 8 GB NVIDIA cards, 32 GB of system memory recommended; tested on RTX 3090 and RTX 5060 Ti with their memory filled up, not on a real 8 GB card |
 | [YTan2000/Qwen4.0-35B-A3B-TQ](https://huggingface.co/YTan2000/Qwen4.0-35B-A3B-TQ), `TQ_XS` | 27.2 GB | tested on RTX 3090 and V100 16 GB |
 | the same repo, `TQT` | 31.4 GB | supported; speeds of TQT files on RTX 5060 Ti and V100 are in [Benchmarks](../BENCHMARKS.md) |
 | the same repo, `drafters/Qwen4-35B-A3B-DFlash2-Q8_0.gguf` | 0.4 GB | the default drafter; `tqserve` downloads it by itself |

@@ -161,7 +161,7 @@ covered are in [Supported models](docs/SUPPORTED.md).
 <tbody>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/qwen.svg" width="20" height="20" alt="">&nbsp;<strong>Qwen4-35B-A3B</strong></td>
-  <td><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF">Unsloth GGUF</a> (UD-IQ4_XS), <a href="https://huggingface.co/YTan2000/Qwen4-35B-A3B-TQX">TQX_M</a>, TQ_XS, <a href="docs/models/qwen4exp-fitq.md">FITQ</a>, MLX MXFP4 (<a href="docs/models/qwen4-35b-a3b.md">guide</a>)</td>
+  <td><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF">Unsloth GGUF</a> (UD-IQ4_XS), <a href="https://huggingface.co/YTan2000/Qwen4-35B-A3B-TQX">TQX_M, TQX_mini</a>, TQ_XS, <a href="docs/models/qwen4exp-fitq.md">FITQ</a>, MLX MXFP4 (<a href="docs/models/qwen4-35b-a3b.md">guide</a>)</td>
   <td align="center">✓<sup>V</sup></td><td></td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td></td>
 </tr>
 <tr>

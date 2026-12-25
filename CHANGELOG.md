@@ -29,6 +29,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - **Qwen4-35B files for 8 GB cards** (#523). The experts of one layer can be stored at up to three rates, down to 1 bit per weight (new FNT
   types 343 to 346, `docs/reference/formats.md`). Each expert gets a slot of its own size, so more experts fit on the card. TQT is
   read for the dense matrices of Qwen4 MoE files. CUDA only; the other engines refuse such a file with a message.
+- **New model file: Qwen4-35B TQX_mini**, 7.82 GiB without the draft layer, for 8 GB NVIDIA cards ([guide](docs/models/qwen4-35b-a3b.md)).
 - **Qwen4-35B with several users: warm chats keep the experts on the card** (#488). The memory plan counts a shared `--context` once, no
   longer reserves the drafter's room twice, counts only new rows when a chat continues, and moves the longest idle chat out before it
   shrinks the expert bank.
