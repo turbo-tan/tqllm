@@ -3,7 +3,7 @@
 #include "dequant.hpp"
 #include "dev_alloc.cuh"
 #include "attention_gen.cuh"
-#include "engine.hpp"
+#include "one_token_engine.hpp"
 #include "graph_runner.hpp"
 #include "nanbeige_config.hpp"
 #include "nanbeige_kernels.cuh"
@@ -19,10 +19,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstring>
-#include <random>
 #include <stdexcept>
 #include <utility>
 
@@ -57,7 +55,7 @@ struct Wm {
 };
 struct Layer { Wm q, k, v, o, gate, up, down; Buf attn_norm, ffn_norm; };
 
-struct NanbeigeEngine final : Engine {
+struct NanbeigeEngine final : OneTokenEngine {
     static constexpr size_t kMaxDecodeGraphs = 16;
 
     NanbeigeConfig cfg;
@@ -78,12 +76,8 @@ struct NanbeigeEngine final : Engine {
     std::vector<Buf> kc_, vc_;  // [pass * layers + layer]: context x kv_heads * head_dim
     Buf vlog_, amax_, x_, norm_, q_, k_, v_, attn_, proj_, gate_, up_, mlp_, logits_, part_, dpos_, tokens_;
     std::vector<uint32_t> cached_;  // tokens whose K/V is in the cache (positions 0..)
-    struct Gen { uint32_t tok = 0, pos = 0, count = 0; std::vector<uint32_t> out; bool done = true; std::chrono::steady_clock::time_point t1; uint64_t prefill_us = 0, steps = 0; } gen_;
-    SamplingParams sp_;
-    bool ignore_eos_ = false;
     bool fp16_ = false;  // compute capability < 8 (V100): FP16 weights and GEMMs, BF16 activations elsewhere
     Buf in16_, out16_;
-    std::mt19937_64 rng_{0};
 
     NanbeigeEngine(const std::string & path, const std::string & tokpath, uint32_t ctx) : context_(ctx) {
         if (!context_) throw std::invalid_argument("context must be positive");
@@ -346,7 +340,7 @@ struct NanbeigeEngine final : Engine {
         }
     }
 
-    uint32_t pick(const std::vector<uint32_t> & recent) {
+    uint32_t pick(const std::vector<uint32_t> & recent) override {
         if (sp_.temperature <= 0.f) {
             uint32_t best = 0;
             ck(cudaMemcpyAsync(&best, amax_.p, sizeof(best), cudaMemcpyDeviceToHost, stream));
@@ -382,56 +376,26 @@ struct NanbeigeEngine final : Engine {
     }
     bool set_step_graphs(bool on) override { graph_runner_.set_disabled(!on); return true; }
 
-    bool incremental() const override { return true; }
-    void set_ignore_eos(bool on) override { ignore_eos_ = on; }
-    void set_sampling(float t, float top_p, int top_k, uint64_t seed, float presence) override {
-        sp_.temperature = t; sp_.top_p = top_p; sp_.top_k = top_k; sp_.presence = presence; sp_.seed = seed;
-        rng_.seed(seed ? seed : std::random_device{}());
-    }
-    void set_penalties(float repeat, float frequency) override { sp_.repeat = repeat; sp_.frequency = frequency; }
-
     uint32_t prefix_reuse(int, const std::vector<uint32_t> & p) const override {
         size_t i = 0;
         while (i < cached_.size() && i + 1 < p.size() && cached_[i] == p[i]) ++i;
         return uint32_t(i);
     }
-    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override {
+    void check_prompt(const std::vector<uint32_t> & prompt) const override {
         if (prompt.empty()) throw std::runtime_error("nanbeige: empty prompt");
         if (prompt.size() + 1 >= context_) throw std::runtime_error("nanbeige: the prompt fills the context");
-        const auto t0 = std::chrono::steady_clock::now();
+    }
+    void read_prompt(const std::vector<uint32_t> & prompt) override {
         const uint32_t keep = prefix_reuse(0, prompt);
         cached_.resize(keep);
         run(prompt.data() + keep, int(prompt.size() - keep), keep, true);
         cached_.insert(cached_.end(), prompt.begin() + keep, prompt.end());
-        gen_ = Gen{};
-        gen_.count = count; gen_.pos = uint32_t(prompt.size()); gen_.done = count == 0;
-        gen_.tok = pick({});
-        gen_.t1 = std::chrono::steady_clock::now();
-        gen_.prefill_us = uint64_t(std::chrono::duration<double, std::micro>(gen_.t1 - t0).count());
     }
-    bool spec_advance() override {
-        if (gen_.done) return false;
-        if (tok_.is_eog(gen_.tok) && !ignore_eos_) { gen_.done = true; return false; }
-        gen_.out.push_back(gen_.tok);
-        if (gen_.out.size() >= gen_.count || gen_.pos + 1 >= context_) { gen_.done = true; return false; }
-        forward(&gen_.tok, 1, gen_.pos, true);
-        cached_.push_back(gen_.tok);
-        ++gen_.pos;
-        gen_.tok = pick(gen_.out);
-        ++gen_.steps;
-        return true;
+    void run_token(uint32_t token, uint32_t pos) override {
+        forward(&token, 1, pos, true);
+        cached_.push_back(token);
     }
-    std::vector<uint32_t> spec_finish(uint64_t * stats) override {
-        if (stats) {  // steps, drafted, accepted, decode microseconds, prefill microseconds
-            stats[0] = gen_.steps; stats[1] = 0; stats[2] = 0;
-            stats[3] = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - gen_.t1).count());
-            stats[4] = gen_.prefill_us;
-        }
-        auto out = std::move(gen_.out);
-        gen_ = Gen{};
-        return out;
-    }
-    const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
+    bool is_end(uint32_t token) const override { return tok_.is_eog(token); }
 
     // full logits of each verified token (tqkld, 8 tokens at most), FP32 [n][vocab]
     void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override {
