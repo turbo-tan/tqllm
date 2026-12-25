@@ -111,6 +111,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - **Qwen4-35B on a 16 GB card: the first prompt of a fresh server could stop with "out of memory" at about 1,500 to 1,900 tokens** (#520,
   3.7.0 too). The memory plan now counts what a short prompt needs. Price: on a 16 GB card, writing after prompts of about 1,000 to 2,500
   tokens is a few percent slower.
+- **Qwen4-35B with `--context 131072` on a PC with 13 to 20 GB of free RAM: a long first prompt could stop with HTTP 500** (#520). The experts
+  kept in system memory now leave room for the chat memory and its search index.
 - **Qwen4-35B on a 24 GB card with about 32 GB of RAM: experts kept in system memory could be rearranged twice** (#520), which would give wrong
   text. Found by reading the code.
 - **tqserve: an engine error while a cancelled answer is closed fails that request, not the whole server** (#520).
