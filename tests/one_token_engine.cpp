@@ -327,6 +327,61 @@ void nothing_left() {
     }
 }
 
+// The default Engine::generate_spec on an engine that counts its slot as busy from spec_begin to spec_finish / spec_abort.
+struct BusyEngine final : Engine {
+    enum Fail { none, begin, advance } fail = none;
+    int slots_ = 1, left = 0;
+    bool busy = false, abort_throws = false;
+    std::vector<int> aborted;
+    int slots() const override { return slots_; }
+    void spec_begin(const Ids & prompt, uint32_t count, int) override {
+        busy = true;
+        if (fail == begin || prompt.empty()) throw std::runtime_error("begin failed");
+        left = int(count);
+    }
+    bool spec_advance() override {
+        if (fail == advance) throw std::runtime_error("advance failed");
+        return --left > 0;
+    }
+    void spec_abort(int s) override {
+        aborted.push_back(s);
+        busy = false;
+        if (abort_throws) throw std::runtime_error("abort failed");
+    }
+    Ids spec_finish(uint64_t *) override { busy = false; return {7}; }
+
+    void synchronize() override {}
+    uint32_t layers() const override { return 1; }
+    uint32_t hidden() const override { return 1; }
+    uint32_t vocab() const override { return kVocab; }
+    uint32_t eos() const override { return kEos; }
+    uint32_t context() const override { return kContext; }
+};
+void default_generate_spec() {
+    const auto error = [](BusyEngine & e) -> std::string {
+        try { e.generate_spec(kPrompt, 4, 0, nullptr); } catch (const std::runtime_error & x) { return x.what(); }
+        return "";
+    };
+    {
+        BusyEngine e;
+        expect(e.generate_spec(kPrompt, 4, 0, nullptr) == Ids{7} && e.aborted.empty() && !e.busy, "generate_spec: a good request is not aborted");
+    }
+    for (const auto fail : {BusyEngine::begin, BusyEngine::advance}) for (const bool abort_throws : {false, true}) {
+        const std::string name = fail == BusyEngine::begin ? "begin failed" : "advance failed";
+        BusyEngine e;
+        e.fail = fail;
+        e.abort_throws = abort_throws;
+        expect(error(e) == name, "generate_spec: the caller sees \"" + name + "\"");
+        expect(!e.busy && e.aborted == std::vector<int>{0}, "generate_spec: " + name + ": the slot is free again");
+    }
+    {
+        BusyEngine e;
+        e.slots_ = 2;
+        e.fail = BusyEngine::begin;
+        expect(error(e) == "begin failed" && e.aborted.empty(), "generate_spec: with several slots no other request is aborted");
+    }
+}
+
 // Both loops over many settings, three requests each on one engine: the same tokens, steps and rows.
 void same_answers() {
     std::mt19937_64 rng(5);
@@ -357,6 +412,7 @@ int main() {
     behaviour<SharedLoop>("shared loop");
     same_answers();
     nothing_left();
+    default_generate_spec();
     std::printf("one_token_engine: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }

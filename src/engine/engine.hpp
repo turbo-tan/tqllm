@@ -125,8 +125,13 @@ struct Engine {
     // Greedy generation with MTP self-speculation (D draft tokens per step, D <= 7). Output equals the greedy decode
     // of the verify path. stats (optional): [0] = steps, [1] = drafted, [2] = accepted drafts, [3] = decode microseconds.
     virtual std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & prompt, uint32_t count, int drafts, uint64_t * stats) {
-        spec_begin(prompt, count, drafts);  // throws in an engine without it
-        while (spec_advance()) {}
+        try {
+            spec_begin(prompt, count, drafts);  // throws in an engine without it
+            while (spec_advance()) {}
+        } catch (...) {  // free the slot, as the server does; the active one of several is not known here
+            if (slots() == 1) try { spec_abort(0); } catch (...) {}
+            throw;
+        }
         return spec_finish(stats);
     }
     // Sampling for generate_spec (temperature 0 = greedy): top-k <= 16 of the exact head logits, top-p, seed.
