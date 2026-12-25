@@ -751,6 +751,37 @@ int main() {
               "post_bank_needs_resize split: 1-slot rank + short discrete rank -> both resize");
     }
 
+    // The only running request, RTX 3090 24 GB, UD-IQ4_XS, --np 4 --context 140000 --kv-unified, every expert resident (server
+    // log of 3.8.0): 129120 prompt tokens + 1024 reply tokens, 1872 MB free once the idle slots and buffers went.
+    {
+        MemShape q4;
+        q4.attention_layers = 10; q4.kv_heads = 2; q4.head_dim = 256; q4.index_dim = 128; q4.experts = 256; q4.topk = 10; q4.kv_pos_bytes = 832;
+        MemRun run;
+        run.context = 140000; run.sequences = 4; run.caching = true; run.kv_unified = true; run.dflash = true;
+        const size_t fixed = 94 * kMiB, copies = kKeptStateCopies * fixed, rows = (129120 + 1024 + 64 + 511) / 512 * 512;
+        const size_t keep = regrow_keep_bytes(768 * kMiB, context_keep(q4, run).state, run.context, rows);
+        const auto short_of = [&](size_t free) { return request_shrink_bytes(q4, run, rows, free, fixed, false); };
+        const auto give = [&](size_t free, bool full) { return lone_request_shrink_bytes(free, keep, copies, full, short_of); };
+        const size_t logged = 1872 * kMiB, need = sequence_kv_bytes(q4, int(rows)) + fixed + context_keep(q4, run).reserve;
+
+        check(keep - logged >= 112 * kMiB && keep - logged < 113 * kMiB, "the logged case: the regrow cushion lacks 112 MB");
+        check(short_of(logged) == 0, "the logged case: the request itself fits");
+        check(give(logged, true) == 0, "every expert resident and the request fits: no slot is given back (got " +
+              std::to_string(give(logged, true) / kMiB) + " MB)");
+        check(give(logged, false) == keep - logged, "partial banks, a small card or host K/V: the cushion as before");
+
+        // Really short: the whole cushion at once, so the same request does not shrink and grow again.
+        check(short_of(1200 * kMiB) > 0 && give(1200 * kMiB, true) == keep - 1200 * kMiB, "a request that does not fit makes the room regrow keeps");
+        check(give(0, true) == keep && give(0, false) == keep, "nothing free: the whole keep");
+        // Room for the request but not for the kept copies of its state: still counted as short.
+        check(give(need + copies, true) == 0 && give(need + copies - 1, true) == keep - (need + copies - 1),
+              "the kept state copies need room too");
+        // A desktop on the same card takes 100 MB: decided on what is really free.
+        check(give(logged - 100 * kMiB, true) == keep - (logged - 100 * kMiB), "100 MB less free: slots are given back");
+        // The cushion can be smaller than the shortfall (a card whose state size is not known yet): the shortfall wins.
+        check(lone_request_shrink_bytes(1200 * kMiB, 0, copies, true, short_of) == short_of(1200 * kMiB), "never less than the shortfall");
+    }
+
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

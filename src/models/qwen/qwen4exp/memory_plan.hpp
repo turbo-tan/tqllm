@@ -309,6 +309,22 @@ inline size_t request_shrink_bytes(const MemShape & s, const MemRun & r, size_t 
     return free >= need ? 0 : need - free;
 }
 
+// The copies of a sequence's recurrent state the prompt cache keeps beside it (message start, grid, selection block).
+constexpr int kKeptStateCopies = 3;
+
+// What the banks give back before the only running request starts, once the last request's buffers are released. `keep` is
+// what regrow leaves free (regrow_keep_bytes): a short request makes that much room at once, so its banks are not rebuilt
+// twice. That cushion alone never takes slots from a card that holds every expert: one slot less in a layer ends its fast
+// decode path, and the turns that follow run on it (RTX 3090, 129K prompt: 1872 MB free, about 1566 MB needed, 112 MB of
+// slots given back). `full_resident`: every expert has a slot and nothing released comes back in this request (host K/V
+// gathers do). `state_copies`: kept state the shortfall does not count; without room for it the last lent bank could not
+// come back after the prompt.
+template <class ShortfallFn>
+inline size_t lone_request_shrink_bytes(size_t free, size_t keep, size_t state_copies, bool full_resident, ShortfallFn && shortfall) {
+    if (full_resident && !shortfall(free > state_copies ? free - state_copies : 0)) return 0;
+    return std::max(shortfall(free), keep > free ? keep - free : 0);
+}
+
 // Rebuilding a smaller expert bank allocates its new contiguous buffers before freeing the old bank and rounds
 // allocations up cleanly under CUDA, so a single shrink matching the exact shortfall can gain slightly less free VRAM
 // than the logical slot-byte delta and still leave a concurrent slot a few MiB short. When `retry_if_short` is true,

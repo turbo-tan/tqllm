@@ -782,8 +782,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 release_decode_buffers(true);
                 fr = tqllm::device_free_bytes();
                 const size_t rem_rows = has_model ? (own > own_have ? own - own_have : 0) : seq_rows;
-                const size_t keep = regrow_keep(rem_rows);
-                give = std::max(short_now(fr), keep > fr ? keep - fr : 0);
+                give = tqllm::flashnext::lone_request_shrink_bytes(fr, regrow_keep(rem_rows), caching() ? tqllm::flashnext::kKeptStateCopies * f_.seq_fixed : 0,
+                                                                   reclaim_before_shrink && !kv_host, short_now);
             }
             if (give) (void) do_shrink(give);
         } else {
