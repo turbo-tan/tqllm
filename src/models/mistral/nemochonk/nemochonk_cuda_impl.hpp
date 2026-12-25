@@ -399,8 +399,6 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     int lend_device_memory(size_t bytes) override;
     void return_device_memory() noexcept override;
     std::vector<uint32_t> spec_finish(uint64_t * stats) override;
-    std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & ids, uint32_t limit,
-                                        int drafts, uint64_t * stats) override;
     const std::vector<uint32_t> & spec_tokens(int) const override { return generated; }
     void spec_live_stats(int, uint64_t & drafted, uint64_t & accepted) const override {
         drafted = spec_count.drafted;

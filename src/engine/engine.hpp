@@ -97,8 +97,10 @@ struct Engine {
     virtual void commit(int) { throw std::runtime_error("this engine decodes through spec_begin / spec_advance"); }
     // Greedy generation with MTP self-speculation (D draft tokens per step, D <= 7). Output equals the greedy decode
     // of the verify path. stats (optional): [0] = steps, [1] = drafted, [2] = accepted drafts, [3] = decode microseconds.
-    virtual std::vector<uint32_t> generate_spec(const std::vector<uint32_t> &, uint32_t, int, uint64_t *) {
-        throw std::runtime_error("speculative decoding not supported for this model");
+    virtual std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & prompt, uint32_t count, int drafts, uint64_t * stats) {
+        spec_begin(prompt, count, drafts);  // throws in an engine without it
+        while (spec_advance()) {}
+        return spec_finish(stats);
     }
     // Sampling for generate_spec (temperature 0 = greedy): top-k <= 16 of the exact head logits, top-p, seed.
     // presence: subtracted from the logit of every candidate seen in the last kPresenceLastN output tokens

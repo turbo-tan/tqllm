@@ -318,11 +318,6 @@ public:
         return out;
     }
     const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
-    std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & prompt, uint32_t count, int d, uint64_t * stats) override {
-        spec_begin(prompt, count, d);
-        while (spec_advance()) {}
-        return spec_finish(stats);
-    }
     void synchronize() override { ck(cudaStreamSynchronize(stream_)); }
     uint32_t layers() const override { return uint32_t(L_.size()); }
     uint32_t hidden() const override { return uint32_t(H_); }

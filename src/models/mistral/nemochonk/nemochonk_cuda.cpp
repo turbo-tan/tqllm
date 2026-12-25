@@ -1297,13 +1297,6 @@ std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
     return generated;
 }
 
-std::vector<uint32_t> NemoChonkCuda::generate_spec(const std::vector<uint32_t> & ids, uint32_t limit,
-                                                   int drafts, uint64_t * stats) {
-    spec_begin(ids, limit, drafts);
-    while (spec_advance()) {}
-    return spec_finish(stats);
-}
-
 void NemoChonkCuda::reset_recurrent_state() {
     const size_t conv_bytes = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1) * sizeof(float);
     const size_t s_bytes = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv) * sizeof(float);

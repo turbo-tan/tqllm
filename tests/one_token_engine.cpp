@@ -219,6 +219,7 @@ template <class E> void behaviour(const std::string & name) {
         expect(rows, say("every token is run once, at its own position"));
         expect(finish(e).out.empty(), say("a second finish has nothing"));
         expect(ask(e, kPrompt, 0) == Answer{}, say("a limit of 0 gives nothing"));
+        expect(e.generate_spec(kPrompt, 8, 0, nullptr) == plain.out, say("generate_spec is begin, all steps, finish"));
         expect(ask(e, kPrompt, 1).out == Ids{plain.out[0]}, say("a limit of 1 gives the first token"));
     }
     {  // the stop token is not part of the answer; with ignore_eos the answer goes on to the limit or the context
