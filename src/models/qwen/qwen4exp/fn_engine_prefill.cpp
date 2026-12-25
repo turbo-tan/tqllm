@@ -477,9 +477,10 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
     auto * two_rank_single_slot = split_prefill_setup_peer(f_.cp->run.split.get(), slots_.size());
     bool agreed_failure = false;
     in_hand_ = 0;
-    // One sequence on one card: a prompt whose plan no longer fits (another program took GPU memory since the start) is
-    // cleaned up and planned once more on what is free, in smaller chunks, instead of being refused.
-    const bool again = slots_.size() == 1 && !f_.cp->run.split && !ep_helper();
+    // One card, no other request running: a prompt whose plan does not fit (another program took GPU memory since the start,
+    // the other slots keep state, #542) is cleaned up and planned once more on what is free, in smaller chunks.
+    const auto runs = [&](const SlotState & sl) { return &sl != &S() && !sl.done_ && sl.model_; };
+    const bool again = tqllm::plan_again_in_hand(int(std::count_if(slots_.begin(), slots_.end(), runs)), bool(f_.cp->run.split), bool(ep_helper()));
     const auto images = again ? S().img_pending_ : decltype(S().img_pending_){};
     try {
         try { spec_begin_impl(prompt, count, two_rank_single_slot, agreed_failure); }
@@ -490,7 +491,7 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
             S().img_pending_ = images; S().req_drafts_ = drafts; in_hand_ = e.free_bytes;
             try { spec_begin_impl(prompt, count, two_rank_single_slot, agreed_failure); }
             catch (const tqllm::PlanShort & s) {
-                throw std::runtime_error(tqllm::plan_short_message(s.need_bytes, s.free_bytes, f_.plan_budget + f_.mtp_bank_bytes));
+                throw std::runtime_error(tqllm::plan_short_message(s.need_bytes, s.free_bytes, slots_.size() == 1 ? f_.plan_budget + f_.mtp_bank_bytes : 0));
             }
         }
     } catch (...) {

@@ -364,6 +364,26 @@ int main() {
                 const auto again = prefill_choice_in_hand(q4, tune_8g, tokens, room_in_hand(q4, free, mtp_b).room, mtp_b, 16384, 2048, 2048);
                 smaller = smaller && again.chunk < start.chunk && again.need > 0 && !refused(again.need, free);
             }
+            {   // #542: four slots of 16K, nothing else running, a 13,973-token prompt 3, 63 and 103 MB short ("5607 MB needed,
+                // 5604 MB free after releasing 40 banks") ended with HTTP 500: the second plan was for one slot only
+                const auto tune_np4 = [&](int chunk, int block) {
+                    PrefillTuning t = tune_49k(chunk, block);
+                    t.context_bytes = prefill_context_bytes(16384, block, 11, 2, 256, 128);
+                    return t;
+                };
+                const size_t need = prefill_plan(q4, tune_np4(8192, 2048), 13973, 0).need;
+                bool fits = true;
+                for (const size_t miss : {3 * MB, 63 * MB, 103 * MB}) {
+                    const size_t free = refused(need, need - miss);
+                    const auto small = prefill_choice_in_hand(q4, tune_np4, 13973, room_in_hand(q4, free, mtp_b).room, mtp_b, 16384, 2048, 2048);
+                    fits = fits && free && small.need > 0 && !refused(small.need, free) && (small.chunk < 8192 || small.block < 2048);
+                }
+                expect(fits, "#542: a plan a few MB short has a smaller one that fits");
+                expect(plan_again_in_hand(0, false, false), "#542: with four slots and nothing else running a short plan is made again");
+                expect(plan_again_in_hand(0, false, false) && !plan_again_in_hand(1, false, false) && !plan_again_in_hand(0, true, false) &&
+                           !plan_again_in_hand(0, false, true),
+                       "in hand: not beside running requests (they are waited for), not split over two cards, not with an expert helper");
+            }
             // every later step of the plan (the groups of chunks run layer by layer) asks for the same room, the MTP bank on top
             expect(room_in_hand(q4, 4797 * MB, 104 * MB, 104 * MB).room + prefill_scratch_bytes(q4, 0) == 4797 * MB &&
                        !room_in_hand(q4, 4797 * MB, 104 * MB).from_budget, "in hand: the room is what is free, not the start's");

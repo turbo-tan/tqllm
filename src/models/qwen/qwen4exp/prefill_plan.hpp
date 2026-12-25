@@ -363,6 +363,11 @@ inline PlanRoom room_in_hand(const PrefillShape & s, size_t free_bytes, size_t m
     PlanRoom r; r.have = r.room = (free_bytes > apart ? free_bytes - apart : 0) + mtp;
     return r;
 }
+// A short plan is made again on the memory in hand when nothing else runs, however many slots the server has. Beside running
+// requests it is not: tqserve puts the request back in its queue (tools/serve/admission.hpp), and they give memory back.
+inline bool plan_again_in_hand(int others_running, bool split, bool expert_helper) {
+    return others_running == 0 && !split && !expert_helper;
+}
 // What the user reads when even that plan does not fit. `start`: the bytes a plan could use when the server started.
 inline std::string plan_short_message(size_t need, size_t free_bytes, size_t start) {
     const auto mb = [](size_t b) { return std::to_string(b >> 20) + " MB"; };
