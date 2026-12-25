@@ -25,35 +25,12 @@ when it is asked for one. In CUDA builds on Linux all tests share one copy of th
 
 ## Kernels
 
-Where the CUDA kernels live and who may call whom. Calls point down only: a shared kernel never calls back into an engine.
+The [kernel map](reference/kernels.html) (open it in a browser) shows where the CUDA kernels live: one overview, and a
+chart with the source files for each part. `tests/test_kernel_map.py` fails when the map names a file that is gone or
+misses a folder with kernels.
 
-```mermaid
-flowchart TD
-    subgraph ENGINE["1. Engine: src/models/family/arch/"]
-        FWD["Forward pass and plan"]
-        OWN["Kernels of this model only<br/>attention, recurrence,<br/>fused RoPE / norm / SwiGLU"]
-        FWD --> OWN
-    end
-
-    subgraph SHARED["2. Shared kernels: one folder per job"]
-        direction TB
-        EXP["Experts<br/>src/experts/<br/>routing, grouped GEMM, sums"]
-        WF["Weight formats<br/>src/formats/weight/<br/>decode, matvec, GEMM"]
-        KV["K/V formats<br/>src/formats/kv/<br/>write, attend, sparse attention"]
-        SPEC["Drafting<br/>src/spec/<br/>DFlash2, sampling"]
-        VIS["Vision<br/>src/vision/"]
-    end
-
-    subgraph CORE["3. Core: src/core/"]
-        direction TB
-        GEMM["INT8 and FP8 GEMM"]
-        COMMON["Norm, RoPE, attention,<br/>matvec, conversions"]
-        GRAPH["CUDA graph capture<br/>and replay"]
-    end
-
-    ENGINE -- "calls; formats are found in a registry" --> SHARED
-    SHARED --> CORE
-    ENGINE -- "small common kernels, step graphs" --> CORE
+```
+engine (src/models/) -> experts, weight formats, K/V formats, drafting, vision -> core
 ```
 
 - **Share or keep apart:** a kernel leaves a model's folder only when two engines have the same math, data layout and

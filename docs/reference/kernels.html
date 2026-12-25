@@ -5,19 +5,18 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>tqLLM kernel map</title>
 <meta name="description" content="Where the tqLLM GPU kernels live: an overview, and one breakdown chart per part.">
-<meta name="claude:search" content="Clickable map of the GPU kernels in the tqLLM inference engine. An overview shows the engine, the shared kernels, the core and the graphics cards; each box opens a chart of its steps with the source files.">
 <style>
 :root {
   --bg: #f6f7fb; --paper: #ffffff; --ink: #161a2b; --muted: #555b72; --line: #d5d9e8;
-  --engine: #1f50c4; --experts: #b3400e; --weights: #0b7468; --kv: #6535cf; --drafting: #b01e6b; --vision: #2f7012; --core: #3d4a66; --cards: #8a5200; --kernel: #b3400e; --plain: #3d5a9e; --on: #ffffff;
+  --engine: #1f50c4; --experts: #b3400e; --weights: #0b7468; --kv: #6535cf; --drafting: #b01e6b; --vision: #2f7012; --core: #3d4a66; --cards: #8a5200; --on: #ffffff;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
   --bg: #0f1220; --paper: #171b2d; --ink: #eef0fa; --muted: #a9afc7; --line: #323953;
-  --engine: #7ea6ff; --experts: #ff9a66; --weights: #45d3c2; --kv: #b9a1ff; --drafting: #ff8cc4; --vision: #93d871; --core: #b4c1dc; --cards: #ffc04a; --kernel: #ff9a66; --plain: #9db7f5; --on: #0f1220; color-scheme: dark } }
+  --engine: #7ea6ff; --experts: #ff9a66; --weights: #45d3c2; --kv: #b9a1ff; --drafting: #ff8cc4; --vision: #93d871; --core: #b4c1dc; --cards: #ffc04a; --on: #0f1220; color-scheme: dark } }
 :root[data-theme="dark"] {
   --bg: #0f1220; --paper: #171b2d; --ink: #eef0fa; --muted: #a9afc7; --line: #323953;
-  --engine: #7ea6ff; --experts: #ff9a66; --weights: #45d3c2; --kv: #b9a1ff; --drafting: #ff8cc4; --vision: #93d871; --core: #b4c1dc; --cards: #ffc04a; --kernel: #ff9a66; --plain: #9db7f5; --on: #0f1220; color-scheme: dark }
+  --engine: #7ea6ff; --experts: #ff9a66; --weights: #45d3c2; --kv: #b9a1ff; --drafting: #ff8cc4; --vision: #93d871; --core: #b4c1dc; --cards: #ffc04a; --on: #0f1220; color-scheme: dark }
 * { box-sizing: border-box; min-width: 0; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 400 16px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 main { max-width: 1120px; margin: 0 auto; padding: 28px 16px 56px; }
@@ -47,9 +46,10 @@ nav a[aria-current] { background: var(--c); color: var(--on); }
 .flow > li + li::before { content: ""; position: absolute; left: -28px; top: 16px; width: 22px; height: 14px; background: var(--muted); clip-path: polygon(0 40%, 58% 40%, 58% 0, 100% 50%, 58% 100%, 58% 60%, 0 60%); }
 .part { padding: 12px 16px; } .part + .part { border-top: 1px solid var(--line); }
 .part b { display: block; font-size: 15.5px; color: var(--c); } .part p { margin: 2px 0 6px; font-size: 14.5px; line-height: 1.45; color: var(--muted); }
-.part a { display: block; font: 500 13px/1.7 ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere; text-underline-offset: 3px; color: var(--plain); }
-.part a.k { color: var(--kernel); font-weight: 700; }
-.key { margin: 0 0 14px; font-size: 14.5px; color: var(--muted); } .key b { color: var(--plain); } .key b.k { color: var(--kernel); }
+.part a { display: flex; align-items: center; font: 500 13px/1.9 ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere; text-underline-offset: 3px; }
+.tag { display: inline-block; flex: none; min-width: 34px; margin-right: 7px; padding: 0 5px; border: 1px solid var(--c); border-radius: 5px; font: 700 11px/16px ui-sans-serif, system-ui, sans-serif; text-align: center; color: var(--c); }
+.tag.k { background: var(--c); color: var(--on); }
+.key { margin: 0 0 14px; font-size: 14.5px; color: var(--muted); }
 .side { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
 .side .part { background: var(--paper); border: 2px solid var(--c); border-radius: 14px; }
 .note { margin: 18px 0 0; max-width: 72ch; }
@@ -72,6 +72,7 @@ const views = {
     title: 'Every model keeps the kernels that only it uses', lede: 'Two kernels that look alike but round, reduce or store differently stay apart.',
     parts: [
       ['Qwen3.5, Qwen3.8', 'Attention, sparse attention, embeddings', M + 'qwen/qwen35/qwen35.cu', M + 'qwen/qwen35/attention_decode.cu', M + 'qwen/qwen35/qwen35_qsa.cu'],
+      ['Qwen2', 'Lookup, norm, position and attention', M + 'qwen/qwen2/qwen2.cu'],
       ['Qwen4, Flash-Next', 'Gated DeltaNet, matrix reads by row count, tree checks', M + 'qwen/qwen4exp/qwen4exp.cu', M + 'qwen/qwen4exp/qwen4exp_gdn_fused.cu', M + 'qwen/qwen4exp/qwen4exp_tree.cu'],
       ['NemoChonk', 'Attention and the GDP recurrence', M + 'mistral/nemochonk/nemochonk_attn.cu', M + 'mistral/nemochonk/nemochonk_gdp.cu', M + 'mistral/nemochonk/nemochonk_kernels.cu'],
       ['Muse', 'Attention, 4 and 8 bit K/V, two cards', M + 'muse/glimmer/muse_kernels.cu', M + 'muse/glimmer/muse_kv_quant.cu', M + 'muse/glimmer/muse_tp_kernels.cu'],
@@ -85,29 +86,29 @@ const views = {
     title: 'How the experts of a token are run', lede: 'For models that pick a few experts out of many for every token.',
     flow: [
       ['Pick', ['Routing', 'Scores every expert and keeps the best few', 'src/experts/moe.cu', 'src/experts/moe_common.cu']],
-      ['Fetch', ['Expert cache', 'Finds the experts on the card and copies in the missing ones', 'src/experts/tq3_expert_cache.hpp'], ['System memory', 'Holds the experts that do not fit on the card', 'src/experts/host_expert_tier.hpp']],
-      ['Multiply', ['Writing: few tokens', 'The expert kernels of the weight format', W + 'quant_experts.cu', W + 'tqt_experts.cu', W + 'fnt_slots.cu'], ['Reading: many tokens', 'Tokens sorted by expert, then one grouped multiplication', 'src/experts/routed_work.hpp', 'src/experts/mmq_experts.cu']],
+      ['Fetch', ['Expert cache', 'Finds the experts on the card and copies in the missing ones', 'src/experts/tq3_expert_cache.hpp'], ['Lending', 'Lends expert memory to long prompts and takes it back', 'src/experts/bank_owner.hpp'], ['System memory', 'Holds the experts that do not fit on the card', 'src/experts/host_expert_tier.hpp']],
+      ['Multiply', ['Writing: few tokens', 'The expert kernels of the weight format', W + 'quant_experts.cu', W + 'tqt_experts.cu', W + 'fnt_slots.cu', W + 'x3/x3_moe_window.cu', W + 'fitq/fitq2_experts.cu'], ['On the CPU', 'Can run experts that are not on the card', 'src/experts/host_tier_cpu_exec.cpp', 'src/experts/moe_cpu_pool.cpp'], ['Reading: many tokens', 'Tokens sorted by expert, then one grouped multiplication', 'src/experts/routed_work.hpp', 'src/experts/mmq_experts.cu']],
       ['Add up', ['Expert sums', 'Adds the weighted outputs back to each token', 'src/experts/moe_common.cuh']],
     ] },
   weights: { name: 'Weight formats', short: 'Read compressed weights and multiply with them',
-    title: 'One lookup, one set of kernels per format', lede: 'The engine asks for a format by its number in the model file. It never names the kernel itself.',
+    title: 'One lookup, one set of kernels per format', lede: 'The engine asks for a format by its number in the model file and never names the kernel itself. Only Inkling-2 has weight kernels of its own.',
     flow: [
       ['Look up', ['Weight registry', 'Finds the format of each matrix', W + 'weight_registry.cpp', W + 'weight_format.hpp']],
-      ['Format', ['TQ3, TQ4', 'Rotated weights with a codebook', W + 'quant_tq3.cu', W + 'tq4.cu'], ['TQT, FNT', 'Trellis codes', W + 'tqt.cu', W + 'fnt.cu'], ['GGUF: Q and IQ types', 'The llama.cpp file types', W + 'quant.cu', W + 'quant_u4h_k.cu', W + 'quant_u4h_iq4.cu'], ['EXL3', 'Codecs of EXL3 files', W + 'x3/dispatch.cu'], ['FITQ', 'FITQ 1 and 2', W + 'fitq/fitq_experts.cu', W + 'fitq/fitq2_experts.cu'], ['NVFP4, MXFP4, FP8, BF16', 'Small floating-point numbers', W + 'nvfp4.cu', W + 'mxfp4.cu', W + 'fp8t.cu', W + 'fp.cu']],
-      ['Use', ['Writing', 'Matrix times one or a few tokens'], ['Reading', 'Matrix times a long block of tokens'], ['Experts', 'Many small matrices in one launch']],
+      ['Format', ['TQ3, TQ4', 'Rotated weights with a codebook', W + 'quant_tq3.cu', W + 'tq4.cu'], ['TQX: TQT and FNT codes', 'Trellis codes, used by the TQX files', W + 'tqt.cu', W + 'fnt.cu'], ['GGUF: Q and IQ types', 'The llama.cpp file types', W + 'quant.cu', W + 'quant_u4h_k.cu', W + 'quant_u4h_iq4.cu'], ['EXL3', 'Codecs of EXL3 files', W + 'x3/dispatch.cu'], ['FITQ', 'FITQ 1 and 2', W + 'fitq/fitq_experts.cu', W + 'fitq/fitq2_experts.cu'], ['NVFP4, MXFP4, FP8, BF16', 'Small floating-point numbers', W + 'nvfp4.cu', W + 'mxfp4.cu', W + 'fp8t.cu', W + 'fp.cu']],
+      ['Use', ['Writing', 'Matrix times one or a few tokens', W + 'weight_format.hpp'], ['Reading', 'Matrix times a long block of tokens', W + 'weight_format.hpp'], ['Experts', 'Many small matrices in one launch', W + 'weight_format.hpp']],
     ] },
   kv: { name: 'K/V formats', short: 'Store the chat so far and look back at it',
-    title: 'How the chat memory is written and read', lede: 'Used by the Qwen3.5 / 3.8 and Qwen4 engines. The other engines have their own kernels for this.',
+    title: 'How the chat memory is written and read', lede: 'Qwen3.5, Qwen3.8 and Qwen4 use all of this. Muse shares the selection for long chats. The other engines have attention kernels of their own.',
     flow: [
-      ['Look up', ['K/V registry', 'Finds the storage format by name', K + 'kv_registry.cpp', K + 'kv_format.hpp']],
-      ['Write', ['BF16, int8, Turbo', 'Stores the keys and values of new tokens', K + 'kv_write.cu'], ['TQ3', 'The same in the rotated 3-bit format', K + 'kv_tq3.cu']],
+      ['Look up', ['K/V registry', 'Finds the storage format by name', K + 'kv_registry.cpp', K + 'kv_format.hpp'], ['Pages', 'Where each token is kept: on the card or in system memory', 'src/kv/kv_store.hpp', 'src/kv/kv_store_cuda.cpp']],
+      ['Write', ['BF16, int8, Turbo', 'Stores the keys and values of new tokens', K + 'kv_write.cu'], ['TQ3', 'The same in the rotated 3-bit format', K + 'kv_tq3.cu'], ['Compact', 'Optional: shrinks old blocks while the server is idle', K + 'kv_compact.cu']],
       ['Select, long chats', ['Sparse attention', 'An indexer picks the blocks worth reading', K + 'qsa_select.cu'], ['Gather', 'Brings selected rows in from system memory', K + 'qsa_gather.cu']],
       ['Attend', ['Everything', 'All stored tokens', K + 'kv_attn256.cu', K + 'kv_tq3_k_tq3.cu'], ['Selected blocks', 'Only what the indexer picked', K + 'kv_qsa.cu', K + 'kv_qsa_grp.cu']],
     ] },
   drafting: { name: 'Drafting', short: 'Guess the next tokens, then check them',
     title: 'Guess several tokens, check them in one step', lede: 'The check decides, so greedy text is the same as without drafts.',
     flow: [
-      ['Guess', ['DFlash2', 'A small model drafts a block of tokens', 'src/spec/dflash.cu', 'src/spec/dflash2_drafter.hpp'], ['Copy', 'Repeats text already in the chat, no kernel needed', 'src/spec/suffix_copy.hpp'], ['MTP', 'The model\'s own draft layer, in the engine folder']],
+      ['Guess', ['DFlash2', 'A small model drafts a block of tokens', 'src/spec/dflash.cu', 'src/spec/dflash2_drafter.hpp'], ['Copy', 'Repeats text already in the chat, no kernel needed', 'src/spec/suffix_copy.hpp'], ['MTP', 'The model\'s own draft layer, in the engine folder'], ['DSpine', 'Experimental drafter from a file of its own', 'src/spec/dspine.cu']],
       ['Check', ['Engine step', 'The model runs over all guesses at once', 'src/spec/spec_runner.hpp']],
       ['Choose', ['Greedy or top 16', 'Takes the next token from the best candidates', 'src/spec/token_sampling.hpp'], ['Sampling', 'Draws from the whole vocabulary on the card', 'src/spec/gumbel_gpu.cu', 'src/spec/head_sampler.cu']],
       ['Keep', ['Accept walk', 'Keeps guesses up to the first wrong one', 'src/spec/spec_runner.hpp']],
@@ -130,26 +131,28 @@ const views = {
       ['Step recording', 'Records a step as a CUDA graph and replays it, so the CPU launches less', 'src/core/graph_runner.hpp', 'src/core/graph_plan.hpp', 'src/core/graph_capture.hpp'],
     ] },
   cards: { name: 'Graphics cards', short: 'V100, RTX 30, 40 and 50, DGX Spark: each gets the kernels it can run',
-    title: 'What each card generation adds', lede: 'The program asks the card what it can do and picks the kernel. Newer cards also run the kernels of older ones.',
-    flow: [
-      ['V100', ['Older tensor cores', 'Kernels of its own, in files with volta in the name', 'src/core/attn_volta.cu', W + 'volta_expert.cu', W + 'volta_gemv_tq.cu']],
-      ['RTX 30', ['New tensor-core shapes, INT8', 'INT8 multiplies twice as fast as FP16', 'src/core/int8_gemm.cu', 'src/core/device_caps.hpp']],
-      ['RTX 40', ['FP8', 'Tensor cores that multiply FP8', 'src/core/fp8_gemm.cu']],
-      ['RTX 50, DGX Spark', ['NVFP4', 'Tensor cores that multiply 4-bit numbers', W + 'nvfp4_dense_mma.cu', W + 'nvfp4_mma_experts.cu', 'src/core/fp4_mma.cuh']],
+    title: 'What each card generation adds', lede: 'The program asks the card what it can do and picks the kernel. RTX 40 and 50 also run the RTX 30 kernels. The V100 has its own.',
+    parts: [
+      ['V100 (sm_70)', 'Lacks the tensor-core shapes the other kernels use. Its own kernels have volta in the name.', 'src/core/attn_volta.cu', W + 'volta_expert.cu', W + 'volta_gemv_tq.cu'],
+      ['RTX 30 (sm_86)', 'The base for most kernels, with INT8 for large multiplications', 'src/core/device_caps.hpp', 'src/core/int8_gemm.cu'],
+      ['RTX 40 (sm_89)', 'Adds tensor cores that multiply FP8', 'src/core/fp8_gemm.cu'],
+      ['RTX 50 (sm_120), DGX Spark (sm_121)', 'Add tensor cores that multiply 4-bit numbers (NVFP4)', W + 'nvfp4_dense_mma.cu', W + 'nvfp4_mma_experts.cu', 'src/core/fp4_mma.cuh'],
     ] },
 };
 const app = document.getElementById('app');
-const part = ([name, what, ...files]) => `<div class="part"><b>${name}</b><p>${what}</p>${files.map(f => `<a${/\.cuh?$/.test(f) ? ' class="k"' : ''} href="${SRC + f}">${f.split('/').pop()}</a>`).join('')}</div>`;
+const tag = (f) => /\.cuh?$/.test(f) ? '<span class="tag k">GPU</span>' : '<span class="tag">C++</span>';
+const short = (f) => f.split('/').slice(/\/(x3|fitq)\//.test(f) ? -2 : -1).join('/');
+const part = ([name, what, ...files]) => `<div class="part"><b>${name}</b><p>${what}</p>${files.map(f => `<a href="${SRC + f}">${tag(f)}${short(f)}</a>`).join('')}</div>`;
 const box = (id) => { const v = views[id]; return `<a class="box" href="#${id}" style="--c:var(--${id})"><b>${v.name}</b><span>${v.short}</span><i>Open</i></a>`; };
 const down = (t) => `<div class="down">${t}</div>`;
 const overview = () => `<h1>Where the GPU kernels live</h1><p class="lede">Calls go down only. Open a box to see its parts and source files.</p>
-  ${box('engine')}${down('calls shared kernels')}
+  ${box('engine')}${down('calls the shared kernels and the core')}
   <div class="row">${['experts', 'weights', 'kv', 'drafting', 'vision'].map(box).join('')}</div>${down('build on')}
   ${box('core')}${down('runs on')}${box('cards')}
-  <p class="note">This is the CUDA side. Mac, Vulkan and CPU kernels have their own folders under <a href="https://github.com/turbo-tan/tqllm/tree/main/src/backends">src/backends</a>.</p>`;
+  <p class="note">This is the CUDA side. Kernels for other platforms: <a href="${SRC}src/backends/metal">Mac</a>, <a href="${SRC}src/backends/vulkan/shaders">Vulkan</a>, <a href="${SRC}src/backends/cpu">CPU</a>. After a change, <a href="${SRC}docs/ARCHITECTURE.md#tests-per-engine">these tests</a> run.</p>`;
 const detail = (id) => { const v = views[id];
   return `<nav aria-label="Parts"><a href="#overview" style="--c:var(--ink)">Overview</a>${Object.entries(views).map(([k, x]) => `<a href="#${k}" style="--c:var(--${k})"${k === id ? ' aria-current="page"' : ''}>${x.name}</a>`).join('')}</nav>
-  <div style="--c:var(--${id})"><h1>${v.title}</h1><p class="lede">${v.lede}</p><p class="key">Files: <b class="k">GPU kernel</b> or <b>C++ around it</b>. Each opens the source.</p>
+  <div style="--c:var(--${id})"><h1>${v.title}</h1><p class="lede">${v.lede}</p><p class="key"><span class="tag k">GPU</span>runs on the card &nbsp; <span class="tag">C++</span>the code around it</p>
   ${v.flow ? `<ol class="flow">${v.flow.map(([h, ...ps]) => `<li><h2>${h}</h2>${ps.map(part).join('')}</li>`).join('')}</ol>` : `<div class="side">${v.parts.map(part).join('')}</div>`}</div>`; };
 const show = () => { const id = location.hash.slice(1); app.innerHTML = views[id] ? detail(id) : overview(); app.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'center' }); window.scrollTo(0, 0); };
 addEventListener('hashchange', show);
