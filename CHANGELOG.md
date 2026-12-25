@@ -106,6 +106,9 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   its state and its drafters. No change to text or speed is intended.
 
 ### Fixed
+- **Muse-Glimmer-1.5 with several users and a drafter: a full 16 GB card no longer ends an answer** with `DFlash2 drafter: out of memory`
+  (#509). When the shared draft buffers do not fit, the users draft one after the other, and a finished chat gives its memory back when the
+  next request has no room.
 - **Muse-Glimmer-1.5 and other models with a DFlash2 drafter on a full card: an answer no longer stops with "DFlash2 drafter: out of
   memory"** (#503). The drafter recorded its GPU step again for every new shape without a limit. A step without room for a recording now
   runs directly, and nothing new is recorded while less than 256 MiB is free.
