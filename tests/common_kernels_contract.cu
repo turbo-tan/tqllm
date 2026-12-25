@@ -49,9 +49,7 @@ uint16_t raw16(T v) {
 uint16_t f32_to_bf16_bits_cpu(float x) {
     uint32_t u = 0;
     std::memcpy(&u, &x, 4);
-    if ((u & 0x7F800000u) == 0x7F800000u) return uint16_t((u >> 16) | ((u & 0xFFFFu) ? 0x40u : 0u));
-    u += 0x7FFFu + ((u >> 16) & 1u);
-    return uint16_t(u >> 16);
+    return tqllm_cuda::common::f32_to_bf16_rn_bits(u);
 }
 void require(bool ok, const std::string & msg) {
     if (!ok) throw std::runtime_error("contract failure: " + msg);
@@ -72,6 +70,18 @@ void test_conversions() {
     f_in[4] = std::numeric_limits<float>::infinity();
     f_in[5] = -std::numeric_limits<float>::infinity();
     f_in[6] = std::numeric_limits<float>::quiet_NaN();
+    f_in[7] = from_u32(0x7f810000u);   // sNaN with low 16 bits zero (regression on cc662b81d sm_70)
+    f_in[8] = from_u32(0x7fa00000u);   // sNaN from FP16 0x7d00 -> FP32
+    f_in[9] = from_u32(0x7f800001u);   // smallest-payload sNaN
+    f_in[10] = from_u32(0xff810000u);  // negative sNaN with low 16 bits zero
+
+    // Direct check on shared sm_70 helper (fails on cc662b81d where 0x7f810000u returned signaling 0x7f81u).
+    require(tqllm_cuda::common::f32_to_bf16_rn_bits(0x7f810000u) == 0x7FFFu, "sNaN 0x7f810000u must quiet to 0x7FFF");
+    require(tqllm_cuda::common::f32_to_bf16_rn_bits(0x7fa00000u) == 0x7FFFu, "sNaN 0x7fa00000u must quiet to 0x7FFF");
+    require(tqllm_cuda::common::f32_to_bf16_rn_bits(0x7f800001u) == 0x7FFFu, "sNaN 0x7f800001u must quiet to 0x7FFF");
+    require(tqllm_cuda::common::f32_to_bf16_rn_bits(0xff810000u) == 0x7FFFu, "sNaN 0xff810000u must quiet to 0x7FFF");
+    require(tqllm_cuda::common::f32_to_bf16_rn_bits(0x7f800000u) == 0x7F80u, "+inf bits");
+    require(tqllm_cuda::common::f32_to_bf16_rn_bits(0xff800000u) == 0xFF80u, "-inf bits");
 
     // f32_to_bf16 + bf16_to_f32: aligned vec4 vs unaligned scalar must match CPU bits.
     DevBuf<float> d_f32(N + 4), d_back(N + 4);

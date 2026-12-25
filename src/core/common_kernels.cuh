@@ -9,6 +9,14 @@
 #include <cstdint>
 
 namespace tqllm_cuda::common {
+// Pre-Ampere (< sm_80) and host IEEE-754 round-to-nearest-even FP32 -> BF16 bit conversion;
+// canonicalizes all signaling and quiet NaNs to quiet 0x7FFFu (matching CUDA __float2bfloat16_rn).
+inline __host__ __device__ uint16_t f32_to_bf16_rn_bits(uint32_t u) {
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FFFu;
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+
 #ifdef __CUDACC__  // device helpers for the shared kernels and the engines' own kernels
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);

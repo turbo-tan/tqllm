@@ -99,15 +99,7 @@ __device__ __forceinline__ __nv_bfloat16 f32_to_bf16_rn_dev(float x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return __float2bfloat16_rn(x);
 #else
-    uint32_t u = __float_as_uint(x);
-    uint16_t bits;
-    if ((u & 0x7F800000u) == 0x7F800000u) {
-        bits = uint16_t((u >> 16) | ((u & 0xFFFFu) ? 0x40u : 0u));
-    } else {
-        u += 0x7FFFu + ((u >> 16) & 1u);
-        bits = uint16_t(u >> 16);
-    }
-    __nv_bfloat16_raw r{bits};
+    __nv_bfloat16_raw r{f32_to_bf16_rn_bits(__float_as_uint(x))};
     return __nv_bfloat16(r);
 #endif
 }
