@@ -700,16 +700,20 @@ void write_gpu_tables_fixture(const std::string & path, uint32_t embd_type, uint
     require(bool(out.write(hdr.data(), std::streamsize(hdr.size()))), "could not write gpu tables GGUF fixture");
 }
 
+// Anonymous memory (kB) in this process's mappings of `path`: page copies, not the file's own pages.
+long anonymous_kb_of(const std::string & path) {
+    std::ifstream f("/proc/self/smaps");
+    long kb = 0;
+    bool in = false;
+    for (std::string l; std::getline(f, l);) {
+        if (l.find('-') != std::string::npos && l.find(':') > l.find('-')) in = l.size() >= path.size() && l.compare(l.size() - path.size(), path.size(), path) == 0;
+        else if (in && l.rfind("Anonymous:", 0) == 0) kb += std::stol(l.substr(10));
+    }
+    return kb;
+}
+
 void gpu_embd_ple_prepare_test() {
-    // 1) Pure host-RAM headroom gate checks (discrete 20 GiB, unified/copy 32 GiB, small-fixture 256 MiB, no overflow).
-    require(tqllm::flashnext::ple_gpu_pin_fits(size_t(22) << 30, size_t(64) << 30, false, false), "22G pin fits in 64G discrete");
-    require(tqllm::flashnext::ple_gpu_pin_fits(size_t(22) << 30, size_t(42) << 30, false, false), "22G pin fits at 20G discrete headroom");
-    require(!tqllm::flashnext::ple_gpu_pin_fits(size_t(22) << 30, size_t(41) << 30, false, false), "22G pin rejected with <20G discrete headroom");
-    require(!tqllm::flashnext::ple_gpu_pin_fits(size_t(22) << 30, size_t(48) << 30, true, false), "22G pin rejected with <32G unified headroom");
-    require(tqllm::flashnext::ple_gpu_pin_fits(size_t(22) << 30, size_t(60) << 30, true, false), "22G pin fits in 60G unified");
-    require(!tqllm::flashnext::ple_gpu_pin_fits(size_t(22) << 30, size_t(48) << 30, false, true), "22G copy rejected with <32G headroom");
-    require(tqllm::flashnext::ple_gpu_pin_fits(size_t(64) << 10, size_t(512) << 20, false, false), "small fixture fits in 512M");
-    require(!tqllm::flashnext::ple_gpu_pin_fits(size_t(100) << 30, size_t(50) << 30, false, false), "avail < bytes safely rejected");
+    // 1) The RAM rule itself: tests/memory_plan.cpp (optional_pin_fits).
     require(tqllm::cgroup_available("68719476736\n", "anon 1073741824\nunevictable 1073741824\n") ==
             (size_t(64) << 30) - (size_t(1) << 30), "cgroup_available does not double-count unevictable mlock'd anon");
 
@@ -748,6 +752,9 @@ void gpu_embd_ple_prepare_test() {
         setenv("TQFN_GPU_PLE", "0", 1);
         cp.prepare_gpu_ple();
         require(!cp.gpu_ple(), "TQFN_GPU_PLE=0 must disable GPU PLE mapping");
+        unsetenv("TQFN_GPU_PLE");
+        cp.prepare_gpu_ple(tqllm::host_ram_bytes());
+        require(!cp.gpu_ple(), "no pin when requests need the RAM");
         setenv("TQFN_GPU_PLE", "", 1);
         cp.prepare_gpu_ple();
         require(cp.gpu_ple() != nullptr && cp.gpu_ple_type() == tqllm::GGML_Q8_0,
@@ -755,6 +762,7 @@ void gpu_embd_ple_prepare_test() {
         if (cp.gpu_ple_registered_bytes() > 0) {
             require(tqllm::registered_file_bytes().load() == reg_before + cp.gpu_ple_registered_bytes(),
                     "prepare_gpu_ple must account registered file bytes in registered_file_bytes()");
+            require(anonymous_kb_of(good_path) == 0, "pinning the table must not copy its pages (a private mapping's are)");
         }
         unsetenv("TQFN_GPU_PLE");
 

@@ -170,6 +170,16 @@ static void advise_range(const char * data, size_t size, size_t offset, size_t b
 void MappedFile::advise_random(size_t offset, size_t bytes) const noexcept { advise_range(data_, size_, offset, bytes, MADV_RANDOM); }
 void MappedFile::prefetch(size_t offset, size_t bytes) const noexcept { advise_range(data_, size_, offset, bytes, MADV_WILLNEED); }
 void MappedFile::advise_willneed(size_t offset, size_t bytes) const noexcept { prefetch(offset, bytes); }
+MappedFile::SharedPages MappedFile::shared_pages(size_t offset, size_t bytes) const noexcept {
+    if (!bytes || offset > size_ || bytes > size_ - offset) return {};
+    const size_t page = page_size(), start = offset / page * page, len = (offset - start + bytes + page - 1) / page * page;
+    void * p = mmap(nullptr, len, PROT_READ, MAP_SHARED, impl_->fd, off_t(start));
+    if (p == MAP_FAILED) return {};
+    try {
+        const char * base = static_cast<const char *>(p);
+        return {std::shared_ptr<const char>(base, [len](const char * b) { munmap(const_cast<char *>(b), len); }), len, base + (offset - start)};
+    } catch (...) { return {}; }  // shared_ptr has unmapped it
+}
 
 struct ReadFile::Impl {
     int fd = -1;

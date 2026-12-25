@@ -1,26 +1,8 @@
 #pragma once
 // Included at the end of fn_checkpoint.hpp (defines Checkpoint::prepare_gpu_ple and prepare_gpu_embd).
 
-namespace tqllm::flashnext {
-
-// Host RAM headroom gate for pinning/copying the per-layer token embedding table on the GPU.
-// Pinning file-backed pages via cudaHostRegisterReadOnly converts reclaimable page cache into unevictable memory;
-// cudaHostAlloc duplicates the table in RAM. Small test fixtures (< kHostTierChunk / 2) keep kHostTierChunk / 2 free
-// so small CI boxes can exercise the path, while production tables keep kSplitHostReserve (20 GiB) free on discrete
-// zero-copy mappings or kSplitHostReserve + 3 * kSplitHostFixed (32 GiB) on unified-memory / host-alloc copy paths.
-inline bool ple_gpu_pin_fits(size_t bytes, size_t avail, bool unified_memory, bool copy_alloc) {
-    const size_t small_floor = size_t(kHostTierChunk) / 2;
-    const size_t discrete_reserve = size_t(kSplitHostReserve);
-    const size_t unified_reserve = size_t(kSplitHostReserve + 3 * kSplitHostFixed);
-    const size_t reserve = bytes < small_floor
-        ? small_floor
-        : ((unified_memory || copy_alloc) ? unified_reserve : discrete_reserve);
-    return avail >= bytes && avail - bytes >= reserve;
-}
-
-}  // namespace tqllm::flashnext
-
-inline void Checkpoint::prepare_gpu_ple() const {
+// `keep_host`: host RAM that must stay available beside the table (host_keep_for_requests, memory_plan.hpp)
+inline void Checkpoint::prepare_gpu_ple(size_t keep_host) const {
     if (ple_dev_ || !resident || exact_f32() || !has_tensor("per_layer_token_embd.weight")) return;
     const char * env = std::getenv("TQFN_GPU_PLE");
     if (env && *env && std::atoi(env) == 0) return;
@@ -50,15 +32,14 @@ inline void Checkpoint::prepare_gpu_ple() const {
     std::ifstream mi("/proc/meminfo");
     const std::string mem_text((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
     const size_t avail = tqllm::host_available_bytes(mem_text);
-    const bool pin_ok = tqllm::flashnext::ple_gpu_pin_fits(v.size, avail, run.unified_memory, /*copy_alloc=*/false);
-    const bool copy_ok = tqllm::flashnext::ple_gpu_pin_fits(v.size, avail, run.unified_memory, /*copy_alloc=*/true);
-    if (!pin_ok && !copy_ok) {
+    if (!tqllm::flashnext::optional_pin_fits(v.size, avail, keep_host)) {
         if (tqllm::debug_on("graphs") || tqllm::debug_on("mem"))
-            std::fprintf(stderr, "tqllm: PLE gpu mapping skipped (%.1f GB table, %.1f GB avail); using host gather\n",
-                         v.size / 1e9, avail / 1e9);
+            std::fprintf(stderr, "tqllm: PLE gpu mapping skipped (%.1f GB table, %.1f GB avail, %.1f GB kept for requests); using host gather\n",
+                         v.size / 1e9, avail / 1e9, keep_host / 1e9);
         return;
     }
 
+    const auto pages = f.shared_pages("per_layer_token_embd.weight");  // outlives the guard's registration
     struct PinGuard {
         void * reg_lo = nullptr;
         size_t reg_bytes = 0;
@@ -76,40 +57,24 @@ inline void Checkpoint::prepare_gpu_ple() const {
     } guard;
 
     void * dev_ptr = nullptr;
-    if (pin_ok) {
-        const long ps = sysconf(_SC_PAGESIZE);
-        const size_t page = ps > 0 ? size_t(ps) : size_t(4096);
-        const uintptr_t ptr = uintptr_t(v.data);
-        if (ptr <= UINTPTR_MAX - v.size && ptr + v.size <= UINTPTR_MAX - (page - 1)) {
-            const uintptr_t lo = ptr & ~(page - 1), hi = (ptr + v.size + page - 1) & ~(page - 1);
-            if (hi > lo) {
-                for (unsigned rf : {unsigned(cudaHostRegisterMapped | cudaHostRegisterReadOnly),
-                                    unsigned(cudaHostRegisterMapped)}) {
-                    if (cudaHostRegister(reinterpret_cast<void *>(lo), hi - lo, rf) == cudaSuccess) {
-                        void * dev_lo = nullptr;
-                        if (cudaHostGetDevicePointer(&dev_lo, reinterpret_cast<void *>(lo), 0) == cudaSuccess && dev_lo) {
-                            guard.reg_lo = reinterpret_cast<void *>(lo);
-                            guard.reg_bytes = hi - lo;
-                            guard.reg_file = &f;
-                            tqllm::note_registered_file_bytes(guard.reg_bytes);
-                            dev_ptr = static_cast<uint8_t *>(dev_lo) + (ptr - lo);
-                            break;
-                        }
-                        (void) cudaGetLastError();
-                        (void) cudaHostUnregister(reinterpret_cast<void *>(lo));
-                    } else {
-                        (void) cudaGetLastError();
-                    }
-                }
+    if (pages.size) {
+        void * const lo = const_cast<char *>(pages.base.get());
+        for (unsigned rf : {unsigned(cudaHostRegisterMapped | cudaHostRegisterReadOnly), unsigned(cudaHostRegisterMapped)}) {
+            if (cudaHostRegister(lo, pages.size, rf) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+            void * dev_lo = nullptr;
+            if (cudaHostGetDevicePointer(&dev_lo, lo, 0) == cudaSuccess && dev_lo) {
+                guard.reg_lo = lo;
+                guard.reg_bytes = pages.size;
+                guard.reg_file = &f;
+                tqllm::note_registered_file_bytes(guard.reg_bytes);
+                dev_ptr = static_cast<uint8_t *>(dev_lo) + (pages.data - pages.base.get());
+                break;
             }
+            (void) cudaGetLastError();
+            (void) cudaHostUnregister(lo);
         }
     }
     if (!dev_ptr) {
-        if (!copy_ok) {
-            if (tqllm::debug_on("graphs") || tqllm::debug_on("mem"))
-                std::fprintf(stderr, "tqllm: PLE gpu copy skipped (%.1f GB avail); using host gather\n", avail / 1e9);
-            return;
-        }
         void * hp = nullptr;
         if (cudaHostAlloc(&hp, v.size, cudaHostAllocMapped) != cudaSuccess || !hp) { (void) cudaGetLastError(); return; }
         guard.host_alloc = hp;
@@ -142,6 +107,7 @@ inline void Checkpoint::prepare_gpu_ple() const {
         ple_hash_cfg_ = {config.ple.ngram, config.ple.heads_per_ngram, config.ple.eos, config.ple_dim,
                          ple_hash_dev_->p, ple_hash_dev_->p + m_sz, ple_hash_dev_->p + m_sz + o_sz};
         ple_host_reg_ = guard.reg_lo;
+        if (guard.reg_lo) ple_host_pages_ = pages;
         ple_host_reg_bytes_ = guard.reg_bytes;
         ple_reg_file_ = guard.reg_file;
         ple_host_alloc_ = guard.host_alloc;

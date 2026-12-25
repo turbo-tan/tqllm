@@ -101,6 +101,12 @@ void MappedFile::advise_random() const noexcept {}
 void MappedFile::advise_random(size_t, size_t) const noexcept {}
 void MappedFile::prefetch(size_t, size_t) const noexcept {}
 void MappedFile::advise_willneed(size_t, size_t) const noexcept {}
+MappedFile::SharedPages MappedFile::shared_pages(size_t offset, size_t bytes) const noexcept {
+    if (!bytes || offset > size_ || bytes > size_ - offset) return {};
+    const size_t page = page_size(), start = offset / page * page, len = (offset - start + bytes + page - 1) / page * page;
+    // a file view is shared already: the same pages, owned by this MappedFile
+    return {std::shared_ptr<const char>(std::shared_ptr<void>(), data_ + start), len, data_ + offset};
+}
 
 struct ReadFile::Impl { HANDLE file = INVALID_HANDLE_VALUE; };
 ReadFile::ReadFile(const std::string & path) : impl_(std::make_unique<Impl>()) { impl_->file = open_read(path); }

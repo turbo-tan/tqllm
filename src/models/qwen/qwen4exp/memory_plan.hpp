@@ -39,6 +39,15 @@ inline size_t kv_device_rows(size_t kv_keep, int chunk = kPrefillChunkMax) { ret
 inline bool plan_counts_gathers(bool kv_host, bool qsa, size_t cap, size_t kv_keep, bool built, bool grid = false) {
     return kv_host && qsa && cap > 2 * kv_keep && (grid || !built);
 }
+// Host RAM that must stay available after the load: a full context's K/V rows and index keys in every slot, one full
+// prompt's rows (`rows_per_token`), and `reserve`, what the prompt park leaves to the machine (park_reserve_bytes).
+inline size_t host_keep_for_requests(int slots, uint64_t context, uint64_t rows_per_token, uint64_t kv_per_row, uint64_t index_per_row, size_t reserve) {
+    return size_t(prompt_host_bytes(context, rows_per_token, 0, 0)) + size_t(std::max(1, slots)) * size_t(sequence_host_bytes(context, kv_per_row, index_per_row, 0)) + reserve;
+}
+// Pinning a table that the CPU can read too (the per-layer token embedding) is optional: only beside `keep`.
+inline bool optional_pin_fits(size_t table, size_t available, size_t keep) {
+    return available >= table && available - table >= keep;
+}
 // One K/V buffer: the bytes of a row, and what it holds on the device now.
 struct KvHeld { size_t row_bytes, device_bytes; };
 // The K/V rows of one request a multi-chunk prompt keeps on the device (#241): the planned share, plus as many more of the

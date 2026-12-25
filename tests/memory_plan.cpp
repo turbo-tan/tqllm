@@ -794,6 +794,23 @@ int main() {
         check(lone_request_shrink_bytes(1200 * kMiB, 0, copies, true, short_of) == short_of(1200 * kMiB), "never less than the shortfall");
     }
 
+    // Pinning the per-layer token embedding for the GPU (21.8 GB of Qwen4-35B-A3B TQX_M) is optional; what requests need comes
+    // first. 11 attention layers with K/V on the host: 2,048 bytes and 512 bytes of index keys a row and layer; hidden 2048.
+    {
+        const size_t GiB = size_t(1) << 30, table = 20790 * kMiB;
+        const auto pins = [&](size_t ram, size_t available, int slots, uint64_t context) {
+            const uint64_t rows = 2048 * (slots > 1 ? 5 : 1) * 4;
+            return optional_pin_fits(table, available, host_keep_for_requests(slots, context, rows, 11 * 2048, 11 * 512, park_reserve_bytes(false, ram)));
+        };
+        const size_t ram64 = 62 * GiB, free64 = 44575 * kMiB;  // V100 16 GB, 64 GB RAM: available after the load (server log)
+        check(pins(ram64, free64, 1, 65536) && pins(ram64, free64, 4, 65536), "64 GB RAM: the table is pinned beside 1 or 4 chats of 64K");
+        check(!pins(ram64, free64, 4, 262144), "64 GB RAM, 4 chats of 256K: their 40 GB of K/V come first");
+        check(!pins(ram64, free64 - 12 * GiB, 1, 65536), "64 GB RAM with 12 GB more in use by other programs: not pinned");
+        for (size_t available : {8 * GiB, 14 * GiB, 24 * GiB})
+            check(!pins(31 * GiB, available, 1, 65536), "32 GB RAM: never pinned beside packed experts");
+        check(!optional_pin_fits(100 * GiB, 50 * GiB, 0) && optional_pin_fits(50 * GiB, 50 * GiB, 0), "a table larger than what is available");
+    }
+
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

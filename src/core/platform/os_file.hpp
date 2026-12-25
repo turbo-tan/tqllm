@@ -34,6 +34,15 @@ public:
     // several scattered rows then fault in together instead of one disk wait after another.
     void prefetch(size_t offset, size_t bytes) const noexcept;
     void advise_willneed(size_t offset, size_t bytes) const noexcept;  // = prefetch()
+    // The whole pages around [offset, offset + bytes) mapped a second time, shared with the page cache, for pinning them for a
+    // device (cudaHostRegister). Pinning data() itself makes Linux copy every page first (a private mapping: 21.8 GB more
+    // RAM for a 21.8 GB table). Empty when the file system refuses a shared mapping.
+    struct SharedPages {
+        std::shared_ptr<const char> base;  // the first page; the mapping lives as long as this
+        size_t size = 0;                   // whole pages
+        const char * data = nullptr;       // the byte at `offset`
+    };
+    SharedPages shared_pages(size_t offset, size_t bytes) const noexcept;
 
 private:
     std::string path_;

@@ -224,6 +224,7 @@ public:
     mutable uint32_t gpu_embd_type_ = 0;
     mutable void * ple_host_reg_ = nullptr;
     mutable size_t ple_host_reg_bytes_ = 0;
+    mutable tqllm::os::MappedFile::SharedPages ple_host_pages_;  // what ple_host_reg_ pins
     mutable const MappedGguf * ple_reg_file_ = nullptr;
     mutable void * ple_host_alloc_ = nullptr;
     mutable const uint8_t * ple_dev_ = nullptr;
@@ -311,7 +312,7 @@ public:
         if (ple_host_reg_) {
             cudaHostUnregister(ple_host_reg_);
             tqllm::unnote_registered_file_bytes(ple_host_reg_bytes_);
-            ple_host_reg_ = nullptr; ple_host_reg_bytes_ = 0; ple_reg_file_ = nullptr;
+            ple_host_reg_ = nullptr; ple_host_reg_bytes_ = 0; ple_reg_file_ = nullptr; ple_host_pages_ = {};
         }
         if (ple_host_alloc_) { cudaFreeHost(ple_host_alloc_); ple_host_alloc_ = nullptr; }
         ple_dev_ = nullptr; ple_type_ = 0;
@@ -1072,7 +1073,7 @@ public:
     size_t gpu_ple_registered_bytes() const { return ple_host_reg_bytes_; }
     uint32_t gpu_ple_type() const { return ple_type_; }
     const tqllm_cuda::PleHashDevice & gpu_ple_hash() const { return ple_hash_cfg_; }
-    inline void prepare_gpu_ple() const;
+    inline void prepare_gpu_ple(size_t keep_host = size_t(tqllm::flashnext::kHostTierDecodeReserve)) const;
     inline void prepare_gpu_embd(size_t keep_free = 0) const;
     inline size_t release_gpu_embd() const;
     std::unique_ptr<DraftHeadU4h> pack_verify_u4h(int nr_total, const std::vector<int> * ids, bool use_k3, size_t keep_free = 0) const {

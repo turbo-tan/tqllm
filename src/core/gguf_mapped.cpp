@@ -99,6 +99,11 @@ size_t MappedGguf::warm_tensor(const std::string & name, int threads) const {
     if (done == v.size) warmed_.insert(name);
     return done;
 }
+os::MappedFile::SharedPages MappedGguf::shared_pages(const std::string & name) const {
+    if (folder_ || replaced_.count(name)) return {};
+    const GgufBytes v = tensor(name);
+    return mapping_->file.shared_pages(size_t(v.data - mapping_->data), v.size);
+}
 void MappedGguf::advise_random(const std::string & name) const {
     if (replaced_.count(name)) return;
     warmed_.erase(name);
