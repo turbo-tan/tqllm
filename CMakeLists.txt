@@ -197,6 +197,9 @@ add_executable(test-ahead-worker tests/ahead_worker.cpp)  # the server's work be
 target_link_libraries(test-ahead-worker PRIVATE Threads::Threads)
 add_test(NAME ahead-worker COMMAND test-ahead-worker)
 set_tests_properties(ahead-worker PROPERTIES LABELS cpu)
+add_executable(test-compacted-prefix tests/compacted_prefix.cpp)  # the end of the compacted K/V when an upload fails
+add_test(NAME compacted-prefix COMMAND test-compacted-prefix)
+set_tests_properties(compacted-prefix PROPERTIES LABELS cpu)
 add_executable(test-prompt-park tests/prompt_park.cpp)  # kept prompt states outside the slots: TPark rules
 add_test(NAME prompt-park COMMAND test-prompt-park)
 set_tests_properties(prompt-park PROPERTIES LABELS cpu)

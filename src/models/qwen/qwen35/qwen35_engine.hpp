@@ -48,6 +48,7 @@
 #include "dspine.hpp"
 #include "dspine_kernels.cuh"
 #include "kv_compact.cuh"
+#include "compacted_prefix.hpp"
 #include "kv_dense.cuh"
 #include "kv_format.hpp"
 #include "kv_store.hpp"
@@ -219,15 +220,19 @@ public:
         return m;
     }
     size_t placed_head_b = 0, placed_embed_b = 0, placeable_head_b = 0, placeable_embed_b = 0;
-    // TqCache compaction: the next 8K block at cmp_pos is fully in host memory and there are enough recent queries
+    // TqCache compaction: the next 8K block after the compacted prefix is fully in host memory and there are enough recent queries
     bool idle_pending() const override { return opt.kv_compact_idle && !opt.kv_compact_turn && cmp_pending(); }
     void drain_idle() override { if (idle_pending()) cmp_step(); }  // one block, about 0.3 s
     bool cmp_pending() const;
     void cmp_step();
-    void cmp_upload();
+    void cmp_upload(int64_t end);
     void cmp_reset() {
-        cmp_pos = 0, ring_used = 0;
-        cmp_upload();
+        ring_used = 0;
+        cmp.move(0, [this](int64_t end) { cmp_upload(end); });
+    }
+    void cmp_before(uint32_t pos) {  // a forward writes from pos on: a new request may rewrite the compacted prefix
+        if (int64_t(pos) < cmp.end()) cmp_reset();
+        else cmp.sync([this](int64_t end) { cmp_upload(end); });
     }
     void pc_drop() { pc_live = false, pc_snap = 0, pc_sys = 0, pc_anchor = 0; }
     enum PcBuf { pc_last = 0, pc_system = 1, pc_turn = 2 };  // pc_host, pc_sys_host, pc_anchor_host
@@ -328,13 +333,14 @@ private:
     cudaEvent_t kv_fork{}, kv_ready[2]{}, kv_done[2]{};
     int kv_blocks = 0;
     // TqCache compaction (--kv-compact R, opt-in): per attention layer a ring of recent queries and the stand-in rows of
-    // the compacted prefix [0, cmp_pos); attention reads cache positions from cmp_pos and the stand-ins for the rest
+    // the compacted prefix [0, cmp.end()); attention reads cache positions from there and the stand-ins for the rest
     static constexpr int kRing = 256, kCmpBlock = 8192, kCmpWindow = 16384;  // window: newest positions kept exact (device mode)
     uint32_t kv_end = 0;  // end of the positions written so far (device-resident compaction)
     bool kv_cmp = false;
     int cmp_layer = -1, ring_used = 0, ring_end = 0;  // the ring is written at position % kRing; newest row before ring_end
     std::vector<int> cmp_r;  // per attention layer; the middle ones lose most to compaction and keep twice the rows
-    int64_t cmp_pos = 0, cmp_max = 0;  // cmp_max: positions the stand-in buffers can cover
+    tqllm::CompactedPrefix cmp;
+    int64_t cmp_max = 0;  // positions the stand-in buffers can cover
     // Prompt reuse (per slot, swapped with it): the cache holds pc_seq. With pc_live the recurrent state is at pc_seq.size(); pc_host
     // holds the state at pc_snap, a prefill chunk boundary kTail tokens before the last prompt's end, for a prompt that
     // shares only that much (a chat template re-renders the previous answer without its think tags).

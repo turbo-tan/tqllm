@@ -565,7 +565,7 @@ void Qwen35Engine::alloc_seq_state() {
             kv_blocks = 4 * sms;
         }
         // staged (old KV in host memory) or device-resident (all KV on the GPU: old blocks compacted in place,
-        // attention reads stand-ins + the exact positions from cmp_pos)
+        // attention reads stand-ins + the exact positions after them)
         const bool cmp_dev = !host && nslots == 1;
         kv_cmp = (kv_staged || cmp_dev) && opt.kv_compact > 0 && kvf->compact_ok();
         if (opt.kv_compact > 0 && !kv_cmp)
