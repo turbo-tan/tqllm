@@ -77,6 +77,7 @@ struct MockConfig {
     bool chunked_enabled = true;
     int chunk_sz = 4;
     int slots = 2;
+    int finish_fails = 0;  // the next calls of spec_finish throw
 
     std::mutex mu;
     std::condition_variable cv;
@@ -251,6 +252,7 @@ public:
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
         auto & st = slot_[size_t(cur_)];
         if (st.pf_active) throw std::runtime_error("spec_finish called while prefilling");
+        if (cfg_.finish_fails > 0) { --cfg_.finish_fails; throw std::runtime_error("out of memory: mock finish"); }
         if (stats) {
             stats[0] = st.out.size();
             stats[1] = 0;
@@ -717,6 +719,32 @@ int main() {
         check(ms < 3000, "test 5: and returns within a check interval or two");
         const auto again = sched.submit([&] { auto q = req; q.max_tokens = 3; return q; }());
         check(again.error.empty() && again.token_ids.size() == 3, "test 5: the slot serves the next request");
+    }
+
+    // Test 5b: the engine throws while a hung-up client's answer is closed: that request fails, the server runs on (the
+    // exception left the engine thread and ended the process).
+    {
+        MockConfig cfg;
+        cfg.chunked_enabled = true;
+        cfg.chunk_sz = 4;
+        cfg.slots = 2;
+        cfg.finish_fails = 1;
+        cfg.on_decode_step = [](int) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); };
+        g_cfg = &cfg;
+
+        tqllm::Model model("scheduler-chunked.fixture", "", 4096, 2);
+        tqserve::Scheduler sched(tok, model, 4096);
+
+        tqserve::ChatRequest req;
+        req.chat = false;
+        req.prompt_ids = make_prompt(8, 21);
+        req.max_tokens = 3000;
+        req.return_token_ids = true;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto r = sched.submit(req, [t0] { return std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(100); });
+        check(r.error.find("mock finish") != std::string::npos, "test 5b: the cancelled request reports the engine's error");
+        const auto again = sched.submit([&] { auto q = req; q.max_tokens = 3; return q; }());
+        check(again.error.empty() && again.token_ids.size() == 3, "test 5b: the server serves the next request");
     }
 
     // Test 6: Scheduler populates measured queue_ms and load_ms=0 (including positive queue_ms under slot contention).
