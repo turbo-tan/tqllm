@@ -794,20 +794,30 @@ int main() {
         check(lone_request_shrink_bytes(1200 * kMiB, 0, copies, true, short_of) == short_of(1200 * kMiB), "never less than the shortfall");
     }
 
-    // Pinning the per-layer token embedding for the GPU (21.8 GB of Qwen4-35B-A3B TQX_M) is optional; what requests need comes
-    // first. 11 attention layers with K/V on the host: 2,048 bytes and 512 bytes of index keys a row and layer; hidden 2048.
+    // Pinning the per-layer token embedding for the GPU is optional; what requests need comes first.
     {
-        const size_t GiB = size_t(1) << 30, table = 20790 * kMiB;
-        const auto pins = [&](size_t ram, size_t available, int slots, uint64_t context) {
-            const uint64_t rows = 2048 * (slots > 1 ? 5 : 1) * 4;
-            return optional_pin_fits(table, available, host_keep_for_requests(slots, context, rows, 11 * 2048, 11 * 512, park_reserve_bytes(false, ram)));
+        const size_t GiB = size_t(1) << 30, tqxm = 20790 * kMiB, iq4 = 10950 * kMiB;  // 21.8 GB (Q8_0) and 11.5 GB (IQ4_NL)
+        MemShape shape;
+        shape.attention_layers = 10; shape.kv_heads = 2; shape.head_dim = 256; shape.index_dim = 128; shape.experts = 256; shape.topk = 10;
+        const auto pins = [&](size_t table, size_t ram, size_t available, int chats, int context, bool kv_host, size_t kv_pos, bool unified) {
+            MemShape s = shape; s.kv_pos_bytes = kv_pos;
+            MemRun r; r.context = context; r.sequences = size_t(chats); r.kv_host = kv_host; r.caching = true;
+            return optional_pin_fits(table, available, host_keep_for_requests(s, r, unified, 2048, 173 * kMiB, park_reserve_bytes(unified, ram)));
         };
-        const size_t ram64 = 62 * GiB, free64 = 44575 * kMiB;  // V100 16 GB, 64 GB RAM: available after the load (server log)
-        check(pins(ram64, free64, 1, 65536) && pins(ram64, free64, 4, 65536), "64 GB RAM: the table is pinned beside 1 or 4 chats of 64K");
-        check(!pins(ram64, free64, 4, 262144), "64 GB RAM, 4 chats of 256K: their 40 GB of K/V come first");
-        check(!pins(ram64, free64 - 12 * GiB, 1, 65536), "64 GB RAM with 12 GB more in use by other programs: not pinned");
+        // (a) GB10, 121 GB, --np 4 --context 4194304 --kv qsa-q8q4 (832 bytes a position, K/V on the device). 3.8.0 copied the
+        // table from 32 GiB beside it on, so the pin, which copies nothing, must hold from there on too
+        check(pins(iq4, 121 * GiB, iq4 + 32 * GiB, 4, 1048576, false, 832, true), "GB10, 4 chats of 1M: the table stays on the GPU");
+        // (b) V100 16 GB, 64 GB RAM: available after the load (server log)
+        const size_t ram64 = 62 * GiB, free64 = 44575 * kMiB;
+        check(pins(tqxm, ram64, free64, 1, 65536, true, 0, false) && pins(tqxm, ram64, free64, 4, 65536, true, 0, false),
+              "64 GB RAM: the table is pinned beside 1 or 4 chats of 64K");
+        // (c) 32 GB RAM: never beside packed experts, as before
         for (size_t available : {8 * GiB, 14 * GiB, 24 * GiB})
-            check(!pins(31 * GiB, available, 1, 65536), "32 GB RAM: never pinned beside packed experts");
+            check(!pins(tqxm, 31 * GiB, available, 1, 65536, true, 0, false), "32 GB RAM: not pinned beside packed experts");
+        // (d) too little RAM: K/V that really lives on the host, other programs, a GB10 that is nearly full
+        check(!pins(tqxm, ram64, free64, 4, 262144, true, 0, false), "64 GB RAM, 4 chats of 256K: their 25 GB on the host come first");
+        check(!pins(tqxm, ram64, free64 - 13 * GiB, 1, 65536, true, 0, false), "64 GB RAM with 13 GB more in use by other programs");
+        check(!pins(iq4, 121 * GiB, iq4 + 24 * GiB, 4, 1048576, false, 832, true), "GB10 with 24 GB left beside the table");
         check(!optional_pin_fits(100 * GiB, 50 * GiB, 0) && optional_pin_fits(50 * GiB, 50 * GiB, 0), "a table larger than what is available");
     }
 

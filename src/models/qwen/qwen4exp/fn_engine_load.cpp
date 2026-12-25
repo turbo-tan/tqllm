@@ -1268,13 +1268,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         if (const size_t n = checkpoint.warm_tensors(8, run.owns_ple(c) ? host_ram : 0., ple_available()))
             std::fprintf(stderr, "tqllm: per-layer token embedding cached again after the banks: %.1f GB in %.0f s\n", n / 1e9,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-        if (run.owns_ple(c)) {
-            const uint64_t attn = uint64_t(checkpoint.count_attention_slots()) + (f.mtp_cache ? 1 : 0);
-            const uint64_t kv_row = kv_host_enabled(&checkpoint) ? attn * 2 * uint64_t(checkpoint.attention_kvheads) * uint64_t(checkpoint.attention_dim) * 2 : 0;
-            const uint64_t rows = uint64_t(c.hidden) * (nslots > 1 || run.split ? uint64_t(c.hc) + 1 : 1) * 4;
-            checkpoint.prepare_gpu_ple(tqllm::flashnext::host_keep_for_requests(run.kv_unified ? 1 : nslots, context, rows, kv_row, attn * uint64_t(c.index_dim) * sizeof(float),
+        if (run.owns_ple(c))
+            checkpoint.prepare_gpu_ple(tqllm::flashnext::host_keep_for_requests(mem_shape(), mem_run(), run.unified_memory, c.hidden, f.seq_fixed,
                                        tqllm::flashnext::park_reserve_bytes(run.unified_memory, tqllm::host_ram_bytes())));
-        }
     }
     if(f.cold_reclaim_hot) {
         ck(cudaDeviceSynchronize());

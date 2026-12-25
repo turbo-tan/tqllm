@@ -39,11 +39,6 @@ inline size_t kv_device_rows(size_t kv_keep, int chunk = kPrefillChunkMax) { ret
 inline bool plan_counts_gathers(bool kv_host, bool qsa, size_t cap, size_t kv_keep, bool built, bool grid = false) {
     return kv_host && qsa && cap > 2 * kv_keep && (grid || !built);
 }
-// Host RAM that must stay available after the load: a full context's K/V rows and index keys in every slot, one full
-// prompt's rows (`rows_per_token`), and `reserve`, what the prompt park leaves to the machine (park_reserve_bytes).
-inline size_t host_keep_for_requests(int slots, uint64_t context, uint64_t rows_per_token, uint64_t kv_per_row, uint64_t index_per_row, size_t reserve) {
-    return size_t(prompt_host_bytes(context, rows_per_token, 0, 0)) + size_t(std::max(1, slots)) * size_t(sequence_host_bytes(context, kv_per_row, index_per_row, 0)) + reserve;
-}
 // Pinning a table that the CPU can read too (the per-layer token embedding) is optional: only beside `keep`.
 inline bool optional_pin_fits(size_t table, size_t available, size_t keep) {
     return available >= table && available - table >= keep;
@@ -270,6 +265,22 @@ inline ContextKeep context_keep(const MemShape & s, const MemRun & r) {
     const size_t full = tqllm::prefill_context_bytes(r.context, 16, s.attention_layers, s.kv_heads, s.head_dim, s.index_dim, 4, 2048, s.kv_pos_bytes);
     const size_t multi_reserve = r.kv_unified ? size_t(256) : (r.context > 65536 ? size_t(2048) : size_t(256));
     return {full > moved ? full - moved : 0, (r.sequences > 1 ? multi_reserve : size_t(1024)) * kMiB};
+}
+
+// The longest prompt whose embeddings a multi-chunk prefill keeps on the host for the MTP catch-up; longer ones are read again.
+constexpr int kKeptEmbeddingsMax = 262144;
+// RAM the running server still takes after the load, beside `reserve` (what the prompt park leaves to the machine):
+// the kept embeddings of one prompt and, per chat at its full context, the K/V rows that live on the host (`kv_host`, in the
+// real format) and the indexer's raw keys. Unified memory (GB10): the K/V is device memory of the same RAM, which a request
+// borrows from the expert banks, so it counts what the plan keeps beside the banks (auto_keep_bytes) and one chat's raw keys.
+inline size_t host_keep_for_requests(const MemShape & s, const MemRun & r, bool unified, int hidden, size_t sequence_fixed, size_t reserve) {
+    const size_t rows = size_t(std::max(0, r.context)), layers = size_t(std::max(0, s.attention_layers));
+    const size_t kv_row = s.kv_pos_bytes ? s.kv_pos_bytes : size_t(2) * size_t(s.kv_heads) * size_t(s.head_dim) * 2;
+    const size_t prompt = size_t(std::min(r.context, kKeptEmbeddingsMax)) * size_t(hidden) * sizeof(float);
+    const size_t keys = rows * layers * size_t(s.index_dim) * sizeof(float);
+    if (unified) return reserve + prompt + keys + auto_keep_bytes(r.sequences, sequence_fixed, context_keep(s, r).reserve);
+    const size_t chats = r.kv_unified ? 1 : std::max<size_t>(1, r.sequences);
+    return reserve + prompt + chats * (keys + (r.kv_host ? rows * layers * kv_row : 0));
 }
 
 // One sequence's attention K/V at `context` positions: per attention layer the K and V rows, the indexer's raw keys
