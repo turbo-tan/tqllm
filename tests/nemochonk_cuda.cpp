@@ -1943,7 +1943,7 @@ void test_host_chunk_mmap_returns_ram_under_mallopt() {
         {
             nemochonk_detail::NemoChonkSuperWork sp;
             sp.allocate(/*tokens=*/2048, /*chunk=*/512, /*H=*/4096, /*S=*/3, /*L=*/128, /*E=*/16, /*K=*/2,
-                        st, nullptr, sw_cache, /*scr_half=*/0, /*max_expert_slot_bytes=*/0,
+                        st, nullptr, nullptr, sw_cache, /*scr_half=*/0, /*max_expert_slot_bytes=*/0,
                         /*in_vram_streams=*/false, /*want_cpu_stage=*/false, nullptr, /*n_subs=*/4, false);
             CHECK(sp.h_host != nullptr && sp.h_host_bytes >= (size_t(96) << 20));
             std::memset(sp.h_host, 0x3C, sp.h_host_bytes);

@@ -583,7 +583,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     struct StreamFree { void operator()(cudaStream_t st) const { cudaStreamDestroy(st); } };
     struct EventFree { void operator()(cudaEvent_t ev) const { cudaEventDestroy(ev); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
-    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream;
+    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, d2h_stream;
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev;
     // the last upload from pinned_cpu_out / pinned_cpu_asg, mtp.pinned_embed, decode_graphs.pinned_pos, each half of pinned_slots
     CopyFence cpu_out_up, mtp_embed_up{kSleepingWait}, graph_pos_up;
@@ -1009,6 +1009,9 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
             for (auto & b : h_out) b.copied.settle();
             for (auto & b : meta) b.copied.settle();
             cpu_out.copied.settle();
+            embed.settle();
+            pass_a_done.settle();
+            for (auto & f : sub_done) f.settle();
         }
         void release() noexcept { *this = SuperStageCache{}; }
     } sw_cache;

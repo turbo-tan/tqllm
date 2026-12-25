@@ -235,6 +235,9 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     cudaStream_t ms = nullptr;
     nemochonk_check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking), "creating miss CUDA stream");
     miss_stream.reset(ms);
+    cudaStream_t ds = nullptr;
+    nemochonk_check(cudaStreamCreateWithFlags(&ds, cudaStreamNonBlocking), "creating D2H CUDA stream");
+    d2h_stream.reset(ds);
     cudaEvent_t ev = nullptr;
     nemochonk_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "creating router CUDA event");
     route_ev.reset(ev);
@@ -314,6 +317,7 @@ NemoChonkCuda::~NemoChonkCuda() {
     graph_pos_up = CopyFence{};
     sync_ev.reset();
     route_ev.reset();
+    d2h_stream.reset();
     miss_stream.reset();
     stream.reset();
     memory.clear();
