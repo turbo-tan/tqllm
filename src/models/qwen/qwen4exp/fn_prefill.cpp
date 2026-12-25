@@ -29,6 +29,7 @@ void DecodeModel::stage_alloc(PrefillStage & st, size_t need, int K) {
         }
     }
     st.half_bytes = need; st.K = K; st.layer = -1;
+    st.wave[0] = st.wave[1] = {};
     if (!st.copy) {
         ck(cudaStreamCreateWithFlags(&st.copy, cudaStreamNonBlocking));
         for (int b = 0; b < 2; ++b) { ck(cudaEventCreateWithFlags(&st.ready[b], cudaEventDisableTiming)); ck(cudaEventCreateWithFlags(&st.done[b], cudaEventDisableTiming)); }
@@ -44,10 +45,71 @@ static void ring_grow(DecodeModel::PrefillStage & st, size_t need) {
     st.ring_layer = -1;
 }
 
+static size_t layer_stage_need(const MixedExpertCache & cache, int layer, int K) {
+    if (K <= 0) return 0;
+    const auto lay = cache.bank_layout(layer);
+    const auto cost = cache.layer_bank_bytes(layer);
+    if (cost.sized && !lay.piece[1] && !lay.piece[3] && !lay.piece[5])
+        return tqllm::compact_stage_need(*cost.sized, K);
+    return tqllm::stage_need(lay.piece, K);
+}
+
+static tqllm::StagedBlock<uint64_t> & take_meta_block(DecodeModel::PrefillStage & st, size_t words) {
+    for (auto & blk : st.meta_ring) {
+        if (blk.copied.done("Flash-Next compact stage meta")) {
+            blk.take(words, "Flash-Next compact stage meta");
+            return blk;
+        }
+    }
+    st.meta_ring.emplace_back();
+    st.meta_ring.back().take(words, "Flash-Next compact stage meta");
+    return st.meta_ring.back();
+}
+
 void DecodeModel::stage_upload(PrefillStage & st, MixedExpertCache & cache, int layer, int g) {
-    const auto lay = cache.bank_layout(layer); size_t off[6]; stage_offsets(lay, st.K, off);
+    const auto lay = cache.bank_layout(layer);
+    const auto cost = cache.layer_bank_bytes(layer);
+    const bool compact = cost.sized && !lay.piece[1] && !lay.piece[3] && !lay.piece[5];
+    size_t off[6]; stage_offsets(lay, st.K, off);
     const int b = (g + st.half0) & 1; ck(cudaStreamWaitEvent(st.copy, st.done[b], 0));
     const size_t g0 = size_t(g) * st.K, g1 = std::min(st.plan.size(), g0 + size_t(st.K));
+    const size_t W = g1 > g0 ? g1 - g0 : 0;
+    auto & wv = st.wave[b]; wv = {};
+    tqllm::StagedBlock<uint64_t> * meta_blk = nullptr;
+    uint64_t * meta_h = nullptr;
+    size_t meta_stride = 0;
+    if (compact && W > 0) {
+        meta_stride = align256(W * sizeof(uint64_t)) / sizeof(uint64_t);
+        meta_blk = &take_meta_block(st, 3 * meta_stride);
+        meta_h = meta_blk->host.data();
+        wv.compact = true;
+        size_t cur = 0;
+        for (int q = 0; q < 3; ++q) {
+            wv.piece_off[q] = cur;
+            size_t q_off = 0;
+            for (size_t k = 0; k < W; ++k) {
+                meta_h[size_t(q) * meta_stride + k] = uint64_t(q_off);
+                q_off += (size_t(cost.sized->of(st.plan[g0 + k])[size_t(q)]) + 15) & ~size_t(15);
+            }
+            cur += align256(q_off);
+        }
+        for (int q = 0; q < 3; ++q) { wv.meta_off[q] = cur; cur += meta_stride * sizeof(uint64_t); }
+        require(cur <= st.half_bytes, "layer-major prefill: compact staging bank too small for wave");
+    }
+    auto upload_compact = [&](const char * src_blk, size_t k, int e) {
+        size_t po = 0;
+        for (int q = 0; q < 3; ++q) {
+            const size_t sz = size_t(cost.sized->of(e)[size_t(q)]);
+            if (sz) ck(cudaMemcpyAsync(st.half[b] + wv.piece_off[q] + meta_h[size_t(q) * meta_stride + k], src_blk + po, sz, cudaMemcpyHostToDevice, st.copy));
+            po += lay.piece[2 * q];
+            st.copy_bytes += double(sz);
+        }
+    };
+    auto finish_compact_meta = [&] {
+        if (!wv.compact) return;
+        ck(cudaMemcpyAsync(st.half[b] + wv.meta_off[0], meta_h, 3 * meta_stride * sizeof(uint64_t), cudaMemcpyHostToDevice, st.copy));
+        meta_blk->copied.record(st.copy, "Flash-Next compact stage meta");
+    };
     if (lay.host_tier) {  // per-expert blocks: the tier's, or read from the drive into the ring
         HostExpertTier & tier = *cache.host_tier();
         // layer-outer: the layer's ring half holds every expert read for it (slot = expert id), so its later chunks
@@ -60,7 +122,7 @@ void DecodeModel::stage_upload(PrefillStage & st, MixedExpertCache & cache, int 
             st.ring[b].copied.wait("Flash-Next expert read ring");  // this half's last upload has read it
         }
         cache.tier_before(st.copy);  // an evicted expert's device-to-host copy into the tier lands before it is read here
-        std::vector<const char *> src(g1 - g0); std::vector<int> cold; std::vector<char *> into;
+        std::vector<const char *> src(W); std::vector<int> cold; std::vector<char *> into;
         for (size_t r = g0; r < g1; ++r) {
             const int e = st.plan[r];
             char * slot = st.ring[rb].host.data() + (whole ? size_t(e) : r - g0) * lay.block;
@@ -69,28 +131,41 @@ void DecodeModel::stage_upload(PrefillStage & st, MixedExpertCache & cache, int 
             else { cold.push_back(e); into.push_back(slot); src[r - g0] = slot; if (whole) st.ring_have[size_t(e)] = 1; }
         }
         tier.read_into(layer, cold, into);
-        for (size_t r = g0; r < g1; ++r) {
-            size_t po = 0;
-            for (int i = 0; i < 6; ++i) {
-                if (lay.piece[i]) ck(cudaMemcpyAsync(st.half[b] + off[i] + (r - g0) * lay.piece[i], src[r - g0] + po, lay.piece[i], cudaMemcpyHostToDevice, st.copy));
-                po += lay.piece[i];
+        if (wv.compact) {
+            for (size_t r = g0; r < g1; ++r) upload_compact(src[r - g0], r - g0, st.plan[r]);
+            finish_compact_meta();
+        } else {
+            for (size_t r = g0; r < g1; ++r) {
+                size_t po = 0;
+                for (int i = 0; i < 6; ++i) {
+                    if (lay.piece[i]) ck(cudaMemcpyAsync(st.half[b] + off[i] + (r - g0) * lay.piece[i], src[r - g0] + po, lay.piece[i], cudaMemcpyHostToDevice, st.copy));
+                    po += lay.piece[i];
+                }
             }
+            st.copy_bytes += double(W) * lay.block;
         }
-        st.copy_bytes += double(g1 - g0) * lay.block;
         ck(cudaEventRecord(st.ready[b], st.copy));
         st.ring[rb].copied.record(st.copy, "Flash-Next expert read ring");
         cache.tier_after(st.ready[b]);  // the tier reuses the blocks read here only after these copies
         return;
     }
-    for (size_t r0 = g0; r0 < g1;) {
-        size_t r1 = r0 + 1; while (r1 < g1 && st.plan[r1] == st.plan[r1 - 1] + 1) ++r1;
-        const char * src = lay.src0 + size_t(st.plan[r0]) * lay.block; size_t po = 0;
-        for (int i = 0; i < 6; ++i) {
-            if (lay.piece[i]) ck(cudaMemcpy2DAsync(st.half[b] + off[i] + (r0 - g0) * lay.piece[i], lay.piece[i], src + po, lay.block,
-                                                   lay.piece[i], r1 - r0, cudaMemcpyHostToDevice, st.copy));
-            po += lay.piece[i];
+    if (wv.compact) {
+        for (size_t r = g0; r < g1; ++r) {
+            const int e = st.plan[r];
+            upload_compact(lay.src0 + size_t(e) * lay.block, r - g0, e);
         }
-        st.copy_bytes += double(r1 - r0) * lay.block; r0 = r1;
+        finish_compact_meta();
+    } else {
+        for (size_t r0 = g0; r0 < g1;) {
+            size_t r1 = r0 + 1; while (r1 < g1 && st.plan[r1] == st.plan[r1 - 1] + 1) ++r1;
+            const char * src = lay.src0 + size_t(st.plan[r0]) * lay.block; size_t po = 0;
+            for (int i = 0; i < 6; ++i) {
+                if (lay.piece[i]) ck(cudaMemcpy2DAsync(st.half[b] + off[i] + (r0 - g0) * lay.piece[i], lay.piece[i], src + po, lay.block,
+                                                       lay.piece[i], r1 - r0, cudaMemcpyHostToDevice, st.copy));
+                po += lay.piece[i];
+            }
+            st.copy_bytes += double(r1 - r0) * lay.block; r0 = r1;
+        }
     }
     ck(cudaEventRecord(st.ready[b], st.copy));
 }
@@ -140,7 +215,7 @@ void DecodeModel::stage_begin(PrefillStage & st, MixedExpertCache & cache, int l
     // no prepacked file (a GB10 keeps every expert in its bank): nothing to stage, prefill_layer fills the bank instead
     const auto lay = cache.bank_layout(layer);
     if (!lay.streamable()) { st.plan.clear(); return; }
-    const size_t need = tqllm::stage_need(lay.piece, st.K);
+    const size_t need = layer_stage_need(cache, layer, st.K);
     if (need > st.half_bytes) { stage_alloc(st, need, st.K); st.cache = &cache; st.layer = layer; st.issued = 0; }  // before any upload
     if (st.outer && lay.host_tier) ring_take(st, cache, layer, lay.block);
     st.plan = stage_plan(cache, layer);
@@ -158,7 +233,7 @@ void DecodeModel::release_prefill() {
         pf_xq.reset(); pf_axq.reset(); pf_xs.reset(); pf_axs.reset(); pf_xsum.reset(); pf_axsum.reset();
     }
     auto & st = stage();
-    if (!keep) { for (auto & hp : st.half) if (hp) { ck(cudaFree(hp)); hp = nullptr; } st.half_bytes = 0; st.K = 0; }
+    if (!keep) { for (auto & hp : st.half) if (hp) { ck(cudaFree(hp)); hp = nullptr; } st.half_bytes = 0; st.K = 0; st.wave[0] = st.wave[1] = {}; }
     if (st.pre.valid()) st.pre.get();
     st.layer = -1; st.cache = nullptr; st.plan.clear(); st.issued = 0; st.pre_layer = -1; st.ring_layer = -1;
     if (!keep) { cp.rt.qsa_batch.reset(); tqllm_cuda::fn_gdn_release_workspaces(); }
@@ -203,7 +278,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         size_t need = 0;
         for (int l = 0; l < c.layers; ++l) {
             if (!cache.bank_ready(l) && !cache.has_layout(l)) continue;
-            size_t off[6]; const auto lay = cache.bank_layout(l); stage_offsets(lay, stage_k, off); need = std::max(need, off[5] + align256(size_t(stage_k) * lay.piece[5]));
+            need = std::max(need, layer_stage_need(cache, l, stage_k));
         }
         if (need) stage_alloc(st, need, stage_k);
     }
@@ -324,24 +399,22 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         for (int e = 0; e < E; ++e) if (tail_cnt[size_t(e)] && !(cp.rt.cpu_owned && tqllm::flashnext::cpu_owned(layer, e))) ++tail_nz;
         pf_refill[layer] = tqllm::flashnext::bank_experts_tail(tail_cnt, cnt, layer, size_t(cache.slots(layer)), cp.rt.cpu_owned);
         pf_refill_tail[layer] = tail_nz;
-        size_t off[6]; const auto b_lay = cache.bank_layout(layer); stage_offsets(b_lay, stage_k, off);
-        const size_t need = off[5] + align256(size_t(stage_k) * b_lay.piece[5]);
+        const size_t need = layer_stage_need(cache, layer, stage_k);
         if (!st.copy || st.K != stage_k || need > st.half_bytes) stage_alloc(st, std::max(st.half_bytes, need), stage_k);
         if (st.layer != layer || st.cache != &cache) { st.cache = &cache; st.layer = layer; st.plan.clear(); st.issued = 0; }
     } else if (!cache.bank_ready(layer)) {  // first use of this layer: its bank takes the most routed experts (later decode hits)
-        std::vector<int> top = tqllm::flashnext::bank_experts(cnt, layer, size_t(cache.plan_slots(layer)), cp.rt.cpu_owned); std::sort(top.begin(), top.end());
+        std::vector<int> top = tqllm::flashnext::bank_experts(cnt, layer, size_t(cache.plan_slots(layer)), cp.rt.cpu_owned);
+        top = cache.fit_subset(layer, top); std::sort(top.begin(), top.end());
         cache.prepare_for_compute(layer, top); ck(cudaStreamSynchronize(nullptr));
         if (stage_k > 0) {
-            size_t off[6]; const auto b_lay = cache.bank_layout(layer); stage_offsets(b_lay, stage_k, off);
-            const size_t need = off[5] + align256(size_t(stage_k) * b_lay.piece[5]);
+            const size_t need = layer_stage_need(cache, layer, stage_k);
             if (!st.copy || st.K != stage_k || need > st.half_bytes) stage_alloc(st, std::max(st.half_bytes, need), stage_k);
             stage_begin(st, cache, layer);
         }
     }
     const auto b_lay = cache.bank_layout(layer);
     if (a8_experts && !lay.block) lay = b_lay;  // the first prepare above established the padded slot strides
-    size_t need = 0;
-    if (needs_stage && st.K > 0) { size_t off[6]; stage_offsets(b_lay, st.K, off); need = off[5] + align256(size_t(st.K) * b_lay.piece[5]); }
+    const size_t need = (needs_stage && st.K > 0) ? layer_stage_need(cache, layer, st.K) : 0;
     require(need <= st.half_bytes, "layer-major prefill: staging bank too small for this layer");
     // the groups already queued stay (copied before the routing was known); the rest of the plan is the routed experts
     // the bank does not hold. Discard any stale plan left by an earlier layer when this layer did not call stage_begin
@@ -367,7 +440,8 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     constexpr int kTempBankSlots = 64;
     temp_bank = !b_lay.streamable() && borrowed && !cache.bank_ready(layer) && !hot.empty();
     const int bank_cap = hot.empty() ? 0 : temp_bank ? cache.temporary_bank_slots(layer, kTempBankSlots) : cache.plan_slots(layer);
-    hot_passes = tqllm::flashnext::bank_passes(hot, size_t(bank_cap), [&](int e) { return cache.resident(layer, e); });
+    hot_passes = tqllm::flashnext::bank_passes(hot, size_t(bank_cap), [&](int e) { return cache.resident(layer, e); },
+        [&](const std::vector<int> & ids, size_t first, size_t count) { return cache.fit_prefix(layer, ids, first, count, bank_cap); });
     require(hot_passes.size() == 1 || groups == 0, "layer-major prefill: bank passes beside staged experts");
     if (!hot.empty()) {
         const auto slots = cache.prepare_for_compute(layer, hot_passes[0], temp_bank ? bank_cap : 0);
@@ -574,10 +648,15 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         const int b = (g + st.half0) & 1; ck(cudaStreamWaitEvent(nullptr, st.ready[b], 0));
         const Pass & ps = passes[pi++];
         if (ps.cap > 0 && (gpu_staged_pass || std::any_of(st.idx_host.data() + ps.at, st.idx_host.data() + ps.at + ps.W, [](int x) { return x > 0; }))) {
+            const auto & wv = st.wave[b];
             Mat m[3];
             for (int q = 0; q < 3; ++q) {
-                m[q] = cache.bank_mat(layer, q); m[q].p = st.half[b] + off[2 * q]; m[q].rows = st.K * (q == 2 ? h : ff);
-                if (lay.piece[2 * q + 1]) m[q].aux = st.half[b] + off[2 * q + 1];
+                m[q] = cache.bank_mat(layer, q);
+                m[q].p = st.half[b] + (wv.compact ? wv.piece_off[q] : off[2 * q]);
+                m[q].rows = (wv.compact ? ps.W : st.K) * (q == 2 ? h : ff);
+                if (!wv.compact && lay.piece[2 * q + 1]) m[q].aux = st.half[b] + off[2 * q + 1];
+                m[q].meta = wv.compact ? (st.half[b] + wv.meta_off[q]) : nullptr;
+                m[q].slot_offsets = nullptr; m[q].slot_layouts = nullptr;
             }
             run_pass(m, ps);
         }

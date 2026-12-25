@@ -406,7 +406,7 @@ def main():
                 assert pc_graph[3] == pc_eager[3], f"FITQ prompt-cache turn 2 differs: {pc_graph[3]!r} vs {pc_eager[3]!r}"
                 print(f"FITQ default prompt-cache ON 2-turn matches eager: {pc_graph[3]!r}")
                 if results[0][2]:
-                    spilled, _, _, _ = run(sys.argv[1], model, tmp / "server-arena.log", graphs=True, arena_mb=1)
+                    spilled, _, _, _ = run(sys.argv[1], model, tmp / "server-arena.log", graphs=True, arena_mb=0)  # no arena: no step can fit, however small it gets
                     assert spilled == answers[1], f"FITQ constrained-arena text differs from eager: {spilled!r} vs {answers[1]!r}"
                     print("FITQ constrained-arena capture spill rejected and greedy tokens match eager")
                 print(f"FITQ hello is byte-identical across fresh servers: {answers[0]!r}")

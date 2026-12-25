@@ -562,7 +562,13 @@ public:
     }
     uint32_t expert_type(int layer, int proj) const {
         const auto name = "blk." + std::to_string(layer) + "." + expert_suffixes[proj];
-        return uint32_t(file(name).file().tensors.at(name).type);
+        const auto & t = file(name).file().tensors.at(name);
+        return t.rate_groups ? uint32_t(GGML_FNT_SLOTS) : uint32_t(t.type);
+    }
+    // A dense matrix in the plain basis this engine projects in: a rotated format's plain view (its kernels rotate the inputs).
+    static const WeightFormat * dense_format(uint32_t type) {
+        const auto * f = weight_format(type);
+        return f && f->basis() != Basis::Plain ? f->expert_format() : f;
     }
     void preload_a8_gate_inputs() const;
     Mat a8_gate_input(int layer) const {
@@ -575,6 +581,11 @@ public:
             const auto & t = f.file().tensors.at(name);
             validate_expert_shape(name, t, i);
             auto [bytes, owner] = f.expert_owned(name, id);
+            if (t.rate_groups) {
+                result[i] = rate_group_payload(t, id, bytes);
+                if (reclaim_expert_pages) (void) f.discard_pages(bytes);
+                continue;
+            }
             result[i] = {t.type, bytes};
             if (owner) { result[i].owner = std::move(owner); continue; }  // built on read (a folder's MLX 4-bit expert)
             if(reclaim_expert_pages) {
@@ -634,7 +645,7 @@ public:
     // a native (quantised) weight's matrix in `slot`, uploaded on first use
     void load_native(Resident & slot, const std::string & name, int rows, int cols) const {
         if (slot.m.fmt) return;
-        const auto & f = file(name); const auto * format = weight_format(f.file().tensors.at(name).type);
+        const auto & f = file(name); const auto * format = dense_format(f.file().tensors.at(name).type);
         require(format && format->basis() == Basis::Plain, "native stage projection format unsupported: " + name);
         PersistentAlloc keep_resident;
         Upload upload = [&](const void * data, size_t bytes) {
@@ -1686,7 +1697,7 @@ public:
         const auto & ta = file(na).file().tensors.at(na);
         const auto & tb = file(nb).file().tensors.at(nb);
         if (ta.type == GGML_BF16 || tb.type == GGML_BF16) return false;
-        const auto * fa0 = weight_format(ta.type); const auto * fb0 = weight_format(tb.type);
+        const auto * fa0 = dense_format(ta.type); const auto * fb0 = dense_format(tb.type);
         if (!fa0 || !fb0 || fa0->basis() != Basis::Plain || fb0->basis() != Basis::Plain) return false;
         if (ta.ne != std::vector<uint64_t>{uint64_t(cols), uint64_t(rows_a)} ||
             tb.ne != std::vector<uint64_t>{uint64_t(cols), uint64_t(rows_b)}) return false;
@@ -1751,7 +1762,7 @@ public:
         require(t.ne == std::vector<uint64_t>{uint64_t(cols), uint64_t(rows)},
                 "stage projection shape/type differs: " + name);
         const bool quantised = t.type != GGML_TQ3_4S && t.type != GGML_F32 && t.type != GGML_BF16 && t.type != GGML_F16;
-        const auto * format = quantised ? weight_format(t.type) : nullptr;
+        const auto * format = quantised ? dense_format(t.type) : nullptr;
         if (format && format->has_a8()) { project_a8_dense(name, input, output, output_h, cols, rows, tokens, prequant_x); return; }
         if (output_h) {
             const bool mxfp8_h = resident && (rt.block_seqs <= 1 || batch_fp8_active(tokens)) && prefill_mxfp8_on() && tqllm_cuda::Fp8Gemm::mxfp8_supported() &&

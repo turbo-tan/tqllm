@@ -415,6 +415,11 @@ int main() {
             check(ps.size() == 3 && ps[0].size() == 3 && std::count(ps[0].begin(), ps[0].end(), 5) && std::count(ps[0].begin(), ps[0].end(), 6),
                   "bank passes: resident experts in the first pass (no load)");
             check(bank_passes(hot, 7, [](int) { return false; }) == std::vector<std::vector<int>>{hot}, "bank passes: one pass when the bank holds them all");
+            // slots of their own size: a bank of 7 that holds only two of these at a time
+            const auto two = [](const std::vector<int> &, size_t, size_t count) { return std::min<size_t>(count, 2); };
+            size_t held = 0; bool small = true;
+            for (const auto & p : bank_passes(hot, 7, [](int) { return false; }, two)) { held += p.size(); small = small && p.size() <= 2; }
+            check(small && held == hot.size(), "bank passes: every expert once, never more than fit together");
         }
         check(bank_experts(cnt, 7, 1000, false).size() == size_t(512 - std::count(cnt.begin(), cnt.end(), 0)), "no pool: every routed expert");
         // staging slices: smaller for a prompt the engine chunk covers (the room goes to resident banks), the measured
@@ -523,12 +528,18 @@ int main() {
     check(prefill_chunk(16384, 8) == 16384 && prefill_chunk(16384, 8192) == 16384, "prefill chunk: the engine setting, manifest key or not");
     check(prefill_chunk(0, 8192) == 8192, "prefill chunk: the manifest value only when the setting is off");
     check(drop_layer_after_pack("blk.7.ffn_gate_exps.weight", 7), "copied layer expert pages may be dropped");
+    check(drop_layer_after_pack("blk.7.ffn_gate_exps.weight.1", 7) &&
+          drop_layer_after_pack("blk.7.ffn_down_exps.weight.2", 7), "rate-group expert part pages may be dropped");
+    check(!drop_layer_after_pack("blk.7.ffn_gate_exps.weight.group", 7) &&
+          !drop_layer_after_pack("blk.7.ffn_gate_exps.weight.3", 7), "rate-group index tensor stays cached");
     check(!drop_layer_after_pack("blk.70.ffn_gate_exps.weight", 7) &&
           !drop_layer_after_pack("blk.8.ffn_gate_exps.weight", 7), "other layers remain cached");
     check(!drop_layer_after_pack("blk.7.attn_qkv.weight", 7) &&
           !drop_layer_after_pack("per_layer_token_embd.weight", 7), "dense and embedding pages remain cached");
-    check(drop_after_pack("blk.7.ffn_gate_exps.weight") && drop_after_pack("blk.47.ffn_down_exps.weight"), "trunk expert pages may be dropped after the pack");
-    check(!drop_after_pack("per_layer_token_embd.weight") && !drop_after_pack("token_embd.weight") && !drop_after_pack("blk.0.attn_qkv.weight"),
+    check(drop_after_pack("blk.7.ffn_gate_exps.weight") && drop_after_pack("blk.47.ffn_down_exps.weight") &&
+          drop_after_pack("blk.7.ffn_gate_exps.weight.1") && drop_after_pack("blk.47.ffn_down_exps.weight.2"), "trunk expert pages may be dropped after the pack");
+    check(!drop_after_pack("blk.7.ffn_gate_exps.weight.group") &&
+          !drop_after_pack("per_layer_token_embd.weight") && !drop_after_pack("token_embd.weight") && !drop_after_pack("blk.0.attn_qkv.weight"),
           "the per-layer token embedding and dense tensors stay cached");
     check(warm_at_start("per_layer_token_embd.weight", 28.8e9, 128e9) && !warm_at_start("blk.0.ffn_gate_exps.weight", 1e9, 128e9),
           "the per-layer token embedding is read at start-up");
@@ -1001,6 +1012,7 @@ int main() {
               !cpu_miss_auto_type(306) && !cpu_miss_auto_type(335),
               "GGML_TQT (306) and Volta (!mma) Q8_0/IQ4_NL/IQ4_XS keep adaptive 5 drafts by default");
         check(!cpu_miss_supports_type(307) && !cpu_miss_supports_type(308) && !cpu_miss_supports_type(330) && !cpu_miss_supports_type(334) && !cpu_miss_supports_type(341) &&
+              !cpu_miss_supports_type(342) && !cpu_miss_supports_type(343) && !cpu_miss_supports_type(346) &&
               !cpu_miss_supports_type(350) && !cpu_miss_supports_type(358) && !cpu_miss_auto_type(350, true) &&
               !cpu_miss_supports_type(361) && !cpu_miss_supports_type(362) && !cpu_miss_supports_type(363) && !cpu_miss_supports_type(364) &&
               !cpu_miss_auto_type(361, true) && !cpu_miss_supports_type(-1),
@@ -1372,6 +1384,34 @@ int main() {
                   "mixed gate/up formats run separate Dedup launches");
             const auto k3_1 = select_expert_path({ExpertDispatchMode::FullSlots, k3, k3, k3, true, 1, 2048, 768, true, false});
             check(k3_1.gate == GateUpKernel::Matvec && k3_1.down == DownKernel::Matvec, "K3 has no matvec2 at rows=1");
+
+            // FullSlots device dedup maps cap at 1024 assignments (moe_dedup_maps): A > 1024 must decline dedup
+            check(full_slots_dedup_allowed(false, false, 128, 8) &&
+                  full_slots_dedup_allowed(false, false, 102, 10) &&
+                  !full_slots_dedup_allowed(false, false, 129, 8) &&
+                  !full_slots_dedup_allowed(false, false, 103, 10) &&
+                  !full_slots_dedup_allowed(false, false, 128, 10) &&
+                  !full_slots_dedup_allowed(false, false, 1025, 1) &&
+                  !full_slots_dedup_allowed(false, false, 0, 8) &&
+                  !full_slots_dedup_allowed(false, false, 4, 0) &&
+                  !full_slots_dedup_allowed(true, false, 4, 8) &&
+                  !full_slots_dedup_allowed(false, true, 4, 8),
+                  "full_slots_dedup_allowed enforces A <= 1024 and excludes grouped GEMM");
+            const auto k4_1024 = select_expert_path({ExpertDispatchMode::FullSlots, k4, k4, k4, true, 128, 2048, 768,
+                                                     full_slots_dedup_allowed(false, false, 128, 8), false});
+            const auto k4_wide = select_expert_path({ExpertDispatchMode::FullSlots, k4, k4, k4, true, 128, 2048, 768,
+                                                     full_slots_dedup_allowed(false, false, 128, 10), false});
+            check(k4_1024.dedup_gu && k4_1024.dedup_dn &&
+                  !k4_wide.dedup_gu && !k4_wide.dedup_dn &&
+                  k4_wide.gate == GateUpKernel::Matvec2 && k4_wide.down == DownKernel::Matvec,
+                  "FullSlots K4 keeps dedup at A=1024 and falls back to Matvec2/Matvec at A>1024");
+            const auto tqt = expert_fmt_caps(ExpertFormatKind::Tqt, cc);
+            const auto tqt_wide = select_expert_path({ExpertDispatchMode::FullSlots, tqt, tqt, tqt, true, 128, 2048, 768,
+                                                      full_slots_dedup_allowed(false, false, 128, 10), false});
+            check(!tqt_wide.dedup_gu && !tqt_wide.dedup_dn &&
+                  tqt_wide.gate == (mma ? GateUpKernel::Matvec2Rot : GateUpKernel::Matvec2) &&
+                  tqt_wide.down == (mma ? DownKernel::MatvecRot : DownKernel::Matvec),
+                  "FullSlots TQT declines dedup at A>1024");
 
             // GSQ_Q2_0 grouped GEMM at cols%64==0 vs X3 plain Matvec even at 65 rows; Waves switches between Dedup and Gemm
             const auto gsq = expert_fmt_caps(ExpertFormatKind::GsqQ2, cc);

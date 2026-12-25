@@ -68,7 +68,7 @@ void MappedGguf::release_tensor(const std::string & name) const {
         else if (!t.built()) folder_->shard(t.file).file.drop(t.offset, t.bytes);
         return;
     }
-    const auto v = tensor(name);
+    const auto v = checked(file_.tensors.at(name));
     mapping_->file.drop(size_t(v.data - mapping_->data), v.size);
 }
 size_t MappedGguf::warm_tensor(const std::string & name, int threads) const {
@@ -82,7 +82,7 @@ size_t MappedGguf::warm_tensor(const std::string & name, int threads) const {
         (void) sum; return v.size;
     }
     if (replaced_.count(name)) return 0;
-    const auto v = tensor(name); const uint64_t base = uint64_t(v.data - mapping_->data);
+    const auto v = checked(file_.tensors.at(name)); const uint64_t base = uint64_t(v.data - mapping_->data);
     const os::ReadFile file(mapping_->path);
     if (!file.ok()) return 0;
     constexpr size_t step = size_t(1) << 24; std::atomic<size_t> next{0}, done{0};
@@ -105,7 +105,7 @@ void MappedGguf::advise_random(const std::string & name) const {
         if (!t.built()) folder_->shard(t.file).file.advise_random(t.offset, t.bytes);
         return;
     }
-    const auto v = tensor(name);
+    const auto v = checked(file_.tensors.at(name));
     mapping_->file.advise_random(size_t(v.data - mapping_->data), v.size);
     on_demand_.insert(name);
 }
@@ -156,8 +156,10 @@ void MappedGguf::add_row_view(const std::string & name, const std::string & of, 
 }
 GgufBytes MappedGguf::tensor(const std::string & name) const {
     if (const auto it = replaced_.find(name); it != replaced_.end()) return {it->second.data(), it->second.size()};
-    if (folder_) return folder_->bytes(name, file_.tensors.at(name), file_);
-    return checked(file_.tensors.at(name));
+    const auto & t = file_.tensors.at(name);
+    if (t.rate_groups) throw std::runtime_error("GGUF " + name + ": experts at several rates (rate groups): this engine does not read them, the CUDA engine does");
+    if (folder_) return folder_->bytes(name, t, file_);
+    return checked(t);
 }
 GgufBytes MappedGguf::expert(const std::string & name, uint64_t index) const {
     const auto & tensor = file_.tensors.at(name);

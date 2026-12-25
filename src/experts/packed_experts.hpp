@@ -3,6 +3,8 @@
 // cache's row layout (gate data / gate aux / up data / up aux / down data / down aux), so a MixedExpertCache miss is a
 // copy instead of a loader repack. Written from any model's expert payloads (Flash-Next, GLM-5.3-Flash); `TQFNEXPT` is the
 // same file with the code parts permuted into the grouped kernels' lane-contiguous tiles (values unchanged).
+#include "fnt_slots.hpp"
+#include "gguf.hpp"
 #include "quant_kernels.cuh"
 #include "tq3_expert_cache.hpp"
 #include "packed_span.hpp"
@@ -107,6 +109,34 @@ inline std::array<int, 3> expert_u4h_ids(const std::array<ExpertPayload, 3> & pa
 // tiles a pack or a bank must decide with the same id the kernels run (expert_kernel_id), not u4h_id: the UD types
 // IQ2_XXS / IQ2_XS / IQ1_S / Q2_K have no u4h_id but run the grouped kernels as fmt 8..12 (tiled reads).
 inline int expert_tile_bpb(const WeightFormat * f) { return f ? tqllm_cuda::tiled_block_bytes(f->expert_kernel_id()) : 0; }
+
+// Expert `id` of a stack with rate groups (GgufRateGroups) as the banks take it: its slot (fnt_slots.hpp), of the size of the
+// stack's widest rate, built from its stored bytes `raw`.
+inline ExpertPayload rate_group_payload(const GgufTensor & t, int id, GgufBytes raw) {
+    const uint32_t type = gguf_expert_type(t, uint64_t(id)), widest = t.rate_groups->parts.front().type;
+    packed_detail::need(fnt_slot_type(type) && fnt_slot_type(widest), "rate groups: no slot for experts of GGUF type " + std::to_string(type));
+    const int rows = int(t.ne[1]), cols = int(t.ne[0]);
+    auto slot = std::make_shared<const std::vector<char>>(
+        fnt_slot(raw.data, raw.size, type, rows, cols, fnt_slot_bytes(rows, cols, gguf_fnt_kb(widest))));
+    return {GGML_FNT_SLOTS, {slot->data(), slot->size()}, slot};
+}
+
+// Slots of the experts' own size for a layer whose three stacks all have rate groups (`at_once`, `block`: SizedSlots). Before the
+// layer's first bank. A layer with one plain stack keeps slots of one size.
+inline void size_rate_group_slots(MixedExpertCache & cache, int layer, const std::array<const GgufTensor *, 3> & t, int at_once, int block) {
+    if (!t[0]->rate_groups || !t[1]->rate_groups || !t[2]->rate_groups) return;
+    const size_t experts = t[0]->rate_groups->group.size();
+    std::vector<SizedSlots::Size> size(experts);
+    for (size_t p = 0; p < 3; ++p) {
+        auto k = std::make_shared<std::vector<uint8_t>>(experts);
+        for (size_t e = 0; e < experts; ++e) {
+            (*k)[e] = uint8_t(gguf_fnt_kb(gguf_expert_type(*t[p], e)));
+            size[e][p] = uint32_t(fnt_slot_bytes(int(t[p]->ne[1]), int(t[p]->ne[0]), (*k)[e]));
+        }
+        cache.set_expert_layouts(layer, int(p), std::move(k));
+    }
+    cache.set_sized_slots(layer, std::make_shared<const SizedSlots>(std::move(size), std::min(at_once, int(experts)), block));
+}
 
 // expert_tile_bpb of each projection's device format, from one expert's payload
 inline std::array<int, 3> expert_tile_bpbs(const std::array<ExpertPayload, 3> & payload, int hidden, int ff) {

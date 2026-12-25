@@ -1,7 +1,7 @@
 // FNT weight format kernels (host side src/formats/weight/fnt.cpp; format: docs/reference/formats.md, "FNT"): the public
 // entry points of every trellis code (fnt.cuh) and the 640-group instantiations; the templates are in fnt_kernels.cuh.
 //
-// FNT-k (k = KB = 4..7 stream bits per weight pair, k / 2 bits per weight): a tail-biting bitshift-trellis code
+// FNT-k (k = KB = 2..7 stream bits per weight pair, k / 2 bits per weight): a tail-biting bitshift-trellis code
 // (QTIP-style, V = 2 weights per step, 16-bit window, the table-free code c2 of TQT with a 16-bit window) in the
 // 128-block Hadamard basis of TQ4 / TQT. Per 128 weights of a row: KB * 8 stream bytes (KB * 64 bits, little-endian bit
 // order; bit index mod KB * 64: the stream wraps inside the block). Weight pair p (weights 2p, 2p + 1) reads the 16-bit
@@ -27,7 +27,7 @@
 
 namespace tqllm_cuda {
 
-#define FNT_KB(kb, F) switch (kb) { case 4: F(4); break; case 5: F(5); break; case 6: F(6); break; default: F(7); break; }
+#define FNT_KB(kb, F) switch (kb) { case 2: F(2); break; case 3: F(3); break; case 4: F(4); break; case 5: F(5); break; case 6: F(6); break; default: F(7); break; }
 void trellis_run_g640(const TrellisCall & k) {
     if (k.t.mix) { trellis_run_g640_mix(k); return; }
 #define L(K) fntk::run_code<fntk::FntCode<K>, false>(k)
@@ -39,19 +39,21 @@ void trellis_run_g640(const TrellisCall & k) {
 namespace {
 void check(const TrellisCall & k) {
     const Trellis & t = k.t;
-    const bool code = (t.kb >= 4 && t.kb <= 7 && (t.group == 640 || (t.group == 512 && !t.mix))) ||
+    const bool code = (t.kb >= 2 && t.kb <= 7 && !(t.mix && t.kb < 4) && (t.group == 640 || (t.group == 512 && !t.mix))) ||
                       (t.kb == 8 && t.group == 512 && !t.mix) ||
                       ((t.kb == 4 || t.kb == 6 || t.kb == 8) && t.group == 128 && !t.mix);  // TQT2 / TQT3 / TQT 128-groups
-    if (!code || !k.w || !k.sc || (k.op != TrellisOp::DequantRot && !k.x) || !k.y || k.rows <= 0 || k.cols <= 0 || k.cols % t.group)
+    const bool slots = t.slots() && t.group == 512 && !t.mix && (t.stride || t.at) && t.stride % 16 == 0;
+    if (!(code || slots) || !k.w || (!k.sc && !slots) || (k.op != TrellisOp::DequantRot && !k.x) || !k.y || k.rows <= 0 || k.cols <= 0 || k.cols % t.group)
         throw std::invalid_argument("trellis: invalid pointer, code or shape");
-    if ((k.op == TrellisOp::MatvecBf16Pair || k.op == TrellisOp::DedupPair || k.op == TrellisOp::MatvecBf16PairSwiglu) && (!k.wb || !k.scb || (k.op != TrellisOp::MatvecBf16PairSwiglu && !k.yb)))
+    if ((k.op == TrellisOp::MatvecBf16Pair || k.op == TrellisOp::DedupPair || k.op == TrellisOp::MatvecBf16PairSwiglu) && (!k.wb || (!k.scb && !slots) || (k.op != TrellisOp::MatvecBf16PairSwiglu && !k.yb)))
         throw std::invalid_argument("trellis: invalid paired pointer");
-    if (k.op == TrellisOp::GroupedGateUp && (!k.wb || !k.scb || k.t.mix))
+    if (k.op == TrellisOp::GroupedGateUp && (!k.wb || (!k.scb && !slots) || k.t.mix))
         throw std::invalid_argument("trellis: invalid grouped gate+up arguments");
 }
 void run(const TrellisCall & k) {
     check(k);
-    if (k.t.group == 640) trellis_run_g640(k);
+    if (k.t.slots()) trellis_run_slots(k);
+    else if (k.t.group == 640) trellis_run_g640(k);
     else if (k.t.group == 512) trellis_run_g512(k);
     else trellis_run_tqt(k);
 }
@@ -81,7 +83,7 @@ void fnt_expert_matvec_rot(Trellis t, const void * w, const __half * sc, const _
 }
 void fnt_expert_matvec2(Trellis t, const void * wa, const __half * sca, const void * wb, const __half * scb, const __half * x,
                         __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, int experts, const int * ids, int n, int topk, cudaStream_t s) {
-    if (!wb || !scb || !yb || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535 || experts <= 0 || int64_t(experts) * rows > INT_MAX)
+    if (!wb || (!scb && !t.slots()) || !yb || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535 || experts <= 0 || int64_t(experts) * rows > INT_MAX)
         throw std::invalid_argument("FNT: invalid paired expert grid");
     auto k = call(TrellisOp::MatvecBf16Pair, t, wa, sca, x, ya, rows, cols, s);
     k.wb = wb; k.scb = scb; k.yb = yb; k.experts = experts; k.ids = ids; k.topk = topk; k.per_expert = false; k.gy = unsigned(n * topk);
@@ -89,7 +91,7 @@ void fnt_expert_matvec2(Trellis t, const void * wa, const __half * sca, const vo
 }
 void fnt_expert_matvec2_swiglu(Trellis t, const void * wa, const __half * sca, const void * wb, const __half * scb, const __half * x,
                                __half * yh, int rows, int cols, int experts, const int * ids, int n, int topk, cudaStream_t s) {
-    if (!wb || !scb || !yh || !ids || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535 || experts <= 0 || int64_t(experts) * rows > INT_MAX)
+    if (!wb || (!scb && !t.slots()) || !yh || !ids || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535 || experts <= 0 || int64_t(experts) * rows > INT_MAX)
         throw std::invalid_argument("FNT: invalid paired swiglu expert grid");
     auto k = call(TrellisOp::MatvecBf16PairSwiglu, t, wa, sca, x, yh, rows, cols, s);
     k.wb = wb; k.scb = scb; k.experts = experts; k.ids = ids; k.topk = topk; k.per_expert = false; k.gy = unsigned(n * topk);
@@ -97,7 +99,7 @@ void fnt_expert_matvec2_swiglu(Trellis t, const void * wa, const __half * sca, c
 }
 void fnt_expert_matvec2_rot(Trellis t, const void * wa, const __half * sca, const void * wb, const __half * scb, const __half * xr,
                             __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, int experts, const int * ids, int n, int topk, cudaStream_t s) {
-    if (t.mix || !wb || !scb || !yb || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535 || experts <= 0 || int64_t(experts) * rows > INT_MAX)
+    if (t.mix || !wb || (!scb && !t.slots()) || !yb || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535 || experts <= 0 || int64_t(experts) * rows > INT_MAX)
         throw std::invalid_argument("FNT: invalid pre-rotated paired expert grid");
     auto k = call(TrellisOp::MatvecBf16Pair, t, wa, sca, xr, ya, rows, cols, s);
     k.wb = wb; k.scb = scb; k.yb = yb; k.experts = experts; k.ids = ids; k.topk = topk; k.per_expert = false; k.pre_rotated = true; k.gy = unsigned(n * topk);
@@ -125,14 +127,14 @@ void fnt_expert_dedup_rot(Trellis t, const void * w, const __half * sc, const __
 }
 void fnt_expert_dedup2(Trellis t, const void * wa, const __half * sca, const void * wb, const __half * scb, const __half * x,
                        __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t s) {
-    if (!wb || !scb || !yb || !dmap || groups <= 0 || groups > 65535) throw std::invalid_argument("FNT: invalid paired dedup map");
+    if (!wb || (!scb && !t.slots()) || !yb || !dmap || groups <= 0 || groups > 65535) throw std::invalid_argument("FNT: invalid paired dedup map");
     auto k = call(TrellisOp::DedupPair, t, wa, sca, x, ya, rows, cols, s);
     k.wb = wb; k.scb = scb; k.yb = yb; k.experts = 0; k.dmap = dmap; k.ngroups = groups; k.gy = unsigned(std::min(groups, kDedupGridGroups));
     run(k);
 }
 void fnt_expert_dedup2_rot(Trellis t, const void * wa, const __half * sca, const void * wb, const __half * scb, const __half * xr,
                            __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t s) {
-    if (t.mix || !wb || !scb || !yb || !dmap || groups <= 0 || groups > 65535) throw std::invalid_argument("FNT: invalid pre-rotated paired dedup map");
+    if (t.mix || !wb || (!scb && !t.slots()) || !yb || !dmap || groups <= 0 || groups > 65535) throw std::invalid_argument("FNT: invalid pre-rotated paired dedup map");
     auto k = call(TrellisOp::DedupPair, t, wa, sca, xr, ya, rows, cols, s);
     k.wb = wb; k.scb = scb; k.yb = yb; k.experts = 0; k.dmap = dmap; k.ngroups = groups; k.pre_rotated = true; k.gy = unsigned(std::min(groups, kDedupGridGroups));
     run(k);
@@ -205,7 +207,7 @@ void fnt_expert_grouped_rot(Trellis t, const void * w, const __half * sc, const 
 void fnt_expert_grouped_gateup_rot(Trellis t, const void * wg, const __half * scg, const void * wu, const __half * scu,
                                    const __half * xr, __half * y, int rows, int cols,
                                    const int * counts, const int * groups, int capacity, int experts, int topk, cudaStream_t s) {
-    if (!wu || !scu || !counts || !groups || experts <= 0 || experts > 65535 || capacity <= 0 || topk <= 0 || int64_t(experts) * rows > INT_MAX)
+    if (!wu || (!scu && !t.slots()) || !counts || !groups || experts <= 0 || experts > 65535 || capacity <= 0 || topk <= 0 || int64_t(experts) * rows > INT_MAX)
         throw std::invalid_argument("FNT: invalid grouped gate+up expert dimensions");
     if ((capacity + 15) / 16 > 65535) throw std::invalid_argument("FNT: grouped gate+up capacity too large");
     auto k = call(TrellisOp::GroupedGateUp, t, wg, scg, xr, y, rows, cols, s);

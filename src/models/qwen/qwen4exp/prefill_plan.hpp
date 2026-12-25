@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -21,6 +23,10 @@ namespace tqllm {
 struct PrefillShape {
     int hidden = 0, hc = 0, expert_ff = 0, topk = 0, experts = 0, layers = 0;
     size_t expert_block_bytes = 0;  // one staged expert (gate + up + down, data + aux) in the bank layout
+    // layers whose slots have their own size: a staging half of K experts holds the K largest, so its size is not K times one
+    std::vector<std::shared_ptr<const SizedSlots>> own_sizes;
+    mutable std::map<int, size_t> own_need;  // stage_half_bytes: the largest of own_sizes for a number of experts
+    size_t stage_half_bytes(int K) const;
     bool wide_bf16 = false;         // DecodeModel::prefill_wide_bf16: BF16 wide rows beside res_keep
     bool fitq_input_f32 = false;    // A8 experts preserve FP32 FFN rows for A8 rounding
 };
@@ -62,6 +68,31 @@ inline size_t align256(size_t b) { return (b + 255) / 256 * 256; }
 // (each piece's K copies 256-aligned, as DecodeModel::stage_offsets lays them out). The MTP layer's experts can be larger
 // than the trunk's (IQ4 MTP beside a UD-IQ1_M trunk), so every upload checks this, not only the routed path (11-06).
 inline size_t stage_need(const size_t piece[6], int K) { size_t o = 0; for (int i = 0; i < 6; ++i) o += align256(size_t(K) * piece[i]); return o; }
+// Exact upper bound for one staging half of up to K experts in a layer with SizedSlots (no separate aux pieces): the sum
+// of the K largest experts per projection (16-byte aligned, each projection 256-aligned) plus three 256-aligned uint64_t
+// device offset tables (Mat::meta).
+inline size_t compact_stage_need(const SizedSlots & sized, int K) {
+    if (K <= 0) return 0;
+    const int experts = sized.experts_count();
+    const int n = std::min(K, experts);
+    size_t o = 0;
+    std::vector<uint32_t> vals(static_cast<size_t>(experts));
+    for (int p = 0; p < 3; ++p) {
+        for (int e = 0; e < experts; ++e) vals[size_t(e)] = sized.of(e)[size_t(p)];
+        if (n < experts) std::nth_element(vals.begin(), vals.begin() + (experts - n), vals.end());
+        size_t q_bytes = 0;
+        for (int i = experts - n; i < experts; ++i) q_bytes += (size_t(vals[size_t(i)]) + 15) & ~size_t(15);
+        o += align256(q_bytes);
+    }
+    return o + 3 * align256(size_t(K) * sizeof(uint64_t));
+}
+inline size_t PrefillShape::stage_half_bytes(int K) const {
+    const size_t one_size = align256(size_t(K) * expert_block_bytes);
+    if (own_sizes.empty()) return one_size;
+    const auto [it, fresh] = own_need.try_emplace(K, one_size);
+    if (fresh) for (const auto & own : own_sizes) it->second = std::max(it->second, compact_stage_need(*own, K));
+    return it->second;
+}
 // The staged groups a layer's routed experts may run from: the plan entries stage_begin queued for THIS layer (and expert
 // cache), at most issued * K. Groups queued for another layer hold that layer's bytes in its piece layout: a full-bank
 // layer after a staged one (no stage_begin of its own) ran its experts from the previous layer's staging in 2.0.0
@@ -142,7 +173,7 @@ inline PrefillChunkBytes prefill_chunk_bytes(const PrefillShape & s, const Prefi
     if (s.fitq_input_f32) b.activations += n * h * sizeof(float);  // pf_xr_f32
     // pf_eg, pf_eu bf16 [A ff], pf_ax half [A ff] (skipped on DirectOut), pf_ed bf16 [A h]
     b.expert_io = (t.policy.expert_io == PrefillExpertIo::DirectOut ? 0 : 3 * A * ff * 2) + A * h * 2;
-    const size_t raw_staging = 2 * align256(size_t(t.stage) * s.expert_block_bytes);
+    const size_t raw_staging = 2 * s.stage_half_bytes(t.stage);
     b.staging = raw_staging > t.policy.staging_now ? raw_staging - t.policy.staging_now : 0;
     b.residual = n * h * size_t(s.hc) * (s.wide_bf16 ? 6 : 4);  // res_keep: the chunk's wide residual rows (+ their BF16 copy)
     const int arena_toks = t.policy.piece_tokens > 0 ? std::min(t.chunk, std::max(256, t.policy.piece_tokens)) : t.chunk;
@@ -323,6 +354,32 @@ inline void count_short_chunk_scratch(PrefillPlan & p, size_t & arena, const Pre
     arena += extra; p.chunk.arena += extra; p.trunk_peak += extra; p.catchup_peak += extra; p.need += extra;
     p.release = std::max(p.release, p.need > free_bytes ? p.need - free_bytes : 0);
 }
+// The room of a prompt whose plan on the fixed room did not fit (PlanShort: another program took GPU memory since the
+// start). `free_bytes`: what was free with the banks released, the MTP bank (`mtp_bank`) included; of it `mtp` counts for
+// this plan (plan_room). Less the scratch every chunk needs whatever its length (count_short_chunk_scratch adds scratch to
+// a plan already chosen).
+inline PlanRoom room_in_hand(const PrefillShape & s, size_t free_bytes, size_t mtp_bank, size_t mtp = 0) {
+    const size_t apart = mtp_bank + prefill_scratch_bytes(s, 0);
+    PlanRoom r; r.have = r.room = (free_bytes > apart ? free_bytes - apart : 0) + mtp;
+    return r;
+}
+// What the user reads when even that plan does not fit. `start`: the bytes a plan could use when the server started.
+inline std::string plan_short_message(size_t need, size_t free_bytes, size_t start) {
+    const auto mb = [](size_t b) { return std::to_string(b >> 20) + " MB"; };
+    const std::string what = "not enough free GPU memory to read this prompt: " + mb(need) + " needed, " + mb(free_bytes) + " free. ";
+    if (start > free_bytes)
+        return what + "Another program took " + mb(start - free_bytes) + " since the server started: close it, send a shorter prompt, "
+                      "or start the server with a smaller --vram-budget so that both fit";
+    return what + "Send a shorter prompt, or start the server with a larger --vram-budget or a smaller --context";
+}
+// Its choice; where no plan fits that estimate, the smallest one: the ledger decides.
+inline PrefillChoice prefill_choice_in_hand(const PrefillShape & s, const PrefillTuningFn & tune_for, int prompt_tokens, size_t room,
+                                            size_t mtp_bytes, int chunk0, int block0, int min_chunk) {
+    PrefillChoice c = prefill_choice(s, tune_for, prompt_tokens, room, mtp_bytes, 0, chunk0, block0, min_chunk);
+    if (!c.need) { c.chunk = min_chunk; c.block = std::min(block0, 512); }
+    return c;
+}
+
 // the plan's own two numbers, as the shared bank arithmetic names them
 inline int banks_to_borrow(const PrefillPlan & p, const std::vector<size_t> & bank_bytes_lru, BorrowMode mode, int count = 0) {
     return banks_to_borrow(p.release, bank_bytes_lru, mode, count);

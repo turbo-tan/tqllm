@@ -262,6 +262,7 @@ public:
     // a prefill that threw: its buffers go and the banks it borrowed come back (else every later long prompt plans with
     // the banks missing and fails the same way)
     bool abort_prefill(tqllm::TpComm * agreed_split);
+    size_t in_hand_ = 0;    // the prompt is planned again on this much free memory (PlanShort); 0: on the fixed room
     bool refused_ = false;  // spec_begin_impl refused the request at admission: it took nothing, no abort_prefill
     bool spec_advance() override;
     void remember_copy(SlotState & sl);

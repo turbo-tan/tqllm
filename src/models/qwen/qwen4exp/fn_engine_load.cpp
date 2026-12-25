@@ -518,6 +518,15 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     (void) tqllm::device_free_bytes(&device_total);
     f.cache = std::make_unique<MixedExpertCache>(c.layers, c.experts, c.hidden, c.expert_ff, f.slots, bank_budget_bytes(f.slots_auto, f.budget_gb, device_total),
                 [&checkpoint](int layer, int expert) { return checkpoint.expert_payload(layer, expert); }, nullptr);
+    // experts stored at different rates: slots of their own size; the verify blocks of every sequence fit together
+    for (int l = 0; l < c.layers; ++l) {
+        std::array<const tqllm::GgufTensor *, 3> stack{};
+        for (size_t p = 0; p < 3; ++p) {
+            const std::string name = "blk." + std::to_string(l) + "." + std::array<const char *, 3>{"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}[p];
+            stack[p] = &checkpoint.file(name).file().tensors.at(name);
+        }
+        tqllm::size_rate_group_slots(*f.cache, l, stack, c.topk, c.topk * (std::max(0, f.drafts) + 1) * int(slots_.size()));
+    }
     ::apply_layer_slots(*f.cache, f.experts, f.slots, f.layer_slots, slots_.size() > 1 ? int(slots_.size()) * c.topk : 0);
     if (f.tier) {
         f.cache->set_host_tier(f.tier.get());
@@ -952,7 +961,10 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
       }
       if (f.slots_auto) {  // slots=auto: every other buffer is in place; the banks get what the context does not keep
           // --split layer: only this rank's layers hold banks, so a slot costs half as much and each layer gets about twice the slots
-          size_t per = 0; for (int l = 0; l < c.layers; ++l) if (f.cache->has_layout(l) && (!run.split || run.lr.owns(uint32_t(l)))) per += f.cache->bank_layout(l).block;
+          std::vector<tqllm::LayerBankBytes> bank_bytes; size_t per = 0;
+          for (int l = 0; l < c.layers; ++l) if (!run.split || run.lr.owns(uint32_t(l))) {
+              bank_bytes.push_back(f.cache->layer_bank_bytes(l)); per += bank_bytes.back().mean(c.experts);
+          }
           const auto [state_est, reserve] = context_keep();
           // several sequences: each one's own buffers, measured on a short sequence (the probe); a request's K/V is sized by
           // the request and a long prompt borrows banks like a single sequence, so the full-context estimate is not kept per slot
@@ -979,7 +991,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                   for (int l = 0; l < c.layers; ++l) f.cache->release_bank(l);
                   { ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool()); }
                   const size_t fr = tqllm::device_free_bytes();
-                  f.slots = tqllm::auto_expert_slots(fr, keep_need + extra, per, c.experts);
+                  f.slots = tqllm::auto_expert_slots(fr, keep_need + extra, bank_bytes, c.experts);
                   f.cache->set_layer_slots(std::vector<int>(size_t(c.layers), f.slots)); ::apply_layer_slots(*f.cache, f.experts, f.slots, f.layer_slots, slots_.size() > 1 ? int(slots_.size()) * c.topk : 0);
                   { auto again = warm.step(ids); ck(cudaDeviceSynchronize()); }  // the banks again, at the new size
                   const size_t after = tqllm::device_free_bytes();
@@ -991,7 +1003,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                   if (keep_need > after) {
                       const size_t gap = keep_need - after;
                       // If adding `gap` leaves integer floor division at the exact same slot count, step by one full slot.
-                      extra += (per > 0 && tqllm::auto_expert_slots(fr, keep_need + extra + gap, per, c.experts) >= f.slots)
+                      extra += (per > 0 && tqllm::auto_expert_slots(fr, keep_need + extra + gap, bank_bytes, c.experts) >= f.slots)
                                    ? std::max(gap, per)
                                    : gap;
                   }
@@ -1086,7 +1098,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           // state kept free; tier B (the target) is what the smaller keep allows (decode_rules.hpp auto_keep_bytes)
           if (slot_tiers(nseq, false)) {
               const size_t fr = tqllm::device_free_bytes() + f.cache->stats().device_bytes;
-              const int tier_a = std::min(f.slots, tqllm::auto_expert_slots(fr, state + reserve + (size_t(256) << 20) + extra, per, c.experts));
+              const int tier_a = std::min(f.slots, tqllm::auto_expert_slots(fr, state + reserve + (size_t(256) << 20) + extra, bank_bytes, c.experts));
               std::vector<int> floor(size_t(c.layers));
               for (int l = 0; l < c.layers; ++l) floor[size_t(l)] = slot_floor(f.cache->slots(l), 0, f.slots, verify_slot_min(f.drafts, c.topk));  // the F39-safe minimum
               const size_t tier_keep = lent_refill_keep_bytes(run.small_card, slots_.size(), f.slots, c.experts, bool(f.drafter));
@@ -1109,7 +1121,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               std::vector<int> ids(size_t(c.experts)); for (int e = 0; e < c.experts; ++e) ids[size_t(e)] = e;
               const int32_t * row = cnt.data() + size_t(l) * c.experts;
               std::stable_sort(ids.begin(), ids.end(), [&](int x, int y) { return row[x] > row[y]; });
-              ids.resize(size_t(std::min(f.cache->slots(l), c.experts)));
+              ids.resize(size_t(std::min(f.cache->slots(l), c.experts))); ids = f.cache->fit_subset(l, ids);
               (void) f.cache->prepare(l, ids); f.cache->wait_misses(); seeded += int(ids.size());
           }
           ck(cudaDeviceSynchronize());
@@ -1124,6 +1136,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               const int k = startup_preload_count(f.cache->slots(l), c.experts, preload_partial);
               if (k <= 0) continue;
               std::vector<int> ids(static_cast<size_t>(k)); for (int e = 0; e < k; ++e) ids[size_t(e)] = e;
+              ids = f.cache->fit_subset(l, ids);
               const auto before = f.cache->stats().misses;
               (void) f.cache->prepare(l, ids); f.cache->wait_misses();
               loaded += int(f.cache->stats().misses - before); ++layers_filled;

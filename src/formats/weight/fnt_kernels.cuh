@@ -48,9 +48,15 @@ void trellis_run_g640(const TrellisCall &);      // fnt.cu
 void trellis_run_g640_mix(const TrellisCall &);  // fnt_mix.cu
 void trellis_run_g512(const TrellisCall &);      // fnt_g512.cu
 void trellis_run_tqt(const TrellisCall &);       // tqt_experts.cu
+void trellis_run_slots(const TrellisCall &);     // fnt_slots.cu
+void trellis_run_slots_grouped(const TrellisCall &);  // fnt_slots_gemm.cu
 
 namespace fntk {
 using namespace tqllm_dev;
+template <class C> BankOf<C> bank_of(const TrellisCall & k, bool second = false) {
+    if constexpr (C::kAnyRate) return {static_cast<const char *>(second ? k.wb : k.w), k.t.stride, second ? k.t.at_b : k.t.at};
+    else return {static_cast<const uint32_t *>(second ? k.wb : k.w), second ? k.scb : k.sc};
+}
 // ---- tensor-core kernel (all expert paths) ----
 // CTA = 8 warps = RT 16-row tiles x KG k-parts (KG = 4, 2 or 1: the largest that divides the scale groups per row; RT =
 // 8 / KG). Lane (g, t) of a warp decodes rows g and g + 8 of its tile, segment t (pairs 16t .. 16t + 15, weights
@@ -140,6 +146,24 @@ __device__ __forceinline__ void mma_pass(const uint32_t * __restrict__ w, const 
 #pragma unroll
     for (int i = 0; i < 4; ++i) out[i] = c[i];
 }
+// mma_pass on row0 .. of expert e of a bank; a slot without a valid rate gives NaN
+template <class C, bool NC1 = false, bool PRE_ROT = false>
+__device__ __forceinline__ void bank_pass(const BankOf<C> & bank, int e, int rows, int row0, const __half * xs, int rows_left, int cols,
+                                          int nc, float * red, float (&out)[4], bool & valid) {
+    if constexpr (C::kAnyRate) {
+        const tqllm::FntSlot * s = bank.slot(e);
+        if (with_rate(s->k, [&](auto code) {
+                using K = decltype(code);
+                const StackBank b = slot_planes<K>(s, rows, cols);
+                mma_pass<K, NC1, PRE_ROT>(b.w, b.sc, xs, row0, rows_left, cols, nc, red, out, valid);
+            })) return;
+        valid = (threadIdx.x / 32) % kparts_ng(cols / C::G) == 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) out[i] = nanf("");
+    } else {
+        mma_pass<C, NC1, PRE_ROT>(bank.w, bank.sc, xs, int64_t(e) * rows + row0, rows_left, cols, nc, red, out, valid);
+    }
+}
 // shared layout: xs [xcols][cols + kXPad] FP16, then red [8 warps][32][4] F32
 __host__ __device__ constexpr size_t mma_smem(int cols, int xcols = kCols) { return size_t(xcols) * (cols + kXPad) * 2 + 8 * 32 * 4 * 4; }
 // stage nc active columns (input rows in_rows[c]) rotated
@@ -164,7 +188,7 @@ __device__ __forceinline__ void stage_cols(__half * xs, const __half * x, const 
 // work item -> (expert, up to 8 (input row, output row) pairs); MODE 0: assignment a = blockIdx.y (ids, topk; id -1 skipped);
 // 1: dedup map entry; 2: moe_group lists (the expert's tokens 8 at a time)
 template <class C, int MODE, class T, bool MIX, bool PRE_ROT = false>
-__global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma(const uint32_t * __restrict__ w, const __half * __restrict__ sc,
+__global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma(BankOf<C> bank,
                                                 const __half * __restrict__ x, T * __restrict__ y, int rows, int cols,
                                                 int experts, const int * __restrict__ ids, int topk, bool per_expert,
                                                 const int * __restrict__ dmap, int ngroups, const int * __restrict__ counts,
@@ -195,7 +219,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma(const uint32_t *
             const int * e = dmap + int64_t(item) * kDedupStride;
             const int in_row = g < nc ? __ldg(e + 2 + g) : 0;
             float v[4]; bool valid;
-            mma_pass<C, false, true>(w, sc, x + int64_t(in_row) * cols, int64_t(expert) * rows + row0, rows_left, cols, nc, red, v, valid);
+            bank_pass<C, false, true>(bank, expert, rows, row0, x + int64_t(in_row) * cols, rows_left, cols, nc, red, v, valid);
             if (valid) {
                 const int r = rt * 16 + g;
                 const auto put = [&](int col, int rr, float val) {
@@ -225,7 +249,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma(const uint32_t *
                     __syncthreads();
                 }
                 float v[4]; bool valid;
-                mma_pass<C, MODE == 0, PRE_ROT>(w, sc, xp_pass, int64_t(bad ? 0 : expert) * rows + row0, rows_left, cols, nc, red, v, valid);
+                bank_pass<C, MODE == 0, PRE_ROT>(bank, bad ? 0 : expert, rows, row0, xp_pass, rows_left, cols, nc, red, v, valid);
                 if (valid) {
                     const int r = rt * 16 + g;
                     const auto put = [&](int col, int rr, float val) {
@@ -243,8 +267,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma(const uint32_t *
 // Paired gate + up in one launch: stages and Hadamard-rotates xs once per column chunk (or reads pre-rotated xr directly
 // from L1/L2 when PRE_ROT == true, with full 8-column MMA tiles for MODE == 1), then runs mma_pass for a and b.
 template <class C, int MODE, bool MIX, bool PRE_ROT = false>
-__global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma2(const uint32_t * __restrict__ wa, const __half * __restrict__ sca,
-                                                 const uint32_t * __restrict__ wb, const __half * __restrict__ scb,
+__global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma2(BankOf<C> bank_a, BankOf<C> bank_b,
                                                  const __half * __restrict__ x, __nv_bfloat16 * __restrict__ ya, __nv_bfloat16 * __restrict__ yb,
                                                  int rows, int cols, int experts, const int * __restrict__ ids, int topk,
                                                  const int * __restrict__ dmap, int ngroups) {
@@ -268,12 +291,11 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma2(const uint32_t 
         if constexpr (PRE_ROT && MODE == 1) {
             const int nc = total;
             const int * e = dmap + int64_t(item) * kDedupStride;
-            const int64_t erow0 = int64_t(expert) * rows + row0;
             const int r = rt * 16 + g;
             float va[4]; bool valid;
             {
                 const int in_row = g < nc ? __ldg(e + 2 + g) : 0;
-                mma_pass<C, false, true>(wa, sca, x + int64_t(in_row) * cols, erow0, rows_left, cols, nc, red, va, valid);
+                bank_pass<C, false, true>(bank_a, expert, rows, row0, x + int64_t(in_row) * cols, rows_left, cols, nc, red, va, valid);
             }
             if (valid) {
                 const auto put = [&](int col, int rr, float val) {
@@ -285,7 +307,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma2(const uint32_t 
             float vb[4];
             {
                 const int in_row = g < nc ? __ldg(e + 2 + g) : 0;
-                mma_pass<C, false, true>(wb, scb, x + int64_t(in_row) * cols, erow0, rows_left, cols, nc, red, vb, valid);
+                bank_pass<C, false, true>(bank_b, expert, rows, row0, x + int64_t(in_row) * cols, rows_left, cols, nc, red, vb, valid);
             }
             if (valid) {
                 const auto put = [&](int col, int rr, float val) {
@@ -312,10 +334,10 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma2(const uint32_t 
                     stage_cols<C, MIX>(xs, x, in_rows, nc, cols);
                     __syncthreads();
                 }
-                const int64_t erow0 = int64_t(bad ? 0 : expert) * rows + row0;
+                const int e_in = bad ? 0 : expert;
                 const int r = rt * 16 + g;
                 float va[4]; bool valid;
-                mma_pass<C, MODE == 0, PRE_ROT>(wa, sca, xp_pass, erow0, rows_left, cols, nc, red, va, valid);
+                bank_pass<C, MODE == 0, PRE_ROT>(bank_a, e_in, rows, row0, xp_pass, rows_left, cols, nc, red, va, valid);
                 if (valid) {
                     const auto put = [&](int col, int rr, float val) {
                         if (col < nc && rr < rows_left) {
@@ -326,7 +348,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma2(const uint32_t 
                     put(2 * t, r, va[0]); put(2 * t + 1, r, va[1]); put(2 * t, r + 8, va[2]); put(2 * t + 1, r + 8, va[3]);
                 }
                 float vb[4];
-                mma_pass<C, MODE == 0, PRE_ROT>(wb, scb, xp_pass, erow0, rows_left, cols, nc, red, vb, valid);
+                bank_pass<C, MODE == 0, PRE_ROT>(bank_b, e_in, rows, row0, xp_pass, rows_left, cols, nc, red, vb, valid);
                 if (valid) {
                     const auto put = [&](int col, int rr, float val) {
                         if (col < nc && rr < rows_left) {
@@ -346,6 +368,11 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma2(const uint32_t 
 // token the exact bit-for-bit numbers of k_mma: same block MMAs per group, product s * tmp per group, each k-part's
 // groups summed in order, then the parts.
 constexpr int kGemmTok = 32;
+// a slot without a valid rate (or gate and up of different rates): this block's rows of its tokens are NaN
+template <class T> __device__ __forceinline__ void gemm_nan(T * y, int rows, const int * tokens, int n) {
+    for (int i = threadIdx.x; i < 128 * n; i += 256)
+        if (const int r = blockIdx.x * 128 + i % 128; r < rows) y[int64_t(tokens[i / 128]) * rows + r] = T(nanf(""));
+}
 template <class C, bool PRE_ROT = false> __host__ __device__ constexpr int gemm_sb() {
     return (PRE_ROT && C::NB == 1) ? 4 : 1;
 }
@@ -353,18 +380,17 @@ template <class C, bool PRE_ROT = false> __host__ __device__ constexpr size_t ge
     return PRE_ROT ? size_t(gemm_sb<C, true>() * C::NB) * kGemmTok * 128 * 2
                    : size_t(kGemmTok) * (C::G + kXPad) * 2;
 }
-template <class C, bool MIX, bool PRE_ROT = false>
-__global__ void __launch_bounds__(256, 2) k_gemm(const uint32_t * __restrict__ w, const __half * __restrict__ sc,
-                                                 const __half * __restrict__ x, __nv_bfloat16 * __restrict__ y, int rows,
-                                                 int cols, const int * __restrict__ counts, const int * __restrict__ groups,
-                                                 int capacity, int topk, bool per_expert) {
+template <class C, bool MIX, bool PRE_ROT>
+__device__ __forceinline__ void gemm_body(const uint32_t * __restrict__ w, const __half * __restrict__ sc, int64_t erow0,
+                                          const __half * __restrict__ x, __nv_bfloat16 * __restrict__ y, int rows,
+                                          int cols, const int * __restrict__ counts, const int * __restrict__ groups,
+                                          int capacity, int topk, bool per_expert, int * in_rows, int * out_rows) {
     constexpr int NW = 2 * C::KB, NT = kGemmTok / 8, XS = C::G + kXPad;
     constexpr int SB = (PRE_ROT && !MIX) ? gemm_sb<C, true>() : 1;
     constexpr int NB_STAGE = SB * C::NB;
     extern __shared__ __align__(16) unsigned char smem[];
     __half * xs = reinterpret_cast<__half *>(smem);
     uint4 * xs4 = reinterpret_cast<uint4 *>(smem);
-    __shared__ int in_rows[kGemmTok], out_rows[kGemmTok];
     const int expert = blockIdx.z, count = counts[expert];
     const int c0 = blockIdx.y * kGemmTok;
     if (c0 >= count) return;
@@ -377,7 +403,7 @@ __global__ void __launch_bounds__(256, 2) k_gemm(const uint32_t * __restrict__ w
         out_rows[tid] = a; in_rows[tid] = per_expert ? a : a / topk;
     }
     const int ra = min(row0 + g, rows - 1), rb = min(row0 + g + 8, rows - 1);
-    const int64_t sra = int64_t(expert) * rows + ra, srb = int64_t(expert) * rows + rb;
+    const int64_t sra = erow0 + ra, srb = erow0 + rb;
     const uint32_t * wa = w + sra * int64_t(nb) * NW;
     const uint32_t * wb = w + srb * int64_t(nb) * NW;
     const __half * sca = sc + sra * ng;
@@ -571,6 +597,26 @@ __global__ void __launch_bounds__(256, 2) k_gemm(const uint32_t * __restrict__ w
         put(col, row0 + g, tot[nt][0]); put(col + 1, row0 + g, tot[nt][1]); put(col, row0 + g + 8, tot[nt][2]); put(col + 1, row0 + g + 8, tot[nt][3]);
     }
 }
+template <class C, bool MIX, bool PRE_ROT = false>
+__global__ void __launch_bounds__(256, 2) k_gemm(BankOf<C> bank, const __half * __restrict__ x, __nv_bfloat16 * __restrict__ y, int rows,
+                                                 int cols, const int * __restrict__ counts, const int * __restrict__ groups,
+                                                 int capacity, int topk, bool per_expert) {
+    __shared__ int in_rows[kGemmTok], out_rows[kGemmTok];
+    const int e = blockIdx.z;
+    if constexpr (C::kAnyRate) {
+        const int c0 = blockIdx.y * kGemmTok, count = counts[e];
+        if (c0 >= count) return;
+        const tqllm::FntSlot * s = bank.slot(e);
+        if (with_rate(s->k, [&](auto code) {
+                using K = decltype(code);
+                const StackBank b = slot_planes<K>(s, rows, cols);
+                gemm_body<K, MIX, PRE_ROT>(b.w, b.sc, 0, x, y, rows, cols, counts, groups, capacity, topk, per_expert, in_rows, out_rows);
+            })) return;
+        gemm_nan(y, rows, groups + int64_t(e) * capacity + c0, min(kGemmTok, count - c0));
+    } else {
+        gemm_body<C, MIX, PRE_ROT>(bank.w, bank.sc, int64_t(e) * rows, x, y, rows, cols, counts, groups, capacity, topk, per_expert, in_rows, out_rows);
+    }
+}
 // Rotated FP16 weights (without unrot128) for selected expert slots into [k_experts][out_stride_rows][cols].
 template <class C>
 __global__ void k_dequant_rot_slots(const uint32_t * __restrict__ w, const __half * __restrict__ sc,
@@ -601,19 +647,18 @@ __global__ void k_dequant_rot_slots(const uint32_t * __restrict__ w, const __hal
 // reuses one part accumulator between gate and up (or none when NB > 1 since gpp == 1) -> zero spills at 2 CTAs/SM.
 // PART_IN_CHUNK == false (general K such as K = 640 TQT or K = 1536 FNT-512): 16 tokens/CTA -> 32 acc regs, zero spills.
 template <class C, bool PART_IN_CHUNK>
-__global__ void __launch_bounds__(256, 2) k_gemm_gateup(
+__device__ __forceinline__ void gemm_gateup_body(
     const uint32_t * __restrict__ wg, const __half * __restrict__ scg,
-    const uint32_t * __restrict__ wu, const __half * __restrict__ scu,
+    const uint32_t * __restrict__ wu, const __half * __restrict__ scu, int64_t erow0,
     const __half * __restrict__ x, __half * __restrict__ y,
     int rows, int cols, const int * __restrict__ counts, const int * __restrict__ groups,
-    int capacity, int topk) {
+    int capacity, int topk, int * in_rows, int * out_rows) {
     constexpr int TOK = PART_IN_CHUNK ? kGemmTok : 16;
     constexpr int NW = 2 * C::KB, NT = TOK / 8;
     constexpr int SB = gemm_sb<C, true>();
     constexpr int NB_STAGE = SB * C::NB;
     extern __shared__ __align__(16) unsigned char smem[];
     uint4 * xs4 = reinterpret_cast<uint4 *>(smem);
-    __shared__ int in_rows[TOK], out_rows[TOK];
     const int expert = blockIdx.z, count = counts[expert];
     const int c0 = blockIdx.y * TOK;
     if (c0 >= count) return;
@@ -626,7 +671,7 @@ __global__ void __launch_bounds__(256, 2) k_gemm_gateup(
         out_rows[tid] = a; in_rows[tid] = a / topk;
     }
     const int ra = min(row0 + g, rows - 1), rb = min(row0 + g + 8, rows - 1);
-    const int64_t sra = int64_t(expert) * rows + ra, srb = int64_t(expert) * rows + rb;
+    const int64_t sra = erow0 + ra, srb = erow0 + rb;
     const int64_t woff_a = sra * int64_t(nb) * NW, woff_b = srb * int64_t(nb) * NW;
     const int64_t soff_a = sra * ng, soff_b = srb * ng;
     const int gpp = ng / kparts_ng(ng);
@@ -808,6 +853,28 @@ __global__ void __launch_bounds__(256, 2) k_gemm_gateup(
         put(col + 1, row0 + g + 8, tot_g[nt][3], tot_u[nt][3]);
     }
 }
+template <class C, bool PART_IN_CHUNK>
+__global__ void __launch_bounds__(256, 2) k_gemm_gateup(BankOf<C> bank_g, BankOf<C> bank_u, const __half * __restrict__ x, __half * __restrict__ y,
+                                                        int rows, int cols, const int * __restrict__ counts, const int * __restrict__ groups,
+                                                        int capacity, int topk) {
+    constexpr int TOK = PART_IN_CHUNK ? kGemmTok : 16;
+    __shared__ int in_rows[TOK], out_rows[TOK];
+    const int e = blockIdx.z;
+    if constexpr (C::kAnyRate) {
+        const int c0 = blockIdx.y * TOK, count = counts[e];
+        if (c0 >= count) return;
+        const tqllm::FntSlot * g = bank_g.slot(e), * u = bank_u.slot(e);
+        if (g->k == u->k && with_rate(g->k, [&](auto code) {
+                using K = decltype(code);
+                const StackBank bg = slot_planes<K>(g, rows, cols), bu = slot_planes<K>(u, rows, cols);
+                gemm_gateup_body<K, PART_IN_CHUNK>(bg.w, bg.sc, bu.w, bu.sc, 0, x, y, rows, cols, counts, groups, capacity, topk, in_rows, out_rows);
+            })) return;
+        gemm_nan(y, rows, groups + int64_t(e) * capacity + c0, min(TOK, count - c0));
+    } else {
+        gemm_gateup_body<C, PART_IN_CHUNK>(bank_g.w, bank_g.sc, bank_u.w, bank_u.sc, int64_t(e) * rows, x, y, rows, cols, counts, groups,
+                                           capacity, topk, in_rows, out_rows);
+    }
+}
 // FP16 weights in the plain basis: warp per (row, block): decode, scale (FP32 product), unrotate, round
 template <class C>
 __global__ void k_dequant(const uint32_t * __restrict__ w, const __half * __restrict__ sc, __half * __restrict__ out,
@@ -858,7 +925,7 @@ template <class C, int MODE, class T, bool MIX> void launch_mma(const TrellisCal
     if (!tqllm::has_mma_m16n8()) {
         const int n = MODE == 0 ? (k.ids ? int(k.gy) / k.topk : int(k.gy)) : 0;
         volta_trellis::launch_mv<C, MODE, T, MIX>(
-            k.w, k.sc, k.wb, k.scb, k.x, static_cast<T *>(k.y), static_cast<T *>(k.yb),
+            bank_of<C>(k), bank_of<C>(k, true), k.wb != nullptr, k.x, static_cast<T *>(k.y), static_cast<T *>(k.yb),
             k.rows, k.cols, k.experts, k.ids, n, k.topk, k.per_expert, k.dmap, k.ngroups, k.s);
         return;
     }
@@ -868,7 +935,7 @@ template <class C, int MODE, class T, bool MIX> void launch_mma(const TrellisCal
     if constexpr (!MIX && std::is_same_v<T, __nv_bfloat16> && (MODE == 0 || MODE == 1)) {
         if (k.pre_rotated) {
             constexpr size_t smem = 8 * 32 * 4 * 4;
-            k_mma<C, MODE, T, false, true><<<grid, 256, smem, k.s>>>(static_cast<const uint32_t *>(k.w), k.sc, k.x, static_cast<T *>(k.y),
+            k_mma<C, MODE, T, false, true><<<grid, 256, smem, k.s>>>(bank_of<C>(k), k.x, static_cast<T *>(k.y),
                                            k.rows, k.cols, k.experts, k.ids, k.topk, k.per_expert, k.dmap, k.ngroups, k.counts, k.groups, k.capacity);
             return;
         }
@@ -877,7 +944,7 @@ template <class C, int MODE, class T, bool MIX> void launch_mma(const TrellisCal
     auto kern = k_mma<C, MODE, T, MIX, false>;
     static tqllm_dev::PerDevice opt_in;
     if (smem > 48 * 1024) opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core matvec"); });
-    kern<<<grid, 256, smem, k.s>>>(static_cast<const uint32_t *>(k.w), k.sc, k.x, static_cast<T *>(k.y), k.rows, k.cols, k.experts,
+    kern<<<grid, 256, smem, k.s>>>(bank_of<C>(k), k.x, static_cast<T *>(k.y), k.rows, k.cols, k.experts,
                                    k.ids, k.topk, k.per_expert, k.dmap, k.ngroups, k.counts, k.groups, k.capacity);
 }
 template <class C, int MODE, bool MIX> void launch_mma2(const TrellisCall & k) {
@@ -891,7 +958,7 @@ template <class C, int MODE, bool MIX> void launch_mma2(const TrellisCall & k) {
     if constexpr (!MIX && (MODE == 0 || MODE == 1)) {
         if (k.pre_rotated) {
             constexpr size_t smem = 8 * 32 * 4 * 4;
-            k_mma2<C, MODE, false, true><<<grid, 256, smem, k.s>>>(static_cast<const uint32_t *>(k.w), k.sc, static_cast<const uint32_t *>(k.wb), k.scb, k.x,
+            k_mma2<C, MODE, false, true><<<grid, 256, smem, k.s>>>(bank_of<C>(k), bank_of<C>(k, true), k.x,
                                            static_cast<__nv_bfloat16 *>(k.y), static_cast<__nv_bfloat16 *>(k.yb), k.rows, k.cols, k.experts,
                                            k.ids, k.topk, k.dmap, k.ngroups);
             return;
@@ -901,9 +968,70 @@ template <class C, int MODE, bool MIX> void launch_mma2(const TrellisCall & k) {
     auto kern = k_mma2<C, MODE, MIX, false>;
     static tqllm_dev::PerDevice opt_in;
     if (smem > 48 * 1024) opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core matvec"); });
-    kern<<<grid, 256, smem, k.s>>>(static_cast<const uint32_t *>(k.w), k.sc, static_cast<const uint32_t *>(k.wb), k.scb, k.x,
+    kern<<<grid, 256, smem, k.s>>>(bank_of<C>(k), bank_of<C>(k, true), k.x,
                                    static_cast<__nv_bfloat16 *>(k.y), static_cast<__nv_bfloat16 *>(k.yb), k.rows, k.cols, k.experts,
                                    k.ids, k.topk, k.dmap, k.ngroups);
+}
+template <class C, bool MIX> void launch_grouped(const TrellisCall & k) {
+    if (!tqllm::has_mma_m16n8()) {
+        if (k.pre_rotated && !MIX) {
+            volta_trellis::launch_gemm<C, MIX, true>(bank_of<C>(k), k.x, static_cast<__nv_bfloat16 *>(k.y), k.rows, k.cols,
+                                                     k.counts, k.groups, k.capacity, k.experts, k.topk, k.per_expert, k.s);
+        } else {
+            volta_trellis::launch_gemm<C, MIX, false>(bank_of<C>(k), k.x, static_cast<__nv_bfloat16 *>(k.y), k.rows, k.cols,
+                                                      k.counts, k.groups, k.capacity, k.experts, k.topk, k.per_expert, k.s);
+        }
+    } else if constexpr (!MIX) {
+        const dim3 grid(unsigned((k.rows + 127) / 128), k.gy, unsigned(k.experts));
+        if (k.pre_rotated) {
+            constexpr size_t smem = gemm_smem<C, true>();
+            auto kern = k_gemm<C, false, true>;
+            if constexpr (smem > 48 * 1024) {
+                static tqllm_dev::PerDevice opt_in;
+                opt_in.once([&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core GEMM"); });
+            }
+            prefer_l1(reinterpret_cast<const void *>(kern), 256, smem);
+            kern<<<grid, 256, smem, k.s>>>(bank_of<C>(k), k.x,
+                static_cast<__nv_bfloat16 *>(k.y), k.rows, k.cols, k.counts, k.groups, k.capacity, k.topk, k.per_expert);
+        } else {
+            k_gemm<C, false, false><<<grid, 256, gemm_smem<C, false>(), k.s>>>(bank_of<C>(k), k.x,
+                static_cast<__nv_bfloat16 *>(k.y), k.rows, k.cols, k.counts, k.groups, k.capacity, k.topk, k.per_expert);
+        }
+    } else {
+        const dim3 grid(unsigned((k.rows + 127) / 128), k.gy, unsigned(k.experts));
+        k_gemm<C, true, false><<<grid, 256, gemm_smem<C, false>(), k.s>>>(bank_of<C>(k), k.x,
+            static_cast<__nv_bfloat16 *>(k.y), k.rows, k.cols, k.counts, k.groups, k.capacity, k.topk, k.per_expert);
+    }
+}
+template <class C, bool MIX> void launch_grouped_gateup(const TrellisCall & k) {
+    if constexpr (!MIX) {
+        tqllm::require_mma("fnt_expert_grouped_gateup_rot");
+        const int ng = k.cols / C::G, gpp = ng / kparts_ng(ng);
+        constexpr int SB = gemm_sb<C, true>();
+        if (SB % gpp == 0) {
+            const unsigned ty = unsigned((k.capacity + kGemmTok - 1) / kGemmTok);
+            const dim3 grid(unsigned((k.rows + 127) / 128), ty, unsigned(k.experts));
+            constexpr size_t smem = gemm_smem<C, true>();
+            auto kern = k_gemm_gateup<C, true>;
+            if constexpr (smem > 48 * 1024) {
+                static tqllm_dev::PerDevice opt_in;
+                opt_in.once([&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core GEMM"); });
+            }
+            prefer_l1(reinterpret_cast<const void *>(kern), 256, smem);
+            kern<<<grid, 256, smem, k.s>>>(bank_of<C>(k), bank_of<C>(k, true), k.x, static_cast<__half *>(k.y),
+                k.rows, k.cols, k.counts, k.groups, k.capacity, k.topk);
+        } else {
+            const unsigned ty = unsigned((k.capacity + 15) / 16);
+            const dim3 grid(unsigned((k.rows + 127) / 128), ty, unsigned(k.experts));
+            constexpr size_t smem = size_t(SB * C::NB) * 16 * 128 * 2;
+            auto kern = k_gemm_gateup<C, false>;
+            prefer_l1(reinterpret_cast<const void *>(kern), 256, smem);
+            kern<<<grid, 256, smem, k.s>>>(bank_of<C>(k), bank_of<C>(k, true), k.x, static_cast<__half *>(k.y),
+                k.rows, k.cols, k.counts, k.groups, k.capacity, k.topk);
+        }
+    } else {
+        throw std::invalid_argument("trellis: grouped gate+up unsupported for group-mixed FNT");
+    }
 }
 template <class C, bool MIX> void run_code(const TrellisCall & k) {
     switch (k.op) {
@@ -911,78 +1039,15 @@ template <class C, bool MIX> void run_code(const TrellisCall & k) {
         case TrellisOp::MatvecBf16Pair: launch_mma2<C, 0, MIX>(k); break;
         case TrellisOp::MatvecBf16PairSwiglu: {
             if (tqllm::has_mma_m16n8()) throw std::runtime_error("trellis: MatvecBf16PairSwiglu is Volta-only");
-            volta_trellis::launch_mv2_swiglu<C, MIX>(k.w, k.sc, k.wb, k.scb, k.x, static_cast<__half *>(k.y),
+            volta_trellis::launch_mv2_swiglu<C, MIX>(bank_of<C>(k), bank_of<C>(k, true), k.x, static_cast<__half *>(k.y),
                                                      k.rows, k.cols, k.experts, k.ids, int(k.gy) / k.topk, k.topk, k.s);
             break;
         }
         case TrellisOp::MatvecF32: launch_mma<C, 0, float, MIX>(k); break;
         case TrellisOp::Dedup: launch_mma<C, 1, __nv_bfloat16, MIX>(k); break;
         case TrellisOp::DedupPair: launch_mma2<C, 1, MIX>(k); break;
-        case TrellisOp::Grouped: {
-            if (!tqllm::has_mma_m16n8()) {
-                if (k.pre_rotated && !MIX) {
-                    volta_trellis::launch_gemm<C, MIX, true>(k.w, k.sc, k.x, static_cast<__nv_bfloat16 *>(k.y), k.rows, k.cols,
-                                                             k.counts, k.groups, k.capacity, k.experts, k.topk, k.per_expert, k.s);
-                } else {
-                    volta_trellis::launch_gemm<C, MIX, false>(k.w, k.sc, k.x, static_cast<__nv_bfloat16 *>(k.y), k.rows, k.cols,
-                                                              k.counts, k.groups, k.capacity, k.experts, k.topk, k.per_expert, k.s);
-                }
-            } else if constexpr (!MIX) {
-                const dim3 grid(unsigned((k.rows + 127) / 128), k.gy, unsigned(k.experts));
-                if (k.pre_rotated) {
-                    constexpr size_t smem = gemm_smem<C, true>();
-                    auto kern = k_gemm<C, false, true>;
-                    if constexpr (smem > 48 * 1024) {
-                        static tqllm_dev::PerDevice opt_in;
-                        opt_in.once([&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core GEMM"); });
-                    }
-                    prefer_l1(reinterpret_cast<const void *>(kern), 256, smem);
-                    kern<<<grid, 256, smem, k.s>>>(static_cast<const uint32_t *>(k.w), k.sc, k.x,
-                        static_cast<__nv_bfloat16 *>(k.y), k.rows, k.cols, k.counts, k.groups, k.capacity, k.topk, k.per_expert);
-                } else {
-                    k_gemm<C, false, false><<<grid, 256, gemm_smem<C, false>(), k.s>>>(static_cast<const uint32_t *>(k.w), k.sc, k.x,
-                        static_cast<__nv_bfloat16 *>(k.y), k.rows, k.cols, k.counts, k.groups, k.capacity, k.topk, k.per_expert);
-                }
-            } else {
-                const dim3 grid(unsigned((k.rows + 127) / 128), k.gy, unsigned(k.experts));
-                k_gemm<C, true, false><<<grid, 256, gemm_smem<C, false>(), k.s>>>(static_cast<const uint32_t *>(k.w), k.sc, k.x,
-                    static_cast<__nv_bfloat16 *>(k.y), k.rows, k.cols, k.counts, k.groups, k.capacity, k.topk, k.per_expert);
-            }
-            break;
-        }
-        case TrellisOp::GroupedGateUp: {
-            if constexpr (!MIX) {
-                tqllm::require_mma("fnt_expert_grouped_gateup_rot");
-                const int ng = k.cols / C::G, gpp = ng / kparts_ng(ng);
-                constexpr int SB = gemm_sb<C, true>();
-                if (SB % gpp == 0) {
-                    const unsigned ty = unsigned((k.capacity + kGemmTok - 1) / kGemmTok);
-                    const dim3 grid(unsigned((k.rows + 127) / 128), ty, unsigned(k.experts));
-                    constexpr size_t smem = gemm_smem<C, true>();
-                    auto kern = k_gemm_gateup<C, true>;
-                    if constexpr (smem > 48 * 1024) {
-                        static tqllm_dev::PerDevice opt_in;
-                        opt_in.once([&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core GEMM"); });
-                    }
-                    prefer_l1(reinterpret_cast<const void *>(kern), 256, smem);
-                    kern<<<grid, 256, smem, k.s>>>(static_cast<const uint32_t *>(k.w), k.sc,
-                        static_cast<const uint32_t *>(k.wb), k.scb, k.x, static_cast<__half *>(k.y),
-                        k.rows, k.cols, k.counts, k.groups, k.capacity, k.topk);
-                } else {
-                    const unsigned ty = unsigned((k.capacity + 15) / 16);
-                    const dim3 grid(unsigned((k.rows + 127) / 128), ty, unsigned(k.experts));
-                    constexpr size_t smem = size_t(SB * C::NB) * 16 * 128 * 2;
-                    auto kern = k_gemm_gateup<C, false>;
-                    prefer_l1(reinterpret_cast<const void *>(kern), 256, smem);
-                    kern<<<grid, 256, smem, k.s>>>(static_cast<const uint32_t *>(k.w), k.sc,
-                        static_cast<const uint32_t *>(k.wb), k.scb, k.x, static_cast<__half *>(k.y),
-                        k.rows, k.cols, k.counts, k.groups, k.capacity, k.topk);
-                }
-            } else {
-                throw std::invalid_argument("trellis: grouped gate+up unsupported for group-mixed FNT");
-            }
-            break;
-        }
+        case TrellisOp::Grouped: launch_grouped<C, MIX>(k); break;
+        case TrellisOp::GroupedGateUp: launch_grouped_gateup<C, MIX>(k); break;
         case TrellisOp::Dequant: {
             const int64_t warps = int64_t(k.rows) * (k.cols / (MIX ? C::G : 128));
             if ((warps + 7) / 8 > INT_MAX) throw std::invalid_argument("trellis: dequant grid overflow");

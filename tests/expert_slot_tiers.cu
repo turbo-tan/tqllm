@@ -3,6 +3,7 @@
 // other layers' banks, and leaves the 256 MB the decode's lazy state needs; regrow() brings it back to the target. Without
 // tiers the same refill takes that room (3090 after a 30K prompt: 75 MB free, out of memory in decode), and where even
 // that is short it evicts other layers' banks (each step one bank evicted the next: 67 -> 4.9 tok/s).
+#include "decode_rules.hpp"
 #include "expert_bank_plan.hpp"
 #include "tq3_expert_cache.hpp"
 #include "device_cap.h"
@@ -11,6 +12,7 @@
 #include <random>
 #include <stdexcept>
 #include <vector>
+#include <algorithm>
 
 using namespace tqllm;
 static void check(cudaError_t rc) { if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc)); }
@@ -162,6 +164,34 @@ int main() {
         cache.rollback_refill(1);
         expect(partial_cap < target && !cache.bank_ready(1) && cache.slots(1) == target,
                "#295: rollback_refill releases partial cramped bank before unplan_slots and restores target cap");
+    }
+    {   // a decode block on a layer without a bank (lent to a prompt, not refilled for lack of memory): the bank it gets is
+        // smaller than the target, so the decoder's choice between one prepare and waves goes by the slots of that bank.
+        // By the target it skipped the routes and prepare refused the 16-row copy block ("active set exceeds slots").
+        MixedExpertCache cache(layers, experts, hidden, ff, target, size_t(4) << 30, source, nullptr);
+        cache.set_layer_slots(std::vector<int>(layers, target)); cache.set_layer_tiers(std::vector<int>(layers, floor));
+        for (int l = 0; l < layers; ++l) { cache.prepare(l, all); cache.wait_misses(); }
+        cache.release_bank(1);
+        size_t fr = 0, tot = 0; check(cudaMemGetInfo(&fr, &tot));
+        void * hog = nullptr; check(cudaMalloc(&hog, fr - (size_t(128) << 20)));
+        const int rows = 16, topk = 2;  // 32 distinct experts: within the target of 40, over the floor of 8
+        const std::vector<int> ids(all.begin(), all.begin() + rows * topk);
+        const auto runs = [&](int l) {  // as DecodeModel::layer_forward_step; the prepares it took, 0: refused
+            const bool waves = flashnext::reads_routes_for_waves(false, false, rows, topk, cache.sure_slots(l), true) &&
+                (flashnext::layer_takes_waves(ids, rows, topk, cache.slots(l), true) || !cache.fits_together(l, ids));
+            int n = 0;
+            try {
+                if (!waves) { cache.prepare(l, ids); cache.wait_misses(); return 1; }
+                const size_t W = size_t(cache.plan_slots(l));
+                for (size_t i = 0; i < ids.size(); i += W, ++n) {
+                    cache.prepare(l, std::vector<int>(ids.begin() + long(i), ids.begin() + long(std::min(ids.size(), i + W)))); cache.wait_misses(); }
+            } catch (const std::invalid_argument & e) { std::printf("layer %d: %s\n", l, e.what()); return 0; }
+            return n;
+        };
+        expect(runs(0) == 1, "a wide block on a built bank that holds it is one prepare");
+        expect(!cache.bank_ready(1) && runs(1) == rows * topk / floor && cache.slots(1) == floor,
+               "a wide block on a layer without a bank runs in waves of the bank it gets");
+        check(cudaFree(hog));
     }
     std::printf("expert slot tiers: %s (tiers %d slots %zu MB free; control kept=%d %zu MB free)\n", failures ? "FAIL" : "PASS", s1, free1 >> 20, int(kept0), free0 >> 20);
     return failures ? 1 : 0;

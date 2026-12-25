@@ -38,6 +38,7 @@ enum GgmlType : uint32_t {
     GGML_TQMLX_TILED3 = 310, GGML_TQMLX_TILED4 = 311, GGML_TQMLX_MMA8_3 = 312, GGML_TQMLX_MMA8_4 = 313,  // tq_mlx kernel-ready layouts
     GGML_NAX_A4_G128 = 314, GGML_NAX_A6_G64 = 315, GGML_AFF8_G64 = 316, GGML_NAX_A4_G64 = 317,  // affine, M5 matrix-unit lane order (8-bit: row-major)
     GGML_GSQ_Q2_0 = 302,  // explicit GSQ-RCO dialect: external id42, not fork Q1_0
+    GGML_I8 = 24,         // the group of each expert (GgufRateGroups), 1 elem / 1 B
     GGML_I16 = 25,        // EXL3 trellis words, 1 elem / 2 B
     GGML_NVFP4G = 323,    // NVFP4 (modelopt) per 128 weights: F32 global (weight_scale_2), 8 E4M3 group scales, 64 B E2M1 (low = even)
     GGML_FP8T = 324,      // FP8 E4M3 per 128 weights: the matrix's F32 scale (modelopt weight_scale), then 128 E4M3 bytes
@@ -66,6 +67,9 @@ enum GgmlType : uint32_t {
     // the same code, basis and tag; no group-mixed variant. k = 8 (4 bits per weight, 64-byte streams) exists only with
     // 512-weight groups: type 342 (334-337 were taken by k = 4..7 in 2.0.0, 338-341 by FNT-kX)
     GGML_FNT4G512 = 334, GGML_FNT5G512 = 335, GGML_FNT6G512 = 336, GGML_FNT7G512 = 337, GGML_FNT8G512 = 342,
+    // k = 2 and 3 (1.0 and 1.5 bits per weight): the same code, window, basis and tag, 512- and 640-weight groups
+    GGML_FNT2G512 = 343, GGML_FNT3G512 = 344, GGML_FNT2 = 345, GGML_FNT3 = 346,
+    GGML_FNT_SLOTS = 1023,  // engine-internal, never in a file: expert slots that carry their own rate (fnt_slots.hpp)
     // FITQ 1.0 weight formats (350 for expert banks, 351-358 for dense matrices, 359-360 for row tables).
     GGML_FITQ_EXPS = 350,
     GGML_FITQ_T2 = 351, GGML_FITQ_T2P5 = 352, GGML_FITQ_T3 = 353, GGML_FITQ_T3P5 = 354,
@@ -77,14 +81,19 @@ enum GgmlType : uint32_t {
 };
 inline bool gguf_is_fitq2(uint32_t t) { return t >= GGML_FITQ2_EXPS && t <= GGML_FITQ2_FQ6; }
 inline bool gguf_fnt_mix(uint32_t t) { return t >= GGML_FNT4X && t <= GGML_FNT7X; }
-inline bool gguf_fnt_g512(uint32_t t) { return (t >= GGML_FNT4G512 && t <= GGML_FNT7G512) || t == GGML_FNT8G512; }
-inline bool gguf_is_fnt(uint32_t t) { return (t >= GGML_FNT4 && t <= GGML_FNT7) || gguf_fnt_mix(t) || gguf_fnt_g512(t); }
-inline int gguf_fnt_kb(uint32_t t) { return t == GGML_FNT8G512 ? 8 : int(t - (gguf_fnt_mix(t) ? GGML_FNT4X : gguf_fnt_g512(t) ? GGML_FNT4G512 : GGML_FNT4)) + 4; }
+inline bool gguf_fnt_g512(uint32_t t) { return (t >= GGML_FNT4G512 && t <= GGML_FNT7G512) || (t >= GGML_FNT8G512 && t <= GGML_FNT3G512); }
+inline bool gguf_is_fnt(uint32_t t) { return t >= GGML_FNT4 && t <= GGML_FNT3; }  // 330 .. 346, no gaps
+inline int gguf_fnt_kb(uint32_t t) {  // stream bits per weight pair
+    if (t == GGML_FNT8G512) return 8;
+    if (t >= GGML_FNT2G512) return 2 + int(t - GGML_FNT2G512) % 2;
+    return 4 + int(t - GGML_FNT4) % 4;  // 330-333, 334-337, 338-341
+}
 inline int gguf_fnt_group(uint32_t t) { return gguf_fnt_g512(t) ? 512 : 640; }  // weights per FP16 scale
 // trellis-coded types (FNT, TQT, TQT2, TQT3): no fast CPU decoder (the CPU expert pool leaves them on the GPU)
 inline bool gguf_is_trellis(uint32_t t) { return gguf_is_fnt(t) || t == GGML_TQT || t == GGML_TQT2 || t == GGML_TQT3; }
 
 
+struct GgufRateGroups;
 struct GgufTensor {
     uint32_t type = 0;
     std::vector<uint64_t> ne;  // ne[0] is the contiguous (column) dimension
@@ -119,7 +128,19 @@ struct GgufTensor {
     std::function<void(const std::vector<uint64_t> &, float *)> gather;
     std::function<size_t(int)> warm;
     std::function<void()> release;  // drop the stored ranges behind a built tensor
+    // An expert stack whose experts are stored at different rates: null for every other tensor. ne[2] then counts all
+    // experts, while type / offset / bytes describe group 0 only: address experts with gguf_expert_slice.
+    std::shared_ptr<const GgufRateGroups> rate_groups;
     bool built() const { return make || make_slice || gather || !parts.empty() || !header.empty(); }
+};
+// Rate groups of an expert stack `<name>` (docs/reference/formats.md "Rate groups"): group 0 is the tensor `<name>`,
+// group g > 0 the tensor `<name>.g`, each an ordinary stack [cols, rows, experts of the group] of one type, widest first.
+// The I8 tensor `<name>.group` names the group of every expert; experts of one group are stored in ascending id order.
+struct GgufRateGroups {
+    static constexpr size_t kMax = 3;
+    std::vector<GgufTensor> parts;
+    std::vector<uint8_t> group;    // by expert id
+    std::vector<uint32_t> index;   // by expert id: its place in parts[group]
 };
 // A 2-D matrix: rank 2, or a higher rank whose extra dims are all 1 (some writers pad every tensor to 4 dims, e.g. the
 // ISTA-DASLab GSQ-RCO DFlash-2 drafters: fc.weight (33280, 6656, 1, 1)).
@@ -149,6 +170,9 @@ void register_tensor_type(uint32_t type, uint64_t elems, uint64_t bytes);
 // than returning something plausible: a wrong slice silently reads a neighbouring expert's
 // weights and still produces fluent text.
 GgufTensor gguf_expert_slice(const GgufTensor & t, uint64_t idx, const std::string & name);
+
+// The stored type of expert `idx`: its group's type for a stack with rate groups, else t.type.
+uint32_t gguf_expert_type(const GgufTensor & t, uint64_t idx);
 
 // Number of experts in a tensor, or 0 if it is not a 3-D expert tensor.
 uint64_t gguf_expert_count(const GgufTensor & t);

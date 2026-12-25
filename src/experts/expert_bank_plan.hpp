@@ -102,6 +102,19 @@ inline int auto_expert_slots(size_t free_bytes, size_t keep_bytes, size_t slot_b
     return int(std::clamp<size_t>((free_bytes - keep_bytes) / slot_bytes_all_layers, 1, size_t(experts)));
 }
 
+// The same over what each layer's bank costs at every slot count (slots of their own size included). From every expert down:
+// just below that a sized bank can cost more than the full one (LayerBankBytes::next).
+inline int auto_expert_slots(size_t free_bytes, size_t keep_bytes, const std::vector<LayerBankBytes> & banks, int experts) {
+    if (std::none_of(banks.begin(), banks.end(), [](const LayerBankBytes & b) { return b.banked(); })) return experts;
+    if (free_bytes <= keep_bytes) return 1;
+    for (int n = experts; n > 1; --n) {
+        size_t sum = 0;
+        for (const auto & b : banks) sum += b.at(n);
+        if (sum <= free_bytes - keep_bytes) return n;
+    }
+    return 1;
+}
+
 // Slots to give back so `need` bytes become free: one slot at a time from the layer with the most slots above its floor
 // (ties: the lowest layer), until enough is freed or every layer sits at its floor. Several sequences: a request starting
 // with less free memory than its K/V needs shrinks the banks first instead of failing (3090 np 12 x 8K ran out of memory
@@ -248,6 +261,13 @@ inline int banks_to_borrow(size_t release_bytes, const std::vector<size_t> & ban
     return k;
 }
 
+// A plan that does not fit with every bank the mode allows released. `free_bytes`: what was free then, so the caller can
+// plan the prompt again for the memory that is there.
+struct PlanShort : std::runtime_error {
+    PlanShort(const std::string & what, size_t need, size_t free) : std::runtime_error(what), need_bytes(need), free_bytes(free) {}
+    size_t need_bytes, free_bytes;
+};
+
 // The borrow of one request. The ledger does not touch CUDA: the engine supplies release / refill / free callbacks
 // (tests supply a mock). Order enforced: borrow -> trunk -> buffers released -> catch-up -> refill. A refill before
 // the buffers are released is the bug of 2026-10-16 (OOM half way through the refill) and throws here.
@@ -293,9 +313,9 @@ public:
         // engine free what it holds outside the banks. A small card with --prompt-cache on and a finished 66K conversation
         // kept in the other slot refused a 117K prompt 70 MB short ("3918 MB needed, 3848 MB free after releasing 0 banks")
         if (const size_t fr = ops_.free_bytes(); fr < need_bytes && ops_.make_room) ops_.make_room(need_bytes - fr);
-        if (ops_.free_bytes() < need_bytes)
-            throw std::runtime_error("prefill plan: " + std::to_string(need_bytes >> 20) + " MB needed, " +
-                                     std::to_string(ops_.free_bytes() >> 20) + " MB free after releasing " + std::to_string(next) + " banks");
+        if (const size_t fr = ops_.free_bytes(); fr < need_bytes)
+            throw PlanShort("prefill plan: " + std::to_string(need_bytes >> 20) + " MB needed, " + std::to_string(fr >> 20) +
+                            " MB free after releasing " + std::to_string(next) + " banks", need_bytes, fr);
         state_ = State::Borrowed;
         return borrowed_;
     }
