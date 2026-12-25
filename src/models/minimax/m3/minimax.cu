@@ -532,10 +532,6 @@ __global__ void gather_row_k(const float * table, const int * id, float * out, i
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j < width) out[j] = table[size_t(*id) * width + j];
 }
-__global__ void add_k(float * a, const float * b, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) a[i] += b[i];
-}
 __device__ __forceinline__ float mm_warp_sum(float v) {
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
@@ -598,7 +594,7 @@ void mm_attn_draft(const float * q, const void * kc, const void * vc, const floa
 void mm_gather_row(const float * table, const int * id, float * out, int width, cudaStream_t s) {
     gather_row_k<<<blocks(width, 256), 256, 0, s>>>(table, id, out, width);
 }
-void mm_add(float * a, const float * b, int n, cudaStream_t s) { add_k<<<blocks(n, 256), 256, 0, s>>>(a, b, n); }
+void mm_add(float * a, const float * b, int n, cudaStream_t s) { tqllm_cuda::common::add(a, b, int64_t(n), s); }
 namespace {
 __global__ void map_id_k(const int * table, const int * idx, int * out) { *out = table[*idx]; }
 }  // namespace

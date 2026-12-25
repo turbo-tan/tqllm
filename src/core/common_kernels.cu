@@ -1,5 +1,6 @@
-// Shared FP32 kernels (common_kernels.cuh): the GLM-5.3 engine's originals, unchanged.
+// Shared kernels (common_kernels.cuh): elementwise conversions/adds, gather, RMSNorm, FP32 GEMV, argmax.
 #include "common_kernels.cuh"
+#include <algorithm>
 #include <cfloat>
 #include <cstdint>
 #include <stdexcept>
@@ -12,6 +13,8 @@ void check_launch(const char * what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + cudaGetErrorString(e));
 }
 int blocks(int n, int t) { return (n + t - 1) / t; }
+unsigned grid_capped(int64_t n, int t = 256) { return unsigned(std::min<int64_t>((n + t - 1) / t, 65535)); }
+bool aligned_ptr(const void * p, uintptr_t mask) { return (reinterpret_cast<uintptr_t>(p) & mask) == 0; }
 
 // one warp per row
 __global__ void mv_f32_k(const float * w, const float * x, float * y, int rows, int cols) {
@@ -76,19 +79,156 @@ __global__ void gather_cols_k(const float * in, int stride, int off, int width, 
     if (i < count) out[i] = in[size_t(i / width) * stride + off + i % width];
 }
 
-__global__ void bf16_to_f32_k(const __nv_bfloat16 * x, float * y, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __bfloat162float(x[i]);
+__global__ void bf16_to_f16_vec8_k(const uint4 * __restrict__ x, uint4 * __restrict__ y, int64_t nvec) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < nvec; i += stride) {
+        const uint4 xv = x[i];
+        const __nv_bfloat162 * x2 = reinterpret_cast<const __nv_bfloat162 *>(&xv);
+        uint4 yv{};
+        __half2 * y2 = reinterpret_cast<__half2 *>(&yv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __bfloat1622float2(x2[j]);
+            y2[j] = __floats2half2_rn(f.x, f.y);
+        }
+        y[i] = yv;
+    }
 }
 
-__global__ void f32_to_half_k(const float * x, __half * y, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __float2half(x[i]);
+__device__ __forceinline__ __nv_bfloat16 f32_to_bf16_rn_dev(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __float2bfloat16_rn(x);
+#else
+    uint32_t u = __float_as_uint(x);
+    uint16_t bits;
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        bits = uint16_t((u >> 16) | ((u & 0xFFFFu) ? 0x40u : 0u));
+    } else {
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        bits = uint16_t(u >> 16);
+    }
+    __nv_bfloat16_raw r{bits};
+    return __nv_bfloat16(r);
+#endif
 }
 
-__global__ void half_to_f32_k(const __half * x, float * y, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __half2float(x[i]);
+__device__ __forceinline__ __nv_bfloat162 f32x2_to_bf162_rn_dev(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __floats2bfloat162_rn(a, b);
+#else
+    return __nv_bfloat162(f32_to_bf16_rn_dev(a), f32_to_bf16_rn_dev(b));
+#endif
+}
+
+__global__ void f16_to_bf16_vec8_k(const uint4 * __restrict__ x, uint4 * __restrict__ y, int64_t nvec) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < nvec; i += stride) {
+        const uint4 xv = x[i];
+        const __half2 * x2 = reinterpret_cast<const __half2 *>(&xv);
+        uint4 yv{};
+        __nv_bfloat162 * y2 = reinterpret_cast<__nv_bfloat162 *>(&yv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(x2[j]);
+            y2[j] = f32x2_to_bf162_rn_dev(f.x, f.y);
+        }
+        y[i] = yv;
+    }
+}
+
+__global__ void bf16_to_f16_k(const __nv_bfloat16 * __restrict__ x, __half * __restrict__ y, int64_t n) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+        y[i] = __float2half_rn(__bfloat162float(x[i]));
+}
+
+__global__ void f16_to_bf16_k(const __half * __restrict__ x, __nv_bfloat16 * __restrict__ y, int64_t n) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+        y[i] = f32_to_bf16_rn_dev(__half2float(x[i]));
+}
+
+__global__ void bf16_to_f32_vec4_k(const uint2 * __restrict__ x, float4 * __restrict__ y, int64_t n4) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += stride) {
+        const uint2 in = x[i];
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&in.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&in.y));
+        y[i] = make_float4(f0.x, f0.y, f1.x, f1.y);
+    }
+}
+
+__global__ void bf16_to_f32_k(const __nv_bfloat16 * __restrict__ x, float * __restrict__ y, int64_t n) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) y[i] = __bfloat162float(x[i]);
+}
+
+__global__ void f32_to_bf16_vec4_k(const float4 * __restrict__ x, uint2 * __restrict__ y, int64_t n4) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += stride) {
+        const float4 v = x[i];
+        const __nv_bfloat162 lo = f32x2_to_bf162_rn_dev(v.x, v.y);
+        const __nv_bfloat162 hi = f32x2_to_bf162_rn_dev(v.z, v.w);
+        uint2 out;
+        out.x = *reinterpret_cast<const unsigned int *>(&lo);
+        out.y = *reinterpret_cast<const unsigned int *>(&hi);
+        y[i] = out;
+    }
+}
+
+__global__ void f32_to_bf16_k(const float * __restrict__ x, __nv_bfloat16 * __restrict__ y, int64_t n) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) y[i] = f32_to_bf16_rn_dev(x[i]);
+}
+
+__global__ void f32_to_half_k(const float * __restrict__ x, __half * __restrict__ y, int64_t n) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) y[i] = __float2half_rn(x[i]);
+}
+
+__global__ void half_to_f32_k(const __half * __restrict__ x, float * __restrict__ y, int64_t n) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) y[i] = __half2float(x[i]);
+}
+
+__global__ void residual_add_bf16_vec8_k(uint4 * __restrict__ x, const uint4 * __restrict__ y, int64_t nvec) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < nvec; i += stride) {
+        const uint4 ux = x[i], uy = y[i];
+        const __nv_bfloat162 * bx2 = reinterpret_cast<const __nv_bfloat162 *>(&ux);
+        const __nv_bfloat162 * by2 = reinterpret_cast<const __nv_bfloat162 *>(&uy);
+        uint4 uo{};
+        __nv_bfloat162 * bo2 = reinterpret_cast<__nv_bfloat162 *>(&uo);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 fx = __bfloat1622float2(bx2[j]), fy = __bfloat1622float2(by2[j]);
+            bo2[j] = f32x2_to_bf162_rn_dev(fx.x + fy.x, fx.y + fy.y);
+        }
+        x[i] = uo;
+    }
+}
+
+__global__ void residual_add_bf16_k(__nv_bfloat16 * __restrict__ x, const __nv_bfloat16 * __restrict__ y, int64_t n) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+        x[i] = f32_to_bf16_rn_dev(__bfloat162float(x[i]) + __bfloat162float(y[i]));
+}
+
+__global__ void gather_bf16_k(const __nv_bfloat16 * __restrict__ table, const uint32_t * __restrict__ ids,
+                              __nv_bfloat16 * __restrict__ out, int rows, int hidden) {
+    for (int r = blockIdx.y; r < rows; r += gridDim.y) {
+        const size_t src = size_t(ids[r]) * hidden;
+        const size_t dst = size_t(r) * hidden;
+        for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < hidden; c += gridDim.x * blockDim.x)
+            out[dst + c] = table[src + c];
+    }
+}
+
+__global__ void gather_bf16_row_k(const __nv_bfloat16 * __restrict__ table, int token,
+                                  __nv_bfloat16 * __restrict__ out, int hidden) {
+    const size_t src = size_t(token) * hidden;
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < hidden; c += gridDim.x * blockDim.x)
+        out[c] = table[src + c];
 }
 
 // one block per row
@@ -122,24 +262,27 @@ __global__ void rmsnorm_warp_k(const float * x, const float * w, float * y, __ha
     }
 }
 
-__global__ void add_k(float * a, const float * b, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) a[i] += b[i];
+__global__ void add_k(float * __restrict__ a, const float * __restrict__ b, int64_t n) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) a[i] += b[i];
 }
 
-template <bool FiniteOnly>
-__global__ void argmax_k(const float * x, int n, int * out) {
+template <typename IdxT, bool FiniteOnly, bool NegInfInit>
+__global__ void argmax_k(const float * x, int n, IdxT * out, IdxT empty_marker) {
     __shared__ float bv[1024];
-    __shared__ int bi[1024];
+    __shared__ IdxT bi[1024];
     x += size_t(blockIdx.x) * n; out += blockIdx.x;
-    float v = FiniteOnly ? -INFINITY : -FLT_MAX;
-    int idx = FiniteOnly ? -1 : 0;
+    float v = (FiniteOnly || NegInfInit) ? -INFINITY : -FLT_MAX;
+    IdxT idx = (FiniteOnly || NegInfInit) ? empty_marker : IdxT(0);
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float xi = x[i];
+        const IdxT ui = IdxT(i);
         if constexpr (FiniteOnly) {
-            if (isfinite(xi) && (idx < 0 || xi > v)) { v = xi; idx = i; }
+            if (isfinite(xi) && (idx == empty_marker || xi > v)) { v = xi; idx = ui; }
+        } else if constexpr (NegInfInit) {
+            if (xi > -INFINITY && (idx == empty_marker || xi > v || (xi == v && ui < idx))) { v = xi; idx = ui; }
         } else {
-            if (xi > v) { v = xi; idx = i; }
+            if (xi > v) { v = xi; idx = ui; }
         }
     }
     bv[threadIdx.x] = v; bi[threadIdx.x] = idx;
@@ -147,9 +290,9 @@ __global__ void argmax_k(const float * x, int n, int * out) {
     for (int s = blockDim.x / 2; s; s >>= 1) {
         if (threadIdx.x < s) {
             const float o = bv[threadIdx.x + s];
-            const int oi = bi[threadIdx.x + s];
-            const bool better = FiniteOnly
-                ? (oi >= 0 && (bi[threadIdx.x] < 0 || o > bv[threadIdx.x] || (o == bv[threadIdx.x] && oi < bi[threadIdx.x])))
+            const IdxT oi = bi[threadIdx.x + s];
+            const bool better = (FiniteOnly || NegInfInit)
+                ? (oi != empty_marker && (bi[threadIdx.x] == empty_marker || o > bv[threadIdx.x] || (o == bv[threadIdx.x] && oi < bi[threadIdx.x])))
                 : (o > bv[threadIdx.x] || (o == bv[threadIdx.x] && oi < bi[threadIdx.x]));
             if (better) { bv[threadIdx.x] = o; bi[threadIdx.x] = oi; }
         }
@@ -160,11 +303,13 @@ __global__ void argmax_k(const float * x, int n, int * out) {
 }  // namespace
 
 void mv_f32(const float * w, const float * x, float * y, int rows, int cols, int n, cudaStream_t s) {
+    if (rows <= 0 || cols <= 0 || n <= 0) return;
     mv_f32_k<<<dim3(blocks(rows, 8), n), 256, 0, s>>>(w, x, y, rows, cols);
     check_launch("common kernel: ");
 }
 void mv_f32_splitk(const float * w, const float * x, float * y, float * partial, int rows, int cols, int n, int splits,
                        cudaStream_t s) {
+    if (rows <= 0 || cols <= 0 || n <= 0 || splits <= 0) return;
     // groups of 8 inputs (16 / 32 spill: GB10 2,800 x 288 x 4096 takes 16 / 22 / 41 ms at 8 / 16 / 32)
     if (n > 1) mv_splitk_n_k<8><<<dim3(rows, splits, (n + 7) / 8), 256, 0, s>>>(w, x, partial, rows, cols, splits, n);
     else mv_splitk_k<<<dim3(rows, splits, n), 256, 0, s>>>(w, x, partial, rows, cols, splits);
@@ -173,45 +318,119 @@ void mv_f32_splitk(const float * w, const float * x, float * y, float * partial,
     check_launch("common kernel: ");
 }
 void gather_cols(const float * in, int stride, int off, int width, int n, float * out, cudaStream_t s) {
+    if (width <= 0 || n <= 0) return;
     gather_cols_k<<<blocks(width * n, 256), 256, 0, s>>>(in, stride, off, width, width * n, out);
     check_launch("common kernel: ");
 }
-void bf16_to_f32(const __nv_bfloat16 * x, float * y, int n, cudaStream_t s) {
-    bf16_to_f32_k<<<blocks(n, 256), 256, 0, s>>>(x, y, n);
-    check_launch("common kernel: ");
+void bf16_to_f16(const __nv_bfloat16 * x, __half * y, int64_t n, cudaStream_t s) {
+    if (n <= 0) return;
+    if ((n & 7) == 0 && aligned_ptr(x, 15) && aligned_ptr(y, 15)) {
+        const int64_t nv = n >> 3;
+        bf16_to_f16_vec8_k<<<grid_capped(nv), 256, 0, s>>>(reinterpret_cast<const uint4 *>(x), reinterpret_cast<uint4 *>(y), nv);
+    } else {
+        bf16_to_f16_k<<<grid_capped(n), 256, 0, s>>>(x, y, n);
+    }
+    check_launch("common bf16_to_f16: ");
 }
-void f32_to_half(const float * x, __half * y, int n, cudaStream_t s) {
-    f32_to_half_k<<<blocks(n, 256), 256, 0, s>>>(x, y, n);
-    check_launch("common kernel: ");
+void f16_to_bf16(const __half * x, __nv_bfloat16 * y, int64_t n, cudaStream_t s) {
+    if (n <= 0) return;
+    if ((n & 7) == 0 && aligned_ptr(x, 15) && aligned_ptr(y, 15)) {
+        const int64_t nv = n >> 3;
+        f16_to_bf16_vec8_k<<<grid_capped(nv), 256, 0, s>>>(reinterpret_cast<const uint4 *>(x), reinterpret_cast<uint4 *>(y), nv);
+    } else {
+        f16_to_bf16_k<<<grid_capped(n), 256, 0, s>>>(x, y, n);
+    }
+    check_launch("common f16_to_bf16: ");
 }
-void half_to_f32(const __half * x, float * y, int n, cudaStream_t s) {
-    half_to_f32_k<<<blocks(n, 256), 256, 0, s>>>(x, y, n);
+void bf16_to_f32(const __nv_bfloat16 * x, float * y, int64_t n, cudaStream_t s) {
+    if (n <= 0) return;
+    if ((n & 3) == 0 && aligned_ptr(x, 7) && aligned_ptr(y, 15)) {
+        const int64_t n4 = n >> 2;
+        bf16_to_f32_vec4_k<<<grid_capped(n4), 256, 0, s>>>(reinterpret_cast<const uint2 *>(x), reinterpret_cast<float4 *>(y), n4);
+    } else {
+        bf16_to_f32_k<<<grid_capped(n), 256, 0, s>>>(x, y, n);
+    }
+    check_launch("common bf16_to_f32: ");
+}
+void f32_to_bf16(const float * x, __nv_bfloat16 * y, int64_t n, cudaStream_t s) {
+    if (n <= 0) return;
+    if ((n & 3) == 0 && aligned_ptr(x, 15) && aligned_ptr(y, 7)) {
+        const int64_t n4 = n >> 2;
+        f32_to_bf16_vec4_k<<<grid_capped(n4), 256, 0, s>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<uint2 *>(y), n4);
+    } else {
+        f32_to_bf16_k<<<grid_capped(n), 256, 0, s>>>(x, y, n);
+    }
+    check_launch("common f32_to_bf16: ");
+}
+void f32_to_half(const float * x, __half * y, int64_t n, cudaStream_t s) {
+    if (n <= 0) return;
+    f32_to_half_k<<<grid_capped(n), 256, 0, s>>>(x, y, n);
+    check_launch("common f32_to_half: ");
+}
+void half_to_f32(const __half * x, float * y, int64_t n, cudaStream_t s) {
+    if (n <= 0) return;
+    half_to_f32_k<<<grid_capped(n), 256, 0, s>>>(x, y, n);
     check_launch("common half_to_f32: ");
 }
+void residual_add_bf16(__nv_bfloat16 * x, const __nv_bfloat16 * y, int64_t n, cudaStream_t s) {
+    if (n <= 0) return;
+    if ((n & 7) == 0 && aligned_ptr(x, 15) && aligned_ptr(y, 15)) {
+        const int64_t nv = n >> 3;
+        residual_add_bf16_vec8_k<<<grid_capped(nv), 256, 0, s>>>(reinterpret_cast<uint4 *>(x), reinterpret_cast<const uint4 *>(y), nv);
+    } else {
+        residual_add_bf16_k<<<grid_capped(n), 256, 0, s>>>(x, y, n);
+    }
+    check_launch("common residual_add_bf16: ");
+}
+void gather_bf16(const __nv_bfloat16 * table, const uint32_t * ids, __nv_bfloat16 * out, int rows, int hidden, cudaStream_t s) {
+    if (rows <= 0 || hidden <= 0) return;
+    gather_bf16_k<<<dim3(grid_capped(hidden), unsigned(std::min(rows, 65535))), 256, 0, s>>>(table, ids, out, rows, hidden);
+    check_launch("common gather_bf16: ");
+}
+void gather_bf16_row(const __nv_bfloat16 * table, int token, __nv_bfloat16 * out, int hidden, cudaStream_t s) {
+    if (hidden <= 0) return;
+    gather_bf16_row_k<<<grid_capped(hidden), 256, 0, s>>>(table, token, out, hidden);
+    check_launch("common gather_bf16_row: ");
+}
 void rmsnorm(const float * x, const float * w, float * y, __half * yh, int n, float eps, cudaStream_t s, int rows) {
+    if (rows <= 0 || n <= 0) return;
     if (n <= 256) rmsnorm_warp_k<<<(rows + 7) / 8, 256, 0, s>>>(x, w, y, yh, n, eps, rows);
     else rmsnorm_k<<<rows, 1024, 0, s>>>(x, w, y, yh, n, eps);
     check_launch("common kernel: ");
 }
 void rmsnorm_rows(const float * x, const float * w, float * y, int rows, int n, float eps, cudaStream_t s) {
+    if (rows <= 0 || n <= 0) return;
     rmsnorm_k<<<rows, 128, 0, s>>>(x, w, y, nullptr, n, eps);
     check_launch("common kernel: ");
 }
-void add(float * a, const float * b, int n, cudaStream_t s) {
-    add_k<<<blocks(n, 256), 256, 0, s>>>(a, b, n);
+void add(float * a, const float * b, int64_t n, cudaStream_t s) {
+    if (n <= 0) return;
+    add_k<<<grid_capped(n), 256, 0, s>>>(a, b, n);
     check_launch("common kernel: ");
 }
 void argmax(const float * x, int n, int * out, cudaStream_t s) {
-    argmax_k<false><<<1, 1024, 0, s>>>(x, n, out);
+    if (n <= 0) return;
+    argmax_k<int, false, false><<<1, 1024, 0, s>>>(x, n, out, 0);
     check_launch("common kernel: ");
 }
+void argmax_u32(const float * x, int n, uint32_t * out, cudaStream_t s) {
+    if (n <= 0) return;
+    argmax_k<uint32_t, false, false><<<1, 1024, 0, s>>>(x, n, out, 0u);
+    check_launch("common argmax_u32: ");
+}
+void argmax_gt_neginf_u32(const float * x, int n, uint32_t * out, uint32_t empty_marker, cudaStream_t s) {
+    if (n <= 0) return;
+    argmax_k<uint32_t, false, true><<<1, 1024, 0, s>>>(x, n, out, empty_marker);
+    check_launch("common argmax_gt_neginf_u32: ");
+}
 void argmax_rows(const float * x, int n, int rows, int * out, cudaStream_t s) {
-    argmax_k<false><<<rows, 1024, 0, s>>>(x, n, out);
+    if (rows <= 0 || n <= 0) return;
+    argmax_k<int, false, false><<<rows, 1024, 0, s>>>(x, n, out, 0);
     check_launch("common kernel: ");
 }
 void argmax_finite_rows(const float * x, int n, int rows, int * out, cudaStream_t s) {
     if (rows <= 0 || n <= 0) return;
-    argmax_k<true><<<rows, 1024, 0, s>>>(x, n, out);
+    argmax_k<int, true, false><<<rows, 1024, 0, s>>>(x, n, out, -1);
     check_launch("common kernel: ");
 }
 }  // namespace tqllm_cuda::common
