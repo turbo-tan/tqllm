@@ -574,6 +574,18 @@ int main() {
         const size_t c8 = compact_stage_need(ss, 8), u8 = stage_need(piece, 8);
         const size_t c16 = compact_stage_need(ss, 16), u16 = stage_need(piece, 16);
         expect(c8 < u8 && c16 < u16, "compact_stage_need shrinks staging below uniform widest slots");
+        // a plan's staging is what the upload checks for its own number of experts: counted by the smallest stage's mean, a
+        // plan with more experts per stage asked for room it does not use and lowered the selection block
+        PrefillShape s = shape(); s.experts = 16; s.expert_block_bytes = compact_stage_need(ss, 16) / 16;
+        s.own_sizes = {std::make_shared<const SizedSlots>(ss)};
+        bool same = true, uniform = true;
+        for (int k : {1, 2, 4, 8, 16}) {
+            PrefillTuning t; t.stage = k;
+            same &= prefill_chunk_bytes(s, t, 4096).staging == 2 * compact_stage_need(ss, k);
+            uniform &= prefill_chunk_bytes(shape(), t, 4096).staging == 2 * align256(size_t(k) * shape().expert_block_bytes);
+        }
+        expect(same, "slots of their own size: every plan counts exactly the staging its uploads need");
+        expect(uniform, "one slot size: staging is the number of experts times their size");
     }
     std::printf(fails ? "PREFILL_PLAN FAIL\n" : "PREFILL_PLAN PASS\n");
     return fails ? 1 : 0;
