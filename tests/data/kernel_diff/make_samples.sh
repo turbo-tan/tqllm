@@ -25,7 +25,11 @@ build rebuilt
 build comment
 build order -DORDER
 build added -DADDED
+build align -DPART_ALIGN=128
+build size -DSTATE_SIZE=4
+build managed -DMANAGED
 archs="86"
 build table -DTABLE
 build renamed -DRENAMED
+build twins -DTWINS
 ls -l "$out"
