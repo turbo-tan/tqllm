@@ -357,6 +357,35 @@ int main() {
               "cold_host_tier: TQ_Ultra 8 GiB covers 100% of disjoint cold experts without duplicating VRAM banks");
     }
 
+    // 8b. #382: Flash 422B EXL3 1.75bpw on a 96 GB card with 128 GB of RAM. Experts 118.7 GiB in RAM tier blocks (above 60 %
+    //     of RAM), 81.9 of 88.9 GiB of them in VRAM. RAM is pinned for the missing ones, not for all of them.
+    {
+        const size_t host_total = size_t(131756448) * 1024u, chunk_b = 512 * kMiB, min_b = 370 * (size_t(6416) << 10);
+        const size_t experts = size_t(121549) * kMiB, bank = size_t(83866) * kMiB, bank_all = size_t(91034) * kMiB;
+        const size_t in_vram = size_t(nemochonk_vram_in_host_bytes(bank, bank_all, experts));
+        const size_t missing = experts - in_vram;
+        check(nemochonk_host_tier_high_cap(experts, size_t(103731) * kMiB, host_total), "ram_twice: the model is above 60 % of RAM");
+        const size_t want = nemochonk_tier_rank_bytes(experts, in_vram, min_b, chunk_b, 1);
+        for (const size_t cap_gib : {size_t(0), size_t(85)}) {
+            HostTierEnv env;
+            if (cap_gib) { env.mode = HostTierEnv::CapGiB; env.cap_bytes = cap_gib * kGiB; }
+            const auto p = nemochonk_plan_host_tier(118 * kGiB, host_total, want, experts, 1, 1, min_b, chunk_b,
+                                                    size_t(2) << 20, true, env);
+            check(p.want_bytes >= missing, "ram_twice: every expert that is not in VRAM has room in RAM");
+            check(p.want_bytes <= missing + missing / 24 + 2 * chunk_b, "ram_twice: experts in VRAM are not pinned again");
+        }
+        check(nemochonk_tier_rank_bytes(212 * kGiB, 15 * kGiB, min_b, chunk_b, 1) > host_total,
+              "ram_twice: a model whose missing experts exceed RAM still asks for all the RAM the plan allows");
+        check(nemochonk_tier_rank_bytes(experts, in_vram, min_b, chunk_b, 2) == experts, "ram_twice: several GPUs as before");
+        check(nemochonk_tier_rank_bytes(experts, 2 * experts, min_b, chunk_b, 1) == min_b, "ram_twice: never below the minimum");
+        check(nemochonk_ram_line(10 * kGiB, 9 * kGiB) ==
+                  "RAM: up to 10.0 GiB pinned for the 9.0 GiB of experts not in VRAM "
+                  "(TQLLM_HOST_TIER=N caps it at N GiB, =off pins none)" &&
+              nemochonk_ram_line(0, 9 * kGiB).find("read from the file") != std::string::npos &&
+              nemochonk_ram_line(0, 0).find("all of them are in VRAM") != std::string::npos,
+              "ram_line: says how much, for what, and the setting");
+    }
+
     // 9. Static routing-frequency expert ranking for startup hot-VRAM pre-warming and cold-HostTier pre-population.
     {
         const auto ident = nemochonk_static_expert_order(nullptr, nullptr, 8);

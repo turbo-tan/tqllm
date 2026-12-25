@@ -58,7 +58,7 @@ flags:
   - name: TQLLM_HOST_TIER
     kind: user
     default: "auto"
-    doc: "DeepSeek-V4.1 / NemoChonk: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM, or when routed experts exceed host RAM up to 88 % with direct I/O / 75 % without direct I/O including NemoChonk and Windows, in 512 MiB chunks on discrete GPUs, off under WSL; off / 0: disable; N: cap at N GiB)"
+    doc: "DeepSeek-V4.1 / NemoChonk: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM, or when routed experts exceed host RAM up to 84 % with direct I/O / 75 % without direct I/O including NemoChonk and Windows, in 512 MiB chunks on discrete GPUs, off under WSL; NemoChonk on one GPU pins no more than the experts missing in VRAM need; off / 0: disable; N: cap at N GiB)"
   - name: TQLLM_DS41_SUFFIX_DRAFT
     kind: user
     default: "auto"

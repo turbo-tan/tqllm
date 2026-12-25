@@ -17,10 +17,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -1244,6 +1246,32 @@ inline size_t nemochonk_cold_host_tier_target_bytes(size_t total_experts_bytes, 
     return (cold_def <= total_experts_bytes - std::min(total_experts_bytes, slack))
                ? (cold_def + slack)
                : total_experts_bytes;
+}
+
+// Expert bytes the RAM tier of this rank is planned for. One GPU: the experts VRAM cannot hold plus the slack above, whatever
+// the model's size (#382: a model above 60 % of RAM was planned for all its experts, so those in VRAM were pinned again).
+// Several local ranks: all of the rank's experts, plan_host_tier() splits the RAM between the ranks by what each one misses.
+inline size_t nemochonk_tier_rank_bytes(size_t rank_experts_bytes, size_t vram_bank_bytes, size_t min_bytes,
+                                        size_t chunk_bytes, int local_ranks) {
+    if (local_ranks > 1) return rank_experts_bytes;
+    const size_t cold = nemochonk_cold_host_tier_target_bytes(
+        rank_experts_bytes, std::min(vram_bank_bytes, rank_experts_bytes), chunk_bytes);
+    return std::min(rank_experts_bytes, std::max(min_bytes, cold));
+}
+
+// The start line that says how much RAM is pinned, for what, and which setting changes it.
+inline std::string nemochonk_ram_line(size_t pinned_bytes, size_t missing_bytes) {
+    const auto gib = [](size_t b) {
+        char t[32];
+        std::snprintf(t, sizeof t, "%.1f GiB", double(b) / double(size_t(1) << 30));
+        return std::string(t);
+    };
+    if (!missing_bytes) return "RAM: nothing pinned for experts, all of them are in VRAM";
+    if (!pinned_bytes)
+        return "RAM: nothing pinned for experts, the " + gib(missing_bytes) +
+               " not in VRAM are read from the file (TQLLM_HOST_TIER=auto or =N GiB pins RAM for them)";
+    return "RAM: up to " + gib(pinned_bytes) + " pinned for the " + gib(missing_bytes) +
+           " of experts not in VRAM (TQLLM_HOST_TIER=N caps it at N GiB, =off pins none)";
 }
 
 // Static routing-frequency expert ranking for startup hot-VRAM pre-warming and cold-HostTier pre-population:

@@ -3,6 +3,12 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+- **NemoChonk: less RAM pinned when most experts are in VRAM** (#382). On one GPU, a file whose experts need more than 60 % of the RAM got
+  RAM pinned for all its experts, also for those already in VRAM. Now only the missing ones get RAM, plus a small reserve. A new start line
+  says how much RAM is pinned, for what, and that `TQLLM_HOST_TIER` changes it.
+
 ## 3.8.0 (2026-12-25)
 
 ### New

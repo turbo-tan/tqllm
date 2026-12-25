@@ -470,14 +470,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 total_tier_w = rank_tier_w + other_def * other_ent_mult;
             }
         }
-        size_t tier_rank_b = total_all_experts_b;
-        if (!high_ht_cap && local_ranks == 1) {
-            const size_t est_bank_b = std::min(in_host_bytes(avail_for_bank_full), total_all_experts_b);
-            tier_rank_b = std::min(
-                total_all_experts_b,
-                std::max(min_bytes,
-                         nemochonk_cold_host_tier_target_bytes(total_all_experts_b, est_bank_b, tier_chunk_b)));
-        }
+        const size_t tier_rank_b = nemochonk_tier_rank_bytes(total_all_experts_b, in_host_bytes(avail_for_bank_full),
+                                                             min_bytes, tier_chunk_b, local_ranks);
         const size_t kPtBytesPerGib =
             (nemochonk_linux_thp_available() && host_ram_bytes() > (size_t(32) << 30))
                 ? (size_t(2) << 20)   // 2 MiB THP + cudaHostRegister (~1.94 MiB/GiB)
@@ -971,6 +965,13 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         std::fprintf(stderr, "nemochonk: blocks %d..%d (%d MoE), expert banks %d..%d/%d slots (%.2f GiB planned)\n",
                      lo, hi - 1, n_local_moe, min_slots, max_slots, cfg.n_expert, double(plan.bytes) / double(size_t(1) << 30));
     }
+    size_t missing_b = 0;  // in the tier's unit: every block the widest expert's size
+    for (size_t mi = 0; mi < slot_bytes.size(); ++mi)
+        missing_b += slot_bytes[mi] * size_t(std::max(0, cfg.n_expert - plan.slots[mi]));
+    if (!coherent)
+        std::fprintf(stderr, "nemochonk: blocks %d..%d, %s\n", lo, hi - 1,
+                     nemochonk_ram_line(host_tier ? size_t(host_tier_target_chunks) * host_tier->chunk_bytes() : 0u,
+                                        missing_b).c_str());
     return planned_exp;
 }
 
