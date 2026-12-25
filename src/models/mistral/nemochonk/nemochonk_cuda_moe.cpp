@@ -158,13 +158,6 @@ void NemoChonkCuda::project_2mat_experts_a8(int mi, const Mat & u, const Mat & d
     u.fmt->expert_gateup_a8(u, {}, F, lat_p, up_routes, {expert_up_b}, {}, /*bf16=*/true, s(),
                             a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, up_act_b), shared,
                             a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, up_ex_b));
-    if (active_a > 0 && active_a < act_rows / 2) {
-        nemochonk_cuda::clamped_relu_sqr_bf16_to_half_grouped(
-            expert_up_b, expert_act_h, routes.counts, routes.assignments,
-            routes.slot_count, routes.list_stride, F, cfg.relu_clamp, s());
-    } else {
-        nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, act_rows * F, cfg.relu_clamp, s());
-    }
     A8ExpertRoutes dn_routes = up_routes;
     if (active_a > 0) {
         dn_routes.tokens = active_a;
@@ -175,9 +168,21 @@ void NemoChonkCuda::project_2mat_experts_a8(int mi, const Mat & u, const Mat & d
         : dn_routes.size();
     const size_t dn_act_b = d.fmt->a8_act_bytes(F, max_dn_a);
     const size_t dn_ex_b = d.fmt->expert_a8_extra_bytes(L, F, dn_routes, false);
-    d.fmt->expert_down_a8(d, L, expert_act_h, dn_routes, {out_b}, /*bf16=*/true, s(),
-                          a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, dn_act_b),
-                          a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, dn_ex_b));
+    if (!d.fmt->expert_down_a8_bf16_clamped_relu_sqr(
+            d, L, expert_up_b, cfg.relu_clamp, dn_routes, {out_b}, /*bf16=*/true, s(),
+            a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, dn_act_b),
+            a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, dn_ex_b))) {
+        if (active_a > 0 && active_a < act_rows / 2) {
+            nemochonk_cuda::clamped_relu_sqr_bf16_to_half_grouped(
+                expert_up_b, expert_act_h, routes.counts, routes.assignments,
+                routes.slot_count, routes.list_stride, F, cfg.relu_clamp, s());
+        } else {
+            nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, act_rows * F, cfg.relu_clamp, s());
+        }
+        d.fmt->expert_down_a8(d, L, expert_act_h, dn_routes, {out_b}, /*bf16=*/true, s(),
+                              a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, dn_act_b),
+                              a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, dn_ex_b));
+    }
 }
 
 void NemoChonkCuda::project_2mat_experts(int mi, const Mat & u, const Mat & d, const float * lat_p, const __half * xh,

@@ -41,6 +41,12 @@ A8Act checked_v2_act_view(void * buf, int cols, int tokens, const char * prefix)
     return make_v2_act_view(buf, cols, tokens);
 }
 
+A8Act checked_v2_act_slice(const A8Act & a, int cols, int offset, const char * prefix) {
+    if (cols <= 0 || (cols % 128) != 0 || offset < 0 || !v2_act_ptrs_valid(a))
+        throw std::runtime_error(std::string(prefix) + ": invalid A8 activation slice");
+    return slice_v2_act(a, cols, offset);
+}
+
 FitqMat checked_v2_header(const char * data, size_t size, uint32_t type, int rows, int cols) {
     if (!data) throw std::runtime_error("FITQ2: invalid header pointer");
     const bool expert = type == GGML_FITQ2_EXPS;
@@ -65,10 +71,19 @@ Mat load_v2_matrix(const WeightFormat & format, uint32_t type, const std::vector
     return {device + stream, type, rows, cols, device + scales, &format, device, layout};
 }
 
-template<class T>
-void multiply_v2_dense(const Mat & m, const T * x, void * y, A8OutMode mode, int n, cudaStream_t s,
-                       void * workspace, const A8Act * shared_act) {
+enum class V2DenseActKind : uint8_t {
+    F32 = 0,
+    F16 = 1,
+    F32ClampedReluSqr = 2,
+};
+
+void multiply_v2_dense(const Mat & m, const void * x, V2DenseActKind act_kind, void * y, A8OutMode mode, int n,
+                       cudaStream_t s, void * workspace, const A8Act * shared_act, float clamp_scale = 0.0f) {
     if (n <= 0) return;
+    if (!m.p || !m.aux || !m.meta || m.rows <= 0 || (m.rows & 127) != 0 || m.cols <= 0 || (m.cols & 127) != 0)
+        throw std::invalid_argument("FITQ2: invalid dense matrix shape or pointers");
+    const V2TypeSpec spec = v2_type_spec(m.type);
+    require_v2_s8(spec.name);
     if (shared_act && !v2_act_ptrs_valid(*shared_act))
         throw std::runtime_error("FITQ2: invalid or misaligned A8 activation pointers");
     if (!shared_act && !x) throw std::runtime_error("FITQ2: null input pointer");
@@ -76,8 +91,8 @@ void multiply_v2_dense(const Mat & m, const T * x, void * y, A8OutMode mode, int
     const size_t out_elem = a8_out_elem_bytes(mode);
     auto * y_bytes = static_cast<char *>(y);
     const auto plan = plan_v2_dense_mma(m.rows, m.cols, n);
-    const bool fused32 = v2_plan_uses_fused32(plan);
-    const size_t need = v2_exact_workspace_bytes(m.rows, m.cols, n, shared_act != nullptr);
+    const bool fused = v2_plan_uses_fused(plan, m.layout);
+    const size_t need = v2_exact_workspace_bytes(m.rows, m.cols, n, shared_act != nullptr, m.layout);
     Scratch scratch(workspace, need, s);
     char * p = need ? align_ptr_v2(scratch.as<char>(), 16u) : nullptr;
     A8Act local_act{};
@@ -85,22 +100,28 @@ void multiply_v2_dense(const Mat & m, const T * x, void * y, A8OutMode mode, int
         local_act = make_v2_act_view(p, m.cols, plan.cap);
         p += fitq2_act_buf_bytes(m.cols, plan.cap);
     }
-    auto * accum = fused32 ? nullptr : reinterpret_cast<float *>(p);
-    const V2Mma mma = v2_type_spec(m.type).mma;
+    auto * accum = fused ? nullptr : reinterpret_cast<float *>(p);
 
     for (int b = 0; b < n; b += plan.cap) {
         const int count = std::min(plan.cap, n - b);
         A8Act act = shared_act ? slice_v2_act(*shared_act, m.cols, b) : local_act;
         if (!shared_act) {
-            if constexpr (sizeof(T) == sizeof(float)) {
-                v2_activate(m, x + size_t(b) * size_t(m.cols), count, act, s);
-            } else {
-                v2_activate_h(m, x + size_t(b) * size_t(m.cols), count, act, s);
+            const size_t x_off = size_t(b) * size_t(m.cols);
+            switch (act_kind) {
+                case V2DenseActKind::F32:
+                    v2_activate(m, static_cast<const float *>(x) + x_off, count, act, s);
+                    break;
+                case V2DenseActKind::F32ClampedReluSqr:
+                    v2_activate_clamped_relu_sqr(m, static_cast<const float *>(x) + x_off, clamp_scale, count, act, s);
+                    break;
+                case V2DenseActKind::F16:
+                    v2_activate_h(m, static_cast<const __half *>(x) + x_off, count, act, s);
+                    break;
             }
         }
         void * y_chunk = y_bytes + size_t(b) * size_t(m.rows) * out_elem;
-        mma(m, act, count, plan.tile, plan.splits, accum, y_chunk, mode, s);
-        if (!fused32) v2_epilogue(m, accum, y_chunk, mode, count, plan.splits, s);
+        spec.mma(m, act, count, plan.tile, plan.splits, accum, y_chunk, mode, s);
+        if (!fused) v2_epilogue(m, accum, y_chunk, mode, count, plan.splits, s);
     }
     scratch.release();
 }
@@ -148,9 +169,7 @@ public:
         return checked_v2_act_view(buf, cols, tokens, "FITQ2 experts");
     }
     A8Act a8_act_slice(const A8Act & a, int cols, int offset) const override {
-        if (cols <= 0 || (cols % 128) != 0 || offset < 0 || !v2_act_ptrs_valid(a))
-            throw std::runtime_error("FITQ2 experts: invalid A8 activation slice");
-        return slice_v2_act(a, cols, offset);
+        return checked_v2_act_slice(a, cols, offset, "FITQ2 experts");
     }
     Mat load_a8_input(const std::vector<char> & raw, int cols, const Upload & up, cudaStream_t) const override {
         check_expert_support();
@@ -196,6 +215,13 @@ public:
                         A8ExpertOutput ed, bool bf16, cudaStream_t s,
                         void * workspace, void * extra_workspace) const override {
         v2_expert_down_a8(d, rows, x, routes, ed, bf16, s, workspace, extra_workspace);
+    }
+    bool expert_down_a8_bf16_clamped_relu_sqr(const Mat & d, int rows, const __nv_bfloat16 * x, float clamp_scale,
+                                              const A8ExpertRoutes & routes, A8ExpertOutput ed, bool bf16,
+                                              cudaStream_t s, void * workspace, void * extra_workspace) const override {
+        if (!v2_s8_supported()) return false;
+        v2_expert_down_a8_bf16_clamped_relu_sqr(d, rows, x, clamp_scale, routes, ed, bf16, s, workspace, extra_workspace);
+        return true;
     }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                        const int * slots, int n, int topk, bool per_assignment, cudaStream_t s) const override {
@@ -244,9 +270,7 @@ public:
         return checked_v2_act_view(buf, cols, tokens, "FITQ2");
     }
     A8Act a8_act_slice(const A8Act & a, int cols, int offset) const override {
-        if (cols <= 0 || (cols % 128) != 0 || offset < 0 || !v2_act_ptrs_valid(a))
-            throw std::runtime_error("FITQ2: invalid A8 activation slice");
-        return slice_v2_act(a, cols, offset);
+        return checked_v2_act_slice(a, cols, offset, "FITQ2");
     }
     std::vector<char> a8_input_key(const char * raw, size_t bytes) const override {
         if (!raw || bytes < sizeof(FitqMat)) return {};
@@ -276,20 +300,26 @@ public:
         }
     }
     size_t a8_workspace_bytes(const Mat & m, int tokens, bool has_shared_act) const override {
-        return v2_dense_workspace_bytes(m.rows, m.cols, tokens, has_shared_act);
+        return v2_dense_workspace_bytes(m.rows, m.cols, tokens, has_shared_act, m.layout);
     }
     void project_a8(const Mat & m, const float * x, void * y, A8OutMode mode, int tokens, cudaStream_t s,
                     void * workspace, const A8Act * shared_act) const override {
-        multiply_v2_dense(m, x, y, mode, tokens, s, workspace, shared_act);
+        multiply_v2_dense(m, x, V2DenseActKind::F32, y, mode, tokens, s, workspace, shared_act);
+    }
+    bool project_a8_clamped_relu_sqr(const Mat & m, const float * x, void * y, A8OutMode mode, int tokens,
+                                     float clamp_scale, cudaStream_t s, void * workspace) const override {
+        if (!v2_s8_supported()) return false;
+        multiply_v2_dense(m, x, V2DenseActKind::F32ClampedReluSqr, y, mode, tokens, s, workspace, nullptr, clamp_scale);
+        return true;
     }
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         v2_dequantize(m, out, s);
     }
     void matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
-        multiply_v2_dense(m, x, y, A8OutMode::BF16, n, s, nullptr, nullptr);
+        multiply_v2_dense(m, x, V2DenseActKind::F16, y, A8OutMode::BF16, n, s, nullptr, nullptr);
     }
     void matvec_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const override {
-        multiply_v2_dense(m, x, y, A8OutMode::F32, n, s, nullptr, nullptr);
+        multiply_v2_dense(m, x, V2DenseActKind::F16, y, A8OutMode::F32, n, s, nullptr, nullptr);
     }
 };
 

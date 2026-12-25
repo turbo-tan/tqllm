@@ -18,5 +18,6 @@ struct TpComm::Transport {
     virtual void ctl_recv(void * buf, size_t bytes) = 0;
     virtual void ctl_all_gather(const void * mine, void * all, size_t bytes) = 0;
     virtual int local_ranks() const = 0;
+    virtual int local_downstream() const = 0;
 };
 }  // namespace tqllm

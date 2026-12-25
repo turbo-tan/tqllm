@@ -112,6 +112,210 @@ int main() {
     check(rel2 < 0.05, "relative error, outlier tokens", rel2);
     check(std::sqrt(eb / rb) < 0.05, "relative error, bf16 output", std::sqrt(eb / rb));
     check(std::sqrt(ef / rb) < 0.05, "relative error, f32 output", std::sqrt(ef / rb));
+
+    // ---- FP32 quant_x_f32 + gemm_prequant_ext + strided-batched grouped OA -> fused OB ----
+    {
+        // 1) quant_x_f32 + gemm_prequant_ext with external w8 matches FP32 reference.
+        int8_t * ext_w8 = nullptr;
+        float * ext_sw = nullptr, * ext_yf = nullptr;
+        cudaMalloc(&ext_w8, size_t(N) * K);
+        cudaMalloc(&ext_sw, size_t(N) * 4);
+        cudaMalloc(&ext_yf, size_t(M) * N * 4);
+        tqllm_cuda::int8_quant_rows(dw, N, K, K, ext_w8, ext_sw, nullptr);
+        g8.quant_x_f32(fx, K, M, K, nullptr);
+        g8.gemm_prequant_ext(ext_w8, nullptr, N, K, M, reinterpret_cast<int32_t *>(ext_yf), N, nullptr);
+        tqllm_cuda::int8_i32_to_f32_scaled(reinterpret_cast<const int32_t *>(ext_yf), ext_yf, M, N, ext_sw, g8.sx(), nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) { std::puts("FAIL: CUDA error (ext)"); return 1; }
+        std::vector<float> got_ext(size_t(M) * N);
+        cudaMemcpy(got_ext.data(), ext_yf, got_ext.size() * 4, cudaMemcpyDeviceToHost);
+        double ee = 0.0, rr = 0.0;
+        bool z_ok = true;
+        for (int m = 0; m < M; ++m)
+            for (int c = 0; c < N; ++c) {
+                const float v = got_ext[size_t(m) * N + c];
+                if (c == 5) { z_ok &= (v == 0.f); continue; }
+                const double t = ref[size_t(m) * N + c], d = double(v) - t;
+                ee += d * d; rr += t * t;
+            }
+        check(z_ok, "quant_x_f32 + gemm_prequant_ext zero row stays zero", 0);
+        check(std::sqrt(ee / rr) < 0.05, "relative error, quant_x_f32 + gemm_prequant_ext", std::sqrt(ee / rr));
+        cudaFree(ext_w8); cudaFree(ext_sw); cudaFree(ext_yf);
+
+        // 2) Grouped transpose-quant + strided-batched INT8 GEMM + grouped f32 (in-place & out-of-place)
+        //    + fused grouped_to_i8 chained into a second external INT8 GEMM (DS41 OA -> OB path).
+        const int G = 4, R = 64, W = 256, T = 96, H_out = 128;
+        const int mid_stride = G * R, att_stride = G * W;
+        std::vector<__half> h_att(size_t(T) * att_stride);
+        std::vector<__half> h_oa(size_t(G) * R * W);
+        std::vector<__half> h_ob(size_t(H_out) * mid_stride);
+        for (int m = 0; m < T; ++m) {
+            const float s = (m == 7) ? 0.f : (m == 19 ? 12.f : 1.f);
+            for (int c = 0; c < att_stride; ++c) h_att[size_t(m) * att_stride + c] = __float2half(s * g(rng));
+        }
+        for (int gr = 0; gr < G; ++gr)
+            for (int r = 0; r < R; ++r) {
+                const float s = (gr == 1 && r == 3) ? 0.f : 0.05f;
+                for (int c = 0; c < W; ++c) h_oa[(size_t(gr) * R + r) * W + c] = __float2half(s * g(rng));
+            }
+        for (int o = 0; o < H_out; ++o)
+            for (int c = 0; c < mid_stride; ++c) h_ob[size_t(o) * mid_stride + c] = __float2half(0.05f * g(rng));
+
+        // CPU FP32 reference for OA and OA -> OB.
+        std::vector<float> ref_mid(size_t(T) * mid_stride, 0.f), ref_y(size_t(T) * H_out, 0.f);
+        for (int m = 0; m < T; ++m) {
+            for (int gr = 0; gr < G; ++gr) {
+                for (int r = 0; r < R; ++r) {
+                    double s = 0.0;
+                    for (int c = 0; c < W; ++c)
+                        s += double(__half2float(h_att[size_t(m) * att_stride + gr * W + c])) *
+                             double(__half2float(h_oa[(size_t(gr) * R + r) * W + c]));
+                    ref_mid[size_t(m) * mid_stride + gr * R + r] = float(s);
+                }
+            }
+            for (int o = 0; o < H_out; ++o) {
+                double s = 0.0;
+                for (int c = 0; c < mid_stride; ++c)
+                    s += double(ref_mid[size_t(m) * mid_stride + c]) * double(__half2float(h_ob[size_t(o) * mid_stride + c]));
+                ref_y[size_t(m) * H_out + o] = float(s);
+            }
+        }
+
+        __half *d_att, *d_oa_h, *d_ob_h;
+        int8_t *d_oa8, *d_ob8, *d_x8_oa, *d_x8_ob;
+        float *d_oa_sw, *d_ob_sw, *d_sx_oa, *d_sx_ob, *d_mid_f32, *d_y_f32;
+        int32_t *d_mid_i32;
+        cudaMalloc(&d_att, h_att.size() * 2); cudaMalloc(&d_oa_h, h_oa.size() * 2); cudaMalloc(&d_ob_h, h_ob.size() * 2);
+        cudaMalloc(&d_oa8, h_oa.size()); cudaMalloc(&d_ob8, h_ob.size());
+        cudaMalloc(&d_x8_oa, h_att.size()); cudaMalloc(&d_x8_ob, size_t(T) * mid_stride);
+        cudaMalloc(&d_oa_sw, size_t(mid_stride) * 4); cudaMalloc(&d_ob_sw, size_t(H_out) * 4);
+        cudaMalloc(&d_sx_oa, size_t(G) * T * 4); cudaMalloc(&d_sx_ob, size_t(T) * 4);
+        cudaMalloc(&d_mid_i32, size_t(T) * mid_stride * 4);
+        cudaMalloc(&d_mid_f32, size_t(T) * mid_stride * 4);
+        cudaMalloc(&d_y_f32, size_t(T) * H_out * 4);
+        cudaMemcpy(d_att, h_att.data(), h_att.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_oa_h, h_oa.data(), h_oa.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ob_h, h_ob.data(), h_ob.size() * 2, cudaMemcpyHostToDevice);
+
+        tqllm_cuda::int8_quant_rows(d_oa_h, G * R, W, W, d_oa8, d_oa_sw, nullptr);
+        tqllm_cuda::int8_quant_rows(d_ob_h, H_out, mid_stride, mid_stride, d_ob8, d_ob_sw, nullptr);
+        tqllm_cuda::int8_quant_grouped_rows(d_att, T, G, W, d_x8_oa, d_sx_oa, nullptr);
+        g8.gemm_prequant_batched(d_oa8, (long long)R * W, d_x8_oa, (long long)T * W,
+                                 R, W, T, d_mid_i32, mid_stride, (long long)R, G, nullptr);
+        tqllm_cuda::int8_i32_grouped_to_f32_scaled(d_mid_i32, d_mid_f32, T, G, R, d_oa_sw, d_sx_oa, nullptr);
+        tqllm_cuda::int8_i32_grouped_to_i8_scaled(d_mid_i32, d_x8_ob, d_sx_ob, T, G, R, d_oa_sw, d_sx_oa, nullptr);
+        // Verify in-place grouped_to_f32 matches out-of-place bit-for-bit.
+        tqllm_cuda::int8_i32_grouped_to_f32_scaled(d_mid_i32, reinterpret_cast<float *>(d_mid_i32), T, G, R, d_oa_sw, d_sx_oa, nullptr);
+        g8.gemm_prequant_ext(d_ob8, d_x8_ob, H_out, mid_stride, T, reinterpret_cast<int32_t *>(d_y_f32), H_out, nullptr);
+        tqllm_cuda::int8_i32_to_f32_scaled(reinterpret_cast<const int32_t *>(d_y_f32), d_y_f32, T, H_out, d_ob_sw, d_sx_ob, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) { std::puts("FAIL: CUDA error (grouped)"); return 1; }
+
+        std::vector<float> got_mid(size_t(T) * mid_stride), got_mid_ip(size_t(T) * mid_stride), got_y(size_t(T) * H_out);
+        cudaMemcpy(got_mid.data(), d_mid_f32, got_mid.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(got_mid_ip.data(), d_mid_i32, got_mid_ip.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(got_y.data(), d_y_f32, got_y.size() * 4, cudaMemcpyDeviceToHost);
+        bool grp_ip_exact = true, grp_zero_ok = true;
+        double em = 0.0, rm = 0.0, ey = 0.0, ry = 0.0;
+        for (size_t i = 0; i < got_mid.size(); ++i) {
+            if (got_mid[i] != got_mid_ip[i]) grp_ip_exact = false;
+            const int m = int(i / size_t(mid_stride)), col = int(i % size_t(mid_stride));
+            if (m == 7 || col == R + 3) { grp_zero_ok &= (got_mid[i] == 0.f); continue; }
+            const double d = double(got_mid[i]) - double(ref_mid[i]);
+            em += d * d; rm += double(ref_mid[i]) * double(ref_mid[i]);
+        }
+        for (size_t i = 0; i < got_y.size(); ++i) {
+            const int m = int(i / size_t(H_out));
+            if (m == 7) { grp_zero_ok &= (got_y[i] == 0.f); continue; }
+            const double d = double(got_y[i]) - double(ref_y[i]);
+            ey += d * d; ry += double(ref_y[i]) * double(ref_y[i]);
+        }
+        check(grp_ip_exact, "grouped_to_f32 in-place matches out-of-place bitwise", 0);
+        check(grp_zero_ok, "grouped zero token and zero weight row stay zero", 0);
+        check(std::sqrt(em / rm) < 0.05, "relative error, strided-batched grouped INT8 OA", std::sqrt(em / rm));
+        check(std::sqrt(ey / ry) < 0.06, "relative error, fused grouped OA -> OB INT8 chain", std::sqrt(ey / ry));
+        check(refused([&] { g8.gemm_prequant_batched(nullptr, 0, d_x8_oa, 0, R, W, T, d_mid_i32, mid_stride, R, G, nullptr); }),
+              "batched multiply refuses null w8", 0);
+        check(refused([&] { g8.gemm_prequant_batched(d_oa8, 0, nullptr, 0, R, W, T, d_mid_i32, mid_stride, R, G, nullptr); }),
+              "batched multiply refuses null x8", 0);
+        check(refused([&] { g8.gemm_prequant_ext(d_ob8, d_x8_ob, H_out + 4, mid_stride, T, d_mid_i32, H_out, nullptr); }),
+              "gemm_prequant_ext refuses rows > ldo", 0);
+        check(refused([&] { g8.quant_x_f32(fx, K, M + 1, K, nullptr); }),
+              "quant_x_f32 refuses tok > max_tok", 0);
+
+        cudaFree(d_att); cudaFree(d_oa_h); cudaFree(d_ob_h);
+        cudaFree(d_oa8); cudaFree(d_ob8); cudaFree(d_x8_oa); cudaFree(d_x8_ob);
+        cudaFree(d_oa_sw); cudaFree(d_ob_sw); cudaFree(d_sx_oa); cudaFree(d_sx_ob);
+        cudaFree(d_mid_i32); cudaFree(d_mid_f32); cudaFree(d_y_f32);
+
+        // 3) Unaligned/non-vec8 shapes, strided ld_in, subnormal scale guard, and 20x cross-group imbalance.
+        const int uG = 3, uR = 66, uW = 132, uT = 10, uMid = uG * uR, uAtt = uG * uW;
+        std::vector<float> h_sub(size_t(4) * 140, 0.f);
+        h_sub[0] = 1e-38f;  // subnormal sc -> must clamp inv to 0, scale=1, all outputs 0 (never -127)
+        h_sub[1 * 140 + 7] = 2.5f;
+        float * d_sub = nullptr;
+        cudaMalloc(&d_sub, h_sub.size() * 4);
+        cudaMemcpy(d_sub, h_sub.data(), h_sub.size() * 4, cudaMemcpyHostToDevice);
+        g8.quant_x_f32(d_sub, 140, 4, 132, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<int8_t> sub_q(size_t(4) * 132);
+        std::vector<float> sub_sc(4);
+        cudaMemcpy(sub_q.data(), g8.x8(), sub_q.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(sub_sc.data(), g8.sx(), 16, cudaMemcpyDeviceToHost);
+        bool sub_ok = (sub_sc[0] == 1.f && sub_sc[2] == 1.f && sub_q[1 * 132 + 7] == 127);
+        for (int c = 0; c < 132; ++c) sub_ok &= (sub_q[c] == 0 && sub_q[2 * 132 + c] == 0);
+        check(sub_ok, "quant_x_f32 unaligned ld_in + subnormal/zero rows -> 0", 0);
+        cudaFree(d_sub);
+
+        std::vector<__half> u_att(size_t(uT) * uAtt);
+        std::vector<int32_t> u_c(size_t(uT) * uMid);
+        std::vector<float> u_sw(uMid), u_sx(size_t(uG) * uT);
+        for (int m = 0; m < uT; ++m)
+            for (int gr = 0; gr < uG; ++gr) {
+                const float gmul = (gr == 0) ? 20.f : 1.f;
+                u_sx[size_t(gr) * uT + m] = 0.01f * gmul;
+                for (int c = 0; c < uW; ++c) u_att[size_t(m) * uAtt + gr * uW + c] = __float2half(0.25f * g(rng));
+                for (int r = 0; r < uR; ++r) {
+                    u_sw[gr * uR + r] = 0.02f;
+                    u_c[size_t(m) * uMid + gr * uR + r] = (m == 2) ? 0 : int32_t(1000.f * g(rng));
+                }
+            }
+        __half * du_att = nullptr;
+        int8_t * du_x8 = nullptr, * du_o8 = nullptr;
+        int32_t * du_c = nullptr;
+        float * du_sw = nullptr, * du_sx = nullptr, * du_osx = nullptr, * du_f32 = nullptr;
+        cudaMalloc(&du_att, u_att.size() * 2); cudaMalloc(&du_x8, u_att.size());
+        cudaMalloc(&du_o8, u_c.size()); cudaMalloc(&du_c, u_c.size() * 4);
+        cudaMalloc(&du_sw, u_sw.size() * 4); cudaMalloc(&du_sx, u_sx.size() * 4);
+        cudaMalloc(&du_osx, size_t(uT) * 4); cudaMalloc(&du_f32, u_c.size() * 4);
+        cudaMemcpy(du_att, u_att.data(), u_att.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(du_c, u_c.data(), u_c.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(du_sw, u_sw.data(), u_sw.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(du_sx, u_sx.data(), u_sx.size() * 4, cudaMemcpyHostToDevice);
+        tqllm_cuda::int8_quant_grouped_rows(du_att, uT, uG, uW, du_x8, du_sx, nullptr);
+        cudaMemcpy(du_sx, u_sx.data(), u_sx.size() * 4, cudaMemcpyHostToDevice);
+        tqllm_cuda::int8_i32_grouped_to_f32_scaled(du_c, du_f32, uT, uG, uR, du_sw, du_sx, nullptr);
+        tqllm_cuda::int8_i32_grouped_to_i8_scaled(du_c, du_o8, du_osx, uT, uG, uR, du_sw, du_sx, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) { std::puts("FAIL: CUDA error (unaligned grouped)"); return 1; }
+        std::vector<float> gu_f32(u_c.size()), gu_osx(uT);
+        std::vector<int8_t> gu_o8(u_c.size());
+        cudaMemcpy(gu_f32.data(), du_f32, gu_f32.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(gu_o8.data(), du_o8, gu_o8.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(gu_osx.data(), du_osx, gu_osx.size() * 4, cudaMemcpyDeviceToHost);
+        bool u_ok = (gu_osx[2] == 1.f);
+        double ue = 0.0, ur = 0.0;
+        for (int m = 0; m < uT; ++m)
+            for (int col = 0; col < uMid; ++col) {
+                const size_t i = size_t(m) * uMid + col;
+                const float refv = float(u_c[i]) * u_sw[col] * u_sx[size_t(col / uR) * uT + m];
+                if (std::fabs(gu_f32[i] - refv) > 1e-5f * std::fmax(1.f, std::fabs(refv))) u_ok = false;
+                if (m == 2) { u_ok &= (gu_o8[i] == 0); continue; }
+                const double d = double(gu_o8[i]) * double(gu_osx[m]) - double(refv);
+                ue += d * d; ur += double(refv) * double(refv);
+            }
+        check(u_ok && std::sqrt(ue / ur) < 0.03, "unaligned grouped (uW=132, uR=66, 20x imbalance) f32+i8", std::sqrt(ue / ur));
+        cudaFree(du_att); cudaFree(du_x8); cudaFree(du_o8); cudaFree(du_c);
+        cudaFree(du_sw); cudaFree(du_sx); cudaFree(du_osx); cudaFree(du_f32);
+    }
+
     if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
     std::puts("int8_gemm: ok");
     return 0;

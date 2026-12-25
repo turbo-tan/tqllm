@@ -633,17 +633,68 @@ int main(int argc, char ** argv) try {
         check(rf.read_direct_at(aligned_dst, 16 * 1024, 4096) == 16 * 1024 &&
               std::memcmp(aligned_dst, src.data() + 4096, 16 * 1024) == 0,
               "read_direct_at: aligned 16 KiB fast path exact");
-        // 2) Unaligned offset, length, and destination across >64 KiB.
+        // 2) Unaligned offset, length, and destination across >64 KiB (both temporal and non-temporal).
         std::vector<char> unaligned(70 * 1024 + 13);
-        check(rf.read_direct_at(unaligned.data() + 3, 70 * 1024, 137) == 70 * 1024 &&
+        check(rf.read_direct_at(unaligned.data() + 3, 70 * 1024, 137, false) == 70 * 1024 &&
               std::memcmp(unaligned.data() + 3, src.data() + 137, 70 * 1024) == 0,
-              "read_direct_at: unaligned >64 KiB bounce path exact");
+              "read_direct_at: unaligned >64 KiB temporal bounce path exact");
+        std::fill(unaligned.begin(), unaligned.end(), char(0x5A));
+        check(rf.read_direct_at(unaligned.data() + 3, 70 * 1024, 137, true) == 70 * 1024 &&
+              std::memcmp(unaligned.data() + 3, src.data() + 137, 70 * 1024) == 0,
+              "read_direct_at: unaligned >64 KiB non-temporal bounce path exact");
         // 3) EOF short read on odd-sized file.
         std::vector<char> tail(2048);
         const uint64_t tail_off = total - 500;
         check(rf.read_direct_at(tail.data(), tail.size(), tail_off) == 500 &&
               std::memcmp(tail.data(), src.data() + tail_off, 500) == 0,
               "read_direct_at: EOF short read exact");
+    }
+    {   // os::copy_nontemporal: exact payload & canary preservation across 64B cache-line alignments,
+        // 128B/64B/tail remainders, null/self-copy, and overlapping ranges.
+        constexpr size_t kMaxSz = 131072u + 128u;
+        std::vector<uint8_t> src_raw(kMaxSz + 256u), dst_raw(kMaxSz + 384u);
+        auto align64 = [](uint8_t * p) -> uint8_t * {
+            const auto a = reinterpret_cast<uintptr_t>(p);
+            return reinterpret_cast<uint8_t *>((a + 63u) & ~uintptr_t(63u));
+        };
+        uint8_t * src_base = align64(src_raw.data());
+        uint8_t * dst_base = align64(dst_raw.data() + 64u);  // >= 64B leading canary
+        for (size_t i = 0; i < kMaxSz + 128u; ++i) src_base[i] = uint8_t((i * 131u + 17u) & 0xffu);
+        const size_t sizes[] = {
+            0u, 1u, 31u, 32u, 63u, 64u, 65535u, 65536u,
+            65536u + 1u, 65536u + 31u, 65536u + 32u, 65536u + 63u,
+            65536u + 64u, 65536u + 95u, 65536u + 96u, 65536u + 127u,
+            131072u + 45u,
+        };
+        const size_t doffs[] = {0u, 1u, 15u, 16u, 31u, 32u, 33u, 63u};
+        const size_t soffs[] = {0u, 1u, 31u};
+        bool nt_ok = true;
+        for (size_t sz : sizes) {
+            for (size_t doff : doffs) {
+                const size_t soff = soffs[(sz + doff) % 3u];
+                std::fill(dst_raw.begin(), dst_raw.end(), uint8_t(0xA5));
+                uint8_t * dst = dst_base + doff;
+                const size_t pre = size_t(dst - dst_raw.data());
+                os::copy_nontemporal(dst, src_base + soff, sz);
+                for (size_t i = 0; i < pre; ++i) if (dst_raw[i] != 0xA5u) nt_ok = false;
+                if (sz > 0 && std::memcmp(dst, src_base + soff, sz) != 0) nt_ok = false;
+                for (size_t i = pre + sz; i < dst_raw.size(); ++i) if (dst_raw[i] != 0xA5u) nt_ok = false;
+            }
+        }
+        check(nt_ok, "os::copy_nontemporal: exact payload and canaries across 64B alignments and tails");
+        // Null, zero-size, self-copy, and overlap guards.
+        os::copy_nontemporal(nullptr, src_base, 70000u);
+        os::copy_nontemporal(dst_base, nullptr, 70000u);
+        std::vector<uint8_t> self(70000u);
+        for (size_t i = 0; i < self.size(); ++i) self[i] = uint8_t((i * 29u + 7u) & 0xffu);
+        const std::vector<uint8_t> snap = self;
+        os::copy_nontemporal(self.data(), self.data(), 64u);
+        os::copy_nontemporal(self.data(), self.data(), self.size());
+        check(self == snap, "os::copy_nontemporal: self-copy no-op");
+        os::copy_nontemporal(self.data() + 17u, self.data(), 66000u);
+        std::vector<uint8_t> ref = snap;
+        std::memmove(ref.data() + 17u, ref.data(), 66000u);
+        check(self == ref, "os::copy_nontemporal: overlapping range falls back to memmove");
     }
     test_ds41_engram_norm_and_hf(dir);
     fs::remove_all(dir);

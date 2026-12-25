@@ -30,6 +30,7 @@ void check_ds41_split(TpComm &comm, const GgufFile &g, const Ds41Config &cfg, ui
     for (const auto *values : {&cfg.compress_ratios, &cfg.kv_src_of, &cfg.topk_src_of})
         for (int v : *values) add(v);
     add(ds41_prompt_reuse(o));
+    add(o.prefill_int8 + 2);
     add(o.draft_model.empty() ? 0 : 1);
     for (unsigned char ch : o.draft_model) add(int(ch));
     const std::array<uint64_t, 5> mine{context, o.fit, o.fit_min_ctx, margin, layout};
@@ -38,7 +39,7 @@ void check_ds41_split(TpComm &comm, const GgufFile &g, const Ds41Config &cfg, ui
     for (int r = 0; r < comm.world(); ++r)
         if (!std::equal(mine.begin(), mine.end(), ranks.begin() + r * mine.size()))
             throw std::invalid_argument(
-                "deepseek41: all layer-split ranks need the same context, fit settings, prompt cache, model layout, and drafter (-md)");
+                "deepseek41: all layer-split ranks need the same context, fit settings, prompt cache, --prefill-int8, model layout, and drafter (-md)");
 }
 
 // --split layer: each rank loads its layers; the ranks first agree on the layer ranges (by each card's free memory, or
@@ -178,7 +179,8 @@ std::unique_ptr<LockstepEngine> split_ds41_rank(const GgufFile & ds, uint32_t c,
     }
     auto load = [&](uint32_t ctx) {
         return make_ds41_engine(ds, ds_cfg, ctx, ds_range, comm, 0, true, margin, &expert_bytes,
-                                ds41_prompt_reuse(o), shared_host_avail, o.draft_model, dspark_cpu_experts);
+                                ds41_prompt_reuse(o), shared_host_avail, o.draft_model, dspark_cpu_experts,
+                                o.prefill_int8);
     };
     auto sync_ds41_window = [&](Engine &e) {
         // Synchronize all ranks before serializing HostTier calibration + chunk attachment so a faster-loading
@@ -278,7 +280,8 @@ void register_ds41() {
                          return run_single_fit("DeepSeek-V4.1", c, margin, o,
                                                [&](uint32_t ctx, size_t * planned) {
                                                    return make_ds41_engine(g, cfg, ctx, {0, layers}, {}, 0, true, margin,
-                                                                           planned, reuse, 0, o.draft_model);
+                                                                           planned, reuse, 0, o.draft_model, false,
+                                                                           o.prefill_int8);
                                                },
                                                [](Engine & e) { ds41_fit_host_tier(e); });
                      }, false});  // routed experts run int8-activation MMQ: no exact path yet

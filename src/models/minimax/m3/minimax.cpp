@@ -544,8 +544,7 @@ private:
     spec::SpecRunner<StepRule> runner_;
     Buf x_, xn_, xh_, qkv_, q_, k_, v_, att_, fo_, a_f_, act_, bfa_, scratch_h_, logits_, d_arg_, d_ids_, d_w_,
         ye_gu_, yd_, sh_, partial_;
-    // gate and up outputs in ONE allocation (P * topk_ * eff_ rows each): a format that runs both routed matrices in one
-    // pass (x3 expert_matvec2) addresses the up half by a row offset from the gate half, so the pair must be adjacent.
+    // gate and up outputs in ONE allocation (P * topk_ * eff_ rows each) to keep device scratch contiguous.
     bf16 *ye_g_ = nullptr, *ye_u_ = nullptr;
     float * h_embed_ = nullptr;
     // routed experts: the whole stack of every MoE layer on the device when it fits beside the rest, else one bank per
@@ -557,7 +556,7 @@ private:
     std::vector<double> spread_;
     std::vector<std::vector<uint8_t>> seen_;
     std::unique_ptr<MixedExpertCache> bank_;
-    Buf d_slots_, dmap_, moe_counts_, moe_groups_, mq_x_, mq_a_, mq_tiles_, wdq_;  // wdq_: one dense matrix dequantised to FP16; mq_: int8 (MMQ) expert GEMM inputs / tile lists
+    Buf d_slots_, slot_iota_, dmap_, moe_counts_, moe_groups_, mq_x_, mq_a_, mq_tiles_, wdq_;  // wdq_: one dense matrix dequantised to FP16; mq_: int8 (MMQ) expert GEMM inputs / tile lists
     static constexpr int kSmallRows = 512;
     static int splits(int cols) { return std::max(1, std::min(64, cols / 512)); }
 
@@ -976,6 +975,14 @@ private:
         ye_g_ = ye_gu_.as<bf16>(); ye_u_ = ye_g_ + size_t(P) * topk_ * eff_;
         yd_ = Buf(size_t(P) * topk_ * H_ * sizeof(bf16)); sh_ = f(size_t(P) * H_);
         d_slots_ = Buf(size_t(N) * topk_ * sizeof(int));
+        if (experts_ > 0) {
+            std::vector<int> iota(static_cast<size_t>(experts_));
+            for (int i = 0; i < experts_; ++i) iota[static_cast<size_t>(i)] = i;
+            slot_iota_ = Buf(iota.size() * sizeof(int));
+            ck(cudaMemcpyAsync(slot_iota_.p, iota.data(), iota.size() * sizeof(int), cudaMemcpyHostToDevice, stream_));
+            ck(cudaStreamSynchronize(stream_));
+        }
+        dmap_ = Buf(size_t(2) * size_t(N) * size_t(topk_) * size_t(tqllm_cuda::kDedupStride) * sizeof(int));
         moe_counts_ = Buf(size_t(std::max(1, experts_)) * sizeof(int)); moe_groups_ = Buf(size_t(std::max(1, experts_)) * P * sizeof(int));
         if (P > N) {
             mq_x_ = Buf(tqllm_cuda::mmq_act_bytes(P, H_)); mq_a_ = Buf(tqllm_cuda::mmq_act_bytes(P * topk_, eff_));
@@ -1124,7 +1131,8 @@ private:
         count_routes(layer, n);
         if (bank_) { moe_bank(Y, layer, n); return; }
         if (n > chunk_) { sm_mark(SM_MOE_GR); moe_grouped(Y, n); return; }   // prompt chunks: their own row
-        if (n > 1 && Y.e_gate.fmt->has_expert_dedup() && Y.e_gate.fmt == Y.e_up.fmt && Y.e_down.fmt->has_expert_dedup()) {
+        if (n > 1 && n * topk_ <= 1024 && slot_iota_.p &&
+            Y.e_gate.fmt->has_expert_dedup() && Y.e_gate.fmt == Y.e_up.fmt && Y.e_down.fmt->has_expert_dedup()) {
             moe_dedup(Y, n);
             return;
         }
@@ -1203,33 +1211,13 @@ private:
     // instead of once per assignment; same per-assignment outputs as expert_matvec.
     void moe_dedup(Layer & Y, int n) {
         sm_mark(SM_MOE_GU);
-        const int A = n * topk_, DS = tqllm_cuda::kDedupStride, DC = tqllm_cuda::kDedupCols;
-        std::vector<int> ids(static_cast<size_t>(A));
-        ck(cudaMemcpyAsync(ids.data(), d_ids_.p, ids.size() * sizeof(int), cudaMemcpyDeviceToHost, stream_));
-        ck(cudaStreamSynchronize(stream_));
-        std::vector<int> map(size_t(2) * A * DS, -1);
-        auto build = [&](int * out, bool per_expert) {
-            std::vector<int> open(size_t(experts_), -1);
-            int g = 0;
-            for (int a = 0; a < A; ++a) {
-                int & at = open[size_t(ids[size_t(a)])];
-                if (at < 0 || out[at * DS + 1] == DC) { at = g++; out[at * DS] = ids[size_t(a)]; out[at * DS + 1] = 0; }
-                int * e = out + at * DS;
-                const int col = e[1]++;
-                e[2 + col] = per_expert ? a : a / topk_;
-                e[2 + DC + col] = a;
-            }
-            return g;
-        };
-        const int g_in = build(map.data(), false), g_dn = build(map.data() + size_t(A) * DS, true);
-        if (dmap_.bytes < map.size() * sizeof(int)) dmap_ = Buf(map.size() * sizeof(int));
-        ck(cudaMemcpyAsync(dmap_.p, map.data(), map.size() * sizeof(int), cudaMemcpyHostToDevice, stream_));
-        ck(cudaStreamSynchronize(stream_));  // `map` is a host vector: the copy must land before it goes away
-        const int * dm = dmap_.as<int>();
-        Y.e_gate.fmt->expert_matvec_dedup2(Y.e_gate, Y.e_up, xh_.as<__half>(), ye_g_, ye_u_, effl_, dm, g_in, stream_);
+        const int A = n * topk_, DS = tqllm_cuda::kDedupStride;
+        int * gu = dmap_.as<int>(), * dn = gu + size_t(A) * size_t(DS);
+        tqllm_cuda::moe_dedup_maps(d_ids_.as<int>(), slot_iota_.as<int>(), A, topk_, nullptr, gu, dn, A, stream_);
+        Y.e_gate.fmt->expert_matvec_dedup2(Y.e_gate, Y.e_up, xh_.as<__half>(), ye_g_, ye_u_, effl_, gu, A, stream_);
         sm_mark(SM_MOE_DN);
         tqllm_cuda::mm_swigluoai_bf16(ye_g_, ye_u_, act_.as<__half>(), A * effl_, alpha_, limit_, stream_);
-        Y.e_down.fmt->expert_matvec_dedup(Y.e_down, act_.as<__half>(), yd_.as<bf16>(), H_, dm + size_t(A) * DS, g_dn, stream_);
+        Y.e_down.fmt->expert_matvec_dedup(Y.e_down, act_.as<__half>(), yd_.as<bf16>(), H_, dn, A, stream_);
         sm_mark(SM_MOE_SH);
         ffn(Y.sh_gate_up, Y.sh_down, xn_.as<float>(), sh_.as<float>(), n, xh_.as<__half>());
         sm_mark(SM_MOE_SM);

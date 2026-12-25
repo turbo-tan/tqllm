@@ -18,6 +18,7 @@
 #include "host_expert_tier.hpp"
 #include "host_tier_cpu_exec.hpp"
 #include "image_cache_key.hpp"
+#include "int8_gemm.cuh"
 #include "kv_store.hpp"
 #include "spec_depth_policy.hpp"
 #include "spec_runner.hpp"
@@ -61,6 +62,12 @@ using Ds41HostAllocation = std::unique_ptr<void, Ds41HostFree>;
 struct Ds41Matrix {
     Mat mat;
     std::vector<Mat> groups;
+};
+
+struct Ds41I8Mat {
+    const int8_t *w8 = nullptr;
+    const float *sw = nullptr;
+    explicit operator bool() const noexcept { return w8 && sw; }
 };
 
 struct Ds41Mhc {
@@ -223,8 +230,8 @@ struct Ds41SuperPrefillWork {
     int *dev_tk_counts = nullptr;
     int *dev_tk_ids = nullptr;
     uint8_t *dev_cand_bits = nullptr;
-    __half *layer_dq = nullptr;
-    size_t layer_dq_halfs = 0;
+    uint8_t *layer_dq = nullptr;
+    size_t layer_dq_bytes = 0;
     __nv_bfloat16 *dev_h_in = nullptr;
     __nv_bfloat16 *dev_h_out = nullptr;
 
@@ -350,7 +357,8 @@ struct Ds41IndexScratch {
 struct Ds41Cuda final : Engine, MemoryLoans {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
              size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse,
-             size_t shared_host_avail = 0, const std::string &draft_model = "", bool dspark_cpu_experts = false);
+             size_t shared_host_avail = 0, const std::string &draft_model = "", bool dspark_cpu_experts = false,
+             int prefill_int8 = -1);
     ~Ds41Cuda() override;
 
     uint32_t step(uint32_t id, uint32_t pos, bool sample, float *capture) override;
@@ -401,6 +409,7 @@ struct Ds41Cuda final : Engine, MemoryLoans {
     const int lo, hi;
     const std::shared_ptr<TpComm> tp;
     const bool reference_quant, prompt_reuse, compact_ckv;
+    const int prefill_int8_opt;
     const size_t swa_row_bytes, ckv_row_bytes, ik_row_bytes;
     const int chunk, ring_rows, max_compressed, block_stride;
     const Ds41Cut incoming, outgoing;
@@ -422,8 +431,16 @@ struct Ds41Cuda final : Engine, MemoryLoans {
     size_t cpu_lane_scratch_bytes = 0;
     bool cpu_lane_calibrated = false;
     struct CpuLaneScratch {
+        struct DedupSlice {
+            int t0 = 0;
+            size_t dmap_base = 0;
+            Ds41VerifyDedupCounts dp{};
+        };
         std::vector<int> miss_asg_ids, hit_uniq, async_promote;
         std::vector<int> gpu_asg_idx, gpu_req_ids, cpu_asg_idx, cpu_uniq_ids;
+        std::vector<int> full_slots;
+        std::vector<uint8_t> full_missed;
+        std::vector<DedupSlice> dedup_slices;
         std::vector<std::vector<int>> asgs_of_u;
         std::vector<size_t> ram_u, disk_u, gpu_scr_u, cpu_ram_u, ready_u, batch_u, rem_disk_u;
         std::vector<int> counts;
@@ -519,6 +536,8 @@ struct Ds41Cuda final : Engine, MemoryLoans {
     bool tiled_experts = false;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, mhc_stream;
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev, drip_t0, drip_t1, peer_wait_ev;
+    // Owned before `blas` so constructor exception unwind destroys `blas` before freeing its user workspace.
+    Ds41Allocation blas_ws_owner;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
     struct VerifyLayerGraphs {
         GraphSlot<uint64_t> pre[2];
@@ -747,6 +766,12 @@ struct Ds41Cuda final : Engine, MemoryLoans {
     size_t input_half_elems = 0;
     size_t dequant_half_elems = 0;
     const void *dequant_owner = nullptr;
+    std::unique_ptr<tqllm_cuda::Int8Gemm> i8_gemm;
+    float *i8_sw = nullptr;
+    float *i8_ext_sx = nullptr;
+    float *i8_ext_sx2 = nullptr;
+    size_t i8_max_w = 0, i8_ext_sx_cap = 0;
+    int i8_max_rows = 0;
     __nv_bfloat16 *gate_b, *up_b, *down_b, *decode_tmp_b = nullptr;
 
     void *allocate(size_t bytes);
@@ -807,6 +832,18 @@ struct Ds41Cuda final : Engine, MemoryLoans {
     bool use_layer_major(size_t n) const { return n > size_t(chunk) && pf_window >= 2 * chunk; }
     void allocate_state();
     bool dequant_once(const Mat &w);
+    Ds41DenseI8Path dense_i8_path(const Mat &w) const noexcept;
+    bool dense_i8_eligible(const Mat &w) const noexcept;
+    bool dense_i8_ready(const Mat &w, int n) const noexcept;
+    bool oa_grouped_i8_eligible(const Ds41Layer &lw, int *out_min_n = nullptr, int *out_max_mv = nullptr) const noexcept;
+    bool dequant_to_i8(const Mat &w, int8_t *w8_dst, float *sw_dst);
+    void gemm_i8_to_f32(const int8_t *w8, const int8_t *x8, int rows, int cols, int n,
+                        float *out, const float *sw, const float *sx);
+    bool project_i8_prequant(const Mat &w, Ds41I8Mat w_i8,
+                             const float *input_f32, const __half *input_h, float *output, int n,
+                             const int8_t *pre_x8 = nullptr, const float *pre_sx = nullptr);
+    bool project_i8_on_the_fly(const Mat &w, const float *input_f32, const __half *input_h, float *output, int n,
+                               const int8_t *pre_x8 = nullptr, const float *pre_sx = nullptr);
     void project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized);
     void project_with_half_in(const Mat &w, const float *input_f32, const __half *input_h, float *output, int n);
     void project_with_half_weights(const Mat &w, const __half *w_h, const float *input, float *output, int n);
@@ -832,7 +869,8 @@ struct Ds41Cuda final : Engine, MemoryLoans {
                              float *att, float *mid, float *gin, float *gout, float *y_out,
                              const __half *const *oa_dq = nullptr, const __half *ob_dq = nullptr,
                              bool oa_dq_contiguous = false, const int *pos_dev = nullptr,
-                             bool att_is_half_fp8 = false);
+                             bool att_is_half_fp8 = false,
+                             Ds41I8Mat oa_i8 = {}, Ds41I8Mat ob_i8 = {});
     void hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n);
     void attention(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h = nullptr,
                    const int *pos_dev = nullptr, int idx_cap = 0);

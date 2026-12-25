@@ -411,12 +411,13 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
                 throw PrefillCancelled();
             }
             const uint32_t * slice = ids.data() + (cur.at - pos);
-            const int super_w = allow_super ? choose_super_window(int(cur.left())) : 0;
+            std::vector<int> super_passes;
+            const int super_w = allow_super ? choose_super_window(int(cur.left()), &super_passes) : 0;
             const int n = super_w > 0 ? super_w : cur.next(chunk);
             if (super_w > 0) {
                 (void)prefill_super_window(slice, int(cur.at), n, /*do_sample=*/false,
                                            /*need_logits_on_rank0=*/false, /*client=*/false, /*ingest_mtp=*/false,
-                                           uint32_t(cur.end), pos);
+                                           uint32_t(cur.end), pos, 0, 0, &super_passes);
             } else {
                 (void)forward(slice, int(cur.at), n, /*sample=*/false, nullptr, /*is_prefill=*/true,
                               /*need_logits_on_rank0=*/false, /*client=*/false);
@@ -999,7 +1000,8 @@ bool NemoChonkCuda::spec_prefill_step() {
         PrefillCursor & cur = pf_session.cur;
         const size_t total = cur.end;
         const int pos = int(cur.at);
-        const int super_w = pf_session.allow_super ? choose_super_window(int(cur.left())) : 0;
+        std::vector<int> super_passes;
+        const int super_w = pf_session.allow_super ? choose_super_window(int(cur.left()), &super_passes) : 0;
         // a super-window keeps the states at the two targets on its way; the chunks stop there
         const int n = super_w > 0 ? super_w : cur.next(chunk, {pf_session.sys_target, pf_session.anchor_target});
         const bool is_last = cur.last(n);
@@ -1009,7 +1011,7 @@ bool NemoChonkCuda::spec_prefill_step() {
                                    /*do_sample=*/is_last, /*need_logits_on_rank0=*/is_last, /*client=*/true,
                                    /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0,
                                    uint32_t(total), uint32_t(cur.begin),
-                                   pf_session.sys_target, pf_session.anchor_target)
+                                   pf_session.sys_target, pf_session.anchor_target, &super_passes)
             : forward(pf_session.prompt.data() + cur.at, pos, n,
                       /*sample=*/is_last, nullptr, /*is_prefill=*/true,
                       /*need_logits_on_rank0=*/is_last, /*client=*/true,

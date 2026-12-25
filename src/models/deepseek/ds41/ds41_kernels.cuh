@@ -75,6 +75,10 @@ void ds41_swiglu_clamp_f32_to_f32(const float * g, const float * u, float * out,
                                   int n, float limit, cudaStream_t s);
 void ds41_swiglu_clamp_f32_to_half(const float * g, const float * u, __half * out,
                                    int n, float limit, cudaStream_t s);
+// Fused scaled int32 gate/up -> clamped SwiGLU -> FP16 (shared_down stays FP16 for KLD accuracy).
+void ds41_swiglu_clamp_i32_to_half(const int32_t * g, const int32_t * u, const float * sw_g, const float * sw_u,
+                                   const float * sx_in, __half * out_h,
+                                   int rows, int width, float limit, cudaStream_t s);
 
 // Scale an FP32 buffer in place: x[i] *= scale.
 void ds41_scale_f32(float * x, float scale, int n, cudaStream_t s);

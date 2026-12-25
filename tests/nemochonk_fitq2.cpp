@@ -201,11 +201,11 @@ void test_mixed_expert_cache_layer_ff() {
     std::printf("  mixed_expert_cache set_layer_ff OK\n");
 }
 
-GgufFile make_synthetic_fitq2_nemochonk() {
+GgufFile make_synthetic_fitq2_nemochonk(bool all_shared_in = false) {
     constexpr int V = 256, D = 256, S = 3, nh = 2, nkv = 1, hd = 128;
     constexpr int ih = 2, id = 16, itk = 4;
     constexpr int gh = 4, gdk = 32, gdv = 32, ginner = gh * gdv, gr = 3, gck = 4;
-    static constexpr int ff_dense = 512, n_exp = 128, k_used = 2, latent = 128;
+    static constexpr int ff_dense = 1024, n_exp = 128, k_used = 2, latent = 128;
     constexpr int ff_sh = 256, mtp_ff = 384;
     const int ff_exp_per_layer[4] = {0, 128, 256, 128};
 
@@ -337,10 +337,12 @@ GgufFile make_synthetic_fitq2_nemochonk() {
         add_hc(pl, "attn");
         if (is_gdp_blk[b]) {
             const auto s_gdp = make_signs(D, v2_seed++);
+            // b==0: uniform FQ5 (exercises gdp_qkvg_fused); b==2: mixed FQ5/FQ6 with shared in_signs (exercises unfused mixer_a8_share).
+            const uint32_t tk = (b == 2) ? GGML_FITQ2_FQ6 : GGML_FITQ2_FQ5;
             add_fitq2(pl + "attn_q.weight", GGML_FITQ2_FQ5, gh * gdk, D, true, &s_gdp);
-            add_fitq2(pl + "attn_k.weight", GGML_FITQ2_FQ5, gh * gr * gdk, D, true, &s_gdp);
+            add_fitq2(pl + "attn_k.weight", tk, gh * gr * gdk, D, true, &s_gdp);
             add_fitq2(pl + "attn_v.weight", GGML_FITQ2_FQ5, gh * gr * gdv, D, true, &s_gdp);
-            add_fitq2(pl + "attn_gate.weight", GGML_FITQ2_FQ5, ginner, D, true, &s_gdp);
+            add_fitq2(pl + "attn_gate.weight", tk, ginner, D, true, &s_gdp);
             add_fitq2(pl + "attn_output.weight", GGML_FITQ2_FQ5, D, ginner, true);
             add_bf16(pl + "ssm_alpha.weight", gh, D);
             add_bf16(pl + "ssm_beta.weight", gh * gr, D);
@@ -354,8 +356,10 @@ GgufFile make_synthetic_fitq2_nemochonk() {
                     to_f32_bytes(rand_vec(size_t(ch * gck), 0.15f)));
         } else {
             const auto s_dsa = make_signs(D, v2_seed++);
+            // b==1: uniform FQ6 (exercises dsa_qkv_fused); b==3: mixed FQ6/FQ5 with shared in_signs (exercises unfused mixer_a8_share).
+            const uint32_t tk = (b == 3) ? GGML_FITQ2_FQ5 : GGML_FITQ2_FQ6;
             add_fitq2(pl + "attn_q.weight", GGML_FITQ2_FQ6, nh * hd, D, true, &s_dsa);
-            add_fitq2(pl + "attn_k.weight", GGML_FITQ2_FQ6, hd, D, true, &s_dsa);
+            add_fitq2(pl + "attn_k.weight", tk, hd, D, true, &s_dsa);
             add_fitq2(pl + "attn_v.weight", GGML_FITQ2_FQ6, hd, D, true, &s_dsa);
             add_fitq2(pl + "attn_output.weight", GGML_FITQ2_FQ6, D, nh * hd, true);
             add_vec(pl + "indexer.q_norm.weight", D, 1.0f, 0.05f);
@@ -376,7 +380,8 @@ GgufFile make_synthetic_fitq2_nemochonk() {
             add_hc(pl, "moe");
             add_vec(pl + "ffn_pre_exp_norm.weight", D, 1.0f, 0.05f);
             const auto s_pre = make_signs(D, v2_seed++);
-            add_fitq2(pl + "ffn_gate_inp.weight", GGML_FITQ2_FQ5, n_exp, D, true, &s_pre);
+            // b==1,2: uniform FQ5 (exercises moe_pre_fused); b==3: mixed FQ6/FQ5 with shared in_signs (exercises unfused moe_pre_a8_share).
+            add_fitq2(pl + "ffn_gate_inp.weight", (b == 3) ? GGML_FITQ2_FQ6 : GGML_FITQ2_FQ5, n_exp, D, true, &s_pre);
             {
                 auto bv = rand_vec(size_t(n_exp), 0.15f);
                 // Keep a distinct top-8 bias band so A8 router quantization matches FP32 CPU top-K deterministically.
@@ -388,7 +393,7 @@ GgufFile make_synthetic_fitq2_nemochonk() {
             add_vec(pl + "ffn_routed_norm.weight", latent, 1.0f, 0.05f);
             add_fitq2(pl + "ffn_up_shexp.weight", GGML_FITQ2_FQ5, ff_sh, D, true);
             add_fitq2(pl + "ffn_down_shexp.weight", GGML_FITQ2_FQ5, D, ff_sh, true);
-            add_fitq2_experts(pl, ff_exp_per_layer[b], /*emit_shared_in=*/b != 3);
+            add_fitq2_experts(pl, ff_exp_per_layer[b], /*emit_shared_in=*/all_shared_in || b != 3);
         }
     }
 
@@ -470,9 +475,11 @@ void test_fitq2_nemochonk_end_to_end() {
     CHK(gpu_full.a8_dense_ws != nullptr && gpu_full.a8_shared_act_buf != nullptr);
     CHK(gpu_full.a8_exp_act_ws != nullptr && gpu_full.a8_exp_extra_ws != nullptr);
     CHK(gpu_full.dequant_half == nullptr && gpu_full.i8_gemm == nullptr);
-    CHK(gpu_full.local[0].mixer_a8_share == 0x0fu);  // GDP wq, wk, wv, wg shared in_signs
-    CHK(gpu_full.local[1].mixer_a8_share == 0x07u);  // DSA wq, wk, wv shared in_signs
-    CHK(gpu_full.local[1].moe_pre_a8_share);         // MoE router + latent_down shared in_signs
+    CHK(gpu_full.local[0].gdp_qkvg_fused.p != nullptr && gpu_full.local[0].gdp_ab_fused.p != nullptr);
+    CHK(gpu_full.local[1].dsa_qkv_fused.p != nullptr && gpu_full.local[1].moe_pre_fused.p != nullptr);
+    CHK(gpu_full.local[2].gdp_qkvg_fused.p == nullptr && gpu_full.local[2].mixer_a8_share == 0x0fu);  // mixed-code GDP fallback
+    CHK(gpu_full.local[3].dsa_qkv_fused.p == nullptr && gpu_full.local[3].mixer_a8_share == 0x07u);   // mixed-code DSA fallback
+    CHK(gpu_full.local[3].moe_pre_fused.p == nullptr && gpu_full.local[3].moe_pre_a8_share);          // mixed-code MoE-pre fallback
     CHK(gpu_full.moe_a8_in_desc[0].meta != nullptr && gpu_full.moe_a8_in_desc[1].meta != nullptr &&
         gpu_full.moe_a8_in_desc[2].meta == nullptr);  // blk.1 & blk.2 shared, blk.3 unshared
 
@@ -577,6 +584,32 @@ void test_fitq2_nemochonk_end_to_end() {
                     msw.cosine, msw.rel_rmse, t_sw, t_sw_ref);
         CHK(msw_pf.cosine > 0.999999 && msw_pf.max_abs == 0.0 && t_sw == t_sw_full);
         CHK(msw.cosine > 0.999 && msw.rel_rmse < 0.03 && t_sw == t_sw_ref);
+
+        // 4b2. All-shared FITQ2 super-window (arena whole_a8, whole_lat_h==nullptr) + skip_final_moe parity!
+        {
+            GgufFile g_all = make_synthetic_fitq2_nemochonk(/*all_shared_in=*/true);
+            const NemoChonkConfig cfg_all = nemochonk_parse_config(g_all);
+            NemoChonkCuda gpu_all_ref(g_all, cfg_all, 256, {0, uint32_t(cfg_all.n_layer)}, nullptr,
+                                      size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+            NemoChonkCuda gpu_all_sw(g_all, cfg_all, 256, {0, uint32_t(cfg_all.n_layer)}, nullptr,
+                                     part_budget, size_t(64) << 20, nullptr, 0, false, false);
+            for (int mi = 0; mi < 3; ++mi) CHK(gpu_all_sw.moe_a8_in_desc[size_t(mi)].meta != nullptr);
+            const uint32_t t_a_ref = gpu_all_ref.forward(sw_p.data(), 0, int(sw_p.size()), true, nullptr, true, false, false);
+            const auto log_a_ref = download_logits(gpu_all_ref);
+            const uint32_t t_a_sw = gpu_all_sw.prefill_super_window(sw_p.data(), 0, int(sw_p.size()), true, false, false, false);
+            const auto log_a_sw = download_logits(gpu_all_sw);
+            const auto ma = compare_vecs(log_a_ref, log_a_sw);
+            CHK(ma.cosine > 0.999 && ma.rel_rmse < 0.03 && t_a_sw == t_a_ref);
+
+            // do_sample=false, ingest_mtp=false exercises skip_final_moe==true on the last MoE layer, followed by step().
+            (void)gpu_all_sw.prefill_super_window(sw_p.data(), 0, int(sw_p.size()) - 1, false, false, false, false);
+            const uint32_t t_skip = gpu_all_sw.step(sw_p.back(), uint32_t(sw_p.size() - 1), true, nullptr);
+            const auto log_skip = download_logits(gpu_all_sw);
+            const auto ms = compare_vecs(log_a_ref, log_skip);
+            std::printf("  all-shared FITQ2 arena_a8 SW + skip_final_moe (W=72): sw_cos=%.6f skip_cos=%.6f tok=%u/%u/%u\n",
+                        ma.cosine, ms.cosine, t_a_ref, t_a_sw, t_skip);
+            CHK(ms.cosine > 0.999 && ms.rel_rmse < 0.03 && t_skip == t_a_ref);
+        }
 
         // 4c. Partial-VRAM PerLayerGraphRunner decode + verify parity vs eager (decode_graph_stats stays 0, layer_graph_stats replays > 0).
         NemoChonkCuda gpu_peag(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,

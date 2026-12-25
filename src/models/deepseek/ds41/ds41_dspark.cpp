@@ -215,7 +215,7 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
             w.exp_gate = load_exp_stack(p + "ffn_gate_exps.weight");
             w.exp_up = load_exp_stack(p + "ffn_up_exps.weight");
             w.exp_down = load_exp_stack(p + "ffn_down_exps.weight");
-            // Dispatch dedup through WeightFormat capability (MXFP4 supports dedup; X3 deduplicates internally).
+            // Dispatch dedup through WeightFormat capability (MXFP4, X3, K-quants, etc.).
             w.exp_use_dedup = w.exp_gate.fmt->has_expert_dedup() &&
                               w.exp_gate.fmt == w.exp_up.fmt && w.exp_up.fmt == w.exp_down.fmt;
         }
@@ -354,7 +354,7 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
         exp_slots_ = ibuf(size_t(B) * size_t(K));
         dmap_gu_ = ibuf(size_t(B) * size_t(K) * size_t(kDedupStride));
         dmap_dn_ = ibuf(size_t(B) * size_t(K) * size_t(kDedupStride));
-        // Single contiguous gate+up allocation so yb > ya for X3Format::expert_matvec2.
+        // Contiguous gate+up staging allocation.
         exp_gate_b_ = static_cast<__nv_bfloat16 *>(alloc(size_t(2) * size_t(B) * size_t(K) * size_t(F) * sizeof(__nv_bfloat16)));
         exp_up_b_ = exp_gate_b_ + size_t(B) * size_t(K) * size_t(F);
         exp_act_h_ = static_cast<__half *>(alloc(size_t(B) * size_t(K) * size_t(F) * sizeof(__half)));

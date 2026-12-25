@@ -23,7 +23,7 @@ int main() {
         const int port = port_base();
         const std::vector<char> id = {'n', 'c', 'c', 'l'};
         std::vector<std::vector<char>> blob(3);
-        std::vector<int> local(3, 0);
+        std::vector<int> local(3, 0), down(3, -1);
         std::vector<std::vector<uint64_t>> gathered(3, std::vector<uint64_t>(3, 0));
         std::vector<std::string> got(3);
         std::vector<std::string> err(3);
@@ -34,6 +34,7 @@ int main() {
                 if (r == 0) blob[0] = id;
                 tqllm::CtlStar s(r, 3, "127.0.0.1", port, blob[size_t(r)], full_tag, hosts[r]);
                 local[size_t(r)] = s.local_ranks();
+                down[size_t(r)] = s.local_downstream();
                 const uint64_t mine = 100 + uint64_t(r);
                 s.all_gather(&mine, gathered[size_t(r)].data(), sizeof mine);
                 char msg[6] = {};
@@ -48,10 +49,30 @@ int main() {
         check(err[0].empty() && err[1].empty() && err[2].empty(), "three ranks connect in any order");
         check(blob[1] == id && blob[2] == id, "rank 0's bootstrap bytes reach every rank");
         check(local[0] == 2 && local[1] == 1 && local[2] == 2, "ranks per host");
+        check(down[0] == 1 && down[1] == 0 && down[2] == 0, "downstream local ranks (non-contiguous)");
         bool same = true;
         for (int r = 0; r < 3; ++r) same = same && gathered[size_t(r)] == std::vector<uint64_t>({100, 101, 102});
         check(same, "all-gather in rank order on every rank");
         check(got[1] == "hello" && got[2] == "hello", "rank 0 reaches every rank");
+    }
+    {   // four ranks across two nodes (2x2): each node's last rank has local_downstream == 0
+        const int port = port_base() + 5;
+        std::vector<int> local(4, 0), down(4, -1);
+        std::vector<std::string> err(4);
+        const char * hosts[4] = {"node0", "node0", "node1", "node1"};
+        auto run = [&](int r) {
+            try {
+                std::vector<char> b = {'z'};
+                tqllm::CtlStar s(r, 4, "127.0.0.1", port, b, full_tag, hosts[r]);
+                local[size_t(r)] = s.local_ranks();
+                down[size_t(r)] = s.local_downstream();
+            } catch (const std::exception & e) { err[size_t(r)] = e.what(); }
+        };
+        std::thread t0(run, 0), t1(run, 1), t2(run, 2), t3(run, 3);
+        t0.join(); t1.join(); t2.join(); t3.join();
+        check(err[0].empty() && err[1].empty() && err[2].empty() && err[3].empty(), "2x2 multi-node handshake");
+        check(local[0] == 2 && local[1] == 2 && local[2] == 2 && local[3] == 2, "2x2 local_ranks");
+        check(down[0] == 1 && down[1] == 0 && down[2] == 1 && down[3] == 0, "2x2 local_downstream");
     }
     {
         std::vector<char> blob;

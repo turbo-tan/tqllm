@@ -107,6 +107,13 @@ void fitq2_matmul_bands_scalar(const Fitq2SlotView & w, const Fitq2ActBlock * ac
 // predicted makespan with a contiguity penalty per extra split (pure planner helper).
 int fitq2_pick_chunks(int n_units, int ne, int eff_threads, bool hetero = false, int max_chunks = 0) noexcept;
 
+// Pure planner helper returning how many experts (0, eff_threads, or ne) run in the 0-barrier
+// per-expert fused wave; the remaining (ne - fused) experts go to the K-sliced / band-parallel tail.
+// `wave_max_nt` is the max `nt` among the `min(ne, eff_threads)` lightest experts (equals `max_nt`
+// when `ne <= eff_threads`).
+int fitq2_plan_fused_experts(int ne, int min_nt, int max_nt, int wave_max_nt, int eff_threads,
+                             bool fast_2mat_fq3p5, int f_blks) noexcept;
+
 // Full FITQ 2.0 MoE expert-batch executor used by HostTierCpuExec (balanced fused, contiguous K-sliced,
 // and band-parallel dispatch; bit-deterministic across repeated runs at fixed `(ne, eff_threads)`, and
 // matching 1t bit-for-bit on fused/band paths or within <= 1 BF16 ULP under K-slice FP32 reassociation).

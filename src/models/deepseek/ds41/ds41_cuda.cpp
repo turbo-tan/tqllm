@@ -949,13 +949,8 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     // 1) Launch GPU VRAM hits + any async promotion DMA FIRST so they overlap with CPU execution.
     bool has_gpu_prom = false;
     bool can_dedup = false;
-    struct DedupSlice {
-        int t0 = 0;
-        size_t dmap_base = 0;
-        size_t gu_ints = 0;
-        Ds41VerifyDedupPlan dp{};
-    };
-    std::vector<DedupSlice> dedup_slices;
+    auto & dedup_slices = sc.dedup_slices;
+    dedup_slices.clear();
     int n_gpu_hit_1 = 0, n_gpu_prom_1 = 0;
     Mat g{}, u{}, d{};
     if (!gpu_req_ids.empty()) {
@@ -993,8 +988,10 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                 ds41_scatter_rows_bf16(decode_tmp_b, decode_asg_ids, down_b, n_gh, H, s());
             }
         } else {
-            std::vector<int> full_slots(size_t(total_asg), -1);
-            std::vector<uint8_t> full_missed(size_t(total_asg), 0);
+            auto & full_slots = sc.full_slots;
+            auto & full_missed = sc.full_missed;
+            full_slots.assign(size_t(total_asg), -1);
+            full_missed.assign(size_t(total_asg), 0);
             bool any_gh = false, any_gp = false;
             for (size_t i = 0; i < gpu_slots.size(); ++i) {
                 const int a = gpu_asg_idx[i];
@@ -1011,29 +1008,23 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                 for (int t0 = 0, si = 0; t0 < n; t0 += kDs41VerifyMax, ++si) {
                     const int sn = std::min(kDs41VerifyMax, n - t0);
                     const size_t a0 = size_t(t0) * size_t(K);
-                    const size_t a1 = a0 + size_t(sn) * size_t(K);
-                    std::vector<int> sub_slots(full_slots.begin() + long(a0), full_slots.begin() + long(a1));
-                    std::vector<uint8_t> sub_missed(full_missed.begin() + long(a0), full_missed.begin() + long(a1));
-                    DedupSlice sl{};
+                    CpuLaneScratch::DedupSlice sl{};
                     sl.t0 = t0;
                     sl.dmap_base = size_t(si) * slice_stride;
-                    sl.dp = ds41_build_verify_dedup_maps(sub_slots, sub_missed, sn, K);
-                    sl.gu_ints = sl.dp.gu_map.size();
-                    const size_t dn_ints = sl.dp.dn_map.size();
-                    if (sl.gu_ints + dn_ints > 0) {
-                        std::copy(sl.dp.gu_map.begin(), sl.dp.gu_map.end(), pinned_dmap + sl.dmap_base);
-                        std::copy(sl.dp.dn_map.begin(), sl.dp.dn_map.end(), pinned_dmap + sl.dmap_base + sl.gu_ints);
+                    sl.dp = ds41_fill_verify_dedup_maps(full_slots.data() + a0, full_missed.data() + a0, sn, K,
+                                                        pinned_dmap + sl.dmap_base);
+                    if (sl.dp.gu_ints > 0) {
                         ds41_check(cudaMemcpyAsync(verify_dmap + sl.dmap_base, pinned_dmap + sl.dmap_base,
-                                                  (sl.gu_ints + dn_ints) * sizeof(int),
+                                                  2u * sl.dp.gu_ints * sizeof(int),
                                                   cudaMemcpyHostToDevice, s()), "uploading CPU-lane verify dedup maps");
                     }
                     if (sl.dp.hit_groups > 0) {
                         run_verify_dedup_phase(g, u, d, xh + size_t(t0) * size_t(H),
-                                               verify_dmap + sl.dmap_base, verify_dmap + sl.dmap_base + sl.gu_ints,
+                                               verify_dmap + sl.dmap_base, verify_dmap + sl.dmap_base + sl.dp.gu_ints,
                                                0, sl.dp.hit_groups, 0, sl.dp.hit_asgs, limit,
                                                down_b + a0 * size_t(H));
                     }
-                    dedup_slices.push_back(std::move(sl));
+                    dedup_slices.push_back(sl);
                 }
             } else {
                 for (int a = 0; a < total_asg; ++a) {
@@ -1059,7 +1050,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                 for (const auto &sl : dedup_slices) {
                     if (sl.dp.miss_groups > 0) {
                         run_verify_dedup_phase(g, u, d, xh + size_t(sl.t0) * size_t(H),
-                                               verify_dmap + sl.dmap_base, verify_dmap + sl.dmap_base + sl.gu_ints,
+                                               verify_dmap + sl.dmap_base, verify_dmap + sl.dmap_base + sl.dp.gu_ints,
                                                sl.dp.hit_groups, sl.dp.miss_groups, sl.dp.hit_asgs, sl.dp.miss_asgs,
                                                limit, down_b + size_t(sl.t0) * size_t(K) * size_t(H));
                     }
@@ -1511,17 +1502,16 @@ void Ds41Cuda::run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int
         const bool can_dedup = g.fmt && u.fmt && d.fmt &&
                                g.fmt->has_expert_dedup() && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup();
         if (can_dedup) {
-            const auto dp = ds41_build_verify_dedup_maps(slots, bank->last_missed(), n, K);
+            const auto &missed = bank->last_missed();
+            const Ds41VerifyDedupCounts dp = (int(slots.size()) == total_asg && int(missed.size()) == total_asg)
+                ? ds41_fill_verify_dedup_maps(slots.data(), missed.data(), n, K, pinned_dmap)
+                : Ds41VerifyDedupCounts{};
             if (dp.hit_asgs + dp.miss_asgs != total_asg)
                 throw std::logic_error("deepseek41: verify dedup plan does not cover every assignment");
-            const size_t gu_ints = dp.gu_map.size();
-            const size_t dn_ints = dp.dn_map.size();
-            std::copy(dp.gu_map.begin(), dp.gu_map.end(), pinned_dmap);
-            std::copy(dp.dn_map.begin(), dp.dn_map.end(), pinned_dmap + gu_ints);
-            ds41_check(cudaMemcpyAsync(verify_dmap, pinned_dmap, (gu_ints + dn_ints) * sizeof(int),
+            ds41_check(cudaMemcpyAsync(verify_dmap, pinned_dmap, 2u * dp.gu_ints * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading verify dedup maps");
             const int *d_gu = verify_dmap;
-            const int *d_dn = verify_dmap + gu_ints;
+            const int *d_dn = verify_dmap + dp.gu_ints;
             auto run_phase = [&](int grp_off, int grp_cnt, int asg_off, int asg_cnt) {
                 run_verify_dedup_phase(g, u, d, xh, d_gu, d_dn, grp_off, grp_cnt, asg_off, asg_cnt, limit);
             };

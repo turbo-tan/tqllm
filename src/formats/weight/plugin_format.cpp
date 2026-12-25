@@ -161,22 +161,26 @@ struct PluginPatch final : WeightFormat {
     const WeightFormat * runtime_expert_format() const override {
         return base->runtime_expert_format() == base.get() ? this : base->runtime_expert_format();
     }
+    Mat unwrap(Mat m) const { if (m.fmt == this) m.fmt = base.get(); return m; }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * ids, int n, int topk, bool per,
-                       cudaStream_t s) const override { base->expert_matvec(m, x, y, rows, ids, n, topk, per, s); }
+                       cudaStream_t s) const override { base->expert_matvec(unwrap(m), x, y, rows, ids, n, topk, per, s); }
+    bool has_expert_dedup() const override { return base->has_expert_dedup(); }
+    void expert_matvec_dedup(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * dmap, int groups,
+                             cudaStream_t s) const override {
+        base->expert_matvec_dedup(unwrap(m), x, y, rows, dmap, groups, s);
+    }
+    void expert_matvec_dedup2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
+                              int rows, const int * dmap, int groups, cudaStream_t s) const override {
+        base->expert_matvec_dedup2(unwrap(a), unwrap(b), x, ya, yb, rows, dmap, groups, s);
+    }
     bool has_expert_matvec2() const override { return base->has_expert_matvec2(); }
     bool can_expert_matvec2(const Mat & a, const Mat & b, int rows) const override {
         if (a.fmt != this || b.fmt != this) return false;
-        Mat aa = a, bb = b;
-        aa.fmt = base.get();
-        bb.fmt = base.get();
-        return base->can_expert_matvec2(aa, bb, rows);
+        return base->can_expert_matvec2(unwrap(a), unwrap(b), rows);
     }
     void expert_matvec2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
                         int rows, const int * ids, int n, int topk, cudaStream_t s) const override {
-        Mat pa = a, pb = b;
-        if (pa.fmt == this) pa.fmt = base.get();
-        if (pb.fmt == this) pb.fmt = base.get();
-        base->expert_matvec2(pa, pb, x, ya, yb, rows, ids, n, topk, s);
+        base->expert_matvec2(unwrap(a), unwrap(b), x, ya, yb, rows, ids, n, topk, s);
     }
     int u4h_id() const override { return base->u4h_id(); }
     int expert_kernel_id() const override { return base->expert_kernel_id(); }

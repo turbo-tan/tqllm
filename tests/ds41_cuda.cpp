@@ -972,7 +972,7 @@ void test_dspark_gpu_experts_supported() {
             throw std::runtime_error(std::string("ds41_dspark_gpu_experts_supported mismatch: ") + label);
     };
     check_case({tqllm::GGML_MXFP4}, true, "MXFP4");
-    check_case({tqllm::GGML_X3}, true, "X3");
+    check_case({tqllm::GGML_X3}, tqllm::has_mma_m16n8(), "X3");
     check_case({tqllm::GGML_Q4_K}, true, "Q4_K loader -> K4 runtime");
     check_case({tqllm::GGML_Q5_K}, true, "Q5_K loader -> K5 runtime");
     check_case({tqllm::GGML_Q6_K}, true, "Q6_K loader -> K6 runtime");
@@ -1207,6 +1207,82 @@ void test_hc_pre_rmsnorm_ss_and_mixes() {
     check(cudaFree(d_base)); check(cudaFree(d_xh0)); check(cudaFree(d_xh1)); check(cudaFree(d_ss));
 }
 
+struct SwigluDevBuf {
+    void *p = nullptr;
+    ~SwigluDevBuf() { if (p) cudaFree(p); }
+    template <class T> T *alloc(size_t n) {
+        check(cudaMalloc(&p, n * sizeof(T)));
+        return static_cast<T *>(p);
+    }
+    template <class T> T *up(const std::vector<T> &v) {
+        T *d = alloc<T>(v.size());
+        check(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+        return d;
+    }
+    template <class T> void dn(std::vector<T> &v) const {
+        check(cudaMemcpy(v.data(), p, v.size() * sizeof(T), cudaMemcpyDeviceToHost));
+    }
+};
+
+void test_swiglu_clamp_i32_scaled() {
+    auto swiglu_ref = [](float g, float u, float limit) {
+        if (limit > 1e-6f) {
+            g = std::fmin(g, limit);
+            u = std::fmin(std::fmax(u, -limit), limit);
+        }
+        return (g / (1.0f + std::exp(-g))) * u;
+    };
+    std::mt19937 rng(4242);
+    std::uniform_int_distribution<int32_t> idist(-25000, 25000);
+    std::uniform_real_distribution<float> sdist(0.0002f, 0.0012f);
+
+    // Covers vec4 register-cached (2304), generic >4096 (4224), and unaligned tail (515),
+    // including zero row (r=3) and subnormal-scale negative-gate row (r=4, g=-87, u=0.05 -> silu*u ~ -7e-38).
+    for (int width : {2304, 4224, 515}) {
+        for (float limit : {10.0f, 0.0f}) {
+            const int rows = 7;
+            std::vector<int32_t> hg(size_t(rows) * width), hu(size_t(rows) * width);
+            std::vector<float> hsg(width), hsu(width), hsx(rows);
+            for (int c = 0; c < width; ++c) { hsg[c] = sdist(rng); hsu[c] = sdist(rng); }
+            for (int r = 0; r < rows; ++r) {
+                hsx[r] = (r == 3) ? 0.0f : (r == 4 ? 1.0f : (0.5f + 0.3f * r));
+                for (int c = 0; c < width; ++c) {
+                    if (r == 3) {
+                        hg[size_t(r) * width + c] = 0;
+                        hu[size_t(r) * width + c] = 0;
+                    } else if (r == 4) {
+                        hg[size_t(r) * width + c] = (c == 0) ? int32_t(-87.0f / hsg[c]) : 0;
+                        hu[size_t(r) * width + c] = (c == 0) ? int32_t(0.05f / hsu[c]) : 0;
+                    } else {
+                        hg[size_t(r) * width + c] = idist(rng);
+                        hu[size_t(r) * width + c] = idist(rng);
+                    }
+                }
+            }
+            SwigluDevBuf dg, du, dsg, dsu, dsx, doh;
+            auto *pg = dg.up(hg), *pu = du.up(hu);
+            auto *psg = dsg.up(hsg), *psu = dsu.up(hsu), *psx = dsx.up(hsx);
+            auto *poh = doh.alloc<__half>(size_t(rows) * width);
+
+            tqllm_cuda::ds41_swiglu_clamp_i32_to_half(pg, pu, psg, psu, psx, poh, rows, width, limit, nullptr);
+            check(cudaDeviceSynchronize());
+
+            std::vector<__half> goh(size_t(rows) * width);
+            doh.dn(goh);
+
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < width; ++c) {
+                    const size_t idx = size_t(r) * width + c;
+                    const float ref = swiglu_ref(float(hg[idx]) * hsg[c] * hsx[r], float(hu[idx]) * hsu[c] * hsx[r], limit);
+                    const float fh = __half2float(goh[idx]);
+                    if (!std::isfinite(fh) || std::fabs(fh - ref) > std::fmax(2e-2f, 2e-3f * std::fabs(ref)))
+                        throw std::runtime_error("ds41_swiglu_clamp_i32_to_half mismatch");
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void test_mqa_tc_512();
@@ -1260,6 +1336,7 @@ int main() {
         test_mqa_tc_h32_ckv_f16_and_fused_fp8();
         test_pack_unpack_cand_bits();
         test_hc_pre_rmsnorm_ss_and_mixes();
+        test_swiglu_clamp_i32_scaled();
     } catch (const std::exception &e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

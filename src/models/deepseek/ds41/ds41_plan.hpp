@@ -651,6 +651,14 @@ inline bool ds41_can_verify_tokens(int n, int ring_rows, int sliding_window) {
 // Hit-first deduplicated dispatch maps for multi-token verify (n = 2..kDs41VerifyMax).
 // Compact indices [0..n_hit_asg) belong to resident hit groups and [n_hit_asg..n*K) to miss groups,
 // so gate/up + SwiGLU + down for all resident hits overlap with miss DMA and write directly to down_b[a].
+struct Ds41VerifyDedupCounts {
+    int hit_groups = 0;
+    int miss_groups = 0;
+    int hit_asgs = 0;
+    int miss_asgs = 0;
+    size_t gu_ints = 0;  // == dn_ints == size_t(hit_groups + miss_groups) * kDs41VerifyDedupStride
+};
+
 struct Ds41VerifyDedupPlan {
     std::vector<int> gu_map;
     std::vector<int> dn_map;
@@ -660,72 +668,129 @@ struct Ds41VerifyDedupPlan {
     int miss_asgs = 0;
 };
 
-inline Ds41VerifyDedupPlan ds41_build_verify_dedup_maps(const std::vector<int> &slots,
-                                                        const std::vector<uint8_t> &missed,
-                                                        int n, int K) {
-    Ds41VerifyDedupPlan plan;
+// Zero-allocation hit-first dedup map builder writing straight into caller-owned `dst_gu` / `dst_dn`
+// (when `dst_dn == nullptr`, writes `dn_map` contiguously at `dst_gu + gu_ints` for a single H2D upload).
+// Caller must provide capacity >= n * K * kDs41VerifyDedupStride ints per map (2x when `dst_dn == nullptr`).
+inline Ds41VerifyDedupCounts ds41_fill_verify_dedup_maps(const int *slots, const uint8_t *missed,
+                                                         int n, int K, int *dst_gu, int *dst_dn = nullptr) {
+    Ds41VerifyDedupCounts out{};
+    if (n <= 0 || K <= 0 || n > std::numeric_limits<int>::max() / K || !slots || !missed || !dst_gu) return out;
     const int total = n * K;
-    if (total <= 0 || int(slots.size()) != total || int(missed.size()) != total) return plan;
-    struct Bucket {
-        int slot = -1;
-        bool is_miss = false;
-        std::vector<int> asgs;
-    };
-    std::vector<Bucket> buckets;
-    buckets.reserve(size_t(total));
+    // Stack-backed intrusive bucket list avoids per-bucket heap allocations on verify (total <= 128).
+    constexpr int kStackMax = 128;
+    int s_ints[5 * kStackMax];
+    uint8_t s_miss[kStackMax];
+    std::vector<int> h_ints;
+    std::vector<uint8_t> h_miss;
+    int *buf = s_ints;
+    uint8_t *b_miss = s_miss;
+    if (total > kStackMax) {
+        h_ints.resize(5u * size_t(total));
+        h_miss.resize(size_t(total));
+        buf = h_ints.data();
+        b_miss = h_miss.data();
+    }
+    int *b_slot = buf;
+    int *b_head = buf + total;
+    int *b_tail = buf + 2 * total;
+    int *b_cnt = buf + 3 * total;
+    int *next_asg = buf + 4 * total;
+    int n_buckets = 0;
     for (int a = 0; a < total; ++a) {
         const int sl = slots[size_t(a)];
         if (sl < 0) continue;  // assignment skipped by GPU launch (e.g. executed on CPU host-tier lane)
-        const bool ms = missed[size_t(a)] != 0;
-        Bucket *found = nullptr;
-        for (auto &b : buckets) {
-            if (b.slot == sl && b.is_miss == ms) {
-                found = &b;
+        const uint8_t ms = missed[size_t(a)] != 0 ? 1u : 0u;
+        int bi = -1;
+        for (int i = 0; i < n_buckets; ++i) {
+            if (b_slot[i] == sl && b_miss[i] == ms) {
+                bi = i;
                 break;
             }
         }
-        if (!found) {
-            buckets.push_back({sl, ms, {}});
-            found = &buckets.back();
+        next_asg[a] = -1;
+        if (bi < 0) {
+            bi = n_buckets++;
+            b_slot[bi] = sl;
+            b_miss[bi] = ms;
+            b_head[bi] = b_tail[bi] = a;
+            b_cnt[bi] = 1;
+        } else {
+            next_asg[b_tail[bi]] = a;
+            b_tail[bi] = a;
+            ++b_cnt[bi];
         }
-        found->asgs.push_back(a);
     }
+    int total_groups = 0;
+    for (int i = 0; i < n_buckets; ++i)
+        total_groups += (b_cnt[i] + kDs41VerifyDedupCols - 1) / kDs41VerifyDedupCols;
+    const size_t map_ints = size_t(total_groups) * size_t(kDs41VerifyDedupStride);
+    out.gu_ints = map_ints;
+    if (map_ints == 0) return out;
+    int *gu = dst_gu;
+    int *dn = dst_dn ? dst_dn : (dst_gu + map_ints);
+    std::fill_n(gu, map_ints, 0);
+    std::fill_n(dn, map_ints, 0);
     int compact = 0;
-    auto emit_phase = [&](bool want_miss) {
+    size_t g_pos = 0;
+    auto emit_phase = [&](uint8_t want_miss) {
         int groups = 0, asgs_out = 0;
-        for (const auto &b : buckets) {
-            if (b.is_miss != want_miss) continue;
-            for (size_t off = 0; off < b.asgs.size(); off += size_t(kDs41VerifyDedupCols)) {
-                const int cnt = int(std::min<size_t>(size_t(kDs41VerifyDedupCols), b.asgs.size() - off));
-                const size_t base = plan.gu_map.size();
-                plan.gu_map.resize(base + size_t(kDs41VerifyDedupStride), 0);
-                plan.dn_map.resize(base + size_t(kDs41VerifyDedupStride), 0);
-                plan.gu_map[base + 0] = b.slot;
-                plan.gu_map[base + 1] = cnt;
-                plan.dn_map[base + 0] = b.slot;
-                plan.dn_map[base + 1] = cnt;
+        for (int i = 0; i < n_buckets; ++i) {
+            if (b_miss[i] != want_miss) continue;
+            int cur = b_head[i];
+            int rem = b_cnt[i];
+            while (rem > 0) {
+                const int cnt = std::min(kDs41VerifyDedupCols, rem);
+                const size_t base = g_pos * size_t(kDs41VerifyDedupStride);
+                gu[base + 0] = b_slot[i];
+                gu[base + 1] = cnt;
+                dn[base + 0] = b_slot[i];
+                dn[base + 1] = cnt;
                 for (int c = 0; c < cnt; ++c) {
-                    const int a = b.asgs[off + size_t(c)];
+                    const int a = cur;
+                    cur = next_asg[cur];
                     const int idx = compact++;
-                    plan.gu_map[base + 2 + size_t(c)] = a / K;
-                    plan.gu_map[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = idx;
-                    plan.dn_map[base + 2 + size_t(c)] = idx;
-                    plan.dn_map[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = a;
+                    gu[base + 2 + size_t(c)] = a / K;
+                    gu[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = idx;
+                    dn[base + 2 + size_t(c)] = idx;
+                    dn[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = a;
                 }
+                rem -= cnt;
+                ++g_pos;
                 ++groups;
                 asgs_out += cnt;
             }
         }
         if (want_miss) {
-            plan.miss_groups = groups;
-            plan.miss_asgs = asgs_out;
+            out.miss_groups = groups;
+            out.miss_asgs = asgs_out;
         } else {
-            plan.hit_groups = groups;
-            plan.hit_asgs = asgs_out;
+            out.hit_groups = groups;
+            out.hit_asgs = asgs_out;
         }
     };
-    emit_phase(false);
-    emit_phase(true);
+    emit_phase(0u);
+    emit_phase(1u);
+    return out;
+}
+
+inline Ds41VerifyDedupPlan ds41_build_verify_dedup_maps(const std::vector<int> &slots,
+                                                        const std::vector<uint8_t> &missed,
+                                                        int n, int K) {
+    Ds41VerifyDedupPlan plan;
+    if (n <= 0 || K <= 0 || n > std::numeric_limits<int>::max() / K) return plan;
+    const int total = n * K;
+    if (int(slots.size()) != total || int(missed.size()) != total) return plan;
+    const size_t cap = size_t(total) * size_t(kDs41VerifyDedupStride);
+    plan.gu_map.resize(cap);
+    plan.dn_map.resize(cap);
+    const Ds41VerifyDedupCounts c =
+        ds41_fill_verify_dedup_maps(slots.data(), missed.data(), n, K, plan.gu_map.data(), plan.dn_map.data());
+    plan.gu_map.resize(c.gu_ints);
+    plan.dn_map.resize(c.gu_ints);
+    plan.hit_groups = c.hit_groups;
+    plan.miss_groups = c.miss_groups;
+    plan.hit_asgs = c.hit_asgs;
+    plan.miss_asgs = c.miss_asgs;
     return plan;
 }
 
@@ -1486,6 +1551,50 @@ inline int ds41_super_prefill_step_tokens(int wpos, size_t remaining, int logica
         n = logical_win_cap;
     }
     return n;
+}
+
+enum class Ds41DenseI8Path { None, Direct, Slab };
+
+// In auto mode (--prefill-int8 omitted), enable INT8 dense prefill by default only when the format
+// supports direct straight-to-INT8 dequantization and lacks a native fused quantized GEMM (e.g. EXL3 /
+// GGML_X3: +5% to +10.3% on 2x RTX 3090). Formats that already have a fused GEMM or require 2-pass slab
+// quantization (GGUF K-quants / Q8_0 / IQ1_M: +1% to +2%) stay on FP16 by default to avoid paying the
+// small KLD cost for a marginal gain; pass --prefill-int8 on to opt in.
+inline constexpr bool ds41_dense_i8_auto_worthy(Ds41DenseI8Path path, bool has_fused_gemm) noexcept {
+    return path == Ds41DenseI8Path::Direct && !has_fused_gemm;
+}
+
+// Dense INT8 prefill policy (--prefill-int8 on|off):
+//   0  -> force OFF (100% FP16 dequant_h prefill)
+//   1  -> force ON when hardware supports Int8Gemm (sm_80+)
+//  -1  -> default ON on GPUs where Int8Gemm::default_on() is true (RTX 30/40/50) and the model's dense
+//         projections benefit enough (auto_format_worthy == true)
+inline bool ds41_use_prefill_int8(int prefill_int8, bool i8_supported, bool i8_default_on,
+                                  bool auto_format_worthy = true) noexcept {
+    if (!i8_supported) return false;
+    if (prefill_int8 == 0) return false;
+    if (prefill_int8 == 1) return true;
+    return i8_default_on && auto_format_worthy;
+}
+
+// Format/shape eligibility for DS41 dense INT8 prefill GEMMs (qa, kv, qb, oa, ob, shared_*):
+//   Direct -> format implements straight-to-INT8 dequant_i8() (EXL3, K6T, IQ4N, TQT, TQV, FQ4)
+//   Slab   -> quantized format implements aligned dequant_rows_h() for L2-warm slab -> int8_quant_rows (Q6_K/Q5_K/Q4_K/Q8_0)
+// Float matrices (F32/F16/BF16, is_quantized == false) stay on the FP16/FP32 path.
+inline constexpr Ds41DenseI8Path ds41_dense_i8_path(
+    int rows, int cols, bool is_quantized, int dq_align, bool has_direct_i8) noexcept {
+    constexpr int kMaxI8Cols = std::numeric_limits<int32_t>::max() / (127 * 127);
+    if (!is_quantized || rows <= 0 || cols <= 0 || cols > kMaxI8Cols || (rows % 4) != 0 || (cols % 4) != 0)
+        return Ds41DenseI8Path::None;
+    if (has_direct_i8) {
+        const bool ok = dq_align > 0 ? ((rows % dq_align) == 0) : ((cols % 32) == 0);
+        return ok ? Ds41DenseI8Path::Direct : Ds41DenseI8Path::None;
+    }
+    return (dq_align > 0 && (rows % dq_align) == 0) ? Ds41DenseI8Path::Slab : Ds41DenseI8Path::None;
+}
+
+inline constexpr int ds41_dense_i8_min_tokens(bool has_fused_gemm) noexcept {
+    return has_fused_gemm ? 128 : 64;
 }
 
 }  // namespace tqllm

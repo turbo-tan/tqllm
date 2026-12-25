@@ -245,26 +245,37 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
     const size_t cand_vram_bytes = cand_bits_stride > 0
                                        ? ds41_align256(size_t(plan.super_cap) * size_t(cand_bits_stride))
                                        : 0u;
-    auto align128 = [](size_t v) { return (v + 127u) & ~size_t(127u); };
-    size_t max_layer_dq_halfs = 0;
+    size_t max_layer_dq_bytes = 0;
+    auto mat_layer_dq_bytes = [&](const Mat &m) -> size_t {
+        if (!m.fmt) return 0u;
+        if (dense_i8_eligible(m)) {
+            return ds41_align256(size_t(m.rows) * size_t(m.cols)) +
+                   ds41_align256(size_t(m.rows) * sizeof(float));
+        }
+        return ds41_align256(size_t(m.rows) * size_t(m.cols) * sizeof(__half));
+    };
     if (plan.super_cap > win_cap) {
         for (int l = lo; l < hi; ++l) {
             const auto &lw = local[size_t(l - lo)];
-            size_t dq_h = 0;
-            if (lw.ob.mat.fmt) dq_h += align128(size_t(lw.ob.mat.rows) * size_t(lw.ob.mat.cols));
+            size_t dq_b = 0;
+            dq_b += mat_layer_dq_bytes(lw.ob.mat);
             if (cfg.o_groups == 1) {
-                if (lw.oa.mat.fmt) dq_h += align128(size_t(lw.oa.mat.rows) * size_t(lw.oa.mat.cols));
+                dq_b += mat_layer_dq_bytes(lw.oa.mat);
+            } else if (oa_grouped_i8_eligible(lw)) {
+                const int gw = cfg.n_heads * cfg.head_dim / cfg.o_groups, gr = cfg.o_lora_rank;
+                dq_b += ds41_align256(size_t(cfg.o_groups) * size_t(gr) * size_t(gw)) +
+                        ds41_align256(size_t(cfg.o_groups) * size_t(gr) * sizeof(float));
             } else if (uniform_quant_oa(lw, cfg)) {
                 const int gw = cfg.n_heads * cfg.head_dim / cfg.o_groups, gr = cfg.o_lora_rank;
-                dq_h += align128(size_t(cfg.o_groups) * size_t(gr) * size_t(gw));
+                dq_b += ds41_align256(size_t(cfg.o_groups) * size_t(gr) * size_t(gw) * sizeof(__half));
             }
-            if (lw.qb.mat.fmt) dq_h += align128(size_t(lw.qb.mat.rows) * size_t(lw.qb.mat.cols));
-            if (lw.qa.mat.fmt) dq_h += align128(size_t(lw.qa.mat.rows) * size_t(lw.qa.mat.cols));
-            if (lw.kv.mat.fmt) dq_h += align128(size_t(lw.kv.mat.rows) * size_t(lw.kv.mat.cols));
-            max_layer_dq_halfs = std::max(max_layer_dq_halfs, dq_h);
+            dq_b += mat_layer_dq_bytes(lw.qb.mat);
+            dq_b += mat_layer_dq_bytes(lw.qa.mat);
+            dq_b += mat_layer_dq_bytes(lw.kv.mat);
+            max_layer_dq_bytes = std::max(max_layer_dq_bytes, dq_b);
         }
     }
-    const size_t layer_dq_bytes = max_layer_dq_halfs > 0 ? ds41_align256(max_layer_dq_halfs * sizeof(__half)) : 0u;
+    const size_t layer_dq_bytes = max_layer_dq_bytes;
     const size_t head_avail = plan.h_in_vram ? avail_h_vram : avail_extra_vram;
     size_t extra_vram_ask = plan.dev_bytes + (fit_pipe_dev ? pipe_dev_ask : 0u);
     const bool fit_ckv_f16 =
@@ -366,11 +377,11 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
             }
         }
         if (alloc_ok && fit_layer_dq) {
-            if (try_dev(sp->layer_dq, max_layer_dq_halfs)) {
-                sp->layer_dq_halfs = max_layer_dq_halfs;
+            if (try_dev(sp->layer_dq, layer_dq_bytes)) {
+                sp->layer_dq_bytes = layer_dq_bytes;
             } else {
                 sp->layer_dq = nullptr;
-                sp->layer_dq_halfs = 0;
+                sp->layer_dq_bytes = 0;
             }
         }
         if (alloc_ok && fit_cand_vram) {
@@ -451,7 +462,7 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                 const double cand_vram_mb =
                     sp->cand_in_vram ? (double(size_t(sp->super_cap) * size_t(sp->cand_bits_stride)) / (1024.0 * 1024.0))
                                      : 0.0;
-                const double layer_dq_mb = double(sp->layer_dq_halfs * sizeof(__half)) / (1024.0 * 1024.0);
+                const double layer_dq_mb = double(sp->layer_dq_bytes) / (1024.0 * 1024.0);
                 std::fprintf(stderr,
                              "deepseek41: super_prefill super_cap=%d win_cap=%d h_bf16=%d h_in_vram=%d topk_in_vram=%d "
                              "cand_vram=%d pipe_ready=%d row_async=%d use_down_b=%d ckv_f16_mb=%.1f cand_vram_mb=%.1f "
@@ -845,49 +856,48 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             Ds41AttnLayerCache attn_layer_cache{};
             if (sp.layer_dq && M >= 2) {
                 Ds41Prof::Clock::time_point t_dq = prof.on ? Ds41Prof::Clock::now() : Ds41Prof::Clock::time_point{};
-                size_t dq_off = 0;
-                auto alloc_layer_dq = [&](size_t elems) -> __half * {
-                    const size_t aligned = (elems + 127u) & ~size_t(127u);
-                    if (dq_off + aligned <= sp.layer_dq_halfs) {
-                        __half *out = sp.layer_dq + dq_off;
-                        dq_off += aligned;
-                        return out;
-                    }
-                    return nullptr;
-                };
-                auto dequant_cached = [&](const Mat &m, const __half *&dst) {
+                Ds41SlabBump layer_slab{sp.layer_dq, sp.layer_dq_bytes, 0};
+                auto dequant_cached = [&](const Mat &m, const __half *&dst_h, Ds41I8Mat &dst_i8) {
                     if (!m.fmt) return;
-                    if (__half *p = alloc_layer_dq(size_t(m.rows) * size_t(m.cols))) {
+                    if (dense_i8_eligible(m)) {
+                        dst_i8 = layer_slab.try_dequant_i8(*this, m);
+                        if (dst_i8) return;
+                    }
+                    if (__half *p = layer_slab.alloc_half(size_t(m.rows) * size_t(m.cols))) {
                         m.fmt->dequant_h(m, p, s());
-                        dst = p;
+                        dst_h = p;
                     }
                 };
-                dequant_cached(w.ob.mat, attn_layer_cache.ob_dq);
+                dequant_cached(w.ob.mat, attn_layer_cache.ob_dq, attn_layer_cache.ob_i8);
                 if (cfg.o_groups == 1) {
                     const __half *p = nullptr;
-                    dequant_cached(w.oa.mat, p);
+                    dequant_cached(w.oa.mat, p, attn_layer_cache.oa_i8);
                     if (p) {
                         layer_oa_dq.push_back(p);
                         attn_layer_cache.oa_dq = layer_oa_dq.data();
                     }
                 } else if (uniform_quant_oa(w, cfg)) {
-                    const int gw = cfg.n_heads * D / cfg.o_groups, gr = cfg.o_lora_rank;
-                    const size_t g_elems = size_t(gr) * size_t(gw);
-                    __half *contig = alloc_layer_dq(size_t(cfg.o_groups) * g_elems);
-                    if (contig) {
-                        layer_oa_dq.assign(size_t(cfg.o_groups), nullptr);
-                        for (int g = 0; g < cfg.o_groups; ++g) {
-                            __half *p = contig + size_t(g) * g_elems;
-                            w.oa.groups[size_t(g)].fmt->dequant_h(w.oa.groups[size_t(g)], p, s());
-                            layer_oa_dq[size_t(g)] = p;
+                    if (oa_grouped_i8_eligible(w)) {
+                        attn_layer_cache.oa_i8 = layer_slab.try_dequant_oa_grouped_i8(*this, w);
+                    }
+                    if (!attn_layer_cache.oa_i8) {
+                        const int gw = cfg.n_heads * D / cfg.o_groups, gr = cfg.o_lora_rank;
+                        const size_t g_elems = size_t(gr) * size_t(gw);
+                        if (__half *contig = layer_slab.alloc_half(size_t(cfg.o_groups) * g_elems)) {
+                            layer_oa_dq.assign(size_t(cfg.o_groups), nullptr);
+                            for (int g = 0; g < cfg.o_groups; ++g) {
+                                __half *p = contig + size_t(g) * g_elems;
+                                w.oa.groups[size_t(g)].fmt->dequant_h(w.oa.groups[size_t(g)], p, s());
+                                layer_oa_dq[size_t(g)] = p;
+                            }
+                            attn_layer_cache.oa_dq = layer_oa_dq.data();
+                            attn_layer_cache.oa_dq_contiguous = true;
                         }
-                        attn_layer_cache.oa_dq = layer_oa_dq.data();
-                        attn_layer_cache.oa_dq_contiguous = true;
                     }
                 }
-                dequant_cached(w.qb.mat, attn_layer_cache.qb_dq);
-                dequant_cached(w.qa.mat, attn_layer_cache.qa_dq);
-                dequant_cached(w.kv.mat, attn_layer_cache.kv_dq);
+                dequant_cached(w.qb.mat, attn_layer_cache.qb_dq, attn_layer_cache.qb_i8);
+                dequant_cached(w.qa.mat, attn_layer_cache.qa_dq, attn_layer_cache.qa_i8);
+                dequant_cached(w.kv.mat, attn_layer_cache.kv_dq, attn_layer_cache.kv_i8);
                 sub_tick(sub_prof.attn_dq_ms, t_dq);
             }
 
