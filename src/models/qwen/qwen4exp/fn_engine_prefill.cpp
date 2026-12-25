@@ -1037,7 +1037,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                                                   f_.cp->run.tune.stage, T, f_.chunk);
         const int stage_for_shape = std::max(1, f_.cp->rt.prefill_stage > 0 ? f_.cp->rt.prefill_stage : f_.cp->run.tune.stage);
         // the staging halves are sized for the largest expert block of any layer (prefill_layer): mixed-format files have
-        // bigger blocks in some layers (the first layer's block undercounted staging by 170 MB at 245K)
+        // bigger blocks in some layers (the first layer's block undercounted staging by 170 MB at 245K). Slots of their own
+        // size: the mean of the largest experts, which falls with their number, so the smallest stage counts for every plan
+        const int own_size_stage = std::min(32, std::max(1, f_.cp->run.tune.stage));
         for (int l = 0; l < c.layers; ++l) {
             const auto * ef = tqllm::expert_weight_format(checkpoint.expert_type(l, 0));
             sh.fitq_input_f32 = sh.fitq_input_f32 || (ef && ef->has_expert_a8());
@@ -1046,7 +1048,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             for (int i = 0; i < 6; ++i) blk += lay.piece[i];
             const auto cost = f_.cache->layer_bank_bytes(l);
             const size_t per_exp = (cost.sized && !lay.piece[1] && !lay.piece[3] && !lay.piece[5])
-                ? (tqllm::compact_stage_need(*cost.sized, stage_for_shape) + size_t(stage_for_shape) - 1) / size_t(stage_for_shape)
+                ? (tqllm::compact_stage_need(*cost.sized, own_size_stage) + size_t(own_size_stage) - 1) / size_t(own_size_stage)
                 : std::max(blk, size_t(lay.block)) + 6 * 256 / size_t(stage_for_shape);
             sh.expert_block_bytes = std::max(sh.expert_block_bytes, per_exp);
         }
