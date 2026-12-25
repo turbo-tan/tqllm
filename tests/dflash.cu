@@ -294,6 +294,42 @@ int main() {
         tqllm_cuda::k6_merge_rescore_argmax(static_cast<const uint8_t *>(k6m.p), static_cast<const uint8_t *>(k6m.aux),
                                             k6_tiled, ddx, scr, ncand, k, nc, dout_fus, nullptr);
         const bool ok_merge = host(dout_ref, nc) == host(dout_fus, nc);
+        // bad values: a NaN row in slot 0 never wins, an empty slot is not read, a column without a finite score gives no id
+        const auto good = host(dout_ref, nc);
+        auto cand = host(di, size_t(nc) * 16);
+        std::vector<uint32_t> want(good);
+        const uint32_t bad_row = [&] {
+            uint32_t r = 0;
+            while (std::find(cand.begin(), cand.end(), r) != cand.end()) ++r;
+            return r;
+        }();
+        auto w6n = w6;
+        const __half nan_h = __float2half(std::nanf(""));
+        for (int b = 0; b < k / 256; ++b) std::memcpy(w6n.data() + (size_t(bad_row) * (k / 256) + b) * 210 + 208, &nan_h, 2);
+        auto k6n = tqllm::weight_format(14)->load(std::vector<char>(w6n.begin(), w6n.end()), rows, k,
+            [](const void * h, size_t bytes) { void * p = nullptr; cudaMalloc(&p, bytes); cudaMemcpy(p, h, bytes, cudaMemcpyHostToDevice); return (const void *)p; }, nullptr);
+        for (int c = 0; c < nc; ++c) {
+            uint32_t * row = cand.data() + size_t(c) * 16;
+            if (c == nc - 1) { std::fill(row, row + 16, 0xffffffffu); want[size_t(c)] = 0xffffffffu; continue; }
+            // the best id moves to slot 1, slot 0 gets the NaN row, the last slots are empty
+            row[1] = good[size_t(c)]; row[0] = bad_row;
+            for (int j = 2; j < 16; ++j) if (row[j] == good[size_t(c)] || j >= 12) row[j] = 0xffffffffu;
+        }
+        cudaMemcpy(di, cand.data(), cand.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+        tqllm_cuda::k6_rescore_argmax(static_cast<const uint8_t *>(k6n.p), static_cast<const uint8_t *>(k6n.aux),
+                                      k6_tiled, ddx, di, k, nc, dout_ref, nullptr);
+        verdict("k6_rescore_argmax bad values", cudaDeviceSynchronize() == cudaSuccess && host(dout_ref, nc) == want,
+                "NaN row in slot 0, empty slots, a column without candidates");
+        // NaN input in one column, whole path: no id there, the other columns as before
+        auto xn = xh; for (int j = 0; j < k; ++j) xn[size_t(2) * k + j] = nan_h;
+        cudaMemcpy(ddx, xn.data(), xn.size() * sizeof(__half), cudaMemcpyHostToDevice);
+        const int ncn = tqllm_cuda::u4h_topk16_chunks(dw4, dsm, ddx, rows, k, nc, scr, nullptr, false);
+        tqllm_cuda::k6_merge_rescore_argmax(static_cast<const uint8_t *>(k6m.p), static_cast<const uint8_t *>(k6m.aux),
+                                            k6_tiled, ddx, scr, ncn, k, nc, dout_fus, nullptr);
+        want = good; want[2] = 0xffffffffu;
+        verdict("k6_merge_rescore_argmax NaN column", cudaDeviceSynchronize() == cudaSuccess && host(dout_fus, nc) == want,
+                "no id for the NaN column, the others unchanged");
+        cudaFree(const_cast<void *>(k6n.p)); cudaFree(const_cast<void *>(k6n.aux));
         cudaFree(dw6); cudaFree(ddx); cudaFree(dw8); cudaFree(dsc); cudaFree(dw4); cudaFree(dsm);
         cudaFree(dv); cudaFree(di); cudaFree(dout_ref); cudaFree(dout_fus); cudaFree(scr);
         cudaFree(const_cast<void *>(k6m.p)); cudaFree(const_cast<void *>(k6m.aux));

@@ -88,7 +88,9 @@ __device__ __forceinline__ void k6_rescore_argmax_body(
     __shared__ float sv[16];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
     const int nb = k / 32;
-    const uint32_t ra = cand_row[g], rb = cand_row[g + 8];
+    // an empty slot (0xffffffff: fewer than 16 candidates had a finite score) reads row 0 and is left out below
+    const uint32_t ca = cand_row[g], cb = cand_row[g + 8];
+    const uint32_t ra = ca == 0xffffffffu ? 0u : ca, rb = cb == 0xffffffffu ? 0u : cb;
     const uint32_t NEG1024 = 0xE400E400u;
     float acc[4] = {};
     for (int s0 = warp * 4; s0 < nb; s0 += 32) {
@@ -134,11 +136,12 @@ __device__ __forceinline__ void k6_rescore_argmax_body(
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        float bv = sv[0];
-        uint32_t bi = cand_row[0];
-        for (int j = 1; j < 16; ++j) {
+        // a NaN score never wins; 0xffffffff (an invalid token for the caller) when no candidate is left
+        float bv = -CUDART_INF_F;
+        uint32_t bi = 0xffffffffu;
+        for (int j = 0; j < 16; ++j) {
             const uint32_t id = cand_row[j];
-            if (sv[j] > bv || (sv[j] == bv && id < bi)) bv = sv[j], bi = id;
+            if (id != 0xffffffffu && (sv[j] > bv || (sv[j] == bv && id < bi))) bv = sv[j], bi = id;
         }
         out[c] = bi;
     }
