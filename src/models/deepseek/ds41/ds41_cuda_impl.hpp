@@ -535,19 +535,31 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     } expert_mt_guard;
     bool tiled_experts = false;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, mhc_stream;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev, drip_t0, drip_t1, peer_wait_ev;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, cpu_x_ev, mhc_ready, mhc_done, pos_ev, drip_t0, drip_t1, peer_wait_ev;
     // Owned before `blas` so constructor exception unwind destroys `blas` before freeing its user workspace.
     Ds41Allocation blas_ws_owner;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
+    static constexpr uint64_t kPreGraphKeyValid = 1ull;
+    static constexpr uint64_t kPreGraphKeyIdxIq = 2ull;
+    static constexpr uint64_t kPreGraphKeyCopyCpuX = 4ull;
+    static constexpr int kPreGraphKeyIdxCapShift = 3;
     struct VerifyLayerGraphs {
         GraphSlot<uint64_t> pre[2];
-        GraphSlot<uint64_t> shared;
     };
     struct DecodeLayerGraphs {
         GraphSlot<uint64_t> pre[2];
-        GraphSlot<uint64_t> shared;
         GraphSlot<std::array<const void *, 6>, uint64_t> moe_hit;
         std::array<VerifyLayerGraphs, kDs41VerifyMax - 1> verify;
+        template <class Fn>
+        void for_each_slot(Fn &&fn) {
+            fn(pre[0]);
+            fn(pre[1]);
+            fn(moe_hit);
+            for (auto &vg : verify) {
+                fn(vg.pre[0]);
+                fn(vg.pre[1]);
+            }
+        }
     };
     std::vector<DecodeLayerGraphs> decode_graphs;
     PerLayerGraphRunner layer_graph_runner;
@@ -556,13 +568,28 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     bool decode_graphs_disabled() const noexcept { return layer_graph_runner.disabled(); }
     void set_decode_graphs_disabled(bool v) {
         if (v) {
-            synchronize();
-            clear_decode_graphs();
+            (void) layer_graph_runner.invalidate_slots(
+                s(),
+                [this](auto &&fn) {
+                    for (auto &dg : decode_graphs) dg.for_each_slot(fn);
+                },
+                "before disabling decode graphs");
         }
         layer_graph_runner.set_disabled(v);
     }
+    // Precondition: caller has already drained streams (e.g. PerLayerGraphRunner::Hooks::on_disable or destructor).
     void clear_decode_graphs() noexcept {
         for (auto &dg : decode_graphs) dg = DecodeLayerGraphs{};
+    }
+    void clear_moe_decode_graphs() noexcept {
+        (void) layer_graph_runner.invalidate_slots(
+            s(),
+            [this](auto &&fn) {
+                for (auto &dg : decode_graphs) fn(dg.moe_hit);
+            },
+            "before clearing stale MoE decode graphs",
+            /*force_drain=*/false,
+            /*rethrow_on_fatal=*/false);
     }
     cudaStream_t s() const { return stream.get(); }
     bool drain_streams() noexcept;
@@ -885,6 +912,12 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                                 int *slot_buf, int *asg_buf, int &n_hit, int &n_miss) const;
     void project_experts(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
                          const int *slot_ids, int n, int topk, float limit, __nv_bfloat16 *out_b);
+    bool can_stage_cpu_x(int local_layer, int n) const noexcept {
+        return pinned_cpu_x && cpu_x_ev && cpu_lane_active(local_layer) &&
+               n > 0 && n <= std::min(chunk, HostTierCpuExec::kMaxTokens);
+    }
+    void stage_moe_route_d2h(const __half *xh, int n, bool copy_cpu_x);
+    bool run_graphed_layer_pre(const Ds41Layer &w, int layer, int pos, int n);
     bool can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) const;
     bool can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, int n) const;
     void forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos);
@@ -905,14 +938,14 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     void commit_verify(int k);
     void run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h);
     void run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int n, const __half *xh,
-                               const float *shared_output, bool do_hc_post);
+                               const float *shared_output, bool do_hc_post, bool cpu_x_staged);
     void run_verify_dedup_phase(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
                                 const int *d_gu, const int *d_dn, int grp_off, int grp_cnt,
                                 int asg_off, int asg_cnt, float limit, __nv_bfloat16 *out_down_b = nullptr);
     bool run_moe_cpu_lane(int local_layer, int layer, int n, const __half *xh,
                           const std::vector<int> &req_ids, float limit,
                           const float *shared_output, bool defer_heat, bool do_hc_post,
-                          bool is_prefill_chunk = false);
+                          bool cpu_x_staged, bool is_prefill_chunk = false);
     uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr,
                      bool is_prefill = false, bool need_logits_on_rank0 = true, bool client = false);
     uint32_t prefill_layer_major_window(const uint32_t *ids, int wpos, int n, int widx, bool do_sample,

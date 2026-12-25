@@ -700,7 +700,7 @@ Ds41PrefillBorrow Ds41Cuda::acquire_prefill_work(int win_cap, int cand_stride, s
         const size_t raw_deficit = (need_work + max_temp_bank + kDs41BorrowSpare > free_now)
                                        ? (need_work + max_temp_bank + kDs41BorrowSpare - free_now) : 0;
         const size_t ask_release = std::max(rem_release, raw_deficit);
-        auto ops = bank_loan_ops(*bank);
+        auto ops = banks().loan_ops();
         ops.free_bytes = [] { return device_free_bytes(); };
         ops.remember = [this](int l) {
             return size_t(std::max(0, (size_t(l) < layer_planned_slots.size() && layer_planned_slots[size_t(l)] > 0)

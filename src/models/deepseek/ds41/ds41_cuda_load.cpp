@@ -205,6 +205,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     make_stream(stream, "creating CUDA stream");
     make_stream(miss_stream, "creating expert miss CUDA stream");
     make_event(route_ev, "creating router CUDA event");
+    make_event(cpu_x_ev, "creating CPU-lane input CUDA event");
     make_event(pos_ev, "creating decode position CUDA event");
     if (tp) {
         cudaEvent_t ev = nullptr;
