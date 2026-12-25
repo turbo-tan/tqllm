@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <process.h>
 #include <stdlib.h>
 #include <stdexcept>
@@ -121,7 +122,7 @@ int64_t ReadFile::read_at(void * dst, size_t bytes, uint64_t offset) const {
     }
     return total;
 }
-int64_t ReadFile::read_direct_at(void * dst, size_t bytes, uint64_t offset) const {
+int64_t ReadFile::read_direct_at(void * dst, size_t bytes, uint64_t offset, bool) const {
     return read_at(dst, bytes, offset);
 }
 bool ReadFile::drop_cache(uint64_t, uint64_t) const noexcept { return false; }
@@ -197,6 +198,10 @@ bool unlink_file(const std::string & path) noexcept {
     } catch (...) {
         return false;
     }
+}
+
+void copy_nontemporal(void * dst, const void * src, size_t bytes) noexcept {
+    if (dst && src && bytes > 0 && dst != src) std::memmove(dst, src, bytes);
 }
 
 }  // namespace tqllm::os

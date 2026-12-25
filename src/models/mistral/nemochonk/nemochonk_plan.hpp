@@ -13,12 +13,15 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 namespace tqllm {
@@ -605,6 +608,152 @@ inline HostTierPlan nemochonk_plan_host_tier(size_t host_avail, size_t host_tota
     return plan_host_tier(host_avail, host_total, rank_experts_bytes, model_experts_bytes, local_ranks, world_ranks,
                           min_bytes, chunk_bytes, min_reserve, max_reserve, pt_bytes_per_gib, env, wsl,
                           rank_tier_weight, total_tier_weight, 0, direct_io_supported, high_cap);
+}
+
+// Parse Linux /sys/kernel/mm/transparent_hugepage/defrag text.
+// Returns false only when [defer] or [never] is explicitly active; fails closed (true) for [always],
+// [madvise], [defer+madvise], or empty/unrecognized text (any mode that can synchronously compact MADV_HUGEPAGE).
+inline constexpr bool nemochonk_parse_thp_sync_defrag(std::string_view text) noexcept {
+    const size_t l = text.find('[');
+    if (l == std::string_view::npos) return true;
+    const size_t r = text.find(']', l + 1u);
+    if (r == std::string_view::npos) return true;
+    const std::string_view active = text.substr(l + 1u, r - (l + 1u));
+    return active != "defer" && active != "never";
+}
+
+// Parse Linux /proc/buddyinfo text and sum free bytes in order >= min_order contiguous blocks (>= thp_bytes)
+// across pinnable zones (DMA32, Normal, HighMem; excludes DMA, Movable, and Device).
+// Returns std::nullopt when parameters are invalid or no valid pinnable zone line with counts through min_order exists.
+inline std::optional<uint64_t> nemochonk_parse_buddyinfo_thp_bytes(
+    std::string_view text, uint64_t page_bytes = 4096u,
+    uint64_t thp_bytes = uint64_t(2) << 20) noexcept {
+    if (page_bytes == 0u || (page_bytes & (page_bytes - 1u)) != 0u ||
+        thp_bytes < page_bytes || (thp_bytes & (thp_bytes - 1u)) != 0u) {
+        return std::nullopt;
+    }
+    uint32_t min_order = 0u;
+    while (min_order < 32u && (page_bytes << min_order) < thp_bytes) ++min_order;
+    if (min_order >= 32u || (page_bytes << min_order) != thp_bytes) return std::nullopt;
+
+    auto is_ws = [](char c) noexcept { return c == ' ' || c == '\t'; };
+    uint64_t total = 0u;
+    bool any = false;
+    size_t pos = 0u;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string_view::npos) nl = text.size();
+        std::string_view line = text.substr(pos, nl - pos);
+        pos = (nl < text.size()) ? (nl + 1u) : text.size();
+        while (!line.empty() && (line.back() == '\r' || is_ws(line.back()))) line.remove_suffix(1u);
+
+        size_t i = 0u;
+        while (i < line.size() && is_ws(line[i])) ++i;
+        if (line.size() - i < 4u || line.substr(i, 4u) != "Node") continue;
+        i += 4u;
+        if (i >= line.size() || !is_ws(line[i])) continue;
+        while (i < line.size() && is_ws(line[i])) ++i;
+        const size_t n0 = i;
+        while (i < line.size() && line[i] >= '0' && line[i] <= '9') ++i;
+        if (i == n0 || i >= line.size() || line[i] != ',') continue;
+        ++i;
+        while (i < line.size() && is_ws(line[i])) ++i;
+        if (line.size() - i < 4u || line.substr(i, 4u) != "zone") continue;
+        i += 4u;
+        if (i >= line.size() || !is_ws(line[i])) continue;
+        while (i < line.size() && is_ws(line[i])) ++i;
+        const size_t z0 = i;
+        while (i < line.size() && !is_ws(line[i])) ++i;
+        const std::string_view zone = line.substr(z0, i - z0);
+        if (zone != "DMA32" && zone != "Normal" && zone != "HighMem") continue;
+
+        uint32_t order = 0u;
+        uint64_t line_bytes = 0u;
+        bool bad = false;
+        while (i < line.size()) {
+            while (i < line.size() && is_ws(line[i])) ++i;
+            if (i >= line.size()) break;
+            const size_t t0 = i;
+            while (i < line.size() && !is_ws(line[i])) ++i;
+            uint64_t cnt = 0u;
+            const auto res = std::from_chars(line.data() + t0, line.data() + i, cnt);
+            if (res.ptr != line.data() + i) { bad = true; break; }
+            if (res.ec == std::errc::result_out_of_range) {
+                cnt = std::numeric_limits<uint64_t>::max();
+            } else if (res.ec != std::errc{}) {
+                bad = true;
+                break;
+            }
+            if (order >= min_order && cnt > 0u) {
+                uint64_t add = std::numeric_limits<uint64_t>::max();
+                if (order < 64u && page_bytes <= (std::numeric_limits<uint64_t>::max() >> order)) {
+                    const uint64_t blk_b = page_bytes << order;
+                    if (cnt <= std::numeric_limits<uint64_t>::max() / blk_b) add = cnt * blk_b;
+                }
+                line_bytes = (line_bytes <= std::numeric_limits<uint64_t>::max() - add)
+                                 ? (line_bytes + add)
+                                 : std::numeric_limits<uint64_t>::max();
+            }
+            ++order;
+        }
+        if (bad || order <= min_order) continue;
+        any = true;
+        total = (total <= std::numeric_limits<uint64_t>::max() - line_bytes)
+                    ? (total + line_bytes)
+                    : std::numeric_limits<uint64_t>::max();
+    }
+    if (!any) return std::nullopt;
+    return total;
+}
+
+// Decide whether a Linux HostTier chunk allocation should request 2 MiB THP (MADV_HUGEPAGE).
+// Requires the kernel PMD THP size (`thp_bytes`) to match the 2 MiB mapping/fault stride.
+// Under synchronous THP compaction (defrag=[madvise]/[always]/[defer+madvise]), allows THP whenever
+// /proc/buddyinfo shows >= chunk_bytes + 2 GiB of already-free pinnable 2 MiB buddy blocks, falling back
+// to `avail >= host_ram / 2` when /proc/buddyinfo is unavailable.
+inline constexpr bool nemochonk_should_use_thp(uint64_t chunk_bytes, uint64_t reserve_bytes,
+                                               uint64_t host_avail_bytes, uint64_t host_total_bytes,
+                                               bool sync_defrag,
+                                               std::optional<uint64_t> free_thp_bytes = std::nullopt,
+                                               uint64_t thp_bytes = uint64_t(2) << 20) noexcept {
+    constexpr uint64_t kThpAlign = uint64_t(2) << 20;
+    constexpr uint64_t kAvailMargin = uint64_t(4) << 30;
+    constexpr uint64_t kBuddyMargin = uint64_t(2) << 30;
+    if (thp_bytes != kThpAlign || chunk_bytes < kThpAlign || host_total_bytes <= (uint64_t(32) << 30)) return false;
+    if (host_avail_bytes < kAvailMargin ||
+        host_avail_bytes - kAvailMargin < reserve_bytes ||
+        host_avail_bytes - kAvailMargin - reserve_bytes < chunk_bytes) {
+        return false;
+    }
+    if (!sync_defrag) return true;
+    if (free_thp_bytes) {
+        return *free_thp_bytes >= kBuddyMargin && *free_thp_bytes - kBuddyMargin >= chunk_bytes;
+    }
+    return host_avail_bytes >= host_total_bytes / 2u;
+}
+
+// Available-RAM reserve floor used when attaching elastic HostTier chunks:
+// - Post-startup (drain_idle): 1-chunk hysteresis above `reserve_bytes` to prevent oscillation.
+// - First fit on upstream multi-GPU ranks (`rem_downstream > 0`): leaves each downstream local rank its
+//   minimum viable chunk floor plus 1 chunk of headroom.
+// - First fit on single-GPU or the final local rank (`rem_downstream == 0`): exact `reserve_bytes`
+//   (attach loop itself still checks `avail >= floor + chunk_bytes`).
+inline constexpr size_t nemochonk_host_tier_attach_reserve(
+    size_t reserve_bytes, size_t chunk_bytes, bool fitted_once,
+    size_t rem_downstream, int min_viable_chunks) noexcept {
+    if (chunk_bytes == 0u) return reserve_bytes;
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    size_t extra_chunks = 0u;
+    if (fitted_once) {
+        extra_chunks = 1u;
+    } else if (rem_downstream > 0u) {
+        const size_t per_down = size_t(min_viable_chunks > 0 ? min_viable_chunks : 0) + 1u;
+        if (per_down > kMax / rem_downstream) return kMax;
+        extra_chunks = rem_downstream * per_down;
+    }
+    if (extra_chunks == 0u) return reserve_bytes;
+    if (extra_chunks > (kMax - reserve_bytes) / chunk_bytes) return kMax;
+    return reserve_bytes + extra_chunks * chunk_bytes;
 }
 
 // Whether VRAM covers < 60% of a rank's routed experts (heavy HostTier RAM offload):

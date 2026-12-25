@@ -22,6 +22,7 @@ public:
     int rank() const { return rank_; }
     int world() const { return world_; }
     int local_ranks() const { return local_; }  // ranks on this rank's host (itself included)
+    int local_downstream() const { return local_down_; }  // ranks > rank_ on this rank's host
     // between rank 0 and rank `peer` (a non-zero rank talks to 0 only)
     void send(int peer, const void * p, size_t n);
     void recv(int peer, void * p, size_t n);
@@ -33,7 +34,7 @@ public:
     std::string peer_ip(int r) const;  // rank 0: the address rank r connected from
 private:
     std::intptr_t fd_of(int peer) const;
-    int rank_ = 0, world_ = 1, local_ = 1;
+    int rank_ = 0, world_ = 1, local_ = 1, local_down_ = 0;
     std::vector<std::intptr_t> fd_;  // sockets by rank (-1: none)
 };
 }  // namespace tqllm

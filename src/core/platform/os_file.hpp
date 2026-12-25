@@ -55,7 +55,9 @@ public:
     int64_t read_at(void * dst, size_t bytes, uint64_t offset) const;
     // Positioned read bypassing the OS page cache (O_DIRECT on Linux with aligned bounce fallback);
     // falls back to read_at() + inward drop_cache() where direct I/O is unavailable.
-    int64_t read_direct_at(void * dst, size_t bytes, uint64_t offset) const;
+    // Set `nontemporal = true` only when writing directly into cold destination slots (e.g., pinned HostTier)
+    // to avoid evicting reused thread_local scratch buffers that are read immediately on CPU.
+    int64_t read_direct_at(void * dst, size_t bytes, uint64_t offset, bool nontemporal = false) const;
     // Disable sequential read-ahead for this handle where supported.
     void advise_random() const noexcept;
     // drop the OS page cache for [offset, offset + bytes) (0 bytes: the whole file); false where unsupported
@@ -82,5 +84,11 @@ void write_user_only_atomic(const std::string & dir, const std::string & filenam
 
 // Unlink a regular file if present; returns true when removed.
 bool unlink_file(const std::string & path) noexcept;
+
+// Copy that uses non-temporal streaming stores on large (>= 64 KiB) non-overlapping payloads where supported
+// (x86-64 AVX2) to avoid DDR write-allocate (RFO) and L3 cache pollution during concurrent O_DIRECT I/O.
+// Guarantees global store visibility (sfence) before returning; ignores null/zero/self-copy, and falls back
+// to std::memmove if ranges overlap.
+void copy_nontemporal(void * dst, const void * src, size_t bytes) noexcept;
 
 }  // namespace tqllm::os
