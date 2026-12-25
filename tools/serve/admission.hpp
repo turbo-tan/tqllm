@@ -35,11 +35,12 @@ inline int share_source(int slots, int own_slot, unsigned own, Reuse reuse) {
     return from;
 }
 // The prompt tokens a request reuses in its slot, after another slot lent it a longer kept prefix (lend(from) says whether
-// it did). Asked again only then: each answer compares the whole prompt.
+// it did). Asked again only then: each answer compares the whole prompt. With fewer than kShareGain tokens left to read (a
+// normal next turn) no other slot can hold that much more, so none is asked.
 template <class Reuse, class Lend>
 inline unsigned reuse_after_share(int slots, int own_slot, size_t prompt_tokens, Reuse reuse, Lend lend) {
     const unsigned own = reuse(own_slot);
-    if (prompt_tokens <= kShareGain) return own;
+    if (prompt_tokens <= kShareGain || own > prompt_tokens - kShareGain) return own;
     const int from = share_source(slots, own_slot, own, reuse);
     return from >= 0 && lend(from) ? reuse(own_slot) : own;
 }

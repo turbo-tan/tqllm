@@ -23,13 +23,17 @@ int main() {
         expect(share_source(4, 3, 30000, [&](int o) { return held[o]; }) == -1, "under 4096 tokens more than own: no copy");
         expect(share_source(1, 0, 0, [&](int) { return 99999u; }) == -1, "one slot: nothing to share");
         // what the request reuses in the end; own_asks: whole-prompt comparisons for its own slot
-        unsigned own_now = 0; int own_asks = 0, lends = 0;
+        unsigned own_now = 0; int own_asks = 0, lends = 0, other_asks = 0;
         const auto ask = [&](int slot, size_t tokens, unsigned own, bool lent) {
-            own_now = own; own_asks = lends = 0;
-            return reuse_after_share(4, slot, tokens, [&](int o) { if (o != slot) return held[o]; ++own_asks; return own_now; },
+            own_now = own; own_asks = lends = other_asks = 0;
+            return reuse_after_share(4, slot, tokens, [&](int o) { if (o != slot) { ++other_asks; return held[o]; } ++own_asks; return own_now; },
                                      [&](int from) { ++lends; if (lent) own_now = held[from]; return lent; });
         };
         expect(ask(1, 131000, 130000, true) == 130000 && own_asks == 1 && lends == 0, "a next turn in its own slot: its prefix is compared once");
+        expect(ask(1, 131000, 130950, true) == 130950 && other_asks == 0 && lends == 0, "a normal next turn: no other slot is asked");
+        expect(ask(3, 32000, 27905, true) == 27905 && other_asks == 0, "4095 tokens left to read: no slot can hold 4096 more");
+        expect(ask(3, 32000, 27904, true) == 32000 && other_asks == 3 && lends == 1, "4096 left: the slot that holds all of it lends");
+        expect(ask(3, 100, 100, true) == 100 && other_asks == 0, "a prompt shorter than the gain: nothing asked");
         expect(ask(3, 40000, 0, true) == 32000 && own_asks == 2 && lends == 1, "a lent prefix: asked again, all of it counts");
         expect(ask(3, 40000, 0, false) == 0 && own_asks == 1 && lends == 1, "not lent (the park has no room): its own");
         expect(ask(3, 4096, 0, true) == 0 && lends == 0, "a short prompt never borrows");
