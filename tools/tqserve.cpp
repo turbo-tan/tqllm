@@ -1159,7 +1159,7 @@ int main(int argc, char ** argv) {
                   << ", context=" << slot_context << (np > 1 ? " per slot, slots=" + std::to_string(np) : std::string())
                   << (idle_exit_seconds ? ", idle-exit=" + std::to_string(idle_exit_seconds) + "s" : std::string())
                   << ")\n";
-        if (!scheduler && model.idle_pending()) ahead_worker.post_drain();
+        if (!scheduler) ahead_worker.look_for_work();
 
         IdleWatch idle{idle_exit_seconds};
         while (running.load(std::memory_order_relaxed)) {

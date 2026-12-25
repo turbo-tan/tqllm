@@ -205,6 +205,9 @@ struct Engine {
         return images.empty() ? share_kept(prompt) : false;
     }
     // While idle: true when background engine work (incremental full-bank expert preloading, K/V compaction) is waiting.
+    // Two rules. The caller holds what guards drain_idle(): tqserve's generation lock, or it is the scheduler's thread; the
+    // answer may read state that a slice writes. And an engine whose next slice cannot get on (no memory to take a loan back)
+    // answers false until that changes: the caller runs slices for as long as this is true.
     virtual bool idle_pending() const { return false; }
     // While idle: issue one bounded slice of background work (expert refills, incremental preload, one K/V block to compact).
     virtual void drain_idle() {}

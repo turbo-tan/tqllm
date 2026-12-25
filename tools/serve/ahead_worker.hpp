@@ -27,6 +27,7 @@ struct AheadWorker {
     // the expected next prompt, rendered and tokenized on this thread (off the reply's path)
     std::function<std::vector<uint32_t>()> next;
     bool drain = false;
+    bool look = false;  // a request ended: run() asks the engine, under the generation lock, whether idle work is left
     int active_requests = 0;  // requests queued on single_slot or running generation: preempt idle slices
     uint64_t posted = 0;  // counts posts: a post or cancel during the rendering makes that rendering stale
     bool stop = false;
@@ -43,20 +44,17 @@ struct AheadWorker {
         ++active_requests;
     }
     void end_request() {
-        bool wake = false;
         {
             std::lock_guard<std::mutex> l(m);
             if (active_requests > 0) --active_requests;
-            if (active_requests == 0) {
-                if (!drain && !stop && running.load(std::memory_order_relaxed) &&
-                    !context_lost() && model.idle_pending()) {
-                    drain = true;
-                    ++posted;
-                }
-                wake = drain;
-            }
+            if (active_requests > 0) return;
+            look = true;
         }
-        if (wake) cv.notify_all();
+        cv.notify_all();
+    }
+    void look_for_work() {  // ask the engine once, as after a request
+        { std::lock_guard<std::mutex> l(m); look = true; }
+        cv.notify_all();
     }
     struct RequestGuard {
         AheadWorker & w;
@@ -82,7 +80,7 @@ struct AheadWorker {
         for (;;) {
             {
                 std::unique_lock<std::mutex> l(m);
-                cv.wait(l, [&] { return stop || (drain && active_requests == 0); });
+                cv.wait(l, [&] { return stop || ((drain || look) && active_requests == 0); });
                 if (stop) return;
             }
             std::vector<uint32_t> p;
@@ -94,20 +92,23 @@ struct AheadWorker {
             } catch (const std::exception & e) {
                 std::cerr << "tqserve: next prompt for the idle prefill: " << e.what() << "\n";
             }
-            bool more_idle = false;
+            bool more_idle = false, asked = false;
             {
                 std::lock_guard<std::mutex> g(generation);
                 {
                     std::lock_guard<std::mutex> l(m);
-                    if (!drain || posted != mine || active_requests > 0) continue;  // a request came first, or a newer reply was posted
+                    if (posted != mine || active_requests > 0) continue;  // a request came first, or a newer reply was posted
+                    asked = drain;
                     next = nullptr;
-                    drain = false;
+                    drain = look = false;
                 }
                 if (!running.load(std::memory_order_relaxed) || context_lost() || !model.available()) continue;
                 try {
-                    model.select_slot(0);
-                    model.drain_idle();
-                    more_idle = model.idle_pending();
+                    if (asked || model.idle_pending()) {
+                        model.select_slot(0);
+                        model.drain_idle();
+                        more_idle = model.idle_pending();
+                    }
                     if (!p.empty() && !model.prefill_ahead(0, p)) (void) check_cuda_context();
                 } catch (const std::exception & e) {
                     std::cerr << "tqserve: idle prefill failed: " << e.what() << "\n";

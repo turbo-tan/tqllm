@@ -193,6 +193,10 @@ add_executable(test-lockstep tests/lockstep.cpp)  # multi-GPU layer split: rank 
 target_include_directories(test-lockstep PRIVATE include)
 add_test(NAME lockstep COMMAND test-lockstep)
 set_tests_properties(lockstep PROPERTIES LABELS cpu)
+add_executable(test-ahead-worker tests/ahead_worker.cpp)  # the server's work between two requests: when the engine is asked, on a fake model
+target_link_libraries(test-ahead-worker PRIVATE Threads::Threads)
+add_test(NAME ahead-worker COMMAND test-ahead-worker)
+set_tests_properties(ahead-worker PROPERTIES LABELS cpu)
 add_executable(test-prompt-park tests/prompt_park.cpp)  # kept prompt states outside the slots: TPark rules
 add_test(NAME prompt-park COMMAND test-prompt-park)
 set_tests_properties(prompt-park PROPERTIES LABELS cpu)
