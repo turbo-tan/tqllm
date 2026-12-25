@@ -365,7 +365,7 @@ void test_x3_cublas_and_super_admit_plan() {
     constexpr double kNanD = std::numeric_limits<double>::quiet_NaN();
     check(ds41_expert_cublas_min_tokens(/*mmq_supported=*/false, /*native_expert_gemm=*/true) == kInf &&
           ds41_expert_cublas_min_tokens(/*mmq_supported=*/true, /*native_expert_gemm=*/true) == kInf,
-          "ds41_expert_cublas_min_tokens keeps native grouped formats (X3 window / A8) off cuBLAS");
+          "ds41_expert_cublas_min_tokens keeps native grouped formats (X3 window) off cuBLAS");
     check(ds41_expert_cublas_min_tokens(/*mmq_supported=*/true, /*native_expert_gemm=*/false) == 512 &&
           ds41_expert_cublas_min_tokens(/*mmq_supported=*/false, /*native_expert_gemm=*/false) == 256,
           "ds41_expert_cublas_min_tokens preserves 512 (MMQ) and 256 (non-MMQ/x3v) thresholds");
@@ -408,6 +408,15 @@ void test_x3_cublas_and_super_admit_plan() {
           ds41_plan_super_admit_cap(100, 100.0, 0.05, kSlotB) == 1u &&
           ds41_plan_super_admit_cap(1000, 100.0, 100.0, kSlotB) == 180u,
           "ds41_plan_super_admit_cap handles disk_gbps fallbacks and [0.2, 32.0] clamps");
+    // Multi-rank local drive sharing (--split layer): divide machine disk_gbps by local_ranks (>= 1).
+    check(ds41_plan_super_admit_cap(180, 18.0, 4.0, kSlotB, /*local_ranks=*/0) == 4u &&
+          ds41_plan_super_admit_cap(180, 18.0, 4.0, kSlotB, /*local_ranks=*/-2) == 4u &&
+          ds41_plan_super_admit_cap(180, 18.0, 4.0, kSlotB, /*local_ranks=*/2) == 2u &&
+          ds41_plan_super_admit_cap(200, 75.0, 4.5, kSlotB, /*local_ranks=*/2) == 9u &&
+          ds41_plan_super_admit_cap(100, 100.0, 0.0, kSlotB, /*local_ranks=*/2) == 9u &&
+          ds41_plan_super_admit_cap(100, 100.0, 0.2, kSlotB, /*local_ranks=*/1) == 1u &&
+          ds41_plan_super_admit_cap(100, 100.0, 0.2, kSlotB, /*local_ranks=*/2) == 0u,
+          "ds41_plan_super_admit_cap divides machine disk_gbps by local_ranks when sharing the drive");
 }
 }  // namespace
 

@@ -215,7 +215,7 @@ void exec_prefill_loaded_lot(Ds41Cuda &e, int local_layer, float limit, const __
         const int fid = m.fmt->gemm_f32_id();
         if (e.tiled_experts && tiled_block_bytes(fid) > 0) return INT_MAX;
         if (size_t(rows) * size_t(cols) > e.dequant_half_elems) return INT_MAX;
-        const bool native_gemm = m.fmt->has_native_expert_gemm(m, rows) || m.fmt->has_expert_a8();
+        const bool native_gemm = m.fmt->has_native_expert_gemm(m, rows);
         return ds41_expert_cublas_min_tokens(mmq_supports(fid, cols), native_gemm);
     };
     const int gu_min = std::max(cublas_min_toks(g, 0, F, H), cublas_min_toks(u, 1, F, H));

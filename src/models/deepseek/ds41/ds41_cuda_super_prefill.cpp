@@ -941,8 +941,9 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         miss.emplace_back(counts[size_t(eid)], eid);
                     }
                 }
-                const size_t cap =
-                    ds41_plan_super_admit_cap(miss.size(), rem_gpu_ms, disk_gbps, host_tier->layer_bytes(local_layer));
+                const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
+                const size_t cap = ds41_plan_super_admit_cap(miss.size(), rem_gpu_ms, disk_gbps,
+                                                             host_tier->layer_bytes(local_layer), local_ranks);
                 if (cap == 0u) return;
                 std::partial_sort(miss.begin(), miss.begin() + ptrdiff_t(cap), miss.end(),
                                   [](const auto &a, const auto &b) {
