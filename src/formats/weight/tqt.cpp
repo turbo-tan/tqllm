@@ -66,6 +66,10 @@ struct TqtExpertsTmpl final : WeightFormat {
     void matvec_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t st) const override {
         tqllm_cuda::fnt_matvec_f32(kCode, m.p, s(m), x, y, m.rows, m.cols, n, st);
     }
+    bool has_matvec_f32_rot() const override { return tqllm::has_mma_m16n8(); }
+    void matvec_f32_rot(const Mat & m, const __half * xr, float * y, int n, cudaStream_t st) const override {
+        tqllm_cuda::fnt_matvec_f32_rot(kCode, m.p, s(m), xr, y, m.rows, m.cols, n, st);
+    }
     bool has_expert_matvec() const override { return true; }
     bool has_expert_matvec2() const override { return true; }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * ids, int n, int topk,

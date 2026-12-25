@@ -34,6 +34,8 @@ void fnt_expert_matvec2_swiglu(Trellis, const void * wa, const __half * sca, con
 void fnt_expert_matvec2_rot(Trellis, const void * wa, const __half * sca, const void * wb, const __half * scb, const __half * xr,
                             __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, int experts, const int * ids, int n, int topk, cudaStream_t);
 void fnt_matvec_f32(Trellis, const void * w, const __half * sc, const __half * x, float * y, int rows, int cols, int n, cudaStream_t);
+// fnt_matvec_f32 on inputs rotated by fnt_rot128_rows, the weights read once per 8 rows of x (bit-identical; 128-weight groups, sm_80+)
+void fnt_matvec_f32_rot(Trellis, const void * w, const __half * sc, const __half * xr, float * y, int rows, int cols, int n, cudaStream_t);
 // dedup map (quant_kernels.cuh kDedupStride layout): per column the numbers of fnt_expert_matvec (bit-identical)
 void fnt_expert_dedup(Trellis, const void * w, const __half * sc, const __half * x, __nv_bfloat16 * y, int rows, int cols,
                       const int * dmap, int groups, cudaStream_t);

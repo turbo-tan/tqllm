@@ -29,7 +29,7 @@
 namespace tqllm_cuda {
 
 // one kernel call of a trellis matrix (the public entry points in fnt.cu fill it; each code's .cu runs it)
-enum class TrellisOp { MatvecBf16, MatvecBf16Pair, MatvecBf16PairSwiglu, MatvecF32, Dedup, DedupPair, Grouped, GroupedGateUp, Dequant, DequantRot };
+enum class TrellisOp { MatvecBf16, MatvecBf16Pair, MatvecBf16PairSwiglu, MatvecF32, MatvecF32Rot, Dedup, DedupPair, Grouped, GroupedGateUp, Dequant, DequantRot };
 struct TrellisCall {
     TrellisOp op;
     Trellis t;
@@ -186,7 +186,8 @@ __device__ __forceinline__ void stage_cols(__half * xs, const __half * x, const 
     }
 }
 // work item -> (expert, up to 8 (input row, output row) pairs); MODE 0: assignment a = blockIdx.y (ids, topk; id -1 skipped);
-// 1: dedup map entry; 2: moe_group lists (the expert's tokens 8 at a time)
+// 1: dedup map entry; 2: moe_group lists (the expert's tokens 8 at a time); 3 (PRE_ROT): one matrix, block blockIdx.y takes
+// the up to 8 rows of x from 8 * blockIdx.y (`topk` rows in all), so a verify block reads the weights once
 template <class C, int MODE, class T, bool MIX, bool PRE_ROT = false>
 __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma(BankOf<C> bank,
                                                 const __half * __restrict__ x, T * __restrict__ y, int rows, int cols,
@@ -209,11 +210,24 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma(BankOf<C> bank,
     for (int it = 0; ; ++it) {
         const int item = int(blockIdx.y) + it * int(gridDim.y);
         int expert = 0, total = 0;
-        if (MODE == 0) { if (it > 0) break; expert = ids ? ids[blockIdx.y] : 0; total = 1; }
+        if (MODE == 3) { if (it > 0) break; total = 1; }
+        else if (MODE == 0) { if (it > 0) break; expert = ids ? ids[blockIdx.y] : 0; total = 1; }
         else if (MODE == 1) { if (item >= ngroups) break; const int * e = dmap + int64_t(item) * kDedupStride; expert = e[0]; total = e[0] < 0 ? 0 : e[1]; if (e[0] < 0) break; }
         else { if (item >= experts) break; expert = item; total = counts[item]; }
         const bool bad = MODE == 0 && expert >= experts;  // id -1 returned above
-        if constexpr (PRE_ROT && MODE == 1) {
+        if constexpr (MODE == 3) {
+            static_assert(PRE_ROT, "whole-matrix columns: rotated inputs only");
+            const int c0 = int(blockIdx.y) * 8, nc = min(8, topk - c0);
+            float v[4]; bool valid;
+            bank_pass<C, false, true>(bank, 0, rows, row0, x + int64_t(c0 + (g < nc ? g : 0)) * cols, rows_left, cols, nc, red, v, valid);
+            if (valid) {
+                const int r = rt * 16 + g;
+                const auto put = [&](int col, int rr, float val) {
+                    if (col < nc && rr < rows_left) y[int64_t(c0 + col) * rows + row0 + rr] = out_cast<T>(val);
+                };
+                put(2 * t, r, v[0]); put(2 * t + 1, r, v[1]); put(2 * t, r + 8, v[2]); put(2 * t + 1, r + 8, v[3]);
+            }
+        } else if constexpr (PRE_ROT && MODE == 1) {
             // Full 8-column MMA tile (kDedupCols == 8): zero xs smem, no c0 split loop, weights read once per <= 8 columns
             const int nc = total;
             const int * e = dmap + int64_t(item) * kDedupStride;
@@ -947,6 +961,15 @@ template <class C, int MODE, class T, bool MIX> void launch_mma(const TrellisCal
     kern<<<grid, 256, smem, k.s>>>(bank_of<C>(k), k.x, static_cast<T *>(k.y), k.rows, k.cols, k.experts,
                                    k.ids, k.topk, k.per_expert, k.dmap, k.ngroups, k.counts, k.groups, k.capacity);
 }
+// every row of x (rotated) through one whole matrix, FP32 out: launch_mma<C, 0, float>'s bits
+template <class C> void launch_mma_cols(const TrellisCall & k) {
+    tqllm::require_mma("fnt_matvec_f32_rot");
+    const int RT = 8 / kparts_ng(k.cols / C::G);
+    const dim3 grid(unsigned((k.rows + RT * 16 - 1) / (RT * 16)), (k.gy + 7) / 8);
+    constexpr size_t smem = 8 * 32 * 4 * 4;
+    k_mma<C, 3, float, false, true><<<grid, 256, smem, k.s>>>(bank_of<C>(k), k.x, static_cast<float *>(k.y), k.rows, k.cols, 1,
+                                                              nullptr, int(k.gy), true, nullptr, 0, nullptr, nullptr, 0);
+}
 template <class C, int MODE, bool MIX> void launch_mma2(const TrellisCall & k) {
     if (!tqllm::has_mma_m16n8()) {
         launch_mma<C, MODE, __nv_bfloat16, MIX>(k);
@@ -1044,6 +1067,10 @@ template <class C, bool MIX> void run_code(const TrellisCall & k) {
             break;
         }
         case TrellisOp::MatvecF32: launch_mma<C, 0, float, MIX>(k); break;
+        case TrellisOp::MatvecF32Rot:
+            if constexpr (C::NB == 1) launch_mma_cols<C>(k);  // the TQT codes: the formats dense matrices use
+            else throw std::invalid_argument("trellis: MatvecF32Rot is for 128-weight groups");
+            break;
         case TrellisOp::Dedup: launch_mma<C, 1, __nv_bfloat16, MIX>(k); break;
         case TrellisOp::DedupPair: launch_mma2<C, 1, MIX>(k); break;
         case TrellisOp::Grouped: launch_grouped<C, MIX>(k); break;

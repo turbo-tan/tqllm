@@ -385,6 +385,19 @@ template<class T> struct Device {
         std::vector<T> values(count); ck(cudaMemcpy(values.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost)); return values;
     }
 };
+// y[tokens][rows] = W x[tokens] in as few launches as the format allows. TQT's expert view reads the weights once per row of x in
+// matvec_f32; on inputs rotated here once it reads them once per 8 rows (the same bits, tests/tqt_format.cu).
+inline void matvec_f32_rows(const Mat & m, const __half * x, float * y, int tokens, cudaStream_t s) {
+    if (tokens > 1 && m.fmt->has_matvec_f32_rot()) {
+        Device<__half> xr(size_t(m.cols) * tokens);
+        m.fmt->rot128_rows(x, xr.p, tokens, m.cols, s);
+        m.fmt->matvec_f32_rot(m, xr.p, y, tokens, s);
+        return;
+    }
+    const int step = std::min(tokens, m.fmt->max_exact_cols()); require(step > 0, "invalid native matvec width");
+    for (int base = 0; base < tokens; base += step)
+        m.fmt->matvec_f32(m, x + size_t(base) * m.cols, y + size_t(base) * m.rows, std::min(step, tokens - base), s);
+}
 // a device copy of v, handed over only once uploaded: a put inside a graph capture throws and leaves nothing behind for a
 // cache to keep (Checkpoint::dense_device; tests/graph_capture_alloc.cpp)
 template<class T> std::unique_ptr<Device<T>> device_copy(const std::vector<T> & v) {

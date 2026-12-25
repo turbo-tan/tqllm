@@ -1883,9 +1883,7 @@ public:
                 if (!resident) ck(cudaDeviceSynchronize());
                 return;
             }
-            const int step = std::min(tokens, matrix.fmt->max_exact_cols()); require(step > 0, "invalid native matvec width");
-            for (int base = 0; base < tokens; base += step)
-                matrix.fmt->matvec_f32(matrix, xp + size_t(base) * cols, output + size_t(base) * rows, std::min(step, tokens - base), tokens <= 64 ? stream_ : nullptr);
+            matvec_f32_rows(matrix, xp, output, tokens, tokens <= 64 ? stream_ : nullptr);
             if (!resident) ck(cudaDeviceSynchronize());
             return;
         }
