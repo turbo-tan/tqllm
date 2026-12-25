@@ -1,6 +1,7 @@
 // tqserve's worker for the time between two requests (tools/serve/ahead_worker.hpp) on a fake model, no GPU. The two rules
 // of Engine::idle_pending / drain_idle (src/engine/engine.hpp): the engine is asked only under the generation lock, and an
 // engine that cannot get on says so by idle_pending() == false, so nobody calls it again and again.
+#undef TQLLM_WITH_CUDA  // a CUDA build sets it for every file; this test stays without the CUDA runtime
 #include "../tools/serve/ahead_worker.hpp"
 
 #include <chrono>
