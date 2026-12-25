@@ -1,14 +1,17 @@
 // dflash_tree on a GPU: its first launch must not take GPU memory (a big kernel stack is reserved for every thread the
-// card can hold, and a full card then refuses the launch: #425), and its tree must equal a host best-first walk.
+// card can hold, and a full card then refuses the launch: #425), and its tree must equal a host best-first walk, also when
+// it follows the noise of a sampled request's draws (TreeNoise).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
 
 #include "spec/dflash_kernels.cuh"
+#include "spec/gumbel.hpp"
 
 namespace {
 int failures = 0;
@@ -22,19 +25,39 @@ void ck(cudaError_t e) {
 
 struct Node { double lp; int dep, cand, par; };
 
+// log-probability of each candidate of a lattice row: the softmax of inv_temp * score; with noise, of inv_temp * (score / T
+// + the Gumbel noise of output index `index`), -inf below the cut
+std::vector<double> rate(const float * row, const uint32_t * ids, uint32_t index, float inv_temp, const tqllm_cuda::TreeNoise & w) {
+    const float mx = *std::max_element(row, row + 16);
+    const uint64_t key = tqllm::gumbel_key(w.seed, index);
+    std::vector<double> v(16);
+    for (size_t k = 0; k < 16; ++k) {
+        v[k] = double(row[k] - mx);
+        if (!w.on) continue;
+        const double u = (double(tqllm::gumbel_bits(key, ids[k])) + 0.5) * double(tqllm::kGumbelUnit);
+        v[k] = v[k] * w.inv_temp < w.log_cut ? -std::numeric_limits<double>::infinity() : v[k] * w.inv_temp - std::log(-std::log(u));
+    }
+    const double top = *std::max_element(v.begin(), v.end());
+    double z = 0.0;
+    for (auto & x : v) x = (x - top) * inv_temp, z += std::exp(x);
+    for (auto & x : v) x -= std::log(z);
+    return v;
+}
+
 void host_tree(const std::vector<uint32_t> & idx, const std::vector<float> & score, uint32_t anchor, int B, int budget,
                float inv_temp, float min_prob, std::vector<uint32_t> & tok, std::vector<int> & par, std::vector<int> & dep,
-               std::vector<float> & prob, std::vector<uint32_t> & ctok, std::vector<float> & cprob) {
+               std::vector<float> & prob, std::vector<uint32_t> & ctok, std::vector<float> & cprob,
+               const tqllm_cuda::TreeNoise & w = {}) {
+    auto rows = [&](int d, int cand) {
+        return rate(score.data() + (size_t(d) * 16 + size_t(cand)) * 16, idx.data() + size_t(d) * 16, w.base + uint32_t(d - 1), inv_temp, w);
+    };
     std::vector<Node> pool, tree{{0.0, 0, 0, -1}};
     auto push = [&](int node) {
         const Node p = tree[size_t(node)];
         const int d = p.dep + 1;
         if (d >= B) return;
-        const float * row = score.data() + (size_t(d) * 16 + size_t(p.cand)) * 16;
-        const float mx = *std::max_element(row, row + 16);
-        double z = 0.0;
-        for (int k = 0; k < 16; ++k) z += std::exp(double(row[k] - mx) * inv_temp);
-        for (int k = 0; k < 16; ++k) pool.push_back({p.lp + double(row[k] - mx) * inv_temp - std::log(z), d, k, node});
+        const auto lp = rows(d, p.cand);
+        for (int k = 0; k < 16; ++k) if (std::isfinite(lp[size_t(k)])) pool.push_back({p.lp + lp[size_t(k)], d, k, node});
     };
     push(0);
     while (int(tree.size()) < budget + 1 && !pool.empty()) {
@@ -55,12 +78,9 @@ void host_tree(const std::vector<uint32_t> & idx, const std::vector<float> & sco
     int pred = 0;
     double clp = 0.0;
     for (int d = 1; d <= std::min(budget, B - 1); ++d) {
-        const float * row = score.data() + (size_t(d) * 16 + size_t(pred)) * 16;
-        int best = 0;
-        for (int k = 1; k < 16; ++k) if (row[k] > row[best]) best = k;
-        double z = 0.0;
-        for (int k = 0; k < 16; ++k) z += std::exp(double(row[k] - row[best]) * inv_temp);
-        clp += -std::log(z);
+        const auto lp = rows(d, pred);
+        const int best = int(std::max_element(lp.begin(), lp.end()) - lp.begin());
+        clp += lp[size_t(best)];
         ctok.push_back(idx[size_t(d) * 16 + size_t(best)]);
         cprob.push_back(float(std::exp(clp)));
         pred = best;
@@ -202,6 +222,43 @@ int main() try {
             }
         }
         check(canary_ok, "chain outputs never write past min(budget, B-1)+1 for budgets 0, 1, 3");
+    }
+
+    // A sampled request: siblings are the next likeliest draws, and the best path is the coupled chain.
+    {
+        bool tree_ok = true, prob_ok2 = true, chain_ok2 = true, first_ok = true;
+        for (int trial = 0; trial < 24; ++trial) {
+            for (auto & v : score) v = nd(rng);
+            ck(cudaMemcpy(d_score, score.data(), score.size() * 4, cudaMemcpyHostToDevice));
+            const int budget = 1 + trial % 15;
+            const float T = trial % 2 ? 1.f : 0.6f, sharp = trial % 3 == 2 ? 1.5f : 1.f;
+            const float cut = trial % 4 ? std::log(0.02f) : -std::numeric_limits<float>::infinity();
+            const tqllm_cuda::TreeNoise w{uint64_t(1000 + trial), uint32_t(37 * trial), 1.f / T, cut, true};
+            tqllm_cuda::dflash_tree(d_idx, d_score, d_anchor, B, budget, d_tok, d_par, d_dep, s, sharp, 0.f,
+                                    d_prob, d_ctok, d_cprob, w);
+            ck(cudaStreamSynchronize(s));
+            std::vector<uint32_t> tok(16), ctok(16), coupled(16), want_tok, want_ctok;
+            std::vector<int> par(16), dep(16), want_par, want_dep;
+            std::vector<float> prob(16), want_prob, want_cprob;
+            ck(cudaMemcpy(tok.data(), d_tok, size_t(budget + 1) * 4, cudaMemcpyDeviceToHost));
+            ck(cudaMemcpy(par.data(), d_par, size_t(budget + 1) * 4, cudaMemcpyDeviceToHost));
+            ck(cudaMemcpy(dep.data(), d_dep, size_t(budget + 1) * 4, cudaMemcpyDeviceToHost));
+            ck(cudaMemcpy(prob.data(), d_prob, size_t(budget + 1) * 4, cudaMemcpyDeviceToHost));
+            ck(cudaMemcpy(ctok.data(), d_ctok, size_t(budget + 1) * 4, cudaMemcpyDeviceToHost));
+            tqllm_cuda::dflash_chain_coupled(d_idx, d_score, budget, d_ctok, w.seed, w.base, w.inv_temp, w.log_cut, s);
+            ck(cudaStreamSynchronize(s));
+            ck(cudaMemcpy(coupled.data(), d_ctok, size_t(budget) * 4, cudaMemcpyDeviceToHost));
+            host_tree(idx, score, anchor, B, budget, sharp, 0.f, want_tok, want_par, want_dep, want_prob, want_ctok, want_cprob, w);
+            for (size_t i = 0; i < want_tok.size(); ++i) {
+                tree_ok = tree_ok && tok[i] == want_tok[i] && par[i] == want_par[i] && dep[i] == want_dep[i];
+                prob_ok2 = prob_ok2 && std::fabs(prob[i] - want_prob[i]) < 1e-4f;
+            }
+            for (int i = 0; i < budget; ++i) chain_ok2 = chain_ok2 && ctok[size_t(i) + 1] == coupled[size_t(i)];
+            first_ok = first_ok && tok[1] == coupled[0];
+        }
+        check(tree_ok, "24 trees of sampled requests equal the host walk with the same noise");
+        check(prob_ok2, "their path probabilities match");
+        check(chain_ok2 && first_ok, "their best path is dflash_chain_coupled's");
     }
     return failures ? 1 : 0;
 } catch (const std::exception & e) {

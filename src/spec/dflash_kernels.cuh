@@ -32,9 +32,20 @@ void gather_path(const PathGather * descs, int n, const int * cols, int k, int p
 // Device-side best-first token tree (anchor + up to budget nodes) from the DFlash2 lattice: tok / par / dep for the
 // verify, plus optional cumulative path probabilities (same length as tree) and greedy chain (anchor + up to
 // min(budget, B - 1) tokens) for per-step sizing.
+// noise.on (a sampled request): the target draws output index noise.base + depth - 1 as the Gumbel-max of its own scores with
+// the noise of (seed, index), known before the draft. A candidate then ranks by score / T + that noise, as in
+// dflash_chain_coupled, and its probability is the softmax of inv_temp times those sums: siblings are the next likeliest
+// draws, not the next likeliest tokens. Only which drafts are checked changes, never the output.
+struct TreeNoise {
+    uint64_t seed = 0;
+    uint32_t base = 0;                       // output index of the anchor's draw
+    float inv_temp = 1.f, log_cut = 0.f;     // 1 / T; candidates further below their row's best are left out
+    bool on = false;
+};
 void dflash_tree(const uint32_t * idx, const float * score, const uint32_t * anchor, int B, int budget, uint32_t * tok,
                  int * par, int * dep, cudaStream_t, float inv_temp = 1.f, float min_prob = 0.f,
-                 float * path_prob = nullptr, uint32_t * chain_tok = nullptr, float * chain_prob = nullptr);
+                 float * path_prob = nullptr, uint32_t * chain_tok = nullptr, float * chain_prob = nullptr,
+                 const TreeNoise & noise = {});
 // Device-side greedy chain (want tokens) from the DFlash2 lattice, the same picks as the host chain.
 void dflash_chain(const uint32_t * idx, const float * score, int want, uint32_t * tok, cudaStream_t);
 // Coupled chain for a sampled request: draft i (output index base + i) is the Gumbel-max of score / T + g(gumbel_key(seed,
