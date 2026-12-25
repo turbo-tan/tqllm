@@ -1074,6 +1074,28 @@ static void test_gpu_embd_ple_decode_model_parity(const std::string & gguf_path)
         cudaDeviceSynchronize();
         check(g_mt == r_mt, "gpu embd+ple parity: mtp_batch_multi round " + std::to_string(i) + " bit-identical");
     }
+
+    // Mid-session release_gpu_embd() + bank_epoch bump must drop old graphs and stay bit-identical via host embd fallback.
+    {
+        const size_t rel = gpu_fix.cp->release_gpu_embd();
+        ++gpu_fix.cp->rt.bank_epoch;
+        check(rel > 0 && gpu_fix.cp->gpu_embd() == nullptr, "gpu embd+ple parity: release_gpu_embd freed table");
+        const auto gv1 = gm.step({14, 15})->get();
+        const auto rv1 = rm.step({14, 15})->get();
+        check(bits_eq(gv1, rv1), "gpu embd+ple parity: step after release_gpu_embd bit-identical");
+        const int gmt1 = gm.mtp_batch({14, 15}, gm.res_keep->p);
+        const int rmt1 = rm.mtp_batch({14, 15}, rm.res_keep->p);
+        cudaDeviceSynchronize();
+        check(gmt1 == rmt1, "gpu embd+ple parity: mtp_batch after release_gpu_embd bit-identical");
+        const std::vector<std::vector<int>> btoks_post = {{25, 26}, {35, 36}};
+        const auto gvm = gm.step_multi({&gm, &gm2}, btoks_post)->get();
+        const auto rvm = rm.step_multi({&rm, &rm2}, btoks_post)->get();
+        check(bits_eq(gvm, rvm), "gpu embd+ple parity: step_multi after release_gpu_embd bit-identical");
+        const auto gmm = gm.mtp_batch_multi({&gm, &gm2}, btoks_post, {gm.res_keep->p, gm2.res_keep->p});
+        const auto rmm = rm.mtp_batch_multi({&rm, &rm2}, btoks_post, {rm.res_keep->p, rm2.res_keep->p});
+        cudaDeviceSynchronize();
+        check(gmm == rmm, "gpu embd+ple parity: mtp_batch_multi after release_gpu_embd bit-identical");
+    }
     check(cudaGetLastError() == cudaSuccess, "gpu embd+ple parity: no sticky CUDA error");
     hooks = tqllm::flashnext::GraphTestHooks{};
 }

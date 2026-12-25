@@ -228,6 +228,18 @@ private:
     tqllm::Dflash2Drafter::HeadFn dfl_head();
     void trace_step(int slots, int drafts, const std::vector<std::pair<size_t, std::vector<int>>> & per_slot, const std::vector<int> & slot_ids);
     uint64_t batched_steps_ = 0, serial_steps_ = 0;  // spec_step: one verify pass for all slots / one slot at a time (TQLLM_DEBUG=mem)
+    bool gpu_embd_released_ = false;  // set when GPU token_embd was released under VRAM pressure so regrow_banks can reload it
+    size_t release_gpu_embd_if_loaded(const char * why) {
+        const size_t rel = f_.cp ? f_.cp->release_gpu_embd() : 0;
+        if (!rel) return 0;
+        gpu_embd_released_ = true;
+        ++f_.cp->rt.bank_epoch;
+        if (f_.drafter) f_.drafter->invalidate_graphs();
+        ck(tqllm::trim_device_pool());
+        std::fprintf(stderr, "tqllm: released GPU token_embd (%.0f MB)%s%s\n",
+                     rel / 1048576.0, (why && *why) ? ": " : "", why ? why : "");
+        return rel;
+    }
     SlotState & S() { return slots_[size_t(cur_)]; }
     uint32_t slot_context() const { return context_; }  // Model passes the per-slot context (tqserve: --context / --np)
     // the shared caches copy misses on the active slot's stream

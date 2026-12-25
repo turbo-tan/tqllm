@@ -710,8 +710,8 @@ void gpu_embd_ple_prepare_test() {
     require(!tqllm::flashnext::ple_gpu_pin_fits(size_t(22) << 30, size_t(48) << 30, false, true), "22G copy rejected with <32G headroom");
     require(tqllm::flashnext::ple_gpu_pin_fits(size_t(64) << 10, size_t(512) << 20, false, false), "small fixture fits in 512M");
     require(!tqllm::flashnext::ple_gpu_pin_fits(size_t(100) << 30, size_t(50) << 30, false, false), "avail < bytes safely rejected");
-    require(tqllm::cgroup_available("68719476736\n", "anon 1073741824\nunevictable 21474836480\n") ==
-            (size_t(64) << 30) - (size_t(21) << 30), "cgroup_available subtracts unevictable pinned pages");
+    require(tqllm::cgroup_available("68719476736\n", "anon 1073741824\nunevictable 1073741824\n") ==
+            (size_t(64) << 30) - (size_t(1) << 30), "cgroup_available does not double-count unevictable mlock'd anon");
 
     const auto prefix = std::filesystem::temp_directory_path() / ("tqllm-gpu-tables-" + std::to_string(getpid()));
     const std::string good_path = prefix.string() + "-good.gguf";
@@ -724,6 +724,7 @@ void gpu_embd_ple_prepare_test() {
     write_gpu_tables_fixture(bad_path, tqllm::GGML_F32, tqllm::GGML_Q8_0, true);
 
     char prog[] = "test-gpu-embd-ple-prepare", unused[] = "-";
+    const size_t reg_before = tqllm::registered_file_bytes().load();
     {
         std::string p = good_path;
         char * args[] = {prog, unused, p.data()};
@@ -751,12 +752,25 @@ void gpu_embd_ple_prepare_test() {
         cp.prepare_gpu_ple();
         require(cp.gpu_ple() != nullptr && cp.gpu_ple_type() == tqllm::GGML_Q8_0,
                 "empty TQFN_GPU_PLE must not disable GPU PLE mapping");
+        if (cp.gpu_ple_registered_bytes() > 0) {
+            require(tqllm::registered_file_bytes().load() == reg_before + cp.gpu_ple_registered_bytes(),
+                    "prepare_gpu_ple must account registered file bytes in registered_file_bytes()");
+        }
         unsetenv("TQFN_GPU_PLE");
 
-        // prepare_gpu_embd() loads Q6_K table to VRAM and gathers bit-identically to host gather_rows.
+        // prepare_gpu_embd() loads Q6_K table to VRAM, release_gpu_embd() frees it cleanly, and reload gathers bit-identically.
         cp.prepare_gpu_embd();
-        require(cp.gpu_embd() != nullptr && cp.gpu_embd_type() == tqllm::GGML_Q6_K && cp.gpu_embd_vocab() == 16,
+        require(cp.gpu_embd() != nullptr && cp.gpu_embd_bytes() > 0 &&
+                cp.gpu_embd_type() == tqllm::GGML_Q6_K && cp.gpu_embd_vocab() == 16,
                 "prepare_gpu_embd must activate for Q6_K");
+        const size_t rel_embd = cp.release_gpu_embd();
+        require(rel_embd > 0 && cp.gpu_embd() == nullptr && cp.gpu_embd_bytes() == 0 &&
+                cp.gpu_embd_type() == 0 && cp.gpu_embd_vocab() == 0 && cp.release_gpu_embd() == 0,
+                "release_gpu_embd must free table and reset metadata idempotently");
+        cp.prepare_gpu_embd();
+        require(cp.gpu_embd() != nullptr && cp.gpu_embd_bytes() == rel_embd &&
+                cp.gpu_embd_type() == tqllm::GGML_Q6_K && cp.gpu_embd_vocab() == 16,
+                "prepare_gpu_embd must reload after release_gpu_embd");
         const std::vector<int> tids = {0, 5, 15, 2};
         const std::vector<uint64_t> rows(tids.begin(), tids.end());
         const auto ref_embd = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
@@ -789,6 +803,8 @@ void gpu_embd_ple_prepare_test() {
                 "Checkpoint prepare_gpu_ple Q8_0 gather after discard_source_pages must match host gather_rows bitwise");
         cudaFree(d_meta); cudaFree(d_out); cudaFree(d_toks);
     }
+    require(tqllm::registered_file_bytes().load() == reg_before,
+            "~Checkpoint must restore registered_file_bytes() after cudaHostUnregister");
     require(cudaGetLastError() == cudaSuccess, "~Checkpoint teardown left sticky CUDA error");
 
     // 2) Unsupported embd dtype (F32) and out-of-bounds PLE head (offset + vocab_size > ne[1]) must decline safely.

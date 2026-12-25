@@ -223,6 +223,7 @@ public:
     mutable int gpu_embd_vocab_ = 0;
     mutable uint32_t gpu_embd_type_ = 0;
     mutable void * ple_host_reg_ = nullptr;
+    mutable size_t ple_host_reg_bytes_ = 0;
     mutable const MappedGguf * ple_reg_file_ = nullptr;
     mutable void * ple_host_alloc_ = nullptr;
     mutable const uint8_t * ple_dev_ = nullptr;
@@ -307,7 +308,11 @@ public:
     int trace_layer = 0;
     ~Checkpoint() {
         if (ple_host_reg_ || ple_host_alloc_) cudaDeviceSynchronize();
-        if (ple_host_reg_) { cudaHostUnregister(ple_host_reg_); ple_host_reg_ = nullptr; ple_reg_file_ = nullptr; }
+        if (ple_host_reg_) {
+            cudaHostUnregister(ple_host_reg_);
+            tqllm::unnote_registered_file_bytes(ple_host_reg_bytes_);
+            ple_host_reg_ = nullptr; ple_host_reg_bytes_ = 0; ple_reg_file_ = nullptr;
+        }
         if (ple_host_alloc_) { cudaFreeHost(ple_host_alloc_); ple_host_alloc_ = nullptr; }
         ple_dev_ = nullptr; ple_type_ = 0;
     }
@@ -1060,14 +1065,17 @@ public:
         return draft_vocab_dev_ ? draft_vocab_dev_->p : nullptr;
     }
     const uint8_t * gpu_embd() const { return gpu_embd_ ? gpu_embd_->p : nullptr; }
+    size_t gpu_embd_bytes() const { return gpu_embd_ ? gpu_embd_->count : 0; }
     uint32_t gpu_embd_type() const { return gpu_embd_type_; }
     int gpu_embd_vocab() const { return gpu_embd_vocab_; }
     const uint8_t * gpu_ple() const { return ple_dev_; }
+    size_t gpu_ple_registered_bytes() const { return ple_host_reg_bytes_; }
     uint32_t gpu_ple_type() const { return ple_type_; }
     const tqllm_cuda::PleHashDevice & gpu_ple_hash() const { return ple_hash_cfg_; }
     inline void prepare_gpu_ple() const;
     inline void prepare_gpu_embd(size_t keep_free = 0) const;
-    std::unique_ptr<DraftHeadU4h> pack_verify_u4h(int nr_total, const std::vector<int> * ids, bool use_k3) const {
+    inline size_t release_gpu_embd() const;
+    std::unique_ptr<DraftHeadU4h> pack_verify_u4h(int nr_total, const std::vector<int> * ids, bool use_k3, size_t keep_free = 0) const {
         const auto & f = file("output.weight"); const auto & t = f.file().tensors.at("output.weight");
         const int V = int(t.ne[1]), H = config.hidden;
         const auto raw = f.tensor("output.weight");
@@ -1075,8 +1083,9 @@ public:
         const int alloc_rows = (nr_total + 15) / 16 * 16;
         const size_t wbytes = use_k3 ? size_t(alloc_rows) * (H / 256) * 96 : size_t(alloc_rows) * (H / 2);
         const size_t abytes = use_k3 ? size_t(alloc_rows) * (H / 256) * 20 : size_t(alloc_rows) * (H / 32) * sizeof(__half2);
-        const size_t need = wbytes + abytes + (size_t(1024) << 20);
-        if (tqllm::device_free_bytes() <= need) return nullptr;
+        const size_t keep = std::max(keep_free, size_t(1024) << 20);
+        const size_t fr = tqllm::device_free_bytes();
+        if (fr <= keep || fr - keep < wbytes + abytes) return nullptr;
         const int chunk = std::min(nr_total, 32768);
         auto du = std::make_unique<DraftHeadU4h>();
         du->rows = nr_total;
@@ -1128,7 +1137,7 @@ public:
         ck(cudaDeviceSynchronize());
         return du;
     }
-    void prepare_verify_head() const {
+    void prepare_verify_head(size_t keep_free = 0) const {
         if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || !tqllm::has_mma_m16n8()) return;
         if (config.hidden % 256) return;
         const auto & f = file("output.weight"); const auto & t = f.file().tensors.at("output.weight");
@@ -1138,8 +1147,8 @@ public:
         const char * env = std::getenv("TQFN_VERIFY_HEAD");
         if (env && std::string_view(env) == "0") return;
         const bool use_k3 = !env || std::string_view(env) != "u4h";
-        if (use_k3) { if (!dfl_verify_k3_) dfl_verify_k3_ = pack_verify_u4h(V, nullptr, true); }
-        else { if (!dfl_head_u4h_) dfl_head_u4h_ = pack_verify_u4h(V, nullptr, false); }
+        if (use_k3) { if (!dfl_verify_k3_) dfl_verify_k3_ = pack_verify_u4h(V, nullptr, true, keep_free); }
+        else { if (!dfl_head_u4h_) dfl_head_u4h_ = pack_verify_u4h(V, nullptr, false, keep_free); }
     }
     size_t verify_head_bytes() const {
         if (!dfl_verify_k3_) return 0;

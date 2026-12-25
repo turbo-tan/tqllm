@@ -61,10 +61,15 @@ inline void Checkpoint::prepare_gpu_ple() const {
 
     struct PinGuard {
         void * reg_lo = nullptr;
+        size_t reg_bytes = 0;
         const MappedGguf * reg_file = nullptr;
         void * host_alloc = nullptr;
         void release() noexcept {
-            if (reg_lo) { (void) cudaHostUnregister(reg_lo); reg_lo = nullptr; reg_file = nullptr; }
+            if (reg_lo) {
+                (void) cudaHostUnregister(reg_lo);
+                tqllm::unnote_registered_file_bytes(reg_bytes);
+                reg_lo = nullptr; reg_bytes = 0; reg_file = nullptr;
+            }
             if (host_alloc) { (void) cudaFreeHost(host_alloc); host_alloc = nullptr; }
         }
         ~PinGuard() { release(); }
@@ -84,7 +89,9 @@ inline void Checkpoint::prepare_gpu_ple() const {
                         void * dev_lo = nullptr;
                         if (cudaHostGetDevicePointer(&dev_lo, reinterpret_cast<void *>(lo), 0) == cudaSuccess && dev_lo) {
                             guard.reg_lo = reinterpret_cast<void *>(lo);
+                            guard.reg_bytes = hi - lo;
                             guard.reg_file = &f;
+                            tqllm::note_registered_file_bytes(guard.reg_bytes);
                             dev_ptr = static_cast<uint8_t *>(dev_lo) + (ptr - lo);
                             break;
                         }
@@ -135,9 +142,11 @@ inline void Checkpoint::prepare_gpu_ple() const {
         ple_hash_cfg_ = {config.ple.ngram, config.ple.heads_per_ngram, config.ple.eos, config.ple_dim,
                          ple_hash_dev_->p, ple_hash_dev_->p + m_sz, ple_hash_dev_->p + m_sz + o_sz};
         ple_host_reg_ = guard.reg_lo;
+        ple_host_reg_bytes_ = guard.reg_bytes;
         ple_reg_file_ = guard.reg_file;
         ple_host_alloc_ = guard.host_alloc;
         guard.reg_lo = nullptr;
+        guard.reg_bytes = 0;
         guard.reg_file = nullptr;
         guard.host_alloc = nullptr;
         ple_dev_ = static_cast<const uint8_t *>(dev_ptr);
@@ -167,7 +176,7 @@ inline void Checkpoint::prepare_gpu_embd(size_t keep_free) const {
     const size_t min_keep = tqllm::flashnext::context_keep(tqllm::flashnext::MemShape{}, tqllm::flashnext::MemRun{}).reserve;
     const size_t margin = std::max(keep_free, min_keep);
     const size_t free_b = tqllm::device_free_bytes();
-    if (free_b <= margin || free_b - margin <= raw.size) return;
+    if (free_b <= margin || free_b - margin < raw.size) return;
     try {
         PersistentAlloc keep;
         auto buf = std::make_unique<Device<uint8_t>>(raw.size);
@@ -178,4 +187,14 @@ inline void Checkpoint::prepare_gpu_embd(size_t keep_free) const {
     } catch (const std::exception &) {
         (void) cudaGetLastError();
     }
+}
+
+inline size_t Checkpoint::release_gpu_embd() const {
+    const size_t b = gpu_embd_bytes();
+    if (!b) return 0;
+    ck(cudaDeviceSynchronize());
+    gpu_embd_.reset();
+    gpu_embd_vocab_ = 0;
+    gpu_embd_type_ = 0;
+    return b;
 }
