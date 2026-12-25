@@ -1,4 +1,5 @@
 #include "quant_u4h.cuh"
+#include "common_kernels.cuh"
 
 namespace {
 
@@ -1145,17 +1146,12 @@ void k3_matvec_ids(const uint8_t * w3, const uint8_t * kr, const uint32_t * rid,
     u4h_launch<float, 2>(w3, reinterpret_cast<const __half2 *>(kr), xh, y, rows, k, ncols, s, -1, rid);
 }
 
-__global__ void h_to_bf16_k(const __half * x, __nv_bfloat16 * y, int64_t n) {
-    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __float2bfloat16_rn(__half2float(x[i]));
-}
-
 void h_to_bf16(const __half * x, __nv_bfloat16 * y, int64_t n, cudaStream_t s) {
-    h_to_bf16_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(x, y, n);
+    tqllm_cuda::common::f16_to_bf16(x, y, n, s);
 }
 
 void f32_to_bf16(const float * x, __nv_bfloat16 * y, int64_t n, cudaStream_t s) {
-    f32_to_bf16_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(x, y, n);
+    tqllm_cuda::common::f32_to_bf16(x, y, n, s);
 }
 
 void topk16_big(const float * x, int len, int rows, float * vals, uint32_t * idx, void * scratch, cudaStream_t s) {
