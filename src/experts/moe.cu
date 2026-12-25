@@ -648,6 +648,114 @@ void logits_filter_exp(const float * logits, int V, int n, float temp, float min
     logits_filter_exp_k<<<dim3(bx, unsigned(n)), 256, 0, stream>>>(logits, V, 1.f / temp, delta_thresh,
                                                                    row_max_bits, out_p, out_id, out_count, max_cand);
 }
+__global__ void logits_filter_init_k(int * __restrict__ row_max_bits, int * __restrict__ out_count, int n) {
+    for (int i = int(threadIdx.x); i < n; i += int(blockDim.x)) {
+        row_max_bits[i] = int(0x80000000u);
+        out_count[i] = 0;
+    }
+}
+__global__ void __launch_bounds__(256) logits_filter_exp_packed_k(const float * __restrict__ logits, int V,
+                                                                  const float * __restrict__ d_params,
+                                                                  const int * __restrict__ row_max_bits,
+                                                                  FilterCand * __restrict__ out_cand,
+                                                                  int * __restrict__ out_count, int max_cand) {
+    const int row = blockIdx.y, tid = threadIdx.x, lane = tid & 31;
+    const float inv_temp = d_params[0];
+    const float delta_thresh = d_params[1];
+    const float mx = ord_to_float(row_max_bits[row]);
+    const float cut = mx + delta_thresh;
+    const float * src = logits + int64_t(row) * V;
+    const int stride = int(gridDim.x) * 256;
+    FilterCand * dst = out_cand + int64_t(row) * max_cand;
+    for (int base = int(blockIdx.x) * 256; base < V; base += stride) {
+        const int i = base + tid;
+        const bool in_range = i < V;
+        const float v = in_range ? __ldg(src + i) : 0.f;
+        const bool keep = in_range && (v > cut);
+        const unsigned mask = __ballot_sync(0xffffffffu, keep);
+        if (mask) {
+            int pos0 = 0;
+            if (lane == 0) pos0 = atomicAdd(&out_count[row], __popc(mask));
+            pos0 = __shfl_sync(0xffffffffu, pos0, 0);
+            if (keep) {
+                const int pos = pos0 + __popc(mask & ((1u << lane) - 1u));
+                if (pos < max_cand) dst[pos] = {expf((v - mx) * inv_temp), i};
+            }
+        }
+    }
+}
+__global__ void __launch_bounds__(256) logits_topk_select_k(const FilterCand * __restrict__ in_cand,
+                                                            const int * __restrict__ in_count,
+                                                            const float * __restrict__ d_params,
+                                                            int max_cand, FilterCand * __restrict__ out_topk,
+                                                            int topk_stride) {
+    const int k_want = int(d_params[2]);
+    if (k_want <= 0 || k_want > topk_stride) return;
+    const int row = int(blockIdx.x);
+    const int c = in_count[row];
+    if (c <= 0 || c > max_cand) return;
+    const int tid = int(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+    const FilterCand * src = in_cand + int64_t(row) * max_cand;
+    FilterCand * dst = out_topk + int64_t(row) * topk_stride;
+    // Copy row's filtered candidates into shared memory (4096 * 8 = 32 KB, fits in 48 KB static smem).
+    __shared__ float sp[4096];
+    __shared__ int si[4096];
+    for (int i = tid; i < c; i += 256) {
+        const FilterCand fc = src[i];
+        sp[i] = fc.p;
+        si[i] = fc.id;
+    }
+    __syncthreads();
+    __shared__ float wp[8];
+    __shared__ int wi[8], wx[8];
+    const int take = c < k_want ? c : k_want;
+    for (int t = 0; t < take; ++t) {
+        float bp = -1.f;
+        int bi = 0x7fffffff, bx = -1;
+        for (int i = tid; i < c; i += 256) {
+            const float p = sp[i];
+            const int id = si[i];
+            if (p > bp || (p == bp && id < bi)) { bp = p; bi = id; bx = i; }
+        }
+        for (int d = 16; d; d >>= 1) {
+            const float op = __shfl_xor_sync(0xffffffffu, bp, d);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, d);
+            const int ox = __shfl_xor_sync(0xffffffffu, bx, d);
+            if (op > bp || (op == bp && oi < bi)) { bp = op; bi = oi; bx = ox; }
+        }
+        if (!lane) { wp[warp] = bp; wi[warp] = bi; wx[warp] = bx; }
+        __syncthreads();
+        if (!warp) {
+            float p = lane < 8 ? wp[lane] : -1.f;
+            int id = lane < 8 ? wi[lane] : 0x7fffffff;
+            int ix = lane < 8 ? wx[lane] : -1;
+            for (int d = 4; d; d >>= 1) {
+                const float op = __shfl_xor_sync(0xffffffffu, p, d);
+                const int oi = __shfl_xor_sync(0xffffffffu, id, d);
+                const int ox = __shfl_xor_sync(0xffffffffu, ix, d);
+                if (op > p || (op == p && oi < id)) { p = op; id = oi; ix = ox; }
+            }
+            if (!lane) {
+                dst[t] = {p, id};
+                if (ix >= 0) sp[ix] = -1.f;
+            }
+        }
+        __syncthreads();
+    }
+}
+void logits_filter_exp_packed(const float * logits, int V, int n, const float * d_params,
+                              int * row_max_bits, FilterCand * out_cand, int * out_count, int max_cand, cudaStream_t stream,
+                              FilterCand * out_topk, int topk_stride) {
+    if (!logits || !d_params || !row_max_bits || !out_cand || !out_count || V <= 0 || n <= 0 || max_cand <= 0)
+        throw std::invalid_argument("logits_filter_exp_packed: invalid args");
+    logits_filter_init_k<<<1, 32, 0, stream>>>(row_max_bits, out_count, n);
+    const unsigned bx = unsigned(std::min(64, std::max(1, (V + 255) / 256)));
+    logits_row_max_k<<<dim3(bx, unsigned(n)), 256, 0, stream>>>(logits, V, row_max_bits);
+    logits_filter_exp_packed_k<<<dim3(bx, unsigned(n)), 256, 0, stream>>>(logits, V, d_params, row_max_bits, out_cand, out_count, max_cand);
+    if (out_topk && topk_stride > 0 && max_cand <= 4096) {
+        logits_topk_select_k<<<unsigned(n), 256, 0, stream>>>(out_cand, out_count, d_params, max_cand, out_topk, topk_stride);
+    }
+}
 void moe_topk_slots(const float * logits, const int * slot_of, int * ids, int * slots, float * weights, float * shared_weights,
                     int e, int k, int n, float scale, int tail_r, bool tail_renorm, cudaStream_t stream) {
     if (e <= 0 || e > 1024 || k <= 0 || k > e || n <= 0 || !slot_of || !slots) throw std::invalid_argument("moe_topk_slots: invalid shape");

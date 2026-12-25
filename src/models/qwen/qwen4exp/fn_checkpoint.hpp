@@ -974,6 +974,10 @@ public:
         head_matvec(r->m, rows, input, logits, count, head_step(r->m, count), nullptr);
         tqllm_cuda::argmax_cols(logits, int(r->m.rows), count, d_ids, arg_scr, nullptr);
     }
+    void head_matvec_into(const float * rows, int count, __half * input, float * logits) const {
+        const auto * r = &head_resident();
+        head_matvec(r->m, rows, r->m.fmt->has_a8() ? nullptr : input, logits, count, head_step(r->m, count), nullptr);
+    }
     static void head_matvec_a8(const Mat & m, const float * rows, float * logits, int count, cudaStream_t s);
     static void head_matvec(const Mat & m, const float * rows, __half * half, float * logits, int count, int step, cudaStream_t s) {
         if (count <= 0) return;
