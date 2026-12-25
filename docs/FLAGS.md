@@ -203,7 +203,7 @@ Generated from `config/debug_keys.yaml`.
 | `nc_place_trace` |  | NemoChonk: one stderr line per routed-MoE call with the expert placement (VRAM hit, sync promote, GPU scratch, CPU lane, async promote) for determinism diffs |
 | `profile` |  | spec round phases |
 | `profile_decode` | 1 | with profile_req: the capture covers that request's decode instead of its prefill |
-| `profile_req` | N | cudaProfilerStart at the N-th request's prefill, stop after it (nsys --capture-range=cudaProfilerApi); also times the first LM-head use |
+| `profile_req` | N | cudaProfilerStart at the N-th request's prefill, stop after it (nsys --capture-range=cudaProfilerApi); also times the first LM-head use and logs each request's host times (tqserve: encode, wait, kept prefix; engine: req +) |
 | `gputime` |  | Qwen4 MLX: print GPU timeline covered per decode step (QWEN4_GPU); set MLX_MAX_OPS_PER_BUFFER large; not for scored runs |
 | `opcount` |  | Qwen4 MLX: print graph primitives per decode step (QWEN4_OPS); disables intermediate async_eval, not for scored runs |
 | `q4d_time` |  | Q4MetalDecode: synchronise between bridge phases and print their wall times (Q4D_TIME); not for scored runs |

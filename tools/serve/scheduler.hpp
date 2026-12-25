@@ -398,6 +398,7 @@ private:
                 0.0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - job->queued_at).count());
             job->in_queue_timing = false;
         }
+        const auto admitted_at = std::chrono::steady_clock::now();
         job->reused = std::max(job->reused, reuse_after_share(int(active_.size()), s, job->prompt.size(),
             [&](int o) { return model_.prefix_reuse(o, job->prompt, job->images.spans); },
             [&](int from) {
@@ -405,6 +406,13 @@ private:
                 if (lent && tqllm::debug_on("park")) std::fprintf(stderr, "tqserve: slot %d lends its kept state to slot %d's request\n", from, s);
                 return lent;
             }));
+        static const bool req_log = tqllm::debug_cstr("profile_req") != nullptr;  // the engine's "req +" lines follow
+        if (req_log) {
+            const auto ms = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+            std::fprintf(stderr, "tqserve: req: %zu tokens, prompt encoded in %.2f ms, waited %.2f ms for a slot, kept prefix of %u found in %.2f ms\n",
+                         job->prompt.size(), ms(job->start, job->queued_at), ms(job->queued_at, admitted_at), job->reused,
+                         ms(admitted_at, std::chrono::steady_clock::now()));
+        }
         model_.select_slot(s);
         model_.set_sampling(job->req.temperature, job->req.top_p, job->req.top_k, job->req.seed, job->req.presence_penalty);
         if (!job->req.lora.empty()) model_.set_lora(job->req.lora);
