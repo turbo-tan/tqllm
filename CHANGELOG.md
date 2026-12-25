@@ -107,6 +107,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   its state and its drafters. No change to text or speed is intended.
 
 ### Fixed
+- **Qwen4-35B and Flash-Next (NVIDIA): a NaN score in the exact check of the 16 best tokens could be picked as the next token,** and empty
+  candidate slots read outside the weights. Such a step now reports an error instead (#513, found by @fdematos in the review of #369).
 - **DeepSeek-V4.1 (NVIDIA): short prompts could, rarely, run with the wrong experts when only part of the experts fits on the card.** A prompt
   piece that needed several expert loads reused one upload buffer, and a late GPU copy could read the next load's slot numbers. Each load
   now has its own part of the buffer. (#510)
