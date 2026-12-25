@@ -187,42 +187,39 @@ uint32_t Qwen35Engine::step(uint32_t id, uint32_t pos, bool sample, float * capt
 }
 
 bool Qwen35Engine::cmp_pending() const {
-    if (!kv_cmp || ring_used < 64 || cmp_pos + kCmpBlock > cmp_max) return false;
+    if (!kv_cmp || ring_used < 64 || cmp.end() + kCmpBlock > cmp_max) return false;
     // staged: blocks already in host memory; device-resident: blocks older than the recent exact window
     const int64_t ev = kv_staged ? std::min(int64_t(kv_pool->staged_bytes(true) / size_t(kv_row_bytes(true))),
                                             int64_t(kv_pool->staged_bytes(false) / size_t(kv_row_bytes(false))))
                                  : int64_t(kv_end) - kCmpWindow;
-    return ev >= cmp_pos + kCmpBlock;
+    return ev >= cmp.end() + kCmpBlock;
 }
 
-bool Qwen35Engine::kv_idle_step() {
-    if (!cmp_pending()) return false;
+void Qwen35Engine::cmp_step() {
+    if (!cmp_pending()) return;
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t kr = kv_row_bytes(true), vr = kv_row_bytes(false);
     for (size_t a = 0; a < key_cache.size(); ++a) {
         const int m = kCmpBlock / cmp_r[a];
         const char * sk = kv_staged ? static_cast<const char *>(kv_pool->host_copy(int(a), true)) : static_cast<const char *>(key_cache[a].p);
         const char * sv = kv_staged ? static_cast<const char *>(kv_pool->host_copy(int(a), false)) : static_cast<const char *>(value_cache[a].p);
-        const void * hk = sk + cmp_pos * kr, * hv = sv + cmp_pos * vr;
+        const void * hk = sk + cmp.end() * kr, * hv = sv + cmp.end() * vr;
         int kcod = 0, vcod = 0;
         kvf->compact_codecs(kcod, vcod);
         tqllm_cuda::kv_compact_block(hk, hv, tqllm_cuda::KvCodec(kcod), tqllm_cuda::KvCodec(vcod), kCmpBlock, int(cfg.kvheads), int(cfg.heads), q_ring[a].as<bf16>(), ring_used,
-                                     1.f / std::sqrt(float(cfg.head_dim)), m, int(cmp_pos / cmp_r[a]), cmp_k[a].as<tqllm_cuda::KvStandIn256>(),
+                                     1.f / std::sqrt(float(cfg.head_dim)), m, int(cmp.end() / cmp_r[a]), cmp_k[a].as<tqllm_cuda::KvStandIn256>(),
                                      cmp_v[a].as<tqllm_cuda::KvStandIn256>(), cmp_b[a].as<float>(), cmp_scratch.p, blas, solver, stream, 10, 1e-3f, 0, kRing, ring_end);
     }
-    cmp_pos += kCmpBlock;
-    cmp_upload();
-    ck(cudaStreamSynchronize(stream));
+    cmp.move(cmp.end() + kCmpBlock, [&](int64_t end) { cmp_upload(end); ck(cudaStreamSynchronize(stream)); });
     std::fprintf(stderr, "tqllm: TqCache: positions below %lld compacted %dx (%dx in the middle layers), %.0f ms\n",
-                 (long long)cmp_pos, cmp_r[0], *std::min_element(cmp_r.begin(), cmp_r.end()),
+                 (long long)cmp.end(), cmp_r[0], *std::min_element(cmp_r.begin(), cmp_r.end()),
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-    return cmp_pending();
 }
 
-void Qwen35Engine::cmp_upload() {
-    std::vector<int> ci{int(cmp_pos)};
-    for (int r : cmp_r) ci.push_back(int(cmp_pos / r));
-    const int64_t off[2] = {cmp_pos * kv_row_bytes(true), cmp_pos * kv_row_bytes(false)};
+void Qwen35Engine::cmp_upload(int64_t end) {
+    std::vector<int> ci{int(end)};
+    for (int r : cmp_r) ci.push_back(int(end / r));
+    const int64_t off[2] = {end * kv_row_bytes(true), end * kv_row_bytes(false)};
     ck(cudaMemcpyAsync(d_cmp_i.p, ci.data(), ci.size() * sizeof(int), cudaMemcpyHostToDevice, stream));  // pageable: staged now
     ck(cudaMemcpyAsync(d_stage_off.p, off, sizeof(off), cudaMemcpyHostToDevice, stream));
 }
@@ -830,7 +827,7 @@ void Qwen35Engine::set_penalties(float repeat, float frequency) {
 }
 
 void Qwen35Engine::kv_stage_window(uint32_t pos, int n) {
-    if (kv_cmp && int64_t(pos) < cmp_pos) cmp_reset();  // a new request rewrites the compacted prefix
+    if (kv_cmp) cmp_before(pos);
     if (!kv_pool->stage_ensure(int64_t(pos), int64_t(pos) + n))
         throw std::runtime_error("KV host tail: the device window is smaller than a write block");
     if (kv_cmp) ring_used = std::min(kRing, ring_used + n), ring_end = int((pos + uint32_t(n)) % kRing);
@@ -845,7 +842,7 @@ void Qwen35Engine::kv_stage_window(uint32_t pos, int n) {
 void Qwen35Engine::kv_track(uint32_t pos, int n) {
     if (kv_staged) kv_stage_window(pos, n);
     else if (kv_cmp) {
-        if (int64_t(pos) < cmp_pos) cmp_reset();  // a new request rewrites the compacted prefix
+        cmp_before(pos);
         ring_used = std::min(kRing, ring_used + n), ring_end = int((pos + uint32_t(n)) % kRing);
     }
     kv_end = pos + uint32_t(n);
@@ -925,7 +922,7 @@ void Qwen35Engine::qsa_mass_report(uint32_t attn_i) {
 // the boundary are read from the staging copy) comes back
 std::array<int64_t, 4> Qwen35Engine::stage_plan() const {
     std::array<int64_t, 4> s{int64_t(kv_pool->staged_bytes(true)), int64_t(kv_pool->staged_bytes(false)), 0, 0};
-    if (kv_cmp) s[2] = cmp_pos * int64_t(kv_row_bytes(true)), s[3] = cmp_pos * int64_t(kv_row_bytes(false));
+    if (kv_cmp) s[2] = cmp.end() * int64_t(kv_row_bytes(true)), s[3] = cmp.end() * int64_t(kv_row_bytes(false));
     else if (qsa.tail_off.p && qsa.mode == 1) {
         const int64_t g = int64_t(kv_mem->granule());
         s[2] = std::max<int64_t>(0, s[0] - g), s[3] = std::max<int64_t>(0, s[1] - g);

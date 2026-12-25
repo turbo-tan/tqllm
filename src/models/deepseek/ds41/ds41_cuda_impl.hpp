@@ -354,7 +354,7 @@ struct Ds41IndexScratch {
     size_t ik_f16_halfs = 0;
 };
 
-struct Ds41Cuda final : Engine, MemoryLoans {
+struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
              size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse,
              size_t shared_host_avail = 0, const std::string &draft_model = "", bool dspark_cpu_experts = false,
@@ -368,7 +368,7 @@ struct Ds41Cuda final : Engine, MemoryLoans {
     bool has_dspark() const { return dspark_max_slots > 0; }
     bool has_drafter() const override { return has_dspark(); }
     bool incremental() const override { return true; }
-    bool has_chunked_prefill() const override { return !tp; }
+    ChunkedPrefill * chunked_prefill() override { return tp ? nullptr : this; }
     void spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) override;
     void spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) override;
     bool spec_prefill_step() override;

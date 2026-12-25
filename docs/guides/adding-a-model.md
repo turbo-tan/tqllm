@@ -24,6 +24,10 @@ The engine interface has defaults for everything optional. An engine that serves
 or `spec_begin` / `spec_advance` / `spec_finish` (the engine drafts itself; return `incremental() == true`). Batched
 serving across slots adds `slots`, `select_slot` and `spec_step`. Images add `set_prompt_images`.
 
+What only some engines can do is a small interface of its own in `src/engine/engine.hpp` (`ChunkedPrefill`, `LoraAdapters`,
+`WeightViews`, `ConversationStates`, `Readouts`, `MemoryLoans`). Inherit one and return `this` from its function when your engine has it;
+otherwise write nothing. Work for the time between requests goes into `idle_pending` / `drain_idle`, one short slice a call.
+
 While you work on it, `-DTQLLM_MODELS=<name>` builds Qwen and your model only. That build has no tests, so run the full
 build before the pull request.
 
