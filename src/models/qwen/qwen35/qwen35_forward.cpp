@@ -1884,8 +1884,7 @@ void Qwen35Engine::restore_kept(StateBlob & b, bool take_state) {
         ck(cudaMemcpyAsync(dfl_vc[l].p, h, db, cudaMemcpyHostToDevice, stream)), h += db;
     }
     sync_ck();
-    pc_seq = b.meta.tokens; pc_imgs = b.meta.images;
-    pc_snap = snap;
+    pc_seq = b.meta.tokens; pc_imgs = b.meta.images; pc_snap = snap;
     pc_sys = pc_anchor = 0;  // the rows past the restored ones may belong to the slot's previous conversation
     pc_live = false;
     auto * own = take_state ? std::get_deleter<ParkOwn>(b.parts[1].data) : nullptr;

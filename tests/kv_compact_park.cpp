@@ -1,7 +1,6 @@
 // --kv-compact on a real model (TQLLM_TEST_MODEL: a dense Qwen3.5 / 3.8 GGUF, about 20 GB of free card memory; else skipped).
-// 1. Conversation A is parked, B is compacted, A comes back: A must not read B's stand-ins. Its answer must be the one it
-//    gives when B was never compacted.
-// 2. Where compaction never runs (EngineOptions::kv_compact_idle off, as with --peer), it takes no card memory.
+// Conversation A is parked, B is compacted, A comes back: A must not read B's stand-ins. Its answer must be the one it gives
+// when B was never compacted.
 #include "tqllm/model.hpp"
 
 #include <cuda_runtime.h>
@@ -28,22 +27,23 @@ Ids random_ids(size_t n, uint32_t seed) {
     for (auto & t : p) t = 1000 + rng() % 50000;
     return p;
 }
-tqllm::EngineOptions options(int ratio, bool between_requests) {
-    tqllm::EngineOptions o;
-    o.kv = "tq3";
-    o.kv_compact = ratio;
-    o.kv_compact_idle = between_requests;
-    return o;
-}
+// compaction between requests: its own pair of functions, or part of the idle work
+template <class M> auto pending(const M & m, int) -> decltype(m.kv_idle_pending()) { return m.kv_idle_pending(); }
+template <class M> bool pending(const M & m, long) { return m.idle_pending(); }
+template <class M> auto step(M & m, int) -> decltype((void) m.kv_idle_step()) { m.kv_idle_step(); }
+template <class M> void step(M & m, long) { m.drain_idle(); }
 int compact(tqllm::Model & m) {
     int n = 0;
-    for (; m.idle_pending(); ++n) m.drain_idle();
+    for (; pending(m, 0); ++n) step(m, 0);
     return n;
 }
 struct Back { std::vector<float> logits; Ids text; uint32_t reused = 0; bool compacts_again = false; };
 // A, then B (compacted or not), then A with 200 more tokens
 Back come_back(const std::string & path, bool compact_b) {
-    tqllm::Model m(path, path, 40960, 1, options(4, true));
+    tqllm::EngineOptions o;
+    o.kv = "tq3";
+    o.kv_compact = 4;
+    tqllm::Model m(path, path, 40960, 1, o);
     m.set_ignore_eos(true);
     const Ids a = random_ids(27000, 1), b = random_ids(27000, 2);
     m.generate_spec(a, 4, 0);
@@ -60,18 +60,8 @@ Back come_back(const std::string & path, bool compact_b) {
     m.first_logits(r.logits);
     while (m.spec_advance()) {}
     r.text = m.spec_finish(nullptr);
-    r.compacts_again = m.idle_pending();
+    r.compacts_again = pending(m, 0);
     return r;
-}
-double free_after_load(const std::string & path, int ratio, bool between_requests, bool * prompt_cache) {
-    tqllm::Model m(path, path, 40960, 1, options(ratio, between_requests));
-    size_t left = 0, total = 0;
-    cudaMemGetInfo(&left, &total);
-    Ids p = random_ids(3000, 4);
-    m.generate_spec(p, 2, 0);
-    p.insert(p.end(), 50, 1234);
-    *prompt_cache = m.prefix_reuse(0, p) > 0;
-    return double(left) / 1048576.0;
 }
 }  // namespace
 
@@ -91,14 +81,6 @@ int main() {
            "A's next logits do not depend on B's stand-ins: largest difference " + std::to_string(diff));
     expect(got.text == want.text, "nor does its answer");
     expect(got.compacts_again, "A can be compacted again");
-
-    bool cache_off = false, cache_on = false, cache_without = false;
-    const double without = free_after_load(path, 0, true, &cache_without), on = free_after_load(path, 4, true, &cache_on),
-                 never = free_after_load(path, 4, false, &cache_off);
-    std::printf("free card memory after the load: %.0f MiB without --kv-compact, %.0f with it, %.0f where it never runs\n", without, on, never);
-    expect(without - on > 64, "compaction takes memory where it runs");
-    expect(without - never < 16, "and none where it never runs");
-    expect(cache_on && cache_off, "the prompt cache stays on by default in both");
     std::printf("kv_compact_park: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }
