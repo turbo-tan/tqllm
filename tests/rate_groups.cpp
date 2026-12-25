@@ -20,12 +20,14 @@ struct Tensor { std::string name; uint32_t type; std::vector<uint64_t> ne; std::
 constexpr int kExperts = 7, kCols = 512, kRows = 4;
 const std::string kStack = "blk.0.ffn_down_exps.weight";
 
-void write(const std::string & path, const std::vector<Tensor> & tensors) {
+struct Kv { std::string key; uint32_t type; std::string text; uint16_t num; };  // type 8: text, 2: num
+void write(const std::string & path, const std::vector<Tensor> & tensors, const std::vector<Kv> & more = {}) {
     std::ofstream o(path, std::ios::binary);
     const auto put = [&](auto v) { o.write(reinterpret_cast<const char *>(&v), sizeof v); };
     const auto str = [&](const std::string & s) { put(uint64_t(s.size())); o << s; };
-    o << "GGUF"; put(uint32_t(3)); put(uint64_t(tensors.size())); put(uint64_t(1));
+    o << "GGUF"; put(uint32_t(3)); put(uint64_t(tensors.size())); put(uint64_t(1 + more.size()));
     str("tqllm.fnt.code"); put(uint32_t(8)); str("fnt-c2w16-v1");
+    for (const auto & kv : more) { str(kv.key); put(kv.type); if (kv.type == 8) str(kv.text); else put(kv.num); }
     uint64_t at = 0;
     for (const auto & t : tensors) {
         str(t.name); put(uint32_t(t.ne.size()));
@@ -94,6 +96,24 @@ int main(int argc, char ** argv) {
         const MappedGguf map(path);
         const auto & t = map.file().tensors.at(kStack);
         check(!t.rate_groups && gguf_expert_type(t, 3) == GGML_FNT4G512 && map.tensor(kStack).size == kExperts * expert_bytes(GGML_FNT4G512), "a stack of one rate");
+    }
+    {   // the stack in the second shard: its experts are read from there
+        const std::string base = path.substr(0, path.size() - 5);
+        const std::string shard[2] = {base + "-00001-of-00002.gguf", base + "-00002-of-00002.gguf"};
+        const auto split = [](uint16_t no) { return std::vector<Kv>{{"split.no", 2, "", no}, {"split.count", 2, "", 2}}; };
+        write(shard[0], {{"filler", GGML_I8, {4096}, std::vector<char>(4096, 'x')}}, split(0));
+        write(shard[1], stack(kStack, types, group), split(1));
+        const GgufFile f = gguf_open(shard[0]);
+        const auto & t = f.tensors.at(kStack);
+        for (int e = 0; e < kExperts; ++e)
+            check(f.read(gguf_expert_slice(t, uint64_t(e), kStack)) == payload(types[size_t(group[size_t(e)])], e), "second shard: bytes of expert " + std::to_string(e));
+        for (const auto & s : shard) std::remove(s.c_str());
+    }
+    for (const char * arch : {"qwen4exp", "glm5next"}) {
+        write(path, stack(kStack, types, group), {{"general.architecture", 8, arch, 0}});
+        bool read = true;
+        try { (void) gguf_open_shard(path); } catch (const std::exception &) { read = false; }
+        check(read == (std::string(arch) == "qwen4exp"), std::string("rate groups in a file for ") + arch);
     }
     const auto refused = [&](const char * what, const std::function<void(std::vector<Tensor> &)> & damage) {
         auto t = stack(kStack, types, group);

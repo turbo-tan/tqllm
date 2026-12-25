@@ -8,6 +8,12 @@
 #include <string>
 #include <vector>
 
+// the stored bytes of the stack's largest expert (rate groups: the widest comes first)
+static uint64_t widest_expert(const tqllm::GgufTensor & t) {
+    const auto & stack = t.rate_groups ? t.rate_groups->parts.front() : t;
+    return stack.bytes / stack.ne.at(2);
+}
+
 int main(int argc, char ** argv) {
     try {
         if (argc < 2) throw std::runtime_error("usage: tqmoe-info [--gsq-rco] shard1.gguf [shard2.gguf ...] (metadata only)");
@@ -42,10 +48,11 @@ int main(int argc, char ** argv) {
                     throw std::runtime_error("tensor exceeds shard: " + name);
                 payload += tensor.bytes;
                 if (name.find("_exps.weight") != std::string::npos) {
+                    experts += tensor.bytes;
+                    if (name.substr(name.size() - 7) != ".weight") continue;  // a further rate group, or the group map
                     if (tensor.ne.size() != 3 || tensor.ne[2] != uint64_t(c.experts))
                         throw std::runtime_error("unexpected expert dimensions: " + name);
-                    experts += tensor.bytes;
-                    expert_triplet = std::max(expert_triplet, tensor.bytes / c.experts);
+                    expert_triplet = std::max(expert_triplet, widest_expert(tensor));
                 }
                 if (name == "per_layer_token_embd.weight") ple += tensor.bytes;
             }
@@ -62,7 +69,7 @@ int main(int argc, char ** argv) {
                 if (t.ne[0] != uint64_t(down ? config.expert_ff : config.hidden) ||
                     t.ne[1] != uint64_t(down ? config.hidden : config.expert_ff))
                     throw std::runtime_error("expert shape mismatch: " + p + kind);
-                triplet += t.bytes / config.experts;
+                triplet += widest_expert(t);
             }
             expert_triplet = std::max(expert_triplet, triplet);
         }

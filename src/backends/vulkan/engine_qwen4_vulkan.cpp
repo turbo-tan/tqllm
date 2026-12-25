@@ -234,6 +234,8 @@ public:
                 e.type = t.type; e.cols = uint32_t(t.ne.at(0)); e.rows = uint32_t(t.ne.at(1));
                 if (t.ne.at(2) != uint64_t(experts_) || e.cols != uint32_t(k < 2 ? H : eff_) || e.rows != uint32_t(k < 2 ? eff_ : H))
                     throw std::invalid_argument("qwen4exp expert shape: " + p + parts[k] + " " + gguf_shape_string(t));
+                if (t.rate_groups)
+                    throw std::invalid_argument("not built for Vulkan: " + p + parts[k] + " holds experts at several rates (rate groups); the CUDA engine reads them");
                 if (!vk::iq_type(t.type) && !mat_suffix(t.type))
                     throw std::invalid_argument("not built for Vulkan: " + p + parts[k] + " has weight type " + std::to_string(t.type));
                 e.bytes = row_bytes(e.type, e.cols) * e.rows;

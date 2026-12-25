@@ -226,7 +226,11 @@ GgufTensor gguf_expert_slice(const GgufTensor & t, uint64_t idx, const std::stri
     if (idx >= n_experts)
         throw std::runtime_error(name + ": expert index " + std::to_string(idx) +
                                  " out of range (" + std::to_string(n_experts) + " experts)");
-    if (t.rate_groups) return gguf_expert_slice(t.rate_groups->parts[t.rate_groups->group[idx]], t.rate_groups->index[idx], name);
+    if (t.rate_groups) {
+        GgufTensor s = gguf_expert_slice(t.rate_groups->parts[t.rate_groups->group[idx]], t.rate_groups->index[idx], name);
+        s.file = t.file;  // the shard: named after the groups were joined
+        return s;
+    }
 
     uint64_t blk, bpb;
     if (!gguf_block_layout(t.type, blk, bpb))
@@ -302,7 +306,7 @@ uint32_t gguf_expert_type(const GgufTensor & t, uint64_t idx) {
 }
 
 std::vector<char> GgufFile::read(const GgufTensor & t) const {
-    if (t.rate_groups) throw std::runtime_error("an expert stack with rate groups has no single payload");
+    if (t.rate_groups) throw std::runtime_error("experts at several rates (rate groups): this engine does not read them, the CUDA engine does");
     if (t.make) {
         auto buf = t.make();
         if (buf.size() != t.bytes) throw std::runtime_error("built GGUF tensor byte-count mismatch");
@@ -398,6 +402,8 @@ void attach_rate_groups(GgufFile & f) {
         if (map_name.size() <= suffix.size() || map_name.compare(map_name.size() - suffix.size(), suffix.size(), suffix)) continue;
         const std::string name = map_name.substr(0, map_name.size() - 6);
         const auto bad = [&](const std::string & why) { throw std::runtime_error("GGUF rate groups of " + name + ": " + why); };
+        // the other engines take the stack's type for every expert
+        if (f.has("general.architecture") && f.str("general.architecture") != "qwen4exp") bad("only qwen4exp models can have them");
         const auto base = f.tensors.find(name);
         if (base == f.tensors.end()) bad("the stack itself is not in this shard");
         if (map.type != GGML_I8 || map.ne.size() != 1) bad("the group map is not a 1-D I8 tensor");

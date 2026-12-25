@@ -157,7 +157,7 @@ void MappedGguf::add_row_view(const std::string & name, const std::string & of, 
 GgufBytes MappedGguf::tensor(const std::string & name) const {
     if (const auto it = replaced_.find(name); it != replaced_.end()) return {it->second.data(), it->second.size()};
     const auto & t = file_.tensors.at(name);
-    if (t.rate_groups) throw std::runtime_error("GGUF " + name + ": an expert stack with rate groups has no single payload");
+    if (t.rate_groups) throw std::runtime_error("GGUF " + name + ": experts at several rates (rate groups): this engine does not read them, the CUDA engine does");
     if (folder_) return folder_->bytes(name, t, file_);
     return checked(t);
 }

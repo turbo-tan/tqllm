@@ -3,7 +3,7 @@
 [Documentation](../README.md) / [Project home](../../README.md)
 
 FNT stores Qwen3.8-Flash-Next's routed experts as trellis codes at 2 to 3.5 bits per weight
-([format](../reference/formats.md#fnt-trellis-coded-moe-experts-at-2-to-35-bits-per-weight)). This page makes a file
+([format](../reference/formats.md#fnt-trellis-coded-moe-experts-at-1-to-4-bits-per-weight)). This page makes a file
 from the original Hugging Face weights: every routed-expert tensor of the ISTA-DASLab GSQ-RCO IQ3_XXS file is encoded
 again in FNT, every other tensor (attention, GDN, shared experts, router, embeddings, the n-gram table) is that file's.
 The tool is `tools/convert/qwen4exp/fnt_quant.py`.
