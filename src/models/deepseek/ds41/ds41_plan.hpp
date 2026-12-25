@@ -1488,18 +1488,29 @@ inline int ds41_super_prefill_step_tokens(int wpos, size_t remaining, int logica
     return n;
 }
 
+enum class Ds41DenseI8Path { None, Direct, Slab };
+
+// In auto mode (--prefill-int8 omitted), enable INT8 dense prefill by default only when the format
+// supports direct straight-to-INT8 dequantization and lacks a native fused quantized GEMM (e.g. EXL3 /
+// GGML_X3: +5% to +10.3% on 2x RTX 3090). Formats that already have a fused GEMM or require 2-pass slab
+// quantization (GGUF K-quants / Q8_0 / IQ1_M: +1% to +2%) stay on FP16 by default to avoid paying the
+// small KLD cost for a marginal gain; pass --prefill-int8 on to opt in.
+inline constexpr bool ds41_dense_i8_auto_worthy(Ds41DenseI8Path path, bool has_fused_gemm) noexcept {
+    return path == Ds41DenseI8Path::Direct && !has_fused_gemm;
+}
+
 // Dense INT8 prefill policy (--prefill-int8 on|off):
 //   0  -> force OFF (100% FP16 dequant_h prefill)
 //   1  -> force ON when hardware supports Int8Gemm (sm_80+)
-//  -1  -> default ON on GPUs where Int8Gemm::default_on() is true (RTX 30/40/50)
-inline bool ds41_use_prefill_int8(int prefill_int8, bool i8_supported, bool i8_default_on) noexcept {
+//  -1  -> default ON on GPUs where Int8Gemm::default_on() is true (RTX 30/40/50) and the model's dense
+//         projections benefit enough (auto_format_worthy == true)
+inline bool ds41_use_prefill_int8(int prefill_int8, bool i8_supported, bool i8_default_on,
+                                  bool auto_format_worthy = true) noexcept {
     if (!i8_supported) return false;
     if (prefill_int8 == 0) return false;
     if (prefill_int8 == 1) return true;
-    return i8_default_on;
+    return i8_default_on && auto_format_worthy;
 }
-
-enum class Ds41DenseI8Path { None, Direct, Slab };
 
 // Format/shape eligibility for DS41 dense INT8 prefill GEMMs (qa, kv, qb, oa, ob, shared_*):
 //   Direct -> format implements straight-to-INT8 dequant_i8() (EXL3, K6T, IQ4N, TQT, TQV, FQ4)

@@ -1478,17 +1478,18 @@ void Ds41Cuda::allocate_state() {
     dequant_half_elems = ds41_align256(dequant);
     dequant_half = alloc<__half>(dequant_half_elems);
 
-    const bool use_i8_dense = reference_quant && ds41_use_prefill_int8(
-        prefill_int8_opt, tqllm_cuda::Int8Gemm::supported(), tqllm_cuda::Int8Gemm::default_on());
     bool any_i8_eligible = false;
-    int i8_max_k = 0;
+    bool any_i8_auto_worthy = false;
+    size_t cand_max_w = 0;
+    int cand_max_rows = 0, cand_max_k = 0;
     auto consider_i8 = [&](const Mat &m) {
-        if (dense_i8_path(m) == Ds41DenseI8Path::None) return;
+        const auto path = dense_i8_path(m);
+        if (path == Ds41DenseI8Path::None) return;
         any_i8_eligible = true;
-        if (!use_i8_dense) return;
-        i8_max_w = std::max(i8_max_w, size_t(m.rows) * size_t(m.cols));
-        i8_max_rows = std::max(i8_max_rows, m.rows);
-        i8_max_k = std::max(i8_max_k, m.cols);
+        if (m.fmt && ds41_dense_i8_auto_worthy(path, m.fmt->has_gemm())) any_i8_auto_worthy = true;
+        cand_max_w = std::max(cand_max_w, size_t(m.rows) * size_t(m.cols));
+        cand_max_rows = std::max(cand_max_rows, m.rows);
+        cand_max_k = std::max(cand_max_k, m.cols);
     };
     for (const auto &w : local) {
         for (const Mat *m : {&w.qa.mat, &w.kv.mat, &w.qb.mat, &w.oa.mat, &w.ob.mat,
@@ -1497,8 +1498,21 @@ void Ds41Cuda::allocate_state() {
         }
         for (const Mat &gm : w.oa.groups) consider_i8(gm);
     }
+    const bool i8_default_on = tqllm_cuda::Int8Gemm::default_on();
+    const bool use_i8_dense = reference_quant && ds41_use_prefill_int8(
+        prefill_int8_opt, tqllm_cuda::Int8Gemm::supported(), i8_default_on, any_i8_auto_worthy);
+    int i8_max_k = 0;
+    if (use_i8_dense) {
+        i8_max_w = cand_max_w;
+        i8_max_rows = cand_max_rows;
+        i8_max_k = cand_max_k;
+    }
     if (any_i8_eligible && reference_quant && prefill_int8_opt == 0) {
         std::fprintf(stderr, "deepseek41: layers %d..%d, dense INT8 prefill disabled (--prefill-int8 off); using FP16 path\n",
+                     lo, hi - 1);
+    } else if (any_i8_eligible && reference_quant && prefill_int8_opt < 0 && !any_i8_auto_worthy && i8_default_on) {
+        std::fprintf(stderr,
+                     "deepseek41: layers %d..%d, dense INT8 prefill off by default for this weight format (pass --prefill-int8 on to enable)\n",
                      lo, hi - 1);
     }
     if (use_i8_dense && i8_max_w > 0 && i8_max_rows > 0 && i8_max_k > 0 && capacity >= 64u && dequant_half != nullptr) {

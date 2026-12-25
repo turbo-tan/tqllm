@@ -181,6 +181,8 @@ void test_exl3_direct_and_edge_cases(const std::string &parent_dir) {
         auto &ds = static_cast<Ds41Cuda &>(*eng);
         if (!ref_quant || i8_opt == 0) check(ds.i8_gemm == nullptr, "ref_quant=false or prefill_int8=0 disables Int8Gemm");
         if (ref_quant && i8_opt == 1) check(ds.i8_gemm != nullptr, "prefill_int8=1 enables Int8Gemm on EXL3 dense weights");
+        if (ref_quant && i8_opt < 0 && tqllm_cuda::Int8Gemm::default_on())
+            check(ds.i8_gemm != nullptr, "prefill_int8=auto enables Int8Gemm by default on EXL3 dense weights");
         eng->spec_prefill_begin(prompt, 4, -1);
         if (out_ldq && ds.super_pf_work) *out_ldq = ds.super_pf_work->layer_dq_bytes;
         while (eng->spec_prefill_step()) {}
@@ -189,15 +191,17 @@ void test_exl3_direct_and_edge_cases(const std::string &parent_dir) {
         return eng->spec_finish(nullptr);
     };
 
-    // 1) reference_quant=false guard + short prompt/decode bitwise identity.
+    // 1) reference_quant=false guard, auto-ON check on EXL3, and short prompt/decode bitwise identity.
     {
         std::vector<uint32_t> short_p(12);
         for (size_t i = 0; i < short_p.size(); ++i) short_p[i] = uint32_t((i * 11u + 5u) % V);
-        std::vector<float> lg_nr, lg0, lg1;
+        std::vector<float> lg_nr, lg_auto, lg0, lg1;
         (void)run_eng(g, cfg, short_p, 2048, 1, false, lg_nr);
+        (void)run_eng(g, cfg, short_p, 2048, -1, true, lg_auto);
         const auto t0 = run_eng(g, cfg, short_p, 2048, 0, true, lg0);
         const auto t1 = run_eng(g, cfg, short_p, 2048, 1, true, lg1);
-        check(t0 == t1 && std::memcmp(lg0.data(), lg1.data(), size_t(V) * sizeof(float)) == 0,
+        check(t0 == t1 && std::memcmp(lg0.data(), lg1.data(), size_t(V) * sizeof(float)) == 0 &&
+              std::memcmp(lg0.data(), lg_auto.data(), size_t(V) * sizeof(float)) == 0,
               "dense INT8 parity: short prompt + T=1 decode stays bit-identical to FP16");
     }
 
@@ -336,6 +340,9 @@ void test_gguf_slab_dense_int8_parity(const std::string &iq_path) {
         eng->set_ignore_eos(true);
         ds41_set_prefill_window(*eng, 256);
         auto &ds = static_cast<Ds41Cuda &>(*eng);
+        if (i8_opt < 0) {
+            check(ds.i8_gemm == nullptr, "GGUF Q4_K dense weight keeps Int8Gemm OFF by default in auto mode");
+        }
         if (i8_opt == 1) {
             check(ds.i8_gemm != nullptr && ds.dense_i8_path(ds.local[0].qa.mat) == Ds41DenseI8Path::Slab,
                   "GGUF Q4_K dense weight selects Ds41DenseI8Path::Slab");
@@ -346,9 +353,12 @@ void test_gguf_slab_dense_int8_parity(const std::string &iq_path) {
         while (eng->spec_advance()) {}
         return eng->spec_finish(nullptr);
     };
-    std::vector<float> lg0, lg1;
+    std::vector<float> lg_auto, lg0, lg1;
+    const auto t_auto = run_slab(-1, lg_auto);
     const auto t0 = run_slab(0, lg0);
     const auto t1 = run_slab(1, lg1);
+    check(t_auto == t0 && std::memcmp(lg_auto.data(), lg0.data(), size_t(V) * sizeof(float)) == 0,
+          "GGUF Q4_K auto mode matches --prefill-int8 off bit-for-bit");
     const float md = max_abs_diff(lg0, lg1);
     const double cs = cosine_sim(lg0, lg1);
     std::fprintf(stderr, "ds41 dense INT8 GGUF Q4_K Slab (256t) vs FP16: max_abs=%.4g cos=%.6f tok0=%u/%u\n",
