@@ -1874,6 +1874,7 @@ void Qwen35Engine::restore_kept(StateBlob & b, bool take_state) {
     const size_t kr = size_t(kv_row_bytes(true)) * snap, vr = size_t(kv_row_bytes(false)) * snap;
     const auto * h = static_cast<const char *>(b.parts[0].data.get());
     if (pend_k) set_pending(0);
+    if (kv_cmp) cmp_reset();  // the stand-ins belong to the conversation that leaves
     qsa.plan.unkeyed(0);  // token keys are not parked: the resumed rows stay dense
     for (size_t a = 0; a < key_cache.size(); ++a) {
         if (!key_cache[a].p) continue;
@@ -1886,8 +1887,7 @@ void Qwen35Engine::restore_kept(StateBlob & b, bool take_state) {
         ck(cudaMemcpyAsync(dfl_vc[l].p, h, db, cudaMemcpyHostToDevice, stream)), h += db;
     }
     sync_ck();
-    pc_seq = b.meta.tokens; pc_imgs = b.meta.images;
-    pc_snap = snap;
+    pc_seq = b.meta.tokens; pc_imgs = b.meta.images; pc_snap = snap;
     pc_sys = pc_anchor = 0;  // the rows past the restored ones may belong to the slot's previous conversation
     pc_live = false;
     auto * own = take_state ? std::get_deleter<ParkOwn>(b.parts[1].data) : nullptr;
