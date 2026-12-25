@@ -1,0 +1,672 @@
+// Stage 3 GPU integration tests for FITQ 2.0 + heterogeneous ff_exp in NemoChonk:
+//   - MixedExpertCache::set_layer_ff() across heterogeneous FITQ 2.0 layers + negative checks
+//   - Config/schema/plan validation for heterogeneous ff_exp, separate ff_shared, mtp_ff_exp, and GGML_FITQ2_EXPS
+//   - Synthetic FITQ 2.0 NemoChonk (GDP + DSA sparse + dense FFN + heterogeneous MoE + MTP + fq6 LM head):
+//       * shared dense A8Act (GDP wq/wk/wv/wg, DSA wq/wk/wv, MoE router/latent_down)
+//       * zero phantom dequant_half / i8_gemm VRAM
+//       * GPU vs NemoChonkCpuRef parity across prefill + decode + sparse DSA
+//       * CUDA graph capture + replay + verify/commit rollback parity
+//       * partial-VRAM bank evictions + n=20 grouped prefill + super-window prefill parity vs full-VRAM
+//       * native MTP generate_spec() greedy parity vs trunk-only generation
+#include "device_caps.hpp"
+#include "fitq_codec.hpp"
+#include "fitq_v2.hpp"
+#include "gguf.hpp"
+#include "nemochonk_config.hpp"
+#include "nemochonk_cpu_ref.hpp"
+#include "nemochonk_cuda_impl.hpp"
+#include "nemochonk_plan.hpp"
+#include "tq3_expert_cache.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace tqllm;
+using namespace tqllm::fitq;
+
+namespace {
+
+void check(bool cond, const char * msg, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, line, msg);
+        std::abort();
+    }
+}
+#define CHK(cond) check((cond), #cond, __LINE__)
+
+struct CosineMetrics {
+    double cosine = 0.0;
+    double rel_rmse = 0.0;
+    double max_abs = 0.0;
+};
+
+CosineMetrics compare_vecs(const std::vector<float> & a, const std::vector<float> & b) {
+    CHK(a.size() == b.size() && !a.empty());
+    double dot = 0.0, na = 0.0, nb = 0.0, se = 0.0, ma = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        CHK(std::isfinite(a[i]) && std::isfinite(b[i]));
+        const double va = a[i], vb = b[i];
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+        const double d = va - vb;
+        se += d * d;
+        ma = std::max(ma, std::fabs(d));
+    }
+    const double denom = std::sqrt(na * nb);
+    return {denom > 0.0 ? (dot / denom) : 1.0, na > 0.0 ? std::sqrt(se / na) : std::sqrt(se), ma};
+}
+
+std::vector<uint8_t> make_signs(int cols, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint8_t> s(size_t(cols / 8));
+    for (auto & b : s) b = uint8_t(rng() & 255u);
+    return s;
+}
+
+std::vector<char> make_a8_input_desc(int cols, const std::vector<uint8_t> & in_signs) {
+    CHK(int(in_signs.size()) == cols / 8);
+    FitqSlot hdr{};
+    hdr.cols = uint32_t(cols);
+    hdr.rot_in_log2 = 7;
+    hdr.flags = uint8_t(kFitqV2Flags | kFitqFlagInSign);
+    hdr.sign_bytes = uint32_t(in_signs.size());
+    std::vector<char> raw(sizeof hdr + in_signs.size());
+    std::memcpy(raw.data(), &hdr, sizeof hdr);
+    std::memcpy(raw.data() + sizeof hdr, in_signs.data(), in_signs.size());
+    return raw;
+}
+
+std::vector<char> make_v2_payload(uint8_t code, int rows, int cols, bool rot_out, bool expert_slot, uint32_t seed,
+                                  const std::vector<uint8_t> * fixed_in_signs = nullptr, float scale_hi = 0.08f) {
+    std::mt19937 rng(seed);
+    FitqMat hdr{};
+    hdr.code = code;
+    hdr.rows = uint32_t(rows);
+    hdr.cols = uint32_t(cols);
+    hdr.rot_in_log2 = 7;
+    hdr.rot_out_log2 = rot_out ? 7 : 0;
+    hdr.flags = uint8_t(kFitqV2Flags | kFitqFlagInSign | (rot_out ? kFitqFlagOutSign : 0u));
+    hdr.sign_bytes = uint32_t(cols / 8);
+    hdr.row_scale_bytes = uint32_t(rows) * 4u;
+    hdr.out_sign_bytes = rot_out ? uint32_t(rows / 8) : 0u;
+    hdr.unit = code == 3 ? 0.14546478f : (code == 5 ? 0.03301749f : 0.03549775f);
+    hdr.centre = fitq_code_centre(code);
+    const size_t tile_b = fitq_tile_bytes(code);
+    const size_t tiles = size_t(rows / 16) * size_t(cols / 16);
+    hdr.stream_bytes = uint32_t(tiles * tile_b);
+    const size_t stream_off = fitq_stream_offset(hdr, false);
+    const size_t total = expert_slot ? size_t(fitq2_slot_bytes(hdr)) : (stream_off + hdr.stream_bytes);
+    hdr.slot_bytes = expert_slot ? uint32_t(total) : 0u;
+
+    std::vector<char> raw(total, 0);
+    std::memcpy(raw.data(), &hdr, sizeof hdr);
+    size_t off = sizeof hdr;
+    if (fixed_in_signs) {
+        CHK(fixed_in_signs->size() == hdr.sign_bytes);
+        std::memcpy(raw.data() + off, fixed_in_signs->data(), hdr.sign_bytes);
+    } else {
+        for (size_t i = 0; i < hdr.sign_bytes; ++i) raw[off + i] = char(rng() & 255u);
+    }
+    off += hdr.sign_bytes;
+    std::uniform_real_distribution<float> sdist(scale_hi * 0.25f, scale_hi);
+    for (int r = 0; r < rows; ++r) {
+        const float sc = sdist(rng);
+        std::memcpy(raw.data() + off + size_t(r) * 4u, &sc, 4u);
+    }
+    off += hdr.row_scale_bytes;
+    for (size_t i = 0; i < hdr.out_sign_bytes; ++i) raw[off + i] = char(rng() & 255u);
+    off += hdr.out_sign_bytes;
+    for (size_t i = 0; i < hdr.stream_bytes; ++i) raw[off + i] = char(rng() & 255u);
+    return raw;
+}
+
+std::vector<char> to_f32_bytes(const std::vector<float> & v) {
+    std::vector<char> out(v.size() * sizeof(float));
+    if (!out.empty()) std::memcpy(out.data(), v.data(), out.size());
+    return out;
+}
+
+std::vector<char> to_bf16_bytes(const std::vector<float> & v) {
+    std::vector<char> out(v.size() * sizeof(__nv_bfloat16));
+    auto * dst = reinterpret_cast<__nv_bfloat16 *>(out.data());
+    for (size_t i = 0; i < v.size(); ++i) dst[i] = __float2bfloat16_rn(v[i]);
+    return out;
+}
+
+void test_mixed_expert_cache_layer_ff() {
+    std::printf("-- test_mixed_expert_cache_layer_ff --\n");
+    constexpr int L = 128, E = 6, slots = 3;
+    const std::vector<int> ffs = {128, 256, 384};
+    std::vector<std::vector<std::vector<char>>> ups(3), dns(3);
+    uint32_t seed = 900u;
+    for (int l = 0; l < 3; ++l) {
+        const auto in_s = make_signs(L, seed++);
+        for (int e = 0; e < E; ++e) {
+            ups[size_t(l)].push_back(make_v2_payload(3, ffs[size_t(l)], L, true, true, seed++, &in_s));
+            dns[size_t(l)].push_back(make_v2_payload(3, L, ffs[size_t(l)], true, true, seed++));
+        }
+    }
+    auto src = [&](int layer, int expert) {
+        std::array<ExpertPayload, 3> out{};
+        out[0] = {0, {nullptr, 0}, {}};
+        const auto & u = ups[size_t(layer)][size_t(expert)];
+        const auto & d = dns[size_t(layer)][size_t(expert)];
+        out[1] = {GGML_FITQ2_EXPS, {u.data(), u.size()}, {}};
+        out[2] = {GGML_FITQ2_EXPS, {d.data(), d.size()}, {}};
+        return out;
+    };
+
+    MixedExpertCache cache(3, E, L, 384, slots, size_t(64) << 20, src, nullptr);
+    auto expect_throw = [](auto && fn) {
+        bool threw = false;
+        try { fn(); } catch (const std::exception &) { threw = true; }
+        CHK(threw);
+    };
+    expect_throw([&] { cache.set_layer_ff({128, 256}); });
+    expect_throw([&] { cache.set_layer_ff({128, 0, 256}); });
+    cache.set_layer_ff(ffs);
+
+    // Probe layer 2 before building any bank to verify per-layer ff in probe_layer_layout,
+    // and verify set_layer_ff() is rejected once any layout has been probed.
+    CHK(cache.probe_layer_layout(2, {0, GGML_FITQ2_EXPS, GGML_FITQ2_EXPS},
+                                 {0, ups[2][0].size(), dns[2][0].size()}));
+    CHK(cache.has_layout(2));
+    CHK(cache.bank_mat(2, 1).rows == 384 && cache.bank_mat(2, 2).cols == 384);
+    expect_throw([&] { cache.set_layer_ff(ffs); });
+
+    // Build and evict across all 3 heterogeneous layers.
+    for (int l = 0; l < 3; ++l) {
+        const auto s0 = cache.prepare(l, {0, 1, 2});
+        CHK(s0.size() == 3u);
+        CHK(cache.up().rows == slots * ffs[size_t(l)] && cache.up().cols == L);
+        CHK(cache.down().rows == slots * L && cache.down().cols == ffs[size_t(l)]);
+        const auto s1 = cache.prepare(l, {3, 4, 5});
+        CHK(s1.size() == 3u);
+    }
+    expect_throw([&] { cache.set_layer_ff(ffs); });
+    CHK(cudaDeviceSynchronize() == cudaSuccess);
+    std::printf("  mixed_expert_cache set_layer_ff OK\n");
+}
+
+GgufFile make_synthetic_fitq2_nemochonk() {
+    constexpr int V = 256, D = 256, S = 3, nh = 2, nkv = 1, hd = 128;
+    constexpr int ih = 2, id = 16, itk = 4;
+    constexpr int gh = 4, gdk = 32, gdv = 32, ginner = gh * gdv, gr = 3, gck = 4;
+    static constexpr int ff_dense = 512, n_exp = 128, k_used = 2, latent = 128;
+    constexpr int ff_sh = 256, mtp_ff = 384;
+    const int ff_exp_per_layer[4] = {0, 128, 256, 128};
+
+    GgufFile g;
+    g.kv["general.architecture"].str = "nemochonk";
+    g.kv["nemochonk.block_count"].num = 4.0;
+    g.kv["nemochonk.context_length"].num = 256.0;
+    g.kv["nemochonk.embedding_length"].num = double(D);
+    g.kv["nemochonk.vocab_size"].num = double(V);
+    g.kv["nemochonk.attention.head_count"].num = double(nh);
+    g.kv["nemochonk.attention.head_count_kv"].arr = {0.0, double(nkv), 0.0, double(nkv)};
+    g.kv["nemochonk.attention.key_length"].num = double(hd);
+    g.kv["nemochonk.attention.value_length"].num = double(hd);
+    g.kv["nemochonk.attention.layer_norm_rms_epsilon"].num = 1e-5;
+    g.kv["nemochonk.attention.layer_norm_epsilon"].num = 1e-6;
+    g.kv["nemochonk.attention.indexer.head_count"].num = double(ih);
+    g.kv["nemochonk.attention.indexer.key_length"].num = double(id);
+    g.kv["nemochonk.attention.indexer.top_k"].num = double(itk);
+    g.kv["nemochonk.ssm.conv_kernel"].num = double(gck);
+    g.kv["nemochonk.ssm.group_count"].num = double(gh);
+    g.kv["nemochonk.ssm.state_size"].num = double(gdk);
+    g.kv["nemochonk.ssm.time_step_rank"].num = double(gh);
+    g.kv["nemochonk.ssm.inner_size"].num = double(ginner);
+    g.kv["nemochonk.hyper_connection.count"].num = double(S);
+    g.kv["nemochonk.feed_forward_length"].arr = {double(ff_dense), 0.0, 0.0, 0.0};
+    g.kv["nemochonk.expert_feed_forward_length"].arr = {0.0, double(ff_exp_per_layer[1]),
+                                                        double(ff_exp_per_layer[2]), double(ff_exp_per_layer[3])};
+    g.kv["nemochonk.expert_shared_feed_forward_length"].num = double(ff_sh);
+    g.kv["nemochonk.expert_count"].num = double(n_exp);
+    g.kv["nemochonk.expert_used_count"].num = double(k_used);
+    g.kv["nemochonk.expert_shared_count"].num = 1.0;
+    g.kv["nemochonk.moe_latent_size"].num = double(latent);
+    g.kv["nemochonk.expert_weights_scale"].num = 3.16;
+    g.kv["nemochonk.expert_weights_norm"].num = 1.0;
+    g.kv["nemochonk.router_bias_space"].str = "score";
+    g.kv["nemochonk.squared_relu_tanh_clamp_scale"].num = 16.0;
+    g.kv["nemochonk.mtp.layer_count"].num = 1.0;
+    g.kv["nemochonk.mtp.depth"].num = 3.0;
+    g.kv["nemochonk.mtp.expert_feed_forward_length"].num = double(mtp_ff);
+    g.kv["tokenizer.ggml.eos_token_id"].num = 2.0;
+
+    std::mt19937 rng(0x51a3f2u);
+    auto rand_vec = [&](size_t n, float scale) {
+        std::uniform_real_distribution<float> d(-scale, scale);
+        std::vector<float> v(n);
+        for (float & x : v) x = d(rng);
+        return v;
+    };
+    uint32_t v2_seed = 1000u;
+
+    auto add_raw = [&](const std::string & name, uint32_t type, std::vector<uint64_t> ne, std::vector<char> bytes) {
+        GgufTensor t;
+        t.type = type;
+        t.ne = std::move(ne);
+        t.bytes = bytes.size();
+        auto held = std::make_shared<std::vector<char>>(std::move(bytes));
+        t.make = [held] { return *held; };
+        g.tensors[name] = std::move(t);
+    };
+    auto add_vec = [&](const std::string & name, int n, float bias, float scale) {
+        auto v = rand_vec(size_t(n), scale);
+        for (float & x : v) x += bias;
+        add_raw(name, GGML_F32, {uint64_t(n)}, to_f32_bytes(v));
+    };
+    auto add_bf16 = [&](const std::string & name, int rows, int cols, float scale = 0.08f) {
+        add_raw(name, GGML_BF16, {uint64_t(cols), uint64_t(rows)}, to_bf16_bytes(rand_vec(size_t(rows) * size_t(cols), scale)));
+    };
+    auto add_fitq2 = [&](const std::string & name, uint32_t ggml_type, int rows, int cols, bool rot_out,
+                         const std::vector<uint8_t> * fixed_in = nullptr, float scale = 0.06f) {
+        const uint8_t code = (ggml_type == GGML_FITQ2_FQ3P5) ? 3u : (ggml_type == GGML_FITQ2_FQ5 ? 5u : kFitqCodeFq6);
+        auto raw = make_v2_payload(code, rows, cols, rot_out, false, v2_seed++, fixed_in, scale);
+        add_raw(name, ggml_type, {uint64_t(cols), uint64_t(rows)}, std::move(raw));
+    };
+    auto add_hc = [&](const std::string & pl, const std::string & kind) {
+        add_vec(pl + "hc_" + kind + "_read.weight", S, 0.5f, 0.08f);
+        if (kind != "moe") {
+            add_vec(pl + "hc_" + kind + "_write.weight", S, 1.0f, 0.08f);
+            std::vector<float> mat(S * S, 0.0f);
+            for (int s = 0; s < S; ++s) mat[size_t(s * S + s)] = 0.95f;
+            add_raw(pl + "hc_" + kind + "_mix.weight", GGML_F32, {S, S}, to_f32_bytes(mat));
+        }
+    };
+    auto add_fitq2_experts = [&](const std::string & prefix, int F_exp, bool emit_shared_in) {
+        const auto shared_s = make_signs(latent, v2_seed++);
+        // Build 8 distinct FITQ 2.0 expert payloads and cycle them across all n_exp slots for fast synthesis.
+        constexpr int kTemplates = 8;
+        auto ups = std::make_shared<std::vector<std::vector<char>>>();
+        auto dns = std::make_shared<std::vector<std::vector<char>>>();
+        for (int e = 0; e < kTemplates; ++e) {
+            ups->push_back(make_v2_payload(3, F_exp, latent, true, true, v2_seed++,
+                                           emit_shared_in ? &shared_s : nullptr, 0.06f));
+            dns->push_back(make_v2_payload(3, latent, F_exp, true, true, v2_seed++, nullptr, 0.06f));
+        }
+        auto reg_stack = [&](const std::string & name, int rows, int cols,
+                             std::shared_ptr<std::vector<std::vector<char>>> slices) {
+            const size_t slot = slices->front().size();
+            GgufTensor t;
+            t.type = GGML_FITQ2_EXPS;
+            t.ne = {uint64_t(cols), uint64_t(rows), uint64_t(n_exp)};
+            t.bytes = uint64_t(slot) * uint64_t(n_exp);
+            t.uniform_slices = true;
+            t.read_slice_body = [slices, slot](uint64_t e, char * dst, size_t dst_b, bool) {
+                CHK(e < uint64_t(n_exp) && dst_b == slot);
+                std::memcpy(dst, (*slices)[size_t(e % slices->size())].data(), slot);
+            };
+            t.make_slice = [slices](uint64_t e) { CHK(e < uint64_t(n_exp)); return (*slices)[size_t(e % slices->size())]; };
+            g.tensors[name] = std::move(t);
+        };
+        reg_stack(prefix + "ffn_up_exps.weight", F_exp, latent, ups);
+        reg_stack(prefix + "ffn_down_exps.weight", latent, F_exp, dns);
+        if (emit_shared_in) {
+            const auto desc = make_a8_input_desc(latent, shared_s);
+            GgufValue & v = g.kv["tqllm.a8." + prefix + "gate_input"];
+            v.num = 7.0;
+            v.str.assign(desc.data(), desc.size());
+        }
+    };
+
+    // Global tensors (BF16 embeddings, FITQ2 fq6 output.weight with rot_out=false)
+    add_bf16("token_embd.weight", V, D, 0.25f);
+    add_fitq2("output.weight", GGML_FITQ2_FQ6, V, D, /*rot_out=*/false, nullptr, 0.08f);
+    add_vec("output_norm.weight", D, 1.0f, 0.05f);
+    add_vec("hc_head_read.weight", S, 0.5f, 0.05f);
+
+    const bool is_gdp_blk[4] = {true, false, true, false};
+    for (int b = 0; b < 4; ++b) {
+        const std::string pl = "blk." + std::to_string(b) + ".";
+        add_vec(pl + "attn_norm.weight", D, 1.0f, 0.05f);
+        add_hc(pl, "attn");
+        if (is_gdp_blk[b]) {
+            const auto s_gdp = make_signs(D, v2_seed++);
+            add_fitq2(pl + "attn_q.weight", GGML_FITQ2_FQ5, gh * gdk, D, true, &s_gdp);
+            add_fitq2(pl + "attn_k.weight", GGML_FITQ2_FQ5, gh * gr * gdk, D, true, &s_gdp);
+            add_fitq2(pl + "attn_v.weight", GGML_FITQ2_FQ5, gh * gr * gdv, D, true, &s_gdp);
+            add_fitq2(pl + "attn_gate.weight", GGML_FITQ2_FQ5, ginner, D, true, &s_gdp);
+            add_fitq2(pl + "attn_output.weight", GGML_FITQ2_FQ5, D, ginner, true);
+            add_bf16(pl + "ssm_alpha.weight", gh, D);
+            add_bf16(pl + "ssm_beta.weight", gh * gr, D);
+            auto ssm_a = rand_vec(gh, 0.3f);
+            for (float & x : ssm_a) x = -std::exp(x);
+            add_raw(pl + "ssm_a.weight", GGML_F32, {gh}, to_f32_bytes(ssm_a));
+            add_vec(pl + "ssm_dt.bias", gh, 0.0f, 0.2f);
+            add_vec(pl + "ssm_norm.weight", ginner, 1.0f, 0.05f);
+            const int ch = gh * (gdk + gr * (gdk + gdv));
+            add_raw(pl + "ssm_conv1d.weight", GGML_F32, {uint64_t(gck), uint64_t(ch)},
+                    to_f32_bytes(rand_vec(size_t(ch * gck), 0.15f)));
+        } else {
+            const auto s_dsa = make_signs(D, v2_seed++);
+            add_fitq2(pl + "attn_q.weight", GGML_FITQ2_FQ6, nh * hd, D, true, &s_dsa);
+            add_fitq2(pl + "attn_k.weight", GGML_FITQ2_FQ6, hd, D, true, &s_dsa);
+            add_fitq2(pl + "attn_v.weight", GGML_FITQ2_FQ6, hd, D, true, &s_dsa);
+            add_fitq2(pl + "attn_output.weight", GGML_FITQ2_FQ6, D, nh * hd, true);
+            add_vec(pl + "indexer.q_norm.weight", D, 1.0f, 0.05f);
+            add_vec(pl + "indexer.q_norm.bias", D, 0.0f, 0.05f);
+            add_vec(pl + "indexer.k_norm.weight", id, 1.0f, 0.05f);
+            add_vec(pl + "indexer.k_norm.bias", id, 0.0f, 0.05f);
+            add_bf16(pl + "indexer.attn_q_b.weight", ih * id, D);
+            add_bf16(pl + "indexer.attn_k.weight", id, D);
+            add_bf16(pl + "indexer.proj.weight", ih, D);
+        }
+
+        add_vec(pl + "ffn_norm.weight", D, 1.0f, 0.05f);
+        add_hc(pl, "ffn");
+        if (b == 0) {
+            add_fitq2(pl + "ffn_up.weight", GGML_FITQ2_FQ5, ff_dense, D, true);
+            add_fitq2(pl + "ffn_down.weight", GGML_FITQ2_FQ5, D, ff_dense, true);
+        } else {
+            add_hc(pl, "moe");
+            add_vec(pl + "ffn_pre_exp_norm.weight", D, 1.0f, 0.05f);
+            const auto s_pre = make_signs(D, v2_seed++);
+            add_fitq2(pl + "ffn_gate_inp.weight", GGML_FITQ2_FQ5, n_exp, D, true, &s_pre);
+            {
+                auto bv = rand_vec(size_t(n_exp), 0.15f);
+                // Keep a distinct top-8 bias band so A8 router quantization matches FP32 CPU top-K deterministically.
+                for (int e = 0; e < 8; ++e) bv[size_t((e * 17 + b * 5) % n_exp)] += 0.6f + 0.12f * float(e);
+                add_raw(pl + "exp_probs_b.bias", GGML_F32, {uint64_t(n_exp)}, to_f32_bytes(bv));
+            }
+            add_fitq2(pl + "ffn_latent_down.weight", GGML_FITQ2_FQ5, latent, D, true, &s_pre);
+            add_fitq2(pl + "ffn_latent_up.weight", GGML_FITQ2_FQ5, D, latent, true);
+            add_vec(pl + "ffn_routed_norm.weight", latent, 1.0f, 0.05f);
+            add_fitq2(pl + "ffn_up_shexp.weight", GGML_FITQ2_FQ5, ff_sh, D, true);
+            add_fitq2(pl + "ffn_down_shexp.weight", GGML_FITQ2_FQ5, D, ff_sh, true);
+            add_fitq2_experts(pl, ff_exp_per_layer[b], /*emit_shared_in=*/b != 3);
+        }
+    }
+
+    // Embedded MTP head (mtp_ff_exp = 256, FITQ2 dense + routed experts)
+    add_vec("mtp.enorm.weight", D, 1.0f, 0.05f);
+    add_vec("mtp.hnorm.weight", D, 1.0f, 0.05f);
+    add_fitq2("mtp.eh_proj.weight", GGML_FITQ2_FQ5, D, 2 * D, true);
+    add_vec("mtp.final_norm.weight", D, 1.0f, 0.05f);
+    const std::string mp = "mtp.0.";
+    add_vec(mp + "attn_norm.weight", D, 1.0f, 0.05f);
+    add_fitq2(mp + "attn_q.weight", GGML_FITQ2_FQ5, nh * hd, D, true);
+    add_bf16(mp + "attn_k.weight", hd, D);
+    add_bf16(mp + "attn_v.weight", hd, D);
+    add_fitq2(mp + "attn_output.weight", GGML_FITQ2_FQ5, D, nh * hd, true);
+    add_vec(mp + "indexer.q_norm.weight", D, 1.0f, 0.05f);
+    add_vec(mp + "indexer.q_norm.bias", D, 0.0f, 0.05f);
+    add_vec(mp + "indexer.k_norm.weight", id, 1.0f, 0.05f);
+    add_vec(mp + "indexer.k_norm.bias", id, 0.0f, 0.05f);
+    add_bf16(mp + "indexer.attn_q_b.weight", ih * id, D);
+    add_bf16(mp + "indexer.attn_k.weight", id, D);
+    add_bf16(mp + "indexer.proj.weight", ih, D);
+    add_vec(mp + "ffn_norm.weight", D, 1.0f, 0.05f);
+    add_bf16(mp + "ffn_gate_inp.weight", n_exp, D);
+    add_vec(mp + "exp_probs_b.bias", n_exp, 0.0f, 0.05f);
+    add_fitq2(mp + "ffn_latent_down.weight", GGML_FITQ2_FQ5, latent, D, true);
+    add_fitq2(mp + "ffn_latent_up.weight", GGML_FITQ2_FQ5, D, latent, true);
+    add_vec(mp + "ffn_routed_norm.weight", latent, 1.0f, 0.05f);
+    add_fitq2(mp + "ffn_up_shexp.weight", GGML_FITQ2_FQ5, mtp_ff, D, true);
+    add_fitq2(mp + "ffn_down_shexp.weight", GGML_FITQ2_FQ5, D, mtp_ff, true);
+    add_fitq2_experts(mp, mtp_ff, /*emit_shared_in=*/true);
+    return g;
+}
+
+std::vector<float> download_logits(const NemoChonkCuda & eng, int rows = 1) {
+    std::vector<float> out(size_t(rows) * size_t(eng.vocab()));
+    CHK(cudaMemcpy(out.data(), eng.logits(), out.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    return out;
+}
+
+void test_fitq2_nemochonk_end_to_end() {
+    std::printf("-- test_fitq2_nemochonk_end_to_end --\n");
+    GgufFile g = make_synthetic_fitq2_nemochonk();
+    const NemoChonkConfig cfg = nemochonk_parse_config(g);
+    CHK(cfg.layers[1].ff_exp == 128 && cfg.layers[2].ff_exp == 256 && cfg.layers[3].ff_exp == 128);
+    CHK(cfg.shared_ff() == 256 && cfg.mtp_ff() == 384 && cfg.max_ff_exp() == 384);
+    nemochonk_validate_schema(g, cfg);
+
+    // Reject physical GGUF GGML_FITQ2_EXPS without make_slice.
+    {
+        GgufFile bad = g;
+        bad.tensors["blk.1.ffn_up_exps.weight"].make_slice = nullptr;
+        bool threw = false;
+        try { nemochonk_validate_schema(bad, cfg); } catch (const std::exception &) { threw = true; }
+        CHK(threw);
+    }
+
+    // Planner: zero phantom dequant_half, heterogeneous moe_slot_bytes, and consistent FITQ 2.0 scratch in both planners.
+    const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, 256, /*with_mtp=*/true);
+    CHK(plan.moe_slot_bytes.size() == 4u);
+    CHK(plan.moe_slot_bytes[0] < plan.moe_slot_bytes[1]);  // pruned 128 < unpruned 256
+    CHK(plan.moe_slot_bytes[2] == plan.moe_slot_bytes[0]); // pruned 128 == pruned 128
+    CHK(plan.moe_slot_bytes[3] > plan.moe_slot_bytes[1]);  // MTP 384 > trunk 256
+    const uint64_t f2_scr = nemochonk_fitq2_scratch_bytes(g, cfg, 256);
+    CHK(f2_scr > 0u);
+    const NemoChonkBudgetPlan bplan = nemochonk_plan_budget(g, cfg, 256, uint64_t(4) << 30, -1, /*with_mtp=*/true);
+    CHK(bplan.fits && bplan.fixed_device_bytes > f2_scr);
+
+    // 1. CPU reference BEFORE any CUDA weight_format() call (verifies pure-host FITQ 2.0 decoding in nemochonk_read_f32_tensor).
+    const size_t V = size_t(cfg.vocab);
+    const std::vector<uint32_t> prompt = {5, 17, 42, 99, 13, 200, 77, 8};
+    NemoChonkCpuRef cpu(g, cfg);
+    std::vector<float> cpu_pf_last;
+    for (uint32_t tok : prompt) cpu_pf_last = cpu.step(int32_t(tok));
+
+    // 2. Full-VRAM GPU engine (no MTP): check shared A8 masks (GDP + DSA + MoE-pre), unified workspace, zero phantom dequant_half, graph capture/replay, CPU parity.
+    NemoChonkCuda gpu_full(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                           /*expert_budget=*/size_t(64) << 20, /*keep_free=*/size_t(64) << 20,
+                           nullptr, /*shared_host_avail=*/0, /*enable_mtp=*/false, /*prompt_cache=*/false);
+    CHK(gpu_full.a8_dense_ws != nullptr && gpu_full.a8_shared_act_buf != nullptr);
+    CHK(gpu_full.a8_exp_act_ws != nullptr && gpu_full.a8_exp_extra_ws != nullptr);
+    CHK(gpu_full.dequant_half == nullptr && gpu_full.i8_gemm == nullptr);
+    CHK(gpu_full.local[0].mixer_a8_share == 0x0fu);  // GDP wq, wk, wv, wg shared in_signs
+    CHK(gpu_full.local[1].mixer_a8_share == 0x07u);  // DSA wq, wk, wv shared in_signs
+    CHK(gpu_full.local[1].moe_pre_a8_share);         // MoE router + latent_down shared in_signs
+    CHK(gpu_full.moe_a8_in_desc[0].meta != nullptr && gpu_full.moe_a8_in_desc[1].meta != nullptr &&
+        gpu_full.moe_a8_in_desc[2].meta == nullptr);  // blk.1 & blk.2 shared, blk.3 unshared
+
+    CHK(gpu_full.prefill_state(std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), 0));
+    const uint32_t tok0 = gpu_full.step(prompt.back(), uint32_t(prompt.size() - 1), /*sample=*/true, nullptr);
+    const auto gpu_pf_logits = download_logits(gpu_full);
+    const auto m_pf = compare_vecs(cpu_pf_last, gpu_pf_logits);
+    std::printf("  prefill+step GPU vs CPU-F32: cosine=%.6f rel_rmse=%.6f max_abs=%.6f tok=%u\n",
+                m_pf.cosine, m_pf.rel_rmse, m_pf.max_abs, tok0);
+    CHK(m_pf.cosine > 0.995 && m_pf.rel_rmse < 0.10);
+
+    // Preload full banks so CUDA decode graph captures + replays across the next 3 steps.
+    gpu_full.preload_full_banks();
+    std::vector<uint32_t> full_toks = {tok0};
+    for (int s = 0; s < 3; ++s) {
+        const uint32_t cur = full_toks.back();
+        const uint32_t pos = uint32_t(prompt.size()) + uint32_t(s);
+        const uint32_t nxt = gpu_full.step(cur, pos, true, nullptr);
+        const auto cpu_step = cpu.step(int32_t(cur));
+        const auto m_s = compare_vecs(cpu_step, download_logits(gpu_full));
+        std::printf("  step %d GPU vs CPU-F32: cosine=%.6f rel_rmse=%.6f max_abs=%.6f tok=%u\n",
+                    s, m_s.cosine, m_s.rel_rmse, m_s.max_abs, nxt);
+        CHK(m_s.cosine > 0.995 && m_s.rel_rmse < 0.10);
+        full_toks.push_back(nxt);
+    }
+    const auto gs = gpu_full.decode_graph_stats();
+    std::printf("  decode graph stats: captures=%llu replays=%llu\n",
+                (unsigned long long)gs.captures, (unsigned long long)gs.replays);
+    CHK(gs.captures >= 1u && gs.replays >= 1u);
+
+    // 3. Full-bank verify(n=4) (exercises full-bank A8 Dedup!) + partial commit(2) + subsequent step() matches fresh sequential decode.
+    {
+        NemoChonkCuda gpu_ver(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                              size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        NemoChonkCuda gpu_seq(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                              size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        gpu_ver.preload_full_banks();
+        CHK(gpu_ver.prefill_state(prompt, 0));
+        CHK(gpu_seq.prefill_state(prompt, 0));
+        const uint32_t ver_ids[4] = {11, 22, 33, 44};
+        uint32_t ver_out[4] = {};
+        gpu_ver.verify(ver_ids, 4, uint32_t(prompt.size()), ver_out);
+        gpu_ver.commit(2);  // keep positions 8 (id=11) and 9 (id=22), roll back 10 and 11
+        const uint32_t after_ver = gpu_ver.step(55, uint32_t(prompt.size()) + 2u, true, nullptr);
+        const auto log_ver = download_logits(gpu_ver);
+
+        (void)gpu_seq.step(11, uint32_t(prompt.size()), false, nullptr);
+        (void)gpu_seq.step(22, uint32_t(prompt.size()) + 1u, false, nullptr);
+        const uint32_t after_seq = gpu_seq.step(55, uint32_t(prompt.size()) + 2u, true, nullptr);
+        const auto log_seq = download_logits(gpu_seq);
+        const auto mv = compare_vecs(log_seq, log_ver);
+        std::printf("  verify(4)+commit(2)+step vs sequential: cosine=%.6f max_abs=%.6g tok=%u/%u\n",
+                    mv.cosine, mv.max_abs, after_ver, after_seq);
+        CHK(mv.cosine > 0.99999 && mv.max_abs < 1e-4 && after_ver == after_seq);
+    }
+
+    // 4. Partial-VRAM (6/128 slots per layer): exercises evictions, waves, n=20 grouped prefill (tight active_a), and super-window W=72!
+    {
+        // Size budget for ~6 slots per MoE layer (strictly < E=128 and >= K=2).
+        const size_t part_budget = (plan.moe_slot_bytes[0] + plan.moe_slot_bytes[1] + plan.moe_slot_bytes[2]) * 6u;
+        NemoChonkCuda gpu_part(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                               part_budget, size_t(64) << 20, nullptr, 0, false, false);
+        CHK(gpu_part.any_partial_moe);
+        for (int mi = 0; mi < 3; ++mi) CHK(gpu_part.bank->slots(mi) < cfg.n_expert && gpu_part.bank->slots(mi) >= cfg.n_expert_used);
+
+        // 4a. n=20 chunked prefill (> kNemoChonkCpuSmallMax=16 -> resident-first grouped FITQ2 prefill!)
+        std::vector<uint32_t> long_p(20);
+        for (size_t i = 0; i < long_p.size(); ++i) long_p[i] = uint32_t((i * 19u + 7u) % uint32_t(V));
+        NemoChonkCuda gpu_ref20(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                                size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        const uint32_t t_ref = gpu_ref20.forward(long_p.data(), 0, int(long_p.size()), true, nullptr, true, false, false);
+        const auto log_ref20 = download_logits(gpu_ref20);
+        const uint32_t t_part = gpu_part.forward(long_p.data(), 0, int(long_p.size()), true, nullptr, true, false, false);
+        const auto log_part20 = download_logits(gpu_part);
+        const auto mp20 = compare_vecs(log_ref20, log_part20);
+        std::printf("  partial-VRAM n=20 grouped prefill vs full-VRAM: cosine=%.6f rel_rmse=%.6g tok=%u/%u\n",
+                    mp20.cosine, mp20.rel_rmse, t_part, t_ref);
+        CHK(mp20.cosine > 0.9999 && mp20.rel_rmse < 1e-3 && t_part == t_ref);
+
+        // 4a2. Single-chunk super-window (W=20 < 64, >= kNemoChonkSuperMinSingleChunkNvme=17) parity!
+        const uint32_t t_sw20 = gpu_part.prefill_super_window(long_p.data(), 0, int(long_p.size()), true, false, false, false);
+        const auto log_sw20 = download_logits(gpu_part);
+        const auto msw20 = compare_vecs(log_ref20, log_sw20);
+        std::printf("  partial-VRAM single-chunk SW (W=20) vs full-VRAM: cosine=%.6f rel_rmse=%.6g tok=%u/%u\n",
+                    msw20.cosine, msw20.rel_rmse, t_sw20, t_ref);
+        CHK(msw20.cosine > 0.9995 && msw20.rel_rmse < 0.03 && t_sw20 == t_ref);
+
+        // 4b. Super-window prefill (W=72) directly exercising prefill_super_window with heterogeneous F_mi=128/256!
+        std::vector<uint32_t> sw_p(72);
+        for (size_t i = 0; i < sw_p.size(); ++i) sw_p[i] = uint32_t((i * 13u + 3u) % uint32_t(V));
+        const uint32_t t_sw_ref = gpu_ref20.forward(sw_p.data(), 0, int(sw_p.size()), true, nullptr, true, false, false);
+        const auto log_sw_ref = download_logits(gpu_ref20);
+        const uint32_t t_sw_full = gpu_ref20.prefill_super_window(sw_p.data(), 0, int(sw_p.size()), true, false, false, false);
+        const auto log_sw_full = download_logits(gpu_ref20);
+        const uint32_t t_sw = gpu_part.prefill_super_window(sw_p.data(), 0, int(sw_p.size()), true, false, false, false);
+        const auto log_sw = download_logits(gpu_part);
+        const auto msw_pf = compare_vecs(log_sw_full, log_sw);
+        const auto msw = compare_vecs(log_sw_ref, log_sw);
+        std::printf("  partial-VRAM SW vs full-VRAM SW (W=72): cosine=%.6f max_abs=%.6g tok=%u/%u\n",
+                    msw_pf.cosine, msw_pf.max_abs, t_sw, t_sw_full);
+        std::printf("  partial-VRAM SW vs full-VRAM chunked (W=72): cosine=%.6f rel_rmse=%.6g tok=%u/%u\n",
+                    msw.cosine, msw.rel_rmse, t_sw, t_sw_ref);
+        CHK(msw_pf.cosine > 0.999999 && msw_pf.max_abs == 0.0 && t_sw == t_sw_full);
+        CHK(msw.cosine > 0.999 && msw.rel_rmse < 0.03 && t_sw == t_sw_ref);
+
+        // 4c. Partial-VRAM PerLayerGraphRunner decode + verify parity vs eager (decode_graph_stats stays 0, layer_graph_stats replays > 0).
+        NemoChonkCuda gpu_peag(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                               part_budget, size_t(64) << 20, nullptr, 0, false, false);
+        gpu_peag.set_decode_graphs_disabled(true);
+        CHK(gpu_part.prefill_state(prompt, 0) && gpu_peag.prefill_state(prompt, 0));
+        uint32_t tok_lg = prompt.back(), tok_eg = prompt.back();
+        for (int s = 0; s < 4; ++s) {
+            const uint32_t p = uint32_t(prompt.size()) + uint32_t(s);
+            tok_lg = gpu_part.step(tok_lg, p, true, nullptr);
+            tok_eg = gpu_peag.step(tok_eg, p, true, nullptr);
+            const auto ml = compare_vecs(download_logits(gpu_peag), download_logits(gpu_part));
+            CHK(tok_lg == tok_eg && ml.max_abs == 0.0);
+        }
+        const auto plgs_dec = gpu_part.layer_graph_stats();
+        CHK(plgs_dec.captures > 0u && plgs_dec.replays > 0u);
+        const uint32_t vp[3] = {12, 34, 56};
+        uint32_t vo_lg[3] = {}, vo_eg[3] = {};
+        for (int r = 0; r < 3; ++r) {
+            const uint32_t p = uint32_t(prompt.size()) + 4u + uint32_t(r * 2);
+            gpu_part.verify(vp, 3, p, vo_lg);
+            gpu_peag.verify(vp, 3, p, vo_eg);
+            for (int t = 0; t < 3; ++t) CHK(vo_lg[t] == vo_eg[t]);
+            gpu_part.commit(2);
+            gpu_peag.commit(2);
+        }
+        const auto pgs = gpu_part.decode_graph_stats();
+        const auto plgs = gpu_part.layer_graph_stats();
+        std::printf("  partial-VRAM layer graphs: captures=%llu replays=%llu (dec=%llu ver=%llu) live=%zu (full_step replays=%llu)\n",
+                    (unsigned long long)plgs.captures, (unsigned long long)plgs.replays,
+                    (unsigned long long)plgs_dec.replays, (unsigned long long)(plgs.replays - plgs_dec.replays),
+                    plgs.live_execs, (unsigned long long)pgs.replays);
+        CHK(pgs.captures == 0u && pgs.replays == 0u && pgs.live_execs == 0u);
+        CHK(plgs.replays > plgs_dec.replays && plgs.live_execs > 0u);
+    }
+
+    // 5. Native MTP speculative generation: greedy + host-sampled adaptive + partial-VRAM MTP graphs!
+    {
+        NemoChonkCuda gpu_trunk(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                                size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        NemoChonkCuda gpu_mtp(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                              size_t(64) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true, false);
+        CHK(gpu_mtp.mtp.loaded && gpu_mtp.moe_a8_in_desc.size() == 4u && gpu_mtp.moe_a8_in_desc[3].meta != nullptr);
+        gpu_trunk.set_ignore_eos(true);
+        gpu_mtp.set_ignore_eos(true);
+        const auto tok_trunk = gpu_trunk.generate_spec(prompt, 6, 0, nullptr);
+        uint64_t stats[5] = {};
+        const auto tok_mtp = gpu_mtp.generate_spec(prompt, 6, 3, stats);
+        const auto mlgs = gpu_mtp.layer_graph_stats();
+        std::printf("  MTP generate_spec(6, d=3): steps=%llu drafted=%llu accepted=%llu mtp_lg_replays=%llu\n",
+                    (unsigned long long)stats[0], (unsigned long long)stats[1], (unsigned long long)stats[2],
+                    (unsigned long long)mlgs.replays);
+        CHK(tok_trunk.size() == 6u && tok_mtp == tok_trunk && mlgs.replays > 0u);
+
+        // Adaptive host-sampled drafting (drafts=-1, top_k=16 -> exercises pinned_logits + CPU softmax prob in pick_draft)
+        gpu_trunk.set_sampling(0.8f, 0.9f, 16, 42u);
+        gpu_mtp.set_sampling(0.8f, 0.9f, 16, 42u);
+        const auto samp_trunk = gpu_trunk.generate_spec(prompt, 5, 0, nullptr);
+        const auto samp_mtp = gpu_mtp.generate_spec(prompt, 5, -1, stats);
+        CHK(samp_trunk.size() == 5u && samp_mtp == samp_trunk);
+
+        // Partial-VRAM MTP (6/128 slots per layer, including MTP layer) + crossing sparse DSA boundary (idx_top_k=32):
+        const size_t part_mtp_budget =
+            (plan.moe_slot_bytes[0] + plan.moe_slot_bytes[1] + plan.moe_slot_bytes[2] + plan.moe_slot_bytes[3]) * 6u;
+        NemoChonkCuda gpu_pmtp(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                               part_mtp_budget, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true, false);
+        gpu_trunk.set_sampling(0.0f, 1.0f, 0, 0u);
+        gpu_pmtp.set_ignore_eos(true);
+        std::vector<uint32_t> sp_prompt(30);
+        for (size_t i = 0; i < sp_prompt.size(); ++i) sp_prompt[i] = uint32_t((i * 11u + 5u) % uint32_t(V));
+        const auto sp_ref = gpu_trunk.generate_spec(sp_prompt, 8, 0, nullptr);
+        const auto sp_pmtp = gpu_pmtp.generate_spec(sp_prompt, 8, 3, stats);
+        const auto pmlgs = gpu_pmtp.layer_graph_stats();
+        std::printf("  partial-VRAM MTP across DSA sparse boundary: replays=%llu invalidations=%llu\n",
+                    (unsigned long long)pmlgs.replays, (unsigned long long)pmlgs.invalidations);
+        CHK(sp_ref.size() == 8u && sp_pmtp == sp_ref && pmlgs.replays > 0u);
+    }
+    std::printf("  nemochonk_fitq2 end-to-end OK\n");
+}
+
+}  // namespace
+
+int main() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0 || !tqllm::has_mma_m16n8()) {
+        std::printf("nemochonk-fitq2: skipping (requires sm_80+ CUDA GPU)\n");
+        return 77;
+    }
+    test_fitq2_nemochonk_end_to_end();
+    test_mixed_expert_cache_layer_ff();
+    std::printf("nemochonk-fitq2: ALL PASSED\n");
+    return 0;
+}

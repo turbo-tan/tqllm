@@ -20,6 +20,9 @@ namespace muse_detail {
 class MuseVmmBuffer {
 public:
     void * p = nullptr;
+    // physical memory for one chunk; replaced by tests
+    static inline CUresult (*map_memory)(CUmemGenericAllocationHandle *, size_t, const CUmemAllocationProp *) =
+        [](CUmemGenericAllocationHandle * h, size_t bytes, const CUmemAllocationProp * prop) { return cuMemCreate(h, bytes, prop, 0); };
 
     MuseVmmBuffer() = default;
     ~MuseVmmBuffer() { release(); }
@@ -121,7 +124,7 @@ public:
         while (mapped_bytes_ < want) {
             const size_t step = std::min(chunk_bytes_, reserved_bytes_ - mapped_bytes_);
             CUmemGenericAllocationHandle h{};
-            if (cuMemCreate(&h, step, &prop, 0) != CUDA_SUCCESS) {
+            if (map_memory(&h, step, &prop) != CUDA_SUCCESS) {
                 throw std::runtime_error("muse: out of memory growing VMM KV cache to " +
                                          std::to_string(end_pos) + " tokens");
             }

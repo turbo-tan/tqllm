@@ -2,6 +2,8 @@
 
 #include "cpu_x3.hpp"
 #include "dequant.hpp"
+#include "fitq_codec.hpp"
+#include "fitq_v2.hpp"
 #include "nemochonk_pattern.hpp"
 
 #include <algorithm>
@@ -224,6 +226,7 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
         cfg.n_kv_head = int_any({"nemochonk.attention.head_count_kv", "nemochonk.params.n_kv_heads"}, 1, false, 1, 1);
         cfg.ff_dense_default = int_any({"nemochonk.feed_forward_length", "nemochonk.params.hidden_dim"}, 12288, false, 0, 262144);
         cfg.ff_exp_default = int_any({"nemochonk.expert_feed_forward_length", "nemochonk.params.moe.expert_hidden_dim"}, 4096, false, 0, 262144);
+        cfg.ff_shared = int_any({"nemochonk.expert_shared_feed_forward_length"}, cfg.ff_exp_default, false, 0, 262144);
         cfg.layers = parse_hybrid_pattern(pat, cfg.n_kv_head, cfg.ff_dense_default, cfg.ff_exp_default);
         if (cfg.layers.empty() || cfg.layers.size() > 4096u) throw std::runtime_error("nemochonk: invalid block count");
         cfg.n_layer = int(cfg.layers.size());
@@ -232,6 +235,7 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
             cfg.has_mtp = true;
             cfg.n_layer_nextn = 1;
             cfg.mtp_depth = int_any({"nemochonk.mtp.depth", "nemochonk.params.mtp.depth"}, 3, false, 1, 8);
+            cfg.mtp_ff_exp = int_any({"nemochonk.mtp.expert_feed_forward_length"}, cfg.shared_ff(), false, 0, 262144);
         }
     } else {
         const int n_all = checked_int(g.num("nemochonk.block_count"), "nemochonk.block_count", 1, 4096);
@@ -292,27 +296,29 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
             if (lc.has_dense_ffn && lc.has_moe)
                 throw std::runtime_error("nemochonk: layer " + std::to_string(i) + " cannot be both dense FFN and MoE");
             if (lc.ff_dense > 0) cfg.ff_dense_default = std::max(cfg.ff_dense_default, lc.ff_dense);
-            if (lc.ff_exp > 0) {
-                if (cfg.ff_exp_default > 0 && lc.ff_exp != cfg.ff_exp_default)
-                    throw std::runtime_error("nemochonk: heterogeneous expert_feed_forward_length is unsupported");
-                cfg.ff_exp_default = lc.ff_exp;
-            }
+            if (lc.ff_exp > 0) cfg.ff_exp_default = std::max(cfg.ff_exp_default, lc.ff_exp);
         }
-        if (cfg.has_mtp && cfg.ff_exp_default <= 0) {
-            cfg.ff_exp_default = int_any({"nemochonk.mtp.expert_feed_forward_length"}, 0, false, 0, 262144);
-            if (cfg.ff_exp_default <= 0) {
-                const auto it_ffe = g.kv.find("nemochonk.expert_feed_forward_length");
-                if (it_ffe != g.kv.end()) {
-                    if (!it_ffe->second.arr.empty()) {
-                        for (double v : it_ffe->second.arr) {
-                            const int iv = checked_int(v, "nemochonk.expert_feed_forward_length", 0, 262144);
-                            if (iv > 0) { cfg.ff_exp_default = iv; break; }
-                        }
-                    } else {
-                        cfg.ff_exp_default = checked_int(it_ffe->second.num, "nemochonk.expert_feed_forward_length", 0, 262144);
+        cfg.ff_shared = int_any({"nemochonk.expert_shared_feed_forward_length"}, 0, false, 0, 262144);
+        if (cfg.has_mtp) {
+            cfg.mtp_ff_exp = int_any({"nemochonk.mtp.expert_feed_forward_length"}, 0, false, 0, 262144);
+            const auto it_ffe = g.kv.find("nemochonk.expert_feed_forward_length");
+            if (cfg.mtp_ff_exp <= 0 && it_ffe != g.kv.end() && cfg.mtp_blk_layout &&
+                int(it_ffe->second.arr.size()) > cfg.n_layer) {
+                cfg.mtp_ff_exp = checked_int(it_ffe->second.arr[size_t(cfg.n_layer)],
+                                             "nemochonk.expert_feed_forward_length", 0, 262144);
+            }
+            if (cfg.mtp_ff_exp <= 0) cfg.mtp_ff_exp = cfg.shared_ff();
+            if (cfg.mtp_ff_exp <= 0 && it_ffe != g.kv.end()) {
+                if (it_ffe->second.arr.empty()) {
+                    cfg.mtp_ff_exp = checked_int(it_ffe->second.num, "nemochonk.expert_feed_forward_length", 0, 262144);
+                } else {
+                    for (size_t idx = size_t(cfg.n_layer); idx < it_ffe->second.arr.size(); ++idx) {
+                        const int iv = checked_int(it_ffe->second.arr[idx], "nemochonk.expert_feed_forward_length", 0, 262144);
+                        if (iv > 0) { cfg.mtp_ff_exp = iv; break; }
                     }
                 }
             }
+            if (cfg.ff_exp_default <= 0) cfg.ff_exp_default = cfg.mtp_ff_exp;
         }
     }
 
@@ -355,7 +361,8 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
         (cfg.n_expert <= 0 || cfg.n_expert > 2048 || cfg.n_expert_used < 1 ||
          cfg.n_expert_used > std::min(cfg.n_expert, 64) ||
          (cfg.n_expert_shared != 0 && cfg.n_expert_shared != 1) ||
-         cfg.moe_latent_dim <= 0 || cfg.ff_exp_default <= 0)) {
+         cfg.moe_latent_dim <= 0 || cfg.max_ff_exp() <= 0 ||
+         (cfg.n_expert_shared > 0 && cfg.shared_ff() <= 0))) {
         throw std::runtime_error("nemochonk: unsupported MoE hyperparameter configuration");
     }
     return cfg;
@@ -554,9 +561,11 @@ void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg) 
     auto check_expert_tensor = [&](const std::string & name, const std::vector<uint64_t> & expect) {
         check_tensor(g, name, expect);
         const auto & t = g.tensors.at(name);
-        if (t.type == GGML_X3 && !t.make_slice) {
-            throw std::runtime_error("nemochonk: physical GGUF X3 expert tensor " + name +
-                                     " is unsupported (use an HF EXL3 folder or non-X3 GGUF sidecar)");
+        if ((t.type == GGML_X3 || t.type == GGML_FITQ2_EXPS) && !t.make_slice) {
+            throw std::runtime_error("nemochonk: physical GGUF " +
+                                     std::string(t.type == GGML_FITQ2_EXPS ? "FITQ 2.0" : "X3") +
+                                     " expert tensor " + name +
+                                     " is unsupported (use an HF folder or non-virtual GGUF sidecar)");
         }
     };
 
@@ -636,8 +645,9 @@ void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg) 
                 check_expert_tensor(nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpExps), {L, F, E});
                 check_expert_tensor(nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownExps), {F, L, E});
                 if (cfg.n_expert_shared > 0) {
-                    check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpShexp), {H, F});
-                    check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownShexp), {F, H});
+                    const uint64_t F_sh = uint64_t(cfg.shared_ff());
+                    check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpShexp), {H, F_sh});
+                    check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownShexp), {F_sh, H});
                 }
             }
         }
@@ -648,7 +658,7 @@ void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg) 
         const uint64_t kvdim = uint64_t(cfg.n_kv_head) * uint64_t(cfg.head_dim);
         const uint64_t ih = uint64_t(cfg.idx_n_head);
         const uint64_t id = uint64_t(cfg.idx_head_dim);
-        const uint64_t F = uint64_t(cfg.ff_exp_default);
+        const uint64_t F = uint64_t(cfg.mtp_ff());
         const uint64_t E = uint64_t(cfg.n_expert);
         const uint64_t L = uint64_t(cfg.moe_latent_dim);
         check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::MtpEnorm), {H});
@@ -700,6 +710,15 @@ std::vector<float> nemochonk_read_f32_tensor(const GgufFile & g, const std::stri
         const int64_t cols = int64_t(t.ne[0]);
         const int64_t rows = int64_t(ne / t.ne[0]);
         cpu::x3_dequant_records_f32(raw.data(), raw.size(), out.data(), rows, cols, name);
+        return out;
+    }
+    if (gguf_is_fitq2(t.type)) {
+        if (t.ne.size() < 2 || t.ne[0] == 0 || t.type == GGML_FITQ2_EXPS)
+            throw std::runtime_error("nemochonk: FITQ 2.0 dense tensor must be 2D: " + name);
+        const int64_t cols = int64_t(t.ne[0]);
+        const int64_t rows = int64_t(ne / t.ne[0]);
+        const FitqMat hdr = fitq::validate_fitq2_header(raw, int(rows), int(cols), -1, 0, name.c_str());
+        fitq::decode_mat_original(hdr.code, raw, rows, cols, out.data());
         return out;
     }
     if (t.ne.size() >= 2 && t.ne[0] > 0) {
@@ -886,19 +905,22 @@ void nemochonk_overlay_mtp_gguf(GgufFile & base, const std::string & mtp_path) {
         throw std::runtime_error("nemochonk: MTP sidecar expert shape mismatch on " + up_name);
     }
     const int mtp_ff_exp = int(up_t.ne[1]);
-    if (base_cfg.ff_exp_default > 0 && mtp_ff_exp != base_cfg.ff_exp_default) {
-        throw std::runtime_error("nemochonk: MTP sidecar expert_feed_forward_length (" +
-                                 std::to_string(mtp_ff_exp) + ") does not match base model (" +
-                                 std::to_string(base_cfg.ff_exp_default) + ")");
-    }
 
     // Stage mutations into a local copy so validation errors never leave `base` partially mutated.
     GgufFile staged = base;
 
-    // Strip any pre-existing MTP tensors so -md cleanly overrides an embedded MTP head.
+    // Strip any pre-existing MTP tensors and FITQ A8 descriptors so -md cleanly overrides an embedded MTP head.
     for (auto it = staged.tensors.begin(); it != staged.tensors.end();) {
         if (it->first.rfind("mtp.", 0) == 0 || it->first.rfind(blk_prefix, 0) == 0) {
             it = staged.tensors.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    const std::string a8_blk_prefix = "tqllm.a8." + blk_prefix;
+    for (auto it = staged.kv.begin(); it != staged.kv.end();) {
+        if (it->first.rfind("tqllm.a8.mtp.", 0) == 0 || it->first.rfind(a8_blk_prefix, 0) == 0) {
+            it = staged.kv.erase(it);
         } else {
             ++it;
         }
@@ -909,6 +931,10 @@ void nemochonk_overlay_mtp_gguf(GgufFile & base, const std::string & mtp_path) {
         GgufTensor t = kv.second;
         if (t.file.empty() && !t.built()) t.file = sidecar.path;
         staged.tensors[kv.first] = std::move(t);
+    }
+    const std::string a8_src_prefix = "tqllm.a8." + src_prefix;
+    for (const auto & kv : sidecar.kv) {
+        if (kv.first.rfind(a8_src_prefix, 0) == 0) staged.kv[kv.first] = kv.second;
     }
 
     auto set_layer_arr = [&](const char * key, auto base_val_fn, double mtp_val) {

@@ -2,6 +2,8 @@
 
 #include "cpu_x3.hpp"
 #include "dequant.hpp"
+#include "fitq_codec.hpp"
+#include "fitq_v2.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -171,6 +173,15 @@ std::vector<float> NemoChonkCpuRef::read_expert_f32(int blk, NemoChonkRole role,
         cpu::x3_dequant_records_f32(raw.data(), raw.size(), out.data(), int64_t(rows), int64_t(cols), name);
         return out;
     }
+    if (t.type == GGML_FITQ2_EXPS && t.make_slice) {
+        const auto raw = t.make_slice(uint64_t(expert));
+        const size_t cols = size_t(t.ne[0]);
+        const size_t rows = size_t(t.ne[1]);
+        const FitqMat hdr = fitq::validate_fitq2_header(raw, int(rows), int(cols), -1, 1, name.c_str());
+        std::vector<float> out(rows * cols);
+        fitq::decode_mat_original(hdr.code, raw, int64_t(rows), int64_t(cols), out.data());
+        return out;
+    }
     const GgufTensor sl = gguf_expert_slice(t, uint64_t(expert), name);
     const auto raw = g_.read(sl);
     const size_t ne = size_t(sl.ne[0]) * size_t(sl.ne[1]);
@@ -199,7 +210,7 @@ std::vector<float> NemoChonkCpuRef::load_embed_rows(const std::vector<int32_t> &
         t.gather(ids, out.data());
         return out;
     }
-    if (!t.built() && t.type != GGML_X3) {
+    if (!t.built() && t.type != GGML_X3 && !gguf_is_fitq2(t.type)) {
         for (size_t i = 0; i < T; ++i) {
             read_rows_from_file(g_, t, size_t(tokens[i]), 1, H, out.data() + i * H);
         }
@@ -218,7 +229,7 @@ std::vector<float> NemoChonkCpuRef::apply_output_head(const float * x_norm, size
     const size_t H = size_t(cfg_.hidden);
     const size_t V = size_t(cfg_.vocab);
     std::vector<float> logits(T * V);
-    if (!t.built() && t.type != GGML_X3) {
+    if (!t.built() && t.type != GGML_X3 && !gguf_is_fitq2(t.type)) {
         constexpr size_t kChunk = 4096;
         std::vector<float> chunk_w(std::min(V, kChunk) * H);
         std::vector<float> chunk_y(T * std::min(V, kChunk));
@@ -533,12 +544,13 @@ void NemoChonkCpuRef::run_moe(int blk, const float * shared_in, const float * sh
 
     // 1. Shared expert on post-mixer FFN input (when present; otherwise zero-initialize output)
     if (cfg_.n_expert_shared > 0) {
+        const size_t F_sh = size_t(cfg_.shared_ff());
         const auto w_up_sh = read_matrix_f32(blk, NemoChonkRole::FfnUpShexp);
         const auto w_dn_sh = read_matrix_f32(blk, NemoChonkRole::FfnDownShexp);
-        std::vector<float> sh_hid(T * F);
-        matmul_nt(shared_in, w_up_sh.data(), T, F, D, sh_hid.data());
+        std::vector<float> sh_hid(T * F_sh);
+        matmul_nt(shared_in, w_up_sh.data(), T, F_sh, D, sh_hid.data());
         for (float & v : sh_hid) v = fn_clamped_relu_sqr(v, cfg_.relu_clamp);
-        matmul_nt(sh_hid.data(), w_dn_sh.data(), T, D, F, out);
+        matmul_nt(sh_hid.data(), w_dn_sh.data(), T, D, F_sh, out);
     } else {
         std::fill_n(out, T * D, 0.0f);
     }

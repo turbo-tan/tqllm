@@ -287,10 +287,12 @@ GgufTensor make_merged_conv1d(const HfFolder & h, const std::string & q_name, co
     return t;
 }
 
-GgufTensor map_routed_experts(const HfFolder & h, const std::string & prefix, int n_expert, const char * suffix) {
+GgufTensor map_routed_experts(const HfFolder & h, const std::string & prefix, int n_expert, const char * suffix,
+                              std::vector<char> * shared_in = nullptr) {
     std::vector<std::string> mods;
     mods.reserve(size_t(n_expert));
     for (int e = 0; e < n_expert; ++e) mods.push_back(prefix + "experts." + std::to_string(e) + "." + suffix);
+    if (!mods.empty() && h.has_fitq2_packed(mods[0])) return h.fitq2_stack(mods, shared_in);
     if (!mods.empty() && h.has(mods[0] + ".trellis")) {
         return h.stack(mods, /*require_uniform=*/false, /*pad_mixed=*/true);
     }
@@ -364,16 +366,19 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     const CfgView ret{wr_obj ? opt_obj(*wr_obj, "retention") : nullptr, root};
     const float max_forget = ret.req_f32("max_forget", "wide_residual_max_forget");
 
-    // Detect model-wide GDP (H, R) layout when EXL3 projections cannot be row-permuted offline by 128-blocks.
+    // Detect model-wide GDP (H, R) layout when quantized projections cannot be row-permuted offline by 128-blocks.
     bool v_hr_order = false;
     bool beta_hr_order = false;
     for (int b = 0; b < n_blocks; ++b) {
         if (!blocks[size_t(b)].is_gdp) continue;
         const std::string sm = "layers." + std::to_string(blocks[size_t(b)].mixer_megatron) + ".";
-        if (h.has(sm + "attention.wk.trellis") && (gdp_dk % 128) != 0)
-            throw std::runtime_error("nemochonk hf: EXL3 attention.wk requires qk_head_dim multiple of 128");
-        if (h.has(sm + "attention.wv.trellis") && (gdp_dv % 128) != 0) v_hr_order = true;
-        if (h.has(sm + "attention.w_beta.trellis")) beta_hr_order = true;
+        const bool wk_blk128 = h.has(sm + "attention.wk.trellis") || h.has_fitq2_packed(sm + "attention.wk");
+        const bool wv_blk128 = h.has(sm + "attention.wv.trellis") || h.has_fitq2_packed(sm + "attention.wv");
+        const bool wb_blk128 = h.has(sm + "attention.w_beta.trellis") || h.has_fitq2_packed(sm + "attention.w_beta");
+        if (wk_blk128 && (gdp_dk % 128) != 0)
+            throw std::runtime_error("nemochonk hf: quantized attention.wk requires qk_head_dim multiple of 128");
+        if (wv_blk128 && (gdp_dv % 128) != 0) v_hr_order = true;
+        if (wb_blk128) beta_hr_order = true;
     }
 
     const std::string A = "nemochonk.";
@@ -410,17 +415,42 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     f.kv[A + "squared_relu_tanh_clamp_scale"].num = double(relu_clamp);
     f.kv[A + "hybrid_layer_pattern"].str = pattern;
 
+    const Json * moe_ff_raw = root.get("moe_intermediate_size_per_layer");
+    if (moe_ff_raw && moe_ff_raw->kind != Json::Null && moe_ff_raw->kind != Json::Object)
+        throw std::runtime_error("nemochonk hf: moe_intermediate_size_per_layer must be an object or null");
+    std::map<std::string, int> moe_ff_map;
+    if (moe_ff_raw && moe_ff_raw->kind == Json::Object) {
+        std::map<std::string, bool> valid_moe_keys;
+        for (int b = 0; b < n_blocks; ++b) {
+            if (blocks[size_t(b)].has_moe) valid_moe_keys[std::to_string(blocks[size_t(b)].mixer_megatron)] = true;
+        }
+        for (const auto & [k, v] : moe_ff_raw->obj) {
+            if (v.kind == Json::Null) continue;
+            if (!valid_moe_keys.count(k))
+                throw std::runtime_error("nemochonk hf: moe_intermediate_size_per_layer key '" + k + "' is not an MoE layer");
+            if (v.kind != Json::Number || !std::isfinite(v.num) || std::floor(v.num) != v.num ||
+                v.num < 1.0 || v.num > 262144.0)
+                throw std::runtime_error("nemochonk hf: invalid moe_intermediate_size_per_layer[" + k + "]");
+            moe_ff_map[k] = int(v.num);
+        }
+    }
     std::vector<double> kv_arr(size_t(n_blocks), 0.0);
     std::vector<double> ff_arr(size_t(n_blocks), 0.0);
     std::vector<double> exp_ff_arr(size_t(n_blocks), 0.0);
     for (int b = 0; b < n_blocks; ++b) {
         kv_arr[size_t(b)] = blocks[size_t(b)].is_gdp ? 0.0 : double(n_kv_heads);
         ff_arr[size_t(b)] = blocks[size_t(b)].has_dense ? double(hidden_dim) : 0.0;
-        exp_ff_arr[size_t(b)] = blocks[size_t(b)].has_moe ? double(exp_ff) : 0.0;
+        int blk_exp_ff = exp_ff;
+        if (blocks[size_t(b)].has_moe) {
+            if (const auto it = moe_ff_map.find(std::to_string(blocks[size_t(b)].mixer_megatron)); it != moe_ff_map.end())
+                blk_exp_ff = it->second;
+        }
+        exp_ff_arr[size_t(b)] = blocks[size_t(b)].has_moe ? double(blk_exp_ff) : 0.0;
     }
     f.kv[A + "attention.head_count_kv"].arr = std::move(kv_arr);
     f.kv[A + "feed_forward_length"].arr = std::move(ff_arr);
     f.kv[A + "expert_feed_forward_length"].arr = std::move(exp_ff_arr);
+    f.kv[A + "expert_shared_feed_forward_length"].num = double(exp_ff);
 
     auto & T = f.tensors;
     T["token_embd.weight"] = h.plain("tok_embeddings.weight");
@@ -458,8 +488,16 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
             T[d + "ffn_up_shexp.weight"] = h.matrix(sm + "shared_experts.w1");
             T[d + "ffn_down_shexp.weight"] = h.matrix(sm + "shared_experts.w2");
         }
-        T[d + "ffn_up_exps.weight"] = map_routed_experts(h, sm, n_expert, "w1");
-        T[d + "ffn_down_exps.weight"] = map_routed_experts(h, sm, n_expert, "w2");
+        const bool fitq2_exp = h.has_fitq2_packed(sm + "experts.0.gate_up");
+        std::vector<char> shared_in;
+        T[d + "ffn_up_exps.weight"] = map_routed_experts(h, sm, n_expert, fitq2_exp ? "gate_up" : "w1",
+                                                         fitq2_exp ? &shared_in : nullptr);
+        T[d + "ffn_down_exps.weight"] = map_routed_experts(h, sm, n_expert, fitq2_exp ? "down" : "w2");
+        if (!shared_in.empty()) {
+            GgufValue & sign = f.kv["tqllm.a8." + d + "gate_input"];
+            sign.num = 7.0;
+            sign.str.assign(shared_in.data(), shared_in.size());
+        }
     };
 
     for (int b = 0; b < n_blocks; ++b) {
@@ -509,7 +547,8 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     const Json * mtp = root.get("mtp");
     if (mtp && mtp->kind != Json::Null && mtp->kind != Json::Object)
         throw std::runtime_error("nemochonk hf: 'mtp' must be an object or null");
-    if (h.has("mtp_linear.weight") || h.has("mtp_linear.trellis") || h.has("mtp_layers.0.attention_norm.weight")) {
+    if (h.has("mtp_linear.weight") || h.has("mtp_linear.trellis") || h.has_fitq2_packed("mtp_linear") ||
+        h.has("mtp_layers.0.attention_norm.weight")) {
         const CfgView mtp_v{mtp && mtp->kind == Json::Object ? mtp : nullptr, root};
         const Json * nl = (mtp && mtp->kind == Json::Object) ? mtp->get("n_layers") : nullptr;
         const Json * dp = (mtp && mtp->kind == Json::Object) ? mtp->get("depth") : nullptr;

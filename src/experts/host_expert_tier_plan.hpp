@@ -237,39 +237,144 @@ inline constexpr bool host_tier_os_direct_io_supported() noexcept {
 #endif
 }
 
-// A class gets bytes in proportion to its layers' total packed bytes. Dividing by the
-// class's block size cancels it out, leaving this exact floor block count.
-inline int host_tier_class_blocks(size_t bytes, size_t class_layers, size_t layer_bytes_sum) {
-    return int(bytes / layer_bytes_sum * class_layers +
-               (bytes % layer_bytes_sum) * class_layers / layer_bytes_sum);
+// Default max slot-size ratio for pooling heterogeneous per-layer MoE sizes in HostExpertTier.
+inline constexpr double kHostTierDefaultCoalesceRatio = 1.18;
+
+// Coalesce nearby expert slot sizes into shared pools when a rank has many distinct layer sizes
+// (e.g. heterogeneous per-layer pruned MoE ff_exp), so high-entropy layers can dynamically borrow
+// unused RAM blocks from skewed peer layers within the same pool via HostTierIndex LRU/frequency
+// eviction. Only activates when there are >= min_distinct_classes distinct non-zero sizes and
+// max_ratio > 1.0; each merged layer maps to its pool's largest slot size (preserving alignment).
+inline std::vector<size_t> host_tier_coalesce_size_classes(const std::vector<size_t> & layer_bytes,
+                                                           double max_ratio = kHostTierDefaultCoalesceRatio,
+                                                           size_t min_distinct_classes = 5) {
+    if (layer_bytes.empty() || !std::isfinite(max_ratio) || max_ratio <= 1.0) return layer_bytes;
+    std::vector<size_t> uniq;
+    uniq.reserve(layer_bytes.size());
+    for (size_t b : layer_bytes) {
+        if (b > 0) uniq.push_back(b);
+    }
+    std::sort(uniq.begin(), uniq.end(), std::greater<size_t>());
+    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+    if (uniq.size() < min_distinct_classes) return layer_bytes;
+
+    std::vector<size_t> pooled(uniq.size(), 0);
+    size_t hi = 0;
+    for (size_t i = 0; i < uniq.size(); ++i) {
+        const size_t s = uniq[i];
+        if (hi == 0 || double(hi) > double(s) * max_ratio) hi = s;
+        pooled[i] = hi;
+    }
+    std::vector<size_t> out(layer_bytes.size(), 0);
+    for (size_t l = 0; l < layer_bytes.size(); ++l) {
+        const size_t b = layer_bytes[l];
+        if (!b) continue;
+        const auto it = std::lower_bound(uniq.begin(), uniq.end(), b, std::greater<size_t>());
+        if (it != uniq.end() && *it == b) out[l] = pooled[size_t(it - uniq.begin())];
+    }
+    return out;
 }
 
-// Distribute `bytes` across distinct size classes `sizes[k]` (with `counts[k]` layers each) proportionally,
-// then pack leftover slack with largest-remainder deficit so multi-class chunks do not waste ~1 block/class.
+// A class gets bytes in proportion to its layers' total packed bytes. Dividing by the
+// class's block size cancels it out, leaving this exact floor block count (overflow-safe).
+inline int host_tier_class_blocks(size_t bytes, size_t class_layers, size_t layer_bytes_sum) {
+    if (!bytes || !class_layers || !layer_bytes_sum) return 0;
+    const size_t q = bytes / layer_bytes_sum;
+    const size_t r = bytes % layer_bytes_sum;
+    const size_t max_i = size_t(std::numeric_limits<int>::max());
+    if (q > max_i / class_layers) return std::numeric_limits<int>::max();
+    const size_t hi = q * class_layers;
+    size_t lo = 0;
+    if (class_layers <= std::numeric_limits<size_t>::max() / std::max<size_t>(1u, r)) {
+        lo = (r * class_layers) / layer_bytes_sum;
+    } else {
+        // Portable binary mul-div for (r * class_layers) / layer_bytes_sum without 128-bit integers.
+        size_t acc = 0, quot = 0, a = r, b = class_layers;
+        while (b > 0) {
+            if (b & 1u) {
+                if (acc >= layer_bytes_sum - a) {
+                    acc -= (layer_bytes_sum - a);
+                    ++quot;
+                } else {
+                    acc += a;
+                }
+            }
+            if (a >= layer_bytes_sum - a) {
+                a -= (layer_bytes_sum - a);
+                quot += (b >> 1);
+            } else {
+                a += a;
+            }
+            b >>= 1;
+        }
+        lo = quot;
+    }
+    return (lo >= max_i || hi >= max_i - lo) ? std::numeric_limits<int>::max() : int(hi + lo);
+}
+
+// Distribute `bytes` across distinct size classes `sizes[k]` (with weight `counts[k]` each) proportionally,
+// clamping any class with a positive `caps[k]` (e.g. ceil(class_deficit / target_chunks)) via water-filling
+// so small classes cannot waste blocks beyond their total deficit, then pack leftover slack with
+// largest-remainder deficit so multi-class chunks do not waste ~1 block/class.
 inline std::vector<int> host_tier_pack_class_blocks(size_t bytes, const std::vector<size_t> & sizes,
-                                                    const std::vector<size_t> & counts) {
+                                                    const std::vector<size_t> & counts,
+                                                    const std::vector<int> & caps = {}) {
     std::vector<int> blocks(sizes.size(), 0);
     if (!bytes || sizes.empty() || sizes.size() != counts.size()) return blocks;
-    size_t layer_bytes_sum = 0;
-    for (size_t k = 0; k < sizes.size(); ++k) layer_bytes_sum += sizes[k] * counts[k];
-    if (!layer_bytes_sum) return blocks;
-    size_t used = 0;
+    std::vector<uint8_t> active(sizes.size(), 0u);
     for (size_t k = 0; k < sizes.size(); ++k) {
-        if (!sizes[k] || !counts[k]) continue;
-        blocks[k] = host_tier_class_blocks(bytes, counts[k], layer_bytes_sum);
-        used += size_t(blocks[k]) * sizes[k];
+        if (sizes[k] > 0 && counts[k] > 0) active[k] = 1u;
     }
-    size_t rem = bytes > used ? (bytes - used) : 0;
+    auto cap_of = [&](size_t k) noexcept -> int {
+        return (k < caps.size() && caps[k] > 0) ? caps[k] : std::numeric_limits<int>::max();
+    };
+    size_t rem = bytes;
+    for (;;) {
+        size_t wsum = 0;
+        for (size_t k = 0; k < sizes.size(); ++k) {
+            if (!active[k]) continue;
+            if (sizes[k] > std::numeric_limits<size_t>::max() / counts[k] ||
+                wsum > std::numeric_limits<size_t>::max() - sizes[k] * counts[k]) {
+                return blocks;
+            }
+            wsum += sizes[k] * counts[k];
+        }
+        if (!wsum) return blocks;
+        const size_t pass_bytes = rem;
+        bool capped_any = false;
+        for (size_t k = 0; k < sizes.size(); ++k) {
+            if (!active[k]) continue;
+            const int target = host_tier_class_blocks(pass_bytes, counts[k], wsum);
+            const int cap = cap_of(k);
+            if (target >= cap) {
+                const int fit = int(std::min<size_t>(size_t(cap), rem / sizes[k]));
+                blocks[k] = fit;
+                rem -= size_t(fit) * sizes[k];
+                active[k] = 0u;
+                capped_any = true;
+            }
+        }
+        if (!capped_any) {
+            for (size_t k = 0; k < sizes.size(); ++k) {
+                if (!active[k]) continue;
+                const int fit = host_tier_class_blocks(pass_bytes, counts[k], wsum);
+                blocks[k] = fit;
+                rem -= size_t(fit) * sizes[k];
+            }
+            break;
+        }
+    }
+    // Maximizing per-weight deficit (pass_bytes / wsum - blocks[k] / counts[k]) is identical to minimizing
+    // blocks[k] / counts[k] across remaining active uncapped classes.
     for (;;) {
         size_t best = sizes.size();
-        double best_deficit = -1e30;
+        double best_ratio = 0.0;
         for (size_t k = 0; k < sizes.size(); ++k) {
-            if (!sizes[k] || !counts[k] || sizes[k] > rem) continue;
-            const double target_blocks = double(bytes) * double(counts[k]) / double(layer_bytes_sum);
-            const double deficit = (target_blocks - double(blocks[k])) / double(counts[k]);
-            if (best == sizes.size() || deficit > best_deficit) {
+            if (!active[k] || sizes[k] > rem || blocks[k] >= cap_of(k)) continue;
+            const double ratio = double(blocks[k]) / double(counts[k]);
+            if (best == sizes.size() || ratio < best_ratio) {
                 best = k;
-                best_deficit = deficit;
+                best_ratio = ratio;
             }
         }
         if (best == sizes.size()) break;
@@ -277,6 +382,40 @@ inline std::vector<int> host_tier_pack_class_blocks(size_t bytes, const std::vec
         rem -= sizes[best];
     }
     return blocks;
+}
+
+struct HostTierTrimResult {
+    size_t chunk_bytes = 0;
+    int elastic_chunks = 0;
+    size_t want_bytes = 0;
+    bool trimmed = false;
+};
+
+// Trim dead tail slack from an elastic chunk size (aligned up to `align_bytes`, e.g. 2 MiB THP or 4 KiB).
+// When all classes already hit their deficit caps (`all_capped`), preserves `elastic_chunks` so trimmed
+// chunks actually reduce pinned RAM rather than inflating chunk count past 100% coverage; otherwise
+// converts reclaimed tail bytes into extra full chunks up to `max_needed_chunks` within `want_bytes`.
+inline HostTierTrimResult host_tier_trim_chunk_plan(size_t chunk_bytes, int elastic_chunks, size_t want_bytes,
+                                                    size_t packed_bytes, size_t max_slot_bytes, size_t align_bytes,
+                                                    bool all_capped, int max_needed_chunks = 0) noexcept {
+    HostTierTrimResult out{chunk_bytes, elastic_chunks, want_bytes, false};
+    if (!chunk_bytes || elastic_chunks <= 0 || !packed_bytes || !max_slot_bytes) return out;
+    const size_t align = std::max<size_t>(1u, align_bytes);
+    if (packed_bytes > std::numeric_limits<size_t>::max() - (align - 1u)) return out;
+    const size_t trimmed_b = ((packed_bytes + align - 1u) / align) * align;
+    if (trimmed_b < max_slot_bytes || trimmed_b >= chunk_bytes) return out;
+    int new_elastic = elastic_chunks;
+    if (!all_capped) {
+        const size_t raw_el = want_bytes / trimmed_b;
+        int budget_el = int(std::min<size_t>(raw_el, size_t(std::numeric_limits<int>::max())));
+        if (max_needed_chunks > 0) budget_el = std::min(budget_el, max_needed_chunks);
+        new_elastic = std::max(elastic_chunks, budget_el);
+    }
+    out.chunk_bytes = trimmed_b;
+    out.elastic_chunks = new_elastic;
+    out.want_bytes = size_t(new_elastic) * trimmed_b;
+    out.trimmed = true;
+    return out;
 }
 
 }  // namespace tqllm

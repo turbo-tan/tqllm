@@ -254,7 +254,8 @@ __global__ void clamped_relu_sqr_bf16_to_half_grouped_k(const __nv_bfloat16 * in
                                                         const int * __restrict__ groups,
                                                         int group_cap, int width, float clamp_scale) {
     const int slot = int(blockIdx.z);
-    const int cnt = counts[slot];
+    const int raw_cnt = counts[slot];
+    const int cnt = raw_cnt < group_cap ? raw_cnt : group_cap;
     if (int(blockIdx.y) >= cnt) return;
     const int d = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
     if (d >= width) return;
@@ -487,7 +488,9 @@ __device__ __forceinline__ void combine_online_argmax(float & vA, int & iA, floa
     }
 }
 
-__device__ __forceinline__ void block_online_argmax(float & bv, int & bi, float & ls, float inv_temp) {
+template <int BLOCK_THREADS>
+__device__ __forceinline__ void block_online_argmax_t(float & bv, int & bi, float & ls, float inv_temp) {
+    constexpr int kWarps = BLOCK_THREADS / 32;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
 #pragma unroll
@@ -497,9 +500,9 @@ __device__ __forceinline__ void block_online_argmax(float & bv, int & bi, float 
         const float ol = __shfl_xor_sync(0xffffffffu, ls, o);
         combine_online_argmax(bv, bi, ls, ov, oi, ol, inv_temp);
     }
-    __shared__ float sv[32];
-    __shared__ int si[32];
-    __shared__ float sl[32];
+    __shared__ float sv[kWarps];
+    __shared__ int si[kWarps];
+    __shared__ float sl[kWarps];
     if (lane == 0) {
         sv[warp] = bv;
         si[warp] = bi;
@@ -507,11 +510,17 @@ __device__ __forceinline__ void block_online_argmax(float & bv, int & bi, float 
     }
     __syncthreads();
     if (warp == 0) {
-        bv = sv[lane];
-        bi = si[lane];
-        ls = sl[lane];
+        if (lane < kWarps) {
+            bv = sv[lane];
+            bi = si[lane];
+            ls = sl[lane];
+        } else {
+            bv = -INFINITY;
+            bi = -1;
+            ls = 0.0f;
+        }
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
+        for (int o = kWarps >> 1; o > 0; o >>= 1) {
             const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
             const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
             const float ol = __shfl_xor_sync(0xffffffffu, ls, o);
@@ -520,54 +529,47 @@ __device__ __forceinline__ void block_online_argmax(float & bv, int & bi, float 
     }
 }
 
-__global__ void __launch_bounds__(1024) argmax_top1_prob_k(const float * __restrict__ logits, int vocab,
-                                                           int * __restrict__ out_id, float * __restrict__ out_prob) {
-    float bv = -INFINITY;
-    int bi = -1;
-    float ls = 0.0f;
-    for (int i = threadIdx.x; i < vocab; i += 1024) {
-        const float v = logits[i];
-        if (!isfinite(v)) continue;
+__device__ __forceinline__ void online_argmax_scan(const float * __restrict__ logits, int vocab, int start, int stride,
+                                                   float inv_temp, float & bv, int & bi, float & ls) {
+    const bool inf_t = isinf(inv_temp);
+    auto step = [&](float v, int idx) {
+        if (!isfinite(v)) return;
         if (bi < 0) {
-            bv = v; bi = i; ls = 1.0f;
+            bv = v; bi = idx; ls = 1.0f;
         } else if (v > bv) {
-            ls = ls * expf(bv - v) + 1.0f;
-            bv = v; bi = i;
+            ls = (inf_t ? 0.0f : (ls * expf((bv - v) * inv_temp))) + 1.0f;
+            bv = v; bi = idx;
         } else {
-            ls += expf(v - bv);
+            const float d = v - bv;
+            ls += (d >= 0.0f) ? 1.0f : (inf_t ? 0.0f : expf(d * inv_temp));
         }
-    }
-    block_online_argmax(bv, bi, ls, 1.0f);
-    if (threadIdx.x == 0) {
-        out_id[0] = bi;
-        out_prob[0] = (bi >= 0 && ls > 0.0f) ? (1.0f / ls) : 0.0f;
+    };
+    const bool vec4 = (reinterpret_cast<uintptr_t>(logits) & 15u) == 0u;
+    if (vec4) {
+        const int v4 = vocab >> 2;
+        const auto * l4 = reinterpret_cast<const float4 *>(logits);
+        for (int i4 = start; i4 < v4; i4 += stride) {
+            const float4 f = __ldg(l4 + i4);
+            const int base = i4 << 2;
+            step(f.x, base + 0);
+            step(f.y, base + 1);
+            step(f.z, base + 2);
+            step(f.w, base + 3);
+        }
+        const int rem0 = v4 << 2;
+        for (int i = rem0 + start; i < vocab; i += stride) step(__ldg(logits + i), i);
+    } else {
+        for (int i = start; i < vocab; i += stride) step(__ldg(logits + i), i);
     }
 }
 
-__global__ void __launch_bounds__(1024) token_softmax_prob_k(const float * __restrict__ logits, int vocab,
-                                                             const int * __restrict__ picked_id, float inv_temp,
-                                                             float * __restrict__ out_prob) {
-    if (!(inv_temp > 0.0f)) {
-        if (threadIdx.x == 0) out_prob[0] = 0.0f;
-        return;
-    }
-    float bv = -INFINITY;
-    int bi = -1;
-    float ls = 0.0f;
-    for (int i = threadIdx.x; i < vocab; i += 1024) {
-        const float v = logits[i];
-        if (!isfinite(v)) continue;
-        if (bi < 0) {
-            bv = v; bi = i; ls = 1.0f;
-        } else if (v > bv) {
-            ls = ls * scaled_exp_diff(bv - v, inv_temp) + 1.0f;
-            bv = v; bi = i;
-        } else {
-            ls += scaled_exp_diff(v - bv, inv_temp);
-        }
-    }
-    block_online_argmax(bv, bi, ls, inv_temp);
-    if (threadIdx.x == 0) {
+__device__ __forceinline__ void finish_online_argmax(const float * __restrict__ logits, int vocab, float bv, int bi,
+                                                     float ls, float inv_temp, const int * __restrict__ picked_id,
+                                                     int * __restrict__ out_id, float * __restrict__ out_prob) {
+    if (out_id) {
+        out_id[0] = bi;
+        out_prob[0] = (bi >= 0 && ls > 0.0f) ? (1.0f / ls) : 0.0f;
+    } else {
         const int pid = picked_id[0];
         float p = 0.0f;
         if (bi >= 0 && ls > 0.0f && pid >= 0 && pid < vocab) {
@@ -576,6 +578,47 @@ __global__ void __launch_bounds__(1024) token_softmax_prob_k(const float * __res
         }
         out_prob[0] = p;
     }
+}
+
+__global__ void __launch_bounds__(1024) online_argmax_1blk_k(const float * __restrict__ logits, int vocab,
+                                                             float inv_temp, const int * __restrict__ picked_id,
+                                                             int * __restrict__ out_id, float * __restrict__ out_prob) {
+    if (!out_id && !(inv_temp > 0.0f)) {
+        if (threadIdx.x == 0) out_prob[0] = 0.0f;
+        return;
+    }
+    float bv = -INFINITY;
+    int bi = -1;
+    float ls = 0.0f;
+    online_argmax_scan(logits, vocab, int(threadIdx.x), 1024, inv_temp, bv, bi, ls);
+    block_online_argmax_t<1024>(bv, bi, ls, inv_temp);
+    if (threadIdx.x == 0) finish_online_argmax(logits, vocab, bv, bi, ls, inv_temp, picked_id, out_id, out_prob);
+}
+
+__global__ void __launch_bounds__(256) online_argmax_stage1_k(const float * __restrict__ logits, int vocab,
+                                                              float inv_temp, float * __restrict__ scratch) {
+    float bv = -INFINITY;
+    int bi = -1;
+    float ls = 0.0f;
+    online_argmax_scan(logits, vocab, int(blockIdx.x) * 256 + int(threadIdx.x), kProbScratchBlocks * 256,
+                       inv_temp, bv, bi, ls);
+    block_online_argmax_t<256>(bv, bi, ls, inv_temp);
+    if (threadIdx.x == 0) {
+        scratch[blockIdx.x] = bv;
+        scratch[kProbScratchBlocks + blockIdx.x] = __int_as_float(bi);
+        scratch[2 * kProbScratchBlocks + blockIdx.x] = ls;
+    }
+}
+
+__global__ void __launch_bounds__(kProbScratchBlocks) online_argmax_stage2_k(
+        const float * __restrict__ logits, int vocab, const float * __restrict__ scratch, float inv_temp,
+        const int * __restrict__ picked_id, int * __restrict__ out_id, float * __restrict__ out_prob) {
+    const int tid = int(threadIdx.x);
+    float bv = scratch[tid];
+    int bi = __float_as_int(scratch[kProbScratchBlocks + tid]);
+    float ls = scratch[2 * kProbScratchBlocks + tid];
+    block_online_argmax_t<kProbScratchBlocks>(bv, bi, ls, inv_temp);
+    if (tid == 0) finish_online_argmax(logits, vocab, bv, bi, ls, inv_temp, picked_id, out_id, out_prob);
 }
 
 }  // namespace
@@ -621,16 +664,29 @@ void mtp_cat_norms_f32(const float * emb, const float * h, const float * enorm_w
     check_launch("mtp_cat_norms_f32");
 }
 
-void argmax_top1_prob(const float * logits, int vocab, int * out_id, float * out_prob, cudaStream_t s) {
+void argmax_top1_prob(const float * logits, int vocab, int * out_id, float * out_prob, cudaStream_t s,
+                      float * scratch) {
     if (vocab <= 0 || !logits || !out_id || !out_prob) return;
-    argmax_top1_prob_k<<<1, 1024, 0, s>>>(logits, vocab, out_id, out_prob);
+    if (scratch && vocab > 4096) {
+        online_argmax_stage1_k<<<kProbScratchBlocks, 256, 0, s>>>(logits, vocab, 1.0f, scratch);
+        online_argmax_stage2_k<<<1, kProbScratchBlocks, 0, s>>>(logits, vocab, scratch, 1.0f, nullptr, out_id, out_prob);
+        check_launch("argmax_top1_prob_mb");
+        return;
+    }
+    online_argmax_1blk_k<<<1, 1024, 0, s>>>(logits, vocab, 1.0f, nullptr, out_id, out_prob);
     check_launch("argmax_top1_prob");
 }
 
 void token_softmax_prob(const float * logits, int vocab, const int * picked_id, float inv_temp,
-                        float * out_prob, cudaStream_t s) {
+                        float * out_prob, cudaStream_t s, float * scratch) {
     if (vocab <= 0 || !logits || !picked_id || !out_prob) return;
-    token_softmax_prob_k<<<1, 1024, 0, s>>>(logits, vocab, picked_id, inv_temp, out_prob);
+    if (scratch && vocab > 4096 && inv_temp > 0.0f) {
+        online_argmax_stage1_k<<<kProbScratchBlocks, 256, 0, s>>>(logits, vocab, inv_temp, scratch);
+        online_argmax_stage2_k<<<1, kProbScratchBlocks, 0, s>>>(logits, vocab, scratch, inv_temp, picked_id, nullptr, out_prob);
+        check_launch("token_softmax_prob_mb");
+        return;
+    }
+    online_argmax_1blk_k<<<1, 1024, 0, s>>>(logits, vocab, inv_temp, picked_id, nullptr, out_prob);
     check_launch("token_softmax_prob");
 }
 

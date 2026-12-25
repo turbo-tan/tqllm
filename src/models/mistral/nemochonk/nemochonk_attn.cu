@@ -601,7 +601,7 @@ __global__ void __launch_bounds__(kHeads * 8) dsa_mqa_16x256_tc_k(
 #endif
 }
 
-// Fast coalesced warp-per-key indexer scoring for NemoChonk Nano (idx_n_head=4, tile=8) & Flash (idx_n_head=8, tile=4).
+// Fast coalesced warp-per-key indexer scoring for NemoChonk Nano (idx_n_head=4, tile=8) & Flash (idx_n_head=8, tile=8).
 // Reads each BF16 ik_cache row ONCE via 64-bit coalesced loads and scores up to kTileT query tokens x kIdxH heads.
 template <int kIdxH, int kTileT>
 __global__ void __launch_bounds__(128) dsa_indexer_scores_128_k(
@@ -616,7 +616,7 @@ __global__ void __launch_bounds__(128) dsa_indexer_scores_128_k(
     const int j = int(blockIdx.x) * 4 + warp;
 
     extern __shared__ __align__(16) float sh[];
-    float * s_iq = sh;                        // [nt * kIdxH * 128] (<= 16 KiB)
+    float * s_iq = sh;                        // [nt * kIdxH * 128] (<= 32 KiB)
     float * s_iw = s_iq + nt * kIdxH * 128;   // [nt * kIdxH]
 
     const float w_scale = rsqrtf(float(kIdxH * 128));
@@ -1270,18 +1270,17 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
         const dim3 grid(unsigned((seq_len + 63) / 64), unsigned((n + 31) / 32));
         dsa_indexer_scores_tc128_k<8><<<grid, 256, 0, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len);
         check_attn_launch("dsa_indexer_scores_tc128x8");
-    } else if (idx_dim == 128 && idx_n_head == 4) {
+    } else if (idx_dim == 128 && (idx_n_head == 4 || idx_n_head == 8)) {
         const int nt_max = (n < 8) ? n : 8;
-        const size_t smem = size_t(nt_max * (4 * 128 + 4)) * sizeof(float);
+        const size_t smem = size_t(nt_max * (idx_n_head * 128 + idx_n_head)) * sizeof(float);
         const dim3 grid(unsigned((seq_len + 3) / 4), unsigned((n + 7) / 8));
-        dsa_indexer_scores_128_k<4, 8><<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len, d_pos);
-        check_attn_launch("dsa_indexer_scores_128x4");
-    } else if (idx_dim == 128 && idx_n_head == 8) {
-        const int nt_max = (n < 4) ? n : 4;
-        const size_t smem = size_t(nt_max * (8 * 128 + 8)) * sizeof(float);
-        const dim3 grid(unsigned((seq_len + 3) / 4), unsigned((n + 3) / 4));
-        dsa_indexer_scores_128_k<8, 4><<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len, d_pos);
-        check_attn_launch("dsa_indexer_scores_128x8");
+        if (idx_n_head == 4) {
+            dsa_indexer_scores_128_k<4, 8><<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len, d_pos);
+            check_attn_launch("dsa_indexer_scores_128x4");
+        } else {
+            dsa_indexer_scores_128_k<8, 8><<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len, d_pos);
+            check_attn_launch("dsa_indexer_scores_128x8");
+        }
     } else {
         const size_t smem = size_t(idx_n_head * idx_dim + idx_n_head) * sizeof(float);
         if (smem > 48u * 1024u)

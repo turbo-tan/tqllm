@@ -4,11 +4,21 @@
 
 namespace tqllm {
 
-// Host payload header. Parts follow in order: input sign bits, FP16 row
-// scales, output sign bits, streams. All fields are little-endian.
+// Host payload header. Parts follow in order: input sign bits, row scales
+// (FP16 in FITQ 1.0, FP32 when kFitqFlagScaleF32 is set), output sign bits,
+// streams. All fields are little-endian.
 constexpr uint8_t kFitqCodePlain8 = 7;
-constexpr uint8_t kFitqMaxRotInLog2 = 13;   // matches cols <= 8192 (1 << 13)
+constexpr uint8_t kFitqCodeFq6 = 8;         // FITQ 2.0 fq6: Q3 + 4-bit fine, coarse_scale=3, fine_scale=5, centre=105.0
+constexpr uint8_t kFitqMaxRotInLog2 = 13;   // FITQ 1.0 full-row rotation cap (cols <= 8192)
 constexpr uint8_t kFitqMaxRotOutLog2 = 12;
+
+// FitqMat::flags bitmask. Bits 0..1 match FITQ 1.0 (2 * has_in_sign + has_out_sign).
+constexpr uint8_t kFitqFlagOutSign    = 1u << 0;
+constexpr uint8_t kFitqFlagInSign     = 1u << 1;
+constexpr uint8_t kFitqFlagScaleF32   = 1u << 2;  // FITQ 2.0: row scales are F32 (4 B/row)
+constexpr uint8_t kFitqFlagInputMajor = 1u << 3;  // FITQ 2.0: streams are [cols/16][rows/16][W] input-major
+constexpr uint8_t kFitqFlagA8Block128 = 1u << 4;  // FITQ 2.0: A8 quantization uses 128-element input blocks
+constexpr uint8_t kFitqV2Flags = kFitqFlagScaleF32 | kFitqFlagInputMajor | kFitqFlagA8Block128;
 
 struct FitqMat {
     uint32_t magic = 0x51544946;  // "FITQ"
@@ -46,6 +56,7 @@ constexpr FitqCodeParams fitq_code_params(int code) {
         case 4: return {32, 16, 2, 1, 4, 28.5f};
         case 5: return {32, 20, 3, 4, 7, 114.5f};
         case 6: return {32, 24, 4, 4, 3, 112.5f};
+        case kFitqCodeFq6: return {32, 24, 4, 3, 5, 105.0f};
         default: return {32, 8, 0, 0, 0, 128.0f};
     }
 }
@@ -85,12 +96,20 @@ constexpr uint32_t fitq_split_hi(uint32_t phase) {
     return phase == 0 ? 0xca260199u : phase == 1 ? 0xe0a3bae7u : phase == 2 ? 0x30541ca5u : 0x6764aa37u;
 }
 
+#ifdef __CUDACC__
+__host__ __device__
+#endif
 constexpr uint32_t fitq_tile_bytes(uint8_t code) {
-    return code < 7 ? uint32_t(fitq_code_params(code).step_bits) * 8u : (code == kFitqCodePlain8 ? 256u : 0u);
+    return (code < 7 || code == kFitqCodeFq6)
+        ? uint32_t(fitq_code_params(code).step_bits) * 8u
+        : (code == kFitqCodePlain8 ? 256u : 0u);
 }
 
+#ifdef __CUDACC__
+__host__ __device__
+#endif
 constexpr float fitq_code_centre(uint8_t code) {
-    return code < 7 ? fitq_code_params(code).centre : 128.0f;
+    return (code < 7 || code == kFitqCodeFq6) ? fitq_code_params(code).centre : 128.0f;
 }
 
 } // namespace tqllm

@@ -79,6 +79,42 @@ int run_muse15_turn_reuse_case(const std::filesystem::path & dir, int gpu_count)
         test("layers", drafter, true, false);
         test("tp", drafter, false, true);
     }
+    // Three slots on a card with room for one slot's K/V: a finished slot's kept K/V makes room for the next request, a running
+    // slot's does not (16 GB, three users: "out of memory growing VMM KV cache to 128 tokens" with nothing running)
+    if (muse_detail::MuseVmmBuffer::vmm_supported(0)) {
+        using muse_detail::MuseVmmBuffer;
+        static size_t limit = SIZE_MAX;
+        const auto map_memory = MuseVmmBuffer::map_memory;
+        MuseVmmBuffer::map_memory = [](CUmemGenericAllocationHandle * h, size_t bytes, const CUmemAllocationProp * prop) {
+            return tqllm_cuda::dev_bytes_counter() + bytes > limit ? CUDA_ERROR_OUT_OF_MEMORY : cuMemCreate(h, bytes, prop, 0);
+        };
+        auto e = make_muse_engine_gguf(target, "", 131072u, drafter, "bf16", false, {}, {}, false, /*slots=*/3);
+        const size_t before = tqllm_cuda::dev_bytes_counter();
+        const auto a = run(*e, first, 40), b = [&] { e->select_slot(1); return run(*e, second, 40); }();
+        const size_t one = (tqllm_cuda::dev_bytes_counter() - before) / 2;
+        e->spec_abort(0);
+        e->spec_abort(1);
+        limit = tqllm_cuda::dev_bytes_counter() + one;
+        e->select_slot(0);
+        check(one > 0 && run(*e, first, 40) == a, "room for one", "first slot");
+        e->select_slot(1);
+        std::string error;
+        try {
+            e->set_ignore_eos(true);
+            e->spec_begin(second, 40, 0);
+        } catch (const std::exception & x) { error = x.what(); }
+        check(error.empty() && e->prefix_reuse(0, second) == 0u, "room for one", "a finished slot makes room for the next request");
+        if (error.empty()) {
+            e->select_slot(2);
+            try { e->spec_begin(first, 40, 0); } catch (const std::exception & x) { error = x.what(); }
+            check(error.find("out of memory") != std::string::npos, "room for one", "a running slot keeps its K/V: the next one waits");
+            e->spec_abort(2);
+            e->select_slot(1);
+            while (e->spec_advance()) {}
+            check(e->spec_finish(nullptr) == b, "room for one", "the running answer is the same");
+        }
+        MuseVmmBuffer::map_memory = map_memory;
+    }
     return fails;
 }
 
