@@ -258,6 +258,8 @@ int main() {
         const auto p3090_2k = prefill_plan(q4, t3090, 1810, 1630 * MB);
         expect(p3090_2k.release == 0 && p3090_2k.chunk.staging == 0 && p3090_2k.chunk.dense_cache == 0 && p3090_2k.host_copies == 0,
                "3090 24 GB resident 1.8K: fits in 1630 MB free without lending any bank or allocating staging/dense pool");
+        // the same with the scratch 1,810 tokens really hold (at most 836 MB, counted live) in place of the arena rule's
+        expect(p3090_2k.need - p3090_2k.chunk.arena + (836 - 256) * MB <= 1630 * MB, "3090 24 GB resident 1.8K: fits with the counted scratch");
         // 3090 100 short 140-token chat pieces (12.5K total, piece_tokens=140) also lend 0 banks
         PrefillTuning t_chat = t3090; t_chat.policy.piece_tokens = 140;
         t_chat.arena_bytes = prefill_arena_req(2600 * MB, 256, 0, 16, 64 * MB, false);
@@ -482,6 +484,46 @@ int main() {
             expect(p1m.release == 0 && p1m.host_copies == 0,
                    "16 GB V100 REAP-128E 1M-token prefill (chunk=8192, sub=512) lends 0 expert banks");
         }
+    }
+    {   // RTX 5060 Ti, Qwen4-35B TQX_M: a first prompt of 1,861 tokens stopped with "out of memory" (plan 987 MB, 990 MB free).
+        // MB of scratch one layer of a chunk held at once, counted live (rows; first layer or the most of the recurrent and
+        // attention layers; PLE layer, 918 MB at 2,169 rows while it had ten wide row sets)
+        struct Live { int rows; size_t layer, ple; };
+        const std::vector<Live> counted{{0, 200, 180}, {335, 240, 210}, {609, 365, 295}, {1080, 483, 421}, {1672, 567, 589}, {2169, 836, 722}, {2713, 826, 723}, {3435, 816, 757}, {8027, 929, 1025}, {19176, 1452, 1548}};
+        std::vector<std::pair<int, size_t>> live; for (const auto & l : counted) live.push_back({l.rows, std::max(l.layer, l.ple)});
+        const auto held = [&](int rows) {
+            size_t i = 1; while (i + 1 < live.size() && live[i].first < rows) ++i;
+            const auto [r0, m0] = live[i - 1]; const auto [r1, m1] = live[i];
+            return size_t(double(m0) + (double(m1) - double(m0)) * (rows - r0) / (r1 - r0)) * MB;
+        };
+        PrefillShape q; q.hidden = 2048; q.hc = 4; q.expert_ff = 512; q.topk = 8; q.experts = 256; q.layers = 40; q.expert_block_bytes = 1420 * 1024;
+        bool short_before = false, enough = true, lent = true, capped = true, same = true;
+        for (int rows = 256; rows <= 16384; rows += 61) {
+            PrefillTuning t; t.chunk = std::max(1024, rows); t.stage = 32; t.arena_bytes = prefill_arena_req(2600 * MB, rows, 0, 16, 64 * MB, false);
+            for (const size_t free_mb : {300, 666, 990, 1400, 2500}) {
+                const auto before = prefill_plan(q, t, rows, free_mb * MB);
+                auto p = before; size_t arena = p.chunk.arena;
+                count_short_chunk_scratch(p, arena, q, rows, free_mb * MB, 12970 * MB);
+                short_before |= before.chunk.arena < held(rows);
+                enough &= arena >= held(rows) && p.need >= before.need - before.chunk.arena + held(rows);
+                lent &= p.release + free_mb * MB >= p.need;
+                same &= rows < 5500 || (p.need == before.need && arena == before.chunk.arena);
+                auto tight = before; size_t a2 = tight.chunk.arena; const size_t most = before.need + 10 * MB;
+                count_short_chunk_scratch(tight, a2, q, rows, free_mb * MB, most);
+                capped &= tight.need <= most;
+            }
+        }
+        // larger cards do not get the correction: what a chunk holds past the arena stays inside what they keep free, the
+        // 480 MB of a card with every expert resident and the 384 MB lent beyond the plan elsewhere
+        bool inside = true;
+        for (int rows = 256; rows <= 16384; rows += 61)
+            inside &= held(rows) <= prefill_arena_req(2600 * MB, rows, 0, 16, 64 * MB, false) + 384 * MB;
+        expect(inside && borrow_spare_bytes([] { PrefillPlan p; p.release = 1; return p; }(), false) == 384 * MB, "a larger card's spare memory holds the rest");
+        expect(short_before, "the arena rule alone is below what a short chunk's layers hold");
+        expect(enough, "planned bytes cover the scratch the layers hold, 256 to 16,384 tokens");
+        expect(lent, "free memory and the lent banks cover the plan at every free size");
+        expect(same, "from 5,500 tokens the plan is unchanged");
+        expect(capped, "never asks for more than every bank lent gives");
     }
     std::printf(fails ? "PREFILL_PLAN FAIL\n" : "PREFILL_PLAN PASS\n");
     return fails ? 1 : 0;

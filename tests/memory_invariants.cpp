@@ -1,0 +1,415 @@
+// What must hold for any card, prompt and conversation, checked on many random cases with a fixed seed (no CUDA). Every
+// expected value comes from a mock that counts the memory itself: pages mapped one by one, banks released and rebuilt,
+// kernel text written from known numbers. A test that repeats the formula it checks cannot fail and does not belong here.
+#include "core/device_free.hpp"
+#include "models/qwen/qwen4exp/memory_plan.hpp"
+#include "models/qwen/qwen4exp/prefill_plan.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace tqllm;
+using namespace tqllm::flashnext;
+
+namespace {
+constexpr size_t MB = size_t(1) << 20;
+int fails = 0, shown = 0;
+const char * part = "";
+void check(bool ok, const char * what, long at = -1) {
+    if (ok) return;
+    ++fails;
+    if (++shown <= 20) std::printf("FAIL %s: %s (case %ld)\n", part, what, at);
+}
+struct Rng {
+    std::mt19937_64 g;
+    explicit Rng(uint64_t seed) : g(seed) {}
+    size_t in(size_t lo, size_t hi) { return lo + size_t(g() % (hi - lo + 1)); }  // both ends included
+    bool one_in(size_t n) { return g() % n == 0; }
+    template <class T> T of(std::initializer_list<T> v) { return *(v.begin() + long(g() % v.size())); }
+};
+
+// ---- a prompt's plan ----
+
+PrefillShape random_shape(Rng & r) {
+    PrefillShape s;
+    s.hidden = r.of({1024, 2048, 2560, 4096}); s.hc = r.of({1, 2, 4}); s.expert_ff = r.of({512, 640, 1024});
+    s.topk = r.of({4, 8, 10}); s.experts = r.of({128, 256, 512}); s.layers = int(r.in(24, 64));
+    s.expert_block_bytes = r.in(300 * 1024, 6 * MB); s.wide_bf16 = r.one_in(2);
+    return s;
+}
+PrefillTuning random_tuning(Rng & r) {
+    PrefillTuning t;
+    t.chunk = int(r.in(1, 32)) * 1024; t.sub = r.of({512, 1024, 2048}); t.stage = r.of({32, 64, 192});
+    t.arena_bytes = r.in(0, 3800) * MB; t.dense_cache_bytes = r.in(0, 600) * MB; t.workspace_bytes = r.in(256, 1024) * MB;
+    t.mtp_bank_bytes = r.in(0, 700) * MB; t.context_bytes = r.in(0, 6000) * MB;
+    t.policy.all_experts_resident = r.one_in(3); t.policy.mtp_bank_resident = r.one_in(2);
+    t.policy.kv_inline_single_chunk = r.one_in(2); t.policy.one_pass_max = r.one_in(2) ? 2048 : 0;
+    // what an earlier request left on the card, also when this one needs less of it
+    t.policy.arena_now = r.one_in(2) ? r.in(0, 6000) * MB : 0; t.policy.staging_now = r.one_in(2) ? r.in(0, 3000) * MB : 0;
+    return t;
+}
+
+void plan_follows_memory_and_length() {
+    part = "prefill_plan";
+    Rng r(1);
+    for (long i = 0; i < 60000; ++i) {
+        const auto s = random_shape(r); const auto t = random_tuning(r);
+        const int tokens = int(r.in(1, r.one_in(2) ? 4000 : 1000000));
+        const size_t free = r.in(0, 24000) * MB, more = free + r.in(0, 4000) * MB;
+        const auto p = prefill_plan(s, t, tokens, free);
+        // the largest of these cases is far below a terabyte: a difference that went below zero is not
+        check(p.need < size_t(1) << 40 && p.release <= p.need && p.chunk.total() < size_t(1) << 40, "a size below zero wrapped", i);
+        // held together while the layers run: the K/V, the kernels' own scratch, the chunk's residual rows
+        const size_t rows = size_t(std::min(tokens, t.chunk)) * size_t(s.hidden) * size_t(s.hc) * sizeof(float);
+        check(p.need >= t.context_bytes + t.workspace_bytes + rows, "the plan holds less than buffers that live at the same time", i);
+        const auto q = prefill_plan(s, t, tokens, more);
+        check(q.release <= p.release && q.need <= p.need, "more free memory asks for more banks", i);
+        const auto longer = prefill_plan(s, t, tokens + int(r.in(1, 3000)), free);
+        check(longer.need >= p.need, "a longer prompt needs less memory", i);
+    }
+}
+
+void chosen_chunk_fits() {
+    part = "prefill_choice";
+    Rng r(2);
+    long fit = 0;
+    for (long i = 0; i < 20000; ++i) {
+        const auto s = random_shape(r); auto base = random_tuning(r);
+        base.policy.arena_now = base.policy.staging_now = 0;
+        const int heads_n = r.of({8, 16, 32});
+        const auto tune = [&](int chunk, int block) {
+            auto t = base; t.chunk = chunk; t.sub = std::min(2048, block);
+            t.arena_bytes = prefill_arena_req(3800 * MB, chunk, block, heads_n);
+            return t;
+        };
+        const int tokens = int(r.in(1, 200000)), chunk0 = r.of({8192, 16384, 32768}), block0 = r.of({512, 1024, 2048});
+        const size_t room = r.in(1000, 24000) * MB, mtp = r.in(0, 700) * MB, heads = r.one_in(2) ? r.in(100, 900) * MB : 0;
+        const auto c = prefill_choice(s, tune, tokens, room, mtp, heads, chunk0, block0, 2048, r.one_in(2));
+        const auto need = [&](int chunk, int block) { return prefill_plan(s, tune(chunk, block), tokens, 0).need; };
+        const auto have = [&](int chunk) { return room + (tokens > chunk ? mtp : 0); };
+        if (c.park_heads) {
+            check(heads && tokens <= c.chunk && need(c.chunk, c.block) <= room + heads, "the heads are parked and the prompt still does not fit", i);
+            continue;
+        }
+        const bool fits = need(c.chunk, c.block) <= have(c.chunk);
+        fit += fits;
+        check(fits || need(2048, std::min(512, block0)) > have(2048), "a chunk that does not fit was chosen although the smallest one does", i);
+        if (fits) check(c.need == need(c.chunk, c.block), "the need given is not the chosen chunk's", i);
+    }
+    check(fit > 2000, "too few cases with a chunk that fits");
+}
+
+// ---- banks lent to a prompt ----
+
+// a card whose banks free up to 2 % less than they claim (allocator rounding)
+struct Card {
+    size_t free = 0;
+    std::vector<size_t> claims, real;
+    std::vector<char> present;
+    std::vector<int> lru, released;
+    std::vector<size_t> free_before;  // at each release
+    int fail_after = -1;              // refills until one runs out of memory
+    size_t outside = 0;               // kept conversations' K/V, which can move to the host
+    BankLedger::Ops ops() {
+        BankLedger::Ops o;
+        o.lru_layers = [this] { std::vector<int> v; for (int l : lru) if (present[size_t(l)]) v.push_back(l); return v; };
+        o.bank_bytes = [this](int l) { return claims[size_t(l)]; };
+        o.release = [this](int l) {
+            if (!present[size_t(l)]) throw std::logic_error("released twice");
+            free_before.push_back(free); released.push_back(l);
+            present[size_t(l)] = 0; free += real[size_t(l)];
+        };
+        o.refill = [this](int l) {
+            if (present[size_t(l)]) throw std::logic_error("rebuilt twice");
+            if (fail_after == 0 || free < real[size_t(l)]) throw std::runtime_error("out of memory");
+            if (fail_after > 0) --fail_after;
+            present[size_t(l)] = 1; free -= real[size_t(l)];
+            return true;
+        };
+        o.free_bytes = [this] { return free; };
+        o.make_room = [this](size_t want) {
+            check(missing().size() == present.size(), "kept conversations leave the card before the last bank is lent");
+            const size_t n = std::min(want, outside); outside -= n; free += n;
+        };
+        return o;
+    }
+    std::vector<int> missing() const {
+        std::vector<int> v; for (size_t l = 0; l < present.size(); ++l) if (!present[l]) v.push_back(int(l)); return v;
+    }
+    size_t banks() const { size_t n = 0; for (size_t l = 0; l < present.size(); ++l) if (present[l]) n += real[l]; return n; }
+};
+
+void lent_banks_make_the_room_and_come_back() {
+    part = "BankLedger";
+    Rng r(3);
+    long taken = 0, refused = 0, overlapped = 0;
+    for (long i = 0; i < 30000; ++i) {
+        Card c;
+        const size_t layers = r.in(1, 48);
+        for (size_t l = 0; l < layers; ++l) {
+            c.claims.push_back(r.in(20 * MB, 700 * MB)); c.real.push_back(c.claims[l] - c.claims[l] / 1000 * r.in(0, 20));
+            c.present.push_back(1); c.lru.push_back(int(l));
+        }
+        std::shuffle(c.lru.begin(), c.lru.end(), r.g);
+        c.free = r.in(0, 3000) * MB + r.in(0, MB);
+        c.outside = r.one_in(2) ? r.in(0, 900 * MB) : 0;
+        BankLedger ledger(c.ops());
+        for (int request = 0; request < 3; ++request) {
+            const size_t free0 = c.free, whole = c.free + c.banks() + c.outside;
+            const size_t need = r.one_in(4) ? whole + r.in(0, 40 * MB) - std::min(whole, 20 * MB) : r.in(0, whole);
+            const size_t spare = r.one_in(2) ? 384 * MB : 0;
+            const auto gone = c.missing();
+            c.released.clear(); c.free_before.clear();
+            bool ok = true;
+            try { (void) ledger.borrow(need > free0 ? need - free0 : 0, BorrowMode::Auto, 0, need, gone, spare); }
+            catch (const std::runtime_error &) { ok = false; }
+            check(ok == (need <= whole), ok ? "a prompt is let in that the whole card cannot hold" : "a prompt is refused that fits with every bank lent", i);
+            for (size_t f : c.free_before) check(f < need + spare, "a bank is lent although the plan and its spare fit already", i);
+            for (size_t k = 1; k < c.released.size(); ++k)
+                check(std::find(c.lru.begin(), c.lru.end(), c.released[k - 1]) < std::find(c.lru.begin(), c.lru.end(), c.released[k]),
+                      "a more recently used bank goes first", i);
+            if (!ok) { ++refused; continue; }
+            ++taken;
+            check(c.free >= need, "a prompt starts without the memory its plan names", i);
+            c.free -= need;  // the prompt's buffers
+            ledger.buffers_released();
+            size_t catch_up = r.in(0, need);  // what the layer after the trunk keeps
+            c.free += need - catch_up;
+            if (r.one_in(2)) {
+                // banks come back beside the catch-up, which has not allocated yet
+                c.free += catch_up;
+                const int back = ledger.refill(catch_up);
+                check(!back || c.free >= catch_up, "banks came back into the memory the catch-up needs", i);
+                overlapped += back > 0 && !c.missing().empty();
+            } else c.free += catch_up;
+            c.fail_after = r.one_in(4) ? int(r.in(0, 3)) : -1;
+            const bool cut = c.fail_after >= 0;
+            ledger.refill();
+            c.fail_after = -1;
+            check(ledger.state() == BankLedger::State::Refilled, "a request is not closed after its refill", i);
+            check(c.free + c.banks() + c.outside == whole, "memory is lost", i);
+            if (!cut) check(c.missing().empty(), "a bank does not come back although its memory is free", i);
+        }
+    }
+    check(taken > 25000 && refused > 2500 && overlapped > 500, "the cases cover prompts taken, prompts refused and refills in two steps");
+}
+
+void slots_stay_inside_the_memory() {
+    part = "expert slots";
+    Rng r(4);
+    for (long i = 0; i < 10000; ++i) {
+        const size_t layers = r.in(1, 48); const int experts = r.of({64, 128, 256}), topk = r.of({4, 8, 10});
+        std::vector<size_t> slot; std::vector<double> spread; size_t row = 0, widest = 0;
+        for (size_t l = 0; l < layers; ++l) {
+            slot.push_back(r.one_in(12) ? 0 : r.in(300 * 1024, 6 * MB)); spread.push_back(double(r.in(0, 300)));
+            row += slot[l]; widest = std::max(widest, slot[l]);
+        }
+        const auto held = [&](const std::vector<int> & n) { size_t b = 0; for (size_t l = 0; l < layers; ++l) b += size_t(n[l]) * slot[l]; return b; };
+        const size_t free = widest + r.in(0, 20000) * MB, keep = r.in(0, 3000) * MB;
+        const int even = auto_expert_slots(free, keep, row, experts);
+        check(even >= 1 && even <= experts, "slots=auto outside 1 to every expert", i);
+        if (even > 1 && row) check(held(std::vector<int>(layers, even)) + keep <= free, "slots=auto takes memory the context keeps", i);
+        if (even < experts) check(held(std::vector<int>(layers, even + 1)) + keep > free, "slots=auto leaves a whole slot per layer unused", i);
+
+        const auto p = expert_layer_slots(free, slot, spread, topk, experts);
+        check(held(p.slots) <= free && held(p.slots) == p.bytes, "the slots per layer take more than the budget", i);
+        for (size_t l = 0; l < layers; ++l) {
+            check(p.slots[l] <= experts && (slot[l] || !p.slots[l]), "slots for a layer without experts, or more than it has", i);
+            if (p.fits && slot[l]) check(p.slots[l] >= topk, "a layer below the experts one token needs, and the plan says it fits", i);
+            if (p.fits && slot[l] && p.slots[l] < experts) check(p.bytes + slot[l] > free, "a slot that fits is not used", i);
+        }
+
+        std::vector<int> caps, floor;
+        for (size_t l = 0; l < layers; ++l) { floor.push_back(int(r.in(1, size_t(topk)))); caps.push_back(int(r.in(size_t(floor[l]), size_t(experts)))); }
+        const size_t want = r.in(0, held(caps) + 100 * MB);
+        const auto down = shrink_caps(caps, floor, slot, want), filled = shrink_waterfill_caps(caps, floor, slot, want);
+        for (const auto * n : {&down, &filled}) {
+            bool at_floor = true;
+            for (size_t l = 0; l < layers; ++l) {
+                check((*n)[l] >= floor[l] && (*n)[l] <= caps[l], "a bank shrinks below its floor or grows", i);
+                at_floor &= (*n)[l] == floor[l] || !slot[l];
+            }
+            const size_t freed = held(caps) - held(*n);
+            check(freed >= want || at_floor, "the banks could give what a request asked for and did not", i);
+            check(freed < want + widest || !want, "the banks give a whole slot too much", i);
+        }
+    }
+}
+
+// ---- K/V pages ----
+
+// One K or V buffer: whole pages, each on the device or on the host (KvBuf in fn_state.hpp, without the copies).
+struct Pages {
+    size_t row, page, cap, share;  // share: device bytes, whole pages
+    std::vector<uint8_t> host;
+    Pages(size_t row_, size_t page_, size_t cap_, size_t share_rows)
+        : row(row_), page(page_), cap(cap_), share((std::min(cap_, share_rows) * row_ + page_ - 1) / page_ * page_), host((cap_ * row_ + page_ - 1) / page_, 1) {}
+    size_t bytes() const { return cap * row; }
+    size_t device() const { return size_t(std::count(host.begin(), host.end(), uint8_t(0))) * page; }
+    size_t end(size_t rows) const { return std::min(host.size(), (rows * row + page - 1) / page); }
+    // rows [from, to) are written next: their pages come to the device while the share holds them, then in place of older ones
+    void write(size_t from, size_t to, size_t & free) {
+        const size_t first = from * row / page;
+        for (size_t i = first; i < end(to); ++i) {
+            if (!host[i]) continue;
+            if (device() + page > share) {
+                size_t old = 0; while (old < first && host[old]) ++old;
+                if (old >= first) return;
+                host[old] = 1; free += page;
+            }
+            if (free < page) return;
+            host[i] = 0; free -= page;
+        }
+    }
+};
+
+void planned_rows_fit_as_pages() {
+    part = "kv_plan_device_rows";
+    Rng r(5);
+    long between = 0;
+    for (long i = 0; i < 30000; ++i) {
+        const size_t page = 2 * MB, want = r.in(1, 262144), share = r.in(0, 98304), n = r.in(1, 24);
+        std::vector<KvHeld> bufs; size_t round = 0;
+        for (size_t b = 0; b < n; ++b) {
+            const size_t row = r.of<size_t>({256, 512, 544, 1024, 1088, 2048});
+            bufs.push_back({row, r.in(0, (std::max(want, share) * row) / page) * page});
+            round += page;
+        }
+        const auto growth = [&](size_t rows) {  // whole pages to map until every buffer holds `rows`
+            size_t g = 0;
+            for (const auto & b : bufs) for (size_t at = b.device_bytes; at < rows * b.row_bytes; at += page) g += page;
+            return g;
+        };
+        const size_t spare = r.in(0, growth(want) + 64 * MB);
+        const size_t got = kv_plan_device_rows(want, share, spare, bufs, round);
+        check(got <= want && got >= std::min(want, share), "rows outside the request, or below the share the plan counted", i);
+        if (got > share) { ++between; check(growth(got) <= spare, "the rows' pages take more than the room they were planned in", i); }
+        if (got < want && got >= share) check(growth(got + 1) + round > spare, "room for more rows is left unused", i);
+        check(kv_plan_device_rows(want, share, spare + r.in(0, 100 * MB), bufs, round) >= got, "more room keeps fewer rows", i);
+    }
+    check(between > 5000, "too few cases with rows past the share");
+}
+
+// Any mix of pages (a conversation read back from disk, a move cut short): the written ones on the host, counted one by one.
+void written_host_pages_are_counted() {
+    part = "kv_written_host_bytes";
+    Rng r(8);
+    for (long i = 0; i < 20000; ++i) {
+        Pages b(r.of<size_t>({256, 544, 1024, 2048}), 2 * MB, r.in(1, 100000), 0);
+        for (auto & h : b.host) h = uint8_t(r.in(0, 1));
+        const size_t rows = r.in(0, b.cap);
+        size_t want = 0;
+        for (size_t p = 0; p < b.host.size() && p * b.page < rows * b.row; ++p) want += b.host[p] ? b.page : 0;
+        check(kv_written_host_bytes(b.host, b.page, b.bytes(), b.cap, rows) == want, "not the pages that hold a written row", i);
+    }
+}
+
+// One chat that grows turn by turn (#398: at 122K tokens on a 16 GB card more old K/V came back to the device than the plan had
+// counted, and the prompt's own buffers ran out of memory).
+void growing_chat_moves_what_was_counted() {
+    part = "K/V of a growing chat";
+    Rng r(6);
+    long turns = 0, came_back = 0, partly = 0;
+    for (long i = 0; i < 1500; ++i) {
+        const size_t page = 2 * MB, cap = r.in(32768, 262144), keep = r.of<size_t>({4096, 16384, 32768});
+        const size_t share = kv_device_rows(keep) + (r.one_in(2) ? 0 : r.in(0, 65536));  // never less: fn_state.hpp kv_init_device_rows
+        const size_t row_k = r.of<size_t>({512, 1024, 544}), row_v = r.of<size_t>({512, 1024, 288}), layers = r.in(1, 12);
+        std::vector<Pages> bufs;
+        for (size_t l = 0; l < layers; ++l) { bufs.emplace_back(row_k, page, cap, share); bufs.emplace_back(row_v, page, cap, share); }
+        bufs.emplace_back(1024, page, cap, share); bufs.emplace_back(1024, page, cap, share);  // the MTP layer keeps BF16 rows
+        size_t len = 0;
+        while (len + 300 < cap) {
+            const size_t end = std::min(cap, len + r.in(256, r.one_in(3) ? size_t(kPrefillChunkMax) : 12000));  // one chunk
+            // the plan's side: what the engine counts from the pages it sees
+            size_t counted = 0, all = 0, fresh = 0, written = 0;
+            for (const auto & b : bufs) {
+                counted += kv_prefill_host_promote_bytes(b.host, page, b.bytes(), cap, len, end, b.device(), b.share, true);
+                const auto kb = kv_back(b.host, page, b.bytes(), cap, len, end, b.device(), b.share);
+                all += kb.all(); fresh += kb.fresh;
+                written += kv_written_host_bytes(b.host, page, b.bytes(), cap, len);
+            }
+            const size_t buffers = r.in(600, 6000) * MB, workspace = r.in(256, 600) * MB;  // the prompt's own, beside the K/V
+            const size_t card = buffers + counted + r.in(0, all + 64 * MB);                 // free memory with every bank lent
+            counted = kv_back_counted(counted, all, buffers + counted, card);
+            const size_t need = buffers + counted;
+            const size_t back = kv_back_written(written, counted, all, fresh);
+            const size_t keep_free = kv_to_device_keep_free(need, back, workspace);
+            // the card's side: the plan's bytes are free (and part of one bank more), then pages move
+            size_t free = std::min(card, need + r.in(0, 300) * MB);
+            const size_t before = free;
+            for (auto & b : bufs)
+                for (size_t p = b.end(len); p-- > 0;) {
+                    if (!b.host[p]) continue;
+                    if (free <= keep_free || free < page) break;
+                    b.host[p] = 0; free -= page;
+                }
+            if (card >= buffers + all)
+                for (const auto & b : bufs)
+                    check(std::none_of(b.host.begin(), b.host.begin() + long(b.end(len)), [](uint8_t h) { return h != 0; }),
+                          "old rows stay on the host although the card has room for all of them", i);
+            came_back += free < before; partly += counted < all;
+            for (auto & b : bufs) b.write(len, end, free);
+            // kv_to_device looks at the free memory before it moves a page, so it may pass its mark by part of one
+            check(free + page >= buffers, "the K/V took memory the prompt's own buffers were promised", i);
+            ++turns;
+            len = std::min(cap, end + r.in(1, 1000));  // the reply; older rows then leave the device
+            size_t room = size_t(64) << 30;
+            for (auto & b : bufs) {
+                b.write(end, len, room);
+                if (kv_host_moves(len, keep, 1)) for (size_t p = 0; p < (len - keep) * b.row / page; ++p) b.host[p] = 1;
+                check(kv_host_is_prefix(b.host, b.end(len)), "old rows on the device below newer ones on the host", i);
+            }
+        }
+    }
+    check(turns > 5000 && came_back > 2500 && partly > 1000, "too few turns that bring K/V back");
+}
+
+// ---- RAM a container leaves ----
+
+void container_memory_is_read_from_kernel_text() {
+    part = "cgroup memory";
+    Rng r(7);
+    for (long i = 0; i < 20000; ++i) {
+        const size_t limit = r.in(1, 128) << 30;
+        size_t held = 0;
+        std::vector<std::string> lines, old_lines;
+        for (const char * k : {"anon", "shmem", "kernel", "sock"}) {  // memory reclaim cannot free
+            const size_t v = r.one_in(5) ? 0 : r.in(0, limit / 3);
+            held += v; lines.push_back(std::string(k) + " " + std::to_string(v));
+        }
+        // lines that only look like them, and memory that can be freed
+        for (const char * k : {"file", "kernel_stack", "anon_thp", "shmem_thp", "inactive_anon", "active_anon", "file_mapped", "slab", "percpu", "sock_other", "vmalloc"})
+            lines.push_back(std::string(k) + " " + std::to_string(r.in(1, limit)));
+        std::shuffle(lines.begin(), lines.end(), r.g);
+        std::string stat; for (const auto & l : lines) stat += l + "\n";
+        const std::string max = std::to_string(limit) + "\n";
+        check(cgroup_available(max, stat) == (held < limit ? limit - held : 0), "not the limit less what is held", i);
+        check(cgroup_available("max\n", stat) == SIZE_MAX, "a group without a limit has one", i);
+
+        const size_t rss = r.in(0, limit / 2), shmem = r.in(0, limit * 3 / 4);  // cgroup v1: the group's own lines and the totals
+        old_lines = {"rss 1", "shmem 1", "cache 5", "rss_huge 7", "total_rss_huge 9", "total_cache 11", "total_inactive_file 13",
+                     "total_rss " + std::to_string(rss), "total_shmem " + std::to_string(shmem)};
+        std::shuffle(old_lines.begin(), old_lines.end(), r.g);
+        stat.clear(); for (const auto & l : old_lines) stat += l + "\n";
+        check(cgroup_v1_available(max, "0\n", stat) == (rss + shmem < limit ? limit - rss - shmem : 0), "version 1: not the limit less what is held", i);
+    }
+}
+}  // namespace
+
+int main() {
+    plan_follows_memory_and_length();
+    chosen_chunk_fits();
+    lent_banks_make_the_room_and_come_back();
+    slots_stay_inside_the_memory();
+    planned_rows_fit_as_pages();
+    written_host_pages_are_counted();
+    growing_chat_moves_what_was_counted();
+    container_memory_is_read_from_kernel_text();
+    std::printf(fails ? "MEMORY_INVARIANTS FAIL (%d)\n" : "MEMORY_INVARIANTS PASS\n", fails);
+    return fails ? 1 : 0;
+}

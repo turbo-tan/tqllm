@@ -305,8 +305,16 @@ struct FnRuntime {
 inline size_t dense_half_pool_bytes(const FnTune & tune) { return size_t(std::max(0L, tune.dense_cache_mb)) << 20; }
 // hands back the arena temporaries of a scope (anything allocated before it stays valid)
 struct ArenaMark { size_t at = g_arena ? g_arena->used : 0; ~ArenaMark() { if (g_arena) g_arena->used = at; } };
+// Temporaries the arena had no room for, served by the pool: bytes alive, the most since reset(), and that of the last prompt
+// read. A plan counts the arena only, so tests/qwen4exp_first_prompt.cpp holds this against what a card keeps spare.
+struct ArenaOverflow {
+    std::atomic<size_t> live{0}, high{0}, last_prompt{0};
+    void add(size_t n) { const size_t now = live += n; for (size_t h = high; h < now && !high.compare_exchange_weak(h, now);) {} }
+    void reset() { high = live.load(); }
+};
+inline ArenaOverflow g_arena_overflow;
 template<class T> struct Device {
-    T * p = nullptr; size_t count; bool owned = true, plain = false;
+    T * p = nullptr; size_t count; bool owned = true, plain = false; size_t overflow = 0;
     struct View {};
     Device(View, T * q, size_t n) : p(q), count(n), owned(false) {}  // non-owning view of persistent memory
     explicit Device(size_t n) : count(n) {
@@ -344,6 +352,9 @@ template<class T> struct Device {
                 e = cudaMallocAsync(reinterpret_cast<void **>(&p), bytes, nullptr);
             }
         }
+        if (e == cudaSuccess && g_arena && !g_persistent) {
+            overflow = bytes; g_arena_overflow.add(bytes);
+        }
         if (e != cudaSuccess) {
             cudaGetLastError(); size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
             throw std::runtime_error(std::string(cudaGetErrorString(e)) + ": device buffer of " + std::to_string(bytes >> 20) + " MiB (" +
@@ -352,9 +363,10 @@ template<class T> struct Device {
     }
     // owning: no copies (a copy freed its buffer twice / left the other dangling); moves hand the buffer over
     Device(const Device &) = delete; Device & operator=(const Device &) = delete;
-    Device(Device && o) noexcept : p(o.p), count(o.count), owned(o.owned), plain(o.plain) { o.p = nullptr; o.owned = false; }
+    Device(Device && o) noexcept : p(o.p), count(o.count), owned(o.owned), plain(o.plain), overflow(o.overflow) { o.p = nullptr; o.owned = false; o.overflow = 0; }
     ~Device() {
         if (!owned) return;
+        if (overflow) g_arena_overflow.live -= overflow;
         // a free inside a CUDA graph capture (a buffer replaced by a larger one in a captured step) is invalid for pool
         // memory and synchronizes for cudaMalloc memory: both wait until the capture is closed
         static std::vector<std::pair<void *, bool>> later;
