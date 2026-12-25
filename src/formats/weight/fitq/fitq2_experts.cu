@@ -494,7 +494,7 @@ __global__ void __launch_bounds__(256, 4) fitq2_expert_prefill_k(
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
     const uint32_t warp = uint32_t(threadIdx.x) >> 5;
     const int rb = row0 + int(warp) * 16;
-    auto map_in = [&](int c) { return inputs[c]; };
+    const V2ArrayRowMap map_in{inputs};
 
     float acc[kV2ExpertTile / 8][4] = {};
     switch (hp->code) {
@@ -552,7 +552,7 @@ __global__ void __launch_bounds__(512, 1) fitq2_expert_prefill128_k(
     const int row0 = int(blockIdx.y) * kV2RowTile;
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
     const uint32_t warp = uint32_t(threadIdx.x) >> 5;
-    auto map_in = [&](int c) { return inputs[c]; };
+    const V2ArrayRowMap map_in{inputs};
 
     float acc[2][4][4] = {};
     switch (hp->code) {
@@ -563,10 +563,7 @@ __global__ void __launch_bounds__(512, 1) fitq2_expert_prefill128_k(
     }
     v2_epilogue128_from_acc(
         *hp, static_cast<const float *>(m.aux), row0, acc, count, warp, lane, smem,
-        [&](int c, int r0, const float (&v)[4]) {
-            const int assign = assignments[c];
-            v2_store_vec4(out.values, size_t(assign) * size_t(m.rows) + size_t(r0), v, bf16);
-        });
+        V2ExpertStore4{out.values, assignments, m.rows, bf16});
 #endif
 }
 

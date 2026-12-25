@@ -122,7 +122,7 @@ __global__ void __launch_bounds__(256, 4) fitq2_mma32_fused_k(
     __shared__ V2PrefillSmem smem;
     float acc[kV2PrefillCols / 8][4] = {};
     v2_mma32_smem_loop<Code>(
-        m, act, [token0](int c) { return token0 + c; }, tok_count,
+        m, act, V2OffsetRowMap{token0}, tok_count,
         block_row0 + int(warp) * 16, warp, lane, smem, acc);
     v2_transpose_acc32_to_smem(acc, tok_count, warp, lane, smem);
 
@@ -161,15 +161,13 @@ __global__ void __launch_bounds__(512, 1) fitq2_mma128_fused_k(
     __shared__ V2Prefill128Smem smem;
     float acc[2][4][4] = {};
     v2_mma128_smem_loop<Code>(
-        m, act, [token0](int c) { return token0 + c; }, tok_count,
+        m, act, V2OffsetRowMap{token0}, tok_count,
         block_row0, warp, lane, smem, acc);
 
     const auto & h = *static_cast<const FitqSlot *>(m.meta);
     v2_epilogue128_from_acc(
         h, static_cast<const float *>(m.aux), block_row0, acc, tok_count, warp, lane, smem,
-        [&](int c, int r0, const float (&v)[4]) {
-            v2_store_dense_out4(out, size_t(token0 + c) * size_t(m.rows) + size_t(r0), v, mode);
-        });
+        V2DenseStore4{out, token0, m.rows, mode});
 #endif
 }
 
