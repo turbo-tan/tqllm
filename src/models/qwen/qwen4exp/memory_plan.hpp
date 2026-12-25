@@ -209,6 +209,17 @@ inline size_t kv_to_device_keep_free(size_t trunk_need, size_t host_kv_back, siz
     const size_t after_kv = trunk_need > host_kv_back ? trunk_need - host_kv_back : 0;
     return std::max(floor_bytes, after_kv);
 }
+// Rows of the shared QSA selection scratch for a step of `rows` queries. Decode takes 16. A chat turn's new rows
+// (--turn-chunks fast, up to kTurnFastStep) take one size, so turns of 34 and then 36 rows do not free and build it again
+// between layers (a device sync, a pool trim and six allocations); short of memory, the step's own rows.
+inline size_t qsa_scratch_row_bytes(int capacity) {  // the lean scratch (QsaBatchScratch): query, score bits, sorted keys, positions
+    return size_t(4 * 128) * 4 + std::max<size_t>(size_t(std::max(0, capacity)) / 4, 1024) * 4 + 1024 * 8 + size_t(2048 + 3) * 5;
+}
+inline int qsa_scratch_rows(int rows, int capacity, size_t free) {
+    if (rows <= 16) return 16;
+    if (rows > kTurnFastStep) return rows;
+    return free >= bank_tier_keep_bytes(false, true) + size_t(kTurnFastStep) * qsa_scratch_row_bytes(capacity) ? kTurnFastStep : rows;
+}
 struct MemShape {
     int attention_layers = 0;  // layers with QSA indexer keys
     int kv_heads = 0, head_dim = 0, index_dim = 0;

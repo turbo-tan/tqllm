@@ -751,6 +751,18 @@ int main() {
               "post_bank_needs_resize split: 1-slot rank + short discrete rank -> both resize");
     }
 
+    // The shared QSA scratch: one size for every chat turn of up to 64 new rows, so a 36-row turn after a 34-row one keeps it.
+    {
+        const size_t room = 512 * kMiB;
+        check(qsa_scratch_rows(1, 140000, room) == 16 && qsa_scratch_rows(16, 140000, room) == 16, "decode steps: 16 rows");
+        check(qsa_scratch_rows(34, 140000, room) >= 36 && qsa_scratch_rows(17, 140000, room) == 64 && qsa_scratch_rows(64, 140000, room) == 64,
+              "a turn's step: 64 rows, the next turn does not build it again");
+        check(qsa_scratch_rows(65, 140000, room) == 65 && qsa_scratch_rows(2048, 140000, room) == 2048, "a prompt block: its own rows");
+        check(qsa_scratch_rows(34, 140000, 200 * kMiB) == 34, "a nearly full card: only what the step needs");
+        const size_t full = 256 * kMiB + 64 * qsa_scratch_row_bytes(1 << 20);
+        check(qsa_scratch_rows(34, 1 << 20, full) == 64 && qsa_scratch_rows(34, 1 << 20, full - 1) == 34, "1M context: the 256 MB reserve stays free");
+    }
+
     // The only running request, RTX 3090 24 GB, UD-IQ4_XS, --np 4 --context 140000 --kv-unified, every expert resident (server
     // log of 3.8.0): 129120 prompt tokens + 1024 reply tokens, 1872 MB free once the idle slots and buffers went.
     {

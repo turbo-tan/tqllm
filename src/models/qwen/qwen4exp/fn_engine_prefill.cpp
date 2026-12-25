@@ -1913,6 +1913,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     if (S().model_) S().model_->sync_refill_counts(*f_.cache);
     refill_borrowed(); f_.cp->rt.trim_below = SIZE_MAX;
     stamp("banks refilled");
+    if (turn && turn_fast && P >= 2048 && tqllm::flashnext::qsa_scratch_rows(17, f_.cp->rt.kv_capacity, tqllm::device_free_bytes()) > 17)
+        (void) shared_qsa_scratch(*f_.cp, tqllm::flashnext::kTurnFastStep, 4, 2048);  // the next turn's, built now
     // a rank done before the last one: every queued expert now, on the drip stream, before it waits for the others below
     if (split_drain_refill(run.head_only, host_res, head)) { f_.cache->drip_refill(SIZE_MAX / 4); stamp("refill queue issued"); }
     // a kept state counts only when every layer took it, on every rank (agreed here: a rank that finished its layers
