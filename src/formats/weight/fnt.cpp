@@ -1,4 +1,5 @@
 #include "device_caps.hpp"
+#include "scaled_groups.hpp"
 #include "weight_format.hpp"
 #include "gguf.hpp"
 #include "fnt.cuh"
@@ -31,6 +32,7 @@ struct FntExperts : WeightFormat {
     }
     bool has_expert_matvec() const override { return true; }
     bool has_expert_matvec2() const override { return true; }
+    bool has_expert_gemm() const override { return true; }
     bool has_expert_matvec2_swiglu() const override { return !tqllm::has_mma_m16n8(); }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * ids, int n, int topk,
                        bool per_expert, cudaStream_t st) const override {
@@ -110,26 +112,21 @@ struct Fnt final : FntExperts {
         : type_(type), kb_(gguf_fnt_kb(type)), mix_(gguf_fnt_mix(type)), group_(gguf_fnt_group(type)),
           name_("FNT" + std::to_string(gguf_fnt_kb(type)) + (mix_ ? "X" : "") + (group_ == 640 ? "" : "/" + std::to_string(group_))) {}
     const char * name() const override { return name_.c_str(); }
-    size_t row_bytes(int cols) const override { return size_t(cols / 128) * 8 * kb_; }
-    size_t aux_row_bytes(int cols) const override { return size_t(cols / group_) * 2; }
+    size_t row_bytes(int cols) const override { return groups().row_bytes(cols); }
+    size_t aux_row_bytes(int cols) const override { return groups().aux_row_bytes(cols); }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
-        const size_t sb = size_t(group_ / 128) * 8 * kb_, gb = 2 + sb;
-        if (rows <= 0 || cols <= 0 || cols % group_ || raw.size() != size_t(rows) * (cols / group_) * gb)
-            throw std::invalid_argument(name_ + ": invalid matrix shape or byte count");
-        const size_t ng = size_t(rows) * (cols / group_);
-        std::vector<char> streams(ng * sb);
-        std::vector<char> sc(ng * 2);
-        for (size_t g = 0; g < ng; ++g) {
-            std::memcpy(sc.data() + 2 * g, raw.data() + g * gb, 2);
-            std::memcpy(streams.data() + g * sb, raw.data() + g * gb + 2, sb);
-        }
-        const void * p = up(streams.data(), streams.size());
-        const void * a = up(sc.data(), sc.size());
-        return {p, type_, rows, cols, a, this};
+        return groups().load(raw, rows, cols, up, this);
+    }
+    bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols, void * dst, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                   Mat & out) const override {
+        return groups().load_into(raw, raw_bytes, rows, cols, dst, dst_bytes, dst_aux, aux_bytes, this, out);
     }
     bool mix() const override { return mix_; }
     tqllm_cuda::Trellis code(const Mat &, const Mat &) const override { return {kb_, group_, mix_}; }
   private:
+    ScaledGroups groups() const { return {type_, group_, size_t(group_ / 128) * 8 * size_t(kb_)}; }
     uint32_t type_;
     int kb_;
     bool mix_;

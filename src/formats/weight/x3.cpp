@@ -833,6 +833,7 @@ struct X3Format final : WeightFormat {
     // A prompt chunk, grouped by expert (counts [experts], groups [experts][capacity] of assignments): each expert
     // with tokens is reconstructed to FP16 once (dequant_rows) and multiplied by cuBLAS for all its tokens; the
     // decode step is the trellis matvec, the prompt is GEMM-bound.
+    bool has_expert_gemm() const override { return true; }
     bool expert_gemm(const Mat& m, const __half* x, __nv_bfloat16* y, int rows, const int* counts, const int* groups,
                      int capacity, int experts, int topk, bool per_slot_input, cudaStream_t s) const override {
         return expert_gemm_impl(m, x, y, rows, counts, nullptr, groups, capacity, experts, topk, per_slot_input, s);

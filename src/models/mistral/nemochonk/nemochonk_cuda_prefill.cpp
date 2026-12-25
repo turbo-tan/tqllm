@@ -826,6 +826,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                                    sp.whole_weights + size_t(woff) * size_t(K), E, K,
                                                    cfg.expert_weights_norm, cfg.routed_scale,
                                                    cfg.router_bias_on_logits, nw, s());
+                    if (moe_dump->on()) capture_moe_inputs(w, lat_p, ids_dst, sp.whole_weights + size_t(woff) * size_t(K), nw);
                     __half * lat_h_dst = nullptr;
                     if (!sp_layer_a8_ready || sp_layer_cpu_ready) {
                         __half * const lat_stage = sp.d_lat_h_stage[use_async_mpre ? cur_slot : 0u];

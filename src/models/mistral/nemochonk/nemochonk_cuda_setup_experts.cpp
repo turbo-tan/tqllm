@@ -196,7 +196,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             any_mmq_experts = true;
         }
         moe_res_first_eligible[size_t(mi)] =
-            (expert_gemm_eligible(tu.type, rfu) && expert_gemm_eligible(td.type, rfd)) ? 1 : 0;
+            (expert_gemm_eligible(rfu) && expert_gemm_eligible(rfd)) ? 1 : 0;
     };
 
     for (int blk = lo; blk < hi; ++blk) {

@@ -176,7 +176,7 @@ Generated from `config/debug_keys.yaml`.
 | `moe_cpu_stats` |  | qwen35moe CPU expert pool: CPU time per job and GPU + handoff time between jobs, every 4000 jobs |
 | `moe_cpu_threads` | N | CPU expert threads for qwen35moe, DS41 HostTierCpuExec, and DSpark CPU offload (0: disable CPU experts) |
 | `layer_dump` | L:DIR | Flash-Next: every stage buffer of trunk layer L (mixers, attention block, shared and routed expert outputs, combine) as raw f32 files in DIR, to diff two GPUs stage by stage |
-| `moe_dump` | DIR[@L] | qwen35 MoE expert inputs of prefill chunks, layer L only with @L; Flash-Next: moe_dump:A-B:DIR, the routed experts' FP16 inputs and routes of trunk layers A..B per forward, for expert quantisers |
+| `moe_dump` | DIR[@L] | qwen35 MoE expert inputs of prefill chunks, layer L only with @L; Flash-Next and NemoChonk: moe_dump:A-B:DIR, the routed experts' FP16 inputs and routes of trunk layers A..B per forward, for expert quantisers |
 | `moe_nan` |  | Flash-Next decode split path: every layer call's routed-expert outputs checked for non-finite values; synchronises, slow |
 | `moe_profile` | FILE | qwen35 MoE: per-layer expert routing counts written at exit |
 | `moe_res_trace` | FILE | qwen35moe adaptive residency: committed routing per position to FILE (offline policy studies) |

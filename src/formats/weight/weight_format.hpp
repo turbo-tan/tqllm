@@ -245,6 +245,8 @@ struct WeightFormat {
     // kernel format the grouped expert kernels (k_expert_matvec / k_expert_gemm) run this format's banks with: u4h_id, or
     // the UD types' fmt 8..12 (no u4h_id); a TQFN_TILED bank is tiled by this id (packed_experts.hpp expert_tile_bpb)
     virtual int expert_kernel_id() const { return u4h_id(); }
+    // expert_gemm() runs whole prefill groups of this format's banks
+    virtual bool has_expert_gemm() const { return expert_kernel_id() >= 0; }
     virtual bool has_expert_dedup() const { return u4h_id() >= 0; }
     virtual void expert_matvec_dedup(const Mat &, const __half *, __nv_bfloat16 *, int rows, const int * dmap, int groups, cudaStream_t) const;
     // two matrices of this format (gate, up) over the same dedup map in one launch

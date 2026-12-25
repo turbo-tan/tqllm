@@ -10,7 +10,6 @@
 #include <cstdlib>
 #include <cstring>
 #include "fn_graphs.hpp"
-#include "fn_moe_dump.hpp"
 #include "fn_ablate.hpp"
 #include "gguf.hpp"
 #include <map>
@@ -22,6 +21,7 @@
 #include "core/device_caps.hpp"
 #include "core/tp_comm.hpp"
 #include "expert_parallel.hpp"
+#include "experts/moe_dump.hpp"
 #include "experts/moe_kernels.cuh"
 #include "formats/weight/nvfp4_mma_experts.cuh"
 
@@ -510,7 +510,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     const bool bf16_shexp = (cp.has_tensor(prefix + "ffn_gate_shexp.weight") && cp.is_bf16(prefix + "ffn_gate_shexp.weight")) ||
                             (cp.has_tensor(prefix + "ffn_up_shexp.weight") && cp.is_bf16(prefix + "ffn_up_shexp.weight"));
     const bool ffn_a8 = has_a8("ffn_gate_shexp.weight") || has_a8("ffn_up_shexp.weight") || has_a8("ffn_gate_inp.weight");
-    const bool skip_ffn_f32 = ffn_h && (!sink || !sink->xr_f32) && !segs && n > 64 && !capturing && !(trunk && !capturing && tqllm::flashnext::moe_dump_wants(layer)) &&
+    const bool skip_ffn_f32 = ffn_h && (!sink || !sink->xr_f32) && !segs && n > 64 && !capturing && !(trunk && tqllm::moe_dump().wants(layer)) &&
                               layer_dump_layer() < 0 &&
                               cp.file(prefix + "ffn_gate_inp.weight").file().tensors.at(prefix + "ffn_gate_inp.weight").type != GGML_BF16 &&
                               cp.half_copy_ok(prefix + "ffn_gate_inp.weight") && cp.half_copy_ok(prefix + "ffn_gate_inp_shexp.weight") &&
@@ -573,7 +573,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         return cp.file(pre + "ffn_gate_inp.weight").file().tensors.at(pre + "ffn_gate_inp.weight").type == GGML_F32 &&
                cp.file(pre + "ffn_gate_inp_shexp.weight").file().tensors.at(pre + "ffn_gate_inp_shexp.weight").type == GGML_F32;
     };
-    const bool dump_route = trunk && !capturing && tqllm::flashnext::moe_dump_wants(layer);
+    const bool dump_route = trunk && !capturing && tqllm::moe_dump().wants(layer);
     const int tail_r = trunk ? tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)) : 0;
     const bool fused_f32_rt = !predict && full_slots && !sink && !ep_on && n == 1 && c.experts <= 256 && c.topk <= 32 &&
                               !dump_route && !cp.rt.keep_mask && (h % 4 == 0) && is_f32_rt(prefix);
@@ -622,8 +622,12 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                                        trunk ? tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)) : 0, tqllm::flashnext::kTailSkipRenorm, nullptr);
         } else if (!topk_later) tqllm_cuda::moe_topk(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, nullptr);
     }
-    if (dump_route)  // TQLLM_DEBUG=moe_dump (fn_moe_dump.hpp)
-        tqllm::flashnext::moe_dump_write(layer, n, h, c.topk, mixed.get(), routed.get(), weights.get(), shared_weights.get());
+    if (dump_route) {  // TQLLM_DEBUG=moe_dump
+        const auto x = mixed.get();
+        std::vector<__half> xh(size_t(n) * size_t(h));
+        for (size_t i = 0; i < xh.size(); ++i) xh[i] = __float2half_rn(x[i]);
+        tqllm::moe_dump().write(layer, n, h, c.topk, xh.data(), routed.get().data(), weights.get().data(), shared_weights.get().data());
+    }
     auto end_capture = [&] {
         if (!capturing) return;
         capturing = false;

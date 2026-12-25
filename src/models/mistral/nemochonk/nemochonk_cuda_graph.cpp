@@ -182,7 +182,7 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
                                          bool need_logits_on_rank0, bool client, uint32_t * next_out) {
     if (!save_verify && n != 1) return false;
     const bool eligible = nemochonk_can_graph_step(
-        /*is_prefill=*/false, /*has_capture=*/false, pos, n, kNemoChonkVerifyMax,
+        /*is_prefill=*/false, /*has_capture=*/moe_dump->on(), pos, n, kNemoChonkVerifyMax,
         decode_graphs_disabled(), graph_trace_on(),
         decode_graphs.d_pos != nullptr && decode_graphs.pinned_pos != nullptr, true);
     if (!eligible && decode_graphs.runner.plan().live_count() == 0) return false;

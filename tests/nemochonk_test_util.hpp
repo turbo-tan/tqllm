@@ -594,6 +594,7 @@ struct Exl3HfBuilder {
 void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std::vector<int32_t> & ids);
 #ifdef NEMOCHONK_TEST_CUDA
 void run_nemochonk_nvfp4g_parity_test(const std::filesystem::path & dir);
+void run_nemochonk_trellis_expert_tests(const std::filesystem::path & dir);
 void run_nemochonk_preload_tests(const std::filesystem::path & dir, const std::filesystem::path & mxfp4_hf_dir);
 #endif
 

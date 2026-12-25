@@ -162,6 +162,7 @@ struct Mxfp4 final : WeightFormat {
     bool has_expert_matvec() const override { return true; }
     bool has_expert_matvec2() const override { return true; }
     bool has_expert_dedup() const override { return true; }
+    bool has_expert_gemm() const override { return true; }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                      const int * counts, const int * groups, int capacity, int experts,
                      int topk, bool per_expert_input, cudaStream_t s) const override {

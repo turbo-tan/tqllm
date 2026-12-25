@@ -1,0 +1,62 @@
+// The expert capture file layout (TQLLM_DEBUG=moe_dump:A-B:DIR), as the expert quantisers read it. No CUDA.
+#include "src/experts/moe_dump.hpp"
+
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <vector>
+
+static int fails = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
+
+static bool refused(const char * text) {
+    try { tqllm::parse_moe_dump(text); } catch (const std::invalid_argument &) { return true; }
+    return false;
+}
+static std::vector<char> read(const std::filesystem::path & p) {
+    std::ifstream f(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), {}};
+}
+template <typename T> static void append(std::vector<char> & out, const std::vector<T> & v) {
+    const char * p = reinterpret_cast<const char *>(v.data());
+    out.insert(out.end(), p, p + v.size() * sizeof(T));
+}
+
+int main() {
+    const auto range = tqllm::parse_moe_dump("3-5:/a/b"), one = tqllm::parse_moe_dump("0:/c:d");
+    CHECK(range.first == 3 && range.last == 5 && range.dir == "/a/b");
+    CHECK(one.first == 0 && one.last == 0 && one.dir == "/c:d");
+    CHECK(refused("/dir") && refused("5-3:/dir") && refused("1-2:"));
+    CHECK(!tqllm::MoeDump(tqllm::parse_moe_dump("")).on());
+
+    const auto dir = std::filesystem::temp_directory_path() / ("tqllm-moe-dump-" + std::to_string(std::hash<const void *>{}(&fails)));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::vector<uint16_t> x = {1, 2, 3, 4, 5, 6}, x2 = {7, 8, 9};
+    const std::vector<int32_t> ids = {4, 1, 0, 2}, ids2 = {3, 5};
+    const std::vector<float> w = {0.5f, 0.25f, 0.75f, 0.125f}, w2 = {1.5f, 2.5f}, shared = {0.1f, 0.2f};
+    {
+        tqllm::MoeDump d({3, 5, dir.string()});
+        CHECK(d.on() && !d.wants(2) && d.wants(3) && d.wants(5) && !d.wants(6) && !d.wants(-1));
+        d.write(4, 2, 3, 2, x.data(), ids.data(), w.data(), shared.data());
+        d.write(4, 1, 3, 2, x2.data(), ids2.data(), w2.data(), nullptr);
+    }
+    std::vector<char> rows, routes;
+    append(rows, x);
+    append(rows, x2);
+    append(routes, std::vector<int32_t>{2});
+    append(routes, ids);
+    append(routes, w);
+    append(routes, shared);
+    append(routes, std::vector<int32_t>{1});
+    append(routes, ids2);
+    append(routes, w2);
+    append(routes, std::vector<float>{1.0f});
+    CHECK(read(dir / "L4.x16") == rows);
+    CHECK(read(dir / "L4.rt") == routes);
+    std::filesystem::remove_all(dir);
+    if (fails) return 1;
+    std::puts("moe_dump: ok");
+    return 0;
+}
