@@ -107,6 +107,9 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   its state and its drafters. No change to text or speed is intended.
 
 ### Fixed
+- **DeepSeek-V4.1 (NVIDIA): short prompts could, rarely, run with the wrong experts when only part of the experts fits on the card.** A prompt
+  piece that needed several expert loads reused one upload buffer, and a late GPU copy could read the next load's slot numbers. Each load
+  now has its own part of the buffer. (#510)
 - **Muse-Glimmer-1.5 with several users and a drafter: a full 16 GB card no longer ends an answer** with `DFlash2 drafter: out of memory`
   (#509). When the shared draft buffers do not fit, the users draft one after the other, and a finished chat gives its memory back when the
   next request has no room.
