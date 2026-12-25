@@ -1826,11 +1826,14 @@ void test_heavy_expert_pre_dq_parity(const std::string &parent_dir) {
     std::puts("ds41 test: heavy-expert single pre-dequant parity OK");
 }
 
+int ds41_cuda_int8_tests(const std::string &iq_path);
+
 int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     g_failures = 0;
     test_exl3_target_end_to_end(std::filesystem::path(iq_path).parent_path().string());
     test_exl3_prefill_3stage_pipeline(std::filesystem::path(iq_path).parent_path().string());
     test_heavy_expert_pre_dq_parity(std::filesystem::path(iq_path).parent_path().string());
+    g_failures += ds41_cuda_int8_tests(iq_path);
     test_vision_images_and_reuse(iq_path);
     test_gguf_load_into_parity();
     test_gguf_cpu_lane_parity();

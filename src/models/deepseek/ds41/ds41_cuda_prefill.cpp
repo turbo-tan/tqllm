@@ -66,15 +66,44 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
         if (st != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("deepseek41: pre-dequantized attn GEMM failed with status " + std::to_string(st));
     };
-    if (layer_cache && layer_cache->qa_dq && w.qa.mat.fmt && n > w.qa.mat.fmt->max_matvec_cols())
-        gemm_half_in_dq(w.qa.mat, layer_cache->qa_dq, pf.qr);
-    else
-        e.project_with_half_in(w.qa.mat, pf.y, pf.xh, pf.qr, n);
+    const bool qa_pre_i8 = layer_cache && layer_cache->qa_i8 && w.qa.mat.fmt && n > w.qa.mat.fmt->max_matvec_cols();
+    const bool kv_pre_i8 = layer_cache && layer_cache->kv_i8 && w.kv.mat.fmt && n > w.kv.mat.fmt->max_matvec_cols();
+    const bool qa_fly_i8 = !qa_pre_i8 && !(layer_cache && layer_cache->qa_dq) && e.dense_i8_ready(w.qa.mat, n);
+    const bool kv_fly_i8 = !kv_pre_i8 && !(layer_cache && layer_cache->kv_dq) && e.dense_i8_ready(w.kv.mat, n);
+    const bool qa_i8_any = qa_pre_i8 || qa_fly_i8;
+    const bool kv_i8_any = kv_pre_i8 || kv_fly_i8;
+    const int8_t *shared_x8 = nullptr;
+    const float *shared_sx = nullptr;
+    if ((qa_i8_any || kv_i8_any) && e.i8_gemm && pf.xh &&
+        (!qa_i8_any || w.qa.mat.cols == H) && (!kv_i8_any || w.kv.mat.cols == H)) {
+        const bool want_big_x8 = (qa_i8_any && kv_i8_any) || n > e.i8_gemm->max_tok();
+        if (want_big_x8 && e.i8_ext_sx && size_t(n) <= e.i8_ext_sx_cap &&
+            size_t(n) * size_t(H) <= e.input_half_elems * sizeof(__half)) {
+            auto *x8 = reinterpret_cast<int8_t *>(e.input_half);
+            tqllm_cuda::int8_quant_rows(pf.xh, n, H, H, x8, e.i8_ext_sx, e.s());
+            shared_x8 = x8;
+            shared_sx = e.i8_ext_sx;
+        } else if (qa_i8_any && kv_i8_any && n <= e.i8_gemm->max_tok() &&
+                   size_t(n) * size_t(H) <= e.i8_gemm->max_x()) {
+            e.i8_gemm->quant_x(pf.xh, H, n, H, e.s());
+            shared_x8 = e.i8_gemm->x8();
+            shared_sx = e.i8_gemm->sx();
+        }
+    }
+    auto run_xh_proj = [&](const Mat &mat, bool pre_i8, Ds41I8Mat mat_i8, bool fly_i8, const __half *mat_dq, float *out) {
+        if (pre_i8 && e.project_i8_prequant(mat, mat_i8, pf.y, pf.xh, out, n, shared_x8, shared_sx)) return;
+        if (fly_i8 && e.project_i8_on_the_fly(mat, pf.y, pf.xh, out, n, shared_x8, shared_sx)) return;
+        if (mat_dq && mat.fmt && n > mat.fmt->max_matvec_cols()) {
+            gemm_half_in_dq(mat, mat_dq, out);
+            return;
+        }
+        e.project_with_half_in(mat, pf.y, pf.xh, out, n);
+    };
+    run_xh_proj(w.qa.mat, qa_pre_i8, layer_cache ? layer_cache->qa_i8 : Ds41I8Mat{}, qa_fly_i8,
+                layer_cache ? layer_cache->qa_dq : nullptr, pf.qr);
     common::rmsnorm(pf.qr, w.qa_norm, pf.qr, nullptr, e.cfg.q_lora_rank, e.cfg.rms_eps, e.s(), n);
-    if (layer_cache && layer_cache->kv_dq && w.kv.mat.fmt && n > w.kv.mat.fmt->max_matvec_cols())
-        gemm_half_in_dq(w.kv.mat, layer_cache->kv_dq, pf.kv);
-    else
-        e.project_with_half_in(w.kv.mat, pf.y, pf.xh, pf.kv, n);
+    run_xh_proj(w.kv.mat, kv_pre_i8, layer_cache ? layer_cache->kv_i8 : Ds41I8Mat{}, kv_fly_i8,
+                layer_cache ? layer_cache->kv_dq : nullptr, pf.kv);
     common::rmsnorm(pf.kv, w.kv_norm, pf.kv, nullptr, D, e.cfg.rms_eps, e.s(), n);
     ds41_rope_tail(pf.kv, 1, D, rd, freq, wpos, 1, false, n, e.s());
     if (e.reference_quant) ds41_fp8_round(pf.kv, n, D, e.s());
@@ -128,64 +157,71 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
     const bool multi_attn = n > attn_chunk;
     const bool multi_oa = multi_attn || (e.cfg.o_groups > 1 && n > 1 &&
                                          size_t(n) * size_t(heads) * size_t(D) > e.input_half_elems);
-    __half *dq_base = pf.dq_slab ? reinterpret_cast<__half *>(pf.dq_slab) : reinterpret_cast<__half *>(pf.batch_slab);
-    size_t dq_cap = pf.dq_slab ? pf.dq_slab_halfs : pf.batch_slab_halfs;
-    size_t dq_off = 0;
-    auto alloc_dq = [&](size_t elems) -> __half * {
-        const size_t aligned = (elems + 127u) & ~size_t(127u);
-        if (dq_base && dq_off + aligned <= dq_cap) {
-            __half *out = dq_base + dq_off;
-            dq_off += aligned;
-            return out;
-        }
-        return nullptr;
-    };
+    Ds41SlabBump slab{pf.dq_slab ? pf.dq_slab : pf.batch_slab,
+                      (pf.dq_slab ? pf.dq_slab_halfs : pf.batch_slab_halfs) * sizeof(__half), 0};
     const __half *ob_dq = (layer_cache && layer_cache->ob_dq) ? layer_cache->ob_dq : nullptr;
-    if (!ob_dq && multi_attn && w.ob.mat.fmt) {
-        __half *ob_dq_mut = alloc_dq(size_t(w.ob.mat.rows) * size_t(w.ob.mat.cols));
-        if (ob_dq_mut) {
-            w.ob.mat.fmt->dequant_h(w.ob.mat, ob_dq_mut, e.s());
-            ob_dq = ob_dq_mut;
+    Ds41I8Mat ob_i8 = layer_cache ? layer_cache->ob_i8 : Ds41I8Mat{};
+    if (!ob_i8 && !ob_dq && multi_attn && w.ob.mat.fmt) {
+        if (e.dense_i8_ready(w.ob.mat, n)) ob_i8 = slab.try_dequant_i8(e, w.ob.mat);
+        if (!ob_i8) {
+            if (__half *ob_dq_mut = slab.alloc_half(size_t(w.ob.mat.rows) * size_t(w.ob.mat.cols))) {
+                w.ob.mat.fmt->dequant_h(w.ob.mat, ob_dq_mut, e.s());
+                ob_dq = ob_dq_mut;
+            }
         }
     }
     const __half *const *oa_dq_ptr = nullptr;
     std::vector<const __half *> oa_dq;
     bool oa_dq_contiguous = false;
+    Ds41I8Mat oa_i8 = layer_cache ? layer_cache->oa_i8 : Ds41I8Mat{};
     if (layer_cache && layer_cache->oa_dq) {
         oa_dq_ptr = layer_cache->oa_dq;
         oa_dq_contiguous = layer_cache->oa_dq_contiguous;
-    } else if (multi_oa) {
+    } else if (!oa_i8) {
         if (e.cfg.o_groups == 1) {
-            if (w.oa.mat.fmt) {
-                if (__half *p = alloc_dq(size_t(w.oa.mat.rows) * size_t(w.oa.mat.cols))) {
-                    w.oa.mat.fmt->dequant_h(w.oa.mat, p, e.s());
-                    oa_dq.push_back(p);
+            if (multi_oa && w.oa.mat.fmt) {
+                if (e.dense_i8_ready(w.oa.mat, n)) oa_i8 = slab.try_dequant_i8(e, w.oa.mat);
+                if (!oa_i8) {
+                    if (__half *p = slab.alloc_half(size_t(w.oa.mat.rows) * size_t(w.oa.mat.cols))) {
+                        w.oa.mat.fmt->dequant_h(w.oa.mat, p, e.s());
+                        oa_dq.push_back(p);
+                    }
                 }
             }
         } else {
-            oa_dq.assign(size_t(e.cfg.o_groups), nullptr);
             const int g_width = heads * D / e.cfg.o_groups, g_rank = e.cfg.o_lora_rank;
-            bool all_uniform_quant = true;
-            for (int g = 0; g < e.cfg.o_groups; ++g) {
-                const Mat &gm = w.oa.groups[g];
-                if (!gm.fmt || gm.rows != g_rank || gm.cols != g_width) { all_uniform_quant = false; break; }
+            int min_oa_i8_n = 64, oa_max_mv = 0;
+            if (e.oa_grouped_i8_eligible(w, &min_oa_i8_n, &oa_max_mv) &&
+                n > oa_max_mv && (multi_oa || n >= min_oa_i8_n)) {
+                oa_i8 = slab.try_dequant_oa_grouped_i8(e, w);
             }
-            const size_t group_elems = size_t(g_rank) * size_t(g_width);
-            __half *contig = all_uniform_quant ? alloc_dq(size_t(e.cfg.o_groups) * group_elems) : nullptr;
-            if (contig) {
-                for (int g = 0; g < e.cfg.o_groups; ++g) {
-                    __half *p = contig + size_t(g) * group_elems;
-                    w.oa.groups[g].fmt->dequant_h(w.oa.groups[g], p, e.s());
-                    oa_dq[size_t(g)] = p;
-                }
-                oa_dq_contiguous = true;
-            } else {
+            if (!oa_i8 && multi_oa) {
+                bool all_uniform_quant = true;
                 for (int g = 0; g < e.cfg.o_groups; ++g) {
                     const Mat &gm = w.oa.groups[g];
-                    if (!gm.fmt) continue;
-                    if (__half *p = alloc_dq(size_t(gm.rows) * size_t(gm.cols))) {
-                        gm.fmt->dequant_h(gm, p, e.s());
+                    if (!gm.fmt || gm.rows != g_rank || gm.cols != g_width) {
+                        all_uniform_quant = false;
+                        break;
+                    }
+                }
+                const size_t group_elems = size_t(g_rank) * size_t(g_width);
+                oa_dq.assign(size_t(e.cfg.o_groups), nullptr);
+                __half *contig = all_uniform_quant ? slab.alloc_half(size_t(e.cfg.o_groups) * group_elems) : nullptr;
+                if (contig) {
+                    for (int g = 0; g < e.cfg.o_groups; ++g) {
+                        __half *p = contig + size_t(g) * group_elems;
+                        w.oa.groups[g].fmt->dequant_h(w.oa.groups[g], p, e.s());
                         oa_dq[size_t(g)] = p;
+                    }
+                    oa_dq_contiguous = true;
+                } else {
+                    for (int g = 0; g < e.cfg.o_groups; ++g) {
+                        const Mat &gm = w.oa.groups[g];
+                        if (!gm.fmt) continue;
+                        if (__half *p = slab.alloc_half(size_t(gm.rows) * size_t(gm.cols))) {
+                            gm.fmt->dequant_h(gm, p, e.s());
+                            oa_dq[size_t(g)] = p;
+                        }
                     }
                 }
             }
@@ -193,27 +229,43 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
         if (!oa_dq.empty()) oa_dq_ptr = oa_dq.data();
     }
     const __half *qb_dq = (layer_cache && layer_cache->qb_dq) ? layer_cache->qb_dq : nullptr;
-    const bool pre_qb = !qb_dq && multi_attn && w.qb.mat.fmt && e.dequant_once(w.qb.mat);
+    Ds41I8Mat qb_i8 = layer_cache ? layer_cache->qb_i8 : Ds41I8Mat{};
+    const bool qb_want_i8 = e.dense_i8_ready(w.qb.mat, n);
+    if (!qb_i8 && !qb_dq && multi_attn && qb_want_i8) {
+        qb_i8 = slab.try_dequant_i8(e, w.qb.mat);
+    }
+    const bool pre_qb = !qb_i8 && !qb_dq && multi_attn && w.qb.mat.fmt && !qb_want_i8 && e.dequant_once(w.qb.mat);
     if (sub_prof) sub_lap(t_sub, sub_prof->attn_dq_ms);
     void *ring = e.swa.row_raw(local_layer, true, 0);
     const void *comp = source < 0 ? nullptr : e.compressed[source].row_raw(0, true, 0);
+    const bool oa_i8_fused_ok =
+        bool(oa_i8) && e.i8_gemm && e.i8_ext_sx && e.cfg.o_groups > 1 &&
+        ((heads * D / e.cfg.o_groups) % 16) == 0 && (e.cfg.o_lora_rank % 4) == 0 &&
+        size_t(e.cfg.o_groups) <= e.i8_ext_sx_cap &&
+        std::max(e.input_half_elems * sizeof(__half), e.i8_gemm->max_x()) >= size_t(heads) * size_t(D);
     for (int d = 0; d < n; d += attn_chunk) {
         const int ns = std::min(attn_chunk, n - d);
-        if (qb_dq && w.qb.mat.fmt && ns > w.qb.mat.fmt->max_matvec_cols())
+        if (qb_i8 && w.qb.mat.fmt && ns > w.qb.mat.fmt->max_matvec_cols() &&
+            e.project_i8_prequant(w.qb.mat, qb_i8, pf.qr + size_t(d) * e.cfg.q_lora_rank, nullptr, pf.q, ns)) {
+        } else if (!qb_i8 && !qb_dq && !(pre_qb && e.dequant_owner == w.qb.mat.p) &&
+                   e.project_i8_on_the_fly(w.qb.mat, pf.qr + size_t(d) * e.cfg.q_lora_rank, nullptr, pf.q, ns)) {
+        } else if (qb_dq && w.qb.mat.fmt && ns > w.qb.mat.fmt->max_matvec_cols()) {
             e.project_with_half_weights(w.qb.mat, qb_dq, pf.qr + size_t(d) * e.cfg.q_lora_rank, pf.q, ns);
-        else if (pre_qb && e.dequant_owner == w.qb.mat.p)
+        } else if (pre_qb && e.dequant_owner == w.qb.mat.p) {
             e.project_with_dequant(w.qb.mat, pf.qr + size_t(d) * e.cfg.q_lora_rank, pf.q, ns, true);
-        else
+        } else {
             e.project(w.qb.mat, pf.qr + size_t(d) * e.cfg.q_lora_rank, pf.q, ns);
+        }
         ds41_rope_tail(pf.q, heads, D, rd, freq, wpos + d, 1, false, ns, e.s());
         if (sub_prof) sub_lap(t_sub, sub_prof->attn_qb_ms);
         const int swa_step = (e.ring_rows >= int(e.capacity))
                                  ? ns
                                  : std::max(1, std::min(ns, e.ring_rows - e.cfg.sliding_window + 1));
+        const bool oa_fast_ready = oa_i8_fused_ok ||
+                                   (oa_dq_contiguous && oa_dq_ptr != nullptr && oa_dq_ptr[0] != nullptr);
         const bool can_fused_f16 = swa_step == ns && ns >= 256 && e.reference_quant && e.compact_ckv &&
                                    e.cfg.hidden >= 1024 && D == 512 && rd == 64 && heads >= 32 &&
-                                   (heads % 32) == 0 && e.cfg.o_groups > 1 && oa_dq_contiguous &&
-                                   oa_dq_ptr != nullptr && oa_dq_ptr[0] != nullptr;
+                                   (heads % 32) == 0 && e.cfg.o_groups > 1 && oa_fast_ready;
         bool did_fused = false;
         if (can_fused_f16) {
             ds41_swa_write_ring(pf.kv + size_t(d) * D, ring, D, e.ring_rows, wpos + d, ns, e.s(), e.compact_ckv);
@@ -249,7 +301,7 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
         if (sub_prof) sub_lap(t_sub, sub_prof->attn_mqa_ms);
         e.attention_output_at(w, freq, wpos + d, ns, pf.attended, pf.o_mid, pf.group_in, pf.group_out,
                               pf.y + size_t(d) * H, oa_dq_ptr, ob_dq,
-                              oa_dq_contiguous, nullptr, did_fused);
+                              oa_dq_contiguous, nullptr, did_fused, oa_i8, ob_i8);
         if (sub_prof) sub_lap(t_sub, sub_prof->attn_out_ms);
     }
     e.hc_post_window(pf.y, pf.h, pf.post, pf.comb, n);
@@ -299,6 +351,46 @@ void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, 
     const size_t eff_q = size_t(std::min(n, attn_chunk)) * heads * D;
     const int sh_step = int(eff_q / size_t(sh_w));
     const bool use_q = sh_step >= 1;
+    // Shared gate/up run in INT8; shared_down stays FP16 (post-SwiGLU activations span [-100, +100] and
+    // single-scale INT8 adds ~15% KLD for <1% wall-time gain, matching NemoChonk's FP16 FFN-down policy).
+    if (use_q && e.i8_gemm && e.i8_ext_sx && pf.xh &&
+        e.dense_i8_ready(w.shared_gate.mat, n) && e.dense_i8_ready(w.shared_up.mat, n) &&
+        w.shared_down.mat.fmt &&
+        w.shared_gate.mat.rows == sh_w && w.shared_up.mat.rows == sh_w &&
+        w.shared_gate.mat.cols == H && w.shared_up.mat.cols == H &&
+        w.shared_down.mat.rows == H && w.shared_down.mat.cols == sh_w) {
+        const size_t in_bytes = e.input_half_elems * sizeof(__half);
+        const bool use_in = in_bytes >= e.i8_gemm->max_x();
+        int8_t *x8_buf = use_in ? reinterpret_cast<int8_t *>(e.input_half) : e.i8_gemm->x8();
+        const size_t x8_cap = use_in ? in_bytes : e.i8_gemm->max_x();
+        const size_t step_sz = std::min<size_t>({
+            size_t(n), size_t(sh_step), e.i8_ext_sx_cap,
+            x8_cap / std::max<size_t>(size_t(H), size_t(sh_w) * sizeof(__half)),
+            e.input_half_elems / size_t(sh_w),
+        });
+        if (step_sz >= 1) {
+            const int i8_step = int(step_sz);
+            const size_t sw_u_off = (size_t(sh_w) + 63u) & ~size_t(63u);
+            float *sw_g = e.i8_sw;
+            float *sw_u = e.i8_sw + sw_u_off;
+            int8_t *w8 = e.i8_gemm->w8();
+            auto *g_i32 = reinterpret_cast<int32_t *>(pf.q);
+            auto *u_i32 = reinterpret_cast<int32_t *>(pf.attended);
+            bool ok = true;
+            for (int d = 0; d < n; d += i8_step) {
+                const int nd = std::min(i8_step, n - d);
+                tqllm_cuda::int8_quant_rows(pf.xh + size_t(d) * size_t(H), nd, H, H, x8_buf, e.i8_ext_sx, e.s());
+                if (!e.dequant_to_i8(w.shared_gate.mat, w8, sw_g)) { ok = false; break; }
+                e.i8_gemm->gemm_prequant_ext(w8, x8_buf, sh_w, H, nd, g_i32, sh_w, e.s());
+                if (!e.dequant_to_i8(w.shared_up.mat, w8, sw_u)) { ok = false; break; }
+                e.i8_gemm->gemm_prequant_ext(w8, x8_buf, sh_w, H, nd, u_i32, sh_w, e.s());
+                ds41_swiglu_clamp_i32_to_half(g_i32, u_i32, sw_g, sw_u, e.i8_ext_sx,
+                                              e.input_half, nd, sh_w, e.cfg.swiglu_clamp_shexp[l], e.s());
+                e.project_with_half_in(w.shared_down.mat, nullptr, e.input_half, pf.y + size_t(d) * size_t(H), nd);
+            }
+            if (ok) return;
+        }
+    }
     const int step = use_q ? sh_step : e.chunk;
     float *g_buf = use_q ? pf.q : e.gate_f;
     float *u_buf = use_q ? pf.attended : e.up_f;
@@ -352,6 +444,48 @@ void run_prefill_shared_expert_whole(Ds41Cuda &e, const Ds41Layer &w, int l, int
     if (!e.cfg.n_expert_shared || total <= 0) return;
     const int H = e.cfg.hidden, F = e.cfg.ff_exp, D = e.cfg.head_dim, heads = e.cfg.n_heads;
     const int sh_w = F * e.cfg.n_expert_shared;
+    if (e.i8_gemm && e.i8_ext_sx && pf.dq_slab && pf.q && pf.attended && pf.batch_xh &&
+        e.dense_i8_ready(w.shared_gate.mat, total) && e.dense_i8_ready(w.shared_up.mat, total) &&
+        w.shared_down.mat.fmt &&
+        w.shared_gate.mat.rows == sh_w && w.shared_up.mat.rows == sh_w &&
+        w.shared_gate.mat.cols == H && w.shared_up.mat.cols == H &&
+        w.shared_down.mat.rows == H && w.shared_down.mat.cols == sh_w) {
+        const size_t q_i32_rows = (size_t(pf.attn_chunk) * size_t(heads) * size_t(D)) / size_t(sh_w);
+        const size_t x8_cap = size_t(pf.batch_cap) * size_t(H) * sizeof(__half);
+        const size_t x8_rows = x8_cap / std::max<size_t>(size_t(H), size_t(sh_w) * sizeof(__half));
+        const size_t step_sz = std::min<size_t>({size_t(total), size_t(kDs41PlanPrefillBaseMax),
+                                                 q_i32_rows, x8_rows, e.i8_ext_sx_cap});
+        Ds41SlabBump sh_slab{pf.dq_slab, pf.dq_slab_halfs * sizeof(__half), 0};
+        if (step_sz >= 1) {
+            const Ds41I8Mat g_i8 = sh_slab.try_dequant_i8(e, w.shared_gate.mat);
+            const Ds41I8Mat u_i8 = g_i8 ? sh_slab.try_dequant_i8(e, w.shared_up.mat) : Ds41I8Mat{};
+            __half *d_h = u_i8 ? sh_slab.alloc_half(size_t(H) * size_t(sh_w)) : nullptr;
+            if (d_h) {
+                w.shared_down.mat.fmt->dequant_h(w.shared_down.mat, d_h, e.s());
+                const int step = int(step_sz);
+                auto *x8_buf = reinterpret_cast<int8_t *>(pf.batch_xh);
+                auto *g_i32 = reinterpret_cast<int32_t *>(pf.q);
+                auto *u_i32 = reinterpret_cast<int32_t *>(pf.attended);
+                const float one = 1.f, zero = 0.f;
+                for (int d = 0; d < total; d += step) {
+                    const int nd = std::min(step, total - d);
+                    tqllm_cuda::int8_quant_rows(whole_xh + size_t(d) * size_t(H), nd, H, H, x8_buf, e.i8_ext_sx, e.s());
+                    e.i8_gemm->gemm_prequant_ext(g_i8.w8, x8_buf, sh_w, H, nd, g_i32, sh_w, e.s());
+                    e.i8_gemm->gemm_prequant_ext(u_i8.w8, x8_buf, sh_w, H, nd, u_i32, sh_w, e.s());
+                    ds41_swiglu_clamp_i32_to_half(g_i32, u_i32, g_i8.sw, u_i8.sw, e.i8_ext_sx,
+                                                  pf.batch_xh, nd, sh_w, e.cfg.swiglu_clamp_shexp[l], e.s());
+                    const cublasStatus_t st = cublasGemmEx(
+                        e.blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, H, nd, sh_w, &one,
+                        d_h, CUDA_R_16F, sh_w, pf.batch_xh, CUDA_R_16F, sh_w,
+                        &zero, whole_y + size_t(d) * size_t(H), CUDA_R_32F, H,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                    if (st != CUBLAS_STATUS_SUCCESS)
+                        throw std::runtime_error("deepseek41: whole shared down GEMM failed with status " + std::to_string(st));
+                }
+                return;
+            }
+        }
+    }
     auto align128 = [](size_t v) { return (v + 127u) & ~size_t(127u); };
     const size_t g_elems = align128(size_t(w.shared_gate.mat.rows) * size_t(w.shared_gate.mat.cols));
     const size_t u_elems = align128(size_t(w.shared_up.mat.rows) * size_t(w.shared_up.mat.cols));
