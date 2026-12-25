@@ -76,8 +76,8 @@ void multiply_v2_dense(const Mat & m, const T * x, void * y, A8OutMode mode, int
     const size_t out_elem = a8_out_elem_bytes(mode);
     auto * y_bytes = static_cast<char *>(y);
     const auto plan = plan_v2_dense_mma(m.rows, m.cols, n);
-    const bool fused32 = v2_plan_uses_fused32(plan);
-    const size_t need = v2_exact_workspace_bytes(m.rows, m.cols, n, shared_act != nullptr);
+    const bool fused = v2_plan_uses_fused(plan, m.layout);
+    const size_t need = v2_exact_workspace_bytes(m.rows, m.cols, n, shared_act != nullptr, m.layout);
     Scratch scratch(workspace, need, s);
     char * p = need ? align_ptr_v2(scratch.as<char>(), 16u) : nullptr;
     A8Act local_act{};
@@ -85,7 +85,7 @@ void multiply_v2_dense(const Mat & m, const T * x, void * y, A8OutMode mode, int
         local_act = make_v2_act_view(p, m.cols, plan.cap);
         p += fitq2_act_buf_bytes(m.cols, plan.cap);
     }
-    auto * accum = fused32 ? nullptr : reinterpret_cast<float *>(p);
+    auto * accum = fused ? nullptr : reinterpret_cast<float *>(p);
     const V2Mma mma = v2_type_spec(m.type).mma;
 
     for (int b = 0; b < n; b += plan.cap) {
@@ -100,7 +100,7 @@ void multiply_v2_dense(const Mat & m, const T * x, void * y, A8OutMode mode, int
         }
         void * y_chunk = y_bytes + size_t(b) * size_t(m.rows) * out_elem;
         mma(m, act, count, plan.tile, plan.splits, accum, y_chunk, mode, s);
-        if (!fused32) v2_epilogue(m, accum, y_chunk, mode, count, plan.splits, s);
+        if (!fused) v2_epilogue(m, accum, y_chunk, mode, count, plan.splits, s);
     }
     scratch.release();
 }
@@ -276,7 +276,7 @@ public:
         }
     }
     size_t a8_workspace_bytes(const Mat & m, int tokens, bool has_shared_act) const override {
-        return v2_dense_workspace_bytes(m.rows, m.cols, tokens, has_shared_act);
+        return v2_dense_workspace_bytes(m.rows, m.cols, tokens, has_shared_act, m.layout);
     }
     void project_a8(const Mat & m, const float * x, void * y, A8OutMode mode, int tokens, cudaStream_t s,
                     void * workspace, const A8Act * shared_act) const override {

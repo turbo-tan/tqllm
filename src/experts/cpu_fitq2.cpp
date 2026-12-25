@@ -146,7 +146,12 @@ inline void decode_tile_code(const uint8_t * tile, uint8_t out[256]) noexcept {
     }
 }
 
-inline void decode_tile_scalar(uint8_t code_id, const uint8_t * tile, uint8_t out[256]) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+void decode_tile_scalar(uint8_t code_id, const uint8_t * tile, uint8_t out[256]) noexcept {
     if (code_id == 3) decode_tile_code<3>(tile, out);
     else if (code_id == 5) decode_tile_code<5>(tile, out);
     else decode_tile_code<kFitqCodeFq6>(tile, out);
@@ -156,6 +161,7 @@ inline bool valid_slot_view(const Fitq2SlotView & w) noexcept {
     if (!w.streams || !w.row_scales || w.hdr.rows == 0 || w.hdr.cols == 0) return false;
     if ((w.hdr.rows & 127u) != 0 || (w.hdr.cols & 127u) != 0) return false;
     if (w.hdr.code != 3 && w.hdr.code != 5 && w.hdr.code != kFitqCodeFq6) return false;
+    if (w.tile_bytes != fitq_tile_bytes(w.hdr.code)) return false;
     if (w.hdr.rot_out_log2 == 7 && !w.out_signs) return false;
     return true;
 }
@@ -334,62 +340,75 @@ alignas(32) constexpr int32_t kFq3p5LoTbl[8] = {
     int32_t(fitq_split_lo(0)), int32_t(fitq_split_lo(1)), int32_t(fitq_split_lo(2)), int32_t(fitq_split_lo(3)),
     int32_t(fitq_split_lo(0)), int32_t(fitq_split_lo(1)), int32_t(fitq_split_lo(2)), int32_t(fitq_split_lo(3)),
 };
-alignas(32) constexpr int32_t kFq3p5FineShTbl[8] = {0, 2, 4, 6, 0, 2, 4, 6};
-alignas(32) constexpr int32_t kFq3p5ShLTbl[4][8] = {
-    {14, 20, 26, 0, 14, 20, 26, 0},
-    {6, 12, 18, 24, 6, 12, 18, 24},
-    {30, 4, 10, 16, 30, 4, 10, 16},
-    {22, 28, 2, 8, 22, 28, 2, 8},
-};
-alignas(32) constexpr int32_t kFq3p5ShRTbl[4][8] = {
-    {18, 12, 6, 32, 18, 12, 6, 32},
-    {26, 20, 14, 8, 26, 20, 14, 8},
-    {2, 28, 22, 16, 2, 28, 22, 16},
-    {10, 4, 30, 24, 10, 4, 30, 24},
+alignas(32) constexpr int32_t kFq3p5LshTbl[8] = {6, 4, 2, 0, 6, 4, 2, 0};
+// Byte-gather indices for vpshufb extracting 4 consecutive 24-bit windows (packed MSB-first into
+// little-endian uint32 lanes) from a 16-byte 4-word coarse chunk G = [cw[w], cw[w+1], cw[w+2], cw[w+3]].
+// Each lane shifts left by {6, 4, 2, 0} then logical-right by 8, extracting bits [25:2]..[31:8] into
+// [23:0] with zeroed top byte (no 24-bit mask register needed); K=3 lane 3 discards its LSB byte.
+alignas(32) constexpr int8_t kFq3p5PermTbl[4][32] = {
+    { 7,  0,  1,  2,  6,  7,  0,  1,  5,  6,  7,  0,  4,  5,  6,  7,
+      7,  0,  1,  2,  6,  7,  0,  1,  5,  6,  7,  0,  4,  5,  6,  7},
+    { 4,  5,  6,  7, 11,  4,  5,  6, 10, 11,  4,  5,  9, 10, 11,  4,
+      4,  5,  6,  7, 11,  4,  5,  6, 10, 11,  4,  5,  9, 10, 11,  4},
+    { 9, 10, 11,  4,  8,  9, 10, 11, 15,  8,  9, 10, 14, 15,  8,  9,
+      9, 10, 11,  4,  8,  9, 10, 11, 15,  8,  9, 10, 14, 15,  8,  9},
+    {14, 15,  8,  9, 13, 14, 15,  8, 12, 13, 14, 15, -1, 12, 13, 14,
+     14, 15,  8,  9, 13, 14, 15,  8, 12, 13, 14, 15, -1, 12, 13, 14},
 };
 
-// Pure-AVX2 decode of 2 rows (row r in low 128b, row r+8 in high 128b) for fq3p5 (code = 3)
-// using fq3p5's exact 4-row = 16-step = 96-bit = 3-word period over the 12 coarse words cw[0..11].
-// Zero ring copy, zero scalar funnel shifts, zero store-to-load forwarding stalls.
+// Pre-unpack all 4 rows' scaled fine bits (4 * fw in {0, 4, 8, 12}) from 16B+16B fine words F
+// using 3 fixed shifts + 4x4 in-lane dword transpose (replaces 4 variable shifts + 4 left shifts).
+__attribute__((target("avx2"), always_inline))
+inline void unpack_fq3p5_fine4_avx2(__m256i F, __m256i (&fw)[4]) noexcept {
+    const __m256i kMaskC = _mm256_set1_epi32(0x0c0c0c0c);
+    const __m256i f0 = _mm256_and_si256(_mm256_slli_epi16(F, 2), kMaskC);
+    const __m256i f1 = _mm256_and_si256(F, kMaskC);
+    const __m256i f2 = _mm256_and_si256(_mm256_srli_epi16(F, 2), kMaskC);
+    const __m256i f3 = _mm256_and_si256(_mm256_srli_epi16(F, 4), kMaskC);
+    const __m256i t0 = _mm256_unpacklo_epi32(f0, f1);
+    const __m256i t1 = _mm256_unpackhi_epi32(f0, f1);
+    const __m256i t2 = _mm256_unpacklo_epi32(f2, f3);
+    const __m256i t3 = _mm256_unpackhi_epi32(f2, f3);
+    fw[0] = _mm256_unpacklo_epi64(t0, t2);
+    fw[1] = _mm256_unpackhi_epi64(t0, t2);
+    fw[2] = _mm256_unpacklo_epi64(t1, t3);
+    fw[3] = _mm256_unpackhi_epi64(t1, t3);
+}
+
+// Pure-AVX2 decode of 2 rows (row r in low 128b, row r+8 in high 128b) for fq3p5 (code = 3):
+// vpshufb gathers all 4 24-bit coarse windows in 1 uop, followed by left-shift {6, 4, 2, 0} +
+// logical right-shift 8 + split multiply + pre-unpacked fine bits (9 vector ops, 1 fewer YMM constant).
 template <int K>
 __attribute__((target("avx2"), always_inline))
-inline __m256i decode_fq3p5_pair_avx2(__m256i G, __m256i F) noexcept {
-    constexpr int kHiImm = (K == 0) ? 0x40 : (K == 1) ? 0x55 : (K == 2) ? 0xA9 : 0xFA;
-    constexpr int kLoImm = (K == 0) ? 0x95 : (K == 1) ? 0xAA : (K == 2) ? 0xFE : 0xFF;
-    constexpr int kFImm = _MM_SHUFFLE(K, K, K, K);
-    const __m256i sh_l = _mm256_load_si256(reinterpret_cast<const __m256i *>(kFq3p5ShLTbl[K]));
-    const __m256i sh_r = _mm256_load_si256(reinterpret_cast<const __m256i *>(kFq3p5ShRTbl[K]));
+inline __m256i decode_fq3p5_pair_avx2(__m256i G, __m256i fw4, __m256i kLsh, __m256i kNib) noexcept {
+    const __m256i perm = _mm256_load_si256(reinterpret_cast<const __m256i *>(kFq3p5PermTbl[K]));
     const __m256i kLo = _mm256_load_si256(reinterpret_cast<const __m256i *>(kFq3p5LoTbl));
-    const __m256i kNib = _mm256_set1_epi32(0x0f0f0f0f);
-    const __m256i kFineSh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kFq3p5FineShTbl));
-    const __m256i kMask3 = _mm256_set1_epi32(0x03030303);
-    const __m256i hi = _mm256_shuffle_epi32(G, kHiImm);
-    const __m256i lo = _mm256_shuffle_epi32(G, kLoImm);
-    const __m256i st = _mm256_srli_epi32(
-        _mm256_or_si256(_mm256_sllv_epi32(hi, sh_l), _mm256_srlv_epi32(lo, sh_r)), 8);
+    const __m256i st = _mm256_srli_epi32(_mm256_sllv_epi32(_mm256_shuffle_epi8(G, perm), kLsh), 8);
     const __m256i a = _mm256_mullo_epi32(st, kLo);
     const __m256i coarse = _mm256_add_epi8(
         _mm256_and_si256(a, kNib),
         _mm256_and_si256(_mm256_srli_epi16(a, 4), kNib));
-    const __m256i fv = _mm256_shuffle_epi32(F, kFImm);
-    const __m256i fw = _mm256_and_si256(_mm256_srlv_epi32(fv, kFineSh), kMask3);
-    return _mm256_add_epi8(coarse, _mm256_slli_epi16(fw, 2));
+    return _mm256_add_epi8(coarse, fw4);
 }
 
 // Accumulate 4 row-pairs (r_off+0..3 in low128, r_off+8..11 in high128) across M tokens using
-// 1-uop in-lane 4x4 transpose-add (zero vphaddd; constants folded as memory operands at M=3,4).
+// 1-uop in-lane 4x4 transpose-add (zero vphaddd).
 template <int M, bool FirstKt>
 __attribute__((target("avx2"), always_inline))
-inline void fq3p5_group_dot_avx2(__m256i G, __m256i F, const __m256i * qx, int32_t * dot_base,
-                                 size_t dot_stride, int r_off) noexcept {
+inline void fq3p5_group_dot_avx2(__m256i G, __m256i F, const __m256i * __restrict__ qx,
+                                 int32_t * __restrict__ dot_base, size_t dot_stride, int r_off) noexcept {
     const __m256i kOnes16 = _mm256_set1_epi16(1);
+    const __m256i kLsh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kFq3p5LshTbl));
+    const __m256i kNib = _mm256_set1_epi32(0x0f0f0f0f);
+    __m256i fw[4];
+    unpack_fq3p5_fine4_avx2(F, fw);
     __m256i s01[M];
     {
-        const __m256i w = decode_fq3p5_pair_avx2<0>(G, F);
+        const __m256i w = decode_fq3p5_pair_avx2<0>(G, fw[0], kLsh, kNib);
         for (int t = 0; t < M; ++t) s01[t] = _mm256_madd_epi16(_mm256_maddubs_epi16(w, qx[t]), kOnes16);
     }
     {
-        const __m256i w = decode_fq3p5_pair_avx2<1>(G, F);
+        const __m256i w = decode_fq3p5_pair_avx2<1>(G, fw[1], kLsh, kNib);
         for (int t = 0; t < M; ++t) {
             const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, qx[t]), kOnes16);
             s01[t] = _mm256_add_epi32(_mm256_unpacklo_epi32(s01[t], p1), _mm256_unpackhi_epi32(s01[t], p1));
@@ -397,11 +416,11 @@ inline void fq3p5_group_dot_avx2(__m256i G, __m256i F, const __m256i * qx, int32
     }
     __m256i p2[M];
     {
-        const __m256i w = decode_fq3p5_pair_avx2<2>(G, F);
+        const __m256i w = decode_fq3p5_pair_avx2<2>(G, fw[2], kLsh, kNib);
         for (int t = 0; t < M; ++t) p2[t] = _mm256_madd_epi16(_mm256_maddubs_epi16(w, qx[t]), kOnes16);
     }
     {
-        const __m256i w = decode_fq3p5_pair_avx2<3>(G, F);
+        const __m256i w = decode_fq3p5_pair_avx2<3>(G, fw[3], kLsh, kNib);
         for (int t = 0; t < M; ++t) {
             const __m256i p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, qx[t]), kOnes16);
             const __m256i s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(p2[t], p3), _mm256_unpackhi_epi32(p2[t], p3));
@@ -425,8 +444,8 @@ inline void fq3p5_group_dot_avx2(__m256i G, __m256i F, const __m256i * qx, int32
 
 template <int M, bool FirstKt>
 __attribute__((target("avx2"), always_inline))
-inline void tile_dot_fq3p5_avx2(const uint8_t * tile, const __m256i * qx, int32_t * dot_base,
-                                size_t dot_stride) noexcept {
+inline void tile_dot_fq3p5_avx2(const uint8_t * __restrict__ tile, const __m256i * __restrict__ qx,
+                                int32_t * __restrict__ dot_base, size_t dot_stride) noexcept {
     // Load only group-0 words (g0, g2, f0, f2) before group 0 so g1/f1/f3 do not tie up XMM/YMM regs.
     const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile));       // cw[0..3]
     const __m128i g2 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 20));  // cw[5..8]
@@ -446,22 +465,22 @@ inline void tile_dot_fq3p5_avx2(const uint8_t * tile, const __m256i * qx, int32_
 }
 
 __attribute__((target("avx2"), always_inline))
-inline __m256i dot2_u8_avx2(__m256i w2, __m256i q, __m256i kHalfMask, __m256i kOneMask, __m256i kOnes16) noexcept {
-    const __m256i wh = _mm256_and_si256(_mm256_srli_epi16(w2, 1), kHalfMask);
-    const __m256i wl = _mm256_and_si256(w2, kOneMask);
-    const __m256i dh = _mm256_madd_epi16(_mm256_maddubs_epi16(wh, q), kOnes16);
-    const __m256i dl = _mm256_madd_epi16(_mm256_maddubs_epi16(wl, q), kOnes16);
-    return _mm256_add_epi32(_mm256_slli_epi32(dh, 1), dl);
+inline __m256i dot2_u8_avx2(__m256i w2, __m256i q, __m256i kLow7, __m256i kOnes16) noexcept {
+    // Split uint8 w = (w & 0x7f) + (w & 0x80): both terms stay within int16 range in vpmaddubsw
+    // (max |2 * 128 * 127| = 32,512 <= 32,767; min 2 * 128 * -128 = -32,768), with zero shifts.
+    const __m256i wlo = _mm256_and_si256(w2, kLow7);
+    const __m256i whi = _mm256_andnot_si256(kLow7, w2);
+    const __m256i dlo = _mm256_madd_epi16(_mm256_maddubs_epi16(wlo, q), kOnes16);
+    const __m256i dhi = _mm256_madd_epi16(_mm256_maddubs_epi16(whi, q), kOnes16);
+    return _mm256_add_epi32(dlo, dhi);
 }
 
-// Exact AVX2 tile dot for general uint8_t weights [0..255] (fq5 / fq6): splits w = 2*(w>>1) + (w&1)
-// so _mm256_maddubs_epi16 never saturates int16 (2 * 127 * 127 = 32,258 <= 32,767).
+// Exact AVX2 tile dot for general uint8_t weights [0..255] (fq5 / fq6).
 template <int M, bool FirstKt>
 __attribute__((target("avx2"), always_inline))
-inline void tile_dot_u8_avx2(const uint8_t w[256], const __m256i qx[M], int32_t * dot_base,
-                             size_t dot_stride) noexcept {
-    const __m256i kHalfMask = _mm256_set1_epi8(0x7f);
-    const __m256i kOneMask = _mm256_set1_epi8(0x01);
+inline void tile_dot_u8_avx2(const uint8_t * __restrict__ w, const __m256i * __restrict__ qx,
+                             int32_t * __restrict__ dot_base, size_t dot_stride) noexcept {
+    const __m256i kLow7 = _mm256_set1_epi8(0x7f);
     const __m256i kOnes16 = _mm256_set1_epi16(1);
 
     for (int half = 0; half < 2; ++half) {
@@ -472,10 +491,10 @@ inline void tile_dot_u8_avx2(const uint8_t w[256], const __m256i qx[M], int32_t 
         const __m256i w3 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + (rbase + 6) * 16));
         for (int t = 0; t < M; ++t) {
             const __m256i q = qx[t];
-            const __m256i p0 = dot2_u8_avx2(w0, q, kHalfMask, kOneMask, kOnes16);
-            const __m256i p1 = dot2_u8_avx2(w1, q, kHalfMask, kOneMask, kOnes16);
-            const __m256i p2 = dot2_u8_avx2(w2, q, kHalfMask, kOneMask, kOnes16);
-            const __m256i p3 = dot2_u8_avx2(w3, q, kHalfMask, kOneMask, kOnes16);
+            const __m256i p0 = dot2_u8_avx2(w0, q, kLow7, kOnes16);
+            const __m256i p1 = dot2_u8_avx2(w1, q, kLow7, kOnes16);
+            const __m256i p2 = dot2_u8_avx2(w2, q, kLow7, kOnes16);
+            const __m256i p3 = dot2_u8_avx2(w3, q, kLow7, kOnes16);
             const __m256i s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(p0, p1), _mm256_unpackhi_epi32(p0, p1));
             const __m256i s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(p2, p3), _mm256_unpackhi_epi32(p2, p3));
             const __m256i ev_od = _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23));
@@ -493,48 +512,119 @@ inline void tile_dot_u8_avx2(const uint8_t w[256], const __m256i qx[M], int32_t 
     }
 }
 
-// L1d-tiled raw accumulation over 16-row tiles `[rt0, rt1)` with exact b = 0..nb-1 FP32 order,
-// stack-resident dots (<= 24 KiB at M=4, zero TLS vectors, zero zero-fills), and exact next-tile prefetching.
-template <int M, bool Fq3p5, bool FirstKt, bool Narrow>
-__attribute__((target("avx2"), always_inline))
-inline void run_rt_sub_avx2(uint8_t code, const uint8_t * kt_base, const uint8_t * pf_wrap_base,
-                            int pf_wrap_rt0, int pf_wrap_end, const uint8_t * pf_next1, const uint8_t * pf_next2,
-                            bool prime_next1, int rts, int rte, size_t tb, const __m256i qx[M],
-                            int32_t * dots, size_t dot_stride, uint8_t tile_u8[256]) noexcept {
-    for (int rt = rts; rt < rte; ++rt) {
-        const uint8_t * tp = kt_base + size_t(rt) * tb;
-        if constexpr (!Narrow) {
-            if (rt + 6 < rte) {
-                const char * pf = reinterpret_cast<const char *>(tp + 6u * tb);
-                _mm_prefetch(pf, _MM_HINT_T0);
-                _mm_prefetch(pf + 64, _MM_HINT_T0);
-            } else if (pf_wrap_base) {
-                const int wr_rt = pf_wrap_rt0 + (rt + 6 - rte);
-                if (wr_rt < pf_wrap_end) {
-                    const char * pf = reinterpret_cast<const char *>(pf_wrap_base + size_t(wr_rt) * tb);
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf + 64, _MM_HINT_T0);
-                }
-            }
-        } else {
-            if (prime_next1 && pf_next1) {
-                const char * pf1 = reinterpret_cast<const char *>(pf_next1 + size_t(rt) * tb);
-                _mm_prefetch(pf1, _MM_HINT_T0);
-                _mm_prefetch(pf1 + 64, _MM_HINT_T0);
-            }
-            if (pf_next2) {
-                const char * pf = reinterpret_cast<const char *>(pf_next2 + size_t(rt) * tb);
-                _mm_prefetch(pf, _MM_HINT_T0);
-                _mm_prefetch(pf + 64, _MM_HINT_T0);
+// Keep stack dots <= 8.25 KiB across M=1..4 inside 32 KiB L1d while avoiding 4 KiB store-to-load
+// aliasing between token slices at M=3,4 (+64 B pad -> offsets 0x000, 0x840, 0x1080, 0x18C0).
+constexpr int fitq2_rt_blk(int m) noexcept { return (m <= 1) ? 96 : (m == 2) ? 48 : 32; }
+constexpr size_t fitq2_dot_stride(int m) noexcept {
+    return size_t(fitq2_rt_blk(m)) * 16u + (m >= 3 ? 16u : 0u);
+}
+
+struct RtPrefetch {
+    const uint8_t * kt_base = nullptr;
+    const uint8_t * wrap_base = nullptr;
+    const uint8_t * next1 = nullptr;
+    const uint8_t * next2 = nullptr;
+    int wrap_rt0 = 0;
+    int wrap_end = 0;
+    int rts = 0;
+    int rte = 0;
+    bool prime_next1 = false;
+};
+
+// Single-loop L1i-compact accumulation over 16-row tiles `[p.rts, p.rte)`: loop-variant prefetch
+// cursors prevent GCC `-funswitch-loops` from cloning the inner microkernel 5x per instantiation.
+template <int M, bool FirstKt>
+__attribute__((target("avx2"), noinline))
+void run_rt_sub_fq3p5_avx2(const RtPrefetch & p, const __m256i * __restrict__ qx,
+                           int32_t * __restrict__ dots) noexcept {
+    constexpr size_t kTb = 112u;
+    constexpr size_t kDotStride = fitq2_dot_stride(M);
+    const int n_sub = p.rte - p.rts;
+    const uint8_t * tp = p.kt_base + size_t(p.rts) * kTb;
+    const uint8_t * pf = nullptr;
+    const uint8_t * pf_end = nullptr;
+    int switch_rt = p.rte;
+    if (n_sub >= 16) {
+        pf = tp + 6u * kTb;
+        pf_end = p.kt_base + size_t(p.rte) * kTb;
+        if (p.wrap_base && p.wrap_rt0 < p.wrap_end) switch_rt = p.rte - 6;
+    } else {
+        if (p.prime_next1 && p.next1) {
+            const uint8_t * p1 = p.next1 + size_t(p.rts) * kTb;
+            const uint8_t * p1_end = p.next1 + size_t(p.rte) * kTb;
+            for (; p1 < p1_end; p1 += kTb) {
+                const char * c = reinterpret_cast<const char *>(p1);
+                _mm_prefetch(c, _MM_HINT_T0);
+                _mm_prefetch(c + 64, _MM_HINT_T0);
             }
         }
-        int32_t * dst = dots + size_t(rt - rts) * 16u;
-        if constexpr (Fq3p5) {
-            tile_dot_fq3p5_avx2<M, FirstKt>(tp, qx, dst, dot_stride);
-        } else {
-            decode_tile_scalar(code, tp, tile_u8);
-            tile_dot_u8_avx2<M, FirstKt>(tile_u8, qx, dst, dot_stride);
+        if (p.next2) {
+            pf = p.next2 + size_t(p.rts) * kTb;
+            pf_end = p.next2 + size_t(p.rte) * kTb;
         }
+    }
+    int32_t * __restrict__ dst = dots;
+    for (int rt = p.rts; rt < p.rte; ++rt, tp += kTb, dst += 16) {
+        if (rt == switch_rt) {
+            pf = p.wrap_base + size_t(p.wrap_rt0) * kTb;
+            pf_end = p.wrap_base + size_t(p.wrap_end) * kTb;
+        }
+        if (pf < pf_end) {
+            const char * c = reinterpret_cast<const char *>(pf);
+            _mm_prefetch(c, _MM_HINT_T0);
+            _mm_prefetch(c + 64, _MM_HINT_T0);
+            pf += kTb;
+        }
+        tile_dot_fq3p5_avx2<M, FirstKt>(tp, qx, dst, kDotStride);
+    }
+}
+
+template <int M, bool FirstKt>
+__attribute__((target("avx2"), noinline))
+void run_rt_sub_u8_avx2(uint8_t code, size_t tb, const RtPrefetch & p, const __m256i * __restrict__ qx,
+                        int32_t * __restrict__ dots) noexcept {
+    constexpr size_t kDotStride = fitq2_dot_stride(M);
+    alignas(32) uint8_t tile_u8[256];
+    const int n_sub = p.rte - p.rts;
+    const uint8_t * tp = p.kt_base + size_t(p.rts) * tb;
+    const uint8_t * pf = nullptr;
+    const uint8_t * pf_end = nullptr;
+    int switch_rt = p.rte;
+    if (n_sub >= 16) {
+        pf = tp + 6u * tb;
+        pf_end = p.kt_base + size_t(p.rte) * tb;
+        if (p.wrap_base && p.wrap_rt0 < p.wrap_end) switch_rt = p.rte - 6;
+    } else {
+        if (p.prime_next1 && p.next1) {
+            const uint8_t * p1 = p.next1 + size_t(p.rts) * tb;
+            const uint8_t * p1_end = p.next1 + size_t(p.rte) * tb;
+            for (; p1 < p1_end; p1 += tb) {
+                const char * c = reinterpret_cast<const char *>(p1);
+                _mm_prefetch(c, _MM_HINT_T0);
+                _mm_prefetch(c + 64, _MM_HINT_T0);
+                _mm_prefetch(c + 128, _MM_HINT_T0);
+            }
+        }
+        if (p.next2) {
+            pf = p.next2 + size_t(p.rts) * tb;
+            pf_end = p.next2 + size_t(p.rte) * tb;
+        }
+    }
+    int32_t * __restrict__ dst = dots;
+    for (int rt = p.rts; rt < p.rte; ++rt, tp += tb, dst += 16) {
+        if (rt == switch_rt) {
+            pf = p.wrap_base + size_t(p.wrap_rt0) * tb;
+            pf_end = p.wrap_base + size_t(p.wrap_end) * tb;
+        }
+        if (pf < pf_end) {
+            const char * c = reinterpret_cast<const char *>(pf);
+            _mm_prefetch(c, _MM_HINT_T0);
+            _mm_prefetch(c + 64, _MM_HINT_T0);
+            _mm_prefetch(c + 128, _MM_HINT_T0);
+            pf += tb;
+        }
+        decode_tile_scalar(code, tp, tile_u8);
+        tile_dot_u8_avx2<M, FirstKt>(tile_u8, qx, dst, kDotStride);
     }
 }
 
@@ -542,12 +632,9 @@ template <int M>
 __attribute__((target("avx2")))
 void fitq2_accum_tiles_avx2_ptrs(const Fitq2SlotView & w, const Fitq2ActBlock * const * act_rows,
                                  int rt0, int rt1, int b_lo, int b_hi, float * const * y_ptrs) noexcept {
-    // 96 row-tiles = 1536 rows (6 KiB/tok at M=1, <= 24 KiB at M=4 -> stays comfortably inside 32 KiB L1d
-    // leaving headroom for weight tiles + TLB walks, while keeping H=1536 down 100% linear!).
-    constexpr int kRtBlk = 96;
-    constexpr size_t kDotStride = size_t(kRtBlk) * 16u;
+    constexpr int kRtBlk = fitq2_rt_blk(M);
+    constexpr size_t kDotStride = fitq2_dot_stride(M);
     alignas(32) int32_t dots[size_t(M) * kDotStride];
-    alignas(32) uint8_t tile_u8[256];
 
     const int end_kt = b_hi << 3;
     const int nt = int(w.hdr.rows) >> 4;
@@ -569,46 +656,38 @@ void fitq2_accum_tiles_avx2_ptrs(const Fitq2SlotView & w, const Fitq2ActBlock * 
         const uint8_t * b_base = w.streams + size_t(kt0) * kt_stride;
         for (int rts = rt0; rts < rt1; rts += kRtBlk) {
             const int rte = std::min(rt1, rts + kRtBlk);
-            const int n_sub = rte - rts;
-            const int sub_rows = n_sub << 4;
+            const int sub_rows = (rte - rts) << 4;
             const size_t y_off = size_t(rts - rt0) << 4;
-            const bool narrow = (n_sub < 16);
 
             for (int kt = 0; kt < 8; ++kt) {
                 const int k_tile = kt0 + kt;
                 const uint8_t * kt_base = b_base + size_t(kt) * kt_stride;
-                const uint8_t * pf_next1 = (k_tile + 1 < end_kt) ? (kt_base + kt_stride) : nullptr;
-                const uint8_t * pf_next2 = (k_tile + 2 < end_kt) ? (kt_base + 2u * kt_stride) : nullptr;
-                const uint8_t * pf_wrap_base = nullptr;
-                int pf_wrap_rt0 = rts, pf_wrap_end = rte;
+                RtPrefetch pf{};
+                pf.kt_base = kt_base;
+                pf.next1 = (k_tile + 1 < end_kt) ? (kt_base + kt_stride) : nullptr;
+                pf.next2 = (k_tile + 2 < end_kt) ? (kt_base + 2u * kt_stride) : nullptr;
+                pf.wrap_rt0 = rts;
+                pf.wrap_end = rte;
+                pf.rts = rts;
+                pf.rte = rte;
+                pf.prime_next1 = (b == b_lo && kt == 0);
                 if (kt < 7) {
-                    pf_wrap_base = pf_next1;
+                    pf.wrap_base = pf.next1;
                 } else if (rte < rt1) {
-                    pf_wrap_base = b_base;
-                    pf_wrap_rt0 = rte;
-                    pf_wrap_end = std::min(rt1, rte + kRtBlk);
+                    pf.wrap_base = b_base;
+                    pf.wrap_rt0 = rte;
+                    pf.wrap_end = std::min(rt1, rte + kRtBlk);
                 } else if (b + 1 < b_hi) {
-                    pf_wrap_base = b_base + 8u * kt_stride;
-                    pf_wrap_rt0 = rt0;
-                    pf_wrap_end = std::min(rt1, rt0 + kRtBlk);
+                    pf.wrap_base = b_base + 8u * kt_stride;
+                    pf.wrap_rt0 = rt0;
+                    pf.wrap_end = std::min(rt1, rt0 + kRtBlk);
                 }
-                const bool prime1 = (b == b_lo && kt == 0);
                 if (is_fq3p5) {
-                    if (!narrow) {
-                        if (kt == 0) run_rt_sub_avx2<M, true, true, false>(w.hdr.code, kt_base, pf_wrap_base, pf_wrap_rt0, pf_wrap_end, pf_next1, pf_next2, prime1, rts, rte, tb, qx_all[kt], dots, kDotStride, tile_u8);
-                        else run_rt_sub_avx2<M, true, false, false>(w.hdr.code, kt_base, pf_wrap_base, pf_wrap_rt0, pf_wrap_end, pf_next1, pf_next2, prime1, rts, rte, tb, qx_all[kt], dots, kDotStride, tile_u8);
-                    } else {
-                        if (kt == 0) run_rt_sub_avx2<M, true, true, true>(w.hdr.code, kt_base, pf_wrap_base, pf_wrap_rt0, pf_wrap_end, pf_next1, pf_next2, prime1, rts, rte, tb, qx_all[kt], dots, kDotStride, tile_u8);
-                        else run_rt_sub_avx2<M, true, false, true>(w.hdr.code, kt_base, pf_wrap_base, pf_wrap_rt0, pf_wrap_end, pf_next1, pf_next2, prime1, rts, rte, tb, qx_all[kt], dots, kDotStride, tile_u8);
-                    }
+                    if (kt == 0) run_rt_sub_fq3p5_avx2<M, true>(pf, qx_all[kt], dots);
+                    else run_rt_sub_fq3p5_avx2<M, false>(pf, qx_all[kt], dots);
                 } else {
-                    if (!narrow) {
-                        if (kt == 0) run_rt_sub_avx2<M, false, true, false>(w.hdr.code, kt_base, pf_wrap_base, pf_wrap_rt0, pf_wrap_end, pf_next1, pf_next2, prime1, rts, rte, tb, qx_all[kt], dots, kDotStride, tile_u8);
-                        else run_rt_sub_avx2<M, false, false, false>(w.hdr.code, kt_base, pf_wrap_base, pf_wrap_rt0, pf_wrap_end, pf_next1, pf_next2, prime1, rts, rte, tb, qx_all[kt], dots, kDotStride, tile_u8);
-                    } else {
-                        if (kt == 0) run_rt_sub_avx2<M, false, true, true>(w.hdr.code, kt_base, pf_wrap_base, pf_wrap_rt0, pf_wrap_end, pf_next1, pf_next2, prime1, rts, rte, tb, qx_all[kt], dots, kDotStride, tile_u8);
-                        else run_rt_sub_avx2<M, false, false, true>(w.hdr.code, kt_base, pf_wrap_base, pf_wrap_rt0, pf_wrap_end, pf_next1, pf_next2, prime1, rts, rte, tb, qx_all[kt], dots, kDotStride, tile_u8);
-                    }
+                    if (kt == 0) run_rt_sub_u8_avx2<M, true>(w.hdr.code, tb, pf, qx_all[kt], dots);
+                    else run_rt_sub_u8_avx2<M, false>(w.hdr.code, tb, pf, qx_all[kt], dots);
                 }
             }
             // Fold exact int32 block dots -> FP32 matching fitq2_a8_block128_matvec:
@@ -799,6 +878,33 @@ int fitq2_pick_chunks(int n_units, int ne, int eff_threads, bool hetero, int max
         }
     }
     return best_c;
+}
+
+int fitq2_plan_fused_experts(int ne, int min_nt, int max_nt, int wave_max_nt, int eff_threads,
+                             bool fast_2mat_fq3p5, int f_blks) noexcept {
+    if (ne <= 0 || min_nt <= 0 || max_nt < min_nt || f_blks <= 0) return 0;
+    if (eff_threads <= 1) return ne;
+    if (ne >= eff_threads) {
+        if ((ne % eff_threads) == 0 || ne >= 2 * eff_threads) return ne;
+        const int rem = ne - eff_threads;
+        // Fast AVX2 2-mat fq3p5 with > 1.5 waves (e.g. ne = 25..31 on 16t) or balanced tails where
+        // K-slicing would not subdivide further run 0-barrier all-fused instead of paying 3 tail barriers.
+        if (fast_2mat_fq3p5 && max_nt <= 4 && rem > (eff_threads / 2)) return ne;
+        if (max_nt <= min_nt + 1 && fitq2_pick_chunks(f_blks, rem, eff_threads) == 1) return ne;
+        if (wave_max_nt <= min_nt + 1 || (fast_2mat_fq3p5 && wave_max_nt <= 4)) return eff_threads;
+        return 0;
+    }
+    if (ne < 2) return 0;
+    const int fused_min_ne = std::max(2, (eff_threads * 3 + 7) / 8);
+    if (ne < fused_min_ne) return 0;
+    if (max_nt <= min_nt + 1 &&
+        (max_nt <= 2 || (ne >= (eff_threads * 3) / 4 && max_nt <= 4) ||
+         fitq2_pick_chunks(f_blks, ne, eff_threads) == 1)) {
+        return ne;
+    }
+    // For fast AVX2 2-mat fq3p5 (5-10 GB/s/core), splitting `ne > eff_threads / 2` across c >= 2
+    // always spills into 2 waves with 3 barriers; 1-wave 0-barrier fused hides nt <= 4 behind DDR.
+    return (fast_2mat_fq3p5 && ne > (eff_threads / 2) && max_nt <= 4) ? ne : 0;
 }
 
 bool fitq2_cpu_fast() noexcept { return cpu_has_avx2(); }
@@ -997,10 +1103,17 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
                         double * prof_up_ms, double * prof_dn_ms) {
     if (ne <= 0 || total_flat <= 0) return;
     struct Parsed { Fitq2SlotView g, u, d; };
-    std::vector<Parsed> parsed(static_cast<size_t>(ne));
+    Parsed parsed_stack[64];
+    std::vector<Parsed> parsed_heap;
+    Parsed * parsed = parsed_stack;
+    if (ne > 64) {
+        parsed_heap.resize(static_cast<size_t>(ne));
+        parsed = parsed_heap.data();
+    }
     const size_t sign_b = size_t(hidden >> 3);
     bool shared_u = (ne > 1);
     bool shared_g = has_gate && (ne > 1);
+    bool all_fq3p5 = !has_gate;
     for (int i = 0; i < ne; ++i) {
         const auto & grp = groups[i];
         if (has_gate && !fitq2_slot_parse(grp.gate_w, grp.gate_bytes, ff, hidden, parsed[size_t(i)].g))
@@ -1009,6 +1122,8 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
             throw std::runtime_error("HostTierCpuExec: invalid FITQ 2.0 up block");
         if (!fitq2_slot_parse(grp.down_w, grp.down_bytes, hidden, ff, parsed[size_t(i)].d))
             throw std::runtime_error("HostTierCpuExec: invalid FITQ 2.0 down block");
+        if (all_fq3p5 && (parsed[size_t(i)].u.hdr.code != 3 || parsed[size_t(i)].d.hdr.code != 3))
+            all_fq3p5 = false;
         if (i > 0) {
             if (shared_u && std::memcmp(parsed[size_t(i)].u.in_signs, parsed[0].u.in_signs, sign_b) != 0)
                 shared_u = false;
@@ -1073,42 +1188,60 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
 
     // Partition into 0-barrier fused per-expert linear streaming waves (`fused_idx`) and K-sliced /
     // band-parallel tail (`par_idx`) while preserving descending LPT order in `par_idx`.
-    // Balanced single-pass decode batches (`ne >= min(6, ceil(eff_threads / 2))`, `max_nt <= min_nt + 1`)
-    // run 0-barrier fused in one wave across balanced CCDs with zero stragglers.
     auto & fused_idx = scratch.fused_idx;
     auto & par_idx = scratch.par_idx;
     fused_idx.clear();
     par_idx.clear();
     int min_nt = groups[0].nt, max_nt = groups[0].nt;
+    bool desc_nt = true;
     for (int i = 1; i < ne; ++i) {
         min_nt = std::min(min_nt, groups[i].nt);
         max_nt = std::max(max_nt, groups[i].nt);
+        if (groups[i - 1].nt < groups[i].nt) desc_nt = false;
     }
-    const int fused_min_ne = std::max(2, (eff_threads * 3 + 7) / 8);
-    const bool balanced_nt = (max_nt <= min_nt + 1);
-    const bool decode_fused_ok =
-        ne >= fused_min_ne && ne < eff_threads && balanced_nt &&
-        (max_nt <= 2 || (ne >= (eff_threads * 3) / 4 && max_nt <= 4) ||
-         fitq2_pick_chunks(f_blks, ne, eff_threads) == 1);
-    if (eff_threads <= 1 || (ne >= eff_threads && ((ne % eff_threads) == 0 || ne >= 2 * eff_threads)) ||
-        decode_fused_ok) {
+    const bool fast_2mat_fq3p5 = all_fq3p5 && cpu_has_avx2();
+    int wave_max_nt = max_nt;
+    const bool need_partial_order =
+        eff_threads > 1 && ne > eff_threads && ne < 2 * eff_threads;
+    if (need_partial_order) {
+        if (desc_nt) {
+            wave_max_nt = groups[ne - eff_threads].nt;
+        } else {
+            auto & order = scratch.order;
+            order.resize(size_t(ne));
+            std::iota(order.begin(), order.end(), 0);
+            for (int i = 1; i < ne; ++i) {
+                const int key = order[size_t(i)];
+                const int knt = groups[key].nt;
+                int j = i - 1;
+                while (j >= 0 && groups[order[size_t(j)]].nt > knt) {
+                    order[size_t(j + 1)] = order[size_t(j)];
+                    --j;
+                }
+                order[size_t(j + 1)] = key;
+            }
+            wave_max_nt = groups[order[size_t(eff_threads - 1)]].nt;
+        }
+    }
+    const int n_fused =
+        fitq2_plan_fused_experts(ne, min_nt, max_nt, wave_max_nt, eff_threads, fast_2mat_fq3p5, f_blks);
+    if (n_fused == ne) {
         fused_idx.resize(size_t(ne));
         std::iota(fused_idx.begin(), fused_idx.end(), 0);
-    } else if (ne > eff_threads) {
-        auto & order = scratch.order;
-        order.resize(size_t(ne));
-        std::iota(order.begin(), order.end(), 0);
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return groups[a].nt < groups[b].nt; });
-        if (groups[order[size_t(eff_threads - 1)]].nt <= groups[order[0]].nt + 1) {
-            fused_idx.assign(order.begin(), order.begin() + ptrdiff_t(eff_threads));
-            par_idx.assign(order.rbegin(), order.rend() - ptrdiff_t(eff_threads));  // heaviest tail first (LPT)
+    } else if (n_fused > 0) {
+        if (desc_nt) {
+            fused_idx.resize(size_t(n_fused));
+            std::iota(fused_idx.begin(), fused_idx.end(), ne - n_fused);
+            par_idx.resize(size_t(ne - n_fused));
+            std::iota(par_idx.begin(), par_idx.end(), 0);
         } else {
-            par_idx.resize(size_t(ne));
-            std::iota(par_idx.begin(), par_idx.end(), 0);  // preserve input LPT order
+            const auto & order = scratch.order;
+            fused_idx.assign(order.begin(), order.begin() + ptrdiff_t(n_fused));
+            par_idx.assign(order.rbegin(), order.rend() - ptrdiff_t(n_fused));  // heaviest tail first (LPT)
         }
     } else {
         par_idx.resize(size_t(ne));
-        std::iota(par_idx.begin(), par_idx.end(), 0);
+        std::iota(par_idx.begin(), par_idx.end(), 0);  // preserve input LPT order
     }
 
     if (!fused_idx.empty()) {

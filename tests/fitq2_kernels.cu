@@ -1102,6 +1102,269 @@ void test_wide128_dense_and_grouped_parity() {
     }
 }
 
+void test_decode_fused_norot_and_splitk() {
+    std::printf("-- test_decode_fused_norot_and_splitk --\n");
+    // Verify dense decode fused rot_out==1 (lm_head path), splits==2 (8320x4096), and routed down splits==2 (>512 regime).
+    check(v2_split_k(5632, 262144, 1) == 1 && v2_split_k(5632, 15360, 4) == 2 && v2_split_k(5632, 5632, 4) == 4,
+          "v2_split_k decode rules");
+    check(v2_decode_splits(1536, 7168, 88, 1) == 2 && v2_decode_splits(7168, 1536, 48, 1) == 1,
+          "v2_decode_splits rules (down splits=2, up splits=1)");
+    check(v2_exact_workspace_bytes(262144, 5632, 8, true, 7u) == 0u,
+          "fused mma8 rot_out=1 with shared_act needs zero workspace");
+    check(v2_exact_workspace_bytes(262144, 5632, 8, true, 7u | (7u << 8)) > 0u,
+          "unfused mma8 rot_out=128 still reserves accum workspace");
+
+    OwnedPool dpool;
+    auto dup = dpool.uploader();
+
+    // 1. Dense fused mma8 (splits=1, rot_out=1): bit-exact vs unfused mma8 + epilogue across codes {3,5,8},
+    //    n in {1, 2, 4, 7, 8}, all 4 A8OutModes, unaligned outputs with sentinel guards, and CUDA graphs
+    //    (both shared_act zero-ws AND unshared explicit-ws with +1B unaligned workspace + lm_head >16384 shape)!
+    for (const auto & [code, gguf_type] : std::vector<std::pair<uint8_t, uint32_t>>{
+             {3u, GGML_FITQ2_FQ3P5}, {5u, GGML_FITQ2_FQ5}, {kFitqCodeFq6, GGML_FITQ2_FQ6}}) {
+        const int rows = 256, cols = 512;  // cols < 2048 -> v2_split_k == 1
+        const auto raw = make_v2_payload(code, rows, cols, /*rot_out=*/false, false, 4100u + code);
+        const auto * fmt = weight_format(gguf_type);
+        const Mat m = fmt->load(raw, rows, cols, dup, nullptr);
+        check(fmt->a8_workspace_bytes(m, 8, true) == 0u, "rot_out=1 splits=1 shared_act workspace == 0");
+        const auto x = make_inputs(cols, 8, 4200u + code);
+        DevBuf<float> dx(x.size());
+        dx.put(x);
+        DevBuf<char> dact(fmt->a8_act_bytes(cols, 8));
+        const A8Act sh = fmt->a8_act_view(dact.p, cols, 8);
+        fmt->act_a8(m, dx.p, 8, cols, sh, nullptr);
+        DevBuf<float> dacc(size_t(8) * rows);
+        const V2Mma mma = (code == 3u) ? v2_mma_fq3p5 : (code == 5u ? v2_mma_fq5 : v2_mma_fq6);
+
+        for (int n : {1, 2, 4, 7, 8}) {
+            for (A8OutMode mode : {A8OutMode::F32, A8OutMode::BF16, A8OutMode::BF16AsF32, A8OutMode::F16FromBf16}) {
+                const size_t elem_b = a8_out_elem_bytes(mode);
+                const size_t out_b = size_t(n) * size_t(rows) * elem_b;
+                const size_t guard_b = 16u;
+                const size_t off = (n == 7) ? (guard_b + elem_b) : guard_b;
+                DevBuf<char> dy_fused(off + out_b + guard_b), dy_ref(out_b);
+                ck(cudaMemset(dy_fused.p, 0xA5, off + out_b + guard_b));
+                fmt->project_a8(m, nullptr, dy_fused.p + off, mode, n, nullptr, nullptr, &sh);
+                mma(m, sh, n, 8, 1, dacc.p, nullptr, mode, nullptr);
+                v2_epilogue(m, dacc.p, dy_ref.p, mode, n, 1, nullptr);
+                ck(cudaDeviceSynchronize());
+                std::vector<char> hall(off + out_b + guard_b), hr(out_b);
+                ck(cudaMemcpy(hall.data(), dy_fused.p, hall.size(), cudaMemcpyDeviceToHost));
+                ck(cudaMemcpy(hr.data(), dy_ref.p, out_b, cudaMemcpyDeviceToHost));
+                check(std::memcmp(hall.data() + off, hr.data(), out_b) == 0,
+                      "fused mma8 rot_out=1 must match unfused mma8+epilogue bitwise");
+                for (size_t i = 0; i < off; ++i)
+                    check(uint8_t(hall[i]) == 0xA5u, "fused mma8 leading guard untouched");
+                for (size_t i = off + out_b; i < hall.size(); ++i)
+                    check(uint8_t(hall[i]) == 0xA5u, "fused mma8 trailing guard untouched");
+            }
+        }
+        if (code == kFitqCodeFq6) {
+            // Shared-act zero-ws graph capture + unshared explicit-ws (+1B unaligned) graph capture.
+            DevBuf<float> dy_gr(size_t(4) * rows), dy_gr_un(size_t(4) * rows), dy_eg(size_t(4) * rows);
+            const size_t un_ws_b = fmt->a8_workspace_bytes(m, 8, false);
+            check(un_ws_b == 16u + fitq2_act_buf_bytes(cols, 8), "unshared fused mma8 ws == 16 + act_buf");
+            DevBuf<char> dun_ws(un_ws_b + 16u);
+            fmt->project_a8(m, nullptr, dy_eg.p, A8OutMode::F32, 4, nullptr, nullptr, &sh);
+            ck(cudaDeviceSynchronize());
+            cudaStream_t gs = nullptr;
+            ck(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t gx = nullptr;
+            ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+            fmt->project_a8(m, nullptr, dy_gr.p, A8OutMode::F32, 4, gs, nullptr, &sh);
+            fmt->project_a8(m, dx.p, dy_gr_un.p, A8OutMode::F32, 4, gs, dun_ws.p + 1, nullptr);
+            ck(cudaStreamEndCapture(gs, &gr));
+            ck(cudaGraphInstantiate(&gx, gr, nullptr, nullptr, 0));
+            ck(cudaGraphLaunch(gx, gs));
+            ck(cudaStreamSynchronize(gs));
+            cudaGraphExecDestroy(gx);
+            cudaGraphDestroy(gr);
+            cudaStreamDestroy(gs);
+            const auto eg_h = dy_eg.get(size_t(4) * rows);
+            check(dy_gr.get(size_t(4) * rows) == eg_h, "fused mma8 rot_out=1 CUDA graph zero-ws bitwise parity");
+            check(dy_gr_un.get(size_t(4) * rows) == eg_h, "fused mma8 rot_out=1 CUDA graph unshared +1B ws bitwise parity");
+        }
+    }
+
+    // 1b. lm_head shape (rows=16512 > 16384, cols=4096, rot_out=false -> splits=1 fused) AND
+    //     rot_out=false with splits=2 (rows=256, cols=2048 -> unfused path still works).
+    {
+        const auto * f6 = weight_format(GGML_FITQ2_FQ6);
+        const int lm_r = 16512, lm_c = 4096, lm_n = 2;
+        const auto raw_lm = make_v2_payload(kFitqCodeFq6, lm_r, lm_c, /*rot_out=*/false, false, 4250u);
+        const Mat mlm = f6->load(raw_lm, lm_r, lm_c, dup, nullptr);
+        check(f6->a8_workspace_bytes(mlm, 8, true) == 0u, "lm_head 16512x4096 rot_out=1 shared ws == 0");
+        const auto xlm = make_inputs(lm_c, lm_n, 4251u);
+        DevBuf<float> dxlm(xlm.size()), dylm(size_t(lm_n) * lm_r), dylm_ref(size_t(lm_n) * lm_r);
+        dxlm.put(xlm);
+        DevBuf<char> dact_lm(f6->a8_act_bytes(lm_c, lm_n));
+        const A8Act sh_lm = f6->a8_act_view(dact_lm.p, lm_c, lm_n);
+        f6->act_a8(mlm, dxlm.p, lm_n, lm_c, sh_lm, nullptr);
+        DevBuf<float> dacc_lm(size_t(lm_n) * lm_r);
+        f6->project_a8(mlm, nullptr, dylm.p, A8OutMode::F32, lm_n, nullptr, nullptr, &sh_lm);
+        v2_mma_fq6(mlm, sh_lm, lm_n, 8, 1, dacc_lm.p, nullptr, A8OutMode::F32, nullptr);
+        v2_epilogue(mlm, dacc_lm.p, dylm_ref.p, A8OutMode::F32, lm_n, 1, nullptr);
+        ck(cudaDeviceSynchronize());
+        check(dylm.get(size_t(lm_n) * lm_r) == dylm_ref.get(size_t(lm_n) * lm_r),
+              "lm_head 16512x4096 rot_out=1 fused matches unfused bitwise");
+
+        const int ur = 256, uc = 2048, un = 4;  // v2_split_k(2048, 256, 4) == 2 -> unfused even with rot_out=1
+        const auto raw_u = make_v2_payload(kFitqCodeFq6, ur, uc, /*rot_out=*/false, false, 4260u);
+        const Mat mu = f6->load(raw_u, ur, uc, dup, nullptr);
+        check(f6->a8_workspace_bytes(mu, un, true) > 0u, "rot_out=1 with splits=2 stays unfused and reserves accum");
+        const auto xu = make_inputs(uc, un, 4261u);
+        DevBuf<float> dxu(xu.size()), dyu(size_t(un) * ur);
+        dxu.put(xu);
+        DevBuf<char> dwsu(f6->a8_workspace_bytes(mu, un, false));
+        f6->project_a8(mu, dxu.p, dyu.p, A8OutMode::F32, un, nullptr, dwsu.p, nullptr);
+        ck(cudaDeviceSynchronize());
+        const auto got_u = dyu.get(size_t(un) * ur);
+        std::vector<float> ref_u(ur);
+        for (int t = 0; t < un; ++t) {
+            fitq2_a8_block128_matvec(raw_u, xu.data() + size_t(t) * uc, ref_u.data(), ur, uc);
+            for (int r = 0; r < ur; ++r)
+                check(std::fabs(got_u[size_t(t) * ur + r] - ref_u[r]) <= 2e-3f, "rot_out=1 splits=2 unfused parity");
+        }
+    }
+
+    // 2. Dense splits==2 (rows=8320 > 8192, cols=4096) parity vs CPU reference + CUDA graph capture.
+    {
+        const int rows = 8320, cols = 4096, n = 3;
+        const auto * f5 = weight_format(GGML_FITQ2_FQ5);
+        const auto raw = make_v2_payload(5, rows, cols, /*rot_out=*/true, false, 4301u);
+        const Mat m = f5->load(raw, rows, cols, dup, nullptr);
+        const auto x = make_inputs(cols, n, 4302u);
+        DevBuf<float> dx(x.size()), dy(size_t(n) * rows), dy_gr(size_t(n) * rows);
+        dx.put(x);
+        DevBuf<char> dws(f5->a8_workspace_bytes(m, 8, false));
+        f5->project_a8(m, dx.p, dy.p, A8OutMode::F32, n, nullptr, dws.p, nullptr);
+        ck(cudaDeviceSynchronize());
+        cudaStream_t gs = nullptr;
+        ck(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t gx = nullptr;
+        ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+        f5->project_a8(m, dx.p, dy_gr.p, A8OutMode::F32, n, gs, dws.p, nullptr);
+        ck(cudaStreamEndCapture(gs, &gr));
+        ck(cudaGraphInstantiate(&gx, gr, nullptr, nullptr, 0));
+        ck(cudaGraphLaunch(gx, gs));
+        ck(cudaStreamSynchronize(gs));
+        cudaGraphExecDestroy(gx);
+        cudaGraphDestroy(gr);
+        cudaStreamDestroy(gs);
+        const auto got = dy.get(size_t(n) * rows);
+        check(got == dy_gr.get(size_t(n) * rows), "dense splits=2 (8320x4096) graph bitwise parity");
+        std::vector<float> ref(rows);
+        for (int t = 0; t < n; ++t) {
+            fitq2_a8_block128_matvec(raw, x.data() + size_t(t) * cols, ref.data(), rows, cols);
+            double max_d = 0.0;
+            for (int r = 0; r < rows; ++r) max_d = std::max<double>(max_d, std::fabs(got[size_t(t) * rows + r] - ref[r]));
+            check(max_d <= 2e-3, "dense splits=2 (8320x4096) parity vs CPU ref");
+        }
+    }
+
+    // 3. Routed down splits==2 in the >512 regime (rows=512 <= 2048, cols=4096, K=12, n=4 -> a=48,
+    //    a*(rows/32)=768 > 512): genuinely exercises the cols>=4096 && rows<=2048 rule for both
+    //    single (down) and paired (gateup) projections, flat & dedup + CUDA graph capture.
+    {
+        const auto * efmt = weight_format(GGML_FITQ2_EXPS);
+        const int rows = 512, cols = 4096, n_exp = 12, tokens = 4, topk = 12, a = tokens * topk;
+        check(int64_t(a) * ((rows + 31) / 32) > 512 && v2_decode_splits(rows, cols, a, 1) == 2 &&
+              v2_decode_splits(rows, cols, a, 2) == 2,
+              "routed down splits=2 test genuinely exercises >512 cols>=4096&&rows<=2048 branch");
+        std::vector<std::vector<char>> raws(n_exp);
+        for (int e = 0; e < n_exp; ++e) raws[e] = make_v2_payload(3, rows, cols, true, true, 4400u + uint32_t(e));
+        const size_t sb = raws[0].size();
+        std::vector<char> host_bank(size_t(n_exp) * sb);
+        for (int e = 0; e < n_exp; ++e) std::memcpy(host_bank.data() + size_t(e) * sb, raws[e].data(), sb);
+        const Mat db{dup(host_bank.data(), host_bank.size()), GGML_FITQ2_EXPS, rows * n_exp, cols, nullptr, efmt, nullptr, uint32_t(sb)};
+
+        std::vector<int> slots(a), dmap;
+        constexpr int kDS = tqllm_cuda::kDedupStride, kDC = tqllm_cuda::kDedupCols;
+        for (int t = 0; t < tokens; ++t)
+            for (int k = 0; k < topk; ++k) slots[size_t(t) * topk + k] = k;
+        for (int e = 0; e < n_exp; ++e) {
+            std::vector<int> ent(kDS, 0);
+            ent[0] = e; ent[1] = tokens;
+            for (int t = 0; t < tokens; ++t) { ent[2 + t] = t; ent[2 + kDC + t] = t * topk + e; }
+            dmap.insert(dmap.end(), ent.begin(), ent.end());
+        }
+        const auto x_f = make_inputs(cols, a, 4450u);
+        std::vector<__half> x_h(x_f.size());
+        for (size_t i = 0; i < x_f.size(); ++i) x_h[i] = __float2half_rn(x_f[i]);
+        DevBuf<int> d_sl(slots.size()), d_dm(dmap.size());
+        d_sl.put(slots); d_dm.put(dmap);
+        DevBuf<__half> dx(x_h.size());
+        dx.put(x_h);
+        DevBuf<float> dy_flat(size_t(a) * rows), dy_dedup(size_t(a) * rows);
+        A8ExpertRoutes r_fl{d_sl.p, nullptr, nullptr, tokens, topk};
+        A8ExpertRoutes r_dd{d_sl.p, nullptr, nullptr, tokens, topk, 0, 0, d_dm.p, n_exp};
+        const size_t ex_b = efmt->expert_a8_extra_bytes(rows, cols, r_fl, false);
+        const size_t ex_paired_b = efmt->expert_a8_extra_bytes(rows, cols, r_fl, true);
+        check(ex_b == size_t(2) * size_t(a) * size_t(rows) * sizeof(float),
+              "down splits=2 >512 extra_bytes == 2*a*rows*4");
+        check(ex_paired_b == size_t(4) * size_t(a) * size_t(rows) * sizeof(float),
+              "paired splits=2 >512 extra_bytes == 4*a*rows*4");
+        DevBuf<char> dws(efmt->a8_act_bytes(cols, a)), dex(ex_b);
+        efmt->expert_down_a8(db, rows, dx.p, r_fl, {dy_flat.p}, false, nullptr, dws.p, dex.p);
+        ck(cudaDeviceSynchronize());
+
+        cudaStream_t gs = nullptr;
+        ck(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t gx = nullptr;
+        ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+        efmt->expert_down_a8(db, rows, dx.p, r_dd, {dy_dedup.p}, false, gs, dws.p, dex.p);
+        ck(cudaStreamEndCapture(gs, &gr));
+        ck(cudaGraphInstantiate(&gx, gr, nullptr, nullptr, 0));
+        ck(cudaGraphLaunch(gx, gs));
+        ck(cudaStreamSynchronize(gs));
+        cudaGraphExecDestroy(gx);
+        cudaGraphDestroy(gr);
+        cudaStreamDestroy(gs);
+
+        const auto fl = dy_flat.get(size_t(a) * rows), dd = dy_dedup.get(size_t(a) * rows);
+        std::vector<float> ref_row(rows), x_row(cols);
+        for (int idx : {0, 11, 24, 47}) {
+            for (int c = 0; c < cols; ++c) x_row[c] = __half2float(x_h[size_t(idx) * cols + c]);
+            fitq2_a8_block128_matvec(raws[slots[idx]], x_row.data(), ref_row.data(), rows, cols);
+            for (int r = 0; r < rows; ++r) {
+                const size_t o = size_t(idx) * rows + r;
+                check(std::fabs(fl[o] - ref_row[r]) <= 2e-3f, "down splits=2 flat parity");
+                check(std::fabs(dd[o] - ref_row[r]) <= 2e-3f, "down splits=2 dedup graph parity");
+            }
+        }
+
+        // Paired gate+up in the same >512 splits=2 regime (with explicit paired extra workspace in CUDA graph).
+        const auto x_tok = make_inputs(cols, tokens, 4460u);
+        DevBuf<float> dx_tok(x_tok.size()), dg_out(size_t(a) * rows), du_out(size_t(a) * rows);
+        dx_tok.put(x_tok);
+        DevBuf<char> dws_p(size_t(2) * efmt->a8_act_bytes(cols, a)), dex_p(ex_paired_b);
+        cudaStream_t pgs = nullptr;
+        ck(cudaStreamCreateWithFlags(&pgs, cudaStreamNonBlocking));
+        cudaGraph_t pgr = nullptr;
+        cudaGraphExec_t pgx = nullptr;
+        ck(cudaStreamBeginCapture(pgs, cudaStreamCaptureModeGlobal));
+        efmt->expert_gateup_a8(db, db, rows, dx_tok.p, r_dd, {dg_out.p}, {du_out.p}, false, pgs, dws_p.p, {}, dex_p.p);
+        ck(cudaStreamEndCapture(pgs, &pgr));
+        ck(cudaGraphInstantiate(&pgx, pgr, nullptr, nullptr, 0));
+        ck(cudaGraphLaunch(pgx, pgs));
+        ck(cudaStreamSynchronize(pgs));
+        cudaGraphExecDestroy(pgx);
+        cudaGraphDestroy(pgr);
+        cudaStreamDestroy(pgs);
+        const auto gh = dg_out.get(size_t(a) * rows), uh = du_out.get(size_t(a) * rows);
+        check(gh == uh, "paired gateup splits=2 >512 identical banks match bitwise");
+        for (int idx : {0, 23, 47}) {
+            const int tk = idx / topk;
+            fitq2_a8_block128_matvec(raws[slots[idx]], x_tok.data() + size_t(tk) * cols, ref_row.data(), rows, cols);
+            for (int r = 0; r < rows; ++r)
+                check(std::fabs(gh[size_t(idx) * rows + r] - ref_row[r]) <= 2e-3f, "paired gateup splits=2 >512 parity");
+        }
+    }
+}
+
 void test_negative_contracts() {
     std::printf("-- test_negative_contracts --\n");
     const auto * fmt = weight_format(GGML_FITQ2_FQ5);
@@ -1283,6 +1546,7 @@ int main(int argc, char ** argv) {
     test_shared_act_multichunk_and_cuda_graph();
     test_routed_experts_all_modes();
     test_wide128_dense_and_grouped_parity();
+    test_decode_fused_norot_and_splitk();
     test_negative_contracts();
     if (do_bench) bench_422b_prefill_shapes();
     std::printf("\nPASS: FITQ 2.0 CUDA kernels (dense, shared A8, graph capture, routed experts, contracts)\n");

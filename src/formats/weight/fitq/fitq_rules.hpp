@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 
 namespace tqllm::fitq {
 
@@ -76,6 +77,98 @@ constexpr size_t dense_mma_workspace_bytes(int rows, int cols, int n, bool plain
     const size_t own = exact_mma_workspace_bytes(rows, cols, n, plain8, aligned16, rot_out_one, has_shared_act);
     if (n <= 8) return own;
     const size_t at8 = exact_mma_workspace_bytes(rows, cols, 8, plain8, aligned16, rot_out_one, has_shared_act);
+    return own > at8 ? own : at8;
+}
+
+// ---- FITQ 2.0 (Block-128 A8 + FWHT-128 + F32 s_row) pure dispatch & workspace rules ----
+
+constexpr int kV2PrefillMaxCap = 512;
+
+constexpr size_t fitq2_act_buf_bytes(int cols, int cap) {
+    if (cols <= 0 || (cols % 128) != 0 || cap <= 0) return 0;
+    const size_t nb = size_t(cols) / 128u;
+    return fitq_align16(size_t(cap) * size_t(cols))
+         + fitq_align16(size_t(cap) * nb * sizeof(float))
+         + fitq_align16(size_t(cap) * nb * sizeof(int));
+}
+
+constexpr int v2_split_k(int cols, int rows, int tokens) {
+    if (tokens > 8 || rows > 16384) return 1;
+    if (rows > 8192) return cols >= 4096 ? 2 : 1;
+    if (cols >= 4096) return (rows <= 2048) ? 8 : 4;
+    return cols >= 2048 ? 2 : 1;
+}
+
+// Pure decode split-K planner for routed experts (flat & dedup).
+// Large-K short-N projections (cols >= 4096, rows <= 2048, e.g. down 1536x7168) always use splits = 2
+// so 32-row 4-K-warp dot_dedup saturates SMs without 128-row wave-tail stalls across K = 1..22+.
+constexpr int v2_decode_splits(int rows, int cols, int assignments, int projections) noexcept {
+    if (cols >= 4096 && rows <= 2048) return 2;
+    return (cols >= 1024 && int64_t(assignments) * ((rows + 31) / 32) * projections <= 512) ? 2 : 1;
+}
+
+// Monotonic flat/dedup decode extra-workspace upper bound over 1..assignments.
+constexpr size_t v2_expert_flat_extra_bytes(int rows, int cols, int64_t assignments, int projections) noexcept {
+    if (rows <= 0 || cols <= 0 || assignments <= 0 || projections <= 0) return 0;
+    const int64_t per = int64_t((rows + 31) / 32) * projections;
+    int64_t worst = (cols >= 4096 && rows <= 2048) ? (2 * assignments) : assignments;
+    if (cols >= 1024 && per > 0) {
+        const int64_t max_split2 = std::min<int64_t>(assignments, 512 / per);
+        worst = std::max(worst, 2 * max_split2);
+    }
+    return size_t(projections) * size_t(worst) * size_t(rows) * sizeof(float);
+}
+
+struct V2MmaPlan {
+    int tile = 8;
+    int cap = 0;
+    int splits = 1;
+};
+
+constexpr V2MmaPlan plan_v2_dense_mma(int rows, int cols, int n) {
+    V2MmaPlan p{};
+    if (rows <= 0 || cols <= 0 || n <= 0) return p;
+    p.tile = prefill_tile(n);
+    const int max_cap = n <= 8 ? 8 : kV2PrefillMaxCap;
+    p.cap = n < max_cap ? n : max_cap;
+    p.splits = v2_split_k(cols, rows, n);
+    return p;
+}
+
+// Fused MMA+epilogue (zero intermediate accum): prefill tile=32, or decode tile=8 with splits=1 & rot_out=1.
+constexpr bool v2_plan_uses_fused(const V2MmaPlan & p, uint32_t layout) noexcept {
+    return p.splits == 1 && (p.tile == 32 || (p.tile == 8 && (layout >> 8) == 0u));
+}
+
+// Wide 128-column cooperative SMEM-weight MMA dispatch rules (sm_80+ Ampere+ only).
+constexpr bool v2_use_dense_wide128(int tokens, bool has_ampere_mma) noexcept {
+    return has_ampere_mma && tokens >= 64;
+}
+
+constexpr bool v2_use_grouped_wide128(int64_t exact_active, int64_t exact_tiles128,
+                                      bool has_ampere_mma) noexcept {
+    return has_ampere_mma && exact_tiles128 > 0 && exact_active >= exact_tiles128 * 48;
+}
+
+constexpr size_t v2_exact_workspace_bytes(int rows, int cols, int n, bool has_shared_act,
+                                          uint32_t layout = (7u << 8)) {
+    if (rows <= 0 || cols <= 0 || n <= 0) return 0;
+    const auto p = plan_v2_dense_mma(rows, cols, n);
+    const size_t act_b = has_shared_act ? 0 : fitq2_act_buf_bytes(cols, p.cap);
+    const size_t acc_b = v2_plan_uses_fused(p, layout)
+        ? 0
+        : fitq_align16(size_t(p.cap) * size_t(rows) * size_t(p.splits) * sizeof(float));
+    const size_t body = act_b + acc_b;
+    return body ? 16u + body : 0;
+}
+
+// Monotonic upper bound over 1..n tokens so a caller reserving once for max_tokens
+// never under-allocates when v2_split_k() jumps at tokens <= 8.
+constexpr size_t v2_dense_workspace_bytes(int rows, int cols, int n, bool has_shared_act,
+                                          uint32_t layout = (7u << 8)) {
+    const size_t own = v2_exact_workspace_bytes(rows, cols, n, has_shared_act, layout);
+    if (n <= 8) return own;
+    const size_t at8 = v2_exact_workspace_bytes(rows, cols, 8, has_shared_act, layout);
     return own > at8 ? own : at8;
 }
 
