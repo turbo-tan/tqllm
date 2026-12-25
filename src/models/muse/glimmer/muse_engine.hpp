@@ -345,7 +345,6 @@ struct MuseEngine final : Engine, MemoryLoans {
     uint32_t qsa_sparse_ = 0;  // the sparse rows of the step being run, a bit each
     void qsa_open(const GgufFile & f, int from);
     void qsa_buffers(int budget);
-    std::pair<size_t, size_t> qsa_row_bytes(int bits) const;
     uint32_t qsa_begin(uint32_t pos, int n);
     void qsa_end(uint32_t pos, int n);
     void qsa_accept(const int * path, int m);
