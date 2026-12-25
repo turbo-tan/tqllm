@@ -22,6 +22,7 @@ static_assert(std::endian::native == std::endian::little, "cpu_fitq2 requires li
 
 constexpr float kGain128 = 0.08838834764831844f;  // exact IEEE-754 float for 1.0f / std::sqrt(128.0f)
 constexpr uint8_t kFitq2Codes[3] = {3, 5, kFitqCodeFq6};
+constexpr int kFitq2SubM = 4;
 
 inline uint8_t fitq2_flags(bool rot_out) noexcept {
     return uint8_t(kFitqV2Flags | kFitqFlagInSign | (rot_out ? kFitqFlagOutSign : 0u));
@@ -391,8 +392,17 @@ inline __m256i decode_fq3p5_pair_avx2(__m256i G, __m256i fw4, __m256i kLsh, __m2
     return _mm256_add_epi8(coarse, fw4);
 }
 
+__attribute__((target("avx2"), always_inline))
+inline __m256i fq3p5_pair_dot_avx2(__m256i wa, __m256i wb, __m256i q, __m256i kOnes16) noexcept {
+    // fq3p5 w in [0..42], |q| <= 128 => |m| <= 10,752 and |ma+mb| <= 21,504 < 32,767 (0 overflow).
+    const __m256i ma = _mm256_maddubs_epi16(wa, q);
+    const __m256i mb = _mm256_maddubs_epi16(wb, q);
+    const __m256i sum16 = _mm256_add_epi16(_mm256_unpacklo_epi32(ma, mb), _mm256_unpackhi_epi32(ma, mb));
+    return _mm256_madd_epi16(sum16, kOnes16);
+}
+
 // Accumulate 4 row-pairs (r_off+0..3 in low128, r_off+8..11 in high128) across M tokens using
-// 1-uop in-lane 4x4 transpose-add (zero vphaddd).
+// exact int16 pair-reduction (halves vpmaddwd) and 1-uop in-lane transpose-add (zero vphaddd).
 template <int M, bool FirstKt>
 __attribute__((target("avx2"), always_inline))
 inline void fq3p5_group_dot_avx2(__m256i G, __m256i F, const __m256i * __restrict__ qx,
@@ -404,27 +414,17 @@ inline void fq3p5_group_dot_avx2(__m256i G, __m256i F, const __m256i * __restric
     unpack_fq3p5_fine4_avx2(F, fw);
     __m256i s01[M];
     {
-        const __m256i w = decode_fq3p5_pair_avx2<0>(G, fw[0], kLsh, kNib);
-        for (int t = 0; t < M; ++t) s01[t] = _mm256_madd_epi16(_mm256_maddubs_epi16(w, qx[t]), kOnes16);
+        const __m256i w0 = decode_fq3p5_pair_avx2<0>(G, fw[0], kLsh, kNib);
+        const __m256i w1 = decode_fq3p5_pair_avx2<1>(G, fw[1], kLsh, kNib);
+        for (int t = 0; t < M; ++t) s01[t] = fq3p5_pair_dot_avx2(w0, w1, qx[t], kOnes16);
     }
     {
-        const __m256i w = decode_fq3p5_pair_avx2<1>(G, fw[1], kLsh, kNib);
+        const __m256i w2 = decode_fq3p5_pair_avx2<2>(G, fw[2], kLsh, kNib);
+        const __m256i w3 = decode_fq3p5_pair_avx2<3>(G, fw[3], kLsh, kNib);
         for (int t = 0; t < M; ++t) {
-            const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, qx[t]), kOnes16);
-            s01[t] = _mm256_add_epi32(_mm256_unpacklo_epi32(s01[t], p1), _mm256_unpackhi_epi32(s01[t], p1));
-        }
-    }
-    __m256i p2[M];
-    {
-        const __m256i w = decode_fq3p5_pair_avx2<2>(G, fw[2], kLsh, kNib);
-        for (int t = 0; t < M; ++t) p2[t] = _mm256_madd_epi16(_mm256_maddubs_epi16(w, qx[t]), kOnes16);
-    }
-    {
-        const __m256i w = decode_fq3p5_pair_avx2<3>(G, fw[3], kLsh, kNib);
-        for (int t = 0; t < M; ++t) {
-            const __m256i p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, qx[t]), kOnes16);
-            const __m256i s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(p2[t], p3), _mm256_unpackhi_epi32(p2[t], p3));
-            const __m256i res = _mm256_add_epi32(_mm256_unpacklo_epi64(s01[t], s23), _mm256_unpackhi_epi64(s01[t], s23));
+            const __m256i s23 = fq3p5_pair_dot_avx2(w2, w3, qx[t], kOnes16);
+            const __m256i res = _mm256_add_epi32(_mm256_unpacklo_epi64(s01[t], s23),
+                                                 _mm256_unpackhi_epi64(s01[t], s23));
             const __m128i lo = _mm256_castsi256_si128(res);
             const __m128i hi = _mm256_extracti128_si256(res, 1);
             int32_t * d_lo = dot_base + size_t(t) * dot_stride + r_off;
@@ -512,11 +512,12 @@ inline void tile_dot_u8_avx2(const uint8_t * __restrict__ w, const __m256i * __r
     }
 }
 
-// Keep stack dots <= 8.25 KiB across M=1..4 inside 32 KiB L1d while avoiding 4 KiB store-to-load
-// aliasing between token slices at M=3,4 (+64 B pad -> offsets 0x000, 0x840, 0x1080, 0x18C0).
-constexpr int fitq2_rt_blk(int m) noexcept { return (m <= 1) ? 96 : (m == 2) ? 48 : 32; }
+// Keep stack dots <= 24.8 KiB across M=1..4 inside 32 KiB L1d (leaving >= 7 KiB free for NTA weight
+// lines): 1536-row down (nt=96) always runs in 1 linear pass across M=1..4, and 7168-row up (nt=448)
+// drops from 5/10/14/14 to 2/4/5/5 passes. +64 B pad at M>=2 eliminates 4 KiB store-to-load aliasing.
+constexpr int fitq2_rt_blk(int m) noexcept { return (m <= 1) ? 224 : (m == 2) ? 112 : 96; }
 constexpr size_t fitq2_dot_stride(int m) noexcept {
-    return size_t(fitq2_rt_blk(m)) * 16u + (m >= 3 ? 16u : 0u);
+    return size_t(fitq2_rt_blk(m)) * 16u + (m >= 2 ? 16u : 0u);
 }
 
 struct RtPrefetch {
@@ -531,79 +532,45 @@ struct RtPrefetch {
     bool prime_next1 = false;
 };
 
-// Single-loop L1i-compact accumulation over 16-row tiles `[p.rts, p.rte)`: loop-variant prefetch
-// cursors prevent GCC `-funswitch-loops` from cloning the inner microkernel 5x per instantiation.
-template <int M, bool FirstKt>
-__attribute__((target("avx2"), noinline))
-void run_rt_sub_fq3p5_avx2(const RtPrefetch & p, const __m256i * __restrict__ qx,
-                           int32_t * __restrict__ dots) noexcept {
-    constexpr size_t kTb = 112u;
-    constexpr size_t kDotStride = fitq2_dot_stride(M);
-    const int n_sub = p.rte - p.rts;
-    const uint8_t * tp = p.kt_base + size_t(p.rts) * kTb;
-    const uint8_t * pf = nullptr;
-    const uint8_t * pf_end = nullptr;
-    int switch_rt = p.rte;
-    if (n_sub >= 16) {
-        pf = tp + 6u * kTb;
-        pf_end = p.kt_base + size_t(p.rte) * kTb;
-        if (p.wrap_base && p.wrap_rt0 < p.wrap_end) switch_rt = p.rte - 6;
-    } else {
-        if (p.prime_next1 && p.next1) {
-            const uint8_t * p1 = p.next1 + size_t(p.rts) * kTb;
-            const uint8_t * p1_end = p.next1 + size_t(p.rte) * kTb;
-            for (; p1 < p1_end; p1 += kTb) {
-                const char * c = reinterpret_cast<const char *>(p1);
-                _mm_prefetch(c, _MM_HINT_T0);
-                _mm_prefetch(c + 64, _MM_HINT_T0);
-            }
-        }
-        if (p.next2) {
-            pf = p.next2 + size_t(p.rts) * kTb;
-            pf_end = p.next2 + size_t(p.rte) * kTb;
-        }
-    }
-    int32_t * __restrict__ dst = dots;
-    for (int rt = p.rts; rt < p.rte; ++rt, tp += kTb, dst += 16) {
-        if (rt == switch_rt) {
-            pf = p.wrap_base + size_t(p.wrap_rt0) * kTb;
-            pf_end = p.wrap_base + size_t(p.wrap_end) * kTb;
-        }
-        if (pf < pf_end) {
-            const char * c = reinterpret_cast<const char *>(pf);
-            _mm_prefetch(c, _MM_HINT_T0);
-            _mm_prefetch(c + 64, _MM_HINT_T0);
-            pf += kTb;
-        }
-        tile_dot_fq3p5_avx2<M, FirstKt>(tp, qx, dst, kDotStride);
-    }
+template <bool IsFq3p5>
+__attribute__((target("avx2"), always_inline))
+inline void prefetch_tile_nta(const uint8_t * ptr) noexcept {
+    const char * c = reinterpret_cast<const char *>(ptr);
+    _mm_prefetch(c, _MM_HINT_NTA);
+    _mm_prefetch(c + 64, _MM_HINT_NTA);
+    if constexpr (!IsFq3p5) _mm_prefetch(c + 128, _MM_HINT_NTA);
 }
 
-template <int M, bool FirstKt>
+// Single-loop L1i-compact accumulation over 16-row tiles `[p.rts, p.rte)`: loop-variant prefetch
+// cursors prevent GCC `-funswitch-loops` from cloning the inner microkernel 5x per instantiation.
+template <bool IsFq3p5, int M, bool FirstKt>
 __attribute__((target("avx2"), noinline))
-void run_rt_sub_u8_avx2(uint8_t code, size_t tb, const RtPrefetch & p, const __m256i * __restrict__ qx,
-                        int32_t * __restrict__ dots) noexcept {
+void run_rt_sub_avx2(uint8_t code, size_t tb_in, const RtPrefetch & p, const __m256i * __restrict__ qx,
+                     int32_t * __restrict__ dots) noexcept {
+    const size_t tb = IsFq3p5 ? size_t(112u) : tb_in;
     constexpr size_t kDotStride = fitq2_dot_stride(M);
-    alignas(32) uint8_t tile_u8[256];
+    alignas(32) uint8_t tile_u8[IsFq3p5 ? 1 : 256];
     const int n_sub = p.rte - p.rts;
     const uint8_t * tp = p.kt_base + size_t(p.rts) * tb;
     const uint8_t * pf = nullptr;
     const uint8_t * pf_end = nullptr;
     int switch_rt = p.rte;
     if (n_sub >= 16) {
-        pf = tp + 6u * tb;
+        constexpr int kPfDist = 6;
+        pf = tp + size_t(kPfDist) * tb;
         pf_end = p.kt_base + size_t(p.rte) * tb;
-        if (p.wrap_base && p.wrap_rt0 < p.wrap_end) switch_rt = p.rte - 6;
+        if (p.wrap_base && p.wrap_rt0 < p.wrap_end) {
+            if (p.wrap_base + size_t(p.wrap_rt0) * tb == pf_end) {
+                pf_end = p.wrap_base + size_t(p.wrap_end) * tb;
+            } else {
+                switch_rt = p.rte - kPfDist;
+            }
+        }
     } else {
         if (p.prime_next1 && p.next1) {
             const uint8_t * p1 = p.next1 + size_t(p.rts) * tb;
             const uint8_t * p1_end = p.next1 + size_t(p.rte) * tb;
-            for (; p1 < p1_end; p1 += tb) {
-                const char * c = reinterpret_cast<const char *>(p1);
-                _mm_prefetch(c, _MM_HINT_T0);
-                _mm_prefetch(c + 64, _MM_HINT_T0);
-                _mm_prefetch(c + 128, _MM_HINT_T0);
-            }
+            for (; p1 < p1_end; p1 += tb) prefetch_tile_nta<IsFq3p5>(p1);
         }
         if (p.next2) {
             pf = p.next2 + size_t(p.rts) * tb;
@@ -617,14 +584,16 @@ void run_rt_sub_u8_avx2(uint8_t code, size_t tb, const RtPrefetch & p, const __m
             pf_end = p.wrap_base + size_t(p.wrap_end) * tb;
         }
         if (pf < pf_end) {
-            const char * c = reinterpret_cast<const char *>(pf);
-            _mm_prefetch(c, _MM_HINT_T0);
-            _mm_prefetch(c + 64, _MM_HINT_T0);
-            _mm_prefetch(c + 128, _MM_HINT_T0);
+            prefetch_tile_nta<IsFq3p5>(pf);
             pf += tb;
         }
-        decode_tile_scalar(code, tp, tile_u8);
-        tile_dot_u8_avx2<M, FirstKt>(tile_u8, qx, dst, kDotStride);
+        if constexpr (IsFq3p5) {
+            (void)code;
+            tile_dot_fq3p5_avx2<M, FirstKt>(tp, qx, dst, kDotStride);
+        } else {
+            decode_tile_scalar(code, tp, tile_u8);
+            tile_dot_u8_avx2<M, FirstKt>(tile_u8, qx, dst, kDotStride);
+        }
     }
 }
 
@@ -683,11 +652,11 @@ void fitq2_accum_tiles_avx2_ptrs(const Fitq2SlotView & w, const Fitq2ActBlock * 
                     pf.wrap_end = std::min(rt1, rt0 + kRtBlk);
                 }
                 if (is_fq3p5) {
-                    if (kt == 0) run_rt_sub_fq3p5_avx2<M, true>(pf, qx_all[kt], dots);
-                    else run_rt_sub_fq3p5_avx2<M, false>(pf, qx_all[kt], dots);
+                    if (kt == 0) run_rt_sub_avx2<true, M, true>(3, 112u, pf, qx_all[kt], dots);
+                    else run_rt_sub_avx2<true, M, false>(3, 112u, pf, qx_all[kt], dots);
                 } else {
-                    if (kt == 0) run_rt_sub_u8_avx2<M, true>(w.hdr.code, tb, pf, qx_all[kt], dots);
-                    else run_rt_sub_u8_avx2<M, false>(w.hdr.code, tb, pf, qx_all[kt], dots);
+                    if (kt == 0) run_rt_sub_avx2<false, M, true>(w.hdr.code, tb, pf, qx_all[kt], dots);
+                    else run_rt_sub_avx2<false, M, false>(w.hdr.code, tb, pf, qx_all[kt], dots);
                 }
             }
             // Fold exact int32 block dots -> FP32 matching fitq2_a8_block128_matvec:
@@ -733,17 +702,16 @@ void fitq2_matmul_tiles_avx2_ptrs(const Fitq2SlotView & w, const Fitq2ActBlock *
 
 void fitq2_matmul_tiles_scalar_ptrs(const Fitq2SlotView & w, const Fitq2ActBlock * const * act_rows, int m,
                                     int rt_lo, int rt_hi, int b_lo, int b_hi, float * const * y_ptrs) noexcept {
-    constexpr int kSubM = 4;
     constexpr int kRtBlk = 8;  // 128 rows = 4 * 128 * 4B = 2 KiB stack scratch (zero heap allocs)
-    int32_t dots[kSubM][kRtBlk * 16];
+    int32_t dots[kFitq2SubM][kRtBlk * 16];
     uint8_t tile_u8[256];
 
     const int nt = int(w.hdr.rows) >> 4;
     const size_t tb = size_t(w.tile_bytes);
     const float centre_shift = w.hdr.centre - 128.0f;
 
-    for (int t0 = 0; t0 < m; t0 += kSubM) {
-        const int cur_m = std::min(kSubM, m - t0);
+    for (int t0 = 0; t0 < m; t0 += kFitq2SubM) {
+        const int cur_m = std::min(kFitq2SubM, m - t0);
         for (int b = b_lo; b < b_hi; ++b) {
             const int kt0 = b << 3;
             for (int rts = rt_lo; rts < rt_hi; rts += kRtBlk) {
@@ -857,20 +825,29 @@ inline ChunkRange balanced_chunk(int total, int chunks, int idx) noexcept {
     return {lo, lo + q + (idx < rem ? 1 : 0)};
 }
 
+inline double fitq2_nt_weight(int nt) noexcept {
+    // 1-thread matmul cost relative to M=1 (matches measured M=1..4: 1.00, 1.25, 1.56, 1.85; chunked by kFitq2SubM).
+    const int full4 = nt / kFitq2SubM;
+    const int rem = nt % kFitq2SubM;
+    double w = double(full4) * 1.85;
+    if (rem > 0) w += 1.0 + 0.28 * double(rem - 1);
+    return w;
+}
+
 }  // namespace
 
 int fitq2_pick_chunks(int n_units, int ne, int eff_threads, bool hetero, int max_chunks) noexcept {
     if (n_units <= 1 || ne <= 0 || eff_threads <= 1) return 1;
     constexpr double kSplitOverhead = 0.025;
-    int c_max = std::min(n_units, std::max(1, (eff_threads * 2 + ne - 1) / ne));
+    int c_max = std::min(n_units, std::max(1, int((int64_t(eff_threads) * 2 + ne - 1) / ne)));
     if (max_chunks > 0) c_max = std::min(c_max, max_chunks);
     const int c_min = (hetero && c_max >= 2) ? 2 : 1;
     int best_c = c_min;
     double best_cost = 1e30;
     for (int c = c_min; c <= c_max; ++c) {
-        const int tasks = ne * c;
-        const int waves = (tasks + eff_threads - 1) / eff_threads;
-        const int max_u = (n_units + c - 1) / c;
+        const int64_t tasks = int64_t(ne) * int64_t(c);
+        const int64_t waves = (tasks + eff_threads - 1) / eff_threads;
+        const int max_u = 1 + (n_units - 1) / c;
         const double cost = double(waves) * double(max_u) * (1.0 + kSplitOverhead * double(c - 1));
         if (cost < best_cost - 1e-6) {
             best_cost = cost;
@@ -878,6 +855,64 @@ int fitq2_pick_chunks(int n_units, int ne, int eff_threads, bool hetero, int max
         }
     }
     return best_c;
+}
+
+int fitq2_plan_prop_chunks(const int * nts, int ne, int n_units, int eff_threads,
+                           int max_chunks, int * out_chunks) noexcept {
+    if (ne <= 0 || !nts || !out_chunks) return 0;
+    int min_nt = nts[0], max_nt = nts[0];
+    for (int i = 0; i < ne; ++i) {
+        if (nts[i] <= 0) {
+            std::fill_n(out_chunks, size_t(ne), 0);
+            return 0;
+        }
+        min_nt = std::min(min_nt, nts[i]);
+        max_nt = std::max(max_nt, nts[i]);
+    }
+    std::fill_n(out_chunks, size_t(ne), 1);
+    const int c_lim = (max_chunks > 0) ? std::min(n_units, max_chunks) : n_units;
+    if (c_lim <= 1 || eff_threads <= 1) return ne;
+
+    if (min_nt == max_nt || ne >= eff_threads) {
+        const int c = fitq2_pick_chunks(n_units, ne, eff_threads, (max_nt - min_nt) > 1, c_lim);
+        std::fill_n(out_chunks, size_t(ne), c);
+        return ne * c;
+    }
+
+    auto task_cost = [n_units, nts](int i, int c) noexcept -> double {
+        const int u = 1 + (n_units - 1) / c;
+        return fitq2_nt_weight(nts[i]) * double(u) * (1.0 + 0.02 * double(c - 1));
+    };
+    auto find_worst = [&]() noexcept -> std::pair<int, double> {
+        int worst = 0;
+        double worst_c = task_cost(0, out_chunks[0]);
+        for (int i = 1; i < ne; ++i) {
+            const double c = task_cost(i, out_chunks[i]);
+            if (c > worst_c + 1e-9 || (std::fabs(c - worst_c) <= 1e-9 && nts[i] > nts[worst])) {
+                worst_c = c;
+                worst = i;
+            }
+        }
+        return {worst, worst_c};
+    };
+
+    int total_tasks = ne;
+    auto [worst, best_max] = find_worst();
+    int bumped[256];
+    int n_bump = 0;
+    for (int t = ne; t < eff_threads && out_chunks[worst] < c_lim && n_bump < 256; ++t) {
+        ++out_chunks[worst];
+        bumped[n_bump++] = worst;
+        auto [nw, nm] = find_worst();
+        worst = nw;
+        if (nm < best_max - 1e-6) {
+            best_max = nm;
+            total_tasks += n_bump;
+            n_bump = 0;
+        }
+    }
+    for (int k = 0; k < n_bump; ++k) --out_chunks[bumped[k]];
+    return total_tasks;
 }
 
 int fitq2_plan_fused_experts(int ne, int min_nt, int max_nt, int wave_max_nt, int eff_threads,
@@ -890,21 +925,22 @@ int fitq2_plan_fused_experts(int ne, int min_nt, int max_nt, int wave_max_nt, in
         // Fast AVX2 2-mat fq3p5 with > 1.5 waves (e.g. ne = 25..31 on 16t) or balanced tails where
         // K-slicing would not subdivide further run 0-barrier all-fused instead of paying 3 tail barriers.
         if (fast_2mat_fq3p5 && max_nt <= 4 && rem > (eff_threads / 2)) return ne;
-        if (max_nt <= min_nt + 1 && fitq2_pick_chunks(f_blks, rem, eff_threads) == 1) return ne;
-        if (wave_max_nt <= min_nt + 1 || (fast_2mat_fq3p5 && wave_max_nt <= 4)) return eff_threads;
+        if (max_nt - min_nt <= 1 && fitq2_pick_chunks(f_blks, rem, eff_threads) == 1) return ne;
+        if (wave_max_nt - min_nt <= 1 || (fast_2mat_fq3p5 && wave_max_nt <= 4)) return eff_threads;
         return 0;
     }
-    if (ne < 2) return 0;
     const int fused_min_ne = std::max(2, (eff_threads * 3 + 7) / 8);
     if (ne < fused_min_ne) return 0;
-    if (max_nt <= min_nt + 1 &&
+    if (max_nt - min_nt <= 1 &&
         (max_nt <= 2 || (ne >= (eff_threads * 3) / 4 && max_nt <= 4) ||
          fitq2_pick_chunks(f_blks, ne, eff_threads) == 1)) {
         return ne;
     }
-    // For fast AVX2 2-mat fq3p5 (5-10 GB/s/core), splitting `ne > eff_threads / 2` across c >= 2
-    // always spills into 2 waves with 3 barriers; 1-wave 0-barrier fused hides nt <= 4 behind DDR.
-    return (fast_2mat_fq3p5 && ne > (eff_threads / 2) && max_nt <= 4) ? ne : 0;
+    // For fast AVX2 2-mat fq3p5, 1-wave 0-barrier fused hides a heavy expert behind DRAM only when
+    // enough concurrent experts keep DRAM busy (ne > T/2 for max_nt <= 3; ne >= 3T/4 for max_nt == 4).
+    // Smaller heterogeneous batches (e.g. het10 with max_nt=4) run proportional par_idx to split only the straggler.
+    const int need_ne = (max_nt >= 4) ? ((eff_threads * 3) / 4) : (eff_threads / 2 + 1);
+    return (fast_2mat_fq3p5 && max_nt <= 4 && ne >= need_ne) ? ne : 0;
 }
 
 bool fitq2_cpu_fast() noexcept { return cpu_has_avx2(); }
@@ -1116,6 +1152,8 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
     bool all_fq3p5 = !has_gate;
     for (int i = 0; i < ne; ++i) {
         const auto & grp = groups[i];
+        if (grp.nt <= 0 || !grp.tok || !grp.out_row)
+            throw std::invalid_argument("HostTierCpuExec: invalid FITQ 2.0 expert group");
         if (has_gate && !fitq2_slot_parse(grp.gate_w, grp.gate_bytes, ff, hidden, parsed[size_t(i)].g))
             throw std::runtime_error("HostTierCpuExec: invalid FITQ 2.0 gate block");
         if (!fitq2_slot_parse(grp.up_w, grp.up_bytes, ff, hidden, parsed[size_t(i)].u))
@@ -1142,8 +1180,8 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
     const int h_blks = hidden >> 7, f_blks = ff >> 7, h_tiles = hidden >> 4;
     const auto t_start = (prof_up_ms || prof_dn_ms) ? SClock::now() : SClock::time_point{};
 
-    auto run_stage = [&](int n_items, int work_units, const auto & fn) {
-        if (work_units <= 48 || eff_threads <= 1) {
+    auto run_stage = [&](int n_items, int work_units, const auto & fn, int inline_lim = 48) {
+        if (work_units <= inline_lim || eff_threads <= 1) {
             for (int item = 0; item < n_items; ++item) fn(item);
         } else {
             dispatch(n_items, fn);
@@ -1249,13 +1287,12 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
             const int gi = fused_idx[size_t(fi)];
             const auto & grp = groups[gi];
             const auto & pv = parsed[size_t(gi)];
-            constexpr int kSubM = 4;
             thread_local std::vector<Fitq2ActBlock> tl_ag, tl_au, tl_ad;
             thread_local std::vector<float> tl_g, tl_u, tl_d;
-            const size_t need_gu_a = size_t(kSubM) * size_t(h_blks);
-            const size_t need_dn_a = size_t(kSubM) * size_t(f_blks);
-            const size_t need_f = size_t(kSubM) * size_t(ff);
-            const size_t need_h = size_t(kSubM) * size_t(hidden);
+            const size_t need_gu_a = size_t(kFitq2SubM) * size_t(h_blks);
+            const size_t need_dn_a = size_t(kFitq2SubM) * size_t(f_blks);
+            const size_t need_f = size_t(kFitq2SubM) * size_t(ff);
+            const size_t need_h = size_t(kFitq2SubM) * size_t(hidden);
             if (has_gate && !shared_g && tl_ag.size() < need_gu_a) tl_ag.resize(need_gu_a);
             if (!shared_u && tl_au.size() < need_gu_a) tl_au.resize(need_gu_a);
             if (tl_ad.size() < need_dn_a) tl_ad.resize(need_dn_a);
@@ -1265,10 +1302,10 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
 
             // Chunk tokens in groups of <= 4 (matching AVX2 microkernel width): zero extra weight
             // passes and keeps per-worker scratch L2-hot (~180 KiB vs ~4.7 MiB at nt = 64).
-            for (int k0 = 0; k0 < grp.nt; k0 += kSubM) {
-                const int m = std::min(kSubM, grp.nt - k0);
-                const Fitq2ActBlock * ag_p[kSubM];
-                const Fitq2ActBlock * au_p[kSubM];
+            for (int k0 = 0; k0 < grp.nt; k0 += kFitq2SubM) {
+                const int m = std::min(kFitq2SubM, grp.nt - k0);
+                const Fitq2ActBlock * ag_p[kFitq2SubM];
+                const Fitq2ActBlock * au_p[kFitq2SubM];
                 if (has_gate) {
                     if (shared_g) {
                         const Fitq2ActBlock * base = shared_gu_same ? scratch.act_u.data() : scratch.act_g.data();
@@ -1286,7 +1323,7 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
                     fitq2_quantize_rows(x_f32, grp.tok + k0, m, hidden, pv.u.in_signs, tl_au.data());
                     for (int k = 0; k < m; ++k) au_p[k] = tl_au.data() + size_t(k) * size_t(h_blks);
                 }
-                float * gp[kSubM], * up[kSubM], * dp[kSubM];
+                float * gp[kFitq2SubM], * up[kFitq2SubM], * dp[kFitq2SubM];
                 for (int k = 0; k < m; ++k) {
                     gp[k] = has_gate ? (tl_g.data() + size_t(k) * size_t(ff)) : nullptr;
                     up[k] = tl_u.data() + size_t(k) * size_t(ff);
@@ -1314,16 +1351,19 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
         }
     }
 
-    // Balanced K-sliced / band-parallel execution across all `eff_threads` cores (bit-deterministic
+    // Balanced proportional N-band / K-sliced execution across all `eff_threads` cores (bit-deterministic
     // at fixed `(p_ne, eff_threads)` and <= 1 BF16 ULP vs 1t under K-slice FP32 reassociation):
     const int p_ne = int(par_idx.size());
     auto & par_off = scratch.par_off;
+    auto & par_nts = scratch.par_nts;
     par_off.resize(size_t(p_ne));
+    par_nts.resize(size_t(p_ne));
     int par_flat = 0;
     int par_min_nt = groups[par_idx[0]].nt, par_max_nt = par_min_nt;
     for (int pi = 0; pi < p_ne; ++pi) {
         const int gi = par_idx[size_t(pi)];
         par_off[size_t(pi)] = par_flat;
+        par_nts[size_t(pi)] = groups[gi].nt;
         par_flat += groups[gi].nt;
         par_min_nt = std::min(par_min_nt, groups[gi].nt);
         par_max_nt = std::max(par_max_nt, groups[gi].nt);
@@ -1341,6 +1381,14 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
             return gbase + (shared_g ? size_t(scratch.tok_idx[flat]) : pflat) * size_t(h_blks);
         }
         return scratch.act_u.data() + (shared_u ? size_t(scratch.tok_idx[flat]) : pflat) * size_t(h_blks);
+    };
+    auto fill_tasks = [&](const std::vector<int> & chunks, int total) {
+        scratch.tasks.clear();
+        scratch.tasks.reserve(size_t(total));
+        for (int pi = 0; pi < p_ne; ++pi) {
+            const int c = chunks[size_t(pi)];
+            for (int ci = 0; ci < c; ++ci) scratch.tasks.emplace_back(pi, ci);
+        }
     };
 
     // Stage 0 (only for non-shared in_signs): input Block-128 quantization.
@@ -1360,49 +1408,79 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
         });
     }
 
-    // Stage 1+2: contiguous K-sliced linear streaming for small/medium `par_idx` batches (eliminates
-    // N-band stride jumps in K-major `w.streams`, saturating DDR4 even at ne = 1..5), falling back to
-    // N-band tiling for large prefill waves where K-slice row slots would exceed L3-friendly scratch.
-    // Reuses `scratch.dn_fp32` for Stage 1 `up` partials (never live simultaneously with Stage 3).
+    // Stage 1+2: prefer proportional 1D N-band tiling on `up` whenever every chunk keeps >= 14
+    // contiguous 128-row bands (>= 112 tiles/kt = 12.5+ KiB sequential streaming: 0 partials,
+    // 0 Stage 1b barrier, bitwise exact vs 1t). Otherwise use 2D (ks_k x ks_n, each N-chunk >= 14 bands)
+    // or 1D K-slicing along `h_blks` (reusing `scratch.dn_fp32` for `up` partials).
     constexpr size_t kMaxKSliceRowSlots = 512u;
+    constexpr int kMinUpNbandWidth = 14;
+    const bool kslice_ok = fitq2_kslice_ok();
     const int kslice_max = std::min(eff_threads, 32);
-    const int ns_up = fitq2_pick_chunks(h_blks, p_ne, eff_threads, par_hetero, kslice_max);
+    auto & chunks = scratch.chunks;
+    chunks.resize(size_t(p_ne));
+    const int up_tasks = fitq2_plan_prop_chunks(par_nts.data(), p_ne, f_blks, eff_threads, 0, chunks.data());
+    int max_up_c = 1;
+    for (int c : chunks) max_up_c = std::max(max_up_c, c);
+    const bool up_nband_wide = (f_blks / max_up_c) >= kMinUpNbandWidth;
+
+    int ks_k = 1, ks_n = 1;
+    if (!up_nband_wide && kslice_ok) {
+        // Default 1D K-slice along h_blks.
+        ks_k = fitq2_pick_chunks(h_blks, p_ne, eff_threads, par_hetero, kslice_max);
+        int best_tasks = p_ne * ks_k;
+        // Try 2D (ks_k x ks_n) when N-bands can split into >= 14-band chunks so small p_ne (e.g. 1..2 on 422B)
+        // saturates all eff_threads cores with 3x smaller partials and 3x less Stage 1b reduction.
+        const int max_kn = std::min(f_blks / kMinUpNbandWidth, eff_threads / (p_ne * 2));
+        for (int kn = max_kn; kn >= 2; --kn) {
+            const int kk = std::min({h_blks, kslice_max, eff_threads / (p_ne * kn)});
+            if (kk < 2) continue;
+            const int tasks = p_ne * kk * kn;
+            if (tasks > best_tasks || (tasks == best_tasks && kk < ks_k)) {
+                best_tasks = tasks;
+                ks_k = kk;
+                ks_n = kn;
+            }
+        }
+    }
     const bool use_kslice_up =
-        fitq2_kslice_ok() && ns_up > 1 &&
-        size_t(par_flat) * size_t(ns_up) * size_t(has_gate ? 2u : 1u) <= kMaxKSliceRowSlots;
+        ks_k > 1 && size_t(par_flat) * size_t(ks_k) * size_t(has_gate ? 2u : 1u) <= kMaxKSliceRowSlots;
     if (use_kslice_up) {
-        const size_t need_ks = size_t(par_flat) * size_t(ns_up) * size_t(ff);
+        const size_t need_ks = size_t(par_flat) * size_t(ks_k) * size_t(ff);
         if (has_gate && scratch.ks_g.size() < need_ks) scratch.ks_g.resize(need_ks);
         if (scratch.dn_fp32.size() < need_ks) scratch.dn_fp32.resize(need_ks);
-        const int f_tiles = ff >> 4;
-        dispatch(p_ne * ns_up, [&](int item) {
-            const int pi = item / ns_up, si = item % ns_up;
+        dispatch(p_ne * ks_k * ks_n, [&](int item) {
+            const int ni = item % ks_n;
+            const int tmp = item / ks_n;
+            const int ki = tmp % ks_k;
+            const int pi = tmp / ks_k;
             const int gi = par_idx[size_t(pi)];
             const int poff = par_off[size_t(pi)];
             const auto & grp = groups[gi];
             const auto & pv = parsed[size_t(gi)];
-            const ChunkRange kb = balanced_chunk(h_blks, ns_up, si);
-            constexpr int kSubM = 4;
-            for (int k0 = 0; k0 < grp.nt; k0 += kSubM) {
-                const int m = std::min(kSubM, grp.nt - k0);
-                float * gp[kSubM], * up[kSubM];
-                const Fitq2ActBlock * ag_p[kSubM];
-                const Fitq2ActBlock * au_p[kSubM];
+            const ChunkRange kb = balanced_chunk(h_blks, ks_k, ki);
+            const ChunkRange fb = balanced_chunk(f_blks, ks_n, ni);
+            const int rt_lo = fb.lo << 3, rt_hi = fb.hi << 3;
+            const size_t row_off = size_t(fb.lo) * 128u;
+            for (int k0 = 0; k0 < grp.nt; k0 += kFitq2SubM) {
+                const int m = std::min(kFitq2SubM, grp.nt - k0);
+                float * gp[kFitq2SubM], * up[kFitq2SubM];
+                const Fitq2ActBlock * ag_p[kFitq2SubM];
+                const Fitq2ActBlock * au_p[kFitq2SubM];
                 for (int k = 0; k < m; ++k) {
                     const size_t flat = size_t(grp.off + k0 + k);
                     const size_t pflat = size_t(poff + k0 + k);
-                    const size_t y_slot = (pflat * size_t(ns_up) + size_t(si)) * size_t(ff);
+                    const size_t y_slot = (pflat * size_t(ks_k) + size_t(ki)) * size_t(ff) + row_off;
                     gp[k] = has_gate ? (scratch.ks_g.data() + y_slot) : nullptr;
                     up[k] = scratch.dn_fp32.data() + y_slot;
                     if (has_gate) ag_p[k] = gu_act_ptr(true, flat, pflat);
                     au_p[k] = gu_act_ptr(false, flat, pflat);
                 }
-                if (has_gate) fitq2_matmul_tiles_dispatch_ptrs(pv.g, ag_p, m, 0, f_tiles, kb.lo, kb.hi, gp);
-                fitq2_matmul_tiles_dispatch_ptrs(pv.u, au_p, m, 0, f_tiles, kb.lo, kb.hi, up);
+                if (has_gate) fitq2_matmul_tiles_dispatch_ptrs(pv.g, ag_p, m, rt_lo, rt_hi, kb.lo, kb.hi, gp);
+                fitq2_matmul_tiles_dispatch_ptrs(pv.u, au_p, m, rt_lo, rt_hi, kb.lo, kb.hi, up);
             }
         });
         const int red_chunks = fitq2_pick_chunks(f_blks, p_ne, eff_threads, par_hetero);
-        run_stage(p_ne * red_chunks, par_flat * f_blks * ns_up, [&](int item) {
+        run_stage(p_ne * red_chunks, par_flat * f_blks * ks_k, [&](int item) {
             const int pi = item / red_chunks, ci = item % red_chunks;
             const int gi = par_idx[size_t(pi)];
             const int poff = par_off[size_t(pi)];
@@ -1412,12 +1490,12 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
             alignas(32) float g128[128], u128[128], act_buf[128];
             for (int k = 0; k < grp.nt; ++k) {
                 const size_t pflat = size_t(poff + k);
-                const size_t base_s = pflat * size_t(ns_up) * size_t(ff);
+                const size_t base_s = pflat * size_t(ks_k) * size_t(ff);
                 for (int b = fb.lo; b < fb.hi; ++b) {
                     const size_t r0 = size_t(b) * 128u;
-                    fitq2_reduce_finalize_band(pv.u, b, scratch.dn_fp32.data() + base_s + r0, ns_up, size_t(ff), u128);
+                    fitq2_reduce_finalize_band(pv.u, b, scratch.dn_fp32.data() + base_s + r0, ks_k, size_t(ff), u128);
                     if (has_gate) {
-                        fitq2_reduce_finalize_band(pv.g, b, scratch.ks_g.data() + base_s + r0, ns_up, size_t(ff), g128);
+                        fitq2_reduce_finalize_band(pv.g, b, scratch.ks_g.data() + base_s + r0, ks_k, size_t(ff), g128);
                     }
                     act128(has_gate ? g128 : nullptr, u128, act_buf, act_param);
                     fitq2_quantize_block128(act_buf, pv.d.in_signs + size_t(b) * 16u,
@@ -1426,26 +1504,25 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
             }
         });
     } else {
-        const int up_chunks = fitq2_pick_chunks(f_blks, p_ne, eff_threads, par_hetero);
-        dispatch(p_ne * up_chunks, [&](int item) {
-            const int pi = item / up_chunks, ci = item % up_chunks;
+        fill_tasks(chunks, up_tasks);
+        dispatch(up_tasks, [&](int item) {
+            const auto [pi, ci] = scratch.tasks[size_t(item)];
             const int gi = par_idx[size_t(pi)];
             const int poff = par_off[size_t(pi)];
             const auto & grp = groups[gi];
             const auto & pv = parsed[size_t(gi)];
-            const ChunkRange fb = balanced_chunk(f_blks, up_chunks, ci);
+            const ChunkRange fb = balanced_chunk(f_blks, chunks[size_t(pi)], ci);
             const int c_rows = (fb.hi - fb.lo) << 7;
-            constexpr int kSubM = 4;
             thread_local std::vector<float> tl_g, tl_u;
-            const size_t need = size_t(kSubM) * size_t(c_rows);
+            const size_t need = size_t(kFitq2SubM) * size_t(c_rows);
             if (has_gate && tl_g.size() < need) tl_g.resize(need);
             if (tl_u.size() < need) tl_u.resize(need);
             alignas(32) float act_buf[128];
-            for (int k0 = 0; k0 < grp.nt; k0 += kSubM) {
-                const int m = std::min(kSubM, grp.nt - k0);
-                float * gp[kSubM], * up[kSubM];
-                const Fitq2ActBlock * ag_p[kSubM];
-                const Fitq2ActBlock * au_p[kSubM];
+            for (int k0 = 0; k0 < grp.nt; k0 += kFitq2SubM) {
+                const int m = std::min(kFitq2SubM, grp.nt - k0);
+                float * gp[kFitq2SubM], * up[kFitq2SubM];
+                const Fitq2ActBlock * ag_p[kFitq2SubM];
+                const Fitq2ActBlock * au_p[kFitq2SubM];
                 for (int k = 0; k < m; ++k) {
                     gp[k] = has_gate ? (tl_g.data() + size_t(k) * size_t(c_rows)) : nullptr;
                     up[k] = tl_u.data() + size_t(k) * size_t(c_rows);
@@ -1470,69 +1547,16 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
     const auto t_dn = (prof_up_ms || prof_dn_ms) ? SClock::now() : SClock::time_point{};
     if (prof_up_ms) *prof_up_ms += sms(t_start, t_dn);
 
-    // Stage 3: contiguous K-sliced linear down projection for small/medium `par_idx` batches
-    // (100% linear zero-stride streaming across K-major `w.streams`), falling back to 128-row band split.
-    const int ns_dn = fitq2_pick_chunks(f_blks, p_ne, eff_threads, par_hetero, kslice_max);
-    const bool use_kslice_dn =
-        fitq2_kslice_ok() && ns_dn > 1 && size_t(par_flat) * size_t(ns_dn) <= kMaxKSliceRowSlots;
-    if (use_kslice_dn) {
-        const size_t need_dn = size_t(par_flat) * size_t(ns_dn) * size_t(hidden);
-        if (scratch.dn_fp32.size() < need_dn) scratch.dn_fp32.resize(need_dn);
-        dispatch(p_ne * ns_dn, [&](int item) {
-            const int pi = item / ns_dn, si = item % ns_dn;
-            const int gi = par_idx[size_t(pi)];
-            const int poff = par_off[size_t(pi)];
-            const auto & grp = groups[gi];
-            const auto & pv = parsed[size_t(gi)];
-            const ChunkRange kb = balanced_chunk(f_blks, ns_dn, si);
-            constexpr int kSubM = 4;
-            for (int k0 = 0; k0 < grp.nt; k0 += kSubM) {
-                const int m = std::min(kSubM, grp.nt - k0);
-                float * yp[kSubM];
-                const Fitq2ActBlock * ad_p[kSubM];
-                for (int k = 0; k < m; ++k) {
-                    const size_t pflat = size_t(poff + k0 + k);
-                    yp[k] = scratch.dn_fp32.data() + (pflat * size_t(ns_dn) + size_t(si)) * size_t(hidden);
-                    ad_p[k] = scratch.act_d.data() + pflat * size_t(f_blks);
-                }
-                fitq2_matmul_tiles_dispatch_ptrs(pv.d, ad_p, m, 0, h_tiles, kb.lo, kb.hi, yp);
-            }
-        });
-        run_stage(p_ne * h_blks, par_flat * h_blks * ns_dn, [&](int item) {
-            const int pi = item / h_blks, hb = item % h_blks;
-            const int gi = par_idx[size_t(pi)];
-            const int poff = par_off[size_t(pi)];
-            const auto & grp = groups[gi];
-            const auto & pv = parsed[size_t(gi)];
-            alignas(32) float y128[128];
-            const size_t r0 = size_t(hb) * 128u;
-            for (int k = 0; k < grp.nt; ++k) {
-                const size_t base_s = size_t(poff + k) * size_t(ns_dn) * size_t(hidden);
-                fitq2_reduce_finalize_band(pv.d, hb, scratch.dn_fp32.data() + base_s + r0, ns_dn, size_t(hidden), y128);
-                store_bf16(y128, out_bf16 + size_t(grp.out_row[k]) * size_t(hidden) + r0, 128);
-            }
-        });
-        if (prof_dn_ms) *prof_dn_ms += sms(t_dn, SClock::now());
-        return;
-    }
-
-    // Fallback 128-row band-parallel down projection for large prefill waves (handles rot_out == 0 and 1 via AVX2).
-    const int dn_chunks = fitq2_pick_chunks(h_blks, p_ne, eff_threads, par_hetero);
-    dispatch(p_ne * dn_chunks, [&](int item) {
-        const int pi = item / dn_chunks, ci = item % dn_chunks;
-        const int gi = par_idx[size_t(pi)];
-        const int poff = par_off[size_t(pi)];
+    auto run_down_bands = [&](int gi, int poff, ChunkRange hb) {
         const auto & grp = groups[gi];
         const auto & pv = parsed[size_t(gi)];
-        const ChunkRange hb = balanced_chunk(h_blks, dn_chunks, ci);
         const int c_rows = (hb.hi - hb.lo) << 7;
-        constexpr int kSubM = 4;
         thread_local std::vector<float> tl_y;
-        if (tl_y.size() < size_t(kSubM) * size_t(c_rows)) tl_y.resize(size_t(kSubM) * size_t(c_rows));
-        for (int k0 = 0; k0 < grp.nt; k0 += kSubM) {
-            const int m = std::min(kSubM, grp.nt - k0);
-            float * yp[kSubM];
-            const Fitq2ActBlock * ad_p[kSubM];
+        if (tl_y.size() < size_t(kFitq2SubM) * size_t(c_rows)) tl_y.resize(size_t(kFitq2SubM) * size_t(c_rows));
+        for (int k0 = 0; k0 < grp.nt; k0 += kFitq2SubM) {
+            const int m = std::min(kFitq2SubM, grp.nt - k0);
+            float * yp[kFitq2SubM];
+            const Fitq2ActBlock * ad_p[kFitq2SubM];
             for (int k = 0; k < m; ++k) {
                 yp[k] = tl_y.data() + size_t(k) * size_t(c_rows);
                 ad_p[k] = scratch.act_d.data() + size_t(poff + k0 + k) * size_t(f_blks);
@@ -1541,6 +1565,92 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
             for (int k = 0; k < m; ++k)
                 store_bf16(yp[k], out_bf16 + size_t(grp.out_row[k0 + k]) * size_t(hidden) + size_t(hb.lo) * 128u, c_rows);
         }
+    };
+
+    // Stage 3: proportional contiguous K-sliced linear down projection for small/medium `par_idx` batches.
+    // Experts with chunks[pi] == 1 stream & store BF16 directly in Stage 3a (0 partials, 0 Stage 3b work,
+    // bitwise exact vs 1t); Stage 3b reduces only the split experts (`split_idx`).
+    auto & dn_slot_off = scratch.dn_slot_off;
+    auto & split_idx = scratch.split_idx;
+    split_idx.clear();
+    int dn_tasks = 0;
+    size_t split_slots = 0;
+    if (kslice_ok) {
+        dn_tasks = fitq2_plan_prop_chunks(par_nts.data(), p_ne, f_blks, eff_threads, kslice_max, chunks.data());
+        dn_slot_off.resize(size_t(p_ne));
+        for (int pi = 0; pi < p_ne; ++pi) {
+            const int ns = chunks[size_t(pi)];
+            if (ns > 1) {
+                const size_t add = size_t(par_nts[size_t(pi)]) * size_t(ns);
+                if (add > kMaxKSliceRowSlots - split_slots) {
+                    split_idx.clear();
+                    break;
+                }
+                dn_slot_off[size_t(pi)] = int(split_slots);
+                split_slots += add;
+                split_idx.push_back(pi);
+            }
+        }
+    }
+    if (!split_idx.empty()) {
+        const size_t need_dn = split_slots * size_t(hidden);
+        if (scratch.dn_fp32.size() < need_dn) scratch.dn_fp32.resize(need_dn);
+        fill_tasks(chunks, dn_tasks);
+        dispatch(dn_tasks, [&](int item) {
+            const auto [pi, si] = scratch.tasks[size_t(item)];
+            const int ns = chunks[size_t(pi)];
+            const int gi = par_idx[size_t(pi)];
+            const int poff = par_off[size_t(pi)];
+            if (ns == 1) {
+                run_down_bands(gi, poff, {0, h_blks});
+                return;
+            }
+            const auto & grp = groups[gi];
+            const auto & pv = parsed[size_t(gi)];
+            const ChunkRange kb = balanced_chunk(f_blks, ns, si);
+            const size_t slot_base = size_t(dn_slot_off[size_t(pi)]);
+            for (int k0 = 0; k0 < grp.nt; k0 += kFitq2SubM) {
+                const int m = std::min(kFitq2SubM, grp.nt - k0);
+                float * yp[kFitq2SubM];
+                const Fitq2ActBlock * ad_p[kFitq2SubM];
+                for (int k = 0; k < m; ++k) {
+                    const size_t pflat = size_t(poff + k0 + k);
+                    yp[k] = scratch.dn_fp32.data() +
+                            (slot_base + size_t(k0 + k) * size_t(ns) + size_t(si)) * size_t(hidden);
+                    ad_p[k] = scratch.act_d.data() + pflat * size_t(f_blks);
+                }
+                fitq2_matmul_tiles_dispatch_ptrs(pv.d, ad_p, m, 0, h_tiles, kb.lo, kb.hi, yp);
+            }
+        });
+        const int n_split = int(split_idx.size());
+        const int split_work = int(split_slots) * h_blks;
+        // Stage 3b only adds small L3-hot FP32 partials + FWHT-128 + BF16 store (~5-8 us inline for <= 256
+        // slice-bands vs ~20-35 us thread-pool barrier); keep Stage 1b (tanh+quantize) at the 48 threshold.
+        run_stage(n_split * h_blks, split_work, [&](int item) {
+            const int pi = split_idx[size_t(item / h_blks)];
+            const int hb = item % h_blks;
+            const int ns = chunks[size_t(pi)];
+            const size_t slot_base = size_t(dn_slot_off[size_t(pi)]);
+            const int gi = par_idx[size_t(pi)];
+            const auto & grp = groups[gi];
+            const auto & pv = parsed[size_t(gi)];
+            alignas(32) float y128[128];
+            const size_t r0 = size_t(hb) * 128u;
+            for (int k = 0; k < grp.nt; ++k) {
+                const size_t base_s = (slot_base + size_t(k) * size_t(ns)) * size_t(hidden);
+                fitq2_reduce_finalize_band(pv.d, hb, scratch.dn_fp32.data() + base_s + r0, ns, size_t(hidden), y128);
+                store_bf16(y128, out_bf16 + size_t(grp.out_row[k]) * size_t(hidden) + r0, 128);
+            }
+        }, /*inline_lim=*/256);
+        if (prof_dn_ms) *prof_dn_ms += sms(t_dn, SClock::now());
+        return;
+    }
+
+    // Fallback 128-row band-parallel down projection for large prefill waves (handles rot_out == 0 and 1 via AVX2).
+    const int dn_fb_chunks = fitq2_pick_chunks(h_blks, p_ne, eff_threads, par_hetero);
+    dispatch(p_ne * dn_fb_chunks, [&](int item) {
+        const int pi = item / dn_fb_chunks, ci = item % dn_fb_chunks;
+        run_down_bands(par_idx[size_t(pi)], par_off[size_t(pi)], balanced_chunk(h_blks, dn_fb_chunks, ci));
     });
     if (prof_dn_ms) *prof_dn_ms += sms(t_dn, SClock::now());
 }
