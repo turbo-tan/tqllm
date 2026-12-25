@@ -690,6 +690,202 @@ void test_fitq2_nemochonk_end_to_end() {
     std::printf("  nemochonk_fitq2 end-to-end OK\n");
 }
 
+void test_fitq2_bf16_read_write_close_calls() {
+    std::printf("-- test_fitq2_bf16_read_write_close_calls --\n");
+    constexpr int V = 256, D = 256, S = 3, nh = 2, hd = 128, ih = 2, id = 16, n_exp = 128, ff_sh = 256;
+
+    auto set_raw = [](GgufFile & g, const std::string & name, uint32_t type,
+                      std::vector<uint64_t> ne, std::vector<char> bytes) {
+        GgufTensor t;
+        t.type = type;
+        t.ne = std::move(ne);
+        t.bytes = bytes.size();
+        auto held = std::make_shared<std::vector<char>>(std::move(bytes));
+        t.make = [held] { return *held; };
+        g.tensors[name] = std::move(t);
+    };
+
+    // 1. Analytical BF16 DSA indexer close call (1.5 + 3/1024 vs 1.5: exact in 10-bit FP16, collapses to 0 in 7-bit BF16).
+    {
+        GgufFile g = make_synthetic_fitq2_nemochonk(/*all_shared_in=*/true);
+        for (int b : {0, 2, 3}) {
+            const std::string pl = "blk." + std::to_string(b) + ".";
+            set_raw(g, pl + "hc_attn_write.weight", GGML_F32, {S}, to_f32_bytes({0.0f, 0.0f, 0.0f}));
+            set_raw(g, pl + "hc_ffn_write.weight", GGML_F32, {S}, to_f32_bytes({0.0f, 0.0f, 0.0f}));
+        }
+        set_raw(g, "blk.1.hc_ffn_write.weight", GGML_F32, {S}, to_f32_bytes({0.0f, 0.0f, 0.0f}));
+        set_raw(g, "blk.1.hc_attn_read.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
+        set_raw(g, "blk.1.attn_norm.weight", GGML_F32, {D}, to_f32_bytes(std::vector<float>(D, 1.0f)));
+        set_raw(g, "blk.1.hc_attn_mix.weight", GGML_F32, {S, S},
+                to_f32_bytes({0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f}));
+        set_raw(g, "blk.1.hc_attn_write.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
+        set_raw(g, "hc_head_read.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
+
+        std::vector<float> emb(size_t(V) * size_t(D), 0.0f);
+        for (int d = 0; d < 64; ++d) {
+            emb[1u * size_t(D) + size_t(d)] = 1.0f;
+            emb[1u * size_t(D) + size_t(64 + d)] = -1.0f;
+            emb[2u * size_t(D) + size_t(128 + d)] = 1.0f;
+            emb[2u * size_t(D) + size_t(192 + d)] = -1.0f;
+        }
+        set_raw(g, "token_embd.weight", GGML_BF16, {D, V}, to_bf16_bytes(emb));
+        set_raw(g, "blk.1.attn_q.weight", GGML_FITQ2_FQ6, {D, nh * hd},
+                make_v2_payload(kFitqCodeFq6, nh * hd, D, true, false, 7777u, nullptr, 0.0f));
+
+        std::vector<float> ik_w(size_t(id) * size_t(D), 0.0f);
+        ik_w[0u * size_t(D) + 0u] = 1.0f;
+        ik_w[2u * size_t(D) + 0u] = -1.0f;
+        ik_w[1u * size_t(D) + 128u] = 1.0f;
+        ik_w[3u * size_t(D) + 128u] = -1.0f;
+        set_raw(g, "blk.1.indexer.attn_k.weight", GGML_BF16, {D, id}, to_bf16_bytes(ik_w));
+
+        std::vector<float> kn_w(size_t(id), 0.0f), kn_b(size_t(id), 0.0f);
+        kn_w[0] = 1.0f;
+        kn_w[1] = 1.0f;
+        set_raw(g, "blk.1.indexer.k_norm.weight", GGML_F32, {id}, to_f32_bytes(kn_w));
+        set_raw(g, "blk.1.indexer.k_norm.bias", GGML_F32, {id}, to_f32_bytes(kn_b));
+
+        std::vector<float> ip_w(size_t(ih) * size_t(D), 0.0f);
+        ip_w[0u * size_t(D) + 0u] = 1.0f;
+        ip_w[0u * size_t(D) + 128u] = 1.0f;
+        set_raw(g, "blk.1.indexer.proj.weight", GGML_BF16, {D, ih}, to_bf16_bytes(ip_w));
+
+        std::vector<float> qn_w(size_t(D), 0.0f), qn_b(size_t(D), 0.0f);
+        qn_b[0] = 1.5f + 3.0f / 1024.0f;
+        qn_b[1] = 1.5f;
+        set_raw(g, "blk.1.indexer.q_norm.weight", GGML_F32, {D}, to_f32_bytes(qn_w));
+        set_raw(g, "blk.1.indexer.q_norm.bias", GGML_F32, {D}, to_f32_bytes(qn_b));
+
+        std::vector<float> iq_w(size_t(ih * id) * size_t(D), 0.0f);
+        iq_w[0u * size_t(D) + 0u] = 1.0f;
+        iq_w[0u * size_t(D) + 1u] = -1.0f;
+        iq_w[1u * size_t(D) + 1u] = 1.0f / 1024.0f;
+        set_raw(g, "blk.1.indexer.attn_q_b.weight", GGML_BF16, {D, ih * id}, to_bf16_bytes(iq_w));
+
+        const NemoChonkConfig cfg = nemochonk_parse_config(g);
+        nemochonk_validate_schema(g, cfg);
+        const std::vector<uint32_t> p = {1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
+        NemoChonkCpuRef cpu(g, cfg);
+        std::vector<float> cpu_last;
+        for (uint32_t tok : p) cpu_last = cpu.step(int32_t(tok));
+
+        NemoChonkCuda gpu_r(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                            size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        NemoChonkCuda gpu_w(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                            size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        const uint32_t tr = gpu_r.forward(p.data(), 0, int(p.size()), true, nullptr, true, false, false);
+        const auto lr = download_logits(gpu_r);
+        (void)gpu_w.forward(p.data(), 0, int(p.size()) - 1, false, nullptr, true, false, false);
+        const uint32_t tw = gpu_w.step(p.back(), uint32_t(p.size() - 1), true, nullptr);
+        const auto lw = download_logits(gpu_w);
+        const auto mrw = compare_vecs(lr, lw);
+        const auto mc = compare_vecs(cpu_last, lr);
+        std::printf("  BF16 DSA indexer close call (n=16 vs n=1): cos=%.6f max_abs=%.6g cpu_cos=%.6f tok=%u/%u\n",
+                    mrw.cosine, mrw.max_abs, mc.cosine, tr, tw);
+        CHK(mrw.cosine > 0.99999 && mrw.max_abs < 1e-4 && tr == tw);
+        CHK(mc.cosine > 0.995);
+    }
+
+    // 2. Analytical BF16 MoE router close call (unfused BF16 router + FITQ2 latent_down, n=16 vs n=1).
+    {
+        GgufFile g = make_synthetic_fitq2_nemochonk(/*all_shared_in=*/true);
+        for (int b : {0, 1, 2}) {
+            const std::string pl = "blk." + std::to_string(b) + ".";
+            set_raw(g, pl + "hc_attn_write.weight", GGML_F32, {S}, to_f32_bytes({0.0f, 0.0f, 0.0f}));
+            set_raw(g, pl + "hc_ffn_write.weight", GGML_F32, {S}, to_f32_bytes({0.0f, 0.0f, 0.0f}));
+        }
+        set_raw(g, "blk.3.hc_attn_write.weight", GGML_F32, {S}, to_f32_bytes({0.0f, 0.0f, 0.0f}));
+        set_raw(g, "blk.3.hc_moe_read.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
+        set_raw(g, "blk.3.hc_ffn_read.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
+        set_raw(g, "blk.3.hc_ffn_mix.weight", GGML_F32, {S, S},
+                to_f32_bytes({0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f}));
+        set_raw(g, "blk.3.hc_ffn_write.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
+        set_raw(g, "blk.3.ffn_down_shexp.weight", GGML_FITQ2_FQ5, {ff_sh, D},
+                make_v2_payload(5, D, ff_sh, true, false, 8888u, nullptr, 0.0f));
+        set_raw(g, "hc_head_read.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
+
+        std::vector<float> emb(size_t(V) * size_t(D), 0.0f);
+        for (int d = 0; d < D; ++d) emb[3u * size_t(D) + size_t(d)] = 1.0f;
+        set_raw(g, "token_embd.weight", GGML_BF16, {D, V}, to_bf16_bytes(emb));
+
+        std::vector<float> pen(size_t(D), 0.0f);
+        pen[0] = 1.5f + 3.0f / 1024.0f;
+        pen[1] = 1.5f;
+        for (int d = 2; d < 128; ++d) pen[size_t(d)] = 1.0f;
+        set_raw(g, "blk.3.ffn_pre_exp_norm.weight", GGML_F32, {D}, to_f32_bytes(pen));
+
+        std::vector<float> gw(size_t(n_exp) * size_t(D), 0.0f);
+        gw[0u * size_t(D) + 0u] = 1.0f;
+        gw[0u * size_t(D) + 1u] = -1.0f;
+        gw[1u * size_t(D) + 1u] = 1.0f / 1024.0f;
+        gw[2u * size_t(D) + 1u] = 1.0f / 1024.0f;
+        set_raw(g, "blk.3.ffn_gate_inp.weight", GGML_BF16, {D, n_exp}, to_bf16_bytes(gw));
+
+        std::vector<float> bias(size_t(n_exp), -0.25f);
+        bias[0] = 0.0f;
+        bias[1] = 0.0f;
+        bias[2] = 0.0f;
+        set_raw(g, "blk.3.exp_probs_b.bias", GGML_F32, {n_exp}, to_f32_bytes(bias));
+
+        const NemoChonkConfig cfg = nemochonk_parse_config(g);
+        nemochonk_validate_schema(g, cfg);
+        const std::vector<uint32_t> p(16, 3u);
+        NemoChonkCpuRef cpu(g, cfg);
+        std::vector<float> cpu_last;
+        for (uint32_t tok : p) cpu_last = cpu.step(int32_t(tok));
+
+        NemoChonkCuda gpu_r(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                            size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        NemoChonkCuda gpu_w(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                            size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        CHK(gpu_r.local[3].moe_pre_fused.p == nullptr && gpu_r.local[3].router.type == GGML_BF16);
+        const uint32_t tr = gpu_r.forward(p.data(), 0, int(p.size()), true, nullptr, true, false, false);
+        const auto lr = download_logits(gpu_r);
+        (void)gpu_w.forward(p.data(), 0, int(p.size()) - 1, false, nullptr, true, false, false);
+        const uint32_t tw = gpu_w.step(p.back(), uint32_t(p.size() - 1), true, nullptr);
+        const auto lw = download_logits(gpu_w);
+        const auto mrw = compare_vecs(lr, lw);
+        const auto mc = compare_vecs(cpu_last, lr);
+        std::printf("  BF16 MoE router close call (n=16 vs n=1): cos=%.6f max_abs=%.6g cpu_cos=%.6f tok=%u/%u\n",
+                    mrw.cosine, mrw.max_abs, mc.cosine, tr, tw);
+        CHK(mrw.cosine > 0.99999 && mrw.max_abs < 1e-4 && tr == tw);
+        CHK(mc.cosine > 0.995);
+    }
+
+    // 3. Full 4-layer GDP + DSA + heterogeneous FITQ2 MoE read (forward(len+1)) vs write (forward(len)+step(1))
+    // across close-call lengths where n > 8 BF16 cuBLAS Tensor Core rounding previously tipped top-K selections.
+    {
+        GgufFile g = make_synthetic_fitq2_nemochonk(/*all_shared_in=*/true);
+        const NemoChonkConfig cfg = nemochonk_parse_config(g);
+        struct Case { uint32_t mul, add; int len; };
+        const Case cases[] = {
+            {13u, 3u, 21}, {13u, 3u, 48}, {13u, 3u, 50}, {13u, 3u, 71},
+            {19u, 7u, 71}, {101u, 11u, 20}, {101u, 11u, 33},
+        };
+        NemoChonkCuda gpu_r(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                            size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        NemoChonkCuda gpu_w(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                            size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        double min_cos = 1.0, max_diff = 0.0;
+        for (const auto & c : cases) {
+            std::vector<uint32_t> p(size_t(c.len + 1));
+            for (size_t i = 0; i < p.size(); ++i) p[i] = uint32_t((i * c.mul + c.add) % 256u);
+            const uint32_t tr = gpu_r.forward(p.data(), 0, c.len + 1, true, nullptr, true, false, false);
+            const auto lr = download_logits(gpu_r);
+            (void)gpu_w.forward(p.data(), 0, c.len, false, nullptr, true, false, false);
+            const uint32_t tw = gpu_w.step(p[size_t(c.len)], uint32_t(c.len), true, nullptr);
+            const auto lw = download_logits(gpu_w);
+            const auto m = compare_vecs(lr, lw);
+            min_cos = std::min(min_cos, m.cosine);
+            max_diff = std::max(max_diff, m.max_abs);
+            CHK(m.cosine > 0.999 && m.rel_rmse < 0.03 && tr == tw);
+        }
+        std::printf("  synthetic 4-layer read vs write (7 close-call lengths): min_cos=%.6f max_abs=%.6g\n",
+                    min_cos, max_diff);
+    }
+    std::printf("  nemochonk_fitq2 BF16 read/write close calls OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -699,6 +895,7 @@ int main() {
         return 77;
     }
     test_fitq2_nemochonk_end_to_end();
+    test_fitq2_bf16_read_write_close_calls();
     test_mixed_expert_cache_layer_ff();
     std::printf("nemochonk-fitq2: ALL PASSED\n");
     return 0;

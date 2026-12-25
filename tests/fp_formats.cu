@@ -74,9 +74,10 @@ int main() {
             }
             for (void * p : keep) cudaFree(p);
         }
-        {   // the batched-verify invariant: 16 columns in one launch are the same bits as 16 launches of one column, and
-            // the format says so (max_batch_cols) without raising the cap engines choose their path by (max_matvec_cols).
-            const int rows = 130, cols = 5120, NC = 16;
+        for (const int NC : {16, 37}) {
+            // Column-width invariance: 16 columns in one CTA and >16 columns tiled across gridDim.y + tail
+            // produce the exact same bits as NC launches of one column, while max_matvec_cols() stays at 8.
+            const int rows = 130, cols = 5120;
             std::vector<float> w(size_t(rows) * cols), stored;
             for (auto & v : w) v = nd(rng);
             const std::vector<char> raw = encode(type, w, stored);
@@ -110,9 +111,9 @@ int main() {
                 }
                 cudaFree(one); cudaFree(oneb);
             }
-            const bool ok = f->max_batch_cols() >= NC && f->max_matvec_cols() == 8 && diff == 0 && diffb == 0;
-            std::printf("%s type %u %s batch width: %zu of %d f32-out and %zu bf16-out differ, max_batch_cols %d, max_matvec_cols %d\n",
-                        ok ? "PASS" : "FAIL", type, f->name(), diff, NC * rows, diffb, f->max_batch_cols(), f->max_matvec_cols());
+            const bool ok = f->max_batch_cols() >= 16 && f->max_matvec_cols() == 8 && diff == 0 && diffb == 0;
+            std::printf("%s type %u %s batch width %d: %zu of %d f32-out and %zu bf16-out differ, max_batch_cols %d, max_matvec_cols %d\n",
+                        ok ? "PASS" : "FAIL", type, f->name(), NC, diff, NC * rows, diffb, f->max_batch_cols(), f->max_matvec_cols());
             fails += !ok;
             cudaFree(dx); cudaFree(wide); cudaFree(wideb);
             for (void * p : keep) cudaFree(p);
