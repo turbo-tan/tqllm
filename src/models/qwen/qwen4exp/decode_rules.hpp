@@ -625,10 +625,11 @@ inline bool fast_accumulate(bool exact, int rows) { return !exact && rows >= kFa
 // --prompt-cache: prompt tokens a slot reuses. Its last prompt `seq` left its state at `snap` (kTail before that prompt's
 // end); a new prompt reuses [0, snap) when it is longer than snap and equals seq on [0, snap] (the token at snap pairs with
 // residual snap - 1 in the MTP KV). Anything else prefills from 0.
+// Compared as bytes: ids are 32 bits on both sides, and a request asks several times over its whole prompt.
 template<class A, class B> inline int reusable_prefix(const A & seq, int snap, const B & prompt) {
+    static_assert(sizeof(seq[0]) == 4 && sizeof(prompt[0]) == 4, "token ids are 32 bits");
     if (snap <= 0 || prompt.size() <= size_t(snap) || seq.size() <= size_t(snap)) return 0;
-    for (size_t i = 0; i <= size_t(snap); ++i) if (int64_t(seq[i]) != int64_t(prompt[i])) return 0;
-    return snap;
+    return std::memcmp(seq.data(), prompt.data(), (size_t(snap) + 1) * 4) == 0 ? snap : 0;
 }
 inline bool image_snapshot_matches(const std::vector<tqllm::ImageSpanKey> & prev,
                                    const std::vector<tqllm::ImageSpanKey> & cur, uint32_t snap) {

@@ -398,13 +398,13 @@ private:
                 0.0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - job->queued_at).count());
             job->in_queue_timing = false;
         }
-        if (job->prompt.size() > kShareGain) {  // admission.hpp share_source
-            const int from = share_source(int(active_.size()), s, model_.prefix_reuse(s, job->prompt, job->images.spans),
-                                          [&](int o) { return model_.prefix_reuse(o, job->prompt, job->images.spans); });
-            if (from >= 0 && model_.share_kept(from, job->prompt, job->images.spans) && tqllm::debug_on("park"))
-                std::fprintf(stderr, "tqserve: slot %d lends its kept state to slot %d's request\n", from, s);
-        }
-        job->reused = std::max(job->reused, model_.prefix_reuse(s, job->prompt, job->images.spans));
+        job->reused = std::max(job->reused, reuse_after_share(int(active_.size()), s, job->prompt.size(),
+            [&](int o) { return model_.prefix_reuse(o, job->prompt, job->images.spans); },
+            [&](int from) {
+                const bool lent = model_.share_kept(from, job->prompt, job->images.spans);
+                if (lent && tqllm::debug_on("park")) std::fprintf(stderr, "tqserve: slot %d lends its kept state to slot %d's request\n", from, s);
+                return lent;
+            }));
         model_.select_slot(s);
         model_.set_sampling(job->req.temperature, job->req.top_p, job->req.top_k, job->req.seed, job->req.presence_penalty);
         if (!job->req.lora.empty()) model_.set_lora(job->req.lora);
