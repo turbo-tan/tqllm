@@ -113,7 +113,7 @@ void Dflash2Drafter::realloc_dev(T *& ptr, size_t & cap_elems, size_t need_elems
 
 void Dflash2Drafter::invalidate_graphs() {
     graph_room_.dropped();
-    if (graphs_.empty() && inj_graphs_.empty() && multi_graphs_.empty() && multi_inj_graphs_.empty()) return;
+    if (!has_graphs()) return;
     ck(cudaStreamSynchronize(s_));
     if (tp2_ && tp1_.s) {
         int prev = 0;

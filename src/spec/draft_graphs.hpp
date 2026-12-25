@@ -11,16 +11,39 @@
 #include "graph_capture.hpp"
 
 namespace tqllm {
-// Drafts are optional: false when `body` ran out of device memory (its work so far is dropped), any other failure is thrown
+// The driver loads a kernel's code at its first launch. Without memory for it that launch fails as "unknown error", and so does
+// every later one; so the engines leave this much free and give something back when it is gone.
+constexpr size_t kLaunchRoom = size_t(64) << 20;
+inline size_t (*card_room)() = [] { return device_free_bytes(); };  // replaced by tests
+
+// True when this failure is the full card's, not a fault of the program: the driver says so, or it cannot say what is wrong
+// while next to nothing is free and the card still works
+inline bool card_is_full(const char * what) {
+    if (std::strstr(what, "out of memory")) return true;
+    return std::strstr(what, "unknown error") && card_room() < kLaunchRoom && cudaDeviceSynchronize() == cudaSuccess;
+}
+
+// A launch that fails says so only in the runtime's last error
+inline void check_launches(const char * where) {
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string(where) + ": " + cudaGetErrorString(e));
+}
+
+// Drafts are optional: false when `body` found no room on the card (its work so far is dropped), any other failure is thrown
 template <class Body>
 bool fits_on_card(Body && body) {
+    // An error from before is not this body's: a refused allocation handled elsewhere is dropped, any other one stays for its owner
+    const cudaError_t before = cudaPeekAtLastError();
+    if (before == cudaErrorMemoryAllocation) (void) cudaGetLastError();
+    const bool mine = before == cudaSuccess || before == cudaErrorMemoryAllocation;
     int dev = -1;
     const bool have = cudaGetDevice(&dev) == cudaSuccess;
     try {
         body();
+        if (mine) check_launches("GPU launch");
         return true;
     } catch (const std::exception & e) {
-        if (!std::strstr(e.what(), "out of memory")) throw;
+        if (!(mine ? card_is_full(e.what()) : std::strstr(e.what(), "out of memory") != nullptr)) throw;
     }
     (void) cudaGetLastError();  // handled here: the next launch check must not take it for its own error
     if (have) (void) cudaSetDevice(dev);

@@ -19,6 +19,8 @@ namespace muse_detail {
 
 class MuseVmmBuffer {
 public:
+    // A chat maps its K/V in steps of this many positions, so a short one leaves the rest of the card free
+    static constexpr size_t kChunkTokens = 8192;
     void * p = nullptr;
     // physical memory for one chunk; replaced by tests
     static inline CUresult (*map_memory)(CUmemGenericAllocationHandle *, size_t, const CUmemAllocationProp *) =
@@ -64,7 +66,7 @@ public:
         return true;
     }
 
-    void init(int dev, size_t pos_cap, size_t bytes_per_pos, size_t chunk_tokens = 65536u, bool force_eager = false) {
+    void init(int dev, size_t pos_cap, size_t bytes_per_pos, size_t chunk_tokens = kChunkTokens, bool force_eager = false) {
         release();
         dev_ = dev;
         bytes_per_pos_ = bytes_per_pos;
@@ -102,13 +104,18 @@ public:
     size_t chunk_bytes() const { return chunk_bytes_; }
     size_t granule_bytes() const { return gran_; }
 
+    // What ensure_pos(end_pos) would map now
+    size_t missing_bytes(size_t end_pos) const {
+        if (!use_vmm_ || !p || end_pos == 0) return 0;
+        const size_t want = std::min(reserved_bytes_, align_up(std::min(reserved_bytes_, (end_pos + 256u) * bytes_per_pos_), chunk_bytes_));
+        return want > mapped_bytes_ ? want - mapped_bytes_ : 0;
+    }
+
     // Ensures physical backing covers positions [0, end_pos) plus 256-token FA2 tile margin.
     // Returns newly mapped physical bytes added during this call.
     size_t ensure_pos(size_t end_pos) {
-        if (!use_vmm_ || !p || end_pos == 0) return 0;
-        const size_t safe_bytes = std::min(reserved_bytes_, (end_pos + 256u) * bytes_per_pos_);
-        const size_t want = std::min(reserved_bytes_, align_up(safe_bytes, chunk_bytes_));
-        if (want <= mapped_bytes_) return 0;
+        const size_t want = mapped_bytes_ + missing_bytes(end_pos);
+        if (want == mapped_bytes_) return 0;
 
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;

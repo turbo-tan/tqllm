@@ -89,10 +89,10 @@ int run_muse15_turn_reuse_case(const std::filesystem::path & dir, int gpu_count)
             return tqllm_cuda::dev_bytes_counter() + bytes > limit ? CUDA_ERROR_OUT_OF_MEMORY : cuMemCreate(h, bytes, prop, 0);
         };
         auto e = make_muse_engine_gguf(target, "", 131072u, drafter, "bf16", false, {}, {}, false, /*slots=*/3);
-        const size_t before = tqllm_cuda::dev_bytes_counter();
         const auto a = run(*e, first, 40), b = [&] { e->select_slot(1); return run(*e, second, 40); }();
-        const size_t one = (tqllm_cuda::dev_bytes_counter() - before) / 2;
+        size_t one = tqllm_cuda::dev_bytes_counter();
         e->spec_abort(0);
+        one -= tqllm_cuda::dev_bytes_counter();
         e->spec_abort(1);
         limit = tqllm_cuda::dev_bytes_counter() + one;
         e->select_slot(0);
