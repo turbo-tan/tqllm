@@ -2,6 +2,7 @@
 #include "os_file.hpp"
 #include "hf_arch.hpp"
 #include "fitq_file.hpp"
+#include "fitq_v2.hpp"
 #include "x3_record.hpp"
 
 #include <algorithm>
@@ -37,6 +38,24 @@ std::string slurp(const fs::path & p) {
     ss << in.rdbuf();
     if (in.bad()) throw std::runtime_error("hf: cannot read " + p.string());
     return ss.str();
+}
+
+inline uint64_t pack_disk_key(uint32_t shard_rank, uint64_t begin) noexcept {
+    return (uint64_t(shard_rank) << 40) | ((begin >> 8) & ((uint64_t(1) << 40) - 1u));
+}
+
+template <class Range, class FileFn, class BeginFn>
+std::shared_ptr<const std::vector<uint64_t>> make_slice_disk_order(const Range & items, FileFn && file_of,
+                                                                   BeginFn && begin_of) {
+    std::map<std::string, uint32_t> file_rank;
+    for (const auto & item : items) file_rank.emplace(file_of(item), 0u);
+    uint32_t rk = 0;
+    for (auto & kv : file_rank) kv.second = rk++;
+    auto keys = std::make_shared<std::vector<uint64_t>>(items.size(), 0u);
+    for (size_t e = 0; e < items.size(); ++e) {
+        (*keys)[e] = pack_disk_key(file_rank[file_of(items[e])], begin_of(items[e]));
+    }
+    return keys;
 }
 
 const Json & need(const Json & o, const std::string & k) {
@@ -276,6 +295,7 @@ struct HfFolder::ShardMaps {
     std::mutex lock;  // protects `maps` / `files` tables only; concurrent read_at() runs outside the lock
     std::map<std::string, std::unique_ptr<tqllm::os::MappedFile>> maps;
     std::map<std::string, std::shared_ptr<tqllm::os::ReadFile>> files;
+    bool no_readahead = false;  // FITQ 2.0 only: its parts are scattered; other formats keep the system's readahead
 
     const char * at(const SafeTensor & t) {
         std::lock_guard<std::mutex> hold(lock);
@@ -290,6 +310,7 @@ struct HfFolder::ShardMaps {
         if (!f) {
             auto opened = std::make_shared<tqllm::os::ReadFile>(path);
             if (!opened->ok()) throw std::runtime_error("hf: cannot open " + path);
+            if (no_readahead) opened->advise_random();
             f = std::move(opened);
         }
         return f;
@@ -312,69 +333,305 @@ struct HfFolder::ShardMaps {
         write_x3_parts(tr, suh, svh, dst, dst + tr.bytes, dst + tr.bytes + suh.bytes, drop_pages);
     }
 
+    struct AlignedScratch {
+        static constexpr size_t kAlign = 4096;
+        char * buf = nullptr;
+        size_t cap = 0;
+        ~AlignedScratch() noexcept {
+#if defined(_WIN32)
+            _aligned_free(buf);
+#else
+            std::free(buf);
+#endif
+        }
+        char * ensure(size_t need) {
+            if (need <= cap) return buf;
+            void * p = nullptr;
+#if defined(_WIN32)
+            p = _aligned_malloc(need, kAlign);
+#else
+            if (posix_memalign(&p, kAlign, need) != 0) p = nullptr;
+#endif
+            if (!p) return nullptr;
+#if defined(_WIN32)
+            _aligned_free(buf);
+#else
+            std::free(buf);
+#endif
+            buf = static_cast<char *>(p);
+            cap = need;
+            return buf;
+        }
+    };
+
+    static void drop_pages_inward(const tqllm::os::ReadFile & f, uint64_t begin, uint64_t bytes) noexcept {
+        const uint64_t page = uint64_t(tqllm::os::page_size());
+        if (!page || bytes < page) return;
+        const uint64_t p0 = ((begin + page - 1u) / page) * page;
+        const uint64_t p1 = ((begin + bytes) / page) * page;
+        if (p1 > p0) (void) f.drop_cache(p0, p1 - p0);
+    }
+
+    static bool read_coalesced_direct(const std::shared_ptr<tqllm::os::ReadFile> & f, uint64_t lo, uint64_t hi,
+                                      const char *& base_out) {
+        if (!f || hi <= lo || (hi - lo) > std::numeric_limits<size_t>::max()) return false;
+        constexpr size_t kAlign = AlignedScratch::kAlign;
+        const uint64_t a_off = lo & ~uint64_t(kAlign - 1);
+        const size_t head = size_t(lo - a_off);
+        const size_t span = size_t(hi - lo);
+        if (span > std::numeric_limits<size_t>::max() - head - kAlign) return false;
+        const size_t a_len = (head + span + kAlign - 1) & ~(kAlign - 1);
+        thread_local AlignedScratch scratch;
+        char * buf = scratch.ensure(a_len);
+        if (!buf) return false;
+        const int64_t got = f->read_direct_at(buf, a_len, a_off);
+        if (got < 0 || size_t(got) < head + span) return false;
+        base_out = buf + head;
+        return true;
+    }
+
+    static void read_file_range(const std::shared_ptr<tqllm::os::ReadFile> & f, uint64_t begin, uint64_t bytes,
+                                char * dst, bool drop_pages, const char * label) {
+        if (!bytes) return;
+        const bool direct = drop_pages && bytes >= 65536u;
+        const int64_t got = direct ? f->read_direct_at(dst, size_t(bytes), begin)
+                                   : f->read_at(dst, size_t(bytes), begin);
+        if (got < 0 || uint64_t(got) != bytes)
+            throw std::runtime_error(std::string("hf: short read from ") + label);
+    }
+
+    struct DirectSlice {
+        uint64_t begin = 0;
+        uint64_t bytes = 0;
+        char * dst = nullptr;
+    };
+
+    static bool try_coalesced_direct(const std::shared_ptr<tqllm::os::ReadFile> & f, const DirectSlice * parts, size_t count) {
+        if (!f || count == 0) return false;
+        uint64_t lo = UINT64_MAX, hi = 0, payload = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (!parts[i].bytes) continue;
+            lo = std::min(lo, parts[i].begin);
+            hi = std::max(hi, parts[i].begin + parts[i].bytes);
+            payload += parts[i].bytes;
+        }
+        if (hi <= lo || (hi - lo) > payload + 65536u) return false;
+        const char * base = nullptr;
+        if (!read_coalesced_direct(f, lo, hi, base)) return false;
+        for (size_t i = 0; i < count; ++i) {
+            if (parts[i].bytes) std::memcpy(parts[i].dst, base + size_t(parts[i].begin - lo), size_t(parts[i].bytes));
+        }
+        return true;
+    }
+
     void write_x3_parts(const SafeTensor & tr, const SafeTensor & suh, const SafeTensor & svh,
                         char * dst_tr, char * dst_suh, char * dst_svh, bool drop_pages) {
         // Under partial-RAM (O_DIRECT), coalesce co-located (suh, svh, trellis) into ONE 4 KiB-aligned
         // direct pread + memcpy: cuts cold single-expert latency ~1.5-2x and eliminates buffered page-cache
         // readahead on small scale vectors.
         if (drop_pages && tr.bytes >= 65536u && tr.file == suh.file && suh.file == svh.file) {
-            const uint64_t lo = std::min({tr.begin, suh.begin, svh.begin});
-            const uint64_t hi = std::max({tr.begin + tr.bytes, suh.begin + suh.bytes, svh.begin + svh.bytes});
-            const uint64_t payload = tr.bytes + suh.bytes + svh.bytes;
-            if (hi > lo && (hi - lo) <= payload + 65536u) {
-                constexpr size_t kAlign = 4096;
-                const uint64_t a_off = lo & ~uint64_t(kAlign - 1);
-                const size_t head = size_t(lo - a_off);
-                const size_t span = size_t(hi - lo);
-                if (span <= std::numeric_limits<size_t>::max() - head - kAlign) {
-                    const size_t a_len = (head + span + kAlign - 1) & ~(kAlign - 1);
-                    struct AlignedScratch {
-                        char * buf = nullptr;
-                        size_t cap = 0;
-                        ~AlignedScratch() noexcept {
-#if defined(_WIN32)
-                            _aligned_free(buf);
-#else
-                            std::free(buf);
-#endif
-                        }
-                        char * ensure(size_t need) {
-                            if (need <= cap) return buf;
-                            void * p = nullptr;
-#if defined(_WIN32)
-                            p = _aligned_malloc(need, kAlign);
-#else
-                            if (posix_memalign(&p, kAlign, need) != 0) p = nullptr;
-#endif
-                            if (!p) return nullptr;
-#if defined(_WIN32)
-                            _aligned_free(buf);
-#else
-                            std::free(buf);
-#endif
-                            buf = static_cast<char *>(p);
-                            cap = need;
-                            return buf;
-                        }
-                    };
-                    thread_local AlignedScratch scratch;
-                    if (char * buf = scratch.ensure(a_len)) {
-                        auto f = open(tr.file);
-                        const int64_t got = f->read_direct_at(buf, a_len, a_off);
-                        if (got >= 0 && size_t(got) >= head + span) {
-                            const char * base = buf + head;
-                            std::memcpy(dst_tr, base + size_t(tr.begin - lo), size_t(tr.bytes));
-                            std::memcpy(dst_suh, base + size_t(suh.begin - lo), size_t(suh.bytes));
-                            std::memcpy(dst_svh, base + size_t(svh.begin - lo), size_t(svh.bytes));
-                            return;
-                        }
-                    }
-                }
-            }
+            const DirectSlice parts[3] = {
+                {tr.begin, tr.bytes, dst_tr},
+                {suh.begin, suh.bytes, dst_suh},
+                {svh.begin, svh.bytes, dst_svh},
+            };
+            if (try_coalesced_direct(open(tr.file), parts, 3)) return;
         }
         read_into(tr, dst_tr, drop_pages);
         read_into(suh, dst_suh, drop_pages);
         read_into(svh, dst_svh, drop_pages);
+    }
+
+    struct Fitq2PartLoc {
+        uint64_t begin = 0;
+        uint32_t bytes = 0;
+        uint16_t shard = 0;
+    };
+
+    struct Fitq2Slice {
+        float unit = 0.0f;
+        Fitq2PartLoc in_signs, s_row, out_signs, streams;
+    };
+
+    struct CoalescedRead {
+        Fitq2PartLoc loc;
+        char * dst = nullptr;
+    };
+
+    // Batch-read many small sign tensors across shards by sorting on (shard, begin) and coalescing spans
+    // within 64 KiB into single sequential preads, then dropping page cache for large spans.
+    static void read_coalesced_spans(const std::vector<std::shared_ptr<tqllm::os::ReadFile>> & shards,
+                                     std::vector<CoalescedRead> & items) {
+        if (items.empty()) return;
+        constexpr uint64_t kMaxGap = 65536u;
+        constexpr uint64_t kMaxSpan = uint64_t(8) << 20;
+        std::sort(items.begin(), items.end(), [](const CoalescedRead & a, const CoalescedRead & b) {
+            if (a.loc.shard != b.loc.shard) return a.loc.shard < b.loc.shard;
+            return a.loc.begin < b.loc.begin;
+        });
+        std::vector<char> buf;
+        size_t i = 0;
+        while (i < items.size()) {
+            if (items[i].loc.bytes == 0) { ++i; continue; }
+            const uint16_t sh = items[i].loc.shard;
+            if (sh >= shards.size() || !shards[sh])
+                throw std::runtime_error("hf: invalid shard index in coalesced read");
+            const auto & f = *shards[sh];
+            uint64_t lo = items[i].loc.begin;
+            uint64_t hi = lo + items[i].loc.bytes;
+            size_t j = i + 1u;
+            while (j < items.size() && items[j].loc.shard == sh) {
+                if (items[j].loc.bytes == 0) { ++j; continue; }
+                const uint64_t nb = items[j].loc.begin;
+                const uint64_t next_hi = std::max(hi, nb + items[j].loc.bytes);
+                if ((nb > hi && nb - hi > kMaxGap) || (next_hi - lo) > kMaxSpan) break;
+                hi = next_hi;
+                ++j;
+            }
+            const size_t span = size_t(hi - lo);
+            if (j == i + 1u) {
+                const int64_t got = f.read_at(items[i].dst, span, lo);
+                if (got < 0 || size_t(got) != span)
+                    throw std::runtime_error("hf: short coalesced read from FITQ 2.0 shard");
+            } else {
+                if (buf.size() < span) buf.resize(span);
+                const int64_t got = f.read_at(buf.data(), span, lo);
+                if (got < 0 || size_t(got) != span)
+                    throw std::runtime_error("hf: short coalesced read from FITQ 2.0 shard");
+                for (size_t k = i; k < j; ++k) {
+                    if (items[k].loc.bytes)
+                        std::memcpy(items[k].dst, buf.data() + size_t(items[k].loc.begin - lo), items[k].loc.bytes);
+                }
+            }
+            if (span >= kMaxGap) drop_pages_inward(f, lo, span);
+            i = j;
+        }
+    }
+
+    // Lock-free FITQ 2.0 slot assembly from pre-opened shard ReadFile handles.
+    // Supports multi-part disjoint O_DIRECT stream striping (`part_idx in [0, n_parts)`):
+    // - Part 0 writes header, pads, signs (copied from RAM cache when available), s_row, and stream slice 0
+    //   (coalescing s_row + stream slice 0 into one aligned O_DIRECT pread when co-located).
+    // - Parts 1..n_parts-1 read strictly disjoint 4 KiB-aligned stream slices directly into dst.
+    static void write_fitq2_slice_part(const FitqMat & base_hdr, const Fitq2Slice & sl,
+                                       const std::vector<std::shared_ptr<tqllm::os::ReadFile>> & shards,
+                                       char * dst, size_t dst_bytes, bool drop_pages,
+                                       const char * cached_in_ptr, const char * cached_out_ptr,
+                                       int part_idx, int n_parts) {
+        if (n_parts <= 0 || part_idx < 0 || part_idx >= n_parts)
+            throw std::invalid_argument("hf: FITQ2 invalid part index");
+        FitqMat hdr = base_hdr;
+        hdr.unit = sl.unit;
+        const bool aligned = hdr.slot_bytes != 0;
+        const uint64_t in_off = sizeof(FitqMat);
+        const uint64_t sr_off = in_off + hdr.sign_bytes;
+        const uint64_t out_off = sr_off + hdr.row_scale_bytes;
+        const uint64_t st_off = fitq_stream_offset(hdr, aligned);
+        const uint64_t st_end = st_off + hdr.stream_bytes;
+        const size_t total = aligned ? size_t(hdr.slot_bytes) : size_t(st_end);
+        if (!dst || dst_bytes != total || st_end > total)
+            throw std::invalid_argument("hf: FITQ2 destination buffer size mismatch");
+
+        // Keep tiny streams in a single O_DIRECT read on part 0; pad by 4 KiB/part so 4 KiB floor rounding
+        // never shrinks any aligned sub-part below the 64 KiB direct-I/O threshold.
+        constexpr uint64_t kAlign = AlignedScratch::kAlign;
+        if (n_parts > 1 && uint64_t(hdr.stream_bytes) < uint64_t(n_parts) * (65536u + kAlign)) {
+            if (part_idx > 0) return;
+            n_parts = 1;
+        }
+
+        auto stream_split = [&](int k) -> uint64_t {
+            if (k <= 0) return 0u;
+            if (k >= n_parts) return hdr.stream_bytes;
+            const uint64_t raw = (uint64_t(hdr.stream_bytes) * uint64_t(k)) / uint64_t(n_parts);
+            const uint64_t aligned_file = (sl.streams.begin + raw) & ~(kAlign - 1u);
+            if (aligned_file <= sl.streams.begin) return 0u;
+            const uint64_t rel = aligned_file - sl.streams.begin;
+            return std::min<uint64_t>(rel, hdr.stream_bytes);
+        };
+        const uint64_t s0 = stream_split(part_idx);
+        const uint64_t s1 = stream_split(part_idx + 1);
+        const uint64_t slen = s1 > s0 ? (s1 - s0) : 0u;
+
+        if (part_idx > 0) {
+            if (slen > 0) {
+                read_file_range(shards[sl.streams.shard], sl.streams.begin + s0, slen,
+                                dst + st_off + s0, drop_pages, "fitq2 streams part");
+            }
+            return;
+        }
+
+        std::memset(dst, 0, sizeof(FitqMat));
+        const uint64_t pre_pad = st_off - (out_off + hdr.out_sign_bytes);
+        if (pre_pad) std::memset(dst + out_off + hdr.out_sign_bytes, 0, size_t(pre_pad));
+        if (total > st_end) std::memset(dst + st_end, 0, total - size_t(st_end));
+
+        bool done_in = (hdr.sign_bytes == 0), done_out = (hdr.out_sign_bytes == 0), coal_ok = false;
+        if (cached_in_ptr && hdr.sign_bytes > 0) {
+            std::memcpy(dst + in_off, cached_in_ptr, hdr.sign_bytes);
+            done_in = true;
+        }
+        if (cached_out_ptr && hdr.out_sign_bytes > 0) {
+            std::memcpy(dst + out_off, cached_out_ptr, hdr.out_sign_bytes);
+            done_out = true;
+        }
+
+        // Under partial-RAM (O_DIRECT), coalesce (s_row, stream slice 0) plus any co-located uncached
+        // sign parts within 64 KiB of the same shard into one aligned direct pread.
+        if (drop_pages && slen >= 65536u && sl.streams.shard == sl.s_row.shard) {
+            DirectSlice coal[4];
+            size_t nc = 0;
+            const uint64_t st0_end = sl.streams.begin + slen;
+            uint64_t lo = std::min(sl.s_row.begin, sl.streams.begin);
+            uint64_t hi = std::max(sl.s_row.begin + sl.s_row.bytes, st0_end);
+            uint64_t pay = uint64_t(sl.s_row.bytes) + slen;
+            if (hi > lo && (hi - lo) <= pay + 65536u) {
+                coal[nc++] = {sl.s_row.begin, sl.s_row.bytes, dst + sr_off};
+                coal[nc++] = {sl.streams.begin, slen, dst + st_off};
+                bool inc_in = false, inc_out = false;
+                auto maybe_add = [&](const Fitq2PartLoc & loc, char * d, bool & flag) {
+                    if (loc.bytes == 0 || loc.shard != sl.streams.shard) return;
+                    const uint64_t nlo = std::min(lo, loc.begin);
+                    const uint64_t nhi = std::max(hi, loc.begin + loc.bytes);
+                    const uint64_t npay = pay + loc.bytes;
+                    if (nhi > nlo && (nhi - nlo) <= npay + 65536u) {
+                        lo = nlo; hi = nhi; pay = npay;
+                        coal[nc++] = {loc.begin, loc.bytes, d};
+                        flag = true;
+                    }
+                };
+                if (!done_in) maybe_add(sl.in_signs, dst + in_off, inc_in);
+                if (!done_out) maybe_add(sl.out_signs, dst + out_off, inc_out);
+                if (try_coalesced_direct(shards[sl.streams.shard], coal, nc)) {
+                    coal_ok = true;
+                    if (inc_in) done_in = true;
+                    if (inc_out) done_out = true;
+                }
+            }
+        }
+        if (!done_in) read_file_range(shards[sl.in_signs.shard], sl.in_signs.begin, sl.in_signs.bytes, dst + in_off, false, "fitq2 in_signs");
+        if (!done_out) read_file_range(shards[sl.out_signs.shard], sl.out_signs.begin, sl.out_signs.bytes, dst + out_off, false, "fitq2 out_signs");
+        if (!coal_ok) {
+            read_file_range(shards[sl.s_row.shard], sl.s_row.begin, sl.s_row.bytes, dst + sr_off, false, "fitq2 s_row");
+            read_file_range(shards[sl.streams.shard], sl.streams.begin, slen, dst + st_off, drop_pages, "fitq2 streams");
+        }
+        std::memcpy(dst, &hdr, sizeof(hdr));
+    }
+
+    void write_fitq2_parts(const fitq::V2MatParts & p, char * dst, size_t dst_bytes) {
+        std::vector<std::shared_ptr<tqllm::os::ReadFile>> shards;
+        auto add_shard = [&](const SafeTensor & t) -> Fitq2PartLoc {
+            if (!t.bytes) return {};
+            const auto f = open(t.file);
+            for (size_t i = 0; i < shards.size(); ++i) {
+                if (shards[i].get() == f.get()) return {t.begin, uint32_t(t.bytes), uint16_t(i)};
+            }
+            const uint16_t idx = uint16_t(shards.size());
+            shards.push_back(f);
+            return {t.begin, uint32_t(t.bytes), idx};
+        };
+        const Fitq2Slice sl{p.hdr.unit, add_shard(p.in_signs), add_shard(p.s_row), add_shard(p.out_signs), add_shard(p.streams)};
+        write_fitq2_slice_part(p.hdr, sl, shards, dst, dst_bytes, false, nullptr, nullptr, 0, 1);
     }
 
     // One expert into its padded slot; the record goes in last, so a slot whose read failed never looks filled.
@@ -395,7 +652,10 @@ struct HfFolder::ShardMaps {
 };
 
 std::shared_ptr<HfFolder::ShardMaps> HfFolder::shard_maps() const {
-    if (!shard_maps_) shard_maps_ = std::make_shared<ShardMaps>();
+    if (!shard_maps_) {
+        shard_maps_ = std::make_shared<ShardMaps>();
+        shard_maps_->no_readahead = fitq2_ != nullptr;
+    }
     return shard_maps_;
 }
 
@@ -473,10 +733,26 @@ HfFolder::HfFolder(const std::string & path, const fitq::File * fitq) : dir_(pat
         throw std::runtime_error(err);
     const Json * tc = root_.get("text_config");
     cfg_ = tc && tc->kind == Json::Object ? tc : &root_;
-    if (!fitq) index_ = safetensors_index(dir_);
+    if (!fitq) {
+        index_ = safetensors_index(dir_);
+        if (fitq::is_fitq2_folder(dir_)) {
+            fitq2_ = std::make_unique<fitq::V2Manifest>(fitq::parse_fitq2_manifest(dir_));
+        }
+    }
 }
 
 HfFolder::~HfFolder() = default;
+
+const std::pair<const std::string, fitq::V2Packed> * HfFolder::find_fitq2(const std::string & module) const {
+    if (!fitq2_) return nullptr;
+    if (const auto it = fitq2_->packed.find(module + ".weight"); it != fitq2_->packed.end()) return &*it;
+    if (const auto it = fitq2_->packed.find(module); it != fitq2_->packed.end()) return &*it;
+    return nullptr;
+}
+
+bool HfFolder::has_fitq2_packed(const std::string & module) const {
+    return find_fitq2(module) != nullptr;
+}
 
 std::string HfFolder::architecture() const {
     return hf_root_arch(root_);
@@ -497,6 +773,28 @@ const SafeTensor & HfFolder::at(const std::string & n) const {
 GgufTensor HfFolder::matrix(const std::string & m, const HfBlockOrder & rows, const HfBlockOrder & cols) const {
     GgufTensor base = matrix(m);
     if (rows.order.empty() && cols.order.empty()) return base;
+    if (gguf_is_fitq2(base.type)) {
+        auto check_fitq2_order = [&](const HfBlockOrder & o, uint64_t extent) {
+            if (o.order.empty()) return;
+            if (o.block == 0 || (o.block % 128u) != 0 || (o.offset % 128u) != 0)
+                throw std::runtime_error("hf: fitq2 " + m + ": reordered blocks must align to 128");
+            if (o.offset > extent || o.order.size() > (extent - o.offset) / o.block)
+                throw std::runtime_error("hf: fitq2 " + m + ": block order exceeds tensor extent");
+            const uint64_t nblk = (extent - o.offset) / o.block;
+            for (uint32_t idx : o.order) {
+                if (uint64_t(idx) >= nblk)
+                    throw std::runtime_error("hf: fitq2 " + m + ": block order index out of range");
+            }
+        };
+        check_fitq2_order(rows, base.ne[1]);
+        check_fitq2_order(cols, base.ne[0]);
+        auto make_base = std::move(base.make);
+        base.make = [make_base = std::move(make_base), rows, cols] {
+            return fitq::reorder_fitq2_payload(make_base(), rows.order, rows.block, rows.offset,
+                                               cols.order, cols.block, cols.offset);
+        };
+        return base;
+    }
     if (base.type != GGML_X3) {
         if (!cols.order.empty()) throw std::runtime_error("hf: column order on a stored matrix is not supported: " + m);
         if (base.make) {
@@ -557,6 +855,29 @@ GgufTensor HfFolder::matrix(const std::string & m, const HfBlockOrder & rows, co
 }
 
 GgufTensor HfFolder::matrix(const std::string & m) const {
+    if (const auto * entry = find_fitq2(m)) {
+        const fitq::V2MatParts parts = fitq::resolve_fitq2_parts(*fitq2_, entry->first, entry->second, index_);
+        GgufTensor t;
+        t.type = fitq::fitq2_dense_gguf_type(parts.hdr.code);
+        t.ne = {parts.hdr.cols, parts.hdr.rows};
+        t.bytes = parts.payload_bytes;
+        t.file = parts.streams.file;
+        auto maps = shard_maps();
+        t.make = [parts, maps] {
+            std::vector<char> out(static_cast<size_t>(parts.payload_bytes));
+            maps->write_fitq2_parts(parts, out.data(), out.size());
+            return out;
+        };
+        t.release = [st = parts.streams, sr = parts.s_row, maps] {
+            auto drop_part = [&](const SafeTensor & p) {
+                if (p.file.empty()) return;
+                try { ShardMaps::drop_pages_inward(*maps->open(p.file), p.begin, p.bytes); } catch (...) {}
+            };
+            drop_part(st);
+            drop_part(sr);
+        };
+        return t;
+    }
     if (has(m + ".weight_packed")) {
         const auto & wp = at(m + ".weight_packed");
         const auto & ws = at(m + ".weight_scale");
@@ -705,6 +1026,7 @@ GgufTensor HfFolder::stack(const std::vector<std::string> & modules, bool requir
     t.type = GGML_X3;
     t.ne = {s0.rec.cols, s0.rec.rows, modules.size()};
     t.bytes = total_bytes;
+    t.file = s0.tr.file;
     t.uniform_slices = uniform && s0.rec.codec == X3_CODEC_MUL1;
     const bool padded = pad_mixed && !uniform;
     if (padded) {
@@ -744,6 +1066,10 @@ GgufTensor HfFolder::stack(const std::vector<std::string> & modules, bool requir
             throw std::invalid_argument("hf: read_slice_body destination size mismatch");
         maps->write_x3_body(s.tr, s.suh, s.svh, dst, drop_pages);
     };
+    t.slice_disk_order = make_slice_disk_order(
+        *slices,
+        [](const X3SliceMeta & s) -> const std::string & { return s.tr.file; },
+        [](const X3SliceMeta & s) { return s.tr.begin; });
     t.make = [slices, maps, total_bytes] {
         std::vector<char> out(static_cast<size_t>(total_bytes));
         size_t off = 0;
@@ -751,6 +1077,149 @@ GgufTensor HfFolder::stack(const std::vector<std::string> & modules, bool requir
             maps->write_x3(s.rec, s.tr, s.suh, s.svh, out.data() + off);
             off += size_t(s.bytes);
         }
+        return out;
+    };
+    return t;
+}
+
+GgufTensor HfFolder::fitq2_stack(const std::vector<std::string> & modules, std::vector<char> * shared_in_out) const {
+    if (shared_in_out) shared_in_out->clear();
+    if (!fitq2_) throw std::runtime_error("hf: fitq2_stack called without a FITQ 2.0 manifest");
+    if (modules.empty()) throw std::runtime_error("hf: empty FITQ 2.0 expert stack");
+
+    auto maps = shard_maps();
+    auto shards = std::make_shared<std::vector<std::shared_ptr<tqllm::os::ReadFile>>>();
+    std::map<std::string, uint16_t> shard_ids;
+    auto intern_shard = [&](const SafeTensor & st) -> ShardMaps::Fitq2PartLoc {
+        if (!st.bytes) return {};
+        auto [it, inserted] = shard_ids.emplace(st.file, uint16_t(shards->size()));
+        if (inserted) {
+            if (shards->size() >= std::numeric_limits<uint16_t>::max())
+                throw std::runtime_error("hf: too many safetensors shards in FITQ 2.0 stack");
+            shards->push_back(maps->open(st.file));
+        }
+        return {st.begin, uint32_t(st.bytes), it->second};
+    };
+
+    auto slices = std::make_shared<std::vector<ShardMaps::Fitq2Slice>>();
+    slices->reserve(modules.size());
+    FitqMat base_hdr{};
+    SafeTensor first_in_signs{};
+    std::string first_stream_file;
+    std::string shared_sign_name;
+    bool all_shared_sign = true;
+
+    for (size_t e = 0; e < modules.size(); ++e) {
+        const auto * entry = find_fitq2(modules[e]);
+        if (!entry) throw std::runtime_error("hf: missing FITQ 2.0 expert " + modules[e]);
+        if (e == 0) shared_sign_name = entry->second.sign_in;
+        else if (entry->second.sign_in != shared_sign_name) all_shared_sign = false;
+        const fitq::V2MatParts p = fitq::resolve_fitq2_parts(*fitq2_, entry->first, entry->second, index_);
+        if (e == 0) {
+            base_hdr = p.hdr;
+            first_in_signs = p.in_signs;
+            first_stream_file = p.streams.file;
+        } else if (p.hdr.rows != base_hdr.rows || p.hdr.cols != base_hdr.cols || p.hdr.code != base_hdr.code ||
+                   p.hdr.rot_in_log2 != base_hdr.rot_in_log2 || p.hdr.rot_out_log2 != base_hdr.rot_out_log2 ||
+                   p.hdr.sign_bytes != base_hdr.sign_bytes || p.hdr.out_sign_bytes != base_hdr.out_sign_bytes) {
+            throw std::runtime_error("hf: FITQ 2.0 expert " + modules[e] + " shape or code differs in bank");
+        }
+        slices->push_back({p.hdr.unit, intern_shard(p.in_signs), intern_shard(p.s_row),
+                           intern_shard(p.out_signs), intern_shard(p.streams)});
+    }
+
+    const uint32_t slot = fitq::fitq2_slot_bytes(base_hdr);
+    if (slot == 0 || modules.size() > std::numeric_limits<size_t>::max() / size_t(slot))
+        throw std::runtime_error("hf: FITQ 2.0 expert stack byte size overflow");
+    base_hdr.slot_bytes = slot;
+
+    // Pre-cache all tiny sign bitsets (in_signs + out_signs, ~15-33 MB total across 422B) via coalesced
+    // sequential spans so runtime expert reads never issue random buffered 5 GB tail seeks.
+    constexpr size_t kMaxSignCacheBytes = size_t(64) << 20;
+    const size_t n_exp = modules.size();
+    const size_t in_cache_b = all_shared_sign ? size_t(base_hdr.sign_bytes) : (n_exp * size_t(base_hdr.sign_bytes));
+    const size_t out_cache_b = n_exp * size_t(base_hdr.out_sign_bytes);
+    const bool cache_in = base_hdr.sign_bytes > 0 && in_cache_b <= kMaxSignCacheBytes;
+    const bool cache_out = base_hdr.out_sign_bytes > 0 && out_cache_b <= kMaxSignCacheBytes;
+
+    std::shared_ptr<std::vector<char>> cached_in;
+    std::shared_ptr<std::vector<char>> cached_out;
+    std::vector<ShardMaps::CoalescedRead> sign_reads;
+    sign_reads.reserve((cache_in ? (all_shared_sign ? 1u : n_exp) : 0u) + (cache_out ? n_exp : 0u));
+    if (cache_in) {
+        cached_in = std::make_shared<std::vector<char>>(in_cache_b);
+        const size_t in_cnt = all_shared_sign ? 1u : n_exp;
+        for (size_t e = 0; e < in_cnt; ++e) {
+            sign_reads.push_back({(*slices)[e].in_signs, cached_in->data() + e * size_t(base_hdr.sign_bytes)});
+        }
+    }
+    if (cache_out) {
+        cached_out = std::make_shared<std::vector<char>>(out_cache_b);
+        for (size_t e = 0; e < n_exp; ++e) {
+            sign_reads.push_back({(*slices)[e].out_signs, cached_out->data() + e * size_t(base_hdr.out_sign_bytes)});
+        }
+    }
+    ShardMaps::read_coalesced_spans(*shards, sign_reads);
+
+    if (all_shared_sign && shared_in_out) {
+        FitqSlot hdr{};
+        hdr.cols = base_hdr.cols;
+        hdr.rot_in_log2 = base_hdr.rot_in_log2;
+        hdr.flags = uint8_t(kFitqV2Flags | kFitqFlagInSign);
+        hdr.sign_bytes = base_hdr.sign_bytes;
+        shared_in_out->resize(sizeof hdr + size_t(base_hdr.sign_bytes));
+        std::memcpy(shared_in_out->data(), &hdr, sizeof hdr);
+        if (base_hdr.sign_bytes > 0) {
+            if (cached_in) {
+                std::memcpy(shared_in_out->data() + sizeof hdr, cached_in->data(), base_hdr.sign_bytes);
+            } else {
+                maps->read_into(first_in_signs, shared_in_out->data() + sizeof hdr, false);
+            }
+        }
+    }
+
+    auto disk_keys = std::make_shared<std::vector<uint64_t>>(n_exp, 0u);
+    {
+        std::vector<uint16_t> shard_rank(shards->size(), 0u);
+        uint16_t rk = 0;
+        for (const auto & kv : shard_ids) shard_rank[kv.second] = rk++;
+        for (size_t e = 0; e < n_exp; ++e) {
+            const auto & st = (*slices)[e].streams;
+            (*disk_keys)[e] = pack_disk_key(shard_rank[st.shard], st.begin);
+        }
+    }
+
+    const uint64_t total_bytes = uint64_t(slot) * modules.size();
+    GgufTensor t;
+    t.type = GGML_FITQ2_EXPS;
+    t.ne = {base_hdr.cols, base_hdr.rows, modules.size()};
+    t.bytes = total_bytes;
+    t.file = std::move(first_stream_file);
+    t.uniform_slices = true;
+    t.read_slice_part = [slices, shards, cached_in, cached_out, all_shared_sign, base_hdr](
+                            uint64_t e, int part_idx, int n_parts, char * dst, size_t dst_bytes, bool drop_pages) {
+        if (e >= slices->size()) throw std::runtime_error("hf: FITQ 2.0 expert index out of range");
+        const char * in_p = cached_in
+            ? (cached_in->data() + (all_shared_sign ? size_t(0) : (size_t(e) * size_t(base_hdr.sign_bytes))))
+            : nullptr;
+        const char * out_p = cached_out ? (cached_out->data() + size_t(e) * size_t(base_hdr.out_sign_bytes)) : nullptr;
+        ShardMaps::write_fitq2_slice_part(base_hdr, (*slices)[size_t(e)], *shards, dst, dst_bytes, drop_pages,
+                                          in_p, out_p, part_idx, n_parts);
+    };
+    const auto read_part = t.read_slice_part;
+    t.read_slice_body = [read_part](uint64_t e, char * dst, size_t dst_bytes, bool drop_pages) {
+        read_part(e, 0, 1, dst, dst_bytes, drop_pages);
+    };
+    t.slice_disk_order = std::move(disk_keys);
+    const auto read_body = t.read_slice_body;
+    t.make_slice = [read_body, slot](uint64_t e) {
+        std::vector<char> out(static_cast<size_t>(slot));
+        read_body(e, out.data(), out.size(), false);
+        return out;
+    };
+    t.make = [read_body, count = modules.size(), slot, total_bytes] {
+        std::vector<char> out(static_cast<size_t>(total_bytes));
+        for (size_t e = 0; e < count; ++e) read_body(e, out.data() + e * size_t(slot), size_t(slot), false);
         return out;
     };
     return t;
@@ -1243,19 +1712,26 @@ GgufTensor HfFolder::mxfp4_expert_list(const std::vector<std::string> & modules)
     t.type = GGML_MXFP4;
     t.ne = {cols, rows, modules.size()};
     t.bytes = modules.size() * per;
+    t.file = pairs->front().w.file;
     t.uniform_slices = true;
+    t.slice_disk_order = make_slice_disk_order(
+        *pairs,
+        [](const Pair & p) -> const std::string & { return p.w.file; },
+        [](const Pair & p) { return p.w.begin; });
     auto maps = shard_maps();
-    t.make_slice = [pairs, rows, nb, per, maps](uint64_t e) {
+    t.read_slice_body = [pairs, rows, nb, per, maps](uint64_t e, char * dst_raw, size_t dst_bytes, bool drop_pages) {
         if (e >= pairs->size()) throw std::runtime_error("hf: MXFP4 expert index");
+        if (!dst_raw || dst_bytes != size_t(per))
+            throw std::invalid_argument("hf: MXFP4 read_slice_body destination size mismatch");
         const Pair & p = (*pairs)[size_t(e)];
-        std::vector<char> wbuf(size_t(p.w.bytes));
-        std::vector<char> sbuf(size_t(p.sc.bytes));
-        maps->read_into(p.w, wbuf.data(), true);
+        thread_local std::vector<char> wbuf, sbuf;
+        if (wbuf.size() < size_t(p.w.bytes)) wbuf.resize(size_t(p.w.bytes));
+        if (sbuf.size() < size_t(p.sc.bytes)) sbuf.resize(size_t(p.sc.bytes));
+        maps->read_into(p.w, wbuf.data(), drop_pages);
         maps->read_into(p.sc, sbuf.data(), false);
-        std::vector<char> out(static_cast<size_t>(per));
         const auto * wp = reinterpret_cast<const uint8_t *>(wbuf.data());
         const auto * sp = reinterpret_cast<const uint8_t *>(sbuf.data());
-        auto * dst = reinterpret_cast<uint8_t *>(out.data());
+        auto * dst = reinterpret_cast<uint8_t *>(dst_raw);
         // Repack compressed-tensors interleaved nibbles (2i in low, 2i+1 in high) to ggml split-half MXFP4
         // (1B E8M0 scale + 16B nibbles where byte j holds elem j in low nibble and elem j+16 in high nibble).
         for (uint64_t r = 0; r < rows; ++r) {
@@ -1271,6 +1747,11 @@ GgufTensor HfFolder::mxfp4_expert_list(const std::vector<std::string> & modules)
                 }
             }
         }
+    };
+    const auto read_body = t.read_slice_body;
+    t.make_slice = [read_body, per](uint64_t e) {
+        std::vector<char> out(static_cast<size_t>(per));
+        read_body(e, out.data(), out.size(), true);
         return out;
     };
     t.make = [t] {

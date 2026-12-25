@@ -45,7 +45,7 @@ struct NemoChonkVramPlan {
     uint64_t scratch_per_rank_bytes = 0; // activation scratch + dequant_half per rank
     uint64_t routed_expert_bytes = 0;    // VRAM of full banks of all trunk (+ optional MTP) MoE layers
     uint64_t host_expert_bytes = 0;      // the same experts in the RAM tier, whose blocks all have the widest expert's size
-    uint64_t mtp_expert_bytes = 0;       // MTP routed expert bytes (weighted 1.6x or 3.4x under NVMe spill to match setup_experts)
+    uint64_t mtp_expert_bytes = 0;       // MTP routed expert bytes (weighted 1.6x or 3.75x under NVMe spill to match setup_experts)
     uint64_t max_expert_slot_bytes = 0;  // single expert (up + down) bank bytes
     uint64_t kv_total_bytes = 0;         // BF16 K + BF16 V + BF16 indexer K across all attention layers
     uint64_t gdp_state_bytes = 0;        // FP32 recurrent S [H, D_k, D_v] + conv1d history across all GDP layers
@@ -247,7 +247,7 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
     }
     if (any_bf16 && eff_type == GGML_BF16 && t.ne.size() >= 2) *any_bf16 = true;
     const bool is_float = (eff_type == GGML_F32 || eff_type == GGML_BF16 || eff_type == GGML_F16);
-    if (!is_float && t.ne.size() >= 2 && t.ne[0] > 0) {
+    if (!is_float && !gguf_is_fitq2(eff_type) && t.ne.size() >= 2 && t.ne[0] > 0) {
         uint64_t elems = 1;
         for (uint64_t d : t.ne) elems *= d;
         const bool direct_i8 = (eff_type == GGML_X3 || eff_type == GGML_IQ4_XS);
@@ -266,6 +266,75 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
         }
     }
     return b;
+}
+
+inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChonkConfig & cfg, uint64_t C) {
+    bool any_dense = false, any_exp = false;
+    auto align16 = [](uint64_t n) noexcept { return (n + 15u) & ~uint64_t(15u); };
+    auto act_b = [&](uint64_t cols, uint64_t cap) -> uint64_t {
+        if (cols == 0 || (cols % 128u) != 0 || cap == 0) return 0u;
+        const uint64_t nb = cols / 128u;
+        return align16(cap * cols) + align16(cap * nb * 4u) + align16(cap * nb * 4u);
+    };
+    const std::string out_name = nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output);
+    const std::string emb_name = nemochonk_tensor_name(cfg, -1, NemoChonkRole::TokenEmbd);
+    uint64_t dense_ws = 0;
+    for (const auto & kv : g.tensors) {
+        const auto & t = kv.second;
+        if (!gguf_is_fitq2(t.type)) continue;
+        if (t.type == GGML_FITQ2_EXPS) {
+            any_exp = true;
+        } else if (kv.first != emb_name && t.ne.size() == 2 && t.ne[0] > 0 && t.ne[1] > 0) {
+            any_dense = true;
+            const uint64_t c = t.ne[0], r = t.ne[1];
+            const uint64_t lim = (kv.first == out_name) ? 8u : C;
+            const uint64_t cap = std::min<uint64_t>(lim, 512u);
+            const uint64_t splits8 = (r > 8192u) ? 1u : (c >= 4096u ? (r <= 2048u ? 8u : 4u) : (c >= 2048u ? 2u : 1u));
+            // n > 8 uses fused 128-row prefill kernel (zero accum buffer); n <= 8 uses split-K accum.
+            const uint64_t ab_n = act_b(c, cap);
+            const uint64_t ws_n = (lim > 8u && ab_n > 0u) ? (ab_n + 16u) : 0u;
+            const uint64_t n8 = std::min<uint64_t>(lim, 8u);
+            const uint64_t ws_8 = act_b(c, n8) + align16(n8 * r * splits8 * 4u) + 16u;
+            dense_ws = std::max({dense_ws, ws_n, ws_8});
+        }
+    }
+    if (!any_dense && !any_exp) return 0u;
+    const uint64_t H = uint64_t(cfg.hidden);
+    const uint64_t L = uint64_t(cfg.moe_latent_dim);
+    const uint64_t K = uint64_t(std::max(1, cfg.n_expert_used));
+    const uint64_t E = uint64_t(std::max(1, cfg.n_expert));
+    const uint64_t F_exp = uint64_t(std::max(1, cfg.max_ff_exp()));
+    // Matches finalize_a8_workspaces (max of flat small-batch split-K and grouped bounds) + shared a8_shared_act_buf.
+    auto flat_extra = [&](uint64_t rows, uint64_t cols) -> uint64_t {
+        const uint64_t a = uint64_t(16) * K;
+        const uint64_t per = (rows + 31u) / 32u;
+        uint64_t worst = a;
+        if (cols >= 1024u && per > 0u) {
+            const uint64_t max_split2 = std::min<uint64_t>(a, 512u / per);
+            worst = std::max(worst, 2u * max_split2);
+        }
+        return worst * rows * 4u;
+    };
+    uint64_t exp_extra = 0u;
+    if (any_exp) {
+        const uint64_t max_a = std::min(C * K, E * C);
+        const uint64_t mt = (max_a + 31u) / 32u + E;
+        exp_extra = (max_a > 0u && mt > 0u) ? (16u + mt * 16u + max_a * 8u) : 0u;
+        exp_extra = std::max({exp_extra, flat_extra(F_exp, L), flat_extra(L, F_exp)});
+        for (int l = 0; l < cfg.n_layer && size_t(l) < cfg.layers.size(); ++l) {
+            if (!cfg.layers[size_t(l)].has_moe) continue;
+            const int fl_raw = cfg.layers[size_t(l)].ff_exp > 0 ? cfg.layers[size_t(l)].ff_exp : cfg.ff_exp_default;
+            const uint64_t f_l = uint64_t(std::max(1, fl_raw));
+            exp_extra = std::max({exp_extra, flat_extra(f_l, L), flat_extra(L, f_l)});
+        }
+        if (cfg.has_mtp) {
+            const uint64_t f_m = uint64_t(std::max(1, cfg.mtp_ff()));
+            exp_extra = std::max({exp_extra, flat_extra(f_m, L), flat_extra(L, f_m)});
+        }
+    }
+    const uint64_t exp_act = any_exp ? act_b(std::max(L, F_exp), C * K) : 0u;
+    const uint64_t shared_b = std::max(any_dense ? act_b(H, C) : 0u, any_exp ? act_b(L, C) : 0u);
+    return std::max(dense_ws, align16(exp_extra) + exp_act) + shared_b;
 }
 
 inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context,
@@ -446,7 +515,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
     const uint64_t H = uint64_t(cfg.hidden);
     const uint64_t L = uint64_t(cfg.moe_latent_dim);
     const uint64_t K = uint64_t(std::max(1, cfg.n_expert_used));
-    const uint64_t F_max = uint64_t(std::max({1, cfg.ff_dense_default, cfg.ff_exp_default}));
+    const uint64_t F_exp_max = uint64_t(std::max(1, cfg.max_ff_exp()));
+    const uint64_t F_max = uint64_t(cfg.max_ff());
     const uint64_t qd_gdp = uint64_t(cfg.gdp_n_head) * uint64_t(cfg.gdp_dk);
     const uint64_t gdp_fused_w = qd_gdp + uint64_t(cfg.gdp_r) * (qd_gdp + uint64_t(cfg.gdp_inner)) +
                                  uint64_t(cfg.gdp_inner) + uint64_t(cfg.gdp_n_head) * uint64_t(1 + cfg.gdp_r);
@@ -457,7 +527,7 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
                                   uint64_t(cfg.idx_n_head + 2) * uint64_t(cfg.idx_head_dim)) * 4u;
     const uint64_t idx_scr = std::min<uint64_t>(C, 32u) * uint64_t(context) * 4u;
     const uint64_t layer_union = std::max({C * F_max * 4u, C * gdp_fused_w * 4u,
-                                           C * K * uint64_t(std::max(1, cfg.ff_exp_default)) * 2u});
+                                           C * K * F_exp_max * 2u});
     const uint64_t max_in_cols = std::max(2u * H, F_max);
     const uint64_t in_conv_b = C * max_in_cols * (any_bf16_dense ? 4u : 2u);
     const uint64_t core_scr = C * (8u * H + 2u * L + uint64_t(cfg.n_expert) + K) * 4u +
@@ -469,7 +539,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
                                     : 0u;
         i8_scr = max_i8_w_b + C * max_in_cols + (uint64_t(32) << 20) + slab_b;
     }
-    plan.scratch_per_rank_bytes = core_scr + std::max(gdp_scr, dsa_scr) + idx_scr + layer_union + max_dq_b + i8_scr;
+    const uint64_t fitq2_scr = nemochonk_fitq2_scratch_bytes(g, cfg, C);
+    plan.scratch_per_rank_bytes = core_scr + std::max(gdp_scr, dsa_scr) + idx_scr + layer_union + max_dq_b + i8_scr + fitq2_scr;
     return plan;
 }
 
@@ -622,8 +693,8 @@ inline constexpr int nemochonk_mtp_max_depth(int limit, bool nvme_spill) noexcep
     return nvme_spill ? std::min(limit, 6) : limit;
 }
 
-inline constexpr double nemochonk_mtp_vram_spread(bool expect_nvme_spill) noexcept {
-    return expect_nvme_spill ? 3.4 : 1.6;
+inline constexpr double nemochonk_mtp_vram_spread(bool expect_nvme_spill, bool fitq2_experts = true) noexcept {
+    return expect_nvme_spill ? (fitq2_experts ? 3.75 : 3.4) : 1.6;
 }
 
 // Per-layer split weights for `--split layer`: balances dense + KV + proportional expert share across ranks.
@@ -650,8 +721,16 @@ inline std::vector<uint64_t> nemochonk_split_costs(const NemoChonkVramPlan & pla
     return costs;
 }
 
+inline constexpr int kNemoChonkCpuSmallMax = 16;  // decode/verify + small incremental prefill CPU-lane threshold
 inline constexpr int kNemoChonkSuperMaxPartialRam = 32768;
-inline constexpr int kNemoChonkSuperMinSingleChunk = 64;
+inline constexpr int kNemoChonkSuperMinSingleChunk = 64;  // full-RAM heavy-offload single-chunk threshold
+inline constexpr int kNemoChonkSuperMinSingleChunkNvme = kNemoChonkCpuSmallMax + 1;  // NVMe-spill single-chunk threshold
+
+// Shortest prompt a single-chunk super-window takes. The window streams cold experts past the RAM tier, so the answer
+// reads them from disk again: only FITQ 2.0 experts start below 64 tokens.
+inline constexpr int nemochonk_super_min_single_chunk(bool fitq2_experts, bool nvme_spill) noexcept {
+    return fitq2_experts && nvme_spill ? kNemoChonkSuperMinSingleChunkNvme : kNemoChonkSuperMinSingleChunk;
+}
 
 // Transient GPU VRAM required for a layer-outer super-window of `tokens` tokens with sub-batch `batch_cap`:
 // whole_lat_h [tokens, L] FP16 + whole_lat_acc [tokens, L] FP32 + whole_weights [tokens, K] FP32 +
@@ -705,7 +784,7 @@ inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
     const uint64_t v_lim = free_vram - kVramSpare;
     const uint64_t h_lim = avail_host_ram - kHostSpare;
     if (total <= chunk) {
-        if (!allow_single_chunk || total < kNemoChonkSuperMinSingleChunk || total > max_win) return 0;
+        if (!allow_single_chunk || total < kNemoChonkSuperMinSingleChunkNvme || total > max_win) return 0;
         const int batch_cap = total * std::max(1, top_k);
         if (nemochonk_super_prefill_dev_bytes(total, latent_dim, top_k, batch_cap, n_expert, total) > v_lim) return 0;
         const uint64_t host_need = nemochonk_super_prefill_host_bytes(
@@ -1027,7 +1106,7 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
             t.ne.size() != 2) {
             continue;
         }
-        if (t.type == GGML_NVFP4G) continue;  // runs on its own kernels, no dequant_half (as in nemochonk_dense_vram_bytes)
+        if (t.type == GGML_NVFP4G || gguf_is_fitq2(t.type)) continue;  // native kernels, no dequant_half (as in nemochonk_dense_vram_bytes)
         if (t.type != GGML_BF16 && t.type != GGML_F16 && t.type != GGML_F32) {
             any_quant_dense = true;
             max_dq_elems = std::max(max_dq_elems, t.ne[0] * t.ne[1]);
@@ -1059,12 +1138,14 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
         const uint64_t L = uint64_t(cfg.moe_latent_dim);
         const uint64_t K = uint64_t(cfg.n_expert_used);
         const uint64_t E = uint64_t(cfg.n_expert);
-        const uint64_t F_max = uint64_t(std::max({1, cfg.ff_dense_default, cfg.ff_exp_default}));
+        const uint64_t F_exp_max = uint64_t(std::max(1, cfg.max_ff_exp()));
+        const uint64_t F_max = uint64_t(cfg.max_ff());
 
         uint64_t scratch = (W * uint64_t(cfg.hc_mult) + 2u * C) * H * 4u + 8u * uint64_t(cfg.vocab) * 4u;
         scratch += C * std::max({F_max, uint64_t(cfg.n_head * cfg.head_dim), 2u * H}) * 4u;  // input_half + input_bf16
-        scratch += std::max(C * F_max * 4u, C * K * uint64_t(std::max(1, cfg.ff_exp_default)) * 2u);  // layer_scratch
+        scratch += std::max(C * F_max * 4u, C * K * F_exp_max * 2u);  // layer_scratch
         if (any_quant_dense) scratch += max_dq_elems * 2u;
+        scratch += nemochonk_fitq2_scratch_bytes(g, cfg, C);
 
         uint64_t gdp_mixer_b = 0;
         const int n_gdp = cfg.n_gdp_layers();
@@ -1372,6 +1453,20 @@ inline bool nemochonk_host_tier_full_disjoint(size_t attached_bytes,
                                              bool true_partial_ram) noexcept {
     return attached_bytes > 0u && total_experts_bytes > 0u &&
            attached_bytes < total_experts_bytes && !true_partial_ram;
+}
+
+// Whether scan_bypass + frequency_admission must stay active to prevent Belady cyclic LRU thrashing
+// during prefill sweeps: stays ON whenever `true_partial_ram` (<85% combined) OR combined VRAM + HostTier
+// covers < 98% (floor) of the rank's routed experts.
+inline bool nemochonk_host_tier_scan_guard(size_t attached_bytes, size_t total_experts_bytes,
+                                           size_t vram_bank_bytes, bool true_partial_ram) noexcept {
+    if (true_partial_ram) return true;
+    if (!attached_bytes || !total_experts_bytes || attached_bytes >= total_experts_bytes) return false;
+    const size_t covered = vram_bank_bytes <= total_experts_bytes - attached_bytes
+                               ? (attached_bytes + vram_bank_bytes)
+                               : total_experts_bytes;
+    const size_t thresh98 = (total_experts_bytes / 100u) * 98u + ((total_experts_bytes % 100u) * 98u) / 100u;
+    return covered < thresh98;
 }
 
 // Synchronous seed expert count when refilling a lent bank, clamped to `planned_slots` so tiered low-cap

@@ -307,12 +307,32 @@ __host__ __device__ inline int tq_split_point(int qpos) {
 // power cap). Launch configuration only: the arithmetic, and so every output bit, does not change. The carveout is per
 // function: a kernel that also serves 1-column decode gets a second instance for this.
 inline void prefer_l1(const void * kern, int threads, size_t dyn_smem = 0) {
+    if (!kern) return;
     int dev = 0;
-    // Per-device memoization caps at 64 GPUs; skipping dev >= 64 is safe because prefer_l1 is an advisory hint only.
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    if (cudaGetDevice(&dev) != cudaSuccess) {
         (void)cudaGetLastError();
         return;
     }
+    // Per-device memoization caps at 64 GPUs; skipping dev >= 64 is safe because prefer_l1 is an advisory hint only.
+    if (dev < 0 || dev >= 64) return;
+    constexpr size_t kFastMask = 127u;
+    static std::atomic<const void *> fast[64][kFastMask + 1u];
+    const size_t h0 = (reinterpret_cast<uintptr_t>(kern) * 11400714819323198485ull) >> 57;
+    for (size_t probe = 0; probe < 4u; ++probe) {
+        const void * cur = fast[dev][(h0 + probe) & kFastMask].load(std::memory_order_relaxed);
+        if (cur == kern) return;
+        if (cur == nullptr) break;
+    }
+    auto publish_fast = [&]() noexcept {
+        for (size_t probe = 0; probe < 4u; ++probe) {
+            auto & slot = fast[dev][(h0 + probe) & kFastMask];
+            const void * expected = nullptr;
+            if (slot.compare_exchange_strong(expected, kern, std::memory_order_relaxed, std::memory_order_relaxed) ||
+                expected == kern) {
+                return;
+            }
+        }
+    };
     static std::mutex mu;
     static std::unordered_set<const void *> done[64];
     {
@@ -326,11 +346,13 @@ inline void prefer_l1(const void * kern, int threads, size_t dyn_smem = 0) {
         cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, dev) != cudaSuccess || smem_sm <= 0) {
         (void)cudaGetLastError();  // a hint only: keep the driver's choice
+        publish_fast();
         return;
     }
     const size_t need = size_t(per_sm) * (fa.sharedSizeBytes + dyn_smem + size_t(reserved));
     const int pct = int(std::min<size_t>(100, (need * 100 + size_t(smem_sm) - 1) / size_t(smem_sm)));
     if (cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, pct) != cudaSuccess) (void)cudaGetLastError();
+    publish_fast();
 }
 
 }  // namespace tqllm_dev

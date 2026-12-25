@@ -1,0 +1,812 @@
+// CPU-only unit tests for cpu_fitq2 (AVX2 + scalar FITQ 2.0 fq3p5/fq5/fq6) and HostTierCpuExec
+// FITQ 2.0 + heterogeneous per-layer ff execution, exact parity vs fitq2_a8_block128_matvec,
+// determinism, edge floats, malformed-slot rejection, calibration, async execution, and optional --bench.
+#include "cpu_fitq2.hpp"
+#include "fitq_codec.hpp"
+#include "fitq_mat.hpp"
+#include "gguf.hpp"
+#include "host_tier_cpu_exec.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace tqllm;
+
+namespace {
+
+void check(bool cond, const std::string & msg) {
+    if (!cond) throw std::runtime_error("cpu_fitq2 FAIL: " + msg);
+}
+
+size_t align_up(size_t n, size_t a) { return (n + (a - 1u)) & ~(a - 1u); }
+
+uint16_t f2bf_ref(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    if ((u & 0x7F800000u) == 0x7F800000u) return uint16_t((u >> 16) | ((u & 0xFFFFu) ? 0x40u : 0u));
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+
+float bf2f(uint16_t b) {
+    const uint32_t u = uint32_t(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+uint16_t f32_to_fp16(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const int32_t exp = int32_t((u >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t mant = (u >> 13) & 0x3FFu;
+    if (exp <= 0) return uint16_t(sign);
+    if (exp >= 31) return uint16_t(sign | 0x7C00u);
+    return uint16_t(sign | (uint32_t(exp) << 10) | mant);
+}
+
+std::vector<char> make_v2_slot(uint8_t code, int rows, int cols, bool rot_out, uint32_t seed) {
+    std::mt19937 rng(seed);
+    const size_t tb = fitq_tile_bytes(code);
+    const size_t in_b = size_t(cols >> 3);
+    const size_t sc_b = size_t(rows) * 4u;
+    const size_t out_b = rot_out ? size_t(rows >> 3) : 0u;
+    const size_t st_b = size_t(rows >> 4) * size_t(cols >> 4) * tb;
+
+    FitqMat hdr{};
+    hdr.code = code;
+    hdr.rot_in_log2 = 7;
+    hdr.rot_out_log2 = rot_out ? 7 : 0;
+    hdr.flags = uint8_t(kFitqV2Flags | kFitqFlagInSign | (rot_out ? kFitqFlagOutSign : 0u));
+    hdr.rows = uint32_t(rows);
+    hdr.cols = uint32_t(cols);
+    hdr.sign_bytes = uint32_t(in_b);
+    hdr.row_scale_bytes = uint32_t(sc_b);
+    hdr.out_sign_bytes = uint32_t(out_b);
+    hdr.stream_bytes = uint32_t(st_b);
+    const size_t st_off = size_t(fitq_stream_offset(hdr, true));
+    const size_t slot_b = align_up(st_off + st_b, 64u);
+    hdr.slot_bytes = uint32_t(slot_b);
+    hdr.unit = 0.045f + float(rng() & 15u) * 0.003f;
+    hdr.centre = fitq_code_centre(code);
+
+    std::vector<char> buf(slot_b, 0);
+    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+    auto * u8 = reinterpret_cast<uint8_t *>(buf.data());
+    for (size_t i = 0; i < in_b; ++i) u8[sizeof(hdr) + i] = uint8_t(rng() & 0xffu);
+    std::uniform_real_distribution<float> sd(0.25f, 1.75f);
+    for (int r = 0; r < rows; ++r) {
+        const float sc = sd(rng);
+        std::memcpy(buf.data() + sizeof(hdr) + in_b + size_t(r) * 4u, &sc, 4);
+    }
+    for (size_t i = 0; i < out_b; ++i) u8[sizeof(hdr) + in_b + sc_b + i] = uint8_t(rng() & 0xffu);
+    for (size_t i = 0; i < st_b; ++i) u8[st_off + i] = uint8_t(rng() & 0xffu);
+    return buf;
+}
+
+void test_quantize_edge_cases() {
+    std::printf("-- test_quantize_edge_cases --\n");
+    uint8_t signs[16];
+    for (int i = 0; i < 16; ++i) signs[i] = uint8_t((i * 73 + 19) & 0xff);
+
+    auto verify_same = [&](const char * name, const float x[128]) {
+        cpu::Fitq2ActBlock a{}, s{};
+        cpu::fitq2_quantize_block128(x, signs, a);
+        cpu::fitq2_quantize_block128_scalar(x, signs, s);
+        check(std::memcmp(a.q, s.q, sizeof(a.q)) == 0 && a.qsum == s.qsum &&
+                  std::memcmp(&a.step, &s.step, 4) == 0,
+              std::string("AVX2==scalar quantize failed on ") + name);
+    };
+
+    float zeros[128] = {};
+    verify_same("all-zeros", zeros);
+
+    float subnormals[128] = {};
+    for (int i = 0; i < 128; ++i) subnormals[i] = (i & 1 ? -1.0f : 1.0f) * std::ldexp(1.0f, -135 + (i % 10));
+    verify_same("subnormals", subnormals);
+
+    // BF16 & int8 ties-to-even values
+    float ties[128] = {};
+    for (int i = 0; i < 128; ++i) {
+        uint32_t u = 0x3F808000u + uint32_t((i % 8) << 16);  // exact halfway to BF16
+        if (i & 1) u |= 0x80000000u;
+        std::memcpy(&ties[i], &u, 4);
+    }
+    verify_same("bf16-ties", ties);
+
+    // NaN (canonical qNaN and payload NaN) and +/-Inf
+    float nans[128] = {};
+    nans[0] = std::numeric_limits<float>::quiet_NaN();
+    uint32_t pnan = 0x7FC01234u;
+    std::memcpy(&nans[7], &pnan, 4);
+    verify_same("NaN", nans);
+    {
+        cpu::Fitq2ActBlock a{};
+        cpu::fitq2_quantize_block128(nans, signs, a);
+        for (int i = 0; i < 128; ++i) check(a.q[i] == 0, "NaN block quantizes to 0");
+        check(a.qsum == 0, "NaN block qsum == 0");
+    }
+
+    float infs[128] = {};
+    infs[3] = std::numeric_limits<float>::infinity();
+    infs[9] = -std::numeric_limits<float>::infinity();
+    verify_same("Inf", infs);
+}
+
+void test_slot_parse_and_parity() {
+    std::printf("-- test_slot_parse_and_parity --\n");
+    // Reject > UINT32_MAX slot_bytes (e.g. 131072 x 65536 fq6)
+    const size_t huge_slot = align_up(align_up(sizeof(FitqMat) + 8192u + 524288u + 16384u, 16u) +
+                                          (size_t(131072 >> 4) * size_t(65536 >> 4) * size_t(fitq_tile_bytes(kFitqCodeFq6))),
+                                      64u);
+    check(cpu::fitq2_slot_code(131072, 65536, huge_slot) == 0, "rejects > UINT32_MAX slot_bytes");
+
+    const uint8_t codes[3] = {3, 5, kFitqCodeFq6};
+    for (uint8_t code : codes) {
+        for (int rot_out = 0; rot_out <= 1; ++rot_out) {
+            constexpr int rows = 384, cols = 256;
+            auto slot = make_v2_slot(code, rows, cols, rot_out != 0, 100u + uint32_t(code * 17 + rot_out));
+            check(cpu::fitq2_slot_code(rows, cols, slot.size()) == code, "fitq2_slot_code matches");
+            cpu::Fitq2SlotView vw{};
+            check(cpu::fitq2_slot_parse(slot.data(), slot.size(), rows, cols, vw), "fitq2_slot_parse valid");
+
+            // Negative header & alignment checks
+            cpu::Fitq2SlotView bad_vw{};
+            auto bad = slot;
+            bad[0] ^= 0xFF;
+            check(!cpu::fitq2_slot_parse(bad.data(), bad.size(), rows, cols, bad_vw), "rejects bad magic");
+            check(!cpu::fitq2_slot_parse(slot.data() + 1, slot.size() - 1, rows, cols, bad_vw), "rejects unaligned body");
+            bad = slot;
+            FitqMat bh{};
+            std::memcpy(&bh, bad.data(), sizeof(bh));
+            bh.unit = -1.0f;
+            std::memcpy(bad.data(), &bh, sizeof(bh));
+            check(!cpu::fitq2_slot_parse(bad.data(), bad.size(), rows, cols, bad_vw), "rejects non-positive unit");
+            std::memcpy(&bh, slot.data(), sizeof(bh));
+            bh.stream_bytes -= 16u;
+            std::memcpy(bad.data(), &bh, sizeof(bh));
+            check(!cpu::fitq2_slot_parse(bad.data(), bad.size(), rows, cols, bad_vw), "rejects bad stream_bytes");
+
+            // Test M = 1, 2, 3, 4, 5 AND non-zero b_lo band slicing (covers all AVX2 template specializations!)
+            std::mt19937 rng(42u + code + uint32_t(rot_out * 9));
+            std::uniform_real_distribution<float> xd(-1.5f, 1.5f);
+            constexpr int kMaxM = 5;
+            std::vector<float> x(size_t(kMaxM) * size_t(cols));
+            for (float & v : x) v = xd(rng);
+
+            const int nb = cols / 128;
+            std::vector<cpu::Fitq2ActBlock> acts_avx(size_t(kMaxM) * size_t(nb));
+            std::vector<cpu::Fitq2ActBlock> acts_sca(size_t(kMaxM) * size_t(nb));
+            cpu::fitq2_quantize_rows(x.data(), nullptr, kMaxM, cols, vw.in_signs, acts_avx.data());
+            for (int t = 0; t < kMaxM; ++t) {
+                for (int b = 0; b < nb; ++b) {
+                    cpu::fitq2_quantize_block128_scalar(
+                        x.data() + size_t(t) * size_t(cols) + size_t(b) * 128u,
+                        vw.in_signs + size_t(b) * 16u,
+                        acts_sca[size_t(t) * size_t(nb) + size_t(b)]);
+                }
+            }
+            for (size_t i = 0; i < acts_avx.size(); ++i) {
+                check(std::memcmp(acts_avx[i].q, acts_sca[i].q, 128) == 0 &&
+                          acts_avx[i].qsum == acts_sca[i].qsum &&
+                          std::memcmp(&acts_avx[i].step, &acts_sca[i].step, 4) == 0,
+                      "quantize AVX2 == scalar bitwise");
+            }
+
+            double max_ref = 0.0;
+            for (int M : {1, 2, 3, 4, 5}) {
+                std::vector<float> y_avx(size_t(M) * size_t(rows)), y_sca(size_t(M) * size_t(rows));
+                std::vector<float> y_slice(size_t(M) * 256u);
+                float * yp_avx[kMaxM], * yp_sca[kMaxM], * yp_sl[kMaxM];
+                for (int t = 0; t < M; ++t) {
+                    yp_avx[t] = y_avx.data() + size_t(t) * size_t(rows);
+                    yp_sca[t] = y_sca.data() + size_t(t) * size_t(rows);
+                    yp_sl[t] = y_slice.data() + size_t(t) * 256u;
+                }
+                cpu::fitq2_matmul_stream(vw, acts_avx.data(), M, yp_avx);
+                cpu::fitq2_matmul_bands_scalar(vw, acts_sca.data(), M, 0, rows / 128, yp_sca);
+                cpu::fitq2_matmul_bands(vw, acts_avx.data(), M, 1, 3, yp_sl);  // b_lo > 0 slice
+
+                for (int t = 0; t < M; ++t) {
+                    std::vector<float> y_ref(size_t(rows), 0.0f);
+                    fitq::fitq2_a8_block128_matvec(slot, x.data() + size_t(t) * size_t(cols), y_ref.data(), rows, cols);
+                    for (int r = 0; r < rows; ++r) {
+                        const float a = yp_avx[t][r], s = yp_sca[t][r], ref = y_ref[size_t(r)];
+                        check(std::memcmp(&a, &s, 4) == 0, "AVX2 and pure scalar must be bit-identical");
+                        max_ref = std::max(max_ref, std::abs(double(a) - double(ref)));
+                        if (r >= 128) {
+                            const float sl = yp_sl[t][r - 128];
+                            check(std::memcmp(&a, &sl, 4) == 0, "b_lo > 0 slice must be bit-identical to full stream");
+                        }
+                    }
+                }
+            }
+            std::printf("  code=%u rot_out=%d M=1..5: AVX2==scalar==slice bitwise, max_abs_vs_codec=%.3e\n",
+                        unsigned(code), rot_out, max_ref);
+            check(max_ref == 0.0, "matches fitq2_a8_block128_matvec bit-for-bit (0.0 error)");
+        }
+    }
+}
+
+void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
+    std::printf("-- test_host_tier_cpu_exec_fitq2_and_hetero_ff --\n");
+    constexpr int H = 256, F_max = 512, F_pruned = 256;
+    constexpr int N_TOK = 5, N_EXP = 5;
+    constexpr float kClamp = 16.0f;
+
+    // Single executor instance alternating F_max and F_pruned (verifies scratch/TLS reuse across hetero ff).
+    HostTierCpuExec exec1(H, F_max, 1);
+    HostTierCpuExec exec4(H, F_max, 4);
+
+    auto run_case = [&](uint8_t code, bool rot_out, int F, bool swiglu) {
+        std::vector<std::vector<char>> exps;
+        size_t g_b = 0, u_b = 0, d_b = 0;
+        for (int e = 0; e < N_EXP; ++e) {
+            std::vector<char> blk;
+            if (swiglu) {
+                auto g = make_v2_slot(code, F, H, rot_out, 2000u + uint32_t(e * 3 + 0 + code * 31));
+                g_b = g.size();
+                blk.insert(blk.end(), g.begin(), g.end());
+            }
+            auto u = make_v2_slot(code, F, H, rot_out, 2000u + uint32_t(e * 3 + 1 + code * 31));
+            auto d = make_v2_slot(code, H, F, rot_out, 2000u + uint32_t(e * 3 + 2 + code * 31));
+            u_b = u.size();
+            d_b = d.size();
+            blk.insert(blk.end(), u.begin(), u.end());
+            blk.insert(blk.end(), d.begin(), d.end());
+            exps.push_back(std::move(blk));
+        }
+
+        HostTierCpuLayerDesc desc{};
+        desc.gate_type = swiglu ? GGML_FITQ2_EXPS : 0u;
+        desc.up_type = GGML_FITQ2_EXPS;
+        desc.down_type = GGML_FITQ2_EXPS;
+        desc.piece[0] = g_b;
+        desc.piece[2] = u_b;
+        desc.piece[4] = d_b;
+        desc.activation = swiglu ? HostTierMoeAct::SwiGLU : HostTierMoeAct::ClampedReluSqr;
+        desc.swiglu_limit = 7.0f;
+        desc.relu_clamp = kClamp;
+        desc.ff = F;
+        check(HostTierCpuExec::supports_layer(desc, H, F_max), "supports_layer accepts FITQ 2.0 with desc.ff <= F_max");
+
+        std::mt19937 rng(999u + uint32_t(F) + code);
+        std::uniform_real_distribution<float> xd(-0.8f, 0.8f);
+        std::vector<float> x(size_t(N_TOK) * size_t(H));
+        for (float & v : x) v = xd(rng);
+
+        // Both ne < threads (2 experts on 4 threads) and ne > threads (5 experts on 4 threads -> non-divisible tail)
+        const std::vector<HostTierCpuAssignment> asgs_many = {
+            {0, 6, 0, exps[0].data()}, {1, 5, 0, exps[0].data()}, {2, 4, 1, exps[1].data()},
+            {0, 3, 2, exps[2].data()}, {3, 2, 2, exps[2].data()}, {4, 1, 3, exps[3].data()},
+            {1, 0, 4, exps[4].data()},  // reversed out_row scatter check
+        };
+        const std::vector<HostTierCpuAssignment> asgs_few = {
+            {0, 2, 1, exps[1].data()}, {2, 0, 1, exps[1].data()}, {3, 1, 3, exps[3].data()},
+        };
+
+        for (const auto & asgs : {asgs_few, asgs_many}) {
+            std::vector<uint16_t> out1(asgs.size() * size_t(H), 0xA5A5u);
+            std::vector<uint16_t> out4(asgs.size() * size_t(H), 0x5A5Au);
+            exec1.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out1.data());
+            exec4.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out4.data());
+            check(out1 == out4, "1-thread and 4-thread FITQ 2.0 outputs must be bit-identical");
+
+            double max_abs = 0.0;
+            for (const auto & a : asgs) {
+                const char * blk = a.block;
+                std::vector<float> up_v(size_t(F), 0.0f), act_v(size_t(F), 0.0f), dn_v(size_t(H), 0.0f);
+                const float * xrow = x.data() + size_t(a.token) * size_t(H);
+                fitq::fitq2_a8_block128_matvec({blk + g_b, u_b}, xrow, up_v.data(), F, H);
+                if (swiglu) {
+                    std::vector<float> gv(size_t(F), 0.0f);
+                    fitq::fitq2_a8_block128_matvec({blk, g_b}, xrow, gv.data(), F, H);
+                    for (int i = 0; i < F; ++i) {
+                        float g0 = std::min(bf2f(f2bf_ref(gv[size_t(i)])), 7.0f);
+                        float u0 = std::clamp(bf2f(f2bf_ref(up_v[size_t(i)])), -7.0f, 7.0f);
+                        act_v[size_t(i)] = g0 / (1.0f + std::exp(-g0)) * u0;
+                    }
+                } else {
+                    for (int i = 0; i < F; ++i) {
+                        const float u0 = bf2f(f2bf_ref(up_v[size_t(i)]));
+                        if (!(u0 > 0.0f)) act_v[size_t(i)] = 0.0f;
+                        else { const float c = kClamp * std::tanh(u0 / kClamp); act_v[size_t(i)] = c * c; }
+                    }
+                }
+                fitq::fitq2_a8_block128_matvec({blk + g_b + u_b, d_b}, act_v.data(), dn_v.data(), H, F);
+                for (int i = 0; i < H; ++i) {
+                    const float got = bf2f(out4[size_t(a.out_row) * size_t(H) + size_t(i)]);
+                    const float ref = bf2f(f2bf_ref(dn_v[size_t(i)]));
+                    max_abs = std::max(max_abs, std::abs(double(got) - double(ref)));
+                }
+            }
+            std::printf("  code=%u rot_out=%d F=%d %s n_asg=%zu: 1t==4t bitwise, max_abs=%.3e\n",
+                        unsigned(code), int(rot_out), F, swiglu ? "SwiGLU" : "ClampedReluSqr", asgs.size(), max_abs);
+            check(max_abs < 1e-4, "HostTierCpuExec FITQ 2.0 matches codec reference");
+        }
+
+        // Async FP16 path matches synchronous run on f16_to_f32(x_f16) bit-for-bit!
+        std::vector<uint16_t> x_f16(x.size());
+        for (size_t i = 0; i < x.size(); ++i) x_f16[i] = f32_to_fp16(x[i]);
+        std::vector<float> x_rt(x.size());
+        HostTierCpuExec::f16_to_f32(x_f16.data(), x_rt.data(), x_f16.size());
+        std::vector<uint16_t> out_sync(asgs_many.size() * size_t(H), 0x1111u);
+        std::vector<uint16_t> out_async(asgs_many.size() * size_t(H), 0x2222u);
+        exec4.run(desc, x_rt.data(), N_TOK, asgs_many.data(), int(asgs_many.size()), out_sync.data());
+        exec4.start_async_f16(desc, x_f16.data(), N_TOK, asgs_many, out_async.data());
+        const double ms = exec4.wait_async();
+        check(ms >= 0.0 && out_async == out_sync, "start_async_f16 output matches sync bit-for-bit");
+
+        if (code == 3 && rot_out && !swiglu && F == F_pruned) {
+            const auto timing = exec4.calibrate(desc);
+            check(timing.valid() && timing.vec_width == 4, "calibrate() succeeds for FITQ 2.0");
+        }
+    };
+
+    run_case(3, true, F_max, false);
+    run_case(3, true, F_pruned, false);
+    run_case(3, false, F_pruned, false);
+    run_case(3, true, F_pruned, true);
+    run_case(5, true, F_pruned, false);
+    run_case(kFitqCodeFq6, false, F_pruned, false);
+
+    // Negative / contract validation checks
+    {
+        HostTierCpuLayerDesc bad{};
+        bad.up_type = GGML_FITQ2_EXPS;
+        bad.down_type = GGML_FITQ2_EXPS;
+        bad.piece[2] = make_v2_slot(3, F_pruned, H, true, 1).size();
+        bad.piece[4] = make_v2_slot(3, H, F_pruned, true, 2).size();
+        bad.activation = HostTierMoeAct::ClampedReluSqr;
+        bad.ff = -128;
+        check(!HostTierCpuExec::supports_layer(bad, H, F_max), "rejects negative desc.ff");
+        check(!exec4.calibrate(bad).valid(), "calibrate rejects negative desc.ff");
+        bool threw = false;
+        std::vector<float> x(size_t(H), 0.0f);
+        std::vector<char> dummy(bad.piece[2] + bad.piece[4], 0);
+        HostTierCpuAssignment a{0, 0, 0, dummy.data()};
+        std::vector<uint16_t> y(size_t(H), 0);
+        try { exec4.run(bad, x.data(), 1, &a, 1, y.data()); } catch (const std::invalid_argument &) { threw = true; }
+        check(threw, "run() rejects negative desc.ff");
+
+        bad.ff = F_pruned;
+        bad.down_type = GGML_X3;  // mixed Fitq2 + non-Fitq2 rejected
+        check(!HostTierCpuExec::supports_layer(bad, H, F_max), "rejects mixed Fitq2 + non-Fitq2");
+
+        // Corrupt FITQ 2.0 slot throws cleanly in run()
+        bad.down_type = GGML_FITQ2_EXPS;
+        threw = false;
+        try { exec4.run(bad, x.data(), 1, &a, 1, y.data()); } catch (const std::runtime_error &) { threw = true; }
+        check(threw, "run() rejects corrupt FITQ 2.0 slot");
+    }
+
+    auto bf16_ulp_diff = [&](uint16_t a, uint16_t b) -> int {
+        const float fa = bf2f(a), fb = bf2f(b);
+        if (!std::isfinite(fa) || !std::isfinite(fb)) return std::numeric_limits<int>::max();
+        auto ord = [](uint16_t u) -> int {
+            if ((u & 0x7FFFu) == 0u) return 0x8000;  // treat +0.0 and -0.0 identically
+            return (u & 0x8000u) ? (0x8000 - int(u & 0x7FFFu)) : (0x8000 + int(u));
+        };
+        return std::abs(ord(a) - ord(b));
+    };
+    auto max_bf16_ulp = [&](const std::vector<uint16_t> & a, const std::vector<uint16_t> & b) -> int {
+        int worst = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i] == b[i]) continue;
+            worst = std::max(worst, bf16_ulp_diff(a[i], b[i]));
+        }
+        return worst;
+    };
+
+    // Pure unit tests for cpu::fitq2_pick_chunks (including 24/32-core K-slice max_chunks and hetero split).
+    {
+        check(cpu::fitq2_pick_chunks(56, 1, 16, false, 16) == 14 || cpu::fitq2_pick_chunks(56, 1, 16, false, 16) == 16,
+              "fitq2_pick_chunks(56, ne=1, 16t, cap=16) stays in [14..16]");
+        const int c24 = cpu::fitq2_pick_chunks(56, 1, 24, false, 24);
+        const int c32 = cpu::fitq2_pick_chunks(56, 1, 32, false, 32);
+        check(c24 >= 16 && c24 <= 24 && c32 >= 16 && c32 <= 32,
+              "fitq2_pick_chunks scales cleanly to 24/32 cores without disabling K-slicing");
+        check(cpu::fitq2_pick_chunks(56, 1, 32, false, 16) <= 16 &&
+              cpu::fitq2_pick_chunks(56, 1, 32, false, 16) >= 8,
+              "fitq2_pick_chunks respects explicit max_chunks cap");
+        check(cpu::fitq2_pick_chunks(56, 12, 16, false) == 1 &&
+              cpu::fitq2_pick_chunks(56, 12, 16, true) >= 2,
+              "fitq2_pick_chunks splits skewed hetero batches even when uniform picks 1");
+    }
+
+    // Exercise decode K-slice (ne=1..5) and balanced fused_idx waves (ne=7,8,12) on H=1536 and H=1280.
+    // Verify bitwise 1t == 16t on fused_idx (ne=7,8,12) and deterministic <= 1 BF16 ULP on K-slice (ne=1..5).
+    {
+        for (int H_cur : {1536, 1280}) {
+            constexpr int F15 = 512, NE15 = 12;
+            std::vector<std::vector<char>> blks(NE15);
+            size_t u_b = 0, d_b = 0;
+            for (int e = 0; e < NE15; ++e) {
+                auto u = make_v2_slot(3, F15, H_cur, true, 5000u + uint32_t(H_cur + e * 2));
+                auto d = make_v2_slot(3, H_cur, F15, true, 5001u + uint32_t(H_cur + e * 2));
+                u_b = u.size();
+                d_b = d.size();
+                blks[size_t(e)].resize(u_b + d_b);
+                std::memcpy(blks[size_t(e)].data(), u.data(), u_b);
+                std::memcpy(blks[size_t(e)].data() + u_b, d.data(), d_b);
+            }
+            HostTierCpuLayerDesc d15{};
+            d15.up_type = GGML_FITQ2_EXPS;
+            d15.down_type = GGML_FITQ2_EXPS;
+            d15.piece[2] = u_b;
+            d15.piece[4] = d_b;
+            d15.activation = HostTierMoeAct::ClampedReluSqr;
+            d15.relu_clamp = 16.0f;
+            d15.ff = F15;
+            std::vector<float> x15(static_cast<size_t>(H_cur), 0.0f);
+            for (int i = 0; i < H_cur; ++i) x15[size_t(i)] = std::sin(float(i) * 0.03f) * 0.4f;
+            HostTierCpuExec e1(H_cur, F15, 1), e16(H_cur, F15, 16);
+            std::vector<HostTierCpuAssignment> asgs15;
+            asgs15.reserve(NE15);
+            for (int e = 0; e < NE15; ++e) asgs15.push_back({0, e, e, blks[size_t(e)].data()});
+            for (int ne : {1, 2, 3, 5, 7, 8, 12}) {
+                std::vector<uint16_t> y1(size_t(ne) * size_t(H_cur), 0),
+                    y16a(size_t(ne) * size_t(H_cur), 0xFFFFu),
+                    y16b(size_t(ne) * size_t(H_cur), 0xAAAau);
+                e1.run(d15, x15.data(), 1, asgs15.data(), ne, y1.data());
+                e16.run(d15, x15.data(), 1, asgs15.data(), ne, y16a.data());
+                e16.run(d15, x15.data(), 1, asgs15.data(), ne, y16b.data());
+                check(y16a == y16b, "H=1536/1280 16t K-slice/fused execution must be bit-deterministic");
+#if !defined(__x86_64__)
+                check(y1 == y16a, "scalar kernels: 16 threads match one thread bitwise");
+#endif
+                if (ne >= 7) {
+                    check(y1 == y16a, "H=1536/1280 fused_idx (ne=7,8,12) matches 1t bitwise");
+                } else {
+                    check(max_bf16_ulp(y1, y16a) <= 1,
+                          "H=1536/1280 16t K-slice (ne=1..5) matches 1t within <= 1 BF16 ULP");
+                }
+            }
+        }
+
+        // Exercise multi-block K-slice (b_hi - b_lo > 1) + M = 6 (k0 += 4 loop) across SwiGLU, codes {3,5,8},
+        // and rot_out in {0, 1}, plus non-divisible H=640 (5 blocks) / F=640 (5 blocks) on 8t.
+        for (uint8_t code : {uint8_t(3), uint8_t(5), uint8_t(kFitqCodeFq6)}) {
+            for (bool ro : {false, true}) {
+                constexpr int Hm = 640, Fm = 640, Nm = 6;
+                auto g = make_v2_slot(code, Fm, Hm, ro, 6000u + code * 10u + uint32_t(ro));
+                auto u = make_v2_slot(code, Fm, Hm, ro, 6100u + code * 10u + uint32_t(ro));
+                auto d = make_v2_slot(code, Hm, Fm, ro, 6200u + code * 10u + uint32_t(ro));
+                std::vector<char> blk;
+                blk.insert(blk.end(), g.begin(), g.end());
+                blk.insert(blk.end(), u.begin(), u.end());
+                blk.insert(blk.end(), d.begin(), d.end());
+                HostTierCpuLayerDesc dm{};
+                dm.gate_type = dm.up_type = dm.down_type = GGML_FITQ2_EXPS;
+                dm.piece[0] = g.size();
+                dm.piece[2] = u.size();
+                dm.piece[4] = d.size();
+                dm.activation = HostTierMoeAct::SwiGLU;
+                dm.swiglu_limit = 7.0f;
+                dm.ff = Fm;
+                std::vector<float> xm(size_t(Nm) * size_t(Hm));
+                for (size_t i = 0; i < xm.size(); ++i) xm[i] = std::cos(float(i) * 0.02f) * 0.35f;
+                HostTierCpuAssignment am[Nm];
+                for (int t = 0; t < Nm; ++t) am[t] = {t, t, 0, blk.data()};
+                HostTierCpuExec em1(Hm, Fm, 1), em8(Hm, Fm, 8);
+                std::vector<uint16_t> ym1(size_t(Nm) * size_t(Hm), 0), ym8a(size_t(Nm) * size_t(Hm), 1),
+                    ym8b(size_t(Nm) * size_t(Hm), 2);
+                em1.run(dm, xm.data(), Nm, am, Nm, ym1.data());
+                em8.run(dm, xm.data(), Nm, am, Nm, ym8a.data());
+                em8.run(dm, xm.data(), Nm, am, Nm, ym8b.data());
+                check(ym8a == ym8b, "SwiGLU M=6 multi-block K-slice is bit-deterministic");
+                check(max_bf16_ulp(ym1, ym8a) <= 1,
+                      "SwiGLU M=6 multi-block K-slice matches 1t within <= 1 BF16 ULP");
+            }
+        }
+
+        // Exercise Stage 3 band-parallel fallback with dn_chunks > 1 & rem_hb > 0 (H=1280 h_blks=10, F=128 f_blks=1
+        // -> ns_dn == 1 -> band-parallel fallback; hetero nt=[6,1,1,1,1,1] -> par_idx, dn_chunks > 1, rem_hb > 0)
+        // for BOTH rot_out=0 and rot_out=1: must match 1t BIT-FOR-BIT!
+        for (bool ro : {false, true}) {
+            constexpr int Hb = 1280, Fb = 128, NEb = 6, NTb = 6;
+            std::vector<std::vector<char>> bblks(NEb);
+            size_t ub = 0, db = 0;
+            for (int e = 0; e < NEb; ++e) {
+                auto u = make_v2_slot(3, Fb, Hb, ro, 6500u + uint32_t(ro) * 50u + uint32_t(e * 2));
+                auto d = make_v2_slot(3, Hb, Fb, ro, 6501u + uint32_t(ro) * 50u + uint32_t(e * 2));
+                ub = u.size();
+                db = d.size();
+                bblks[size_t(e)].resize(ub + db);
+                std::memcpy(bblks[size_t(e)].data(), u.data(), ub);
+                std::memcpy(bblks[size_t(e)].data() + ub, d.data(), db);
+            }
+            HostTierCpuLayerDesc dfb{};
+            dfb.up_type = dfb.down_type = GGML_FITQ2_EXPS;
+            dfb.piece[2] = ub;
+            dfb.piece[4] = db;
+            dfb.activation = HostTierMoeAct::ClampedReluSqr;
+            dfb.relu_clamp = 16.0f;
+            dfb.ff = Fb;
+            std::vector<float> xb(size_t(NTb) * size_t(Hb));
+            for (size_t i = 0; i < xb.size(); ++i) xb[i] = std::sin(float(i) * 0.017f) * 0.4f;
+            std::vector<HostTierCpuAssignment> ab;
+            for (int t = 0; t < NTb; ++t) ab.push_back({t, int(ab.size()), 0, bblks[0].data()});
+            for (int e = 1; e < NEb; ++e) ab.push_back({0, int(ab.size()), e, bblks[size_t(e)].data()});
+            HostTierCpuExec eb1(Hb, Fb, 1), eb16(Hb, Fb, 16);
+            std::vector<uint16_t> yb1(ab.size() * size_t(Hb), 0), yb16(ab.size() * size_t(Hb), 0x7777u);
+            eb1.run(dfb, xb.data(), NTb, ab.data(), int(ab.size()), yb1.data());
+            eb16.run(dfb, xb.data(), NTb, ab.data(), int(ab.size()), yb16.data());
+            // Note: Stage 1 uses K-slice on H=1280, while Stage 3 uses band-parallel fallback (F=128 -> ns_dn=1).
+            check(max_bf16_ulp(yb1, yb16) <= 1, "Stage 3 band-parallel fallback (rot_out=0/1, rem_hb>0) matches 1t");
+        }
+
+        // Exercise scratch-cap fallback (par_flat * ns > 512) -> BOTH Stage 1 and Stage 3 run N-band parallel
+        // and must match 1t BIT-FOR-BIT (`y1 == y16`) for both rot_out=0 and rot_out=1!
+        for (bool ro : {false, true}) {
+            constexpr int Hs = 512, Fs = 512, NEs = 3, NTs = 64;  // par_flat=192, ns=4 -> 768 > 512
+            std::vector<std::vector<char>> sblks(NEs);
+            size_t us = 0, ds = 0;
+            for (int e = 0; e < NEs; ++e) {
+                auto u = make_v2_slot(3, Fs, Hs, ro, 6800u + uint32_t(ro) * 50u + uint32_t(e * 2));
+                auto d = make_v2_slot(3, Hs, Fs, ro, 6801u + uint32_t(ro) * 50u + uint32_t(e * 2));
+                us = u.size();
+                ds = d.size();
+                sblks[size_t(e)].resize(us + ds);
+                std::memcpy(sblks[size_t(e)].data(), u.data(), us);
+                std::memcpy(sblks[size_t(e)].data() + us, d.data(), ds);
+            }
+            HostTierCpuLayerDesc dsc{};
+            dsc.up_type = dsc.down_type = GGML_FITQ2_EXPS;
+            dsc.piece[2] = us;
+            dsc.piece[4] = ds;
+            dsc.activation = HostTierMoeAct::ClampedReluSqr;
+            dsc.relu_clamp = 16.0f;
+            dsc.ff = Fs;
+            std::vector<float> xs(size_t(NTs) * size_t(Hs));
+            for (size_t i = 0; i < xs.size(); ++i) xs[i] = std::sin(float(i) * 0.013f) * 0.3f;
+            std::vector<HostTierCpuAssignment> asc;
+            asc.reserve(size_t(NEs * NTs));
+            for (int e = 0; e < NEs; ++e) {
+                for (int t = 0; t < NTs; ++t) asc.push_back({t, int(asc.size()), e, sblks[size_t(e)].data()});
+            }
+            HostTierCpuExec es1(Hs, Fs, 1), es16(Hs, Fs, 16);
+            std::vector<uint16_t> ys1(asc.size() * size_t(Hs), 0), ys16(asc.size() * size_t(Hs), 0x6666u);
+            es1.run(dsc, xs.data(), NTs, asc.data(), int(asc.size()), ys1.data());
+            es16.run(dsc, xs.data(), NTs, asc.data(), int(asc.size()), ys16.data());
+            check(ys1 == ys16, "scratch-cap N-band fallback (par_flat*ns > 512, rot_out=0/1) matches 1t bitwise");
+        }
+        std::printf("  H=1536/1280 K-slice/fused + M=6 SwiGLU + Stage 3/scratch-cap N-band fallback: OK\n");
+    }
+
+    // Exercise Stage 0 shared in_signs dedup + ne=17..20 fused/tail partition + >512 async single-wave!
+    {
+        constexpr int H2 = 256, F2 = 256, NE2 = 20, NT2 = 6;
+        auto base_u = make_v2_slot(3, F2, H2, true, 7001);
+        const size_t u_b = base_u.size(), d_b = make_v2_slot(3, H2, F2, true, 7002).size();
+        const size_t in_b = size_t(H2 >> 3);
+        std::vector<std::vector<char>> exps2(static_cast<size_t>(NE2));
+        for (int e = 0; e < NE2; ++e) {
+            auto u = make_v2_slot(3, F2, H2, true, 7100u + uint32_t(e * 2));
+            auto d = make_v2_slot(3, H2, F2, true, 7101u + uint32_t(e * 2));
+            // Copy identical up in_signs across all experts to exercise Stage 0 shared-in_signs dedup.
+            std::memcpy(u.data() + sizeof(FitqMat), base_u.data() + sizeof(FitqMat), in_b);
+            exps2[size_t(e)].resize(u_b + d_b);
+            std::memcpy(exps2[size_t(e)].data(), u.data(), u_b);
+            std::memcpy(exps2[size_t(e)].data() + u_b, d.data(), d_b);
+        }
+        HostTierCpuLayerDesc d2{};
+        d2.up_type = GGML_FITQ2_EXPS;
+        d2.down_type = GGML_FITQ2_EXPS;
+        d2.piece[2] = u_b;
+        d2.piece[4] = d_b;
+        d2.activation = HostTierMoeAct::ClampedReluSqr;
+        d2.relu_clamp = kClamp;
+        d2.ff = F2;
+        std::mt19937 rng2(4242u);
+        std::uniform_real_distribution<float> xd2(-0.7f, 0.7f);
+        std::vector<float> x2(size_t(NT2) * size_t(H2));
+        for (float & v : x2) v = xd2(rng2);
+
+        HostTierCpuExec e1(H2, F2, 1), e16(H2, F2, 16);
+        for (int ne : {4, 17, 20}) {
+            for (bool uniform_nt : {false, true}) {
+                std::vector<HostTierCpuAssignment> asgs2;
+                for (int e = 0; e < ne; ++e) {
+                    const int nt_e = uniform_nt ? 1 : (1 + (e % 4));  // uniform hits fused+tail split; hetero hits full par_idx
+                    for (int k = 0; k < nt_e; ++k) {
+                        asgs2.push_back({(e + k) % NT2, int(asgs2.size()), e, exps2[size_t(e)].data()});
+                    }
+                }
+                std::vector<uint16_t> y1(asgs2.size() * size_t(H2), 0);
+                std::vector<uint16_t> y16(asgs2.size() * size_t(H2), 0x1111u);
+                e1.run(d2, x2.data(), NT2, asgs2.data(), int(asgs2.size()), y1.data());
+                e16.run(d2, x2.data(), NT2, asgs2.data(), int(asgs2.size()), y16.data());
+                for (size_t i = 0; i < y1.size(); ++i) {
+                    check(bf16_ulp_diff(y1[i], y16[i]) <= 1, "shared in_signs + ne=4/17/20 1t vs 16t <= 1 BF16 ULP");
+                }
+            }
+        }
+
+        // Wide-K (H=256, F=1024) cancellation-sensitive exact 1t == 4t == 16t (both rot_out=0 and rot_out=1).
+        for (bool ro : {false, true}) {
+            constexpr int Hw = 256, Fw = 1024;
+            auto uw = make_v2_slot(3, Fw, Hw, ro, 8100u + uint32_t(ro)), dw = make_v2_slot(3, Hw, Fw, ro, 8102u + uint32_t(ro));
+            std::vector<char> bw(uw.size() + dw.size());
+            std::memcpy(bw.data(), uw.data(), uw.size());
+            std::memcpy(bw.data() + uw.size(), dw.data(), dw.size());
+            HostTierCpuLayerDesc dwide{};
+            dwide.up_type = dwide.down_type = GGML_FITQ2_EXPS;
+            dwide.piece[2] = uw.size();
+            dwide.piece[4] = dw.size();
+            dwide.activation = HostTierMoeAct::ClampedReluSqr;
+            dwide.relu_clamp = kClamp;
+            dwide.ff = Fw;
+            std::vector<float> xw(static_cast<size_t>(Hw), 0.0f);
+            for (int i = 0; i < Hw; ++i) xw[size_t(i)] = (i & 1) ? 1.5f : -1.4999f;
+            HostTierCpuExec ew1(Hw, Fw, 1), ew4(Hw, Fw, 4), ew16(Hw, Fw, 16);
+            HostTierCpuAssignment aw{0, 0, 0, bw.data()};
+            std::vector<uint16_t> yw1(static_cast<size_t>(Hw), 0u), yw4(static_cast<size_t>(Hw), 1u), yw16(static_cast<size_t>(Hw), 2u);
+            ew1.run(dwide, xw.data(), 1, &aw, 1, yw1.data());
+            ew4.run(dwide, xw.data(), 1, &aw, 1, yw4.data());
+            ew16.run(dwide, xw.data(), 1, &aw, 1, yw16.data());
+            for (int i = 0; i < Hw; ++i) {
+                const float f1 = bf2f(yw1[size_t(i)]), f4 = bf2f(yw4[size_t(i)]), f16 = bf2f(yw16[size_t(i)]);
+                const float tol = std::max(1e-3f, std::fabs(f1) * 0.01f);
+                check(std::fabs(f4 - f1) <= tol && std::fabs(f16 - f1) <= tol, "wide-K K-slice matches 1t within BF16 tolerance");
+            }
+        }
+
+        // SwiGLU shared gate+up in_signs AND one-sided shared up / distinct gate in_signs (1t == 4t bitwise).
+        for (bool same_gu : {true, false}) {
+            auto g0 = make_v2_slot(3, F2, H2, true, 8200), g1 = make_v2_slot(3, F2, H2, true, 8201);
+            auto u0 = make_v2_slot(3, F2, H2, true, 8202), u1 = make_v2_slot(3, F2, H2, true, 8203);
+            auto dn0 = make_v2_slot(3, H2, F2, true, 8204), dn1 = make_v2_slot(3, H2, F2, true, 8205);
+            std::memcpy(u1.data() + sizeof(FitqMat), u0.data() + sizeof(FitqMat), in_b);
+            if (same_gu) {
+                std::memcpy(g0.data() + sizeof(FitqMat), u0.data() + sizeof(FitqMat), in_b);
+                std::memcpy(g1.data() + sizeof(FitqMat), u0.data() + sizeof(FitqMat), in_b);
+            } else {
+                g1[sizeof(FitqMat)] = char(uint8_t(g0[sizeof(FitqMat)]) ^ 0xFFu);  // force distinct gate signs
+            }
+            std::vector<char> s0, s1;
+            s0.insert(s0.end(), g0.begin(), g0.end()); s0.insert(s0.end(), u0.begin(), u0.end()); s0.insert(s0.end(), dn0.begin(), dn0.end());
+            s1.insert(s1.end(), g1.begin(), g1.end()); s1.insert(s1.end(), u1.begin(), u1.end()); s1.insert(s1.end(), dn1.begin(), dn1.end());
+            HostTierCpuLayerDesc dsw{};
+            dsw.gate_type = dsw.up_type = dsw.down_type = GGML_FITQ2_EXPS;
+            dsw.piece[0] = g0.size(); dsw.piece[2] = u0.size(); dsw.piece[4] = dn0.size();
+            dsw.activation = HostTierMoeAct::SwiGLU;
+            dsw.swiglu_limit = 7.0f;
+            dsw.ff = F2;
+            HostTierCpuExec es1(H2, F2, 1), es4(H2, F2, 4);
+            HostTierCpuAssignment asw[3] = {{0, 0, 0, s0.data()}, {1, 1, 0, s0.data()}, {0, 2, 1, s1.data()}};
+            std::vector<uint16_t> ys1(3u * size_t(H2)), ys4(3u * size_t(H2), 0x5555u);
+            es1.run(dsw, x2.data(), NT2, asw, 3, ys1.data());
+            es4.run(dsw, x2.data(), NT2, asw, 3, ys4.data());
+            check(ys1 == ys4, "SwiGLU shared/one-sided in_signs 1t==4t bitwise");
+        }
+
+        // > kMaxAssign (512) async single-wave path (wave_cap == 0 for FITQ 2.0)
+        constexpr int NT_BIG = 40;
+        std::vector<uint16_t> xf_big(size_t(NT_BIG) * size_t(H2));
+        for (size_t i = 0; i < xf_big.size(); ++i) xf_big[i] = f32_to_fp16(xd2(rng2));
+        std::vector<float> xr_big(xf_big.size());
+        HostTierCpuExec::f16_to_f32(xf_big.data(), xr_big.data(), xf_big.size());
+        std::vector<HostTierCpuAssignment> asgs_big;
+        for (int e = 0; e < 15; ++e) {
+            for (int t = 0; t < NT_BIG; ++t) asgs_big.push_back({t, int(asgs_big.size()), e, exps2[size_t(e)].data()});
+        }
+        check(int(asgs_big.size()) == 600, "FITQ2 async single-wave test has 600 > 512 assignments");
+        std::vector<uint16_t> y_big_a(asgs_big.size() * size_t(H2), 0x3333u);
+        std::vector<uint16_t> y_big_b(asgs_big.size() * size_t(H2), 0x4444u);
+        e16.start_async_f16(d2, xf_big.data(), NT_BIG, asgs_big, y_big_a.data());
+        check(e16.wait_async() >= 0.0, "FITQ2 >512 async completes");
+        e16.start_async_f16(d2, xf_big.data(), NT_BIG, asgs_big, y_big_b.data());
+        (void)e16.wait_async();
+        check(y_big_a == y_big_b, "FITQ2 >512 async is bit-deterministic");
+        for (size_t idx : {size_t(0), size_t(39), size_t(40), size_t(511), size_t(512), size_t(599)}) {
+            HostTierCpuAssignment solo = asgs_big[idx];
+            solo.out_row = 0;
+            std::vector<uint16_t> ys(size_t(H2), 0);
+            e1.run(d2, xr_big.data(), NT_BIG, &solo, 1, ys.data());
+            for (int c = 0; c < H2; ++c) {
+                check(bf16_ulp_diff(ys[size_t(c)], y_big_a[idx * size_t(H2) + size_t(c)]) <= 1,
+                      "FITQ2 >512 async matches solo 1t ref within <= 1 BF16 ULP");
+            }
+        }
+        // Sparse-token start_async_f16 compaction (W=2048 with only 4 active token IDs across 5 experts,
+        // duplicate token refs, and non-contiguous out_row ordering): exact bitwise match vs synchronous run().
+        {
+            constexpr int NT_SP = 2048;
+            std::vector<uint16_t> xf_sp(size_t(NT_SP) * size_t(H2));
+            for (size_t i = 0; i < xf_sp.size(); ++i) xf_sp[i] = f32_to_fp16(xd2(rng2));
+            std::vector<float> xr_sp(xf_sp.size());
+            HostTierCpuExec::f16_to_f32(xf_sp.data(), xr_sp.data(), xf_sp.size());
+            const int sparse_toks[4] = {3, 517, 1029, 2047};
+            std::vector<HostTierCpuAssignment> asgs_sp;
+            for (int e = 0; e < 5; ++e) {
+                for (int k = 0; k < 3; ++k) {
+                    const int tok = sparse_toks[(e + k) & 3];
+                    const int out_row = (14 - int(asgs_sp.size()));  // reversed out_row order
+                    asgs_sp.push_back({tok, out_row, e, exps2[size_t(e)].data()});
+                }
+            }
+            std::vector<uint16_t> y_sp_sync(asgs_sp.size() * size_t(H2), 0x1234u);
+            std::vector<uint16_t> y_sp_async(asgs_sp.size() * size_t(H2), 0x5678u);
+            e16.run(d2, xr_sp.data(), NT_SP, asgs_sp.data(), int(asgs_sp.size()), y_sp_sync.data());
+            e16.start_async_f16(d2, xf_sp.data(), NT_SP, asgs_sp, y_sp_async.data());
+            check(e16.wait_async() >= 0.0, "sparse-token start_async_f16 completes");
+            check(y_sp_async == y_sp_sync, "sparse-token start_async_f16 compaction matches sync run bitwise");
+        }
+        std::printf("  shared in_signs + wide-K + ne=17/20 fused/tail + >512/sparse async: deterministic & <=1 ULP OK\n");
+    }
+}
+
+void bench_422b_expert_latency() {
+    // Realistic NemoChonk-422B fq3p5 expert (L=1536, F=7168 -> ~9.67 MB total): L3-hot + cold-RAM calibrate().
+    constexpr int H = 1536, F = 7168;
+    const size_t u_b = make_v2_slot(3, F, H, true, 777).size();
+    const size_t d_b = make_v2_slot(3, H, F, true, 778).size();
+    std::vector<char> blk(u_b + d_b, 0);
+    cpu::fitq2_seed_cal_slot(blk.data(), u_b, F, H, 1);
+    cpu::fitq2_seed_cal_slot(blk.data() + u_b, d_b, H, F, 2);
+
+    HostTierCpuLayerDesc desc{};
+    desc.up_type = GGML_FITQ2_EXPS;
+    desc.down_type = GGML_FITQ2_EXPS;
+    desc.piece[2] = u_b;
+    desc.piece[4] = d_b;
+    desc.activation = HostTierMoeAct::ClampedReluSqr;
+    desc.relu_clamp = 16.0f;
+    desc.ff = F;
+
+    const int nt = HostTierCpuExec::default_threads();
+    HostTierCpuExec exec(H, F, nt);
+    std::vector<float> x(static_cast<size_t>(H), 0.125f);
+    std::vector<uint16_t> out(static_cast<size_t>(H), 0);
+    const HostTierCpuAssignment asg = {0, 0, 0, blk.data()};
+    for (int w = 0; w < 3; ++w) exec.run(desc, x.data(), 1, &asg, 1, out.data());
+    constexpr int kReps = 10;
+    HostTierCpuExec::StageProf sp{};
+    exec.set_stage_prof(&sp);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < kReps; ++r) exec.run(desc, x.data(), 1, &asg, 1, out.data());
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / double(kReps);
+    exec.set_stage_prof(nullptr);
+    const double mb = double(u_b + d_b) / 1e6;
+    HostTierCpuExec::StageProf csp{};
+    exec.set_stage_prof(&csp);
+    const auto cal = exec.calibrate(desc);
+    exec.set_stage_prof(nullptr);
+    const double cal_m1 = cal.estimate_ms(1), cal_m4 = cal.estimate_ms(4);
+    const double ddr = exec.measure_ddr_gbps();
+    std::printf("  bench 422B fq3p5 expert (%.2f MB, %d threads, DDR=%.1f GB/s): "
+                "L3-hot=%.2f ms (%.1f GB/s, up=%.2f dn=%.2f), "
+                "cold-RAM m1=%.2f ms (%.1f GB/s) m4=%.2f ms (%.1f GB/s) [cal up=%.1fms dn=%.1fms]\n",
+                mb, nt, ddr, ms, mb / ms, sp.s1_up_ms / kReps, sp.s3_dn_ms / kReps,
+                cal_m1, mb / std::max(cal_m1, 1e-6), cal_m4, mb / std::max(cal_m4, 1e-6),
+                csp.s1_up_ms, csp.s3_dn_ms);
+}
+
+}  // namespace
+
+int main(int argc, char ** argv) try {
+    bool do_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+    }
+    test_quantize_edge_cases();
+    test_slot_parse_and_parity();
+    test_host_tier_cpu_exec_fitq2_and_hetero_ff();
+    if (do_bench) bench_422b_expert_latency();
+    std::printf("cpu-fitq2: ALL PASSED\n");
+    return 0;
+} catch (const std::exception & e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
+}

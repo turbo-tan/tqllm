@@ -104,16 +104,32 @@ int main() {
     nemochonk_plan_image_grid(60000, 60000, 14, 2, 1540, 3080, bw, bh);
     ok(bw >= 28 && bh >= 28 && bw <= 1540 && bh <= 1540 && nemochonk_image_token_count(bh, bw, 14, 2) <= 3080,
        "nemochonk 60000x60000 image plans safely without overflow");
-    const NemoChonkVisionShape nc_sh{2048, 6144, 14, 3072, 2, 1024};
+    const NemoChonkVisionShape nc_sh{2048, 6144, 14, 3072, 2};
     const auto nc_b = nemochonk_vision_buffers(nc_sh, 52, 52);  // 728x728
-    ok(nc_b.total() == nc_b.layer_w + nc_b.small_w + nc_b.cols + nc_b.pos + nc_b.x + nc_b.t + nc_b.qkv +
-                       nc_b.a + nc_b.g + nc_b.u + nc_b.h + nc_b.s + nc_b.out,
+    ok(nc_b.total() == nc_b.layer_w + nc_b.small_w + nc_b.pos + nc_b.x + nc_b.work + nc_b.out,
        "nemochonk buffer total is the sum of all transient device buffers");
+    ok(nc_b.layer_w == 218103808u && nc_b.layer_slot_stride == 109051904u && nc_b.work == 58720256u,
+       "nemochonk 728x728 exact double-buffered layer_w and aliased work sizes");
     ok(nemochonk_vision_encode_need(nc_sh, 52, 52) == nc_b.total() + 2 * nc_b.out + kVisionMarginBytes,
        "nemochonk need includes streaming layer buffer, scratch, output copies, and margin");
     ok(nemochonk_vision_encode_need(nc_sh, 0, 0) == kVisionMarginBytes, "nemochonk empty image needs only margin");
     ok(nemochonk_vision_encode_need(nc_sh, 110, 110) >= nemochonk_vision_encode_need(nc_sh, 52, 52),
        "nemochonk need grows monotonically with patch grid");
+    const NemoChonkVisionShape nc_422b{2048, 6144, 14, 5632, 2};
+    const auto nc_1540 = nemochonk_vision_buffers(nc_422b, 110, 110);  // max 1540x1540 (N=12100, 3080 tokens)
+    const auto nc_chart = nemochonk_vision_buffers(nc_422b, 104, 72);  // 1908 rows (N=7488)
+    ok(nc_1540.work == 198246400u && nc_1540.total() < 600 * MB,
+       "nemochonk 422B 1540x1540 transient VRAM stays under 600 MiB");
+    ok(nc_chart.total() < 550 * MB && nemochonk_vision_encode_need(nc_422b, 104, 72) < 700 * MB,
+       "nemochonk 422B 1908-token image stays under 700 MiB (fits inside 768 MiB keep_free)");
+    // Edge shapes: proj > D dominating layer_w/work_proj, N < 2048 vs N > 2048, ny == 1, invalid overflow dims
+    const NemoChonkVisionShape nc_wide_proj{128, 256, 2, 1024, 2};
+    const auto nc_wp = nemochonk_vision_buffers(nc_wide_proj, 4, 2);
+    ok(nc_wp.layer_slot_stride == vis_align256(1024u * 1024u * 2u) &&
+           nc_wp.work_proj_buf1_off == vis_align256(2u * 1024u * 4u) && nc_wp.out == 3u * 1024u * 4u,
+       "nemochonk planner handles proj > D and ny == 1 cleanly");
+    const auto nc_ovf = nemochonk_vision_buffers({1 << 29, 4, 1, 4, 4}, 4, 4);
+    ok(nc_ovf.total() == 0u, "nemochonk planner rejects out-of-range dimensions without wrapping");
 
     // Host-RAM vision cache auto sizing + explicit override (#265.1)
     constexpr size_t GB = size_t(1) << 30;

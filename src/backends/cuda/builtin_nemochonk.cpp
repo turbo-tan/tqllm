@@ -11,6 +11,7 @@
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_plan.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 
@@ -42,7 +43,7 @@ void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkCon
     for (int v : {cfg.n_layer, cfg.hidden, cfg.hc_mult, cfg.n_head, cfg.n_kv_head, cfg.head_dim,
                   cfg.idx_n_head, cfg.idx_head_dim, cfg.idx_top_k, cfg.gdp_n_head, cfg.gdp_dk, cfg.gdp_dv,
                   cfg.gdp_conv_k, cfg.gdp_r, cfg.n_expert, cfg.n_expert_used, cfg.n_expert_shared,
-                  cfg.moe_latent_dim, cfg.ff_dense_default, cfg.ff_exp_default, cfg.vocab,
+                  cfg.moe_latent_dim, cfg.ff_dense_default, cfg.ff_exp_default, cfg.ff_shared, cfg.mtp_ff_exp, cfg.vocab,
                   cfg.expert_weights_norm ? 1 : 0, cfg.router_bias_on_logits ? 1 : 0,
                   cfg.gdp_v_hr_order ? 1 : 0, cfg.gdp_beta_hr_order ? 1 : 0,
                   cfg.mtp_blk_layout ? 1 : 0,
@@ -146,8 +147,10 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
                  ? host_tier_partial_ram(est_host_tier, size_t(plan.host_expert_bytes),
                                          size_t(nemochonk_vram_in_host_bytes(est_vram_exp, plan.routed_expert_bytes, plan.host_expert_bytes)))
                  : (size_t(plan.host_expert_bytes) > shared_host_avail));
+        const bool fitq2_experts = std::any_of(g.tensors.begin(), g.tensors.end(),
+                                               [](const auto & kv) { return kv.second.type == GGML_FITQ2_EXPS; });
         std::vector<uint64_t> cost =
-            nemochonk_split_costs(plan, total_budget, nemochonk_mtp_vram_spread(expect_nvme_spill));
+            nemochonk_split_costs(plan, total_budget, nemochonk_mtp_vram_spread(expect_nvme_spill, fitq2_experts));
         if (!cost.empty()) cost.back() += plan.head_bytes;
         const auto ranges = agree_split(*comm, cost, fixed, fr, o.split_at);
         const LayerRange range = ranges[size_t(comm->rank())];

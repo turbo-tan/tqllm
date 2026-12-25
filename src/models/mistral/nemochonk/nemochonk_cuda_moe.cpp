@@ -34,10 +34,7 @@ struct CpuLanePinGuard {
     }
 };
 
-bool nc_trace_on() {
-    static const bool on = debug_on("nc_place_trace");
-    return on;
-}
+bool nc_trace_on() { return NemoChonkCuda::graph_trace_on(); }
 
 uint64_t trace_hash(const void * p, size_t bytes) {
     uint64_t h = 1469598103934665603ull;
@@ -54,27 +51,186 @@ std::string trace_ids(std::vector<int> v) {
     return o;
 }
 
-}  // namespace
-
-void NemoChonkCuda::project_2mat_experts(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
-                                         int n, int topk, __nv_bfloat16 * out_b) {
-    const int F = cfg.ff_exp_default;
-    const int L = cfg.moe_latent_dim;
-    u.fmt->expert_matvec(u, xh, expert_up_b, F, slot_ids, n, topk, /*per_expert_input=*/false, s());
-    nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, n * topk * F, cfg.relu_clamp, s());
-    d.fmt->expert_matvec(d, expert_act_h, out_b, L, slot_ids, n, topk, /*per_expert_input=*/true, s());
+int build_dedup_maps(const std::vector<int> & slot_ids, const std::vector<int> & asg_ids,
+                     int topk, int * hg, int * hd) {
+    const int ng = int(slot_ids.size());
+    int n_groups = 0;
+    for (int i = 0; i < ng; ++i) {
+        const int slot = slot_ids[size_t(i)];
+        const int dst_asg = asg_ids[size_t(i)];
+        const int tok = dst_asg / topk;
+        int g = -1;
+        for (int j = 0; j < n_groups; ++j) {
+            int * r = hg + size_t(j) * size_t(tqllm_cuda::kDedupStride);
+            if (r[0] == slot && r[1] < tqllm_cuda::kDedupCols) { g = j; break; }
+        }
+        if (g < 0) {
+            g = n_groups++;
+            int * r_gu = hg + size_t(g) * size_t(tqllm_cuda::kDedupStride);
+            std::fill_n(r_gu, tqllm_cuda::kDedupStride, 0);
+            r_gu[0] = slot;
+            if (hd) {
+                int * r_dn = hd + size_t(g) * size_t(tqllm_cuda::kDedupStride);
+                std::fill_n(r_dn, tqllm_cuda::kDedupStride, 0);
+                r_dn[0] = slot;
+            }
+        }
+        int * r_gu = hg + size_t(g) * size_t(tqllm_cuda::kDedupStride);
+        const int c = r_gu[1]++;
+        r_gu[2 + c] = tok;
+        r_gu[2 + tqllm_cuda::kDedupCols + c] = hd ? i : dst_asg;
+        if (hd) {
+            int * r_dn = hd + size_t(g) * size_t(tqllm_cuda::kDedupStride);
+            r_dn[1] = c + 1;
+            r_dn[2 + c] = i;
+            r_dn[2 + tqllm_cuda::kDedupCols + c] = dst_asg;
+        }
+    }
+    return n_groups;
 }
 
-void NemoChonkCuda::project_2mat_experts_gemm(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
-                                              int n, int topk, int n_slots, __nv_bfloat16 * out_b,
-                                              const int * host_counts) {
-    const int F = cfg.ff_exp_default;
+}  // namespace
+
+void NemoChonkCuda::finalize_a8_workspaces(const std::vector<const WeightFormat *> & exp_fmts) {
+    const int L = cfg.moe_latent_dim, K = cfg.n_expert_used, small_n = kNemoChonkCpuSmallMax;
+    const int max_a = chunk * K;
+    const int dummy = 0;
+    for (int mi = 0; mi < n_local_moe && size_t(mi) < exp_fmts.size(); ++mi) {
+        const WeightFormat * wf = exp_fmts[size_t(mi)];
+        if (!wf || !wf->has_expert_a8()) continue;
+        const int F_mi = moe_ff_of(mi);
+        const A8ExpertRoutes r_sm{nullptr, nullptr, nullptr, small_n, K};
+        const A8ExpertRoutes r_grp{nullptr, &dummy, &dummy, chunk, K, cfg.n_expert, chunk};
+        if (size_t(mi) < moe_a8_in_desc.size() && moe_a8_in_desc[size_t(mi)].meta) {
+            a8_shared_act_bytes = std::max(a8_shared_act_bytes, wf->a8_act_bytes(L, chunk));
+        }
+        a8_exp_act_ws_bytes = std::max({a8_exp_act_ws_bytes, wf->a8_act_bytes(L, max_a),
+                                        wf->a8_act_bytes(F_mi, max_a)});
+        a8_exp_extra_ws_bytes = std::max({a8_exp_extra_ws_bytes,
+                                          wf->expert_a8_extra_bytes(F_mi, L, r_sm, false),
+                                          wf->expert_a8_extra_bytes(L, F_mi, r_sm, false),
+                                          wf->expert_a8_extra_bytes(F_mi, L, r_grp, false),
+                                          wf->expert_a8_extra_bytes(L, F_mi, r_grp, false)});
+    }
+    // Dense A8 and routed expert A8 run strictly sequentially on stream s(): unify into one buffer
+    // [a8_exp_extra_ws | a8_exp_act_ws] aliased with a8_dense_ws (eliminates prefill cudaMallocAsync churn).
+    const size_t exp_act_off = (a8_exp_extra_ws_bytes + 15u) & ~size_t(15u);
+    const size_t exp_total = exp_act_off + a8_exp_act_ws_bytes;
+    a8_dense_ws_bytes = std::max(a8_dense_ws_bytes, exp_total);
+    if (a8_dense_ws_bytes > 0) a8_dense_ws = allocate(a8_dense_ws_bytes);
+    if (a8_exp_extra_ws_bytes > 0) a8_exp_extra_ws = a8_dense_ws;
+    if (a8_exp_act_ws_bytes > 0) a8_exp_act_ws = static_cast<char *>(a8_dense_ws) + exp_act_off;
+    if (a8_shared_act_bytes > 0) a8_shared_act_buf = allocate(a8_shared_act_bytes);
+}
+
+void NemoChonkCuda::project_2mat_experts_a8(int mi, const Mat & u, const Mat & d, const float * lat_p,
+                                            const A8ExpertRoutes & routes, int act_rows, __nv_bfloat16 * out_b,
+                                            const A8Act * pre_shared, const int * host_counts) {
+    if (!lat_p) throw std::logic_error("nemochonk: A8 routed expert projection requires FP32 lat_p");
+    const int F = moe_ff_of(mi);
+    const int L = cfg.moe_latent_dim;
+    int active_a = -1;
+    if (routes.counts && host_counts) {
+        active_a = 0;
+        for (int s_i = 0; s_i < routes.slot_count; ++s_i)
+            active_a += std::min(std::max(0, host_counts[s_i]), routes.list_stride);
+        if (active_a <= 0) return;
+    }
+    const int max_up_a = (active_a > 0)
+        ? active_a
+        : (routes.counts ? std::min(routes.size(), routes.slot_count * routes.list_stride) : routes.size());
+    A8Act shared{};
+    if (pre_shared && pre_shared->q) {
+        shared = *pre_shared;
+    } else if (a8_shared_act_buf && routes.tokens > 0 &&
+               mi >= 0 && size_t(mi) < moe_a8_in_desc.size() && moe_a8_in_desc[size_t(mi)].meta) {
+        const Mat & desc = moe_a8_in_desc[size_t(mi)];
+        const size_t sb = desc.fmt->a8_act_bytes(L, routes.tokens);
+        if (sb > 0 && sb <= a8_shared_act_bytes) {
+            shared = desc.fmt->a8_act_view(a8_shared_act_buf, L, routes.tokens);
+            desc.fmt->act_a8(desc, lat_p, routes.tokens, L, shared, s());
+        }
+    }
+    A8ExpertRoutes up_routes = routes;
+    if (up_routes.counts) up_routes.host_counts = host_counts;
+    const size_t up_act_b = shared.q ? 0u : u.fmt->a8_act_bytes(L, max_up_a);
+    const size_t up_ex_b = u.fmt->expert_a8_extra_bytes(F, L, up_routes, false);
+    u.fmt->expert_gateup_a8(u, {}, F, lat_p, up_routes, {expert_up_b}, {}, /*bf16=*/true, s(),
+                            a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, up_act_b), shared,
+                            a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, up_ex_b));
+    if (active_a > 0 && active_a < act_rows / 2) {
+        nemochonk_cuda::clamped_relu_sqr_bf16_to_half_grouped(
+            expert_up_b, expert_act_h, routes.counts, routes.assignments,
+            routes.slot_count, routes.list_stride, F, cfg.relu_clamp, s());
+    } else {
+        nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, act_rows * F, cfg.relu_clamp, s());
+    }
+    A8ExpertRoutes dn_routes = up_routes;
+    if (active_a > 0) {
+        dn_routes.tokens = active_a;
+        dn_routes.topk = 1;
+    }
+    const int max_dn_a = dn_routes.counts
+        ? std::min(dn_routes.size(), dn_routes.slot_count * dn_routes.list_stride)
+        : dn_routes.size();
+    const size_t dn_act_b = d.fmt->a8_act_bytes(F, max_dn_a);
+    const size_t dn_ex_b = d.fmt->expert_a8_extra_bytes(L, F, dn_routes, false);
+    d.fmt->expert_down_a8(d, L, expert_act_h, dn_routes, {out_b}, /*bf16=*/true, s(),
+                          a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, dn_act_b),
+                          a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, dn_ex_b));
+}
+
+void NemoChonkCuda::project_2mat_experts(int mi, const Mat & u, const Mat & d, const float * lat_p, const __half * xh,
+                                         const int * slot_ids, int n, int topk, __nv_bfloat16 * out_b,
+                                         const A8Act * pre_shared) {
+    const bool u_a8 = u.fmt && u.fmt->has_expert_a8();
+    const bool d_a8 = d.fmt && d.fmt->has_expert_a8();
+    const A8ExpertRoutes routes{slot_ids, nullptr, nullptr, n, topk};
+    if (u_a8 && d_a8) {
+        project_2mat_experts_a8(mi, u, d, lat_p, routes, n * topk, out_b, pre_shared);
+        return;
+    }
+    const int F = moe_ff_of(mi);
+    const int L = cfg.moe_latent_dim;
+    if (u_a8) {
+        if (!lat_p) throw std::logic_error("nemochonk: A8 routed up projection requires FP32 lat_p");
+        A8Act shared = (pre_shared && pre_shared->q) ? *pre_shared : A8Act{};
+        const size_t up_act_b = shared.q ? 0u : u.fmt->a8_act_bytes(L, n * topk);
+        const size_t up_ex_b = u.fmt->expert_a8_extra_bytes(F, L, routes, false);
+        u.fmt->expert_gateup_a8(u, {}, F, lat_p, routes, {expert_up_b}, {}, /*bf16=*/true, s(),
+                                a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, up_act_b), shared,
+                                a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, up_ex_b));
+    } else {
+        u.fmt->expert_matvec(u, xh, expert_up_b, F, slot_ids, n, topk, /*per_expert_input=*/false, s());
+    }
+    nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, n * topk * F, cfg.relu_clamp, s());
+    if (d_a8) {
+        const size_t dn_act_b = d.fmt->a8_act_bytes(F, n * topk);
+        const size_t dn_ex_b = d.fmt->expert_a8_extra_bytes(L, F, routes, false);
+        d.fmt->expert_down_a8(d, L, expert_act_h, routes, {out_b}, /*bf16=*/true, s(),
+                              a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, dn_act_b),
+                              a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, dn_ex_b));
+    } else {
+        d.fmt->expert_matvec(d, expert_act_h, out_b, L, slot_ids, n, topk, /*per_expert_input=*/true, s());
+    }
+}
+
+void NemoChonkCuda::project_2mat_experts_gemm(int mi, const Mat & u, const Mat & d, const float * lat_p, const __half * xh,
+                                              const int * slot_ids, int n, int topk, int n_slots, __nv_bfloat16 * out_b,
+                                              const int * host_counts, const A8Act * pre_shared) {
+    const int F = moe_ff_of(mi);
     const int L = cfg.moe_latent_dim;
     if (!u.fmt || !d.fmt || !moe_slot_counts || !moe_slot_groups || n_slots <= 0 || n <= 0) {
-        project_2mat_experts(u, d, xh, slot_ids, n, topk, out_b);
+        project_2mat_experts(mi, u, d, lat_p, xh, slot_ids, n, topk, out_b, pre_shared);
         return;
     }
     tqllm_cuda::moe_group_slots(slot_ids, n * topk, n_slots, n, moe_slot_counts, moe_slot_groups, s());
+    if (u.fmt->has_expert_a8() && d.fmt->has_expert_a8()) {
+        project_2mat_experts_a8(mi, u, d, lat_p,
+                                {nullptr, moe_slot_counts, moe_slot_groups, n, topk, n_slots, n},
+                                n * topk, out_b, pre_shared, host_counts);
+        return;
+    }
     const bool u_ok = host_counts
         ? u.fmt->expert_gemm_with_host_counts(u, xh, expert_up_b, F, moe_slot_counts, host_counts,
                                               moe_slot_groups, n, n_slots, topk, /*per_expert_input=*/false, s())
@@ -94,14 +250,46 @@ void NemoChonkCuda::project_2mat_experts_gemm(const Mat & u, const Mat & d, cons
     }
 }
 
-void NemoChonkCuda::project_2mat_experts_dedup(const Mat & u, const Mat & d, const __half * xh,
+void NemoChonkCuda::project_2mat_experts_dedup(int mi, const Mat & u, const Mat & d, const float * lat_p, const __half * xh,
                                                const std::vector<int> & slot_ids, const std::vector<int> & asg_ids,
                                                int topk, int * h_gu, int * h_dn, int * h_slots, int * h_asg,
-                                               __nv_bfloat16 * out_b, int dmap_off) {
+                                               __nv_bfloat16 * out_b, int dmap_off, const A8Act * pre_shared) {
     const int ng = int(slot_ids.size());
     if (ng <= 0) return;
-    const int F = cfg.ff_exp_default;
+    const int F = moe_ff_of(mi);
     const int L = cfg.moe_latent_dim;
+
+    if (u.fmt && d.fmt && u.fmt->has_expert_a8() && d.fmt->has_expert_a8() &&
+        dmap_gu && h_gu && full_dev_slots && x3_dedup_groups_h) {
+        int max_tok = -1;
+        bool ok_asg = true;
+        for (int i = 0; i < ng; ++i) {
+            if (asg_ids[size_t(i)] < 0) { ok_asg = false; break; }
+            max_tok = std::max(max_tok, asg_ids[size_t(i)] / topk);
+        }
+        const int n_tok = max_tok + 1;
+        const int total_a = n_tok * topk;
+        if (ok_asg && n_tok > 0 && size_t(total_a) <= x3_dedup_slice_ints &&
+            size_t(total_a) <= size_t(chunk) * size_t(cfg.n_expert_used)) {
+            const size_t base_el = size_t(dmap_off) * size_t(tqllm_cuda::kDedupStride);
+            int * hg = h_gu + base_el;
+            int * dg = dmap_gu + base_el;
+            const int n_groups = build_dedup_maps(slot_ids, asg_ids, topk, hg, nullptr);
+            const int ring = int((x3_dedup_seq++) & uint32_t(kX3DedupRing - 1));
+            x3_dedup_up[size_t(ring)].wait("nemochonk: A8 dedup slots");
+            int * hs = x3_dedup_groups_h + size_t(ring) * x3_dedup_slice_ints;
+            std::fill_n(hs, size_t(total_a), -1);
+            for (int i = 0; i < ng; ++i) hs[size_t(asg_ids[size_t(i)])] = slot_ids[size_t(i)];
+            const size_t map_bytes = size_t(n_groups) * size_t(tqllm_cuda::kDedupStride) * sizeof(int);
+            nemochonk_check(cudaMemcpyAsync(dg, hg, map_bytes, cudaMemcpyHostToDevice, s()), "uploading A8 dedup map");
+            nemochonk_check(cudaMemcpyAsync(full_dev_slots, hs, size_t(total_a) * sizeof(int),
+                                            cudaMemcpyHostToDevice, s()), "uploading A8 dedup slots");
+            x3_dedup_up[size_t(ring)].record(s(), "nemochonk: A8 dedup slots");
+            const A8ExpertRoutes routes{full_dev_slots, nullptr, nullptr, n_tok, topk, 0, 0, dg, n_groups};
+            project_2mat_experts_a8(mi, u, d, lat_p, routes, total_a, out_b, pre_shared);
+            return;
+        }
+    }
 
     if (u.fmt && d.fmt && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup() &&
         dmap_gu && dmap_dn && h_gu && h_dn) {
@@ -110,34 +298,7 @@ void NemoChonkCuda::project_2mat_experts_dedup(const Mat & u, const Mat & d, con
         int * hd = h_dn + base_el;
         int * dg = dmap_gu + base_el;
         int * dd = dmap_dn + base_el;
-        int n_groups = 0;
-        for (int i = 0; i < ng; ++i) {
-            const int slot = slot_ids[size_t(i)];
-            const int dst_asg = asg_ids[size_t(i)];
-            const int tok = dst_asg / topk;
-            int g = -1;
-            for (int j = 0; j < n_groups; ++j) {
-                int * r = hg + size_t(j) * size_t(tqllm_cuda::kDedupStride);
-                if (r[0] == slot && r[1] < tqllm_cuda::kDedupCols) { g = j; break; }
-            }
-            if (g < 0) {
-                g = n_groups++;
-                int * r_gu = hg + size_t(g) * size_t(tqllm_cuda::kDedupStride);
-                int * r_dn = hd + size_t(g) * size_t(tqllm_cuda::kDedupStride);
-                std::fill_n(r_gu, tqllm_cuda::kDedupStride, 0);
-                std::fill_n(r_dn, tqllm_cuda::kDedupStride, 0);
-                r_gu[0] = slot;
-                r_dn[0] = slot;
-            }
-            int * r_gu = hg + size_t(g) * size_t(tqllm_cuda::kDedupStride);
-            int * r_dn = hd + size_t(g) * size_t(tqllm_cuda::kDedupStride);
-            const int c = r_gu[1]++;
-            r_dn[1] = c + 1;
-            r_gu[2 + c] = tok;
-            r_gu[2 + tqllm_cuda::kDedupCols + c] = i;
-            r_dn[2 + c] = i;
-            r_dn[2 + tqllm_cuda::kDedupCols + c] = dst_asg;
-        }
+        const int n_groups = build_dedup_maps(slot_ids, asg_ids, topk, hg, hd);
         const size_t map_bytes = size_t(n_groups) * size_t(tqllm_cuda::kDedupStride) * sizeof(int);
         nemochonk_check(cudaMemcpyAsync(dg, hg, map_bytes, cudaMemcpyHostToDevice, s()), "uploading dedup gu map");
         nemochonk_check(cudaMemcpyAsync(dd, hd, map_bytes, cudaMemcpyHostToDevice, s()), "uploading dedup dn map");
@@ -185,7 +346,8 @@ void NemoChonkCuda::project_2mat_experts_dedup(const Mat & u, const Mat & d, con
                 std::fill_n(hg, size_t(slots_cnt), -1);
                 for (int i = 0; i < ng; ++i) hg[size_t(asg_ids[size_t(i)] - asg_base)] = slot_ids[size_t(i)];
             }, size_t(slots_cnt), "uploading X3 exact-width dedup slot IDs");
-            project_2mat_experts(u, d, xh + size_t(min_tok) * size_t(L), moe_slot_groups, n_loc, topk,
+            project_2mat_experts(mi, u, d, lat_p + size_t(min_tok) * size_t(L),
+                                 xh + size_t(min_tok) * size_t(L), moe_slot_groups, n_loc, topk,
                                  out_b + size_t(asg_base) * size_t(L));
             return;
         }
@@ -242,7 +404,8 @@ void NemoChonkCuda::project_2mat_experts_dedup(const Mat & u, const Mat & d, con
         const int cnt = tok_cnt[size_t(t)];
         if (cnt <= 0) continue;
         const int off = dmap_off + tok_off[size_t(t)];
-        project_2mat_experts(u, d, xh + size_t(t) * size_t(L), expert_ids + off, 1, cnt, expert_tmp_b);
+        project_2mat_experts(mi, u, d, lat_p + size_t(t) * size_t(L),
+                             xh + size_t(t) * size_t(L), expert_ids + off, 1, cnt, expert_tmp_b);
         nemochonk_cuda::scatter_rows_bf16(expert_tmp_b, decode_asg_ids + off, out_b, cnt, L, s());
     }
 }
@@ -275,8 +438,9 @@ enum class NemoChonkExpertDispatch { Dedup, Direct, Gemm };
 
 NemoChonkExpertDispatch pick_expert_dispatch(const Mat & u, const Mat & d, int n, int K, bool has_dmap) {
     const int groups = n * K;
-    if (n > 1 && n <= kNemoChonkCpuSmallMax && groups <= 1024 && has_dmap &&
-        u.fmt && d.fmt && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup()) {
+    if (n > 1 && n <= kNemoChonkCpuSmallMax && groups <= 1024 && has_dmap && u.fmt && d.fmt &&
+        ((u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup()) ||
+         (u.fmt->has_expert_a8() && d.fmt->has_expert_a8()))) {
         return NemoChonkExpertDispatch::Dedup;
     }
     if (n == 1 || (u.type == GGML_X3 && d.type == GGML_X3 && n <= kNemoChonkCpuSmallMax && groups <= 128)) {
@@ -286,8 +450,8 @@ NemoChonkExpertDispatch pick_expert_dispatch(const Mat & u, const Mat & d, int n
 }
 }  // namespace
 
-void NemoChonkCuda::run_full_bank_experts(int mi, int n) {
-    const int L = cfg.moe_latent_dim, F = cfg.ff_exp_default;
+void NemoChonkCuda::run_full_bank_experts(int mi, int n, const float * lat_p, const A8Act * pre_shared) {
+    const int L = cfg.moe_latent_dim, F = moe_ff_of(mi);
     const int E = cfg.n_expert, K = cfg.n_expert_used;
     const Mat u = bank->bank_mat(mi, 1);
     const Mat d = bank->bank_mat(mi, 2);
@@ -295,6 +459,13 @@ void NemoChonkCuda::run_full_bank_experts(int mi, int n) {
     const int groups = n * K;
     const auto dispatch = pick_expert_dispatch(u, d, n, K, dmap_gu && dmap_dn);
     if (dispatch == NemoChonkExpertDispatch::Dedup) {
+        if (u.fmt->has_expert_a8() && d.fmt->has_expert_a8()) {
+            tqllm_cuda::moe_dedup_maps(expert_ids, dev_tbl, groups, K, full_dev_slots, dmap_gu, nullptr, groups, s());
+            project_2mat_experts_a8(mi, u, d, lat_p,
+                                    {full_dev_slots, nullptr, nullptr, n, K, 0, 0, dmap_gu, groups},
+                                    groups, expert_down_b, pre_shared);
+            return;
+        }
         tqllm_cuda::moe_dedup_maps(expert_ids, dev_tbl, groups, K, full_dev_slots, dmap_gu, dmap_dn, groups, s());
         u.fmt->expert_matvec_dedup(u, expert_lat_h, expert_up_b, F, dmap_gu, groups, s());
         nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, groups * F, cfg.relu_clamp, s());
@@ -303,14 +474,14 @@ void NemoChonkCuda::run_full_bank_experts(int mi, int n) {
     }
     tqllm_cuda::moe_dedup_maps(expert_ids, dev_tbl, groups, K, full_dev_slots, nullptr, nullptr, 0, s());
     if (dispatch == NemoChonkExpertDispatch::Direct) {
-        project_2mat_experts(u, d, expert_lat_h, full_dev_slots, n, K, expert_down_b);
+        project_2mat_experts(mi, u, d, lat_p, expert_lat_h, full_dev_slots, n, K, expert_down_b, pre_shared);
         return;
     }
-    project_2mat_experts_gemm(u, d, expert_lat_h, full_dev_slots, n, K, E, expert_down_b);
+    project_2mat_experts_gemm(mi, u, d, lat_p, expert_lat_h, full_dev_slots, n, K, E, expert_down_b, nullptr, pre_shared);
 }
 
-bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids,
-                                        bool save_verify, bool is_prefill) {
+bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const float * lat_p, const std::vector<int> & host_ids,
+                                        bool save_verify, bool is_prefill, const A8Act * pre_shared) {
     const int K = cfg.n_expert_used, L = cfg.moe_latent_dim;
     const int total_asg = n * K;
     std::vector<int> raw_miss_ids, uniq_hit_ids;
@@ -391,7 +562,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
             nemochonk_check(cudaMemcpyAsync(decode_asg_ids, pinned_asg, size_t(ng) * sizeof(int),
                                             cudaMemcpyHostToDevice, s()), "uploading GPU subset asg IDs");
             if (n_gpu_hit_1 > 0) {
-                project_2mat_experts(gpu_u, gpu_d, expert_lat_h, expert_ids, 1, n_gpu_hit_1, expert_tmp_b);
+                project_2mat_experts(mi, gpu_u, gpu_d, lat_p, expert_lat_h, expert_ids, 1, n_gpu_hit_1, expert_tmp_b, pre_shared);
                 nemochonk_cuda::scatter_rows_bf16(expert_tmp_b, decode_asg_ids, expert_down_b, n_gpu_hit_1, L, s());
             }
             dmap_off = ng;
@@ -409,8 +580,8 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
                 }
             }
             if (!hit_slots.empty()) {
-                project_2mat_experts_dedup(gpu_u, gpu_d, expert_lat_h, hit_slots, hit_asg, K,
-                                           pinned_dmap_gu, pinned_dmap_dn, pinned_slots, pinned_asg, expert_down_b, 0);
+                project_2mat_experts_dedup(mi, gpu_u, gpu_d, lat_p, expert_lat_h, hit_slots, hit_asg, K,
+                                           pinned_dmap_gu, pinned_dmap_dn, pinned_slots, pinned_asg, expert_down_b, 0, pre_shared);
                 dmap_off += int(hit_slots.size());
             }
         }
@@ -515,9 +686,9 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
                     }
                 }
                 bank->wait_transient_scratch(grp);
-                project_2mat_experts_dedup(w.batch.up, w.batch.down, expert_lat_h, w_slots, w_asg, K,
+                project_2mat_experts_dedup(mi, w.batch.up, w.batch.down, lat_p, expert_lat_h, w_slots, w_asg, K,
                                            pinned_dmap_gu, pinned_dmap_dn, pinned_slots + dmap_off,
-                                           pinned_asg + dmap_off, expert_down_b, dmap_off);
+                                           pinned_asg + dmap_off, expert_down_b, dmap_off, pre_shared);
                 dmap_off += int(w_asg.size());
             });
             scr_group = waves.next_group();
@@ -715,13 +886,13 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
 
     if (n == 1 && n_gpu_prom_1 > 0) {
         bank->wait_misses();
-        project_2mat_experts(gpu_u, gpu_d, expert_lat_h, expert_ids + n_gpu_hit_1, 1, n_gpu_prom_1, expert_tmp_b);
+        project_2mat_experts(mi, gpu_u, gpu_d, lat_p, expert_lat_h, expert_ids + n_gpu_hit_1, 1, n_gpu_prom_1, expert_tmp_b, pre_shared);
         nemochonk_cuda::scatter_rows_bf16(expert_tmp_b, decode_asg_ids + n_gpu_hit_1, expert_down_b, n_gpu_prom_1, L, s());
     } else if (n > 1 && !prom_slots.empty()) {
         bank->wait_misses();
-        project_2mat_experts_dedup(gpu_u, gpu_d, expert_lat_h, prom_slots, prom_asg, K,
+        project_2mat_experts_dedup(mi, gpu_u, gpu_d, lat_p, expert_lat_h, prom_slots, prom_asg, K,
                                    pinned_dmap_gu, pinned_dmap_dn, pinned_slots + dmap_off,
-                                   pinned_asg + dmap_off, expert_down_b, dmap_off);
+                                   pinned_asg + dmap_off, expert_down_b, dmap_off, pre_shared);
         dmap_off += int(prom_slots.size());
     }
 
@@ -791,8 +962,9 @@ void NemoChonkCuda::flush_deferred_async_promotes(bool committed_only, int max_p
     for (const auto & c : cands) batch.push_back({c.moe_idx, c.expert_id, c.defer_heat});
 
     const bool multi_gpu = tp && tp->world() > 1;
+    const size_t max_peer_prom = (fitq2_experts && host_tier_scan_bypass && !host_tier_copy_back) ? 1u : 3u;
     size_t max_bytes = host_tier_peer_async_promote_budget(
-        multi_gpu, last_relay_wait_us, pcie_h2d_gbps, 0.0, max_moe_slot_bytes);
+        multi_gpu, last_relay_wait_us, pcie_h2d_gbps, 0.0, max_moe_slot_bytes, max_peer_prom, max_peer_prom);
     if (max_promotes > 0 && max_moe_slot_bytes > 0) {
         max_bytes = std::min(max_bytes, size_t(max_promotes) * max_moe_slot_bytes);
     }
@@ -801,10 +973,10 @@ void NemoChonkCuda::flush_deferred_async_promotes(bool committed_only, int max_p
 
 void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float * lat_p, int n,
                                            bool is_prefill, bool save_verify, bool overlap_ready, bool full_gpu,
-                                           bool skip_det_tick) {
-    const int L = cfg.moe_latent_dim, F = cfg.ff_exp_default;
-    const int E = cfg.n_expert, K = cfg.n_expert_used;
+                                           bool skip_det_tick, bool defer_combine_post) {
     const int mi = w.moe_idx;
+    const int L = cfg.moe_latent_dim, F = moe_ff_of(mi);
+    const int E = cfg.n_expert, K = cfg.n_expert_used;
     const bool unbanked = (w.float_experts[0].p != nullptr);
     // The CPU lane and the GPU kernels round apart, so residency picks output bits: one deterministic epoch per call.
     if (bank && !skip_det_tick) bank->det_tick();
@@ -817,6 +989,19 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                                      ? (host_tier->stats().loads + host_tier->stats().stream_reads)
                                      : 0u;
 
+    A8Act exp_shared{};
+    const A8Act * pre_shared = nullptr;
+    if (!unbanked && lat_p && a8_shared_act_buf && n > 0 &&
+        mi >= 0 && size_t(mi) < moe_a8_in_desc.size() && moe_a8_in_desc[size_t(mi)].meta) {
+        const Mat & desc = moe_a8_in_desc[size_t(mi)];
+        const size_t sb = desc.fmt->a8_act_bytes(L, n);
+        if (sb > 0 && sb <= a8_shared_act_bytes) {
+            exp_shared = desc.fmt->a8_act_view(a8_shared_act_buf, L, n);
+            desc.fmt->act_a8(desc, lat_p, n, L, exp_shared, s());
+            pre_shared = &exp_shared;
+        }
+    }
+
     if (unbanked) {
         moe_common::expert_matvec_f32(static_cast<const float *>(w.float_experts[0].p), lat_p, expert_up_f,
                                       F, L, expert_ids, n, K, false, s());
@@ -826,9 +1011,11 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
         nemochonk_cuda::moe_combine_rmsnorm_f32(routed_lat_f, route_weights, w.routed_norm, routed_norm_buf,
                                                 lu_h ? input_half : nullptr, K, L, cfg.rms_eps, n, s());
     } else if (full_gpu) {
-        run_full_bank_experts(mi, n);
-        nemochonk_cuda::moe_combine_rmsnorm_bf16(expert_down_b, route_weights, w.routed_norm, routed_norm_buf,
-                                                 lu_h ? input_half : nullptr, K, L, cfg.rms_eps, n, s());
+        run_full_bank_experts(mi, n, lat_p, pre_shared);
+        if (!defer_combine_post) {
+            nemochonk_cuda::moe_combine_rmsnorm_bf16(expert_down_b, route_weights, w.routed_norm, routed_norm_buf,
+                                                     lu_h ? input_half : nullptr, K, L, cfg.rms_eps, n, s());
+        }
     } else {
         std::vector<int> host_ids;
         const bool prof_rw = !is_prefill && debug_on("profile");
@@ -837,7 +1024,9 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
             nemochonk_check(cudaEventSynchronize(route_ev.get()), "waiting for shortcut router");
             host_ids.assign(pinned_experts, pinned_experts + size_t(n) * size_t(K));
         } else {
-            common::f32_to_half(lat_p, expert_lat_h, n * L, s());
+            if (mi < 0 || size_t(mi) >= moe_is_a8.size() || !moe_is_a8[size_t(mi)]) {
+                common::f32_to_half(lat_p, expert_lat_h, n * L, s());
+            }
             host_ids.resize(size_t(n) * size_t(K));
             nemochonk_check(cudaMemcpyAsync(host_ids.data(), expert_ids, host_ids.size() * sizeof(int),
                                             cudaMemcpyDeviceToHost, s()), "reading batch routed IDs");
@@ -851,7 +1040,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
             verify_pending.moe_routes[size_t(mi)] = host_ids;
         }
 
-        const bool handled = use_cpu && run_cpu_lane_misses(mi, n, host_ids, save_verify, is_prefill);
+        const bool handled = use_cpu && run_cpu_lane_misses(mi, n, lat_p, host_ids, save_verify, is_prefill, pre_shared);
         if (!handled && nc_trace_on()) {
             std::vector<int> res;
             for (int id : host_ids) if (bank->bank_ready(mi) && bank->resident(mi, id)) res.push_back(id);
@@ -861,7 +1050,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
         if (!handled) {
             if (n == 1 && !save_verify) {
                 const auto slots = is_prefill
-                    ? bank->prepare_prefill_lot(mi, host_ids, 0, host_tier_partial_ram)
+                    ? bank->prepare_prefill_lot(mi, host_ids, 0, prefill_lot_scan())
                     : bank->prepare(mi, host_ids);
                 const auto & missed = bank->last_missed();
                 int n_hit = 0, n_miss = 0;
@@ -878,17 +1067,17 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                                                     cudaMemcpyHostToDevice, s()), "uploading split slot IDs");
                     nemochonk_check(cudaMemcpyAsync(decode_asg_ids, pinned_asg, size_t(K) * sizeof(int),
                                                     cudaMemcpyHostToDevice, s()), "uploading split asg IDs");
-                    project_2mat_experts(u, d, expert_lat_h, expert_ids, 1, n_hit, expert_tmp_b);
+                    project_2mat_experts(mi, u, d, lat_p, expert_lat_h, expert_ids, 1, n_hit, expert_tmp_b, pre_shared);
                     nemochonk_cuda::scatter_rows_bf16(expert_tmp_b, decode_asg_ids, expert_down_b, n_hit, L, s());
                     bank->wait_misses();
-                    project_2mat_experts(u, d, expert_lat_h, expert_ids + n_hit, 1, n_miss, expert_tmp_b);
+                    project_2mat_experts(mi, u, d, lat_p, expert_lat_h, expert_ids + n_hit, 1, n_miss, expert_tmp_b, pre_shared);
                     nemochonk_cuda::scatter_rows_bf16(expert_tmp_b, decode_asg_ids + n_hit, expert_down_b, n_miss, L, s());
                 } else {
                     std::copy_n(slots.data(), K, pinned_slots);
                     nemochonk_check(cudaMemcpyAsync(expert_ids, pinned_slots, size_t(K) * sizeof(int),
                                                     cudaMemcpyHostToDevice, s()), "uploading slot IDs");
                     if (n_miss > 0) bank->wait_misses();
-                    project_2mat_experts(u, d, expert_lat_h, expert_ids, 1, K, expert_down_b);
+                    project_2mat_experts(mi, u, d, lat_p, expert_lat_h, expert_ids, 1, K, expert_down_b, pre_shared);
                 }
             } else {
                 const NemoChonkSlotPlanGuard plan_guard(*bank, mi);
@@ -1103,8 +1292,8 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         std::vector<int> slot_of(size_t(E), -1);
                         for (size_t i = 0; i < lot_experts.size(); ++i) slot_of[size_t(lot_experts[i])] = lot_slots[i];
                         upload_lot_slots(slot_of, bank_cap);
-                        project_2mat_experts_gemm(u, d, expert_lat_h, expert_ids, n, K, bank_cap, expert_down_b,
-                                                  lot_h_counts.data());
+                        project_2mat_experts_gemm(mi, u, d, lat_p, expert_lat_h, expert_ids, n, K, bank_cap, expert_down_b,
+                                                  lot_h_counts.data(), pre_shared);
                         return true;
                     };
 
@@ -1120,12 +1309,13 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                             for (size_t i = 0; i < w.ids.size(); ++i) slot_of[size_t(w.ids[i])] = w.slots[i];
                             bank->wait_transient_scratch(grp);
                             upload_lot_slots(slot_of, scr_slots);
-                            project_2mat_experts_gemm(w.batch.up, w.batch.down, expert_lat_h, expert_ids,
-                                                      n, K, scr_slots, expert_down_b, lot_h_counts.data());
+                            project_2mat_experts_gemm(mi, w.batch.up, w.batch.down, lat_p, expert_lat_h, expert_ids,
+                                                      n, K, scr_slots, expert_down_b, lot_h_counts.data(), pre_shared);
                         });
                     } else {
                         scr_waves.drop();
                     }
+                    sort_cold_by_disk_order(mi, lot_cold_ids, /*fallback_id_sort=*/false);
                     const int rem_blocks = host_tier_enabled_in_bank && host_tier
                         ? std::max(0, host_tier->class_active_blocks(mi) - int(async_cpu_guard.ext_blocks.size()))
                         : cold_wave;
@@ -1191,12 +1381,14 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                             }
                         }
                         const auto slots = is_prefill
-                            ? bank->prepare_prefill_lot(mi, slice, 0, host_tier_partial_ram)
+                            ? bank->prepare_prefill_lot(mi, slice, 0, prefill_lot_scan())
                             : (save_verify ? bank->prepare_verify(mi, slice, count, /*defer_heat=*/true)
                                            : bank->prepare(mi, slice));
                         bank->wait_misses();
                         if (wi > 0) synchronize();
                         const Mat u = bank->up(), d = bank->down();
+                        const float * wave_lat_p = lat_p + size_t(first) * size_t(L);
+                        const A8Act * wave_shared = (first == 0) ? pre_shared : nullptr;
                         const __half * wave_xh = expert_lat_h + size_t(first) * size_t(L);
                         __nv_bfloat16 * wave_out = expert_down_b + size_t(first) * size_t(K) * size_t(L);
 
@@ -1205,22 +1397,23 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         if (dispatch == NemoChonkExpertDispatch::Dedup) {
                             std::vector<int> wave_asg(static_cast<size_t>(wave_groups));
                             for (size_t i = 0; i < wave_asg.size(); ++i) wave_asg[i] = int(i);
-                            project_2mat_experts_dedup(u, d, wave_xh, slots, wave_asg, K,
-                                                       pinned_dmap_gu, pinned_dmap_dn, pinned_slots, pinned_asg, wave_out);
+                            project_2mat_experts_dedup(mi, u, d, wave_lat_p, wave_xh, slots, wave_asg, K,
+                                                       pinned_dmap_gu, pinned_dmap_dn, pinned_slots, pinned_asg, wave_out,
+                                                       0, wave_shared);
                         } else {
                             int * wave_ids = expert_ids + first * K;
                             std::copy_n(slots.data(), slots.size(), pinned_slots);
                             nemochonk_check(cudaMemcpyAsync(wave_ids, pinned_slots, slots.size() * sizeof(int),
                                                             cudaMemcpyHostToDevice, s()), "uploading wave slot IDs");
                             if (dispatch == NemoChonkExpertDispatch::Direct) {
-                                project_2mat_experts(u, d, wave_xh, wave_ids, count, K, wave_out);
+                                project_2mat_experts(mi, u, d, wave_lat_p, wave_xh, wave_ids, count, K, wave_out, wave_shared);
                             } else {
                                 std::vector<int> wave_counts(size_t(bank_cap), 0);
                                 for (int sl : slots) {
                                     if (sl >= 0 && sl < bank_cap) ++wave_counts[size_t(sl)];
                                 }
-                                project_2mat_experts_gemm(u, d, wave_xh, wave_ids, count, K, bank_cap, wave_out,
-                                                          wave_counts.data());
+                                project_2mat_experts_gemm(mi, u, d, wave_lat_p, wave_xh, wave_ids, count, K, bank_cap, wave_out,
+                                                          wave_counts.data(), wave_shared);
                             }
                         }
                     }
@@ -1228,8 +1421,10 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
             }
         }
 
-        nemochonk_cuda::moe_combine_rmsnorm_bf16(expert_down_b, route_weights, w.routed_norm, routed_norm_buf,
-                                                 lu_h ? input_half : nullptr, K, L, cfg.rms_eps, n, s());
+        if (!defer_combine_post) {
+            nemochonk_cuda::moe_combine_rmsnorm_bf16(expert_down_b, route_weights, w.routed_norm, routed_norm_buf,
+                                                     lu_h ? input_half : nullptr, K, L, cfg.rms_eps, n, s());
+        }
     }
     if (track_decode_disk) {
         const auto & st = host_tier->stats();
@@ -1240,12 +1435,15 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
             decode_disk_misses_total += d;
         }
     }
-    project(w.latent_up, routed_norm_buf, lu_h ? input_half : nullptr, routed_out_buf, n);
+    if (!defer_combine_post) {
+        project(w.latent_up, routed_norm_buf, lu_h ? input_half : nullptr, routed_out_buf, n);
+    }
 }
 
 // Unified Shortcut-MoE block (decode n == 1, verify n = 2..8, and chunked prefill n = 1..1024).
 void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify,
-                                  const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan, bool assume_full_gpu) {
+                                  const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan, bool assume_full_gpu,
+                                  int layer_slot_idx) {
     const int H = cfg.hidden, L = cfg.moe_latent_dim;
     const int E = cfg.n_expert, K = cfg.n_expert_used;
     const int mi = w.moe_idx;
@@ -1254,42 +1452,104 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     const bool full_gpu = assume_full_gpu || (overlap_ready && try_activate_full_bank(mi));
     const bool use_cpu = overlap_ready && !full_gpu && cpu_lane_active(mi) && bank->bank_ready(mi) &&
                          (n <= kNemoChonkCpuSmallMax || is_prefill);
-
-    // 1. Pre-mixer shortcut readout + router + latent_down (MUST read streams_buf before mixer writes it!)
     const bool sc_h = w.moe_pre_fused.p ? mat_wants_half(w.moe_pre_fused, n)
                                         : (mat_wants_half(w.router, n) || mat_wants_half(w.latent_down, n));
-    nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_moe_read, w.ffn_pre_exp_norm, shortcut_buf,
-                                    sc_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
-    const float * rl_p = route_logits;
-    const float * lat_p = lat_buf;
-    if (w.moe_pre_fused.p) {
-        project(w.moe_pre_fused, shortcut_buf, sc_h ? input_half : nullptr, moe_pre_out, n);
-        if (n == 1) {
-            rl_p = moe_pre_out;
-            lat_p = moe_pre_out + E;
-        } else {
-            nemochonk_cuda::split_2_f32(moe_pre_out, route_logits, E, lat_buf, L, n, s());
-        }
-    } else {
-        project(w.router, shortcut_buf, sc_h ? input_half : nullptr, route_logits, n);
-        project(w.latent_down, shortcut_buf, sc_h ? input_half : nullptr, lat_buf, n);
-    }
-    moe_common::route_sigmoid_topk(rl_p, w.router_bias, expert_ids, route_weights, E, K,
-                                   cfg.expert_weights_norm, cfg.routed_scale, cfg.router_bias_on_logits, n, s());
+    const bool need_lat_h = use_cpu || mi < 0 || size_t(mi) >= moe_is_a8.size() || !moe_is_a8[size_t(mi)];
+    const bool copy_cpu_x = use_cpu && pinned_cpu_x != nullptr;
+    const bool do_lg = (layer_slot_idx >= 0) && !is_prefill && !unbanked && !assume_full_gpu &&
+                       overlap_ready && layer_graphs_enabled();
 
-    if (overlap_ready) {
-        common::f32_to_half(lat_p, expert_lat_h, n * L, s());
-        if (!full_gpu) {
-            // Overlap D2H of routed IDs (+ latent inputs for CPU lane) behind Mixer + Shared Expert!
-            nemochonk_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(n) * size_t(K) * sizeof(int),
-                                            cudaMemcpyDeviceToHost, s()), "reading routed IDs");
-            if (use_cpu && pinned_cpu_x) {
-                nemochonk_check(cudaMemcpyAsync(pinned_cpu_x, expert_lat_h, size_t(n) * size_t(L) * sizeof(__half),
-                                                cudaMemcpyDeviceToHost, s()), "reading latent inputs");
+    if (do_lg && full_gpu) {
+        auto & lg = decode_graphs.layer_graphs[size_t(layer_slot_idx)][size_t(n - 1)];
+        clear_stale_partial_slots(lg);
+        if (bank) bank->det_tick();
+        const auto key = DecodeGraphState::make_key(
+            DecodeGraphState::kLgFullGpu | (save_verify ? DecodeGraphState::kLgSaveVerify : 0u),
+            w.is_gdp ? nullptr : dsa_plan);
+        const uint64_t epoch = bank->bank_gen(mi);
+        auto emit_full = [&](const int * dp, const NemoChonkDsaGraphPlan * pl) {
+            run_block_moe(w, pos, n, false, save_verify, dp, pl, /*assume_full_gpu=*/true, /*layer_slot_idx=*/-1);
+        };
+        (void)run_layer_graph(lg.mid, key, epoch,
+                              [&]() { emit_full(d_pos, dsa_plan); },
+                              [&]() { emit_full(nullptr, nullptr); });
+        return;
+    }
+
+    const float * lat_p = (w.moe_pre_fused.p && n == 1) ? (moe_pre_out + E) : lat_buf;
+    auto emit_pre = [&]() {
+        const float * rl_p = nullptr;
+        const float * lp = nullptr;
+        nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_moe_read, w.ffn_pre_exp_norm, shortcut_buf,
+                                        sc_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
+        project_moe_pre(w, shortcut_buf, sc_h ? input_half : nullptr, n, rl_p, lp);
+        lat_p = lp;
+        moe_common::route_sigmoid_topk(rl_p, w.router_bias, expert_ids, route_weights, E, K,
+                                       cfg.expert_weights_norm, cfg.routed_scale, cfg.router_bias_on_logits, n, s());
+        if (overlap_ready) {
+            if (need_lat_h) common::f32_to_half(lp, expert_lat_h, n * L, s());
+            if (!full_gpu) {
+                nemochonk_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(n) * size_t(K) * sizeof(int),
+                                                cudaMemcpyDeviceToHost, s()), "reading routed IDs");
+                if (copy_cpu_x) {
+                    nemochonk_check(cudaMemcpyAsync(pinned_cpu_x, expert_lat_h, size_t(n) * size_t(L) * sizeof(__half),
+                                                    cudaMemcpyDeviceToHost, s()), "reading latent inputs");
+                }
             }
-            nemochonk_check(cudaEventRecord(route_ev.get(), s()), "recording shortcut route event");
-            if (!is_prefill) (void)cudaStreamQuery(s());
         }
+    };
+    auto emit_mix = [&](const int * dp, const NemoChonkDsaGraphPlan * pl) {
+        run_mixer(w, pos, n, save_verify, dp, pl);
+        if (cfg.n_expert_shared > 0) {
+            const bool sh_h = mat_wants_half(w.shared_up, n);
+            nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_ffn_read, w.ffn_norm, x_buf,
+                                            sh_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
+            run_2mat_ffn(w.shared_up, w.shared_down, shared_buf, n, sh_h ? input_half : nullptr);
+        }
+    };
+    auto emit_post = [&](bool do_combine) {
+        if (do_combine) {
+            const bool lu_h = mat_wants_half(w.latent_up, n);
+            nemochonk_cuda::moe_combine_rmsnorm_bf16(expert_down_b, route_weights, w.routed_norm, routed_norm_buf,
+                                                     lu_h ? input_half : nullptr, K, L, cfg.rms_eps, n, s());
+            project(w.latent_up, routed_norm_buf, lu_h ? input_half : nullptr, routed_out_buf, n);
+        }
+        float * ffn_total = routed_out_buf;
+        if (cfg.n_expert_shared > 0) {
+            common::add(shared_buf, routed_out_buf, n * H, s());
+            ffn_total = shared_buf;
+        }
+        nemochonk_cuda::hc_write_inplace(streams_buf, ffn_total, w.hc_ffn_mix, w.hc_ffn_write, H, n, s());
+    };
+
+    if (do_lg && !full_gpu) {
+        auto & lg = decode_graphs.layer_graphs[size_t(layer_slot_idx)][size_t(n - 1)];
+        const auto pre_key = DecodeGraphState::make_key(
+            (copy_cpu_x ? DecodeGraphState::kLgCopyCpuX : 0u) |
+            (need_lat_h ? DecodeGraphState::kLgNeedLatH : 0u));
+        (void)run_layer_graph(lg.pre, pre_key, 0u, emit_pre, emit_pre);
+        nemochonk_check(cudaEventRecord(route_ev.get(), s()), "recording shortcut route event");
+        (void)cudaStreamQuery(s());
+
+        const auto mix_key = DecodeGraphState::make_key(
+            save_verify ? DecodeGraphState::kLgSaveVerify : 0u, w.is_gdp ? nullptr : dsa_plan);
+        (void)run_layer_graph(lg.mid, mix_key, 0u,
+                              [&]() { emit_mix(d_pos, dsa_plan); },
+                              [&]() { emit_mix(nullptr, nullptr); });
+
+        run_moe_routed_experts(w, lat_p, n, is_prefill, save_verify, overlap_ready, /*full_gpu=*/false,
+                               /*skip_det_tick=*/false, /*defer_combine_post=*/true);
+
+        (void)run_layer_graph(lg.post, DecodeGraphState::make_key(0u), 0u,
+                              [&]() { emit_post(true); }, [&]() { emit_post(true); });
+        return;
+    }
+
+    // 1. Pre-mixer shortcut readout + router + latent_down (MUST read streams_buf before mixer writes it!)
+    emit_pre();
+    if (overlap_ready && !full_gpu) {
+        nemochonk_check(cudaEventRecord(route_ev.get(), s()), "recording shortcut route event");
+        if (!is_prefill) (void)cudaStreamQuery(s());
     }
 
     const bool trace_blk = nc_trace_on();
@@ -1318,12 +1578,7 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     run_moe_routed_experts(w, lat_p, n, is_prefill, save_verify, overlap_ready, full_gpu, assume_full_gpu);
 
     // 4. shared + routed -> residual write
-    float * ffn_total = routed_out_buf;
-    if (cfg.n_expert_shared > 0) {
-        common::add(shared_buf, routed_out_buf, n * H, s());
-        ffn_total = shared_buf;
-    }
-    nemochonk_cuda::hc_write_inplace(streams_buf, ffn_total, w.hc_ffn_mix, w.hc_ffn_write, H, n, s());
+    emit_post(false);
     if (n == 1 && !is_prefill && nc_trace_on()) {
         std::vector<uint16_t> db(size_t(K) * size_t(L));
         std::vector<float> st(size_t(cfg.hc_mult) * size_t(H));

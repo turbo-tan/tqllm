@@ -63,7 +63,7 @@ find_package(Threads REQUIRED)
 # CPU experts round every float operation once, in the order written: a GPU recomputes some experts' rows with the same
 # arithmetic (src/backends/vulkan/shaders/kq_rows.comp), so the result must not depend on the compiler fusing a multiply-add
 if(NOT MSVC)
-  set_source_files_properties(src/experts/cpu_kquant.cpp src/experts/cpu_moe.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+  set_source_files_properties(src/experts/cpu_kquant.cpp src/experts/cpu_moe.cpp src/experts/cpu_fitq2.cpp src/core/fitq_codec.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/serve/monitor.html tools/serve/monitor_panels.js)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/tools/serve/monitor_panels.js" TQLLM_MONITOR_PANELS)
@@ -119,11 +119,11 @@ endif()
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/fitq)
 # host sources that many host-only tests and tools compile in (GGUF / HF readers, dequant, the Flash-Next config):
 # built once each and linked as objects (build budget, AGENTS.md rule 12)
-set(TQLLM_FITQ_SOURCES src/core/fitq_file.cpp src/core/fitq_json.cpp src/core/fitq_codec.cpp src/core/fitq_sha256.cpp src/core/image_cache_key.cpp src/core/hf/fitq_qwen4_exp.cpp)
+set(TQLLM_FITQ_SOURCES src/core/fitq_file.cpp src/core/fitq_json.cpp src/core/fitq_codec.cpp src/core/fitq_sha256.cpp src/core/fitq_v2.cpp src/core/image_cache_key.cpp src/core/hf/fitq_qwen4_exp.cpp)
 add_library(tqllm-gguf-host OBJECT src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41.cpp src/core/hf/ds41_engram_norm.cpp src/core/hf/arch_nemochonk.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/hf/arch_muse_glimmer.cpp src/core/hf/arch_dflash2.cpp src/core/safetensors.cpp ${TQLLM_FITQ_SOURCES} ${TQLLM_OS_SOURCE})
 add_library(tqllm-dequant-host OBJECT src/formats/weight/dequant.cpp)
 add_library(tqllm-qwen4exp-host OBJECT src/models/qwen/qwen4exp/qwen4exp.cpp)
-add_library(tqllm-cpu-experts-host OBJECT src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp)
+add_library(tqllm-cpu-experts-host OBJECT src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/cpu_fitq2.cpp)
 add_library(tqllm src/core/runtime.cpp ${TQLLM_OS_SOURCE})
 target_sources(tqllm PRIVATE src/core/tokenizer.cpp src/core/embed_inputs.cpp src/core/options.cpp src/kv/kv_store.cpp src/kv/conversation_state.cpp src/spec/token_sampling.cpp src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41.cpp src/core/hf/ds41_engram_norm.cpp src/core/hf/arch_nemochonk.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/hf/arch_muse_glimmer.cpp src/core/hf/arch_dflash2.cpp src/core/safetensors.cpp src/experts/moe.cpp src/models/qwen/qwen4exp/qwen4exp.cpp src/models/nemotron/nemotron_h/nemotron_h_arch.cpp src/models/muse/glimmer/muse_arch.cpp)
 target_sources(tqllm PRIVATE src/core/ctl_star.cpp)  # the multi-GPU control star (POSIX sockets or Winsock)
@@ -207,6 +207,12 @@ add_executable(test-cpu-x3 tests/cpu_x3.cpp src/experts/cpu_x3.cpp)  # X3 mul1 e
 target_include_directories(test-cpu-x3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 add_test(NAME cpu-x3 COMMAND test-cpu-x3)
 set_tests_properties(cpu-x3 PROPERTIES LABELS cpu)
+add_executable(test-cpu-fitq2 tests/cpu_fitq2.cpp src/experts/host_tier_cpu_exec.cpp
+  src/experts/cpu_x3.cpp $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-cpu-experts-host>)
+target_include_directories(test-cpu-fitq2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+target_link_libraries(test-cpu-fitq2 PRIVATE Threads::Threads)
+add_test(NAME cpu-fitq2 COMMAND test-cpu-fitq2)
+set_tests_properties(cpu-fitq2 PROPERTIES LABELS cpu)
 add_executable(test-cpu-iq tests/cpu_iq.cpp $<TARGET_OBJECTS:tqllm-cpu-experts-host> $<TARGET_OBJECTS:tqllm-dequant-host>)  # bank-packed IQ/Q2_K/Q3_K/NVFP4G experts on the CPU
 target_include_directories(test-cpu-iq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 add_test(NAME cpu-iq COMMAND test-cpu-iq)
@@ -416,6 +422,9 @@ add_test(NAME gguf_validation COMMAND test-gguf-validation)
 add_executable(test-fitq-format tests/fitq_format.cpp)
 target_link_libraries(test-fitq-format PRIVATE tqllm)
 add_test(NAME fitq_format COMMAND test-fitq-format "${CMAKE_CURRENT_SOURCE_DIR}/tests/fitq_vectors")
+add_executable(test-fitq-v2-reader tests/fitq_v2_reader.cpp $<TARGET_OBJECTS:tqllm-gguf-host>)
+add_test(NAME fitq_v2_reader COMMAND test-fitq-v2-reader)
+set_tests_properties(fitq_v2_reader PROPERTIES LABELS cpu)
 add_executable(test-tokenizer-gguf tests/tokenizer_gguf.cpp)
 target_link_libraries(test-tokenizer-gguf PRIVATE tqllm)
 add_test(NAME tokenizer-gguf COMMAND test-tokenizer-gguf)
@@ -571,7 +580,7 @@ if(TQLLM_CUDA)
     src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
     src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp
     src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_x3.cpp
-    src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/host_tier_cpu_exec.cpp src/experts/host_tier_speeds.cpp
+    src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/cpu_fitq2.cpp src/experts/host_tier_cpu_exec.cpp src/experts/host_tier_speeds.cpp
     src/experts/moe_cpu_pool.cpp
     src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu
     src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu
@@ -644,6 +653,7 @@ if(TQLLM_CUDA)
   endif()
   if(TQLLM_MODEL_NEMOCHONK)
   target_sources(tqllm PRIVATE src/backends/cuda/builtin_nemochonk.cpp src/models/mistral/nemochonk/nemochonk_cuda.cpp src/models/mistral/nemochonk/nemochonk_cuda_load.cpp
+    src/models/mistral/nemochonk/nemochonk_cuda_setup_experts.cpp
     src/models/mistral/nemochonk/nemochonk_kv.cpp src/models/mistral/nemochonk/nemochonk_host_tier.cpp src/models/mistral/nemochonk/nemochonk_cuda_mtp.cpp
     src/models/mistral/nemochonk/nemochonk_cuda_forward.cpp src/models/mistral/nemochonk/nemochonk_cuda_graph.cpp src/models/mistral/nemochonk/nemochonk_cuda_moe.cpp
     src/models/mistral/nemochonk/nemochonk_cuda_prefill.cpp
@@ -660,6 +670,10 @@ if(TQLLM_CUDA)
     target_link_libraries(test-nemochonk-cuda-parity PRIVATE tqllm-nemochonk-host tqllm CUDA::cudart Threads::Threads)
     add_test(NAME nemochonk-cuda-parity COMMAND test-nemochonk-cuda-parity)
     set_tests_properties(nemochonk-cuda-parity PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 90)
+    add_executable(test-nemochonk-fitq2 tests/nemochonk_fitq2.cpp)
+    target_link_libraries(test-nemochonk-fitq2 PRIVATE tqllm-nemochonk-host tqllm CUDA::cudart)
+    add_test(NAME nemochonk-fitq2 COMMAND test-nemochonk-fitq2)
+    set_tests_properties(nemochonk-fitq2 PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 90)
     add_executable(test-ds41-cuda tests/ds41_cuda.cpp tests/ds41_cuda_kernels.cpp tests/ds41_cuda_indexer.cpp)
     target_link_libraries(test-ds41-cuda PRIVATE tqllm CUDA::cudart)
     add_test(NAME ds41-cuda COMMAND test-ds41-cuda)
@@ -1591,6 +1605,11 @@ if(TQLLM_CUDA)
   endif()
   add_test(NAME fitq-kernels COMMAND test-fitq-kernels)
   set_tests_properties(fitq-kernels PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+  add_executable(test-fitq2-kernels tests/fitq2_kernels.cu)
+  set_target_properties(test-fitq2-kernels PROPERTIES CUDA_STANDARD 20)
+  target_link_libraries(test-fitq2-kernels PRIVATE tqllm CUDA::cudart)
+  add_test(NAME fitq2-kernels COMMAND test-fitq2-kernels)
+  set_tests_properties(fitq2-kernels PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
   add_executable(test-exact-invariance tests/exact_invariance.cu)
   target_include_directories(test-exact-invariance PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
   target_link_libraries(test-exact-invariance PRIVATE tqllm CUDA::cudart)
@@ -1748,6 +1767,11 @@ if(BUILD_TESTING)
   target_compile_options(test-host-expert-tier PRIVATE -UNDEBUG)
   target_link_libraries(test-host-expert-tier PRIVATE Threads::Threads)
   add_test(NAME host_expert_tier COMMAND test-host-expert-tier)
+  add_executable(test-host-expert-tier-coalesce tests/host_expert_tier_coalesce.cpp)
+  target_include_directories(test-host-expert-tier-coalesce PRIVATE src/experts)
+  target_compile_options(test-host-expert-tier-coalesce PRIVATE -UNDEBUG)
+  target_link_libraries(test-host-expert-tier-coalesce PRIVATE Threads::Threads)
+  add_test(NAME host_expert_tier_coalesce COMMAND test-host-expert-tier-coalesce)
   add_executable(test-cold-expert-readers tests/cold_expert_readers.cpp)
   target_compile_options(test-cold-expert-readers PRIVATE -UNDEBUG)
   target_link_libraries(test-cold-expert-readers PRIVATE Threads::Threads)

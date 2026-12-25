@@ -5,11 +5,15 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 namespace tqllm {
@@ -30,6 +34,7 @@ std::string class_name(const HostTierCpuLayerDesc & d) {
                   unsigned(d.activation), unsigned(d.down_col_major), clamp_bits, d.piece[0], d.piece[1], d.piece[2], d.piece[3],
                   d.piece[4], d.piece[5]);
     std::string s = name;
+    if (d.ff > 0) s += "_f" + std::to_string(d.ff);
     if (d.widths.any())  // padded slots: the experts' widths count, not the slot size alone
         for (const auto & w : d.widths.up_down) s += '_' + std::to_string(w[0]) + '.' + std::to_string(w[1]);
     return s;
@@ -73,10 +78,10 @@ void SpeedStore::set(const std::string & name, std::vector<double> values) {
 
 double SpeedStore::once(const std::string & name, const std::function<double()> & measure) {
     double v = 0.0;
-    if (!get(name, 1, &v)) {
-        v = measure();
-        set(name, {v});
-    }
+    const bool had = get(name, 1, &v);
+    if (had && std::isfinite(v) && v > 0.0) return v;
+    v = measure();
+    if ((std::isfinite(v) && v > 0.0) || !had) set(name, {v});
     return v;
 }
 
@@ -105,27 +110,86 @@ void SpeedStore::save() noexcept {
 
 double measure_disk_gbps(const std::string & file, size_t expert_bytes) {
     constexpr size_t kPage = 4096, kExperts = 32;
-    const size_t block = (std::max(expert_bytes, kPage) + kPage - 1) / kPage * kPage;
+    constexpr int kThreads = 8;
+    const size_t raw_b = std::max(expert_bytes, kPage);
+    if (raw_b > std::numeric_limits<size_t>::max() - (kPage - 1u)) return 0.0;
+    const size_t block = (raw_b + kPage - 1u) / kPage * kPage;
+    if (block > std::numeric_limits<size_t>::max() - kPage) return 0.0;
     std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec) || ec) return 0.0;
     const uint64_t size = std::filesystem::file_size(file, ec);
     if (ec || size < block) return 0.0;
     const os::ReadFile in(file);
     if (!in.ok()) return 0.0;
+    in.advise_random();
     const size_t blocks = size_t(std::min<uint64_t>(kExperts, size / block));
     const uint64_t stride = size / blocks / kPage * kPage;
+    const int n_threads = int(std::min<size_t>(kThreads, blocks));
+    // Pre-allocate aligned I/O buffers before spawning workers so worker threads cannot throw bad_alloc.
+    std::vector<std::unique_ptr<char[]>> bufs;
+    bufs.reserve(size_t(n_threads));
+    try {
+        for (int t = 0; t < n_threads; ++t) bufs.push_back(std::make_unique<char[]>(block + kPage));
+    } catch (...) {
+        return 0.0;
+    }
+    auto aligned_ptr = [&](int t) -> char * {
+        char * raw = bufs[size_t(t)].get();
+        return raw + (kPage - reinterpret_cast<uintptr_t>(raw) % kPage);
+    };
+#ifndef _WIN32
+    // Initialize the lazy O_DIRECT fd once via a single 4 KiB read at the tail of the file before timing.
+    {
+        const uint64_t tail_off = (size - kPage) & ~uint64_t(kPage - 1u);
+        (void) in.read_direct_at(aligned_ptr(0), kPage, tail_off);
+    }
+#endif
     std::atomic<size_t> next{0};
+    std::atomic<int> done{0};
     std::atomic<bool> failed{false};
-    const auto t0 = std::chrono::steady_clock::now();
+    std::mutex mu;
+    std::condition_variable cv;
+    int ready = 0;
+    bool abort_start = false;
+    std::chrono::steady_clock::time_point t0{};
+    std::chrono::steady_clock::time_point t1{};
     std::vector<std::thread> readers;
-    for (int t = 0; t < 8; ++t)
-        readers.emplace_back([&] {
-            const auto raw = std::make_unique<char[]>(block + kPage);
-            char * dst = raw.get() + (kPage - reinterpret_cast<uintptr_t>(raw.get()) % kPage);
-            for (size_t i = next++; i < blocks; i = next++)
-                if (in.read_direct_at(dst, block, uint64_t(i) * stride) != int64_t(block)) failed = true;
-        });
+    readers.reserve(size_t(n_threads));
+    try {
+        for (int t = 0; t < n_threads; ++t) {
+            readers.emplace_back([&, t] {
+                char * dst = aligned_ptr(t);
+                // Fault physical pages before entering the start barrier so minor page faults are not timed.
+                for (size_t p = 0; p < block; p += kPage) dst[p] = 0;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    if (++ready == n_threads) {
+                        t0 = std::chrono::steady_clock::now();
+                        cv.notify_all();
+                    } else {
+                        cv.wait(lk, [&] { return ready == n_threads || abort_start; });
+                        if (abort_start) return;
+                    }
+                }
+                for (size_t i = next++; i < blocks; i = next++) {
+                    if (in.read_direct_at(dst, block, uint64_t(i) * stride) != int64_t(block)) failed = true;
+                }
+                if (done.fetch_add(1, std::memory_order_acq_rel) + 1 == n_threads) {
+                    t1 = std::chrono::steady_clock::now();
+                }
+            });
+        }
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            abort_start = true;
+        }
+        cv.notify_all();
+        for (auto & r : readers) if (r.joinable()) r.join();
+        return 0.0;
+    }
     for (auto & r : readers) r.join();
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double s = std::chrono::duration<double>(t1 - t0).count();
     return failed || s <= 0.0 ? 0.0 : double(blocks * block) / 1e9 / s;
 }
 
@@ -136,9 +200,10 @@ HostTierSpeeds host_tier_speeds(SpeedStore & store, HostTierCpuExec * cpu, const
     s.cost.resize(layers.size());
     s.pcie_gbps = store.once("pcie", measure_pcie);
     const size_t expert_bytes = slot_bytes.empty() ? 0 : *std::max_element(slot_bytes.begin(), slot_bytes.end());
-    if (!model_file.empty() && expert_bytes)
+    if (!model_file.empty() && expert_bytes) {
         s.disk_gbps = store.once("disk_" + hash_name(std::filesystem::path(model_file).parent_path().string()),
                                  [&] { return measure_disk_gbps(model_file, expert_bytes); });
+    }
     if (cpu) {
         s.ddr_gbps = store.once("ddr", [&] { return cpu->measure_ddr_gbps(); });
         double sum = 0.0;

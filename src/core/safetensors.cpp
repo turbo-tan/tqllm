@@ -52,7 +52,7 @@ void index_shard(const std::filesystem::path & file, std::map<std::string, SafeT
     const Json root = Parser(header).parse();
     if (root.kind != Json::Object) throw std::runtime_error("bad safetensors header root: " + file.string());
     for (const auto & [name, t] : root.obj) {
-        if (name == "__metadata__") continue;
+        if (name == "__metadata__" || name == "__fitq_shard_pad" || name.starts_with("__fitq_pad_")) continue;
         if (t.kind != Json::Object) throw std::runtime_error("bad tensor entry: " + name);
         const Json *dt = t.get("dtype"), *shape = t.get("shape"), *off = t.get("data_offsets");
         if (!dt || dt->kind != Json::String || !shape || shape->kind != Json::Array ||

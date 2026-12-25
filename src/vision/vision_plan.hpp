@@ -236,19 +236,35 @@ inline void nemochonk_plan_image_grid(int width, int height, int patch, int merg
 
 struct NemoChonkVisionShape {
     int embd = 2048, ff = 6144, patch = 14, proj = 3072, merge = 2;
-    int qblock = 1024;
 };
 
-// Device bytes for one streaming NemoChonk Pixtral encode (0 bytes kept idle between requests):
-// includes reusable 1-layer BF16/FP16 staging + projector/patch-conv/norm staging alongside activations.
+inline size_t vis_align256(size_t n) noexcept {
+    constexpr size_t kMax = std::numeric_limits<size_t>::max() - 255u;
+    return n > kMax ? std::numeric_limits<size_t>::max() : ((n + 255u) & ~size_t(255u));
+}
+
+// Device bytes for one streaming NemoChonk Pixtral encode (transient buffers freed when encode() returns;
+// only `out` is retained for the caller): includes double-buffered 2-slot BF16/FP16 layer staging,
+// FP32 residual X, and a single aliased 16-bit/FP32 activation workspace (`work`, zero global score matrix).
 struct NemoChonkVisionBuffers {
-    size_t layer_w, small_w, cols, pos, x, t, qkv, a, g, u, h, s, out;
-    size_t total() const { return layer_w + small_w + cols + pos + x + t + qkv + a + g + u + h + s + out; }
+    size_t layer_w = 0, small_w = 0, pos = 0, x = 0, work = 0, out = 0;
+    // Internal 256B-aligned byte offsets shared with NemoChonkVision::encode_impl (not added to total()).
+    size_t layer_slot_stride = 0;
+    size_t work_patch_t_off = 0;
+    size_t work_attn_qkv_off = 0;
+    size_t work_ffn_g_off = 0;
+    size_t work_ffn_u_off = 0;
+    size_t work_proj_buf1_off = 0;
+    size_t total() const { return layer_w + small_w + pos + x + work + out; }
 };
+
+inline constexpr int kNemoChonkVisionFfnChunk = 2048;
 
 inline NemoChonkVisionBuffers nemochonk_vision_buffers(const NemoChonkVisionShape & v, int pw, int ph) {
-    if (pw <= 0 || ph <= 0 || v.embd <= 0 || v.ff <= 0 || v.patch <= 0 || v.proj <= 0 || v.merge <= 0)
-        return NemoChonkVisionBuffers{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (pw <= 0 || ph <= 0 || v.embd <= 0 || v.ff <= 0 || v.patch <= 0 || v.proj <= 0 || v.merge <= 0 ||
+        pw > 65536 || ph > 65536 || v.embd > 65536 || v.ff > 262144 || v.patch > 256 || v.proj > 65536 ||
+        v.merge > 16 || int64_t(pw) * int64_t(ph) > (int64_t(1) << 22))
+        return NemoChonkVisionBuffers{};
     const size_t N = size_t(pw) * size_t(ph);
     const size_t D = size_t(v.embd), FF = size_t(v.ff), P = size_t(v.proj);
     const size_t kk = size_t(3) * size_t(v.patch) * size_t(v.patch);
@@ -257,23 +273,32 @@ inline NemoChonkVisionBuffers nemochonk_vision_buffers(const NemoChonkVisionShap
     const size_t ny = size_t(ph / v.merge);
     const size_t n_grid = nx * ny;
     const size_t n_out = ny * (nx + 1);
-    NemoChonkVisionBuffers b;
-    // Reusable single-layer BF16/FP16 weight staging: qkv (3*D*D) + o (D*D) + w1/w3/w2 (3*D*FF)
+    const size_t ffn_n = std::min<size_t>(N, size_t(kNemoChonkVisionFfnChunk));
+    NemoChonkVisionBuffers b{};
+    // Double-buffered (2-slot) BF16/FP16 layer staging: qkv (3*D*D) + o (D*D) + w1/w3/w2 (3*D*FF)
     const size_t vit_layer_b = (4u * D * D + 3u * D * FF) * 2u;
     const size_t proj_stage_b = std::max({D * m2 * D * 2u, P * D * 2u, P * P * 2u});
-    b.layer_w = std::max(vit_layer_b, proj_stage_b);
-    // Patch conv (FP32) + reusable norm + sentinel buffers (FP32)
-    b.small_w = (D * kk + 4u * D + 2u * P) * 4u;
-    b.cols = N * kk * 4u;
+    b.layer_slot_stride = vis_align256(std::max(vit_layer_b, proj_stage_b));
+    b.layer_w = 2u * b.layer_slot_stride;
+    // Patch conv (FP32) + ln_pre + pre_mm + 2-slot double-buffered (attn_norm + ffn_norm) + sentinels (FP32)
+    b.small_w = (D * kk + 6u * D + 2u * P) * 4u;
     b.pos = N * 2u * 4u;
     b.x = N * D * 4u;
-    b.t = N * D * 4u;
-    b.qkv = N * 3u * D * 4u;
-    b.a = N * D * 4u;
-    b.g = std::max({N * FF, n_grid * m2 * D, n_grid * P}) * 4u;
-    b.u = std::max({N * FF, n_grid * D, n_grid * P}) * 4u;
-    b.h = std::max({N * D, N * FF, n_grid * m2 * D, n_grid * P}) * 2u;
-    b.s = size_t(v.qblock) * N * 4u;
+    // Disjoint-phase aliased workspace:
+    //  0) Patch conv: cols [N, kk] FP32 + T [N, D] FP32
+    //  1) Attention:  T_16/A_16 [N, D] 16b + QKV_16 [N, 3*D] 16b (FlashAttention uses zero global score buffer)
+    //  2) Tiled FFN:  T_16 [ffn_n, D] 16b + G_16 [ffn_n, FF] 16b + U_16 [ffn_n, FF] 16b
+    //  3) Projector:  buf0 max([n_grid, m2*D] 16b, [n_grid, P] FP32) + buf1 max([n_grid, D] 16b, [n_grid, P] 16b)
+    b.work_patch_t_off = vis_align256(N * kk * 4u);
+    b.work_attn_qkv_off = vis_align256(N * D * 2u);
+    b.work_ffn_g_off = vis_align256(ffn_n * D * 2u);
+    b.work_ffn_u_off = b.work_ffn_g_off + vis_align256(ffn_n * FF * 2u);
+    b.work_proj_buf1_off = vis_align256(std::max(n_grid * m2 * D * 2u, n_grid * P * 4u));
+    const size_t work_patch = b.work_patch_t_off + vis_align256(N * D * 4u);
+    const size_t work_attn = b.work_attn_qkv_off + vis_align256(N * 3u * D * 2u);
+    const size_t work_ffn = b.work_ffn_u_off + vis_align256(ffn_n * FF * 2u);
+    const size_t work_proj = b.work_proj_buf1_off + vis_align256(std::max(n_grid * D * 2u, n_grid * P * 2u));
+    b.work = std::max({work_patch, work_attn, work_ffn, work_proj});
     b.out = n_out * P * 4u;
     return b;
 }
