@@ -7,6 +7,7 @@
 #include "cpu_x3.hpp"
 #include "device_caps.hpp"
 #include "graph_capture.hpp"
+#include "moe_kernels.cuh"
 #include "x3_record.hpp"
 #include "window.hpp"
 #include "gguf.hpp"
@@ -98,10 +99,56 @@ int main(int argc, char ** argv) try {
     const int E = 6, topk = 2;
     const int K[E] = {2, 3, 2, 2, 3, 2};
     const WeightFormat * wf = weight_format(GGML_X3);
-    check(wf && wf->has_expert_matvec(), "x3 format with expert matvec");
+    check(wf && wf->has_expert_matvec() && wf->has_expert_dedup(), "x3 format with expert matvec and dedup");
     cudaStream_t s; ck(cudaStreamCreate(&s));
 
     auto upload = [](const void * h, size_t b) -> const void * { void * d; ck(cudaMalloc(&d, b)); late_copy(d, h, b); return d; };
+
+    {   // Cold NB=2 (> 48 KB dynamic SMEM) CUDA graph capture on fresh codec KH=7 before any eager NB=2 launch on KH=7:
+        // verifies build_bank() -> moe_warm() arms > 48 KB dynamic SMEM outside graph capture.
+        const uint32_t saved_g = g;
+        g = 0x51C01D7u;
+        const int cr = 512, cc = 3072, cE = 8, cN = 16, cK = 8, cA = cN * cK;
+        std::vector<char> raw7;
+        for (int e = 0; e < cE; ++e) {
+            const uint32_t words = 56u;  // KH = 7
+            const X3Record rec = x3_record_make(cr, cc, words, X3_CODEC_MUL1);
+            raw7.insert(raw7.end(), reinterpret_cast<const char *>(&rec), reinterpret_cast<const char *>(&rec) + sizeof rec);
+            for (size_t i = 0; i < size_t(cr / 16) * (cc / 16) * words; ++i) {
+                const uint16_t w = uint16_t(lcg() >> 16);
+                raw7.insert(raw7.end(), reinterpret_cast<const char *>(&w), reinterpret_cast<const char *>(&w) + 2);
+            }
+            for (int i = 0; i < cc + cr; ++i) {
+                const __half h = __float2half(0.5f + std::fabs(rnd()));
+                raw7.insert(raw7.end(), reinterpret_cast<const char *>(&h), reinterpret_cast<const char *>(&h) + 2);
+            }
+        }
+        const Mat m7 = wf->load(raw7, cr * cE, cc, upload, s);
+        std::vector<int> cids(static_cast<size_t>(cA));
+        for (int t = 0; t < cN; ++t)
+            for (int k = 0; k < cK; ++k) cids[size_t(t * cK + k)] = (t * 5 + k) % cE;
+        std::vector<__half> cx(size_t(cN) * size_t(cc));
+        for (auto & v : cx) v = __float2half(rnd());
+        __half * dcx = up(cx); int * dci = up(cids);
+        const size_t cel = size_t(cA) * size_t(cr);
+        __nv_bfloat16 * cy = nullptr, * cref = nullptr;
+        ck(cudaMalloc(&cy, cel * 2)); ck(cudaMalloc(&cref, cel * 2));
+        ck(cudaMemsetAsync(cy, 0xA5, cel * 2, s)); ck(cudaMemsetAsync(cref, 0xA5, cel * 2, s));
+        ck(cudaStreamSynchronize(s));
+        // Capture NB=2 (16 * 8 = 128 parts, smem = 53,536 B > 48 KB) cold before any eager NB=2 launch on KH=7!
+        GraphExec gx_cold(instantiate_graph(capture_graph(s, [&]() {
+            wf->expert_matvec(m7, dcx, cy, cr, dci, cN, cK, false, s);
+        })));
+        ck(cudaGraphLaunch(gx_cold.get(), s));
+        for (int t = 0; t < cN; ++t)
+            wf->expert_matvec(m7, dcx + size_t(t) * cc, cref + size_t(t * cK) * cr, cr, dci + t * cK, 1, cK, false, s);
+        ck(cudaStreamSynchronize(s));
+        const auto cgot = down(cy, cel), cwant = down(cref, cel);
+        check(std::memcmp(cgot.data(), cwant.data(), cel * 2) == 0,
+              "cold NB=2 (>48 KB smem) CUDA graph capture/replay on fresh KH=7 codec == n=1 bit-for-bit");
+        cudaFree(dcx); cudaFree(dci); cudaFree(cy); cudaFree(cref);
+        g = saved_g;
+    }
 
     auto run_bank = [&](int rows, int cols) {
         auto build_raw = [&]() {
@@ -463,11 +510,399 @@ int main(int argc, char ** argv) try {
             }
             ck(cudaStreamDestroy(s2));
         }
+        {   // Wide paired verify (n = 8, topk = 8 -> 2 * 8 * 8 = 128 == XW_MOE_MAX_PARTS) + independent ya / yb
+            // (including yb < ya), plus full expert_matvec_dedup / expert_matvec_dedup2 coverage:
+            // - variable cnt in [1..8], interleaved slot = -1 / cnt = 0 skipped groups, empty & all-skipped calls
+            // - chunked groups > XW_MOE_MAX_PARTS (160 for both dedup and dedup2)
+            // - non-pairable bank fallback and foreign-format guard in expert_matvec_dedup2
+            // - NB=2 full-width n=16, topk=8 (128 parts, >48 KB dynamic SMEM)
+            // - RAII CUDA graph capture/replay (dedup + dedup2) and distinct-input 2-stream concurrency
+            const uint32_t saved_g = g;
+            const Mat m2 = wf->load(build_raw(), rows * E, cols, upload, s);
+            {   // n = 8, topk = 8 paired one-pass check (2 * 8 * 8 = 128 == XW_MOE_MAX_PARTS) with E8 = 10 >= WK
+                // (distinct experts per token, as in real top-k routing) and reversed ya / yb allocations (yb < ya).
+                constexpr int E8 = 10, WN = 8, WK = 8;
+                const int WA = WN * WK;
+                auto build_raw_e8 = [&]() {
+                    std::vector<char> r;
+                    for (int e = 0; e < E8; ++e) {
+                        const uint32_t words = 16u * uint32_t((e % 3 == 1) ? 3 : 2);
+                        const X3Record rec = x3_record_make(rows, cols, words, X3_CODEC_MUL1);
+                        r.insert(r.end(), reinterpret_cast<const char *>(&rec), reinterpret_cast<const char *>(&rec) + sizeof rec);
+                        for (size_t i = 0; i < size_t(rows / 16) * (cols / 16) * words; ++i) {
+                            const uint16_t w = uint16_t(lcg() >> 16);
+                            r.insert(r.end(), reinterpret_cast<const char *>(&w), reinterpret_cast<const char *>(&w) + 2);
+                        }
+                        for (int i = 0; i < cols + rows; ++i) {
+                            const __half h = __float2half(0.5f + std::fabs(rnd()));
+                            r.insert(r.end(), reinterpret_cast<const char *>(&h), reinterpret_cast<const char *>(&h) + 2);
+                        }
+                    }
+                    return r;
+                };
+                const Mat ma8 = wf->load(build_raw_e8(), rows * E8, cols, upload, s);
+                const Mat mb8 = wf->load(build_raw_e8(), rows * E8, cols, upload, s);
+                check(wf->can_expert_matvec2(ma8, mb8, rows), "E8=10 pairable bank for n=8 topk=8");
+                std::vector<int> wids(static_cast<size_t>(WA));
+                for (int t = 0; t < WN; ++t) {
+                    for (int k = 0; k < WK; ++k) {
+                        const int a = t * WK + k;
+                        wids[size_t(a)] = (a % 11 == 5) ? -1 : ((t * 3 + k) % E8);
+                    }
+                }
+                std::vector<__half> wx(size_t(WN) * size_t(cols));
+                for (auto & v : wx) v = __float2half(rnd());
+                __half * dx = up(wx); int * di = up(wids);
+                const size_t el = size_t(WA) * size_t(rows);
+                __nv_bfloat16 * ya = nullptr, * yb = nullptr, * refa = nullptr, * refb = nullptr;
+                ck(cudaMalloc(&yb, el * 2)); ck(cudaMalloc(&ya, el * 2));
+                ck(cudaMalloc(&refa, el * 2)); ck(cudaMalloc(&refb, el * 2));
+                // Force reversed order when allocator placed yb above ya.
+                if (yb > ya) std::swap(ya, yb);
+                ck(cudaMemsetAsync(ya, 0xA5, el * 2, s)); ck(cudaMemsetAsync(yb, 0xA5, el * 2, s));
+                ck(cudaMemsetAsync(refa, 0xA5, el * 2, s)); ck(cudaMemsetAsync(refb, 0xA5, el * 2, s));
+                wf->expert_matvec2(ma8, mb8, dx, ya, yb, rows, di, WN, WK, s);
+                for (int t = 0; t < WN; ++t) {
+                    wf->expert_matvec(ma8, dx + size_t(t) * cols, refa + size_t(t * WK) * rows, rows, di + t * WK, 1, WK, false, s);
+                    wf->expert_matvec(mb8, dx + size_t(t) * cols, refb + size_t(t * WK) * rows, rows, di + t * WK, 1, WK, false, s);
+                }
+                ck(cudaStreamSynchronize(s));
+                const auto ga = down(ya, el), gb = down(yb, el), ra = down(refa, el), rb = down(refb, el);
+                check(std::memcmp(ga.data(), ra.data(), el * 2) == 0 && std::memcmp(gb.data(), rb.data(), el * 2) == 0,
+                      "n=8 topk=8 paired expert_matvec2 (128 parts, yb < ya) == n=1 bit-for-bit");
+                cudaFree(dx); cudaFree(di); cudaFree(ya); cudaFree(yb); cudaFree(refa); cudaFree(refb);
+
+                // n = 16, topk = 8 single-pass NB=2 check (16 * 8 = 128 == XW_MOE_MAX_PARTS, smem > 48 KB at cols=3072)
+                constexpr int WN16 = 16;
+                const int WA16 = WN16 * WK;
+                std::vector<int> wids16(static_cast<size_t>(WA16));
+                for (int t = 0; t < WN16; ++t)
+                    for (int k = 0; k < WK; ++k)
+                        wids16[size_t(t * WK + k)] = ((t * 7 + k) % E8);
+                std::vector<__half> wx16(size_t(WN16) * size_t(cols));
+                for (auto & v : wx16) v = __float2half(rnd());
+                __half * dx16 = up(wx16); int * di16 = up(wids16);
+                const size_t el16 = size_t(WA16) * size_t(rows);
+                __nv_bfloat16 * y16 = nullptr, * ref16 = nullptr;
+                ck(cudaMalloc(&y16, el16 * 2)); ck(cudaMalloc(&ref16, el16 * 2));
+                ck(cudaMemsetAsync(y16, 0xA5, el16 * 2, s)); ck(cudaMemsetAsync(ref16, 0xA5, el16 * 2, s));
+                wf->expert_matvec(ma8, dx16, y16, rows, di16, WN16, WK, false, s);
+                for (int t = 0; t < WN16; ++t)
+                    wf->expert_matvec(ma8, dx16 + size_t(t) * cols, ref16 + size_t(t * WK) * rows, rows,
+                                      di16 + t * WK, 1, WK, false, s);
+                ck(cudaStreamSynchronize(s));
+                const auto g16 = down(y16, el16), r16 = down(ref16, el16);
+                check(std::memcmp(g16.data(), r16.data(), el16 * 2) == 0,
+                      "n=16 topk=8 NB=2 expert_matvec (128 parts, >48 KB smem) == n=1 bit-for-bit");
+                cudaFree(dx16); cudaFree(di16); cudaFree(y16); cudaFree(ref16);
+            }
+            {   // dmap dedup & dedup2: variable cnt 1..8, skipped groups, chunked > XW_MOE_MAX_PARTS, non-pairable, graph
+                constexpr int DS = x3::XW_DMAP_STRIDE, DC = x3::XW_DMAP_COLS;
+                const int n_tok = 32;
+                const int cnt_pat[] = {1, 2, 0, 3, 1, 5, 8, 4, 1, 7, 2, 6};
+                const int total_groups = 160;  // > XW_MOE_MAX_PARTS (128) for dedup and > 64 for dedup2
+                std::vector<int> dm(size_t(total_groups) * DS, -1);
+                std::vector<int> ref_slots, ref_in_row, ref_out_row;
+                int out_cursor = 0;
+                for (int gi = 0; gi < total_groups; ++gi) {
+                    int * rec = dm.data() + size_t(gi) * DS;
+                    std::fill_n(rec, DS, 0);
+                    if (gi % 13 == 4 || gi >= total_groups - 3) {  // skipped slot = -1 (interleaved + trailing)
+                        rec[0] = -1;
+                        rec[1] = 2;
+                        continue;
+                    }
+                    const int c = cnt_pat[gi % int(sizeof(cnt_pat) / sizeof(cnt_pat[0]))];
+                    const int e = (gi * 5 + 1) % E;
+                    rec[0] = e;
+                    rec[1] = c;
+                    for (int k = 0; k < c; ++k) {
+                        const int in_r = (gi * 3 + k * 7) % n_tok;
+                        const int out_r = out_cursor++;
+                        rec[2 + k] = in_r;
+                        rec[2 + DC + k] = out_r;
+                        ref_slots.push_back(e);
+                        ref_in_row.push_back(in_r);
+                        ref_out_row.push_back(out_r);
+                    }
+                }
+                const int n_out = out_cursor + 3;  // +3 trailing poisoned guard rows never written
+                std::vector<__half> dx_h(size_t(n_tok) * size_t(cols));
+                for (auto & v : dx_h) v = __float2half(rnd());
+                __half * dx = up(dx_h);
+                int * d_dm = up(dm);
+                const size_t el = size_t(n_out) * size_t(rows);
+                __nv_bfloat16 * ya = nullptr, * yb = nullptr, * y1 = nullptr, * refa = nullptr, * refb = nullptr;
+                ck(cudaMalloc(&yb, el * 2)); ck(cudaMalloc(&ya, el * 2)); ck(cudaMalloc(&y1, el * 2));
+                ck(cudaMalloc(&refa, el * 2)); ck(cudaMalloc(&refb, el * 2));
+                if (yb > ya) std::swap(ya, yb);
+                // Compute n=1 exact reference per active assignment row.
+                ck(cudaMemsetAsync(refa, 0xA5, el * 2, s)); ck(cudaMemsetAsync(refb, 0xA5, el * 2, s));
+                {
+                    std::vector<int> one_id(1);
+                    int * d_one = up(one_id);
+                    for (size_t i = 0; i < ref_slots.size(); ++i) {
+                        ck(cudaMemcpyAsync(d_one, &ref_slots[i], sizeof(int), cudaMemcpyHostToDevice, s));
+                        wf->expert_matvec(m, dx + size_t(ref_in_row[i]) * cols, refa + size_t(ref_out_row[i]) * rows,
+                                          rows, d_one, 1, 1, false, s);
+                        wf->expert_matvec(m2, dx + size_t(ref_in_row[i]) * cols, refb + size_t(ref_out_row[i]) * rows,
+                                          rows, d_one, 1, 1, false, s);
+                    }
+                    ck(cudaStreamSynchronize(s));
+                    cudaFree(d_one);
+                }
+                const auto ra = down(refa, el), rb = down(refb, el);
+
+                // 1) Chunked expert_matvec_dedup (160 groups > 128) & expert_matvec_dedup2 (160 groups > 64, yb < ya)
+                ck(cudaMemsetAsync(y1, 0xA5, el * 2, s));
+                ck(cudaMemsetAsync(ya, 0xA5, el * 2, s)); ck(cudaMemsetAsync(yb, 0xA5, el * 2, s));
+                wf->expert_matvec_dedup(m, dx, y1, rows, d_dm, total_groups, s);
+                wf->expert_matvec_dedup2(m, m2, dx, ya, yb, rows, d_dm, total_groups, s);
+                ck(cudaStreamSynchronize(s));
+                const auto g1 = down(y1, el), ga = down(ya, el), gb = down(yb, el);
+                check(std::memcmp(g1.data(), ra.data(), el * 2) == 0,
+                      "chunked expert_matvec_dedup (160 groups, cnt=0..8, -1 skips) == n=1 bit-for-bit");
+                check(std::memcmp(ga.data(), ra.data(), el * 2) == 0 && std::memcmp(gb.data(), rb.data(), el * 2) == 0,
+                      "chunked expert_matvec_dedup2 (160 groups, yb < ya) == n=1 bit-for-bit");
+
+                // 2) Empty (groups = 0) and all-skipped (all slot = -1) calls leave poisoned output untouched
+                std::vector<int> all_skip(size_t(16) * DS, -1);
+                int * d_skip = up(all_skip);
+                ck(cudaMemsetAsync(y1, 0xA5, el * 2, s));
+                ck(cudaMemsetAsync(ya, 0xA5, el * 2, s)); ck(cudaMemsetAsync(yb, 0xA5, el * 2, s));
+                wf->expert_matvec_dedup(m, dx, y1, rows, d_skip, 0, s);
+                wf->expert_matvec_dedup(m, dx, y1, rows, d_skip, 16, s);
+                wf->expert_matvec_dedup2(m, m2, dx, ya, yb, rows, d_skip, 0, s);
+                wf->expert_matvec_dedup2(m, m2, dx, ya, yb, rows, d_skip, 16, s);
+                ck(cudaStreamSynchronize(s));
+                const auto s1 = down(y1, el), sa = down(ya, el), sb = down(yb, el);
+                auto all_a5 = [](const std::vector<__nv_bfloat16> & v) {
+                    for (const auto & x : v) { uint16_t b = 0; std::memcpy(&b, &x, 2); if (b != 0xA5A5u) return false; }
+                    return true;
+                };
+                check(all_a5(s1) && all_a5(sa) && all_a5(sb), "dedup/dedup2 groups=0 and all-skipped leave buffer untouched");
+                cudaFree(d_skip);
+
+                // 3) Non-pairable fallback in expert_matvec_dedup2 (all-K2 bank vs mixed K2/K3 bank)
+                std::vector<char> raw_k2;
+                for (int e = 0; e < E; ++e) {
+                    const uint32_t words = 32;  // K2 only -> different codec list than m (K2 + K3)
+                    const X3Record rec = x3_record_make(rows, cols, words, X3_CODEC_MUL1);
+                    raw_k2.insert(raw_k2.end(), reinterpret_cast<const char *>(&rec), reinterpret_cast<const char *>(&rec) + sizeof rec);
+                    for (size_t i = 0; i < size_t(rows / 16) * (cols / 16) * words; ++i) {
+                        const uint16_t w = uint16_t(lcg() >> 16);
+                        raw_k2.insert(raw_k2.end(), reinterpret_cast<const char *>(&w), reinterpret_cast<const char *>(&w) + 2);
+                    }
+                    for (int i = 0; i < cols + rows; ++i) {
+                        const __half h = __float2half(0.5f + std::fabs(rnd()));
+                        raw_k2.insert(raw_k2.end(), reinterpret_cast<const char *>(&h), reinterpret_cast<const char *>(&h) + 2);
+                    }
+                }
+                const Mat m_k2 = wf->load(raw_k2, rows * E, cols, upload, s);
+                ck(cudaMemsetAsync(y1, 0xA5, el * 2, s));
+                ck(cudaMemsetAsync(ya, 0xA5, el * 2, s)); ck(cudaMemsetAsync(yb, 0xA5, el * 2, s));
+                wf->expert_matvec_dedup(m_k2, dx, y1, rows, d_dm, 32, s);
+                wf->expert_matvec_dedup2(m, m_k2, dx, ya, yb, rows, d_dm, 32, s);
+                ck(cudaStreamSynchronize(s));
+                const auto np_ref_b = down(y1, el), np_got_b = down(yb, el);
+                ck(cudaMemsetAsync(y1, 0xA5, el * 2, s));
+                wf->expert_matvec_dedup(m, dx, y1, rows, d_dm, 32, s);
+                ck(cudaStreamSynchronize(s));
+                const auto np_ref_a = down(y1, el), np_got_a = down(ya, el);
+                check(std::memcmp(np_got_a.data(), np_ref_a.data(), el * 2) == 0 &&
+                      std::memcmp(np_got_b.data(), np_ref_b.data(), el * 2) == 0,
+                      "non-pairable expert_matvec_dedup2 falls back cleanly and matches single dedup bit-for-bit");
+
+                // 4) Foreign-format guards + invalid second bank leaves ya untouched (no partial write)
+                {
+                    Mat bad_m = m;
+                    bad_m.fmt = nullptr;
+                    bad_m.aux = reinterpret_cast<const void *>(uintptr_t(0x1234));
+                    bool threw0 = false, threw1 = false, threw2 = false, threw_bad_b = false;
+                    std::vector<int> one_id = {0};
+                    int * d_one = up(one_id);
+                    try { wf->expert_matvec(bad_m, dx, y1, rows, d_one, 1, 1, false, s); }
+                    catch (const std::invalid_argument &) { threw0 = true; }
+                    try { wf->expert_matvec_dedup(bad_m, dx, y1, rows, d_dm, 8, s); }
+                    catch (const std::invalid_argument &) { threw1 = true; }
+                    try { wf->expert_matvec_dedup2(m, bad_m, dx, ya, yb, rows, d_dm, 8, s); }
+                    catch (const std::invalid_argument &) { threw2 = true; }
+                    Mat bad_x3 = m;
+                    bad_x3.aux = nullptr;
+                    bad_x3.p = nullptr;
+                    bad_x3.layout = 0;
+                    ck(cudaMemsetAsync(ya, 0xA5, el * 2, s)); ck(cudaStreamSynchronize(s));
+                    try { wf->expert_matvec_dedup2(m, bad_x3, dx, ya, yb, rows, d_dm, 8, s); }
+                    catch (const std::runtime_error &) { threw_bad_b = true; }
+                    ck(cudaStreamSynchronize(s));
+                    check(threw0 && threw1 && threw2 && threw_bad_b && all_a5(down(ya, el)),
+                          "foreign-format & invalid-second-bank guards throw without dereferencing aux or mutating ya");
+                    cudaFree(d_one);
+                }
+
+                // 4b) n = 1 paired (yb < ya) & wide topk = 40 (> 32 threads in parallel xw_moe_build_k)
+                {
+                    constexpr int K40 = 40;
+                    std::vector<int> ids40(K40);
+                    for (int k = 0; k < K40; ++k) ids40[size_t(k)] = (k * 3 + 1) % E;
+                    int * d40 = up(ids40);
+                    const size_t el40 = size_t(K40) * size_t(rows);
+                    __nv_bfloat16 * p_ya = nullptr, * p_yb = nullptr, * p_ra = nullptr, * p_rb = nullptr;
+                    ck(cudaMalloc(&p_yb, el40 * 2)); ck(cudaMalloc(&p_ya, el40 * 2));
+                    ck(cudaMalloc(&p_ra, el40 * 2)); ck(cudaMalloc(&p_rb, el40 * 2));
+                    if (p_yb > p_ya) std::swap(p_ya, p_yb);
+                    ck(cudaMemsetAsync(p_ya, 0xA5, el40 * 2, s)); ck(cudaMemsetAsync(p_yb, 0xA5, el40 * 2, s));
+                    ck(cudaMemsetAsync(p_ra, 0xA5, el40 * 2, s)); ck(cudaMemsetAsync(p_rb, 0xA5, el40 * 2, s));
+                    wf->expert_matvec2(m, m2, dx, p_ya, p_yb, rows, d40, 1, K40, s);
+                    wf->expert_matvec(m, dx, p_ra, rows, d40, 1, K40, false, s);
+                    wf->expert_matvec(m2, dx, p_rb, rows, d40, 1, K40, false, s);
+                    ck(cudaStreamSynchronize(s));
+                    const auto ga40 = down(p_ya, el40), gb40 = down(p_yb, el40);
+                    const auto ra40 = down(p_ra, el40), rb40 = down(p_rb, el40);
+                    check(std::memcmp(ga40.data(), ra40.data(), el40 * 2) == 0 &&
+                          std::memcmp(gb40.data(), rb40.data(), el40 * 2) == 0,
+                          "n=1 topk=40 (>32 threads) paired expert_matvec2 (yb < ya) == expert_matvec bit-for-bit");
+                    cudaFree(d40); cudaFree(p_ya); cudaFree(p_yb); cudaFree(p_ra); cudaFree(p_rb);
+                }
+
+                // 4c) Device-built moe_dedup_maps (slots=nullptr + identity slot_iota, MiniMax M3 / DSpark pipeline):
+                //     expert_matvec_dedup2 (gate+up) and per-slot expert_matvec_dedup (down) == n=1 bit-for-bit.
+                {
+                    constexpr int MN = 6, MK = 4, MA = MN * MK;
+                    std::vector<int> mids(MA), miota(E);
+                    for (int e = 0; e < E; ++e) miota[size_t(e)] = e;
+                    for (int t = 0; t < MN; ++t)
+                        for (int k = 0; k < MK; ++k) mids[size_t(t * MK + k)] = (t * 2 + k) % E;
+                    int * d_mids = up(mids), * d_iota = up(miota);
+                    int * d_mgu = nullptr, * d_mdn = nullptr;
+                    ck(cudaMalloc(&d_mgu, size_t(MA) * size_t(DS) * sizeof(int)));
+                    ck(cudaMalloc(&d_mdn, size_t(MA) * size_t(DS) * sizeof(int)));
+                    tqllm_cuda::moe_dedup_maps(d_mids, d_iota, MA, MK, nullptr, d_mgu, d_mdn, MA, s);
+                    const size_t mel = size_t(MA) * size_t(rows);
+                    std::vector<__half> mact(size_t(MA) * size_t(cols));
+                    for (auto & v : mact) v = __float2half(rnd());
+                    __half * d_mact = up(mact);
+                    __nv_bfloat16 * mga = nullptr, * mgb = nullptr, * md1 = nullptr;
+                    __nv_bfloat16 * rga = nullptr, * rgb = nullptr, * rd1 = nullptr;
+                    for (auto ** p : {&mga, &mgb, &md1, &rga, &rgb, &rd1}) {
+                        ck(cudaMalloc(p, mel * 2));
+                        ck(cudaMemsetAsync(*p, 0xA5, mel * 2, s));
+                    }
+                    wf->expert_matvec_dedup2(m, m2, dx, mga, mgb, rows, d_mgu, MA, s);
+                    wf->expert_matvec_dedup(m, d_mact, md1, rows, d_mdn, MA, s);
+                    for (int t = 0; t < MN; ++t) {
+                        wf->expert_matvec(m, dx + size_t(t) * cols, rga + size_t(t * MK) * rows, rows, d_mids + t * MK, 1, MK, false, s);
+                        wf->expert_matvec(m2, dx + size_t(t) * cols, rgb + size_t(t * MK) * rows, rows, d_mids + t * MK, 1, MK, false, s);
+                        wf->expert_matvec(m, d_mact + size_t(t * MK) * cols, rd1 + size_t(t * MK) * rows, rows, d_mids + t * MK, 1, MK, true, s);
+                    }
+                    ck(cudaStreamSynchronize(s));
+                    const auto g_ga = down(mga, mel), g_gb = down(mgb, mel), g_dn = down(md1, mel);
+                    const auto w_ga = down(rga, mel), w_gb = down(rgb, mel), w_dn = down(rd1, mel);
+                    check(std::memcmp(g_ga.data(), w_ga.data(), mel * 2) == 0 &&
+                          std::memcmp(g_gb.data(), w_gb.data(), mel * 2) == 0 &&
+                          std::memcmp(g_dn.data(), w_dn.data(), mel * 2) == 0,
+                          "device moe_dedup_maps (slots=nullptr, identity iota) -> X3 dedup2 + dedup == n=1 bit-for-bit");
+                    cudaFree(d_mids); cudaFree(d_iota); cudaFree(d_mgu); cudaFree(d_mdn); cudaFree(d_mact);
+                    cudaFree(mga); cudaFree(mgb); cudaFree(md1); cudaFree(rga); cudaFree(rgb); cudaFree(rd1);
+                }
+
+                // 5) RAII CUDA graph capture + replay of both chunked expert_matvec_dedup2 and expert_matvec_dedup
+                ck(cudaStreamSynchronize(s));
+                GraphExec gx_d(instantiate_graph(capture_graph(s, [&]() {
+                    wf->expert_matvec_dedup2(m, m2, dx, ya, yb, rows, d_dm, total_groups, s);
+                    wf->expert_matvec_dedup(m, dx, y1, rows, d_dm, total_groups, s);
+                })));
+                ck(cudaMemsetAsync(ya, 0xA5, el * 2, s)); ck(cudaMemsetAsync(yb, 0xA5, el * 2, s));
+                ck(cudaMemsetAsync(y1, 0xA5, el * 2, s));
+                ck(cudaGraphLaunch(gx_d.get(), s));
+                ck(cudaStreamSynchronize(s));
+                const auto cga = down(ya, el), cgb = down(yb, el), cg1 = down(y1, el);
+                check(std::memcmp(cga.data(), ra.data(), el * 2) == 0 &&
+                      std::memcmp(cgb.data(), rb.data(), el * 2) == 0 &&
+                      std::memcmp(cg1.data(), ra.data(), el * 2) == 0,
+                      "CUDA graph capture/replay of chunked dedup2 + dedup == n=1 bit-for-bit");
+
+                // 6) Two-stream concurrency on expert_matvec_dedup2 with DISTINCT banks and dmap slices vs single refs
+                cudaStream_t s2; ck(cudaStreamCreate(&s2));
+                __nv_bfloat16 * y2a = nullptr, * y2b = nullptr;
+                ck(cudaMalloc(&y2a, el * 2)); ck(cudaMalloc(&y2b, el * 2));
+                const int * d_dm2 = d_dm + size_t(48) * DS;
+                ck(cudaMemsetAsync(ya, 0xA5, el * 2, s)); ck(cudaMemsetAsync(yb, 0xA5, el * 2, s));
+                wf->expert_matvec_dedup2(m, m2, dx, ya, yb, rows, d_dm, 48, s);
+                ck(cudaStreamSynchronize(s));
+                const auto s1_ref_a = down(ya, el), s1_ref_b = down(yb, el);
+                ck(cudaMemsetAsync(y2a, 0xA5, el * 2, s2)); ck(cudaMemsetAsync(y2b, 0xA5, el * 2, s2));
+                wf->expert_matvec_dedup2(m2, m, dx, y2a, y2b, rows, d_dm2, 48, s2);
+                ck(cudaStreamSynchronize(s2));
+                const auto s2_ref_a = down(y2a, el), s2_ref_b = down(y2b, el);
+                int dbad = 0;
+                for (int round = 0; round < 50; ++round) {
+                    ck(cudaMemsetAsync(ya, 0xA5, el * 2, s)); ck(cudaMemsetAsync(yb, 0xA5, el * 2, s));
+                    ck(cudaMemsetAsync(y2a, 0xA5, el * 2, s2)); ck(cudaMemsetAsync(y2b, 0xA5, el * 2, s2));
+                    spin_kernel<<<1, 1, 0, s>>>(static_cast<long long>(lcg() % 150000));
+                    spin_kernel<<<1, 1, 0, s2>>>(static_cast<long long>(lcg() % 150000));
+                    wf->expert_matvec_dedup2(m, m2, dx, ya, yb, rows, d_dm, 48, s);
+                    wf->expert_matvec_dedup2(m2, m, dx, y2a, y2b, rows, d_dm2, 48, s2);
+                    ck(cudaStreamSynchronize(s)); ck(cudaStreamSynchronize(s2));
+                    const auto a1 = down(ya, el), b1 = down(yb, el), a2 = down(y2a, el), b2 = down(y2b, el);
+                    dbad += std::memcmp(a1.data(), s1_ref_a.data(), el * 2) != 0 ||
+                            std::memcmp(b1.data(), s1_ref_b.data(), el * 2) != 0 ||
+                            std::memcmp(a2.data(), s2_ref_a.data(), el * 2) != 0 ||
+                            std::memcmp(b2.data(), s2_ref_b.data(), el * 2) != 0;
+                }
+                check(dbad == 0, "expert_matvec_dedup2 on two streams (distinct inputs) matches single-stream refs");
+                cudaFree(y2a); cudaFree(y2b); ck(cudaStreamDestroy(s2));
+                cudaFree(dx); cudaFree(d_dm); cudaFree(ya); cudaFree(yb); cudaFree(y1); cudaFree(refa); cudaFree(refb);
+                std::printf("x3_moe dedup/dedup2 %dx%d: n=8x8, n=16x8 NB=2, 160-group, fallback, graph, 2-stream OK\n",
+                            rows, cols);
+            }
+            g = saved_g;
+        }
         cudaFree(wd);
     };
 
     run_bank(512, 1024);   // rows: one 512-column item of the prompt lists
-    run_bank(512, 3072);   // 192 k slices: the routed part splits its k range (kparts 2), P sums in another order
+    // Capture a graph on the smaller 512x1024 shape (2 codecs), then run run_bank(512, 3072) + 8-codec m8 to grow
+    // sc.moe_a, sc.moe_p, and sc.moe_l, then replay this graph to verify captured MoE scratch retirement (no UAF).
+    std::unique_ptr<GraphExec> grow_graph;
+    __half * gg_x = nullptr; int * gg_dm = nullptr; __nv_bfloat16 * gg_y = nullptr;
+    std::vector<__nv_bfloat16> gg_ref;
+    {
+        const uint32_t saved_g = g;
+        g = 0x910F4A1u;
+        const int gr_r = 512, gr_c = 1024;
+        std::vector<char> raw_g;
+        for (int e = 0; e < 2; ++e) {
+            const X3Record rec = x3_record_make(gr_r, gr_c, 32, X3_CODEC_MUL1);
+            raw_g.insert(raw_g.end(), reinterpret_cast<const char *>(&rec), reinterpret_cast<const char *>(&rec) + sizeof rec);
+            for (size_t i = 0; i < size_t(gr_r / 16) * (gr_c / 16) * 32u; ++i) {
+                const uint16_t w = uint16_t(lcg() >> 16);
+                raw_g.insert(raw_g.end(), reinterpret_cast<const char *>(&w), reinterpret_cast<const char *>(&w) + 2);
+            }
+            for (int i = 0; i < gr_c + gr_r; ++i) {
+                const __half h = __float2half(0.5f + std::fabs(rnd()));
+                raw_g.insert(raw_g.end(), reinterpret_cast<const char *>(&h), reinterpret_cast<const char *>(&h) + 2);
+            }
+        }
+        const Mat mg = wf->load(raw_g, gr_r * 2, gr_c, upload, s);
+        std::vector<__half> hx(size_t(2) * gr_c);
+        for (auto & v : hx) v = __float2half(rnd());
+        std::vector<int> hdm(size_t(2) * x3::XW_DMAP_STRIDE, 0);
+        hdm[0] = 0; hdm[1] = 2; hdm[2] = 0; hdm[3] = 1; hdm[2 + x3::XW_DMAP_COLS] = 0; hdm[3 + x3::XW_DMAP_COLS] = 1;
+        hdm[x3::XW_DMAP_STRIDE + 0] = 1; hdm[x3::XW_DMAP_STRIDE + 1] = 1;
+        hdm[x3::XW_DMAP_STRIDE + 2] = 1; hdm[x3::XW_DMAP_STRIDE + 2 + x3::XW_DMAP_COLS] = 2;
+        gg_x = up(hx); gg_dm = up(hdm);
+        ck(cudaMalloc(&gg_y, size_t(3) * gr_r * 2));
+        ck(cudaMemsetAsync(gg_y, 0xA5, size_t(3) * gr_r * 2, s));
+        wf->expert_matvec_dedup(mg, gg_x, gg_y, gr_r, gg_dm, 2, s);
+        ck(cudaStreamSynchronize(s));
+        gg_ref = down(gg_y, size_t(3) * gr_r);
+        grow_graph = std::make_unique<GraphExec>(instantiate_graph(capture_graph(s, [&]() {
+            wf->expert_matvec_dedup(mg, gg_x, gg_y, gr_r, gg_dm, 2, s);
+        })));
+        g = saved_g;
+    }
+    run_bank(512, 3072);   // 192 k slices: grows sc.moe_a and sc.moe_p after grow_graph capture
 
     {   // All 8 wide-pmoe codecs KH in {3,4,5,6,7,8,10,12}: bitwise parity between wide pmoe (count=65 -> 64 wide +
         // 1 narrow) and narrow pmoe (32 + 32 + 1), plus 18 consecutive large-list uploads wrapping the 16-slot pinned ring.
@@ -517,6 +952,7 @@ int main(int argc, char ** argv) try {
         ck(cudaStreamSynchronize(s));
         const auto ref_narrow = down(dy_narrow, size_t(total_a) * rows);
         int ring_diff = 0;
+        double ring_max_rel = 0.0;
         for (int round = 0; round < 18; ++round) {  // 16 lists/call (~80 KiB > 32 KiB) wraps 16-slot pinned ring
             ck(cudaMemsetAsync(dy_wide, 0x5A, size_t(total_a) * rows * 2, s));
             check(wf->expert_gemm_with_host_counts(m8, dx8, dy_wide, rows, nullptr, cnt_wide.data(), dgw, cap, E8, 1, true, s),
@@ -525,12 +961,33 @@ int main(int argc, char ** argv) try {
                 ck(cudaStreamSynchronize(s));
                 const auto got_wide = down(dy_wide, size_t(total_a) * rows);
                 if (std::memcmp(got_wide.data(), ref_narrow.data(), ref_narrow.size() * 2) != 0) ++ring_diff;
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0; i < ref_narrow.size(); ++i) {
+                    const double a = __bfloat162float(ref_narrow[i]), b = __bfloat162float(got_wide[i]);
+                    num += (a - b) * (a - b);
+                    den += a * a;
+                }
+                ring_max_rel = std::max(ring_max_rel, std::sqrt(num / std::max(den, 1e-12)));
             }
         }
         ck(cudaStreamSynchronize(s));
-        std::printf("x3_moe all-8 codecs KH={3,4,5,6,7,8,10,12} wide==narrow bitwise + 18-round ring wrap: %d diffs\n",
-                    ring_diff);
-        check(ring_diff == 0, "all-8 wide codecs bitwise equal to narrow pmoe across pinned ring wrap");
+        std::printf("x3_moe all-8 codecs KH={3,4,5,6,7,8,10,12} wide==narrow bitwise + 18-round ring wrap: %d diffs (rel=%.2e)\n",
+                    ring_diff, ring_max_rel);
+        if (wf->has_matvec_ld()) {
+            check(ring_diff == 0, "all-8 wide codecs bitwise equal to narrow pmoe across pinned ring wrap");
+        } else {
+            check(ring_max_rel < 1e-3, "all-8 wide codecs close to narrow cuBLAS fallback under x3v");
+        }
+        // Replay grow_graph AFTER run_bank(512, 3072) grew sc.moe_a/sc.moe_p and m8 (8 codecs) grew sc.moe_l:
+        // retired MoE scratch must keep the earlier graph valid and bit-identical.
+        ck(cudaMemsetAsync(gg_y, 0xA5, gg_ref.size() * 2, s));
+        ck(cudaGraphLaunch(grow_graph->get(), s));
+        ck(cudaStreamSynchronize(s));
+        const auto gg_got = down(gg_y, gg_ref.size());
+        check(std::memcmp(gg_got.data(), gg_ref.data(), gg_ref.size() * 2) == 0,
+              "captured dedup graph replays bit-identically after subsequent sc.moe_{a,p,l} growth");
+        grow_graph.reset();
+        cudaFree(gg_x); cudaFree(gg_dm); cudaFree(gg_y);
         cudaFree(dx8); cudaFree(dgw); cudaFree(dga); cudaFree(dgb); cudaFree(dgc);
         cudaFree(dy_narrow); cudaFree(dy_wide);
     }
@@ -1179,6 +1636,73 @@ int main(int argc, char ** argv) try {
                 check(throws([&] { (void) gemm(m, nullptr, cs.data(), dgs); }), "a stale layout table is detected");
                 check(same(gemm(bank, nullptr, cs.data(), dgs)), "the bank still works after the report");
             }
+            // Padded-bank expert_matvec_dedup and paired expert_matvec_dedup2 (same layout, different per-slot widths)
+            {
+                constexpr int DS = x3::XW_DMAP_STRIDE, DC = x3::XW_DMAP_COLS;
+                // Second padded bank with shifted slot widths (exercises independent codec0 != codec1 in xw_dmap_build_k<true>)
+                std::vector<char> recs2, slots2(size_t(E) * slot_b, char(0x5a));
+                for (int e = 0; e < E; ++e) {
+                    const int kh2 = KH[(e + 1) % E];
+                    const X3Record rec = x3_record_make(uint32_t(rows), uint32_t(cols), uint32_t(8 * kh2), X3_CODEC_MUL1);
+                    std::vector<uint16_t> tr(x3_trellis_bytes(rows, cols, rec.words) / 2);
+                    for (auto & w : tr) w = uint16_t(lcg() >> 16);
+                    std::vector<__half> sc(size_t(rows) + size_t(cols));
+                    for (auto & h : sc) h = __float2half(0.5f + std::fabs(rnd()));
+                    auto put2 = [&](const void * p, size_t n) { recs2.insert(recs2.end(), static_cast<const char *>(p), static_cast<const char *>(p) + n); };
+                    put2(&rec, sizeof rec); put2(tr.data(), tr.size() * 2); put2(sc.data(), sc.size() * 2);
+                    char * sl = slots2.data() + size_t(slot_of[e]) * slot_b;
+                    std::memcpy(sl, &rec, sizeof rec);
+                    std::memcpy(sl + x3_slot_trellis_offset(rows, cols), tr.data(), tr.size() * 2);
+                    std::memcpy(sl + x3_slot_suh_offset(), sc.data(), sc.size() * 2);
+                }
+                const Mat ref2 = wf->load(recs2, rows * E, cols, upload, s);
+                char * d_slots2 = up(slots2);
+                Mat bank2{d_slots2, GGML_X3, rows * E, cols, nullptr, wf, nullptr, uint32_t(slot_b)};
+                const int n_tok = 8, ng = 10;
+                std::vector<int> dm_ref(size_t(ng) * DS, 0), dm_pad(size_t(ng) * DS, 0);
+                int out_c = 0;
+                for (int gi = 0; gi < ng; ++gi) {
+                    int * r0 = dm_ref.data() + size_t(gi) * DS;
+                    int * r1 = dm_pad.data() + size_t(gi) * DS;
+                    if (gi == 3 || gi == 9) { r0[0] = r1[0] = -1; r0[1] = r1[1] = 2; continue; }
+                    const int e = (gi * 5 + 1) % E;
+                    const int c = 1 + (gi % 4);
+                    r0[0] = e; r1[0] = slot_of[e];
+                    r0[1] = r1[1] = c;
+                    for (int k = 0; k < c; ++k) {
+                        const int ir = (gi + k * 3) % n_tok, orow = out_c++;
+                        r0[2 + k] = r1[2 + k] = ir;
+                        r0[2 + DC + k] = r1[2 + DC + k] = orow;
+                    }
+                }
+                std::vector<__half> xdm(size_t(n_tok) * size_t(cols));
+                for (auto & v : xdm) v = __float2half(rnd());
+                __half * dxdm = up(xdm); int * dmr = up(dm_ref), * dmp = up(dm_pad);
+                const size_t el_dm = size_t(out_c + 1) * size_t(rows);
+                __nv_bfloat16 * ra_d = nullptr, * rb_d = nullptr, * pa_d = nullptr, * pb_d = nullptr;
+                ck(cudaMalloc(&ra_d, el_dm * 2)); ck(cudaMalloc(&rb_d, el_dm * 2));
+                ck(cudaMalloc(&pa_d, el_dm * 2)); ck(cudaMalloc(&pb_d, el_dm * 2));
+                ck(cudaMemsetAsync(ra_d, 0xA5, el_dm * 2, s)); ck(cudaMemsetAsync(rb_d, 0xA5, el_dm * 2, s));
+                ck(cudaMemsetAsync(pa_d, 0xA5, el_dm * 2, s)); ck(cudaMemsetAsync(pb_d, 0xA5, el_dm * 2, s));
+                wf->expert_matvec_dedup(ref, dxdm, ra_d, rows, dmr, ng, s);
+                wf->expert_matvec_dedup(ref2, dxdm, rb_d, rows, dmr, ng, s);
+                wf->expert_matvec_dedup2(bank, bank2, dxdm, pa_d, pb_d, rows, dmp, ng, s);
+                ck(cudaStreamSynchronize(s));
+                wf->check_expert_slots();
+                const auto dra = down(ra_d, el_dm), drb = down(rb_d, el_dm);
+                const auto dpa = down(pa_d, el_dm), dpb = down(pb_d, el_dm);
+                check(std::memcmp(dra.data(), dpa.data(), el_dm * 2) == 0 &&
+                      std::memcmp(drb.data(), dpb.data(), el_dm * 2) == 0,
+                      "padded bank expert_matvec_dedup2 (mixed KH gate != up) == descriptor banks bit-for-bit");
+                // Corrupt a record in bank2 only and confirm expert_matvec_dedup2 reports the fault.
+                ck(cudaMemsetAsync(d_slots2 + size_t(slot_of[1]) * slot_b, 0, sizeof(X3Record), s));
+                wf->expert_matvec_dedup2(bank, bank2, dxdm, pa_d, pb_d, rows, dmp, ng, s);
+                ck(cudaStreamSynchronize(s));
+                check(throws([&] { wf->check_expert_slots(); }), "padded expert_matvec_dedup2 reports bad bankB record");
+                check(!throws([&] { wf->check_expert_slots(); }), "padded dedup2 fault reported once");
+                cudaFree(d_slots2); cudaFree(dxdm); cudaFree(dmr); cudaFree(dmp);
+                cudaFree(ra_d); cudaFree(rb_d); cudaFree(pa_d); cudaFree(pb_d);
+            }
             ck(cudaMemsetAsync(d_slots + size_t(slot_of[2]) * slot_b, 0, sizeof(X3Record), s));
             check(throws([&] { (void) gemm(unnamed, nullptr, cs.data(), dgs); }), "expert_gemm refuses a slot without a record");
             int * d1 = up(std::vector<int>{slot_of[2], slot_of[0]});
@@ -1186,7 +1710,7 @@ int main(int argc, char ** argv) try {
             ck(cudaStreamSynchronize(s));
             check(throws([&] { wf->check_expert_slots(); }), "expert_matvec reports a slot without a record");
             check(!throws([&] { wf->check_expert_slots(); }), "a report is given once");
-            std::printf("x3_moe padded slots %dx%d: matvec n = 1..12, gemm and wrong-slot reports checked\n", rows, cols);
+            std::printf("x3_moe padded slots %dx%d: matvec n = 1..12, dedup2, gemm and wrong-slot reports checked\n", rows, cols);
             cudaFree(dx); cudaFree(dge); cudaFree(dgs); cudaFree(dcs); cudaFree(y); cudaFree(d_slots); cudaFree(wd); cudaFree(d1);
         }
     }

@@ -671,7 +671,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     std::map<std::string, const MappedGguf *> shard;
     std::map<std::string, std::shared_ptr<os::ReadFile>> shard_files;
     auto projs = std::make_shared<std::vector<std::array<ExpertProj, 3>>>(local.size());
-    std::vector<std::tuple<const WeightFormat *, int, int>> warmed;
+    std::vector<std::tuple<const WeightFormat *, int, int, size_t>> warmed;
     bool any_mmq = false;
     bool all_banked_tileable = has_mma_m16n8() && (cfg.hidden % 128) == 0 && (cfg.ff_exp % 128) == 0;
     bool tier_ok = true;
@@ -697,7 +697,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
                                          " (GGML type " + std::to_string(t.type) +
                                          "; routed experts require a supported quantized expert format or an all-F32 layer)");
             const int cols = int(t.ne[0]), rows = int(t.ne[1]);
-            const auto wkey = std::make_tuple(wf, rows, cols);
+            const auto wkey = std::make_tuple(wf, rows, cols, st);
             if (std::find(warmed.begin(), warmed.end(), wkey) == warmed.end()) {
                 wf->warm_expert_bank(rows, cols, st);
                 warmed.push_back(wkey);

@@ -651,6 +651,14 @@ inline bool ds41_can_verify_tokens(int n, int ring_rows, int sliding_window) {
 // Hit-first deduplicated dispatch maps for multi-token verify (n = 2..kDs41VerifyMax).
 // Compact indices [0..n_hit_asg) belong to resident hit groups and [n_hit_asg..n*K) to miss groups,
 // so gate/up + SwiGLU + down for all resident hits overlap with miss DMA and write directly to down_b[a].
+struct Ds41VerifyDedupCounts {
+    int hit_groups = 0;
+    int miss_groups = 0;
+    int hit_asgs = 0;
+    int miss_asgs = 0;
+    size_t gu_ints = 0;  // == dn_ints == size_t(hit_groups + miss_groups) * kDs41VerifyDedupStride
+};
+
 struct Ds41VerifyDedupPlan {
     std::vector<int> gu_map;
     std::vector<int> dn_map;
@@ -660,72 +668,129 @@ struct Ds41VerifyDedupPlan {
     int miss_asgs = 0;
 };
 
-inline Ds41VerifyDedupPlan ds41_build_verify_dedup_maps(const std::vector<int> &slots,
-                                                        const std::vector<uint8_t> &missed,
-                                                        int n, int K) {
-    Ds41VerifyDedupPlan plan;
+// Zero-allocation hit-first dedup map builder writing straight into caller-owned `dst_gu` / `dst_dn`
+// (when `dst_dn == nullptr`, writes `dn_map` contiguously at `dst_gu + gu_ints` for a single H2D upload).
+// Caller must provide capacity >= n * K * kDs41VerifyDedupStride ints per map (2x when `dst_dn == nullptr`).
+inline Ds41VerifyDedupCounts ds41_fill_verify_dedup_maps(const int *slots, const uint8_t *missed,
+                                                         int n, int K, int *dst_gu, int *dst_dn = nullptr) {
+    Ds41VerifyDedupCounts out{};
+    if (n <= 0 || K <= 0 || n > std::numeric_limits<int>::max() / K || !slots || !missed || !dst_gu) return out;
     const int total = n * K;
-    if (total <= 0 || int(slots.size()) != total || int(missed.size()) != total) return plan;
-    struct Bucket {
-        int slot = -1;
-        bool is_miss = false;
-        std::vector<int> asgs;
-    };
-    std::vector<Bucket> buckets;
-    buckets.reserve(size_t(total));
+    // Stack-backed intrusive bucket list avoids per-bucket heap allocations on verify (total <= 128).
+    constexpr int kStackMax = 128;
+    int s_ints[5 * kStackMax];
+    uint8_t s_miss[kStackMax];
+    std::vector<int> h_ints;
+    std::vector<uint8_t> h_miss;
+    int *buf = s_ints;
+    uint8_t *b_miss = s_miss;
+    if (total > kStackMax) {
+        h_ints.resize(5u * size_t(total));
+        h_miss.resize(size_t(total));
+        buf = h_ints.data();
+        b_miss = h_miss.data();
+    }
+    int *b_slot = buf;
+    int *b_head = buf + total;
+    int *b_tail = buf + 2 * total;
+    int *b_cnt = buf + 3 * total;
+    int *next_asg = buf + 4 * total;
+    int n_buckets = 0;
     for (int a = 0; a < total; ++a) {
         const int sl = slots[size_t(a)];
         if (sl < 0) continue;  // assignment skipped by GPU launch (e.g. executed on CPU host-tier lane)
-        const bool ms = missed[size_t(a)] != 0;
-        Bucket *found = nullptr;
-        for (auto &b : buckets) {
-            if (b.slot == sl && b.is_miss == ms) {
-                found = &b;
+        const uint8_t ms = missed[size_t(a)] != 0 ? 1u : 0u;
+        int bi = -1;
+        for (int i = 0; i < n_buckets; ++i) {
+            if (b_slot[i] == sl && b_miss[i] == ms) {
+                bi = i;
                 break;
             }
         }
-        if (!found) {
-            buckets.push_back({sl, ms, {}});
-            found = &buckets.back();
+        next_asg[a] = -1;
+        if (bi < 0) {
+            bi = n_buckets++;
+            b_slot[bi] = sl;
+            b_miss[bi] = ms;
+            b_head[bi] = b_tail[bi] = a;
+            b_cnt[bi] = 1;
+        } else {
+            next_asg[b_tail[bi]] = a;
+            b_tail[bi] = a;
+            ++b_cnt[bi];
         }
-        found->asgs.push_back(a);
     }
+    int total_groups = 0;
+    for (int i = 0; i < n_buckets; ++i)
+        total_groups += (b_cnt[i] + kDs41VerifyDedupCols - 1) / kDs41VerifyDedupCols;
+    const size_t map_ints = size_t(total_groups) * size_t(kDs41VerifyDedupStride);
+    out.gu_ints = map_ints;
+    if (map_ints == 0) return out;
+    int *gu = dst_gu;
+    int *dn = dst_dn ? dst_dn : (dst_gu + map_ints);
+    std::fill_n(gu, map_ints, 0);
+    std::fill_n(dn, map_ints, 0);
     int compact = 0;
-    auto emit_phase = [&](bool want_miss) {
+    size_t g_pos = 0;
+    auto emit_phase = [&](uint8_t want_miss) {
         int groups = 0, asgs_out = 0;
-        for (const auto &b : buckets) {
-            if (b.is_miss != want_miss) continue;
-            for (size_t off = 0; off < b.asgs.size(); off += size_t(kDs41VerifyDedupCols)) {
-                const int cnt = int(std::min<size_t>(size_t(kDs41VerifyDedupCols), b.asgs.size() - off));
-                const size_t base = plan.gu_map.size();
-                plan.gu_map.resize(base + size_t(kDs41VerifyDedupStride), 0);
-                plan.dn_map.resize(base + size_t(kDs41VerifyDedupStride), 0);
-                plan.gu_map[base + 0] = b.slot;
-                plan.gu_map[base + 1] = cnt;
-                plan.dn_map[base + 0] = b.slot;
-                plan.dn_map[base + 1] = cnt;
+        for (int i = 0; i < n_buckets; ++i) {
+            if (b_miss[i] != want_miss) continue;
+            int cur = b_head[i];
+            int rem = b_cnt[i];
+            while (rem > 0) {
+                const int cnt = std::min(kDs41VerifyDedupCols, rem);
+                const size_t base = g_pos * size_t(kDs41VerifyDedupStride);
+                gu[base + 0] = b_slot[i];
+                gu[base + 1] = cnt;
+                dn[base + 0] = b_slot[i];
+                dn[base + 1] = cnt;
                 for (int c = 0; c < cnt; ++c) {
-                    const int a = b.asgs[off + size_t(c)];
+                    const int a = cur;
+                    cur = next_asg[cur];
                     const int idx = compact++;
-                    plan.gu_map[base + 2 + size_t(c)] = a / K;
-                    plan.gu_map[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = idx;
-                    plan.dn_map[base + 2 + size_t(c)] = idx;
-                    plan.dn_map[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = a;
+                    gu[base + 2 + size_t(c)] = a / K;
+                    gu[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = idx;
+                    dn[base + 2 + size_t(c)] = idx;
+                    dn[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = a;
                 }
+                rem -= cnt;
+                ++g_pos;
                 ++groups;
                 asgs_out += cnt;
             }
         }
         if (want_miss) {
-            plan.miss_groups = groups;
-            plan.miss_asgs = asgs_out;
+            out.miss_groups = groups;
+            out.miss_asgs = asgs_out;
         } else {
-            plan.hit_groups = groups;
-            plan.hit_asgs = asgs_out;
+            out.hit_groups = groups;
+            out.hit_asgs = asgs_out;
         }
     };
-    emit_phase(false);
-    emit_phase(true);
+    emit_phase(0u);
+    emit_phase(1u);
+    return out;
+}
+
+inline Ds41VerifyDedupPlan ds41_build_verify_dedup_maps(const std::vector<int> &slots,
+                                                        const std::vector<uint8_t> &missed,
+                                                        int n, int K) {
+    Ds41VerifyDedupPlan plan;
+    if (n <= 0 || K <= 0 || n > std::numeric_limits<int>::max() / K) return plan;
+    const int total = n * K;
+    if (int(slots.size()) != total || int(missed.size()) != total) return plan;
+    const size_t cap = size_t(total) * size_t(kDs41VerifyDedupStride);
+    plan.gu_map.resize(cap);
+    plan.dn_map.resize(cap);
+    const Ds41VerifyDedupCounts c =
+        ds41_fill_verify_dedup_maps(slots.data(), missed.data(), n, K, plan.gu_map.data(), plan.dn_map.data());
+    plan.gu_map.resize(c.gu_ints);
+    plan.dn_map.resize(c.gu_ints);
+    plan.hit_groups = c.hit_groups;
+    plan.miss_groups = c.miss_groups;
+    plan.hit_asgs = c.hit_asgs;
+    plan.miss_asgs = c.miss_asgs;
     return plan;
 }
 

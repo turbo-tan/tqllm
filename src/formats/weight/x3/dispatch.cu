@@ -21,13 +21,15 @@ constexpr X3Codec mul1_row(const char* name) {
                 &x3_mul1_gemv<KH>, &x3_mul1_dequant<KH>, &x3_mul1_dequant_rows<KH>,
                 &x3_mul1_dequant_rows_range<KH>, &x3_mul1_dequant_rows_i8<KH>, &x3_mul1_ws_bytes<KH>,
                 &x3_mul1_window<KH>, &x3_mul1_window_f32<KH>,
-                &x3_mul1_moe<KH>, &x3_mul1_pmoe<KH>, &x3_mul1_pmoe_wide<KH>};
+                &x3_mul1_moe<KH>, &x3_mul1_moe_warm<KH>, &x3_mul1_moe_preflight<KH>,
+                &x3_mul1_pmoe<KH>, &x3_mul1_pmoe_wide<KH>};
     } else {
         return {X3_CODEC_MUL1, 8 * KH, name, true, false,
                 &x3_mul1_gemv<KH>, &x3_mul1_dequant<KH>, &x3_mul1_dequant_rows<KH>,
                 &x3_mul1_dequant_rows_range<KH>, &x3_mul1_dequant_rows_i8<KH>, &x3_mul1_ws_bytes<KH>,
                 nullptr, nullptr,  // dense K1.0 stays on the f32 path
-                &x3_mul1_moe<KH>, &x3_mul1_pmoe<KH>, &x3_mul1_pmoe_wide<KH>};
+                &x3_mul1_moe<KH>, &x3_mul1_moe_warm<KH>, &x3_mul1_moe_preflight<KH>,
+                &x3_mul1_pmoe<KH>, &x3_mul1_pmoe_wide<KH>};
     }
 }
 
@@ -38,7 +40,7 @@ const X3Codec kTable[] = {
     {2, 128, "testscalar-K8.0", false, true,
      &x3_testscalar_gemv, &x3_testscalar_dequant, &x3_testscalar_dequant_rows,
      &x3_testscalar_dequant_rows_range, &x3_testscalar_dequant_rows_i8, &x3_testscalar_ws_bytes,
-     nullptr, nullptr, nullptr, nullptr, nullptr},
+     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr},
 };
 
 __global__ void x3_cast_h_f32_kernel(const half* __restrict__ src, float* __restrict__ dst, int n) {
