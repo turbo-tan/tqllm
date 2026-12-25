@@ -396,7 +396,7 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
                                     candidate_source, masked, ratio, wpos + d,
                                     scores_stride, cand_stride, nd, s(), bmax_stride_win,
                                     compact_ckv, compact_ckv && reference_quant, pos_dev, max_visible,
-                                    ik_f16_ptr);
+                                    ik_f16_ptr, /*skip_masked_writes=*/masked && !candidate_source);
             }
             lap(Ds41Prof::index);
             return;

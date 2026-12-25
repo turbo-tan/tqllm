@@ -130,6 +130,8 @@ void ds41_ckv_write(const float * ckv, const float * ik, float * ckv_dst, float 
 //           The attention adds rows in id order, so another order changes the last bits of its output
 //   mask    a candidate mask per block; scans only the kept blocks when they hold at least top_k keys above -inf (and
 //           are at most 2,048 blocks), else the whole row; QSA has no mask and scans every complete block
+// When skip_masked_writes is true on a masked non-candidate-source layer, masked-out entries in scores_scratch are left
+// unwritten (k_idx_topk masks them on the fly if it falls back to full-row scan); callers must not read scores_scratch.
 void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cache,
                          const uint8_t * cand_blk_in, uint8_t * cand_blk_out,
                          int * topk_out, int * topk_count_out,
@@ -139,7 +141,7 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
                          int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s,
                          int bmax_stride = -1, bool ik_fp4 = false, bool iq_fp4 = false,
                          const int * d_pos = nullptr, int max_valid_cap = 0,
-                         const __half * ik_f16 = nullptr);
+                         const __half * ik_f16 = nullptr, bool skip_masked_writes = false);
 
 // ---- ds41_idx_tc.cu ----
 
@@ -147,12 +149,14 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
 bool ds41_dequant_ik_fp4_to_f16(const void * ik_cache, __half * ik_f16, int n_rows, int idx_d, cudaStream_t s);
 
 // Tensor-core FP16 MMA indexer scoring for FP4 E2M1xE8M0 ik & iq on sm_80+; returns false to fall back to ds41_attn.cu.
+// With skip_masked_writes == true (masked pre-dequantized ik_f16 path), masked-out slots in scores are left untouched.
 bool ds41_idx_score_tc_fp4(const float * iq, const float * iw, const void * ik_cache,
                            const uint8_t * cand_blk_in, float * scores,
                            int idx_h, int idx_d, int cand_blk_size, bool use_cand_mask,
                            int ratio, int pos0, int max_valid, int max_valid_stride,
                            int max_blocks_stride, int T, cudaStream_t s,
-                           const int * d_pos = nullptr, const __half * ik_f16 = nullptr);
+                           const int * d_pos = nullptr, const __half * ik_f16 = nullptr,
+                           bool skip_masked_writes = false);
 
 // Sparse SWA + compressed attention for T tokens starting at pos0.
 // SWA window uses ring[(p) % ring_cap] for p in [max(0, pos - win + 1), pos].
