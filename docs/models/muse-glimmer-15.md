@@ -40,7 +40,8 @@ tqserve --model Muse-Glimmer-1.5-30B-TQX_S.gguf -md Muse-Glimmer-1.5-30B-assista
 ## Memory on a 16 GB card
 
 - **Context above 65536:** add `-ctk q4_0 -ctv q4_0`. The default K/V format does not fit there beside the model and a drafter.
-- **Images (`--mmproj`):** leave out `-md`. After a few chats the drafter's memory is what a large image needs.
+- **Images (`--mmproj`):** TQX_M starts without the drafter (`-md`), because a large image and the drafter do not fit together. The server
+  says so at the start; answers are then written slower.
 
 ## Running on a single RTX 3090 (24 GB)
 

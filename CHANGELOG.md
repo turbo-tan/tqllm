@@ -115,6 +115,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   kept in system memory now leave room for the chat memory and its search index.
 - **Qwen4-35B on a 24 GB card with about 32 GB of RAM: experts kept in system memory could be rearranged twice** (#520), which would give wrong
   text. Found by reading the code.
+- **Muse with a drafter and `--mmproj` on a 16 GB card: every request after the first failed with HTTP 500** (#521). The start plan now
+  counts the largest image and the drafter together. When both do not fit, the server starts without the drafter and says so in one line.
 - **tqserve: an engine error while a cancelled answer is closed fails that request, not the whole server** (#520).
 - **Qwen4-35B and Flash-Next (NVIDIA): a candidate with a NaN score could win the exact check of the 16 best tokens,** and empty
   candidate slots read outside the weights. Both are left out now (#513, found by @fdematos in the review of #369).
