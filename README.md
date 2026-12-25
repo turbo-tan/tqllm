@@ -28,7 +28,7 @@
 ## 🔥 News
 
 - **3.8.0** (2026-12-25): sparse attention for very long Muse-Glimmer-1.5 chats, new TQX files for Qwen4-35B and Muse on 16 GB cards, faster
-  Qwen4-35B prompts and several users at once, faster decoding on a Mac, and many memory fixes.
+  Qwen4-35B prompts, the DFlash2 drafter for several Qwen4-35B users on 16 GB cards, faster decoding on a Mac, and many memory fixes.
   [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.8.0)
 - **3.7.0** (2026-12-22): faster NemoChonk 95B on two GPUs and new weight formats for it, faster drafting for Muse-Glimmer-1.5, its GSQ-RCO files,
   long Muse prompts fixed on the Mac, mixed-width EXL3 files such as NemoChonk-Flash-422B at 1.75bpw, and a model picker in `tqllm`.
@@ -176,7 +176,7 @@ covered are in [Supported models](docs/SUPPORTED.md).
 </tr>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/meta.svg" width="20" height="20" alt="">&nbsp;<strong>Muse-Glimmer-1.5-30B</strong><br><sub>text + vision</sub></td>
-  <td><a href="https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQ">TQ_XS..TQ_L GGUFs</a>, <a href="https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQX">TQX_M, TQX_S</a>, HF BF16, FQ4, NVFP4, MLX Q4-g64 (<a href="docs/models/muse-glimmer-15.md">guide</a>)</td>
+  <td><a href="https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQ">TQ_XS..TQ_L GGUFs</a>, <a href="https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQX">TQX_M, TQX_S, TQX_XS</a>, HF BF16, FQ4, NVFP4, MLX Q4-g64 (<a href="docs/models/muse-glimmer-15.md">guide</a>)</td>
   <td align="center">✓<sup>V</sup></td><td></td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td></td>
 </tr>
 <tr>

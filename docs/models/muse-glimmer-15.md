@@ -17,11 +17,11 @@
 1. **Hugging Face BF16 folder (`--model` / `--model-dir`):** loads text weights, embedded 50-layer vision encoder/projector safetensors, tokenizer, and `chat_template.jinja` directly from the model directory.
 2. **Standalone TQT v2 GGUFs (`TQ_XS`, `TQ_S`, `TQ_M`, `TQ_L`) + `--mmproj`:** pass any quantized text GGUF with `--mmproj Muse-Glimmer-1.5-30B-mmproj-BF16.gguf` (or keep a sibling `mmproj*.gguf` in the same folder for auto-detection).
 
-3. **[TQX_M and TQX_S GGUFs](https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQX) (3.8.0), for 16 GB cards and up:** 14.2 and 13.3 GB, with the weights for sparse attention inside. `TQX_S` leaves more room for long chats.
+3. **[TQX_M, TQX_S and TQX_XS GGUFs](https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQX) (3.8.0), for 16 GB cards and up:** 14.2, 13.3 and 11.9 GB, with the weights for sparse attention inside. The smaller files leave more room for long chats.
 
 ## Very long chats (sparse attention, NVIDIA)
 
-`--qsa-from N` lets a step past N tokens of context read only the positions an indexer picks. It is off by default, works with `--np 1` on one GPU, and is an approximation: the text can differ. The prompt is read as before; only writing gets faster. Below about 100K tokens leave it off. It needs a file with the indexer, such as `TQX_M` or `TQX_S`:
+`--qsa-from N` lets a step past N tokens of context read only the positions an indexer picks. It is off by default, works with `--np 1` on one GPU, and is an approximation: the text can differ. The prompt is read as before; only writing gets faster. It pays in long chats only: on an RTX 3090 writing was 4 % slower at 59,000 tokens and faster at 110,000 and 220,000. It needs a file with the indexer, such as `TQX_M`, `TQX_S` or `TQX_XS`:
 
 24 GB card:
 
@@ -34,7 +34,7 @@ tqserve --model Muse-Glimmer-1.5-30B-TQX_M.gguf -md Muse-Glimmer-1.5-30B-assista
 
 ```bash
 tqserve --model Muse-Glimmer-1.5-30B-TQX_S.gguf -md Muse-Glimmer-1.5-30B-assistant-Q4_0.gguf \
-  --context 131072 -ctk q4_0 -ctv q4_0 --qsa-from 65536 --prompt-cache on --port 8080
+  --context 131072 -ctk q4_0 -ctv q4_0 --qsa-from 100000 --prompt-cache on --port 8080
 ```
 
 ## Memory on a 16 GB card
@@ -89,5 +89,5 @@ Measured on one RTX 3090 (`sm_86`, `--context 8192 --np 1 --mmproj`). Held-out K
 
 - **`TQ_L` (`15.12 GB`, `4.34` file bpw, `17,744 MiB` snapshot VRAM w/ `--mmproj`):** full 4-bit TQT; best quality (`KLD 0.03788`, `95.20%` top1) and `DFlash2` pairing (`273.9 tok/s` text decode on one 24 GB RTX 3090).
 - **`TQ_M` (`12.52 GB`, `3.60` file bpw, `15,248 MiB` snapshot VRAM w/ `--mmproj`):** mixed TQT3 FFN + 4-bit TQT attention/head; reduces held-out KLD by ~30% vs `TQ_XS` (`0.07286` vs `0.10554`, `92.18%` top1) at `+0.72 GB` file size.
-- **`TQ_S` (`11.97 GB`, `3.44` file bpw, `14,726 MiB` snapshot VRAM w/ `--mmproj`):** TQT3 body + 4-bit TQT head; fits a `<= 12 GB` weight budget / 16 GB cards (`155.9 tok/s` w/ `DFlash2 Q8_0` and `--mmproj`, up to `1M` context w/ `-ctk q4_0 -ctv q4_0`).
+- **`TQ_S` (`11.97 GB`, `3.44` file bpw, `14,726 MiB` snapshot VRAM w/ `--mmproj`):** TQT3 body + 4-bit TQT head; for 16 GB cards (`155.9 tok/s` w/ `DFlash2 Q8_0` and `--mmproj` on an RTX 3090).
 - **`TQ_XS` (`11.80 GB`, `3.39` file bpw, `14,606 MiB` snapshot VRAM w/ `--mmproj`):** smallest all-TQT3 quantization for maximum KV headroom.
