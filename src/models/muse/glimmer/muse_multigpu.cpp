@@ -1,5 +1,6 @@
 // In-process multi-GPU layer split planning, KV bit-width parsing, and cross-GPU activation/feature transfers for MuseEngine.
 #include "debug.hpp"
+#include "device_code.hpp"
 #include "device_free_cuda.hpp"
 #include "muse_engine.hpp"
 
@@ -293,6 +294,7 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
     }
 
     const int W = int(chosen_devs.size());
+    tqllm::require_gpu_code(chosen_devs);  // cards the automatic split picked, before their weights are read
     if (W != 1 || tp_mode_) image_bytes_ = 0;
     devs_.resize(size_t(W));
     std::vector<size_t> dev_free(size_t(W), 0);

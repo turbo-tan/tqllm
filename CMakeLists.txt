@@ -597,7 +597,7 @@ if(TQLLM_CUDA)
     src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu
     src/formats/kv/qsa_select.cu src/formats/kv/qsa_gather.cu
-    src/core/norm_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu
+    src/core/device_code.cu src/core/norm_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu
     src/models/qwen/qwen35/attention_decode.cu src/core/attn_volta.cu src/core/attn_volta_prefill.cu
     src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu
     src/models/qwen/qwen35/readout_lse.cu src/spec/dflash.cu src/spec/dflash2_drafter.cpp src/spec/dspine.cu
@@ -1089,6 +1089,22 @@ if(TQLLM_CUDA)
   target_include_directories(test-norm-rope-positions PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-norm-rope-positions PRIVATE tqllm CUDA::cudart)
   add_test(NAME norm_rope_positions COMMAND test-norm-rope-positions)
+  # a card without GPU code in the build: its own copy of the two sources for an architecture the card cannot run
+  add_executable(test-device-code tests/device_code.cu)
+  target_include_directories(test-device-code PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test-device-code PRIVATE tqllm CUDA::cudart)
+  add_executable(test-device-code-foreign tests/device_code.cu src/core/device_code.cu src/core/norm_rope.cu)
+  target_include_directories(test-device-code-foreign PRIVATE $<TARGET_PROPERTY:tqllm,INCLUDE_DIRECTORIES>)
+  target_compile_definitions(test-device-code-foreign PRIVATE TQLLM_FOREIGN_ARCH=1)
+  target_link_libraries(test-device-code-foreign PRIVATE CUDA::cudart)
+  set(_tq_foreign 75-real)
+  if(CMAKE_CUDA_ARCHITECTURES MATCHES "75")
+    set(_tq_foreign 86-real)
+  endif()
+  set_target_properties(test-device-code-foreign PROPERTIES CUDA_ARCHITECTURES ${_tq_foreign})
+  add_test(NAME device_code COMMAND test-device-code)
+  add_test(NAME device_code_foreign COMMAND test-device-code-foreign)
+  set_tests_properties(device_code device_code_foreign PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(test-glue-exact tests/glue_exact.cu)
   target_include_directories(test-glue-exact PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-glue-exact PRIVATE tqllm CUDA::cudart)
