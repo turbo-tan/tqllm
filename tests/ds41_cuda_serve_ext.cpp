@@ -320,18 +320,18 @@ void test_vision_images_and_reuse(const std::string &iq_path) {
 
         eng->set_prompt_images(ims_one_alt);
         bool threw_empty = false;
-        try { eng->spec_prefill_begin({}, 4, -1); } catch (const std::invalid_argument &) { threw_empty = true; }
+        try { eng->chunked_prefill()->spec_prefill_begin({}, 4, -1); } catch (const std::invalid_argument &) { threw_empty = true; }
         check(threw_empty && ds.mm_img_host.empty() && ds.mm_img_host.capacity() == 0,
               "spec_prefill_begin validation throw releases mm_img_host");
 
         // Reject mutating prompt images while a chunked prefill session is active.
         eng->set_prompt_images(ims_one_alt);
-        eng->spec_prefill_begin(turn2, 6, -1);
+        eng->chunked_prefill()->spec_prefill_begin(turn2, 6, -1);
         bool threw_active = false;
         try { eng->set_prompt_images(ims_one_alt); } catch (const std::logic_error &) { threw_active = true; }
         check(threw_active && !ds.mm_img_host.empty(),
               "non-empty set_prompt_images rejects active prefill without clobbering mm_img_host");
-        while (eng->spec_prefill_step()) {}
+        while (eng->chunked_prefill()->spec_prefill_step()) {}
         while (eng->spec_advance()) {}
         const auto t3_after_active_guard = eng->spec_finish(nullptr);
         check(t3_after_active_guard == t3_fresh && ds.mm_img_host.empty() && ds.mm_img_host.capacity() == 0,
@@ -1677,9 +1677,9 @@ void test_super_prefill_parity(const std::string &iq_path) {
         auto ref = make_ds41_engine(g, cfg, ctx, full, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
         ref->set_ignore_eos(true);
         ds41_set_prefill_window(*ref, 2048);
-        ref->spec_prefill_begin(prompt, 4, -1);
+        ref->chunked_prefill()->spec_prefill_begin(prompt, 4, -1);
         check(static_cast<const Ds41Cuda &>(*ref).super_pf_work == nullptr, "super prefill baseline stayed non-super");
-        while (ref->spec_prefill_step()) {}
+        while (ref->chunked_prefill()->spec_prefill_step()) {}
         check(ref->first_logits(ref_lg), "super prefill ref first_logits ready");
         while (ref->spec_advance()) {}
         ref_tok = ref->spec_finish(nullptr);
@@ -1715,13 +1715,13 @@ void test_super_prefill_parity(const std::string &iq_path) {
         sup->set_ignore_eos(true);
         ds41_set_prefill_window(*sup, 4096);
         const bool can_super = ds41_prefill_window(*sup) >= 4096;
-        sup->spec_prefill_begin(prompt, 4, -1);
+        sup->chunked_prefill()->spec_prefill_begin(prompt, 4, -1);
         const auto &ds = static_cast<const Ds41Cuda &>(*sup);
         if (can_super) {
             check(ds.super_pf_work && ds.super_pf_work->super_cap > 4096,
                   "1-GPU super prefill allocated super_pf_work (> 4096)");
         }
-        while (sup->spec_prefill_step()) {}
+        while (sup->chunked_prefill()->spec_prefill_step()) {}
         check(ds.super_pf_work == nullptr, "1-GPU super prefill released super_pf_work after prefill");
         std::vector<float> sup_lg;
         check(sup->first_logits(sup_lg), "1-GPU super prefill first_logits ready");
@@ -1852,12 +1852,12 @@ void test_heavy_expert_pre_dq_parity(const std::string &parent_dir) {
                   "heavy pre-dq fixture allocates >= 3*F*H elements in dequant_half");
             if (shrink_dq) ds.dequant_half_elems = fh;
         }
-        eng->spec_prefill_begin(prompt, 4, -1);
+        eng->chunked_prefill()->spec_prefill_begin(prompt, 4, -1);
         if (win >= 4096 && ds41_prefill_window(*eng) >= 4096) {
             check(ds.super_pf_work && ds.super_pf_work->super_cap == int(total),
                   "heavy pre-dq test entered 1-pass super-prefill (> 4096 tokens/expert)");
         }
-        while (eng->spec_prefill_step()) {}
+        while (eng->chunked_prefill()->spec_prefill_step()) {}
         check(eng->first_logits(lg_out), "heavy pre-dq first_logits ready");
         while (eng->spec_advance()) {}
         return eng->spec_finish(nullptr);
