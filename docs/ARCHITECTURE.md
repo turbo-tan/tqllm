@@ -23,6 +23,53 @@ The CUDA engine list is `src/backends/cuda/builtin_cuda.cpp`, with `builtin_ds41
 `builtin_qwen35.cpp` beside it. A build for fewer models (`-DTQLLM_MODELS=muse`) leaves the other engines out and says so
 when it is asked for one. In CUDA builds on Linux all tests share one copy of the engine library (`libtqllm-tests.so`).
 
+## Kernels
+
+Where the CUDA kernels live and who may call whom. Calls point down only: a shared kernel never calls back into an engine.
+
+```mermaid
+flowchart TD
+    subgraph ENGINE["1. Engine: src/models/family/arch/"]
+        FWD["Forward pass and plan"]
+        OWN["Kernels of this model only<br/>attention, recurrence,<br/>fused RoPE / norm / SwiGLU"]
+        FWD --> OWN
+    end
+
+    subgraph SHARED["2. Shared kernels: one folder per job"]
+        direction TB
+        EXP["Experts<br/>src/experts/<br/>routing, grouped GEMM, sums"]
+        WF["Weight formats<br/>src/formats/weight/<br/>decode, matvec, GEMM"]
+        KV["K/V formats<br/>src/formats/kv/<br/>write, attend, sparse attention"]
+        SPEC["Drafting<br/>src/spec/<br/>DFlash2, sampling"]
+        VIS["Vision<br/>src/vision/"]
+    end
+
+    subgraph CORE["3. Core: src/core/"]
+        direction TB
+        GEMM["INT8 and FP8 GEMM"]
+        COMMON["Norm, RoPE, attention,<br/>matvec, conversions"]
+        GRAPH["CUDA graph capture<br/>and replay"]
+    end
+
+    ENGINE -- "calls; formats are found in a registry" --> SHARED
+    SHARED --> CORE
+    ENGINE -- "small common kernels, step graphs" --> CORE
+```
+
+- **Share or keep apart:** a kernel leaves a model's folder only when two engines have the same math, data layout and
+  limits ([AGENTS.md](../AGENTS.md#rules) rule 19). An engine that needs something else keeps its own kernel; the shared
+  one gets no switch per model.
+- **Weight formats** are found through the registry (`weight_registry.cpp`) by every engine but Inkling-2, which has its
+  own weight kernels. Expert kernels read the
+  experts in these formats too. **K/V formats** (`kv_registry.cpp`) serve qwen35 and qwen4exp; the other engines have
+  their own K/V kernels, see [not shared yet](#not-shared-yet).
+- **GPU generations:** the V100 has no `mma.m16n8k*`. Each layer keeps its V100 kernels beside the others, in files with
+  `volta` in the name where they are separate, and `has_mma_m16n8()` (`src/core/device_caps.hpp`) picks.
+- **After a kernel change:** `tools/kernel_diff.py` lists the kernels whose machine code changed between two builds, and
+  `tools/kernel_tests.py` names the tests that run them.
+- **Other platforms** keep their kernels in their own folder: `src/backends/metal/` (MLX), `src/backends/vulkan/shaders/`
+  and `src/backends/cpu/`.
+
 ## Shared runtime parts
 
 An engine is its forward pass, its plan and its own kernels, over these parts. "Used by" is main today and includes engines
