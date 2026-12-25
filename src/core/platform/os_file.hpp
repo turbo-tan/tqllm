@@ -43,6 +43,12 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Alignment (bytes) required on offset, length, and destination pointer to hit the zero-copy O_DIRECT / io_uring
+// fast path; unaligned ops remain valid and fall back transparently to ReadFile::read_direct_at().
+inline constexpr size_t kDirectIoAlign = 4096;
+
+struct DirectReadOp;
+
 // A file opened read-only for positioned reads (pread / overlapped ReadFile); safe from several threads at once.
 class ReadFile {
 public:
@@ -51,6 +57,8 @@ public:
     ReadFile(const ReadFile &) = delete;
     ReadFile & operator=(const ReadFile &) = delete;
     bool ok() const;
+    // True when this handle can perform OS direct I/O (Linux O_DIRECT on a supporting filesystem).
+    bool direct_io_available() const noexcept;
     // bytes read (short at end of file), or -1 on error
     int64_t read_at(void * dst, size_t bytes, uint64_t offset) const;
     // Positioned read bypassing the OS page cache (O_DIRECT on Linux with aligned bounce fallback);
@@ -64,9 +72,28 @@ public:
     bool drop_cache(uint64_t offset, uint64_t bytes) const noexcept;
 
 private:
+    friend bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Positioned direct read descriptor for batched high-queue-depth scattered I/O.
+struct DirectReadOp {
+    const ReadFile * file = nullptr;
+    void * dst = nullptr;
+    size_t bytes = 0;
+    uint64_t offset = 0;
+};
+
+// True when the OS supports asynchronous batched direct I/O (Linux io_uring) and it is permitted.
+bool read_direct_batch_available() noexcept;
+
+// Execute `count` positioned direct reads (bypassing OS page cache where supported) with high queue depth
+// on Linux via thread-local io_uring when offset, bytes, and dst are kDirectIoAlign-aligned and the file
+// supports O_DIRECT, falling back to ReadFile::read_direct_at() otherwise or on short/interrupted reads.
+// Writes per-op byte count (short at EOF, or -1 on error) to `got[i]` when non-null. Returns true iff every
+// op completed without error (got[i] >= 0); callers that require exact byte counts must pass `got` and check it.
+bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got = nullptr);
 
 // Shared libraries (plugins, optional runtimes).
 void * load_library(const std::string & path);  // nullptr on failure, reason in library_error()

@@ -8,17 +8,21 @@
 #include "hf_folder.hpp"
 #include "hf_test_util.hpp"
 #include "os_file.hpp"
+#include "safetensors.hpp"
 #include "x3_record.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 #include <unistd.h>
 
@@ -358,6 +362,289 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
             check(sout == out, "split-shard parallel Engram gather matches single-file gather bit-identically");
         }
 
+        // 3c. Non-periodic per-row byte patterns spanning >6 4 KiB pages (straddling 4 KiB boundaries),
+        // exercising count==0, count==1 on exact straddling rows, strictly-sorted fast path, unsorted+duplicates
+        // multi-batch page dedup across boundaries (32/33/128/129), 3-thread concurrency, and OOB + pool recovery.
+        {
+            auto mix64 = [](uint64_t x) -> uint64_t {
+                x += 0x9E3779B97F4A7C15ull;
+                x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+                x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+                return x ^ (x >> 31);
+            };
+            // Independent scalar MXFP8 (E4M3 x E8M0) reference covering subnormals, +-0.0, normals, and max finite.
+            auto ref_e4m3 = [](uint8_t b) -> float {
+                const float sign = (b & 0x80u) ? -1.0f : 1.0f;
+                const uint32_t exp = (b >> 3) & 0x0Fu;
+                const uint32_t man = b & 0x07u;
+                if (exp == 0x0Fu && man == 0x07u) return std::numeric_limits<float>::quiet_NaN();
+                if (exp == 0u) return sign * std::ldexp(float(man), -9);
+                return sign * std::ldexp(float(8u + man), int(exp) - 10);
+            };
+            auto ref_e8m0 = [](uint8_t b) -> float {
+                if (b == 0xFFu) return std::numeric_limits<float>::quiet_NaN();
+                return std::ldexp(1.0f, int(b) - 127);
+            };
+            // Valid non-NaN E4M3 codes exercising +0, -0, positive/negative subnormals, normals, and +-max finite (448).
+            static constexpr uint8_t kAllE4M3[16] = {
+                0x00, 0x80, 0x01, 0x81, 0x07, 0x87, 0x08, 0x38,
+                0x3A, 0x3C, 0x3E, 0x40, 0xB8, 0xBC, 0x7E, 0xFE,
+            };
+            auto row_qbyte = [&](uint64_t local, uint64_t c, uint64_t seed) -> uint8_t {
+                return kAllE4M3[mix64((local << 16) ^ (c << 4) ^ seed) & 15u];
+            };
+            auto row_sbyte = [&](uint64_t local, uint64_t g, uint64_t seed) -> uint8_t {
+                return uint8_t(118u + (mix64((local << 10) ^ (g << 3) ^ (seed * 17u)) % 21u));  // 2^-9 .. 2^+11
+            };
+
+            const fs::path ud = base_dir / "ds41-unique-engram";
+            fs::create_directories(ud);
+            for (const char * fn : {"config.json", "tokenizer.json", "tokenizer_config.json",
+                                    "chat_template.jinja", "model.safetensors"})
+                fs::copy_file(pd / fn, ud / fn);
+            auto fill_unique = [&](uint64_t rows_n, uint64_t seed, std::vector<char> & q, std::vector<char> & s) {
+                q.resize(rows_n * edim);
+                s.resize(rows_n);
+                for (uint64_t r = 0; r < rows_n; ++r) {
+                    s[r] = char(row_sbyte(r, 0, seed));
+                    for (uint64_t c = 0; c < edim; ++c) q[r * edim + c] = char(row_qbyte(r, c, seed));
+                }
+            };
+            auto want_val = [&](uint64_t g_row, uint64_t c) -> float {
+                const bool m1 = g_row >= lrows0;
+                const uint64_t local = m1 ? (g_row - lrows0) : g_row;
+                const uint64_t seed = m1 ? 3u : 1u;
+                return ref_e4m3(row_qbyte(local, c, seed)) * ref_e8m0(row_sbyte(local, 0, seed));
+            };
+            auto row_bits_match = [&](const float * got_row, uint64_t g_row) -> bool {
+                for (uint64_t c = 0; c < edim; ++c) {
+                    const float w = want_val(g_row, c);
+                    if (std::memcmp(&got_row[size_t(c)], &w, sizeof(float)) != 0) return false;
+                }
+                return true;
+            };
+            std::vector<char> uq0, us0, uq1, us1;
+            fill_unique(phys0, 1u, uq0, us0);
+            fill_unique(lrows1, 3u, uq1, us1);
+            std::map<std::string, T> uets;
+            uets["layers.0.engram.embed.weight"] = {"F8_E4M3", {phys0, edim}, std::move(uq0)};
+            uets["layers.0.engram.embed.scale"] = {"U8", {phys0, 1}, std::move(us0)};
+            uets["layers.1.engram.embed.weight"] = {"F8_E4M3", {lrows1, edim}, std::move(uq1)};
+            uets["layers.1.engram.embed.scale"] = {"U8", {lrows1, 1}, std::move(us1)};
+            const fs::path ufile = ud / "ngram_embedding.safetensors";
+            write_safetensors(ufile, uets);
+            const auto uidx = safetensors_index_file(ufile);
+            // Locate actual 4 KiB weight-straddling rows from the file's real byte offsets.
+            std::vector<uint64_t> straddle_rows;
+            auto find_straddles = [&](const std::string & name, uint64_t base_r, uint64_t count_r, uint64_t row_b) {
+                const uint64_t beg = uidx.at(name).begin;
+                for (uint64_t r = 0; r < count_r; ++r) {
+                    const uint64_t off = beg + r * row_b;
+                    if ((off / os::kDirectIoAlign) != ((off + row_b - 1u) / os::kDirectIoAlign))
+                        straddle_rows.push_back(base_r + r);
+                }
+            };
+            find_straddles("layers.0.engram.embed.weight", 0, lrows0, edim);
+            find_straddles("layers.1.engram.embed.weight", lrows0, lrows1, edim);
+            check(!straddle_rows.empty(), "engram unique table has true 4 KiB weight-straddling rows");
+
+            const GgufFile uf = gguf_open(ud.string());
+            const auto & uet = uf.tensors.at("per_layer_token_embd.weight");
+            const uint64_t total_r = lrows0 + lrows1;
+            // count == 0 no-op.
+            uet.gather({}, nullptr);
+            // 1-row gather on boundaries + actual 4 KiB weight-straddling rows (bitwise memcmp, catching -0.0 vs +0.0).
+            std::vector<uint64_t> singles = {0, lrows0 - 1, lrows0, total_r - 1};
+            for (uint64_t sr : straddle_rows) singles.push_back(sr);
+            for (uint64_t r : singles) {
+                std::vector<float> one(size_t(edim), -99.f);
+                uet.gather({r}, one.data());
+                check(row_bits_match(one.data(), r), "engram unique 1-row gather matches exact FP32 bits");
+            }
+            // Boundary sizes: 32 (1-batch fast path), 33 (4-ring fanout), 128, 129 (both strictly-sorted and unsorted).
+            for (size_t sz : {size_t(32), size_t(33), size_t(128), size_t(129)}) {
+                std::vector<uint64_t> sorted_q(sz), unsort_q(sz);
+                for (size_t i = 0; i < sz; ++i) sorted_q[i] = (i * (total_r - 1u)) / (sz - 1u);
+                for (size_t i = 0; i < sz; ++i) unsort_q[i] = sorted_q[sz - 1u - i];
+                std::vector<float> so(sz * size_t(edim), -99.f), uo(sz * size_t(edim), -99.f);
+                uet.gather(sorted_q, so.data());
+                uet.gather(unsort_q, uo.data());
+                bool ok_b = true;
+                for (size_t i = 0; i < sz; ++i) {
+                    if (!row_bits_match(so.data() + i * size_t(edim), sorted_q[i]) ||
+                        !row_bits_match(uo.data() + i * size_t(edim), unsort_q[i]))
+                        ok_b = false;
+                }
+                check(ok_b, "engram boundary batch size (sorted + unsorted) matches FP32 bits");
+            }
+            // Full table unsorted + duplicates (>600 unique rows across multiple batches and 4 KiB page straddles).
+            std::vector<uint64_t> all_req;
+            all_req.reserve(size_t(total_r) + 64);
+            for (uint64_t i = 0; i < total_r; ++i) all_req.push_back((i * 197u + 13u) % total_r);
+            for (uint64_t i = 0; i < 64; ++i) all_req.push_back((i * 7u) % total_r);
+            std::vector<float> all_out(all_req.size() * size_t(edim), -99.f);
+            uet.gather(all_req, all_out.data());
+            bool all_exact = true;
+            for (size_t i = 0; i < all_req.size(); ++i) {
+                if (!row_bits_match(all_out.data() + i * size_t(edim), all_req[i])) all_exact = false;
+            }
+            check(all_exact, "engram multi-batch 4 KiB page-dedup gather matches every unique row bit-for-bit");
+            // Concurrent 3-thread gather: 1 single-batch fast-path thread + 2 multi-batch threads contending on run_mu_.
+            std::atomic<bool> conc_ok{true};
+            std::thread t0([&] {
+                std::vector<uint64_t> q = singles;
+                std::vector<float> o(q.size() * size_t(edim));
+                for (int it = 0; it < 20; ++it) {
+                    uet.gather(q, o.data());
+                    for (size_t i = 0; i < q.size(); ++i)
+                        if (!row_bits_match(o.data() + i * size_t(edim), q[i])) conc_ok = false;
+                }
+            });
+            auto run_multi = [&] {
+                std::vector<float> o(all_req.size() * size_t(edim));
+                for (int it = 0; it < 4; ++it) {
+                    uet.gather(all_req, o.data());
+                    if (std::memcmp(o.data(), all_out.data(), o.size() * sizeof(float)) != 0) conc_ok = false;
+                }
+            };
+            std::thread t1(run_multi), t2(run_multi);
+            t0.join();
+            t1.join();
+            t2.join();
+            check(conc_ok.load(), "engram concurrent 1-batch + dual multi-batch gather exact");
+            // OOB on 1-row fast path AND multi-batch worker pool, followed by valid recovery gather.
+            expect_throw([&] {
+                std::vector<float> o(static_cast<size_t>(edim), 0.0f);
+                uet.gather({total_r}, o.data());
+            }, "engram gather rejects 1-row out-of-range");
+            expect_throw([&] {
+                std::vector<uint64_t> bad_req;
+                bad_req.reserve(257);
+                for (uint64_t r = 0; r < 256; ++r) bad_req.push_back(r);
+                bad_req.push_back(total_r);
+                std::vector<float> o(bad_req.size() * size_t(edim), 0.0f);
+                uet.gather(bad_req, o.data());
+            }, "engram multi-batch worker pool propagates out-of-range exception");
+            std::vector<float> rec_out(all_req.size() * size_t(edim), -99.f);
+            uet.gather(all_req, rec_out.data());
+            check(std::memcmp(rec_out.data(), all_out.data(), rec_out.size() * sizeof(float)) == 0,
+                  "engram worker pool stays healthy after multi-batch exception");
+
+            // 3d. Multi-group MXFP8 (edim = 96, scale_cols = 3, >8 KiB scales, >300 KiB weights):
+            // guarantees BOTH weight and scale 4 KiB page straddles + >64 pages in a single gather!
+            const fs::path mgd = base_dir / "ds41-multigroup-engram";
+            fs::create_directories(mgd);
+            const uint64_t mg_edim = 96, mg_scols = 3;
+            {
+                std::string cfg_s;
+                {
+                    std::ifstream is(pd / "config.json");
+                    cfg_s.assign(std::istreambuf_iterator<char>(is), std::istreambuf_iterator<char>());
+                }
+                const auto p_hd = cfg_s.find("\"engram_head_dim\":32");
+                const auto p_vs = cfg_s.find("\"engram_vocab_size\":60");
+                check(p_hd != std::string::npos && p_vs != std::string::npos, "multigroup test config patch found");
+                cfg_s.replace(p_hd, 20, "\"engram_head_dim\":96");
+                cfg_s.replace(cfg_s.find("\"engram_vocab_size\":60"), 22, "\"engram_vocab_size\":400");
+                std::ofstream(mgd / "config.json") << cfg_s;
+            }
+            for (const char * fn : {"tokenizer.json", "tokenizer_config.json", "chat_template.jinja"})
+                fs::copy_file(pd / fn, mgd / fn);
+            {
+                std::map<std::string, T> mts = ts;
+                for (int l = 0; l < 2; ++l) {
+                    const std::string p = "layers." + std::to_string(l) + ".";
+                    mts[p + "engram.wkv.weight"] = {"F16", {H * (hc + 1), 4 * mg_edim},
+                                                    f16_const_bytes(H * (hc + 1) * 4 * mg_edim, 0x3800u)};
+                }
+                write_safetensors(mgd / "model.safetensors", mts);
+            }
+            // primes(400, 8) = {401,409,419,421} (1650) for mod 0, {431,433,439,443} (1746) for mod 1 -> 3396 rows.
+            const uint64_t mg_r0 = 401 + 409 + 419 + 421;
+            const uint64_t mg_r1 = 431 + 433 + 439 + 443;
+            const uint64_t mg_tot = mg_r0 + mg_r1;
+            auto fill_mg = [&](uint64_t rows_n, uint64_t seed, std::vector<char> & q, std::vector<char> & s) {
+                q.resize(rows_n * mg_edim);
+                s.resize(rows_n * mg_scols);
+                for (uint64_t r = 0; r < rows_n; ++r) {
+                    for (uint64_t g = 0; g < mg_scols; ++g) s[r * mg_scols + g] = char(row_sbyte(r, g, seed));
+                    for (uint64_t c = 0; c < mg_edim; ++c) q[r * mg_edim + c] = char(row_qbyte(r, c, seed));
+                }
+            };
+            auto mg_bits_match = [&](const float * got_row, uint64_t g_row) -> bool {
+                const bool m1 = g_row >= mg_r0;
+                const uint64_t local = m1 ? (g_row - mg_r0) : g_row;
+                const uint64_t seed = m1 ? 11u : 7u;
+                for (uint64_t g = 0; g < mg_scols; ++g) {
+                    const float sc_f = ref_e8m0(row_sbyte(local, g, seed));
+                    for (uint64_t j = 0; j < 32; ++j) {
+                        const uint64_t c = g * 32 + j;
+                        const float w = ref_e4m3(row_qbyte(local, c, seed)) * sc_f;
+                        if (std::memcmp(&got_row[size_t(c)], &w, sizeof(float)) != 0) return false;
+                    }
+                }
+                return true;
+            };
+            std::vector<char> mq0, ms0, mq1, ms1;
+            fill_mg(mg_r0, 7u, mq0, ms0);
+            fill_mg(mg_r1, 11u, mq1, ms1);
+            std::map<std::string, T> mets;
+            mets["layers.0.engram.embed.weight"] = {"F8_E4M3", {mg_r0, mg_edim}, std::move(mq0)};
+            mets["layers.0.engram.embed.scale"] = {"U8", {mg_r0, mg_scols}, std::move(ms0)};
+            mets["layers.1.engram.embed.weight"] = {"F8_E4M3", {mg_r1, mg_edim}, std::move(mq1)};
+            mets["layers.1.engram.embed.scale"] = {"U8", {mg_r1, mg_scols}, std::move(ms1)};
+            const fs::path mfile = mgd / "ngram_embedding.safetensors";
+            write_safetensors(mfile, mets);
+            const auto midx = safetensors_index_file(mfile);
+            std::vector<uint64_t> scale_straddles, weight_straddles;
+            auto find_mg = [&](const std::string & name, uint64_t base_r, uint64_t count_r, uint64_t row_b,
+                               std::vector<uint64_t> & dst) {
+                const uint64_t beg = midx.at(name).begin;
+                for (uint64_t r = 0; r < count_r; ++r) {
+                    const uint64_t off = beg + r * row_b;
+                    if ((off / os::kDirectIoAlign) != ((off + row_b - 1u) / os::kDirectIoAlign))
+                        dst.push_back(base_r + r);
+                }
+            };
+            find_mg("layers.0.engram.embed.scale", 0, mg_r0, mg_scols, scale_straddles);
+            find_mg("layers.1.engram.embed.scale", mg_r0, mg_r1, mg_scols, scale_straddles);
+            find_mg("layers.0.engram.embed.weight", 0, mg_r0, mg_edim, weight_straddles);
+            find_mg("layers.1.engram.embed.weight", mg_r0, mg_r1, mg_edim, weight_straddles);
+            check(!scale_straddles.empty() && !weight_straddles.empty(),
+                  "multigroup Engram table has both scale and weight 4 KiB page straddles");
+
+            const GgufFile mf = gguf_open(mgd.string());
+            const auto & mget = mf.tensors.at("per_layer_token_embd.weight");
+            // 1-row and single-batch gathers on exact scale-straddling and weight-straddling rows.
+            for (uint64_t sr : scale_straddles) {
+                std::vector<float> one(size_t(mg_edim), -99.f);
+                mget.gather({sr}, one.data());
+                check(mg_bits_match(one.data(), sr), "multigroup 1-row scale-straddle gather exact FP32 bits");
+            }
+            std::vector<uint64_t> sb_q = scale_straddles;
+            for (size_t i = 0; i < std::min<size_t>(8, weight_straddles.size()); ++i) sb_q.push_back(weight_straddles[i]);
+            sb_q.push_back(0);
+            sb_q.push_back(mg_tot - 1);
+            std::vector<float> sb_out(sb_q.size() * size_t(mg_edim), -99.f);
+            mget.gather(sb_q, sb_out.data());
+            bool sb_ok = true;
+            for (size_t i = 0; i < sb_q.size(); ++i)
+                if (!mg_bits_match(sb_out.data() + i * size_t(mg_edim), sb_q[i])) sb_ok = false;
+            check(sb_ok, "multigroup single-batch scale+weight straddle gather exact FP32 bits");
+            // Large multi-batch gather (>1200 rows, >80 4 KiB pages) covering every straddle and module boundary.
+            std::vector<uint64_t> big_q;
+            big_q.reserve(1400);
+            for (uint64_t r = 0; r < mg_tot; r += 3) big_q.push_back(r);
+            for (uint64_t sr : scale_straddles) big_q.push_back(sr);
+            for (uint64_t wr : weight_straddles) big_q.push_back(wr);
+            std::vector<float> big_out(big_q.size() * size_t(mg_edim), -99.f);
+            mget.gather(big_q, big_out.data());
+            bool big_ok = true;
+            for (size_t i = 0; i < big_q.size(); ++i)
+                if (!mg_bits_match(big_out.data() + i * size_t(mg_edim), big_q[i])) big_ok = false;
+            check(big_ok, "multigroup >1200-row multi-batch Engram gather (scale+weight straddles) exact FP32 bits");
+        }
+
         // 4. Malformed rejection checks:
         // 4a) Duplicate & unsorted engram_layer_ids rejected.
         for (const char * bad_ids : {"[1,1]", "[1,0]"}) {
@@ -524,6 +811,13 @@ int main(int argc, char ** argv) try {
           "dflash2 GGUF of another model is unchanged");
     const fs::path dir = fs::temp_directory_path() / ("tqllm-hf-folder-" + std::to_string(::getpid()));
     fs::create_directories(dir);
+    struct TempDirGuard {
+        fs::path path;
+        ~TempDirGuard() noexcept {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } temp_dir_guard{dir};
     const uint64_t H = 128, V = 128, hd = 128, ff = 128;
     {
         std::ofstream(dir / "config.json") << R"({"architectures":["MiniMaxM3SparseForConditionalGeneration"],
@@ -615,11 +909,25 @@ int main(int argc, char ** argv) try {
         std::ofstream(other / "config.json") << R"({"architectures":["SomethingElse"]})";
         check(!hf_folder(other.string()), "an unmapped architecture is not opened");
     }
-    {   // os::ReadFile::read_direct_at: aligned zero-copy, unaligned offset/length, >64 KiB, and EOF short read
+    {   // os::ReadFile::read_direct_at & os::read_direct_batch: non-periodic page-unique data + poisoned buffers.
+        auto fill_nonperiodic = [](std::vector<char> & buf, uint32_t seed) {
+            for (size_t i = 0; i < buf.size(); ++i) {
+                uint32_t x = uint32_t(i) * 0x9E3779B1u ^ (uint32_t(i >> 8) * 0x85EBCA77u) ^ seed;
+                x ^= x >> 16;
+                x *= 0x27D4EB2Du;
+                buf[i] = char((x ^ (x >> 15)) & 0xFFu);
+            }
+        };
+        auto all_byte = [](const char * p, size_t n, uint8_t v) {
+            for (size_t i = 0; i < n; ++i)
+                if (uint8_t(p[i]) != v) return false;
+            return true;
+        };
+        constexpr size_t kPg = os::kDirectIoAlign;
         const fs::path df = dir / "direct.bin";
         const size_t total = 80 * 1024 + 317;
         std::vector<char> src(total);
-        for (size_t i = 0; i < total; ++i) src[i] = char((i * 131u + 17u) & 0xFFu);
+        fill_nonperiodic(src, 0x13579BDFu);
         {
             std::ofstream os(df, std::ios::binary);
             os.write(src.data(), std::streamsize(src.size()));
@@ -627,14 +935,14 @@ int main(int argc, char ** argv) try {
         os::ReadFile rf(df.string());
         check(rf.ok(), "read_direct_at: open temp file");
         // 1) Aligned 4 KiB offset, length, and destination pointer.
-        std::vector<char> aligned_raw(16 * 1024 + 4096);
+        std::vector<char> aligned_raw(16 * 1024 + kPg, char(0xA5));
         auto addr = reinterpret_cast<uintptr_t>(aligned_raw.data());
-        char * aligned_dst = reinterpret_cast<char *>((addr + 4095u) & ~uintptr_t(4095u));
-        check(rf.read_direct_at(aligned_dst, 16 * 1024, 4096) == 16 * 1024 &&
-              std::memcmp(aligned_dst, src.data() + 4096, 16 * 1024) == 0,
+        char * aligned_dst = reinterpret_cast<char *>((addr + kPg - 1u) & ~uintptr_t(kPg - 1u));
+        check(rf.read_direct_at(aligned_dst, 16 * 1024, kPg) == 16 * 1024 &&
+              std::memcmp(aligned_dst, src.data() + kPg, 16 * 1024) == 0,
               "read_direct_at: aligned 16 KiB fast path exact");
         // 2) Unaligned offset, length, and destination across >64 KiB (both temporal and non-temporal).
-        std::vector<char> unaligned(70 * 1024 + 13);
+        std::vector<char> unaligned(70 * 1024 + 13, char(0xA5));
         check(rf.read_direct_at(unaligned.data() + 3, 70 * 1024, 137, false) == 70 * 1024 &&
               std::memcmp(unaligned.data() + 3, src.data() + 137, 70 * 1024) == 0,
               "read_direct_at: unaligned >64 KiB temporal bounce path exact");
@@ -643,11 +951,188 @@ int main(int argc, char ** argv) try {
               std::memcmp(unaligned.data() + 3, src.data() + 137, 70 * 1024) == 0,
               "read_direct_at: unaligned >64 KiB non-temporal bounce path exact");
         // 3) EOF short read on odd-sized file.
-        std::vector<char> tail(2048);
+        std::vector<char> tail(2048, char(0xA5));
         const uint64_t tail_off = total - 500;
         check(rf.read_direct_at(tail.data(), tail.size(), tail_off) == 500 &&
               std::memcmp(tail.data(), src.data() + tail_off, 500) == 0,
               "read_direct_at: EOF short read exact");
+
+        // 4) os::read_direct_batch: >128 scattered 4 KiB ops across 2 files (exceeds io_uring QD=64 & entries=128),
+        //    multi-page aligned reads + page-aligned EOF short read (tail_ops), single-attribute unaligned ops,
+        //    got==nullptr, invalid descriptors, post-validation EISDIR isolation, unlinked/swapped-inode fallback,
+        //    and 4-thread concurrent batches on a fresh ReadFile.
+        const bool avail = os::read_direct_batch_available();
+        (void) avail;
+        (void) rf.direct_io_available();
+        const fs::path df2 = dir / "direct2.bin";
+        const size_t total2 = 140 * kPg + 777;
+        std::vector<char> src2(total2);
+        fill_nonperiodic(src2, 0x2468ACE1u);
+        {
+            std::ofstream os(df2, std::ios::binary);
+            os.write(src2.data(), std::streamsize(src2.size()));
+        }
+        os::ReadFile rf2(df2.string());
+        check(rf2.ok(), "read_direct_batch: open second temp file");
+        check(os::read_direct_batch(nullptr, 0, nullptr), "read_direct_batch: empty batch succeeds");
+        check(!os::read_direct_batch(nullptr, 1, nullptr), "read_direct_batch: null ops fails");
+
+        constexpr size_t kBatchPages = 140;
+        std::vector<char> pg_raw(kBatchPages * kPg + kPg, char(0xA5));
+        auto paddr = reinterpret_cast<uintptr_t>(pg_raw.data());
+        char * pg_buf = reinterpret_cast<char *>((paddr + kPg - 1u) & ~uintptr_t(kPg - 1u));
+        std::vector<os::DirectReadOp> ops(kBatchPages);
+        std::vector<int64_t> got(kBatchPages, -99);
+        for (size_t i = 0; i < kBatchPages; ++i) {
+            const bool use_f1 = (i % 5 == 0);
+            const size_t pg = use_f1 ? ((i * 7u) % 20u) : ((i * 37u + 11u) % 140u);
+            ops[i] = {use_f1 ? &rf : &rf2, pg_buf + i * kPg, kPg, uint64_t(pg) * kPg};
+        }
+        check(os::read_direct_batch(ops.data(), ops.size(), got.data()),
+              "read_direct_batch: 140 scattered 4 KiB ops across 2 files succeed");
+        bool batch_match = true;
+        for (size_t i = 0; i < kBatchPages; ++i) {
+            const auto & ref = (ops[i].file == &rf) ? src : src2;
+            if (got[i] != int64_t(kPg) || std::memcmp(ops[i].dst, ref.data() + ops[i].offset, kPg) != 0)
+                batch_match = false;
+        }
+        check(batch_match, "read_direct_batch: all 140 non-periodic pages match byte-for-byte");
+
+        // Exact page-multiple file (8 * 4 KiB) for multi-page aligned reads and page-aligned EOF short read (tail_ops).
+        const fs::path df3 = dir / "direct_exact.bin";
+        std::vector<char> src3(8 * kPg);
+        fill_nonperiodic(src3, 0xCAFEBABEu);
+        {
+            std::ofstream os(df3, std::ios::binary);
+            os.write(src3.data(), std::streamsize(src3.size()));
+        }
+        os::ReadFile rf3(df3.string());
+        check(rf3.ok(), "read_direct_batch: open exact-page file");
+        std::memset(pg_buf, 0xA5, 24 * kPg);
+        std::vector<os::DirectReadOp> mp = {
+            {&rf3, pg_buf + 0 * kPg, 2 * kPg, 1u * kPg},   // aligned 8 KiB
+            {&rf3, pg_buf + 2 * kPg, 4 * kPg, 2u * kPg},   // aligned 16 KiB
+            {&rf3, pg_buf + 6 * kPg, 4 * kPg, 6u * kPg},   // aligned 16 KiB at off=6*4K -> 8 KiB short read (tail_ops!)
+        };
+        std::vector<int64_t> mp_got(mp.size(), -99);
+        check(os::read_direct_batch(mp.data(), mp.size(), mp_got.data()) &&
+              mp_got[0] == int64_t(2 * kPg) && mp_got[1] == int64_t(4 * kPg) && mp_got[2] == int64_t(2 * kPg) &&
+              std::memcmp(pg_buf + 0 * kPg, src3.data() + 1 * kPg, 2 * kPg) == 0 &&
+              std::memcmp(pg_buf + 2 * kPg, src3.data() + 2 * kPg, 4 * kPg) == 0 &&
+              std::memcmp(pg_buf + 6 * kPg, src3.data() + 6 * kPg, 2 * kPg) == 0 &&
+              all_byte(pg_buf + 8 * kPg, 2 * kPg, 0xA5),
+              "read_direct_batch: multi-page aligned + page-aligned EOF short read (tail_ops) exact");
+
+        // Poison buffers before mixed test: single-attribute unaligned, >4K unaligned, 0B, odd-EOF, past-EOF,
+        // invalid descriptors (bad_rf, nullptr file/dst, overflow offset), and post-validation EISDIR error isolation.
+        std::memset(pg_buf, 0xA5, 16 * kPg);
+        std::vector<char> unal_dst(20000, char(0xA5));
+        os::ReadFile bad_rf((dir / "does-not-exist.bin").string());
+        os::ReadFile dir_rf(dir.string());  // POSIX: open(dir) succeeds, read returns EISDIR (post-validation error)
+        std::vector<os::DirectReadOp> mix = {
+            {&rf2, pg_buf + 0 * kPg, kPg, 3u * kPg},                       // 0: aligned full page
+            {&rf2, unal_dst.data() + 5, 5000, 173},                        // 1: all-3 unaligned (>4 KiB)
+            {&rf2, pg_buf + 1 * kPg, 0, 0},                                // 2: zero-byte no-op on valid file
+            {&rf2, pg_buf + 2 * kPg, kPg, 140u * kPg},                     // 3: aligned odd-EOF (777 B)
+            {&rf2, pg_buf + 3 * kPg, kPg, 145u * kPg},                     // 4: aligned past-EOF (0 B)
+            {&bad_rf, pg_buf + 4 * kPg, kPg, 0},                           // 5: invalid file (-1)
+            {&rf, pg_buf + 5 * kPg, kPg, 10u * kPg},                       // 6: valid sibling after error
+            {&rf2, pg_buf + 6 * kPg, kPg, 13u},                            // 7: ONLY offset unaligned
+            {&rf2, pg_buf + 7 * kPg, 3000, 4u * kPg},                      // 8: ONLY bytes unaligned
+            {&rf2, pg_buf + 8 * kPg + 7, kPg, 5u * kPg},                   // 9: ONLY dst unaligned
+            {nullptr, pg_buf + 10 * kPg, kPg, 0},                          // 10: null file (-1)
+            {&rf2, nullptr, kPg, 0},                                       // 11: null dst (-1)
+            {&rf2, pg_buf + 11 * kPg, kPg, UINT64_MAX},                    // 12: overflow offset (-1)
+            {nullptr, nullptr, 0, 0},                                      // 13: null file with 0 bytes (-1)
+            {&dir_rf, pg_buf + 12 * kPg, kPg, 0},                          // 14: post-validation EISDIR (-1)
+            {&rf2, pg_buf + 13 * kPg, kPg, 9u * kPg},                      // 15: valid sibling after EISDIR
+        };
+        std::vector<int64_t> mix_got(mix.size(), -99);
+        const bool mix_ok = os::read_direct_batch(mix.data(), mix.size(), mix_got.data());
+        check(!mix_ok && mix_got[0] == int64_t(kPg) && mix_got[1] == 5000 && mix_got[2] == 0 &&
+              mix_got[3] == 777 && mix_got[4] == 0 && mix_got[5] == -1 && mix_got[6] == int64_t(kPg) &&
+              mix_got[7] == int64_t(kPg) && mix_got[8] == 3000 && mix_got[9] == int64_t(kPg) &&
+              mix_got[10] == -1 && mix_got[11] == -1 && mix_got[12] == -1 && mix_got[13] == -1 &&
+              mix_got[14] == -1 && mix_got[15] == int64_t(kPg) &&
+              std::memcmp(pg_buf + 0 * kPg, src2.data() + 3u * kPg, kPg) == 0 &&
+              std::memcmp(unal_dst.data() + 5, src2.data() + 173, 5000) == 0 &&
+              all_byte(pg_buf + 1 * kPg, kPg, 0xA5) &&
+              std::memcmp(pg_buf + 2 * kPg, src2.data() + 140u * kPg, 777) == 0 &&
+              all_byte(pg_buf + 2 * kPg + 777, kPg - 777, 0xA5) &&
+              all_byte(pg_buf + 3 * kPg, kPg, 0xA5) &&
+              all_byte(pg_buf + 4 * kPg, kPg, 0xA5) &&
+              std::memcmp(pg_buf + 5 * kPg, src.data() + 10u * kPg, kPg) == 0 &&
+              std::memcmp(pg_buf + 6 * kPg, src2.data() + 13u, kPg) == 0 &&
+              std::memcmp(pg_buf + 7 * kPg, src2.data() + 4u * kPg, 3000) == 0 &&
+              std::memcmp(pg_buf + 8 * kPg + 7, src2.data() + 5u * kPg, kPg) == 0 &&
+              std::memcmp(pg_buf + 13 * kPg, src2.data() + 9u * kPg, kPg) == 0,
+              "read_direct_batch: poisoned mixed/single-unaligned/error-isolation exact");
+
+        // Non-empty batch with got == nullptr (both succeeding and failing).
+        std::memset(pg_buf, 0xA5, 2 * kPg);
+        os::DirectReadOp ok_ng[2] = {{&rf2, pg_buf, kPg, 7u * kPg}, {&rf, pg_buf + kPg, kPg, 2u * kPg}};
+        check(os::read_direct_batch(ok_ng, 2, nullptr) &&
+              std::memcmp(pg_buf, src2.data() + 7u * kPg, kPg) == 0 &&
+              std::memcmp(pg_buf + kPg, src.data() + 2u * kPg, kPg) == 0,
+              "read_direct_batch: got==nullptr succeeding batch exact");
+        os::DirectReadOp fail_ng[2] = {{&bad_rf, pg_buf, kPg, 0}, {&rf2, pg_buf + kPg, kPg, 1u * kPg}};
+        check(!os::read_direct_batch(fail_ng, 2, nullptr), "read_direct_batch: got==nullptr failing batch returns false");
+
+        // Deterministic open_direct() == -1 / inode-swap fallback: replace file after opening ReadFile so
+        // open_direct() rejects the new inode and read_direct_batch falls back to the original fd.
+        {
+            const fs::path swp = dir / "swap_inode.bin";
+            std::vector<char> orig_d(2 * kPg), repl_d(2 * kPg);
+            fill_nonperiodic(orig_d, 0x11112222u);
+            fill_nonperiodic(repl_d, 0x99998888u);
+            {
+                std::ofstream os(swp, std::ios::binary);
+                os.write(orig_d.data(), std::streamsize(orig_d.size()));
+            }
+            os::ReadFile swp_rf(swp.string());
+            fs::remove(swp);
+            {
+                std::ofstream os(swp, std::ios::binary);
+                os.write(repl_d.data(), std::streamsize(repl_d.size()));
+            }
+            std::memset(pg_buf, 0xA5, 2 * kPg);
+            os::DirectReadOp swp_op = {&swp_rf, pg_buf, 2 * kPg, 0};
+            int64_t swp_got = -99;
+            check(!swp_rf.direct_io_available() &&
+                  os::read_direct_batch(&swp_op, 1, &swp_got) && swp_got == int64_t(2 * kPg) &&
+                  std::memcmp(pg_buf, orig_d.data(), 2 * kPg) == 0,
+                  "read_direct_batch: swapped inode refuses O_DIRECT and reads original inode via fallback");
+        }
+
+        // 4-thread concurrent read_direct_batch on a fresh ReadFile (exercises concurrent open_direct() + TLS rings).
+        os::ReadFile rf2_mt(df2.string());
+        std::atomic<bool> mt_ok{true};
+        std::vector<std::thread> threads;
+        for (int tid = 0; tid < 4; ++tid) {
+            threads.emplace_back([&, tid] {
+                constexpr size_t kN = 80;
+                std::vector<char> raw(kN * kPg + kPg);
+                auto a = reinterpret_cast<uintptr_t>(raw.data());
+                char * buf = reinterpret_cast<char *>((a + kPg - 1u) & ~uintptr_t(kPg - 1u));
+                std::vector<os::DirectReadOp> tops(kN);
+                std::vector<int64_t> tgot(kN);
+                for (int it = 0; it < 4; ++it) {
+                    std::memset(buf, 0xA5, kN * kPg);
+                    for (size_t i = 0; i < kN; ++i) {
+                        const size_t pg = (size_t(tid) * 31u + size_t(it) * 19u + i * 13u) % 140u;
+                        tops[i] = {&rf2_mt, buf + i * kPg, kPg, uint64_t(pg) * kPg};
+                    }
+                    if (!os::read_direct_batch(tops.data(), kN, tgot.data())) { mt_ok = false; return; }
+                    for (size_t i = 0; i < kN; ++i) {
+                        if (tgot[i] != int64_t(kPg) || std::memcmp(buf + i * kPg, src2.data() + tops[i].offset, kPg) != 0) {
+                            mt_ok = false; return;
+                        }
+                    }
+                }
+            });
+        }
+        for (auto & th : threads) th.join();
+        check(mt_ok.load(), "read_direct_batch: 4-thread concurrent poisoned io_uring batches exact");
     }
     {   // os::copy_nontemporal: exact payload & canary preservation across 64B cache-line alignments,
         // 128B/64B/tail remainders, null/self-copy, and overlapping ranges.
@@ -697,7 +1182,6 @@ int main(int argc, char ** argv) try {
         check(self == ref, "os::copy_nontemporal: overlapping range falls back to memmove");
     }
     test_ds41_engram_norm_and_hf(dir);
-    fs::remove_all(dir);
     std::printf(ok ? "hf_folder: OK\n" : "hf_folder: FAILED\n");
     return ok ? 0 : 1;
 } catch (const std::exception & ex) { std::fprintf(stderr, "hf_folder: %s\n", ex.what()); return 1; }

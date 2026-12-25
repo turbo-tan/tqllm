@@ -3,6 +3,11 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### New
+- **DeepSeek-V4.1 (Linux): batched `io_uring` `O_DIRECT` + 4 KiB page deduplication for disk-backed Engram row gathers.** Adds `os::read_direct_batch()` (per-thread Linux `io_uring` `O_DIRECT` ring with QD=64, 25% `min_complete` doorbell coalescing, synchronous in-flight drain on error, and automatic `pread` fallback on non-Linux / non-`O_DIRECT` / seccomp-restricted environments) and `ReadFile::direct_io_available()` in `src/core/platform/`, and wires `NgramTable::decode_groups_batch()` in `src/core/hf/arch_deepseek_v41.cpp` to combine Pass 1 weight and Pass 2 scale reads into one 4 KiB page-deduplicated batch with a zero-sort fast path for pre-sorted `RowCache` misses and adaptive `choose_batch_rows()` fanout across up to 4 rings (`QD=256`). Same-session 2-order crossed live A/B on 2x RTX 3090 (`DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw -md`, 193 GB disk-backed Engram tables, `--split layer --context 32768 --np 1 --prompt-cache off --reasoning off`, `TQLLM_HOST_TIER=84`): `4,528`-token cold code prefill `embed_ms` `723.2 -> 342.6 ms` (`2.11x`, `-380.6 ms`), `14,425`-token super-prefill `embed_ms` `3,351.4 -> 2,234.7 ms` (`1.50x`, `-1,116.7 ms`) and prefill `558.9 -> 584.3 tok/s` (`+4.54%`, `-1.17s`), `22,506`-token super-prefill `embed_ms` `4,499.6 -> 3,422.8 ms` (`1.31x`, `-1,076.8 ms`) and prefill `675.1 -> 696.4 tok/s` (`+3.16%`, `-1.11s`), `192`-token decode `17.85 -> 17.86 tok/s` (`+0.03%`, neutral). Decoded FP32 Engram rows are bit-identical (`0` bit diffs) to `main` across synthetic unit tests and the real 193 GB checkpoint.
+
 ## 3.8.0 (2026-12-25)
 
 ### New

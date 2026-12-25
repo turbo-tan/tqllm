@@ -15,6 +15,17 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
+#include <vector>
+#if defined(__linux__) && defined(O_DIRECT) && __has_include(<linux/io_uring.h>) && __has_include(<sys/syscall.h>)
+#include <linux/io_uring.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && \
+    defined(IORING_FEAT_SINGLE_MMAP) && defined(IORING_FEAT_NODROP) && defined(IORING_FEAT_RW_CUR_POS)
+#define TQLLM_HAS_IO_URING 1
+#endif
+#endif
 #if defined(__APPLE__)
 #include <crt_externs.h>
 #endif
@@ -166,6 +177,21 @@ struct ReadFile::Impl {
     std::string path;
     mutable std::once_flag direct_once;
     mutable std::atomic<int> direct_fd{-1};
+
+    int open_direct() const noexcept {
+        std::call_once(direct_once, [&] {
+            const int dfd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+            if (dfd < 0) return;
+            struct stat st0{}, st1{};
+            if (fstat(fd, &st0) == 0 && fstat(dfd, &st1) == 0 &&
+                st0.st_dev == st1.st_dev && st0.st_ino == st1.st_ino) {
+                direct_fd.store(dfd, std::memory_order_release);
+            } else {
+                close(dfd);
+            }
+        });
+        return direct_fd.load(std::memory_order_acquire);
+    }
 #endif
 };
 ReadFile::ReadFile(const std::string & path) : impl_(std::make_unique<Impl>()) {
@@ -182,6 +208,13 @@ ReadFile::~ReadFile() {
     if (impl_->fd >= 0) close(impl_->fd);
 }
 bool ReadFile::ok() const { return impl_->fd >= 0; }
+bool ReadFile::direct_io_available() const noexcept {
+#if defined(__linux__) && defined(O_DIRECT)
+    return ok() && impl_->open_direct() >= 0;
+#else
+    return false;
+#endif
+}
 int64_t ReadFile::read_at(void * dst, size_t bytes, uint64_t offset) const {
     auto * out = static_cast<char *>(dst);
     size_t done = 0;
@@ -210,18 +243,7 @@ int64_t ReadFile::read_direct_at(void * dst, size_t bytes, uint64_t offset, bool
         return got;
     };
 #if defined(__linux__) && defined(O_DIRECT)
-    std::call_once(impl_->direct_once, [&] {
-        const int dfd = open(impl_->path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
-        if (dfd < 0) return;
-        struct stat st0{}, st1{};
-        if (fstat(impl_->fd, &st0) == 0 && fstat(dfd, &st1) == 0 &&
-            st0.st_dev == st1.st_dev && st0.st_ino == st1.st_ino) {
-            impl_->direct_fd.store(dfd, std::memory_order_release);
-        } else {
-            close(dfd);
-        }
-    });
-    const int dfd = impl_->direct_fd.load(std::memory_order_acquire);
+    const int dfd = impl_->open_direct();
     if (dfd >= 0) {
         constexpr size_t kAlign = 4096;
         constexpr size_t kChunk = size_t(8) << 20;
@@ -313,6 +335,518 @@ bool ReadFile::drop_cache(uint64_t offset, uint64_t bytes) const noexcept {
 #else
     (void) offset; (void) bytes; return false;
 #endif
+}
+
+namespace {
+#if defined(TQLLM_HAS_IO_URING)
+constexpr unsigned kUringEntries = 128;
+constexpr int kUringMaxQd = 64;
+constexpr size_t kDirectAlign = kDirectIoAlign;
+constexpr size_t kMaxUringOpBytes = size_t(1) << 30;
+constexpr uint32_t kRequiredUringFeatures = IORING_FEAT_NODROP | IORING_FEAT_RW_CUR_POS;
+static_assert(kMaxUringOpBytes <= size_t(std::numeric_limits<int32_t>::max()));
+static_assert(std::atomic_ref<uint32_t>::is_always_lock_free);
+
+inline uint32_t ring_load_rlx(uint32_t * p) noexcept {
+    return std::atomic_ref<uint32_t>(*p).load(std::memory_order_relaxed);
+}
+inline uint32_t ring_load_acq(uint32_t * p) noexcept {
+    return std::atomic_ref<uint32_t>(*p).load(std::memory_order_acquire);
+}
+inline void ring_store_rel(uint32_t * p, uint32_t v) noexcept {
+    std::atomic_ref<uint32_t>(*p).store(v, std::memory_order_release);
+}
+inline bool is_pow2_u32(uint32_t v) noexcept { return v > 0 && (v & (v - 1u)) == 0; }
+
+// 0 = untested, 1 = available (Linux >= 5.6 with IORING_OP_READ), -1 = permanently disabled.
+std::atomic<int> g_uring_state{0};
+thread_local bool g_uring_destroyed = false;
+
+bool probe_uring_available() noexcept {
+    struct io_uring_params p{};
+    const int fd = int(syscall(__NR_io_uring_setup, 8u, &p));
+    if (fd < 0) {
+        const int err = errno;
+        if (err == ENOSYS || err == EPERM || err == EACCES) {
+            g_uring_state.store(-1, std::memory_order_release);
+        }
+        return false;
+    }
+    const bool ok = (p.features & kRequiredUringFeatures) == kRequiredUringFeatures;
+    close(fd);
+    g_uring_state.store(ok ? 1 : -1, std::memory_order_release);
+    return ok;
+}
+
+struct DirectUring {
+    int ring_fd = -1;
+    pid_t owner_pid = 0;
+    bool dontfork = false;
+    char * sq_ptr = nullptr;
+    char * cq_ptr = nullptr;
+    size_t sq_sz = 0;
+    size_t cq_sz = 0;
+    struct io_uring_sqe * sqes = nullptr;
+    size_t sqes_sz = 0;
+    uint32_t * sq_head = nullptr;
+    uint32_t * sq_tail = nullptr;
+    uint32_t * sq_mask = nullptr;
+    uint32_t * sq_array = nullptr;
+    uint32_t * sq_dropped = nullptr;
+    uint32_t * cq_head = nullptr;
+    uint32_t * cq_tail = nullptr;
+    uint32_t * cq_mask = nullptr;
+    struct io_uring_cqe * cqes = nullptr;
+    uint32_t sq_entries = 0;
+    uint32_t cq_entries = 0;
+    int max_qd = 0;
+    struct Queued {
+        size_t idx = 0;
+        int dfd = -1;
+    };
+    std::vector<Queued> queued;
+    std::vector<size_t> fallback_idx;
+    std::vector<int64_t> local_res;
+    std::vector<uint8_t> op_state;  // 0=pending, 1=done, 2=fallback, 3=tail, 4=hard_err
+    std::vector<size_t> tail_got;
+    bool failed_local = false;
+
+    void reset(bool skip_unmap = false) noexcept {
+        if (!skip_unmap) {
+            if (sqes && sqes != MAP_FAILED) munmap(sqes, sqes_sz);
+            if (cq_ptr && cq_ptr != sq_ptr && cq_ptr != MAP_FAILED) munmap(cq_ptr, cq_sz);
+            if (sq_ptr && sq_ptr != MAP_FAILED) munmap(sq_ptr, sq_sz);
+        }
+        if (ring_fd >= 0) close(ring_fd);
+        ring_fd = -1;
+        owner_pid = 0;
+        dontfork = false;
+        sq_ptr = cq_ptr = nullptr;
+        sq_sz = cq_sz = sqes_sz = 0;
+        sqes = nullptr;
+        sq_head = sq_tail = sq_mask = sq_array = sq_dropped = nullptr;
+        cq_head = cq_tail = cq_mask = nullptr;
+        cqes = nullptr;
+        sq_entries = cq_entries = 0;
+        max_qd = 0;
+    }
+
+    ~DirectUring() noexcept {
+        reset();
+        g_uring_destroyed = true;
+    }
+
+    void shrink_scratch_if_large() noexcept {
+        auto trim = [](auto & v) {
+            if (v.capacity() > 4096) {
+                v.clear();
+                v.shrink_to_fit();
+            }
+        };
+        trim(queued);
+        trim(fallback_idx);
+        trim(local_res);
+        trim(op_state);
+        trim(tail_got);
+    }
+
+    bool ensure() noexcept {
+        const pid_t pid = getpid();
+        if (ring_fd >= 0) {
+            if (owner_pid == pid) return true;
+            // Child after fork(): never touch parent's ring mmaps (already unmapped when MADV_DONTFORK succeeded).
+            reset(/*skip_unmap=*/dontfork);
+            failed_local = false;
+        }
+        if (failed_local || g_uring_state.load(std::memory_order_acquire) < 0) return false;
+        struct io_uring_params p{};
+        const int fd = int(syscall(__NR_io_uring_setup, kUringEntries, &p));
+        if (fd < 0) {
+            const int err = errno;
+            if (err == ENOSYS || err == EPERM || err == EACCES) {
+                g_uring_state.store(-1, std::memory_order_release);
+            }
+            failed_local = true;
+            return false;
+        }
+        (void) fcntl(fd, F_SETFD, FD_CLOEXEC);
+        if ((p.features & kRequiredUringFeatures) != kRequiredUringFeatures) {
+            close(fd);
+            g_uring_state.store(-1, std::memory_order_release);
+            failed_local = true;
+            return false;
+        }
+        if (!is_pow2_u32(p.sq_entries) || !is_pow2_u32(p.cq_entries)) {
+            close(fd);
+            failed_local = true;
+            return false;
+        }
+        const size_t s_sz = size_t(p.sq_off.array) + size_t(p.sq_entries) * sizeof(uint32_t);
+        const size_t c_sz = size_t(p.cq_off.cqes) + size_t(p.cq_entries) * sizeof(struct io_uring_cqe);
+        const bool single_mmap = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
+        const size_t map_sq = single_mmap ? std::max(s_sz, c_sz) : s_sz;
+        const size_t map_sqes = size_t(p.sq_entries) * sizeof(struct io_uring_sqe);
+        void * sq_m = mmap(nullptr, map_sq, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+        void * cq_m = single_mmap
+            ? sq_m
+            : mmap(nullptr, c_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+        void * sqe_m = mmap(nullptr, map_sqes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+        if (sq_m == MAP_FAILED || cq_m == MAP_FAILED || sqe_m == MAP_FAILED) {
+            if (sqe_m != MAP_FAILED) munmap(sqe_m, map_sqes);
+            if (!single_mmap && cq_m != MAP_FAILED) munmap(cq_m, c_sz);
+            if (sq_m != MAP_FAILED) munmap(sq_m, map_sq);
+            close(fd);
+            failed_local = true;
+            return false;
+        }
+        bool df = false;
+#if defined(MADV_DONTFORK)
+        df = (madvise(sq_m, map_sq, MADV_DONTFORK) == 0) &&
+             (single_mmap || madvise(cq_m, c_sz, MADV_DONTFORK) == 0) &&
+             (madvise(sqe_m, map_sqes, MADV_DONTFORK) == 0);
+#endif
+        ring_fd = fd;
+        owner_pid = pid;
+        dontfork = df;
+        sq_ptr = static_cast<char *>(sq_m);
+        cq_ptr = static_cast<char *>(cq_m);
+        sq_sz = map_sq;
+        cq_sz = c_sz;
+        sqes = static_cast<struct io_uring_sqe *>(sqe_m);
+        sqes_sz = map_sqes;
+        sq_head = reinterpret_cast<uint32_t *>(sq_ptr + p.sq_off.head);
+        sq_tail = reinterpret_cast<uint32_t *>(sq_ptr + p.sq_off.tail);
+        sq_mask = reinterpret_cast<uint32_t *>(sq_ptr + p.sq_off.ring_mask);
+        sq_array = reinterpret_cast<uint32_t *>(sq_ptr + p.sq_off.array);
+        sq_dropped = reinterpret_cast<uint32_t *>(sq_ptr + p.sq_off.dropped);
+        cq_head = reinterpret_cast<uint32_t *>(cq_ptr + p.cq_off.head);
+        cq_tail = reinterpret_cast<uint32_t *>(cq_ptr + p.cq_off.tail);
+        cq_mask = reinterpret_cast<uint32_t *>(cq_ptr + p.cq_off.ring_mask);
+        cqes = reinterpret_cast<struct io_uring_cqe *>(cq_ptr + p.cq_off.cqes);
+        sq_entries = p.sq_entries;
+        cq_entries = p.cq_entries;
+        if ((*sq_mask + 1u) != sq_entries || (*cq_mask + 1u) != cq_entries) {
+            reset();
+            failed_local = true;
+            return false;
+        }
+        const uint32_t qd_cap = std::min<uint32_t>(uint32_t(kUringMaxQd), std::min<uint32_t>(sq_entries, cq_entries));
+        max_qd = int(qd_cap);
+        g_uring_state.store(1, std::memory_order_release);
+        return true;
+    }
+};
+
+DirectUring * thread_uring() noexcept {
+    if (g_uring_destroyed) return nullptr;
+    thread_local DirectUring ring;
+    return &ring;
+}
+#endif
+}  // namespace
+
+bool read_direct_batch_available() noexcept {
+#if defined(TQLLM_HAS_IO_URING)
+    const int st = g_uring_state.load(std::memory_order_acquire);
+    if (st != 0) return st > 0;
+    return probe_uring_available();
+#else
+    return false;
+#endif
+}
+
+bool read_direct_batch(const DirectReadOp * ops, size_t count, int64_t * got) {
+    if (count == 0) return true;
+    if (!ops) return false;
+    constexpr uint64_t kOffMax = uint64_t(std::numeric_limits<off_t>::max());
+    auto valid_range = [](const DirectReadOp & op) noexcept -> bool {
+        return op.offset <= kOffMax && uint64_t(op.bytes) <= kOffMax - op.offset;
+    };
+    auto run_fallback_op = [&](size_t i) -> int64_t {
+        const DirectReadOp & op = ops[i];
+        if (!op.file || !op.file->ok()) return -1;
+        if (!op.bytes) return 0;
+        if (!op.dst || !valid_range(op)) return -1;
+        return op.file->read_direct_at(op.dst, op.bytes, op.offset);
+    };
+#if defined(TQLLM_HAS_IO_URING)
+    DirectUring * ring_ptr = thread_uring();
+    if (ring_ptr && ring_ptr->ensure() && ring_ptr->max_qd > 0) {
+        DirectUring & ring = *ring_ptr;
+        auto & queued = ring.queued;
+        auto & fallback_idx = ring.fallback_idx;
+        auto & local_res = ring.local_res;
+        queued.clear();
+        fallback_idx.clear();
+        int64_t * res = got;
+        if (!res) {
+            local_res.assign(count, 0);
+            res = local_res.data();
+        } else {
+            std::fill_n(res, count, int64_t(0));
+        }
+        if (queued.capacity() < count) queued.reserve(count);
+        if (fallback_idx.capacity() < count) fallback_idx.reserve(count);
+        bool all_ok = true;
+        for (size_t i = 0; i < count; ++i) {
+            const DirectReadOp & op = ops[i];
+            if (!op.file || !op.file->ok()) {
+                res[i] = -1;
+                all_ok = false;
+                continue;
+            }
+            if (!op.bytes) {
+                res[i] = 0;
+                continue;
+            }
+            if (!op.dst || !valid_range(op)) {
+                res[i] = -1;
+                all_ok = false;
+                continue;
+            }
+            const bool aligned = (op.offset & (kDirectAlign - 1)) == 0 &&
+                                 (op.bytes & (kDirectAlign - 1)) == 0 &&
+                                 (reinterpret_cast<uintptr_t>(op.dst) & (kDirectAlign - 1)) == 0 &&
+                                 op.bytes <= kMaxUringOpBytes;
+            const int dfd = aligned ? op.file->impl_->open_direct() : -1;
+            if (dfd >= 0) {
+                queued.push_back({i, dfd});
+            } else {
+                fallback_idx.push_back(i);
+            }
+        }
+
+        if (!queued.empty()) {
+            // Pre-allocate all per-queued-op completion state BEFORE submitting any SQE so reap_cqes() is
+            // strictly noexcept and cannot unwind while kernel O_DIRECT DMA is in flight into caller buffers.
+            const size_t n_q = queued.size();
+            auto & op_state = ring.op_state;
+            auto & tail_got = ring.tail_got;
+            op_state.assign(n_q, 0u);
+            tail_got.assign(n_q, 0u);
+
+            size_t next_sub = 0;
+            int inflight = 0;
+            const int max_qd = ring.max_qd;
+            const uint32_t sq_entries = ring.sq_entries;
+            const uint32_t sq_mask = *ring.sq_mask;
+            const uint32_t cq_mask = *ring.cq_mask;
+            uint32_t tail = ring_load_rlx(ring.sq_tail);
+            const uint32_t dropped_before = ring_load_acq(ring.sq_dropped);
+            bool ring_aborted = false;
+            int abort_err = 0;
+            int busy_retries = 0;
+
+            auto reap_cqes = [&]() noexcept -> int {
+                int reaped = 0;
+                uint32_t chead = ring_load_rlx(ring.cq_head);
+                const uint32_t ctail = ring_load_acq(ring.cq_tail);
+                while (chead != ctail) {
+                    const struct io_uring_cqe & cqe = ring.cqes[chead & cq_mask];
+                    const uint64_t udata = cqe.user_data;
+                    const int32_t c_res = cqe.res;
+                    ++chead;
+                    if (udata >= uint64_t(n_q)) continue;
+                    const size_t qidx = size_t(udata);
+                    if (op_state[qidx] != 0u) continue;
+                    if (inflight > 0) --inflight;
+                    ++reaped;
+                    const size_t op_i = queued[qidx].idx;
+                    const DirectReadOp & op = ops[op_i];
+                    if (c_res == int32_t(op.bytes) || c_res == 0) {
+                        res[op_i] = int64_t(c_res);
+                        op_state[qidx] = 1u;
+                    } else if (c_res > 0) {
+                        const size_t got_b = size_t(c_res);
+                        if (got_b >= op.bytes || (got_b & (kDirectAlign - 1)) != 0) {
+                            res[op_i] = int64_t(std::min(got_b, op.bytes));
+                            op_state[qidx] = 1u;
+                        } else {
+                            // Rare page-aligned short read before EOF: finish tail via read_direct_at after drain.
+                            tail_got[qidx] = got_b;
+                            op_state[qidx] = 3u;
+                        }
+                    } else if (c_res == -EINTR || c_res == -EAGAIN || c_res == -EINVAL ||
+                               c_res == -EOPNOTSUPP || c_res == -ECANCELED) {
+                        if (c_res == -EOPNOTSUPP) g_uring_state.store(-1, std::memory_order_release);
+                        op_state[qidx] = 2u;
+                    } else {
+                        res[op_i] = -1;
+                        op_state[qidx] = 4u;
+                        all_ok = false;
+                    }
+                }
+                ring_store_rel(ring.cq_head, chead);
+                return reaped;
+            };
+
+            auto kernel_inflight_now = [&]() noexcept -> int {
+                const uint32_t unsub = tail - ring_load_acq(ring.sq_head);
+                const uint32_t dropped = ring_load_acq(ring.sq_dropped) - dropped_before;
+                const int sub_in = inflight - int(unsub) - int(dropped);
+                return sub_in > 0 ? sub_in : 0;
+            };
+
+            while (next_sub < n_q || inflight > 0) {
+                int pushed = 0;
+                const uint32_t sq_head_v = ring_load_acq(ring.sq_head);
+                while (next_sub < n_q && inflight < max_qd && (tail - sq_head_v) < sq_entries) {
+                    const DirectUring::Queued & q = queued[next_sub];
+                    const DirectReadOp & op = ops[q.idx];
+                    const uint32_t slot = tail & sq_mask;
+                    struct io_uring_sqe & sqe = ring.sqes[slot];
+                    std::memset(&sqe, 0, sizeof(sqe));
+                    sqe.opcode = IORING_OP_READ;
+                    sqe.fd = q.dfd;
+                    sqe.off = op.offset;
+                    sqe.addr = uint64_t(reinterpret_cast<uintptr_t>(op.dst));
+                    sqe.len = uint32_t(op.bytes);
+                    sqe.user_data = uint64_t(next_sub);
+                    ring.sq_array[slot] = slot;
+                    ++tail;
+                    ++pushed;
+                    ++inflight;
+                    ++next_sub;
+                }
+                if (pushed > 0) ring_store_rel(ring.sq_tail, tail);
+                const uint32_t to_sub = tail - ring_load_acq(ring.sq_head);
+                // Wait for a 25% completion watermark while more ops remain to amortize io_uring_enter syscalls
+                // and let Linux blk_start_plug coalesce NVMe doorbells without stalling on stragglers.
+                const size_t rem = n_q - next_sub;
+                const unsigned watermark = std::max(1u, unsigned(max_qd / 4));
+                const unsigned min_c = (rem == 0)
+                    ? unsigned(inflight)
+                    : std::min<unsigned>(unsigned(inflight), std::min<unsigned>(watermark, unsigned(rem)));
+                const int ret = int(syscall(__NR_io_uring_enter, ring.ring_fd, unsigned(to_sub), min_c,
+                                            unsigned(IORING_ENTER_GETEVENTS), static_cast<const void *>(nullptr),
+                                            size_t(0)));
+                const uint32_t dropped_now = ring_load_acq(ring.sq_dropped);
+                if (ret < 0) {
+                    const int err = errno;
+                    const int reaped = reap_cqes();
+                    if (dropped_now != dropped_before) {
+                        abort_err = err;
+                        ring_aborted = true;
+                        break;
+                    }
+                    if (err == EINTR) continue;
+                    if (err == EAGAIN || err == EBUSY) {
+                        if (reaped > 0) {
+                            busy_retries = 0;
+                            continue;
+                        }
+                        const int k_in = kernel_inflight_now();
+                        if (k_in > 0) {
+                            // EAGAIN/EBUSY aborts submission before GETEVENTS; wait for 1 completion separately.
+                            const int wret = int(syscall(__NR_io_uring_enter, ring.ring_fd, 0u, 1u,
+                                                         unsigned(IORING_ENTER_GETEVENTS),
+                                                         static_cast<const void *>(nullptr), size_t(0)));
+                            if (reap_cqes() > 0) {
+                                busy_retries = 0;
+                                continue;
+                            }
+                            if (wret < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) {
+                                abort_err = errno;
+                                ring_aborted = true;
+                                break;
+                            }
+                        }
+                        if (++busy_retries <= 32) {
+                            sched_yield();
+                            continue;
+                        }
+                    }
+                    abort_err = err;
+                    ring_aborted = true;
+                    break;
+                }
+                busy_retries = 0;
+                (void) reap_cqes();
+                if (dropped_now != dropped_before) {
+                    ring_aborted = true;
+                    break;
+                }
+            }
+
+            if (ring_aborted) {
+                // Synchronously drain every request already consumed by the kernel BEFORE closing the ring or
+                // touching caller buffers: close(ring_fd) tears down asynchronously on Linux (< 6.13) and cannot
+                // stop active block-layer O_DIRECT DMA into op.dst.
+                int k_in = kernel_inflight_now();
+                while (k_in > 0) {
+                    const int dret = int(syscall(__NR_io_uring_enter, ring.ring_fd, 0u, unsigned(k_in),
+                                                 unsigned(IORING_ENTER_GETEVENTS),
+                                                 static_cast<const void *>(nullptr), size_t(0)));
+                    (void) reap_cqes();
+                    k_in = kernel_inflight_now();
+                    if (dret < 0) {
+                        const int derr = errno;
+                        if (derr == EINTR) continue;
+                        if (derr == EAGAIN || derr == EBUSY) {
+                            sched_yield();
+                            continue;
+                        }
+#if defined(__NR_io_uring_register) && defined(IORING_REGISTER_SYNC_CANCEL) && \
+    defined(IORING_ASYNC_CANCEL_ANY) && defined(IORING_ASYNC_CANCEL_ALL)
+                        struct io_uring_sync_cancel_reg reg{};
+                        reg.flags = IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL;
+                        reg.timeout.tv_sec = 30;
+                        (void) syscall(__NR_io_uring_register, ring.ring_fd,
+                                       unsigned(IORING_REGISTER_SYNC_CANCEL), &reg, 1u);
+                        (void) reap_cqes();
+                        k_in = kernel_inflight_now();
+#endif
+                        break;
+                    }
+                }
+                if (k_in > 0) std::abort();  // Never return/free buffers with live kernel DMA in flight.
+                ring.reset();
+                ring.failed_local = true;
+                if (abort_err == ENOSYS || abort_err == EPERM || abort_err == EACCES) {
+                    g_uring_state.store(-1, std::memory_order_release);
+                }
+                for (size_t qidx = 0; qidx < n_q; ++qidx) {
+                    if (op_state[qidx] == 0u) op_state[qidx] = 2u;
+                }
+            }
+
+            for (size_t qidx = 0; qidx < n_q; ++qidx) {
+                const size_t op_i = queued[qidx].idx;
+                if (op_state[qidx] == 3u) {
+                    const DirectReadOp & op = ops[op_i];
+                    const size_t got_b = tail_got[qidx];
+                    const int64_t rem = op.file->read_direct_at(static_cast<char *>(op.dst) + got_b,
+                                                                op.bytes - got_b, op.offset + got_b);
+                    if (rem < 0) {
+                        res[op_i] = -1;
+                        all_ok = false;
+                    } else {
+                        res[op_i] = int64_t(got_b) + rem;
+                    }
+                } else if (op_state[qidx] == 2u) {
+                    const int64_t r = run_fallback_op(op_i);
+                    res[op_i] = r;
+                    if (r < 0) all_ok = false;
+                }
+            }
+        }
+
+        for (size_t op_i : fallback_idx) {
+            const int64_t r = run_fallback_op(op_i);
+            res[op_i] = r;
+            if (r < 0) all_ok = false;
+        }
+        ring.shrink_scratch_if_large();
+        return all_ok;
+    }
+#endif
+    bool all_ok = true;
+    for (size_t i = 0; i < count; ++i) {
+        const int64_t r = run_fallback_op(i);
+        if (got) got[i] = r;
+        if (r < 0) all_ok = false;
+    }
+    return all_ok;
 }
 
 void * load_library(const std::string & path) { return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL); }
