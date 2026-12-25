@@ -178,4 +178,16 @@ bool muse_fits_vram_with_embed_host(int mode, bool integrated, bool can_map_host
                                     uint64_t need_full_with_embd, uint64_t avail_vram,
                                     uint64_t * est_need_out = nullptr);
 
+// Working memory a loaded Muse takes on one card besides weights, K/V, drafter and images (RTX 5060 Ti: 0.5 to 0.7 GB)
+constexpr uint64_t kMuseWorkBytes = 768ULL << 20;
+
+struct MuseImagePlan {
+    bool embed_on_host = false, drafter = false;
+};
+// One card with --mmproj: the largest image's working memory and the drafter have to fit together. First the word table goes
+// to RAM (where the user left that to us), then the drafter is left out: answers come before speed. `need`: weights without
+// the word table, K/V and kMuseWorkBytes. Without images or without a drafter `embed_on_host` comes back as it was.
+MuseImagePlan muse_plan_images(int mode, bool integrated, bool can_map_host, bool embed_on_host, uint64_t embd_bytes,
+                               uint64_t need, uint64_t draft_bytes, uint64_t image_bytes, uint64_t avail_vram);
+
 }  // namespace tqllm

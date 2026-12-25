@@ -1046,6 +1046,31 @@ int main() {
                 muse_fits_vram_with_embed_host(-1, false, true, embd_q8, 20u * GiB, 24u * GiB, 21u * GiB) &&
                 muse_fits_vram_with_embed_host(1, false, true, embd_q8, 20u * GiB, 24u * GiB, 21u * GiB),
             "fits_vram: monotonic across off/auto/on when initial VRAM budget already fits");
+
+        // --mmproj with -md. Measured, RTX 5060 Ti 16 GB (15,817 MiB free), Muse-Glimmer-1.5-30B-TQX_M, context 65536: with the
+        // drafter in, 3 MiB were left after the first chat and every later request failed. File 14,222,073,120 bytes, word table
+        // 1.10 GB of it, K/V 1.0 GB, drafter file 1,560,539,584 bytes and its buffers, 4,096-token image 1.26 GB.
+        const uint64_t table = 1100000000u, body = 14222073120u - table + 1000000000u + kMuseWorkBytes;
+        const uint64_t drafter = 1560539584u + 512u * MiB, image = 1257000000u, card16 = 15817u * MiB, card24 = 23600u * MiB;
+        const auto plan = [&](int mode, bool on_host, uint64_t md, uint64_t im, uint64_t free) {
+            return muse_plan_images(mode, false, true, on_host, table, body, md, im, free);
+        };
+        req(!plan(-1, true, drafter, image, card16).drafter && plan(-1, true, drafter, image, card16).embed_on_host,
+            "images: 16 GB starts without the drafter, the word table stays in RAM");
+        req(body + image <= card16, "images: without the drafter the model and the largest image fit in 16 GB");
+        req(plan(-1, true, drafter, 0u, card16).drafter && plan(-1, true, drafter, 0u, card16).embed_on_host &&
+                plan(-1, false, drafter, 0u, card16).drafter && !plan(-1, false, drafter, 0u, card16).embed_on_host,
+            "images: without --mmproj nothing changes");
+        req(plan(-1, false, drafter, image, card24).drafter && !plan(-1, false, drafter, image, card24).embed_on_host,
+            "images: 24 GB keeps the drafter and the word table on the card");
+        const uint64_t tight = body + drafter + image;  // all but the word table
+        req(plan(-1, false, drafter, image, tight).drafter && plan(-1, false, drafter, image, tight).embed_on_host &&
+                !plan(-1, false, drafter, image, tight - 1u).drafter,
+            "images: the word table goes to RAM before the drafter is left out");
+        req(!plan(0, false, drafter, image, tight).drafter && !plan(0, false, drafter, image, tight).embed_on_host,
+            "images: --embed-host off is kept, so the drafter goes");
+        req(!plan(-1, false, 0u, image, card16).drafter && !plan(-1, false, 0u, image, card16).embed_on_host,
+            "images: without a drafter nothing changes");
     }
 
     std::printf("test-muse-arch: ALL PASS\n");

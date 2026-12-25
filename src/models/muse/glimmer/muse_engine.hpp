@@ -189,7 +189,7 @@ struct ScopedRank {
     ScopedRank & operator=(const ScopedRank &) = delete;
 };
 
-struct MuseEngine final : Engine {
+struct MuseEngine final : Engine, MemoryLoans {
     MuseHparams hp;
     uint32_t context_ = 0;
     int slots_ = 1;
@@ -314,6 +314,9 @@ struct MuseEngine final : Engine {
 
     // DFlash2 speculative decoding drafter (-md), hosted on drafter_rank().
     std::unique_ptr<Dflash2Drafter> drafter_;
+    size_t image_bytes_ = 0;    // one card: working memory of the largest image (0: no --mmproj)
+    bool skip_drafter_ = false;  // muse_plan_images: no room for it
+    void release_drafter(const char * why);
     std::vector<int> feat_slot_;
     Buf feat_;
     Buf feat_recv_;
@@ -358,12 +361,12 @@ struct MuseEngine final : Engine {
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
-               int embed_host = -1, int qsa_from = 0);
+               int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0);
     MuseEngine(const GgufFile & f, const std::string & tokpath, uint32_t ctx,
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
-               int embed_host = -1, int qsa_from = 0);
+               int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0);
     ~MuseEngine() override;
 
     void init_from_gguf(const GgufFile & f, const std::string & draft = {});
@@ -449,6 +452,10 @@ struct MuseEngine final : Engine {
     void select_slot(int s) override;
     void set_ignore_eos(bool on) override { sl().ignore_eos = on; }
     void set_tree(bool on);
+    // images beside a drafter on a full card: the drafter's memory goes to the image, and answers go on without drafts
+    MemoryLoans * memory_loans() override { return image_bytes_ ? this : nullptr; }
+    int lend_device_memory(size_t bytes) override;
+    void return_device_memory() noexcept override {}
     void set_continuation(int phase) override;
     void set_prompt_cache(bool on);
     bool prompt_cache_enabled() const override { return prompt_cache_; }
@@ -491,6 +498,6 @@ std::unique_ptr<muse_detail::MuseEngine> make_muse_engine_gguf(const GgufFile & 
                                               const std::string & draft = {}, const std::string & kv_format = {},
                                               bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                                               const std::vector<int> & device_override = {}, bool split_tp = false,
-                                              int slots = 1, int embed_host = -1, int qsa_from = 0);
+                                              int slots = 1, int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0);
 
 }  // namespace tqllm

@@ -294,6 +294,7 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
     }
 
     const int W = int(chosen_devs.size());
+    if (W != 1 || tp_mode_) image_bytes_ = 0;
     devs_.resize(size_t(W));
     std::vector<size_t> dev_free(size_t(W), 0);
     std::map<int, int> dev_dup_count;
@@ -396,6 +397,16 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
             total_layers_cost_full + embd_bytes + head_bytes + draft_est_bytes + qsa_bytes + (1280ULL << 20);
         embed_on_host_ = muse_should_embed_on_host(embed_host_opt_, embd_integrated, embd_can_map,
                                                    embd_bytes, need_with_embd, uint64_t(dev_free[0]));
+        const uint64_t need = total_layers_cost + head_bytes + qsa_bytes + kMuseWorkBytes;
+        const MuseImagePlan fit = muse_plan_images(embed_host_opt_, embd_integrated, embd_can_map, embed_on_host_, embd_bytes,
+                                                   need, draft_est_bytes, image_bytes_, uint64_t(dev_free[0]));
+        embed_on_host_ = fit.embed_on_host;
+        skip_drafter_ = draft_est_bytes && !fit.drafter;
+        if (skip_drafter_)
+            std::fprintf(stderr, "muse: started without the drafter (-md): with images it does not fit on this card (%.1f GB free, "
+                         "%.1f GB for the model, %.1f GB for an image, %.1f GB for the drafter); answers are written slower\n",
+                         double(dev_free[0]) / 1e9, double(need + (embed_on_host_ ? 0 : embd_bytes)) / 1e9,
+                         double(image_bytes_) / 1e9, double(draft_est_bytes) / 1e9);
     } else {
         const uint64_t agg_need = total_layers_cost_full + embd_bytes + head_bytes + draft_est_bytes +
                                   uint64_t(W) * (768ULL << 20) + (256ULL << 20);
@@ -607,6 +618,19 @@ void MuseEngine::open_drafter(const std::string & path) {
                      path.c_str(), drafter_->device_bytes() / 1e9, drafter_->block(), max_drafts_, tl.size(),
                      devs_[size_t(drank)].dev, tp_mode_ ? ", head TP=2" : "");
     }
+}
+
+void MuseEngine::release_drafter(const char * why) {
+    if (!drafter_) return;
+    synchronize();
+    ScopedRank srl(*this, drafter_rank());
+    std::fprintf(stderr, "muse: drafter released (%.2f GB): %s; answers go on without drafts\n", double(drafter_->device_bytes()) / 1e9, why);
+    drafter_.reset();
+}
+
+int MuseEngine::lend_device_memory(size_t bytes) {
+    if (drafter_ && driver_free_bytes() < bytes) release_drafter("an image needs the memory");
+    return 0;  // nothing to give back afterwards
 }
 
 void MuseEngine::set_tree(bool on) {

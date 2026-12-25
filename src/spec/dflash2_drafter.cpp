@@ -1490,9 +1490,15 @@ Dflash2TreeDraft Dflash2Drafter::draft_tree_candidates(uint32_t anchor, uint32_t
                                                        float inv_temp, float min_prob, bool want_chain) {
     budget = std::clamp(budget, 0, 15);
     Dflash2TreeDraft out{};
-    const int n_head = std::min(budget, block_ - 1);
-    const bool drafts = budget && block_ > 1 && !off() &&
-        (fits_on_card([&] { run_lattice(anchor, pos, embed, head, n_head, /*run_chain=*/false); }) || stop_drafting());
+    const int n_head = std::min(budget, block_ - 1), B_lat = n_head + 1;
+    const bool drafts = budget && block_ > 1 && !off() && (fits_on_card([&] {
+        run_lattice(anchor, pos, embed, head, n_head, /*run_chain=*/false);
+        tqllm_cuda::dflash_tree(idx_, score_, anchor_dev_, B_lat, budget,
+                                tree_dev_->tok, tree_dev_->par, tree_dev_->dep, s_, inv_temp, min_prob,
+                                tree_dev_->path_prob,
+                                want_chain ? tree_dev_->chain_tok : nullptr,
+                                want_chain ? tree_dev_->chain_prob : nullptr);
+    }) || stop_drafting());
     if (!drafts) {
         out.tok[0] = anchor;
         out.par[0] = -1;
@@ -1506,12 +1512,6 @@ Dflash2TreeDraft Dflash2Drafter::draft_tree_candidates(uint32_t anchor, uint32_t
         }
         return out;
     }
-    const int B_lat = n_head + 1;
-    tqllm_cuda::dflash_tree(idx_, score_, anchor_dev_, B_lat, budget,
-                            tree_dev_->tok, tree_dev_->par, tree_dev_->dep, s_, inv_temp, min_prob,
-                            tree_dev_->path_prob,
-                            want_chain ? tree_dev_->chain_tok : nullptr,
-                            want_chain ? tree_dev_->chain_prob : nullptr);
     const size_t copy_bytes = want_chain ? offsetof(Dflash2TreeDraft, n)
                                          : offsetof(Dflash2TreeDraft, chain_tok);
     ck(cudaMemcpyAsync(&h_io_->tree, tree_dev_, copy_bytes, cudaMemcpyDeviceToHost, s_));
