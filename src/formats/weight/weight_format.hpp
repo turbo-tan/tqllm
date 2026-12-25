@@ -159,6 +159,9 @@ struct WeightFormat {
     // Output rows ldy apart (y [n][ldy], first m.rows written); false: not supported (callers copy instead).
     virtual bool matvec_ld(const Mat &, const __half *, __nv_bfloat16 *, int, int, cudaStream_t) const { return false; }
     virtual bool has_matvec_ld() const { return false; }
+    // True when this format's grouped expert_gemm() runs a native fused kernel for (m, rows) that should stay
+    // preferred over dequant_h + cuBLAS FP16 GEMM (e.g. X3 register-direct pmoe_wide / pmoe_wide128 on sm_80+).
+    virtual bool has_native_expert_gemm(const Mat & /*m*/, int /*rows*/) const { return false; }
     virtual bool expert_gemm(const Mat &, const __half *, __nv_bfloat16 *, int,
                               const int *, const int *, int, int,
                               int, bool, cudaStream_t) const { return false; }

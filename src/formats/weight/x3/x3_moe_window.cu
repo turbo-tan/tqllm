@@ -32,6 +32,16 @@ void x3_mul1_pmoe(const XwPmoeList* L, int parts, int rows, int cols, int kparts
     xw_pmoe_matvec<Mul1Codec<KH>>(L, parts, rows, cols, kparts, x, y, stream);
 }
 
+void x3_pmoe_had_in(const XwPmoeList* L, int parts, int n, int cols, const half* x, cudaStream_t stream) {
+    if (parts > 0 && n > 0 && cols > 0)
+        xw_pmoe_had_in<<<ceil_div(parts * n * (cols / 128), 8), 256, 0, stream>>>(L, x);
+}
+
+void x3_pmoe_out(const XwPmoeList* L, int parts, int n, int rows, __nv_bfloat16* y, cudaStream_t stream) {
+    if (parts > 0 && n > 0 && rows > 0)
+        xw_pmoe_out<<<ceil_div(parts * n * (rows / 128), 8), 256, 0, stream>>>(L, y);
+}
+
 void x3_moe_build(const int* ids, int count, int topk, bool per_slot_input, const XwBank& bank, int rows, int cols,
                   int kparts, int ncodec, const half* x, half* A, float* P, XwMoeList* lists, cudaStream_t stream) {
     if (count < 0 || count > XW_MOE_MAX_PARTS) throw std::runtime_error("x3 moe: routed slot count out of range");

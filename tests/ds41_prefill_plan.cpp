@@ -357,6 +357,58 @@ void test_dense_prefill_int8_plan() {
     check(ds41_dense_i8_min_tokens(false) == 64 && ds41_dense_i8_min_tokens(true) == 128,
           "ds41_dense_i8_min_tokens: 64 without fused gemm, 128 with fused gemm");
 }
+
+void test_x3_cublas_and_super_admit_plan() {
+    using namespace tqllm;
+    constexpr int kInf = std::numeric_limits<int>::max();
+    constexpr double kInfD = std::numeric_limits<double>::infinity();
+    constexpr double kNanD = std::numeric_limits<double>::quiet_NaN();
+    check(ds41_expert_cublas_min_tokens(/*mmq_supported=*/false, /*native_expert_gemm=*/true) == kInf &&
+          ds41_expert_cublas_min_tokens(/*mmq_supported=*/true, /*native_expert_gemm=*/true) == kInf,
+          "ds41_expert_cublas_min_tokens keeps native grouped formats (X3 window / A8) off cuBLAS");
+    check(ds41_expert_cublas_min_tokens(/*mmq_supported=*/true, /*native_expert_gemm=*/false) == 512 &&
+          ds41_expert_cublas_min_tokens(/*mmq_supported=*/false, /*native_expert_gemm=*/false) == 256,
+          "ds41_expert_cublas_min_tokens preserves 512 (MMQ) and 256 (non-MMQ/x3v) thresholds");
+
+    constexpr size_t kSlotB = 13320000u;  // ~13.32 MB EXL3 expert
+    // Zero / invalid / non-finite rem_gpu_ms inputs return 0 cleanly.
+    check(ds41_plan_super_admit_cap(0, 100.0, 4.0, kSlotB) == 0u &&
+          ds41_plan_super_admit_cap(200, 0.0, 4.0, kSlotB) == 0u &&
+          ds41_plan_super_admit_cap(200, -5.0, 4.0, kSlotB) == 0u &&
+          ds41_plan_super_admit_cap(200, kNanD, 4.0, kSlotB) == 0u &&
+          ds41_plan_super_admit_cap(200, kInfD, 4.0, kSlotB) == 0u &&
+          ds41_plan_super_admit_cap(200, -kInfD, 4.0, kSlotB) == 0u &&
+          ds41_plan_super_admit_cap(200, 1e-300, 4.0, kSlotB) == 0u &&
+          ds41_plan_super_admit_cap(200, 100.0, 4.0, 0u) == 0u,
+          "ds41_plan_super_admit_cap handles zero, negative, tiny, and non-finite inputs");
+    // Huge finite rem_gpu_ms or tiny slot_bytes must clamp cleanly to miss_count with zero size_t UB.
+    check(ds41_plan_super_admit_cap(123, 1e30, 4.0, 1u) == 123u &&
+          ds41_plan_super_admit_cap(123, 1e308, 32.0, 1u) == 123u &&
+          ds41_plan_super_admit_cap(123, 100.0, 4.0, std::numeric_limits<size_t>::max()) == 0u,
+          "ds41_plan_super_admit_cap clamps huge budgets and extreme slot_bytes without UB");
+    // Exact fit == 1.0 boundary (at 4.0 GB/s, 13.32 MB takes 3.33 ms -> 1 expert needs 3.33 / 0.75 = 4.44 ms).
+    check(ds41_plan_super_admit_cap(10, 4.439, 4.0, kSlotB) == 0u &&
+          ds41_plan_super_admit_cap(10, 4.441, 4.0, kSlotB) == 1u,
+          "ds41_plan_super_admit_cap respects exact 1-expert boundary");
+    // M = 2 at end of wi=1 (only ~18 ms shared_exp left) at 4.0 GB/s NVMe: 0.75 * 18 / 3.33 = 4 experts (not 180).
+    check(ds41_plan_super_admit_cap(180, 18.0, 4.0, kSlotB) == 4u,
+          "ds41_plan_super_admit_cap caps M=2 shared_exp window to 4 experts (no synchronous stall)");
+    // M = 6 with 75 ms remaining GPU work at 4.5 GB/s NVMe: 0.75 * 75 / 2.96 = 19 experts.
+    check(ds41_plan_super_admit_cap(200, 75.0, 4.5, kSlotB) == 19u,
+          "ds41_plan_super_admit_cap budgets M=6 cold window to ~19 experts inside 75% GPU overlap");
+    // Slow disk (0.9 GB/s) on 18 ms window: 14.8 ms/exp > 13.5 ms budget -> 0 (skip instead of stalling).
+    check(ds41_plan_super_admit_cap(200, 18.0, 0.9, kSlotB) == 0u,
+          "ds41_plan_super_admit_cap skips prefetch when slow disk cannot finish even 1 expert in window");
+    // disk_gbps fallback (0, negative, NaN, +/-Inf -> 3.5 GB/s) and [0.2, 32.0] clamp boundaries.
+    check(ds41_plan_super_admit_cap(5, 100.0, 0.0, kSlotB) == 5u &&
+          ds41_plan_super_admit_cap(100, 100.0, kNanD, kSlotB) == 19u &&
+          ds41_plan_super_admit_cap(100, 100.0, -2.0, kSlotB) == 19u &&
+          ds41_plan_super_admit_cap(100, 100.0, kInfD, kSlotB) == 19u &&
+          ds41_plan_super_admit_cap(100, 100.0, -kInfD, kSlotB) == 19u &&
+          ds41_plan_super_admit_cap(100, 100.0, 0.05, kSlotB) == 1u &&
+          ds41_plan_super_admit_cap(1000, 100.0, 100.0, kSlotB) == 180u,
+          "ds41_plan_super_admit_cap handles disk_gbps fallbacks and [0.2, 32.0] clamps");
+}
 }  // namespace
 
 int main() {
@@ -365,6 +417,7 @@ int main() {
     test_gb10_unified_memory_and_prefix_rules();
     test_lent_bank_refill_headroom();
     test_dense_prefill_int8_plan();
+    test_x3_cublas_and_super_admit_plan();
     if (failures) return 1;
     std::puts("ds41_prefill_plan: ok");
     return 0;

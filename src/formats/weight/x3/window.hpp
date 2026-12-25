@@ -69,6 +69,7 @@ constexpr int XW_DMAP_COLS = 8;                  // matches tqllm_cuda::kDedupCo
 constexpr int XW_DMAP_STRIDE = 2 + 2 * XW_DMAP_COLS;  // matches tqllm_cuda::kDedupStride (18)
 constexpr int XW_PMOE_COLS = 8 * XwGeom::COLS;   // prompt expert lists: output columns per item (8 warps x 64)
 constexpr int XW_PMOE_WIDE_N = 64;               // wide K-tiled prompt expert pass (8 MMA batch halves)
+constexpr int XW_PMOE_WIDE128_N = 128;           // extra-wide K-tiled prompt expert pass (16 MMA batch halves)
 constexpr int XW_PMOE_WIDE_COLS = 128;           // wide prompt expert output columns per item (8 warps x 16)
 struct XwMoeList {
     XwPart p[XW_MOE_MAX_PARTS];
@@ -82,7 +83,7 @@ struct XwPmoeList {
     XwPart p[XW_PMOE_MAX_PARTS];
     int count;
     int cols;
-    int n;               // pass width (XW_MAX_N or XW_PMOE_WIDE_N)
+    int n;               // pass width (XW_MAX_N, XW_PMOE_WIDE_N, or XW_PMOE_WIDE128_N)
     int items;
 };
 
@@ -165,6 +166,17 @@ inline int xw_pmoe_kparts(int cols) {
     int kp = 1;
     while (cols / 16 / kp > XW_MAX_ITEM_SLICES && (cols / 16) % (2 * kp) == 0) kp *= 2;
     return kp;
+}
+
+// Promote a codec's tiny narrow16 remainder tails (1..32 tokens) into wide64 (128-col items) when they fit in
+// <= 1 SM wave standalone, or merge into an already-open wide64 list without exceeding 2 SM waves or `w64_lim`.
+// Avoids underfilled narrow16 launches (512-col items -> 10-20 CTAs) while keeping many-small-expert prompts on narrow16.
+constexpr bool xw_pmoe_promote_narrow_tails(int tail_cnt, int w64_rem, int w64_lim, int w64_items,
+                                            int dev_sms) noexcept {
+    if (tail_cnt <= 0 || w64_lim <= 0 || w64_items <= 0 || dev_sms <= 0) return false;
+    if (tail_cnt <= w64_lim && int64_t(tail_cnt) * w64_items <= dev_sms) return true;
+    return w64_rem > 0 && w64_rem < w64_lim && tail_cnt <= w64_lim - w64_rem &&
+           int64_t(w64_rem + tail_cnt) * w64_items <= int64_t(2) * dev_sms;
 }
 
 // k split for one part: doubled while the launch is short of items or an item exceeds XW_MAX_ITEM_SLICES,
