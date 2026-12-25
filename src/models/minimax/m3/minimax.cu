@@ -528,10 +528,6 @@ __global__ void attn_draft_k(const float * q, const T * kc, const T * vc, const 
         for (int i = 0; i < 4; ++i) orow[lane * 4 + i] = r[i] / L;
     }
 }
-__global__ void gather_row_k(const float * table, const int * id, float * out, int width) {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j < width) out[j] = table[size_t(*id) * width + j];
-}
 __device__ __forceinline__ float mm_warp_sum(float v) {
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
@@ -592,20 +588,16 @@ void mm_attn_draft(const float * q, const void * kc, const void * vc, const floa
     else attn_draft_k<<<g, 128, 0, s>>>(q, static_cast<const __half *>(kc), static_cast<const __half *>(vc), kn, vn, out, B, hq, hk, anchor, window, scale);
 }
 void mm_gather_row(const float * table, const int * id, float * out, int width, cudaStream_t s) {
-    gather_row_k<<<blocks(width, 256), 256, 0, s>>>(table, id, out, width);
+    tqllm_cuda::common::gather_f32_row_dev_id(table, id, out, width, s);
 }
 void mm_add(float * a, const float * b, int n, cudaStream_t s) { tqllm_cuda::common::add(a, b, int64_t(n), s); }
 namespace {
 __global__ void map_id_k(const int * table, const int * idx, int * out) { *out = table[*idx]; }
 }  // namespace
 void mm_map_id(const int * table, const int * idx, int * out, cudaStream_t s) { map_id_k<<<1, 1, 0, s>>>(table, idx, out); }
-namespace {
-__global__ void gather_ids_k(const float * src, const int * ids, float * dst, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = src[ids[i]];
+void mm_gather_ids(const float * src, const int * ids, float * dst, int n, cudaStream_t s) {
+    tqllm_cuda::common::gather_f32_ids(src, ids, dst, n, s);
 }
-}  // namespace
-void mm_gather_ids(const float * src, const int * ids, float * dst, int n, cudaStream_t s) { gather_ids_k<<<blocks(n, 256), 256, 0, s>>>(src, ids, dst, n); }
 
 void mm_mv_f32_splitk(const float * w, const float * x, float * y, float * partial, int rows, int cols, int n, int splits,
                       cudaStream_t s) {

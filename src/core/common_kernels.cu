@@ -223,6 +223,47 @@ __global__ void gather_bf16_row_k(const __nv_bfloat16 * __restrict__ table, int 
         out[c] = table[src + c];
 }
 
+__global__ void gather_rows_f32_k(const float * __restrict__ src, const int * __restrict__ idx,
+                                  float * __restrict__ dst, int rows, int cols) {
+    for (int r = int(blockIdx.x); r < rows; r += int(gridDim.x)) {
+        const float * s = src + int64_t(idx[r]) * cols;
+        float * y = dst + int64_t(r) * cols;
+        for (int c = int(threadIdx.x); c < cols; c += int(blockDim.x)) y[c] = s[c];
+    }
+}
+
+__global__ void gather_rows_bytes_k(const uint8_t * __restrict__ src, uint8_t * __restrict__ dst,
+                                    const uint32_t * __restrict__ ids, int rows, int64_t row_bytes) {
+    for (int r = int(blockIdx.x); r < rows; r += int(gridDim.x)) {
+        const uint8_t * s = src + size_t(ids[r]) * size_t(row_bytes);
+        uint8_t * d = dst + size_t(r) * size_t(row_bytes);
+        if (((reinterpret_cast<uintptr_t>(s) | reinterpret_cast<uintptr_t>(d)) & 15u) == 0u) {
+            const int64_t n16 = row_bytes >> 4;
+            const auto * s16 = reinterpret_cast<const uint4 *>(s);
+            auto * d16 = reinterpret_cast<uint4 *>(d);
+            for (int64_t i = int64_t(threadIdx.x); i < n16; i += int64_t(blockDim.x)) d16[i] = s16[i];
+            for (int64_t i = (n16 << 4) + int64_t(threadIdx.x); i < row_bytes; i += int64_t(blockDim.x)) d[i] = s[i];
+        } else {
+            for (int64_t i = int64_t(threadIdx.x); i < row_bytes; i += int64_t(blockDim.x)) d[i] = s[i];
+        }
+    }
+}
+
+__global__ void gather_f32_ids_k(const float * __restrict__ src, const int * __restrict__ ids,
+                                 float * __restrict__ dst, int n) {
+    const int stride = int(gridDim.x) * int(blockDim.x);
+    for (int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x); i < n; i += stride)
+        dst[i] = src[ids[i]];
+}
+
+__global__ void gather_f32_row_dev_id_k(const float * __restrict__ table, const int * __restrict__ id_dev,
+                                        float * __restrict__ out, int width) {
+    const size_t src = size_t(*id_dev) * size_t(width);
+    const int stride = int(gridDim.x) * int(blockDim.x);
+    for (int j = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x); j < width; j += stride)
+        out[j] = table[src + size_t(j)];
+}
+
 // one block per row
 __global__ void rmsnorm_k(const float * x, const float * w, float * y, __half * yh, int n, float eps) {
     __shared__ float red[32];
@@ -385,6 +426,27 @@ void gather_bf16_row(const __nv_bfloat16 * table, int token, __nv_bfloat16 * out
     if (hidden <= 0) return;
     gather_bf16_row_k<<<grid_capped(hidden), 256, 0, s>>>(table, token, out, hidden);
     check_launch("common gather_bf16_row: ");
+}
+void gather_rows_f32(const float * src, const int * idx, float * dst, int rows, int cols, cudaStream_t s) {
+    if (rows <= 0 || cols <= 0) return;
+    gather_rows_f32_k<<<grid_capped(rows, 1), 256, 0, s>>>(src, idx, dst, rows, cols);
+    check_launch("common gather_rows_f32: ");
+}
+void gather_rows_bytes(const void * src, void * dst, const uint32_t * ids, int rows, int64_t row_bytes, cudaStream_t s) {
+    if (rows <= 0 || row_bytes <= 0) return;
+    gather_rows_bytes_k<<<grid_capped(rows, 1), 256, 0, s>>>(
+        static_cast<const uint8_t *>(src), static_cast<uint8_t *>(dst), ids, rows, row_bytes);
+    check_launch("common gather_rows_bytes: ");
+}
+void gather_f32_ids(const float * src, const int * ids, float * dst, int n, cudaStream_t s) {
+    if (n <= 0) return;
+    gather_f32_ids_k<<<grid_capped(n), 256, 0, s>>>(src, ids, dst, n);
+    check_launch("common gather_f32_ids: ");
+}
+void gather_f32_row_dev_id(const float * table, const int * id_dev, float * out, int width, cudaStream_t s) {
+    if (width <= 0) return;
+    gather_f32_row_dev_id_k<<<grid_capped(width), 256, 0, s>>>(table, id_dev, out, width);
+    check_launch("common gather_f32_row_dev_id: ");
 }
 void rmsnorm(const float * x, const float * w, float * y, __half * yh, int n, float eps, cudaStream_t s, int rows) {
     if (rows <= 0 || n <= 0) return;

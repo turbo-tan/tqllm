@@ -67,6 +67,14 @@ void residual_add_bf16(__nv_bfloat16 * x, const __nv_bfloat16 * y, int64_t n, cu
 void gather_bf16(const __nv_bfloat16 * table, const uint32_t * ids, __nv_bfloat16 * out, int rows, int hidden, cudaStream_t s);
 // out[c] = table[token][c], c < hidden
 void gather_bf16_row(const __nv_bfloat16 * table, int token, __nv_bfloat16 * out, int hidden, cudaStream_t s);
+// dst[r][c] = src[idx[r]][c], c < cols, r < rows
+void gather_rows_f32(const float * src, const int * idx, float * dst, int rows, int cols, cudaStream_t s);
+// dst_row[r] = src_row[ids[r]], row_bytes bytes per row (vectorizes 16B uint4 when aligned + byte tail)
+void gather_rows_bytes(const void * src, void * dst, const uint32_t * ids, int rows, int64_t row_bytes, cudaStream_t s);
+// dst[i] = src[ids[i]], i < n
+void gather_f32_ids(const float * src, const int * ids, float * dst, int n, cudaStream_t s);
+// out[j] = table[(*id_dev) * width + j], j < width
+void gather_f32_row_dev_id(const float * table, const int * id_dev, float * out, int width, cudaStream_t s);
 // y = x / sqrt(mean(x^2) + eps) * w (w may be null); writes FP32 and / or FP16 copies (either may be null)
 void rmsnorm(const float * x, const float * w, float * y, __half * yh, int n, float eps, cudaStream_t s, int rows = 1);
 // rows of length n: each normalised on its own (KDA output heads)

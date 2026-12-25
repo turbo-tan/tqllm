@@ -1,7 +1,7 @@
 #include "qwen35_qsa.cuh"
 #include "common.cuh"
+#include "radix_topk.cuh"
 
-#include <cub/block/block_scan.cuh>
 #include <math_constants.h>
 #include <stdexcept>
 #include <string>
@@ -137,9 +137,8 @@ __global__ void __launch_bounds__(256) score_k(const float * q, const float * bl
 // ascending block order from two scans of per-thread counts
 __global__ void __launch_bounds__(1024) topk_k(const uint32_t * bits, int32_t * sel, const int * dpos, const int * dep,
                                                int from, int stride) {
-    using Scan = cub::BlockScan<int, 1024>;
-    __shared__ typename Scan::TempStorage scan;
-    __shared__ unsigned hist[2048];
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t warp_tot[32];
     __shared__ uint32_t prefix_s;
     __shared__ int remain_s;
     const int r = blockIdx.x, tid = threadIdx.x;
@@ -147,46 +146,8 @@ __global__ void __launch_bounds__(1024) topk_k(const uint32_t * bits, int32_t * 
     sel += int64_t(r) * PICK;
     if (tid < PICK && tid >= need) sel[tid] = -1;
     if (need <= 0) return;
-    bits += int64_t(r) * stride;
-    uint32_t prefix = 0, mask = 0;
-    int remain = need;
-    const int shifts[3] = {21, 10, 0}, width[3] = {11, 11, 10};
-#pragma unroll 1
-    for (int p = 0; p < 3; ++p) {
-        const int shift = shifts[p];
-        const uint32_t bm = (1u << width[p]) - 1u;
-        const int bins = int(bm) + 1;
-        for (int i = tid; i < 2048; i += 1024) hist[i] = 0;
-        __syncthreads();
-        for (int i = tid; i < nb; i += 1024) {
-            const uint32_t k = bits[i];
-            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & bm], 1u);
-        }
-        __syncthreads();
-        // bins from the top: thread j holds bins hi = bins - 1 - 2 j and lo = hi - 1
-        const int hi = bins - 1 - 2 * tid, lo = hi - 1;
-        const int ch = hi >= 0 ? int(hist[hi]) : 0, cl = lo >= 0 ? int(hist[lo]) : 0;
-        int before;  // blocks in the bins above hi
-        Scan(scan).ExclusiveSum(ch + cl, before);
-        const int s_hi = before + ch, s_lo = s_hi + cl;
-        if (hi >= 0 && s_hi >= remain && before < remain) prefix_s = prefix | (uint32_t(hi) << shift), remain_s = remain - before;
-        else if (lo >= 0 && s_lo >= remain && s_hi < remain) prefix_s = prefix | (uint32_t(lo) << shift), remain_s = remain - s_hi;
-        __syncthreads();
-        prefix = prefix_s, remain = remain_s, mask |= bm << shift;
-        __syncthreads();
-    }
-    const int per = (nb + 1023) / 1024, i0 = min(nb, tid * per), i1 = min(nb, i0 + per);
-    int above = 0, equal = 0;
-    for (int i = i0; i < i1; ++i) above += bits[i] > prefix, equal += bits[i] == prefix;
-    int ties_before;
-    Scan(scan).ExclusiveSum(equal, ties_before);
-    __syncthreads();
-    int ties = min(equal, max(0, remain - ties_before)), at;  // this range's share of the blocks equal to the threshold
-    Scan(scan).ExclusiveSum(above + ties, at);
-    for (int i = i0; i < i1; ++i) {
-        const uint32_t k = bits[i];
-        if (k > prefix || (k == prefix && ties-- > 0)) sel[at++] = i;
-    }
+    tqllm_cuda::common::radix_select_topk_u32_1024(
+        bits + int64_t(r) * stride, nb, need, sel, hist, warp_tot, prefix_s, remain_s);
 }
 __global__ void tag_bump_k(int * tag) { ++*tag; }
 

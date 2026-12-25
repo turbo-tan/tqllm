@@ -1,6 +1,7 @@
 #include "ds41_kernels.cuh"
 #include "ds41_fp4_kv.cuh"
 #include "common_kernels.cuh"
+#include "radix_topk.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -9,151 +10,43 @@
 namespace tqllm_cuda {
 namespace {
 
+using tqllm_cuda::common::block_excl_scan_256_bit;
+using tqllm_cuda::common::float_to_sortable_u32;
+using tqllm_cuda::common::lower_bound_dev;
+using tqllm_cuda::common::radix_compact_threshold_256;
+using tqllm_cuda::common::radix_find_bin_256;
+using tqllm_cuda::common::radix_topk_pass_256;
+using tqllm_cuda::common::radix_topk_threshold_4x8_256;
+
 constexpr int kAttnBlock = 256;
 constexpr int kMaxElemsPerThread = 8;  // supports head_dim up to 2048
 
-__device__ __forceinline__ uint32_t float_to_sortable_u32(float v) {
-    if (isnan(v)) v = -INFINITY;
-    if (v == 0.0f) v = 0.0f;  // canonicalize -0.0f to +0.0f
-    const uint32_t u = __float_as_uint(v);
-    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-}
-
-// Block-wide exclusive prefix sum for 0/1 flags across 256 threads; returns block total to all threads.
-__device__ __forceinline__ int block_excl_scan_256(int flag, int * warp_totals, int & out_off) {
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const unsigned mask = __ballot_sync(0xffffffffu, flag != 0);
-    const unsigned below = (1u << lane) - 1u;
-    const int lane_off = __popc(mask & below);
-    const int wsum = __popc(mask);
-    if (lane == 0) warp_totals[warp] = wsum;
-    __syncthreads();
-    int woff = 0, total = 0;
-    for (int w = 0; w < 8; ++w) {
-        if (w < warp) woff += warp_totals[w];
-        total += warp_totals[w];
-    }
-    __syncthreads();
-    out_off = woff + lane_off;
-    return total;
-}
-
-__device__ __forceinline__ int lower_bound_dev(const int * arr, int n, int val) {
-    int lo = 0, hi = n;
-    while (lo < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (arr[mid] < val) lo = mid + 1;
-        else hi = mid;
-    }
-    return lo;
-}
-
 // Exact 4x8-bit MSB radix threshold selection for top-K largest floats in arr[0..N-1] (blockDim.x == 256).
-// Uses warp-aggregated __match_any_sync histogramming, parallel 8-warp descending scan, and exact early-exit
-// when the chosen bin contains exactly the remaining K elements (same selected ID set as running all 4 passes).
 // Outputs thresh (sortable u32 of K-th largest) and eq_take (how many ties at thresh to take, lower index first).
 __device__ void radix_topk_threshold(const float * arr, int N, int K, uint32_t * hist,
                                      uint32_t & thresh_out, int & eq_take_out,
                                      const int * active_blks = nullptr, int blk_size = 0,
                                      int valid_len_cap = 0, const uint8_t * cand_mask_row = nullptr,
                                      int max_blocks_stride = 0) {
-    __shared__ uint32_t s_prefix;
-    __shared__ uint32_t s_mask;
-    __shared__ uint32_t s_warp[8];
-    __shared__ int s_rem;
-    __shared__ int s_gt;
-    __shared__ int s_done;
-    const int tid = int(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    if (tid == 0) {
-        s_prefix = 0u;
-        s_mask = 0u;
-        s_rem = K;
-        s_gt = 0;
-        s_done = 0;
-    }
-    __syncthreads();
-
+    __shared__ uint32_t s_prefix, s_mask, s_warp[8];
+    __shared__ int s_rem, s_gt, s_done;
     const bool is_blk8 = (blk_size == 8);
     const bool blk8 = (active_blks != nullptr && is_blk8);
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[tid] = 0u;
-        __syncthreads();
-        const uint32_t pref = s_prefix;
-        const uint32_t msk = s_mask;
-        const int rem = s_rem;
-        const int gt = s_gt;  // snapshot shared state before the chosen thread updates it below
-        for (int base = 0; base < N; base += 256) {
-            const int i = base + tid;
-            bool active = false;
-            uint32_t bin = 0u;
-            if (i < N) {
-                const int src_k = active_blks
-                    ? (blk8 ? ((active_blks[i >> 3] << 3) | (i & 7))
-                            : (active_blks[i / blk_size] * blk_size + (i % blk_size)))
-                    : i;
-                bool masked_out = false;
-                if (!active_blks && cand_mask_row && blk_size > 0) {
-                    const int blk = is_blk8 ? (src_k >> 3) : (src_k / blk_size);
-                    masked_out = (blk >= max_blocks_stride || !cand_mask_row[blk]);
-                }
-                const float val = ((active_blks && src_k >= valid_len_cap) || masked_out) ? -INFINITY : arr[src_k];
-                const uint32_t u = float_to_sortable_u32(val);
-                if ((u & msk) == pref) {
-                    active = true;
-                    bin = (u >> shift) & 0xFFu;
-                }
+    radix_topk_threshold_4x8_256(
+        N, K, hist, s_warp, s_prefix, s_mask, s_rem, s_gt, s_done, thresh_out, eq_take_out,
+        [&](int i) -> uint32_t {
+            const int src_k = active_blks
+                ? (blk8 ? ((active_blks[i >> 3] << 3) | (i & 7))
+                        : (active_blks[i / blk_size] * blk_size + (i % blk_size)))
+                : i;
+            bool masked_out = false;
+            if (!active_blks && cand_mask_row && blk_size > 0) {
+                const int blk = is_blk8 ? (src_k >> 3) : (src_k / blk_size);
+                masked_out = (blk >= max_blocks_stride || !cand_mask_row[blk]);
             }
-            const unsigned act_mask = __ballot_sync(0xffffffffu, active);
-            if (active) {
-                const unsigned peer = __match_any_sync(act_mask, bin);
-                if (lane == __ffs(peer) - 1) atomicAdd(&hist[bin], uint32_t(__popc(peer)));
-            }
-        }
-        __syncthreads();
-
-        // Parallel 8-warp descending suffix scan over hist[255..0]: thread `tid` owns bin `b = 255 - tid`.
-        const int b = 255 - tid;
-        const uint32_t v = hist[b];
-        uint32_t scan = v;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const uint32_t up = __shfl_up_sync(0xffffffffu, scan, o);
-            if (lane >= o) scan += up;
-        }
-        if (lane == 31) s_warp[warp] = scan;
-        __syncthreads();
-        if (warp == 0) {
-            uint32_t wv = lane < 8 ? s_warp[lane] : 0u;
-#pragma unroll
-            for (int o = 1; o < 8; o <<= 1) {
-                const uint32_t up = __shfl_up_sync(0xffffffffu, wv, o);
-                if (lane >= o) wv += up;
-            }
-            if (lane < 8) s_warp[lane] = wv;
-        }
-        __syncthreads();
-
-        const uint32_t woff = warp > 0 ? s_warp[warp - 1] : 0u;
-        const uint32_t incl = woff + scan;
-        const uint32_t excl = incl - v;
-        if (excl < uint32_t(rem) && incl >= uint32_t(rem)) {
-            const uint32_t pref_new = pref | (uint32_t(b) << shift);
-            const int new_gt = gt + int(excl);
-            const int new_rem = rem - int(excl);
-            s_prefix = pref_new;
-            s_mask = msk | (0xFFu << shift);
-            s_gt = new_gt;
-            s_rem = new_rem;
-            if (int(v) == new_rem) s_done = 1;
-        }
-        __syncthreads();
-        if (s_done) break;
-    }
-    thresh_out = s_prefix;
-    eq_take_out = K - s_gt;
+            const float val = ((active_blks && src_k >= valid_len_cap) || masked_out) ? -INFINITY : arr[src_k];
+            return float_to_sortable_u32(val);
+        });
 }
 
 __global__ void k_swa_write_ring(const float * kv, float * ring, int D, int ring_cap, int pos0, int T,
@@ -370,7 +263,7 @@ __global__ void k_idx_cand_blocks(const float * scores, float * bmax_buf, uint8_
         const int is_gt = in_range && (u > thresh);
         const int is_eq = in_range && (u == thresh);
         int eq_off = 0;
-        const int blk_eq = block_excl_scan_256(is_eq, warp_tot, eq_off);
+        const int blk_eq = block_excl_scan_256_bit(is_eq, warp_tot, eq_off);
         const bool take = is_gt || (is_eq && (eq_seen + eq_off < eq_take));
         if (take && val > -INFINITY) out_blk[b] = 1;
         eq_seen += blk_eq;
@@ -392,16 +285,13 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
         } bin;
     } s_u;
     __shared__ uint32_t hist[256];
-    __shared__ uint32_t s_w8[8];
     __shared__ int s_gt_k[kMaxFastTopK];
-    __shared__ int warp_tot[8];
+    __shared__ uint32_t warp_tot[8];
     __shared__ int active_blks[2048];
     __shared__ uint32_t s_sub_prefix, s_sub_mask;
     __shared__ int s_bin_t, s_gt_cnt, s_bin_cnt, s_sub_rem, s_sub_gt, s_sub_done;
 
     const int tid = int(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
     const int t = blockIdx.x;
     const int p0 = d_pos ? *d_pos : pos0;
     const int valid_len = (p0 + t + 1) / ratio;
@@ -427,13 +317,13 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
         for (int base = 0; base < nb; base += 256) {
             const int b = base + tid;
             const bool keep = (b < nb) && (crow[b] != 0);
-            int b_off = 0;
-            const int blk_act = block_excl_scan_256(keep ? 1 : 0, warp_tot, b_off);
+            uint32_t b_off = 0u;
+            const int blk_act = int(block_excl_scan_256_bit(keep ? 1 : 0, warp_tot, b_off));
             if (n_act + blk_act > 2048) {
                 overflow = true;
                 break;
             }
-            if (keep) active_blks[n_act + b_off] = b;
+            if (keep) active_blks[n_act + int(b_off)] = b;
             n_act += blk_act;
         }
         __syncthreads();
@@ -507,44 +397,12 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
         }
         __syncthreads();
 
-        uint32_t g_sum = 0u;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) g_sum += s_u.hist12[4095 - ((tid << 4) + j)];
-        uint32_t scan = g_sum;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const uint32_t up = __shfl_up_sync(0xffffffffu, scan, o);
-            if (lane >= o) scan += up;
-        }
-        if (lane == 31) s_w8[warp] = scan;
-        __syncthreads();
-        if (warp == 0) {
-            uint32_t wv = lane < 8 ? s_w8[lane] : 0u;
-#pragma unroll
-            for (int o = 1; o < 8; o <<= 1) {
-                const uint32_t up = __shfl_up_sync(0xffffffffu, wv, o);
-                if (lane >= o) wv += up;
-            }
-            if (lane < 8) s_w8[lane] = wv;
-        }
-        __syncthreads();
-
-        const uint32_t woff = warp > 0 ? s_w8[warp - 1] : 0u;
-        const uint32_t incl = woff + scan;
-        const uint32_t excl = incl - g_sum;
-        if (excl < uint32_t(k_take) && incl >= uint32_t(k_take)) {
-            uint32_t cum = excl;
-            for (int j = 0; j < 16; ++j) {
-                const int bin = 4095 - ((tid << 4) + j);
-                const uint32_t c = s_u.hist12[bin];
-                if (cum + c >= uint32_t(k_take)) {
-                    s_bin_t = bin;
-                    s_gt_cnt = int(cum);
-                    s_bin_cnt = int(c);
-                    break;
-                }
-                cum += c;
-            }
+        int chosen_b = 0;
+        uint32_t before_c = 0u, bin_c = 0u;
+        if (radix_find_bin_256<kHist12>(s_u.hist12, uint32_t(k_take), warp_tot, chosen_b, before_c, bin_c)) {
+            s_bin_t = chosen_b;
+            s_gt_cnt = int(before_c);
+            s_bin_cnt = int(bin_c);
         }
         __syncthreads();
 
@@ -584,14 +442,14 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
                 if (__syncthreads_or(any_hit)) {
 #pragma unroll
                     for (int sub = 0; sub < 4; ++sub) {
-                        int gt_off = 0, eq_off = 0;
-                        const int blk_gt = block_excl_scan_256(cls[sub] == 2u ? 1 : 0, warp_tot, gt_off);
-                        const int blk_eq = block_excl_scan_256(cls[sub] == 1u ? 1 : 0, warp_tot, eq_off);
+                        uint32_t gt_off = 0u, eq_off = 0u;
+                        const int blk_gt = int(block_excl_scan_256_bit(cls[sub] == 2u ? 1 : 0, warp_tot, gt_off));
+                        const int blk_eq = int(block_excl_scan_256_bit(cls[sub] == 1u ? 1 : 0, warp_tot, eq_off));
                         if (cls[sub] == 2u) {
-                            s_gt_k[gt_written + gt_off] = ks[sub];
+                            s_gt_k[gt_written + int(gt_off)] = ks[sub];
                         } else if (cls[sub] == 1u) {
-                            s_u.bin.eq_u[eq_written + eq_off] = us[sub];
-                            s_u.bin.eq_k[eq_written + eq_off] = ks[sub];
+                            s_u.bin.eq_u[eq_written + int(eq_off)] = us[sub];
+                            s_u.bin.eq_k[eq_written + int(eq_off)] = ks[sub];
                         }
                         gt_written += blk_gt;
                         eq_written += blk_eq;
@@ -614,67 +472,12 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
                 constexpr int kSubShifts[3] = {12, 4, 0};
                 constexpr uint32_t kSubMasks[3] = {0xFFu, 0xFFu, 0x0Fu};
                 for (int pass = 0; pass < 3; ++pass) {
-                    const int shift = kSubShifts[pass];
-                    const uint32_t bmask = kSubMasks[pass];
-                    hist[tid] = 0u;
-                    __syncthreads();
-                    const uint32_t pref = s_sub_prefix;
-                    const uint32_t msk = s_sub_mask;
-                    const int cur_rem = s_sub_rem;
-                    const int cur_gt = s_sub_gt;
-                    for (int base = 0; base < bin_cnt; base += 256) {
-                        const int i = base + tid;
-                        bool active = false;
-                        uint32_t bin = 0u;
-                        if (i < bin_cnt) {
-                            const uint32_t u = s_u.bin.eq_u[i];
-                            if ((u & msk) == pref) {
-                                active = true;
-                                bin = (u >> shift) & bmask;
-                            }
-                        }
-                        const unsigned act_mask = __ballot_sync(0xffffffffu, active);
-                        if (active) {
-                            const unsigned peer = __match_any_sync(act_mask, bin);
-                            if (lane == __ffs(peer) - 1) atomicAdd(&hist[bin], uint32_t(__popc(peer)));
-                        }
+                    if (radix_topk_pass_256(
+                            bin_cnt, kSubShifts[pass], kSubMasks[pass], hist, warp_tot,
+                            s_sub_prefix, s_sub_mask, s_sub_rem, s_sub_gt, s_sub_done,
+                            [&](int i) -> uint32_t { return s_u.bin.eq_u[i]; })) {
+                        break;
                     }
-                    __syncthreads();
-
-                    const int b = 255 - tid;
-                    const uint32_t v = hist[b];
-                    uint32_t sscan = v;
-#pragma unroll
-                    for (int o = 1; o < 32; o <<= 1) {
-                        const uint32_t up = __shfl_up_sync(0xffffffffu, sscan, o);
-                        if (lane >= o) sscan += up;
-                    }
-                    if (lane == 31) s_w8[warp] = sscan;
-                    __syncthreads();
-                    if (warp == 0) {
-                        uint32_t wv = lane < 8 ? s_w8[lane] : 0u;
-#pragma unroll
-                        for (int o = 1; o < 8; o <<= 1) {
-                            const uint32_t up = __shfl_up_sync(0xffffffffu, wv, o);
-                            if (lane >= o) wv += up;
-                        }
-                        if (lane < 8) s_w8[lane] = wv;
-                    }
-                    __syncthreads();
-
-                    const uint32_t swoff = warp > 0 ? s_w8[warp - 1] : 0u;
-                    const uint32_t sincl = swoff + sscan;
-                    const uint32_t sexcl = sincl - v;
-                    if (sexcl < uint32_t(cur_rem) && sincl >= uint32_t(cur_rem)) {
-                        const int new_rem = cur_rem - int(sexcl);
-                        s_sub_prefix = pref | (uint32_t(b) << shift);
-                        s_sub_mask = msk | (bmask << shift);
-                        s_sub_gt = cur_gt + int(sexcl);
-                        s_sub_rem = new_rem;
-                        if (int(v) == new_rem) s_sub_done = 1;
-                    }
-                    __syncthreads();
-                    if (s_sub_done) break;
                 }
 
                 const uint32_t sub_thresh = s_sub_prefix;
@@ -689,11 +492,11 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
                     __syncthreads();
                     const int is_gt = in && (u > sub_thresh);
                     const int is_eq = in && (u == sub_thresh);
-                    int eq_off = 0, out_off = 0;
-                    const int blk_eq = block_excl_scan_256(is_eq, warp_tot, eq_off);
-                    const int take = is_gt || (is_eq && (sub_eq_seen + eq_off < eq_take_sub));
-                    const int blk_take = block_excl_scan_256(take, warp_tot, out_off);
-                    if (take) s_u.bin.eq_k[win_written + out_off] = k;
+                    uint32_t eq_off = 0u, out_off = 0u;
+                    const int blk_eq = int(block_excl_scan_256_bit(is_eq, warp_tot, eq_off));
+                    const int take = is_gt || (is_eq && (sub_eq_seen + int(eq_off) < eq_take_sub));
+                    const int blk_take = int(block_excl_scan_256_bit(take, warp_tot, out_off));
+                    if (take) s_u.bin.eq_k[win_written + int(out_off)] = k;
                     __syncthreads();
                     sub_eq_seen += blk_eq;
                     win_written += blk_take;
@@ -728,28 +531,20 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
     }
 
     const bool fallback_blk8 = (use_active != nullptr && cand_blk_size == 8);
-    int eq_seen = 0;
-    int out_written = 0;
-    for (int base = 0; base < scan_N; base += 256) {
-        const int idx = base + tid;
-        const bool in_range = idx < scan_N;
-        const int k = (in_range && use_active)
+    auto map_k = [&](int idx) -> int {
+        return use_active
             ? (fallback_blk8 ? ((use_active[idx >> 3] << 3) | (idx & 7))
                              : (use_active[idx / cand_blk_size] * cand_blk_size + (idx % cand_blk_size)))
             : idx;
-        const bool valid_k = in_range && (k < valid_len);
-        const uint32_t u = valid_k ? float_to_sortable_u32(read_sc(k)) : 0u;
-        const int is_gt = valid_k && (u > thresh);
-        const int is_eq = valid_k && (u == thresh);
-        int eq_off = 0;
-        const int blk_eq = block_excl_scan_256(is_eq, warp_tot, eq_off);
-        const int take = is_gt || (is_eq && (eq_seen + eq_off < eq_take));
-        int out_off = 0;
-        const int blk_take = block_excl_scan_256(take, warp_tot, out_off);
-        if (take) out[out_written + out_off] = k;
-        eq_seen += blk_eq;
-        out_written += blk_take;
-    }
+    };
+    radix_compact_threshold_256(
+        0, scan_N, thresh, uint32_t(eq_take), warp_tot,
+        [&](int idx, bool & valid_k) -> uint32_t {
+            const int k = map_k(idx);
+            valid_k = (k < valid_len);
+            return valid_k ? float_to_sortable_u32(read_sc(k)) : 0u;
+        },
+        [&](uint32_t dst, int idx) { out[dst] = map_k(idx); });
 }
 
 template <bool CKV_FP4>
