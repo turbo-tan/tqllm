@@ -160,6 +160,10 @@ inline size_t prefill_context_bytes(int context, int sub, int attention_layers, 
     return size_t(std::max(0, attention_layers)) * per_layer + scratch;
 }
 
+// GPU-resident MMQ prefill routing pass (no host routing readback): up to 16K tokens when experts <= 512 (else 8K).
+inline bool prefill_gpu_pass_ok(int n, int experts) noexcept {
+    return n > 0 && experts > 0 && (n <= 8192 || (n <= 16384 && experts <= 512));
+}
 inline PrefillChunkBytes prefill_chunk_bytes(const PrefillShape & s, const PrefillTuning & t, int prompt_tokens) {
     if (s.hidden <= 0 || s.hc <= 0 || s.expert_ff <= 0 || s.topk <= 0 || t.chunk < 256 || t.stage < 1)
         throw std::invalid_argument("prefill_chunk_bytes: invalid shape or tuning");
