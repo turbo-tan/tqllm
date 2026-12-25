@@ -68,10 +68,10 @@ MuseEngine::MuseEngine(const std::string & path, const std::string & tokpath, ui
                        const std::string & draft, const std::string & kv_format,
                        bool split_layers, const std::vector<uint32_t> & split_at,
                        const std::vector<int> & device_override, bool split_tp, int slots, int embed_host,
-                       int qsa_from)
+                       int qsa_from, size_t image_bytes)
     : context_(ctx), slots_(std::max(1, slots)), kv_format_opt_(kv_format),
       split_layers_(split_layers), split_tp_(split_tp), embed_host_opt_(embed_host),
-      split_at_(split_at), device_override_(device_override), qsa_from_opt_(qsa_from) {
+      split_at_(split_at), device_override_(device_override), qsa_from_opt_(qsa_from), image_bytes_(image_bytes) {
     if (!context_) {
         throw std::invalid_argument("muse: context must be positive");
     }
@@ -93,10 +93,10 @@ MuseEngine::MuseEngine(const GgufFile & f, const std::string & tokpath, uint32_t
                        const std::string & draft, const std::string & kv_format,
                        bool split_layers, const std::vector<uint32_t> & split_at,
                        const std::vector<int> & device_override, bool split_tp, int slots, int embed_host,
-                       int qsa_from)
+                       int qsa_from, size_t image_bytes)
     : context_(ctx), slots_(std::max(1, slots)), kv_format_opt_(kv_format),
       split_layers_(split_layers), split_tp_(split_tp), embed_host_opt_(embed_host),
-      split_at_(split_at), device_override_(device_override), qsa_from_opt_(qsa_from) {
+      split_at_(split_at), device_override_(device_override), qsa_from_opt_(qsa_from), image_bytes_(image_bytes) {
     if (!context_) {
         throw std::invalid_argument("muse: context must be positive");
     }
@@ -135,7 +135,7 @@ void MuseEngine::init_from_gguf(const GgufFile & f, const std::string & draft) {
     } else {
         load(f);
     }
-    if (!draft.empty()) {
+    if (!draft.empty() && !skip_drafter_) {
         open_drafter(draft);
     }
     int dev0 = devs_.empty() ? 0 : devs_[0].dev;
@@ -1948,7 +1948,7 @@ std::unique_ptr<Engine> make_muse_engine(const std::string & path, const std::st
                                          bool split_layers, const std::vector<uint32_t> & split_at,
                                          bool split_tp, int slots, int embed_host, const MuseLoadOptions & load) {
     auto e = std::make_unique<muse_detail::MuseEngine>(path, tokenizer, context, draft, kv_format, split_layers, split_at,
-                                                       std::vector<int>{}, split_tp, slots, embed_host, load.qsa_from);
+                                                       std::vector<int>{}, split_tp, slots, embed_host, load.qsa_from, load.image_bytes);
     if (!load.tree) e->set_tree(false);
     e->set_prompt_cache(load.prompt_cache);
     return e;
@@ -1958,9 +1958,10 @@ std::unique_ptr<muse_detail::MuseEngine> make_muse_engine_gguf(const GgufFile & 
                                               const std::string & draft, const std::string & kv_format,
                                               bool split_layers, const std::vector<uint32_t> & split_at,
                                               const std::vector<int> & device_override, bool split_tp, int slots,
-                                              int embed_host, int qsa_from) {
+                                              int embed_host, int qsa_from, size_t image_bytes) {
     return std::make_unique<muse_detail::MuseEngine>(f, tokenizer, context, draft, kv_format,
-                                                     split_layers, split_at, device_override, split_tp, slots, embed_host, qsa_from);
+                                                     split_layers, split_at, device_override, split_tp, slots, embed_host, qsa_from,
+                                                     image_bytes);
 }
 
 }  // namespace tqllm

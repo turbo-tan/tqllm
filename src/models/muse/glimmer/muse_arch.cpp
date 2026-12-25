@@ -640,4 +640,13 @@ bool muse_fits_vram_with_embed_host(int mode, bool integrated, bool can_map_host
     return full_no_embd <= avail_vram;
 }
 
+MuseImagePlan muse_plan_images(int mode, bool integrated, bool can_map_host, bool embed_on_host, uint64_t embd_bytes,
+                               uint64_t need, uint64_t draft_bytes, uint64_t image_bytes, uint64_t avail_vram) {
+    if (!image_bytes || !draft_bytes) return {embed_on_host, draft_bytes != 0};
+    const uint64_t with_both = need + draft_bytes + image_bytes + (embed_on_host ? 0 : embd_bytes);
+    if (!embed_on_host && muse_should_embed_on_host(mode, integrated, can_map_host, embd_bytes, with_both, avail_vram))
+        return {true, with_both - embd_bytes <= avail_vram};
+    return {embed_on_host, with_both <= avail_vram};
+}
+
 }  // namespace tqllm

@@ -22,6 +22,7 @@ bool fits_on_card(Body && body) {
     } catch (const std::exception & e) {
         if (!std::strstr(e.what(), "out of memory")) throw;
     }
+    (void) cudaGetLastError();  // handled here: the next launch check must not take it for its own error
     if (have) (void) cudaSetDevice(dev);
     return false;
 }

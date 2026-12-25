@@ -639,7 +639,9 @@ struct MuseEngine::StepOps : SlotOps {
     void begin() { e.keep_turn_end(e.cur_slot_, g.pos, g.pos); }
     int depth() const { return e.draft_depth(st); }
     bool draft(int budget, spec::SpecBlock<> & b) {
-        return draft_tree(budget, b) || draft_chain(budget, b);
+        if (draft_tree(budget, b) || draft_chain(budget, b)) return true;
+        if (e.image_bytes_ && e.drafter_->off()) e.release_drafter("no memory left to draft beside images");
+        return false;
     }
     bool draft_tree(int max_drafts, spec::SpecBlock<> & b) {
         // Keep tree verify nodes inside a single BN=32 attention tile so BF16 softmax/MMA order stays bit-exact with plain decoding.
@@ -851,6 +853,8 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
                 auto & ls = live[drf_idx[d]];
                 ls.block.append(dv.begin(), dv.begin() + std::min<ptrdiff_t>(ls.want, ptrdiff_t(dv.size())));
             }
+            const bool out = std::any_of(drf_seqs.begin(), drf_seqs.end(), [&](int q) { return drafter_->off(size_t(q)); });
+            if (image_bytes_ && out) release_drafter("no memory left to draft beside images");
         }
     }
 

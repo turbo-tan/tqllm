@@ -36,6 +36,7 @@ public:
     virtual VisionImage preprocess(const uint8_t * rgb, int w, int h) const = 0;
     // device bytes encode() needs free for this image (vision_plan.hpp: its buffers, output copies, a margin)
     virtual size_t encode_bytes(const VisionImage &) const = 0;
+    virtual size_t largest_encode_bytes() const { return 0; }  // of an image of max_tokens(); 0: not known
     // embeddings [nx * ny][embd()] FP32 on the device, row-major over the nx x ny output grid; valid until the next call.
     // The per-image buffers are freed before it returns, also when it throws (out of memory included).
     // make_room(need, extra): called with encode_bytes() before the buffers are allocated (extra 0), and once more with

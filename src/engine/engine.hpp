@@ -256,6 +256,7 @@ struct MuseLoadOptions {
     int qsa_from = 0;           // --qsa-from N: muse_qsa.hpp
     bool tree = true;           // --no-tree: false
     bool prompt_cache = false;  // --prompt-cache
+    size_t image_bytes = 0;     // --mmproj: working memory of the largest image (EngineOptions::image_bytes)
 };
 std::unique_ptr<Engine> make_muse_engine(const std::string & path, const std::string & tokenizer, uint32_t context,
                                          const std::string & draft = {}, const std::string & kv_format = {},

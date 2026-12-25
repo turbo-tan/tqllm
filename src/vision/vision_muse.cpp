@@ -645,6 +645,10 @@ public:
         return im;
     }
 
+    size_t largest_encode_bytes() const override {  // the buffers follow the patch count, not the shape
+        const Buffers b = calc_buffers(merge * max_tok, merge);
+        return b.total() + 2 * b.out + kVisionMarginBytes;
+    }
     size_t encode_bytes(const VisionImage & im) const override {
         if (im.w <= 0 || im.h <= 0) return kVisionMarginBytes;
         const int pw = im.w / patch, ph = im.h / patch;

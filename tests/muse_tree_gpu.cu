@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -282,6 +283,33 @@ int run_muse15_tree_verify_case(const std::filesystem::path & dir) {
             ++fails;
         }
     }
+    // Images beside a drafter (16 GB card): in the middle of an answer an image asks for more memory than is free, or a draft
+    // finds none. The drafter's memory is given back, that answer and the next one are the plain ones.
+    for (const bool image : {true, false}) {
+        auto eng = make_muse_engine_gguf(fq4_g, "", 256u, dfl_dir.string(), {}, false, {}, {}, false, 1, -1, 0, /*image_bytes=*/1);
+        auto & me = *static_cast<tqllm::muse_detail::MuseEngine *>(eng.get());
+        bool drafted = me.has_drafter() && me.memory_loans(), more = true;
+        me.set_ignore_eos(true);
+        me.spec_begin(base_p, 24u, 3);
+        for (int i = 0; i < 3 && more; ++i) more = me.spec_advance();
+        drafted = drafted && more && me.lend_device_memory(1) == 0 && me.has_drafter();
+        if (image) {
+            me.lend_device_memory(SIZE_MAX);
+        } else {
+            me.drafter_->invalidate_graphs();
+            me.drafter_->set_embed_dev([](int, const uint32_t *, int, __nv_bfloat16 *, cudaStream_t) {
+                throw std::runtime_error("out of memory");
+            });
+        }
+        while (more) more = me.spec_advance();
+        const auto cut = me.spec_finish(nullptr);
+        const auto next = run_req(me, base_p, 0, nullptr);
+        const bool ok = drafted && !me.has_drafter() && cut == out_plain && next == out_plain;
+        std::printf("case %-18s drafted=%d released=%d same=%d next=%d -> %s\n", image ? "drafter_for_image" : "drafter_no_memory",
+                    int(drafted), int(!me.has_drafter()), int(cut == out_plain), int(next == out_plain), ok ? "PASS" : "FAIL");
+        fails += !ok;
+    }
+    if (spec_cap->memory_loans()) { std::printf("FAIL [drafter_loan] an engine without images lends its drafter\n"); ++fails; }
     // Verify Dflash2Drafter::draft_tree_candidates and legacy draft_tree preserve budget > block-1 (B=8, budget=15).
     {
         auto & me = *static_cast<tqllm::muse_detail::MuseEngine *>(spec_cap.get());
