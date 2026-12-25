@@ -84,6 +84,122 @@ bool Ds41Cuda::dequant_once(const Mat &w) {
     return true;
 }
 
+Ds41DenseI8Path Ds41Cuda::dense_i8_path(const Mat &w) const noexcept {
+    if (!w.fmt || !w.p) return Ds41DenseI8Path::None;
+    const bool is_quant = (w.type != GGML_F32 && w.type != GGML_F16 && w.type != GGML_BF16);
+    return ds41_dense_i8_path(w.rows, w.cols, is_quant, w.fmt->dequant_rows_h_align(), w.fmt->has_dequant_i8());
+}
+
+bool Ds41Cuda::dense_i8_eligible(const Mat &w) const noexcept {
+    if (!i8_gemm) return false;
+    if (dense_i8_path(w) == Ds41DenseI8Path::None) return false;
+    return size_t(w.rows) * size_t(w.cols) <= i8_max_w && w.rows <= i8_max_rows;
+}
+
+bool Ds41Cuda::dense_i8_ready(const Mat &w, int n) const noexcept {
+    return dense_i8_eligible(w) && n > w.fmt->max_matvec_cols() &&
+           n >= ds41_dense_i8_min_tokens(w.fmt->has_gemm());
+}
+
+bool Ds41Cuda::oa_grouped_i8_eligible(const Ds41Layer &lw, int *out_min_n, int *out_max_mv) const noexcept {
+    if (!i8_gemm || cfg.o_groups <= 1 || int(lw.oa.groups.size()) != cfg.o_groups) return false;
+    const int gw = cfg.n_heads * cfg.head_dim / cfg.o_groups, gr = cfg.o_lora_rank;
+    if ((gw % 16) != 0 || (gr % 4) != 0) return false;
+    if (!i8_ext_sx || size_t(cfg.o_groups) > i8_ext_sx_cap) return false;
+    int min_n = 64;
+    int max_mv = std::numeric_limits<int>::max();
+    for (int g = 0; g < cfg.o_groups; ++g) {
+        const Mat &gm = lw.oa.groups[size_t(g)];
+        if (!gm.fmt || gm.rows != gr || gm.cols != gw || !dense_i8_eligible(gm)) return false;
+        min_n = std::max(min_n, ds41_dense_i8_min_tokens(gm.fmt->has_gemm()));
+        max_mv = std::min(max_mv, gm.fmt->max_matvec_cols());
+    }
+    if (out_min_n) *out_min_n = min_n;
+    if (out_max_mv) *out_max_mv = max_mv;
+    return true;
+}
+
+bool Ds41Cuda::dequant_to_i8(const Mat &w, int8_t *w8_dst, float *sw_dst) {
+    if (!i8_gemm || !w8_dst || !sw_dst) return false;
+    const auto path = dense_i8_path(w);
+    if (path == Ds41DenseI8Path::None) return false;
+    const bool aliases_dq = (dequant_half != nullptr) &&
+                            (reinterpret_cast<uintptr_t>(w8_dst) >= reinterpret_cast<uintptr_t>(dequant_half)) &&
+                            (reinterpret_cast<uintptr_t>(w8_dst) <
+                             reinterpret_cast<uintptr_t>(dequant_half + dequant_half_elems));
+    if (aliases_dq) dequant_owner = nullptr;
+    if (path == Ds41DenseI8Path::Direct && w.fmt->dequant_i8(w, w8_dst, sw_dst, s())) {
+        return true;
+    }
+    const int dq_align = w.fmt->dequant_rows_h_align();
+    if (dq_align <= 0 || (w.rows % dq_align) != 0 || !dequant_half) return false;
+    __half *slab = dequant_half;
+    size_t slab_halfs = dequant_half_elems;
+    if (aliases_dq) {
+        const size_t w8_off_b = size_t(reinterpret_cast<uintptr_t>(w8_dst) - reinterpret_cast<uintptr_t>(dequant_half));
+        const size_t w8_end_b = ds41_align256(w8_off_b + size_t(w.rows) * size_t(w.cols));
+        const size_t dq_b = dequant_half_elems * sizeof(__half);
+        if (w8_end_b >= dq_b) return false;
+        slab = reinterpret_cast<__half *>(reinterpret_cast<uint8_t *>(dequant_half) + w8_end_b);
+        slab_halfs = (dq_b - w8_end_b) / sizeof(__half);
+    } else {
+        dequant_owner = nullptr;
+    }
+    // Cap slab to ~8 MiB so dequant_rows_h -> int8_quant_rows stays warm in L2.
+    const size_t cap_halfs = std::min(slab_halfs, std::max(size_t(4) << 20, size_t(dq_align) * size_t(w.cols)));
+    const int slab_rows = int((cap_halfs / size_t(w.cols)) / size_t(dq_align) * size_t(dq_align));
+    if (slab_rows <= 0) return false;
+    for (int r0 = 0; r0 < w.rows; r0 += slab_rows) {
+        const int nr = std::min(slab_rows, w.rows - r0);
+        if (r0 == 0 && nr == w.rows) {
+            w.fmt->dequant_h(w, slab, s());
+        } else if (!w.fmt->dequant_rows_h(w, slab, r0, nr, s())) {
+            return false;
+        }
+        tqllm_cuda::int8_quant_rows(slab, nr, w.cols, w.cols,
+                                    w8_dst + size_t(r0) * size_t(w.cols), sw_dst + r0, s());
+    }
+    return true;
+}
+
+void Ds41Cuda::gemm_i8_to_f32(const int8_t *w8, const int8_t *x8, int rows, int cols, int n,
+                              float *out, const float *sw, const float *sx) {
+    auto *acc = reinterpret_cast<int32_t *>(out);
+    i8_gemm->gemm_prequant_ext(w8, x8, rows, cols, n, acc, rows, s());
+    tqllm_cuda::int8_i32_to_f32_scaled(acc, out, n, rows, sw, sx, s());
+}
+
+bool Ds41Cuda::project_i8_prequant(const Mat &w, Ds41I8Mat w_i8,
+                                   const float *input_f32, const __half *input_h, float *output, int n,
+                                   const int8_t *pre_x8, const float *pre_sx) {
+    if (!i8_gemm || !w_i8 || n <= 0 || w.rows <= 0 || w.cols <= 0) return false;
+    if ((w.rows % 4) != 0 || (w.cols % 4) != 0) return false;
+    if (pre_x8 && pre_sx) {
+        gemm_i8_to_f32(w_i8.w8, pre_x8, w.rows, w.cols, n, output, w_i8.sw, pre_sx);
+        return true;
+    }
+    if (!input_h && !input_f32) return false;
+    const int step = int(std::min<size_t>(size_t(i8_gemm->max_tok()), i8_gemm->max_x() / size_t(w.cols)));
+    if (step <= 0) return false;
+    for (int d = 0; d < n; d += step) {
+        const int nd = std::min(step, n - d);
+        if (input_h) {
+            i8_gemm->quant_x(input_h + size_t(d) * size_t(w.cols), w.cols, nd, w.cols, s());
+        } else {
+            i8_gemm->quant_x_f32(input_f32 + size_t(d) * size_t(w.cols), w.cols, nd, w.cols, s());
+        }
+        gemm_i8_to_f32(w_i8.w8, nullptr, w.rows, w.cols, nd, output + size_t(d) * size_t(w.rows), w_i8.sw, i8_gemm->sx());
+    }
+    return true;
+}
+
+bool Ds41Cuda::project_i8_on_the_fly(const Mat &w, const float *input_f32, const __half *input_h,
+                                     float *output, int n, const int8_t *pre_x8, const float *pre_sx) {
+    if (!dense_i8_ready(w, n)) return false;
+    if (!dequant_to_i8(w, i8_gemm->w8(), i8_sw)) return false;
+    return project_i8_prequant(w, {i8_gemm->w8(), i8_sw}, input_f32, input_h, output, n, pre_x8, pre_sx);
+}
+
 void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized) {
     if (n <= 0) return;
     const float one = 1.f, zero = 0.f;
@@ -430,7 +546,8 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
 void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
                                    float *att, float *mid, float *gin, float *gout, float *y_out,
                                    const __half *const *oa_dq, const __half *ob_dq, bool oa_dq_contiguous,
-                                   const int *pos_dev, bool att_is_half_fp8) {
+                                   const int *pos_dev, bool att_is_half_fp8,
+                                   Ds41I8Mat oa_i8, Ds41I8Mat ob_i8) {
     const int D = cfg.head_dim, heads = cfg.n_heads, rd = cfg.rope_dim;
     if (!att_is_half_fp8) ds41_rope_tail(att, heads, D, rd, freq, pos, 1, true, n, s(), pos_dev, 0);
     const int groups = cfg.o_groups, width = heads * D / groups, rank = cfg.o_lora_rank;
@@ -440,6 +557,7 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
                                                    size_t(std::numeric_limits<int>::max() / att_stride)))
                             : 0;
     bool mid_is_half = false;
+    bool ob_done = false;
     bool has_quant_oa = false, all_quant_oa = (groups > 1);
     int oa_max_mv = std::numeric_limits<int>::max();
     if (groups > 1) {
@@ -454,10 +572,87 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
         }
         if (!has_quant_oa) oa_max_mv = 0;
     }
-    if (groups == 1) {
+    bool did_grouped_i8 = false;
+    if (groups > 1 && n > 1 && i8_gemm && oa_i8 && all_quant_oa &&
+        (att_is_half_fp8 || n > oa_max_mv) && (width % 16) == 0 && (rank % 4) == 0 &&
+        i8_ext_sx && size_t(groups) <= i8_ext_sx_cap) {
+        const size_t in_bytes = input_half_elems * sizeof(__half);
+        int8_t *x8_oa = nullptr;
+        size_t step_sz = 0;
+        if (att_is_half_fp8) {
+            const bool use_in = in_bytes >= i8_gemm->max_x();
+            x8_oa = use_in ? reinterpret_cast<int8_t *>(input_half) : i8_gemm->x8();
+            const size_t x8_cap = use_in ? in_bytes : i8_gemm->max_x();
+            step_sz = std::min<size_t>({size_t(n), x8_cap / size_t(att_stride), i8_ext_sx_cap / size_t(groups)});
+        } else {
+            x8_oa = i8_gemm->x8();
+            step_sz = std::min<size_t>({size_t(n), input_half_elems / size_t(att_stride),
+                                        i8_gemm->max_x() / size_t(att_stride), i8_ext_sx_cap / size_t(groups)});
+        }
+        if (step_sz >= 1) {
+            Ds41I8Mat use_ob{};
+            const bool ob_fits_fuse = i8_ext_sx2 != nullptr && i8_gemm->max_tok() >= 1 &&
+                                      i8_gemm->max_x() >= size_t(mid_stride) &&
+                                      w.ob.mat.cols == mid_stride && (w.ob.mat.rows % 4) == 0;
+            if (ob_fits_fuse) {
+                if (ob_i8 && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols()) {
+                    use_ob = ob_i8;
+                } else if (!ob_dq && dense_i8_ready(w.ob.mat, n) &&
+                           dequant_to_i8(w.ob.mat, i8_gemm->w8(), i8_sw)) {
+                    use_ob = {i8_gemm->w8(), i8_sw};
+                }
+            }
+            if (use_ob) {
+                step_sz = std::min<size_t>({step_sz, size_t(i8_gemm->max_tok()), i8_ext_sx_cap,
+                                            i8_gemm->max_x() / size_t(mid_stride)});
+            }
+            const int nd_step = int(step_sz);
+            const int64_t stride_w = int64_t(rank) * int64_t(width);
+            for (int d = 0; d < n; d += nd_step) {
+                const int nd = std::min(nd_step, n - d);
+                const __half *att_h = att_is_half_fp8
+                                          ? (reinterpret_cast<const __half *>(att) + size_t(d) * size_t(att_stride))
+                                          : input_half;
+                if (!att_is_half_fp8) {
+                    if (reference_quant) ds41_fp8_round_to_half(att + size_t(d) * size_t(att_stride), input_half,
+                                                                nd * groups, width, s());
+                    else common::f32_to_half(att + size_t(d) * size_t(att_stride), input_half, nd * att_stride, s());
+                }
+                tqllm_cuda::int8_quant_grouped_rows(att_h, nd, groups, width, x8_oa, i8_ext_sx, s());
+                int32_t *mid_d = reinterpret_cast<int32_t *>(mid) +
+                                 (use_ob ? size_t(0) : size_t(d) * size_t(mid_stride));
+                i8_gemm->gemm_prequant_batched(oa_i8.w8, stride_w, x8_oa, int64_t(nd) * int64_t(width),
+                                               rank, width, nd, mid_d, mid_stride, int64_t(rank), groups, s());
+                if (use_ob) {
+                    tqllm_cuda::int8_i32_grouped_to_i8_scaled(mid_d, i8_gemm->x8(), i8_ext_sx2,
+                                                              nd, groups, rank, oa_i8.sw, i8_ext_sx, s());
+                    gemm_i8_to_f32(use_ob.w8, nullptr, w.ob.mat.rows, w.ob.mat.cols, nd,
+                                   y_out + size_t(d) * size_t(w.ob.mat.rows), use_ob.sw, i8_ext_sx2);
+                } else {
+                    tqllm_cuda::int8_i32_grouped_to_f32_scaled(mid_d, mid + size_t(d) * size_t(mid_stride),
+                                                               nd, groups, rank, oa_i8.sw, i8_ext_sx, s());
+                }
+            }
+            did_grouped_i8 = true;
+            ob_done = bool(use_ob);
+        }
+    }
+    const bool ob_i8_half_ready =
+        ob_i8 && i8_gemm && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols() &&
+        w.ob.mat.cols == mid_stride && (w.ob.mat.rows % 4) == 0 && (w.ob.mat.cols % 4) == 0 &&
+        i8_gemm->max_tok() >= 1 && i8_gemm->max_x() >= size_t(mid_stride);
+    if (did_grouped_i8) {
+        // Grouped INT8 OA (and fused OB when use_ob was set) already completed.
+    } else if (groups == 1 && !att_is_half_fp8) {
         if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
-        if (oa_dq && oa_dq[0] && w.oa.mat.fmt) project_with_half_weights(w.oa.mat, oa_dq[0], att, mid, n);
-        else project(w.oa.mat, att, mid, n);
+        if (oa_i8 && w.oa.mat.fmt && n > w.oa.mat.fmt->max_matvec_cols() &&
+            project_i8_prequant(w.oa.mat, oa_i8, att, nullptr, mid, n)) {
+        } else if (!oa_dq && project_i8_on_the_fly(w.oa.mat, att, nullptr, mid, n)) {
+        } else if (oa_dq && oa_dq[0] && w.oa.mat.fmt) {
+            project_with_half_weights(w.oa.mat, oa_dq[0], att, mid, n);
+        } else {
+            project(w.oa.mat, att, mid, n);
+        }
     } else if (n == 1 && o_group_ids && w.oa.mat.fmt && w.oa.mat.cols == width &&
                size_t(heads) * size_t(D) <= input_half_elems &&
                w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, groups, rank, input_half, mid, o_group_ids)) {
@@ -481,7 +676,7 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
                              input_half + size_t(group) * width, mid + size_t(group) * rank);
         }
     } else if (n > 1 && att_is_half_fp8 && oa_dq_contiguous && all_quant_oa && oa_dq && oa_dq[0]) {
-        const bool mid_f16 = ob_dq && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols() &&
+        const bool mid_f16 = (ob_i8_half_ready || (ob_dq && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols())) &&
                              w.ob.mat.cols == mid_stride;
         mid_is_half = mid_f16;
         const float one = 1.f, zero = 0.f;
@@ -502,12 +697,15 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
                   groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         if (status != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("deepseek41: strided batched OA GEMM failed with status " + std::to_string(status));
+    } else if (att_is_half_fp8) {
+        throw std::logic_error("deepseek41: att_is_half_fp8 without supported OA path");
     } else if (n > 1 && oa_step >= 1 && (!has_quant_oa || n > oa_max_mv)) {
         // Strided direct cuBLAS GEMM on att -> mid: avoids 8x gather_cols, 8x scatter_cols, and 7x f32_to_half.
         const bool fused_fp8 = reference_quant && all_quant_oa;
         if (reference_quant && !fused_fp8) ds41_fp8_round(att, n * groups, width, s());
-        const bool mid_f16 = oa_dq_contiguous && all_quant_oa && oa_dq && oa_dq[0] && ob_dq && w.ob.mat.fmt &&
-                             n > w.ob.mat.fmt->max_matvec_cols() && w.ob.mat.cols == mid_stride;
+        const bool mid_f16 = oa_dq_contiguous && all_quant_oa && oa_dq && oa_dq[0] &&
+                             (ob_i8_half_ready || (ob_dq && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols())) &&
+                             w.ob.mat.cols == mid_stride;
         mid_is_half = mid_f16;
         const float one = 1.f, zero = 0.f;
         for (int d = 0; d < n; d += oa_step) {
@@ -578,7 +776,13 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
             }
         }
     }
+    if (ob_done) return;
     if (mid_is_half) {
+        if (ob_i8_half_ready &&
+            project_i8_prequant(w.ob.mat, ob_i8, nullptr, reinterpret_cast<const __half *>(mid), y_out, n)) {
+            return;
+        }
+        if (!ob_dq) throw std::logic_error("deepseek41: mid_is_half without OB weight");
         const float one = 1.f, zero = 0.f;
         const cublasStatus_t status = cublasGemmEx(
             blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.ob.mat.rows, n, w.ob.mat.cols, &one,
@@ -588,6 +792,9 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         if (status != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("deepseek41: projection GEMM failed with status " + std::to_string(status));
+    } else if (ob_i8 && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols() &&
+               project_i8_prequant(w.ob.mat, ob_i8, mid, nullptr, y_out, n)) {
+    } else if (!ob_dq && project_i8_on_the_fly(w.ob.mat, mid, nullptr, y_out, n)) {
     } else if (ob_dq && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols()) {
         project_with_half_weights(w.ob.mat, ob_dq, mid, y_out, n);
     } else {

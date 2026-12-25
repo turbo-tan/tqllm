@@ -34,24 +34,20 @@ struct XwPart {
     const uint32_t* B;   // trellis words, tiles k-major (x3_tile_offset)
     const half* suh;     // [cols]
     const half* svh;     // [rows]
-    half* A;             // scratch [n][cols]: H128(x * suh)
-    float* P;            // scratch [kparts][n][rows]: per-k-part partial sums
+    half* A;             // scratch [nv][cols]: H128(x * suh)
+    float* P;            // scratch [kparts][nv][rows]: per-k-part partial sums
     int rows;            // output rows of the part
     int kparts;          // k split across items (divides cols / 16)
     int item0;           // first gemv item of this part
-    int out_off;         // row offset of the part inside y (dense / decode lists); with aidx it is 0, or the row offset
-                         // of the up half when gate and up ran as one call. Prompt lists of a padded bank: the trellis
-                         // words the host launches this part with (x3_slot_check)
+    int out_off;         // row offset of the part inside y (dense / decode lists); 0 when aidx is set. Prompt lists of
+                         // a padded bank: the trellis words the host launches this part with (x3_slot_check)
     const half* x;       // per-part input [cols] (MoE lists and grouped_slices; nullptr = call's x)
     const int* gsrc;     // prompt MoE lists: the pass's assignment ids (column t = assignment gsrc[t])
-    int nv;              // prompt MoE lists: valid columns of the pass (the rest stage zeros, write nothing)
-    int sdiv;            // prompt MoE lists: input row of assignment a = a / sdiv (1: per-slot input, else topk)
-    // MoE verify lists: aidx[t] = the assignment whose row of y takes this part's column t, -1 when token t did not
-    // route here. The out launch then writes y[a][rows] itself and no unslot pass copies it out of the part scratch.
+    int nv;              // active packed columns (routed MoE: 1..L.n; prompt MoE: valid columns of the pass)
+    int sdiv;            // routed MoE: output buffer selector (0 = ya, 1 = yb); prompt MoE: input row = a / sdiv
+    // Routed MoE verify / dedup lists: packed aidx[0..nv-1] gives the output assignment row in (sdiv ? yb : ya), and
+    // xaidx[0..nv-1] gives the input row in x (token row or assignment row).
     const int* aidx;
-    // MoE verify lists with a per-slot input (the down projection): xaidx[t] = the assignment whose row of x is this
-    // part's column t, -1 when token t did not route here (its A row is zero). had_in reads x through it, so the
-    // input never has to be staged into a per-part copy first.
     const int* xaidx;
 };
 
@@ -65,17 +61,28 @@ struct XwList {
     int items;           // total gemv items
 };
 
-// MoE: one part per (token, routed slot), the expert picked on the device (moe_window.cuh builds the list in device
-// memory from the routing ids, so decode never waits for the host). n = 1 per part; the k split depends on the shape only.
-constexpr int XW_MOE_MAX_PARTS = XW_MAX_N * 4;   // tokens x top-k (MiniMax: top-4)
-constexpr int XW_PMOE_COLS = 8 * XwGeom::COLS;  // prompt expert lists: output columns per item (8 warps x 64)
-constexpr int XW_PMOE_WIDE_N = 64;              // wide K-tiled prompt expert pass (8 MMA batch halves)
-constexpr int XW_PMOE_WIDE_COLS = 128;          // wide prompt expert output columns per item (8 warps x 16)
+// MoE: one part per (token, routed slot) or per deduplicated expert group, built on the device from routing ids or a
+// dedup map (dmap) so decode and verify never wait for the host. The k split depends on the shape only.
+constexpr int XW_MOE_MAX_PARTS = XW_MAX_N * 8;   // 128 parts: 2 * n * topk paired up to n=8, topk=8 wide verify
+constexpr int XW_PMOE_MAX_PARTS = 16;            // prompt expert lists: at most 16 (expert, pass) parts per list
+constexpr int XW_DMAP_COLS = 8;                  // matches tqllm_cuda::kDedupCols
+constexpr int XW_DMAP_STRIDE = 2 + 2 * XW_DMAP_COLS;  // matches tqllm_cuda::kDedupStride (18)
+constexpr int XW_PMOE_COLS = 8 * XwGeom::COLS;   // prompt expert lists: output columns per item (8 warps x 64)
+constexpr int XW_PMOE_WIDE_N = 64;               // wide K-tiled prompt expert pass (8 MMA batch halves)
+constexpr int XW_PMOE_WIDE_COLS = 128;           // wide prompt expert output columns per item (8 warps x 16)
 struct XwMoeList {
     XwPart p[XW_MOE_MAX_PARTS];
     int count;
     int cols;
-    int n;               // 1
+    int n;               // upper bound on active columns per part (1..XW_MAX_N)
+    int items;
+    int total_nv;        // sum of p[0..count-1].nv (active packed columns in routed MoE lists)
+};
+struct XwPmoeList {
+    XwPart p[XW_PMOE_MAX_PARTS];
+    int count;
+    int cols;
+    int n;               // pass width (XW_MAX_N or XW_PMOE_WIDE_N)
     int items;
 };
 
@@ -116,7 +123,7 @@ struct XwBank {
         while (s + 1 < slots && size_t(at[s + 1]) <= off) ++s;
         return s;
     }
-    __host__ __device__ __forceinline__ XwExpert operator[](int slot) const {
+    __host__ __device__ __forceinline__ XwExpert load_slot(int slot, int* shared_fault) const {
         if (table) return table[slot];
         const char* p;
         int codec = 0;
@@ -125,12 +132,24 @@ struct XwBank {
         } else {
             p = base + (at ? size_t(at[slot]) : size_t(slot) * stride);
             codec = padded_codec(*reinterpret_cast<const X3Record*>(p));
-            if (codec == XW_NO_CODEC) { *fault = slot + 1; codec = 0; }
+            if (codec == XW_NO_CODEC) {
+#ifdef __CUDA_ARCH__
+                if (shared_fault) atomicMax(shared_fault, slot + 1);
+                else if (fault) *fault = slot + 1;
+#else
+                if (shared_fault) *shared_fault = slot + 1;
+                else if (fault) *fault = slot + 1;
+#endif
+                codec = 0;
+            }
         }
         return {reinterpret_cast<const uint32_t*>(p + trellis),
                 reinterpret_cast<const half*>(p + suh),
                 reinterpret_cast<const half*>(p + svh),
                 codec};
+    }
+    __host__ __device__ __forceinline__ XwExpert operator[](int slot) const {
+        return load_slot(slot, nullptr);
     }
 };
 

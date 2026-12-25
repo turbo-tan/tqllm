@@ -3,6 +3,7 @@
 #include "cpu_iq.hpp"
 #include "cpu_kquant.hpp"
 #include "expert_bank_plan.hpp"
+#include "fitq_rules.hpp"
 #include "graph_plan.hpp"
 #include "host_expert_tier_plan.hpp"
 #include "image_cache_key.hpp"
@@ -12,12 +13,15 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 namespace tqllm {
@@ -270,15 +274,17 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
 
 inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChonkConfig & cfg, uint64_t C) {
     bool any_dense = false, any_exp = false;
-    auto align16 = [](uint64_t n) noexcept { return (n + 15u) & ~uint64_t(15u); };
-    auto act_b = [&](uint64_t cols, uint64_t cap) -> uint64_t {
-        if (cols == 0 || (cols % 128u) != 0 || cap == 0) return 0u;
-        const uint64_t nb = cols / 128u;
-        return align16(cap * cols) + align16(cap * nb * 4u) + align16(cap * nb * 4u);
+    auto clamp_i = [](uint64_t v) noexcept -> int {
+        return int(std::min<uint64_t>(v, uint64_t(std::numeric_limits<int>::max())));
     };
     const std::string out_name = nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output);
     const std::string emb_name = nemochonk_tensor_name(cfg, -1, NemoChonkRole::TokenEmbd);
     uint64_t dense_ws = 0;
+    // Conservative rot_out=128 (7<<8) upper bound: GGUF header does not expose per-tensor rot_out.
+    auto note_dense_ws = [&](uint64_t r, uint64_t c, uint64_t lim) {
+        dense_ws = std::max(dense_ws, uint64_t(fitq::v2_dense_workspace_bytes(clamp_i(r), clamp_i(c), clamp_i(lim),
+                                                                              false, 7u << 8)));
+    };
     for (const auto & kv : g.tensors) {
         const auto & t = kv.second;
         if (!gguf_is_fitq2(t.type)) continue;
@@ -286,16 +292,8 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
             any_exp = true;
         } else if (kv.first != emb_name && t.ne.size() == 2 && t.ne[0] > 0 && t.ne[1] > 0) {
             any_dense = true;
-            const uint64_t c = t.ne[0], r = t.ne[1];
             const uint64_t lim = (kv.first == out_name) ? 8u : C;
-            const uint64_t cap = std::min<uint64_t>(lim, 512u);
-            const uint64_t splits8 = (r > 8192u) ? 1u : (c >= 4096u ? (r <= 2048u ? 8u : 4u) : (c >= 2048u ? 2u : 1u));
-            // n > 8 uses fused 128-row prefill kernel (zero accum buffer); n <= 8 uses split-K accum.
-            const uint64_t ab_n = act_b(c, cap);
-            const uint64_t ws_n = (lim > 8u && ab_n > 0u) ? (ab_n + 16u) : 0u;
-            const uint64_t n8 = std::min<uint64_t>(lim, 8u);
-            const uint64_t ws_8 = act_b(c, n8) + align16(n8 * r * splits8 * 4u) + 16u;
-            dense_ws = std::max({dense_ws, ws_n, ws_8});
+            note_dense_ws(t.ne[1], t.ne[0], lim);
         }
     }
     if (!any_dense && !any_exp) return 0u;
@@ -303,17 +301,30 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
     const uint64_t L = uint64_t(cfg.moe_latent_dim);
     const uint64_t K = uint64_t(std::max(1, cfg.n_expert_used));
     const uint64_t E = uint64_t(std::max(1, cfg.n_expert));
+    if (any_dense && H > 0 && (H % 128u) == 0) {
+        auto note_fused = [&](uint64_t r) {
+            if (r > 0u && (r % 128u) == 0u) note_dense_ws(r, H, C);
+        };
+        if (cfg.n_gdp_layers() > 0) {
+            const uint64_t qd = uint64_t(cfg.gdp_n_head) * uint64_t(cfg.gdp_dk);
+            const uint64_t kd = uint64_t(cfg.gdp_r) * qd;
+            const uint64_t vd = uint64_t(cfg.gdp_r) * uint64_t(cfg.gdp_inner);
+            const uint64_t gd = uint64_t(cfg.gdp_inner);
+            note_fused(qd + kd + vd + gd);
+            note_fused(qd + kd);
+            note_fused(vd + gd);
+        }
+        if (cfg.n_attn_layers() > 0 || cfg.has_mtp) {
+            note_fused(uint64_t(cfg.n_head) * uint64_t(cfg.head_dim) + 2u * uint64_t(cfg.head_dim));
+        }
+        if (cfg.n_moe_layers() > 0 || cfg.has_mtp) {
+            note_fused(E + L);
+        }
+    }
     const uint64_t F_exp = uint64_t(std::max(1, cfg.max_ff_exp()));
     // Matches finalize_a8_workspaces (max of flat small-batch split-K and grouped bounds) + shared a8_shared_act_buf.
     auto flat_extra = [&](uint64_t rows, uint64_t cols) -> uint64_t {
-        const uint64_t a = uint64_t(16) * K;
-        const uint64_t per = (rows + 31u) / 32u;
-        uint64_t worst = a;
-        if (cols >= 1024u && per > 0u) {
-            const uint64_t max_split2 = std::min<uint64_t>(a, 512u / per);
-            worst = std::max(worst, 2u * max_split2);
-        }
-        return worst * rows * 4u;
+        return uint64_t(fitq::v2_expert_flat_extra_bytes(clamp_i(rows), clamp_i(cols), int64_t(16) * int64_t(K), 1));
     };
     uint64_t exp_extra = 0u;
     if (any_exp) {
@@ -332,9 +343,11 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
             exp_extra = std::max({exp_extra, flat_extra(f_m, L), flat_extra(L, f_m)});
         }
     }
-    const uint64_t exp_act = any_exp ? act_b(std::max(L, F_exp), C * K) : 0u;
-    const uint64_t shared_b = std::max(any_dense ? act_b(H, C) : 0u, any_exp ? act_b(L, C) : 0u);
-    return std::max(dense_ws, align16(exp_extra) + exp_act) + shared_b;
+    const uint64_t exp_act = any_exp ? uint64_t(fitq::fitq2_act_buf_bytes(clamp_i(std::max(L, F_exp)), clamp_i(C * K))) : 0u;
+    const uint64_t shared_b = std::max(
+        any_dense ? uint64_t(fitq::fitq2_act_buf_bytes(clamp_i(H), clamp_i(C))) : 0u,
+        any_exp ? uint64_t(fitq::fitq2_act_buf_bytes(clamp_i(L), clamp_i(C))) : 0u);
+    return std::max(dense_ws, uint64_t(fitq::fitq_align16(size_t(exp_extra))) + exp_act) + shared_b;
 }
 
 inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context,
@@ -620,6 +633,176 @@ inline HostTierPlan nemochonk_plan_host_tier(size_t host_avail, size_t host_tota
                           rank_tier_weight, total_tier_weight, 0, direct_io_supported, high_cap);
 }
 
+// Linux /sys/kernel/mm/transparent_hugepage/defrag policy:
+// - Async: [defer] or [never] (no direct synchronous compaction on MADV_HUGEPAGE)
+// - Madvise: [madvise] or [defer+madvise] (direct compaction only on MADV_HUGEPAGE VMAs; un-advised VMAs may still
+//   receive already-free 2 MiB pages when enabled=[always] without direct compaction)
+// - Always: [always] or unreadable/unrecognized text (fail closed: direct compaction even on un-advised VMAs)
+enum class NemoChonkThpDefrag : uint8_t {
+    Async = 0,
+    Madvise = 1,
+    Always = 2,
+};
+
+inline constexpr NemoChonkThpDefrag nemochonk_parse_thp_defrag(std::string_view text) noexcept {
+    const size_t l = text.find('[');
+    if (l == std::string_view::npos) return NemoChonkThpDefrag::Always;
+    const size_t r = text.find(']', l + 1u);
+    if (r == std::string_view::npos) return NemoChonkThpDefrag::Always;
+    const std::string_view active = text.substr(l + 1u, r - (l + 1u));
+    if (active == "defer" || active == "never") return NemoChonkThpDefrag::Async;
+    if (active == "madvise" || active == "defer+madvise") return NemoChonkThpDefrag::Madvise;
+    return NemoChonkThpDefrag::Always;
+}
+
+inline constexpr bool nemochonk_parse_thp_sync_defrag(std::string_view text) noexcept {
+    return nemochonk_parse_thp_defrag(text) != NemoChonkThpDefrag::Async;
+}
+
+// Parse Linux /proc/buddyinfo text and sum free bytes in order >= min_order contiguous blocks (>= thp_bytes)
+// across pinnable zones (DMA32, Normal, HighMem; excludes DMA, Movable, and Device).
+// Returns std::nullopt when parameters are invalid or no valid pinnable zone line with counts through min_order exists.
+inline std::optional<uint64_t> nemochonk_parse_buddyinfo_thp_bytes(
+    std::string_view text, uint64_t page_bytes = 4096u,
+    uint64_t thp_bytes = uint64_t(2) << 20) noexcept {
+    if (page_bytes == 0u || (page_bytes & (page_bytes - 1u)) != 0u ||
+        thp_bytes < page_bytes || (thp_bytes & (thp_bytes - 1u)) != 0u) {
+        return std::nullopt;
+    }
+    uint32_t min_order = 0u;
+    while (min_order < 32u && (page_bytes << min_order) < thp_bytes) ++min_order;
+    if (min_order >= 32u || (page_bytes << min_order) != thp_bytes) return std::nullopt;
+
+    auto is_ws = [](char c) noexcept { return c == ' ' || c == '\t'; };
+    uint64_t total = 0u;
+    bool any = false;
+    size_t pos = 0u;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string_view::npos) nl = text.size();
+        std::string_view line = text.substr(pos, nl - pos);
+        pos = (nl < text.size()) ? (nl + 1u) : text.size();
+        while (!line.empty() && (line.back() == '\r' || is_ws(line.back()))) line.remove_suffix(1u);
+
+        size_t i = 0u;
+        while (i < line.size() && is_ws(line[i])) ++i;
+        if (line.size() - i < 4u || line.substr(i, 4u) != "Node") continue;
+        i += 4u;
+        if (i >= line.size() || !is_ws(line[i])) continue;
+        while (i < line.size() && is_ws(line[i])) ++i;
+        const size_t n0 = i;
+        while (i < line.size() && line[i] >= '0' && line[i] <= '9') ++i;
+        if (i == n0 || i >= line.size() || line[i] != ',') continue;
+        ++i;
+        while (i < line.size() && is_ws(line[i])) ++i;
+        if (line.size() - i < 4u || line.substr(i, 4u) != "zone") continue;
+        i += 4u;
+        if (i >= line.size() || !is_ws(line[i])) continue;
+        while (i < line.size() && is_ws(line[i])) ++i;
+        const size_t z0 = i;
+        while (i < line.size() && !is_ws(line[i])) ++i;
+        const std::string_view zone = line.substr(z0, i - z0);
+        if (zone != "DMA32" && zone != "Normal" && zone != "HighMem") continue;
+
+        uint32_t order = 0u;
+        uint64_t line_bytes = 0u;
+        bool bad = false;
+        while (i < line.size()) {
+            while (i < line.size() && is_ws(line[i])) ++i;
+            if (i >= line.size()) break;
+            const size_t t0 = i;
+            while (i < line.size() && !is_ws(line[i])) ++i;
+            uint64_t cnt = 0u;
+            const auto res = std::from_chars(line.data() + t0, line.data() + i, cnt);
+            if (res.ptr != line.data() + i) { bad = true; break; }
+            if (res.ec == std::errc::result_out_of_range) {
+                cnt = std::numeric_limits<uint64_t>::max();
+            } else if (res.ec != std::errc{}) {
+                bad = true;
+                break;
+            }
+            if (order >= min_order && cnt > 0u) {
+                uint64_t add = std::numeric_limits<uint64_t>::max();
+                if (order < 64u && page_bytes <= (std::numeric_limits<uint64_t>::max() >> order)) {
+                    const uint64_t blk_b = page_bytes << order;
+                    if (cnt <= std::numeric_limits<uint64_t>::max() / blk_b) add = cnt * blk_b;
+                }
+                line_bytes = (line_bytes <= std::numeric_limits<uint64_t>::max() - add)
+                                 ? (line_bytes + add)
+                                 : std::numeric_limits<uint64_t>::max();
+            }
+            ++order;
+        }
+        if (bad || order <= min_order) continue;
+        any = true;
+        total = (total <= std::numeric_limits<uint64_t>::max() - line_bytes)
+                    ? (total + line_bytes)
+                    : std::numeric_limits<uint64_t>::max();
+    }
+    if (!any) return std::nullopt;
+    return total;
+}
+
+// Decide whether a Linux HostTier chunk allocation should request 2 MiB THP (MADV_HUGEPAGE).
+// Requires the kernel PMD THP size (`thp_bytes`) to match the 2 MiB mapping/fault stride.
+// Under synchronous THP compaction (defrag=[madvise]/[always]/[defer+madvise]), allows THP whenever
+// `avail >= host_ram / 2` (covering freshly copied models where RAM is mostly clean reclaimable page cache
+// and /proc/buddyinfo shows few free order-9 blocks) OR /proc/buddyinfo shows >= chunk_bytes + 2 GiB of
+// already-free pinnable 2 MiB buddy blocks.
+inline constexpr bool nemochonk_should_use_thp(uint64_t chunk_bytes, uint64_t reserve_bytes,
+                                               uint64_t host_avail_bytes, uint64_t host_total_bytes,
+                                               bool sync_defrag,
+                                               std::optional<uint64_t> free_thp_bytes = std::nullopt,
+                                               uint64_t thp_bytes = uint64_t(2) << 20) noexcept {
+    constexpr uint64_t kThpAlign = uint64_t(2) << 20;
+    constexpr uint64_t kAvailMargin = uint64_t(4) << 30;
+    constexpr uint64_t kBuddyMargin = uint64_t(2) << 30;
+    if (thp_bytes != kThpAlign || chunk_bytes < kThpAlign || host_total_bytes <= (uint64_t(32) << 30)) return false;
+    if (host_avail_bytes < kAvailMargin ||
+        host_avail_bytes - kAvailMargin < reserve_bytes ||
+        host_avail_bytes - kAvailMargin - reserve_bytes < chunk_bytes) {
+        return false;
+    }
+    if (!sync_defrag) return true;
+    if (host_avail_bytes >= host_total_bytes / 2u) return true;
+    return free_thp_bytes && *free_thp_bytes >= kBuddyMargin && *free_thp_bytes - kBuddyMargin >= chunk_bytes;
+}
+
+// Available-RAM reserve floor used when attaching elastic HostTier chunks:
+// - Multi-rank hosts (`local_ranks > 1`) enforce at least 2.5 GiB per local rank so post-startup prompt
+//   buffers (`avail_host = host_avail / local_ranks`) keep super-window headroom on 3-4 GPU 64 GiB hosts
+//   without raising the floor on 2-GPU 128 GiB hosts where `reserve_bytes` already exceeds 5 GiB.
+// - Post-startup (drain_idle): 1-chunk hysteresis above the floor to prevent oscillation.
+// - First fit on upstream multi-GPU ranks (`rem_downstream > 0`): leaves each downstream local rank its
+//   minimum viable chunk floor plus 1 chunk of headroom.
+// - First fit on single-GPU or the final local rank (`rem_downstream == 0`): exact floor
+//   (attach loop itself still checks `avail >= floor + chunk_bytes`).
+inline constexpr size_t nemochonk_host_tier_attach_reserve(
+    size_t reserve_bytes, size_t chunk_bytes, bool fitted_once,
+    size_t rem_downstream, int min_viable_chunks, size_t local_ranks = 1u) noexcept {
+    if (chunk_bytes == 0u) return reserve_bytes;
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    constexpr size_t kPromptHeadroomPerRank = size_t(2560) << 20;  // 2.5 GiB per local rank
+    size_t floor_bytes = reserve_bytes;
+    if (local_ranks > 1u) {
+        const size_t rank_floor = (local_ranks > kMax / kPromptHeadroomPerRank)
+                                      ? kMax
+                                      : (local_ranks * kPromptHeadroomPerRank);
+        if (rank_floor > floor_bytes) floor_bytes = rank_floor;
+    }
+    size_t extra_chunks = 0u;
+    if (fitted_once) {
+        extra_chunks = 1u;
+    } else if (rem_downstream > 0u) {
+        const size_t per_down = size_t(min_viable_chunks > 0 ? min_viable_chunks : 0) + 1u;
+        if (per_down > kMax / rem_downstream) return kMax;
+        extra_chunks = rem_downstream * per_down;
+    }
+    if (extra_chunks == 0u) return floor_bytes;
+    if (extra_chunks > (kMax - floor_bytes) / chunk_bytes) return kMax;
+    return floor_bytes + extra_chunks * chunk_bytes;
+}
+
 // Whether VRAM covers < 60% of a rank's routed experts (heavy HostTier RAM offload):
 // - Keeps layer-outer super-window prefill active (avoiding M-fold PCIe/CPU expert re-transfers).
 // - Uses Tier-1 cumulative MTP probability gating even at 0% NVMe spill (avoiding wasted CPU-lane drafts).
@@ -800,6 +983,55 @@ inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
     };
     const auto w = largest_prefill_window(capped, chunk, [&](int n) { return fits(n) ? std::optional(n) : std::nullopt; });
     return w ? *w : 0;
+}
+
+inline constexpr int kNemoChonkSuperPipelineMinTokens = 16384;
+
+// Plan balanced super-window pass widths covering `total` tokens, each <= `agreed_cap`:
+// - Single-chunk (`total <= chunk`): `{total}`.
+// - Unavoidable multi-pass (`total > agreed_cap`): `ceil(n_sub / max_sub)` chunk-aligned balanced passes
+//   executed inside one super-window allocation (eliminates lopsided tails and inter-pass barriers on 2+ GPUs).
+// - Warm multi-GPU (`world_ranks >= 2 && all_warm && total >= pipeline_min_tokens`): splits single-pass windows
+//   into 2 balanced pipelined passes so Rank 0 Pass 1 overlaps Rank 1 Pass 0 across devices.
+inline std::vector<int> nemochonk_plan_super_passes(int total, int chunk, int agreed_cap,
+                                                    int world_ranks, bool all_warm,
+                                                    int pipeline_min_tokens = kNemoChonkSuperPipelineMinTokens) {
+    if (total <= 0 || chunk <= 0 || agreed_cap <= 0) return {};
+    if (total <= chunk) return (agreed_cap >= total) ? std::vector<int>{total} : std::vector<int>{};
+    if (agreed_cap <= chunk) return {};
+    const int n_sub = (total + chunk - 1) / chunk;
+    const int max_sub = std::max(1, agreed_cap / chunk);
+    int n_passes = 1;
+    if (total > agreed_cap) {
+        n_passes = std::max(2, (n_sub + max_sub - 1) / max_sub);
+    } else if (world_ranks >= 2 && all_warm && pipeline_min_tokens > 0 &&
+               total >= pipeline_min_tokens && n_sub >= 2) {
+        n_passes = 2;
+    }
+    if (n_passes == 1) return {total};
+    std::vector<int> passes;
+    passes.reserve(size_t(n_passes));
+    int rem_tok = total;
+    int rem_sub = n_sub;
+    for (int p = 0; p < n_passes; ++p) {
+        const int left_p = n_passes - p;
+        if (left_p == 1) {
+            passes.push_back(rem_tok);
+            break;
+        }
+        int take_sub = std::clamp((rem_sub + left_p - 1) / left_p, 1, max_sub);
+        int take_tok = take_sub * chunk;
+        if (left_p == 2 && rem_tok - take_tok < chunk && take_sub > 1 &&
+            int64_t(rem_tok - (take_sub - 1) * chunk) <= int64_t(agreed_cap)) {
+            --take_sub;
+            take_tok = take_sub * chunk;
+        }
+        take_tok = std::min(take_tok, rem_tok - (left_p - 1));
+        passes.push_back(take_tok);
+        rem_tok -= take_tok;
+        rem_sub = (rem_tok + chunk - 1) / chunk;
+    }
+    return passes;
 }
 
 // Per-rank snapshot for closed-loop cross-rank HostExpertTier RAM rebalancing on multi-GPU `--split layer`.

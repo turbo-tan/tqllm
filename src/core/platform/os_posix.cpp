@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,8 +18,93 @@
 #if defined(__APPLE__)
 #include <crt_externs.h>
 #endif
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
 
 namespace tqllm::os {
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+namespace {
+__attribute__((target("xsave")))
+uint64_t read_xcr0() noexcept {
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return (uint64_t(hi) << 32) | lo;
+}
+
+bool detect_avx2() noexcept {
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx) || eax < 7u) return false;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+    constexpr unsigned kOsxsaveAvx = (1u << 27) | (1u << 28);
+    if ((ecx & kOsxsaveAvx) != kOsxsaveAvx) return false;
+    if ((read_xcr0() & 6u) != 6u) return false;
+    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
+    return (ebx & (1u << 5)) != 0;
+}
+
+__attribute__((target("avx2")))
+void copy_nt_avx2(char * dst, const char * src, size_t n) noexcept {
+    if (n < 64u) {
+        std::memcpy(dst, src, n);
+        return;
+    }
+    const size_t head = (64u - (reinterpret_cast<std::uintptr_t>(dst) & 63u)) & 63u;
+    if (head > 0) {
+        std::memcpy(dst, src, head);
+        dst += head;
+        src += head;
+        n -= head;
+    }
+    while (n >= 128u) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u *>(src));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u *>(src + 32));
+        const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u *>(src + 64));
+        const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u *>(src + 96));
+        _mm256_stream_si256(reinterpret_cast<__m256i *>(dst), v0);
+        _mm256_stream_si256(reinterpret_cast<__m256i *>(dst + 32), v1);
+        _mm256_stream_si256(reinterpret_cast<__m256i *>(dst + 64), v2);
+        _mm256_stream_si256(reinterpret_cast<__m256i *>(dst + 96), v3);
+        src += 128u;
+        dst += 128u;
+        n -= 128u;
+    }
+    if (n >= 64u) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u *>(src));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i_u *>(src + 32));
+        _mm256_stream_si256(reinterpret_cast<__m256i *>(dst), v0);
+        _mm256_stream_si256(reinterpret_cast<__m256i *>(dst + 32), v1);
+        src += 64u;
+        dst += 64u;
+        n -= 64u;
+    }
+    _mm_sfence();
+    if (n > 0) std::memcpy(dst, src, n);
+}
+}  // namespace
+#endif
+
+void copy_nontemporal(void * dst, const void * src, size_t bytes) noexcept {
+    if (!dst || !src || bytes == 0 || dst == src) return;
+    const auto d = reinterpret_cast<std::uintptr_t>(dst);
+    const auto s = reinterpret_cast<std::uintptr_t>(src);
+    if ((d < s ? (s - d) : (d - s)) < bytes) {
+        std::memmove(dst, src, bytes);
+        return;
+    }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (bytes >= 65536u) {
+        static const bool has_avx2 = detect_avx2();
+        if (has_avx2) {
+            copy_nt_avx2(static_cast<char *>(dst), static_cast<const char *>(src), bytes);
+            return;
+        }
+    }
+#endif
+    std::memcpy(dst, src, bytes);
+}
 
 size_t page_size() {
     const long p = sysconf(_SC_PAGESIZE);
@@ -110,7 +196,7 @@ int64_t ReadFile::read_at(void * dst, size_t bytes, uint64_t offset) const {
     }
     return int64_t(done);
 }
-int64_t ReadFile::read_direct_at(void * dst, size_t bytes, uint64_t offset) const {
+int64_t ReadFile::read_direct_at(void * dst, size_t bytes, uint64_t offset, bool nontemporal) const {
     if (!ok()) return -1;
     if (!bytes) return 0;
     auto fallback = [&](char * out, size_t rem, uint64_t off) -> int64_t {
@@ -204,12 +290,15 @@ int64_t ReadFile::read_direct_at(void * dst, size_t bytes, uint64_t offset) cons
             }
             if (got <= head) break;
             const size_t avail = std::min(step, got - head);
-            std::memcpy(out + done, b + head, avail);
+            if (nontemporal) copy_nontemporal(out + done, b + head, avail);
+            else std::memcpy(out + done, b + head, avail);
             done += avail;
             if (got < a_len) break;
         }
         return int64_t(done);
     }
+#else
+    (void) nontemporal;
 #endif
     return fallback(static_cast<char *>(dst), bytes, offset);
 }

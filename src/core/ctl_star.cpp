@@ -3,6 +3,7 @@
 #include "platform/sock.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -12,7 +13,9 @@ namespace tqllm {
 namespace {
 constexpr uint32_t kMagic = 0x74716c32;  // "tql2"
 struct Hello { uint32_t magic; int32_t rank, world; char host[64]; char tag[64]; };
-struct Reply { int32_t ok, local; uint32_t blob; char err[192]; };
+struct Reply { int32_t ok, local; uint32_t blob; char err[188]; int32_t local_down; };
+static_assert(sizeof(Reply) == 204 && offsetof(Reply, err) == 12,
+              "Reply wire offsets must stay compatible with older builds");
 
 void full_io(sock::fd_t fd, void * p, size_t n, bool send) {
     auto * c = static_cast<char *>(p);
@@ -68,7 +71,14 @@ CtlStar::CtlStar(int rank, int world, const std::string & peer, int port, std::v
             for (int i = 1; i < world; ++i) if (fd_[size_t(i)] == fd) r = i;
             Reply rep{}; rep.ok = err.empty(); rep.blob = uint32_t(blob.size());
             std::strncpy(rep.err, err.c_str(), sizeof rep.err - 1);
-            if (r > 0) for (int i = 0; i < world; ++i) rep.local += std::strcmp(hello[size_t(i)].host, hello[size_t(r)].host) == 0;
+            if (r > 0) {
+                for (int i = 0; i < world; ++i) {
+                    if (std::strcmp(hello[size_t(i)].host, hello[size_t(r)].host) == 0) {
+                        ++rep.local;
+                        if (i > r) ++rep.local_down;
+                    }
+                }
+            }
             try { full_io(fd, &rep, sizeof rep, true); if (rep.ok) full_io(fd, blob.data(), blob.size(), true); } catch (...) {}
         }
         if (!err.empty()) {
@@ -77,7 +87,13 @@ CtlStar::CtlStar(int rank, int world, const std::string & peer, int port, std::v
             throw std::runtime_error("tp: " + err);
         }
         local_ = 0;
-        for (int i = 0; i < world; ++i) local_ += std::strcmp(hello[size_t(i)].host, hello[0].host) == 0;
+        local_down_ = 0;
+        for (int i = 0; i < world; ++i) {
+            if (std::strcmp(hello[size_t(i)].host, hello[0].host) == 0) {
+                ++local_;
+                if (i > 0) ++local_down_;
+            }
+        }
     } else {
         if (!sock::valid_ip(peer)) throw std::runtime_error("tp: bad peer address " + peer);
         sock::fd_t fd = sock::kBad;
@@ -100,6 +116,7 @@ CtlStar::CtlStar(int rank, int world, const std::string & peer, int port, std::v
         blob.resize(rep.blob);
         full_io(fd, blob.data(), blob.size(), false);
         local_ = rep.local;
+        local_down_ = rep.local_down;
     }
 }
 CtlStar::~CtlStar() { for (sock::fd_t fd : fd_) sock::close(fd); }

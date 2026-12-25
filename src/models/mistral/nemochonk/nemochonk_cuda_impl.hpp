@@ -257,10 +257,11 @@ struct NemoChonkLayer {
     const float * hc_attn_write = nullptr;
     const float * hc_attn_mix = nullptr;
 
-    // Mixer projections (GDP or DSA-MQA) + optional row-fused super-matrices (BF16/F16/F32/Q8_0/IQ4_NL/Q6_K)
+    // Mixer projections (GDP or DSA-MQA) + optional row-fused super-matrices (BF16/F16/F32/Q8_0/IQ4_NL/Q6_K/FITQ2)
     Mat wq{}, wk{}, wv{}, wo{};
-    Mat gdp_fused{};     // [q_dim + k_dim + v_dim + inner + H_gdp + R*H_gdp, hidden]
-    Mat gdp_qk_fused{};  // 2-way fallback: [q_dim + k_dim, hidden]
+    Mat gdp_fused{};       // [q_dim + k_dim + v_dim + inner + H_gdp + R*H_gdp, hidden]
+    Mat gdp_qkvg_fused{};  // 4-way FITQ 2.0 fallback: [q_dim + k_dim + v_dim + inner, hidden]
+    Mat gdp_qk_fused{};    // 2-way fallback: [q_dim + k_dim, hidden]
     Mat gdp_v_fused{};   // 4-way fallback: [v_dim + inner + H_gdp + R*H_gdp, hidden]
     Mat gdp_vg_fused{};  // 2-way mixed-type fallback: [v_dim + inner, hidden] (e.g. IQ4_NL attn_v + attn_gate)
     Mat gdp_ab_fused{};  // 2-way mixed-type fallback: [H_gdp + R*H_gdp, hidden] (e.g. BF16 ssm_alpha + ssm_beta)
@@ -583,7 +584,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     struct StreamFree { void operator()(cudaStream_t st) const { cudaStreamDestroy(st); } };
     struct EventFree { void operator()(cudaEvent_t ev) const { cudaEventDestroy(ev); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
-    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream;
+    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, d2h_stream;
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev;
     // the last upload from pinned_cpu_out / pinned_cpu_asg, mtp.pinned_embed, decode_graphs.pinned_pos, each half of pinned_slots
     CopyFence cpu_out_up, mtp_embed_up{kSleepingWait}, graph_pos_up;
@@ -788,7 +789,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;
     std::vector<size_t> host_tier_chunk_mmap_bytes;  // >0 iff chunk k was allocated with mmap + cudaHostRegister
-    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp = true) noexcept;
+    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp = true,
+                                 size_t avail_hint = 0, size_t total_hint = 0) noexcept;
     void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept;
     int attach_host_tier_chunks(int max_add, size_t ram_floor, size_t vram_floor = 0, bool allow_thp = true);
     std::unique_ptr<MixedExpertCache> bank;
@@ -1008,6 +1010,9 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
             for (auto & b : h_out) b.copied.settle();
             for (auto & b : meta) b.copied.settle();
             cpu_out.copied.settle();
+            embed.settle();
+            pass_a_done.settle();
+            for (auto & f : sub_done) f.settle();
         }
         void release() noexcept { *this = SuperStageCache{}; }
     } sw_cache;
@@ -1125,11 +1130,12 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     void flush_deferred_async_promotes(bool committed_only = false, int max_promotes = 0);
     bool scan_super_moe(bool & local_has_partial, size_t * unbuilt_bank_b = nullptr) const;
     bool prompt_wants_super_window(int total) const;
-    int choose_super_window(int total) const;
+    int choose_super_window(int total, std::vector<int> * pass_widths = nullptr) const;
     uint32_t prefill_super_window(const uint32_t * ids, int wpos, int W, bool do_sample,
                                   bool need_logits_on_rank0, bool client, bool ingest_mtp,
                                   uint32_t full_total = 0, uint32_t cached_tokens = 0,
-                                  size_t sys_target = 0, size_t anchor_target = 0);
+                                  size_t sys_target = 0, size_t anchor_target = 0,
+                                  const std::vector<int> * pass_widths = nullptr);
     void run_moe_routed_experts(const NemoChonkLayer & w, const float * lat_p, int n,
                                 bool is_prefill, bool save_verify, bool overlap_ready, bool full_gpu = false,
                                 bool skip_det_tick = false, bool defer_combine_post = false);

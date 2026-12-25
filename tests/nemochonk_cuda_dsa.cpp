@@ -1089,6 +1089,303 @@ void test_nvfp4g_load_parity_with_dense_requant() {
 
     std::fprintf(stderr, "nemochonk-cuda: stored GGML_NVFP4G w+aux byte parity with load_dense_requant(dst_fmt=2) OK\n");
 }
+
+void test_gdp_smem_prefill_parity() {
+    Rng rng{0x6d9371235a4b1f09ull};
+    constexpr int dk = 128, dv = 64;
+
+    auto run_case = [&](int H, int R, int n, float decay_min, bool v_hr, bool b_hr,
+                        bool null_out, int align_q, int align_k, bool pos_head0 = false) {
+        const size_t q_n = size_t(n) * size_t(H) * dk;
+        const size_t k_n = size_t(n) * size_t(R) * size_t(H) * dk;
+        const size_t v_n = size_t(n) * size_t(R) * size_t(H) * dv;
+        const size_t g_n = size_t(n) * size_t(H) * dv;
+        const size_t a_n = size_t(n) * size_t(H);
+        const size_t b_n = size_t(n) * size_t(R) * size_t(H);
+        const size_t s_n = size_t(H) * dk * dv;
+
+        const auto q = rng.vec(q_n, 0.35f);
+        const auto k = rng.vec(k_n, 0.35f);
+        const auto v = rng.vec(v_n, 0.35f);
+        const auto gate = rng.vec(g_n, 0.4f);
+        auto alpha = rng.vec(a_n, 1.5f);
+        if (decay_min < 0.0f) {
+            for (size_t i = 0; i < alpha.size(); ++i) alpha[i] += (i % 5 == 0) ? 14.0f : 0.2f;
+        }
+        const auto beta = rng.vec(b_n, 0.6f);
+        auto ssm_a = rng.vec(size_t(H), 0.4f);
+        for (float & x : ssm_a) x = -std::exp(x);
+        if (pos_head0 && H > 0) ssm_a[0] = 0.8f;  // exercises 0.0f upper clamp when decay_min < 0
+        const auto dt_bias = rng.vec(size_t(H), 0.25f);
+        auto ssm_norm = rng.vec(size_t(H) * dv, 0.1f);
+        for (float & x : ssm_norm) x += 1.0f;
+        const auto s_init = rng.vec(s_n, 0.2f);
+
+        DevBuf<float> d_q(q_n + size_t(align_q)), d_k(k_n + size_t(align_k)), d_v(v_n), d_g(g_n);
+        DevBuf<float> d_al(a_n), d_be(b_n), d_a{size_t(H)}, d_dt{size_t(H)}, d_sn{size_t(H) * dv};
+        DevBuf<float> d_s_got(s_n), d_s_ref(s_n), d_o_got(g_n), d_o_ref(g_n);
+        if (align_q > 0) {
+            std::vector<float> qp_buf(q_n + size_t(align_q), 0.0f);
+            std::memcpy(qp_buf.data() + align_q, q.data(), q_n * sizeof(float));
+            d_q.upload(qp_buf);
+        } else {
+            d_q.upload(q);
+        }
+        if (align_k > 0) {
+            std::vector<float> kp_buf(k_n + size_t(align_k), 0.0f);
+            std::memcpy(kp_buf.data() + align_k, k.data(), k_n * sizeof(float));
+            d_k.upload(kp_buf);
+        } else {
+            d_k.upload(k);
+        }
+        d_v.upload(v); d_g.upload(gate); d_al.upload(alpha); d_be.upload(beta);
+        d_a.upload(ssm_a); d_dt.upload(dt_bias); d_sn.upload(ssm_norm);
+        d_s_got.upload(s_init);
+        d_s_ref.upload(s_init);
+
+        // When null_out && align_q > 0, pass a misaligned non-null q_act to verify q_act/gate/ssm_norm are never touched.
+        const float * qp = (null_out && align_q == 0) ? nullptr : (d_q.p + align_q);
+        const float * kp = d_k.p + align_k;
+        const float * snp = null_out ? nullptr : d_sn.p;
+        float * out_got = null_out ? nullptr : d_o_got.p;
+
+        gdp_recurrence_mamba2(qp, kp, d_v.p, null_out ? nullptr : d_g.p, d_al.p, d_be.p,
+                              d_a.p, d_dt.p, snp, d_s_got.p, out_got,
+                              H, dk, dv, R, decay_min, 1e-5f, n, nullptr, v_hr, b_hr);
+
+        for (int t = 0; t < n; ++t) {
+            gdp_recurrence_mamba2(null_out ? nullptr : (d_q.p + align_q + size_t(t) * size_t(H) * dk),
+                                  kp + size_t(t) * size_t(R) * size_t(H) * dk,
+                                  d_v.p + size_t(t) * size_t(R) * size_t(H) * dv,
+                                  null_out ? nullptr : (d_g.p + size_t(t) * size_t(H) * dv),
+                                  d_al.p + size_t(t) * size_t(H),
+                                  d_be.p + size_t(t) * size_t(R) * size_t(H),
+                                  d_a.p, d_dt.p, snp, d_s_ref.p,
+                                  null_out ? nullptr : (d_o_ref.p + size_t(t) * size_t(H) * dv),
+                                  H, dk, dv, R, decay_min, 1e-5f, 1, nullptr, v_hr, b_hr);
+        }
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+        const auto s_got = d_s_got.download(s_n);
+        const auto s_ref = d_s_ref.download(s_n);
+        for (float x : s_got) CHECK(std::isfinite(x));
+        const double ds = max_diff(s_ref, s_got);
+        double do_d = 0.0;
+        if (!null_out) {
+            const auto o_got = d_o_got.download(g_n);
+            const auto o_ref = d_o_ref.download(g_n);
+            for (float x : o_got) CHECK(std::isfinite(x));
+            do_d = max_diff(o_ref, o_got);
+        }
+        if (ds >= 1e-4 || do_d >= 1e-4) {
+            std::fprintf(stderr, "GDP prefill FAIL H=%d R=%d n=%d dmin=%.1f v_hr=%d b_hr=%d null=%d aq=%d ak=%d ds=%.7f do=%.7f\n",
+                         H, R, n, decay_min, int(v_hr), int(b_hr), int(null_out), align_q, align_k, ds, do_d);
+        }
+        CHECK(ds < 1e-4);
+        CHECK(do_d < 1e-4);
+    };
+
+    run_case(/*H=*/8,  /*R=*/3, /*n=*/16, /*decay_min=*/-1.0f,  /*v_hr=*/true,  /*b_hr=*/true,  /*null=*/false, /*aq=*/0, /*ak=*/0, /*pos_h0=*/true);
+    run_case(/*H=*/40, /*R=*/3, /*n=*/17, /*decay_min=*/-20.0f, /*v_hr=*/true,  /*b_hr=*/true,  /*null=*/false, /*aq=*/0, /*ak=*/0);
+    run_case(/*H=*/8,  /*R=*/3, /*n=*/31, /*decay_min=*/-20.0f, /*v_hr=*/false, /*b_hr=*/true,  /*null=*/false, /*aq=*/0, /*ak=*/0);
+    run_case(/*H=*/40, /*R=*/3, /*n=*/512,/*decay_min=*/-20.0f, /*v_hr=*/true,  /*b_hr=*/true,  /*null=*/false, /*aq=*/0, /*ak=*/0);
+    run_case(/*H=*/16, /*R=*/3, /*n=*/19, /*decay_min=*/-20.0f, /*v_hr=*/true,  /*b_hr=*/false, /*null=*/true,  /*aq=*/1, /*ak=*/0);
+    run_case(/*H=*/8,  /*R=*/3, /*n=*/17, /*decay_min=*/0.0f,   /*v_hr=*/false, /*b_hr=*/false, /*null=*/false, /*aq=*/1, /*ak=*/0);
+    run_case(/*H=*/8,  /*R=*/3, /*n=*/17, /*decay_min=*/0.0f,   /*v_hr=*/false, /*b_hr=*/false, /*null=*/false, /*aq=*/0, /*ak=*/1);
+    run_case(/*H=*/4,  /*R=*/2, /*n=*/17, /*decay_min=*/-1.0f,  /*v_hr=*/true,  /*b_hr=*/true,  /*null=*/false, /*aq=*/0, /*ak=*/0);
+
+    // Verify NaN in alpha_raw is preserved (not silently clamped by fmaxf) while other heads stay finite.
+    {
+        constexpr int H = 4, R = 3, n = 16;
+        auto alpha = rng.vec(size_t(n) * H, 0.5f);
+        alpha[size_t(5) * H + 1] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> ssm_a(H, -1.0f), dt_b(H, 0.0f), sn(size_t(H) * dv, 1.0f);
+        DevBuf<float> d_q(size_t(n) * H * dk), d_k(size_t(n) * R * H * dk), d_v(size_t(n) * R * H * dv);
+        DevBuf<float> d_g(size_t(n) * H * dv), d_al(alpha.size()), d_be(size_t(n) * R * H);
+        DevBuf<float> d_a{size_t(H)}, d_dt{size_t(H)}, d_sn{size_t(H) * dv}, d_s(size_t(H) * dk * dv), d_o(size_t(n) * H * dv);
+        d_q.upload(rng.vec(size_t(n) * H * dk, 0.2f));
+        d_k.upload(rng.vec(size_t(n) * R * H * dk, 0.2f));
+        d_v.upload(rng.vec(size_t(n) * R * H * dv, 0.2f));
+        d_g.upload(rng.vec(size_t(n) * H * dv, 0.2f));
+        d_al.upload(alpha);
+        d_be.upload(rng.vec(size_t(n) * R * H, 0.2f));
+        d_a.upload(ssm_a); d_dt.upload(dt_b); d_sn.upload(sn);
+        d_s.upload(rng.vec(size_t(H) * dk * dv, 0.2f));
+        gdp_recurrence_mamba2(d_q.p, d_k.p, d_v.p, d_g.p, d_al.p, d_be.p, d_a.p, d_dt.p, d_sn.p,
+                              d_s.p, d_o.p, H, dk, dv, R, -20.0f, 1e-5f, n, nullptr, true, true);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto s_nan = d_s.download(size_t(H) * dk * dv);
+        for (int h = 0; h < H; ++h) {
+            const float sample = s_nan[size_t(h) * dk * dv];
+            if (h == 1) CHECK(std::isnan(sample));
+            else CHECK(std::isfinite(sample));
+        }
+    }
+
+    // Verify strided zero-copy fused [q, k, v, g] input (qkv_in_stride > 0, gate_row_stride > 0) matches split_4_f32 bitwise
+    // across both small-n (n=5 -> non-SMEM path) and prefill (n=19 -> half-warp B=16 SMEM path).
+    for (int n : {5, 19}) {
+        constexpr int H = 4, R = 3, conv_k = 4;
+        const int qd = H * dk, kd = R * H * dk, vd = R * H * dv, gd = H * dv;
+        const int stride = qd + kd + vd + gd;
+        const int conv_c = qd + kd + vd;
+        const auto fused = rng.vec(size_t(n) * size_t(stride), 0.35f);
+        const auto cw = rng.vec(size_t(conv_c) * conv_k, 0.3f);
+        const auto cs0 = rng.vec(size_t(conv_c) * (conv_k - 1), 0.25f);
+        const auto al = rng.vec(size_t(n) * H, 0.4f);
+        const auto be = rng.vec(size_t(n) * R * H, 0.4f);
+        std::vector<float> sa(H, -0.8f), dt(H, 0.1f), sn(size_t(H) * dv, 1.05f);
+        const auto s0 = rng.vec(size_t(H) * dk * dv, 0.2f);
+
+        DevBuf<float> d_fus(fused.size()), d_cw(cw.size());
+        DevBuf<float> d_qr(size_t(n) * qd), d_kr(size_t(n) * kd), d_vr(size_t(n) * vd), d_gr(size_t(n) * gd);
+        DevBuf<float> d_cs_ref(cs0.size()), d_cs_str(cs0.size());
+        DevBuf<float> d_qa_r(size_t(n) * qd), d_ka_r(size_t(n) * kd), d_va_r(size_t(n) * vd);
+        DevBuf<float> d_qa_s(size_t(n) * qd), d_ka_s(size_t(n) * kd), d_va_s(size_t(n) * vd);
+        DevBuf<float> d_al(al.size()), d_be(be.size()), d_sa(H), d_dt(H), d_sn(sn.size());
+        DevBuf<float> d_s_ref(s0.size()), d_s_str(s0.size()), d_o_ref(size_t(n) * gd), d_o_str(size_t(n) * gd);
+        d_fus.upload(fused); d_cw.upload(cw); d_cs_ref.upload(cs0); d_cs_str.upload(cs0);
+        d_al.upload(al); d_be.upload(be); d_sa.upload(sa); d_dt.upload(dt); d_sn.upload(sn);
+        d_s_ref.upload(s0); d_s_str.upload(s0);
+
+        split_4_f32(d_fus.p, d_qr.p, qd, d_kr.p, kd, d_vr.p, vd, d_gr.p, gd, n, nullptr);
+        gdp_conv1d_silu(d_qr.p, d_kr.p, d_vr.p, d_cw.p, d_cs_ref.p, d_qa_r.p, d_ka_r.p, d_va_r.p, H, dk, dv, R, conv_k, n, nullptr);
+        gdp_recurrence_mamba2(d_qa_r.p, d_ka_r.p, d_va_r.p, d_gr.p, d_al.p, d_be.p, d_sa.p, d_dt.p, d_sn.p,
+                              d_s_ref.p, d_o_ref.p, H, dk, dv, R, -20.0f, 1e-5f, n, nullptr, true, true);
+
+        gdp_conv1d_silu(d_fus.p, d_fus.p + qd, d_fus.p + qd + kd, d_cw.p, d_cs_str.p, d_qa_s.p, d_ka_s.p, d_va_s.p,
+                        H, dk, dv, R, conv_k, n, nullptr, stride);
+        gdp_recurrence_mamba2(d_qa_s.p, d_ka_s.p, d_va_s.p, d_fus.p + qd + kd + vd, d_al.p, d_be.p, d_sa.p, d_dt.p, d_sn.p,
+                              d_s_str.p, d_o_str.p, H, dk, dv, R, -20.0f, 1e-5f, n, nullptr, true, true, stride);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+        CHECK(d_cs_ref.download(cs0.size()) == d_cs_str.download(cs0.size()));
+        CHECK(d_qa_r.download(size_t(n) * qd) == d_qa_s.download(size_t(n) * qd));
+        CHECK(d_ka_r.download(size_t(n) * kd) == d_ka_s.download(size_t(n) * kd));
+        CHECK(d_va_r.download(size_t(n) * vd) == d_va_s.download(size_t(n) * vd));
+        CHECK(d_s_ref.download(s0.size()) == d_s_str.download(s0.size()));
+        CHECK(d_o_ref.download(size_t(n) * gd) == d_o_str.download(size_t(n) * gd));
+
+        // Also verify gdp_out == nullptr with gate_row_stride > 0 leaves state bitwise identical.
+        d_s_ref.upload(s0); d_s_str.upload(s0);
+        gdp_recurrence_mamba2(d_qa_r.p, d_ka_r.p, d_va_r.p, nullptr, d_al.p, d_be.p, d_sa.p, d_dt.p, d_sn.p,
+                              d_s_ref.p, nullptr, H, dk, dv, R, -20.0f, 1e-5f, n, nullptr, true, true, 0);
+        gdp_recurrence_mamba2(d_qa_s.p, d_ka_s.p, d_va_s.p, nullptr, d_al.p, d_be.p, d_sa.p, d_dt.p, d_sn.p,
+                              d_s_str.p, nullptr, H, dk, dv, R, -20.0f, 1e-5f, n, nullptr, true, true, stride);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(d_s_ref.download(s0.size()) == d_s_str.download(s0.size()));
+    }
+    // Generic (dk != 128 || dv != 64) strided zero-copy parity + conv_k != 4 fallback check.
+    {
+        constexpr int H = 2, gdk = 32, gdv = 16, R = 2, conv_k = 3, n = 19;
+        const int qd = H * gdk, kd = R * H * gdk, vd = R * H * gdv, gd = H * gdv;
+        const int stride = qd + kd + vd + gd;
+        const int conv_c = qd + kd + vd;
+        const auto fused = rng.vec(size_t(n) * size_t(stride), 0.35f);
+        const auto cw = rng.vec(size_t(conv_c) * conv_k, 0.3f);
+        const auto cs0 = rng.vec(size_t(conv_c) * (conv_k - 1), 0.25f);
+        const auto al = rng.vec(size_t(n) * H, 0.4f);
+        const auto be = rng.vec(size_t(n) * R * H, 0.4f);
+        std::vector<float> sa(H, -0.8f), dt(H, 0.1f), sn(size_t(H) * gdv, 1.05f);
+        const auto s0 = rng.vec(size_t(H) * gdk * gdv, 0.2f);
+        DevBuf<float> d_fus(fused.size()), d_cw(cw.size());
+        DevBuf<float> d_qr(size_t(n) * qd), d_kr(size_t(n) * kd), d_vr(size_t(n) * vd), d_gr(size_t(n) * gd);
+        DevBuf<float> d_cs_ref(cs0.size()), d_cs_str(cs0.size());
+        DevBuf<float> d_qa_r(size_t(n) * qd), d_ka_r(size_t(n) * kd), d_va_r(size_t(n) * vd);
+        DevBuf<float> d_qa_s(size_t(n) * qd), d_ka_s(size_t(n) * kd), d_va_s(size_t(n) * vd);
+        DevBuf<float> d_al(al.size()), d_be(be.size()), d_sa(H), d_dt(H), d_sn(sn.size());
+        DevBuf<float> d_s_ref(s0.size()), d_s_str(s0.size()), d_o_ref(size_t(n) * gd), d_o_str(size_t(n) * gd);
+        d_fus.upload(fused); d_cw.upload(cw); d_cs_ref.upload(cs0); d_cs_str.upload(cs0);
+        d_al.upload(al); d_be.upload(be); d_sa.upload(sa); d_dt.upload(dt); d_sn.upload(sn);
+        d_s_ref.upload(s0); d_s_str.upload(s0);
+        split_4_f32(d_fus.p, d_qr.p, qd, d_kr.p, kd, d_vr.p, vd, d_gr.p, gd, n, nullptr);
+        gdp_conv1d_silu(d_qr.p, d_kr.p, d_vr.p, d_cw.p, d_cs_ref.p, d_qa_r.p, d_ka_r.p, d_va_r.p, H, gdk, gdv, R, conv_k, n, nullptr);
+        gdp_recurrence_mamba2(d_qa_r.p, d_ka_r.p, d_va_r.p, d_gr.p, d_al.p, d_be.p, d_sa.p, d_dt.p, d_sn.p,
+                              d_s_ref.p, d_o_ref.p, H, gdk, gdv, R, -20.0f, 1e-5f, n, nullptr, true, true);
+        gdp_conv1d_silu(d_fus.p, d_fus.p + qd, d_fus.p + qd + kd, d_cw.p, d_cs_str.p, d_qa_s.p, d_ka_s.p, d_va_s.p,
+                        H, gdk, gdv, R, conv_k, n, nullptr, stride);
+        gdp_recurrence_mamba2(d_qa_s.p, d_ka_s.p, d_va_s.p, d_fus.p + qd + kd + vd, d_al.p, d_be.p, d_sa.p, d_dt.p, d_sn.p,
+                              d_s_str.p, d_o_str.p, H, gdk, gdv, R, -20.0f, 1e-5f, n, nullptr, true, true, stride);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(d_cs_ref.download(cs0.size()) == d_cs_str.download(cs0.size()));
+        CHECK(d_s_ref.download(s0.size()) == d_s_str.download(s0.size()));
+        CHECK(d_o_ref.download(size_t(n) * gd) == d_o_str.download(size_t(n) * gd));
+    }
+    std::fprintf(stderr, "nemochonk-cuda: GDP half-warp B=16 prefill parity (16/17/31/512/clamp/NaN/null_out/unaligned/R=2/strided/generic) OK\n");
+}
+
+void test_super_work_arena_a8_and_d2h_stream() {
+    cudaStream_t st = nullptr, cp_st = nullptr, d2h_st = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+    CHECK(cudaStreamCreateWithFlags(&cp_st, cudaStreamNonBlocking) == cudaSuccess);
+    CHECK(cudaStreamCreateWithFlags(&d2h_st, cudaStreamNonBlocking) == cudaSuccess);
+    NemoChonkCuda::SuperStageCache sw_cache;
+
+    const WeightFormat * fq2 = weight_format(GGML_FITQ2_EXPS);
+    CHECK(fq2 != nullptr && fq2->a8_act_bytes(256, 64) > 0);
+
+    // 1) Arena whole_a8 + want_cpu_stage=true + n_subs=2: skips whole_lat_h/d_batch_xh, allocates both stage slots,
+    //    and ~NemoChonkSuperWork() drains an un-fenced async D2H copy on d2h_st even with in_vram_streams=true.
+    {
+        nemochonk_detail::NemoChonkSuperWork sp;
+        sp.allocate(/*tokens=*/64, /*chunk=*/32, /*H=*/512, /*S=*/3, /*L=*/256, /*E=*/16, /*K=*/2,
+                    st, cp_st, d2h_st, sw_cache, /*scr_half=*/0, /*max_expert_slot_bytes=*/0,
+                    /*in_vram_streams=*/true, /*want_cpu_stage=*/true, nullptr, /*n_subs=*/2,
+                    /*allow_streams_alt=*/false, /*local_ranks=*/1, fq2);
+        CHECK(sp.whole_a8.q != nullptr && sp.whole_a8.amax != nullptr);
+        CHECK(sp.whole_lat_h == nullptr && sp.d_batch_xh == nullptr);
+        CHECK(sp.async_mpre_d2h);
+        CHECK(sp.d_ids_stage[0] != nullptr && sp.d_ids_stage[1] != nullptr);
+        CHECK(sp.d_lat_h_stage[0] != nullptr && sp.d_lat_h_stage[1] != nullptr);
+        CHECK(sp.d_ids_stage[0] != sp.d_ids_stage[1] && sp.d_lat_h_stage[0] != sp.d_lat_h_stage[1]);
+
+        std::fill_n(sp.pinned_ids, 64, 0x55555555);
+        CHECK(cudaMemsetAsync(sp.d_ids_stage[1], 0x2A, size_t(32) * 2u * sizeof(int), st) == cudaSuccess);
+        sp.mpre_ready[1].record(st, "test mpre ready");
+        sp.mpre_ready[1].before(d2h_st, "test mpre ready");
+        // Intentionally omit mpre_d2h[1].record so ~NemoChonkSuperWork()'s d2h_stream sync must drain this copy.
+        CHECK(cudaMemcpyAsync(sp.pinned_ids, sp.d_ids_stage[1], size_t(32) * 2u * sizeof(int),
+                              cudaMemcpyDeviceToHost, d2h_st) == cudaSuccess);
+    }
+    CHECK(cudaStreamQuery(d2h_st) == cudaSuccess);
+    for (int i = 0; i < 64; ++i) CHECK(sw_cache.pinned_ids.data()[i] == 0x2A2A2A2A);
+
+    // 2) Arena whole_a8 + want_cpu_stage=false: skips d_lat_h_stage.
+    {
+        nemochonk_detail::NemoChonkSuperWork sp;
+        sp.allocate(64, 32, 512, 3, 256, 16, 2, st, cp_st, d2h_st, sw_cache, 0, 0, true, false, nullptr, 2, false, 1, fq2);
+        CHECK(sp.whole_a8.q != nullptr && sp.whole_lat_h == nullptr);
+        CHECK(sp.d_ids_stage[0] != nullptr && sp.d_ids_stage[1] != nullptr);
+        CHECK(sp.d_lat_h_stage[0] == nullptr && sp.d_lat_h_stage[1] == nullptr);
+    }
+
+    // 3) Non-A8 + want_cpu_stage=true: allocates whole_lat_h/d_batch_xh and skips d_lat_h_stage.
+    {
+        nemochonk_detail::NemoChonkSuperWork sp;
+        sp.allocate(64, 32, 512, 3, 256, 16, 2, st, cp_st, d2h_st, sw_cache, 0, 0, true, true, nullptr, 2, false, 1, nullptr);
+        CHECK(sp.whole_a8.q == nullptr && sp.whole_lat_h != nullptr && sp.d_batch_xh != nullptr);
+        CHECK(sp.async_mpre_d2h && sp.d_ids_stage[0] != nullptr && sp.d_ids_stage[1] != nullptr);
+        CHECK(sp.d_lat_h_stage[0] == nullptr && sp.d_lat_h_stage[1] == nullptr);
+    }
+
+    // 4) n_subs=1 (single stage slot) and d2h_st==st fallback (async_mpre_d2h=false, 1 lat stage slot on s()).
+    {
+        nemochonk_detail::NemoChonkSuperWork sp1, sp_sync;
+        sp1.allocate(32, 32, 512, 3, 256, 16, 2, st, cp_st, d2h_st, sw_cache, 0, 0, true, true, nullptr, 1, false, 1, fq2);
+        CHECK(sp1.async_mpre_d2h && sp1.d_ids_stage[0] != nullptr && sp1.d_ids_stage[1] == nullptr);
+        CHECK(sp1.d_lat_h_stage[0] != nullptr && sp1.d_lat_h_stage[1] == nullptr);
+
+        sp_sync.allocate(64, 32, 512, 3, 256, 16, 2, st, st, st, sw_cache, 0, 0, true, true, nullptr, 2, false, 1, fq2);
+        CHECK(!sp_sync.async_mpre_d2h && sp_sync.d_ids_stage[0] == nullptr && sp_sync.d_ids_stage[1] == nullptr);
+        CHECK(sp_sync.d_lat_h_stage[0] != nullptr && sp_sync.d_lat_h_stage[1] == nullptr);
+    }
+
+    sw_cache.release();
+    CHECK(cudaStreamDestroy(d2h_st) == cudaSuccess);
+    CHECK(cudaStreamDestroy(cp_st) == cudaSuccess);
+    CHECK(cudaStreamDestroy(st) == cudaSuccess);
+    std::fprintf(stderr, "nemochonk-cuda: SuperWork arena whole_a8 & d2h_stream lifecycle OK\n");
+}
 }  // namespace
 
 void run_nemochonk_dsa_tc_tests() {
@@ -1100,6 +1397,8 @@ void run_nemochonk_dsa_tc_tests() {
     test_super_window_kernels();
     test_double_buffered_pinned_upload();
     test_gdp_prefill_conv_state_order();
+    test_gdp_smem_prefill_parity();
+    test_super_work_arena_a8_and_d2h_stream();
     test_dsa_dpos_graph_parity();
     test_nvfp4g_load_parity_with_dense_requant();
 }

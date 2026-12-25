@@ -1501,7 +1501,7 @@ private:
                               w_scale_, stream_, n);
         const int fe = Y.e_gate.rows / experts_;
         if (n > chunk_) { moe_grouped(Y, n, fe); return; }
-        if (n > 1 && Y.e_gate.fmt->has_expert_dedup() && Y.e_up.fmt->has_expert_dedup() && Y.e_down.fmt->has_expert_dedup()) {
+        if (n > 1 && n * topk_ <= 1024 && Y.e_gate.fmt->has_expert_dedup() && Y.e_up.fmt->has_expert_dedup() && Y.e_down.fmt->has_expert_dedup()) {
             moe_dedup(Y, n, fe);
             return;
         }

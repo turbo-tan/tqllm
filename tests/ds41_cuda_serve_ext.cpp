@@ -1232,6 +1232,69 @@ void test_exl3_prefill_3stage_pipeline(const std::string &parent_dir) {
         const auto got_after = eng->generate_spec(p1, 8, -1, nullptr);
         check(got_after == ref_tok1, "EXL3 3-stage pipe: post-cancel request matches full-bank token-for-token");
 
+        // 5) Multi-token verify (n=5) through run_moe_cpu_lane: exercises X3 can_dedup (VRAM hits + GPU promote)
+        //    and scr_dedup (HostExpertTier RAM -> GPU transient scratch) on partial-VRAM EXL3.
+        {
+            const std::vector<uint32_t> p_v(p1.begin(), p1.begin() + 32);
+            const std::vector<uint32_t> v_blk(p1.begin() + 32, p1.begin() + 37);
+            const int vn = int(v_blk.size());
+            std::vector<uint32_t> ref_vnext(size_t(vn), 0u);
+            std::vector<float> ref_vlg(size_t(vn) * size_t(V), 0.f);
+            {
+                auto ref_v = make_ds41_engine(g, cfg, ctx, {0, uint32_t(cfg.n_layer)}, {}, 0,
+                                              /*reference_quant=*/true, 0);
+                ref_v->set_ignore_eos(true);
+                check(ref_v->prefill_state(p_v, 0), "EXL3 verify dedup: full-bank prefill_state");
+                ref_v->verify(v_blk.data(), vn, 32u, ref_vnext.data());
+                ds41_check(cudaMemcpy(ref_vlg.data(), ref_v->verify_logits(), ref_vlg.size() * sizeof(float),
+                                      cudaMemcpyDeviceToHost), "copying full-bank verify logits");
+                ref_v->commit(0);
+            }
+
+            // 5a) Force all HostTier RAM misses onto GPU transient scratch (scr_dedup) with 0 CPU AVX2 fallback
+            //     by setting huge CPU cost and warming v_blk into VRAM+HostTier first -> must be bit-identical!
+            eng->spec_abort(0);
+            HostTierCpuExec::StageProf cpu_prof{};
+            if (ds.cpu_exec) ds.cpu_exec->set_stage_prof(&cpu_prof);
+            ds.layer_cpu_cost.assign(size_t(cfg.n_layer), HostTierCpuTiming{100.0, 10.0, 4});
+            check(eng->prefill_state(p_v, 0), "EXL3 verify dedup (5a): partial-VRAM prefill_state");
+            std::vector<uint32_t> warm_next(size_t(vn), 0u), got_vnext(size_t(vn), 0u);
+            eng->verify(v_blk.data(), vn, 32u, warm_next.data());  // warms cold disk experts of v_blk into HostTier RAM
+            eng->commit(0);
+            cpu_prof = {};
+            const uint64_t tier_hits_before = ds.host_tier->index_stats().hits;
+            const uint64_t up_bytes_before = ds.bank->stats().transfer_bytes;
+            eng->verify(v_blk.data(), vn, 32u, got_vnext.data());
+            std::vector<float> got_vlg(size_t(vn) * size_t(V), 0.f);
+            ds41_check(cudaMemcpy(got_vlg.data(), eng->verify_logits(), got_vlg.size() * sizeof(float),
+                                  cudaMemcpyDeviceToHost), "copying partial-VRAM verify logits");
+            eng->commit(0);
+            check(ds.host_tier->index_stats().hits > tier_hits_before &&
+                      ds.bank->stats().transfer_bytes > up_bytes_before &&
+                      cpu_prof.s1_up_ms == 0.0,
+                  "EXL3 verify dedup (5a): hit HostExpertTier RAM and executed GPU scr_dedup with 0 CPU calls");
+            check(got_vnext == ref_vnext &&
+                      std::memcmp(got_vlg.data(), ref_vlg.data(), got_vlg.size() * sizeof(float)) == 0,
+                  "EXL3 verify dedup (5a): run_moe_cpu_lane can_dedup + scr_dedup n=5 matches full-bank bitwise");
+
+            // 5b) Restore fast CPU cost -> hybrid VRAM can_dedup + GPU scr_dedup + CPU AVX2 verify parity.
+            cpu_prof = {};
+            ds.layer_cpu_cost.assign(size_t(cfg.n_layer), HostTierCpuTiming{0.0001, 0.00001, 4});
+            std::vector<uint32_t> got_mix_next(size_t(vn), 0u);
+            eng->verify(v_blk.data(), vn, 32u, got_mix_next.data());
+            std::vector<float> got_mix_lg(size_t(v_blk.size()) * size_t(V), 0.f);
+            ds41_check(cudaMemcpy(got_mix_lg.data(), eng->verify_logits(), got_mix_lg.size() * sizeof(float),
+                                  cudaMemcpyDeviceToHost), "copying hybrid verify logits");
+            eng->commit(0);
+            if (ds.cpu_exec) ds.cpu_exec->set_stage_prof(nullptr);
+            float mix_diff = 0.f;
+            for (size_t i = 0; i < got_mix_lg.size(); ++i)
+                mix_diff = std::max(mix_diff, std::fabs(got_mix_lg[i] - ref_vlg[i]));
+            check(cpu_prof.s1_up_ms > 0.0 && got_mix_next == ref_vnext && mix_diff < 0.05f,
+                  "EXL3 verify dedup (5b): hybrid CPU-lane (cpu ran) + can_dedup + scr_dedup n=5 parity (max_abs=" +
+                      std::to_string(mix_diff) + ")");
+        }
+
         ds.pf_nvme_ring.reset();
         ds.bank->set_host_tier(nullptr);
     }
@@ -1826,11 +1889,14 @@ void test_heavy_expert_pre_dq_parity(const std::string &parent_dir) {
     std::puts("ds41 test: heavy-expert single pre-dequant parity OK");
 }
 
+int ds41_cuda_int8_tests(const std::string &iq_path);
+
 int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     g_failures = 0;
     test_exl3_target_end_to_end(std::filesystem::path(iq_path).parent_path().string());
     test_exl3_prefill_3stage_pipeline(std::filesystem::path(iq_path).parent_path().string());
     test_heavy_expert_pre_dq_parity(std::filesystem::path(iq_path).parent_path().string());
+    g_failures += ds41_cuda_int8_tests(iq_path);
     test_vision_images_and_reuse(iq_path);
     test_gguf_load_into_parity();
     test_gguf_cpu_lane_parity();

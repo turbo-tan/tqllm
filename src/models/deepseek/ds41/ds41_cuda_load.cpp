@@ -121,10 +121,12 @@ const void *Ds41Cuda::upload(const void *src, size_t bytes) {
 
 Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRange range,
                    std::shared_ptr<TpComm> comm, size_t expert_budget, bool quant, size_t keep_free, bool reuse,
-                   size_t shared_host_avail, const std::string &draft_model, bool dspark_cpu_experts)
+                   size_t shared_host_avail, const std::string &draft_model, bool dspark_cpu_experts,
+                   int prefill_int8)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
       tp(std::move(comm)), reference_quant(quant), prompt_reuse(reuse),
       compact_ckv(quant && (cfg.head_dim % 32 == 0) && (cfg.indexer_head_dim % 32 == 0)),
+      prefill_int8_opt(prefill_int8),
       swa_row_bytes(compact_ckv ? size_t(cfg.head_dim) * sizeof(__half) : size_t(cfg.head_dim) * sizeof(float)),
       ckv_row_bytes(compact_ckv ? tqllm_cuda::ds41_fp4_row_bytes(cfg.head_dim, 16) : size_t(cfg.head_dim) * sizeof(float)),
       ik_row_bytes(compact_ckv ? tqllm_cuda::ds41_fp4_row_bytes(cfg.indexer_head_dim, 32)
@@ -312,6 +314,8 @@ Ds41Cuda::~Ds41Cuda() {
     gumbel_sampler.reset();
     cpu_exec.reset();
     decode_graphs.clear();
+    i8_gemm.reset();
+    blas.reset();
     if (bank) {
         if (host_tier_enabled_in_bank) {
             try { bank->set_host_tier(nullptr); } catch (...) {}
@@ -667,7 +671,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     std::map<std::string, const MappedGguf *> shard;
     std::map<std::string, std::shared_ptr<os::ReadFile>> shard_files;
     auto projs = std::make_shared<std::vector<std::array<ExpertProj, 3>>>(local.size());
-    std::vector<std::tuple<const WeightFormat *, int, int>> warmed;
+    std::vector<std::tuple<const WeightFormat *, int, int, size_t>> warmed;
     bool any_mmq = false;
     bool all_banked_tileable = has_mma_m16n8() && (cfg.hidden % 128) == 0 && (cfg.ff_exp % 128) == 0;
     bool tier_ok = true;
@@ -693,7 +697,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
                                          " (GGML type " + std::to_string(t.type) +
                                          "; routed experts require a supported quantized expert format or an all-F32 layer)");
             const int cols = int(t.ne[0]), rows = int(t.ne[1]);
-            const auto wkey = std::make_tuple(wf, rows, cols);
+            const auto wkey = std::make_tuple(wf, rows, cols, st);
             if (std::find(warmed.begin(), warmed.end(), wkey) == warmed.end()) {
                 wf->warm_expert_bank(rows, cols, st);
                 warmed.push_back(wkey);
@@ -1471,8 +1475,73 @@ void Ds41Cuda::allocate_state() {
     }
     if (cfg.n_experts > 0 && cfg.hidden >= 1024 && cfg.ff_exp >= 1024)
         dequant = std::max(dequant, size_t(cfg.hidden) * size_t(cfg.ff_exp));
-    dequant_half_elems = dequant;
-    dequant_half = alloc<__half>(dequant);
+    dequant_half_elems = ds41_align256(dequant);
+    dequant_half = alloc<__half>(dequant_half_elems);
+
+    bool any_i8_eligible = false;
+    bool any_i8_auto_worthy = false;
+    size_t cand_max_w = 0;
+    int cand_max_rows = 0, cand_max_k = 0;
+    auto consider_i8 = [&](const Mat &m) {
+        const auto path = dense_i8_path(m);
+        if (path == Ds41DenseI8Path::None) return;
+        any_i8_eligible = true;
+        if (m.fmt && ds41_dense_i8_auto_worthy(path, m.fmt->has_gemm())) any_i8_auto_worthy = true;
+        cand_max_w = std::max(cand_max_w, size_t(m.rows) * size_t(m.cols));
+        cand_max_rows = std::max(cand_max_rows, m.rows);
+        cand_max_k = std::max(cand_max_k, m.cols);
+    };
+    for (const auto &w : local) {
+        for (const Mat *m : {&w.qa.mat, &w.kv.mat, &w.qb.mat, &w.oa.mat, &w.ob.mat,
+                             &w.shared_gate.mat, &w.shared_up.mat}) {
+            consider_i8(*m);
+        }
+        for (const Mat &gm : w.oa.groups) consider_i8(gm);
+    }
+    const bool i8_default_on = tqllm_cuda::Int8Gemm::default_on();
+    const bool use_i8_dense = reference_quant && ds41_use_prefill_int8(
+        prefill_int8_opt, tqllm_cuda::Int8Gemm::supported(), i8_default_on, any_i8_auto_worthy);
+    int i8_max_k = 0;
+    if (use_i8_dense) {
+        i8_max_w = cand_max_w;
+        i8_max_rows = cand_max_rows;
+        i8_max_k = cand_max_k;
+    }
+    if (any_i8_eligible && reference_quant && prefill_int8_opt == 0) {
+        std::fprintf(stderr, "deepseek41: layers %d..%d, dense INT8 prefill disabled (--prefill-int8 off); using FP16 path\n",
+                     lo, hi - 1);
+    } else if (any_i8_eligible && reference_quant && prefill_int8_opt < 0 && !any_i8_auto_worthy && i8_default_on) {
+        std::fprintf(stderr,
+                     "deepseek41: layers %d..%d, dense INT8 prefill off by default for this weight format (pass --prefill-int8 on to enable)\n",
+                     lo, hi - 1);
+    }
+    if (use_i8_dense && i8_max_w > 0 && i8_max_rows > 0 && i8_max_k > 0 && capacity >= 64u && dequant_half != nullptr) {
+        constexpr size_t kDs41BlasWsBytes = size_t(32) << 20;
+        void *ws_ptr = nullptr;
+        ds41_check(cudaMalloc(&ws_ptr, kDs41BlasWsBytes), "allocating shared cuBLAS/cuBLASLt workspace");
+        blas_ws_owner.reset(ws_ptr);
+        if (cublasSetWorkspace(blas.get(), ws_ptr, kDs41BlasWsBytes) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("deepseek41: binding cuBLAS workspace failed");
+        const int i8_max_tok = int(std::min<size_t>(size_t(capacity), 1024u));
+        const size_t att_stride = size_t(heads) * size_t(D);
+        const size_t target_x = std::max(size_t(i8_max_tok) * size_t(i8_max_k),
+                                         size_t(std::min<uint32_t>(capacity, 512u)) * att_stride);
+        const size_t i8_max_x = std::max(size_t(chunk) * size_t(i8_max_k), std::min(target_x, size_t(16) << 20));
+        const size_t sh_stride = (size_t(std::max(1, Fsh)) + 63u) & ~size_t(63u);
+        const size_t sw_elems = std::max<size_t>(size_t(i8_max_rows), 2u * sh_stride);
+        i8_sw = alloc<float>(sw_elems);
+        i8_ext_sx_cap = std::max<size_t>(
+            size_t(kDs41PlanPrefillMax),
+            size_t(std::max(1, cfg.o_groups)) * size_t(kDs41PlanAttnChunk));
+        i8_ext_sx = alloc<float>(i8_ext_sx_cap);
+        i8_ext_sx2 = alloc<float>(i8_ext_sx_cap);
+        i8_gemm = std::make_unique<tqllm_cuda::Int8Gemm>();
+        i8_gemm->init(i8_max_w, i8_max_x, i8_max_rows, i8_max_tok,
+                      reinterpret_cast<int8_t *>(dequant_half), ws_ptr, kDs41BlasWsBytes);
+        std::fprintf(stderr,
+                     "deepseek41: layers %d..%d, dense INT8 prefill enabled (per-row x per-token scales; --prefill-int8 off for FP16)\n",
+                     lo, hi - 1);
+    }
     if (hi == cfg.n_layer) scores = alloc(size_t(kDs41VerifyMax) * size_t(cfg.vocab));
     else if (lo == 0) scores = alloc(cfg.vocab);
     next_token = alloc<int>(kDs41VerifyMax);
@@ -1599,7 +1668,8 @@ bool ds41_dspark_gpu_experts_supported(const Ds41DsparkSplitInfo &info) {
 std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint32_t context, LayerRange range,
                                         std::shared_ptr<TpComm> comm, size_t budget, bool quant,
                                         size_t keep_free, size_t *planned_experts, bool prompt_reuse,
-                                        size_t host_avail, const std::string &draft_model, bool dspark_cpu_experts) {
+                                        size_t host_avail, const std::string &draft_model, bool dspark_cpu_experts,
+                                        int prefill_int8) {
     require_mma("DeepSeek-V4.1 (CUDA engine)");
     ds41_validate_schema(g, cfg);
     const double limit = g.num("deepseek41.context_length", 1048576);
@@ -1611,7 +1681,8 @@ std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint
     if (quant && (cfg.head_dim % 32 || cfg.indexer_head_dim % 32 || (cfg.n_heads / cfg.o_groups * cfg.head_dim) % 32))
         throw std::invalid_argument("deepseek41: CUDA activation quantization requires 32-element alignment");
     auto engine = std::make_unique<Ds41Cuda>(g, std::move(cfg), context, range, std::move(comm), budget, quant,
-                                             keep_free, prompt_reuse, host_avail, draft_model, dspark_cpu_experts);
+                                             keep_free, prompt_reuse, host_avail, draft_model, dspark_cpu_experts,
+                                             prefill_int8);
     if (planned_experts) *planned_experts = engine->expert_bytes;
     return engine;
 }

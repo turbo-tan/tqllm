@@ -101,25 +101,28 @@ struct WarpTileDecoder {
     static constexpr uint32_t wc = bits / 32u;
     static constexpr uint32_t wf = uint32_t(fitq_tile_words(Code)) - wc;
     static constexpr bool single_load = (fine == 0) || (wc + wf <= 32u);
+    static_assert((bits & 31u) == 0u, "WarpTileDecoder assumes 32-bit aligned ring");
 
-    uint32_t w0_lo, w1_lo, sh_lo;
-    uint32_t w0_hi, w1_hi, sh_hi;
+    // Step lane and lane+32 differ by 32*coarse == 0 (mod 32), so both share one bit shift `sh`.
+    uint32_t w0_lo, w1_lo, sh;
+    uint32_t w0_hi, w1_hi;
     uint32_t k0, k1;
     uint32_t f_idx0_a, f_idx0_b;
-    uint32_t f_sh_a, f_sh_b, f_msk_a, f_msk_b;
+    uint32_t f_sh_a, f_sh_b, f_msk_a;
 
-    static __device__ __forceinline__ void init_win(uint32_t step, uint32_t & w0, uint32_t & w1, uint32_t & sh) {
+    static __device__ __forceinline__ void init_win(uint32_t step, uint32_t & w0, uint32_t & w1, uint32_t & bit_sh) {
         uint32_t first = (step + 1u) * uint32_t(coarse) + (bits - uint32_t(state));
         if (first >= bits) first -= bits;
         w0 = first >> 5;
         w1 = w0 + 1u;
         if (w1 == wc) w1 = 0u;
-        sh = first & 31u;
+        bit_sh = first & 31u;
     }
 
     __device__ __forceinline__ explicit WarpTileDecoder(uint32_t lane) {
-        init_win(lane, w0_lo, w1_lo, sh_lo);
-        init_win(lane + 32u, w0_hi, w1_hi, sh_hi);
+        uint32_t sh_hi_unused = 0u;
+        init_win(lane, w0_lo, w1_lo, sh);
+        init_win(lane + 32u, w0_hi, w1_hi, sh_hi_unused);
 
         const uint32_t phase = lane & 3u;
         if constexpr (!fine) {
@@ -144,17 +147,12 @@ struct WarpTileDecoder {
                 f_sh_a = i < 6u ? 3u * (i & 1u) : (i == 6u ? 6u : 7u);
                 f_sh_b = i == 6u ? 4u : 5u;
                 f_msk_a = i < 6u ? 0x07070707u : (i == 6u ? 0x03030303u : 0x01010101u);
-                f_msk_b = i < 6u ? 0u : (i == 6u ? 0x04040404u : 0x06060606u);
             }
         }
     }
 
-    // Decodes 8 weights per lane (4 for row g, 4 for row g+8) from one 16x16 tile.
-    // XorSign=true yields signed int8 weights (q ^ 0x80) ready for mma_s8 / cublasLt I8.
-    template<bool XorSign = true>
-    __device__ __forceinline__ void decode_tile(const uint32_t * __restrict__ tile, uint32_t lane,
-                                                uint32_t & q_lo, uint32_t & q_hi) const {
-        uint32_t cw, fw;
+    __device__ __forceinline__ void load_raw(const uint32_t * __restrict__ tile, uint32_t lane,
+                                             uint32_t & cw, uint32_t & fw) const {
         if constexpr (fine == 0) {
             cw = lane < wc ? __ldg(tile + lane) : 0u;
             fw = 0u;
@@ -167,11 +165,15 @@ struct WarpTileDecoder {
             cw = lane < wc ? __ldg(tile + lane) : 0u;
             fw = (wf == 32u || lane < wf) ? __ldg(tile + wc + lane) : 0u;
         }
+    }
 
+    template<bool XorSign = true>
+    __device__ __forceinline__ void decode_loaded(uint32_t cw, uint32_t fw,
+                                                  uint32_t & q_lo, uint32_t & q_hi) const {
         const uint32_t s_lo = __funnelshift_l(__shfl_sync(0xffffffffu, cw, w1_lo),
-                                              __shfl_sync(0xffffffffu, cw, w0_lo), sh_lo) >> (32 - state);
+                                              __shfl_sync(0xffffffffu, cw, w0_lo), sh) >> (32 - state);
         const uint32_t s_hi = __funnelshift_l(__shfl_sync(0xffffffffu, cw, w1_hi),
-                                              __shfl_sync(0xffffffffu, cw, w0_hi), sh_hi) >> (32 - state);
+                                              __shfl_sync(0xffffffffu, cw, w0_hi), sh) >> (32 - state);
 
         if constexpr (!fine) {
             const uint32_t x0 = s_lo * k0, x1 = s_hi * k0;
@@ -194,10 +196,11 @@ struct WarpTileDecoder {
                 fl0 = (__shfl_sync(0xffffffffu, fw, f_idx0_a) >> f_sh_a) & 0x0f0f0f0fu;
                 fl1 = (__shfl_sync(0xffffffffu, fw, f_idx0_a + 16u) >> f_sh_a) & 0x0f0f0f0fu;
             } else {
+                const uint32_t msk_b = 0x07070707u ^ f_msk_a;
                 fl0 = ((__shfl_sync(0xffffffffu, fw, f_idx0_a) >> f_sh_a) & f_msk_a) |
-                      ((__shfl_sync(0xffffffffu, fw, f_idx0_b) >> f_sh_b) & f_msk_b);
+                      ((__shfl_sync(0xffffffffu, fw, f_idx0_b) >> f_sh_b) & msk_b);
                 fl1 = ((__shfl_sync(0xffffffffu, fw, f_idx0_a + 12u) >> f_sh_a) & f_msk_a) |
-                      ((__shfl_sync(0xffffffffu, fw, f_idx0_b + 12u) >> f_sh_b) & f_msk_b);
+                      ((__shfl_sync(0xffffffffu, fw, f_idx0_b + 12u) >> f_sh_b) & msk_b);
             }
             q_lo = uint32_t(mul_coarse) * c0 + uint32_t(mul_fine) * fl0;
             q_hi = uint32_t(mul_coarse) * c1 + uint32_t(mul_fine) * fl1;
@@ -206,6 +209,30 @@ struct WarpTileDecoder {
             q_lo ^= 0x80808080u;
             q_hi ^= 0x80808080u;
         }
+    }
+
+    // Decodes 8 weights per lane (4 for row g, 4 for row g+8) from one 16x16 tile.
+    // XorSign=true yields signed int8 weights (q ^ 0x80) ready for mma_s8 / cublasLt I8.
+    template<bool XorSign = true>
+    __device__ __forceinline__ void decode_tile(const uint32_t * __restrict__ tile, uint32_t lane,
+                                                uint32_t & q_lo, uint32_t & q_hi) const {
+        uint32_t cw, fw;
+        load_raw(tile, lane, cw, fw);
+        decode_loaded<XorSign>(cw, fw, q_lo, q_hi);
+    }
+
+    // Decodes two 16x16 tiles while issuing both tiles' __ldg loads before the first __shfl_sync,
+    // doubling HBM memory-level parallelism on bandwidth-bound decode warps (bit-exact vs decode_tile).
+    template<bool XorSign = true>
+    __device__ __forceinline__ void decode_tile_pair(const uint32_t * __restrict__ tile0,
+                                                     const uint32_t * __restrict__ tile1, uint32_t lane,
+                                                     uint32_t & q0_lo, uint32_t & q0_hi,
+                                                     uint32_t & q1_lo, uint32_t & q1_hi) const {
+        uint32_t cw0, fw0, cw1, fw1;
+        load_raw(tile0, lane, cw0, fw0);
+        load_raw(tile1, lane, cw1, fw1);
+        decode_loaded<XorSign>(cw0, fw0, q0_lo, q0_hi);
+        decode_loaded<XorSign>(cw1, fw1, q1_lo, q1_hi);
     }
 };
 

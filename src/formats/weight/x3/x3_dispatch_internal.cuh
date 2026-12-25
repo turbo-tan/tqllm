@@ -13,6 +13,7 @@ namespace x3 {
 
 struct XwList;
 struct XwMoeList;
+struct XwPmoeList;
 
 // Legacy x3v / sq GEMV (x3_legacy_gemv.cu)
 template <int KH>
@@ -54,13 +55,17 @@ void x3_mul1_window_f32(const XwList& L, const half* x, float* y, int ldy, cudaS
 
 // Routed-expert window GEMV & prompt GEMV (x3_moe_window.cu; KH in {2, 3, 4, 5, 6, 7, 8, 10, 12})
 template <int KH>
-void x3_mul1_moe(const XwMoeList* L, int parts, int n, int rows, int cols, int kparts, __nv_bfloat16* y, int ldy,
-                 cudaStream_t stream);
+void x3_mul1_moe(const XwMoeList* L, int parts, int max_cols, int n, int rows, int cols, int kparts,
+                 __nv_bfloat16* ya, __nv_bfloat16* yb, cudaStream_t stream);
 template <int KH>
-void x3_mul1_pmoe(const XwMoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
+void x3_mul1_moe_warm();
+template <int KH>
+void x3_mul1_moe_preflight(int parts, int n, int cols, int kparts, cudaStream_t stream);
+template <int KH>
+void x3_mul1_pmoe(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
                   cudaStream_t stream);
 template <int KH>
-void x3_mul1_pmoe_wide(const XwMoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
+void x3_mul1_pmoe_wide(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
                        cudaStream_t stream);
 
 }  // namespace x3

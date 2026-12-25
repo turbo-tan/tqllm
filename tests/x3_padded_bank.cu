@@ -4,6 +4,7 @@
 // size (sized_slots.hpp): the bank takes the bytes the plan counts, and every expert sits in a slot that holds it.
 #include "device_caps.hpp"
 #include "host_expert_tier.hpp"
+#include "quant_kernels.cuh"
 #include "tq3_expert_cache.hpp"
 #include "x3_record.hpp"
 
@@ -103,6 +104,41 @@ int main() try {
             d.fmt->expert_matvec(d, da.p, yd.p, hidden, di.p, n, topk, true, st);
             check(cudaStreamSynchronize(st));
             take(yu, size_t(A) * ff); take(yd, size_t(A) * hidden);
+            {   // Also exercise expert_matvec_dedup on padded & sized-slot banks (must match expert_matvec bit-for-bit).
+                constexpr int DS = tqllm_cuda::kDedupStride, DC = tqllm_cuda::kDedupCols;
+                std::vector<int> h_gu, h_dn;
+                int ng = 0;
+                std::vector<int> open_at(size_t(S), -1);
+                for (int a = 0; a < A; ++a) {
+                    const int s_id = sl[size_t(a)];
+                    int & at = open_at[size_t(s_id)];
+                    if (at < 0 || h_gu[size_t(at) * DS + 1] == DC) {
+                        at = ng++;
+                        h_gu.resize(size_t(ng) * DS, 0);
+                        h_dn.resize(size_t(ng) * DS, 0);
+                        h_gu[size_t(at) * DS] = s_id;
+                        h_dn[size_t(at) * DS] = s_id;
+                    }
+                    const int c = h_gu[size_t(at) * DS + 1]++;
+                    h_dn[size_t(at) * DS + 1] = c + 1;
+                    h_gu[size_t(at) * DS + 2 + c] = a / topk;
+                    h_gu[size_t(at) * DS + 2 + DC + c] = a;
+                    h_dn[size_t(at) * DS + 2 + c] = a;
+                    h_dn[size_t(at) * DS + 2 + DC + c] = a;
+                }
+                Device<int> dgu(h_gu.size()), ddn(h_dn.size());
+                dgu.put(h_gu); ddn.put(h_dn);
+                check(cudaMemsetAsync(yu.p, 0xA5, size_t(A) * ff * 2, st));
+                check(cudaMemsetAsync(yd.p, 0xA5, size_t(A) * hidden * 2, st));
+                u.fmt->expert_matvec_dedup(u, dx.p, yu.p, ff, dgu.p, ng, st);
+                d.fmt->expert_matvec_dedup(d, da.p, yd.p, hidden, ddn.p, ng, st);
+                check(cudaStreamSynchronize(st));
+                const size_t base_u = out.size() - size_t(A) * (ff + hidden);
+                const auto du_h = yu.get(size_t(A) * ff), dd_h = yd.get(size_t(A) * hidden);
+                require(std::memcmp(du_h.data(), out.data() + base_u, size_t(A) * ff * 2) == 0 &&
+                        std::memcmp(dd_h.data(), out.data() + base_u + size_t(A) * ff, size_t(A) * hidden * 2) == 0,
+                        "padded bank expert_matvec_dedup differs from expert_matvec");
+            }
             std::vector<int> cnt(size_t(S), 0), grp(size_t(S) * size_t(A), 0);
             for (int a = 0; a < A; ++a) grp[size_t(sl[size_t(a)]) * size_t(A) + size_t(cnt[size_t(sl[size_t(a)])]++)] = a;
             Device<int> dg(grp.size());

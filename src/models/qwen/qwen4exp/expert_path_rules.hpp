@@ -73,8 +73,10 @@ inline ExpertFmtCaps expert_fmt_caps(ExpertFormatKind fmt, int cc) {
             c.is_gsq_q2 = true;
             c.has_matvec = c.has_dedup = true;
             break;
-        case ExpertFormatKind::Tq3_4s:
         case ExpertFormatKind::X3:
+            c.has_matvec = c.has_dedup = mma;
+            break;
+        case ExpertFormatKind::Tq3_4s:
         case ExpertFormatKind::Mxfp8:
             c.has_matvec = true;
             break;

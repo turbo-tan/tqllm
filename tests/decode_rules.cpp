@@ -1413,14 +1413,41 @@ int main() {
                   tqt_wide.down == (mma ? DownKernel::MatvecRot : DownKernel::Matvec),
                   "FullSlots TQT declines dedup at A>1024");
 
-            // GSQ_Q2_0 grouped GEMM at cols%64==0 vs X3 plain Matvec even at 65 rows; Waves switches between Dedup and Gemm
+            // GSQ_Q2_0 grouped GEMM at cols%64==0 vs X3 dedup (sm_80+ only; A <= 1024 boundary via full_slots_dedup_allowed)
             const auto gsq = expert_fmt_caps(ExpertFormatKind::GsqQ2, cc);
             const auto x3 = expert_fmt_caps(ExpertFormatKind::X3, cc);
+            check(x3.has_matvec == mma && x3.has_dedup == mma, "X3 expert capabilities gated on sm_80+ MMA");
+            check(full_slots_dedup_allowed(false, false, 128, 8) &&
+                  !full_slots_dedup_allowed(false, false, 128, 10) &&
+                  !full_slots_dedup_allowed(false, false, 1025, 1) &&
+                  !full_slots_dedup_allowed(true, false, 4, 8) &&
+                  !full_slots_dedup_allowed(false, true, 4, 8),
+                  "full_slots_dedup_allowed enforces A <= 1024 and excludes grouped GEMM");
             const auto gsq_65 = select_expert_path({ExpertDispatchMode::Fallback, gsq, gsq, gsq, true, 65, 1920, 768, true, false});
+            const auto x3_1 = select_expert_path({ExpertDispatchMode::FullSlots, x3, x3, x3, true, 1, 2048, 768,
+                                                  full_slots_dedup_allowed(false, false, 1, 8), false});
+            const auto x3_6 = select_expert_path({ExpertDispatchMode::FullSlots, x3, x3, x3, true, 6, 2048, 768,
+                                                  full_slots_dedup_allowed(false, false, 6, 8), false});
+            const auto x3_1024 = select_expert_path({ExpertDispatchMode::FullSlots, x3, x3, x3, true, 128, 2048, 768,
+                                                     full_slots_dedup_allowed(false, false, 128, 8), false});
             const auto x3_65 = select_expert_path({ExpertDispatchMode::Fallback, x3, x3, x3, true, 65, 2048, 768, true, false});
+            const auto x3_wide = select_expert_path({ExpertDispatchMode::FullSlots, x3, x3, x3, true, 128, 2048, 768,
+                                                     full_slots_dedup_allowed(false, false, 128, 10), false});
             check(gsq_65.gate == GateUpKernel::Gemm && gsq_65.down == DownKernel::Gemm &&
-                  x3_65.gate == GateUpKernel::Matvec && x3_65.down == DownKernel::Matvec,
-                  "GSQ_Q2 uses grouped GEMM at 65+ cols%64; X3 uses Matvec");
+                  x3_1.gate == GateUpKernel::Matvec && x3_1.down == DownKernel::Matvec &&
+                  x3_wide.gate == GateUpKernel::Matvec && x3_wide.down == DownKernel::Matvec &&
+                  !x3_wide.dedup_gu && !x3_wide.dedup_dn,
+                  "GSQ_Q2 uses grouped GEMM at 65+; X3 falls back to Matvec at rows=1 or A>1024");
+            if (mma) {
+                check(x3_6.gate == GateUpKernel::Dedup2 && x3_6.down == DownKernel::Dedup && x3_6.dedup_gu && x3_6.dedup_dn &&
+                      x3_1024.gate == GateUpKernel::Dedup2 && x3_1024.down == DownKernel::Dedup &&
+                      x3_65.gate == GateUpKernel::Dedup2 && x3_65.down == DownKernel::Dedup,
+                      "X3 sm_80+ uses Dedup2/Dedup for rows>1 up to A=1024");
+            } else {
+                check(!x3_6.dedup_gu && !x3_6.dedup_dn &&
+                      x3_65.gate == GateUpKernel::Sliced && x3_65.down == DownKernel::Sliced,
+                      "X3 Volta declines dedup and matvec");
+            }
             const auto w_dedup = select_expert_path({ExpertDispatchMode::Waves, k4, k4, k4, true, 128, 2048, 768, true, false});
             const auto w_gemm = select_expert_path({ExpertDispatchMode::Waves, k4, k4, k4, true, 512, 2048, 768, true, true});
             const auto w_iq4l_gemm = select_expert_path({ExpertDispatchMode::Waves, expert_fmt_caps(ExpertFormatKind::Iq4l, cc),

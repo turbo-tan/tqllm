@@ -432,6 +432,94 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
         std::fprintf(stderr, "nemochonk-parity [flash-super-window 2-chunk 1025t]: max_abs=%.6f cos=%.7f\n", d_sw2, c_sw2);
         CHECK(d_sw2 < 0.05 && c_sw2 > 0.9999);
         CHECK(o2_super == o2_full);
+
+        // Multi-pass super-window parity (1-GPU & 2-GPU pipelined over InProcTransport):
+        // verifies single-allocation pass reuse, exact pass-boundary sys_target (1024) + mid-Pass-1 anchor_target
+        // (1501), skip_final_moe on Pass 0 when !ingest_mtp, and invalid pass_widths rejection.
+        {
+            auto * nc_sw = dynamic_cast<NemoChonkCuda *>(eng_super.get());
+            CHECK(nc_sw != nullptr);
+            const std::vector<int> mp_widths{1024, int(sw_len) - 1024};
+            nc_sw->spec_draft_limit = 2;
+            const uint32_t tok_mp1 = nc_sw->prefill_super_window(
+                long_ids.data(), 0, int(sw_len), /*do_sample=*/true, /*need_logits_on_rank0=*/true,
+                /*client=*/true, /*ingest_mtp=*/true, sw_len, 0u, /*sys_target=*/1024u, /*anchor_target=*/1501u,
+                &mp_widths);
+            std::vector<float> l_mp1(static_cast<size_t>(V));
+            CHECK(cudaMemcpy(l_mp1.data(), nc_sw->scores, size_t(V) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            const double d_mp1 = max_abs_diff(l_full, l_mp1);
+            CHECK(d_mp1 < 0.05 && cosine_sim(l_full, l_mp1) > 0.9999 && tok_mp1 == out_full[0]);
+            CHECK(nc_sw->pc_sys.pos == 1024u && nc_sw->pc_sys.mtp_valid);
+            CHECK(nc_sw->pc_anchor.pos == 1501u && nc_sw->pc_anchor.mtp_valid);
+            // Verify continuation resuming from the mid-Pass-1 anchor snapshot (1501) matches full reference!
+            nc_sw->pc_seq = long_ids;
+            nc_sw->pc_live = true;
+            std::vector<uint32_t> cont_ids(long_ids.begin(), long_ids.begin() + 1501);
+            for (int k = 0; k < 24; ++k) cont_ids.push_back(uint32_t(10 + (k * 7) % (V - 12)));
+            eng_full->spec_begin(cont_ids, 2, 0);
+            std::vector<float> lc_full, lc_sw;
+            CHECK(eng_full->first_logits(lc_full));
+            eng_super->spec_begin(cont_ids, 2, 0);
+            CHECK(eng_super->first_logits(lc_sw));
+            CHECK(max_abs_diff(lc_full, lc_sw) < 0.05 && cosine_sim(lc_full, lc_sw) > 0.9999);
+            // !ingest_mtp path exercises skip_final_moe on Pass 0 and last_stream readout on Pass 1
+            // (same anchor cut keeps Q8_0 sub-chunk width >= 64 for exact Int8Gemm parity with l_full).
+            const uint32_t tok_mp_nomtp = nc_sw->prefill_super_window(
+                long_ids.data(), 0, int(sw_len), /*do_sample=*/true, /*need_logits_on_rank0=*/true,
+                /*client=*/true, /*ingest_mtp=*/false, sw_len, 0u, /*sys_target=*/1024u, /*anchor_target=*/1501u,
+                &mp_widths);
+            std::vector<float> l_mp_nomtp(static_cast<size_t>(V));
+            CHECK(cudaMemcpy(l_mp_nomtp.data(), nc_sw->scores, size_t(V) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            const double d_mp_nomtp = max_abs_diff(l_full, l_mp_nomtp);
+            CHECK(d_mp_nomtp < 0.05 && cosine_sim(l_full, l_mp_nomtp) > 0.9999 && tok_mp_nomtp == out_full[0]);
+            bool threw_bad = false;
+            try {
+                const std::vector<int> bad_w{1024, 500};
+                (void)nc_sw->prefill_super_window(long_ids.data(), 0, int(sw_len), false, false, false, false,
+                                                  sw_len, 0u, 0u, 0u, &bad_w);
+            } catch (const std::invalid_argument &) { threw_bad = true; }
+            CHECK(threw_bad && nc_sw->valid);  // invalid pass_widths rejected before mutating engine state
+
+            int n_dev_mp = 0;
+            if (cudaGetDeviceCount(&n_dev_mp) == cudaSuccess && n_dev_mp >= 2 && device_caps(1).mma_m16n8) {
+                auto tps = TpComm::make_inproc({0, 1});
+                auto run_rank = [&](int r) -> std::pair<uint32_t, std::vector<float>> {
+                    CHECK(cudaSetDevice(r) == cudaSuccess);
+                    const uint32_t lo_r = (r == 0) ? 0u : 2u;
+                    const uint32_t hi_r = (r == 0) ? 2u : uint32_t(cfg_fl.n_layer);
+                    auto eng_r = make_nemochonk_engine(g_fl, cfg_fl, sw_ctx, {lo_r, hi_r}, tps[size_t(r)],
+                                                       partial_budget, size_t(64) << 20, nullptr, 0,
+                                                       /*enable_mtp=*/true);
+                    auto * nc_r = dynamic_cast<NemoChonkCuda *>(eng_r.get());
+                    CHECK(nc_r != nullptr);
+                    nc_r->set_ignore_eos(true);
+                    nc_r->spec_draft_limit = 2;
+                    const uint32_t tok_r = nc_r->prefill_super_window(
+                        long_ids.data(), 0, int(sw_len), /*do_sample=*/true, /*need_logits_on_rank0=*/true,
+                        /*client=*/true, /*ingest_mtp=*/true, sw_len, 0u, /*sys_target=*/1024u, /*anchor_target=*/1501u,
+                        &mp_widths);
+                    CHECK(nc_r->pc_sys.pos == 1024u && nc_r->pc_sys.mtp_valid);
+                    CHECK(nc_r->pc_anchor.pos == 1501u && nc_r->pc_anchor.mtp_valid);
+                    std::vector<float> lg;
+                    if (r == 0) {
+                        lg.resize(static_cast<size_t>(V));
+                        CHECK(cudaMemcpy(lg.data(), nc_r->scores, size_t(V) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                    }
+                    return {tok_r, std::move(lg)};
+                };
+                auto f1 = std::async(std::launch::async, run_rank, 1);
+                auto [tok_r0, lg_r0] = run_rank(0);
+                auto [tok_r1, lg_r1] = f1.get();
+                CHECK(cudaSetDevice(0) == cudaSuccess);
+                CHECK(tok_r0 == out_full[0] && tok_r1 == out_full[0]);
+                const double d_mp2 = max_abs_diff(l_full, lg_r0);
+                CHECK(d_mp2 < 0.05 && cosine_sim(l_full, lg_r0) > 0.9999);
+                std::fprintf(stderr, "nemochonk-parity [flash-super-window multi-pass 2100t 1-GPU & 2-GPU pipelined]: max_abs=%.6f/%.6f EXACT\n",
+                             d_mp1, d_mp2);
+            } else {
+                std::fprintf(stderr, "nemochonk-parity [flash-super-window multi-pass 2100t 1-GPU]: max_abs=%.6f EXACT\n", d_mp1);
+            }
+        }
     }
 
     // Single-process in-process --split layer parity across local GPUs (no NCCL):

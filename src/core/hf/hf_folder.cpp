@@ -316,13 +316,13 @@ struct HfFolder::ShardMaps {
         return f;
     }
 
-    void read_into(const SafeTensor & t, char * dst, bool drop_pages = false) {
+    void read_into(const SafeTensor & t, char * dst, bool drop_pages = false, bool nontemporal = false) {
         if (!t.bytes) return;
         auto f = open(t.file);
         // Bypass OS page cache via O_DIRECT for large (>64 KiB) expert trellis slices under partial-RAM,
         // keeping tiny (<64 KiB) per-expert scale vectors (suh/svh) hot in page cache to cut NVMe IOPS by 3x.
         const bool direct = drop_pages && t.bytes >= 65536u;
-        const int64_t got = direct ? f->read_direct_at(dst, size_t(t.bytes), t.begin)
+        const int64_t got = direct ? f->read_direct_at(dst, size_t(t.bytes), t.begin, nontemporal)
                                    : f->read_at(dst, size_t(t.bytes), t.begin);
         if (got < 0 || uint64_t(got) != t.bytes)
             throw std::runtime_error("hf: short read from " + t.file);
@@ -394,7 +394,7 @@ struct HfFolder::ShardMaps {
                                 char * dst, bool drop_pages, const char * label) {
         if (!bytes) return;
         const bool direct = drop_pages && bytes >= 65536u;
-        const int64_t got = direct ? f->read_direct_at(dst, size_t(bytes), begin)
+        const int64_t got = direct ? f->read_direct_at(dst, size_t(bytes), begin, /*nontemporal=*/true)
                                    : f->read_at(dst, size_t(bytes), begin);
         if (got < 0 || uint64_t(got) != bytes)
             throw std::runtime_error(std::string("hf: short read from ") + label);
@@ -419,7 +419,8 @@ struct HfFolder::ShardMaps {
         const char * base = nullptr;
         if (!read_coalesced_direct(f, lo, hi, base)) return false;
         for (size_t i = 0; i < count; ++i) {
-            if (parts[i].bytes) std::memcpy(parts[i].dst, base + size_t(parts[i].begin - lo), size_t(parts[i].bytes));
+            if (parts[i].bytes)
+                tqllm::os::copy_nontemporal(parts[i].dst, base + size_t(parts[i].begin - lo), size_t(parts[i].bytes));
         }
         return true;
     }
@@ -427,8 +428,8 @@ struct HfFolder::ShardMaps {
     void write_x3_parts(const SafeTensor & tr, const SafeTensor & suh, const SafeTensor & svh,
                         char * dst_tr, char * dst_suh, char * dst_svh, bool drop_pages) {
         // Under partial-RAM (O_DIRECT), coalesce co-located (suh, svh, trellis) into ONE 4 KiB-aligned
-        // direct pread + memcpy: cuts cold single-expert latency ~1.5-2x and eliminates buffered page-cache
-        // readahead on small scale vectors.
+        // direct pread + copy_nontemporal: cuts cold single-expert latency ~1.5-2x and eliminates buffered
+        // page-cache readahead on small scale vectors.
         if (drop_pages && tr.bytes >= 65536u && tr.file == suh.file && suh.file == svh.file) {
             const DirectSlice parts[3] = {
                 {tr.begin, tr.bytes, dst_tr},
@@ -437,7 +438,7 @@ struct HfFolder::ShardMaps {
             };
             if (try_coalesced_direct(open(tr.file), parts, 3)) return;
         }
-        read_into(tr, dst_tr, drop_pages);
+        read_into(tr, dst_tr, drop_pages, /*nontemporal=*/true);
         read_into(suh, dst_suh, drop_pages);
         read_into(svh, dst_svh, drop_pages);
     }

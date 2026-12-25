@@ -378,6 +378,7 @@ public:
     }
 
     int local_ranks() const override { return g_->world; }
+    int local_downstream() const override { return g_->world - 1 - rank_; }
 
 private:
     struct PendingOp {
@@ -565,5 +566,6 @@ void TpComm::ctl_send(const void * buf, size_t bytes) { tr_->ctl_send(buf, bytes
 void TpComm::ctl_recv(void * buf, size_t bytes) { tr_->ctl_recv(buf, bytes); }
 void TpComm::ctl_all_gather(const void * mine, void * all, size_t bytes) { tr_->ctl_all_gather(mine, all, bytes); }
 int TpComm::local_ranks() const { return tr_->local_ranks(); }
+int TpComm::local_downstream() const { return tr_->local_downstream(); }
 
 }  // namespace tqllm
