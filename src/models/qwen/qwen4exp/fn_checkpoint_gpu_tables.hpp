@@ -76,7 +76,11 @@ inline void Checkpoint::prepare_gpu_ple(size_t keep_host) const {
     }
     if (!dev_ptr) {
         void * hp = nullptr;
-        if (cudaHostAlloc(&hp, v.size, cudaHostAllocMapped) != cudaSuccess || !hp) { (void) cudaGetLastError(); return; }
+        // a network drive, WSL or a driver that refuses the file's pages: a pinned copy (the RAM rule above counted it), else the CPU
+        const bool copied = cudaHostAlloc(&hp, v.size, cudaHostAllocMapped) == cudaSuccess && hp;
+        std::fprintf(stderr, "tqllm: per-layer token embedding: its file pages cannot be pinned here, %s\n",
+                     copied ? "using a pinned copy in RAM" : "the CPU reads it");
+        if (!copied) { (void) cudaGetLastError(); return; }
         guard.host_alloc = hp;
         const int nt = 8;
         std::vector<std::thread> th;
