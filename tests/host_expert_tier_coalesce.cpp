@@ -287,8 +287,41 @@ static void test_coalesced_tier_end_to_end() {
     }
 }
 
+// Qwen4-35B TQX_M: 11 layers of 1.32 MB experts, 29 of 1.45 MB. A tier of 525 blocks split by bytes gave the 11 layers 144
+// blocks, fewer than one layer call can miss (256): the server stopped at its warm-up ("tier too small").
+static void test_base_floor_per_class() {
+    std::vector<size_t> lb(40, 1454080);
+    for (int l : {0, 1, 2, 3, 4, 5, 6, 36, 37, 38, 39}) lb[size_t(l)] = 1323008;
+    const auto none = [](int, int, char *) {};
+    const auto fewest = [&](size_t bytes) {
+        std::vector<char> mem(1);  // the split only: no block is touched
+        tqllm::HostExpertTier t(40, 256, lb, mem.data(), bytes, none, 1);
+        size_t used = 0; for (int l : {0, 7}) used += size_t(t.class_active_blocks(l)) * t.block_bytes(l);
+        require(used <= bytes, "the classes' blocks stay inside the memory");
+        return std::min(t.class_active_blocks(0), t.class_active_blocks(7));
+    };
+    require(fewest(512 * size_t(1454080)) >= 256, "the smallest tier holds a whole layer of each size class");
+    require(fewest(900 * size_t(1454080)) >= 256, "a tier below the even split holds a whole layer of each size class");
+    // three sizes, one of them in a single layer (TQ_XS), and seven (Flash-Next IQ3_S): the least memory is a layer of each
+    for (const std::vector<size_t> & sizes : {std::vector<size_t>{1100, 1228, 1356}, {1475, 1675, 1825, 1925, 2125, 2275, 2600}}) {
+        std::vector<size_t> many(40, sizes[0]); std::copy(sizes.begin(), sizes.end(), many.end() - long(sizes.size()));
+        const size_t least = tqllm::HostExpertTier::least_bytes(many, 256);
+        std::vector<char> m(1);
+        tqllm::HostExpertTier t(40, 256, many, m.data(), least, none, 1), below(40, 256, many, m.data(), least - 1, none, 1);
+        int few = 1 << 30, few_below = 1 << 30;
+        for (int l = 0; l < 40; ++l) few = std::min(few, t.class_active_blocks(l)), few_below = std::min(few_below, below.class_active_blocks(l));
+        require(few == 256 && few_below < 256, "least_bytes is the smallest memory with a whole layer of every size class");
+    }
+    std::vector<char> mem(1);
+    const size_t big = 5000 * size_t(1454080);
+    tqllm::HostExpertTier t(40, 256, lb, mem.data(), big, none, 1);
+    const auto even = tqllm::HostExpertTier::class_blocks_for(lb, big);
+    require(t.class_active_blocks(0) == even[0] && t.class_active_blocks(7) == even[7], "a large tier keeps its split by bytes");
+}
+
 int main() {
     try {
+        test_base_floor_per_class();
         test_coalesce_and_class_blocks();
         test_pack_class_blocks_proportional_and_caps();
         test_trim_chunk_plan_and_small_host_caps();

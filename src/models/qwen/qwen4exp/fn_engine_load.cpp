@@ -326,8 +326,10 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         const int want = tqllm::flashnext::host_tier_blocks(avail, prompt_host + mtp_pack, ring, tqllm::flashnext::kHostTierReserve, mean,
                                                             uint64_t(c.layers) * uint64_t(c.experts), 2 * c.experts);
         size_t bytes = size_t(want) * mean;
+        const size_t least = std::max(size_t(2 * c.experts) * block, tqllm::HostExpertTier::least_bytes(layer_bytes, c.experts));
+        if (bytes < tqllm::HostExpertTier::least_bytes(layer_bytes, c.experts)) bytes = 0;  // no tier: experts go to the card as read
         while (bytes && cudaMallocHost(reinterpret_cast<void **>(&f.tier_mem), bytes) != cudaSuccess) {
-            (void) cudaGetLastError(); bytes = bytes / 8 * 7; if (bytes < size_t(2 * c.experts) * block) bytes = 0;
+            (void) cudaGetLastError(); bytes = bytes / 8 * 7; if (bytes < least) bytes = 0;
         }
         int blocks = bytes ? tqllm::HostExpertTier::blocks_for(layer_bytes, bytes) : 0;
         if (blocks > 0) {

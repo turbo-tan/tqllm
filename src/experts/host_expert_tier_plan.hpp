@@ -384,6 +384,24 @@ inline std::vector<int> host_tier_pack_class_blocks(size_t bytes, const std::vec
     return blocks;
 }
 
+// Base memory split over the size classes by bytes, but no class below `floor_blocks` (one layer's experts: a layer call can
+// miss them all) when `bytes` holds that many of each. Without the floor a class of few layers got too few blocks for a miss.
+inline std::vector<int> host_tier_base_class_blocks(size_t bytes, const std::vector<size_t> & sizes,
+                                                    std::vector<size_t> counts, int floor_blocks) {
+    auto even = host_tier_pack_class_blocks(bytes, sizes, counts);
+    size_t floors = 0;
+    for (size_t k = 0; k < sizes.size() && k < counts.size(); ++k) if (counts[k]) floors += sizes[k] * size_t(std::max(0, floor_blocks));
+    if (floors > bytes) return even;
+    std::vector<int> fixed(even.size(), 0);
+    for (size_t k = 0; k < even.size(); ) {  // a class raised to the floor leaves less for the others: look again from the first
+        if (!counts[k] || even[k] >= floor_blocks) { ++k; continue; }
+        fixed[k] = floor_blocks; counts[k] = 0; bytes -= sizes[k] * size_t(floor_blocks);
+        even = host_tier_pack_class_blocks(bytes, sizes, counts); k = 0;
+    }
+    for (size_t k = 0; k < even.size(); ++k) even[k] += fixed[k];
+    return even;
+}
+
 struct HostTierTrimResult {
     size_t chunk_bytes = 0;
     int elastic_chunks = 0;
