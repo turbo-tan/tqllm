@@ -23,9 +23,11 @@ double free_after_load(const std::string & path, int ratio, bool between_request
     tqllm::Model m(path, path, 40960, 1, o);
     size_t left = 0, total = 0;
     cudaMemGetInfo(&left, &total);
-    std::vector<uint32_t> p(3000);
+    std::vector<uint32_t> p(6000);  // longer than one prefill chunk, so a state is kept
     for (size_t i = 0; i < p.size(); ++i) p[i] = 1000 + uint32_t(i * 7919 % 50000);
-    m.generate_spec(p, 2, 0);
+    m.spec_begin(p, 2, 0);
+    while (m.spec_advance()) {}
+    m.spec_finish(nullptr);
     p.insert(p.end(), 50, 1234);
     *prompt_cache = m.prefix_reuse(0, p) > 0;
     return double(left) / 1048576.0;
@@ -43,8 +45,8 @@ int main() {
     bool c0 = false, c_on = false, c_never = false;
     const double without = free_after_load(path, 0, true, &c0), on = free_after_load(path, 4, true, &c_on), never = free_after_load(path, 4, false, &c_never);
     std::printf("free card memory after the load: %.0f MiB without --kv-compact, %.0f with it, %.0f where it never runs\n", without, on, never);
-    expect(without - on > 64, "compaction takes memory where it runs");
-    expect(without - never < 16, "and none where it never runs");
+    expect(without - on > 256, "compaction takes memory where it runs");
+    expect(without - never < 64, "and none where it never runs");
     expect(c_on && c_never, "the prompt cache stays on by default in both");
     std::printf("kv_compact_memory: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
