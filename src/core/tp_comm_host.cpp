@@ -328,6 +328,7 @@ public:
     }
     void ctl_all_gather(const void * mine, void * all, size_t bytes) override { ctl->all_gather(mine, all, bytes); }
     int local_ranks() const override { return ctl->local_ranks(); }
+    int local_downstream() const override { return ctl->local_downstream(); }
 
 private:
     int rank_ = 0, world_ = 1;

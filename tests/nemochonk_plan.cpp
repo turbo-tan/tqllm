@@ -1551,6 +1551,142 @@ int main() {
               "nemochonk_plan: shared fitq::v2_expert_flat_extra_bytes covers down splits=2");
     }
 
+    // Linux /proc/buddyinfo THP parser, defrag mode parser, THP policy, and HostTier attach reserve helpers.
+    {
+        // Defrag sysfs mode parser: distinguishes Async, Madvise, and Always (fail-closed on unknown/empty).
+        check(nemochonk_parse_thp_defrag("[always] defer defer+madvise madvise never\n") == NemoChonkThpDefrag::Always,
+              "thp_defrag: [always] is Always");
+        check(nemochonk_parse_thp_defrag("always defer defer+madvise [madvise] never\n") == NemoChonkThpDefrag::Madvise,
+              "thp_defrag: [madvise] is Madvise");
+        check(nemochonk_parse_thp_defrag("always defer [defer+madvise] madvise never\n") == NemoChonkThpDefrag::Madvise,
+              "thp_defrag: [defer+madvise] is Madvise");
+        check(nemochonk_parse_thp_defrag("always [defer] defer+madvise madvise never\n") == NemoChonkThpDefrag::Async,
+              "thp_defrag: [defer] is Async");
+        check(nemochonk_parse_thp_defrag("always defer defer+madvise madvise [never]\n") == NemoChonkThpDefrag::Async,
+              "thp_defrag: [never] is Async");
+        check(nemochonk_parse_thp_defrag("") == NemoChonkThpDefrag::Always, "thp_defrag: empty fails closed to Always");
+        check(nemochonk_parse_thp_defrag("unrecognized") == NemoChonkThpDefrag::Always,
+              "thp_defrag: malformed fails closed to Always");
+        check(nemochonk_parse_thp_sync_defrag("[always] defer defer+madvise madvise never\n") &&
+              nemochonk_parse_thp_sync_defrag("always defer defer+madvise [madvise] never\n") &&
+              nemochonk_parse_thp_sync_defrag("always defer [defer+madvise] madvise never\n") &&
+              !nemochonk_parse_thp_sync_defrag("always [defer] defer+madvise madvise never\n") &&
+              !nemochonk_parse_thp_sync_defrag("always defer defer+madvise madvise [never]\n"),
+              "thp_sync_defrag: matches non-Async modes");
+
+        const char * sample =
+            "Node 0, zone      DMA      1 1 1 1 1 1 1 1 0 1 2 \r\n"
+            "Node 0, zone    DMA32   4159 3799 3112 2063 998 693 547 303 273 10 5 \r\n"
+            "Node 0, zone   Normal   100 50 40 30 20 10 5 4 3 100 50 \n"
+            "Node 0, zone  Movable   0 0 0 0 0 0 0 0 0 500 500 \n"
+            "Node 1, zone   Normal   0 0 0 0 0 0 0 0 0 20 0\n"
+            "Node 1, zone  HighMem   0 0 0 0 0 0 0 0 0 0 5";
+        const auto b4k = nemochonk_parse_buddyinfo_thp_bytes(sample, 4096u);
+        // DMA & Movable excluded; DMA32: 40MiB; N0 Normal: 400MiB; N1 Normal: 40MiB; N1 HighMem: 20MiB -> 500 MiB.
+        check(b4k.has_value() && *b4k == (uint64_t(500) << 20),
+              "buddyinfo 4KiB: excludes DMA/Movable, sums multi-node DMA32/Normal/HighMem with CRLF/no-EOF-NL");
+        // Valid zero-free buddyinfo returns optional(0), distinct from nullopt.
+        const auto bzero = nemochonk_parse_buddyinfo_thp_bytes("Node 0, zone Normal 1 2 3 4 5 6 7 8 9 0 0\n", 4096u);
+        check(bzero.has_value() && *bzero == 0u, "buddyinfo: valid zero-free Normal returns optional(0)");
+        // 64 KiB page kernel with matching 512 MiB PMD THP size (min_order = 13).
+        const char * s64 = "Node 0, zone Normal 1 1 1 1 1 1 1 1 1 1 1 1 1 2 1\n";
+        const auto b64 = nemochonk_parse_buddyinfo_thp_bytes(s64, 65536u, uint64_t(512) << 20);
+        check(b64.has_value() && *b64 == (uint64_t(2048) << 20),
+              "buddyinfo 64KiB/512MiB: min_order=13 sums 2*512MiB + 1*1024MiB = 2048MiB");
+        // Malformed, substring, truncated, DMA/Movable-only, glued garbage, and invalid page sizes -> nullopt.
+        check(!nemochonk_parse_buddyinfo_thp_bytes("", 4096u).has_value(), "buddyinfo: empty -> nullopt");
+        check(!nemochonk_parse_buddyinfo_thp_bytes("timezone UTC\n", 4096u).has_value(),
+              "buddyinfo: substring 'zone' rejected");
+        check(!nemochonk_parse_buddyinfo_thp_bytes("Node 0, zone Normal\n", 4096u).has_value(),
+              "buddyinfo: truncated after zone -> nullopt");
+        check(!nemochonk_parse_buddyinfo_thp_bytes("Node 0, zone Normal 100 50 40\n", 4096u).has_value(),
+              "buddyinfo: truncated before min_order -> nullopt");
+        check(!nemochonk_parse_buddyinfo_thp_bytes("Node 0, zone Normal 0 0 0 0 0 0 0 0 0 100x 50\n", 4096u).has_value(),
+              "buddyinfo: glued non-digit token rejected");
+        check(!nemochonk_parse_buddyinfo_thp_bytes("Node 0, zone DMA 1 1 1 1 1 1 1 1 0 1 2\n", 4096u).has_value(),
+              "buddyinfo: DMA-only -> nullopt");
+        check(!nemochonk_parse_buddyinfo_thp_bytes("Node 0, zone Movable 1 1 1 1 1 1 1 1 0 10 20\n", 4096u).has_value(),
+              "buddyinfo: Movable-only -> nullopt");
+        check(!nemochonk_parse_buddyinfo_thp_bytes(sample, 0u).has_value(), "buddyinfo: page_bytes=0 rejected");
+        check(!nemochonk_parse_buddyinfo_thp_bytes(sample, 3000u).has_value(), "buddyinfo: non-pow2 page_bytes rejected");
+        check(!nemochonk_parse_buddyinfo_thp_bytes(sample, uint64_t(4) << 20).has_value(),
+              "buddyinfo: page_bytes > thp_bytes rejected");
+        // Saturation on huge count.
+        const auto bsat = nemochonk_parse_buddyinfo_thp_bytes(
+            "Node 0, zone Normal 0 0 0 0 0 0 0 0 0 999999999999999999999999 1\n", 4096u);
+        check(bsat.has_value() && *bsat == std::numeric_limits<uint64_t>::max(),
+              "buddyinfo: huge count saturates cleanly");
+
+        constexpr uint64_t kChunk = uint64_t(512) << 20;
+        constexpr uint64_t kRes = uint64_t(11) << 30;
+        constexpr uint64_t kTot = uint64_t(126) << 30;
+        constexpr uint64_t kBuddyReq = kChunk + (uint64_t(2) << 30);
+        constexpr uint64_t kAvailReq = kRes + kChunk + (uint64_t(4) << 30);
+        // sync_defrag=false positive case & exact boundaries.
+        check(nemochonk_should_use_thp(kChunk, kRes, kAvailReq, kTot, false, std::nullopt),
+              "should_use_thp: sync_defrag=false passes at exact reserve+chunk+4GiB");
+        check(!nemochonk_should_use_thp(kChunk, kRes, kAvailReq - 1u, kTot, false, std::nullopt),
+              "should_use_thp: fails 1 byte below reserve+chunk+4GiB");
+        // sync_defrag=true: avail >= total/2 still allows THP even when buddyinfo free_thp_bytes == 0
+        // (e.g., freshly copied/downloaded model sitting in clean reclaimable page cache).
+        check(nemochonk_should_use_thp(kChunk, kRes, uint64_t(115) << 30, kTot, true, uint64_t(0)),
+              "should_use_thp: clean-cache host (115/126 GiB avail, free_thp=0) keeps THP");
+        check(nemochonk_should_use_thp(kChunk, kRes, kTot / 2u, kTot, true, uint64_t(0)),
+              "should_use_thp: exact 50% RAM with free_thp=0 keeps THP");
+        // sync_defrag=true below 50% RAM: buddyinfo widens the rule at exact chunk+2GiB.
+        check(nemochonk_should_use_thp(kChunk, kRes, uint64_t(45) << 30, kTot, true, kBuddyReq),
+              "should_use_thp: buddyinfo passes at exact chunk+2GiB below 50% RAM");
+        check(!nemochonk_should_use_thp(kChunk, kRes, uint64_t(45) << 30, kTot, true, kBuddyReq - 1u),
+              "should_use_thp: buddyinfo fails 1 byte below chunk+2GiB below 50% RAM");
+        // sync_defrag=true without buddyinfo (50% RAM rule).
+        check(!nemochonk_should_use_thp(kChunk, kRes, kTot / 2u - 1u, kTot, true, std::nullopt),
+              "should_use_thp: without buddyinfo rejects 1 byte below 50% RAM");
+        check(nemochonk_should_use_thp(kChunk, kRes, kTot / 2u, kTot, true, std::nullopt),
+              "should_use_thp: without buddyinfo passes at exact 50% RAM");
+        // Host size, chunk size, non-2MiB PMD THP size, and overflow boundaries.
+        check(!nemochonk_should_use_thp(kChunk, kRes, uint64_t(28) << 30, uint64_t(32) << 30, false),
+              "should_use_thp: disabled on <= 32 GiB hosts");
+        check(nemochonk_should_use_thp(uint64_t(2) << 20, kRes, uint64_t(28) << 30, (uint64_t(32) << 30) + 1u, false),
+              "should_use_thp: enabled above 32 GiB at exact 2 MiB chunk");
+        check(!nemochonk_should_use_thp((uint64_t(2) << 20) - 1u, kRes, uint64_t(64) << 30, kTot, false),
+              "should_use_thp: rejects chunk < 2 MiB");
+        check(!nemochonk_should_use_thp(kChunk, kRes, uint64_t(64) << 30, kTot, false, std::nullopt, uint64_t(512) << 20),
+              "should_use_thp: rejects non-2MiB kernel hpage_pmd_size");
+        check(!nemochonk_should_use_thp(kChunk, std::numeric_limits<uint64_t>::max(), kTot, kTot, false),
+              "should_use_thp: overflow-safe on UINT64_MAX reserve");
+
+        // Attach reserve: exact boundaries, multi-downstream, per-rank prompt headroom on 64 GiB 3-4 GPU hosts, saturation.
+        constexpr size_t kChunkSz = size_t(512) << 20;
+        constexpr size_t kResSz = size_t(11) << 30;
+        constexpr size_t kRes64 = size_t(5900) << 20;  // ~5.76 GiB (9% of 64 GiB)
+        check(nemochonk_host_tier_attach_reserve(kResSz, kChunkSz, false, 0, 2, 1) == kResSz,
+              "attach_reserve: 1-GPU uses exact reserve_bytes");
+        check(nemochonk_host_tier_attach_reserve(kResSz, kChunkSz, false, 0, 2, 2) == kResSz,
+              "attach_reserve: 2-GPU 128 GiB final rank keeps exact reserve_bytes (11 GiB > 5 GiB floor)");
+        check(nemochonk_host_tier_attach_reserve(kResSz, kChunkSz, false, 1, 2, 2) == kResSz + 3u * kChunkSz,
+              "attach_reserve: 1 downstream rank reserves (min_viable + 1) * chunk");
+        check(nemochonk_host_tier_attach_reserve(kResSz, kChunkSz, false, 3, 2, 4) == kResSz + 9u * kChunkSz,
+              "attach_reserve: 3 downstream ranks (4-GPU 128 GiB Rank 0) reserves 3 * (min_viable + 1) * chunk");
+        check(nemochonk_host_tier_attach_reserve(kRes64, kChunkSz, false, 0, 2, 3) == (size_t(7680) << 20),
+              "attach_reserve: 3-GPU 64 GiB final rank preserves 2.5 GiB/rank (7.5 GiB) prompt headroom");
+        check(nemochonk_host_tier_attach_reserve(kRes64, kChunkSz, false, 0, 2, 4) == (size_t(10) << 30),
+              "attach_reserve: 4-GPU 64 GiB final rank preserves 2.5 GiB/rank (10 GiB) prompt headroom");
+        check(nemochonk_host_tier_attach_reserve(kRes64, kChunkSz, true, 0, 2, 4) == (size_t(10) << 30) + kChunkSz,
+              "attach_reserve: 4-GPU 64 GiB post-first-fit keeps 1-chunk hysteresis above 10 GiB floor");
+        check(nemochonk_host_tier_attach_reserve(kResSz, kChunkSz, false, 2, 0, 3) == kResSz + 2u * kChunkSz,
+              "attach_reserve: min_viable=0 still reserves 1 chunk per downstream rank");
+        check(nemochonk_host_tier_attach_reserve(kResSz, 0u, false, 2, 2, 4) == kResSz,
+              "attach_reserve: chunk_bytes=0 returns reserve_bytes");
+        check(nemochonk_host_tier_attach_reserve(kResSz, kChunkSz, true, 3, 2, 4) == kResSz + kChunkSz,
+              "attach_reserve: post-first-fit keeps 1-chunk hysteresis regardless of rem_downstream");
+        check(nemochonk_host_tier_attach_reserve(std::numeric_limits<size_t>::max() - 10u, kChunkSz, true, 0, 2, 1) ==
+                  std::numeric_limits<size_t>::max(),
+              "attach_reserve: saturates cleanly on overflow");
+        check(nemochonk_host_tier_attach_reserve(kRes64, kChunkSz, false, 0, 2, std::numeric_limits<size_t>::max()) ==
+                  std::numeric_limits<size_t>::max(),
+              "attach_reserve: saturates cleanly on huge local_ranks");
+    }
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;

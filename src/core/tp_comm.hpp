@@ -37,6 +37,7 @@ public:
     // every rank's `bytes` in rank order into `all` (world x bytes), on every rank
     void ctl_all_gather(const void * mine, void * all, size_t bytes);
     int local_ranks() const;  // ranks on this machine (they share its RAM)
+    int local_downstream() const;  // ranks > rank() on this machine
     struct Transport;
 private:
     TpComm(int rank, int world, std::unique_ptr<Transport> tr);
