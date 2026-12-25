@@ -1421,6 +1421,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                              double(spans[0].second - spans[0].first) * per_token / 1048576.0, room / 1048576.0);
             }
         }
+        if (planned && f_.cp->run.small_card && !all_res) {
+            const size_t fr = free_now() + (T > chunk && f_.mtp_cache ? f_.mtp_cache->stats().device_bytes : 0);  // cleared below
+            tqllm::count_short_chunk_scratch(plan, arena_req, sh, std::min(T, chunk), fr, fr + banks_total - banks_total / 64);  // a lent bank frees a little less
+        }
         // small cards release every bank for a multi-chunk prompt: a kept bank grows by its misses during the prompt
         // (slots=auto banks start below their cap) and OOMed at "expert bank upload ... 54 MiB free"
         const bool borrow_all = tqllm::flashnext::small_card_borrows_all_banks(
@@ -1577,6 +1581,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
         mem_note("residual host buffer ready"); stamp("KV + residual host buffer ready");
         if ((turn ? turn_lm : T >= 256) && chunk >= 256) arena_resize(arena_req);  // layer-major prefill; decode shrinks it again
+        g_arena_overflow.reset();
         stamp("KV + arena ready");
         mem_note("prefill arena ready");
         S().model_->keep_embeddings = kv_inline && P <= 262144 && (host_res || T >= kLayerMajorChunkMin) && (!checkpoint.gpu_embd_q5k() || !cur_imgs.empty());
@@ -1854,6 +1859,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         mem_note("after MTP catch-up");
         if (tqllm::debug_cstr("profile_req")) std::fprintf(stderr, "tqllm: req +%.3f s after MTP catch-up\n", std::chrono::duration<double>(pclk::now() - p0).count());
     }
+    g_arena_overflow.last_prompt = g_arena_overflow.high.load();
+    if (tqllm::debug_on("mem")) std::fprintf(stderr, "LEDGER scratch past the arena: %.0f MB\n", g_arena_overflow.last_prompt.load() / 1048576.0);
     if (kPrefillLog) std::fprintf(stderr, "tqllm: prefill %d tokens %.1f s: trunk %.1f s (QSA %.1f s), MTP catch-up %.1f s\n", P,
         std::chrono::duration<double>(pclk::now() - p0).count(), trunk_ms / 1000, f_.cp->rt.qsa_ms / 1000, mtp_ms / 1000);
     if (!host_res && kv_inline) {  // a turn prompt in one chunk: the whole MTP layer for its last position

@@ -244,24 +244,31 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     if (wb && (ple_layer || hp != 2)) { residual = std::make_unique<Device<float>>(size_t(width) * n); tqllm_cuda::wide_unpack(wb, residual->p, int64_t(width) * n, nullptr); }
     const __nv_bfloat16 * res_b = wb && !ple_layer && hp == 2 ? wb : nullptr;
     if (ple_layer) {
-        Device<float> key(size_t(width) * n), value(size_t(h) * n), kn(key.count), qn(key.count), gates(size_t(c.hc) * n), gated(key.count);
+        // half the wide rows it had (seven of its own; 2,169 tokens: 918 MB of scratch, 722 now): norm and combined are not
+        // written before this block ends, and gated / pn / conv go into the rows of key / kn / qn, each read for the last time
+        const size_t wide = size_t(width) * n;
+        const bool own_rows = wb != nullptr;  // an fp32 copy made above: the result goes back into it
+        std::unique_ptr<Device<float>> out; if (!own_rows) out = std::make_unique<Device<float>>(wide);
+        ArenaMark ple_scratch;
+        Device<float> value(size_t(h) * n), gates(size_t(c.hc) * n);
+        float * key = norm.p, * kn = combined.p, * gated = key, * pn = kn;
         {
             const Checkpoint::SharedInput shared_in(cp, ple_rows, size_t(n) * h);
-            cp.project(prefix + "ple_key.weight", ple_rows, key.p, h, width, n);
+            cp.project(prefix + "ple_key.weight", ple_rows, key, h, width, n);
             cp.project(prefix + "ple_value.weight", ple_rows, value.p, h, h, n);
         }
-        tqllm_cuda::hc_norm(key.p, cp.dense_device(prefix + "ple_norm_key.weight"), kn.p, h, c.hc, n, float(cp.epsilon), nullptr);
-        tqllm_cuda::hc_norm(residual->p, cp.dense_device(prefix + "ple_norm_query.weight"), qn.p, h, c.hc, n, float(cp.epsilon), nullptr);
-        tqllm_cuda::ple_gate(kn.p, qn.p, gates.p, h, c.hc, n, nullptr);
-        tqllm_cuda::ple_broadcast(value.p, gates.p, gated.p, h, c.hc, n, nullptr);
+        Device<float> query(wide);
+        float * qn = query.p, * conv = qn;
+        tqllm_cuda::hc_norm(key, cp.dense_device(prefix + "ple_norm_key.weight"), kn, h, c.hc, n, float(cp.epsilon), nullptr);
+        tqllm_cuda::hc_norm(residual->p, cp.dense_device(prefix + "ple_norm_query.weight"), qn, h, c.hc, n, float(cp.epsilon), nullptr);
+        tqllm_cuda::ple_gate(kn, qn, gates.p, h, c.hc, n, nullptr);
+        tqllm_cuda::ple_broadcast(value.p, gates.p, gated, h, c.hc, n, nullptr);
         const int hist = (c.ple_kernel - 1) * c.ple.ngram;
-        Device<float> pn(key.count), conv(key.count);
-        auto out = std::make_unique<Device<float>>(key.count);
-        tqllm_cuda::hc_norm(gated.p, cp.dense_device(prefix + "ple_norm_conv.weight"), pn.p, h, c.hc, n, float(cp.epsilon), nullptr);
+        tqllm_cuda::hc_norm(gated, cp.dense_device(prefix + "ple_norm_conv.weight"), pn, h, c.hc, n, float(cp.epsilon), nullptr);
         auto ple_state = [&](DecodeModel & m, int off, int nn) {  // the conv history is per sequence
             if (!m.ple_past[sl]) { PersistentAlloc keep; m.ple_past[sl] = std::make_unique<Device<float>>(size_t(hist) * width); ck_zero(*m.ple_past[sl]); }
             Device<float> next(m.ple_past[sl]->count);
-            const size_t rows = size_t(nn) * width; const float * pseg = pn.p + size_t(off) * width;
+            const size_t rows = size_t(nn) * width; const float * pseg = pn + size_t(off) * width;
             if (m.spec) {
                 PersistentAlloc keep;
                 if (!m.ple_old[sl]) m.ple_old[sl] = std::make_unique<Device<float>>(m.ple_past[sl]->count);
@@ -271,9 +278,9 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             }
             if (d_par && !segs) {
                 tqllm_cuda::ple_conv_tree(pseg, m.ple_past[sl]->p, cp.dense_device(prefix + "ple_conv1d.weight"), d_par,
-                                          conv.p + size_t(off) * width, width, nn, c.ple_kernel, c.ple.ngram, nullptr);
+                                          conv + size_t(off) * width, width, nn, c.ple_kernel, c.ple.ngram, nullptr);
             } else {
-                tqllm_cuda::ple_conv(pseg, m.ple_past[sl]->p, cp.dense_device(prefix + "ple_conv1d.weight"), conv.p + size_t(off) * width, next.p,
+                tqllm_cuda::ple_conv(pseg, m.ple_past[sl]->p, cp.dense_device(prefix + "ple_conv1d.weight"), conv + size_t(off) * width, next.p,
                                      width, nn, c.ple_kernel, c.ple.ngram, nullptr);
                 ck_copy(*m.ple_past[sl], next);
             }
@@ -288,7 +295,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             pseqs.count = int(segs->size());
             for (size_t i = 0; i < segs->size(); ++i) {
                 const auto & sg = (*segs)[i]; DecodeModel & m = *sg.m;
-                const size_t rows = size_t(sg.n) * width; const float * pseg = pn.p + size_t(sg.off) * width;
+                const size_t rows = size_t(sg.n) * width; const float * pseg = pn + size_t(sg.off) * width;
                 {
                     PersistentAlloc keep;
                     if (!m.ple_past[sl]) { m.ple_past[sl] = std::make_unique<Device<float>>(size_t(hist) * width); ck_zero(*m.ple_past[sl]); }
@@ -303,10 +310,10 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                 pseqs.hist[i] = m.ple_old[sl]->p; pseqs.next[i] = m.ple_past[sl]->p;
             }
             tqllm_cuda::scatter_copy(ple_saves.data(), int(ple_saves.size()), nullptr);
-            tqllm_cuda::ple_conv_multi(pn.p, pseqs, cp.dense_device(prefix + "ple_conv1d.weight"), conv.p, width, c.ple_kernel, c.ple.ngram, nullptr);
+            tqllm_cuda::ple_conv_multi(pn, pseqs, cp.dense_device(prefix + "ple_conv1d.weight"), conv, width, c.ple_kernel, c.ple.ngram, nullptr);
         } else if (segs) for (const auto & sg : *segs) ple_state(*sg.m, sg.off, sg.n);
         else ple_state(*this, 0, n);
-        tqllm_cuda::ple_apply(residual->p, gated.p, conv.p, out->p, int(out->count), nullptr); residual = std::move(out);
+        tqllm_cuda::ple_apply(residual->p, gated, conv, own_rows ? residual->p : out->p, int(wide), nullptr); if (out) residual = std::move(out);
     if (!capturing) layer_dump(layer, "after_ple", residual->p, size_t(width) * n);
     }
     // the norms write their BF16 image for the mixer's BF16 projections (no f32 -> bf16 passes); prefill sub-chunks of more
