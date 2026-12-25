@@ -8,6 +8,7 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -104,8 +105,18 @@ void MappedFile::advise_willneed(size_t, size_t) const noexcept {}
 MappedFile::SharedPages MappedFile::shared_pages(size_t offset, size_t bytes) const noexcept {
     if (!bytes || offset > size_ || bytes > size_ - offset) return {};
     const size_t page = page_size(), start = offset / page * page, len = (offset - start + bytes + page - 1) / page * page;
-    // a file view is shared already: the same pages, owned by this MappedFile
-    return {std::shared_ptr<const char>(std::shared_ptr<void>(), data_ + start), len, data_ + offset};
+    // a view of its own, which outlives this MappedFile and its handles; views start on the allocation granularity (64 KB),
+    // which is coarser than a page, and must not reach past the end of the file
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const size_t from = start / info.dwAllocationGranularity * info.dwAllocationGranularity;
+    const void * view = MapViewOfFile(impl_->mapping, FILE_MAP_READ, DWORD(uint64_t(from) >> 32), DWORD(from & 0xffffffffu), std::min(start + len, size_) - from);
+    if (!view) return {};
+    try {
+        const std::shared_ptr<const void> owner(view, [](const void * v) { UnmapViewOfFile(v); });
+        const char * base = static_cast<const char *>(view) + (start - from);
+        return {std::shared_ptr<const char>(owner, base), len, base + (offset - start)};
+    } catch (...) { return {}; }  // shared_ptr has unmapped it
 }
 
 struct ReadFile::Impl { HANDLE file = INVALID_HANDLE_VALUE; };

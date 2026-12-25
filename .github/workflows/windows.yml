@@ -76,12 +76,15 @@ jobs:
       - name: Configure (CPU only)
         shell: pwsh
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTQLLM_CUDA=OFF -DTQLLM_CPU=ON -DBUILD_TESTING=ON
-      - name: Build tqserve and test-cpu-backend
+      - name: Build tqserve and the tests
         shell: pwsh
-        run: cmake --build build --target tqserve test-cpu-backend
+        run: cmake --build build --target tqserve test-cpu-backend test-shared-pages
       - name: test-cpu-backend
         shell: pwsh
         run: .\build\test-cpu-backend.exe
+      - name: test-shared-pages
+        shell: pwsh
+        run: .\build\test-shared-pages.exe
 
   windows-msvc:
     # Native build with MSVC + nvcc, as docs/guides/windows.md: a POSIX-only header or a GCC-only attribute in code that

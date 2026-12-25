@@ -189,6 +189,11 @@ add_executable(test-ctl-star tests/ctl_star.cpp src/core/ctl_star.cpp)  # multi-
 target_link_libraries(test-ctl-star PRIVATE Threads::Threads $<$<BOOL:${WIN32}>:ws2_32>)
 add_test(NAME ctl-star COMMAND test-ctl-star)
 set_tests_properties(ctl-star PROPERTIES LABELS cpu)
+add_executable(test-shared-pages tests/shared_pages.cpp ${TQLLM_OS_SOURCE})  # pinned file pages outlive the file object (all systems)
+target_include_directories(test-shared-pages PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(test-shared-pages PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+add_test(NAME shared-pages COMMAND test-shared-pages)
+set_tests_properties(shared-pages PROPERTIES LABELS cpu)
 add_executable(test-lockstep tests/lockstep.cpp)  # multi-GPU layer split: rank 1 makes rank 0's engine calls
 target_include_directories(test-lockstep PRIVATE include)
 add_test(NAME lockstep COMMAND test-lockstep)
