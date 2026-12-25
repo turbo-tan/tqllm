@@ -126,7 +126,7 @@ int DecodeModel::hc_path(const std::string & prefix, int n) const {
     const bool gpu_proj = cp.resident && !cp.cpu_q8_projection && !exact_f32() && !bf16_act() &&
                           !Checkpoint::dense_int8_mode() && !cp.f32_q6_projection;
     if (cp.rt.block_seqs <= 1 && tqllm::hc_row_scales_h(n, copies, gpu_proj)) return 2;
-    if ((n <= 8 || cp.rt.block_seqs > 1) && gpu_proj && cp.has_tensor(prefix + "hc_attn_down_inject.weight") && cp.has_tensor(prefix + "hc_ffn_down_inject.weight") &&
+    if (cp.decode_mma_tokens_ok(n) && gpu_proj && cp.has_tensor(prefix + "hc_attn_down_inject.weight") && cp.has_tensor(prefix + "hc_ffn_down_inject.weight") &&
         cp.takes_half_input(prefix + "hc_attn_down_inject.weight") && cp.takes_half_input(prefix + "hc_ffn_down_inject.weight") &&
         cp.takes_half_input(prefix + "hc_attn_up.weight") && cp.takes_half_input(prefix + "hc_ffn_up.weight")) return 3;
     return (cp.rt.block_seqs <= 1 &&

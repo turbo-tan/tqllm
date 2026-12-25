@@ -1551,7 +1551,7 @@ public:
     // Paired Q8_0 matvec for two same-shape matrices sharing one input (e.g. ssm_alpha + ssm_beta, attn_k + attn_v).
     bool project_i8h_pair(const std::string & na, const std::string & nb, const float * input,
                           float * ya, float * yb, int cols, int rows, int tokens) const {
-        if (!resident || exact_f32() || cpu_q8_projection || tokens < 1 || (tokens > 8 && rt.block_seqs <= 1) || batch_fp8_active(tokens) || cols % 64) return false;
+        if (!resident || exact_f32() || cpu_q8_projection || !decode_mma_tokens_ok(tokens) || batch_fp8_active(tokens) || cols % 64) return false;
         const bool use_mma = tqllm::has_mma_m16n8();
         const auto & ta = file(na).file().tensors.at(na);
         const auto & tb = file(nb).file().tensors.at(nb);
@@ -1620,7 +1620,7 @@ public:
                           float * ya, float * yb, int cols, int rows_a, int rows_b, int tokens) const {
         const bool use_mma = tqllm::has_mma_m16n8();
         if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || tokens < 1 ||
-            (use_mma ? (tokens > 8 && rt.block_seqs <= 1) : tokens > 16) || batch_fp8_active(tokens) || cols % (use_mma ? 64 : 32))
+            (use_mma ? !decode_mma_tokens_ok(tokens) : tokens > 16) || batch_fp8_active(tokens) || cols % (use_mma ? 64 : 32))
             return false;
         const auto & ta = file(na).file().tensors.at(na);
         const auto & tb = file(nb).file().tensors.at(nb);
@@ -1656,7 +1656,7 @@ public:
     bool project_k6_hc_up_mix_rs(const std::string & name, const __half * lowh,
                                  const float * rs_x, const float * rs, const float * rs_gamma,
                                  float * mixed, __half * mixed_h, int h, int streams, int lr, int tokens) const {
-        if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || streams != 4 || lr != 256 || tokens < 1 || (tokens > 8 && rt.block_seqs <= 1) || batch_fp8_active(tokens))
+        if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || streams != 4 || lr != 256 || !decode_mma_tokens_ok(tokens) || batch_fp8_active(tokens))
             return false;
         const auto & t = file(name).file().tensors.at(name);
         if (t.type != GGML_Q6_K || t.ne != std::vector<uint64_t>{256u, uint64_t(4 * h)}) return false;
