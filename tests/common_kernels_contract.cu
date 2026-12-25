@@ -235,6 +235,24 @@ void test_argmax() {
     ck(cudaDeviceSynchronize());
     require(du.get()[0] == 99u, "argmax_gt_neginf_u32 -FLT_MAX beats -inf");
 
+    // ge -inf (Qwen2 rule): all -inf -> 0u; [NaN, -inf] -> 1u; all NaN -> empty_marker.
+    std::vector<float> q2_neginf(128, -std::numeric_limits<float>::infinity());
+    dn.put(q2_neginf);
+    tqllm_cuda::common::argmax_ge_neginf_u32(dn.p, 128, du.p, 0xffffffffu, nullptr);
+    ck(cudaDeviceSynchronize());
+    require(du.get()[0] == 0u, "argmax_ge_neginf_u32 all -inf must return 0");
+    q2_neginf[0] = std::numeric_limits<float>::quiet_NaN();
+    dn.put(q2_neginf);
+    tqllm_cuda::common::argmax_ge_neginf_u32(dn.p, 128, du.p, 0xffffffffu, nullptr);
+    ck(cudaDeviceSynchronize());
+    require(du.get()[0] == 1u, "argmax_ge_neginf_u32 [NaN, -inf] must return 1");
+    std::vector<float> q2_nan(32, std::numeric_limits<float>::quiet_NaN());
+    DevBuf<float> dnan(32);
+    dnan.put(q2_nan);
+    tqllm_cuda::common::argmax_ge_neginf_u32(dnan.p, 32, du.p, 0xffffffffu, nullptr);
+    ck(cudaDeviceSynchronize());
+    require(du.get()[0] == 0xffffffffu, "argmax_ge_neginf_u32 all NaN marker");
+
     // finite-only rows vs inf / NaN.
     std::vector<float> rows(3 * 256, -std::numeric_limits<float>::infinity());
     rows[0 * 256 + 10] = std::numeric_limits<float>::infinity();

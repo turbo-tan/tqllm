@@ -70,6 +70,8 @@ void argmax(const float * x, int n, int * out, cudaStream_t s);
 void argmax_u32(const float * x, int n, uint32_t * out, cudaStream_t s);
 // index of largest value > -INFINITY (first on ties; returns empty_marker when none > -INFINITY)
 void argmax_gt_neginf_u32(const float * x, int n, uint32_t * out, uint32_t empty_marker, cudaStream_t s);
+// index of largest non-NaN value >= -INFINITY (first on ties, so all -INFINITY returns 0; returns empty_marker only when all NaN)
+void argmax_ge_neginf_u32(const float * x, int n, uint32_t * out, uint32_t empty_marker, cudaStream_t s);
 // per row of x [rows][n]
 void argmax_rows(const float * x, int n, int rows, int * out, cudaStream_t s);
 // finite-aware per-row argmax: ignores NaN/+Inf/-Inf, lowest-ID tie break, writes -1 if no finite value exists

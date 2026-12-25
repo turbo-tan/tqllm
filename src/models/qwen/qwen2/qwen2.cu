@@ -102,5 +102,5 @@ void softmax(float*x,int seq,int ctx,int h,cudaStream_t s){softmax_k<<<h,256,0,s
 void attend(const float*a,const __nv_bfloat16*v,__nv_bfloat16*y,int seq,int ctx,int h,int kh,int d,cudaStream_t s){attend_k<<<h,d,0,s>>>(a,v,y,seq,ctx,h,kh,d);}
 void residual(__nv_bfloat16*x,const __nv_bfloat16*y,int n,cudaStream_t s){tqllm_cuda::common::residual_add_bf16(x,y,int64_t(n),s);}
 void swiglu(const __nv_bfloat16*g,const __nv_bfloat16*u,__nv_bfloat16*y,int n,cudaStream_t s){swiglu_k<<<(n+255)/256,256,0,s>>>(g,u,y,n);}
-void argmax(const float*x,int n,uint32_t*y,cudaStream_t s){tqllm_cuda::common::argmax_gt_neginf_u32(x,n,y,0xffffffffu,s);}
+void argmax(const float*x,int n,uint32_t*y,cudaStream_t s){tqllm_cuda::common::argmax_ge_neginf_u32(x,n,y,0xffffffffu,s);}
 }

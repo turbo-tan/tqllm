@@ -267,7 +267,7 @@ __global__ void add_k(float * __restrict__ a, const float * __restrict__ b, int6
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) a[i] += b[i];
 }
 
-template <typename IdxT, bool FiniteOnly, bool NegInfInit>
+template <typename IdxT, bool FiniteOnly, bool NegInfInit, bool AllowNegInf = false>
 __global__ void argmax_k(const float * x, int n, IdxT * out, IdxT empty_marker) {
     __shared__ float bv[1024];
     __shared__ IdxT bi[1024];
@@ -279,6 +279,8 @@ __global__ void argmax_k(const float * x, int n, IdxT * out, IdxT empty_marker) 
         const IdxT ui = IdxT(i);
         if constexpr (FiniteOnly) {
             if (isfinite(xi) && (idx == empty_marker || xi > v)) { v = xi; idx = ui; }
+        } else if constexpr (NegInfInit && AllowNegInf) {
+            if (xi >= -INFINITY && (idx == empty_marker || xi > v || (xi == v && ui < idx))) { v = xi; idx = ui; }
         } else if constexpr (NegInfInit) {
             if (xi > -INFINITY && (idx == empty_marker || xi > v || (xi == v && ui < idx))) { v = xi; idx = ui; }
         } else {
@@ -420,8 +422,13 @@ void argmax_u32(const float * x, int n, uint32_t * out, cudaStream_t s) {
 }
 void argmax_gt_neginf_u32(const float * x, int n, uint32_t * out, uint32_t empty_marker, cudaStream_t s) {
     if (n <= 0) return;
-    argmax_k<uint32_t, false, true><<<1, 1024, 0, s>>>(x, n, out, empty_marker);
+    argmax_k<uint32_t, false, true, false><<<1, 1024, 0, s>>>(x, n, out, empty_marker);
     check_launch("common argmax_gt_neginf_u32: ");
+}
+void argmax_ge_neginf_u32(const float * x, int n, uint32_t * out, uint32_t empty_marker, cudaStream_t s) {
+    if (n <= 0) return;
+    argmax_k<uint32_t, false, true, true><<<1, 1024, 0, s>>>(x, n, out, empty_marker);
+    check_launch("common argmax_ge_neginf_u32: ");
 }
 void argmax_rows(const float * x, int n, int rows, int * out, cudaStream_t s) {
     if (rows <= 0 || n <= 0) return;
