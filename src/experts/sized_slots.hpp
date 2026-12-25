@@ -15,7 +15,7 @@
 //     at_once - 1 are taken, and the widest slot takes any expert. So one token's step can always run.
 //   - n distinct experts that fill the bank exist (the ones that named the sizes).
 //   - any `block` experts (a verify block: at_once per token) fit in some arrangement of the bank, which place() finds.
-// More experts at a time (a prompt lot) may not fit together: ask place() first and split.
+// More experts at a time (a prompt lot, a wide verify block) may not fit together: ask place() or together() first and split.
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -41,8 +41,9 @@ public:
         std::stable_sort(by_size_.begin(), by_size_.end(), [&](int a, int b) { return total(of(a)) > total(of(b)); });
         for (const Size & x : size_) {
             const auto it = std::find(kinds_.begin(), kinds_.end(), x);
+            kind_of_.push_back(int(it - kinds_.begin()));
             if (it == kinds_.end()) { kinds_.push_back(x); per_kind_.push_back(1); }
-            else ++per_kind_[size_t(it - kinds_.begin())];
+            else ++per_kind_[size_t(kind_of_.back())];
         }
         block_ = block > at_once && kinds_.size() <= kMaxKinds ? block : 0;
         if (block > at_once && !block_) at_once_ = std::min(block, int(size_.size()));  // too many sizes: that many widest slots
@@ -52,6 +53,8 @@ public:
     }
     int experts_count() const { return int(size_.size()); }
     int at_once() const { return at_once_; }
+    // any this many experts fit together in a bank of at least as many slots
+    int sure() const { return std::max(at_once_, block_); }
     const Size & of(int expert) const { return size_.at(size_t(expert)); }
     const Size & widest() const { return widest_; }
     static size_t total(const Size & s) { return size_t(s[0]) + s[1] + s[2]; }
@@ -69,6 +72,29 @@ public:
             out.push_back(n < experts_count() && j < at_once_ ? widest_ : of(by_size_[size_t(int64_t(j) * experts_count() / n)]));
         if (n > at_once_ && n < experts_count() && block_) make_room(out, std::min(n, block_));
         return out;
+    }
+
+    // For together(): of a bank of n slots, how many take at least one size of each set of sizes. Empty: too many sizes.
+    std::vector<int> room(int n) const {
+        if (kinds_.size() > kMaxKinds) return {};
+        std::vector<int> out(size_t(1) << kinds_.size(), 0);
+        for (const Size & slot : table(n)) {
+            const uint32_t t = takes(slot);
+            for (uint32_t set = 1; set < out.size(); ++set) out[set] += (t & set) != 0;
+        }
+        return out;
+    }
+    // Whether some arrangement of the bank of room(n) holds all of `ids` (an id twice counts once): as place() finds one, by
+    // Hall's condition, at the cost of one pass over the sets of sizes. Asked for every layer of a wide verify block.
+    bool together(const std::vector<int> & room, const std::vector<int> & ids) const {
+        std::array<int, size_t(1) << kMaxKinds> need{};
+        std::vector<uint8_t> seen(size_.size(), 0);
+        for (int id : ids) if (!seen.at(size_t(id))) { seen[size_t(id)] = 1; ++need[size_t(1) << kind_of_[size_t(id)]]; }
+        for (size_t set = 1; set < room.size(); ++set) {
+            if (const size_t rest = set & (set - 1)) need[set] = need[rest] + need[set ^ rest];
+            if (need[set] > room[set]) return false;
+        }
+        return true;
     }
 
     // A slot for each of `ids` (distinct), kFree where none is left. `at`: where an id sits already (kFree: nowhere); empty:
@@ -110,29 +136,33 @@ public:
 
 private:
     static constexpr size_t kMaxKinds = 10;
+    uint32_t takes(const Size & slot) const {  // the sizes a slot takes, one bit each (at most kMaxKinds sizes)
+        uint32_t out = 0;
+        for (size_t k = 0; k < kinds_.size(); ++k) out |= uint32_t(fits(slot, kinds_[k])) << k;
+        return out;
+    }
     // Grows slots until any `block` experts find slots together (Hall's condition): the experts of every set of sizes need
     // as many slots as they are, up to `block`, among the slots that take at least one of those sizes. A set that is short
     // gets the slot that grows by the fewest bytes to take one of its sizes.
     void make_room(std::vector<Size> & slots, int block) const {
         const size_t kinds = kinds_.size();
-        std::vector<uint32_t> takes(slots.size(), 0);  // per slot: the sizes it holds
-        const auto see = [&](size_t j) { takes[j] = 0; for (size_t k = 0; k < kinds; ++k) takes[j] |= uint32_t(fits(slots[j], kinds_[k])) << k; };
-        for (size_t j = 0; j < slots.size(); ++j) see(j);
+        std::vector<uint32_t> held;  // per slot: the sizes it takes
+        for (const Size & slot : slots) held.push_back(takes(slot));
         for (uint32_t set = 1; set < uint32_t(1) << kinds; ++set) {
             int need = 0, have = 0;
             for (size_t k = 0; k < kinds; ++k) if (set >> k & 1) need += per_kind_[k];
-            for (uint32_t t : takes) have += (t & set) != 0;
+            for (uint32_t t : held) have += (t & set) != 0;
             for (need = std::min(need, block); have < need; ++have) {
                 size_t best = 0, cost = SIZE_MAX; Size grown{};
                 for (size_t j = 0; j < slots.size(); ++j) {
-                    if (takes[j] & set) continue;
+                    if (held[j] & set) continue;
                     for (size_t k = 0; k < kinds; ++k) {
                         if (!(set >> k & 1)) continue;
                         Size x = slots[j]; for (size_t p = 0; p < 3; ++p) x[p] = std::max(x[p], kinds_[k][p]);
                         if (const size_t more = total(x) - total(slots[j]); more < cost) { best = j; cost = more; grown = x; }
                     }
                 }
-                slots[best] = grown; see(best);
+                slots[best] = grown; held[best] = takes(grown);
             }
         }
         std::stable_sort(slots.begin(), slots.end(), [](const Size & a, const Size & b) { return total(a) > total(b); });
@@ -143,6 +173,7 @@ private:
     std::vector<int> by_size_;   // experts, largest first
     std::vector<Size> kinds_;    // the distinct sizes
     std::vector<int> per_kind_;  // experts of each
+    std::vector<int> kind_of_;   // each expert's
     int block_ = 0;              // experts that fit together in some arrangement; 0: at_once_
     std::vector<size_t> bytes_;  // per slot count
 };

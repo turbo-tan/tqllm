@@ -337,7 +337,8 @@ void MixedExpertCache::set_sized_slots(int layer, std::shared_ptr<const SizedSlo
     if (layer < 0 || layer >= s.layers || !slots || slots->experts_count() != s.experts)
         throw std::invalid_argument("mixed cache: slot sizes need one entry per expert of a layer");
     if (s.saved_piece.count(layer)) throw std::logic_error("mixed cache: slot sizes must be set before the layer's first bank");
-    s.sized_slots.resize(size_t(s.layers));
+    s.sized_slots.resize(size_t(s.layers)); s.sized_room.resize(size_t(s.layers));
+    s.sized_room[size_t(layer)] = {};
     s.sized_slots[size_t(layer)] = std::move(slots);
 }
 size_t MixedExpertCache::fit_prefix(int layer, const std::vector<int> & ids, size_t first, size_t count, int slots) {
@@ -353,6 +354,21 @@ size_t MixedExpertCache::fit_prefix(int layer, const std::vector<int> & ids, siz
     const auto at = own->place(own->table(cap), uniq);
     for (size_t i = 0; i < at.size(); ++i) if (at[i] < 0) return pos[i];
     return count;
+}
+bool MixedExpertCache::fits_together(int layer, const std::vector<int> & ids, int slots) {
+    auto & s = *state_;
+    const auto own = layer >= 0 && layer < s.layers ? s.sized(layer) : nullptr;
+    if (!own || ids.size() <= size_t(own->sure())) return true;
+    const int cap = slots > 0 ? slots : s.banks.count(layer) ? s.banks.at(layer)->cap : plan_slots(layer);
+    if (cap >= s.experts) return true;
+    auto & room = s.sized_room[size_t(layer)];
+    if (room.first != cap) room = {cap, own->room(cap)};
+    return room.second.empty() ? fit_prefix(layer, ids, 0, ids.size(), cap) == ids.size() : own->together(room.second, ids);
+}
+int MixedExpertCache::sure_slots(int layer) {
+    const int n = slots(layer);
+    const auto own = layer >= 0 && layer < state_->layers ? state_->sized(layer) : nullptr;
+    return own && n < state_->experts ? std::min(n, own->sure()) : n;
 }
 std::vector<int> MixedExpertCache::fit_subset(int layer, const std::vector<int> & ids, bool empty_only) {
     auto & s = *state_;

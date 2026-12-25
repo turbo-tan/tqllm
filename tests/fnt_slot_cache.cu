@@ -152,6 +152,30 @@ int main() try {
             for (int e = 0; e < kExperts; ++e) for (int p = 0; p < 3; ++p) stored += fnt_slot_bytes(rows_of(p), cols_of(p), gguf_fnt_kb(gguf_expert_type(model.stack[l][p], uint64_t(e))));
             require(cost.at(kExperts) == stored, "a full bank costs what its experts cost");
         }
+        {   // more experts than kBlock may fit by number and not by size: one prepare refuses them, waves hold every one
+            c.clear(); c.set_layer_slots(std::vector<int>(kLayers, 16));
+            int split = 0;
+            for (int l = 0; l < kLayers; ++l) {
+                std::vector<int> ids(kExperts); std::iota(ids.begin(), ids.end(), 0);
+                const auto own = c.layer_bank_bytes(l).sized;
+                std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return SizedSlots::total(own->of(a)) > SizedSlots::total(own->of(b)); });
+                ids.resize(16);
+                model.step(c, l, {ids[0], ids[1]}, "before a wide block");
+                require(c.sure_slots(l) == kBlock, "a partial bank of own sizes is sure of the verify block only");
+                if (c.fits_together(l, ids)) { model.step(c, l, ids, "a wide block that fits"); continue; }
+                ++split;
+                bool threw = false;
+                try { (void) c.prepare(l, ids); } catch (const std::invalid_argument &) { threw = true; }
+                require(threw, "a set that does not fit is refused");
+                for (size_t i = 0, n = 0; i < ids.size(); i += n) {
+                    n = c.fit_prefix(l, ids, i, 16);
+                    const std::vector<int> wave(ids.begin() + long(i), ids.begin() + long(i + n));
+                    require(n >= 1 && c.fits_together(l, wave), "a wave fits");
+                    model.step(c, l, wave, "wave of a wide block");
+                }
+            }
+            require(split > 0, "no layer whose widest experts fit by number only");
+        }
         for (int cap : {5, 16, kExperts}) {
             c.clear(); c.set_layer_slots(std::vector<int>(kLayers, cap));
             model.wander(c, unsigned(cap), 10, "bank of " + std::to_string(cap));

@@ -151,6 +151,7 @@ struct MixedExpertCache::State {
                fr >= keep_free && (fr - keep_free) >= vram_need;
     }
     std::vector<std::shared_ptr<const SizedSlots>> sized_slots;  // per layer; null: every slot has the same size
+    std::vector<std::pair<int, std::vector<int>>> sized_room;    // per layer: SizedSlots::room of a bank of `first` slots
     std::shared_ptr<const SizedSlots> sized(int layer) const {
         return size_t(layer) < sized_slots.size() ? sized_slots[size_t(layer)] : nullptr;
     }

@@ -93,6 +93,30 @@ int main() {
     ok(order && more, "own sizes never give fewer slots than widest ones, and give more");
     ok(fits, "the planned banks stay inside the room");
     ok(whole, "the widest experts of a verify block fit together, and all experts in a full bank");
+    // A wide verify block (copy drafts: 16 rows of top-k) in a partial bank: fits_together says what the arrangement says, any
+    // sure_slots() experts always fit, and some block fits by number and not by size, which the decoder then runs in waves.
+    bool same = true, sure = true; int by_number_only = 0;
+    std::mt19937 rng(7);
+    for (int l = 0; l < kLayers; ++l) {
+        const auto & s = *blocks[size_t(l)].sized;
+        sure = sure && s.sure() == kBlock && one.layer_bank_bytes(l).sized->sure() == kTopk;
+        std::vector<int> ids(kExperts); std::iota(ids.begin(), ids.end(), 0);
+        for (int i = 0; i < 400; ++i) {
+            const int n = kBlock + int(rng() % unsigned(kExperts - kBlock)), take = 1 + int(rng() % unsigned(n));
+            std::shuffle(ids.begin(), ids.end(), rng);
+            if (i % 2) std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return SizedSlots::total(s.of(a)) > SizedSlots::total(s.of(b)); });
+            std::vector<int> set(ids.begin(), ids.begin() + take);
+            const auto at = s.place(s.table(n), set);
+            const bool fit = std::all_of(at.begin(), at.end(), [](int j) { return j >= 0; });
+            set.push_back(set.front());  // routed lists repeat experts
+            same = same && many.fits_together(l, set, n) == fit;
+            sure = sure && (fit || take > s.sure());
+            by_number_only += !fit;
+        }
+    }
+    ok(same, "fits_together agrees with the arrangement");
+    ok(sure, "any sure() experts fit together");
+    ok(by_number_only > 0, "a wide block can fit by number and not by size");
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

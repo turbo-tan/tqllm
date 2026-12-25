@@ -683,7 +683,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // F39 rule (decode_rules.hpp): a verify block takes the split path whenever its distinct experts fit
     constexpr bool old_rule = false;  // F39 rule: np > 1 text equals np 1
     const bool hot_trunk = trunk && cp.rt.hot_map != nullptr;
-    if (tqllm::flashnext::reads_routes_for_waves(hot_trunk, full_slots != nullptr, n, c.topk, cache.slots(layer), spec)) {  // incl. prompt chunks and wide MTP verify blocks
+    if (tqllm::flashnext::reads_routes_for_waves(hot_trunk, full_slots != nullptr, n, c.topk, cache.sure_slots(layer), spec)) {  // incl. prompt chunks and wide MTP verify blocks
         wave_ids = routed.get();
         if (predict && hot_trunk && cp.cold_prefetch) cp.cold_prefetch(layer + 1, next_ids->get());
         if (hot_trunk) for (int id : wave_ids) if (id < 0 || id >= c.experts) {
@@ -693,8 +693,10 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             throw std::runtime_error("hot/cold invalid route: layer=" + std::to_string(layer) + " id=" + std::to_string(id) +
                     " nonfinite_logits=" + std::to_string(bad_l) + " nonfinite_input=" + std::to_string(bad_x));
         }
-        // one wave when the unique experts fit: the split path's miss accounting assumes small steps
-        if (!hot_trunk && !tqllm::flashnext::layer_takes_waves(wave_ids, n, c.topk, cache.slots(layer), spec, old_rule)) wave_ids.clear();
+        // one wave when the unique experts fit, by number and, in slots of their own size, by size (a wide copy block may not):
+        // the split path's miss accounting assumes small steps
+        if (!hot_trunk && !tqllm::flashnext::layer_takes_waves(wave_ids, n, c.topk, cache.slots(layer), spec, old_rule) &&
+            cache.fits_together(layer, wave_ids)) wave_ids.clear();
     }
     if (trunk) cp.rt.trace_min_slots = std::min(cp.rt.trace_min_slots, cache.slots(layer));
     if (!wave_ids.empty()) {
