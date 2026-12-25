@@ -1,9 +1,8 @@
 // The request loop of the engines that write one token per step (gemma4, nanbeige4, nemotron_h), no GPU: a fake model runs
 // whole requests and the test says what comes out at a limit, a stop token, with penalties, after a cancel and in the
-// request after it. The engines' loops live in CUDA files, so OldLoop is a copy of the one in gemma4_engine.cpp (the other
-// two are the same but for the kept prompt, which nemotron_h does not have).
-#include "../src/engine/engine.hpp"
-#include "../src/spec/token_sampling.hpp"
+// request after it. SharedLoop is src/spec/one_token_engine.hpp; OldLoop is a copy of what gemma4_engine.cpp had before it
+// (the other two were the same but for the kept prompt, which nemotron_h does not have). Both must do the same.
+#include "../src/spec/one_token_engine.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -152,6 +151,38 @@ struct OldLoop final : Engine {
     uint32_t context() const override { return context_; }
 };
 
+struct SharedLoop final : OneTokenEngine {
+    FakeModel model;
+    Ids cached_;
+    uint32_t prefix_reuse(int, const Ids & p) const override {
+        size_t i = 0;
+        while (i < cached_.size() && i + 1 < p.size() && cached_[i] == p[i]) ++i;
+        return uint32_t(i);
+    }
+    void check_prompt(const Ids & prompt) const override {
+        if (prompt.empty()) throw std::runtime_error("empty prompt");
+        if (prompt.size() + 1 >= kContext) throw std::runtime_error("prompt exceeds context capacity");
+    }
+    void read_prompt(const Ids & prompt) override {
+        const uint32_t keep = prefix_reuse(0, prompt);
+        cached_ = prompt;
+        model.forward(prompt.data() + keep, int(prompt.size() - keep), keep);
+    }
+    void run_token(uint32_t token, uint32_t pos) override {
+        model.forward(&token, 1, pos);
+        cached_.push_back(token);
+    }
+    uint32_t pick(const Ids & recent) override { return model.pick(sp_, recent, rng_); }
+    bool is_end(uint32_t token) const override { return token == kEos; }
+
+    void synchronize() override {}
+    uint32_t layers() const override { return 1; }
+    uint32_t hidden() const override { return 1; }
+    uint32_t vocab() const override { return kVocab; }
+    uint32_t eos() const override { return kEos; }
+    uint32_t context() const override { return kContext; }
+};
+
 struct Answer {
     Ids out;
     uint64_t steps = 0;
@@ -253,10 +284,36 @@ template <class E> void behaviour(const std::string & name) {
         expect(ask(e, kPrompt, 8) == plain, say("the request after a refused one"));
     }
 }
+
+// Both loops over many settings, three requests each on one engine: the same tokens, steps and rows.
+void same_answers() {
+    std::mt19937_64 rng(5);
+    for (int n = 0; n < 500; ++n) {
+        OldLoop a;
+        SharedLoop b;
+        const float t = rng() % 3 ? 0.8f : 0.f, repeat = rng() % 2 ? 1.f : 1.3f, freq = rng() % 2 ? 0.f : 0.7f;
+        const uint64_t seed = 1 + rng() % 1000;
+        for (Engine * e : {static_cast<Engine *>(&a), static_cast<Engine *>(&b)}) {
+            e->set_sampling(t, 0.9f, 8, seed, 0.f);
+            e->set_penalties(repeat, freq);
+            e->set_ignore_eos(n % 2 != 0);
+        }
+        Ids prompt;
+        for (int turn = 0; turn < 3; ++turn) {
+            for (int i = 1 + int(rng() % 12); i > 0; --i) prompt.push_back(uint32_t(rng() % kEos));
+            const uint32_t count = uint32_t(rng() % 40);
+            const Answer x = ask(a, prompt, count), y = ask(b, prompt, count);
+            expect(x == y && a.model.ran == b.model.ran,
+                   "run " + std::to_string(n) + " turn " + std::to_string(turn) + ": both loops do the same");
+        }
+    }
+}
 }  // namespace
 
 int main() {
     behaviour<OldLoop>("old loop");
+    behaviour<SharedLoop>("shared loop");
+    same_answers();
     std::printf("one_token_engine: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }
