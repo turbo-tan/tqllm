@@ -23,6 +23,7 @@
 #include "ds41_split.hpp"
 #include "engine.hpp"
 #include "prefill_observer.hpp"
+#include "stream_stall.hpp"
 #include <atomic>
 #include <future>
 #endif
@@ -1228,6 +1229,12 @@ std::string test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier
     bounded->spec_begin(ids, 1, 0);
     full->spec_begin(ids, 1, 0);
     compare_gpu(gpu_logits(*bounded), gpu_logits(*full).data(), 0.f, "IQ1_S/IQ2_XXS bounded and full bank logits");
+    // Several expert waves per layer on a slow stream: no wave may overwrite slot IDs an earlier one still has to upload.
+    for (int round = 0; round < 3; ++round) {
+        bounded->spec_abort(0);  // read the whole prompt again
+        check(with_stalled_stream(static_cast<Ds41Cuda &>(*bounded).s(), [&] { bounded->spec_begin(ids, 1, 0); }), "stream stalled");
+        compare_gpu(gpu_logits(*bounded), gpu_logits(*full).data(), 0.f, "bounded expert waves on a stalled stream");
+    }
     Ds41CpuRef cpu(g, cfg, Ds41ActQuant::None);
     const auto expected = cpu.forward_sequence({ids.begin(), ids.end()});
     compare_gpu(gpu_logits(*bounded), expected.data() + (ids.size() - 1) * cfg.vocab, 0.02f,
