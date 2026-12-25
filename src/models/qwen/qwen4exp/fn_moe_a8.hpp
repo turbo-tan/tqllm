@@ -154,7 +154,8 @@ inline bool fn_moe_a8(const tqllm::Mat & g, const tqllm::Mat & u, const tqllm::M
     const auto * wf = g.fmt;
     const size_t gate_bytes = shared.q ? 0 : wf->expert_a8_act_bytes(g.cols, routes.size(), true);
     const size_t down_bytes = wf->expert_a8_act_bytes(d.cols, routes.size(), false);
-    const bool fused_decode = !eg && !routes.counts && ff >= 128 && (ff % 128) == 0 && ff <= 4096;
+    const bool fused_decode = !eg && !routes.counts && wf->has_expert_moe_a8_fused() &&
+                              ff >= 128 && (ff % 128) == 0 && ff <= 4096;
     Device<char> a8(std::max<size_t>(1, fused_decode ? (gate_bytes + down_bytes) : std::max(gate_bytes, down_bytes)));
     const size_t ex_bytes = fused_decode
         ? wf->expert_moe_a8_fused_extra_bytes(ff, g.cols, routes)

@@ -4,6 +4,7 @@
 // drafter owns its weights (via the weight-format registry), its sliding-window K/V ring and its scratch; the engine
 // supplies its token embedding and its logits head as callbacks. RoPE (NeoX, full head) and theta come from the drafter
 // GGUF: Flash-Next's drafter uses 10000 while the target uses 1e7.
+#include "draft_graphs.hpp"
 #include "weight_format.hpp"
 
 #include <cuda_bf16.h>
@@ -89,6 +90,12 @@ public:
     // inject / draft run on the selected one.
     void set_sequences(int n);
     void select_sequence(int s);
+    // Takes the buffers of a long prompt and of a shared draft now, for as many sequences as fit beside kv_bytes of K/V for
+    // each, so admission counts them. Returns that number; 0: they come on first use. Without them drafting goes on, slower
+    int reserve_batch(int seqs, size_t kv_bytes);
+    // The selected sequence ran out of memory: no drafts and no inject until its next prompt
+    bool off() const { return off(seq_); }
+    static cudaError_t (*device_malloc)(void **, size_t);  // replaced by tests
     void invalidate_graphs();
 
     // features [n][features()] BF16 of positions pos0 .. pos0 + n - 1 into every layer's K/V ring
@@ -98,8 +105,9 @@ public:
                       const std::vector<int> & ns, const std::vector<uint32_t> & pos0s);
     // a chain of up to `want` (< block) draft tokens after `anchor`, the token at position pos
     std::vector<uint32_t> draft(uint32_t anchor, uint32_t pos, int want, const EmbedFn & embed, const HeadFn & head);
-    bool can_draft_async() const { return static_cast<bool>(embed_dev_) && tau_ <= 0.f && !record_confs_; }
-    void draft_async(uint32_t anchor, uint32_t pos, int want, uint32_t * dst_block_dev0, uint32_t * dst_block_dev1,
+    bool can_draft_async() const { return static_cast<bool>(embed_dev_) && tau_ <= 0.f && !record_confs_ && !off(); }
+    // false: no drafts (out of memory)
+    bool draft_async(uint32_t anchor, uint32_t pos, int want, uint32_t * dst_block_dev0, uint32_t * dst_block_dev1,
                      uint32_t * h_drafts_out, const EmbedFn & embed, const HeadFn & head,
                      uint32_t * d_drafts_map0 = nullptr, uint32_t * d_block_sysmem_map0 = nullptr);
     // batched greedy chains for S sequences in one shared drafter forward + head pass
@@ -139,6 +147,15 @@ private:
     void free_dev(void * p, size_t bytes);
     template <class T> void realloc_dev(T *& ptr, size_t & cap_elems, size_t need_elems);
     void inject_slice(const __nv_bfloat16 * feats, int n, uint32_t pos0);
+    void grow_inject(int n);
+    void inject_batch(const std::vector<int> & seqs, const std::vector<const __nv_bfloat16 *> & feats,
+                      const std::vector<int> & ns, const std::vector<uint32_t> & pos0s, int total);
+    void draft_batch(const std::vector<int> & seqs, const std::vector<uint32_t> & anchors, const std::vector<uint32_t> & pos0s,
+                     int want, const EmbedFn & embed, const HeadFn & head, std::vector<std::vector<uint32_t>> & res);
+    bool off(size_t s) const { return s < off_.size() && off_[s]; }
+    bool stop_drafting();  // always false
+    static constexpr int kInjSlice = 512;       // prompt rows per inject
+    static constexpr size_t kLogitRows = 128;   // draft rows per head call
 
     struct PinnedIo {
         uint32_t anchor = 0;
@@ -182,6 +199,7 @@ private:
     uint32_t mask_id_ = 0;
     bool next_attn_mix_ = false, warmed_ = false, inj_warmed_ = false, multi_warmed_ = false, multi_inj_warmed_ = false, record_confs_ = false;
     std::vector<float> last_confs_;
+    DraftGraphs graph_room_;
     std::map<std::tuple<const void *, int, int>, cudaGraphExec_t> graphs_;
     std::map<std::tuple<const void *, const void *, const void *, int>, cudaGraphExec_t> inj_graphs_;
     std::map<std::tuple<int, int, int, const void *, const void *>, cudaGraphExec_t> multi_graphs_;
@@ -224,7 +242,10 @@ private:
     Tp1Rank tp1_;
     __nv_bfloat16 * inj_g_ = nullptr, * inj_kv_ = nullptr; int inj_cap_ = 0;
     // batched multi-sequence scratch (grown on demand by draft_multi / inject_multi)
-    int multi_cap_ = 0, mlogits_cap_ = 0;
+    int multi_cap_ = 0, batch_max_ = 1 << 30;  // sequences the buffers hold; the most that fit on the card together
+    void * multi_mem_ = nullptr, * mscratch_ = nullptr;
+    size_t seq_ = 0;         // selected sequence
+    std::vector<char> off_;  // per sequence
     __nv_bfloat16 * mx_ = nullptr, * mr_ = nullptr, * ma_ = nullptr, * mb_ = nullptr, * mt_ = nullptr;
     __nv_bfloat16 * mo_ = nullptr, * mq_ = nullptr, * mact_ = nullptr, * mdyn_ = nullptr, * mdynf_ = nullptr;
     __nv_bfloat16 * mte_ = nullptr, * mte_masked_ = nullptr, * mgate_ = nullptr;
@@ -237,11 +258,13 @@ private:
     void * mhost_inj_ = nullptr, * mhost_drf_ = nullptr;
     size_t mhost_inj_cap_ = 0, mhost_drf_cap_ = 0;
     cudaEvent_t inj_h2d_done_ = nullptr, drf_h2d_done_ = nullptr;
-    __nv_bfloat16 * minj_feats_ = nullptr; int minj_cap_ = 0;
+    __nv_bfloat16 * minj_feats_ = nullptr;
     std::unique_ptr<tqllm_cuda::Fp8Gemm> fp8_;
     __half * fp8_tmp_ = nullptr; size_t fp8_tmp_cap_ = 0;
     void * host_pin(void *& ptr, size_t & cap, size_t bytes);
-    void ensure_multi(int seqs, bool need_logits);
+    void ensure_multi(int seqs);
+    size_t batch_layout(int seqs, char * base);  // bytes; with a base the buffers point into it
+    template <class Body> bool together(int S, Body && body);
 };
 
 // Adaptive narrow (7) vs wide (15) block-16 DFlash2 verify width selector by measured tokens / step_ms.

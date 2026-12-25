@@ -927,7 +927,10 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         }
 
         copy_idx.reset();
-        if (!mtp_enabled && spec_draft_limit > 0) copy_idx.append(ids.data(), ids.size());
+        if (copy_index_on()) {
+            const size_t tail = mtp_enabled ? std::min<size_t>(ids.size(), size_t(65536)) : ids.size();
+            copy_idx.append(ids.data() + (ids.size() - tail), tail);
+        }
 
         generated.clear();
         first_logits_ready = false;
@@ -1037,7 +1040,7 @@ bool NemoChonkCuda::spec_prefill_step() {
         }
         if (generation_limit > 0 && (ignore_eos || pending_token != eos())) {
             generated.push_back(pending_token);
-            if (!mtp_enabled && spec_draft_limit > 0) copy_idx.append(pending_token);
+            if (copy_index_on()) copy_idx.append(pending_token);
         }
         prefill_done = Clock::now();
         prefill_us = elapsed_us(pf_session.start, prefill_done);
@@ -1069,6 +1072,7 @@ void NemoChonkCuda::spec_begin(const std::vector<uint32_t> & ids, uint32_t limit
 struct NemoChonkCuda::StepOps {
     NemoChonkCuda & e;
     std::array<uint32_t, kNemoChonkVerifyMax> next{};  // the model's token after each verify row
+    bool used_copy_fallback = false;
 
     bool ends(uint32_t t) const { return !e.ignore_eos && t == e.eos(); }
     void begin() {}
@@ -1078,8 +1082,32 @@ struct NemoChonkCuda::StepOps {
     }
     bool draft(int budget, spec::SpecBlock<> & b) {
         std::vector<uint32_t> d;
-        if (e.mtp_enabled) e.mtp_draft_tokens(budget, d, /*client=*/true);
-        else if (e.spec_reject_streak < 3) d = e.copy_idx.propose(budget);
+        used_copy_fallback = false;
+        if (e.mtp_enabled) {
+            bool mtp_stopped_eos = false;
+            e.mtp_draft_tokens(budget, d, /*client=*/true, &mtp_stopped_eos);
+            if (e.copy_index_on() && d.empty() && !mtp_stopped_eos && e.samp.temperature <= 0.0f && e.spec_reject_streak < 2) {
+                d = e.copy_idx.propose(budget);
+                if (!d.empty()) {
+                    if (e.cluster_nvme_spill_tier > 0) {
+                        if (e.copy_idx.last_consensus() >= 2) {
+                            d.resize(size_t(std::min<int>(e.copy_idx.last_consensus(), int(d.size()))));
+                        } else {
+                            d.clear();
+                        }
+                    }
+                    if (!e.ignore_eos) {
+                        for (size_t i = 0; i < d.size(); ++i) {
+                            if (d[i] == e.eos()) { d.resize(i); break; }
+                        }
+                    }
+                    used_copy_fallback = !d.empty();
+                    if (used_copy_fallback && e.mtp.loaded) e.mtp.last_draft_probs.clear();
+                }
+            }
+        } else if (e.spec_reject_streak < 3) {
+            d = e.copy_idx.propose(budget);
+        }
         b.append(d.begin(), d.end());
         return !d.empty();
     }
@@ -1132,7 +1160,8 @@ struct NemoChonkCuda::StepOps {
             }
         }
         e.spec_reject_streak = (accepted == 0) ? (e.spec_reject_streak + 1) : 0;
-        if (e.mtp_enabled && !e.spec_draft_explicit && !e.uses_cum_prob_mtp_gate() && e.spec_draft_limit >= 2) {
+        if (e.mtp_enabled && !used_copy_fallback && !e.spec_draft_explicit && !e.uses_cum_prob_mtp_gate() &&
+            e.spec_draft_limit >= 2) {
             const int max_d = nemochonk_mtp_max_depth(e.spec_draft_limit, false);
             int & depth = e.mtp_cur_depth;
             if (accepted == drafted && drafted == depth) depth = std::min(max_d, depth + 1);
@@ -1141,7 +1170,7 @@ struct NemoChonkCuda::StepOps {
         }
     }
     void emitted(const uint32_t * t, size_t n) {
-        if (!e.mtp_enabled && e.spec_draft_limit > 0) e.copy_idx.append(t, n);
+        if (e.copy_index_on() && n > 0) e.copy_idx.append(t, n);
     }
 };
 
@@ -1169,6 +1198,16 @@ void NemoChonkCuda::log_host_tier_profile() const {
                      static_cast<unsigned long long>(gs.replays),
                      static_cast<unsigned long long>(gs.invalidations),
                      gs.live_execs);
+    }
+    const auto lgs = layer_graph_stats();
+    if (lgs.captures > 0 || lgs.replays > 0 || lgs.invalidations > 0) {
+        std::fprintf(stderr,
+                     "nemochonk[layer_graph]: blocks %d..%d captures=%llu replays=%llu invalidations=%llu live=%zu\n",
+                     lo, hi - 1,
+                     static_cast<unsigned long long>(lgs.captures),
+                     static_cast<unsigned long long>(lgs.replays),
+                     static_cast<unsigned long long>(lgs.invalidations),
+                     lgs.live_execs);
     }
     if (!host_tier || !host_tier_enabled_in_bank) return;
     const auto ix = host_tier->index_stats();

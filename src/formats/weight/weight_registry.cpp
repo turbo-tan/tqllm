@@ -66,6 +66,10 @@ A8Act WeightFormat::a8_act_view(void *, int, int) const {
     throw std::runtime_error(std::string(name()) + ": A8 activations are unsupported");
 }
 
+A8Act WeightFormat::a8_act_slice(const A8Act &, int, int) const {
+    throw std::runtime_error(std::string(name()) + ": A8 activation slicing is unsupported");
+}
+
 void WeightFormat::act_a8(const Mat &, const float *, int, int, A8Act, cudaStream_t) const {
     throw std::runtime_error(std::string(name()) + ": A8 activations are unsupported");
 }
@@ -120,6 +124,7 @@ void register_mxfp4();
 void register_fp8t();
 void register_fq4();
 void register_fitq();
+void register_fitq2();
 }
 
 namespace {
@@ -146,6 +151,7 @@ void builtins() {
         formats::register_fp8t();
         formats::register_fq4();
         formats::register_fitq();
+        formats::register_fitq2();
     });
 }
 }  // namespace

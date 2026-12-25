@@ -566,7 +566,7 @@ void MixedExpertCache::set_host_tier_down_col_major(bool enabled) {
         for (const auto & kv : s.saved_piece) {
             const auto st_it = s.saved_type.find(kv.first);
             if (st_it != s.saved_type.end() &&
-                s.layer_down_col_major_layout(kv.second[4], kv.second[5], st_it->second[2])) {
+                s.layer_down_col_major_layout(kv.first, kv.second[4], kv.second[5], st_it->second[2])) {
                 max_need = std::max(max_need, kv.second[4] + kv.second[5]);
             }
         }
@@ -603,13 +603,6 @@ int MixedExpertCache::slots(int layer) const {
     const auto & s = *state_;
     const auto it = s.banks.find(layer);
     return it == s.banks.end() ? s.cap_of(layer) : it->second->cap;
-}
-void MixedExpertCache::set_layer_slots(const std::vector<int> & caps) {
-    auto & s = *state_;
-    if (!s.banks.empty()) throw std::logic_error("mixed cache: per-layer slots must be set before the first bank");
-    if (int(caps.size()) != s.layers) throw std::invalid_argument("mixed cache: per-layer slots need one count per layer");
-    for (int c : caps) if (c <= 0 || c > s.experts) throw std::invalid_argument("mixed cache: per-layer slot count out of range");
-    s.layer_cap = caps; s.layer_plan = caps;
 }
 void MixedExpertCache::set_layer_tiers(const std::vector<int> & floor, size_t keep_bytes) {
     auto & s = *state_; s.tier_keep = keep_bytes;
@@ -977,7 +970,7 @@ bool MixedExpertCache::probe_layer_layout(int layer, const std::array<uint32_t, 
     std::array<uint32_t, 3> probed_type{};
     for (int p = 0; p < 3; ++p) {
         if (p == 0 && types[0] == 0 && raw_bytes[0] == 0) continue;  // 2-matrix MoE (no gate)
-        if (!s.probe_one_projection(p, types[size_t(p)], raw_bytes[size_t(p)], /*allow_slot_layout=*/true,
+        if (!s.probe_one_projection(layer, p, types[size_t(p)], raw_bytes[size_t(p)], /*allow_slot_layout=*/true,
                                     probed_mat[size_t(p)], probed_piece[size_t(2 * p)],
                                     probed_piece[size_t(2 * p + 1)]))
             return false;
@@ -987,7 +980,7 @@ bool MixedExpertCache::probe_layer_layout(int layer, const std::array<uint32_t, 
     s.saved_piece[layer] = probed_piece;
     s.saved_type[layer] = probed_type;
     s.saved_cap[layer] = 1;
-    if (s.layer_down_col_major_layout(probed_piece[4], probed_piece[5], probed_type[2]))
+    if (s.layer_down_col_major_layout(layer, probed_piece[4], probed_piece[5], probed_type[2]))
         (void) s.ensure_down_trans_buf(probed_piece[4] + probed_piece[5], /*allow_fail=*/true);
     return true;
 }
@@ -1527,7 +1520,7 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                 checked(tqllm_cuda::memcpy_batch_async(grp.back_dst.data(), grp.back_src.data(), grp.back_bytes.data(),
                                                        grp.back_dst.size(), s.drip, true));
             }
-            if (!grp.back_col_down.empty()) s.d2h_col_down_batch(grp.back_col_down, s.drip);
+            if (!grp.back_col_down.empty()) s.d2h_col_down_batch(grp.layer, grp.back_col_down, s.drip);
             if (!grp.h2d_dst.empty()) {
                 grp.h2d_started = true;
                 checked(tqllm_cuda::memcpy_batch_async(grp.h2d_dst.data(), grp.h2d_src.data(), grp.h2d_bytes.data(),
@@ -1535,7 +1528,7 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
             }
             if (!grp.h2d_col_down.empty()) {
                 grp.h2d_started = true;
-                s.h2d_col_down_batch(grp.h2d_col_down, s.drip);
+                s.h2d_col_down_batch(grp.layer, grp.h2d_col_down, s.drip);
             }
             if (!bank.ready) checked(cudaEventCreateWithFlags(&bank.ready, cudaEventDisableTiming));
             checked(cudaEventRecord(bank.ready, s.drip));
@@ -1761,7 +1754,7 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
             base_mats[size_t(p)] = sm[size_t(p)];
         }
         base_cap = cit->second;
-        col_down = s.layer_down_col_major_layout(stride[2], aux_stride[2], st[2]);
+        col_down = s.layer_down_col_major_layout(layer, stride[2], aux_stride[2], st[2]);
     } else {
         throw std::logic_error("mixed cache: transient scratch requires built or probed layer layout");
     }
@@ -1864,7 +1857,7 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
     if (!dsts.empty()) {
         checked(tqllm_cuda::memcpy_batch_async(dsts.data(), srcs.data(), bytes.data(), dsts.size(), up, split));
     }
-    if (!down_jobs.empty()) s.h2d_col_down_batch(down_jobs, up);
+    if (!down_jobs.empty()) s.h2d_col_down_batch(layer, down_jobs, up);
     s.counters.transfer_bytes += total_b;
     s.counters.miss_copy_bytes += total_b;
     s.counters.miss_copies += dsts.size() + down_jobs.size() * 2u;

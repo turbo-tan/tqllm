@@ -307,6 +307,7 @@ public:
     int slots() const;           // the largest layer's slots
     int slots(int layer) const;
     void set_layer_slots(const std::vector<int> & per_layer);  // before the first prepare; same total bytes is the caller's choice
+    void set_layer_ff(const std::vector<int> & per_layer);     // optional per-layer intermediate size (before first bank/probe)
     // the slots set so far become each layer's target; a bank built while the free memory cannot hold the target gets the
     // largest count that fits, not below floor[layer]
     void set_layer_tiers(const std::vector<int> & floor, size_t keep_bytes = size_t(256) << 20);  // keep: left free beside the banks

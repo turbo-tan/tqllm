@@ -4,6 +4,7 @@
 // schema validation, and shared load-time normalization helpers (no CUDA headers).
 #include "gguf.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -133,12 +134,23 @@ struct NemoChonkConfig {
     int moe_latent_dim = 768;
     int ff_dense_default = 12288;
     int ff_exp_default = 4096;
+    int ff_shared = 0;           // shared expert hidden dim (0 -> ff_exp_default)
+    int mtp_ff_exp = 0;          // MTP routed & shared expert hidden dim (0 -> shared_ff())
     float routed_scale = 3.16f;
     bool expert_weights_norm = true;  // NORMALIZED_SIGMOID
     bool router_bias_on_logits = false;  // false: bias in score (sigmoid) space; true: logit space
     float relu_clamp = 16.0f;         // (relu_clamp * tanh(relu(x) / relu_clamp))^2
 
     std::vector<NemoChonkLayerCfg> layers;
+
+    int shared_ff() const noexcept { return ff_shared > 0 ? ff_shared : ff_exp_default; }
+    int mtp_ff() const noexcept { return mtp_ff_exp > 0 ? mtp_ff_exp : shared_ff(); }
+    int max_ff_exp() const noexcept {
+        int m = std::max(ff_exp_default, has_mtp ? mtp_ff() : 0);
+        for (const auto & lc : layers) m = std::max(m, lc.ff_exp);
+        return m;
+    }
+    int max_ff() const noexcept { return std::max({1, ff_dense_default, max_ff_exp(), shared_ff()}); }
 
     int n_gdp_layers() const;
     int n_attn_layers() const;

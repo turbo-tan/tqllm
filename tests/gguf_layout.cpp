@@ -105,11 +105,26 @@ static void check_fitq_layout() {
         std::printf("   FAIL FITQ stream layout %u\n", ids[i]);
         ++failures;
     }
-    for (auto type : {GGML_FITQ_EXPS, GGML_FITQ_INT8ROW, GGML_FITQ_PACKEDROW}) {
+    static_assert(GGML_FITQ2_EXPS == 361 && GGML_FITQ2_FQ3P5 == 362 && GGML_FITQ2_FQ5 == 363 && GGML_FITQ2_FQ6 == 364);
+    if (gguf_is_fitq2(GGML_FITQ_PACKEDROW) || !gguf_is_fitq2(GGML_FITQ2_EXPS) || !gguf_is_fitq2(GGML_FITQ2_FQ6) ||
+        gguf_is_fitq2(GGML_FITQ2_FQ6 + 1)) {
+        std::printf("   FAIL gguf_is_fitq2 boundaries\n");
+        ++failures;
+    }
+    for (auto type : {GGML_FITQ_EXPS, GGML_FITQ_INT8ROW, GGML_FITQ_PACKEDROW,
+                      GGML_FITQ2_EXPS, GGML_FITQ2_FQ3P5, GGML_FITQ2_FQ5, GGML_FITQ2_FQ6}) {
         uint64_t elems, bytes;
         if (!gguf_block_layout(type, elems, bytes)) continue;
         std::printf("   FAIL FITQ builder-owned layout %u\n", type);
         ++failures;
+    }
+    for (auto type : {GGML_FITQ2_EXPS, GGML_FITQ2_FQ3P5, GGML_FITQ2_FQ5, GGML_FITQ2_FQ6}) {
+        try {
+            (void) gguf_tensor_bytes(type, {128, 128}, "fitq2");
+            std::printf("   FAIL gguf_tensor_bytes accepted FITQ2 %u\n", type);
+            ++failures;
+        } catch (const std::exception &) {
+        }
     }
 }
 

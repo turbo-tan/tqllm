@@ -99,6 +99,10 @@ struct MixedExpertCache::State {
     };
     int layers, experts, hidden, ff, capacity, active = -1;
     std::vector<uint64_t> layer_gen;
+    std::vector<int> layer_ff;   // optional per-layer intermediate size; empty -> ff for every layer
+    int ff_of(int layer) const noexcept {
+        return (layer >= 0 && size_t(layer) < layer_ff.size()) ? layer_ff[size_t(layer)] : ff;
+    }
     std::vector<int> layer_cap;  // per-layer slots (TQFN_LAYER_SLOTS); empty: capacity for every layer
     int cap_of(int layer) const { return layer_cap.empty() ? capacity : layer_cap[size_t(layer)]; }
     // Two slot tiers (set_layer_tiers): a layer's bank is built at its target when the free memory holds it, else at the
@@ -404,12 +408,12 @@ struct MixedExpertCache::State {
         char * dst_aux = nullptr;
         size_t w_bytes = 0, aux_bytes = 0;
     };
-    bool layer_down_col_major_layout(size_t down_stride, size_t down_aux, uint32_t down_type) const noexcept {
+    bool layer_down_col_major_layout(int layer, size_t down_stride, size_t down_aux, uint32_t down_type) const noexcept {
         return tier_down_col_major && down_stride > 0 && down_aux > 0 && down_type == GGML_MXFP4 &&
-               (hidden & 31) == 0 && (ff & 31) == 0;
+               (hidden & 31) == 0 && (ff_of(layer) & 31) == 0;
     }
     bool layer_down_col_major(const Bank & b) const noexcept {
-        return layer_down_col_major_layout(b.stride[2], b.aux_stride[2], b.types[2]);
+        return layer_down_col_major_layout(b.layer, b.stride[2], b.aux_stride[2], b.types[2]);
     }
     bool ensure_down_trans_buf(size_t need, bool allow_fail = false) {
         if (need <= down_trans_bytes && down_trans_dev && down_trans_ev) return true;
@@ -439,8 +443,9 @@ struct MixedExpertCache::State {
         }
         return true;
     }
-    void run_col_down_batch(const std::vector<DownTransJob> & jobs, cudaStream_t st, bool h2d) {
+    void run_col_down_batch(int layer, const std::vector<DownTransJob> & jobs, cudaStream_t st, bool h2d) {
         if (jobs.empty()) return;
+        const int f = ff_of(layer);
         size_t max_need = 0;
         for (const auto & j : jobs) max_need = std::max(max_need, j.w_bytes + j.aux_bytes);
         ensure_down_trans_buf(max_need);
@@ -460,10 +465,10 @@ struct MixedExpertCache::State {
                 rec.enqueued = true;
                 checked(cudaMemcpyAsync(down_trans_dev + j.w_bytes, j.src_aux, j.aux_bytes, cudaMemcpyHostToDevice, st));
                 tqllm_cuda::mxfp4_col_to_row(down_trans_dev, down_trans_dev + j.w_bytes, j.dst_w, j.dst_aux,
-                                             hidden, ff, st);
+                                             hidden, f, st);
             } else {
                 tqllm_cuda::mxfp4_row_to_col(j.src_w, j.src_aux, down_trans_dev, down_trans_dev + j.w_bytes,
-                                             hidden, ff, st);
+                                             hidden, f, st);
                 rec.enqueued = true;
                 checked(cudaMemcpyAsync(j.dst_w, down_trans_dev, j.w_bytes, cudaMemcpyDeviceToHost, st));
                 checked(cudaMemcpyAsync(j.dst_aux, down_trans_dev + j.w_bytes, j.aux_bytes, cudaMemcpyDeviceToHost, st));
@@ -473,11 +478,11 @@ struct MixedExpertCache::State {
         down_trans_used = true;
         rec.enqueued = false;
     }
-    void h2d_col_down_batch(const std::vector<DownTransJob> & jobs, cudaStream_t st) {
-        run_col_down_batch(jobs, st, /*h2d=*/true);
+    void h2d_col_down_batch(int layer, const std::vector<DownTransJob> & jobs, cudaStream_t st) {
+        run_col_down_batch(layer, jobs, st, /*h2d=*/true);
     }
-    void d2h_col_down_batch(const std::vector<DownTransJob> & jobs, cudaStream_t st) {
-        run_col_down_batch(jobs, st, /*h2d=*/false);
+    void d2h_col_down_batch(int layer, const std::vector<DownTransJob> & jobs, cudaStream_t st) {
+        run_col_down_batch(layer, jobs, st, /*h2d=*/false);
     }
     static DownTransJob make_bank_down_d2h_job(const Bank & b, int slot, char * home, size_t down_po) noexcept {
         const char * dw = static_cast<const char *>(b.matrices[2].p) + b.at(2, slot);
@@ -616,10 +621,11 @@ struct MixedExpertCache::State {
     }
     void validate_prepacked(const Bank & bank, const char * packed_src) const {
         if (!packed_src) return;
+        const int f = ff_of(bank.layer);
         size_t poff = 0;
         for (int p = 0; p < 3; ++p) {
             if (!bank.stride[p]) continue;
-            const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+            const int cols = p == 2 ? f : hidden, rows = p == 2 ? hidden : f;
             size_t slot = 0;
             // Named padded slots: a copy-back may still be writing the host block, and the kernels check the slot itself.
             if (bank.matrices[p].fmt && !layouts_of(bank.layer, p) &&
@@ -772,7 +778,7 @@ struct MixedExpertCache::State {
                     const char * src_w = static_cast<const char *>(mat.p) + bank.at(p, j);
                     const char * src_a = aux ? (static_cast<const char *>(mat.aux) + size_t(j) * aux) : nullptr;
                     if (p == 2 && col_down) {
-                        d2h_col_down_batch({{src_w, src_a, home, home + data, data, aux}}, stream);
+                        d2h_col_down_batch(layer, {{src_w, src_a, home, home + data, data, aux}}, stream);
                         home += data + aux;
                         continue;
                     }
@@ -866,7 +872,8 @@ struct MixedExpertCache::State {
             return;
         }
         uint64_t block = 0, bytes = 0;
-        const int cols = projection == 2 ? ff : hidden, rows = projection == 2 ? hidden : ff;
+        const int f = ff_of(layer);
+        const int cols = projection == 2 ? f : hidden, rows = projection == 2 ? hidden : f;
         const auto * format = expert_weight_format(p.type);
         if (!format || format->basis() != Basis::Plain || !p.bytes.data || (bank && p.type != bank->types[projection]))
             invalid();
@@ -891,10 +898,11 @@ struct MixedExpertCache::State {
     }
     // Probe a single projection's runtime layout without loading full-matrix weights.
     // When `allow_slot_layout` is true, also accepts uniform-slot formats (e.g. X3) via `expert_slot_layout()`.
-    bool probe_one_projection(int p, uint32_t type, size_t raw_bytes, bool allow_slot_layout,
+    bool probe_one_projection(int layer, int p, uint32_t type, size_t raw_bytes, bool allow_slot_layout,
                               Mat & out_mat, size_t & out_stride, size_t & out_aux_stride) const {
-        const int cols = p == 2 ? ff : hidden;
-        const int rows = p == 2 ? hidden : ff;
+        const int f = ff_of(layer);
+        const int cols = p == 2 ? f : hidden;
+        const int rows = p == 2 ? hidden : f;
         const auto * format = expert_weight_format(type);
         if (!format || format->basis() != Basis::Plain || rows <= 0 || cols <= 0 || raw_bytes == 0)
             return false;
@@ -1013,10 +1021,11 @@ struct MixedExpertCache::State {
         const auto own = sized(layer);
         const auto bad = [] { throw std::invalid_argument("mixed cache: slot sizes differ from the experts' layouts"); };
         std::array<Mat, 3> mat{}; std::array<size_t, 6> piece{}; std::array<uint32_t, 3> type{};
+        const int f = ff_of(layer);
         for (int p = 0; p < 3; ++p) {
             const size_t widest = own->widest()[size_t(p)];
             if (!sample[p].bytes.data) { if (widest) bad(); continue; }
-            const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+            const int cols = p == 2 ? f : hidden, rows = p == 2 ? hidden : f;
             const auto * format = expert_weight_format(sample[p].type); const auto * of = layouts_of(layer, p);
             size_t slot = 0;
             if (!format->expert_slot_layout(sample[p].type, rows, cols, sample[p].bytes.size, slot) || slot != widest || slot > UINT32_MAX) bad();
@@ -1084,7 +1093,7 @@ struct MixedExpertCache::State {
             if (sample[p].bytes.size > budget / capacity) throw std::invalid_argument("mixed cache: raw bank exceeds budget");
             Mat pm{};
             size_t st = 0, ax = 0;
-            if (!probe_one_projection(p, sample[p].type, sample[p].bytes.size, /*allow_slot_layout=*/false, pm, st, ax) ||
+            if (!probe_one_projection(layer, p, sample[p].type, sample[p].bytes.size, /*allow_slot_layout=*/false, pm, st, ax) ||
                 (st + ax) > budget / size_t(capacity)) {
                 all_fast_bank = false;
                 break;
@@ -1118,13 +1127,14 @@ struct MixedExpertCache::State {
                 bank->matrices[p] = m;
             }
         } else {
+            const int f = ff_of(layer);
             for (int p = 0; p < 3; ++p) {
                 if (p == 0 && !sample[0].bytes.data && sample[0].bytes.size == 0) {
                     bank->types[0] = 0; bank->raw_stride[0] = 0; bank->stride[0] = 0; bank->aux_stride[0] = 0;
                     bank->matrices[0] = {};
                     continue;
                 }
-                const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+                const int cols = p == 2 ? f : hidden, rows = p == 2 ? hidden : f;
                 if (sample[p].bytes.size > budget / capacity) throw std::invalid_argument("mixed cache: raw bank exceeds budget");
                 bank->types[p] = sample[p].type; bank->raw_stride[p] = sample[p].bytes.size;
                 const auto * format = expert_weight_format(sample[p].type);

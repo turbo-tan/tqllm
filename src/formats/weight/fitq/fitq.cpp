@@ -269,6 +269,7 @@ public:
     Basis basis() const override { return Basis::Plain; }
     bool has_expert_matvec() const override { return has_mma_m16n8() || device_caps().dp4a; }
     bool has_expert_a8() const override { return has_mma_m16n8() || device_caps().dp4a; }
+    bool has_expert_moe_a8_fused() const override { return has_expert_a8(); }
 
     bool expert_slot_layout(uint32_t type, int rows, int cols, size_t bytes, size_t & slot) const override {
         if (type != GGML_FITQ_EXPS || rows <= 0 || rows % 16 || cols <= 0 || cols % 16 || cols > 8192 ||
@@ -293,6 +294,11 @@ public:
         if (!buf || cols <= 0 || tokens <= 0 || (reinterpret_cast<uintptr_t>(buf) & 3u))
             throw std::runtime_error("FITQ experts: invalid or misaligned A8 activation buffer");
         return make_act_view(buf, cols, tokens);
+    }
+    A8Act a8_act_slice(const A8Act & a, int cols, int offset) const override {
+        if (cols <= 0 || offset < 0) throw std::runtime_error("FITQ experts: invalid A8 activation slice");
+        check_act_ptrs(a);
+        return slice_act(a, cols, offset);
     }
     Mat load_a8_input(const std::vector<char> & raw, int cols, const Upload & up, cudaStream_t) const override {
         check_expert_support();
@@ -419,6 +425,11 @@ public:
         if (!buf || cols <= 0 || tokens <= 0 || (reinterpret_cast<uintptr_t>(buf) & 3u))
             throw std::runtime_error("FITQ: invalid or misaligned A8 activation buffer");
         return make_act_view(static_cast<char *>(buf), cols, tokens);
+    }
+    A8Act a8_act_slice(const A8Act & a, int cols, int offset) const override {
+        if (cols <= 0 || offset < 0) throw std::runtime_error("FITQ: invalid A8 activation slice");
+        check_act_ptrs(a);
+        return slice_act(a, cols, offset);
     }
     std::vector<char> a8_input_key(const char * raw, size_t bytes) const override {
         if (!raw || bytes < sizeof(FitqMat)) return {};

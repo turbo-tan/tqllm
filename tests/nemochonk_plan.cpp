@@ -528,21 +528,29 @@ int main() {
               "rebalance_max_shift: decays 12 -> 6 -> 3 -> 2 cleanly");
     }
 
-    // 7. Single-chunk super-window planner: in-VRAM streams mode for [64..chunk] NVMe-spill deltas.
+    // 7. Single-chunk super-window planner: in-VRAM streams mode for [17..chunk] NVMe-spill deltas.
     {
         const uint64_t nvme_ring = uint64_t(180) << 20;
+        check(kNemoChonkSuperMinSingleChunk == 64 && kNemoChonkSuperMinSingleChunkNvme == 17,
+              "single-chunk SW: thresholds are 64 (full-RAM) and 17 (NVMe spill)");
+        check(nemochonk_super_min_single_chunk(/*fitq2_experts=*/false, /*nvme_spill=*/true) == 64 &&
+              nemochonk_super_min_single_chunk(/*fitq2_experts=*/false, /*nvme_spill=*/false) == 64,
+              "single-chunk SW: formats other than FITQ 2.0 keep short prompts in the RAM tier");
+        check(nemochonk_super_min_single_chunk(/*fitq2_experts=*/true, /*nvme_spill=*/true) == 17 &&
+              nemochonk_super_min_single_chunk(/*fitq2_experts=*/true, /*nvme_spill=*/false) == 64,
+              "single-chunk SW: FITQ 2.0 starts at 17 tokens only when experts spill to NVMe");
         check(nemochonk_choose_super_window(431, 512, 32768, 5632, 3, 1536, 10,
                                             uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
                                             /*allow_single_chunk=*/false) == 0,
               "single-chunk SW: disabled when allow_single_chunk=false");
-        check(nemochonk_choose_super_window(63, 512, 32768, 5632, 3, 1536, 10,
+        check(nemochonk_choose_super_window(16, 512, 32768, 5632, 3, 1536, 10,
                                             uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
                                             /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 0,
-              "single-chunk SW: below kNemoChonkSuperMinSingleChunk (64) returns 0");
-        check(nemochonk_choose_super_window(64, 512, 32768, 5632, 3, 1536, 10,
+              "single-chunk SW: 16 tokens stays on small CPU-lane path");
+        check(nemochonk_choose_super_window(17, 512, 32768, 5632, 3, 1536, 10,
                                             uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
-                                            /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 64,
-              "single-chunk SW: accepts exact boundary 64 tokens");
+                                            /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 17,
+              "single-chunk SW: accepts exact boundary 17 tokens");
         check(nemochonk_choose_super_window(512, 512, 32768, 5632, 3, 1536, 10,
                                             uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
                                             /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 512,
@@ -745,6 +753,10 @@ int main() {
           "mtp_continue: cum=0.61 stops in deep tier 3");
     check(!nemochonk_mtp_should_continue_tier(0, 0.45f, 0.45f, true, 2),
           "mtp_continue: cum=0.45 (<0.55) stops even in light tier 2");
+    check(nemochonk_mtp_vram_spread(false) == 1.6 && nemochonk_mtp_vram_spread(true) == 3.75,
+          "mtp_vram_spread: 1.6x full-RAM, 3.75x under NVMe spill");
+    check(nemochonk_mtp_vram_spread(true, /*fitq2_experts=*/false) == 3.4 && nemochonk_mtp_vram_spread(false, false) == 1.6,
+          "mtp_vram_spread: files without FITQ 2.0 experts keep 3.4x");
 
     // High-cap HostTier trigger (84% cap for models whose experts exceed 60% of host RAM, e.g. IQ2_XXS on 128 GiB)
     // and heavy-RAM full-fit Tier-1 MTP gating.
@@ -936,6 +948,27 @@ int main() {
               "full_disjoint: disabled when 100% of experts fit in HostTier");
         check(!nemochonk_host_tier_full_disjoint(10u * kGiB, 200u * kGiB, true),
               "full_disjoint: disabled when true_partial_ram (NVMe spill)");
+
+        // Scan-guard policy (98% floor combined coverage threshold + edge cases).
+        const size_t kTot = 100u * kGiB;
+        check(nemochonk_host_tier_scan_guard(60u * kGiB, kTot, 24u * kGiB, /*true_partial=*/true),
+              "scan_guard: ON when true_partial_ram (84% combined)");
+        check(nemochonk_host_tier_scan_guard(66u * kGiB, kTot, 24u * kGiB, /*true_partial=*/false),
+              "scan_guard: ON at 90% combined coverage (< 98%)");
+        check(nemochonk_host_tier_scan_guard(73u * kGiB, kTot, 24u * kGiB, /*true_partial=*/false),
+              "scan_guard: ON at 97% combined coverage (< 98%)");
+        check(!nemochonk_host_tier_scan_guard(74u * kGiB, kTot, 24u * kGiB, /*true_partial=*/false),
+              "scan_guard: OFF at 98% combined coverage");
+        check(!nemochonk_host_tier_scan_guard(kTot, kTot, 10u * kGiB, /*true_partial=*/false),
+              "scan_guard: OFF when HostTier covers 100%");
+        check(!nemochonk_host_tier_scan_guard(0u, kTot, 10u * kGiB, /*true_partial=*/false) &&
+              !nemochonk_host_tier_scan_guard(10u * kGiB, 0u, 0u, /*true_partial=*/false),
+              "scan_guard: OFF when attached == 0 or total == 0");
+        check(!nemochonk_host_tier_scan_guard(50u * kGiB, kTot, std::numeric_limits<size_t>::max(), false),
+              "scan_guard: saturates SIZE_MAX vram_bank_bytes safely");
+        check(nemochonk_host_tier_scan_guard(97u, 101u, 0u, false) &&
+              !nemochonk_host_tier_scan_guard(98u, 101u, 0u, false),
+              "scan_guard: non-multiple-of-100 floor threshold (floor(101*98/100) == 98)");
     }
 
     // 14. Vision-lent bank tiered low-cap seed clamping (#295).
@@ -1460,6 +1493,40 @@ int main() {
         check(nemochonk_park_budget(0, 100 * G, 512 * G, 0) == 16 * G, "park: at most 16 GiB");
         check(nemochonk_park_budget(0, 3 * G, 16 * G, 6 * G) == 512 * M, "park: 512 MiB stay allowed beside a tight tier");
         check(nemochonk_park_budget(300 * M, 1 * G, 16 * G, 0) <= 300 * M, "park: nothing new below 2 GiB of free RAM");
+    }
+
+    // FITQ 2.0 scratch planner: matches fused32 zero-accum dense sizing and split-K expert extra bound.
+    {
+        GgufFile g;
+        NemoChonkConfig cfg;
+        cfg.hidden = 1024;
+        cfg.moe_latent_dim = 1024;
+        cfg.ff_exp_default = 1024;
+        cfg.n_expert = 128;
+        cfg.n_expert_used = 1;
+        cfg.n_layer = 1;
+        cfg.layers.resize(1);
+        cfg.layers[0].has_moe = true;
+        cfg.layers[0].ff_exp = 1024;
+        g.tensors["blk.0.attn_q.weight"].type = GGML_FITQ2_FQ5;
+        g.tensors["blk.0.attn_q.weight"].ne = {1024, 1024};
+        g.tensors["blk.0.ffn_up_exps.weight"].type = GGML_FITQ2_EXPS;
+        g.tensors["blk.0.ffn_up_exps.weight"].ne = {1024, 1024, 128};
+        // Expert-extra-dominated case (C=256, K=1, H=L=F=1024): runtime split-K reserves 131,072 B extra + 278,528 B act = 409,600 B,
+        // plus 278,528 B shared act = 688,128 B total.
+        const uint64_t got = nemochonk_fitq2_scratch_bytes(g, cfg, 256);
+        check(got == 688128u, "nemochonk_fitq2_scratch_bytes: matches split-K expert extra bound (688,128 B)");
+        // Dense-dominated 422B shape (15360x5632, C=512): fused32 needs zero accum at n=512 (act_b(5632, 512) + 16 < 4 MiB).
+        GgufFile g2;
+        g2.tensors["blk.0.attn_k.weight"].type = GGML_FITQ2_FQ5;
+        g2.tensors["blk.0.attn_k.weight"].ne = {5632, 15360};
+        NemoChonkConfig cfg2;
+        cfg2.hidden = 5632;
+        cfg2.n_layer = 1;
+        cfg2.layers.resize(1);
+        const uint64_t dense_only = nemochonk_fitq2_scratch_bytes(g2, cfg2, 512);
+        // ws_512 = act_b(5632, 512) + 16 = 3,063,824; ws_8 = act_b(5632, 8) + 8*15360*1*4 + 16 = 539,408; shared = 3,063,808.
+        check(dense_only == 3063824u + 3063808u, "nemochonk_fitq2_scratch_bytes: fused32 zero-accum dense sizing");
     }
 
     if (fails) {
