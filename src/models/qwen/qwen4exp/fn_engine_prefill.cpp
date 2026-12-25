@@ -1126,6 +1126,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                                       tqllm::flashnext::turn_grid_step_block_max(f_.cp->run.small_card, int(slots_.size())));
             plan_cap = seq_cap; plan_T = T; plan_grid = false; tu = tu_now;
             grid = whole.chunk; block = in_hand_ ? std::min(whole.block, choice.block) : whole.block;
+            if (block > choice.block) {  // the chunk was fitted with a smaller block: it has to fit what is there with this one too
+                const int fits = tqllm::chunk_for_block(sh, tune_for, T, std::max(base_room.room, base_room.have) + heads_parked, mtp_bank, chunk, block, min_chunk);
+                if (fits) chunk = fits; else block = choice.block;
+            }
             // --split layer, one sequence: the split pipeline's own constant grid (kSplitTurnGrid)
             if (f_.cp->run.split && f_.cp->run.head_only && !f_.cp->run.tune.chunk_set) grid = kSplitTurnGrid;  // the same on every rank
         }

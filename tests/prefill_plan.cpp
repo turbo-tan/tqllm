@@ -379,6 +379,22 @@ int main() {
                     fits = fits && free && small.need > 0 && !refused(small.need, free) && (small.chunk < 8192 || small.block < 2048);
                 }
                 expect(fits, "#542: a plan a few MB short has a smaller one that fits");
+                // the first plan itself: chunk fitted with a small block, then planned with the turn grid's 2048
+                bool over = false, first = true;
+                for (const size_t miss : {1 * MB, 60 * MB, 300 * MB, 1500 * MB}) {
+                    const size_t room = need - mtp_b - miss;
+                    const auto pick = prefill_choice(q4, tune_np4, 13973, room, mtp_b, 0, 16384, 2048, 2048);
+                    const auto asks = [&](int chunk, int block = 2048) { return prefill_plan(q4, tune_np4(chunk, block), 13973, 0).need; };
+                    const int chunk = chunk_for_block(q4, tune_np4, 13973, room, mtp_b, pick.chunk, 2048, 2048);
+                    over = over || (pick.block < 2048 && asks(pick.chunk) > room + mtp_b);
+                    first = first && (chunk != 0) == (miss < 1500 * MB) && chunk <= pick.chunk &&  // 1500 MB short: the fitted pair stays
+                            (chunk ? asks(chunk) : asks(pick.chunk, pick.block)) <= room + mtp_b;
+                }
+                expect(over, "#542: the chunk fitted with a smaller block does not fit with the grid's");
+                expect(first, "#542: the chunk is fitted again with the grid's block, before a bank is lent");
+                expect(chunk_for_block(q4, tune_np4, 13973, need - mtp_b, mtp_b, 8192, 2048, 2048) == 8192 &&
+                           chunk_for_block(q4, tune_np4, 13973, 100 * MB, mtp_b, 8192, 2048, 2048) == 0,
+                       "#542: a chunk that fits stays; none is named when none fits");
                 expect(plan_again_in_hand(0, false, false), "#542: with four slots and nothing else running a short plan is made again");
                 expect(plan_again_in_hand(0, false, false) && !plan_again_in_hand(1, false, false) && !plan_again_in_hand(0, true, false) &&
                            !plan_again_in_hand(0, false, true),

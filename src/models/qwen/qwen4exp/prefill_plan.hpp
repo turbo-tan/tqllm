@@ -304,6 +304,17 @@ inline PrefillChoice prefill_choice(const PrefillShape & s, const PrefillTuningF
     return c;
 }
 
+// The turn grid sets a chat prompt's selection block, and it can be larger than the one its chunk was fitted with (#542: chunk
+// 8192 fitted with block 512, planned with 2048: 5607 MB of the 5550 there were). The largest chunk from `chunk` down
+// that fits `room` with that block; 0: none does.
+inline int chunk_for_block(const PrefillShape & s, const PrefillTuningFn & tune_for, int prompt_tokens, size_t room, size_t mtp_bytes,
+                           int chunk, int block, int min_chunk) {
+    for (;; chunk = std::max(min_chunk, int(size_t(chunk) * 7 / 8 / 1024 * 1024))) {
+        if (prefill_plan(s, tune_for(chunk, block), prompt_tokens, 0).need <= room + (prompt_tokens > chunk ? mtp_bytes : 0)) return chunk;
+        if (chunk <= min_chunk) return 0;
+    }
+}
+
 struct ResidentNoBorrowChoice { int chunk = 0; PrefillPlan plan{}; };
 inline ResidentNoBorrowChoice pick_resident_no_borrow_chunk(
     const PrefillShape & s, int prompt_tokens, size_t free_bytes, int current_chunk, int min_chunk,
