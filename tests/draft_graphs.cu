@@ -61,6 +61,24 @@ int main() {
         return cudaStreamSynchronize(s) == cudaSuccess;
     }();
     check(ran && calls == 2 && room.full(), "no room while recording: the step runs directly");
+    // the driver starts no kernel on a card with a few MiB free and calls that "unknown error"
+    static size_t left = 0;
+    tqllm::card_room = [] { return left; };
+    const auto fits = [](auto && body) { try { return tqllm::fits_on_card(body) ? 1 : 0; } catch (const std::exception &) { cudaGetLastError(); return -1; } };
+    const auto unknown = [] { throw std::runtime_error("dflash_tree: unknown error"); };
+    left = size_t(4) << 20;
+    check(fits(unknown) == 0, "unknown error with 4 MiB free: no room");
+    left = size_t(1) << 30;
+    check(fits(unknown) == -1, "unknown error with 1 GiB free: a fault, thrown");
+    left = 0;
+    check(fits([] { throw std::runtime_error("invalid argument"); }) == -1, "any other failure is thrown, also on a full card");
+    void * huge = nullptr;
+    check(fits([&] { (void) cudaMalloc(&huge, size_t(1) << 50); }) == 0 && cudaGetLastError() == cudaSuccess, "a refusal nobody looked at is found after the work, and cleared");
+    check(fits([] { (void) cudaSetDevice(9999); }) == -1, "another error nobody looked at is thrown");
+    (void) cudaSetDevice(9999);
+    check(fits([] {}) == 1 && cudaGetLastError() != cudaSuccess, "an error from before is not the work's: it runs, and the error stays for its owner");
+    (void) cudaSetDevice(9999);
+    check(fits(unknown) == -1, "nor does it turn a later unknown error into a full card");
     for (auto & kv : graphs) cudaGraphExecDestroy(kv.second);
     cudaFree(d);
     return failures != 0;

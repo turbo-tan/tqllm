@@ -4,6 +4,7 @@
 #include "muse_engine.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -572,7 +573,7 @@ void MuseEngine::open_drafter(const std::string & path) {
         if (!tp_mode_ && devs_.size() > 1) {
             dfl_emb_0_ = Buf(max_dfl_tok * size_t(hp.n_embd) * sizeof(bf16));
         }
-        ck(cudaHostAlloc(reinterpret_cast<void **>(&h_dfl_tok_), max_dfl_tok * sizeof(uint32_t),
+        if (!h_dfl_tok_) ck(cudaHostAlloc(reinterpret_cast<void **>(&h_dfl_tok_), max_dfl_tok * sizeof(uint32_t),
                          cudaHostAllocMapped | cudaHostAllocPortable));
     }
     {
@@ -626,6 +627,83 @@ void MuseEngine::release_drafter(const char * why) {
     ScopedRank srl(*this, drafter_rank());
     std::fprintf(stderr, "muse: drafter released (%.2f GB): %s; answers go on without drafts\n", double(drafter_->device_bytes()) / 1e9, why);
     drafter_.reset();
+}
+
+size_t MuseEngine::missing_kv(int s, uint32_t end_pos) const {
+    const SlotState & st = slot_[size_t(s)];
+    size_t bytes = 0;
+    for (const auto * planes : {&st.kc, &st.vc, &st.kc_s, &st.vc_s})
+        for (const auto & plane : *planes) bytes += plane.missing_bytes(size_t(end_pos));
+    return bytes;
+}
+
+void MuseEngine::ensure_slot_kv(int s, uint32_t end_pos) {
+    if (tp_mode_ || s < 0 || s >= slots_ || end_pos == 0) return;
+    SlotState & st = slot_[size_t(s)];
+    if (st.kc.size() != hp.n_layer) return;
+    auto grow = [&] {
+        for (auto * planes : {&st.kc, &st.vc, &st.kc_s, &st.vc_s})
+            for (auto & plane : *planes) kv_total_bytes_ += plane.ensure_pos(size_t(end_pos));
+    };
+    while (const size_t need = missing_kv(s, end_pos)) {
+        const bool room = devs_.size() != 1u || card_room() >= need + kLaunchRoom;
+        if (room && fits_on_card(grow)) return;
+        if (!make_room(s)) { grow(); return; }  // nothing left to give back: the error goes to the scheduler
+    }
+}
+
+bool MuseEngine::drop_idle_slot(int except) {
+    for (int o = 0; o < slots_; ++o) {
+        const SlotState & st = slot_[size_t(o)];
+        if (o == except || !st.gen.done || !st.gen.out.empty() || !st.mm_pending.empty()) continue;
+        if (std::none_of(st.kc.begin(), st.kc.end(), [](const MuseVmmBuffer & b) { return b.is_vmm() && b.mapped_bytes() > 0; })) continue;
+        spec_abort(o);
+        return true;
+    }
+    return false;
+}
+
+bool MuseEngine::make_room(int slot) {
+    if (devs_.size() == 1u && !tp_mode_) {
+        auto & steps = devs_[0].graph_runner;
+        if (steps.plan().live_count() > 0 || (drafter_ && drafter_->has_graphs())) {
+            synchronize();
+            steps.clear();
+            if (drafter_) drafter_->invalidate_graphs();
+            return true;
+        }
+    }
+    if (drop_idle_slot(slot)) return true;
+    if (!drafter_ || tp_mode_ || devs_.size() != 1u) return false;
+    for (int o = 0; o < slots_; ++o)
+        if (o != slot && !slot_[size_t(o)].gen.done) return false;  // another answer still drafts: this request waits
+    park_drafter();
+    return true;
+}
+
+void MuseEngine::park_drafter() {
+    synchronize();
+    parked_bytes_ = drafter_->device_bytes();
+    std::fprintf(stderr, "muse: the chat needs the drafter's memory (%.2f GB): it goes on without drafts; a shorter chat loads the drafter again\n",
+                 double(parked_bytes_) / 1e9);
+    devs_[0].graph_runner.clear();  // they copy features for it
+    drafter_.reset();
+}
+
+void MuseEngine::unpark_drafter(uint32_t prompt) {
+    if (!parked_bytes_ || card_room() < missing_kv(cur_slot_, prompt) + parked_bytes_ + image_bytes_ + kLaunchRoom) return;
+    const bool tree = tree_enabled_;
+    const auto t0 = std::chrono::steady_clock::now();
+    parked_bytes_ = 0;  // one try
+    synchronize();
+    devs_[0].graph_runner.clear();
+    if (!fits_on_card([&] { open_drafter(draft_path_); })) {
+        drafter_.reset();
+        std::fprintf(stderr, "muse: the drafter did not fit again: answers go on without drafts\n");
+        return;
+    }
+    tree_enabled_ = tree_enabled_ && tree;
+    std::fprintf(stderr, "muse: drafter loaded again in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
 int MuseEngine::lend_device_memory(size_t bytes) {

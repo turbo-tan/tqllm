@@ -99,6 +99,7 @@ public:
     static cudaError_t (*device_malloc)(void **, size_t);  // both replaced by tests
     static cudaError_t (*device_free)(void *);
     void invalidate_graphs();
+    bool has_graphs() const { return !(graphs_.empty() && inj_graphs_.empty() && multi_graphs_.empty() && multi_inj_graphs_.empty()); }
 
     // features [n][features()] BF16 of positions pos0 .. pos0 + n - 1 into every layer's K/V ring
     void inject(const __nv_bfloat16 * feats, int n, uint32_t pos0);

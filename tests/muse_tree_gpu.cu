@@ -309,6 +309,51 @@ int run_muse15_tree_verify_case(const std::filesystem::path & dir) {
                     int(drafted), int(!me.has_drafter()), int(cut == out_plain), int(next == out_plain), ok ? "PASS" : "FAIL");
         fails += !ok;
     }
+    // A chat grows on a full card (Muse TQX_M, 16 GB): its K/V gets the drafter's memory in the middle of the answer, the answer is
+    // the plain one, and the next short chat has drafts again.
+    {
+        static size_t room;
+        const auto measured = tqllm::card_room;
+        room = SIZE_MAX;
+        tqllm::card_room = [] { return room; };
+        auto eng = make_muse_engine_gguf(fq4_g, "", 16384u, dfl_dir.string());
+        auto plain = make_muse_engine_gguf(fq4_g, "", 16384u);
+        auto & me = *static_cast<tqllm::muse_detail::MuseEngine *>(eng.get());
+        std::vector<uint32_t> p(7930);  // 8,192 positions are mapped; the step to 7,936 needs the next 8,192
+        for (size_t i = 0; i < p.size(); ++i) p[i] = uint32_t(1 + (i * 7) % 60);
+        const auto ref = run_req(*plain, p, 0, nullptr);
+        const auto ref_short = run_req(*plain, base_p, 0, nullptr);
+        std::vector<uint32_t> first(p.begin(), p.begin() + 7912);
+        const auto ref_first = run_req(*plain, first, 0, nullptr);
+        me.set_ignore_eos(true);
+        me.spec_begin(first, 24u, 0);
+        bool more = me.spec_advance();
+        const bool had = me.has_drafter();
+        size_t planes = 0, mapped = 0;
+        for (const auto & k : me.slot_[0].kc)
+            if (k.is_vmm()) { ++planes; mapped += k.mapped_bytes(); }
+        const bool step = planes == 0 || mapped <= planes * (size_t(4) << 20);  // 8,192 positions of 512 bytes, not 65,536
+        room = 0;
+        while (more) more = me.spec_advance();
+        const auto cut = me.spec_finish(nullptr);
+        const bool parked = !me.has_drafter() && me.parked_bytes_ > 0;
+        const auto whole = run_req(me, p, 0, nullptr);
+        const bool still = !me.has_drafter();
+        room = SIZE_MAX;
+        uint64_t n[5]{};
+        const auto next = run_req(me, base_p, 0, n);
+        const bool back = me.has_drafter() && n[1] > 0;
+        // an error of an earlier call is not the step's
+        bool old = false;
+        plain->spec_begin(base_p, 24u, 0);
+        (void) cudaSetDevice(9999);
+        try { while (plain->spec_advance()) {} old = plain->spec_finish(nullptr) == ref_short; } catch (const std::exception & e) { std::printf("threw: %s\n", e.what()); }
+        const bool ok = had && step && parked && still && back && cut == ref_first && whole == ref && next == ref_short && old;
+        std::printf("case %-18s had=%d step=%d parked=%d still=%d back=%d same=%d/%d/%d old=%d -> %s\n", "drafter_for_kv", int(had), int(step), int(parked),
+                    int(still), int(back), int(cut == ref_first), int(whole == ref), int(next == ref_short), int(old), ok ? "PASS" : "FAIL");
+        fails += !ok;
+        tqllm::card_room = measured;
+    }
     if (spec_cap->memory_loans()) { std::printf("FAIL [drafter_loan] an engine without images lends its drafter\n"); ++fails; }
     // Verify Dflash2Drafter::draft_tree_candidates and legacy draft_tree preserve budget > block-1 (B=8, budget=15).
     {

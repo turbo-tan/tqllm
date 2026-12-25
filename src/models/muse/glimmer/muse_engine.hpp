@@ -317,6 +317,12 @@ struct MuseEngine final : Engine, MemoryLoans {
     size_t image_bytes_ = 0;    // one card: working memory of the largest image (0: no --mmproj)
     bool skip_drafter_ = false;  // muse_plan_images: no room for it
     void release_drafter(const char * why);
+    // One card, full: the drafter's memory goes to a long chat's K/V. The next chat with room for both loads it again.
+    std::string draft_path_;
+    bool told_old_error_ = false;
+    size_t parked_bytes_ = 0;  // > 0: parked, and what it needs
+    void park_drafter();
+    void unpark_drafter(uint32_t prompt);
     std::vector<int> feat_slot_;
     Buf feat_;
     Buf feat_recv_;
@@ -392,6 +398,11 @@ struct MuseEngine final : Engine, MemoryLoans {
     Dflash2Drafter::HeadFn dfl_head();
     Dflash2Drafter::HeadTopkFn dfl_head_topk_nvf4();
     void ensure_slot_kv(int s, uint32_t end_pos);
+    uint32_t step_end(size_t pos) const { return uint32_t(std::min<size_t>(pos + kMaxVerifyN, context_)); }
+    size_t missing_kv(int s, uint32_t end_pos) const;
+    bool make_room(int slot);  // gives back what the slot can do without: step graphs, another chat's K/V, the drafter; false: nothing left
+    void drop_old_error();
+    void load_step_kernels();
     bool drop_idle_slot(int except);  // gives back the K/V one finished slot keeps for reuse; false: there is none
     void shrink_slot_kv(int s, uint32_t keep_pos);
     void cleanup_cuda();

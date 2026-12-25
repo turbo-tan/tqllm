@@ -512,6 +512,8 @@ void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count
     }
     st.cached.resize(keep);
     shrink_slot_kv(cur_slot_, uint32_t(prompt.size()));
+    if (keep == 0u) unpark_drafter(uint32_t(prompt.size()) + kMaxVerifyN);
+    ensure_slot_kv(cur_slot_, step_end(prompt.size()));  // before the drafter reads along: this may take its memory
     const int n_pref = int(prompt.size() - keep);
     if (drafter_) {
         struct FeatGuard {
@@ -636,11 +638,14 @@ struct MuseEngine::StepOps : SlotOps {
     double step_ms() const {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
-    void begin() { e.keep_turn_end(e.cur_slot_, g.pos, g.pos); }
+    void begin() {
+        e.ensure_slot_kv(e.cur_slot_, e.step_end(g.pos));  // before drafting: this may take the drafter's memory
+        e.keep_turn_end(e.cur_slot_, g.pos, g.pos);
+    }
     int depth() const { return e.draft_depth(st); }
     bool draft(int budget, spec::SpecBlock<> & b) {
         if (draft_tree(budget, b) || draft_chain(budget, b)) return true;
-        if (e.image_bytes_ && e.drafter_->off()) e.release_drafter("no memory left to draft beside images");
+        if (e.image_bytes_ && e.drafter_ && e.drafter_->off()) e.release_drafter("no memory left to draft beside images");
         return false;
     }
     bool draft_tree(int max_drafts, spec::SpecBlock<> & b) {
@@ -726,7 +731,10 @@ struct MuseEngine::StepOps : SlotOps {
         }
     }
     void commit(const spec::SpecBlock<> & b, const spec::SpecWalk<> & w) {
-        if (!b.chain()) e.compact_tree_state(e.cur_slot_, g.pos, w.path.data(), w.rows(), true);
+        if (!b.chain()) {
+            e.compact_tree_state(e.cur_slot_, g.pos, w.path.data(), w.rows(), true);
+            if (e.devs_.size() == 1u) check_launches("muse: the accepted drafts were not kept");
+        }
         keep_path_tokens(st.cached, g.pos, b, w);
         e.inject_kept(w.rows(), g.pos);
         if (from != From::tree && width_policy) st.width_policy.record(b.drafts(), w.accepted(), step_ms());
@@ -807,6 +815,7 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
         auto seq = sequence(st);
         done[i] = st.gen.done = st.gen.done || !Runner::open(seq, SlotOps{*this, st});
         if (done[i]) continue;
+        ensure_slot_kv(s, step_end(seq.pos));
         keep_turn_end(s, seq.pos, seq.pos);
         live.push_back({i, s, Runner::budget(seq, draft_depth(st)), {}});
         live.back().block.start(seq.pending);
@@ -876,7 +885,9 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
     const int total_n = int(batch_toks.size());
     const FlagGuard fast(fast_greedy_head_, all_greedy);
 
+    drop_old_error();
     forward_batched(batch_toks.data(), total_n, segs);
+    check_launches("muse: a step did not start");
 
     {
         ScopedRank srl(*this, head_rank());

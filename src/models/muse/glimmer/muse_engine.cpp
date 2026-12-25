@@ -136,6 +136,7 @@ void MuseEngine::init_from_gguf(const GgufFile & f, const std::string & draft) {
         load(f);
     }
     if (!draft.empty() && !skip_drafter_) {
+        draft_path_ = draft;
         open_drafter(draft);
     }
     int dev0 = devs_.empty() ? 0 : devs_[0].dev;
@@ -168,11 +169,12 @@ void MuseEngine::init_from_gguf(const GgufFile & f, const std::string & draft) {
     if (qsa_from_opt_ > 0) {
         qsa_open(f, qsa_from_opt_);
     }
+    if (!tp_mode_ && devs_.size() == 1u) load_step_kernels();
     if (drafter_ && slots_ > 1 && !tp_mode_ && devs_.size() == 1u) {
         size_t kv = 0;  // what a request maps when it starts
         for (const auto * planes : {&slot_[0].kc, &slot_[0].vc, &slot_[0].kc_s, &slot_[0].vc_s})
             for (const auto & plane : *planes)
-                if (plane.is_vmm() && plane.mapped_bytes() == 0) kv += plane.chunk_bytes();
+                if (plane.mapped_bytes() == 0) kv += plane.missing_bytes(size_t(65536) - 256);
         (void) drafter_->reserve_batch(slots_, kv);
     }
 }
@@ -1023,13 +1025,13 @@ void MuseEngine::allocate() {
             } else {
                 auto init_global = [&](int bits, MuseVmmBuffer & plane, MuseVmmBuffer & sc_plane) {
                     if (bits == 8) {
-                        plane.init(dev, size_t(context_), size_t(hp.n_head_kv) * 128u, 65536u);
-                        sc_plane.init(dev, size_t(context_), size_t(hp.n_head_kv) * 8u, 65536u);
+                        plane.init(dev, size_t(context_), size_t(hp.n_head_kv) * 128u);
+                        sc_plane.init(dev, size_t(context_), size_t(hp.n_head_kv) * 8u);
                     } else if (bits == 4) {
-                        plane.init(dev, size_t(context_), size_t(hp.n_head_kv) * 64u, 65536u);
-                        sc_plane.init(dev, size_t(context_), size_t(hp.n_head_kv) * 8u, 65536u);
+                        plane.init(dev, size_t(context_), size_t(hp.n_head_kv) * 64u);
+                        sc_plane.init(dev, size_t(context_), size_t(hp.n_head_kv) * 8u);
                     } else {
-                        plane.init(dev, size_t(context_), KD * 2u, 65536u);
+                        plane.init(dev, size_t(context_), KD * 2u);
                     }
                     any_vmm = any_vmm || plane.is_vmm() || sc_plane.is_vmm();
                     kv_total_bytes_ += plane.mapped_bytes() + sc_plane.mapped_bytes();
@@ -1257,32 +1259,33 @@ void MuseEngine::gemm_dequant_cublas(const Mat & m, const __half * xh, bf16 * ou
     mk::f16_to_bf16(c_buf, output, size_t(n) * size_t(m.rows), D.stream);
 }
 
-void MuseEngine::ensure_slot_kv(int s, uint32_t end_pos) {
-    if (tp_mode_ || s < 0 || s >= slots_ || end_pos == 0) return;
-    SlotState & st = slot_[size_t(s)];
-    if (st.kc.size() != hp.n_layer) return;
-    auto grow = [&] {
-        for (uint32_t l = 0; l < hp.n_layer; ++l) {
-            if (hp.is_swa(l) && swa_ring_ > 0) continue;
-            kv_total_bytes_ += st.kc[l].ensure_pos(size_t(end_pos));
-            kv_total_bytes_ += st.vc[l].ensure_pos(size_t(end_pos));
-            if (st.kc_s[l].p) kv_total_bytes_ += st.kc_s[l].ensure_pos(size_t(end_pos));
-            if (st.vc_s[l].p) kv_total_bytes_ += st.vc_s[l].ensure_pos(size_t(end_pos));
-        }
-    };
-    while (!fits_on_card(grow))
-        if (!drop_idle_slot(s)) { grow(); return; }  // nothing left to give back: the error goes to the scheduler
+// The runtime keeps a refused launch as its last error only. Every step looks for its own after it, so one found before a step
+// comes from a call whose failure was accepted
+void MuseEngine::drop_old_error() {
+    const cudaError_t e = cudaGetLastError();
+    if (e == cudaSuccess || e == cudaErrorMemoryAllocation || told_old_error_) return;
+    told_old_error_ = true;
+    std::fprintf(stderr, "muse: an earlier GPU call had failed (%s); the step does not depend on it\n", cudaGetErrorString(e));
 }
 
-bool MuseEngine::drop_idle_slot(int except) {
-    for (int o = 0; o < slots_; ++o) {
-        const SlotState & st = slot_[size_t(o)];
-        if (o == except || !st.gen.done || !st.gen.out.empty() || !st.mm_pending.empty()) continue;
-        if (std::none_of(st.kc.begin(), st.kc.end(), [](const MuseVmmBuffer & b) { return b.is_vmm() && b.mapped_bytes() > 0; })) continue;
-        spec_abort(o);
-        return true;
-    }
-    return false;
+// The driver loads a kernel at its first launch. One that finds no memory then is refused, and refused again when memory is
+// free ("unknown error"). Those of 1 to 16 rows are first needed in the middle of answers: they are loaded here
+void MuseEngine::load_step_kernels() {
+    DevCtx & D = cur();
+    std::set<std::tuple<uint32_t, uint32_t, int, int>> seen;
+    const auto load = [&](const Mat & m) {
+        if (!m.p || !m.fmt || !seen.emplace(m.type, m.layout, m.rows, m.cols).second) return;
+        const Buf & out = size_t(m.rows) * size_t(kMaxVerifyN) * sizeof(bf16) <= D.gate_up.n ? D.gate_up : D.qkvg;
+        const int most = std::min(kMaxVerifyN, std::max(m.fmt->max_matvec_cols(), m.fmt->max_exact_cols()));
+        for (int n = 1; n <= most && size_t(m.rows) * size_t(n) * sizeof(bf16) <= out.n; ++n) m.fmt->matvec(m, D.xh.as<__half>(), out.as<bf16>(), n, D.stream);
+    };
+    for (const auto & L : layer_)
+        for (const Mat * m : {&L.qkvg, &L.q, &L.k, &L.v, &L.attn_gate, &L.o, &L.gate_up, &L.ffn_gate, &L.ffn_up, &L.ffn_down}) load(*m);
+    if (head_.fmt && head_.type != GGML_TQ3_4S)
+        for (int n = 1; n <= std::min(kMaxVerifyN, std::max(1, head_.fmt->max_exact_cols())); ++n)
+            head_.fmt->matvec_f32(head_, D.xh.as<__half>(), vlog_.as<float>(), n, D.stream);
+    ck(cudaStreamSynchronize(D.stream));
+    check_launches("muse: the kernels of a step");
 }
 
 void MuseEngine::shrink_slot_kv(int s, uint32_t keep_pos) {
@@ -1864,6 +1867,7 @@ void MuseEngine::forward(const uint32_t * ids, int n, uint32_t pos, bool head, b
     const bool need_full_logits = head && !fast_greedy_head_;
     verify_amax_mapped_ready_ = uses_mapped_verify_amax(n, head, all_rows, need_full_logits);
     const bool tree_active = all_rows && tree_verify_;
+    drop_old_error();
     const int seq_max = int(pos) + n;
     const uint32_t sparse = qsa_ ? qsa_begin(pos, n) : 0u;
     const bool one_kind = sparse == 0u || sparse == (1u << n) - 1u;  // all rows dense or all sparse
@@ -1891,6 +1895,7 @@ void MuseEngine::forward(const uint32_t * ids, int n, uint32_t pos, bool head, b
     if (qsa_) {
         qsa_end(pos, n);
     }
+    if (W == 1) check_launches("muse: a step did not start");
 
     if (drafter_) {
         const bool tapped = capture_feat_ && !skip_feat_tap_;
