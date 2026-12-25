@@ -25,6 +25,8 @@ int main() {
     expect("--split layer --split-at with one cut: two cards", tqllm::cards_in_use(0, 3, true, false, false, 1) == V{0, 1});
     expect("--split tp: two cards", tqllm::cards_in_use(0, 3, false, true, false, 0) == V{0, 1});
     expect("one process per rank: its own card", tqllm::cards_in_use(1, 2, true, false, true, 0) == V{1});
+    expect("a card no build supports is not sent to a source build",
+           tqllm::missing_gpu_code_message("GT 1030", 6, 1).find("CMAKE_CUDA_ARCHITECTURES") == std::string::npos);
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) { std::puts("SKIP: no CUDA device"); return bad ? 1 : 77; }
     cudaDeviceProp prop{};

@@ -13,6 +13,9 @@
 namespace tqllm {
 
 inline std::string missing_gpu_code_message(const std::string & card, int major, int minor) {
+    if (major < 7)  // no engine runs there, from source either
+        return card + " (compute capability " + std::to_string(major) + "." + std::to_string(minor) +
+               ") is too old for tqLLM, which needs 7.0 or newer: pick another card with CUDA_VISIBLE_DEVICES";
     const std::string arch = std::to_string(major) + std::to_string(minor);
     return "this build of tqLLM has no GPU code for " + card + " (compute capability " + std::to_string(major) + "." +
            std::to_string(minor) + "): build it from source with -DCMAKE_CUDA_ARCHITECTURES=" + arch +
