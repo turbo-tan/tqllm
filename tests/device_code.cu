@@ -1,5 +1,5 @@
 // A card the build has no GPU code for (V100 with the 3.8.0 pip wheel: "RoPE position table: launch failed" after a full load).
-// Built twice from the same sources: TQLLM_FOREIGN_ARCH=1 for an architecture this machine's card cannot run, and with the
+// Built twice from the same sources: TQLLM_FOREIGN_ARCH=75 (86, ...) for that architecture alone, skipped on a card that can run it, and with the
 // build's own architectures, where the check must stay silent.
 #include "device_code.hpp"
 #include "qwen4exp_kernels.cuh"
@@ -31,6 +31,12 @@ int main() {
     if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) { std::puts("SKIP: no CUDA device"); return bad ? 1 : 77; }
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, 0);
+#if TQLLM_FOREIGN_ARCH
+    if (prop.major == TQLLM_FOREIGN_ARCH / 10 && prop.minor >= TQLLM_FOREIGN_ARCH % 10) {  // real code runs on the same major, minor or later
+        std::printf("SKIP: %s (compute capability %d.%d) runs sm_%d code\n", prop.name, prop.major, prop.minor, TQLLM_FOREIGN_ARCH);
+        return bad ? 1 : 77;
+    }
+#endif
     const std::string refused = thrown([] { tqllm::require_gpu_code({0}); });
     std::printf("%s, compute capability %d.%d: %s\n", prop.name, prop.major, prop.minor, refused.empty() ? "accepted" : refused.c_str());
 #if TQLLM_FOREIGN_ARCH
