@@ -43,7 +43,7 @@ int compact(tqllm::Model & m) {
 struct Back { std::vector<float> logits; Ids text; uint32_t reused = 0; bool compacts_again = false; };
 // A, then B (compacted or not), then A with 200 more tokens
 Back come_back(const std::string & path, bool compact_b) {
-    tqllm::Model m(path, "", 40960, 1, options(4, true));
+    tqllm::Model m(path, path, 40960, 1, options(4, true));
     m.set_ignore_eos(true);
     const Ids a = random_ids(27000, 1), b = random_ids(27000, 2);
     m.generate_spec(a, 4, 0);
@@ -64,7 +64,7 @@ Back come_back(const std::string & path, bool compact_b) {
     return r;
 }
 double free_after_load(const std::string & path, int ratio, bool between_requests, bool * prompt_cache) {
-    tqllm::Model m(path, "", 40960, 1, options(ratio, between_requests));
+    tqllm::Model m(path, path, 40960, 1, options(ratio, between_requests));
     size_t left = 0, total = 0;
     cudaMemGetInfo(&left, &total);
     Ids p = random_ids(3000, 4);
