@@ -1,14 +1,14 @@
 """tqSense readouts over HTTP (tqserve + a tqSense GGUF): a readout at position i equals a one-token logprob_token_ids
 request on prompt[:i + 1] (one prefill, many readouts). Bit-exact wherever both prefills run the same kernels on row i: the
-last position of the same prompt (any mode), and mode base on chunks up to the native-GEMM crossover (348 columns on a
-3090). Two engine kernels give a row a value that depends on the chunk's column count, so there the two requests differ
-by rounding only (bounded by TOL): the dequant + cuBLAS projections past the crossover, and in mode decide the LoRA
-add-on's cuBLAS GEMMs (lora_apply_gemm, from 17 columns), whose algorithm cuBLAS picks per shape. A list of prompts
-answers exactly like the prompts one by one. Needs TQLLM_TQSENSE_GGUF; exit 77 = skipped. Prints the max abs log-prob
-difference per regime.
+last position of the same prompt (any mode), and mode base on chunks up to the native-GEMM crossover. tqserve measures that
+limit at load and logs it (348 columns on a 3090, 295 on a 5060 Ti), and the test takes its prompt length from there. Two
+engine kernels give a row a value that depends on the chunk's column count, so there the two requests differ by rounding
+only (bounded by TOL): the dequant + cuBLAS projections past the crossover, and in mode decide the LoRA add-on's cuBLAS
+GEMMs (lora_apply_gemm, from 17 columns), whose algorithm cuBLAS picks per shape. A list of prompts answers exactly like
+the prompts one by one. Needs TQLLM_TQSENSE_GGUF; exit 77 = skipped. Prints the max abs log-prob difference per regime.
 
   python3 tests/test_tqsense_readouts_live.py PATH/TO/tqserve"""
-import json, os, random, socket, subprocess, sys, time, urllib.error, urllib.request
+import json, os, random, re, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 TOL = float(os.environ.get("TQLLM_READOUT_TOL", "0.1"))
 
@@ -43,6 +43,13 @@ def readouts(base, prompt, ro, mode="decide"):
     return r["choices"][0]["readouts"]
 
 
+# Longest chunk that every projection still reads without dequant + cuBLAS. A load can measure more than once (buffers
+# made smaller): the lowest value holds for the last one too.
+def native_limit(log):
+    found = [int(n) for n in re.findall(r"^tqllm: prefill .* up to (\d+) columns$", log, re.M)]
+    return min(found) if found else None
+
+
 def main():
     gguf = os.environ.get("TQLLM_TQSENSE_GGUF")
     if not gguf:
@@ -50,8 +57,9 @@ def main():
         return 77
     port = free_port()
     base = f"http://127.0.0.1:{port}"
+    log = tempfile.NamedTemporaryFile()
     srv = subprocess.Popen([sys.argv[1], "--model", gguf, "--host", "127.0.0.1", "--port", str(port), "--np", "2",
-                            "--context", "8192", "--max-tokens", "8"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            "--context", "8192", "--max-tokens", "8"], stdout=subprocess.DEVNULL, stderr=log)
     rng = random.Random(7)
     failures = []
     try:
@@ -63,10 +71,17 @@ def main():
                 if srv.poll() is not None:
                     raise SystemExit("FAIL: tqserve exited while loading")
                 time.sleep(1)
+        with open(log.name, errors="replace") as f:
+            limit = native_limit(f.read())
+        if limit is None or limit < 24:
+            raise SystemExit(f"FAIL: no usable native prefill limit in the load log ({limit})")
+        n_native = min(300, limit)
+        print(f"native prefill up to {limit} columns on this GPU, exact check with {n_native}")
         cands = [32, 33, 34, 35, 15, 16, 17, 18]  # A B C D 0 1 2 3 (Qwen ids)
         # (mode, regime, prompt length, positions, exact)
         regimes = [("base", "verify (<= 16 tokens)", 16, [0, 3, 9, 15], True),
-                   ("base", "native columns (17..300)", 300, [16, 17, 40, 128, 211, 299], True),
+                   ("base", f"native columns (17..{n_native})", n_native,
+                    sorted({p for p in (16, 17, 40, 128, 211) if p < n_native} | {n_native - 1}), True),
                    ("base", "dequant + cuBLAS (> 348)", 700, [16, 349, 420, 699], False),
                    ("decide", "verify (<= 16 tokens)", 16, [0, 3, 9, 15], True),
                    ("decide", "LoRA cuBLAS (17..300)", 300, [16, 17, 40, 128, 211, 299], False),
