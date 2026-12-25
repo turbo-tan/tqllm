@@ -559,6 +559,14 @@ int main() {
         check(reusable_prefix(seq, snap, std::vector<uint32_t>{1, 2, 3, 0, 5, 6, 7, 8, 9}) == 0, "an earlier token differs: no reuse");
         check(reusable_prefix(seq, snap, std::vector<uint32_t>{1, 2, 3, 4, 5, 6, 7, 8}) == 0, "a prompt no longer than snap: no reuse");
         check(reusable_prefix(seq, 0, std::vector<uint32_t>{1, 2, 3}) == 0, "no snapshot: no reuse");
+        {   // a long chat: a difference in the first or the last compared token counts, one after it does not
+            std::vector<int> kept(131072); for (size_t i = 0; i < kept.size(); ++i) kept[i] = int(i * 7 % 248000);
+            const int at = 131000; std::vector<uint32_t> next(kept.begin(), kept.end());
+            check(reusable_prefix(kept, at, next) == at, "131K tokens equal: reused");
+            auto other = next; other[0] ^= 1u; check(reusable_prefix(kept, at, other) == 0, "the first token differs: no reuse");
+            other = next; other[size_t(at)] ^= 1u << 17; check(reusable_prefix(kept, at, other) == 0, "the token at snap differs: no reuse");
+            other = next; other[size_t(at) + 1] ^= 1u; check(reusable_prefix(kept, at, other) == at, "a token after snap differs: reused");
+        }
         {   // the reply's state: prompt {1..8}, output {9, 10} (10 not fed) -> live 9; the next turn repeats prompt ++ output
             check(reusable_from(seq, 9, 6, std::vector<uint32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}) == 9, "next turn = prompt ++ reply ++ message: reuse [0, live)");
             check(reusable_from(seq, 9, 6, std::vector<uint32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 99, 11}) == 6, "the last output token differs: the snapshot");

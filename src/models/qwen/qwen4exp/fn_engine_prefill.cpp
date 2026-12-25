@@ -728,12 +728,13 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 release_decode_buffers(true);
                 fr = tqllm::device_free_bytes();
                 const size_t rem_rows = has_model ? (own > own_have ? own - own_have : 0) : seq_rows;
-                const size_t keep = regrow_keep(rem_rows);
-                give = std::max(short_now(fr), keep > fr ? keep - fr : 0);
-                if (give && f_.cp->gpu_embd_bytes() > 0) {
+                const size_t keep = regrow_keep(rem_rows), copies = caching() ? tqllm::flashnext::kKeptStateCopies * f_.seq_fixed : 0;
+                const auto want = [&] { return tqllm::flashnext::lone_request_shrink_bytes(fr, keep, copies, reclaim_before_shrink && !kv_host, short_now); };
+                give = want();
+                if (give && f_.cp->gpu_embd_bytes() > 0) {  // the word table goes before any expert slot
                     (void) release_gpu_embd_if_loaded("request K/V room before shrinking expert banks");
                     fr = read_free();
-                    give = std::max(short_now(fr), keep > fr ? keep - fr : 0);
+                    give = want();
                 }
             }
             if (give) (void) do_shrink(give);
@@ -1877,6 +1878,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     if (S().model_) S().model_->sync_refill_counts(*f_.cache);
     refill_borrowed(); f_.cp->rt.trim_below = SIZE_MAX;
     stamp("banks refilled");
+    if (turn && turn_fast && P >= 2048 && tqllm::flashnext::qsa_scratch_rows(17, f_.cp->rt.kv_capacity, tqllm::device_free_bytes()) > 17)
+        (void) shared_qsa_scratch(*f_.cp, tqllm::flashnext::kTurnFastStep, 4, 2048);  // the next turn's, built now
     // a rank done before the last one: every queued expert now, on the drip stream, before it waits for the others below
     if (split_drain_refill(run.head_only, host_res, head)) { f_.cache->drip_refill(SIZE_MAX / 4); stamp("refill queue issued"); }
     // a kept state counts only when every layer took it, on every rank (agreed here: a rank that finished its layers

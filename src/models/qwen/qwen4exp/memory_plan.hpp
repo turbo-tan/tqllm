@@ -209,6 +209,17 @@ inline size_t kv_to_device_keep_free(size_t trunk_need, size_t host_kv_back, siz
     const size_t after_kv = trunk_need > host_kv_back ? trunk_need - host_kv_back : 0;
     return std::max(floor_bytes, after_kv);
 }
+// Rows of the shared QSA selection scratch for a step of `rows` queries. Decode takes 16. A chat turn's new rows
+// (--turn-chunks fast, up to kTurnFastStep) take one size, so turns of 34 and then 36 rows do not free and build it again
+// between layers (a device sync, a pool trim and six allocations); short of memory, the step's own rows.
+inline size_t qsa_scratch_row_bytes(int capacity) {  // the lean scratch (QsaBatchScratch): query, score bits, sorted keys, positions
+    return size_t(4 * 128) * 4 + std::max<size_t>(size_t(std::max(0, capacity)) / 4, 1024) * 4 + 1024 * 8 + size_t(2048 + 3) * 5;
+}
+inline int qsa_scratch_rows(int rows, int capacity, size_t free) {
+    if (rows <= 16) return 16;
+    if (rows > kTurnFastStep) return rows;
+    return free >= bank_tier_keep_bytes(false, true) + size_t(kTurnFastStep) * qsa_scratch_row_bytes(capacity) ? kTurnFastStep : rows;
+}
 struct MemShape {
     int attention_layers = 0;  // layers with QSA indexer keys
     int kv_heads = 0, head_dim = 0, index_dim = 0;
@@ -307,6 +318,22 @@ inline size_t request_shrink_bytes(const MemShape & s, const MemRun & r, size_t 
     const size_t kv_need = has_model ? sequence_kv_grow_bytes(s, own_have, tokens) : sequence_kv_bytes(s, int(tokens));
     const size_t need = kv_need + (has_model ? 0 : seq_fixed) + context_keep(s, r).reserve;
     return free >= need ? 0 : need - free;
+}
+
+// The copies of a sequence's recurrent state the prompt cache keeps beside it (message start, grid, selection block).
+constexpr int kKeptStateCopies = 3;
+
+// What the banks give back before the only running request starts, once the last request's buffers are released. `keep` is
+// what regrow leaves free (regrow_keep_bytes): a short request makes that much room at once, so its banks are not rebuilt
+// twice. That cushion alone never takes slots from a card that holds every expert: one slot less in a layer ends its fast
+// decode path, and the turns that follow run on it (RTX 3090, 129K prompt: 1872 MB free, about 1566 MB needed, 112 MB of
+// slots given back). `full_resident`: every expert has a slot and nothing released comes back in this request (host K/V
+// gathers do). `state_copies`: kept state the shortfall does not count; without room for it the last lent bank could not
+// come back after the prompt.
+template <class ShortfallFn>
+inline size_t lone_request_shrink_bytes(size_t free, size_t keep, size_t state_copies, bool full_resident, ShortfallFn && shortfall) {
+    if (full_resident && !shortfall(free > state_copies ? free - state_copies : 0)) return 0;
+    return std::max(shortfall(free), keep > free ? keep - free : 0);
 }
 
 // Rebuilding a smaller expert bank allocates its new contiguous buffers before freeing the old bank and rounds
