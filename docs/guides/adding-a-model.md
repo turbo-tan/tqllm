@@ -47,6 +47,7 @@ Who uses each part today, and which tests cover it: [shared runtime parts](../AR
 | Free device memory, with `--vram-budget` kept | `src/core/device_free_cuda.hpp` | `device_free_bytes()`; do not call `cudaMemGetInfo` for a plan |
 | Sampling (temperature, top-k / top-p, presence, speculative accept) | `src/spec/token_sampling.hpp` | `top_dist`, `draw`, `accept_drafts` over the head's top-16 |
 | Drafting | `src/spec/` | `Dflash2Drafter`, `SuffixCopy` (copies from the context), token trees |
+| Request loop without drafts | `src/spec/one_token_engine.hpp` | derive from `OneTokenEngine`: begin, step, finish, stop rules, sampling settings; the engine gives five functions |
 | Vision encoders | `src/vision/` | `--mmproj` |
 | GGUF / safetensors readers, tokenizer, options, CUDA helpers | `src/core/` | |
 | `--exact on` semantics | `src/engine/model.cpp` | set `exact_path = false` in the registry entry until the engine has an exact path; the server then warns |
