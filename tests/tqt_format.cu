@@ -28,6 +28,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace tqllm_cuda {
@@ -99,6 +100,63 @@ std::string write_gguf(const std::string & path, const char * key, const char * 
     while (o.tellp() % 32) o.put(0);
     o.write(data.data(), std::streamsize(data.size()));
     return path;
+}
+
+// The expert view of a dense matrix (Qwen4 MoE's projections): all rows of x in one launch give the bits of one launch per row, and
+// those agree with the CPU decoder. Its weights are in TQ4's rotated basis, so the reference is weights * (H D x / sqrt(128)), the
+// rotation done here in double precision from its definition.
+void expert_view_rows(uint32_t ty, int kb, const char * label, int R, int K, std::mt19937 & rng, const tqllm::Upload & up) {
+    const std::string tag = std::string(label) + " [" + std::to_string(R) + " x " + std::to_string(K) + "] ";
+    const auto * ef = tqllm::expert_weight_format(ty);
+    check(ef && ef->has_matvec_f32_rot() == tqllm::has_mma_m16n8(), tag + "expert view: one weight read for several rows of x");
+    if (!ef || !ef->has_matvec_f32_rot()) return;
+    const int NC = 16;
+    const auto raw = make_blocks_kb(kb, R, K, rng);
+    std::vector<float> ref(size_t(R) * K);
+    tqllm::dequantize_host_rows(ty, raw.data(), ref.data(), R, K);
+    const tqllm::Mat m = ef->load(raw, R, K, up, nullptr);
+    std::vector<__half> x(size_t(NC) * K);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (auto & v : x) v = __float2half(nd(rng));
+    static const uint32_t signs[4] = {0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u};
+    std::vector<double> xr(x.size());
+    for (size_t b = 0; b < x.size(); b += 128)
+        for (int i = 0; i < 128; ++i) {
+            double d = 0;
+            for (int c = 0; c < 128; ++c) {
+                const bool neg = ((signs[c >> 5] >> (c & 31)) & 1u) != (unsigned(__builtin_popcount(unsigned(i & c))) & 1u);
+                d += (neg ? -1. : 1.) * __half2float(x[b + size_t(c)]);
+            }
+            xr[b + size_t(i)] = d / std::sqrt(128.);
+        }
+    auto * dx = dev(x);
+    auto * dr = dalloc<__half>(x.size());
+    auto * y = dalloc<float>(size_t(NC) * R);
+    ef->rot128_rows(dx, dr, NC, K, nullptr);
+    std::vector<float> want;
+    double se = 0, sr = 0;
+    for (int n = 0; n < NC; ++n) {
+        ef->matvec_f32(m, dx + size_t(n) * K, y, 1, nullptr);
+        const auto one = host(y, size_t(R));
+        want.insert(want.end(), one.begin(), one.end());
+        for (int r = 0; r < R; ++r) {
+            double d = 0;
+            for (int c = 0; c < K; ++c) d += double(ref[size_t(r) * K + c]) * xr[size_t(n) * K + c];
+            se += (one[r] - d) * (one[r] - d), sr += d * d;
+        }
+    }
+    // the kernels round the rotated input to FP16: FP16 precision, not FP32
+    check(std::sqrt(se / sr) < 2e-3, tag + "expert view matvec_f32 vs double dot over the CPU reference (rel-rms)", std::sqrt(se / sr));
+    size_t wrong = 0;
+    for (const int nc : {1, 2, 3, 5, 7, 8, 9, 16}) {
+        cudaMemset(y, 0x7F, size_t(NC) * R * 4);
+        ef->matvec_f32_rot(m, dr, y, nc, nullptr);
+        const auto got = host(y, size_t(NC) * R);
+        const auto * bits = reinterpret_cast<const unsigned char *>(got.data());
+        wrong += std::memcmp(got.data(), want.data(), size_t(nc) * R * 4) != 0;
+        wrong += !std::all_of(bits + size_t(nc) * R * 4, bits + got.size() * 4, [](unsigned char b) { return b == 0x7F; });
+    }
+    check(wrong == 0, tag + "matvec_f32_rot == matvec_f32 per row of x, rows beyond n untouched (differing runs)", double(wrong));
 }
 
 // --bench: matvec timing at the Qwen3.8-27B decode shapes, every TQT variant vs the TQ4 matvec (engine rule), same
@@ -410,6 +468,11 @@ int main(int argc, char ** argv) {
         allocs.push_back(p);
         return static_cast<const void *>(p);
     };
+    for (const auto & [R, K] : {std::pair{1000, 5120}, {77, 640}, {520, 17408}, {8192, 2048}, {256, 8192}}) {
+        expert_view_rows(tqllm::GGML_TQT, 8, "TQT", R, K, rng, up);
+        expert_view_rows(tqllm::GGML_TQT3, 6, "TQT3", R, K, rng, up);
+        expert_view_rows(tqllm::GGML_TQT2, 4, "TQT2", R, K, rng, up);
+    }
     struct DenseSpec { uint32_t ty; int kb; const char * label; };
     for (const DenseSpec ds : {DenseSpec{tqllm::GGML_TQT, 8, "TQT"}, DenseSpec{tqllm::GGML_TQT3, 6, "TQT3"}}) {
         const tqllm::WeightFormat * fmt = tqllm::weight_format(ds.ty);
@@ -486,40 +549,6 @@ int main(int argc, char ** argv) {
                     const double rel_rms = std::sqrt(err / ref2);
                     check(rel_rms < 1e-5, tag + "Volta MMA vs SIMT, columns=" + std::to_string(nc), rel_rms);
                 }
-            }
-            // the expert view as a dense matrix (Qwen4 MoE): all rows of x in one launch give the bits of one launch per row, and
-            // those agree with the CPU decoder
-            const auto * ef = fmt->expert_format();
-            check(ef->has_matvec_f32_rot() == tqllm::has_mma_m16n8(), tag + "expert view: one weight read for several rows of x");
-            if (ef->has_matvec_f32_rot()) {
-                const tqllm::Mat em = ef->load(raw, R, K, up, nullptr);
-                auto * dr = dalloc<__half>(size_t(NC) * K);
-                ef->rot128_rows(dx, dr, NC, K, nullptr);
-                std::vector<float> want;
-                for (int n = 0; n < NC; ++n) {
-                    ef->matvec_f32(em, dx + size_t(n) * K, y1, 1, nullptr);
-                    const auto one = host(y1, size_t(R));
-                    want.insert(want.end(), one.begin(), one.end());
-                }
-                double e2 = 0, r2 = 0;
-                for (int n = 0; n < NC; ++n)
-                    for (int r = 0; r < R; ++r) {
-                        double d = 0;
-                        for (int c = 0; c < K; ++c) d += double(ref[size_t(r) * K + c]) * __half2float(x[size_t(n) * K + c]);
-                        const double e = want[size_t(n) * R + r] - d;
-                        e2 += e * e, r2 += d * d;
-                    }
-                // its inputs are rotated and rounded to FP16 once: FP16 precision, not FP32
-                check(std::sqrt(e2 / r2) < 2e-3, tag + "expert view vs double dot over the CPU reference (rel-rms)", std::sqrt(e2 / r2));
-                size_t wrong = 0;
-                for (const int nc : {1, 2, 3, 5, 7, 8, 9, 16}) {
-                    cudaMemset(y1, 0x7F, size_t(NC) * R * 4);
-                    ef->matvec_f32_rot(em, dr, y1, nc, nullptr);
-                    const auto got = host(y1, size_t(NC) * R);
-                    wrong += std::memcmp(got.data(), want.data(), size_t(nc) * R * 4) != 0;
-                    for (size_t i = size_t(nc) * R; i < got.size(); ++i) { uint32_t b; std::memcpy(&b, &got[i], 4); if (b != 0x7F7F7F7Fu) { ++wrong; break; } }
-                }
-                check(wrong == 0, tag + "matvec_f32_rot == matvec_f32 per row of x, rows beyond n untouched (differing runs)", double(wrong));
             }
             // matvec (BF16) == BF16(matvec_f32); matvec_ld into a wider layout, gap untouched
             auto * yb = dalloc<__nv_bfloat16>(size_t(NC) * (R + 8));
