@@ -885,7 +885,6 @@ void DecodeModel::step_outer(const std::vector<std::vector<int>> & chunks, const
         if (g_arena) g_arena->used = 0;
         HostPrep prep = take_prep(tokens);  // the first chunk's started ahead (spec_begin), the others' made here
         spec_pos0 = position; spec_n = k.n; spec_hist0 = prep.hist0;
-        if (keep_embeddings) std::memcpy(prompt_emb.p.get() + size_t(position) * h, prep.embedding.data(), prep.embedding.size() * sizeof(float));
         PersistentAlloc keep;
         Device<float> de(size_t(k.n) * h);
         if (prep.embedding.empty() && cp.gpu_embd() && img_rows.empty() && !keep_embeddings) {
@@ -898,6 +897,7 @@ void DecodeModel::step_outer(const std::vector<std::vector<int>> & chunks, const
                 prep.embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
             }
             de.put(prep.embedding);
+            if (keep_embeddings) std::memcpy(prompt_emb.p.get() + size_t(position) * h, prep.embedding.data(), prep.embedding.size() * sizeof(float));
         }
         k.wide = std::make_unique<Device<float>>(size_t(width) * k.n);
         tqllm_cuda::hc_init(de.p, k.wide->p, h, c.hc, k.n, nullptr);
