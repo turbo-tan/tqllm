@@ -3,6 +3,7 @@
 #include "nemochonk_test_util.hpp"
 #include "spec/dflash2_drafter.hpp"
 
+#include <map>
 #include <unistd.h>
 
 using namespace nemochonk_test;
@@ -14,14 +15,21 @@ static void check(bool ok, const char * what) {
     failures += !ok;
 }
 
-static constexpr int H = 256, F = 256, V = 512, B = 16, kTaps = 2, S = 3, kPrompt = 100;
+// prompts of 64 rows: longer ones take the FP8 path on RTX 40 and 50 cards when there is room, whose last bits differ from the small slices
+static constexpr int H = 256, F = 256, V = 512, B = 16, kTaps = 2, S = 3, kPrompt = 64;
 static size_t g_room = SIZE_MAX;
 static int g_refused = 0;
+static std::map<void *, size_t> g_size;
 static cudaError_t limited(void ** p, size_t bytes) {
-    if (bytes > g_room) { ++g_refused; return cudaErrorMemoryAllocation; }
+    if (bytes > g_room) { ++g_refused; return cudaMalloc(p, size_t(1) << 50); }  // a real refusal: the runtime remembers it as its last error
     const cudaError_t e = cudaMalloc(p, bytes);
-    if (e == cudaSuccess) g_room -= bytes;
+    if (e == cudaSuccess) { g_size[*p] = bytes; if (g_room != SIZE_MAX) g_room -= bytes; }
     return e;
+}
+static cudaError_t give_back(void * p) {
+    if (g_room != SIZE_MAX) g_room += g_size[p];
+    g_size.erase(p);
+    return cudaFree(p);
 }
 
 __global__ static void head_k(const __nv_bfloat16 * x, const __nv_bfloat16 * table, float * out, int rows) {
@@ -145,6 +153,7 @@ int main() {
     const auto path = std::filesystem::temp_directory_path() / ("tqllm_drafter_memory_" + std::to_string(getpid()) + ".gguf");
     write_drafter(path);
     Dflash2Drafter::device_malloc = limited;
+    Dflash2Drafter::device_free = give_back;
     Rig rig;
     auto open = [&] {
         g_room = SIZE_MAX;
@@ -187,6 +196,44 @@ int main() {
         bool full = got.size() == size_t(3 * S);
         for (const auto & r : got) full = full && r.size() == size_t(B - 1);
         check(full && g_refused == 0, "after that prompts and shared steps allocate nothing");
+    }
+    // One user on a full card (Muse, 16 GB): the prompt's buffers are refused, the tree drafter must not take that for its own error
+    const auto trees = [&](Dflash2Drafter & d, const char * what) {
+        Drafts got;
+        try {
+            for (int prompt = 0; prompt < 2; ++prompt) {
+                d.select_sequence(0);
+                d.inject(rig.rows(prompt, 0), kPrompt, 0);
+                std::vector<int> tok, par, dep;
+                d.draft_tree(5, kPrompt, B - 1, rig.embed, rig.head, tok, par, dep);
+                got.emplace_back(tok.begin(), tok.end());
+                if (d.off()) std::printf("prompt %d: %s, drafts stopped\n", prompt, what);
+            }
+        } catch (const std::exception & e) { std::printf("threw: %s\n", e.what()); }
+        return got;
+    };
+    Drafts tree;
+    size_t grown = 0;  // what the prompt buffers take beyond the load
+    {
+        auto d = open();
+        const size_t loaded = d->device_bytes();
+        tree = trees(*d, "with room");
+        grown = d->device_bytes() - loaded;
+        check(tree.size() == 2 && tree[0].size() > 1 && tree[1].size() > 1 && !d->off() && grown > 0, "one user: a tree of drafts after each prompt");
+    }
+    {
+        auto d = open();
+        g_room = 0;
+        g_refused = 0;
+        check(trees(*d, "no memory") == tree && g_refused > 0 && !d->off(), "no memory for the prompt buffers: the same trees after every prompt");
+    }
+    {
+        auto d = open();
+        g_room = grown;  // enough once the old buffers are given back, not beside them
+        g_refused = 0;
+        const size_t loaded = d->device_bytes();
+        check(trees(*d, "just enough") == tree && g_refused > 0 && d->device_bytes() == loaded + grown,
+              "room only in the place of the old buffers: they grow to full size");
     }
     {   // even a single draft does not fit
         auto d = open();

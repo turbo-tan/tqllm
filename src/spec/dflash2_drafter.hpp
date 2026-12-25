@@ -95,7 +95,9 @@ public:
     int reserve_batch(int seqs, size_t kv_bytes);
     // The selected sequence ran out of memory: no drafts and no inject until its next prompt
     bool off() const { return off(seq_); }
-    static cudaError_t (*device_malloc)(void **, size_t);  // replaced by tests
+    bool off(size_t s) const { return s < off_.size() && off_[s]; }
+    static cudaError_t (*device_malloc)(void **, size_t);  // both replaced by tests
+    static cudaError_t (*device_free)(void *);
     void invalidate_graphs();
 
     // features [n][features()] BF16 of positions pos0 .. pos0 + n - 1 into every layer's K/V ring
@@ -152,7 +154,6 @@ private:
                       const std::vector<int> & ns, const std::vector<uint32_t> & pos0s, int total);
     void draft_batch(const std::vector<int> & seqs, const std::vector<uint32_t> & anchors, const std::vector<uint32_t> & pos0s,
                      int want, const EmbedFn & embed, const HeadFn & head, std::vector<std::vector<uint32_t>> & res);
-    bool off(size_t s) const { return s < off_.size() && off_[s]; }
     bool stop_drafting();  // always false
     static constexpr int kInjSlice = 512;       // prompt rows per inject
     static constexpr size_t kLogitRows = 128;   // draft rows per head call
