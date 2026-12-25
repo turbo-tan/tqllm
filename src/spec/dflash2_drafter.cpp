@@ -61,9 +61,13 @@ std::vector<char> dfl_slice_cols(uint32_t type, const std::vector<char> & raw, i
 }
 }
 
+static size_t align16(size_t v) { return (v + 15) / 16 * 16; }
+
+cudaError_t (*Dflash2Drafter::device_malloc)(void **, size_t) = [](void ** p, size_t bytes) { return cudaMalloc(p, bytes); };
+
 void * Dflash2Drafter::dev(size_t bytes) {
     void * p = nullptr;
-    ck(cudaMalloc(&p, std::max<size_t>(bytes, 16)));
+    ck(device_malloc(&p, std::max<size_t>(bytes, 16)));
     owned_.push_back(p); bytes_ += bytes;
     return p;
 }
@@ -86,14 +90,13 @@ void Dflash2Drafter::free_dev(void * p, size_t bytes) {
 template <class T>
 void Dflash2Drafter::realloc_dev(T *& ptr, size_t & cap_elems, size_t need_elems) {
     if (cap_elems >= need_elems) return;
+    T * grown = static_cast<T *>(dev(need_elems * sizeof(T)));  // no room: the old buffer stays in use
     if (ptr) {
         ck(cudaStreamSynchronize(s_));
         invalidate_graphs();
         free_dev(ptr, cap_elems * sizeof(T));
-        ptr = nullptr;
-        cap_elems = 0;
     }
-    ptr = static_cast<T *>(dev(need_elems * sizeof(T)));
+    ptr = grown;
     cap_elems = need_elems;
 }
 
@@ -133,7 +136,6 @@ Dflash2Drafter::~Dflash2Drafter() {
         if (tp0_step_ev_[p]) cudaEventDestroy(tp0_step_ev_[p]);
     }
     for (void * p : owned_) cudaFree(p);
-    if (mlogits_) cudaFree(mlogits_);
     if (tp1_.dev >= 0) {
         (void) cudaSetDevice(tp1_.dev);
         if (tp_join_ev_) cudaEventDestroy(tp_join_ev_);
@@ -160,6 +162,8 @@ Dflash2Drafter::~Dflash2Drafter() {
 void * Dflash2Drafter::host_pin(void *& ptr, size_t & cap, size_t bytes) {
     if (cap < bytes) {
         if (ptr) ck(cudaFreeHost(ptr));
+        ptr = nullptr;
+        cap = 0;
         ck(cudaMallocHost(&ptr, std::max<size_t>(bytes, 256)));
         cap = std::max<size_t>(bytes, 256);
     }
@@ -300,9 +304,7 @@ Dflash2Drafter::Dflash2Drafter(const std::string & path, int target_hidden, int 
     fq4_meta_ = dev(16u * (max_fq4_cols >> 8) * sizeof(tqllm_cuda::Fq4ActGrp));
     const size_t max_py = B * size_t(std::max({L_[0].w_qkv.rows, L_[0].w_gu.rows, w_kv_all_.rows}));
     part_y_ = static_cast<__nv_bfloat16 *>(dev(max_py * 2)); part_y_cap_ = max_py;
-    inj_g_ = static_cast<__nv_bfloat16 *>(dev(B * size_t(H) * 2));
-    inj_kv_ = static_cast<__nv_bfloat16 *>(dev(B * size_t(w_kv_all_.rows) * 2));
-    inj_cap_ = block_;
+    grow_inject(block_);
     part_ = static_cast<float *>(dev(size_t(tqllm_cuda::attention_gen_partial_floats(heads_, ring_, block_)) * 4));
     logits_ = static_cast<float *>(dev(B * size_t(head_vocab) * 4));
     vals_ = static_cast<float *>(dev(B * 16 * 4)); idx_ = static_cast<uint32_t *>(dev(B * 16 * 4));
@@ -728,6 +730,7 @@ void Dflash2Drafter::set_sequences(int n) {
 void Dflash2Drafter::select_sequence(int s) {
     if (rings_.empty() && s == 0) return;
     if (s < 0 || s >= int(rings_.size())) throw std::invalid_argument("DFlash2 drafter: no sequence " + std::to_string(s));
+    seq_ = size_t(s);
     for (size_t l = 0; l < L_.size(); ++l) { L_[l].kc = rings_[size_t(s)][2 * l]; L_[l].vc = rings_[size_t(s)][2 * l + 1]; }
     if (tp2_ && s < int(tp1_.rings.size())) {
         for (size_t l = 0; l < tp1_.L.size(); ++l) {
@@ -755,21 +758,29 @@ void Dflash2Drafter::copy_window(void * host, bool to_host) {
     ck(cudaSetDevice(tp_dev0_));
 }
 
+bool Dflash2Drafter::stop_drafting() {
+    std::fprintf(stderr, "DFlash2 drafter: out of memory: sequence %zu goes on without drafts until its next prompt\n", seq_);
+    if (off_.size() <= seq_) off_.resize(seq_ + 1, 0);
+    off_[seq_] = 1;
+    return false;
+}
+
+void Dflash2Drafter::grow_inject(int n) {
+    if (inj_cap_ >= n) return;
+    auto g_elems = [&](int rows) { return (size_t(rows) * size_t(hidden_) + 127) / 128 * 128; };
+    size_t cap = g_elems(inj_cap_) + size_t(inj_cap_) * size_t(w_kv_all_.rows);
+    realloc_dev(inj_g_, cap, g_elems(n) + size_t(n) * size_t(w_kv_all_.rows));  // both buffers in one allocation
+    inj_kv_ = inj_g_ + g_elems(n);
+    inj_cap_ = n;
+}
+
 void Dflash2Drafter::inject_slice(const __nv_bfloat16 * feats, int n, uint32_t pos0) {
     if (n <= 0) return;
     const int H = hidden_;
     const int kvh_loc = tp2_ ? (kvheads_ / 2) : kvheads_;
     const int kd = kvh_loc * hd_;
     const int ts = w_kv_all_.rows;
-    if (inj_cap_ < n) {
-        ck(cudaStreamSynchronize(s_));
-        invalidate_graphs();
-        free_dev(inj_g_, size_t(inj_cap_) * H * sizeof(__nv_bfloat16));
-        free_dev(inj_kv_, size_t(inj_cap_) * ts * sizeof(__nv_bfloat16));
-        inj_g_ = static_cast<__nv_bfloat16 *>(dev(size_t(n) * H * 2));
-        inj_kv_ = static_cast<__nv_bfloat16 *>(dev(size_t(n) * ts * 2));
-        inj_cap_ = n;
-    }
+    grow_inject(n);
     if (tp2_ && tp1_.inj_cap < n) {
         ck(cudaSetDevice(tp1_.dev));
         ck(cudaStreamSynchronize(tp1_.s));
@@ -860,63 +871,90 @@ void Dflash2Drafter::inject(const __nv_bfloat16 * feats, int n, uint32_t pos0) {
         n -= skip;
         pos0 += uint32_t(skip);
     }
-    constexpr int kInjSlice = 512;
-    if (n <= kInjSlice) { inject_slice(feats, n, pos0); return; }
-    for (int off = 0; off < n; off += kInjSlice)
-        inject_slice(feats + size_t(off) * size_t(features()), std::min(kInjSlice, n - off), pos0 + uint32_t(off));
+    if (off()) {
+        if (pos0 != 0 && n <= block_) return;
+        off_[seq_] = 0;  // a new prompt: drafts again
+    }
+    // Rows written twice are the same rows, so a slice that does not fit runs again in halves; a block's rows need no new buffer
+    int slice = kInjSlice;
+    for (int done = 0; done < n;) {
+        const int m = std::min(slice, n - done);
+        if (fits_on_card([&] { inject_slice(feats + size_t(done) * size_t(features()), m, pos0 + uint32_t(done)); })) done += m;
+        else if (m > block_) slice = std::max(block_, m / 2);
+        else { stop_drafting(); return; }
+    }
 }
 
-void Dflash2Drafter::ensure_multi(int seqs, bool need_logits) {
-    const int H = hidden_, B = block_, qd = heads_ * hd_;
-    const size_t N = size_t(seqs) * size_t(B), M = size_t(seqs) * size_t(B - 1);
-    if (multi_cap_ < seqs) {
+// One allocation for S sequences drafted together, cut into its buffers: it is there whole or not at all
+size_t Dflash2Drafter::batch_layout(int seqs, char * base) {
+    const size_t S = size_t(seqs), B = size_t(block_), H = size_t(hidden_), N = S * B, M = S * (B - 1), qd = size_t(heads_ * hd_);
+    const size_t meta = align16(S * sizeof(int)) * 3 + align16(S * sizeof(uint32_t)) + align16(L_.size() * S * sizeof(void *)) * 2 +
+                        align16(S * sizeof(void *));  // positions, offsets, rows, anchors, K rings, V rings, features
+    size_t at = 0;
+    auto part = [&](auto *& p, size_t bytes) {
+        if (base) p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(base + at);
+        at += (bytes + 511) / 512 * 512;
+    };
+    for (auto ** p : {&mx_, &mr_, &ma_, &mb_, &mte_}) part(*p, N * H * 2);
+    part(mte_masked_, M * H * 2);
+    part(mt_, N * size_t(std::max(L_[0].w_qkv.rows, L_[0].w_gu.rows)) * 2);
+    part(mo_, N * qd * 2);
+    part(mq_, N * qd * 2);
+    part(mact_, N * size_t(ffn_) * 2);
+    part(mdyn_, N * size_t(conv_rows_) * 2);
+    part(mdynf_, N * size_t(conv_rows_) * 2);
+    part(mgate_, N * size_t(rank_) * 2);
+    part(mpart_, S * size_t(tqllm_cuda::attention_gen_partial_floats(heads_, ring_, block_)) * 4);
+    part(mvals_, N * 16 * 4);
+    part(midx_, N * 16 * 4);
+    part(mvals_masked_, M * 16 * 4);
+    part(midx_masked_, M * 16 * 4);
+    part(mscore_, N * 256 * 4);
+    part(mtok_, N * 4);
+    part(mmeta_dev_, meta);
+    part(mmeta_inj_dev_, meta);
+    part(minj_feats_, N * size_t(features()) * 2);
+    part(mscratch_, std::max(N * 64 * 16 * 8, tqllm_cuda::u4h_topk16_scratch_bytes(int(M))));
+    if (!head_topk_) part(mlogits_, std::min(M, kLogitRows) * size_t(shortlist_k_ > 0 ? shortlist_k_ : vocab_) * 4);
+    return at;
+}
+
+void Dflash2Drafter::ensure_multi(int seqs) {
+    if (multi_cap_ >= seqs) return;
+    const size_t bytes = batch_layout(seqs, nullptr), had = multi_cap_ ? batch_layout(multi_cap_, nullptr) : 0;
+    char * base = static_cast<char *>(dev(bytes));
+    if (multi_mem_) {
+        ck(cudaStreamSynchronize(s_));
         invalidate_graphs();
-        const size_t nh = N * size_t(H) * 2;
-        mx_ = static_cast<__nv_bfloat16 *>(dev(nh));
-        mr_ = static_cast<__nv_bfloat16 *>(dev(nh));
-        ma_ = static_cast<__nv_bfloat16 *>(dev(nh));
-        mb_ = static_cast<__nv_bfloat16 *>(dev(nh));
-        mte_ = static_cast<__nv_bfloat16 *>(dev(nh));
-        mte_masked_ = static_cast<__nv_bfloat16 *>(dev(M * size_t(H) * 2));
-        mt_ = static_cast<__nv_bfloat16 *>(dev(N * size_t(std::max(L_[0].w_qkv.rows, L_[0].w_gu.rows)) * 2));
-        mo_ = static_cast<__nv_bfloat16 *>(dev(N * size_t(qd) * 2));
-        mq_ = static_cast<__nv_bfloat16 *>(dev(N * size_t(qd) * 2));
-        mact_ = static_cast<__nv_bfloat16 *>(dev(N * size_t(ffn_) * 2));
-        mdyn_ = static_cast<__nv_bfloat16 *>(dev(N * size_t(conv_rows_) * 2));
-        mdynf_ = static_cast<__nv_bfloat16 *>(dev(N * size_t(conv_rows_) * 2));
-        mgate_ = static_cast<__nv_bfloat16 *>(dev(N * size_t(rank_) * 2));
-        const size_t pstride = size_t(tqllm_cuda::attention_gen_partial_floats(heads_, ring_, B));
-        mpart_ = static_cast<float *>(dev(size_t(seqs) * pstride * 4));
-        mvals_ = static_cast<float *>(dev(N * 16 * 4));
-        midx_ = static_cast<uint32_t *>(dev(N * 16 * 4));
-        mvals_masked_ = static_cast<float *>(dev(M * 16 * 4));
-        midx_masked_ = static_cast<uint32_t *>(dev(M * 16 * 4));
-        mscore_ = static_cast<float *>(dev(N * 256 * 4));
-        mtok_ = static_cast<uint32_t *>(dev(N * 4));
-        auto align16 = [](size_t v) { return (v + 15) / 16 * 16; };
-        const size_t o_pos = 0;
-        const size_t o_off = o_pos + align16(size_t(seqs) * sizeof(int));
-        const size_t o_n = o_off + align16(size_t(seqs) * sizeof(int));
-        const size_t o_anc = o_n + align16(size_t(seqs) * sizeof(int));
-        const size_t o_kc = o_anc + align16(size_t(seqs) * sizeof(uint32_t));
-        const size_t o_vc = o_kc + align16(L_.size() * size_t(seqs) * sizeof(__nv_bfloat16 *));
-        const size_t o_fts = o_vc + align16(L_.size() * size_t(seqs) * sizeof(__nv_bfloat16 *));
-        const size_t meta_bytes = o_fts + align16(size_t(seqs) * sizeof(const __nv_bfloat16 *));
-        mmeta_dev_ = dev(meta_bytes);
-        mmeta_inj_dev_ = dev(meta_bytes);
-        if (!inj_h2d_done_) ck(cudaEventCreateWithFlags(&inj_h2d_done_, cudaEventDisableTiming));
-        if (!drf_h2d_done_) ck(cudaEventCreateWithFlags(&drf_h2d_done_, cudaEventDisableTiming));
-        const size_t need_scr = std::max(N * 64 * 16 * 8, tqllm_cuda::u4h_topk16_scratch_bytes(int(M)));
-        if (topk_scratch_bytes_ < need_scr) { topk_scratch_ = dev(need_scr); topk_scratch_bytes_ = need_scr; }
-        multi_cap_ = seqs;
+        free_dev(multi_mem_, had);
     }
-    if (need_logits && !mlogits_) {
-        const int hv = shortlist_k_ > 0 ? shortlist_k_ : vocab_;
-        const int max_chunk = 128;
-        const size_t bytes = size_t(max_chunk) * size_t(hv) * 4;
-        ck(cudaMalloc(&mlogits_, bytes));
-        mlogits_cap_ = max_chunk;
+    multi_mem_ = base;
+    batch_layout(seqs, base);
+    multi_cap_ = seqs;
+    ck(cudaMemsetAsync(minj_feats_, 0, size_t(seqs) * size_t(block_) * size_t(features()) * 2, s_));
+    if (!inj_h2d_done_) ck(cudaEventCreateWithFlags(&inj_h2d_done_, cudaEventDisableTiming));
+    if (!drf_h2d_done_) ck(cudaEventCreateWithFlags(&drf_h2d_done_, cudaEventDisableTiming));
+}
+
+int Dflash2Drafter::reserve_batch(int seqs, size_t kv_bytes) {
+    if (tp2_) return 0;
+    const size_t in_cols = size_t(kInjSlice) * size_t(fc_.cols);
+    const size_t prompt = (size_t(kInjSlice) * (size_t(hidden_) + size_t(w_kv_all_.rows)) + in_cols) * 2;
+    for (int n = std::min(seqs, int(rings_.size())); n >= 2; --n) {
+        if (driver_free_bytes() < prompt + batch_layout(n, nullptr) + size_t(n) * kv_bytes) continue;
+        if (fits_on_card([&] { grow_inject(kInjSlice); realloc_dev(xh_, xh_cap_, in_cols); ensure_multi(n); })) return n;
     }
+    return 0;
+}
+
+// false: S sequences do not fit together; from then on they (and more) go one at a time, in the buffers a single one has
+template <class Body>
+bool Dflash2Drafter::together(int S, Body && body) {
+    if (tp2_ || S > batch_max_) return false;
+    if (fits_on_card(body)) return true;
+    batch_max_ = S - 1;
+    std::fprintf(stderr, "DFlash2 drafter: no memory to draft for %d sequences together: one after the other\n", S);
+    return false;
 }
 
 void Dflash2Drafter::inject_multi(const std::vector<int> & seqs, const std::vector<const __nv_bfloat16 *> & feats,
@@ -932,31 +970,23 @@ void Dflash2Drafter::inject_multi(const std::vector<int> & seqs, const std::vect
         inject(feats[size_t(last_a)], ns[size_t(last_a)], pos0s[size_t(last_a)]);
         return;
     }
-    if (tp2_) {
-        for (int a = 0; a < S; ++a) {
-            if (ns[size_t(a)] > 0) {
-                select_sequence(seqs[size_t(a)]);
-                inject(feats[size_t(a)], ns[size_t(a)], pos0s[size_t(a)]);
-            }
-        }
-        return;
+    const bool all_on = std::none_of(seqs.begin(), seqs.end(), [&](int q) { return off(size_t(q)); });
+    if (all_on && *std::max_element(ns.begin(), ns.end()) <= block_ &&
+        together(S, [&] { inject_batch(seqs, feats, ns, pos0s, total); })) return;
+    for (int a = 0; a < S; ++a) {
+        if (ns[size_t(a)] <= 0) continue;
+        select_sequence(seqs[size_t(a)]);
+        inject(feats[size_t(a)], ns[size_t(a)], pos0s[size_t(a)]);
     }
-    const int H = hidden_, kd = kvheads_ * hd_, ts = w_kv_all_.rows, nf = features();
-    const bool bucket = total <= S * block_;
-    const int total_pad = bucket ? (total <= 8 ? 8 : total <= 12 ? 12 : total <= 16 ? 16 : total <= 24 ? 24 : S * block_) : total;
-    if (minj_cap_ < total_pad) {
-        minj_feats_ = static_cast<__nv_bfloat16 *>(dev(size_t(total_pad) * size_t(nf) * 2));
-        minj_cap_ = total_pad;
-        ck(cudaMemsetAsync(minj_feats_, 0, size_t(total_pad) * size_t(nf) * 2, s_));
-    }
-    if (inj_cap_ < total_pad) {
-        inj_g_ = static_cast<__nv_bfloat16 *>(dev(size_t(total_pad) * size_t(H) * 2));
-        inj_kv_ = static_cast<__nv_bfloat16 *>(dev(size_t(total_pad) * size_t(ts) * 2));
-        inj_cap_ = total_pad;
-    }
-    ensure_multi(S, false);
+}
+
+void Dflash2Drafter::inject_batch(const std::vector<int> & seqs, const std::vector<const __nv_bfloat16 *> & feats,
+                                  const std::vector<int> & ns, const std::vector<uint32_t> & pos0s, int total) {
+    const int S = int(seqs.size()), H = hidden_, kd = kvheads_ * hd_, ts = w_kv_all_.rows, nf = features();
+    const int total_pad = std::min(total <= 8 ? 8 : total <= 12 ? 12 : total <= 16 ? 16 : total <= 24 ? 24 : S * block_, S * block_);
+    grow_inject(total_pad);
+    ensure_multi(S);
     if (inj_h2d_done_) ck(cudaEventSynchronize(inj_h2d_done_));
-    auto align16 = [](size_t v) { return (v + 15) / 16 * 16; };
     const size_t o_pos = 0;
     const size_t o_off = o_pos + align16(size_t(multi_cap_) * sizeof(int));
     const size_t o_n = o_off + align16(size_t(multi_cap_) * sizeof(int));
@@ -994,7 +1024,7 @@ void Dflash2Drafter::inject_multi(const std::vector<int> & seqs, const std::vect
         fts_h[a] = feats[size_t(a)];
         if (m > 0) off += m;
     }
-    const int max_n_pad = bucket ? (max_n <= 4 ? 4 : block_) : max_n;
+    const int max_n_pad = max_n <= 4 ? 4 : block_;
     ck(cudaMemcpyAsync(db, hb, meta_bytes, cudaMemcpyHostToDevice, s_));
     ck(cudaEventRecord(inj_h2d_done_, s_));
     auto run_inj_multi = [&] {
@@ -1010,8 +1040,8 @@ void Dflash2Drafter::inject_multi(const std::vector<int> & seqs, const std::vect
                                                  inj_pos, inj_off, inj_n, kvheads_, hd_, S, s_, ring_);
         }
     };
-    if (!multi_inj_warmed_ || !bucket) {
-        if (bucket) multi_inj_warmed_ = true;
+    if (!multi_inj_warmed_) {
+        multi_inj_warmed_ = true;
         run_inj_multi();
     } else {
         const std::tuple<int, int, int, const void *, const void *, const void *> gkey{
@@ -1024,25 +1054,25 @@ std::vector<std::vector<uint32_t>> Dflash2Drafter::draft_multi(
     const std::vector<int> & seqs, const std::vector<uint32_t> & anchors, const std::vector<uint32_t> & pos0s,
     int want, const EmbedFn & embed, const HeadFn & head) {
     want = std::min(want, block_ - 1);
-    const int S = int(seqs.size()), B = want > 0 ? std::min(block_, want + 1) : block_, H = hidden_, qd = heads_ * hd_, kd = kvheads_ * hd_;
+    const int S = int(seqs.size());
     std::vector<std::vector<uint32_t>> res(static_cast<size_t>(S));
     if (S == 0 || want <= 0) return res;
-    if (S == 1) {
-        select_sequence(seqs[0]);
-        res[0] = draft(anchors[0], pos0s[0], want, embed, head);
-        return res;
+    const bool all_on = std::none_of(seqs.begin(), seqs.end(), [&](int q) { return off(size_t(q)); });
+    if (S > 1 && all_on && together(S, [&] { draft_batch(seqs, anchors, pos0s, want, embed, head, res); })) return res;
+    for (int a = 0; a < S; ++a) {
+        select_sequence(seqs[size_t(a)]);
+        res[size_t(a)] = draft(anchors[size_t(a)], pos0s[size_t(a)], want, embed, head);
     }
-    if (tp2_) {
-        for (int a = 0; a < S; ++a) {
-            select_sequence(seqs[size_t(a)]);
-            res[size_t(a)] = draft(anchors[size_t(a)], pos0s[size_t(a)], want, embed, head);
-        }
-        return res;
-    }
-    ensure_multi(S, !head_topk_);
+    return res;
+}
+
+void Dflash2Drafter::draft_batch(const std::vector<int> & seqs, const std::vector<uint32_t> & anchors,
+                                 const std::vector<uint32_t> & pos0s, int want, const EmbedFn & embed, const HeadFn & head,
+                                 std::vector<std::vector<uint32_t>> & res) {
+    const int S = int(seqs.size()), B = std::min(block_, want + 1), H = hidden_, qd = heads_ * hd_, kd = kvheads_ * hd_;
+    ensure_multi(S);
     if (drf_h2d_done_) ck(cudaEventSynchronize(drf_h2d_done_));
     const int N = S * B, W = want, M = S * W, hv = shortlist_k_ > 0 ? shortlist_k_ : vocab_;
-    auto align16 = [](size_t v) { return (v + 15) / 16 * 16; };
     const size_t o_pos = 0;
     const size_t o_off = o_pos + align16(size_t(multi_cap_) * sizeof(int));
     const size_t o_n = o_off + align16(size_t(multi_cap_) * sizeof(int));
@@ -1116,12 +1146,12 @@ std::vector<std::vector<uint32_t>> Dflash2Drafter::draft_multi(
         ck(cudaMemcpy2DAsync(mte_masked_, size_t(W) * size_t(H) * 2, mte_ + H, size_t(B) * size_t(H) * 2,
                              size_t(W) * size_t(H) * 2, size_t(S), cudaMemcpyDeviceToDevice, s_));
         if (head_topk_) {
-            head_topk_(mte_masked_, M, mvals_masked_, midx_masked_, topk_scratch_, s_);
+            head_topk_(mte_masked_, M, mvals_masked_, midx_masked_, mscratch_, s_);
         } else {
-            for (int b = 0; b < M; b += mlogits_cap_) {
-                const int cur = std::min(mlogits_cap_, M - b);
+            for (int b = 0; b < M; b += int(kLogitRows)) {
+                const int cur = std::min(int(kLogitRows), M - b);
                 head(mte_masked_ + size_t(b) * size_t(H), cur, mlogits_, s_);
-                tqllm_cuda::topk16_big(mlogits_, hv, cur, mvals_masked_ + size_t(b) * 16, midx_masked_ + size_t(b) * 16, topk_scratch_, s_);
+                tqllm_cuda::topk16_big(mlogits_, hv, cur, mvals_masked_ + size_t(b) * 16, midx_masked_ + size_t(b) * 16, mscratch_, s_);
             }
         }
         if (shortlist_map_) tqllm_cuda::map_ids(midx_masked_, shortlist_map_, M * 16, s_);
@@ -1165,7 +1195,6 @@ std::vector<std::vector<uint32_t>> Dflash2Drafter::draft_multi(
             }
         }
     }
-    return res;
 }
 
 void Dflash2Drafter::run_lattice(uint32_t anchor, uint32_t pos, const EmbedFn & embed, const HeadFn & head,
@@ -1374,13 +1403,13 @@ void Dflash2Drafter::run_lattice(uint32_t anchor, uint32_t pos, const EmbedFn & 
     }
 }
 
-void Dflash2Drafter::draft_async(uint32_t anchor, uint32_t pos, int want,
+bool Dflash2Drafter::draft_async(uint32_t anchor, uint32_t pos, int want,
                                  uint32_t * dst_block_dev0, uint32_t * dst_block_dev1,
                                  uint32_t * h_drafts_out, const EmbedFn & embed, const HeadFn & head,
                                  uint32_t * d_drafts_map0, uint32_t * d_block_sysmem_map0) {
     want = std::min(want, block_ - 1);
-    if (want <= 0) return;
-    run_lattice(anchor, pos, embed, head, want);
+    if (want <= 0) return false;
+    if (!fits_on_card([&] { run_lattice(anchor, pos, embed, head, want); })) return stop_drafting();
     if (noise_on_) {
         tqllm_cuda::dflash_chain_coupled(idx_, score_, want, tok_, noise_seed_, noise_base_, noise_inv_temp_, noise_log_cut_, s_);
     }
@@ -1416,13 +1445,15 @@ void Dflash2Drafter::draft_async(uint32_t anchor, uint32_t pos, int want,
             ck(cudaSetDevice(tp_dev0_));
         }
     }
+    return true;
 }
 
 std::vector<uint32_t> Dflash2Drafter::draft(uint32_t anchor, uint32_t pos, int want, const EmbedFn & embed, const HeadFn & head) {
     const int B = block_;
     want = std::min(want, B - 1);
-    if (want <= 0) return {};
-    run_lattice(anchor, pos, embed, head, want);
+    last_confs_.clear();
+    if (want <= 0 || off()) return {};
+    if (!fits_on_card([&] { run_lattice(anchor, pos, embed, head, want); })) { stop_drafting(); return {}; }
     if (noise_on_) {
         tqllm_cuda::dflash_chain_coupled(idx_, score_, want, tok_, noise_seed_, noise_base_, noise_inv_temp_, noise_log_cut_, s_);
     }
@@ -1433,7 +1464,6 @@ std::vector<uint32_t> Dflash2Drafter::draft(uint32_t anchor, uint32_t pos, int w
     }
     ck(cudaStreamSynchronize(s_));
     std::vector<uint32_t> out(h_io_->out, h_io_->out + want);
-    last_confs_.clear();
     if (record_confs_) {
         last_confs_.resize(static_cast<size_t>(want));
         for (int j = 0; j < want; ++j) {
@@ -1460,7 +1490,10 @@ Dflash2TreeDraft Dflash2Drafter::draft_tree_candidates(uint32_t anchor, uint32_t
                                                        float inv_temp, float min_prob, bool want_chain) {
     budget = std::clamp(budget, 0, 15);
     Dflash2TreeDraft out{};
-    if (!budget || block_ <= 1) {
+    const int n_head = std::min(budget, block_ - 1);
+    const bool drafts = budget && block_ > 1 && !off() &&
+        (fits_on_card([&] { run_lattice(anchor, pos, embed, head, n_head, /*run_chain=*/false); }) || stop_drafting());
+    if (!drafts) {
         out.tok[0] = anchor;
         out.par[0] = -1;
         out.dep[0] = 0;
@@ -1473,9 +1506,7 @@ Dflash2TreeDraft Dflash2Drafter::draft_tree_candidates(uint32_t anchor, uint32_t
         }
         return out;
     }
-    const int n_head = std::min(budget, block_ - 1);
     const int B_lat = n_head + 1;
-    run_lattice(anchor, pos, embed, head, n_head, /*run_chain=*/false);
     tqllm_cuda::dflash_tree(idx_, score_, anchor_dev_, B_lat, budget,
                             tree_dev_->tok, tree_dev_->par, tree_dev_->dep, s_, inv_temp, min_prob,
                             tree_dev_->path_prob,

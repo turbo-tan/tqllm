@@ -389,6 +389,7 @@ struct MuseEngine final : Engine {
     Dflash2Drafter::HeadFn dfl_head();
     Dflash2Drafter::HeadTopkFn dfl_head_topk_nvf4();
     void ensure_slot_kv(int s, uint32_t end_pos);
+    bool drop_idle_slot(int except);  // gives back the K/V one finished slot keeps for reuse; false: there is none
     void shrink_slot_kv(int s, uint32_t keep_pos);
     void cleanup_cuda();
     // follow-up turns (muse_turns.cpp)

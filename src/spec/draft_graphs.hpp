@@ -4,12 +4,28 @@
 // (the engines' own limit) and, after a graph did not fit, until the drafter drops its graphs.
 #include <cuda_runtime.h>
 #include <cstddef>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include "device_free_cuda.hpp"
 #include "graph_capture.hpp"
 
 namespace tqllm {
+// Drafts are optional: false when `body` ran out of device memory (its work so far is dropped), any other failure is thrown
+template <class Body>
+bool fits_on_card(Body && body) {
+    int dev = -1;
+    const bool have = cudaGetDevice(&dev) == cudaSuccess;
+    try {
+        body();
+        return true;
+    } catch (const std::exception & e) {
+        if (!std::strstr(e.what(), "out of memory")) throw;
+    }
+    if (have) (void) cudaSetDevice(dev);
+    return false;
+}
+
 class DraftGraphs {
   public:
     static constexpr size_t kMinFree = size_t(256) << 20;
