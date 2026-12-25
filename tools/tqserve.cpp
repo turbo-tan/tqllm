@@ -844,6 +844,7 @@ int main(int argc, char ** argv) {
             }
         }
         const uint32_t per_slot_context = engine.kv_unified ? context : context / np;
+        engine.kv_compact_idle = peers.empty();
         const auto model_ptr = std::make_unique<tqllm::Model>(model_path, tokenizer_path, per_slot_context, int(np), engine);
 #if TQLLM_WITH_CUDA
         if (vis.enc && uint32_t(vis.enc->embd()) != model_ptr->hidden_size())

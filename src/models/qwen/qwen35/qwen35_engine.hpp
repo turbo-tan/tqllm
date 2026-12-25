@@ -220,7 +220,7 @@ public:
     }
     size_t placed_head_b = 0, placed_embed_b = 0, placeable_head_b = 0, placeable_embed_b = 0;
     // TqCache compaction: the next 8K block at cmp_pos is fully in host memory and there are enough recent queries
-    bool idle_pending() const override { return !opt.kv_compact_turn && cmp_pending(); }
+    bool idle_pending() const override { return opt.kv_compact_idle && !opt.kv_compact_turn && cmp_pending(); }
     void drain_idle() override { if (idle_pending()) cmp_step(); }  // one block, about 0.3 s
     bool cmp_pending() const;
     void cmp_step();
