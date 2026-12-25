@@ -5,6 +5,7 @@
 #include "models/qwen/qwen4exp/decode_rules.hpp"
 #include "models/qwen/qwen4exp/prefill_plan.hpp"
 #include "experts/packed_span.hpp"
+#include "core/device_free.hpp"
 #include <cstdio>
 #include <memory>
 #include <new>
@@ -818,6 +819,17 @@ int main() {
         const uint64_t G = uint64_t(1) << 30, rows = 8192, kv = 24576;
         check(prompt_host_bytes(131072, rows, kv, 32768) == 131072 * rows + 98304 * kv && prompt_host_bytes(32768, rows, kv, 32768) == 32768 * rows &&
               prompt_host_bytes(131072, rows, kv, 0) == 131072 * rows, "prompt host bytes: rows + the K/V tail past 32K");
+        {   // Qwen4 at 64K, 11 attention layers: K/V 2,048 bytes and index keys 512 bytes a row and layer. A short prompt with the
+            // default reply allocates all 65,536 rows on the host, and the index mirror needs 2 GiB left after them
+            const uint64_t kv_row = 11 * 2048, ik_row = 11 * 512, n = cached_sequence_rows(200, 32768, 65536), took = n * (kv_row + ik_row);
+            const uint64_t before = host_tier_keep(false, 0), after = before + sequence_host_bytes(n, kv_row, ik_row, 0);
+            check(n == 65536 && !tqllm::host_ram_fits(size_t(n * ik_row), size_t(before - n * kv_row)) && after - took >= 2 * G,
+                  "the tier leaves a request its K/V and index keys on the host, with 2 GiB to spare");
+            // a long prompt: prompt_host has the K/V past kv_keep, so only the first rows' K/V and the index keys are added
+            const uint64_t t = 100000, tail = prompt_host_bytes(t, rows, kv_row, 16384) - t * rows;
+            check(sequence_host_bytes(t, kv_row, ik_row, tail) == 16384 * kv_row + t * ik_row && sequence_host_bytes(100, 10, 0, 5000) == 0,
+                  "no K/V row is counted twice");
+        }
         check(tile_full_banks(true, false, false, true) && !tile_full_banks(true, true, false, true) && !tile_full_banks(false, false, false, true) &&
               !tile_full_banks(true, false, true, true) && !tile_full_banks(true, false, false, false),
               "full banks are tiled once: never when the host tier filled them tiled");

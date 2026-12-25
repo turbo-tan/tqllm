@@ -1457,6 +1457,14 @@ constexpr uint64_t kHostTierChunk = uint64_t(512) << 20;
 inline uint64_t prompt_host_bytes(uint64_t tokens, uint64_t rows_per_token, uint64_t kv_per_token, uint64_t kv_keep) {
     return tokens * rows_per_token + (kv_keep && tokens > kv_keep ? (tokens - kv_keep) * kv_per_token : 0);
 }
+// Host RAM a new sequence of `rows` K/V rows takes at once, beyond `counted` (the K/V tail prompt_host_bytes holds already):
+// every K/V page starts on the host (KvBuf), and the indexer mirrors its raw keys there. A short prompt with the default
+// 32,768-token reply allocates a 65,536-row context whole; the tier kept 3 GiB, the K/V took 1.8 GB of them, and the mirror
+// then needs 2 GiB left ("out of memory: QSA host_raw_", 16 GB RAM).
+inline uint64_t sequence_host_bytes(uint64_t rows, uint64_t kv_per_row, uint64_t index_per_row, uint64_t counted) {
+    const uint64_t all = rows * (kv_per_row + index_per_row);
+    return all > counted ? all - counted : 0;
+}
 inline int host_tier_chunks(uint64_t full_prompt_host) {
     return int((full_prompt_host + kHostTierReserve - kHostTierDecodeReserve) / kHostTierChunk);
 }

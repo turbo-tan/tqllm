@@ -701,7 +701,15 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                                                             f_.tier_kv_per_token, kv_host ? kv_keep : 0);
             // the prefill stream ring grows on first use: what it still lacks is kept too
             const uint64_t ring_left = 2 * (f_.tier_ring_half - std::min<uint64_t>(f_.tier_ring_half, DecodeModel::stage().ring_half_bytes()));
-            f_.fit_tier(tqllm::flashnext::host_tier_keep(prompt.size() > size_t(16384), prompt_host) + ring_left);
+            const bool long_prompt = prompt.size() > size_t(16384);
+            const uint64_t attn = uint64_t(f_.cp->count_attention_slots());
+            const bool host_pages = kv_host && tqllm::flashnext::kv_vmm_pages(
+                tqllm::has_mma_m16n8(), std::max(seq_rows, size_t(f_.kv_capacity_full)), kv_keep, 1, f_.cp->run.parallel && caching());
+            const uint64_t own = reuse_model ? 0 : tqllm::flashnext::sequence_host_bytes(
+                seq_rows, !host_pages ? 0 : f_.mem_shape.kv_pos_bytes ? attn * f_.mem_shape.kv_pos_bytes : f_.tier_kv_per_token,
+                attn * uint64_t(f_.cp->config.index_dim) * sizeof(float),
+                long_prompt ? prompt_host - uint64_t(prompt.size() + count) * f_.tier_rows_per_token : 0);
+            f_.fit_tier(tqllm::flashnext::host_tier_keep(long_prompt, prompt_host) + own + ring_left);
         }
         ck(tqllm::trim_device_pool());
         const auto g0 = std::chrono::steady_clock::now();
