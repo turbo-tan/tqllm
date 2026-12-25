@@ -12,6 +12,7 @@
 #include "gguf_mapped.hpp"
 #include "graph_runner.hpp"
 #include "host_staging.hpp"
+#include "one_token_engine.hpp"
 #include "quant_kernels.cuh"
 #include "token_sampling.hpp"
 #include "tqllm/tokenizer.hpp"
@@ -23,11 +24,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <numeric>
-#include <random>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -142,7 +141,7 @@ struct LayerWeights {
     WeightMat ple_proj;
 };
 
-struct Gemma4Engine final : Engine {
+struct Gemma4Engine final : OneTokenEngine {
     std::unique_ptr<MappedGguf> mapped_;
     Gemma4TensorInventory inv_;
     Gemma4Hparams hp_;
@@ -191,20 +190,6 @@ struct Gemma4Engine final : Engine {
     StagePair<uint16_t> host_ple_stage_;
 
     std::vector<uint32_t> cached_;
-    struct GenState {
-        uint32_t tok = 0;
-        uint32_t pos = 0;
-        uint32_t count = 0;
-        std::vector<uint32_t> out;
-        bool done = true;
-        std::chrono::steady_clock::time_point t1;
-        uint64_t prefill_us = 0;
-        uint64_t steps = 0;
-    } gen_;
-
-    SamplingParams sp_;
-    bool ignore_eos_ = false;
-    std::mt19937_64 rng_{0};
 
     Gemma4Engine(const std::string & path, const std::string & tokpath, uint32_t ctx, int slots)
         : context_(ctx), rows_(std::min<int>(kDefaultChunkRows, static_cast<int>(ctx))) {
@@ -908,7 +893,7 @@ struct Gemma4Engine final : Engine {
         }
     }
 
-    uint32_t pick_token(const std::vector<uint32_t> & recent) {
+    uint32_t pick(const std::vector<uint32_t> & recent) override {
         if (sp_.temperature <= 0.0f && !sp_.penalized()) {
             uint32_t best = 0;
             ck(cudaMemcpyAsync(&best, amax_.p, sizeof(best), cudaMemcpyDeviceToHost, stream_));
@@ -1007,21 +992,6 @@ struct Gemma4Engine final : Engine {
     const float * logits() const override { return logits_.as<float>(); }
     const float * verify_logits() const override { return vlog_.p ? vlog_.as<float>() : nullptr; }
 
-    bool incremental() const override { return true; }
-    void set_ignore_eos(bool on) override { ignore_eos_ = on; }
-    void set_sampling(float t, float top_p, int top_k, uint64_t seed, float presence) override {
-        sp_.temperature = t;
-        sp_.top_p = top_p;
-        sp_.top_k = top_k;
-        sp_.presence = presence;
-        sp_.seed = seed;
-        rng_.seed(seed ? seed : std::random_device{}());
-    }
-    void set_penalties(float repeat, float frequency) override {
-        sp_.repeat = repeat;
-        sp_.frequency = frequency;
-    }
-
     uint32_t prefix_reuse(int, const std::vector<uint32_t> & p) const override {
         size_t i = 0;
         while (i < cached_.size() && i + 1 < p.size() && cached_[i] == p[i]) {
@@ -1038,66 +1008,26 @@ struct Gemma4Engine final : Engine {
         return static_cast<uint32_t>(i);
     }
 
-    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override {
+    void check_prompt(const std::vector<uint32_t> & prompt) const override {
         if (prompt.empty()) {
             throw std::runtime_error("gemma4: empty prompt");
         }
         if (prompt.size() + 1 >= context_) {
             throw std::runtime_error("gemma4: prompt exceeds context capacity");
         }
-        const auto t0 = std::chrono::steady_clock::now();
+    }
+    void read_prompt(const std::vector<uint32_t> & prompt) override {
         const uint32_t keep = prefix_reuse(0, prompt);
         cached_.resize(keep);
         run_chunks(prompt.data() + keep, static_cast<int>(prompt.size() - keep), keep, true);
         cached_.insert(cached_.end(), prompt.begin() + keep, prompt.end());
-
-        gen_ = GenState{};
-        gen_.count = count;
-        gen_.pos = static_cast<uint32_t>(prompt.size());
-        gen_.done = (count == 0);
-        gen_.tok = pick_token({});
-        first_ok_ = true;  // pick_token reads logits_ without changing it: first_logits() serves these until the next forward
-        gen_.t1 = std::chrono::steady_clock::now();
-        gen_.prefill_us = static_cast<uint64_t>(
-            std::chrono::duration<double, std::micro>(gen_.t1 - t0).count());
+        first_ok_ = true;  // pick reads logits_ without changing it: first_logits() serves these until the next forward
     }
-
-    bool spec_advance() override {
-        if (gen_.done) {
-            return false;
-        }
-        if (tok_.is_eog(gen_.tok) && !ignore_eos_) {
-            gen_.done = true;
-            return false;
-        }
-        gen_.out.push_back(gen_.tok);
-        if (gen_.out.size() >= gen_.count || gen_.pos + 1 >= context_) {
-            gen_.done = true;
-            return false;
-        }
-        forward(&gen_.tok, 1, gen_.pos, true);
-        cached_.push_back(gen_.tok);
-        ++gen_.pos;
-        gen_.tok = pick_token(gen_.out);
-        ++gen_.steps;
-        return true;
+    void run_token(uint32_t token, uint32_t pos) override {
+        forward(&token, 1, pos, true);
+        cached_.push_back(token);
     }
-
-    std::vector<uint32_t> spec_finish(uint64_t * stats) override {
-        if (stats) {
-            stats[0] = gen_.steps;
-            stats[1] = 0;
-            stats[2] = 0;
-            stats[3] = static_cast<uint64_t>(
-                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - gen_.t1).count());
-            stats[4] = gen_.prefill_us;
-        }
-        auto out = std::move(gen_.out);
-        gen_ = GenState{};
-        return out;
-    }
-
-    const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
+    bool is_end(uint32_t token) const override { return tok_.is_eog(token); }
     bool graph_stats(GraphStats & out) const override {
         out = graph_runner_.stats();
         return true;

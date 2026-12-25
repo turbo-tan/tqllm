@@ -1,4 +1,5 @@
 #include "pplx_embed.hpp"
+#include "common_kernels.cuh"
 
 #include "device_caps.hpp"
 #include "device_free_cuda.hpp"
@@ -84,12 +85,6 @@ __global__ void k_i8h_to_bf16(const int8_t * q, const __half * s, __nv_bfloat16 
     for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
         out[i] = __float2bfloat16_rn(__half2float(s[i / 16]) * float(q[i]));
 }
-// rows ids[t] of a BF16 table [*][r] -> out [n][r]
-__global__ void k_gather_bf16(const __nv_bfloat16 * table, const uint32_t * ids, __nv_bfloat16 * out, int r) {
-    const size_t t = blockIdx.x;
-    for (int c = threadIdx.x; c < r; c += blockDim.x) out[t * r + c] = table[size_t(ids[t]) * r + c];
-}
-
 // y = x * rsqrt(mean(x^2) + eps) * w, one row of d per block; in place when y == x
 __global__ void k_rmsnorm(const float * x, const float * w, float * y, int d, float eps) {
     __shared__ float sh[32];
@@ -256,10 +251,6 @@ __global__ void k_pool_bf16(const __nv_bfloat16 * x, const uint32_t * spans, flo
     float sum = 0.f;
     for (uint32_t t = b; t < e; ++t) sum += __bfloat162float(x[size_t(t) * H + c]);
     out[size_t(s) * H + c] = sum / float(e > b ? e - b : 1);
-}
-__global__ void k_bf16_to_f32(const __nv_bfloat16 * x, float * y, size_t n) {
-    for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
-        y[i] = __bfloat162float(x[i]);
 }
 
 // TQ4 (GGUF 300) rows -> BF16 in the original basis: per 128 weights an FP16 scale and 64 bytes of 4-bit codes (low nibble =
@@ -1126,7 +1117,7 @@ private:
         else k_embed_bf16<<<unsigned(T), 256>>>(embed_, embed_f32_, ids, x, H);
         if (tok_r_) {
             __nv_bfloat16 * tb = bget(lt_, T * size_t(std::max(tok_r_, lora_rmax_)));
-            k_gather_bf16<<<unsigned(T), 128>>>(tok_b_, ids, tb, tok_r_);
+            tqllm_cuda::common::gather_bf16(tok_b_, ids, tb, int(T), tok_r_, nullptr);
             const float one = 1.f;
             ck(cublasGemmEx(blas_fast_, CUBLAS_OP_N, CUBLAS_OP_N, H, int(T), tok_r_, &one, tok_a_, CUDA_R_16BF, H, tb, CUDA_R_16BF, tok_r_,
                             &one, x, CUDA_R_16BF, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "token add-on");
@@ -1211,7 +1202,7 @@ private:
     }
     std::vector<float> download_bf16(const __nv_bfloat16 * d, size_t count) {
         float * f = s_.get(count);
-        k_bf16_to_f32<<<grid_for(count), 256>>>(d, f, count);
+        tqllm_cuda::common::bf16_to_f32(d, f, int64_t(count), nullptr);
         return download(f, count);
     }
 

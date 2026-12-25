@@ -69,6 +69,7 @@ is [AGENTS.md](../AGENTS.md#rules) rule 19 and the section after it.
 | `src/kv/kv_store.hpp` | K/V of a new engine: device and host tiers, paged pool | ds41, glm5next, nemochonk, qwen35; qwen4exp uses its `KvMemory` | `kv_store`, `kv_host`, `kv_compact` |
 | `src/spec/token_sampling.hpp`, `gumbel_gpu.hpp` | sampling from the head's top 16; `gumbel_gpu` draws from the whole vocabulary on the GPU | most engines; `gumbel_gpu`: ds41, nemochonk | `sampling`, `gumbel_gpu` |
 | `src/spec/spec_runner.hpp` | a decode step drafts and verifies: stop rules, draft budget, the walk along the accepted drafts, output, position, statistics. The engine gives a `SpecRule` and hooks (draft, verify, commit); a batched step uses the parts per slot | ds41, inkling2, minimax, muse, nemochonk, qwen4exp (accept walk) | `spec-runner` |
+| `src/spec/one_token_engine.hpp` | an engine serves one request at a time and writes one token per step, without drafts: begin, step, finish, stop rules, sampling settings. The engine gives five functions (check and read the prompt, run a token, pick one, is it an end) | gemma4, nanbeige4, nemotron_h | `one-token-engine` |
 | `src/spec/dflash2_drafter.hpp`, `suffix_copy.hpp`, `spec_depth_policy.hpp` | a DFlash2 drafter; drafts copied from the context; how many tokens to draft | drafter: glm5next, muse, qwen4exp; copy: ds41, Inkling-2, nemochonk, qwen35, Metal; depth: ds41, glm5next, Inkling-2 | drafter: its kernels in `dflash` and `dflash-tree`, the class only through the engines; copy: `suffix-copy`; depth: `inkling2-spec-policy`, `ds41-plan` |
 
 ### Tests per engine
@@ -119,10 +120,10 @@ Kernels that belong to one architecture are not waiting to be shared:
 - Inkling-2 (`inkling2_experts.hpp`) and qwen35moe keep experts without `MixedExpertCache`.
 - One user today: `PerLayerGraphRunner` (ds41), QSA selection (qwen4exp), `src/experts/staged_waves.hpp` (nemochonk) and
   `src/experts/glm5next_kernels.cuh` (GLM). Their interfaces are not widened before a second real user exists.
-- The `Engine` interface is wide, and `LockstepEngine` forwards each call by hand. A layer split gets the default of the
-  calls it does not override: `lora_count`, `set_lora`, `kernels`, `spec_prefill_begin`, `spec_prefill_step`, `spec_cut`,
-  `share_kept`, `prefill_ahead`, `export_state`, `import_state`, `export_state_for`, `adopt_state`, `release_state`,
-  `set_prompt_cache`, `set_tree`, `set_readouts`, `readout_logprobs`, `weight_view` and `host_placeable_bytes`.
+- The `Engine` interface is still wide. What only some engines can do is an optional ability (`ConversationStates`, `Readouts`,
+  `ChunkedPrefill`, `LoraAdapters`, `WeightViews`, `MemoryLoans` in `src/engine/engine.hpp`): the engine that has it returns
+  itself, the others return nullptr. `LockstepEngine` forwards each remaining call by hand;
+  `tests/test_lockstep_forwarding.py` lists the ones it does not, with the reason.
 - `inkling2_model.cpp` and `qwen35_forward.cpp` are over 2,000 lines (`tests/size_allowlist.txt`).
 
 ## Request path

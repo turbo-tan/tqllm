@@ -9,7 +9,7 @@
 #include "common_kernels.cuh"
 #include "dequant.hpp"
 #include "dev_alloc.cuh"
-#include "engine.hpp"
+#include "one_token_engine.hpp"
 #include "graph_runner.hpp"
 #include "host_staging.hpp"
 #include "moe_common.cuh"
@@ -25,11 +25,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
-#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -128,7 +126,7 @@ struct LayerWeights {
     Mat sh_up, sh_down;
 };
 
-struct NemotronHEngine final : Engine {
+struct NemotronHEngine final : OneTokenEngine {
     static constexpr int kDecodeGraphBuckets = 5;
 
     NemotronHHparams hp;
@@ -172,21 +170,6 @@ struct NemotronHEngine final : Engine {
     int max_kv_dim_ = 0;
     int max_q_heads_ = 0;
     int max_dense_ff_ = 0;
-
-    struct Gen {
-        uint32_t tok = 0;
-        uint32_t pos = 0;
-        uint32_t count = 0;
-        std::vector<uint32_t> out;
-        bool done = true;
-        std::chrono::steady_clock::time_point t1;
-        uint64_t prefill_us = 0;
-        uint64_t steps = 0;
-    } gen_;
-
-    SamplingParams sp_;
-    bool ignore_eos_ = false;
-    std::mt19937_64 rng_{0};
 
     NemotronHEngine(const std::string & path, const std::string & tokpath, uint32_t ctx, int slots)
         : context_(ctx), rows_(std::min<int>(2048, static_cast<int>(ctx))) {
@@ -1143,7 +1126,7 @@ struct NemotronHEngine final : Engine {
         }
     }
 
-    uint32_t pick(const std::vector<uint32_t> & recent) {
+    uint32_t pick(const std::vector<uint32_t> & recent) override {
         if (sp_.temperature <= 0.0f) {
             uint32_t best = 0;
             ck(cudaMemcpyAsync(&best, amax_.p, sizeof(best), cudaMemcpyDeviceToHost, stream));
@@ -1182,78 +1165,22 @@ struct NemotronHEngine final : Engine {
     }
 
     const float * logits() const override { return logits_.as<float>(); }
-    bool incremental() const override { return true; }
-    void set_ignore_eos(bool on) override { ignore_eos_ = on; }
-    void set_sampling(float t, float top_p, int top_k, uint64_t seed, float presence) override {
-        sp_.temperature = t;
-        sp_.top_p = top_p;
-        sp_.top_k = top_k;
-        sp_.presence = presence;
-        sp_.seed = seed;
-        rng_.seed(seed ? seed : std::random_device{}());
-    }
-    void set_penalties(float repeat, float frequency) override {
-        sp_.repeat = repeat;
-        sp_.frequency = frequency;
-    }
-
     // Mamba-2 recurrent state is not rewindable without state snapshots; prefill cleanly from pos 0.
     uint32_t prefix_reuse(int, const std::vector<uint32_t> &) const override { return 0; }
 
-    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override {
+    void check_prompt(const std::vector<uint32_t> & prompt) const override {
         if (prompt.empty()) {
             throw std::runtime_error("nemotron_h: empty prompt");
         }
         if (prompt.size() + 1 >= context_) {
             throw std::runtime_error("nemotron_h: prompt fills context");
         }
-        const auto t0 = std::chrono::steady_clock::now();
+    }
+    void read_prompt(const std::vector<uint32_t> & prompt) override {
         run(prompt.data(), static_cast<int>(prompt.size()), 0, true);
-        gen_ = Gen{};
-        gen_.count = count;
-        gen_.pos = static_cast<uint32_t>(prompt.size());
-        gen_.done = (count == 0);
-        gen_.tok = pick({});
-        gen_.t1 = std::chrono::steady_clock::now();
-        gen_.prefill_us = static_cast<uint64_t>(
-            std::chrono::duration<double, std::micro>(gen_.t1 - t0).count());
     }
-
-    bool spec_advance() override {
-        if (gen_.done) {
-            return false;
-        }
-        if (tok_.is_eog(gen_.tok) && !ignore_eos_) {
-            gen_.done = true;
-            return false;
-        }
-        gen_.out.push_back(gen_.tok);
-        if (gen_.out.size() >= gen_.count || gen_.pos + 1 >= context_) {
-            gen_.done = true;
-            return false;
-        }
-        forward(&gen_.tok, 1, gen_.pos, true);
-        ++gen_.pos;
-        gen_.tok = pick(gen_.out);
-        ++gen_.steps;
-        return true;
-    }
-
-    std::vector<uint32_t> spec_finish(uint64_t * stats) override {
-        if (stats) {
-            stats[0] = gen_.steps;
-            stats[1] = 0;
-            stats[2] = 0;
-            stats[3] = static_cast<uint64_t>(
-                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - gen_.t1).count());
-            stats[4] = gen_.prefill_us;
-        }
-        auto out = std::move(gen_.out);
-        gen_ = Gen{};
-        return out;
-    }
-
-    const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
+    void run_token(uint32_t token, uint32_t pos) override { forward(&token, 1, pos, true); }
+    bool is_end(uint32_t token) const override { return tok_.is_eog(token); }
     bool graph_stats(GraphStats & out) const override {
         out = graph_runner_.stats();
         return true;
