@@ -96,7 +96,8 @@ public:
     // The selected sequence ran out of memory: no drafts and no inject until its next prompt
     bool off() const { return off(seq_); }
     bool off(size_t s) const { return s < off_.size() && off_[s]; }
-    static cudaError_t (*device_malloc)(void **, size_t);  // replaced by tests
+    static cudaError_t (*device_malloc)(void **, size_t);  // both replaced by tests
+    static cudaError_t (*device_free)(void *);
     void invalidate_graphs();
 
     // features [n][features()] BF16 of positions pos0 .. pos0 + n - 1 into every layer's K/V ring

@@ -64,6 +64,7 @@ std::vector<char> dfl_slice_cols(uint32_t type, const std::vector<char> & raw, i
 static size_t align16(size_t v) { return (v + 15) / 16 * 16; }
 
 cudaError_t (*Dflash2Drafter::device_malloc)(void **, size_t) = [](void ** p, size_t bytes) { return cudaMalloc(p, bytes); };
+cudaError_t (*Dflash2Drafter::device_free)(void *) = [](void * p) { return cudaFree(p); };
 
 void * Dflash2Drafter::dev(size_t bytes) {
     void * p = nullptr;
@@ -83,18 +84,28 @@ void Dflash2Drafter::free_dev(void * p, size_t bytes) {
     if (!p) return;
     const auto it = std::find(owned_.begin(), owned_.end(), p);
     if (it != owned_.end()) owned_.erase(it);
-    cudaFree(p);
+    (void) device_free(p);
     bytes_ = bytes_ >= bytes ? bytes_ - bytes : 0;
 }
 
 template <class T>
 void Dflash2Drafter::realloc_dev(T *& ptr, size_t & cap_elems, size_t need_elems) {
     if (cap_elems >= need_elems) return;
-    T * grown = static_cast<T *>(dev(need_elems * sizeof(T)));  // no room: the old buffer stays in use
+    T * grown = nullptr;
+    const auto grow = [&] { grown = static_cast<T *>(dev(need_elems * sizeof(T))); };
+    const bool fits = fits_on_card(grow);
+    const size_t had = cap_elems;
     if (ptr) {
         ck(cudaStreamSynchronize(s_));
         invalidate_graphs();
-        free_dev(ptr, cap_elems * sizeof(T));
+        free_dev(ptr, had * sizeof(T));
+        ptr = nullptr;
+        cap_elems = 0;
+    }
+    if (!fits && !fits_on_card(grow)) {  // not even in the place of the old one: back to the old size
+        if (had) ptr = static_cast<T *>(dev(had * sizeof(T)));
+        cap_elems = had;
+        throw std::runtime_error("DFlash2 drafter: out of memory");
     }
     ptr = grown;
     cap_elems = need_elems;
@@ -769,9 +780,14 @@ void Dflash2Drafter::grow_inject(int n) {
     if (inj_cap_ >= n) return;
     auto g_elems = [&](int rows) { return (size_t(rows) * size_t(hidden_) + 127) / 128 * 128; };
     size_t cap = g_elems(inj_cap_) + size_t(inj_cap_) * size_t(w_kv_all_.rows);
-    realloc_dev(inj_g_, cap, g_elems(n) + size_t(n) * size_t(w_kv_all_.rows));  // both buffers in one allocation
-    inj_kv_ = inj_g_ + g_elems(n);
-    inj_cap_ = n;
+    const auto place = [&](int rows) { inj_cap_ = inj_g_ ? rows : 0; inj_kv_ = inj_g_ ? inj_g_ + g_elems(rows) : nullptr; };
+    try {
+        realloc_dev(inj_g_, cap, g_elems(n) + size_t(n) * size_t(w_kv_all_.rows));  // both buffers in one allocation
+    } catch (...) {
+        place(inj_cap_);  // the old size, perhaps at another address
+        throw;
+    }
+    place(n);
 }
 
 void Dflash2Drafter::inject_slice(const __nv_bfloat16 * feats, int n, uint32_t pos0) {
