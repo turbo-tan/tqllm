@@ -546,6 +546,24 @@ int main() {
             check(!hk_a.empty() && hk_a == hk_b && ft_a == ft_b, "test 2: direct first_token_hook and spec_tokens identical");
             check(out_a == out_b && lg_a == lg_b && ro_a == ro_b, "test 2: direct spec_finish, logits, and readouts identical");
         }
+        // An engine without the optional abilities: Model answers for them, and a prompt in pieces is read at once.
+        {
+            MockConfig cfg;
+            cfg.chunked_enabled = false;
+            cfg.chunk_sz = 4;
+            cfg.slots = 1;
+            g_cfg = &cfg;
+            tqllm::Model m("scheduler-chunked.fixture", "", 1024, 1);
+            m.spec_prefill_begin(make_prompt(24, 9), 6, 0);
+            check(!m.has_chunked_prefill() && !m.spec_prefill_step() && m.spec_tokens(0).size() == 1,
+                  "test 2: without the ability spec_prefill_begin reads the whole prompt");
+            m.set_lora({0.f, 0.f});
+            bool refused = false;
+            try { m.set_lora({0.f, 1.f}); } catch (const std::runtime_error &) { refused = true; }
+            tqllm::WeightView view;
+            check(m.lora_count() == 0 && refused && !m.weight_view("token_embd.weight", view),
+                  "test 2: without adapters only zero scales are accepted, and no weight is shown");
+        }
     }
 
     // Test 3a: Mid-prefill client cancel cleanly aborts Slot 1 without affecting Slot 0.

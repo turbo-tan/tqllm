@@ -240,6 +240,19 @@ int main() {
         check(threw == upload_fails && r.available() == !upload_fails, "lora: only a failure of both ranks keeps the link up");
     }
 
+    {  // scales for an engine without adapters: the ranks disagree about the model, so the link closes
+        auto p = std::make_shared<Pipe>();
+        auto * fl = new Log;
+        fl->has_lora = false;
+        tqllm::LockstepEngine r(std::unique_ptr<tqllm::Engine>(fl), p, 1);
+        const float scale = 0.f;
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::lora).vec(&scale, 1).send(*p);
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*p);
+        threw = false;
+        try { r.follow(); } catch (const std::exception &) { threw = true; }
+        check(threw && !r.available() && fl->o.str().empty(), "lora: a frame for an engine without adapters closes the link");
+    }
+
     // A follower exception in Op::drain_idle is recoverable for engines without a drain_idle collective (e.g. DS41),
     // and closes the link only when the engine declares drain_idle_collective() == true (NemoChonk).
     {
