@@ -115,6 +115,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   kept in system memory now leave room for the chat memory and its search index.
 - **Qwen4-35B on a 24 GB card with about 32 GB of RAM: experts kept in system memory could be rearranged twice** (#520), which would give wrong
   text. Found by reading the code.
+- **Qwen4-35B TQX_M could stop at its start with "no host tier block for a miss" when little system RAM was free** (#519). Its experts have
+  several sizes, and the part kept in system memory now holds a whole layer of each size, or is left out.
 - **Muse with a drafter and `--mmproj` on a 16 GB card: every request after the first failed with HTTP 500** (#521). The start plan now
   counts the largest image and the drafter together. When both do not fit, the server starts without the drafter and says so in one line.
 - **Muse with a drafter on a full 16 GB card: an answer could stop with HTTP 500, "unknown error"** (#522). The driver loads a GPU kernel at
