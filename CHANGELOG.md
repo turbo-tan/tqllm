@@ -117,6 +117,9 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   text. Found by reading the code.
 - **Muse with a drafter and `--mmproj` on a 16 GB card: every request after the first failed with HTTP 500** (#521). The start plan now
   counts the largest image and the drafter together. When both do not fit, the server starts without the drafter and says so in one line.
+- **Muse with a drafter on a full 16 GB card: an answer could stop with HTTP 500, "unknown error"** (#522). The driver loads a GPU kernel at
+  its first use and cannot on a full card. Muse now loads the kernels of a step at the start, maps a chat's memory in smaller steps and keeps
+  64 MiB free. A long chat that needs the drafter's memory goes on without drafts: with TQX_M and `--context 65536` from about 57,000 tokens.
 - **tqserve: an engine error while a cancelled answer is closed fails that request, not the whole server** (#520).
 - **Qwen4-35B and Flash-Next (NVIDIA): a candidate with a NaN score could win the exact check of the 16 best tokens,** and empty
   candidate slots read outside the weights. Both are left out now (#513, found by @fdematos in the review of #369).

@@ -40,6 +40,8 @@ tqserve --model Muse-Glimmer-1.5-30B-TQX_S.gguf -md Muse-Glimmer-1.5-30B-assista
 ## Memory on a 16 GB card
 
 - **Context above 65536:** add `-ctk q4_0 -ctv q4_0`. The default K/V format does not fit there beside the model and a drafter.
+- **Long chats with TQX_M:** with the drafter and `--context 65536`, a chat longer than about 57,000 tokens goes on without drafts (27 tok/s
+  at 61,717 tokens on an RTX 5060 Ti). The next short chat loads the drafter again, which takes about 4 seconds.
 - **Images (`--mmproj`):** TQX_M starts without the drafter (`-md`), because a large image and the drafter do not fit together. The server
   says so at the start; answers are then written slower.
 
