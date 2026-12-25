@@ -1949,6 +1949,13 @@ int main() {
         tqllm::flashnext::fill_prompt_rows(rows, nullptr, gather);
         check(gathers == 1 && rows.size() == 4, "fill_prompt_rows: nothing kept");
     }
+    {
+        using tqllm::flashnext::card_gathers_rows;
+        check(card_gathers_rows(true, false, false, false, false), "card_gathers_rows: the word table is on the card");
+        check(!card_gathers_rows(false, false, false, false, false) && !card_gathers_rows(true, true, false, false, false) &&
+              !card_gathers_rows(true, false, true, false, false) && !card_gathers_rows(true, false, false, true, false) &&
+              !card_gathers_rows(true, false, false, false, true), "card_gathers_rows: no table, two cards, hot map, images or kept rows: the host does");
+    }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

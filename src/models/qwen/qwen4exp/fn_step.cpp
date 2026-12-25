@@ -5,11 +5,9 @@
 #include <cstdlib>
 #include <cstring>
 
-DecodeModel::HostPrep DecodeModel::prepare_host(const std::vector<int> & tokens, const std::vector<int> * parents) {
+DecodeModel::HostPrep DecodeModel::prepare_host(const std::vector<int> & tokens, const std::vector<int> * parents, bool skip_rows) {
     HostPrep p; p.tokens = tokens; p.hist0 = history.size();
-    const bool skip_cpu_embd = !cp.run.split && !cp.rt.hot_map && cp.gpu_embd() != nullptr &&
-                               img_rows.empty() && !keep_embeddings;
-    if (!skip_cpu_embd) {
+    if (!skip_rows) {
         std::vector<uint64_t> rows(tokens.begin(), tokens.end());
         p.embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
     }
@@ -35,20 +33,20 @@ DecodeModel::HostPrep DecodeModel::prepare_host(const std::vector<int> & tokens,
 }
 
 void DecodeModel::prepare_next(std::vector<int> tokens) {
-    prep_next_ = std::async(std::launch::async, [this, tokens = std::move(tokens)] { return prepare_host(tokens); });
+    prep_next_ = std::async(std::launch::async, [this, tokens = std::move(tokens), skip = card_gathers_rows()] { return prepare_host(tokens, nullptr, skip); });
 }
 
 // The chunk's host prep: the one started ahead (prep_next_) when it was made for these tokens. One made for other tokens
 // (a caller that cut its chunks otherwise: fn_engine_prefill.cpp's turn chunks did, prompt_step_rows) is dropped with its
 // PLE history append and the prep is made again, instead of failing the request (HTTP 500).
 DecodeModel::HostPrep DecodeModel::take_prep(const std::vector<int> & tokens) {
-    if (!prep_next_.valid()) return prepare_host(tokens);
+    if (!prep_next_.valid()) return prepare_host(tokens, nullptr, card_gathers_rows());
     HostPrep p = prep_next_.get();
     if (p.tokens == tokens) return p;
     std::fprintf(stderr, "tqllm: prefill host prep was made for other tokens (%zu, not %zu at position %d): made again\n",
                  p.tokens.size(), tokens.size(), position);
     history.rollback(p.hist0);
-    return prepare_host(tokens);
+    return prepare_host(tokens, nullptr, card_gathers_rows());
 }
 
 namespace {
@@ -200,7 +198,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
         }
     } else if (tree_mode) {
         discard_prep_next();
-        prep = self.prepare_host(tokens, &parents);
+        prep = self.prepare_host(tokens, &parents, self.card_gathers_rows());
     } else {
         prep = self.take_prep(tokens);
     }

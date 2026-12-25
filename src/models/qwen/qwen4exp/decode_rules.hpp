@@ -905,6 +905,13 @@ inline float mtp_draft_tau(int cc, int experts, bool unified = false) {
     if (experts > 256 || (cc >= 120 && unified)) return kDraftTau;
     return (cc / 10 == 7) ? 0.80f : 0.88f;
 }
+// A chunk's host prep leaves the embedding rows out when the card gathers them from its word table. Decided on the engine's
+// thread, before the prep's thread starts: that thread must read neither the table's pointer (make_room or the kept K/V's
+// growth gives the table back meanwhile) nor keep_rows (set after the first prep started). A table given back later:
+// fill_prompt_rows.
+inline bool card_gathers_rows(bool table_on_card, bool split, bool hot_map, bool images, bool keep_rows) {
+    return table_on_card && !split && !hot_map && !images && !keep_rows;
+}
 // A prompt chunk's host embedding rows: gathered first when the prep skipped them (the word table was on the GPU and was given
 // back since), then copied to `keep` (the MTP catch-up's rows; nullptr: not kept). The other order left `keep` unwritten.
 template <class GatherFn>
