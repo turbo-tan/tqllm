@@ -1,4 +1,5 @@
 #include "os_file.hpp"
+#include "std_fds.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -127,7 +128,7 @@ size_t available_ram_bytes() { return 0; }  // Linux reads MemAvailable + cgroup
 struct MappedFile::Impl { int fd = -1; };
 
 MappedFile::MappedFile(const std::string & path) : path_(path), impl_(std::make_unique<Impl>()) {
-    impl_->fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    impl_->fd = off_std_fds(open(path.c_str(), O_RDONLY | O_CLOEXEC));
     if (impl_->fd < 0) throw std::runtime_error("map open " + path + ": " + std::string(std::strerror(errno)));
     struct stat info{};
     if (fstat(impl_->fd, &info) || info.st_size <= 0 || uint64_t(info.st_size) > std::numeric_limits<size_t>::max()) {
@@ -190,7 +191,7 @@ struct ReadFile::Impl {
 
     int open_direct() const noexcept {
         std::call_once(direct_once, [&] {
-            const int dfd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+            const int dfd = off_std_fds(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT));
             if (dfd < 0) return;
             struct stat st0{}, st1{};
             if (fstat(fd, &st0) == 0 && fstat(dfd, &st1) == 0 &&
@@ -205,7 +206,7 @@ struct ReadFile::Impl {
 #endif
 };
 ReadFile::ReadFile(const std::string & path) : impl_(std::make_unique<Impl>()) {
-    impl_->fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    impl_->fd = off_std_fds(open(path.c_str(), O_RDONLY | O_CLOEXEC));
 #if defined(__linux__) && defined(O_DIRECT)
     impl_->path = path;
 #endif
@@ -470,7 +471,7 @@ struct DirectUring {
         }
         if (failed_local || g_uring_state.load(std::memory_order_acquire) < 0) return false;
         struct io_uring_params p{};
-        const int fd = int(syscall(__NR_io_uring_setup, kUringEntries, &p));
+        const int fd = off_std_fds(int(syscall(__NR_io_uring_setup, kUringEntries, &p)));
         if (fd < 0) {
             const int err = errno;
             if (err == ENOSYS || err == EPERM || err == EACCES) {
