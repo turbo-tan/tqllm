@@ -95,6 +95,7 @@ class RealUsageChecks(unittest.TestCase):
             ("bad_thinking", ("thinking",), "thinking", False),
             ("loop_reasoning", ("thinking",), "thinking", False),
             ("empty_reasoning", ("thinking",), "thinking", True),
+            ("garbage_reasoning", ("thinking",), "thinking", True),
             ("nondet_sampling", ("sampling",), "sampling_seed", False),
             ("ignore_seed", ("sampling",), "sampling_quality", False),
             ("garbage_sampling", ("sampling",), "sampling_quality", False),
@@ -108,6 +109,11 @@ class RealUsageChecks(unittest.TestCase):
                 r = self.run_mode(mode, checks, require_reasoning=req_reason)
                 self.assertFalse(r["pass"], r)
                 self.assertFalse(r["checks"][bad_key]["ok"], r)
+
+    def test_terse_arithmetic_reasoning_passes(self):
+        r = self.run_mode("terse_reasoning", ("thinking",), require_reasoning=True)
+        self.assertTrue(r["pass"], r)
+        self.assertTrue(r["checks"]["thinking"]["ok"], r)
 
     def test_sampling_sends_cache_prompt_false_and_skips_seed_only(self):
         r_cp = self.run_mode("assert_cache_prompt_false", ("sampling",))

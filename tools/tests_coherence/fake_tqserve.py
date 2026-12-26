@@ -3,7 +3,8 @@
 
 FAKE_MODE:
   good | garbage | wrong_needle | die_on_longdoc | no_health | bad_concurrency
-  bad_thinking | loop_reasoning | empty_reasoning | nondet_sampling | garbage_sampling | ignore_seed
+  bad_thinking | loop_reasoning | empty_reasoning | terse_reasoning | garbage_reasoning
+  nondet_sampling | garbage_sampling | ignore_seed
   bad_tool_name | bad_tool_json | bad_tool_followup | wrong_deep_mid
   diff_reasoning | diff_sampling | diff_tools | diff_long2 | slow_long2
   assert_cache_prompt_false | forbid_default_reasoning_effort
@@ -96,6 +97,12 @@ class H(BaseHTTPRequestHandler):
                 msg["reasoning_content"] = "check the next step " * 6
                 msg["content"] = "The train arrives at 14:40."
             elif mode == "empty_reasoning":
+                msg["content"] = "The train arrives at 14:40."
+            elif mode == "terse_reasoning":
+                msg["reasoning_content"] = "09:15 + 3h = 12:15; 12:15 + 25m = 12:40; 12:40 + 2h = 14:40."
+                msg["content"] = "The train arrives at 14:40."
+            elif mode == "garbage_reasoning":
+                msg["reasoning_content"] = "!!!@@@###$$$%%%^^^&&&***===+++"
                 msg["content"] = "The train arrives at 14:40."
             elif mode == "diff_reasoning":
                 msg["reasoning_content"] = f"Altered thought path for seed {seed} on prompt {q[:20]}."

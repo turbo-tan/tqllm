@@ -94,8 +94,8 @@ def has_repeat_loop(text):
 def letter_ratio(text):
     if not text:
         return 0.0
-    letters = sum(ch.isalpha() or ch.isspace() for ch in text)
-    return letters / len(text)
+    alnum = sum(ch.isalnum() or ch.isspace() for ch in text)
+    return alnum / len(text)
 
 
 def plain(a):
