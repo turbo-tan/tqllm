@@ -132,6 +132,68 @@ __global__ void __launch_bounds__(256) score_k(const float * q, const float * bl
     }
 }
 
+// 1024-thread 3-pass (11, 11, 10)-bit radix top-K + contiguous-slice ascending-index selection over pre-encoded u32 keys.
+__device__ __forceinline__ void radix_select_topk_u32_1024(const uint32_t * __restrict__ bits,
+                                                           int nb, int need,
+                                                           int32_t * __restrict__ sel,
+                                                           uint32_t * hist2048, uint32_t * warp_tot32,
+                                                           uint32_t & prefix_s, int & remain_s) {
+    if (need <= 0 || nb <= 0) return;
+    if (need > nb) need = nb;
+    const int tid = int(threadIdx.x);
+    uint32_t prefix = 0u, mask = 0u;
+    int remain = need;
+    const int shifts[3] = {21, 10, 0}, width[3] = {11, 11, 10};
+#pragma unroll 1
+    for (int p = 0; p < 3; ++p) {
+        const int shift = shifts[p];
+        const uint32_t bm = (1u << width[p]) - 1u;
+        const int bins = int(bm) + 1;
+        for (int i = tid; i < 2048; i += 1024) hist2048[i] = 0u;
+        __syncthreads();
+        for (int i = tid; i < nb; i += 1024) {
+            const uint32_t k = bits[i];
+            if ((k & mask) == prefix) atomicAdd(&hist2048[(k >> shift) & bm], 1u);
+        }
+        __syncthreads();
+        const int hi = bins - 1 - 2 * tid, lo = hi - 1;
+        const uint32_t ch = hi >= 0 ? hist2048[hi] : 0u;
+        const uint32_t cl = lo >= 0 ? hist2048[lo] : 0u;
+        uint32_t before = 0u;
+        (void)tqllm_cuda::common::block_excl_scan_u32<1024>(ch + cl, warp_tot32, before);
+        const uint32_t s_hi = before + ch, s_lo = s_hi + cl;
+        const uint32_t urem = uint32_t(remain);
+        if (hi >= 0 && s_hi >= urem && before < urem) {
+            prefix_s = prefix | (uint32_t(hi) << shift);
+            remain_s = remain - int(before);
+        } else if (lo >= 0 && s_lo >= urem && s_hi < urem) {
+            prefix_s = prefix | (uint32_t(lo) << shift);
+            remain_s = remain - int(s_hi);
+        }
+        __syncthreads();
+        prefix = prefix_s;
+        remain = remain_s;
+        mask |= bm << shift;
+        __syncthreads();
+    }
+    const int per = (nb + 1023) / 1024, i0 = min(nb, tid * per), i1 = min(nb, i0 + per);
+    int above = 0, equal = 0;
+    for (int i = i0; i < i1; ++i) {
+        above += bits[i] > prefix;
+        equal += bits[i] == prefix;
+    }
+    uint32_t ties_before_u = 0u;
+    (void)tqllm_cuda::common::block_excl_scan_u32<1024>(uint32_t(equal), warp_tot32, ties_before_u);
+    int ties = min(equal, max(0, remain - int(ties_before_u)));
+    uint32_t at_u = 0u;
+    (void)tqllm_cuda::common::block_excl_scan_u32<1024>(uint32_t(above + ties), warp_tot32, at_u);
+    int at = int(at_u);
+    for (int i = i0; i < i1; ++i) {
+        const uint32_t k = bits[i];
+        if (k > prefix || (k == prefix && ties-- > 0)) sel[at++] = i;
+    }
+}
+
 // top PICK blocks of one row: three radix passes (11, 11, 10 bits) find the threshold score and how many blocks equal to
 // it are taken (the lowest ones); then each thread walks its own contiguous range of blocks, so the picks come out in
 // ascending block order from two scans of per-thread counts
@@ -146,8 +208,7 @@ __global__ void __launch_bounds__(1024) topk_k(const uint32_t * bits, int32_t * 
     sel += int64_t(r) * PICK;
     if (tid < PICK && tid >= need) sel[tid] = -1;
     if (need <= 0) return;
-    tqllm_cuda::common::radix_select_topk_u32_1024(
-        bits + int64_t(r) * stride, nb, need, sel, hist, warp_tot, prefix_s, remain_s);
+    radix_select_topk_u32_1024(bits + int64_t(r) * stride, nb, need, sel, hist, warp_tot, prefix_s, remain_s);
 }
 __global__ void tag_bump_k(int * tag) { ++*tag; }
 

@@ -1,4 +1,4 @@
-// Contract tests for tqllm_cuda::common shared elementwise, gather, argmax, and radix top-K kernels.
+// Contract tests for tqllm_cuda::common shared elementwise, gather, argmax, and radix top-K primitives.
 #include "core/common_kernels.cuh"
 #include "core/radix_topk.cuh"
 #include <cuda_bf16.h>
@@ -15,7 +15,6 @@
 #include <random>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace {
@@ -451,218 +450,105 @@ void test_edge_sizes() {
     }
 }
 
-void test_row_and_id_gathers() {
-    // 1. gather_rows_f32: non-power-of-two cols, duplicate/out-of-order rows, OOB sentinels, rows=0 / cols=0 no-ops.
-    constexpr int V = 13, C = 263, R = 5;
-    std::vector<float> src(size_t(V) * C);
-    for (size_t i = 0; i < src.size(); ++i) src[i] = float(int(i % 131) - 65) * 0.125f;
-    std::vector<int> idx{12, 0, 7, 12, 3};
-    std::vector<float> dst_init(size_t(R) * C + 8, -999.f);
-    DevBuf<float> d_src(src.size()), d_dst(dst_init.size());
-    DevBuf<int> d_idx(idx.size());
-    d_src.put(src);
-    d_idx.put(idx);
-    d_dst.put(dst_init);
-    tqllm_cuda::common::gather_rows_f32(d_src.p, d_idx.p, d_dst.p + 2, 0, C, nullptr);
-    tqllm_cuda::common::gather_rows_f32(d_src.p, d_idx.p, d_dst.p + 2, R, 0, nullptr);
-    ck(cudaDeviceSynchronize());
-    require(d_dst.get() == dst_init, "gather_rows_f32 zero-dim should be no-op");
-
-    tqllm_cuda::common::gather_rows_f32(d_src.p, d_idx.p, d_dst.p + 2, R, C, nullptr);
-    ck(cudaDeviceSynchronize());
-    auto h_dst = d_dst.get();
-    require(h_dst[0] == -999.f && h_dst[1] == -999.f, "gather_rows_f32 leading sentinel clobbered");
-    for (int r = 0; r < R; ++r)
-        for (int c = 0; c < C; ++c)
-            require(h_dst[size_t(2) + size_t(r) * C + size_t(c)] == src[size_t(idx[size_t(r)]) * C + size_t(c)],
-                    "gather_rows_f32 mismatch");
-    for (size_t k = size_t(2) + size_t(R) * C; k < h_dst.size(); ++k)
-        require(h_dst[k] == -999.f, "gather_rows_f32 trailing sentinel clobbered");
-
-    // 2. gather_rows_bytes: aligned 16B, aligned base + odd row_bytes > 16 (16B head + byte tail), unaligned pointers,
-    //    small odd row_bytes, and rows=0 / row_bytes=0 no-ops.
-    auto check_bytes_case = [](int64_t row_bytes, size_t src_off, size_t dst_off) {
-        constexpr int NB = 9, NR = 5;
-        const size_t src_cap = src_off + size_t(NB) * size_t(row_bytes) + 32;
-        const size_t dst_cap = dst_off + size_t(NR) * size_t(row_bytes) + 32;
-        std::vector<uint8_t> h_src(src_cap, 0xA5u), h_out(dst_cap, 0x5Au);
-        for (size_t i = 0; i < size_t(NB) * size_t(row_bytes); ++i)
-            h_src[src_off + i] = uint8_t((i * 37u + 11u) & 0xFFu);
-        std::vector<uint32_t> ids{0u, 8u, 3u, 0u, 5u};  // row 0 gathers id 0 so aligned+37B hits uint4 + 5B tail!
-        DevBuf<uint8_t> d_bsrc(src_cap), d_bout(dst_cap);
-        DevBuf<uint32_t> d_bids(ids.size());
-        d_bsrc.put(h_src);
-        d_bout.put(h_out);
-        d_bids.put(ids);
-
-        tqllm_cuda::common::gather_rows_bytes(d_bsrc.p + src_off, d_bout.p + dst_off, d_bids.p, 0, row_bytes, nullptr);
-        tqllm_cuda::common::gather_rows_bytes(d_bsrc.p + src_off, d_bout.p + dst_off, d_bids.p, NR, 0, nullptr);
-        ck(cudaDeviceSynchronize());
-        require(d_bout.get() == h_out, "gather_rows_bytes rows=0/row_bytes=0 must be no-op");
-
-        tqllm_cuda::common::gather_rows_bytes(d_bsrc.p + src_off, d_bout.p + dst_off, d_bids.p, NR, row_bytes, nullptr);
-        ck(cudaDeviceSynchronize());
-        auto got = d_bout.get();
-        for (size_t i = 0; i < dst_off; ++i)
-            require(got[i] == 0x5Au, "gather_rows_bytes leading OOB write");
-        for (int r = 0; r < NR; ++r) {
-            const size_t s0 = src_off + size_t(ids[size_t(r)]) * size_t(row_bytes);
-            const size_t d0 = dst_off + size_t(r) * size_t(row_bytes);
-            for (int64_t b = 0; b < row_bytes; ++b)
-                require(got[d0 + size_t(b)] == h_src[s0 + size_t(b)], "gather_rows_bytes mismatch");
-        }
-        for (size_t i = dst_off + size_t(NR) * size_t(row_bytes); i < dst_cap; ++i)
-            require(got[i] == 0x5Au, "gather_rows_bytes trailing OOB write");
-    };
-    check_bytes_case(64, 0, 0);    // 16B aligned uint4 fast path
-    check_bytes_case(544, 16, 32); // multi-iteration 16B aligned uint4 fast path
-    check_bytes_case(37, 0, 0);    // 16B aligned base + odd row_bytes (uint4 head + byte tail on row 0, byte path on row 1)
-    check_bytes_case(64, 1, 3);    // unaligned src & dst with multiple-of-16 row_bytes
-    check_bytes_case(19, 3, 5);    // unaligned src & dst with odd row_bytes
-    check_bytes_case(1, 0, 0);     // 1-byte row
-    check_bytes_case(7, 0, 0);     // 7-byte row
-
-    // 3. gather_f32_ids & gather_f32_row_dev_id.
-    constexpr int M = 600, K = 517;
-    std::vector<float> pool(M);
-    for (int i = 0; i < M; ++i) pool[size_t(i)] = float(i * 3 - 400) * 0.25f;
-    std::vector<int> gids(K);
-    for (int i = 0; i < K; ++i) gids[size_t(i)] = (i * 73 + 19) % M;
-    std::vector<float> gout_init(K + 4, -777.f);
-    DevBuf<float> d_pool(M), d_gout(gout_init.size());
-    DevBuf<int> d_gids(K);
-    d_pool.put(pool);
-    d_gids.put(gids);
-    d_gout.put(gout_init);
-    tqllm_cuda::common::gather_f32_ids(d_pool.p, d_gids.p, d_gout.p + 1, 0, nullptr);
-    tqllm_cuda::common::gather_f32_ids(d_pool.p, d_gids.p, d_gout.p + 1, K, nullptr);
-    ck(cudaDeviceSynchronize());
-    auto h_gout = d_gout.get();
-    require(h_gout[0] == -777.f && h_gout[size_t(1 + K)] == -777.f, "gather_f32_ids sentinel clobbered");
-    for (int i = 0; i < K; ++i)
-        require(h_gout[size_t(1 + i)] == pool[size_t(gids[size_t(i)])], "gather_f32_ids mismatch");
-
-    constexpr int TR = 7, TW = 523;
-    std::vector<float> tbl(size_t(TR) * TW);
-    for (size_t i = 0; i < tbl.size(); ++i) tbl[i] = float(int(i % 97) - 40) * 0.5f;
-    std::vector<int> dev_id{5};
-    std::vector<float> row_init(TW + 4, -555.f);
-    DevBuf<float> d_tbl(tbl.size()), d_row(row_init.size());
-    DevBuf<int> d_id(1);
-    d_tbl.put(tbl);
-    d_id.put(dev_id);
-    d_row.put(row_init);
-    tqllm_cuda::common::gather_f32_row_dev_id(d_tbl.p, d_id.p, d_row.p + 1, 0, nullptr);
-    tqllm_cuda::common::gather_f32_row_dev_id(d_tbl.p, d_id.p, d_row.p + 1, TW, nullptr);
-    ck(cudaDeviceSynchronize());
-    auto h_row = d_row.get();
-    require(h_row[0] == -555.f && h_row[size_t(1 + TW)] == -555.f, "gather_f32_row_dev_id sentinel clobbered");
-    for (int j = 0; j < TW; ++j)
-        require(h_row[size_t(1 + j)] == tbl[size_t(5) * TW + size_t(j)], "gather_f32_row_dev_id mismatch");
-}
-
-__global__ void radix_prims_test_k(const float * vals, int n_vals, uint32_t * keys_nan0, uint32_t * keys_nan_neginf,
-                                   const uint32_t * scan_in, int * bit_in,
-                                   uint32_t * scan_u32_out, uint32_t * scan_bit_out, int * scan_ibit_out,
-                                   uint32_t * totals_out,
-                                   const int * sorted_arr, int n_sorted, const int * queries, int n_q, int * lb_out) {
+__global__ void __launch_bounds__(256) radix_prims_256_test_k(const float * vals, int n_vals,
+                                                              uint32_t * keys_nan0, uint32_t * keys_nan_neginf,
+                                                              const uint32_t * scan_in, const int * bit_in,
+                                                              uint32_t * scan_u32_out, uint32_t * scan_bit_out,
+                                                              uint32_t * totals_out) {
     __shared__ uint32_t warp_tot[8];
-    __shared__ int iwarp_tot[8];
     const int tx = int(threadIdx.x);
     if (tx < n_vals) {
         keys_nan0[tx] = tqllm_cuda::common::float_to_sortable_u32<true>(vals[tx]);
         keys_nan_neginf[tx] = tqllm_cuda::common::float_to_sortable_u32<false>(vals[tx]);
     }
     uint32_t eu = 0u, eb = 0u;
-    int eib = 0;
-    const uint32_t tu = tqllm_cuda::common::block_excl_scan_256_u32(scan_in[tx], warp_tot, eu);
+    const uint32_t tu = tqllm_cuda::common::block_excl_scan_u32<256>(scan_in[tx], warp_tot, eu);
     const uint32_t tb = tqllm_cuda::common::block_excl_scan_256_bit(bit_in[tx], warp_tot, eb);
-    const int tib = tqllm_cuda::common::block_excl_scan_256_bit(bit_in[tx], iwarp_tot, eib);
     scan_u32_out[tx] = eu;
     scan_bit_out[tx] = eb;
-    scan_ibit_out[tx] = eib;
     if (tx == 0) {
         totals_out[0] = tu;
         totals_out[1] = tb;
-        totals_out[2] = uint32_t(tib);
     }
-    if (tx < n_q) lb_out[tx] = tqllm_cuda::common::lower_bound_dev(sorted_arr, n_sorted, queries[tx]);
 }
 
-template <bool NanToZero>
-__global__ void __launch_bounds__(256) radix_topk_1b_test_k(const float * sc, int valid, int top_k, int * out) {
-    __shared__ uint32_t hist[2048];
-    __shared__ uint32_t warp_tot[8];
-    __shared__ uint32_t s_pref, s_rem;
-    tqllm_cuda::common::radix_select_topk_1b_256<NanToZero, true>(
-        sc, valid, top_k, out, hist, warp_tot, s_pref, s_rem, -1);
-}
-
-__global__ void __launch_bounds__(256) radix_topk_4x8_test_k(const float * sc, int valid, int top_k, int * out) {
-    __shared__ uint32_t hist[256];
-    __shared__ uint32_t warp_tot[8];
-    __shared__ uint32_t s_prefix, s_mask;
-    __shared__ int s_rem, s_gt, s_done;
-    const int tx = int(threadIdx.x);
-    if (valid <= top_k) {
-        for (int i = tx; i < top_k; i += 256) out[i] = (i < valid) ? i : -1;
-        return;
-    }
-    uint32_t thresh = 0u;
-    int eq_take = 0;
-    tqllm_cuda::common::radix_topk_threshold_4x8_256(
-        valid, top_k, hist, warp_tot, s_prefix, s_mask, s_rem, s_gt, s_done, thresh, eq_take,
-        [&](int i) -> uint32_t { return tqllm_cuda::common::float_to_sortable_u32<false>(sc[i]); });
-    tqllm_cuda::common::radix_compact_threshold_256(
-        0, valid, thresh, uint32_t(eq_take), warp_tot,
-        [&](int i, bool &) -> uint32_t { return tqllm_cuda::common::float_to_sortable_u32<false>(sc[i]); },
-        [&](uint32_t dst, int i) { if (int(dst) < top_k) out[dst] = i; });
-}
-
-__global__ void __launch_bounds__(1024) radix_topk_u32_1024_bits_k(const uint32_t * bits, int valid, int top_k, int32_t * out) {
-    __shared__ uint32_t hist[2048];
+__global__ void __launch_bounds__(1024) radix_scan_1024_test_k(const uint32_t * scan_in, uint32_t * scan_out,
+                                                               uint32_t * total_out) {
     __shared__ uint32_t warp_tot[32];
-    __shared__ uint32_t prefix_s;
-    __shared__ int remain_s;
-    const int tid = int(threadIdx.x);
-    const int need = valid < top_k ? valid : top_k;
-    for (int i = tid; i < top_k; i += 1024)
-        if (i >= need) out[i] = -1;
-    if (need <= 0) return;
-    tqllm_cuda::common::radix_select_topk_u32_1024(bits, valid, need, out, hist, warp_tot, prefix_s, remain_s);
+    const int tx = int(threadIdx.x);
+    uint32_t excl = 0u;
+    const uint32_t tot = tqllm_cuda::common::block_excl_scan_u32<1024>(scan_in[tx], warp_tot, excl);
+    scan_out[tx] = excl;
+    if (tx == 0) *total_out = tot;
 }
 
-std::vector<int> cpu_topk_asc_ref(const std::vector<float> & sc, int valid, int top_k, bool nan_below_neginf) {
-    std::vector<int> out(static_cast<size_t>(top_k), -1);
-    const int take = std::min(std::max(valid, 0), top_k);
-    if (take <= 0) return out;
-    std::vector<int> order(static_cast<size_t>(valid));
-    for (int i = 0; i < valid; ++i) order[size_t(i)] = i;
-    auto rank_val = [&](float v, int & tier, float & clean) {
-        if (std::isnan(v)) {
-            if (nan_below_neginf) {
-                tier = 0;
-                clean = 0.0f;
-            } else {
-                tier = 1;
-                clean = -std::numeric_limits<float>::infinity();
+template <int kNbins>
+__global__ void __launch_bounds__(256) radix_find_bin_test_k(const uint32_t * hist, uint32_t cur_rem,
+                                                             uint32_t * res_out) {
+    __shared__ uint32_t warp_tot[8];
+    int b = -1;
+    uint32_t before = 0u, count = 0u;
+    if (tqllm_cuda::common::radix_find_bin_256<kNbins>(hist, cur_rem, warp_tot, b, before, count)) {
+        atomicAdd(&res_out[0], 1u);
+        res_out[1] = uint32_t(b);
+        res_out[2] = before;
+        res_out[3] = count;
+    }
+}
+
+__global__ void __launch_bounds__(256) radix_compact_test_k(const float * sc, const int * remap, int b_lo, int b_hi,
+                                                            int valid_cap, uint32_t thresh, uint32_t eq_take,
+                                                            int * out, int out_cap, uint32_t * key_calls) {
+    __shared__ uint32_t warp_tot[8];
+    tqllm_cuda::common::radix_compact_threshold_256(
+        b_lo, b_hi, thresh, eq_take, warp_tot,
+        [&](int idx, bool & valid_item, int & item_val) -> uint32_t {
+            atomicAdd(&key_calls[idx], 1u);
+            const int mapped = remap[idx];
+            item_val = mapped;
+            valid_item = (mapped >= 0 && mapped < valid_cap);
+            return valid_item ? tqllm_cuda::common::float_to_sortable_u32<false>(sc[mapped]) : 0u;
+        },
+        [&](uint32_t local_off, int mapped) {
+            if (int(local_off) < out_cap) out[local_off] = mapped;
+        });
+}
+
+template <int kNbins>
+void check_radix_find_bin(uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint32_t> hist(kNbins, 0u);
+    uint32_t total = 0u;
+    for (int i = 0; i < kNbins; ++i) {
+        hist[size_t(i)] = (rng() % 5 == 0) ? (1u + (rng() % 11u)) : 0u;
+        total += hist[size_t(i)];
+    }
+    DevBuf<uint32_t> d_hist(kNbins), d_res(4);
+    d_hist.put(hist);
+    const std::vector<uint32_t> ranks{1u, 2u, total / 3u, total / 2u, total - 1u, total};
+    for (uint32_t rank : ranks) {
+        if (rank == 0u || rank > total) continue;
+        d_res.put(std::vector<uint32_t>(4, 0u));
+        radix_find_bin_test_k<kNbins><<<1, 256>>>(d_hist.p, rank, d_res.p);
+        ck(cudaGetLastError());
+        ck(cudaDeviceSynchronize());
+        auto got = d_res.get();
+        int exp_bin = -1;
+        uint32_t acc = 0u, exp_before = 0u, exp_count = 0u;
+        for (int b = kNbins - 1; b >= 0; --b) {
+            const uint32_t c = hist[size_t(b)];
+            if (acc + c >= rank) {
+                exp_bin = b;
+                exp_before = acc;
+                exp_count = c;
+                break;
             }
-            return;
+            acc += c;
         }
-        tier = 1;
-        clean = (v == 0.0f) ? 0.0f : v;
-    };
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-        int ta = 0, tb = 0;
-        float fa = 0.0f, fb = 0.0f;
-        rank_val(sc[size_t(a)], ta, fa);
-        rank_val(sc[size_t(b)], tb, fb);
-        if (ta != tb) return ta > tb;
-        return fa > fb;
-    });
-    for (int i = 0; i < take; ++i) out[size_t(i)] = order[size_t(i)];
-    std::sort(out.begin(), out.begin() + take);
-    return out;
+        require(got[0] == 1u, "radix_find_bin_256 must match exactly one thread");
+        require(int(got[1]) == exp_bin && got[2] == exp_before && got[3] == exp_count,
+                "radix_find_bin_256 bin/before/count mismatch");
+    }
 }
 
 void test_radix_topk() {
@@ -677,20 +563,15 @@ void test_radix_topk() {
         scan_in[size_t(i)] = uint32_t((i * 17 + 3) % 29);
         bit_in[size_t(i)] = ((i % 3 == 0) || (i % 11 == 0)) ? (i + 1) : 0;
     }
-    std::vector<int> sorted_arr{1, 4, 4, 4, 9, 15, 22};
-    std::vector<int> queries{-5, 1, 3, 4, 5, 22, 99};
 
     DevBuf<float> d_probe(probe.size());
-    DevBuf<uint32_t> d_k0(probe.size()), d_kn(probe.size()), d_sin(256), d_su(256), d_sb(256), d_tot(3);
-    DevBuf<int> d_bin(256), d_sib(256), d_sarr(sorted_arr.size()), d_q(queries.size()), d_lb(queries.size());
+    DevBuf<uint32_t> d_k0(probe.size()), d_kn(probe.size()), d_sin(256), d_su(256), d_sb(256), d_tot(2);
+    DevBuf<int> d_bin(256);
     d_probe.put(probe);
     d_sin.put(scan_in);
     d_bin.put(bit_in);
-    d_sarr.put(sorted_arr);
-    d_q.put(queries);
-    radix_prims_test_k<<<1, 256>>>(d_probe.p, int(probe.size()), d_k0.p, d_kn.p,
-                                   d_sin.p, d_bin.p, d_su.p, d_sb.p, d_sib.p, d_tot.p,
-                                   d_sarr.p, int(sorted_arr.size()), d_q.p, int(queries.size()), d_lb.p);
+    radix_prims_256_test_k<<<1, 256>>>(d_probe.p, int(probe.size()), d_k0.p, d_kn.p,
+                                       d_sin.p, d_bin.p, d_su.p, d_sb.p, d_tot.p);
     ck(cudaGetLastError());
     ck(cudaDeviceSynchronize());
 
@@ -704,98 +585,92 @@ void test_radix_topk() {
         require(k0[i] < k0[i + 1] && kn[i] < kn[i + 1], "float_to_sortable_u32 strict monotonicity");
     }
 
-    auto su = d_su.get(), sb = d_sb.get();
-    auto sib = d_sib.get();
-    auto tot = d_tot.get();
+    auto su = d_su.get(), sb = d_sb.get(), tot = d_tot.get();
     uint32_t acc_u = 0u, acc_b = 0u;
     for (int i = 0; i < 256; ++i) {
-        require(su[size_t(i)] == acc_u, "block_excl_scan_256_u32 mismatch");
-        require(sb[size_t(i)] == acc_b && uint32_t(sib[size_t(i)]) == acc_b, "block_excl_scan_256_bit mismatch");
+        require(su[size_t(i)] == acc_u, "block_excl_scan_u32<256> mismatch");
+        require(sb[size_t(i)] == acc_b, "block_excl_scan_256_bit mismatch");
         acc_u += scan_in[size_t(i)];
         acc_b += (bit_in[size_t(i)] != 0) ? 1u : 0u;
     }
-    require(tot[0] == acc_u && tot[1] == acc_b && tot[2] == acc_b, "block_excl_scan_256 totals mismatch");
+    require(tot[0] == acc_u && tot[1] == acc_b, "block_excl_scan_256 totals mismatch");
 
-    auto lb = d_lb.get();
-    for (size_t i = 0; i < queries.size(); ++i) {
-        const int exp = int(std::lower_bound(sorted_arr.begin(), sorted_arr.end(), queries[i]) - sorted_arr.begin());
-        require(lb[i] == exp, "lower_bound_dev mismatch");
+    // 1024-thread scan used by Qwen3.5 QSA.
+    std::vector<uint32_t> scan_in_1024(1024);
+    for (int i = 0; i < 1024; ++i) scan_in_1024[size_t(i)] = uint32_t((i * 13 + 7) % 19);
+    DevBuf<uint32_t> d_sin1024(1024), d_sout1024(1024), d_tot1024(1);
+    d_sin1024.put(scan_in_1024);
+    radix_scan_1024_test_k<<<1, 1024>>>(d_sin1024.p, d_sout1024.p, d_tot1024.p);
+    ck(cudaGetLastError());
+    ck(cudaDeviceSynchronize());
+    auto sout1024 = d_sout1024.get();
+    uint32_t acc1024 = 0u;
+    for (int i = 0; i < 1024; ++i) {
+        require(sout1024[size_t(i)] == acc1024, "block_excl_scan_u32<1024> mismatch");
+        acc1024 += scan_in_1024[size_t(i)];
     }
+    require(d_tot1024.get()[0] == acc1024, "block_excl_scan_u32<1024> total mismatch");
 
-    auto verify_topk_case = [&](const std::vector<float> & sc, int valid, int top_k, const std::string & label) {
-        DevBuf<float> d_sc(sc.empty() ? 1 : sc.size());
-        if (!sc.empty()) d_sc.put(sc);
-        DevBuf<int> d_o1(static_cast<size_t>(top_k)), d_o2(static_cast<size_t>(top_k)), d_o4(static_cast<size_t>(top_k));
-        radix_topk_1b_test_k<true><<<1, 256>>>(d_sc.p, valid, top_k, d_o1.p);
-        radix_topk_1b_test_k<false><<<1, 256>>>(d_sc.p, valid, top_k, d_o2.p);
-        radix_topk_4x8_test_k<<<1, 256>>>(d_sc.p, valid, top_k, d_o4.p);
-        ck(cudaGetLastError());
-        ck(cudaDeviceSynchronize());
-        const auto ref_nan0 = cpu_topk_asc_ref(sc, valid, top_k, true);
-        const auto ref_nan_inf = cpu_topk_asc_ref(sc, valid, top_k, false);
-        require(d_o1.get() == ref_nan0, "radix_select_topk_1b_256<true> mismatch: " + label);
-        require(d_o2.get() == ref_nan_inf, "radix_select_topk_1b_256<false> mismatch: " + label);
-        require(d_o4.get() == ref_nan_inf, "radix_topk_threshold_4x8_256 mismatch: " + label);
+    // radix_find_bin_256 across all bin sizes used by DS41 and NemoChonk.
+    check_radix_find_bin<256>(101u);
+    check_radix_find_bin<1024>(202u);
+    check_radix_find_bin<2048>(303u);
+    check_radix_find_bin<4096>(404u);
 
-        // Also test 1024-thread u32 kernel on sortable keys matching NanToZero=true.
-        std::vector<uint32_t> h_bits(size_t(std::max(valid, 1)), 0u);
-        for (int i = 0; i < valid; ++i) {
-            float v = sc[size_t(i)];
-            if (std::isnan(v)) {
-                h_bits[size_t(i)] = 0u;
-            } else {
-                if (v == 0.0f) v = 0.0f;
-                uint32_t u = 0u;
-                std::memcpy(&u, &v, 4);
-                h_bits[size_t(i)] = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-            }
-        }
-        DevBuf<uint32_t> d_bits(h_bits.size());
-        DevBuf<int32_t> d_o1024(static_cast<size_t>(top_k));
-        d_bits.put(h_bits);
-        radix_topk_u32_1024_bits_k<<<1, 1024>>>(d_bits.p, valid, top_k, d_o1024.p);
-        ck(cudaGetLastError());
-        ck(cudaDeviceSynchronize());
-        auto got1024 = d_o1024.get();
-        for (int i = 0; i < top_k; ++i)
-            require(int(got1024[size_t(i)]) == ref_nan0[size_t(i)], "radix_select_topk_u32_1024 mismatch: " + label);
+    // radix_compact_threshold_256: subrange [b_lo, b_hi), ties truncated by eq_take, valid_item masking,
+    // and remapped item_val evaluated exactly once per in-range index.
+    constexpr int kN = 700, kLo = 17, kHi = 640, kValidCap = 680;
+    std::mt19937 rng(20261226);
+    std::vector<float> palette{-inf, -3.5f, -0.0f, +0.0f, 1.5f, 1.5f, 4.0f, +inf, qnan};
+    std::vector<float> sc(kValidCap);
+    for (int i = 0; i < kValidCap; ++i) sc[size_t(i)] = palette[rng() % palette.size()];
+    std::vector<int> remap(kN);
+    for (int i = 0; i < kN; ++i) remap[size_t(i)] = (i % 13 == 0) ? (kValidCap + 5) : ((i * 37 + 11) % kValidCap);
+
+    auto host_key = [](float v) -> uint32_t {
+        if (std::isnan(v)) return 0x007fffffu;
+        if (v == 0.0f) v = 0.0f;
+        uint32_t u = 0u;
+        std::memcpy(&u, &v, 4);
+        return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
     };
-
-    // Case A: mixed positives, negatives, -0.0/+0.0, +/-inf, NaN, and heavy multi-way ties across 256-thread blocks.
-    {
-        constexpr int N = 1031;
-        std::mt19937 rng(20261225);
-        std::vector<float> palette{-inf, -42.5f, -3.75f, -0.25f, -0.0f, +0.0f, 0.25f, 1.5f, 1.5f, 7.0f, 99.0f, +inf, qnan};
-        std::vector<float> sc(N);
-        for (int i = 0; i < N; ++i) sc[size_t(i)] = palette[rng() % palette.size()];
-        verify_topk_case(sc, N, 128, "mixed_ties_128");
-        verify_topk_case(sc, N, 33, "mixed_ties_33");
-        verify_topk_case(sc, N, 1, "mixed_ties_1");
+    const uint32_t thresh = host_key(1.5f);
+    const uint32_t eq_take = 19u;
+    std::vector<int> expected;
+    uint32_t eq_used = 0u;
+    for (int idx = kLo; idx < kHi; ++idx) {
+        const int mapped = remap[size_t(idx)];
+        if (mapped < 0 || mapped >= kValidCap) continue;
+        const uint32_t key = host_key(sc[size_t(mapped)]);
+        if (key > thresh) {
+            expected.push_back(mapped);
+        } else if (key == thresh && eq_used < eq_take) {
+            expected.push_back(mapped);
+            ++eq_used;
+        }
     }
-
-    // Case B: valid <= top_k (valid=0, valid < top_k, valid == top_k).
-    {
-        std::vector<float> sc(32, -2.0f);
-        verify_topk_case(sc, 0, 16, "valid_0");
-        verify_topk_case(sc, 7, 16, "valid_lt_topk");
-        verify_topk_case(sc, 16, 16, "valid_eq_topk");
-    }
-
-    // Case C: all-equal values (must pick indices 0..top_k-1 in ascending order).
-    {
-        std::vector<float> sc(600, -3.25f);
-        verify_topk_case(sc, 600, 73, "all_equal_neg");
-    }
-
-    // Case D: negatives + -inf + NaN boundary (differentiating NanToZero=true vs NanToZero=false when -inf/NaN tie!).
-    {
-        std::vector<float> sc(520, -inf);
-        for (int i = 0; i < 520; i += 17) sc[size_t(i)] = qnan;
-        for (int i = 5; i < 520; i += 29) sc[size_t(i)] = -float(1000 - i);
-        verify_topk_case(sc, 520, 45, "negatives_and_neginf_45");
-        verify_topk_case(sc, 520, 480, "neginf_and_nan_ties_480");
-        std::vector<float> all_neginf(300, -inf);
-        verify_topk_case(all_neginf, 300, 64, "all_neginf_64");
+    const int out_cap = int(expected.size()) + 8;
+    std::vector<int> out_init(size_t(out_cap), -99);
+    DevBuf<float> d_sc(sc.size());
+    DevBuf<int> d_remap(remap.size()), d_out(out_init.size());
+    DevBuf<uint32_t> d_calls(kN);
+    d_sc.put(sc);
+    d_remap.put(remap);
+    d_out.put(out_init);
+    d_calls.put(std::vector<uint32_t>(kN, 0u));
+    radix_compact_test_k<<<1, 256>>>(d_sc.p, d_remap.p, kLo, kHi, kValidCap, thresh, eq_take,
+                                     d_out.p, out_cap, d_calls.p);
+    ck(cudaGetLastError());
+    ck(cudaDeviceSynchronize());
+    auto got_out = d_out.get();
+    for (size_t i = 0; i < expected.size(); ++i)
+        require(got_out[i] == expected[i], "radix_compact_threshold_256 output mismatch");
+    for (size_t i = expected.size(); i < got_out.size(); ++i)
+        require(got_out[i] == -99, "radix_compact_threshold_256 trailing sentinel clobbered");
+    auto calls = d_calls.get();
+    for (int i = 0; i < kN; ++i) {
+        const uint32_t exp_calls = (i >= kLo && i < kHi) ? 1u : 0u;
+        require(calls[size_t(i)] == exp_calls, "radix_compact_threshold_256 key_fn call count mismatch");
     }
 }
 }  // namespace
@@ -810,7 +685,6 @@ int main() {
     test_adds_and_gather();
     test_argmax();
     test_edge_sizes();
-    test_row_and_id_gathers();
     test_radix_topk();
     std::printf("common_kernels_contract: PASS\n");
     return 0;

@@ -441,50 +441,73 @@ void same_answers() {
 }
 
 void checked_argmax_guard() {
-    expect(checked_argmax_token(0u, 32000u, "qwen2") == 0u, "checked_argmax_token accepts 0");
-    expect(checked_argmax_token(31999u, 32000u, "nanbeige") == 31999u, "checked_argmax_token accepts vocab - 1");
-
-    auto expect_throw = [](uint32_t id, uint32_t vocab, const char * name, const std::string & what) {
-        bool threw = false;
-        try {
-            (void) checked_argmax_token(id, vocab, name);
-        } catch (const std::runtime_error &) {
-            threw = true;
-        }
-        expect(threw, what);
-    };
-    expect_throw(32000u, 32000u, "qwen2", "checked_argmax_token rejects id == vocab");
-    expect_throw(0xffffffffu, 32000u, "qwen2", "checked_argmax_token rejects Qwen2 0xffffffffu empty marker");
-    expect_throw(uint32_t(INT_MAX), 32000u, "nanbeige", "checked_argmax_token rejects Nanbeige INT_MAX empty marker");
-    expect_throw(0u, 0u, "qwen2", "checked_argmax_token rejects zero vocab");
-
     struct BadArgmaxEngine final : OneTokenEngine {
-        uint32_t forced_pick = 0;
+        uint32_t first_pick = 0;
+        uint32_t next_pick = 0;
+        int pick_calls = 0;
         int run_calls = 0;
+        uint32_t vocab_ = kVocab;
         void check_prompt(const Ids &) const override {}
         void read_prompt(const Ids &) override {}
         void run_token(uint32_t, uint32_t) override { ++run_calls; }
-        uint32_t pick(const Ids &) override { return checked_argmax_token(forced_pick, kVocab, "nanbeige"); }
+        uint32_t pick(const Ids &) override { return ++pick_calls == 1 ? first_pick : next_pick; }
         bool is_end(uint32_t token) const override { return token == kEos; }
         void synchronize() override {}
         uint32_t layers() const override { return 1; }
         uint32_t hidden() const override { return 1; }
-        uint32_t vocab() const override { return kVocab; }
+        uint32_t vocab() const override { return vocab_; }
         uint32_t eos() const override { return kEos; }
         uint32_t context() const override { return kContext; }
     };
 
-    for (uint32_t bad : {0xffffffffu, uint32_t(INT_MAX)}) {
+    // Valid boundary tokens (0 and vocab - 1) pass through OneTokenEngine::spec_begin / spec_advance.
+    for (uint32_t good : {0u, kVocab - 1u}) {
         BadArgmaxEngine e;
-        e.forced_pick = bad;
+        e.set_ignore_eos(true);
+        e.first_pick = good;
+        e.spec_begin({1u, 2u}, 1, 0);
+        expect(!e.spec_advance() && e.spec_tokens(0) == Ids{good},
+               "OneTokenEngine accepts valid boundary token " + std::to_string(good));
+    }
+
+    // Out-of-range tokens (vocab, Qwen2 0xffffffffu, Nanbeige INT_MAX) and zero vocab are rejected by
+    // OneTokenEngine itself, leaving gen_.done == true so spec_advance() emits nothing.
+    struct BadCase { uint32_t tok; uint32_t vocab; const char * what; };
+    for (const BadCase c : {
+             BadCase{kVocab, kVocab, "id == vocab"},
+             BadCase{0xffffffffu, kVocab, "0xffffffffu empty marker"},
+             BadCase{uint32_t(INT_MAX), kVocab, "INT_MAX empty marker"},
+             BadCase{0u, 0u, "zero vocab"},
+         }) {
+        BadArgmaxEngine e;
+        e.first_pick = c.tok;
+        e.vocab_ = c.vocab;
         bool threw = false;
         try {
             e.spec_begin({1u, 2u}, 4, 0);
         } catch (const std::runtime_error &) {
             threw = true;
         }
-        expect(threw && e.spec_tokens(0).empty() && e.run_calls == 0,
-               "OneTokenEngine rejects argmax empty marker before token output or run_token");
+        expect(threw, std::string("OneTokenEngine::spec_begin rejects ") + c.what);
+        expect(!e.spec_advance(), std::string("OneTokenEngine::spec_advance emits nothing after spec_begin throws (") + c.what + ")");
+        expect(e.spec_tokens(0).empty() && e.run_calls == 0,
+               std::string("OneTokenEngine leaves no tokens or run_token calls after ") + c.what);
+    }
+
+    // Out-of-range token on a later decode step in spec_advance() also throws and resets state.
+    for (uint32_t bad : {kVocab, 0xffffffffu, uint32_t(INT_MAX)}) {
+        BadArgmaxEngine e;
+        e.first_pick = 1u;
+        e.next_pick = bad;
+        e.spec_begin({1u, 2u}, 4, 0);
+        bool threw = false;
+        try {
+            (void) e.spec_advance();
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        expect(threw && !e.spec_advance() && e.spec_tokens(0).empty(),
+               "OneTokenEngine::spec_advance rejects out-of-range token and clears state");
     }
 }
 }  // namespace

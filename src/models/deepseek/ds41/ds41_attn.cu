@@ -12,14 +12,99 @@ namespace {
 
 using tqllm_cuda::common::block_excl_scan_256_bit;
 using tqllm_cuda::common::float_to_sortable_u32;
-using tqllm_cuda::common::lower_bound_dev;
 using tqllm_cuda::common::radix_compact_threshold_256;
 using tqllm_cuda::common::radix_find_bin_256;
-using tqllm_cuda::common::radix_topk_pass_256;
-using tqllm_cuda::common::radix_topk_threshold_4x8_256;
 
 constexpr int kAttnBlock = 256;
 constexpr int kMaxElemsPerThread = 8;  // supports head_dim up to 2048
+
+__device__ __forceinline__ int lower_bound_dev(const int * arr, int n, int val) {
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (arr[mid] < val) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+// One <=8-bit (256-bin) MSB radix pass on 256 threads with warp-aggregated histogramming and exact early-exit.
+template <class KeyFn>
+__device__ __forceinline__ bool radix_topk_pass_256(int n, int shift, uint32_t bmask,
+                                                    uint32_t * hist256, uint32_t * warp_tot,
+                                                    uint32_t & s_prefix, uint32_t & s_mask,
+                                                    int & s_rem, int & s_gt, int & s_done,
+                                                    KeyFn key_fn) {
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    hist256[tid] = 0u;
+    __syncthreads();
+    const uint32_t pref = s_prefix;
+    const uint32_t msk = s_mask;
+    const int rem = s_rem;
+    const int gt = s_gt;
+    for (int base = 0; base < n; base += 256) {
+        const int i = base + tid;
+        bool active = false;
+        uint32_t bin = 0u;
+        if (i < n) {
+            const uint32_t u = key_fn(i);
+            if ((u & msk) == pref) {
+                active = true;
+                bin = (u >> shift) & bmask;
+            }
+        }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+        const unsigned act_mask = __ballot_sync(0xffffffffu, active);
+        if (active) {
+            const unsigned peer = __match_any_sync(act_mask, bin);
+            if (lane == __ffs(peer) - 1) atomicAdd(&hist256[bin], uint32_t(__popc(peer)));
+        }
+#else
+        (void)lane;
+        if (active) atomicAdd(&hist256[bin], 1u);
+#endif
+    }
+    __syncthreads();
+
+    int chosen_b = 0;
+    uint32_t excl = 0u, v = 0u;
+    if (radix_find_bin_256<256>(hist256, uint32_t(rem), warp_tot, chosen_b, excl, v)) {
+        const int new_rem = rem - int(excl);
+        s_prefix = pref | (uint32_t(chosen_b) << shift);
+        s_mask = msk | (bmask << shift);
+        s_gt = gt + int(excl);
+        s_rem = new_rem;
+        if (int(v) == new_rem) s_done = 1;
+    }
+    __syncthreads();
+    return s_done != 0;
+}
+
+// Exact 4x8-bit MSB radix threshold finder over n elements on a 256-thread block.
+template <class KeyFn>
+__device__ __forceinline__ void radix_topk_threshold_4x8_256(int n, int k,
+                                                             uint32_t * hist256, uint32_t * warp_tot,
+                                                             uint32_t & s_prefix, uint32_t & s_mask,
+                                                             int & s_rem, int & s_gt, int & s_done,
+                                                             uint32_t & thresh_out, int & eq_take_out,
+                                                             KeyFn key_fn) {
+    if (threadIdx.x == 0) {
+        s_prefix = 0u;
+        s_mask = 0u;
+        s_rem = k;
+        s_gt = 0;
+        s_done = 0;
+    }
+    __syncthreads();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (radix_topk_pass_256(n, shift, 0xFFu, hist256, warp_tot, s_prefix, s_mask, s_rem, s_gt, s_done, key_fn)) {
+            break;
+        }
+    }
+    thresh_out = s_prefix;
+    eq_take_out = k - s_gt;
+}
 
 // Exact 4x8-bit MSB radix threshold selection for top-K largest floats in arr[0..N-1] (blockDim.x == 256).
 // Outputs thresh (sortable u32 of K-th largest) and eq_take (how many ties at thresh to take, lower index first).
@@ -207,7 +292,7 @@ __global__ void k_idx_cand_blocks(const float * scores, float * bmax_buf, uint8_
                                   int cand_blk_size, int cand_top_k_blocks, int ratio, int pos0,
                                   int max_valid_stride, int cand_stride, int bmax_stride, const int * d_pos) {
     __shared__ uint32_t hist[256];
-    __shared__ int warp_tot[8];
+    __shared__ uint32_t warp_tot[8];
 
     const int t = blockIdx.x;
     uint8_t * out_blk = cand_blk_out + size_t(t) * size_t(cand_stride);
@@ -262,9 +347,9 @@ __global__ void k_idx_cand_blocks(const float * scores, float * bmax_buf, uint8_
         const uint32_t u = in_range ? float_to_sortable_u32(val) : 0u;
         const int is_gt = in_range && (u > thresh);
         const int is_eq = in_range && (u == thresh);
-        int eq_off = 0;
-        const int blk_eq = block_excl_scan_256_bit(is_eq, warp_tot, eq_off);
-        const bool take = is_gt || (is_eq && (eq_seen + eq_off < eq_take));
+        uint32_t eq_off = 0u;
+        const int blk_eq = int(block_excl_scan_256_bit(is_eq, warp_tot, eq_off));
+        const bool take = is_gt || (is_eq && (eq_seen + int(eq_off) < eq_take));
         if (take && val > -INFINITY) out_blk[b] = 1;
         eq_seen += blk_eq;
     }
@@ -531,20 +616,18 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
     }
 
     const bool fallback_blk8 = (use_active != nullptr && cand_blk_size == 8);
-    auto map_k = [&](int idx) -> int {
-        return use_active
-            ? (fallback_blk8 ? ((use_active[idx >> 3] << 3) | (idx & 7))
-                             : (use_active[idx / cand_blk_size] * cand_blk_size + (idx % cand_blk_size)))
-            : idx;
-    };
     radix_compact_threshold_256(
         0, scan_N, thresh, uint32_t(eq_take), warp_tot,
-        [&](int idx, bool & valid_k) -> uint32_t {
-            const int k = map_k(idx);
+        [&](int idx, bool & valid_k, int & out_k) -> uint32_t {
+            const int k = use_active
+                ? (fallback_blk8 ? ((use_active[idx >> 3] << 3) | (idx & 7))
+                                 : (use_active[idx / cand_blk_size] * cand_blk_size + (idx % cand_blk_size)))
+                : idx;
+            out_k = k;
             valid_k = (k < valid_len);
             return valid_k ? float_to_sortable_u32(read_sc(k)) : 0u;
         },
-        [&](uint32_t dst, int idx) { out[dst] = map_k(idx); });
+        [&](uint32_t dst, int k) { out[dst] = k; });
 }
 
 template <bool CKV_FP4>
