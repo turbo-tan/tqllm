@@ -22,8 +22,8 @@ using namespace tqllm_cuda;
 
 namespace {
 
-// 16 experts/wave * 3 EXL3 projections = 48 ReadPool jobs (4 jobs/thread on 12 readers), balancing
-// NVMe queue depth against ~426 MiB double-buffered pinned host staging per rank.
+// 16 experts/wave = 192 ReadPool jobs (16 jobs/thread on 12 readers) for 4-way striped EXL3 projections
+// (48 jobs for 3-part GGUF), balancing NVMe queue depth against ~426 MiB double-buffered pinned host staging per rank.
 constexpr int kDs41PfNvmeWaveCap = 16;
 
 struct ExtPinGuard {

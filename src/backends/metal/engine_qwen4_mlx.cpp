@@ -256,9 +256,11 @@ class MlxQwen4Engine final : public Engine {
     using Clock = std::chrono::steady_clock;
 public:
     MlxQwen4Engine(const std::string& model, const std::string& tokenizer, uint32_t context, const EngineOptions& options)
-        : model_(model, int(context)) {
+        : model_(model, int(context)), exact_(options.exact), exact_strict_(options.exact_strict) {
         model_.set_exact(options.exact);
         model_.qsa_from(options.qsa_from);
+        if (exact_strict_ && tqllm::debug_on("q4_kv_int8"))
+            throw std::invalid_argument("--exact strict refused TQLLM_DEBUG=q4_kv_int8 (lossy int8 KV cache)");
         const std::string kv_req = options.kv_format();
         if (tqllm::debug_on("q4_kv_int8") || kv_req == "q8/q8" || kv_req == "q8" || kv_req == "int8" || kv_req == "qsa-q8") {
             kv_forced_ = mlx_backend::KvTier::Int8;
@@ -466,6 +468,11 @@ private:
             if (!kv_forced_) {
                 const auto plan = model_.plan_kv_format(int(prompt.size()), int(count_), int(prefill_chunk_rows()), 0);
                 const auto tier = plan.tier == mlx_backend::KvTier::Trellis ? mlx_backend::KvTier::Int8 : plan.tier;
+                if (exact_strict_ && tier != mlx_backend::KvTier::Bf16)
+                    throw std::runtime_error(std::string("--exact strict refused memory-forced KV ") + mlx_backend::kv_tier_name(tier) +
+                                             " for this request (reduce prompt/context length or use --exact on / --exact off)");
+                if (exact_ && tier != mlx_backend::KvTier::Bf16)
+                    std::fprintf(stderr, "tqserve: WARN --exact on: KV forced to %s by memory for this request\n", mlx_backend::kv_tier_name(tier));
                 if (tier != model_.kv_format()) {
                     model_.release_kv();
                     model_.kv_format(tier);
@@ -756,6 +763,7 @@ private:
     uint32_t count_ = 0;
     float temperature_ = 0.f, top_p_ = 1.f, mtp_tau_ = 0.f;
     int top_k_ = 0, depth_ = 0;
+    bool exact_ = true, exact_strict_ = false;
     bool done_ = true, ignore_eos_ = false, mtp_active_ = false, dflash_active_ = false;
     std::optional<mlx_backend::KvTier> kv_forced_;
 };

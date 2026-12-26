@@ -69,10 +69,15 @@ Long forms of short options: `-ctk` / `--cache-type-k`, `-ctv` / `--cache-type-v
 
 Environment variables (`TQLLM_*`, `TQFN_*`) are listed with their defaults and status in [FLAGS.md](../FLAGS.md).
 
-### Exact and speed (`--exact on|off`)
+### Exact and speed (`--exact on|off|strict`)
 
-`--exact on` (default) runs every step at the reference precision: FP16 / BF16 activations and KV, no int8 / FP8 GEMMs,
-no CPU-served experts. Greedy output is then the same from build to build. `--exact off` lets each engine use its
+`--exact on` (default) runs every step at the reference precision: FP16 / BF16 activations and KV (FITQ files use int8
+activations by format design), no int8 / FP8 prefill GEMMs,
+no CPU-served experts. Greedy output is then the same from build to build. `--exact strict` enforces the same reference
+precision as `--exact on`, but refuses instead of warning whenever an engine has no exact path, a conflicting
+approximate option or environment variable is passed, or the memory fit would force a lossy KV codec, prefill split or
+shorter context (on Metal, where KV format is planned per request, a memory-forced non-BF16 KV is refused per request
+rather than at load; on Flash-Next / Qwen4 SM12x, default-on MXFP8 prefill/head GEMMs are turned off automatically). `--exact off` lets each engine use its
 measured approximations (the middle column below): faster, with a small, measured change in the output. Published speed
 numbers say which one they ran. With the prompt cache (on by default for Flash-Next where memory fits) a chat prompt's
 prefill is split at every message start from position 1024 (turn chunks), on a cold read too, so a long multi-message
@@ -101,16 +106,20 @@ greedy tokens on the BF16 head; 4 also takes them from the 4-bit head (the preci
 faster decode, larger KLD. Each published number names the setting.
 
 If memory forces a smaller KV cache with `--exact on`, the server says so on stderr and in `/health`
-("exact on: ..."). An approximation asked for explicitly with `--exact on` (the last column) is a conflict: the server
-prints one `WARN --exact on with ...` line per option, runs the asked option, and `/health` shows
-"exact on, overridden by: ...".
+("exact on: ..."). An approximation asked for explicitly with `--exact on` (the last column, plus `--kv-compact`,
+`--qsa-from N` on non-native-QSA models, `--turn-chunks fast`, `--draft-history on`, `--gdn-state f16`, `--dense-quant`,
+and inexact `--plugin` patches) is a conflict: under `--exact on` the server prints one `WARN --exact on with ...` line
+per option, runs the asked option, and `/health` shows "exact on, overridden by: ...". Under `--exact strict`, any of
+these conflicts or memory-forced lossy fit changes aborts startup with an error listing every conflict (on Metal,
+memory-forced non-BF16 KV is refused per request, while `qwen35-mlx` QSA is refused at load from its effective threshold
+unless `--qsa-from off` is passed).
 
-| Engine | What `--exact off` changes | `--exact on`, and its conflicts |
+| Engine | What `--exact off` changes | `--exact on` / `--exact strict` conflicts |
 |---|---|---|
-| Qwen3.8 27B, CUDA | int8 prefill GEMMs on RTX 30 / 40 / 50, FP8 on GB10 | FP16 prefill; conflicts: `--prefill-int8 on`, `--prefill-fp8 on`, a lossy `-ctk` / `-ctv` / `--kv` |
-| Flash-Next (.tqfn), CUDA | the CPU miss pool (`TQFN_CPU_MISS`) and route-tail skip: each token's experts of rank 8 and lower (one card) or rank 10 (`--split layer`) get weight 0 in decode / verify blocks (per token, resident or not: the text is deterministic and independent of the draft count), and prefill blocks of 256+ rows accumulate the dense FP16 GEMMs in fp16 | no CPU miss pool, no tail skip; conflicts: `TQFN_CPU_MISS`, `TQFN_PREFILL_INT8`, `TQFN_DENSE_INT8` |
-| Qwen3.8 27B, Metal | int8 KV from 32K keys, int8-query verify attention (KL 0.003-0.010 vs `--exact on` at 32K-128K) | BF16 KV while it fits; when memory forces int8 KV (one `WARN`), the int8-query attention, whose rows equal their single-row calls bit for bit, so greedy spec output still equals plain decoding |
-| MiniMax, GLM | (their only path) | no exact path yet: they run their approximate path with a WARN |
+| Qwen3.8 27B, CUDA | int8 prefill GEMMs on RTX 30 / 40 / 50, FP8 on GB10 | FP16 prefill; conflicts: `--prefill-int8 on`, `--prefill-fp8 on`, a lossy `-ctk` / `-ctv` / `--kv`, `--kv-compact`, `--qsa-from N`, `--gdn-state f16` |
+| Flash-Next (`.tqfn` / `qwen4exp`), CUDA | the CPU miss pool (`TQFN_CPU_MISS`) and route-tail skip: each token's experts of rank 8 and lower (one card) or rank 10 (`--split layer`) get weight 0 in decode / verify blocks (per token, resident or not: the text is deterministic and independent of the draft count), and prefill blocks of 256+ rows accumulate the dense FP16 GEMMs in fp16 | no CPU miss pool, no tail skip; `--exact strict` keeps BF16 KV and turns SM12x MXFP8 prefill/head GEMMs off (FITQ files still use their format's native int8 activations); `--qsa-from N` is denser than Qwen4's native 2,048-key threshold so it is not a conflict; conflicts: `TQFN_CPU_MISS`, `TQFN_PREFILL_INT8`, `TQFN_PREFILL_MXFP8`, `TQFN_DENSE_INT8`, lossy `TQFN_KV`, `--turn-chunks fast`, `--draft-history on`, a lossy KV format |
+| Qwen3.8 27B / Qwen4, Metal | int8 KV from 32K keys, int8-query verify attention (KL 0.003-0.010 vs `--exact on` at 32K-128K) | BF16 KV while it fits; when memory forces int8 KV for a request, `--exact on` logs one `WARN` while `--exact strict` refuses that request (`TQLLM_DEBUG=q4_kv_int8` is refused at load). On `qwen35-mlx` with QSA indexers, `--exact strict` refuses at load when `context >=` the effective QSA threshold unless `--qsa-from off` is passed; on `qwen4-mlx` QSA is native so `--qsa-from N` is not a conflict |
+| MiniMax, GLM, DeepSeek-V4.1, NemoChonk, Muse (CUDA / Metal), Vulkan engines | (no exact path yet) | `--exact on` runs the engine's path with a WARN; `--exact strict` refuses to load |
 
 QSA sparse attention, Qwen4-35B-A3B (its own indexers, part of the model): on CUDA a step attends the indexer's picks
 past 2,048 keys unless `--qsa-from N` raises that point (for example `--qsa-from 49152`; an N above the context keeps

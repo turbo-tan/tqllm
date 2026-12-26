@@ -459,6 +459,30 @@ inline constexpr bool ds41_os_direct_io_supported() noexcept {
     return host_tier_os_direct_io_supported();
 }
 
+struct Ds41HostTierPartPlan {
+    int readers = 1;
+    int per_proj_parts = 1;
+    int n_parts = 3;
+};
+
+// Size HostExpertTier reader threads (clamped to [1, 12]) and per-projection striping (n_parts = 3 * per_proj_parts):
+// - direct_io_ok && has_slice_part: readers scale with hw_conc (zero-repack O_DIRECT readers block mostly in NVMe
+//   wait and --split layer runs one rank at a time); enables 4 parts/proj (12 parts) when readers > 3 so NVMe queue
+//   depth stays saturated on 1-2 expert decode misses and cold-prefill wave tails.
+// - !direct_io_ok or !has_slice_part: readers divide hw_conc by local_ranks and striping stays off (3 parts total)
+//   so CPU-repacking GGUF loaders keep their per-rank thread budget on multi-GPU hosts.
+// - readers <= 3: keeps 1 part/proj (3 parts total, since 3 projections already keep <=3 readers busy).
+inline constexpr Ds41HostTierPartPlan ds41_host_tier_part_plan(
+    int hw_conc, int local_ranks, bool direct_io_ok, bool has_slice_part) noexcept {
+    const int hc = hw_conc > 0 ? hw_conc : 1;
+    const int lr = local_ranks > 0 ? local_ranks : 1;
+    const bool stripe = direct_io_ok && has_slice_part;
+    const int cap = stripe ? hc : (hc / lr);
+    const int readers = std::clamp(cap, 1, 12);
+    const int per_proj = (stripe && readers > 3) ? 4 : 1;
+    return {readers, per_proj, 3 * per_proj};
+}
+
 // ASCII trim + lowercase helper shared by DS41 environment parsers.
 inline std::string ds41_norm_env_ascii(const char *val) {
     if (!val) return {};
