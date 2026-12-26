@@ -3,6 +3,14 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Fixes
+- **Qwen4 MoE: a long prompt that misses the GPU's memory by a little no longer reads most of its context from system memory** (#538).
+  Between two chunks of a long prompt, the engine now moves only the oldest K/V pages that the next chunk needs, not everything
+  before the last 16,384 rows. A 122K conversation turn on a 16 GB RTX 5060 Ti whose plan was 1,132 rows short: first token after
+  18.1 and 20.5 s instead of 30.7 and 30.8 s, with the same text.
+
 ## 3.8.0 (2026-12-25)
 
 ### New
