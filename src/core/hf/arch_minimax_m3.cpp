@@ -35,7 +35,7 @@ void hf_map_minimax_m3(const HfFolder & h, GgufFile & f) {
     key("swiglu_limit", h.num("swiglu_limit"));
     key("vocab_size", double(vocab));
     if (const Json * sa = h.section("sparse_attention_config")) {
-        auto sk = [&](const char * k) { return sa->get(k) ? sa->get(k)->num : 0.0; };
+        auto sk = [&](const char * k) { return sa->get(k) ? hf_number(*sa->get(k), k) : 0.0; };
         key("indexer.head_count", sk("sparse_num_index_heads"));
         key("indexer.key_length", sk("sparse_index_dim"));
         key("indexer.top_k_blocks", sk("sparse_topk_blocks"));

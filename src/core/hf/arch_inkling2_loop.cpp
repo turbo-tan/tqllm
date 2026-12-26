@@ -23,7 +23,7 @@ void hf_map_inkling2_loop(const HfFolder & h, GgufFile & f) {
     const int D = h.count("hidden_size"), I = h.count("intermediate_size");
     const Json * loop = h.section("loop_config");
     if (!loop) throw std::runtime_error("inkling2-loop: no loop_config");
-    auto lk = [&](const char * k) { const Json * v = loop->get(k); if (!v) throw std::runtime_error(std::string("inkling2-loop: loop_config.") + k); return v->num; };
+    auto lk = [&](const char * k) { const Json * v = loop->get(k); if (!v) throw std::runtime_error(std::string("inkling2-loop: loop_config.") + k); return hf_number(*v, k); };
     const int core0 = hf_whole(lk("core_start"), "core_start"), core1 = hf_whole(lk("core_end"), "core_end");
     const double block = h.num("n_layers_per_attn_res_block");
     f.kv["general.name"].str = "Inkling-2-Mini";

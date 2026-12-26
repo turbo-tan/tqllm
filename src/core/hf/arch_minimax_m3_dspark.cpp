@@ -29,7 +29,7 @@ void hf_map_minimax_m3_dspark(const HfFolder & h, GgufFile & f) {
     std::string ids;
     const Json * t = h.config().get("dspark_target_layer_ids");
     if (!t || t->kind != Json::Array) throw std::runtime_error("hf: DSpark config has no dspark_target_layer_ids");
-    for (const auto & v : t->arr) ids += (ids.empty() ? "" : ",") + std::to_string(hf_whole(v.num, "dspark_target_layer_ids"));
+    for (const auto & v : t->arr) ids += (ids.empty() ? "" : ",") + std::to_string(hf_whole(hf_number(v, "dspark_target_layer_ids"), "dspark_target_layer_ids"));
     f.kv[A + "dspark.target_layers"].str = ids;
 
     const std::string D = "language_model.model.dspark.";

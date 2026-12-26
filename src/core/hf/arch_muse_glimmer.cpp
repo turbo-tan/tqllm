@@ -101,7 +101,9 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
     const uint64_t n_ctx = hf_whole(opt_cfg_num(h, "max_position_embeddings", 1048576.0), "max_position_embeddings");
     const double rms_eps = req_cfg_num(h, "rms_norm_eps");
     const double post_eps = opt_cfg_num(h, "post_norm_eps", 1e-8);
-    const uint64_t n_swa = hf_whole(std::max(0.0, opt_cfg_num(h, "sliding_window", 2048.0)), "sliding_window");  // -1: no window
+    const Json * window = find_cfg(h, "sliding_window");  // -1 or null: no window
+    const double swa = window && window->kind == Json::Null ? -1 : opt_cfg_num(h, "sliding_window", 2048.0);
+    const uint64_t n_swa = swa == -1 ? 0 : hf_whole(swa, "sliding_window");
     const double qk_scale = opt_cfg_num(h, "qk_scale_factor", 3.87);
     const double out_mult = opt_cfg_num(h, "output_multiplier", opt_cfg_num(h, "logit_scale", 1.0));
     const double softcap = opt_cfg_num(h, "final_logit_softcapping", 0.0);

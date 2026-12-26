@@ -25,7 +25,7 @@ std::vector<bool> qwen4_exp_metadata(const HfFolder & h, GgufFile & f, const std
     const Json & c = h.config();
     const int L = h.count("num_hidden_layers");
     const uint64_t kh = h.count("linear_num_key_heads", 1), vh = h.count("linear_num_value_heads");
-    const uint64_t hd = h.count("linear_value_head_dim");
+    const uint64_t hd = h.count("linear_value_head_dim", 1);
     const bool qwen4_moe = h.architecture() == "Qwen4MoeForConditionalGeneration";
     f.kv["general.name"].str = qwen4_moe ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next";
     key("block_count", L);
@@ -45,7 +45,7 @@ std::vector<bool> qwen4_exp_metadata(const HfFolder & h, GgufFile & f, const std
     key("ssm.group_count", double(kh));
     key("ssm.time_step_rank", double(vh));
     key("ssm.inner_size", double(vh * hd));
-    key("full_attention_interval", h.num("full_attention_interval"));
+    key("full_attention_interval", h.count("full_attention_interval", 1));
     key("hyper_connection.count", h.num("hc_count"));
     key("hyper_connection.low_rank", h.num("hc_lowrank"));
     key("attention.indexer.head_count", h.num("indexer_n_heads"));
@@ -59,11 +59,11 @@ std::vector<bool> qwen4_exp_metadata(const HfFolder & h, GgufFile & f, const std
     if (!rope) throw std::runtime_error("hf: qwen4_exp without rope_parameters");
     const Json * rtheta = rope->get("rope_theta");
     const Json * rpart = rope->get("partial_rotary_factor");
-    key("rope.freq_base", rtheta ? rtheta->num : (c.get("rope_theta") ? h.num("rope_theta") : 1e7));
-    key("rope.dimension_count", std::floor(h.num("head_dim") * (rpart ? rpart->num : 0.25)));
+    key("rope.freq_base", rtheta ? hf_number(*rtheta, "rope_theta") : (c.get("rope_theta") ? h.num("rope_theta") : 1e7));
+    key("rope.dimension_count", std::floor(h.num("head_dim") * (rpart ? hf_number(*rpart, "partial_rotary_factor") : 0.25)));
     std::vector<double> sections;
     if (const Json * msec = rope->get("mrope_section"))
-        for (const auto & v : msec->arr) sections.push_back(v.num);
+        for (const auto & v : msec->arr) sections.push_back(hf_number(v, "mrope_section"));
     while (sections.size() < 4) sections.push_back(0);
     arr("rope.dimension_sections", sections);
     const Json * types = c.get("layer_types");
@@ -77,7 +77,7 @@ std::vector<bool> qwen4_exp_metadata(const HfFolder & h, GgufFile & f, const std
     }
     arr("attention.compress_ratios", ratios);
     arr("ple.layers", ple_layers);
-    if (const Json * img = h.root().get("image_token_id")) key("ple.image_token_id", img->num);
+    if (const Json * img = h.root().get("image_token_id")) key("ple.image_token_id", hf_number(*img, "image_token_id"));
     return full;
 }
 
@@ -85,7 +85,7 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
     const Json & c = h.config();
     const int L = h.count("num_hidden_layers");
     const uint64_t kh = h.count("linear_num_key_heads", 1), vh = h.count("linear_num_value_heads");
-    const uint64_t hd = h.count("linear_value_head_dim"), kd = h.count("linear_key_head_dim");
+    const uint64_t hd = h.count("linear_value_head_dim", 1), kd = h.count("linear_key_head_dim", 1);
     const bool qwen4_moe = h.architecture() == "Qwen4MoeForConditionalGeneration";
     const std::string P = h.has("language_model.model.embed_tokens.weight") ? "language_model.model."
                         : h.has("model.language_model.embed_tokens.weight") ? "model.language_model."
@@ -159,7 +159,7 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
             T[d + "attn_q_norm.weight"] = vec(s + "self_attn.q_norm.weight");
             T[d + "attn_k_norm.weight"] = vec(s + "self_attn.k_norm.weight");
             const std::string ix = s + "self_attn.indexer.";
-            const uint64_t iq = uint64_t(h.count("indexer_n_heads")) * uint64_t(h.count("indexer_head_dim")), ik = h.count("indexer_head_dim");
+            const uint64_t iq = uint64_t(h.count("indexer_n_heads", 1)) * uint64_t(h.count("indexer_head_dim", 1)), ik = h.count("indexer_head_dim", 1);
             T[d + "indexer.q_proj.weight"] = h.dequant(ix + "index_qk_proj", GGML_BF16, {}, 0, iq);
             T[d + "indexer.k_proj.weight"] = h.dequant(ix + "index_qk_proj", GGML_BF16, {}, iq, ik);
             T[d + "indexer.q_norm.weight"] = vec(ix + "q_layernorm.weight");

@@ -212,7 +212,9 @@ set_tests_properties(ahead-worker PROPERTIES LABELS cpu)
 add_executable(test-compacted-prefix tests/compacted_prefix.cpp)  # the end of the compacted K/V when an upload fails
 add_test(NAME compacted-prefix COMMAND test-compacted-prefix)
 set_tests_properties(compacted-prefix PROPERTIES LABELS cpu)
-add_executable(test-conversation-state tests/conversation_state.cpp src/kv/conversation_state.cpp)  # conversation state store / directory: park rules, budget, owners (no CUDA)
+add_executable(test-conversation-state tests/conversation_state.cpp src/kv/conversation_state.cpp ${TQLLM_OS_SOURCE})  # conversation state store / directory: park rules, budget, owners, a fetched state (no CUDA)
+target_include_directories(test-conversation-state PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/tools ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+target_link_libraries(test-conversation-state PRIVATE ${CMAKE_DL_LIBS})
 add_test(NAME conversation-state COMMAND test-conversation-state)
 set_tests_properties(conversation-state PROPERTIES LABELS cpu)
 add_executable(test-cpu-kquant tests/cpu_kquant.cpp $<TARGET_OBJECTS:tqllm-cpu-experts-host> $<TARGET_OBJECTS:tqllm-dequant-host>)  # GLM K-quant experts on the CPU

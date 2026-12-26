@@ -76,6 +76,7 @@ void Tokenizer::load(const std::string & path) {
     if (!in || std::string(magic, 8) != "TQTOK001") throw std::runtime_error("invalid tokenizer file");
     const auto nv = read<uint32_t>(in), nm = read<uint32_t>(in), ns = read<uint32_t>(in);
     eos_id_ = read<uint32_t>(in);
+    if (eos_id_ >= (1u << 21) && eos_id_ != UINT32_MAX) throw std::runtime_error("tokenizer file: end token id " + std::to_string(eos_id_) + " is out of range");  // UINT32_MAX: none
     id_to_piece_.clear(); piece_to_id_.clear(); special_to_id_.clear(); user_specials_.clear(); merges_.clear(); merge_rank_.clear();
     id_to_piece_.resize(300000);
     for (uint32_t i = 0; i < nv; ++i) { auto id=read_token_id(in); auto s=read_u16_string(in); if (id>=id_to_piece_.size()) id_to_piece_.resize(id+1); id_to_piece_[id]=s; piece_to_id_.emplace(std::move(s),id); }
