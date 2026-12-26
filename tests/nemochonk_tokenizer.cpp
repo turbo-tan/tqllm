@@ -543,6 +543,41 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         CHECK(na_sw.close(nares));
         CHECK(na_content == nares.text);
 
+        // The client's stop text behind a call of nothing ends the answer: no call after it, none of its text.
+        std::vector<uint32_t> stop_ids;
+        add_call(stop_ids, "", "before STOP after");
+        add_call(stop_ids, "list_all", "{}");
+        stop_ids.push_back(tok.eos_id());
+        auto sreq = treq;
+        sreq.stop = {"STOP"};
+        tqserve::DecodeResult sres;
+        tqserve::finish(tok, sreq, stop_ids, sres);
+        CHECK(sres.tool_calls.empty() && sres.finish_reason == "stop" && sres.text.find("STOP") == std::string::npos);
+
+        // Muse: the client's stop text, or the engine out of K / V pages, inside a call: it does not run and leaves no markup.
+        auto & so = tqserve::serve_options();
+        const auto saved = so;
+        so.mistral_tools = false;
+        so.muse_channels = true;
+        auto mureq = sreq;
+        mureq.chat = true;
+        mureq.max_tokens = 4096;
+        mureq.prompt_ids.clear();
+        mureq.prompt_text = "<|start|>assistant to=user<|message|>";
+        const auto half = tok.encode("Hi. <atem:invoke name=\"write\"><atem:parameter name=\"text\">all</atem:parameter>STOP");
+        tqserve::DecodeResult ms;
+        tqserve::finish(tok, mureq, half, ms);
+        CHECK(ms.at_stop_text && ms.tool_calls.empty() && ms.finish_reason == "stop" && ms.text == "Hi.");
+        const auto full = tok.encode("Hi. <atem:invoke name=\"write\"><atem:parameter name=\"text\">all</atem:parameter>");
+        tqserve::DecodeResult ended, kv;
+        tqserve::finish(tok, mureq, full, ended);
+        CHECK(ended.tool_calls.size() == 1 && ended.finish_reason == "tool_calls");
+#ifndef TQ_OLD_FINISH
+        tqserve::finish(tok, mureq, full, kv, 0, true);
+        CHECK(kv.tool_calls.empty() && kv.finish_reason == "length" && kv.text == "Hi.");
+#endif
+        so = saved;
+
         // Stop string inside [THINK] must NOT corrupt finish_reason of a truncated tool call after [/THINK].
         std::vector<uint32_t> think_stop;
         auto push_ts = [&](const std::vector<uint32_t> & v) { think_stop.insert(think_stop.end(), v.begin(), v.end()); };

@@ -466,7 +466,7 @@ void test_tool_stream_limit() {
         const std::string ink_ls = R"(ls{"name":"ls","args":{"dir":"a"}})";
         const std::vector<Format> formats = {
             {"muse", "<atem:function_calls>\n" + muse_ls, "<atem:invoke name=\"write\"><atem:parameter name=\"text\">half a li",
-             "<atem:invoke name=\"write\"><atem:parameter name=\"text\">all</atem:parameter>\n", "<atem:invoke title=\"x\"></atem:invoke>"},
+             "<atem:invoke name=\"write\"><atem:parameter name=\"text\">all</atem:parameter>", "<atem:invoke title=\"x\"></atem:invoke>"},
             {"deepseek", "< calls>\n" + dsml_ls, "< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">half a li",
              "< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">all</ parameter>\n", "< invoke title=\"x\">\n</ invoke>"},
             {"qwen", qwen_ls, "<function=write>\n<parameter=text>\nhalf a li",
@@ -475,8 +475,8 @@ void test_tool_stream_limit() {
         for (const auto & f : formats) {
             const std::string n = std::string("tool calls, ") + f.name + ": ";
             so.keep_high = std::string(f.name) == "inkling";
-            const auto parse = [](const std::string & text, const char * reason) {
-                tqserve::DecodeResult r; r.text = text; r.finish_reason = reason; tqserve::extract_tool_calls(r); return r;
+            const auto parse = [](const std::string & text, const char * reason, bool at_stop_text = false) {
+                tqserve::DecodeResult r; r.text = text; r.finish_reason = reason; r.at_stop_text = at_stop_text; tqserve::extract_tool_calls(r); return r;
             };
             const auto one = [&](const tqserve::DecodeResult & r) {
                 return r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && tqllm::parse_json(r.tool_calls[0].arguments).get("dir")->str == "a";
@@ -496,6 +496,15 @@ void test_tool_stream_limit() {
                 r = parse("Hi. " + f.one + f.no_end, "length");
                 check(front(r) && r.finish_reason == "length", n + "the same reply cut there");
             }
+            r = parse("Hi. " + f.one + f.two_open, "stop", true);
+            check(one(r) && r.finish_reason == "stop" && r.text == "Hi.", n + "a second call cut by the client's stop text does not run, the reason stays stop");
+            const std::string half = (block ? "< calls>\n" : "") + f.two_open;
+            r = parse("Hi. " + half, "stop", true);
+            check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi.", n + "a call cut by the client's stop text leaves no markup");
+            r = parse("Hi. " + half, "length");
+            check(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Hi.", n + "a call cut by the token limit leaves no markup");
+            r = parse("Hi. " + half, "stop");
+            check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi. " + half, n + "a call the model left inside a parameter does not run and stays in the answer");
             r = parse("Hi. " + f.one + f.bad, "stop");
             check(one(r) && r.text.rfind("Hi.\n", 0) == 0 && r.text.size() > 8, n + "an unreadable call beside a good one stays in the answer");
             if (so.keep_high) continue;
@@ -505,6 +514,44 @@ void test_tool_stream_limit() {
             r = parse("Hi. " + envelope + f.two_open, "length");
             check(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Hi.", n + "a cut call alone: no call, no markup, length");
         }
+        const auto parse = [&](const std::string & text, const char * reason, bool at_stop_text = false) {
+            tqserve::DecodeResult r; r.text = text; r.finish_reason = reason; r.at_stop_text = at_stop_text; tqserve::extract_tool_calls(r); return r;
+        };
+        so.keep_high = true;
+        const std::string bad = R"(write{"name":"write","args":"x"})";
+        auto r = parse("Hi. " + bad + ink_ls, "stop");
+        check(r.tool_calls.size() == 1 && r.text == "Hi. " + bad, "tool calls, inkling: an unreadable call in front of a good one stays in the answer once");
+        for (const std::string open : {R"(write{"name":)", R"(write{"name":"wri)", R"(write{"name":"write","ar)"}) {
+            r = parse("Hi. " + open, "length");
+            check(r.tool_calls.empty() && r.text == "Hi." && r.finish_reason == "length", "tool calls, inkling: a cut call leaves no markup: " + open);
+        }
+        for (const std::string json : {R"(Here: {"name":"Bob","age":4)", R"(Here: {"name":"Bob","age":42} done)", R"(x{"name":"Bob","a)"}) {
+            r = parse(json, "length");
+            check(r.tool_calls.empty() && r.text == json, "tool calls, inkling: JSON of the answer is no call: " + json);
+        }
+        so.keep_high = false;
+        const std::string all = "<atem:invoke name=\"write\"><atem:parameter name=\"text\">all</atem:parameter>";
+        for (const std::string more : {"<atem:par", "<atem:parameter name=\"mode\">a", "</atem:inv"}) {
+            r = parse("Hi. " + all + more, "stop");
+            check(r.tool_calls.empty() && r.text == "Hi. " + all + more, "tool calls, muse: the start of a further tag means the call is not complete: " + more);
+        }
+        r = parse("Hi. <atem:function_calls>" + all + "\n</atem:function_calls>", "stop");
+        check(r.tool_calls.size() == 1 && r.text == "Hi.", "tool calls, muse: only the call's own closing tag is missing");
+        r = parse("<atem:invoke name=\"ping\">", "stop");
+        check(r.tool_calls.size() == 1 && r.tool_calls[0].arguments == "{}", "tool calls, muse: a call without parameters, closing tag missing");
+        for (const std::string cut : {all, std::string("< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">all</ parameter>\n")}) {
+            r = parse("Hi. " + cut, "stop", true);
+            check(r.tool_calls.empty() && r.text == "Hi." && r.finish_reason == "stop", "tool calls: the client's stop text between two parameters: the call does not run");
+        }
+        const std::string literal = "<function=write>\n<parameter=text>\nfoo </function> bar";
+        r = parse("Hi. " + literal, "length");
+        check(r.tool_calls.empty() && r.text == "Hi." && r.finish_reason == "length", "tool calls, qwen: </function> inside a cut value does not end the call");
+        r = parse("Hi. " + literal + "\n</parameter>\n</function>\n" + qwen_ls, "stop");
+        check(r.tool_calls.size() == 2 && tqllm::parse_json(r.tool_calls[0].arguments).get("text")->str == "foo </function> bar", "tool calls, qwen: </function> inside a value is text");
+        r = parse("<function=write>\n<parameter=text>\nall\n</function>\n" + qwen_ls, "stop");
+        check(r.tool_calls.size() == 2 && tqllm::parse_json(r.tool_calls[0].arguments).get("text")->str == "all", "tool calls, qwen: </function> also ends a parameter the model did not close");
+        r = parse("<function=write>\n<parameter=text>\nall\n</function>\n<function=ls>\n<parameter=dir>\na", "length");
+        check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "write" && r.finish_reason == "length", "tool calls, qwen: such a call in front of a cut one still arrives");
         so.keep_high = kh;
     }
     // whatever streams is a prefix of the parsed answer (up to the whitespace trim): the streamed text never shows markup

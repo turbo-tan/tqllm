@@ -107,7 +107,12 @@ inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokeni
                 out.truncated = true;
                 break;
             }
-            prose += tokenizer.decode({args_pos + 1, next_tc});
+            const std::string seg_text = tokenizer.decode({args_pos + 1, next_tc});
+            if (mistral_find_earliest_stop(seg_text, stops) != std::string::npos) {
+                out.stop_hit = true;
+                break;
+            }
+            prose += seg_text;
             cur = next_tc;
             continue;
         }
@@ -139,8 +144,8 @@ inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokeni
 template <class ResultT>
 inline bool apply_mistral_tool_calls(const tqllm::Tokenizer & tokenizer, const std::vector<uint32_t> & output,
                                      const std::string & think_close, const std::vector<std::string> & stops,
-                                     const std::string & pre_stop_finish, bool defer_tool_finish, ResultT & result) {
-    const auto mt = parse_mistral_tool_calls(tokenizer, output, result.think_opened, think_close, stops, pre_stop_finish == "stop");
+                                     const std::string & pre_stop_finish, bool defer_tool_finish, ResultT & result, bool ended) {
+    const auto mt = parse_mistral_tool_calls(tokenizer, output, result.think_opened, think_close, stops, ended);
     if (!mt.has_marker) return false;
     result.text = mt.prose;
     for (const auto & [n, a] : mt.calls) result.tool_calls.push_back({n, a});

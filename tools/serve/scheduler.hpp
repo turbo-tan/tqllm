@@ -325,11 +325,11 @@ private:
         auto & job = active_[size_t(s)];
         model_.select_slot(s);
         uint64_t st[5] = {};
-        finish(tokenizer_, job->req, model_.spec_finish(st), job->result,
-               job->budget_guard.tripped ? job->budget_guard.cut_at : 0u);
-        if (model_.spec_cut(s)) {  // the engine ended this answer early (out of K / V pages): not a natural stop
-            job->result.finish_reason = "length";
-            std::fprintf(stderr, "tqserve: WARN slot %d: the answer was cut at %u tokens (out of K/V memory beside the other requests): finish_reason length\n", s, job->result.completion_tokens);
+        const auto ids = model_.spec_finish(st);
+        const bool cut = model_.spec_cut(s);  // the engine ended this answer early (out of K / V pages): not a natural stop
+        finish(tokenizer_, job->req, ids, job->result, job->budget_guard.tripped ? job->budget_guard.cut_at : 0u, cut);
+        if (cut) {
+            std::fprintf(stderr, "tqserve: WARN slot %d: the answer was cut at %u tokens (out of K/V memory beside the other requests): finish_reason %s\n", s, job->result.completion_tokens, job->result.finish_reason.c_str());
         }
         if (job->cancel.load(std::memory_order_relaxed)) job->result.finish_reason = "cancelled";
         set_timings(job->result, st);
