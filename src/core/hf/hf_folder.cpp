@@ -289,7 +289,7 @@ std::string hf_read_sidecar(const fs::path & dir, const fitq::File * fitq, const
 
 // Read-only shard handles shared across stacked expert tensors and row tables of one HfFolder:
 // - `maps` / `at()` serves small random row/block gathers (q4_rows, q4_experts, nvfp4_experts, mxfp8_experts).
-// - `files` / `read_into()` serves multi-megabyte contiguous expert slices (X3 stack()) via positioned pread(),
+// - `files` / `read_into()` / `read_file_range()` serve multi-megabyte contiguous expert slices via positioned pread(),
 //   issuing large sequential NVMe I/O instead of faulting 4 KiB at a time under MADV_RANDOM mmap.
 struct HfFolder::ShardMaps {
     std::mutex lock;  // protects `maps` / `files` tables only; concurrent read_at() runs outside the lock
@@ -326,11 +326,6 @@ struct HfFolder::ShardMaps {
                                    : f->read_at(dst, size_t(t.bytes), t.begin);
         if (got < 0 || uint64_t(got) != t.bytes)
             throw std::runtime_error("hf: short read from " + t.file);
-    }
-
-    void write_x3_body(const SafeTensor & tr, const SafeTensor & suh, const SafeTensor & svh,
-                       char * dst, bool drop_pages = false) {
-        write_x3_parts(tr, suh, svh, dst, dst + tr.bytes, dst + tr.bytes + suh.bytes, drop_pages);
     }
 
     struct AlignedScratch {
@@ -425,22 +420,28 @@ struct HfFolder::ShardMaps {
         return true;
     }
 
-    void write_x3_parts(const SafeTensor & tr, const SafeTensor & suh, const SafeTensor & svh,
-                        char * dst_tr, char * dst_suh, char * dst_svh, bool drop_pages) {
-        // Under partial-RAM (O_DIRECT), coalesce co-located (suh, svh, trellis) into ONE 4 KiB-aligned
-        // direct pread + copy_nontemporal: cuts cold single-expert latency ~1.5-2x and eliminates buffered
-        // page-cache readahead on small scale vectors.
-        if (drop_pages && tr.bytes >= 65536u && tr.file == suh.file && suh.file == svh.file) {
-            const DirectSlice parts[3] = {
-                {tr.begin, tr.bytes, dst_tr},
-                {suh.begin, suh.bytes, dst_suh},
-                {svh.begin, svh.bytes, dst_svh},
-            };
-            if (try_coalesced_direct(open(tr.file), parts, 3)) return;
+    // Compute the 4 KiB file-aligned byte range [s0, s0 + slen) for `part_idx` of `n_parts`.
+    // Tiny streams (< n_parts * (64 KiB + 4 KiB)) collapse onto part 0 (returns false for part_idx > 0).
+    static bool aligned_part_range(uint64_t file_begin, uint64_t total_bytes, int part_idx, int & n_parts,
+                                   uint64_t & s0, uint64_t & slen) noexcept {
+        constexpr uint64_t kAlign = AlignedScratch::kAlign;
+        if (n_parts > 1 && total_bytes < uint64_t(n_parts) * (65536u + kAlign)) {
+            if (part_idx > 0) return false;
+            n_parts = 1;
         }
-        read_into(tr, dst_tr, drop_pages, /*nontemporal=*/true);
-        read_into(suh, dst_suh, drop_pages);
-        read_into(svh, dst_svh, drop_pages);
+        auto split = [&](int k) -> uint64_t {
+            if (k <= 0) return 0u;
+            if (k >= n_parts) return total_bytes;
+            const uint64_t np = uint64_t(n_parts), ku = uint64_t(k);
+            const uint64_t raw = (total_bytes / np) * ku + ((total_bytes % np) * ku) / np;
+            const uint64_t aligned_file = (file_begin + raw) & ~(kAlign - 1u);
+            if (aligned_file <= file_begin) return 0u;
+            return std::min<uint64_t>(aligned_file - file_begin, total_bytes);
+        };
+        s0 = split(part_idx);
+        const uint64_t s1 = split(part_idx + 1);
+        slen = s1 > s0 ? (s1 - s0) : 0u;
+        return true;
     }
 
     struct Fitq2PartLoc {
@@ -533,26 +534,8 @@ struct HfFolder::ShardMaps {
         if (!dst || dst_bytes != total || st_end > total)
             throw std::invalid_argument("hf: FITQ2 destination buffer size mismatch");
 
-        // Keep tiny streams in a single O_DIRECT read on part 0; pad by 4 KiB/part so 4 KiB floor rounding
-        // never shrinks any aligned sub-part below the 64 KiB direct-I/O threshold.
-        constexpr uint64_t kAlign = AlignedScratch::kAlign;
-        if (n_parts > 1 && uint64_t(hdr.stream_bytes) < uint64_t(n_parts) * (65536u + kAlign)) {
-            if (part_idx > 0) return;
-            n_parts = 1;
-        }
-
-        auto stream_split = [&](int k) -> uint64_t {
-            if (k <= 0) return 0u;
-            if (k >= n_parts) return hdr.stream_bytes;
-            const uint64_t raw = (uint64_t(hdr.stream_bytes) * uint64_t(k)) / uint64_t(n_parts);
-            const uint64_t aligned_file = (sl.streams.begin + raw) & ~(kAlign - 1u);
-            if (aligned_file <= sl.streams.begin) return 0u;
-            const uint64_t rel = aligned_file - sl.streams.begin;
-            return std::min<uint64_t>(rel, hdr.stream_bytes);
-        };
-        const uint64_t s0 = stream_split(part_idx);
-        const uint64_t s1 = stream_split(part_idx + 1);
-        const uint64_t slen = s1 > s0 ? (s1 - s0) : 0u;
+        uint64_t s0 = 0, slen = 0;
+        if (!aligned_part_range(sl.streams.begin, hdr.stream_bytes, part_idx, n_parts, s0, slen)) return;
 
         if (part_idx > 0) {
             if (slen > 0) {
@@ -635,20 +618,75 @@ struct HfFolder::ShardMaps {
         write_fitq2_slice_part(p.hdr, sl, shards, dst, dst_bytes, false, nullptr, nullptr, 0, 1);
     }
 
-    // One expert into its padded slot; the record goes in last, so a slot whose read failed never looks filled.
-    void write_x3_slot(const X3Record & rec, const SafeTensor & tr, const SafeTensor & suh, const SafeTensor & svh,
-                       char * dst, bool drop_pages) {
-        const int rows = int(rec.rows), cols = int(rec.cols);
-        std::memset(dst, 0, X3_SLOT_HEADER);
-        write_x3_parts(tr, suh, svh, dst + x3_slot_trellis_offset(rows, cols), dst + x3_slot_suh_offset(),
-                       dst + x3_slot_svh_offset(cols), drop_pages);
-        std::memcpy(dst, &rec, sizeof rec);
-    }
+    // Lock-free X3 (EXL3) expert slice assembly from pre-opened shard ReadFile handles.
+    // Supports multi-part disjoint O_DIRECT trellis striping (`part_idx in [0, n_parts)`):
+    // - Part 0 writes the padded slot header (if `slot != 0`) and trellis slice 0.
+    // - `scale_part` (part 0 by default, or part `n_parts - 1` when both `suh` and `svh` trail `trellis`)
+    //   writes `suh`, `svh`, and its trellis slice, coalescing co-located scales + trellis into one O_DIRECT pread.
+    // - Other parts read strictly disjoint 4 KiB-aligned trellis slices directly into dst.
+    static void write_x3_slice_part(const X3SliceMeta & s,
+                                    const std::shared_ptr<tqllm::os::ReadFile> & tr_f,
+                                    const std::shared_ptr<tqllm::os::ReadFile> & suh_f,
+                                    const std::shared_ptr<tqllm::os::ReadFile> & svh_f,
+                                    uint64_t slot, char * dst, size_t dst_bytes, bool drop_pages,
+                                    int part_idx, int n_parts) {
+        if (n_parts <= 0 || part_idx < 0 || part_idx >= n_parts)
+            throw std::invalid_argument("hf: X3 invalid part index");
+        if (slot) {
+            if (!dst || dst_bytes != size_t(slot))
+                throw std::invalid_argument("hf: X3 slice destination is not the padded slot size");
+        } else {
+            if (!dst || s.bytes <= sizeof(X3Record) || dst_bytes != size_t(s.bytes - sizeof(X3Record)))
+                throw std::invalid_argument("hf: X3 slice destination size mismatch");
+        }
+        char * dst_tr = slot ? (dst + x3_slot_trellis_offset(int(s.rec.rows), int(s.rec.cols))) : dst;
+        char * dst_suh = slot ? (dst + x3_slot_suh_offset()) : (dst + s.tr.bytes);
+        char * dst_svh = slot ? (dst + x3_slot_svh_offset(int(s.rec.cols))) : (dst + s.tr.bytes + s.suh.bytes);
 
-    void write_x3(const X3Record & rec, const SafeTensor & tr, const SafeTensor & suh, const SafeTensor & svh,
-                  char * dst) {
-        std::memcpy(dst, &rec, sizeof rec);
-        write_x3_body(tr, suh, svh, dst + sizeof rec, false);
+        uint64_t s0 = 0, slen = 0;
+        if (!aligned_part_range(s.tr.begin, s.tr.bytes, part_idx, n_parts, s0, slen)) return;
+        const bool trailing_scales =
+            (n_parts > 1 && tr_f && suh_f.get() == tr_f.get() && svh_f.get() == tr_f.get() &&
+             s.suh.begin >= s.tr.begin + s.tr.bytes && s.svh.begin >= s.tr.begin + s.tr.bytes);
+        const int scale_part = trailing_scales ? (n_parts - 1) : 0;
+
+        if (part_idx == 0 && slot) std::memset(dst, 0, X3_SLOT_HEADER);
+        const bool do_scales = (part_idx == scale_part);
+        bool done_suh = !do_scales || (s.suh.bytes == 0);
+        bool done_svh = !do_scales || (s.svh.bytes == 0);
+        bool done_tr = (slen == 0);
+        if (drop_pages && slen >= 65536u && tr_f && (!done_suh || !done_svh)) {
+            DirectSlice coal[3];
+            size_t nc = 0;
+            uint64_t lo = s.tr.begin + s0;
+            uint64_t hi = lo + slen;
+            uint64_t pay = slen;
+            coal[nc++] = {lo, slen, dst_tr + s0};
+            bool inc_suh = false, inc_svh = false;
+            auto maybe_add = [&](const SafeTensor & st, const std::shared_ptr<tqllm::os::ReadFile> & sf,
+                                 char * d, bool & flag) {
+                if (st.bytes == 0 || sf.get() != tr_f.get()) return;
+                const uint64_t nlo = std::min(lo, st.begin);
+                const uint64_t nhi = std::max(hi, st.begin + st.bytes);
+                const uint64_t npay = pay + st.bytes;
+                if (nhi > nlo && (nhi - nlo) <= npay + 65536u) {
+                    lo = nlo; hi = nhi; pay = npay;
+                    coal[nc++] = {st.begin, st.bytes, d};
+                    flag = true;
+                }
+            };
+            if (!done_suh) maybe_add(s.suh, suh_f, dst_suh, inc_suh);
+            if (!done_svh) maybe_add(s.svh, svh_f, dst_svh, inc_svh);
+            if (nc > 1 && try_coalesced_direct(tr_f, coal, nc)) {
+                done_tr = true;
+                if (inc_suh) done_suh = true;
+                if (inc_svh) done_svh = true;
+            }
+        }
+        if (!done_tr) read_file_range(tr_f, s.tr.begin + s0, slen, dst_tr + s0, drop_pages, "x3 trellis");
+        if (!done_suh) read_file_range(suh_f, s.suh.begin, s.suh.bytes, dst_suh, drop_pages, "x3 suh");
+        if (!done_svh) read_file_range(svh_f, s.svh.begin, s.svh.bytes, dst_svh, drop_pages, "x3 svh");
+        if (part_idx == 0 && slot) std::memcpy(dst, &s.rec, sizeof s.rec);
     }
 };
 
@@ -1060,36 +1098,59 @@ GgufTensor HfFolder::stack(const std::vector<std::string> & modules, bool requir
         t.slice_layouts = std::move(layouts);
     }
     auto maps = shard_maps();
-    t.make_slice = [slices, maps](uint64_t e) {
+    auto shards = std::make_shared<std::vector<std::shared_ptr<tqllm::os::ReadFile>>>();
+    std::map<std::string, uint16_t> shard_ids;
+    auto intern_shard = [&](const SafeTensor & st) -> uint16_t {
+        auto [it, inserted] = shard_ids.emplace(st.file, uint16_t(shards->size()));
+        if (inserted) {
+            if (shards->size() >= std::numeric_limits<uint16_t>::max())
+                throw std::runtime_error("hf: too many safetensors shards in X3 stack");
+            shards->push_back(maps->open(st.file));
+        }
+        return it->second;
+    };
+    struct X3ShardRefs { uint16_t tr = 0, suh = 0, svh = 0; };
+    auto refs = std::make_shared<std::vector<X3ShardRefs>>();
+    refs->reserve(slices->size());
+    for (const X3SliceMeta & s : *slices) {
+        refs->push_back({intern_shard(s.tr), intern_shard(s.suh), intern_shard(s.svh)});
+    }
+    auto read_part = [slices, shards, refs, slot = t.slot_bytes](uint64_t e, int part_idx, int n_parts,
+                                                                 char * dst, size_t dst_bytes, bool drop_pages) {
         if (e >= slices->size()) throw std::runtime_error("hf: expert index");
         const X3SliceMeta & s = (*slices)[size_t(e)];
-        std::vector<char> out(size_t(s.bytes));
-        maps->write_x3(s.rec, s.tr, s.suh, s.svh, out.data());
+        const X3ShardRefs & r = (*refs)[size_t(e)];
+        ShardMaps::write_x3_slice_part(s, (*shards)[r.tr], (*shards)[r.suh], (*shards)[r.svh],
+                                       slot, dst, dst_bytes, drop_pages, part_idx, n_parts);
+    };
+    auto write_compact = [slices, shards, refs](size_t idx, char * dst) {
+        const X3SliceMeta & s = (*slices)[idx];
+        const X3ShardRefs & r = (*refs)[idx];
+        std::memcpy(dst, &s.rec, sizeof s.rec);
+        ShardMaps::write_x3_slice_part(s, (*shards)[r.tr], (*shards)[r.suh], (*shards)[r.svh],
+                                       /*slot=*/0, dst + sizeof(X3Record), size_t(s.bytes - sizeof(X3Record)),
+                                       false, 0, 1);
+    };
+    t.make_slice = [slices, write_compact](uint64_t e) {
+        if (e >= slices->size()) throw std::runtime_error("hf: expert index");
+        std::vector<char> out(size_t((*slices)[size_t(e)].bytes));
+        write_compact(size_t(e), out.data());
         return out;
     };
-    t.read_slice_body = [slices, maps, slot = t.slot_bytes](uint64_t e, char * dst, size_t dst_bytes, bool drop_pages) {
-        if (e >= slices->size()) throw std::runtime_error("hf: expert index");
-        const X3SliceMeta & s = (*slices)[size_t(e)];
-        if (slot) {
-            if (!dst || dst_bytes != size_t(slot))
-                throw std::invalid_argument("hf: read_slice_body destination is not the padded slot size");
-            maps->write_x3_slot(s.rec, s.tr, s.suh, s.svh, dst, drop_pages);
-            return;
-        }
-        if (!dst || s.bytes <= sizeof(X3Record) || dst_bytes != size_t(s.bytes - sizeof(X3Record)))
-            throw std::invalid_argument("hf: read_slice_body destination size mismatch");
-        maps->write_x3_body(s.tr, s.suh, s.svh, dst, drop_pages);
+    t.read_slice_body = [read_part](uint64_t e, char * dst, size_t dst_bytes, bool drop_pages) {
+        read_part(e, 0, 1, dst, dst_bytes, drop_pages);
     };
+    t.read_slice_part = std::move(read_part);
     t.slice_disk_order = make_slice_disk_order(
         *slices,
         [](const X3SliceMeta & s) -> const std::string & { return s.tr.file; },
         [](const X3SliceMeta & s) { return s.tr.begin; });
-    t.make = [slices, maps, total_bytes] {
+    t.make = [slices, write_compact, total_bytes] {
         std::vector<char> out(static_cast<size_t>(total_bytes));
         size_t off = 0;
-        for (const X3SliceMeta & s : *slices) {
-            maps->write_x3(s.rec, s.tr, s.suh, s.svh, out.data() + off);
-            off += size_t(s.bytes);
+        for (size_t i = 0; i < slices->size(); ++i) {
+            write_compact(i, out.data() + off);
+            off += size_t((*slices)[i].bytes);
         }
         return out;
     };

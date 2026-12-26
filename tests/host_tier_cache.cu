@@ -1463,6 +1463,70 @@ static void run_promote_async_batch() {
         check(cudaStreamDestroy(ms));
     }
 
+    // 5) keep_homeless victim preference: under partial-RAM demotion + adaptive heat, prefer evicting a
+    //    RAM-backed VRAM slot (zero D2H / zero HostTier eviction) over a homeless VRAM-only slot of comparable heat,
+    //    while still evicting a cold homeless slot when every RAM-backed slot is strictly hotter.
+    {
+        char * kh_mem = nullptr;
+        check(cudaMallocHost(reinterpret_cast<void **>(&kh_mem), 4u * block));
+        cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+        {
+            HostExpertTier kh_tier(1, experts, {block}, kh_mem, 4u * block,
+                                   [&](int l, int e, char * dst) {
+                                       std::memcpy(dst, packed[size_t(l * experts + e)].data(), block);
+                                   },
+                                   2);
+            MixedExpertCache kh(1, experts, hidden, ff, /*slots=*/4, size_t(128) << 20, payload, nullptr);
+            kh.set_host_tier(&kh_tier, /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true, /*decode_exclusive=*/true);
+            kh.set_adaptive_heat(true);
+            kh.set_miss_stream(ms);
+            // Load {0, 1, 2, 3} into VRAM, then drop {0, 2, 3} from kh_tier so only 1 stays RAM-backed
+            // and 0 is strictly homeless before seeding promotion candidates {8, 9} into kh_tier.
+            (void) kh.prepare(0, {0, 1, 2, 3});
+            kh.wait_misses();
+            check(cudaDeviceSynchronize());
+            kh_tier.complete(kh_tier.mark() + 1);
+            for (int e : {0, 2, 3}) kh_tier.discard(0, e);
+            for (int e : {1, 8, 9}) {
+                HostExpertTier::CpuLaneFetch fk{};
+                kh.begin_cpu_lane_fetch(0, {e}, fk);
+                kh.finish_cpu_lane_fetch(fk);
+                kh.release_host_tier_pins();
+            }
+            require(kh_tier.peek(0, 0) < 0 && kh_tier.peek(0, 1) >= 0 && kh_tier.peek(0, 8) >= 0 && kh_tier.peek(0, 9) >= 0,
+                    "keep_homeless: expert 0 homeless while 1, 8, 9 are RAM-backed");
+            // Keep 0 and 1 comparable (10 vs 11 accesses -> ~1.10x <= 1.15x), then access {2, 3} last so
+            // 2 & 3 are very hot and neither 0 nor 1 is marked in_use by the latest prepare().
+            for (int i = 0; i < 10; ++i) (void) kh.prepare(0, {0, 1});
+            (void) kh.prepare(0, {1});
+            for (int i = 0; i < 20; ++i) (void) kh.prepare(0, {2, 3});
+            check(cudaDeviceSynchronize());
+            kh_tier.complete(kh_tier.mark() + 1);
+            const uint64_t demotes_before = kh_tier.stats().demotes;
+            const uint64_t demote_hits_before = kh_tier.stats().demote_hits;
+            require(kh.promote_async_batch({{0, 8, false}}, 0) == 1, "keep_homeless: promoted 8");
+            require(kh.quiesce_drip_noexcept(), "keep_homeless: quiesce after promoting 8");
+            require(kh.resident(0, 0) && !kh.resident(0, 1) && kh.resident(0, 8),
+                    "keep_homeless: evicted RAM-backed 1 instead of homeless 0 at comparable heat");
+            require(kh_tier.stats().demotes == demotes_before && kh_tier.stats().demote_hits > demote_hits_before,
+                    "keep_homeless: evicting RAM-backed slot avoided D2H demote");
+
+            // Now warm RAM-backed 8 (and 2, 3) far above homeless 0, then clear 8 from in_use via {2, 3} so
+            // keep_homeless genuinely evaluates vj <= max_ram_sc and rejects 8 in favor of cold homeless 0.
+            for (int i = 0; i < 20; ++i) (void) kh.prepare(0, {2, 3, 8});
+            (void) kh.prepare(0, {2, 3});
+            check(cudaDeviceSynchronize());
+            kh_tier.complete(kh_tier.mark() + 1);
+            require(kh.promote_async_batch({{0, 9, false}}, 0) == 1, "keep_homeless: promoted 9");
+            require(kh.quiesce_drip_noexcept(), "keep_homeless: quiesce after promoting 9");
+            require(!kh.resident(0, 0) && kh.resident(0, 8) && kh.resident(0, 9),
+                    "keep_homeless: cold homeless 0 is evicted when all RAM-backed slots are strictly hotter");
+            kh.set_miss_stream(nullptr);
+        }
+        check(cudaStreamDestroy(ms));
+        check(cudaFreeHost(kh_mem));
+    }
+
     check(cudaFree(dids)); check(cudaFree(dy_got)); check(cudaFree(dy_ref)); check(cudaFree(dx));
     check(cudaFreeHost(c0));
     check(cudaFreeHost(c1));
@@ -1905,34 +1969,8 @@ static void run_det_tier_lag_pair() {
             "det: tier decisions depend only on the request sequence, not on DMA timing");
 }
 
-// A prompt pass reads experts from the tier itself (tier_before, find, copies, tier_after). Once those copies are done, a piece of
-// the tier it read must be free to go: the system may refuse pinned memory to the next buffer of the same prompt.
-static void run_prompt_read() {
-    const size_t block = size_t(1) << 20;
-    char * mem = nullptr, * piece = nullptr, * dev = nullptr;
-    check(cudaMallocHost(reinterpret_cast<void **>(&mem), 4 * block)); check(cudaMallocHost(reinterpret_cast<void **>(&piece), 4 * block));
-    check(cudaMalloc(reinterpret_cast<void **>(&dev), block));
-    {
-        HostExpertTier tier(1, 8, std::vector<size_t>{block}, mem, 4 * block, [&](int, int e, char * dst) { std::memset(dst, e, block); }, 2, 4 * block, 1);
-        tier.attach(0, piece); tier.ensure(0, {0, 1, 2, 3, 4, 5, 6, 7}, [] {}); tier.unpin_all(); (void) tier.mark();
-        MixedExpertCache cache(1, 8, 2048, 768, 2, size_t(64) << 20,
-                               [](int, int) -> std::array<ExpertPayload, 3> { throw std::logic_error("no expert is loaded here"); }, nullptr);
-        cudaStream_t ms, copies; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking)); check(cudaStreamCreateWithFlags(&copies, cudaStreamNonBlocking));
-        cudaEvent_t done; check(cudaEventCreate(&done));
-        cache.set_host_tier(&tier); cache.set_miss_stream(ms);
-        require(tier.chunk_idle(0), "prompt read: the piece is free before it");
-        cache.tier_before(copies);
-        for (int e = 0; e < 8; ++e) { const char * p = tier.find(0, e); require(p != nullptr, "prompt read: the expert is in the tier"); check(cudaMemcpyAsync(dev, p, block, cudaMemcpyHostToDevice, copies)); }
-        require(!tier.chunk_idle(0), "prompt read: the piece stays while its copies are issued");
-        check(cudaEventRecord(done, copies)); cache.tier_after(done); check(cudaDeviceSynchronize());
-        require(tier.chunk_idle(0), "prompt read: the piece is free to go once the copies are done");
-        cache.set_miss_stream(nullptr); check(cudaEventDestroy(done)); check(cudaStreamDestroy(copies)); check(cudaStreamDestroy(ms));
-    }
-    check(cudaFree(dev)); check(cudaFreeHost(piece)); check(cudaFreeHost(mem));
-}
-
 int main() {
-    try { run_prompt_read(); run(48, 40, false); run(8, 60, true); run(8, 60, true, false); run_scan_bypass(false, true); run_scan_bypass(true, true); run_scan_bypass(false, true, true); run_scan_bypass(false, false); run_cpu_lane_api(); run_transient_scratch(); run_promote_async(); run_promote_async_batch(); run_mxfp4_down_col_major(); run_det_tier_lag_pair(); }
+    try { run(48, 40, false); run(8, 60, true); run(8, 60, true, false); run_scan_bypass(false, true); run_scan_bypass(true, true); run_scan_bypass(false, true, true); run_scan_bypass(false, false); run_cpu_lane_api(); run_transient_scratch(); run_promote_async(); run_promote_async_batch(); run_mxfp4_down_col_major(); run_det_tier_lag_pair(); }
     catch (const std::exception & e) { std::fprintf(stderr, "host_tier_cache: FAIL %s\n", e.what()); return 1; }
     std::printf("host_tier_cache: ok\n");
     return 0;

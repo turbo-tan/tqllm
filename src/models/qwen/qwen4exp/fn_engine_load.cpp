@@ -15,6 +15,7 @@
 #include "fn_ablate.hpp"
 #include "core/tp_comm.hpp"
 #include "core/split_bounds.hpp"
+#include "core/platform/std_fds.hpp"
 #include <filesystem>
 #include "decode_rules.hpp"
 #include "memory_plan.hpp"
@@ -625,7 +626,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         const uint64_t pg = uint64_t(::sysconf(_SC_PAGESIZE));
         const uint64_t a0 = span.first / pg * pg;
         shared_len = size_t((span.first - a0 + held + pg - 1) / pg * pg);
-        const int sfd = ::open(f.experts.c_str(), O_RDONLY);
+        const int sfd = tqllm::off_std_fds(::open(f.experts.c_str(), O_RDONLY));
         void * m = sfd >= 0 ? ::mmap(nullptr, shared_len, PROT_READ, MAP_SHARED | MAP_POPULATE, sfd, off_t(a0)) : MAP_FAILED;
         if (sfd >= 0) ::close(sfd);
         if (m != MAP_FAILED) {
@@ -646,7 +647,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         const unsigned hw = std::thread::hardware_concurrency();
         const size_t n_threads = std::min<size_t>({size_t(8), std::max<size_t>(1, hw ? hw : 4), std::max<size_t>(1, n_chunks)});
 #ifndef _WIN32
-        const int fd = ::open(f.experts.c_str(), O_RDONLY); require(fd >= 0, "cannot reopen " + f.experts);
+        const int fd = tqllm::off_std_fds(::open(f.experts.c_str(), O_RDONLY)); require(fd >= 0, "cannot reopen " + f.experts);
         std::atomic<size_t> next_chunk{0};
         std::atomic<bool> failed{false};
         std::mutex err_mu;

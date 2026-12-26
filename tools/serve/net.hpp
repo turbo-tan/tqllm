@@ -2,6 +2,7 @@
 // BSD sockets on Linux / macOS and Winsock on Windows behind one small surface. Sockets stay `int` (-1 = invalid) so
 // the callers' `fd < 0` checks keep working; on Windows the SOCKET handle is narrowed, which holds for the handle values
 // Windows hands out (small kernel handle indices). Only the calls that differ are wrapped.
+#include "std_fds.hpp"
 #include <cstdint>
 #include <string>
 
@@ -83,8 +84,8 @@ inline int socket_error(int s) {
 #else
 inline bool startup() { return true; }
 inline int raw(int s) { return s; }
-inline int socket(int family, int type, int protocol) { return ::socket(family, type, protocol); }
-inline int accept(int s) { return ::accept(s, nullptr, nullptr); }
+inline int socket(int family, int type, int protocol) { return tqllm::off_std_fds(::socket(family, type, protocol)); }
+inline int accept(int s) { return tqllm::off_std_fds(::accept(s, nullptr, nullptr)); }
 inline int close(int s) { return ::close(s); }
 inline ssize_t send(int s, const void * data, size_t bytes, int flags) { return ::send(s, data, bytes, flags); }
 inline ssize_t recv(int s, void * data, size_t bytes, int flags) { return ::recv(s, data, bytes, flags); }

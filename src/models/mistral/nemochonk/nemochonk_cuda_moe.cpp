@@ -236,22 +236,24 @@ void NemoChonkCuda::project_2mat_experts_gemm(int mi, const Mat & u, const Mat &
                                 n * topk, out_b, pre_shared, host_counts);
         return;
     }
-    const bool u_ok = host_counts
-        ? u.fmt->expert_gemm_with_host_counts(u, xh, expert_up_b, F, moe_slot_counts, host_counts,
-                                              moe_slot_groups, n, n_slots, topk, /*per_expert_input=*/false, s())
-        : u.fmt->expert_gemm(u, xh, expert_up_b, F, moe_slot_counts, moe_slot_groups,
-                             n, n_slots, topk, /*per_expert_input=*/false, s());
-    if (!u_ok) {
-        u.fmt->expert_matvec(u, xh, expert_up_b, F, slot_ids, n, topk, /*per_expert_input=*/false, s());
+    const bool u_fused = !u.fmt->has_expert_a8() &&
+        u.fmt->expert_gemm_clamped_relu_sqr_h(u, xh, expert_act_h, F, cfg.relu_clamp,
+                                              moe_slot_counts, host_counts, moe_slot_groups,
+                                              n, n_slots, topk, /*per_slot_input=*/false, s());
+    if (!u_fused) {
+        const bool u_ok = u.fmt->expert_gemm_with_host_counts(
+            u, xh, expert_up_b, F, moe_slot_counts, host_counts, moe_slot_groups,
+            n, n_slots, topk, /*per_slot_input=*/false, s());
+        if (!u_ok) {
+            u.fmt->expert_matvec(u, xh, expert_up_b, F, slot_ids, n, topk, /*per_slot_input=*/false, s());
+        }
+        nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, n * topk * F, cfg.relu_clamp, s());
     }
-    nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, n * topk * F, cfg.relu_clamp, s());
-    const bool d_ok = host_counts
-        ? d.fmt->expert_gemm_with_host_counts(d, expert_act_h, out_b, L, moe_slot_counts, host_counts,
-                                              moe_slot_groups, n, n_slots, topk, /*per_expert_input=*/true, s())
-        : d.fmt->expert_gemm(d, expert_act_h, out_b, L, moe_slot_counts, moe_slot_groups,
-                             n, n_slots, topk, /*per_expert_input=*/true, s());
+    const bool d_ok = d.fmt->expert_gemm_with_host_counts(
+        d, expert_act_h, out_b, L, moe_slot_counts, host_counts, moe_slot_groups,
+        n, n_slots, topk, /*per_slot_input=*/true, s());
     if (!d_ok) {
-        d.fmt->expert_matvec(d, expert_act_h, out_b, L, slot_ids, n, topk, /*per_expert_input=*/true, s());
+        d.fmt->expert_matvec(d, expert_act_h, out_b, L, slot_ids, n, topk, /*per_slot_input=*/true, s());
     }
 }
 
@@ -543,17 +545,15 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const float * lat_p, cons
     // 1) Queue VRAM hits + any synchronously promoted GPU miss FIRST so s() and miss_stream stay strictly FIFO
     //    when transient GPU scratch waves are queued next; flush GPU stream before CPU threads saturate cores.
     int dmap_off = 0;
-    int n_gpu_hit_1 = 0, n_gpu_prom_1 = 0;
-    std::vector<int> prom_slots, prom_asg;
-    Mat gpu_u{}, gpu_d{};
     if (!gpu_ids.empty()) {
         const auto slots = (n > 1 || save_verify)
             ? bank->prepare_verify(mi, gpu_ids, n, /*defer_heat=*/save_verify)
             : bank->prepare(mi, gpu_ids);
-        gpu_u = bank->up();
-        gpu_d = bank->down();
+        const Mat gpu_u = bank->up();
+        const Mat gpu_d = bank->down();
         const auto & gpu_missed = bank->last_missed();
         if (n == 1) {
+            int n_gpu_hit_1 = 0, n_gpu_prom_1 = 0;
             for (size_t i = 0; i < slots.size(); ++i) (gpu_missed[i] ? ++n_gpu_prom_1 : ++n_gpu_hit_1);
             int hi_i = 0, pi_i = n_gpu_hit_1;
             for (size_t i = 0; i < slots.size(); ++i) {
@@ -570,9 +570,14 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const float * lat_p, cons
                 project_2mat_experts(mi, gpu_u, gpu_d, lat_p, expert_lat_h, expert_ids, 1, n_gpu_hit_1, expert_tmp_b, pre_shared);
                 nemochonk_cuda::scatter_rows_bf16(expert_tmp_b, decode_asg_ids, expert_down_b, n_gpu_hit_1, L, s());
             }
+            if (n_gpu_prom_1 > 0) {
+                bank->wait_misses();
+                project_2mat_experts(mi, gpu_u, gpu_d, lat_p, expert_lat_h, expert_ids + n_gpu_hit_1, 1, n_gpu_prom_1, expert_tmp_b, pre_shared);
+                nemochonk_cuda::scatter_rows_bf16(expert_tmp_b, decode_asg_ids + n_gpu_hit_1, expert_down_b, n_gpu_prom_1, L, s());
+            }
             dmap_off = ng;
         } else {
-            std::vector<int> hit_slots, hit_asg;
+            std::vector<int> hit_slots, hit_asg, prom_slots, prom_asg;
             hit_slots.reserve(slots.size());
             hit_asg.reserve(slots.size());
             for (size_t i = 0; i < slots.size(); ++i) {
@@ -588,6 +593,13 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const float * lat_p, cons
                 project_2mat_experts_dedup(mi, gpu_u, gpu_d, lat_p, expert_lat_h, hit_slots, hit_asg, K,
                                            pinned_dmap_gu, pinned_dmap_dn, pinned_slots, pinned_asg, expert_down_b, 0, pre_shared);
                 dmap_off += int(hit_slots.size());
+            }
+            if (!prom_slots.empty()) {
+                bank->wait_misses();
+                project_2mat_experts_dedup(mi, gpu_u, gpu_d, lat_p, expert_lat_h, prom_slots, prom_asg, K,
+                                           pinned_dmap_gu, pinned_dmap_dn, pinned_slots + dmap_off,
+                                           pinned_asg + dmap_off, expert_down_b, dmap_off, pre_shared);
+                dmap_off += int(prom_slots.size());
             }
         }
         (void)cudaStreamQuery(s());
@@ -630,7 +642,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const float * lat_p, cons
     {
         HostExpertTier::CpuLaneFetch fetch;
         CpuLanePinGuard guard{bank.get(), &fetch, false};
-        bank->begin_cpu_lane_fetch(mi, miss_uniq_ids, fetch);
+        bank->begin_cpu_lane_fetch(mi, miss_uniq_ids, fetch, /*is_decode=*/!is_prefill);
 
         std::vector<size_t> ram_u, disk_u;
         ram_u.reserve(n_uniq);
@@ -888,18 +900,6 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const float * lat_p, cons
             execute_disk_batch(rem_disk_u);
         }
     }  // releases host-tier pins safely
-
-    if (n == 1 && n_gpu_prom_1 > 0) {
-        bank->wait_misses();
-        project_2mat_experts(mi, gpu_u, gpu_d, lat_p, expert_lat_h, expert_ids + n_gpu_hit_1, 1, n_gpu_prom_1, expert_tmp_b, pre_shared);
-        nemochonk_cuda::scatter_rows_bf16(expert_tmp_b, decode_asg_ids + n_gpu_hit_1, expert_down_b, n_gpu_prom_1, L, s());
-    } else if (n > 1 && !prom_slots.empty()) {
-        bank->wait_misses();
-        project_2mat_experts_dedup(mi, gpu_u, gpu_d, lat_p, expert_lat_h, prom_slots, prom_asg, K,
-                                   pinned_dmap_gu, pinned_dmap_dn, pinned_slots + dmap_off,
-                                   pinned_asg + dmap_off, expert_down_b, dmap_off, pre_shared);
-        dmap_off += int(prom_slots.size());
-    }
 
     if (!cpu_out_asg.empty()) {
         const int nc = int(cpu_out_asg.size());

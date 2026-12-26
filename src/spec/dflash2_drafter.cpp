@@ -1520,7 +1520,8 @@ Dflash2TreeDraft Dflash2Drafter::draft_tree_candidates(uint32_t anchor, uint32_t
                                 tree_dev_->tok, tree_dev_->par, tree_dev_->dep, s_, inv_temp, min_prob,
                                 tree_dev_->path_prob,
                                 want_chain ? tree_dev_->chain_tok : nullptr,
-                                want_chain ? tree_dev_->chain_prob : nullptr);
+                                want_chain ? tree_dev_->chain_prob : nullptr,
+                                {noise_seed_, noise_base_, noise_inv_temp_, noise_log_cut_, noise_on_});
     }) || stop_drafting());
     if (!drafts) {
         out.tok[0] = anchor;
