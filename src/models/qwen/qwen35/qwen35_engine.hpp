@@ -258,6 +258,7 @@ public:
     int lora_count() const override { return lora_n; }
     void set_lora(const std::vector<float> & scales) override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override { return prefix_reuse(s, prompt, {}); }
+    int64_t prompt_reused() const override { return reused_; }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const override;
     size_t kv_pool_layers() const { return size_t(std::count(cfg.full.begin(), cfg.full.end(), true)); }
 
@@ -349,6 +350,7 @@ private:
     static constexpr uint32_t kSysKeep = 4096;  // a system message this long keeps its own state (kept_state_sys)
     static constexpr uint32_t kSysReadout = 1024;  // one-token requests: a system message this long keeps its state
     bool pc_on = false, pc_live = false;
+    int64_t reused_ = -1;  // prompt_reused()
     uint32_t pc_snap = 0;
     std::vector<uint32_t> pc_seq; std::vector<ImageSpanKey> pc_imgs;
     std::unique_ptr<HostBuf> pc_host;

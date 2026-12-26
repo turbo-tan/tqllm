@@ -134,6 +134,7 @@ if(BUILD_TESTING)
                              ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight
                              ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(test-muse-vulkan PRIVATE tqllm)
+  target_compile_options(test-muse-vulkan PRIVATE -UNDEBUG)  # its checks are assert()
   add_test(NAME muse-vulkan COMMAND test-muse-vulkan)
   set_tests_properties(muse-vulkan PROPERTIES SKIP_RETURN_CODE 77 LABELS vulkan)
 endif()

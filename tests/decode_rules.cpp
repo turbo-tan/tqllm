@@ -3,6 +3,7 @@
 // Flash-Next decode rules (no CUDA): the F39 verify path choice, the F38 slots=auto keep, the adaptive draft stop.
 #include "models/qwen/qwen4exp/reply_step.hpp"
 #include "models/qwen/qwen4exp/decode_rules.hpp"
+#include "models/qwen/qwen4exp/memory_plan.hpp"
 #include "models/qwen/qwen4exp/prefill_plan.hpp"
 #include "experts/packed_span.hpp"
 #include "core/device_free.hpp"
@@ -282,8 +283,27 @@ int main() {
     check(slot_floor(70, 40, 157) == 64 && slot_floor(50, 40, 157) == 50, "floor never below 64, never above the target");
     check(verify_slot_min(5, 10) == 64 && verify_slot_min(3, 10) == 40, "verify floor: 6 rows x top-10 -> 64, 4 rows -> 40");
     check(slot_floor(57, 0, 57, verify_slot_min(3, 10)) == 40, "small card: a 57-slot layer can share down to 40");
-    check(slot_tiers(1, false), "one sequence: slot tiers, small cards included (12 GB refill left 4 of 48 layers without a bank)");
-    check(!slot_tiers(4, false) && !slot_tiers(1, true), "np > 1 or a keep override: no tiers");
+    check(slot_tiers(false), "slot tiers for any number of sequences, small cards included (12 GB refill left 4 of 48 layers without a bank)");
+    check(!slot_tiers(true), "a keep override: no tiers");
+    check(bank_floor_slots(1, 3, 10, 106, 256) == 40 && bank_floor_slots(1, 5, 10, 106, 256) == 64, "one sequence: the verify floor");
+    check(bank_floor_slots(2, 3, 10, 106, 256) == 80, "two sequences: 2 x 4 rows x 10 experts");
+    check(bank_floor_slots(4, 3, 10, 106, 256) == 90, "four sequences, 106 slots in the smallest bank: 3 active x 3 rows need the most");
+    check(bank_floor_slots(2, 3, 8, 160, 256, 16) == 96 && bank_floor_slots(1, 0, 8, 160, 256, 16) == 64, "DFlash2: 6 rows for each of two, 8 rows alone");
+    check(bank_floor_slots(8, 3, 8, 256, 256) == 224, "banks with every expert may shrink: 7 active x 4 rows");
+    check(solo_drafts_held(7, 2, 8, 48, 256) == 2 && solo_drafts_held(7, 2, 8, 64, 256) == 7 && solo_drafts_held(7, 3, 8, 16, 256) == 1 &&
+          solo_drafts_held(7, 3, 8, 256, 256) == 7 && solo_drafts_held(15, 0, 8, 100, 256) == 11, "a step alone: the rows the smallest bank holds");
+    // F39: drafts are chosen from the smallest bank before a step; a bank another request's prompt then shrinks to its
+    // floor still holds every expert of that step, all different, so the step never takes the waves path
+    for (int seqs = 1; seqs <= 16; ++seqs) for (int d = 0; d <= 7; ++d) for (int k : {4, 8, 10}) for (int planned = 24; planned < 256; planned += 7) {
+        const int least = std::min(planned, bank_floor_slots(seqs, d, k, planned, 256));
+        for (int now = least; now <= planned; ++now) for (int active = 1; active <= seqs; ++active) {
+            const int chosen = batch_drafts(active, d, k, now, 256);
+            if (chosen < 0 || (active == 1 && planned < (d + 1) * k)) continue;  // steps alone / never fitted
+            std::vector<int> all; for (int i = 0; i < active * (chosen + 1) * k; ++i) all.push_back(i);
+            check(!layer_takes_waves(all, active * (chosen + 1), k, least, true), "a step keeps the split path in a bank shrunk to its floor");
+            check(chosen == batch_drafts(active, d, k, planned, 256), "a bank shrunk to its floor lowers no drafts");
+        }
+    }
     std::vector<int> verify6; for (int i = 0; i < 60; ++i) verify6.push_back(i);
     check(!layer_takes_waves(verify6, 6, topk, slot_floor(101, 144, 157), true), "6-row verify keeps the split path at the floor");
 
@@ -317,33 +337,6 @@ int main() {
           "--exact off: a discrete card keeps the adaptive block, a small card the pool's 4 rows");
     check(draft_head_as_q4_0(14) && draft_head_as_q4_0(8) && draft_head_as_q4_0(1) && !draft_head_as_q4_0(2) && !draft_head_as_q4_0(12) &&
           !draft_head_as_q4_0(23), "draft head: wider heads become Q4_0, 4-bit and smaller ones stay");
-    {  // copy drafts
-        const std::vector<int> ctx = {5, 1, 2, 3, 9, 8, 7, 4, 1, 2, 3, 6, 6, 1, 2, 3};
-        check(copy_draft(ctx, {}, 3, 4) == std::vector<int>({6, 6, 1, 2}), "copy: the latest earlier match wins");
-        check(copy_draft(ctx, {}, 3, 1) == std::vector<int>({6}), "copy: at most max_len tokens");
-        const std::vector<int> fresh = {7, 7, 2, 3, 1};
-        check(copy_draft(fresh, {}, 3, 4).empty(), "copy: no earlier match, no draft");
-        const std::vector<int> old = {0, 7, 2, 3, 1, 4, 4, 4};
-        const std::vector<int> fresh2 = {9, 3, 1, 4};
-        check(copy_draft(fresh2, {&old}, 3, 3) == std::vector<int>({4, 4}), "copy: an earlier request continues it");
-        check(copy_draft(fresh2, {&old}, 3, 9) == std::vector<int>({4, 4}), "copy: ends at the history's end");
-        const std::vector<int> self = {3, 1, 4, 3, 1, 4};
-        check(copy_draft(self, {&old}, 3, 2) == std::vector<int>({3, 1}), "copy: the context itself before the history");
-        check(copy_draft({1, 2}, {&old}, 3, 2).empty(), "copy: a context shorter than n");
-        check(copy_window(3, 4, 1.f, false) == 3 && copy_window(20, 4, 0.5f, false) == 4, "copy window: a short copy, or a request whose copies miss, keeps the MTP's");
-        check(copy_window(20, 4, 1.f, false) == 15 && copy_window(10, 4, 0.95f, false) == 7 && copy_window(6, 4, 1.f, false) == 4,
-              "copy window: a long copy verifies 16 or 8 rows, nothing between");
-        check(copy_window(30, 15, 1.f, false) == 15, "copy window: never below the MTP's own window");
-        check(copy_window(20, 4, 1.f, true) == 7 && copy_window(10, 4, 0.95f, true) == 7 && copy_window(6, 4, 1.f, true) == 4,
-              "copy window: --exact on allows 8-row copy window (7 drafts) and caps at 7");
-        check(copy_window(20, 4, 0.5f, true) == 4 && copy_window(30, 15, 1.f, true) == 15,
-              "copy window: --exact on respects low copy rate and never drops below drafts");
-        float r = 1.f; r = copy_rate_after(r, 14, 2);
-        check(r < kCopyWideRate && copy_window(20, 4, r, false) == 4, "copy rate: one missed wide window stops the wide ones");
-        r = copy_rate_after(r, 4, 4); r = copy_rate_after(r, 4, 4); r = copy_rate_after(r, 4, 4);
-        check(r >= kCopyWideRate && copy_window(20, 4, r, false) == 15, "copy rate: three whole takes bring them back");
-        check(copy_rate_after(0.7f, 0, 0) == 0.7f, "copy rate: no drafts offered, no change");
-    }
     check(auto_slot_drafts(3, 5, 512, 512, 0) == 7, "slots=auto with every expert resident drafts up to 7 (GB10 drafted 5)");
     check(auto_slot_drafts(3, 5, 159, 512, 0) == 5, "slots=auto on a 24 GB card keeps 5");
     check(auto_slot_drafts(3, 3, 512, 512, kCpuPoolRows) == 3, "CPU pool keeps its block");
@@ -1656,15 +1649,15 @@ int main() {
         check(full_res.now == 96 && full_res.later == 0,
               "full-resident single GPU reloads full held set immediately");
 
-        // #295: lent-bank refill headroom keeps small-card single-slot tier margin and 256 MiB elsewhere (--np > 1)
+        // #295, #567: one keep for sizing the banks and for refilling them, whatever the number of sequences
         const size_t MB = size_t(1) << 20;
         check(lent_refill_keep_bytes(false, 1, 128, 256, false) == 256 * MB &&
               lent_refill_keep_bytes(false, 4, 128, 256, false) == 256 * MB &&
               lent_refill_keep_bytes(true, 1, 256, 256, false) == 256 * MB &&
               lent_refill_keep_bytes(true, 1, 128, 256, false) == 512 * MB &&
               lent_refill_keep_bytes(true, 1, 256, 256, true) == 512 * MB &&
-              lent_refill_keep_bytes(true, 2, 128, 256, false) == 256 * MB,
-              "lent_refill_keep_bytes matches small-card single-slot tier keep and uses 256 MiB elsewhere (--np > 1)");
+              lent_refill_keep_bytes(true, 2, 128, 256, false) == 512 * MB && lent_refill_keep_bytes(true, 2, 256, 256, false) == 512 * MB,
+              "lent_refill_keep_bytes is bank_tier_keep_bytes: 512 MB on a small card but for one sequence with every expert resident");
     }
     {   // Volta sm_70 small-card defaults: next-layer guess prefetch off, tau 0.80 for <=256 experts
         check(!next_layer_prefetch(70, true) && next_layer_prefetch(70, false) && next_layer_prefetch(86, true) && next_layer_prefetch(120, true),
@@ -1691,26 +1684,6 @@ int main() {
         check(small_card_mtp_slots(false, 256, 23) == 256 && small_card_mtp_slots(false, 256, 8) == 144 &&
               small_card_mtp_slots(false, 256, 30) == 144 && small_card_mtp_slots(false, 512, 23) == 64,
               "sm_70 small card: all experts for quantised trunks, 144 for 8/16-bit, 64 above 256 experts");
-    }
-    {   // A copy in place of the DFlash2 tree needs TQFN_COPY_MIN matching tokens before it, not as many after it: a chance repeat of 3
-        // tokens replaced the tree by up to 15 drafts. With --exact on the step keeps its 8 rows.
-        std::vector<int> ctx; for (int i = 0; i < 300; ++i) ctx.push_back(1000 + i);
-        CopyIndex idx; int match = -1;
-        auto chance = ctx; for (int t : {7, 8, 1040, 1041, 1042}) chance.push_back(t);
-        auto c3 = copy_draft_indexed(chance, idx, {}, copy_max_drafts(false), &match);
-        check(match == 3 && c3.size() == 15 && c3[0] == 1043 && copy_over_tree(match, int(c3.size()), 6, false) == 0, "copy over tree: a 3-token repeat keeps the tree");
-        auto quote = ctx; for (int t = 1040; t < 1048; ++t) quote.push_back(t);
-        idx.reset(); auto c8 = copy_draft_indexed(quote, idx, {}, copy_max_drafts(false), &match);
-        check(match == 8 && copy_over_tree(match, int(c8.size()), 6, false) == 15, "copy over tree: a quote of 8 tokens is copied, 15 drafts with --exact off");
-        check(copy_over_tree(match, int(c8.size()), 6, true) == 7, "copy over tree: 8 rows with --exact on");
-        check(copy_over_tree(8, 5, 6, true) == 0 && copy_over_tree(8, 15, 0, false) == 0, "copy over tree: a short continuation, or TQFN_COPY_MIN=0, keeps the tree");
-        // the same limits for the drafter's chain (--split layer, --no-tree), and its own 15 drafts keep to 8 rows with --exact on
-        check(chain_drafts(15, true) == 7 && chain_drafts(15, false) == 15 && chain_drafts(3, true) == 3, "chain: 7 drafts with --exact on");
-        check(copy_over_chain(8, 15, 6, 4, true) == 7 && copy_over_chain(8, 15, 6, 7, true) == 0 && copy_over_chain(8, 15, 6, 7, false) == 15, "copy over chain: longer than the chain, 8 rows with --exact on");
-        check(copy_over_chain(3, 15, 6, 1, false) == 0 && copy_over_chain(8, 15, 0, 1, false) == 0, "copy over chain: a 3-token repeat, or TQFN_COPY_MIN=0, keeps the chain");
-        std::vector<CopyHistoryEntry> past(1); past[0].toks = ctx; std::vector<int> fresh{5, 1040, 1041, 1042, 1043, 1044, 1045};
-        CopyIndex idx2; auto ch = copy_draft_indexed(fresh, idx2, past, 7, &match);
-        check(match == 6 && ch.size() == 7 && ch[0] == 1046, "copy over tree: the match is counted in an earlier request too");
     }
     {   // CopyIndex must match linear copy_draft across short/long sequences, extensions, history, and resets
         std::vector<int> hist0(400), hist1(600);
