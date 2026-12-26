@@ -554,6 +554,15 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         tqserve::finish(tok, sreq, stop_ids, sres);
         CHECK(sres.tool_calls.empty() && sres.finish_reason == "stop" && sres.text.find("STOP") == std::string::npos);
 
+        // The same reply without an end of its own, at the token limit: the stop text came first.
+        std::vector<uint32_t> stop_cut;
+        add_call(stop_cut, "", "before STOP after");
+        auto lreq = sreq;
+        lreq.max_tokens = uint32_t(stop_cut.size());
+        tqserve::DecodeResult lres;
+        tqserve::finish(tok, lreq, stop_cut, lres);
+        CHECK(lres.tool_calls.empty() && lres.finish_reason == "stop");
+
         // Muse: the client's stop text, or the engine out of K / V pages, inside a call: it does not run and leaves no markup.
         auto & so = tqserve::serve_options();
         const auto saved = so;

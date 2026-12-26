@@ -539,9 +539,11 @@ void test_tool_stream_limit() {
         check(r.tool_calls.size() == 1 && r.text == "Hi.", "tool calls, muse: only the call's own closing tag is missing");
         r = parse("<atem:invoke name=\"ping\">", "stop");
         check(r.tool_calls.size() == 1 && r.tool_calls[0].arguments == "{}", "tool calls, muse: a call without parameters, closing tag missing");
-        for (const std::string cut : {all, std::string("< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">all</ parameter>\n")}) {
+        for (const std::string cut : {all, std::string("< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">all</ parameter>\n"),
+                                     std::string("<function=write>\n<parameter=text>\nall\n</parameter>\n"),
+                                     std::string("<function=write>\n<parameter=text>\nfoo </function> bar")}) {
             r = parse("Hi. " + cut, "stop", true);
-            check(r.tool_calls.empty() && r.text == "Hi." && r.finish_reason == "stop", "tool calls: the client's stop text between two parameters: the call does not run");
+            check(r.tool_calls.empty() && r.text == "Hi." && r.finish_reason == "stop", "tool calls: the client's stop text inside a call: the call does not run: " + cut);
         }
         const std::string literal = "<function=write>\n<parameter=text>\nfoo </function> bar";
         r = parse("Hi. " + literal, "length");

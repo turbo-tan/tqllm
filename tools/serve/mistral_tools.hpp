@@ -103,18 +103,15 @@ inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokeni
         }
         std::string name = mistral_trim(name_raw);
         if (name.empty()) {  // a call of nothing: text as well
-            if (!finished) {
-                out.truncated = true;
-                break;
-            }
             const std::string seg_text = tokenizer.decode({args_pos + 1, next_tc});
-            if (mistral_find_earliest_stop(seg_text, stops) != std::string::npos) {
-                out.stop_hit = true;
-                break;
+            if (mistral_find_earliest_stop(seg_text, stops) != std::string::npos) out.stop_hit = true;
+            else if (!finished) out.truncated = true;
+            else {
+                prose += seg_text;
+                cur = next_tc;
+                continue;
             }
-            prose += seg_text;
-            cur = next_tc;
-            continue;
+            break;
         }
 
         std::string args_raw = tokenizer.decode({args_pos + 1, next_tc});

@@ -1376,12 +1376,13 @@ inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std
         return;
     }
     size_t at = first_fn;
-    const bool cut = r.finish_reason == "length";
+    const bool cut = r.finish_reason == "length" || r.at_stop_text;
     std::string left;
     bool open = false;
     while ((at = r.text.find("<function=", at)) != std::string::npos) {
         const auto [end, unclosed] = qwen_call_end(r.text, at);
-        // half a call: a parameter that nothing ends, or cut by the token limit (then the last </function> may be text as well)
+        // half a call: a parameter that nothing ends, or cut by the token limit or the client's stop text
+        // (then the last </function> may be text as well)
         const bool last = end == std::string::npos || r.text.find("<function=", end) == std::string::npos;
         if ((cut && last && (unclosed || end == std::string::npos)) || (unclosed && end == std::string::npos)) {
             left += r.text.substr(at);
