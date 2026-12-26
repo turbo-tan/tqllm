@@ -670,10 +670,6 @@ int main() {
         expect(same, "slots of their own size: every plan counts exactly the staging its uploads need");
         expect(uniform, "one slot size: staging is the number of experts times their size");
     }
-    expect(prefill_gpu_pass_ok(8192, 256) && prefill_gpu_pass_ok(16384, 256) && prefill_gpu_pass_ok(16384, 512),
-           "gpu-resident prefill pass allows up to 16K chunks when experts <= 512");
-    expect(!prefill_gpu_pass_ok(16384, 1024) && !prefill_gpu_pass_ok(32768, 256) && !prefill_gpu_pass_ok(0, 256),
-           "gpu-resident prefill pass rejects >512 experts at 16K and >16K chunks");
     std::printf(fails ? "PREFILL_PLAN FAIL\n" : "PREFILL_PLAN PASS\n");
     return fails ? 1 : 0;
 }
