@@ -1125,6 +1125,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
             attach_and_release_prompt_images(model, images);
             slot_started = true;
             model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
+            result.cached_tokens = std::min<uint32_t>(model.prompt_reused(result.cached_tokens), result.prompt_tokens);
         } catch (const tqllm::PrefillCancelled &) {
             finish_cancelled(&model, req, result, true);
             return result;
@@ -1898,6 +1899,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
         attach_and_release_prompt_images(model, images);
         slot_started = true;
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
+        result.cached_tokens = std::min<uint32_t>(model.prompt_reused(result.cached_tokens), result.prompt_tokens);
     } catch (const tqllm::PrefillCancelled &) {
         finish_cancelled(&model, req, result, true);
         return result;

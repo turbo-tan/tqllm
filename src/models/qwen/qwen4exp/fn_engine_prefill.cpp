@@ -534,6 +534,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         } else if (split) DecodeModel::split_min(*split, &ok);
         if (!ok) { std::fprintf(stderr, "tqllm: prompt cache: the kept K/V cannot grow to this request: the prompt is read afresh\n"); P0 = 0; }
     }
+    reused_ = P0;
     size_t seq_rows = (f_.cp->run.kv_unified && slots_.size() > 1)
                           ? (P0 ? size_t(S().model_->kv_capacity)
                                 : std::min<size_t>(size_t(slot_context()), ((prompt.size() + reserve + 64) + 511) / 512 * 512))

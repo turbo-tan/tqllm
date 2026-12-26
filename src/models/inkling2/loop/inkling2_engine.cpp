@@ -117,6 +117,7 @@ public:
             m_.reset();
         }
     }
+    int64_t prompt_reused() const override { return int64_t(reuse_.reused); }  // 0 when the snapshot could not be restored
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override {
         if (np_ > 1) return 0;
         return s == 0 ? reuse_.prefix_reuse(prompt) : 0;

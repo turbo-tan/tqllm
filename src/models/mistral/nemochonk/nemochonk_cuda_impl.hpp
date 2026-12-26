@@ -392,6 +392,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     void spec_abort(int) override;
     void spec_stop() override { generation_limit = uint32_t(generated.size()); }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override;
+    int64_t prompt_reused() const override { return reused_; }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt,
                           const std::vector<PromptImage> & images) const override;
     void set_prompt_images(const std::vector<PromptImage> & images) override;
@@ -456,6 +457,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     const int pf_chunk;
     const bool mtp_enabled;
     const bool prompt_cache_on;
+    int64_t reused_ = -1;  // prompt_reused()
     const int prefill_int8_opt;
     int owner_dev = 0;
     const NemoChonkDenseQuant dense_quant_mode = NemoChonkDenseQuant::Off;
