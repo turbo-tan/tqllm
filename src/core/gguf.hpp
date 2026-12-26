@@ -198,6 +198,7 @@ struct GgufFile {
 
     double num(const std::string & key) const;
     double num(const std::string & key, double fallback) const;
+    uint64_t count(const std::string & key, uint64_t fallback, uint64_t most = uint64_t(1) << 53) const;  // a whole number from 0 to `most`
     // String KV (e.g. general.architecture). Throws when the key is absent or is not a string;
     // `has` lets a caller branch on presence instead of catching.
     std::string str(const std::string & key) const;

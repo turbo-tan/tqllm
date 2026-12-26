@@ -10,8 +10,8 @@ namespace tqllm {
 void hf_map_minimax_m3(const HfFolder & h, GgufFile & f) {
     const std::string A = "minimax-m3.";
     auto key = [&](const std::string & k, double v) { f.kv[A + k].num = v; };
-    const int L = int(h.num("num_hidden_layers"));
-    const uint64_t E = uint64_t(h.num("num_local_experts")), vocab = uint64_t(h.num("vocab_size"));
+    const int L = h.count("num_hidden_layers");
+    const uint64_t E = h.count("num_local_experts"), vocab = h.count("vocab_size");
     f.kv["general.name"].str = "MiniMax-M3.1-Flash";
     key("block_count", L);
     key("context_length", h.num("max_position_embeddings"));
@@ -35,7 +35,7 @@ void hf_map_minimax_m3(const HfFolder & h, GgufFile & f) {
     key("swiglu_limit", h.num("swiglu_limit"));
     key("vocab_size", double(vocab));
     if (const Json * sa = h.section("sparse_attention_config")) {
-        auto sk = [&](const char * k) { return sa->get(k) ? sa->get(k)->num : 0.0; };
+        auto sk = [&](const char * k) { return sa->get(k) ? hf_number(*sa->get(k), k) : 0.0; };
         key("indexer.head_count", sk("sparse_num_index_heads"));
         key("indexer.key_length", sk("sparse_index_dim"));
         key("indexer.top_k_blocks", sk("sparse_topk_blocks"));

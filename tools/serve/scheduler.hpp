@@ -140,10 +140,11 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stop_) throw std::runtime_error("server shutting down");
-            tasks_.push_back([task] { (*task)(); });
+            tasks_.push_back([task = std::move(task)] { (*task)(); });  // the queue owns it: dropped at shutdown, its caller wakes
         }
         wake_.notify_all();
-        return result.get();
+        try { return result.get(); }
+        catch (const std::future_error &) { throw std::runtime_error("server shutting down"); }
     }
     double prefill_tps() { std::lock_guard<std::mutex> lock(mutex_); return prefill_tps_.v; }
     // a kept conversation this box lent to another (state fetch): the routing estimate no longer counts it here
@@ -653,6 +654,7 @@ private:
                             j->done = true;
                         }
                     done_.notify_all();
+                    tasks_.clear();
                     return;
                 }
                 int busy = 0;

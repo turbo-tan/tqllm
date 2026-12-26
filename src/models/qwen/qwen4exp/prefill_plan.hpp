@@ -304,6 +304,19 @@ inline PrefillChoice prefill_choice(const PrefillShape & s, const PrefillTuningF
     return c;
 }
 
+// The turn grid sets a chat prompt's selection block, and it can be larger than the one its chunk was fitted with (#542: chunk
+// 8192 fitted with block 512, planned with 2048: 5607 MB of the 5550 there were). The largest chunk from `chunk` down
+// that fits `room` with that block; 0: none does. A prompt that one chunk holds keeps it: its plan is sized to its own rows
+// later (7,014 tokens: 2703 MB, in chunks of 6144 it takes 4970 MB and every bank, first token 3.7 s instead of 2.6 s).
+inline int chunk_for_block(const PrefillShape & s, const PrefillTuningFn & tune_for, int prompt_tokens, size_t room, size_t mtp_bytes,
+                           int chunk, int block, int min_chunk) {
+    if (prompt_tokens <= chunk) return chunk;
+    for (;; chunk = std::max(min_chunk, int(size_t(chunk) * 7 / 8 / 1024 * 1024))) {
+        if (prefill_plan(s, tune_for(chunk, block), prompt_tokens, 0).need <= room + mtp_bytes) return chunk;
+        if (chunk <= min_chunk) return 0;
+    }
+}
+
 struct ResidentNoBorrowChoice { int chunk = 0; PrefillPlan plan{}; };
 inline ResidentNoBorrowChoice pick_resident_no_borrow_chunk(
     const PrefillShape & s, int prompt_tokens, size_t free_bytes, int current_chunk, int min_chunk,
@@ -362,6 +375,11 @@ inline PlanRoom room_in_hand(const PrefillShape & s, size_t free_bytes, size_t m
     const size_t apart = mtp_bank + prefill_scratch_bytes(s, 0);
     PlanRoom r; r.have = r.room = (free_bytes > apart ? free_bytes - apart : 0) + mtp;
     return r;
+}
+// A short plan is made again on the memory in hand when nothing else runs, however many slots the server has. Beside running
+// requests it is not: tqserve puts the request back in its queue (tools/serve/admission.hpp), and they give memory back.
+inline bool plan_again_in_hand(int others_running, bool split, bool expert_helper) {
+    return others_running == 0 && !split && !expert_helper;
 }
 // What the user reads when even that plan does not fit. `start`: the bytes a plan could use when the server started.
 inline std::string plan_short_message(size_t need, size_t free_bytes, size_t start) {
