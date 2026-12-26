@@ -937,7 +937,7 @@ public:
     // the copy the greedy token's 16 candidates come from; null: the head runs whole. TQLLM_DEBUG=head_full: always whole (speed comparison)
     const DraftHeadU4h * choosing_copy(const Resident & r) const {
         static const bool full = tqllm::debug_on("head_full");
-        if (full || !tqllm::head_shortlist_ok(head_rescore_fmt(r.m) == 6, run.exact)) return nullptr;
+        if (full || head_choice_off_ || !tqllm::head_shortlist_ok(head_rescore_fmt(r.m) == 6, run.exact)) return nullptr;
         return dfl_verify_k3_ ? dfl_verify_k3_.get() : dfl_head_u4h_.get();
     }
     bool head_argmax_uses_topk16() const {
@@ -1161,8 +1161,7 @@ public:
     // with neither, a Q5_K head gets no copies
     mutable size_t head_keep_ = 0;
     // a Q5_K head's copies (head_copies) and the largest build step fit beside that reserve
-    bool q5_head_fits(bool drafts, size_t keep_free = 0) const {
-        const auto want = tqllm::head_copies(true, run.exact, drafts, draft_vocab() != nullptr);
+    bool q5_head_fits(const tqllm::HeadCopies & want, size_t keep_free = 0) const {
         if (!want.choose && !want.whole && !want.shortlist) return false;
         const size_t V = size_t(file("output.weight").file().tensors.at("output.weight").ne[1]), H = size_t(config.hidden);
         const auto copy = [&](size_t rows, size_t row_bytes) { return (rows + 15) / 16 * 16 * row_bytes; };
@@ -1176,12 +1175,12 @@ public:
         if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || !tqllm::has_mma_m16n8()) return;
         if (config.hidden % 256) return;
         const auto & f = file("output.weight"); const auto & t = f.file().tensors.at("output.weight");
-        if (t.type != GGML_Q6_K && !(t.type == GGML_Q5_K && q5_head_fits(false, keep_free))) return;
+        const char * env = std::getenv("TQFN_VERIFY_HEAD");
+        if (head_choice_off_ || (env && std::string_view(env) == "0")) return;
+        const bool use_k3 = !env || std::string_view(env) != "u4h";
+        if (t.type != GGML_Q6_K && !(t.type == GGML_Q5_K && q5_head_fits(tqllm::verify_head_copy(true, run.exact, use_k3), keep_free))) return;
         const int V = int(t.ne[1]), H = config.hidden;
         if (V <= 0 || int(t.ne[0]) != H) return;
-        const char * env = std::getenv("TQFN_VERIFY_HEAD");
-        if (env && std::string_view(env) == "0") return;
-        const bool use_k3 = !env || std::string_view(env) != "u4h";
         if (use_k3) { if (!dfl_verify_k3_) dfl_verify_k3_ = head_copy(V, nullptr, true, keep_free); }
         else { if (!dfl_head_u4h_) dfl_head_u4h_ = head_copy(V, nullptr, false, keep_free); }
     }
@@ -1196,15 +1195,27 @@ public:
         if (b) { ck(cudaDeviceSynchronize()); dfl_verify_k3_.reset(); }
         return b;
     }
+    // --split layer, several sequences: every rank picks the greedy tokens itself, so all choose from the same copy or none does.
+    // head_choice: this rank's copy; agree_head_choice gets the smallest and the largest value over the ranks.
+    mutable bool head_choice_off_ = false;
+    int head_choice() const {
+        if (!tqllm::head_shortlist_ok(file("output.weight").file().tensors.at("output.weight").type == GGML_Q5_K, run.exact)) return 0;
+        return dfl_verify_k3_ ? 2 : dfl_head_u4h_ ? 1 : 0;
+    }
+    void agree_head_choice(int least, int most) const {
+        if (tqllm::head_choice_agreed(least, most)) return;
+        head_choice_off_ = true; (void) release_verify_head();
+        std::fprintf(stderr, "tqllm: --split layer: not every rank has room for a fast copy of the output head; the head runs whole on all of them\n");
+    }
     void prepare_dfl_draft_head() const {
         if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || !tqllm::has_mma_m16n8()) return;
         if (config.hidden % 256) return;
         const auto & f = file("output.weight"); const auto & t = f.file().tensors.at("output.weight");
-        if (t.type != GGML_Q6_K && !(t.type == GGML_Q5_K && q5_head_fits(true))) return;
-        const int V = int(t.ne[1]), H = config.hidden;
-        if (V <= 0 || int(t.ne[0]) != H) return;
         const auto * ids = draft_vocab();
         const auto want = tqllm::head_copies(t.type == GGML_Q5_K, run.exact, true, ids != nullptr);
+        if (t.type != GGML_Q6_K && !(t.type == GGML_Q5_K && q5_head_fits(want))) return;
+        const int V = int(t.ne[1]), H = config.hidden;
+        if (V <= 0 || int(t.ne[0]) != H) return;
         if (want.whole && !dfl_head_u4h_) dfl_head_u4h_ = head_copy(V, nullptr, false);
         if (want.choose && !dfl_verify_k3_) dfl_verify_k3_ = head_copy(V, nullptr, true);
         if (want.shortlist && !dfl_short_u4h_) dfl_short_u4h_ = head_copy(int(ids->size()), ids, false);

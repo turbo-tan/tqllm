@@ -608,7 +608,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     };
     auto regrow_banks = [&] {
         const bool need_head = !f_.drafter && f_.cp->run.head_here() && !f_.cp->run.small_card &&
-                               f_.slots >= f_.cp->config.experts && f_.cp->verify_head_bytes() == 0;
+                               f_.slots >= f_.cp->config.experts && !f_.cp->head_choice_off_ && f_.cp->verify_head_bytes() == 0;
         const bool need_embd = gpu_embd_released_ && f_.slots >= f_.cp->config.experts && f_.cp->gpu_embd_bytes() == 0;
         const bool any_gather = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
         // a short prompt on the kept buffers (under the 256 tokens that count as a long prompt below) needs none of this memory;

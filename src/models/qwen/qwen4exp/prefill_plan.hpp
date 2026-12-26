@@ -128,12 +128,18 @@ inline size_t head_build_scratch(size_t rows, size_t hidden, size_t q_row) {
 // stand outside the 16, so with --exact on a Q5_K head always runs whole. (Q6_K heads use the copy in both modes, as before.)
 inline bool head_shortlist_ok(bool q5, bool exact) { return !(q5 && exact); }
 // Which copies of the head to build. choose: the 3-bit one the greedy token is picked from. whole / shortlist: 4-bit, for the DFlash2 drafts,
-// which are checked and so cannot change the text; the whole one is also the choice's second best, so without a choice only the one the drafts read.
+// which are checked and so cannot change the text: only the one they read (the shortlist's when there is a draft vocabulary).
 struct HeadCopies { bool choose, whole, shortlist; };
 inline HeadCopies head_copies(bool q5, bool exact, bool drafts, bool draft_vocab) {
-    const bool pick = head_shortlist_ok(q5, exact);
-    return {pick, drafts && (pick || !draft_vocab), drafts && draft_vocab};
+    return {head_shortlist_ok(q5, exact), drafts && !draft_vocab, drafts && draft_vocab};
 }
+// The copy the greedy token is picked from without a drafter: the 3-bit one, or the 4-bit one (TQFN_VERIFY_HEAD=u4h, about three times as large).
+inline HeadCopies verify_head_copy(bool q5, bool exact, bool k3) {
+    const bool pick = head_shortlist_ok(q5, exact);
+    return {pick && k3, pick && !k3, false};
+}
+// least / most: the smallest and the largest of the ranks' copies (0 none, 1 the 4-bit one, 2 the 3-bit one)
+inline bool head_choice_agreed(int least, int most) { return least == most; }
 // A head copy that finds no room is left out (the head then runs from the file's own weights); any other error stays an error.
 // clear: takes back the device's pending error, so that the next check does not trip over it.
 template<class F, class C> auto head_copy_or_none(F build, C clear) -> decltype(build()) {

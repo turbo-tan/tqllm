@@ -1052,7 +1052,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                   tqllm::device_free_bytes() >
                       tqllm::flashnext::dfl_draft_head_free_floor(int(slots_.size()), keep_dfl_head, size_t(768) << 20))
                   checkpoint.prepare_dfl_draft_head();
-              if (checkpoint.has_dfl_head_fast(checkpoint.draft_vocab() != nullptr))
+              int fast = checkpoint.has_dfl_head_fast(checkpoint.draft_vocab() != nullptr) ? 1 : 0;
+              if (run.split && slots_.size() > 1) DecodeModel::split_min(*run.split, &fast);  // every rank drafts: all from the same head
+              if (fast)
                   f.drafter->set_head_topk([cp = &checkpoint](const __nv_bfloat16 * x, int n, float * vals, uint32_t * idx, void * scr, cudaStream_t s) {
                       cp->draft_head_topk16_bf16(x, n, vals, idx, scr, s);
                   });
@@ -1095,6 +1097,11 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           // --split layer: each rank keeps the slots its card holds (placement only); the draft count sets every forward's
           // rows, so all ranks take the smallest
           if (run.split) {
+              if (slots_.size() > 1) {  // every rank picks the greedy tokens (no head_only)
+                  int least = checkpoint.head_choice(), most = -least;
+                  DecodeModel::split_min(*run.split, &least); DecodeModel::split_min(*run.split, &most);
+                  checkpoint.agree_head_choice(least, -most);
+              }
               const int mine = f.drafts; DecodeModel::split_min(*run.split, &f.drafts);
               std::fprintf(stderr, "tqllm: --split layer: %d expert slots per layer here, %d drafts on every rank (this rank: %d)\n", f.slots, f.drafts, mine);
           }

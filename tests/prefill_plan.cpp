@@ -219,8 +219,14 @@ int main() {
     //    ... but the copies the drafts read stay: drafts are checked
     const auto copies = [](bool q5, bool exact, bool drafts, bool vocab) { const auto c = head_copies(q5, exact, drafts, vocab); return int(c.choose) * 100 + int(c.whole) * 10 + int(c.shortlist); };
     expect(copies(true, true, true, true) == 1 && copies(true, true, true, false) == 10 && copies(true, true, false, true) == 0, "Q5_K, exact on: only what the drafts read");
-    expect(copies(true, false, true, true) == 111 && copies(true, false, true, false) == 110 && copies(true, false, false, true) == 100, "Q5_K, exact off: the choice and the drafts");
-    expect(copies(false, true, true, true) == 111 && copies(false, true, false, false) == 100, "Q6_K: the same in both modes");
+    expect(copies(true, false, true, true) == 101 && copies(true, false, true, false) == 110 && copies(true, false, false, true) == 100, "Q5_K, exact off: the choice and the drafts");
+    expect(copies(false, true, true, true) == 101 && copies(false, true, false, false) == 100, "Q6_K: the same in both modes");
+    //    ... no whole 4-bit copy that nobody reads: with a draft vocabulary the drafts read the shortlist's
+    //    Without a drafter the room asked for is that of the copy that gets built (TQFN_VERIFY_HEAD=u4h: the 4-bit one)
+    const auto one = [](bool q5, bool exact, bool k3) { const auto c = verify_head_copy(q5, exact, k3); return int(c.choose) * 100 + int(c.whole) * 10 + int(c.shortlist); };
+    expect(one(true, false, true) == 100 && one(true, false, false) == 10 && one(true, true, true) == 0 && one(true, true, false) == 0, "one copy, the kind that is built");
+    //    --split layer, several sequences: a copy on one rank only would pick other tokens there
+    expect(head_choice_agreed(2, 2) && head_choice_agreed(0, 0) && !head_choice_agreed(0, 2) && !head_choice_agreed(1, 2), "the ranks choose from the same copy or from none");
 
     //    Mixer rows of two tensors in one launch: only where each row keeps its own sums
     expect(mixer_rows_join(1, 256, false) && mixer_rows_join(64, 256, false) && !mixer_rows_join(65, 256, false) && !mixer_rows_join(0, 256, false), "1 to 64 rows join");
