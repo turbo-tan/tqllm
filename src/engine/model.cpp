@@ -117,6 +117,10 @@ uint32_t Model::prefix_reuse(int slot, const std::vector<uint32_t> & prompt) con
 uint32_t Model::prefix_reuse(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const {
     return impl_->e->prefix_reuse(slot, prompt, images);
 }
+uint32_t Model::prompt_reused(uint32_t forecast) const {
+    const int64_t n = impl_->e->prompt_reused();
+    return n < 0 ? forecast : uint32_t(n);
+}
 bool Model::share_kept(int slot, const std::vector<uint32_t> & prompt) { select_slot(slot); return impl_->e->share_kept(prompt); }
 bool Model::share_kept(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) {
     select_slot(slot);

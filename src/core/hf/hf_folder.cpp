@@ -758,7 +758,20 @@ bool HfFolder::has_fitq2_packed(const std::string & module) const {
 std::string HfFolder::architecture() const {
     return hf_root_arch(root_);
 }
-double HfFolder::num(const char * key) const { return need(*cfg_, key).num; }
+int hf_whole(double v, const std::string & key, int least) {
+    if (!(v >= least && v <= 16777216.0) || v != std::floor(v))
+        throw std::runtime_error("hf: config '" + key + "' must be a whole number from " + std::to_string(least) + " to 16777216");
+    return int(v);
+}
+double hf_number(const Json & v, const std::string & key) {
+    if (v.kind != Json::Number || !std::isfinite(v.num)) throw std::runtime_error("hf: config '" + key + "' must be a number");
+    return v.num;
+}
+uint64_t hf_dim(const SafeTensor & t, size_t i) {
+    if (i >= t.shape.size()) throw std::runtime_error("hf: a tensor in " + t.file + " has " + std::to_string(t.shape.size()) + " dimensions, expected at least " + std::to_string(i + 1));
+    return t.shape[i];
+}
+double HfFolder::num(const char * key) const { return hf_number(need(*cfg_, key), key); }
 const Json * HfFolder::section(const char * key) const {
     const Json * v = cfg_->get(key);
     return v && v->kind == Json::Object ? v : nullptr;
@@ -774,21 +787,24 @@ const SafeTensor & HfFolder::at(const std::string & n) const {
 GgufTensor HfFolder::matrix(const std::string & m, const HfBlockOrder & rows, const HfBlockOrder & cols) const {
     GgufTensor base = matrix(m);
     if (rows.order.empty() && cols.order.empty()) return base;
-    if (gguf_is_fitq2(base.type)) {
-        auto check_fitq2_order = [&](const HfBlockOrder & o, uint64_t extent) {
+    if (gguf_is_fitq2(base.type) || base.type == GGML_X3) {  // whole 128-blocks (the Hadamard blocks) inside the matrix
+        const std::string what = (base.type == GGML_X3 ? "hf: exl3 " : "hf: fitq2 ") + m;
+        auto check_order = [&](const HfBlockOrder & o, uint64_t extent) {
             if (o.order.empty()) return;
             if (o.block == 0 || (o.block % 128u) != 0 || (o.offset % 128u) != 0)
-                throw std::runtime_error("hf: fitq2 " + m + ": reordered blocks must align to 128");
+                throw std::runtime_error(what + ": reordered blocks must align to 128");
             if (o.offset > extent || o.order.size() > (extent - o.offset) / o.block)
-                throw std::runtime_error("hf: fitq2 " + m + ": block order exceeds tensor extent");
+                throw std::runtime_error(what + ": block order exceeds tensor extent");
             const uint64_t nblk = (extent - o.offset) / o.block;
             for (uint32_t idx : o.order) {
                 if (uint64_t(idx) >= nblk)
-                    throw std::runtime_error("hf: fitq2 " + m + ": block order index out of range");
+                    throw std::runtime_error(what + ": block order index out of range");
             }
         };
-        check_fitq2_order(rows, base.ne[1]);
-        check_fitq2_order(cols, base.ne[0]);
+        check_order(rows, base.ne[1]);
+        check_order(cols, base.ne[0]);
+    }
+    if (gguf_is_fitq2(base.type)) {
         auto make_base = std::move(base.make);
         base.make = [make_base = std::move(make_base), rows, cols] {
             return fitq::reorder_fitq2_payload(make_base(), rows.order, rows.block, rows.offset,
@@ -811,11 +827,8 @@ GgufTensor HfFolder::matrix(const std::string & m, const HfBlockOrder & rows, co
             return base;
         }
         const auto & w = at(m + ".weight");
-        return values(m + ".weight", type_of(w), {w.shape[0], w.shape[1]}, nullptr, rows);
+        return values(m + ".weight", type_of(w), {hf_dim(w, 0), hf_dim(w, 1)}, nullptr, rows);
     }
-    for (const HfBlockOrder * o : {&rows, &cols})
-        if (!o->order.empty() && (o->block % 128 || o->offset % 128))
-            throw std::runtime_error("hf: exl3 " + m + ": reordered blocks must be whole 128-blocks (the Hadamard blocks)");
     const uint64_t cols_n = base.ne[0], rows_n = base.ne[1];
     const auto & tr = at(m + ".trellis");
     const uint64_t kt = cols_n / 16, nt = rows_n / 16, words = tr.shape[2], tile = words * 2;
@@ -1285,6 +1298,7 @@ bool post_processor_adds_bos(const Json * pp, const std::string & bos_str) {
 }
 
 void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, const fitq::File * fitq) const {
+    if (vocab > (uint64_t(1) << 24)) throw std::runtime_error("hf: invalid vocab_size " + std::to_string(vocab));  // sizes the tables below
     auto read = [&](const char * name) { return hf_read_sidecar(dir_, fitq, name); };
     std::vector<std::string> tokens(vocab);
     std::vector<double> types(vocab, 5);  // unused
@@ -1298,10 +1312,15 @@ void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, 
         const std::string tj = read("tokenizer.json"), cj = read("tokenizer_config.json");
         const Json t = Parser(tj).parse();
         c = Parser(cj).parse();
+        auto token_id = [&](const Json & v) {  // an id past the config's vocab_size is left out
+            const double id = hf_number(v, "tokenizer.json id");
+            if (id < 0 || id != std::floor(id)) throw std::runtime_error("hf: a token id in tokenizer.json is not a whole number");
+            return id < double(vocab) ? size_t(id) : size_t(vocab);
+        };
         for (const auto & [piece, id] : need(need(t, "model"), "vocab").obj)
-            if (size_t(id.num) < vocab) { tokens[size_t(id.num)] = piece; types[size_t(id.num)] = 1; }
+            if (const size_t i = token_id(id); i < vocab) { tokens[i] = piece; types[i] = 1; }
         for (const auto & a : need(t, "added_tokens").arr) {
-            const size_t i = size_t(need(a, "id").num);
+            const size_t i = token_id(need(a, "id"));
             if (i >= vocab) continue;
             tokens[i] = need(a, "content").str;
             const Json * sp = a.get("special");
@@ -1518,6 +1537,9 @@ Affine affine_of(const HfFolder & h, const std::string & m) {
     if (ws.size() == 3) { a.experts = ws[0]; a.rows = ws[1]; a.cols = ws[2] * 8; }
     else if (ws.size() == 2) { a.rows = ws[0]; a.cols = ws[1] * 8; }
     else throw std::runtime_error("hf: " + m + ".weight rank");
+    uint64_t words = a.w.bytes / 4;  // the shape is checked against the stored bytes by division: a product could wrap
+    for (const uint64_t d : ws) { if (d == 0 || words % d) throw std::runtime_error("hf: " + m + ".weight: shape and size differ"); words /= d; }
+    if (words != 1 || a.w.bytes % 4 || a.cols % 32) throw std::runtime_error("hf: " + m + ".weight: shape and size differ, or a column group is cut");
     if (a.s.bytes != a.experts * a.rows * (a.cols / 32) * 2 || a.b.bytes != a.s.bytes)
         throw std::runtime_error("hf: " + m + ": only group 32 is read as Q4_1 (scales " + std::to_string(a.s.bytes) + " bytes)");
     return a;
@@ -1626,7 +1648,7 @@ GgufTensor HfFolder::nvfp4_experts(const std::string & m, uint64_t row0, uint64_
     const SafeTensor w = at(m), sc = at(m + "_scale"), amax = at(m + "_amax"), den = at(m + "_outer_scale_denominator");
     if (w.dtype != "U8" || sc.dtype != "F8_E4M3" || amax.dtype != "F32" || den.dtype != "F32" || den.bytes != 4)
         throw std::runtime_error("hf: " + m + " is not a modelopt NVFP4 expert stack");
-    const ExpertRows r = expert_rows(w, w.shape[2] * 2, row0, stride, nrows, m);
+    const ExpertRows r = expert_rows(w, hf_dim(w, 2) * 2, row0, stride, nrows, m);
     if (r.cols % 128 || sc.shape.size() != 3 || sc.shape[2] * 16 != r.cols || sc.shape[1] != r.rows || amax.bytes != r.experts * 4)
         throw std::runtime_error("hf: " + m + " NVFP4 scale shapes");
     const uint64_t nb = r.cols / 128, per = r.nrows * nb * 76;
@@ -1658,7 +1680,7 @@ GgufTensor HfFolder::nvfp4_experts(const std::string & m, uint64_t row0, uint64_
 GgufTensor HfFolder::mxfp8_experts(const std::string & m, uint64_t row0, uint64_t stride, uint64_t nrows) const {
     const SafeTensor w = at(m), sc = at(m + "_scale");
     if (w.dtype != "F8_E4M3" || sc.dtype != "U8") throw std::runtime_error("hf: " + m + " is not an MXFP8 expert stack");
-    const ExpertRows r = expert_rows(w, w.shape[2], row0, stride, nrows, m);
+    const ExpertRows r = expert_rows(w, hf_dim(w, 2), row0, stride, nrows, m);
     if (r.cols % 32 || sc.shape.size() != 3 || sc.shape[1] != r.rows || sc.shape[2] * 32 != r.cols)
         throw std::runtime_error("hf: " + m + " MXFP8 scale shapes (one E8M0 per 32 along a row)");
     const uint64_t rb = r.cols + r.cols / 32, per = r.nrows * rb;
@@ -1770,6 +1792,7 @@ GgufTensor HfFolder::mxfp4_expert_list(const std::vector<std::string> & modules)
 GgufTensor HfFolder::q4_rows(const std::vector<std::string> & ms) const {
     auto as = std::make_shared<std::vector<Affine>>(); auto starts = std::make_shared<std::vector<uint64_t>>();
     uint64_t rows = 0;
+    if (ms.empty()) throw std::runtime_error("hf: a row-gathered table without parts");
     for (const auto & m : ms) {
         as->push_back(affine_of(*this, m));
         if (as->back().cols != as->front().cols || as->back().experts != 1) throw std::runtime_error("hf: row concat shapes");
@@ -1778,8 +1801,9 @@ GgufTensor HfFolder::q4_rows(const std::vector<std::string> & ms) const {
     const uint64_t cols = as->front().cols;
     GgufTensor t; t.type = GGML_Q4_1; t.ne = {cols, rows}; t.bytes = rows * (cols / 32) * kQ41;
     auto maps = shard_maps();
-    t.gather = [as, starts, maps, cols](const std::vector<uint64_t> & want, float * out) {
+    t.gather = [as, starts, maps, cols, rows](const std::vector<uint64_t> & want, float * out) {
         for (size_t i = 0; i < want.size(); ++i) {
+            if (want[i] >= rows) throw std::runtime_error("hf: row " + std::to_string(want[i]) + " of a table with " + std::to_string(rows) + " rows");
             const size_t k = size_t(std::upper_bound(starts->begin(), starts->end(), want[i]) - starts->begin()) - 1;
             const Affine & a = (*as)[k];
             affine_rows_f32(a, maps->at(a.w), maps->at(a.s), maps->at(a.b), want[i] - (*starts)[k], 1, out + i * cols);
@@ -1811,7 +1835,9 @@ GgufTensor HfFolder::dequant(const std::string & m, uint32_t type, const BlockOr
     GgufTensor t; t.type = type;
     if (affine4(m)) {
         const Affine a = affine_of(*this, m);
-        const uint64_t n = nrows ? nrows : a.rows - row0;
+        if (row0 >= a.rows || nrows > a.rows - row0)  // the config names the rows
+            throw std::runtime_error("hf: " + m + ".weight has " + std::to_string(a.rows) + " rows, asked for " + std::to_string(nrows) + " from " + std::to_string(row0));
+        const uint64_t n = nrows ? nrows : a.rows - row0;  // the size of the result cannot wrap: at most 8 times the stored bytes
         t.ne = {a.cols, n}; t.bytes = a.cols * n * es;
         t.make = [a, rows, row0, n, type, es] {
             const auto w = safetensors_read(a.w), s = safetensors_read(a.s), b = safetensors_read(a.b);
@@ -1827,6 +1853,7 @@ GgufTensor HfFolder::dequant(const std::string & m, uint32_t type, const BlockOr
     }
     const auto & s = at(m + ".weight");
     if (s.shape.size() != 2) throw std::runtime_error("hf: " + m + ".weight is not a matrix");
+    if (row0 || (nrows && nrows != s.shape[0])) throw std::runtime_error("hf: " + m + ".weight: a range of rows is only read from a 4-bit matrix");
     return values(m + ".weight", type, {s.shape[0], s.shape[1]}, nullptr, rows);
 }
 

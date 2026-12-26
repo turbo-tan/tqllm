@@ -3,6 +3,7 @@
 // Flash-Next decode rules (no CUDA): the F39 verify path choice, the F38 slots=auto keep, the adaptive draft stop.
 #include "models/qwen/qwen4exp/reply_step.hpp"
 #include "models/qwen/qwen4exp/decode_rules.hpp"
+#include "models/qwen/qwen4exp/memory_plan.hpp"
 #include "models/qwen/qwen4exp/prefill_plan.hpp"
 #include "experts/packed_span.hpp"
 #include "core/device_free.hpp"
@@ -282,8 +283,27 @@ int main() {
     check(slot_floor(70, 40, 157) == 64 && slot_floor(50, 40, 157) == 50, "floor never below 64, never above the target");
     check(verify_slot_min(5, 10) == 64 && verify_slot_min(3, 10) == 40, "verify floor: 6 rows x top-10 -> 64, 4 rows -> 40");
     check(slot_floor(57, 0, 57, verify_slot_min(3, 10)) == 40, "small card: a 57-slot layer can share down to 40");
-    check(slot_tiers(1, false), "one sequence: slot tiers, small cards included (12 GB refill left 4 of 48 layers without a bank)");
-    check(!slot_tiers(4, false) && !slot_tiers(1, true), "np > 1 or a keep override: no tiers");
+    check(slot_tiers(false), "slot tiers for any number of sequences, small cards included (12 GB refill left 4 of 48 layers without a bank)");
+    check(!slot_tiers(true), "a keep override: no tiers");
+    check(bank_floor_slots(1, 3, 10, 106, 256) == 40 && bank_floor_slots(1, 5, 10, 106, 256) == 64, "one sequence: the verify floor");
+    check(bank_floor_slots(2, 3, 10, 106, 256) == 80, "two sequences: 2 x 4 rows x 10 experts");
+    check(bank_floor_slots(4, 3, 10, 106, 256) == 90, "four sequences, 106 slots in the smallest bank: 3 active x 3 rows need the most");
+    check(bank_floor_slots(2, 3, 8, 160, 256, 16) == 96 && bank_floor_slots(1, 0, 8, 160, 256, 16) == 64, "DFlash2: 6 rows for each of two, 8 rows alone");
+    check(bank_floor_slots(8, 3, 8, 256, 256) == 224, "banks with every expert may shrink: 7 active x 4 rows");
+    check(solo_drafts_held(7, 2, 8, 48, 256) == 2 && solo_drafts_held(7, 2, 8, 64, 256) == 7 && solo_drafts_held(7, 3, 8, 16, 256) == 1 &&
+          solo_drafts_held(7, 3, 8, 256, 256) == 7 && solo_drafts_held(15, 0, 8, 100, 256) == 11, "a step alone: the rows the smallest bank holds");
+    // F39: drafts are chosen from the smallest bank before a step; a bank another request's prompt then shrinks to its
+    // floor still holds every expert of that step, all different, so the step never takes the waves path
+    for (int seqs = 1; seqs <= 16; ++seqs) for (int d = 0; d <= 7; ++d) for (int k : {4, 8, 10}) for (int planned = 24; planned < 256; planned += 7) {
+        const int least = std::min(planned, bank_floor_slots(seqs, d, k, planned, 256));
+        for (int now = least; now <= planned; ++now) for (int active = 1; active <= seqs; ++active) {
+            const int chosen = batch_drafts(active, d, k, now, 256);
+            if (chosen < 0 || (active == 1 && planned < (d + 1) * k)) continue;  // steps alone / never fitted
+            std::vector<int> all; for (int i = 0; i < active * (chosen + 1) * k; ++i) all.push_back(i);
+            check(!layer_takes_waves(all, active * (chosen + 1), k, least, true), "a step keeps the split path in a bank shrunk to its floor");
+            check(chosen == batch_drafts(active, d, k, planned, 256), "a bank shrunk to its floor lowers no drafts");
+        }
+    }
     std::vector<int> verify6; for (int i = 0; i < 60; ++i) verify6.push_back(i);
     check(!layer_takes_waves(verify6, 6, topk, slot_floor(101, 144, 157), true), "6-row verify keeps the split path at the floor");
 
@@ -317,33 +337,6 @@ int main() {
           "--exact off: a discrete card keeps the adaptive block, a small card the pool's 4 rows");
     check(draft_head_as_q4_0(14) && draft_head_as_q4_0(8) && draft_head_as_q4_0(1) && !draft_head_as_q4_0(2) && !draft_head_as_q4_0(12) &&
           !draft_head_as_q4_0(23), "draft head: wider heads become Q4_0, 4-bit and smaller ones stay");
-    {  // copy drafts
-        const std::vector<int> ctx = {5, 1, 2, 3, 9, 8, 7, 4, 1, 2, 3, 6, 6, 1, 2, 3};
-        check(copy_draft(ctx, {}, 3, 4) == std::vector<int>({6, 6, 1, 2}), "copy: the latest earlier match wins");
-        check(copy_draft(ctx, {}, 3, 1) == std::vector<int>({6}), "copy: at most max_len tokens");
-        const std::vector<int> fresh = {7, 7, 2, 3, 1};
-        check(copy_draft(fresh, {}, 3, 4).empty(), "copy: no earlier match, no draft");
-        const std::vector<int> old = {0, 7, 2, 3, 1, 4, 4, 4};
-        const std::vector<int> fresh2 = {9, 3, 1, 4};
-        check(copy_draft(fresh2, {&old}, 3, 3) == std::vector<int>({4, 4}), "copy: an earlier request continues it");
-        check(copy_draft(fresh2, {&old}, 3, 9) == std::vector<int>({4, 4}), "copy: ends at the history's end");
-        const std::vector<int> self = {3, 1, 4, 3, 1, 4};
-        check(copy_draft(self, {&old}, 3, 2) == std::vector<int>({3, 1}), "copy: the context itself before the history");
-        check(copy_draft({1, 2}, {&old}, 3, 2).empty(), "copy: a context shorter than n");
-        check(copy_window(3, 4, 1.f, false) == 3 && copy_window(20, 4, 0.5f, false) == 4, "copy window: a short copy, or a request whose copies miss, keeps the MTP's");
-        check(copy_window(20, 4, 1.f, false) == 15 && copy_window(10, 4, 0.95f, false) == 7 && copy_window(6, 4, 1.f, false) == 4,
-              "copy window: a long copy verifies 16 or 8 rows, nothing between");
-        check(copy_window(30, 15, 1.f, false) == 15, "copy window: never below the MTP's own window");
-        check(copy_window(20, 4, 1.f, true) == 7 && copy_window(10, 4, 0.95f, true) == 7 && copy_window(6, 4, 1.f, true) == 4,
-              "copy window: --exact on allows 8-row copy window (7 drafts) and caps at 7");
-        check(copy_window(20, 4, 0.5f, true) == 4 && copy_window(30, 15, 1.f, true) == 15,
-              "copy window: --exact on respects low copy rate and never drops below drafts");
-        float r = 1.f; r = copy_rate_after(r, 14, 2);
-        check(r < kCopyWideRate && copy_window(20, 4, r, false) == 4, "copy rate: one missed wide window stops the wide ones");
-        r = copy_rate_after(r, 4, 4); r = copy_rate_after(r, 4, 4); r = copy_rate_after(r, 4, 4);
-        check(r >= kCopyWideRate && copy_window(20, 4, r, false) == 15, "copy rate: three whole takes bring them back");
-        check(copy_rate_after(0.7f, 0, 0) == 0.7f, "copy rate: no drafts offered, no change");
-    }
     check(auto_slot_drafts(3, 5, 512, 512, 0) == 7, "slots=auto with every expert resident drafts up to 7 (GB10 drafted 5)");
     check(auto_slot_drafts(3, 5, 159, 512, 0) == 5, "slots=auto on a 24 GB card keeps 5");
     check(auto_slot_drafts(3, 3, 512, 512, kCpuPoolRows) == 3, "CPU pool keeps its block");
@@ -559,6 +552,14 @@ int main() {
         check(reusable_prefix(seq, snap, std::vector<uint32_t>{1, 2, 3, 0, 5, 6, 7, 8, 9}) == 0, "an earlier token differs: no reuse");
         check(reusable_prefix(seq, snap, std::vector<uint32_t>{1, 2, 3, 4, 5, 6, 7, 8}) == 0, "a prompt no longer than snap: no reuse");
         check(reusable_prefix(seq, 0, std::vector<uint32_t>{1, 2, 3}) == 0, "no snapshot: no reuse");
+        {   // a long chat: a difference in the first or the last compared token counts, one after it does not
+            std::vector<int> kept(131072); for (size_t i = 0; i < kept.size(); ++i) kept[i] = int(i * 7 % 248000);
+            const int at = 131000; std::vector<uint32_t> next(kept.begin(), kept.end());
+            check(reusable_prefix(kept, at, next) == at, "131K tokens equal: reused");
+            auto other = next; other[0] ^= 1u; check(reusable_prefix(kept, at, other) == 0, "the first token differs: no reuse");
+            other = next; other[size_t(at)] ^= 1u << 17; check(reusable_prefix(kept, at, other) == 0, "the token at snap differs: no reuse");
+            other = next; other[size_t(at) + 1] ^= 1u; check(reusable_prefix(kept, at, other) == at, "a token after snap differs: reused");
+        }
         {   // the reply's state: prompt {1..8}, output {9, 10} (10 not fed) -> live 9; the next turn repeats prompt ++ output
             check(reusable_from(seq, 9, 6, std::vector<uint32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}) == 9, "next turn = prompt ++ reply ++ message: reuse [0, live)");
             check(reusable_from(seq, 9, 6, std::vector<uint32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 99, 11}) == 6, "the last output token differs: the snapshot");
@@ -1648,15 +1649,15 @@ int main() {
         check(full_res.now == 96 && full_res.later == 0,
               "full-resident single GPU reloads full held set immediately");
 
-        // #295: lent-bank refill headroom keeps small-card single-slot tier margin and 256 MiB elsewhere (--np > 1)
+        // #295, #567: one keep for sizing the banks and for refilling them, whatever the number of sequences
         const size_t MB = size_t(1) << 20;
         check(lent_refill_keep_bytes(false, 1, 128, 256, false) == 256 * MB &&
               lent_refill_keep_bytes(false, 4, 128, 256, false) == 256 * MB &&
               lent_refill_keep_bytes(true, 1, 256, 256, false) == 256 * MB &&
               lent_refill_keep_bytes(true, 1, 128, 256, false) == 512 * MB &&
               lent_refill_keep_bytes(true, 1, 256, 256, true) == 512 * MB &&
-              lent_refill_keep_bytes(true, 2, 128, 256, false) == 256 * MB,
-              "lent_refill_keep_bytes matches small-card single-slot tier keep and uses 256 MiB elsewhere (--np > 1)");
+              lent_refill_keep_bytes(true, 2, 128, 256, false) == 512 * MB && lent_refill_keep_bytes(true, 2, 256, 256, false) == 512 * MB,
+              "lent_refill_keep_bytes is bank_tier_keep_bytes: 512 MB on a small card but for one sequence with every expert resident");
     }
     {   // Volta sm_70 small-card defaults: next-layer guess prefetch off, tau 0.80 for <=256 experts
         check(!next_layer_prefetch(70, true) && next_layer_prefetch(70, false) && next_layer_prefetch(86, true) && next_layer_prefetch(120, true),
@@ -1928,6 +1929,25 @@ int main() {
               !accept_gather_dense_kv(0, -1, caps.read_rows, caps.alloc_rows) &&
               !accept_gather_dense_kv(0, 1, 0, 0),
               "accept_gather_dense_kv: invalid indices or zero caps -> false");
+    }
+    {
+        // word table given back after the prep skipped the host rows: the kept rows are the gathered ones, not what was there
+        std::vector<float> rows, kept(4, -1.f); int gathers = 0;
+        const auto gather = [&] { ++gathers; return std::vector<float>{1.f, 2.f, 3.f, 4.f}; };
+        tqllm::flashnext::fill_prompt_rows(rows, kept.data(), gather);
+        check(gathers == 1 && kept == std::vector<float>({1.f, 2.f, 3.f, 4.f}) && rows == kept, "fill_prompt_rows: empty prep is gathered before the copy");
+        rows = {5.f, 6.f, 7.f, 8.f};
+        tqllm::flashnext::fill_prompt_rows(rows, kept.data(), gather);
+        check(gathers == 1 && kept == rows, "fill_prompt_rows: rows of the prep are copied, not gathered again");
+        tqllm::flashnext::fill_prompt_rows(rows, nullptr, gather);
+        check(gathers == 1 && rows.size() == 4, "fill_prompt_rows: nothing kept");
+    }
+    {
+        using tqllm::flashnext::card_gathers_rows;
+        check(card_gathers_rows(true, false, false, false, false), "card_gathers_rows: the word table is on the card");
+        check(!card_gathers_rows(false, false, false, false, false) && !card_gathers_rows(true, true, false, false, false) &&
+              !card_gathers_rows(true, false, true, false, false) && !card_gathers_rows(true, false, false, true, false) &&
+              !card_gathers_rows(true, false, false, false, true), "card_gathers_rows: no table, two cards, hot map, images or kept rows: the host does");
     }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

@@ -263,6 +263,7 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
         P0 = pc_sys;
     }
     if (P0 > ro_lo) P0 = 0;  // a readout before the kept state: prefill from the start (position 0 resets the state)
+    reused_ = P0;
     if (pc_on && !P0) pc_conv = ++conv_clock;  // a new conversation in this slot
     if (P0 < pc_snap) pc_snap = 0;
     if (P0 < pc_anchor) pc_anchor = 0;

@@ -3,6 +3,7 @@
 #include "bank_owner.hpp"
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
+#include "host_pinned_chunk_cuda.hpp"
 #include "host_staging.hpp"
 #include "engine.hpp"
 #include "fp8_gemm.cuh"
@@ -43,10 +44,6 @@
 #include <vector>
 
 namespace tqllm {
-
-bool nemochonk_linux_thp_available() noexcept;
-void * nemochonk_mmap_host_chunk(size_t bytes, bool align_2m, size_t & mapped_bytes) noexcept;
-void nemochonk_munmap_host_chunk(void * ptr, size_t mapped_bytes) noexcept;
 
 inline constexpr int kNemoChonkIdxChunk = 32;  // max rows in dsa_idx_scores (caps 400K scratch to 51 MiB)
 inline constexpr int kNemoChonkVerifyMax = 8;
@@ -392,6 +389,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     void spec_abort(int) override;
     void spec_stop() override { generation_limit = uint32_t(generated.size()); }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override;
+    int64_t prompt_reused() const override { return reused_; }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt,
                           const std::vector<PromptImage> & images) const override;
     void set_prompt_images(const std::vector<PromptImage> & images) override;
@@ -456,6 +454,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     const int pf_chunk;
     const bool mtp_enabled;
     const bool prompt_cache_on;
+    int64_t reused_ = -1;  // prompt_reused()
     const int prefill_int8_opt;
     int owner_dev = 0;
     const NemoChonkDenseQuant dense_quant_mode = NemoChonkDenseQuant::Off;
@@ -733,6 +732,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t host_tier_reserve_b = 0;
     int host_tier_min_viable_chunks = 0;
     int host_tier_target_chunks = 0;
+    int host_tier_holds_all_chunks = 0;  // files above 60 % of RAM: from this many chunks on RAM and VRAM hold every expert; 0: never
     int host_tier_rebalance_steps = 0;
     int host_tier_rebalance_cooldown = 0;
     uint64_t decode_disk_misses = 0;
@@ -786,7 +786,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     }
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;
-    std::vector<size_t> host_tier_chunk_mmap_bytes;  // >0 iff chunk k was allocated with mmap + cudaHostRegister
+    HostPinnedChunkTable host_tier_chunks;
     char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp = true,
                                  size_t avail_hint = 0, size_t total_hint = 0) noexcept;
     void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept;

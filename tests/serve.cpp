@@ -456,6 +456,106 @@ void test_tool_stream_limit() {
         tqserve::DecodeResult r; r.text = "All set.\n</parameter>"; tqserve::extract_tool_calls(r);
         check(r.text == "All set." && r.tool_calls.empty(), "tools: extract_tool_calls drops the orphan tail of plain prose");
     }
+    {  // One rule for every format: a finished call reaches the client, a cut one never does, and nothing vanishes unsaid.
+        auto & so = tqserve::serve_options();
+        const bool kh = so.keep_high;
+        struct Format { const char * name; std::string one, two_open, no_end, bad; };
+        const std::string dsml_ls = "< invoke name=\"ls\">\n< parameter name=\"dir\" string=\"true\">a</ parameter>\n</ invoke>\n";
+        const std::string muse_ls = "<atem:invoke name=\"ls\"><atem:parameter name=\"dir\">a</atem:parameter></atem:invoke>\n";
+        const std::string qwen_ls = "<function=ls>\n<parameter=dir>\na\n</parameter>\n</function>\n";
+        const std::string ink_ls = R"(ls{"name":"ls","args":{"dir":"a"}})";
+        const std::vector<Format> formats = {
+            {"muse", "<atem:function_calls>\n" + muse_ls, "<atem:invoke name=\"write\"><atem:parameter name=\"text\">half a li",
+             "<atem:invoke name=\"write\"><atem:parameter name=\"text\">all</atem:parameter>", "<atem:invoke title=\"x\"></atem:invoke>"},
+            {"deepseek", "< calls>\n" + dsml_ls, "< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">half a li",
+             "< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">all</ parameter>\n", "< invoke title=\"x\">\n</ invoke>"},
+            {"qwen", qwen_ls, "<function=write>\n<parameter=text>\nhalf a li",
+             "<function=write>\n<parameter=text>\nall\n</parameter>\n", "<function=>\n</function>"},
+            {"inkling", ink_ls, R"(write{"name":"write","args":{"text":"half a li)", "", R"(write{"name":"write","args":"x"})"}};
+        for (const auto & f : formats) {
+            const std::string n = std::string("tool calls, ") + f.name + ": ";
+            so.keep_high = std::string(f.name) == "inkling";
+            const auto parse = [](const std::string & text, const char * reason, bool at_stop_text = false) {
+                tqserve::DecodeResult r; r.text = text; r.finish_reason = reason; r.at_stop_text = at_stop_text; tqserve::extract_tool_calls(r); return r;
+            };
+            const auto one = [&](const tqserve::DecodeResult & r) {
+                return r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && tqllm::parse_json(r.tool_calls[0].arguments).get("dir")->str == "a";
+            };
+            // DeepSeek writes its calls as one block: a block that the token limit cut sends none of them
+            const bool block = std::string(f.name) == "deepseek";
+            const auto front = [&](const tqserve::DecodeResult & r) { return block ? r.tool_calls.empty() : one(r); };
+            auto r = parse("Hi. " + f.one, "stop");
+            check(one(r) && r.finish_reason == "tool_calls" && r.text == "Hi.", n + "a finished call, the block's own closing tag missing");
+            r = parse("Hi. " + f.one, "length");
+            check(front(r) && r.finish_reason == (block ? "length" : "tool_calls"), n + "a complete call at the token limit");
+            r = parse("Hi. " + f.one + f.two_open, "length");
+            check(front(r) && r.finish_reason == "length" && r.text == "Hi.", n + "a second call cut by the token limit does not run, the reason stays length");
+            if (!f.no_end.empty()) {
+                r = parse("Hi. " + f.one + f.no_end, "stop");
+                check(r.tool_calls.size() == 2 && r.tool_calls[1].name == "write" && r.finish_reason == "tool_calls", n + "the last call only lacks its closing tag");
+                r = parse("Hi. " + f.one + f.no_end, "length");
+                check(front(r) && r.finish_reason == "length", n + "the same reply cut there");
+            }
+            r = parse("Hi. " + f.one + f.two_open, "stop", true);
+            check(one(r) && r.finish_reason == "stop" && r.text == "Hi.", n + "a second call cut by the client's stop text does not run, the reason stays stop");
+            const std::string half = (block ? "< calls>\n" : "") + f.two_open;
+            r = parse("Hi. " + half, "stop", true);
+            check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi.", n + "a call cut by the client's stop text leaves no markup");
+            r = parse("Hi. " + half, "length");
+            check(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Hi.", n + "a call cut by the token limit leaves no markup");
+            r = parse("Hi. " + half, "stop");
+            check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi. " + half, n + "a call the model left inside a parameter does not run and stays in the answer");
+            r = parse("Hi. " + f.one + f.bad, "stop");
+            check(one(r) && r.text.rfind("Hi.\n", 0) == 0 && r.text.size() > 8, n + "an unreadable call beside a good one stays in the answer");
+            if (so.keep_high) continue;
+            const std::string envelope = f.one.substr(0, f.one.find(f.name == std::string("muse") ? muse_ls : f.name == std::string("deepseek") ? dsml_ls : qwen_ls));
+            r = parse("Hi. " + envelope + f.bad, "stop");
+            check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi. " + envelope + f.bad, n + "an unreadable call alone stays in the answer as written");
+            r = parse("Hi. " + envelope + f.two_open, "length");
+            check(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Hi.", n + "a cut call alone: no call, no markup, length");
+        }
+        const auto parse = [&](const std::string & text, const char * reason, bool at_stop_text = false) {
+            tqserve::DecodeResult r; r.text = text; r.finish_reason = reason; r.at_stop_text = at_stop_text; tqserve::extract_tool_calls(r); return r;
+        };
+        so.keep_high = true;
+        const std::string bad = R"(write{"name":"write","args":"x"})";
+        auto r = parse("Hi. " + bad + ink_ls, "stop");
+        check(r.tool_calls.size() == 1 && r.text == "Hi. " + bad, "tool calls, inkling: an unreadable call in front of a good one stays in the answer once");
+        for (const std::string open : {R"(write{"name":)", R"(write{"name":"wri)", R"(write{"name":"write","ar)"}) {
+            r = parse("Hi. " + open, "length");
+            check(r.tool_calls.empty() && r.text == "Hi." && r.finish_reason == "length", "tool calls, inkling: a cut call leaves no markup: " + open);
+        }
+        for (const std::string json : {R"(Here: {"name":"Bob","age":4)", R"(Here: {"name":"Bob","age":42} done)", R"(x{"name":"Bob","a)"}) {
+            r = parse(json, "length");
+            check(r.tool_calls.empty() && r.text == json, "tool calls, inkling: JSON of the answer is no call: " + json);
+        }
+        so.keep_high = false;
+        const std::string all = "<atem:invoke name=\"write\"><atem:parameter name=\"text\">all</atem:parameter>";
+        for (const std::string more : {"<atem:par", "<atem:parameter name=\"mode\">a", "</atem:inv"}) {
+            r = parse("Hi. " + all + more, "stop");
+            check(r.tool_calls.empty() && r.text == "Hi. " + all + more, "tool calls, muse: the start of a further tag means the call is not complete: " + more);
+        }
+        r = parse("Hi. <atem:function_calls>" + all + "\n</atem:function_calls>", "stop");
+        check(r.tool_calls.size() == 1 && r.text == "Hi.", "tool calls, muse: only the call's own closing tag is missing");
+        r = parse("<atem:invoke name=\"ping\">", "stop");
+        check(r.tool_calls.size() == 1 && r.tool_calls[0].arguments == "{}", "tool calls, muse: a call without parameters, closing tag missing");
+        for (const std::string cut : {all, std::string("< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">all</ parameter>\n"),
+                                     std::string("<function=write>\n<parameter=text>\nall\n</parameter>\n"),
+                                     std::string("<function=write>\n<parameter=text>\nfoo </function> bar")}) {
+            r = parse("Hi. " + cut, "stop", true);
+            check(r.tool_calls.empty() && r.text == "Hi." && r.finish_reason == "stop", "tool calls: the client's stop text inside a call: the call does not run: " + cut);
+        }
+        const std::string literal = "<function=write>\n<parameter=text>\nfoo </function> bar";
+        r = parse("Hi. " + literal, "length");
+        check(r.tool_calls.empty() && r.text == "Hi." && r.finish_reason == "length", "tool calls, qwen: </function> inside a cut value does not end the call");
+        r = parse("Hi. " + literal + "\n</parameter>\n</function>\n" + qwen_ls, "stop");
+        check(r.tool_calls.size() == 2 && tqllm::parse_json(r.tool_calls[0].arguments).get("text")->str == "foo </function> bar", "tool calls, qwen: </function> inside a value is text");
+        r = parse("<function=write>\n<parameter=text>\nall\n</function>\n" + qwen_ls, "stop");
+        check(r.tool_calls.size() == 2 && tqllm::parse_json(r.tool_calls[0].arguments).get("text")->str == "all", "tool calls, qwen: </function> also ends a parameter the model did not close");
+        r = parse("<function=write>\n<parameter=text>\nall\n</function>\n<function=ls>\n<parameter=dir>\na", "length");
+        check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "write" && r.finish_reason == "length", "tool calls, qwen: such a call in front of a cut one still arrives");
+        so.keep_high = kh;
+    }
     // whatever streams is a prefix of the parsed answer (up to the whitespace trim): the streamed text never shows markup
     for (const std::string raw : {std::string("Checking now.\n<function=ls>\n</function>"),
                                   std::string("Sure. <tool_call>\n<function=f>\n</function>"),
@@ -511,6 +611,10 @@ void test_chat_prompt() {
     const auto b6 = tqserve::parse_request(
         R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"reasoning_budget_tokens":50,"reasoning_budget_message":" Time is up."}})", 512, "", true, true);
     check(b6.ok && b6.thinking_budget == 50 && b6.message_set && b6.budget_message == " Time is up.", "budget and message via chat_template_kwargs");
+    auto budget = [](const char * v) { return tqserve::parse_request(std::string(R"({"messages":[{"role":"user","content":"Hi"}],"thinking_budget":)") + v + "}", 512, "", true, true); };
+    for (const char * v : {"2147483648", "1e300"}) check(!budget(v).ok && budget(v).error.find("thinking_budget") != std::string::npos, "a thinking budget above the range is refused");
+    check(budget("-2").ok && !budget("-2").budget_set, "a thinking budget below -1 is ignored");
+    check(budget("1.5").ok && budget("1.5").thinking_budget == 1 && budget("2147483647").thinking_budget == 2147483647, "a fraction is cut off, the largest value is kept");
     check(tqserve::trim_incomplete_utf8(std::string("ab\xE2\x82")) == "ab", "half of a 3-byte character is dropped");
     check(tqserve::trim_incomplete_utf8(std::string("ab\xE2\x82\xAC")) == std::string("ab\xE2\x82\xAC"), "a whole character is kept");
     check(tqserve::trim_incomplete_utf8("plain") == "plain", "ascii untouched");
@@ -1001,6 +1105,32 @@ int main(int argc, char ** argv) {
             512, "", true, true, "xhigh", &open_assistant);
         check(with_tools.ok && with_tools.prompt_text.ends_with("<|start|>assistant"),
               "muse_channels + think_off_without_tools: tools leave <|start|>assistant open");
+        {  // the level the template gets: thinking off with tools is the lowest one, however the request says it
+            const bool saved_verbatim = so.verbatim_effort, saved_no_off = so.effort_no_off;
+            so.verbatim_effort = so.effort_no_off = true;
+            std::string level;
+            const tqserve::PromptRenderer see_level = [&](const tqllm::Json &, const tqllm::Json *, const tqllm::Json & kw) {
+                const auto * e = kw.get("reasoning_effort");
+                level = e && e->kind == tqllm::Json::String ? e->str : "";
+                return std::string("<|start|>assistant");
+            };
+            const auto level_of = [&](const std::string & extra, bool tools, bool thinking) {
+                const std::string body = R"({"messages":[{"role":"user","content":"hi"}])" + extra +
+                    (tools ? R"(,"tools":[{"type":"function","function":{"name":"now","parameters":{"type":"object","properties":{}}}}])" : "") + "}";
+                level = "not rendered";
+                const auto r = tqserve::parse_request(body, 512, "", true, thinking, "xhigh", &see_level);
+                return r.ok ? level : "error: " + r.error;
+            };
+            const std::string off = R"(,"chat_template_kwargs":{"enable_thinking":false})";
+            check(level_of("", true, false) == "low", "muse: --reasoning off with tools asks for the lowest level");
+            check(level_of(off, true, true) == "low", "muse: enable_thinking false with tools asks for the lowest level");
+            check(level_of(R"(,"reasoning_effort":"none")", true, true) == "low", "muse: reasoning_effort none with tools asks for the lowest level");
+            check(level_of(R"(,"reasoning_effort":"medium","chat_template_kwargs":{"reasoning_effort":"xhigh"})", true, true) == "xhigh",
+                  "muse: a named level is kept with tools");
+            check(level_of(off, false, true).empty(), "muse: without tools the prompt itself closes the reasoning");
+            so.verbatim_effort = saved_verbatim;
+            so.effort_no_off = saved_no_off;
+        }
 
         tqserve::DecodeResult r1;
         r1.text = "Reading now.<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">docs/STATUS.md</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";

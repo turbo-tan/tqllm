@@ -8,7 +8,7 @@ namespace tqllm {
 // (FP16 in FITQ 1.0, FP32 when kFitqFlagScaleF32 is set), output sign bits,
 // streams. All fields are little-endian.
 constexpr uint8_t kFitqCodePlain8 = 7;
-constexpr uint8_t kFitqCodeFq6 = 8;         // FITQ 2.0 fq6: Q3 + 4-bit fine, coarse_scale=3, fine_scale=5, centre=105.0
+constexpr uint8_t kFitqCodeFq6 = 8;         // FITQ 2.0 fq6: four nibbles + 4-bit fine, 3 c + 4 f, centre 120
 constexpr uint8_t kFitqMaxRotInLog2 = 13;   // FITQ 1.0 full-row rotation cap (cols <= 8192)
 constexpr uint8_t kFitqMaxRotOutLog2 = 12;
 
@@ -42,6 +42,7 @@ constexpr uint64_t fitq_stream_offset(const FitqMat & h, bool aligned) {
 struct FitqCodeParams {
     uint8_t state_bits, step_bits, fine_bits, coarse_scale, fine_scale;
     float centre;
+    uint8_t nibbles;  // nibbles summed into the coarse value; 0: the multiply-fold of t2, t2p5 and t3
 };
 
 #ifdef __CUDACC__
@@ -49,15 +50,15 @@ __host__ __device__
 #endif
 constexpr FitqCodeParams fitq_code_params(int code) {
     switch (code) {
-        case 0: return {32,  8, 0, 0, 0, 126.35546875f};
-        case 1: return {32, 10, 0, 0, 0, 126.35546875f};
-        case 2: return {32, 12, 0, 0, 0, 126.35546875f};
-        case 3: return {24, 14, 2, 1, 4, 21.0f};
-        case 4: return {32, 16, 2, 1, 4, 28.5f};
-        case 5: return {32, 20, 3, 4, 7, 114.5f};
-        case 6: return {32, 24, 4, 4, 3, 112.5f};
-        case kFitqCodeFq6: return {32, 24, 4, 3, 5, 105.0f};
-        default: return {32, 8, 0, 0, 0, 128.0f};
+        case 0: return {32,  8, 0, 0, 0, 126.35546875f, 0};
+        case 1: return {32, 10, 0, 0, 0, 126.35546875f, 0};
+        case 2: return {32, 12, 0, 0, 0, 126.35546875f, 0};
+        case 3: return {24, 14, 2, 1, 4, 21.0f, 2};
+        case 4: return {32, 16, 2, 1, 4, 28.5f, 3};
+        case 5: return {32, 20, 3, 4, 7, 114.5f, 3};
+        case 6: return {32, 24, 4, 4, 3, 112.5f, 3};
+        case kFitqCodeFq6: return {32, 24, 4, 3, 4, 120.0f, 4};
+        default: return {32, 8, 0, 0, 0, 128.0f, 0};
     }
 }
 
@@ -65,11 +66,12 @@ struct FitqCodeSpec {
     const char * name;
     uint8_t state_bits, step_bits, fine_bits, coarse_scale, fine_scale;
     float centre;
+    uint8_t nibbles;
 };
 
 constexpr FitqCodeSpec fitq_code_spec(const char * name, int code) {
     const auto p = fitq_code_params(code);
-    return {name, p.state_bits, p.step_bits, p.fine_bits, p.coarse_scale, p.fine_scale, p.centre};
+    return {name, p.state_bits, p.step_bits, p.fine_bits, p.coarse_scale, p.fine_scale, p.centre, p.nibbles};
 }
 
 constexpr FitqCodeSpec kFitqCodes[7] = {

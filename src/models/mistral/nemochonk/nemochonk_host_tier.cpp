@@ -7,34 +7,27 @@
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
 #include "host_expert_tier_plan.hpp"
+#include "host_pinned_chunk_cuda.hpp"
 #include "host_tier_speeds.hpp"
 #include "prefill_observer.hpp"
 #include "tp_comm.hpp"
 
 #include <algorithm>
-#include <cerrno>
+#include <array>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <mutex>
 #include <numeric>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
-#if defined(__linux__)
-#include <fcntl.h>
-#if defined(__GLIBC__)
+#if defined(__linux__) && defined(__GLIBC__)
 #include <malloc.h>
-#endif
-#include <sys/mman.h>
-#include <unistd.h>
 #endif
 
 namespace tqllm {
@@ -45,245 +38,15 @@ bool host_tier_high_cap(size_t model_experts_b, size_t model_total_b) noexcept {
     return nemochonk_host_tier_high_cap(uint64_t(model_experts_b), uint64_t(model_total_b), uint64_t(host_ram_bytes()));
 }
 
-#if defined(__linux__)
-NemoChonkThpDefrag nemochonk_linux_thp_defrag() noexcept {
-    static const NemoChonkThpDefrag mode = []() noexcept -> NemoChonkThpDefrag {
-        try {
-            std::ifstream f("/sys/kernel/mm/transparent_hugepage/defrag");
-            std::string s;
-            if (!f || !std::getline(f, s)) return NemoChonkThpDefrag::Always;  // fail closed
-            return nemochonk_parse_thp_defrag(s);
-        } catch (...) {
-            return NemoChonkThpDefrag::Always;
-        }
-    }();
-    return mode;
-}
-
-uint64_t nemochonk_linux_hpage_pmd_bytes() noexcept {
-    static const uint64_t pmd_b = []() noexcept -> uint64_t {
-        try {
-            std::ifstream f("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size");
-            uint64_t v = 0u;
-            if (f && (f >> v) && v > 0u) return v;
-        } catch (...) {
-        }
-        return (os::page_size() == 4096u) ? (uint64_t(2) << 20) : 0u;
-    }();
-    return pmd_b;
-}
-
-std::optional<uint64_t> nemochonk_linux_free_thp_bytes(uint64_t thp_bytes) noexcept {
-    const int fd = open("/proc/buddyinfo", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return std::nullopt;
-    char buf[8192];
-    size_t len = 0u;
-    std::string overflow;
-    for (;;) {
-        const ssize_t r = read(fd, buf + len, sizeof(buf) - len);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            return std::nullopt;
-        }
-        if (r == 0) break;
-        len += size_t(r);
-        if (len == sizeof(buf)) {
-            try {
-                overflow.append(buf, len);
-                len = 0u;
-            } catch (...) {
-                close(fd);
-                return std::nullopt;
-            }
-        }
-    }
-    close(fd);
-    std::string_view text;
-    if (overflow.empty()) {
-        text = std::string_view(buf, len);
-    } else {
-        try {
-            if (len > 0u) overflow.append(buf, len);
-            text = overflow;
-        } catch (...) {
-            return std::nullopt;
-        }
-    }
-    return nemochonk_parse_buddyinfo_thp_bytes(text, uint64_t(os::page_size()), thp_bytes);
-}
-#endif
-
 }  // namespace
-
-void * nemochonk_mmap_host_chunk(size_t bytes, bool align_2m, size_t & mapped_bytes) noexcept {
-    mapped_bytes = 0;
-#if defined(__linux__)
-    constexpr size_t kThpAlign = size_t(2) << 20;
-    const long raw_ps = sysconf(_SC_PAGESIZE);
-    const size_t page_sz = (raw_ps > 0) ? size_t(raw_ps) : size_t(4096);
-    const size_t align = align_2m ? std::max(kThpAlign, page_sz) : page_sz;
-    if (bytes == 0 || bytes > std::numeric_limits<size_t>::max() - (2u * align)) return nullptr;
-    const size_t aligned_b = (bytes + align - 1u) & ~(align - 1u);
-    void * raw = mmap(nullptr, aligned_b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED) return nullptr;
-    if (!align_2m || (reinterpret_cast<uintptr_t>(raw) & (align - 1u)) == 0) {
-        mapped_bytes = aligned_b;
-        return raw;
-    }
-    (void) munmap(raw, aligned_b);
-    const size_t total = aligned_b + align;
-    raw = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED) return nullptr;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(raw);
-    const uintptr_t aligned = (base + align - 1u) & ~(align - 1u);
-    const size_t head = size_t(aligned - base);
-    const size_t tail = align - head;
-    if (head > 0) (void) munmap(raw, head);
-    if (tail > 0) (void) munmap(reinterpret_cast<void *>(aligned + aligned_b), tail);
-    mapped_bytes = aligned_b;
-    return reinterpret_cast<void *>(aligned);
-#else
-    (void) bytes;
-    (void) align_2m;
-    return nullptr;
-#endif
-}
-
-void nemochonk_munmap_host_chunk(void * ptr, size_t mapped_bytes) noexcept {
-#if defined(__linux__)
-    if (ptr && mapped_bytes > 0) (void) munmap(ptr, mapped_bytes);
-#else
-    (void) ptr;
-    (void) mapped_bytes;
-#endif
-}
-
-bool nemochonk_linux_thp_available() noexcept {
-#if defined(__linux__)
-    static const bool enabled = []() noexcept -> bool {
-        try {
-            std::ifstream f("/sys/kernel/mm/transparent_hugepage/enabled");
-            std::string s;
-            if (!f || !std::getline(f, s)) return false;
-            return s.find("[never]") == std::string::npos;
-        } catch (...) {
-            return false;
-        }
-    }();
-    return enabled;
-#else
-    return false;
-#endif
-}
-
-static char * alloc_raw_host_tier_chunk(size_t bytes, size_t reserve_b, bool allow_thp, size_t & out_mapped_b,
-                                        size_t avail_hint = 0, size_t total_hint = 0) noexcept {
-    out_mapped_b = 0u;
-    if (bytes == 0) return nullptr;
-#if defined(__linux__)
-    constexpr size_t kThpAlign = size_t(2) << 20;
-    // Request 2 MiB THP while unfragmented RAM remains (>= reserve + bytes + 4 GiB) on hosts > 32 GiB
-    // so both ranks get ~100% 2 MiB huge pages without triggering synchronous compaction or OS swap.
-    bool want_thp = false;
-    const bool thp_avail = nemochonk_linux_thp_available();
-    const NemoChonkThpDefrag defrag_mode = thp_avail ? nemochonk_linux_thp_defrag() : NemoChonkThpDefrag::Async;
-    if (allow_thp && thp_avail && bytes >= kThpAlign) {
-        try {
-            const uint64_t hpage_pmd_b = nemochonk_linux_hpage_pmd_bytes();
-            const uint64_t total_b = total_hint ? uint64_t(total_hint) : uint64_t(host_ram_bytes());
-            const uint64_t avail_b = avail_hint ? uint64_t(avail_hint) : uint64_t(host_available_ram_bytes());
-            if (nemochonk_should_use_thp(bytes, reserve_b, avail_b, total_b,
-                                         /*sync_defrag=*/false, std::nullopt, hpage_pmd_b)) {
-                const bool sync_defrag = (defrag_mode != NemoChonkThpDefrag::Async);
-                if (nemochonk_should_use_thp(bytes, reserve_b, avail_b, total_b,
-                                             sync_defrag, std::nullopt, hpage_pmd_b)) {
-                    want_thp = true;
-                } else {
-                    const auto free_thp = nemochonk_linux_free_thp_bytes(hpage_pmd_b);
-                    want_thp = nemochonk_should_use_thp(bytes, reserve_b, avail_b, total_b,
-                                                        sync_defrag, free_thp, hpage_pmd_b);
-                }
-            }
-        } catch (...) {
-            want_thp = false;
-        }
-    }
-    // Always back Linux HostTier chunks with anonymous mmap + cudaHostRegister (2 MiB THP when eligible,
-    // plain 4 KiB pages otherwise) so free_host_tier_chunk() returns physical RAM synchronously to Linux
-    // via munmap() instead of retaining freed chunks inside glibc's heap under tqserve's 1 GiB mallopt.
-    size_t mapped_b = 0;
-    if (void * p = nemochonk_mmap_host_chunk(bytes, want_thp, mapped_b); p && mapped_b > 0) {
-        if (want_thp) {
-            (void) madvise(p, mapped_b, MADV_HUGEPAGE);
-            // Fault 1 byte per 2 MiB stride so Linux backs the VMA with 2 MiB THP before CUDA pins it.
-            auto * cp = static_cast<volatile char *>(p);
-            for (size_t off = 0; off < mapped_b; off += kThpAlign) cp[off] = 0;
-        } else if (thp_avail && defrag_mode == NemoChonkThpDefrag::Always) {
-#ifdef MADV_NOHUGEPAGE
-            // Under defrag=[always], un-advised VMAs still trigger direct synchronous compaction on fault;
-            // under [madvise]/[defer+madvise], leaving the VMA un-advised lets it take free 2 MiB pages without compacting.
-            (void) madvise(p, mapped_b, MADV_NOHUGEPAGE);
-#endif
-        }
-        if (cudaHostRegister(p, mapped_b, cudaHostRegisterPortable) == cudaSuccess) {
-            out_mapped_b = mapped_b;
-            return static_cast<char *>(p);
-        }
-        (void) cudaGetLastError();
-        nemochonk_munmap_host_chunk(p, mapped_b);
-    }
-#else
-    (void) reserve_b;
-    (void) allow_thp;
-    (void) avail_hint;
-    (void) total_hint;
-#endif
-    char * m = nullptr;
-    if (cudaMallocHost(reinterpret_cast<void **>(&m), bytes) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return nullptr;
-    }
-    return m;
-}
-
-static void free_raw_host_tier_chunk(char * ptr, size_t mapped_b) noexcept {
-    if (!ptr) return;
-#if defined(__linux__)
-    if (mapped_b > 0) {
-        (void) cudaHostUnregister(ptr);
-        (void) cudaGetLastError();
-        nemochonk_munmap_host_chunk(ptr, mapped_b);
-        return;
-    }
-#else
-    (void) mapped_b;
-#endif
-    (void) cudaFreeHost(ptr);
-    (void) cudaGetLastError();
-}
 
 char * NemoChonkCuda::alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp,
                                             size_t avail_hint, size_t total_hint) noexcept {
-    if (chunk_idx < 0 || bytes == 0) return nullptr;
-    if (size_t(chunk_idx) >= host_tier_chunk_mmap_bytes.size()) {
-        try { host_tier_chunk_mmap_bytes.resize(size_t(chunk_idx) + 1u, 0u); } catch (...) { return nullptr; }
-    }
-    host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = 0u;
-    size_t mapped_b = 0;
-    char * ptr = alloc_raw_host_tier_chunk(bytes, host_tier_reserve_b, allow_thp, mapped_b, avail_hint, total_hint);
-    if (ptr && mapped_b > 0) host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = mapped_b;
-    return ptr;
+    return host_tier_chunks.alloc(chunk_idx, bytes, host_tier_reserve_b, allow_thp, avail_hint, total_hint);
 }
 
 void NemoChonkCuda::free_host_tier_chunk(int chunk_idx, char * ptr) noexcept {
-    if (!ptr) return;
-    const size_t mapped_b =
-        (chunk_idx >= 0 && size_t(chunk_idx) < host_tier_chunk_mmap_bytes.size())
-            ? host_tier_chunk_mmap_bytes[size_t(chunk_idx)]
-            : 0u;
-    if (mapped_b > 0) host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = 0u;
-    free_raw_host_tier_chunk(ptr, mapped_b);
+    host_tier_chunks.free(chunk_idx, ptr);
 }
 
 int NemoChonkCuda::attach_host_tier_chunks(int max_add, size_t ram_floor, size_t vram_floor, bool allow_thp) {
@@ -332,6 +95,9 @@ void NemoChonkCuda::calibrate_cpu_lane_once() {
     SpeedStore store(auto_drafter_cache() / "speeds", gpu_identity(), cpu_exec ? cpu_exec->threads() : 0);
     const HostTierSpeeds sp = host_tier_speeds(store, cpu_exec.get(), moe_cpu_desc, moe_cpu_eligible, moe_slot_bytes,
                                                experts_file, [&] { return measure_pcie_h2d_gbps(ps); });
+#if defined(__linux__) && defined(__GLIBC__)
+    (void) malloc_trim(0);
+#endif
     pcie_h2d_gbps = sp.pcie_gbps;
     host_ddr_gbps = sp.ddr_gbps;
     disk_gbps = sp.disk_gbps;
@@ -513,7 +279,8 @@ void NemoChonkCuda::fit_host_tier() {
 
         const bool high_ht_cap = host_tier_high_cap(host_tier_model_experts_b, host_tier_model_total_b);
         const bool fast_cold_warm =
-            !want_detach && before == 0 && !high_ht_cap && (!tp || tp->world() <= 1) &&
+            !want_detach && before == 0 && (!tp || tp->world() <= 1) &&
+            (!high_ht_cap || (host_tier_holds_all_chunks > 0 && target_add >= host_tier_holds_all_chunks)) &&
             host_tier_total_experts_b >= (size_t(1) << 30) && n_local_moe > 0;
 
         if (want_detach) {
@@ -573,9 +340,21 @@ void NemoChonkCuda::fit_host_tier() {
                 std::mutex mu;
                 std::condition_variable cv_prod;
                 std::condition_variable cv_cons;
-                std::deque<QueuedChunk> ready;
+                std::array<QueuedChunk, kMaxAhead> ready{};
+                size_t head = 0;
+                size_t count = 0;
                 bool done = false;
                 bool stop = false;
+                void push_noexcept(QueuedChunk qc) noexcept {
+                    ready[(head + count) % kMaxAhead] = qc;
+                    ++count;
+                }
+                QueuedChunk pop_noexcept() noexcept {
+                    const QueuedChunk qc = ready[head];
+                    head = (head + 1u) % kMaxAhead;
+                    --count;
+                    return qc;
+                }
             } cq;
 
             std::thread alloc_thr([&] {
@@ -587,22 +366,27 @@ void NemoChonkCuda::fit_host_tier() {
                         for (int k = 0; k < want_chunks; ++k) {
                             {
                                 std::unique_lock<std::mutex> lk(cq.mu);
-                                cq.cv_prod.wait(lk, [&] { return cq.stop || cq.ready.size() < kMaxAhead; });
+                                cq.cv_prod.wait(lk, [&] { return cq.stop || cq.count < kMaxAhead; });
                                 if (cq.stop) break;
                             }
                             const size_t avail_b = host_available_ram_bytes();
                             if (avail_b < chunk_b || avail_b - chunk_b < attach_reserve) break;
                             size_t mapped_b = 0;
-                            char * raw_m = alloc_raw_host_tier_chunk(
+                            char * raw_m = host_alloc_pinned_chunk(
                                 chunk_b, host_tier_reserve_b, /*allow_thp=*/true, mapped_b, avail_b, total_b);
                             if (!raw_m) break;
+                            bool stopped = false;
                             {
                                 std::lock_guard<std::mutex> lk(cq.mu);
                                 if (cq.stop) {
-                                    free_raw_host_tier_chunk(raw_m, mapped_b);
-                                    break;
+                                    stopped = true;
+                                } else {
+                                    cq.push_noexcept({raw_m, mapped_b});
                                 }
-                                cq.ready.push_back({raw_m, mapped_b});
+                            }
+                            if (stopped) {
+                                host_free_pinned_chunk(raw_m, mapped_b);
+                                break;
                             }
                             cq.cv_cons.notify_one();
                         }
@@ -626,9 +410,9 @@ void NemoChonkCuda::fit_host_tier() {
                     }
                     q.cv_prod.notify_all();
                     if (thr.joinable()) thr.join();
-                    while (!q.ready.empty()) {
-                        free_raw_host_tier_chunk(q.ready.front().ptr, q.ready.front().mapped_b);
-                        q.ready.pop_front();
+                    while (q.count > 0) {
+                        const QueuedChunk qc = q.pop_noexcept();
+                        host_free_pinned_chunk(qc.ptr, qc.mapped_b);
                     }
                 }
             } join_guard{cq, alloc_thr};
@@ -640,22 +424,16 @@ void NemoChonkCuda::fit_host_tier() {
                 QueuedChunk qc{};
                 {
                     std::unique_lock<std::mutex> lk(cq.mu);
-                    cq.cv_cons.wait(lk, [&] { return !cq.ready.empty() || cq.done; });
-                    if (cq.ready.empty()) return false;
-                    qc = cq.ready.front();
-                    cq.ready.pop_front();
+                    cq.cv_cons.wait(lk, [&] { return cq.count > 0 || cq.done; });
+                    if (cq.count == 0) return false;
+                    qc = cq.pop_noexcept();
                 }
                 cq.cv_prod.notify_one();
                 const int k_idx = next_chunk_k++;
-                if (size_t(k_idx) >= host_tier_chunk_mmap_bytes.size()) {
-                    try {
-                        host_tier_chunk_mmap_bytes.resize(size_t(k_idx) + 1u, 0u);
-                    } catch (...) {
-                        free_raw_host_tier_chunk(qc.ptr, qc.mapped_b);
-                        throw;
-                    }
+                if (!host_tier_chunks.adopt(k_idx, qc.mapped_b)) {
+                    host_free_pinned_chunk(qc.ptr, qc.mapped_b);
+                    throw std::bad_alloc();
                 }
-                host_tier_chunk_mmap_bytes[size_t(k_idx)] = qc.mapped_b;
                 try {
                     host_tier->attach(k_idx, qc.ptr);
                 } catch (...) {

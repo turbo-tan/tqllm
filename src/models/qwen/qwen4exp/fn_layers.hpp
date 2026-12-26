@@ -65,6 +65,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
                            const __half * input_h, const __nv_bfloat16 * input_b,
                            const int * d_par, const int * d_dep) {
     (void) d_dep;
+    const SideBranchScope branch_scope;
     const auto & c = checkpoint.config;
     const std::string suffix = "-" + std::to_string(layer), prefix = "blk." + std::to_string(layer) + ".";
     const int kh = checkpoint.key_heads, vh = checkpoint.value_heads, dim = checkpoint.state_dim;
@@ -115,6 +116,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
             if (branch) {
                 const Checkpoint::OnStream on(checkpoint, branch->fork());
                 checkpoint.project(prefix + "ssm_beta_alpha.weight", input.p, ba_buf->p, c.hidden, 2 * vh, 1);
+                branch->mark();
             }
             checkpoint.project(prefix + "attn_qkv_gate.weight", input.p, qkvg_buf->p, c.hidden, channels + vh * dim, 1);
             if (!branch) checkpoint.project(prefix + "ssm_beta_alpha.weight", input.p, ba_buf->p, c.hidden, 2 * vh, 1);
@@ -122,8 +124,9 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
             const FnSharedA8 shared_a8(checkpoint, prefix, "attn_qkv.weight", "attn_gate.weight", input.p, n);
             if (branch) {
                 const Checkpoint::OnStream on(checkpoint, branch->fork());
-                checkpoint.project(prefix + "attn_gate.weight", input.p, z.p, c.hidden, vh * dim, n);
                 project_alpha_beta(checkpoint, prefix, input.p, a.p, b.p, c.hidden, vh, n);
+                branch->mark();
+                checkpoint.project(prefix + "attn_gate.weight", input.p, z.p, c.hidden, vh * dim, n);
             }
             if (half_io) {
                 checkpoint.project(prefix + "attn_qkv.weight", input.p, nullptr, c.hidden, channels, n, qkvh->p);
@@ -204,7 +207,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
             carry->neg_a = neg_a; carry->bias = bias; carry->kh = kh; carry->vh = vh; carry->dim = dim; carry->eps = float(checkpoint.epsilon);
         }
         const float * state_in = carry ? carry->state->p : state.p;
-        if (branch) branch->join();
+        if (branch) branch->wait_mark();
         if (pre && pre->fused_defer && carry && !d_par) {
             auto & fd = *pre->fused_defer;
             require(fd.count < tqllm_cuda::GdnFusedSeqs::kMax, "GDN fused: too many sequences in one batch");
@@ -250,7 +253,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
             carry->neg_a = neg_a; carry->bias = bias; carry->kh = kh; carry->vh = vh; carry->dim = dim; carry->eps = float(checkpoint.epsilon);
         }
         const float * state_in = carry ? carry->state->p : state.p;
-        if (branch) branch->join();
+        if (branch) branch->wait_mark();
         if (pre && pre->defer && carry) {
             auto & d = *pre->defer;
             require(d.count < tqllm_cuda::GdnSeqs::kMax, "GDN: too many sequences in one batch");
@@ -264,6 +267,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
                                float(checkpoint.epsilon), nullptr, state_f16, checkpoint.gdn_grouped_heads);
         if (carry) std::swap(carry->state, carry->state2);
     }
+    if (branch) branch->join();
     if (fixtures) compare("gdn_recurrent_output" + suffix, out.get(), fixtures->values("attn_output" + suffix), .02);
     if (fixtures && fixtures->has("new_state" + suffix))
         compare("gdn_recurrent_state" + suffix, next_state.get(), fixtures->values("new_state" + suffix), .02);
@@ -362,6 +366,16 @@ inline void kv_decode_tail_to_device(AttentionState & a, size_t k_rb, size_t v_r
     a.k->ensure_range_on_device(k_rb, pos, end, a.len, false);
     a.v->ensure_range_on_device(v_rb, pos, end, a.len, false);
 }
+// the QSA selection scratch every layer shares, for a step of `rows` queries (qsa_scratch_rows)
+inline tqllm_cuda::QsaBatchScratch * shared_qsa_scratch(const Checkpoint & cp, int rows, int ratio, int top_k) {
+    auto & batch = cp.rt.qsa_batch;
+    if (!batch || batch->max_queries < rows) {
+        batch.reset(); ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
+        batch = std::make_unique<tqllm_cuda::QsaBatchScratch>(
+            tqllm::flashnext::qsa_scratch_rows(rows, cp.rt.kv_capacity, tqllm::device_free_bytes()), cp.rt.kv_capacity, ratio, top_k);
+    }
+    return batch.get();
+}
 inline void attention_core(const Checkpoint & checkpoint, const float * input_p, float * result, int n,
                            int layer, const Fixtures * fixtures, AttentionState * carry, const AttnPre * pre = nullptr, float * raw_out = nullptr,
                            const __half * input_h = nullptr, const __nv_bfloat16 * input_b = nullptr,
@@ -380,6 +394,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                            const int * d_pos, int d_pos_max,
                            tqllm_cuda::QsaBatchScratch * qsa_batch_in,
                            const int * d_par, const int * d_dep, int state_slot) {
+    const SideBranchScope branch_scope;
     const auto & c = checkpoint.config;
     const int sl = state_slot >= 0 ? state_slot : layer;
     const std::string suffix = "-" + std::to_string(layer), prefix = "blk." + std::to_string(layer) + ".";
@@ -561,16 +576,9 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
             Device<float> iq(size_t(n) * iheads * idim);
             checkpoint.project(prefix + "indexer.q_proj.weight", input.p, iq.p, c.hidden, iheads * idim, n);
             const float * qnorm = checkpoint.dense_device(prefix + "indexer.q_norm.weight");
-            auto & rt_batch = checkpoint.rt.qsa_batch;
             const int qb = std::min(n, checkpoint.rt.qsa_block);
             tqllm_cuda::QsaBatchScratch * batch_ptr = qsa_batch_in;
-            if (!batch_ptr) {
-                if (!rt_batch || rt_batch->max_queries < qb) {
-                    rt_batch.reset(); ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
-                    rt_batch = std::make_unique<tqllm_cuda::QsaBatchScratch>(std::max(qb, 16), checkpoint.rt.kv_capacity, ratio, top_k);
-                }
-                batch_ptr = rt_batch.get();
-            }
+            if (!batch_ptr) batch_ptr = shared_qsa_scratch(checkpoint, qb, ratio, top_k);
             for (int q0 = 0; q0 < n; q0 += qb) {
                 const int nb = std::min(qb, n - q0);
                 require(!d_par || (q0 == 0 && nb == n), "QSA tree verify requires single batch");
@@ -860,14 +868,16 @@ struct MixerResult { std::vector<float> mixed, inject; };
 // the low-rank activation is written with its image too, so no projection converts its input
 // rs (prefill sub-chunks > 64 tokens): `normalized` is only a key for the BF16 image; the mix recomputes the normalized rows from
 // (rs_x, rs, rs_gamma), the inputs the norm read
-// mixed_h (decode blocks): also the FP16 image of the mixed rows, when the fused up + mix launch runs; returns whether it did
+// mixed_h (decode blocks): also the FP16 image of the mixed rows, when the last launch can write it; returns whether it did
+// normalized_h: the rows' FP16 image from the norm, for a mixer that joins_exact (normalized_bf16 may then be null)
 inline bool mix_device(const Checkpoint & checkpoint, const std::string & prefix, const float * normalized, int n,
                        float * mixed, float * inject, const __nv_bfloat16 * normalized_bf16 = nullptr,
                        const float * rs_x = nullptr, const float * rs = nullptr, const float * rs_gamma = nullptr, SideBranch * branch = nullptr,
-                       __half * mixed_h = nullptr) {
+                       __half * mixed_h = nullptr, const __half * normalized_h = nullptr) {
     const auto & c = checkpoint.config; const int h = c.hidden, streams = c.hc, width = h * streams;
+    const SideBranchScope branch_scope;
     Device<float> low(size_t(n) * c.hc_low_rank), logits(size_t(n) * width);
-    if (normalized_bf16) {
+    if (normalized_bf16 || normalized_h) {
         Device<__nv_bfloat16> lowb(low.count);
         // branch (a one-sequence decode step on device maps): the inject projection beside down / up, joined before the mix
         if (!inject) branch = nullptr;
@@ -884,6 +894,22 @@ inline bool mix_device(const Checkpoint & checkpoint, const std::string & prefix
               checkpoint.project(prefix + "up.weight", low.p, logits.p, c.hc_low_rank, width, n); }
             tqllm_cuda::hc_mix(normalized, logits.p, mixed, h, streams, n, nullptr);
             return false;
+        }
+        // quantised down and inject of two tensors: one launch on one FP16 image, up and the mix in another, with the bits
+        // of the separate launches below (tests/mixer_rows.cu)
+        if (!rs && inject && checkpoint.joins_exact(prefix, n)) {
+            const int rows = c.hc_low_rank + streams;
+            Device<float> stacked(size_t(n) * rows); Device<__half> lowh(low.count);
+            { const Checkpoint::SharedInput shared(checkpoint, normalized, size_t(n) * width, const_cast<__half *>(normalized_h));
+              checkpoint.project(prefix + "down_inject.weight", normalized, stacked.p, width, rows, n); }
+            tqllm_cuda::hc_low_split_h(stacked.p, rows, c.hc_low_rank, streams, lowh.p, inject, n, nullptr);
+            if (checkpoint.project_hc_up_mix(prefix + "up.weight", lowh.p, normalized, nullptr, nullptr, mixed, mixed_h, h, streams, c.hc_low_rank, n))
+                return mixed_h != nullptr;
+            const float * key = reinterpret_cast<const float *>(lowh.p);
+            { const Checkpoint::SharedInput shared(checkpoint, key, low.count, lowh.p);
+              checkpoint.project(prefix + "up.weight", key, logits.p, c.hc_low_rank, width, n); }
+            tqllm_cuda::hc_mix(normalized, logits.p, mixed, h, streams, n, nullptr, mixed_h);
+            return mixed_h != nullptr;
         }
         if (branch) { const Checkpoint::OnStream on(checkpoint, branch->fork()); checkpoint.project(prefix + "inject.weight", normalized, inject, width, streams, n); }
         { const Checkpoint::SharedBf16 img(checkpoint, normalized, size_t(n) * width, normalized_bf16);
@@ -951,7 +977,7 @@ inline void mix_device_h(const Checkpoint & checkpoint, const std::string & pref
     checkpoint.project(prefix + "up.weight", low.p, nullptr, c.hc_low_rank, width, n, logits.p);
     mix(logits.p);
 }
-// decode blocks (n <= 8) with merged quantized down_inject.weight + quantized up.weight (e.g. Q8_0 / Q6_K):
+// blocks of up to 64 rows with merged quantized down_inject.weight + quantized up.weight (e.g. Q8_0 / Q6_K):
 // one merged down_inject launch over the FP16 norm image, hc_low_split_h to FP16 low + F32 inject, up over FP16 low,
 // then hc_mix_rs writing both F32 mixed and FP16 mixed_h directly (zero extra F32->FP16 conversions).
 inline void mix_device_qdi(const Checkpoint & checkpoint, const std::string & prefix, __half * img, int n,
@@ -966,7 +992,7 @@ inline void mix_device_qdi(const Checkpoint & checkpoint, const std::string & pr
           checkpoint.project(prefix + "down_inject.weight", key, stacked.p, width, lr + streams, n); }
         tqllm_cuda::hc_low_split_h(stacked.p, lr + streams, lr, streams, lowh.p, inject, n, nullptr);
     }
-    if (!checkpoint.project_k6_hc_up_mix_rs(prefix + "up.weight", lowh.p, rs_x, rs, rs_gamma, mixed, mixed_h, h, streams, lr, n)) {
+    if (!checkpoint.project_hc_up_mix(prefix + "up.weight", lowh.p, rs_x, rs, rs_gamma, mixed, mixed_h, h, streams, lr, n)) {
         Device<float> logits(size_t(n) * width);
         const float * low_key = reinterpret_cast<const float *>(lowh.p);
         { const Checkpoint::SharedInput shared(checkpoint, low_key, size_t(n) * lr, lowh.p);

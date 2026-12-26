@@ -187,20 +187,26 @@ Dflash2Drafter::Dflash2Drafter(const std::string & path, int target_hidden, int 
       shortlist_k_(shortlist_k), shortlist_map_(shortlist_map), eps_(eps) {
     const auto f = gguf_open(path);
     const std::string A = "dflash.";
-    if (int(f.num(A + "embedding_length")) != hidden_) throw std::runtime_error("DFlash2 drafter: hidden size differs from the target");
+    if (f.whole(A + "embedding_length") != hidden_) throw std::runtime_error("DFlash2 drafter: hidden size differs from the target");
     if (f.tensors.count("markov_w1.weight")) throw std::runtime_error("DFlash2 drafter: a DSpark file (not supported by this module)");
-    ffn_ = int(f.num(A + "feed_forward_length")); heads_ = int(f.num(A + "attention.head_count"));
-    kvheads_ = int(f.num(A + "attention.head_count_kv")); hd_ = int(f.num(A + "attention.key_length"));
-    block_ = int(f.num(A + "block_size")); group_ = int(f.num(A + "conv_group_size"));
-    window_ = int(f.num(A + "attention.sliding_window", 0)); rank_ = int(f.num(A + "selector_rank"));
-    theta_ = float(f.num(A + "rope.freq_base"));
-    mask_id_ = uint32_t(f.num("tokenizer.ggml.mask_token_id"));
+    ffn_ = f.whole(A + "feed_forward_length", 1); heads_ = f.whole(A + "attention.head_count", 1);
+    kvheads_ = f.whole(A + "attention.head_count_kv", 1); hd_ = f.whole(A + "attention.key_length");
+    block_ = f.whole(A + "block_size", 1); group_ = f.whole(A + "conv_group_size", 1);
+    window_ = f.whole_or(A + "attention.sliding_window", 0); rank_ = f.whole(A + "selector_rank", 1);
+    theta_ = float(f.real(A + "rope.freq_base"));
+    mask_id_ = f.token_in("tokenizer.ggml.mask_token_id", uint64_t(vocab_));
     if (f.has(A + "tap_mode") && f.str(A + "tap_mode") == "next_attn_mix") next_attn_mix_ = true;
-    if (hd_ != 128 || int(f.num(A + "selector_top_k")) != 16 || int(f.num(A + "conv_kernel_size")) != 2 || block_ > 16 || window_ <= 0)
+    if (hd_ != 128 || f.whole(A + "selector_top_k") != 16 || f.whole(A + "conv_kernel_size") != 2 || block_ > 16 || window_ <= 0 || window_ > 1 << 24 || f.whole(A + "block_count") > kMostLayers || heads_ % kvheads_ || hidden_ % group_)
         throw std::runtime_error("DFlash2 drafter: unsupported shape");
     for (double v : dflash2_target_layers_from_gguf(f.kv.at(A + "target_layers").arr, hidden_))
-        layers_.push_back(int(v) - 1);  // one-based in the GGUF
-    const int H = hidden_, nf = int(layers_.size()), qd = heads_ * hd_, kd = kvheads_ * hd_, nl = int(f.num(A + "block_count"));
+        if (!(v >= 1 && v <= 65536) || v != std::floor(v)) throw std::runtime_error("DFlash2 drafter: " + A + "target_layers holds no layer number");
+        else layers_.push_back(int(v) - 1);  // one-based in the GGUF; the target checks them against its own layer count
+    if (layers_.empty()) throw std::runtime_error("DFlash2 drafter: " + A + "target_layers is empty");
+    check_int_product("DFlash2 drafter: " + A + "attention.head_count x attention.key_length", {heads_, hd_, 3});
+    check_int_product("DFlash2 drafter: 2 x " + A + "feed_forward_length", {2, ffn_});
+    check_int_product("DFlash2 drafter: " + A + "target_layers x embedding_length", {int64_t(layers_.size()), hidden_});
+    check_int_product("DFlash2 drafter: " + A + "block_count x the key and value rows", {f.whole(A + "block_count", 1), 2, kvheads_, hd_});
+    const int H = hidden_, nf = int(layers_.size()), qd = heads_ * hd_, kd = kvheads_ * hd_, nl = f.whole(A + "block_count", 1);
 
     const Upload up = [this](const void * h, size_t b) { void * d = dev(b); ck(cudaMemcpy(d, h, b, cudaMemcpyHostToDevice)); return static_cast<const void *>(d); };
     auto format = [](uint32_t type) {

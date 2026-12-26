@@ -110,12 +110,17 @@ void prep_qkv_quant(const bf16 * q_in, size_t q_in_stride,
                     float eps, const int * dpos, cudaStream_t s);
 
 // Fused causal / SWA GQA attention (HD = 128) + sigmoid output gate + basis preparation for o_proj.
+// `gate` and `gate_stride` (in bf16 elements) must satisfy 8-byte alignment (gate_stride % 4 == 0).
+// When `picks != nullptr`, reads picked KV cache positions directly (`picks[row * pick_width + k]`) for active
+// rows in `row_mask` without gathering K/V rows (bit-identical to gathering into a contiguous buffer).
 void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
                            const bf16 * gate, size_t gate_stride,
                            void * out, float * part, const int * dpos,
                            int rows, int seq_hint, int n_head, int n_head_kv,
                            float scale, int window, int ring, PrepOut mode, cudaStream_t s,
-                           const int * d_tree_dep = nullptr, const uint16_t * d_tree_anc = nullptr);
+                           const int * d_tree_dep = nullptr, const uint16_t * d_tree_anc = nullptr,
+                           const int32_t * picks = nullptr, int pick_width = 0,
+                           uint32_t row_mask = 0xffffffffu);
 
 // Same as attention_hd128_gated for Q4-g32 K/V planes (global NoPE layers, ring == 0).
 void attention_hd128_gated_q4(const bf16 * q, const uint8_t * kc_q, const uint8_t * vc_q,
@@ -133,7 +138,9 @@ void attention_hd128_gated_quant(const bf16 * q, const void * kc, const void * v
                                  void * out, float * part, const int * dpos,
                                  int rows, int seq_hint, int n_head, int n_head_kv,
                                  float scale, PrepOut mode, cudaStream_t s,
-                                 const int * d_tree_dep = nullptr, const uint16_t * d_tree_anc = nullptr);
+                                 const int * d_tree_dep = nullptr, const uint16_t * d_tree_anc = nullptr,
+                                 const int32_t * picks = nullptr, int pick_width = 0,
+                                 uint32_t row_mask = 0xffffffffu);
 
 // Per-layer KV plane compaction descriptor for speculative tree verification commit.
 struct MuseTreeKvDesc {
@@ -153,7 +160,8 @@ void compact_tree_feat(bf16 * feat, size_t feat_dim, const int * d_path, int m, 
 // Shared split-K partial merge + sigmoid output gate + basis prep for HD = 128 decode/verify.
 void attention_hd128_merge_gate(const float * part, const bf16 * gate, size_t gate_stride,
                                 void * out, int rows, int n_head, int n_splits,
-                                PrepOut mode, cudaStream_t s);
+                                PrepOut mode, cudaStream_t s,
+                                uint32_t row_mask = 0xffffffffu);
 
 // Muse attention output gate before o_proj: y[i] = attn_out[i] * sigmoid(gate[i]).
 void attn_sigmoid_gate(const bf16 * attn_out, const bf16 * gate, bf16 * y, size_t n, cudaStream_t s);

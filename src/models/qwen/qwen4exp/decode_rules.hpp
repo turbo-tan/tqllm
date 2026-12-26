@@ -22,6 +22,7 @@
 #include <string>
 #include "expert_path_rules.hpp"
 #include "dflash_rules.hpp"
+#include "copy_window_rules.hpp"
 
 namespace tqllm::flashnext {
 
@@ -387,10 +388,11 @@ inline int slot_floor(int target, int tier_a, int tier_b, int min_slots = 64) {
     return std::min(target, std::max(min_slots, int(int64_t(target) * tier_a / tier_b)));
 }
 
-// Slot tiers (a bank sized to what is free, the free memory shared by every layer a refill rebuilds) for one sequence,
-// small cards included: without them a 12 GB refill after a 16K prompt rebuilt full banks down to its keep and left 4 of
+// Slot tiers (a bank sized to what is free, the free memory shared by every layer a refill rebuilds) for any number of
+// sequences, small cards included: without them a 12 GB refill after a 16K prompt rebuilt full banks down to its keep and left 4 of
 // 48 layers without one (every expert of those layers a PCIe miss: decode 9.5 tok/s instead of ~48).
-inline bool slot_tiers(size_t sequences, bool keep_override) { return sequences == 1 && !keep_override; }
+// Two slots on a 16 GB card had 38 of 40 banks back after a 45K prompt, 34 after 91K: 78 MB free and 236 banks dropped in 160 tokens.
+inline bool slot_tiers(bool keep_override) { return !keep_override; }
 
 // What regrow() at a request's start keeps free: the base room plus the request's own state, scaled from one sequence's
 // full-context state (a long request after a long request keeps the smaller banks instead of rebuilding them unchanged).
@@ -502,10 +504,10 @@ inline size_t bank_tier_keep_bytes(bool small_card, bool single_slot_full) {
     if (!small_card) return size_t(256) << 20;
     return single_slot_full ? (size_t(256) << 20) : (size_t(512) << 20);
 }
-// Spare VRAM headroom preserved when refilling vision- or KV-lent banks outside a prefill plan:
-// matches set_layer_tiers' keep on single-slot small cards, and 256 MiB elsewhere (including --np > 1).
+// What stays free beside the expert banks, the one rule for sizing a bank (set_layer_tiers), the prompt's refill
+// (refill_borrowed) and each bank it builds (refill_layer_bank). With 256 MB in one place and 512 in another, a refill goes below its keep.
 inline size_t lent_refill_keep_bytes(bool small_card, size_t sequences, int slots, int experts, bool has_drafter) {
-    return bank_tier_keep_bytes(small_card && sequences == 1, slots >= experts && !has_drafter);
+    return bank_tier_keep_bytes(small_card, sequences == 1 && slots >= experts && !has_drafter);
 }
 inline size_t full_step_graph_min_free_bytes() { return bank_tier_keep_bytes(false, true) / 2; }
 // regrow() / grow_into() already verify post-swap fr >= keep_free + grow (and shrink_to_free() increases free VRAM),
@@ -625,10 +627,11 @@ inline bool fast_accumulate(bool exact, int rows) { return !exact && rows >= kFa
 // --prompt-cache: prompt tokens a slot reuses. Its last prompt `seq` left its state at `snap` (kTail before that prompt's
 // end); a new prompt reuses [0, snap) when it is longer than snap and equals seq on [0, snap] (the token at snap pairs with
 // residual snap - 1 in the MTP KV). Anything else prefills from 0.
+// Compared as bytes: ids are 32 bits on both sides, and a request asks several times over its whole prompt.
 template<class A, class B> inline int reusable_prefix(const A & seq, int snap, const B & prompt) {
+    static_assert(sizeof(seq[0]) == 4 && sizeof(prompt[0]) == 4, "token ids are 32 bits");
     if (snap <= 0 || prompt.size() <= size_t(snap) || seq.size() <= size_t(snap)) return 0;
-    for (size_t i = 0; i <= size_t(snap); ++i) if (int64_t(seq[i]) != int64_t(prompt[i])) return 0;
-    return snap;
+    return std::memcmp(seq.data(), prompt.data(), (size_t(snap) + 1) * 4) == 0 ? snap : 0;
 }
 inline bool image_snapshot_matches(const std::vector<tqllm::ImageSpanKey> & prev,
                                    const std::vector<tqllm::ImageSpanKey> & cur, uint32_t snap) {
@@ -904,6 +907,20 @@ inline float mtp_draft_tau(int cc, int experts, bool unified = false) {
     if (experts > 256 || (cc >= 120 && unified)) return kDraftTau;
     return (cc / 10 == 7) ? 0.80f : 0.88f;
 }
+// A chunk's host prep leaves the embedding rows out when the card gathers them from its word table. Decided on the engine's
+// thread, before the prep's thread starts: that thread must read neither the table's pointer (make_room or the kept K/V's
+// growth gives the table back meanwhile) nor keep_rows (set after the first prep started). A table given back later:
+// fill_prompt_rows.
+inline bool card_gathers_rows(bool table_on_card, bool split, bool hot_map, bool images, bool keep_rows) {
+    return table_on_card && !split && !hot_map && !images && !keep_rows;
+}
+// A prompt chunk's host embedding rows: gathered first when the prep skipped them (the word table was on the GPU and was given
+// back since), then copied to `keep` (the MTP catch-up's rows; nullptr: not kept). The other order left `keep` unwritten.
+template <class GatherFn>
+inline void fill_prompt_rows(std::vector<float> & rows, float * keep, GatherFn && gather) {
+    if (rows.empty()) rows = gather();
+    if (keep) std::memcpy(keep, rows.data(), rows.size() * sizeof(float));
+}
 // DFlash2 chain cut (Dflash2Drafter::set_tau: a chain stops at its first draft below this probability among its position's 16
 // best). With every expert resident (GB10) each further verify row reads more distinct experts, so unsure drafts cost more
 // than they keep: 0.35 (Strata's CUDA --draft-conf). Discrete cards keep the full chain (0.9 lost 10 % on 2x 4090, 11-14).
@@ -1105,14 +1122,24 @@ struct CopyHistoryEntry {
     mutable CopyIndex idx;
 };
 
+// match_len: how many tokens before the continuation equal the text's end (3: the n-gram alone; counted up to kCopyMatchMax)
+constexpr size_t kCopyMatchMax = 64;
 inline std::vector<int> copy_draft_extended_indexed(const std::vector<int> & ctx, CopyIndex & ctx_idx,
                                                     const std::vector<int> & ext,
-                                                    const std::vector<CopyHistoryEntry> & history, int max_len) {
+                                                    const std::vector<CopyHistoryEntry> & history, int max_len,
+                                                    int * match_len = nullptr) {
+    if (match_len) *match_len = 0;
     const size_t n = ctx.size(), d = ext.size(), m = n + d;
     if (max_len <= 0 || m < 4) return {};
     auto tok_at = [&](size_t idx) -> int { return idx < n ? ctx[idx] : ext[idx - n]; };
     const int t0 = tok_at(m - 3), t1 = tok_at(m - 2), t2 = tok_at(m - 1);
+    auto count_match = [&](auto && at, int start) {
+        size_t k = 3;
+        while (match_len && k < std::min(kCopyMatchMax, m) && size_t(start) + 3 > k && at(size_t(start) + 2 - k) == tok_at(m - 1 - k)) ++k;
+        if (match_len) *match_len = int(k);
+    };
     auto extract = [&](int start) -> std::vector<int> {
+        count_match(tok_at, start);
         const size_t b = size_t(start) + 3;
         const size_t e = std::min(m, b + size_t(max_len));
         std::vector<int> out(e - b);
@@ -1131,8 +1158,8 @@ inline std::vector<int> copy_draft_extended_indexed(const std::vector<int> & ctx
         if (it->toks.size() < 4) continue;
         it->idx.sync(it->toks);
         if (const int i = it->idx.find_last(it->toks, int(it->toks.size()) - 4, t0, t1, t2); i >= 0) {
-            const size_t b = size_t(i) + 3;
-            const size_t e = std::min(it->toks.size(), b + size_t(max_len));
+            count_match([&](size_t q) { return it->toks[q]; }, i);
+            const size_t b = size_t(i) + 3, e = std::min(it->toks.size(), b + size_t(max_len));
             return std::vector<int>(it->toks.begin() + long(b), it->toks.begin() + long(e));
         }
     }
@@ -1140,9 +1167,9 @@ inline std::vector<int> copy_draft_extended_indexed(const std::vector<int> & ctx
 }
 
 inline std::vector<int> copy_draft_indexed(const std::vector<int> & ctx, CopyIndex & ctx_idx,
-                                           const std::vector<CopyHistoryEntry> & history, int max_len) {
+                                           const std::vector<CopyHistoryEntry> & history, int max_len, int * match_len = nullptr) {
     static const std::vector<int> kEmpty;
-    return copy_draft_extended_indexed(ctx, ctx_idx, kEmpty, history, max_len);
+    return copy_draft_extended_indexed(ctx, ctx_idx, kEmpty, history, max_len, match_len);
 }
 
 // The draft head (the draft-vocabulary rows of the LM head, read by every MTP catch-up and draft) as Q4_0 when the file's
@@ -1161,23 +1188,6 @@ constexpr float kCoupledDraftShare = 0.02f;
 inline float coupled_draft_log_cut(int top_k, float top_p) {
     return (top_k > 0 || top_p < 1.f) ? std::log(kCoupledDraftShare) : -std::numeric_limits<float>::infinity();
 }
-// Copy windows (one sequence, MTP): a copy continuation longer than the MTP's window verifies 8 or 16 rows (two more graph
-// sizes, not one per length; Strata's lookup windows are the same sizes) while this request's copies keep being taken whole; otherwise
-// the MTP's window. A copy-heavy answer (code repeating its names, a summary quoting its document) then takes up to 16
-// tokens a step; a missed wide window costs ~2x a step, so one miss halves the rate and three whole takes restore it.
-constexpr int kCopyWideMid = 7, kCopyWideMax = 15;
-constexpr float kCopyWideRate = 0.9f;
-// --exact on allows up to 8 verify rows (kCopyWideMid = 7 drafts): 8-row verifies are exact-text-identical to 2..5 rows.
-inline int copy_window(int copy_len, int drafts, float copy_rate, bool exact) {
-    if (copy_len <= drafts || copy_rate < kCopyWideRate) return std::min(copy_len, drafts);
-    if (!exact && copy_len >= kCopyWideMax) return std::max(drafts, kCopyWideMax);
-    return std::max(drafts, copy_len >= kCopyWideMid ? kCopyWideMid : drafts);
-}
-// the copy rate: per copy step, half the old rate plus half the share of its drafts kept (1 at a request's start)
-inline float copy_rate_after(float rate, int offered, int kept) {
-    return offered > 0 ? 0.5f * rate + 0.5f * float(kept) / float(offered) : rate;
-}
-
 // An MTP GGUF that repeats a trunk tensor outside its MTP block (llama.cpp's Qwen4 MTP file carries token_embd / output
 // copies): the trunk's copy serves when type and shape agree; a differing copy is an error (which would the MTP use?).
 inline bool mtp_copy_of_trunk(uint32_t trunk_type, const std::vector<uint64_t> & trunk_ne, uint32_t mtp_type, const std::vector<uint64_t> & mtp_ne) {

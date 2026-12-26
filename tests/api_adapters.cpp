@@ -147,6 +147,24 @@ static void test_messages() {
     for (const char * e : {"event: message_start", "event: content_block_start", "\"text_delta\"",
                            "\"input_json_delta\"", "event: content_block_stop", "\"stop_reason\": \"tool_use\"", "event: message_stop"})
         CHECK(has(sent, e));
+    CHECK(!has(sent, "\"stop_reason\": \"max_tokens\""));
+    // a complete call in a reply that the token limit cut: the client sees the cut, whole and streamed
+    std::string cut_chat = chat;
+    cut_chat.replace(cut_chat.find("\"finish_reason\":\"tool_calls\""), 28, "\"finish_reason\":\"length\"");
+    CHECK(s(at(tqllm::parse_json(tqserve::chat_to_messages(cut_chat, "tqllm")), "stop_reason")) == "max_tokens");
+    // the streamed arguments are always one JSON object, like the input of the whole answer
+    for (const std::string args : {R"({"city":"Paris")", R"({"n":01})", R"({"p": 1e400})", ""}) {
+        std::string call = R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"ls","arguments":)", out;
+        tqserve::jstr(call, args);
+        call += R"(}}]},"finish_reason":null}]})";
+        tqserve::MessagesSse one("tqllm", [&](const std::string & x) { out += x; return true; });
+        CHECK(one.begin() && one.feed("data: " + call + "\n\n") &&
+              one.feed("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"));
+        const std::string want = args.empty() ? "{}" : args == R"({"p": 1e400})" ? args : "{\"_raw\": " + [&] { std::string q; tqserve::jstr(q, args); return q; }() + "}";
+        std::string quoted;
+        tqserve::jstr(quoted, want);
+        CHECK(has(out, "\"partial_json\": " + quoted) && has(out, "\"stop_reason\": \"max_tokens\""));
+    }
     CHECK(!has(sent, "thinking"));  // unsigned thinking blocks stall Anthropic clients
 }
 

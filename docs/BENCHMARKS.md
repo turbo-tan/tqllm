@@ -14,6 +14,11 @@ Single RTX 3090 (`sm_86`, `--context 8192 --np 1 --mmproj`). Held-out KLD vs BF1
 | `TQ_M` | `12.52 GB` (`3.60`) | `0.07286 / 0.00988` | `92.18%` | `98.0% (196/200)` | `46.4 tok/s` (`122.8` w/ DFlash2) | `2,469.2 tok/s` | `15,248 MiB` |
 | `TQ_L` | `15.12 GB` (`4.34`) | `0.03788 / 0.00353` | `95.20%` | `98.0% (196/200)` | `45.5 tok/s` (`273.9` text w/ DFlash2) | `2,436.9 tok/s` | `17,744 MiB` |
 
+Muse Glimmer 1.5's chat template writes today's date into the system prompt unless `current_date` is given, so runs on
+different days can differ in text and speed without a change in the engine. For runs that are compared across days, start
+the server with `--chat-template-kwargs '{"current_date":"2026-12-24"}'` (or send
+`"chat_template_kwargs": {"current_date": "2026-12-24"}` in each request) and use the same date for every run.
+
 ## tqLLM 3.0.0 (2026-12-08) - Qwen4-35B-A3B
 
 Every cell reports **`Prefill (TTFT s) | Decode (tok/s) | Total Execution Time (wall s)`**.

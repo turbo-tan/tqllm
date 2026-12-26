@@ -23,10 +23,12 @@ static __constant__ float kH5[25] = {
     0x1.c9f25cp-2f, -0x1.3fd49cp-1f, 0x1.2085f4p-1f, -0x1.260518p-2f, -0x1.953fd8p-4f,
     0x1.c9f25cp-2f, -0x1.260518p-2f, -0x1.3fd49cp-1f, -0x1.953fd8p-4f, 0x1.2085f4p-1f};
 
-__device__ __forceinline__ uint32_t code16(uint32_t w) {  // FNT c2 on the low 16 bits of w
+// FNT c2 on the low 16 bits of w. MASK_REG: the mask from a register (hash_pair) or as an immediate; the same value.
+template <bool MASK_REG = true> __device__ __forceinline__ uint32_t code16(uint32_t w) {
     const uint32_t y = (w * 0x9E3779B1u + 0x7F4A7C15u) & 0xFFFFu;
     const uint32_t z = y * 0x2C1B3C6Du + 0x9E3779B9u, z2 = z * 0x297A2D39u + 0x7F4A7C15u;
-    return hadd2u((z & 0x8FFF8FFFu) ^ 0x3B603B60u, (z2 & 0x8FFF8FFFu) ^ 0x3B603B60u);
+    if constexpr (MASK_REG) return tqllm_cuda::tqtk::hash_pair(z, z2);
+    else return hadd2u((z & 0x8FFF8FFFu) ^ 0x3B603B60u, (z2 & 0x8FFF8FFFu) ^ 0x3B603B60u);
 }
 
 // KB stream bits per pair, NB blocks per scale group, WIN window bits (16: FNT, 18: TQT)
@@ -37,7 +39,7 @@ template <int KB_, int NB_, int WIN> struct Code {
     static_assert(WIN == 16 || WIN == 18, "trellis window");
     static __device__ __forceinline__ uint32_t dec(uint32_t v) {
         if constexpr (WIN == 18) return tqllm_cuda::tqtk::pair_win(v);
-        else return code16(v);
+        else return code16<>(v);
     }
 };
 template <int KB> using FntCode = Code<KB, 5, 16>;
@@ -45,6 +47,10 @@ template <int KB> using Fnt512Code = Code<KB, 4, 16>;
 // FNT over 512-weight groups at the rate each expert's slot names (fnt_slots.hpp): decoded by Fnt512Code<k> of that slot.
 // The group is common to every k; KB only sets the launch bound (an odd rate's).
 struct FntAnyRate : Fnt512Code<7> { static constexpr bool kAnyRate = true; };
+// The rate at which a fixed-rate decode kernel over 512-weight groups is faster with the immediate mask (RTX 3090, 48 experts x 2 columns:
+// gate + up at k = 6 67.8 against 76.2 us, down at k = 8 41.4 against 43.8); every other rate and the kernels over slots keep hash_pair.
+template <int KB> struct Fnt512ImmMask : Fnt512Code<KB> { static __device__ __forceinline__ uint32_t dec(uint32_t v) { return code16<false>(v); } };
+template <class C, int KB> using ImmMaskAt = std::conditional_t<std::is_same_v<C, Fnt512Code<KB>>, Fnt512ImmMask<KB>, C>;
 using TqtCode  = Code<8, 1, 18>;
 using Tqt3Code = Code<6, 1, 18>;
 using Tqt2Code = Code<4, 1, 16>;

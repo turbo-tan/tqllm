@@ -20,6 +20,7 @@
 #include "tqsense.hpp"
 #include "flags_gen.hpp"
 #if TQLLM_WITH_CUDA
+#include "device_code.hpp"
 #include "device_free_cuda.hpp"
 #include "kv_format.hpp"
 #include "models/qwen/qwen35/pplx_embed.hpp"
@@ -614,6 +615,15 @@ int main(int argc, char ** argv) {
         // the pictures' encoder and the embedding model load without a tqllm::Model, so the limit starts here
         (void) tqllm::engines();
         const tqllm::VramBudget vram_budget(size_t(std::max(0L, engine.vram_budget_mb)) << 20);
+#if TQLLM_WITH_CUDA
+        {   // before any weights are read: a card this build has no code for stops here, with the way out
+            int current = 0, visible = 0;
+            if (cudaGetDevice(&current) == cudaSuccess && cudaGetDeviceCount(&visible) == cudaSuccess)
+                tqllm::require_gpu_code(tqllm::cards_in_use(current, visible, engine.split_layers, engine.split_tp,
+                                                            engine.tp_explicit || engine.tp_world > 1, int(engine.split_at.size())));
+            else (void) cudaGetLastError();
+        }
+#endif
         std::cerr << "tqserve: loading model from " << model_path << "\n";
         tqllm::Tokenizer tokenizer;
         tokenizer.load(tokenizer_path);
@@ -992,9 +1002,9 @@ int main(int argc, char ** argv) {
                             const auto j = tqllm::parse_json(std::string(rq.body.begin(), rq.body.end()));
                             if (rq.method == "POST" && rq.path == "/v1/state/fetch") {
                                 std::vector<uint32_t> tokens;
-                                if (const auto * t = j.get("tokens"); t && t->kind == tqllm::Json::Array) for (const auto & v : t->arr) tokens.push_back(uint32_t(v.num));
+                                if (const auto * t = j.get("tokens"); t && t->kind == tqllm::Json::Array) for (const auto & v : t->arr) { uint32_t id = 0; if (!tqserve::read_token_count(&v, id)) throw std::runtime_error("\"tokens\" must hold token ids"); tokens.push_back(id); }
                                 const auto * e = j.get("entity"); const std::string entity = e && e->kind == tqllm::Json::String ? e->str : "";
-                                const auto * mb = j.get("max_bytes"); const size_t max_bytes = mb && mb->kind == tqllm::Json::Number ? size_t(mb->num) : tqserve::kStateFetchMax;
+                                const auto * mb = j.get("max_bytes"); const size_t max_bytes = mb && mb->kind == tqllm::Json::Number && mb->num >= 0 && mb->num < double(tqserve::kStateFetchMax) ? size_t(mb->num) : tqserve::kStateFetchMax;
                                 const auto t0 = std::chrono::steady_clock::now();
                                 auto blob = scheduler->on_engine([&](tqllm::Model & m) { return m.export_state_for(tokens, entity); });  // entity checked there
                                 if (!blob) { send_all(c, response(404, tqserve::json_error("no kept state for this prompt"))); }
@@ -1009,7 +1019,7 @@ int main(int argc, char ** argv) {
                                 }
                             } else if (rq.method == "POST" && rq.path == "/v1/state/ack") {
                                 const auto * cv = j.get("conv");
-                                if (cv && cv->kind == tqllm::Json::Number) { const uint64_t conv = uint64_t(cv->num); scheduler->on_engine([conv](tqllm::Model & m) { m.release_state(conv); return 0; }); }
+                                if (cv && cv->kind == tqllm::Json::Number && cv->num >= 0 && cv->num < 9007199254740992.0) { const uint64_t conv = uint64_t(cv->num); scheduler->on_engine([conv](tqllm::Model & m) { m.release_state(conv); return 0; }); }
                                 send_all(c, response(200, "{}"));
                             } else send_all(c, response(404, tqserve::json_error("not found")));
                         } catch (const std::exception & ex) { send_all(c, response(400, tqserve::json_error(ex.what()))); }
@@ -1108,6 +1118,10 @@ int main(int argc, char ** argv) {
                 try { default_kwargs = tqllm::parse_json(template_kwargs_text); } catch (const std::exception & e) { std::cerr << "tqserve: --chat-template-kwargs: " << e.what() << "\n"; return 2; }
             }
             std::cerr << "tqserve: chat template: Jinja (" << src.size() << " bytes), llama.cpp's engine\n";
+            if (tqserve::template_uses_current_date(src) && !(default_kwargs.kind == tqllm::Json::Object && default_kwargs.get("current_date"))) {
+                std::cerr << "tqserve: chat template: puts today's date into the prompt, so the same question can get another answer on another day; "
+                             "fix the date with --chat-template-kwargs '{\"current_date\":\"YYYY-MM-DD\"}'\n";
+            }
             const auto te = tqserve::detect_template_effort(src);
             template_effort = te.has_effort;
             template_has_max = te.has_max;
@@ -1259,7 +1273,7 @@ int main(int argc, char ** argv) {
                     if (request.method == "POST") {
                         const auto root = tqllm::parse_json(std::string(request.body.begin(), request.body.end()));
                         const auto * k = root.kind == tqllm::Json::Object ? root.get("slots") : nullptr;
-                        if (!k || k->kind != tqllm::Json::Number || k->num < 1) {
+                        if (!k || k->kind != tqllm::Json::Number || !(k->num >= 1 && k->num <= 2147483647.0)) {
                             status = 400;
                             body = tqserve::json_error("body must be {\"slots\": N}, N >= 1");
                         } else {

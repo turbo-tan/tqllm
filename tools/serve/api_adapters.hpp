@@ -509,8 +509,8 @@ inline std::string messages_to_chat(const std::string & body, std::string & erro
 
 namespace adapt {
 inline std::string stop_reason(const std::string & finish, bool tools) {
-    if (tools || finish == "tool_calls") return "tool_use";
-    return finish == "length" ? "max_tokens" : "end_turn";
+    if (finish == "length") return "max_tokens";  // also behind a complete call: the client must see that the reply was cut
+    return tools || finish == "tool_calls" ? "tool_use" : "end_turn";
 }
 inline Json anthropic_usage(const Json * u) {
     return O({{"input_tokens", N(u && field(*u, "prompt_tokens") ? field(*u, "prompt_tokens")->num : 0)},
@@ -629,7 +629,7 @@ private:
                     if (!ev("content_block_start", O({{"index", N(idx_)}, {"content_block", O({{"type", S("tool_use")},
                                 {"id", S("toolu_" + unique_call(str_of(field(tc, "id"))))}, {"name", S(fn ? str_of(field(*fn, "name")) : "")}, {"input", O({})}})}})) ||
                         !ev("content_block_delta", O({{"index", N(idx_)}, {"delta", O({{"type", S("input_json_delta")},
-                                {"partial_json", S(fn ? str_of(field(*fn, "arguments")) : "")}})}})))
+                                {"partial_json", S(dump(tool_input(fn ? str_of(field(*fn, "arguments")) : "")))}})}})))
                         return false;
                 }
         }

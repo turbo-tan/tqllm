@@ -140,10 +140,11 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stop_) throw std::runtime_error("server shutting down");
-            tasks_.push_back([task] { (*task)(); });
+            tasks_.push_back([task = std::move(task)] { (*task)(); });  // the queue owns it: dropped at shutdown, its caller wakes
         }
         wake_.notify_all();
-        return result.get();
+        try { return result.get(); }
+        catch (const std::future_error &) { throw std::runtime_error("server shutting down"); }
     }
     double prefill_tps() { std::lock_guard<std::mutex> lock(mutex_); return prefill_tps_.v; }
     // a kept conversation this box lent to another (state fetch): the routing estimate no longer counts it here
@@ -244,7 +245,7 @@ private:
         ChatRequest req;
         std::vector<uint32_t> prompt;
         PreparedImages images;
-        uint32_t count = 0, reused = 0;  // reused: prompt tokens the engine resumed at admission (prefix_reuse)
+        uint32_t count = 0, reused = 0;  // reused: prefix_reuse at admission, then what the engine took
         DecodeResult result;
         bool done = false;
         bool stream = false;  // stream: partial / version updated after every step
@@ -324,11 +325,11 @@ private:
         auto & job = active_[size_t(s)];
         model_.select_slot(s);
         uint64_t st[5] = {};
-        finish(tokenizer_, job->req, model_.spec_finish(st), job->result,
-               job->budget_guard.tripped ? job->budget_guard.cut_at : 0u);
-        if (model_.spec_cut(s)) {  // the engine ended this answer early (out of K / V pages): not a natural stop
-            job->result.finish_reason = "length";
-            std::fprintf(stderr, "tqserve: WARN slot %d: the answer was cut at %u tokens (out of K/V memory beside the other requests): finish_reason length\n", s, job->result.completion_tokens);
+        const auto ids = model_.spec_finish(st);
+        const bool cut = model_.spec_cut(s);  // the engine ended this answer early (out of K / V pages): not a natural stop
+        finish(tokenizer_, job->req, ids, job->result, job->budget_guard.tripped ? job->budget_guard.cut_at : 0u, cut);
+        if (cut) {
+            std::fprintf(stderr, "tqserve: WARN slot %d: the answer was cut at %u tokens (out of K/V memory beside the other requests): finish_reason %s\n", s, job->result.completion_tokens, job->result.finish_reason.c_str());
         }
         if (job->cancel.load(std::memory_order_relaxed)) job->result.finish_reason = "cancelled";
         set_timings(job->result, st);
@@ -398,13 +399,21 @@ private:
                 0.0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - job->queued_at).count());
             job->in_queue_timing = false;
         }
-        if (job->prompt.size() > kShareGain) {  // admission.hpp share_source
-            const int from = share_source(int(active_.size()), s, model_.prefix_reuse(s, job->prompt, job->images.spans),
-                                          [&](int o) { return model_.prefix_reuse(o, job->prompt, job->images.spans); });
-            if (from >= 0 && model_.share_kept(from, job->prompt, job->images.spans) && tqllm::debug_on("park"))
-                std::fprintf(stderr, "tqserve: slot %d lends its kept state to slot %d's request\n", from, s);
+        const auto admitted_at = std::chrono::steady_clock::now();
+        job->reused = reuse_after_share(int(active_.size()), s, job->prompt.size(),
+            [&](int o) { return model_.prefix_reuse(o, job->prompt, job->images.spans); },
+            [&](int from) {
+                const bool lent = model_.share_kept(from, job->prompt, job->images.spans);
+                if (lent && tqllm::debug_on("park")) std::fprintf(stderr, "tqserve: slot %d lends its kept state to slot %d's request\n", from, s);
+                return lent;
+            });  // not the larger of this and the admission's: a request started in between can have taken the kept state
+        static const bool req_log = tqllm::debug_cstr("profile_req") != nullptr;  // the engine's "req +" lines follow
+        if (req_log) {
+            const auto ms = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+            std::fprintf(stderr, "tqserve: req: %zu tokens, prompt encoded in %.2f ms, waited %.2f ms for a slot, kept prefix of %u found in %.2f ms\n",
+                         job->prompt.size(), ms(job->start, job->queued_at), ms(job->queued_at, admitted_at), job->reused,
+                         ms(admitted_at, std::chrono::steady_clock::now()));
         }
-        job->reused = std::max(job->reused, model_.prefix_reuse(s, job->prompt, job->images.spans));
         model_.select_slot(s);
         model_.set_sampling(job->req.temperature, job->req.top_p, job->req.top_k, job->req.seed, job->req.presence_penalty);
         if (!job->req.lora.empty()) model_.set_lora(job->req.lora);
@@ -489,6 +498,7 @@ private:
                 tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
                 tqllm::PrefillCancellation cancel([&] { return is_cancelled(s); });
                 model_.spec_begin(job->prompt, job->count, draft_length());
+                job->reused = model_.prompt_reused(job->reused);
             }
             if (is_cancelled(s)) throw tqllm::PrefillCancelled();
             complete_slot_prefill(s, first_published);
@@ -528,6 +538,7 @@ private:
                     tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
                     tqllm::PrefillCancellation cancel([&] { return is_cancelled(pending_slot); });
                     model_.spec_prefill_begin(job->prompt, job->count, draft_length());
+                    job->reused = model_.prompt_reused(job->reused);
                     prefilling_slot = pending_slot;
                 } catch (const tqllm::PrefillCancelled &) {
                     cancel_slot(pending_slot);
@@ -645,6 +656,7 @@ private:
                             j->done = true;
                         }
                     done_.notify_all();
+                    tasks_.clear();
                     return;
                 }
                 int busy = 0;

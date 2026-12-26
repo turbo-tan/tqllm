@@ -53,6 +53,10 @@ static void unit_test() {
     char foreign=0;
     require(!mapped.discard_pages({&foreign,1}),"discard accepted foreign view");
     require(!mapped.discard_pages({before_discard.data,size_t(-1)}),"discard accepted overflowing view");
+    mapped.release_tensor("experts");
+    require(std::equal(original.begin(),original.end(),before_discard.data),"release invalidated existing view");
+    // A model in several files (parts, a separate MTP file) releases every tensor in all of them: an unknown name is no error.
+    mapped.prefetch_tensor("in another file"); mapped.release_tensor("in another file");
     require(mapped.tensor("experts").size == 96, "mapped tensor size differs");
     for (int expert = 0; expert < 4; ++expert) {
         const auto view = mapped.expert("experts", expert);
@@ -74,6 +78,20 @@ static void unit_test() {
         const auto big = mapped.gather_rows("embeddings", many);
         for (size_t i = 0; i < many.size(); ++i) for (int col = 0; col < 32; ++col)
             require(big[i * 32 + col] == float(many[i] * 10) + col - 16, "threaded gather lost row order");
+    }
+    {   // the pages a device pins: the same bytes, whole pages, and a shared mapping (Linux copies a private mapping's to pin them)
+        const auto view = mapped.tensor("embeddings");
+        const auto pages = mapped.shared_pages("embeddings");
+        require(pages.size >= view.size && pages.size % os::page_size() == 0 && uintptr_t(pages.base.get()) % os::page_size() == 0 &&
+                pages.data >= pages.base.get() && pages.data + view.size <= pages.base.get() + pages.size &&
+                std::memcmp(pages.data, view.data, view.size) == 0, "shared pages differ from the tensor");
+#ifdef __linux__
+        char at[32]; std::snprintf(at, sizeof(at), "%lx-", (unsigned long) uintptr_t(pages.base.get()));
+        std::string line; bool shared = false;
+        std::ifstream maps("/proc/self/maps");
+        while (std::getline(maps, line)) if (line.rfind(at, 0) == 0) shared = line.find("r--s") != std::string::npos;
+        require(shared, "the pages to pin are a private mapping");
+#endif
     }
     require(mapped.discard_pages(),"whole mapping reclaim failed");
     require(mapped.gather_rows("embeddings", {4,1,4,0})==rows,"whole mapping reclaim changed row values");

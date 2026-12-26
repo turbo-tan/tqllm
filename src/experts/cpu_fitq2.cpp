@@ -122,7 +122,11 @@ inline void decode_tile_code(const uint8_t * tile, uint8_t out[256]) noexcept {
         const unsigned ph = step & 3u;
         const uint32_t a = st * fitq_split_lo(ph);
         uint32_t coarse = (a & kNib) + ((a >> 4) & kNib);
-        if constexpr (p.state_bits == 32u) coarse += (st * fitq_split_hi(ph)) & kNib;
+        if constexpr (p.nibbles > 2u) {
+            const uint32_t b = st * fitq_split_hi(ph);
+            coarse += b & kNib;
+            if constexpr (p.nibbles > 3u) coarse += (b >> 4) & kNib;
+        }
 
         uint32_t fw = 0;
         if constexpr (p.fine_bits != 3u) {

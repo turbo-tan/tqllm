@@ -254,7 +254,8 @@ GgufFile make_synthetic_fitq2_nemochonk(bool all_shared_in = false) {
         for (float & x : v) x = d(rng);
         return v;
     };
-    uint32_t v2_seed = 1000u;
+    // Random weights: with about one seed in seven an expert or index choice is so close that A8 and FP32 differ (old and new fq6 alike).
+    uint32_t v2_seed = 19000u;
 
     auto add_raw = [&](const std::string & name, uint32_t type, std::vector<uint64_t> ne, std::vector<char> bytes) {
         GgufTensor t;
