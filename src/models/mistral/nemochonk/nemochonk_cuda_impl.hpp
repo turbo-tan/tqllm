@@ -425,6 +425,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
         EngineMemory m;
         m.kv_device = kv_bytes_total;
         m.placed_embed = embedding.host_bytes();
+        m.dropped_tier = host_tier_dropped_b;
         return m;
     }
 
@@ -728,6 +729,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t host_tier_total_experts_b = 0;
     size_t host_tier_model_experts_b = 0;
     size_t host_tier_model_total_b = 0;
+    size_t host_tier_dropped_b = 0;  // RAM of a tier setup_experts() gave up for lack of VRAM (memory_report().dropped_tier)
     size_t host_tier_vram_bank_b = 0;
     size_t host_tier_reserve_b = 0;
     int host_tier_min_viable_chunks = 0;

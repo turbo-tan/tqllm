@@ -3,6 +3,7 @@
 // margin free on both ranks (within one 1024 block of it, or the line estimate), it never keeps a context that does not
 // fit, it gives up only when the smallest context (-fitc) does not fit, with a per-rank message, and it stays bounded.
 // With -fitl off it keeps the asked context or refuses after that one load, naming what each rank saw.
+// A load that gives up the experts in host RAM loses against a shorter context that keeps them (#589).
 #include "split_fit.hpp"
 
 #include <algorithm>
@@ -50,6 +51,34 @@ uint32_t best(const std::vector<Card> & cards, uint64_t margin) {
     uint32_t b = ~0u;
     for (const auto & c : cards) b = std::min<uint32_t>(b, uint32_t((c.total - c.weights - double(margin)) / c.per_tok) / 1024 * 1024);
     return b;
+}
+// A MoE model whose expert banks fill the card up to the margin, so the free reading says nothing about the context.
+// Contexts up to with_tier keep the experts in host RAM, up to without_tier the load works without them.
+struct TierCard {
+    uint32_t with_tier, without_tier;
+    bool fit_lossy = true;
+    bool reports = true;  // false: the load does not say that it dropped the tier (the fit before #589)
+};
+struct TierResult { tqllm::SplitFitStep last; int loads = 0; bool dropped = false; uint32_t over = 0; };
+TierResult run_tier(const std::vector<TierCard> & cards, uint32_t asked, uint32_t min_ctx, uint64_t margin) {
+    tqllm::SplitFit fit(asked, min_ctx, margin);
+    TierResult r;
+    uint32_t ctx = asked;
+    while (r.loads < 20) {
+        std::vector<tqllm::SplitLoad> seen;
+        r.dropped = false;
+        for (const auto & c : cards) {
+            const bool loaded = ctx <= c.without_tier, drop = loaded && ctx > c.with_tier;
+            r.dropped |= drop;
+            seen.push_back({loaded, loaded ? margin + (16u << 20) : 0u, uint64_t(16e9), c.fit_lossy, drop && c.reports ? 48ull << 30 : 0u});
+        }
+        ++r.loads;
+        r.last = fit.next(ctx, seen);
+        r.over = fit.passed_over();
+        if (r.last.kind != tqllm::SplitFitStep::load) return r;
+        ctx = r.last.ctx;
+    }
+    return r;
 }
 }  // namespace
 
@@ -150,6 +179,60 @@ int main() {
         check(floor.last.kind == tqllm::SplitFitStep::fail && floor.loads == 1 &&
               floor.error.find("(-fitc)") != std::string::npos && floor.error.find("drop -fitl off") == std::string::npos,
               "at the minimum context: dropping -fitl off cannot allow a shorter load");
+    }
+    // MoE experts in host RAM (#589, RTX 5080 16 GB, 422B file): their overhead on the card leaves room for a shorter context
+    // than a load that drops them. Such a load succeeds and leaves the margin, so the fit has to be told.
+    const std::vector<TierCard> one = {{36000, 52000}};
+    {
+        const auto r = run_tier(one, 65536, 4096, margin);
+        check(r.last.kind == tqllm::SplitFitStep::keep && !r.dropped && r.last.ctx >= 32768 && r.last.ctx <= 36000 && r.loads <= 8,
+              "65536 asked, 49152 fits only without the tier, 32768 with it: the tier stays, context " + std::to_string(r.last.ctx));
+        check(r.over == 49152, "and the note names the longer one: " + std::to_string(r.over));
+        const std::string n = tqllm::kept_tier_note(65536, r.over);
+        check(n.find("--context 49152 -fitl off") != std::string::npos, n);
+
+        const auto asked = run_tier(one, 49152, 4096, margin);
+        check(asked.last.kind == tqllm::SplitFitStep::keep && !asked.dropped && asked.last.ctx >= 32000 && asked.last.ctx <= 36000,
+              "the asked context itself fits only without the tier: a shorter one with it, context " + std::to_string(asked.last.ctx));
+        check(tqllm::kept_tier_note(49152, asked.over).find("-fitl off keeps it") != std::string::npos, "the note says how to keep it");
+
+        const auto fits = run_tier(one, 32768, 4096, margin);
+        check(fits.last.ctx == 32768 && fits.loads == 1 && !fits.dropped && fits.over == 0 && tqllm::kept_tier_note(32768, 0).empty(),
+              "fits as asked with the tier: one load, no note");
+    }
+    {   // a user's lower bound above every context that keeps the tier, and a card that never keeps it: the result without the rule
+        std::vector<TierCard> silent = one;
+        silent[0].reports = false;
+        const auto want = run_tier(silent, 65536, 40960, margin);
+        const auto r = run_tier(one, 65536, 40960, margin);
+        check(r.last.kind == tqllm::SplitFitStep::keep && r.dropped && r.last.ctx == want.last.ctx && r.over == 0,
+              "-fitc 40960: " + std::to_string(r.last.ctx) + " without the tier, as without the rule " + std::to_string(want.last.ctx));
+        const std::vector<TierCard> never = {{0, 52000}};
+        const auto low = run_tier(never, 65536, 4096, margin);
+        check(low.last.kind == tqllm::SplitFitStep::keep && low.dropped && low.last.ctx >= 49152 && low.last.ctx <= 52000 && low.loads <= 9,
+              "the tier never fits: the longest context without it, " + std::to_string(low.last.ctx) + " after " + std::to_string(low.loads) + " loads");
+        const auto min = run_tier(never, 4096, 4096, margin);
+        check(min.last.kind == tqllm::SplitFitStep::keep && min.dropped && min.loads == 1, "asked = -fitc: kept without the tier");
+        const std::vector<TierCard> none = {{0, 1000}};
+        const auto fail = run_tier(none, 65536, 4096, margin);
+        check(fail.last.kind == tqllm::SplitFitStep::fail, "fits neither way: give up");
+    }
+    {   // -fitl off: no shorter context is allowed, the asked one is kept without the tier
+        std::vector<TierCard> off = one;
+        off[0].fit_lossy = false;
+        const auto r = run_tier(off, 49152, 4096, margin);
+        check(r.last.kind == tqllm::SplitFitStep::keep && r.last.ctx == 49152 && r.dropped && r.loads == 1, "-fitl off: the asked context, one load");
+    }
+    {   // --split layer: one rank without its tier is enough
+        const std::vector<TierCard> two = {{90000, 120000}, {36000, 52000}};
+        const auto r = run_tier(two, 65536, 4096, margin);
+        check(r.last.kind == tqllm::SplitFitStep::keep && !r.dropped && r.last.ctx >= 32768 && r.last.ctx <= 36000,
+              "two ranks, one drops its tier: context " + std::to_string(r.last.ctx));
+    }
+    {
+        const std::string w = tqllm::dropped_tier_warning(48ull << 30, 49152, false);
+        check(w.find("48.0 GiB") != std::string::npos && w.find("49152") != std::string::npos && w.find("smaller --context") != std::string::npos &&
+              tqllm::dropped_tier_warning(1, 4096, true).find("smaller --context") == std::string::npos, "the warning: what, cost, what to do");
     }
     std::puts(failures ? "split fit: FAILED" : "split fit: OK");
     return failures ? 1 : 0;

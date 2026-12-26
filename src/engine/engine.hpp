@@ -32,6 +32,7 @@ struct EngineMemory {
     size_t placed_embed = 0;     // and token embeddings
     size_t placeable_head = 0;   // device bytes the int8 LM head would free in host memory (0: on host already)
     size_t placeable_embed = 0;  // and the token embeddings
+    size_t dropped_tier = 0;     // host RAM planned for MoE experts that this load gave up: no device memory left for its overhead
 };
 
 // Optional abilities: an engine that has one inherits it and returns itself from the matching Engine function.

@@ -13,11 +13,15 @@
 //     free reading includes page cache the OS reclaims, which moves between loads: a slope at or below kMinPerPos bytes
 //     per position is noise, not KV, and counts as no estimate;
 //   - the last fitting context again when a later try failed (the engine was dropped).
+// A load that had to give up the MoE experts in host RAM (SplitLoad::dropped_tier) counts as "does not fit" while a shorter
+// context, down to -fitc, may keep them: decode from the drive is several times slower than from RAM (#589). When not even
+// -fitc keeps them, the same readings are judged again without this rule. -fitl off allows no shorter context: load taken.
 // Pure host logic (tests/split_fit.cpp); the loads, the memory readings and the socket are the caller's.
 #include "fit_context.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -28,6 +32,7 @@ struct SplitLoad {         // one rank's result of one load attempt
     uint64_t free_b = 0;   // free device bytes after the load (0 when not loaded)
     uint64_t total_b = 0;  // device memory
     bool fit_lossy = true; // this rank permits a shorter context
+    uint64_t dropped_tier = 0;  // host RAM for MoE experts the load gave up to fit (EngineMemory::dropped_tier)
 };
 
 struct SplitFitStep {
@@ -46,8 +51,11 @@ public:
     }
 
     // after the load at `ctx` on every rank: what both ranks do next
-    SplitFitStep next(uint32_t ctx, const std::vector<SplitLoad> & ranks) {
+    SplitFitStep next(uint32_t ctx, const std::vector<SplitLoad> & seen) {
         ++loads_;
+        seen_.push_back({ctx, seen});
+        if (std::any_of(seen.begin(), seen.end(), [](const SplitLoad & r) { return !r.fit_lossy; })) take_dropped_ = true;
+        const std::vector<SplitLoad> ranks = judged(seen);
         if (fits(ranks)) {
             oks_.push_back({ctx, ranks});
             if (ctx >= ok_) { ok_ = ctx; ok_free_ = ranks; }
@@ -56,7 +64,7 @@ public:
             if (up && up != ok_) return {SplitFitStep::load, up};  // an estimate above ok_, or the measuring probe below it
             return ctx == ok_ ? SplitFitStep{SplitFitStep::keep, ctx} : SplitFitStep{SplitFitStep::load, ok_};
         }
-        last_fail_ = ranks;
+        last_fail_ = seen;
         if (ctx == asked_ && ctx > min_ctx_ &&
             std::any_of(ranks.begin(), ranks.end(), [](const SplitLoad & r) { return !r.fit_lossy; })) {
             refused_ = true;
@@ -68,7 +76,7 @@ public:
             const uint32_t up = loads_ < kMaxLoads ? between() : ok_;
             return {SplitFitStep::load, up ? up : ok_};
         }
-        if (ctx <= min_ctx_) return {SplitFitStep::fail, ctx};
+        if (ctx <= min_ctx_) return without_tier(ctx);
         const uint32_t half = std::max(min_ctx_, ctx / 2 / kAlign * kAlign);
         return {SplitFitStep::load, half >= ctx ? min_ctx_ : half};
     }
@@ -94,10 +102,47 @@ public:
         return s + ". Use --split-at to move layers to the card with room, fewer slots (--np), or a smaller model file";
     }
     uint32_t ok() const { return ok_; }
+    // the longest context that fitted only without the experts in host RAM and was passed over for ok(); 0: none
+    uint32_t passed_over() const {
+        uint32_t c = 0;
+        if (!take_dropped_)
+            for (const auto & o : seen_) if (o.ctx > ok_ && dropped(o.ranks) && fits(o.ranks)) c = std::max(c, o.ctx);
+        return c;
+    }
 
 private:
     static constexpr uint32_t kBisectSpan = 4 * kAlign;
     static constexpr double kMinPerPos = 1024;  // bytes per position per rank; real KV is several KB
+    struct Ok { uint32_t ctx; std::vector<SplitLoad> ranks; };
+    static bool dropped(const std::vector<SplitLoad> & ranks) {
+        return std::any_of(ranks.begin(), ranks.end(), [](const SplitLoad & r) { return r.dropped_tier > 0; });
+    }
+    // A load without the tier counts as failed, and as not measured: its free memory is no reading of the same layout.
+    std::vector<SplitLoad> judged(std::vector<SplitLoad> ranks) const {
+        if (!take_dropped_ && dropped(ranks))
+            for (auto & r : ranks) { r.loaded = false; r.free_b = 0; }
+        return ranks;
+    }
+    // Nothing fits down to -fitc. If a load fitted without the tier, go on from all readings so far with those allowed.
+    SplitFitStep without_tier(uint32_t ctx) {
+        if (take_dropped_ || std::none_of(seen_.begin(), seen_.end(), [&](const Ok & o) { return dropped(o.ranks) && fits(o.ranks); }))
+            return {SplitFitStep::fail, ctx};
+        take_dropped_ = true;
+        oks_.clear(); fails_.clear();
+        ok_ = bad_ = tried_est_ = 0;
+        probed_ = false;
+        for (const auto & o : seen_) {
+            if (fits(o.ranks)) {
+                oks_.push_back(o);
+                if (o.ctx >= ok_) { ok_ = o.ctx; ok_free_ = o.ranks; }
+                continue;
+            }
+            if (!bad_ || o.ctx < bad_) { bad_ = o.ctx; bad_free_ = o.ranks; }
+            if (std::all_of(o.ranks.begin(), o.ranks.end(), [](const SplitLoad & r) { return r.loaded; })) fails_.push_back(o);
+        }
+        const uint32_t to = loads_ < kMaxLoads ? between() : ok_;
+        return {to == ctx ? SplitFitStep::keep : SplitFitStep::load, to};
+    }
     // a context between the largest fitting one and the smallest failing one, or ok_ when none is worth a load
     uint32_t between() const {
         if (!bad_ || bad_ <= ok_) return ok_;
@@ -143,7 +188,8 @@ private:
         const uint32_t mid = (ok_ + (bad_ - ok_) / 2) / kAlign * kAlign;
         return mid > ok_ ? mid : ok_;
     }
-    struct Ok { uint32_t ctx; std::vector<SplitLoad> ranks; };
+    std::vector<Ok> seen_;         // every load as reported
+    bool take_dropped_ = false;    // loads without the tier are allowed
     std::vector<Ok> oks_, fails_;  // fails_: the failing loads every rank finished (measured)
     mutable bool probed_ = false;
     bool refused_ = false;  // -fitl off refused the asked context
@@ -154,5 +200,21 @@ private:
     int loads_ = 0;
     std::vector<SplitLoad> ok_free_, bad_free_, last_fail_;
 };
+
+// The end of the fit's line when the context was shortened to keep the experts in host RAM (over: SplitFit::passed_over).
+inline std::string kept_tier_note(uint32_t asked, uint32_t over) {
+    if (!over) return "";
+    return ", so that the experts stay in RAM; " + std::to_string(over) + " fits only without them, several times slower (" +
+           (over == asked ? "-fitl off keeps it" : "--context " + std::to_string(over) + " -fitl off") + ", experts read from the drive)";
+}
+// The one warning when a kept load runs without the experts in host RAM. shortest: --fit tried down to -fitc.
+inline std::string dropped_tier_warning(uint64_t dropped, uint32_t ctx, bool shortest) {
+    char gib[32];
+    std::snprintf(gib, sizeof gib, "%.1f GiB", double(dropped) / double(1ull << 30));
+    return "WARN no experts in RAM: at context " + std::to_string(ctx) + " the card has no room for the overhead of the planned " + gib +
+           ". Experts outside VRAM are read from the drive, replies can be several times slower. " +
+           (shortest ? "A shorter context did not help: free memory on the card, or set a smaller TQLLM_HOST_TIER"
+                     : "Use a smaller --context, free memory on the card, or set a smaller TQLLM_HOST_TIER");
+}
 
 }  // namespace tqllm

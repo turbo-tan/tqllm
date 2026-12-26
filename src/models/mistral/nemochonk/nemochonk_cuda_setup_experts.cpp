@@ -324,6 +324,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     for (const auto & kv : g.tensors) model_total_b += size_t(kv.second.bytes);
     host_tier_model_experts_b = model_all_experts_b;
     host_tier_model_total_b = model_total_b;
+    host_tier_dropped_b = 0;
 
     int coherent = 0;
     {
@@ -555,7 +556,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             padding_with_tier = padding + ht_plan.vram_overhead + cpu_lane_dev_vram + down_trans_vram + kPostPlanVramSlack;
         }
         if (free_vram <= keep_free + padding_with_tier + lazy_kv_unmapped_b + min_bank && ht_plan.elastic_chunks > 0) {
-            // Drop optional host tier before failing VRAM fit on tight GPUs.
+            // Drop optional host tier before failing VRAM fit on tight GPUs. Reported: --fit prefers a shorter context that keeps it.
+            host_tier_dropped_b = std::max(ht_plan.want_bytes, size_t(ht_plan.elastic_chunks) * ht_plan.chunk_bytes);
             ht_plan.elastic_chunks = 0;
             ht_plan.want_bytes = 0;
             ht_plan.vram_overhead = 0;
