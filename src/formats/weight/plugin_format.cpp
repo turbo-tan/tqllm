@@ -121,6 +121,13 @@ struct PluginPatch final : WeightFormat {
                                       const int * c, int e, int f, int g, bool h, cudaStream_t s) const override {
         return base->expert_gemm_with_host_counts(m, x, y, a, b, hb, c, e, f, g, h, s);
     }
+    bool expert_gemm_clamped_relu_sqr_h(const Mat & m, const __half * x, __half * y, int rows, float clamp_scale,
+                                        const int * counts, const int * host_counts, const int * groups,
+                                        int capacity, int experts, int topk, bool per_slot_input,
+                                        cudaStream_t s) const override {
+        return base->expert_gemm_clamped_relu_sqr_h(unwrap(m), x, y, rows, clamp_scale, counts, host_counts, groups,
+                                                    capacity, experts, topk, per_slot_input, s);
+    }
     bool expert_gemm_i8(const Mat & m, const int8_t * xq, const float * xs, const int16_t * xsum, __nv_bfloat16 * y, int a, const int * b,
                         const int * c, int e, int f, int g, bool h, cudaStream_t s, int mode) const override {
         return base->expert_gemm_i8(m, xq, xs, xsum, y, a, b, c, e, f, g, h, s, mode);

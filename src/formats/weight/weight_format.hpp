@@ -173,6 +173,17 @@ struct WeightFormat {
                                               cudaStream_t s) const {
         return expert_gemm(m, x, y, rows, counts, groups, capacity, experts, topk, per_slot_input, s);
     }
+    // Same as expert_gemm_with_host_counts() with a fused BF16-rounded clamped ReLU^2 epilogue writing FP16 directly:
+    //   bx = float(bf16(acc)); y[a][r] = half(bx > 0 ? (clamp_scale > 0 ? clamp_scale * tanh(bx / clamp_scale) : bx)^2 : 0)
+    // (0 for bx <= 0 or NaN). `host_counts` is optional (nullptr uses device `counts`). Formats without this fused
+    // kernel return false without launching; MMA-only formats enforce require_mma on cc < 80.
+    virtual bool expert_gemm_clamped_relu_sqr_h(const Mat & /*m*/, const __half * /*x*/, __half * /*y*/,
+                                                int /*rows*/, float /*clamp_scale*/,
+                                                const int * /*counts*/, const int * /*host_counts*/,
+                                                const int * /*groups*/, int /*capacity*/, int /*experts*/,
+                                                int /*topk*/, bool /*per_slot_input*/, cudaStream_t) const {
+        return false;
+    }
     virtual bool has_expert_gemm_rot() const { return false; }
     virtual void rot128_rows(const __half *, __half *, int, int, cudaStream_t) const {}
     virtual void swiglu_bf16_h_rot128(const __nv_bfloat16 *, const __nv_bfloat16 *, __half *, int, int, cudaStream_t) const {}

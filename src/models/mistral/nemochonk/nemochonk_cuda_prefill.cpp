@@ -1038,20 +1038,28 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                                          " GEMM refused " + m.fmt->name());
                             }
                         };
-                        run_proj(u, F, L, sp.d_batch_xh, expert_up_b, u_mmq, "up",
-                                 u_shared_a8 ? sp.whole_a8 : A8Act{},
-                                 u_shared_a8 ? sp.d_gather_tok[size_t(buf)] : nullptr);
-                        const bool dn_fused = d.fmt->has_expert_a8() &&
-                            d.fmt->expert_down_a8_bf16_clamped_relu_sqr(
-                                d, L, expert_up_b, cfg.relu_clamp, r_sw_base, {expert_down_b}, /*bf16=*/true, s(),
-                                a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, d.fmt->a8_act_bytes(F, a_batch)),
-                                a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes,
-                                              d.fmt->expert_a8_extra_bytes(L, F, r_sw_base, false)));
-                        if (!dn_fused) {
-                            nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h,
-                                                                          a_batch * F, cfg.relu_clamp, s());
-                            run_proj(d, L, F, expert_act_h, expert_down_b, d_mmq, "down");
+                        const bool u_fused = !u.fmt->has_expert_a8() && !u_mmq &&
+                            u.fmt->expert_gemm_clamped_relu_sqr_h(
+                                u, sp.d_batch_xh, expert_act_h, F, cfg.relu_clamp,
+                                sp.d_counts[size_t(buf)], h.counts, sp.d_groups[size_t(buf)],
+                                cap, slots_bank, 1, /*per_slot_input=*/true, s());
+                        bool dn_fused = false;
+                        if (!u_fused) {
+                            run_proj(u, F, L, sp.d_batch_xh, expert_up_b, u_mmq, "up",
+                                     u_shared_a8 ? sp.whole_a8 : A8Act{},
+                                     u_shared_a8 ? sp.d_gather_tok[size_t(buf)] : nullptr);
+                            dn_fused = d.fmt->has_expert_a8() &&
+                                d.fmt->expert_down_a8_bf16_clamped_relu_sqr(
+                                    d, L, expert_up_b, cfg.relu_clamp, r_sw_base, {expert_down_b}, /*bf16=*/true, s(),
+                                    a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, d.fmt->a8_act_bytes(F, a_batch)),
+                                    a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes,
+                                                  d.fmt->expert_a8_extra_bytes(L, F, r_sw_base, false)));
+                            if (!dn_fused) {
+                                nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h,
+                                                                              a_batch * F, cfg.relu_clamp, s());
+                            }
                         }
+                        if (!dn_fused) run_proj(d, L, F, expert_act_h, expert_down_b, d_mmq, "down");
                         // the gather map is consumed by now (same stream): reuse it for the sorted source rows
                         nemochonk_check(cudaMemcpyAsync(sp.d_gather_tok[size_t(buf)], h_sorted + sp.batch_cap,
                                                         size_t(a_batch) * sizeof(int), cudaMemcpyHostToDevice, s()),

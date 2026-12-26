@@ -531,6 +531,10 @@ void mxfp4_expert_gemm_with_host_counts(const void * w, const void * aux, const 
                                         int rows, int k, const int * counts, const int * host_counts,
                                         const int * groups, int capacity, int experts, int topk,
                                         bool per_expert_input, cudaStream_t);
+void mxfp4_expert_gemm_clamped_relu_sqr_h(const void * w, const void * aux, const __half * x, __half * y,
+                                          int rows, int k, float clamp_scale, const int * counts,
+                                          const int * host_counts, const int * groups, int capacity,
+                                          int experts, int topk, bool per_expert_input, cudaStream_t);
 // Bit-exact layout transpose between row-major split MXFP4 [rows, cols/2]+[rows, cols/32] and
 // column-major split MXFP4 [cols, rows/2]+[cols/32, rows] (rows % 32 == 0, cols % 32 == 0).
 void mxfp4_col_to_row(const void * src_w, const void * src_aux, void * dst_w, void * dst_aux,
