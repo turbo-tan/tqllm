@@ -154,6 +154,7 @@ struct OldLoop final : Engine {
 struct SharedLoop final : OneTokenEngine {
     FakeModel model;
     Ids cached_;
+    bool fail_read = false, fail_pick = false;
     uint32_t prefix_reuse(int, const Ids & p) const override {
         size_t i = 0;
         while (i < cached_.size() && i + 1 < p.size() && cached_[i] == p[i]) ++i;
@@ -165,6 +166,8 @@ struct SharedLoop final : OneTokenEngine {
     }
     void read_prompt(const Ids & prompt) override {
         const uint32_t keep = prefix_reuse(0, prompt);
+        cached_.resize(keep);
+        if (fail_read) throw std::runtime_error("read failed");
         cached_ = prompt;
         model.forward(prompt.data() + keep, int(prompt.size() - keep), keep);
     }
@@ -172,7 +175,10 @@ struct SharedLoop final : OneTokenEngine {
         model.forward(&token, 1, pos);
         cached_.push_back(token);
     }
-    uint32_t pick(const Ids & recent) override { return model.pick(sp_, recent, rng_); }
+    uint32_t pick(const Ids & recent) override {
+        if (fail_pick) throw std::runtime_error("pick failed");
+        return model.pick(sp_, recent, rng_);
+    }
     bool is_end(uint32_t token) const override { return token == kEos; }
 
     void synchronize() override {}
@@ -286,6 +292,96 @@ template <class E> void behaviour(const std::string & name) {
     }
 }
 
+// An aborted request, and one whose spec_begin fails, leave nothing of themselves or of the request before them.
+void nothing_left() {
+    const auto empty = [](SharedLoop & e, const std::string & what) {
+        expect(e.spec_tokens(0).empty(), what + ": no tokens");
+        const size_t rows = e.model.ran.size();
+        expect(!e.spec_advance() && e.model.ran.size() == rows, what + ": nothing goes on");
+        expect(finish(e) == Answer{}, what + ": finish has nothing");
+    };
+    const auto begun = [](SharedLoop & e) {
+        e.spec_begin(kPrompt, 8, 0);
+        for (int i = 0; i < 3; ++i) e.spec_advance();
+    };
+    SharedLoop fresh;
+    const Answer plain = ask(fresh, kPrompt, 8);
+    {
+        SharedLoop e;
+        begun(e);
+        e.spec_abort(0);
+        empty(e, "after spec_abort");
+        expect(ask(e, kPrompt, 8) == plain, "the request after spec_abort");
+    }
+    for (bool SharedLoop::*fail : {&SharedLoop::fail_read, &SharedLoop::fail_pick}) {
+        const std::string what = fail == &SharedLoop::fail_read ? "after a failed read" : "after a failed pick";
+        SharedLoop e;
+        begun(e);
+        e.*fail = true;
+        bool threw = false;
+        try { e.spec_begin(kPrompt, 8, 0); } catch (const std::runtime_error &) { threw = true; }
+        expect(threw, what + ": the error is passed on");
+        e.*fail = false;
+        empty(e, what);
+        expect(ask(e, kPrompt, 8) == plain, what + ": the next request");
+    }
+}
+
+// The default Engine::generate_spec on an engine that counts its slot as busy from spec_begin to spec_finish / spec_abort.
+struct BusyEngine final : Engine {
+    enum Fail { none, begin, advance } fail = none;
+    int slots_ = 1, left = 0;
+    bool busy = false, abort_throws = false;
+    std::vector<int> aborted;
+    int slots() const override { return slots_; }
+    void spec_begin(const Ids & prompt, uint32_t count, int) override {
+        busy = true;
+        if (fail == begin || prompt.empty()) throw std::runtime_error("begin failed");
+        left = int(count);
+    }
+    bool spec_advance() override {
+        if (fail == advance) throw std::runtime_error("advance failed");
+        return --left > 0;
+    }
+    void spec_abort(int s) override {
+        aborted.push_back(s);
+        busy = false;
+        if (abort_throws) throw std::runtime_error("abort failed");
+    }
+    Ids spec_finish(uint64_t *) override { busy = false; return {7}; }
+
+    void synchronize() override {}
+    uint32_t layers() const override { return 1; }
+    uint32_t hidden() const override { return 1; }
+    uint32_t vocab() const override { return kVocab; }
+    uint32_t eos() const override { return kEos; }
+    uint32_t context() const override { return kContext; }
+};
+void default_generate_spec() {
+    const auto error = [](BusyEngine & e) -> std::string {
+        try { e.generate_spec(kPrompt, 4, 0, nullptr); } catch (const std::runtime_error & x) { return x.what(); }
+        return "";
+    };
+    {
+        BusyEngine e;
+        expect(e.generate_spec(kPrompt, 4, 0, nullptr) == Ids{7} && e.aborted.empty() && !e.busy, "generate_spec: a good request is not aborted");
+    }
+    for (const auto fail : {BusyEngine::begin, BusyEngine::advance}) for (const bool abort_throws : {false, true}) {
+        const std::string name = fail == BusyEngine::begin ? "begin failed" : "advance failed";
+        BusyEngine e;
+        e.fail = fail;
+        e.abort_throws = abort_throws;
+        expect(error(e) == name, "generate_spec: the caller sees \"" + name + "\"");
+        expect(!e.busy && e.aborted == std::vector<int>{0}, "generate_spec: " + name + ": the slot is free again");
+    }
+    {
+        BusyEngine e;
+        e.slots_ = 2;
+        e.fail = BusyEngine::begin;
+        expect(error(e) == "begin failed" && e.aborted.empty(), "generate_spec: with several slots no other request is aborted");
+    }
+}
+
 // Both loops over many settings, three requests each on one engine: the same tokens, steps and rows.
 void same_answers() {
     std::mt19937_64 rng(5);
@@ -315,6 +411,8 @@ int main() {
     behaviour<OldLoop>("old loop");
     behaviour<SharedLoop>("shared loop");
     same_answers();
+    nothing_left();
+    default_generate_spec();
     std::printf("one_token_engine: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }
