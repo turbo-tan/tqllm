@@ -76,7 +76,7 @@ int main() {
         const auto tune = tuning(tokens);
         const auto base = prefill_chunk_bytes(plain, tune, tokens);
         const auto fitq_bytes = prefill_chunk_bytes(fitq, tune, tokens);
-        expect(base.activations == 233 * MB + 5 * MB / 16, "existing FP16 expert-input estimate");
+        expect(base.activations == 245 * MB + 5 * MB / 16 + 1024, "FP16 expert-input estimate includes 16 MiB GPU pf_idx table at 16K/256E");
         expect(fitq_bytes.activations == base.activations + 128 * MB && fitq_bytes.total() == base.total() + 128 * MB,
                "16K FITQ prefill charges 128 MiB of FP32 expert inputs");
         const auto ordinary = prefill_plan(plain, tune, tokens, base.total());
@@ -669,6 +669,29 @@ int main() {
         }
         expect(same, "slots of their own size: every plan counts exactly the staging its uploads need");
         expect(uniform, "one slot size: staging is the number of experts times their size");
+    }
+    {
+        expect(prefill_gpu_pass_ok(8192, 256) && prefill_gpu_pass_ok(16384, 256) && prefill_gpu_pass_ok(16384, 512),
+               "gpu prefill pass allows up to 16K chunks when experts <= 512");
+        expect(!prefill_gpu_pass_ok(16384, 1024) && !prefill_gpu_pass_ok(32768, 256) && !prefill_gpu_pass_ok(0, 256),
+               "gpu prefill pass rejects >512 experts at 16K and >16K chunks");
+        // prefill_chunk_bytes budgets the actual E * (1 + n) * 4 persistent pf_idx table when prefill_gpu_pass_ok is true
+        const PrefillShape e512{2048, 4, 512, 8, 512, 40, 0};
+        const PrefillShape e1024{2048, 4, 512, 8, 1024, 40, 0};
+        const auto b512 = prefill_chunk_bytes(e512, tuning(16384), 16384);
+        const auto b1024 = prefill_chunk_bytes(e1024, tuning(16384), 16384);
+        expect(b512.activations == b1024.activations + 28 * MB + 2048,
+               "16K/512E budgets full 32 MiB pf_idx table (+28 MiB over 8*A*4 fallback)");
+        // resident_no_borrow_min_chunk: --exact on keeps main's chunks for T > 16896; --exact off allows >= 4096 without snapshots
+        expect(resident_no_borrow_min_chunk(1024, false, false, false, 1024) == 0 &&
+               resident_no_borrow_min_chunk(8192, true, true, true, 1024) == 1024 &&
+               resident_no_borrow_min_chunk(16896, true, false, false, 1024) == 1024 &&
+               resident_no_borrow_min_chunk(24576, true, false, false, 1024) == 0 &&
+               resident_no_borrow_min_chunk(24576, true, true, false, 1024) == 0 &&
+               resident_no_borrow_min_chunk(24576, false, true, true, 1024) == 0 &&
+               resident_no_borrow_min_chunk(24576, false, false, false, 1024) == 4096 &&
+               resident_no_borrow_min_chunk(24576, false, true, false, 1024) == 4096,
+               "resident_no_borrow_min_chunk keeps main's >16K chunks under --exact on and snapshots");
     }
     std::printf(fails ? "PREFILL_PLAN FAIL\n" : "PREFILL_PLAN PASS\n");
     return fails ? 1 : 0;
