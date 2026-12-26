@@ -418,30 +418,146 @@ inline int host_tier_x3_nband_chunks(int f_blks, int b_ne, int eff_threads, bool
     return (nc <= f_blks / 3) ? nc : 0;
 }
 
-// Choose K-slice count `ns` in [1, min(max_kslice, n_units / min_unit)] dividing `n_units` to balance
-// `base_items * ns` tasks across `threads` while penalizing extra K-slice reduction/barrier overhead
-// (~1.2% per extra slice) so prime expert counts and 12/16/32-core CPUs avoid 16-64x slice fragmentation.
-inline int host_tier_x3_kslice_count(int n_units, int min_unit, int base_items,
-                                     int threads, int min_items, int max_kslice = 64) noexcept {
-    constexpr double kSliceOverhead = 0.012;
-    if (threads <= 1 || max_kslice <= 1 || n_units <= 0 || min_unit <= 0 || base_items <= 0) return 1;
-    const int max_ns = std::min(max_kslice, n_units / min_unit);
-    int best_ns = 1;
-    bool best_ok = false;
-    double best_cost = 1e30;
-    for (int ns = 1; ns <= max_ns; ++ns) {
-        if ((n_units % ns) != 0) continue;
-        const int64_t items = int64_t(base_items) * int64_t(ns);
-        const bool ok = (items >= int64_t(min_items));
-        const int64_t r = (items + int64_t(threads) - 1) / int64_t(threads);
-        const double cost = (double(r) / double(ns)) * (1.0 + kSliceOverhead * double(ns - 1));
-        if ((ok && !best_ok) || (ok == best_ok && cost < best_cost - 1e-6)) {
-            best_ns = ns;
-            best_ok = ok;
-            best_cost = cost;
+// Exact integer relative cost of one X3 matrix pass at `nt` tokens (matches 0.72/pass + 0.14/tok).
+inline int64_t host_tier_x3_tok_weight(int nt) noexcept {
+    const int64_t n = std::max(1, nt);
+    return ((n + 5) / 6) * 36 + n * 7;
+}
+
+struct HostTierX3KSliceTask {
+    int mat;        // matrix index in [0, n_mats)
+    int slice_idx;  // slice index in [0, mat_ns[mat])
+    int u0;         // start unit in [0, n_units)
+    int u1;         // end unit in (u0, n_units]
+};
+
+struct HostTierX3KSlicePlan {
+    std::vector<int> mat_ns;                  // K-slices assigned per matrix
+    std::vector<size_t> mat_acc_off;          // prefix sum of (nt_m * mat_ns[m]) in accumulator slots
+    size_t total_acc_slots = 0;               // total accumulator slots = sum_m (nt_m * mat_ns[m])
+    std::vector<HostTierX3KSliceTask> tasks;  // LPT-sorted slice tasks (descending estimated work)
+
+    size_t acc_slot(int mat, int slice_idx, int k, int nt) const noexcept {
+        return mat_acc_off[size_t(mat)] + size_t(slice_idx) * size_t(nt) + size_t(k);
+    }
+};
+
+// Plan uneven, token-weighted K-slices across `n_mats` matrices (`n_units` contiguous K-units each,
+// minimum `min_unit` units per slice) to minimize LPT makespan across `eff_threads` cores plus
+// per-slice reduction overhead (~4.5% per extra average slice). Eliminates 2-wave stalls on non-power-of-2
+// expert counts (e.g. ne=3,5,6,7,9,10 on 16 cores) and balances heterogeneous multi-token verify batches.
+inline HostTierX3KSlicePlan host_tier_x3_plan_kslices(
+    int n_units, int min_unit, const int * mat_nts, int n_mats,
+    int eff_threads, int max_kslice = 64) {
+    HostTierX3KSlicePlan plan;
+    if (n_mats <= 0 || !mat_nts || n_units <= 0) return plan;
+    const int eff_min = std::max(1, min_unit);
+    const int max_ns = std::max(1, std::min(std::max(1, max_kslice), n_units / eff_min));
+    const int64_t max_total = int64_t(n_mats) * int64_t(max_ns);
+    // Active workers cannot exceed max_total tasks; clamping also avoids OOM if eff_threads is huge and
+    // prevents n_mats * max_ns < eff_threads (e.g. NemoChonk Stage 1 h_blks=6,12) from collapsing to ns=1.
+    const int th = int(std::min<int64_t>(std::clamp<int64_t>(eff_threads, 1, max_total),
+                                         int64_t(std::numeric_limits<int>::max())));
+
+    std::vector<int64_t> wtok(static_cast<size_t>(n_mats));
+    for (int m = 0; m < n_mats; ++m) wtok[size_t(m)] = host_tier_x3_tok_weight(mat_nts[m]);
+
+    std::vector<int> best_ns(static_cast<size_t>(n_mats), 1);
+    if (th > 1 && max_ns > 1) {
+        constexpr double kSliceOverhead = 0.045;
+        std::vector<int> cand_ns(static_cast<size_t>(n_mats), 1);
+        std::vector<int64_t> sw;
+        std::vector<int64_t> loads(static_cast<size_t>(th), 0);
+        int64_t cur_items = n_mats;
+        double best_cost = 1e30;
+
+        auto eval_cand = [&]() {
+            sw.clear();
+            sw.reserve(static_cast<size_t>(cur_items));
+            for (int m = 0; m < n_mats; ++m) {
+                const int ns = cand_ns[size_t(m)];
+                const int q = n_units / ns;
+                const int rem = n_units % ns;
+                const int64_t wt = wtok[size_t(m)];
+                for (int s = 0; s < rem; ++s) sw.push_back(int64_t(q + 1) * wt);
+                for (int s = rem; s < ns; ++s) sw.push_back(int64_t(q) * wt);
+            }
+            std::sort(sw.begin(), sw.end(), std::greater<int64_t>());
+            std::fill(loads.begin(), loads.end(), int64_t(0));
+            for (int64_t w : sw) *std::min_element(loads.begin(), loads.end()) += w;
+            const int64_t mk = *std::max_element(loads.begin(), loads.end());
+            const double avg_ns = double(cur_items) / double(n_mats);
+            const double cost = double(mk) * (1.0 + kSliceOverhead * (avg_ns - 1.0));
+            if (cost < best_cost - 1e-6) {
+                best_cost = cost;
+                best_ns = cand_ns;
+            }
+        };
+
+        auto advance_to = [&](int64_t target) {
+            while (cur_items < target) {
+                int best_m = -1;
+                int64_t best_worst = -1;
+                for (int m = 0; m < n_mats; ++m) {
+                    const int ns = cand_ns[size_t(m)];
+                    if (ns >= max_ns) continue;
+                    const int64_t worst = ((int64_t(n_units) + int64_t(ns) - 1) / int64_t(ns)) * wtok[size_t(m)];
+                    if (best_m < 0 || worst > best_worst ||
+                        (worst == best_worst && wtok[size_t(m)] * int64_t(cand_ns[size_t(best_m)]) >
+                                                    wtok[size_t(best_m)] * int64_t(ns))) {
+                        best_m = m;
+                        best_worst = worst;
+                    }
+                }
+                if (best_m < 0) break;
+                ++cand_ns[size_t(best_m)];
+                ++cur_items;
+            }
+        };
+
+        eval_cand();
+        const int64_t max_waves = std::max<int64_t>(4, (int64_t(n_mats) + int64_t(th) - 1) / int64_t(th) + 2);
+        const int64_t item_cap = std::min(max_total, std::max<int64_t>(4 * int64_t(th), 2 * int64_t(n_mats)));
+        for (int64_t k = 1; k <= max_waves; ++k) {
+            const int64_t target64 = std::min(k * int64_t(th), item_cap);
+            if (target64 > cur_items) {
+                advance_to(target64);
+                eval_cand();
+            }
+            if (target64 >= item_cap) break;
         }
     }
-    return best_ns;
+
+    plan.mat_ns = std::move(best_ns);
+    plan.mat_acc_off.resize(size_t(n_mats));
+    size_t acc_off = 0;
+    size_t total_tasks = 0;
+    for (int m = 0; m < n_mats; ++m) {
+        plan.mat_acc_off[size_t(m)] = acc_off;
+        acc_off += size_t(std::max(1, mat_nts[m])) * size_t(plan.mat_ns[size_t(m)]);
+        total_tasks += size_t(plan.mat_ns[size_t(m)]);
+    }
+    plan.total_acc_slots = acc_off;
+    plan.tasks.reserve(total_tasks);
+    for (int m = 0; m < n_mats; ++m) {
+        const int ns = plan.mat_ns[size_t(m)];
+        const int q = n_units / ns;
+        const int rem = n_units % ns;
+        int u0 = 0;
+        for (int s = 0; s < ns; ++s) {
+            const int len = q + (s < rem ? 1 : 0);
+            plan.tasks.push_back({m, s, u0, u0 + len});
+            u0 += len;
+        }
+    }
+    std::sort(plan.tasks.begin(), plan.tasks.end(), [&](const HostTierX3KSliceTask & a, const HostTierX3KSliceTask & b) {
+        const int64_t wa = int64_t(a.u1 - a.u0) * wtok[size_t(a.mat)];
+        const int64_t wb = int64_t(b.u1 - b.u0) * wtok[size_t(b.mat)];
+        if (wa != wb) return wa > wb;
+        if (a.mat != b.mat) return a.mat < b.mat;
+        return a.slice_idx < b.slice_idx;
+    });
+    return plan;
 }
 
 // Exact integer LPT balance check for barrier-free X3 K-slice fused dispatch (`ne` experts sorted descending
@@ -454,8 +570,7 @@ inline bool host_tier_x3_lpt_fused_ok(const int * nts_desc, int ne, int eff_thre
     int64_t loads[32] = {};
     int64_t tot_w = 0;
     for (int i = 0; i < ne; ++i) {
-        const int64_t nt = std::max(1, nts_desc[i]);
-        const int64_t w = ((nt + 5) / 6) * 36 + nt * 7;
+        const int64_t w = host_tier_x3_tok_weight(nts_desc[i]);
         *std::min_element(loads, loads + eff_threads) += w;
         tot_w += w;
     }
