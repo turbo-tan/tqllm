@@ -64,7 +64,7 @@ static bool grouped_gemm() {
         double few = 1e9, many = 1e9;
         for (int i = 0; i < 12; ++i) { few = std::min(few, ms(8)); many = std::min(many, ms(64)); }
         std::printf("grouped GEMM fmt %d: %.3f ms with 8 inputs per expert, %.3f ms with 64\n", fmt, few, many);
-        if (few > 0.7 * many) { std::printf("FAIL: grouped GEMM fmt %d: a nearly empty block costs as much as a full one\n", fmt); ok = false; }
+        if (few > 0.5 * many) { std::printf("FAIL: grouped GEMM fmt %d: a nearly empty block costs as much as a full one\n", fmt); ok = false; }
         for (void * p : {(void *)dw, (void *)da, (void *)dx, (void *)dg, (void *)df, (void *)dc, (void *)ya, (void *)yb}) cudaFree(p);
     }
     return ok;
