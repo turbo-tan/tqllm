@@ -900,7 +900,7 @@ void test_fitq2_nemochonk_end_to_end() {
     // 6. HostTier + CPU-lane FITQ2 `cpu_x_ev` graph capture/replay parity with changing latent inputs.
     if (tqllm::cpu::fitq2_cpu_fast() && tqllm::HostTierCpuExec::default_threads() > 0) {
         constexpr int Vh = 128, Dh = 256, Sh = 3, nhh = 2, hdh = 128, ihh = 2, idh = 16, itkh = 4;
-        constexpr int n_exph = 32, k_usedh = 2, lh = 512, ff_exph = 2048, ff_shh = 256;
+        static constexpr int n_exph = 32, k_usedh = 2, lh = 512, ff_exph = 2048, ff_shh = 256;
         GgufFile gh;
         gh.kv["general.architecture"].str = "nemochonk";
         gh.kv["nemochonk.block_count"].num = 2.0;
