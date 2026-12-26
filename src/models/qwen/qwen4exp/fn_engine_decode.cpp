@@ -57,6 +57,39 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
                     : presence_window_has(win, block, row, lastn, tok)) return true;
         return lastn == 0 && size_t(tok) < S().pen_seen_.size() && S().pen_seen_[size_t(tok)] != 0;
     };
+    // TQFN_LOOP_BREAK=M (0 = off): a verbatim cycle guard. When the output ends in three back-to-back copies of a block of
+    // p >= M tokens (a loop: the text since 2p tokens ago repeats the p before it), the token that would start a fourth
+    // copy is dropped from the candidates, so the sample leaves the cycle. A number or a function written again later,
+    // with other text between the copies, is no tandem repeat and is never touched; nor is a run whose own period is
+    // under M (a long row of zeros, a ---- rule).
+    static const int loop_break = [] { const char * e = std::getenv("TQFN_LOOP_BREAK"); return e ? std::max(0, std::atoi(e)) : 0; }();
+    std::vector<int> lb_seq, lb_z, lb_banned, lb_path;
+    auto loop_banned = [&](int row) {  // fills lb_banned with the tokens that would extend a third copy
+        lb_banned.clear();
+        const auto & o = S().out_;
+        const size_t keep = 16384, from = o.size() > keep ? o.size() - keep : 0;
+        lb_seq.assign(o.begin() + long(from), o.end());
+        if (block && row > 0) {  // the drafts in front of the row: its own tree path, or the chain block[1, row]
+            if (parents) { tree_ancestor_path(block, parents, row, lb_path); for (size_t j = 1; j < lb_path.size(); ++j) lb_seq.push_back(lb_path[j]); }
+            else for (int j = 1; j <= row; ++j) lb_seq.push_back(block[j]);
+        }
+        const int L = int(lb_seq.size());
+        if (L < 3 * loop_break) return;
+        // Z-function of the reversed sequence: z[j] = how far the text ending at L-1-j matches the text ending at L-1
+        std::vector<int> & z = lb_z; z.assign(size_t(L), 0);
+        auto at = [&](int j) { return lb_seq[size_t(L - 1 - j)]; };
+        for (int j = 1, l = 0, r = 0; j < L; ++j) {
+            if (j < r) z[size_t(j)] = std::min(r - j, z[size_t(j - l)]);
+            while (j + z[size_t(j)] < L && at(z[size_t(j)]) == at(j + z[size_t(j)])) ++z[size_t(j)];
+            if (j + z[size_t(j)] > r) { l = j; r = j + z[size_t(j)]; }
+        }
+        for (int p = loop_break; 3 * p <= L; ++p) {  // period p: the last 2p tokens repeat the p before them
+            if (z[size_t(p)] < 2 * p) continue;
+            bool short_run = false;  // a run with a period under M (a long row of zeros, a ---- rule): not a loop
+            for (int q = 1; q < loop_break && !short_run; ++q) short_run = z[size_t(q)] >= 3 * p - q;
+            if (!short_run) lb_banned.push_back(lb_seq[size_t(L - p)]);
+        }
+    };
     const bool graph_filtered = S().model_ && S().model_->last_step_sample_head_done &&
                                 S().model_->full_graphs.out && rows == S().model_->full_graphs.out->p &&
                                 n <= DecodeModel::FullStepGraphs::kMaxN;
@@ -115,6 +148,14 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
         if (pen) {
             for (auto & c : cand) if (penalized(block ? i : 0, c.second)) c.first = float(double(c.first) * pen_f);
             already_sorted = false;
+        }
+        if (loop_break > 0) {
+            loop_banned(block ? i : 0);
+            if (!lb_banned.empty()) {
+                std::vector<std::pair<float, int>> kept;
+                for (auto & c : cand) if (std::find(lb_banned.begin(), lb_banned.end(), c.second) == lb_banned.end()) kept.push_back(c);
+                if (!kept.empty() && kept.size() != cand.size()) { cand.swap(kept); ++S().loop_breaks_; }
+            }
         }
         if (!already_sorted) {
             auto cmp = [](auto a, auto b) { return a.first > b.first || (a.first == b.first && a.second < b.second); };
@@ -592,6 +633,7 @@ bool FlashNextEngine::spec_advance() try {
     if (S().done_) ph.report(run.split ? run.split->rank() : 0);
     if (S().done_ && f_.cp->rt.profile_decode_req) { ck(cudaDeviceSynchronize()); ck(cudaProfilerStop()); f_.cp->rt.profile_decode_req = false; }
     if (S().done_) remember_copy(S());
+    if (S().done_ && S().loop_breaks_) std::fprintf(stderr, "tqllm: loop guard (TQFN_LOOP_BREAK): %llu tokens steered out of a repeated block\n", (unsigned long long) S().loop_breaks_);
     if (S().done_) { S().model_->set_spec(false); ck(cudaDeviceSynchronize());
                  S().last_used_ = ++use_clock_;
                  S().decode_us_ = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - S().t_decode_).count()); }
