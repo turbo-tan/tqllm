@@ -41,6 +41,9 @@ keys:
   - name: df_q8
     value: ""
     doc: "Qwen4/Muse15 MLX DFlash2: use Q8 drafter weights instead of 4-bit NAX (A/B)"
+  - name: head_full
+    value: ""
+    doc: "Qwen4: the greedy token from the whole output head, never from the 16 candidates of its 3 or 4 bit copy; the draft copies stay"
   - name: muse_bf16
     value: ""
     doc: "Muse15 MLX: keep dense weights and lm_head in BF16 instead of affine Q4/Q8 (A/B)"
@@ -458,6 +461,9 @@ keys:
   - name: seqmem
     value: ""
     doc: "Flash-Next: each per-sequence K/V buffer request on stderr"
+  - name: side_delay
+    value: "MS"
+    doc: "Qwen4 decode: hold the side stream back MS milliseconds at its start and after its mark; the text must stay the same (finds missing waits)"
   - name: situ_check
     value: ""
     doc: "Vulkan Inkling: GPU expert activations compared bitwise with the CPU (mismatch count on stderr)"

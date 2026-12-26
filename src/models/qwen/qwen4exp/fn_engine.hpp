@@ -312,6 +312,7 @@ public:
     // thinking budget phases (Engine::set_continuation): phase 1's finish keeps its state for phase 2 (held_); any other
     // phase releases what an earlier phase 1 held in an idle slot (a phase 1 that had no phase 2)
     int continuation_ = 0;
+    int64_t reused_ = -1;  // prompt_reused()
     void set_continuation(int phase) override {
         const auto lk = ep_lock();
         continuation_ = phase;
@@ -420,6 +421,7 @@ public:
         const auto cur_imgs = tqllm::make_image_span_keys(images);
         return uint32_t(std::max(reuse(slots_[size_t(s)], prompt, cur_imgs), park_best(prompt, cur_imgs, nullptr)));  // a parked state resumes in any slot
     }
+    int64_t prompt_reused() const override { return reused_; }
     void select_slot(int s) override { require(s >= 0 && s < int(slots_.size()), "Flash-Next slot out of range"); cur_ = s; }
     // one step for every listed slot: each drafts with its own MTP state, one verify pass covers all of them
     // (TQFN_SLOT_BATCH=0, a single active slot, more than 64 rows or more experts than cache slots: one slot at a time)

@@ -370,6 +370,16 @@ int MixedExpertCache::sure_slots(int layer) {
     const auto own = layer >= 0 && layer < state_->layers ? state_->sized(layer) : nullptr;
     return own && n < state_->experts ? std::min(n, own->sure()) : n;
 }
+int MixedExpertCache::least_slots() const {
+    const auto & s = *state_;
+    bool every = true; for (int l = 0; l < s.layers; ++l) every = every && (!has_layout(l) || s.banks.count(l));
+    int least = s.experts;
+    for (int l = 0; l < s.layers; ++l) if (has_layout(l)) {
+        const auto own = s.sized(l); const int cap = slots(l);
+        least = std::min(least, least_bank_slots(every, cap, s.layer_floor.empty() ? cap : s.layer_floor[size_t(l)], own ? own->sure() : 0, s.experts));
+    }
+    return least;
+}
 std::vector<int> MixedExpertCache::fit_subset(int layer, const std::vector<int> & ids, bool empty_only) {
     auto & s = *state_;
     const auto own = layer >= 0 && layer < s.layers ? s.sized(layer) : nullptr;

@@ -65,6 +65,7 @@ struct DecodeModel {
     std::unique_ptr<Device<__nv_bfloat16>> res_keep_b;  // the layer-major prefill's BF16 wide rows (prefill_wide_bf16)  // [n][width] of the last step, persistent (grows with the prefill chunk)
     AttentionState mtp_att; std::unique_ptr<Device<float>> mtp_h;  // MTP block KV and its last wide output
     float draft_conf = 1.f;  // top probability of the last MTP draft (FnConfig::draft_tau)
+    int kv_cards() const { return tqllm::flashnext::kv_world(bool(cp.run.split), cp.run.small_card, cp.run.ranges.size()); }  // measured on 24 GB cards
     // After a long prompt: the trunk's K/V pages wholly below len - keep move to pinned host memory (same addresses);
     // returns the device bytes freed. TQFN_KV_HOST_KEEP: positions kept on the device (32768); TQFN_KV_HOST=0: off.
     size_t kv_to_host(size_t keep_rows = SIZE_MAX, bool reset_gather_cache = true) {
@@ -72,7 +73,7 @@ struct DecodeModel {
         size_t freed = 0;
         for (size_t l = 0; l <= att.size(); ++l) {  // the trunk's attention layers, then the MTP layer (index L, its own gather)
             auto & a = l < att.size() ? att[l] : mtp_att;
-            const int world = cp.run.split && !cp.run.small_card ? int(cp.run.ranges.size()) : 1;  // measured on 24 GB cards
+            const int world = kv_cards();
             if (!a.k || !a.k->vmm || !tqllm::flashnext::kv_host_moves(size_t(a.len), keep, world)) continue;
             const bool had_host = a.k->any_host() || a.v->any_host();
             const size_t cap = size_t(kv_cap(a, cp.rt.kv_capacity));
@@ -90,6 +91,33 @@ struct DecodeModel {
                 if (host_gather(int(l)) && (fresh || !had_host || reset_gather_cache)) host_gather(int(l))->reset_cache(a.k->p, nullptr);
             }
         }
+        return freed;
+    }
+    // Between two chunks of a long prompt that the device does not hold: the oldest pages go to host memory so that the rows
+    // up to rows_end fit (kv_chunk_device_rows, at most `most` rows a buffer; kv_chunk_room_pages), and unwritten device pages
+    // past them; returns the bytes of written pages moved.
+    size_t kv_make_room(size_t rows_end, size_t most, size_t free_bytes, size_t headroom) {
+        size_t freed = 0, unwritten = 0, round_bytes = 0;
+        const auto held = kv_held(round_bytes);
+        const size_t device_rows = tqllm::flashnext::kv_chunk_device_rows(most, held, free_bytes, headroom);
+        for (size_t l = 0; l <= att.size(); ++l) {
+            auto & a = l < att.size() ? att[l] : mtp_att;
+            const int cap = kv_cap(a, cp.rt.kv_capacity);
+            if (!a.k || !a.k->vmm || cap <= 0) continue;
+            for (KvBuf * b : {a.k.get(), a.v.get()}) {
+                const auto give = tqllm::flashnext::kv_chunk_room_pages(b->on_host, size_t(std::max(0, a.len)), std::min(size_t(cap), rows_end),
+                                                                        device_rows, b->bytes / size_t(cap), b->page);
+                unwritten += b->unwritten_to_host(give.tail);
+                for (size_t i = 0; i < give.front; ++i) {
+                    if (b->on_host[i]) continue;
+                    if (!b->move(i, true)) break;  // no host memory left: the host pages stay a prefix
+                    freed += b->page;
+                }
+            }
+        }
+        if (tqllm::debug_on("mem") || tqllm::debug_on("fn_prefill_log"))
+            std::fprintf(stderr, "tqllm: K/V room for rows up to %zu: %zu rows a buffer on the device, %.0f MB of the oldest to host memory, %.0f MB not written yet given back (%.0f MB free before)\n",
+                         rows_end, device_rows, freed / 1048576.0, unwritten / 1048576.0, free_bytes / 1048576.0);
         return freed;
     }
     // Before a long prefill writes and re-reads its context: every host page back on the device (with its data, for a
@@ -151,7 +179,7 @@ struct DecodeModel {
             const int cap = kv_cap(a, cp.rt.kv_capacity);
             if (!a.k || !a.v || !a.k->vmm || cap <= 0) continue;
             for (const KvBuf * b : {a.k.get(), a.v.get()}) {
-                bufs.push_back({b->bytes / size_t(cap), b->device_bytes()});
+                bufs.push_back({b->bytes / size_t(cap), b->device_bytes(), b->page});
                 round_bytes += b->page;
             }
         }
@@ -160,10 +188,12 @@ struct DecodeModel {
     // Every layer with a K/V page on the host gets its gather before the bank refill takes the free memory (decode reads
     // through it). The unwritten tail of a VMM buffer starts on the host, so a prompt below TQFN_KV_HOST_KEEP, which
     // kv_to_host skips, has one too: made at the first token instead, an 8.6K prompt on a 16 GB card ran out of memory.
-    void make_host_kv_gathers() {
+    // moved_mid_prompt: kv_make_room moved pages of this prompt (kv_gathers_after_prompt).
+    void make_host_kv_gathers(bool moved_mid_prompt) {
+        std::vector<size_t> layers;
         for (size_t l = 0; l <= att.size(); ++l)
-            if (auto & a = l < att.size() ? att[l] : mtp_att; a.k && a.v && a.k->vmm && (a.k->any_host() || a.v->any_host()))
-                make_host_gather(cp, int(l));
+            if (auto & a = l < att.size() ? att[l] : mtp_att; a.k && a.v && a.k->vmm && (a.k->any_host() || a.v->any_host())) layers.push_back(l);
+        tqllm::flashnext::kv_gathers_after_prompt(host_gather_oom_epoch(), moved_mid_prompt, layers, [&](size_t l) { make_host_gather(cp, int(l)); });
     }
     size_t kv_device_bytes() const {
         size_t total = 0;

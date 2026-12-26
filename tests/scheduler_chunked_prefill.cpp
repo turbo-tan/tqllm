@@ -78,6 +78,10 @@ struct MockConfig {
     int chunk_sz = 4;
     int slots = 2;
     int finish_fails = 0;  // the next calls of spec_finish throw
+    uint32_t forecast = 0;       // prefix_reuse
+    uint32_t forecast_later = 0;  // prefix_reuse after the first `forecast_calls` questions
+    int forecast_calls = 1 << 30;
+    int64_t really_reused = -1;  // prompt_reused once a prompt is begun (-1: the engine does not report it)
 
     std::mutex mu;
     std::condition_variable cv;
@@ -102,6 +106,8 @@ public:
     explicit MockChunkEngine(MockConfig & cfg) : cfg_(cfg), slot_(size_t(cfg.slots)) {}
 
     bool incremental() const override { return true; }
+    uint32_t prefix_reuse(int, const std::vector<uint32_t> &) const override { return cfg_.forecast_calls-- > 0 ? cfg_.forecast : cfg_.forecast_later; }
+    int64_t prompt_reused() const override { return begun_ ? cfg_.really_reused : -1; }
     tqllm::ChunkedPrefill * chunked_prefill() override { return cfg_.chunked_enabled ? this : nullptr; }
     int slots() const override { return cfg_.slots; }
     void select_slot(int s) override { cur_ = s; }
@@ -137,6 +143,7 @@ public:
 
     void spec_prefill_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override {
         auto & st = slot_[size_t(cur_)];
+        begun_ = true;
         st.prompt = prompt;
         st.out.clear();
         st.count = count;
@@ -295,6 +302,7 @@ private:
 
     MockConfig & cfg_;
     int cur_ = 0;
+    bool begun_ = false;
     std::vector<SlotState> slot_;
     std::function<void()> hook_;
 };
@@ -992,6 +1000,99 @@ int main() {
             check(first_finished_before_second_prefill,
                   mode == 0 ? "test 8b: max_tokens=1 finishes first slot inside drain before second slot prefills"
                             : "test 8b: immediate EOG finishes first slot inside drain before second slot prefills");
+        }
+    }
+
+    // Test 9: shutdown() releases a caller that waits for the engine thread (an image being prepared, a conversation being
+    // fetched). tqserve waits for its connection threads before it destroys the scheduler.
+    {
+        MockConfig cfg;
+        cfg.slots = 2;
+        g_cfg = &cfg;
+        std::promise<void> decoding, go;
+        std::shared_future<void> release = go.get_future();
+        std::atomic<bool> held{false}, asked{false};
+        cfg.on_decode_step = [&](int) {
+            if (!held.exchange(true)) decoding.set_value();
+            release.wait();
+        };
+        tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+        tqserve::Scheduler sched(tok, model, 1024);
+        tqserve::ChatRequest r;
+        r.chat = false; r.prompt_ids = make_prompt(4, 1); r.max_tokens = 40;
+        auto running = std::async(std::launch::async, [&] { return sched.submit(r); });
+        decoding.get_future().wait();
+        auto waiting = std::async(std::launch::async, [&] {
+            try { asked = true; sched.on_engine([](tqllm::Model &) { return 0; }); return std::string(); }
+            catch (const std::exception & e) { return std::string(e.what()); }
+        });
+        while (!asked) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        auto stop = std::async(std::launch::async, [&] { sched.shutdown(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        go.set_value();
+        stop.get();
+        check(running.get().error.find("shutting down") != std::string::npos, "test 9: the running request ends with the shutdown");
+        if (waiting.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+            std::fprintf(stderr, "FAIL: test 9: a caller waiting for the engine thread is not released by the shutdown\n");
+            std::_Exit(1);  // it would wait for ever
+        }
+        check(waiting.get().find("shutting down") != std::string::npos, "test 9: and it is told why");
+    }
+
+    // Test 10: cached_tokens is what the engine really reused, not the forecast: an engine may announce a kept prefix and
+    // then read the whole prompt again. Every request path; an engine that does not report keeps its forecast.
+    {
+        struct Case { uint32_t forecast; int64_t really; uint32_t want; };
+        for (const Case c : {Case{12, 0, 0}, Case{12, 8, 8}, Case{12, 12, 12}, Case{12, 99, 16}, Case{12, -1, 12}, Case{0, -1, 0}}) {
+            tqserve::ChatRequest r;
+            r.chat = false; r.prompt_ids = make_prompt(16, 3); r.max_tokens = 4;
+            auto expect = [&](const char * path, const tqserve::DecodeResult & got) {
+                const std::string json = tqserve::completion_json("m", got, false);
+                const std::string want = "\"cached_tokens\":" + std::to_string(c.want) + "}";
+                if (got.error.empty() && got.cached_tokens == c.want && json.find(want) != std::string::npos) return;
+                std::fprintf(stderr, "FAIL: test 10: %s: forecast %u, really %lld: cached_tokens %u, not %u\n", path, c.forecast,
+                             (long long) c.really, got.cached_tokens, c.want);
+                ++fail;
+            };
+            for (const bool chunked : {false, true}) {
+                MockConfig cfg;
+                cfg.chunked_enabled = chunked; cfg.forecast = c.forecast; cfg.really_reused = c.really;
+                g_cfg = &cfg;
+                tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+                tqserve::Scheduler sched(tok, model, 1024);
+                expect(chunked ? "several slots, chunked" : "several slots", sched.submit(r));
+            }
+            MockConfig cfg;
+            cfg.slots = 1; cfg.forecast = c.forecast; cfg.really_reused = c.really;
+            g_cfg = &cfg;
+            bool started = false;
+            {
+                tqllm::Model model("scheduler-chunked.fixture", "", 1024, 1);
+                expect("one slot", tqserve::decode(tok, model, r, 1024, started));
+            }
+            tqllm::Model model("scheduler-chunked.fixture", "", 1024, 1);
+            expect("one slot, streaming", tqserve::decode_stream(tok, model, r, 1024, [](const auto &) { return true; }, started));
+        }
+    }
+
+    // Test 11: the kept state can go (a request started first took its memory) or come between the admission and the start:
+    // an engine that only forecasts is asked again at the start, and that answer counts.
+    for (const bool chunked : {false, true}) {
+        for (const auto & [admitted, started] : {std::pair<uint32_t, uint32_t>{12, 0}, {12, 4}, {0, 12}}) {
+            MockConfig cfg;
+            cfg.chunked_enabled = chunked;
+            cfg.forecast = admitted; cfg.forecast_calls = cfg.slots; cfg.forecast_later = started;  // the admission asks each slot once
+            g_cfg = &cfg;
+            tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+            tqserve::Scheduler sched(tok, model, 1024);
+            tqserve::ChatRequest r;
+            r.chat = false; r.prompt_ids = make_prompt(16, 3); r.max_tokens = 4;
+            const auto got = sched.submit(r);
+            if (got.error.empty() && got.cached_tokens == started && cfg.forecast_calls < 0) continue;
+            std::fprintf(stderr, "FAIL: test 11: %s: %u kept at the admission, %u at the start: cached_tokens %u\n",
+                         chunked ? "chunked" : "whole", admitted, started, got.cached_tokens);
+            ++fail;
         }
     }
 

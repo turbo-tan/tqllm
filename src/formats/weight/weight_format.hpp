@@ -290,6 +290,8 @@ struct WeightFormat {
     // own: p + r0 * row_bytes, aux + r0 * aux_row_bytes); 0 = not row-sliceable.
     virtual size_t row_bytes(int /*cols*/) const { return 0; }
     virtual size_t aux_row_bytes(int /*cols*/) const { return 0; }
+    // rows [row0, row0 + rows) of m, in m's memory; throws when the format's rows are not contiguous
+    Mat row_range(const Mat & m, int row0, int rows) const;
     // Optional kernel for max_matvec_cols() < n < the cuBLAS threshold; false = use dequant + GEMM.
     virtual bool gemm(const Mat &, const __half * /*x*/, __nv_bfloat16 * /*y*/, int /*n*/, cudaStream_t) const { return false; }
     // gemm() above is implemented (prefill dispatch, prefill_path.hpp); the native GEMMs need the m16n8 tensor-core shapes:

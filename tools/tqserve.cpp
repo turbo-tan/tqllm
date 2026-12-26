@@ -1002,9 +1002,9 @@ int main(int argc, char ** argv) {
                             const auto j = tqllm::parse_json(std::string(rq.body.begin(), rq.body.end()));
                             if (rq.method == "POST" && rq.path == "/v1/state/fetch") {
                                 std::vector<uint32_t> tokens;
-                                if (const auto * t = j.get("tokens"); t && t->kind == tqllm::Json::Array) for (const auto & v : t->arr) tokens.push_back(uint32_t(v.num));
+                                if (const auto * t = j.get("tokens"); t && t->kind == tqllm::Json::Array) for (const auto & v : t->arr) { uint32_t id = 0; if (!tqserve::read_token_count(&v, id)) throw std::runtime_error("\"tokens\" must hold token ids"); tokens.push_back(id); }
                                 const auto * e = j.get("entity"); const std::string entity = e && e->kind == tqllm::Json::String ? e->str : "";
-                                const auto * mb = j.get("max_bytes"); const size_t max_bytes = mb && mb->kind == tqllm::Json::Number ? size_t(mb->num) : tqserve::kStateFetchMax;
+                                const auto * mb = j.get("max_bytes"); const size_t max_bytes = mb && mb->kind == tqllm::Json::Number && mb->num >= 0 && mb->num < double(tqserve::kStateFetchMax) ? size_t(mb->num) : tqserve::kStateFetchMax;
                                 const auto t0 = std::chrono::steady_clock::now();
                                 auto blob = scheduler->on_engine([&](tqllm::Model & m) { return m.export_state_for(tokens, entity); });  // entity checked there
                                 if (!blob) { send_all(c, response(404, tqserve::json_error("no kept state for this prompt"))); }
@@ -1019,7 +1019,7 @@ int main(int argc, char ** argv) {
                                 }
                             } else if (rq.method == "POST" && rq.path == "/v1/state/ack") {
                                 const auto * cv = j.get("conv");
-                                if (cv && cv->kind == tqllm::Json::Number) { const uint64_t conv = uint64_t(cv->num); scheduler->on_engine([conv](tqllm::Model & m) { m.release_state(conv); return 0; }); }
+                                if (cv && cv->kind == tqllm::Json::Number && cv->num >= 0 && cv->num < 9007199254740992.0) { const uint64_t conv = uint64_t(cv->num); scheduler->on_engine([conv](tqllm::Model & m) { m.release_state(conv); return 0; }); }
                                 send_all(c, response(200, "{}"));
                             } else send_all(c, response(404, tqserve::json_error("not found")));
                         } catch (const std::exception & ex) { send_all(c, response(400, tqserve::json_error(ex.what()))); }
@@ -1269,7 +1269,7 @@ int main(int argc, char ** argv) {
                     if (request.method == "POST") {
                         const auto root = tqllm::parse_json(std::string(request.body.begin(), request.body.end()));
                         const auto * k = root.kind == tqllm::Json::Object ? root.get("slots") : nullptr;
-                        if (!k || k->kind != tqllm::Json::Number || k->num < 1) {
+                        if (!k || k->kind != tqllm::Json::Number || !(k->num >= 1 && k->num <= 2147483647.0)) {
                             status = 400;
                             body = tqserve::json_error("body must be {\"slots\": N}, N >= 1");
                         } else {

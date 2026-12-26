@@ -91,17 +91,19 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
     const std::string A = "muse-glimmer.";
     auto key = [&](const std::string & k, double v) { f.kv[A + k].num = v; };
 
-    const uint32_t n_layer = uint32_t(req_cfg_num(h, "num_hidden_layers"));
-    const uint64_t vocab = uint64_t(req_cfg_num(h, "vocab_size"));
-    const uint64_t n_embd = uint64_t(req_cfg_num(h, "hidden_size"));
-    const uint64_t n_ff = uint64_t(req_cfg_num(h, "intermediate_size"));
-    const uint64_t n_head = uint64_t(req_cfg_num(h, "num_attention_heads"));
-    const uint64_t n_head_kv = uint64_t(req_cfg_num(h, "num_key_value_heads"));
-    const uint64_t head_dim = uint64_t(opt_cfg_num(h, "head_dim", double(n_embd / n_head)));
-    const uint64_t n_ctx = uint64_t(opt_cfg_num(h, "max_position_embeddings", 1048576.0));
+    const uint32_t n_layer = hf_whole(req_cfg_num(h, "num_hidden_layers"), "num_hidden_layers");
+    const uint64_t vocab = hf_whole(req_cfg_num(h, "vocab_size"), "vocab_size");
+    const uint64_t n_embd = hf_whole(req_cfg_num(h, "hidden_size"), "hidden_size");
+    const uint64_t n_ff = hf_whole(req_cfg_num(h, "intermediate_size"), "intermediate_size");
+    const uint64_t n_head = hf_whole(req_cfg_num(h, "num_attention_heads"), "num_attention_heads", 1);
+    const uint64_t n_head_kv = hf_whole(req_cfg_num(h, "num_key_value_heads"), "num_key_value_heads");
+    const uint64_t head_dim = hf_whole(opt_cfg_num(h, "head_dim", double(n_embd / n_head)), "head_dim");
+    const uint64_t n_ctx = hf_whole(opt_cfg_num(h, "max_position_embeddings", 1048576.0), "max_position_embeddings");
     const double rms_eps = req_cfg_num(h, "rms_norm_eps");
     const double post_eps = opt_cfg_num(h, "post_norm_eps", 1e-8);
-    const uint64_t n_swa = uint64_t(opt_cfg_num(h, "sliding_window", 2048.0));
+    const Json * window = find_cfg(h, "sliding_window");  // -1 or null: no window
+    const double swa = window && window->kind == Json::Null ? -1 : opt_cfg_num(h, "sliding_window", 2048.0);
+    const uint64_t n_swa = swa == -1 ? 0 : hf_whole(swa, "sliding_window");
     const double qk_scale = opt_cfg_num(h, "qk_scale_factor", 3.87);
     const double out_mult = opt_cfg_num(h, "output_multiplier", opt_cfg_num(h, "logit_scale", 1.0));
     const double softcap = opt_cfg_num(h, "final_logit_softcapping", 0.0);

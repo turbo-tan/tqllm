@@ -164,6 +164,66 @@ int main() {
         const size_t big = kv_plan_device_rows(1000000, counted, mb(2048), at_share, round);
         check(big > counted && big < 1000000, "kv plan rows: a 1M request streams beyond the planned share");
     }
+    // #538: a plan a few rows short moves what the next chunk needs, not every row before the last 16,384
+    {
+        const size_t pg = mb(2), row = 1024, per = pg / row;  // 2048 rows a page
+        const auto moved = [&](size_t written, size_t end, size_t dev) { return kv_chunk_host_pages(written, end, dev, row, pg) * per; };
+        check(moved(98304, 122245, 122077) <= per, "kv room: 168 rows short (the report) moves at most one page, not 82K rows");
+        check(moved(98304, 122881, 122880) == per, "kv room: one row short, over a page end -> one page");
+        check(moved(98304, 122880, 122880) == 0 && moved(98304, 100000, 122880) == 0, "kv room: exactly fits, or with room -> nothing moves");
+        check(moved(98304, 122880, 24576) == 98304, "kv room: only the chunk itself fits -> every old row");
+        check(moved(98304, 122880, 0) == 98304 && moved(99000, 122880, 0) == 98304, "kv room: no room -> the full pages, never the one being written");
+        check(moved(98304, 122880, 65536) == 122880 - 65536, "kv room: far short -> the missing rows only");
+        check(moved(0, 24576, 8192) == 0 && kv_chunk_host_pages(98304, 122880, 0, 0, pg) == 0 && kv_chunk_host_pages(98304, 122880, 0, row, 0) == 0,
+              "kv room: nothing written, or no pages -> nothing moves");
+        // read buffers refused during the prompt are asked for again only when this prompt moved pages between two chunks, and
+        // then by every layer after all of them gave their pages back: 11 layers free 56 MB each, a buffer needs 32 MB and
+        // 1 GB left. Layer 0 asks while its own 56 MB are the only ones back, is refused, and that mark must not stand.
+        for (const bool moved_pages : {true, false}) {
+            std::vector<uint64_t> refused(11, 7);  // all refused while the chunks ran
+            std::vector<size_t> layers; std::vector<char> made(11, 0);
+            size_t free = mb(700);
+            const auto ask = [&](size_t l) { if (made[l] || refused[l] == 7) return;
+                                             if (free < mb(32) + mb(1024)) { refused[l] = 7; return; } made[l] = 1; free -= mb(32); };
+            for (size_t l = 0; l < 11; ++l) { free += mb(56); ask(l); layers.push_back(l); }  // the move after the prompt
+            free += mb(128);                                                                  // the prompt's scratch
+            kv_gathers_after_prompt(refused, moved_pages, layers, ask);
+            const auto n = std::count(made.begin(), made.end(), char(1));
+            check(moved_pages ? made[0] && n == 11 : n == 0, moved_pages ? "kv gathers: after a move inside the prompt every layer asks again once the memory is back"
+                                                                         : "kv gathers: without a move inside the prompt a refusal stands");
+        }
+        // a 250K prompt in chunks of 24576 on a card for 100000 rows: the device never holds more than its pages, each page
+        // moves once, in all what the request is short of; the short pieces after a move (< 1 page) move nothing
+        size_t host = 0, most_dev = 0; int moves = 0, small_moves = 0;
+        const std::vector<size_t> ends = {24576, 49152, 73728, 98304, 122800, 122840, 122880, 147456, 172032, 196608, 221184, 245760, 250000};
+        for (size_t i = 0; i + 1 < ends.size(); ++i) {
+            const size_t h = std::max(host, moved(ends[i], ends[i + 1], 100000));
+            if (h > host) { ++moves; small_moves += ends[i + 1] - ends[i] < per; }
+            host = h; most_dev = std::max(most_dev, (ends[i + 1] + per - 1) / per * per - host);
+        }
+        check(most_dev <= (100000 + per - 1) / per * per && host == (250000 + per - 1) / per * per - (100000 + per - 1) / per * per,
+              "kv room: a long prompt keeps to its device rows and moves in all only what is missing");
+        check(moves == 7 && small_moves == 0, "kv room: short pieces after a move move nothing");
+        // --split layer on two 24 GB cards: each holds half the layers and keeps every row up to 131072, as after the prompt
+        const int two = kv_world(true, false, 2);
+        check(two == 2 && kv_world(true, true, 2) == 1 && kv_world(false, false, 2) == 1, "kv room: cards that share the K/V of a sequence");
+        check(!kv_chunk_moves(98304, 122880, 90112, 32768, two) && !kv_chunk_moves(131072, 139264, 90112, 32768, two),
+              "kv room: two cards move nothing between chunks up to 131072 rows");
+        check(kv_chunk_moves(139264, 147456, 90112, 32768, two) && kv_chunk_moves(98304, 122880, 90112, 32768, 1),
+              "kv room: past that, or on one card, old pages may move");
+        check(!kv_chunk_moves(98304, 90112, 90112, 32768, 1), "kv room: a chunk the device holds moves nothing");
+        // the rows the device can hold for the next chunk: what is held + free - scratch - rounding, at most the plan's
+        const std::vector<KvHeld> held(22, KvHeld{row, mb(96), pg});  // 98304 rows each
+        check(kv_chunk_device_rows(122077, held, mb(1071), mb(384)) == 122077, "kv room: free memory for the plan's rows -> the plan's rows");
+        check(kv_chunk_device_rows(122077, held, mb(384 + 44), mb(384)) == 98304, "kv room: no spare memory -> what is held now");
+        check(kv_chunk_device_rows(122077, held, mb(384 + 44 - 22), mb(384)) == 97280, "kv room: free memory under the scratch -> rows go back for it");
+        check(kv_chunk_device_rows(122077, held, 0, mb(9000)) == 0 && kv_chunk_device_rows(5, {}, 0, 0) == 5, "kv room: limits");
+        // the plan counts pages where it can: a request that fits in whole pages is not cut by the rounding allowance
+        const size_t round = 22 * pg, want = 122409, need = 22 * ((want + per - 1) / per * pg - mb(96));
+        check(kv_plan_device_rows(want, 65536, need, held, round) == want, "kv plan rows: the whole request fits in pages -> all of it on the device");
+        const size_t less = kv_plan_device_rows(want, 65536, need - 1, held, round);
+        check(less < want && less > 98304, "kv plan rows: one byte less -> the rows with the rounding allowance");
+    }
     // #241 review: host pages are a prefix of the written pages. A page model of KvBuf (1 = host): the constructor gives
     // the share to the oldest pages, so a state import that copies past the share in at once had the newest rows on the
     // host after device ones (host_rows() = 0); kv_fill_host_pages moves the share to the newest. Decode writing page by
@@ -255,7 +315,7 @@ int main() {
         const SlotPlan p = auto_slot_plan(fn, r, mb(16298), slot, 286 * kMiB);
         check(p.keep == 2514 * kMiB, "3090 np 8 keeps 2514 MB, no per-request K/V up front (got " + std::to_string(p.keep / kMiB) + ")");
         check(p.slots == 145, "3090 np 8: 145 slots (keeping every request's 8K K/V cost 19, 11-05)");
-        check(!p.tiers && p.drafts == 3, "np 8: no tiers, manifest drafts");
+        check(p.tiers && p.drafts == 3, "np 8: tiered banks, manifest drafts");
         // the draft cutoff today's batch_drafts applies at 145 slots: 8 sequences x 1 row x top-10 fit, 2 rows do not
         check(batch_drafts(8, p.drafts, fn.topk, 145, fn.experts) == 0, "3090 np 8: no drafts per slot at 145 slots (the np 8 limit)");
         check(batch_drafts(16, p.drafts, fn.topk, p.slots, fn.experts) == -1, "np 16: not even one row per slot fits (serial steps)");

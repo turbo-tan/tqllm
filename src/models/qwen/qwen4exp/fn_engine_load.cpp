@@ -519,13 +519,15 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     f.cache = std::make_unique<MixedExpertCache>(c.layers, c.experts, c.hidden, c.expert_ff, f.slots, bank_budget_bytes(f.slots_auto, f.budget_gb, device_total),
                 [&checkpoint](int layer, int expert) { return checkpoint.expert_payload(layer, expert); }, nullptr);
     // experts stored at different rates: slots of their own size; the verify blocks of every sequence fit together
+    const int group_drafts = f.dflash.empty() || slots_.size() < 2 ? f.drafts
+        : std::max(f.drafts, tqllm::flashnext::dflash_batch_drafts(int(slots_.size()), tqllm::flashnext::kCopyWideMax, true));
     for (int l = 0; l < c.layers; ++l) {
         std::array<const tqllm::GgufTensor *, 3> stack{};
         for (size_t p = 0; p < 3; ++p) {
             const std::string name = "blk." + std::to_string(l) + "." + std::array<const char *, 3>{"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}[p];
             stack[p] = &checkpoint.file(name).file().tensors.at(name);
         }
-        tqllm::size_rate_group_slots(*f.cache, l, stack, c.topk, c.topk * (std::max(0, f.drafts) + 1) * int(slots_.size()));
+        tqllm::size_rate_group_slots(*f.cache, l, stack, c.topk, c.topk * (std::max(0, group_drafts) + 1) * int(slots_.size()));
     }
     ::apply_layer_slots(*f.cache, f.experts, f.slots, f.layer_slots, slots_.size() > 1 ? int(slots_.size()) * c.topk : 0);
     if (f.tier) {
@@ -1041,6 +1043,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           }
           if (slots_.size() == 1 || f.drafter)
               f.drafts = auto_slot_drafts(manifest_drafts, f.drafts, f.slots, c.experts, f.slots >= c.experts ? 0 : cpu_pool_rows_now());
+          checkpoint.head_keep_ = f.slots >= c.experts ? need : 0;
           if (f.drafter) {
               const bool resident = f.slots >= c.experts;
               const bool dcut = dflash_use_dcut(resident);
@@ -1051,7 +1054,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                   tqllm::device_free_bytes() >
                       tqllm::flashnext::dfl_draft_head_free_floor(int(slots_.size()), keep_dfl_head, size_t(768) << 20))
                   checkpoint.prepare_dfl_draft_head();
-              if (checkpoint.has_dfl_head_fast(checkpoint.draft_vocab() != nullptr))
+              int fast = checkpoint.has_dfl_head_fast(checkpoint.draft_vocab() != nullptr) ? 1 : 0;
+              if (run.split && slots_.size() > 1) DecodeModel::split_min(*run.split, &fast);  // every rank drafts: all from the same head
+              if (fast)
                   f.drafter->set_head_topk([cp = &checkpoint](const __nv_bfloat16 * x, int n, float * vals, uint32_t * idx, void * scr, cudaStream_t s) {
                       cp->draft_head_topk16_bf16(x, n, vals, idx, scr, s);
                   });
@@ -1094,17 +1099,26 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           // --split layer: each rank keeps the slots its card holds (placement only); the draft count sets every forward's
           // rows, so all ranks take the smallest
           if (run.split) {
+              if (slots_.size() > 1) {  // every rank picks the greedy tokens (no head_only)
+                  int least = checkpoint.head_choice(), most = -least;
+                  DecodeModel::split_min(*run.split, &least); DecodeModel::split_min(*run.split, &most);
+                  checkpoint.agree_head_choice(least, -most);
+              }
               const int mine = f.drafts; DecodeModel::split_min(*run.split, &f.drafts);
               std::fprintf(stderr, "tqllm: --split layer: %d expert slots per layer here, %d drafts on every rank (this rank: %d)\n", f.slots, f.drafts, mine);
           }
           // tier A (the floor a bank never drops below): the slots a full-context state leaves, as with one sequence's whole
           // state kept free; tier B (the target) is what the smaller keep allows (decode_rules.hpp auto_keep_bytes)
-          if (slot_tiers(nseq, false)) {
+          if (slot_tiers(false)) {
               const size_t fr = tqllm::device_free_bytes() + f.cache->stats().device_bytes;
               const int tier_a = std::min(f.slots, tqllm::auto_expert_slots(fr, state + reserve + (size_t(256) << 20) + extra, bank_bytes, c.experts));
               std::vector<int> floor(size_t(c.layers));
-              for (int l = 0; l < c.layers; ++l) floor[size_t(l)] = slot_floor(f.cache->slots(l), 0, f.slots, verify_slot_min(f.drafts, c.topk));  // the F39-safe minimum
-              const size_t tier_keep = lent_refill_keep_bytes(run.small_card, slots_.size(), f.slots, c.experts, bool(f.drafter));
+              int fewest = c.experts;
+              for (int l = 0; l < c.layers; ++l) fewest = std::min(fewest, f.cache->slots(l));
+              if (run.split) DecodeModel::split_min(*run.split, &fewest);  // spec_step drafts by the smallest bank of every rank
+              const int least = bank_floor_slots(int(nseq), f.drafts, c.topk, fewest, c.experts, f.drafter && !f.mtp_cache ? f.drafter->block() : 0);
+              for (int l = 0; l < c.layers; ++l) floor[size_t(l)] = slot_floor(f.cache->slots(l), 0, f.slots, least);
+              const size_t tier_keep = lent_refill_keep_bytes(run.small_card, nseq, f.slots, c.experts, bool(f.drafter));
               f.cache->set_layer_tiers(floor, tier_keep);  // small cards: the refill's keep
               std::fprintf(stderr, "tqllm: expert slots: %d per layer (%d with a full context's state kept; a long prompt's layers share what is free)\n", f.slots, tier_a);
           }

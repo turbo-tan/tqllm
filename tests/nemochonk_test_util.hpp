@@ -373,6 +373,10 @@ struct Exl3HfBuilder {
     int gh = 2, gdk = 128, gdv = 64, gr = 3, ck = 4;
     int K = 2, max_pos = 256;
     bool mixed = false;
+    // Row order of the GDP wk / wv: Mistral's (head, householder), or already (householder, head) (the convolutions and
+    // w_beta always keep Mistral's). Unrelated: scales that match the convolutions in neither order.
+    enum class GdpRows { HeadFirst, HouseholderFirst, Unrelated };
+    GdpRows gdp_rows = GdpRows::HeadFirst;
     Rng rng;
 
     void write_config(const std::filesystem::path & dst, const char * pattern,
@@ -439,7 +443,8 @@ struct Exl3HfBuilder {
         w.add(name, "F32", std::move(shape), to_f32_bytes(v));
     }
 
-    void add_x3(SafeWriter & w, const std::string & mod, int rows, int cols, int kh, float sc_mag = 0.06f) {
+    // Returns the row scales (svh).
+    std::vector<float> add_x3(SafeWriter & w, const std::string & mod, int rows, int cols, int kh, float sc_mag = 0.06f) {
         CHECK((rows % 128) == 0 && (cols % 128) == 0);
         const uint64_t words = uint64_t(8 * kh);
         const size_t n_u16 = size_t(cols / 16) * size_t(rows / 16) * size_t(words);
@@ -455,6 +460,26 @@ struct Exl3HfBuilder {
         w.add(mod + ".suh", "F16", {uint64_t(cols)}, to_f16_bytes(su));
         w.add(mod + ".svh", "F16", {uint64_t(rows)}, to_f16_bytes(sv));
         w.add(mod + ".mul1", "I32", {}, std::vector<char>{'\x2d', '\xd1', '\xdc', '\x83'});
+        return sv;
+    }
+
+    // A GDP convolution [H * R * d, ck] in Mistral's order. As in real checkpoints, the size of a row follows the size of
+    // the same channel of the projection, whose EXL3 row scales are `svh` in the order gdp_rows.
+    void add_gdp_conv(SafeWriter & w, const std::string & name, const std::vector<float> & svh, int d) {
+        auto v = rng.vec(svh.size() * size_t(ck), 0.2f);
+        for (int h = 0; h < gh && gdp_rows != GdpRows::Unrelated; ++h) {
+            for (int r = 0; r < gr; ++r) {
+                for (int i = 0; i < d; ++i) {
+                    const size_t row = size_t((h * gr + r) * d + i);
+                    const size_t src = gdp_rows == GdpRows::HouseholderFirst ? size_t((r * gh + h) * d + i) : row;
+                    float ss = 1e-12f;
+                    for (int k = 0; k < ck; ++k) ss += v[row * size_t(ck) + size_t(k)] * v[row * size_t(ck) + size_t(k)];
+                    const float f = 3.0f * svh[src] / std::sqrt(ss);
+                    for (int k = 0; k < ck; ++k) v[row * size_t(ck) + size_t(k)] *= f;
+                }
+            }
+        }
+        w.add(name, "F32", {uint64_t(svh.size()), uint64_t(ck)}, to_f32_bytes(v));
     }
 
     void add_hc(SafeWriter & w, const std::string & p) {
@@ -475,8 +500,8 @@ struct Exl3HfBuilder {
         add_bf16(w, sm + "attention_norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
         add_hc(w, sm + "attention_connection");
         add_x3(w, sm + "attention.wq", gh * gdk, D, /*kh=*/10);
-        add_x3(w, sm + "attention.wk", gh * gr * gdk, D, /*kh=*/10);
-        add_x3(w, sm + "attention.wv", gh * gr * gdv, D, /*kh=*/10);
+        const auto k_svh = add_x3(w, sm + "attention.wk", gh * gr * gdk, D, /*kh=*/10);
+        const auto v_svh = add_x3(w, sm + "attention.wv", gh * gr * gdv, D, /*kh=*/10);
         add_x3(w, sm + "attention.wo_gate", gh * gdv, D, /*kh=*/10);
         add_x3(w, sm + "attention.wo", D, gh * gdv, /*kh=*/10);
         add_f16(w, sm + "attention.w_decay.weight", {uint64_t(gh), uint64_t(D)});
@@ -485,8 +510,8 @@ struct Exl3HfBuilder {
         add_f32(w, sm + "attention.decay.dt_bias", {uint64_t(gh)}, 0.3f, 0.5f);
         add_bf16(w, sm + "attention.o_norm.weight", {uint64_t(gh * gdv)}, 0.05f, 1.0f);
         add_f32(w, sm + "attention.q_conv1d.weight", {uint64_t(gh * gdk), uint64_t(ck)}, 0.2f);
-        add_f32(w, sm + "attention.k_conv1d.weight", {uint64_t(gh * gr * gdk), uint64_t(ck)}, 0.2f);
-        add_f32(w, sm + "attention.v_conv1d.weight", {uint64_t(gh * gr * gdv), uint64_t(ck)}, 0.2f);
+        add_gdp_conv(w, sm + "attention.k_conv1d.weight", k_svh, gdk);
+        add_gdp_conv(w, sm + "attention.v_conv1d.weight", v_svh, gdv);
     }
 
     void add_dsa_moe(SafeWriter & w, int ml, int n_h, int l_dim, int fe, int n_e, int exp_kh = 6) {

@@ -177,6 +177,47 @@ void counts_only_mtp_layer_bytes() {
     require(cp.mtp_bytes() == expected, "mtp_bytes must remain invariant after requant_mtp_experts_q8");
 }
 
+// A trunk with its own MTP block (Q8_0 mixer rows as two tensors, which the engine stacks) and an --mtp file with the pair in BF16
+void write_mixer_pair(const std::string & path, bool trunk) {
+    const std::pair<const char *, uint32_t> metadata[] = {
+        {"block_count", 2}, {"nextn_predict_layers", 1}, {"embedding_length", 64}, {"expert_count", 2},
+        {"expert_used_count", 1}, {"expert_feed_forward_length", 32}, {"expert_shared_feed_forward_length", 32},
+        {"hyper_connection.count", 2}, {"hyper_connection.low_rank", 16},
+        {"attention.layer_norm_rms_epsilon", 1}, {"ssm.group_count", 1}, {"ssm.time_step_rank", 1},
+        {"ssm.state_size", 32}, {"ssm.conv_kernel", 4}, {"attention.head_count", 2},
+        {"attention.head_count_kv", 1}, {"attention.key_length", 32}, {"rope.dimension_count", 32},
+        {"rope.freq_base", 10000}, {"ssm.inner_size", 2},
+    };
+    std::vector<char> b = {'G', 'G', 'U', 'F'};
+    put<uint32_t>(b, 3); put<uint64_t>(b, 2); put<uint64_t>(b, trunk ? std::size(metadata) + 1 : 0);
+    if (trunk) {
+        text(b, "general.architecture"); put<uint32_t>(b, 8); text(b, "qwen4exp");
+        for (const auto & [key, value] : metadata) { text(b, std::string("qwen4exp.") + key); put<uint32_t>(b, 4); put<uint32_t>(b, value); }
+    }
+    uint64_t at = 0;
+    for (const auto & [name, rows] : {std::pair<const char *, uint64_t>{"blk.1.hc_attn_down.weight", 16}, {"blk.1.hc_attn_inject.weight", 2}}) {
+        text(b, name); put<uint32_t>(b, 2); put<uint64_t>(b, 128); put<uint64_t>(b, rows);
+        put<uint32_t>(b, trunk ? GGML_Q8_0 : GGML_BF16); put<uint64_t>(b, at);
+        at += (rows * (trunk ? 128 / 32 * 34 : 128 * 2) + 31) / 32 * 32;
+    }
+    b.resize((b.size() + 31) / 32 * 32 + at);
+    std::ofstream out(path, std::ios::binary);
+    require(bool(out.write(b.data(), std::streamsize(b.size()))), "could not write the mixer fixture");
+}
+// "the file stores the merged rows" must not be answered by the stack of a pair that --mtp replaced
+void mtp_pair_replaces_stacked_rows() {
+    const auto prefix = std::filesystem::temp_directory_path() / ("tqllm-mtp-mixer-" + std::to_string(getpid()));
+    std::string trunk = prefix.string() + "-trunk.gguf", draft = prefix.string() + "-draft.gguf";
+    struct Cleanup { const std::string & a, & b; ~Cleanup() { std::filesystem::remove(a); std::filesystem::remove(b); } } cleanup{trunk, draft};
+    write_mixer_pair(trunk, true); write_mixer_pair(draft, false);
+    char program[] = "test-qwen4exp-mtp-checkpoint", unused[] = "-", mtp[] = "--mtp";
+    char * one[] = {program, unused, trunk.data()}, * two[] = {program, unused, trunk.data(), mtp, draft.data()};
+    Checkpoint alone(std::size(one), one), over(std::size(two), two);
+    require(alone.has_tensor("blk.1.hc_attn_down_inject.weight") && !alone.mixer_in_file("blk.1.hc_attn_"), "a stack of two tensors is not a merged tensor in the file");
+    require(over.is_bf16("blk.1.hc_attn_down.weight") && over.is_bf16("blk.1.hc_attn_inject.weight"), "--mtp's pair must win");
+    require(!over.mixer_in_file("blk.1.hc_attn_"), "the trunk's stacked mixer rows stand in for the pair of --mtp");
+}
+
 void rejects_bf16_pair_without_upload(Checkpoint & cp) {
     Device<float> x(64), split(6);
     x.put(std::vector<float>(64, 1.f));
@@ -837,6 +878,8 @@ int main(int argc, char ** argv) try {
         std::puts("PASS rejects_incompatible_mtp_before_conversion");
         counts_only_mtp_layer_bytes();
         std::puts("PASS counts_only_mtp_layer_bytes");
+        mtp_pair_replaces_stacked_rows();
+        std::puts("PASS mtp_pair_replaces_stacked_rows");
     } else {
         require(argc == 2, "expected one test case name");
         const std::string test = argv[1];
@@ -863,6 +906,7 @@ int main(int argc, char ** argv) try {
         char * args[] = {program, unused, path.data()};
         Checkpoint cp(std::size(args), args);
         cp.resident = true;
+        require(cp.mixer_in_file("blk.0.hc_attn_"), "the file stores the merged mixer rows");
         if (test == "bf16_pair") rejects_bf16_pair_without_upload(cp);
         else if (test == "bf16_residency") shares_resident_bf16_rows(cp);
         else if (test == "bf16_requantized_parent") keeps_bf16_rows_of_requantized_parent(cp);

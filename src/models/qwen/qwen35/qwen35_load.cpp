@@ -1436,45 +1436,8 @@ void Qwen35Engine::alloc_dfl_state() {
 
 void Qwen35Engine::load_dflash(const std::string & path) {
     const auto f = gguf_open(path);
-    const std::string A = "dflash.";
     const int H = int(cfg.hidden);
-    if (int(f.num(A + "embedding_length")) != H) throw std::runtime_error("DFlash drafter hidden size mismatch");
-    dfl.dspine = spec::is_dspine(f);
-    dfl.dspark = f.tensors.count("markov_w1.weight") > 0;
-    if (dfl.dspine) dfl.spine = spec::dspine_config(f, H, int(cfg.vocab), int(cfg.layers), cfg.architecture);
-    dfl.ffn = int(f.num(A + "feed_forward_length"));
-    dfl.theta = dfl.dspark ? float(f.num(A + "rope.freq_base", cfg.theta)) : cfg.theta;  // DFlash2: the target's, as before
-    const int F = dfl.ffn;
-    dfl.heads = int(f.num(A + "attention.head_count"));
-    dfl.kvheads = int(f.num(A + "attention.head_count_kv"));
-    dfl.hd = int(f.num(A + "attention.key_length"));
-    dfl.block = int(f.num(A + "block_size"));
-    dfl.nb = dfl.block;
-    if (dfl.dspark) {
-        if (!f.num(A + "sample_from_anchor", 1)) throw std::runtime_error("DSpark drafter: only sample_from_anchor is supported");
-        dfl.nb = std::min(dfl.nb, NVER - 1);  // a runtime block may be shorter than the trained one; lattice <= verify width
-        dfl.block = dfl.nb + 1;
-    }
-    dfl.group = (dfl.dspark || dfl.dspine) ? 0 : int(f.num(A + "conv_group_size"));
-    dfl.window = int(f.num(A + "attention.sliding_window", 0));
-    if (opt.draft_window >= 0) {
-        std::fprintf(stderr, "tqllm: drafter window %d -> %d (--draft-window)\n", dfl.window, opt.draft_window);
-        dfl.window = opt.draft_window;
-    }
-    if (opt.draft_retrieve > 0 && dfl.window > 0) {
-        dfl.retr = std::min(opt.draft_retrieve, 128);
-        dfl.recent = std::max(64, dfl.window - dfl.retr * 16);
-        std::fprintf(stderr, "tqllm: drafter retrieval window: %d far chunks of 16 + %d recent positions (--draft-retrieve)\n",
-                     dfl.retr, dfl.recent);
-    }
-    dfl.topk = dfl.dspark ? 16 : int(f.num(A + "selector_top_k"));
-    dfl.rank = dfl.dspine ? dfl.spine.rank : dfl.dspark ? int(gt(f, "markov_w1.weight").ne[0]) : int(f.num(A + "selector_rank"));
-    dfl.mask_id = uint32_t(f.num("tokenizer.ggml.mask_token_id"));
-    for (double v : f.kv.at(A + "target_layers").arr) dfl.target_ids.push_back(int(v));
-    const int nl = int(f.num(A + "block_count"));
-    if (dfl.dspark ? dfl.hd != 256 || dfl.rank != 256 || dfl.heads / dfl.kvheads > 8
-                   : !qwen35::dflash2_shape_ok(dfl.hd, dfl.topk, dfl.dspine ? 2 : int(f.num(A + "conv_kernel_size")), F))
-        throw std::runtime_error(dfl.dspark ? "unsupported DSpark drafter shape" : "unsupported DFlash2 drafter shape");
+    const int nl = read_dflash_numbers(dfl, f, cfg, opt, NVER), F = dfl.ffn;
     const int nf = int(dfl.target_ids.size()), qd = dfl.heads * dfl.hd, kd = dfl.kvheads * dfl.hd;
     dfl.fc = to_tq3(f, {"fc.weight"}, nf * H);
     dfl.enc_norm = f32_of(f, "enc.output_norm.weight", H);
