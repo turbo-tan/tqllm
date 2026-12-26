@@ -43,9 +43,16 @@ __device__ __forceinline__ uint32_t iq3x_signs(uint32_t a, int w) {  // sign bit
     const uint32_t i7 = (a >> (7 * (w / 2))) & 127, sg = i7 | ((__popc(i7) & 1) << 7);
     return (sg >> (4 * (w % 2))) & 0xF;
 }
+// Power-of-two offset scale pair (s = rn_fp16(step), m = rn_fp16(neg_base * s)).
+// Bit-identical to __floats2half2_rn(step, neg_base * step) for every normal FP16 step (|step| >= 2^-14),
+// and avoids the base * (rn(step) - step) DC-bias amplification when step is FP16-subnormal.
+__device__ __forceinline__ __half2 u4h_pow2_sm(float step, float neg_base) {
+    const __half s = __float2half_rn(step);
+    return __halves2half2(s, __float2half_rn(neg_base * __half2float(s)));
+}
 __device__ __forceinline__ __half2 iq3x_sm(const uint8_t * rec, uint32_t a) {
     const float db = __half2float(__ldg(reinterpret_cast<const __half *>(rec))) * (0.5f + float(a >> 28)) * 0.5f;
-    return __floats2half2_rn(db, -64.f * db);
+    return u4h_pow2_sm(db, -64.f);
 }
 
 // UD low-bit types on the u4h kernel (FMT 8 IQ2_XXS, 9 IQ2_XS, 10 IQ2_S, 11 IQ1_S, 12 Q2_K, 17 IQ1_M): per 32 weights 1-2 code
@@ -109,7 +116,7 @@ __device__ __forceinline__ void ud_group(uint32_t w0, uint32_t w1, const uint8_t
             const uint32_t add = (qhb & (hi ? 0x80u : 0x08u)) ? 0x07070707u : 0x09090909u;
             c[u] = (__vadd4(grid[2 * idx + (w & 1)], 0x01010101u) << 3) + add;
         }
-        sm = __floats2half2_rn(0.125f * dl, -2.f * dl);
+        sm = u4h_pow2_sm(0.125f * dl, -16.f);
         return;
     }
     const float d = __half2float(__ldg(reinterpret_cast<const __half *>(rec)));
@@ -123,7 +130,7 @@ __device__ __forceinline__ void ud_group(uint32_t w0, uint32_t w1, const uint8_t
             const uint32_t idx = ((w0 >> (8 * l)) & 0xFF) | (((qh >> (3 * l)) & 7) << 8);
             c[u] = (__vadd4(grid[2 * idx + (w & 1)], 0x01010101u) << 3) + add;
         }
-        sm = __floats2half2_rn(0.125f * dl, -2.f * dl);
+        sm = u4h_pow2_sm(0.125f * dl, -16.f);
         return;
     }
     float db;
@@ -155,7 +162,7 @@ __device__ __forceinline__ void ud_group(uint32_t w0, uint32_t w1, const uint8_t
             c[u] = iq3x_code(grid[2 * idx + (w & 1)], ((w1 >> (8 * l)) >> (4 * (w & 1))) & 0xF);
         }
     }
-    sm = __floats2half2_rn(db, -64.f * db);
+    sm = u4h_pow2_sm(db, -64.f);
 }
 
 // IQ4_NL codebook (llama.cpp kvalues_iq4nl, MIT; see NOTICE) as level + 128 bytes: 4 nibbles -> 4 code bytes
@@ -307,8 +314,8 @@ struct U4hTile {
                 hb = __ldg(reinterpret_cast<const uint16_t *>(rcb + 2) + s % 8);
                 const float dla = __half2float(__ldg(reinterpret_cast<const __half *>(rca))) * float(2 * ((ha >> 12) & 7) + 1);
                 const float dlb = __half2float(__ldg(reinterpret_cast<const __half *>(rcb))) * float(2 * ((hb >> 12) & 7) + 1);
-                pk(__floats2half2_rn(0.125f * dla, -2.f * dla), sa[0], ma[0]);
-                pk(__floats2half2_rn(0.125f * dlb, -2.f * dlb), sb[0], mb[0]);
+                pk(u4h_pow2_sm(0.125f * dla, -16.f), sa[0], ma[0]);
+                pk(u4h_pow2_sm(0.125f * dlb, -16.f), sb[0], mb[0]);
                 sa[1] = sa[0], ma[1] = ma[0], sb[1] = sb[0], mb[1] = mb[0];
             } else if constexpr (FMT == 8) {  // IQ2_XXS: 8 B codes/32, 4 B rec/256 (d); d shared by h=0,1
                 const auto * wpa = reinterpret_cast<const uint2 *>(w4 + u4h_block_off(ra, s, nb, 8, tl));
@@ -320,8 +327,8 @@ struct U4hTile {
                 const float db = __half2float(__ldg(reinterpret_cast<const __half *>(kh + (int64_t(rb) * (k / 256) + s / 8) * 4)));
                 const float dba = da * (0.5f + float(wa.y >> 28)) * 0.25f;
                 const float dbb = db * (0.5f + float(wb.y >> 28)) * 0.25f;
-                pk(__floats2half2_rn(dba, -64.f * dba), sa[0], ma[0]);
-                pk(__floats2half2_rn(dbb, -64.f * dbb), sb[0], mb[0]);
+                pk(u4h_pow2_sm(dba, -64.f), sa[0], ma[0]);
+                pk(u4h_pow2_sm(dbb, -64.f), sb[0], mb[0]);
                 sa[1] = sa[0], ma[1] = ma[0], sb[1] = sb[0], mb[1] = mb[0];
             } else if constexpr ((FMT >= 8 && FMT <= 12) || FMT == 17) {
                 const auto * wpa = reinterpret_cast<const uint32_t *>(w4 + u4h_block_off(ra, s, nb, ud_bpb(FMT), tl));
