@@ -1736,9 +1736,11 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 tail_refilled = !pending_catchup;
             }
         }
-        // decode-step chunk: the MTP bank comes back before it builds the lent banks (restore_mtp_before_step_chunk)
+        // decode-step chunk: the MTP bank comes back before it builds the lent banks (restore_mtp_before_step_chunk);
+        // require an actually lent trunk bank so Pass-2 resident no-borrow prompts (release == 0, MTP dropped for 4K/8K
+        // headroom) do not prematurely upload MTP while persistent prefill buffers are still live.
         if (tqllm::flashnext::restore_mtp_before_step_chunk(e - b,
-                S().ledger_ && S().ledger_->state() == tqllm::BankLedger::State::Borrowed, true) && restore_mtp_bank())
+                tqllm::ledger_has_lent_banks(S().ledger_.get()), true) && restore_mtp_bank())
             std::fprintf(stderr, "tqllm: MTP bank restored before the %d-token decode-step piece\n", e - b);
         stepped = turn && e - b < kTurnShort ? true : e - b >= kTurnShort ? false : stepped;
         auto tl = pclk::now();
