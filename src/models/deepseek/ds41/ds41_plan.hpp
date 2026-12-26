@@ -513,8 +513,9 @@ inline float ds41_parse_dspark_conf_env(const char *val) {
                                 "' (expected auto, off, 0, or float in [0.0, 1.0])");
 }
 
-// Plan bounded in-RAM exact FP32 Engram row cache from total host RAM and TQLLM_DS41_ENGRAM_CACHE_MB.
-// - "auto" / empty: 512 MiB on >= 32 GiB hosts (524,288 rows for head_dim=256), 128 MiB on >= 16 GiB, else 0.
+// Plan bounded in-RAM Engram row cache from total host RAM and TQLLM_DS41_ENGRAM_CACHE_MB.
+// - "auto" / empty: 512 MiB on >= 32 GiB hosts (~1.88M compact MXFP8 rows or 524,288 FP32 rows for head_dim=256),
+//   128 MiB on >= 16 GiB, else 0.
 // - "off" / "0" / "false" / "no": 0 (disabled).
 // - Positive number: MiB clamped to [0, 4096].
 inline size_t ds41_plan_engram_cache_bytes(size_t host_total, const char *val) {

@@ -622,7 +622,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     Ds41NvmeRing pf_nvme_ring;
     Ds41RowReader embedding, engram;
     size_t engram_cache_bytes = 0;
-    // Persistent single-thread async prefetcher for Engram rows on decode and verify passes:
+    // Persistent single-thread async prefetcher for Engram rows on decode, verify, and prefill passes:
     // fetches layer 1 behind layer 0 and layer 14 behind layers 1..13. Destroyed before `engram`.
     class Ds41EngramPrefetcher {
     public:
@@ -630,12 +630,27 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
             int eidx = -1;
             const int64_t *rows = nullptr;
             size_t count = 0;
-            float *dst = nullptr;
+            float *dst = nullptr;  // nullptr => cache-only prefetch via reader_->prefetch_rows()
+        };
+        struct DrainGuard {
+            Ds41EngramPrefetcher *pf = nullptr;
+            DrainGuard() = default;
+            explicit DrainGuard(Ds41EngramPrefetcher *p) noexcept : pf(p) {}
+            DrainGuard(const DrainGuard &) = delete;
+            DrainGuard &operator=(const DrainGuard &) = delete;
+            ~DrainGuard() {
+                if (pf) pf->drain();
+            }
         };
         explicit Ds41EngramPrefetcher(const Ds41RowReader *reader) : reader_(reader) {
             worker_ = std::thread([this] { run_loop(); });
         }
         ~Ds41EngramPrefetcher() noexcept {
+            cancel_.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> plk(pause_mu_);
+                pause_cv_.notify_all();
+            }
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 stop_ = true;
@@ -646,17 +661,53 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         Ds41EngramPrefetcher(const Ds41EngramPrefetcher &) = delete;
         Ds41EngramPrefetcher &operator=(const Ds41EngramPrefetcher &) = delete;
 
+        // Ref-counted RAII pause around HostTier NVMe reads so background random 4 KiB Engram prefetch
+        // yields the SSD queue to sequential 13 MB expert waves and runs during NVMe-idle GPU windows.
+        struct PauseGuard {
+            Ds41EngramPrefetcher *pf = nullptr;
+            PauseGuard() = default;
+            explicit PauseGuard(Ds41EngramPrefetcher *p) noexcept { pause(p); }
+            PauseGuard(const PauseGuard &) = delete;
+            PauseGuard &operator=(const PauseGuard &) = delete;
+            void pause(Ds41EngramPrefetcher *p) noexcept {
+                if (pf == p) return;
+                resume();
+                if (p) {
+                    pf = p;
+                    pf->pause();
+                }
+            }
+            void resume() noexcept {
+                if (pf) {
+                    pf->resume();
+                    pf = nullptr;
+                }
+            }
+            ~PauseGuard() noexcept { resume(); }
+        };
+
+        // Precondition: caller must not hold an active PauseGuard when calling start() or wait() while
+        // a prior batch is still running (busy_ == true).
         void start(std::vector<Task> tasks, bool bf16_round) {
             if (tasks.empty()) return;
             std::unique_lock<std::mutex> lk(mu_);
             cv_done_.wait(lk, [&] { return !busy_; });
+            done_.assign(tasks.size(), 0);
             tasks_ = std::move(tasks);
-            done_.assign(tasks_.size(), 0);
             bf16_round_ = bf16_round;
+            cancel_.store(false, std::memory_order_release);
             err_ = nullptr;
             busy_ = true;
             ++gen_;
             cv_work_.notify_one();
+        }
+
+        bool is_done(int eidx) noexcept {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (size_t i = 0; i < tasks_.size(); ++i) {
+                if (tasks_[i].eidx == eidx) return !busy_ || i >= done_.size() || done_[i] != 0;
+            }
+            return true;
         }
 
         void wait(int eidx) {
@@ -669,7 +720,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                 }
             }
             if (idx == tasks_.size()) return;
-            cv_done_.wait(lk, [&] { return done_[idx] != 0 || !busy_; });
+            cv_done_.wait(lk, [&] { return !busy_ || idx >= done_.size() || done_[idx] != 0; });
             if (err_) {
                 auto e = err_;
                 err_ = nullptr;
@@ -678,6 +729,11 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         }
 
         void drain() noexcept {
+            cancel_.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> plk(pause_mu_);
+                pause_cv_.notify_all();
+            }
             std::unique_lock<std::mutex> lk(mu_);
             cv_done_.wait(lk, [&] { return !busy_; });
             tasks_.clear();
@@ -686,6 +742,25 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         }
 
     private:
+        friend struct PauseGuard;
+        void pause() noexcept {
+            std::lock_guard<std::mutex> lk(pause_mu_);
+            ++pause_count_;
+            paused_flag_.store(true, std::memory_order_release);
+        }
+        void resume() noexcept {
+            std::lock_guard<std::mutex> lk(pause_mu_);
+            if (pause_count_ > 0 && --pause_count_ == 0) {
+                paused_flag_.store(false, std::memory_order_release);
+                pause_cv_.notify_all();
+            }
+        }
+        void wait_if_paused() noexcept {
+            if (!paused_flag_.load(std::memory_order_acquire) || cancel_.load(std::memory_order_acquire)) return;
+            std::unique_lock<std::mutex> lk(pause_mu_);
+            pause_cv_.wait(lk, [&] { return pause_count_ == 0 || cancel_.load(std::memory_order_acquire); });
+        }
+
         void run_loop() {
             uint64_t seen = 0;
             for (;;) {
@@ -702,10 +777,17 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                 // `tasks_` is immutable while `busy_ == true` (start()/drain() wait for `!busy_`).
                 for (size_t i = 0; i < n_tasks; ++i) {
                     std::exception_ptr e;
-                    try {
-                        reader_->gather_f32(tasks_[i].rows, tasks_[i].count, tasks_[i].dst, bf16);
-                    } catch (...) {
-                        e = std::current_exception();
+                    if (!cancel_.load(std::memory_order_acquire)) {
+                        try {
+                            if (tasks_[i].dst) {
+                                reader_->gather_f32(tasks_[i].rows, tasks_[i].count, tasks_[i].dst, bf16);
+                            } else {
+                                reader_->prefetch_rows(tasks_[i].rows, tasks_[i].count, &cancel_,
+                                                       [this]() { wait_if_paused(); });
+                            }
+                        } catch (...) {
+                            e = std::current_exception();
+                        }
                     }
                     {
                         std::lock_guard<std::mutex> lk(mu_);
@@ -726,11 +808,16 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         const Ds41RowReader *reader_ = nullptr;
         std::mutex mu_;
         std::condition_variable cv_work_, cv_done_;
+        std::mutex pause_mu_;
+        std::condition_variable pause_cv_;
+        int pause_count_ = 0;
+        std::atomic<bool> paused_flag_{false};
         std::vector<Task> tasks_;
         std::vector<uint8_t> done_;
         bool bf16_round_ = false;
         bool busy_ = false;
         bool stop_ = false;
+        std::atomic<bool> cancel_{false};
         uint64_t gen_ = 0;
         std::exception_ptr err_;
         std::thread worker_;
