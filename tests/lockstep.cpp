@@ -22,7 +22,7 @@ struct Pipe : tqllm::ByteChannel {
     void shutdown() noexcept override { closed = true; }
 };
 
-struct Log : tqllm::Engine, tqllm::MemoryLoans {  // writes each call and its arguments as one line
+struct Log : tqllm::Engine, tqllm::MemoryLoans, tqllm::LoraAdapters, tqllm::ChunkedPrefill {  // writes each call and its arguments as one line
     std::ostringstream o;
     size_t image_pointers = 0;
     size_t loan_bytes = 0;
@@ -40,6 +40,8 @@ struct Log : tqllm::Engine, tqllm::MemoryLoans {  // writes each call and its ar
     void set_ignore_eos(bool b) override { o << "ignore_eos " << b << '\n'; }
     void set_continuation(int c) override { o << "continuation " << c << '\n'; }
     int slots() const override { return 4; }
+    tqllm::LoraAdapters * lora() override { return has_lora ? this : nullptr; }
+    bool has_lora = true;
     int lora_count() const override { return 2; }
     void set_lora(const std::vector<float> & s) override {
         if (s.size() != 2) throw std::invalid_argument("LoRA: wrong number of scales");
@@ -74,7 +76,9 @@ struct Log : tqllm::Engine, tqllm::MemoryLoans {  // writes each call and its ar
         if (p.empty()) throw std::runtime_error("empty prompt");
     }
     bool spec_advance() override { o << "advance\n"; return true; }
-    bool has_chunked_prefill() const override { return true; }
+    tqllm::ChunkedPrefill * chunked_prefill() override { return this; }
+    void spec_prefill_begin(const std::vector<uint32_t> &, uint32_t, int) override {}
+    bool spec_prefill_step() override { return false; }
     void spec_abort(int s) override { o << "abort " << s << '\n'; }
     void spec_step(const int * s, int n, bool * done) override {
         o << "spec_step";
@@ -89,7 +93,6 @@ struct Log : tqllm::Engine, tqllm::MemoryLoans {  // writes each call and its ar
         return true;
     }
     void set_full_logits(bool b) override { o << "full_logits " << b << '\n'; }
-    bool kv_idle_step() override { o << "idle\n"; return false; }
     bool idle_pending() const override { return idle_left > 0; }
     bool drain_idle_collective() const noexcept override { return collective_drain_idle; }
     void drain_idle() override {
@@ -131,10 +134,14 @@ int main() {
     r0.set_penalties(1.1f, 0.2f);
     r0.set_ignore_eos(true);
     r0.set_continuation(2);
-    check(r0.lora_count() == 2, "adapters of a split engine are counted");
-    r0.set_lora({0.5f, 0.f});
+    static_assert(!std::is_convertible_v<tqllm::LockstepEngine *, tqllm::LoraAdapters *>, "adapters only through lora()");
+    l0->has_lora = false;
+    check(!r0.lora(), "a split engine without adapters says so");
+    l0->has_lora = true;
+    check(r0.lora() && r0.lora()->lora_count() == 2, "adapters of a split engine are counted");
+    r0.lora()->set_lora({0.5f, 0.f});
     bool lora_threw = false;
-    try { r0.set_lora({1.f}); } catch (const std::invalid_argument &) { lora_threw = true; }
+    try { r0.lora()->set_lora({1.f}); } catch (const std::invalid_argument &) { lora_threw = true; }
     check(lora_threw, "a wrong number of LoRA scales is refused, the link stays up");
     check(r0.kernels() == "test-kernels", "kernel names of a split engine");
     const tqllm::EngineMemory mem = r0.memory_report();
@@ -161,7 +168,6 @@ int main() {
     try { r0.prefill_state({}, 0); } catch (const tqllm::PrefillCancelled &) { threw = true; }
     check(threw, "rank 0 propagates PrefillCancelled from prefill_state");
     r0.set_full_logits(true);
-    r0.kv_idle_step();
     check(r0.idle_pending(), "idle_pending reflects rank 0 engine state (slice 1)");
     r0.drain_idle();
     check(r0.idle_pending(), "idle_pending stays true while slices remain");
@@ -171,7 +177,7 @@ int main() {
     r0.spec_stop();
     check(r0.spec_finish(nullptr) == std::vector<uint32_t>{7}, "spec_finish result");
     check(r0.slots() == 4 && r0.layers() == 64, "queries are local");
-    check(!r0.has_chunked_prefill() && !r1.has_chunked_prefill(), "lockstep keeps chunked prefill disabled");
+    check(!r0.chunked_prefill() && !r1.chunked_prefill(), "lockstep keeps chunked prefill disabled");
     r0.stop_followers();
     r1.follow();  // replays everything, then returns at stop
     check(pipe->q.empty(), "rank 1 read every call");
@@ -233,6 +239,19 @@ int main() {
         threw = false;
         try { r.follow(); } catch (const std::exception &) { threw = true; }
         check(threw == upload_fails && r.available() == !upload_fails, "lora: only a failure of both ranks keeps the link up");
+    }
+
+    {  // scales for an engine without adapters: the ranks disagree about the model, so the link closes
+        auto p = std::make_shared<Pipe>();
+        auto * fl = new Log;
+        fl->has_lora = false;
+        tqllm::LockstepEngine r(std::unique_ptr<tqllm::Engine>(fl), p, 1);
+        const float scale = 0.f;
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::lora).vec(&scale, 1).send(*p);
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*p);
+        threw = false;
+        try { r.follow(); } catch (const std::exception &) { threw = true; }
+        check(threw && !r.available() && fl->o.str().empty(), "lora: a frame for an engine without adapters closes the link");
     }
 
     // A follower exception in Op::drain_idle is recoverable for engines without a drain_idle collective (e.g. DS41),

@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.." || exit 1
 rc=0
 python3 tools/check_tree.py "$@" || rc=1
 python3 tools/gen_flags.py --check || { rc=1; echo "lint: run tools/gen_flags.py after editing config/flags.yaml or config/debug_keys.yaml"; }
-python3 -m unittest -q tests/test_layering.py tests/test_model_builds.py tests/test_no_byte_literals.py tests/test_smem_opt_in.py || rc=1
+python3 -m unittest -q tests/test_layering.py tests/test_model_builds.py tests/test_no_byte_literals.py tests/test_smem_opt_in.py tests/test_kernel_map.py || rc=1
 python3 -m unittest -q tests/test_public_tree.py tests/test_no_private_paths.py || {
   rc=1; echo "lint: experiment records, handovers and private paths belong outside this repository"; }
 # build budget (AGENTS.md rule 12): launch sites per .cu always; per-object compile time and SASS size when a built Ninja

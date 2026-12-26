@@ -39,6 +39,10 @@ inline size_t kv_device_rows(size_t kv_keep, int chunk = kPrefillChunkMax) { ret
 inline bool plan_counts_gathers(bool kv_host, bool qsa, size_t cap, size_t kv_keep, bool built, bool grid = false) {
     return kv_host && qsa && cap > 2 * kv_keep && (grid || !built);
 }
+// Pinning a table that the CPU can read too (the per-layer token embedding) is optional: only beside `keep`.
+inline bool optional_pin_fits(size_t table, size_t available, size_t keep) {
+    return available >= table && available - table >= keep;
+}
 // One K/V buffer: the bytes of a row, and what it holds on the device now.
 struct KvHeld { size_t row_bytes, device_bytes; };
 // The K/V rows of one request a multi-chunk prompt keeps on the device (#241): the planned share, plus as many more of the
@@ -209,6 +213,17 @@ inline size_t kv_to_device_keep_free(size_t trunk_need, size_t host_kv_back, siz
     const size_t after_kv = trunk_need > host_kv_back ? trunk_need - host_kv_back : 0;
     return std::max(floor_bytes, after_kv);
 }
+// Rows of the shared QSA selection scratch for a step of `rows` queries. Decode takes 16. A chat turn's new rows
+// (--turn-chunks fast, up to kTurnFastStep) take one size, so turns of 34 and then 36 rows do not free and build it again
+// between layers (a device sync, a pool trim and six allocations); short of memory, the step's own rows.
+inline size_t qsa_scratch_row_bytes(int capacity) {  // the lean scratch (QsaBatchScratch): query, score bits, sorted keys, positions
+    return size_t(4 * 128) * 4 + std::max<size_t>(size_t(std::max(0, capacity)) / 4, 1024) * 4 + 1024 * 8 + size_t(2048 + 3) * 5;
+}
+inline int qsa_scratch_rows(int rows, int capacity, size_t free) {
+    if (rows <= 16) return 16;
+    if (rows > kTurnFastStep) return rows;
+    return free >= bank_tier_keep_bytes(false, true) + size_t(kTurnFastStep) * qsa_scratch_row_bytes(capacity) ? kTurnFastStep : rows;
+}
 struct MemShape {
     int attention_layers = 0;  // layers with QSA indexer keys
     int kv_heads = 0, head_dim = 0, index_dim = 0;
@@ -250,6 +265,22 @@ inline ContextKeep context_keep(const MemShape & s, const MemRun & r) {
     const size_t full = tqllm::prefill_context_bytes(r.context, 16, s.attention_layers, s.kv_heads, s.head_dim, s.index_dim, 4, 2048, s.kv_pos_bytes);
     const size_t multi_reserve = r.kv_unified ? size_t(256) : (r.context > 65536 ? size_t(2048) : size_t(256));
     return {full > moved ? full - moved : 0, (r.sequences > 1 ? multi_reserve : size_t(1024)) * kMiB};
+}
+
+// The longest prompt whose embeddings a multi-chunk prefill keeps on the host for the MTP catch-up; longer ones are read again.
+constexpr int kKeptEmbeddingsMax = 262144;
+// RAM the running server still takes after the load, beside `reserve` (what the prompt park leaves to the machine):
+// the kept embeddings of one prompt and, per chat at its full context, the K/V rows that live on the host (`kv_host`, in the
+// real format) and the indexer's raw keys. Unified memory (GB10): the K/V is device memory of the same RAM, which a request
+// borrows from the expert banks, so it counts what the plan keeps beside the banks (auto_keep_bytes) and one chat's raw keys.
+inline size_t host_keep_for_requests(const MemShape & s, const MemRun & r, bool unified, int hidden, size_t sequence_fixed, size_t reserve) {
+    const size_t rows = size_t(std::max(0, r.context)), layers = size_t(std::max(0, s.attention_layers));
+    const size_t kv_row = s.kv_pos_bytes ? s.kv_pos_bytes : size_t(2) * size_t(s.kv_heads) * size_t(s.head_dim) * 2;
+    const size_t prompt = size_t(std::min(r.context, kKeptEmbeddingsMax)) * size_t(hidden) * sizeof(float);
+    const size_t keys = rows * layers * size_t(s.index_dim) * sizeof(float);
+    if (unified) return reserve + prompt + keys + auto_keep_bytes(r.sequences, sequence_fixed, context_keep(s, r).reserve);
+    const size_t chats = r.kv_unified ? 1 : std::max<size_t>(1, r.sequences);
+    return reserve + prompt + chats * (keys + (r.kv_host ? rows * layers * kv_row : 0));
 }
 
 // One sequence's attention K/V at `context` positions: per attention layer the K and V rows, the indexer's raw keys
@@ -307,6 +338,22 @@ inline size_t request_shrink_bytes(const MemShape & s, const MemRun & r, size_t 
     const size_t kv_need = has_model ? sequence_kv_grow_bytes(s, own_have, tokens) : sequence_kv_bytes(s, int(tokens));
     const size_t need = kv_need + (has_model ? 0 : seq_fixed) + context_keep(s, r).reserve;
     return free >= need ? 0 : need - free;
+}
+
+// The copies of a sequence's recurrent state the prompt cache keeps beside it (message start, grid, selection block).
+constexpr int kKeptStateCopies = 3;
+
+// What the banks give back before the only running request starts, once the last request's buffers are released. `keep` is
+// what regrow leaves free (regrow_keep_bytes): a short request makes that much room at once, so its banks are not rebuilt
+// twice. That cushion alone never takes slots from a card that holds every expert: one slot less in a layer ends its fast
+// decode path, and the turns that follow run on it (RTX 3090, 129K prompt: 1872 MB free, about 1566 MB needed, 112 MB of
+// slots given back). `full_resident`: every expert has a slot and nothing released comes back in this request (host K/V
+// gathers do). `state_copies`: kept state the shortfall does not count; without room for it the last lent bank could not
+// come back after the prompt.
+template <class ShortfallFn>
+inline size_t lone_request_shrink_bytes(size_t free, size_t keep, size_t state_copies, bool full_resident, ShortfallFn && shortfall) {
+    if (full_resident && !shortfall(free > state_copies ? free - state_copies : 0)) return 0;
+    return std::max(shortfall(free), keep > free ? keep - free : 0);
 }
 
 // Rebuilding a smaller expert bank allocates its new contiguous buffers before freeing the old bank and rounds

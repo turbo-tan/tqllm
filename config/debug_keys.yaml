@@ -316,7 +316,7 @@ keys:
     doc: "with profile_req: the capture covers that request's decode instead of its prefill"
   - name: profile_req
     value: "N"
-    doc: "cudaProfilerStart at the N-th request's prefill, stop after it (nsys --capture-range=cudaProfilerApi); also times the first LM-head use"
+    doc: "cudaProfilerStart at the N-th request's prefill, stop after it (nsys --capture-range=cudaProfilerApi); also times the first LM-head use and logs each request's host times (tqserve: encode, wait, kept prefix; engine: req +)"
   - name: gputime
     value: ""
     doc: "Qwen4 MLX: print GPU timeline covered per decode step (QWEN4_GPU); set MLX_MAX_OPS_PER_BUFFER large; not for scored runs"

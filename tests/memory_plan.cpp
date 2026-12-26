@@ -751,6 +751,76 @@ int main() {
               "post_bank_needs_resize split: 1-slot rank + short discrete rank -> both resize");
     }
 
+    // The shared QSA scratch: one size for every chat turn of up to 64 new rows, so a 36-row turn after a 34-row one keeps it.
+    {
+        const size_t room = 512 * kMiB;
+        check(qsa_scratch_rows(1, 140000, room) == 16 && qsa_scratch_rows(16, 140000, room) == 16, "decode steps: 16 rows");
+        check(qsa_scratch_rows(34, 140000, room) >= 36 && qsa_scratch_rows(17, 140000, room) == 64 && qsa_scratch_rows(64, 140000, room) == 64,
+              "a turn's step: 64 rows, the next turn does not build it again");
+        check(qsa_scratch_rows(65, 140000, room) == 65 && qsa_scratch_rows(2048, 140000, room) == 2048, "a prompt block: its own rows");
+        check(qsa_scratch_rows(34, 140000, 200 * kMiB) == 34, "a nearly full card: only what the step needs");
+        const size_t full = 256 * kMiB + 64 * qsa_scratch_row_bytes(1 << 20);
+        check(qsa_scratch_rows(34, 1 << 20, full) == 64 && qsa_scratch_rows(34, 1 << 20, full - 1) == 34, "1M context: the 256 MB reserve stays free");
+    }
+
+    // The only running request, RTX 3090 24 GB, UD-IQ4_XS, --np 4 --context 140000 --kv-unified, every expert resident (server
+    // log of 3.8.0): 129120 prompt tokens + 1024 reply tokens, 1872 MB free once the idle slots and buffers went.
+    {
+        MemShape q4;
+        q4.attention_layers = 10; q4.kv_heads = 2; q4.head_dim = 256; q4.index_dim = 128; q4.experts = 256; q4.topk = 10; q4.kv_pos_bytes = 832;
+        MemRun run;
+        run.context = 140000; run.sequences = 4; run.caching = true; run.kv_unified = true; run.dflash = true;
+        const size_t fixed = 94 * kMiB, copies = kKeptStateCopies * fixed, rows = (129120 + 1024 + 64 + 511) / 512 * 512;
+        const size_t keep = regrow_keep_bytes(768 * kMiB, context_keep(q4, run).state, run.context, rows);
+        const auto short_of = [&](size_t free) { return request_shrink_bytes(q4, run, rows, free, fixed, false); };
+        const auto give = [&](size_t free, bool full) { return lone_request_shrink_bytes(free, keep, copies, full, short_of); };
+        const size_t logged = 1872 * kMiB, need = sequence_kv_bytes(q4, int(rows)) + fixed + context_keep(q4, run).reserve;
+
+        check(keep - logged >= 112 * kMiB && keep - logged < 113 * kMiB, "the logged case: the regrow cushion lacks 112 MB");
+        check(short_of(logged) == 0, "the logged case: the request itself fits");
+        check(give(logged, true) == 0, "every expert resident and the request fits: no slot is given back (got " +
+              std::to_string(give(logged, true) / kMiB) + " MB)");
+        check(give(logged, false) == keep - logged, "partial banks, a small card or host K/V: the cushion as before");
+
+        // Really short: the whole cushion at once, so the same request does not shrink and grow again.
+        check(short_of(1200 * kMiB) > 0 && give(1200 * kMiB, true) == keep - 1200 * kMiB, "a request that does not fit makes the room regrow keeps");
+        check(give(0, true) == keep && give(0, false) == keep, "nothing free: the whole keep");
+        // Room for the request but not for the kept copies of its state: still counted as short.
+        check(give(need + copies, true) == 0 && give(need + copies - 1, true) == keep - (need + copies - 1),
+              "the kept state copies need room too");
+        // A desktop on the same card takes 100 MB: decided on what is really free.
+        check(give(logged - 100 * kMiB, true) == keep - (logged - 100 * kMiB), "100 MB less free: slots are given back");
+        // The cushion can be smaller than the shortfall (a card whose state size is not known yet): the shortfall wins.
+        check(lone_request_shrink_bytes(1200 * kMiB, 0, copies, true, short_of) == short_of(1200 * kMiB), "never less than the shortfall");
+    }
+
+    // Pinning the per-layer token embedding for the GPU is optional; what requests need comes first.
+    {
+        const size_t GiB = size_t(1) << 30, tqxm = 20790 * kMiB, iq4 = 10950 * kMiB;  // 21.8 GB (Q8_0) and 11.5 GB (IQ4_NL)
+        MemShape shape;
+        shape.attention_layers = 10; shape.kv_heads = 2; shape.head_dim = 256; shape.index_dim = 128; shape.experts = 256; shape.topk = 10;
+        const auto pins = [&](size_t table, size_t ram, size_t available, int chats, int context, bool kv_host, size_t kv_pos, bool unified) {
+            MemShape s = shape; s.kv_pos_bytes = kv_pos;
+            MemRun r; r.context = context; r.sequences = size_t(chats); r.kv_host = kv_host; r.caching = true;
+            return optional_pin_fits(table, available, host_keep_for_requests(s, r, unified, 2048, 173 * kMiB, park_reserve_bytes(unified, ram)));
+        };
+        // (a) GB10, 121 GB, --np 4 --context 4194304 --kv qsa-q8q4 (832 bytes a position, K/V on the device). 3.8.0 copied the
+        // table from 32 GiB beside it on, so the pin, which copies nothing, must hold from there on too
+        check(pins(iq4, 121 * GiB, iq4 + 32 * GiB, 4, 1048576, false, 832, true), "GB10, 4 chats of 1M: the table stays on the GPU");
+        // (b) V100 16 GB, 64 GB RAM: available after the load (server log)
+        const size_t ram64 = 62 * GiB, free64 = 44575 * kMiB;
+        check(pins(tqxm, ram64, free64, 1, 65536, true, 0, false) && pins(tqxm, ram64, free64, 4, 65536, true, 0, false),
+              "64 GB RAM: the table is pinned beside 1 or 4 chats of 64K");
+        // (c) 32 GB RAM: never beside packed experts, as before
+        for (size_t available : {8 * GiB, 14 * GiB, 24 * GiB})
+            check(!pins(tqxm, 31 * GiB, available, 1, 65536, true, 0, false), "32 GB RAM: not pinned beside packed experts");
+        // (d) too little RAM: K/V that really lives on the host, other programs, a GB10 that is nearly full
+        check(!pins(tqxm, ram64, free64, 4, 262144, true, 0, false), "64 GB RAM, 4 chats of 256K: their 25 GB on the host come first");
+        check(!pins(tqxm, ram64, free64 - 13 * GiB, 1, 65536, true, 0, false), "64 GB RAM with 13 GB more in use by other programs");
+        check(!pins(iq4, 121 * GiB, iq4 + 24 * GiB, 4, 1048576, false, 832, true), "GB10 with 24 GB left beside the table");
+        check(!optional_pin_fits(100 * GiB, 50 * GiB, 0) && optional_pin_fits(50 * GiB, 50 * GiB, 0), "a table larger than what is available");
+    }
+
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

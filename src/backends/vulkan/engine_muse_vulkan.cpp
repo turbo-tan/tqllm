@@ -453,12 +453,6 @@ public:
         return std::move(out_);
     }
 
-    std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & prompt, uint32_t count, int drafts, uint64_t * stats) override {
-        spec_begin(prompt, count, drafts);
-        while (spec_advance()) {}
-        return spec_finish(stats);
-    }
-
     void synchronize() override {}
     uint32_t layers() const override { return hp_.n_layer; }
     uint32_t hidden() const override { return hidden_; }

@@ -1,5 +1,6 @@
 // In-process multi-GPU layer split planning, KV bit-width parsing, and cross-GPU activation/feature transfers for MuseEngine.
 #include "debug.hpp"
+#include "device_code.hpp"
 #include "device_free_cuda.hpp"
 #include "muse_engine.hpp"
 
@@ -158,15 +159,13 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
 
     // --qsa-from runs on one GPU with one slot (qsa_open)
     uint64_t qsa_bytes = 0;
-    if (qsa_from_opt_ > 0 && slots_ == 1 && !split_tp_ && hp.n_embd_head_k == 128) {
+    if (qsa_from_opt_ > 0 && slots_ == 1 && !split_tp_ && hp.n_embd_head_k == 128 && (hp.n_embd % 256u) == 0u) {
         const char * side = debug_cstr("muse_qsa");
         const bool in_side_file = side && *side;
         bool in_model = false;
         for (const auto & kv : f.tensors) in_model = in_model || kv.first.find(".indexer.") != std::string::npos;
         if (in_side_file || in_model) {
-            const uint64_t row_bytes = kv_plane_bytes_per_pos(k_bits_, hp.n_head_kv, hp.n_embd_head_k) +
-                                       kv_plane_bytes_per_pos(v_bits_, hp.n_head_kv, hp.n_embd_head_k);
-            qsa_bytes = muse_qsa_plan_bytes(n_global_layers, context_, row_bytes, kMaxVerifyN, MuseQsaRule{}.width());
+            qsa_bytes = muse_qsa_plan_bytes(n_global_layers, context_, kMaxVerifyN, MuseQsaRule{}.width());
             if (in_side_file) qsa_bytes += uint64_t(n_global_layers) * 640ull * hp.n_embd * 2ull;
         }
     }
@@ -295,6 +294,7 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
     }
 
     const int W = int(chosen_devs.size());
+    tqllm::require_gpu_code(chosen_devs);  // cards the automatic split picked, before their weights are read
     if (W != 1 || tp_mode_) image_bytes_ = 0;
     devs_.resize(size_t(W));
     std::vector<size_t> dev_free(size_t(W), 0);

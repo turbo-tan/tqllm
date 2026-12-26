@@ -1,4 +1,5 @@
 #include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
+#include "common_kernels.cuh"
 #include "decode_rules.hpp"
 #include "gumbel.hpp"
 #include "device_caps.hpp"
@@ -1163,19 +1164,13 @@ void hc_norm_bf16(const float * x, const float * gamma, float * out, __nv_bfloat
     if (!x || !gamma || !out || !outb || !std::isfinite(eps) || eps <= 0.f) throw std::invalid_argument("HC norm: invalid pointer or epsilon");
     norm_bf16_k<<<c * n, 256, 0, s>>>(x, gamma, out, outb, h, c, eps);
 }
-__global__ void bf16_rows_to_f32_k(const __nv_bfloat16 * x, float * y, int64_t count) {
-    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i < count) y[i] = __bfloat162float(x[i]);
-}
-__global__ void f32_rows_to_bf16_k(const float * x, __nv_bfloat16 * y, int64_t count) {
-    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i < count) y[i] = __float2bfloat16_rn(x[i]);
-}
 void wide_unpack(const __nv_bfloat16 * x, float * y, int64_t count, cudaStream_t s) {
     if (!x || !y || count <= 0) throw std::invalid_argument("wide unpack: invalid shape or pointer");
-    bf16_rows_to_f32_k<<<(count + 255) / 256, 256, 0, s>>>(x, y, count);
+    tqllm_cuda::common::bf16_to_f32(x, y, count, s);
 }
 void wide_pack(const float * x, __nv_bfloat16 * y, int64_t count, cudaStream_t s) {
     if (!x || !y || count <= 0) throw std::invalid_argument("wide pack: invalid shape or pointer");
-    f32_rows_to_bf16_k<<<(count + 255) / 256, 256, 0, s>>>(x, y, count);
+    tqllm_cuda::common::f32_to_bf16(x, y, count, s);
 }
 void hc_mix_rs(const float * x, const float * rs, const float * gamma, const float * logits, float * out, int h, int c, int n, cudaStream_t s, __half * outh) {
     shape(h, c, n);
