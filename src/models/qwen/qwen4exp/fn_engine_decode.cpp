@@ -1,5 +1,6 @@
 // Flash-Next decode: speculative MTP steps per slot and token selection.
 #include "fn_engine.hpp"
+#include "core/pinned_host_cuda.hpp"
 #include "fn_phases.hpp"
 #include "token_sampling.hpp"
 #include <cstring>
@@ -190,7 +191,7 @@ tqllm::Dflash2Drafter::EmbedFn FlashNextEngine::dfl_embed() {
             ck(cudaEventSynchronize(f_.dfl_ids_h2d_done));
             if (f_.dfl_h_ids_cap < toks.size()) {
                 if (f_.dfl_h_ids) { ck(cudaFreeHost(f_.dfl_h_ids)); f_.dfl_h_ids = nullptr; f_.dfl_h_ids_cap = 0; }
-                ck(cudaMallocHost(reinterpret_cast<void **>(&f_.dfl_h_ids), toks.size() * sizeof(int)));
+                ck(tqllm::pin_host(reinterpret_cast<void **>(&f_.dfl_h_ids), toks.size() * sizeof(int)));
                 f_.dfl_h_ids_cap = toks.size();
             }
             if (f_.dfl_d_ids_cap < toks.size()) {
@@ -216,7 +217,7 @@ tqllm::Dflash2Drafter::EmbedFn FlashNextEngine::dfl_embed() {
             if (h_cap < need) {
                 ck(cudaEventSynchronize(emb_h2d_done));
                 if (h_anchor) ck(cudaFreeHost(h_anchor));
-                ck(cudaMallocHost(reinterpret_cast<void **>(&h_anchor), need * sizeof(__nv_bfloat16)));
+                ck(tqllm::pin_host(reinterpret_cast<void **>(&h_anchor), need * sizeof(__nv_bfloat16)));
                 h_cap = need;
             } else {
                 ck(cudaEventSynchronize(emb_h2d_done));

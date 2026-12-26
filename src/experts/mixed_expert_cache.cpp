@@ -189,7 +189,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                         if (need_b > s.staging_bytes) {
                             if (s.staging) cudaFreeHost(s.staging);
                             s.staging = nullptr; s.staging_bytes = 0;
-                            checked(cudaMallocHost(reinterpret_cast<void **>(&s.staging), need_b));
+                            checked(pin_host(reinterpret_cast<void **>(&s.staging), need_b));
                             s.staging_bytes = need_b;
                         }
                         return s.staging;
@@ -278,14 +278,14 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         }
         if (s.staging) cudaFreeHost(s.staging);
         s.staging = nullptr; s.staging_bytes = 0;
-        checked(cudaMallocHost(reinterpret_cast<void **>(&s.staging), need)); s.staging_bytes = need;
+        checked(pin_host(reinterpret_cast<void **>(&s.staging), need)); s.staging_bytes = need;
         if (tqllm::debug_on("mem")) std::fprintf(stderr, "STAGING grow layer %d: %zu experts, %.1f MB pinned%s\n", layer, staging_experts, need / 1048576.0, (s.prepacked && !s.registered) ? " + device" : "");
     }
     if (pipeline && need > s.staging_alt_bytes) {
         if (s.staging_alt_ready) checked(cudaEventSynchronize(s.staging_alt_ready));
         if (s.staging_alt) cudaFreeHost(s.staging_alt);
         s.staging_alt = nullptr; s.staging_alt_bytes = 0;
-        checked(cudaMallocHost(reinterpret_cast<void **>(&s.staging_alt), need)); s.staging_alt_bytes = need;
+        checked(pin_host(reinterpret_cast<void **>(&s.staging_alt), need)); s.staging_alt_bytes = need;
         if (tqllm::debug_on("mem")) std::fprintf(stderr, "STAGING alt grow layer %d: %zu experts, %.1f MB pinned\n", layer, staging_experts, need / 1048576.0);
     }
     // device staging serves only an unregistered prepacked pack (one upload + scatter); tracked independently of the
