@@ -504,11 +504,22 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
     bool layer_ready = ready || layer_borrowed;
     size_t seed_waves = 0;
     std::vector<int> deferred_vram_ids, deferred_vram_slots;
+    Ds41Cuda::Ds41EngramPrefetcher::PauseGuard seed_engram_pause;
     DeferredMissGuard deferred_miss;
     if (!layer_borrowed && !layer_ready && !cold_uniq.empty() && planned_slots > 0) {
         auto vram_lot = pick_hot_cands(cold_uniq, size_t(planned_slots), /*require_hot=*/false,
                                        buckets, tail_cnt, proj, E);
         if (!vram_lot.empty()) {
+            bool seed_has_disk_miss = !ht;
+            if (ht) {
+                for (int exp_id : vram_lot) {
+                    if (ht->peek(local_layer, exp_id) < 0) {
+                        seed_has_disk_miss = true;
+                        break;
+                    }
+                }
+            }
+            if (seed_has_disk_miss) seed_engram_pause.pause(e.engram_prefetch.get());
             std::vector<uint8_t> in_vram_lot(size_t(E), 0u);
             for (int exp_id : vram_lot) in_vram_lot[size_t(exp_id)] = 1u;
             cold_uniq.erase(std::remove_if(cold_uniq.begin(), cold_uniq.end(),
@@ -543,6 +554,7 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
                                             [&]() { e.bank->wait_misses(); });
                 }
             }
+            if (deferred_vram_ids.empty()) seed_engram_pause.resume();
         }
         layer_ready = e.bank->bank_ready(local_layer);
     }
@@ -633,6 +645,7 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
                               ? std::clamp<size_t>(nvme_batch / 2u, size_t(scr_half), size_t(scr_half) * 2u)
                               : 0u;
     const auto nvme_waves = plan_balanced_nvme_waves(nvme_cold_ids.size(), nvme_batch, prime_n, tail_n);
+    Ds41Cuda::Ds41EngramPrefetcher::PauseGuard nvme_engram_pause;
     ReadIntoGuard read_guard{e.bank.get(), {}};
     struct ReadyNvmeBuf {
         int slot = -1;
@@ -659,9 +672,11 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
         rb.copied.wait("deepseek41: waiting for prior NVMe staging H2D");
         std::vector<int> we(nvme_cold_ids.begin() + ptrdiff_t(ws.begin),
                             nvme_cold_ids.begin() + ptrdiff_t(ws.begin + ws.count));
+        nvme_engram_pause.pause(e.engram_prefetch.get());
         e.bank->begin_host_tier_read_into(local_layer, we, rb.host.data(), e.pf_nvme_ring.slot_stride,
                                           /*admit_free=*/true, read_guard.job,
                                           &cold_evict_budget, &admit_mask);
+        if (!read_guard.job.async_active) nvme_engram_pause.resume();
     };
 
     if (!nvme_waves.empty()) launch_nvme_wave(0);
@@ -671,7 +686,9 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
                                 deferred_vram_ids, deferred_vram_slots, cur_bank_slots, [&]() {
                                     deferred_miss.disarm();
                                     e.bank->wait_misses();
+                                    seed_engram_pause.resume();
                                 });
+        seed_engram_pause.resume();
         (void)cudaStreamQuery(e.s());
     }
     if (!res_uniq.empty()) {
@@ -722,6 +739,9 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
                                 e.bank->host_tier_read_into_done(read_guard.job);
         if (nvme_wi < nvme_waves.size() && (scr_at >= scr_cold_ids.size() || nvme_ready)) {
             const auto &ws = nvme_waves[nvme_wi++];
+            if (!read_guard.job.async_active && !read_guard.job.miss_pos.empty()) {
+                nvme_engram_pause.pause(e.engram_prefetch.get());
+            }
             e.bank->finish_host_tier_read_into(read_guard.job);
             ready_nvme.slot = ws.slot;
             ready_nvme.next_off = 0;
@@ -733,6 +753,7 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
             ready_nvme.ptrs = std::move(read_guard.job.ptrs);
             ready_nvme.row_major = std::move(read_guard.job.ptr_row_major);
             maybe_launch_next_nvme();
+            if (!read_guard.job.async_active) nvme_engram_pause.resume();
             return drain_ready_nvme_slice(grp);
         }
         PipeWave w;
@@ -855,10 +876,25 @@ void run_prefill_moe_legacy_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                 ? ((lot_cursor = planned_lot.size()), planned_lot)
                 : (live_sub = ds41_take_live_sublot(planned_lot, lot_cursor, active_miss_lot,
                                                     [&](int exp_id) { return e.bank->resident(local_layer, exp_id); }));
+            bool lot_has_disk_miss = false;
+            if (e.engram_prefetch) {
+                for (int exp_id : lot) {
+                    if (!e.bank->resident(local_layer, exp_id) &&
+                        (!ht || ht->peek(local_layer, exp_id) < 0)) {
+                        lot_has_disk_miss = true;
+                        break;
+                    }
+                }
+            }
+            Ds41Cuda::Ds41EngramPrefetcher::PauseGuard lot_engram_pause(lot_has_disk_miss ? e.engram_prefetch.get() : nullptr);
             const auto phys = e.bank->prepare_prefill_lot(local_layer, lot, layer_borrowed ? temp_slots : 0, protect_scan);
             exec_prefill_loaded_lot(e, local_layer, limit, src_xh, down_b_dst, y_dst, weights_dst, pf,
                                     buckets, slice_seq, e.bank->gate(), e.bank->up(), e.bank->down(),
-                                    lot, phys, slots_bank, [&]() { e.bank->wait_misses(); });
+                                    lot, phys, slots_bank, [&]() {
+                                        e.bank->wait_misses();
+                                        lot_engram_pause.resume();
+                                    });
+            lot_engram_pause.resume();
         }
     };
 

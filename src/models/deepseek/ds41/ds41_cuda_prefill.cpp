@@ -883,20 +883,19 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
 
         const std::vector<int64_t> hashes = advance_engram_hashes(ids, n, has_img ? img_mask.data() : nullptr);
         // Destroyed BEFORE `hashes` so any background prefill Engram gather drains before `hashes` goes out of scope.
-        struct PrefillEngramDrainGuard {
-            Ds41EngramPrefetcher *pf = nullptr;
-            ~PrefillEngramDrainGuard() {
-                if (pf) pf->drain();
-            }
-        } pf_engram_drain{engram_prefetch.get()};
+        Ds41EngramPrefetcher::DrainGuard pf_engram_drain{engram_prefetch.get()};
 
         const int eng_cols = cfg.engram_cols;
         const size_t eng_w = size_t(eng_cols) * size_t(cfg.engram_head_dim);
         const size_t eng_eff_q = size_t(std::min(n, attn_chunk)) * heads * D;
-        const bool can_async_pf_engram = engram_prefetch && engram.is_open() && !hashes.empty() &&
-                                         eng_w > 0 && size_t(n) * eng_w <= eng_eff_q && size_t(hc + 1) * H <= eng_eff_q;
+        const bool fit_engram_in_q = eng_w > 0 && size_t(n) * eng_w <= eng_eff_q && size_t(hc + 1) * H <= eng_eff_q;
+        const bool can_async_pf_engram = engram_prefetch && engram.is_open() && !hashes.empty() && fit_engram_in_q;
+        // For long windows where full FP32 staging exceeds `pf.q`, warm the compact RowCache in the background
+        // across all `n * eng_cols` hashes globally (zero extra staging memory, full scale-page dedup, overlaps L0 & L1..13).
+        const bool can_cache_pf_engram = !fit_engram_in_q && engram_prefetch && engram.is_open() &&
+                                         engram.cache_capacity_rows() > 0 && !hashes.empty() && eng_w > 0;
         std::vector<int> pf_engram_layers;
-        if (can_async_pf_engram) {
+        if (can_async_pf_engram || can_cache_pf_engram) {
             for (int l = lo; l < hi; ++l)
                 if (local[size_t(l - lo)].engram_gate && cfg.engram_index(l) >= 0) pf_engram_layers.push_back(l);
         }
@@ -904,18 +903,20 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
         int prefetched_eidx = -1;
         float *prefetched_eng_buf = nullptr;
         auto maybe_prefetch_engram = [&](int cur_layer) {
-            if (!can_async_pf_engram || prefetched_eidx >= 0) return;
+            if ((!can_async_pf_engram && !can_cache_pf_engram) || prefetched_eidx >= 0) return;
             while (next_pf_eng < pf_engram_layers.size() && pf_engram_layers[next_pf_eng] <= cur_layer) ++next_pf_eng;
             if (next_pf_eng >= pf_engram_layers.size()) return;
             const int target_l = pf_engram_layers[next_pf_eng];
-            // Launch 1..2 layers ahead so Engram NVMe reads overlap preceding layer GPU+CPU work while
-            // ensuring the prior upload from `row_stage` has long since completed.
-            if (target_l > cur_layer + 2) return;
+            // Full-staging prefetch launches 1..2 layers ahead so prior row_stage uploads have completed;
+            // skip unoverlapped single-chunk cache-only prefetch when target_l == lo and n <= chunk.
+            if (can_async_pf_engram && target_l > cur_layer + 2) return;
+            if (can_cache_pf_engram && cur_layer < lo && target_l == lo && n <= chunk) return;
             const int eidx = cfg.engram_index(target_l);
-            const size_t eng_elems = size_t(n) * eng_w;
-            float *buf = row_stage.take(eng_elems, "deepseek41: prefill row upload");
+            float *buf = can_async_pf_engram ? row_stage.take(size_t(n) * eng_w, "deepseek41: prefill row upload")
+                                             : nullptr;
             const int64_t *layer_hashes = hashes.data() + size_t(eidx) * size_t(n) * size_t(eng_cols);
-            engram_prefetch->start({{eidx, layer_hashes, size_t(n) * size_t(eng_cols), buf}}, reference_quant);
+            engram_prefetch->start({{eidx, layer_hashes, size_t(n) * size_t(eng_cols), buf}},
+                                   can_async_pf_engram && reference_quant);
             prefetched_eidx = eidx;
             prefetched_eng_buf = buf;
             ++next_pf_eng;
@@ -946,6 +947,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             }
         }
 
+        if (can_cache_pf_engram) maybe_prefetch_engram(lo - 1);
+
         for (int l = lo; l < hi; ++l) {
             gate.check();
             const auto &w = local[l - lo];
@@ -963,8 +966,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 const int eidx = cfg.engram_index(l);
                 const int64_t *layer_hashes = hashes.data() + size_t(eidx) * size_t(n) * cols;
                 const bool pre_dq = dequant_once(w.engram.mat);
-                const size_t eff_q = size_t(std::min(n, attn_chunk)) * heads * D;
-                if (size_t(n) * engram_w <= eff_q && size_t(hc + 1) * H <= eff_q) {
+                if (fit_engram_in_q) {
                     const size_t eng_elems = size_t(n) * engram_w;
                     float *eng_buf = nullptr;
                     if (prefetched_eidx == eidx && prefetched_eng_buf) {
@@ -979,7 +981,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     ds41_check(cudaMemcpyAsync(pf.q, eng_buf, eng_elems * sizeof(float),
                                               cudaMemcpyHostToDevice, s()), "uploading layer-major Engram rows");
                     row_stage.copied.record(s(), "deepseek41: prefill row upload");
-                    const int eng_step = int(std::min<size_t>(size_t(n), eff_q / (size_t(hc + 1) * H)));
+                    const int eng_step = int(std::min<size_t>(size_t(n), eng_eff_q / (size_t(hc + 1) * H)));
                     for (int d = 0; d < n; d += eng_step) {
                         const int nd = std::min(eng_step, n - d);
                         project_with_dequant(w.engram.mat, pf.q + size_t(d) * engram_w, pf.attended, nd, pre_dq);
@@ -987,6 +989,10 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                           d_engram_skip ? d_engram_skip + d : nullptr);
                     }
                 } else {
+                    if (prefetched_eidx == eidx && !prefetched_eng_buf) {
+                        engram_prefetch->wait(eidx);
+                        prefetched_eidx = -1;
+                    }
                     for (int d = 0; d < n; d += chunk) {
                         const int nd = std::min(chunk, n - d), count = nd * cols;
                         const size_t elems = size_t(count) * size_t(cfg.engram_head_dim);
