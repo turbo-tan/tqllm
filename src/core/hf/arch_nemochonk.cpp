@@ -6,6 +6,7 @@
 #include "hf_arch.hpp"
 #include "nemochonk_pattern.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -260,16 +261,41 @@ HfBlockOrder householder_order(int H, int R, uint64_t block) {
     return o;
 }
 
-// Pearson correlation of log|a| and log|b| over the entries where both are non-zero (0 when there is no spread).
+// Pearson correlation of log|a| and log|b| over the rows where both are finite and non-zero. 0 when it would mean nothing:
+// too few such rows (two always correlate at 1 or -1), or sizes that are all the same but for rounding.
 double log_correlation(const std::vector<float> & a, const std::vector<float> & b) {
-    double n = 0, sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        const double x = std::log(std::fabs(double(a[i]))), y = std::log(std::fabs(double(b[i])));
-        if (!std::isfinite(x) || !std::isfinite(y)) continue;
-        n += 1; sa += x; sb += y; saa += x * x; sbb += y * y; sab += x * y;
+    constexpr size_t kMinRows = 64;
+    constexpr double kMinSpread = 1e-3;  // of the logs, so relative to the size; the step of an F16 scale is up to 1e-3
+    std::vector<double> x, y;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        const double u = std::log(std::fabs(double(a[i]))), v = std::log(std::fabs(double(b[i])));
+        if (std::isfinite(u) && std::isfinite(v)) { x.push_back(u); y.push_back(v); }
     }
-    const double va = n * saa - sa * sa, vb = n * sbb - sb * sb;
-    return va > 0 && vb > 0 ? (n * sab - sa * sb) / std::sqrt(va * vb) : 0.0;
+    if (x.size() < kMinRows) return 0.0;
+    const double n = double(x.size());
+    double mx = 0, my = 0, va = 0, vb = 0, ab = 0;
+    for (size_t i = 0; i < x.size(); ++i) { mx += x[i] / n; my += y[i] / n; }
+    for (size_t i = 0; i < x.size(); ++i) {
+        va += (x[i] - mx) * (x[i] - mx); vb += (y[i] - my) * (y[i] - my); ab += (x[i] - mx) * (y[i] - my);
+    }
+    if (std::min(va, vb) < n * kMinSpread * kMinSpread) return 0.0;
+    return std::clamp(ab / std::sqrt(va * vb), -1.0, 1.0);
+}
+
+// "nemochonk_gdp_reordered": the whole GDP part (convolutions and w_beta too) is stored in (householder, head) order. A
+// multimodal config.json can say so at its top level or in text_config; true or 1.
+bool gdp_reordered_flag(const Json & top, const Json & text) {
+    const auto read = [](const Json & c) {
+        const Json * f = c.get("nemochonk_gdp_reordered");
+        if (!f || f->kind == Json::Null) return -1;
+        if ((f->kind != Json::Bool && f->kind != Json::Number) || (f->num != 0 && f->num != 1))
+            throw std::runtime_error("nemochonk hf: nemochonk_gdp_reordered must be true, false, 1 or 0");
+        return int(f->num);
+    };
+    const int a = read(top), b = read(text);
+    if (a >= 0 && b >= 0 && a != b)
+        throw std::runtime_error("nemochonk hf: config.json says nemochonk_gdp_reordered twice, with different values (top level and text_config)");
+    return a == 1 || b == 1;
 }
 
 // EXL3 folders store the GDP projections wk / wv in one of two row orders: Mistral's (head, householder), or already in
@@ -279,6 +305,7 @@ double log_correlation(const std::vector<float> & a, const std::vector<float> & 
 // and Flash folders), in the wrong one they do not (at most 0.18). Returns true for (householder, head).
 bool exl3_gdp_rows_reordered(const HfFolder & h, const std::string & module, const std::string & conv,
                              int H, int R, int d, int conv_k) {
+    if (H <= 1 || R <= 1) return false;  // both orders are the same
     const uint64_t rows = uint64_t(H) * uint64_t(R) * uint64_t(d);
     const auto svh_raw = h.values(module + ".svh", GGML_F32, {rows}).make();
     const auto conv_raw = h.values(conv, GGML_F32, {rows, uint64_t(conv_k)}).make();
@@ -415,7 +442,7 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     // Detect model-wide GDP (H, R) layout when quantized projections cannot be row-permuted offline by 128-blocks.
     bool v_hr_order = false;
     bool beta_hr_order = false;
-    if (const Json * pre = root.get("nemochonk_gdp_reordered"); pre && pre->kind == Json::Bool && pre->num != 0)
+    if (gdp_reordered_flag(h.root(), root))
         throw std::runtime_error("nemochonk hf: nemochonk_gdp_reordered = true (GDP convolutions and w_beta already in "
                                  "(householder, head) order) is not supported");
     int k_rh = -1, v_rh = -1;  // EXL3 wk / wv stored in (householder, head) order: -1 no EXL3 matrix, else 0 / 1

@@ -27,8 +27,10 @@ struct Folder {
     SafeWriter w;
     fs::path dir;
 
-    Folder(const fs::path & d, GdpRows first, GdpRows second) : dir(d) {
+    Folder(const fs::path & d, GdpRows first, GdpRows second, int heads = 2) : dir(d) {
         fs::create_directories(dir);
+        b.gh = heads;
+        if (heads == 1) b.gdv = 128;  // EXL3 rows come in 128s
         b.rng.state = 0x13579BDF2468ACE0ull;
         b.write_config(dir, "M-M*E", Fd, L, Fe, E, nh);
         b.add_globals(w);
@@ -83,14 +85,21 @@ fs::path plain_twin(const Folder & f, GdpRows rows, const fs::path & dir) {
 
 int fails = 0;
 
-void expect_same(const char * tag, const std::vector<float> & want, const std::vector<float> & got) {
-    double d = want.size() == got.size() ? 0.0 : 1e9;
-    float top = 0.0f;
+// false for a NaN or an infinite value too: std::max drops a NaN
+bool same_logits(const std::vector<float> & want, const std::vector<float> & got, double & d, float & top) {
+    d = want.size() == got.size() ? 0.0 : 1e9;
+    top = 0.0f;
     for (size_t i = 0; i < want.size() && i < got.size(); ++i) {
+        if (!std::isfinite(want[i]) || !std::isfinite(got[i])) { d = INFINITY; return false; }
         d = std::max(d, double(std::fabs(want[i] - got[i])));
         top = std::max(top, std::fabs(want[i]));
     }
-    const bool ok = top > 0.0f && d <= 1e-4 * double(top);
+    return top > 0.0f && d <= 1e-4 * double(top);
+}
+
+void expect_same(const char * tag, const std::vector<float> & want, const std::vector<float> & got) {
+    double d; float top;
+    const bool ok = same_logits(want, got, d, top);
     std::fprintf(stderr, "%s %s: max difference %.3g, largest logit %.3g\n", ok ? "ok  " : "FAIL", tag, d, double(top));
     fails += !ok;
 }
@@ -101,6 +110,25 @@ void expect_refused(const char * tag, const fs::path & dir, const char * text) {
     const bool ok = msg.find(text) != std::string::npos;
     std::fprintf(stderr, "%s %s: %s\n", ok ? "ok  " : "FAIL", tag, msg.c_str());
     fails += !ok;
+}
+
+std::string read_text(const fs::path & p) {
+    std::ifstream in(p);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+void set_tensor(Folder & f, const std::string & name, std::vector<char> bytes) {
+    for (auto & e : f.w.items) if (e.name == name) { CHECK(e.bytes.size() == bytes.size()); e.bytes = std::move(bytes); return; }
+    CHECK(false);
+}
+
+// Layer 0 with the given wk row scales and convolution row sizes.
+void set_wk_sizes(Folder & f, const std::vector<float> & svh, const std::vector<float> & conv) {
+    std::vector<float> taps(conv.size() * size_t(f.b.ck), 0.0f);
+    for (size_t i = 0; i < conv.size(); ++i) taps[i * size_t(f.b.ck)] = conv[i];
+    set_tensor(f, "layers.0.attention.wk.svh", to_f16_bytes(svh));
+    set_tensor(f, "layers.0.attention.k_conv1d.weight", to_f32_bytes(taps));
+    f.w.write(f.dir / "model.safetensors");
 }
 
 }  // namespace
@@ -121,14 +149,60 @@ int main() {
     expect_refused("scales match neither order", Folder(dir / "unrelated", none, none).dir, "cannot tell the row order");
     expect_refused("two orders in one folder", Folder(dir / "two_orders", hf, hhf).dir, "another row order");
 
-    const Folder c(dir / "flag", hf, hf);
-    std::string cfg;
+    // Weights that say nothing about the order: no spread in the scales, or two rows only (they always correlate at +-1).
     {
-        std::ifstream in(c.dir / "config.json");
-        cfg.assign(std::istreambuf_iterator<char>(in), {});
+        Folder f(dir / "no_spread", hf, hf);
+        const size_t d = size_t(f.b.gdk), rows = size_t(f.b.gh * f.b.gr) * d;
+        // Equal scales, and convolution rows equal but for one block. With the smallest differences rounding alone gave
+        // correlations of 0.8 to 3.
+        struct Case { float size, more; size_t block; };
+        for (const Case & c : {Case{2.0f, 2e-7f, 2}, Case{2.0f, 2e-7f, 3}, Case{5.0f, 2e-7f, 2}, Case{5.0f, 2e-7f, 3}, Case{0.7f, 2.0f, 1}}) {
+            std::vector<float> svh(rows, 0.125f), conv(rows, c.size);
+            for (size_t i = 0; i < d; ++i) conv[c.block * d + i] = c.size * (1.0f + c.more);
+            set_wk_sizes(f, svh, conv);
+            char tag[96];
+            std::snprintf(tag, sizeof(tag), "equal scales, convolution %g, block %d larger by %g", double(c.size), int(c.block), double(c.more));
+            expect_refused(tag, f.dir, "cannot tell the row order");
+        }
+        std::vector<float> svh(rows, 0.0f), conv(rows, 1.0f);
+        svh[0] = 0.5f; svh[d] = 1.0f;       // the first row of (head 0, householder 0) and of (0, 1)
+        conv[d] = 2.0f; conv[size_t(f.b.gr) * d] = 0.5f;  // (0, 1) larger; (1, 0), which the other order puts there, smaller
+        set_wk_sizes(f, svh, conv);
+        expect_refused("two rows left", f.dir, "cannot tell the row order");
     }
-    std::ofstream(c.dir / "config.json") << "{ \"nemochonk_gdp_reordered\": true," << cfg.substr(cfg.find('{') + 1);
-    expect_refused("convolutions reordered too", c.dir, "nemochonk_gdp_reordered");
+
+    // One head: both orders are the same, so scales that match in neither are no reason to refuse.
+    const Folder one(dir / "one_head", none, none, 1);
+    std::string why;
+    try { expect_same("one head", logits(plain_twin(one, hf, dir / "one_head_plain")), logits(one.dir)); }
+    catch (const std::exception & e) { why = e.what(); }
+    if (!why.empty()) { std::fprintf(stderr, "FAIL one head: %s\n", why.c_str()); ++fails; }
+
+    // The flag that says the convolutions are reordered too, at the top level or in text_config of a multimodal config
+    const Folder c(dir / "flag", hf, hf);
+    const std::string cfg = read_text(c.dir / "config.json"), body = cfg.substr(cfg.find('{') + 1);
+    const auto config = [&](const std::string & top, const std::string & text) {
+        const auto flag = [](const std::string & v) { return v.empty() ? v : "\"nemochonk_gdp_reordered\": " + v + ","; };
+        const std::string inner = text == "-" ? "" : "\"text_config\": {" + flag(text) + body + ",";
+        std::ofstream(c.dir / "config.json") << "{" << flag(top) << inner << body;
+    };
+    const char * unsupported = "nemochonk_gdp_reordered = true";
+    config("true", "-"); expect_refused("flag: true", c.dir, unsupported);
+    config("1", "-"); expect_refused("flag: 1", c.dir, unsupported);
+    config("true", ""); expect_refused("flag: true at the top level of a multimodal config", c.dir, unsupported);
+    config("1", ""); expect_refused("flag: 1 at the top level of a multimodal config", c.dir, unsupported);
+    config("", "true"); expect_refused("flag: true in text_config", c.dir, unsupported);
+    config("true", "false"); expect_refused("flag: true and false", c.dir, "with different values");
+    config("\"yes\"", "-"); expect_refused("flag: a text", c.dir, "must be true, false, 1 or 0");
+    config("false", "0"); expect_same("flag: false and 0", a_plain, logits(c.dir));
+
+    // The comparison itself
+    auto bad = a_plain;
+    bad[bad.size() / 2] = NAN;
+    double d; float top;
+    const bool caught = !same_logits(a_plain, bad, d, top) && !same_logits(bad, a_plain, d, top);
+    std::fprintf(stderr, "%s a NaN among the logits is a difference\n", caught ? "ok  " : "FAIL");
+    fails += !caught;
 
     fs::remove_all(dir);
     std::fprintf(stderr, "%s\n", fails ? "nemochonk-gdp-order: FAILED" : "nemochonk-gdp-order: OK");
