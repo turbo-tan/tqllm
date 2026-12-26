@@ -49,6 +49,9 @@ command-line options (`docs/CONFIG.md`).
 | `TQLLM_DFLASH_TAU` | 0 | Muse DFlash2: confidence threshold among top-16 candidates to truncate draft chain |  |
 | `TQLLM_TOPK_MT` | 0 | multi-tile override for u4h/k3 topk16 verification head (0 = auto) |  |
 | `TQFN_DFL_TREE_BUDGET` | 7 | Draft node budget (1..15) for DFlash2 tree verification (total verify tokens = budget + 1) |  |
+| `TQFN_DFL_TREE_COUPLED` | 1 | 0 / 1: 1 (default) = Gumbel-coupled DFlash2 draft trees for sampled requests; 0 = greedy trees |  |
+| `TQFN_DFL_TREE_SHARP` | 0.75 | Softmax sharpness multiplier for Gumbel-coupled DFlash2 draft trees on sampled requests |  |
+| `TQFN_KEEP_MTP_WITH_DFLASH` | 0 | 1: keep the MTP expert bank loaded alongside DFlash2 under --drafter auto on full-resident Ampere+ GPUs |  |
 | `TQFN_COPY_MIN` | 6 | Minimum copy-draft suffix match length (0 = off) to override DFlash2 tree with a linear copy chain |  |
 | `TQFN_GPU_PLE` | 1 | 1 / 0: map per-layer token embeddings into device-readable pinned host memory when enough host RAM is free |  |
 | `TQFN_PREFILL_MXFP8` | 1 | 1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens |  |

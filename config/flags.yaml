@@ -289,6 +289,18 @@ flags:
     kind: debug
     default: "7"
     doc: "Draft node budget (1..15) for DFlash2 tree verification (total verify tokens = budget + 1)"
+  - name: TQFN_DFL_TREE_COUPLED
+    kind: debug
+    default: "1"
+    doc: "0 / 1: 1 (default) = Gumbel-coupled DFlash2 draft trees for sampled requests; 0 = greedy trees"
+  - name: TQFN_DFL_TREE_SHARP
+    kind: debug
+    default: "0.75"
+    doc: "Softmax sharpness multiplier for Gumbel-coupled DFlash2 draft trees on sampled requests"
+  - name: TQFN_KEEP_MTP_WITH_DFLASH
+    kind: debug
+    default: "0"
+    doc: "1: keep the MTP expert bank loaded alongside DFlash2 under --drafter auto on full-resident Ampere+ GPUs"
   - name: TQFN_COPY_MIN
     kind: debug
     default: "6"

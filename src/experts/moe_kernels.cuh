@@ -26,8 +26,14 @@ void moe_route_topk_slots_f32(const float * w_gate, const float * w_shared, cons
                               const int * slot_of, int * ids, int * slots, float * weights, float * shared_weights,
                               int e, int h, int k, float scale, int tail_skip_r, bool tail_renorm, cudaStream_t);
 // GPU logit filter for temperature > 0 sampling: computes row max and collects (exp((l-mx)/T), id) for p > min_p.
+struct FilterCand { float p; int id; };
 void logits_filter_exp(const float * logits, int V, int n, float temp, float min_p,
                        int * row_max_bits, float * out_p, int * out_id, int * out_count, int max_cand, cudaStream_t);
+// Graph-capturable packed variant: d_params[0] = 1/T, d_params[1] = log(min_p) * T, d_params[2] = k_want (0..kTopkStride);
+// when k_want > 0 and out_topk != nullptr, extracts exact top-k_want per row (sorted by p desc, id asc) into out_topk.
+void logits_filter_exp_packed(const float * logits, int V, int n, const float * d_params,
+                              int * row_max_bits, FilterCand * out_cand, int * out_count, int max_cand, cudaStream_t,
+                              FilterCand * out_topk = nullptr, int topk_stride = 0);
 // Approximate tail skip: weights[t][i] = 0 where skip[t][i] != 0; renorm scales each token's other weights so the token's
 // sum is unchanged (n tokens x topk, one launch per layer call instead of one memset per skipped assignment)
 void moe_skip_weights(float * weights, const int * skip, int n, int topk, bool renorm, cudaStream_t);
