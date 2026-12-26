@@ -42,19 +42,25 @@ static S message(const std::function<void()> & load) {
     return {};
 }
 
+static bool names(const S & m, const S & key) {  // the whole key, not the start of a longer one
+    for (size_t at = m.find(key); at != S::npos; at = m.find(key, at + 1))
+        if (at + key.size() == m.size() || S("abcdefghijklmnopqrstuvwxyz_.").find(m[at + key.size()]) == S::npos) return true;
+    return false;
+}
+
 static void each_number(const S & what, const Texts & texts, const Numbers & numbers, const Numbers & reals, const std::function<void()> & load,
                         bool layers = false, bool embedding = false) {
     auto with_reals = [&](Numbers n) { n.insert(n.end(), reals.begin(), reals.end()); return n; };
     write_model(texts, with_reals(numbers), layers, embedding);
     const S good = message(load);  // no weights in the file: at most a missing tensor
     for (const auto & [key, value] : numbers) {
-        if (good.find(key) != S::npos) { std::printf("FAIL: %s: %s = %g refused: %s\n", what.c_str(), key.c_str(), value, good.c_str()); ++failures; }
+        if (names(good, key)) { std::printf("FAIL: %s: %s = %g refused: %s\n", what.c_str(), key.c_str(), value, good.c_str()); ++failures; }
         for (const double bad : {-1.0, value + 0.5, value + 4294967296.0, 1e300}) {  // the third wraps to `value` in 32 bits
             Numbers n = numbers;
             for (auto & [k, v] : n) if (k == key) v = bad;
             write_model(texts, with_reals(n), layers, embedding);
             const S m = message(load);
-            if (m.find(key) != S::npos) continue;
+            if (names(m, key)) continue;
             std::printf("FAIL: %s: %s = %g not refused (%s)\n", what.c_str(), key.c_str(), bad, m.empty() ? "loaded" : m.c_str());
             ++failures;
         }
@@ -63,6 +69,7 @@ static void each_number(const S & what, const Texts & texts, const Numbers & num
 }
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IOLBF, 1 << 16);
     file = fs::temp_directory_path() / ("engine_numbers_" + std::to_string(::getpid()) + ".gguf");
     const S path = file.string();
     auto named = [](const S & prefix, Numbers n) { for (auto & [k, v] : n) k = prefix + k; return n; };
