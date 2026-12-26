@@ -23,6 +23,14 @@ const char * kPlainTemplate =
     "{%- for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor -%}"
     "{%- if add_generation_prompt %}assistant:{% endif -%}";
 
+// prints a given current_date, but never falls back to the clock
+const char * kGivenDateOnlyTemplate =
+    "{%- for m in messages -%}\n"
+    "{%- if loop.first %}Current date: {{ current_date }}.\n{% endif -%}\n"
+    "{{ m.role }}: {{ m.content }}\n"
+    "{%- endfor -%}\n"
+    "{%- if add_generation_prompt %}assistant:{% endif -%}\n";
+
 bool contains(const std::string & s, const std::string & t) { return s.find(t) != std::string::npos; }
 
 }  // namespace
@@ -59,9 +67,10 @@ int main() {
         if (i != at + 18 && i != at + 21 && (d[i] < '0' || d[i] > '9')) clock_date = false;
     check(clock_date && !contains(d, "2001-02-03"), "no_current_date_uses_clock");
 
-    // the start-up notice looks for current_date in the template source
+    // the start-up notice looks for current_date and the clock fallback (strftime_now) in the template source
     check(tqserve::template_uses_current_date(kDateTemplate), "detects_template_with_current_date");
     check(!tqserve::template_uses_current_date(kPlainTemplate), "ignores_template_without_current_date");
+    check(!tqserve::template_uses_current_date(kGivenDateOnlyTemplate), "ignores_template_with_only_current_date");
 
     std::printf(ok ? "template date: PASS\n" : "template date: FAIL\n");
     return ok ? 0 : 1;
