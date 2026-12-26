@@ -41,25 +41,66 @@ __device__ __forceinline__ void v2_fold_block128(
     if (tok_o_ok) v2_fold_block128_pair<Code>(acc[1], acc[3], dot[1], dot[3], act, tok_o, nb, b);
 }
 
-// 4-step (128-element) input_major dual-tile decode + INT8 MMA across one 8-column group.
+// Software-pipelined K-loop over Block-128 MMA blocks [b0, b1) stepping by BStep.
+// Overlaps the next 32-element pair's __ldg weight loads with decode + INT8 MMA of the current pair:
+// - Single-load codes (FQ3P5, cw == fw): also prefetches next block b+BStep's s=0 pair during s=3 + fold.
+// - Two-load codes (FQ5/FQ6): pipelines strictly within each 128-block so single-code dense kernels stay
+//   at <= 64 regs with zero stack spills across sm_80..sm_120.
 // `x_row` is pre-offset to `x_base + x_tok * words + (lane & 3)` (or nullptr when out of range).
-template<int Code>
-__device__ __forceinline__ void v2_mma_block128(
-    const WarpTileDecoder<Code> & dec, const uint32_t * __restrict__ w_base,
-    uint32_t nt, uint32_t row_tile, int b, uint32_t lane,
-    const uint32_t * __restrict__ x_row, int (&dot)[4]) {
+// Bit-exact vs sequential block-128 decode + fold for the same (b0, b1, BStep).
+template<int Code, int BStep>
+__device__ __forceinline__ void v2_mma_k_loop(
+    const uint32_t * __restrict__ w_base,
+    uint32_t nt, uint32_t row_tile, int nb, int b0, int b1, uint32_t kp, uint32_t lane,
+    const uint32_t * __restrict__ x_row, const A8Act & act,
+    int tok_e, bool tok_e_ok, int tok_o, bool tok_o_ok, float (&acc)[4]) {
+    const WarpTileDecoder<Code> dec(lane);
+    const int b_start = b0 + int(kp);
+    if (b_start >= b1) return;
     constexpr uint32_t tw = uint32_t(fitq_tile_words(Code));
+    constexpr bool kCrossB = WarpTileDecoder<Code>::single_load;
     const size_t k_tile_stride = size_t(nt) * tw;
-    const uint32_t * tile0 = w_base + (size_t(uint32_t(b) << 3) * nt + row_tile) * tw;
-    const uint32_t * xb = x_row ? (x_row + size_t(b << 5)) : nullptr;
-    #pragma unroll 1
-    for (int s = 0; s < 4; ++s) {
-        const uint32_t b0_w = xb ? __ldg(xb + size_t(s << 3)) : 0u;
-        const uint32_t b1_w = xb ? __ldg(xb + size_t(s << 3) + 4u) : 0u;
-        uint32_t a0, a1, a2, a3;
-        dec.decode_tile_pair(tile0, tile0 + k_tile_stride, lane, a0, a1, a2, a3);
-        fitq_mma_s8(dot, a0, a1, a2, a3, b0_w, b1_w);
-        tile0 += 2u * k_tile_stride;
+    const size_t b_tile_stride = size_t(BStep << 3) * k_tile_stride;
+    size_t b_off = (size_t(uint32_t(b_start) << 3) * nt + row_tile) * tw;
+
+    uint32_t cw0 = 0, fw0 = 0, cw1 = 0, fw1 = 0;
+    if constexpr (kCrossB) {
+        dec.load_raw(w_base + b_off, lane, cw0, fw0);
+        dec.load_raw(w_base + b_off + k_tile_stride, lane, cw1, fw1);
+    }
+    for (int b = b_start; b < b1; b += BStep) {
+        int dot[4] = {0, 0, 0, 0};
+        size_t t_off = b_off;
+        const size_t next_b_off = b_off + b_tile_stride;
+        const uint32_t * xb = x_row ? (x_row + size_t(b << 5)) : nullptr;
+        if constexpr (!kCrossB) {
+            dec.load_raw(w_base + t_off, lane, cw0, fw0);
+            dec.load_raw(w_base + t_off + k_tile_stride, lane, cw1, fw1);
+        }
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const uint32_t b0_w = xb ? __ldg(xb + size_t(s << 3)) : 0u;
+            const uint32_t b1_w = xb ? __ldg(xb + size_t(s << 3) + 4u) : 0u;
+            uint32_t ncw0 = 0, nfw0 = 0, ncw1 = 0, nfw1 = 0;
+            if (s < 3) {
+                const size_t nt_off = t_off + 2u * k_tile_stride;
+                dec.load_raw(w_base + nt_off, lane, ncw0, nfw0);
+                dec.load_raw(w_base + nt_off + k_tile_stride, lane, ncw1, nfw1);
+            } else if constexpr (kCrossB) {
+                if (b + BStep < b1) {
+                    dec.load_raw(w_base + next_b_off, lane, ncw0, nfw0);
+                    dec.load_raw(w_base + next_b_off + k_tile_stride, lane, ncw1, nfw1);
+                }
+            }
+            uint32_t a0, a1, a2, a3;
+            dec.decode_loaded(cw0, fw0, a0, a1);
+            dec.decode_loaded(cw1, fw1, a2, a3);
+            fitq_mma_s8(dot, a0, a1, a2, a3, b0_w, b1_w);
+            cw0 = ncw0; fw0 = nfw0; cw1 = ncw1; fw1 = nfw1;
+            t_off += 2u * k_tile_stride;
+        }
+        v2_fold_block128<Code>(acc, dot, act, nb, b, tok_e, tok_e_ok, tok_o, tok_o_ok);
+        b_off = next_b_off;
     }
 }
 

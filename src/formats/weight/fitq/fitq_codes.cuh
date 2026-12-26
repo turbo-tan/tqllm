@@ -230,20 +230,6 @@ struct WarpTileDecoder {
         load_raw(tile, lane, cw, fw);
         decode_loaded<XorSign>(cw, fw, q_lo, q_hi);
     }
-
-    // Decodes two 16x16 tiles while issuing both tiles' __ldg loads before the first __shfl_sync,
-    // doubling HBM memory-level parallelism on bandwidth-bound decode warps (bit-exact vs decode_tile).
-    template<bool XorSign = true>
-    __device__ __forceinline__ void decode_tile_pair(const uint32_t * __restrict__ tile0,
-                                                     const uint32_t * __restrict__ tile1, uint32_t lane,
-                                                     uint32_t & q0_lo, uint32_t & q0_hi,
-                                                     uint32_t & q1_lo, uint32_t & q1_hi) const {
-        uint32_t cw0, fw0, cw1, fw1;
-        load_raw(tile0, lane, cw0, fw0);
-        load_raw(tile1, lane, cw1, fw1);
-        decode_loaded<XorSign>(cw0, fw0, q0_lo, q0_hi);
-        decode_loaded<XorSign>(cw1, fw1, q1_lo, q1_hi);
-    }
 };
 
 } // namespace tqllm::fitq
