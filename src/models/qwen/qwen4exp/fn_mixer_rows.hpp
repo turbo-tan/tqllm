@@ -25,8 +25,11 @@ inline bool Checkpoint::load_mixer_rows(Resident & slot, const std::string & nam
 }
 // the file itself stores the merged rows (UD-IQ4_XS), not the engine's stack of two tensors; prefix "blk.N.hc_attn_" / "blk.N.hc_ffn_"
 inline bool Checkpoint::mixer_in_file(const std::string & prefix) const {
-    const auto it = mixer_rows_.find(prefix + "down.weight");
-    return it == mixer_rows_.end() ? has_tensor(prefix + "down_inject.weight") : file(it->second.whole).file().tensors.at(it->second.whole).parts.empty();
+    const std::string whole = prefix + "down_inject.weight";
+    if (!has_tensor(whole) || !file(whole).file().tensors.at(whole).parts.empty()) return false;
+    for (const char * part : {"down.weight", "inject.weight"})
+        if (has_tensor(prefix + part) && &file(prefix + part) != &file(whole)) return false;  // --mtp brought its own pair: the merged rows are the trunk's
+    return true;
 }
 // Down and inject of two tensors may run in one launch of the ordinary projection with the bits of the two: every row keeps its own
 // sums, whatever stands beside it (mixer_rows_join: not in a dense GEMM, nor for one row of Q8_0 below sm_120).
