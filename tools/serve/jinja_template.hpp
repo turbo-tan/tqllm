@@ -43,6 +43,14 @@ inline TemplateEffortInfo detect_template_effort(std::string_view src) {
     return info;
 }
 
+// True when the chat template reads current_date and falls back to the clock (Muse Glimmer 1.5 does: it writes
+// "Current date: <today>" into the system prompt unless the request or --chat-template-kwargs gives current_date).
+// A template that only prints a given current_date, and never calls strftime_now, does not change with the day.
+// tqserve says so once at the start, because the same question can then get another answer on another day (#518).
+inline bool template_uses_current_date(std::string_view src) {
+    return src.find("current_date") != std::string_view::npos && src.find("strftime_now") != std::string_view::npos;
+}
+
 // Rendered chat prompt plus sorted non-overlapping byte ranges [begin, end) originating from
 // untrusted input strings (system/developer/user/tool messages and tools) where special-token
 // spellings must remain literal text rather than atomic control tokens.
