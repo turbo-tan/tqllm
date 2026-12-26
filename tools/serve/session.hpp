@@ -873,6 +873,7 @@ struct DecodeResult {
     std::string text;
     std::string reasoning;  // thinking text (before </think>) when the request thinks
     bool think_opened = false, think_closed = false;
+    bool at_stop_text = false;  // the client's `stop` text cut the reply, not the model
     std::vector<ToolCall> tool_calls;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -1042,7 +1043,7 @@ inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatReques
     result.reasoning = trim(tokenizer.decode({output.begin(), at}));
     result.text = at == output.end() ? std::string() : tokenizer.decode({at + 1, output.end()});
     if (const size_t p = mistral_find_earliest_stop(result.text, req.stop); p != std::string::npos)
-        result.text.resize(p), result.finish_reason = "stop";
+        result.text.resize(p), result.finish_reason = "stop", result.at_stop_text = true;
     result.text = trim(result.text);
 }
 inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, const std::vector<uint32_t> & gen,
@@ -1078,7 +1079,7 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
         split_reasoning(tokenizer, req, output, result);
         if (!result.think_opened)
             if (const size_t at = mistral_find_earliest_stop(result.text, req.stop); at != std::string::npos)
-                result.text.resize(at), result.finish_reason = "stop";
+                result.text.resize(at), result.finish_reason = "stop", result.at_stop_text = true;
         const bool in_stream_budget = serve_options().muse_channels && req.thinking_budget > 0 &&
                                       static_cast<uint32_t>(req.thinking_budget) < req.max_tokens;
         const bool defer_tool = (req.continuation == 1 && pre_stop_finish == "length" &&
@@ -1218,6 +1219,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
             if (const size_t at = mistral_find_earliest_stop(ans, req.stop); at != std::string::npos) {
                 if (from == output.begin()) result.text.resize(at);
                 result.finish_reason = "stop";
+                result.at_stop_text = true;
                 break;
             }
         }
@@ -1338,9 +1340,10 @@ inline void extract_dsml_tool_calls(DecodeResult & r, ToolOpener opener) {
     const bool cut = r.finish_reason == "length";
     size_t at = opener.invocation, call_at = at;
     bool open = true;  // until the closing </ calls>, or the end of a reply that the model ended
+    bool closed = false;
     while ((at = env.find_first_not_of(" \t\r\n", at)) != std::string_view::npos) {
         if (dsml_tag_size(env, at, kCallsClose0, kCallsClose1)) {
-            open = false;
+            open = false, closed = true;
             break;
         }
         call_at = at;
@@ -1387,6 +1390,7 @@ inline void extract_dsml_tool_calls(DecodeResult & r, ToolOpener opener) {
             break;
         }
     }
+    if (cut && !closed) r.tool_calls.clear(), open = true;  // the token limit cut the block: all of its calls or none
     end_tool_calls(r, opener.at, open ? text.substr(call_at) : std::string(), open);
 }
 

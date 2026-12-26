@@ -220,13 +220,14 @@ inline void append_xml_tool_param_value(
 
 // The one end of every text format's parser. `left`: what looked like a call and could not be read as one; `open`: the last
 // call has no end. A reply the model ended keeps `left` in its answer, so nothing disappears without a word. A reply cut by
-// the token limit loses it and keeps "length": a half-written call must not run, and the client must see the cut.
+// the token limit loses it and keeps "length": a half-written call must not run, and the client must see the cut. The
+// client's own stop text also cuts it off: half a call is not an answer.
 template <class ResT>
 inline void end_tool_calls(ResT & r, size_t prose_end, const std::string & left, bool open) {
-    const bool cut = r.finish_reason == "length";
-    if (r.tool_calls.empty() && !cut && !left.empty()) return;
+    const bool cut = r.finish_reason == "length", keep = !cut && !r.at_stop_text && !left.empty();
+    if (r.tool_calls.empty() && keep) return;
     std::string text = atem_trim(std::string_view(r.text).substr(0, prose_end));
-    if (!cut && !left.empty()) text += (text.empty() ? "" : "\n") + atem_trim(left);
+    if (keep) text += (text.empty() ? "" : "\n") + atem_trim(left);
     r.text = std::move(text);
     if (!r.tool_calls.empty() && !(cut && open)) r.finish_reason = "tool_calls";
 }

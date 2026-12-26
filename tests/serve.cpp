@@ -481,17 +481,20 @@ void test_tool_stream_limit() {
             const auto one = [&](const tqserve::DecodeResult & r) {
                 return r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && tqllm::parse_json(r.tool_calls[0].arguments).get("dir")->str == "a";
             };
+            // DeepSeek writes its calls as one block: a block that the token limit cut sends none of them
+            const bool block = std::string(f.name) == "deepseek";
+            const auto front = [&](const tqserve::DecodeResult & r) { return block ? r.tool_calls.empty() : one(r); };
             auto r = parse("Hi. " + f.one, "stop");
             check(one(r) && r.finish_reason == "tool_calls" && r.text == "Hi.", n + "a finished call, the block's own closing tag missing");
             r = parse("Hi. " + f.one, "length");
-            check(one(r) && r.finish_reason == "tool_calls", n + "a complete call at the token limit");
+            check(front(r) && r.finish_reason == (block ? "length" : "tool_calls"), n + "a complete call at the token limit");
             r = parse("Hi. " + f.one + f.two_open, "length");
-            check(one(r) && r.finish_reason == "length" && r.text == "Hi.", n + "a second call cut by the token limit does not run, the reason stays length");
+            check(front(r) && r.finish_reason == "length" && r.text == "Hi.", n + "a second call cut by the token limit does not run, the reason stays length");
             if (!f.no_end.empty()) {
                 r = parse("Hi. " + f.one + f.no_end, "stop");
                 check(r.tool_calls.size() == 2 && r.tool_calls[1].name == "write" && r.finish_reason == "tool_calls", n + "the last call only lacks its closing tag");
                 r = parse("Hi. " + f.one + f.no_end, "length");
-                check(one(r) && r.finish_reason == "length", n + "the same reply cut there");
+                check(front(r) && r.finish_reason == "length", n + "the same reply cut there");
             }
             r = parse("Hi. " + f.one + f.bad, "stop");
             check(one(r) && r.text.rfind("Hi.\n", 0) == 0 && r.text.size() > 8, n + "an unreadable call beside a good one stays in the answer");
