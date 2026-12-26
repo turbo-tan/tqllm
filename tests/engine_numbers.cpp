@@ -112,6 +112,14 @@ int main() {
             {"attention.indexer.key_length", 32}, {"attention.indexer.kpool", 1}, {"hyper_connection.count", 4}}),
             named("glm5next.", {{"attention.layer_norm_rms_epsilon", 1e-6}, {"hyper_connection.epsilon", 1e-6}, {"kda.gate_lower_bound", 0}}),
             [&] { tqllm::make_glm5next_engine(path, 64); });
+        each_number("inkling2", {{"general.architecture", "inkling2-loop"}, {"inkling2-loop.attention.full_layers", "01"}}, named("inkling2-loop.", {
+            {"embedding_length", 32}, {"block_count", 2}, {"attention.head_count", 2}, {"attention.head_count_kv", 1}, {"expert_count", 4},
+            {"expert_used_count", 2}, {"expert_feed_forward_length", 32}, {"output_vocab_size", 4}, {"vocab_size", 4}, {"attention.sliding_window", 64},
+            {"attention.relative_extent", 64}, {"loop.core_start", 0}, {"loop.core_end", 1}, {"loop.num_passes", 1}, {"loop.gate_rank", 4},
+            {"attention.key_length", 128}, {"attention.relative_length", 16}, {"shortconv.l_cache", 4}, {"attn_res.block_size", 6}}),
+            named("inkling2-loop.", {{"attention.layer_norm_rms_epsilon", 1e-6}, {"attention.qk_clip", 1}, {"attention.relative_clip", 1},
+                {"attention.log_scale_alpha", 1}, {"attention.log_scale_floor", 0}, {"expert_weights_scale", 1}, {"expert_gate_softcap", 1},
+                {"expert_up_softcap", 1}, {"final_logit_softcapping", 1}}), [&] { tqllm::make_inkling2_engine(path, 64, false); });
     }
     fs::remove(file);
     if (failures) { std::printf("%d failed\n", failures); return 1; }
