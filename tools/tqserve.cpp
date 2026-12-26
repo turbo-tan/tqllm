@@ -325,6 +325,8 @@ std::pair<int, std::string> embed_request(tqllm::PplxEmbedder & m, const tqllm::
 int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & tokenizer, const std::string & host, int port,
                      const std::string & name, const std::string & api_key, const tqllm::EngineOptions & engine,
                      uint64_t idle_exit_seconds) {
+    if (engine.exact_strict && engine.prefill_fp8 == 1)
+        throw std::invalid_argument("--exact strict refused --prefill-fp8 on (remove --prefill-fp8 on or use --exact off)");
     if (engine.exact && engine.prefill_fp8 == 1)
         std::cerr << "tqserve: WARN --exact on with --prefill-fp8 on: keeping BF16 prefill (pass --exact off --prefill-fp8 on for FP8)\n";
     ListenerGuard listener;  // declared before model so the port stays bound until GPU memory is released

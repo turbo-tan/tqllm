@@ -23,7 +23,7 @@ std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t 
         size_t tot = 0;
         size_t free_now = device_free_bytes(&tot);
         free_now = free_now > exp_bytes ? free_now - exp_bytes : 0;
-        const Wire mine{ctx, e ? 1u : 0u, e ? uint64_t(free_now) : 0u, uint64_t(tot), opt.fit_lossy ? 1u : 0u, 0u};
+        const Wire mine{ctx, e ? 1u : 0u, e ? uint64_t(free_now) : 0u, uint64_t(tot), (opt.fit_lossy && !opt.exact_strict) ? 1u : 0u, 0u};
         std::vector<Wire> all(size_t(comm.world()));
         comm.ctl_all_gather(&mine, all.data(), sizeof mine);
         std::vector<SplitLoad> ranks;
@@ -86,9 +86,11 @@ std::unique_ptr<Engine> run_single_fit(const char * label, uint32_t req_ctx, uin
         }
         e.reset();
         cudaGetLastError();
-        if (!opt.fit_lossy)
+        if (!opt.fit_lossy || opt.exact_strict)
             throw std::runtime_error(std::string(label) + ": does not fit at the requested context " + std::to_string(req_ctx) +
-                                     ", and -fitl off refuses a shorter one. Ask for a smaller --context, or drop -fitl off");
+                                     (opt.exact_strict
+                                          ? ", and --exact strict refuses a shorter one. Ask for a smaller --context, or use --exact on / --exact off"
+                                          : ", and -fitl off refuses a shorter one. Ask for a smaller --context, or drop -fitl off"));
         if (step.kind == SplitFitStep::fail || step.ctx == ctx)
             throw std::runtime_error(std::string(label) + ": out of GPU memory at context " + std::to_string(ctx) +
                                      " (reduce --context or use --split layer)");

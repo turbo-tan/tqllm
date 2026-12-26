@@ -232,14 +232,17 @@ probability of 0.75. A DFlash2 drafter (`-md FILE`, `src/spec/dflash2_drafter.hp
 verifies it as a tree (`TQFN_DFL_TREE`, default on). Verify blocks compute every row as its single step would, so greedy
 output with drafts equals plain greedy decoding.
 
-### `--exact on|off`
+### `--exact on|off|strict`
 
 `--exact on` (default) is repeatable: the same request gives the same text on every run and at every context depth,
 and a row's result does not depend on its block: verify width, draft count, `--np` batch and the banks resident do not
 change the text (ctest `exact-invariance` for the weight formats, `decode-rules` for the rules, `qsa_tc` for the QSA group
-union). `--exact off` adds measured approximations: fp16 accumulation for prefill GEMM blocks of 256+ rows
+union). `--exact strict` refuses to load instead of warning when an engine has no exact path, an approximation is asked
+for, or the memory fit would apply a lossy change (on Metal, memory-forced non-BF16 KV is refused per request, and
+`qwen35-mlx` QSA is refused at load from its effective threshold; on Flash-Next SM12x, default-on MXFP8 prefill/head
+GEMMs are turned off automatically; FITQ files still use their format's native int8 activations). `--exact off` adds measured approximations: fp16 accumulation for prefill GEMM blocks of 256+ rows
 (`fast_accumulate`), a deterministic route-tail skip (rank 8 on one card, 10 under `--split layer`) and the CPU miss
-pool. See [options](reference/options.md#exact-and-speed---exact-onoff).
+pool. See [options](reference/options.md#exact-and-speed---exact-onoffstrict).
 
 ### CUDA graphs
 
