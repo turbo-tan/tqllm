@@ -127,6 +127,8 @@ int main() {
         const int fixed = 8;  // 2 more for the RAM a long prompt leaves
         check(!tqllm::attach_fixed(t, fixed, pin, unpin) && t.attached_chunks() == 5, "the tier takes what the system gives, less one piece");
         tqllm::PinnedGiver g([&](size_t) { return tqllm::give_back_chunk(t, unpin); });
+        // the start's read touches every piece; the pieces must be free to go after it
+        check(warm_tier(t, {1, 1}, 64) > 0, "the tier is filled at the start");
         std::vector<void *> later;  // the MTP layer's pack, its two read buffers, a prompt's keys
         for (size_t mb : {3, 1, 1, 2}) {
             void * p = nullptr;

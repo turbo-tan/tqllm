@@ -1651,6 +1651,7 @@ private:
 template <class Available, class Alloc, class Free>
 inline int fit_tier_chunks(HostExpertTier & tier, uint64_t need, Available available, Alloc alloc, Free release, bool attach = true,
                            int most = std::numeric_limits<int>::max(), int fixed = 0) {
+    tier.mark();  // nothing is in flight: what the last step touched may go
     for (int k = tier.chunks() - 1; k >= fixed && available() < need; --k)
         if (tier.attached(k)) release(tier.detach(k));
     for (int k = 0; attach && k < tier.chunks() && tier.attached_chunks() < most; ++k) {
@@ -1717,6 +1718,7 @@ inline int warm_tier(HostExpertTier & tier, const std::vector<char> & owned, int
         }
         if (!any) break;
     }
+    tier.mark();  // the read is over: a buffer the load pins next may take a chunk back
     return read;
 }
 
