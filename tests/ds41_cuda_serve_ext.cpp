@@ -1153,17 +1153,22 @@ void test_exl3_prefill_3stage_pipeline(const std::string &parent_dir) {
         ds.cpu_lane_calibrated = true;
 
         // 1) Cold first-turn 3-stage pipeline (hot VRAM stream fill + 3 NVMe waves, disjoint VRAM/HostTier).
+        //    YOCO prunes the final layer (l=3 > cut_layer=2) down to n_out=1 token (2 routed experts), so
+        //    layers 0..2 fill the full HostTier share with zero VRAM duplicates, while layer 3 stays live-empty
+        //    (`layer_live_resident == 0`; its 2 `vram_lot` blocks stay marked Released until a later wave reuses them).
         int cold_pf_overlap = -1;
         int cold_pf_min_live = -1;
+        int cold_pf_last_live = -1;
         eng->set_first_token_hook([&] {
             cold_pf_overlap = 0;
             cold_pf_min_live = INT_MAX;
-            for (int l = 0; l < cfg.n_layer; ++l) {
+            for (int l = 0; l < cfg.n_layer - 1; ++l) {
                 cold_pf_min_live = std::min(cold_pf_min_live, ds.host_tier->layer_live_resident(l));
                 for (int e = 0; e < cfg.n_experts; ++e) {
                     if (ds.bank->resident(l, e) && ds.host_tier->peek(l, e) >= 0) ++cold_pf_overlap;
                 }
             }
+            cold_pf_last_live = ds.host_tier->layer_live_resident(cfg.n_layer - 1);
         });
         const auto got1 = eng->generate_spec(p1, 8, -1, nullptr);
         eng->set_first_token_hook({});
@@ -1176,8 +1181,8 @@ void test_exl3_prefill_3stage_pipeline(const std::string &parent_dir) {
         // not told to give up the blocks the bank copied: only a PCIe card keeps the two apart.
         int coherent = 0;
         if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, 0) != cudaSuccess) coherent = 0;
-        check(cold_pf_min_live == ds.host_tier->layer_blocks_share(0),
-              "EXL3 3-stage pipe: cold prefill fills full HostTier share");
+        check(cold_pf_min_live == ds.host_tier->layer_blocks_share(0) && cold_pf_last_live == 0,
+              "EXL3 3-stage pipe: cold prefill fills full HostTier share on layers <= cut and YOCO-prunes last layer");
         check(coherent != 0 || cold_pf_overlap == 0,
               "EXL3 3-stage pipe: cold prefill leaves zero VRAM duplicates in HostTier");
 
@@ -1890,6 +1895,7 @@ void test_heavy_expert_pre_dq_parity(const std::string &parent_dir) {
 }
 
 int ds41_cuda_int8_tests(const std::string &iq_path);
+int ds41_cuda_yoco_tests(const std::string &iq_path);
 
 int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     g_failures = 0;
@@ -1897,6 +1903,7 @@ int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     test_exl3_prefill_3stage_pipeline(std::filesystem::path(iq_path).parent_path().string());
     test_heavy_expert_pre_dq_parity(std::filesystem::path(iq_path).parent_path().string());
     g_failures += ds41_cuda_int8_tests(iq_path);
+    g_failures += ds41_cuda_yoco_tests(iq_path);
     test_vision_images_and_reuse(iq_path);
     test_gguf_load_into_parity();
     test_gguf_cpu_lane_parity();

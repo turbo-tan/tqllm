@@ -908,8 +908,11 @@ void run_prefill_moe_legacy_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
 
 bool ds41_want_prefill_cpu_lane(const Ds41Cuda &e, int local_layer, int n_tokens, bool allow_cpu_lane,
                                 bool layer_borrowed) {
-    if (!allow_cpu_lane || n_tokens > kDs41PlanPrefillMax || !e.cpu_lane_active(local_layer) || e.route_trace.on ||
-        !e.bank || !e.cpu_out_dev_b || !e.cpu_asg_dev_ids)
+    // run_prefill_routed_moe_lots() excludes the final 8 prompt tokens (`final_asg_start = max(0, n_tokens - 8) * K`)
+    // from ds41_select_prefill_cpu_experts(), so n_tokens <= 8 never schedules CPU experts; gating here skips the
+    // dead pf.xh D2H copy (for both YOCO pruned tail layers and normal short follow-ups).
+    if (!allow_cpu_lane || n_tokens <= 8 || n_tokens > kDs41PlanPrefillMax || !e.cpu_lane_active(local_layer) ||
+        e.route_trace.on || !e.bank || !e.cpu_out_dev_b || !e.cpu_asg_dev_ids)
         return false;
     const bool ready_for_cpu = layer_borrowed ? e.bank->has_layout(local_layer) : e.bank->bank_ready(local_layer);
     const auto *ht = e.bank->host_tier();

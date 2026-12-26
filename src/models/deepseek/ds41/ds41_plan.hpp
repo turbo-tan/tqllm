@@ -1597,4 +1597,86 @@ inline constexpr int ds41_dense_i8_min_tokens(bool has_fused_gemm) noexcept {
     return has_fused_gemm ? 128 : 64;
 }
 
+// Exact YOCO causal-cone prefill schedule for models whose last compressed KV source layer precedes the
+// final layer (e.g. DeepSeek-V4.1: kv_sources = [2, 8, 14, 20] of 40 layers, sliding_window = 128).
+// Above `cut_layer`, layers attend only to compressed KV written at or before `cut_layer` plus their own
+// local sliding window (`sliding_window - 1` preceding tokens). Positions before `kv_start[l]` need no
+// local SWA KV or attention/MoE at `l > cut_layer`; positions in `[0, kv_start[cut_layer])` at `cut_layer`
+// need only compressed KV + indexer keys (`compress_into`). Exact for final logits, SWA rings, prompt-end
+// SWA save points (`swa_save_rows`), and DSpark context taps (`dspark_ring_cap`).
+struct Ds41YocoPlan {
+    int cut_layer = -1;
+    std::vector<int> in_start;   // [n_layer]: first logical position whose h_in entering layer l is needed
+    std::vector<int> kv_start;   // [n_layer]: first logical position whose local SWA KV at layer l is needed
+    std::vector<int> out_start;  // [n_layer]: first logical position whose full layer l output is needed
+
+    bool active() const noexcept { return cut_layer >= 0; }
+    int start_in(int l) const noexcept {
+        return (cut_layer >= 0 && l >= 0 && l < int(in_start.size())) ? in_start[size_t(l)] : 0;
+    }
+    int start_kv(int l) const noexcept {
+        return (cut_layer >= 0 && l >= 0 && l < int(kv_start.size())) ? kv_start[size_t(l)] : 0;
+    }
+    int start_out(int l) const noexcept {
+        return (cut_layer >= 0 && l >= 0 && l < int(out_start.size())) ? out_start[size_t(l)] : 0;
+    }
+    uint32_t min_swa_retained(int wpos, int n) const noexcept {
+        if (!active() || n <= 0) return 0u;
+        const int kv_last = start_kv(int(kv_start.size()) - 1);
+        if (kv_last <= wpos) return 0u;
+        const int64_t end64 = std::min<int64_t>(int64_t(wpos) + int64_t(n), int64_t(kv_last));
+        return end64 > 0 ? uint32_t(end64) : 0u;
+    }
+};
+
+inline Ds41YocoPlan ds41_plan_yoco_prefill(int n_layer, const std::vector<int> &kv_src_of,
+                                           const std::vector<int> &engram_layers, int sliding_window,
+                                           int full_total, int swa_save_rows, int dspark_ring_cap,
+                                           bool enable = true) {
+    if (!enable || n_layer <= 1 || sliding_window <= 0 || full_total <= 1 || int(kv_src_of.size()) != n_layer)
+        return {};
+    int cut = -1;
+    for (int l = 0; l < n_layer; ++l) {
+        if (kv_src_of[size_t(l)] == l) cut = l;
+    }
+    if (cut < 0 || cut >= n_layer - 1) return {};
+    for (int l = cut + 1; l < n_layer; ++l) {
+        if (kv_src_of[size_t(l)] > cut) return {};
+    }
+    // Keep Engram layers strictly below `cut` so `cut`'s compress-only prefix never skips an Engram gate.
+    for (int el : engram_layers) {
+        if (el >= cut) return {};
+    }
+
+    Ds41YocoPlan plan;
+    plan.cut_layer = cut;
+    plan.in_start.assign(size_t(n_layer), 0);
+    plan.kv_start.assign(size_t(n_layer), 0);
+    plan.out_start.assign(size_t(n_layer), 0);
+
+    const int64_t end64 = int64_t(full_total);
+    const int64_t win_dep = int64_t(sliding_window - 1);
+    const int64_t tail_kv = std::max<int64_t>({1, sliding_window, swa_save_rows, dspark_ring_cap});
+    auto start_from_need = [&](int64_t need) noexcept -> int {
+        return need >= end64 ? 0 : int(end64 - need);
+    };
+
+    const int64_t last_kv_need = std::min(end64, tail_kv);
+    int64_t in_need = last_kv_need;
+    plan.out_start[size_t(n_layer - 1)] = start_from_need(1);
+    plan.kv_start[size_t(n_layer - 1)] = start_from_need(last_kv_need);
+    plan.in_start[size_t(n_layer - 1)] = plan.kv_start[size_t(n_layer - 1)];
+
+    for (int l = n_layer - 2; l >= cut; --l) {
+        const int64_t out_need = in_need;
+        const int64_t kv_need = std::min(end64, out_need + win_dep);
+        in_need = kv_need;
+        plan.out_start[size_t(l)] = start_from_need(out_need);
+        plan.kv_start[size_t(l)] = start_from_need(kv_need);
+        plan.in_start[size_t(l)] = (l == cut) ? 0 : plan.kv_start[size_t(l)];
+    }
+
+    return plan;
+}
+
 }  // namespace tqllm
