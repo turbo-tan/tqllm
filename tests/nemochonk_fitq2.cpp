@@ -730,7 +730,7 @@ void test_fitq2_bf16_read_write_close_calls() {
         }
         set_raw(g, "token_embd.weight", GGML_BF16, {D, V}, to_bf16_bytes(emb));
         set_raw(g, "blk.1.attn_q.weight", GGML_FITQ2_FQ6, {D, nh * hd},
-                make_v2_payload(kFitqCodeFq6, nh * hd, D, true, false, 7777u, nullptr, 0.0f));
+                make_v2_payload(kFitqCodeFq6, nh * hd, D, true, false, 7777u, nullptr, 1e-6f));
 
         std::vector<float> ik_w(size_t(id) * size_t(D), 0.0f);
         ik_w[0u * size_t(D) + 0u] = 1.0f;
@@ -801,7 +801,7 @@ void test_fitq2_bf16_read_write_close_calls() {
                 to_f32_bytes({0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f}));
         set_raw(g, "blk.3.hc_ffn_write.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
         set_raw(g, "blk.3.ffn_down_shexp.weight", GGML_FITQ2_FQ5, {ff_sh, D},
-                make_v2_payload(5, D, ff_sh, true, false, 8888u, nullptr, 0.0f));
+                make_v2_payload(5, D, ff_sh, true, false, 8888u, nullptr, 1e-6f));
         set_raw(g, "hc_head_read.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
 
         std::vector<float> emb(size_t(V) * size_t(D), 0.0f);
