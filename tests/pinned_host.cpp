@@ -4,10 +4,12 @@
 #include "formats/kv/qsa_host_pool.hpp"
 #include "experts/host_expert_tier.hpp"
 #if __has_include("core/pinned_host.hpp")
-#include "core/pinned_host.hpp"
+#include "core/pinned_host_cuda.hpp"
 #define GIVES_BACK 1
 #endif
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +17,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -23,9 +27,11 @@ struct System {
     size_t limit = 0, pinned = 0;
     std::map<void *, size_t> live;
     int refused = 0;
+    cudaError_t broken = cudaSuccess, last = cudaSuccess;  // broken: every request fails with it; last: kept until it is read, as CUDA does
     cudaError_t alloc(void ** p, size_t n) {
         *p = nullptr;
-        if (pinned + n > limit) { ++refused; return cudaErrorMemoryAllocation; }
+        if (broken != cudaSuccess) return last = broken;
+        if (pinned + n > limit) { ++refused; return last = cudaErrorMemoryAllocation; }
         *p = std::malloc(n); live[*p] = n; pinned += n; return cudaSuccess;
     }
     void free(void * p) {
@@ -40,8 +46,8 @@ void check(bool ok, const std::string & what) { if (!ok) { std::printf("FAIL: %s
 cudaError_t CUDARTAPI cudaHostAlloc(void ** p, size_t n, unsigned) { return sys.alloc(p, n); }
 cudaError_t CUDARTAPI cudaMallocHost(void ** p, size_t n) { return sys.alloc(p, n); }
 cudaError_t CUDARTAPI cudaFreeHost(void * p) { if (p) sys.free(p); return cudaSuccess; }
-cudaError_t CUDARTAPI cudaGetLastError(void) { return cudaSuccess; }
-const char * CUDARTAPI cudaGetErrorString(cudaError_t) { return "out of memory"; }
+cudaError_t CUDARTAPI cudaGetLastError(void) { return std::exchange(sys.last, cudaSuccess); }
+const char * CUDARTAPI cudaGetErrorString(cudaError_t e) { return e == cudaErrorMemoryAllocation ? "out of memory" : "another fault"; }
 
 int main() {
     using tqllm::HostExpertTier;
@@ -85,8 +91,19 @@ int main() {
     check(first.empty(), "the refused buffer gets its memory and the request goes on, got: " + first);
 #if GIVES_BACK
     check(tier.attached_chunks() == 3, "only as many chunks go as the buffer needs");
+    check(cudaGetLastError() == cudaSuccess, "no error stays set once the buffer has its memory");
+    sys.broken = cudaErrorInvalidValue;
+    const std::string fault = request(2 * kMb);
+    check(tier.attached_chunks() == 3 && fault.find("another fault") != fault.npos, "an error that is not about memory takes no chunk and keeps its name, got: " + fault);
+    sys.broken = cudaSuccess; (void) cudaGetLastError();
     check(fit() == 3, "the next request does not take them again");
-    need = 50; check(fit() == 4, "a smaller request takes its chunk back"); need = 100; check(limit.most(100) == 3 && limit.most(999) == 3 && limit.most(99) > 6, "the limit holds from the refused size on");
+    need = 50; check(fit() == 4, "a smaller request takes its chunk back"); need = 100; check(fit() == 3, "a request as large as the refused one gives it up again"); check(limit.most(100) == 3 && limit.most(999) == 3 && limit.most(99) > 6, "the limit holds from the refused size on");
+    {   // a finished request's buffer lies idle in the pool: it goes before the experts
+        float * idle = pool.alloc(kMb); pool.put(idle); void * p = nullptr;
+        check(tqllm::pin_host(&p, 3 * kMb) == cudaSuccess && tier.attached_chunks() == 3, "the pool's idle memory goes first");
+        if (p) (void) cudaFreeHost(p);
+        pool.clear(); if (tier.attached_chunks() < 3) { limit = {}; limit.refused(100, 3); (void) fit(); }
+    }
     check(request(5 * kMb).empty() && tier.attached_chunks() == 2, "a larger buffer takes more, one chunk here");
 
     // the experts are still right: held ones by content, dropped ones read again
@@ -112,6 +129,16 @@ int main() {
     tier.ensure(1, ids, no_fence); check(tier.find(1, 63) && tier.find(1, 63)[0] == char(127), "the fixed part of the tier still works"); tier.unpin_all();
     giver.reset();
     check(tqllm::PinnedGiver::give_back(1) == 0, "the giver is gone with its owner");
+    {   // the engine goes while another thread is in its giver: it waits for the end of the call
+        std::atomic<bool> in{false}, out{false};
+        auto g = std::make_unique<tqllm::PinnedGiver>([&](size_t) -> size_t { in = true; std::this_thread::sleep_for(std::chrono::milliseconds(100)); out = true; return 0; });
+        std::thread asks([] { (void) tqllm::PinnedGiver::give_back(1); });
+        while (!in) std::this_thread::yield();
+        g.reset(); check(out, "a giver goes only after the call that runs"); asks.join();
+        int calls = 0;
+        tqllm::PinnedGiver self([&](size_t) -> size_t { if (++calls < 5) (void) tqllm::PinnedGiver::give_back(1); return 0; });
+        (void) tqllm::PinnedGiver::give_back(1); check(calls == 1, "a giver that needs pinned memory itself is not asked again");
+    }
     for (bool wsl : {false, true}) check((tqllm::pin_refused_text(1000, wsl).find("WSL") != std::string::npos) == wsl && tqllm::pin_refused_text(1000, wsl).find(" 1 MB") != std::string::npos, "WSL is named only there, the size is never 0");
 #endif
 #if GIVES_BACK

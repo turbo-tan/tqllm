@@ -51,7 +51,7 @@ static char * try_pin(size_t bytes) {  // nullptr: refused, and nothing is given
 static void unpin(char * m) { if (m) ck(cudaFreeHost(m)); }
 uint64_t FnServe::fit_tier(uint64_t need, bool attach) {
     if (!tier || !tier->chunks()) return host_available();
-    tier_thread = std::this_thread::get_id(); tier_need = need;
+    tier_need = need;
     if (host_available() < need) tqllm::reclaim_host_caches();
     const int before = tier->attached_chunks(tier_fixed);
     bool refused = false;
@@ -294,13 +294,13 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     for (int l = 0; l < c.layers; ++l) if (!run.split || run.lr.owns(uint32_t(l)))
         for (const auto & p : checkpoint.expert_payload(l, 0)) pack_bytes += double(p.bytes.size) * c.experts;
     const double host_ram = double(tqllm::host_ram_bytes()) / (run.split ? std::max(1, run.split->local_ranks()) : 1);  // physical RAM capped by the container limit
-    double pack_avail = 0, pack_beside = 0;  // one rank: the pack beside what the host tier keeps free (decode_rules.hpp)
-    if (!run.split && !integrated) {
+    double pack_avail = 0, pack_beside = 0;  // the pack beside what the host tier keeps free (decode_rules.hpp); pack_avail: one rank only
+    if (!integrated) {
         std::ifstream mi("/proc/meminfo"); const std::string text((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
-        pack_avail = double(std::min<uint64_t>(tqllm::host_available_bytes(text), tqllm::host_ram_bytes()));
+        if (!run.split) pack_avail = double(std::min<uint64_t>(tqllm::host_available_bytes(text), tqllm::host_ram_bytes()));
         uint64_t attn = uint64_t(checkpoint.count_attention_slots());
         const uint64_t tail = kv_host_enabled() && context > 32768 ? uint64_t(context) - 32768 : 0;
-        const uint64_t rows_host = uint64_t(context) * uint64_t(c.hidden) * (nslots > 1 ? uint64_t(c.hc) + 1 : 1) * 4;
+        const uint64_t rows_host = uint64_t(context) * uint64_t(c.hidden) * (nslots > 1 || run.split ? uint64_t(c.hc) + 1 : 1) * 4;
         pack_beside = double(rows_host + attn * tail * 2 * uint64_t(checkpoint.attention_kvheads) * uint64_t(checkpoint.attention_dim) * 2 +
                              mtp_bytes + tqllm::flashnext::kHostTierReserve);
     }
@@ -309,10 +309,10 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // The block is pinned here, before anything is sized for it: the system can refuse it with RAM left. It gives nothing
     // back later, so in WSL 2, where the limit is unknown and the driver takes a part of it too, the block needs the same room beside
     // it as in RAM. Without that room the experts go into the tier's pieces, and a buffer refused later gets one of them.
-    PackedExperts pack; char * pack_host = nullptr; bool pack_refused = false;
+    PackedExperts pack; bool pack_refused = false; std::unique_ptr<char, decltype(&cudaFreeHost)> pack_host(nullptr, cudaFreeHost);
     if (pack_in_memory) {
         pack = pack_layout(checkpoint, run.split ? int(run.lr.lo) : 0, run.split ? int(run.lr.hi) : c.layers);
-        pack_host = tqllm::pin_whole(pack.bytes, tqllm::is_wsl() ? size_t(pack_beside) : 0, try_pin, unpin);
+        pack_host.reset(tqllm::pin_whole(pack.bytes, tqllm::is_wsl() ? size_t(pack_beside) : 0, try_pin, unpin));
         if (!pack_host) { pack_refused = true; pack_in_memory = false; }
     }
     if (f.experts.empty() && !integrated && !pack_in_memory)
@@ -354,7 +354,10 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         const size_t chunk = size_t(tqllm::flashnext::kHostTierChunk);
         f.tier_fixed = bytes > least ? int((bytes - least) / chunk) : 0;
         bytes -= size_t(f.tier_fixed) * chunk;
-        if (bytes && !(f.tier_mem = try_pin(bytes))) throw std::runtime_error(tqllm::pin_refused_text(bytes, tqllm::is_wsl()));
+        if (bytes && !(f.tier_mem = try_pin(bytes))) {
+            std::fprintf(stderr, "tqllm: host expert tier: the system did not let the server pin %.0f MB: no tier, slower\n", bytes / 1048576.0);
+            bytes = 0; f.tier_fixed = 0;
+        }
         int blocks = bytes ? tqllm::HostExpertTier::blocks_for(layer_bytes, bytes) : 0;
         if (blocks > 0) {
             auto * loader = f.tier_loader.get();
@@ -584,7 +587,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     static std::vector<int32_t> keep_map; int keep_k = 0;  // TQLLM_DEBUG=keep_map (pack-file path only)
     if (pack_in_memory) {  // no experts file: the same bytes, built from the GGUF (decode_rules.hpp build_pack_in_memory)
         const auto t0 = std::chrono::steady_clock::now();
-        f.packed = build_packed(checkpoint, std::max(4, std::min(32, int(std::thread::hardware_concurrency()))), std::move(pack), pack_host);
+        f.packed = build_packed(checkpoint, std::max(4, std::min(32, int(std::thread::hardware_concurrency()))), std::move(pack), pack_host.get());
+        (void) pack_host.release();  // f.packed has it
         checkpoint.release_expert_pages();  // the expert pages would otherwise sit beside the pinned pack
         std::fprintf(stderr, "tqllm: packed experts built from the GGUF in memory: %.1f GB in %.0f s\n", f.packed.bytes / 1e9,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());

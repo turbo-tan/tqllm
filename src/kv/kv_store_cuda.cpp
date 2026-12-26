@@ -43,11 +43,7 @@ struct CudaKvMemory : KvMemory {
     void device_free(void * p) override { tqllm_cuda::dev_free(p); }
     void * host_alloc(size_t n) override {
         void * p = nullptr;
-        if (!tqllm::pin_or_give_back(n, [&] { return cudaHostAlloc(&p, n, cudaHostAllocPortable) == cudaSuccess; })) {
-            cudaGetLastError();
-            return nullptr;
-        }
-        return p;
+        return tqllm::pin_host(&p, n, /*quiet=*/true, cudaHostAllocPortable) == cudaSuccess ? p : nullptr;
     }
     void host_free(void * p) override { cudaFreeHost(p); }
     void copy(void * dst, const void * src, size_t n) override {
