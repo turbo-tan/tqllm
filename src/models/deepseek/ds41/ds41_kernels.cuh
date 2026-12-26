@@ -199,6 +199,19 @@ bool ds41_sparse_attn_mqa_tc_f16_fp8(const float * q, const float * sinks, const
                                      __half * out_h, const float * rope_freqs, int nh, int D, int rd,
                                      int win, int ring_cap, int pos0, int max_topk, float scale, bool has_ckv,
                                      int T, cudaStream_t s, bool ckv_fp4 = true, bool swa_fp16 = true);
+// Fused FP16-Q forward RoPE + 32-head/CTA FlashAttention + inverse RoPE + block-32 E4M3FN -> FP16 out_h[T, nh, 512].
+bool ds41_sparse_attn_mqa_tc_q16_fp8(const __half * q_h, const float * sinks, const void * swa_ring, const void * ckv_cache,
+                                     const __half * ckv_f16, const int * topk_ids, const int * topk_counts,
+                                     __half * out_h, const float * rope_freqs, int nh, int D, int rd,
+                                     int win, int ring_cap, int pos0, int max_topk, float scale, bool has_ckv,
+                                     int T, cudaStream_t s, bool ckv_fp4 = true, bool swa_fp16 = true);
+// Fused FP16-Q forward RoPE + 32-head/CTA FlashAttention + inverse RoPE + block-32 E4M3FN + grouped OA INT8 quant
+// directly into out_x8[o_groups, T, 8 * 512] and out_sx[o_groups, T] (requires nh == o_groups * 8).
+bool ds41_sparse_attn_mqa_tc_q16_i8(const __half * q_h, const float * sinks, const void * swa_ring, const void * ckv_cache,
+                                    const __half * ckv_f16, const int * topk_ids, const int * topk_counts,
+                                    int8_t * out_x8, float * out_sx, const float * rope_freqs, int nh, int D, int rd,
+                                    int o_groups, int win, int ring_cap, int pos0, int max_topk, float scale, bool has_ckv,
+                                    int T, cudaStream_t s, bool ckv_fp4 = true, bool swa_fp16 = true);
 bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                                    const int * topk_ids, const int * topk_counts, float * part_acc, float * part_md,
                                    int nh, int D, int win, int ring_cap, int pos0, int max_topk,

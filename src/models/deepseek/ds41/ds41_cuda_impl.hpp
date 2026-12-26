@@ -346,6 +346,12 @@ inline void ds41_warm_pair(const Mat &a, const Mat &b) {
     if (a.fmt && a.fmt == b.fmt) a.fmt->warm_pair_matvec(a, b);
 }
 
+enum class Ds41AttnOutMode : uint8_t {
+    F32 = 0,
+    HalfFp8 = 1,
+    GroupedI8 = 2,
+};
+
 struct Ds41IndexScratch {
     float *scores_buf = nullptr;
     size_t scores_floats = 0;
@@ -841,14 +847,35 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     bool dequant_to_i8(const Mat &w, int8_t *w8_dst, float *sw_dst);
     void gemm_i8_to_f32(const int8_t *w8, const int8_t *x8, int rows, int cols, int n,
                         float *out, const float *sw, const float *sx);
+    bool project_i8_impl(const Mat &w, Ds41I8Mat w_i8, bool on_the_fly,
+                         const float *input_f32, const __half *input_h, void *output, bool out_half,
+                         int32_t *i32_scratch, size_t i32_elems, int n,
+                         const int8_t *pre_x8, const float *pre_sx);
     bool project_i8_prequant(const Mat &w, Ds41I8Mat w_i8,
                              const float *input_f32, const __half *input_h, float *output, int n,
-                             const int8_t *pre_x8 = nullptr, const float *pre_sx = nullptr);
+                             const int8_t *pre_x8 = nullptr, const float *pre_sx = nullptr) {
+        return project_i8_impl(w, w_i8, false, input_f32, input_h, output, false, nullptr, 0, n, pre_x8, pre_sx);
+    }
+    bool project_i8_prequant_h(const Mat &w, Ds41I8Mat w_i8,
+                               const float *input_f32, const __half *input_h, __half *output_h,
+                               int32_t *i32_scratch, size_t i32_elems, int n,
+                               const int8_t *pre_x8 = nullptr, const float *pre_sx = nullptr) {
+        return project_i8_impl(w, w_i8, false, input_f32, input_h, output_h, true, i32_scratch, i32_elems, n, pre_x8, pre_sx);
+    }
     bool project_i8_on_the_fly(const Mat &w, const float *input_f32, const __half *input_h, float *output, int n,
-                               const int8_t *pre_x8 = nullptr, const float *pre_sx = nullptr);
+                               const int8_t *pre_x8 = nullptr, const float *pre_sx = nullptr) {
+        return project_i8_impl(w, {}, true, input_f32, input_h, output, false, nullptr, 0, n, pre_x8, pre_sx);
+    }
+    bool project_i8_on_the_fly_h(const Mat &w, const float *input_f32, const __half *input_h, __half *output_h,
+                                 int32_t *i32_scratch, size_t i32_elems, int n,
+                                 const int8_t *pre_x8 = nullptr, const float *pre_sx = nullptr) {
+        return project_i8_impl(w, {}, true, input_f32, input_h, output_h, true, i32_scratch, i32_elems, n, pre_x8, pre_sx);
+    }
+    void gemm_half_weights(const Mat &w, const __half *w_h, const float *input, void *output, bool out_half, int n);
     void project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized);
     void project_with_half_in(const Mat &w, const float *input_f32, const __half *input_h, float *output, int n);
     void project_with_half_weights(const Mat &w, const __half *w_h, const float *input, float *output, int n);
+    void project_with_half_weights_h(const Mat &w, const __half *w_h, const float *input, __half *output_h, int n);
     void project(const Mat &w, const float *input, float *output, int n);
     void project_half(const Mat &w, const float *input_f32, const __half *input_h, float *output);
     void project_pair_half(const Mat &a, const Mat &b, const float *input_f32, const __half *input_h,
@@ -871,7 +898,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                              float *att, float *mid, float *gin, float *gout, float *y_out,
                              const __half *const *oa_dq = nullptr, const __half *ob_dq = nullptr,
                              bool oa_dq_contiguous = false, const int *pos_dev = nullptr,
-                             bool att_is_half_fp8 = false,
+                             Ds41AttnOutMode att_mode = Ds41AttnOutMode::F32,
                              Ds41I8Mat oa_i8 = {}, Ds41I8Mat ob_i8 = {});
     void hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n);
     void attention(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h = nullptr,

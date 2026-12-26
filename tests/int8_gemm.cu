@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -312,6 +313,134 @@ int main() {
                 ue += d * d; ur += double(refv) * double(refv);
             }
         check(u_ok && std::sqrt(ue / ur) < 0.03, "unaligned grouped (uW=132, uR=66, 20x imbalance) f32+i8", std::sqrt(ue / ur));
+
+        // 4) Strided sx_stride slicing for grouped_to_f32 (vec4 & scalar) and grouped_to_i8, plus vec8 i32_to_h_scaled.
+        const int fullT = 16, offT = 5, subT = 7, sG = 4;
+        auto check_strided_sx = [&](int sR, const char * label) {
+            const int sMid = sG * sR;
+            std::vector<int32_t> sc(size_t(subT) * sMid);
+            std::vector<float> ssw(sMid), ssx_full(size_t(sG) * fullT), ssx_pack(size_t(sG) * subT);
+            for (int col = 0; col < sMid; ++col) ssw[col] = 0.015f * (1.f + 0.1f * (col % 7));
+            for (int gr = 0; gr < sG; ++gr)
+                for (int t = 0; t < fullT; ++t) ssx_full[size_t(gr) * fullT + t] = 0.005f * (1.f + 0.25f * gr + 0.05f * t);
+            for (int gr = 0; gr < sG; ++gr)
+                for (int t = 0; t < subT; ++t) ssx_pack[size_t(gr) * subT + t] = ssx_full[size_t(gr) * fullT + offT + t];
+            for (int m = 0; m < subT; ++m)
+                for (int col = 0; col < sMid; ++col) sc[size_t(m) * sMid + col] = (m == 3) ? 0 : int32_t(900.f * g(rng));
+            int32_t * dc = nullptr;
+            float * dsw = nullptr, * dsx_f = nullptr, * dsx_p = nullptr, * df_str = nullptr, * df_ref = nullptr;
+            float * dosx_str = nullptr, * dosx_ref = nullptr;
+            int8_t * do8_str = nullptr, * do8_ref = nullptr;
+            cudaMalloc(&dc, sc.size() * 4); cudaMalloc(&dsw, ssw.size() * 4);
+            cudaMalloc(&dsx_f, ssx_full.size() * 4); cudaMalloc(&dsx_p, ssx_pack.size() * 4);
+            cudaMalloc(&df_str, sc.size() * 4); cudaMalloc(&df_ref, sc.size() * 4);
+            cudaMalloc(&do8_str, sc.size()); cudaMalloc(&do8_ref, sc.size());
+            cudaMalloc(&dosx_str, size_t(subT) * 4); cudaMalloc(&dosx_ref, size_t(subT) * 4);
+            cudaMemcpy(dc, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dsw, ssw.data(), ssw.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dsx_f, ssx_full.data(), ssx_full.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dsx_p, ssx_pack.data(), ssx_pack.size() * 4, cudaMemcpyHostToDevice);
+            tqllm_cuda::int8_i32_grouped_to_f32_scaled(dc, df_ref, subT, sG, sR, dsw, dsx_p, nullptr);
+            tqllm_cuda::int8_i32_grouped_to_f32_scaled(dc, df_str, subT, sG, sR, dsw, dsx_f + offT, nullptr, fullT);
+            tqllm_cuda::int8_i32_grouped_to_i8_scaled(dc, do8_ref, dosx_ref, subT, sG, sR, dsw, dsx_p, nullptr);
+            tqllm_cuda::int8_i32_grouped_to_i8_scaled(dc, do8_str, dosx_str, subT, sG, sR, dsw, dsx_f + offT, nullptr, fullT);
+            if (cudaDeviceSynchronize() != cudaSuccess) { std::puts("FAIL: CUDA error (strided sx)"); failures++; }
+            std::vector<float> vf_ref(sc.size()), vf_str(sc.size()), vx_ref(subT), vx_str(subT);
+            std::vector<int8_t> v8_ref(sc.size()), v8_str(sc.size());
+            cudaMemcpy(vf_ref.data(), df_ref, vf_ref.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(vf_str.data(), df_str, vf_str.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(vx_ref.data(), dosx_ref, vx_ref.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(vx_str.data(), dosx_str, vx_str.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(v8_ref.data(), do8_ref, v8_ref.size(), cudaMemcpyDeviceToHost);
+            cudaMemcpy(v8_str.data(), do8_str, v8_str.size(), cudaMemcpyDeviceToHost);
+            check(vf_ref == vf_str && v8_ref == v8_str && vx_ref == vx_str, label, 0);
+            // Explicit sx_stride == ntok must also match default sx_stride == 0 bitwise.
+            tqllm_cuda::int8_i32_grouped_to_f32_scaled(dc, df_str, subT, sG, sR, dsw, dsx_p, nullptr, subT);
+            tqllm_cuda::int8_i32_grouped_to_i8_scaled(dc, do8_str, dosx_str, subT, sG, sR, dsw, dsx_p, nullptr, subT);
+            if (cudaDeviceSynchronize() != cudaSuccess) { std::puts("FAIL: CUDA error (sx_stride==ntok)"); failures++; }
+            cudaMemcpy(vf_str.data(), df_str, vf_str.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(vx_str.data(), dosx_str, vx_str.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(v8_str.data(), do8_str, v8_str.size(), cudaMemcpyDeviceToHost);
+            check(vf_ref == vf_str && v8_ref == v8_str && vx_ref == vx_str,
+                  "grouped sx_stride == ntok matches default bitwise", 0);
+            check(refused([&] { tqllm_cuda::int8_i32_grouped_to_f32_scaled(dc, df_str, subT, sG, sR, dsw, dsx_f, nullptr, subT - 1); }),
+                  "grouped_to_f32 refuses sx_stride < ntok", 0);
+            check(refused([&] { tqllm_cuda::int8_i32_grouped_to_f32_scaled(dc, df_str, subT, sG, sR, dsw, dsx_f, nullptr, -1); }),
+                  "grouped_to_f32 refuses sx_stride < 0", 0);
+            check(refused([&] { tqllm_cuda::int8_i32_grouped_to_i8_scaled(dc, do8_str, dosx_str, subT, sG, sR, dsw, dsx_f, nullptr, subT - 1); }),
+                  "grouped_to_i8 refuses sx_stride < ntok", 0);
+            check(refused([&] { tqllm_cuda::int8_i32_grouped_to_i8_scaled(dc, do8_str, dosx_str, subT, sG, sR, dsw, dsx_f, nullptr, -1); }),
+                  "grouped_to_i8 refuses sx_stride < 0", 0);
+            cudaFree(dc); cudaFree(dsw); cudaFree(dsx_f); cudaFree(dsx_p);
+            cudaFree(df_str); cudaFree(df_ref); cudaFree(do8_str); cudaFree(do8_ref);
+            cudaFree(dosx_str); cudaFree(dosx_ref);
+        };
+        check_strided_sx(64, "strided sx_stride > ntok matches packed bitwise (vec4/vec8)");
+        check_strided_sx(68, "strided sx_stride > ntok matches packed bitwise (r%4==0 && r%8!=0)");
+        check_strided_sx(66, "strided sx_stride > ntok matches packed bitwise (scalar)");
+
+        auto check_i32_to_h = [&](int ntok_h, int ldo_h, int c_shift, int h_shift, const char * label) {
+            const size_t n_el = size_t(ntok_h) * size_t(ldo_h);
+            std::vector<int32_t> hc(n_el);
+            std::vector<float> hsw(ldo_h), hsx(ntok_h);
+            for (int c = 0; c < ldo_h; ++c) hsw[c] = 0.01f * (1.f + 0.05f * (c % 13));
+            for (int m = 0; m < ntok_h; ++m) hsx[m] = 0.02f * (1.f + 0.1f * m);
+            for (auto & v : hc) v = int32_t(1200.f * g(rng));
+            int32_t * dc_base = nullptr;
+            __half * dh_base = nullptr;
+            float * dsw = nullptr, * dsx = nullptr;
+            cudaMalloc(&dc_base, (n_el + size_t(c_shift)) * 4);
+            cudaMalloc(&dh_base, (n_el + size_t(h_shift)) * 2);
+            cudaMalloc(&dsw, hsw.size() * 4);
+            cudaMalloc(&dsx, hsx.size() * 4);
+            int32_t * dc = dc_base + c_shift;
+            __half * dh = dh_base + h_shift;
+            cudaMemcpy(dc, hc.data(), n_el * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dsw, hsw.data(), hsw.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dsx, hsx.data(), hsx.size() * 4, cudaMemcpyHostToDevice);
+            tqllm_cuda::int8_i32_to_h_scaled(dc, dh, ntok_h, ldo_h, dsw, dsx, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) { std::puts("FAIL: CUDA error (i32_to_h)"); failures++; }
+            std::vector<__half> got_h(n_el);
+            cudaMemcpy(got_h.data(), dh, n_el * 2, cudaMemcpyDeviceToHost);
+            bool exact_h = true;
+            for (int m = 0; m < ntok_h && exact_h; ++m) {
+                for (int c = 0; c < ldo_h; ++c) {
+                    const size_t i = size_t(m) * ldo_h + c;
+                    const __half exp_h = __float2half(float(hc[i]) * hsw[c] * hsx[m]);
+                    uint16_t a_b = 0, b_b = 0;
+                    std::memcpy(&a_b, &got_h[i], 2);
+                    std::memcpy(&b_b, &exp_h, 2);
+                    if (a_b != b_b) { exact_h = false; break; }
+                }
+            }
+            check(exact_h, label, 0);
+            cudaFree(dh_base); cudaFree(dc_base); cudaFree(dsw); cudaFree(dsx);
+        };
+        check_i32_to_h(11, 256, 0, 0, "int8_i32_to_h_scaled vec8 disjoint matches host bitwise");
+        check_i32_to_h(11, 132, 0, 0, "int8_i32_to_h_scaled scalar tail matches host bitwise");
+        check_i32_to_h(11, 256, 1, 1, "int8_i32_to_h_scaled unaligned pointers fall back cleanly");
+        // Overlapping c/out (4B->2B data race) must be rejected; immediately adjacent non-overlapping region must pass.
+        {
+            const int ntok_h = 7, ldo_h = 128;
+            const size_t n_el = size_t(ntok_h) * size_t(ldo_h);
+            uint8_t * slab = nullptr;
+            float * dsw = nullptr, * dsx = nullptr;
+            cudaMalloc(&slab, n_el * 6);
+            cudaMalloc(&dsw, size_t(ldo_h) * 4);
+            cudaMalloc(&dsx, size_t(ntok_h) * 4);
+            cudaMemset(slab, 0, n_el * 6);
+            cudaMemset(dsw, 0, size_t(ldo_h) * 4);
+            cudaMemset(dsx, 0, size_t(ntok_h) * 4);
+            auto * dc = reinterpret_cast<int32_t *>(slab);
+            check(refused([&] { tqllm_cuda::int8_i32_to_h_scaled(dc, reinterpret_cast<__half *>(slab), ntok_h, ldo_h, dsw, dsx, nullptr); }),
+                  "int8_i32_to_h_scaled refuses exact overlap", 0);
+            check(refused([&] { tqllm_cuda::int8_i32_to_h_scaled(dc, reinterpret_cast<__half *>(slab + n_el * 4 - 2), ntok_h, ldo_h, dsw, dsx, nullptr); }),
+                  "int8_i32_to_h_scaled refuses partial tail overlap", 0);
+            tqllm_cuda::int8_i32_to_h_scaled(dc, reinterpret_cast<__half *>(slab + n_el * 4), ntok_h, ldo_h, dsw, dsx, nullptr);
+            check(cudaDeviceSynchronize() == cudaSuccess, "int8_i32_to_h_scaled allows adjacent disjoint boundary", 0);
+            cudaFree(slab); cudaFree(dsw); cudaFree(dsx);
+        }
+
         cudaFree(du_att); cudaFree(du_x8); cudaFree(du_o8); cudaFree(du_c);
         cudaFree(du_sw); cudaFree(du_sx); cudaFree(du_osx); cudaFree(du_f32);
     }

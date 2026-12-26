@@ -276,6 +276,38 @@ void test_exl3_direct_and_edge_cases(const std::string &parent_dir) {
                   ", cos=" + std::to_string(cs) + ")");
         std::filesystem::remove_all(edir);
     }
+
+    // 6) Production 8-head/group fixture (nh=32, og=4 -> width=4096): exercises both single-chunk on-the-fly qb_i8
+    //    (n=256 -> project_i8_on_the_fly_h) and multi-chunk prequant qb_i8 (n=1152 -> project_i8_prequant_h) through
+    //    q16_i8 -> GroupedI8 OA -> OB, validated against an independent unfused FP32/Dual-FP16 reference (win=64).
+    {
+        const std::string gdir = write_exl3_i8_fixture(parent_dir, "synth-ds41-exl3-i8-h32-og4", 32, 4, false);
+        const GgufFile gg = gguf_open(gdir);
+        const Ds41Config gcfg = ds41_parse_config(gg);
+        ds41_validate_schema(gg, gcfg);
+        auto check_prod_og4 = [&](int ntok, const char * tag) {
+            std::vector<uint32_t> p(static_cast<size_t>(ntok));
+            for (size_t i = 0; i < p.size(); ++i) p[i] = uint32_t((i * 23u + (i / 11u) * 7u + 3u) % V);
+            std::vector<float> lg_ref, lg0, lg1;
+            const auto tref = run_eng(gg, gcfg, p, 64, 0, true, lg_ref);
+            const auto t0 = run_eng(gg, gcfg, p, 2048, 0, true, lg0);
+            const auto t1 = run_eng(gg, gcfg, p, 2048, 1, true, lg1);
+            const float md0 = max_abs_diff(lg_ref, lg0), md1 = max_abs_diff(lg_ref, lg1);
+            const double cs0 = cosine_sim(lg_ref, lg0), cs1 = cosine_sim(lg_ref, lg1);
+            std::fprintf(stderr,
+                         "ds41 dense INT8 nh=32 og=4 %s (%dt) vs unfused-ref: q16_fp8(max=%.4g cos=%.6f) "
+                         "q16_i8(max=%.4g cos=%.6f) tok0=%u/%u/%u\n",
+                         tag, ntok, md0, cs0, md1, cs1,
+                         tref.empty() ? 0u : tref[0], t0.empty() ? 0u : t0[0], t1.empty() ? 0u : t1[0]);
+            check(md0 < 0.20f && cs0 > 0.998 && !tref.empty() && tref[0] == t0[0],
+                  std::string("dense INT8 nh=32 og=4 q16_fp8 vs unfused-ref (") + tag + ")");
+            check(md1 < 0.20f && cs1 > 0.998 && !tref.empty() && tref[0] == t1[0],
+                  std::string("dense INT8 nh=32 og=4 q16_i8 vs unfused-ref (") + tag + ")");
+        };
+        check_prod_og4(256, "on-the-fly-h");
+        check_prod_og4(1152, "prequant-h");
+        std::filesystem::remove_all(gdir);
+    }
 }
 
 void test_gguf_slab_dense_int8_parity(const std::string &iq_path) {
