@@ -112,8 +112,17 @@ public:
     std::function<void(int,const std::vector<int> &)> cold_prefetch;
     int cold_overlap = 0;
     bool discard_source_pages() const noexcept {
-        bool ok=true;
-        for(const auto & f:files_)if(!f->discard_pages())ok=false;
+        bool ok = true;
+        for (const auto & f : files_) {
+            if (f.get() == ple_reg_file_) {
+                for (const auto & [name, t] : f->file().tensors) {
+                    if (name == "per_layer_token_embd.weight") continue;
+                    try { f->release_tensor(name); } catch (...) { ok = false; }
+                }
+            } else if (!f->discard_pages()) {
+                ok = false;
+            }
+        }
         return ok;
     }
     friend struct FnSharedA8;
@@ -210,11 +219,16 @@ public:
         tmp = std::make_unique<Device<T>>(need);
         return tmp->p;
     }
-    mutable std::unique_ptr<Device<uint8_t>> gpu_embd_q5k_;
+    mutable std::unique_ptr<Device<uint8_t>> gpu_embd_;
     mutable int gpu_embd_vocab_ = 0;
+    mutable uint32_t gpu_embd_type_ = 0;
     mutable void * ple_host_reg_ = nullptr;
+    mutable size_t ple_host_reg_bytes_ = 0;
+    mutable tqllm::os::MappedFile::SharedPages ple_host_pages_;  // what ple_host_reg_ pins
+    mutable const MappedGguf * ple_reg_file_ = nullptr;
     mutable void * ple_host_alloc_ = nullptr;
-    mutable const uint8_t * ple_dev_iq4nl_ = nullptr;
+    mutable const uint8_t * ple_dev_ = nullptr;
+    mutable uint32_t ple_type_ = 0;
     mutable std::unique_ptr<Device<uint64_t>> ple_hash_dev_;
     mutable tqllm_cuda::PleHashDevice ple_hash_cfg_{};
     mutable cublasHandle_t blas_ = nullptr;
@@ -297,13 +311,11 @@ public:
         if (ple_host_reg_ || ple_host_alloc_) cudaDeviceSynchronize();
         if (ple_host_reg_) {
             cudaHostUnregister(ple_host_reg_);
-            ple_host_reg_ = nullptr;
+            tqllm::unnote_registered_file_bytes(ple_host_reg_bytes_);
+            ple_host_reg_ = nullptr; ple_host_reg_bytes_ = 0; ple_reg_file_ = nullptr; ple_host_pages_ = {};
         }
-        if (ple_host_alloc_) {
-            cudaFreeHost(ple_host_alloc_);
-            ple_host_alloc_ = nullptr;
-        }
-        ple_dev_iq4nl_ = nullptr;
+        if (ple_host_alloc_) { cudaFreeHost(ple_host_alloc_); ple_host_alloc_ = nullptr; }
+        ple_dev_ = nullptr; ple_type_ = 0;
     }
     Checkpoint(int argc, char ** argv, bool load_folder_mtp = false) {
         std::set<int> parts; int expected = 0;
@@ -1053,107 +1065,18 @@ public:
         if (!draft_vocab_dev_) (void) draft_head_resident();
         return draft_vocab_dev_ ? draft_vocab_dev_->p : nullptr;
     }
-    const uint8_t * gpu_embd_q5k() const { return gpu_embd_q5k_ ? gpu_embd_q5k_->p : nullptr; }
+    const uint8_t * gpu_embd() const { return gpu_embd_ ? gpu_embd_->p : nullptr; }
+    size_t gpu_embd_bytes() const { return gpu_embd_ ? gpu_embd_->count : 0; }
+    uint32_t gpu_embd_type() const { return gpu_embd_type_; }
     int gpu_embd_vocab() const { return gpu_embd_vocab_; }
-    const uint8_t * gpu_ple_iq4nl() const { return ple_dev_iq4nl_; }
+    const uint8_t * gpu_ple() const { return ple_dev_; }
+    size_t gpu_ple_registered_bytes() const { return ple_host_reg_bytes_; }
+    uint32_t gpu_ple_type() const { return ple_type_; }
     const tqllm_cuda::PleHashDevice & gpu_ple_hash() const { return ple_hash_cfg_; }
-    void prepare_gpu_ple() const {
-        if (ple_dev_iq4nl_ || !resident || exact_f32() || !has_tensor("per_layer_token_embd.weight")) return;
-        const auto & f = file("per_layer_token_embd.weight");
-        if (f.folder() || !f.is_warmed("per_layer_token_embd.weight")) return;
-        const auto & t = f.file().tensors.at("per_layer_token_embd.weight");
-        if (t.type != GGML_IQ4_NL || t.ne.size() != 2 || int(t.ne[0]) != config.ple_dim || (config.ple_dim % 32)) return;
-        if (config.ple.ngram < 2 || config.ple.ngram > tqllm_cuda::kMaxPleNgram || config.ple.heads_per_ngram <= 0) return;
-        const int num_heads = (config.ple.ngram - 1) * config.ple.heads_per_ngram;
-        if (num_heads * config.ple_dim != config.hidden) return;
-        const auto v = f.tensor("per_layer_token_embd.weight");
-        const long ps = sysconf(_SC_PAGESIZE);
-        const size_t page = ps > 0 ? size_t(ps) : size_t(4096);
-        const uintptr_t ptr = uintptr_t(v.data);
-        const uintptr_t lo = ptr & ~(page - 1);
-        const uintptr_t hi = (ptr + v.size + page - 1) & ~(page - 1);
-        void * dev_ptr = nullptr;
-        if (cudaHostRegister(reinterpret_cast<void *>(lo), hi - lo, cudaHostRegisterMapped) == cudaSuccess) {
-            void * dev_lo = nullptr;
-            if (cudaHostGetDevicePointer(&dev_lo, reinterpret_cast<void *>(lo), 0) == cudaSuccess && dev_lo) {
-                ple_host_reg_ = reinterpret_cast<void *>(lo);
-                dev_ptr = static_cast<uint8_t *>(dev_lo) + (ptr - lo);
-            } else {
-                cudaGetLastError();
-                cudaHostUnregister(reinterpret_cast<void *>(lo));
-            }
-        } else {
-            cudaGetLastError();
-        }
-        if (!dev_ptr) {
-            const char * env = std::getenv("TQFN_GPU_PLE");
-            if (env && std::atoi(env) == 0) return;
-            std::ifstream mi("/proc/meminfo");
-            const std::string text((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
-            const size_t avail = tqllm::host_available_bytes(text);
-            if (avail < v.size + (size_t(32) << 30)) {
-                if (tqllm::debug_on("graphs") || tqllm::debug_on("mem"))
-                    std::fprintf(stderr, "tqllm: PLE gpu copy skipped (%.1f GB avail); using host gather\n", avail / 1e9);
-                return;
-            }
-            void * hp = nullptr;
-            if (cudaHostAlloc(&hp, v.size, cudaHostAllocMapped) != cudaSuccess || !hp) {
-                cudaGetLastError();
-                return;
-            }
-            const int nt = 8;
-            std::vector<std::thread> th;
-            th.reserve(nt);
-            for (int i = 0; i < nt; ++i) {
-                const size_t b = (v.size * size_t(i)) / size_t(nt);
-                const size_t e = (v.size * size_t(i + 1)) / size_t(nt);
-                th.emplace_back([&, b, e] { std::memcpy(static_cast<char *>(hp) + b, v.data + b, e - b); });
-            }
-            for (auto & t_h : th) t_h.join();
-            void * dp = nullptr;
-            if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || !dp) {
-                cudaGetLastError();
-                cudaFreeHost(hp);
-                return;
-            }
-            ple_host_alloc_ = hp;
-            dev_ptr = dp;
-        }
-        PersistentAlloc keep;
-        const size_t m_sz = config.ple.multipliers.size();
-        const size_t o_sz = config.ple.offsets.size();
-        const size_t v_sz = config.ple.vocab_sizes.size();
-        auto hbuf = std::make_unique<Device<uint64_t>>(m_sz + o_sz + v_sz);
-        std::vector<uint64_t> flat;
-        flat.reserve(m_sz + o_sz + v_sz);
-        flat.insert(flat.end(), config.ple.multipliers.begin(), config.ple.multipliers.end());
-        flat.insert(flat.end(), config.ple.offsets.begin(), config.ple.offsets.end());
-        flat.insert(flat.end(), config.ple.vocab_sizes.begin(), config.ple.vocab_sizes.end());
-        hbuf->put(flat);
-        ple_hash_dev_ = std::move(hbuf);
-        ple_hash_cfg_.ngram = config.ple.ngram;
-        ple_hash_cfg_.heads_per_ngram = config.ple.heads_per_ngram;
-        ple_hash_cfg_.eos = config.ple.eos;
-        ple_hash_cfg_.ple_dim = config.ple_dim;
-        ple_hash_cfg_.multipliers = ple_hash_dev_->p;
-        ple_hash_cfg_.offsets = ple_hash_dev_->p + m_sz;
-        ple_hash_cfg_.vocab_sizes = ple_hash_dev_->p + m_sz + o_sz;
-        ple_dev_iq4nl_ = static_cast<const uint8_t *>(dev_ptr);
-        std::fprintf(stderr, "tqllm: per-layer token embedding mapped to device (%.1f GB)\n", double(v.size) / 1e9);
-    }
-    void prepare_gpu_embd(size_t keep_free = 0) const {
-        if (gpu_embd_q5k_ || !resident || exact_f32() || (config.hidden % 256) || !has_tensor("token_embd.weight")) return;
-        const auto & f = file("token_embd.weight"); const auto & t = f.file().tensors.at("token_embd.weight");
-        if (t.type != GGML_Q5_K || t.ne.size() < 2 || int(t.ne[0]) != config.hidden) return;
-        const auto raw = f.tensor("token_embd.weight");
-        if (tqllm::device_free_bytes() <= raw.size + std::max(keep_free, size_t(1024) << 20)) return;
-        PersistentAlloc keep;
-        auto buf = std::make_unique<Device<uint8_t>>(raw.size);
-        ck(cudaMemcpy(buf->p, raw.data, raw.size, cudaMemcpyHostToDevice));
-        gpu_embd_q5k_ = std::move(buf);
-        gpu_embd_vocab_ = int(t.ne[1]);
-    }
-    std::unique_ptr<DraftHeadU4h> pack_verify_u4h(int nr_total, const std::vector<int> * ids, bool use_k3) const {
+    inline void prepare_gpu_ple(size_t keep_host = size_t(tqllm::flashnext::kHostTierDecodeReserve)) const;
+    inline void prepare_gpu_embd(size_t keep_free = 0) const;
+    inline size_t release_gpu_embd() const;
+    std::unique_ptr<DraftHeadU4h> pack_verify_u4h(int nr_total, const std::vector<int> * ids, bool use_k3, size_t keep_free = 0) const {
         const auto & f = file("output.weight"); const auto & t = f.file().tensors.at("output.weight");
         const int V = int(t.ne[1]), H = config.hidden;
         const auto raw = f.tensor("output.weight");
@@ -1161,8 +1084,9 @@ public:
         const int alloc_rows = (nr_total + 15) / 16 * 16;
         const size_t wbytes = use_k3 ? size_t(alloc_rows) * (H / 256) * 96 : size_t(alloc_rows) * (H / 2);
         const size_t abytes = use_k3 ? size_t(alloc_rows) * (H / 256) * 20 : size_t(alloc_rows) * (H / 32) * sizeof(__half2);
-        const size_t need = wbytes + abytes + (size_t(1024) << 20);
-        if (tqllm::device_free_bytes() <= need) return nullptr;
+        const size_t keep = std::max(keep_free, size_t(1024) << 20);
+        const size_t fr = tqllm::device_free_bytes();
+        if (fr <= keep || fr - keep < wbytes + abytes) return nullptr;
         const int chunk = std::min(nr_total, 32768);
         auto du = std::make_unique<DraftHeadU4h>();
         du->rows = nr_total;
@@ -1214,7 +1138,7 @@ public:
         ck(cudaDeviceSynchronize());
         return du;
     }
-    void prepare_verify_head() const {
+    void prepare_verify_head(size_t keep_free = 0) const {
         if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || !tqllm::has_mma_m16n8()) return;
         if (config.hidden % 256) return;
         const auto & f = file("output.weight"); const auto & t = f.file().tensors.at("output.weight");
@@ -1224,8 +1148,8 @@ public:
         const char * env = std::getenv("TQFN_VERIFY_HEAD");
         if (env && std::string_view(env) == "0") return;
         const bool use_k3 = !env || std::string_view(env) != "u4h";
-        if (use_k3) { if (!dfl_verify_k3_) dfl_verify_k3_ = pack_verify_u4h(V, nullptr, true); }
-        else { if (!dfl_head_u4h_) dfl_head_u4h_ = pack_verify_u4h(V, nullptr, false); }
+        if (use_k3) { if (!dfl_verify_k3_) dfl_verify_k3_ = pack_verify_u4h(V, nullptr, true, keep_free); }
+        else { if (!dfl_head_u4h_) dfl_head_u4h_ = pack_verify_u4h(V, nullptr, false, keep_free); }
     }
     size_t verify_head_bytes() const {
         if (!dfl_verify_k3_) return 0;
@@ -1993,4 +1917,5 @@ inline std::vector<float> bf16_values(const Device<__nv_bfloat16> & device) {
     const auto raw = device.get(); std::vector<float> result(raw.size());
     for (size_t i = 0; i < raw.size(); ++i) result[i] = __bfloat162float(raw[i]); return result;
 }
+#include "fn_checkpoint_gpu_tables.hpp"
 #include "fn_moe_a8.hpp"
