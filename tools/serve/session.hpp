@@ -502,6 +502,9 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 // llama.cpp names first (reasoning_budget_tokens; thinking_budget_tokens is its Anthropic-style name), then ours
                 for (const char * key : {"reasoning_budget_tokens", "thinking_budget_tokens", "thinking_budget", "reasoning_budget"})
                     if (const auto * b = src->get(key); b && b->kind == tqllm::Json::Number && b->num >= -1) {
+                        if (b->num > std::numeric_limits<int32_t>::max()) {
+                            req.error = std::string("\"") + key + "\" must be at most 2147483647"; return req;
+                        }
                         req.thinking_budget = static_cast<int32_t>(b->num);
                         req.budget_set = true;
                         break;
