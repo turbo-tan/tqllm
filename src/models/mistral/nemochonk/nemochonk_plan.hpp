@@ -1246,6 +1246,60 @@ inline size_t nemochonk_cold_host_tier_target_bytes(size_t total_experts_bytes, 
                : total_experts_bytes;
 }
 
+// Chunks of the RAM tier that hold every expert without a VRAM slot, each expert size in its own blocks. `block_bytes`: one
+// expert of each layer in the tier, `per_chunk`: the blocks of the layer's size in one chunk. INT_MAX: a size has no block.
+inline int nemochonk_tier_need_chunks(const std::vector<size_t> & block_bytes, const std::vector<int> & per_chunk,
+                                      const std::vector<int> & vram_slots, int n_expert) {
+    size_t need = 0;
+    for (size_t l = 0; l < block_bytes.size(); ++l) {
+        size_t missing = 0;  // over all layers of this size
+        for (size_t k = 0; k < block_bytes.size(); ++k)
+            if (block_bytes[k] && block_bytes[k] == block_bytes[l]) missing += size_t(std::max(0, n_expert - vram_slots[k]));
+        if (!missing) continue;
+        if (per_chunk[l] <= 0) return std::numeric_limits<int>::max();
+        need = std::max(need, (missing + size_t(per_chunk[l]) - 1) / size_t(per_chunk[l]));
+    }
+    return int(std::min(need, size_t(std::numeric_limits<int>::max())));
+}
+
+// The RAM tier of one GPU for a file whose experts need more than 60 % of the RAM (#382). It was planned for all of the
+// experts, so those in VRAM were pinned again. It is cut to the chunks the missing experts need plus one, and at least the
+// tier's minimum. `splits`: ways to split a chunk between the expert sizes, first the one in use; the one that needs the
+// fewest chunks is taken. When the missing experts do not fit in `chunks`, nothing changes.
+struct NemoChonkTierSplit {
+    int need = std::numeric_limits<int>::max();  // chunks that hold every missing expert
+    int min_chunks = 0;                          // smallest useful tier with this split
+};
+struct NemoChonkTierCut {
+    int chunks = 0;
+    bool holds_all = false;  // every missing expert has a block
+    size_t split = 0;
+};
+inline NemoChonkTierCut nemochonk_cut_tier(int chunks, const std::vector<NemoChonkTierSplit> & splits) {
+    NemoChonkTierCut out{chunks, false, 0};
+    int fewest = std::numeric_limits<int>::max();
+    for (size_t k = 0; k < splits.size(); ++k) {
+        const auto & s = splits[k];
+        if (s.need > chunks || s.min_chunks > chunks) continue;
+        const int want = std::max(s.need + 1, s.min_chunks);
+        if (want < fewest) { fewest = want; out = {std::min(chunks, want), true, k}; }
+    }
+    return out;
+}
+
+// The start line that says how much RAM is pinned, for what, and which setting changes it.
+inline std::string nemochonk_ram_line(size_t pinned_bytes, size_t missing_bytes) {
+    const auto gib = [](size_t b) {
+        char t[32];
+        std::snprintf(t, sizeof t, "%.1f GiB", double(b) / double(size_t(1) << 30));
+        return std::string(t);
+    };
+    if (!missing_bytes) return "RAM: nothing pinned for experts, all of them are in VRAM";
+    if (!pinned_bytes) return "RAM: nothing pinned for experts, the " + gib(missing_bytes) + " not in VRAM are read from the file";
+    return "RAM: up to " + gib(pinned_bytes) + " pinned for the " + gib(missing_bytes) +
+           " of experts not in VRAM at full context (TQLLM_HOST_TIER=N caps it at N GiB, =off pins none)";
+}
+
 // Static routing-frequency expert ranking for startup hot-VRAM pre-warming and cold-HostTier pre-population:
 // evaluates the upper (1 - K/E) Gaussian order-statistic score of `route_sigmoid_topk` under unit-RMS activations.
 inline std::vector<int> nemochonk_static_expert_order(const float * router_bias, const float * router_row_l2,
