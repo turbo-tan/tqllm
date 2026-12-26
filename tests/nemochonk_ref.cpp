@@ -9,6 +9,7 @@
 #include "nemochonk_plan.hpp"
 #include "nemochonk_test_util.hpp"
 #include "os_file.hpp"
+#include "test_port.hpp"
 
 #ifdef NEMOCHONK_TEST_CUDA
 #include "device_cap.h"
@@ -1019,7 +1020,7 @@ void test_cuda_parity_for(const std::string & label, const std::filesystem::path
         // 6. 2-GPU --split layer parity over real NCCL / TpComm when 2+ GPUs are present!
         int ndev = 0;
         if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2) {
-            const int port = 25500 + int(os::process_id() % 3000) + (label == "maya-gguf" ? 1 : label == "native-hf" ? 2 : 0);
+            const int port = test_port();
             auto open_split = [&](int rank) {
                 EngineOptions sopt;
                 sopt.split_layers = true;
@@ -1054,7 +1055,7 @@ void test_cuda_parity_for(const std::string & label, const std::filesystem::path
 
             // 6b. Rank-0 first_token_hook exception during 2-GPU generate_spec must tear down peer cleanly (no deadlock).
             if (label == "llama.cpp-gguf") {
-                const int port2 = port + 100;
+                const int port2 = test_port();
                 auto open_split2 = [&](int rank) {
                     EngineOptions sopt;
                     sopt.split_layers = true;
@@ -1214,7 +1215,7 @@ void test_cuda_mtp_parity(const std::string & label, const std::filesystem::path
     // 2-GPU --split layer --mtp parity over real NCCL
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2) {
-        const int port = 26000 + int(os::process_id() % 3000) + (label == "maya-gguf" ? 1 : label == "native-hf" ? 2 : 0);
+        const int port = test_port();
         auto open_split = [&](int rank) {
             EngineOptions sopt;
             sopt.split_layers = true;
@@ -1323,7 +1324,7 @@ void test_cuda_prompt_images_parity(const std::filesystem::path & path) {
     // 2-GPU --split layer --mtp with prompt images (rank 0 relays mm_img to rank 1 via NCCL for MTP prefill!).
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2) {
-        const int port = 27800 + int(os::process_id() % 2000);
+        const int port = test_port();
         auto open_split = [&](int rank) {
             EngineOptions sopt;
             sopt.split_layers = true;
@@ -1523,7 +1524,7 @@ void test_cuda_prefix_reuse_parity(const std::filesystem::path & hf_mtp_dir, con
             Model m(dir.string(), "", kCtx, 1, opt);
             run_body(m);
         } else {
-            const int port = 28200 + int(os::process_id() % 1500) + (use_mtp ? 1 : 0);
+            const int port = test_port();
             auto open_split = [&](int rank) {
                 EngineOptions sopt;
                 sopt.split_layers = true;
@@ -1785,6 +1786,29 @@ void test_cuda_vision_memory_loans(const std::filesystem::path & hf_dir) {
 }  // namespace
 
 int main() {
+    {   // the 2-GPU parts below must not take a port that another program listens on
+        const int busy = test_port();
+        const sock::fd_t held = sock::tcp();
+        sock::reuse(held);  // as the engine's own listener
+        CHECK(held != sock::kBad && sock::bind_listen(held, busy, 1));
+        const int other = test_port_from(busy);
+        CHECK(other != busy && other >= 20000 && other < 32768);
+#ifdef __linux__  // the port of a connection that this side closed first stays taken for a minute (TIME_WAIT)
+        const sock::fd_t client = sock::tcp();
+        CHECK(sock::connect(client, "127.0.0.1", busy));
+        const sock::fd_t served = sock::accept(held);
+        CHECK(served != sock::kBad);
+        sock::close(served);
+        char byte;
+        CHECK(sock::recv_some(client, &byte, 1) == 0);
+        sock::close(client);
+#endif
+        sock::close(held);
+#ifdef __linux__
+        CHECK(test_port_from(busy) != busy);
+#endif
+        CHECK(test_port() != busy);  // another port for each call
+    }
 #ifdef NEMOCHONK_TEST_CUDA
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) return 77;
