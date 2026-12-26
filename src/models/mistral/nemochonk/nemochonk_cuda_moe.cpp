@@ -1447,7 +1447,10 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
 
 void NemoChonkCuda::capture_moe_inputs(const NemoChonkLayer & w, const float * lat, const int * ids, const float * weights, int n) {
     const ptrdiff_t at = &w - local.data();
-    if (at < 0 || at >= ptrdiff_t(local.size()) || !moe_dump->wants(lo + int(at))) return;
+    const bool head = &w == &mtp.layer;
+    if (!head && (at < 0 || at >= ptrdiff_t(local.size()))) return;
+    const int layer = head ? cfg.n_layer : lo + int(at);
+    if (!moe_dump->wants(layer)) return;
     const size_t picks = size_t(n) * size_t(cfg.n_expert_used), values = size_t(n) * size_t(cfg.moe_latent_dim);
     std::vector<float> x(values), wh(picks);
     std::vector<int32_t> ih(picks);
@@ -1457,7 +1460,7 @@ void NemoChonkCuda::capture_moe_inputs(const NemoChonkLayer & w, const float * l
     synchronize();
     std::vector<__half> xh(values);
     for (size_t i = 0; i < values; ++i) xh[i] = __float2half_rn(x[i]);
-    moe_dump->write(lo + int(at), n, cfg.moe_latent_dim, cfg.n_expert_used, xh.data(), ih.data(), wh.data(), nullptr);
+    moe_dump->write(layer, n, cfg.moe_latent_dim, cfg.n_expert_used, xh.data(), ih.data(), wh.data(), nullptr);
 }
 
 // Unified Shortcut-MoE block (decode n == 1, verify n = 2..8, and chunked prefill n = 1..1024).
