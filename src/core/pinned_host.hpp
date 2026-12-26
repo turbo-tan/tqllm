@@ -16,8 +16,9 @@ namespace tqllm {
 // What the user reads when nothing could be given back. The server's queue knows a memory fault by its first words.
 inline std::string pin_refused_text(size_t bytes, bool wsl) {
     const size_t mb = (bytes + (size_t(1) << 20) - 1) >> 20;
-    return "out of memory: this PC does not let the server hold " + std::to_string(mb) + " MB more of its RAM for the graphics card" +
-           (wsl ? " (WSL 2 allows only part of the RAM)" : "") + ". Start with a smaller --context, or free some RAM.";
+    return "out of memory: the system did not let the server pin " + std::to_string(mb) + " MB more of the RAM for the graphics card" +
+           (wsl ? " (WSL 2 gives only part of the RAM, to all programs together)" : "") +
+           ". Close other programs that use the card, or start with a smaller --context.";
 }
 
 // Who can give pinned memory back. fn(bytes): bytes given back, 0 when none can go now.
