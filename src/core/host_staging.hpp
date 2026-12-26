@@ -2,6 +2,7 @@
 // Pinned host memory the card copies from and to, and the fences that say when it may be touched again. Each engine kept a
 // pointer, a size, an event and a "pending" flag per block and freed them by hand; here the block knows all four.
 #include <cuda_runtime.h>
+#include "pinned_host_cuda.hpp"
 
 #include <algorithm>
 #include <array>
@@ -122,16 +123,16 @@ class PinnedArray {
         if (p_) (void)cudaFreeHost(p_);
         p_ = nullptr; n_ = 0;
     }
-    bool try_reserve(size_t n) noexcept { return grow(n) == cudaSuccess; }
-    T * reserve(size_t n, const char * what) { staging_check(grow(n), what); return p_; }
+    bool try_reserve(size_t n) noexcept { return grow(n, true) == cudaSuccess; }
+    T * reserve(size_t n, const char * what) { staging_check(grow(n, false), what); return p_; }
 
   private:
-    cudaError_t grow(size_t n) noexcept {
+    cudaError_t grow(size_t n, bool quiet) noexcept {
         if (n <= n_) return cudaSuccess;
         reset();
         void * p = nullptr;
-        const cudaError_t e = cudaMallocHost(&p, n * sizeof(T));
-        if (e != cudaSuccess) { (void)cudaGetLastError(); return e; }
+        const cudaError_t e = pin_host(&p, n * sizeof(T), quiet);
+        if (e != cudaSuccess) return e;
         p_ = static_cast<T *>(p); n_ = n;
         return cudaSuccess;
     }

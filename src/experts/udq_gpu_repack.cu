@@ -1,4 +1,5 @@
 #include "udq_gpu_repack.cuh"
+#include "core/pinned_host_cuda.hpp"
 #include <cstdint>
 #include <limits>
 
@@ -259,8 +260,7 @@ bool UdqGpuRepackBuffer::ensure(size_t need, cudaStream_t up, cudaError_t & sync
             }
             host_bytes = 0;
             for (int h = 0; h < 2; ++h) {
-                if (cudaMallocHost(reinterpret_cast<void **>(&host[h]), need) != cudaSuccess) {
-                    cudaGetLastError();
+                if (tqllm::pin_host(reinterpret_cast<void **>(&host[h]), need, true) != cudaSuccess) {
                     for (int j = 0; j < h; ++j) { cudaFreeHost(host[j]); host[j] = nullptr; }
                     return false;
                 }

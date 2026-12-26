@@ -1,5 +1,6 @@
 // Flash-Next multi-sequence batched step and static CUDA graph cache.
 #include "fn_model.hpp"
+#include "core/pinned_host_cuda.hpp"
 #include "debug.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -53,7 +54,7 @@ struct FullMultiGraphs {
     int * h_toks_ptr() const { return h_in + kMaxSeqs * (1 + tqllm_cuda::kPleMetaInts); }
     void ensure_in() {
         if (!d_in) d_in = std::make_unique<Device<int>>(kInInts);
-        if (!h_in) ck(cudaHostAlloc(&h_in, size_t(kInInts) * sizeof(int), cudaHostAllocDefault));
+        if (!h_in) ck(tqllm::pin_host(reinterpret_cast<void **>(&h_in), size_t(kInInts) * sizeof(int)));
     }
     void clear() {
         if (!execs.empty()) cudaDeviceSynchronize();
@@ -387,11 +388,11 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
                     if (!gm.pp[p] || gm.pp[p]->count < size_t(FullMultiGraphs::kMaxN) * width)
                         gm.pp[p] = std::make_unique<Device<float>>(size_t(FullMultiGraphs::kMaxN) * width);
                 gm.ensure_in();
-                if (!use_gpu_embd && !gm.h_de) ck(cudaHostAlloc(&gm.h_de, size_t(FullMultiGraphs::kMaxN) * size_t(h) * sizeof(float), cudaHostAllocDefault));
+                if (!use_gpu_embd && !gm.h_de) ck(tqllm::pin_host(reinterpret_cast<void **>(&gm.h_de), size_t(FullMultiGraphs::kMaxN) * size_t(h) * sizeof(float)));
                 if (greedy_head) {
                     if (!gm.head_in || gm.head_in->count < size_t(FullMultiGraphs::kMaxN) * h) gm.head_in = std::make_unique<Device<__half>>(size_t(FullMultiGraphs::kMaxN) * h);
                     if (!gm.d_verify_ids) gm.d_verify_ids = std::make_unique<Device<uint32_t>>(FullMultiGraphs::kMaxN);
-                    if (!gm.h_verify_ids) ck(cudaHostAlloc(&gm.h_verify_ids, size_t(FullMultiGraphs::kMaxN) * sizeof(uint32_t), cudaHostAllocDefault));
+                    if (!gm.h_verify_ids) ck(tqllm::pin_host(reinterpret_cast<void **>(&gm.h_verify_ids), size_t(FullMultiGraphs::kMaxN) * sizeof(uint32_t)));
                     if (cp.head_argmax_uses_topk16()) {
                         const size_t scr_f = (tqllm_cuda::u4h_topk16_scratch_bytes(FullMultiGraphs::kMaxN) + 3) / 4;
                         if (!gm.head_scr || gm.head_scr->count < scr_f) gm.head_scr = std::make_unique<Device<float>>(scr_f);

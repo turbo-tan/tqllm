@@ -469,6 +469,23 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // a chat prompt (turn chunks) resumes only at a kept message start, never from the last reply's own state (live_)
     const bool chat_prompt = turns() && turn_prompt(prompt, f_.cp->run.im_start);
     bool chat = !held && chat_prompt;
+    // TQFN_KV_GROW_REPLY: the reply's rows past the first kReplyRows are mapped while it is written (grow_reply)
+    const size_t reserve = tqllm::flashnext::reply_reserve_rows(count, tqllm::flashnext::kv_grow_reply_on() && cur_imgs.empty());
+    const bool kv_host = kv_host_enabled(f_.cp.get());
+    const size_t kv_keep = size_t(fn_kv_host_keep(*f_.cp));
+    const bool need_mtp = f_.mtp_cache != nullptr && f_.drafts > 0 && !f_.cp->run.self_spec;
+    auto host_ram = [&](size_t rows, bool new_state) {  // this request's, on `rows` rows of state
+        const uint64_t ring_left = 2 * (f_.tier_ring_half - std::min<uint64_t>(f_.tier_ring_half, DecodeModel::stage().ring_half_bytes()));
+        const bool host_pages = kv_host && tqllm::flashnext::kv_vmm_pages(
+            tqllm::has_mma_m16n8(), std::max(rows, size_t(f_.kv_capacity_full)), kv_keep, 1, f_.cp->run.parallel && caching());
+        const uint64_t bf16 = 4 * uint64_t(f_.cp->attention_kvheads) * uint64_t(f_.cp->attention_dim);
+        const auto row = tqllm::flashnext::request_host_rows(f_.cp->count_attention_slots(true), f_.mem_shape.kv_pos_bytes ? f_.mem_shape.kv_pos_bytes : bf16,
+            need_mtp && f_.cp->run.head_here(), bf16, uint64_t(f_.cp->config.index_dim) * sizeof(float));
+        return tqllm::flashnext::request_host_ram(prompt.size(), count, rows, new_state, f_.tier_rows_per_token, f_.tier_kv_per_token,
+            kv_host ? kv_keep : 0, host_pages ? row.kv : 0, row.index, ring_left);
+    };
+    // the tier notes a refused buffer under this request, also before fit_tier or without it (a resumed conversation)
+    if (f_.tier) f_.tier_need = host_ram(std::min(size_t(slot_context()), prompt.size() + reserve + 16), true).keep;
     int P0 = 0;  // prompt positions [0, P0) come from this slot's last request
     bool verify_prefix = false;
     prepare([&] {
@@ -515,8 +532,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     }
     // a kept sequence has the capacity of the request that built it (cached_sequence_rows / multi_sequence_rows): a request
     // it does not hold grows it (kept_sequence_rows); only when the memory cannot hold that is the prompt read afresh
-    // TQFN_KV_GROW_REPLY: the reply's rows past the first kReplyRows are mapped while it is written (grow_reply)
-    const size_t reserve = tqllm::flashnext::reply_reserve_rows(count, tqllm::flashnext::kv_grow_reply_on() && cur_imgs.empty());
     const bool grow_prefix = P0 && !kept_sequence_fits(prompt.size(), reserve, size_t(S().model_->kv_capacity));
     if (P0 && (two_rank_single_slot || grow_prefix)) {
         int ok = 1;
@@ -557,8 +572,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (drop.block) S().drop_block();
     }
     S().snap_ = S().live_ = 0;  // set again once this prefill has completed
-    const bool kv_host = kv_host_enabled(f_.cp.get());
-    const size_t kv_keep = size_t(fn_kv_host_keep(*f_.cp));
     auto regrow_keep = [&](size_t rows_for_state) {
         const size_t base = f_.cp->run.small_card
             ? tqllm::flashnext::bank_tier_keep_bytes(true, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter)
@@ -607,22 +620,14 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: host K/V gather rows released: %.0f MB\n", fr / 1048576.0);
         }
     };
-    const bool need_mtp = f_.mtp_cache != nullptr && f_.drafts > 0 && !f_.cp->run.self_spec;
     // the expert tier in RAM makes room for this request's host buffers; false: they do not fit even so. The device is synced
     // here: no copy reads a chunk that goes. alone = false (another request runs): chunks are given back, none is added
     auto fit_host_ram = [&](bool alone) {
         if (!f_.tier || !f_.tier->chunks()) return true;
-        const uint64_t ring_left = 2 * (f_.tier_ring_half - std::min<uint64_t>(f_.tier_ring_half, DecodeModel::stage().ring_half_bytes()));
-        const bool host_pages = kv_host && tqllm::flashnext::kv_vmm_pages(
-            tqllm::has_mma_m16n8(), std::max(seq_rows, size_t(f_.kv_capacity_full)), kv_keep, 1, f_.cp->run.parallel && caching());
-        const uint64_t bf16 = 4 * uint64_t(f_.cp->attention_kvheads) * uint64_t(f_.cp->attention_dim);
-        const auto row = tqllm::flashnext::request_host_rows(f_.cp->count_attention_slots(true), f_.mem_shape.kv_pos_bytes ? f_.mem_shape.kv_pos_bytes : bf16,
-            need_mtp && f_.cp->run.head_here(), bf16, uint64_t(f_.cp->config.index_dim) * sizeof(float));
-        const auto ram = tqllm::flashnext::request_host_ram(prompt.size(), count, seq_rows, !reuse_model, f_.tier_rows_per_token, f_.tier_kv_per_token,
-            kv_host ? kv_keep : 0, host_pages ? row.kv : 0, row.index, ring_left);
+        const auto ram = host_ram(seq_rows, !reuse_model);
         ck(cudaDeviceSynchronize());
         // a prompt that does not fit even with every chunk given back leaves the running requests' experts where they are
-        const uint64_t most = alone ? 0 : tqllm::flashnext::most_host_ram(ram, uint64_t(f_.tier->attached_chunks()) * f_.tier->chunk_bytes(),
+        const uint64_t most = alone ? 0 : tqllm::flashnext::most_host_ram(ram, uint64_t(f_.tier->attached_chunks(f_.tier_fixed)) * f_.tier->chunk_bytes(),
             [&] { return f_.host_available(); }, [] { tqllm::reclaim_host_caches(); });
         const uint64_t available = alone || ram.fits(most) ? f_.fit_tier(ram.keep, alone) : most;
         if (alone || ram.fits(available)) return true;
@@ -1561,7 +1566,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             if (need_mtp && tqllm::flashnext::prefill_residuals_on_host(head, chunk) && f_.res_host_cap < size_t(P) * W) {
                 if (f_.res_host) ck(cudaFreeHost(f_.res_host));
                 f_.res_host = nullptr; f_.res_host_cap = 0;
-                ck(cudaMallocHost(reinterpret_cast<void **>(&f_.res_host), size_t(P) * W * sizeof(float)));
+                ck(tqllm::pin_host(reinterpret_cast<void **>(&f_.res_host), size_t(P) * W * sizeof(float)));
                 f_.res_host_cap = size_t(P) * W;
             }
         }

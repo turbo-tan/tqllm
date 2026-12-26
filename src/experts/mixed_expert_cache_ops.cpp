@@ -611,6 +611,7 @@ void MixedExpertCache::tier_before(cudaStream_t other) {
 void MixedExpertCache::tier_after(cudaEvent_t done) {
     auto & s = *state_; if (!s.tier) return;
     checked(cudaStreamWaitEvent(s.miss_stream ? s.miss_stream : s.stream, done, 0));
+    s.tier_epoch();  // the read is over with these copies: its blocks may be given back or used again after them
 }
 Mat MixedExpertCache::gate() const { if (state_->active < 0) throw std::logic_error("mixed cache: no active bank"); return state_->view(*state_->banks.at(state_->active), 0); }
 Mat MixedExpertCache::up() const { if (state_->active < 0) throw std::logic_error("mixed cache: no active bank"); return state_->view(*state_->banks.at(state_->active), 1); }
@@ -1021,12 +1022,12 @@ void MixedExpertCache::reserve_staging(int min_cap) {
     if (grow_host) {
         if (s.staging) cudaFreeHost(s.staging);
         s.staging = nullptr; s.staging_bytes = 0;
-        checked(cudaMallocHost(reinterpret_cast<void **>(&s.staging), need)); s.staging_bytes = need;
+        checked(pin_host(reinterpret_cast<void **>(&s.staging), need)); s.staging_bytes = need;
     }
     if (grow_alt) {
         if (s.staging_alt) cudaFreeHost(s.staging_alt);
         s.staging_alt = nullptr; s.staging_alt_bytes = 0;
-        checked(cudaMallocHost(reinterpret_cast<void **>(&s.staging_alt), need)); s.staging_alt_bytes = need;
+        checked(pin_host(reinterpret_cast<void **>(&s.staging_alt), need)); s.staging_alt_bytes = need;
     }
     if (grow_dev) {
         if (s.device_staging) { cudaFree(s.device_staging); s.device_staging = nullptr; s.device_staging_bytes = 0; }

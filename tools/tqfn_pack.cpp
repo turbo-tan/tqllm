@@ -10,7 +10,9 @@ int main(int argc, char ** argv) {
         const std::string out = argv[1];
         std::vector<char *> args{argv[0], argv[0]}; for (int i = 2; i < argc; ++i) args.push_back(argv[i]);
         Checkpoint checkpoint(int(args.size()), args.data()); const auto & c = checkpoint.config;
-        const auto pe = build_packed(checkpoint, std::max(4, std::min(32, int(std::thread::hardware_concurrency()))));
+        auto layout = pack_layout(checkpoint);
+        char * host = nullptr; ck(cudaMallocHost(reinterpret_cast<void **>(&host), layout.bytes));
+        const auto pe = build_packed(checkpoint, std::max(4, std::min(32, int(std::thread::hardware_concurrency()))), std::move(layout), host);
         FILE * f = std::fopen(out.c_str(), "wb"); require(f, "cannot create " + out);
         std::fwrite(pe.tiled ? "TQFNEXPT" : "TQFNEXP1", 1, 8, f); int32_t dims[2] = {c.layers, c.experts}; std::fwrite(dims, 4, 2, f);
         for (int l = 0; l < c.layers; ++l) std::fwrite(pe.sizes[l].data(), 8, 6, f);
