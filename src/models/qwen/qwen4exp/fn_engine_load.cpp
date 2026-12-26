@@ -38,21 +38,22 @@ std::array<ExpertPayload,3> mapped_cold_payload(FnServe & f,int layer,int expert
 // at np 32 x 2 rows, ~32.1 MB a row; a 31 MB row filled the arena to its last MB) and the rows of a batched decode step
 // (kBatchRowsMax, decode_rules.hpp): no step's temporaries spill out of the arena
 constexpr int kArenaRowMb = 34, kArenaRowsMax = tqllm::flashnext::kBatchRowsMax;
-void FnServe::fit_tier(uint64_t need) {
-    if (!tier || !tier->chunks()) return;
-    auto avail_now = [] {
-        std::ifstream mi("/proc/meminfo");
-        const std::string t((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
-        return uint64_t(tqllm::host_available_bytes(t));
-    };
-    if (avail_now() < need) tqllm::reclaim_host_caches();
+uint64_t FnServe::host_available() {
+    std::ifstream mi("/proc/meminfo");
+    const std::string t((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
+    return uint64_t(tqllm::host_available_bytes(t));
+}
+uint64_t FnServe::fit_tier(uint64_t need, bool attach) {
+    if (!tier || !tier->chunks()) return host_available();
+    if (host_available() < need) tqllm::reclaim_host_caches();
     const int before = tier->attached_chunks();
     const int now = tqllm::fit_tier_chunks(*tier, need,
-        avail_now,
+        host_available,
         [](size_t bytes) -> char * { char * m = nullptr; if (cudaMallocHost(reinterpret_cast<void **>(&m), bytes) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; } return m; },
-        [](char * m) { if (m) ck(cudaFreeHost(m)); });
+        [](char * m) { if (m) ck(cudaFreeHost(m)); }, attach);
     if (now != before)
         std::fprintf(stderr, "tqllm: host expert tier: elastic chunks %d -> %d (%.1f GB kept available)\n", before, now, need / 1e9);
+    return host_available();
 }
 
 FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context, int nslots, const FnConfig & options) : context_(context), slots_(size_t(std::max(1, nslots))) {

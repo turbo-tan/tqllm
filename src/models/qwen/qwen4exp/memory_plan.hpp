@@ -6,6 +6,7 @@
 #include "models/qwen/qwen4exp/decode_rules.hpp"
 #include "models/qwen/qwen4exp/prefill_plan.hpp"
 #include "experts/expert_bank_plan.hpp"
+#include "core/device_free.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
@@ -590,6 +591,28 @@ inline int fit_max_slots(const ContextKeep & k, size_t free_after_banks, bool sl
     const size_t per_slot = bank_bytes / size_t(std::max(1, slots));
     const int drop = per_slot ? int((k.state + k.reserve - free_after_banks + per_slot - 1) / per_slot) : slots;
     return std::max(0, slots - drop);
+}
+
+// Host RAM of a request that starts a new sequence. keep: what the expert tier leaves available for it (a prompt past
+// kLongPromptHost also keeps its rows and K/V tail). start: what its K/V pages and the indexer's keys take layer by layer
+// in the first chunk; every layer's keys ask for kHostRamKeep left over (qsa_host_pool.hpp), so a prompt with less than
+// start + kHostRamKeep available fails after some of its layers (32 GB RAM, --np 2, 91K beside a running reply).
+struct RequestHostRam {
+    uint64_t keep = 0, start = 0;
+    bool fits(uint64_t available) const { return !start || !available || available >= start + tqllm::kHostRamKeep; }  // 0: not known
+};
+constexpr size_t kLongPromptHost = 16384;
+// kv_keep: positions whose K/V stays on the device (0: all). kv_host_row, index_row: bytes of one sequence row on the host,
+// all attention layers. new_state: the K/V is allocated for this request. ring: what the prefill stream ring still lacks
+inline RequestHostRam request_host_ram(size_t prompt, size_t count, size_t seq_rows, bool new_state, uint64_t rows_per_token,
+                                       uint64_t kv_per_token, uint64_t kv_keep, uint64_t kv_host_row, uint64_t index_row, uint64_t ring) {
+    const bool long_prompt = prompt > kLongPromptHost;
+    const uint64_t tokens = uint64_t(prompt + count), prompt_host = prompt_host_bytes(tokens, rows_per_token, kv_per_token, kv_keep);
+    RequestHostRam r;
+    const uint64_t own = new_state ? sequence_host_bytes(seq_rows, kv_host_row, index_row, long_prompt ? prompt_host - tokens * rows_per_token : 0) : 0;
+    r.keep = host_tier_keep(long_prompt, prompt_host) + own + ring;
+    r.start = new_state ? sequence_host_bytes(seq_rows, kv_host_row, index_row, 0) : 0;
+    return r;
 }
 
 }  // namespace tqllm::flashnext
