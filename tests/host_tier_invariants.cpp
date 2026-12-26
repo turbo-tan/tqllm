@@ -181,7 +181,7 @@ int main() {
                 const int n = tqllm::fit_tier_chunks(t.t, need, available, alloc, release);
                 check(n == t.t.attached_chunks() && uint64_t(n) * chunk == taken, t.what + ": attached chunks are the memory taken");
                 check(n == 0 || available() >= need, t.what + ": the RAM a prompt needs is not left available");
-                check(n == 9 || available() < need + chunk, t.what + ": a chunk that fits was not used");
+                check(n == 9 || available() < need + chunk || t.t.missing_bytes() < chunk, t.what + ": a chunk that fits was not used");
                 const int l = int(rng() % 40);
                 check(t.layer_call(l, int(rng() % uint64_t(s.experts))), t.what + ": a layer finds its blocks with chunks coming and going");
             }

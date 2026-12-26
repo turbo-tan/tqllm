@@ -1253,6 +1253,12 @@ public:
         const auto & c = cls(layer);
         return (c.index.active() - c.index.resident()) + c.index.releasable();
     }
+    // bytes of the experts the tier has no block for: what one more chunk could hold of use
+    size_t missing_bytes() const {
+        size_t n = 0;
+        for (const auto & c : classes_) n += size_t(std::max(0, c->layer_count * experts_ - c->index.active())) * c->bytes;
+        return n;
+    }
     int resident() const { int n = 0; for (const auto & c : classes_) n += c->index.resident(); return n; }
     // Backing slot bytes in pinned RAM (`c->bytes`, >= payload `layer_bytes` under class coalescing);
     // I/O counters in `stats()` report exact payload bytes (`layer_bytes_`).
@@ -1644,7 +1650,8 @@ private:
 };
 
 // The tier's elastic chunks follow the RAM left available (decode_rules.hpp host_tier_keep): chunks are detached (their
-// memory freed) until `need` bytes are available, then detached chunks attached again while one more still leaves `need`.
+// memory freed) until `need` bytes are available, then detached chunks attached again while one more still leaves `need` and
+// the experts without a block would fill it (pinning a chunk takes 2 s in WSL 2, inside the request).
 // The caller has drained every copy (device sync) and holds no tier pins. attach = false: chunks are only given back (a
 // prompt beside a running reply). most: never more than this many (what give_back_chunk left when the system refused pinned
 // memory): chunks a smaller request took again go. fixed: the first chunks belong to the tier's own size (attach_fixed) and do not go for RAM. Returns the chunks attached.
@@ -1656,7 +1663,7 @@ inline int fit_tier_chunks(HostExpertTier & tier, uint64_t need, Available avail
         if (tier.attached(k)) release(tier.detach(k));
     for (int k = 0; attach && k < tier.chunks() && tier.attached_chunks() < most; ++k) {
         if (tier.attached(k)) continue;
-        if (available() < need + tier.chunk_bytes()) break;
+        if (tier.missing_bytes() < tier.chunk_bytes() || available() < need + tier.chunk_bytes()) break;
         char * m = alloc(tier.chunk_bytes()); if (!m) break;
         tier.attach(k, m);
     }

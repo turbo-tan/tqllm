@@ -206,6 +206,16 @@ static void fit_chunks() {
     require(fit_tier_chunks(tier, 3000, available, alloc, release) == 0 && avail == 3500, "T10: a larger need detaches the rest");
     avail = 100;
     require(fit_tier_chunks(tier, 500, available, alloc, release) == 0, "T10: nothing to detach, nothing attached");
+    // 64 experts of 100 bytes, 1,000-byte chunks: a chunk is attached only while the experts without a block fill it
+    for (const int held : {53, 54, 55, 60, 64}) {
+        std::vector<char> most(size_t(held) * 100);
+        HostExpertTier full(1, 64, sizes, most.data(), most.size(), [](int, int e, char * d) { std::memset(d, e, 100); }, 1, 1000, 3);
+        avail = 100000; allocs = 0;
+        require(full.missing_bytes() == size_t(64 - held) * 100, "T10: the bytes without a block");
+        require(fit_tier_chunks(full, 500, available, alloc, release) == (held <= 54 ? 1 : 0) && allocs == (held <= 54 ? 1 : 0),
+                "T10: " + std::to_string(held) + " of 64 experts held");
+        (void) fit_tier_chunks(full, 1000000, available, alloc, release);
+    }
 }
 
 // T11 warm_tier fills every free block, each layer its class's share, reading each expert once and evicting nothing
