@@ -1550,11 +1550,11 @@ void bench_422b_prefill_shapes() {
         }
         {
             std::vector<int> c(S);
-            for (int s = 0; s < S; ++s) c[s] = 33 + (s % 16);       // 33..48 (rests > 32 -> wide128)
+            for (int s = 0; s < S; ++s) c[s] = 33 + (s % 16);       // 33..48 (rests <= 64 -> Narrow32)
             cases.push_back({"tail_40x(33..48)", std::move(c)});
         }
         {
-            std::vector<int> c(S, 33);                              // exact rem==33 boundary
+            std::vector<int> c(S, 33);                              // short tail rem==33 -> Narrow32
             cases.push_back({"tail_40x33", std::move(c)});
         }
         const bool has_wide128 = tqllm::has_mma_m16n8() && tqllm_dev::smem_optin() >= size_t(68608u);

@@ -78,12 +78,15 @@ int main() {
             !eq_sp(v2_split_slot_tiles(128, false), 0, 4, 0) || !eq_sp(v2_split_slot_tiles(257, false), 0, 9, 0) ||
             v2_split_slot_tiles(i64_max, false).narrow != (i64_max - 1) / 32 + 1 ||
             !eq_sp(v2_split_slot_tiles(0, true), 0, 0, 0) || !eq_sp(v2_split_slot_tiles(1, true), 0, 1, 0) ||
-            !eq_sp(v2_split_slot_tiles(32, true), 0, 1, 0) || !eq_sp(v2_split_slot_tiles(33, true), 1, 0, 33) ||
+            !eq_sp(v2_split_slot_tiles(32, true), 0, 1, 0) || !eq_sp(v2_split_slot_tiles(33, true), 0, 2, 0) ||
+            !eq_sp(v2_split_slot_tiles(64, true), 0, 2, 0) || !eq_sp(v2_split_slot_tiles(65, true), 1, 0, 65) ||
             !eq_sp(v2_split_slot_tiles(127, true), 1, 0, 127) || !eq_sp(v2_split_slot_tiles(128, true), 1, 0, 128) ||
             !eq_sp(v2_split_slot_tiles(129, true), 1, 1, 128) || !eq_sp(v2_split_slot_tiles(160, true), 1, 1, 128) ||
-            !eq_sp(v2_split_slot_tiles(161, true), 2, 0, 161) || !eq_sp(v2_split_slot_tiles(256, true), 2, 0, 256) ||
+            !eq_sp(v2_split_slot_tiles(161, true), 1, 2, 128) || !eq_sp(v2_split_slot_tiles(192, true), 1, 2, 128) ||
+            !eq_sp(v2_split_slot_tiles(193, true), 2, 0, 193) || !eq_sp(v2_split_slot_tiles(256, true), 2, 0, 256) ||
             !eq_sp(v2_split_slot_tiles(257, true), 2, 1, 256) || !eq_sp(v2_split_slot_tiles(288, true), 2, 1, 256) ||
-            !eq_sp(v2_split_slot_tiles(289, true), 3, 0, 289) ||
+            !eq_sp(v2_split_slot_tiles(289, true), 2, 2, 256) || !eq_sp(v2_split_slot_tiles(320, true), 2, 2, 256) ||
+            !eq_sp(v2_split_slot_tiles(321, true), 3, 0, 321) ||
             v2_split_slot_tiles(i64_max, true).wide != i64_max / 128 + 1) {
             std::fputs("FITQ 2.0 v2_split_slot_tiles boundaries differ\n", stderr);
             return 1;
@@ -91,7 +94,11 @@ int main() {
         for (int64_t c = 0; c <= 512; ++c) {
             const auto sp_w = v2_split_slot_tiles(c, true);
             const auto sp_n = v2_split_slot_tiles(c, false);
-            if (sp_w.wide + sp_w.narrow != (c + 127) / 128 ||
+            const int64_t rem = c & 127;
+            const int64_t exp_n = (rem == 0 || rem > 64) ? 0 : (rem + 31) / 32;
+            const int64_t exp_w = (c / 128) + (rem > 64 ? 1 : 0);
+            if (sp_w.wide != exp_w || sp_w.narrow != exp_n ||
+                sp_w.wide + sp_w.narrow > sp_n.narrow ||
                 sp_n.wide != 0 || sp_n.narrow != (c + 31) / 32) {
                 std::fprintf(stderr, "FITQ 2.0 tile split invariant failed at c=%lld\n", static_cast<long long>(c));
                 return 1;
@@ -100,31 +107,58 @@ int main() {
         auto mk = [](int64_t a, int64_t t32, int64_t t128, int64_t hw, int64_t hwa, int64_t hn) {
             return V2GroupedTileStats{a, t32, t128, hw, hwa, hn};
         };
-        // 3-mode grouped planner: Narrow32, Wide128 (tile-ratio & independent avg>=48), and Hybrid.
+        auto stats_uniform = [](int slots, int c) {
+            V2GroupedTileStats st{};
+            for (int s = 0; s < slots; ++s) st.add_slot(c, true);
+            return st;
+        };
+        // 3-mode grouped planner: Narrow32, Wide128 (tails > 64 and well-filled full shapes), and Hybrid (up).
         if (v2_plan_grouped_mode(mk(1000, 40, 10, 8, 900, 8), 56, false) != V2GroupedMode::Narrow32 ||
             v2_plan_grouped_mode(mk(0, 0, 0, 0, 0, 0), 56, true) != V2GroupedMode::Narrow32 ||
             v2_plan_grouped_mode(mk(1000, 40, -1, 8, 900, 8), 56, true) != V2GroupedMode::Narrow32 ||
             v2_plan_grouped_mode(mk(1000, 40, 10, 8, 900, 8), 0, true) != V2GroupedMode::Narrow32 ||
             v2_plan_grouped_mode(mk(120, 10, 10, 0, 0, 10), 56, true) != V2GroupedMode::Narrow32 ||
-            // Independent avg >= 48 branch where tile-ratio fails (3 * 3 = 9 < 5 * 2 = 10): 95 -> Narrow32, 96 -> Wide128.
-            v2_plan_grouped_mode(mk(95, 3, 2, 1, 64, 1), 12, true) != V2GroupedMode::Narrow32 ||
-            v2_plan_grouped_mode(mk(96, 3, 2, 1, 64, 1), 12, true) != V2GroupedMode::Wide128 ||
-            // Exact tile-ratio boundary (3*19 = 57 < 60 -> Narrow32, 3*20 = 60 >= 60 -> Wide128) with avg < 48.
-            v2_plan_grouped_mode(mk(400, 19, 12, 6, 394, 6), 12, true) != V2GroupedMode::Narrow32 ||
-            v2_plan_grouped_mode(mk(400, 20, 12, 6, 394, 6), 12, true) != V2GroupedMode::Wide128 ||
+            // Uniform tails: <= 64 -> Narrow32, > 64 -> Wide128 (both up rb=56 and down rb=12).
+            v2_plan_grouped_mode(stats_uniform(40, 33), 56, true) != V2GroupedMode::Narrow32 ||
+            v2_plan_grouped_mode(stats_uniform(40, 33), 12, true) != V2GroupedMode::Narrow32 ||
+            v2_plan_grouped_mode(stats_uniform(40, 48), 56, true) != V2GroupedMode::Narrow32 ||
+            v2_plan_grouped_mode(stats_uniform(40, 64), 56, true) != V2GroupedMode::Narrow32 ||
+            v2_plan_grouped_mode(stats_uniform(40, 64), 12, true) != V2GroupedMode::Narrow32 ||
+            v2_plan_grouped_mode(stats_uniform(40, 65), 56, true) != V2GroupedMode::Wide128 ||
+            v2_plan_grouped_mode(stats_uniform(40, 65), 12, true) != V2GroupedMode::Wide128 ||
+            v2_plan_grouped_mode(stats_uniform(40, 80), 56, true) != V2GroupedMode::Wide128 ||
+            v2_plan_grouped_mode(stats_uniform(40, 96), 12, true) != V2GroupedMode::Wide128 ||
+            // Exact Wide128 boundary (t32 >= 3 * t128 AND active >= 65 * t128).
+            v2_plan_grouped_mode(mk(780, 35, 12, 6, 390, 6), 12, true) != V2GroupedMode::Narrow32 ||
+            v2_plan_grouped_mode(mk(779, 36, 12, 6, 390, 6), 12, true) != V2GroupedMode::Narrow32 ||
+            v2_plan_grouped_mode(mk(780, 36, 12, 6, 390, 6), 12, true) != V2GroupedMode::Wide128 ||
             // Hybrid exact CTA floor (511 vs 512), both min_half = wide and min_half = narrow.
-            v2_plan_grouped_mode(mk(600, 28, 20, 10, 480, 10), 56, true) != V2GroupedMode::Hybrid ||
-            v2_plan_grouped_mode(mk(1200, 44, 24, 16, 1000, 8), 64, true) != V2GroupedMode::Hybrid ||
-            v2_plan_grouped_mode(mk(1200, 44, 24, 16, 1000, 8), 63, true) != V2GroupedMode::Wide128 ||
-            v2_plan_grouped_mode(mk(1000, 38, 19, 9, 900, 10), 56, true) != V2GroupedMode::Wide128 ||
-            // Low row_blocks (ExpDn 1536 -> 12 blocks): 20 * 12 = 240 < 512 -> stays single-kernel Wide128.
-            v2_plan_grouped_mode(mk(2200, 80, 40, 20, 2000, 20), 12, true) != V2GroupedMode::Wide128 ||
-            // Wide subset too light (479 < 10 * 48): does not split into Hybrid.
-            v2_plan_grouped_mode(mk(579, 25, 20, 10, 479, 10), 56, true) != V2GroupedMode::Narrow32 ||
+            v2_plan_grouped_mode(mk(800, 28, 20, 10, 650, 10), 56, true) != V2GroupedMode::Hybrid ||
+            v2_plan_grouped_mode(mk(1600, 72, 24, 16, 1200, 8), 64, true) != V2GroupedMode::Hybrid ||
+            v2_plan_grouped_mode(mk(1600, 72, 24, 16, 1200, 8), 63, true) != V2GroupedMode::Wide128 ||
+            v2_plan_grouped_mode(mk(1300, 57, 19, 9, 900, 10), 56, true) != V2GroupedMode::Wide128 ||
+            // Wide subset too light (649 < 10 * 65): does not split into Hybrid.
+            v2_plan_grouped_mode(mk(749, 25, 20, 10, 649, 10), 56, true) != V2GroupedMode::Narrow32 ||
             // Extreme int64 values must not trigger signed overflow UB.
-            v2_plan_grouped_mode(mk(i64_max, i64_max, i64_max / 64, i64_max / 64, i64_max, i64_max / 64), 56, true) != V2GroupedMode::Hybrid ||
+            v2_plan_grouped_mode(mk(i64_max, i64_max, i64_max / 65, i64_max / 65, i64_max, i64_max / 65), 56, true) != V2GroupedMode::Hybrid ||
             v2_plan_grouped_mode(mk(100, i64_max, i64_max, 0, 0, 1), 12, true) != V2GroupedMode::Narrow32) {
             std::fputs("FITQ 2.0 v2_plan_grouped_mode rules differ\n", stderr);
+            return 1;
+        }
+        // Mixed counts: up (rb=56) keeps Hybrid, down (rb=12) picks Narrow32; full 24x170 down stays Wide128.
+        V2GroupedTileStats st_mix1{}, st_mix2{}, st_170{};
+        for (int s = 0; s < 16; ++s) st_mix1.add_slot(129 + s * 2, true);
+        for (int s = 16; s < 40; ++s) st_mix1.add_slot(4 + (s - 16), true);
+        for (int s = 0; s < 20; ++s) st_mix2.add_slot(160, true);
+        for (int s = 20; s < 40; ++s) st_mix2.add_slot(16, true);
+        for (int s = 0; s < 24; ++s) st_170.add_slot(s < 16 ? 171 : 170, true);
+        if (v2_plan_grouped_mode(st_mix1, 56, true) != V2GroupedMode::Hybrid ||
+            v2_plan_grouped_mode(st_mix1, 12, true) != V2GroupedMode::Narrow32 ||
+            v2_plan_grouped_mode(st_mix2, 56, true) != V2GroupedMode::Hybrid ||
+            v2_plan_grouped_mode(st_mix2, 12, true) != V2GroupedMode::Narrow32 ||
+            v2_plan_grouped_mode(st_170, 56, true) != V2GroupedMode::Hybrid ||
+            v2_plan_grouped_mode(st_170, 12, true) != V2GroupedMode::Wide128) {
+            std::fputs("FITQ 2.0 mixed up/down grouped planner rules differ\n", stderr);
             return 1;
         }
     }

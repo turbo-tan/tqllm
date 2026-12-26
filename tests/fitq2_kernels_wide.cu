@@ -146,11 +146,18 @@ void test_wide128_dense_and_grouped_parity() {
     //    counts, odd tail (127), shared_row_map (W > a_batch), shared topk=2, non-16B shared.q (+4 B),
     //    unshared paired (g, u), bf16=false (F32), and expert_down_a8.
     const auto * efmt = weight_format(GGML_FITQ2_EXPS);
-    const int hidden = 512, ff = 256, slots = 10, list_stride = 171;
-    const int raw_counts[slots] = {-3, 0, 1, 47, 64, 65, 127, 128, 129, list_stride + 50};
-    const int eff_counts[slots] = { 0, 0, 1, 47, 64, 65, 127, 128, 129, list_stride};
-    const int a_batch = 0 + 0 + 1 + 47 + 64 + 65 + 127 + 128 + 129 + 171;  // 732 across 10 tiles128 (avg=73.2)
-    const int W = 768;
+    const int hidden = 512, ff = 256, slots = 11, list_stride = 256;
+    const int raw_counts[slots] = {-3, 0, 1, 47, 64, 65, 127, 128, 129, 255, list_stride + 50};
+    const int eff_counts[slots] = { 0, 0, 1, 47, 64, 65, 127, 128, 129, 255, list_stride};
+    const int a_batch = 0 + 0 + 1 + 47 + 64 + 65 + 127 + 128 + 129 + 255 + 256;  // 1072 across 12 tiles128 (t32=37 >= 3*12)
+    const int W = a_batch + 36;
+    {
+        V2GroupedTileStats st_wide{};
+        for (int s = 0; s < slots; ++s) st_wide.add_slot(eff_counts[s], true);
+        check(v2_plan_grouped_mode(st_wide, ff / 128, true) == V2GroupedMode::Wide128 &&
+              v2_plan_grouped_mode(st_wide, hidden / 128, true) == V2GroupedMode::Wide128,
+              "wide128 test fixture must select V2GroupedMode::Wide128");
+    }
     for (uint8_t code : {uint8_t(3), uint8_t(5), uint8_t(kFitqCodeFq6)}) {
         const bool rot_out = (code != 5);
         std::vector<uint8_t> signs(size_t(hidden / 8), uint8_t(0x69u ^ code));
@@ -287,16 +294,17 @@ void test_hybrid_grouped_and_smem_fallback() {
     const auto * efmt = weight_format(GGML_FITQ2_EXPS);
     const bool native_wide_exp = tqllm::has_mma_m16n8() && tqllm_dev::smem_optin() >= 68608u;
 
-    // 1. Genuine V2GroupedMode::Hybrid (rows=7168 -> 56 row blocks, 25 slots [not %4] hitting narrow-only,
-    //    wide-only, split wide+narrow tails {129, 145, 160, 257}, negative clamp, empty, >list_stride clamp):
+    // 1. Genuine V2GroupedMode::Hybrid (rows=7168 -> 56 row blocks, 25 slots [not %4] hitting narrow-only
+    //    1..32 and 33..64 (1 or 2 narrow tiles), wide-only (65, 128, 193), split wide+1n {129, 145, 160, 257, 260}
+    //    and wide+2n {161, 192}, negative clamp, empty, >list_stride clamp):
     //    exact bitwise parity vs 32-col across all 3 codes, paired (g, u) BF16 & F32, unshared down,
     //    fused clamped_relu_sqr, CUDA graph capture, and 48 KiB / 66 KiB SMEM override fallback.
     const int rows_hyb = 7168, cols_hyb = 128, slots_hyb = 25, stride_hyb = 260;
     const int raw_c[slots_hyb] = {
         -4, 0, 0, stride_hyb + 25,           // negative, empty, empty, >stride clamp (-> 260 = 2w + 1n)
-        1, 5, 16, 31, 32, 3, 17, 29, 32, 8,  // 10 narrow-only (<= 32)
-        129, 145, 160, 257,                  // 4 split wide+narrow (> 128 with rem in 1..32)
-        33, 48, 97, 128, 161, 200, 19        // 6 wide-only + 1 extra narrow-only (slot_count % 4 == 1)
+        1, 5, 16, 31, 32, 3, 17, 29, 32, 8,  // 10 narrow-only (<= 32 -> 1n)
+        129, 145, 160, 257,                  // 4 split wide+1n (> 128 with rem in 1..32)
+        33, 64, 65, 128, 161, 192, 193       // 2 narrow-2n (33, 64), 2 wide+2n (161, 192), 3 wide-only (65, 128, 193)
     };
     std::vector<int> counts_h(raw_c, raw_c + slots_hyb);
     V2GroupedTileStats st_hyb{};
@@ -454,14 +462,22 @@ void test_hybrid_grouped_and_smem_fallback() {
         }
     }
 
-    // 3. Tile-ratio Wide128 branch (3 * tiles32 >= 5 * tiles128 with avg < 48 and row_blocks=2 so Hybrid is off).
+    // 3. Exact rem==64 vs rem==65 tail boundary (and mixed low-row-block -> Narrow32) with Wide128 bitwise parity.
     {
         const int r = 256, c = 256, n_slots = 12, stride = 70;
-        const int cnts[n_slots] = {65, 65, 65, 65, 65, 65, 1, 1, 1, 1, 1, 1};
-        V2GroupedTileStats st_tr{};
-        for (int s = 0; s < n_slots; ++s) st_tr.add_slot(cnts[s], true);
-        check(v2_plan_grouped_mode(st_tr, r / 128, true) == V2GroupedMode::Wide128,
-              "tile-ratio test fixture must select V2GroupedMode::Wide128");
+        const int cnts_64[n_slots] = {64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64};
+        const int cnts_mix[n_slots] = {65, 65, 65, 65, 65, 65, 1, 1, 1, 1, 1, 1};
+        const int cnts[n_slots] = {65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65};
+        V2GroupedTileStats st_64{}, st_mix{}, st_tr{};
+        for (int s = 0; s < n_slots; ++s) {
+            st_64.add_slot(cnts_64[s], true);
+            st_mix.add_slot(cnts_mix[s], true);
+            st_tr.add_slot(cnts[s], true);
+        }
+        check(v2_plan_grouped_mode(st_64, r / 128, true) == V2GroupedMode::Narrow32 &&
+              v2_plan_grouped_mode(st_mix, r / 128, true) == V2GroupedMode::Narrow32 &&
+              v2_plan_grouped_mode(st_tr, r / 128, true) == V2GroupedMode::Wide128,
+              "rem==64 and mixed low-row-block stay Narrow32; rem==65 selects Wide128");
         const int a_tot_r = int(st_tr.exact_active);
         std::vector<int> ch(cnts, cnts + n_slots), ah(size_t(n_slots) * stride, 0);
         int p = 0;

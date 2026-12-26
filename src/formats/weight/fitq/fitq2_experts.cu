@@ -177,16 +177,10 @@ __global__ void __launch_bounds__(128) fitq2_build_tiles_k(
         const int off = int(i << 7);
         tiles_wide[uint32_t(base_w) + i] = make_int4(slot, off, base_a + off, 0);
     }
-    if (mode == V2GroupedMode::Hybrid) {
-        if (nn > 0 && lane == 0u) {
-            const int off = (n >> 7) << 7;
-            tiles_narrow[base_n] = make_int4(slot, off, base_a + off, 0);
-        }
-    } else {
-        for (uint32_t i = lane; i < uint32_t(nn); i += 32u) {
-            const int off = int(i << 5);
-            tiles_narrow[uint32_t(base_n) + i] = make_int4(slot, off, base_a + off, 0);
-        }
+    const int narrow_base = (mode == V2GroupedMode::Hybrid) ? ((n >> 7) << 7) : 0;
+    for (uint32_t i = lane; i < uint32_t(nn); i += 32u) {
+        const int off = narrow_base + int(i << 5);
+        tiles_narrow[uint32_t(base_n) + i] = make_int4(slot, off, base_a + off, 0);
     }
 }
 
