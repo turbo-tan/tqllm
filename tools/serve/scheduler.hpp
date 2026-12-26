@@ -400,13 +400,13 @@ private:
             job->in_queue_timing = false;
         }
         const auto admitted_at = std::chrono::steady_clock::now();
-        job->reused = std::max(job->reused, reuse_after_share(int(active_.size()), s, job->prompt.size(),
+        job->reused = reuse_after_share(int(active_.size()), s, job->prompt.size(),
             [&](int o) { return model_.prefix_reuse(o, job->prompt, job->images.spans); },
             [&](int from) {
                 const bool lent = model_.share_kept(from, job->prompt, job->images.spans);
                 if (lent && tqllm::debug_on("park")) std::fprintf(stderr, "tqserve: slot %d lends its kept state to slot %d's request\n", from, s);
                 return lent;
-            }));
+            });  // not the larger of this and the admission's: a request started in between can have taken the kept state
         static const bool req_log = tqllm::debug_cstr("profile_req") != nullptr;  // the engine's "req +" lines follow
         if (req_log) {
             const auto ms = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
