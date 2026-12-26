@@ -1949,6 +1949,35 @@ int main() {
               !card_gathers_rows(true, false, true, false, false) && !card_gathers_rows(true, false, false, true, false) &&
               !card_gathers_rows(true, false, false, false, true), "card_gathers_rows: no table, two cards, hot map, images or kept rows: the host does");
     }
+    {   // Sampled draft tree pick(): siblings at same depth draw at pos0 + depth (not row), and presence_penalty counts ancestors only.
+        const int block[4] = {10, 20, 30, 40}, parents[4] = {-1, 0, 0, 2}, depths[4] = {0, 1, 1, 2};
+        check(pick_draw_index(100, depths, 0) == 100u && pick_draw_index(100, depths, 1) == 101u &&
+              pick_draw_index(100, depths, 2) == 101u && pick_draw_index(100, depths, 3) == 102u &&
+              pick_draw_index(100, depths, 2) != pick_draw_index(100, nullptr, 2),
+              "pick() tree draw index: siblings at depth 1 both draw at pos0 + 1 (not row index 2)");
+        const std::vector<int> win{5, 6, 10};
+        std::vector<int> path;
+        tree_ancestor_path(block, parents, 2, path);  // sibB: {10, 30}
+        check(path == std::vector<int>({10, 30}) && !presence_window_has(win, path.data(), int(path.size()) - 1, 64, 20) &&
+              presence_window_has(win, block, 2, 64, 20) && presence_window_has(win, path.data(), int(path.size()) - 1, 64, 30),
+              "pick() presence penalty: sibB ignores sibling 20 (old flat window penalized it) and sees own token 30");
+        tree_ancestor_path(block, parents, 3, path);  // child of sibB: {10, 30, 40}
+        check(path == std::vector<int>({10, 30, 40}) && !presence_window_has(win, path.data(), int(path.size()) - 1, 64, 20) &&
+              presence_window_has(win, path.data(), int(path.size()) - 1, 64, 30),
+              "pick() presence penalty: child of sibB penalizes ancestor 30 and not uncle 20");
+    }
+    {   // full_step_warm_tag must distinguish sampled_head from plain temp==0 and greedy so head_matvec_into warms before capture.
+        const int tp = full_step_warm_tag(8, false, 3, true, false, false, 1, true);
+        const int ts = full_step_warm_tag(8, false, 3, true, false, true, 1, true);
+        const int tg = full_step_warm_tag(8, false, 3, true, true, false, 1, true);
+        check(tp != ts && ts != tg && tp != tg, "full_step_warm_tag: sampled_head distinct from plain and greedy");
+    }
+    {   // sample_head_topk_budget: int64 arithmetic prevents signed int overflow when top_k == INT_MAX with presence > 0.
+        check(sample_head_topk_budget(0.8f, 20, 0.f, 64, 128) == 20 && sample_head_topk_budget(0.8f, 20, 0.5f, 64, 128) == 84 &&
+              sample_head_topk_budget(0.8f, 100, 0.5f, 64, 128) == 0 && sample_head_topk_budget(0.8f, 2147483647, 0.5f, 64, 128) == 0 &&
+              sample_head_topk_budget(0.8f, 20, 0.5f, 0, 128) == 0 && sample_head_topk_budget(0.f, 20, 0.f, 64, 128) == 0,
+              "sample_head_topk_budget: exact cap and INT_MAX + presence overflow guard");
+    }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

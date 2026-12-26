@@ -5,6 +5,7 @@
 #include "memory_plan.hpp"
 #include "prefill_plan.hpp"
 #include "device_caps.hpp"
+#include "core/pinned_host_cuda.hpp"
 #include "fn_runtime.hpp"
 #include "fp8_gemm.cuh"
 #include "volta_gemv.hpp"
@@ -143,7 +144,7 @@ public:
         auto & r = *it->second; Parked pk; size_t total = 0;
         ck(cudaDeviceSynchronize());
         for (auto & buf : r.mem) {
-            const size_t n = buf->count; char * h = nullptr; ck(cudaMallocHost(reinterpret_cast<void **>(&h), n));
+            const size_t n = buf->count; char * h = nullptr; ck(tqllm::pin_host(reinterpret_cast<void **>(&h), n));
             ck(cudaMemcpy(h, buf->p, n, cudaMemcpyDeviceToHost));
             pk.host.push_back(h); pk.bytes.push_back(n); pk.old.push_back(buf->p); total += n;
         }
@@ -983,6 +984,7 @@ public:
         head_matvec(r->m, rows, input, logits, count, head_step(r->m, count), nullptr);
         tqllm_cuda::argmax_cols(logits, int(r->m.rows), count, d_ids, arg_scr, nullptr);
     }
+    void head_matvec_into(const float * rows, int count, __half * input, float * logits) const { const auto * r = &head_resident(); head_matvec(r->m, rows, r->m.fmt->has_a8() ? nullptr : input, logits, count, head_step(r->m, count), nullptr); }
     static void head_matvec_a8(const Mat & m, const float * rows, float * logits, int count, cudaStream_t s);
     static void head_matvec(const Mat & m, const float * rows, __half * half, float * logits, int count, int step, cudaStream_t s) {
         if (count <= 0) return;
@@ -1549,7 +1551,7 @@ public:
     // Paired Q8_0 matvec for two same-shape matrices sharing one input (e.g. ssm_alpha + ssm_beta, attn_k + attn_v).
     bool project_i8h_pair(const std::string & na, const std::string & nb, const float * input,
                           float * ya, float * yb, int cols, int rows, int tokens) const {
-        if (!resident || exact_f32() || cpu_q8_projection || tokens < 1 || (tokens > 8 && rt.block_seqs <= 1) || batch_fp8_active(tokens) || cols % 64) return false;
+        if (!resident || exact_f32() || cpu_q8_projection || !decode_mma_tokens_ok(tokens) || batch_fp8_active(tokens) || cols % 64) return false;
         const bool use_mma = tqllm::has_mma_m16n8();
         const auto & ta = file(na).file().tensors.at(na);
         const auto & tb = file(nb).file().tensors.at(nb);
@@ -1618,7 +1620,7 @@ public:
                           float * ya, float * yb, int cols, int rows_a, int rows_b, int tokens) const {
         const bool use_mma = tqllm::has_mma_m16n8();
         if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || tokens < 1 ||
-            (use_mma ? (tokens > 8 && rt.block_seqs <= 1) : tokens > 16) || batch_fp8_active(tokens) || cols % (use_mma ? 64 : 32))
+            (use_mma ? !decode_mma_tokens_ok(tokens) : tokens > 16) || batch_fp8_active(tokens) || cols % (use_mma ? 64 : 32))
             return false;
         const auto & ta = file(na).file().tensors.at(na);
         const auto & tb = file(nb).file().tensors.at(nb);

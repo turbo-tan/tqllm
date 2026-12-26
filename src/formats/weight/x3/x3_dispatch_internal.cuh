@@ -64,9 +64,16 @@ void x3_mul1_moe_preflight(int parts, int n, int cols, int kparts, cudaStream_t 
 template <int KH>
 void x3_mul1_pmoe(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
                   cudaStream_t stream);
+void x3_pmoe_had_in(const XwPmoeList* L, int parts, int n, int cols, const half* x, cudaStream_t stream);
+void x3_pmoe_out(const XwPmoeList* L, int parts, int n, int rows, __nv_bfloat16* y, cudaStream_t stream);
+
+// Wide K-tiled prompt GEMV (x3_pmoe_wide.cu for BN = 64, x3_pmoe_wide128.cu for BN = 128)
 template <int KH>
 void x3_mul1_pmoe_wide(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
                        cudaStream_t stream);
+template <int KH>
+void x3_mul1_pmoe_wide128(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x,
+                          __nv_bfloat16* y, cudaStream_t stream);
 
 }  // namespace x3
 }  // namespace tqllm

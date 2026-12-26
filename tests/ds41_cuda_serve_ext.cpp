@@ -922,6 +922,48 @@ std::string write_synth_exl3_target_folder(const std::string &parent_dir, bool g
     return dir.string();
 }
 
+void attach_exl3_host_tier_cpu(Ds41Cuda &ds, const GgufFile &g, const Ds41Config &cfg, size_t blocks_per_layer,
+                               int readers, bool freq_admit, bool alloc_scr_ids, std::atomic<uint64_t> *disk_reads = nullptr) {
+    const size_t slot_b = ds.max_layer_slot_bytes, tier_blocks = size_t(cfg.n_layer) * blocks_per_layer;
+    char *tm = nullptr;
+    struct PinFree { char **p; ~PinFree() { if (p && *p) cudaFreeHost(*p); } } guard{&tm};
+    ds41_check(cudaMallocHost(reinterpret_cast<void **>(&tm), tier_blocks * slot_b), "allocating HostExpertTier memory");
+    static const char *kP[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+    auto load_fn = [&g, disk_reads, pp = slot_b / 3u](int l, int e, char *dst) {
+        if (disk_reads) ++(*disk_reads);
+        const std::string pref = "blk." + std::to_string(l) + ".";
+        for (int p = 0; p < 3; ++p) g.tensors.at(pref + kP[p]).read_slice_body(uint64_t(e), dst + size_t(p) * pp, pp, false);
+    };
+    ds.host_tier = std::make_unique<HostExpertTier>(cfg.n_layer, cfg.n_experts, ds.layer_slot_bytes, nullptr, 0,
+                                                    load_fn, readers, tier_blocks * slot_b, 1);
+    ds.host_tier->attach(0, tm); tm = nullptr;  // owned by Ds41Cuda::~Ds41Cuda() via free_host_tier_chunk()
+    if (freq_admit) ds.host_tier->set_frequency_admission(true);
+    ds.bank->set_host_tier(ds.host_tier.get(), /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true);
+    ds.host_tier_enabled_in_bank = true;
+    const size_t mt = size_t(std::min(ds.chunk, HostTierCpuExec::kMaxTokens)), ma = mt * size_t(cfg.n_experts_used);
+    ds.pinned_cpu_x = ds.alloc_host<__half>(mt * size_t(cfg.hidden));
+    ds.pinned_cpu_out = ds.alloc_host<uint16_t>(ma * size_t(cfg.hidden));
+    ds.pinned_cpu_asg = ds.alloc_host<int>(ma);
+    if (alloc_scr_ids) {
+        ds.pinned_scr_ids = ds.alloc_host<int>(Ds41Cuda::kDs41ScrIdsCap);
+        ds.dev_scr_ids = ds.alloc<int>(Ds41Cuda::kDs41ScrIdsCap);
+    }
+    ds.cpu_out_dev_b = ds.alloc<__nv_bfloat16>(ma * size_t(cfg.hidden));
+    ds.cpu_asg_dev_ids = ds.alloc<int>(ma);
+    ds.cpu_x_f32.resize(mt * size_t(cfg.hidden));
+    ds.cpu_exec = std::make_unique<HostTierCpuExec>(cfg.hidden, cfg.ff_exp, 2);
+    ds.layer_cpu_desc.resize(size_t(cfg.n_layer));
+    ds.layer_cpu_eligible.assign(size_t(cfg.n_layer), 1u);
+    ds.layer_cpu_cost.assign(size_t(cfg.n_layer), HostTierCpuTiming{0.0001, 0.00001, 4});
+    for (int l = 0; l < cfg.n_layer; ++l) {
+        auto &d = ds.layer_cpu_desc[size_t(l)];
+        d.gate_type = d.up_type = d.down_type = GGML_X3;
+        d.swiglu_limit = cfg.swiglu_clamp_exp[l];
+        d.piece[0] = d.piece[2] = d.piece[4] = slot_b / 3u;
+    }
+    ds.pcie_h2d_gbps = 4.0; ds.host_ddr_gbps = 50.0; ds.disk_gbps = 4.0; ds.cpu_lane_calibrated = true;
+}
+
 void test_exl3_target_end_to_end(const std::string &parent_dir) {
     if (!device_caps(0).mma_m16n8) return;
     const std::string exl3_dir = write_synth_exl3_target_folder(parent_dir);
@@ -1038,8 +1080,8 @@ void test_exl3_target_end_to_end(const std::string &parent_dir) {
             }
             if (!disable_graphs) {
                 const auto &dg0 = ds.decode_graphs.at(0);
-                check(dg0.pre[0] && dg0.pre[1] && dg0.shared && dg0.moe_hit,
-                      "EXL3 graph-eligible decode captured pre[0], pre[1], shared, and moe_hit graphs");
+                check(dg0.pre[0] && dg0.pre[1] && dg0.moe_hit,
+                      "EXL3 graph-eligible decode captured merged pre[0], pre[1], and moe_hit graphs");
             }
             out_logits.resize(size_t(gV));
             ds41_check(cudaMemcpy(out_logits.data(), eng->logits(), size_t(gV) * sizeof(float), cudaMemcpyDeviceToHost),
@@ -1052,6 +1094,95 @@ void test_exl3_target_end_to_end(const std::string &parent_dir) {
         check(tg_graph == tg_eager && std::memcmp(lg_graph.data(), lg_eager.data(), size_t(gV) * sizeof(float)) == 0,
               "EXL3 graphed decode matches eager bitwise across parity flip and bank rebuild");
         std::filesystem::remove_all(gdir);
+    }
+
+    // 4b) Graph-eligible EXL3 partial-VRAM + HostTier CPU lane: verifies decoupled route_ev / cpu_x_ev
+    //     (cudaEventRecordExternal inside merged pre+shared graphs with mhc_stream fork/join) across both
+    //     n=1 decode and n=3 verify (capture + replay + dynamic bit-2 toggle), matching eager bitwise.
+    {
+        const std::string cdir = write_synth_exl3_target_folder(parent_dir, /*graph_eligible=*/true,
+                                                                /*experts_override=*/8, "synth-ds41-exl3-graph-cpu");
+        const GgufFile cg = gguf_open(cdir);
+        const Ds41Config ccfg = ds41_parse_config(cg);
+        ds41_validate_schema(cg, ccfg);
+        const uint32_t cctx = 512, cV = uint32_t(ccfg.vocab);
+        std::vector<uint32_t> cp(140);
+        for (size_t i = 0; i < cp.size(); ++i) cp[i] = uint32_t((i * 7 + (i / 11) * 5 + 3) % cV);
+        const auto &gt = cg.tensors.at("blk.0.ffn_gate_exps.weight");
+        const size_t cap2_budget = size_t(ccfg.n_layer) * 2u * 3u * (size_t(gt.bytes / gt.ne[2]) - sizeof(X3Record));
+        std::vector<int> all_e(size_t(ccfg.n_experts));
+        std::iota(all_e.begin(), all_e.end(), 0);
+        auto run_cpu_g = [&](bool disable_graphs, std::vector<float> &out_logits, std::vector<float> &out_vlogits) {
+            HostTierCpuExec::StageProf cpu_prof{};
+            auto eng = make_ds41_engine(cg, ccfg, cctx, {0, uint32_t(ccfg.n_layer)}, {}, cap2_budget, true, 0, nullptr, false);
+            eng->set_ignore_eos(true);
+            auto &ds = static_cast<Ds41Cuda &>(*eng);
+            attach_exl3_host_tier_cpu(ds, cg, ccfg, size_t(ccfg.n_experts), 1, false, false);
+            for (int l = 0; l < ccfg.n_layer; ++l) {
+                HostExpertTier::CpuLaneFetch f;
+                ds.bank->begin_cpu_lane_fetch(l, all_e, f, false);
+                ds.bank->finish_cpu_lane_fetch(f);
+                ds.bank->release_host_tier_pins();
+            }
+            ds.cpu_exec->set_stage_prof(&cpu_prof);
+            if (disable_graphs) ds.set_decode_graphs_disabled(true);
+            ds.spec_begin(cp, 1, 0);
+            uint32_t cur = ds.spec_tokens(0).at(0), pos = uint32_t(cp.size());
+            std::vector<uint32_t> toks = {cur};
+            cpu_prof = {};
+            for (int s = 0; s < 4; ++s) {
+                cur = ds.step(uint32_t((cur + uint32_t(s * 5)) % cV), pos++, true, nullptr);
+                (void)ds.bank->quiesce_drip_noexcept();
+                toks.push_back(cur);
+            }
+            check(cpu_prof.s1_up_ms > 0.0, "EXL3 graphed CPU-lane decode executed run_moe_cpu_lane -> cpu_x_ev");
+            cpu_prof = {};
+            for (int vi = 0; vi < 4; ++vi) {
+                uint32_t vb[3] = {cur, uint32_t((cur + 3u + uint32_t(vi * 5)) % cV),
+                                  uint32_t((cur + 7u + uint32_t(vi * 7)) % cV)}, vn[3] = {};
+                ds.forward_verify(vb, int(pos), 3, vn, false);
+                if (vi == 3) {
+                    out_vlogits.resize(3u * size_t(cV));
+                    ds41_check(cudaMemcpy(out_vlogits.data(), eng->verify_logits(), out_vlogits.size() * sizeof(float),
+                                          cudaMemcpyDeviceToHost), "reading EXL3 graph CPU-lane verify logits");
+                }
+                ds.commit_verify(1);
+                (void)ds.bank->quiesce_drip_noexcept();
+                cur = vn[0]; ++pos; toks.insert(toks.end(), vn, vn + 3);
+            }
+            check(cpu_prof.s1_up_ms > 0.0, "EXL3 graphed CPU-lane verify(3) executed run_moe_cpu_lane -> cpu_x_ev");
+            out_logits.resize(size_t(cV));
+            ds41_check(cudaMemcpy(out_logits.data(), eng->logits(), size_t(cV) * sizeof(float), cudaMemcpyDeviceToHost),
+                       "reading EXL3 graph CPU-lane logits");
+            if (!disable_graphs) {
+                const auto &dg0 = ds.decode_graphs.at(0);
+                const auto &vg1 = dg0.verify[1];
+                constexpr uint64_t kCpuBit = Ds41Cuda::kPreGraphKeyCopyCpuX;
+                check(dg0.pre[0] && dg0.pre[1] && (dg0.pre[0].key() & kCpuBit) && (dg0.pre[1].key() & kCpuBit),
+                      "EXL3 graphed CPU-lane decode captured merged pre[0/1] with copy_cpu_x bit");
+                check(vg1.pre[0] && vg1.pre[1] && (vg1.pre[0].key() & kCpuBit) && (vg1.pre[1].key() & kCpuBit),
+                      "EXL3 graphed CPU-lane verify(3) captured & replayed merged pre[0/1] with copy_cpu_x bit");
+                const int p_off = int(pos & 1u);
+                ds.layer_cpu_eligible[0] = 0u;
+                (void)ds.step(cur, pos++, true, nullptr);
+                check(dg0.pre[p_off].live() && (dg0.pre[p_off].key() & kCpuBit) == 0,
+                      "EXL3 graphed decode recaptures pre without copy_cpu_x when CPU lane disables");
+                ds.layer_cpu_eligible[0] = 1u;
+                (void)ds.step(cur, pos++, true, nullptr); (void)ds.step(cur, pos++, true, nullptr);
+                check(dg0.pre[p_off].live() && (dg0.pre[p_off].key() & kCpuBit) != 0,
+                      "EXL3 graphed decode recaptures pre with copy_cpu_x when CPU lane re-enables");
+            }
+            ds.cpu_exec->set_stage_prof(nullptr);
+            return toks;
+        };
+        std::vector<float> lc_eager, lc_graph, vlc_eager, vlc_graph;
+        const auto tc_eager = run_cpu_g(true, lc_eager, vlc_eager);
+        const auto tc_graph = run_cpu_g(false, lc_graph, vlc_graph);
+        check(tc_graph == tc_eager &&
+                  std::memcmp(lc_graph.data(), lc_eager.data(), size_t(cV) * sizeof(float)) == 0 &&
+                  std::memcmp(vlc_graph.data(), vlc_eager.data(), vlc_eager.size() * sizeof(float)) == 0,
+              "EXL3 graphed decode + verify(3) with decoupled route_ev/cpu_x_ev matches eager bitwise");
+        std::filesystem::remove_all(cdir);
     }
 }
 
@@ -1085,11 +1216,6 @@ void test_exl3_prefill_3stage_pipeline(const std::string &parent_dir) {
     const auto &gt = g.tensors.at("blk.0.ffn_gate_exps.weight");
     const size_t per_exp_layer = 3u * (size_t(gt.bytes / gt.ne[2]) - sizeof(X3Record));
     const size_t cap4_budget = size_t(cfg.n_layer) * 4u * per_exp_layer;
-    char *tier_mem = nullptr;
-    struct PinnedFree {
-        char **p;
-        ~PinnedFree() { if (p && *p) cudaFreeHost(*p); }
-    } tier_mem_guard{&tier_mem};
     std::atomic<uint64_t> disk_reads{0};
     {
         auto eng = make_ds41_engine(g, cfg, ctx, {0, uint32_t(cfg.n_layer)}, {}, cap4_budget,
@@ -1101,56 +1227,13 @@ void test_exl3_prefill_3stage_pipeline(const std::string &parent_dir) {
                   "EXL3 3-stage pipe: setup_experts probed layout with zero VRAM bank allocated");
         }
         const size_t slot_b = ds.max_layer_slot_bytes;
-        const size_t tier_blocks = size_t(cfg.n_layer) * 8u;
-        ds41_check(cudaMallocHost(reinterpret_cast<void **>(&tier_mem), tier_blocks * slot_b),
-                   "allocating test HostExpertTier memory");
-        static const char *kProjNames[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
-        auto load_fn = [&g, &disk_reads, per_part = slot_b / 3u](int l, int e, char *dst) {
-            ++disk_reads;
-            const std::string pref = "blk." + std::to_string(l) + ".";
-            for (int p = 0; p < 3; ++p) {
-                const auto &t = g.tensors.at(pref + kProjNames[p]);
-                t.read_slice_body(uint64_t(e), dst + size_t(p) * per_part, per_part, false);
-            }
-        };
-        ds.host_tier = std::make_unique<HostExpertTier>(
-            cfg.n_layer, cfg.n_experts, ds.layer_slot_bytes, nullptr, 0, load_fn, 2, tier_blocks * slot_b, 1);
-        ds.host_tier->attach(0, tier_mem);
-        tier_mem = nullptr;  // ownership transferred to Ds41Cuda::~Ds41Cuda() via free_host_tier_chunk()
-        ds.host_tier->set_frequency_admission(true);
-        ds.bank->set_host_tier(ds.host_tier.get(), /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true);
-        ds.host_tier_enabled_in_bank = true;
+        attach_exl3_host_tier_cpu(ds, g, cfg, /*blocks_per_layer=*/8u, /*readers=*/2,
+                                  /*freq_admit=*/true, /*alloc_scr_ids=*/true, &disk_reads);
         const size_t scr_b = ds.bank->init_transient_scratch(8, slot_b);
         check(scr_b > 0 && ds.bank->transient_scratch_slots() == 8,
               "EXL3 3-stage pipe: initialized 8-slot transient scratch (> 4 bank slots)");
         check(ds.pf_nvme_ring.try_ensure(5, slot_b, 0, size_t(1) << 30) && ds.pf_nvme_ring.holds(4, slot_b),
               "EXL3 3-stage pipe: allocated 5-slot persistent NVMe staging ring");
-
-        // Attach CPU lane (2 threads) so warm and borrowed prefills exercise concurrent CPU+GPU+NVMe overlap.
-        const size_t max_cpu_tok = size_t(std::min(ds.chunk, HostTierCpuExec::kMaxTokens));
-        const size_t max_cpu_asg = max_cpu_tok * size_t(cfg.n_experts_used);
-        ds.pinned_cpu_x = ds.alloc_host<__half>(max_cpu_tok * size_t(cfg.hidden));
-        ds.pinned_cpu_out = ds.alloc_host<uint16_t>(max_cpu_asg * size_t(cfg.hidden));
-        ds.pinned_cpu_asg = ds.alloc_host<int>(max_cpu_asg);
-        ds.pinned_scr_ids = ds.alloc_host<int>(Ds41Cuda::kDs41ScrIdsCap);
-        ds.dev_scr_ids = ds.alloc<int>(Ds41Cuda::kDs41ScrIdsCap);
-        ds.cpu_out_dev_b = ds.alloc<__nv_bfloat16>(max_cpu_asg * size_t(cfg.hidden));
-        ds.cpu_asg_dev_ids = ds.alloc<int>(max_cpu_asg);
-        ds.cpu_x_f32.resize(max_cpu_tok * size_t(cfg.hidden));
-        ds.cpu_exec = std::make_unique<HostTierCpuExec>(cfg.hidden, cfg.ff_exp, 2);
-        ds.layer_cpu_desc.resize(size_t(cfg.n_layer));
-        ds.layer_cpu_eligible.assign(size_t(cfg.n_layer), 1u);
-        ds.layer_cpu_cost.assign(size_t(cfg.n_layer), HostTierCpuTiming{0.0001, 0.00001, 4});
-        for (int l = 0; l < cfg.n_layer; ++l) {
-            auto &d = ds.layer_cpu_desc[size_t(l)];
-            d.gate_type = d.up_type = d.down_type = GGML_X3;
-            d.swiglu_limit = cfg.swiglu_clamp_exp[l];
-            d.piece[0] = d.piece[2] = d.piece[4] = slot_b / 3u;
-        }
-        ds.pcie_h2d_gbps = 4.0;
-        ds.host_ddr_gbps = 50.0;
-        ds.disk_gbps = 4.0;
-        ds.cpu_lane_calibrated = true;
 
         // 1) Cold first-turn 3-stage pipeline (hot VRAM stream fill + 3 NVMe waves, disjoint VRAM/HostTier).
         int cold_pf_overlap = -1;
