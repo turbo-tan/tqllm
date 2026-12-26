@@ -177,6 +177,15 @@ MlxQwen35Engine::MlxQwen35Engine(const std::string& weights, const std::string& 
     i.exact_strict = options.exact_strict;
     i.engine->set_exact(i.exact);
     i.engine->qsa_from(options.qsa_from);
+    if (i.engine->has_qsa() && i.engine->qsa_from() > 0 && int64_t(context) >= int64_t(i.engine->qsa_from())) {
+        if (i.exact_strict)
+            throw std::invalid_argument("--exact strict refused sparse QSA attention (effective threshold " +
+                                        std::to_string(i.engine->qsa_from()) + " keys <= context " + std::to_string(context) +
+                                        "; pass --qsa-from off to keep attention dense, or use --exact on / --exact off)");
+        if (i.exact && options.qsa_from < 0)
+            std::fprintf(stderr, "tqserve: WARN --exact on with a QSA file: rows past %d keys attend sparsely; --qsa-from off keeps attention dense\n",
+                         i.engine->qsa_from());
+    }
     // a prompt that extends the previous request's whole text resumes on its live decode state (not a prefill's numbers):
     // with --exact off, or with --prompt-cache on under --exact on before turn reuse. Under --exact on the cache now
     // resumes at kept prefill states instead (exact), so the live state is not kept between requests; a thinking budget's
@@ -294,6 +303,9 @@ void MlxQwen35Engine::begin_request(const std::vector<uint32_t>& prompt, uint32_
             far = plan.far && !tqllm::debug_on("no_far");
         }
         const auto tier = plan.tier;
+        if (i.exact_strict && tier != mlx_backend::KvTier::Bf16)
+            throw std::runtime_error(std::string("--exact strict refused memory-forced KV ") + mlx_backend::kv_tier_name(tier) +
+                                     " for this request (reduce prompt/context length or use --exact on / --exact off)");
         if (resume) {i.engine->restore(state->target); if (i.drafter) i.drafter->restore(state->drafter);}
         else {
             i.kept_sys = {};  // a fresh prefill writes the rows the kept system state stood on
@@ -304,9 +316,6 @@ void MlxQwen35Engine::begin_request(const std::vector<uint32_t>& prompt, uint32_
         i.far = far;
         if (i.drafter) {i.drafter->far_context(far); i.drafter->reserve_far(int(prompt.size() + count) + 16);}
         lean_prefill = plan.lean;
-        if (i.exact_strict && tier != mlx_backend::KvTier::Bf16)
-            throw std::runtime_error(std::string("--exact strict refused memory-forced KV ") + mlx_backend::kv_tier_name(tier) +
-                                     " for this request (reduce prompt/context length or use --exact on / --exact off)");
         if (i.exact && tier != mlx_backend::KvTier::Bf16)
             std::fprintf(stderr, "tqserve: WARN --exact on: KV forced to %s by memory for this request (int8 attention: int8 query)\n", mlx_backend::kv_tier_name(tier));
         if (tier != mlx_backend::KvTier::Bf16 || prompt.size() > 32768)

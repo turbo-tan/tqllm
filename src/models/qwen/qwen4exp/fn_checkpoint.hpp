@@ -237,15 +237,15 @@ public:
     mutable std::unique_ptr<Device<__half>> fp8_tmp_;
     mutable const __half * fp8_x_ptr_ = nullptr;
     mutable int fp8_x_tok_ = 0, fp8_x_k_ = 0;
-    static bool prefill_mxfp8_on() {
-        static const int v = std::getenv("TQFN_PREFILL_MXFP8") ? std::atoi(std::getenv("TQFN_PREFILL_MXFP8")) : 1;
-        return v != 0;
+    bool prefill_mxfp8_on() const {
+        static const bool env_on = tqllm::flashnext::prefill_mxfp8_enabled(false, std::getenv("TQFN_PREFILL_MXFP8"));
+        return !run.exact_strict && env_on;
     }
     bool ensure_fp8() const {
         if (fp8_) return true;
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return false;
-        if (!tqllm::flashnext::fp8_gemm_buffers_here(run.small_card, std::getenv("TQFN_PREFILL_MXFP8"))) return false;
+        if (!tqllm::flashnext::fp8_gemm_buffers_here(run.small_card, std::getenv("TQFN_PREFILL_MXFP8"), run.exact_strict)) return false;
         const size_t fr = tqllm::device_free_bytes();
         // ~100 MB workspace enables MXFP8 matmul on 16-32 GB Blackwell GPUs; only cache persistent weights with ample headroom
         if (fr < (size_t(512) << 20)) return false;
@@ -262,7 +262,7 @@ public:
     size_t shrink_fp8_x() const { return (fp8_ ? fp8_->shrink_x() : 0) + (head_fp8_ ? head_fp8_->shrink_x() : 0); }
     bool ensure_head_fp8(int rows, int k) const {
         if (head_fp8_) return true;
-        if (run.small_card) return false;
+        if (run.small_card || run.exact_strict) return false;
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return false;
         const size_t need = size_t(rows) * size_t(k) + tqllm_cuda::Fp8Gemm::mxfp8_scale_bytes(rows, k) + (size_t(64) << 20);
@@ -1461,7 +1461,7 @@ public:
     // Fused gate + up + SwiGLU for two resident Q8_0 (I8H) projections (1..8 tokens).
     static int batch_fp8_min() { return 65; }
     bool batch_fp8_active(int tokens) const {
-        return rt.block_seqs > 1 && batch_fp8_min() > 0 && tokens >= batch_fp8_min();
+        return !run.exact_strict && rt.block_seqs > 1 && batch_fp8_min() > 0 && tokens >= batch_fp8_min();
     }
     bool decode_mma_tokens_ok(int tokens) const {
         if (tokens < 1) return false;

@@ -16,6 +16,7 @@ struct EngineEntry {
                                     const EngineOptions & options) = nullptr;
     bool exact_path = true;  // false: no exact path yet (with --exact on it warns and runs its own path)
     bool shared_context = false;  // true: the slots can share one context budget (--kv-unified)
+    bool native_qsa = false;  // true: QSA indexers are part of the model architecture (--qsa-from N makes attention denser)
 };
 void register_engine(EngineEntry entry);           // an entry with the same name replaces the earlier one
 const std::vector<EngineEntry> & engines();        // registers the built-in engines on first use

@@ -84,5 +84,5 @@ const bool registered_flashnext = (tqllm::register_engine({"flashnext", [](const
                                                                return p.extension() == ".tqfn" || tqllm::fitq::is_fitq_source(p) ||
                                                                       (p.extension() == ".gguf" && tqllm::gguf_architecture(p.string()) == "qwen4exp");
                                                            },
-                                                           &make_flashnext, /*exact_path*/ true, /*shared_context*/ true}), true);
+                                                           &make_flashnext, /*exact_path*/ true, /*shared_context*/ true, /*native_qsa*/ true}), true);
 }  // namespace

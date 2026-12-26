@@ -16,10 +16,10 @@ std::unique_ptr<Engine> refuse(const std::string & w, const std::string &, uint3
 }  // namespace
 void register_builtin_engines() {
     register_engine({"qwen35-vulkan", [](const std::filesystem::path & p) { return vulkan_qwen35_supported(p); },
-                     &make_vulkan_qwen35_engine});
-    register_engine({"qwen4exp-vulkan", &vulkan_qwen4_supported, &make_vulkan_qwen4_engine});
-    register_engine({"inkling2-vulkan", &vulkan_inkling_supported, &make_vulkan_inkling_engine});
-    register_engine({"muse15-vulkan", &vulkan_muse_supported, &make_vulkan_muse_engine});
+                     &make_vulkan_qwen35_engine, /*exact_path*/ false});
+    register_engine({"qwen4exp-vulkan", &vulkan_qwen4_supported, &make_vulkan_qwen4_engine, /*exact_path*/ false});
+    register_engine({"inkling2-vulkan", &vulkan_inkling_supported, &make_vulkan_inkling_engine, /*exact_path*/ false});
+    register_engine({"muse15-vulkan", &vulkan_muse_supported, &make_vulkan_muse_engine, /*exact_path*/ false});
     register_engine({"gguf-not-vulkan", &any_gguf, &refuse});
 }
 }  // namespace tqllm

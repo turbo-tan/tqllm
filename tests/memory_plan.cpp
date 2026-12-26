@@ -62,6 +62,13 @@ int main() {
         check(!fp8_gemm_buffers_here(true, nullptr), "#241 round 3: a small card makes no FP8 GEMM buffers by default (3.2.0)");
         check(fp8_gemm_buffers_here(true, "1"), "TQFN_PREFILL_MXFP8=1 still opts a small card in");
         check(fp8_gemm_buffers_here(false, nullptr) && !fp8_gemm_buffers_here(false, "0"), "larger cards keep them unless TQFN_PREFILL_MXFP8=0");
+        check(!fp8_gemm_buffers_here(false, nullptr, /*exact_strict=*/true) &&
+              !fp8_gemm_buffers_here(true, "1", /*exact_strict=*/true),
+              "--exact strict disables FP8 GEMM buffers regardless of card size or env");
+        check(prefill_mxfp8_enabled(false, nullptr) && prefill_mxfp8_enabled(false, "1") &&
+              !prefill_mxfp8_enabled(false, "0") &&
+              !prefill_mxfp8_enabled(true, nullptr) && !prefill_mxfp8_enabled(true, "1"),
+              "--exact strict disables default-on SM12x MXFP8 prefill");
     }
     {   // #241 follow-up (RTX 5060 Ti 16 GB, --np 1, --prompt-cache on): after Hindsight traffic a 119K prompt that starts a
         // new conversation was refused "12122 MB needed, 12085 MB free after releasing 40 banks" (37 MB short). The slot

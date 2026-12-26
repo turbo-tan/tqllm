@@ -142,12 +142,12 @@ struct EngineOptions {
 struct Drafters { bool dflash = false, mtp = false; };
 Drafters drafters(const EngineOptions & o);
 
-// --exact on conflicts: the approximations a run asked for explicitly (empty: none). flashnext: a .tqfn model (its TQFN_*
-// approximations count); no_exact_path: an engine without an exact path (MiniMax, GLM); slots: --np (Flash-Next keeps a
-// prompt cache only with several). The asked options win.
+// --exact on conflicts: the approximations a run asked for explicitly (empty: none). flashnext: a .tqfn / qwen4exp model
+// (its TQFN_* approximations count); no_exact_path: an engine without an exact path (MiniMax, GLM, ...); slots: --np;
+// native_qsa: an engine whose architecture uses QSA natively (Qwen4 / Flash-Next), where --qsa-from N makes attention denser.
 std::vector<std::string> exact_conflicts(const EngineOptions & o, bool flashnext, bool no_exact_path,
                                          const char * (*env)(const char *) = [](const char * n) -> const char * { return std::getenv(n); },
-                                         int slots = 1);
+                                         int slots = 1, bool native_qsa = false);
 // Metal: may a prompt that extends the previous request's text prefill only its tail (a thinking budget's second phase)?
 // The reused rows were built by decode steps, not by a prefill, so the text can differ from a fresh prefill: not under
 // --exact on unless --prompt-cache on asks for it

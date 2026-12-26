@@ -64,6 +64,7 @@ void register_stub_engines() {
         },
         /*exact_path=*/true,
         /*shared_context=*/true,
+        /*native_qsa=*/true,
     });
 }
 
@@ -169,10 +170,11 @@ int main() {
                "--exact strict refuses conflicting options before make()");
     }
 
-    // 5. Flash-Next engine matched by engine.name == "flashnext" on a .gguf path detects TQFN_* and TQFN_KV.
+    // 5. Flash-Next engine matched by engine.name == "flashnext" on a .gguf path detects TQFN_*, TQFN_PREFILL_MXFP8, and TQFN_KV.
     {
         EnvGuard g1("TQFN_CPU_MISS", "4");
         EnvGuard g2("TQFN_KV", "qsa-q8");
+        EnvGuard g3("TQFN_PREFILL_MXFP8", "1");
         tqllm::EngineOptions o;
         o.exact = true;
         o.exact_strict = true;
@@ -188,8 +190,24 @@ int main() {
         }
         expect(threw && g_flashnext_make_calls == before &&
                what.find("TQFN_CPU_MISS") != std::string::npos &&
+               what.find("TQFN_PREFILL_MXFP8") != std::string::npos &&
                what.find("TQFN_KV=qsa-q8") != std::string::npos,
-               "--exact strict detects TQFN_* and TQFN_KV on flashnext GGUF models");
+               "--exact strict detects TQFN_*, TQFN_PREFILL_MXFP8, and TQFN_KV on flashnext GGUF models");
+    }
+
+    // 6. Native-QSA engine (flashnext) allows --qsa-from N (denser than native threshold) and TQFN_PREFILL_MXFP8=0 under --exact strict.
+    {
+        EnvGuard g1("TQFN_CPU_MISS", nullptr);
+        EnvGuard g2("TQFN_KV", nullptr);
+        EnvGuard g3("TQFN_PREFILL_MXFP8", "0");
+        tqllm::EngineOptions o;
+        o.exact = true;
+        o.exact_strict = true;
+        o.qsa_from = 16384;
+        const int before = g_flashnext_make_calls;
+        tqllm::Model m("stub_qwen4exp_test.gguf", "", 4096, 1, o);
+        expect(g_flashnext_make_calls == before + 1 && m.fit_note().empty(),
+               "native_qsa engine allows --qsa-from N and TQFN_PREFILL_MXFP8=0 under --exact strict");
     }
 
     std::printf(fail ? "EXACT_STRICT FAIL\n" : "EXACT_STRICT PASS\n");

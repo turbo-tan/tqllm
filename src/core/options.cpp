@@ -32,7 +32,7 @@ std::string EngineOptions::kv_format() const {
 }
 
 std::vector<std::string> exact_conflicts(const EngineOptions & o, bool flashnext, bool no_exact_path,
-                                         const char * (*env)(const char *), int) {
+                                         const char * (*env)(const char *), int, bool native_qsa) {
     std::vector<std::string> out;
     if (!o.exact) return out;
     if (o.prefill_int8 == 1) out.push_back("--prefill-int8 on: int8 prefill GEMMs (KLD 0.003-0.007 vs FP16 prefill)");
@@ -41,11 +41,11 @@ std::vector<std::string> exact_conflicts(const EngineOptions & o, bool flashnext
     if (o.prefill_fp8 == 1) out.push_back("--prefill-fp8 on: FP8 prefill GEMMs (KLD 0.003-0.005 vs FP16 prefill)");
     if (const std::string kv = o.kv_format(); kv != "bf16") out.push_back("KV " + kv + " (-ctk / -ctv / --kv): a lossy KV cache");
     if (o.kv_compact > 0) out.push_back("--kv-compact " + std::to_string(o.kv_compact) + ": lossy KV compaction");
-    if (o.qsa_from > 0) out.push_back("--qsa-from " + std::to_string(o.qsa_from) + ": sparse QSA attention");
+    if (o.qsa_from > 0 && !native_qsa) out.push_back("--qsa-from " + std::to_string(o.qsa_from) + ": sparse QSA attention");
     if (o.turn_fast) out.push_back("--turn-chunks fast: resumed turns can differ in their last bits from cold reads");
     if (o.draft_history == 1) out.push_back("--draft-history on: drafts copied from earlier requests can vary the output across runs");
     if (flashnext) {
-        for (const char * v : {"TQFN_PREFILL_INT8", "TQFN_DENSE_INT8", "TQFN_CPU_MISS"})
+        for (const char * v : {"TQFN_PREFILL_INT8", "TQFN_PREFILL_MXFP8", "TQFN_DENSE_INT8", "TQFN_CPU_MISS"})
             if (const char * s = env(v); s && std::atoi(s) != 0) out.push_back(std::string(v) + " set: an approximation");
         if (const char * s = env("TQFN_KV"); s && *s && std::strcmp(s, "bf16") != 0 && std::strcmp(s, "f16") != 0)
             out.push_back(std::string("TQFN_KV=") + s + ": a lossy KV cache");

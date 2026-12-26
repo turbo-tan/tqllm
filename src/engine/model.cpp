@@ -22,7 +22,8 @@ namespace {
 std::string check_mode(const std::filesystem::path & p, const EngineOptions & o, const EngineEntry & engine, int slots) {
     const bool is_flashnext = (p.extension() == ".tqfn" || engine.name == "flashnext");
     const auto conflicts = exact_conflicts(o, is_flashnext, !engine.exact_path,
-                                           [](const char * n) -> const char * { return std::getenv(n); }, slots);
+                                           [](const char * n) -> const char * { return std::getenv(n); }, slots,
+                                           engine.native_qsa);
     if (conflicts.empty()) return {};
     if (o.exact_strict) throw std::invalid_argument(exact_strict_error(p.string(), conflicts));
     warn_exact_conflicts(conflicts, std::cerr);

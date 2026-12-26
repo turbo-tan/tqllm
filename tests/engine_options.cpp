@@ -77,6 +77,8 @@ int main() {
     // --exact on conflicts: listed and warned; the asked options win (no question, no stop)
     static const char * (*no_env)(const char *) = [](const char *) -> const char * { return nullptr; };
     static const char * (*cpu_miss)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_CPU_MISS") ? nullptr : "4"; };
+    static const char * (*mxfp8_on)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_PREFILL_MXFP8") ? nullptr : "1"; };
+    static const char * (*mxfp8_off)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_PREFILL_MXFP8") ? nullptr : "0"; };
     static const char * (*fn_kv_q8)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_KV") ? nullptr : "qsa-q8"; };
     static const char * (*fn_kv_bf16)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_KV") ? nullptr : "bf16"; };
     expect(tqllm::exact_conflicts(parse({}), false, false, no_env).empty(), "exact alone: no conflict");
@@ -87,8 +89,9 @@ int main() {
            tqllm::exact_conflicts(parse({"--kv-compact", "0"}), false, false, no_env).empty(),
            "exact + --kv-compact > 0");
     expect(tqllm::exact_conflicts(parse({"--qsa-from", "16384"}), false, false, no_env).size() == 1 &&
-           tqllm::exact_conflicts(parse({"--qsa-from", "off"}), false, false, no_env).empty(),
-           "exact + --qsa-from N vs off");
+           tqllm::exact_conflicts(parse({"--qsa-from", "off"}), false, false, no_env).empty() &&
+           tqllm::exact_conflicts(parse({"--qsa-from", "16384"}), true, false, no_env, 1, /*native_qsa=*/true).empty(),
+           "exact + --qsa-from N conflicts on dense models, not on native-QSA models");
     expect(tqllm::exact_conflicts(parse({"--turn-chunks", "fast"}), false, false, no_env).size() == 1 &&
            tqllm::exact_conflicts(parse({"--turn-chunks", "exact"}), false, false, no_env).empty(),
            "exact + --turn-chunks fast vs exact");
@@ -97,6 +100,10 @@ int main() {
            "exact + --draft-history on vs off");
     expect(tqllm::exact_conflicts(parse({}), true, false, cpu_miss).size() == 1 &&
            tqllm::exact_conflicts(parse({}), false, false, cpu_miss).empty(), "TQFN_* only for Flash-Next");
+    expect(tqllm::exact_conflicts(parse({}), true, false, mxfp8_on).size() == 1 &&
+           tqllm::exact_conflicts(parse({}), true, false, mxfp8_off).empty() &&
+           tqllm::exact_conflicts(parse({}), false, false, mxfp8_on).empty(),
+           "TQFN_PREFILL_MXFP8=1 conflicts on Flash-Next, =0 or other engines do not");
     expect(tqllm::exact_conflicts(parse({}), true, false, fn_kv_q8).size() == 1 &&
            tqllm::exact_conflicts(parse({}), true, false, fn_kv_bf16).empty() &&
            tqllm::exact_conflicts(parse({}), false, false, fn_kv_q8).empty(),
