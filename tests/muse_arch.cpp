@@ -683,6 +683,23 @@ int main() {
         for (float v : lg) {
             assert(std::isfinite(v) && std::fabs(v) < 20.0f);
         }
+
+        // "sliding_window": -1 means no window: fine when every layer has full attention.
+        std::string text;
+        { std::ifstream in(dir / "config.json"); text.assign(std::istreambuf_iterator<char>(in), {}); }
+        text.replace(text.find("2048"), 4, "-1");
+        for (size_t at; (at = text.find("\"sliding_attention\",")) != std::string::npos;) text.replace(at, 20, "\"full_attention\",");
+        std::ofstream(dir / "config.json") << text;
+        const MuseHparams none = muse_parse_hparams(gguf_open(dir.string()));
+        assert(none.n_swa == 0 && none.swa_layer_count() == 0);
+        const size_t window = text.find("-1", text.find("sliding_window"));
+        for (const char * v : {"null", "-2", "-0.5"}) {  // null is no window either; other numbers below 0 are refused
+            std::string other = text;
+            std::ofstream(dir / "config.json") << other.replace(window, 2, v);
+            bool read = true;
+            try { read = muse_parse_hparams(gguf_open(dir.string())).n_swa == 0; } catch (const std::runtime_error &) { read = false; }
+            if (read != (v[0] == 'n')) throw std::runtime_error(std::string("sliding_window ") + v + (read ? " was read" : " was refused"));  // also in a Release build
+        }
     }
 
     // 10. Meta modelopt NVFP4 MuseGlimmerForConditionalGeneration + DFlash2DraftModel folder mapping:
