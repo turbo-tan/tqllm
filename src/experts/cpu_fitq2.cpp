@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <vector>
 
-#if defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 #include <immintrin.h>
 #endif
 
@@ -37,7 +37,7 @@ inline uint32_t load_le32(const uint8_t * p) noexcept {
 inline uint64_t align_up64(uint64_t n, uint64_t a) noexcept { return (n + (a - 1u)) & ~(a - 1u); }
 
 inline bool cpu_has_avx2() noexcept {
-#if defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     static const bool ok = __builtin_cpu_supports("avx2");
     return ok;
 #else
@@ -190,7 +190,7 @@ uint8_t fitq2_slot_code_impl(int rows, int cols, size_t slot_bytes, bool * rot_o
     return 0;
 }
 
-#if defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 
 __attribute__((target("avx2"), always_inline))
 inline __m256 sign_mask8_from_byte(uint8_t bits) noexcept {
@@ -757,7 +757,7 @@ void fitq2_matmul_tiles_dispatch_ptrs(const Fitq2SlotView & w, const Fitq2ActBlo
     const int nb = int(w.hdr.cols) >> 7;
     if (b_hi < 0) b_hi = nb;
     if (b_lo >= b_hi) return;
-#if defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     if (cpu_has_avx2()) {
         fitq2_matmul_tiles_avx2_ptrs(w, act_rows, m, rt_lo, rt_hi, b_lo, b_hi, y_ptrs);
         return;
@@ -776,7 +776,7 @@ void fitq2_matmul_bands_dispatch_ptrs(const Fitq2SlotView & w, const Fitq2ActBlo
     }
 }
 
-#if defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 __attribute__((target("avx2")))
 void fitq2_reduce_band128_avx2(const float * base, int n_slices, size_t stride, float * dst128) noexcept {
     for (int r = 0; r < 128; r += 8) {
@@ -792,7 +792,7 @@ void fitq2_reduce_band128_avx2(const float * base, int n_slices, size_t stride, 
 // K-slices split one row's sum over threads, which moves the last bits with the thread count. The scalar kernels
 // (arm64, MSVC, no AVX2) split by rows only, so any number of threads gives the same bytes as one.
 inline bool fitq2_kslice_ok() noexcept {
-#if defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     return cpu_has_avx2();
 #else
     return false;
@@ -802,7 +802,7 @@ inline bool fitq2_kslice_ok() noexcept {
 // Sum `n_slices` K-slice partial 128-row bands in fixed s = 0..n_slices-1 order and apply FITQ 2.0 epilogue.
 inline void fitq2_reduce_finalize_band(const Fitq2SlotView & w, int blk128,
                                        const float * base, int n_slices, size_t stride, float * dst128) noexcept {
-#if defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     if (cpu_has_avx2()) {
         fitq2_reduce_band128_avx2(base, n_slices, stride, dst128);
         fitq2_finalize_band(w, blk128, dst128);
@@ -874,9 +874,10 @@ int fitq2_plan_prop_chunks(const int * nts, int ne, int n_units, int eff_threads
     if (c_lim <= 1 || eff_threads <= 1) return ne;
 
     if (min_nt == max_nt || ne >= eff_threads) {
-        const int c = fitq2_pick_chunks(n_units, ne, eff_threads, (max_nt - min_nt) > 1, c_lim);
+        const int max_c_fit = std::max(1, std::numeric_limits<int>::max() / ne);
+        const int c = fitq2_pick_chunks(n_units, ne, eff_threads, (max_nt - min_nt) > 1, std::min(c_lim, max_c_fit));
         std::fill_n(out_chunks, size_t(ne), c);
-        return ne * c;
+        return int(int64_t(ne) * int64_t(c));
     }
 
     auto task_cost = [n_units, nts](int i, int c) noexcept -> double {
@@ -1051,7 +1052,7 @@ void fitq2_quantize_block128_scalar(const float * x128, const uint8_t * in_signs
 
 void fitq2_quantize_block128(const float * x128, const uint8_t * in_signs16, Fitq2ActBlock & out) noexcept {
     if (!x128 || !in_signs16) return;
-#if defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     if (cpu_has_avx2()) {
         fitq2_quantize_block128_avx2(x128, in_signs16, out);
         return;
@@ -1077,7 +1078,7 @@ void fitq2_quantize_rows(const float * x_f32, const int * toks, int nt, int cols
 
 void fitq2_finalize_band(const Fitq2SlotView & w, int blk128, float * y128) noexcept {
     if (!valid_slot_view(w) || !y128 || blk128 < 0 || blk128 >= int(w.hdr.rows >> 7)) return;
-#if defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     if (cpu_has_avx2()) {
         fitq2_finalize_band_avx2(w, blk128, y128);
         return;
