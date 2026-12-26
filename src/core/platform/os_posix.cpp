@@ -934,7 +934,7 @@ void write_user_only_atomic(const std::string & dir, const std::string & filenam
 #ifdef O_NOFOLLOW
     flags |= O_NOFOLLOW;
 #endif
-    const int fd = open(tmp.c_str(), flags, 0600);
+    const int fd = off_std_fds(open(tmp.c_str(), flags, 0600));
     if (fd < 0) {
         throw std::runtime_error("open temp " + tmp + ": " + std::string(std::strerror(errno)));
     }

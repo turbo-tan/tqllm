@@ -16,6 +16,7 @@
 #include "nax_affine.hpp"
 #include "safetensors.hpp"
 #include "shape_constants.hpp"
+#include "../../core/platform/std_fds.hpp"
 #include <mlx/mlx.h>
 #include <algorithm>
 #include <chrono>
@@ -242,7 +243,7 @@ struct Qwen4::Impl {
                 auto fd_for = [&](const std::string& path_s) -> int {
                     auto it = open_fds.find(path_s);
                     if (it != open_fds.end()) return it->second;
-                    const int fd = ::open(path_s.c_str(), O_RDONLY);
+                    const int fd = tqllm::off_std_fds(::open(path_s.c_str(), O_RDONLY));
                     if (fd < 0) throw std::runtime_error("qwen4 MLX: failed to open PLE shard " + path_s);
 #ifdef __APPLE__
                     ::fcntl(fd, F_RDAHEAD, 0);

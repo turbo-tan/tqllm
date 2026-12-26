@@ -16,6 +16,7 @@
 #include <vector>
 #include <unistd.h>
 #include "xxh64.hpp"
+#include "../core/platform/std_fds.hpp"
 
 namespace tqllm {
 // Immutable Q2 records; identity binds the encoder revision, source files and exact precision map.
@@ -154,7 +155,7 @@ public:
             auto it=mapped_.find({layer,expert});
             if(it!=mapped_.end() && it->second.dev==info.st_dev && it->second.ino==info.st_ino && it->second.mtime==mtime_ns(info))owner=it->second.owner;
             else {
-                const int fd=::open(p.c_str(),O_RDONLY|O_CLOEXEC);
+                const int fd=off_std_fds(::open(p.c_str(),O_RDONLY|O_CLOEXEC));
                 if(fd<0)throw std::runtime_error("cold store: mapped record open failed");
                 struct stat actual{};
                 if(fstat(fd,&actual) || uint64_t(actual.st_size)!=bytes) {::close(fd);throw std::runtime_error("cold store: mapped record changed");}
