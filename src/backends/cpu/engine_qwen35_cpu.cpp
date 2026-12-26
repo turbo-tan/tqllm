@@ -357,6 +357,7 @@ public:
         first_hook_ = std::move(hook);
     }
 
+    int64_t prompt_reused() const override { return reused_; }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override {
         if (s < 0 || s >= n_slots_ || prompt.size() <= 1) return 0;
         const uint32_t limit = static_cast<uint32_t>(prompt.size() - 1);
@@ -471,6 +472,7 @@ public:
         for (const auto & ps : park_snaps_) check_raw(ps.tokens);
 
         const uint32_t start_pos = restore_best_prefix(sl, prompt, reuse_cap);
+        reused_ = start_pos;
         const uint32_t total_p = static_cast<uint32_t>(prompt.size());
         const uint32_t pre_end = total_p - 1u;
 
@@ -1719,6 +1721,7 @@ private:
     }
 
     MappedGguf map_;
+    int64_t reused_ = -1;  // prompt_reused()
     CpuFastPool pool_;
     std::unique_ptr<cpu::SpinPool> moe_pool_;  // qwen35moe only
     cpu::MoeScratch moe_scratch_;

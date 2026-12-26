@@ -68,7 +68,7 @@ inline bool normalize_mmproj(GgufFile & f) {
     // Q / K rows: each head stored as (hd/2, 2) interleaved pairs (the RoPE permutation of llama.cpp-style converters);
     // the encoder wants (2, hd/2): row (h, i, j) of ours is row (h, j, i) of the file. Whole rows move (weights and
     // biases), so quantized rows are not touched.
-    const int heads = f.kv.count("clip.vision.attention.head_count") ? int(f.num("clip.vision.attention.head_count")) : 0;
+    const int heads = int(f.count("clip.vision.attention.head_count", 0, 1024));
     for (int l = 0; f.tensors.count("v.blk." + std::to_string(l) + ".attn_q.weight"); ++l)
         for (const char * part : {"attn_q.weight", "attn_q.bias", "attn_k.weight", "attn_k.bias"}) {
             const std::string name = "v.blk." + std::to_string(l) + "." + part;
@@ -76,7 +76,7 @@ inline bool normalize_mmproj(GgufFile & f) {
             if (t == f.tensors.end()) continue;
             const GgufTensor src_t = t->second;
             const uint64_t rows = src_t.ne.size() >= 2 ? src_t.ne[1] : src_t.ne.at(0);
-            if (heads <= 0 || rows % uint64_t(2 * heads) || src_t.bytes % rows)
+            if (heads <= 0 || rows == 0 || rows % uint64_t(2 * heads) || src_t.bytes % rows)
                 throw std::runtime_error("mmproj: cannot undo the Q/K head permutation of " + name);
             const uint64_t hd = rows / uint64_t(heads), unit = src_t.bytes / rows;
             const GgufFile * src = &f;

@@ -134,9 +134,14 @@ struct Engine {
     // Greedy generation with MTP self-speculation (D draft tokens per step, D <= 7). Output equals the greedy decode
     // of the verify path. stats (optional): [0] = steps, [1] = drafted, [2] = accepted drafts, [3] = decode microseconds.
     virtual std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & prompt, uint32_t count, int drafts, uint64_t * stats) {
-        spec_begin(prompt, count, drafts);  // throws in an engine without it
-        while (spec_advance()) {}
-        return spec_finish(stats);
+        try {
+            spec_begin(prompt, count, drafts);  // throws in an engine without it
+            while (spec_advance()) {}
+            return spec_finish(stats);
+        } catch (...) {  // free the slot, as the server does; the active one of several is not known here
+            if (slots() == 1) try { spec_abort(0); } catch (...) {}
+            throw;
+        }
     }
     // Sampling for generate_spec (temperature 0 = greedy): top-k <= 16 of the exact head logits, top-p, seed.
     // presence: subtracted from the logit of every candidate seen in the last kPresenceLastN output tokens
@@ -209,6 +214,10 @@ struct Engine {
     virtual uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) const {
         return images.empty() ? prefix_reuse(s, p) : 0;
     }
+    // prompt tokens the last spec_begin / spec_prefill_begin really took from a kept state; -1: not reported. prefix_reuse
+    // is the forecast: an engine that can still read the whole prompt again after it (no memory to grow the kept K/V)
+    // reports here.
+    virtual int64_t prompt_reused() const { return -1; }
     // The active slot (after select_slot) lends a copy of its kept prompt state that covers most of `prompt` to the park,
     // where every slot can resume from it and it stays for the next (tqserve share_source). false: nothing kept, or no park.
     virtual bool share_kept(const std::vector<uint32_t> & prompt) { (void) prompt; return false; }

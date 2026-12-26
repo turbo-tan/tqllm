@@ -89,10 +89,11 @@ std::unique_ptr<ConversationStateStore> make_state_store(const std::string & bac
 void write_state_blob(const std::string & path, const StateBlob & blob);
 StateBlob read_state_blob(const std::string & path);
 // The same bytes through a sink / source (a socket): sink(p, n) / source(p, n) return false on failure; encoded_size is the
-// sink's total. decode throws std::runtime_error (what: "<where>: ...") and stops past max_bytes.
+// sink's total. decode throws std::runtime_error (what: "<where>: ...") and stops past max_bytes. all_there: max_bytes is the
+// real size of the source (a file), so each piece is allocated once; else memory grows with the bytes that arrive.
 size_t encoded_size(const StateBlob & blob);
 bool encode_state_blob(const StateBlob & blob, const std::function<bool(const void *, size_t)> & sink);
-StateBlob decode_state_blob(const std::function<bool(void *, size_t)> & source, size_t max_bytes, const std::string & where);
+StateBlob decode_state_blob(const std::function<bool(void *, size_t)> & source, size_t max_bytes, const std::string & where, bool all_there = false);
 // The layout check of an import: the first '|'-separated field of `want` that differs in `got`, as "field: got X, want Y";
 // empty when equal (fields are "name=value")
 std::string layout_mismatch(const std::string & got, const std::string & want);

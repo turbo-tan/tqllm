@@ -110,6 +110,8 @@ public:
     void spec_live_stats(int slot, uint64_t & drafted, uint64_t & accepted) const;
     uint32_t prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const;  // prompt tokens the slot would reuse
     uint32_t prefix_reuse(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const;
+    // prompt tokens the last begun request really reused; `forecast` (its prefix_reuse) when the engine does not report it
+    uint32_t prompt_reused(uint32_t forecast) const;
     bool share_kept(int slot, const std::vector<uint32_t> & prompt);  // slot's kept prompt state lent to the park (Engine::share_kept)
     bool share_kept(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images);
     // the slot's kept conversation state as a blob (nullptr: none / unsupported); import into an idle slot ("" or why not)

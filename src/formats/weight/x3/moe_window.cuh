@@ -609,7 +609,8 @@ static __global__ void xw_pmoe_had_in(const XwPmoeList* __restrict__ Lg, const h
     const XwPart& P = L.p[w.part];
     half* ar = P.A + (size_t) w.t * L.cols;
     if (w.t >= P.nv) {
-        *reinterpret_cast<uint2*>(ar + w.c0) = make_uint2(0u, 0u);
+        // Wide kernels (pmoe_wide.cuh) predicate r < nv and zero-fill s_a via cp.async; only narrow16 stages P.A[nv..15].
+        if (L.n <= XW_MAX_N) *reinterpret_cast<uint2*>(ar + w.c0) = make_uint2(0u, 0u);
         return;
     }
     xw_had_row(x + (size_t) (P.gsrc[w.t] / P.sdiv) * L.cols, P.suh, ar, w.c0);

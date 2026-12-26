@@ -41,6 +41,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -623,7 +624,8 @@ private:
     static constexpr int kSmallRows = 512;
     static int splits(int cols) { return std::max(1, std::min(64, cols / 512)); }
 
-    double num(const std::string & k) const { return meta_.num(a_ + k); }
+    double num(const std::string & k) const { return meta_.real(a_ + k); }
+    int whole(const char * k, int least = 0) const { return meta_.whole(a_ + k, least); }
     std::vector<double> arr(const std::string & k, size_t n) const {
         const auto it = meta_.kv.find(a_ + k);
         if (it == meta_.kv.end() || it->second.arr.size() < n) throw std::runtime_error("glm5next: missing or short " + a_ + k);
@@ -634,27 +636,34 @@ private:
         const std::string arch = meta_.str("general.architecture");
         if (arch != "glm5-next" && arch != "glm5next") throw std::runtime_error("glm5next: wrong architecture " + arch);
         a_ = arch + ".";
-        const int nl = int(num("block_count")) - int(meta_.num(a_ + "nextn_predict_layers", 0));
-        H_ = int(num("embedding_length")); heads_ = int(num("attention.head_count"));
-        dense_lead_ = int(num("leading_dense_block_count")); experts_ = int(num("expert_count"));
-        topk_ = int(num("expert_used_count")); q_lora_ = int(num("attention.q_lora_rank"));
-        kv_lora_ = int(num("attention.kv_lora_rank")); dk_ = int(num("attention.key_length_mla"));
-        dv_ = int(num("attention.value_length_mla")); kda_dim_ = int(num("kda.head_dim"));
-        conv_ = int(num("ssm.conv_kernel")); iters_ = int(num("hyper_connection.sinkhorn_iterations"));
-        vocab_ = int(num("vocab_size")); expert_ff_ = int(num("expert_feed_forward_length"));
-        ff_ = int(num("feed_forward_length")); index_topk_ = int(num("attention.indexer.top_k"));
-        sh_ff_ = int(meta_.num(a_ + "expert_shared_feed_forward_length", expert_ff_));
+        const int nl = whole("block_count", 1) - meta_.whole_or(a_ + "nextn_predict_layers", 0);
+        if (nl < 1) throw std::runtime_error("glm5next: nextn_predict_layers leaves no trunk layer");
+        H_ = whole("embedding_length", 1); heads_ = whole("attention.head_count", 1);
+        dense_lead_ = whole("leading_dense_block_count"); experts_ = whole("expert_count", 1);
+        topk_ = whole("expert_used_count", 1); q_lora_ = whole("attention.q_lora_rank", 1);
+        kv_lora_ = whole("attention.kv_lora_rank", 1); dk_ = whole("attention.key_length_mla", 1);
+        dv_ = whole("attention.value_length_mla", 1); kda_dim_ = whole("kda.head_dim", 1);
+        conv_ = whole("ssm.conv_kernel", 1); iters_ = whole("hyper_connection.sinkhorn_iterations");
+        vocab_ = whole("vocab_size", 1); expert_ff_ = whole("expert_feed_forward_length", 1);
+        ff_ = whole("feed_forward_length"); index_topk_ = whole("attention.indexer.top_k", 1);
+        sh_ff_ = meta_.whole_or(a_ + "expert_shared_feed_forward_length", expert_ff_);
         rms_eps_ = float(num("attention.layer_norm_rms_epsilon")); hc_eps_ = float(num("hyper_connection.epsilon"));
         ln_eps_ = float(meta_.num(a_ + "attention.layer_norm_epsilon", 1e-5));
-        idx_heads_ = int(meta_.num(a_ + "attention.indexer.head_count", 0)); idx_dim_ = int(meta_.num(a_ + "attention.indexer.key_length", 0));
-        kpool_ = int(meta_.num(a_ + "attention.indexer.kpool", meta_.num(a_ + "attention.indexer.block_size", 1)));
+        idx_heads_ = meta_.whole_or(a_ + "attention.indexer.head_count", 0); idx_dim_ = meta_.whole_or(a_ + "attention.indexer.key_length", 0);
+        kpool_ = meta_.whole_or(a_ + (meta_.has(a_ + "attention.indexer.kpool") ? "attention.indexer.kpool" : "attention.indexer.block_size"), 1);
+        if (nl > kMostLayers || experts_ > kMostExperts) throw std::runtime_error("glm5next: block_count or expert_count is out of range");
+        if (dense_lead_ >= nl || topk_ > experts_) throw std::runtime_error("glm5next: leading_dense_block_count or expert_used_count is out of range");
+        check_int_product("glm5next: attention.head_count x kda.head_dim", {heads_, kda_dim_, conv_, 3});
+        check_int_product("glm5next: attention.head_count x a latent attention size", {heads_, std::max({dk_, dv_, kv_lora_})});
+        check_int_product("glm5next: expert_used_count x a feed-forward or hidden size", {topk_, std::max({expert_ff_, sh_ff_, ff_, H_})});
+        check_int_product("glm5next: embedding_length x 4", {H_, 4});
         gate_lb_ = float(num("kda.gate_lower_bound")); w_scale_ = float(meta_.num(a_ + "expert_weights_scale", 0));
         w_norm_ = meta_.num(a_ + "expert_weights_norm", 0) != 0;
-        eos_ = uint32_t(meta_.num("tokenizer.ggml.eos_token_id", 0));
+        eos_ = meta_.token_id("tokenizer.ggml.eos_token_id", 0);
         eog_ = {eos_};
         for (const char * k : {"tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"})
-            if (meta_.kv.count(k)) eog_.push_back(uint32_t(meta_.num(k)));
-        if (int(num("hyper_connection.count")) != 4) throw std::runtime_error("glm5next: mHC with hc != 4");
+            if (meta_.kv.count(k)) eog_.push_back(meta_.token_id(k, 0));
+        if (whole("hyper_connection.count") != 4) throw std::runtime_error("glm5next: mHC with hc != 4");
         if (meta_.num(a_ + "expert_gating_func", 2) != 2) throw std::runtime_error("glm5next: only sigmoid MoE gating");
         if (meta_.num(a_ + "rope.dimension_count", 0) != 0) throw std::runtime_error("glm5next: only the nope-only MLA");
         if (meta_.tensors.count("blk.0.attn_q.weight") && heads_ * kda_dim_ != int(meta_.tensors.at("blk.0.attn_q.weight").ne[1]))
@@ -662,10 +671,15 @@ private:
         if (heads_ % W_) throw std::runtime_error("glm5next: " + std::to_string(heads_) + " heads do not split over " + std::to_string(W_) + " ranks");
         heads_ /= W_;  // from here on: this rank's KDA / MLA heads
         for (const auto & [n, t] : meta_.tensors) dsa_ = dsa_ || (idx_dim_ > 0 && n.find(".indexer.attn_k.weight") != std::string::npos);
+        if (dsa_) {  // the buffers of the indexer are made at every context, the selection runs past index_topk_ positions only
+            if (kpool_ < 1 || kpool_ > 1 << 24 || index_topk_ > std::numeric_limits<int>::max() - kpool_)
+                throw std::runtime_error("glm5next: attention.indexer.kpool (block_size) or attention.indexer.top_k is out of range");
+            check_int_product("glm5next: attention.indexer.head_count x attention.indexer.key_length", {idx_heads_, idx_dim_});
+        }
         if (context_ > uint32_t(index_topk_)) {
             if (!dsa_) throw std::runtime_error("glm5next: context " + std::to_string(context_) + " > indexer top_k " +
                                                 std::to_string(index_topk_) + " needs the indexer weights (none in this file)");
-            if (idx_heads_ != 32 || kpool_ < 1 || kpool_ > 8 || index_topk_ % kpool_ || idx_dim_ % 32)
+            if (idx_heads_ != 32 || kpool_ > 8 || index_topk_ % kpool_ || idx_dim_ % 32)
                 throw std::runtime_error("glm5next: unsupported DSA indexer shape");
         }
         const auto kv = arr("attention.head_count_kv", size_t(nl)), ce = arr("swiglu_clamp_exp", size_t(nl));

@@ -248,7 +248,7 @@ struct NemoChonkSuperWork {
         }
         if (h_host) {
 #if defined(__linux__)
-            nemochonk_munmap_host_chunk(h_host, h_host_bytes);
+            host_munmap_chunk(h_host, h_host_bytes);
 #else
             std::free(h_host);
 #endif
@@ -279,7 +279,7 @@ struct NemoChonkSuperWork {
             const size_t raw_h_bytes = size_t(W) * size_t(S) * size_t(H) * sizeof(float);
 #if defined(__linux__)
             size_t mapped_b = 0;
-            void * mp = nemochonk_mmap_host_chunk(raw_h_bytes, /*align_2m=*/false, mapped_b);
+            void * mp = host_mmap_chunk(raw_h_bytes, /*align_2m=*/false, mapped_b);
             if (!mp || mapped_b == 0) throw std::bad_alloc();
             h_host = static_cast<float *>(mp);
             h_host_bytes = mapped_b;

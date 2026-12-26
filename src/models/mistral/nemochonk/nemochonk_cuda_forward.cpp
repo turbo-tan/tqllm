@@ -589,6 +589,7 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
     const int q_off = (last_row_only && n > 1) ? (n - 1) : 0;
     const int n_q = (last_row_only && n > 1) ? 1 : n;
     const int q_pos = pos + q_off;
+    const int * d_pos_q = (d_pos && q_off > 0) ? (d_pos + 1) : d_pos;
     const float * x_q = x_buf + size_t(q_off) * size_t(cfg.hidden);
     const __half * x_qh = x_h ? (x_h + size_t(q_off) * size_t(cfg.hidden)) : nullptr;
     if (w.dsa_fused.p || w.dsa_qkv_fused.p) {
@@ -603,7 +604,7 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
     const float scale = 1.0f / std::sqrt(float(hd));
     if (!use_sparse) {
         nemochonk_cuda::dsa_dense_mqa(q_p, ac.k, ac.v, dsa_out, cfg.n_head, hd, q_pos, n_q, scale, s(),
-                                      dsa_mqa_split_scratch, d_pos);
+                                      dsa_mqa_split_scratch, d_pos_q);
     } else {
         if (!w.dsa_fused.p && !w.dsa_idx_fused.p)
             project(w.idx_proj, x_q, x_qh, dsa_iw, n_q, q_off == 0 ? dsa_sa(4) : nullptr);
@@ -623,11 +624,11 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
                                              ac.ik, dsa_idx_scores,
                                              dsa_topk_ids + size_t(t0) * size_t(cfg.idx_top_k),
                                              ih, id, q_pos + t0, step, cfg.idx_top_k, s(), dsa_topk_scratch,
-                                             d_pos, idx_stride, force_mb);
+                                             d_pos_q, idx_stride, force_mb);
         }
         nemochonk_cuda::dsa_sparse_mqa(q_p, ac.k, ac.v, dsa_topk_ids, dsa_out,
                                        cfg.n_head, hd, q_pos, n_q, cfg.idx_top_k, scale, s(),
-                                       dsa_mqa_split_scratch, d_pos);
+                                       dsa_mqa_split_scratch, d_pos_q);
     }
     project(w.wo, dsa_out, nullptr, y_buf, n_q);
 }
@@ -731,7 +732,7 @@ void NemoChonkCuda::run_trunk_layers(int n, int pos, bool is_prefill, bool save_
                 }
             };
             if (use_layer_graphs && layer_graphs_enabled()) {
-                auto & slot = decode_graphs.layer_graphs[size_t(li)][size_t(n - 1)].mid;
+                auto & slot = decode_graphs.layer_graphs[size_t(li)][size_t(n - 1)].pre;
                 const auto key = DecodeGraphState::make_key(
                     save_verify ? DecodeGraphState::kLgSaveVerify : 0u, w.is_gdp ? nullptr : dsa_plan);
                 (void)run_layer_graph(slot, key, 0u,
@@ -788,7 +789,7 @@ void NemoChonkCuda::run_trunk(const uint32_t * ids, int pos, int n, bool is_pref
     }
 
     if (use_lg && layer_graphs_enabled()) {
-        upload_layer_graph_pos(pos, "nemochonk: layer graph position");
+        upload_layer_graph_pos(pos, n, "nemochonk: layer graph position");
         d_pos_ptr = decode_graphs.d_pos;
         plan_ptr = &dsa_plan;
     }
@@ -1081,7 +1082,7 @@ void NemoChonkCuda::commit_verify(int k) {
                                                           cfg.gdp_v_hr_order, cfg.gdp_beta_hr_order);
                 }
             }
-            synchronize();
+            gdp_rollback_pending = true;
         }
 
         position = verify_pending.pos + uint32_t(k);
