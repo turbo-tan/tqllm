@@ -356,7 +356,7 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         CHECK(s_sse.find("\"tool_calls\"") == std::string::npos);
     }
 
-    // Truncated before [ARGS] and malformed JSON arguments must NOT be emitted as tool_calls.
+    // A call cut by the token limit must NOT be emitted as a tool call; a finished one always is, also with malformed JSON.
     {
         std::vector<uint32_t> trunc;
         auto push_t = [&](const std::vector<uint32_t> & v) { trunc.insert(trunc.end(), v.begin(), v.end()); };
@@ -422,7 +422,10 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         xml_in_mistral.push_back(tok.eos_id());
         tqserve::DecodeResult xmres;
         tqserve::finish(tok, treq, xml_in_mistral, xmres);
-        CHECK(xmres.tool_calls.empty());
+        CHECK(xmres.tool_calls.size() == 1);
+        CHECK(xmres.tool_calls[0].name == "get_weather");
+        CHECK(xmres.tool_calls[0].arguments == "<function=get_time></function>");
+        CHECK(xmres.finish_reason == "tool_calls");
 
         // Plain prose containing Qwen XML <function=...> under mistral_tools must stay literal prose (no XML fallback).
         std::vector<uint32_t> plain_xml = tok.encode("Example: <function=get_time></function>");
@@ -475,7 +478,7 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         tqserve::finish(tok, p1_creq, p1_full_call, p1_cres);
         CHECK(p1_cres.finish_reason == "length");
 
-        // RFC 8259 invalid numeric JSON (leading zero {"n":01}) must be rejected as malformed arguments.
+        // RFC 8259 invalid numeric JSON (leading zero {"n":01}) is malformed: the client gets the arguments as written.
         std::vector<uint32_t> bad_num;
         auto push_bn = [&](const std::vector<uint32_t> & v) { bad_num.insert(bad_num.end(), v.begin(), v.end()); };
         bad_num.push_back(tok.special_id("[TOOL_CALLS]"));
@@ -485,7 +488,60 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         bad_num.push_back(tok.eos_id());
         tqserve::DecodeResult bnres;
         tqserve::finish(tok, treq, bad_num, bnres);
-        CHECK(bnres.tool_calls.empty());
+        CHECK(bnres.tool_calls.size() == 1);
+        CHECK(bnres.tool_calls[0].arguments == R"({"n":01})");
+        CHECK(bnres.finish_reason == "tool_calls");
+
+        // A malformed call does not take the calls behind it with it, in a finished and in a cut reply.
+        const auto add_call = [&](std::vector<uint32_t> & v, const char * name, const char * args) {
+            v.push_back(tok.special_id("[TOOL_CALLS]"));
+            for (uint32_t id : tok.encode(name)) v.push_back(id);
+            if (!args) return;
+            v.push_back(tok.special_id("[ARGS]"));
+            for (uint32_t id : tok.encode(args)) v.push_back(id);
+        };
+        std::vector<uint32_t> three;
+        add_call(three, "get_weather", R"({"city":"Paris")");  // the closing brace is missing
+        add_call(three, "get_time", R"({"tz":"UTC"})");
+        add_call(three, "list_all", "");
+        tqserve::DecodeResult cut3;
+        treq.max_tokens = uint32_t(three.size());
+        tqserve::finish(tok, treq, three, cut3);
+        CHECK(cut3.tool_calls.size() == 2);
+        CHECK(cut3.finish_reason == "length");
+        three.push_back(tok.eos_id());
+        treq.max_tokens = uint32_t(three.size()) + 8;
+        tqserve::DecodeResult all3;
+        tqserve::finish(tok, treq, three, all3);
+        CHECK(all3.tool_calls.size() == 3);
+        CHECK(all3.tool_calls[0].arguments == R"({"city":"Paris")");
+        CHECK(all3.tool_calls[1].arguments == R"({"tz":"UTC"})");
+        CHECK(all3.tool_calls[2].name == "list_all" && all3.tool_calls[2].arguments == "{}");
+        CHECK(all3.finish_reason == "tool_calls");
+
+        // Without [ARGS] it is no call: the text stays in the answer, also when streamed.
+        std::vector<uint32_t> no_args = tok.encode("Sure! ");
+        add_call(no_args, R"(get_weather{"city":"Paris"})", nullptr);
+        no_args.push_back(tok.eos_id());
+        tqserve::DecodeResult nares;
+        tqserve::finish(tok, treq, no_args, nares);
+        CHECK(nares.tool_calls.empty());
+        CHECK(nares.finish_reason == "stop");
+        CHECK(nares.text == R"(Sure! get_weather{"city":"Paris"})");
+        std::string na_content;
+        tqserve::StreamWriter na_sw(tok, treq, "nemochonk", [&](const std::string & chunk) {
+            const auto nl = chunk.find('\n');
+            if (chunk.rfind("data: {", 0) != 0) return true;
+            const auto j = tqllm::parse_json(chunk.substr(6, nl == std::string::npos ? std::string::npos : nl - 6));
+            if (const auto * ch = j.get("choices"); ch && !ch->arr.empty())
+                if (const auto * d = ch->arr[0].get("delta"))
+                    if (const auto * c = d->get("content"); c && c->kind == tqllm::Json::String) na_content += c->str;
+            return true;
+        });
+        for (size_t k = 1; k <= no_args.size(); ++k)
+            CHECK(na_sw.update(std::vector<uint32_t>(no_args.begin(), no_args.begin() + ptrdiff_t(k))));
+        CHECK(na_sw.close(nares));
+        CHECK(na_content == nares.text);
 
         // Stop string inside [THINK] must NOT corrupt finish_reason of a truncated tool call after [/THINK].
         std::vector<uint32_t> think_stop;
