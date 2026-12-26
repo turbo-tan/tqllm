@@ -41,6 +41,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -649,7 +650,7 @@ private:
         rms_eps_ = float(num("attention.layer_norm_rms_epsilon")); hc_eps_ = float(num("hyper_connection.epsilon"));
         ln_eps_ = float(meta_.num(a_ + "attention.layer_norm_epsilon", 1e-5));
         idx_heads_ = meta_.whole_or(a_ + "attention.indexer.head_count", 0); idx_dim_ = meta_.whole_or(a_ + "attention.indexer.key_length", 0);
-        kpool_ = meta_.whole_or(a_ + "attention.indexer.kpool", meta_.whole_or(a_ + "attention.indexer.block_size", 1, 1), 1);
+        kpool_ = meta_.whole_or(a_ + (meta_.has(a_ + "attention.indexer.kpool") ? "attention.indexer.kpool" : "attention.indexer.block_size"), 1);
         if (nl > kMostLayers || experts_ > kMostExperts) throw std::runtime_error("glm5next: block_count or expert_count is out of range");
         if (dense_lead_ >= nl || topk_ > experts_) throw std::runtime_error("glm5next: leading_dense_block_count or expert_used_count is out of range");
         check_int_product("glm5next: attention.head_count x kda.head_dim", {heads_, kda_dim_, conv_, 3});
@@ -670,10 +671,15 @@ private:
         if (heads_ % W_) throw std::runtime_error("glm5next: " + std::to_string(heads_) + " heads do not split over " + std::to_string(W_) + " ranks");
         heads_ /= W_;  // from here on: this rank's KDA / MLA heads
         for (const auto & [n, t] : meta_.tensors) dsa_ = dsa_ || (idx_dim_ > 0 && n.find(".indexer.attn_k.weight") != std::string::npos);
+        if (dsa_) {  // the buffers of the indexer are made at every context, the selection runs past index_topk_ positions only
+            if (kpool_ < 1 || kpool_ > 1 << 24 || index_topk_ > std::numeric_limits<int>::max() - kpool_)
+                throw std::runtime_error("glm5next: attention.indexer.kpool (block_size) or attention.indexer.top_k is out of range");
+            check_int_product("glm5next: attention.indexer.head_count x attention.indexer.key_length", {idx_heads_, idx_dim_});
+        }
         if (context_ > uint32_t(index_topk_)) {
             if (!dsa_) throw std::runtime_error("glm5next: context " + std::to_string(context_) + " > indexer top_k " +
                                                 std::to_string(index_topk_) + " needs the indexer weights (none in this file)");
-            if (idx_heads_ != 32 || kpool_ < 1 || kpool_ > 8 || index_topk_ % kpool_ || idx_dim_ % 32)
+            if (idx_heads_ != 32 || kpool_ > 8 || index_topk_ % kpool_ || idx_dim_ % 32)
                 throw std::runtime_error("glm5next: unsupported DSA indexer shape");
         }
         const auto kv = arr("attention.head_count_kv", size_t(nl)), ce = arr("swiglu_clamp_exp", size_t(nl));

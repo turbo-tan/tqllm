@@ -1429,24 +1429,9 @@ struct Inkling2Model::Impl {
     static tqllm::Json read_json(const std::filesystem::path & f) { return tqllm::inkling2_selfspec::read_json_file(f); }
     static bool is_dflash2_folder(const std::string & dir) { return tqllm::inkling2_selfspec::is_dflash2_dir(dir); }
     void enable_dflash2(const std::string & dir) {
-        const auto cfg = read_json(std::filesystem::path(dir) / "config.json");
-        using tqllm::inkling2_selfspec::json_num, tqllm::inkling2_selfspec::json_whole;
-        const auto * dcp = cfg.get("dflash_config");
-        if (!dcp) throw std::runtime_error("inkling2 DFlash2: no dflash_config in " + dir);
-        const auto & dc = *dcp;
-        const int Dd = json_whole(cfg, "hidden_size"), Ld = json_whole(cfg, "num_hidden_layers"), HDd = json_whole(cfg, "head_dim");
-        df_H = json_whole(cfg, "num_attention_heads"); df_G = json_whole(cfg, "num_key_value_heads"); df_I = json_whole(cfg, "intermediate_size");
-        if (cfg.get("rms_norm_eps")) df_eps = float(json_num(cfg, "rms_norm_eps"));
-        df_window = json_whole(cfg, "sliding_window");
-        if (const auto * rp = cfg.get("rope_parameters")) if (const auto * th = rp->get("rope_theta")) df_theta = float(json_num(*rp, "rope_theta"));
-        df_group = json_whole(dc, "conv_group_size");
-        std::vector<double> taps_ids;
-        if (const auto * t = dc.get("target_layer_ids")) for (const auto & v : t->arr) taps_ids.push_back(v.num);
-        const auto * mode = dc.get("selector_softcap_mode");
-        if (Dd != D || HDd != 128 || df_G != G || df_H % df_G || taps_ids != std::vector<double>{5, 23, 41, 48} || json_whole(dc, "block_size") != mtp_block ||
-            json_whole(dc, "conv_kernel_size") != 2 || json_whole(dc, "selector_top_k") != 16 || json_whole(dc, "selector_rank") != 256 || D % df_group ||
-            !mode || mode->str != "after_correction" || df_window > 1 << 24)
-            throw std::runtime_error("inkling2: unsupported DFlash2 drafter configuration in " + dir);
+        const auto c = tqllm::inkling2_selfspec::read_dflash2_config(dir, D, G, mtp_block);
+        const int Ld = c.layers;
+        df_H = c.heads; df_G = G; df_I = c.ffn; df_eps = c.eps; df_window = c.window; df_theta = c.theta; df_group = c.group;
         const auto idx = safetensors_index_file(std::filesystem::path(dir) / "model.safetensors");
         auto get = [&](const std::string & n) {
             const auto it = idx.find(n);
@@ -1511,7 +1496,7 @@ struct Inkling2Model::Impl {
         }
         if (df_sel.rows != 256) throw std::runtime_error("inkling2 DFlash2: selector shape");
         {   // the mask row: the target's normalised input row of the mask token (embedding + embed_norm)
-            const int mask = json_whole(dc, "mask_token_id", 0); if (uint64_t(mask) >= T("token_embd.weight").ne.at(1)) throw std::runtime_error("inkling2 DFlash2: mask_token_id beyond the vocabulary");
+            const int mask = c.mask; if (uint64_t(mask) >= T("token_embd.weight").ne.at(1)) throw std::runtime_error("inkling2 DFlash2: mask_token_id beyond the vocabulary");
             Dev mt = upload(&mask, 4), mf(size_t(D) * 4);
             K::embed(embed_ptr, mt.as<int>(), embed_norm.as<float>(), mf.as<float>(), 1, D, eps, s);
             df_mask = Dev(size_t(D) * 2);

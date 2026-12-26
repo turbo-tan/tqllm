@@ -210,7 +210,8 @@ struct GgufFile {
     int whole_or(const std::string & key, int fallback, int least = 0) const;  // the same, `fallback` when the key is absent
     // a token id; -1, also as an unsigned 4294967295, is how files say that there is none, and is no token of a vocabulary
     uint32_t token_id(const std::string & key, uint32_t fallback) const;
-    double real(const std::string & key) const;  // num() that refuses a text, an array and NaN under the key
+    uint32_t token_in(const std::string & key, uint64_t vocab) const;  // a token id that must be there and be one of `vocab` tokens
+    double real(const std::string & key) const;  // num() that refuses a text, an array, NaN and infinity under the key
     // String KV (e.g. general.architecture). Throws when the key is absent or is not a string;
     // `has` lets a caller branch on presence instead of catching.
     std::string str(const std::string & key) const;

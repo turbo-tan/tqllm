@@ -194,7 +194,7 @@ Dflash2Drafter::Dflash2Drafter(const std::string & path, int target_hidden, int 
     block_ = f.whole(A + "block_size", 1); group_ = f.whole(A + "conv_group_size", 1);
     window_ = f.whole_or(A + "attention.sliding_window", 0); rank_ = f.whole(A + "selector_rank", 1);
     theta_ = float(f.real(A + "rope.freq_base"));
-    mask_id_ = uint32_t(f.whole("tokenizer.ggml.mask_token_id"));
+    mask_id_ = f.token_in("tokenizer.ggml.mask_token_id", uint64_t(vocab_));
     if (f.has(A + "tap_mode") && f.str(A + "tap_mode") == "next_attn_mix") next_attn_mix_ = true;
     if (hd_ != 128 || f.whole(A + "selector_top_k") != 16 || f.whole(A + "conv_kernel_size") != 2 || block_ > 16 || window_ <= 0 || window_ > 1 << 24 || f.whole(A + "block_count") > kMostLayers || heads_ % kvheads_ || hidden_ % group_)
         throw std::runtime_error("DFlash2 drafter: unsupported shape");

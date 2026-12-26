@@ -13,6 +13,7 @@
 //
 // GgufFile::kv is a public member, so a file can be synthesized in memory: no model download, no
 // GPU, no CUDA. Fail-closed throughout - every case asserts a specific outcome.
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -162,8 +163,9 @@ static void check_whole() {
     check(f.whole_or("x.none", 3) == 3, "whole_or() falls back on an absent key");
     f.kv["x.count"].num = 1.5;
     check(f.real("x.count") == 1.5, "real() reads a fraction");
-    f.kv["x.text"].str = "3"; f.kv["x.list"].arr = {3};
-    for (const char * k : {"x.text", "x.list"}) {
+    for (const double bad : {double(INFINITY), -double(INFINITY), double(NAN)}) { set(bad); expect_throw([&] { f.real("x.count"); }, "x.count", "real() on a value that is not finite"); }
+    f.kv["x.text"].str = "3"; f.kv["x.list"].arr = {3}; f.kv["x.ilist"].iarr = {3}; f.kv["x.ulist"].uarr = {3};
+    for (const char * k : {"x.text", "x.list", "x.ilist", "x.ulist"}) {
         expect_throw([&] { f.whole(k); }, k, "whole() on a value that is no number");
         expect_throw([&] { f.real(k); }, k, "real() on a value that is no number");
     }
@@ -171,6 +173,10 @@ static void check_whole() {
     set(5);
     check(f.token_id("x.count", 7) == 5 && f.token_id("x.none", 7) == 7, "a token id is read, or the fallback");
     for (const double bad : {-2.0, 0.5, 1e300}) { set(bad); expect_throw([&] { f.token_id("x.count", 7); }, "x.count", "token_id() out of range"); }
+    set(5);
+    check(f.token_in("x.count", 6) == 5, "the last token of a vocabulary");
+    expect_throw([&] { f.token_in("x.count", 5); }, "x.count", "a token id beyond the vocabulary");
+    expect_throw([&] { f.token_in("x.none", 5); }, "x.none", "token_in() on an absent key");
     check_int_product("x", {46340, 46340});
     check_int_product("x", {0, 2147483647});
     expect_throw([] { check_int_product("x.a x x.b", {46341, 46341}); }, "x.a", "a product above the largest int");

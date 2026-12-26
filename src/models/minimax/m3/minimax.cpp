@@ -575,7 +575,8 @@ private:
         if (context_ > uint32_t(whole("context_length"))) throw std::runtime_error("minimax: context beyond the model's");
         if (whole("block_count", 1) > kMostLayers || experts_ > kMostExperts) throw std::runtime_error("minimax: block_count or expert_count is out of range");
         L_.resize(size_t(whole("block_count", 1)));
-        if (dense_lead_ >= int(L_.size()) || topk_ > experts_) throw std::runtime_error("minimax: leading_dense_block_count or expert_used_count is out of range");
+        // leading_dense_block_count may reach past the last layer: the converters write 3 for a file of fewer layers too
+        if (topk_ > experts_) throw std::runtime_error("minimax: expert_used_count is out of range");
         // the rotation runs on the first rope.dimension_count values of every query, key and indexer row
         if (rot_ % 2 || rot_ > hd_ || (idim_ > 0 && rot_ > idim_)) throw std::runtime_error("minimax: rope.dimension_count is odd or above a head's size");
         if (hq_ % hk_) throw std::runtime_error("minimax: attention.head_count is not a multiple of attention.head_count_kv");

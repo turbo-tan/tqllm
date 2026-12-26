@@ -94,6 +94,7 @@ inline double real(const Json & o, const char * k) {
 inline void check_sizes(const Config & c) {
     for (const uint32_t v : {c.hidden, c.heads, c.kvheads, c.head_dim, c.lin_kheads, c.lin_vheads, c.lin_dk, c.lin_dv})
         if (!v) throw std::runtime_error("qwen35: a size or a head count of the model is 0");
+    if (!c.layers || !c.ffn) throw std::runtime_error("qwen35: no layers (block_count, num_hidden_layers) or a feed-forward width of 0 (feed_forward_length, intermediate_size)");
     if (c.heads % c.kvheads || c.lin_vheads % c.lin_kheads) throw std::runtime_error("qwen35: heads must be a multiple of the key (and value) heads");
     if (c.layers > uint32_t(kMostLayers)) throw std::runtime_error("qwen35: block_count (num_hidden_layers) is out of range");
     if (c.conv_k != 4) throw std::runtime_error("Gated DeltaNet conv kernel must be 4");
@@ -219,6 +220,61 @@ struct DFlash {
     std::vector<DFlashLayer> L;
 };
 
+// the numbers of a drafter file, checked against the target; `columns`: the widest verify step. Returns the drafter's layer count
+inline int read_dflash_numbers(DFlash & dfl, const GgufFile & f, const Config & cfg, const EngineOptions & opt, int columns) {
+    const std::string A = "dflash.";
+    const int H = int(cfg.hidden);
+    if (f.whole(A + "embedding_length") != H) throw std::runtime_error("DFlash drafter hidden size mismatch");
+    dfl.dspine = spec::is_dspine(f);
+    dfl.dspark = f.tensors.count("markov_w1.weight") > 0;
+    if (dfl.dspine) dfl.spine = spec::dspine_config(f, H, int(cfg.vocab), int(cfg.layers), cfg.architecture);
+    dfl.ffn = f.whole(A + "feed_forward_length", 1);
+    dfl.theta = dfl.dspark ? float(f.num(A + "rope.freq_base", cfg.theta)) : cfg.theta;  // DFlash2: the target's, as before
+    const int F = dfl.ffn;
+    dfl.heads = f.whole(A + "attention.head_count", 1);
+    dfl.kvheads = f.whole(A + "attention.head_count_kv", 1);
+    dfl.hd = f.whole(A + "attention.key_length", 1);
+    dfl.block = f.whole(A + "block_size", 1);
+    dfl.nb = dfl.block;
+    if (dfl.dspark) {
+        if (!f.num(A + "sample_from_anchor", 1)) throw std::runtime_error("DSpark drafter: only sample_from_anchor is supported");
+        dfl.nb = std::min(dfl.nb, columns - 1);  // a runtime block may be shorter than the trained one; lattice <= verify width
+        dfl.block = dfl.nb + 1;
+    }
+    dfl.group = (dfl.dspark || dfl.dspine) ? 0 : f.whole(A + "conv_group_size", 1);
+    dfl.window = f.whole_or(A + "attention.sliding_window", 0);
+    if (opt.draft_window >= 0) {
+        std::fprintf(stderr, "tqllm: drafter window %d -> %d (--draft-window)\n", dfl.window, opt.draft_window);
+        dfl.window = opt.draft_window;
+    }
+    if (opt.draft_retrieve > 0 && dfl.window > 0) {
+        dfl.retr = std::min(opt.draft_retrieve, 128);
+        dfl.recent = std::max(64, dfl.window - dfl.retr * 16);
+        std::fprintf(stderr, "tqllm: drafter retrieval window: %d far chunks of 16 + %d recent positions (--draft-retrieve)\n",
+                     dfl.retr, dfl.recent);
+    }
+    dfl.topk = dfl.dspark ? 16 : f.whole(A + "selector_top_k");
+    dfl.rank = dfl.dspine ? dfl.spine.rank : dfl.dspark ? int(f.tensors.at("markov_w1.weight").ne.at(0)) : f.whole(A + "selector_rank", 1);
+    dfl.mask_id = f.token_in("tokenizer.ggml.mask_token_id", cfg.vocab);
+    for (double v : f.kv.at(A + "target_layers").arr) {
+        // N: the state after N layers, taken where layer N reads it; nothing reads the one after the last layer
+        if (!(v >= 0 && v < cfg.layers) || v != std::floor(v))
+            throw std::runtime_error("DFlash drafter: dflash.target_layers must name layers from 0 to " + std::to_string(int64_t(cfg.layers) - 1));
+        dfl.target_ids.push_back(int(v));
+    }
+    const int nl = f.whole(A + "block_count", 1);
+    if (dfl.target_ids.empty() || dfl.block > 1024 || dfl.window > 1 << 24 || nl > kMostLayers || dfl.heads % dfl.kvheads || (dfl.group && H % dfl.group))
+        throw std::runtime_error("DFlash drafter: a number of the file is out of range");
+    check_int_product("DFlash drafter: dflash.attention.head_count x attention.key_length", {dfl.heads, dfl.hd, 3});
+    check_int_product("DFlash drafter: 2 x dflash.feed_forward_length", {2, dfl.ffn});
+    check_int_product("DFlash drafter: dflash.block_count x the key and value rows", {nl, 2, dfl.kvheads, dfl.hd});
+    check_int_product("DFlash drafter: dflash.target_layers x embedding_length", {int64_t(dfl.target_ids.size()), H});
+    if (dfl.dspark ? dfl.hd != 256 || dfl.rank != 256 || dfl.heads / dfl.kvheads > 8
+                   : !qwen35::dflash2_shape_ok(dfl.hd, dfl.topk, dfl.dspine ? 2 : f.whole(A + "conv_kernel_size"), F))
+        throw std::runtime_error(dfl.dspark ? "unsupported DSpark drafter shape" : "unsupported DFlash2 drafter shape");
+    return nl;
+}
+
 // Arch strings this engine can parse. `qwen35` is the dense hybrid; `qwen35moe` is the same
 // hybrid with a mixture-of-experts FFN in every block. Anything else must be rejected here: a
 // silently mis-parsed arch produces a model that loads, runs, and emits fluent wrong text.
@@ -334,7 +390,7 @@ inline Config config_from_gguf(const GgufFile & f) {
 
     check_sizes(c);
     const auto & emb = f.tensors.at("token_embd.weight");
-    if (emb.ne.size() != 2) throw std::runtime_error("token_embd.weight is not a matrix");
+    if (emb.ne.size() < 2) throw std::runtime_error("token_embd.weight is not a matrix");
     c.vocab = uint32_t(emb.ne[1]);
     c.tied = !f.tensors.count("output.weight");
     c.tiled = true;

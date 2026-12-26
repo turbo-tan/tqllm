@@ -306,7 +306,7 @@ double GgufFile::num(const std::string & key, double fallback) const {
 }
 // A string or an array under the key leaves num at 0, which is no number of the file. The folder readers fill values by
 // hand: there the content decides.
-static bool holds_number(const GgufValue & v) { return v.number && v.str.empty() && v.strs.empty() && v.arr.empty(); }
+static bool holds_number(const GgufValue & v) { return v.number && v.str.empty() && v.strs.empty() && v.arr.empty() && v.iarr.empty() && v.uarr.empty(); }
 uint64_t GgufFile::count(const std::string & key, uint64_t fallback, uint64_t most) const {
     const auto it = kv.find(key);
     if (it == kv.end()) return fallback;
@@ -323,7 +323,7 @@ int GgufFile::whole(const std::string & key, int least) const {
 }
 double GgufFile::real(const std::string & key) const {
     const double v = num(key);
-    if (!holds_number(kv.at(key)) || std::isnan(v)) throw std::runtime_error("GGUF key " + key + " must be a number");
+    if (!holds_number(kv.at(key)) || !std::isfinite(v)) throw std::runtime_error("GGUF key " + key + " must be a number");
     return v;
 }
 int GgufFile::whole_or(const std::string & key, int fallback, int least) const { return has(key) ? whole(key, least) : fallback; }
@@ -331,6 +331,11 @@ uint32_t GgufFile::token_id(const std::string & key, uint32_t fallback) const {
     if (!has(key)) return fallback;
     const double v = real(key);
     return v == -1 || v == 4294967295.0 ? ~uint32_t(0) : uint32_t(whole(key));
+}
+uint32_t GgufFile::token_in(const std::string & key, uint64_t vocab) const {
+    const int id = whole(key);
+    if (uint64_t(id) >= vocab) throw std::runtime_error("GGUF key " + key + " = " + std::to_string(id) + " lies beyond the vocabulary of " + std::to_string(vocab));
+    return uint32_t(id);
 }
 void check_int_product(const std::string & what, std::initializer_list<int64_t> factors) {
     int64_t p = 1;

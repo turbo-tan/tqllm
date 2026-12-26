@@ -1,5 +1,6 @@
 #pragma once
 // Optional 1-loop LoRA draft adapter loader and side-path GEMM helper for Inkling-2-Mini self-speculation.
+#include "gguf.hpp"
 #include "inkling2_experts.hpp"
 #include "nlohmann/json.hpp"
 #include "safetensors.hpp"
@@ -113,6 +114,34 @@ inline bool is_dflash2_dir(const std::string & dir) {
         const auto * a = j.get("architectures");
         return a && !a->arr.empty() && a->arr[0].str == "DFlash2DraftModel";
     } catch (const std::exception &) { return false; }
+}
+
+// config.json of a DFlash2 drafter folder, checked against the target's hidden size, K/V heads and block
+struct Dflash2Config { int layers = 0, heads = 0, ffn = 0, window = 0, group = 0, mask = 0; float eps = 1e-6f, theta = 1e4f; };
+inline Dflash2Config read_dflash2_config(const std::string & dir, int hidden, int kv_heads, int block) {
+    const auto cfg = read_json_file(std::filesystem::path(dir) / "config.json");
+    const auto * dcp = cfg.get("dflash_config");
+    if (!dcp) throw std::runtime_error("inkling2 DFlash2: no dflash_config in " + dir);
+    const auto & dc = *dcp;
+    Dflash2Config c;
+    const int head_dim = json_whole(cfg, "head_dim");
+    c.layers = json_whole(cfg, "num_hidden_layers"); c.heads = json_whole(cfg, "num_attention_heads"); c.ffn = json_whole(cfg, "intermediate_size");
+    if (cfg.get("rms_norm_eps")) c.eps = float(json_num(cfg, "rms_norm_eps"));
+    c.window = json_whole(cfg, "sliding_window");
+    if (const auto * rp = cfg.get("rope_parameters")) if (rp->get("rope_theta")) c.theta = float(json_num(*rp, "rope_theta"));
+    c.group = json_whole(dc, "conv_group_size"); c.mask = json_whole(dc, "mask_token_id", 0);
+    std::vector<double> taps;
+    if (const auto * t = dc.get("target_layer_ids")) for (const auto & v : t->arr) taps.push_back(v.num);
+    const auto * mode = dc.get("selector_softcap_mode");
+    if (json_whole(cfg, "hidden_size") != hidden || head_dim != 128 || json_whole(cfg, "num_key_value_heads") != kv_heads || c.heads % kv_heads ||
+        taps != std::vector<double>{5, 23, 41, 48} || json_whole(dc, "block_size") != block || json_whole(dc, "conv_kernel_size") != 2 ||
+        json_whole(dc, "selector_top_k") != 16 || json_whole(dc, "selector_rank") != 256 || hidden % c.group || !mode || mode->str != "after_correction" ||
+        c.window > 1 << 24)
+        throw std::runtime_error("inkling2: unsupported DFlash2 drafter configuration in " + dir);
+    if (c.layers > kMostLayers) throw std::runtime_error("inkling2 DFlash2: num_hidden_layers is out of range");
+    check_int_product("inkling2 DFlash2: num_attention_heads x head_dim", {int64_t(c.heads) + 2 * int64_t(kv_heads), head_dim});
+    check_int_product("inkling2 DFlash2: 2 x intermediate_size", {2, c.ffn});
+    return c;
 }
 
 template <typename LayerVec>
