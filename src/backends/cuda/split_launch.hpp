@@ -41,11 +41,14 @@ std::shared_ptr<TpComm> split_comm(const EngineOptions & o, const char * protoco
 
 std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t margin, int slots,
                                       const EngineOptions & opt, const std::function<std::unique_ptr<Engine>(uint32_t)> & load,
-                                      const size_t & exp_bytes, const std::function<void(Engine &)> & after_keep);
+                                      const size_t & exp_bytes, const std::function<void(Engine &)> & after_keep,
+                                      const SplitFitHint * fit_hint = nullptr);
 std::unique_ptr<Engine> run_single_fit(const char * label, uint32_t req_ctx, uint64_t margin,
                                        const EngineOptions & opt,
                                        const std::function<std::unique_ptr<Engine>(uint32_t, size_t *)> & load,
-                                       const std::function<void(Engine &)> & after_keep);
+                                       const std::function<void(Engine &)> & after_keep,
+                                       const SplitFitHint * fit_hint = nullptr,
+                                       uint32_t first_ctx = 0);
 
 struct InProcSplitState {
     std::shared_ptr<TpComm> root_comm;

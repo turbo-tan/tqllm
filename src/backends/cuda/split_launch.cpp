@@ -18,7 +18,8 @@ std::shared_ptr<TpComm> split_comm(const EngineOptions & o, const char * protoco
 
 std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t margin, int slots,
                                       const EngineOptions & opt, const std::function<std::unique_ptr<Engine>(uint32_t)> & load,
-                                      const size_t & exp_bytes, const std::function<void(Engine &)> & after_keep) {
+                                      const size_t & exp_bytes, const std::function<void(Engine &)> & after_keep,
+                                      const SplitFitHint * fit_hint) {
     if (!opt.fit) {
         auto e = load(req_ctx);
         warn_dropped_tier(*e, req_ctx, false);
@@ -26,14 +27,19 @@ std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t 
         return e;
     }
     SplitFit fit(req_ctx, opt.fit_min_ctx, margin);
-    struct Wire { uint32_t ctx; uint32_t loaded; uint64_t free_b, total_b; uint32_t lossy, pad; uint64_t dropped_tier; };
+    struct Wire {
+        uint32_t ctx; uint32_t loaded; uint64_t free_b, total_b; uint32_t lossy, pad; uint64_t dropped_tier;
+        uint32_t tier_fit_ctx, no_tier_fit_ctx;
+    };
     for (uint32_t ctx = req_ctx;;) {
         auto e = fit_try_load([&] { return load(ctx); }, [] { cudaGetLastError(); });
         size_t tot = 0;
         size_t free_now = device_free_bytes(&tot);
         free_now = free_now > exp_bytes ? free_now - exp_bytes : 0;
         const Wire mine{ctx, e ? 1u : 0u, e ? uint64_t(free_now) : 0u, uint64_t(tot), opt.fit_lossy ? 1u : 0u, 0u,
-                        e ? uint64_t(e->memory_report().dropped_tier) : 0u};
+                        e ? uint64_t(e->memory_report().dropped_tier) : 0u,
+                        fit_hint ? fit_hint->tier_fit_ctx : 0u,
+                        fit_hint ? fit_hint->no_tier_fit_ctx : 0u};
         std::vector<Wire> all(size_t(comm.world()));
         comm.ctl_all_gather(&mine, all.data(), sizeof mine);
         std::vector<SplitLoad> ranks;
@@ -41,7 +47,8 @@ std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t 
             if (all[r].ctx != ctx)
                 throw std::runtime_error("--split layer: the ranks lost step in the memory fit (context " + std::to_string(ctx) + " here, " +
                                          std::to_string(all[r].ctx) + " on rank " + std::to_string(r) + ")");
-            ranks.push_back({all[r].loaded != 0, all[r].free_b, all[r].total_b, all[r].lossy != 0, all[r].dropped_tier});
+            ranks.push_back({all[r].loaded != 0, all[r].free_b, all[r].total_b, all[r].lossy != 0, all[r].dropped_tier,
+                             all[r].tier_fit_ctx, all[r].no_tier_fit_ctx});
         }
         const SplitFitStep step = fit.next(ctx, ranks);
         if (step.kind != SplitFitStep::keep || ctx != req_ctx)
@@ -76,7 +83,9 @@ std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t 
 std::unique_ptr<Engine> run_single_fit(const char * label, uint32_t req_ctx, uint64_t margin,
                                        const EngineOptions & opt,
                                        const std::function<std::unique_ptr<Engine>(uint32_t, size_t *)> & load,
-                                       const std::function<void(Engine &)> & after_keep) {
+                                       const std::function<void(Engine &)> & after_keep,
+                                       const SplitFitHint * fit_hint,
+                                       uint32_t first_ctx) {
     if (!opt.fit) {
         auto e = load(req_ctx, nullptr);
         warn_dropped_tier(*e, req_ctx, false);
@@ -84,14 +93,17 @@ std::unique_ptr<Engine> run_single_fit(const char * label, uint32_t req_ctx, uin
         return e;
     }
     SplitFit fit(req_ctx, opt.fit_min_ctx, margin);
-    for (uint32_t ctx = req_ctx;;) {
+    const uint32_t init_ctx = (opt.fit_lossy && first_ctx >= opt.fit_min_ctx && first_ctx < req_ctx) ? first_ctx : req_ctx;
+    for (uint32_t ctx = init_ctx;;) {
         size_t planned_exp = 0;
         auto e = fit_try_load([&] { return load(ctx, &planned_exp); }, [] { cudaGetLastError(); });
         size_t tot = 0;
         size_t fr = device_free_bytes(&tot);
         fr = fr > planned_exp ? fr - planned_exp : 0;
         const uint64_t dropped = e ? uint64_t(e->memory_report().dropped_tier) : 0u;
-        const SplitFitStep step = fit.next(ctx, {{e != nullptr, uint64_t(fr), uint64_t(tot), opt.fit_lossy, dropped}});
+        const SplitFitStep step = fit.next(ctx, {{e != nullptr, uint64_t(fr), uint64_t(tot), opt.fit_lossy, dropped,
+                                                  fit_hint ? fit_hint->tier_fit_ctx : 0u,
+                                                  fit_hint ? fit_hint->no_tier_fit_ctx : 0u}});
         if (dropped && step.kind == SplitFitStep::load)
             std::fprintf(stderr, "tqllm: fit: %s loads at context %u only without its experts in RAM, next try: %u\n", label, ctx, step.ctx);
         if (step.kind == SplitFitStep::keep) {

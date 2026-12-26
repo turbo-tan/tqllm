@@ -1400,10 +1400,11 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               size_t * planned_experts, size_t host_avail,
                                               bool enable_mtp, bool prompt_cache,
                                               int prefill_int8,
-                                              NemoChonkDenseQuant dense_quant) {
+                                              NemoChonkDenseQuant dense_quant,
+                                              SplitFitHint * fit_hint) {
     return std::make_unique<NemoChonkCuda>(g, std::move(cfg), context, range, std::move(comm),
                                            expert_budget, keep_free, planned_experts, host_avail,
-                                           enable_mtp, prompt_cache, prefill_int8, dense_quant);
+                                           enable_mtp, prompt_cache, prefill_int8, dense_quant, fit_hint);
 }
 
 void nemochonk_calibrate_cpu_lane(Engine & engine) {

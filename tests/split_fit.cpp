@@ -235,6 +235,61 @@ int main() {
         check(w.find("48.0 GiB") != std::string::npos && w.find("49152") != std::string::npos && w.find("smaller --context") != std::string::npos &&
               ws.find("smaller --context") == std::string::npos && ws.find("lower -fitc") != std::string::npos, "the warning: what, cost, what to do");
     }
+    {   // fit_ctx_from_headroom math
+        constexpr uint64_t kv_pp = 100ull << 10;
+        check(tqllm::fit_ctx_from_headroom(65536, 100, 100, 0) == 0, "zero kv_per_pos -> unknown");
+        check(tqllm::fit_ctx_from_headroom(65536, 5000ull << 20, (5000ull << 20) + 8192ull * kv_pp, kv_pp) == 57344,
+              "exact deficit trim aligns to 57344");
+        check(tqllm::fit_ctx_from_headroom(57344, (5000ull << 20) + 512ull * kv_pp, 5000ull << 20, kv_pp) == 57344,
+              "surplus below kAlign keeps 57344");
+        check(tqllm::fit_ctx_from_headroom(53248, (5000ull << 20) + 4096ull * kv_pp, 5000ull << 20, kv_pp) == 57344,
+              "surplus >= kAlign steps up to 57344");
+        check(tqllm::fit_ctx_from_headroom(65536, 100ull << 20, 10000ull << 20, kv_pp) == 1u,
+              "huge deficit returns below-kAlign sentinel 1");
+    }
+    {   // Measured tier_fit_ctx cuts 6-7 binary search loads to 2 loads while preserving passed_over()
+        auto run_hinted = [&](uint32_t asked, uint32_t min_ctx, uint32_t tier_max, uint32_t no_tier_max, uint32_t first_ctx = 0) {
+            tqllm::SplitFit f(asked, min_ctx, margin);
+            uint32_t ctx = (first_ctx >= min_ctx && first_ctx < asked) ? first_ctx : asked;
+            int loads = 0;
+            tqllm::SplitFitStep step{tqllm::SplitFitStep::fail, 0};
+            bool dropped = false;
+            for (;;) {
+                ++loads;
+                const bool ok_tier = ctx <= tier_max;
+                const bool ok_any = ctx <= no_tier_max;
+                const tqllm::SplitLoad ld{ok_any, ok_any ? margin : 0, margin * 20, true,
+                                          (ok_any && !ok_tier) ? (12ull << 30) : 0,
+                                          tier_max ? tier_max : 1u, no_tier_max ? no_tier_max : 1u};
+                step = f.next(ctx, {ld});
+                dropped = ld.dropped_tier > 0;
+                if (step.kind != tqllm::SplitFitStep::load) break;
+                ctx = step.ctx;
+            }
+            return std::tuple<tqllm::SplitFitStep, int, bool, uint32_t>{step, loads, dropped, f.passed_over()};
+        };
+        const auto [s1, l1, d1, p1] = run_hinted(65536, 4096, 57344, 61440);
+        check(s1.kind == tqllm::SplitFitStep::keep && s1.ctx == 57344 && !d1 && l1 == 2 && p1 == 61440,
+              "65536 OOM jumps straight to 57344 in 2 loads and reports passed_over 61440");
+        const auto [s2, l2, d2, p2] = run_hinted(65536, 4096, 53248, 57344);
+        check(s2.kind == tqllm::SplitFitStep::keep && s2.ctx == 53248 && !d2 && l2 == 2 && p2 == 57344,
+              "auto tier jumps straight to 53248 in 2 loads and reports passed_over 57344");
+        const auto [s3, l3, d3, p3] = run_hinted(61440, 4096, 57344, 61440);
+        check(s3.kind == tqllm::SplitFitStep::keep && s3.ctx == 57344 && !d3 && l3 == 2 && p3 == 61440,
+              "61440 dropped-tier jumps straight to 57344 in 2 loads");
+        const auto [s4, l4, d4, p4] = run_hinted(65536, 61440, 57344, 61440);
+        check(s4.kind == tqllm::SplitFitStep::keep && s4.ctx == 61440 && d4 && l4 == 2 && p4 == 0,
+              "-fitc 61440 jumps directly to 61440 and keeps without tier in 2 loads");
+        const auto [s5, l5, d5, p5] = run_hinted(65536, 4096, 57344, 61440, 53248);
+        check(s5.kind == tqllm::SplitFitStep::keep && s5.ctx == 57344 && !d5 && l5 == 2 && p5 == 61440,
+              "conservative first_ctx 53248 steps up to 57344 in 2 loads");
+        const auto [s6, l6, d6, p6] = run_hinted(65536, 4096, 57344, 61440, 57344);
+        check(s6.kind == tqllm::SplitFitStep::keep && s6.ctx == 57344 && !d6 && l6 == 1 && p6 == 61440,
+              "exact first_ctx 57344 keeps in 1 load");
+        const auto [s7, l7, d7, p7] = run_hinted(65536, 4096, 0, 0);
+        check(s7.kind == tqllm::SplitFitStep::fail && l7 == 2,
+              "impossible budget jumps to min_ctx and fails in 2 loads");
+    }
     std::puts(failures ? "split fit: FAILED" : "split fit: OK");
     return failures ? 1 : 0;
 }

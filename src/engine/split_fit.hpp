@@ -18,6 +18,7 @@
 // -fitc keeps them, the same readings are judged again without this rule. -fitl off allows no shorter context: load taken.
 // Pure host logic (tests/split_fit.cpp); the loads, the memory readings and the socket are the caller's.
 #include "fit_context.hpp"
+#include "../core/split_fit_hint.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -33,6 +34,8 @@ struct SplitLoad {         // one rank's result of one load attempt
     uint64_t total_b = 0;  // device memory
     bool fit_lossy = true; // this rank permits a shorter context
     uint64_t dropped_tier = 0;  // host RAM for MoE experts the load gave up to fit (EngineMemory::dropped_tier)
+    uint32_t tier_fit_ctx = 0;     // SplitFitHint::tier_fit_ctx (0 = unknown)
+    uint32_t no_tier_fit_ctx = 0;  // SplitFitHint::no_tier_fit_ctx (0 = unknown)
 };
 
 struct SplitFitStep {
@@ -56,10 +59,21 @@ public:
         seen_.push_back({ctx, seen});
         if (std::any_of(seen.begin(), seen.end(), [](const SplitLoad & r) { return !r.fit_lossy; })) take_dropped_ = true;
         const std::vector<SplitLoad> ranks = judged(seen);
+        const bool want_tier = !take_dropped_;
+        uint32_t hb = 0;
+        const bool has_hb = hint_bound(seen, want_tier, hb);
         if (fits(ranks)) {
             oks_.push_back({ctx, ranks});
             if (ctx >= ok_) { ok_ = ctx; ok_free_ = ranks; }
-            if (ctx == ok_ && (ctx >= asked_ || !bad_ || loads_ >= kMaxLoads)) return {SplitFitStep::keep, ctx};
+            if (ctx == ok_ && (ctx >= asked_ || loads_ >= kMaxLoads)) return {SplitFitStep::keep, ctx};
+            if (has_hb) {
+                if (hb <= ok_) return ctx == ok_ ? SplitFitStep{SplitFitStep::keep, ctx} : SplitFitStep{SplitFitStep::load, ok_};
+                uint32_t target = std::min(asked_, hb / kAlign * kAlign);
+                if (bad_ && target >= bad_) target = (bad_ - 1) / kAlign * kAlign;
+                if (target > ok_ && !already_tried(target)) return {SplitFitStep::load, target};
+                if (ctx == ok_) return {SplitFitStep::keep, ctx};
+            }
+            if (ctx == ok_ && !bad_) return {SplitFitStep::keep, ctx};
             const uint32_t up = loads_ < kMaxLoads ? between() : ok_;
             if (up && up != ok_) return {SplitFitStep::load, up};  // an estimate above ok_, or the measuring probe below it
             return ctx == ok_ ? SplitFitStep{SplitFitStep::keep, ctx} : SplitFitStep{SplitFitStep::load, ok_};
@@ -73,10 +87,24 @@ public:
         if (!bad_ || ctx < bad_) { bad_ = ctx; bad_free_ = ranks; }
         if (std::all_of(ranks.begin(), ranks.end(), [](const SplitLoad & r) { return r.loaded; })) fails_.push_back({ctx, ranks});
         if (ok_) {  // a fitting context is known: try between (or measure below it), or go back to it
+            if (has_hb && loads_ < kMaxLoads) {
+                if (hb <= ok_) return {SplitFitStep::load, ok_};
+                uint32_t target = std::min(bad_ > kAlign ? bad_ - kAlign : ok_, hb / kAlign * kAlign);
+                if (target > ok_ && !already_tried(target)) return {SplitFitStep::load, target};
+            }
             const uint32_t up = loads_ < kMaxLoads ? between() : ok_;
             return {SplitFitStep::load, up ? up : ok_};
         }
         if (ctx <= min_ctx_) return without_tier(ctx);
+        if (has_hb && loads_ < kMaxLoads) {
+            if (hb < min_ctx_) {
+                if (!already_tried(min_ctx_)) return {SplitFitStep::load, min_ctx_};
+            } else {
+                const uint32_t max_below = ctx > kAlign ? (ctx - 1) / kAlign * kAlign : min_ctx_;
+                const uint32_t target = std::min(max_below, std::max(min_ctx_, hb / kAlign * kAlign));
+                if (target < ctx && !already_tried(target)) return {SplitFitStep::load, target};
+            }
+        }
         const uint32_t half = std::max(min_ctx_, ctx / 2 / kAlign * kAlign);
         return {SplitFitStep::load, half >= ctx ? min_ctx_ : half};
     }
@@ -105,8 +133,22 @@ public:
     // the longest context that fitted only without the experts in host RAM and was passed over for ok(); 0: none
     uint32_t passed_over() const {
         uint32_t c = 0;
-        if (!take_dropped_)
+        if (!take_dropped_) {
             for (const auto & o : seen_) if (o.ctx > ok_ && dropped(o.ranks) && fits(o.ranks)) c = std::max(c, o.ctx);
+            if (!c && ok_ && ok_ < asked_) {
+                uint32_t nb = 0;
+                for (const auto & o : seen_) {
+                    if (o.ctx == ok_ && hint_bound(o.ranks, false, nb) && nb >= ok_ + kAlign) {
+                        uint32_t est = std::min(asked_, nb / kAlign * kAlign);
+                        for (const auto & f : seen_) {
+                            if (f.ctx > ok_ && !dropped(f.ranks) && !fits(f.ranks) && f.ctx <= est)
+                                est = f.ctx > kAlign ? (f.ctx - 1) / kAlign * kAlign : 0;
+                        }
+                        if (est > ok_) c = std::max(c, est);
+                    }
+                }
+            }
+        }
         return c;
     }
 
@@ -114,6 +156,21 @@ private:
     static constexpr uint32_t kBisectSpan = 4 * kAlign;
     static constexpr double kMinPerPos = 1024;  // bytes per position per rank; real KV is several KB
     struct Ok { uint32_t ctx; std::vector<SplitLoad> ranks; };
+    bool already_tried(uint32_t ctx) const {
+        return std::any_of(seen_.begin(), seen_.end(), [&](const Ok & o) { return o.ctx == ctx; });
+    }
+    static bool hint_bound(const std::vector<SplitLoad> & ranks, bool with_tier, uint32_t & out) {
+        bool any = false;
+        uint32_t mn = UINT32_MAX;
+        for (const auto & r : ranks) {
+            const uint32_t h = with_tier ? r.tier_fit_ctx : r.no_tier_fit_ctx;
+            if (!h) continue;
+            any = true;
+            mn = std::min(mn, h == 1u ? 0u : h);
+        }
+        if (any) out = mn;
+        return any;
+    }
     static bool dropped(const std::vector<SplitLoad> & ranks) {
         return std::any_of(ranks.begin(), ranks.end(), [](const SplitLoad & r) { return r.dropped_tier > 0; });
     }
@@ -140,7 +197,18 @@ private:
             if (!bad_ || o.ctx < bad_) { bad_ = o.ctx; bad_free_ = o.ranks; }
             if (std::all_of(o.ranks.begin(), o.ranks.end(), [](const SplitLoad & r) { return r.loaded; })) fails_.push_back(o);
         }
-        const uint32_t to = loads_ < kMaxLoads ? between() : ok_;
+        uint32_t to = loads_ < kMaxLoads ? between() : ok_;
+        if (loads_ < kMaxLoads && !seen_.empty()) {
+            uint32_t nb = 0;
+            if (hint_bound(seen_.back().ranks, false, nb)) {
+                if (nb <= ok_) to = ok_;
+                else {
+                    uint32_t target = std::min(asked_, nb / kAlign * kAlign);
+                    if (bad_ && target >= bad_) target = (bad_ - 1) / kAlign * kAlign;
+                    if (target > ok_ && !already_tried(target)) to = target;
+                }
+            }
+        }
         return {to == ctx ? SplitFitStep::keep : SplitFitStep::load, to};
     }
     // a context between the largest fitting one and the smallest failing one, or ok_ when none is worth a load

@@ -196,7 +196,8 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
                              std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                              size_t * planned_experts, size_t shared_host_avail, bool enable_mtp,
                              bool prompt_cache, int prefill_int8,
-                             NemoChonkDenseQuant dense_quant)
+                             NemoChonkDenseQuant dense_quant,
+                             SplitFitHint * fit_hint)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
       tp(std::move(comm)), chunk(int(std::min<uint32_t>(ctx, uint32_t(nemochonk_default_chunk(cfg.hidden))))),
       pf_chunk(chunk), mtp_enabled(enable_mtp), prompt_cache_on(prompt_cache),
@@ -270,7 +271,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     const auto t_state0 = std::chrono::steady_clock::now();
     bank_keep_free = std::max(keep_free, kNemoChonkMinDecodeReserve);
     allocate_state();
-    const size_t planned_exp = setup_experts(g, expert_budget, bank_keep_free, host_avail);
+    const size_t planned_exp = setup_experts(g, expert_budget, bank_keep_free, host_avail, fit_hint);
     if (planned_experts) *planned_experts = planned_exp;
     synchronize();
     load_timings.graph_setup_ms = init_ctx_ms +
