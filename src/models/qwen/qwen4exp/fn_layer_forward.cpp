@@ -126,7 +126,8 @@ int DecodeModel::hc_path(const std::string & prefix, int n) const {
     const bool gpu_proj = cp.resident && !cp.cpu_q8_projection && !exact_f32() && !bf16_act() &&
                           !Checkpoint::dense_int8_mode() && !cp.f32_q6_projection;
     if (cp.rt.block_seqs <= 1 && tqllm::hc_row_scales_h(n, copies, gpu_proj)) return 2;
-    if ((n <= 8 || cp.rt.block_seqs > 1) && gpu_proj && cp.has_tensor(prefix + "hc_attn_down_inject.weight") && cp.has_tensor(prefix + "hc_ffn_down_inject.weight") &&
+    if (tqllm::hc_merged_rows(n, cp.rt.block_seqs, cp.mixer_in_file(prefix + "hc_attn_") && cp.mixer_in_file(prefix + "hc_ffn_")) &&
+        gpu_proj && cp.has_tensor(prefix + "hc_attn_down_inject.weight") && cp.has_tensor(prefix + "hc_ffn_down_inject.weight") &&
         cp.takes_half_input(prefix + "hc_attn_down_inject.weight") && cp.takes_half_input(prefix + "hc_ffn_down_inject.weight") &&
         cp.takes_half_input(prefix + "hc_attn_up.weight") && cp.takes_half_input(prefix + "hc_ffn_up.weight")) return 3;
     return (cp.rt.block_seqs <= 1 &&
@@ -330,13 +331,16 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                         cp.prepare_mxfp8_hc_x(prefix + "hc_ffn_down.weight", prefix + "hc_ffn_inject.weight",
                                               width, c.hc_low_rank, c.hc, n, &ffn_x8, &ffn_sx);
     std::unique_ptr<Device<__half>> normh;
-    if ((hc_rsh && (!pq_attn || !pq_ffn)) || hc_qdi) normh = std::make_unique<Device<__half>>(size_t(width) * n);
+    // two-tensor quantised mixers of a decode block: the norm writes the FP16 image their joined projection reads
+    const bool plain_hc = !hc_rs && !hc_rsh && !hc_qdi;
+    const bool join_attn = plain_hc && cp.joins_exact(prefix + "hc_attn_", n), join_ffn = plain_hc && cp.joins_exact(prefix + "hc_ffn_", n);
+    if ((hc_rsh && (!pq_attn || !pq_ffn)) || hc_qdi || join_attn || join_ffn) normh = std::make_unique<Device<__half>>(size_t(width) * n);
     __half * attn_normh = pq_attn ? nullptr : (normh ? normh->p : nullptr);
     const float * attn_gamma = cp.dense_device(prefix + "hc_attn_norm.weight");
     if (hc_rs) tqllm_cuda::hc_norm_rs_bf16(residual->p, attn_gamma, rs->p, normb->p, h, c.hc, n, float(cp.epsilon), nullptr);
     else if (hc_rsh && res_b) tqllm_cuda::hc_norm_rs_h(res_b, attn_gamma, rs->p, attn_normh, h, c.hc, n, float(cp.epsilon), nullptr, inj_img, attn_x8, attn_sx);
     else if (hc_rsh || hc_qdi) tqllm_cuda::hc_norm_rs_h(residual->p, attn_gamma, rs->p, attn_normh, h, c.hc, n, float(cp.epsilon), nullptr, inj_img, attn_x8, attn_sx);
-    else tqllm_cuda::hc_norm_bf16(residual->p, attn_gamma, norm.p, normb->p, h, c.hc, n, float(cp.epsilon), nullptr);
+    else tqllm_cuda::hc_norm_bf16(residual->p, attn_gamma, norm.p, join_attn ? nullptr : normb->p, h, c.hc, n, float(cp.epsilon), nullptr, join_attn ? normh->p : nullptr);
     // the attention / GDN projections read the mixer's FP16 image of its output (the conversion they did gives the same rows)
     // (and its BF16 image for the BF16 GDN alpha / beta and indexer k / q projections)
     std::unique_ptr<Device<__half>> mixh; std::unique_ptr<Device<__nv_bfloat16>> mixb;
@@ -344,7 +348,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // decode blocks on the plain path: the fused up + mix launch writes the FP16 image of the mixed rows, which the attention /
     // GDN projections (attn_h) and the experts and the shared expert (ffn_h_img) read instead of converting them
     std::unique_ptr<Device<__half>> mix_img[2];
-    if (!hc_rs && !hc_rsh && (n <= 8 || hc_qdi)) for (auto & m : mix_img) m = std::make_unique<Device<__half>>(size_t(n) * h);
+    if (!hc_rs && !hc_rsh && (n <= 8 || hc_qdi || join_attn || join_ffn)) for (auto & m : mix_img) m = std::make_unique<Device<__half>>(size_t(n) * h);
     const __half * attn_h = nullptr;
     const bool need_cap_attn = cap_next_attn_mix && cap_layers && cap_out && layer > 0 &&
                                std::find(cap_layers->begin(), cap_layers->end(), layer - 1) != cap_layers->end();
@@ -362,9 +366,9 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                      res_b ? nullptr : residual->p, rs->p, attn_gamma,
                      mixh ? mixh->p : nullptr, mixb ? mixb->p : nullptr, res_b);
     else if (hc_qdi) { mix_device_qdi(cp, prefix + "hc_attn_", normh->p, n, mixed.p, inject.p, residual->p, rs->p, attn_gamma, mix_img[0]->p); attn_h = mix_img[0]->p; }
-    else if (mix_device(cp, prefix + "hc_attn_", norm.p, n, mixed.p, inject.p, normb->p,
+    else if (mix_device(cp, prefix + "hc_attn_", norm.p, n, mixed.p, inject.p, join_attn ? nullptr : normb->p,
                         hc_rs ? residual->p : nullptr, hc_rs ? rs->p : nullptr, hc_rs ? attn_gamma : nullptr, branch,
-                        mix_img[0] ? mix_img[0]->p : nullptr)) attn_h = mix_img[0]->p;
+                        mix_img[0] ? mix_img[0]->p : nullptr, join_attn ? normh->p : nullptr)) attn_h = mix_img[0]->p;
     if (mixh) attn_h = mixh->p;
     if (cap_next_attn_mix && cap_layers && cap_out && layer > 0) {
         const size_t row_off = sink ? size_t(sink->off) : 0;
@@ -498,10 +502,10 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     else if (hc_rsh && comb_b) tqllm_cuda::hc_combine_norm_rs_h(residual->p, block.p, inject.p, comb_b, cp.dense_device(prefix + "hc_ffn_norm.weight"), rs->p, ffn_normh, h, c.hc, n, float(cp.epsilon), nullptr, inj_img, ffn_x8, ffn_sx);
     else if (hc_rsh || hc_qdi) tqllm_cuda::hc_combine_norm_rs_h(residual->p, block.p, inject.p, comb, cp.dense_device(prefix + "hc_ffn_norm.weight"), rs->p, ffn_normh, h, c.hc, n, float(cp.epsilon), nullptr, inj_img, ffn_x8, ffn_sx);
     else {
-        if (comb != residual->p) tqllm_cuda::hc_combine_norm_bf16(residual->p, block.p, inject.p, cp.dense_device(prefix + "hc_ffn_norm.weight"), comb, norm.p, normb->p, h, c.hc, n, float(cp.epsilon), nullptr);
+        if (comb != residual->p) tqllm_cuda::hc_combine_norm_bf16(residual->p, block.p, inject.p, cp.dense_device(prefix + "hc_ffn_norm.weight"), comb, norm.p, join_ffn ? nullptr : normb->p, h, c.hc, n, float(cp.epsilon), nullptr, join_ffn ? normh->p : nullptr);
         else {
             tqllm_cuda::hc_combine(residual->p, block.p, inject.p, comb, h, c.hc, n, nullptr);
-            tqllm_cuda::hc_norm_bf16(comb, cp.dense_device(prefix + "hc_ffn_norm.weight"), norm.p, normb->p, h, c.hc, n, float(cp.epsilon), nullptr);
+            tqllm_cuda::hc_norm_bf16(comb, cp.dense_device(prefix + "hc_ffn_norm.weight"), norm.p, join_ffn ? nullptr : normb->p, h, c.hc, n, float(cp.epsilon), nullptr, join_ffn ? normh->p : nullptr);
         }
     }
     // a prefill sub-chunk's FFN mixer writes the FP16 rows the experts and the shared expert read straight into the sink
@@ -520,9 +524,9 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                              cp.dense_device(prefix + "hc_ffn_norm.weight"), ffn_h, nullptr, comb_b);
     __half * ffn_img = nullptr;  // the FP16 image of the FFN input (fused up + mix), for the experts and the shared expert
     if (hc_qdi) { mix_device_qdi(cp, prefix + "hc_ffn_", normh->p, n, mixed.p, inject.p, comb, rs->p, cp.dense_device(prefix + "hc_ffn_norm.weight"), mix_img[1]->p); ffn_img = mix_img[1]->p; }
-    else if (!hc_rsh && mix_device(cp, prefix + "hc_ffn_", norm.p, n, mixed.p, inject.p, normb->p,
+    else if (!hc_rsh && mix_device(cp, prefix + "hc_ffn_", norm.p, n, mixed.p, inject.p, join_ffn ? nullptr : normb->p,
                               hc_rs ? comb : nullptr, hc_rs ? rs->p : nullptr, hc_rs ? cp.dense_device(prefix + "hc_ffn_norm.weight") : nullptr, branch,
-                              mix_img[1] ? mix_img[1]->p : nullptr)) ffn_img = mix_img[1]->p;
+                              mix_img[1] ? mix_img[1]->p : nullptr, join_ffn ? normh->p : nullptr)) ffn_img = mix_img[1]->p;
     if (!capturing) { layer_dump(layer, "comb", comb, size_t(width) * n); layer_dump(layer, "ffn_mixed", mixed.p, size_t(h) * n);
                       layer_dump(layer, "ffn_inject", inject.p, size_t(c.hc) * n); }
     Device<float> sg(size_t(n) * c.shared_ff), su(sg.count), sa(sg.count), sd(size_t(n) * h), fo(size_t(n) * h);
@@ -551,10 +555,26 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         tqllm_cuda::vis_f32_to_h(mixed.p, x->p, int64_t(mixed.count), nullptr);
         return x;
     };
-    std::unique_ptr<Device<__half>> xr_side;
+    const auto full_slots_path = [&](const Mat & mg, const Mat & mu, const Mat & md) {
+        return tqllm::flashnext::select_expert_path({
+            tqllm::flashnext::ExpertDispatchMode::FullSlots,
+            expert_caps(mg), expert_caps(mu), expert_caps(md),
+            mg.fmt == mu.fmt, n, h, c.expert_ff,
+            tqllm::flashnext::full_slots_dedup_allowed(wants_grouped(mg, mu, md), wants_fp16_grouped(mg, mu, md), n, c.topk), false
+        });
+    };
+    std::unique_ptr<Device<__half>> xr_side, xr_rot;  // xr_rot: the routed experts' rotated input, made beside the router
     if (branch && full_slots) {
         xr_side = ffn_input_h();
-        shared_expert(xr_side->p, nullptr, branch->fork());
+        const cudaStream_t side_s = branch->fork();
+        const Mat mg = cache.bank_mat(layer, 0), mu = cache.bank_mat(layer, 1), md = cache.bank_mat(layer, 2);
+        const auto gate = !mg.fmt || !mu.fmt || !md.fmt || mg.fmt->has_expert_a8() ? tqllm::flashnext::GateUpKernel::Matvec : full_slots_path(mg, mu, md).gate;
+        if (!(trunk && ep_on) && (gate == tqllm::flashnext::GateUpKernel::Dedup2Rot || gate == tqllm::flashnext::GateUpKernel::Matvec2Rot)) {
+            xr_rot = std::make_unique<Device<__half>>(xr_side->count);
+            mg.fmt->rot128_rows(xr_side->p, xr_rot->p, n, h, side_s);
+            branch->mark();
+        }
+        shared_expert(xr_side->p, nullptr, side_s);
     }
     Device<float> logits(size_t(n) * (c.experts + 1)), weights(size_t(n) * c.topk), shared_weights(n);
     Device<int> route_ids(2 * weights.count);  // the routed ids, then the next layer's predicted ids: one readback for both
@@ -825,12 +845,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         const Mat mg = cache.bank_mat(layer, 0), mu = cache.bank_mat(layer, 1), md = cache.bank_mat(layer, 2);
         const bool use_grouped_gemm = wants_grouped(mg, mu, md);
         const bool use_fp16_grouped = !use_grouped_gemm && wants_fp16_grouped(mg, mu, md);
-        const auto ep = tqllm::flashnext::select_expert_path({
-            tqllm::flashnext::ExpertDispatchMode::FullSlots,
-            expert_caps(mg), expert_caps(mu), expert_caps(md),
-            mg.fmt == mu.fmt, n, h, c.expert_ff,
-            tqllm::flashnext::full_slots_dedup_allowed(use_grouped_gemm, use_fp16_grouped, n, c.topk), false
-        });
+        const auto ep = full_slots_path(mg, mu, md);
         const bool a8_dedup = mg.fmt && mg.fmt->has_expert_a8() && n > 1 && A <= 1024;
         const bool dedup_gu = ep.dedup_gu || a8_dedup, dedup_dn = ep.dedup_dn;
         std::unique_ptr<Device<int>> maps;
@@ -905,16 +920,19 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                 mg.fmt->expert_matvec2_swiglu(mg, mu, xr.p, ax.p, c.expert_ff, slots_p, n, c.topk, nullptr);
             } else {
                 Device<__nv_bfloat16> eg(ax.count), eu(ax.count);
+                std::unique_ptr<Device<__half>> xr_own_rot;
+                const auto rotated = [&]() -> const __half * {
+                    if (xr_rot) { branch->wait_mark(); return xr_rot->p; }
+                    xr_own_rot = std::make_unique<Device<__half>>(xr.count);
+                    mg.fmt->rot128_rows(xr.p, xr_own_rot->p, n, h, nullptr);
+                    return xr_own_rot->p;
+                };
                 if (ep.gate == GU::Dedup2Rot) {
-                    Device<__half> xr_r(xr.count);
-                    mg.fmt->rot128_rows(xr.p, xr_r.p, n, h, nullptr);
-                    mg.fmt->expert_matvec_dedup2_rot(mg, mu, xr_r.p, eg.p, eu.p, c.expert_ff, gu, A, nullptr);
+                    mg.fmt->expert_matvec_dedup2_rot(mg, mu, rotated(), eg.p, eu.p, c.expert_ff, gu, A, nullptr);
                 } else if (ep.gate == GU::Dedup2) mg.fmt->expert_matvec_dedup2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, gu, A, nullptr);
                 else if (ep.gate == GU::Dedup) { mg.fmt->expert_matvec_dedup(mg, xr.p, eg.p, c.expert_ff, gu, A, nullptr); mu.fmt->expert_matvec_dedup(mu, xr.p, eu.p, c.expert_ff, gu, A, nullptr); }
                 else if (ep.gate == GU::Matvec2Rot) {
-                    Device<__half> xr_r(xr.count);
-                    mg.fmt->rot128_rows(xr.p, xr_r.p, n, h, nullptr);
-                    mg.fmt->expert_matvec2_rot(mg, mu, xr_r.p, eg.p, eu.p, c.expert_ff, slots_p, n, c.topk, nullptr);
+                    mg.fmt->expert_matvec2_rot(mg, mu, rotated(), eg.p, eu.p, c.expert_ff, slots_p, n, c.topk, nullptr);
                 }
                 else if (ep.gate == GU::Matvec2) mg.fmt->expert_matvec2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, slots_p, n, c.topk, nullptr);
                 else { mg.fmt->expert_matvec(mg, xr.p, eg.p, c.expert_ff, slots_p, n, c.topk, false, nullptr); mu.fmt->expert_matvec(mu, xr.p, eu.p, c.expert_ff, slots_p, n, c.topk, false, nullptr); }

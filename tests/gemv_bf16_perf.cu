@@ -74,6 +74,32 @@ int cmp(const char * what, int t, const std::vector<float> & o, const std::vecto
     return 1;
 }
 
+// Qwen4-35B's segmented launches (64 threads per block): the router with its shared gate, and the GDN beta / alpha pair, at
+// every R and at the dispatch's choice (0); every R must give the bits of one row per block
+int narrow_segments(const char * name, int rows_a, int rows_b, int cols, std::mt19937 & rng) {
+    const int total = rows_a + rows_b; int bad = 0;
+    Buf b = alloc(total, cols, rng);
+    const auto run = [&](float * y, int t, int rpb) {
+        tqllm_cuda::GemvSegs g; g.n = 2;
+        g.w[0] = b.w; g.w[1] = b.w + size_t(rows_a) * cols; g.y[0] = y; g.y[1] = y + rows_a; g.ld[0] = g.ld[1] = total;
+        g.start[0] = 0; g.start[1] = rows_a; g.start[2] = total;
+        tqllm_cuda::fn_gemv_bf16_segments(g, b.x, cols, t, nullptr, rpb);
+    };
+    for (int t = 1; t <= kMaxT; ++t) {
+        std::printf("%s %dx%d T=%d", name, total, cols, t);
+        run(b.yo, t, 1);
+        std::vector<float> o(size_t(t) * total), n(o.size());
+        cudaMemcpy(o.data(), b.yo, o.size() * 4, cudaMemcpyDeviceToHost);
+        for (const int rpb : {1, 2, 4, 8, 0}) {
+            run(b.yn, t, rpb); cudaMemcpy(n.data(), b.yn, n.size() * 4, cudaMemcpyDeviceToHost);
+            if (cmp(name, t, o, n, total)) ++bad;
+            std::printf("  %s%d %6.2f us", rpb ? "R" : "choice ", rpb, bench([&] { run(b.yn, t, rpb); }, 200));
+        }
+        std::printf("\n");
+    }
+    free_buf(b); return bad;
+}
+
 struct Shape { const char * name; int rows, cols; double per_step; };
 const Shape kShapes[] = {
     {"hc_down   few   320x10240", 320, 10240, 100.9},
@@ -156,6 +182,9 @@ int main() {
         for (int i = 0; i < 4; ++i) cudaFree(w[i]);
         cudaFree(yo[0]); cudaFree(yo[1]); cudaFree(yn[0]); cudaFree(yn[1]); cudaFree(rf); free_buf(b);
     }
+    bad += narrow_segments("router 35B", 256, 1, 2048, rng);
+    bad += narrow_segments("ssm_ab 35B", 32, 32, 2048, rng);
+    bad += narrow_segments("ssm_ab 2560", 48, 48, 2560, rng);
     for (int ti = 0; ti < 5; ++ti)
         std::printf("T=%d projected per verify step: old %.2f ms, new %.2f ms (target <= 2.5)\n", kTs[ti], old_step[ti], new_step[ti]);
     if (cudaGetLastError() != cudaSuccess) { std::printf("gemv_bf16_perf: CUDA error\n"); return 1; }

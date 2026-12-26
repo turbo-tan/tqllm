@@ -115,6 +115,7 @@ Generated from `config/debug_keys.yaml`.
 | `cuda_fault` | N | tqserve: the N-th admitted request faults the GPU (tests the lost-context path) |
 | `decode` |  | Qwen3.5: decode progress on stderr |
 | `df_q8` |  | Qwen4/Muse15 MLX DFlash2: use Q8 drafter weights instead of 4-bit NAX (A/B) |
+| `head_full` |  | Qwen4: the greedy token from the whole output head, never from the 16 candidates of its 3 or 4 bit copy; the draft copies stay |
 | `muse_bf16` |  | Muse15 MLX: keep dense weights and lm_head in BF16 instead of affine Q4/Q8 (A/B) |
 | `muse_q8` |  | Muse15 MLX: use affine Q8 g64 dense weights instead of 4-bit NAX (A/B) |
 | `muse_qsa` | FILE | Muse CUDA --qsa-from: read the QSA indexers from GGUF FILE instead of the model file |
@@ -254,6 +255,7 @@ Generated from `config/debug_keys.yaml`.
 | `sample_chain` |  | sampled requests draft one chain instead of the token tree |
 | `sample_stats` |  | exact sampling: re-score rounds per sampled column, cumulative, at each reply end |
 | `seqmem` |  | Flash-Next: each per-sequence K/V buffer request on stderr |
+| `side_delay` | MS | Qwen4 decode: hold the side stream back MS milliseconds at its start and after its mark; the text must stay the same (finds missing waits) |
 | `situ_check` |  | Vulkan Inkling: GPU expert activations compared bitwise with the CPU (mismatch count on stderr) |
 | `split` |  | Flash-Next --split layer: every collective in order (where two ranks' sequences part) |
 | `splittime` |  | Flash-Next split prefill: per-part times for blocks of 256+ rows |

@@ -143,16 +143,22 @@ struct PersistentAlloc { PersistentAlloc() { ++g_persistent; } ~PersistentAlloc(
 // memory the shared expert's scratch had held was overwritten by its float output -> slot ~1e9 -> illegal address).
 inline thread_local std::vector<void *> * tl_branch_frees = nullptr;
 struct SideBranch {
-    cudaStream_t s = nullptr; cudaEvent_t fork_e = nullptr, join_e = nullptr; bool open = false;
+    cudaStream_t s = nullptr; cudaEvent_t fork_e = nullptr, join_e = nullptr, mark_e = nullptr; bool open = false;
     std::vector<void *> frees;  // pool buffers freed while open: released after the join
     static SideBranch & instance() noexcept {
         thread_local SideBranch b;
         return b;
     }
+    // TQLLM_DEBUG=side_delay:MS: the branch's work starts MS later, before and after its mark, so that a missing wait shows as other output
+    void hold_back() {
+        static int ms = tqllm::debug_int("side_delay");
+        if (ms > 0) ck(cudaLaunchHostFunc(s, [](void * t) { std::this_thread::sleep_for(std::chrono::milliseconds(*static_cast<int *>(t))); }, &ms));
+    }
     static SideBranch & get() {
         SideBranch & b = instance();
         if (!b.s) { ck(cudaStreamCreateWithFlags(&b.s, cudaStreamNonBlocking));
-                    ck(cudaEventCreateWithFlags(&b.fork_e, cudaEventDisableTiming)); ck(cudaEventCreateWithFlags(&b.join_e, cudaEventDisableTiming)); }
+                    ck(cudaEventCreateWithFlags(&b.fork_e, cudaEventDisableTiming)); ck(cudaEventCreateWithFlags(&b.join_e, cudaEventDisableTiming));
+                    ck(cudaEventCreateWithFlags(&b.mark_e, cudaEventDisableTiming)); }
         return b;
     }
     // End an unjoined forked capture on the calling thread's branch stream and reset open state.
@@ -168,7 +174,10 @@ struct SideBranch {
         for (void * q : b.frees) (void) cudaFreeAsync(q, cudaStreamPerThread);
         b.frees.clear();
     }
-    cudaStream_t fork() { ck(cudaEventRecord(fork_e, cudaStreamPerThread)); ck(cudaStreamWaitEvent(s, fork_e, 0)); open = true; tl_branch_frees = &frees; return s; }
+    cudaStream_t fork() { ck(cudaEventRecord(fork_e, cudaStreamPerThread)); ck(cudaStreamWaitEvent(s, fork_e, 0)); open = true; tl_branch_frees = &frees; hold_back(); return s; }
+    // a point of the branch the calling stream waits for before the join (work forked first, read before the rest is done)
+    void mark() { ck(cudaEventRecord(mark_e, s)); hold_back(); }
+    void wait_mark() { ck(cudaStreamWaitEvent(cudaStreamPerThread, mark_e, 0)); }
     void join() {
         if (!open) return;
         ck(cudaEventRecord(join_e, s)); ck(cudaStreamWaitEvent(cudaStreamPerThread, join_e, 0)); open = false; tl_branch_frees = nullptr;

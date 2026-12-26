@@ -1041,6 +1041,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           }
           if (slots_.size() == 1 || f.drafter)
               f.drafts = auto_slot_drafts(manifest_drafts, f.drafts, f.slots, c.experts, f.slots >= c.experts ? 0 : cpu_pool_rows_now());
+          checkpoint.head_keep_ = f.slots >= c.experts ? need : 0;
           if (f.drafter) {
               const bool resident = f.slots >= c.experts;
               const bool dcut = dflash_use_dcut(resident);

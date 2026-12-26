@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -110,6 +112,50 @@ inline bool hc_row_scales_only(int tokens, bool down_bf16, bool inject_bf16) { r
 inline bool hc_row_scales_h(int tokens, bool mixers_have_fp16_copies, bool gpu_projections) {
     return tokens > 64 && mixers_have_fp16_copies && gpu_projections;
 }
+// Fast copies of the output head are extra memory: only when they and their build scratch fit beside what the plan keeps free for the
+// context, the caches and the drafter. keep 0: no plan was made, no copies. A request may keep more free than the load did: the larger counts.
+inline size_t head_copy_keep(size_t load_keep, size_t request_keep) { return std::max(load_keep, request_keep); }
+inline bool head_copies_fit(size_t free, size_t keep, size_t copies, size_t scratch) {
+    return keep > 0 && free > keep && free - keep >= copies + scratch;
+}
+// Their build works on kHeadBuildRows rows at a time (a multiple of 16, the tiled layout's row group). Temporary beside the copies: a
+// block's quantised rows (q_row bytes each), its int8 codes and scales, and the tiling's second copy of the block (at most 4 bits a weight).
+constexpr int kHeadBuildRows = 32768;
+inline size_t head_build_scratch(size_t rows, size_t hidden, size_t q_row) {
+    return std::min(rows, size_t(kHeadBuildRows)) * (q_row + hidden + hidden / 8 + hidden / 2);
+}
+// Whether the greedy token may come from 16 candidates of a 3 or 4 bit copy, scored again on the file's own weights. The right token can
+// stand outside the 16, so with --exact on a Q5_K head always runs whole. (Q6_K heads use the copy in both modes, as before.)
+inline bool head_shortlist_ok(bool q5, bool exact) { return !(q5 && exact); }
+// Which copies of the head to build. choose: the 3-bit one the greedy token is picked from. whole / shortlist: 4-bit, for the DFlash2 drafts,
+// which are checked and so cannot change the text; the whole one is also the choice's second best, so without a choice only the one the drafts read.
+struct HeadCopies { bool choose, whole, shortlist; };
+inline HeadCopies head_copies(bool q5, bool exact, bool drafts, bool draft_vocab) {
+    const bool pick = head_shortlist_ok(q5, exact);
+    return {pick, drafts && (pick || !draft_vocab), drafts && draft_vocab};
+}
+// A head copy that finds no room is left out (the head then runs from the file's own weights); any other error stays an error.
+// clear: takes back the device's pending error, so that the next check does not trip over it.
+template<class F, class C> auto head_copy_or_none(F build, C clear) -> decltype(build()) {
+    try { return build(); }
+    catch (const std::runtime_error & e) {
+        if (!std::strstr(e.what(), "out of memory")) throw;
+        clear();
+        std::fprintf(stderr, "tqllm: no room for a fast copy of the output head: %s\n", e.what());
+        return nullptr;
+    }
+}
+// Whether down and inject rows of two tensors may run as one matrix with the bits of the two launches: decode blocks below --dense-min
+// (from there on a dense GEMM takes them, and its sums may depend on the matrix's shape). one_row_apart: this card picks another
+// kernel for one row of this format by the row count.
+inline bool mixer_rows_join(int tokens, int dense_min, bool one_row_apart) {
+    return tokens >= 1 && tokens <= 64 && (dense_min <= 0 || tokens < dense_min) && (tokens > 1 || !one_row_apart);
+}
+// Whether a mixer takes the merged row-scale launches (mix_device_qdi: a norm and sums of another order than the separate launches):
+// one whose file stores quantised down / inject rows merged, at every width up to 64, so a row's result does not depend on its block
+// (9 to 64 rows took the separate launches before). Rows the engine stacked from two tensors never do: mix_device joins them with
+// the bits of the separate launches.
+inline bool hc_merged_rows(int tokens, int block_seqs, bool in_file) { return in_file && (tokens <= 64 || block_seqs > 1); }
 // The layer-major expert passes' assignment lists: pass p holds W slots (slot_of[e] = the slot of expert e, -1 when the
 // expert is not in that pass); at out + at[p]: W counts, then W lists of up to cap assignment indices, each ascending.
 // One sweep over the A routed ids for all passes (an expert sits in at most one pass).
