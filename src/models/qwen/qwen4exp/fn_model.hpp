@@ -65,6 +65,7 @@ struct DecodeModel {
     std::unique_ptr<Device<__nv_bfloat16>> res_keep_b;  // the layer-major prefill's BF16 wide rows (prefill_wide_bf16)  // [n][width] of the last step, persistent (grows with the prefill chunk)
     AttentionState mtp_att; std::unique_ptr<Device<float>> mtp_h;  // MTP block KV and its last wide output
     float draft_conf = 1.f;  // top probability of the last MTP draft (FnConfig::draft_tau)
+    int kv_cards() const { return tqllm::flashnext::kv_world(bool(cp.run.split), cp.run.small_card, cp.run.ranges.size()); }  // measured on 24 GB cards
     // After a long prompt: the trunk's K/V pages wholly below len - keep move to pinned host memory (same addresses);
     // returns the device bytes freed. TQFN_KV_HOST_KEEP: positions kept on the device (32768); TQFN_KV_HOST=0: off.
     // moved_mid_prompt: kv_make_room moved pages of this prompt (kv_gather_asks_again).
@@ -73,7 +74,7 @@ struct DecodeModel {
         size_t freed = 0;
         for (size_t l = 0; l <= att.size(); ++l) {  // the trunk's attention layers, then the MTP layer (index L, its own gather)
             auto & a = l < att.size() ? att[l] : mtp_att;
-            const int world = cp.run.split && !cp.run.small_card ? int(cp.run.ranges.size()) : 1;  // measured on 24 GB cards
+            const int world = kv_cards();
             if (!a.k || !a.k->vmm || !tqllm::flashnext::kv_host_moves(size_t(a.len), keep, world)) continue;
             const bool had_host = a.k->any_host() || a.v->any_host();
             const size_t cap = size_t(kv_cap(a, cp.rt.kv_capacity));

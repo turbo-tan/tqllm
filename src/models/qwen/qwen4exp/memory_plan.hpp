@@ -91,6 +91,13 @@ inline size_t kv_chunk_device_rows(size_t most, const std::vector<KvHeld> & bufs
     const size_t keep = headroom + round_bytes;
     return row ? std::min(most, have > keep ? (have - keep) / row : 0) : most;
 }
+// The cards that share the K/V of one sequence (kv_host_keep's `world`): --split layer on cards that are not small.
+inline int kv_world(bool split, bool small_card, size_t ranks) { return split && !small_card ? int(ranks) : 1; }
+// Whether old pages may go to host memory between two chunks: past the same length as after the prompt (kv_host_moves, `world`
+// cards keep `world` times the rows), and only when the next chunk ends past the rows the device holds.
+inline bool kv_chunk_moves(size_t written_rows, size_t rows_end, size_t device_rows, size_t keep, int world) {
+    return rows_end > device_rows && kv_host_moves(written_rows, keep, world);
+}
 // The leading pages of one buffer that go to host memory so that the rows up to `rows_end` (the end of the next chunk) fit
 // `device_rows` rows on the device: only what that chunk needs, counted in pages, so what a page has left over is the
 // reserve and a short piece after a move moves nothing. Never a page that is not full yet: the next rows go into it.

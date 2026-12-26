@@ -191,6 +191,14 @@ int main() {
         check(most_dev <= (100000 + per - 1) / per * per && host == (250000 + per - 1) / per * per - (100000 + per - 1) / per * per,
               "kv room: a long prompt keeps to its device rows and moves in all only what is missing");
         check(moves == 7 && small_moves == 0, "kv room: short pieces after a move move nothing");
+        // --split layer on two 24 GB cards: each holds half the layers and keeps every row up to 131072, as after the prompt
+        const int two = kv_world(true, false, 2);
+        check(two == 2 && kv_world(true, true, 2) == 1 && kv_world(false, false, 2) == 1, "kv room: cards that share the K/V of a sequence");
+        check(!kv_chunk_moves(98304, 122880, 90112, 32768, two) && !kv_chunk_moves(131072, 139264, 90112, 32768, two),
+              "kv room: two cards move nothing between chunks up to 131072 rows");
+        check(kv_chunk_moves(139264, 147456, 90112, 32768, two) && kv_chunk_moves(98304, 122880, 90112, 32768, 1),
+              "kv room: past that, or on one card, old pages may move");
+        check(!kv_chunk_moves(98304, 90112, 90112, 32768, 1), "kv room: a chunk the device holds moves nothing");
         // the rows the device can hold for the next chunk: what is held + free - scratch - rounding, at most the plan's
         const std::vector<KvHeld> held(22, KvHeld{row, mb(96), pg});  // 98304 rows each
         check(kv_chunk_device_rows(122077, held, mb(1071), mb(384), mb(44)) == 122077, "kv room: free memory for the plan's rows -> the plan's rows");

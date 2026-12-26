@@ -1797,9 +1797,12 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             size_t(next_end) > kv_init_device_rows(*f_.cp, size_t(S().model_->kv_capacity), kv_keep)) {
             const bool had_any_host = std::any_of(S().model_->att.begin(), S().model_->att.end(),
                 [](const auto & a) { return a.k && a.k->vmm && (a.k->any_host() || a.v->any_host()); });
-            const size_t most = f_.cp->rt.kv_plan_rows ? kv_init_device_rows(*f_.cp, size_t(S().model_->kv_capacity), kv_keep)
-                                                       : tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384));
-            const bool moved = S().model_->kv_make_room(size_t(next_end), most, free_now(), kv_headroom) > 0;
+            const int cards = S().model_->kv_cards();
+            const size_t share = kv_init_device_rows(*f_.cp, size_t(S().model_->kv_capacity), kv_keep);
+            const size_t most = f_.cp->rt.kv_plan_rows ? share
+                : tqllm::flashnext::kv_device_rows(tqllm::flashnext::kv_host_keep(kv_keep, cards), std::max(chunk, 16384));
+            const bool moved = tqllm::flashnext::kv_chunk_moves(size_t(e), size_t(next_end), share, kv_keep, cards) &&
+                               S().model_->kv_make_room(size_t(next_end), most, free_now(), kv_headroom) > 0;
             kv_moved = kv_moved || moved;
             if (moved && !had_any_host) ++f_.cp->rt.kv_epoch;
             S().model_->ensure_kv_tail_on_device(std::min(S().model_->kv_capacity, next_end));
