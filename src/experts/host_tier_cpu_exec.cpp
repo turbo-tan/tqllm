@@ -1431,8 +1431,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                 const int s2_total = b_ne * f_blks;
                 const int s2_tasks = std::min(s2_total, hetero ? (2 * eff_threads) : eff_threads);
                 dispatch_stage(s2_tasks, [&](int ci) {
-                    const int lo = (s2_total * ci) / s2_tasks;
-                    const int hi = (s2_total * (ci + 1)) / s2_tasks;
+                    const int lo = int((int64_t(s2_total) * ci) / s2_tasks);
+                    const int hi = int((int64_t(s2_total) * (ci + 1)) / s2_tasks);
                     const float * slices[kMaxKslice];
                     alignas(32) float gv128[128], uv128[128], act128[128];
                     for (int item = lo; item < hi; ++item) {
@@ -1505,8 +1505,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             const int s4_total = b_ne * h_blks;
             const int s4_tasks = std::min(s4_total, hetero ? (2 * eff_threads) : eff_threads);
             dispatch_stage(s4_tasks, [&](int ci) {
-                const int lo = (s4_total * ci) / s4_tasks;
-                const int hi = (s4_total * (ci + 1)) / s4_tasks;
+                const int lo = int((int64_t(s4_total) * ci) / s4_tasks);
+                const int hi = int((int64_t(s4_total) * (ci + 1)) / s4_tasks);
                 const float * d_slices[kMaxKslice];
                 alignas(32) float y128[128];
                 for (int item = lo; item < hi; ++item) {

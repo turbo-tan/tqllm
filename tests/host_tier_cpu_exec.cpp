@@ -1843,21 +1843,30 @@ void test_x3_plan_kslices_and_swiglu() {
         }
     }
 
-    // 4) AVX2 ClampedReluSqr accuracy parity (rclamp=0 and rclamp=16, negative/zero/small/normal/saturated).
+    // 4) AVX2 ClampedReluSqr accuracy & special-value parity (rclamp=0 and rclamp=16, incl. +/-Inf and qNaN):
+    //    lanes [0..7] hold finite boundary inputs; lanes [8..15] mix +/-Inf/qNaN with positive finite values
+    //    (exercises full AVX2 vector path); lanes [16..23] hold all non-positive / -Inf / qNaN (exercises fast-zero path).
     const float crs_in[32] = {
         -100.f, -1.0f, -1e-4f, -0.0f, 0.0f, 1e-5f, 5e-4f, 1e-3f,
-        0.01f, 0.5f, 2.0f, 8.0f, 16.0f, 40.0f, 160.0f, 500.0f,
-        -5.0f, 0.25f, 3.5f, 12.0f, 24.0f, 64.0f, 200.0f, 1000.0f,
-        -0.5f, 0.0f, 1e-6f, 0.1f, 4.0f, 15.5f, 80.0f, 320.0f,
+        0.01f, 0.5f, 2.0f, 16.0f, 500.0f, inf, -inf, qnan,
+        -5.0f, -0.5f, -1e-6f, -0.0f, 0.0f, -inf, qnan, -1000.0f,
+        0.25f, 3.5f, 12.0f, 24.0f, 64.0f, 200.0f, inf, qnan,
     };
     for (float rc : {0.0f, 16.0f}) {
-        for (int n : {1, 7, 8, 15, 32}) {
+        for (int n : {1, 7, 8, 15, 24, 32}) {
             host_tier_act::clamped_relu_sqr_range(crs_in, out_v.data(), n, rc);
             host_tier_act::clamped_relu_sqr_scalar(crs_in, out_s.data(), n, rc);
             for (int i = 0; i < n; ++i) {
                 const float a = out_v[size_t(i)], b = out_s[size_t(i)];
-                const float tol = 1e-5f * std::max(1.0f, std::fabs(b));
-                check(std::fabs(a - b) <= tol, "clamped_relu_sqr_range matches scalar within 1e-5");
+                if (std::isnan(b)) {
+                    check(std::isnan(a), "clamped_relu_sqr_range preserves NaN");
+                } else if (std::isinf(b)) {
+                    check(std::isinf(a) && std::signbit(a) == std::signbit(b),
+                          "clamped_relu_sqr_range preserves +/-Inf");
+                } else {
+                    const float tol = 1e-5f * std::max(1.0f, std::fabs(b));
+                    check(std::fabs(a - b) <= tol, "clamped_relu_sqr_range matches scalar within 1e-5");
+                }
             }
         }
     }
