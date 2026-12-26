@@ -167,6 +167,10 @@ static void check_whole() {
         expect_throw([&] { f.whole(k); }, k, "whole() on a value that is no number");
         expect_throw([&] { f.real(k); }, k, "real() on a value that is no number");
     }
+    for (const double none : {-1.0, 4294967295.0}) { set(none); check(f.token_id("x.count", 7) == 4294967295u, "-1 as a token id: no such token"); }
+    set(5);
+    check(f.token_id("x.count", 7) == 5 && f.token_id("x.none", 7) == 7, "a token id is read, or the fallback");
+    for (const double bad : {-2.0, 0.5, 1e300}) { set(bad); expect_throw([&] { f.token_id("x.count", 7); }, "x.count", "token_id() out of range"); }
     check_int_product("x", {46340, 46340});
     check_int_product("x", {0, 2147483647});
     expect_throw([] { check_int_product("x.a x x.b", {46341, 46341}); }, "x.a", "a product above the largest int");

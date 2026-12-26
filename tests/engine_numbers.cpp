@@ -71,9 +71,11 @@ static void each_number(const S & what, const Texts & texts, const Numbers & num
         Numbers rest;
         for (const auto & kv : numbers) if (kv.first != key) rest.push_back(kv);
         Texts words = texts;
-        words[key] = "x";
-        write_model(words, with_reals(rest), layer, embedding);
-        if (!names(message(load), key)) { std::printf("FAIL: %s: a text as %s not refused\n", what.c_str(), key.c_str()); ++failures; }
+        for (const char * word : {"x", ""}) {
+            words[key] = word;
+            write_model(words, with_reals(rest), layer, embedding);
+            if (!names(message(load), key)) { std::printf("FAIL: %s: the text '%s' as %s not refused\n", what.c_str(), word, key.c_str()); ++failures; }
+        }
         rest.emplace_back(key, 0);
         write_model(texts, with_reals(rest), layer, embedding);
         message(load);

@@ -189,6 +189,7 @@ struct GgufValue {
     std::vector<int64_t> iarr;   // exact signed 64-bit integer arrays (GGUF type 11)
     std::vector<uint64_t> uarr;  // exact unsigned 64-bit integer arrays (GGUF type 10)
     std::vector<std::string> strs;  // string arrays
+    bool number = true;             // false: the file holds a text or an array under the key, an empty one too
 };
 
 // The engines multiply sizes of a file as int (heads x head size, routed experts x width): refuses factors whose product
@@ -207,7 +208,8 @@ struct GgufFile {
     uint64_t count(const std::string & key, uint64_t fallback, uint64_t most = uint64_t(1) << 53) const;  // a whole number from 0 to `most`
     int whole(const std::string & key, int least = 0) const;     // a size or count that must be there: a whole number from `least` up to INT_MAX
     int whole_or(const std::string & key, int fallback, int least = 0) const;  // the same, `fallback` when the key is absent
-    uint32_t token_id(const std::string & key, uint32_t fallback) const { return uint32_t(whole_or(key, int(fallback))); }
+    // a token id; -1, also as an unsigned 4294967295, is how files say that there is none, and is no token of a vocabulary
+    uint32_t token_id(const std::string & key, uint32_t fallback) const;
     double real(const std::string & key) const;  // num() that refuses a text, an array and NaN under the key
     // String KV (e.g. general.architecture). Throws when the key is absent or is not a string;
     // `has` lets a caller branch on presence instead of catching.

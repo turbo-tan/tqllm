@@ -60,10 +60,11 @@ struct Reader {
             case 8: {
                 auto s = str();
                 if (in_array) v.strs.push_back(std::move(s));
-                else v.str = std::move(s);
+                else v.str = std::move(s), v.number = false;
                 break;
             }
             case 9: {
+                v.number = false;
                 if (depth > 8) throw std::runtime_error("GGUF arrays nested too deep");  // one call each: a file's nesting must not fill the stack
                 const auto et = get<uint32_t>();
                 const auto n = get<uint64_t>();
@@ -303,8 +304,9 @@ double GgufFile::num(const std::string & key, double fallback) const {
     const auto it = kv.find(key);
     return it == kv.end() ? fallback : it->second.num;
 }
-// A string or an array under the key leaves num at 0, which is no number of the file.
-static bool holds_number(const GgufValue & v) { return v.str.empty() && v.strs.empty() && v.arr.empty(); }
+// A string or an array under the key leaves num at 0, which is no number of the file. The folder readers fill values by
+// hand: there the content decides.
+static bool holds_number(const GgufValue & v) { return v.number && v.str.empty() && v.strs.empty() && v.arr.empty(); }
 uint64_t GgufFile::count(const std::string & key, uint64_t fallback, uint64_t most) const {
     const auto it = kv.find(key);
     if (it == kv.end()) return fallback;
@@ -325,6 +327,11 @@ double GgufFile::real(const std::string & key) const {
     return v;
 }
 int GgufFile::whole_or(const std::string & key, int fallback, int least) const { return has(key) ? whole(key, least) : fallback; }
+uint32_t GgufFile::token_id(const std::string & key, uint32_t fallback) const {
+    if (!has(key)) return fallback;
+    const double v = real(key);
+    return v == -1 || v == 4294967295.0 ? ~uint32_t(0) : uint32_t(whole(key));
+}
 void check_int_product(const std::string & what, std::initializer_list<int64_t> factors) {
     int64_t p = 1;
     for (const int64_t f : factors) {
