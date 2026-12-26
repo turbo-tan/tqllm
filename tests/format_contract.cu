@@ -33,10 +33,8 @@ int check_iq_small_scale(uint32_t type, std::mt19937 & rng) {
         char * p = raw.data() + b * size_t(bpb);
         if (type == tqllm::GGML_IQ1_M) {
             for (int k = 0; k < 4; ++k) {
-                uint16_t sv = 0;
-                std::memcpy(&sv, p + 48 + k * 2, 2);
                 // keep subblock scale fields = 0 so dl = d and 0.125*dl is subnormal
-                sv = uint16_t(((d_bits >> (k * 4)) & 0xFu) << 12);
+                const uint16_t sv = uint16_t(((d_bits >> (k * 4)) & 0xFu) << 12);
                 std::memcpy(p + 48 + k * 2, &sv, 2);
             }
         } else {

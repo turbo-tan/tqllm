@@ -114,7 +114,11 @@ ContractReport contract_pass(uint32_t type, const WeightFormat & loader, const W
     cudaFree(dh);
     const size_t group = contract_repacked(type) ? 256 : 32;
     const float tol = type == 46 ? 1.f / 128.f : contract_repacked(type) ? 1.f / 256.f : 1.f / 1024.f;  // TQ3_4S: 8-bit codebook
-    const float min_amax = contract_repacked(type) ? 1e-3f : 0.f;  // repacked FP16 step subnormal underflow floor
+    // Tight per-format FP16 subnormal step underflow floor on repacked IQ2/IQ3_XXS/IQ1 formats.
+    const float min_amax = (type == GGML_IQ3_XXS || type == GGML_IQ2_XXS || type == GGML_IQ2_XS || type == GGML_IQ2_S)
+                               ? 6e-4f
+                           : (type == GGML_IQ1_S || type == GGML_IQ1_M) ? 1e-4f
+                                                                        : 0.f;
     for (size_t b = 0; b + group <= ref.size(); b += group) {
         float amax = 0.f; bool finite = true;
         for (size_t i = b; i < b + group; ++i) { finite &= std::isfinite(ref[i]); amax = std::max(amax, std::fabs(ref[i])); }
