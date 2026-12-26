@@ -9,11 +9,17 @@
 #include "peer.hpp"
 #include "kv/conversation_state.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace tqserve {
@@ -28,13 +34,21 @@ struct LinkRate {
     double get() { const double rate = measured(); return rate > 0 ? rate : 1e9; }
 };
 
+// a whole number and nothing else ("0.5", "12x", "-1" and "" are refused)
+inline bool whole_number(std::string_view s, uint64_t & v) {
+    const auto [end, error] = std::from_chars(s.data(), s.data() + s.size(), v);
+    return error == std::errc() && end == s.data() + s.size();
+}
+
 // "host:port;positions=N" -> peer + N
 inline bool parse_state_owner(const std::string & v, Peer & p, double & positions) {
     const size_t semi = v.find(';');
     if (!parse_peer(v.substr(0, semi), p)) return false;
     positions = 0;
     if (semi != std::string::npos && v.compare(semi + 1, 10, "positions=") == 0) {
-        try { positions = std::stod(v.substr(semi + 11)); } catch (...) { return false; }
+        uint64_t n = 0;
+        if (!whole_number(std::string_view(v).substr(semi + 11), n)) return false;
+        positions = double(n);
     }
     return true;
 }
@@ -53,6 +67,22 @@ struct StateFetch {
     size_t bytes = 0; uint32_t positions = 0; uint64_t owner_conv = 0;
     double seconds = 0;
 };
+
+// The owner's answer up to the blob: its size, positions and conversation go to `r`. Returns why it cannot be used ("" = fine).
+inline std::string read_state_head(const std::string & head, StateFetch & r) {
+    if (head.rfind("HTTP/1.1 200", 0) != 0) return "owner answered " + head.substr(0, head.find("\r\n"));
+    auto field = [&](const std::string & name, uint64_t & v) {
+        const size_t p = head.find("\r\n" + name + ": ");
+        if (p == std::string::npos) return false;
+        const size_t at = p + name.size() + 4;
+        return whole_number(std::string_view(head).substr(at, std::min(head.find("\r\n", at), head.size()) - at), v);
+    };
+    uint64_t length = 0, positions = 0, conv = 0;
+    if (!field("Content-Length", length) || !field("X-Tqllm-State-Positions", positions) || !length || !positions) return "owner's answer names no size / positions";
+    if (length > kStateFetchMax || positions > UINT32_MAX) return "owner names a state above the fetch ceiling";
+    r.bytes = size_t(length); r.positions = uint32_t(positions); r.owner_conv = field("X-Tqllm-State-Conv", conv) ? conv : 0;
+    return {};
+}
 
 // Fetches the owner's best kept state for `tokens`. decide(positions, bytes) runs once the owner has named both and may
 // refuse the transfer (prefill is cheaper); adopt(blob) stores it here ("" = stored). Acks the owner after a stored one.
@@ -84,16 +114,7 @@ inline StateFetch fetch_state(const Peer & owner, const std::vector<uint32_t> & 
     }
     const std::string head = buf.substr(0, head_end);
     at = head_end + 4;
-    if (head.rfind("HTTP/1.1 200", 0) != 0) { r.why = "owner answered " + head.substr(0, head.find("\r\n")); return r; }
-    auto field = [&](const char * name) -> double {
-        const size_t p = head.find(name);
-        if (p == std::string::npos) return -1;
-        try { return std::stod(head.substr(p + std::strlen(name))); } catch (...) { return -1; }
-    };
-    const double length = field("Content-Length: "), positions = field("X-Tqllm-State-Positions: "), conv = field("X-Tqllm-State-Conv: ");
-    if (!(length > 0) || !(positions > 0)) { r.why = "owner's answer names no size / positions"; return r; }
-    if (length > double(kStateFetchMax) || positions > 4294967295.0) { r.why = "owner names a state above the fetch ceiling"; return r; }
-    r.bytes = size_t(length); r.positions = uint32_t(positions); r.owner_conv = conv > 0 && conv < 9007199254740992.0 ? uint64_t(conv) : 0;
+    if (const std::string why = read_state_head(head, r); !why.empty()) { r.why = why; return r; }
     if (!decide(r.positions, r.bytes)) { r.why = "prefill is cheaper"; return r; }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000 + int64_t(r.bytes / (200u << 20)) * 1000);
     size_t taken = 0;

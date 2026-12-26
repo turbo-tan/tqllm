@@ -35,7 +35,7 @@ struct Reader {
         in.seekg(at);
         return end > at ? uint64_t(end - at) : 0;
     }
-    void fits(uint64_t n) { if (n > 65536 && n > left()) throw std::runtime_error("truncated GGUF header"); }
+    void fits(uint64_t n, uint64_t each = 1) { if (n > 65536 && n > left() / each) throw std::runtime_error("truncated GGUF header"); }
     std::string str() {
         const auto n = get<uint64_t>();
         if (n > (1u << 30)) throw std::runtime_error("bad GGUF string length");
@@ -67,10 +67,13 @@ struct Reader {
                 if (depth > 8) throw std::runtime_error("GGUF arrays nested too deep");  // one call each: a file's nesting must not fill the stack
                 const auto et = get<uint32_t>();
                 const auto n = get<uint64_t>();
-                fits(n);  // an element is at least one byte
-                if (et == 10) v.uarr.reserve(size_t(n));
-                if (et == 11) v.iarr.reserve(size_t(n));
-                if (et <= 7 || (et >= 10 && et <= 12)) v.arr.reserve(size_t(n));
+                static constexpr uint8_t least[13] = {1, 1, 2, 2, 4, 4, 4, 1, 8, 12, 8, 8, 8};  // bytes of one element in the file
+                if (et > 12) throw std::runtime_error("unknown GGUF value type " + std::to_string(et));
+                fits(n, least[et]);
+                const size_t first = size_t(std::min<uint64_t>(n, uint64_t(1) << 20));  // more than that grows as it is read
+                if (et == 10) v.uarr.reserve(first);
+                if (et == 11) v.iarr.reserve(first);
+                if (et != 8 && et != 9) v.arr.reserve(first);
                 for (uint64_t i = 0; i < n; ++i) value(et, v, true, depth + 1);
                 break;
             }
@@ -300,21 +303,23 @@ double GgufFile::num(const std::string & key, double fallback) const {
     const auto it = kv.find(key);
     return it == kv.end() ? fallback : it->second.num;
 }
+// A string or an array under the key leaves num at 0, which is no number of the file.
+static bool holds_number(const GgufValue & v) { return v.str.empty() && v.strs.empty() && v.arr.empty(); }
 uint64_t GgufFile::count(const std::string & key, uint64_t fallback, uint64_t most) const {
     const auto it = kv.find(key);
     if (it == kv.end()) return fallback;
     const double v = it->second.num;
-    if (!(v >= 0 && v <= double(most)) || v != std::floor(v))
+    if (!holds_number(it->second) || !(v >= 0 && v <= double(most)) || v != std::floor(v))
         throw std::runtime_error("GGUF key " + key + " must be a whole number from 0 to " + std::to_string(most));
     return uint64_t(v);
 }
 int GgufFile::whole(const std::string & key, int least) const {
     const double v = num(key);
-    if (!(v >= least && v <= std::numeric_limits<int>::max()) || v != std::floor(v))
+    if (!holds_number(kv.at(key)) || !(v >= least && v <= std::numeric_limits<int>::max()) || v != std::floor(v))
         throw std::runtime_error("GGUF key " + key + " must be a whole number of at least " + std::to_string(least));
     return int(v);
 }
-int GgufFile::whole_or(const std::string & key, int fallback) const { return has(key) ? whole(key) : fallback; }
+int GgufFile::whole_or(const std::string & key, int fallback, int least) const { return has(key) ? whole(key, least) : fallback; }
 
 // String KV. `value()` stores strings in GgufValue::str and leaves it empty for numeric values, so
 // an empty result for a PRESENT key means the key is not a string - report that distinctly rather

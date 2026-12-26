@@ -23,7 +23,7 @@ void hf_map_qwen35(const HfFolder & h, GgufFile & f) {
     const int L = h.count("num_hidden_layers");
     const int mtp = c.get("mtp_num_hidden_layers") ? h.count("mtp_num_hidden_layers") : 0;
     const uint64_t kh = h.count("linear_num_key_heads", 1), vh = h.count("linear_num_value_heads");
-    const uint64_t vd = h.count("linear_value_head_dim"), kd = h.count("linear_key_head_dim");
+    const uint64_t vd = h.count("linear_value_head_dim", 1), kd = h.count("linear_key_head_dim", 1);
     const uint64_t vocab = h.count("vocab_size");
     f.kv["general.name"].str = "Qwen3.8-27B";
     key("block_count", L + mtp);
@@ -41,22 +41,23 @@ void hf_map_qwen35(const HfFolder & h, GgufFile & f) {
     key("ssm.group_count", double(kh));
     key("ssm.time_step_rank", double(vh));
     key("ssm.inner_size", double(vh * vd));
-    key("full_attention_interval", h.num("full_attention_interval"));
+    const int interval = h.count("full_attention_interval", 1);  // a divisor, also when layer_types is given
+    key("full_attention_interval", interval);
     const Json * rope = h.section("rope_parameters");
     if (!rope) throw std::runtime_error("hf: qwen3_5 without rope_parameters");
     const Json * theta = rope->get("rope_theta"), * part = rope->get("partial_rotary_factor"), * msec = rope->get("mrope_section");
     if (!theta || !part || !msec) throw std::runtime_error("hf: qwen3_5 rope_parameters needs rope_theta, partial_rotary_factor and mrope_section");
-    key("rope.freq_base", theta->num);
-    key("rope.dimension_count", std::floor(h.num("head_dim") * part->num));
+    key("rope.freq_base", hf_number(*theta, "rope_theta"));
+    key("rope.dimension_count", std::floor(h.num("head_dim") * hf_number(*part, "partial_rotary_factor")));
     std::vector<double> sections;
-    for (const auto & v : msec->arr) sections.push_back(v.num);
+    for (const auto & v : msec->arr) sections.push_back(hf_number(v, "mrope_section"));
     while (sections.size() < 4) sections.push_back(0);
     f.kv[A + "rope.dimension_sections"].arr = sections;
     h.tokenizer(f, "qwen35", vocab);
 
     const Json * types = c.get("layer_types");
     if (types && types->arr.size() < size_t(L)) throw std::runtime_error("hf: qwen3_5 layer_types does not cover the trunk");
-    auto full = [&](int l) { return types ? types->arr[size_t(l)].str == "full_attention" : (l + 1) % h.count("full_attention_interval", 1) == 0; };
+    auto full = [&](int l) { return types ? types->arr[size_t(l)].str == "full_attention" : (l + 1) % interval == 0; };
     HfBlockOrder heads;  // result head j (tiled: j = r * kh + g) is stored head g * (vh / kh) + r
     for (uint64_t j = 0; j < vh; ++j) heads.order.push_back(uint32_t((j % kh) * (vh / kh) + j / kh));
     auto order = [&](uint64_t block, uint64_t offset) { HfBlockOrder o = heads; o.block = block; o.offset = offset; return o; };

@@ -200,7 +200,7 @@ struct GgufFile {
     double num(const std::string & key, double fallback) const;
     uint64_t count(const std::string & key, uint64_t fallback, uint64_t most = uint64_t(1) << 53) const;  // a whole number from 0 to `most`
     int whole(const std::string & key, int least = 0) const;     // a size or count that must be there: a whole number from `least` up to INT_MAX
-    int whole_or(const std::string & key, int fallback) const;   // the same from 0 up, `fallback` when the key is absent
+    int whole_or(const std::string & key, int fallback, int least = 0) const;  // the same, `fallback` when the key is absent
     // String KV (e.g. general.architecture). Throws when the key is absent or is not a string;
     // `has` lets a caller branch on presence instead of catching.
     std::string str(const std::string & key) const;

@@ -194,10 +194,16 @@ public:
         for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
         patch_w = up(w0);
         patch_b = up(host_f32(f, "v.patch_embd.bias", n_embd));
-        const auto & pe = f.tensors.at("v.position_embd.weight");
-        if (pe.ne.size() < 2) throw std::runtime_error("mmproj: v.position_embd.weight is not a matrix");
-        pos_side = int(std::lround(std::sqrt(double(pe.ne[1]))));
-        pos_tab = host_f32(f, "v.position_embd.weight", size_t(n_embd) * pe.ne[1]);
+        // a square grid of positions, each n_embd wide: encode_impl reads up to position (pos_side - 1, pos_side - 1)
+        const auto pe = f.tensors.find("v.position_embd.weight");
+        if (pe == f.tensors.end()) throw std::runtime_error("mmproj: missing tensor v.position_embd.weight");
+        const auto & ne = pe->second.ne;
+        if (ne.size() != 2 || ne[0] != uint64_t(n_embd) || ne[1] == 0 || ne[1] > uint64_t(1) << 24)
+            throw std::runtime_error("mmproj: v.position_embd.weight must be " + std::to_string(n_embd) + " wide with one row per position");
+        pos_side = int(std::lround(std::sqrt(double(ne[1]))));
+        if (uint64_t(pos_side) * uint64_t(pos_side) != ne[1])
+            throw std::runtime_error("mmproj: v.position_embd.weight has " + std::to_string(ne[1]) + " positions, not a square grid");
+        pos_tab = host_f32(f, "v.position_embd.weight", size_t(n_embd) * size_t(ne[1]));
         blk.resize(size_t(n_layer));
         for (int l = 0; l < n_layer; ++l) {
             const std::string p = "v.blk." + std::to_string(l) + ".";
