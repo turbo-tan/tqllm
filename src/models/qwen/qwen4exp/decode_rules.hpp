@@ -22,6 +22,7 @@
 #include <string>
 #include "expert_path_rules.hpp"
 #include "dflash_rules.hpp"
+#include "copy_window_rules.hpp"
 
 namespace tqllm::flashnext {
 
@@ -1120,14 +1121,24 @@ struct CopyHistoryEntry {
     mutable CopyIndex idx;
 };
 
+// match_len: how many tokens before the continuation equal the text's end (3: the n-gram alone; counted up to kCopyMatchMax)
+constexpr size_t kCopyMatchMax = 64;
 inline std::vector<int> copy_draft_extended_indexed(const std::vector<int> & ctx, CopyIndex & ctx_idx,
                                                     const std::vector<int> & ext,
-                                                    const std::vector<CopyHistoryEntry> & history, int max_len) {
+                                                    const std::vector<CopyHistoryEntry> & history, int max_len,
+                                                    int * match_len = nullptr) {
+    if (match_len) *match_len = 0;
     const size_t n = ctx.size(), d = ext.size(), m = n + d;
     if (max_len <= 0 || m < 4) return {};
     auto tok_at = [&](size_t idx) -> int { return idx < n ? ctx[idx] : ext[idx - n]; };
     const int t0 = tok_at(m - 3), t1 = tok_at(m - 2), t2 = tok_at(m - 1);
+    auto count_match = [&](auto && at, int start) {
+        size_t k = 3;
+        while (match_len && k < std::min(kCopyMatchMax, m) && size_t(start) + 3 > k && at(size_t(start) + 2 - k) == tok_at(m - 1 - k)) ++k;
+        if (match_len) *match_len = int(k);
+    };
     auto extract = [&](int start) -> std::vector<int> {
+        count_match(tok_at, start);
         const size_t b = size_t(start) + 3;
         const size_t e = std::min(m, b + size_t(max_len));
         std::vector<int> out(e - b);
@@ -1146,8 +1157,8 @@ inline std::vector<int> copy_draft_extended_indexed(const std::vector<int> & ctx
         if (it->toks.size() < 4) continue;
         it->idx.sync(it->toks);
         if (const int i = it->idx.find_last(it->toks, int(it->toks.size()) - 4, t0, t1, t2); i >= 0) {
-            const size_t b = size_t(i) + 3;
-            const size_t e = std::min(it->toks.size(), b + size_t(max_len));
+            count_match([&](size_t q) { return it->toks[q]; }, i);
+            const size_t b = size_t(i) + 3, e = std::min(it->toks.size(), b + size_t(max_len));
             return std::vector<int>(it->toks.begin() + long(b), it->toks.begin() + long(e));
         }
     }
@@ -1155,9 +1166,9 @@ inline std::vector<int> copy_draft_extended_indexed(const std::vector<int> & ctx
 }
 
 inline std::vector<int> copy_draft_indexed(const std::vector<int> & ctx, CopyIndex & ctx_idx,
-                                           const std::vector<CopyHistoryEntry> & history, int max_len) {
+                                           const std::vector<CopyHistoryEntry> & history, int max_len, int * match_len = nullptr) {
     static const std::vector<int> kEmpty;
-    return copy_draft_extended_indexed(ctx, ctx_idx, kEmpty, history, max_len);
+    return copy_draft_extended_indexed(ctx, ctx_idx, kEmpty, history, max_len, match_len);
 }
 
 // The draft head (the draft-vocabulary rows of the LM head, read by every MTP catch-up and draft) as Q4_0 when the file's
@@ -1176,23 +1187,6 @@ constexpr float kCoupledDraftShare = 0.02f;
 inline float coupled_draft_log_cut(int top_k, float top_p) {
     return (top_k > 0 || top_p < 1.f) ? std::log(kCoupledDraftShare) : -std::numeric_limits<float>::infinity();
 }
-// Copy windows (one sequence, MTP): a copy continuation longer than the MTP's window verifies 8 or 16 rows (two more graph
-// sizes, not one per length; Strata's lookup windows are the same sizes) while this request's copies keep being taken whole; otherwise
-// the MTP's window. A copy-heavy answer (code repeating its names, a summary quoting its document) then takes up to 16
-// tokens a step; a missed wide window costs ~2x a step, so one miss halves the rate and three whole takes restore it.
-constexpr int kCopyWideMid = 7, kCopyWideMax = 15;
-constexpr float kCopyWideRate = 0.9f;
-// --exact on allows up to 8 verify rows (kCopyWideMid = 7 drafts): 8-row verifies are exact-text-identical to 2..5 rows.
-inline int copy_window(int copy_len, int drafts, float copy_rate, bool exact) {
-    if (copy_len <= drafts || copy_rate < kCopyWideRate) return std::min(copy_len, drafts);
-    if (!exact && copy_len >= kCopyWideMax) return std::max(drafts, kCopyWideMax);
-    return std::max(drafts, copy_len >= kCopyWideMid ? kCopyWideMid : drafts);
-}
-// the copy rate: per copy step, half the old rate plus half the share of its drafts kept (1 at a request's start)
-inline float copy_rate_after(float rate, int offered, int kept) {
-    return offered > 0 ? 0.5f * rate + 0.5f * float(kept) / float(offered) : rate;
-}
-
 // An MTP GGUF that repeats a trunk tensor outside its MTP block (llama.cpp's Qwen4 MTP file carries token_embd / output
 // copies): the trunk's copy serves when type and shape agree; a differing copy is an error (which would the MTP use?).
 inline bool mtp_copy_of_trunk(uint32_t trunk_type, const std::vector<uint64_t> & trunk_ne, uint32_t mtp_type, const std::vector<uint64_t> & mtp_ne) {

@@ -301,8 +301,10 @@ bool FlashNextEngine::spec_advance() try {
         std::vector<int> tree_toks, tree_par, tree_dep;
         f_.drafter->draft_tree(uint32_t(y), pos0, tree_budget, dfl_embed(), dfl_head(), tree_toks, tree_par, tree_dep);
         if (copy_min > 0 && tree_toks.size() >= 2) {
-            auto cdr = tqllm::flashnext::copy_draft_indexed(S().ctx_, S().ctx_index_, copy_history_, DecodeModel::FullStepGraphs::kMaxN - 1);
-            if (int(cdr.size()) >= copy_min && cdr[0] == tree_toks[1]) {
+            int match = 0;
+            auto cdr = tqllm::flashnext::copy_draft_indexed(S().ctx_, S().ctx_index_, copy_history_, tqllm::flashnext::copy_max_drafts(run.exact), &match);
+            if (const int take = tqllm::flashnext::copy_over_tree(match, int(cdr.size()), copy_min, run.exact); take > 0 && cdr[0] == tree_toks[1]) {
+                cdr.resize(size_t(take));
                 tree_toks.resize(1 + cdr.size());
                 tree_par.resize(1 + cdr.size());
                 tree_dep.resize(1 + cdr.size());
@@ -414,7 +416,7 @@ bool FlashNextEngine::spec_advance() try {
                     }
                     dr.assign(d.begin(), d.begin() + std::min(keep, int(d.size())));
                     if (want > 1 && !dr.empty()) {
-                        const int copy_cap = std::max(want, DecodeModel::FullStepGraphs::kMaxN - 1);
+                        const int copy_cap = std::max(want, tqllm::flashnext::copy_max_drafts(run.exact));
                         auto cdr = tqllm::flashnext::copy_draft_indexed(S().ctx_, S().ctx_index_, copy_history_, copy_cap);
                         if (!cdr.empty() && cdr[0] == dr[0] && cdr.size() > dr.size()) dr.assign(cdr.begin(), cdr.end());
                     }

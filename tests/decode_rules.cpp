@@ -1692,6 +1692,22 @@ int main() {
               small_card_mtp_slots(false, 256, 30) == 144 && small_card_mtp_slots(false, 512, 23) == 64,
               "sm_70 small card: all experts for quantised trunks, 144 for 8/16-bit, 64 above 256 experts");
     }
+    {   // A copy in place of the DFlash2 tree needs TQFN_COPY_MIN matching tokens before it, not as many after it: a chance repeat of 3
+        // tokens replaced the tree by up to 15 drafts. With --exact on the step keeps its 8 rows.
+        std::vector<int> ctx; for (int i = 0; i < 300; ++i) ctx.push_back(1000 + i);
+        CopyIndex idx; int match = -1;
+        auto chance = ctx; for (int t : {7, 8, 1040, 1041, 1042}) chance.push_back(t);
+        auto c3 = copy_draft_indexed(chance, idx, {}, copy_max_drafts(false), &match);
+        check(match == 3 && c3.size() == 15 && c3[0] == 1043 && copy_over_tree(match, int(c3.size()), 6, false) == 0, "copy over tree: a 3-token repeat keeps the tree");
+        auto quote = ctx; for (int t = 1040; t < 1048; ++t) quote.push_back(t);
+        idx.reset(); auto c8 = copy_draft_indexed(quote, idx, {}, copy_max_drafts(false), &match);
+        check(match == 8 && copy_over_tree(match, int(c8.size()), 6, false) == 15, "copy over tree: a quote of 8 tokens is copied, 15 drafts with --exact off");
+        check(copy_over_tree(match, int(c8.size()), 6, true) == 7, "copy over tree: 8 rows with --exact on");
+        check(copy_over_tree(8, 5, 6, true) == 0 && copy_over_tree(8, 15, 0, false) == 0, "copy over tree: a short continuation, or TQFN_COPY_MIN=0, keeps the tree");
+        std::vector<CopyHistoryEntry> past(1); past[0].toks = ctx; std::vector<int> fresh{5, 1040, 1041, 1042, 1043, 1044, 1045};
+        CopyIndex idx2; auto ch = copy_draft_indexed(fresh, idx2, past, 7, &match);
+        check(match == 6 && ch.size() == 7 && ch[0] == 1046, "copy over tree: the match is counted in an earlier request too");
+    }
     {   // CopyIndex must match linear copy_draft across short/long sequences, extensions, history, and resets
         std::vector<int> hist0(400), hist1(600);
         for (size_t i = 0; i < hist0.size(); ++i) hist0[i] = int((i * 17 + 3) % 50);
