@@ -1,3 +1,4 @@
+#include "common.cuh"
 #include "dequant.hpp"
 #include "fitq2_test_util.hpp"
 #include "fitq_codec.hpp"
@@ -1516,6 +1517,85 @@ void bench_422b_prefill_shapes() {
                         A, active_slots, A / active_slots, dms, dtflops);
         }
     }
+    // 3. Skewed Hybrid & tail-33..48 shapes (planned mode vs forced Narrow32) for threshold tuning across GPUs.
+    {
+        const int F = 7168, L = 1536, S = 40;
+        std::vector<uint8_t> signs(size_t(L / 8), 0x5Au);
+        const auto one_up = make_v2_payload(3, F, L, true, true, 2201u, &signs);
+        const auto one_dn = make_v2_payload(3, L, F, false, true, 2202u);
+        std::vector<char> u_h(size_t(S) * one_up.size()), d_h(size_t(S) * one_dn.size());
+        for (int s = 0; s < S; ++s) {
+            std::memcpy(u_h.data() + size_t(s) * one_up.size(), one_up.data(), one_up.size());
+            std::memcpy(d_h.data() + size_t(s) * one_dn.size(), one_dn.data(), one_dn.size());
+        }
+        const Mat u_bank{up(u_h.data(), u_h.size()), GGML_FITQ2_EXPS, F * S, L, nullptr, efmt, nullptr, uint32_t(one_up.size())};
+        const Mat d_bank{up(d_h.data(), d_h.size()), GGML_FITQ2_EXPS, L * S, F, nullptr, efmt, nullptr, uint32_t(one_dn.size())};
+        const Mat s_desc = efmt->load_a8_input(one_up, L, up, nullptr);
+        auto mode_name = [](V2GroupedMode m) -> const char * {
+            return m == V2GroupedMode::Hybrid ? "Hybrid  " : (m == V2GroupedMode::Wide128 ? "Wide128 " : "Narrow32");
+        };
+        struct SkewCase { const char * name; std::vector<int> counts; };
+        std::vector<SkewCase> cases;
+        {
+            std::vector<int> c(S);
+            for (int s = 0; s < 16; ++s) c[s] = 129 + (s * 2);      // 129..159 (1w + 1n tail in 1..31)
+            for (int s = 16; s < S; ++s) c[s] = 4 + (s - 16);       // 4..27 (narrow-only)
+            cases.push_back({"hybrid_16x(129..159)+24x(4..27)", std::move(c)});
+        }
+        {
+            std::vector<int> c(S);
+            for (int s = 0; s < 20; ++s) c[s] = 160;                // 1w + 1n(32)
+            for (int s = 20; s < S; ++s) c[s] = 16;                 // narrow-only
+            cases.push_back({"hybrid_20x160+20x16", std::move(c)});
+        }
+        {
+            std::vector<int> c(S);
+            for (int s = 0; s < S; ++s) c[s] = 33 + (s % 16);       // 33..48 (rests > 32 -> wide128)
+            cases.push_back({"tail_40x(33..48)", std::move(c)});
+        }
+        {
+            std::vector<int> c(S, 33);                              // exact rem==33 boundary
+            cases.push_back({"tail_40x33", std::move(c)});
+        }
+        const bool has_wide128 = tqllm::has_mma_m16n8() && tqllm_dev::smem_optin() >= size_t(68608u);
+        for (const auto & sc : cases) {
+            int A = 0, cap = 1;
+            V2GroupedTileStats st{};
+            for (int c : sc.counts) { A += c; cap = std::max(cap, c); st.add_slot(c, has_wide128); }
+            std::vector<int> groups(size_t(S) * cap, 0), rmap(A, 0);
+            int p = 0;
+            for (int s = 0; s < S; ++s) {
+                for (int i = 0; i < sc.counts[s]; ++i) { groups[size_t(s) * cap + i] = p; rmap[p] = p; ++p; }
+            }
+            DevBuf<int> d_cnt(S), d_grp(groups.size()), d_rmap(A);
+            d_cnt.put(sc.counts); d_grp.put(groups); d_rmap.put(rmap);
+            DevBuf<float> dx(size_t(A) * L);
+            dx.put(make_inputs(L, A, 2210u));
+            DevBuf<__nv_bfloat16> dy_u(size_t(A) * F), dy_d(size_t(A) * L);
+            DevBuf<char> dact_u(efmt->a8_act_bytes(L, A));
+            const A8Act sh_u = efmt->a8_act_view(dact_u.p, L, A);
+            efmt->act_a8(s_desc, dx.p, A, L, sh_u, nullptr);
+            A8ExpertRoutes ru_p{nullptr, d_cnt.p, d_grp.p, A, 1, S, cap, nullptr, 0, sc.counts.data(), d_rmap.p};
+            A8ExpertRoutes ru_n = ru_p; ru_n.host_counts = nullptr;
+            DevBuf<char> ex_up(efmt->expert_a8_extra_bytes(F, L, ru_n, false));
+            const double up_p = time_ms([&] { efmt->expert_gateup_a8({}, u_bank, F, nullptr, ru_p, {}, {dy_u.p}, true, nullptr, nullptr, sh_u, ex_up.p); }, 3, 10);
+            const double up_n = time_ms([&] { efmt->expert_gateup_a8({}, u_bank, F, nullptr, ru_n, {}, {dy_u.p}, true, nullptr, nullptr, sh_u, ex_up.p); }, 3, 10);
+            const V2GroupedMode mu = v2_plan_grouped_mode(st, F / 128, has_wide128);
+            std::printf("  skew %-32s up   (%s): %.3f ms vs Narrow32 %.3f ms (%.2fx)\n",
+                        sc.name, mode_name(mu), up_p, up_n, up_n / up_p);
+            DevBuf<__half> dx_d(size_t(A) * F);
+            ck(cudaMemset(dx_d.p, 0, size_t(A) * F * sizeof(__half)));
+            DevBuf<char> dws_d(efmt->a8_act_bytes(F, A));
+            A8ExpertRoutes rd_p{nullptr, d_cnt.p, d_grp.p, A, 1, S, cap, nullptr, 0, sc.counts.data(), nullptr};
+            A8ExpertRoutes rd_n = rd_p; rd_n.host_counts = nullptr;
+            DevBuf<char> ex_dn(efmt->expert_a8_extra_bytes(L, F, rd_n, false));
+            const double dn_p = time_ms([&] { efmt->expert_down_a8(d_bank, L, dx_d.p, rd_p, {dy_d.p}, true, nullptr, dws_d.p, ex_dn.p); }, 3, 10);
+            const double dn_n = time_ms([&] { efmt->expert_down_a8(d_bank, L, dx_d.p, rd_n, {dy_d.p}, true, nullptr, dws_d.p, ex_dn.p); }, 3, 10);
+            const V2GroupedMode md = v2_plan_grouped_mode(st, L / 128, has_wide128);
+            std::printf("  skew %-32s down (%s): %.3f ms vs Narrow32 %.3f ms (%.2fx)\n",
+                        sc.name, mode_name(md), dn_p, dn_n, dn_n / dn_p);
+        }
+    }
 }
 
 } // namespace
@@ -1529,10 +1609,12 @@ int main(int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
     }
+    // Run wide128 first so all 3 dense codes (fq3p5, fq5, fq6) and grouped fq3p5 hit their
+    // very first wide128 dynamic-SMEM opt-in inside CUDA graph capture before any eager launch.
+    test_wide128_dense_and_grouped_parity();
     test_dense_codes_and_shapes();
     test_shared_act_multichunk_and_cuda_graph();
     test_routed_experts_all_modes();
-    test_wide128_dense_and_grouped_parity();
     test_hybrid_grouped_and_smem_fallback();
     test_decode_fused_norot_and_splitk();
     test_fused_clamped_relu_sqr_parity();

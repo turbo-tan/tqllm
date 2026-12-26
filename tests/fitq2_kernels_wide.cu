@@ -404,8 +404,8 @@ void test_hybrid_grouped_and_smem_fallback() {
             check_bitwise_eq<__nv_bfloat16>(dy_gr.get(), u32, "hybrid CUDA graph capture/replay bitwise mismatch vs 32-col");
 
             // 2. Small-SMEM fallback test (48 KiB and 66 KiB overrides, eager + CUDA graph capture):
-            //    66 KiB allows dense wide128 (66.0 KiB) while forcing grouped (67.0 KiB) to Narrow32;
-            //    48 KiB forces both dense and grouped to 32-col with bit-exact output.
+            //    66 KiB is below grouped wide128's 67.0 KiB requirement (forcing grouped to Narrow32) while
+            //    48 KiB forces both dense (66.0 KiB) and grouped (67.0 KiB) to 32-col; dense is tested below.
             for (size_t cap_b : {size_t(48u * 1024u), size_t(66u * 1024u)}) {
                 ScopedSmemOptinOverride cap(cap_b);
                 const size_t ex_fb = efmt->expert_a8_extra_bytes(rows_hyb, cols_hyb, r_hyb, false);
@@ -413,16 +413,20 @@ void test_hybrid_grouped_and_smem_fallback() {
                       "SMEM override grouped tile budget matches Narrow32 fallback");
                 check(ex_fb <= ex_32, "SMEM override extra_bytes <= uncounted 32-col upper bound");
                 DevBuf<char> d_ex_fb(ex_fb);
-                DevBuf<__nv_bfloat16> dy_fb(size_t(a_hyb) * rows_hyb);
+                DevBuf<__nv_bfloat16> dy_fb_e(size_t(a_hyb) * rows_hyb), dy_fb_g(size_t(a_hyb) * rows_hyb);
+                efmt->expert_gateup_a8({}, bank_u, rows_hyb, nullptr, r_hyb, {}, {dy_fb_e.p}, true, nullptr, nullptr, sh, d_ex_fb.p);
+                ck(cudaDeviceSynchronize());
                 run_in_cuda_graph([&](cudaStream_t gs) {
-                    efmt->expert_gateup_a8({}, bank_u, rows_hyb, nullptr, r_hyb, {}, {dy_fb.p}, true, gs, nullptr, sh, d_ex_fb.p);
+                    efmt->expert_gateup_a8({}, bank_u, rows_hyb, nullptr, r_hyb, {}, {dy_fb_g.p}, true, gs, nullptr, sh, d_ex_fb.p);
                 });
-                check_bitwise_eq<__nv_bfloat16>(dy_fb.get(), u32, "SMEM override grouped graph fallback bitwise mismatch");
+                check_bitwise_eq<__nv_bfloat16>(dy_fb_e.get(), u32, "SMEM override grouped eager fallback bitwise mismatch");
+                check_bitwise_eq<__nv_bfloat16>(dy_fb_g.get(), u32, "SMEM override grouped graph fallback bitwise mismatch");
             }
         }
     }
 
-    // 2b. Dense 48 KiB SMEM override fallback (eager + CUDA graph capture) across fq3p5, fq5, fq6 (n = 129).
+    // 2b. Dense 48 KiB (32-col fallback) and 66 KiB (still fits 66.0 KiB dense wide128) SMEM override checks
+    //     (eager + CUDA graph capture) across fq3p5, fq5, fq6 (n = 129).
     const std::array<std::pair<GgmlType, uint8_t>, 3> dense_fb_cases = {{
         {GGML_FITQ2_FQ3P5, uint8_t(3)}, {GGML_FITQ2_FQ5, uint8_t(5)}, {GGML_FITQ2_FQ6, kFitqCodeFq6},
     }};
@@ -432,19 +436,22 @@ void test_hybrid_grouped_and_smem_fallback() {
         const auto raw = make_v2_payload(code, r, c, true, false, 7600u + code);
         const Mat m = fmt->load(raw, r, c, up, nullptr);
         const auto x = make_inputs(c, n, 7700u + code);
-        DevBuf<float> dx(x.size()), dy_w(size_t(n) * r), dy_fb(size_t(n) * r);
+        DevBuf<float> dx(x.size()), dy_w(size_t(n) * r), dy_fb_e(size_t(n) * r), dy_fb_g(size_t(n) * r);
         dx.put(x);
         DevBuf<char> dact(fmt->a8_act_bytes(c, n));
         const A8Act sh = fmt->a8_act_view(dact.p, c, n);
         fmt->act_a8(m, dx.p, n, c, sh, nullptr);
         fmt->project_a8(m, nullptr, dy_w.p, A8OutMode::F32, n, nullptr, nullptr, &sh);
-        {
-            ScopedSmemOptinOverride cap48(48u * 1024u);
+        for (size_t cap_b : {size_t(48u * 1024u), size_t(66u * 1024u)}) {
+            ScopedSmemOptinOverride cap(cap_b);
+            fmt->project_a8(m, nullptr, dy_fb_e.p, A8OutMode::F32, n, nullptr, nullptr, &sh);
+            ck(cudaDeviceSynchronize());
             run_in_cuda_graph([&](cudaStream_t gs) {
-                fmt->project_a8(m, nullptr, dy_fb.p, A8OutMode::F32, n, gs, nullptr, &sh);
+                fmt->project_a8(m, nullptr, dy_fb_g.p, A8OutMode::F32, n, gs, nullptr, &sh);
             });
+            check_bitwise_eq<float>(dy_w.get(), dy_fb_e.get(), "SMEM override dense eager fallback bitwise mismatch");
+            check_bitwise_eq<float>(dy_w.get(), dy_fb_g.get(), "SMEM override dense graph fallback bitwise mismatch");
         }
-        check_bitwise_eq<float>(dy_w.get(), dy_fb.get(), "48 KiB SMEM override dense graph fallback bitwise mismatch");
     }
 
     // 3. Tile-ratio Wide128 branch (3 * tiles32 >= 5 * tiles128 with avg < 48 and row_blocks=2 so Hybrid is off).
