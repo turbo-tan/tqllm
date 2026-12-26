@@ -1016,13 +1016,8 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
             xh = expert_input;
         }
         const int local_layer = layer - lo;
-        ds41_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(K) * sizeof(int),
-                                  cudaMemcpyDeviceToHost, s()), "reading routed experts");
-        if (pinned_cpu_x && cpu_lane_active(local_layer)) {
-            ds41_check(cudaMemcpyAsync(pinned_cpu_x, xh, size_t(H) * sizeof(__half),
-                                      cudaMemcpyDeviceToHost, s()), "reading decode expert input");
-        }
-        ds41_check(cudaEventRecord(route_ev.get(), s()), "recording router event");
+        const bool copy_cpu_x = can_stage_cpu_x(local_layer, 1);
+        stage_moe_route_d2h(xh, 1, copy_cpu_x);
         if (cfg.n_expert_shared) {
             decode_shared_expert(w, layer, xh);
             shared_output = shared;
@@ -1039,7 +1034,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
             prof.chunk.requested += unique.size();
         }
         if (run_moe_cpu_lane(local_layer, layer, 1, xh, req_ids, limit, shared_output,
-                             /*defer_heat=*/false, /*do_hc_post=*/false, is_prefill)) {
+                             /*defer_heat=*/false, /*do_hc_post=*/false, copy_cpu_x, is_prefill)) {
             return;
         }
         const auto slots = route_trace.on && (!is_prefill || route_trace.prefill)
@@ -1102,24 +1097,17 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
     }
     common::f32_to_half(x, expert_input, n * H, s());
     const int local_layer = layer - lo;
-    const bool try_prefill_cpu = is_prefill && n <= std::min(chunk, HostTierCpuExec::kMaxTokens) &&
-                                 cpu_lane_active(local_layer) && pinned_cpu_x && !route_trace.on &&
-                                 bank && bank->bank_ready(local_layer);
     const size_t total_asg = size_t(n) * size_t(K);
     const bool use_pinned_route = pinned_experts && size_t(n) <= size_t(std::max(chunk, kDs41VerifyMax));
+    const bool copy_prefill_cpu_x = is_prefill && use_pinned_route && can_stage_cpu_x(local_layer, n) &&
+                                    !route_trace.on && bank && bank->bank_ready(local_layer);
     host_experts.resize(total_asg);
     if (use_pinned_route) {
-        ds41_check(cudaMemcpyAsync(pinned_experts, expert_ids, total_asg * sizeof(int),
-                                  cudaMemcpyDeviceToHost, s()), "reading routed experts");
+        stage_moe_route_d2h(expert_input, n, copy_prefill_cpu_x);
     } else {
         ds41_check(cudaMemcpyAsync(host_experts.data(), expert_ids, total_asg * sizeof(int),
                                   cudaMemcpyDeviceToHost, s()), "reading routed experts");
     }
-    if (try_prefill_cpu) {
-        ds41_check(cudaMemcpyAsync(pinned_cpu_x, expert_input, size_t(n) * size_t(H) * sizeof(__half),
-                                  cudaMemcpyDeviceToHost, s()), "reading prefill chunk activations for CPU lane");
-    }
-    if (use_pinned_route) ds41_check(cudaEventRecord(route_ev.get(), s()), "recording chunk router event");
     if (cfg.n_expert_shared) {
         project(w.shared_gate.mat, x, gate_f, n);
         project(w.shared_up.mat, x, up_f, n);
@@ -1134,9 +1122,10 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
         synchronize();
     }
     lap(Ds41Prof::route);
-    if (try_prefill_cpu &&
+    if (copy_prefill_cpu_x &&
         run_moe_cpu_lane(local_layer, layer, n, expert_input, host_experts, limit, shared_output,
-                         /*defer_heat=*/false, /*do_hc_post=*/false, /*is_prefill_chunk=*/true)) {
+                         /*defer_heat=*/false, /*do_hc_post=*/false, /*cpu_x_staged=*/true,
+                         /*is_prefill_chunk=*/true)) {
         return;
     }
     if (is_prefill && bank && bank->bank_ready(local_layer)) {
@@ -1625,65 +1614,84 @@ bool Ds41Cuda::can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, in
     return true;
 }
 
-void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos) {
+void Ds41Cuda::stage_moe_route_d2h(const __half *xh, int n, bool copy_cpu_x) {
+    const size_t total_asg = size_t(n) * size_t(cfg.n_experts_used);
+    // Record route_ev before pinned_cpu_x D2H (using cudaEventRecordExternal under graph capture) so host
+    // routing wakes on tiny expert IDs while activation D2H overlaps with shared_expert and bank lookup.
+    ds41_check(cudaMemcpyAsync(pinned_experts, expert_ids, total_asg * sizeof(int),
+                              cudaMemcpyDeviceToHost, s()), "reading routed experts");
+    ds41_check(record_stream_event(route_ev.get(), s()), "recording router event");
+    if (copy_cpu_x) {
+        ds41_check(cudaMemcpyAsync(pinned_cpu_x, xh, size_t(n) * size_t(cfg.hidden) * sizeof(__half),
+                                  cudaMemcpyDeviceToHost, s()), "reading CPU-lane expert input");
+        ds41_check(record_stream_event(cpu_x_ev.get(), s()), "recording CPU-lane input event");
+    }
+}
+
+bool Ds41Cuda::run_graphed_layer_pre(const Ds41Layer &w, int layer, int pos, int n) {
     const int local_layer = layer - lo;
     const int H = cfg.hidden, hc = cfg.hc_mult, K = cfg.n_experts_used;
-    const float limit = cfg.swiglu_clamp_exp[layer];
     const int parity = (cfg.is_kv_source(layer) && cfg.compress_ratios[layer] == 2) ? (pos & 1) : 0;
     constexpr int kIdxGraphBucket = 4096;
     int idx_cap = 0;
     bool idx_need_iq = false;
     if (cfg.is_topk_source(layer)) {
-        const int mv = (pos + 1) / cfg.compress_ratios[layer];
-        idx_need_iq = (layer == cfg.candidate_source_layer) || (mv > cfg.indexer_top_k);
+        const int mv_hi = (pos + n) / cfg.compress_ratios[layer];
+        idx_need_iq = (layer == cfg.candidate_source_layer) || (mv_hi > cfg.indexer_top_k);
         if (idx_need_iq)
-            idx_cap = std::min(max_compressed, ((mv + kIdxGraphBucket - 1) / kIdxGraphBucket) * kIdxGraphBucket);
+            idx_cap = std::min(max_compressed, ((mv_hi + kIdxGraphBucket - 1) / kIdxGraphBucket) * kIdxGraphBucket);
     }
-    const uint64_t pre_key = (uint64_t(idx_cap) << 2) | (idx_need_iq ? 2ull : 0ull) | 1ull;
+    const bool copy_cpu_x = can_stage_cpu_x(local_layer, n);
+    const uint64_t pre_key = (uint64_t(idx_cap) << kPreGraphKeyIdxCapShift) |
+                             (copy_cpu_x ? kPreGraphKeyCopyCpuX : 0ull) |
+                             (idx_need_iq ? kPreGraphKeyIdxIq : 0ull) | kPreGraphKeyValid;
     auto &dg = decode_graphs[size_t(local_layer)];
+    auto &pre_slot = (n == 1) ? dg.pre[parity] : dg.verify[size_t(n - 2)].pre[parity];
 
     auto run_pre = [&](const int *pos_ptr, int cap_override, bool allow_inject) {
         const bool attn_ov = mhc_stream && w.attn.raw_f32();
-        prepare_into(w.attn, h, pre, x, mix, post, comb, 1, attn_ov, expert_input);
+        prepare_into(w.attn, h, pre, x, mix, post, comb, n, attn_ov, expert_input);
         if (allow_inject && fail_next_graph_capture) {
             fail_next_graph_capture = false;
-            throw std::runtime_error("injected decode graph capture failure");
+            throw std::runtime_error(n == 1 ? "injected decode graph capture failure"
+                                            : "injected verify graph capture failure");
         }
-        attention(w, layer, pos, 1, expert_input, pos_ptr, cap_override);
+        attention(w, layer, pos, n, expert_input, pos_ptr, cap_override);
         if (attn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for mHC mixes");
-        ds41_hc_post(y, h, post, comb, h, hc, H, 1, s());
+        ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
         const bool ffn_ov = mhc_stream && w.ffn.raw_f32();
-        prepare_into(w.ffn, h, pre, x, mix, post, comb, 1, ffn_ov, expert_input);
-        if (pinned_cpu_x && local_layer >= 0 && size_t(local_layer) < layer_cpu_eligible.size() &&
-            layer_cpu_eligible[size_t(local_layer)]) {
-            ds41_check(cudaMemcpyAsync(pinned_cpu_x, expert_input, size_t(H) * sizeof(__half),
-                                      cudaMemcpyDeviceToHost, s()), "reading decode expert input");
-        }
-        project_half(w.router.mat, x, expert_input, route_scores);
+        prepare_into(w.ffn, h, pre, x, mix, post, comb, n, ffn_ov, expert_input);
+        if (n == 1) project_half(w.router.mat, x, expert_input, route_scores);
+        else project_with_half_in(w.router.mat, x, expert_input, route_scores, n);
         moe_common::route_sqrt_softplus(route_scores, w.router_bias, expert_ids, route_weights,
                                         cfg.n_experts, K, cfg.expert_weights_norm,
-                                        cfg.expert_weights_scale, s(), 1);
-        ds41_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(K) * sizeof(int),
-                                  cudaMemcpyDeviceToHost, s()), "reading routed experts");
+                                        cfg.expert_weights_scale, s(), n);
+        stage_moe_route_d2h(expert_input, n, copy_cpu_x);
+        if (cfg.n_expert_shared) {
+            if (n == 1) decode_shared_expert(w, layer, expert_input);
+            else verify_shared_expert(w, layer, n, expert_input);
+        }
         if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for mHC mixes");
     };
     layer_graph_runner.run(
-        s(), dg.pre[parity], pre_key, uint64_t(0),
+        s(), pre_slot, pre_key, uint64_t(0),
         [&] { run_pre(d_pos, idx_cap, /*allow_inject=*/true); },
         [&] { run_pre(nullptr, 0, /*allow_inject=*/false); });
-    ds41_check(cudaEventRecord(route_ev.get(), s()), "recording router event");
+    return copy_cpu_x;
+}
 
-    const float *shared_output = nullptr;
-    if (cfg.n_expert_shared) {
-        auto shared_body = [&] { decode_shared_expert(w, layer, expert_input); };
-        layer_graph_runner.run(s(), dg.shared, uint64_t(1), uint64_t(0), shared_body, shared_body);
-        shared_output = shared;
-    }
+void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos) {
+    const int local_layer = layer - lo;
+    const int H = cfg.hidden, hc = cfg.hc_mult, K = cfg.n_experts_used;
+    const float limit = cfg.swiglu_clamp_exp[layer];
+    const bool copy_cpu_x = run_graphed_layer_pre(w, layer, pos, 1);
+    auto &dg = decode_graphs[size_t(local_layer)];
 
+    const float *shared_output = cfg.n_expert_shared ? shared : nullptr;
     ds41_check(cudaEventSynchronize(route_ev.get()), "waiting for routed experts");
     const std::vector<int> req_ids(pinned_experts, pinned_experts + K);
     if (run_moe_cpu_lane(local_layer, layer, 1, expert_input, req_ids, limit, shared_output,
-                         /*defer_heat=*/false, /*do_hc_post=*/true)) {
+                         /*defer_heat=*/false, /*do_hc_post=*/true, copy_cpu_x)) {
         return;
     }
     const auto slots = bank->prepare(local_layer, req_ids);
@@ -1722,65 +1730,10 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
 }
 
 void Ds41Cuda::forward_verify_layer_graphed(const Ds41Layer &w, int layer, int pos, int n) {
-    const int local_layer = layer - lo;
-    const int H = cfg.hidden, hc = cfg.hc_mult, K = cfg.n_experts_used;
-    const int total_asg = n * K;
-    const int parity = (cfg.is_kv_source(layer) && cfg.compress_ratios[layer] == 2) ? (pos & 1) : 0;
-    constexpr int kIdxGraphBucket = 4096;
-    int idx_cap = 0;
-    bool idx_need_iq = false;
-    if (cfg.is_topk_source(layer)) {
-        const int mv_hi = (pos + n) / cfg.compress_ratios[layer];
-        idx_need_iq = (layer == cfg.candidate_source_layer) || (mv_hi > cfg.indexer_top_k);
-        if (idx_need_iq)
-            idx_cap = std::min(max_compressed, ((mv_hi + kIdxGraphBucket - 1) / kIdxGraphBucket) * kIdxGraphBucket);
-    }
-    const uint64_t pre_key = (uint64_t(idx_cap) << 2) | (idx_need_iq ? 2ull : 0ull) | 1ull;
-    auto &vg = decode_graphs[size_t(local_layer)].verify[size_t(n - 2)];
-
-    const bool copy_cpu_x = pinned_cpu_x && local_layer >= 0 &&
-                            size_t(local_layer) < layer_cpu_eligible.size() &&
-                            layer_cpu_eligible[size_t(local_layer)] &&
-                            n <= std::min(chunk, HostTierCpuExec::kMaxTokens);
-    auto run_pre = [&](const int *pos_ptr, int cap_override, bool allow_inject) {
-        const bool attn_ov = mhc_stream && w.attn.raw_f32();
-        prepare_into(w.attn, h, pre, x, mix, post, comb, n, attn_ov, expert_input);
-        if (allow_inject && fail_next_graph_capture) {
-            fail_next_graph_capture = false;
-            throw std::runtime_error("injected verify graph capture failure");
-        }
-        attention(w, layer, pos, n, expert_input, pos_ptr, cap_override);
-        if (attn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for verify mHC mixes");
-        ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
-        const bool ffn_ov = mhc_stream && w.ffn.raw_f32();
-        prepare_into(w.ffn, h, pre, x, mix, post, comb, n, ffn_ov, expert_input);
-        if (copy_cpu_x) {
-            ds41_check(cudaMemcpyAsync(pinned_cpu_x, expert_input, size_t(n) * size_t(H) * sizeof(__half),
-                                      cudaMemcpyDeviceToHost, s()), "reading verify expert input");
-        }
-        project_with_half_in(w.router.mat, x, expert_input, route_scores, n);
-        moe_common::route_sqrt_softplus(route_scores, w.router_bias, expert_ids, route_weights,
-                                        cfg.n_experts, K, cfg.expert_weights_norm,
-                                        cfg.expert_weights_scale, s(), n);
-        ds41_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(total_asg) * sizeof(int),
-                                  cudaMemcpyDeviceToHost, s()), "reading verify routed experts");
-        if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for verify mHC mixes");
-    };
-    layer_graph_runner.run(
-        s(), vg.pre[parity], pre_key, uint64_t(0),
-        [&] { run_pre(d_pos, idx_cap, /*allow_inject=*/true); },
-        [&] { run_pre(nullptr, 0, /*allow_inject=*/false); });
-    ds41_check(cudaEventRecord(route_ev.get(), s()), "recording verify router event");
-
-    const float *shared_output = nullptr;
-    if (cfg.n_expert_shared) {
-        auto shared_body = [&] { verify_shared_expert(w, layer, n, expert_input); };
-        layer_graph_runner.run(s(), vg.shared, uint64_t(1), uint64_t(0), shared_body, shared_body);
-        shared_output = shared;
-    }
-
+    const bool copy_cpu_x = run_graphed_layer_pre(w, layer, pos, n);
+    const float *shared_output = cfg.n_expert_shared ? shared : nullptr;
     ds41_check(cudaEventSynchronize(route_ev.get()), "waiting for verify routed experts");
-    run_verify_moe_routed(w, layer, pos, n, expert_input, shared_output, /*do_hc_post=*/true);
+    run_verify_moe_routed(w, layer, pos, n, expert_input, shared_output, /*do_hc_post=*/true, copy_cpu_x);
 }
 
 }  // namespace tqllm

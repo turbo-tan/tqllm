@@ -754,14 +754,14 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
             if (inject_fail && s == 0) {
                 check(ds.decode_graphs_disabled(), "graph capture failure disables decode graphs");
                 for (const auto &dg : ds.decode_graphs)
-                    check(!dg.pre[0] && !dg.pre[1] && !dg.shared && !dg.moe_hit,
+                    check(!dg.pre[0] && !dg.pre[1] && !dg.moe_hit,
                           "graph capture failure clears all decode graphs");
             }
         }
         if (!disable_graphs && !inject_fail) {
             const auto &dg0 = ds.decode_graphs.at(0);
-            check(dg0.pre[0] && dg0.pre[1] && dg0.shared && dg0.moe_hit,
-                  "graphed decode captured pre[0], pre[1], shared, and moe_hit graphs");
+            check(dg0.pre[0] && dg0.pre[1] && dg0.moe_hit,
+                  "graphed decode captured merged pre[0], pre[1], and moe_hit graphs");
         }
         final_logits.resize(size_t(V));
         ds41_check(cudaMemcpy(final_logits.data(), eng->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost),
@@ -802,13 +802,13 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
                 if (inject_fail && si == 0) {
                     check(ds.decode_graphs_disabled(), "verify graph capture failure disables graphs");
                     for (const auto &dg : ds.decode_graphs)
-                        for (const auto &vg : dg.verify) check(!vg.pre[0] && !vg.pre[1] && !vg.shared, "verify fail clears");
+                        for (const auto &vg : dg.verify) check(!vg.pre[0] && !vg.pre[1], "verify fail clears");
                 }
             }
             if (!disable_graphs && !inject_fail) {
                 const auto &v = ds.decode_graphs.at(0).verify;
-                check(v[0].pre[0] && v[0].pre[1] && v[0].shared && v[1].pre[0] && v[1].pre[1] && v[1].shared &&
-                      v[3].pre[0] && v[3].pre[1] && v[3].shared, "graphed verify captured pre[0/1] & shared for n=2,3,5");
+                check(v[0].pre[0] && v[0].pre[1] && v[1].pre[0] && v[1].pre[1] && v[3].pre[0] && v[3].pre[1],
+                      "graphed verify captured merged pre[0/1] for n=2,3,5");
             }
             final_logits.resize(size_t(V));
             ds41_check(cudaMemcpy(final_logits.data(), eng->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost), "verify logits");
@@ -818,6 +818,58 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
         const auto vt_e = run_verify(true, false, vl_e), vt_g = run_verify(false, false, vl_g), vt_f = run_verify(false, true, vl_f);
         check(vt_g == vt_e && std::memcmp(vl_g.data(), vl_e.data(), size_t(V) * sizeof(float)) == 0, "graphed verify matches eager bitwise");
         check(vt_f == vt_e && std::memcmp(vl_f.data(), vl_e.data(), size_t(V) * sizeof(float)) == 0, "verify fallback matches eager bitwise");
+
+        // Selective invalidation via BankOwner ops.stale (lend_device_memory / return_device_memory):
+        // clears dg.moe_hit while preserving dg.pre[0/1] and dg.verify[*].pre[0/1] live and bitwise exact.
+        {
+            auto run_stale = [&](bool disable_graphs, std::vector<float> &out_logits) {
+                auto eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+                eng->set_ignore_eos(true);
+                auto &ds = static_cast<Ds41Cuda &>(*eng);
+                ds.set_decode_graphs_disabled(disable_graphs);
+                ds.spec_begin(prompt, 1, 0);
+                uint32_t cur = ds.spec_tokens(0).at(0), pos = uint32_t(prompt.size());
+                std::vector<uint32_t> toks = {cur};
+                auto do_round = [&](uint32_t salt) {
+                    for (int s = 0; s < 2; ++s) { cur = ds.step(cur, pos++, true, nullptr); toks.push_back(cur); }
+                    for (int vi = 0; vi < 2; ++vi) {
+                        uint32_t vb[2] = {cur, uint32_t((cur + salt + uint32_t(vi)) % V)}, vn[2] = {};
+                        ds.forward_verify(vb, int(pos), 2, vn, false);
+                        ds.commit_verify(1);
+                        cur = vn[0]; ++pos; toks.push_back(cur);
+                    }
+                };
+                auto pre_live = [](const Ds41Cuda::DecodeLayerGraphs &dg, bool both) {
+                    return dg.pre[0].live() && dg.verify[0].pre[0].live() && (!both || (dg.pre[1].live() && dg.verify[0].pre[1].live()));
+                };
+                do_round(3u);
+                if (!disable_graphs) {
+                    const auto &dg0 = ds.decode_graphs.at(0), &dg1 = ds.decode_graphs.at(1);
+                    check(pre_live(dg0, true) && dg0.moe_hit.live() && pre_live(dg1, false) && dg1.moe_hit.live(),
+                          "selective stale test: pre and moe_hit live on layers 0 & 1 before lend");
+                    const int lent = ds.lend_device_memory(size_t(1) << 50);
+                    check(lent > 0 && !dg0.moe_hit && !dg1.moe_hit && pre_live(dg0, true) && pre_live(dg1, false),
+                          "selective stale: lend_device_memory clears moe_hit while preserving decode & verify pre graphs");
+                    ds.return_device_memory();
+                    check(!dg0.moe_hit && !dg1.moe_hit && pre_live(dg0, true) && pre_live(dg1, false),
+                          "selective stale: return_device_memory keeps pre graphs live");
+                }
+                do_round(5u);
+                if (!disable_graphs) {
+                    const auto &dg0 = ds.decode_graphs.at(0), &dg1 = ds.decode_graphs.at(1);
+                    check(dg0.moe_hit.live() && dg1.moe_hit.live() && pre_live(dg0, true) && pre_live(dg1, false),
+                          "selective stale: moe_hit recaptures and preserved decode/verify pre replay cleanly after return");
+                }
+                out_logits.resize(size_t(V));
+                ds41_check(cudaMemcpy(out_logits.data(), eng->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost), "stale logits");
+                return toks;
+            };
+            std::vector<float> sl_e, sl_g;
+            const auto st_e = run_stale(true, sl_e);
+            const auto st_g = run_stale(false, sl_g);
+            check(st_g == st_e && std::memcmp(sl_g.data(), sl_e.data(), size_t(V) * sizeof(float)) == 0,
+                  "selective stale invalidation matches eager bitwise after lend/return");
+        }
 
         // Verify(4) vs sequential step() exact parity across split-K, IQ1_S (mt=1 & mt=2), and Q5_K dense mixes (rq=true).
         g_failures += ds41_check_verify_parity(g, cfg, ctx, prompt, 2, "verify(4) matches sequential step() bitwise under split-K");
@@ -946,13 +998,15 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
                 toks.push_back(cur);
                 if (!disable_graphs && s == 1) {
                     const auto &dg0 = ds.decode_graphs.at(0);
-                    check(dg0.pre[0] && dg0.pre[1] && dg0.pre[0].key() == 1ull && dg0.pre[1].key() == 1ull,
+                    check(dg0.pre[0] && dg0.pre[1] && dg0.pre[0].key() == Ds41Cuda::kPreGraphKeyValid &&
+                              dg0.pre[1].key() == Ds41Cuda::kPreGraphKeyValid,
                           "short-context decode captures lightweight pre[0/1] graphs when mv <= top_k");
                 }
             }
             if (!disable_graphs) {
                 const auto &dg0 = ds.decode_graphs.at(0);
-                check(dg0.pre[0] && dg0.pre[1] && (dg0.pre[0].key() & 2ull) != 0 && (dg0.pre[1].key() & 2ull) != 0,
+                check(dg0.pre[0] && dg0.pre[1] && (dg0.pre[0].key() & Ds41Cuda::kPreGraphKeyIdxIq) != 0 &&
+                          (dg0.pre[1].key() & Ds41Cuda::kPreGraphKeyIdxIq) != 0,
                       "short-context decode recaptures full indexer pre[0/1] graphs after crossing mv > top_k");
             }
             final_logits.resize(size_t(V));
@@ -987,13 +1041,15 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
                 out.insert(out.end(), next.begin(), next.end());
                 if (!disable_graphs && si == 1) {
                     const auto &vg1 = ds.decode_graphs.at(0).verify[1];
-                    check(vg1.pre[0] && vg1.pre[1] && vg1.pre[0].key() == 1ull && vg1.pre[1].key() == 1ull,
+                    check(vg1.pre[0] && vg1.pre[1] && vg1.pre[0].key() == Ds41Cuda::kPreGraphKeyValid &&
+                              vg1.pre[1].key() == Ds41Cuda::kPreGraphKeyValid,
                           "short-context verify captures lightweight pre[0/1] graphs when mv_hi <= top_k");
                 }
             }
             if (!disable_graphs) {
                 const auto &vg1 = ds.decode_graphs.at(0).verify[1];
-                check(vg1.pre[0] && vg1.pre[1] && (vg1.pre[0].key() & 2ull) != 0 && (vg1.pre[1].key() & 2ull) != 0,
+                check(vg1.pre[0] && vg1.pre[1] && (vg1.pre[0].key() & Ds41Cuda::kPreGraphKeyIdxIq) != 0 &&
+                          (vg1.pre[1].key() & Ds41Cuda::kPreGraphKeyIdxIq) != 0,
                       "short-context verify recaptures full indexer pre[0/1] graphs across straddling mv_hi > top_k");
             }
             final_logits.resize(size_t(V));

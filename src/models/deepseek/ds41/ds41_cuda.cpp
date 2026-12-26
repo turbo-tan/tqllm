@@ -383,7 +383,7 @@ BankOwner &Ds41Cuda::banks() {
             seed_refill(l, hot);
             return BankReturn::Loaded;
         };
-        ops.stale = [this] { clear_decode_graphs(); };
+        ops.stale = [this] { clear_moe_decode_graphs(); };
         bank_owner = std::make_unique<BankOwner>(std::move(ops));
     }
     return *bank_owner;
@@ -875,9 +875,10 @@ void Ds41Cuda::run_verify_dedup_phase(const Mat &g, const Mat &u, const Mat &d, 
 bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half *xh,
                                 const std::vector<int> &req_ids, float limit,
                                 const float *shared_output, bool defer_heat, bool do_hc_post,
-                                bool is_prefill_chunk) {
+                                bool cpu_x_staged, bool is_prefill_chunk) {
     using namespace tqllm_cuda;
-    if (!cpu_lane_active(local_layer) || !pinned_cpu_x || route_trace.on || !bank || !bank->bank_ready(local_layer))
+    if (!cpu_x_staged || !cpu_x_ev || !cpu_lane_active(local_layer) || !pinned_cpu_x || route_trace.on || !bank ||
+        !bank->bank_ready(local_layer))
         return false;
     const int H = cfg.hidden, K = cfg.n_experts_used, hc = cfg.hc_mult;
     const int total_asg = n * K;
@@ -1293,6 +1294,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     bool x_converted = false;
     auto ensure_x_f32 = [&] {
         if (x_converted) return;
+        ds41_check(cudaEventSynchronize(cpu_x_ev.get()), "waiting for CPU-lane expert input");
         cpu_x_f32.resize(size_t(n) * size_t(H));
         HostTierCpuExec::f16_to_f32(reinterpret_cast<const uint16_t *>(pinned_cpu_x),
                                     cpu_x_f32.data(), size_t(n) * size_t(H));
@@ -1439,8 +1441,7 @@ void Ds41Cuda::flush_deferred_async_promotes() {
 
 void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h) {
     using namespace tqllm_cuda;
-    const int H = cfg.hidden, K = cfg.n_experts_used;
-    const int total_asg = n * K;
+    const int H = cfg.hidden;
     const float *shared_output = nullptr;
 
     const __half *xh = x_h;
@@ -1448,14 +1449,9 @@ void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, con
         common::f32_to_half(x, expert_input, n * H, s());
         xh = expert_input;
     }
-    ds41_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(total_asg) * sizeof(int),
-                              cudaMemcpyDeviceToHost, s()), "reading verify routed experts");
     const int local_layer = layer - lo;
-    if (pinned_cpu_x && cpu_lane_active(local_layer)) {
-        ds41_check(cudaMemcpyAsync(pinned_cpu_x, xh, size_t(n) * size_t(H) * sizeof(__half),
-                                  cudaMemcpyDeviceToHost, s()), "reading verify expert input");
-    }
-    ds41_check(cudaEventRecord(route_ev.get(), s()), "recording verify router event");
+    const bool copy_cpu_x = can_stage_cpu_x(local_layer, n);
+    stage_moe_route_d2h(xh, n, copy_cpu_x);
 
     if (cfg.n_expert_shared) {
         verify_shared_expert(w, layer, n, xh);
@@ -1463,11 +1459,11 @@ void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, con
     }
     ds41_check(cudaEventSynchronize(route_ev.get()), "waiting for verify routed experts");
     lap(Ds41Prof::route);
-    run_verify_moe_routed(w, layer, pos, n, xh, shared_output, /*do_hc_post=*/false);
+    run_verify_moe_routed(w, layer, pos, n, xh, shared_output, /*do_hc_post=*/false, copy_cpu_x);
 }
 
 void Ds41Cuda::run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int n, const __half *xh,
-                                     const float *shared_output, bool do_hc_post) {
+                                     const float *shared_output, bool do_hc_post, bool cpu_x_staged) {
     using namespace tqllm_cuda;
     const int H = cfg.hidden, hc = cfg.hc_mult, K = cfg.n_experts_used;
     const int total_asg = n * K;
@@ -1479,7 +1475,8 @@ void Ds41Cuda::run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int
     const bool defer_heat = (n > 1) && local_layer >= 0 && size_t(local_layer) < verify_pending.layer_routes.size();
     if (defer_heat) verify_pending.layer_routes[size_t(local_layer)] = req_ids;
 
-    if (run_moe_cpu_lane(local_layer, layer, n, xh, req_ids, limit, shared_output, defer_heat, do_hc_post)) {
+    if (run_moe_cpu_lane(local_layer, layer, n, xh, req_ids, limit, shared_output, defer_heat, do_hc_post,
+                         cpu_x_staged)) {
         return;
     }
 
