@@ -367,6 +367,8 @@ struct NanbeigeEngine final : OneTokenEngine {
         uint32_t best = 0;
         ck(cudaMemcpyAsync(&best, amax_.p, sizeof(best), cudaMemcpyDeviceToHost, stream));
         ck(cudaStreamSynchronize(stream));
+        if (best >= uint32_t(cfg.vocab))
+            throw std::runtime_error("nanbeige: non-finite logits (argmax returned no valid token)");
         return best;
     }
     const float * logits() const override { return logits_.as<float>(); }

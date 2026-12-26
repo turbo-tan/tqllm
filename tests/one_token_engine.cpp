@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -154,6 +155,7 @@ struct OldLoop final : Engine {
 struct SharedLoop final : OneTokenEngine {
     FakeModel model;
     Ids cached_;
+    bool fail_read = false, fail_run = false, fail_pick = false;
     uint32_t prefix_reuse(int, const Ids & p) const override {
         size_t i = 0;
         while (i < cached_.size() && i + 1 < p.size() && cached_[i] == p[i]) ++i;
@@ -165,14 +167,20 @@ struct SharedLoop final : OneTokenEngine {
     }
     void read_prompt(const Ids & prompt) override {
         const uint32_t keep = prefix_reuse(0, prompt);
+        cached_.resize(keep);
+        if (fail_read) throw std::runtime_error("read failed");
         cached_ = prompt;
         model.forward(prompt.data() + keep, int(prompt.size() - keep), keep);
     }
     void run_token(uint32_t token, uint32_t pos) override {
+        if (fail_run) throw std::runtime_error("run failed");
         model.forward(&token, 1, pos);
         cached_.push_back(token);
     }
-    uint32_t pick(const Ids & recent) override { return model.pick(sp_, recent, rng_); }
+    uint32_t pick(const Ids & recent) override {
+        if (fail_pick) throw std::runtime_error("pick failed");
+        return model.pick(sp_, recent, rng_);
+    }
     bool is_end(uint32_t token) const override { return token == kEos; }
 
     void synchronize() override {}
@@ -286,6 +294,128 @@ template <class E> void behaviour(const std::string & name) {
     }
 }
 
+// An aborted request, and one whose spec_begin or spec_advance fails, leave nothing of themselves or of the request before them.
+void nothing_left() {
+    const auto empty = [](SharedLoop & e, const std::string & what) {
+        expect(e.spec_tokens(0).empty(), what + ": no tokens");
+        const size_t rows = e.model.ran.size();
+        expect(!e.spec_advance() && e.model.ran.size() == rows, what + ": nothing goes on");
+        uint64_t st[5] = {9, 9, 9, 9, 9};
+        expect(e.spec_finish(st).empty() && st[0] == 0 && st[1] == 0 && st[2] == 0 && st[3] == 0 && st[4] == 0,
+               what + ": finish has nothing");
+    };
+    const auto begun = [](SharedLoop & e) {
+        e.spec_begin(kPrompt, 8, 0);
+        for (int i = 0; i < 3; ++i) e.spec_advance();
+    };
+    SharedLoop fresh;
+    empty(fresh, "before any request");
+    const Answer plain = ask(fresh, kPrompt, 8);
+    empty(fresh, "after a finished request");
+    {
+        SharedLoop e;
+        begun(e);
+        e.spec_abort(0);
+        empty(e, "after spec_abort");
+        expect(ask(e, kPrompt, 8) == plain, "the request after spec_abort");
+    }
+    for (const int bad : {-1, 1}) {
+        SharedLoop e;
+        begun(e);
+        e.spec_abort(bad);
+        expect(e.spec_tokens(0) == Ids(plain.out.begin(), plain.out.begin() + 3),
+               "spec_abort(" + std::to_string(bad) + "): slot 0 keeps its tokens");
+        while (e.spec_advance()) {}
+        expect(finish(e) == plain, "spec_abort(" + std::to_string(bad) + "): slot 0 finishes normally");
+    }
+    for (bool SharedLoop::*fail : {&SharedLoop::fail_read, &SharedLoop::fail_pick}) {
+        const std::string what = fail == &SharedLoop::fail_read ? "after a failed read" : "after a failed pick";
+        SharedLoop e;
+        begun(e);
+        e.*fail = true;
+        bool threw = false;
+        try { e.spec_begin(kPrompt, 8, 0); } catch (const std::runtime_error &) { threw = true; }
+        expect(threw, what + ": the error is passed on");
+        e.*fail = false;
+        empty(e, what);
+        expect(ask(e, kPrompt, 8) == plain, what + ": the next request");
+    }
+    for (bool SharedLoop::*fail : {&SharedLoop::fail_run, &SharedLoop::fail_pick}) {
+        const std::string what = fail == &SharedLoop::fail_run ? "after a failed run_token" : "after a failed advance pick";
+        SharedLoop e;
+        begun(e);
+        e.*fail = true;
+        bool threw = false;
+        try { e.spec_advance(); } catch (const std::runtime_error &) { threw = true; }
+        expect(threw, what + ": the error is passed on");
+        e.*fail = false;
+        empty(e, what);
+        expect(ask(e, kPrompt, 8) == plain, what + ": the next request");
+    }
+}
+
+// The default Engine::generate_spec on an engine that counts its slot as busy from spec_begin to spec_finish / spec_abort.
+struct BusyEngine final : Engine {
+    enum Fail { none, begin, advance, finish } fail = none;
+    int slots_ = 1, left = 0;
+    bool busy = false, abort_throws = false;
+    std::vector<int> aborted;
+    int slots() const override { return slots_; }
+    void spec_begin(const Ids & prompt, uint32_t count, int) override {
+        busy = true;
+        if (fail == begin || prompt.empty()) throw std::runtime_error("begin failed");
+        left = int(count);
+    }
+    bool spec_advance() override {
+        if (fail == advance) throw std::runtime_error("advance failed");
+        return --left > 0;
+    }
+    void spec_abort(int s) override {
+        aborted.push_back(s);
+        busy = false;
+        if (abort_throws) throw std::runtime_error("abort failed");
+    }
+    Ids spec_finish(uint64_t *) override {
+        if (fail == finish) throw std::runtime_error("finish failed");
+        busy = false;
+        return {7};
+    }
+
+    void synchronize() override {}
+    uint32_t layers() const override { return 1; }
+    uint32_t hidden() const override { return 1; }
+    uint32_t vocab() const override { return kVocab; }
+    uint32_t eos() const override { return kEos; }
+    uint32_t context() const override { return kContext; }
+};
+void default_generate_spec() {
+    const auto error = [](BusyEngine & e) -> std::string {
+        try { e.generate_spec(kPrompt, 4, 0, nullptr); } catch (const std::runtime_error & x) { return x.what(); }
+        return "";
+    };
+    {
+        BusyEngine e;
+        expect(e.generate_spec(kPrompt, 4, 0, nullptr) == Ids{7} && e.aborted.empty() && !e.busy, "generate_spec: a good request is not aborted");
+    }
+    for (const auto fail : {BusyEngine::begin, BusyEngine::advance, BusyEngine::finish}) for (const bool abort_throws : {false, true}) {
+        const std::string name = fail == BusyEngine::begin   ? "begin failed"
+                               : fail == BusyEngine::advance ? "advance failed"
+                                                             : "finish failed";
+        BusyEngine e;
+        e.fail = fail;
+        e.abort_throws = abort_throws;
+        expect(error(e) == name, "generate_spec: the caller sees \"" + name + "\"");
+        expect(!e.busy && e.aborted == std::vector<int>{0}, "generate_spec: " + name + ": the slot is free again");
+    }
+    for (const auto fail : {BusyEngine::begin, BusyEngine::finish}) {
+        BusyEngine e;
+        e.slots_ = 2;
+        e.fail = fail;
+        const std::string name = fail == BusyEngine::begin ? "begin failed" : "finish failed";
+        expect(error(e) == name && e.aborted.empty(), "generate_spec: with several slots no other request is aborted");
+    }
+}
+
 // Both loops over many settings, three requests each on one engine: the same tokens, steps and rows.
 void same_answers() {
     std::mt19937_64 rng(5);
@@ -309,12 +439,86 @@ void same_answers() {
         }
     }
 }
+
+void checked_argmax_guard() {
+    struct BadArgmaxEngine final : OneTokenEngine {
+        uint32_t first_pick = 0;
+        uint32_t next_pick = 0;
+        int pick_calls = 0;
+        int run_calls = 0;
+        uint32_t vocab_ = kVocab;
+        void check_prompt(const Ids &) const override {}
+        void read_prompt(const Ids &) override {}
+        void run_token(uint32_t, uint32_t) override { ++run_calls; }
+        uint32_t pick(const Ids &) override { return ++pick_calls == 1 ? first_pick : next_pick; }
+        bool is_end(uint32_t token) const override { return token == kEos; }
+        void synchronize() override {}
+        uint32_t layers() const override { return 1; }
+        uint32_t hidden() const override { return 1; }
+        uint32_t vocab() const override { return vocab_; }
+        uint32_t eos() const override { return kEos; }
+        uint32_t context() const override { return kContext; }
+    };
+
+    // Valid boundary tokens (0 and vocab - 1) pass through OneTokenEngine::spec_begin / spec_advance.
+    for (uint32_t good : {0u, kVocab - 1u}) {
+        BadArgmaxEngine e;
+        e.set_ignore_eos(true);
+        e.first_pick = good;
+        e.spec_begin({1u, 2u}, 1, 0);
+        expect(!e.spec_advance() && e.spec_tokens(0) == Ids{good},
+               "OneTokenEngine accepts valid boundary token " + std::to_string(good));
+    }
+
+    // Out-of-range tokens (vocab, Qwen2 0xffffffffu, Nanbeige INT_MAX) and zero vocab are rejected by
+    // OneTokenEngine itself, leaving gen_.done == true so spec_advance() emits nothing.
+    struct BadCase { uint32_t tok; uint32_t vocab; const char * what; };
+    for (const BadCase c : {
+             BadCase{kVocab, kVocab, "id == vocab"},
+             BadCase{0xffffffffu, kVocab, "0xffffffffu empty marker"},
+             BadCase{uint32_t(INT_MAX), kVocab, "INT_MAX empty marker"},
+             BadCase{0u, 0u, "zero vocab"},
+         }) {
+        BadArgmaxEngine e;
+        e.first_pick = c.tok;
+        e.vocab_ = c.vocab;
+        bool threw = false;
+        try {
+            e.spec_begin({1u, 2u}, 4, 0);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        expect(threw, std::string("OneTokenEngine::spec_begin rejects ") + c.what);
+        expect(!e.spec_advance(), std::string("OneTokenEngine::spec_advance emits nothing after spec_begin throws (") + c.what + ")");
+        expect(e.spec_tokens(0).empty() && e.run_calls == 0,
+               std::string("OneTokenEngine leaves no tokens or run_token calls after ") + c.what);
+    }
+
+    // Out-of-range token on a later decode step in spec_advance() also throws and resets state.
+    for (uint32_t bad : {kVocab, 0xffffffffu, uint32_t(INT_MAX)}) {
+        BadArgmaxEngine e;
+        e.first_pick = 1u;
+        e.next_pick = bad;
+        e.spec_begin({1u, 2u}, 4, 0);
+        bool threw = false;
+        try {
+            (void) e.spec_advance();
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        expect(threw && !e.spec_advance() && e.spec_tokens(0).empty(),
+               "OneTokenEngine::spec_advance rejects out-of-range token and clears state");
+    }
+}
 }  // namespace
 
 int main() {
     behaviour<OldLoop>("old loop");
     behaviour<SharedLoop>("shared loop");
     same_answers();
+    nothing_left();
+    default_generate_spec();
+    checked_argmax_guard();
     std::printf("one_token_engine: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }
