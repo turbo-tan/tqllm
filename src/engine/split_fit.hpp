@@ -213,7 +213,7 @@ inline std::string dropped_tier_warning(uint64_t dropped, uint32_t ctx, bool sho
     std::snprintf(gib, sizeof gib, "%.1f GiB", double(dropped) / double(1ull << 30));
     return "WARN no experts in RAM: at context " + std::to_string(ctx) + " the card has no room for the overhead of the planned " + gib +
            ". Experts outside VRAM are read from the drive, replies can be several times slower. " +
-           (shortest ? "A shorter context did not help: free memory on the card, or set a smaller TQLLM_HOST_TIER"
+           (shortest ? "No context down to -fitc kept them: lower -fitc, free memory on the card, or set a smaller TQLLM_HOST_TIER"
                      : "Use a smaller --context, free memory on the card, or set a smaller TQLLM_HOST_TIER");
 }
 

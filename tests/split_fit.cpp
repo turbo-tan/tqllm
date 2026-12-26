@@ -231,8 +231,9 @@ int main() {
     }
     {
         const std::string w = tqllm::dropped_tier_warning(48ull << 30, 49152, false);
+        const std::string ws = tqllm::dropped_tier_warning(1, 4096, true);
         check(w.find("48.0 GiB") != std::string::npos && w.find("49152") != std::string::npos && w.find("smaller --context") != std::string::npos &&
-              tqllm::dropped_tier_warning(1, 4096, true).find("smaller --context") == std::string::npos, "the warning: what, cost, what to do");
+              ws.find("smaller --context") == std::string::npos && ws.find("lower -fitc") != std::string::npos, "the warning: what, cost, what to do");
     }
     std::puts(failures ? "split fit: FAILED" : "split fit: OK");
     return failures ? 1 : 0;
