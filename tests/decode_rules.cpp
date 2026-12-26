@@ -559,6 +559,14 @@ int main() {
         check(reusable_prefix(seq, snap, std::vector<uint32_t>{1, 2, 3, 0, 5, 6, 7, 8, 9}) == 0, "an earlier token differs: no reuse");
         check(reusable_prefix(seq, snap, std::vector<uint32_t>{1, 2, 3, 4, 5, 6, 7, 8}) == 0, "a prompt no longer than snap: no reuse");
         check(reusable_prefix(seq, 0, std::vector<uint32_t>{1, 2, 3}) == 0, "no snapshot: no reuse");
+        {   // a long chat: a difference in the first or the last compared token counts, one after it does not
+            std::vector<int> kept(131072); for (size_t i = 0; i < kept.size(); ++i) kept[i] = int(i * 7 % 248000);
+            const int at = 131000; std::vector<uint32_t> next(kept.begin(), kept.end());
+            check(reusable_prefix(kept, at, next) == at, "131K tokens equal: reused");
+            auto other = next; other[0] ^= 1u; check(reusable_prefix(kept, at, other) == 0, "the first token differs: no reuse");
+            other = next; other[size_t(at)] ^= 1u << 17; check(reusable_prefix(kept, at, other) == 0, "the token at snap differs: no reuse");
+            other = next; other[size_t(at) + 1] ^= 1u; check(reusable_prefix(kept, at, other) == at, "a token after snap differs: reused");
+        }
         {   // the reply's state: prompt {1..8}, output {9, 10} (10 not fed) -> live 9; the next turn repeats prompt ++ output
             check(reusable_from(seq, 9, 6, std::vector<uint32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}) == 9, "next turn = prompt ++ reply ++ message: reuse [0, live)");
             check(reusable_from(seq, 9, 6, std::vector<uint32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 99, 11}) == 6, "the last output token differs: the snapshot");
@@ -1928,6 +1936,25 @@ int main() {
               !accept_gather_dense_kv(0, -1, caps.read_rows, caps.alloc_rows) &&
               !accept_gather_dense_kv(0, 1, 0, 0),
               "accept_gather_dense_kv: invalid indices or zero caps -> false");
+    }
+    {
+        // word table given back after the prep skipped the host rows: the kept rows are the gathered ones, not what was there
+        std::vector<float> rows, kept(4, -1.f); int gathers = 0;
+        const auto gather = [&] { ++gathers; return std::vector<float>{1.f, 2.f, 3.f, 4.f}; };
+        tqllm::flashnext::fill_prompt_rows(rows, kept.data(), gather);
+        check(gathers == 1 && kept == std::vector<float>({1.f, 2.f, 3.f, 4.f}) && rows == kept, "fill_prompt_rows: empty prep is gathered before the copy");
+        rows = {5.f, 6.f, 7.f, 8.f};
+        tqllm::flashnext::fill_prompt_rows(rows, kept.data(), gather);
+        check(gathers == 1 && kept == rows, "fill_prompt_rows: rows of the prep are copied, not gathered again");
+        tqllm::flashnext::fill_prompt_rows(rows, nullptr, gather);
+        check(gathers == 1 && rows.size() == 4, "fill_prompt_rows: nothing kept");
+    }
+    {
+        using tqllm::flashnext::card_gathers_rows;
+        check(card_gathers_rows(true, false, false, false, false), "card_gathers_rows: the word table is on the card");
+        check(!card_gathers_rows(false, false, false, false, false) && !card_gathers_rows(true, true, false, false, false) &&
+              !card_gathers_rows(true, false, true, false, false) && !card_gathers_rows(true, false, false, true, false) &&
+              !card_gathers_rows(true, false, false, false, true), "card_gathers_rows: no table, two cards, hot map, images or kept rows: the host does");
     }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

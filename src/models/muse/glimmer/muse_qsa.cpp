@@ -32,11 +32,9 @@ struct MuseQsa {
     MuseQsaRule rule;
     std::map<uint32_t, Layer> layer;
     Buf xh, qraw, kraw;  // the layer input after its norm, FP16; projections
-    // for `budget` (0: not made yet): selection scratch, the picked rows of each plane [kMaxVerifyN][width], the row's
-    // position in the compact copy
+    // for `budget` (0: not made yet): selection scratch (attention reads picked KV cache positions directly)
     int budget = 0;
     std::unique_ptr<tqllm_cuda::QsaBatchScratch> scratch;
-    Buf k, v, ks, vs, last;
     int tree_rows = 0;  // nodes in node_keys that wait for qsa_accept
 };
 
@@ -108,24 +106,10 @@ void MuseEngine::qsa_buffers(int budget) {
         throw std::invalid_argument("muse: the QSA budget must be a multiple of 4 from 64 to 8188 and fit the context");
     synchronize();
     cur().graph_runner.clear();
-    const size_t rows = size_t(kMaxVerifyN) * size_t(budget + kRatio - 1);
-    const auto kb = qsa_row_bytes(k_bits_), vb = qsa_row_bytes(v_bits_);
     Q.budget = 0;
     Q.scratch.reset();
-    Q.k = Buf{}, Q.v = Buf{}, Q.ks = Buf{}, Q.vs = Buf{};
     Q.scratch = std::make_unique<tqllm_cuda::QsaBatchScratch>(kMaxVerifyN, int(context_), kRatio, budget);
-    Q.k = Buf(rows * kb.first), Q.ks = Buf(rows * kb.second);
-    Q.v = Buf(rows * vb.first), Q.vs = Buf(rows * vb.second);
-    const int last = budget + kRatio - 2;
-    if (!Q.last.p) Q.last = Buf(sizeof(int));
-    ck(cudaMemcpy(Q.last.p, &last, sizeof last, cudaMemcpyHostToDevice));
     Q.budget = budget;
-}
-
-// bytes per position of a K or V plane of a global layer, and of its scales (allocate())
-std::pair<size_t, size_t> MuseEngine::qsa_row_bytes(int bits) const {
-    const size_t kv = hp.n_head_kv;
-    return bits == 16 ? std::pair<size_t, size_t>{kv * 256u, 0u} : std::pair<size_t, size_t>{kv * (bits == 8 ? 128u : 64u), kv * 8u};
 }
 
 // Before a step's graph or launches: the indexers hold exactly the keys below pos; returns the step's sparse rows (a bit each).
@@ -197,43 +181,23 @@ void MuseEngine::qsa_index(uint32_t l, const bf16 * x, int n) {
         tqllm_cuda::qsa_project(Q.xh.as<__half>(), L.w.as<__half>(), Q.qraw.as<float>(), 0, kHeads * kDim, n, H, D.stream);
 }
 
-// Attention of the sparse rows of n into `out` (gated, in `mode` for o_proj).
+// Attention of the sparse rows of n into `out` (gated, in `mode` for o_proj), reading picked KV positions directly.
 void MuseEngine::qsa_attend(uint32_t l, const bf16 * q, const bf16 * gate, size_t gate_stride, void * out, int n, mk::PrepOut mode) {
     MuseQsa & Q = *qsa_;
     auto & L = Q.layer.at(l);
     DevCtx & D = cur();
     const SlotState & st = sl();
-    const size_t QD = hp.q_dim();
-    const auto kb = qsa_row_bytes(k_bits_), vb = qsa_row_bytes(v_bits_);
     const int * dpos = D.dpos.as<int>(), * dep = D.d_tree_dep.as<int>(), max_pos = int(context_) - n;
     const tqllm_cuda::QsaDeviceSelection sel = tree_verify_
         ? L.index->select_batch_tree_dpos(Q.qraw.as<float>(), L.q_norm.as<float>(), L.node_keys.as<float>(), dpos, dep, dep + kMaxVerifyN,
                                           L.k_norm.as<float>(), max_pos, n, *Q.scratch, D.stream)
         : L.index->select_batch_dpos(Q.qraw.as<float>(), L.q_norm.as<float>(), dpos, max_pos, n, *Q.scratch, D.stream);
-    const size_t W = size_t(sel.width);
-    // A dense row's picks do not fill the width, so only runs of sparse rows are copied (a tree across the threshold has several).
-    for (int first = 0, end; first < n; first = end) {
-        const uint32_t kind = qsa_sparse_ >> first & 1u;
-        for (end = first + 1; end < n && (qsa_sparse_ >> end & 1u) == kind;) ++end;
-        if (!kind) continue;
-        const int32_t * picks = sel.positions + size_t(first) * W;
-        const int count = (end - first) * int(W);
-        const size_t to = size_t(first) * W;
-        tqllm_cuda::qsa_gather_rows(st.kc[l].p, picks, count, int(kb.first), Q.k.as<char>() + to * kb.first, D.stream);
-        tqllm_cuda::qsa_gather_rows(st.vc[l].p, picks, count, int(vb.first), Q.v.as<char>() + to * vb.first, D.stream);
-        if (kb.second) tqllm_cuda::qsa_gather_rows(st.kc_s[l].p, picks, count, int(kb.second), Q.ks.as<char>() + to * kb.second, D.stream);
-        if (vb.second) tqllm_cuda::qsa_gather_rows(st.vc_s[l].p, picks, count, int(vb.second), Q.vs.as<char>() + to * vb.second, D.stream);
-    }
-    for (size_t r = 0; r < size_t(n); ++r) {  // each row has its own picks: one query over W rows
-        if (!(qsa_sparse_ >> r & 1u)) continue;
-        const size_t at = r * W;
-        mk::attention_hd128_gated_quant(q + r * QD, Q.k.as<char>() + at * kb.first, Q.v.as<char>() + at * vb.first,
-                                        reinterpret_cast<const __half *>(Q.ks.as<char>() + at * kb.second),
-                                        reinterpret_cast<const __half *>(Q.vs.as<char>() + at * vb.second), k_bits_, v_bits_,
-                                        gate + r * gate_stride, gate_stride, static_cast<bf16 *>(out) + r * QD, D.part.as<float>(),
-                                        Q.last.as<int>(), 1, int(W), int(hp.n_head), int(hp.n_head_kv), hp.attn_scale(), mode, D.stream,
-                                        nullptr, nullptr);
-    }
+    const __half * kc_s = (k_bits_ != 16 && l < st.kc_s.size()) ? st.kc_s[l].as<__half>() : nullptr;
+    const __half * vc_s = (v_bits_ != 16 && l < st.vc_s.size()) ? st.vc_s[l].as<__half>() : nullptr;
+    mk::attention_hd128_gated_quant(q, st.kc[l].p, st.vc[l].p, kc_s, vc_s, k_bits_, v_bits_,
+                                    gate, gate_stride, out, D.part.as<float>(), nullptr,
+                                    n, sel.width, int(hp.n_head), int(hp.n_head_kv), hp.attn_scale(),
+                                    mode, D.stream, nullptr, nullptr, sel.positions, sel.width, qsa_sparse_);
 }
 
 }  // namespace muse_detail

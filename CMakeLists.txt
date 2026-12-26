@@ -63,7 +63,7 @@ find_package(Threads REQUIRED)
 # CPU experts round every float operation once, in the order written: a GPU recomputes some experts' rows with the same
 # arithmetic (src/backends/vulkan/shaders/kq_rows.comp), so the result must not depend on the compiler fusing a multiply-add
 if(NOT MSVC)
-  set_source_files_properties(src/experts/cpu_kquant.cpp src/experts/cpu_moe.cpp src/experts/cpu_fitq2.cpp src/core/fitq_codec.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+  set_source_files_properties(src/experts/cpu_kquant.cpp src/experts/cpu_moe.cpp src/experts/cpu_fitq2.cpp src/core/fitq_codec.cpp src/formats/weight/dequant.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/serve/monitor.html tools/serve/monitor_panels.js)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/tools/serve/monitor_panels.js" TQLLM_MONITOR_PANELS)
@@ -189,6 +189,11 @@ add_executable(test-ctl-star tests/ctl_star.cpp src/core/ctl_star.cpp)  # multi-
 target_link_libraries(test-ctl-star PRIVATE Threads::Threads $<$<BOOL:${WIN32}>:ws2_32>)
 add_test(NAME ctl-star COMMAND test-ctl-star)
 set_tests_properties(ctl-star PROPERTIES LABELS cpu)
+add_executable(test-shared-pages tests/shared_pages.cpp ${TQLLM_OS_SOURCE})  # pinned file pages outlive the file object (all systems)
+target_include_directories(test-shared-pages PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(test-shared-pages PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+add_test(NAME shared-pages COMMAND test-shared-pages)
+set_tests_properties(shared-pages PROPERTIES LABELS cpu)
 add_executable(test-lockstep tests/lockstep.cpp)  # multi-GPU layer split: rank 1 makes rank 0's engine calls
 target_include_directories(test-lockstep PRIVATE include)
 add_test(NAME lockstep COMMAND test-lockstep)
@@ -614,7 +619,7 @@ if(TQLLM_CUDA)
     src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu
     src/formats/kv/qsa_select.cu src/formats/kv/qsa_gather.cu
-    src/core/norm_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu
+    src/core/device_code.cu src/core/norm_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu
     src/models/qwen/qwen35/attention_decode.cu src/core/attn_volta.cu src/core/attn_volta_prefill.cu
     src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu
     src/models/qwen/qwen35/readout_lse.cu src/spec/dflash.cu src/spec/dflash2_drafter.cpp src/spec/dspine.cu
@@ -1106,6 +1111,23 @@ if(TQLLM_CUDA)
   target_include_directories(test-norm-rope-positions PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-norm-rope-positions PRIVATE tqllm CUDA::cudart)
   add_test(NAME norm_rope_positions COMMAND test-norm-rope-positions)
+  # a card without GPU code in the build: its own copy of the two sources for an architecture the card cannot run
+  add_executable(test-device-code tests/device_code.cu)
+  target_include_directories(test-device-code PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test-device-code PRIVATE tqllm CUDA::cudart)
+  add_executable(test-device-code-foreign tests/device_code.cu src/core/device_code.cu src/core/norm_rope.cu)
+  target_include_directories(test-device-code-foreign PRIVATE $<TARGET_PROPERTY:tqllm,INCLUDE_DIRECTORIES>)
+  target_link_libraries(test-device-code-foreign PRIVATE CUDA::cudart)
+  set(_tq_foreign 75)
+  if(CMAKE_CUDA_ARCHITECTURES MATCHES "75")
+    set(_tq_foreign 86)
+  endif()
+  set_target_properties(test-device-code-foreign PROPERTIES CUDA_ARCHITECTURES ${_tq_foreign}-real)
+  target_compile_definitions(test-device-code-foreign PRIVATE TQLLM_FOREIGN_ARCH=${_tq_foreign})  # the test skips itself on a card that runs it
+  add_test(NAME device_code COMMAND test-device-code)
+  add_test(NAME device_code_foreign COMMAND test-device-code-foreign)
+  set_tests_properties(device_code device_code_foreign PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(device_code_foreign PROPERTIES RUN_SERIAL TRUE)  # it compares the card's free memory
   add_executable(test-glue-exact tests/glue_exact.cu)
   target_include_directories(test-glue-exact PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-glue-exact PRIVATE tqllm CUDA::cudart)
@@ -2043,6 +2065,7 @@ if(BUILD_TESTING)
   add_executable(test-paw-gguf tests/paw_gguf.cpp $<TARGET_OBJECTS:tqllm-gguf-host>)
   add_test(NAME paw_gguf COMMAND test-paw-gguf)
   add_executable(test-hf-folder tests/hf_folder.cpp $<TARGET_OBJECTS:tqllm-gguf-host>)
+  target_link_libraries(test-hf-folder PRIVATE Threads::Threads)
   add_test(NAME hf_folder COMMAND test-hf-folder)
   add_executable(test-hf-inkling2 tests/hf_inkling2.cpp $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-dequant-host>)
   target_include_directories(test-hf-inkling2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight)
@@ -2082,7 +2105,7 @@ if(BUILD_TESTING)
     target_link_libraries(test-qwen4exp-mtp-checkpoint PRIVATE tqllm CUDA::cudart CUDA::cublas)
     target_include_directories(test-qwen4exp-mtp-checkpoint PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)  # fn_checkpoint.hpp -> memory_plan.hpp
     add_test(NAME qwen4exp_mtp_checkpoint COMMAND test-qwen4exp-mtp-checkpoint)
-    foreach(case bf16_pair bf16_residency bf16_requantized_parent ple_device_gather mtp_embed_hnorm_cat)
+    foreach(case bf16_pair bf16_residency bf16_requantized_parent ple_device_gather mtp_embed_hnorm_cat gpu_embd_ple_prepare)
       add_test(NAME qwen4exp_${case} COMMAND test-qwen4exp-mtp-checkpoint ${case})
       list(APPEND tqllm_gpu_tests qwen4exp_${case})
     endforeach()
