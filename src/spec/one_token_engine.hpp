@@ -34,26 +34,31 @@ struct OneTokenEngine : Engine {
     }
     bool spec_advance() override {
         if (gen_.done) return false;
-        if (is_end(gen_.tok) && !ignore_eos_) { gen_.done = true; return false; }
-        gen_.out.push_back(gen_.tok);
-        if (gen_.out.size() >= gen_.count || gen_.pos + 1 >= context()) { gen_.done = true; return false; }
-        run_token(gen_.tok, gen_.pos);
-        ++gen_.pos;
-        gen_.tok = pick(gen_.out);
-        ++gen_.steps;
-        return true;
+        try {
+            if (is_end(gen_.tok) && !ignore_eos_) { gen_.done = true; return false; }
+            gen_.out.push_back(gen_.tok);
+            if (gen_.out.size() >= gen_.count || gen_.pos + 1 >= context()) { gen_.done = true; return false; }
+            run_token(gen_.tok, gen_.pos);
+            ++gen_.pos;
+            gen_.tok = pick(gen_.out);
+            ++gen_.steps;
+            return true;
+        } catch (...) {
+            gen_ = Gen{};
+            throw;
+        }
     }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
         if (stats) {  // steps, drafted, accepted, decode microseconds, prefill microseconds
             stats[0] = gen_.steps; stats[1] = 0; stats[2] = 0;
-            stats[3] = us(Clock::now() - gen_.t1);
+            stats[3] = gen_.t1 == Clock::time_point{} ? 0 : us(Clock::now() - gen_.t1);
             stats[4] = gen_.prefill_us;
         }
         auto out = std::move(gen_.out);
         gen_ = Gen{};
         return out;
     }
-    void spec_abort(int) override { gen_ = Gen{}; }
+    void spec_abort(int s) override { if (s == 0) gen_ = Gen{}; }
     const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
 
 protected:
