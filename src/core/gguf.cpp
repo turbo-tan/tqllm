@@ -60,10 +60,11 @@ struct Reader {
             case 8: {
                 auto s = str();
                 if (in_array) v.strs.push_back(std::move(s));
-                else v.str = std::move(s);
+                else v.str = std::move(s), v.number = false;
                 break;
             }
             case 9: {
+                v.number = false;
                 if (depth > 8) throw std::runtime_error("GGUF arrays nested too deep");  // one call each: a file's nesting must not fill the stack
                 const auto et = get<uint32_t>();
                 const auto n = get<uint64_t>();
@@ -303,14 +304,45 @@ double GgufFile::num(const std::string & key, double fallback) const {
     const auto it = kv.find(key);
     return it == kv.end() ? fallback : it->second.num;
 }
+// A string or an array under the key leaves num at 0, which is no number of the file. The folder readers fill values by
+// hand: there the content decides.
+static bool holds_number(const GgufValue & v) { return v.number && v.str.empty() && v.strs.empty() && v.arr.empty() && v.iarr.empty() && v.uarr.empty(); }
 uint64_t GgufFile::count(const std::string & key, uint64_t fallback, uint64_t most) const {
     const auto it = kv.find(key);
     if (it == kv.end()) return fallback;
     const double v = it->second.num;
-    const bool number = it->second.str.empty() && it->second.strs.empty() && it->second.arr.empty();
-    if (!number || !(v >= 0 && v <= double(most)) || v != std::floor(v))
+    if (!holds_number(it->second) || !(v >= 0 && v <= double(most)) || v != std::floor(v))
         throw std::runtime_error("GGUF key " + key + " must be a whole number from 0 to " + std::to_string(most));
     return uint64_t(v);
+}
+int GgufFile::whole(const std::string & key, int least) const {
+    const double v = num(key);
+    if (!holds_number(kv.at(key)) || !(v >= least && v <= std::numeric_limits<int>::max()) || v != std::floor(v))
+        throw std::runtime_error("GGUF key " + key + " must be a whole number of at least " + std::to_string(least));
+    return int(v);
+}
+double GgufFile::real(const std::string & key) const {
+    const double v = num(key);
+    if (!holds_number(kv.at(key)) || !std::isfinite(v)) throw std::runtime_error("GGUF key " + key + " must be a number");
+    return v;
+}
+int GgufFile::whole_or(const std::string & key, int fallback, int least) const { return has(key) ? whole(key, least) : fallback; }
+uint32_t GgufFile::token_id(const std::string & key, uint32_t fallback) const {
+    if (!has(key)) return fallback;
+    const double v = real(key);
+    return v == -1 || v == 4294967295.0 ? ~uint32_t(0) : uint32_t(whole(key));
+}
+uint32_t GgufFile::token_in(const std::string & key, uint64_t vocab) const {
+    const int id = whole(key);
+    if (uint64_t(id) >= vocab) throw std::runtime_error("GGUF key " + key + " = " + std::to_string(id) + " lies beyond the vocabulary of " + std::to_string(vocab));
+    return uint32_t(id);
+}
+void check_int_product(const std::string & what, std::initializer_list<int64_t> factors) {
+    int64_t p = 1;
+    for (const int64_t f : factors) {
+        if (f < 0 || (f > 0 && p > std::numeric_limits<int>::max() / f)) throw std::runtime_error(what + " is out of range");
+        p *= f;
+    }
 }
 
 // String KV. `value()` stores strings in GgufValue::str and leaves it empty for numeric values, so

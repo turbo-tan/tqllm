@@ -258,6 +258,10 @@ int main(int argc, char ** argv) {
         }
         o = gguf_head(0, 1); str(o, "split.count"); put<uint32_t>(o, 8); str(o, "1");
         refuse("GGUF with split.count as text", read_gguf, o);
+        o = gguf_head(0, 1); str(o, "split.count"); put<uint32_t>(o, 8); str(o, "");
+        refuse("GGUF with split.count as an empty text", read_gguf, o);
+        o = gguf_head(0, 1); str(o, "split.count"); put<uint32_t>(o, 9); put<uint32_t>(o, 4); put<uint64_t>(o, 0);
+        refuse("GGUF with split.count as an empty array", read_gguf, o);
         auto nested = [](int levels) {
             S n = gguf_head(0, 1); str(n, "x"); put<uint32_t>(n, 9);
             for (int i = 1; i < levels; ++i) { put<uint32_t>(n, 9); put<uint64_t>(n, 1); }
