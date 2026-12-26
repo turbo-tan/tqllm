@@ -1862,6 +1862,27 @@ int main() {
               "nemochonk_fitq2_scratch_bytes: joined gdp_qkvg above 8192 rows reserves two splits");
     }
 
+    {
+        // Deterministic super-window Pass-B wave interleaving (#574).
+        check(nemochonk_plan_super_pass_b_waves(0, 4, 13) ==
+                  std::vector<uint8_t>({0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1}),
+              "super_pass_b_waves: n_pre=0 spreads 13 RAM waves evenly before 4 NVMe waves");
+        check(nemochonk_plan_super_pass_b_waves(2, 6, 8) ==
+                  std::vector<uint8_t>({1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1}),
+              "super_pass_b_waves: n_pre=2 drains both pre-waves then spreads RAM across 4 remaining NVMe waves");
+        check(nemochonk_plan_super_pass_b_waves(1, 4, 7) ==
+                  std::vector<uint8_t>({0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1}),
+              "super_pass_b_waves: n_pre=1 leads with 1 RAM wave for waves.begin() overlap");
+        check(nemochonk_plan_super_pass_b_waves(1, 3, 0) == std::vector<uint8_t>({1, 1, 1}),
+              "super_pass_b_waves: n_scr=0 emits only NVMe waves");
+        check(nemochonk_plan_super_pass_b_waves(2, 2, 3) == std::vector<uint8_t>({1, 0, 0, 0, 1}),
+              "super_pass_b_waves: n_rem=0, n_pre=2 places RAM waves between pre-wave 0 and 1");
+        check(nemochonk_plan_super_pass_b_waves(1, 1, 3) == std::vector<uint8_t>({0, 0, 0, 1}),
+              "super_pass_b_waves: n_rem=0, n_pre=1 places RAM waves before pre-wave 0");
+        check(nemochonk_plan_super_pass_b_waves(5, 2, 1) == std::vector<uint8_t>({1, 0, 1}),
+              "super_pass_b_waves: clamps n_pre > n_nvme cleanly");
+    }
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;

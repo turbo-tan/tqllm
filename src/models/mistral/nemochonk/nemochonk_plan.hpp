@@ -925,6 +925,45 @@ inline std::vector<int> nemochonk_plan_super_passes(int total, int chunk, int ag
     return passes;
 }
 
+// Deterministic Pass-B wave schedule interleaving RAM scratch waves (`0`) and NVMe waves (`1`)
+// without polling ReadPool completion (`read_into_done()`). Keeps the FP32 accumulation order and
+// HostTier admission sequence invariant to drive latency while hiding every non-pre NVMe wave behind
+// evenly distributed RAM scratch waves.
+// - `n_pre` (0..2) Pass-A pre-waves occupy the front of `nvme_waves`; `n_rem = n_nvme - n_pre` read in Pass B.
+// - When `n_rem > 0`, drain `n_pre` pre-waves first to free their staging slots (starting with 1 RAM wave
+//   when `n_pre == 1 && n_scr > 0` so `waves.begin()` overlaps `run_res_lot()` while pre-wave 0 finishes),
+//   then spread remaining RAM waves evenly across the `n_rem` gaps immediately before each remaining NVMe wave.
+// - When `n_rem == 0`, place RAM waves between pre-wave 0 and 1 (if `n_pre == 2`) or before pre-wave 0
+//   (if `n_pre == 1`) so any in-flight Pass-A pre-wave overlaps RAM waves deterministically.
+inline std::vector<uint8_t> nemochonk_plan_super_pass_b_waves(size_t n_pre, size_t n_nvme, size_t n_scr) {
+    if (n_pre > n_nvme) n_pre = n_nvme;
+    const size_t n_rem = n_nvme - n_pre;
+    std::vector<uint8_t> plan(n_nvme + n_scr, 0u);
+    if (n_rem == 0) {
+        if (n_pre == 2) {
+            plan[0] = 1u;
+            plan[n_scr + 1u] = 1u;
+        } else {
+            for (size_t i = 0; i < n_pre; ++i) plan[n_scr + i] = 1u;
+        }
+        return plan;
+    }
+    size_t pos = 0;
+    size_t scr_rem = n_scr;
+    if (n_pre == 1 && scr_rem > 0) {
+        ++pos;
+        --scr_rem;
+    }
+    for (size_t i = 0; i < n_pre; ++i) plan[pos++] = 1u;
+    const size_t q = scr_rem / n_rem;
+    const size_t r = scr_rem % n_rem;
+    for (size_t g = 0; g < n_rem; ++g) {
+        pos += q + (g < r ? 1u : 0u);
+        plan[pos++] = 1u;
+    }
+    return plan;
+}
+
 // Per-rank snapshot for closed-loop cross-rank HostExpertTier RAM rebalancing on multi-GPU `--split layer`.
 struct NemoChonkRebalanceRank {
     int32_t attached = 0;

@@ -1801,6 +1801,44 @@ void test_hetero_desc_ff_and_speed_keys() {
           "SpeedStore persists distinct _f256 and _f512 class keys");
 }
 
+void test_plan_disk_scratch_split() {
+    constexpr size_t kSlot = size_t(8) << 20;  // 8 MiB expert
+    const HostTierCpuTiming cal{0.35, 0.05, 4};
+
+    // Mixed pinned (admitted to HostTier RAM) and unpinned (scratch_mem_) disk misses:
+    // unpinned experts stay on CPU (and credit cpu_pre_ms), while pinned experts split deterministically.
+    const std::vector<int> counts = {1, 2, 3, 1, 1, 2};
+    const std::vector<uint8_t> pinned = {1, 0, 1, 1, 0, 1};
+    const auto split = host_tier_plan_disk_scratch_split(
+        counts, pinned, kSlot, 16, 13.4, &cal, 50.0, 64);
+    check(split.size() == counts.size(), "disk scratch split vector sized to disk_u");
+    check(split[1] == 0u && split[4] == 0u, "unpinned scratch misses never assigned to GPU scratch");
+    int n_gpu = 0;
+    for (uint8_t v : split) n_gpu += (v != 0u);
+    check(n_gpu >= 1 && n_gpu <= 4, "mixed pinned disk batch assigns heaviest pinned experts to GPU scratch");
+    check(split[2] == 1u, "heaviest pinned miss (nt=3) prioritized for GPU scratch");
+
+    // Pre-decided joint split uses unpinned cpu_pre_ms overlap credit, unlike naive singleton arrival splitting
+    // where a lone nt=1 pinned miss sees cpu_pre_ms=0 (PCIe 0.65ms > CPU 0.35ms -> stays on CPU).
+    const auto solo = host_tier_plan_disk_scratch_split({1}, {1}, kSlot, 16, 13.4, &cal, 50.0, 64);
+    check(solo == std::vector<uint8_t>({0u}), "isolated nt=1 pinned miss stays on CPU when PCIe > CPU");
+    const auto joint = host_tier_plan_disk_scratch_split({1, 2, 2}, {1, 0, 0}, kSlot, 16, 13.4, &cal, 50.0, 64);
+    check(joint == std::vector<uint8_t>({1u, 0u, 0u}),
+          "joint split overlaps nt=1 pinned miss on GPU behind unpinned cpu_pre_ms");
+
+    // Fallback path (no calibrated cpu_cost) scales unpinned cpu_pre_ms with nt cleanly.
+    const auto fb = host_tier_plan_disk_scratch_split({1, 4, 4}, {1, 0, 0}, kSlot, 16, 13.4, nullptr, 50.0, 64);
+    check(fb == std::vector<uint8_t>({1u, 0u, 0u}), "fallback disk split overlaps pinned miss behind heavy unpinned work");
+
+    check(host_tier_plan_disk_scratch_split({}, {}, kSlot, 16, 13.4, &cal, 50.0, 64).empty(),
+          "empty disk batch produces empty split");
+    check(host_tier_plan_disk_scratch_split({2, 2}, {1, 1}, 0, 16, 13.4, &cal, 50.0, 64) == std::vector<uint8_t>({0u, 0u}),
+          "zero slot_bytes routes all disk misses to CPU");
+    check(host_tier_plan_disk_scratch_split({2, 2, 2}, {0, 0, 0}, kSlot, 16, 13.4, &cal, 50.0, 64) ==
+              std::vector<uint8_t>({0u, 0u, 0u}),
+          "all-unpinned disk misses stay on CPU");
+}
+
 }  // namespace
 
 int main() try {
@@ -1823,6 +1861,7 @@ int main() try {
     test_iq2xxs_clamped_relu_sqr_fused_q8();
     test_clamped_relu_sqr_fused_multithread();
     test_hetero_desc_ff_and_speed_keys();
+    test_plan_disk_scratch_split();
     std::puts("host_tier_cpu_exec: ok");
     return 0;
 } catch (const std::exception & e) {

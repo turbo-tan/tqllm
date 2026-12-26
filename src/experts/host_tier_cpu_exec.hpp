@@ -286,6 +286,50 @@ inline HostTierMissPartition host_tier_partition_cpu_gpu_misses(
     return out;
 }
 
+// Pre-decide which storage misses run on GPU transient scratch vs CPU before consuming completed
+// reads, so the CPU/GPU split depends only on the request and tier admission state, never on
+// ReadPool arrival order or batch grouping. `tok_counts` and `pinned` are parallel per-disk-miss
+// vectors (`pinned[i] != 0` iff admitted to HostTier pinned RAM).
+inline std::vector<uint8_t> host_tier_plan_disk_scratch_split(
+    const std::vector<int> & tok_counts,
+    const std::vector<uint8_t> & pinned,
+    size_t slot_bytes,
+    int cpu_threads,
+    double pcie_gbps,
+    const HostTierCpuTiming * cpu_cost = nullptr,
+    double ddr_gbps = 0.0,
+    int max_gpu_experts = 64) {
+    const size_t n = tok_counts.size();
+    std::vector<uint8_t> to_gpu(n, 0u);
+    if (n == 0 || slot_bytes == 0) return to_gpu;
+
+    std::vector<size_t> pinned_i;
+    std::vector<int> counts;
+    pinned_i.reserve(n);
+    counts.reserve(n);
+    double cpu_pre_ms = 0.0;
+    const bool use_cal = (cpu_cost && cpu_cost->valid());
+    const double fallback_base_ms =
+        (double(slot_bytes) / 12.0e6) * (8.0 / double(std::max(1, cpu_threads))) * 0.62;
+    for (size_t i = 0; i < n; ++i) {
+        const int nt = std::max(1, tok_counts[i]);
+        if (i < pinned.size() && pinned[i] != 0u) {
+            pinned_i.push_back(i);
+            counts.push_back(nt);
+        } else {
+            cpu_pre_ms += use_cal
+                              ? cpu_cost->estimate_ms(nt)
+                              : (fallback_base_ms * (0.60 * double((nt + 3) / 4) + 0.14 * double(nt)) / 0.74);
+        }
+    }
+    if (pinned_i.empty()) return to_gpu;
+
+    const auto part = host_tier_partition_cpu_gpu_misses(
+        counts, slot_bytes, cpu_threads, pcie_gbps, 0.0, cpu_pre_ms, max_gpu_experts, cpu_cost, ddr_gbps);
+    for (int idx : part.gpu_idx) to_gpu[pinned_i[size_t(idx)]] = 1u;
+    return to_gpu;
+}
+
 // Time-budgeted async VRAM promotion byte cap:
 // - Single-GPU (!multi_gpu): returns 1 (promote_async_batch admits at most 1 valid item per step).
 // - Multi-GPU (multi_gpu): keeps total DMA (up to ~2x slot bytes for D2H demote + H2D promote)
