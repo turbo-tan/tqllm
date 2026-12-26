@@ -58,7 +58,8 @@ std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t 
                 e->note = "to fit " + std::to_string(slots) + " slot(s) x " + std::to_string(req_ctx) + " on all " +
                           std::to_string(comm.world()) + " GPUs (--split layer): context " + std::to_string(ctx) +
                           kept_tier_note(req_ctx, fit.passed_over());
-                std::fprintf(stderr, "tqserve: fit: %s (choose yourself with a smaller --context or --split-at)\n", e->note.c_str());
+                std::fprintf(stderr, "tqserve: fit: %s%s\n", e->note.c_str(),
+                             fit.passed_over() ? "" : " (choose yourself with a smaller --context or --split-at)");
             }
             warn_dropped_tier(*e, ctx, opt.fit_lossy);
             after_keep(*e);
@@ -97,7 +98,8 @@ std::unique_ptr<Engine> run_single_fit(const char * label, uint32_t req_ctx, uin
             if (ctx != req_ctx) {
                 e->note = "to fit " + std::string(label) + " context " + std::to_string(req_ctx) + ": context " + std::to_string(ctx) +
                           kept_tier_note(req_ctx, fit.passed_over());
-                std::fprintf(stderr, "tqserve: fit: %s (choose yourself with a smaller --context)\n", e->note.c_str());
+                std::fprintf(stderr, "tqserve: fit: %s%s\n", e->note.c_str(),
+                             fit.passed_over() ? "" : " (choose yourself with a smaller --context)");
             }
             warn_dropped_tier(*e, ctx, opt.fit_lossy);
             after_keep(*e);
