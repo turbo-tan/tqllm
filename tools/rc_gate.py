@@ -55,11 +55,13 @@ DEFAULT_TOOL_CASES = [
 
 
 def verdict(same, long_same, loss, long_loss, max_loss, max_long_loss,
-            thinking_same=True, thinking_loss=0.0, sampling_same=True, sampling_loss=0.0, tools_same=True):
-    """One arm passes when every compared output is byte-identical and no measured decode stream lost more than its
-    limit (a long decode of 67.1 -> 4.9 once passed on the chats alone)."""
+            thinking_same=True, thinking_loss=0.0, sampling_same=True, sampling_loss=0.0, tools_same=True,
+            long_losses=None):
+    """One arm passes when every compared output is byte-identical and no measured decode stream (including each
+    long prompt individually) lost more than its limit (a long decode of 67.1 -> 4.9 once passed on the chats alone)."""
+    per_long_ok = all(ll <= max_long_loss for ll in long_losses) if long_losses is not None else (long_loss <= max_long_loss)
     return (same and long_same and thinking_same and sampling_same and tools_same and
-            loss <= max_loss and long_loss <= max_long_loss and
+            loss <= max_loss and long_loss <= max_long_loss and per_long_ok and
             thinking_loss <= max_loss and sampling_loss <= max_loss)
 
 
@@ -81,7 +83,7 @@ def canonical_tool_calls(tool_calls):
 
 
 def request(port, text, max_tokens, timeout=3600, *, thinking=False, temperature=0, top_p=None, top_k=None,
-            seed=None, tools=None, messages=None, detailed=False):
+            seed=None, tools=None, messages=None, cache_prompt=None, detailed=False):
     body = {
         "model": "x",
         "messages": messages if messages is not None else [{"role": "user", "content": text}],
@@ -89,8 +91,6 @@ def request(port, text, max_tokens, timeout=3600, *, thinking=False, temperature
         "temperature": temperature,
         "chat_template_kwargs": {"enable_thinking": bool(thinking)},
     }
-    if not thinking:
-        body["reasoning_effort"] = "off"
     if top_p is not None:
         body["top_p"] = top_p
     if top_k is not None:
@@ -99,6 +99,8 @@ def request(port, text, max_tokens, timeout=3600, *, thinking=False, temperature
         body["seed"] = seed
     if tools is not None:
         body["tools"] = tools
+    if cache_prompt is not None:
+        body["cache_prompt"] = bool(cache_prompt)
     req = urllib.request.Request("http://127.0.0.1:%d/v1/chat/completions" % port, json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
     d = json.load(urllib.request.urlopen(req, timeout=timeout))
@@ -153,7 +155,7 @@ class Server:
 
 
 def run_arm(binary, args, port, prompts, long_prompts, max_tokens, log, *,
-            thinking=False, thinking_max_tokens=1024, thinking_temp=0.6,
+            thinking=False, thinking_max_tokens=4096, thinking_temp=0.6,
             sampling=False, sampling_temp=1.0, sampling_top_p=0.95, sampling_top_k=20,
             seed=42, tool_cases=None, check_sampling_repeat=False):
     s = Server(binary, args, port, log)
@@ -176,12 +178,14 @@ def run_arm(binary, args, port, prompts, long_prompts, max_tokens, log, *,
         if sampling:
             for idx, t in enumerate(prompts):
                 r = request(port, t, max_tokens, thinking=False, temperature=sampling_temp,
-                            top_p=sampling_top_p, top_k=sampling_top_k, seed=seed + idx, detailed=True)
+                            top_p=sampling_top_p, top_k=sampling_top_k, seed=seed + idx,
+                            cache_prompt=False, detailed=True)
                 samp_out.append(r["content"])
                 samp_speeds.append(r["tps"])
             if check_sampling_repeat and prompts:
                 r_rep = request(port, prompts[0], max_tokens, thinking=False, temperature=sampling_temp,
-                                top_p=sampling_top_p, top_k=sampling_top_k, seed=seed, detailed=True)
+                                top_p=sampling_top_p, top_k=sampling_top_k, seed=seed,
+                                cache_prompt=False, detailed=True)
                 samp_repeat_ok = (r_rep["content"] == samp_out[0])
         tools_out = []
         if tool_cases:
@@ -209,9 +213,9 @@ def mean_speed(rounds_list, key):
     return sum(vals) / len(vals) if vals else 0.0
 
 
-def mean_long_speed(rounds_list):
-    vals = [sum(l[1] for l in x["longs"]) / len(x["longs"]) for x in rounds_list if x["longs"]]
-    return sum(vals) / len(vals) if vals else 0.0
+def per_long_speeds(rounds_list):
+    n = len(rounds_list[0]["longs"]) if rounds_list and rounds_list[0]["longs"] else 0
+    return [sum(x["longs"][i][1] for x in rounds_list) / len(rounds_list) for i in range(n)]
 
 
 def pct_loss(old_v, new_v):
@@ -228,7 +232,7 @@ def main():
     ap.add_argument("--max-long-loss", type=float, default=8.0, help="percent the long-prompt decode may lose (one sample: noisier)")
     ap.add_argument("--max-loss", type=float, default=3.0, help="allowed decode loss, percent")
     ap.add_argument("--thinking", action="store_true", help="compare thinking mode (reasoning_content + content) byte-for-byte")
-    ap.add_argument("--thinking-max-tokens", type=int, default=1024)
+    ap.add_argument("--thinking-max-tokens", type=int, default=4096)
     ap.add_argument("--thinking-temp", type=float, default=0.6)
     ap.add_argument("--sampling", action="store_true", help="compare seeded sampling (temperature > 0) byte-for-byte")
     ap.add_argument("--sampling-temp", type=float, default=1.0)
@@ -267,7 +271,7 @@ def main():
                     check_sampling_repeat=(which == "new" and r == 0),
                 ))
         mean = {w: mean_speed(res[w], "speeds") for w in res}
-        lmean = {w: mean_long_speed(res[w]) for w in res}
+        lmeans = {w: per_long_speeds(res[w]) for w in res}
         tmean = {w: mean_speed(res[w], "thinking_speeds") for w in res}
         smean = {w: mean_speed(res[w], "sampling_speeds") for w in res}
         same = all(o == n for o, n in zip(res["old"][0]["texts"], res["new"][0]["texts"]))
@@ -277,14 +281,24 @@ def main():
                                      all(x["sampling_repeat_ok"] for x in res["new"]))
         tools_same = (not a.tools_check) or (res["old"][0]["tools"] == res["new"][0]["tools"])
         loss = pct_loss(mean["old"], mean["new"])
-        lloss = pct_loss(lmean["old"], lmean["new"])
+        llosses = [pct_loss(o, n) for o, n in zip(lmeans["old"], lmeans["new"])]
+        lloss = max(llosses) if llosses else 0.0
         tloss = pct_loss(tmean["old"], tmean["new"]) if a.thinking else 0.0
         sloss = pct_loss(smean["old"], smean["new"]) if a.sampling else 0.0
         good = verdict(same, lsame, loss, lloss, a.max_loss, a.max_long_loss,
                        thinking_same=tsame, thinking_loss=tloss,
                        sampling_same=ssame, sampling_loss=sloss,
-                       tools_same=tools_same)
+                       tools_same=tools_same, long_losses=llosses)
         ok &= good
+        if len(long_prompts) == 1:
+            long_str = "  long old %.1f new %.1f (%+.1f %%)" % (lmeans["old"][0], lmeans["new"][0], -llosses[0])
+        elif len(long_prompts) > 1:
+            long_str = "  " + " ".join(
+                "long[%d] old %.1f new %.1f (%+.1f %%)" % (i, o, n, -ll)
+                for i, (o, n, ll) in enumerate(zip(lmeans["old"], lmeans["new"], llosses))
+            )
+        else:
+            long_str = ""
         extra = ""
         if a.thinking:
             extra += "  think %.1f->%.1f (%+.1f %%, %s)" % (tmean["old"], tmean["new"], -tloss, "same" if tsame else "DIFFERS")
@@ -293,8 +307,7 @@ def main():
         if a.tools_check:
             extra += "  tools %s" % ("same" if tools_same else "DIFFERS")
         say("%-24s chat old %.1f new %.1f tok/s (%+.1f %%)%s%s | text %s%s | %s" % (
-            name, mean["old"], mean["new"], -loss,
-            ("  long old %.1f new %.1f (%+.1f %%)" % (lmean["old"], lmean["new"], -lloss)) if long_prompts else "",
+            name, mean["old"], mean["new"], -loss, long_str,
             extra, "identical" if same else "DIFFERS", "" if lsame else ", long DIFFERS", "PASS" if good else "FAIL"))
     if a.np_check > 1:
         n = a.np_check

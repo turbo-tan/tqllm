@@ -3,9 +3,10 @@
 
 FAKE_MODE:
   good | garbage | wrong_needle | die_on_longdoc | no_health | bad_concurrency
-  bad_thinking | loop_reasoning | empty_reasoning | nondet_sampling | garbage_sampling
+  bad_thinking | loop_reasoning | empty_reasoning | nondet_sampling | garbage_sampling | ignore_seed
   bad_tool_name | bad_tool_json | bad_tool_followup | wrong_deep_mid
-  diff_reasoning | diff_sampling | diff_tools | diff_long2
+  diff_reasoning | diff_sampling | diff_tools | diff_long2 | slow_long2
+  assert_cache_prompt_false | forbid_default_reasoning_effort
 """
 import json, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -103,8 +104,12 @@ class H(BaseHTTPRequestHandler):
                 msg["reasoning_content"] = f"Step one adds three hours then twenty five minutes then two hours (seed {seed})."
                 msg["content"] = next((v for k, v in GOOD.items() if k in q), f"Answer for {q[:24]}.")
         elif temp > 0.0:
-            if mode == "garbage_sampling":
+            if mode == "assert_cache_prompt_false" and req.get("cache_prompt") is not False:
+                msg["content"] = f"MISSING cache_prompt=false (got {req.get('cache_prompt')!r})"
+            elif mode == "garbage_sampling":
                 msg["content"] = "@@@ 111 %%% ### loop loop loop loop loop"
+            elif mode == "ignore_seed":
+                msg["content"] = "A quiet mountain lake reflects the pale morning sky with steady calm."
             elif mode == "nondet_sampling":
                 msg["content"] = f"The quiet mountain lake glows softly under the early morning mist on call {call_idx}."
             elif mode == "diff_sampling":
@@ -113,7 +118,9 @@ class H(BaseHTTPRequestHandler):
                 msg["content"] = f"A quiet mountain lake reflects the pink dawn sky calmly for seed {seed}."
         else:
             a = next((v for k, v in GOOD.items() if k in q), f"Reply to {q[:32]}")
-            if mode == "wrong_needle" and "access code" in q:
+            if mode == "forbid_default_reasoning_effort" and "reasoning_effort" in req:
+                a = f"UNEXPECTED reasoning_effort={req['reasoning_effort']!r}"
+            elif mode == "wrong_needle" and "access code" in q:
                 a = "1234"
             elif mode == "die_on_longdoc" and "access code" in q:
                 os._exit(1)
@@ -125,9 +132,15 @@ class H(BaseHTTPRequestHandler):
                 a = "Altered reply to second long prompt."
             msg["content"] = a
 
+        pred_tps = tps_val
+        if mode == "slow_long2":
+            if "LONG_PROMPT_ONE" in q:
+                pred_tps = tps_val * 1.25  # +25 % on long[0]
+            elif "LONG_PROMPT_TWO" in q:
+                pred_tps = tps_val * 0.85  # -15 % on long[1] (average is +5 %, yet long[1] collapsed)
         body = json.dumps({
             "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
-            "timings": {"predicted_per_second": tps_val, "prompt_ms": 10.0},
+            "timings": {"predicted_per_second": pred_tps, "prompt_ms": 10.0},
         }).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")

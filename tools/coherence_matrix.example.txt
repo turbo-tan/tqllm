@@ -1,4 +1,6 @@
 # tools/coherence_gate.py matrix: one row per (model file, GPU) docs/SUPPORTED.md lists.
-# Format: NAME | ENV (or -) | tqserve args [| CHECKS (basic|full|thinking,sampling,tools,deep)]
+# Format: NAME | ENV (or -) | tqserve args [| CHECKS (basic|full|thinking,sampling,tools,deep; e.g. full,-sampling_seed)]
 qwen4-35b-a3b-TQ_XS-v100 | CUDA_VISIBLE_DEVICES=0 | --model /models/qwen4-35b-a3b-TQ_XS-start.tqfn --context 16384 --qsa-from 4096 --np 4
 qwen4-35b-a3b-UD-IQ4_XS-3090 | - | --model /models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --context 32768 --qsa-from 4096 --np 4 | full
+# Use full,-sampling_seed (or -sampling_seed with --suite full) when an engine does not guarantee repeat-seed parity
+# (e.g. prompt-cached or disk-spilling experts, #442 / #574); sampling quality and seed 43 != seed 42 still run.

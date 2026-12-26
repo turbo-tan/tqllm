@@ -65,6 +65,7 @@ def test_full_suite_passes(tmp_path):
     ("loop_reasoning", ("thinking",), "thinking", False),
     ("empty_reasoning", ("thinking",), "thinking", True),
     ("nondet_sampling", ("sampling",), "sampling_seed", False),
+    ("ignore_seed", ("sampling",), "sampling_quality", False),
     ("garbage_sampling", ("sampling",), "sampling_quality", False),
     ("bad_tool_name", ("tools",), "tools_call", False),
     ("bad_tool_json", ("tools",), "tools_call", False),
@@ -79,6 +80,16 @@ def test_real_usage_failures(tmp_path, mode, checks, bad_key, req_reason):
 def test_empty_reasoning_passes_when_optional(tmp_path):
     r = row(tmp_path, "empty_reasoning", checks=("thinking",), require_reasoning=False)
     assert r["pass"] and r["checks"]["thinking"]["ok"], r
+
+
+def test_sampling_cache_prompt_and_row_skip_seed(tmp_path):
+    r_cp = row(tmp_path, "assert_cache_prompt_false", checks=("sampling",))
+    assert r_cp["pass"], r_cp
+    spec = cg.parse_checks_spec("full,-sampling_seed", ())
+    r_ok = row(tmp_path, "nondet_sampling", checks=spec)
+    assert r_ok["pass"] and "sampling_quality" in r_ok["checks"] and "sampling_seed" not in r_ok["checks"], r_ok
+    r_bad = row(tmp_path, "ignore_seed", checks=spec)
+    assert not r_bad["pass"] and not r_bad["checks"]["sampling_quality"]["ok"], r_bad
 
 
 @pytest.mark.parametrize("text,ok", [

@@ -96,6 +96,7 @@ class RealUsageChecks(unittest.TestCase):
             ("loop_reasoning", ("thinking",), "thinking", False),
             ("empty_reasoning", ("thinking",), "thinking", True),
             ("nondet_sampling", ("sampling",), "sampling_seed", False),
+            ("ignore_seed", ("sampling",), "sampling_quality", False),
             ("garbage_sampling", ("sampling",), "sampling_quality", False),
             ("bad_tool_name", ("tools",), "tools_call", False),
             ("bad_tool_json", ("tools",), "tools_call", False),
@@ -108,10 +109,25 @@ class RealUsageChecks(unittest.TestCase):
                 self.assertFalse(r["pass"], r)
                 self.assertFalse(r["checks"][bad_key]["ok"], r)
 
+    def test_sampling_sends_cache_prompt_false_and_skips_seed_only(self):
+        r_cp = self.run_mode("assert_cache_prompt_false", ("sampling",))
+        self.assertTrue(r_cp["pass"], r_cp)
+        no_seed = cg.parse_checks_spec("full,-sampling_seed", ())
+        self.assertIn("-sampling_seed", no_seed)
+        r_skip = self.run_mode("nondet_sampling", no_seed)
+        self.assertTrue(r_skip["pass"], r_skip)
+        self.assertIn("sampling_quality", r_skip["checks"])
+        self.assertNotIn("sampling_seed", r_skip["checks"])
+        # Skipping sampling_seed must still fail when seed 43 == seed 42 (temperature/seed ignored).
+        r_ign = self.run_mode("ignore_seed", no_seed)
+        self.assertFalse(r_ign["pass"], r_ign)
+        self.assertFalse(r_ign["checks"]["sampling_quality"]["ok"], r_ign)
+
     def test_cli_suite_full_and_matrix_column(self):
         with tempfile.TemporaryDirectory() as d:
             m = Path(d) / "matrix.txt"
             m.write_text("ok_full | FAKE_MODE=good | --model a.gguf --context 32768 | full\n"
+                         "ok_noseed | FAKE_MODE=nondet_sampling | --model c.gguf --context 32768 | -sampling_seed\n"
                          "bad_think | FAKE_MODE=bad_thinking | --model b.gguf | thinking\n")
             out = Path(d) / "out"
             p = subprocess.run([sys.executable, str(REPO / "tools/coherence_gate.py"), FAKE, str(m),
@@ -119,9 +135,10 @@ class RealUsageChecks(unittest.TestCase):
                                capture_output=True, text=True, timeout=120)
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
             self.assertIn("PASS ok_full", p.stdout)
+            self.assertIn("PASS ok_noseed", p.stdout)
             self.assertIn("FAIL bad_think", p.stdout)
             p2 = subprocess.run([sys.executable, str(REPO / "tools/coherence_gate.py"), FAKE, str(m),
-                                 "--only", "ok_full", "--suite", "full", "--out", str(out),
+                                 "--only", "ok_noseed", "--suite", "full", "--out", str(out),
                                  "--port", str(free_port())],
                                 capture_output=True, text=True, timeout=120)
             self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)

@@ -46,6 +46,10 @@ check(not verdict(True, True, 0.0, 0.0, 3.0, 8.0, tools_same=False), "different 
 check(verdict(True, True, 1.0, 2.0, 3.0, 8.0, thinking_same=True, thinking_loss=1.5,
               sampling_same=True, sampling_loss=2.0, tools_same=True),
       "all real-usage streams identical within loss budget pass")
+check(not verdict(True, True, 0.0, -5.0, 3.0, 8.0, long_losses=[-25.0, 15.0]),
+      "single collapsed long prompt fails even when another long prompt gained more")
+check(verdict(True, True, 0.0, 4.0, 3.0, 8.0, long_losses=[-2.0, 4.0]),
+      "all long prompts within max_long_loss pass")
 
 # 2. End-to-end rc_gate.py checks against fake_tqserve.py (CPU only, no GPU).
 with tempfile.TemporaryDirectory() as tmp:
@@ -76,8 +80,16 @@ with tempfile.TemporaryDirectory() as tmp:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=120)
 
     r_ok = run_rc("good", "ok")
-    check(r_ok.returncode == 0 and "RC_GATE PASS" in r_ok.stdout,
+    check(r_ok.returncode == 0 and "RC_GATE PASS" in r_ok.stdout and "long[0]" in r_ok.stdout and "long[1]" in r_ok.stdout,
           f"identical builds pass all modes ({r_ok.returncode}: {r_ok.stdout!r} {r_ok.stderr!r})")
+
+    # Default requests must not inject reasoning_effort, and sampling requests must pass cache_prompt=false.
+    r_no_re = run_rc("forbid_default_reasoning_effort", "no_re")
+    check(r_no_re.returncode == 0 and "RC_GATE PASS" in r_no_re.stdout,
+          f"default rc_gate requests must not send reasoning_effort ({r_no_re.returncode}: {r_no_re.stdout!r})")
+    r_cp = run_rc("assert_cache_prompt_false", "cp_false")
+    check(r_cp.returncode == 0 and "RC_GATE PASS" in r_cp.stdout,
+          f"sampling rc_gate requests must send cache_prompt=false ({r_cp.returncode}: {r_cp.stdout!r})")
 
     for mode, expected_token in [
         ("diff_reasoning", "think"),
@@ -85,6 +97,7 @@ with tempfile.TemporaryDirectory() as tmp:
         ("nondet_sampling", "samp"),
         ("diff_tools", "tools"),
         ("diff_long2", "long DIFFERS"),
+        ("slow_long2", "long[1]"),
     ]:
         r_bad = run_rc(mode, mode)
         check(r_bad.returncode == 1 and "RC_GATE FAIL" in r_bad.stdout and expected_token in r_bad.stdout,

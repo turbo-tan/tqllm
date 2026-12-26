@@ -16,7 +16,8 @@ Basic checks per row (greedy, thinking off; default --suite basic), all must pas
 
 Optional real-usage checks (--suite full, individual flags --thinking/--sampling/--tools/--deep, or 4th matrix column):
   thinking -> multi-step arithmetic with enable_thinking=True, temperature=0.6, seed=101: answer "14:40", no loops
-  sampling -> temperature=1.0, top_p=0.95, top_k=20 with seeds 42/42/43: coherent replies and deterministic seed repeat
+  sampling -> temperature=1.0, top_p=0.95, top_k=20 with seeds 42/43/42 (cache_prompt=false): coherent replies,
+              seed 43 != seed 42, and deterministic seed-42 repeat (a row may skip only the repeat via -sampling_seed)
   tools    -> structured tool_calls extraction (get_weather for Lyon) + follow-up role:"tool" turn citing 18 and Lyon
   deep     -> 3 needles at 10% / 50% / 90% of a long document sized from /health context and --qsa-from
 
@@ -39,6 +40,8 @@ CONC = [("c_capital", "What is the capital of Japan? One word.", lambda a: "toky
         ("c_water", "What is the chemical formula of water? Just the formula.", lambda a: "h2o" in a.lower().replace("\u2082", "2"))]
 
 EXTRA_CHECKS = ("thinking", "sampling", "tools", "deep")
+CHECK_MODIFIERS = EXTRA_CHECKS + ("sampling_seed",)
+DEFAULT_THINKING_MAX_TOKENS = 4096
 THINKING_PROMPT = ("A train departs at 09:15, travels for 3 hours, stops for 25 minutes, and then travels for 2 more "
                    "hours. What time does it arrive? Give the final time in HH:MM format.")
 SAMPLING_PROMPT = "Describe a quiet mountain lake at dawn in two sentences."
@@ -102,7 +105,8 @@ def plain(a):
     return len(a) >= 15 and letters / max(1, len(a)) >= 0.7 and not rep
 
 
-def ask_chat(url, messages, max_tokens=200, temperature=0, top_p=None, top_k=None, seed=None, thinking=False, tools=None):
+def ask_chat(url, messages, max_tokens=200, temperature=0, top_p=None, top_k=None, seed=None, thinking=False,
+             tools=None, cache_prompt=None):
     body = {"messages": messages, "max_tokens": max_tokens, "temperature": temperature}
     if thinking:
         body["chat_template_kwargs"] = {"enable_thinking": True}
@@ -117,6 +121,8 @@ def ask_chat(url, messages, max_tokens=200, temperature=0, top_p=None, top_k=Non
         body["seed"] = seed
     if tools is not None:
         body["tools"] = tools
+    if cache_prompt is not None:
+        body["cache_prompt"] = bool(cache_prompt)
     r = urllib.request.urlopen(urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
                                                       {"Content-Type": "application/json"}), timeout=900)
     data = json.load(r)
@@ -151,40 +157,64 @@ def parse_flag_int(args_list, flag):
 
 
 def parse_checks_spec(spec, base_checks):
-    """Parse optional 4th matrix column: '-', 'basic', 'full', or comma-separated extra checks (with optional '+')."""
+    """Parse optional 4th matrix column: '-', 'basic', 'full', or comma-separated checks (+name / -name).
+
+    Supports excluding individual checks or subchecks (e.g. 'full,-sampling_seed' or '-sampling_seed' with --suite full).
+    """
     if not spec or spec == "-":
         return tuple(base_checks)
-    if spec == "basic":
-        return ()
-    if spec == "full":
-        return EXTRA_CHECKS
-    out = list(base_checks)
-    replace = not any(tok.strip().startswith("+") for tok in spec.split(",") if tok.strip())
-    if replace:
-        out = []
-    for raw in spec.split(","):
-        tok = raw.strip().lstrip("+")
-        if not tok or tok == "basic":
+    toks = [t.strip() for t in spec.split(",") if t.strip()]
+    if not toks:
+        return tuple(base_checks)
+    all_mod = all(t[0] in "+-" for t in toks)
+    out = list(base_checks) if all_mod else []
+    skip_seed = "-sampling_seed" in out
+    out = [c for c in out if c != "-sampling_seed"]
+    for raw in toks:
+        if raw == "basic":
+            out = []
+            skip_seed = False
             continue
-        if tok == "full":
+        if raw in ("full", "+full"):
             for c in EXTRA_CHECKS:
                 if c not in out:
                     out.append(c)
+            skip_seed = False
             continue
-        if tok not in EXTRA_CHECKS:
-            raise ValueError(f"unknown check {tok!r} (expected one of {EXTRA_CHECKS}, 'basic', or 'full')")
-        if tok not in out:
-            out.append(tok)
+        if raw.startswith("-"):
+            name = raw[1:]
+            if name == "sampling_seed":
+                skip_seed = True
+            elif name in EXTRA_CHECKS:
+                out = [c for c in out if c != name]
+            else:
+                raise ValueError(f"unknown check {raw!r} (expected one of {CHECK_MODIFIERS}, 'basic', or 'full')")
+            continue
+        name = raw.lstrip("+")
+        if name == "sampling_seed":
+            skip_seed = False
+            if "sampling" not in out:
+                out.append("sampling")
+        elif name in EXTRA_CHECKS:
+            if name not in out:
+                out.append(name)
+        else:
+            raise ValueError(f"unknown check {raw!r} (expected one of {CHECK_MODIFIERS}, 'basic', or 'full')")
+    if skip_seed and "sampling" in out:
+        out.append("-sampling_seed")
     return tuple(out)
 
 
 def expected_check_names(checks):
+    skip_seed = "-sampling_seed" in checks
     names = [qn for qn, _, _ in QS] + [qn for qn, _, _ in CONC]
     for c in checks:
         if c == "thinking":
             names.append("thinking")
         elif c == "sampling":
-            names.extend(("sampling_quality", "sampling_seed"))
+            names.append("sampling_quality")
+            if not skip_seed:
+                names.append("sampling_seed")
         elif c == "tools":
             names.extend(("tools_call", "tools_followup"))
         elif c == "deep":
@@ -234,8 +264,8 @@ def build_deep_prompt(target_tokens):
     return "".join(parts)
 
 
-def run_thinking_check(url, require_reasoning=False):
-    r = ask_chat(url, [{"role": "user", "content": THINKING_PROMPT}], max_tokens=1024,
+def run_thinking_check(url, require_reasoning=False, max_tokens=DEFAULT_THINKING_MAX_TOKENS):
+    r = ask_chat(url, [{"role": "user", "content": THINKING_PROMPT}], max_tokens=max_tokens,
                  temperature=0.6, top_p=0.95, top_k=20, seed=101, thinking=True)
     content = r["content"]
     reasoning = r["reasoning_content"]
@@ -247,20 +277,23 @@ def run_thinking_check(url, require_reasoning=False):
     return {"ok": bool(ok), "answer": summary[:160]}
 
 
-def run_sampling_checks(url):
+def run_sampling_checks(url, check_seed=True):
     s1 = ask_chat(url, [{"role": "user", "content": SAMPLING_PROMPT}], max_tokens=160,
-                  temperature=1.0, top_p=0.95, top_k=20, seed=42, thinking=False)
-    s2 = ask_chat(url, [{"role": "user", "content": SAMPLING_PROMPT}], max_tokens=160,
-                  temperature=1.0, top_p=0.95, top_k=20, seed=42, thinking=False)
+                  temperature=1.0, top_p=0.95, top_k=20, seed=42, thinking=False, cache_prompt=False)
     s3 = ask_chat(url, [{"role": "user", "content": SAMPLING_PROMPT}], max_tokens=160,
-                  temperature=1.0, top_p=0.95, top_k=20, seed=43, thinking=False)
-    c1, c2, c3 = s1["content"], s2["content"], s3["content"]
-    qual_ok = plain(c1) and plain(c3) and not has_repeat_loop(c1) and not has_repeat_loop(c3)
-    seed_ok = bool(c1) and c1 == c2
-    return {
-        "sampling_quality": {"ok": bool(qual_ok), "answer": c1[:120]},
-        "sampling_seed": {"ok": bool(seed_ok), "answer": f"same={c1 == c2} s1={c1[:60]!r} s2={c2[:60]!r}"[:160]},
-    }
+                  temperature=1.0, top_p=0.95, top_k=20, seed=43, thinking=False, cache_prompt=False)
+    c1, c3 = s1["content"], s3["content"]
+    diff_seed = bool(c1) and bool(c3) and c1 != c3
+    qual_ok = plain(c1) and plain(c3) and not has_repeat_loop(c1) and not has_repeat_loop(c3) and diff_seed
+    qual_ans = c1[:120] if diff_seed else f"same_for_seed_42_and_43={c1[:90]!r}"[:120]
+    out = {"sampling_quality": {"ok": bool(qual_ok), "answer": qual_ans}}
+    if check_seed:
+        s2 = ask_chat(url, [{"role": "user", "content": SAMPLING_PROMPT}], max_tokens=160,
+                      temperature=1.0, top_p=0.95, top_k=20, seed=42, thinking=False, cache_prompt=False)
+        c2 = s2["content"]
+        seed_ok = bool(c1) and c1 == c2
+        out["sampling_seed"] = {"ok": bool(seed_ok), "answer": f"same={c1 == c2} s1={c1[:60]!r} s2={c2[:60]!r}"[:160]}
+    return out
 
 
 def run_tools_checks(url):
@@ -325,7 +358,8 @@ def exit_reason(p, log_path):
     return f"{how}, last log line: {last[0][:160]}"
 
 
-def run_row(tq, name, env, args, port, log_dir, checks=(), deep_tokens="auto", require_reasoning=False):
+def run_row(tq, name, env, args, port, log_dir, checks=(), deep_tokens="auto", require_reasoning=False,
+            thinking_max_tokens=DEFAULT_THINKING_MAX_TOKENS):
     e = dict(os.environ)
     for kv in ([] if env in ("", "-") else env.split()):
         k, v = kv.split("=", 1); e[k] = v
@@ -374,20 +408,23 @@ def run_row(tq, name, env, args, port, log_dir, checks=(), deep_tokens="auto", r
                     pass
             if p.poll() is not None:
                 log.flush(); res["error"] = f"server died during the concurrent requests ({exit_reason(p, log_path)})"
+        skip_seed = "-sampling_seed" in checks
         for chk in checks:
-            if p.poll() is not None:
-                break
+            if chk.startswith("-") or p.poll() is not None:
+                continue
             try:
                 if chk == "thinking":
-                    res["checks"]["thinking"] = run_thinking_check(url, require_reasoning=require_reasoning)
+                    res["checks"]["thinking"] = run_thinking_check(url, require_reasoning=require_reasoning,
+                                                                   max_tokens=thinking_max_tokens)
                 elif chk == "sampling":
-                    res["checks"].update(run_sampling_checks(url))
+                    res["checks"].update(run_sampling_checks(url, check_seed=not skip_seed))
                 elif chk == "tools":
                     res["checks"].update(run_tools_checks(url))
                 elif chk == "deep":
                     res["checks"].update(run_deep_checks(url, args_list, health, deep_tokens=deep_tokens))
             except Exception as ex:
-                for k in expected_check_names((chk,)):
+                sub = (chk, "-sampling_seed") if (chk == "sampling" and skip_seed) else (chk,)
+                for k in expected_check_names(sub):
                     if k not in res["checks"]:
                         res["checks"][k] = {"ok": False, "answer": f"ERROR {ex}"[:120]}
             if p.poll() is not None:
@@ -427,6 +464,10 @@ def main():
     ap.add_argument("--tools", action="store_true", help="enable structured tool_calls + tool-return check")
     ap.add_argument("--deep", action="store_true", help="enable multi-depth long-context needles check")
     ap.add_argument("--deep-tokens", default="auto", help="target prompt tokens for deep needles ('auto' or integer)")
+    ap.add_argument("--thinking-max-tokens", type=int, default=DEFAULT_THINKING_MAX_TOKENS,
+                    help="max_tokens for the thinking check (default 4096)")
+    ap.add_argument("--no-sampling-seed", action="store_true",
+                    help="skip the same-seed repeatability subcheck (still checks sampling quality and seed 43 != seed 42)")
     ap.add_argument("--require-reasoning", action="store_true", help="require non-empty reasoning_content in thinking check")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -434,6 +475,8 @@ def main():
     for c in EXTRA_CHECKS:
         if getattr(a, c) and c not in base_checks:
             base_checks.append(c)
+    if a.no_sampling_seed and "sampling" in base_checks:
+        base_checks.append("-sampling_seed")
     rows = parse_matrix_rows(a.matrix)
     results = []
     for name, env, args, spec in rows:
@@ -441,7 +484,8 @@ def main():
             continue
         row_checks = parse_checks_spec(spec, base_checks)
         r = run_row(a.tqserve, name, env, args, a.port, a.out, checks=row_checks,
-                    deep_tokens=a.deep_tokens, require_reasoning=a.require_reasoning)
+                    deep_tokens=a.deep_tokens, require_reasoning=a.require_reasoning,
+                    thinking_max_tokens=a.thinking_max_tokens)
         r["pass"] = row_passed(r, row_checks)
         results.append(r)
         bad = [k for k, c in r["checks"].items() if not c["ok"]]
