@@ -1662,6 +1662,43 @@ void test_coexec_partitioners() {
               "f32_mv_splits: insufficient partial_cap (<2*rows) falls back to unsplit");
         check(tqllm::ds41_f32_mv_splits(24, 1024, 1, 82, 24u * 5u) == 5,
               "f32_mv_splits: clamps split count to partial_cap / out_rows");
+
+        // 13) HostExpertTier reader & multi-part O_DIRECT striping policy (ds41_host_tier_part_plan).
+        {
+            const auto p_nvme = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/32, /*local_ranks=*/2, true, true);
+            check(p_nvme.readers == 12 && p_nvme.per_proj_parts == 4 && p_nvme.n_parts == 12,
+                  "host_tier_part_plan: O_DIRECT + read_slice_part enables 12 readers and 4x3=12 parts");
+            const auto p_8c2g = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/8, /*local_ranks=*/2, true, true);
+            check(p_8c2g.readers == 8 && p_8c2g.per_proj_parts == 4 && p_8c2g.n_parts == 12,
+                  "host_tier_part_plan: striped O_DIRECT bounds readers by hw_conc rather than hw_conc / local_ranks");
+            const auto p_4c = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/4, /*local_ranks=*/2, true, true);
+            check(p_4c.readers == 4 && p_4c.per_proj_parts == 4 && p_4c.n_parts == 12,
+                  "host_tier_part_plan: 4-thread striped O_DIRECT host still stripes 4 parts per projection");
+            const auto p_3c = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/3, /*local_ranks=*/1, true, true);
+            check(p_3c.readers == 3 && p_3c.per_proj_parts == 1 && p_3c.n_parts == 3,
+                  "host_tier_part_plan: <=3 readers keep 1 part per projection (3 parts total)");
+            const auto p_gguf = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/16, /*local_ranks=*/2, true, false);
+            check(p_gguf.readers == 8 && p_gguf.per_proj_parts == 1 && p_gguf.n_parts == 3,
+                  "host_tier_part_plan: without read_slice_part divides readers by local_ranks and keeps 3 parts");
+            const auto p_gguf_cap = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/32, /*local_ranks=*/2, true, false);
+            check(p_gguf_cap.readers == 12 && p_gguf_cap.per_proj_parts == 1 && p_gguf_cap.n_parts == 3,
+                  "host_tier_part_plan: without read_slice_part clamps hw_conc / local_ranks to 12");
+            const auto p_nodirect = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/16, /*local_ranks=*/2, false, true);
+            check(p_nodirect.readers == 8 && p_nodirect.per_proj_parts == 1 && p_nodirect.n_parts == 3,
+                  "host_tier_part_plan: non-O_DIRECT divides readers by local_ranks and keeps 3 parts");
+            const auto p_nodirect_hi = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/32, /*local_ranks=*/2, false, false);
+            check(p_nodirect_hi.readers == 12 && p_nodirect_hi.per_proj_parts == 1 && p_nodirect_hi.n_parts == 3,
+                  "host_tier_part_plan: non-O_DIRECT clamps hw_conc / local_ranks to 12");
+            const auto p_nodirect_lo = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/1, /*local_ranks=*/2, false, false);
+            check(p_nodirect_lo.readers == 1 && p_nodirect_lo.per_proj_parts == 1 && p_nodirect_lo.n_parts == 3,
+                  "host_tier_part_plan: non-O_DIRECT floors hw_conc / local_ranks == 0 to 1 reader");
+            const auto p_zero_off = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/0, /*local_ranks=*/0, false, true);
+            check(p_zero_off.readers == 1 && p_zero_off.per_proj_parts == 1 && p_zero_off.n_parts == 3,
+                  "host_tier_part_plan: non-positive hw_conc/local_ranks clamp safely to 1 reader (!direct_io)");
+            const auto p_zero_on = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/-4, /*local_ranks=*/-2, true, true);
+            check(p_zero_on.readers == 1 && p_zero_on.per_proj_parts == 1 && p_zero_on.n_parts == 3,
+                  "host_tier_part_plan: non-positive hw_conc/local_ranks clamp safely to 1 reader (direct_io)");
+        }
     }
 }
 
