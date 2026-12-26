@@ -1,8 +1,4 @@
-// Dequant / convert / top-16 kernels. Included by quant.cu inside its anonymous namespace (kernels only; no includes here).
-__global__ void f32_to_bf16_k(const float * x, __nv_bfloat16 * y, int64_t n) {
-    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __float2bfloat16_rn(x[i]);
-}
+// Top-16 and quant helpers. Included by quant.cu inside its anonymous namespace (kernels only; no includes here).
 
 // stage 1: grid (chunks, rows), one top-16 per chunk; stage 2: top-16 over chunks*16 candidates per row
 template <bool REG>

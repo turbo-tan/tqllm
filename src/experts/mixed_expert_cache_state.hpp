@@ -201,10 +201,7 @@ struct MixedExpertCache::State {
                 avail = fr > margin ? fr - margin : 0;
             }
         }
-        int fit = target;
-        if (!water_fill || avail < own.at(target) + rem_half_floor)
-            while (fit > floor && each(fit) > avail) --fit;
-        layer_cap[size_t(layer)] = fit;
+        layer_cap[size_t(layer)] = shared_bank_slots(own, open, rem_half_floor, avail, floor, target, water_fill);
     }
     // A set larger than top-k, some of it resident: when the missing ones find no slots beside the residents, the residents
     // that are in the way leave (and load again, into the slots the arrangement gives them). Returns the ones that left;

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #if defined(__x86_64__) && !defined(_MSC_VER)
 #include <immintrin.h>
@@ -162,23 +163,35 @@ struct Mxfp4 final : WeightFormat {
     bool has_expert_matvec() const override { return true; }
     bool has_expert_matvec2() const override { return true; }
     bool has_expert_dedup() const override { return true; }
+    static void check_expert_bank(const char * op, const Mat & m, int rows, int experts, int capacity) {
+        if (experts > 0 && capacity > 0 && (rows <= 0 || int64_t(experts) * int64_t(rows) > int64_t(m.rows)))
+            throw std::invalid_argument(std::string("MXFP4: ") + op + " rows exceed matrix bank");
+    }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                      const int * counts, const int * groups, int capacity, int experts,
-                     int topk, bool per_expert_input, cudaStream_t s) const override {
-        if (experts > 0 && capacity > 0 && (rows <= 0 || int64_t(experts) * int64_t(rows) > int64_t(m.rows)))
-            throw std::invalid_argument("MXFP4: expert_gemm rows exceed matrix bank");
+                     int topk, bool per_slot_input, cudaStream_t s) const override {
+        check_expert_bank("expert_gemm", m, rows, experts, capacity);
         tqllm_cuda::mxfp4_expert_gemm(m.p, m.aux, x, y, rows, m.cols, counts, groups, capacity, experts, topk,
-                                      per_expert_input, s);
+                                      per_slot_input, s);
         return true;
     }
     bool expert_gemm_with_host_counts(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                                       const int * counts, const int * host_counts, const int * groups,
-                                      int capacity, int experts, int topk, bool per_expert_input,
+                                      int capacity, int experts, int topk, bool per_slot_input,
                                       cudaStream_t s) const override {
-        if (experts > 0 && capacity > 0 && (rows <= 0 || int64_t(experts) * int64_t(rows) > int64_t(m.rows)))
-            throw std::invalid_argument("MXFP4: expert_gemm_with_host_counts rows exceed matrix bank");
+        check_expert_bank("expert_gemm_with_host_counts", m, rows, experts, capacity);
         tqllm_cuda::mxfp4_expert_gemm_with_host_counts(m.p, m.aux, x, y, rows, m.cols, counts, host_counts, groups,
-                                                       capacity, experts, topk, per_expert_input, s);
+                                                       capacity, experts, topk, per_slot_input, s);
+        return true;
+    }
+    bool expert_gemm_clamped_relu_sqr_h(const Mat & m, const __half * x, __half * y, int rows, float clamp_scale,
+                                        const int * counts, const int * host_counts, const int * groups,
+                                        int capacity, int experts, int topk, bool per_slot_input,
+                                        cudaStream_t s) const override {
+        check_expert_bank("expert_gemm_clamped_relu_sqr_h", m, rows, experts, capacity);
+        tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(m.p, m.aux, x, y, rows, m.cols, clamp_scale, counts,
+                                                         host_counts, groups, capacity, experts, topk,
+                                                         per_slot_input, s);
         return true;
     }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,

@@ -858,6 +858,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
                 resume = 0;
             }
         }
+        reused_ = resume;
         if (pc_snap.pos > resume) {
             pc_snap.pos = 0;
             pc_snap.mtp_valid = false;
@@ -1314,13 +1315,6 @@ std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
     log_host_tier_profile();
     maybe_retry_paused_preload();
     return generated;
-}
-
-std::vector<uint32_t> NemoChonkCuda::generate_spec(const std::vector<uint32_t> & ids, uint32_t limit,
-                                                   int drafts, uint64_t * stats) {
-    spec_begin(ids, limit, drafts);
-    while (spec_advance()) {}
-    return spec_finish(stats);
 }
 
 void NemoChonkCuda::reset_recurrent_state() {

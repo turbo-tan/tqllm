@@ -130,7 +130,7 @@ void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int
             project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
             if (eff_greedy == MtpGreedyOp::ArgmaxProb) {
                 nemochonk_cuda::argmax_top1_prob(scores, cfg.vocab, next_token, mtp.d_draft_prob, s(),
-                                                 fitq2_experts ? mtp.d_prob_scratch : nullptr);
+                                                 mtp.d_prob_scratch);
                 nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, sizeof(int),
                                                 cudaMemcpyDeviceToHost, s()), "reading MTP argmax draft");
                 nemochonk_check(cudaMemcpyAsync(mtp.h_draft_prob, mtp.d_draft_prob, sizeof(float),
@@ -237,7 +237,7 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
                 if (do_prob) {
                     nemochonk_cuda::token_softmax_prob(scores, cfg.vocab, next_token,
                                                        1.0f / samp.temperature, mtp.d_draft_prob, s(),
-                                                       fitq2_experts ? mtp.d_prob_scratch : nullptr);
+                                                       mtp.d_prob_scratch);
                     nemochonk_check(cudaMemcpyAsync(mtp.h_draft_prob, mtp.d_draft_prob, sizeof(float),
                                                     cudaMemcpyDeviceToHost, s()), "reading MTP sampled prob");
                 }

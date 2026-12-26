@@ -1386,10 +1386,380 @@ void test_super_work_arena_a8_and_d2h_stream() {
     CHECK(cudaStreamDestroy(st) == cudaSuccess);
     std::fprintf(stderr, "nemochonk-cuda: SuperWork arena whole_a8 & d2h_stream lifecycle OK\n");
 }
+
+void test_mxfp4_expert_gemm_dynamic_and_fused_clamped_relu() {
+    Rng rng{0x51a7c0de12345678ull};
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreate(&st) == cudaSuccess);
+
+    // 1) Dynamic warp layout boundaries (<=32 narrow 8x1w vs >32 wide 4x2w, odd nb, non-128 rows, -1 sentinels),
+    //    unaligned y scalar epilogue fallback, validation contracts, and bit-exact parity of fused clamped_relu_sqr_h.
+    struct GemmCase { int rows, k, topk; bool per_expert; float clamp; };
+    const GemmCase cases[] = {
+        {256, 768, 1, true,  16.0f},  // Nano UP latent dim, vectorized uint2 epilogue, clamped
+        {195,  96, 2, false,  0.0f},  // odd nb=3, non-128 rows scalar epilogue, unclamped
+        {128,  32, 1, true,  16.0f},  // nb=1 single stage, exact 128 rows
+    };
+    const int count_pat[] = {0, 1, 7, 8, 9, 16, 17, 31, 32, 33, 40, 63, 64, 65, 129};
+    constexpr int E = int(sizeof(count_pat) / sizeof(count_pat[0]));
+    const WeightFormat * wf = weight_format(GGML_MXFP4);
+    CHECK(wf != nullptr);
+
+    for (const auto & tc : cases) {
+        const int nb = tc.k / 32;
+        int total_asg = 0, cap = 0;
+        std::vector<int> counts(E);
+        for (int e = 0; e < E; ++e) {
+            counts[size_t(e)] = count_pat[e];
+            total_asg += count_pat[e];
+            cap = std::max(cap, count_pat[e]);
+        }
+        const int n_xrows = tc.per_expert ? total_asg : ((total_asg + tc.topk - 1) / tc.topk + 1);
+        std::vector<uint8_t> h_w(size_t(E) * size_t(tc.rows) * size_t(tc.k / 2));
+        std::vector<uint8_t> h_aux(size_t(E) * size_t(tc.rows) * size_t(nb));
+        for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = uint8_t(rng.next() & 0xFFu);
+        for (size_t i = 0; i < h_aux.size(); ++i) h_aux[i] = uint8_t(122 + (rng.next() % 11));
+        std::vector<__half> h_x(size_t(n_xrows) * size_t(tc.k));
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            h_x[i] = __float2half_rn((float(int(rng.next() % 2001) - 1000) / 1000.0f) * 0.75f);
+        }
+        std::vector<int> groups(size_t(E) * size_t(cap), -1);
+        int next_a = 0;
+        for (int e = 0; e < E; ++e) {
+            for (int j = 0; j < counts[size_t(e)]; ++j) groups[size_t(e) * size_t(cap) + size_t(j)] = next_a++;
+        }
+        // Inject -1 sentinels inside both a narrow tile (e=6, cnt=17) and a wide tile (e=10, cnt=40).
+        const int skip_narrow = groups[size_t(6) * size_t(cap) + 5u];
+        const int skip_wide = groups[size_t(10) * size_t(cap) + 35u];
+        groups[size_t(6) * size_t(cap) + 5u] = -1;
+        groups[size_t(10) * size_t(cap) + 35u] = -1;
+
+        DevBuf<uint8_t> d_w(h_w.size()), d_aux(h_aux.size());
+        DevBuf<__half> d_x(h_x.size());
+        DevBuf<int> d_counts(counts.size()), d_groups(groups.size());
+        const size_t y_el = size_t(total_asg) * size_t(tc.rows);
+        DevBuf<__nv_bfloat16> d_y_std(y_el), d_y_cmp(y_el);
+        DevBuf<__half> d_act_ref(y_el), d_act_std(y_el), d_act_cmp(y_el), d_act_wf(y_el), d_act_wf_dev(y_el);
+        DevBuf<__half> d_act_unaligned(y_el + 2u);
+        d_w.upload(h_w); d_aux.upload(h_aux); d_x.upload(h_x);
+        d_counts.upload(counts); d_groups.upload(groups);
+
+        constexpr uint16_t kCanary = 0x5A5Au;
+        std::vector<uint16_t> canary_init(y_el + 2u, kCanary);
+        auto reset_canary = [&](void * p, size_t n = 0) {
+            const size_t cnt = n ? n : y_el;
+            CHECK(cudaMemcpyAsync(p, canary_init.data(), cnt * sizeof(uint16_t), cudaMemcpyHostToDevice, st) == cudaSuccess);
+        };
+        reset_canary(d_y_std.p); reset_canary(d_y_cmp.p);
+        reset_canary(d_act_ref.p); reset_canary(d_act_std.p);
+        reset_canary(d_act_cmp.p); reset_canary(d_act_wf.p);
+        reset_canary(d_act_wf_dev.p); reset_canary(d_act_unaligned.p, y_el + 2u);
+
+        tqllm_cuda::mxfp4_expert_gemm(d_w.p, d_aux.p, d_x.p, d_y_std.p, tc.rows, tc.k,
+                                      d_counts.p, d_groups.p, cap, E, tc.topk, tc.per_expert, st);
+        tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_w.p, d_aux.p, d_x.p, d_y_cmp.p, tc.rows, tc.k,
+                                                       nullptr, counts.data(), d_groups.p, cap, E,
+                                                       tc.topk, tc.per_expert, st);
+        clamped_relu_sqr_bf16_to_half(d_y_std.p, d_act_ref.p, int(y_el), tc.clamp, st);
+        tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(d_w.p, d_aux.p, d_x.p, d_act_std.p, tc.rows, tc.k,
+                                                         tc.clamp, d_counts.p, nullptr, d_groups.p, cap, E,
+                                                         tc.topk, tc.per_expert, st);
+        tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(d_w.p, d_aux.p, d_x.p, d_act_cmp.p, tc.rows, tc.k,
+                                                         tc.clamp, nullptr, counts.data(), d_groups.p, cap, E,
+                                                         tc.topk, tc.per_expert, st);
+        const Mat m{d_w.p, GGML_MXFP4, E * tc.rows, tc.k, d_aux.p, wf};
+        CHECK(wf->expert_gemm_clamped_relu_sqr_h(m, d_x.p, d_act_wf.p, tc.rows, tc.clamp, nullptr, counts.data(),
+                                                 d_groups.p, cap, E, tc.topk, tc.per_expert, st));
+        CHECK(wf->expert_gemm_clamped_relu_sqr_h(m, d_x.p, d_act_wf_dev.p, tc.rows, tc.clamp, d_counts.p, nullptr,
+                                                 d_groups.p, cap, E, tc.topk, tc.per_expert, st));
+        if (tc.rows == 256) {
+            // Exercise scalar epilogue fallback when y is not 8-byte aligned despite rows % 4 == 0.
+            tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(d_w.p, d_aux.p, d_x.p, d_act_unaligned.p + 1, tc.rows, tc.k,
+                                                             tc.clamp, nullptr, counts.data(), d_groups.p, cap, E,
+                                                             tc.topk, tc.per_expert, st);
+        }
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+
+        const auto y_std = d_y_std.download(y_el);
+        const auto y_cmp = d_y_cmp.download(y_el);
+        const auto a_ref = d_act_ref.download(y_el);
+        const auto a_std = d_act_std.download(y_el);
+        const auto a_cmp = d_act_cmp.download(y_el);
+        const auto a_wf = d_act_wf.download(y_el);
+        const auto a_wf_dev = d_act_wf_dev.download(y_el);
+        CHECK(std::memcmp(y_std.data(), y_cmp.data(), y_el * sizeof(uint16_t)) == 0);
+        CHECK(std::memcmp(a_std.data(), a_cmp.data(), y_el * sizeof(uint16_t)) == 0);
+        CHECK(std::memcmp(a_std.data(), a_wf.data(), y_el * sizeof(uint16_t)) == 0);
+        CHECK(std::memcmp(a_std.data(), a_wf_dev.data(), y_el * sizeof(uint16_t)) == 0);
+        if (tc.rows == 256) {
+            const auto a_ua = d_act_unaligned.download(y_el + 2u);
+            uint16_t lead = 0, trail = 0;
+            std::memcpy(&lead, &a_ua[0], 2);
+            std::memcpy(&trail, &a_ua[y_el + 1u], 2);
+            CHECK(lead == kCanary && trail == kCanary);
+            CHECK(std::memcmp(a_ua.data() + 1, a_std.data(), y_el * sizeof(uint16_t)) == 0);
+
+            // Validation & non-MXFP4 dispatch contract checks.
+            auto expect_invalid = [](auto && fn) {
+                bool threw = false;
+                try { fn(); } catch (const std::invalid_argument &) { threw = true; }
+                CHECK(threw);
+            };
+            expect_invalid([&]() {
+                (void)wf->expert_gemm_clamped_relu_sqr_h(m, d_x.p, d_act_wf.p, tc.rows, tc.clamp, nullptr,
+                                                         counts.data(), d_groups.p, cap, E + 1, tc.topk,
+                                                         tc.per_expert, st);
+            });
+            expect_invalid([&]() {
+                (void)wf->expert_gemm_clamped_relu_sqr_h(m, d_x.p, d_act_wf.p, 0, tc.clamp, nullptr,
+                                                         counts.data(), d_groups.p, cap, E, tc.topk,
+                                                         tc.per_expert, st);
+            });
+            expect_invalid([&]() {
+                tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(d_w.p, d_aux.p, d_x.p, d_act_std.p, tc.rows, tc.k,
+                                                                 tc.clamp, nullptr, nullptr, d_groups.p, cap, E,
+                                                                 tc.topk, tc.per_expert, st);
+            });
+            if (const WeightFormat * q4k = weight_format(GGML_Q4_K)) {
+                const Mat mq{d_w.p, GGML_Q4_K, E * tc.rows, tc.k, nullptr, q4k};
+                CHECK(!q4k->expert_gemm_clamped_relu_sqr_h(mq, d_x.p, d_act_wf.p, tc.rows, tc.clamp, nullptr,
+                                                           counts.data(), d_groups.p, cap, E, tc.topk,
+                                                           tc.per_expert, st));
+            }
+        }
+        for (int a = 0; a < total_asg; ++a) {
+            const bool skipped = (a == skip_narrow || a == skip_wide);
+            for (int r = 0; r < tc.rows; ++r) {
+                const size_t idx = size_t(a) * size_t(tc.rows) + size_t(r);
+                uint16_t u_y = 0, u_as = 0, u_ar = 0;
+                std::memcpy(&u_y, &y_std[idx], 2);
+                std::memcpy(&u_as, &a_std[idx], 2);
+                std::memcpy(&u_ar, &a_ref[idx], 2);
+                if (skipped) {
+                    CHECK(u_y == kCanary);
+                    CHECK(u_as == kCanary);
+                } else {
+                    CHECK(u_as == u_ar);
+                }
+            }
+        }
+    }
+
+    // 2) Packed multi-batch flush (> 768 active tiles: E=800 with distinct per-(e, r) weights),
+    //    CUDA graph capture, and unpacked Mxfp4TileBatch fallbacks (j0 >= 262144 and experts > 16384).
+    {
+        static constexpr float kE2m1Pos[7] = {0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+        auto exact_act_h = [](float acc, float clamp) -> __half {
+            float v = 0.0f;
+            if (acc > 0.0f) {
+                const float c = (clamp > 0.0f) ? (clamp * std::tanh(acc / clamp)) : acc;
+                v = c * c;
+            }
+            return __float2half(v);
+        };
+        constexpr int E800 = 800, rows = 32, k = 32, cap = 1;
+        std::vector<uint8_t> h_w(size_t(E800) * rows * (k / 2));
+        std::vector<uint8_t> h_aux(size_t(E800) * rows);
+        std::vector<__half> h_x(size_t(E800) * k);
+        for (int e = 0; e < E800; ++e) {
+            const uint8_t nib = uint8_t((e % 7) + 1);
+            const uint8_t byte_v = uint8_t(nib | (nib << 4));
+            std::fill_n(h_w.data() + size_t(e) * rows * (k / 2), size_t(rows) * (k / 2), byte_v);
+            for (int r = 0; r < rows; ++r) {
+                h_aux[size_t(e) * rows + size_t(r)] = uint8_t(125 + ((e + r) % 4));  // scales 0.25, 0.5, 1.0, 2.0
+            }
+            const __half xv = __float2half_rn(0.125f * float((e % 4) + 1));
+            std::fill_n(h_x.data() + size_t(e) * k, size_t(k), xv);
+        }
+        std::vector<int> counts(E800, 1), groups(E800);
+        for (int e = 0; e < E800; ++e) groups[size_t(e)] = e;
+        DevBuf<uint8_t> d_w(h_w.size()), d_aux(h_aux.size());
+        DevBuf<__half> d_x(h_x.size()), d_act(size_t(E800) * rows), d_act_g(size_t(E800) * rows);
+        DevBuf<int> d_groups(groups.size());
+        d_w.upload(h_w); d_aux.upload(h_aux); d_x.upload(h_x); d_groups.upload(groups);
+
+        tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(
+            d_w.p, d_aux.p, d_x.p, d_act.p, rows, k, 16.0f, nullptr, counts.data(),
+            d_groups.p, cap, E800, 1, true, st);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+
+        // CUDA graph capture & replay parity over multi-batch packed flush.
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+        tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(
+            d_w.p, d_aux.p, d_x.p, d_act_g.p, rows, k, 16.0f, nullptr, counts.data(),
+            d_groups.p, cap, E800, 1, true, st);
+        CHECK(cudaStreamEndCapture(st, &graph) == cudaSuccess);
+        CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess);
+        CHECK(cudaMemsetAsync(d_act_g.p, 0, size_t(E800) * rows * sizeof(__half), st) == cudaSuccess);
+        CHECK(cudaGraphLaunch(exec, st) == cudaSuccess);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+
+        const auto h_act = d_act.download(size_t(E800) * rows);
+        const auto h_act_g = d_act_g.download(size_t(E800) * rows);
+        CHECK(std::memcmp(h_act.data(), h_act_g.data(), h_act.size() * sizeof(__half)) == 0);
+        for (int e = 0; e < E800; ++e) {
+            const float w_base = kE2m1Pos[e % 7];
+            const float xv = 0.125f * float((e % 4) + 1);
+            for (int r = 0; r < rows; ++r) {
+                // e2m1 = 2 * kE2m1Pos, e8m0(s) = 2^(s - 128), so w * e8m0(s) = kE2m1Pos * 2^(s - 127).
+                const float sc = std::ldexp(1.0f, int(h_aux[size_t(e) * rows + size_t(r)]) - 127);
+                const float exact_acc = float(k) * w_base * sc * xv;
+                const float exp_v = __half2float(exact_act_h(exact_acc, 16.0f));
+                const float got_v = __half2float(h_act[size_t(e) * rows + size_t(r)]);
+                CHECK(std::fabs(got_v - exp_v) <= std::max(1e-2f, 2e-3f * std::fabs(exp_v)));
+            }
+        }
+
+        // Unpacked Mxfp4TileBatch fallback: capacity > 262144 with active assignment at j0 = 262144.
+        constexpr int kBigCap = 262145;
+        std::vector<int> big_grp(kBigCap, -1);
+        big_grp[kBigCap - 1] = 0;
+        const int big_cnt[1] = {kBigCap};
+        DevBuf<int> d_big_grp(kBigCap), d_big_cnt(1);
+        d_big_grp.upload(big_grp);
+        CHECK(cudaMemcpy(d_big_cnt.p, big_cnt, sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess);
+        DevBuf<__half> d_fb_host(rows), d_fb_dev(rows);
+        tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(
+            d_w.p, d_aux.p, d_x.p, d_fb_host.p, rows, k, 16.0f, nullptr, big_cnt,
+            d_big_grp.p, kBigCap, 1, 1, true, st);
+        tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(
+            d_w.p, d_aux.p, d_x.p, d_fb_dev.p, rows, k, 16.0f, d_big_cnt.p, nullptr,
+            d_big_grp.p, kBigCap, 1, 1, true, st);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+        const auto h_fb_host = d_fb_host.download(rows);
+        const auto h_fb_dev = d_fb_dev.download(rows);
+        CHECK(std::memcmp(h_fb_host.data(), h_fb_dev.data(), size_t(rows) * sizeof(__half)) == 0);
+        CHECK(std::memcmp(h_fb_host.data(), h_act.data(), size_t(rows) * sizeof(__half)) == 0);
+
+        // Unpacked Mxfp4TileBatch fallback: experts > kMaxExperts (16384), verifying distinct e=0 vs e=16384.
+        constexpr int kBigE = 16385;
+        std::vector<uint8_t> h_bw(size_t(kBigE) * (k / 2), 0x11u);
+        std::vector<uint8_t> h_baux(size_t(kBigE), 127u);
+        std::fill_n(h_bw.data() + size_t(kBigE - 1) * (k / 2), size_t(k / 2), 0x44u);  // e=16384: 2.0f vs e=0: 0.5f
+        std::vector<__half> h_bx(size_t(2 * k), __float2half_rn(0.25f));
+        std::vector<int> h_bcnt(size_t(kBigE), 0), h_bgrp(size_t(kBigE), -1);
+        h_bcnt[0] = 1; h_bgrp[0] = 0;
+        h_bcnt[kBigE - 1] = 1; h_bgrp[kBigE - 1] = 1;
+        DevBuf<uint8_t> d_bw(h_bw.size()), d_baux(h_baux.size());
+        DevBuf<__half> d_bx(h_bx.size()), d_by_host(2), d_by_dev(2);
+        DevBuf<int> d_bcnt(h_bcnt.size()), d_bgrp(h_bgrp.size());
+        d_bw.upload(h_bw); d_baux.upload(h_baux); d_bx.upload(h_bx);
+        d_bcnt.upload(h_bcnt); d_bgrp.upload(h_bgrp);
+        tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(
+            d_bw.p, d_baux.p, d_bx.p, d_by_host.p, 1, k, 16.0f, nullptr, h_bcnt.data(),
+            d_bgrp.p, 1, kBigE, 1, true, st);
+        tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(
+            d_bw.p, d_baux.p, d_bx.p, d_by_dev.p, 1, k, 16.0f, d_bcnt.p, nullptr,
+            d_bgrp.p, 1, kBigE, 1, true, st);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+        const auto h_by_host = d_by_host.download(2);
+        const auto h_by_dev = d_by_dev.download(2);
+        CHECK(std::memcmp(h_by_host.data(), h_by_dev.data(), 2u * sizeof(__half)) == 0);
+        const float exp0 = __half2float(exact_act_h(float(k) * 0.5f * 1.0f * 0.25f, 16.0f));
+        const float exp1 = __half2float(exact_act_h(float(k) * 2.0f * 1.0f * 0.25f, 16.0f));
+        CHECK(std::fabs(__half2float(h_by_host[0]) - exp0) <= 0.05f);
+        CHECK(std::fabs(__half2float(h_by_host[1]) - exp1) <= 0.25f);
+    }
+
+    // 3) Vectorized clamped_relu_sqr_bf16_to_half parity: bit-exact vec8 == scalar across all alignment combinations
+    //    and in-place aliasing (`in == out`), guard canaries, special values in body & tail, clamp=0/16.
+    {
+        constexpr uint16_t kGuard = 0xA5A5u;
+        for (float clamp : {0.0f, 16.0f}) {
+            for (int n_el : {1, 7, 8, 9, 15, 16, 17, 257, 4099}) {
+                std::vector<__nv_bfloat16> vals(static_cast<size_t>(n_el));
+                for (int i = 0; i < n_el; ++i) {
+                    const float v = (float(int(rng.next() % 4001) - 2000) / 100.0f);
+                    vals[size_t(i)] = __float2bfloat16(v);
+                }
+                if (n_el >= 4) {
+                    vals[0] = __float2bfloat16(-0.0f);
+                    vals[1] = __float2bfloat16(std::numeric_limits<float>::quiet_NaN());
+                    vals[2] = __float2bfloat16(0.0f);
+                    vals[3] = __float2bfloat16(25.0f);
+                }
+                if (n_el >= 9) {
+                    vals[size_t(n_el - 4)] = __float2bfloat16(-0.0f);
+                    vals[size_t(n_el - 3)] = __float2bfloat16(std::numeric_limits<float>::quiet_NaN());
+                    vals[size_t(n_el - 2)] = __float2bfloat16(0.0f);
+                    vals[size_t(n_el - 1)] = __float2bfloat16(25.0f);
+                }
+
+                // Allocate 16-byte aligned base + leading 8-element guard + trailing guard so off=0 is 16B aligned
+                // (exercises vec8) and off=1 is misaligned (exercises scalar).
+                const size_t pad_lead = 8u;
+                const size_t buf_n = pad_lead + size_t(n_el) + 2u;
+                DevBuf<__nv_bfloat16> d_in(buf_n);
+                DevBuf<__half> d_out(buf_n);
+                std::vector<uint16_t> baseline_bits(size_t(n_el), 0u);
+                bool have_base = false;
+
+                auto check_run = [&](int off_in, int off_out, bool in_place) {
+                    std::vector<__nv_bfloat16> h_in_buf(buf_n);
+                    std::vector<__half> h_out_buf(buf_n);
+                    for (size_t i = 0; i < buf_n; ++i) {
+                        std::memcpy(&h_in_buf[i], &kGuard, 2);
+                        std::memcpy(&h_out_buf[i], &kGuard, 2);
+                    }
+                    std::memcpy(h_in_buf.data() + pad_lead + size_t(off_in), vals.data(), size_t(n_el) * 2u);
+                    d_in.upload(h_in_buf);
+                    if (!in_place) d_out.upload(h_out_buf);
+                    const __nv_bfloat16 * in_ptr = d_in.p + pad_lead + size_t(off_in);
+                    __half * out_ptr = in_place ? reinterpret_cast<__half *>(d_in.p + pad_lead + size_t(off_in))
+                                                : (d_out.p + pad_lead + size_t(off_out));
+                    clamped_relu_sqr_bf16_to_half(in_ptr, out_ptr, n_el, clamp, st);
+                    CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+                    std::vector<uint16_t> got_buf(buf_n);
+                    CHECK(cudaMemcpy(got_buf.data(), in_place ? static_cast<void *>(d_in.p) : static_cast<void *>(d_out.p),
+                                     buf_n * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+                    const size_t start = pad_lead + size_t(in_place ? off_in : off_out);
+                    CHECK(got_buf[start - 1u] == kGuard);
+                    CHECK(got_buf[start + size_t(n_el)] == kGuard);
+                    if (!have_base) {
+                        baseline_bits.assign(got_buf.begin() + ptrdiff_t(start),
+                                             got_buf.begin() + ptrdiff_t(start + size_t(n_el)));
+                        have_base = true;
+                        for (int i = 0; i < n_el; ++i) {
+                            const float x = __bfloat162float(vals[size_t(i)]);
+                            float ref = 0.0f;
+                            if (x > 0.0f) {
+                                const float c = (clamp > 0.0f) ? (clamp * std::tanh(x / clamp)) : x;
+                                ref = c * c;
+                            }
+                            __half gh{};
+                            std::memcpy(&gh, &baseline_bits[size_t(i)], 2);
+                            const __half hr = __float2half(ref);
+                            const float diff = std::fabs(__half2float(gh) - __half2float(hr));
+                            CHECK(diff <= std::max(1e-3f, 2e-3f * std::fabs(__half2float(hr))));
+                            if (!(x > 0.0f)) CHECK(baseline_bits[size_t(i)] == 0x0000u);
+                        }
+                    } else {
+                        CHECK(std::memcmp(got_buf.data() + start, baseline_bits.data(), size_t(n_el) * 2u) == 0);
+                    }
+                };
+
+                check_run(0, 0, false);  // aligned vec8 out-of-place
+                check_run(1, 1, false);  // misaligned scalar out-of-place
+                check_run(0, 1, false);  // mixed alignment scalar
+                check_run(1, 0, false);  // mixed alignment scalar
+                check_run(0, 0, true);   // aligned vec8 IN-PLACE (production NemoChonk expert_up_b == expert_act_h)
+                check_run(1, 1, true);   // misaligned scalar IN-PLACE
+            }
+        }
+    }
+
+    CHECK(cudaStreamDestroy(st) == cudaSuccess);
+    std::fprintf(stderr, "nemochonk-cuda: mxfp4_expert_gemm dynamic + fused clamped_relu_sqr + vec8 OK\n");
+}
 }  // namespace
 
 void run_nemochonk_dsa_tc_tests() {
     test_clamped_relu_sqr_grouped();
+    test_mxfp4_expert_gemm_dynamic_and_fused_clamped_relu();
     test_dsa_indexer_tensor_core();
     test_dsa_mqa_tensor_core();
     test_dsa_mqa_verify_equals_decode();

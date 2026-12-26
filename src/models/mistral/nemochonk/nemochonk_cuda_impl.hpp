@@ -3,6 +3,7 @@
 #include "bank_owner.hpp"
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
+#include "host_pinned_chunk_cuda.hpp"
 #include "host_staging.hpp"
 #include "engine.hpp"
 #include "fp8_gemm.cuh"
@@ -43,10 +44,6 @@
 #include <vector>
 
 namespace tqllm {
-
-bool nemochonk_linux_thp_available() noexcept;
-void * nemochonk_mmap_host_chunk(size_t bytes, bool align_2m, size_t & mapped_bytes) noexcept;
-void nemochonk_munmap_host_chunk(void * ptr, size_t mapped_bytes) noexcept;
 
 inline constexpr int kNemoChonkIdxChunk = 32;  // max rows in dsa_idx_scores (caps 400K scratch to 51 MiB)
 inline constexpr int kNemoChonkVerifyMax = 8;
@@ -367,7 +364,7 @@ struct NemoChonkMtp {
     std::vector<float> last_draft_probs; // cumulative joint prob of each drafted token (for profile calibration)
 };
 
-struct NemoChonkCuda final : Engine, MemoryLoans {
+struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     NemoChonkCuda(const GgufFile & g, NemoChonkConfig cfg, uint32_t ctx, LayerRange range,
                   std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                   size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false,
@@ -383,7 +380,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     bool incremental() const override { return true; }
     bool native_mtp() const override { return mtp_enabled; }
     bool adaptive_depth() const override { return mtp_enabled; }
-    bool has_chunked_prefill() const override { return !tp; }
+    ChunkedPrefill * chunked_prefill() override { return tp ? nullptr : this; }
     bool prompt_cache_enabled() const override { return prompt_cache_on; }
     void spec_begin(const std::vector<uint32_t> & ids, uint32_t limit, int drafts) override;
     void spec_prefill_begin(const std::vector<uint32_t> & ids, uint32_t limit, int drafts) override;
@@ -392,6 +389,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     void spec_abort(int) override;
     void spec_stop() override { generation_limit = uint32_t(generated.size()); }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override;
+    int64_t prompt_reused() const override { return reused_; }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt,
                           const std::vector<PromptImage> & images) const override;
     void set_prompt_images(const std::vector<PromptImage> & images) override;
@@ -399,8 +397,6 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     int lend_device_memory(size_t bytes) override;
     void return_device_memory() noexcept override;
     std::vector<uint32_t> spec_finish(uint64_t * stats) override;
-    std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & ids, uint32_t limit,
-                                        int drafts, uint64_t * stats) override;
     const std::vector<uint32_t> & spec_tokens(int) const override { return generated; }
     void spec_live_stats(int, uint64_t & drafted, uint64_t & accepted) const override {
         drafted = spec_count.drafted;
@@ -458,6 +454,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     const int pf_chunk;
     const bool mtp_enabled;
     const bool prompt_cache_on;
+    int64_t reused_ = -1;  // prompt_reused()
     const int prefill_int8_opt;
     int owner_dev = 0;
     const NemoChonkDenseQuant dense_quant_mode = NemoChonkDenseQuant::Off;
@@ -745,6 +742,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     size_t host_tier_reserve_b = 0;
     int host_tier_min_viable_chunks = 0;
     int host_tier_target_chunks = 0;
+    int host_tier_holds_all_chunks = 0;  // files above 60 % of RAM: from this many chunks on RAM and VRAM hold every expert; 0: never
     int host_tier_rebalance_steps = 0;
     int host_tier_rebalance_cooldown = 0;
     uint64_t decode_disk_misses = 0;
@@ -798,7 +796,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     }
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;
-    std::vector<size_t> host_tier_chunk_mmap_bytes;  // >0 iff chunk k was allocated with mmap + cudaHostRegister
+    HostPinnedChunkTable host_tier_chunks;
     char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp = true,
                                  size_t avail_hint = 0, size_t total_hint = 0) noexcept;
     void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept;
@@ -960,9 +958,12 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     size_t a8_shared_act_bytes = 0;
     std::vector<Mat> moe_a8_in_desc;          // [n_local_moe] optional shared A8 input descriptor (gate_input)
     bool fitq2_experts = false;               // a layer of this rank has FITQ 2.0 experts
-    // Copy drafts: alone without MTP; as a stand-in when MTP proposes nothing only for FITQ 2.0 files.
-    bool copy_index_on() const noexcept { return spec_draft_limit > 0 && (!mtp_enabled || fitq2_experts); }
-    bool prefill_lot_scan() const noexcept { return fitq2_experts ? host_tier_scan_bypass : host_tier_partial_ram; }
+    bool x3_experts = false;                  // a layer of this rank has EXL3 (X3) experts
+    bool model_fitq2_or_x3_experts = false;   // model-wide FITQ 2.0 / EXL3 expert presence (lockstep-safe across ranks)
+    bool fitq2_or_x3_experts() const noexcept { return fitq2_experts || x3_experts; }
+    // Copy drafts: alone without MTP; as a stand-in when MTP proposes nothing for FITQ 2.0 / EXL3 models.
+    bool copy_index_on() const noexcept { return spec_draft_limit > 0 && (!mtp_enabled || model_fitq2_or_x3_experts); }
+    bool prefill_lot_scan() const noexcept { return fitq2_or_x3_experts() ? host_tier_scan_bypass : host_tier_partial_ram; }
     std::vector<uint8_t> moe_is_a8;           // [n_local_moe] 1 when both routed up and down use has_expert_a8()
     void * a8_exp_act_ws = nullptr;           // non-owning slice of a8_dense_ws for expert A8Act ws
     size_t a8_exp_act_ws_bytes = 0;

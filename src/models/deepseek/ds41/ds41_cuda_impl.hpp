@@ -11,6 +11,7 @@
 #include "engine.hpp"
 #include "bank_owner.hpp"
 #include "device_free_cuda.hpp"
+#include "host_pinned_chunk_cuda.hpp"
 #include "host_staging.hpp"
 #include "expert_bank_plan.hpp"
 #include "graph_runner.hpp"
@@ -354,7 +355,7 @@ struct Ds41IndexScratch {
     size_t ik_f16_halfs = 0;
 };
 
-struct Ds41Cuda final : Engine, MemoryLoans {
+struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
              size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse,
              size_t shared_host_avail = 0, const std::string &draft_model = "", bool dspark_cpu_experts = false,
@@ -368,7 +369,7 @@ struct Ds41Cuda final : Engine, MemoryLoans {
     bool has_dspark() const { return dspark_max_slots > 0; }
     bool has_drafter() const override { return has_dspark(); }
     bool incremental() const override { return true; }
-    bool has_chunked_prefill() const override { return !tp; }
+    ChunkedPrefill * chunked_prefill() override { return tp ? nullptr : this; }
     void spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) override;
     void spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) override;
     bool spec_prefill_step() override;
@@ -590,9 +591,10 @@ struct Ds41Cuda final : Engine, MemoryLoans {
     bool host_tier_enabled_in_bank = false;
     bool host_tier_copy_back = false;
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
-    std::vector<size_t> host_tier_chunk_mmap_bytes;
+    HostPinnedChunkTable host_tier_chunks;
     std::unique_ptr<HostExpertTier> host_tier;
-    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp) noexcept;
+    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, size_t reserve_b, bool allow_thp,
+                                 size_t avail_hint = 0, size_t total_hint = 0) noexcept;
     void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept;
     int host_tier_layer_max_miss(int local_layer) const;
     std::unique_ptr<HostTierCpuExec> cpu_exec;

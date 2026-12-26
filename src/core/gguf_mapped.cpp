@@ -61,17 +61,20 @@ std::unique_ptr<MappedGguf> MappedGguf::raw(const std::string & path) {
 }
 MappedGguf::~MappedGguf() = default;
 void MappedGguf::release_tensor(const std::string & name) const {
-    if (replaced_.count(name)) return;
+    const auto it = file_.tensors.find(name);
+    if (it == file_.tensors.end() || replaced_.count(name) || row_stack(name)) return;
+    warmed_.erase(name);
     if (folder_) {
-        const auto & t = file_.tensors.at(name);
+        const auto & t = it->second;
         if (t.release) t.release();
         else if (!t.built()) folder_->shard(t.file).file.drop(t.offset, t.bytes);
         return;
     }
-    const auto v = checked(file_.tensors.at(name));
+    const auto v = checked(it->second);
     mapping_->file.drop(size_t(v.data - mapping_->data), v.size);
 }
 size_t MappedGguf::warm_tensor(const std::string & name, int threads) const {
+    if (row_stack(name)) return 0;  // its two tensors are warmed
     if (folder_) {
         const auto & t = file_.tensors.at(name);
         if (t.warm) return t.warm(threads);
@@ -98,8 +101,14 @@ size_t MappedGguf::warm_tensor(const std::string & name, int threads) const {
     if (done == v.size) warmed_.insert(name);
     return done;
 }
+os::MappedFile::SharedPages MappedGguf::shared_pages(const std::string & name) const {
+    if (folder_ || replaced_.count(name)) return {};
+    const GgufBytes v = tensor(name);
+    return mapping_->file.shared_pages(size_t(v.data - mapping_->data), v.size);
+}
 void MappedGguf::advise_random(const std::string & name) const {
-    if (replaced_.count(name)) return;
+    if (replaced_.count(name) || row_stack(name)) return;
+    warmed_.erase(name);
     if (folder_) {
         const auto & t = file_.tensors.at(name);
         if (!t.built()) folder_->shard(t.file).file.advise_random(t.offset, t.bytes);
@@ -111,17 +120,22 @@ void MappedGguf::advise_random(const std::string & name) const {
 }
 void MappedGguf::release_pages() const {
     if (folder_) return;
+    warmed_.clear();
     mapping_->file.drop(0, mapping_->size);
 }
 void MappedGguf::prefetch_tensor(const std::string & name) const noexcept {
     if (folder_ || replaced_.count(name)) return;
     const auto it = file_.tensors.find(name);
-    if (it == file_.tensors.end()) return;
+    if (it == file_.tensors.end() || !it->second.parts.empty()) return;
     if (it->second.offset <= mapping_->size && it->second.bytes <= mapping_->size - it->second.offset) {
         mapping_->file.prefetch(size_t(it->second.offset), size_t(it->second.bytes));
     }
 }
-bool MappedGguf::discard_pages() const noexcept { return folder_ ? true : discard_pages({mapping_->data,mapping_->size}); }
+bool MappedGguf::discard_pages() const noexcept {
+    if (folder_) return true;
+    warmed_.clear();
+    return discard_pages({mapping_->data, mapping_->size});
+}
 bool MappedGguf::discard_pages(GgufBytes bytes) const noexcept {
     if (folder_) return true;
     const auto base=reinterpret_cast<uintptr_t>(mapping_->data), at=reinterpret_cast<uintptr_t>(bytes.data);
@@ -154,9 +168,29 @@ void MappedGguf::add_row_view(const std::string & name, const std::string & of, 
     t.ne[1] = rows; t.offset = src.offset + row0 * row_bytes; t.bytes = rows * row_bytes;
     file_.tensors.emplace(name, std::move(t));
 }
+void MappedGguf::add_row_stack(const std::string & name, const std::string & a, const std::string & b) {
+    if (folder_) throw std::runtime_error("add_row_stack: not for a checkpoint folder: " + name);
+    if (file_.tensors.count(name)) throw std::runtime_error("add_row_stack: " + name + " exists");
+    const auto & ta = file_.tensors.at(a), & tb = file_.tensors.at(b);
+    if (ta.built() || tb.built() || replaced_.count(a) || replaced_.count(b) || ta.ne.size() != 2 || tb.ne.size() != 2 ||
+        ta.type != tb.type || ta.ne[0] != tb.ne[0])
+        throw std::runtime_error("add_row_stack: " + a + " " + gguf_shape_string(ta) + " and " + b + " " + gguf_shape_string(tb) + " do not stack into " + name);
+    GgufTensor t = ta;
+    t.ne[1] = ta.ne[1] + tb.ne[1]; t.offset = 0; t.bytes = ta.bytes + tb.bytes; t.parts = {ta, tb};
+    file_.tensors.emplace(name, std::move(t));
+}
+std::vector<char> MappedGguf::read(const std::string & name) const {
+    const auto & t = file_.tensors.at(name);
+    std::vector<char> out;
+    if (!row_stack(name)) { const auto v = tensor(name); out.assign(v.data, v.data + v.size); return out; }
+    out.reserve(size_t(t.bytes));
+    for (const auto & p : t.parts) { const auto v = checked(p); out.insert(out.end(), v.data, v.data + v.size); }
+    return out;
+}
 GgufBytes MappedGguf::tensor(const std::string & name) const {
     if (const auto it = replaced_.find(name); it != replaced_.end()) return {it->second.data(), it->second.size()};
     const auto & t = file_.tensors.at(name);
+    if (row_stack(name)) throw std::runtime_error("GGUF " + name + ": its rows lie in two tensors, no view (read)");
     if (t.rate_groups) throw std::runtime_error("GGUF " + name + ": experts at several rates (rate groups): this engine does not read them, the CUDA engine does");
     if (folder_) return folder_->bytes(name, t, file_);
     return checked(t);

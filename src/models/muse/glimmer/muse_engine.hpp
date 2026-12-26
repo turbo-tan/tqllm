@@ -253,6 +253,7 @@ struct MuseEngine final : Engine, MemoryLoans {
     uint32_t * h_tp_dfl_i1_ = nullptr;
     bool host_stage_busy_ = false;
     std::string kernels_tag_;
+    int64_t reused_ = -1;  // prompt_reused()
     int continuation_ = 0;
     bool prompt_cache_ = false;
     struct Gen {
@@ -345,7 +346,6 @@ struct MuseEngine final : Engine, MemoryLoans {
     uint32_t qsa_sparse_ = 0;  // the sparse rows of the step being run, a bit each
     void qsa_open(const GgufFile & f, int from);
     void qsa_buffers(int budget);
-    std::pair<size_t, size_t> qsa_row_bytes(int bits) const;
     uint32_t qsa_begin(uint32_t pos, int n);
     void qsa_end(uint32_t pos, int n);
     void qsa_accept(const int * path, int m);
@@ -459,7 +459,6 @@ struct MuseEngine final : Engine, MemoryLoans {
     int slots() const override { return slots_; }
     bool has_drafter() const override { return drafter_ != nullptr; }
     bool incremental() const override { return true; }
-    bool has_chunked_prefill() const override { return slots_ == 1; }
     void select_slot(int s) override;
     void set_ignore_eos(bool on) override { sl().ignore_eos = on; }
     void set_tree(bool on);
@@ -473,6 +472,7 @@ struct MuseEngine final : Engine, MemoryLoans {
     void set_sampling(float t, float top_p, int top_k, uint64_t seed, float presence) override;
     void set_penalties(float repeat, float frequency) override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p) const override;
+    int64_t prompt_reused() const override { return reused_; }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) const override;
     using Engine::share_kept;
     bool share_kept(const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) override;

@@ -23,6 +23,30 @@ The CUDA engine list is `src/backends/cuda/builtin_cuda.cpp`, with `builtin_ds41
 `builtin_qwen35.cpp` beside it. A build for fewer models (`-DTQLLM_MODELS=muse`) leaves the other engines out and says so
 when it is asked for one. In CUDA builds on Linux all tests share one copy of the engine library (`libtqllm-tests.so`).
 
+## Kernels
+
+The [kernel map](reference/kernels.html) (open it in a browser) shows where the CUDA kernels live: one overview, and a
+chart with the source files for each part. `tests/test_kernel_map.py` fails when the map names a file that is gone or
+misses a folder with kernels.
+
+```
+engine (src/models/) -> experts, weight formats, K/V formats, drafting, vision -> core
+```
+
+- **Share or keep apart:** a kernel leaves a model's folder only when two engines have the same math, data layout and
+  limits ([AGENTS.md](../AGENTS.md#rules) rule 19). An engine that needs something else keeps its own kernel; the shared
+  one gets no switch per model.
+- **Weight formats** are found through the registry (`weight_registry.cpp`) by every engine but Inkling-2, which has its
+  own weight kernels. Expert kernels read the
+  experts in these formats too. **K/V formats** (`kv_registry.cpp`) serve qwen35 and qwen4exp; the other engines have
+  their own K/V kernels, see [not shared yet](#not-shared-yet).
+- **GPU generations:** the V100 has no `mma.m16n8k*`. Each layer keeps its V100 kernels beside the others, in files with
+  `volta` in the name where they are separate, and `has_mma_m16n8()` (`src/core/device_caps.hpp`) picks.
+- **After a kernel change:** `tools/kernel_diff.py` lists the kernels whose machine code changed between two builds, and
+  `tools/kernel_tests.py` names the tests that run them.
+- **Other platforms** keep their kernels in their own folder: `src/backends/metal/` (MLX), `src/backends/vulkan/shaders/`
+  and `src/backends/cpu/`.
+
 ## Shared runtime parts
 
 An engine is its forward pass, its plan and its own kernels, over these parts. "Used by" is main today and includes engines
@@ -34,6 +58,7 @@ is [AGENTS.md](../AGENTS.md#rules) rule 19 and the section after it.
 |---|---|---|---|
 | `src/core/graph_runner.hpp` over `graph_plan.hpp`, `graph_capture.hpp` | a step is captured as a CUDA graph and replayed. `FullStepGraphRunner`: one graph (or a few segments) per step, cached by key and epoch. `PerLayerGraphRunner` (ds41 only): static pieces around host work in each layer. The file handles warm-up, eviction, failed captures, low memory and draining | ds41 (with its DSpark drafter), gemma4, glm5next, muse, nanbeige4, nemochonk, nemotron_h, qwen4exp | `graph-plan`, `graph_runner`, `graph_runner_engines`, `graph_capture`, `graph_capture_alloc` |
 | `src/core/host_staging.hpp` | the GPU copies from or to pinned host memory: `PinnedArray`, `StagedBlock` (memory with the fence of its last copy), `StripedCopy` (large copies through two slots) | ds41, nemochonk, qwen4exp | `host_staging` |
+| `src/core/host_pinned_chunk.hpp`, `host_pinned_chunk_cuda.hpp` | Linux anonymous `mmap` + 2 MiB THP buddyinfo policy and `cudaHostRegister` pinned host chunks (`HostPinnedChunkTable`), with synchronous `munmap` on free | ds41, nemochonk (and `host_tier_cpu_exec` DDR probe) | `host-pinned-chunk` |
 | `src/core/prefill_windows.hpp` | a long prompt is read in windows: window size, the size split ranks agree on, the cursor. What one pass does stays in the engine | ds41, nemochonk, qwen4exp | `prefill-windows` |
 | `src/core/device_free_cuda.hpp` | anything is sized from free memory: `device_free_bytes()` never says more than `--vram-budget` leaves; `cudaMemGetInfo` does not know the budget | every CUDA engine that plans memory | `device-free`, `vram_start` |
 | `src/experts/tq3_expert_cache.hpp` (`MixedExpertCache`), `host_expert_tier.hpp` | not every expert fits on the GPU: banks of expert slots per layer, misses, prefetch; the tier keeps the rest in RAM | cache: ds41, glm5next, m3, nemochonk, qwen4exp; tier: ds41, nemochonk, qwen4exp | `mixed_expert_cache`, `expert_cache*`, `host_expert_tier`, `host_tier_cache` |
@@ -45,6 +70,7 @@ is [AGENTS.md](../AGENTS.md#rules) rule 19 and the section after it.
 | `src/kv/kv_store.hpp` | K/V of a new engine: device and host tiers, paged pool | ds41, glm5next, nemochonk, qwen35; qwen4exp uses its `KvMemory` | `kv_store`, `kv_host`, `kv_compact` |
 | `src/spec/token_sampling.hpp`, `gumbel_gpu.hpp` | sampling from the head's top 16; `gumbel_gpu` draws from the whole vocabulary on the GPU | most engines; `gumbel_gpu`: ds41, nemochonk | `sampling`, `gumbel_gpu` |
 | `src/spec/spec_runner.hpp` | a decode step drafts and verifies: stop rules, draft budget, the walk along the accepted drafts, output, position, statistics. The engine gives a `SpecRule` and hooks (draft, verify, commit); a batched step uses the parts per slot | ds41, inkling2, minimax, muse, nemochonk, qwen4exp (accept walk) | `spec-runner` |
+| `src/spec/one_token_engine.hpp` | an engine serves one request at a time and writes one token per step, without drafts: begin, step, finish, stop rules, sampling settings. The engine gives five functions (check and read the prompt, run a token, pick one, is it an end) | gemma4, nanbeige4, nemotron_h | `one-token-engine` |
 | `src/spec/dflash2_drafter.hpp`, `suffix_copy.hpp`, `spec_depth_policy.hpp` | a DFlash2 drafter; drafts copied from the context; how many tokens to draft | drafter: glm5next, muse, qwen4exp; copy: ds41, Inkling-2, nemochonk, qwen35, Metal; depth: ds41, glm5next, Inkling-2 | drafter: its kernels in `dflash` and `dflash-tree`, the class only through the engines; copy: `suffix-copy`; depth: `inkling2-spec-policy`, `ds41-plan` |
 
 ### Tests per engine
@@ -95,10 +121,10 @@ Kernels that belong to one architecture are not waiting to be shared:
 - Inkling-2 (`inkling2_experts.hpp`) and qwen35moe keep experts without `MixedExpertCache`.
 - One user today: `PerLayerGraphRunner` (ds41), QSA selection (qwen4exp), `src/experts/staged_waves.hpp` (nemochonk) and
   `src/experts/glm5next_kernels.cuh` (GLM). Their interfaces are not widened before a second real user exists.
-- The `Engine` interface is wide, and `LockstepEngine` forwards each call by hand. A layer split gets the default of the
-  calls it does not override: `lora_count`, `set_lora`, `kernels`, `spec_prefill_begin`, `spec_prefill_step`, `spec_cut`,
-  `share_kept`, `prefill_ahead`, `export_state`, `import_state`, `export_state_for`, `adopt_state`, `release_state`,
-  `set_prompt_cache`, `set_tree`, `set_readouts`, `readout_logprobs`, `weight_view` and `host_placeable_bytes`.
+- The `Engine` interface is still wide. What only some engines can do is an optional ability (`ConversationStates`, `Readouts`,
+  `ChunkedPrefill`, `LoraAdapters`, `WeightViews`, `MemoryLoans` in `src/engine/engine.hpp`): the engine that has it returns
+  itself, the others return nullptr. `LockstepEngine` forwards each remaining call by hand;
+  `tests/test_lockstep_forwarding.py` lists the ones it does not, with the reason.
 - `inkling2_model.cpp` and `qwen35_forward.cpp` are over 2,000 lines (`tests/size_allowlist.txt`).
 
 ## Request path

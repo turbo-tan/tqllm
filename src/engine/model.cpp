@@ -48,7 +48,7 @@ Model::Model(const std::string & w, const std::string & t, uint32_t c, int slots
     if (impl_->e->load_timings.total_load_ms <= 0.0) {
         impl_->e->load_timings.total_load_ms = wall_load_ms;
     }
-    if (const std::string err = lora_error(impl_->e->lora_count(), o.lora.size()); !err.empty()) throw std::invalid_argument(err);
+    if (const std::string err = lora_error(lora_count(), o.lora.size()); !err.empty()) throw std::invalid_argument(err);
     if (auto ch = impl_->e->lockstep_channel) {  // one rank of --split layer: rank 0 serves, the other follows
         const int rank = impl_->e->lockstep_rank;
         std::string load_note = impl_->e->note;
@@ -70,10 +70,8 @@ void Model::follow() { impl_->e->follow(); }
 bool Model::prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos) { return impl_->e->prefill_state(tokens, pos); }
 int Model::slots() const { return impl_->e->slots(); }
 bool Model::incremental() const { return impl_->e->incremental(); }
-bool Model::has_chunked_prefill() const { return impl_->e->has_chunked_prefill(); }
+bool Model::has_chunked_prefill() const { return impl_->e->chunked_prefill() != nullptr; }
 uint32_t Model::context() const { return impl_->e->context(); }
-bool Model::kv_idle_pending() const { return impl_->e->kv_idle_pending(); }
-bool Model::kv_idle_step() { return impl_->e->kv_idle_step(); }
 bool Model::has_drafter() const { return impl_->e->has_drafter(); }
 bool Model::native_mtp() const { return impl_->e->native_mtp(); }
 bool Model::available() const noexcept { return impl_->e->available(); }
@@ -95,9 +93,13 @@ void Model::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int
     impl_->e->spec_begin(prompt, count, draft);
 }
 void Model::spec_prefill_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft) {
-    impl_->e->spec_prefill_begin(prompt, count, draft);
+    if (auto * c = impl_->e->chunked_prefill()) c->spec_prefill_begin(prompt, count, draft);
+    else impl_->e->spec_begin(prompt, count, draft);
 }
-bool Model::spec_prefill_step() { return impl_->e->spec_prefill_step(); }
+bool Model::spec_prefill_step() {
+    auto * c = impl_->e->chunked_prefill();
+    return c && c->spec_prefill_step();
+}
 bool Model::spec_advance() { return impl_->e->spec_advance(); }
 void Model::spec_step(const std::vector<int> & slots, std::vector<char> & done) {
     std::unique_ptr<bool[]> d(new bool[slots.size()]());
@@ -114,6 +116,10 @@ void Model::spec_live_stats(int slot, uint64_t & drafted, uint64_t & accepted) c
 uint32_t Model::prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const { return impl_->e->prefix_reuse(slot, prompt); }
 uint32_t Model::prefix_reuse(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const {
     return impl_->e->prefix_reuse(slot, prompt, images);
+}
+uint32_t Model::prompt_reused(uint32_t forecast) const {
+    const int64_t n = impl_->e->prompt_reused();
+    return n < 0 ? forecast : uint32_t(n);
 }
 bool Model::share_kept(int slot, const std::vector<uint32_t> & prompt) { select_slot(slot); return impl_->e->share_kept(prompt); }
 bool Model::share_kept(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) {
@@ -161,10 +167,17 @@ bool Model::readout_logprobs(std::vector<std::vector<double>> & out) {
     auto * r = impl_->e->readouts();
     return r && r->readout_logprobs(out);
 }
-bool Model::weight_view(const std::string & name, WeightView & out) const { return impl_->e->weight_view(name, out); }
+bool Model::weight_view(const std::string & name, WeightView & out) const {
+    const auto * v = impl_->e->weight_views();
+    return v && v->weight_view(name, out);
+}
 void Model::set_full_logits(bool on) { impl_->e->set_full_logits(on); }
-int Model::lora_count() const { return impl_->e->lora_count(); }
-void Model::set_lora(const std::vector<float> & scales) { impl_->e->set_lora(scales); }
+int Model::lora_count() const { auto * l = impl_->e->lora(); return l ? l->lora_count() : 0; }
+void Model::set_lora(const std::vector<float> & scales) {
+    if (auto * l = impl_->e->lora()) return l->set_lora(scales);
+    for (float v : scales)
+        if (v != 0.f) throw std::runtime_error("runtime LoRA is not supported for this model");
+}
 void Model::set_ignore_eos(bool on) { impl_->e->set_ignore_eos(on); }
 void Model::set_first_token_hook(std::function<void()> hook) { impl_->e->set_first_token_hook(std::move(hook)); }
 void Model::set_continuation(int phase) { impl_->e->set_continuation(phase); }

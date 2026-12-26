@@ -24,9 +24,11 @@ __device__ __forceinline__ void gdn_st(float * p, int64_t i, float v, bool f16) 
 #endif
 // F32 residual and norm tensors use [tokens][streams][hidden], matching reference HC math.
 void hc_init(const float * embedding, float * residual, int hidden, int streams, int tokens, cudaStream_t);
-void fn_gather_q5k_rows_f32(const uint8_t * table, const int * ids, float * out, int hidden, int n, int vocab, cudaStream_t);
-void fn_gather_q5k_rows_bf16(const uint8_t * table, const int * ids, __nv_bfloat16 * out, int hidden, int n, int vocab, cudaStream_t);
-// Device PLE gather (IQ4_NL): hashes tokens + history tail on device and dequantizes into [n][hidden] fp32.
+bool fn_embd_gpu_type_supported(uint32_t type);
+bool fn_ple_gpu_type_supported(uint32_t type);
+void fn_gather_embd_rows_f32(uint32_t type, const uint8_t * table, const int * ids, float * out, int hidden, int n, int vocab, cudaStream_t);
+void fn_gather_embd_rows_bf16(uint32_t type, const uint8_t * table, const int * ids, __nv_bfloat16 * out, int hidden, int n, int vocab, cudaStream_t);
+// Device PLE gather (IQ4_NL / Q8_0 / Q4_0 / BF16 / F16): hashes tokens + history tail on device into [n][hidden] fp32.
 constexpr int kMaxPleNgram = 8;
 constexpr int kPleMetaInts = 8;  // [0] = hist_tail_len, [1..7] = hist_tail[0..6] (most recent first)
 struct PleHashDevice {
@@ -35,10 +37,10 @@ struct PleHashDevice {
     const uint64_t * offsets = nullptr;
     const uint64_t * vocab_sizes = nullptr;
 };
-void fn_gather_ple_iq4nl(const uint8_t * table, const int * meta, const int * toks, float * out,
-                         const PleHashDevice & cfg, int n, cudaStream_t, const int * parents = nullptr);
-// Fused MTP pre-projection: Q5_K token_embd gather + enorm + hnorm + [en | hn] concat across streams into [n][hc][2*h].
-bool fn_mtp_embed_hnorm_cat(const uint8_t * table, const int * ids, const float * h_rows,
+void fn_gather_ple(uint32_t type, const uint8_t * table, const int * meta, const int * toks, float * out,
+                   const PleHashDevice & cfg, int n, cudaStream_t, const int * parents = nullptr);
+// Fused MTP pre-projection: token_embd gather + enorm + hnorm + [en | hn] concat across streams into [n][hc][2*h].
+bool fn_mtp_embed_hnorm_cat(uint32_t type, const uint8_t * table, const int * ids, const float * h_rows,
                              const float * enorm_w, const float * hnorm_w, float * cat,
                              int h, int hc, int n, int vocab, float eps, cudaStream_t);
 // DFlash2 features: each token's residual [streams][hidden] averaged over the streams, BF16 rows y_stride apart
@@ -46,7 +48,7 @@ void hc_mean_bf16(const float * x, int n, int streams, int hidden, __nv_bfloat16
 void hc_mean_bf16(const __nv_bfloat16 * x, int n, int streams, int hidden, __nv_bfloat16 * y, int64_t y_stride, cudaStream_t);
 // hc_combine (out of place) followed by hc_norm_bf16 on its output in one launch: bit-identical to the pair
 void hc_combine_norm_bf16(const float * residual, const float * block_out, const float * inject_logits, const float * gamma, float * combined,
-                          float * normalized, __nv_bfloat16 * normalized_bf16, int hidden, int streams, int tokens, float epsilon, cudaStream_t);
+                          float * normalized, __nv_bfloat16 * normalized_bf16, int hidden, int streams, int tokens, float epsilon, cudaStream_t, __half * normalized_h = nullptr);
 void hc_combine_norm(const float * residual, const float * block, const float * inject, const float * gamma, float * combined, float * normed,
                      int h, int c, int n, float eps, cudaStream_t s);
 void hc_norm(const float * residual, const float * gamma, float * normalized,
@@ -55,9 +57,10 @@ void hc_low_silu(float * low_rank, int count, int streams, cudaStream_t);
 // rows [n][ld] of the stacked down + inject GEMM -> FP16 silu(low / streams) [n][low] (= hc_low_silu then the conversion)
 // and inject [n][streams] (columns low .. low + streams)
 void hc_low_split_h(const float * stacked, int ld, int low, int streams, __half * low_h, float * inject, int n, cudaStream_t);
-// _bf16 variants: the same results plus their BF16 images (bit-identical to f32_to_bf16 of the f32 outputs)
+// _bf16 variants: the same results plus their BF16 images (bit-identical to f32_to_bf16 of the f32 outputs); normalized_h: their FP16
+// image too, or instead (normalized_bf16 null)
 void hc_norm_bf16(const float * residual, const float * gamma, float * normalized, __nv_bfloat16 * normalized_bf16,
-                  int hidden, int streams, int tokens, float eps, cudaStream_t);
+                  int hidden, int streams, int tokens, float eps, cudaStream_t, __half * normalized_h = nullptr);
 void hc_low_silu_bf16(float * low_rank, __nv_bfloat16 * low_rank_bf16, int count, int streams, cudaStream_t);
 // _rs variants: the norm keeps only its row scale (rs [tokens * streams]) and BF16 image; the mix recomputes the normalized
 // value from (residual, rs, gamma) exactly as hc_norm does, so hc_mix_rs == hc_mix(hc_norm(...)) bit for bit
@@ -96,7 +99,7 @@ void hc_mix_rs_h(const __nv_bfloat16 * residual, const float * rs, const float *
 void hc_up_mix_rs_h(const __half * up_w, const __half * lowh, const __nv_bfloat16 * residual, const float * rs, const float * gamma,
                     int h, int c, int lr, int n, __half * outh, __nv_bfloat16 * outb, cudaStream_t);
 void hc_mix(const float * normalized, const float * gate_logits, float * mixed,
-             int hidden, int streams, int tokens, cudaStream_t);
+             int hidden, int streams, int tokens, cudaStream_t, __half * mixed_h = nullptr);
 // Decode blocks (1-8 rows) on BF16 mixer weights, bit-identical to the launches they replace (tests/glue_fuse.cu):
 // the down projection with hc_low_silu_bf16 on its rows and the inject projection, both on the norm's BF16 image, in one
 // launch (fn_gemv_bf16x_tokens' block-per-row shapes only; false: not taken, nothing launched)

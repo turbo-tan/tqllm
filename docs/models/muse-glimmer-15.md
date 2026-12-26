@@ -19,6 +19,14 @@
 
 3. **[TQX_M, TQX_S and TQX_XS GGUFs](https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQX) (3.8.0), for 16 GB cards and up:** 14.2, 13.3 and 11.9 GB, with the weights for sparse attention inside. The smaller files leave more room for long chats.
 
+## The date in the prompt
+
+Muse Glimmer 1.5's chat template writes today's date into the system prompt (`Current date: ...`) unless the request gives
+`current_date`. With temperature 0 the same question can therefore get another answer on another day, and with a drafter
+another speed. `tqserve` says so in one line at the start. To keep the date fixed, start the server with
+`--chat-template-kwargs '{"current_date":"2026-12-24"}'`, or send `"chat_template_kwargs": {"current_date": "2026-12-24"}`
+in a request.
+
 ## Very long chats (sparse attention, NVIDIA)
 
 `--qsa-from N` lets a step past N tokens of context read only the positions an indexer picks. It is off by default, works with `--np 1` on one GPU, and is an approximation: the text can differ. The prompt is read as before; only writing gets faster. It pays in long chats only: on an RTX 3090 writing was 4 % slower at 59,000 tokens and faster at 110,000 and 220,000. It needs a file with the indexer, such as `TQX_M`, `TQX_S` or `TQX_XS`:

@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -110,6 +112,56 @@ inline bool hc_row_scales_only(int tokens, bool down_bf16, bool inject_bf16) { r
 inline bool hc_row_scales_h(int tokens, bool mixers_have_fp16_copies, bool gpu_projections) {
     return tokens > 64 && mixers_have_fp16_copies && gpu_projections;
 }
+// Fast copies of the output head are extra memory: only when they and their build scratch fit beside what the plan keeps free for the
+// context, the caches and the drafter. keep 0: no plan was made, no copies. A request may keep more free than the load did: the larger counts.
+inline size_t head_copy_keep(size_t load_keep, size_t request_keep) { return std::max(load_keep, request_keep); }
+inline bool head_copies_fit(size_t free, size_t keep, size_t copies, size_t scratch) {
+    return keep > 0 && free > keep && free - keep >= copies + scratch;
+}
+// Their build works on kHeadBuildRows rows at a time (a multiple of 16, the tiled layout's row group). Temporary beside the copies: a
+// block's quantised rows (q_row bytes each), its int8 codes and scales, and the tiling's second copy of the block (at most 4 bits a weight).
+constexpr int kHeadBuildRows = 32768;
+inline size_t head_build_scratch(size_t rows, size_t hidden, size_t q_row) {
+    return std::min(rows, size_t(kHeadBuildRows)) * (q_row + hidden + hidden / 8 + hidden / 2);
+}
+// Whether the greedy token may come from 16 candidates of a 3 or 4 bit copy, scored again on the file's own weights. The right token can
+// stand outside the 16, so with --exact on a Q5_K head always runs whole. (Q6_K heads use the copy in both modes, as before.)
+inline bool head_shortlist_ok(bool q5, bool exact) { return !(q5 && exact); }
+// Which copies of the head to build. choose: the 3-bit one the greedy token is picked from. whole / shortlist: 4-bit, for the DFlash2 drafts,
+// which are checked and so cannot change the text: only the one they read (the shortlist's when there is a draft vocabulary).
+struct HeadCopies { bool choose, whole, shortlist; };
+inline HeadCopies head_copies(bool q5, bool exact, bool drafts, bool draft_vocab) {
+    return {head_shortlist_ok(q5, exact), drafts && !draft_vocab, drafts && draft_vocab};
+}
+// The copy the greedy token is picked from without a drafter: the 3-bit one, or the 4-bit one (TQFN_VERIFY_HEAD=u4h, about three times as large).
+inline HeadCopies verify_head_copy(bool q5, bool exact, bool k3) {
+    const bool pick = head_shortlist_ok(q5, exact);
+    return {pick && k3, pick && !k3, false};
+}
+// least / most: the smallest and the largest of the ranks' copies (0 none, 1 the 4-bit one, 2 the 3-bit one)
+inline bool head_choice_agreed(int least, int most) { return least == most; }
+// A head copy that finds no room is left out (the head then runs from the file's own weights); any other error stays an error.
+// clear: takes back the device's pending error, so that the next check does not trip over it.
+template<class F, class C> auto head_copy_or_none(F build, C clear) -> decltype(build()) {
+    try { return build(); }
+    catch (const std::runtime_error & e) {
+        if (!std::strstr(e.what(), "out of memory")) throw;
+        clear();
+        std::fprintf(stderr, "tqllm: no room for a fast copy of the output head: %s\n", e.what());
+        return nullptr;
+    }
+}
+// Whether down and inject rows of two tensors may run as one matrix with the bits of the two launches: decode blocks below --dense-min
+// (from there on a dense GEMM takes them, and its sums may depend on the matrix's shape). one_row_apart: this card picks another
+// kernel for one row of this format by the row count.
+inline bool mixer_rows_join(int tokens, int dense_min, bool one_row_apart) {
+    return tokens >= 1 && tokens <= 64 && (dense_min <= 0 || tokens < dense_min) && (tokens > 1 || !one_row_apart);
+}
+// Whether a mixer takes the merged row-scale launches (mix_device_qdi: a norm and sums of another order than the separate launches):
+// one whose file stores quantised down / inject rows merged, at every width up to 64, so a row's result does not depend on its block
+// (9 to 64 rows took the separate launches before). Rows the engine stacked from two tensors never do: mix_device joins them with
+// the bits of the separate launches.
+inline bool hc_merged_rows(int tokens, int block_seqs, bool in_file) { return in_file && (tokens <= 64 || block_seqs > 1); }
 // The layer-major expert passes' assignment lists: pass p holds W slots (slot_of[e] = the slot of expert e, -1 when the
 // expert is not in that pass); at out + at[p]: W counts, then W lists of up to cap assignment indices, each ascending.
 // One sweep over the A routed ids for all passes (an expert sits in at most one pass).
@@ -304,6 +356,19 @@ inline PrefillChoice prefill_choice(const PrefillShape & s, const PrefillTuningF
     return c;
 }
 
+// The turn grid sets a chat prompt's selection block, and it can be larger than the one its chunk was fitted with (#542: chunk
+// 8192 fitted with block 512, planned with 2048: 5607 MB of the 5550 there were). The largest chunk from `chunk` down
+// that fits `room` with that block; 0: none does. A prompt that one chunk holds keeps it: its plan is sized to its own rows
+// later (7,014 tokens: 2703 MB, in chunks of 6144 it takes 4970 MB and every bank, first token 3.7 s instead of 2.6 s).
+inline int chunk_for_block(const PrefillShape & s, const PrefillTuningFn & tune_for, int prompt_tokens, size_t room, size_t mtp_bytes,
+                           int chunk, int block, int min_chunk) {
+    if (prompt_tokens <= chunk) return chunk;
+    for (;; chunk = std::max(min_chunk, int(size_t(chunk) * 7 / 8 / 1024 * 1024))) {
+        if (prefill_plan(s, tune_for(chunk, block), prompt_tokens, 0).need <= room + mtp_bytes) return chunk;
+        if (chunk <= min_chunk) return 0;
+    }
+}
+
 struct ResidentNoBorrowChoice { int chunk = 0; PrefillPlan plan{}; };
 inline ResidentNoBorrowChoice pick_resident_no_borrow_chunk(
     const PrefillShape & s, int prompt_tokens, size_t free_bytes, int current_chunk, int min_chunk,
@@ -362,6 +427,11 @@ inline PlanRoom room_in_hand(const PrefillShape & s, size_t free_bytes, size_t m
     const size_t apart = mtp_bank + prefill_scratch_bytes(s, 0);
     PlanRoom r; r.have = r.room = (free_bytes > apart ? free_bytes - apart : 0) + mtp;
     return r;
+}
+// A short plan is made again on the memory in hand when nothing else runs, however many slots the server has. Beside running
+// requests it is not: tqserve puts the request back in its queue (tools/serve/admission.hpp), and they give memory back.
+inline bool plan_again_in_hand(int others_running, bool split, bool expert_helper) {
+    return others_running == 0 && !split && !expert_helper;
 }
 // What the user reads when even that plan does not fit. `start`: the bytes a plan could use when the server started.
 inline std::string plan_short_message(size_t need, size_t free_bytes, size_t start) {

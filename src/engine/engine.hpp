@@ -64,6 +64,33 @@ protected:
     ~Readouts() = default;
 };
 
+// A prompt read in pieces, so that the server can run other requests' steps in between.
+struct ChunkedPrefill {
+    virtual void spec_prefill_begin(const std::vector<uint32_t> & prompt, uint32_t count, int drafts) = 0;  // as spec_begin
+    virtual bool spec_prefill_step() = 0;  // reads one piece; false: the prompt is read and the first token is there
+
+protected:
+    ~ChunkedPrefill() = default;
+};
+
+// Runtime LoRA adapters (--lora).
+struct LoraAdapters {
+    virtual int lora_count() const = 0;  // adapters loaded
+    // the scale of each for the active slot's next request (after select_slot; scales.size() == lora_count())
+    virtual void set_lora(const std::vector<float> & scales) = 0;
+
+protected:
+    ~LoraAdapters() = default;
+};
+
+// A base matrix (GGUF tensor name) as the engine holds it on the device, for a reader that shares it (tqSense embeddings).
+struct WeightViews {
+    virtual bool weight_view(const std::string & name, WeightView & out) const = 0;
+
+protected:
+    ~WeightViews() = default;
+};
+
 // Device memory for work beside the engine between requests (the vision encoder's per-image buffers), from an engine that
 // keeps expert banks.
 struct MemoryLoans {
@@ -97,8 +124,10 @@ struct Engine {
     virtual void commit(int) { throw std::runtime_error("this engine decodes through spec_begin / spec_advance"); }
     // Greedy generation with MTP self-speculation (D draft tokens per step, D <= 7). Output equals the greedy decode
     // of the verify path. stats (optional): [0] = steps, [1] = drafted, [2] = accepted drafts, [3] = decode microseconds.
-    virtual std::vector<uint32_t> generate_spec(const std::vector<uint32_t> &, uint32_t, int, uint64_t *) {
-        throw std::runtime_error("speculative decoding not supported for this model");
+    virtual std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & prompt, uint32_t count, int drafts, uint64_t * stats) {
+        spec_begin(prompt, count, drafts);  // throws in an engine without it
+        while (spec_advance()) {}
+        return spec_finish(stats);
     }
     // Sampling for generate_spec (temperature 0 = greedy): top-k <= 16 of the exact head logits, top-p, seed.
     // presence: subtracted from the logit of every candidate seen in the last kPresenceLastN output tokens
@@ -119,13 +148,6 @@ struct Engine {
         if (temperature > 0.f) throw std::runtime_error("sampling not supported for this model");
         (void) top_p, (void) top_k, (void) seed, (void) presence;
     }
-    // Runtime LoRA (--lora): adapters loaded, and the scale of each for the active slot's next request (after select_slot;
-    // scales.size() == lora_count()). Engines without LoRA support load none and accept only all-zero scales.
-    virtual int lora_count() const { return 0; }
-    virtual void set_lora(const std::vector<float> & scales) {
-        for (float v : scales)
-            if (v != 0.f) throw std::runtime_error("runtime LoRA is not supported for this model");
-    }
     // Multi-slot serving: each slot holds one sequence (KV, recurrent state, drafter K/V, sampling). select_slot makes
     // a slot active for the calls that follow; spec_begin prefills it, spec_advance runs one draft + verify step
     // (false once done) and spec_finish returns the generated ids. generate_spec = begin + advance* + finish.
@@ -140,17 +162,12 @@ struct Engine {
     // then passes 0 unless --draft-max fixes the depth
     virtual bool adaptive_depth() const { return false; }
     virtual bool incremental() const { return false; }  // spec_begin / spec_advance work (chunked prefill), drafter or not
-    virtual bool has_chunked_prefill() const { return false; }
     virtual void select_slot(int s) {
         if (s != 0) throw std::runtime_error("this model has a single slot");
     }
     virtual void spec_begin(const std::vector<uint32_t> &, uint32_t, int) {
         throw std::runtime_error("incremental speculative decoding not supported for this model");
     }
-    virtual void spec_prefill_begin(const std::vector<uint32_t> & prompt, uint32_t count, int drafts) {
-        spec_begin(prompt, count, drafts);
-    }
-    virtual bool spec_prefill_step() { return false; }
     virtual bool spec_advance() { return false; }
     // a request in slot s failed (no spec_finish will follow): the slot stops counting as running; engines with
     // per-slot state drop it, since a failed step may have left it half written
@@ -183,15 +200,22 @@ struct Engine {
     virtual uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) const {
         return images.empty() ? prefix_reuse(s, p) : 0;
     }
+    // prompt tokens the last spec_begin / spec_prefill_begin really took from a kept state; -1: not reported. prefix_reuse
+    // is the forecast: an engine that can still read the whole prompt again after it (no memory to grow the kept K/V)
+    // reports here.
+    virtual int64_t prompt_reused() const { return -1; }
     // The active slot (after select_slot) lends a copy of its kept prompt state that covers most of `prompt` to the park,
     // where every slot can resume from it and it stays for the next (tqserve share_source). false: nothing kept, or no park.
     virtual bool share_kept(const std::vector<uint32_t> & prompt) { (void) prompt; return false; }
     virtual bool share_kept(const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) {
         return images.empty() ? share_kept(prompt) : false;
     }
-    // While idle: true when background engine work (such as incremental full-bank expert preloading) is waiting.
+    // While idle: true when background engine work (incremental full-bank expert preloading, K/V compaction) is waiting.
+    // Two rules. The caller holds what guards drain_idle(): tqserve's generation lock, or it is the scheduler's thread; the
+    // answer may read state that a slice writes. And an engine whose next slice cannot get on (no memory to take a loan back)
+    // answers false until that changes: the caller runs slices for as long as this is true.
     virtual bool idle_pending() const { return false; }
-    // While idle: issue one bounded slice of background work (draining expert refills or incremental preload).
+    // While idle: issue one bounded slice of background work (expert refills, incremental preload, one K/V block to compact).
     virtual void drain_idle() {}
     // True when drain_idle() runs a cross-rank collective so a follower exception must close the split link
     // instead of being treated as a recoverable rank-local error.
@@ -220,9 +244,10 @@ struct Engine {
     // Run one-token steps without CUDA graphs (tests compare both ways); false: the engine has no such switch.
     virtual bool set_step_graphs(bool on) { (void) on; return false; }
     virtual Readouts * readouts() { return nullptr; }  // nullptr: not supported
+    virtual ChunkedPrefill * chunked_prefill() { return nullptr; }  // nullptr: spec_begin reads the whole prompt
     virtual MemoryLoans * memory_loans() { return nullptr; }  // nullptr: nothing to lend
-    // a base matrix (GGUF tensor name) as the engine holds it on the device, for a reader that shares it (WeightView)
-    virtual bool weight_view(const std::string & name, WeightView & out) const { (void) name, (void) out; return false; }
+    virtual LoraAdapters * lora() { return nullptr; }         // nullptr: no runtime LoRA
+    virtual const WeightViews * weight_views() const { return nullptr; }
     virtual void synchronize() = 0;
     virtual uint32_t layers() const = 0;
     virtual uint32_t hidden() const = 0;
@@ -230,8 +255,6 @@ struct Engine {
     virtual uint32_t eos() const = 0;
     virtual uint32_t context() const = 0;
     virtual EngineMemory memory_report() const { return {}; }
-    virtual bool kv_idle_pending() const { return false; }  // TqCache compaction work is waiting (call kv_idle_step when idle)
-    virtual bool kv_idle_step() { return false; }           // compacts one old block; true while more is pending
 };
 
 // Qwen3.5 dense hybrid (Gated DeltaNet + gated attention), BF16 weights read from safetensors in `dir`.

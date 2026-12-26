@@ -2,6 +2,7 @@
 // Minimal GGUF v3 reader: metadata (scalars and arrays) and tensor directory.
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <string>
@@ -188,7 +189,13 @@ struct GgufValue {
     std::vector<int64_t> iarr;   // exact signed 64-bit integer arrays (GGUF type 11)
     std::vector<uint64_t> uarr;  // exact unsigned 64-bit integer arrays (GGUF type 10)
     std::vector<std::string> strs;  // string arrays
+    bool number = true;             // false: the file holds a text or an array under the key, an empty one too
 };
+
+// The engines multiply sizes of a file as int (heads x head size, routed experts x width): refuses factors whose product
+// does not fit one. `what` names the numbers in the message.
+void check_int_product(const std::string & what, std::initializer_list<int64_t> factors);
+constexpr int kMostLayers = 65536, kMostExperts = 65536;  // of any model: tables are sized by these before a tensor is read
 
 struct GgufFile {
     std::string path;
@@ -198,6 +205,13 @@ struct GgufFile {
 
     double num(const std::string & key) const;
     double num(const std::string & key, double fallback) const;
+    uint64_t count(const std::string & key, uint64_t fallback, uint64_t most = uint64_t(1) << 53) const;  // a whole number from 0 to `most`
+    int whole(const std::string & key, int least = 0) const;     // a size or count that must be there: a whole number from `least` up to INT_MAX
+    int whole_or(const std::string & key, int fallback, int least = 0) const;  // the same, `fallback` when the key is absent
+    // a token id; -1, also as an unsigned 4294967295, is how files say that there is none, and is no token of a vocabulary
+    uint32_t token_id(const std::string & key, uint32_t fallback) const;
+    uint32_t token_in(const std::string & key, uint64_t vocab) const;  // a token id that must be there and be one of `vocab` tokens
+    double real(const std::string & key) const;  // num() that refuses a text, an array, NaN and infinity under the key
     // String KV (e.g. general.architecture). Throws when the key is absent or is not a string;
     // `has` lets a caller branch on presence instead of catching.
     std::string str(const std::string & key) const;

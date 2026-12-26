@@ -1,4 +1,5 @@
 #include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
+#include "common_kernels.cuh"
 #include "decode_rules.hpp"
 #include "gumbel.hpp"
 #include "device_caps.hpp"
@@ -47,7 +48,12 @@ __global__ void norm_k(const float * x, const float * gamma, float * out, int h,
 // dependent load per value: 7.8 us for a 4 x 2560 decode row block on GB10) and the row is read once; same sums, same order
 constexpr int kNormKept = 16;
 
-__global__ void norm_bf16_k(const float * x, const float * gamma, float * out, __nv_bfloat16 * outb, int h, int c, float eps) {
+// the images of a normalized value (null: not wanted)
+__device__ __forceinline__ void norm_images(__nv_bfloat16 * outb, __half * outh, int64_t at, float v) {
+    if (outb) outb[at] = f32_to_bf16_fast(v);
+    if (outh) outh[at] = __float2half_rn(v);
+}
+__global__ void norm_bf16_k(const float * x, const float * gamma, float * out, __nv_bfloat16 * outb, __half * outh, int h, int c, float eps) {
     const int row = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
     const float * src = x + int64_t(row) * h;
     const bool kept = h <= kNormKept * nt;
@@ -80,14 +86,14 @@ __global__ void norm_bf16_k(const float * x, const float * gamma, float * out, _
             const int j = tid + nt * k;
             if (j < h) {
                 const float v = __fmul_rn(__fmul_rn(kv[k], inv), gv[k]);
-                out[int64_t(row) * h + j] = v; outb[int64_t(row) * h + j] = f32_to_bf16_fast(v);
+                out[int64_t(row) * h + j] = v; norm_images(outb, outh, int64_t(row) * h + j, v);
             }
         }
         return;
     }
     for (int j = tid; j < h; j += nt) {
         const float v = __fmul_rn(__fmul_rn(src[j], inv), gamma[(row % c) * h + j]);
-        out[int64_t(row) * h + j] = v; outb[int64_t(row) * h + j] = f32_to_bf16_fast(v);
+        out[int64_t(row) * h + j] = v; norm_images(outb, outh, int64_t(row) * h + j, v);
     }
 }
 // norm_bf16_k without the fp32 output (row scale + BF16 image only); mix_rs_k recomputes the normalized value
@@ -406,7 +412,7 @@ __global__ void low_k(float * x, int count, int c) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) { const float v = x[i] / c; x[i] = v / (1.f + expf(-v)); }
 }
-__global__ void mix_k(const float * norm, const float * logits, float * out, int h, int c, int count) {
+__global__ void mix_k(const float * norm, const float * logits, float * out, __half * outh, int h, int c, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const int token = i / h, j = i % h;
@@ -416,7 +422,7 @@ __global__ void mix_k(const float * norm, const float * logits, float * out, int
         const float gate = 1.f / (1.f + expf(-logits[at]));
         sum = __fadd_rn(sum, __fmul_rn(norm[at], gate));
     }
-    out[i] = sum / c;
+    const float v = sum / c; out[i] = v; if (outh) outh[i] = __float2half_rn(v);
 }
 __global__ void combine_k(const float * residual, const float * block, const float * inject, float * out,
                           int h, int c, int count) {
@@ -453,7 +459,7 @@ __global__ void combine_norm_k(const float * residual, const float * block, cons
 // combine_k followed by norm_bf16_k in one launch (out of place): the combined row stays in registers (kNormKept per thread)
 // for its norm, the same values, sums and order as the two kernels
 __global__ void combine_norm_bf16_k(const float * residual, const float * block, const float * inject, const float * gamma,
-                                    float * combined, float * normed, __nv_bfloat16 * normb, int h, int c, float eps) {
+                                    float * combined, float * normed, __nv_bfloat16 * normb, __half * normh, int h, int c, float eps) {
     const int row = blockIdx.x, token = row / c, stream = row % c, tid = threadIdx.x, nt = blockDim.x;
     const float scatter = hc_scatter(inject[token * c + stream], c);
     float kv[kNormKept], gv[kNormKept];  // gamma is loaded with the row (its latency overlaps the reduction)
@@ -485,7 +491,7 @@ __global__ void combine_norm_bf16_k(const float * residual, const float * block,
         const int j = tid + nt * k;
         if (j < h) {
             const float v = __fmul_rn(__fmul_rn(kv[k], inv), gv[k]);
-            normed[int64_t(row) * h + j] = v; normb[int64_t(row) * h + j] = f32_to_bf16_fast(v);
+            normed[int64_t(row) * h + j] = v; norm_images(normb, normh, int64_t(row) * h + j, v);
         }
     }
 }
@@ -1142,40 +1148,34 @@ void hc_combine_norm(const float * residual, const float * block, const float * 
     combine_norm_k<<<c * n, 256, 0, s>>>(residual, block, inject, gamma, combined, normed, h, c, eps);
 }
 void hc_combine_norm_bf16(const float * residual, const float * block, const float * inject, const float * gamma, float * combined,
-                          float * normed, __nv_bfloat16 * normb, int h, int c, int n, float eps, cudaStream_t s) {
+                          float * normed, __nv_bfloat16 * normb, int h, int c, int n, float eps, cudaStream_t s, __half * normh) {
     shape(h, c, n);
-    if (!residual || !block || !inject || !gamma || !combined || !normed || !normb || combined == residual || !std::isfinite(eps) || eps <= 0.f)
+    if (!residual || !block || !inject || !gamma || !combined || !normed || (!normb && !normh) || combined == residual || !std::isfinite(eps) || eps <= 0.f)
         throw std::invalid_argument("HC combine+norm (BF16 image): invalid pointer or epsilon");
     if (h > kNormKept * 256) {
         hc_combine(residual, block, inject, combined, h, c, n, s);
-        hc_norm_bf16(combined, gamma, normed, normb, h, c, n, eps, s);
+        hc_norm_bf16(combined, gamma, normed, normb, h, c, n, eps, s, normh);
         return;
     }
-    combine_norm_bf16_k<<<c * n, 256, 0, s>>>(residual, block, inject, gamma, combined, normed, normb, h, c, eps);
+    combine_norm_bf16_k<<<c * n, 256, 0, s>>>(residual, block, inject, gamma, combined, normed, normb, normh, h, c, eps);
 }
 void hc_norm(const float * x, const float * gamma, float * out, int h, int c, int n, float eps, cudaStream_t s) {
     shape(h, c, n);
     if (!x || !gamma || !out || !std::isfinite(eps) || eps <= 0.f) throw std::invalid_argument("HC norm: invalid pointer or epsilon");
     norm_k<<<c * n, 256, 0, s>>>(x, gamma, out, h, c, eps);
 }
-void hc_norm_bf16(const float * x, const float * gamma, float * out, __nv_bfloat16 * outb, int h, int c, int n, float eps, cudaStream_t s) {
+void hc_norm_bf16(const float * x, const float * gamma, float * out, __nv_bfloat16 * outb, int h, int c, int n, float eps, cudaStream_t s, __half * outh) {
     shape(h, c, n);
-    if (!x || !gamma || !out || !outb || !std::isfinite(eps) || eps <= 0.f) throw std::invalid_argument("HC norm: invalid pointer or epsilon");
-    norm_bf16_k<<<c * n, 256, 0, s>>>(x, gamma, out, outb, h, c, eps);
-}
-__global__ void bf16_rows_to_f32_k(const __nv_bfloat16 * x, float * y, int64_t count) {
-    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i < count) y[i] = __bfloat162float(x[i]);
-}
-__global__ void f32_rows_to_bf16_k(const float * x, __nv_bfloat16 * y, int64_t count) {
-    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i < count) y[i] = __float2bfloat16_rn(x[i]);
+    if (!x || !gamma || !out || (!outb && !outh) || !std::isfinite(eps) || eps <= 0.f) throw std::invalid_argument("HC norm: invalid pointer or epsilon");
+    norm_bf16_k<<<c * n, 256, 0, s>>>(x, gamma, out, outb, outh, h, c, eps);
 }
 void wide_unpack(const __nv_bfloat16 * x, float * y, int64_t count, cudaStream_t s) {
     if (!x || !y || count <= 0) throw std::invalid_argument("wide unpack: invalid shape or pointer");
-    bf16_rows_to_f32_k<<<(count + 255) / 256, 256, 0, s>>>(x, y, count);
+    tqllm_cuda::common::bf16_to_f32(x, y, count, s);
 }
 void wide_pack(const float * x, __nv_bfloat16 * y, int64_t count, cudaStream_t s) {
     if (!x || !y || count <= 0) throw std::invalid_argument("wide pack: invalid shape or pointer");
-    f32_rows_to_bf16_k<<<(count + 255) / 256, 256, 0, s>>>(x, y, count);
+    tqllm_cuda::common::f32_to_bf16(x, y, count, s);
 }
 void hc_mix_rs(const float * x, const float * rs, const float * gamma, const float * logits, float * out, int h, int c, int n, cudaStream_t s, __half * outh) {
     shape(h, c, n);
@@ -1230,11 +1230,11 @@ void hc_low_silu(float * x, int count, int c, cudaStream_t s) {
     if (!x || count <= 0 || c <= 0) throw std::invalid_argument("HC low-rank: invalid shape or pointer");
     low_k<<<(int64_t(count) + 255) / 256, 256, 0, s>>>(x, count, c);
 }
-void hc_mix(const float * norm, const float * logits, float * out, int h, int c, int n, cudaStream_t s) {
+void hc_mix(const float * norm, const float * logits, float * out, int h, int c, int n, cudaStream_t s, __half * outh) {
     shape(h, c, n);
     if (!norm || !logits || !out) throw std::invalid_argument("HC mix: null pointer");
     const int count = h * n;
-    mix_k<<<(int64_t(count) + 255) / 256, 256, 0, s>>>(norm, logits, out, h, c, count);
+    mix_k<<<(int64_t(count) + 255) / 256, 256, 0, s>>>(norm, logits, out, outh, h, c, count);
 }
 void hc_combine(const float * residual, const float * block, const float * inject, float * out,
                  int h, int c, int n, cudaStream_t s) {
@@ -1610,9 +1610,11 @@ template <int T> struct MultiL { static void go(unsigned g, int thr, cudaStream_
 // needs blocks in flight, and T tokens per launch give every thread T times the work, so the floor drops from 128 blocks
 // (1-2 tokens) to 24 (a full verify block). Measured on the 3090 step shapes (PROGRESS_GEMV.md): 320 x 10240 wants R=2
 // at T=1-2 and R=8 from T=4 on (1.24 vs 1.51 ms/step), the 1026-row router R=8 at every T, 48-128 row blocks R=2-4.
-static int gemv_rows_per_block(int blocks_at_one_row, int tokens, int pin) {
+// That floor is for blocks of 256 threads; narrower blocks (thr) need as many more to keep the same threads in flight: the
+// Qwen4-35B router (257 rows, 64 threads) at R=8 left 33 blocks for the 82 SMs of a 3090.
+static int gemv_rows_per_block(int blocks_at_one_row, int tokens, int pin, int thr = 256) {
     if (pin > 0) return pin;  // the perf test's A/B: 1 = the old one row per block
-    const int need = tokens <= 2 ? 128 : 24;
+    const int need = tokens <= 2 ? 128 : 24 * 256 / thr;
     int r = 8;
     while (r > 1 && (blocks_at_one_row + r - 1) / r < need) r /= 2;
     return r;
@@ -1661,7 +1663,7 @@ void fn_gemv_bf16_segments(const GemvSegs & g, const float * x, int cols, int to
     if (g.n <= 0 || g.n > kGemvSegs || cols <= 0 || cols % 8 || tokens <= 0 || tokens > 8 || !x) throw std::invalid_argument("bf16 gemv segments: invalid shape");
     const int thr = std::min(256, std::max(32, (cols / 8 / 4 + 31) / 32 * 32));
     const int total = g.start[g.n];
-    const int r = gemv_rows_per_block(total, tokens, rpb);  // one row per block = total blocks
+    const int r = gemv_rows_per_block(total, tokens, rpb, thr);  // one row per block = total blocks
     switch (r) {
     case 2: seg_rows_by_tokens<2>(tokens, gemv_seg_blocks(g, 2), thr, s, g, x, cols); return;
     case 4: seg_rows_by_tokens<4>(tokens, gemv_seg_blocks(g, 4), thr, s, g, x, cols); return;

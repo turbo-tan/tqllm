@@ -6,6 +6,7 @@
 #include "models/qwen/qwen4exp/decode_rules.hpp"
 #include "models/qwen/qwen4exp/prefill_plan.hpp"
 #include "experts/expert_bank_plan.hpp"
+#include "core/device_free.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
@@ -39,8 +40,22 @@ inline size_t kv_device_rows(size_t kv_keep, int chunk = kPrefillChunkMax) { ret
 inline bool plan_counts_gathers(bool kv_host, bool qsa, size_t cap, size_t kv_keep, bool built, bool grid = false) {
     return kv_host && qsa && cap > 2 * kv_keep && (grid || !built);
 }
-// One K/V buffer: the bytes of a row, and what it holds on the device now.
-struct KvHeld { size_t row_bytes, device_bytes; };
+// Pinning a table that the CPU can read too (the per-layer token embedding) is optional: only beside `keep`.
+inline bool optional_pin_fits(size_t table, size_t available, size_t keep) {
+    return available >= table && available - table >= keep;
+}
+// One K/V buffer: the bytes of a row, what it holds on the device now, and its mapping page (0: not known).
+struct KvHeld { size_t row_bytes, device_bytes, page = 0; };
+// Whether `rows` rows of every buffer fit `room` more bytes, counted in the pages they are mapped in (no rounding allowance).
+inline bool kv_rows_fit_pages(size_t rows, size_t room, const std::vector<KvHeld> & bufs) {
+    size_t grow = 0;
+    for (const auto & b : bufs) {
+        if (!b.page) return false;
+        const size_t need = (rows * b.row_bytes + b.page - 1) / b.page * b.page;
+        grow += need > b.device_bytes ? need - b.device_bytes : 0;
+    }
+    return grow <= room;
+}
 // The K/V rows of one request a multi-chunk prompt keeps on the device (#241): the planned share, plus as many more of the
 // request's `want` rows (prompt + reply, within the sequence's capacity) as the leftover room holds (`spare`: what is free
 // once the first chunk has every buffer of the plan at its peak - banks left, arena, chunk buffers, staging - less the
@@ -51,6 +66,7 @@ struct KvHeld { size_t row_bytes, device_bytes; };
 // stream to host memory past the share. No cliff: one row of room less is at most one row less.
 inline size_t kv_plan_device_rows(size_t want, size_t share_rows, size_t spare, const std::vector<KvHeld> & bufs, size_t round_bytes) {
     if (want <= share_rows || bufs.empty()) return std::min(want, share_rows);
+    if (kv_rows_fit_pages(want, spare, bufs)) return want;  // a few rows short only by the rounding allowance (#538)
     const size_t room = spare > round_bytes ? spare - round_bytes : 0;
     const auto fits = [&](size_t rows) {
         size_t grow = 0;
@@ -66,6 +82,58 @@ inline size_t kv_plan_device_rows(size_t want, size_t share_rows, size_t spare, 
         if (fits(mid)) lo = mid; else hi = mid - 1;
     }
     return lo;
+}
+// The rows of each buffer the device can hold while the next chunk of a long prompt runs, when the request does not fit:
+// what the buffers hold now plus the free memory, less the kernels' own scratch and the page rounding; at most `most`
+// (the plan's rows). Below what they hold now when the free memory is under that scratch.
+inline size_t kv_chunk_device_rows(size_t most, const std::vector<KvHeld> & bufs, size_t free, size_t headroom) {
+    size_t row = 0, have = free, keep = headroom;
+    for (const auto & b : bufs) { row += b.row_bytes; have += b.device_bytes; keep += b.page; }
+    return row ? std::min(most, have > keep ? (have - keep) / row : 0) : most;
+}
+// The cards that share the K/V of one sequence (kv_host_keep's `world`): --split layer on cards that are not small.
+inline int kv_world(bool split, bool small_card, size_t ranks) { return split && !small_card ? int(ranks) : 1; }
+// Whether old pages may go to host memory between two chunks: past the same length as after the prompt (kv_host_moves, `world`
+// cards keep `world` times the rows), and only when the next chunk ends past the rows the device holds.
+inline bool kv_chunk_moves(size_t written_rows, size_t rows_end, size_t device_rows, size_t keep, int world) {
+    return rows_end > device_rows && kv_host_moves(written_rows, keep, world);
+}
+// The leading pages of one buffer that go to host memory so that the rows up to `rows_end` (the end of the next chunk) fit
+// `device_rows` rows on the device: only what that chunk needs, counted in pages, so what a page has left over is the
+// reserve and a short piece after a move moves nothing. Never a page that is not full yet: the next rows go into it.
+// Each page moves once, however many chunks follow, and until then attention reads it at device speed: a plan 168 rows
+// short moved 82K of 98K rows before, and the chunk after it took 25.6 s instead of 5.4 s (#538, RTX 5080 16 GB).
+inline size_t kv_chunk_host_pages(size_t written_rows, size_t rows_end, size_t device_rows, size_t row_bytes, size_t page) {
+    if (!page || !row_bytes) return 0;
+    const auto pages = [&](size_t rows) { return (rows * row_bytes + page - 1) / page; };
+    const size_t end = pages(std::max(written_rows, rows_end)), dev = pages(device_rows);
+    return std::min(written_rows * row_bytes / page, end > dev ? end - dev : 0);
+}
+// What one buffer (`on_host`: 1 a page) gives back so that it holds `device_rows` rows on the device while the next chunk runs:
+// `front` leading pages (kv_chunk_host_pages), and `tail` device pages past `rows_end`, which nobody has written yet. A resumed
+// turn has both host pages and such a tail: the plan's share is mapped from the written rows on (KvBuf::set_share), so with the
+// oldest pages on the host already it ends as many pages past the request, and moving written pages alone freed nothing.
+struct KvRoomPages { size_t front = 0, tail = 0; };
+inline KvRoomPages kv_chunk_room_pages(const std::vector<uint8_t> & on_host, size_t written_rows, size_t rows_end, size_t device_rows,
+                                       size_t row_bytes, size_t page) {
+    if (!page || !row_bytes) return {};
+    KvRoomPages out;
+    out.front = std::min(on_host.size(), kv_chunk_host_pages(written_rows, rows_end, device_rows, row_bytes, page));
+    const auto pages = [&](size_t rows) { return std::min(on_host.size(), (rows * row_bytes + page - 1) / page); };
+    const auto held = [&](size_t from) { return size_t(std::count(on_host.begin() + std::ptrdiff_t(from), on_host.end(), uint8_t(0))); };
+    const size_t have = held(out.front), dev = pages(device_rows);
+    out.tail = std::min(held(std::max(out.front, pages(std::max(written_rows, rows_end)))), have > dev ? have - dev : 0);
+    return out;
+}
+// After the prompt every layer in `layers` asks for its K/V read buffer (`make`), once all of them have given their old pages
+// back. `refused`: a layer's mark that it did not fit (UINT64_MAX: none), and `make` skips a marked layer. When pages moved
+// between two chunks (kv_chunk_host_pages) the marks go first: those buffers were refused while the chunks held the memory.
+// Else a refusal stands: asking again took 290 MB from the bank refill, and the reply after it ran out of memory (two slots,
+// 16 GB, 45K prompt).
+template <class Make>
+inline void kv_gathers_after_prompt(std::vector<uint64_t> & refused, bool moved_mid_prompt, const std::vector<size_t> & layers, Make make) {
+    if (moved_mid_prompt) std::fill(refused.begin(), refused.end(), UINT64_MAX);
+    for (size_t l : layers) make(l);
 }
 // Where the next page of an attention K/V buffer goes (#241): on the device while the buffer's device pages stay within
 // the share the memory plan gave it (the decode tail its keep was sized for), else pinned host memory. No free-memory
@@ -209,6 +277,17 @@ inline size_t kv_to_device_keep_free(size_t trunk_need, size_t host_kv_back, siz
     const size_t after_kv = trunk_need > host_kv_back ? trunk_need - host_kv_back : 0;
     return std::max(floor_bytes, after_kv);
 }
+// Rows of the shared QSA selection scratch for a step of `rows` queries. Decode takes 16. A chat turn's new rows
+// (--turn-chunks fast, up to kTurnFastStep) take one size, so turns of 34 and then 36 rows do not free and build it again
+// between layers (a device sync, a pool trim and six allocations); short of memory, the step's own rows.
+inline size_t qsa_scratch_row_bytes(int capacity) {  // the lean scratch (QsaBatchScratch): query, score bits, sorted keys, positions
+    return size_t(4 * 128) * 4 + std::max<size_t>(size_t(std::max(0, capacity)) / 4, 1024) * 4 + 1024 * 8 + size_t(2048 + 3) * 5;
+}
+inline int qsa_scratch_rows(int rows, int capacity, size_t free) {
+    if (rows <= 16) return 16;
+    if (rows > kTurnFastStep) return rows;
+    return free >= bank_tier_keep_bytes(false, true) + size_t(kTurnFastStep) * qsa_scratch_row_bytes(capacity) ? kTurnFastStep : rows;
+}
 struct MemShape {
     int attention_layers = 0;  // layers with QSA indexer keys
     int kv_heads = 0, head_dim = 0, index_dim = 0;
@@ -250,6 +329,22 @@ inline ContextKeep context_keep(const MemShape & s, const MemRun & r) {
     const size_t full = tqllm::prefill_context_bytes(r.context, 16, s.attention_layers, s.kv_heads, s.head_dim, s.index_dim, 4, 2048, s.kv_pos_bytes);
     const size_t multi_reserve = r.kv_unified ? size_t(256) : (r.context > 65536 ? size_t(2048) : size_t(256));
     return {full > moved ? full - moved : 0, (r.sequences > 1 ? multi_reserve : size_t(1024)) * kMiB};
+}
+
+// The longest prompt whose embeddings a multi-chunk prefill keeps on the host for the MTP catch-up; longer ones are read again.
+constexpr int kKeptEmbeddingsMax = 262144;
+// RAM the running server still takes after the load, beside `reserve` (what the prompt park leaves to the machine):
+// the kept embeddings of one prompt and, per chat at its full context, the K/V rows that live on the host (`kv_host`, in the
+// real format) and the indexer's raw keys. Unified memory (GB10): the K/V is device memory of the same RAM, which a request
+// borrows from the expert banks, so it counts what the plan keeps beside the banks (auto_keep_bytes) and one chat's raw keys.
+inline size_t host_keep_for_requests(const MemShape & s, const MemRun & r, bool unified, int hidden, size_t sequence_fixed, size_t reserve) {
+    const size_t rows = size_t(std::max(0, r.context)), layers = size_t(std::max(0, s.attention_layers));
+    const size_t kv_row = s.kv_pos_bytes ? s.kv_pos_bytes : size_t(2) * size_t(s.kv_heads) * size_t(s.head_dim) * 2;
+    const size_t prompt = size_t(std::min(r.context, kKeptEmbeddingsMax)) * size_t(hidden) * sizeof(float);
+    const size_t keys = rows * layers * size_t(s.index_dim) * sizeof(float);
+    if (unified) return reserve + prompt + keys + auto_keep_bytes(r.sequences, sequence_fixed, context_keep(s, r).reserve);
+    const size_t chats = r.kv_unified ? 1 : std::max<size_t>(1, r.sequences);
+    return reserve + prompt + chats * (keys + (r.kv_host ? rows * layers * kv_row : 0));
 }
 
 // One sequence's attention K/V at `context` positions: per attention layer the K and V rows, the indexer's raw keys
@@ -307,6 +402,22 @@ inline size_t request_shrink_bytes(const MemShape & s, const MemRun & r, size_t 
     const size_t kv_need = has_model ? sequence_kv_grow_bytes(s, own_have, tokens) : sequence_kv_bytes(s, int(tokens));
     const size_t need = kv_need + (has_model ? 0 : seq_fixed) + context_keep(s, r).reserve;
     return free >= need ? 0 : need - free;
+}
+
+// The copies of a sequence's recurrent state the prompt cache keeps beside it (message start, grid, selection block).
+constexpr int kKeptStateCopies = 3;
+
+// What the banks give back before the only running request starts, once the last request's buffers are released. `keep` is
+// what regrow leaves free (regrow_keep_bytes): a short request makes that much room at once, so its banks are not rebuilt
+// twice. That cushion alone never takes slots from a card that holds every expert: one slot less in a layer ends its fast
+// decode path, and the turns that follow run on it (RTX 3090, 129K prompt: 1872 MB free, about 1566 MB needed, 112 MB of
+// slots given back). `full_resident`: every expert has a slot and nothing released comes back in this request (host K/V
+// gathers do). `state_copies`: kept state the shortfall does not count; without room for it the last lent bank could not
+// come back after the prompt.
+template <class ShortfallFn>
+inline size_t lone_request_shrink_bytes(size_t free, size_t keep, size_t state_copies, bool full_resident, ShortfallFn && shortfall) {
+    if (full_resident && !shortfall(free > state_copies ? free - state_copies : 0)) return 0;
+    return std::max(shortfall(free), keep > free ? keep - free : 0);
 }
 
 // Rebuilding a smaller expert bank allocates its new contiguous buffers before freeing the old bank and rounds
@@ -419,6 +530,32 @@ inline size_t auto_plan_keep_bytes(const MemRun & r, size_t state_estimate, size
     return keep + r.pool_headroom + extra;
 }
 
+// The fewest slots a bank may shrink to with `sequences` running: the experts of the largest verify step batch_drafts allows
+// with the smallest planned bank, for any number of them active, each routing to different experts. A smaller bank would
+// lower the drafts. dflash_block: DFlash2 drafts (0: MTP), whose batched steps are shorter (dflash_batch_drafts); alone it
+// drafts a block, held here to kCopyWideMid. Banks with every expert (smallest_bank == experts) may shrink too, to the
+// drafts of a bank that lacks one.
+inline int bank_floor_slots(int sequences, int drafts, int topk, int smallest_bank, int experts, int dflash_block = 0) {
+    const int partial = std::min(smallest_bank, experts - 1), offered = dflash_block > 0 ? dflash_block - 1 : drafts;
+    int need = verify_slot_min(dflash_block > 0 ? std::max(drafts, std::min(offered, kCopyWideMid)) : drafts, topk);
+    for (int active = 2; active <= sequences; ++active) {
+        int d = batch_drafts(active, offered, topk, partial, experts);
+        if (d > 0 && dflash_block > 0) d = dflash_batch_drafts(active, d, true);
+        need = std::max(need, active * (d + 1) * topk);
+    }
+    return need;
+}
+
+// Drafts of a step one sequence runs alone while other slots exist, of the `offered` (a copy window has 7 with --exact on,
+// a DFlash2 block 15): as many as fit the smallest bank when every row routes to different experts, or the step may take the
+// waves path and change the text (F39). A bank can be smaller than its floor: another request's K/V leaves np x topk slots.
+// A copy that does not fit goes back to the request's own `drafts` (each other length would be one more step graph).
+inline int solo_drafts_held(int offered, int drafts, int topk, int fewest, int experts) {
+    if (offered <= 0 || fewest >= experts || (offered + 1) * topk <= fewest) return offered;
+    const int fit = std::max(0, fewest / topk - 1);
+    return std::min(offered, drafts > 0 ? std::min(fit, drafts) : fit);
+}
+
 // slots=auto: free = device memory free with no bank, extra = what rebuilding the banks took beyond the slots (measured
 // by the engine's rounds), slot_bytes = one slot in every layer. Drafts: one sequence drafts adaptively (up to 5, or 7
 // when every expert is resident), a CPU pool's row budget caps the block (4 rows: 3 drafts, and the verify floor follows);
@@ -436,11 +573,11 @@ inline SlotPlan auto_slot_plan(const MemShape & s, const MemRun & r, size_t free
         p.drafts = auto_slot_drafts(r.manifest_drafts, d.drafts, p.slots, s.experts, r.pool_rows);
         p.adaptive = d.adaptive;
     }
-    p.tiers = slot_tiers(r.sequences, false);
+    p.tiers = slot_tiers(false);
     if (p.tiers) {
         p.tier_a = std::min(p.slots, tqllm::auto_expert_slots(free, state + ck.reserve + 256 * kMiB + extra, slot_bytes, s.experts));
-        p.tier_keep = (r.small_card ? 512 : 256) * kMiB;
-        p.verify_min = verify_slot_min(p.drafts, s.topk);
+        p.tier_keep = lent_refill_keep_bytes(r.small_card, r.sequences, p.slots, s.experts, r.dflash);
+        p.verify_min = bank_floor_slots(int(r.sequences), p.drafts, s.topk, p.slots, s.experts);
     }
     return p;
 }
@@ -454,6 +591,44 @@ inline int fit_max_slots(const ContextKeep & k, size_t free_after_banks, bool sl
     const size_t per_slot = bank_bytes / size_t(std::max(1, slots));
     const int drop = per_slot ? int((k.state + k.reserve - free_after_banks + per_slot - 1) / per_slot) : slots;
     return std::max(0, slots - drop);
+}
+
+// Host RAM of a request that starts a new sequence. keep: what the expert tier leaves available for it (a prompt past
+// kLongPromptHost also keeps its rows and K/V tail). start: what its K/V pages and the indexer's keys take layer by layer
+// in the first chunk; every layer's keys ask for kHostRamKeep left over (qsa_host_pool.hpp), so a prompt with less than
+// start + kHostRamKeep available fails after some of its layers (32 GB RAM, --np 2, 91K beside a running reply).
+struct RequestHostRam {
+    uint64_t keep = 0, start = 0;
+    bool fits(uint64_t available) const { return !start || !available || available >= start + tqllm::kHostRamKeep; }  // 0: not known
+};
+constexpr size_t kLongPromptHost = 16384;
+// kv_keep: positions whose K/V stays on the device (0: all). kv_host_row, index_row: bytes of one sequence row on the host,
+// all attention layers. new_state: the K/V is allocated for this request. ring: what the prefill stream ring still lacks
+inline RequestHostRam request_host_ram(size_t prompt, size_t count, size_t seq_rows, bool new_state, uint64_t rows_per_token,
+                                       uint64_t kv_per_token, uint64_t kv_keep, uint64_t kv_host_row, uint64_t index_row, uint64_t ring) {
+    const bool long_prompt = prompt > kLongPromptHost;
+    const uint64_t tokens = uint64_t(prompt + count), prompt_host = prompt_host_bytes(tokens, rows_per_token, kv_per_token, kv_keep);
+    RequestHostRam r;
+    const uint64_t own = new_state ? sequence_host_bytes(seq_rows, kv_host_row, index_row, long_prompt ? prompt_host - tokens * rows_per_token : 0) : 0;
+    r.keep = host_tier_keep(long_prompt, prompt_host) + own + ring;
+    r.start = new_state ? sequence_host_bytes(seq_rows, kv_host_row, index_row, 0) : 0;
+    return r;
+}
+// Host bytes of one sequence row, all attention layers whose state this rank holds: its trunk layers in their K/V format, and
+// the MTP layer when it drafts with it. That one keeps BF16 rows whatever the trunk uses. index: the raw keys of one layer
+struct HostRowBytes { uint64_t kv = 0, index = 0; };
+inline HostRowBytes request_host_rows(int trunk_here, uint64_t trunk_kv, bool mtp_here, uint64_t bf16_kv, uint64_t index) {
+    return {uint64_t(trunk_here) * trunk_kv + (mtp_here ? bf16_kv : 0), uint64_t(trunk_here + (mtp_here ? 1 : 0)) * index};
+}
+// The host RAM a request finds beside running ones once the tier has given back all it can (`chunks` bytes). Buffers of
+// finished requests that wait for reuse are given back before it is refused, not when it fits without that
+template <class Available, class Reclaim>
+inline uint64_t most_host_ram(const RequestHostRam & ram, uint64_t chunks, Available available, Reclaim reclaim) {
+    const auto most = [&]() -> uint64_t { const uint64_t now = available(); return now ? now + chunks : 0; };
+    const uint64_t first = most();
+    if (ram.fits(first)) return first;
+    reclaim();
+    return most();
 }
 
 }  // namespace tqllm::flashnext

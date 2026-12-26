@@ -17,7 +17,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQLLM_GLM_EXPERT_SLOTS` | 0 | GLM-5.3-Flash: keep only this many routed experts of every MoE layer resident, in a MixedExpertCache bank (0: the whole expert stack on the device). The experts a token needs are streamed from the GGUF / the packed file, so the tokens do not change; it also turns off the decode CUDA graph |  |
 | `TQLLM_GLM_EXPERT_BUDGET_MB` | banks + 25 % | GLM-5.3-Flash: device bytes the expert banks plus loader staging may hold. With TQLLM_GLM_EXPERT_SLOTS it caps them; on its own it turns on the shared byte-budget plan (src/experts/expert_bank_plan.hpp), which gives every MoE layer top-k slots and the rest of the bytes to the layers whose routing spreads over more experts (measured over the prompt, re-planned when it ends) |  |
 | `TQLLM_GLM_EXPERTS` | - | GLM-5.3-Flash: packed expert file (glm-pack-experts MODEL.gguf OUT.tqfnexp) for the expert banks: a bank miss copies the expert instead of repacking it; the engine page-locks it when it is at most half the host RAM, which also lets it prefetch (TQLLM_GLM_EXPERT_PF); a bigger file copies misses through pinned staging |  |
-| `TQLLM_HOST_TIER` | auto | DeepSeek-V4.1 / NemoChonk: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM, or when routed experts exceed host RAM up to 88 % with direct I/O / 75 % without direct I/O including NemoChonk and Windows, in 512 MiB chunks on discrete GPUs, off under WSL; off / 0: disable; N: cap at N GiB) |  |
+| `TQLLM_HOST_TIER` | auto | DeepSeek-V4.1 / NemoChonk: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM, or when routed experts exceed host RAM up to 84 % with direct I/O / 75 % without direct I/O including NemoChonk and Windows, in 512 MiB chunks on discrete GPUs, off under WSL; NemoChonk on one GPU pins no more than the experts missing in VRAM need; off / 0: disable; N: cap at N GiB) |  |
 | `TQLLM_DS41_SUFFIX_DRAFT` | auto | DeepSeek-V4.1: SuffixCopy context-lookup speculative drafting depth (auto: adaptive up to 6 tokens, 0 / off: disable, 1..7: explicit max draft tokens) |  |
 | `TQLLM_DS41_DRAFT` | 0 | DeepSeek-V4.1: enable session-aware n-gram drafting (per-request SuffixCopy(2) + 32K session SuffixCopy(3) + adaptive policy) beside SuffixCopy (1 enables, 0 keeps default SuffixCopy) |  |
 | `TQLLM_DS41_DSPARK_CONF` | auto | DeepSeek-V4.1: DSpark neural drafter confidence gating (auto: survival policy slot0>=0.65 / cum>=0.48 on partial-VRAM expert banks, 0.25 / 0.15 on full-VRAM banks; 0 / off: accept all draft slots; float in [0.0, 1.0]: explicit per-slot cutoff) |  |
@@ -42,11 +42,14 @@ command-line options (`docs/CONFIG.md`).
 | Flag | Default | What it does | Use instead |
 |---|---|---|---|
 | `TQLLM_DEBUG` | off | comma list of diagnostics, each key or key:value; every key is in config/debug_keys.yaml and the Debug keys table below |  |
+| `TQLLM_KERNEL_TRACE_DIR` | - | folder for the records of tools/dev/kernel_trace.cpp (which kernels a process launches); read by that library only, not by the engine |  |
+| `TQLLM_KERNEL_TRACE_LABEL` | - | name of the run in those records, for a model run that is no ctest |  |
+| `TQLLM_KERNEL_TRACE_CUPTI` | - | path of the libcupti.so the trace library loads (default: libcupti.so of the library path) |  |
 | `TQLLM_DFLASH_DRAFTS` | - | Muse DFlash2: override max draft tokens per speculative round (0..block-1) |  |
 | `TQLLM_DFLASH_TAU` | 0 | Muse DFlash2: confidence threshold among top-16 candidates to truncate draft chain |  |
 | `TQLLM_TOPK_MT` | 0 | multi-tile override for u4h/k3 topk16 verification head (0 = auto) |  |
 | `TQFN_DFL_TREE_BUDGET` | 7 | Draft node budget (1..15) for DFlash2 tree verification (total verify tokens = budget + 1) |  |
-| `TQFN_COPY_MIN` | 6 | Minimum copy-draft suffix match length (0 = off) to override DFlash2 tree with a linear copy chain |  |
+| `TQFN_COPY_MIN` | 6 | Tokens of the text's end that must match before a copy draft replaces the DFlash2 tree (or its chain), and the least length of the copy (0 = never). With --exact on a copy has at most 7 tokens, so 8 or more turns these copies off there |  |
 | `TQFN_GPU_PLE` | 1 | 1 / 0: map per-layer token embeddings into device-readable pinned host memory when enough host RAM is free |  |
 | `TQFN_PREFILL_MXFP8` | 1 | 1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens |  |
 | `TQFN_VERIFY_HEAD` | k3 | k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables) |  |
@@ -112,6 +115,7 @@ Generated from `config/debug_keys.yaml`.
 | `cuda_fault` | N | tqserve: the N-th admitted request faults the GPU (tests the lost-context path) |
 | `decode` |  | Qwen3.5: decode progress on stderr |
 | `df_q8` |  | Qwen4/Muse15 MLX DFlash2: use Q8 drafter weights instead of 4-bit NAX (A/B) |
+| `head_full` |  | Qwen4: the greedy token from the whole output head, never from the 16 candidates of its 3 or 4 bit copy; the draft copies stay |
 | `muse_bf16` |  | Muse15 MLX: keep dense weights and lm_head in BF16 instead of affine Q4/Q8 (A/B) |
 | `muse_q8` |  | Muse15 MLX: use affine Q8 g64 dense weights instead of 4-bit NAX (A/B) |
 | `muse_qsa` | FILE | Muse CUDA --qsa-from: read the QSA indexers from GGUF FILE instead of the model file |
@@ -203,7 +207,7 @@ Generated from `config/debug_keys.yaml`.
 | `nc_place_trace` |  | NemoChonk: one stderr line per routed-MoE call with the expert placement (VRAM hit, sync promote, GPU scratch, CPU lane, async promote) for determinism diffs |
 | `profile` |  | spec round phases |
 | `profile_decode` | 1 | with profile_req: the capture covers that request's decode instead of its prefill |
-| `profile_req` | N | cudaProfilerStart at the N-th request's prefill, stop after it (nsys --capture-range=cudaProfilerApi); also times the first LM-head use |
+| `profile_req` | N | cudaProfilerStart at the N-th request's prefill, stop after it (nsys --capture-range=cudaProfilerApi); also times the first LM-head use and logs each request's host times (tqserve: encode, wait, kept prefix; engine: req +) |
 | `gputime` |  | Qwen4 MLX: print GPU timeline covered per decode step (QWEN4_GPU); set MLX_MAX_OPS_PER_BUFFER large; not for scored runs |
 | `opcount` |  | Qwen4 MLX: print graph primitives per decode step (QWEN4_OPS); disables intermediate async_eval, not for scored runs |
 | `q4d_time` |  | Q4MetalDecode: synchronise between bridge phases and print their wall times (Q4D_TIME); not for scored runs |
@@ -251,6 +255,7 @@ Generated from `config/debug_keys.yaml`.
 | `sample_chain` |  | sampled requests draft one chain instead of the token tree |
 | `sample_stats` |  | exact sampling: re-score rounds per sampled column, cumulative, at each reply end |
 | `seqmem` |  | Flash-Next: each per-sequence K/V buffer request on stderr |
+| `side_delay` | MS | Qwen4 decode: hold the side stream back MS milliseconds at its start and after its mark; the text must stay the same (finds missing waits) |
 | `situ_check` |  | Vulkan Inkling: GPU expert activations compared bitwise with the CPU (mismatch count on stderr) |
 | `split` |  | Flash-Next --split layer: every collective in order (where two ranks' sequences part) |
 | `splittime` |  | Flash-Next split prefill: per-part times for blocks of 256+ rows |

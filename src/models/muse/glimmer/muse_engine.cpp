@@ -1615,7 +1615,7 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
             const uint16_t * tanc = tree_verify_ ? D.d_tree_anc.as<uint16_t>() : nullptr;
             const uint32_t sparse = qsa_ && !is_swa ? qsa_sparse_ : 0u;
             int dense = n;  // dense attention up to the last dense row; qsa_attend writes the sparse rows after it
-            while (dense > 0 && (sparse >> (dense - 1) & 1u)) --dense;
+            while (sparse && dense > 0 && ((sparse >> (dense - 1)) & 1u)) --dense;
             if (dense > 0 && quant_kv) {
                 mk::attention_hd128_gated_quant(q, st.kc[l].p, st.vc[l].p, kc_s, vc_s, k_bits_, v_bits_,
                                                 gate_ptr, gate_stride, o_in, D.part.as<float>(),

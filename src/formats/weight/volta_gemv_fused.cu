@@ -367,7 +367,7 @@ void pair_go(const Args & wa, const Args & wb, const __half * x, float * ya, flo
 bool kq_k6_hc_up_mix_rs(const uint8_t * w6, const void * kr, const __half * lowh,
                          const float * rs_x, const float * rs, const float * gamma,
                          float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t s) {
-    if (!w6 || !kr || !lowh || !rs_x || !rs || !gamma || !mixed || h <= 0 || ncols < 1 || ncols > 16) return false;
+    if (!w6 || !kr || !lowh || !rs_x || !rs || !gamma || !mixed || h <= 0 || ncols < 1) return false;
     const unsigned grid = unsigned((h + 7) / 8);
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = std::min(8, ncols - c0);
@@ -404,7 +404,7 @@ bool kq_pair_f32(int fmt, const uint8_t * wa, const void * axa, int rows_a, floa
 
 bool kq_i8h_split(const int8_t * w8, const __half * sc, const __half * xh, __half * lowh, float * inject,
                   int lr, int streams, int k, int ncols, cudaStream_t s) {
-    if (!w8 || !sc || !xh || !lowh || !inject || lr <= 0 || streams <= 0 || k <= 0 || k % 32 || ncols < 1 || ncols > 16)
+    if (!w8 || !sc || !xh || !lowh || !inject || lr <= 0 || streams <= 0 || k <= 0 || k % 32 || ncols < 1)
         return false;
     const int rows = lr + streams;
     const Args a{reinterpret_cast<const uint8_t *>(w8), sc, rows, k, rows, nullptr};
@@ -419,7 +419,7 @@ bool kq_i8h_split(const int8_t * w8, const __half * sc, const __half * xh, __hal
 
 bool kq_i8h_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu, const __half * su, const __half * xh,
                    float * out, __half * out_h, int rows, int k, int ncols, cudaStream_t s) {
-    if (!wg || !sg || !wu || !su || !xh || !out || rows <= 0 || k <= 0 || k % 32 || ncols < 1 || ncols > 16)
+    if (!wg || !sg || !wu || !su || !xh || !out || rows <= 0 || k <= 0 || k % 32 || ncols < 1)
         return false;
     const Args ag{reinterpret_cast<const uint8_t *>(wg), sg, rows, k, rows, nullptr};
     const Args au{reinterpret_cast<const uint8_t *>(wu), su, rows, k, rows, nullptr};

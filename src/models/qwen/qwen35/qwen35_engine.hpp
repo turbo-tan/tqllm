@@ -48,6 +48,7 @@
 #include "dspine.hpp"
 #include "dspine_kernels.cuh"
 #include "kv_compact.cuh"
+#include "compacted_prefix.hpp"
 #include "kv_dense.cuh"
 #include "kv_format.hpp"
 #include "kv_store.hpp"
@@ -99,7 +100,8 @@ MixStaging mix_staging(Basis basis, bool bf16_ba, bool quantized_model);
 namespace tqllm {
 namespace qwen35_detail {
 
-class Qwen35Engine final : public Engine, public ConversationStates, public Readouts {
+class Qwen35Engine final : public Engine, public ConversationStates, public Readouts,
+                           public LoraAdapters, public WeightViews {
 public:
     // `path`: a checkpoint directory (safetensors, BF16), a .gguf file (TQ3_4S / Q6_K / F32), or a mapped folder (exl3).
     // `tp` (--split layer): this process is one rank of a layer split; it loads and runs only its own layers
@@ -166,7 +168,7 @@ public:
             memlog("calibrate");
             // several slots: each keeps its own conversation; on by default there (owner 11-18: race in the competitor's
             // setup, cache on; GB10 32K x 8 shared prefix read nothing again without --prompt-cache on)
-            pc_on = opt.prompt_cache_set ? opt.prompt_cache : (slots > 1 || kv_cmp);
+            pc_on = opt.prompt_cache_set ? opt.prompt_cache : (slots > 1 || cmp_fits);
             if (slots > 1 && !fmt_target) throw std::runtime_error("multiple slots need a quantized GGUF model (verify path)");
             parked.resize(size_t(slots));
             for (int s = 1; s < slots; ++s) {  // allocate slot s in the members, then park it; slot 0 stays active
@@ -218,14 +220,19 @@ public:
         return m;
     }
     size_t placed_head_b = 0, placed_embed_b = 0, placeable_head_b = 0, placeable_embed_b = 0;
-    // TqCache compaction: the next 8K block at cmp_pos is fully in host memory and there are enough recent queries
-    bool kv_idle_pending() const override { return !opt.kv_compact_turn && cmp_pending(); }
+    // TqCache compaction: the next 8K block after the compacted prefix is fully in host memory and there are enough recent queries
+    bool idle_pending() const override { return opt.kv_compact_idle && !opt.kv_compact_turn && cmp_pending(); }
+    void drain_idle() override { if (idle_pending()) cmp_step(); }  // one block, about 0.3 s
     bool cmp_pending() const;
-    bool kv_idle_step() override;
-    void cmp_upload();
+    void cmp_step();
+    void cmp_upload(int64_t end);
     void cmp_reset() {
-        cmp_pos = 0, ring_used = 0;
-        cmp_upload();
+        ring_used = 0;
+        cmp.move(0, [this](int64_t end) { cmp_upload(end); });
+    }
+    void cmp_before(uint32_t pos) {  // a forward writes from pos on: a new request may rewrite the compacted prefix
+        if (int64_t(pos) < cmp.end()) cmp_reset();
+        else cmp.sync([this](int64_t end) { cmp_upload(end); });
     }
     void pc_drop() { pc_live = false, pc_snap = 0, pc_sys = 0, pc_anchor = 0; }
     enum PcBuf { pc_last = 0, pc_system = 1, pc_turn = 2 };  // pc_host, pc_sys_host, pc_anchor_host
@@ -247,9 +254,11 @@ public:
     }
     bool share_kept(const std::vector<uint32_t> & prompt) override { return share_kept(prompt, {}); }
     bool share_kept(const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) override;
+    LoraAdapters * lora() override { return this; }
     int lora_count() const override { return lora_n; }
     void set_lora(const std::vector<float> & scales) override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override { return prefix_reuse(s, prompt, {}); }
+    int64_t prompt_reused() const override { return reused_; }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const override;
     size_t kv_pool_layers() const { return size_t(std::count(cfg.full.begin(), cfg.full.end(), true)); }
 
@@ -325,13 +334,15 @@ private:
     cudaEvent_t kv_fork{}, kv_ready[2]{}, kv_done[2]{};
     int kv_blocks = 0;
     // TqCache compaction (--kv-compact R, opt-in): per attention layer a ring of recent queries and the stand-in rows of
-    // the compacted prefix [0, cmp_pos); attention reads cache positions from cmp_pos and the stand-ins for the rest
+    // the compacted prefix [0, cmp.end()); attention reads cache positions from there and the stand-ins for the rest
     static constexpr int kRing = 256, kCmpBlock = 8192, kCmpWindow = 16384;  // window: newest positions kept exact (device mode)
     uint32_t kv_end = 0;  // end of the positions written so far (device-resident compaction)
     bool kv_cmp = false;
+    bool cmp_fits = false;  // compaction could run on this K/V, wanted or not (the prompt cache default follows it)
     int cmp_layer = -1, ring_used = 0, ring_end = 0;  // the ring is written at position % kRing; newest row before ring_end
     std::vector<int> cmp_r;  // per attention layer; the middle ones lose most to compaction and keep twice the rows
-    int64_t cmp_pos = 0, cmp_max = 0;  // cmp_max: positions the stand-in buffers can cover
+    tqllm::CompactedPrefix cmp;
+    int64_t cmp_max = 0;  // positions the stand-in buffers can cover
     // Prompt reuse (per slot, swapped with it): the cache holds pc_seq. With pc_live the recurrent state is at pc_seq.size(); pc_host
     // holds the state at pc_snap, a prefill chunk boundary kTail tokens before the last prompt's end, for a prompt that
     // shares only that much (a chat template re-renders the previous answer without its think tags).
@@ -339,6 +350,7 @@ private:
     static constexpr uint32_t kSysKeep = 4096;  // a system message this long keeps its own state (kept_state_sys)
     static constexpr uint32_t kSysReadout = 1024;  // one-token requests: a system message this long keeps its state
     bool pc_on = false, pc_live = false;
+    int64_t reused_ = -1;  // prompt_reused()
     uint32_t pc_snap = 0;
     std::vector<uint32_t> pc_seq; std::vector<ImageSpanKey> pc_imgs;
     std::unique_ptr<HostBuf> pc_host;
@@ -942,6 +954,7 @@ private:
     static const Mat * target_mat(const Layer & L, const LoraTarget & tg);  // qwen35_load.cpp
     // the target of a layer tensor "blk.N.<kind>.weight" in the loaded layers (layer -1: not a layer matrix name)
     LoraTarget layer_target(const std::string & name, int & l) const;
+    const WeightViews * weight_views() const override { return this; }
     bool weight_view(const std::string & name, WeightView & out) const override;
     // the GDN output norm of the columns [col0, col0 + n) of one slot (its mode's own norm when it runs it)
     const float * gnorm_sel(const Layer & L, int slot) const {

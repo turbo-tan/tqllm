@@ -63,7 +63,7 @@ void hf_map_dflash2(const HfFolder & h, GgufFile & f) {
     const double hidden = req_num(h.config(), "hidden_size");
     const double heads = req_num(h.config(), "num_attention_heads");
     const double head_dim = opt_num(h.config(), "head_dim", hidden / heads);
-    const int nl = int(req_num(h.config(), "num_hidden_layers"));
+    const int nl = hf_whole(req_num(h.config(), "num_hidden_layers"), "num_hidden_layers");
 
     double rope_theta = opt_num(h.config(), "rope_theta", 10000.0);
     if (const Json * rp = h.section("rope_parameters")) {
