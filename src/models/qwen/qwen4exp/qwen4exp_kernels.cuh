@@ -48,7 +48,7 @@ void hc_mean_bf16(const float * x, int n, int streams, int hidden, __nv_bfloat16
 void hc_mean_bf16(const __nv_bfloat16 * x, int n, int streams, int hidden, __nv_bfloat16 * y, int64_t y_stride, cudaStream_t);
 // hc_combine (out of place) followed by hc_norm_bf16 on its output in one launch: bit-identical to the pair
 void hc_combine_norm_bf16(const float * residual, const float * block_out, const float * inject_logits, const float * gamma, float * combined,
-                          float * normalized, __nv_bfloat16 * normalized_bf16, int hidden, int streams, int tokens, float epsilon, cudaStream_t);
+                          float * normalized, __nv_bfloat16 * normalized_bf16, int hidden, int streams, int tokens, float epsilon, cudaStream_t, __half * normalized_h = nullptr);
 void hc_combine_norm(const float * residual, const float * block, const float * inject, const float * gamma, float * combined, float * normed,
                      int h, int c, int n, float eps, cudaStream_t s);
 void hc_norm(const float * residual, const float * gamma, float * normalized,
@@ -57,9 +57,10 @@ void hc_low_silu(float * low_rank, int count, int streams, cudaStream_t);
 // rows [n][ld] of the stacked down + inject GEMM -> FP16 silu(low / streams) [n][low] (= hc_low_silu then the conversion)
 // and inject [n][streams] (columns low .. low + streams)
 void hc_low_split_h(const float * stacked, int ld, int low, int streams, __half * low_h, float * inject, int n, cudaStream_t);
-// _bf16 variants: the same results plus their BF16 images (bit-identical to f32_to_bf16 of the f32 outputs)
+// _bf16 variants: the same results plus their BF16 images (bit-identical to f32_to_bf16 of the f32 outputs); normalized_h: their FP16
+// image too, or instead (normalized_bf16 null)
 void hc_norm_bf16(const float * residual, const float * gamma, float * normalized, __nv_bfloat16 * normalized_bf16,
-                  int hidden, int streams, int tokens, float eps, cudaStream_t);
+                  int hidden, int streams, int tokens, float eps, cudaStream_t, __half * normalized_h = nullptr);
 void hc_low_silu_bf16(float * low_rank, __nv_bfloat16 * low_rank_bf16, int count, int streams, cudaStream_t);
 // _rs variants: the norm keeps only its row scale (rs [tokens * streams]) and BF16 image; the mix recomputes the normalized
 // value from (residual, rs, gamma) exactly as hc_norm does, so hc_mix_rs == hc_mix(hc_norm(...)) bit for bit
@@ -98,7 +99,7 @@ void hc_mix_rs_h(const __nv_bfloat16 * residual, const float * rs, const float *
 void hc_up_mix_rs_h(const __half * up_w, const __half * lowh, const __nv_bfloat16 * residual, const float * rs, const float * gamma,
                     int h, int c, int lr, int n, __half * outh, __nv_bfloat16 * outb, cudaStream_t);
 void hc_mix(const float * normalized, const float * gate_logits, float * mixed,
-             int hidden, int streams, int tokens, cudaStream_t);
+             int hidden, int streams, int tokens, cudaStream_t, __half * mixed_h = nullptr);
 // Decode blocks (1-8 rows) on BF16 mixer weights, bit-identical to the launches they replace (tests/glue_fuse.cu):
 // the down projection with hc_low_silu_bf16 on its rows and the inject projection, both on the norm's BF16 image, in one
 // launch (fn_gemv_bf16x_tokens' block-per-row shapes only; false: not taken, nothing launched)

@@ -200,6 +200,10 @@ struct Engine {
     virtual uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) const {
         return images.empty() ? prefix_reuse(s, p) : 0;
     }
+    // prompt tokens the last spec_begin / spec_prefill_begin really took from a kept state; -1: not reported. prefix_reuse
+    // is the forecast: an engine that can still read the whole prompt again after it (no memory to grow the kept K/V)
+    // reports here.
+    virtual int64_t prompt_reused() const { return -1; }
     // The active slot (after select_slot) lends a copy of its kept prompt state that covers most of `prompt` to the park,
     // where every slot can resume from it and it stays for the next (tqserve share_source). false: nothing kept, or no park.
     virtual bool share_kept(const std::vector<uint32_t> & prompt) { (void) prompt; return false; }

@@ -181,6 +181,7 @@ inline void split_muse_channels_impl(const tqllm::Tokenizer & tokenizer, const R
     if (const size_t p = muse_find_earliest_stop(result.text, req.stop); p != std::string::npos) {
         result.text.resize(p);
         result.finish_reason = "stop";
+        result.at_stop_text = true;
     }
     result.text = muse_trim(result.text);
 }

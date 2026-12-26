@@ -145,9 +145,77 @@ constexpr bool v2_use_dense_wide128(int tokens, bool has_ampere_mma) noexcept {
     return has_ampere_mma && tokens >= 64;
 }
 
-constexpr bool v2_use_grouped_wide128(int64_t exact_active, int64_t exact_tiles128,
-                                      bool has_ampere_mma) noexcept {
-    return has_ampere_mma && exact_tiles128 > 0 && exact_active >= exact_tiles128 * 48;
+// Per-slot hybrid wide128/narrow32 tile split for grouped prefill (sm_80+ Ampere+):
+// full 128-col chunks and tails > 64 go to wide128 (>= 3x weight reuse), while small slots
+// or tails in [1, 64] go to 1 or 2 narrow32 tiles (4 CTAs/SM). Note: wide + narrow <= ceil(count / 32).
+struct V2GroupedTileSplit {
+    int64_t wide = 0;
+    int64_t narrow = 0;
+    int64_t wide_active = 0;
+};
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr V2GroupedTileSplit v2_split_slot_tiles(int64_t count, bool allow_wide128) noexcept {
+    if (count <= 0) return {};
+    if (!allow_wide128) return {0, (count - 1) / 32 + 1, 0};
+    const int64_t full = count / 128;
+    const int64_t rem = count & 127;
+    if (rem == 0) return {full, 0, count};
+    if (rem > 64) return {full + 1, 0, count};
+    return {full, (rem + 31) / 32, full * 128};
+}
+
+struct V2GroupedTileStats {
+    int64_t exact_active = 0;
+    int64_t exact_tiles32 = 0;
+    int64_t exact_tiles128 = 0;
+    int64_t hybrid_wide_tiles = 0;
+    int64_t hybrid_wide_active = 0;
+    int64_t hybrid_narrow_tiles = 0;
+
+    constexpr void add_slot(int64_t count, bool allow_wide128) noexcept {
+        if (count <= 0) return;
+        exact_active += count;
+        exact_tiles32 += (count - 1) / 32 + 1;
+        exact_tiles128 += (count - 1) / 128 + 1;
+        if (allow_wide128) {
+            const auto sp = v2_split_slot_tiles(count, true);
+            hybrid_wide_tiles += sp.wide;
+            hybrid_wide_active += sp.wide_active;
+            hybrid_narrow_tiles += sp.narrow;
+        }
+    }
+};
+
+enum class V2GroupedMode : uint8_t {
+    Narrow32 = 0,
+    Wide128 = 1,
+    Hybrid = 2,
+};
+
+// Choose single-kernel Wide128, single-kernel Narrow32, or Hybrid (Wide128 + Narrow32) grouped prefill.
+// Hybrid fires only when both halves fill enough CTAs (`min(wide, narrow) * row_blocks >= 512`) so two
+// launches never pay a serial wave-tail penalty (e.g. small row_blocks=12 down projections), and when
+// the wide half averages > 64 tokens/tile. Otherwise pick Wide128 only when 32-col needs >= 3x as many
+// tiles and wide128 averages > 64 tokens/tile (tails > 64 and well-filled full shapes; short tails <= 64
+// and mixed low-row-block down projections stay on Narrow32). All comparisons are signed-int64 overflow-free.
+constexpr V2GroupedMode v2_plan_grouped_mode(const V2GroupedTileStats & st, int row_blocks,
+                                             bool has_wide128) noexcept {
+    if (!has_wide128 || st.exact_tiles128 <= 0 || row_blocks <= 0) return V2GroupedMode::Narrow32;
+    const int64_t min_half =
+        st.hybrid_wide_tiles < st.hybrid_narrow_tiles ? st.hybrid_wide_tiles : st.hybrid_narrow_tiles;
+    if (min_half > 0 && (min_half >= 512 || min_half * int64_t(row_blocks) >= 512) &&
+        st.hybrid_wide_active >= 0 && st.hybrid_wide_active / 65 >= st.hybrid_wide_tiles) {
+        return V2GroupedMode::Hybrid;
+    }
+    const int64_t t128 = st.exact_tiles128;
+    if (st.exact_tiles32 >= 0 && st.exact_tiles32 / 3 >= t128 &&
+        st.exact_active >= 0 && st.exact_active / 65 >= t128) {
+        return V2GroupedMode::Wide128;
+    }
+    return V2GroupedMode::Narrow32;
 }
 
 constexpr size_t v2_exact_workspace_bytes(int rows, int cols, int n, bool has_shared_act,

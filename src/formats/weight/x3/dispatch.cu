@@ -1,9 +1,11 @@
 // dispatch.cu: the X3 codec dispatch table and element-wise cast helpers. Kernel-family instantiations live in
-// x3_legacy_gemv.cu, x3_reconstruct.cu, x3_window.cu, and x3_moe_window.cu (AGENTS.md rule 12).
+// x3_legacy_gemv.cu, x3_reconstruct.cu, x3_window.cu, x3_moe_window.cu, x3_pmoe_wide.cu, and x3_pmoe_wide128.cu
+// (AGENTS.md rule 12).
 #include "x3_dispatch_internal.cuh"
 #include "x3.cuh"
 #include "x3_record.hpp"
 #include "debug.hpp"
+#include "device_caps.hpp"
 
 namespace tqllm {
 namespace x3 {
@@ -16,21 +18,17 @@ bool x3_use_x3v() {
 
 template <int KH>
 constexpr X3Codec mul1_row(const char* name) {
+    X3Codec c{X3_CODEC_MUL1, 8 * KH, name, true, KH != 2,
+              &x3_mul1_gemv<KH>, &x3_mul1_dequant<KH>, &x3_mul1_dequant_rows<KH>,
+              &x3_mul1_dequant_rows_range<KH>, &x3_mul1_dequant_rows_i8<KH>, &x3_mul1_ws_bytes<KH>,
+              nullptr, nullptr,  // dense K1.0 stays on the f32 path
+              &x3_mul1_moe<KH>, &x3_mul1_moe_warm<KH>, &x3_mul1_moe_preflight<KH>,
+              &x3_mul1_pmoe<KH>, &x3_mul1_pmoe_wide<KH>, &x3_mul1_pmoe_wide128<KH>};
     if constexpr (KH != 2) {
-        return {X3_CODEC_MUL1, 8 * KH, name, true, true,
-                &x3_mul1_gemv<KH>, &x3_mul1_dequant<KH>, &x3_mul1_dequant_rows<KH>,
-                &x3_mul1_dequant_rows_range<KH>, &x3_mul1_dequant_rows_i8<KH>, &x3_mul1_ws_bytes<KH>,
-                &x3_mul1_window<KH>, &x3_mul1_window_f32<KH>,
-                &x3_mul1_moe<KH>, &x3_mul1_moe_warm<KH>, &x3_mul1_moe_preflight<KH>,
-                &x3_mul1_pmoe<KH>, &x3_mul1_pmoe_wide<KH>};
-    } else {
-        return {X3_CODEC_MUL1, 8 * KH, name, true, false,
-                &x3_mul1_gemv<KH>, &x3_mul1_dequant<KH>, &x3_mul1_dequant_rows<KH>,
-                &x3_mul1_dequant_rows_range<KH>, &x3_mul1_dequant_rows_i8<KH>, &x3_mul1_ws_bytes<KH>,
-                nullptr, nullptr,  // dense K1.0 stays on the f32 path
-                &x3_mul1_moe<KH>, &x3_mul1_moe_warm<KH>, &x3_mul1_moe_preflight<KH>,
-                &x3_mul1_pmoe<KH>, &x3_mul1_pmoe_wide<KH>};
+        c.window = &x3_mul1_window<KH>;
+        c.window_f32 = &x3_mul1_window_f32<KH>;
     }
+    return c;
 }
 
 const X3Codec kTable[] = {
@@ -40,7 +38,7 @@ const X3Codec kTable[] = {
     {2, 128, "testscalar-K8.0", false, true,
      &x3_testscalar_gemv, &x3_testscalar_dequant, &x3_testscalar_dequant_rows,
      &x3_testscalar_dequant_rows_range, &x3_testscalar_dequant_rows_i8, &x3_testscalar_ws_bytes,
-     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr},
+     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr},
 };
 
 __global__ void x3_cast_h_f32_kernel(const half* __restrict__ src, float* __restrict__ dst, int n) {
@@ -58,7 +56,7 @@ __global__ void x3_copy_strided_kernel(const float* __restrict__ src, __nv_bfloa
 
 }  // namespace
 
-bool x3_window_enabled() { return !x3_use_x3v(); }
+bool x3_window_enabled() { return tqllm::has_mma_m16n8() && !x3_use_x3v(); }
 
 const X3Codec* x3_codec_table(int& count) {
     count = int(sizeof(kTable) / sizeof(kTable[0]));

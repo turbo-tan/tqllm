@@ -6,6 +6,7 @@
 #include "decode_rules.hpp"
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -188,6 +189,50 @@ int main() {
     expect(!hc_row_scales_h(512, true, false), "CPU-side projections need the fp32 rows");
     expect(!hc_row_scales_only(512, true, false), "non-BF16 inject needs the fp32 rows");
 
+    //    A quantised mixer whose file merges down and inject (UD-IQ4_XS) takes one path at every width: 8 rows and 9 rows took two,
+    //    whose norms and sums differ in the last bits. Rows the engine stacks keep the bits of the separate launches.
+    for (int n = 1; n <= 64; ++n) {
+        expect(hc_merged_rows(n, 1, true), "merged in the file: one path for 1 to 64 rows");
+        expect(!hc_merged_rows(n, 1, false) && !hc_merged_rows(n, 4, false), "stacked by the engine: the separate launches' bits");
+    }
+
+    //    Copies of a Q5_K head: only in room the memory plan does not need
+    expect(head_copies_fit(1000, 400, 500, 100) && !head_copies_fit(999, 400, 500, 100), "head copies and their scratch stay out of the plan's keep");
+    expect(!head_copies_fit(1000, 0, 1, 1) && !head_copies_fit(300, 400, 0, 0), "no plan, or no room above it: no head copies");
+    //    ... whose build needs a block's rows, codes and scales and the tiling's second copy of the block, not of the whole head
+    expect(head_build_scratch(248320, 2048, 1408) == size_t(32768) * (1408 + 2048 + 256 + 1024), "the head build's scratch counts the tiling");
+    expect(head_build_scratch(100, 2048, 1408) == size_t(100) * 4736 && kHeadBuildRows % 16 == 0, "a short head: one block");
+    //    ... and a copy that finds no room is left out; other errors stay errors
+    const auto failing = [](const char * why) { return [why]() -> std::unique_ptr<int> { throw std::runtime_error(why); }; };
+    int cleared = 0; const auto clear = [&] { ++cleared; };
+    expect(*head_copy_or_none([] { return std::make_unique<int>(3); }, clear) == 3 && cleared == 0, "a head copy that fits is used");
+    expect(!head_copy_or_none(failing("tile_expert_rows_device: out of memory"), clear) && cleared == 1, "no room for a head copy: go on without it, no error left behind");
+    bool thrown = false;
+    try { head_copy_or_none(failing("invalid device ordinal"), clear); } catch (const std::runtime_error &) { thrown = true; }
+    expect(thrown, "another error is not hidden");
+    //    A request may keep more free than the load did (after a long prompt): the larger reserve decides
+    expect(head_copy_keep(1000, 3000) == 3000 && head_copy_keep(3000, 1000) == 3000 && head_copy_keep(0, 0) == 0, "the larger of the two reserves counts");
+    expect(head_copies_fit(5000, head_copy_keep(1000, 0), 2000, 500) && !head_copies_fit(5000, head_copy_keep(1000, 3000), 2000, 500),
+           "copies that fit beside the load's reserve do not fit beside a request's larger one");
+    //    --exact on: a Q5_K head runs whole, because the right token can stand outside the 16 candidates
+    expect(!head_shortlist_ok(true, true) && head_shortlist_ok(true, false) && head_shortlist_ok(false, true) && head_shortlist_ok(false, false), "Q5_K head and --exact on: no shortlist");
+    //    ... but the copies the drafts read stay: drafts are checked
+    const auto copies = [](bool q5, bool exact, bool drafts, bool vocab) { const auto c = head_copies(q5, exact, drafts, vocab); return int(c.choose) * 100 + int(c.whole) * 10 + int(c.shortlist); };
+    expect(copies(true, true, true, true) == 1 && copies(true, true, true, false) == 10 && copies(true, true, false, true) == 0, "Q5_K, exact on: only what the drafts read");
+    expect(copies(true, false, true, true) == 101 && copies(true, false, true, false) == 110 && copies(true, false, false, true) == 100, "Q5_K, exact off: the choice and the drafts");
+    expect(copies(false, true, true, true) == 101 && copies(false, true, false, false) == 100, "Q6_K: the same in both modes");
+    //    ... no whole 4-bit copy that nobody reads: with a draft vocabulary the drafts read the shortlist's
+    //    Without a drafter the room asked for is that of the copy that gets built (TQFN_VERIFY_HEAD=u4h: the 4-bit one)
+    const auto one = [](bool q5, bool exact, bool k3) { const auto c = verify_head_copy(q5, exact, k3); return int(c.choose) * 100 + int(c.whole) * 10 + int(c.shortlist); };
+    expect(one(true, false, true) == 100 && one(true, false, false) == 10 && one(true, true, true) == 0 && one(true, true, false) == 0, "one copy, the kind that is built");
+    //    --split layer, several sequences: a copy on one rank only would pick other tokens there
+    expect(head_choice_agreed(2, 2) && head_choice_agreed(0, 0) && !head_choice_agreed(0, 2) && !head_choice_agreed(1, 2), "the ranks choose from the same copy or from none");
+
+    //    Mixer rows of two tensors in one launch: only where each row keeps its own sums
+    expect(mixer_rows_join(1, 256, false) && mixer_rows_join(64, 256, false) && !mixer_rows_join(65, 256, false) && !mixer_rows_join(0, 256, false), "1 to 64 rows join");
+    expect(!mixer_rows_join(1, 256, true) && mixer_rows_join(2, 256, true), "one row that picks its kernel by the row count stays apart");
+    expect(mixer_rows_join(15, 16, false) && !mixer_rows_join(16, 16, false) && !mixer_rows_join(64, 16, false) && mixer_rows_join(64, 0, false), "from --dense-min on, the dense GEMM keeps the two matrices apart");
+
     // 8. expert slots from free memory (manifest slots=auto). RTX 3090, Flash-Next IQ4_XS on 10-18: one slot of every
     //    layer is 121.9 MB (14625 MB of banks at 120 slots); with the banks released ~17.3 GB were free and a 33K context
     //    needs ~0.6 GB (state) + 0.5 GB (decode reserve). The fixed manifest's 112 slots left 3.5 GB unused.
@@ -363,6 +408,44 @@ int main() {
                 all = all && free == start.need - taken;
                 const auto again = prefill_choice_in_hand(q4, tune_8g, tokens, room_in_hand(q4, free, mtp_b).room, mtp_b, 16384, 2048, 2048);
                 smaller = smaller && again.chunk < start.chunk && again.need > 0 && !refused(again.need, free);
+            }
+            {   // #542: four slots of 16K, nothing else running, a 13,973-token prompt 3, 63 and 103 MB short ("5607 MB needed,
+                // 5604 MB free after releasing 40 banks") ended with HTTP 500: the second plan was for one slot only
+                const auto tune_np4 = [&](int chunk, int block) {
+                    PrefillTuning t = tune_49k(chunk, block);
+                    t.context_bytes = prefill_context_bytes(16384, block, 11, 2, 256, 128);
+                    return t;
+                };
+                const size_t need = prefill_plan(q4, tune_np4(8192, 2048), 13973, 0).need;
+                bool fits = true;
+                for (const size_t miss : {3 * MB, 63 * MB, 103 * MB}) {
+                    const size_t free = refused(need, need - miss);
+                    const auto small = prefill_choice_in_hand(q4, tune_np4, 13973, room_in_hand(q4, free, mtp_b).room, mtp_b, 16384, 2048, 2048);
+                    fits = fits && free && small.need > 0 && !refused(small.need, free) && (small.chunk < 8192 || small.block < 2048);
+                }
+                expect(fits, "#542: a plan a few MB short has a smaller one that fits");
+                // the first plan itself: chunk fitted with a small block, then planned with the turn grid's 2048
+                bool over = false, first = true;
+                for (const size_t miss : {1 * MB, 60 * MB, 300 * MB, 1500 * MB}) {
+                    const size_t room = need - mtp_b - miss;
+                    const auto pick = prefill_choice(q4, tune_np4, 13973, room, mtp_b, 0, 16384, 2048, 2048);
+                    const auto asks = [&](int chunk, int block = 2048) { return prefill_plan(q4, tune_np4(chunk, block), 13973, 0).need; };
+                    const int chunk = chunk_for_block(q4, tune_np4, 13973, room, mtp_b, pick.chunk, 2048, 2048);
+                    over = over || (pick.block < 2048 && asks(pick.chunk) > room + mtp_b);
+                    first = first && (chunk != 0) == (miss < 1500 * MB) && chunk <= pick.chunk &&  // 1500 MB short: the fitted pair stays
+                            (chunk ? asks(chunk) : asks(pick.chunk, pick.block)) <= room + mtp_b;
+                }
+                expect(over, "#542: the chunk fitted with a smaller block does not fit with the grid's");
+                expect(first, "#542: the chunk is fitted again with the grid's block, before a bank is lent");
+                expect(chunk_for_block(q4, tune_np4, 13973, need - mtp_b, mtp_b, 8192, 2048, 2048) == 8192 &&
+                           chunk_for_block(q4, tune_np4, 13973, 100 * MB, mtp_b, 8192, 2048, 2048) == 0,
+                       "#542: a chunk that fits stays; none is named when none fits");
+                expect(chunk_for_block(q4, tune_np4, 7014, 100 * MB, mtp_b, 7168, 2048, 2048) == 7168,
+                       "#542: a prompt that one chunk holds is not split");
+                expect(plan_again_in_hand(0, false, false), "#542: with four slots and nothing else running a short plan is made again");
+                expect(plan_again_in_hand(0, false, false) && !plan_again_in_hand(1, false, false) && !plan_again_in_hand(0, true, false) &&
+                           !plan_again_in_hand(0, false, true),
+                       "in hand: not beside running requests (they are waited for), not split over two cards, not with an expert helper");
             }
             // every later step of the plan (the groups of chunks run layer by layer) asks for the same room, the MTP bank on top
             expect(room_in_hand(q4, 4797 * MB, 104 * MB, 104 * MB).room + prefill_scratch_bytes(q4, 0) == 4797 * MB &&

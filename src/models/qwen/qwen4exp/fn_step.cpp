@@ -1,5 +1,6 @@
 // Flash-Next model step: host prep of a chunk, the per-layer pass over a chunk or a batched step, speculative accept.
 #include "fn_model.hpp"
+#include "reply_step.hpp"
 #include "debug.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -88,17 +89,17 @@ namespace {
 std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<int> & tokens, const std::vector<int> * next,
                                          const std::vector<int> & parents, const std::vector<int> & depths,
                                          DecodeModel::HostPrep * prepared = nullptr, bool greedy_head = false,
-                                         int run_passes = -1);
+                                         int run_passes = -1, float sample_temp = 0.f, int sample_topk = 0);
 void accept_impl(DecodeModel & self, int m, bool force_replay, bool append_qsa = false, cudaStream_t st = cudaStreamPerThread);
 }  // namespace
 
 std::unique_ptr<Device<float>> DecodeModel::step(const std::vector<int> & tokens, const std::vector<int> * next,
-                                                 HostPrep * prepared, bool greedy_head, int run_passes) {
-    return step_impl(*this, tokens, next, {}, {}, prepared, greedy_head, run_passes);
+                                                 HostPrep * prepared, bool greedy_head, int run_passes, float sample_temp, int sample_topk) {
+    return step_impl(*this, tokens, next, {}, {}, prepared, greedy_head, run_passes, sample_temp, sample_topk);
 }
 
 std::unique_ptr<Device<float>> DecodeModel::step_tree(const std::vector<int> & tokens, const std::vector<int> & parents,
-                                                      const std::vector<int> & depths, bool greedy_head) {
+                                                      const std::vector<int> & depths, bool greedy_head, float sample_temp, int sample_topk) {
     require(parents.size() == tokens.size() && depths.size() == tokens.size(), "step_tree: mismatched vector lengths");
     require(!tokens.empty() && int(tokens.size()) <= FullStepGraphs::kMaxN, "step_tree: invalid token count");
     require(parents[0] == -1 && depths[0] == 0,
@@ -107,13 +108,13 @@ std::unique_ptr<Device<float>> DecodeModel::step_tree(const std::vector<int> & t
     for (int i = 1; i < int(tokens.size()); ++i)
         require(parents[size_t(i)] >= 0 && parents[size_t(i)] < i && depths[size_t(i)] == depths[size_t(parents[size_t(i)])] + 1,
                 "step_tree: invalid tree parent/depth");
-    return step_impl(*this, tokens, nullptr, parents, depths, nullptr, greedy_head);
+    return step_impl(*this, tokens, nullptr, parents, depths, nullptr, greedy_head, -1, sample_temp, sample_topk);
 }
 
 namespace {
 std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<int> & tokens, const std::vector<int> * next,
                                          const std::vector<int> & parents, const std::vector<int> & depths,
-                                         DecodeModel::HostPrep * prepared, bool greedy_head, int run_passes) {
+                                         DecodeModel::HostPrep * prepared, bool greedy_head, int run_passes, float sample_temp, int sample_topk) {
     const auto & cp = self.cp; const auto & c = self.c;
     const int h = self.h, width = self.width;
     const bool looped = self.loop_on();
@@ -135,6 +136,8 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
     auto & cap_layers = self.cap_layers; auto & cap_out = self.cap_out; auto & cap_next_attn_mix = self.cap_next_attn_mix;
     self.join_accept();
     self.last_step_head_done = false;
+    self.last_step_sample_head_done = false;
+    self.last_step_sample_topk = 0;
     const int n = int(tokens.size());
     if (spec && n > DecodeModel::FullStepGraphs::kMaxN) {
         full_graphs.clear();
@@ -216,7 +219,9 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
     // Static full-step CUDA graph: 1 graph across this rank's trunk layers (+ output HC norm/mix + greedy head on the head rank).
     const int emb_tag = (prep.embedding.empty() ? 1 : 0) | (use_gpu_ple ? 2 : 0);
     const int loop_tag = do_loop ? target_passes : 1;
-    const int warm_tag = (n > 1 ? 2 : 1) | ((position + n > sparse_from ? 1 : 0) << 2) | (emb_tag << 3) | ((tree_mode ? 1 : 0) << 5) | ((greedy_head ? 1 : 0) << 6) | ((loop_tag & 7) << 7) | ((spec ? 1 : 0) << 10);
+    const bool sampled_head = fg_has_head && !greedy_head && sample_temp > 0.f;
+    const int warm_tag = tqllm::flashnext::full_step_warm_tag(
+        n, position + n > sparse_from, emb_tag, tree_mode, greedy_head, sampled_head, loop_tag, spec);
     if (!tqllm::flashnext::eager_graph_debug() && !full_graphs.disabled() && n >= 1 && n <= DecodeModel::FullStepGraphs::kMaxN && g_arena && !g_persistent && !cp.rt.hot_map &&
         (!cp.run.split || split_full_graph) && !keep_embeddings && !dumping &&
         position > 0 && position + n <= kv_capacity) {
@@ -312,7 +317,9 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
             for (int ql : qsa_layers)
                 if (ql >= fg_lo && ql < fg_hi && att[size_t(ql)].k && att[size_t(ql)].v && (att[size_t(ql)].k->any_host() || att[size_t(ql)].v->any_host())) make_host_gather(cp, ql);
             // Keep sparse vs dense topology split cleanly at sparse_from
-            const int mode_tag = (position + n > sparse_from ? 1 : 0) | ((tree_mode ? 1 : 0) << 1) | (((fg_has_head && greedy_head) ? 1 : 0) << 2) | ((spec ? 1 : 0) << 3);
+            const int mode_tag = (position + n > sparse_from ? 1 : 0) | ((tree_mode ? 1 : 0) << 1) |
+                                 (((fg_has_head && greedy_head) ? 1 : 0) << 2) | ((spec ? 1 : 0) << 3) |
+                                 ((sampled_head ? 1 : 0) << 4);
             // every recurrent layer's current state / history buffer (their swaps need not be in step across a prefill: a graph
             // kept from an earlier request must match each layer's parity, not only the first layer's)
             uintptr_t rec_sig = 0;
@@ -322,7 +329,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                     rec_sig = rec_sig * 1000003u ^ (uintptr_t(rec[size_t(sl)].state->p) + 0x9e3779b97f4a7c15ULL * uintptr_t(rec[size_t(sl)].history->p));
             }
             const DecodeModel::FullStepGraphs::Key gkey{
-                n, (pos_bucket << 10) | ((loop_tag & 15) << 6) | (emb_tag << 4) | (mode_tag & 15),
+                n, (pos_bucket << 11) | ((loop_tag & 15) << 7) | (emb_tag << 5) | (mode_tag & 31),
                 rec0 >= 0 ? uintptr_t(rec[rec0].state->p) : uintptr_t(0), rec_sig};
             auto stage_step_inputs = [&] {
                 *full_graphs.h_pos_ptr() = position;
@@ -348,6 +355,13 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                     if (tree_mode) self.think_tracker.eval_tree(tokens.data(), parents.data(), n, full_graphs.h_think_mask, true);
                     else self.think_tracker.eval(tokens.data(), n, full_graphs.h_think_mask, false, true);
                     ck(cudaMemcpyAsync(full_graphs.d_think_mask->p, full_graphs.h_think_mask, size_t(n) * sizeof(uint8_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
+                }
+                if (sampled_head && full_graphs.h_sample_params && full_graphs.d_sample_params) {
+                    const int kw = (sample_topk > 0 && sample_topk <= DecodeModel::FullStepGraphs::kSampleTopkMax) ? sample_topk : 0;
+                    full_graphs.h_sample_params[0] = 1.f / sample_temp;
+                    full_graphs.h_sample_params[1] = std::log(1e-7f) * sample_temp;
+                    full_graphs.h_sample_params[2] = float(kw);
+                    ck(cudaMemcpyAsync(full_graphs.d_sample_params->p, full_graphs.h_sample_params, 3 * sizeof(float), cudaMemcpyHostToDevice, cudaStreamPerThread));
                 }
             };
             const size_t hop_bytes = size_t(n) * size_t(width) * sizeof(float);
@@ -379,6 +393,8 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
             };
             auto finish_graph_step = [&] {
                 self.last_step_head_done = fg_has_head && greedy_head;
+                self.last_step_sample_head_done = sampled_head;
+                self.last_step_sample_topk = (sampled_head && sample_topk > 0 && sample_topk <= DecodeModel::FullStepGraphs::kSampleTopkMax) ? sample_topk : 0;
                 if (do_loop && !tree_mode) {
                     uint8_t dummy[DecodeModel::FullStepGraphs::kMaxN];
                     self.think_tracker.eval(tokens.data(), n, full_graphs.h_think_mask ? full_graphs.h_think_mask : dummy, true, true);
@@ -424,16 +440,34 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                 if (!full_graphs.out) full_graphs.out = std::make_unique<Device<float>>(size_t(DecodeModel::FullStepGraphs::kMaxN) * h);
                 if (!full_graphs.res0) full_graphs.res0 = std::make_unique<Device<float>>(size_t(DecodeModel::FullStepGraphs::kMaxN) * width);
                 full_graphs.ensure_step_in();
-                if (fg_has_head && (spec || greedy_head)) {
+                if (fg_has_head && (spec || greedy_head || sampled_head)) {
+                    const size_t V = size_t(cp.vocab_rows());  // ensures head_resident() is uploaded before capture
                     if (!full_graphs.head_in) full_graphs.head_in = std::make_unique<Device<__half>>(size_t(DecodeModel::FullStepGraphs::kMaxN) * h);
-                    if (!full_graphs.d_verify_ids) full_graphs.d_verify_ids = std::make_unique<Device<uint32_t>>(DecodeModel::FullStepGraphs::kMaxN);
-                    if (!full_graphs.h_verify_ids) ck(cudaHostAlloc(&full_graphs.h_verify_ids, size_t(DecodeModel::FullStepGraphs::kMaxN) * sizeof(uint32_t), cudaHostAllocDefault));
-                    if (cp.head_argmax_uses_topk16()) {
-                        const size_t scr_f = (tqllm_cuda::u4h_topk16_scratch_bytes(DecodeModel::FullStepGraphs::kMaxN) + 3) / 4;
-                        if (!full_graphs.head_scr || full_graphs.head_scr->count < scr_f) full_graphs.head_scr = std::make_unique<Device<float>>(scr_f);
-                    } else {
-                        if (!full_graphs.head_out) full_graphs.head_out = std::make_unique<Device<float>>(size_t(DecodeModel::FullStepGraphs::kMaxN) * size_t(cp.vocab_rows()));
-                        if (!full_graphs.head_arg_scr) full_graphs.head_arg_scr = std::make_unique<Device<uint32_t>>(size_t(DecodeModel::FullStepGraphs::kMaxN) * 128 * 2);
+                    if (spec || greedy_head) {
+                        if (!full_graphs.d_verify_ids) full_graphs.d_verify_ids = std::make_unique<Device<uint32_t>>(DecodeModel::FullStepGraphs::kMaxN);
+                        if (!full_graphs.h_verify_ids) ck(cudaHostAlloc(&full_graphs.h_verify_ids, size_t(DecodeModel::FullStepGraphs::kMaxN) * sizeof(uint32_t), cudaHostAllocDefault));
+                        if (cp.head_argmax_uses_topk16()) {
+                            const size_t scr_f = (tqllm_cuda::u4h_topk16_scratch_bytes(DecodeModel::FullStepGraphs::kMaxN) + 3) / 4;
+                            if (!full_graphs.head_scr || full_graphs.head_scr->count < scr_f) full_graphs.head_scr = std::make_unique<Device<float>>(scr_f);
+                        } else {
+                            if (!full_graphs.head_out) full_graphs.head_out = std::make_unique<Device<float>>(size_t(DecodeModel::FullStepGraphs::kMaxN) * V);
+                            if (!full_graphs.head_arg_scr) full_graphs.head_arg_scr = std::make_unique<Device<uint32_t>>(size_t(DecodeModel::FullStepGraphs::kMaxN) * 128 * 2);
+                        }
+                    }
+                    if (sampled_head) {
+                        if (!full_graphs.head_out) full_graphs.head_out = std::make_unique<Device<float>>(size_t(DecodeModel::FullStepGraphs::kMaxN) * V);
+                        if (!full_graphs.d_sample_params) full_graphs.d_sample_params = std::make_unique<Device<float>>(3);
+                        if (!full_graphs.d_filter_rmax) full_graphs.d_filter_rmax = std::make_unique<Device<int>>(DecodeModel::FullStepGraphs::kMaxN);
+                        if (!full_graphs.d_filter_cnt) full_graphs.d_filter_cnt = std::make_unique<Device<int>>(DecodeModel::FullStepGraphs::kMaxN);
+                        if (!full_graphs.d_filter_cand) full_graphs.d_filter_cand = std::make_unique<Device<tqllm_cuda::FilterCand>>(
+                            size_t(DecodeModel::FullStepGraphs::kMaxN) * size_t(DecodeModel::FullStepGraphs::kSampleMaxCand));
+                        if (!full_graphs.d_filter_topk) full_graphs.d_filter_topk = std::make_unique<Device<tqllm_cuda::FilterCand>>(
+                            size_t(DecodeModel::FullStepGraphs::kMaxN) * size_t(DecodeModel::FullStepGraphs::kSampleTopkMax));
+                        if (!full_graphs.h_sample_params) ck(cudaHostAlloc(&full_graphs.h_sample_params, 3 * sizeof(float), cudaHostAllocDefault));
+                        if (!full_graphs.h_filter_cnt) ck(cudaHostAlloc(&full_graphs.h_filter_cnt, size_t(DecodeModel::FullStepGraphs::kMaxN) * sizeof(int), cudaHostAllocDefault));
+                        if (!full_graphs.h_filter_cand) ck(cudaHostAlloc(&full_graphs.h_filter_cand, size_t(DecodeModel::FullStepGraphs::kSampleMaxCand) * sizeof(tqllm_cuda::FilterCand), cudaHostAllocDefault));
+                        if (!full_graphs.h_filter_topk) ck(cudaHostAlloc(&full_graphs.h_filter_topk,
+                            size_t(DecodeModel::FullStepGraphs::kMaxN) * size_t(DecodeModel::FullStepGraphs::kSampleTopkMax) * sizeof(tqllm_cuda::FilterCand), cudaHostAllocDefault));
                     }
                 }
                 if (tree_mode) {
@@ -575,6 +609,17 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                                                 full_graphs.d_verify_ids->p,
                                                 full_graphs.head_arg_scr ? full_graphs.head_arg_scr->p : nullptr);
                             ck(cudaMemcpyAsync(full_graphs.h_verify_ids, full_graphs.d_verify_ids->p, size_t(n) * sizeof(uint32_t), cudaMemcpyDeviceToHost, nullptr));
+                        } else if (sampled_head) {
+                            cp.head_matvec_into(full_graphs.out->p, n, full_graphs.head_in->p, full_graphs.head_out->p);
+                            tqllm_cuda::logits_filter_exp_packed(full_graphs.head_out->p, cp.vocab_rows(), n,
+                                                                 full_graphs.d_sample_params->p, full_graphs.d_filter_rmax->p,
+                                                                 full_graphs.d_filter_cand->p, full_graphs.d_filter_cnt->p,
+                                                                 DecodeModel::FullStepGraphs::kSampleMaxCand, nullptr,
+                                                                 full_graphs.d_filter_topk->p, DecodeModel::FullStepGraphs::kSampleTopkMax);
+                            ck(cudaMemcpyAsync(full_graphs.h_filter_cnt, full_graphs.d_filter_cnt->p, size_t(n) * sizeof(int), cudaMemcpyDeviceToHost, nullptr));
+                            ck(cudaMemcpyAsync(full_graphs.h_filter_topk, full_graphs.d_filter_topk->p,
+                                               size_t(n) * size_t(DecodeModel::FullStepGraphs::kSampleTopkMax) * sizeof(tqllm_cuda::FilterCand),
+                                               cudaMemcpyDeviceToHost, nullptr));
                         }
                     }
                 }

@@ -1637,12 +1637,13 @@ private:
 
 // The tier's elastic chunks follow the RAM left available (decode_rules.hpp host_tier_keep): chunks are detached (their
 // memory freed) until `need` bytes are available, then detached chunks attached again while one more still leaves `need`.
-// The caller has drained every copy (device sync) and holds no tier pins. Returns the chunks attached.
+// The caller has drained every copy (device sync) and holds no tier pins. attach = false: chunks are only given back (a
+// prompt beside a running reply). Returns the chunks attached.
 template <class Available, class Alloc, class Free>
-inline int fit_tier_chunks(HostExpertTier & tier, uint64_t need, Available available, Alloc alloc, Free release) {
+inline int fit_tier_chunks(HostExpertTier & tier, uint64_t need, Available available, Alloc alloc, Free release, bool attach = true) {
     for (int k = tier.chunks() - 1; k >= 0 && available() < need; --k)
         if (tier.attached(k)) release(tier.detach(k));
-    for (int k = 0; k < tier.chunks(); ++k) {
+    for (int k = 0; attach && k < tier.chunks(); ++k) {
         if (tier.attached(k)) continue;
         if (available() < need + tier.chunk_bytes()) break;
         char * m = alloc(tier.chunk_bytes()); if (!m) break;

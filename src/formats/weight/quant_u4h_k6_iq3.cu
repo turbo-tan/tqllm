@@ -1,8 +1,11 @@
 #include "quant_u4h_launch.cuh"  // split from quant.cu: dense u4h_launch for Q6_K (also stored tiled), IQ3_S, IQ3_XXS
 
 namespace {
-template <bool DT, bool HALF_ROW = false, int NT = 1>
-__global__ void __launch_bounds__(128) k6_mma_hc_up_mix_rs_k(
+// CHAINS 1: one sum over the 8 blocks. CHAINS 2: blocks 0..3 and 4..7 summed apart, then added: the order of u4h_matvec_k at 256
+// columns, so up + mix has the bits of the separate up launch + hc_mix. rs null: rs_x holds the normalized rows themselves.
+// FMT 7 (Q6_K) or 15 (Q8_0)
+template <int FMT, bool DT, bool HALF_ROW = false, int NT = 1, int CHAINS = 1>
+__global__ void __launch_bounds__(128) mma_hc_up_mix_k(
     const uint8_t * __restrict__ w6, const __half2 * __restrict__ kr, const __half * __restrict__ lowh,
     const float * __restrict__ rs_x, const float * __restrict__ rs, const float * __restrict__ gamma,
     float * __restrict__ mixed, __half * __restrict__ mixed_h, int h, int nc) {
@@ -13,8 +16,16 @@ __global__ void __launch_bounds__(128) k6_mma_hc_up_mix_rs_k(
     const int ra = s * h + min(row_base + g, h - 1);
     const int rb = HALF_ROW ? ra : (s * h + min(row_base + g + 8, h - 1));
     const uint32_t NEG1024 = 0xE400E400u;
-    float c[NT][4] = {};
+    float c[NT][4] = {}; [[maybe_unused]] float first[CHAINS == 2 ? NT : 1][4] = {};
     for (int sb = t; sb < 8; sb += 4) {
+        if constexpr (CHAINS == 2) {  // braces: nvcc 12.8 on Windows loses the statement after a bare pragma here
+            if (sb >= 4) {
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) { first[nt][i] = c[nt][i]; c[nt][i] = 0.f; }
+            }
+        }
         uint4 x[NT][4];
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt)
@@ -28,7 +39,7 @@ __global__ void __launch_bounds__(128) k6_mma_hc_up_mix_rs_k(
                 for (int i = 0; i < 4; ++i) x[nt][i] = __ldg(&xp[i]);
             }
         }
-        U4hTile<7, false, DT> q;
+        U4hTile<FMT, false, DT> q;
         q.load(w6, kr, 256, ra, rb, sb, 8, true);
         auto deq = [&](uint32_t w, uint32_t sel, uint32_t su, uint32_t mu) {
             return hfma2u(hadd2u(__byte_perm(w, 0x64646464u, sel), NEG1024), su, mu);
@@ -50,6 +61,12 @@ __global__ void __launch_bounds__(128) k6_mma_hc_up_mix_rs_k(
             }
         }
     }
+    if constexpr (CHAINS == 2) {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) c[nt][i] = __fadd_rn(first[nt][i], c[nt][i]);
+    }
     __shared__ float sm[4][8 * NT][HALF_ROW ? 8 : 16];
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
@@ -68,7 +85,7 @@ __global__ void __launch_bounds__(128) k6_mma_hc_up_mix_rs_k(
 #pragma unroll
             for (int st = 0; st < 4; ++st) {
                 const int64_t at = (int64_t(col) * 4 + st) * h + j;
-                const float normed = __fmul_rn(__fmul_rn(rs_x[at], rs[col * 4 + st]), gamma[st * h + j]);
+                const float normed = rs ? __fmul_rn(__fmul_rn(rs_x[at], rs[col * 4 + st]), gamma[st * h + j]) : rs_x[at];
                 const float gate = 1.f / (1.f + expf(-sm[st][col][dr]));
                 sum = __fadd_rn(sum, __fmul_rn(normed, gate));
             }
@@ -80,7 +97,8 @@ __global__ void __launch_bounds__(128) k6_mma_hc_up_mix_rs_k(
     }
 }
 
-template <bool DT>
+// FMT 7 (Q6_K) or 6 (Q5_K): the head's own format
+template <int FMT, bool DT>
 __device__ __forceinline__ void k6_rescore_argmax_body(
     const uint8_t * __restrict__ w6, const __half2 * __restrict__ kr, const __half * __restrict__ xh,
     const uint32_t * cand_row, int k, int c, uint32_t * __restrict__ out) {
@@ -103,7 +121,7 @@ __device__ __forceinline__ void k6_rescore_argmax_body(
 #pragma unroll
             for (int i = 0; i < 4; ++i) x[i] = __ldg(&xp[i]);
         }
-        U4hTile<7, false, DT> q;
+        U4hTile<FMT, false, DT> q;
         q.load(w6, kr, k, int(ra), int(rb), s, nb, true);
         auto deq = [&](uint32_t w, uint32_t sel, uint32_t su, uint32_t mu) {
             return hfma2u(hadd2u(__byte_perm(w, 0x64646464u, sel), NEG1024), su, mu);
@@ -147,15 +165,15 @@ __device__ __forceinline__ void k6_rescore_argmax_body(
     }
 }
 
-template <bool DT>
+template <int FMT, bool DT>
 __global__ void __launch_bounds__(256) k6_rescore_argmax_k(
     const uint8_t * __restrict__ w6, const __half2 * __restrict__ kr, const __half * __restrict__ xh,
     const uint32_t * __restrict__ cand, int k, uint32_t * __restrict__ out) {
     const int c = int(blockIdx.x);
-    k6_rescore_argmax_body<DT>(w6, kr, xh, cand + c * 16, k, c, out);
+    k6_rescore_argmax_body<FMT, DT>(w6, kr, xh, cand + c * 16, k, c, out);
 }
 
-template <bool DT>
+template <int FMT, bool DT>
 __global__ void __launch_bounds__(256) k6_merge_rescore_argmax_k(
     const uint8_t * __restrict__ w6, const __half2 * __restrict__ kr, const __half * __restrict__ xh,
     const float * __restrict__ cv, const uint32_t * __restrict__ ci, int ncand, int k, uint32_t * __restrict__ out) {
@@ -164,7 +182,7 @@ __global__ void __launch_bounds__(256) k6_merge_rescore_argmax_k(
     const int c = int(blockIdx.x);
     tqllm_cuda::u4h_topk16_merge_body<16>(cv, ci, ncand, c, cand_v, cand_i);
     __syncthreads();
-    k6_rescore_argmax_body<DT>(w6, kr, xh, cand_i, k, c, out);
+    k6_rescore_argmax_body<FMT, DT>(w6, kr, xh, cand_i, k, c, out);
 }
 } // namespace
 
@@ -176,56 +194,71 @@ TQ_U4H_BOTH(4);
 TQ_U4H_BOTH(5);
 
 void k6_rescore_argmax(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * xh,
-                       const uint32_t * cand, int k, int ncols, uint32_t * out, cudaStream_t s) {
-    if (!w6 || !kr || !xh || !cand || !out || k <= 0 || k % 256 || ncols <= 0)
+                       const uint32_t * cand, int k, int ncols, uint32_t * out, cudaStream_t s, int fmt) {
+    if ((fmt != 6 && fmt != 7) || !w6 || !kr || !xh || !cand || !out || k <= 0 || k % 256 || ncols <= 0)
         throw std::invalid_argument("k6_rescore_argmax: invalid argument");
     const auto * kh = reinterpret_cast<const __half2 *>(kr);
-    if (tiled) k6_rescore_argmax_k<true><<<ncols, 256, 0, s>>>(w6, kh, xh, cand, k, out);
-    else k6_rescore_argmax_k<false><<<ncols, 256, 0, s>>>(w6, kh, xh, cand, k, out);
+    const auto launch = [&](auto tag) {  // C++17: the Windows build
+        constexpr int F = decltype(tag)::value;
+        if (tiled) k6_rescore_argmax_k<F, true><<<ncols, 256, 0, s>>>(w6, kh, xh, cand, k, out);
+        else k6_rescore_argmax_k<F, false><<<ncols, 256, 0, s>>>(w6, kh, xh, cand, k, out);
+    };
+    if (fmt == 6) launch(std::integral_constant<int, 6>{}); else launch(std::integral_constant<int, 7>{});
 }
 
 void k6_merge_rescore_argmax(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * xh,
-                             const void * scratch, int ncand, int k, int ncols, uint32_t * out, cudaStream_t s) {
-    if (!w6 || !kr || !xh || !scratch || !out || ncand <= 0 || ncand > 16 * 256 || k <= 0 || k % 256 || ncols <= 0 || ncols > 16)
+                             const void * scratch, int ncand, int k, int ncols, uint32_t * out, cudaStream_t s, int fmt) {
+    if ((fmt != 6 && fmt != 7) || !w6 || !kr || !xh || !scratch || !out || ncand <= 0 || ncand > 16 * 256 || k <= 0 || k % 256 || ncols <= 0 || ncols > 16)
         throw std::invalid_argument("k6_merge_rescore_argmax: invalid argument");
     const auto * cv = static_cast<const float *>(scratch);
     const auto * ci = reinterpret_cast<const uint32_t *>(cv + size_t(ncols) * size_t(ncand));
     const auto * kh = reinterpret_cast<const __half2 *>(kr);
-    if (tiled) k6_merge_rescore_argmax_k<true><<<ncols, 256, 0, s>>>(w6, kh, xh, cv, ci, ncand, k, out);
-    else k6_merge_rescore_argmax_k<false><<<ncols, 256, 0, s>>>(w6, kh, xh, cv, ci, ncand, k, out);
+    const auto launch = [&](auto tag) {  // C++17: the Windows build
+        constexpr int F = decltype(tag)::value;
+        if (tiled) k6_merge_rescore_argmax_k<F, true><<<ncols, 256, 0, s>>>(w6, kh, xh, cv, ci, ncand, k, out);
+        else k6_merge_rescore_argmax_k<F, false><<<ncols, 256, 0, s>>>(w6, kh, xh, cv, ci, ncand, k, out);
+    };
+    if (fmt == 6) launch(std::integral_constant<int, 6>{}); else launch(std::integral_constant<int, 7>{});
 }
 
-void k6_mma_hc_up_mix_rs(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * lowh,
-                         const float * rs_x, const float * rs, const float * gamma,
-                         float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t s) {
-    if (!w6 || !kr || !lowh || !rs_x || !rs || !gamma || !mixed || h <= 0 || h % 16 || ncols < 1)
-        throw std::invalid_argument("k6_mma_hc_up_mix_rs: invalid shape");
+template <int CHAINS, int FMT = 7>
+static void up_mix_launch(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * lowh, const float * rs_x, const float * rs,
+                             const float * gamma, float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t s) {
+    if (!w6 || !kr || !lowh || !rs_x || (rs && !gamma) || !mixed || h <= 0 || h % 16 || ncols < 1)
+        throw std::invalid_argument("mma_hc_up_mix: invalid shape");
     const bool half_row = h <= 2048;
     const unsigned grid = unsigned(half_row ? (h + 7) / 8 : (h + 15) / 16);
     const auto * kh = reinterpret_cast<const __half2 *>(kr);
     for (int c0 = 0; c0 < ncols; c0 += 16) {
         const int nc = std::min(16, ncols - c0);
-        const __half * lc = lowh + int64_t(c0) * 256;
-        const float * rxc = rs_x + int64_t(c0) * 4 * h;
-        const float * rsc = rs + int64_t(c0) * 4;
-        float * mc = mixed + int64_t(c0) * h;
-        __half * mhc = mixed_h ? mixed_h + int64_t(c0) * h : nullptr;
-        if (nc > 8) {
-            if (half_row) {
-                if (tiled) k6_mma_hc_up_mix_rs_k<true, true, 2><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
-                else k6_mma_hc_up_mix_rs_k<false, true, 2><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
-            } else {
-                if (tiled) k6_mma_hc_up_mix_rs_k<true, false, 2><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
-                else k6_mma_hc_up_mix_rs_k<false, false, 2><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
-            }
-        } else if (half_row) {
-            if (tiled) k6_mma_hc_up_mix_rs_k<true, true, 1><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
-            else k6_mma_hc_up_mix_rs_k<false, true, 1><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
-        } else {
-            if (tiled) k6_mma_hc_up_mix_rs_k<true, false, 1><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
-            else k6_mma_hc_up_mix_rs_k<false, false, 1><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
-        }
+        const auto go = [&](auto dt, auto half, auto nt) {
+            constexpr bool DT = decltype(dt)::value, HALF = decltype(half)::value;
+            constexpr int NT = decltype(nt)::value;
+            mma_hc_up_mix_k<FMT, DT, HALF, NT, CHAINS><<<grid, 128, 0, s>>>(
+                w6, kh, lowh + int64_t(c0) * 256, rs_x + int64_t(c0) * 4 * h, rs ? rs + int64_t(c0) * 4 : nullptr, gamma,
+                mixed + int64_t(c0) * h, mixed_h ? mixed_h + int64_t(c0) * h : nullptr, h, nc);
+        };
+        const auto width = [&](auto dt, auto half) {
+            if (nc > 8) go(dt, half, std::integral_constant<int, 2>{}); else go(dt, half, std::integral_constant<int, 1>{});
+        };
+        const auto rows = [&](auto dt) { if (half_row) width(dt, std::true_type{}); else width(dt, std::false_type{}); };
+        if constexpr (FMT == 15) rows(std::false_type{});  // Q8_0 mixers are not stored tiled
+        else if (tiled) rows(std::true_type{}); else rows(std::false_type{});
     }
+}
+void k6_mma_hc_up_mix_rs(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * lowh,
+                         const float * rs_x, const float * rs, const float * gamma,
+                         float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t s) {
+    if (!rs) throw std::invalid_argument("k6_mma_hc_up_mix_rs: no row scales");
+    up_mix_launch<1>(w6, kr, tiled, lowh, rs_x, rs, gamma, mixed, mixed_h, h, ncols, s);
+}
+void k6_mma_hc_up_mix(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * lowh, const float * normalized,
+                      float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t s) {
+    up_mix_launch<2>(w6, kr, tiled, lowh, normalized, nullptr, nullptr, mixed, mixed_h, h, ncols, s);
+}
+void i8h_mma_hc_up_mix(const int8_t * w8, const __half * sc, const __half * lowh, const float * x, const float * rs, const float * gamma,
+                       float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t s) {
+    up_mix_launch<2, 15>(reinterpret_cast<const uint8_t *>(w8), reinterpret_cast<const uint8_t *>(sc), false, lowh, x, rs, gamma, mixed, mixed_h, h, ncols, s);
 }
 
 TQ_U4H_BOTH(20);

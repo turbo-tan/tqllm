@@ -503,6 +503,7 @@ void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count
     const FlagGuard fast(fast_greedy_head_, greedy_head(st));
     const bool had_images = !st.mm_pending.empty();
     const uint32_t keep = prefix_reuse(cur_slot_, prompt);
+    reused_ = keep;
     const bool same_turn = muse_same_turn(continuation_, st.turn_end, keep);
     if (same_turn) keep_turn_end(cur_slot_, uint32_t(st.cached.size()), uint32_t(prompt.size()));
     if (prompt_cache_) {

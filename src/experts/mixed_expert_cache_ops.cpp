@@ -370,6 +370,16 @@ int MixedExpertCache::sure_slots(int layer) {
     const auto own = layer >= 0 && layer < state_->layers ? state_->sized(layer) : nullptr;
     return own && n < state_->experts ? std::min(n, own->sure()) : n;
 }
+int MixedExpertCache::least_slots() const {
+    const auto & s = *state_;
+    bool every = true; for (int l = 0; l < s.layers; ++l) every = every && (!has_layout(l) || s.banks.count(l));
+    int least = s.experts;
+    for (int l = 0; l < s.layers; ++l) if (has_layout(l)) {
+        const auto own = s.sized(l); const int cap = slots(l);
+        least = std::min(least, least_bank_slots(every, cap, s.layer_floor.empty() ? cap : s.layer_floor[size_t(l)], own ? own->sure() : 0, s.experts));
+    }
+    return least;
+}
 std::vector<int> MixedExpertCache::fit_subset(int layer, const std::vector<int> & ids, bool empty_only) {
     auto & s = *state_;
     const auto own = layer >= 0 && layer < s.layers ? s.sized(layer) : nullptr;
@@ -1441,6 +1451,30 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                     static const std::vector<uint8_t> no_protected;
                     target = s.policy.pick_victim(layer, bank.ids, bank.ages, bank.dripping, is_protected,
                                                   no_protected, false, skipped_drip, &bank.in_use, unfit.empty() ? nullptr : &unfit);
+                    // Under partial-RAM demotion, prefer evicting a RAM-backed VRAM slot (zero D2H copy and
+                    // zero HostTier eviction) over a VRAM-only ("homeless") resident when heat is comparable.
+                    const int target_id = (target >= 0) ? bank.ids[size_t(target)] : -1;
+                    if (target_id >= 0 && tier_do_demote && s.tier->peek(layer, target_id) < 0) {
+                        const float max_ram_sc = s.policy.blended(layer, target_id) * 1.15f + 0.05f;
+                        const bool target_in_use = bank.in_use[size_t(target)] != 0;
+                        int best_ram = -1;
+                        float best_ram_sc = 0.0f;
+                        for (int j = 0; j < bank.cap; ++j) {
+                            const int old = bank.ids[size_t(j)];
+                            if (old < 0 || is_protected(old) || bank.dripping[size_t(j)] ||
+                                (!unfit.empty() && unfit[size_t(j)])) continue;
+                            if (!target_in_use && bank.in_use[size_t(j)]) continue;
+                            if (s.tier->peek(layer, old) < 0) continue;
+                            const float vj = s.policy.blended(layer, old);
+                            if (vj <= max_ram_sc &&
+                                (best_ram < 0 || vj < best_ram_sc ||
+                                 (vj == best_ram_sc && bank.ages[size_t(j)] < bank.ages[size_t(best_ram)]))) {
+                                best_ram = j;
+                                best_ram_sc = vj;
+                            }
+                        }
+                        if (best_ram >= 0) target = best_ram;
+                    }
                 } else if (target < 0) {
                     double vt = 0.0;
                     for (int pass = 0; pass < 2 && target < 0; ++pass) {

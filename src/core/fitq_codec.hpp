@@ -12,6 +12,7 @@ struct CodeType {
     std::string_view name;
     unsigned state_bits, step_bits, fine_bits, coarse_scale, fine_scale;
     float centre;
+    unsigned nibbles;
 };
 
 const CodeType * find_code(std::string_view name);

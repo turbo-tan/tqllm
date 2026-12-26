@@ -37,6 +37,11 @@ std::vector<MergedSplit> qwen4exp_merged_splits(int blocks, int hc, uint64_t ssm
 // neither form is in the file, throws naming both.
 struct StackedSource { std::vector<std::string> parts; uint32_t type = 0; uint64_t cols = 0, rows = 0; };
 StackedSource qwen4exp_stacked_source(const GgufFile &, const MergedSplit &);
+// CUDA: a mixer's down + inject pair (hc_*_down_inject), the weight types whose rows it keeps as one matrix, and whether a file
+// that stores the pair as two tensors gets the merged one (same type and columns, no merged tensor in the file).
+bool qwen4exp_mixer_pair(const MergedSplit &);
+bool qwen4exp_mixer_rows_type(uint32_t type);
+bool qwen4exp_stacks_mixer(const GgufFile &, const MergedSplit &);
 // Bytes of one row of a host-gathered row table (the PLE n-gram table) of `cols` weights, or 0 when the host does not
 // decode that type row by row (dequantize_host): F32 / F16 / BF16 / Q8_0 (v1 files) and IQ4_NL (v2 files).
 size_t qwen4exp_table_row_bytes(uint32_t type, uint64_t cols);
