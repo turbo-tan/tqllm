@@ -69,7 +69,8 @@ struct FnServe {
     uint64_t tier_rows_per_token = 0, tier_kv_per_token = 0, tier_ring_half = 0;  // ring: one half of the prefill stream ring at full size  // a prompt's host bytes per token (decode_rules.hpp prompt_host_bytes)
     tqllm::ChunkLimit tier_limit; uint64_t tier_need = 0;  // what the system refused so far; the running request's need
     std::unique_ptr<tqllm::PinnedGiver> tier_giver; std::thread::id tier_thread;  // the thread that may take chunks from the tier
-    void fit_tier(uint64_t need);  // the tier's elastic chunks to the RAM available (host_expert_tier.hpp fit_tier_chunks)
+    static uint64_t host_available();  // host RAM available now
+    uint64_t fit_tier(uint64_t need, bool attach = true);  // the tier's elastic chunks to the RAM available (host_expert_tier.hpp fit_tier_chunks); returns what is available then
 };
 class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationStates, public tqllm::MemoryLoans {
     FnServe f_; uint32_t context_;

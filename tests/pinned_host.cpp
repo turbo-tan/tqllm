@@ -59,7 +59,7 @@ int main() {
     uint64_t need = 100;  // the running request's
     const auto fit = [&] {
 #if GIVES_BACK
-        return tqllm::fit_tier_chunks(tier, need, plenty, pin, unpin, limit.most(need));
+        return tqllm::fit_tier_chunks(tier, need, plenty, pin, unpin, true, limit.most(need));
 #else
         return tqllm::fit_tier_chunks(tier, need, plenty, pin, unpin);
 #endif

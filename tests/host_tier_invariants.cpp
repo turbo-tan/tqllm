@@ -6,6 +6,7 @@
 #include "host_expert_tier.hpp"
 #include "core/device_free.hpp"
 #include "models/qwen/qwen4exp/decode_rules.hpp"
+#include "models/qwen/qwen4exp/memory_plan.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -220,6 +221,89 @@ int main() {
             std::printf("%s%zu rows, %d chunks (%zu before), %llu MB left (%llu before)\n", what.c_str(), rows, n, r.chunks,
                         static_cast<unsigned long long>(left / M), static_cast<unsigned long long>(old_left / M));
         }
+    }
+    {   // Measured, RTX 5060 Ti, 32 GB RAM, --np 2: a 91,374-token prompt beside a running reply, five starts in which it was
+        // refused. MB available before it, the chunks in RAM, and the attention layers (of 11) whose keys fitted. The count
+        // here lets up to 4 more in: other buffers take RAM too. No chunk was given back, because another request ran:
+        // "out of memory: QSA host_raw_ needs 47 MB" with 8 GB free on the card.
+        using namespace tqllm::flashnext;
+        struct Run { size_t before; int chunks, layers; };
+        const uint64_t M = uint64_t(1) << 20, chunk = kHostTierChunk, G = uint64_t(1) << 30;
+        const uint64_t kv_row = 11 * 2048, index_row = 11 * 512, rows_per_token = 2048 * 5 * 4;
+        const size_t prompt = 91374, count = 160, rows = multi_sequence_rows(true, prompt, count, 131072);
+        Shape s; s.experts = 256; s.name = "Qwen4-35B, long prompt beside a reply";
+        s.layer_bytes.assign(40, 1702912);
+        const size_t least = HostExpertTier::least_bytes(s.layer_bytes, s.experts);
+        for (const Run & r : {Run{4119, 16, 9}, Run{4218, 16, 7}, Run{3971, 14, 5}, Run{3989, 17, 6}, Run{4056, 13, 8}}) {
+            const std::string what = "91K beside a reply, " + std::to_string(r.before) + " MB: ";
+            const uint64_t layer = rows * (kv_row + index_row) / 11, mirror = rows * index_row / 11;
+            // the attention layers that fit: each asks for 2 GiB left over after its keys
+            const auto fitting = [&](uint64_t available) {
+                int n = 0;
+                while (n < 11 && tqllm::host_ram_fits(mirror, available)) { available -= std::min(available, layer); ++n; }
+                return n;
+            };
+            check(fitting(r.before * M) >= r.layers && fitting(r.before * M) < 11, what + "the count stops before the last layer, as the run did");
+            Tier t(s, least, chunk, 17);
+            uint64_t taken = 0; int frees = 0, allocs = 0;
+            for (int k = 0; k < r.chunks; ++k) { t.t.attach(k, fake_memory(kChunks + size_t(k) * chunk)); taken += chunk; }
+            const uint64_t all = r.before * M + taken;
+            const RequestHostRam ram = request_host_ram(prompt, count, rows, true, rows_per_token, kv_row, 32768, kv_row, index_row, 0);
+            const auto available = [&] { return all - taken; };
+            const auto alloc = [&](size_t b) -> char * { ++allocs; taken += b; return fake_memory(kChunks + 17 * chunk); };
+            const auto release = [&](char *) { ++frees; taken -= chunk; };
+            check(!ram.fits(available()) && ram.fits(all), what + "refused with the chunks in RAM, admitted without them");
+            (void) tqllm::fit_tier_chunks(t.t, ram.keep, available, alloc, release, false);
+            check(ram.fits(available()) && fitting(available()) == 11, what + "every layer's keys fit once chunks are given back");
+            check(frees > 0 && allocs == 0, what + "chunks are given back, none is added");
+            // much RAM free: beside a running reply still nothing is added, so its step waits for no fill
+            const int kept = t.t.attached_chunks(); taken = 0;
+            check(tqllm::fit_tier_chunks(t.t, G, available, alloc, release, false) == kept && allocs == 0, what + "no chunk is added beside a reply");
+        }
+        // Which layers count: Qwen4-35B has 10 attention layers in the trunk, and the MTP layer when it drafts. Its rows are
+        // BF16 (2,048 bytes) when the trunk's are smaller too. With --split layer each rank counts its own.
+        {
+            const auto one = request_host_rows(10, 2048, true, 2048, 512), off = request_host_rows(10, 2048, false, 2048, 512);
+            const auto q8 = request_host_rows(10, 1088, true, 2048, 512);
+            const auto rank0 = request_host_rows(4, 2048, false, 2048, 512), rank1 = request_host_rows(6, 2048, true, 2048, 512);
+            check(one.kv == kv_row && one.index == index_row, "the MTP layer's rows count when it drafts");
+            check(off.kv == 10 * 2048 && off.index == 10 * 512, "and not when it does not");
+            check(q8.kv == 10 * 1088 + 2048 && q8.index == index_row, "the MTP layer keeps BF16 rows beside a smaller trunk format");
+            check(rank0.kv == 4 * 2048 && rank0.index == 4 * 512 && rank0.kv + rank1.kv == one.kv && rank0.index + rank1.index == one.index,
+                  "each rank counts its own layers");
+            // just enough for the ten layers of the trunk: the 11th is refused after ten were read
+            const auto ram = request_host_ram(prompt, count, rows, true, rows_per_token, kv_row, 32768, one.kv, one.index, 0);
+            check(!ram.fits(uint64_t(rows) * 10 * 2560 + tqllm::kHostRamKeep), "a prompt without room for the MTP layer is not admitted");
+        }
+        // Buffers of finished requests wait in a pool for reuse and are not "available". They go before a prompt is refused,
+        // and only then.
+        for (const uint64_t pooled : {uint64_t(0), G / 2, 2 * G}) {
+            const RequestHostRam ram = request_host_ram(prompt, count, rows, true, rows_per_token, kv_row, 32768, kv_row, index_row, 0);
+            const uint64_t need = ram.start + tqllm::kHostRamKeep, chunks = 2 * chunk;
+            for (const uint64_t before : {need - chunks - G, need - chunks}) {
+                uint64_t have = before; int reclaims = 0;
+                const uint64_t most = most_host_ram(ram, chunks, [&] { return have; }, [&] { ++reclaims; have += pooled; });
+                const bool fits = before + chunks >= need;
+                check(reclaims == (fits ? 0 : 1), "the pool is asked for its buffers only when the prompt does not fit");
+                check(ram.fits(most) == (fits || pooled >= G), "a prompt that fits once the pool is empty is not refused");
+            }
+        }
+        // whatever is available and however long the reply: what fits() admits holds every layer, what it refuses does not
+        std::mt19937_64 rng(11);
+        for (int i = 0; i < 20000; ++i) {
+            const size_t n = 1 + rng() % 130000, out = 1 + rng() % 32768, seq = multi_sequence_rows(true, n, out, 262144);
+            const uint64_t have = 1 + rng() % (uint64_t(12) << 30);
+            const RequestHostRam q = request_host_ram(n, out, seq, true, rows_per_token, kv_row, 32768, kv_row, index_row, 0);
+            uint64_t left = have; bool ok = true;
+            for (int l = 0; l < 11; ++l) {
+                ok = ok && left > uint64_t(seq) * 2560 && tqllm::host_ram_fits(uint64_t(seq) * 512, left - uint64_t(seq) * 2048);
+                left -= std::min(left, uint64_t(seq) * 2560);
+            }
+            check(q.fits(have) == ok, "admitted means every layer fits: " + std::to_string(seq) + " rows, " + std::to_string(have / M) + " MB");
+            check(q.keep >= q.start + tqllm::kHostRamKeep, "what the tier leaves available is enough to be admitted");
+        }
+        const RequestHostRam kept = request_host_ram(prompt, count, rows, false, rows_per_token, kv_row, 32768, kv_row, index_row, 0);
+        check(kept.start == 0 && kept.fits(1), "a request that keeps its state takes no RAM at its start");
     }
     std::printf("host tier: %d tiers of %zu file shapes checked, %d failures\n", tiers, all.size(), fails);
     return fails ? 1 : 0;

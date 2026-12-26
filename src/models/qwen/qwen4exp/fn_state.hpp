@@ -282,11 +282,12 @@ inline const tqllm::KvFormat & kv_fmt(const Checkpoint * cp = nullptr) {
 inline int Checkpoint::trunk_state_slots() const {
     return loop_adapter && loop_adapter->active() ? loop_adapter->state_slots(config.layers) : config.layers;
 }
-inline int Checkpoint::count_attention_slots() const {
+inline int Checkpoint::count_attention_slots(bool here) const {
     int n = 0;
     const int slots = trunk_state_slots();
     for (int sl = 0; sl < slots; ++sl) {
         const int phys = (loop_adapter && loop_adapter->active()) ? loop_adapter->phys_layer(sl, config.layers) : sl;
+        if (here && run.split && !run.lr.owns(uint32_t(phys))) continue;
         if (has_tensor("blk." + std::to_string(phys) + ".indexer.k_proj.weight")) ++n;
     }
     return n;
