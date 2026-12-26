@@ -65,6 +65,14 @@ inline int shared_bank_slots(const LayerBankBytes & own, const std::vector<Layer
     return fit;
 }
 
+// How many experts a layer is sure to hold at once in the coming step. Every layer has a bank: its `cap` slots. One is missing:
+// it gets between `floor` and `cap`, by the memory free then, and another layer's bank may be dropped for it and come back
+// as small. Slots of their own size hold any `together` experts (0: one size).
+inline int least_bank_slots(bool every_layer_has_bank, int cap, int floor, int together, int experts) {
+    const int n = every_layer_has_bank ? cap : std::min(cap, std::max(floor, 1));
+    return together > 0 && n < experts ? std::min(n, together) : n;
+}
+
 // True when enough device memory is free to rebuild a lent layer's expert bank without
 // triggering MixedExpertCache's OOM-eviction loop against healthy resident banks.
 inline bool can_refill_lent_bank(size_t free_bytes, size_t slot_bytes, int planned_slots,

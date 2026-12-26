@@ -288,6 +288,10 @@ int main() {
     check(bank_floor_slots(1, 3, 10, 106, 256) == 40 && bank_floor_slots(1, 5, 10, 106, 256) == 64, "one sequence: the verify floor");
     check(bank_floor_slots(2, 3, 10, 106, 256) == 80, "two sequences: 2 x 4 rows x 10 experts");
     check(bank_floor_slots(4, 3, 10, 106, 256) == 90, "four sequences, 106 slots in the smallest bank: 3 active x 3 rows need the most");
+    check(bank_floor_slots(2, 3, 8, 160, 256, 16) == 96 && bank_floor_slots(1, 0, 8, 160, 256, 16) == 64, "DFlash2: 6 rows for each of two, 8 rows alone");
+    check(bank_floor_slots(8, 3, 8, 256, 256) == 224, "banks with every expert may shrink: 7 active x 4 rows");
+    check(solo_drafts_held(7, 2, 8, 48, 256) == 2 && solo_drafts_held(7, 2, 8, 64, 256) == 7 && solo_drafts_held(7, 3, 8, 16, 256) == 1 &&
+          solo_drafts_held(7, 3, 8, 256, 256) == 7 && solo_drafts_held(15, 0, 8, 100, 256) == 11, "a step alone: the rows the smallest bank holds");
     // F39: drafts are chosen from the smallest bank before a step; a bank another request's prompt then shrinks to its
     // floor still holds every expert of that step, all different, so the step never takes the waves path
     for (int seqs = 1; seqs <= 16; ++seqs) for (int d = 0; d <= 7; ++d) for (int k : {4, 8, 10}) for (int planned = 24; planned < 256; planned += 7) {
