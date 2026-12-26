@@ -39,3 +39,5 @@ inline void hf_repack_mxfp4_blocks(const uint8_t * wp, const uint8_t * sp, uint8
 }
 
 }  // namespace tqllm
+
+#undef TQLLM_HF_HAS_SSE2
