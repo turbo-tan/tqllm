@@ -258,7 +258,10 @@ private:
     // drafts (one chain: row i follows drafts[0, i)): rows after the first draft that is not the draw are not drawn (-1)
     // block: the n verify-row inputs (block[0] = the last output token, then the drafts) so row i's presence-penalty window
     // also holds drafts 1..i; nullptr = the rows follow the output directly (first token)
-    std::vector<int> pick(const float * rows, int n, const int * block = nullptr, int64_t pos0 = -1, const std::vector<int> * drafts = nullptr);
+    // parents / depths: the block is a draft tree. Row i then draws output index pos0 + depths[i], as it would without a
+    // drafter, and only the rows on the drawn path are filled (the others stay -1)
+    std::vector<int> pick(const float * rows, int n, const int * block = nullptr, int64_t pos0 = -1, const std::vector<int> * drafts = nullptr,
+                          const int * parents = nullptr, const int * depths = nullptr);
     // sampled request: the next draft launch for output index `pos` picks by the target's noise (DecodeModel::set_draft_noise)
     void draft_noise(uint32_t pos) {
         S().model_->set_draft_noise(S().temp_ > 0.f, S().seed_, pos, S().temp_, tqllm::flashnext::coupled_draft_log_cut(S().top_k_, S().top_p_));
