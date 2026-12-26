@@ -466,6 +466,16 @@ inline size_t auto_plan_keep_bytes(const MemRun & r, size_t state_estimate, size
     return keep + r.pool_headroom + extra;
 }
 
+// The fewest slots a bank may shrink to with `sequences` running (F39): the experts of the largest verify step batch_drafts
+// allows with the smallest planned bank, for any number of them active, each routing to different experts. A smaller bank
+// would lower the drafts, or send a step whose drafts were already chosen down the waves path.
+inline int bank_floor_slots(int sequences, int drafts, int topk, int smallest_bank, int experts) {
+    int need = verify_slot_min(drafts, topk);
+    for (int active = 2; active <= sequences; ++active)
+        need = std::max(need, active * (batch_drafts(active, drafts, topk, smallest_bank, experts) + 1) * topk);
+    return need;
+}
+
 // slots=auto: free = device memory free with no bank, extra = what rebuilding the banks took beyond the slots (measured
 // by the engine's rounds), slot_bytes = one slot in every layer. Drafts: one sequence drafts adaptively (up to 5, or 7
 // when every expert is resident), a CPU pool's row budget caps the block (4 rows: 3 drafts, and the verify floor follows);
@@ -483,11 +493,11 @@ inline SlotPlan auto_slot_plan(const MemShape & s, const MemRun & r, size_t free
         p.drafts = auto_slot_drafts(r.manifest_drafts, d.drafts, p.slots, s.experts, r.pool_rows);
         p.adaptive = d.adaptive;
     }
-    p.tiers = slot_tiers(r.sequences, false);
+    p.tiers = slot_tiers(false);
     if (p.tiers) {
         p.tier_a = std::min(p.slots, tqllm::auto_expert_slots(free, state + ck.reserve + 256 * kMiB + extra, slot_bytes, s.experts));
         p.tier_keep = (r.small_card ? 512 : 256) * kMiB;
-        p.verify_min = verify_slot_min(p.drafts, s.topk);
+        p.verify_min = bank_floor_slots(int(r.sequences), p.drafts, s.topk, p.slots, s.experts);
     }
     return p;
 }

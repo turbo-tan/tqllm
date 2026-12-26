@@ -54,6 +54,17 @@ inline std::vector<LayerBankBytes> uniform_bank_bytes(const std::vector<size_t> 
     return out;
 }
 
+// The slots of the next bank built from `avail` bytes: `target` when they fit and (water_fill) the banks still missing keep
+// `others_half` bytes, else the most slots, not below `floor`, that every missing bank (`open`, this one included) can have.
+inline int shared_bank_slots(const LayerBankBytes & own, const std::vector<LayerBankBytes> & open, size_t others_half,
+                             size_t avail, int floor, int target, bool water_fill) {
+    if (water_fill && avail >= own.at(target) + others_half) return target;
+    int fit = target;
+    const auto each = [&](int slots) { size_t b = 0; for (const auto & o : open) b += o.at(slots); return b; };
+    while (fit > floor && each(fit) > avail) --fit;
+    return fit;
+}
+
 // True when enough device memory is free to rebuild a lent layer's expert bank without
 // triggering MixedExpertCache's OOM-eviction loop against healthy resident banks.
 inline bool can_refill_lent_bank(size_t free_bytes, size_t slot_bytes, int planned_slots,

@@ -369,6 +369,60 @@ void growing_chat_moves_what_was_counted() {
     check(turns > 5000 && came_back > 2500 && partly > 1000, "too few turns that bring K/V back");
 }
 
+// ---- banks after a long prompt, one or more sequences ----
+
+// The refill's rules on a card that counts its own memory: banks lent to a prompt, less memory than they had (the K/V it
+// left), the refill, then decode steps that read every layer and build a missing bank by dropping another.
+void banks_come_back_beside_the_reserve() {
+    part = "bank sizes";
+    Rng r(11);
+    const int topk = 10, experts = 256;
+    const size_t slack = 48 * kExpertBankMaxPadding;
+    long shrunk = 0, several = 0;
+    for (long i = 0; i < 20000; ++i) {
+        const int sequences = int(r.in(1, 4)), drafts = int(r.in(0, 5)), layers = int(r.in(24, 48));
+        const bool small = r.one_in(2);
+        const size_t slot = r.in(800, 4000) * 1024, keep = bank_tier_keep_bytes(small, false);
+        std::vector<int> planned; for (int l = 0; l < layers; ++l) planned.push_back(int(r.in(100, 250)));
+        const int fewest = *std::min_element(planned.begin(), planned.end());
+        const int least = bank_floor_slots(sequences, drafts, topk, fewest, experts);
+        const LayerBankBytes own{slot, nullptr};
+        size_t whole = 0, lowest = 0;
+        for (int p : planned) { whole += own.at(p) + kExpertBankMaxPadding; lowest += own.at(std::min(p, least)) + kExpertBankMaxPadding; }
+        // the K/V the prompt left takes up to two thirds of the banks' memory
+        size_t free = keep + whole - r.in(0, whole * 2 / 3);
+        if (free < keep + lowest + slack) continue;
+        std::vector<int> bank(planned.size(), 0);
+        for (int l = 0; l < layers; ++l) {
+            if (small && free < keep) break;  // BankLedger::refill
+            int slots = planned[size_t(l)];
+            if (slot_tiers(false)) {
+                std::vector<LayerBankBytes> open(size_t(layers - l), own);
+                const size_t margin = keep + open.size() * kExpertBankMaxPadding;
+                slots = shared_bank_slots(own, open, 0, free > margin ? free - margin : 0, std::min(least, slots), slots, false);
+            }
+            if (!can_refill_lent_bytes(free, own.at(slots), 256 * MB)) continue;
+            bank[size_t(l)] = slots; free -= own.at(slots) + kExpertBankMaxPadding;
+        }
+        check(free + slack >= keep, "the refill leaves less than its keep", i);
+        int drops = 0;
+        for (int step = 0; step < 3; ++step) for (int l = 0; l < layers; ++l) {
+            if (bank[size_t(l)]) continue;
+            const size_t need = own.at(planned[size_t(l)]) + kExpertBankMaxPadding;
+            for (int v = (l + layers - 1) % layers; free < need && v != l; v = (v + layers - 1) % layers)
+                if (bank[size_t(v)]) { free += own.at(bank[size_t(v)]) + kExpertBankMaxPadding; bank[size_t(v)] = 0; ++drops; }
+            bank[size_t(l)] = planned[size_t(l)]; free -= need;
+        }
+        check(!drops, "decode drops a bank to build another although smaller banks hold every layer", i);
+        check(free + slack >= keep, "decode takes the memory the refill kept", i);
+        // the largest step of the running sequences, all their experts different, fits every bank
+        const int d = sequences > 1 ? batch_drafts(sequences, drafts, topk, fewest, experts) : drafts;
+        for (int b : bank) check(d < 0 || sequences * (d + 1) * topk <= b, "a step does not fit a bank the refill made smaller", i);
+        shrunk += std::count_if(bank.begin(), bank.end(), [&](int b) { return b < fewest; }) > 0; several += sequences > 1;
+    }
+    check(shrunk > 100 && several > 5000, "too few cases with smaller banks and several sequences");
+}
+
 // ---- RAM a container leaves ----
 
 void container_memory_is_read_from_kernel_text() {
@@ -409,6 +463,7 @@ int main() {
     planned_rows_fit_as_pages();
     written_host_pages_are_counted();
     growing_chat_moves_what_was_counted();
+    banks_come_back_beside_the_reserve();
     container_memory_is_read_from_kernel_text();
     std::printf(fails ? "MEMORY_INVARIANTS FAIL (%d)\n" : "MEMORY_INVARIANTS PASS\n", fails);
     return fails ? 1 : 0;
