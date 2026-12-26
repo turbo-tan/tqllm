@@ -720,6 +720,31 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             }
         }
     }
+    const std::vector<size_t> tier_block_bytes = host_tier_coalesce_size_classes(slot_bytes, max_tier_class_ratio);
+    host_tier_holds_all_chunks = 0;
+    if (high_ht_cap && local_ranks == 1 && any_partial && ht_plan.elastic_chunks >= host_tier_min_viable_chunks && ht_plan.elastic_chunks > 0) {
+        // floor_plan: the VRAM slots that are left when the whole context is in use
+        const auto pack = [&](const std::vector<int> & by_slots, int cap) {
+            return HostExpertTier::pack_chunk(slot_bytes, ht_plan.chunk_bytes, by_slots.empty() ? 0 : cfg.n_expert, by_slots, max_tier_class_ratio, cap);
+        };
+        const auto split_of = [&](const HostExpertTier::ChunkPack & c) {
+            return NemoChonkTierSplit{nemochonk_tier_need_chunks(tier_block_bytes, c.per_layer, floor_plan.slots, cfg.n_expert),
+                                      host_tier_min_chunks(min_total_blocks, size_t(c.total_blocks), slot_bytes, c.per_layer, min_class_blocks)};
+        };
+        const std::vector<NemoChonkTierSplit> splits = {
+            split_of(use_deficit_class_weights ? pack(tier_vram_slots, tier_cap_chunks) : pack({}, 0)),  // in use
+            split_of(pack({}, 0)), split_of(pack(floor_plan.slots, 0))};                                  // by bytes, by missing experts
+        const auto cut = nemochonk_cut_tier(ht_plan.elastic_chunks, splits);
+        if (cut.split > 0) {
+            use_deficit_class_weights = cut.split == 2;
+            if (use_deficit_class_weights) tier_vram_slots = floor_plan.slots;
+            tier_cap_chunks = 0;
+            host_tier_min_viable_chunks = splits[cut.split].min_chunks;
+        }
+        if (cut.holds_all) host_tier_holds_all_chunks = splits[cut.split].need;
+        ht_plan.elastic_chunks = cut.chunks;
+        ht_plan.want_bytes = size_t(cut.chunks) * ht_plan.chunk_bytes;
+    }
     if (any_partial && ht_plan.elastic_chunks >= host_tier_min_viable_chunks && ht_plan.elastic_chunks > 0) {
         planned_exp += ht_plan.vram_overhead;
         host_tier_reserve_b = ht_plan.reserve_bytes;
@@ -971,6 +996,12 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         std::fprintf(stderr, "nemochonk: blocks %d..%d (%d MoE), expert banks %d..%d/%d slots (%.2f GiB planned)\n",
                      lo, hi - 1, n_local_moe, min_slots, max_slots, cfg.n_expert, double(plan.bytes) / double(size_t(1) << 30));
     }
+    size_t missing_b = 0;
+    for (size_t mi = 0; mi < tier_block_bytes.size(); ++mi)
+        missing_b += tier_block_bytes[mi] * size_t(std::max(0, cfg.n_expert - floor_plan.slots[mi]));
+    if (!coherent)
+        std::fprintf(stderr, "nemochonk: blocks %d..%d, %s\n", lo, hi - 1,
+                     nemochonk_ram_line(host_tier ? size_t(host_tier_target_chunks) * host_tier->chunk_bytes() : 0u, missing_b).c_str());
     return planned_exp;
 }
 
