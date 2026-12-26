@@ -787,7 +787,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                               : "out of memory: not enough host RAM for this prompt beside the running requests; it waits for one to finish");
         }
     }
-    std::vector<int> ids; bool noted_change = false;
+    std::vector<int> ids, starts; bool noted_change = false;
     prepare([&] {
         if (slots_.size() == 1 && f_.kv_capacity_full) {  // one sequence: size attention state (and free oversized QSA scratch) before regrow
             const int need = reuse_model ? S().model_->kv_capacity : int(std::min<size_t>(size_t(f_.kv_capacity_full), (seq_rows + 1023) / 1024 * 1024));
@@ -848,11 +848,12 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             if (had_rope) { S().model_->full_graphs.clear(); S().model_->mtp_graphs.clear(); }
         }
         ids.assign(prompt.begin(), prompt.end());
+        if (chat) starts = turn_starts(ids, f_.cp->run.im_start);
         if (P0) std::fprintf(stderr, "tqllm: prompt cache: %d of %zu prompt tokens reused\n", P0, prompt.size());
         if (caching()) {
             const bool exact_turn = chat && !f_.cp->run.turn_fast;
             noted_change = tqllm::note_prompt_change(S().seq_, prompt, size_t(P0), tqllm::debug_on("reuse"),
-                tqllm::turn_fast_hint(exact_turn, exact_turn ? turn_unread_splits(turn_starts(ids, f_.cp->run.im_start), P0) : 0, prompt.size() - size_t(P0)));
+                tqllm::turn_fast_hint(exact_turn, exact_turn ? turn_unread_splits(starts, P0) : 0, prompt.size() - size_t(P0)));
         }
     });
     const DecodeModel::RopeScope rope_scope(S().model_.get());  // an image prompt's M-RoPE positions for the prefill below
@@ -874,7 +875,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // kTurnMin, a chunk of kTurnShort tokens or more runs layer-major and a shorter one as kTurnStep-row decode steps, every
     // piece writes its MTP keys / values itself, and the state is kept at the last message start, so a prompt's reply is
     // the same cold and resumed. A chat prompt with no message start past kTurnMin is read as before and keeps nothing.
-    std::vector<int> starts;
     int snap = 0;
     bool snap_at_start = false, turn = false, turn_lm = false, planned = false;
     int keep_snap = cont ? held_snap : P0;  // no new snapshot: the restored one still holds P0 (phase 2: phase 1's)
@@ -997,7 +997,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         S().t_begin_ = std::chrono::steady_clock::now(); S().prefill_us_ = S().decode_us_ = 0;
         S().ctx_ = ids; S().ctx_index_.reset(); S().plen_ = ids.size(); S().copied_ = 0; S().copy_rate_ = 1.f; S().allow_wide_copy_ = true;
         S().out_.clear(); S().out_view_.clear(); S().pen_upto_ = 0; std::fill(S().pen_seen_.begin(), S().pen_seen_.end(), uint8_t(0)); S().generate_ = int(count); S().steps_ = S().toks_ = S().offered_ = 0; S().taken_ = {}; S().refilled_ = false; S().pick_ = {}; S().live_drafts_ = {}; S().dcut_ = {}; if (f_.cp->run.unified_memory || f_.slots >= c.experts) S().dcut_.seed_unified();
-        if (chat) starts = turn_starts(ids, f_.cp->run.im_start);
         turn = chat && (!starts.empty() || P0 > 0);
         if (!cont) S().chat_ = chat;  // phase 2: phase 1's prompt kind decides what a next turn resumes from
         snap = cont ? 0 : chat ? turn_kept_at(starts, P0) : caching() ? snapshot_at(P, P0, kTail) : 0;
@@ -1383,29 +1382,30 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (!(checkpoint.loop_adapter && checkpoint.loop_adapter->active()) && (f_.cache->host_tier() || outer_ram) && !f_.dfl_feat && !f_.cp->run.split && slots_.size() == 1 && T > chunk) {
             const int rows = prompt_step_rows(turn, live, P0 ? S().snap_rows_ : 0, T, chunk);
             for (int b = P0, e = 0; b < P; b = e) { e = chunk_end(b, rows); spans.push_back({b, e}); }
-            if (const int n = tqllm::flashnext::layer_outer_chunks(spans, snap)) {
+            const int outer_lim = tqllm::flashnext::layer_outer_limit(snap, gsnap, P0);
+            if (const int n = tqllm::flashnext::layer_outer_chunks(spans, outer_lim)) {
                 // largest group of chunks whose rows fit beside the plan (whole layer staged if it fits, else stage groups)
                 const size_t mtp_room = mtp_bank ? mtp_bank : (f_.mtp_cache ? f_.mtp_cache->stats().device_bytes : 0);
                 const size_t room = room_for(mtp_room, heads_parked).room, free_b = std::max(room, banks_total) - banks_total;
                 const size_t per_token = size_t(W) * (sh.wide_bf16 ? 2 : 4) + (checkpoint.run.owns_ple(c) ? size_t(c.hidden) * 4 : 0);
-                tqllm::PrefillPlan p2; tqllm::PrefillTuning t2_win; int g = 0, k2 = 0;
                 const int max_span = tqllm::flashnext::layer_outer_max_span(spans);
                 const bool uses_qsa = P0 + T > sparse_from_plan;
+                tqllm::PrefillTuning t2 = tqllm::layer_outer_tuning(sh, tu, tu.stage, max_span, block, f_.arena_prefill, checkpoint.attention_heads, uses_qsa, qsa_score_elem(uses_qsa, T, chunk));
+                tqllm::PrefillPlan p2; int g = 0, k2 = 0;
                 for (const int k : {c.experts, tu.stage}) {
                     if (outer_ram && k != c.experts) break;
-                    const tqllm::PrefillTuning t2 = tqllm::layer_outer_tuning(sh, tu, k, max_span, block, f_.arena_prefill, checkpoint.attention_heads, uses_qsa, qsa_score_elem(uses_qsa, T, chunk));
+                    t2.stage = k;
                     p2 = tqllm::prefill_plan(sh, t2, T, free_b);
                     g = tqllm::largest_prefill_window(n, 1, [&](int k_chunks) {
                         return p2.need + tqllm::flashnext::layer_outer_group_tokens(spans, n, k_chunks) * per_token <= room ? std::optional(k_chunks) : std::nullopt;
                     }).value_or(1);
-                    if (g >= 2) { k2 = k; t2_win = t2; break; }
+                    if (g >= 2) { k2 = k; break; }
                 }
                 if (g >= 2) {
                     outer = n; outer_group = g; plan = p2; f_.cp->rt.prefill_stage = k2;
-                    plan.need += tqllm::flashnext::layer_outer_group_tokens(spans, n, g) * per_token;
-                    plan.release = plan.need > free_b ? plan.need - free_b : 0;
+                    tqllm::apply_layer_outer_group(plan, tqllm::flashnext::layer_outer_group_tokens(spans, n, g) * per_token, free_b);
                     plan.host_copies = plan.host_copies / size_t(std::max(1, plan.chunks)) * tqllm::flashnext::layer_outer_stream_passes(spans, outer, outer_group);
-                    if (max_span > 0 && max_span < chunk) arena_req = std::max(t2_win.arena_bytes, tqllm::prefill_arena_bytes(std::max(256, max_span)));
+                    if (max_span > 0 && max_span < chunk) arena_req = plan.chunk.arena;
                 }
                 std::fprintf(stderr, "tqllm: prefill: %d chunks layer-outer%s (groups of %d, %d experts staged at once: plan %.0f MB + %.0f MB of rows per chunk, room %.0f MB)\n",
                              outer, outer ? "" : " does not fit, chunk by chunk", g, k2, p2.need / 1048576.0,
@@ -1526,7 +1526,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 for (int b = P0, e; b < P; b = e) { e = turn_chunk_end(starts, b, P, pc); ++nchunks; if (e - b >= kTurnShort) ++lm_chunks; }
                 if (!outer) stream_bytes = plan.host_copies / size_t(std::max(1, plan.chunks)) * size_t(lm_chunks);
             }
-            const bool hint_fast = !noted_change && tqllm::turn_fast_hint_worth_noting(turn && !turn_fast, size_t(std::max(0, nchunks - 1)), size_t(T));
+            const bool hint_fast = !noted_change && tqllm::turn_fast_hint_worth_noting(turn && !turn_fast, turn_unread_splits(starts, P0), size_t(T));
             std::fprintf(stderr, "tqllm: prefill of %d tokens in %d chunks of %d%s: needs %.0f MB (chunk %.0f, catch-up %.0f), released %zu expert banks (%.0f MB), %.0f MB free, %.1f GB of experts to stream%s\n",
                          T, nchunks, chunk, heads_parked ? " (heads parked)" : "", plan.need / 1048576.0, plan.trunk_peak / 1048576.0, plan.catchup_peak / 1048576.0, borrowed.size(),
                          ledger.borrowed_bytes() / 1048576.0, free_now() / 1048576.0, stream_bytes / 1e9, hint_fast ? " (exact turn chunks; --turn-chunks fast reads in plain chunks)" : "");

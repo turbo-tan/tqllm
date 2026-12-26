@@ -438,6 +438,15 @@ inline PrefillTuning layer_outer_tuning(const PrefillShape & s, const PrefillTun
     }
     return t;
 }
+// Add a layer-outer group's wide/PLE row buffers to the trunk peak while preserving need - max(trunk_peak, catchup_peak),
+// so resident_kv_in_plan() keeps capping resident K/V + indexer credit at the plan's context term.
+inline void apply_layer_outer_group(PrefillPlan & plan, size_t group_bytes, size_t free_bytes) {
+    const size_t peak0 = std::max(plan.trunk_peak, plan.catchup_peak);
+    const size_t ctx_bytes = plan.need > peak0 ? plan.need - peak0 : 0;
+    plan.trunk_peak += group_bytes;
+    plan.need = std::max(plan.trunk_peak, plan.catchup_peak) + ctx_bytes;
+    plan.release = plan.need > free_bytes ? plan.need - free_bytes : 0;
+}
 // The room of a prompt whose plan on the fixed room did not fit (PlanShort: another program took GPU memory since the
 // start). `free_bytes`: what was free with the banks released, the MTP bank (`mtp_bank`) included; of it `mtp` counts for
 // this plan (plan_room). Less the scratch every chunk needs whatever its length (count_short_chunk_scratch adds scratch to

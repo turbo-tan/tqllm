@@ -144,8 +144,13 @@ inline int prefill_min_chunk(int chunk, int new_tokens, bool turn) {
 inline size_t turn_unread_splits(const std::vector<int> & starts, int from) {
     return size_t(starts.end() - std::upper_bound(starts.begin(), starts.end(), from));
 }
+// Upper position bound for layer-outer chunks: stop at gsnap when it sits strictly past `from` (and before `snap`),
+// so step_outer() never advances recurrent/conv/PLE state across gsnap before take_kept() snapshots it.
+inline int layer_outer_limit(int snap, int gsnap, int from) {
+    return (gsnap > from && (snap <= 0 || gsnap < snap)) ? gsnap : snap;
+}
 // Layer-outer prefill (every layer over a group of chunks, so a layer's streamed experts are uploaded once per group):
-// how many leading chunks [b, e) run that way. Every chunk up to the prompt-cache snapshot boundary (the snapshot is
+// how many leading chunks [b, e) run that way. Every chunk up to the limit boundary (snap or gsnap; the snapshot is
 // taken once they are done; the tail after it runs as before), each of kTurnShort+ tokens (shorter chunks are not
 // layer-major); 0 unless at least two (one chunk is layer-major already).
 inline int layer_outer_chunks(const std::vector<std::pair<int, int>> & spans, int snap) {

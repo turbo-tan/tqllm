@@ -1,6 +1,7 @@
 // Flash-Next start-up memory plan (memory_plan.hpp, no CUDA): pinned to the numbers of real starts.
 #include "models/qwen/qwen4exp/memory_plan.hpp"
 #include "core/prefill_windows.hpp"
+#include "core/prompt_change.hpp"
 #include <cstdio>
 #include <set>
 #include <stdexcept>
@@ -992,6 +993,78 @@ int main() {
         });
         check(old_six.value_or(1) == 3 && win_six.value_or(1) == 2 && layer_outer_stream_passes(six, 6, 2) == 3,
               "#592 uneven 6-span multi-group: old picked g=3 (group 1 OOM 15K), new picks g=2 (max 10K) -> 3 passes");
+
+        // (d) PR #595 review Bug 1: single-message / warm turn split across >=5 grid chunks must NOT hint --turn-chunks fast.
+        {
+            const std::vector<int> single_msg_starts{65536};  // one 65K user message + <|im_start|>assistant\n
+            const int P_single = 65540, ch_single = 16384;
+            int nchunks = 0;
+            for (int b = 0, e; b < P_single; b = e) { e = turn_chunk_end(single_msg_starts, b, P_single, ch_single); ++nchunks; }
+            check(nchunks == 5 && turn_unread_splits(single_msg_starts, 0) == 1 &&
+                  tqllm::turn_fast_hint_worth_noting(true, size_t(std::max(0, nchunks - 1)), size_t(P_single)) &&
+                  !tqllm::turn_fast_hint_worth_noting(true, turn_unread_splits(single_msg_starts, 0), size_t(P_single)),
+                  "#595 bug 1: cold 65K single-message prompt (5 chunks, 1 split) suppresses --turn-chunks fast hint");
+            const std::vector<int> warm_starts{1024, 66560};
+            int nchunks_warm = 0;
+            for (int b = 1024, e; b < 66564; b = e) { e = turn_chunk_end(warm_starts, b, 66564, ch_single); ++nchunks_warm; }
+            check(nchunks_warm == 5 && turn_unread_splits(warm_starts, 1024) == 1 &&
+                  !tqllm::turn_fast_hint_worth_noting(true, turn_unread_splits(warm_starts, 1024), 65540),
+                  "#595 bug 1: warm single-message turn across 5 chunks suppresses --turn-chunks fast hint");
+            const std::vector<int> multi_starts{1370, 2740, 4110, 5480, 9000};
+            check(turn_unread_splits(multi_starts, 0) == 5 &&
+                  tqllm::turn_fast_hint_worth_noting(true, turn_unread_splits(multi_starts, 0), 9004),
+                  "#595 bug 1: cold multi-message prompt (>=4 splits, >=8192 tokens) keeps --turn-chunks fast hint");
+        }
+
+        // (e) PR #595 review Bug 2: host_tier() layer-outer groups must never cross gsnap.
+        {
+            // Last user message > grid (24576) with >= kTurnShort remainder before snap (28000)
+            const std::vector<std::pair<int, int>> sp_gsnap{{0, 8192}, {8192, 16384}, {16384, 24576}, {24576, 28000}, {28000, 28020}};
+            const int lim_inner = layer_outer_limit(28000, 24576, 0);
+            const int n_old = layer_outer_chunks(sp_gsnap, 28000), n_new = layer_outer_chunks(sp_gsnap, lim_inner);
+            check(lim_inner == 24576 && n_old == 4 && n_new == 3 && sp_gsnap[size_t(n_new) - 1].second == 24576,
+                  "#595 bug 2: gsnap before snap caps layer_outer_chunks at gsnap so no group crosses it");
+            // Single long chat message (snap == 0, gsnap > P0)
+            const std::vector<std::pair<int, int>> sp_single{{0, 16384}, {16384, 32768}, {32768, 40000}};
+            const int lim_single = layer_outer_limit(0, 32768, 0);
+            check(lim_single == 32768 && layer_outer_chunks(sp_single, lim_single) == 2 &&
+                  sp_single[size_t(layer_outer_chunks(sp_single, lim_single)) - 1].second == 32768,
+                  "#595 bug 2: snap == 0 with gsnap > P0 caps layer_outer_chunks at gsnap");
+            // Resumed at gsnap (gsnap == P0): keep snap limit; defensive gsnap >= snap > 0 also keeps snap
+            check(layer_outer_limit(65000, 16384, 16384) == 65000 && layer_outer_limit(24576, 28000, 0) == 24576 &&
+                  layer_outer_limit(24576, 0, 0) == 24576,
+                  "#595 bug 2: gsnap == P0 or gsnap == 0 or gsnap >= snap preserves snap");
+        }
+
+        // (f) PR #595 review Bug 4: apply_layer_outer_group updates trunk_peak so ledger_resident_credit keeps ctx cap.
+        {
+            const size_t group_bytes = layer_outer_group_tokens(s87, n87, 64) * per_token;
+            const size_t ctx_before = p2_87.need - std::max(p2_87.trunk_peak, p2_87.catchup_peak);
+            tqllm::PrefillPlan old_pl = p2_87;
+            old_pl.need += group_bytes;  // old buggy update: peak stayed unchanged, inflating need - peak
+            tqllm::PrefillPlan new_pl = p2_87;
+            tqllm::apply_layer_outer_group(new_pl, group_bytes, free_b_87);
+            const size_t kv_res = 924 * kMiB, idx_res = 198 * kMiB;
+            const size_t over_kv = ctx_before + 500 * kMiB;  // e.g. quantized trunk KV beside BF16 MTP KV > ctx_before
+            const size_t old_credit = ledger_resident_credit(false, over_kv, idx_res, old_pl.need, std::max(old_pl.trunk_peak, old_pl.catchup_peak));
+            const size_t new_credit = ledger_resident_credit(false, over_kv, idx_res, new_pl.need, std::max(new_pl.trunk_peak, new_pl.catchup_peak));
+            check(new_pl.need - std::max(new_pl.trunk_peak, new_pl.catchup_peak) == ctx_before &&
+                  new_pl.trunk_peak == p2_87.trunk_peak + group_bytes &&
+                  old_credit > ctx_before && new_credit == ctx_before,
+                  "#595 bug 4: apply_layer_outer_group preserves need - max(trunk, catchup) == ctx_bytes");
+            check(ledger_resident_credit(false, kv_res, idx_res, new_pl.need, std::max(new_pl.trunk_peak, new_pl.catchup_peak)) ==
+                  std::min(kv_res + idx_res, ctx_before),
+                  "#595 bug 4: ordinary resumed K/V + indexer credit capped at ctx_bytes");
+            // When catchup_peak > trunk_peak, adding group_bytes raises need only by the excess over catchup_peak
+            tqllm::PrefillPlan cp_pl; cp_pl.trunk_peak = 100 * kMiB; cp_pl.catchup_peak = 500 * kMiB; cp_pl.need = 700 * kMiB;
+            tqllm::apply_layer_outer_group(cp_pl, 600 * kMiB, 300 * kMiB);
+            check(cp_pl.trunk_peak == 700 * kMiB && cp_pl.need == 900 * kMiB && cp_pl.release == 600 * kMiB &&
+                  cp_pl.need - std::max(cp_pl.trunk_peak, cp_pl.catchup_peak) == 200 * kMiB,
+                  "#595 bug 4: catchup_peak > trunk_peak branch preserves ctx_bytes and updates release");
+            // Hoisted arena_req reuse: plan.chunk.arena equals max(t2.arena_bytes, prefill_arena_bytes(max(256, max_span)))
+            check(p2_87.chunk.arena == std::max(t2_87.arena_bytes, tqllm::prefill_arena_bytes(std::max(256, max87))),
+                  "#595 bug 4: p2.chunk.arena matches arena_req when arena_now == 0");
+        }
     }
 
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");
