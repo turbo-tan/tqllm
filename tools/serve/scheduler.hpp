@@ -260,6 +260,7 @@ private:
         DecodeResult result;
         bool done = false;
         bool stream = false;  // stream: partial / version updated after every step
+        bool refused = false;  // no memory for it beside the running requests, once at least
         bool images_released = false;  // set once job->images was freed before prefill; disables OOM requeue
         std::atomic<bool> cancel{false};
         std::chrono::steady_clock::time_point start;
@@ -515,6 +516,7 @@ private:
             phase_[size_t(s)] = SlotPhase::Idle;
             std::lock_guard<std::mutex> lock(mutex_);
             wait_until_ = finished_ + 1;
+            job->refused = true;
             job->queued_at = std::chrono::steady_clock::now();
             job->in_queue_timing = true;
             queue_.push_front(job);
@@ -742,6 +744,8 @@ private:
                     phase_[size_t(best)] = SlotPhase::PendingPrefill;
                     queue_.erase(next);
                     admitted.push_back(active_[size_t(best)]);
+                    // it starts before anything behind it is admitted: refused again, it would find a new neighbour each time
+                    if (job->refused) break;
                 }
             }
             if (!admitted.empty()) {  // this thread runs the engine: clear a pending CUDA error; a lost context fails them all

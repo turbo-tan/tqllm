@@ -85,6 +85,7 @@ struct MockConfig {
     int oom_chunk = -1;
     int oom_fired = 0;
 
+    std::function<void(const std::vector<uint32_t> & prompt, int others)> on_prefill_begin;  // others: slots still writing
     std::function<void(int slot, int chunk_idx)> on_prefill_chunk;
     std::function<void(int slot)> on_decode_step;
     uint32_t forced_first_tok = UINT32_MAX;
@@ -136,6 +137,11 @@ public:
     }
 
     void spec_prefill_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override {
+        if (cfg_.on_prefill_begin) {
+            int others = 0;
+            for (int s = 0; s < int(slot_.size()); ++s) others += s != cur_ && !slot_[size_t(s)].done;
+            cfg_.on_prefill_begin(prompt, others);
+        }
         auto & st = slot_[size_t(cur_)];
         st.prompt = prompt;
         st.out.clear();
@@ -1108,6 +1114,82 @@ int main() {
         check(in_time, hangs ? "test 11: a hanging chat loses its slot" : "test 11: the end of the chat frees its slot");
         scope.reset();
         check(late.get().error.empty(), "test 11: the next prompt runs");
+    }
+
+    // Test 12: the client hangs up between the thinking and the answer. The answer's request is cancelled, and the slot is
+    // free at once, though the chat's own scope is still open.
+    {
+        MockConfig cfg;
+        cfg.slots = 1;
+        g_cfg = &cfg;
+        tqllm::Model model("scheduler-chunked.fixture", "", 1024, 1);
+        tqserve::Scheduler sched(tok, model, 1024);
+        tqserve::ChatRequest chat, other;
+        chat.chat = other.chat = false;
+        chat.prompt_ids = make_prompt(4, 1); chat.max_tokens = 3;
+        other.prompt_ids = make_prompt(8, 5); other.max_tokens = 3;
+        tqserve::Scheduler::BudgetScope scope(&sched, chat);
+        auto thinking = chat; thinking.continuation = 1;
+        check(sched.submit(thinking).error.empty(), "test 12: the thinking ends");
+        const auto t0 = std::chrono::steady_clock::now();
+        auto late = std::async(std::launch::async, [&] { return sched.submit(other); });
+        auto answer = chat; answer.continuation = 2; answer.is_cancelled = [] { return true; };
+        check(sched.submit(answer).finish_reason == "cancelled", "test 12: the answer of a client that is gone is cancelled");
+        check(late.get().error.empty(), "test 12: the next prompt runs");
+        check(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1), "test 12: and does not wait for the held slot to expire");
+    }
+    // Test 13: a prompt refused beside two running requests is tried again when one ends, at most once per running request,
+    // and before every prompt that came later. With nothing else running it runs, or its client gets the error.
+    for (const bool fits_alone : {true, false}) {
+        MockConfig cfg;
+        cfg.slots = 3;
+        g_cfg = &cfg;
+        const auto big = make_prompt(8, 5), later = make_prompt(8, 9);
+        std::mutex mu;
+        std::vector<char> order;  // starts: R(unning), B(ig), L(ater)
+        std::promise<void> writing, go;
+        std::shared_future<void> release = go.get_future();
+        cfg.on_prefill_begin = [&](const std::vector<uint32_t> & p, int others) {
+            std::lock_guard<std::mutex> lk(mu);
+            order.push_back(p == big ? 'B' : p == later ? 'L' : 'R');
+            if (p == big && (others > 0 || !fits_alone)) throw std::runtime_error("out of memory: mock, not enough host RAM");
+        };
+        std::atomic<bool> first{true};
+        cfg.on_decode_step = [&](int) { if (first.exchange(false)) { writing.set_value(); release.wait(); } };
+        tqllm::Model model("scheduler-chunked.fixture", "", 1024, 3);
+        tqserve::Scheduler sched(tok, model, 1024);
+        const auto send = [&](const std::vector<uint32_t> & ids, uint32_t n) {
+            return std::async(std::launch::async, [&sched, ids, n] {
+                tqserve::ChatRequest q;
+                q.chat = false; q.prompt_ids = ids; q.max_tokens = n; q.return_token_ids = true;
+                return sched.submit(q);
+            });
+        };
+        const auto queued = [&](const char * n) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (sched.status_json().find(std::string("\"queued\":") + n) == std::string::npos && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+        };
+        auto a = send(make_prompt(4, 1), 30);  // two replies of different length, then the big prompt and one more
+        writing.get_future().wait();
+        auto c = send(make_prompt(4, 2), 60);
+        queued("1");
+        auto b = send(big, 3);
+        queued("2");
+        auto l = send(later, 3);
+        queued("3");
+        go.set_value();
+        const bool in_time = b.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        check(in_time, "test 13: a refused prompt does not wait for ever");
+        if (!in_time) std::_Exit(1);
+        const auto rb = b.get();
+        check(a.get().error.empty() && c.get().error.empty(), "test 13: the running replies are complete");
+        if (fits_alone) check(rb.error.empty() && rb.token_ids.size() == 3, "test 13: alone it runs");
+        else check(rb.error.find("out of memory") != std::string::npos, "test 13: alone and still too large: its client gets the error");
+        check(l.get().error.empty(), "test 13: the later prompt runs");
+        std::lock_guard<std::mutex> lk(mu);
+        const auto tries = std::count(order.begin(), order.end(), 'B');
+        check(tries == 3, "test 13: one try beside two, one beside one, one alone");
+        check(!order.empty() && order.back() == 'L' && std::count(order.begin(), order.end(), 'L') == 1, "test 13: the later prompt never overtakes it");
     }
 
     std::filesystem::remove_all(dir);
