@@ -99,7 +99,7 @@ public:
     std::shared_ptr<tqllm::flashnext::LoopAdapter> loop_adapter;
     int think_start_id = -1, think_end_id = -1;
     inline int trunk_state_slots() const;
-    inline int count_attention_slots() const;
+    inline int count_attention_slots(bool here = false) const;  // here: with --split layer this rank's own only
     double epsilon = 0.;
     int key_heads = 0, value_heads = 0, state_dim = 0, conv_kernel = 0;
     bool gdn_grouped_heads = false;

@@ -614,5 +614,21 @@ inline RequestHostRam request_host_ram(size_t prompt, size_t count, size_t seq_r
     r.start = new_state ? sequence_host_bytes(seq_rows, kv_host_row, index_row, 0) : 0;
     return r;
 }
+// Host bytes of one sequence row, all attention layers whose state this rank holds: its trunk layers in their K/V format, and
+// the MTP layer when it drafts with it. That one keeps BF16 rows whatever the trunk uses. index: the raw keys of one layer
+struct HostRowBytes { uint64_t kv = 0, index = 0; };
+inline HostRowBytes request_host_rows(int trunk_here, uint64_t trunk_kv, bool mtp_here, uint64_t bf16_kv, uint64_t index) {
+    return {uint64_t(trunk_here) * trunk_kv + (mtp_here ? bf16_kv : 0), uint64_t(trunk_here + (mtp_here ? 1 : 0)) * index};
+}
+// The host RAM a request finds beside running ones once the tier has given back all it can (`chunks` bytes). Buffers of
+// finished requests that wait for reuse are given back before it is refused, not when it fits without that
+template <class Available, class Reclaim>
+inline uint64_t most_host_ram(const RequestHostRam & ram, uint64_t chunks, Available available, Reclaim reclaim) {
+    const auto most = [&]() -> uint64_t { const uint64_t now = available(); return now ? now + chunks : 0; };
+    const uint64_t first = most();
+    if (ram.fits(first)) return first;
+    reclaim();
+    return most();
+}
 
 }  // namespace tqllm::flashnext

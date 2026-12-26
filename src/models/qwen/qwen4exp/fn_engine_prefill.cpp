@@ -607,20 +607,23 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: host K/V gather rows released: %.0f MB\n", fr / 1048576.0);
         }
     };
+    const bool need_mtp = f_.mtp_cache != nullptr && f_.drafts > 0 && !f_.cp->run.self_spec;
     // the expert tier in RAM makes room for this request's host buffers; false: they do not fit even so. The device is synced
     // here: no copy reads a chunk that goes. alone = false (another request runs): chunks are given back, none is added
     auto fit_host_ram = [&](bool alone) {
         if (!f_.tier || !f_.tier->chunks()) return true;
         const uint64_t ring_left = 2 * (f_.tier_ring_half - std::min<uint64_t>(f_.tier_ring_half, DecodeModel::stage().ring_half_bytes()));
-        const uint64_t attn = uint64_t(f_.cp->count_attention_slots());
         const bool host_pages = kv_host && tqllm::flashnext::kv_vmm_pages(
             tqllm::has_mma_m16n8(), std::max(seq_rows, size_t(f_.kv_capacity_full)), kv_keep, 1, f_.cp->run.parallel && caching());
+        const uint64_t bf16 = 4 * uint64_t(f_.cp->attention_kvheads) * uint64_t(f_.cp->attention_dim);
+        const auto row = tqllm::flashnext::request_host_rows(f_.cp->count_attention_slots(true), f_.mem_shape.kv_pos_bytes ? f_.mem_shape.kv_pos_bytes : bf16,
+            need_mtp && f_.cp->run.head_here(), bf16, uint64_t(f_.cp->config.index_dim) * sizeof(float));
         const auto ram = tqllm::flashnext::request_host_ram(prompt.size(), count, seq_rows, !reuse_model, f_.tier_rows_per_token, f_.tier_kv_per_token,
-            kv_host ? kv_keep : 0, !host_pages ? 0 : f_.mem_shape.kv_pos_bytes ? attn * f_.mem_shape.kv_pos_bytes : f_.tier_kv_per_token,
-            attn * uint64_t(f_.cp->config.index_dim) * sizeof(float), ring_left);
+            kv_host ? kv_keep : 0, host_pages ? row.kv : 0, row.index, ring_left);
         ck(cudaDeviceSynchronize());
         // a prompt that does not fit even with every chunk given back leaves the running requests' experts where they are
-        const uint64_t now = f_.host_available(), most = now ? now + uint64_t(f_.tier->attached_chunks()) * f_.tier->chunk_bytes() : 0;
+        const uint64_t most = alone ? 0 : tqllm::flashnext::most_host_ram(ram, uint64_t(f_.tier->attached_chunks()) * f_.tier->chunk_bytes(),
+            [&] { return f_.host_available(); }, [] { tqllm::reclaim_host_caches(); });
         const uint64_t available = alone || ram.fits(most) ? f_.fit_tier(ram.keep, alone) : most;
         if (alone || ram.fits(available)) return true;
         std::fprintf(stderr, "tqllm: this request takes %.0f MB of host RAM at its start and %.0f MB must stay free; %.0f MB are available beside the running requests\n",
@@ -911,7 +914,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
     } unpark_guard{checkpoint, heads_parked, parking_heads, two_rank_single_slot, agreed_failure, f_.drafter.get()};
     std::unique_ptr<Device<float>> last_row;  // heads parked: the last chunk's head row, picked once they are back
-    const bool need_mtp = f_.mtp_cache != nullptr && f_.drafts > 0 && !f_.cp->run.self_spec;
     size_t bounded_need = 0;
     auto finalize_schedule = [&](bool planned) {
         // Both ranks exchange their proposals, including a rank that skipped planning. Text and image turns share
