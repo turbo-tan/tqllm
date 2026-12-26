@@ -335,6 +335,33 @@ int main() {
         cudaFree(const_cast<void *>(k6m.p)); cudaFree(const_cast<void *>(k6m.aux));
         verdict("k6_merge_rescore_argmax", ok_merge, "identical to u4h_topk16 + k6_rescore_argmax");
     }
+    if (tqllm::has_mma_m16n8()) {  // a Q5_K head: 3-bit screen + rescore gives the argmax of the full head, plain and tiled
+        const int rows = 2048, k = 512, nc = 7; const size_t nel = size_t(rows) * k;
+        std::vector<char> w5(size_t(rows) * (k / 256) * 176);
+        for (char & c : w5) c = char(g() & 0xff);
+        for (size_t b = 0; b < w5.size(); b += 176) { const __half d[2] = {__float2half(0.002f), __float2half(0.03f)}; std::memcpy(w5.data() + b, d, 4); }
+        std::vector<__half> xh(size_t(nc) * k); for (auto & v : xh) v = __float2half(nd(g));
+        std::vector<void *> mem; const auto raw = [&](size_t bytes) { void * p = nullptr; cudaMalloc(&p, bytes); mem.push_back(p); return p; };
+        const auto up = [&](const void * h, size_t bytes) { void * p = raw(bytes); cudaMemcpy(p, h, bytes, cudaMemcpyHostToDevice); return static_cast<const void *>(p); };
+        const auto * x = static_cast<const __half *>(up(xh.data(), xh.size() * 2));
+        auto * w8 = static_cast<int8_t *>(raw(nel)); auto * sc = static_cast<__half *>(raw(nel / 16 * 2));
+        auto * w3 = static_cast<uint8_t *>(raw(nel / 256 * 96)), * kr = static_cast<uint8_t *>(raw(nel / 256 * 20));
+        tqllm_cuda::q5k_to_i8(up(w5.data(), w5.size()), w8, sc, rows, k, nullptr);
+        tqllm_cuda::k3_from_i8h(w8, sc, w3, kr, int64_t(nel), nullptr);
+        auto * logits = static_cast<float *>(raw(size_t(nc) * rows * 4)); auto * out = static_cast<uint32_t *>(raw(size_t(nc) * 4));
+        void * scr = raw(tqllm_cuda::u4h_topk16_scratch_bytes(nc));
+        for (const bool tiled : {false, true}) {
+            tqllm::Mat m = tqllm::weight_format(13)->load(w5, rows, k, up, nullptr);
+            const bool is_tiled = tiled && tqllm::tile_dense(m);
+            m.fmt->matvec_f32(m, x, logits, nc, nullptr);
+            const auto lg = host(logits, size_t(nc) * rows); std::vector<uint32_t> want(nc);
+            for (int c = 0; c < nc; ++c) want[size_t(c)] = uint32_t(std::max_element(lg.begin() + int64_t(c) * rows, lg.begin() + int64_t(c + 1) * rows) - lg.begin() - int64_t(c) * rows);
+            const int ncand = tqllm_cuda::k3_topk16_chunks(w3, kr, x, rows, k, nc, scr, nullptr, false);
+            tqllm_cuda::k6_merge_rescore_argmax(static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux), is_tiled, x, scr, ncand, k, nc, out, nullptr, 6);
+            verdict(tiled ? "Q5_K head rescore, tiled" : "Q5_K head rescore", is_tiled == tiled && host(out, nc) == want, "the full head's argmax");
+        }
+        for (void * p : mem) cudaFree(p);
+    }
     if (std::getenv("TQLLM_DFLASH_BENCH")) {
         const int rows = 248320, k = 2048;
         uint8_t * dw3 = nullptr, * dkr3 = nullptr;

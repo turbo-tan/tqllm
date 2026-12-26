@@ -6,6 +6,7 @@
 #include "decode_rules.hpp"
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -187,6 +188,50 @@ int main() {
     expect(!hc_row_scales_h(512, false, true), "a mixer without an FP16 copy (TQ3_4S) keeps the other paths");
     expect(!hc_row_scales_h(512, true, false), "CPU-side projections need the fp32 rows");
     expect(!hc_row_scales_only(512, true, false), "non-BF16 inject needs the fp32 rows");
+
+    //    A quantised mixer whose file merges down and inject (UD-IQ4_XS) takes one path at every width: 8 rows and 9 rows took two,
+    //    whose norms and sums differ in the last bits. Rows the engine stacks keep the bits of the separate launches.
+    for (int n = 1; n <= 64; ++n) {
+        expect(hc_merged_rows(n, 1, true), "merged in the file: one path for 1 to 64 rows");
+        expect(!hc_merged_rows(n, 1, false) && !hc_merged_rows(n, 4, false), "stacked by the engine: the separate launches' bits");
+    }
+
+    //    Copies of a Q5_K head: only in room the memory plan does not need
+    expect(head_copies_fit(1000, 400, 500, 100) && !head_copies_fit(999, 400, 500, 100), "head copies and their scratch stay out of the plan's keep");
+    expect(!head_copies_fit(1000, 0, 1, 1) && !head_copies_fit(300, 400, 0, 0), "no plan, or no room above it: no head copies");
+    //    ... whose build needs a block's rows, codes and scales and the tiling's second copy of the block, not of the whole head
+    expect(head_build_scratch(248320, 2048, 1408) == size_t(32768) * (1408 + 2048 + 256 + 1024), "the head build's scratch counts the tiling");
+    expect(head_build_scratch(100, 2048, 1408) == size_t(100) * 4736 && kHeadBuildRows % 16 == 0, "a short head: one block");
+    //    ... and a copy that finds no room is left out; other errors stay errors
+    const auto failing = [](const char * why) { return [why]() -> std::unique_ptr<int> { throw std::runtime_error(why); }; };
+    int cleared = 0; const auto clear = [&] { ++cleared; };
+    expect(*head_copy_or_none([] { return std::make_unique<int>(3); }, clear) == 3 && cleared == 0, "a head copy that fits is used");
+    expect(!head_copy_or_none(failing("tile_expert_rows_device: out of memory"), clear) && cleared == 1, "no room for a head copy: go on without it, no error left behind");
+    bool thrown = false;
+    try { head_copy_or_none(failing("invalid device ordinal"), clear); } catch (const std::runtime_error &) { thrown = true; }
+    expect(thrown, "another error is not hidden");
+    //    A request may keep more free than the load did (after a long prompt): the larger reserve decides
+    expect(head_copy_keep(1000, 3000) == 3000 && head_copy_keep(3000, 1000) == 3000 && head_copy_keep(0, 0) == 0, "the larger of the two reserves counts");
+    expect(head_copies_fit(5000, head_copy_keep(1000, 0), 2000, 500) && !head_copies_fit(5000, head_copy_keep(1000, 3000), 2000, 500),
+           "copies that fit beside the load's reserve do not fit beside a request's larger one");
+    //    --exact on: a Q5_K head runs whole, because the right token can stand outside the 16 candidates
+    expect(!head_shortlist_ok(true, true) && head_shortlist_ok(true, false) && head_shortlist_ok(false, true) && head_shortlist_ok(false, false), "Q5_K head and --exact on: no shortlist");
+    //    ... but the copies the drafts read stay: drafts are checked
+    const auto copies = [](bool q5, bool exact, bool drafts, bool vocab) { const auto c = head_copies(q5, exact, drafts, vocab); return int(c.choose) * 100 + int(c.whole) * 10 + int(c.shortlist); };
+    expect(copies(true, true, true, true) == 1 && copies(true, true, true, false) == 10 && copies(true, true, false, true) == 0, "Q5_K, exact on: only what the drafts read");
+    expect(copies(true, false, true, true) == 101 && copies(true, false, true, false) == 110 && copies(true, false, false, true) == 100, "Q5_K, exact off: the choice and the drafts");
+    expect(copies(false, true, true, true) == 101 && copies(false, true, false, false) == 100, "Q6_K: the same in both modes");
+    //    ... no whole 4-bit copy that nobody reads: with a draft vocabulary the drafts read the shortlist's
+    //    Without a drafter the room asked for is that of the copy that gets built (TQFN_VERIFY_HEAD=u4h: the 4-bit one)
+    const auto one = [](bool q5, bool exact, bool k3) { const auto c = verify_head_copy(q5, exact, k3); return int(c.choose) * 100 + int(c.whole) * 10 + int(c.shortlist); };
+    expect(one(true, false, true) == 100 && one(true, false, false) == 10 && one(true, true, true) == 0 && one(true, true, false) == 0, "one copy, the kind that is built");
+    //    --split layer, several sequences: a copy on one rank only would pick other tokens there
+    expect(head_choice_agreed(2, 2) && head_choice_agreed(0, 0) && !head_choice_agreed(0, 2) && !head_choice_agreed(1, 2), "the ranks choose from the same copy or from none");
+
+    //    Mixer rows of two tensors in one launch: only where each row keeps its own sums
+    expect(mixer_rows_join(1, 256, false) && mixer_rows_join(64, 256, false) && !mixer_rows_join(65, 256, false) && !mixer_rows_join(0, 256, false), "1 to 64 rows join");
+    expect(!mixer_rows_join(1, 256, true) && mixer_rows_join(2, 256, true), "one row that picks its kernel by the row count stays apart");
+    expect(mixer_rows_join(15, 16, false) && !mixer_rows_join(16, 16, false) && !mixer_rows_join(64, 16, false) && mixer_rows_join(64, 0, false), "from --dense-min on, the dense GEMM keeps the two matrices apart");
 
     // 8. expert slots from free memory (manifest slots=auto). RTX 3090, Flash-Next IQ4_XS on 10-18: one slot of every
     //    layer is 121.9 MB (14625 MB of banks at 120 slots); with the banks released ~17.3 GB were free and a 33K context

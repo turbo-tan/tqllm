@@ -292,7 +292,7 @@ flags:
   - name: TQFN_COPY_MIN
     kind: debug
     default: "6"
-    doc: "Minimum copy-draft suffix match length (0 = off) to override DFlash2 tree with a linear copy chain"
+    doc: "Tokens of the text's end that must match before a copy draft replaces the DFlash2 tree (or its chain), and the least length of the copy (0 = never). With --exact on a copy has at most 7 tokens, so 8 or more turns these copies off there"
   - name: TQFN_DRAFT_VOCAB
     kind: user
     default: "-"

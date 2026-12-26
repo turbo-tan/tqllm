@@ -49,7 +49,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQLLM_DFLASH_TAU` | 0 | Muse DFlash2: confidence threshold among top-16 candidates to truncate draft chain |  |
 | `TQLLM_TOPK_MT` | 0 | multi-tile override for u4h/k3 topk16 verification head (0 = auto) |  |
 | `TQFN_DFL_TREE_BUDGET` | 7 | Draft node budget (1..15) for DFlash2 tree verification (total verify tokens = budget + 1) |  |
-| `TQFN_COPY_MIN` | 6 | Minimum copy-draft suffix match length (0 = off) to override DFlash2 tree with a linear copy chain |  |
+| `TQFN_COPY_MIN` | 6 | Tokens of the text's end that must match before a copy draft replaces the DFlash2 tree (or its chain), and the least length of the copy (0 = never). With --exact on a copy has at most 7 tokens, so 8 or more turns these copies off there |  |
 | `TQFN_GPU_PLE` | 1 | 1 / 0: map per-layer token embeddings into device-readable pinned host memory when enough host RAM is free |  |
 | `TQFN_PREFILL_MXFP8` | 1 | 1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens |  |
 | `TQFN_VERIFY_HEAD` | k3 | k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables) |  |
@@ -115,6 +115,7 @@ Generated from `config/debug_keys.yaml`.
 | `cuda_fault` | N | tqserve: the N-th admitted request faults the GPU (tests the lost-context path) |
 | `decode` |  | Qwen3.5: decode progress on stderr |
 | `df_q8` |  | Qwen4/Muse15 MLX DFlash2: use Q8 drafter weights instead of 4-bit NAX (A/B) |
+| `head_full` |  | Qwen4: the greedy token from the whole output head, never from the 16 candidates of its 3 or 4 bit copy; the draft copies stay |
 | `muse_bf16` |  | Muse15 MLX: keep dense weights and lm_head in BF16 instead of affine Q4/Q8 (A/B) |
 | `muse_q8` |  | Muse15 MLX: use affine Q8 g64 dense weights instead of 4-bit NAX (A/B) |
 | `muse_qsa` | FILE | Muse CUDA --qsa-from: read the QSA indexers from GGUF FILE instead of the model file |
@@ -254,6 +255,7 @@ Generated from `config/debug_keys.yaml`.
 | `sample_chain` |  | sampled requests draft one chain instead of the token tree |
 | `sample_stats` |  | exact sampling: re-score rounds per sampled column, cumulative, at each reply end |
 | `seqmem` |  | Flash-Next: each per-sequence K/V buffer request on stderr |
+| `side_delay` | MS | Qwen4 decode: hold the side stream back MS milliseconds at its start and after its mark; the text must stay the same (finds missing waits) |
 | `situ_check` |  | Vulkan Inkling: GPU expert activations compared bitwise with the CPU (mismatch count on stderr) |
 | `split` |  | Flash-Next --split layer: every collective in order (where two ranks' sequences part) |
 | `splittime` |  | Flash-Next split prefill: per-part times for blocks of 256+ rows |
