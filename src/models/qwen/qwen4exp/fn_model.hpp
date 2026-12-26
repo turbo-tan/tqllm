@@ -1053,7 +1053,8 @@ inline std::array<std::vector<char>, 6> repack_expert(const Checkpoint & checkpo
 // The packed experts built in pinned host memory from the GGUF: the bytes tqfn-pack writes (untiled), without the file.
 // Only layers [lo, hi) are held (--split layer: this rank's trunk layers; each rank held all 48 layers, 2 x 51 GB on a
 // 124 GB 2x RTX 4090 host, and the per-layer token embedding pages were pushed out: decode 15-73 tok/s, a rank OOM-killed).
-inline PackedExperts build_packed(const Checkpoint & checkpoint, int threads, int lo = 0, int hi = 1 << 30) {
+// pack_layout: its sizes only; build_packed: the experts written into `host` (pe.bytes, pinned).
+inline PackedExperts pack_layout(const Checkpoint & checkpoint, int lo = 0, int hi = 1 << 30) {
     const auto & c = checkpoint.config; PackedExperts pe; pe.layers = c.layers; pe.experts = c.experts; pe.sizes.resize(size_t(c.layers));
     pe.lo = std::max(0, lo); pe.hi = std::min(c.layers, hi);
     uint64_t off = 0;
@@ -1063,7 +1064,10 @@ inline PackedExperts build_packed(const Checkpoint & checkpoint, int threads, in
         pe.base.push_back(off); pe.block.push_back(b); off += b * uint64_t(c.experts);
     }
     const auto span = packed_span(pe.base, pe.block, c.experts, pe.lo, pe.hi);
-    pe.bytes = size_t(span.second - span.first); char * host = nullptr; ck(cudaMallocHost(reinterpret_cast<void **>(&host), pe.bytes));
+    pe.bytes = size_t(span.second - span.first); return pe;
+}
+inline PackedExperts build_packed(const Checkpoint & checkpoint, int threads, PackedExperts pe, char * host) {
+    const auto & c = checkpoint.config; const auto span = packed_span(pe.base, pe.block, c.experts, pe.lo, pe.hi);
     char * origin = host - span.first;  // map + base[l] for the held layers
     std::atomic<int64_t> next{0}; const int64_t total = int64_t(pe.hi - pe.lo) * c.experts; std::vector<std::thread> pool;
     for (int t = 0; t < std::max(1, threads); ++t) pool.emplace_back([&] {

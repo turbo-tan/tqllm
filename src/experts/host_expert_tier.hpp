@@ -123,7 +123,7 @@ public:
     int chunks() const { return int(chunk_mem_.size()); }
     size_t chunk_bytes() const { return chunk_bytes_; }
     bool attached(int chunk) const { return chunk_mem_.at(size_t(chunk)) != nullptr; }
-    int attached_chunks() const { int n = 0; for (char * m : chunk_mem_) n += m != nullptr; return n; }
+    int attached_chunks(int from = 0) const { int n = 0; for (size_t k = size_t(from); k < chunk_mem_.size(); ++k) n += chunk_mem_[k] != nullptr; return n; }
     // chunk `chunk`'s blocks in use, in `memory` (chunk_bytes, caller-owned, pinned).
     // Transactional & non-allocating: cannot throw after publishing `chunk_mem_[chunk]`.
     void attach(int chunk, char * memory) {
@@ -1647,11 +1647,11 @@ private:
 // memory freed) until `need` bytes are available, then detached chunks attached again while one more still leaves `need`.
 // The caller has drained every copy (device sync) and holds no tier pins. attach = false: chunks are only given back (a
 // prompt beside a running reply). most: never more than this many (what give_back_chunk left when the system refused pinned
-// memory). Returns the chunks attached.
+// memory). fixed: the first chunks belong to the tier's own size (attach_fixed) and do not go for RAM. Returns the chunks attached.
 template <class Available, class Alloc, class Free>
 inline int fit_tier_chunks(HostExpertTier & tier, uint64_t need, Available available, Alloc alloc, Free release, bool attach = true,
-                           int most = std::numeric_limits<int>::max()) {
-    for (int k = tier.chunks() - 1; k >= 0 && available() < need; --k)
+                           int most = std::numeric_limits<int>::max(), int fixed = 0) {
+    for (int k = tier.chunks() - 1; k >= fixed && available() < need; --k)
         if (tier.attached(k)) release(tier.detach(k));
     for (int k = 0; attach && k < tier.chunks() && tier.attached_chunks() < most; ++k) {
         if (tier.attached(k)) continue;
@@ -1686,6 +1686,18 @@ inline size_t give_back_chunk(HostExpertTier & tier, Free release) {
     for (int k = tier.chunks() - 1; k >= 0; --k)
         if (tier.attached(k) && tier.chunk_idle(k)) { release(tier.detach(k)); return tier.chunk_bytes(); }
     return 0;
+}
+
+// The tier's own memory as chunks, so that a refused buffer can take some of it back: the first `fixed` ones are attached.
+// The system refuses one: the last goes back too, for what the driver pins by itself. false: refused.
+template <class Alloc, class Free>
+inline bool attach_fixed(HostExpertTier & tier, int fixed, Alloc alloc, Free release) {
+    for (int k = 0; k < fixed; ++k) {
+        char * m = alloc(tier.chunk_bytes());
+        if (!m) { (void) give_back_chunk(tier, release); return false; }
+        tier.attach(k, m);
+    }
+    return true;
 }
 
 // Fill the tier's free blocks at start (a cold tier made the first requests read every expert from the drive: .188 in a

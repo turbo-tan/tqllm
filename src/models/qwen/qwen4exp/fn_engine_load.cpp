@@ -43,15 +43,25 @@ uint64_t FnServe::host_available() {
     const std::string t((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
     return uint64_t(tqllm::host_available_bytes(t));
 }
+static char * try_pin(size_t bytes) {  // nullptr: refused, and nothing is given back for it
+    char * m = nullptr;
+    if (cudaMallocHost(reinterpret_cast<void **>(&m), bytes) == cudaSuccess) return m;
+    (void) cudaGetLastError(); return nullptr;
+}
+static void unpin(char * m) { if (m) ck(cudaFreeHost(m)); }
 uint64_t FnServe::fit_tier(uint64_t need, bool attach) {
     if (!tier || !tier->chunks()) return host_available();
     tier_thread = std::this_thread::get_id(); tier_need = need;
     if (host_available() < need) tqllm::reclaim_host_caches();
-    const int before = tier->attached_chunks();
-    const int now = tqllm::fit_tier_chunks(*tier, need,
-        host_available,
-        [](size_t bytes) -> char * { char * m = nullptr; if (cudaMallocHost(reinterpret_cast<void **>(&m), bytes) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; } return m; },
-        [](char * m) { if (m) ck(cudaFreeHost(m)); }, attach, tier_limit.most(need));
+    const int before = tier->attached_chunks(tier_fixed);
+    bool refused = false;
+    (void) tqllm::fit_tier_chunks(*tier, need, host_available, [&](size_t bytes) { char * m = try_pin(bytes); refused |= !m; return m; }, unpin,
+                                  attach, tier_limit.most(need), tier_fixed);
+    if (refused) {  // the last one goes back too, for what the driver pins by itself
+        (void) tqllm::give_back_chunk(*tier, unpin);
+        tier_limit.refused(need, tier->attached_chunks());
+    }
+    const int now = tier->attached_chunks(tier_fixed);
     if (now != before)
         std::fprintf(stderr, "tqllm: host expert tier: elastic chunks %d -> %d (%.1f GB kept available)\n", before, now, need / 1e9);
     return host_available();
@@ -294,10 +304,19 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         pack_beside = double(rows_host + attn * tail * 2 * uint64_t(checkpoint.attention_kvheads) * uint64_t(checkpoint.attention_dim) * 2 +
                              mtp_bytes + tqllm::flashnext::kHostTierReserve);
     }
-    const bool pack_in_memory = build_pack_in_memory(!f.experts.empty(), integrated != 0, !f.hot_map_path.empty(), pack_bytes * 1.02, host_ram,
+    bool pack_in_memory = build_pack_in_memory(!f.experts.empty(), integrated != 0, !f.hot_map_path.empty(), pack_bytes * 1.02, host_ram,
                                                      pack_avail, pack_beside);
+    // The block is pinned here, before anything is sized for it: the system can refuse it with RAM left. In WSL 2, where the limit
+    // is unknown, what the load pins next has to fit beside it too: the MTP layer's pack and its read buffers.
+    PackedExperts pack; char * pack_host = nullptr; bool pack_refused = false;
+    if (pack_in_memory) {
+        pack = pack_layout(checkpoint, run.split ? int(run.lr.lo) : 0, run.split ? int(run.lr.hi) : c.layers);
+        pack_host = tqllm::pin_whole(pack.bytes, tqllm::is_wsl() ? size_t(mtp_bytes) + size_t(tqllm::flashnext::kHostTierChunk) : 0, try_pin, unpin);
+        if (!pack_host) { pack_refused = true; pack_in_memory = false; }
+    }
     if (f.experts.empty() && !integrated && !pack_in_memory)
         std::fprintf(stderr, "tqllm: experts read from the GGUF on demand (%s)\n", !f.hot_map_path.empty() ? "hot/cold tiers" :
+                     pack_refused ? ("the system does not let the server pin " + std::to_string(pack.bytes >> 20) + " MB of RAM for all of them").c_str() :
                      "a pinned pack would not fit this machine's RAM");
     const bool on_demand = f.experts.empty() && !integrated && !pack_in_memory && f.hot_map_path.empty();
     const auto arch = tqllm::flashnext::arch_defaults(tqllm::device_caps().cc, false, integrated);
@@ -330,9 +349,11 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         size_t bytes = size_t(want) * mean;
         const size_t least = std::max(size_t(2 * c.experts) * block, tqllm::HostExpertTier::least_bytes(layer_bytes, c.experts));
         if (bytes < tqllm::HostExpertTier::least_bytes(layer_bytes, c.experts)) bytes = 0;  // no tier: experts go to the card as read
-        while (bytes && cudaMallocHost(reinterpret_cast<void **>(&f.tier_mem), bytes) != cudaSuccess) {
-            (void) cudaGetLastError(); bytes = bytes / 8 * 7; if (bytes < least) bytes = 0;
-        }
+        // a small base that always stays, the rest as chunks: a buffer the system refuses later gets one of them back
+        const size_t chunk = size_t(tqllm::flashnext::kHostTierChunk);
+        f.tier_fixed = bytes > least ? int((bytes - least) / chunk) : 0;
+        bytes -= size_t(f.tier_fixed) * chunk;
+        if (bytes && !(f.tier_mem = try_pin(bytes))) throw std::runtime_error(tqllm::pin_refused_text(bytes, tqllm::is_wsl()));
         int blocks = bytes ? tqllm::HostExpertTier::blocks_for(layer_bytes, bytes) : 0;
         if (blocks > 0) {
             auto * loader = f.tier_loader.get();
@@ -340,25 +361,28 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
             const int chunks = tqllm::flashnext::host_tier_chunks(prompt_host);
             f.tier = std::make_unique<tqllm::HostExpertTier>(c.layers, c.experts, layer_bytes, f.tier_mem, bytes,
                 [loader](int layer, int expert, char * dst) { loader->load(layer, expert, dst); }, 8,
-                size_t(tqllm::flashnext::kHostTierChunk), chunks);
+                chunk, f.tier_fixed + chunks);
+            f.tier_thread = std::this_thread::get_id();
             f.tier_giver = std::make_unique<tqllm::PinnedGiver>([&f](size_t need) -> size_t {
                 if (!f.tier || std::this_thread::get_id() != f.tier_thread) return 0;
                 if (auto & pre = DecodeModel::stage().pre; pre.valid()) pre.wait();
                 if (cudaDeviceSynchronize() != cudaSuccess) return 0;
-                const size_t given = tqllm::give_back_chunk(*f.tier, [](char * m) { ck(cudaFreeHost(m)); });
+                const size_t given = tqllm::give_back_chunk(*f.tier, unpin);
                 if (given) {
                     f.tier_limit.refused(f.tier_need, f.tier->attached_chunks());
                     std::fprintf(stderr, "tqllm: host expert tier: %.1f GB given back, the system refused to pin %.0f MB\n", given / 1e9, need / 1048576.0);
                 }
                 return given;
             });
+            if (!tqllm::attach_fixed(*f.tier, f.tier_fixed, try_pin, unpin)) f.tier_limit.refused(0, f.tier->attached_chunks());
+            blocks = f.tier->blocks(); bytes += size_t(f.tier->attached_chunks()) * chunk;
             f.tier_rows_per_token = rows_host / std::max<uint64_t>(1, context);
             f.tier_kv_per_token = attn * 2 * uint64_t(checkpoint.attention_kvheads) * uint64_t(checkpoint.attention_dim) * 2;
             f.tier_ring_half = uint64_t(c.experts) * block;  // fitted at each request start (after the MTP pack is pinned)
             if (tile_banks) { tqllm_cuda::set_tiled_experts(true); run.tile_experts = true; }  // the tier holds the pinned pack's tiled layout
         }
         if (f.tier) std::fprintf(stderr, "tqllm: host expert tier: %d elastic chunks of %.0f MB (attached at each request start while RAM allows)\n",
-                                 f.tier->chunks(), tqllm::flashnext::kHostTierChunk / 1048576.0);
+                                 f.tier->chunks() - f.tier_fixed, chunk / 1048576.0);
         std::fprintf(stderr, "tqllm: host expert tier: %d blocks of %.2f MB mean (%d size classes) = %.1f GB pinned (%.1f GB available, %.1f GB kept for a full prompt's host buffers, %.1f GB ring, %.0f GB reserve) in %.1f s\n",
                      blocks, mean / 1e6, f.tier ? f.tier->classes() : 0, bytes / 1e9, avail / 1e9, prompt_host / 1e9, ring / 1e9,
                      tqllm::flashnext::kHostTierReserve / 1e9, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -559,8 +583,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     static std::vector<int32_t> keep_map; int keep_k = 0;  // TQLLM_DEBUG=keep_map (pack-file path only)
     if (pack_in_memory) {  // no experts file: the same bytes, built from the GGUF (decode_rules.hpp build_pack_in_memory)
         const auto t0 = std::chrono::steady_clock::now();
-        f.packed = build_packed(checkpoint, std::max(4, std::min(32, int(std::thread::hardware_concurrency()))),
-                                run.split ? int(run.lr.lo) : 0, run.split ? int(run.lr.hi) : c.layers);
+        f.packed = build_packed(checkpoint, std::max(4, std::min(32, int(std::thread::hardware_concurrency()))), std::move(pack), pack_host);
         checkpoint.release_expert_pages();  // the expert pages would otherwise sit beside the pinned pack
         std::fprintf(stderr, "tqllm: packed experts built from the GGUF in memory: %.1f GB in %.0f s\n", f.packed.bytes / 1e9,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -608,7 +631,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         if (!shared_map) std::fprintf(stderr, "tqllm: TQFN_PACK_SHARE: could not map and pin %s; using a private pinned copy\n", f.experts.c_str());
 #endif
     }
-    if (!shared_map) ck(cudaMallocHost(reinterpret_cast<void **>(&host), held));
+    if (!shared_map) ck(tqllm::pin_host(reinterpret_cast<void **>(&host), held));
     std::unique_ptr<char, decltype(&cudaFreeHost)> pinned(shared_map ? nullptr : host, cudaFreeHost);
     if (shared_map) std::fprintf(stderr, "tqllm: packed experts mapped from %s and pinned in place (shared page cache): %.1f GB\n", f.experts.c_str(), double(held) / 1e9);
     else {
@@ -750,7 +773,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         f.mtp_cache = std::make_unique<MixedExpertCache>(c.layers + 1, c.experts, c.hidden, c.expert_ff, mtp_slots, size_t(mtp_slots) * (6u << 20) + (64u << 20),
                         [&checkpoint](int layer, int expert) { return checkpoint.expert_payload(layer, expert); }, nullptr);
         const auto first = repack_expert(checkpoint, c.layers, 0, run.tile_experts); for (const auto & p : first) f.mtp_block += p.size();
-        ck(cudaMallocHost(reinterpret_cast<void **>(&f.mtp_packed), f.mtp_block * size_t(c.experts)));
+        ck(tqllm::pin_host(reinterpret_cast<void **>(&f.mtp_packed), f.mtp_block * size_t(c.experts)));
         DecodeModel::mtp_emb_pinned(c.hidden);  // its first long prompt does not pay the pinned allocation
         { std::vector<std::thread> pool; std::atomic<int> next{0};
           for (int t = 0; t < 16; ++t) pool.emplace_back([&] {
@@ -1251,7 +1274,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           int dev = 0, unified = 0; cudaGetDevice(&dev);
           if (cudaDeviceGetAttribute(&unified, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) unified = 0;
           if (pin_residual_at_start(rows * sizeof(float), tqllm::host_ram_bytes(), tqllm::host_available_bytes(text), unified != 0)) {
-              ck(cudaMallocHost(reinterpret_cast<void **>(&f.res_host), rows * sizeof(float))); f.res_host_cap = rows;
+              ck(tqllm::pin_host(reinterpret_cast<void **>(&f.res_host), rows * sizeof(float))); f.res_host_cap = rows;
               std::fprintf(stderr, "tqllm: prompt residual buffer pinned at start: %.1f GB for %u tokens\n", double(rows * sizeof(float)) / 1e9, context);
           }
           int attn = checkpoint.count_attention_slots();

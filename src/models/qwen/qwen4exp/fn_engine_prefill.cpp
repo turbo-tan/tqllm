@@ -622,7 +622,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             kv_host ? kv_keep : 0, host_pages ? row.kv : 0, row.index, ring_left);
         ck(cudaDeviceSynchronize());
         // a prompt that does not fit even with every chunk given back leaves the running requests' experts where they are
-        const uint64_t most = alone ? 0 : tqllm::flashnext::most_host_ram(ram, uint64_t(f_.tier->attached_chunks()) * f_.tier->chunk_bytes(),
+        const uint64_t most = alone ? 0 : tqllm::flashnext::most_host_ram(ram, uint64_t(f_.tier->attached_chunks(f_.tier_fixed)) * f_.tier->chunk_bytes(),
             [&] { return f_.host_available(); }, [] { tqllm::reclaim_host_caches(); });
         const uint64_t available = alone || ram.fits(most) ? f_.fit_tier(ram.keep, alone) : most;
         if (alone || ram.fits(available)) return true;

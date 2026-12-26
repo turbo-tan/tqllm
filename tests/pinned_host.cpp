@@ -114,6 +114,34 @@ int main() {
     check(tqllm::PinnedGiver::give_back(1) == 0, "the giver is gone with its owner");
     for (bool wsl : {false, true}) check((tqllm::pin_refused_text(1000, wsl).find("WSL") != std::string::npos) == wsl && tqllm::pin_refused_text(1000, wsl).find(" 1 MB") != std::string::npos, "WSL is named only there, the size is never 0");
 #endif
+#if GIVES_BACK
+    // the load: one block for all experts, and the tier in its place when the system refuses it (WSL 2: "out of memory
+    // (fn_model.hpp:1030)", the server did not start). A block that fits but leaves nothing for the next buffers counts as refused.
+    for (int k = 0; k < tier.chunks(); ++k) if (tier.attached(k)) unpin(tier.detach(k));
+    sys.limit = 12 * kMb;
+    check(!tqllm::pin_whole(13 * kMb, 0, pin, unpin) && !tqllm::pin_whole(11 * kMb, 2 * kMb, pin, unpin) && !sys.pinned, "a refused block leaves nothing pinned");
+    char * whole = tqllm::pin_whole(11 * kMb, 0, pin, unpin); check(whole && sys.pinned == 11 * kMb, "a block that fits is kept"); unpin(whole);
+    whole = tqllm::pin_whole(10 * kMb, 2 * kMb, pin, unpin); check(whole && sys.pinned == 10 * kMb, "the room beside it is only tried"); unpin(whole);
+    {
+        HostExpertTier t(2, 64, {expert, expert}, base.data(), base.size(), [&](int l, int e, char * d) { std::memset(d, l * 64 + e, expert); }, 2, chunk, 10);
+        const int fixed = 8;  // 2 more for the RAM a long prompt leaves
+        check(!tqllm::attach_fixed(t, fixed, pin, unpin) && t.attached_chunks() == 5, "the tier takes what the system gives, less one piece");
+        tqllm::PinnedGiver g([&](size_t) { return tqllm::give_back_chunk(t, unpin); });
+        std::vector<void *> later;  // the MTP layer's pack, its two read buffers, a prompt's keys
+        for (size_t mb : {3, 1, 1, 2}) {
+            void * p = nullptr;
+            check(tqllm::pin_or_give_back(mb * kMb, [&] { return cudaMallocHost(&p, mb * kMb) == cudaSuccess; }), "a buffer of the load or of a request gets its " + std::to_string(mb) + " MB");
+            if (p) later.push_back(p);
+        }
+        check(t.attached_chunks() == 2, "the pieces that are left");
+        for (void * p : later) (void) cudaFreeHost(p);
+        sys.limit = 100 * kMb;
+        const auto little = [] { return uint64_t(0); };
+        check(tqllm::fit_tier_chunks(t, 1, plenty, pin, unpin) == 10 && tqllm::fit_tier_chunks(t, 1, little, pin, unpin, true, 99, fixed) == fixed,
+              "too little RAM takes the elastic pieces only");
+        for (int k = 0; k < t.chunks(); ++k) if (t.attached(k)) unpin(t.detach(k));
+    }
+#endif
     for (int k = 0; k < tier.chunks(); ++k) if (tier.attached(k)) unpin(tier.detach(k));
     check(sys.pinned == 0, "all pinned memory came back");
     std::puts(failures ? "pinned_host: FAILED" : "pinned_host: ok");
