@@ -27,7 +27,7 @@ int main() {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
         std::printf("SKIP: no CUDA device\n");
-        return 0;
+        return 77;
     }
     constexpr int V = 32768;
     constexpr int N = 6;
@@ -139,6 +139,17 @@ int main() {
             std::snprintf(buf, sizeof(buf), "k_want=%d GPU top-K matches CPU ref (including ties)", kw);
             check(topk_ok, buf);
         }
+    }
+
+    // Guard contract: out_topk with max_cand > 4096 must throw std::invalid_argument instead of silently skipping top-K.
+    {
+        bool threw = false;
+        try {
+            tqllm_cuda::logits_filter_exp_packed(d_logits, V, N, d_params, d_rmax, d_cand, d_cnt, 4097, nullptr, d_topk, kTopkMax);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        check(threw, "out_topk with max_cand > 4096 throws std::invalid_argument");
     }
 
     cudaFree(d_logits); cudaFree(d_params); cudaFree(d_rmax); cudaFree(d_cnt); cudaFree(d_cand); cudaFree(d_topk);

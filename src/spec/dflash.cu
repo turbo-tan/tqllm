@@ -498,25 +498,41 @@ __global__ void gather_path_k(const tqllm_cuda::PathGather * g, const int * cols
 
 namespace {
 // A lattice row of a sampled request: val[k] = log softmax over its 16 candidates of sharp * (score / T + noise), the noise
-// of the target's own draw at output index `index`; -inf for a candidate below the cut. Returns the best candidate.
+// of the target's own draw at output index `index`; -inf for a candidate below the cut. Returns the best candidate, or -1 if none survives.
 __device__ int coupled_row(const float * row, const uint32_t * ids, const TreeNoise & w, uint32_t index, float sharp, float * val) {
-    float mx = row[0];
-    for (int k = 1; k < 16; ++k) mx = fmaxf(mx, row[k]);
+    float mx = -CUDART_INF_F;
+    bool any_fin = false;
+    for (int k = 0; k < 16; ++k) {
+        if (isfinite(row[k])) { mx = any_fin ? fmaxf(mx, row[k]) : row[k]; any_fin = true; }
+    }
+    if (!any_fin) {
+        for (int k = 0; k < 16; ++k) val[k] = -CUDART_INF_F;
+        return -1;
+    }
     const uint64_t key = tqllm::gumbel_key(w.seed, index);
     int b = -1;
     for (int k = 0; k < 16; ++k) {
-        const float l = (row[k] - mx) * w.inv_temp;
         val[k] = -CUDART_INF_F;
-        if (l < w.log_cut) continue;
+        if (!isfinite(row[k])) continue;
+        const float l = (row[k] - mx) * w.inv_temp;
+        if (!isfinite(l) || l < w.log_cut) continue;
         const float u = (float(tqllm::gumbel_bits(key, ids[k])) + 0.5f) * tqllm::kGumbelUnit;
         val[k] = l - logf(-logf(u));
         if (b < 0 || val[k] > val[b] || (val[k] == val[b] && ids[k] < ids[b])) b = k;
     }
+    if (b < 0) return -1;
     const float top = val[b];
+    const float sc = fmaxf(sharp, 0.f);
     float z = 0.f;
-    for (int k = 0; k < 16; ++k) val[k] = (val[k] - top) * sharp, z += expf(val[k]);
+    for (int k = 0; k < 16; ++k) {
+        if (!isfinite(val[k])) { val[k] = -CUDART_INF_F; continue; }
+        val[k] = (val[k] - top) * sc;
+        z += expf(val[k]);
+    }
     const float lz = logf(z);
-    for (int k = 0; k < 16; ++k) val[k] -= lz;
+    for (int k = 0; k < 16; ++k) {
+        if (isfinite(val[k])) val[k] -= lz;
+    }
     return b;
 }
 // Best-first token tree over the DFlash2 lattice, on the device (one thread): node = (depth d, candidate c, parent);
@@ -544,9 +560,9 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
         if (d >= B) return;
         const float * row = score + (int64_t(d) * 16 + (d == 1 ? 0 : ncand[node])) * 16;
         if (noise.on) {
-            coupled_row(row, idx + d * 16, noise, noise.base + uint32_t(d - 1), inv_temp, val);
+            if (coupled_row(row, idx + d * 16, noise, noise.base + uint32_t(d - 1), inv_temp, val) < 0) return;
             for (int k = 0; k < 16 && np < POOL; ++k) {
-                if (val[k] == -CUDART_INF_F) continue;
+                if (!isfinite(val[k])) continue;
                 plp[np] = nlp[node] + val[k];
                 pd[np] = d, pc[np] = k, pp[np] = node, ++np;
             }
@@ -567,7 +583,8 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
     while (n < budget + 1 && n < MAXN && np > 0) {
         int b = -1;
         for (int i = 0; i < np; ++i)
-            if (b < 0 || plp[i] > plp[b]) b = i;
+            if (b < 0 || plp[i] > plp[b] ||
+                (noise.on && plp[i] == plp[b] && idx[pd[i] * 16 + pc[i]] < idx[pd[b] * 16 + pc[b]])) b = i;
         if (n >= 2 && plp[b] < log_min) break;
         tok[n] = idx[pd[b] * 16 + pc[b]], par[n] = pp[b], dep[n] = pd[b];
         nlp[n] = plp[b], ncand[n] = pc[b], ndep[n] = pd[b];
@@ -586,6 +603,7 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
             int best = 0;
             if (noise.on) {
                 best = coupled_row(row, idx + d * 16, noise, noise.base + uint32_t(d - 1), inv_temp, val);
+                if (best < 0) break;
                 cum_lp += val[best];
             } else {
                 for (int k = 1; k < 16; ++k)

@@ -7,6 +7,13 @@
 
 namespace tqllm::flashnext {
 
+namespace {
+int presence_lastn_cfg() {
+    static const int lastn = [] { const char * e = std::getenv("TQFN_PRESENCE_LASTN"); return e ? std::max(0, std::atoi(e)) : 64; }();
+    return lastn;
+}
+}  // namespace
+
 void FlashNextEngine::verify(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next) {
     const auto lk = ep_lock();
     auto & checkpoint = *f_.cp;
@@ -31,7 +38,7 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
     auto & checkpoint = *f_.cp;
     if (S().temp_ <= 0.f) return checkpoint.head_argmax_rows(rows, n);
     // presence penalty: logit - presence for the tokens in the window (the output so far, then this block's drafts)
-    static const int lastn = [] { const char * e = std::getenv("TQFN_PRESENCE_LASTN"); return e ? std::max(0, std::atoi(e)) : 64; }();
+    const int lastn = presence_lastn_cfg();
     const bool pen = S().presence_ > 0.f;
     const double pen_f = pen ? std::exp(-double(S().presence_) / double(S().temp_)) : 1.0;
     std::vector<int> win;  // lastn > 0: the window's tokens before row 0
@@ -63,10 +70,7 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
         // row i is the draw after drafts[0, i): once a draft was not the draw, the later rows saw the wrong context
         if (drafts && i > 0 && (i - 1 >= int(drafts->size()) || r[size_t(i - 1)] != (*drafts)[size_t(i - 1)])) break;
         if (parents && i > 0 && r[size_t(parents[i])] != block[i]) continue;  // off the drawn path (a parent comes first)
-        if (parents && pen) {
-            path.clear();
-            for (int a = i; a >= 0; a = a ? parents[a] : -1) path.insert(path.begin(), block[a]);
-        }
+        if (parents && pen) tree_ancestor_path(block, parents, i, path);
         cand.clear();
         bool already_sorted = false;
         if (graph_filtered) {
@@ -127,7 +131,7 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
                             cand.resize(std::max<size_t>(1, std::min(keep, cand.size()))); total = 0; for (auto & c : cand) total += c.first; }
         // Gumbel-max over the kept candidates: an exact sample of their renormalised probabilities, and a function of
         // (seed, output index) only, so the draw does not depend on what was drafted (token_sampling.hpp)
-        const uint32_t idx = pos0 >= 0 ? uint32_t(pos0 + (depths ? depths[i] : i)) : 0x80000000u + S().loose_draws_++;
+        const uint32_t idx = pos0 >= 0 ? pick_draw_index(pos0, depths, i) : 0x80000000u + S().loose_draws_++;
         const uint64_t key = tqllm::gumbel_key(S().seed_, idx);
         double best = -std::numeric_limits<double>::infinity(); r[size_t(i)] = cand.front().second;
         for (auto & c : cand) {
@@ -368,12 +372,14 @@ bool FlashNextEngine::spec_advance() try {
         }();
         const int tree_budget = std::max(1, held(std::clamp(tree_budget_cfg, 1, DecodeModel::FullStepGraphs::kMaxN - 1)));
         std::vector<int> tree_toks, tree_par, tree_dep;
-        static const bool tree_coupled = [] { const char * s = std::getenv("TQFN_DFL_TREE_COUPLED"); return !s || std::atoi(s) != 0; }();
-        static const float tree_sharp = [] { const char * s = std::getenv("TQFN_DFL_TREE_SHARP"); return s ? float(std::atof(s)) : 0.75f; }();
-        f_.drafter->set_noise(tree_coupled && S().temp_ > 0.f, S().seed_, uint32_t(S().out_.size()), S().temp_,
+        // Softmax sharpness for Gumbel-coupled sampled trees: 0.5 balances depth vs sibling breadth
+        // (RTX 3090 Qwen4-35B-A3B-GSQ-RCO-IQ3_S, 6 prompts x 256 tok, T=1.0 top_p=0.95 top_k=20:
+        //  0.5 -> 224.1 tok/s, 0.75 -> 219.9 tok/s, 1.0 -> 214.4 tok/s; 6/6 identical text).
+        constexpr float kCoupledTreeSharp = 0.5f;
+        f_.drafter->set_noise(S().temp_ > 0.f, S().seed_, uint32_t(S().out_.size()), S().temp_,
                               tqllm::flashnext::coupled_draft_log_cut(S().top_k_, S().top_p_));
         f_.drafter->draft_tree(uint32_t(y), pos0, tree_budget, dfl_embed(), dfl_head(), tree_toks, tree_par, tree_dep,
-                               S().temp_ > 0.f && tree_coupled ? tree_sharp : 1.f);
+                               S().temp_ > 0.f ? kCoupledTreeSharp : 1.f);
         if (copy_min > 0 && tree_toks.size() >= 2) {
             int match = 0;
             auto cdr = tqllm::flashnext::copy_draft_indexed(S().ctx_, S().ctx_index_, copy_history_, tqllm::flashnext::copy_max_drafts(run.exact), &match);
@@ -398,9 +404,8 @@ bool FlashNextEngine::spec_advance() try {
         ph.mark("blocked");
         const bool overlapped = head && (!run.split || run.head_only);
         const float sample_head_t = (!greedy_head && head && !run.split && S().temp_ > 0.f) ? S().temp_ : 0.f;
-        static const int sample_lastn = [] { const char * e = std::getenv("TQFN_PRESENCE_LASTN"); return e ? std::max(0, std::atoi(e)) : 64; }();
-        const int sample_head_k = (sample_head_t > 0.f && S().top_k_ > 0 && (S().presence_ <= 0.f || sample_lastn > 0))
-                                      ? (S().top_k_ + (S().presence_ > 0.f ? sample_lastn : 0)) : 0;
+        const int sample_head_k = sample_head_topk_budget(sample_head_t, S().top_k_, S().presence_, presence_lastn_cfg(),
+                                                          DecodeModel::FullStepGraphs::kSampleTopkMax);
         auto rows = block.chain() ? S().model_->step(tree_toks, nullptr, nullptr, greedy_head, -1, sample_head_t, sample_head_k)
                                   : S().model_->step_tree(tree_toks, tree_par, tree_dep, greedy_head, sample_head_t, sample_head_k);
         ph.mark("trunk");
@@ -531,9 +536,8 @@ bool FlashNextEngine::spec_advance() try {
         chain.start(y); chain.append(dr.begin(), dr.end());
         const auto & block = chain.tok;
         const float sample_head_t = (!greedy_head && head && !run.split && S().temp_ > 0.f) ? S().temp_ : 0.f;
-        static const int sample_lastn = [] { const char * e = std::getenv("TQFN_PRESENCE_LASTN"); return e ? std::max(0, std::atoi(e)) : 64; }();
-        const int sample_head_k = (sample_head_t > 0.f && S().top_k_ > 0 && (S().presence_ <= 0.f || sample_lastn > 0))
-                                      ? (S().top_k_ + (S().presence_ > 0.f ? sample_lastn : 0)) : 0;
+        const int sample_head_k = sample_head_topk_budget(sample_head_t, S().top_k_, S().presence_, presence_lastn_cfg(),
+                                                          DecodeModel::FullStepGraphs::kSampleTopkMax);
         auto rows = S().model_->step(block, nullptr, nullptr, greedy_head, -1, sample_head_t, sample_head_k);
         ph.mark("trunk");
         std::vector<int> v;

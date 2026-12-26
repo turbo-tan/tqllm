@@ -1,5 +1,6 @@
 // Flash-Next model step: host prep of a chunk, the per-layer pass over a chunk or a batched step, speculative accept.
 #include "fn_model.hpp"
+#include "reply_step.hpp"
 #include "debug.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -218,7 +219,9 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
     // Static full-step CUDA graph: 1 graph across this rank's trunk layers (+ output HC norm/mix + greedy head on the head rank).
     const int emb_tag = (prep.embedding.empty() ? 1 : 0) | (use_gpu_ple ? 2 : 0);
     const int loop_tag = do_loop ? target_passes : 1;
-    const int warm_tag = (n > 1 ? 2 : 1) | ((position + n > sparse_from ? 1 : 0) << 2) | (emb_tag << 3) | ((tree_mode ? 1 : 0) << 5) | ((greedy_head ? 1 : 0) << 6) | ((loop_tag & 7) << 7) | ((spec ? 1 : 0) << 10);
+    const bool sampled_head = fg_has_head && !greedy_head && sample_temp > 0.f;
+    const int warm_tag = tqllm::flashnext::full_step_warm_tag(
+        n, position + n > sparse_from, emb_tag, tree_mode, greedy_head, sampled_head, loop_tag, spec);
     if (!tqllm::flashnext::eager_graph_debug() && !full_graphs.disabled() && n >= 1 && n <= DecodeModel::FullStepGraphs::kMaxN && g_arena && !g_persistent && !cp.rt.hot_map &&
         (!cp.run.split || split_full_graph) && !keep_embeddings && !dumping &&
         position > 0 && position + n <= kv_capacity) {
@@ -313,7 +316,6 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                 if (ql >= fg_lo && ql < fg_hi && att[size_t(ql)].qsa->size() > position) att[size_t(ql)].qsa->truncate(position);
             for (int ql : qsa_layers)
                 if (ql >= fg_lo && ql < fg_hi && att[size_t(ql)].k && att[size_t(ql)].v && (att[size_t(ql)].k->any_host() || att[size_t(ql)].v->any_host())) make_host_gather(cp, ql);
-            const bool sampled_head = fg_has_head && !greedy_head && sample_temp > 0.f;
             // Keep sparse vs dense topology split cleanly at sparse_from
             const int mode_tag = (position + n > sparse_from ? 1 : 0) | ((tree_mode ? 1 : 0) << 1) |
                                  (((fg_has_head && greedy_head) ? 1 : 0) << 2) | ((spec ? 1 : 0) << 3) |

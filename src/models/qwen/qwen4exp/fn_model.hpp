@@ -361,7 +361,7 @@ struct DecodeModel {
             warmed_tags.clear();
             has_warmed_epoch = false;
             qsa_batch.reset();
-            de.reset(); dp.reset(); out.reset(); res0.reset(); d_think_mask.reset();
+            de.reset(); dp.reset(); out.reset(); res0.reset(); head_out.reset(); d_think_mask.reset();
             d_sample_params.reset(); d_filter_rmax.reset(); d_filter_cnt.reset(); d_filter_cand.reset(); d_filter_topk.reset();
             pp[0].reset(); pp[1].reset();
         }
@@ -625,6 +625,11 @@ struct DecodeModel {
         add("full.head_in", dp(full_graphs.head_in)); add("full.head_out", dp(full_graphs.head_out));
         add("full.head_scr", dp(full_graphs.head_scr)); add("full.d_verify_ids", dp(full_graphs.d_verify_ids));
         add("full.head_arg_scr", dp(full_graphs.head_arg_scr)); add("res_keep", dp(res_keep));
+        add("full.d_sample_params", dp(full_graphs.d_sample_params));
+        add("full.d_filter_rmax", dp(full_graphs.d_filter_rmax));
+        add("full.d_filter_cnt", dp(full_graphs.d_filter_cnt));
+        add("full.d_filter_cand", dp(full_graphs.d_filter_cand));
+        add("full.d_filter_topk", dp(full_graphs.d_filter_topk));
         if (loop_on()) {
             add("full.d_think", dp(full_graphs.d_think_mask));
             add("loop.ns", dp(loop_scratch.ns)); add("loop.na", dp(loop_scratch.na));
