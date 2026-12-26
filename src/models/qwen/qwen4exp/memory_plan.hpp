@@ -496,7 +496,7 @@ inline SlotPlan auto_slot_plan(const MemShape & s, const MemRun & r, size_t free
     p.tiers = slot_tiers(false);
     if (p.tiers) {
         p.tier_a = std::min(p.slots, tqllm::auto_expert_slots(free, state + ck.reserve + 256 * kMiB + extra, slot_bytes, s.experts));
-        p.tier_keep = (r.small_card ? 512 : 256) * kMiB;
+        p.tier_keep = lent_refill_keep_bytes(r.small_card, r.sequences, p.slots, s.experts, r.dflash);
         p.verify_min = bank_floor_slots(int(r.sequences), p.drafts, s.topk, p.slots, s.experts);
     }
     return p;

@@ -1672,15 +1672,15 @@ int main() {
         check(full_res.now == 96 && full_res.later == 0,
               "full-resident single GPU reloads full held set immediately");
 
-        // #295: lent-bank refill headroom keeps small-card single-slot tier margin and 256 MiB elsewhere (--np > 1)
+        // #295, #567: one keep for sizing the banks and for refilling them, whatever the number of sequences
         const size_t MB = size_t(1) << 20;
         check(lent_refill_keep_bytes(false, 1, 128, 256, false) == 256 * MB &&
               lent_refill_keep_bytes(false, 4, 128, 256, false) == 256 * MB &&
               lent_refill_keep_bytes(true, 1, 256, 256, false) == 256 * MB &&
               lent_refill_keep_bytes(true, 1, 128, 256, false) == 512 * MB &&
               lent_refill_keep_bytes(true, 1, 256, 256, true) == 512 * MB &&
-              lent_refill_keep_bytes(true, 2, 128, 256, false) == 256 * MB,
-              "lent_refill_keep_bytes matches small-card single-slot tier keep and uses 256 MiB elsewhere (--np > 1)");
+              lent_refill_keep_bytes(true, 2, 128, 256, false) == 512 * MB && lent_refill_keep_bytes(true, 2, 256, 256, false) == 512 * MB,
+              "lent_refill_keep_bytes is bank_tier_keep_bytes: 512 MB on a small card but for one sequence with every expert resident");
     }
     {   // Volta sm_70 small-card defaults: next-layer guess prefetch off, tau 0.80 for <=256 experts
         check(!next_layer_prefetch(70, true) && next_layer_prefetch(70, false) && next_layer_prefetch(86, true) && next_layer_prefetch(120, true),

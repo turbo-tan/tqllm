@@ -1108,8 +1108,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               const int drafts = f.drafter && nseq > 1 ? std::max(f.drafts, f.drafter->block() - 1) : f.drafts;
               const int least = bank_floor_slots(int(nseq), drafts, c.topk, fewest, c.experts);  // the F39-safe minimum
               for (int l = 0; l < c.layers; ++l) floor[size_t(l)] = slot_floor(f.cache->slots(l), 0, f.slots, least);
-              // what refill_borrowed keeps: banks sized to less would leave the last ones out
-              const size_t tier_keep = bank_tier_keep_bytes(run.small_card, nseq == 1 && f.slots >= c.experts && !f.drafter);
+              const size_t tier_keep = lent_refill_keep_bytes(run.small_card, nseq, f.slots, c.experts, bool(f.drafter));
               f.cache->set_layer_tiers(floor, tier_keep);  // small cards: the refill's keep
               std::fprintf(stderr, "tqllm: expert slots: %d per layer (%d with a full context's state kept; a long prompt's layers share what is free)\n", f.slots, tier_a);
           }

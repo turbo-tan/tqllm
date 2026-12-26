@@ -503,10 +503,10 @@ inline size_t bank_tier_keep_bytes(bool small_card, bool single_slot_full) {
     if (!small_card) return size_t(256) << 20;
     return single_slot_full ? (size_t(256) << 20) : (size_t(512) << 20);
 }
-// Spare VRAM headroom preserved when refilling vision- or KV-lent banks outside a prefill plan:
-// matches set_layer_tiers' keep on single-slot small cards, and 256 MiB elsewhere (including --np > 1).
+// What stays free beside the expert banks, the one rule for sizing a bank (set_layer_tiers), the prompt's refill
+// (refill_borrowed) and each bank it builds (refill_layer_bank). With 256 MB in one place and 512 in another, a refill goes below its keep.
 inline size_t lent_refill_keep_bytes(bool small_card, size_t sequences, int slots, int experts, bool has_drafter) {
-    return bank_tier_keep_bytes(small_card && sequences == 1, slots >= experts && !has_drafter);
+    return bank_tier_keep_bytes(small_card, sequences == 1 && slots >= experts && !has_drafter);
 }
 inline size_t full_step_graph_min_free_bytes() { return bank_tier_keep_bytes(false, true) / 2; }
 // regrow() / grow_into() already verify post-swap fr >= keep_free + grow (and shrink_to_free() increases free VRAM),
