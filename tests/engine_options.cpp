@@ -54,8 +54,14 @@ int main() {
     expect(throws({"--prefill-chunk", "100"}), "--prefill-chunk below 256 rejected");
     expect(throws({"--prefill-sub", "8"}), "--prefill-sub below 16 rejected");
     expect(throws({"--prefill-stage", "0"}), "--prefill-stage below 1 rejected");
-    expect(d.exact, "--exact defaults to on");
-    expect(parse({"--exact", "on"}).exact && !parse({"--exact", "off"}).exact, "--exact on|off");
+    expect(d.exact && !d.exact_strict, "--exact defaults to on (not strict)");
+    expect(parse({"--exact", "on"}).exact && !parse({"--exact", "on"}).exact_strict, "--exact on");
+    expect(!parse({"--exact", "off"}).exact && !parse({"--exact", "off"}).exact_strict, "--exact off");
+    expect(parse({"--exact", "strict"}).exact && parse({"--exact", "strict"}).exact_strict, "--exact strict");
+    expect(parse({"--exact", "strict", "--exact", "on"}).exact && !parse({"--exact", "strict", "--exact", "on"}).exact_strict,
+           "--exact on after strict clears exact_strict");
+    expect(!parse({"--exact", "strict", "--exact", "off"}).exact && !parse({"--exact", "strict", "--exact", "off"}).exact_strict,
+           "--exact off after strict clears exact and exact_strict");
     expect(throws({"--exact", "fast"}) && throws({"--mode", "exact"}) && throws({"--allow-inexact"}), "unknown values / old options rejected");
     expect(d.draft_history == -1 && parse({"--draft-history", "on"}).draft_history == 1 &&
            parse({"--draft-history", "off"}).draft_history == 0 && throws({"--draft-history", "auto"}),
@@ -71,16 +77,43 @@ int main() {
     // --exact on conflicts: listed and warned; the asked options win (no question, no stop)
     static const char * (*no_env)(const char *) = [](const char *) -> const char * { return nullptr; };
     static const char * (*cpu_miss)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_CPU_MISS") ? nullptr : "4"; };
+    static const char * (*fn_kv_q8)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_KV") ? nullptr : "qsa-q8"; };
+    static const char * (*fn_kv_bf16)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_KV") ? nullptr : "bf16"; };
     expect(tqllm::exact_conflicts(parse({}), false, false, no_env).empty(), "exact alone: no conflict");
     expect(tqllm::exact_conflicts(parse({"--exact", "off", "--prefill-int8", "on"}), false, false, no_env).empty(), "--exact off: never a conflict");
     expect(tqllm::exact_conflicts(parse({"--prefill-int8", "on"}), false, false, no_env).size() == 1, "exact + --prefill-int8 on");
     expect(tqllm::exact_conflicts(parse({"-ctk", "q8"}), false, false, no_env).size() == 1, "exact + lossy KV");
+    expect(tqllm::exact_conflicts(parse({"--kv-compact", "4"}), false, false, no_env).size() == 1 &&
+           tqllm::exact_conflicts(parse({"--kv-compact", "0"}), false, false, no_env).empty(),
+           "exact + --kv-compact > 0");
+    expect(tqllm::exact_conflicts(parse({"--qsa-from", "16384"}), false, false, no_env).size() == 1 &&
+           tqllm::exact_conflicts(parse({"--qsa-from", "off"}), false, false, no_env).empty(),
+           "exact + --qsa-from N vs off");
+    expect(tqllm::exact_conflicts(parse({"--turn-chunks", "fast"}), false, false, no_env).size() == 1 &&
+           tqllm::exact_conflicts(parse({"--turn-chunks", "exact"}), false, false, no_env).empty(),
+           "exact + --turn-chunks fast vs exact");
+    expect(tqllm::exact_conflicts(parse({"--draft-history", "on"}), false, false, no_env).size() == 1 &&
+           tqllm::exact_conflicts(parse({"--draft-history", "off"}), false, false, no_env).empty(),
+           "exact + --draft-history on vs off");
     expect(tqllm::exact_conflicts(parse({}), true, false, cpu_miss).size() == 1 &&
            tqllm::exact_conflicts(parse({}), false, false, cpu_miss).empty(), "TQFN_* only for Flash-Next");
+    expect(tqllm::exact_conflicts(parse({}), true, false, fn_kv_q8).size() == 1 &&
+           tqllm::exact_conflicts(parse({}), true, false, fn_kv_bf16).empty() &&
+           tqllm::exact_conflicts(parse({}), false, false, fn_kv_q8).empty(),
+           "TQFN_KV lossy only for Flash-Next");
     expect(tqllm::exact_conflicts(parse({"--prompt-cache", "on"}), true, false, no_env, 4).empty() &&
            tqllm::exact_conflicts(parse({"--prompt-cache", "on"}), true, false, no_env, 1).empty(),
            "Flash-Next prompt cache: no --exact conflict (owner 11-18: a reused turn equals a fresh read up to the reuse point)");
     expect(tqllm::exact_conflicts(parse({}), false, true, no_env).size() == 1, "engine without an exact path");
+    expect(tqllm::exact_strict_error("m.gguf", {}).empty(), "exact_strict_error empty when no conflicts");
+    {
+        const auto c = tqllm::exact_conflicts(parse({"--exact", "strict", "--kv", "q8", "--qsa-from", "16384"}), false, true, no_env);
+        const std::string msg = tqllm::exact_strict_error("m.gguf", c);
+        expect(c.size() == 3 && msg.find("--exact strict refused to load m.gguf") != std::string::npos &&
+               msg.find("KV q8/q8") != std::string::npos && msg.find("--qsa-from 16384") != std::string::npos &&
+               msg.find("no exact path") != std::string::npos,
+               "exact_strict_error lists every conflict and names --exact strict");
+    }
     expect(!tqllm::tail_prefill_reuse(parse({})), "Metal tail prefill: off under --exact on");
     expect(tqllm::tail_prefill_reuse(parse({"--prompt-cache", "on"})), "Metal tail prefill: --prompt-cache on asks for it");
     expect(tqllm::tail_prefill_reuse(parse({"--exact", "off"})), "Metal tail prefill: on with --exact off");

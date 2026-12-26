@@ -40,9 +40,16 @@ std::vector<std::string> exact_conflicts(const EngineOptions & o, bool flashnext
     if (o.gdn_state_f16) out.push_back("--gdn-state f16: FP16 Gated DeltaNet state (KLD +0.0006 vs FP32)");
     if (o.prefill_fp8 == 1) out.push_back("--prefill-fp8 on: FP8 prefill GEMMs (KLD 0.003-0.005 vs FP16 prefill)");
     if (const std::string kv = o.kv_format(); kv != "bf16") out.push_back("KV " + kv + " (-ctk / -ctv / --kv): a lossy KV cache");
-    if (flashnext)
+    if (o.kv_compact > 0) out.push_back("--kv-compact " + std::to_string(o.kv_compact) + ": lossy KV compaction");
+    if (o.qsa_from > 0) out.push_back("--qsa-from " + std::to_string(o.qsa_from) + ": sparse QSA attention");
+    if (o.turn_fast) out.push_back("--turn-chunks fast: resumed turns can differ in their last bits from cold reads");
+    if (o.draft_history == 1) out.push_back("--draft-history on: drafts copied from earlier requests can vary the output across runs");
+    if (flashnext) {
         for (const char * v : {"TQFN_PREFILL_INT8", "TQFN_DENSE_INT8", "TQFN_CPU_MISS"})
             if (const char * s = env(v); s && std::atoi(s) != 0) out.push_back(std::string(v) + " set: an approximation");
+        if (const char * s = env("TQFN_KV"); s && *s && std::strcmp(s, "bf16") != 0 && std::strcmp(s, "f16") != 0)
+            out.push_back(std::string("TQFN_KV=") + s + ": a lossy KV cache");
+    }
     if (no_exact_path) out.push_back("this engine has no exact path yet: it runs its approximate path");
     for (const auto & p : o.inexact_patches) out.push_back("--plugin patch " + p + ": not byte-identical to the built-in kernel");
     return out;
@@ -50,6 +57,13 @@ std::vector<std::string> exact_conflicts(const EngineOptions & o, bool flashnext
 bool tail_prefill_reuse(const EngineOptions & o) { return !o.exact || o.prompt_cache; }
 void warn_exact_conflicts(const std::vector<std::string> & conflicts, std::ostream & err) {
     for (const auto & c : conflicts) err << "tqserve: WARN --exact on with " << c << " (the asked option wins)\n";
+}
+std::string exact_strict_error(const std::string & target, const std::vector<std::string> & conflicts) {
+    if (conflicts.empty()) return {};
+    std::string msg = "--exact strict refused to load " + target + ":";
+    for (const auto & c : conflicts) msg += "\n  - " + c;
+    msg += "\nRemove the conflicting options or use --exact on (warn) / --exact off.";
+    return msg;
 }
 
 bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
@@ -68,8 +82,9 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
     else if (a == "--kv") o.kv = value();
     else if (a == "--exact") {
         const std::string v = value();
-        if (v != "on" && v != "off") throw std::invalid_argument("--exact must be on or off");
-        o.exact = v == "on";
+        if (v != "on" && v != "off" && v != "strict") throw std::invalid_argument("--exact must be on, off, or strict");
+        o.exact = (v != "off");
+        o.exact_strict = (v == "strict");
     }
     else if (a == "--dense-bits") {
         const std::string v = value();
@@ -251,7 +266,7 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
 }
 
 const char * engine_options_usage() {
-    return "  engine: [--exact on|off (on: reference precision; with the prompt cache a long prompt is read in two parts at its reuse point)] [--dense-bits 8|6|4 (--exact off: dense weights; 4 = faster, larger KLD)] [--dense-quant off|q8_0|fp8|nvfp4|auto (opt-in load-time dense BF16/F16 quantization)] [-ctk K] [-ctv V] (KV codecs; llama.cpp names q8_0 / q4_0 / tq3_0 too) | [--kv FORMAT] (--list-kv) [--kv-store flat] [--kv-unified] [--kv-host N [--kv-stage on|off] [--kv-compact R [--kv-compact-at idle|turn]]] [--embed-host on|off] [--head-host on|off] [--prompt-cache on|off (Flash-Next: on where memory fits)] [--draft-history on|off (Flash-Next: drafts copy earlier requests' text; on = faster repeats, default off with --exact on)] [--turn-chunks exact|fast (Flash-Next chat prompts: fast = plain chunks, a resumed turn may differ in its last bits)] [--prefill-fp8 on|off] [--prefill-int8 on|off]\n [--gdn-state f32|f16]"
+    return "  engine: [--exact on|off|strict (on: reference precision, warn on conflicts; strict: refuse conflicts and lossy fit steps)] [--dense-bits 8|6|4 (--exact off: dense weights; 4 = faster, larger KLD)] [--dense-quant off|q8_0|fp8|nvfp4|auto (opt-in load-time dense BF16/F16 quantization)] [-ctk K] [-ctv V] (KV codecs; llama.cpp names q8_0 / q4_0 / tq3_0 too) | [--kv FORMAT] (--list-kv) [--kv-store flat] [--kv-unified] [--kv-host N [--kv-stage on|off] [--kv-compact R [--kv-compact-at idle|turn]]] [--embed-host on|off] [--head-host on|off] [--prompt-cache on|off (Flash-Next: on where memory fits)] [--draft-history on|off (Flash-Next: drafts copy earlier requests' text; on = faster repeats, default off with --exact on)] [--turn-chunks exact|fast (Flash-Next chat prompts: fast = plain chunks, a resumed turn may differ in its last bits)] [--prefill-fp8 on|off] [--prefill-int8 on|off]\n [--gdn-state f32|f16]"
            "          [--qsa-from N|off (QSA models: sparse attention past N keys; Qwen4: past 2048 keys unless given; Qwen3.8 27B: Metal the file's, else 49152, CUDA off unless given)]\n"
            "          [--plugin PATH (repeatable: weight-format plugin, CUDA builds)]\n"
            "          [--rope-scaling none|linear|yarn --rope-scale F [--yarn-orig-ctx N]] (context past training, llama.cpp names)\n"

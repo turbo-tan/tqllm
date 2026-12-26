@@ -11,14 +11,16 @@
 
 namespace tqllm {
 // --exact on (default): every step at the reference precision (FP16 / BF16 activations and KV, no int8 / FP8 GEMMs, no
-// CPU-served experts) unless memory forces a smaller KV, which is logged. With the prompt cache (Flash-Next default where
-// memory fits) a long prompt's prefill is split at its reuse point, first read included. --exact off lets each engine take its measured
-// approximations (docs/reference/options.md, "Exact and speed")
+// CPU-served experts) unless memory forces a smaller KV, which is logged. --exact strict refuses to load whenever an
+// engine has no exact path, an approximation is requested, or memory fit would force a lossy change. With the prompt
+// cache (Flash-Next default where memory fits) a long prompt's prefill is split at its reuse point, first read
+// included. --exact off lets each engine take its measured approximations (docs/reference/options.md, "Exact and speed")
 struct EngineOptions {
     std::string cache_k, cache_v;  // -ctk / -ctv KV codecs (tq3, q8, q4, tcq3 / tq3, tq2s, tcq2, q8, q4); only one set:
                                    // V = K, or K = tq3. --kv FORMAT names a whole-cache format (tqserve --list-kv)
     std::string kv;
-    bool exact = true;  // --exact on|off (see above)
+    bool exact = true;         // --exact on|off|strict (true for on and strict)
+    bool exact_strict = false; // --exact strict: refuse approximations, inexact engines, and lossy fit steps at load
     int dense_bits = 8;  // --dense-bits 8|4: with --exact off, the bits of the dense projections and LM head where an engine
                          // quantizes them (Inkling-2-Mini on Metal); 4 trades quality (KLD gate) for decode speed
     std::string dense_quant = "off";  // --dense-quant off|q8_0|fp8|auto: opt-in load-time quantization of BF16/F16 dense projections & LM head
@@ -152,6 +154,8 @@ std::vector<std::string> exact_conflicts(const EngineOptions & o, bool flashnext
 bool tail_prefill_reuse(const EngineOptions & o);
 // one "tqserve: WARN --exact on with ..." line per conflict
 void warn_exact_conflicts(const std::vector<std::string> & conflicts, std::ostream & err);
+// error message for --exact strict when conflicts is non-empty (empty when conflicts is empty)
+std::string exact_strict_error(const std::string & target, const std::vector<std::string> & conflicts);
 
 // Why --kv-unified cannot run on this engine, or empty: an engine says itself whether its slots can share one context budget
 // (EngineEntry::shared_context).

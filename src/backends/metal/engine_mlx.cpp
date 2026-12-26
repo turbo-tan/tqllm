@@ -97,7 +97,8 @@ struct MlxQwen35Engine::Impl {
     tqllm::mlx_backend::WidthPolicy widths;  // verify 7 or 15 drafted tokens per step (time lines kept across requests)
     uint32_t context_ = 0, eos = 0, vocab = 0, layers_ = 0, hidden_ = 0;
     int width = 15, chunk = 8192;  // block-16 drafts; prefill batches of 8192 run layer-major in 2048-row slices
-    bool exact = true;  // --exact on|off
+    bool exact = true;  // --exact on|off|strict
+    bool exact_strict = false;  // --exact strict: refuse memory-forced non-BF16 KV
     bool far = false;   // the drafter retrieves far context for the active request
     bool tail_reuse = false;  // --exact off (see the constructor)
     // thinking budget (set_continuation): phase 1 keeps its state, phase 2 prefills only its tail (the closing tag) on it;
@@ -173,6 +174,7 @@ MlxQwen35Engine::MlxQwen35Engine(const std::string& weights, const std::string& 
         i.engine->enable_draft_head4();  // 4-bit proposal head, matrix-unit layout (gated j892)
     }
     i.exact = options.exact;
+    i.exact_strict = options.exact_strict;
     i.engine->set_exact(i.exact);
     i.engine->qsa_from(options.qsa_from);
     // a prompt that extends the previous request's whole text resumes on its live decode state (not a prefill's numbers):
@@ -302,6 +304,9 @@ void MlxQwen35Engine::begin_request(const std::vector<uint32_t>& prompt, uint32_
         i.far = far;
         if (i.drafter) {i.drafter->far_context(far); i.drafter->reserve_far(int(prompt.size() + count) + 16);}
         lean_prefill = plan.lean;
+        if (i.exact_strict && tier != mlx_backend::KvTier::Bf16)
+            throw std::runtime_error(std::string("--exact strict refused memory-forced KV ") + mlx_backend::kv_tier_name(tier) +
+                                     " for this request (reduce prompt/context length or use --exact on / --exact off)");
         if (i.exact && tier != mlx_backend::KvTier::Bf16)
             std::fprintf(stderr, "tqserve: WARN --exact on: KV forced to %s by memory for this request (int8 attention: int8 query)\n", mlx_backend::kv_tier_name(tier));
         if (tier != mlx_backend::KvTier::Bf16 || prompt.size() > 32768)

@@ -817,7 +817,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                 throw std::runtime_error(std::string("Flash-Next: KV format ") + kvn + " has no selected-position attention");
             rt.kv_fmt = kf;
             if (!run.small_card && context <= 262144 && std::string(kf->name()) != "bf16" && !tqllm::flashnext::kv_host_forced(std::getenv("TQFN_KV_HOST"))) rt.kv_host_mode = 0;
-        } else if (!run.unified_memory && slots_.size() == 1 && context > 49152 && f.slots_auto && f.packed.layers) {
+        } else if (!run.unified_memory && !options.exact_strict && slots_.size() == 1 && context > 49152 && f.slots_auto && f.packed.layers) {
             size_t banks_full = 0;
             for (int l = 0; l < c.layers; ++l)
                 if (l < f.packed.layers && f.packed.has(l) && (!run.split || run.lr.owns(uint32_t(l))))

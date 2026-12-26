@@ -17,11 +17,14 @@
 
 namespace tqllm {
 namespace {
-// --exact on conflicts (approximations asked for explicitly): one WARN each, the asked options win; returns the /health note
+// --exact on conflicts (approximations asked for explicitly): one WARN each, the asked options win; --exact strict
+// refuses at load; returns the /health note
 std::string check_mode(const std::filesystem::path & p, const EngineOptions & o, const EngineEntry & engine, int slots) {
-    const auto conflicts = exact_conflicts(o, p.extension() == ".tqfn", !engine.exact_path,
+    const bool is_flashnext = (p.extension() == ".tqfn" || engine.name == "flashnext");
+    const auto conflicts = exact_conflicts(o, is_flashnext, !engine.exact_path,
                                            [](const char * n) -> const char * { return std::getenv(n); }, slots);
     if (conflicts.empty()) return {};
+    if (o.exact_strict) throw std::invalid_argument(exact_strict_error(p.string(), conflicts));
     warn_exact_conflicts(conflicts, std::cerr);
     std::string note = "exact on, overridden by:";
     for (const auto & c : conflicts) note += " " + c.substr(0, c.find(':')) + ";";
