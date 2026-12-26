@@ -1789,10 +1789,25 @@ int main() {
     {   // the 2-GPU parts below must not take a port that another program listens on
         const int busy = test_port();
         const sock::fd_t held = sock::tcp();
+        sock::reuse(held);  // as the engine's own listener
         CHECK(held != sock::kBad && sock::bind_listen(held, busy, 1));
         const int other = test_port_from(busy);
         CHECK(other != busy && other >= 20000 && other < 32768);
+#ifdef __linux__  // the port of a connection that this side closed first stays taken for a minute (TIME_WAIT)
+        const sock::fd_t client = sock::tcp();
+        CHECK(sock::connect(client, "127.0.0.1", busy));
+        const sock::fd_t served = sock::accept(held);
+        CHECK(served != sock::kBad);
+        sock::close(served);
+        char byte;
+        CHECK(sock::recv_some(client, &byte, 1) == 0);
+        sock::close(client);
+#endif
         sock::close(held);
+#ifdef __linux__
+        CHECK(test_port_from(busy) != busy);
+#endif
+        CHECK(test_port() != busy);  // another port for each call
     }
 #ifdef NEMOCHONK_TEST_CUDA
     int ndev = 0;

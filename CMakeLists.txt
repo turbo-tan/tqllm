@@ -1067,6 +1067,7 @@ if(TQLLM_CUDA)
   target_include_directories(test-u4h-columns PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-u4h-columns PRIVATE tqllm CUDA::cudart)
   add_test(NAME u4h_columns COMMAND test-u4h-columns)
+  set_tests_properties(u4h_columns PROPERTIES RUN_SERIAL TRUE)  # it compares device times
   add_executable(test-volta-gemv tests/volta_gemv.cu)  # sm < 80 SIMT decode matvec vs a CPU reference (skipped on sm_80+)
   target_include_directories(test-volta-gemv PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-volta-gemv PRIVATE tqllm CUDA::cudart)
