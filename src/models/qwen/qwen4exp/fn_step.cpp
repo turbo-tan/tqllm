@@ -5,10 +5,12 @@
 #include <cstdlib>
 #include <cstring>
 
-DecodeModel::HostPrep DecodeModel::prepare_host(const std::vector<int> & tokens, const std::vector<int> * parents) {
+DecodeModel::HostPrep DecodeModel::prepare_host(const std::vector<int> & tokens, const std::vector<int> * parents, bool skip_rows) {
     HostPrep p; p.tokens = tokens; p.hist0 = history.size();
-    std::vector<uint64_t> rows(tokens.begin(), tokens.end());
-    p.embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
+    if (!skip_rows) {
+        std::vector<uint64_t> rows(tokens.begin(), tokens.end());
+        p.embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
+    }
     // image rows: the encoder's embeddings in place of the placeholder's, and the PLE hash of the image token (the reference
     // hashes an embedding input as ple.image_token_id, or EOS when the file has none)
     std::vector<int> hashed;
@@ -31,20 +33,20 @@ DecodeModel::HostPrep DecodeModel::prepare_host(const std::vector<int> & tokens,
 }
 
 void DecodeModel::prepare_next(std::vector<int> tokens) {
-    prep_next_ = std::async(std::launch::async, [this, tokens = std::move(tokens)] { return prepare_host(tokens); });
+    prep_next_ = std::async(std::launch::async, [this, tokens = std::move(tokens), skip = card_gathers_rows()] { return prepare_host(tokens, nullptr, skip); });
 }
 
 // The chunk's host prep: the one started ahead (prep_next_) when it was made for these tokens. One made for other tokens
 // (a caller that cut its chunks otherwise: fn_engine_prefill.cpp's turn chunks did, prompt_step_rows) is dropped with its
 // PLE history append and the prep is made again, instead of failing the request (HTTP 500).
 DecodeModel::HostPrep DecodeModel::take_prep(const std::vector<int> & tokens) {
-    if (!prep_next_.valid()) return prepare_host(tokens);
+    if (!prep_next_.valid()) return prepare_host(tokens, nullptr, card_gathers_rows());
     HostPrep p = prep_next_.get();
     if (p.tokens == tokens) return p;
     std::fprintf(stderr, "tqllm: prefill host prep was made for other tokens (%zu, not %zu at position %d): made again\n",
                  p.tokens.size(), tokens.size(), position);
     history.rollback(p.hist0);
-    return prepare_host(tokens);
+    return prepare_host(tokens, nullptr, card_gathers_rows());
 }
 
 namespace {
@@ -144,7 +146,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
     ResDump & dump = resdump(); const bool dumping = dump.on() && !spec;
     const bool split_non_first = cp.run.split && cp.run.split->rank() > 0 && !cp.run.owns_ple(c) &&
                                  !do_loop && !keep_embeddings && !dumping && self.img_rows.empty();
-    const bool use_gpu_embd = !prepared && cp.gpu_embd_q5k() && self.img_rows.empty() && !prep_next_.valid() &&
+    const bool use_gpu_embd = !prepared && cp.gpu_embd() && self.img_rows.empty() && !prep_next_.valid() &&
                               n >= 1 && g_arena && !g_persistent &&
                               !cp.rt.hot_map && !cp.run.split && !keep_embeddings && !dumping &&
                               position + n <= kv_capacity;
@@ -196,11 +198,11 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
         }
     } else if (tree_mode) {
         discard_prep_next();
-        prep = self.prepare_host(tokens, &parents);
+        prep = self.prepare_host(tokens, &parents, self.card_gathers_rows());
     } else {
         prep = self.take_prep(tokens);
     }
-    if (next && !next->empty() && !split_non_first && !(cp.gpu_embd_q5k() && self.gpu_ple_active() && self.img_rows.empty() && !keep_embeddings))
+    if (next && !next->empty() && !split_non_first && !self.gpu_prefill_prep_active())
         self.prepare_next(*next);
     spec_pos0 = position; spec_n = n; spec_hist0 = prep.hist0;
     const int sparse_from = std::max(2048, cp.run.qsa_from);
@@ -502,13 +504,13 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                     auto residual = std::make_unique<Device<float>>(Device<float>::View{}, full_graphs.res0->p, size_t(width) * n);
                     if (fg_has_embd) {
                         if (prep.embedding.empty())
-                            tqllm_cuda::fn_gather_q5k_rows_f32(cp.gpu_embd_q5k(), full_graphs.d_toks_ptr(), full_graphs.de->p, h, n, cp.gpu_embd_vocab(), nullptr);
+                            tqllm_cuda::fn_gather_embd_rows_f32(cp.gpu_embd_type(), cp.gpu_embd(), full_graphs.d_toks_ptr(), full_graphs.de->p, h, n, cp.gpu_embd_vocab(), nullptr);
                         tqllm_cuda::hc_init(full_graphs.de->p, residual->p, h, c.hc, n, nullptr);
                     }
                     if (use_gpu_ple)
-                        tqllm_cuda::fn_gather_ple_iq4nl(cp.gpu_ple_iq4nl(), full_graphs.d_ple_meta_ptr(), full_graphs.d_toks_ptr(),
-                                                        full_graphs.dp->p, cp.gpu_ple_hash(), n, nullptr,
-                                                        tree_mode ? full_graphs.d_par->p : nullptr);
+                        tqllm_cuda::fn_gather_ple(cp.gpu_ple_type(), cp.gpu_ple(), full_graphs.d_ple_meta_ptr(), full_graphs.d_toks_ptr(),
+                                                  full_graphs.dp->p, cp.gpu_ple_hash(), n, nullptr,
+                                                  tree_mode ? full_graphs.d_par->p : nullptr);
                     const float * ple_ptr = (use_gpu_ple || !prep.ple.empty()) ? full_graphs.dp->p : nullptr;
                     const size_t base = g_arena->used;
                     if (!do_loop) {
@@ -627,18 +629,18 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
         for (int i = 0; i < tqllm_cuda::kPleMetaInts - 1; ++i) h_meta[1 + i] = i < ple_tail_len ? ple_tail[i] : 0;
         Device<int> d_meta(tqllm_cuda::kPleMetaInts);
         d_meta.put(h_meta);
-        tqllm_cuda::fn_gather_ple_iq4nl(cp.gpu_ple_iq4nl(), d_meta.p, ensure_dtoks(), dp.p, cp.gpu_ple_hash(), n, nullptr,
-                                        tree_mode ? full_graphs.d_par->p : nullptr);
+        tqllm_cuda::fn_gather_ple(cp.gpu_ple_type(), cp.gpu_ple(), d_meta.p, ensure_dtoks(), dp.p, cp.gpu_ple_hash(), n, nullptr,
+                                  tree_mode ? full_graphs.d_par->p : nullptr);
     } else if (!prep.ple.empty()) {
         dp.put(prep.ple);
     }
     auto residual = std::make_unique<Device<float>>(size_t(width) * n);
     std::future<void> emb_copy;  // joined before prep goes out of scope
     if (!split_non_first) {
-        const bool gpu_emb_run = prep.embedding.empty() && cp.gpu_embd_q5k() && self.img_rows.empty() && !keep_embeddings;
+        const bool gpu_emb_run = prep.embedding.empty() && cp.gpu_embd() && self.img_rows.empty() && !keep_embeddings;
         if (gpu_emb_run) {
             Device<float> de(size_t(n) * h);
-            tqllm_cuda::fn_gather_q5k_rows_f32(cp.gpu_embd_q5k(), ensure_dtoks(), de.p, h, n, cp.gpu_embd_vocab(), nullptr);
+            tqllm_cuda::fn_gather_embd_rows_f32(cp.gpu_embd_type(), cp.gpu_embd(), ensure_dtoks(), de.p, h, n, cp.gpu_embd_vocab(), nullptr);
             tqllm_cuda::hc_init(de.p, residual->p, h, c.hc, n, nullptr);
         } else {
             if (prep.embedding.empty()) {
@@ -881,13 +883,17 @@ void DecodeModel::step_outer(const std::vector<std::vector<int>> & chunks, const
         if (g_arena) g_arena->used = 0;
         HostPrep prep = take_prep(tokens);  // the first chunk's started ahead (spec_begin), the others' made here
         spec_pos0 = position; spec_n = k.n; spec_hist0 = prep.hist0;
-        if (keep_embeddings) std::memcpy(prompt_emb.p.get() + size_t(position) * h, prep.embedding.data(), prep.embedding.size() * sizeof(float));
         PersistentAlloc keep;
-        if (prep.embedding.empty()) {
-        std::vector<uint64_t> rows(tokens.begin(), tokens.end());
-        prep.embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
-    }
-    Device<float> de(prep.embedding.size()); de.put(prep.embedding);
+        Device<float> de(size_t(k.n) * h);
+        if (prep.embedding.empty() && cp.gpu_embd() && img_rows.empty() && !keep_embeddings) {
+            Device<int> d_toks(size_t(k.n));
+            d_toks.put(tokens);
+            tqllm_cuda::fn_gather_embd_rows_f32(cp.gpu_embd_type(), cp.gpu_embd(), d_toks.p, de.p, h, k.n, cp.gpu_embd_vocab(), nullptr);
+        } else {
+            tqllm::flashnext::fill_prompt_rows(prep.embedding, keep_embeddings ? prompt_emb.p.get() + size_t(position) * h : nullptr, [&] {
+                return cp.file("token_embd.weight").gather_rows("token_embd.weight", std::vector<uint64_t>(tokens.begin(), tokens.end())); });
+            de.put(prep.embedding);
+        }
         k.wide = std::make_unique<Device<float>>(size_t(width) * k.n);
         tqllm_cuda::hc_init(de.p, k.wide->p, h, c.hc, k.n, nullptr);
         k.ple = std::make_unique<Device<float>>(prep.ple.size()); k.ple->put(prep.ple);
