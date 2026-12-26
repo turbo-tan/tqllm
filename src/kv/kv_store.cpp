@@ -1,6 +1,6 @@
 #include "kv_store.hpp"
-#include "core/device_free.hpp"
-#include "core/pinned_host.hpp"
+#include "device_free.hpp"
+#include "pinned_host.hpp"
 
 #include <algorithm>
 #include <cstdio>
