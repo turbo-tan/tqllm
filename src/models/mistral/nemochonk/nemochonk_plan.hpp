@@ -964,6 +964,18 @@ inline std::vector<uint8_t> nemochonk_plan_super_pass_b_waves(size_t n_pre, size
     return plan;
 }
 
+// Deterministic byte budget for deferred async VRAM promotions (`flush_deferred_async_promotes`).
+// On single-GPU (or zero slot size), returns 1 so `promote_async_batch` admits at most one valid
+// candidate. On multi-GPU, caps promotions to the deterministic peer cap and caller's `max_promotes`.
+inline size_t nemochonk_deferred_async_promote_bytes(bool multi_gpu, bool fitq2_scan_bypass_only,
+                                                     bool partial_ram, size_t max_slot_bytes,
+                                                     int max_promotes = 0) noexcept {
+    if (!multi_gpu || max_slot_bytes == 0u) return size_t(1);
+    size_t cap = fitq2_scan_bypass_only ? 1u : (partial_ram ? 3u : 2u);
+    if (max_promotes > 0) cap = std::min(cap, size_t(max_promotes));
+    return cap * max_slot_bytes;
+}
+
 // Per-rank snapshot for closed-loop cross-rank HostExpertTier RAM rebalancing on multi-GPU `--split layer`.
 struct NemoChonkRebalanceRank {
     int32_t attached = 0;

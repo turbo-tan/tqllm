@@ -998,10 +998,9 @@ void NemoChonkCuda::flush_deferred_async_promotes(bool committed_only, int max_p
     for (const auto & c : cands) batch.push_back({c.moe_idx, c.expert_id, c.defer_heat});
 
     const bool multi_gpu = tp && tp->world() > 1;
-    const size_t max_peer_prom =
-        (fitq2_experts && host_tier_scan_bypass && !host_tier_copy_back) ? 1u : (host_tier_partial_ram ? 3u : 2u);
-    const size_t max_bytes =
-        (multi_gpu && max_moe_slot_bytes > 0) ? (max_peer_prom * max_moe_slot_bytes) : size_t(1);
+    const bool fitq2_scan_bypass_only = fitq2_experts && host_tier_scan_bypass && !host_tier_copy_back;
+    const size_t max_bytes = nemochonk_deferred_async_promote_bytes(
+        multi_gpu, fitq2_scan_bypass_only, host_tier_partial_ram, max_moe_slot_bytes, max_promotes);
     (void)bank->promote_async_batch(batch, max_bytes);
 }
 

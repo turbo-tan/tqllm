@@ -1883,6 +1883,23 @@ int main() {
               "super_pass_b_waves: clamps n_pre > n_nvme cleanly");
     }
 
+    {
+        // Deterministic deferred async promotion byte budget + max_promotes clamp (#594).
+        constexpr size_t slot = 8u << 20;
+        check(nemochonk_deferred_async_promote_bytes(false, false, true, slot, 0) == 1u &&
+                  nemochonk_deferred_async_promote_bytes(false, false, true, slot, 1) == 1u &&
+                  nemochonk_deferred_async_promote_bytes(true, false, true, 0u, 1) == 1u,
+              "deferred_async_promote_bytes: single-GPU or zero slot returns 1");
+        check(nemochonk_deferred_async_promote_bytes(true, true, true, slot, 0) == slot &&
+                  nemochonk_deferred_async_promote_bytes(true, false, true, slot, 0) == 3u * slot &&
+                  nemochonk_deferred_async_promote_bytes(true, false, false, slot, 0) == 2u * slot,
+              "deferred_async_promote_bytes: multi-GPU peer caps (1/3/2 slots)");
+        check(nemochonk_deferred_async_promote_bytes(true, false, true, slot, 1) == slot &&
+                  nemochonk_deferred_async_promote_bytes(true, false, true, slot, 2) == 2u * slot &&
+                  nemochonk_deferred_async_promote_bytes(true, false, false, slot, 5) == 2u * slot,
+              "deferred_async_promote_bytes: max_promotes > 0 clamps peer byte budget");
+    }
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;
