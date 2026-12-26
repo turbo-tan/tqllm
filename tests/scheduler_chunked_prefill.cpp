@@ -94,6 +94,7 @@ struct MockConfig {
     std::function<void(int slot, int chunk_idx)> on_prefill_chunk;
     std::function<void(int slot)> on_decode_step;
     std::function<void(int slot)> on_abort;
+    std::function<void(int slot)> on_select;
     uint32_t forced_first_tok = UINT32_MAX;
 
     int abort_count[4] = {};
@@ -113,7 +114,7 @@ public:
     int64_t prompt_reused() const override { return begun_ ? cfg_.really_reused : -1; }
     tqllm::ChunkedPrefill * chunked_prefill() override { return cfg_.chunked_enabled ? this : nullptr; }
     int slots() const override { return cfg_.slots; }
-    void select_slot(int s) override { cur_ = s; }
+    void select_slot(int s) override { cur_ = s; if (cfg_.on_select) cfg_.on_select(s); }
     void set_continuation(int phase) override {
         std::lock_guard<std::mutex> lk(cfg_.mu);
         cfg_.continuations.push_back(phase);
@@ -1285,24 +1286,33 @@ int main() {
     };
 
     // Test 16: a prompt is refused beside a held slot, and the chat gives the slot up before the prompt is back in the queue
-    // (in the engine's step, or while the engine forgets the prompt). No request is left that could end: the prompt is
+    // (in the engine's step, before its next chunk, or while the engine forgets the prompt). No request is left that could end: the prompt is
     // tried again at once.
-    for (const bool in_abort : {true, false}) {
+    enum class Gone { Abort, Step, Select };
+    for (const Gone when : {Gone::Abort, Gone::Step, Gone::Select}) {
+        const std::string at = when == Gone::Abort ? " (abort)" : when == Gone::Step ? " (step)" : " (before a chunk)";
         MockConfig cfg;
         cfg.slots = 2;
         g_cfg = &cfg;
         std::promise<void> writing, go, refused;
         std::shared_future<void> release = go.get_future();
         std::atomic<bool> first{true}, once{true}, gone{false};
+        std::atomic<int> chunks{0};
         tqserve::Scheduler * sp = nullptr;
         const auto hang_up = [&] { refused.set_value(); gone = spin([&] { return status(*sp, "busy", 1); }); };
         cfg.on_decode_step = [&](int) { if (first.exchange(false)) { writing.set_value(); release.wait(); } };
         cfg.on_prefill_chunk = [&](int s, int chunk) {
-            if (s != 1 || chunk != 3 || !once.exchange(false)) return;
-            if (!in_abort) hang_up();
+            chunks = s == 1 ? chunk : int(chunks);
+            if (when == Gone::Select || s != 1 || chunk != 3 || !once.exchange(false)) return;
+            if (when == Gone::Step) hang_up();
             throw std::runtime_error("out of memory: mock, beside a kept state");
         };
-        if (in_abort) cfg.on_abort = [&](int) { hang_up(); };
+        if (when == Gone::Abort) cfg.on_abort = [&](int) { hang_up(); };
+        if (when == Gone::Select) cfg.on_select = [&](int s) {
+            if (s != 1 || chunks != 1 || !once.exchange(false)) return;  // the turn after its first chunk
+            hang_up();
+            throw std::runtime_error("out of memory: mock, no chunk was started");
+        };
         tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
         tqserve::Scheduler sched(tok, model, 1024);
         sp = &sched;
@@ -1318,11 +1328,11 @@ int main() {
         refused.get_future().wait();
         scope.reset();
         const bool in_time = big.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
-        check(gone, "test 16: the slot was given up before the prompt was queued again");
-        check(in_time, in_abort ? "test 16: a slot given up during the abort does not stop the queue" : "test 16: a slot given up during the step does not stop the queue");
+        check(gone, ("test 16: the slot was given up before the prompt was queued again" + at).c_str());
+        check(in_time, ("test 16: the queue goes on" + at).c_str());
         if (!in_time) sched.shutdown();
         const auto got = big.get();
-        check(got.error.empty() && got.token_ids.size() == 3, in_abort ? "test 16: the prompt runs (abort)" : "test 16: the prompt runs, no error (step)");
+        check(got.error.empty() && got.token_ids.size() == 3, ("test 16: the prompt runs, no error" + at).c_str());
     }
 
     // Test 17: the thinking ran in slot 1 and slot 0 is free. The answer starts before the prompt that waits, whose start

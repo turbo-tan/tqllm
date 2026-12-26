@@ -614,7 +614,7 @@ private:
             const int s = prefilling_slot;
             auto & job = active_[size_t(s)];
             const bool short_prompt = job->prompt.size() <= kShortPromptLimit;
-            Neighbours before;
+            Neighbours before = beside(s);
             try {
                 model_.select_slot(s);
                 bool first_published = false;
