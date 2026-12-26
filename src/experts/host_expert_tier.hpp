@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1671,7 +1672,7 @@ struct ChunkLimit {
     void refused(uint64_t need, int chunks) {
         if (chunks >= most(need)) return;
         left[need] = chunks;
-        std::erase_if(left, [&](const auto & x) { return x.first > need && x.second >= chunks; });
+        for (auto x = std::next(left.find(need)); x != left.end();) x = x->second >= chunks ? left.erase(x) : std::next(x);
     }
 };
 
