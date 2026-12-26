@@ -138,14 +138,6 @@ __global__ void rms_norm_t_k(const float * x, const float * w, T * y, int d, flo
     for (int i = threadIdx.x; i < d; i += blockDim.x) yr[i] = vis_from_f32<T>(xr[i] * inv * (w ? w[i] : 1.0f));
 }
 
-__global__ void gather_rows_k(const float * src, const int * idx, float * dst, int d) {
-    const int row = int(blockIdx.x);
-    const int srow = idx[row];
-    const float * s = src + int64_t(srow) * d;
-    float * y = dst + int64_t(row) * d;
-    for (int i = threadIdx.x; i < d; i += blockDim.x) y[i] = s[i];
-}
-
 __global__ void bias_k(float * y, const float * b, int64_t n, int d, bool gelu) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -645,8 +637,7 @@ void vis_rms_norm(const float * x, const float * w, float * y, int n, int d, flo
     rms_norm_t_k<<<unsigned(n), 256, 0, s>>>(x, w, y, d, eps);
 }
 void vis_gather_rows(const float * src, const int * idx, float * dst, int n, int d, cudaStream_t s) {
-    if (n <= 0 || d <= 0) return;
-    gather_rows_k<<<unsigned(n), 256, 0, s>>>(src, idx, dst, d);
+    tqllm_cuda::common::gather_rows_f32(src, idx, dst, n, d, s);
 }
 void vis_bias(float * y, const float * b, int n, int d, bool gelu, cudaStream_t s) {
     bias_k<<<blocks(int64_t(n) * d), 256, 0, s>>>(y, b, int64_t(n) * d, d, gelu);

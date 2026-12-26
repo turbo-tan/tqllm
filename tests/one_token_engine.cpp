@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -309,12 +310,61 @@ void same_answers() {
         }
     }
 }
+
+void checked_argmax_guard() {
+    expect(checked_argmax_token(0u, 32000u, "qwen2") == 0u, "checked_argmax_token accepts 0");
+    expect(checked_argmax_token(31999u, 32000u, "nanbeige") == 31999u, "checked_argmax_token accepts vocab - 1");
+
+    auto expect_throw = [](uint32_t id, uint32_t vocab, const char * name, const std::string & what) {
+        bool threw = false;
+        try {
+            (void) checked_argmax_token(id, vocab, name);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        expect(threw, what);
+    };
+    expect_throw(32000u, 32000u, "qwen2", "checked_argmax_token rejects id == vocab");
+    expect_throw(0xffffffffu, 32000u, "qwen2", "checked_argmax_token rejects Qwen2 0xffffffffu empty marker");
+    expect_throw(uint32_t(INT_MAX), 32000u, "nanbeige", "checked_argmax_token rejects Nanbeige INT_MAX empty marker");
+    expect_throw(0u, 0u, "qwen2", "checked_argmax_token rejects zero vocab");
+
+    struct BadArgmaxEngine final : OneTokenEngine {
+        uint32_t forced_pick = 0;
+        int run_calls = 0;
+        void check_prompt(const Ids &) const override {}
+        void read_prompt(const Ids &) override {}
+        void run_token(uint32_t, uint32_t) override { ++run_calls; }
+        uint32_t pick(const Ids &) override { return checked_argmax_token(forced_pick, kVocab, "nanbeige"); }
+        bool is_end(uint32_t token) const override { return token == kEos; }
+        void synchronize() override {}
+        uint32_t layers() const override { return 1; }
+        uint32_t hidden() const override { return 1; }
+        uint32_t vocab() const override { return kVocab; }
+        uint32_t eos() const override { return kEos; }
+        uint32_t context() const override { return kContext; }
+    };
+
+    for (uint32_t bad : {0xffffffffu, uint32_t(INT_MAX)}) {
+        BadArgmaxEngine e;
+        e.forced_pick = bad;
+        bool threw = false;
+        try {
+            e.spec_begin({1u, 2u}, 4, 0);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        expect(threw && e.spec_tokens(0).empty() && e.run_calls == 0,
+               "OneTokenEngine rejects argmax empty marker before token output or run_token");
+    }
+}
 }  // namespace
 
 int main() {
     behaviour<OldLoop>("old loop");
     behaviour<SharedLoop>("shared loop");
     same_answers();
+    checked_argmax_guard();
     std::printf("one_token_engine: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }

@@ -160,13 +160,3 @@ __global__ void __launch_bounds__(256) topk16_merge_k(const float * cv, const ui
         __syncthreads();
     }
 }
-
-__global__ void bf16_to_h_k(const __nv_bfloat16 * x, __half * y, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __float2half_rn(__bfloat162float(x[i]));
-}
-
-__global__ void bf16_to_f32_k(const __nv_bfloat16 * x, float * y, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __bfloat162float(x[i]);
-}

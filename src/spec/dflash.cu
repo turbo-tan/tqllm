@@ -396,12 +396,6 @@ __global__ void dflash_lattice_k(const uint32_t * cand, const float * unary, con
 } // namespace
 
 namespace {
-__global__ void gather_rows_k(const uint8_t * src, uint8_t * dst, const uint32_t * ids, int64_t row_bytes) {
-    const int64_t r = blockIdx.x;
-    const uint8_t * s = src + int64_t(ids[r]) * row_bytes;
-    uint8_t * d = dst + r * row_bytes;
-    for (int64_t i = threadIdx.x; i < row_bytes; i += blockDim.x) d[i] = s[i];
-}
 __global__ void map_ids_k(uint32_t * idx, const uint32_t * ids, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) idx[i] = ids[idx[i]];
@@ -686,7 +680,7 @@ void gather_path(const PathGather * descs, int n, const int * cols, int k, int p
 
 void gather_rows(const void * src, void * dst, const uint32_t * ids, int n, int64_t row_bytes, cudaStream_t s) {
     require_device_memory(src, "gather_rows source"); require_device_memory(dst, "gather_rows destination");
-    gather_rows_k<<<n, 256, 0, s>>>(static_cast<const uint8_t *>(src), static_cast<uint8_t *>(dst), ids, row_bytes);
+    tqllm_cuda::common::gather_rows_bytes(src, dst, ids, n, row_bytes, s);
 }
 
 void map_ids(uint32_t * idx, const uint32_t * ids, int n, cudaStream_t s) {

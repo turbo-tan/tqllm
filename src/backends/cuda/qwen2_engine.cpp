@@ -369,7 +369,7 @@ struct Qwen2Engine final : Engine {
         uint32_t next = 0;
         ck(cudaMemcpyAsync(&next, token.p, sizeof(next), cudaMemcpyDeviceToHost, stream));
         ck(cudaStreamSynchronize(stream));
-        return next;
+        return checked_argmax_token(next, cfg.vocab, "qwen2");
     }
     void verify(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next) override {
         for (int i = 0; i < n; ++i) next[i] = step(tokens[i], pos + i, true, nullptr);

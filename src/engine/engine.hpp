@@ -103,6 +103,15 @@ protected:
     ~MemoryLoans() = default;
 };
 
+// Validate a device-produced greedy token id against [0, vocab); rejects argmax empty markers (0xffffffff, INT_MAX)
+// when logits are all NaN / -inf before the id can escape to callers or table lookups.
+inline uint32_t checked_argmax_token(uint32_t id, uint32_t vocab, const char * engine_name) {
+    if (id >= vocab) {
+        throw std::runtime_error(std::string(engine_name) + ": non-finite logits (argmax returned no valid token)");
+    }
+    return id;
+}
+
 struct Engine {
     virtual ~Engine() = default;
     virtual bool available() const noexcept { return true; }
