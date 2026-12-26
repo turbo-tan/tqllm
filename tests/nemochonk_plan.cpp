@@ -1,4 +1,5 @@
 // Pure CPU unit tests for NemoChonk planner helpers and calibrated CPU/GPU HostTier co-execution (#265).
+#include "host_expert_tier.hpp"
 #include "host_tier_cpu_exec.hpp"
 #include "nemochonk_decode_rules.hpp"
 #include "nemochonk_plan.hpp"
@@ -355,6 +356,125 @@ int main() {
               "cold_host_tier: TQ_Compact 10 GiB reduces cold tier as VRAM banks grow");
         check(t_u8 >= (ultra_exp - size_t(2304) * kMiB) && t_u8 < ultra_exp,
               "cold_host_tier: TQ_Ultra 8 GiB covers 100% of disjoint cold experts without duplicating VRAM banks");
+    }
+
+    // 8b. #382: one GPU, experts above 60 % of RAM. The tier was planned for all of them; now for the ones without a VRAM slot,
+    //     and every expert size must have its own blocks for them, at the start and with the whole context in use. The steps are
+    //     those of setup_experts(): full plan, split by missing experts (or by bytes), cut.
+    {
+        struct Layout {
+            const char * name;
+            std::vector<size_t> block;  // one expert of each layer in the RAM tier
+            std::vector<size_t> vram;   // the same in VRAM (EXL3 keeps mixed widths unpadded there)
+            std::vector<double> spread;
+            size_t ram;
+        };
+        const auto make = [](const char * name, std::vector<size_t> block, size_t ram) {
+            return Layout{name, block, block, std::vector<double>(block.size(), 1.0), ram};
+        };
+        std::vector<Layout> all;
+        // The file of the report, Flash 422B EXL3 1.75bpw, from its tensor headers: 36 layers whose widest expert has 2.5 bits in
+        // both projections, and the MXFP4 draft layer. On average a trunk expert takes 4.63 MiB in VRAM.
+        Layout flash = make("flash_422b_exl3", std::vector<size_t>(36, 6916352), size_t(131756448) * 1024u);
+        flash.block.push_back(11698176);
+        flash.vram.assign(36, 4854907);
+        flash.vram.push_back(11698176);
+        flash.spread.push_back(nemochonk_mtp_vram_spread(false, false));
+        all.push_back(flash);
+        all.push_back(make("one_size", std::vector<size_t>(28, 2281472), 48 * kGiB));
+        auto two = make("two_sizes", std::vector<size_t>(37, size_t(6416) << 10), 125 * kGiB);
+        two.block.back() = two.vram.back() = size_t(4100) << 10;
+        two.spread.back() = 1.6;
+        all.push_back(two);
+        auto three = make("three_sizes", {}, 125 * kGiB);
+        for (int l = 0; l < 37; ++l) three.block.push_back(size_t(l % 7 == 3 ? 4100 : l % 3 == 1 ? 5300 : 6416) << 10);
+        three.vram = three.block;
+        three.spread.assign(37, 1.0);
+        all.push_back(three);
+        const int E = 512, K = 10;
+        const size_t chunk_b = 512 * kMiB;
+        for (const Layout & f : all) {
+            const size_t L = f.block.size();
+            size_t tier_all = 0, vram_all = 0;
+            for (size_t l = 0; l < L; ++l) { tier_all += f.block[l] * E; vram_all += f.vram[l] * E; }
+            const size_t max_b = *std::max_element(f.block.begin(), f.block.end());
+            const size_t min_blocks = std::max<size_t>(K * L, 64);
+            check(nemochonk_host_tier_high_cap(tier_all, tier_all, f.ram), "tier_cut: the file is above 60 % of RAM");
+            const auto t = nemochonk_plan_host_tier(f.ram - 6 * kGiB, f.ram, tier_all, tier_all, 1, 1, min_blocks * max_b, chunk_b,
+                                                    2 * kMiB, true);
+            // experts without a block, of all experts without a VRAM slot
+            const auto homeless = [&](const std::vector<int> & per, int chunks, const std::vector<int> & slots) {
+                std::vector<size_t> done;
+                size_t none = 0;
+                for (size_t l = 0; l < L; ++l) {
+                    if (std::find(done.begin(), done.end(), f.block[l]) != done.end()) continue;
+                    done.push_back(f.block[l]);
+                    size_t missing = 0;
+                    for (size_t k = 0; k < L; ++k) if (f.block[k] == f.block[l]) missing += size_t(E - slots[k]);
+                    none += missing - std::min(missing, size_t(per[l]) * size_t(chunks));
+                }
+                return none;
+            };
+            int worse = 0, lost = 0, more = 0, cuts = 0, far = 0;
+            std::vector<std::pair<size_t, size_t>> cases;  // VRAM bytes of experts without a slot, bytes the K/V still takes
+            for (const size_t kv : {size_t(0), 1 * kGiB, 5 * kGiB})
+                for (size_t out = 8 * kMiB; out + kv < vram_all * 9 / 10; out += out < 2 * kGiB ? 61 * kMiB : 1777 * kMiB) cases.push_back({out, kv});
+            // The report: 81.9 GiB of experts in VRAM at the start, about 3 GiB less with all 262,144 tokens in use.
+            const bool report = &f == &all.front();
+            if (report) cases.push_back({vram_all - size_t(83866) * kMiB, 3 * kGiB});
+            for (const auto & [out, kv] : cases) {
+                const auto bank = uniform_bank_bytes(f.vram);
+                const auto start = expert_layer_slots(vram_all - out, bank, f.spread, K, E).slots;
+                const auto full = expert_layer_slots(vram_all - out - kv, bank, f.spread, K, E).slots;
+                auto weigh = start;
+                if (f.block[L - 1] != f.block[0] && weigh[L - 1] < E) weigh[L - 1] /= 2;  // the draft layer's own size class
+                const auto by_bytes = HostExpertTier::pack_chunk(f.block, chunk_b);
+                const auto by_missing = HostExpertTier::pack_chunk(f.block, chunk_b, E, weigh);
+                const int even_min = host_tier_min_chunks(min_blocks, size_t(by_bytes.total_blocks), f.block, by_bytes.per_layer, 32);
+                const int miss_min = host_tier_min_chunks(min_blocks, size_t(by_missing.total_blocks), f.block, by_missing.per_layer, 32);
+                const bool weighted = miss_min <= t.elastic_chunks;
+                const auto & main_per = weighted ? by_missing.per_layer : by_bytes.per_layer;
+                const auto by_full = HostExpertTier::pack_chunk(f.block, chunk_b, E, full);
+                const int full_min = host_tier_min_chunks(min_blocks, size_t(by_full.total_blocks), f.block, by_full.per_layer, 32);
+                const auto cut = nemochonk_cut_tier(t.elastic_chunks, {
+                    {nemochonk_tier_need_chunks(f.block, main_per, full, E), weighted ? miss_min : even_min},
+                    {nemochonk_tier_need_chunks(f.block, by_bytes.per_layer, full, E), even_min},
+                    {nemochonk_tier_need_chunks(f.block, by_full.per_layer, full, E), full_min}});
+                const auto & new_per = cut.split == 2 ? by_full.per_layer : cut.split == 1 ? by_bytes.per_layer : main_per;
+                const size_t was[] = {homeless(main_per, t.elastic_chunks, start), homeless(main_per, t.elastic_chunks, full)};
+                const size_t now[] = {homeless(new_per, cut.chunks, start), homeless(new_per, cut.chunks, full)};
+                worse += now[0] > was[0] || now[1] > was[1];
+                lost += cut.holds_all && (now[0] || now[1]);
+                more += cut.chunks > t.elastic_chunks;
+                cuts += cut.chunks < t.elastic_chunks;
+                size_t missing_b = 0;
+                for (size_t l = 0; l < L; ++l) missing_b += f.block[l] * size_t(E - full[l]);
+                // sizes that share a chunk unevenly cost some RAM; the minimum with two sizes is up to 8 GiB
+                far += cut.holds_all && size_t(cut.chunks) * chunk_b > std::max(8 * kGiB, missing_b + missing_b * 3 / 4 + 2 * chunk_b);
+                if (report && &out == &cases.back().first)
+                    check(cut.holds_all && size_t(cut.chunks) * chunk_b <= missing_b + 3 * chunk_b,
+                          "tier_cut: the machine of the report pins what is missing plus at most 1.5 GiB");
+            }
+            if (worse || lost || more || !cuts || far)
+                std::printf("tier_cut %s: worse %d, lost %d, more %d, cuts %d, far %d\n", f.name, worse, lost, more, cuts, far);
+            check(worse == 0, "tier_cut: never more experts without a block than before");
+            check(lost == 0, "tier_cut: when the start reads all experts in, every size has a block for each missing one");
+            check(more == 0 && cuts > 0, "tier_cut: pins less, never more");
+            check(far == 0, "tier_cut: about what is missing, or the minimum");
+        }
+        const NemoChonkTierSplit none{std::numeric_limits<int>::max(), std::numeric_limits<int>::max()};
+        check(nemochonk_cut_tier(20, {none}).chunks == 20 && nemochonk_cut_tier(20, {{25, 5}, {25, 5}}).chunks == 20 &&
+                  nemochonk_cut_tier(20, {{25, 5}, {25, 5}}).split == 0 && !nemochonk_cut_tier(20, {{25, 5}, {25, 5}}).holds_all,
+              "tier_cut: the missing experts do not fit, so nothing changes");
+        check(nemochonk_cut_tier(20, {{3, 16}, {4, 6}}).split == 1 && nemochonk_cut_tier(20, {{3, 16}, {4, 6}}).chunks == 6 &&
+                  nemochonk_cut_tier(4, {{4, 2}}).chunks == 4,
+              "tier_cut: the split that needs less RAM, at least its minimum, at most the plan");
+        check(nemochonk_ram_line(10 * kGiB, 9 * kGiB) ==
+                  "RAM: up to 10.0 GiB pinned for the 9.0 GiB of experts not in VRAM at full context "
+                  "(TQLLM_HOST_TIER=N caps it at N GiB, =off pins none)" &&
+              nemochonk_ram_line(0, 9 * kGiB).find("read from the file") != std::string::npos &&
+              nemochonk_ram_line(0, 0).find("all of them are in VRAM") != std::string::npos,
+              "ram_line: says how much, for what, and the setting");
     }
 
     // 9. Static routing-frequency expert ranking for startup hot-VRAM pre-warming and cold-HostTier pre-population.

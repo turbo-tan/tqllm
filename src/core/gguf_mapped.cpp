@@ -61,15 +61,16 @@ std::unique_ptr<MappedGguf> MappedGguf::raw(const std::string & path) {
 }
 MappedGguf::~MappedGguf() = default;
 void MappedGguf::release_tensor(const std::string & name) const {
-    if (replaced_.count(name)) return;
+    const auto it = file_.tensors.find(name);
+    if (it == file_.tensors.end() || replaced_.count(name)) return;
     warmed_.erase(name);
     if (folder_) {
-        const auto & t = file_.tensors.at(name);
+        const auto & t = it->second;
         if (t.release) t.release();
         else if (!t.built()) folder_->shard(t.file).file.drop(t.offset, t.bytes);
         return;
     }
-    const auto v = checked(file_.tensors.at(name));
+    const auto v = checked(it->second);
     mapping_->file.drop(size_t(v.data - mapping_->data), v.size);
 }
 size_t MappedGguf::warm_tensor(const std::string & name, int threads) const {
