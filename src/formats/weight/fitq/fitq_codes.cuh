@@ -6,11 +6,11 @@
 
 namespace tqllm::fitq {
 
-struct DeviceCode { int state, coarse, fine, mul_coarse, mul_fine; };
+struct DeviceCode { int state, coarse, fine, mul_coarse, mul_fine, nibbles; };
 
 __host__ __device__ constexpr DeviceCode device_code(int code) {
     const auto p = fitq_code_params(code);
-    return {p.state_bits, p.step_bits - 4 * p.fine_bits, p.fine_bits, p.coarse_scale, p.fine_scale};
+    return {p.state_bits, p.step_bits - 4 * p.fine_bits, p.fine_bits, p.coarse_scale, p.fine_scale, p.nibbles};
 }
 
 __host__ __device__ constexpr int fitq_tile_words(int code) {
@@ -81,7 +81,11 @@ __device__ __forceinline__ uint32_t decode4(const uint32_t * words, int step, in
         constexpr uint32_t mask = 0x0f0f0f0fu;
         const uint32_t x = state * fitq_split_lo(phase);
         uint32_t coarse = (x & mask) + ((x >> 4) & mask);
-        if constexpr (state_bits == 32) coarse += (state * fitq_split_hi(phase)) & mask;
+        if constexpr (device_code(Code).nibbles > 2) {
+            const uint32_t y = state * fitq_split_hi(phase);
+            coarse += y & mask;
+            if constexpr (device_code(Code).nibbles > 3) coarse += (y >> 4) & mask;
+        }
         return uint32_t(mul_coarse) * coarse + uint32_t(mul_fine) * fine_lanes<fine_bits>(words + (bits + 31) / 32, step);
     }
 }
@@ -97,6 +101,7 @@ struct WarpTileDecoder {
     static constexpr int fine = device_code(Code).fine;
     static constexpr int mul_coarse = device_code(Code).mul_coarse;
     static constexpr int mul_fine = device_code(Code).mul_fine;
+    static constexpr int nibbles = device_code(Code).nibbles;
     static constexpr uint32_t bits = 64u * uint32_t(coarse);
     static constexpr uint32_t wc = bits / 32u;
     static constexpr uint32_t wf = uint32_t(fitq_tile_words(Code)) - wc;
@@ -184,9 +189,14 @@ struct WarpTileDecoder {
             const uint32_t x0 = s_lo * k0, x1 = s_hi * k0;
             uint32_t c0 = (x0 & mask) + ((x0 >> 4) & mask);
             uint32_t c1 = (x1 & mask) + ((x1 >> 4) & mask);
-            if constexpr (state == 32) {
-                c0 += (s_lo * k1) & mask;
-                c1 += (s_hi * k1) & mask;
+            if constexpr (nibbles > 2) {
+                const uint32_t y0 = s_lo * k1, y1 = s_hi * k1;
+                c0 += y0 & mask;
+                c1 += y1 & mask;
+                if constexpr (nibbles > 3) {
+                    c0 += (y0 >> 4) & mask;
+                    c1 += (y1 >> 4) & mask;
+                }
             }
             uint32_t fl0, fl1;
             if constexpr (fine == 2) {

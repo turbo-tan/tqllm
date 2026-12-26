@@ -59,7 +59,9 @@ uint32_t split_word(const CodeType & code, uint32_t state, unsigned step, Bytes 
     const unsigned phase = step % 4;
     const uint32_t a = state * fitq_split_lo(phase);
     uint32_t coarse = (a & nibbles) + ((a >> 4) & nibbles);
-    if (code.state_bits == 32) coarse += (state * fitq_split_hi(phase)) & nibbles; // Q3, vs Q2's two nibbles
+    const uint32_t b = code.nibbles > 2 ? state * fitq_split_hi(phase) : 0u;
+    coarse += b & nibbles;
+    if (code.nibbles > 3) coarse += (b >> 4) & nibbles;
     return code.coarse_scale * coarse + code.fine_scale * fine_word(fine, step, code.fine_bits);
 }
 
@@ -157,7 +159,7 @@ void reconstruct_blocks(std::span<float> rows, size_t width, size_t rot_in, size
 }
 
 constexpr CodeType to_code_type(const FitqCodeSpec & s) {
-    return {s.name, s.state_bits, s.step_bits, s.fine_bits, s.coarse_scale, s.fine_scale, s.centre};
+    return {s.name, s.state_bits, s.step_bits, s.fine_bits, s.coarse_scale, s.fine_scale, s.centre, s.nibbles};
 }
 
 constexpr std::array<CodeType, 7> make_code_table() {
