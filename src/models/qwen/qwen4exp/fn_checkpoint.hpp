@@ -1728,7 +1728,7 @@ public:
             }
             // SM121 resident MXFP8 prefill GEMM: quantise and cache each weight once; skip FP16 dequant on reuse
             const bool fp8_batch = batch_fp8_active(tokens);
-            const bool mxfp8_prefill = resident && ((rt.block_seqs <= 1 && run.tune.dense_min > 0 && tokens >= run.tune.dense_min) || fp8_batch) &&
+            const bool mxfp8_prefill = resident && !stream_ && ((rt.block_seqs <= 1 && run.tune.dense_min > 0 && tokens >= run.tune.dense_min) || fp8_batch) &&
                                          prefill_mxfp8_on() && tqllm_cuda::Fp8Gemm::mxfp8_supported() && !f32_q6_projection &&
                                          (cols % 32 == 0) && (rows % 16 == 0) && ensure_fp8();
             if (mxfp8_prefill) {
@@ -1755,7 +1755,7 @@ public:
             // dense FP16 cache (Strata's dense path, --dense-cache-mb): chunks of >= 256 tokens dequantise the weight to fp16 once and run one
             // cuBLAS fp16 tensor-core GEMM (fp32 accumulate); the weight decode is amortised over the whole chunk
             const int dense_deq = !tqllm::has_mma_m16n8() ? 65 : (run.tune.dense_cache_mb > 0 ? run.tune.dense_min : 0);
-            if (rt.block_seqs <= 1 && dense_deq > 0 && tokens >= dense_deq) {
+            if (rt.block_seqs <= 1 && !stream_ && dense_deq > 0 && tokens >= dense_deq) {
                 std::unique_ptr<Device<__half>> wh;
                 const __half * whp = dense_half(name, matrix.p, size_t(rows) * cols, tokens, [&](__half * w) { matrix.fmt->dequant_h(matrix, w, nullptr); }, wh);
                 gemm_hh(whp, xp, output_h ? static_cast<void *>(output_h) : static_cast<void *>(output), output_h ? CUDA_R_16F : CUDA_R_32F,
@@ -1837,7 +1837,7 @@ public:
             }
             if (resident && (rt.block_seqs <= 1 || !batch_fp8_active(tokens) || !half_copy_ok(name) || stream_) &&
                 (tokens <= 64 || rt.block_seqs > 1) && !rounded_input && t.type != GGML_BF16) {  // F32 / F16 file weights, decode and verify blocks: no cuBLAS on the legacy stream (breaks graph capture)
-                tqllm_cuda::fn_gemv_f32_tokens(matrix, input, output, rows, cols, tokens, nullptr);
+                tqllm_cuda::fn_gemv_f32_tokens(matrix, input, output, rows, cols, tokens, stream_);
                 return;
             }
             // prefill blocks (and large concurrent decode batches): F32 file weights as an FP16 tensor-core GEMM on their

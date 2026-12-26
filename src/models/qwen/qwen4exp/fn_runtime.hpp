@@ -143,7 +143,7 @@ struct PersistentAlloc { PersistentAlloc() { ++g_persistent; } ~PersistentAlloc(
 // memory the shared expert's scratch had held was overwritten by its float output -> slot ~1e9 -> illegal address).
 inline thread_local std::vector<void *> * tl_branch_frees = nullptr;
 struct SideBranch {
-    cudaStream_t s = nullptr; cudaEvent_t fork_e = nullptr, join_e = nullptr, mark_e = nullptr; bool open = false;
+    cudaStream_t s = nullptr; cudaEvent_t fork_e = nullptr, join_e = nullptr, mark_e = nullptr, alloc_e = nullptr; bool open = false;
     std::vector<void *> frees;  // pool buffers freed while open: released after the join
     static SideBranch & instance() noexcept {
         thread_local SideBranch b;
@@ -158,7 +158,7 @@ struct SideBranch {
         SideBranch & b = instance();
         if (!b.s) { ck(cudaStreamCreateWithFlags(&b.s, cudaStreamNonBlocking));
                     ck(cudaEventCreateWithFlags(&b.fork_e, cudaEventDisableTiming)); ck(cudaEventCreateWithFlags(&b.join_e, cudaEventDisableTiming));
-                    ck(cudaEventCreateWithFlags(&b.mark_e, cudaEventDisableTiming)); }
+                    ck(cudaEventCreateWithFlags(&b.mark_e, cudaEventDisableTiming)); ck(cudaEventCreateWithFlags(&b.alloc_e, cudaEventDisableTiming)); }
         return b;
     }
     // End an unjoined forked capture on the calling thread's branch stream and reset open state.
@@ -174,6 +174,21 @@ struct SideBranch {
         for (void * q : b.frees) (void) cudaFreeAsync(q, cudaStreamPerThread);
         b.frees.clear();
     }
+    // An eager error between fork() and join(): waits for the branch's work and closes it. A capture is ended by abort_capture instead.
+    static void drain() noexcept {
+        SideBranch & b = instance();
+        if (!b.open) return;
+        for (cudaStream_t q : {cudaStreamPerThread, b.s}) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(q, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) return;
+        }
+        (void) cudaStreamSynchronize(b.s);
+        b.open = false; tl_branch_frees = nullptr;
+        release_aborted_frees();
+    }
+    // The calling stream took memory from the pool while the branch is open: that memory is valid behind this point of the calling
+    // stream only (it may still be written by work queued there), so the branch waits for the point.
+    void after_alloc() { ck(cudaEventRecord(alloc_e, cudaStreamPerThread)); ck(cudaStreamWaitEvent(s, alloc_e, 0)); }
     cudaStream_t fork() { ck(cudaEventRecord(fork_e, cudaStreamPerThread)); ck(cudaStreamWaitEvent(s, fork_e, 0)); open = true; tl_branch_frees = &frees; hold_back(); return s; }
     // a point of the branch the calling stream waits for before the join (work forked first, read before the rest is done)
     void mark() { ck(cudaEventRecord(mark_e, s)); hold_back(); }
@@ -189,6 +204,8 @@ struct SideBranchAbortGuard {
     bool ok = false;
     ~SideBranchAbortGuard() noexcept { if (!ok) SideBranch::abort_capture(); }
 };
+// In every function that forks, before its buffers: a throw between fork() and join() leaves no open branch behind.
+struct SideBranchScope { ~SideBranchScope() { SideBranch::drain(); } };
 inline thread_local bool tl_side = false;
 // --dense-cache-mb: one layer's fp16 dense weight images, dequantised once and reused by every
 // 256-token sub-chunk of that layer (the pool is a prefill borrow: counted in the bank eviction, freed with the prefill buffers)
@@ -361,6 +378,7 @@ template<class T> struct Device {
                 e = cudaMallocAsync(reinterpret_cast<void **>(&p), bytes, nullptr);
             }
         }
+        if (e == cudaSuccess && tl_branch_frees) SideBranch::instance().after_alloc();
         if (e == cudaSuccess && g_arena && !g_persistent) {
             overflow = bytes; g_arena_overflow.add(bytes);
         }

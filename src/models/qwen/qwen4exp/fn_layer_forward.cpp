@@ -145,6 +145,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                    const PrefillSink * sink, bool plain, const int * d_pos, int d_pos_max, float * out_res,
                    tqllm_cuda::QsaBatchScratch * qsa_batch_in, const int * d_par, const int * d_dep,
                    int state_slot, int loop_pass) {
+    const SideBranchScope branch_scope;
     const int sl = state_slot >= 0 ? state_slot : layer;
     (void) loop_pass;
     const std::string prefix = "blk." + std::to_string(layer) + ".";
@@ -201,7 +202,9 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // resident), so the output stays the same either way.
     tqllm::ExpertParallel * const ep = cp.run.experts && cp.run.experts->rank() == 0 && layer < c.layers ? cp.run.experts.get() : nullptr;
     const bool ep_on = ep && ep->before_layer(layer, n, full_slots != nullptr) == tqllm::EpCall::Exchange;
-    const bool side = n <= 64 && tqllm::flashnext::side_branches(full_slots != nullptr, segs != nullptr, sink != nullptr, ep_on);
+    // (with --dense-min at or below 64 rows such a block runs the dense GEMMs, which stay on the calling stream)
+    const bool side = n <= 64 && !tqllm::flashnext::dense_pool_for(1, cp.run.tune.dense_min, n) &&
+                      tqllm::flashnext::side_branches(full_slots != nullptr, segs != nullptr, sink != nullptr, ep_on);
     SideBranch * const branch = side ? &SideBranch::get() : nullptr;  // made before a capture starts
     bool capturing = false;
     // several sequences (segs) only when the maps are built on the device: their split path waits on the routed ids per layer
@@ -566,14 +569,12 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     std::unique_ptr<Device<__half>> xr_side, xr_rot;  // xr_rot: the routed experts' rotated input, made beside the router
     if (branch && full_slots) {
         xr_side = ffn_input_h();
-        const cudaStream_t side_s = branch->fork();
         const Mat mg = cache.bank_mat(layer, 0), mu = cache.bank_mat(layer, 1), md = cache.bank_mat(layer, 2);
         const auto gate = !mg.fmt || !mu.fmt || !md.fmt || mg.fmt->has_expert_a8() ? tqllm::flashnext::GateUpKernel::Matvec : full_slots_path(mg, mu, md).gate;
-        if (!(trunk && ep_on) && (gate == tqllm::flashnext::GateUpKernel::Dedup2Rot || gate == tqllm::flashnext::GateUpKernel::Matvec2Rot)) {
-            xr_rot = std::make_unique<Device<__half>>(xr_side->count);
-            mg.fmt->rot128_rows(xr_side->p, xr_rot->p, n, h, side_s);
-            branch->mark();
-        }
+        if (!(trunk && ep_on) && (gate == tqllm::flashnext::GateUpKernel::Dedup2Rot || gate == tqllm::flashnext::GateUpKernel::Matvec2Rot))
+            xr_rot = std::make_unique<Device<__half>>(xr_side->count);  // before the fork: the branch writes it at once
+        const cudaStream_t side_s = branch->fork();
+        if (xr_rot) { mg.fmt->rot128_rows(xr_side->p, xr_rot->p, n, h, side_s); branch->mark(); }
         shared_expert(xr_side->p, nullptr, side_s);
     }
     Device<float> logits(size_t(n) * (c.experts + 1)), weights(size_t(n) * c.topk), shared_weights(n);

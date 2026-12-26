@@ -65,6 +65,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
                            const __half * input_h, const __nv_bfloat16 * input_b,
                            const int * d_par, const int * d_dep) {
     (void) d_dep;
+    const SideBranchScope branch_scope;
     const auto & c = checkpoint.config;
     const std::string suffix = "-" + std::to_string(layer), prefix = "blk." + std::to_string(layer) + ".";
     const int kh = checkpoint.key_heads, vh = checkpoint.value_heads, dim = checkpoint.state_dim;
@@ -393,6 +394,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                            const int * d_pos, int d_pos_max,
                            tqllm_cuda::QsaBatchScratch * qsa_batch_in,
                            const int * d_par, const int * d_dep, int state_slot) {
+    const SideBranchScope branch_scope;
     const auto & c = checkpoint.config;
     const int sl = state_slot >= 0 ? state_slot : layer;
     const std::string suffix = "-" + std::to_string(layer), prefix = "blk." + std::to_string(layer) + ".";
@@ -873,6 +875,7 @@ inline bool mix_device(const Checkpoint & checkpoint, const std::string & prefix
                        const float * rs_x = nullptr, const float * rs = nullptr, const float * rs_gamma = nullptr, SideBranch * branch = nullptr,
                        __half * mixed_h = nullptr, const __half * normalized_h = nullptr) {
     const auto & c = checkpoint.config; const int h = c.hidden, streams = c.hc, width = h * streams;
+    const SideBranchScope branch_scope;
     Device<float> low(size_t(n) * c.hc_low_rank), logits(size_t(n) * width);
     if (normalized_bf16 || normalized_h) {
         Device<__nv_bfloat16> lowb(low.count);
