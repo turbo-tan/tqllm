@@ -9,6 +9,7 @@
 //       * partial-VRAM bank evictions + n=20 grouped prefill + super-window prefill parity vs full-VRAM
 //       * native MTP generate_spec() greedy parity vs trunk-only generation
 #include "cpu_fitq2.hpp"
+#include "cpu_kquant.hpp"
 #include "device_caps.hpp"
 #include "fitq_codec.hpp"
 #include "fitq_v2.hpp"
@@ -23,6 +24,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1071,6 +1073,173 @@ void test_fitq2_nemochonk_end_to_end() {
     std::printf("  nemochonk_fitq2 end-to-end OK\n");
 }
 
+// Mixed FITQ 2.0 trunk + HF-style MXFP4 MTP with read_slice_rows: exercises per-layer MXFP4
+// 6u+6d multi-part HostExpertTier loading across both col-major (CPU lane) and row-major (GPU
+// promote/staging) paths, plus full-VRAM vs partial-VRAM MTP speculative generation parity.
+void test_mixed_fitq2_mxfp4_host_tier() {
+    GgufFile g = make_synthetic_fitq2_nemochonk(/*all_shared_in=*/false);
+    g.kv.erase("tqllm.a8.mtp.0.gate_input");
+
+    // Expose read_slice_part on FITQ2 trunk banks to mirror real FITQ2 + MXFP4 MTP checkpoints.
+    for (int b = 1; b <= 3; ++b) {
+        for (const char * suf : {"ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+            auto & t = g.tensors.at("blk." + std::to_string(b) + "." + suf);
+            const auto rb = t.read_slice_body;
+            t.read_slice_part = [rb](uint64_t e, int part_idx, int, char * dst, size_t dst_b, bool dp) {
+                if (part_idx == 0) rb(e, dst, dst_b, dp);
+            };
+        }
+    }
+
+    // Size MTP routed experts at ff=7680 (1.00 MiB/expert -> slot_total > 1 MiB) so HostExpertTier attaches.
+    static constexpr int D = 256, n_exp = 128, latent = 128, mtp_ff = 7680;
+    g.kv["nemochonk.mtp.expert_feed_forward_length"].num = double(mtp_ff);
+    {
+        auto set_bf16 = [&](const std::string & name, int rows, int cols, uint32_t seed) {
+            std::mt19937 r(seed);
+            std::uniform_real_distribution<float> dist(-0.02f, 0.02f);
+            std::vector<float> v(size_t(rows) * size_t(cols));
+            for (float & x : v) x = dist(r);
+            auto bytes = std::make_shared<std::vector<char>>(to_bf16_bytes(v));
+            GgufTensor t;
+            t.type = GGML_BF16;
+            t.ne = {uint64_t(cols), uint64_t(rows)};
+            t.bytes = bytes->size();
+            t.make = [bytes] { return *bytes; };
+            g.tensors[name] = std::move(t);
+        };
+        set_bf16("mtp.0.ffn_up_shexp.weight", mtp_ff, D, 0x3003u);
+        set_bf16("mtp.0.ffn_down_shexp.weight", D, mtp_ff, 0x4004u);
+    }
+    auto partial_row_calls = std::make_shared<std::atomic<int>>(0);
+    auto make_mxfp4_stack = [&](int rows, int cols, uint32_t seed_base,
+                                std::vector<std::vector<char>> & out_raw) -> GgufTensor {
+        const size_t nb = size_t(cols / 32);
+        const size_t row_b = nb * 17u;
+        const size_t per = size_t(rows) * row_b;
+        constexpr int kTemplates = 8;
+        auto tmpl = std::make_shared<std::vector<std::vector<char>>>(kTemplates);
+        for (int k = 0; k < kTemplates; ++k) {
+            (*tmpl)[size_t(k)].resize(per);
+            auto * p = reinterpret_cast<uint8_t *>((*tmpl)[size_t(k)].data());
+            for (int r = 0; r < rows; ++r) {
+                for (size_t b = 0; b < nb; ++b) {
+                    uint8_t * blk = p + (size_t(r) * nb + b) * 17u;
+                    uint32_t h = (uint32_t(k) * 1315423911u) ^ (uint32_t(r) * 2654435761u) ^
+                                 (uint32_t(b) * 97531u) ^ seed_base;
+                    h ^= h >> 16;
+                    // Small finite E8M0 scale (exponent 118..123 -> 2^-10..2^-5) to keep logits well-conditioned.
+                    blk[0] = uint8_t(118u + (h % 6u));
+                    for (int j = 0; j < 16; ++j) {
+                        h = h * 1664525u + 1013904223u;
+                        blk[1 + j] = uint8_t(h >> 24);
+                    }
+                }
+            }
+        }
+        out_raw = *tmpl;
+        GgufTensor t;
+        t.type = GGML_MXFP4;
+        t.ne = {uint64_t(cols), uint64_t(rows), uint64_t(n_exp)};
+        t.bytes = uint64_t(per) * uint64_t(n_exp);
+        t.uniform_slices = true;
+        t.read_slice_rows = [tmpl, rows, row_b, partial_row_calls](
+                                uint64_t e, uint64_t row0, uint64_t nrows,
+                                char * dst, size_t dst_b, bool) {
+            CHK(e < uint64_t(n_exp) && row0 <= uint64_t(rows) && nrows <= uint64_t(rows) - row0);
+            CHK(dst_b == size_t(nrows) * row_b);
+            if (nrows < uint64_t(rows)) partial_row_calls->fetch_add(1, std::memory_order_relaxed);
+            if (nrows > 0) {
+                std::memcpy(dst, (*tmpl)[size_t(e % tmpl->size())].data() + size_t(row0) * row_b, dst_b);
+            }
+        };
+        const auto rr = t.read_slice_rows;
+        t.read_slice_body = [rr, rows](uint64_t e, char * dst, size_t dst_b, bool dp) {
+            rr(e, 0, uint64_t(rows), dst, dst_b, dp);
+        };
+        const auto rb = t.read_slice_body;
+        t.make_slice = [rb, per](uint64_t e) {
+            std::vector<char> out(per);
+            rb(e, out.data(), out.size(), false);
+            return out;
+        };
+        return t;
+    };
+
+    std::vector<std::vector<char>> up_raw, dn_raw;
+    g.tensors["mtp.0.ffn_up_exps.weight"] = make_mxfp4_stack(mtp_ff, latent, 0x1001u, up_raw);
+    g.tensors["mtp.0.ffn_down_exps.weight"] = make_mxfp4_stack(latent, mtp_ff, 0x2002u, dn_raw);
+
+    const NemoChonkConfig cfg = nemochonk_parse_config(g);
+    const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, 256, /*with_mtp=*/true);
+    const size_t part_mtp_budget =
+        (plan.moe_slot_bytes[0] + plan.moe_slot_bytes[1] + plan.moe_slot_bytes[2] + plan.moe_slot_bytes[3]) * 6u;
+
+    NemoChonkCuda gpu_full(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                           size_t(256) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true, false);
+    NemoChonkCuda gpu_part(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                           part_mtp_budget, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true, false);
+    CHK(gpu_part.mtp.loaded && gpu_part.mtp.layer.moe_idx == 3);
+    gpu_part.fit_host_tier();
+    CHK(gpu_part.host_tier != nullptr && gpu_part.host_tier->blocks() > 0);
+
+    // Verify assembled multi-part MXFP4 payloads in both col-major (admitted) and row-major (streamed) modes.
+    const int mtp_mi = gpu_part.mtp.layer.moe_idx;
+    const WeightFormat * mxfp4_wf = weight_format(GGML_MXFP4);
+    CHK(mxfp4_wf != nullptr);
+    const size_t u_w = size_t(mtp_ff) * size_t(latent / 2);
+    const size_t u_a = size_t(mtp_ff) * size_t(latent / 32);
+    const size_t d_w = size_t(latent) * size_t(mtp_ff / 2);
+    const size_t d_a = size_t(latent) * size_t(mtp_ff / 32);
+    const size_t slot_b = u_w + u_a + d_w + d_a;
+    CHK(gpu_part.host_tier->block_bytes(mtp_mi) >= slot_b);
+
+    std::vector<char> ref_row(slot_b, 0), ref_col(slot_b, 0);
+    Mat dummy{};
+    CHK(mxfp4_wf->load_into(up_raw[0].data(), up_raw[0].size(), mtp_ff, latent,
+                            ref_row.data(), u_w, ref_row.data() + u_w, u_a, dummy));
+    CHK(mxfp4_wf->load_into(dn_raw[0].data(), dn_raw[0].size(), latent, mtp_ff,
+                            ref_row.data() + u_w + u_a, d_w, ref_row.data() + u_w + u_a + d_w, d_a, dummy));
+    ref_col = ref_row;
+    cpu::mxfp4_raw_to_col_rows(reinterpret_cast<const uint8_t *>(dn_raw[0].data()), latent, mtp_ff, 0, latent,
+                               reinterpret_cast<uint8_t *>(ref_col.data() + u_w + u_a),
+                               reinterpret_cast<uint8_t *>(ref_col.data() + u_w + u_a + d_w));
+
+    const bool expect_col_down = size_t(mtp_mi) < gpu_part.moe_cpu_desc.size() &&
+                                 gpu_part.moe_cpu_desc[size_t(mtp_mi)].down_col_major;
+    HostExpertTier::ReadIntoJob job_admit{};
+    std::vector<char> stage_admit(slot_b, char(0xCC));
+    gpu_part.host_tier->begin_read_into(mtp_mi, {8}, stage_admit.data(), slot_b, /*admit_free=*/true, job_admit);
+    gpu_part.host_tier->finish_read_into(job_admit);
+    CHK(job_admit.ptrs.size() == 1u && job_admit.ptrs[0] != nullptr);
+    const std::vector<char> & exp_admit = (expect_col_down && !job_admit.ptr_row_major[0]) ? ref_col : ref_row;
+    CHK(std::memcmp(job_admit.ptrs[0], exp_admit.data(), slot_b) == 0);
+    gpu_part.host_tier->unpin_ext_blocks(mtp_mi, job_admit.ext_blocks);
+
+    HostExpertTier::ReadIntoJob job_raw{};
+    std::vector<char> stage_raw(slot_b, char(0xDD));
+    gpu_part.host_tier->begin_read_into(mtp_mi, {16}, stage_raw.data(), slot_b, /*admit_free=*/false, job_raw);
+    gpu_part.host_tier->finish_read_into(job_raw);
+    CHK(job_raw.ptrs.size() == 1u && job_raw.ptrs[0] == stage_raw.data());
+    if (expect_col_down) CHK(job_raw.ptr_row_major[0] == 1u);
+    CHK(std::memcmp(stage_raw.data(), ref_row.data(), slot_b) == 0);
+
+    // End-to-end speculative generation parity on mixed FITQ2 trunk + partial-VRAM MXFP4 MTP.
+    std::vector<uint32_t> prompt(20);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 13u + 7u) % 256u);
+    gpu_full.set_ignore_eos(true);
+    gpu_part.set_ignore_eos(true);
+    uint64_t stats_full[5] = {}, stats_part[5] = {};
+    const auto tok_full = gpu_full.generate_spec(prompt, 8, 3, stats_full);
+    const auto tok_part = gpu_part.generate_spec(prompt, 8, 3, stats_part);
+    CHK(tok_full.size() == 8u && tok_part == tok_full);
+    if (host_tier_os_direct_io_supported()) {
+        CHK(partial_row_calls->load(std::memory_order_relaxed) > 0);
+    }
+    std::printf("  mixed FITQ2+MXFP4 HostTier multi-part OK (partial_row_calls=%d, col_down=%d)\n",
+                partial_row_calls->load(std::memory_order_relaxed), int(expect_col_down));
+}
+
 }  // namespace
 
 int main() {
@@ -1080,6 +1249,7 @@ int main() {
         return 77;
     }
     test_fitq2_nemochonk_end_to_end();
+    test_mixed_fitq2_mxfp4_host_tier();
     test_mixed_expert_cache_layer_ff();
     std::printf("nemochonk-fitq2: ALL PASSED\n");
     return 0;

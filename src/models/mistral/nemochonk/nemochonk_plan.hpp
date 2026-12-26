@@ -1828,4 +1828,40 @@ inline std::vector<int> nemochonk_cap_unbuilt_slots(size_t avail_bytes, const st
     return nemochonk_cap_unbuilt_slots(avail_bytes, cur_caps, uniform_bank_bytes(unbuilt_slot_bytes), spread, min_slots, experts);
 }
 
+struct NemoChonkHostTierPartPlan {
+    int up_parts = 1;
+    int dn_parts = 1;
+    int max_readers = 8;
+    constexpr int n_parts() const noexcept { return up_parts + dn_parts; }
+};
+
+// Select HostExpertTier ReadPool part striping and reader cap:
+// - All-MXFP4 col-major ranks with large shapes: 8u+6d = 14 parts, 12 readers.
+// - Any multi-part rank (FITQ2/EXL3 6u+6d or per-layer MXFP4 row slices): 6u+6d = 12 parts, 12 readers.
+// - Single-part fallback (no O_DIRECT or non-splittable format): 1u+1d = 2 parts, 8 readers.
+inline constexpr NemoChonkHostTierPartPlan nemochonk_host_tier_part_plan(bool any_mp, bool all_14part) noexcept {
+    if (any_mp && all_14part) return {8, 6, 12};
+    if (any_mp) return {6, 6, 12};
+    return {1, 1, 8};
+}
+
+// Partition `rows` (multiple of `gran`) into `slice_cnt` disjoint gran-aligned row slices [r0, r1).
+// Returns false if the slice is empty or arguments are invalid (caller treats false as no-op).
+inline constexpr bool nemochonk_mxfp4_row_slice(int rows, int slice_idx, int slice_cnt, int gran,
+                                                int & r0, int & r1) noexcept {
+    r0 = 0;
+    r1 = 0;
+    if (rows <= 0 || gran <= 0 || (rows % gran) != 0 || slice_cnt <= 0 ||
+        slice_idx < 0 || slice_idx >= slice_cnt) {
+        return false;
+    }
+    const int64_t blocks = int64_t(rows / gran);
+    const int64_t b0 = (blocks * int64_t(slice_idx)) / int64_t(slice_cnt);
+    const int64_t b1 = (blocks * int64_t(slice_idx + 1)) / int64_t(slice_cnt);
+    if (b1 <= b0) return false;
+    r0 = int(b0 * int64_t(gran));
+    r1 = int(b1 * int64_t(gran));
+    return true;
+}
+
 }  // namespace tqllm

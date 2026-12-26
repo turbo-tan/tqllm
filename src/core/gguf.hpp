@@ -118,6 +118,9 @@ struct GgufTensor {
     // Optional multi-part parallel slice reader: writes disjoint byte range for sub-part `part` of `parts`
     // directly into the full slice buffer `dst` (e.g. FITQ 2.0 O_DIRECT stream striping across NVMe readers).
     std::function<void(uint64_t, int, int, char *, size_t, bool)> read_slice_part;
+    // Optional parallel row-range slice reader: writes raw GGML bytes for rows [row0, row0 + nrows) of slice `e`
+    // into `dst` (size `dst_bytes`), optionally bypassing/dropping OS page cache (e.g. HF MXFP4 multi-part reads).
+    std::function<void(uint64_t e, uint64_t row0, uint64_t nrows, char * dst, size_t dst_bytes, bool drop_pages)> read_slice_rows;
     // Optional monotonic physical disk sort keys per expert slice (enables sequential prefill sweeps).
     std::shared_ptr<const std::vector<uint64_t>> slice_disk_order;
     bool uniform_slices = false;  // true when every slice has identical layout/codec (e.g. uniform X3 mul1 stack)

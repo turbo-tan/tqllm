@@ -73,6 +73,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         std::function<std::vector<char>(uint64_t)> make_slice;
         std::function<void(uint64_t, char *, size_t, bool)> read_slice_body;
         std::function<void(uint64_t, int, int, char *, size_t, bool)> read_slice_part;
+        std::function<void(uint64_t, uint64_t, uint64_t, char *, size_t, bool)> read_slice_rows;
         std::string name;
         uint32_t type = 0;
         const WeightFormat * wf = nullptr;
@@ -80,6 +81,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         size_t stride = 0, aux_stride = 0, dst_off = 0;
         std::shared_ptr<const std::vector<uint8_t>> slice_layouts;  // padded slots: each expert's trellis width
         bool down_col_major = false;
+        uint8_t row_gran = 0;  // 0 = whole projection; 64 (up) / 128 (down) = MXFP4 row-slice granularity
     };
 
     std::vector<size_t> slot_bytes(size_t(n_local_moe), 0);
@@ -154,16 +156,14 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             }
             if (!t.file.empty()) experts_file = t.file;
             else if (experts_file.empty()) experts_file = g.path;
-            const MappedGguf * mapping = nullptr;
-            std::shared_ptr<os::ReadFile> raw_file;
-            std::function<std::vector<char>(uint64_t)> make_slice;
-            std::function<void(uint64_t, char *, size_t, bool)> read_slice_body;
-            std::function<void(uint64_t, int, int, char *, size_t, bool)> read_slice_part;
+            auto & ep = (*projs)[size_t(mi)][size_t(p)];
+            ep = {};
             if (t.make_slice) {
-                make_slice = t.make_slice;
-                read_slice_body = t.read_slice_body;
-                read_slice_part = t.read_slice_part;
-                if (!read_slice_body) any_unbuffered_make_slice = true;
+                ep.make_slice = t.make_slice;
+                ep.read_slice_body = t.read_slice_body;
+                ep.read_slice_part = t.read_slice_part;
+                ep.read_slice_rows = t.read_slice_rows;
+                if (!ep.read_slice_body) any_unbuffered_make_slice = true;
             } else {
                 const std::string & path = t.file.empty() ? g.path : t.file;
                 auto & m = shard[path];
@@ -171,19 +171,24 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                     maps.push_back(std::make_unique<MappedGguf>(path));
                     m = maps.back().get();
                 }
-                mapping = m;
+                ep.map = m;
                 auto & rf = shard_raw[path];
                 if (!rf) {
                     rf = std::make_shared<os::ReadFile>(path);
                     if (rf->ok()) rf->advise_random();
                 }
-                raw_file = rf;
+                ep.raw_file = rf;
             }
-            if (!wf->has_load_into() || (!mapping && !make_slice)) tier_ok = false;
-            const size_t dst_off = slot_bytes[size_t(mi)];
-            (*projs)[size_t(mi)][size_t(p)] = {
-                mapping, std::move(raw_file), std::move(make_slice), std::move(read_slice_body),
-                std::move(read_slice_part), tname, t.type, wf, rows, cols, st, ax, dst_off, t.slice_layouts};
+            if (!wf->has_load_into() || (!ep.map && !ep.make_slice)) tier_ok = false;
+            ep.name = tname;
+            ep.type = t.type;
+            ep.wf = wf;
+            ep.rows = rows;
+            ep.cols = cols;
+            ep.stride = st;
+            ep.aux_stride = ax;
+            ep.dst_off = slot_bytes[size_t(mi)];
+            ep.slice_layouts = t.slice_layouts;
             slot_bytes[size_t(mi)] += st + ax;
         };
 
@@ -789,97 +794,91 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         }
 
         const bool use_col_down = want_col_down;
-        bool mxfp4_multi_part = use_col_down && direct_io_ok;
-        bool use_14part = mxfp4_multi_part;
-        bool slice_multi_part = false;
-        if (use_col_down) {
-            for (int mi = 0; mi < n_local_moe; ++mi) {
-                if (!slot_bytes[size_t(mi)]) continue;
-                const auto & pr_u = (*projs)[size_t(mi)][1];
-                auto & pr_d = (*projs)[size_t(mi)][2];
-                if (layer_col_down_eligible(mi)) {
-                    pr_d.down_col_major = true;
-                }
-                if (!(pr_u.type == GGML_MXFP4 && pr_u.aux_stride > 0 && (pr_u.rows % 64) == 0 && (pr_u.cols % 32) == 0 &&
-                      pr_d.down_col_major && (pr_d.rows % 128) == 0 && (pr_d.cols % 32) == 0 &&
-                      !pr_u.make_slice && !pr_d.make_slice)) {
-                    mxfp4_multi_part = false;
-                    use_14part = false;
-                } else if ((((size_t(pr_u.rows / 8) * size_t(pr_u.cols >> 1)) & 31u) != 0) ||
-                           (pr_d.rows % (6 * 128)) != 0) {
-                    use_14part = false;
-                }
+        bool any_mp = false;
+        bool all_14part = use_col_down && direct_io_ok;
+        auto can_split_rows = [&](const ExpertProj & pr, int gran) {
+            return direct_io_ok && pr.type == GGML_MXFP4 && pr.aux_stride > 0 && pr.wf &&
+                   pr.wf->has_row_split_load_into() &&
+                   (pr.rows % gran) == 0 && (pr.cols % 32) == 0 &&
+                   (pr.map != nullptr || bool(pr.read_slice_rows));
+        };
+        for (int mi = 0; mi < n_local_moe; ++mi) {
+            if (!slot_bytes[size_t(mi)]) continue;
+            auto & pr_u = (*projs)[size_t(mi)][1];
+            auto & pr_d = (*projs)[size_t(mi)][2];
+            if (use_col_down && layer_col_down_eligible(mi)) pr_d.down_col_major = true;
+            if (can_split_rows(pr_u, 64) && can_split_rows(pr_d, 128)) {
+                pr_u.row_gran = 64;
+                pr_d.row_gran = 128;
+                any_mp = true;
+                if (!pr_d.down_col_major || pr_u.rows < 8 * 64 || pr_d.rows < 6 * 128) all_14part = false;
+            } else {
+                all_14part = false;
             }
-            bank->set_host_tier_down_col_major(true);
-        }
-        if (direct_io_ok && !mxfp4_multi_part) {
-            for (int mi = 0; mi < n_local_moe; ++mi) {
-                if (!slot_bytes[size_t(mi)]) continue;
-                const auto & pr_u = (*projs)[size_t(mi)][1];
-                const auto & pr_d = (*projs)[size_t(mi)][2];
-                if (pr_u.read_slice_part && pr_d.read_slice_part && !pr_u.aux_stride && !pr_d.aux_stride) {
-                    slice_multi_part = true;
-                    break;
-                }
+            if (direct_io_ok && pr_u.read_slice_part && pr_d.read_slice_part && !pr_u.aux_stride && !pr_d.aux_stride) {
+                any_mp = true;
             }
         }
+        if (use_col_down) bank->set_host_tier_down_col_major(true);
 
-        const int up_parts = use_14part ? 8 : (mxfp4_multi_part ? 2 : (slice_multi_part ? 6 : 1));
-        const int dn_parts = use_14part ? 6 : (mxfp4_multi_part ? 4 : (slice_multi_part ? 6 : 1));
-        const int n_parts = up_parts + dn_parts;
+        const auto part_plan = nemochonk_host_tier_part_plan(any_mp, all_14part);
+        const int up_parts = part_plan.up_parts;
+        const int dn_parts = part_plan.dn_parts;
+        const int n_parts = part_plan.n_parts();
         const int hw_conc = std::max(1, int(std::thread::hardware_concurrency()));
-        const int max_readers = (use_14part || slice_multi_part) ? 12 : (mxfp4_multi_part ? 10 : 8);
         const int readers = direct_io_ok
-                                ? std::max(1, std::min(max_readers, hw_conc))
-                                : std::max(1, std::min(max_readers, hw_conc / local_ranks));
-        auto load_part_impl = [projs, discard = host_tier_discard_pages, mxfp4_multi_part, up_parts, dn_parts](
+                                ? std::max(1, std::min(part_plan.max_readers, hw_conc))
+                                : std::max(1, std::min(part_plan.max_readers, hw_conc / local_ranks));
+        auto load_part_impl = [projs, discard = host_tier_discard_pages, up_parts, dn_parts](
                                   int mi, int expert, int part_idx, char * dst, bool allow_col_major) {
             // 2-part: 0=up, 1=down.
-            // Multi-part (MXFP4): 0..up_parts-1=up row slices, up_parts..=down row slices (14-part 8u+6d).
-            // Multi-part (FITQ 2.0 / EXL3): 6u+6d disjoint O_DIRECT stream slices (layers without
-            // read_slice_part, like MXFP4 MTP, execute whole projection on slice_idx==0 and no-op on slice_idx>0).
+            // Multi-part (MXFP4 per-layer): 0..up_parts-1=up row slices (64-row aligned),
+            // up_parts..=down row slices (128-row aligned; 8u+6d on all-MXFP4, 6u+6d when mixed with FITQ2/EXL3).
+            // Multi-part (FITQ 2.0 / EXL3): 6u+6d disjoint O_DIRECT stream slices.
             const int p = (part_idx < up_parts) ? 1 : 2;
             const int slice_idx = (part_idx < up_parts) ? part_idx : (part_idx - up_parts);
             const int slice_cnt = (part_idx < up_parts) ? up_parts : dn_parts;
             thread_local std::vector<char> slice_buf;
             const bool drop_pages = discard && discard->load(std::memory_order_relaxed);
             const auto & pr = (*projs)[size_t(mi)][size_t(p)];
+            const bool mxfp4_mp = pr.row_gran != 0;
             char * dst_p = dst + pr.dst_off;
             char * dst_aux = pr.aux_stride ? (dst_p + pr.stride) : nullptr;
             if (pr.read_slice_part && !pr.aux_stride) {
                 pr.read_slice_part(uint64_t(expert), slice_idx, slice_cnt, dst_p, pr.stride, drop_pages);
                 return;
             }
-            if (!mxfp4_multi_part && slice_idx > 0) return;
+            if (!mxfp4_mp && slice_idx > 0) return;
             if (pr.read_slice_body && !pr.aux_stride) {
                 pr.read_slice_body(uint64_t(expert), dst_p, pr.stride, drop_pages);
                 return;
             }
-            const int r_step = mxfp4_multi_part ? (pr.rows / slice_cnt) : pr.rows;
-            const int r0 = mxfp4_multi_part ? (slice_idx * r_step) : 0;
-            const int r1 = r0 + r_step;
+            int r0 = 0, r1 = pr.rows;
+            if (mxfp4_mp && !nemochonk_mxfp4_row_slice(pr.rows, slice_idx, slice_cnt, pr.row_gran, r0, r1)) return;
+            const int r_step = r1 - r0;
             const size_t mxfp4_row_b = size_t(pr.cols >> 5) * 17u;
-            const size_t sub_raw_off = mxfp4_multi_part ? (size_t(r0) * mxfp4_row_b) : 0u;
-            const size_t sub_raw_len = mxfp4_multi_part ? (size_t(r_step) * mxfp4_row_b) : 0u;
+            const size_t raw_off = size_t(r0) * mxfp4_row_b;
+            const size_t raw_len = size_t(r_step) * mxfp4_row_b;
             GgufBytes raw{};
             bool used_direct = false;
-            if (pr.read_slice_body && pr.type == GGML_MXFP4 && pr.aux_stride > 0) {
-                const size_t raw_b = size_t(pr.rows) * mxfp4_row_b;
-                if (slice_buf.size() < raw_b) slice_buf.resize(raw_b);
-                pr.read_slice_body(uint64_t(expert), slice_buf.data(), raw_b, drop_pages);
-                raw = {slice_buf.data(), raw_b};
+            if (pr.read_slice_rows && pr.type == GGML_MXFP4 && pr.aux_stride > 0) {
+                if (slice_buf.size() < raw_len) slice_buf.resize(raw_len);
+                pr.read_slice_rows(uint64_t(expert), uint64_t(r0), uint64_t(r_step),
+                                   slice_buf.data(), raw_len, drop_pages);
+                raw = {slice_buf.data(), raw_len};
             } else if (pr.make_slice) {
                 slice_buf = pr.make_slice(uint64_t(expert));
                 raw = {slice_buf.data(), slice_buf.size()};
             } else {
+                const size_t sub_off = mxfp4_mp ? raw_off : 0u;
                 if (drop_pages && pr.map && pr.raw_file && pr.raw_file->ok()) {
                     std::string fpath;
                     uint64_t foff = 0;
                     size_t fbytes = 0;
                     if (pr.map->expert_range(pr.name, uint64_t(expert), fpath, foff, fbytes) && fbytes > 0) {
-                        const uint64_t req_off = foff + uint64_t(sub_raw_off);
-                        const size_t req_len = mxfp4_multi_part ? sub_raw_len : fbytes;
-                        if (sub_raw_off + req_len <= fbytes) {
+                        const uint64_t req_off = foff + uint64_t(sub_off);
+                        const size_t req_len = mxfp4_mp ? raw_len : fbytes;
+                        if (sub_off + req_len <= fbytes) {
                             constexpr size_t kAlign = 4096;
                             const uint64_t a_off = req_off & ~uint64_t(kAlign - 1);
                             const size_t head = size_t(req_off - a_off);
@@ -902,8 +901,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 if (!raw.data && pr.map) {
                     const GgufBytes full_raw = pr.map->expert(pr.name, uint64_t(expert));
                     if (full_raw.data) {
-                        if (mxfp4_multi_part && sub_raw_off + sub_raw_len <= full_raw.size) {
-                            raw = {full_raw.data + sub_raw_off, sub_raw_len};
+                        if (mxfp4_mp && sub_off + raw_len <= full_raw.size) {
+                            raw = {full_raw.data + sub_off, raw_len};
                         } else {
                             raw = full_raw;
                         }
@@ -912,13 +911,12 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             }
             if (!raw.data) throw std::logic_error("nemochonk: host tier missing expert payload for " + pr.name);
             if (p == 2 && pr.down_col_major && allow_col_major) {
-                const size_t need_raw = size_t(r_step) * mxfp4_row_b;
-                if (raw.size != need_raw || !dst_aux) {
+                if (raw.size != raw_len || !dst_aux) {
                     throw std::logic_error("nemochonk: host tier MXFP4 col-major raw size mismatch for " + pr.name);
                 }
                 cpu::mxfp4_raw_to_col_rows(reinterpret_cast<const uint8_t *>(raw.data), pr.rows, pr.cols, r0, r1,
                                            reinterpret_cast<uint8_t *>(dst_p), reinterpret_cast<uint8_t *>(dst_aux));
-            } else if (mxfp4_multi_part) {
+            } else if (mxfp4_mp) {
                 const size_t sub_w_off = size_t(r0) * size_t(pr.cols >> 1);
                 const size_t sub_w_b = size_t(r_step) * size_t(pr.cols >> 1);
                 const size_t sub_a_off = size_t(r0) * size_t(pr.cols >> 5);
