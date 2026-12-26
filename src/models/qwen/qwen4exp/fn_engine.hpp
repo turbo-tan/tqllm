@@ -169,7 +169,7 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
         // presence penalty (OpenAI presence_penalty, sampling only): subtracted from the logit of every token in the
         // penalty window of the output (TQFN_PRESENCE_LASTN, default 64; 0 = the whole output, as vLLM / OpenAI);
         // pen_seen_ marks the tokens of out_[0, pen_upto_) for the whole-output window
-        float presence_ = 0.f; std::vector<uint8_t> pen_seen_; size_t pen_upto_ = 0;
+        float presence_ = 0.f; std::vector<uint8_t> pen_seen_; size_t pen_upto_ = 0; uint64_t loop_breaks_ = 0;  // TQFN_LOOP_BREAK interventions (this request)
         // sampled requests: Gumbel noise keyed by (seed_, output index) for the target's draw and the coupled draft pick;
         // loose_draws_ numbers the draws made without an output index (their own keys, above every output index)
         uint64_t seed_ = 0x9e3779b97f4a7c15ull; uint32_t loose_draws_ = 0;

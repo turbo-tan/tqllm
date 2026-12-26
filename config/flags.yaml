@@ -349,6 +349,10 @@ flags:
     kind: user
     default: "64"
     doc: "N: Flash-Next presence_penalty window, the last N output tokens (0 = the whole output, as OpenAI / vLLM)"
+  - name: TQFN_LOOP_BREAK
+    kind: user
+    default: "0"
+    doc: "M: when the sampled output ends in three back-to-back copies of a block of >= M tokens, the token that would start a fourth copy is dropped from the candidates (runs with a shorter period, and text repeated later with other text between, are never touched); 0 = off. Greedy requests are unchanged"
   - name: TQFN_TAIL_SKIP
     kind: retired
     default: "-"
