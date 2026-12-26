@@ -30,7 +30,10 @@ template <class T> struct Dev {
 using bf16 = __nv_bfloat16;
 const uint32_t kType[9] = {0, 0, GGML_FNT2G512, GGML_FNT3G512, GGML_FNT4G512, GGML_FNT5G512, GGML_FNT6G512, GGML_FNT7G512, GGML_FNT8G512};
 int fails = 0;
+uint64_t bits = 1469598103934665603ull;  // FNV-1a of every kernel output: two builds that print the same value gave the same bits
 template <class T> void same(const std::vector<T> & a, const std::vector<T> & b, const std::string & what) {
+    const auto * c = reinterpret_cast<const unsigned char *>(a.data());
+    for (size_t i = 0; i < a.size() * sizeof(T); ++i) bits = (bits ^ c[i]) * 1099511628211ull;
     size_t bad = 0;
     for (size_t i = 0; i < a.size(); ++i) bad += std::memcmp(&a[i], &b[i], sizeof(T)) != 0;
     if (a.size() != b.size() || bad) { ++fails; std::printf("FAIL %s: %zu of %zu values differ\n", what.c_str(), bad, a.size()); }
@@ -184,6 +187,7 @@ int main() {
         run(512, 2048, 9, 40, 4, own, 13);  // more than 32 tokens for an expert
         run(1024, 1536, 8, 3, 4, own, 14);
     }
-    std::printf("FNT_SLOTS %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
+    for (int n = 1; n <= 16; ++n) run(512, 2048, 9, n, 4, true, unsigned(20 + n));  // every block size a verify step can have
+    std::printf("FNT_SLOTS %s (%d failures), bits %016llx\n", fails ? "FAIL" : "PASS", fails, static_cast<unsigned long long>(bits));
     return fails ? 1 : 0;
 }

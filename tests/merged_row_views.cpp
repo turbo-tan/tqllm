@@ -53,6 +53,21 @@ int main() {
     threw = false;
     try { f.add_row_view("blk.0.attn_gate.weight", "blk.0.attn_qkv_gate.weight", 0, 1); } catch (const std::exception &) { threw = true; }
     check(threw, "an existing name is refused");
+    // the inverse: two tensors read as one matrix. The parts lie apart in the file, so there is no view, only read()
+    f.add_row_stack("blk.0.stack.weight", "blk.0.attn_gate.weight", "blk.0.attn_qkv.weight");
+    const auto st = f.read("blk.0.stack.weight");
+    check(f.file().tensors.at("blk.0.stack.weight").ne == std::vector<uint64_t>{64, 10} && st.size() == q8.size() &&
+          std::memcmp(st.data(), q8.data() + 68 * 7, 68 * 3) == 0 && std::memcmp(st.data() + 68 * 3, q8.data(), 68 * 7) == 0, "a stack's bytes: a's rows, then b's");
+    const auto whole = f.read("blk.0.attn_qkv.weight");
+    check(whole.size() == a.size && std::memcmp(whole.data(), a.data, a.size) == 0, "read() of an ordinary tensor");
+    threw = false;
+    try { f.tensor("blk.0.stack.weight"); } catch (const std::exception &) { threw = true; }
+    check(threw, "a stack has no view");
+    threw = false;
+    try { f.add_row_stack("blk.0.bad.weight", "blk.0.attn_qkv.weight", "blk.0.ssm_beta_alpha.weight"); } catch (const std::exception &) { threw = true; }
+    check(threw, "a stack of two types is refused");
+    check(f.warm_tensor("blk.0.stack.weight", 1) == 0, "a stack is not warmed: its tensors are");
+    f.release_tensor("blk.0.stack.weight");
     // the plan: Qwen4-35B-A3B rows (hc 4, ssm inner 32 x 128, 32 value heads), blocks 0 .. 40 (40 = MTP)
     const auto plan = tqllm::qwen4exp_merged_splits(41, 4, 4096, 32);
     check(plan.size() == 41 * 4, "four merges per block");
@@ -74,6 +89,18 @@ int main() {
         const auto s = tqllm::qwen4exp_stacked_source(g, plan[0]);
         check(s.parts == std::vector<std::string>{"blk.0.hc_attn_down.weight", "blk.0.hc_attn_inject.weight"} && s.type == tqllm::GGML_BF16 &&
               s.cols == 8192 && s.rows == 260, "split hc pair -> down rows then inject rows, [8192, 260]");
+        const auto stacks = [&](uint32_t down, uint32_t inject, uint64_t rows) {
+            tqllm::GgufFile q;
+            q.tensors["blk.0.hc_attn_down.weight"] = ten(down, 8192, 256);
+            q.tensors["blk.0.hc_attn_inject.weight"] = ten(inject, 8192, rows);
+            return tqllm::qwen4exp_stacks_mixer(q, plan[0]);
+        };
+        check(stacks(tqllm::GGML_Q6_K, tqllm::GGML_Q6_K, 4) && stacks(tqllm::GGML_Q8_0, tqllm::GGML_Q8_0, 4), "Q6_K and Q8_0 mixer pairs are kept as one matrix");
+        check(!stacks(tqllm::GGML_BF16, tqllm::GGML_BF16, 4) && !stacks(tqllm::GGML_Q8_0, tqllm::GGML_Q6_K, 4) && !stacks(tqllm::GGML_Q8_0, tqllm::GGML_Q8_0, 3),
+              "BF16, two types or another row count: not");
+        g.tensors["blk.0.attn_qkv.weight"] = ten(tqllm::GGML_Q8_0, 2048, 8192);
+        g.tensors["blk.0.attn_gate.weight"] = ten(tqllm::GGML_Q8_0, 2048, 4096);
+        check(!tqllm::qwen4exp_stacks_mixer(g, plan[2]), "only mixer pairs");
         const auto m = tqllm::qwen4exp_stacked_source(g, plan[3]);
         check(m.parts == std::vector<std::string>{"blk.0.ssm_beta_alpha.weight"} && m.rows == 64, "a merged tensor is read as itself");
         auto refused = [&](const tqllm::MergedSplit & sp) {

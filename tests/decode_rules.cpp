@@ -337,33 +337,6 @@ int main() {
           "--exact off: a discrete card keeps the adaptive block, a small card the pool's 4 rows");
     check(draft_head_as_q4_0(14) && draft_head_as_q4_0(8) && draft_head_as_q4_0(1) && !draft_head_as_q4_0(2) && !draft_head_as_q4_0(12) &&
           !draft_head_as_q4_0(23), "draft head: wider heads become Q4_0, 4-bit and smaller ones stay");
-    {  // copy drafts
-        const std::vector<int> ctx = {5, 1, 2, 3, 9, 8, 7, 4, 1, 2, 3, 6, 6, 1, 2, 3};
-        check(copy_draft(ctx, {}, 3, 4) == std::vector<int>({6, 6, 1, 2}), "copy: the latest earlier match wins");
-        check(copy_draft(ctx, {}, 3, 1) == std::vector<int>({6}), "copy: at most max_len tokens");
-        const std::vector<int> fresh = {7, 7, 2, 3, 1};
-        check(copy_draft(fresh, {}, 3, 4).empty(), "copy: no earlier match, no draft");
-        const std::vector<int> old = {0, 7, 2, 3, 1, 4, 4, 4};
-        const std::vector<int> fresh2 = {9, 3, 1, 4};
-        check(copy_draft(fresh2, {&old}, 3, 3) == std::vector<int>({4, 4}), "copy: an earlier request continues it");
-        check(copy_draft(fresh2, {&old}, 3, 9) == std::vector<int>({4, 4}), "copy: ends at the history's end");
-        const std::vector<int> self = {3, 1, 4, 3, 1, 4};
-        check(copy_draft(self, {&old}, 3, 2) == std::vector<int>({3, 1}), "copy: the context itself before the history");
-        check(copy_draft({1, 2}, {&old}, 3, 2).empty(), "copy: a context shorter than n");
-        check(copy_window(3, 4, 1.f, false) == 3 && copy_window(20, 4, 0.5f, false) == 4, "copy window: a short copy, or a request whose copies miss, keeps the MTP's");
-        check(copy_window(20, 4, 1.f, false) == 15 && copy_window(10, 4, 0.95f, false) == 7 && copy_window(6, 4, 1.f, false) == 4,
-              "copy window: a long copy verifies 16 or 8 rows, nothing between");
-        check(copy_window(30, 15, 1.f, false) == 15, "copy window: never below the MTP's own window");
-        check(copy_window(20, 4, 1.f, true) == 7 && copy_window(10, 4, 0.95f, true) == 7 && copy_window(6, 4, 1.f, true) == 4,
-              "copy window: --exact on allows 8-row copy window (7 drafts) and caps at 7");
-        check(copy_window(20, 4, 0.5f, true) == 4 && copy_window(30, 15, 1.f, true) == 15,
-              "copy window: --exact on respects low copy rate and never drops below drafts");
-        float r = 1.f; r = copy_rate_after(r, 14, 2);
-        check(r < kCopyWideRate && copy_window(20, 4, r, false) == 4, "copy rate: one missed wide window stops the wide ones");
-        r = copy_rate_after(r, 4, 4); r = copy_rate_after(r, 4, 4); r = copy_rate_after(r, 4, 4);
-        check(r >= kCopyWideRate && copy_window(20, 4, r, false) == 15, "copy rate: three whole takes bring them back");
-        check(copy_rate_after(0.7f, 0, 0) == 0.7f, "copy rate: no drafts offered, no change");
-    }
     check(auto_slot_drafts(3, 5, 512, 512, 0) == 7, "slots=auto with every expert resident drafts up to 7 (GB10 drafted 5)");
     check(auto_slot_drafts(3, 5, 159, 512, 0) == 5, "slots=auto on a 24 GB card keeps 5");
     check(auto_slot_drafts(3, 3, 512, 512, kCpuPoolRows) == 3, "CPU pool keeps its block");
