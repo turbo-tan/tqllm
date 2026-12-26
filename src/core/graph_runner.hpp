@@ -54,6 +54,18 @@ inline bool default_drain_streams(cudaStream_t main, const std::vector<GraphAuxS
     return ok;
 }
 
+inline bool drain_quiet(cudaStream_t stream, const GraphRunnerHooks & hooks) noexcept {
+    const bool ok = hooks.drain_streams ? hooks.drain_streams()
+                                        : default_drain_streams(stream, hooks.aux_streams);
+    if (!ok && hooks.on_fatal_drain) {
+        try {
+            hooks.on_fatal_drain();
+        } catch (...) {
+        }
+    }
+    return ok;
+}
+
 inline void drain_or_throw(cudaStream_t stream, const GraphRunnerHooks & hooks, const char * where) {
     const bool ok = hooks.drain_streams ? hooks.drain_streams()
                                         : default_drain_streams(stream, hooks.aux_streams);
@@ -396,6 +408,26 @@ class PerLayerGraphRunner {
 
     bool disabled() const noexcept { return disabled_; }
     void set_disabled(bool v) noexcept { disabled_ = v; }
+
+    // Drains active work via hooks_ iff at least one visited slot is live (or `force_drain` is true), then clears
+    // every visited slot and returns the number of live slots cleared. Set `rethrow_on_fatal = false` for noexcept
+    // teardown / stale callbacks (still invokes on_fatal_drain on drain failure).
+    template <class VisitSlots>
+    size_t invalidate_slots(cudaStream_t stream, VisitSlots && visit,
+                            const char * where = "before per-layer graph invalidation",
+                            bool force_drain = false, bool rethrow_on_fatal = true) {
+        size_t live = 0;
+        visit([&](const auto & sl) noexcept { live += size_t(sl.live()); });
+        if (live > 0u || force_drain) {
+            if (rethrow_on_fatal) {
+                graph_runner_detail::drain_or_throw(stream, hooks_, where);
+            } else {
+                (void) graph_runner_detail::drain_quiet(stream, hooks_);
+            }
+        }
+        visit([&](auto & sl) noexcept { sl.clear(); });
+        return live;
+    }
 
     template <class Key, class Epoch, class CaptureFn, class EagerFn>
     bool run(cudaStream_t stream, GraphSlot<Key, Epoch> & slot,

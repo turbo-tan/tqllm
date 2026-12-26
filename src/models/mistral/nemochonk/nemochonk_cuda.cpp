@@ -46,7 +46,10 @@ void NemoChonkCuda::validate(const uint32_t * ids, uint32_t pos, size_t n) const
 void NemoChonkCuda::synchronize() {
     nemochonk_check(cudaGetLastError(), "launching CUDA kernels");
     nemochonk_check(cudaStreamSynchronize(s()), "synchronizing CUDA stream");
+    cpu_out_up.settle();
+    mtp_embed_up.settle();
     graph_pos_up.settle();
+    gdp_rollback_pending = false;
     check_expert_slots();
 }
 
@@ -290,7 +293,7 @@ BankOwner & NemoChonkCuda::banks() {
         };
         ops.stale = [this] {
             std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
-            clear_decode_graphs();
+            clear_bank_decode_graphs();
             if (preload_initialized) {
                 refresh_preload_state_local(/*reset_cursor=*/true);
             }
@@ -374,6 +377,14 @@ void NemoChonkCuda::verify(const uint32_t * tokens, int n, uint32_t pos, uint32_
 
 void NemoChonkCuda::commit(int k) {
     commit_verify(k);
+    if (gdp_rollback_pending) {
+        try {
+            synchronize();
+        } catch (...) {
+            fail();
+            throw;
+        }
+    }
 }
 
 bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t pos) {
@@ -1285,6 +1296,14 @@ void NemoChonkCuda::log_host_tier_profile() const {
 }
 
 std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
+    if (gdp_rollback_pending && !unusable) {
+        try {
+            synchronize();
+        } catch (...) {
+            fail();
+            throw;
+        }
+    }
     if (stats) {
         stats[0] = spec_count.steps;
         stats[1] = spec_count.drafted;
@@ -1349,7 +1368,7 @@ void NemoChonkCuda::ensure_verify_snapshots() {
 void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
     const size_t need = size_t(n) * size_t(seq_len);
     if (need <= dsa_idx_scores_cap) return;
-    clear_decode_graphs();
+    clear_dsa_decode_graphs();
     require_usable();
     const bool lazy_kv = dsa_kv.lazy() || dsa_ik_kv.lazy();
     const size_t alloc_n = nemochonk_indexer_scores_elems(n, seq_len, capacity, chunk, kNemoChonkIdxChunk, lazy_kv);
