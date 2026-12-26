@@ -376,10 +376,13 @@ private:
         for (const auto & h : held_) if (h.owner) return true;
         return false;
     }
-    int others_beside(int s) {
+    // The slots taken beside slot s, and the finish count at that moment. Read under one lock and before the engine's step:
+    // a chat can give up its held slot at any time, and that finish must let a prompt refused in this step in again.
+    struct Neighbours { int count = 0; unsigned long long finished = 0; };
+    Neighbours beside(int s) {
         std::lock_guard<std::mutex> lock(mutex_);
-        int n = 0;
-        for (size_t o = 0; o < active_.size(); ++o) n += int(o) != s && taken(o);
+        Neighbours n{0, finished_};
+        for (size_t o = 0; o < active_.size(); ++o) n.count += int(o) != s && taken(o);
         return n;
     }
     // the slot held for this request's thinking phase, -1: none
@@ -388,8 +391,20 @@ private:
             if (job.req.budget_hold && held_[s].owner == job.req.budget_hold) return int(s);
         return -1;
     }
+    // The admitted request to start next, -1: none may. An answer goes first, and nothing else starts while a slot is held:
+    // each other start drops the state the answer continues from (Engine::set_continuation).
+    int next_start() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        int first = -1;
+        for (size_t s = 0; s < active_.size(); ++s) {
+            if (!active_[s] || phase_[s] != SlotPhase::PendingPrefill) continue;
+            if (active_[s]->req.continuation == 2) return int(s);
+            if (first < 0) first = int(s);
+        }
+        return any_held() ? -1 : first;
+    }
     // The next request to admit: an answer whose thinking holds a slot goes first; while a slot is held nothing else is
-    // admitted (another prompt's start drops the state of a slot that is not running, Engine::set_continuation).
+    // admitted (next_start).
     std::deque<std::shared_ptr<Job>>::iterator next_admission() {
         for (auto it = queue_.begin(); it != queue_.end(); ++it) if (held_slot(**it) >= 0) return it;
         return any_held() ? queue_.end() : queue_.begin();
@@ -470,7 +485,7 @@ private:
         if (job->req.observation) job->req.observation->prefill(job->result.prompt_tokens);
         begin_readouts(model_, job->req);
         if (!job->images.spans.empty()) {
-            if (others_beside(s) == 0) {
+            if (beside(s).count == 0) {
                 job->images_released = true;
                 attach_and_release_prompt_images(model_, job->images);
             } else {
@@ -506,16 +521,16 @@ private:
         }
         phase_[size_t(s)] = SlotPhase::Decoding;
     }
-    void handle_prefill_exception(int s, const std::exception & e) {
+    // before: the neighbours before the step that failed
+    void handle_prefill_exception(int s, const std::exception & e, const Neighbours & before) {
         auto & job = active_[size_t(s)];
-        const int others = others_beside(s);
-        if (!job->images_released && on_prefill_error(e.what(), others) == OnOom::Requeue) {  // queue, not stop: retried after one finishes
+        if (!job->images_released && on_prefill_error(e.what(), before.count) == OnOom::Requeue) {  // queue, not stop: retried after one finishes
             std::fprintf(stderr, "tqserve: not enough memory for a %zu-token prompt beside %d running: queued until one finishes (%s)\n",
-                         job->prompt.size(), others, e.what());
+                         job->prompt.size(), before.count, e.what());
             abort_slot(s);  // the retry starts on a clean slot, not on this prefill's leftovers
             phase_[size_t(s)] = SlotPhase::Idle;
             std::lock_guard<std::mutex> lock(mutex_);
-            wait_until_ = finished_ + 1;
+            wait_until_ = before.finished + 1;  // passed already when a held slot was given up since
             job->refused = true;
             job->queued_at = std::chrono::steady_clock::now();
             job->in_queue_timing = true;
@@ -534,6 +549,7 @@ private:
         auto & job = active_[size_t(s)];
         if (is_cancelled(s)) { cancel_slot(s); return; }
         phase_[size_t(s)] = SlotPhase::Prefilling;
+        const Neighbours before = beside(s);
         try {
             prepare_slot_prefill(s);
             bool first_published = false;
@@ -550,7 +566,7 @@ private:
         } catch (const tqllm::PrefillCancelled &) {
             cancel_slot(s);
         } catch (const std::exception & e) {
-            handle_prefill_exception(s, e);
+            handle_prefill_exception(s, e, before);
         }
     }
     void run_chunked_prefill_tick() {
@@ -558,13 +574,13 @@ private:
         static constexpr size_t kDecodeTickPrefillBudget = 2048;
         size_t prefill_tokens_this_tick = 0;
         for (int pass = 0; pass < int(active_.size()); ++pass) {
-            int decoding_count = 0, prefilling_slot = -1, pending_slot = -1;
+            int decoding_count = 0, prefilling_slot = -1;
             for (size_t s = 0; s < active_.size(); ++s) {
                 if (!active_[s]) continue;
                 if (phase_[s] == SlotPhase::Decoding) ++decoding_count;
                 else if (phase_[s] == SlotPhase::Prefilling) prefilling_slot = int(s);
-                else if (phase_[s] == SlotPhase::PendingPrefill && pending_slot < 0) pending_slot = int(s);
             }
+            const int pending_slot = prefilling_slot >= 0 ? -1 : next_start();
             const int target = prefilling_slot >= 0 ? prefilling_slot : pending_slot;
             if (target < 0) return;
             const auto & next_job = active_[size_t(target)];
@@ -578,6 +594,7 @@ private:
                 auto & job = active_[size_t(pending_slot)];
                 if (is_cancelled(pending_slot)) { cancel_slot(pending_slot); continue; }
                 phase_[size_t(pending_slot)] = SlotPhase::Prefilling;
+                const Neighbours before = beside(pending_slot);
                 try {
                     prepare_slot_prefill(pending_slot);
                     tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
@@ -589,7 +606,7 @@ private:
                     cancel_slot(pending_slot);
                     continue;
                 } catch (const std::exception & e) {
-                    handle_prefill_exception(pending_slot, e);
+                    handle_prefill_exception(pending_slot, e, before);
                     return;
                 }
             }
@@ -597,6 +614,7 @@ private:
             const int s = prefilling_slot;
             auto & job = active_[size_t(s)];
             const bool short_prompt = job->prompt.size() <= kShortPromptLimit;
+            Neighbours before;
             try {
                 model_.select_slot(s);
                 bool first_published = false;
@@ -604,6 +622,7 @@ private:
                 if (job->stream) model_.set_first_token_hook([&] { first_published = true; publish(*job, model_.spec_tokens(s)); });
                 for (;;) {
                     if (is_cancelled(s)) { cancel_slot(s); break; }
+                    before = beside(s);
                     bool more = false;
                     {
                         tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
@@ -621,7 +640,7 @@ private:
             } catch (const tqllm::PrefillCancelled &) {
                 cancel_slot(s);
             } catch (const std::exception & e) {
-                handle_prefill_exception(s, e);
+                handle_prefill_exception(s, e, before);
                 return;
             }
             prefill_tokens_this_tick += next_est;
@@ -658,13 +677,19 @@ private:
             std::vector<std::shared_ptr<Job>> admitted;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                auto idle = [&] {
-                    for (const auto & j : active_) if (j) return false;
+                auto idle = [&] {  // a request that may not start before a held slot's answer (next_start) is no work yet
+                    const bool held = any_held();
+                    for (size_t s = 0; s < active_.size(); ++s)
+                        if (active_[s] && !(held && phase_[s] == SlotPhase::PendingPrefill && active_[s]->req.continuation != 2)) return false;
                     return true;
                 };
-                // a held slot's answer comes at once; one that does not (a client that stopped reading) loses the slot
+                // a held slot's answer comes at once; one that does not (a client that stopped reading) loses the slot. One that
+                // is in the queue came in time, however long the engine's last step took
+                const auto answered = [&](size_t s) {
+                    return std::any_of(queue_.begin(), queue_.end(), [&](const auto & j) { return held_slot(*j) == int(s); });
+                };
                 for (size_t s = 0; s < held_.size(); ++s)
-                    if (held_[s].owner && std::chrono::steady_clock::now() >= held_[s].until) drop_hold(s);
+                    if (held_[s].owner && std::chrono::steady_clock::now() >= held_[s].until && !answered(s)) drop_hold(s);
                 auto has_work = [&] { return stop_ || next_admission() != queue_.end() || !idle() || !tasks_.empty(); };
                 if (!has_work() && any_held()) {
                     auto until = std::chrono::steady_clock::time_point::max();
@@ -718,11 +743,17 @@ private:
                 for (size_t s = 0; s < active_.size(); ++s) busy += taken(s);
                 // an answer takes the slot its thinking holds, before all others. Then first come first served; each request
                 // takes the free slot that reuses most of its prompt (an agent's next turn goes back to the slot holding its
-                // conversation), else the free slot reused least recently
+                // conversation), else the free slot reused least recently. A prompt refused before is read to its end before
+                // anything behind it is let in: refused again, it would find a new neighbour each time
+                const auto refused_reading = [&] {
+                    for (size_t s = 0; s < active_.size(); ++s)
+                        if (active_[s] && active_[s]->refused && phase_[s] != SlotPhase::Decoding) return true;
+                    return false;
+                };
                 for (auto next = next_admission(); next != queue_.end(); next = next_admission()) {
                     const std::shared_ptr<Job> job = *next;
                     const int own = held_slot(*job);
-                    if (own < 0 && (busy >= limit_ || !admission_open(finished_, wait_until_))) break;
+                    if (own < 0 && (busy >= limit_ || !admission_open(finished_, wait_until_) || refused_reading())) break;
                     int best = -1; uint32_t reuse = 0;
                     for (size_t s = 0; s < active_.size(); ++s) {
                         if (own >= 0 ? int(s) != own : active_[s] != nullptr) continue;
@@ -746,8 +777,6 @@ private:
                     phase_[size_t(best)] = SlotPhase::PendingPrefill;
                     queue_.erase(next);
                     admitted.push_back(active_[size_t(best)]);
-                    // it starts before anything behind it is admitted: refused again, it would find a new neighbour each time
-                    if (job->refused) break;
                 }
             }
             if (!admitted.empty()) {  // this thread runs the engine: clear a pending CUDA error; a lost context fails them all
@@ -766,9 +795,7 @@ private:
             if (model_.has_chunked_prefill()) {
                 run_chunked_prefill_tick();
             } else {
-                for (size_t s = 0; s < active_.size(); ++s) {  // prefill newly admitted requests
-                    if (active_[s] && phase_[s] == SlotPhase::PendingPrefill) run_monolithic_prefill(int(s));
-                }
+                for (int s; (s = next_start()) >= 0;) run_monolithic_prefill(s);  // prefill newly admitted requests
             }
             for (size_t s = 0; s < active_.size(); ++s) {  // cancelled streams (client gone)
                 if (active_[s] && is_cancelled(int(s))) cancel_slot(int(s));
