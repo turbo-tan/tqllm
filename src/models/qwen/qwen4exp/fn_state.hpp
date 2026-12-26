@@ -129,6 +129,17 @@ struct KvBuf {
             }
         }
     }
+    // The last `n` device pages, which nobody has written yet (the caller's count), to the host without a copy; returns their bytes.
+    size_t unwritten_to_host(size_t n) {
+        size_t done = 0;
+        for (size_t i = on_host.size(); i-- > 0 && done < n;)
+            if (!on_host[i]) {
+                mem().unmap(at(i), page);
+                if (!mem().map(at(i), page, tqllm::KvTier::host)) tqllm::kv_lost_mapping("giving back an unwritten attention K/V page");
+                on_host[i] = 1; ++done;
+            }
+        return done * page;
+    }
     bool host_is_prefix(size_t written) const { return !page || tqllm::flashnext::kv_host_is_prefix(on_host, (written + page - 1) / page); }
     // A kept sequence's buffer grown to n bytes with its first `keep` bytes: VMM maps pages after the mapped ones inside
     // the reserved range (same address, the host pages stay where they are), in host memory until written (a write

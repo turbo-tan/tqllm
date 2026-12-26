@@ -85,10 +85,9 @@ inline size_t kv_plan_device_rows(size_t want, size_t share_rows, size_t spare, 
 // The rows of each buffer the device can hold while the next chunk of a long prompt runs, when the request does not fit:
 // what the buffers hold now plus the free memory, less the kernels' own scratch and the page rounding; at most `most`
 // (the plan's rows). Below what they hold now when the free memory is under that scratch.
-inline size_t kv_chunk_device_rows(size_t most, const std::vector<KvHeld> & bufs, size_t free, size_t headroom, size_t round_bytes) {
-    size_t row = 0, have = free;
-    for (const auto & b : bufs) { row += b.row_bytes; have += b.device_bytes; }
-    const size_t keep = headroom + round_bytes;
+inline size_t kv_chunk_device_rows(size_t most, const std::vector<KvHeld> & bufs, size_t free, size_t headroom) {
+    size_t row = 0, have = free, keep = headroom;
+    for (const auto & b : bufs) { row += b.row_bytes; have += b.device_bytes; keep += b.page; }
     return row ? std::min(most, have > keep ? (have - keep) / row : 0) : most;
 }
 // The cards that share the K/V of one sequence (kv_host_keep's `world`): --split layer on cards that are not small.
@@ -108,6 +107,22 @@ inline size_t kv_chunk_host_pages(size_t written_rows, size_t rows_end, size_t d
     const auto pages = [&](size_t rows) { return (rows * row_bytes + page - 1) / page; };
     const size_t end = pages(std::max(written_rows, rows_end)), dev = pages(device_rows);
     return std::min(written_rows * row_bytes / page, end > dev ? end - dev : 0);
+}
+// What one buffer (`on_host`: 1 a page) gives back so that it holds `device_rows` rows on the device while the next chunk runs:
+// `front` leading pages (kv_chunk_host_pages), and `tail` device pages past `rows_end`, which nobody has written yet. A resumed
+// turn has both host pages and such a tail: the plan's share is mapped from the written rows on (KvBuf::set_share), so with the
+// oldest pages on the host already it ends as many pages past the request, and moving written pages alone freed nothing.
+struct KvRoomPages { size_t front = 0, tail = 0; };
+inline KvRoomPages kv_chunk_room_pages(const std::vector<uint8_t> & on_host, size_t written_rows, size_t rows_end, size_t device_rows,
+                                       size_t row_bytes, size_t page) {
+    if (!page || !row_bytes) return {};
+    KvRoomPages out;
+    out.front = std::min(on_host.size(), kv_chunk_host_pages(written_rows, rows_end, device_rows, row_bytes, page));
+    const auto pages = [&](size_t rows) { return std::min(on_host.size(), (rows * row_bytes + page - 1) / page); };
+    const auto held = [&](size_t from) { return size_t(std::count(on_host.begin() + std::ptrdiff_t(from), on_host.end(), uint8_t(0))); };
+    const size_t have = held(out.front), dev = pages(device_rows);
+    out.tail = std::min(held(std::max(out.front, pages(std::max(written_rows, rows_end)))), have > dev ? have - dev : 0);
+    return out;
 }
 // After the prompt every layer in `layers` asks for its K/V read buffer (`make`), once all of them have given their old pages
 // back. `refused`: a layer's mark that it did not fit (UINT64_MAX: none), and `make` skips a marked layer. When pages moved

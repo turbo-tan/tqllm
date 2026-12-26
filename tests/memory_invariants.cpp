@@ -369,6 +369,39 @@ void growing_chat_moves_what_was_counted() {
     check(turns > 5000 && came_back > 2500 && partly > 1000, "too few turns that bring K/V back");
 }
 
+// ---- room for the next chunk of a prompt the device does not hold, resumed turns included ----
+
+void next_chunk_gets_its_room() {
+    part = "kv_chunk_room_pages";
+    Rng r(13);
+    long resumed = 0, tails = 0, short_only_tail = 0;
+    for (long i = 0; i < 40000; ++i) {
+        const size_t page = 2 * MB, row = 1024, per = page / row, cap_pages = r.in(40, 128), n = r.in(2, 24);
+        const size_t written = r.in(per, (cap_pages - 2) * per), end = std::min(cap_pages * per, written + r.in(1, 24576));
+        const size_t w = (written + per - 1) / per;
+        const size_t host = r.one_in(3) ? 0 : r.in(0, w - 1);                           // the old pages a kept turn left on the host
+        std::vector<uint8_t> p(cap_pages, 1);
+        for (size_t k = host; k < std::min(cap_pages, w + r.in(0, 40)); ++k) p[k] = 0;  // the written rest, then the share's unwritten pages
+        const size_t dev0 = size_t(std::count(p.begin(), p.end(), uint8_t(0)));
+        const std::vector<KvHeld> bufs(n, KvHeld{row, dev0 * page, page});
+        const size_t headroom = r.in(64, 1024) * MB, free = r.in(0, 2 * headroom);
+        const size_t dev_rows = kv_chunk_device_rows(cap_pages * per, bufs, free, headroom);
+        const auto give = kv_chunk_room_pages(p, written, end, dev_rows, row, page);
+        for (size_t k = 0; k < give.front; ++k) p[k] = 1;
+        size_t left = give.tail;
+        for (size_t k = cap_pages; k-- > 0 && left;) if (!p[k]) { check(k >= (end + per - 1) / per, "a page the next chunk writes goes back", i); p[k] = 1; --left; }
+        const size_t before_chunk = size_t(std::count(p.begin(), p.end(), uint8_t(0)));
+        for (size_t k = w; k < (end + per - 1) / per; ++k) p[k] = 0;                    // the next chunk maps its rows
+        const size_t dev1 = size_t(std::count(p.begin(), p.end(), uint8_t(0)));
+        check(kv_host_is_prefix(p, (end + per - 1) / per), "a host page after a device one", i);
+        const bool gave_all = give.front >= written / per && std::count(p.begin() + long((end + per - 1) / per), p.end(), uint8_t(0)) == 0;
+        check(gave_all || free + n * dev0 * page >= headroom + n * dev1 * page, "the kernels' memory is short although pages could go back", i);
+        if (free >= headroom + n * page && dev0 >= (end + per - 1) / per) check(before_chunk == dev0, "pages go back although the memory is there", i);
+        resumed += host > 0; tails += give.tail > 0; short_only_tail += give.tail > 0 && give.front <= host;
+    }
+    check(resumed > 20000 && tails > 5000 && short_only_tail > 1000, "too few resumed turns with unwritten pages");
+}
+
 // ---- RAM a container leaves ----
 
 void container_memory_is_read_from_kernel_text() {
@@ -409,6 +442,7 @@ int main() {
     planned_rows_fit_as_pages();
     written_host_pages_are_counted();
     growing_chat_moves_what_was_counted();
+    next_chunk_gets_its_room();
     container_memory_is_read_from_kernel_text();
     std::printf(fails ? "MEMORY_INVARIANTS FAIL (%d)\n" : "MEMORY_INVARIANTS PASS\n", fails);
     return fails ? 1 : 0;

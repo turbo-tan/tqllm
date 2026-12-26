@@ -198,7 +198,7 @@ int main() {
         const std::vector<size_t> ends = {24576, 49152, 73728, 98304, 122800, 122840, 122880, 147456, 172032, 196608, 221184, 245760, 250000};
         for (size_t i = 0; i + 1 < ends.size(); ++i) {
             const size_t h = std::max(host, moved(ends[i], ends[i + 1], 100000));
-            if (h > host) { ++moves; small_moves += h - host < per; }
+            if (h > host) { ++moves; small_moves += ends[i + 1] - ends[i] < per; }
             host = h; most_dev = std::max(most_dev, (ends[i + 1] + per - 1) / per * per - host);
         }
         check(most_dev <= (100000 + per - 1) / per * per && host == (250000 + per - 1) / per * per - (100000 + per - 1) / per * per,
@@ -214,10 +214,10 @@ int main() {
         check(!kv_chunk_moves(98304, 90112, 90112, 32768, 1), "kv room: a chunk the device holds moves nothing");
         // the rows the device can hold for the next chunk: what is held + free - scratch - rounding, at most the plan's
         const std::vector<KvHeld> held(22, KvHeld{row, mb(96), pg});  // 98304 rows each
-        check(kv_chunk_device_rows(122077, held, mb(1071), mb(384), mb(44)) == 122077, "kv room: free memory for the plan's rows -> the plan's rows");
-        check(kv_chunk_device_rows(122077, held, mb(384 + 44), mb(384), mb(44)) == 98304, "kv room: no spare memory -> what is held now");
-        check(kv_chunk_device_rows(122077, held, mb(384 + 44 - 22), mb(384), mb(44)) == 97280, "kv room: free memory under the scratch -> rows go back for it");
-        check(kv_chunk_device_rows(122077, held, 0, mb(9000), 0) == 0 && kv_chunk_device_rows(5, {}, 0, 0, 0) == 5, "kv room: limits");
+        check(kv_chunk_device_rows(122077, held, mb(1071), mb(384)) == 122077, "kv room: free memory for the plan's rows -> the plan's rows");
+        check(kv_chunk_device_rows(122077, held, mb(384 + 44), mb(384)) == 98304, "kv room: no spare memory -> what is held now");
+        check(kv_chunk_device_rows(122077, held, mb(384 + 44 - 22), mb(384)) == 97280, "kv room: free memory under the scratch -> rows go back for it");
+        check(kv_chunk_device_rows(122077, held, 0, mb(9000)) == 0 && kv_chunk_device_rows(5, {}, 0, 0) == 5, "kv room: limits");
         // the plan counts pages where it can: a request that fits in whole pages is not cut by the rounding allowance
         const size_t round = 22 * pg, want = 122409, need = 22 * ((want + per - 1) / per * pg - mb(96));
         check(kv_plan_device_rows(want, 65536, need, held, round) == want, "kv plan rows: the whole request fits in pages -> all of it on the device");
