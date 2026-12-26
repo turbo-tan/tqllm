@@ -255,7 +255,7 @@ int main() {
         const SlotPlan p = auto_slot_plan(fn, r, mb(16298), slot, 286 * kMiB);
         check(p.keep == 2514 * kMiB, "3090 np 8 keeps 2514 MB, no per-request K/V up front (got " + std::to_string(p.keep / kMiB) + ")");
         check(p.slots == 145, "3090 np 8: 145 slots (keeping every request's 8K K/V cost 19, 11-05)");
-        check(!p.tiers && p.drafts == 3, "np 8: no tiers, manifest drafts");
+        check(p.tiers && p.drafts == 3, "np 8: tiered banks, manifest drafts");
         // the draft cutoff today's batch_drafts applies at 145 slots: 8 sequences x 1 row x top-10 fit, 2 rows do not
         check(batch_drafts(8, p.drafts, fn.topk, 145, fn.experts) == 0, "3090 np 8: no drafts per slot at 145 slots (the np 8 limit)");
         check(batch_drafts(16, p.drafts, fn.topk, p.slots, fn.experts) == -1, "np 16: not even one row per slot fits (serial steps)");

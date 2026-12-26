@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -369,6 +370,129 @@ void growing_chat_moves_what_was_counted() {
     check(turns > 5000 && came_back > 2500 && partly > 1000, "too few turns that bring K/V back");
 }
 
+// ---- banks after a long prompt, one or more sequences ----
+
+// The refill's rules on a card that counts its own memory: banks lent to a prompt, less memory than they had (the K/V it
+// left), the refill, then decode steps that read every layer and build a missing bank by dropping another.
+void banks_come_back_beside_the_reserve() {
+    part = "bank sizes";
+    Rng r(11);
+    const int topk = 10, experts = 256;
+    const size_t slack = 48 * kExpertBankMaxPadding;
+    long shrunk = 0, several = 0, short_of_floors = 0;
+    for (long i = 0; i < 20000; ++i) {
+        const int sequences = int(r.in(1, 4)), drafts = int(r.in(0, 5)), layers = int(r.in(24, 48));
+        const bool small = r.one_in(2);
+        const size_t slot = r.in(800, 4000) * 1024, keep = lent_refill_keep_bytes(small, size_t(sequences), 128, experts, false);
+        std::vector<int> planned; for (int l = 0; l < layers; ++l) planned.push_back(int(r.in(100, 250)));
+        const int fewest = *std::min_element(planned.begin(), planned.end());
+        const int least = bank_floor_slots(sequences, drafts, topk, fewest, experts);
+        const LayerBankBytes own{slot, nullptr};
+        size_t whole = 0, lowest = 0;
+        for (int p : planned) { whole += own.at(p) + kExpertBankMaxPadding; lowest += own.at(std::min(p, least)) + kExpertBankMaxPadding; }
+        // the K/V the prompt left takes up to two thirds of the banks' memory
+        size_t free = keep + whole - r.in(0, whole * 2 / 3);
+        const size_t start = free;
+        const bool every_floor_fits = free >= keep + lowest + slack;  // else some layers stay without a bank, the keep holds all the same
+        std::vector<int> bank(planned.size(), 0);
+        for (int l = 0; l < layers; ++l) {
+            if (small && free < bank_tier_keep_bytes(true, false)) break;  // BankLedger::refill with refill_borrowed's keep
+            int slots = planned[size_t(l)];
+            if (slot_tiers(false)) {
+                std::vector<LayerBankBytes> open(size_t(layers - l), own);
+                const size_t margin = keep + open.size() * kExpertBankMaxPadding;
+                slots = shared_bank_slots(own, open, 0, free > margin ? free - margin : 0, std::min(least, slots), slots, false);
+            }
+            if (!can_refill_lent_bytes(free, own.at(slots), keep)) continue;  // refill_layer_bank
+            bank[size_t(l)] = slots; free -= own.at(slots) + kExpertBankMaxPadding;
+        }
+        check(free + slack >= std::min(start, bank_tier_keep_bytes(small, false)), "the refill leaves less than its keep", i);
+        if (!every_floor_fits) { ++short_of_floors; continue; }
+        int drops = 0;
+        for (int step = 0; step < 3; ++step) for (int l = 0; l < layers; ++l) {
+            if (bank[size_t(l)]) continue;
+            const size_t need = own.at(planned[size_t(l)]) + kExpertBankMaxPadding;
+            for (int v = (l + layers - 1) % layers; free < need && v != l; v = (v + layers - 1) % layers)
+                if (bank[size_t(v)]) { free += own.at(bank[size_t(v)]) + kExpertBankMaxPadding; bank[size_t(v)] = 0; ++drops; }
+            bank[size_t(l)] = planned[size_t(l)]; free -= need;
+        }
+        check(!drops, "decode drops a bank to build another although smaller banks hold every layer", i);
+        check(free + slack >= keep, "decode takes the memory the refill kept", i);
+        // the largest step of the running sequences, all their experts different, fits every bank
+        const int d = sequences > 1 ? batch_drafts(sequences, drafts, topk, fewest, experts) : drafts;
+        for (int b : bank) check(d < 0 || sequences * (d + 1) * topk <= b, "a step does not fit a bank the refill made smaller", i);
+        shrunk += std::count_if(bank.begin(), bank.end(), [&](int b) { return b < fewest; }) > 0; several += sequences > 1;
+    }
+    check(shrunk > 100 && several > 5000 && short_of_floors > 1000, "too few cases with smaller banks, several sequences, or less room than every floor needs");
+}
+
+// ---- the rows of a step against the banks it finds ----
+
+// F39: a step whose distinct experts do not fit one bank takes the waves path, and its text can differ. The step is chosen
+// first; then a missing bank is built with whatever is free, down to its floor. Every row routes to other experts here.
+void steps_fit_the_banks_they_find() {
+    part = "step rows";
+    Rng r(12);
+    const int experts = 256;
+    long copies = 0, below_floor = 0, full = 0, missing = 0, blocks = 0;
+    for (long i = 0; i < 40000; ++i) {
+        const int sequences = int(r.in(2, 16)), topk = r.one_in(2) ? 8 : 10, drafts = int(r.in(0, 7)), layers = int(r.in(2, 8));
+        const int block = r.one_in(4) ? 16 : 0;  // DFlash2
+        const bool every_expert = r.one_in(4);
+        std::vector<int> planned; for (int l = 0; l < layers; ++l) planned.push_back(every_expert ? experts : int(r.in(60, 255)));
+        const int smallest = *std::min_element(planned.begin(), planned.end());
+        const int least = bank_floor_slots(sequences, drafts, topk, smallest, experts, block);
+        std::vector<int> cap = planned; std::vector<char> has(size_t(layers), 1);
+        const bool lent = r.one_in(2), kv = r.one_in(3);  // banks lent to a prompt; slots given to another request's K/V
+        for (int l = 0; l < layers; ++l) {
+            if (kv) cap[size_t(l)] = std::max(sequences * topk, cap[size_t(l)] - int(r.in(0, 250)));
+            if (cap[size_t(l)] < planned[size_t(l)] && cap[size_t(l)] < least) ++below_floor;
+            if (lent && r.one_in(3)) has[size_t(l)] = 0;
+        }
+        const bool every = std::count(has.begin(), has.end(), 0) == 0;
+        int fewest = experts;
+        for (int l = 0; l < layers; ++l) fewest = std::min(fewest, least_bank_slots(every, cap[size_t(l)], std::min(least, planned[size_t(l)]), 0, experts));
+        // one active sequence: its drafts, an 8-row copy, or a DFlash2 block; several: the batched step
+        const int active = r.one_in(2) ? 1 : int(r.in(2, sequences));
+        int d;
+        if (active == 1) {
+            const int offered = block ? int(r.in(1, block - 1)) : copy_window(int(r.in(0, 15)), drafts, 1.f, true);
+            d = solo_drafts_held(offered, drafts, topk, fewest, experts);
+            check(d <= offered && (offered == 0 || d >= 1 || fewest < 2 * topk), "a step alone drafts nothing although the banks hold two rows", i);
+            copies += !block && offered == kCopyWideMid && offered > drafts; blocks += block > 0;
+        } else {
+            d = split_batch_drafts(active, block ? block - 1 : drafts, topk, {fewest}, experts);
+            if (d < 0) continue;  // they step alone
+            if (block) d = split_dflash_batch_drafts(active, d, {fewest}, experts);
+        }
+        for (int l = 0; l < layers; ++l) {  // missing, or dropped for a missing one: built again between its floor and its plan
+            const int low = std::min(cap[size_t(l)], std::min(least, planned[size_t(l)]));
+            const int now = every ? cap[size_t(l)] : int(r.in(low, cap[size_t(l)]));
+            std::vector<int> ids; for (int e = 0; e < std::min(experts, active * (d + 1) * topk); ++e) ids.push_back(e);
+            check(!layer_takes_waves(ids, active * (d + 1), topk, now, true), "a step's experts do not fit a bank it finds", i);
+        }
+        full += every_expert && !every; missing += !every;
+    }
+    check(copies > 1000 && blocks > 1000 && below_floor > 1000 && full > 1000 && missing > 5000, "too few cases of one kind");
+
+    // mixed rates: a bank of slots of their own size holds any sure() experts together, not any slots() experts
+    long wide = 0;
+    for (long i = 0; i < 300; ++i) {
+        const int topk = 8, sequences = int(r.in(2, 4)), drafts = int(r.in(0, 3)), slots = int(r.in(70, 200));
+        std::vector<SizedSlots::Size> size;
+        for (int e = 0; e < experts; ++e) { const uint32_t b = uint32_t(100 * r.in(2, 5)); size.push_back({b, b, b}); }
+        const SizedSlots own(size, topk, topk * (drafts + 1) * sequences);
+        const int fewest = least_bank_slots(true, slots, slots, own.sure(), experts);
+        const int d = solo_drafts_held(kCopyWideMid, drafts, topk, fewest, experts);
+        std::vector<int> ids(size_t(experts), 0); std::iota(ids.begin(), ids.end(), 0);
+        std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return size[size_t(a)][0] > size[size_t(b)][0]; });  // the widest first
+        ids.resize(size_t((d + 1) * topk));
+        check(own.together(own.room(slots), ids), "the widest experts of a step do not fit a mixed-rate bank together", i);
+        wide += d < kCopyWideMid;
+    }
+    check(wide > 50, "too few mixed-rate banks that hold less than a copy window");
+}
+
 // ---- RAM a container leaves ----
 
 void container_memory_is_read_from_kernel_text() {
@@ -409,6 +533,8 @@ int main() {
     planned_rows_fit_as_pages();
     written_host_pages_are_counted();
     growing_chat_moves_what_was_counted();
+    banks_come_back_beside_the_reserve();
+    steps_fit_the_banks_they_find();
     container_memory_is_read_from_kernel_text();
     std::printf(fails ? "MEMORY_INVARIANTS FAIL (%d)\n" : "MEMORY_INVARIANTS PASS\n", fails);
     return fails ? 1 : 0;

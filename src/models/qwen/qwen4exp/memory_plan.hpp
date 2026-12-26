@@ -466,6 +466,32 @@ inline size_t auto_plan_keep_bytes(const MemRun & r, size_t state_estimate, size
     return keep + r.pool_headroom + extra;
 }
 
+// The fewest slots a bank may shrink to with `sequences` running: the experts of the largest verify step batch_drafts allows
+// with the smallest planned bank, for any number of them active, each routing to different experts. A smaller bank would
+// lower the drafts. dflash_block: DFlash2 drafts (0: MTP), whose batched steps are shorter (dflash_batch_drafts); alone it
+// drafts a block, held here to kCopyWideMid. Banks with every expert (smallest_bank == experts) may shrink too, to the
+// drafts of a bank that lacks one.
+inline int bank_floor_slots(int sequences, int drafts, int topk, int smallest_bank, int experts, int dflash_block = 0) {
+    const int partial = std::min(smallest_bank, experts - 1), offered = dflash_block > 0 ? dflash_block - 1 : drafts;
+    int need = verify_slot_min(dflash_block > 0 ? std::max(drafts, std::min(offered, kCopyWideMid)) : drafts, topk);
+    for (int active = 2; active <= sequences; ++active) {
+        int d = batch_drafts(active, offered, topk, partial, experts);
+        if (d > 0 && dflash_block > 0) d = dflash_batch_drafts(active, d, true);
+        need = std::max(need, active * (d + 1) * topk);
+    }
+    return need;
+}
+
+// Drafts of a step one sequence runs alone while other slots exist, of the `offered` (a copy window has 7 with --exact on,
+// a DFlash2 block 15): as many as fit the smallest bank when every row routes to different experts, or the step may take the
+// waves path and change the text (F39). A bank can be smaller than its floor: another request's K/V leaves np x topk slots.
+// A copy that does not fit goes back to the request's own `drafts` (each other length would be one more step graph).
+inline int solo_drafts_held(int offered, int drafts, int topk, int fewest, int experts) {
+    if (offered <= 0 || fewest >= experts || (offered + 1) * topk <= fewest) return offered;
+    const int fit = std::max(0, fewest / topk - 1);
+    return std::min(offered, drafts > 0 ? std::min(fit, drafts) : fit);
+}
+
 // slots=auto: free = device memory free with no bank, extra = what rebuilding the banks took beyond the slots (measured
 // by the engine's rounds), slot_bytes = one slot in every layer. Drafts: one sequence drafts adaptively (up to 5, or 7
 // when every expert is resident), a CPU pool's row budget caps the block (4 rows: 3 drafts, and the verify floor follows);
@@ -483,11 +509,11 @@ inline SlotPlan auto_slot_plan(const MemShape & s, const MemRun & r, size_t free
         p.drafts = auto_slot_drafts(r.manifest_drafts, d.drafts, p.slots, s.experts, r.pool_rows);
         p.adaptive = d.adaptive;
     }
-    p.tiers = slot_tiers(r.sequences, false);
+    p.tiers = slot_tiers(false);
     if (p.tiers) {
         p.tier_a = std::min(p.slots, tqllm::auto_expert_slots(free, state + ck.reserve + 256 * kMiB + extra, slot_bytes, s.experts));
-        p.tier_keep = (r.small_card ? 512 : 256) * kMiB;
-        p.verify_min = verify_slot_min(p.drafts, s.topk);
+        p.tier_keep = lent_refill_keep_bytes(r.small_card, r.sequences, p.slots, s.experts, r.dflash);
+        p.verify_min = bank_floor_slots(int(r.sequences), p.drafts, s.topk, p.slots, s.experts);
     }
     return p;
 }
