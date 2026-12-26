@@ -365,7 +365,7 @@ int main() {
         const size_t in_vram = size_t(nemochonk_vram_in_host_bytes(bank, bank_all, experts));
         const size_t missing = experts - in_vram;
         check(nemochonk_host_tier_high_cap(experts, size_t(103731) * kMiB, host_total), "ram_twice: the model is above 60 % of RAM");
-        const size_t want = nemochonk_tier_rank_bytes(experts, in_vram, min_b, chunk_b, 1);
+        const size_t want = nemochonk_tier_rank_bytes(experts, in_vram, min_b, 5, chunk_b, 1);
         for (const size_t cap_gib : {size_t(0), size_t(85)}) {
             HostTierEnv env;
             if (cap_gib) { env.mode = HostTierEnv::CapGiB; env.cap_bytes = cap_gib * kGiB; }
@@ -375,10 +375,12 @@ int main() {
             check(p.want_bytes <= missing + missing / 24 + 2 * chunk_b, "ram_twice: experts in VRAM are not pinned again");
             check(nemochonk_tier_preload(true, p.want_bytes, missing), "preload: RAM and VRAM hold every expert, so the start reads them all");
         }
-        check(nemochonk_tier_rank_bytes(212 * kGiB, 15 * kGiB, min_b, chunk_b, 1) > host_total,
+        check(nemochonk_tier_rank_bytes(212 * kGiB, 15 * kGiB, min_b, 5, chunk_b, 1) > host_total,
               "ram_twice: a model whose missing experts exceed RAM still asks for all the RAM the plan allows");
-        check(nemochonk_tier_rank_bytes(experts, in_vram, min_b, chunk_b, 2) == experts, "ram_twice: several GPUs as before");
-        check(nemochonk_tier_rank_bytes(experts, 2 * experts, min_b, chunk_b, 1) == min_b, "ram_twice: never below the minimum");
+        check(nemochonk_tier_rank_bytes(experts, in_vram, min_b, 5, chunk_b, 2) == experts, "ram_twice: several GPUs as before");
+        check(nemochonk_tier_rank_bytes(experts, 2 * experts, min_b, 5, chunk_b, 1) == 5 * chunk_b &&
+                  nemochonk_tier_rank_bytes(experts, 2 * experts, min_b, 7, chunk_b, 1) == 7 * chunk_b,
+              "ram_twice: never below the minimum, in whole chunks");
         check(!nemochonk_tier_preload(true, missing - 1, missing), "preload: above 60 % of RAM and one expert short: as before");
         check(nemochonk_tier_preload(false, 0, missing), "preload: below 60 % of RAM always, as before");
         check(nemochonk_ram_line(10 * kGiB, 9 * kGiB) ==
@@ -387,6 +389,64 @@ int main() {
               nemochonk_ram_line(0, 9 * kGiB).find("read from the file") != std::string::npos &&
               nemochonk_ram_line(0, 0).find("all of them are in VRAM") != std::string::npos,
               "ram_line: says how much, for what, and the setting");
+        const auto advice = [](HostTierEnv::Mode m, bool wsl, bool a, bool n) { return std::string(nemochonk_ram_advice(m, wsl, a, n)); };
+        check(advice(HostTierEnv::Off, false, true, true).find("=auto") != std::string::npos &&
+                  advice(HostTierEnv::Off, true, false, true).find("=N") != std::string::npos &&
+                  advice(HostTierEnv::Auto, true, false, true).find("=N") != std::string::npos,
+              "ram_advice: off -> auto, WSL -> N");
+        check(advice(HostTierEnv::Auto, false, false, true).empty() && advice(HostTierEnv::Auto, true, false, false).empty() &&
+                  advice(HostTierEnv::Off, false, false, false).empty(),
+              "ram_advice: none where no setting helps");
+    }
+
+    // 8c. #382: from one missing expert to 10 GiB of them, the RAM tier has room for all. 37 layers of 512 experts, planned as
+    //     setup_experts() does it: the tier takes its page tables, the CPU lane and scratch from the VRAM of the banks.
+    {
+        const size_t slot = size_t(6416) << 10, chunk_b = 512 * kMiB, min_b = 370 * slot, total = 37 * 512 * slot;
+        const std::vector<size_t> blocks(37, slot);
+        const std::vector<double> even(37, 1.0);
+        const int min_chunks = 5;  // 370 blocks, 81 in a chunk
+        for (const bool high : {true, false}) {
+            const size_t host_total = (high ? 125 : 250) * kGiB;
+            check(nemochonk_host_tier_high_cap(total, total, host_total) == high, "tier_sweep: file above / below 60 % of RAM");
+            int off = 0, short_of = 0, too_much = 0, no_preload = 0, passes_max = 0;
+            for (size_t m = 1; m * slot <= 10 * kGiB; m += m < 90 ? 1 : 7) {
+                const size_t vram = total - m * slot;
+                size_t pinned = 0, missing = 0;
+                int passes = 0;
+                nemochonk_settle_tier(total, vram, [&](size_t bank_b) {
+                    ++passes;
+                    const auto p = nemochonk_plan_host_tier(
+                        host_total - 6 * kGiB, host_total, nemochonk_tier_rank_bytes(total, bank_b, min_b, min_chunks, chunk_b, 1),
+                        total, 1, 1, min_b, chunk_b, size_t(4) << 20, high);
+                    pinned = p.want_bytes;
+                    const size_t taken = p.vram_overhead + 16 * kMiB + (pinned ? 900 * kMiB : 0);
+                    missing = nemochonk_tier_missing_bytes(blocks, expert_layer_slots(vram - taken, blocks, even, 10, 512).slots, 512);
+                    return std::pair<size_t, size_t>(pinned / chunk_b * (81 * slot), missing);
+                });
+                off += pinned == 0;
+                short_of += pinned / chunk_b * (81 * slot) < missing;
+                too_much += pinned > std::max(size_t(min_chunks) * chunk_b, missing + missing / 24 + 2 * chunk_b);
+                no_preload += !nemochonk_tier_preload(high, pinned, missing);
+                passes_max = std::max(passes_max, passes);
+            }
+            check(off == 0, "tier_sweep: the tier is never off");
+            check(short_of == 0, "tier_sweep: room for every expert that is not in VRAM");
+            check(too_much == 0, "tier_sweep: no more than the missing ones and the reserve");
+            check(no_preload == 0, "tier_sweep: the start reads the experts in");
+            check(passes_max <= 3, "tier_sweep: settles at once");
+            if (off || short_of || no_preload) std::printf("tier_sweep: off %d, short %d, no preload %d\n", off, short_of, no_preload);
+        }
+        // Layers of several sizes share pools: a missing expert takes a block of the pool's size, not of its own.
+        const std::vector<size_t> mixed = {100, 98, 95, 92, 90, 60};
+        const auto pooled = host_tier_coalesce_size_classes(mixed, kHostTierDefaultCoalesceRatio);
+        check(nemochonk_tier_missing_bytes(pooled, {8, 7, 6, 8, 5, 9}, 8) == 100 + 2 * 100 + 3 * 100 &&
+                  nemochonk_tier_missing_bytes(mixed, {8, 7, 6, 8, 5, 9}, 8) == 98 + 2 * 95 + 3 * 90,
+              "tier_missing: counted in the blocks of the tier");
+        // RAM allows less than the missing experts: stops, and does not repeat for ever.
+        int calls = 0;
+        nemochonk_settle_tier(100, 60, [&](size_t) { ++calls; return std::pair<size_t, size_t>(20, 45); });
+        check(calls == 2, "tier_settle: ends when RAM allows no more");
     }
 
     // 9. Static routing-frequency expert ranking for startup hot-VRAM pre-warming and cold-HostTier pre-population.

@@ -1257,16 +1257,48 @@ inline size_t nemochonk_cold_host_tier_target_bytes(size_t total_experts_bytes, 
 // Expert bytes the RAM tier of this rank is planned for. One GPU: the experts VRAM cannot hold plus the slack above, whatever
 // the model's size (#382: a model above 60 % of RAM was planned for all its experts, so those in VRAM were pinned again).
 // Several local ranks: all of the rank's experts, plan_host_tier() splits the RAM between the ranks by what each one misses.
-inline size_t nemochonk_tier_rank_bytes(size_t rank_experts_bytes, size_t vram_bank_bytes, size_t min_bytes,
+// plan_host_tier() keeps whole chunks and drops a tier below its minimum, so the minimum (and "all experts") is rounded up.
+inline size_t nemochonk_tier_rank_bytes(size_t rank_experts_bytes, size_t vram_bank_bytes, size_t min_bytes, int min_chunks,
                                         size_t chunk_bytes, int local_ranks) {
-    if (local_ranks > 1) return rank_experts_bytes;
+    if (local_ranks > 1 || !rank_experts_bytes || !chunk_bytes) return rank_experts_bytes;
+    const auto whole = [&](size_t b) { return (b / chunk_bytes + (b % chunk_bytes ? 1u : 0u)) * chunk_bytes; };
     const size_t cold = nemochonk_cold_host_tier_target_bytes(
         rank_experts_bytes, std::min(vram_bank_bytes, rank_experts_bytes), chunk_bytes);
-    return std::min(rank_experts_bytes, std::max(min_bytes, cold));
+    if (cold >= rank_experts_bytes) return whole(rank_experts_bytes);
+    return std::min(whole(rank_experts_bytes),
+                    std::max({whole(min_bytes), size_t(std::max(0, min_chunks)) * chunk_bytes, cold}));
+}
+
+// Bytes the RAM tier needs for the experts without a VRAM slot. `block_bytes`: one expert of each layer in the tier.
+inline size_t nemochonk_tier_missing_bytes(const std::vector<size_t> & block_bytes, const std::vector<int> & slots, int n_expert) {
+    size_t b = 0;
+    for (size_t mi = 0; mi < block_bytes.size() && mi < slots.size(); ++mi)
+        b += block_bytes[mi] * size_t(std::max(0, n_expert - slots[mi]));
+    return b;
+}
+
+// The tier takes VRAM itself (page tables, CPU lane, scratch), so the banks get less than the first estimate `bank_bytes`.
+// plan_once(bank bytes) plans tier and banks and returns {bytes the tier has room for, missing bytes}. It is repeated with what the banks
+// really hold until the tier has room for every missing expert, or the RAM allows no more.
+template <class PlanOnce>
+inline void nemochonk_settle_tier(size_t total_bytes, size_t bank_bytes, PlanOnce && plan_once) {
+    for (;;) {
+        const std::pair<size_t, size_t> got = plan_once(bank_bytes);
+        const size_t held = total_bytes - std::min(total_bytes, got.second);
+        if (!got.first || got.first >= got.second || held >= bank_bytes) return;
+        bank_bytes = held;
+    }
+}
+
+// The setting that would pin RAM when nothing is pinned, or "" when none helps (format, too little RAM). `auto_ok` / `cap_ok`:
+// the plan gives a tier with TQLLM_HOST_TIER=auto / =N.
+inline const char * nemochonk_ram_advice(HostTierEnv::Mode mode, bool wsl, bool auto_ok, bool cap_ok) {
+    if (mode != HostTierEnv::Auto && auto_ok) return " (TQLLM_HOST_TIER=auto pins RAM for them)";
+    return (mode != HostTierEnv::Auto || wsl) && cap_ok ? " (TQLLM_HOST_TIER=N pins up to N GiB of RAM for them)" : "";
 }
 
 // The start line that says how much RAM is pinned, for what, and which setting changes it.
-inline std::string nemochonk_ram_line(size_t pinned_bytes, size_t missing_bytes) {
+inline std::string nemochonk_ram_line(size_t pinned_bytes, size_t missing_bytes, const char * advice = "") {
     const auto gib = [](size_t b) {
         char t[32];
         std::snprintf(t, sizeof t, "%.1f GiB", double(b) / double(size_t(1) << 30));
@@ -1274,8 +1306,7 @@ inline std::string nemochonk_ram_line(size_t pinned_bytes, size_t missing_bytes)
     };
     if (!missing_bytes) return "RAM: nothing pinned for experts, all of them are in VRAM";
     if (!pinned_bytes)
-        return "RAM: nothing pinned for experts, the " + gib(missing_bytes) +
-               " not in VRAM are read from the file (TQLLM_HOST_TIER=auto or =N GiB pins RAM for them)";
+        return "RAM: nothing pinned for experts, the " + gib(missing_bytes) + " not in VRAM are read from the file" + advice;
     return "RAM: up to " + gib(pinned_bytes) + " pinned for the " + gib(missing_bytes) +
            " of experts not in VRAM (TQLLM_HOST_TIER=N caps it at N GiB, =off pins none)";
 }
