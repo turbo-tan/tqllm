@@ -402,6 +402,8 @@ public:
         unlink(b); where_[size_t(x.key)] = -1; x.key = -1; --resident_;
         free_push_front({b, 0});
     }
+    // pinned, or touched in the open epoch: a copy of it may still wait on the host, where a device sync does not see it
+    bool in_use(int b) const { const auto & x = blocks_.at(size_t(b)); return !x.off && (x.is_pinned() || x.used >= epoch_); }
     // blocks whose memory is handed back (the elastic part of the tier, given to a long prompt's host buffers): their
     // experts dropped, never taken until restored. The caller has drained every copy (device sync) and holds no pins.
     void retire(const std::vector<int> & bs) {

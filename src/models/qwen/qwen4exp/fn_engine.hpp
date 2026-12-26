@@ -21,6 +21,8 @@
 #include "expert_read_pool.hpp"
 #include "expert_fetch_queue.hpp"
 #include "fn_host_tier.hpp"
+#include "core/pinned_host.hpp"
+#include <thread>
 
 namespace tqllm::flashnext {
 using ColdFetchQueue=ExpertFetchQueue<std::array<ExpertPayload,3>>;
@@ -65,6 +67,8 @@ struct FnServe {
     // experts read from the GGUF on demand: the pinned host tier under the banks (decode_rules.hpp host_tier_blocks)
     std::unique_ptr<tqllm::flashnext::TierLoader> tier_loader; std::unique_ptr<tqllm::HostExpertTier> tier; char * tier_mem = nullptr;
     uint64_t tier_rows_per_token = 0, tier_kv_per_token = 0, tier_ring_half = 0;  // ring: one half of the prefill stream ring at full size  // a prompt's host bytes per token (decode_rules.hpp prompt_host_bytes)
+    tqllm::ChunkLimit tier_limit; uint64_t tier_need = 0;  // what the system refused so far; the running request's need
+    std::unique_ptr<tqllm::PinnedGiver> tier_giver; std::thread::id tier_thread;  // the thread that may take chunks from the tier
     void fit_tier(uint64_t need);  // the tier's elastic chunks to the RAM available (host_expert_tier.hpp fit_tier_chunks)
 };
 class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationStates, public tqllm::MemoryLoans {

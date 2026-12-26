@@ -1,5 +1,6 @@
 // Flash-Next model step: host prep of a chunk, the per-layer pass over a chunk or a batched step, speculative accept.
 #include "fn_model.hpp"
+#include "core/pinned_host_cuda.hpp"
 #include "debug.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -427,7 +428,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                 if (fg_has_head && (spec || greedy_head)) {
                     if (!full_graphs.head_in) full_graphs.head_in = std::make_unique<Device<__half>>(size_t(DecodeModel::FullStepGraphs::kMaxN) * h);
                     if (!full_graphs.d_verify_ids) full_graphs.d_verify_ids = std::make_unique<Device<uint32_t>>(DecodeModel::FullStepGraphs::kMaxN);
-                    if (!full_graphs.h_verify_ids) ck(cudaHostAlloc(&full_graphs.h_verify_ids, size_t(DecodeModel::FullStepGraphs::kMaxN) * sizeof(uint32_t), cudaHostAllocDefault));
+                    if (!full_graphs.h_verify_ids) ck(tqllm::pin_host(reinterpret_cast<void **>(&full_graphs.h_verify_ids), size_t(DecodeModel::FullStepGraphs::kMaxN) * sizeof(uint32_t)));
                     if (cp.head_argmax_uses_topk16()) {
                         const size_t scr_f = (tqllm_cuda::u4h_topk16_scratch_bytes(DecodeModel::FullStepGraphs::kMaxN) + 3) / 4;
                         if (!full_graphs.head_scr || full_graphs.head_scr->count < scr_f) full_graphs.head_scr = std::make_unique<Device<float>>(scr_f);
@@ -439,8 +440,8 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                 if (tree_mode) {
                     if (!full_graphs.d_par) full_graphs.d_par = std::make_unique<Device<int>>(DecodeModel::FullStepGraphs::kMaxN);
                     if (!full_graphs.d_dep) full_graphs.d_dep = std::make_unique<Device<int>>(DecodeModel::FullStepGraphs::kMaxN);
-                    if (!full_graphs.h_par) ck(cudaHostAlloc(&full_graphs.h_par, size_t(DecodeModel::FullStepGraphs::kMaxN) * sizeof(int), cudaHostAllocDefault));
-                    if (!full_graphs.h_dep) ck(cudaHostAlloc(&full_graphs.h_dep, size_t(DecodeModel::FullStepGraphs::kMaxN) * sizeof(int), cudaHostAllocDefault));
+                    if (!full_graphs.h_par) ck(tqllm::pin_host(reinterpret_cast<void **>(&full_graphs.h_par), size_t(DecodeModel::FullStepGraphs::kMaxN) * sizeof(int)));
+                    if (!full_graphs.h_dep) ck(tqllm::pin_host(reinterpret_cast<void **>(&full_graphs.h_dep), size_t(DecodeModel::FullStepGraphs::kMaxN) * sizeof(int)));
                 }
                 for (int p = 0; p < 2; ++p)
                     if (!full_graphs.pp[p] || full_graphs.pp[p]->count < size_t(DecodeModel::FullStepGraphs::kMaxN) * width)
@@ -449,7 +450,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                     (void) cp.blas();
                     self.loop_scratch.ensure(DecodeModel::FullStepGraphs::kMaxN, width, c.hc, lad->max_rank());
                     if (!full_graphs.d_think_mask) full_graphs.d_think_mask = std::make_unique<Device<uint8_t>>(DecodeModel::FullStepGraphs::kMaxN);
-                    if (!full_graphs.h_think_mask) ck(cudaHostAlloc(&full_graphs.h_think_mask, size_t(DecodeModel::FullStepGraphs::kMaxN), cudaHostAllocDefault));
+                    if (!full_graphs.h_think_mask) ck(tqllm::pin_host(reinterpret_cast<void **>(&full_graphs.h_think_mask), size_t(DecodeModel::FullStepGraphs::kMaxN)));
                 }
                 for (int sl = fg_lo; sl < fg_hi; ++sl) {
                     const int phys = self.phys_layer(sl);

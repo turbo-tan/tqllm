@@ -4,6 +4,7 @@
 #include <chrono>
 // Flash-Next layer forward (decode, verify and short prefill chunks) and the router.
 #include "debug.hpp"
+#include "core/pinned_host_cuda.hpp"
 #include "fn_model.hpp"
 #include "decode_rules.hpp"
 #include <atomic>
@@ -982,8 +983,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         const int pool_rows = cp.run.small_card ? tqllm::flashnext::kCpuPoolRows : tqllm::flashnext::kCpuPoolMaxRows;
         const bool use_cpu = cpu_pool && trunk && cpu_fmt && n <= pool_rows && (!miss_driven || cpu_budget > 0);
         if (use_cpu) {
-            if (!x_host) { ck(cudaMallocHost(reinterpret_cast<void **>(&x_host), size_t(pool_rows) * h * 4));
-                           ck(cudaMallocHost(reinterpret_cast<void **>(&cpu_out), size_t(pool_rows) * c.topk * h * 2)); }
+            if (!x_host) { ck(tqllm::pin_host(reinterpret_cast<void **>(&x_host), size_t(pool_rows) * h * 4));
+                           ck(tqllm::pin_host(reinterpret_cast<void **>(&cpu_out), size_t(pool_rows) * c.topk * h * 2)); }
             ck(cudaMemcpyAsync(x_host, mixed.p, size_t(n) * h * 4, cudaMemcpyDeviceToHost, cs));
         }
         ck(cudaEventRecord(ids_ready, cs));

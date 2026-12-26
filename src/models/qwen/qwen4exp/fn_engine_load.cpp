@@ -40,6 +40,7 @@ std::array<ExpertPayload,3> mapped_cold_payload(FnServe & f,int layer,int expert
 constexpr int kArenaRowMb = 34, kArenaRowsMax = tqllm::flashnext::kBatchRowsMax;
 void FnServe::fit_tier(uint64_t need) {
     if (!tier || !tier->chunks()) return;
+    tier_thread = std::this_thread::get_id(); tier_need = need;
     auto avail_now = [] {
         std::ifstream mi("/proc/meminfo");
         const std::string t((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
@@ -50,7 +51,7 @@ void FnServe::fit_tier(uint64_t need) {
     const int now = tqllm::fit_tier_chunks(*tier, need,
         avail_now,
         [](size_t bytes) -> char * { char * m = nullptr; if (cudaMallocHost(reinterpret_cast<void **>(&m), bytes) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; } return m; },
-        [](char * m) { if (m) ck(cudaFreeHost(m)); });
+        [](char * m) { if (m) ck(cudaFreeHost(m)); }, tier_limit.most(need));
     if (now != before)
         std::fprintf(stderr, "tqllm: host expert tier: elastic chunks %d -> %d (%.1f GB kept available)\n", before, now, need / 1e9);
 }
@@ -339,6 +340,17 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
             f.tier = std::make_unique<tqllm::HostExpertTier>(c.layers, c.experts, layer_bytes, f.tier_mem, bytes,
                 [loader](int layer, int expert, char * dst) { loader->load(layer, expert, dst); }, 8,
                 size_t(tqllm::flashnext::kHostTierChunk), chunks);
+            f.tier_giver = std::make_unique<tqllm::PinnedGiver>([&f](size_t need) -> size_t {
+                if (!f.tier || std::this_thread::get_id() != f.tier_thread) return 0;
+                if (auto & pre = DecodeModel::stage().pre; pre.valid()) pre.wait();
+                if (cudaDeviceSynchronize() != cudaSuccess) return 0;
+                const size_t given = tqllm::give_back_chunk(*f.tier, [](char * m) { ck(cudaFreeHost(m)); });
+                if (given) {
+                    f.tier_limit.refused(f.tier_need, f.tier->attached_chunks());
+                    std::fprintf(stderr, "tqllm: host expert tier: %.1f GB given back, the system refused to pin %.0f MB\n", given / 1e9, need / 1048576.0);
+                }
+                return given;
+            });
             f.tier_rows_per_token = rows_host / std::max<uint64_t>(1, context);
             f.tier_kv_per_token = attn * 2 * uint64_t(checkpoint.attention_kvheads) * uint64_t(checkpoint.attention_dim) * 2;
             f.tier_ring_half = uint64_t(c.experts) * block;  // fitted at each request start (after the MTP pack is pinned)

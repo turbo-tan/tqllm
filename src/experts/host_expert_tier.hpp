@@ -24,6 +24,8 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -137,6 +139,11 @@ public:
         char * m = chunk_mem_.at(size_t(chunk)); if (!m) return nullptr;
         for (auto & c : classes_) c->index.retire(chunk_blocks(*c, chunk));
         chunk_mem_[size_t(chunk)] = nullptr; return m;
+    }
+    // no block of the chunk is in use by the running step: with every copy drained it can be detached
+    bool chunk_idle(int chunk) const {
+        for (const auto & c : classes_) for (int b : chunk_blocks(*c, chunk)) if (c->index.in_use(b)) return false;
+        return true;
     }
     // Non-allocating teardown helper for destructors after cudaDeviceSynchronize(): returns and clears chunk pointer.
     char * release_chunk_noexcept(int chunk) noexcept {
@@ -1637,18 +1644,45 @@ private:
 
 // The tier's elastic chunks follow the RAM left available (decode_rules.hpp host_tier_keep): chunks are detached (their
 // memory freed) until `need` bytes are available, then detached chunks attached again while one more still leaves `need`.
-// The caller has drained every copy (device sync) and holds no tier pins. Returns the chunks attached.
+// The caller has drained every copy (device sync) and holds no tier pins. most: never more than this many (what
+// give_back_chunk left when the system refused pinned memory). Returns the chunks attached.
 template <class Available, class Alloc, class Free>
-inline int fit_tier_chunks(HostExpertTier & tier, uint64_t need, Available available, Alloc alloc, Free release) {
+inline int fit_tier_chunks(HostExpertTier & tier, uint64_t need, Available available, Alloc alloc, Free release, int most = std::numeric_limits<int>::max()) {
     for (int k = tier.chunks() - 1; k >= 0 && available() < need; --k)
         if (tier.attached(k)) release(tier.detach(k));
-    for (int k = 0; k < tier.chunks(); ++k) {
+    for (int k = 0; k < tier.chunks() && tier.attached_chunks() < most; ++k) {
         if (tier.attached(k)) continue;
         if (available() < need + tier.chunk_bytes()) break;
         char * m = alloc(tier.chunk_bytes()); if (!m) break;
         tier.attach(k, m);
     }
     return tier.attached_chunks();
+}
+
+// How many chunks a request starts with, from what was left when the system refused pinned memory to an earlier one. It holds for
+// requests that need as much RAM or more: after a long prompt a short one takes its chunks again.
+struct ChunkLimit {
+    std::map<uint64_t, int> left;  // a refused request's need -> chunks left then
+    int most(uint64_t need) const {
+        int n = std::numeric_limits<int>::max();
+        for (const auto & [at, k] : left) if (at <= need) n = std::min(n, k);
+        return n;
+    }
+    void refused(uint64_t need, int chunks) {
+        if (chunks >= most(need)) return;
+        left[need] = chunks;
+        std::erase_if(left, [&](const auto & x) { return x.first > need && x.second >= chunks; });
+    }
+};
+
+// The system refused pinned memory in the middle of a request: the last idle chunk goes, and the caller asks the system again
+// (part of what it wants may be free, so one at a time). A chunk with an expert the running step uses stays. The caller has
+// drained every copy. Returns the bytes given back, 0 when no chunk is left to give.
+template <class Free>
+inline size_t give_back_chunk(HostExpertTier & tier, Free release) {
+    for (int k = tier.chunks() - 1; k >= 0; --k)
+        if (tier.attached(k) && tier.chunk_idle(k)) { release(tier.detach(k)); return tier.chunk_bytes(); }
+    return 0;
 }
 
 // Fill the tier's free blocks at start (a cold tier made the first requests read every expert from the drive: .188 in a

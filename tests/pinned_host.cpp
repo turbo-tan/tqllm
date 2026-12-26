@@ -1,0 +1,121 @@
+// The system refuses pinned memory in the middle of a request (WSL 2), while the expert tier holds chunks of it: the tier gives
+// back what the buffer needs and the request goes on. The real host tier and the real pool of index keys (qsa_host_pool.hpp,
+// where 3.8.0 stopped with "out of memory"), a fake CUDA runtime with a limit, no card.
+#include "formats/kv/qsa_host_pool.hpp"
+#include "experts/host_expert_tier.hpp"
+#if __has_include("core/pinned_host.hpp")
+#include "core/pinned_host.hpp"
+#define GIVES_BACK 1
+#endif
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+constexpr size_t kMb = size_t(1) << 20;
+struct System {
+    size_t limit = 0, pinned = 0;
+    std::map<void *, size_t> live;
+    int refused = 0;
+    cudaError_t alloc(void ** p, size_t n) {
+        *p = nullptr;
+        if (pinned + n > limit) { ++refused; return cudaErrorMemoryAllocation; }
+        *p = std::malloc(n); live[*p] = n; pinned += n; return cudaSuccess;
+    }
+    void free(void * p) {
+        const auto it = live.find(p);
+        if (it == live.end()) throw std::logic_error("freed memory it never had");
+        pinned -= it->second; live.erase(it); std::free(p);
+    }
+} sys;
+int failures = 0;
+void check(bool ok, const std::string & what) { if (!ok) { std::printf("FAIL: %s\n", what.c_str()); ++failures; } }
+}  // namespace
+cudaError_t CUDARTAPI cudaHostAlloc(void ** p, size_t n, unsigned) { return sys.alloc(p, n); }
+cudaError_t CUDARTAPI cudaMallocHost(void ** p, size_t n) { return sys.alloc(p, n); }
+cudaError_t CUDARTAPI cudaFreeHost(void * p) { if (p) sys.free(p); return cudaSuccess; }
+cudaError_t CUDARTAPI cudaGetLastError(void) { return cudaSuccess; }
+const char * CUDARTAPI cudaGetErrorString(cudaError_t) { return "out of memory"; }
+
+int main() {
+    using tqllm::HostExpertTier;
+    // 64 experts of 256 KB on 2 layers, 4 MB of the tier fixed, 6 chunks of 2 MB (8 experts each)
+    const size_t expert = kMb / 4, chunk = 2 * kMb;
+    std::vector<char> base(4 * kMb);
+    HostExpertTier tier(2, 64, {expert, expert}, base.data(), base.size(), [&](int l, int e, char * d) { std::memset(d, l * 64 + e, expert); }, 2, chunk, 6);
+    const std::function<void()> no_fence = [] {};  // the fake copies are done at once
+#if GIVES_BACK
+    tqllm::ChunkLimit limit;
+#endif
+    const auto pin = [](size_t n) -> char * { void * p = nullptr; return cudaMallocHost(&p, n) == cudaSuccess ? static_cast<char *>(p) : nullptr; };
+    const auto unpin = [](char * p) { (void) cudaFreeHost(p); };
+    const auto plenty = [] { return uint64_t(1) << 40; };
+    uint64_t need = 100;  // the running request's
+    const auto fit = [&] {
+#if GIVES_BACK
+        return tqllm::fit_tier_chunks(tier, need, plenty, pin, unpin, limit.most(need));
+#else
+        return tqllm::fit_tier_chunks(tier, need, plenty, pin, unpin);
+#endif
+    };
+#if GIVES_BACK
+    auto giver = std::make_unique<tqllm::PinnedGiver>([&](size_t) {
+        const size_t n = tqllm::give_back_chunk(tier, unpin); if (n) limit.refused(need, tier.attached_chunks()); return n; });
+#endif
+    auto & pool = tqllm_cuda::qsa_host_pool();
+    const auto request = [&](size_t bytes) -> std::string {  // "" when it got its buffer
+        try { float * p = pool.alloc(bytes); std::memset(p, 1, bytes); pool.put(p); pool.clear(); return ""; }
+        catch (const std::exception & e) { return e.what(); }
+    };
+
+    // the limit ends under the fifth chunk: the tier takes what there is, as in 3.8.0
+    sys.limit = 9 * kMb;
+    check(fit() == 4 && sys.pinned == 8 * kMb, "the tier takes every chunk the system gives it");
+    std::vector<int> ids{1, 2, 3, 40, 41, 63};
+    tier.ensure(1, ids, no_fence); tier.unpin_all(); (void) tier.mark();  // mark: the step has submitted its copies
+
+    check(request(kMb / 2).empty() && tier.attached_chunks() == 4, "a buffer that fits takes nothing from the tier");
+    const std::string first = request(2 * kMb);
+    check(first.empty(), "the refused buffer gets its memory and the request goes on, got: " + first);
+#if GIVES_BACK
+    check(tier.attached_chunks() == 3, "only as many chunks go as the buffer needs");
+    check(fit() == 3, "the next request does not take them again");
+    need = 50; check(fit() == 4, "a smaller request takes its chunk back"); need = 100; check(limit.most(100) == 3 && limit.most(999) == 3 && limit.most(99) > 6, "the limit holds from the refused size on");
+    check(request(5 * kMb).empty() && tier.attached_chunks() == 2, "a larger buffer takes more, one chunk here");
+
+    // the experts are still right: held ones by content, dropped ones read again
+    tier.ensure(1, ids, no_fence);
+    for (int id : ids) { const char * p = tier.find(1, id); check(p && p[0] == char(64 + id) && p[expert - 1] == char(64 + id), "expert " + std::to_string(id) + " after the give-back"); }
+    tier.unpin_all(); (void) tier.mark();
+
+    // every block in use by the running step: nothing goes, the request ends with a clear text
+    std::vector<int> all(size_t(tier.blocks())); for (size_t i = 0; i < all.size(); ++i) all[i] = int(i);
+    tier.ensure(0, all, no_fence);
+    const std::string busy = request(8 * kMb);
+    check(busy.rfind("out of memory", 0) == 0 && tier.attached_chunks() == 2, "a chunk in use stays, got: " + busy);
+    tier.unpin_all();  // no pins, but the step's copies may still wait on the host
+    check(!request(8 * kMb).empty() && tier.attached_chunks() == 2, "a chunk touched in the open step stays");
+    for (int i : all) { const char * p = tier.find(0, i); check(p && p[0] == char(i), "expert " + std::to_string(i) + " of the running step"); }
+    (void) tier.mark();
+
+    // more than all chunks together: refused for good, and the next request is served
+    const std::string none = request(10 * kMb);
+    check(none.rfind("out of memory", 0) == 0 && none.find(" 10 MB") != none.npos && none.find("--context") != none.npos, "the text names the size and what to do, got: " + none);
+    check(tier.attached_chunks() == 0, "every chunk went before it gave up");
+    check(request(8 * kMb).empty() && fit() == 0, "the next request is served without chunks");
+    tier.ensure(1, ids, no_fence); check(tier.find(1, 63) && tier.find(1, 63)[0] == char(127), "the fixed part of the tier still works"); tier.unpin_all();
+    giver.reset();
+    check(tqllm::PinnedGiver::give_back(1) == 0, "the giver is gone with its owner");
+    for (bool wsl : {false, true}) check((tqllm::pin_refused_text(1000, wsl).find("WSL") != std::string::npos) == wsl && tqllm::pin_refused_text(1000, wsl).find(" 1 MB") != std::string::npos, "WSL is named only there, the size is never 0");
+#endif
+    for (int k = 0; k < tier.chunks(); ++k) if (tier.attached(k)) unpin(tier.detach(k));
+    check(sys.pinned == 0, "all pinned memory came back");
+    std::puts(failures ? "pinned_host: FAILED" : "pinned_host: ok");
+    return failures ? 1 : 0;
+}

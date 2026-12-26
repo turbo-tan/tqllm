@@ -1,5 +1,6 @@
 // Exact sampling through the screened LM head: kernels and rounds (head_sampler.hpp).
 #include "head_sampler.hpp"
+#include "core/pinned_host_cuda.hpp"
 #include "dev_alloc.cuh"
 #include "debug.hpp"
 #include <algorithm>
@@ -369,7 +370,7 @@ void HeadSampler::init(int rows, int k, int max_cols, FirstPass fp, const void *
     full_ = static_cast<float *>(dalloc(size_t(rows) * 4));
     const size_t hb = size_t(max_cols) * (16 * 4 + 16 * 4 + 4 * 4 + 4) + sizeof(Req) * kMaxReq + size_t(kMaxReq) * kW * 8 +
                       size_t(kMaxReq) * (4 + 16) + size_t(rows) * 4 + 256;
-    ck(cudaHostAlloc(&hbuf_, hb, cudaHostAllocPortable));
+    ck(tqllm::pin_host(reinterpret_cast<void **>(&hbuf_), hb, false, cudaHostAllocPortable));
     char * h = static_cast<char *>(hbuf_);
     auto take = [&](size_t n) { char * p = h; h += (n + 15) / 16 * 16; return p; };
     h_ids16_ = reinterpret_cast<uint32_t *>(take(size_t(max_cols) * 64));

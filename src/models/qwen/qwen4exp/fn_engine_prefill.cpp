@@ -1550,7 +1550,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             if (need_mtp && tqllm::flashnext::prefill_residuals_on_host(head, chunk) && f_.res_host_cap < size_t(P) * W) {
                 if (f_.res_host) ck(cudaFreeHost(f_.res_host));
                 f_.res_host = nullptr; f_.res_host_cap = 0;
-                ck(cudaMallocHost(reinterpret_cast<void **>(&f_.res_host), size_t(P) * W * sizeof(float)));
+                ck(tqllm::pin_host(reinterpret_cast<void **>(&f_.res_host), size_t(P) * W * sizeof(float)));
                 f_.res_host_cap = size_t(P) * W;
             }
         }

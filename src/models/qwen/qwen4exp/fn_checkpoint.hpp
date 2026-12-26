@@ -5,6 +5,7 @@
 #include "memory_plan.hpp"
 #include "prefill_plan.hpp"
 #include "device_caps.hpp"
+#include "core/pinned_host_cuda.hpp"
 #include "fn_runtime.hpp"
 #include "fp8_gemm.cuh"
 #include "volta_gemv.hpp"
@@ -143,7 +144,7 @@ public:
         auto & r = *it->second; Parked pk; size_t total = 0;
         ck(cudaDeviceSynchronize());
         for (auto & buf : r.mem) {
-            const size_t n = buf->count; char * h = nullptr; ck(cudaMallocHost(reinterpret_cast<void **>(&h), n));
+            const size_t n = buf->count; char * h = nullptr; ck(tqllm::pin_host(reinterpret_cast<void **>(&h), n));
             ck(cudaMemcpy(h, buf->p, n, cudaMemcpyDeviceToHost));
             pk.host.push_back(h); pk.bytes.push_back(n); pk.old.push_back(buf->p); total += n;
         }

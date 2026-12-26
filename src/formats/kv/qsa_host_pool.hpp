@@ -6,6 +6,7 @@
 #include <string>
 #include "device_free.hpp"
 #include "host_slab_pool.hpp"
+#include "pinned_host.hpp"
 
 namespace tqllm_cuda {
 
@@ -16,9 +17,9 @@ struct QsaHostPool {
         : pool(
               [](size_t need) -> float * {
                   float * p = nullptr;
-                  const cudaError_t e = cudaHostAlloc(reinterpret_cast<void **>(&p), need, cudaHostAllocMapped);
-                  if (e != cudaSuccess) {
-                      throw std::runtime_error(std::string(cudaGetErrorString(e)) + " (qsa_host_pool.hpp)");
+                  if (!tqllm::pin_or_give_back(need, [&] { return cudaHostAlloc(reinterpret_cast<void **>(&p), need, cudaHostAllocMapped) == cudaSuccess; })) {
+                      (void) cudaGetLastError();
+                      throw std::runtime_error(tqllm::pin_refused_text(need, tqllm::is_wsl()));
                   }
                   return p;
               },

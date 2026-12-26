@@ -1,3 +1,4 @@
+#include "core/pinned_host.hpp"
 #include "dev_alloc.cuh"
 #include "kv_store.hpp"
 
@@ -42,7 +43,7 @@ struct CudaKvMemory : KvMemory {
     void device_free(void * p) override { tqllm_cuda::dev_free(p); }
     void * host_alloc(size_t n) override {
         void * p = nullptr;
-        if (cudaHostAlloc(&p, n, cudaHostAllocPortable) != cudaSuccess) {
+        if (!tqllm::pin_or_give_back(n, [&] { return cudaHostAlloc(&p, n, cudaHostAllocPortable) == cudaSuccess; })) {
             cudaGetLastError();
             return nullptr;
         }
@@ -83,7 +84,11 @@ struct CudaKvMemory : KvMemory {
         --it;
         const CUmemAllocationProp p = prop(where);
         CUmemGenericAllocationHandle h;
-        if (cuMemCreate(&h, n, &p, 0) != CUDA_SUCCESS) return false;
+        CUresult e = CUDA_SUCCESS;
+        // host pages are pinned: when the system has no more, a cache of experts gives some back (a tier that is not supported is not asked for)
+        do e = cuMemCreate(&h, n, &p, 0);
+        while (e == CUDA_ERROR_OUT_OF_MEMORY && where == KvTier::host && tqllm::PinnedGiver::give_back(n));
+        if (e != CUDA_SUCCESS) return false;
         if (cuMemMap(a, n, 0, h, 0) != CUDA_SUCCESS) {
             cuMemRelease(h);
             return false;

@@ -1,4 +1,5 @@
 #include "device_free_cuda.hpp"
+#include "core/pinned_host_cuda.hpp"
 #include "dflash2_drafter.hpp"
 
 #include "dequant.hpp"
@@ -175,7 +176,7 @@ void * Dflash2Drafter::host_pin(void *& ptr, size_t & cap, size_t bytes) {
         if (ptr) ck(cudaFreeHost(ptr));
         ptr = nullptr;
         cap = 0;
-        ck(cudaMallocHost(&ptr, std::max<size_t>(bytes, 256)));
+        ck(tqllm::pin_host(&ptr, std::max<size_t>(bytes, 256)));
         cap = std::max<size_t>(bytes, 256);
     }
     return ptr;
@@ -335,7 +336,7 @@ Dflash2Drafter::Dflash2Drafter(const std::string & path, int target_hidden, int 
     tree_dev_ = static_cast<Dflash2TreeDraft *>(dev(sizeof(Dflash2TreeDraft)));
     topk_scratch_bytes_ = std::max(size_t(B) * 64 * 16 * 8, tqllm_cuda::u4h_topk16_scratch_bytes(B));
     topk_scratch_ = dev(topk_scratch_bytes_); pos_ = static_cast<int *>(dev(2 * sizeof(int)));
-    ck(cudaMallocHost(reinterpret_cast<void **>(&h_io_), sizeof(PinnedIo)));
+    ck(tqllm::pin_host(reinterpret_cast<void **>(&h_io_), sizeof(PinnedIo)));
 }
 
 void Dflash2Drafter::mm(const Mat & m, const __nv_bfloat16 * x, __nv_bfloat16 * y, int n) {
@@ -680,10 +681,10 @@ bool Dflash2Drafter::enable_tp2(const std::string & path, int dev0, int dev1, cu
         ck(cudaSetDevice(dev0));
         for (int r = 0; r < 2; ++r) {
             for (int p = 0; p < 2; ++p) {
-                ck(cudaHostAlloc(&h_tp_ar_[r][p], bh, map_flags));
+                ck(tqllm::pin_host(reinterpret_cast<void **>(&h_tp_ar_[r][p]), bh, false, map_flags));
             }
         }
-        ck(cudaHostAlloc(&h_tp_inj_, inj_max_tok * size_t(H) * sizeof(__nv_bfloat16), map_flags));
+        ck(tqllm::pin_host(reinterpret_cast<void **>(&h_tp_inj_), inj_max_tok * size_t(H) * sizeof(__nv_bfloat16), false, map_flags));
         for (int p = 0; p < 2; ++p) {
             ck(cudaHostGetDevicePointer(reinterpret_cast<void **>(&tp0_map_self_[p]), h_tp_ar_[0][p], 0));
             ck(cudaHostGetDevicePointer(reinterpret_cast<void **>(const_cast<__nv_bfloat16 **>(&tp0_map_peer_[p])), h_tp_ar_[1][p], 0));

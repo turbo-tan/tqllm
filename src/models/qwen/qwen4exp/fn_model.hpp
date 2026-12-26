@@ -8,6 +8,7 @@
 #include "fn_cpu_experts.hpp"
 #include "../../../core/tp_comm.hpp"
 #include "graph_runner.hpp"
+#include "core/pinned_host_cuda.hpp"
 #include "dflash_kernels.cuh"
 #include "cpu_pool.hpp"
 #include <atomic>
@@ -335,7 +336,7 @@ struct DecodeModel {
         }
         void ensure_step_in() {
             if (!d_step_in) d_step_in = std::make_unique<Device<int>>(kStepInInts);
-            if (!h_step_in) ck(cudaHostAlloc(&h_step_in, size_t(kStepInInts) * sizeof(int), cudaHostAllocDefault));
+            if (!h_step_in) ck(tqllm::pin_host(reinterpret_cast<void **>(&h_step_in), size_t(kStepInInts) * sizeof(int)));
         }
         int * dpos_ptr() const { return d_step_in ? d_step_in->p : nullptr; }
         int * d_ple_meta_ptr() const { return d_step_in ? d_step_in->p + 1 : nullptr; }

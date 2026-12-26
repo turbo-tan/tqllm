@@ -1021,12 +1021,12 @@ void MixedExpertCache::reserve_staging(int min_cap) {
     if (grow_host) {
         if (s.staging) cudaFreeHost(s.staging);
         s.staging = nullptr; s.staging_bytes = 0;
-        checked(cudaMallocHost(reinterpret_cast<void **>(&s.staging), need)); s.staging_bytes = need;
+        checked(pin_host(reinterpret_cast<void **>(&s.staging), need)); s.staging_bytes = need;
     }
     if (grow_alt) {
         if (s.staging_alt) cudaFreeHost(s.staging_alt);
         s.staging_alt = nullptr; s.staging_alt_bytes = 0;
-        checked(cudaMallocHost(reinterpret_cast<void **>(&s.staging_alt), need)); s.staging_alt_bytes = need;
+        checked(pin_host(reinterpret_cast<void **>(&s.staging_alt), need)); s.staging_alt_bytes = need;
     }
     if (grow_dev) {
         if (s.device_staging) { cudaFree(s.device_staging); s.device_staging = nullptr; s.device_staging_bytes = 0; }
