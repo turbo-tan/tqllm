@@ -3,6 +3,7 @@
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
 #include "expert_bank_plan.hpp"
+#include "host_pinned_chunk.hpp"
 #include "os_file.hpp"
 #include "quant_kernels.cuh"
 #include "stacked_experts.hpp"
@@ -478,10 +479,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 std::max(min_bytes,
                          nemochonk_cold_host_tier_target_bytes(total_all_experts_b, est_bank_b, tier_chunk_b)));
         }
-        const size_t kPtBytesPerGib =
-            (nemochonk_linux_thp_available() && host_ram_bytes() > (size_t(32) << 30))
-                ? (size_t(2) << 20)   // 2 MiB THP + cudaHostRegister (~1.94 MiB/GiB)
-                : (size_t(4) << 20);
+        const size_t kPtBytesPerGib = host_pinned_pt_bytes_per_gib(uint64_t(host_avail));
         ht_plan = nemochonk_plan_host_tier(host_avail, host_ram_bytes(), tier_rank_b, model_all_experts_b,
                                            local_ranks, world_ranks, min_bytes, tier_chunk_b, kPtBytesPerGib,
                                            high_ht_cap, ht_env, is_wsl(), rank_tier_w, total_tier_w, direct_io_ok);
@@ -931,7 +929,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             use_deficit_class_weights ? cfg.n_expert : 0,
             use_deficit_class_weights ? tier_vram_slots : std::vector<int>{},
             max_tier_class_ratio, tier_cap_chunks);
-        host_tier_chunk_mmap_bytes.assign(size_t(tier_meta_chunks), 0u);
+        host_tier_chunks.assign(size_t(tier_meta_chunks));
         host_tier->set_reader_low_priority(cpu_threads > 0);
         host_tier->set_part_loader(n_parts, std::move(load_part_fn));
         if (use_col_down) {

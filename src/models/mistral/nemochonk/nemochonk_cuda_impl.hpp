@@ -3,6 +3,7 @@
 #include "bank_owner.hpp"
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
+#include "host_pinned_chunk_cuda.hpp"
 #include "host_staging.hpp"
 #include "engine.hpp"
 #include "fp8_gemm.cuh"
@@ -43,10 +44,6 @@
 #include <vector>
 
 namespace tqllm {
-
-bool nemochonk_linux_thp_available() noexcept;
-void * nemochonk_mmap_host_chunk(size_t bytes, bool align_2m, size_t & mapped_bytes) noexcept;
-void nemochonk_munmap_host_chunk(void * ptr, size_t mapped_bytes) noexcept;
 
 inline constexpr int kNemoChonkIdxChunk = 32;  // max rows in dsa_idx_scores (caps 400K scratch to 51 MiB)
 inline constexpr int kNemoChonkVerifyMax = 8;
@@ -787,7 +784,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     }
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;
-    std::vector<size_t> host_tier_chunk_mmap_bytes;  // >0 iff chunk k was allocated with mmap + cudaHostRegister
+    HostPinnedChunkTable host_tier_chunks;
     char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp = true,
                                  size_t avail_hint = 0, size_t total_hint = 0) noexcept;
     void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept;

@@ -9,6 +9,7 @@
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
 #include "expert_bank_plan.hpp"
+#include "host_pinned_chunk_cuda.hpp"
 #include "host_tier_speeds.hpp"
 #include "os_file.hpp"
 #include "quant_kernels.cuh"
@@ -19,16 +20,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <thread>
 #include <tuple>
-#if defined(__linux__)
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
 
 namespace tqllm {
 namespace {
@@ -333,131 +329,13 @@ Ds41Cuda::~Ds41Cuda() {
     }
 }
 
-namespace {
-
-void * ds41_mmap_host_chunk(size_t bytes, bool align_2m, size_t & mapped_bytes) noexcept {
-    mapped_bytes = 0;
-#if defined(__linux__)
-    constexpr size_t kThpAlign = size_t(2) << 20;
-    const long raw_ps = sysconf(_SC_PAGESIZE);
-    const size_t page_sz = (raw_ps > 0) ? size_t(raw_ps) : size_t(4096);
-    const size_t align = align_2m ? std::max(kThpAlign, page_sz) : page_sz;
-    if (bytes == 0 || bytes > std::numeric_limits<size_t>::max() - (2u * align)) return nullptr;
-    const size_t aligned_b = (bytes + align - 1u) & ~(align - 1u);
-    void * raw = mmap(nullptr, aligned_b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED) return nullptr;
-    if (!align_2m || (reinterpret_cast<uintptr_t>(raw) & (align - 1u)) == 0) {
-        mapped_bytes = aligned_b;
-        return raw;
-    }
-    (void) munmap(raw, aligned_b);
-    const size_t total = aligned_b + align;
-    raw = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED) return nullptr;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(raw);
-    const uintptr_t aligned = (base + align - 1u) & ~(align - 1u);
-    const size_t head = size_t(aligned - base);
-    const size_t tail = align - head;
-    if (head > 0) (void) munmap(raw, head);
-    if (tail > 0) (void) munmap(reinterpret_cast<void *>(aligned + aligned_b), tail);
-    mapped_bytes = aligned_b;
-    return reinterpret_cast<void *>(aligned);
-#else
-    (void) bytes;
-    (void) align_2m;
-    return nullptr;
-#endif
-}
-
-void ds41_munmap_host_chunk(void * ptr, size_t mapped_bytes) noexcept {
-#if defined(__linux__)
-    if (ptr && mapped_bytes > 0) (void) munmap(ptr, mapped_bytes);
-#else
-    (void) ptr;
-    (void) mapped_bytes;
-#endif
-}
-
-bool ds41_linux_thp_available() noexcept {
-#if defined(__linux__)
-    static const bool enabled = []() noexcept -> bool {
-        try {
-            std::ifstream f("/sys/kernel/mm/transparent_hugepage/enabled");
-            std::string s;
-            if (!f || !std::getline(f, s)) return false;
-            return s.find("[never]") == std::string::npos;
-        } catch (...) {
-            return false;
-        }
-    }();
-    return enabled;
-#else
-    return false;
-#endif
-}
-
-}  // namespace
-
-char * Ds41Cuda::alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp) noexcept {
-    if (chunk_idx < 0 || bytes == 0) return nullptr;
-    if (size_t(chunk_idx) >= host_tier_chunk_mmap_bytes.size()) {
-        try { host_tier_chunk_mmap_bytes.resize(size_t(chunk_idx) + 1u, 0u); } catch (...) { return nullptr; }
-    }
-    host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = 0u;
-#if defined(__linux__)
-    constexpr size_t kThpAlign = size_t(2) << 20;
-    bool want_thp = false;
-    if (allow_thp && ds41_linux_thp_available() && bytes >= kThpAlign && host_ram_bytes() > (size_t(32) << 30)) {
-        try {
-            const size_t min_avail = host_tier_plan.reserve_bytes + bytes + (size_t(12) << 30);
-            want_thp = host_available_ram_bytes() >= min_avail;
-        } catch (...) {
-            want_thp = false;
-        }
-    }
-    // Back Linux HostTier chunks with anonymous mmap + cudaHostRegister(cudaHostRegisterPortable) so
-    // multi-GPU processes never hit CUDA's cudaMallocHost UVA aperture limit and free_host_tier_chunk()
-    // returns physical RAM synchronously via munmap().
-    size_t mapped_b = 0;
-    if (void * p = ds41_mmap_host_chunk(bytes, want_thp, mapped_b); p && mapped_b > 0) {
-        if (want_thp) {
-            (void) madvise(p, mapped_b, MADV_HUGEPAGE);
-            auto * cp = static_cast<volatile char *>(p);
-            for (size_t off = 0; off < mapped_b; off += kThpAlign) cp[off] = 0;
-        }
-        if (cudaHostRegister(p, mapped_b, cudaHostRegisterPortable) == cudaSuccess) {
-            host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = mapped_b;
-            return static_cast<char *>(p);
-        }
-        (void) cudaGetLastError();
-        ds41_munmap_host_chunk(p, mapped_b);
-    }
-#else
-    (void) allow_thp;
-#endif
-    char * m = nullptr;
-    if (cudaMallocHost(reinterpret_cast<void **>(&m), bytes) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return nullptr;
-    }
-    return m;
+char * Ds41Cuda::alloc_host_tier_chunk(int chunk_idx, size_t bytes, size_t reserve_b, bool allow_thp,
+                                       size_t avail_hint, size_t total_hint) noexcept {
+    return host_tier_chunks.alloc(chunk_idx, bytes, reserve_b, allow_thp, avail_hint, total_hint);
 }
 
 void Ds41Cuda::free_host_tier_chunk(int chunk_idx, char * ptr) noexcept {
-    if (!ptr) return;
-    const size_t mapped_b =
-        (chunk_idx >= 0 && size_t(chunk_idx) < host_tier_chunk_mmap_bytes.size())
-            ? host_tier_chunk_mmap_bytes[size_t(chunk_idx)]
-            : 0u;
-    if (mapped_b > 0) {
-        host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = 0u;
-        (void) cudaHostUnregister(ptr);
-        (void) cudaGetLastError();
-        ds41_munmap_host_chunk(ptr, mapped_b);
-    } else {
-        (void) cudaFreeHost(ptr);
-        (void) cudaGetLastError();
-    }
+    host_tier_chunks.free(chunk_idx, ptr);
 }
 
 void Ds41Cuda::TiledExpertsGuard::set(bool v) {
@@ -1157,11 +1035,11 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
     const uint64_t need = uint64_t(host_tier_plan.reserve_bytes) + extra;
     const uint64_t local_ranks = uint64_t(std::max(1, tp ? tp->local_ranks() : 1));
     auto avail_now = [] { return uint64_t(host_available_ram_bytes()); };
+    const bool first_fit = !host_tier_fitted_once;
     const int before = host_tier->attached_chunks();
     const uint64_t cur_avail = avail_now();
     // Apply per-rank headroom on initial fit (covering lazy Engram/staging/graph allocations so normal
     // first-request growth never triggers swap or a mid-run detach) and wide hysteresis on later re-attaches.
-    const bool first_fit = !host_tier_fitted_once;
     const uint64_t lazy_host_b = first_fit ? (uint64_t(engram.cache_bytes()) + pf_nvme_ring_plan_bytes()) : 0u;
     const uint64_t attach_margin = ds41_host_tier_fit_margin(chunk_b, local_ranks, lazy_host_b, first_fit);
     const uint64_t fit_need = need + attach_margin;
@@ -1185,8 +1063,8 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         throw std::runtime_error("deepseek41: CUDA stream drain failed before fitting host expert tier");
     }
     if (host_tier_enabled_in_bank) {
-        bank->set_host_tier(nullptr);
         host_tier_enabled_in_bank = false;
+        bank->set_host_tier(nullptr);
     }
     ds41_check(cudaDeviceSynchronize(), "draining CUDA before fitting host expert tier");
     host_tier->complete(host_tier->mark() + 1);
@@ -1203,18 +1081,28 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         }
         now = host_tier->attached_chunks();
     } else {
-        const bool model_exceeds_ram =
-            host_ram_bytes() > 0 && std::max(host_tier_model_experts_b, host_tier_model_total_b) > host_ram_bytes();
-        if (first_fit && model_exceeds_ram) {
+        if (first_fit) {
             for (const auto & m : maps) {
                 if (m) (void) m->discard_pages();
             }
         }
+        size_t unbuilt_bank_b = 0;
+        for (size_t ll = 0; ll < local.size(); ++ll) {
+            if (!layer_slot_bytes[ll] || bank->bank_ready(int(ll))) continue;
+            unbuilt_bank_b += size_t(layer_planned_slots[ll]) * layer_slot_bytes[ll];
+        }
+        const size_t vram_floor = (unbuilt_bank_b <= std::numeric_limits<size_t>::max() - kDs41MinDecodeReserve)
+                                      ? (unbuilt_bank_b + kDs41MinDecodeReserve)
+                                      : std::numeric_limits<size_t>::max();
+        const size_t total_b = host_ram_bytes();
         int added = 0;
         for (int k = 0; k < cap_chunks && added < target_add; ++k) {
             if (host_tier->attached(k)) continue;
-            if (avail_now() < fit_need + chunk_b) break;
-            char *m = alloc_host_tier_chunk(k, host_tier->chunk_bytes(), /*allow_thp=*/false);
+            const uint64_t cur_a = avail_now();
+            if (cur_a < chunk_b || cur_a - chunk_b < fit_need) break;
+            if (device_free_bytes() <= vram_floor) break;
+            char *m = alloc_host_tier_chunk(k, host_tier->chunk_bytes(), size_t(fit_need),
+                                            /*allow_thp=*/first_fit, size_t(cur_a), total_b);
             if (!m) break;
             try {
                 host_tier->attach(k, m);
