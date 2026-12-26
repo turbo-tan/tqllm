@@ -392,7 +392,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
             for (int l = 0; l < c.layers; ++l) f.tier_owned[size_t(l)] = !run.split || run.lr.owns(uint32_t(l));
             f.tier = std::make_unique<tqllm::HostExpertTier>(c.layers, c.experts, layer_bytes, f.tier_mem, bytes,
                 [loader](int layer, int expert, char * dst) { loader->load(layer, expert, dst); }, 8,
-                chunk, f.tier_fixed + chunks, 0, {}, 1.0, f.tier_fixed);
+                chunk, f.tier_fixed + chunks, 0, std::vector<int>{}, 1.0, f.tier_fixed);
             f.tier_thread = std::this_thread::get_id();
             f.tier_giver = std::make_unique<tqllm::PinnedGiver>([&f](size_t need) -> size_t {
                 if (!f.tier || std::this_thread::get_id() != f.tier_thread) return 0;
