@@ -20,11 +20,11 @@ void hf_map_qwen35(const HfFolder & h, GgufFile & f) {
     const std::string A = "qwen35.";
     auto key = [&](const std::string & k, double v) { f.kv[A + k].num = v; };
     const Json & c = h.config();
-    const int L = int(h.num("num_hidden_layers"));
-    const int mtp = c.get("mtp_num_hidden_layers") ? int(h.num("mtp_num_hidden_layers")) : 0;
-    const uint64_t kh = uint64_t(h.num("linear_num_key_heads")), vh = uint64_t(h.num("linear_num_value_heads"));
-    const uint64_t vd = uint64_t(h.num("linear_value_head_dim")), kd = uint64_t(h.num("linear_key_head_dim"));
-    const uint64_t vocab = uint64_t(h.num("vocab_size"));
+    const int L = h.count("num_hidden_layers");
+    const int mtp = c.get("mtp_num_hidden_layers") ? h.count("mtp_num_hidden_layers") : 0;
+    const uint64_t kh = h.count("linear_num_key_heads", 1), vh = h.count("linear_num_value_heads");
+    const uint64_t vd = h.count("linear_value_head_dim", 1), kd = h.count("linear_key_head_dim", 1);
+    const uint64_t vocab = h.count("vocab_size");
     f.kv["general.name"].str = "Qwen3.8-27B";
     key("block_count", L + mtp);
     key("nextn_predict_layers", mtp);
@@ -41,19 +41,23 @@ void hf_map_qwen35(const HfFolder & h, GgufFile & f) {
     key("ssm.group_count", double(kh));
     key("ssm.time_step_rank", double(vh));
     key("ssm.inner_size", double(vh * vd));
-    key("full_attention_interval", h.num("full_attention_interval"));
+    const int interval = h.count("full_attention_interval", 1);  // a divisor, also when layer_types is given
+    key("full_attention_interval", interval);
     const Json * rope = h.section("rope_parameters");
     if (!rope) throw std::runtime_error("hf: qwen3_5 without rope_parameters");
-    key("rope.freq_base", rope->get("rope_theta")->num);
-    key("rope.dimension_count", std::floor(h.num("head_dim") * rope->get("partial_rotary_factor")->num));
+    const Json * theta = rope->get("rope_theta"), * part = rope->get("partial_rotary_factor"), * msec = rope->get("mrope_section");
+    if (!theta || !part || !msec) throw std::runtime_error("hf: qwen3_5 rope_parameters needs rope_theta, partial_rotary_factor and mrope_section");
+    key("rope.freq_base", hf_number(*theta, "rope_theta"));
+    key("rope.dimension_count", std::floor(h.num("head_dim") * hf_number(*part, "partial_rotary_factor")));
     std::vector<double> sections;
-    for (const auto & v : rope->get("mrope_section")->arr) sections.push_back(v.num);
+    for (const auto & v : msec->arr) sections.push_back(hf_number(v, "mrope_section"));
     while (sections.size() < 4) sections.push_back(0);
     f.kv[A + "rope.dimension_sections"].arr = sections;
     h.tokenizer(f, "qwen35", vocab);
 
     const Json * types = c.get("layer_types");
-    auto full = [&](int l) { return types ? types->arr[size_t(l)].str == "full_attention" : (l + 1) % int(h.num("full_attention_interval")) == 0; };
+    if (types && types->arr.size() < size_t(L)) throw std::runtime_error("hf: qwen3_5 layer_types does not cover the trunk");
+    auto full = [&](int l) { return types ? types->arr[size_t(l)].str == "full_attention" : (l + 1) % interval == 0; };
     HfBlockOrder heads;  // result head j (tiled: j = r * kh + g) is stored head g * (vh / kh) + r
     for (uint64_t j = 0; j < vh; ++j) heads.order.push_back(uint32_t((j % kh) * (vh / kh) + j / kh));
     auto order = [&](uint64_t block, uint64_t offset) { HfBlockOrder o = heads; o.block = block; o.offset = offset; return o; };
@@ -61,7 +65,7 @@ void hf_map_qwen35(const HfFolder & h, GgufFile & f) {
 
     auto & T = f.tensors;
     const std::string P = "model.language_model.";
-    auto vec = [&](const std::string & n) { return h.values(n, GGML_F32, {h.at(n).shape[0]}); };
+    auto vec = [&](const std::string & n) { return h.values(n, GGML_F32, {hf_dim(h.at(n), 0)}); };
     T["token_embd.weight"] = h.plain(P + "embed_tokens.weight");
     T["output_norm.weight"] = h.norm(P + "norm.weight", true);
     T["output.weight"] = h.matrix("lm_head");
@@ -93,7 +97,7 @@ void hf_map_qwen35(const HfFolder & h, GgufFile & f) {
         T[d + "ssm_a"] = h.values(la + "A_log", GGML_F32, {vh}, neg_exp, order(1, 0));
         T[d + "ssm_dt.bias"] = h.values(la + "dt_bias", GGML_F32, {vh}, nullptr, order(1, 0));
         const auto & conv = h.at(la + "conv1d.weight");
-        T[d + "ssm_conv1d.weight"] = h.values(la + "conv1d.weight", GGML_F32, {conv.shape[0], conv.shape.back()}, nullptr, order(vd, qk));
+        T[d + "ssm_conv1d.weight"] = h.values(la + "conv1d.weight", GGML_F32, {hf_dim(conv, 0), hf_dim(conv, conv.shape.size() - 1)}, nullptr, order(vd, qk));
         T[d + "ssm_norm.weight"] = vec(la + "norm.weight");
     }
     if (mtp && (h.has("mtp.fc.trellis") || h.has("mtp.fc.weight"))) {  // the MTP block, blk.<layers>

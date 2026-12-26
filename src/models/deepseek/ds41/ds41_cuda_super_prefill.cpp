@@ -562,6 +562,65 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         int dev_id = 0;
         ds41_check(cudaGetDevice(&dev_id), "querying CUDA device");
         CopyFence wi0_routed;
+        struct SpanEma {
+            std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> t0, t1;
+            bool start_ok = false;
+            bool recorded = false;
+            int pending_tokens = 0;
+            double ema_ms_per_tok = 0.0;
+            void init() {
+                if (t0 && t1) return;
+                cudaEvent_t e0 = nullptr, e1 = nullptr;
+                if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+                    t0.reset(e0);
+                    t1.reset(e1);
+                } else {
+                    if (e0) (void)cudaEventDestroy(e0);
+                    if (e1) (void)cudaEventDestroy(e1);
+                    (void)cudaGetLastError();
+                }
+            }
+            void begin(cudaStream_t st, int n_tok) noexcept {
+                start_ok = false;
+                pending_tokens = std::max(1, n_tok);
+                if (!t0 || !t1) return;
+                if (cudaEventRecord(t0.get(), st) == cudaSuccess) start_ok = true;
+                else (void)cudaGetLastError();
+            }
+            void end(cudaStream_t st) noexcept {
+                recorded = false;
+                if (!start_ok || !t0 || !t1) return;
+                start_ok = false;
+                if (cudaEventRecord(t1.get(), st) == cudaSuccess) recorded = true;
+                else (void)cudaGetLastError();
+            }
+            double sample(bool query_first) noexcept {
+                if (!recorded || !t0 || !t1) return 0.0;
+                if (query_first) {
+                    const cudaError_t q = cudaEventQuery(t1.get());
+                    if (q == cudaErrorNotReady) return 0.0;
+                    if (q != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        recorded = false;
+                        return 0.0;
+                    }
+                }
+                recorded = false;
+                float ms = 0.f;
+                if (cudaEventElapsedTime(&ms, t0.get(), t1.get()) == cudaSuccess && std::isfinite(ms) && ms > 0.f) {
+                    const double per_tok = double(ms) / double(std::max(1, pending_tokens));
+                    ema_ms_per_tok = (ema_ms_per_tok > 0.0) ? (0.5 * ema_ms_per_tok + 0.5 * per_tok) : per_tok;
+                    return double(ms);
+                }
+                (void)cudaGetLastError();
+                return 0.0;
+            }
+        };
+        SpanEma sub0_span, sh_span;
+        if (host_tier_enabled_in_bank && host_tier && M >= 2) {
+            sub0_span.init();
+            if (cfg.n_expert_shared) sh_span.init();
+        }
         struct PrefillAdmitGuard {
             HostExpertTier *ht = nullptr;
             ~PrefillAdmitGuard() {
@@ -912,10 +971,63 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             }
             const bool want_admit_pref =
                 layer_banked && host_tier_enabled_in_bank && host_tier && host_tier->has_layer(local_layer) &&
-                n_full_subs >= 2 && host_tier->layer_resident(local_layer) < host_tier->layer_blocks_share(local_layer);
-            bool wi0_route_recorded = false;
-            bool admit_tried = false;
+                n_full_subs >= 2 && host_tier->safe_free_blocks(local_layer) > 0 &&
+                host_tier->layer_resident(local_layer) < host_tier->layer_blocks_share(local_layer);
+            const bool record_sub0_span =
+                want_admit_pref && first_moe_wi >= 0 && first_moe_nw * 2 >= subs[size_t(first_moe_wi)].second;
+            bool admit_pending = want_admit_pref;
             bool admit_kicked = false;
+            (void)sh_span.sample(/*query_first=*/true);
+            auto try_kick_admit = [&](int rem_tokens, bool block_wait) {
+                if (!admit_pending) return;
+                const bool was_done = wi0_routed.done("deepseek41: first sub-window's routed experts");
+                if (!was_done) {
+                    if (!block_wait) return;
+                    wi0_routed.wait("deepseek41: first sub-window's routed experts");
+                }
+                admit_pending = false;
+                // Re-poll prior layer's shared-expert span now that the first active sub-window completed.
+                (void)sh_span.sample(/*query_first=*/true);
+                const double fresh_sub0 = sub0_span.sample(/*query_first=*/false);
+                // Prefer the current layer's full-width sub-window rate over cross-layer EMA (SWA vs indexer layers).
+                const double sub_ms_per_tok = (fresh_sub0 > 0.0)
+                                                  ? (fresh_sub0 / double(std::max(1, first_moe_nw)))
+                                                  : ((sub0_span.ema_ms_per_tok > 0.0) ? sub0_span.ema_ms_per_tok : 0.008);
+                const double sh_ms = cfg.n_expert_shared
+                                         ? (((sh_span.ema_ms_per_tok > 0.0) ? sh_span.ema_ms_per_tok : 0.0007) *
+                                            double(n_moe))
+                                         : 0.0;
+                // If we blocked until first_moe_wi finished, all remaining active MoE tokens are still ahead on `s()`.
+                const int rem_gpu_tokens = was_done ? rem_tokens : (n_moe - first_moe_nw);
+                const double rem_gpu_ms = sub_ms_per_tok * double(std::max(0, rem_gpu_tokens)) + sh_ms;
+                std::vector<int> counts(size_t(E), 0);
+                const int *first_ids = sp.pinned_ids + size_t(first_moe_woff) * size_t(K);
+                const size_t n0_asg = size_t(first_moe_nw) * size_t(K);
+                for (size_t a = 0; a < n0_asg; ++a) {
+                    const int eid = first_ids[a];
+                    if (eid >= 0 && eid < E) ++counts[size_t(eid)];
+                }
+                std::vector<std::pair<int, int>> miss;
+                miss.reserve(size_t(E));
+                for (int eid = 0; eid < E; ++eid) {
+                    if (counts[size_t(eid)] > 0 && !bank->resident(local_layer, eid) &&
+                        host_tier->peek(local_layer, eid) < 0) {
+                        miss.emplace_back(counts[size_t(eid)], eid);
+                    }
+                }
+                const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
+                const size_t cap = ds41_plan_super_admit_cap(miss.size(), rem_gpu_ms, disk_gbps,
+                                                             host_tier->layer_bytes(local_layer), local_ranks);
+                if (cap == 0u) return;
+                std::partial_sort(miss.begin(), miss.begin() + ptrdiff_t(cap), miss.end(),
+                                  [](const auto &a, const auto &b) {
+                                      return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
+                                  });
+                std::vector<int> miss_ids;
+                miss_ids.reserve(cap);
+                for (size_t i = 0; i < cap; ++i) miss_ids.push_back(miss[i].second);
+                admit_kicked = host_tier->start_prefill_admit_free(local_layer, miss_ids);
+            };
 
             if (sp.pipe_ready && l > lo && !h2d_pending) {
                 const auto [wo0, nw0] = active_sub_slice(l, first_wi);
@@ -1139,6 +1251,9 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         attn_layer_cache.topk_counts = sp.dev_tk_counts + size_t(out_woff);
                         attn_layer_cache.topk_ids = sp.dev_tk_ids + size_t(out_woff) * size_t(cfg.indexer_top_k);
                     }
+                    if (first_moe_wi >= 0 && wi > first_moe_wi)
+                        try_kick_admit(/*rem_tokens=*/total - out_woff, /*block_wait=*/false);
+                    if (wi == first_moe_wi && record_sub0_span) sub0_span.begin(s(), first_moe_nw);
                     run_prefill_attn_sublayer(*this, w, l, local_layer, out_wpos, out_nw, out_attn_chunk, pf,
                                               prof.on ? &sub_prof : nullptr,
                                               ckv_f16_cache.buf ? &ckv_f16_cache : nullptr,
@@ -1162,8 +1277,8 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                                size_t(out_nw) * size_t(K) * sizeof(int), cudaMemcpyDeviceToHost, s()),
                                "reading super-window routed experts");
                     if (wi == first_moe_wi && want_admit_pref) {
+                        if (record_sub0_span) sub0_span.end(s());
                         wi0_routed.record(s(), "deepseek41: first sub-window's routed experts");
-                        wi0_route_recorded = true;
                     }
                     if (wi + 1 == M)
                         ds41_check(cudaEventRecord(route_ev.get(), s()), "recording super-window router event");
@@ -1171,45 +1286,19 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 if (need_full_h_d2h) save_state(out_woff, 0, out_nw, layer_banked, sp.pipe_ready, wi, l);
                 else if (do_sample && wi + 1 == M) save_state(total - 1, out_nw - 1, 1, layer_banked, false, wi, l);
                 if (layer_banked) sub_tick(sub_prof.super_d2h_ms, t_wi);
-                if (wi0_route_recorded && !admit_tried &&
-                    (wi >= first_moe_wi + 2 ||
-                     (wi == first_moe_wi + 1 && wi0_routed.done("deepseek41: first sub-window's routed experts")))) {
-                    admit_tried = true;
-                    if (wi >= first_moe_wi + 2) {
-                        wi0_routed.wait("deepseek41: first sub-window's routed experts");
-                    }
-                    std::vector<int> counts(size_t(E), 0);
-                    const int *first_ids = sp.pinned_ids + size_t(first_moe_woff) * size_t(K);
-                    const size_t n0_asg = size_t(first_moe_nw) * size_t(K);
-                    for (size_t a = 0; a < n0_asg; ++a) {
-                        const int eid = first_ids[a];
-                        if (eid >= 0 && eid < E) ++counts[size_t(eid)];
-                    }
-                    std::vector<std::pair<int, int>> miss;
-                    miss.reserve(size_t(E));
-                    for (int eid = 0; eid < E; ++eid) {
-                        if (counts[size_t(eid)] > 0 && !bank->resident(local_layer, eid) &&
-                            host_tier->peek(local_layer, eid) < 0) {
-                            miss.emplace_back(counts[size_t(eid)], eid);
-                        }
-                    }
-                    if (!miss.empty()) {
-                        std::sort(miss.begin(), miss.end(), [](const auto &a, const auto &b) {
-                            return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
-                        });
-                        std::vector<int> miss_ids;
-                        miss_ids.reserve(miss.size());
-                        for (const auto &p : miss) miss_ids.push_back(p.second);
-                        admit_kicked = host_tier->start_prefill_admit_free(local_layer, miss_ids);
-                    }
-                }
+                if (first_moe_wi >= 0 && wi > first_moe_wi)
+                    try_kick_admit(/*rem_tokens=*/total - (out_woff + out_nw),
+                                   /*block_wait=*/wi >= first_moe_wi + 2 || wi + 1 == M);
             }
 
             if (layer_banked && n_moe > 0) {
                 Ds41Prof::Clock::time_point t_sh = prof.on ? Ds41Prof::Clock::now() : Ds41Prof::Clock::time_point{};
                 if (cfg.n_expert_shared) {
+                    const bool record_sh_span = (n_full_subs >= 2 && n_moe >= 256);
+                    if (record_sh_span) sh_span.begin(s(), n_moe);
                     run_prefill_shared_expert_whole(*this, w, l, n_moe, sp.whole_xh + size_t(l_out_off) * size_t(H),
                                                     sp.whole_y + size_t(l_out_off) * size_t(H), pf);
+                    if (record_sh_span) sh_span.end(s());
                 } else if (!sp.use_down_b) {
                     ds41_check(cudaMemsetAsync(sp.whole_y + size_t(l_out_off) * size_t(H), 0,
                                                size_t(n_moe) * size_t(H) * sizeof(float), s()),

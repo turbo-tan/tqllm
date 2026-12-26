@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -241,12 +242,38 @@ __global__ void clamped_relu_sqr_f32_k(const float * in, float * out_f32,
     if (out_h) out_h[i] = __float2half(v);
 }
 
+// Note: `in` and `out` may alias in-place (`expert_up_b == expert_act_h`), so omit __restrict__ and __ldg.
 __global__ void clamped_relu_sqr_bf16_to_half_k(const __nv_bfloat16 * in, __half * out,
                                                 int count, float clamp_scale) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
+    const size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    if (i >= size_t(count)) return;
     const float v = clamped_relu_sqr_dev(__bfloat162float(in[i]), clamp_scale);
     out[i] = __float2half(v);
+}
+
+__global__ void __launch_bounds__(256) clamped_relu_sqr_bf16_to_half_vec8_k(
+        const __nv_bfloat16 * in, __half * out, int count, float clamp_scale) {
+    const int count8 = count >> 3;
+    const size_t idx = size_t(blockIdx.x) * 256u + size_t(threadIdx.x);
+    if (idx < size_t(count8)) {
+        const uint4 raw = reinterpret_cast<const uint4 *>(in)[idx];
+        __nv_bfloat16 bv[8];
+        memcpy(bv, &raw, sizeof(bv));
+        __half hv[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            hv[j] = __float2half(clamped_relu_sqr_dev(__bfloat162float(bv[j]), clamp_scale));
+        }
+        uint4 out_v;
+        memcpy(&out_v, hv, sizeof(out_v));
+        reinterpret_cast<uint4 *>(out)[idx] = out_v;
+        return;
+    }
+    const size_t tail_off = idx - size_t(count8);
+    if (tail_off < size_t(count & 7)) {
+        const size_t tail_i = (size_t(count8) << 3) + tail_off;
+        out[tail_i] = __float2half(clamped_relu_sqr_dev(__bfloat162float(in[tail_i]), clamp_scale));
+    }
 }
 
 __global__ void clamped_relu_sqr_bf16_to_half_grouped_k(const __nv_bfloat16 * in, __half * out,
@@ -728,9 +755,16 @@ void clamped_relu_sqr_f32(const float * in, float * out_f32, __half * out_h,
 void clamped_relu_sqr_bf16_to_half(const __nv_bfloat16 * in, __half * out,
                                    int count, float clamp_scale, cudaStream_t s) {
     if (count <= 0) return;
-    const int threads = 256;
-    const int blocks = (count + threads - 1) / threads;
-    clamped_relu_sqr_bf16_to_half_k<<<blocks, threads, 0, s>>>(in, out, count, clamp_scale);
+    constexpr int threads = 256;
+    if (count >= 8 && (reinterpret_cast<uintptr_t>(in) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
+        const size_t total_work = size_t(count >> 3) + size_t(count & 7);
+        const unsigned blocks = unsigned((total_work + size_t(threads - 1)) / size_t(threads));
+        clamped_relu_sqr_bf16_to_half_vec8_k<<<blocks, threads, 0, s>>>(in, out, count, clamp_scale);
+    } else {
+        const unsigned blocks = unsigned((size_t(count) + size_t(threads - 1)) / size_t(threads));
+        clamped_relu_sqr_bf16_to_half_k<<<blocks, threads, 0, s>>>(in, out, count, clamp_scale);
+    }
     check_launch("clamped_relu_sqr_bf16_to_half");
 }
 

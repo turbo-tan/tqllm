@@ -8,6 +8,7 @@
 #include "fn_cpu_experts.hpp"
 #include "../../../core/tp_comm.hpp"
 #include "graph_runner.hpp"
+#include "core/pinned_host_cuda.hpp"
 #include "dflash_kernels.cuh"
 #include "cpu_pool.hpp"
 #include <atomic>
@@ -65,6 +66,7 @@ struct DecodeModel {
     std::unique_ptr<Device<__nv_bfloat16>> res_keep_b;  // the layer-major prefill's BF16 wide rows (prefill_wide_bf16)  // [n][width] of the last step, persistent (grows with the prefill chunk)
     AttentionState mtp_att; std::unique_ptr<Device<float>> mtp_h;  // MTP block KV and its last wide output
     float draft_conf = 1.f;  // top probability of the last MTP draft (FnConfig::draft_tau)
+    int kv_cards() const { return tqllm::flashnext::kv_world(bool(cp.run.split), cp.run.small_card, cp.run.ranges.size()); }  // measured on 24 GB cards
     // After a long prompt: the trunk's K/V pages wholly below len - keep move to pinned host memory (same addresses);
     // returns the device bytes freed. TQFN_KV_HOST_KEEP: positions kept on the device (32768); TQFN_KV_HOST=0: off.
     size_t kv_to_host(size_t keep_rows = SIZE_MAX, bool reset_gather_cache = true) {
@@ -72,7 +74,7 @@ struct DecodeModel {
         size_t freed = 0;
         for (size_t l = 0; l <= att.size(); ++l) {  // the trunk's attention layers, then the MTP layer (index L, its own gather)
             auto & a = l < att.size() ? att[l] : mtp_att;
-            const int world = cp.run.split && !cp.run.small_card ? int(cp.run.ranges.size()) : 1;  // measured on 24 GB cards
+            const int world = kv_cards();
             if (!a.k || !a.k->vmm || !tqllm::flashnext::kv_host_moves(size_t(a.len), keep, world)) continue;
             const bool had_host = a.k->any_host() || a.v->any_host();
             const size_t cap = size_t(kv_cap(a, cp.rt.kv_capacity));
@@ -90,6 +92,33 @@ struct DecodeModel {
                 if (host_gather(int(l)) && (fresh || !had_host || reset_gather_cache)) host_gather(int(l))->reset_cache(a.k->p, nullptr);
             }
         }
+        return freed;
+    }
+    // Between two chunks of a long prompt that the device does not hold: the oldest pages go to host memory so that the rows
+    // up to rows_end fit (kv_chunk_device_rows, at most `most` rows a buffer; kv_chunk_room_pages), and unwritten device pages
+    // past them; returns the bytes of written pages moved.
+    size_t kv_make_room(size_t rows_end, size_t most, size_t free_bytes, size_t headroom) {
+        size_t freed = 0, unwritten = 0, round_bytes = 0;
+        const auto held = kv_held(round_bytes);
+        const size_t device_rows = tqllm::flashnext::kv_chunk_device_rows(most, held, free_bytes, headroom);
+        for (size_t l = 0; l <= att.size(); ++l) {
+            auto & a = l < att.size() ? att[l] : mtp_att;
+            const int cap = kv_cap(a, cp.rt.kv_capacity);
+            if (!a.k || !a.k->vmm || cap <= 0) continue;
+            for (KvBuf * b : {a.k.get(), a.v.get()}) {
+                const auto give = tqllm::flashnext::kv_chunk_room_pages(b->on_host, size_t(std::max(0, a.len)), std::min(size_t(cap), rows_end),
+                                                                        device_rows, b->bytes / size_t(cap), b->page);
+                unwritten += b->unwritten_to_host(give.tail);
+                for (size_t i = 0; i < give.front; ++i) {
+                    if (b->on_host[i]) continue;
+                    if (!b->move(i, true)) break;  // no host memory left: the host pages stay a prefix
+                    freed += b->page;
+                }
+            }
+        }
+        if (tqllm::debug_on("mem") || tqllm::debug_on("fn_prefill_log"))
+            std::fprintf(stderr, "tqllm: K/V room for rows up to %zu: %zu rows a buffer on the device, %.0f MB of the oldest to host memory, %.0f MB not written yet given back (%.0f MB free before)\n",
+                         rows_end, device_rows, freed / 1048576.0, unwritten / 1048576.0, free_bytes / 1048576.0);
         return freed;
     }
     // Before a long prefill writes and re-reads its context: every host page back on the device (with its data, for a
@@ -151,7 +180,7 @@ struct DecodeModel {
             const int cap = kv_cap(a, cp.rt.kv_capacity);
             if (!a.k || !a.v || !a.k->vmm || cap <= 0) continue;
             for (const KvBuf * b : {a.k.get(), a.v.get()}) {
-                bufs.push_back({b->bytes / size_t(cap), b->device_bytes()});
+                bufs.push_back({b->bytes / size_t(cap), b->device_bytes(), b->page});
                 round_bytes += b->page;
             }
         }
@@ -160,10 +189,12 @@ struct DecodeModel {
     // Every layer with a K/V page on the host gets its gather before the bank refill takes the free memory (decode reads
     // through it). The unwritten tail of a VMM buffer starts on the host, so a prompt below TQFN_KV_HOST_KEEP, which
     // kv_to_host skips, has one too: made at the first token instead, an 8.6K prompt on a 16 GB card ran out of memory.
-    void make_host_kv_gathers() {
+    // moved_mid_prompt: kv_make_room moved pages of this prompt (kv_gathers_after_prompt).
+    void make_host_kv_gathers(bool moved_mid_prompt) {
+        std::vector<size_t> layers;
         for (size_t l = 0; l <= att.size(); ++l)
-            if (auto & a = l < att.size() ? att[l] : mtp_att; a.k && a.v && a.k->vmm && (a.k->any_host() || a.v->any_host()))
-                make_host_gather(cp, int(l));
+            if (auto & a = l < att.size() ? att[l] : mtp_att; a.k && a.v && a.k->vmm && (a.k->any_host() || a.v->any_host())) layers.push_back(l);
+        tqllm::flashnext::kv_gathers_after_prompt(host_gather_oom_epoch(), moved_mid_prompt, layers, [&](size_t l) { make_host_gather(cp, int(l)); });
     }
     size_t kv_device_bytes() const {
         size_t total = 0;
@@ -276,8 +307,12 @@ struct DecodeModel {
         std::unique_ptr<Device<float>> pp[2];  // the layers' residual rows (the eager step's pingpong grows with its rows)
         std::unique_ptr<Device<int>> d_step_in, d_par, d_dep, d_tcols;
         std::unique_ptr<Device<tqllm_cuda::PathGather>> d_gdesc;
+        static constexpr int kSampleMaxCand = 4096;
+        static constexpr int kSampleTopkMax = 128;
         std::unique_ptr<Device<__half>> head_in;
-        std::unique_ptr<Device<float>> head_out, head_scr;
+        std::unique_ptr<Device<float>> head_out, head_scr, d_sample_params;
+        std::unique_ptr<Device<int>> d_filter_rmax, d_filter_cnt;
+        std::unique_ptr<Device<tqllm_cuda::FilterCand>> d_filter_cand, d_filter_topk;
         std::unique_ptr<Device<uint32_t>> d_verify_ids, head_arg_scr;
         std::unique_ptr<Device<uint8_t>> d_think_mask;
         int * h_step_in = nullptr;
@@ -285,6 +320,10 @@ struct DecodeModel {
         int * h_dep = nullptr;
         uint32_t * h_verify_ids = nullptr;
         uint8_t * h_think_mask = nullptr;
+        float * h_sample_params = nullptr;
+        int * h_filter_cnt = nullptr;
+        tqllm_cuda::FilterCand * h_filter_cand = nullptr;
+        tqllm_cuda::FilterCand * h_filter_topk = nullptr;
         std::unique_ptr<tqllm_cuda::QsaBatchScratch> qsa_batch;
         std::vector<int> warmed_tags;
         tqllm::FullStepGraphRunner<Key, Epoch> runner;
@@ -305,7 +344,7 @@ struct DecodeModel {
         }
         void ensure_step_in() {
             if (!d_step_in) d_step_in = std::make_unique<Device<int>>(kStepInInts);
-            if (!h_step_in) ck(cudaHostAlloc(&h_step_in, size_t(kStepInInts) * sizeof(int), cudaHostAllocDefault));
+            if (!h_step_in) ck(tqllm::pin_host(reinterpret_cast<void **>(&h_step_in), size_t(kStepInInts) * sizeof(int)));
         }
         int * dpos_ptr() const { return d_step_in ? d_step_in->p : nullptr; }
         int * d_ple_meta_ptr() const { return d_step_in ? d_step_in->p + 1 : nullptr; }
@@ -323,7 +362,8 @@ struct DecodeModel {
             warmed_tags.clear();
             has_warmed_epoch = false;
             qsa_batch.reset();
-            de.reset(); dp.reset(); out.reset(); res0.reset(); d_think_mask.reset();
+            de.reset(); dp.reset(); out.reset(); res0.reset(); head_out.reset(); d_think_mask.reset();
+            d_sample_params.reset(); d_filter_rmax.reset(); d_filter_cnt.reset(); d_filter_cand.reset(); d_filter_topk.reset();
             pp[0].reset(); pp[1].reset();
         }
         ~FullStepGraphs() {
@@ -333,6 +373,10 @@ struct DecodeModel {
             if (h_dep) cudaFreeHost(h_dep);
             if (h_verify_ids) cudaFreeHost(h_verify_ids);
             if (h_think_mask) cudaFreeHost(h_think_mask);
+            if (h_sample_params) cudaFreeHost(h_sample_params);
+            if (h_filter_cnt) cudaFreeHost(h_filter_cnt);
+            if (h_filter_cand) cudaFreeHost(h_filter_cand);
+            if (h_filter_topk) cudaFreeHost(h_filter_topk);
         }
     } full_graphs;
     // Static MTP step graphs (fn_mtp.cpp mtp_batch): the embedding gather, the MTP layer and the draft head of one catch-up or
@@ -424,6 +468,8 @@ struct DecodeModel {
     cudaStream_t accept_stream = nullptr; cudaEvent_t accept_fork = nullptr, accept_done = nullptr; bool accept_pending = false;
     bool mtp_pending = false;
     bool last_step_head_done = false;
+    bool last_step_sample_head_done = false;
+    int last_step_sample_topk = 0;
     bool last_multi_head_done = false;
     std::vector<int> read_multi_verify_ids(int count) const;
     void clear_accept_graphs() {
@@ -580,6 +626,11 @@ struct DecodeModel {
         add("full.head_in", dp(full_graphs.head_in)); add("full.head_out", dp(full_graphs.head_out));
         add("full.head_scr", dp(full_graphs.head_scr)); add("full.d_verify_ids", dp(full_graphs.d_verify_ids));
         add("full.head_arg_scr", dp(full_graphs.head_arg_scr)); add("res_keep", dp(res_keep));
+        add("full.d_sample_params", dp(full_graphs.d_sample_params));
+        add("full.d_filter_rmax", dp(full_graphs.d_filter_rmax));
+        add("full.d_filter_cnt", dp(full_graphs.d_filter_cnt));
+        add("full.d_filter_cand", dp(full_graphs.d_filter_cand));
+        add("full.d_filter_topk", dp(full_graphs.d_filter_topk));
         if (loop_on()) {
             add("full.d_think", dp(full_graphs.d_think_mask));
             add("loop.ns", dp(loop_scratch.ns)); add("loop.na", dp(loop_scratch.na));
@@ -926,10 +977,12 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     bool gpu_ple_active() const { return cp.run.owns_ple(c) && cp.gpu_ple() != nullptr; }
     bool gpu_prefill_prep_active() const { return card_gathers_rows() && gpu_ple_active(); }
     std::unique_ptr<Device<float>> step(const std::vector<int> & tokens, const std::vector<int> * next = nullptr,
-                                        HostPrep * prepared = nullptr, bool greedy_head = false, int run_passes = -1);
+                                        HostPrep * prepared = nullptr, bool greedy_head = false, int run_passes = -1,
+                                        float sample_temp = 0.f, int sample_topk = 0);
     std::vector<int> self_draft(int first_token, int count, int draft_passes = 1);
     std::unique_ptr<Device<float>> step_tree(const std::vector<int> & tokens, const std::vector<int> & parents,
-                                             const std::vector<int> & depths, bool greedy_head = false);
+                                             const std::vector<int> & depths, bool greedy_head = false,
+                                             float sample_temp = 0.f, int sample_topk = 0);
     // Layer-outer prefill of consecutive chunks (each of 256+ tokens, in prompt order; experts read from the GGUF on
     // demand): every layer runs over all chunks before the next layer starts, so a layer's streamed experts are read once
     // per prompt instead of once per chunk (a 16K chunk streamed ~24 GB from a SATA drive). The same (layer, chunk) calls
@@ -1022,7 +1075,8 @@ inline std::array<std::vector<char>, 6> repack_expert(const Checkpoint & checkpo
 // The packed experts built in pinned host memory from the GGUF: the bytes tqfn-pack writes (untiled), without the file.
 // Only layers [lo, hi) are held (--split layer: this rank's trunk layers; each rank held all 48 layers, 2 x 51 GB on a
 // 124 GB 2x RTX 4090 host, and the per-layer token embedding pages were pushed out: decode 15-73 tok/s, a rank OOM-killed).
-inline PackedExperts build_packed(const Checkpoint & checkpoint, int threads, int lo = 0, int hi = 1 << 30) {
+// pack_layout: its sizes only; build_packed: the experts written into `host` (pe.bytes, pinned).
+inline PackedExperts pack_layout(const Checkpoint & checkpoint, int lo = 0, int hi = 1 << 30) {
     const auto & c = checkpoint.config; PackedExperts pe; pe.layers = c.layers; pe.experts = c.experts; pe.sizes.resize(size_t(c.layers));
     pe.lo = std::max(0, lo); pe.hi = std::min(c.layers, hi);
     uint64_t off = 0;
@@ -1032,7 +1086,10 @@ inline PackedExperts build_packed(const Checkpoint & checkpoint, int threads, in
         pe.base.push_back(off); pe.block.push_back(b); off += b * uint64_t(c.experts);
     }
     const auto span = packed_span(pe.base, pe.block, c.experts, pe.lo, pe.hi);
-    pe.bytes = size_t(span.second - span.first); char * host = nullptr; ck(cudaMallocHost(reinterpret_cast<void **>(&host), pe.bytes));
+    pe.bytes = size_t(span.second - span.first); return pe;
+}
+inline PackedExperts build_packed(const Checkpoint & checkpoint, int threads, PackedExperts pe, char * host) {
+    const auto & c = checkpoint.config; const auto span = packed_span(pe.base, pe.block, c.experts, pe.lo, pe.hi);
     char * origin = host - span.first;  // map + base[l] for the held layers
     std::atomic<int64_t> next{0}; const int64_t total = int64_t(pe.hi - pe.lo) * c.experts; std::vector<std::thread> pool;
     for (int t = 0; t < std::max(1, threads); ++t) pool.emplace_back([&] {

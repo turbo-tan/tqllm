@@ -694,6 +694,63 @@ void full_step_try_replay_dynamic_cap_and_run_custom() {
     expect(f.matches(f.read_out(), 5, 9), "prepare_capture_fn eager fallback output exact");
 }
 
+void per_layer_invalidate_slots_selective_and_fatal() {
+    DeviceFixture f;
+    int drain_calls = 0, fatal_calls = 0;
+    bool drain_ok = true;
+
+    tqllm::GraphCachePolicy pol{};
+    pol.warmup_hits = 0;
+    tqllm::GraphRunnerHooks hooks{};
+    hooks.tag = "test_pl_inv";
+    hooks.log_fallback = false;
+    hooks.drain_streams = [&]() noexcept {
+        ++drain_calls;
+        if (!drain_ok) return false;
+        return cudaStreamSynchronize(f.main_s) == cudaSuccess;
+    };
+    hooks.on_fatal_drain = [&] { ++fatal_calls; };
+    tqllm::PerLayerGraphRunner runner(pol, hooks);
+
+    tqllm::GraphSlot<uint64_t, uint64_t> sa, sb, sc;
+    f.set_bias(2);
+    expect(runner.run(f.main_s, sa, 1u, 1u, [&] { f.run_scale(1); }, [&] { f.run_scale(1); }) &&
+               runner.run(f.main_s, sb, 2u, 1u, [&] { f.run_scale(2); }, [&] { f.run_scale(2); }),
+           "capture sa and sb");
+    const int d0 = drain_calls;
+
+    // 1. Visiting only non-live slot `sc` does NOT drain.
+    const size_t c0 = runner.invalidate_slots(f.main_s, [&](auto && fn) { fn(sc); });
+    expect(c0 == 0u && drain_calls == d0 && sa.live() && sb.live(), "invalidate_slots skips drain when no live match");
+
+    // 2. Selectively clearing `sa` drains once, clears `sa`, and leaves `sb` live and replayable.
+    const size_t c1 = runner.invalidate_slots(f.main_s, [&](auto && fn) { fn(sa); });
+    expect(c1 == 1u && drain_calls == d0 + 1 && !sa.live() && sb.live(), "invalidate_slots drains once and clears only match");
+    f.set_bias(5);
+    expect(runner.run(f.main_s, sb, 2u, 1u, [&] { f.run_scale(99); }, [&] { f.run_scale(99); }) &&
+               f.matches(f.read_out(), 2, 5),
+           "unmatched slot sb still replays after selective invalidation");
+
+    // 3. `force_drain = true` drains even with 0 live visited slots.
+    const int d1 = drain_calls;
+    const size_t c2 = runner.invalidate_slots(f.main_s, [&](auto && fn) { fn(sc); }, "force drain", /*force_drain=*/true);
+    expect(c2 == 0u && drain_calls == d1 + 1, "invalidate_slots honors force_drain");
+
+    // 4. Fatal drain with `rethrow_on_fatal = true` invokes on_fatal_drain, throws, and keeps slot intact until caller handles.
+    drain_ok = false;
+    bool threw = false;
+    try {
+        (void) runner.invalidate_slots(f.main_s, [&](auto && fn) { fn(sb); }, "fatal throw", false, /*rethrow_on_fatal=*/true);
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    expect(threw && fatal_calls == 1 && sb.live(), "rethrow_on_fatal=true invokes hook and throws before clearing");
+
+    // 5. Fatal drain with `rethrow_on_fatal = false` invokes on_fatal_drain without throwing and still clears slot.
+    const size_t c3 = runner.invalidate_slots(f.main_s, [&](auto && fn) { fn(sb); }, "fatal quiet", false, /*rethrow_on_fatal=*/false);
+    expect(c3 == 1u && fatal_calls == 2 && !sb.live(), "rethrow_on_fatal=false invokes hook without throwing and clears slot");
+}
+
 }  // namespace
 
 int main() {
@@ -710,6 +767,7 @@ int main() {
         {"fatal_drain_invokes_hook_and_rethrows", fatal_drain_invokes_hook_and_rethrows},
         {"multi_gpu_cross_device_aux_abort_and_drain", multi_gpu_cross_device_aux_abort_and_drain},
         {"full_step_try_replay_dynamic_cap_and_run_custom", full_step_try_replay_dynamic_cap_and_run_custom},
+        {"per_layer_invalidate_slots_selective_and_fatal", per_layer_invalidate_slots_selective_and_fatal},
     };
     int failed = 0;
     for (const auto & c : cases) {

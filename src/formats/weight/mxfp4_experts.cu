@@ -3,7 +3,9 @@
 #include "common.cuh"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -151,32 +153,104 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_dedup_k(
 }
 
 // High-throughput double-buffered Ampere+ grouped MXFP4 GEMM:
-// - 128 output rows x 64 token assignments x 32 K (1 exact MXFP4 block per stage), 256 threads (8 warps = 4x2).
-// - Unpacks E2M1 nibbles straight to unscaled FP16 ([-12..+12], zero float2/e8m0 work during unpack),
-//   fetches FP16 activations via cp.async.cg.shared.global, runs exact FP32-accumulated mma.m16n8k16,
-//   and applies each block's FP32 e8m0 scale once after the K=32 MMA pair (overflow/underflow-proof).
-// - Static SMEM = 31.5 KiB (WLD=XLD=40 halves -> exact 32-bank permutation, 0 bank conflicts on MMA, 2 CTAs/SM on sm_86).
-constexpr int kMxfp4Gm = 128, kMxfp4Gn = 64, kMxfp4Gk = 32;
-constexpr int kMxfp4Wld = kMxfp4Gk + 8, kMxfp4Xld = kMxfp4Gk + 8;
-[[maybe_unused]] constexpr int kMxfp4Cld = kMxfp4Gm + 8;
+// - 128 output rows x 64 token assignments x 64 K (2 MXFP4 blocks per stage, contiguous 32 B sectors),
+//   256 threads (8 warps) with dynamic in-CTA warp layout:
+//     * tile_cnt <= 32: 8x1 warps (16 rows x 32 cols per warp, M_ITERS=1) -> 100% warp utilization on narrow tiles
+//     * tile_cnt >  32: 4x2 warps (32 rows x 32 cols per warp, M_ITERS=2) -> single weight read for up to 64 tokens
+// - Stages raw 4-bit weights via cp.async into bank-free Wraw[2][2][128][16] (16 B/row = 4 banks -> 0 conflicts
+//   across g=0..7) and XOR-swizzled FP16 activations via cp.async + ldmatrix.x4, decoding E2M1 nibbles in registers
+//   with exact FP32-accumulated mma.m16n8k16 and per-block FP32 e8m0 scaling (overflow/underflow-proof).
+// - Static SMEM = 25.0 KiB (25,600 B <= 48 KiB, zero opt-in needed; 2 CTAs/SM on sm_86 and sm_120, STACK:0).
+constexpr int kMxfp4Gm = 128, kMxfp4Gn = 64, kMxfp4Gk = 64;
+constexpr int kMxfp4KChunks = kMxfp4Gk / 8;
+[[maybe_unused]] constexpr int kMxfp4SwzMask = kMxfp4KChunks - 1;
+constexpr int kMxfp4Cld = kMxfp4Gm + 8;
 
 struct Mxfp4TileBatch {
     static constexpr int kMax = 256;  // 256 * 12 B = 3072 B < 4 KiB CUDA kernel param limit
     struct Tile { int e, j0, cnt; };
     Tile tiles[kMax];
+    static Tile pack(int e, int j0, int cnt) noexcept { return {e, j0, cnt}; }
+    __device__ static void unpack(const Tile & t, int & e, int & j0, int & cnt) noexcept {
+        e = t.e;
+        j0 = t.j0;
+        cnt = t.cnt;
+    }
 };
 
+struct Mxfp4PackedTileBatch {
+    static_assert(kMxfp4Gn == 64, "Mxfp4PackedTileBatch assumes 64-column tiles");
+    static constexpr int kMax = 768;  // 768 * 4 B = 3072 B < 4 KiB CUDA kernel param limit
+    static constexpr int kMaxExperts = 16384;
+    static constexpr int kMaxCapacity = 262144;  // (j0 >> 6) fits in 12 bits for j0 <= 262080
+    uint32_t tiles[kMax];
+    static uint32_t pack(int e, int j0, int cnt) noexcept {
+        return (uint32_t(e) & 0x3FFFu) |
+               ((uint32_t(j0 >> 6) & 0xFFFu) << 14) |
+               ((uint32_t(cnt - 1) & 0x3Fu) << 26);
+    }
+    __device__ static void unpack(uint32_t v, int & e, int & j0, int & cnt) noexcept {
+        e = int(v & 0x3FFFu);
+        j0 = int((v >> 14) & 0xFFFu) << 6;
+        cnt = int((v >> 26) & 0x3Fu) + 1;
+    }
+};
+
+struct Mxfp4PipeSmem {
+    __align__(128) uint8_t Wraw[2][2][kMxfp4Gm][16];
+    __align__(128) __half Xs[2][kMxfp4Gn * kMxfp4Gk];
+    __align__(16) uint8_t Waux[2][2][kMxfp4Gm];
+};
+
+union Mxfp4GemmSmem {
+    Mxfp4PipeSmem p;
+    __align__(128) uint16_t sC[kMxfp4Gn][kMxfp4Cld];
+};
+
+static_assert(sizeof(Mxfp4PipeSmem) >= sizeof(uint16_t) * kMxfp4Gn * kMxfp4Cld,
+              "Mxfp4GemmSmem epilogue alias must fit inside pipeline SMEM");
+
+#if !TQLLM_SM70_PATH
+// Decode 4 packed MXFP4 bytes' low nibbles -> (lo_a, lo_b) and high nibbles -> (hi_a, hi_b) as packed __half2 u32s.
+__device__ __forceinline__ void decode4_u32(uint32_t packed,
+                                            uint32_t & lo_a, uint32_t & lo_b,
+                                            uint32_t & hi_a, uint32_t & hi_b) {
+    __half2 h_la, h_lb, h_ha, h_hb;
+    decode4(packed, h_la, h_lb, h_ha, h_hb);
+    lo_a = *reinterpret_cast<const uint32_t *>(&h_la);
+    lo_b = *reinterpret_cast<const uint32_t *>(&h_lb);
+    hi_a = *reinterpret_cast<const uint32_t *>(&h_ha);
+    hi_b = *reinterpret_cast<const uint32_t *>(&h_hb);
+}
+
+template <bool FUSED_ACT>
+__device__ __forceinline__ uint16_t pack_mxfp4_gemm_out(float acc, float clamp_scale) {
+    const __nv_bfloat16 bv = __float2bfloat16(acc);
+    if constexpr (FUSED_ACT) {
+        const float bx = __bfloat162float(bv);
+        float act = 0.0f;
+        if (bx > 0.0f) {
+            const float c = (clamp_scale > 0.0f) ? (clamp_scale * tanhf(bx / clamp_scale)) : bx;
+            act = c * c;
+        }
+        return __half_as_ushort(__float2half(act));
+    } else {
+        return __bfloat16_as_ushort(bv);
+    }
+}
+#endif
+
+template <bool FUSED_ACT>
 __device__ __forceinline__ void mxfp4_gemm_run_tile(
         const uint8_t * __restrict__ w, const uint8_t * __restrict__ aux,
-        const __half * __restrict__ x, __nv_bfloat16 * __restrict__ y,
+        const __half * __restrict__ x, uint16_t * __restrict__ y16,
         int rows, int k, const int * __restrict__ groups, int capacity,
-        int topk, bool per_expert, int r0, int e, int j0, int tile_cnt,
-        __half (*Ws)[kMxfp4Gm * kMxfp4Wld], __half (*Xs)[kMxfp4Gn * kMxfp4Xld],
-        float (*Wsc)[kMxfp4Gm], int * arow, int * xrow_s) {
+        int topk, bool per_expert, int r0, int e, int j0, int tile_cnt, float clamp_scale,
+        Mxfp4GemmSmem & sm, int * arow, int * xrow_s) {
 #if TQLLM_SM70_PATH
-    (void)w; (void)aux; (void)x; (void)y; (void)rows; (void)k; (void)groups; (void)capacity;
-    (void)topk; (void)per_expert; (void)r0; (void)e; (void)j0; (void)tile_cnt;
-    (void)Ws; (void)Xs; (void)Wsc; (void)arow; (void)xrow_s;
+    (void)w; (void)aux; (void)x; (void)y16; (void)rows; (void)k; (void)groups; (void)capacity;
+    (void)topk; (void)per_expert; (void)r0; (void)e; (void)j0; (void)tile_cnt; (void)clamp_scale;
+    (void)sm; (void)arow; (void)xrow_s;
     tqllm_dev::sm70::no_tensor_mma();
 #else
     const int tid = int(threadIdx.x);
@@ -184,9 +258,15 @@ __device__ __forceinline__ void mxfp4_gemm_run_tile(
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int wm = (warp & 3) * 32;
-    const int wn = (warp >> 2) * 32;
     const int nb = k >> 5;
+
+    // Callers guarantee 1 <= tile_cnt <= 64, so n_act is always in [1, 4] for every warp.
+    const bool is_narrow = (tile_cnt <= 32);
+    const int wm = is_narrow ? (warp * 16) : ((warp & 3) * 32);
+    const int wn = is_narrow ? 0 : ((warp >> 2) * 32);
+    const int m_iters = is_narrow ? 1 : 2;
+    const int n_act = min(4, (tile_cnt - wn + 7) >> 3);
+    const int pad8 = min(kMxfp4Gn, (tile_cnt + 7) & ~7);
 
     if (tid < kMxfp4Gn) {
         const int a = (tid < tile_cnt) ? groups[size_t(e) * size_t(capacity) + size_t(j0) + size_t(tid)] : -1;
@@ -195,143 +275,127 @@ __device__ __forceinline__ void mxfp4_gemm_run_tile(
     }
     __syncthreads();
 
-    const int rw = tid >> 1;      // 0..127 output row within BM
-    const int hs = tid & 1;       // 0 = low nibbles (0..15), 1 = high nibbles (16..31)
-    const bool w_valid = (r0 + rw) < rows;
-    const size_t row_idx = size_t(e) * size_t(rows) + size_t(w_valid ? (r0 + rw) : 0);
-    const uint4 * w_row = reinterpret_cast<const uint4 *>(w + row_idx * (size_t(k) >> 1));
-    const uint8_t * a_row = aux + row_idx * size_t(nb);
+    auto xs_ptr = [&](int st, int r, int c) -> __half * {
+        return &sm.p.Xs[st][r * kMxfp4Gk + ((c ^ (r & kMxfp4SwzMask)) << 3)];
+    };
+    const size_t w_row_stride = size_t(k) >> 1;
+    const size_t e_row_base = size_t(e) * size_t(rows);
 
-    const int xc = tid >> 2;      // 0..63 token column within BN
-    const int xq = tid & 3;       // 0..3 (8 halves = 16 B per thread -> 32 halves = BK)
-    const int xr = xrow_s[xc];
-    const __half * x_row = (xr >= 0) ? (x + size_t(xr) * size_t(k)) : x;
+    auto stage_all = [&](int st, int b_base) {
+        const int rw = tid >> 1;
+        const int sb = tid & 1;
+        const int blk = b_base + sb;
+        const bool ok = (r0 + rw < rows) && (blk < nb);
+        const size_t ri = e_row_base + size_t(ok ? (r0 + rw) : 0);
+        const void * wsrc = ok ? (w + ri * w_row_stride + size_t(blk) * 16u) : w;
+        tqllm_dev::cp_async_cg16(&sm.p.Wraw[st][sb][rw][0], wsrc, ok ? 16 : 0);
+        sm.p.Waux[st][sb][rw] = ok ? __ldg(aux + ri * size_t(nb) + size_t(blk)) : 0u;
 
-    auto unpack_w = [&](const uint4 & q, float sc, int buf) {
-        __half2 * wdst = reinterpret_cast<__half2 *>(&Ws[buf][rw * kMxfp4Wld + hs * 16]);
-        if (w_valid) {
-            if (hs == 0) Wsc[buf][rw] = sc;
-            const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const uint32_t v = qw[i];
-                const uint32_t nibs = (hs == 0)
-                    ? ((v & 0xFu) | ((v >> 4) & 0xF0u) | ((v >> 8) & 0xF00u) | ((v >> 12) & 0xF000u))
-                    : (((v >> 4) & 0xFu) | ((v >> 8) & 0xF0u) | ((v >> 12) & 0xF00u) | ((v >> 16) & 0xF000u));
-                const uint32_t cs = codes4(nibs);
-                wdst[2 * i + 0] = u8_to_h2(cs, 0x5140u);
-                wdst[2 * i + 1] = u8_to_h2(cs, 0x5342u);
-            }
-        } else {
-            if (hs == 0) Wsc[buf][rw] = 0.0f;
-            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-            reinterpret_cast<uint4 *>(wdst)[0] = z;
-            reinterpret_cast<uint4 *>(wdst)[1] = z;
+        const int tot_x = pad8 * kMxfp4KChunks;
+        for (int idx = tid; idx < tot_x; idx += 256) {
+            const int r = idx >> 3;
+            const int c = idx & 7;
+            const int xblk = b_base + (c >> 2);
+            const int xr = xrow_s[r];
+            const bool xok = (xr >= 0) && (xblk < nb);
+            const __half * xsrc = xok ? (x + size_t(xr) * size_t(k) + size_t(b_base) * 32u + size_t(c) * 8u) : x;
+            tqllm_dev::cp_async_cg16(xs_ptr(st, r, c), xsrc, xok ? 16 : 0);
         }
+        tqllm_dev::cp_async_commit();
     };
 
     float acc[2][4][4] = {};
 
-    // Prologue: stage block 0 into buf 0
-    tqllm_dev::cp_async_cg16(&Xs[0][xc * kMxfp4Xld + xq * 8], x_row + size_t(xq) * 8u, (xr >= 0) ? 16 : 0);
-    tqllm_dev::cp_async_commit();
-    {
-        const uint4 q0 = w_valid ? __ldg(w_row) : make_uint4(0u, 0u, 0u, 0u);
-        const float sc0 = (w_valid && hs == 0) ? e8m0(__ldg(a_row)) : 0.0f;
-        unpack_w(q0, sc0, 0);
-    }
+    stage_all(0, 0);
     tqllm_dev::cp_async_wait<0>();
     __syncthreads();
 
-    for (int b = 0; b < nb; ++b) {
-        const int buf = b & 1;
-        const int nxt = buf ^ 1;
-        uint4 q_nxt = make_uint4(0u, 0u, 0u, 0u);
-        float sc_nxt = 0.0f;
-        if (b + 1 < nb) {
-            tqllm_dev::cp_async_cg16(&Xs[nxt][xc * kMxfp4Xld + xq * 8],
-                                     x_row + size_t(b + 1) * 32u + size_t(xq) * 8u, (xr >= 0) ? 16 : 0);
-            tqllm_dev::cp_async_commit();
-            if (w_valid) {
-                q_nxt = __ldg(w_row + (b + 1));
-                if (hs == 0) sc_nxt = e8m0(__ldg(a_row + (b + 1)));
-            }
-        }
-
-        // Load B fragments for both k16 halves across all 4 col tiles once per block (reused across mi = 0, 1).
-        uint32_t b0[4][2], b1[4][2];
-#pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            const __half * xb = &Xs[buf][(wn + ni * 8 + g) * kMxfp4Xld + 2 * t];
-            b0[ni][0] = *reinterpret_cast<const uint32_t *>(xb);
-            b0[ni][1] = *reinterpret_cast<const uint32_t *>(xb + 8);
-            b1[ni][0] = *reinterpret_cast<const uint32_t *>(xb + 16);
-            b1[ni][1] = *reinterpret_cast<const uint32_t *>(xb + 24);
-        }
+    const int n_stages = (nb + 1) >> 1;
+    for (int st = 0; st < n_stages; ++st) {
+        const int cur = st & 1;
+        const int nxt = cur ^ 1;
+        const int b0 = st * 2;
+        if (st + 1 < n_stages) stage_all(nxt, b0 + 2);
 
 #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
-            const int rr0 = wm + mi * 16 + g;
-            const int rr1 = rr0 + 8;
-            const float s0 = Wsc[buf][rr0];
-            const float s1 = Wsc[buf][rr1];
-            const __half * wa = &Ws[buf][rr0 * kMxfp4Wld + 2 * t];
-            const uint32_t a00 = *reinterpret_cast<const uint32_t *>(wa);
-            const uint32_t a01 = *reinterpret_cast<const uint32_t *>(wa + 8 * kMxfp4Wld);
-            const uint32_t a02 = *reinterpret_cast<const uint32_t *>(wa + 8);
-            const uint32_t a03 = *reinterpret_cast<const uint32_t *>(wa + 8 * kMxfp4Wld + 8);
-            const uint32_t a10 = *reinterpret_cast<const uint32_t *>(wa + 16);
-            const uint32_t a11 = *reinterpret_cast<const uint32_t *>(wa + 8 * kMxfp4Wld + 16);
-            const uint32_t a12 = *reinterpret_cast<const uint32_t *>(wa + 24);
-            const uint32_t a13 = *reinterpret_cast<const uint32_t *>(wa + 8 * kMxfp4Wld + 24);
+        for (int sb = 0; sb < 2; ++sb) {
+            if (b0 + sb >= nb) break;
+            const int c_off = sb * 4;
+            uint32_t bfrag[4][4];
 #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
-                float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                tqllm_dev::mma_f16(d, a00, a01, a02, a03, b0[ni][0], b0[ni][1]);
-                tqllm_dev::mma_f16(d, a10, a11, a12, a13, b1[ni][0], b1[ni][1]);
-                acc[mi][ni][0] = fmaf(s0, d[0], acc[mi][ni][0]);
-                acc[mi][ni][1] = fmaf(s0, d[1], acc[mi][ni][1]);
-                acc[mi][ni][2] = fmaf(s1, d[2], acc[mi][ni][2]);
-                acc[mi][ni][3] = fmaf(s1, d[3], acc[mi][ni][3]);
+                if (ni < n_act) {
+                    const int r = wn + ni * 8 + (lane & 7);
+                    const int c = c_off + (lane >> 3);
+                    tqllm_dev::ldsm_x4(bfrag[ni], xs_ptr(cur, r, c));
+                }
+            }
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                if (mi >= m_iters) break;
+                const int rr0 = wm + mi * 16 + g;
+                const int rr1 = rr0 + 8;
+                const uint16_t * p0_16 = reinterpret_cast<const uint16_t *>(&sm.p.Wraw[cur][sb][rr0][0]);
+                const uint16_t * p1_16 = reinterpret_cast<const uint16_t *>(&sm.p.Wraw[cur][sb][rr1][0]);
+                const uint32_t pk0 = uint32_t(p0_16[t]) | (uint32_t(p0_16[t + 4]) << 16);
+                const uint32_t pk1 = uint32_t(p1_16[t]) | (uint32_t(p1_16[t + 4]) << 16);
+                uint32_t a00, a02, a10, a12, a01, a03, a11, a13;
+                decode4_u32(pk0, a00, a02, a10, a12);
+                decode4_u32(pk1, a01, a03, a11, a13);
+                const float fs0 = e8m0(sm.p.Waux[cur][sb][rr0]);
+                const float fs1 = e8m0(sm.p.Waux[cur][sb][rr1]);
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    if (ni < n_act) {
+                        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        tqllm_dev::mma_f16(d, a00, a01, a02, a03, bfrag[ni][0], bfrag[ni][1]);
+                        tqllm_dev::mma_f16(d, a10, a11, a12, a13, bfrag[ni][2], bfrag[ni][3]);
+                        acc[mi][ni][0] = fmaf(fs0, d[0], acc[mi][ni][0]);
+                        acc[mi][ni][1] = fmaf(fs0, d[1], acc[mi][ni][1]);
+                        acc[mi][ni][2] = fmaf(fs1, d[2], acc[mi][ni][2]);
+                        acc[mi][ni][3] = fmaf(fs1, d[3], acc[mi][ni][3]);
+                    }
+                }
             }
         }
 
-        if (b + 1 < nb) {
-            unpack_w(q_nxt, sc_nxt, nxt);
+        if (st + 1 < n_stages) {
             tqllm_dev::cp_async_wait<0>();
             __syncthreads();
         }
     }
 
-    // Coalesced BF16 epilogue reusing Ws[2][128*40] (20,480 B >= 64 * 136 * 2 = 17,408 B).
+    // Coalesced 16-bit epilogue reusing PipeSmem (25,088 B >= 64 * 136 * 2 = 17,408 B).
     __syncthreads();
-    auto sC = reinterpret_cast<__nv_bfloat16 (*)[kMxfp4Cld]>(Ws);
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
+        if (mi >= m_iters) break;
         const int rr0 = wm + mi * 16 + g;
         const int rr1 = rr0 + 8;
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
-            const int cc0 = wn + ni * 8 + 2 * t;
-            sC[cc0][rr0] = __float2bfloat16(acc[mi][ni][0]);
-            sC[cc0 + 1][rr0] = __float2bfloat16(acc[mi][ni][1]);
-            sC[cc0][rr1] = __float2bfloat16(acc[mi][ni][2]);
-            sC[cc0 + 1][rr1] = __float2bfloat16(acc[mi][ni][3]);
+            if (ni < n_act) {
+                const int cc0 = wn + ni * 8 + 2 * t;
+                sm.sC[cc0][rr0]     = pack_mxfp4_gemm_out<FUSED_ACT>(acc[mi][ni][0], clamp_scale);
+                sm.sC[cc0 + 1][rr0] = pack_mxfp4_gemm_out<FUSED_ACT>(acc[mi][ni][1], clamp_scale);
+                sm.sC[cc0][rr1]     = pack_mxfp4_gemm_out<FUSED_ACT>(acc[mi][ni][2], clamp_scale);
+                sm.sC[cc0 + 1][rr1] = pack_mxfp4_gemm_out<FUSED_ACT>(acc[mi][ni][3], clamp_scale);
+            }
         }
     }
     __syncthreads();
 
     const bool fast_vec = (r0 + kMxfp4Gm <= rows) && ((rows & 3) == 0) &&
-                          ((reinterpret_cast<uintptr_t>(y) & 7u) == 0u);
+                          ((reinterpret_cast<uintptr_t>(y16) & 7u) == 0u);
     for (int c = warp; c < tile_cnt; c += 8) {
         const int a = arow[c];
         if (a < 0) continue;
-        __nv_bfloat16 * ydst = y + size_t(a) * size_t(rows) + size_t(r0);
+        uint16_t * ydst = y16 + size_t(a) * size_t(rows) + size_t(r0);
         if (fast_vec) {
-            reinterpret_cast<uint2 *>(ydst)[lane] = reinterpret_cast<const uint2 *>(&sC[c][0])[lane];
+            reinterpret_cast<uint2 *>(ydst)[lane] = reinterpret_cast<const uint2 *>(&sm.sC[c][0])[lane];
         } else {
             for (int r = lane; r < kMxfp4Gm; r += 32) {
-                if (r0 + r < rows) ydst[r] = sC[c][r];
+                if (r0 + r < rows) ydst[r] = sm.sC[c][r];
             }
         }
     }
@@ -339,14 +403,13 @@ __device__ __forceinline__ void mxfp4_gemm_run_tile(
 #endif
 }
 
-__global__ void __launch_bounds__(256) mxfp4_expert_gemm_k(
+template <bool FUSED_ACT>
+__global__ void __launch_bounds__(256, 2) mxfp4_expert_gemm_k(
         const uint8_t * __restrict__ w, const uint8_t * __restrict__ aux,
-        const __half * __restrict__ x, __nv_bfloat16 * __restrict__ y,
+        const __half * __restrict__ x, uint16_t * __restrict__ y16,
         int rows, int k, const int * __restrict__ counts, const int * __restrict__ groups,
-        int capacity, int tiles, int64_t total_y, int topk, bool per_expert) {
-    __shared__ __align__(128) __half Ws[2][kMxfp4Gm * kMxfp4Wld];
-    __shared__ __align__(128) __half Xs[2][kMxfp4Gn * kMxfp4Xld];
-    __shared__ float Wsc[2][kMxfp4Gm];
+        int capacity, int tiles, int64_t total_y, int topk, bool per_expert, float clamp_scale) {
+    __shared__ Mxfp4GemmSmem sm;
     __shared__ int arow[kMxfp4Gn];
     __shared__ int xrow_s[kMxfp4Gn];
 
@@ -356,29 +419,85 @@ __global__ void __launch_bounds__(256) mxfp4_expert_gemm_k(
         const int j0 = int(y_idx % tiles) * kMxfp4Gn;
         const int tile_cnt = min(min(counts[e], capacity) - j0, kMxfp4Gn);
         if (tile_cnt <= 0) continue;
-        mxfp4_gemm_run_tile(w, aux, x, y, rows, k, groups, capacity, topk, per_expert,
-                            r0, e, j0, tile_cnt, Ws, Xs, Wsc, arow, xrow_s);
+        mxfp4_gemm_run_tile<FUSED_ACT>(w, aux, x, y16, rows, k, groups, capacity, topk, per_expert,
+                                       r0, e, j0, tile_cnt, clamp_scale, sm, arow, xrow_s);
     }
 }
 
-__global__ void __launch_bounds__(256) mxfp4_expert_gemm_compact_k(
+template <bool FUSED_ACT, class Batch>
+__global__ void __launch_bounds__(256, 2) mxfp4_expert_gemm_batch_k(
         const uint8_t * __restrict__ w, const uint8_t * __restrict__ aux,
-        const __half * __restrict__ x, __nv_bfloat16 * __restrict__ y,
+        const __half * __restrict__ x, uint16_t * __restrict__ y16,
         int rows, int k, const int * __restrict__ groups,
-        int capacity, Mxfp4TileBatch batch, int n_tiles, int topk, bool per_expert) {
-    __shared__ __align__(128) __half Ws[2][kMxfp4Gm * kMxfp4Wld];
-    __shared__ __align__(128) __half Xs[2][kMxfp4Gn * kMxfp4Xld];
-    __shared__ float Wsc[2][kMxfp4Gm];
+        int capacity, Batch batch, int n_tiles, int topk, bool per_expert, float clamp_scale) {
+    __shared__ Mxfp4GemmSmem sm;
     __shared__ int arow[kMxfp4Gn];
     __shared__ int xrow_s[kMxfp4Gn];
 
     const int y_idx = int(blockIdx.y);
     if (y_idx >= n_tiles) return;
-    const auto tile = batch.tiles[y_idx];
-    if (tile.cnt <= 0) return;
+    int e, j0, tile_cnt;
+    Batch::unpack(batch.tiles[y_idx], e, j0, tile_cnt);
+    if (tile_cnt <= 0) return;
     const int r0 = int(blockIdx.x) * kMxfp4Gm;
-    mxfp4_gemm_run_tile(w, aux, x, y, rows, k, groups, capacity, topk, per_expert,
-                        r0, tile.e, tile.j0, tile.cnt, Ws, Xs, Wsc, arow, xrow_s);
+    mxfp4_gemm_run_tile<FUSED_ACT>(w, aux, x, y16, rows, k, groups, capacity, topk, per_expert,
+                                   r0, e, j0, tile_cnt, clamp_scale, sm, arow, xrow_s);
+}
+
+template <bool FUSED_ACT, class Batch>
+void launch_mxfp4_expert_gemm_batched(unsigned gx, const void * w, const void * aux, const __half * x,
+                                      uint16_t * y16, int rows, int k, const int * host_counts,
+                                      const int * groups, int capacity, int experts, int topk,
+                                      bool per_expert_input, float clamp_scale, cudaStream_t s) {
+    Batch batch{};
+    int n_tiles = 0;
+    auto flush = [&]() {
+        if (n_tiles <= 0) return;
+        const dim3 grid(gx, unsigned(n_tiles), 1u);
+        mxfp4_expert_gemm_batch_k<FUSED_ACT, Batch><<<grid, 256, 0, s>>>(
+            static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux),
+            x, y16, rows, k, groups, capacity, batch, n_tiles, topk, per_expert_input, clamp_scale);
+        n_tiles = 0;
+    };
+    for (int e = 0; e < experts; ++e) {
+        const int64_t c = int64_t(std::min(host_counts[e], capacity));
+        for (int64_t j0 = 0; j0 < c; j0 += kMxfp4Gn) {
+            const int tc = int(std::min<int64_t>(c - j0, kMxfp4Gn));
+            batch.tiles[n_tiles++] = Batch::pack(e, int(j0), tc);
+            if (n_tiles == Batch::kMax) flush();
+        }
+    }
+    flush();
+}
+
+template <bool FUSED_ACT>
+void launch_mxfp4_expert_gemm(const char * name, const void * w, const void * aux, const __half * x,
+                              uint16_t * y16, int rows, int k, const int * counts, const int * host_counts,
+                              const int * groups, int capacity, int experts, int topk,
+                              bool per_expert_input, float clamp_scale, cudaStream_t s) {
+    tqllm::require_mma(name);
+    if (experts <= 0 || capacity <= 0) return;
+    if (!w || !aux || !x || !y16 || (!host_counts && !counts) || !groups || rows <= 0 || k <= 0 || (k & 31) || topk <= 0)
+        throw std::invalid_argument(std::string(name) + ": invalid shape");
+    if ((reinterpret_cast<uintptr_t>(w) & 15u) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0)
+        throw std::invalid_argument(std::string(name) + ": w and x must be 16-byte aligned");
+    const unsigned gx = unsigned((int64_t(rows) + kMxfp4Gm - 1) / kMxfp4Gm);
+    if (!host_counts) {
+        const int tiles = int((int64_t(capacity) + kMxfp4Gn - 1) / kMxfp4Gn);
+        const int64_t total_y = int64_t(experts) * int64_t(tiles);
+        const unsigned gy = unsigned(total_y < 65535 ? total_y : 65535);
+        mxfp4_expert_gemm_k<FUSED_ACT><<<dim3(gx, gy, 1u), 256, 0, s>>>(
+            static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux),
+            x, y16, rows, k, counts, groups, capacity, tiles, total_y, topk, per_expert_input, clamp_scale);
+        return;
+    }
+    if (experts <= Mxfp4PackedTileBatch::kMaxExperts && capacity <= Mxfp4PackedTileBatch::kMaxCapacity) {
+        launch_mxfp4_expert_gemm_batched<FUSED_ACT, Mxfp4PackedTileBatch>(
+            gx, w, aux, x, y16, rows, k, host_counts, groups, capacity, experts, topk, per_expert_input, clamp_scale, s);
+    } else {
+        launch_mxfp4_expert_gemm_batched<FUSED_ACT, Mxfp4TileBatch>(
+            gx, w, aux, x, y16, rows, k, host_counts, groups, capacity, experts, topk, per_expert_input, clamp_scale, s);
+    }
 }
 
 }  // namespace
@@ -494,55 +613,27 @@ void mxfp4_expert_matvec_dedup2(const void * wa, const void * auxa, const void *
 void mxfp4_expert_gemm(const void * w, const void * aux, const __half * x, __nv_bfloat16 * y,
                        int rows, int k, const int * counts, const int * groups, int capacity,
                        int experts, int topk, bool per_expert_input, cudaStream_t s) {
-    tqllm::require_mma("mxfp4_expert_gemm");
-    if (experts <= 0 || capacity <= 0) return;
-    if (!w || !aux || !x || !y || !counts || !groups || rows <= 0 || k <= 0 || (k & 31) || topk <= 0)
-        throw std::invalid_argument("mxfp4_expert_gemm: invalid shape");
-    if ((reinterpret_cast<uintptr_t>(w) & 15u) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0)
-        throw std::invalid_argument("mxfp4_expert_gemm: w and x must be 16-byte aligned");
-    const int tiles = (capacity + kMxfp4Gn - 1) / kMxfp4Gn;
-    const int64_t total_y = int64_t(experts) * int64_t(tiles);
-    const unsigned gy = unsigned(total_y < 65535 ? total_y : 65535);
-    const dim3 grid(unsigned((rows + kMxfp4Gm - 1) / kMxfp4Gm), gy, 1u);
-    mxfp4_expert_gemm_k<<<grid, 256, 0, s>>>(
-        static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux),
-        x, y, rows, k, counts, groups, capacity, tiles, total_y, topk, per_expert_input);
+    launch_mxfp4_expert_gemm<false>("mxfp4_expert_gemm", w, aux, x, reinterpret_cast<uint16_t *>(y),
+                                    rows, k, counts, nullptr, groups, capacity, experts, topk,
+                                    per_expert_input, 0.0f, s);
 }
 
 void mxfp4_expert_gemm_with_host_counts(const void * w, const void * aux, const __half * x, __nv_bfloat16 * y,
                                         int rows, int k, const int * counts, const int * host_counts,
                                         const int * groups, int capacity, int experts, int topk,
                                         bool per_expert_input, cudaStream_t s) {
-    if (!host_counts) {
-        mxfp4_expert_gemm(w, aux, x, y, rows, k, counts, groups, capacity, experts, topk, per_expert_input, s);
-        return;
-    }
-    tqllm::require_mma("mxfp4_expert_gemm_with_host_counts");
-    if (experts <= 0 || capacity <= 0) return;
-    if (!w || !aux || !x || !y || !groups || rows <= 0 || k <= 0 || (k & 31) || topk <= 0)
-        throw std::invalid_argument("mxfp4_expert_gemm_with_host_counts: invalid shape");
-    if ((reinterpret_cast<uintptr_t>(w) & 15u) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0)
-        throw std::invalid_argument("mxfp4_expert_gemm_with_host_counts: w and x must be 16-byte aligned");
-    const unsigned gx = unsigned((rows + kMxfp4Gm - 1) / kMxfp4Gm);
-    Mxfp4TileBatch batch{};
-    int n_tiles = 0;
-    auto flush = [&]() {
-        if (n_tiles <= 0) return;
-        const dim3 grid(gx, unsigned(n_tiles), 1u);
-        mxfp4_expert_gemm_compact_k<<<grid, 256, 0, s>>>(
-            static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux),
-            x, y, rows, k, groups, capacity, batch, n_tiles, topk, per_expert_input);
-        n_tiles = 0;
-    };
-    for (int e = 0; e < experts; ++e) {
-        const int c = std::min(host_counts[e], capacity);
-        for (int j0 = 0; j0 < c; j0 += kMxfp4Gn) {
-            const int tc = std::min(c - j0, kMxfp4Gn);
-            batch.tiles[n_tiles++] = {e, j0, tc};
-            if (n_tiles == Mxfp4TileBatch::kMax) flush();
-        }
-    }
-    flush();
+    launch_mxfp4_expert_gemm<false>("mxfp4_expert_gemm_with_host_counts", w, aux, x,
+                                    reinterpret_cast<uint16_t *>(y), rows, k, counts, host_counts,
+                                    groups, capacity, experts, topk, per_expert_input, 0.0f, s);
+}
+
+void mxfp4_expert_gemm_clamped_relu_sqr_h(const void * w, const void * aux, const __half * x, __half * y,
+                                          int rows, int k, float clamp_scale, const int * counts,
+                                          const int * host_counts, const int * groups, int capacity,
+                                          int experts, int topk, bool per_expert_input, cudaStream_t s) {
+    launch_mxfp4_expert_gemm<true>("mxfp4_expert_gemm_clamped_relu_sqr_h", w, aux, x,
+                                   reinterpret_cast<uint16_t *>(y), rows, k, counts, host_counts,
+                                   groups, capacity, experts, topk, per_expert_input, clamp_scale, s);
 }
 
 }  // namespace tqllm_cuda

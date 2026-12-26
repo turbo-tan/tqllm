@@ -53,6 +53,10 @@ static void unit_test() {
     char foreign=0;
     require(!mapped.discard_pages({&foreign,1}),"discard accepted foreign view");
     require(!mapped.discard_pages({before_discard.data,size_t(-1)}),"discard accepted overflowing view");
+    mapped.release_tensor("experts");
+    require(std::equal(original.begin(),original.end(),before_discard.data),"release invalidated existing view");
+    // A model in several files (parts, a separate MTP file) releases every tensor in all of them: an unknown name is no error.
+    mapped.prefetch_tensor("in another file"); mapped.release_tensor("in another file");
     require(mapped.tensor("experts").size == 96, "mapped tensor size differs");
     for (int expert = 0; expert < 4; ++expert) {
         const auto view = mapped.expert("experts", expert);

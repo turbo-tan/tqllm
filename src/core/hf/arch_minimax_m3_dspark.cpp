@@ -9,7 +9,7 @@ namespace tqllm {
 void hf_map_minimax_m3_dspark(const HfFolder & h, GgufFile & f) {
     const std::string A = "minimax-m3.";
     auto key = [&](const std::string & k, double v) { f.kv[A + k].num = v; };
-    const int L = int(h.num("num_hidden_layers"));
+    const int L = h.count("num_hidden_layers");
     f.kv["general.name"].str = "MiniMax-M3.1-Flash DSpark draft";
     key("block_count", L);
     key("embedding_length", h.num("hidden_size"));
@@ -29,7 +29,7 @@ void hf_map_minimax_m3_dspark(const HfFolder & h, GgufFile & f) {
     std::string ids;
     const Json * t = h.config().get("dspark_target_layer_ids");
     if (!t || t->kind != Json::Array) throw std::runtime_error("hf: DSpark config has no dspark_target_layer_ids");
-    for (const auto & v : t->arr) ids += (ids.empty() ? "" : ",") + std::to_string(int(v.num));
+    for (const auto & v : t->arr) ids += (ids.empty() ? "" : ",") + std::to_string(hf_whole(hf_number(v, "dspark_target_layer_ids"), "dspark_target_layer_ids"));
     f.kv[A + "dspark.target_layers"].str = ids;
 
     const std::string D = "language_model.model.dspark.";

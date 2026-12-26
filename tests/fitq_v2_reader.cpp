@@ -178,6 +178,52 @@ std::vector<char> make_fitq2_payload_mem(uint8_t code, uint32_t rows, uint32_t c
     return buf;
 }
 
+// Tile values of an independent decoder that was checked against the original weights of published FITQ 2.0 files: decoders
+// that agree with each other can still share a wrong code (fq6 was read as three nibbles, 3 c + 5 f).
+void test_tile_values() {
+    struct Case { uint8_t code; int row0[16]; uint32_t fnv; };  // first row of the 16x16 tile, FNV-1a of all 256 values
+    const Case cases[] = {
+        {3, {12, 23, 19, 18, 7, 23, 23, 14, 13, 11, 24, 25, 21, 21, 11, 15}, 0x71cb6d73u},
+        {5, {144, 147, 113, 159, 142, 50, 137, 64, 173, 129, 141, 111, 140, 183, 76, 110}, 0x63fb07a8u},
+        {kFitqCodeFq6, {148, 115, 150, 131, 150, 72, 115, 54, 126, 159, 138, 80, 167, 128, 103, 132}, 0x8e576968u},
+    };
+    for (const auto & tc : cases) {
+        const uint32_t tile_b = fitq_tile_bytes(tc.code);
+        FitqMat hdr{};
+        hdr.code = tc.code;
+        hdr.rot_in_log2 = 7;
+        hdr.flags = uint8_t(kFitqV2Flags | kFitqFlagInSign);
+        hdr.rows = hdr.cols = 128;
+        hdr.sign_bytes = 16;
+        hdr.row_scale_bytes = 128 * 4;
+        hdr.stream_bytes = 64 * tile_b;
+        hdr.unit = 1.0f;
+        hdr.centre = fitq_code_centre(tc.code);
+        std::vector<char> raw(size_t(fitq_stream_offset(hdr, false)) + hdr.stream_bytes, 0);
+        std::memcpy(raw.data(), &hdr, sizeof hdr);
+        const float one = 1.0f;
+        for (size_t r = 0; r < 128; ++r) std::memcpy(raw.data() + sizeof hdr + 16 + 4 * r, &one, 4);
+        uint32_t x = 12345;
+        for (uint32_t w = 0; w < tile_b / 4; ++w) {
+            x = x * 1664525u + 1013904223u;
+            std::memcpy(raw.data() + fitq_stream_offset(hdr, false) + 4 * w, &x, 4);
+        }
+        std::vector<float> weights(128 * 128);
+        fitq::decode_mat_original(tc.code, raw, 128, 128, weights.data());
+        std::vector<double> stored(weights.begin(), weights.end());  // back to the stored basis: the lattice value minus the centre
+        fitq::rotate(stored, 128, std::vector<uint8_t>(stored.size(), 0), fitq::Rotation::forward);
+        uint32_t fnv = 2166136261u;
+        bool first = true;
+        for (size_t r = 0; r < 16; ++r)
+            for (size_t c = 0; c < 16; ++c) {
+                const int q = int(std::lround(stored[r * 128 + c] + double(hdr.centre)));
+                if (r == 0 && q != tc.row0[c]) first = false;
+                fnv = (fnv ^ uint32_t(q)) * 16777619u;
+            }
+        check(first && fnv == tc.fnv, ("tile values of FITQ 2.0 code " + std::to_string(int(tc.code))).c_str());
+    }
+}
+
 void test_codec_and_a8_matvec() {
     std::printf("-- test_codec_and_a8_matvec --\n");
     struct Case { uint8_t code; uint32_t rows; uint32_t cols; bool rot_out; bool slot; };
@@ -1026,6 +1072,7 @@ void test_fitq2_multipart_large_stream_and_disk_order() {
 }  // namespace
 
 int main() {
+    test_tile_values();
     test_codec_and_a8_matvec();
     test_nemochonk_fitq2_folder();
     test_fitq2_multipart_large_stream_and_disk_order();

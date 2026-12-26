@@ -3,10 +3,14 @@
 // engine's pool, and the directory's ownership with stale owners.
 #include "../src/kv/conversation_state.hpp"
 #include "../src/kv/prompt_park.hpp"
+#include "../tools/serve/state_peer.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -14,6 +18,15 @@
 using namespace tqllm;
 static int failures = 0;
 static void check(bool ok, const std::string & what) { if (!ok) { std::printf("FAIL %s\n", what.c_str()); ++failures; } }
+
+static size_t asked = 0;  // bytes requested from operator new
+void * operator new(size_t n) {
+    asked += n;
+    if (void * p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void * p) noexcept { std::free(p); }
+void operator delete(void * p, size_t) noexcept { std::free(p); }
 
 static int pool_returns = 0;
 static StateBlob blob(uint64_t conv, size_t bytes, const std::string & entity = "a", uint32_t positions = 10) {
@@ -146,6 +159,24 @@ int main() {
               std::memcmp(r.parts[0].data.get(), b.parts[0].data.get(), 64) == 0, "a state file reads back the same blob");
         { std::ofstream t(path, std::ios::binary | std::ios::trunc); t << "TQSTATE1"; }
         try { read_state_blob(path); check(false, "a truncated file throws"); } catch (const std::runtime_error &) {}
+        {   // a part larger than the reader's first piece of memory
+            StateBlob big = blob(43, (size_t(40) << 20) + 3, "", 9);
+            auto * d = static_cast<unsigned char *>(big.parts[0].data.get());
+            for (size_t i = 0; i < big.parts[0].bytes; ++i) d[i] = static_cast<unsigned char>(i * 7 + (i >> 16));
+            write_state_blob(path, big);
+            asked = 0;
+            const StateBlob back = read_state_blob(path);
+            check(asked < big.parts[0].bytes + (size_t(1) << 20), "the size of a file is known: one allocation, no copies");
+            check(back.parts[0].bytes == big.parts[0].bytes && std::memcmp(back.parts[0].data.get(), d, back.parts[0].bytes) == 0, "a 40 MB part reads back the same");
+            std::string sent;
+            encode_state_blob(big, [&](const void * q, size_t n) { sent.append(static_cast<const char *>(q), n); return true; });
+            size_t at = 0, ahead = 0;
+            asked = 0;
+            const StateBlob got = decode_state_blob([&](void * q, size_t n) { ahead = std::max(ahead, n > at ? n - at : 0); std::memcpy(q, sent.data() + at, n); at += n; return true; }, sent.size(), "wire");
+            check(std::memcmp(got.parts[0].data.get(), d, big.parts[0].bytes) == 0, "a 40 MB part arrives the same");
+            check(ahead <= size_t(16) << 20, "a sender's part: no more memory than 16 MB or what has arrived");
+            check(asked < size_t(1) << 20, "a sender's part grows in place");
+        }
         std::remove(path.c_str());
         std::string wire;  // the socket form: the same bytes, its size known up front, a ceiling on the reader
         check(encode_state_blob(b, [&](const void * q, size_t n) { wire.append(static_cast<const char *>(q), n); return true; }) && wire.size() == encoded_size(b),
@@ -161,6 +192,20 @@ int main() {
         check(layout_mismatch("v=1|model=a|rank=0", "v=1|model=a|rank=0").empty(), "equal layouts");
         check(layout_mismatch("v=1|model=a|rank=1", "v=1|model=a|rank=0") == "rank: got 1, want 0", "the differing field is named");
         check(layout_mismatch("v=1|model=a", "v=1|model=a|part0=bf16[9][256]") == "part0: got (none), want bf16[9][256]", "a missing field is named");
+    }
+    {   // the owner's answer: whole numbers only
+        const auto refused = [](const std::string & length, const std::string & positions) {
+            tqserve::StateFetch r;
+            return !tqserve::read_state_head("HTTP/1.1 200 OK\r\nContent-Length: " + length + "\r\nX-Tqllm-State-Positions: " + positions + "\r\nX-Tqllm-State-Conv: 7", r).empty();
+        };
+        tqserve::StateFetch r;
+        check(tqserve::read_state_head("HTTP/1.1 200 OK\r\nContent-Length: 4294967296\r\nX-Tqllm-State-Positions: 3\r\nX-Tqllm-State-Conv: 7", r).empty() &&
+              r.bytes == size_t(4294967296) && r.positions == 3 && r.owner_conv == 7, "size, positions and conversation");
+        for (const char * bad : {"0.5", "1e3", "12x", "-1", "0", "", " 5", "nan", "99999999999999999999"}) check(refused(bad, "3") && refused("100", bad), std::string("a size or position of '") + bad + "' is refused");
+        check(refused("4294967297", "3") && refused("100", "4294967296"), "above the ceiling");
+        tqserve::Peer p; double held = 0;
+        check(tqserve::parse_state_owner("127.0.0.1:80;positions=12", p, held) && held == 12, "an owner with its positions");
+        for (const char * bad : {"0.5", "12x", "-1", ""}) check(!tqserve::parse_state_owner(std::string("127.0.0.1:80;positions=") + bad, p, held), std::string("positions=") + bad + " is refused");
     }
     try { make_state_store("nope", {1}); check(false, "unknown backend throws"); } catch (const std::invalid_argument &) {}
     try { make_state_store("local", {0}); check(false, "no spaces throws"); } catch (const std::invalid_argument &) {}

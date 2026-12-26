@@ -1,6 +1,7 @@
 #pragma once
 // qwen35 engine internals: device buffers, config readers, layer / MTP / DFlash records. Included by qwen35_engine.hpp.
 // Expects that header's includes before it.
+#include <limits>
 namespace tqllm {
 namespace qwen35_detail {
 
@@ -80,7 +81,27 @@ struct Config {
 inline uint32_t u32(const Json & o, const char * k) {
     const Json * v = o.get(k);
     if (!v) throw std::runtime_error(std::string("config.json missing ") + k);
+    if (v->kind != Json::Number || !(v->num >= 0 && v->num <= std::numeric_limits<int32_t>::max()) || v->num != std::floor(v->num))
+        throw std::runtime_error(std::string("config.json: ") + k + " must be a whole number from 0 to 2147483647");
     return uint32_t(v->num);
+}
+inline double real(const Json & o, const char * k) {
+    const Json * v = o.get(k);
+    if (!v || v->kind != Json::Number || !std::isfinite(v->num)) throw std::runtime_error(std::string("config.json: no number under ") + k);
+    return v->num;
+}
+// what the engine divides by or multiplies as int, for a folder's config.json and a GGUF's metadata alike
+inline void check_sizes(const Config & c) {
+    for (const uint32_t v : {c.hidden, c.heads, c.kvheads, c.head_dim, c.lin_kheads, c.lin_vheads, c.lin_dk, c.lin_dv})
+        if (!v) throw std::runtime_error("qwen35: a size or a head count of the model is 0");
+    if (!c.layers || !c.ffn) throw std::runtime_error("qwen35: no layers (block_count, num_hidden_layers) or a feed-forward width of 0 (feed_forward_length, intermediate_size)");
+    if (c.heads % c.kvheads || c.lin_vheads % c.lin_kheads) throw std::runtime_error("qwen35: heads must be a multiple of the key (and value) heads");
+    if (c.layers > uint32_t(kMostLayers)) throw std::runtime_error("qwen35: block_count (num_hidden_layers) is out of range");
+    if (c.conv_k != 4) throw std::runtime_error("Gated DeltaNet conv kernel must be 4");
+    if (!c.rot_dim || c.rot_dim % 2 || c.rot_dim > c.head_dim) throw std::runtime_error("qwen35: the rotary size must be even and at most the head size");
+    check_int_product("qwen35: head count x head size", {c.heads, c.head_dim, 4});
+    check_int_product("qwen35: linear attention heads x head size", {c.lin_vheads, std::max(c.lin_dk, c.lin_dv), 4});
+    check_int_product("qwen35: 2 x the hidden or the feed-forward size", {2, std::max(c.hidden, c.ffn)});
 }
 
 inline Config read_config(const std::filesystem::path & dir) {
@@ -103,19 +124,19 @@ inline Config read_config(const std::filesystem::path & dir) {
     c.lin_dk = u32(t, "linear_key_head_dim");
     c.lin_dv = u32(t, "linear_value_head_dim");
     c.conv_k = u32(t, "linear_conv_kernel_dim");
-    c.eps = float(t.get("rms_norm_eps")->num);
+    c.eps = float(real(t, "rms_norm_eps"));
     const Json * rp = t.get("rope_parameters");
     if (!rp) throw std::runtime_error("config.json missing rope_parameters");
-    c.theta = float(rp->get("rope_theta")->num);
-    const Json * prf = rp->get("partial_rotary_factor");
-    c.rot_dim = uint32_t(c.head_dim * (prf ? prf->num : 1.0));
+    c.theta = float(real(*rp, "rope_theta"));
+    const double part = rp->get("partial_rotary_factor") ? real(*rp, "partial_rotary_factor") : 1.0;
+    if (!(part > 0 && part <= 1)) throw std::runtime_error("config.json: partial_rotary_factor must be above 0 and at most 1");
+    c.rot_dim = uint32_t(c.head_dim * part);
     const Json * tie = root.get("tie_word_embeddings");
     c.tied = tie && tie->num != 0;
     const Json * lt = t.get("layer_types");
     if (!lt || lt->arr.size() != c.layers) throw std::runtime_error("config.json layer_types missing or wrong length");
     for (const auto & x : lt->arr) c.full.push_back(x.str == "full_attention");
-    if (c.conv_k != 4) throw std::runtime_error("Gated DeltaNet conv kernel must be 4");
-    if (c.lin_vheads % c.lin_kheads) throw std::runtime_error("linear value heads must be a multiple of key heads");
+    check_sizes(c);
     return c;
 }
 
@@ -199,6 +220,61 @@ struct DFlash {
     std::vector<DFlashLayer> L;
 };
 
+// the numbers of a drafter file, checked against the target; `columns`: the widest verify step. Returns the drafter's layer count
+inline int read_dflash_numbers(DFlash & dfl, const GgufFile & f, const Config & cfg, const EngineOptions & opt, int columns) {
+    const std::string A = "dflash.";
+    const int H = int(cfg.hidden);
+    if (f.whole(A + "embedding_length") != H) throw std::runtime_error("DFlash drafter hidden size mismatch");
+    dfl.dspine = spec::is_dspine(f);
+    dfl.dspark = f.tensors.count("markov_w1.weight") > 0;
+    if (dfl.dspine) dfl.spine = spec::dspine_config(f, H, int(cfg.vocab), int(cfg.layers), cfg.architecture);
+    dfl.ffn = f.whole(A + "feed_forward_length", 1);
+    dfl.theta = dfl.dspark ? float(f.num(A + "rope.freq_base", cfg.theta)) : cfg.theta;  // DFlash2: the target's, as before
+    const int F = dfl.ffn;
+    dfl.heads = f.whole(A + "attention.head_count", 1);
+    dfl.kvheads = f.whole(A + "attention.head_count_kv", 1);
+    dfl.hd = f.whole(A + "attention.key_length", 1);
+    dfl.block = f.whole(A + "block_size", 1);
+    dfl.nb = dfl.block;
+    if (dfl.dspark) {
+        if (!f.num(A + "sample_from_anchor", 1)) throw std::runtime_error("DSpark drafter: only sample_from_anchor is supported");
+        dfl.nb = std::min(dfl.nb, columns - 1);  // a runtime block may be shorter than the trained one; lattice <= verify width
+        dfl.block = dfl.nb + 1;
+    }
+    dfl.group = (dfl.dspark || dfl.dspine) ? 0 : f.whole(A + "conv_group_size", 1);
+    dfl.window = f.whole_or(A + "attention.sliding_window", 0);
+    if (opt.draft_window >= 0) {
+        std::fprintf(stderr, "tqllm: drafter window %d -> %d (--draft-window)\n", dfl.window, opt.draft_window);
+        dfl.window = opt.draft_window;
+    }
+    if (opt.draft_retrieve > 0 && dfl.window > 0) {
+        dfl.retr = std::min(opt.draft_retrieve, 128);
+        dfl.recent = std::max(64, dfl.window - dfl.retr * 16);
+        std::fprintf(stderr, "tqllm: drafter retrieval window: %d far chunks of 16 + %d recent positions (--draft-retrieve)\n",
+                     dfl.retr, dfl.recent);
+    }
+    dfl.topk = dfl.dspark ? 16 : f.whole(A + "selector_top_k");
+    dfl.rank = dfl.dspine ? dfl.spine.rank : dfl.dspark ? int(f.tensors.at("markov_w1.weight").ne.at(0)) : f.whole(A + "selector_rank", 1);
+    dfl.mask_id = f.token_in("tokenizer.ggml.mask_token_id", cfg.vocab);
+    for (double v : f.kv.at(A + "target_layers").arr) {
+        // N: the state after N layers, taken where layer N reads it; nothing reads the one after the last layer
+        if (!(v >= 0 && v < cfg.layers) || v != std::floor(v))
+            throw std::runtime_error("DFlash drafter: dflash.target_layers must name layers from 0 to " + std::to_string(int64_t(cfg.layers) - 1));
+        dfl.target_ids.push_back(int(v));
+    }
+    const int nl = f.whole(A + "block_count", 1);
+    if (dfl.target_ids.empty() || dfl.block > 1024 || dfl.window > 1 << 24 || nl > kMostLayers || dfl.heads % dfl.kvheads || (dfl.group && H % dfl.group))
+        throw std::runtime_error("DFlash drafter: a number of the file is out of range");
+    check_int_product("DFlash drafter: dflash.attention.head_count x attention.key_length", {dfl.heads, dfl.hd, 3});
+    check_int_product("DFlash drafter: 2 x dflash.feed_forward_length", {2, dfl.ffn});
+    check_int_product("DFlash drafter: dflash.block_count x the key and value rows", {nl, 2, dfl.kvheads, dfl.hd});
+    check_int_product("DFlash drafter: dflash.target_layers x embedding_length", {int64_t(dfl.target_ids.size()), H});
+    if (dfl.dspark ? dfl.hd != 256 || dfl.rank != 256 || dfl.heads / dfl.kvheads > 8
+                   : !qwen35::dflash2_shape_ok(dfl.hd, dfl.topk, dfl.dspine ? 2 : f.whole(A + "conv_kernel_size"), F))
+        throw std::runtime_error(dfl.dspark ? "unsupported DSpark drafter shape" : "unsupported DFlash2 drafter shape");
+    return nl;
+}
+
 // Arch strings this engine can parse. `qwen35` is the dense hybrid; `qwen35moe` is the same
 // hybrid with a mixture-of-experts FFN in every block. Anything else must be rejected here: a
 // silently mis-parsed arch produces a model that loads, runs, and emits fluent wrong text.
@@ -221,30 +297,34 @@ inline Config config_from_gguf(const GgufFile & f) {
     c.gated_attention = arch != "qwen3";
     if (f.has("pplx.embedding_length"))  // pplx-embed-v2-context: bidirectional attention, no LM head
         throw std::runtime_error("a contextual embedding model, not a chat model: tqserve serves it on POST /v1/embeddings");
-    const uint32_t blocks = uint32_t(f.num(A + "block_count"));
-    const uint32_t nextn = uint32_t(f.num(A + "nextn_predict_layers", 0));
+    const uint32_t blocks = uint32_t(f.whole(A + "block_count"));
+    const uint32_t nextn = uint32_t(f.whole_or(A + "nextn_predict_layers", 0));
     if (nextn > blocks) throw std::runtime_error("nextn_predict_layers exceeds block_count");
     c.layers = blocks - nextn;
-    c.hidden = uint32_t(f.num(A + "embedding_length"));
-    c.heads = uint32_t(f.num(A + "attention.head_count"));
-    c.kvheads = uint32_t(f.num(A + "attention.head_count_kv"));
-    c.head_dim = uint32_t(f.num(A + "attention.key_length", c.hidden / c.heads));
-    c.rot_dim = uint32_t(f.num(A + "rope.dimension_count", c.head_dim));
-    c.theta = float(f.num(A + "rope.freq_base"));
-    c.ctx_train = uint32_t(f.num(A + "context_length", 0));
+    c.hidden = uint32_t(f.whole(A + "embedding_length", 1));
+    c.heads = uint32_t(f.whole(A + "attention.head_count", 1));
+    c.kvheads = uint32_t(f.whole(A + "attention.head_count_kv", 1));
+    c.head_dim = uint32_t(f.whole_or(A + "attention.key_length", int(c.hidden / c.heads)));
+    c.rot_dim = uint32_t(f.whole_or(A + "rope.dimension_count", int(c.head_dim)));
+    c.theta = float(f.real(A + "rope.freq_base"));
+    c.ctx_train = uint32_t(f.whole_or(A + "context_length", 0));
     if (const auto it = f.kv.find(A + "rope.scaling.type"); it != f.kv.end()) c.rope_type = it->second.str;
     c.rope_factor = float(f.num(A + "rope.scaling.factor", 1.0));
-    c.rope_orig_ctx = uint32_t(f.num(A + "rope.scaling.original_context_length", 0));
+    c.rope_orig_ctx = uint32_t(f.whole_or(A + "rope.scaling.original_context_length", 0));
     if (const auto it = f.kv.find(A + "rope.dimension_sections"); it != f.kv.end() && it->second.arr.size() >= 3)
-        for (int i = 0; i < 3; ++i) c.msec[i] = int(it->second.arr[size_t(i)]);
-    c.eps = float(f.num(A + "attention.layer_norm_rms_epsilon"));
+        for (int i = 0; i < 3; ++i) {
+            const double v = it->second.arr[size_t(i)];
+            if (!(v >= 0 && v <= c.head_dim) || v != std::floor(v)) throw std::runtime_error("GGUF key " + A + "rope.dimension_sections is out of range");
+            c.msec[i] = int(v);
+        }
+    c.eps = float(f.real(A + "attention.layer_norm_rms_epsilon"));
     if (c.gated_attention) {
-    c.lin_kheads = uint32_t(f.num(A + "ssm.group_count"));
-    c.lin_vheads = uint32_t(f.num(A + "ssm.time_step_rank"));
-    c.lin_dk = uint32_t(f.num(A + "ssm.state_size"));
-    c.lin_dv = uint32_t(f.num(A + "ssm.inner_size")) / c.lin_vheads;
-    c.conv_k = uint32_t(f.num(A + "ssm.conv_kernel"));
-    c.full_interval = uint32_t(f.num(A + "full_attention_interval"));
+    c.lin_kheads = uint32_t(f.whole(A + "ssm.group_count", 1));
+    c.lin_vheads = uint32_t(f.whole(A + "ssm.time_step_rank", 1));
+    c.lin_dk = uint32_t(f.whole(A + "ssm.state_size", 1));
+    c.lin_dv = uint32_t(f.whole(A + "ssm.inner_size")) / c.lin_vheads;
+    c.conv_k = uint32_t(f.whole(A + "ssm.conv_kernel"));
+    c.full_interval = uint32_t(f.whole(A + "full_attention_interval", 1));
     } else {
         c.lin_kheads = c.lin_vheads = 1; c.lin_dk = c.lin_dv = 32; c.conv_k = 4;
         c.full_interval = 1;
@@ -252,15 +332,15 @@ inline Config config_from_gguf(const GgufFile & f) {
     }
 
     if (!c.moe) {
-        c.ffn = uint32_t(f.num(A + "feed_forward_length"));
+        c.ffn = uint32_t(f.whole(A + "feed_forward_length"));
     } else {
         // The MoE file declares no `feed_forward_length` - only the per-expert and shared-expert
         // widths. `ffn` carries the per-expert width so the existing FFN plumbing keeps meaning
         // "the intermediate width of the FFN being applied".
-        c.expert_count = uint32_t(f.num(A + "expert_count"));
-        c.expert_used = uint32_t(f.num(A + "expert_used_count"));
-        c.expert_ff = uint32_t(f.num(A + "expert_feed_forward_length"));
-        c.shared_ff = uint32_t(f.num(A + "expert_shared_feed_forward_length"));
+        c.expert_count = uint32_t(f.whole(A + "expert_count"));
+        c.expert_used = uint32_t(f.whole(A + "expert_used_count"));
+        c.expert_ff = uint32_t(f.whole(A + "expert_feed_forward_length"));
+        c.shared_ff = uint32_t(f.whole(A + "expert_shared_feed_forward_length"));
         c.ffn = std::max(c.expert_ff, c.shared_ff);  // per-token FFN buffers serve the routed and the shared expert
         if (c.expert_count == 0 || c.expert_used == 0 || c.expert_used > c.expert_count)
             throw std::runtime_error("qwen35moe: expert_count/expert_used_count inconsistent (" +
@@ -308,7 +388,9 @@ inline Config config_from_gguf(const GgufFile & f) {
         }
     }
 
+    check_sizes(c);
     const auto & emb = f.tensors.at("token_embd.weight");
+    if (emb.ne.size() < 2) throw std::runtime_error("token_embd.weight is not a matrix");
     c.vocab = uint32_t(emb.ne[1]);
     c.tied = !f.tensors.count("output.weight");
     c.tiled = true;

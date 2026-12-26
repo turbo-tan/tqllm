@@ -846,6 +846,9 @@ __global__ void __launch_bounds__(256) u4h_gemm_k(const uint8_t * w4, const __ha
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
     const int rt = warp & 3, ks = warp >> 2;
     const int row0 = blockIdx.x * 64 + rt * 16, col0 = blockIdx.y * 64, nb = k / 32;
+    // Tiles of 8 columns that hold an input; the rest of the 64 is neither loaded, computed nor written. An expert of a prompt chunk gets
+    // about 20 inputs, so most of its last block is empty.
+    const int active_nt = (min(64, ncols - col0) + 7) / 8;
     const int ra = source_row + min(row0 + g, rows - 1), rb = source_row + min(row0 + g + 8, rows - 1);
     const uint32_t NEG1024 = 0xE400E400u;
     auto deq = [&](uint32_t w, uint32_t sel, uint32_t su, uint32_t mu) {
@@ -855,7 +858,7 @@ __global__ void __launch_bounds__(256) u4h_gemm_k(const uint8_t * w4, const __ha
     [[maybe_unused]] float c2[GATEUP ? NT : 1][4] = {};
     for (int base = 0; base < nb; base += 8) {  // 8 blocks (256 k) per step: warps ks = 0 / 1 take blocks base + 4 ks + t
         __syncthreads();  // previous step's tile reads are done
-        for (int i = threadIdx.x; i < 64 * 32; i += 256) {
+        for (int i = threadIdx.x; i < active_nt * 8 * 32; i += 256) {
             const int col = i / 32, q = i % 32, blk = base + q / 4;
             uint4 v = make_uint4(0, 0, 0, 0);
             if (col0 + col < ncols && blk < nb) {
@@ -888,6 +891,7 @@ __global__ void __launch_bounds__(256) u4h_gemm_k(const uint8_t * w4, const __ha
         }
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
+            if (nt >= active_nt) break;
             const uint4 * xp = xt + (nt * 8 + g) * XS + (ks * 4 + t) * 4;
             uint4 x4[4];
 #pragma unroll
@@ -913,6 +917,7 @@ __global__ void __launch_bounds__(256) u4h_gemm_k(const uint8_t * w4, const __ha
             }
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
+                if (nt >= active_nt) break;
                 const uint4 * xp = xt + (nt * 8 + g) * XS + (ks * 4 + t) * 4;
                 uint4 x4[4];
 #pragma unroll
@@ -927,33 +932,42 @@ __global__ void __launch_bounds__(256) u4h_gemm_k(const uint8_t * w4, const __ha
     float (*red)[32][NT * 4] = reinterpret_cast<float (*)[32][NT * 4]>(xt);  // 16 KB of the 33.8 KB tile
     if (ks == 1)
 #pragma unroll
-        for (int nt = 0; nt < NT; ++nt)
+        for (int nt = 0; nt < NT; ++nt) {
+            if (nt >= active_nt) break;
 #pragma unroll
             for (int i = 0; i < 4; ++i) red[rt][lane][nt * 4 + i] = c[nt][i];
+        }
     __syncthreads();
     if (ks == 0)
 #pragma unroll
-        for (int nt = 0; nt < NT; ++nt)
+        for (int nt = 0; nt < NT; ++nt) {
+            if (nt >= active_nt) break;
 #pragma unroll
             for (int i = 0; i < 4; ++i) c[nt][i] += red[rt][lane][nt * 4 + i];
+        }
     if constexpr (GATEUP) {  // second round for the up accumulators
         __syncthreads();
         if (ks == 1)
 #pragma unroll
-            for (int nt = 0; nt < NT; ++nt)
+            for (int nt = 0; nt < NT; ++nt) {
+                if (nt >= active_nt) break;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) red[rt][lane][nt * 4 + i] = c2[nt][i];
+            }
         __syncthreads();
         if (ks == 0)
 #pragma unroll
-            for (int nt = 0; nt < NT; ++nt)
+            for (int nt = 0; nt < NT; ++nt) {
+                if (nt >= active_nt) break;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) c2[nt][i] += red[rt][lane][nt * 4 + i];
+            }
     }
     if (ks == 0) {
         const int r = row0 + g;
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
+            if (nt >= active_nt) break;
             const int n0 = col0 + nt * 8 + 2 * t, n1 = n0 + 1;
             const auto put = [&](int col, int row, float value, [[maybe_unused]] float up) {
                 if (col < ncols) {

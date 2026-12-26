@@ -1,6 +1,7 @@
 #pragma once
 // Flash-Next per-sequence state: GDN recurrent state, attention K/V buffers and QSA indexer keys.
 #include "fn_checkpoint.hpp"
+#include "core/pinned_host.hpp"
 #include "decode_rules.hpp"
 #include "memory_plan.hpp"
 #include "fn_loop_cuda.cuh"
@@ -66,7 +67,7 @@ struct KvBuf {
                 // 700 MB of K/V pages, about 690 MB free beside the banks), and the QSA indexer allocated next failed
                 // "out of memory (qwen4exp_qsa.cu:1209)"
                 for (size_t i = 0; i < on_host.size(); ++i)
-                    if (!map_host_page(i)) { m.unreserve(p, reserved); throw std::runtime_error("out of memory: attention KV page"); }
+                    if (!map_host_page(i)) { m.unreserve(p, reserved); throw std::runtime_error(tqllm::pin_refused_text(page, tqllm::is_wsl())); }
                 return;
             }
         }
@@ -128,6 +129,17 @@ struct KvBuf {
                 break;
             }
         }
+    }
+    // The last `n` device pages, which nobody has written yet (the caller's count), to the host without a copy; returns their bytes.
+    size_t unwritten_to_host(size_t n) {
+        size_t done = 0;
+        for (size_t i = on_host.size(); i-- > 0 && done < n;)
+            if (!on_host[i]) {
+                mem().unmap(at(i), page);
+                if (!mem().map(at(i), page, tqllm::KvTier::host)) tqllm::kv_lost_mapping("giving back an unwritten attention K/V page");
+                on_host[i] = 1; ++done;
+            }
+        return done * page;
     }
     bool host_is_prefix(size_t written) const { return !page || tqllm::flashnext::kv_host_is_prefix(on_host, (written + page - 1) / page); }
     // A kept sequence's buffer grown to n bytes with its first `keep` bytes: VMM maps pages after the mapped ones inside
@@ -270,11 +282,12 @@ inline const tqllm::KvFormat & kv_fmt(const Checkpoint * cp = nullptr) {
 inline int Checkpoint::trunk_state_slots() const {
     return loop_adapter && loop_adapter->active() ? loop_adapter->state_slots(config.layers) : config.layers;
 }
-inline int Checkpoint::count_attention_slots() const {
+inline int Checkpoint::count_attention_slots(bool here) const {
     int n = 0;
     const int slots = trunk_state_slots();
     for (int sl = 0; sl < slots; ++sl) {
         const int phys = (loop_adapter && loop_adapter->active()) ? loop_adapter->phys_layer(sl, config.layers) : sl;
+        if (here && run.split && !run.lr.owns(uint32_t(phys))) continue;
         if (has_tensor("blk." + std::to_string(phys) + ".indexer.k_proj.weight")) ++n;
     }
     return n;

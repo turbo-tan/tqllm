@@ -1128,6 +1128,198 @@ int main(int argc, char ** argv) try {
         cudaFree(dxb); cudaFree(dgb); cudaFree(dib);
     }
 
+    {   // Pure rule checks for narrow16 -> wide64 tail promotion (window.hpp).
+        check(!x3::xw_pmoe_promote_narrow_tails(0, 0, 8, 36, 82), "tail_promote: zero tails");
+        check(!x3::xw_pmoe_promote_narrow_tails(1, 0, 0, 36, 82), "tail_promote: zero w64_lim");
+        check(!x3::xw_pmoe_promote_narrow_tails(1, 0, 8, 0, 82), "tail_promote: zero w64_items");
+        check(!x3::xw_pmoe_promote_narrow_tails(1, 0, 8, 36, 0), "tail_promote: zero dev_sms");
+        // DS41 GU (36 items/part) on 82 SMs: 1..2 tails fit in 1 wave; 3 standalone does not; 1 open + 3 tails fits in 2 waves.
+        check(x3::xw_pmoe_promote_narrow_tails(1, 0, 8, 36, 82), "tail_promote: DS41 GU 1 tail");
+        check(x3::xw_pmoe_promote_narrow_tails(2, 0, 8, 36, 82), "tail_promote: DS41 GU 2 tails");
+        check(!x3::xw_pmoe_promote_narrow_tails(3, 0, 8, 36, 82), "tail_promote: DS41 GU 3 standalone tails stay narrow");
+        check(x3::xw_pmoe_promote_narrow_tails(3, 1, 8, 36, 82), "tail_promote: DS41 GU 1 open + 3 tails merge");
+        check(!x3::xw_pmoe_promote_narrow_tails(4, 1, 8, 36, 82), "tail_promote: DS41 GU 1 open + 4 tails > 2 waves");
+        // NemoChonk UP (56 items/part) on 82 SMs: 1 standalone or 1 open + 1 tail; 2 standalone stays narrow.
+        check(x3::xw_pmoe_promote_narrow_tails(1, 0, 8, 56, 82), "tail_promote: NemoChonk UP 1 tail");
+        check(!x3::xw_pmoe_promote_narrow_tails(2, 0, 8, 56, 82), "tail_promote: NemoChonk UP 2 standalone stay narrow");
+        check(x3::xw_pmoe_promote_narrow_tails(1, 1, 8, 56, 82), "tail_promote: NemoChonk UP 1 open + 1 tail merge");
+        // Respects w64_lim and avoids signed overflow on huge inputs.
+        check(!x3::xw_pmoe_promote_narrow_tails(9, 0, 8, 8, 170), "tail_promote: exceeds w64_lim");
+        check(!x3::xw_pmoe_promote_narrow_tails(INT_MAX, 1, 8, 36, 82), "tail_promote: INT_MAX overflow safe");
+
+        // Live GPU bitwise check: 10 same-codec experts at c=13 (tail_cnt=10 > w64_lim=8 => stays unpromoted
+        // narrow16, exercising L.n<=XW_MAX_N zero-fill in xw_pmoe_had_in) must match per-expert promoted wide64
+        // (tail_cnt=1 => promoted to wide64, exercising L.n>XW_MAX_N skip-zero-fill) bit for bit.
+        const int E10 = 10, c10 = 13, r10 = 512, k10 = 1024;
+        std::vector<char> raw10;
+        for (int e = 0; e < E10; ++e) {
+            const X3Record rec = x3_record_make(r10, k10, 48u, X3_CODEC_MUL1);
+            raw10.insert(raw10.end(), reinterpret_cast<const char *>(&rec),
+                         reinterpret_cast<const char *>(&rec) + sizeof rec);
+            for (size_t i = 0; i < size_t(r10 / 16) * size_t(k10 / 16) * 48u; ++i) {
+                const uint16_t w = uint16_t(lcg() >> 16);
+                raw10.insert(raw10.end(), reinterpret_cast<const char *>(&w), reinterpret_cast<const char *>(&w) + 2);
+            }
+            for (int i = 0; i < k10 + r10; ++i) {
+                const __half h = __float2half(0.5f + std::fabs(rnd()));
+                raw10.insert(raw10.end(), reinterpret_cast<const char *>(&h), reinterpret_cast<const char *>(&h) + 2);
+            }
+        }
+        const Mat m10 = wf->load(raw10, r10 * E10, k10, upload, s);
+        const int tot10 = E10 * c10;
+        std::vector<__half> hx10(size_t(tot10) * k10);
+        for (auto & v : hx10) v = __float2half(rnd());
+        std::vector<int> cnt10(E10, c10);
+        std::vector<int> grp10(size_t(tot10), 0);
+        for (int i = 0; i < tot10; ++i) grp10[size_t(i)] = i;
+        __half * dx10 = up(hx10);
+        int * dg10 = up(grp10);
+        __nv_bfloat16 * dy_unprom = nullptr, * dy_prom = nullptr;
+        ck(cudaMalloc(&dy_unprom, size_t(tot10) * r10 * 2));
+        ck(cudaMalloc(&dy_prom, size_t(tot10) * r10 * 2));
+        ck(cudaMemsetAsync(dy_unprom, 0xA5, size_t(tot10) * r10 * 2, s));
+        ck(cudaMemsetAsync(dy_prom, 0xA5, size_t(tot10) * r10 * 2, s));
+        check(wf->expert_gemm_with_host_counts(m10, dx10, dy_unprom, r10, nullptr, cnt10.data(), dg10, c10, E10, 1,
+                                               true, s),
+              "tail_promote: 10-expert unpromoted narrow16 pass");
+        for (int e = 0; e < E10; ++e) {
+            std::vector<int> one_cnt(E10, 0);
+            one_cnt[size_t(e)] = c10;
+            check(wf->expert_gemm_with_host_counts(m10, dx10, dy_prom, r10, nullptr, one_cnt.data(), dg10, c10, E10, 1,
+                                                   true, s),
+                  "tail_promote: 1-expert promoted wide64 pass");
+        }
+        ck(cudaStreamSynchronize(s));
+        const auto h_unprom = down(dy_unprom, size_t(tot10) * r10);
+        const auto h_prom = down(dy_prom, size_t(tot10) * r10);
+        if (wf->has_matvec_ld()) {
+            check(std::memcmp(h_unprom.data(), h_prom.data(), size_t(tot10) * r10 * 2) == 0,
+                  "tail_promote: unpromoted narrow16 == promoted wide64 bitwise (c=13)");
+        }
+        cudaFree(dy_unprom); cudaFree(dy_prom); cudaFree(dx10); cudaFree(dg10);
+    }
+
+    {   // Extra-wide pmoe_wide128 (BN = 128, K_TILE = 4) + wide64 (BN = 64, K_TILE = 8) + narrow (N = 16)
+        // across ALL 9 Mul1 codecs KH in {2,3,4,5,6,7,8,10,12} (every codec hits wide128 >= 81; 161 hits
+        // wide128 + wide64(33); 96/97 hit wave-2 end and wave-3 1-token start; 193 hits wide128+wide64+narrow),
+        // covering:
+        //   - cols = 128  (kp=1, k_slices=8: single K_TILE for BN=64 + fused H128),
+        //   - cols = 1024 (kp=1, k_slices=64: fused H128 for both per_slot_input=true and false, topk=8),
+        //   - cols = 2688 (kp=2, k_slices=84: partial K_TILE=8 tail),
+        //   - cols = 5248 (kp=4, k_slices=82: partial K_TILE=4 and K_TILE=8 tails),
+        //   - cols = 10368 (kp=8, k_slices=81: odd k_slices exercising has_p1==false at rows=256).
+        const int kh_all[9] = {2, 3, 4, 5, 6, 7, 8, 10, 12};
+        const int cnt_128[9] = {96, 81, 161, 97, 127, 128, 129, 193, 256};
+        const int E9 = 9, cap = 256;
+        int total_a = 0;
+        for (int e = 0; e < E9; ++e) total_a += cnt_128[e];
+        std::vector<int> h_cnt(cnt_128, cnt_128 + E9), h_grp(size_t(E9) * cap, -1);
+        int cur_a = 0;
+        for (int e = 0; e < E9; ++e)
+            for (int i = 0; i < cnt_128[e]; ++i) h_grp[size_t(e) * cap + i] = cur_a++;
+        // Split into 8 narrow-only passes (<= 32/expert) for bitwise wide128+wide64+narrow == narrow-only check.
+        constexpr int kNarPasses = 8;
+        std::array<std::vector<int>, kNarPasses> n_cnt, n_grp;
+        std::array<int *, kNarPasses> d_ng{};
+        for (int p = 0; p < kNarPasses; ++p) {
+            n_cnt[size_t(p)].assign(E9, 0);
+            n_grp[size_t(p)].assign(size_t(E9) * 32, -1);
+            for (int e = 0; e < E9; ++e) {
+                const int c = std::max(0, std::min(32, cnt_128[e] - p * 32));
+                n_cnt[size_t(p)][size_t(e)] = c;
+                for (int i = 0; i < c; ++i) n_grp[size_t(p)][size_t(e) * 32 + i] = h_grp[size_t(e) * cap + p * 32 + i];
+            }
+            d_ng[size_t(p)] = up(n_grp[size_t(p)]);
+        }
+        int * dgw = up(h_grp);
+        const size_t pad_el = 512;
+        auto guard_ok_128 = [&](const std::vector<__nv_bfloat16> & buf, size_t start, size_t cnt) {
+            for (size_t i = 0; i < cnt; ++i) {
+                uint16_t v = 0;
+                std::memcpy(&v, &buf[start + i], 2);
+                if (v != 0xA5A5u) return false;
+            }
+            return true;
+        };
+        struct WideCase { int rows, cols, topk; bool per_slot; };
+        const WideCase cases[] = {
+            {640, 128,   1, true},
+            {640, 1024,  1, true},
+            {640, 1024,  8, false},
+            {640, 2688,  1, true},
+            {640, 5248,  1, true},
+            {256, 10368, 1, true},
+        };
+        for (const auto & tc : cases) {
+            const int rows = tc.rows, cols = tc.cols;
+            const size_t out_el = size_t(total_a) * size_t(rows);
+            std::vector<char> raw9;
+            for (int e = 0; e < E9; ++e) {
+                const uint32_t words = uint32_t(8 * kh_all[e]);
+                const X3Record rec = x3_record_make(uint32_t(rows), uint32_t(cols), words, X3_CODEC_MUL1);
+                raw9.insert(raw9.end(), reinterpret_cast<const char *>(&rec),
+                            reinterpret_cast<const char *>(&rec) + sizeof rec);
+                for (size_t i = 0; i < size_t(rows / 16) * size_t(cols / 16) * words; ++i) {
+                    const uint16_t w = uint16_t(lcg() >> 16);
+                    raw9.insert(raw9.end(), reinterpret_cast<const char *>(&w),
+                                reinterpret_cast<const char *>(&w) + 2);
+                }
+                for (int i = 0; i < cols + rows; ++i) {
+                    const __half h = __float2half(0.5f + std::fabs(rnd()));
+                    raw9.insert(raw9.end(), reinterpret_cast<const char *>(&h),
+                                reinterpret_cast<const char *>(&h) + 2);
+                }
+            }
+            const Mat m9 = wf->load(raw9, rows * E9, cols, upload, s);
+            check(wf->has_native_expert_gemm(m9, rows) == wf->has_matvec_ld(),
+                  "has_native_expert_gemm tracks window availability for X3 banks");
+            const size_t x_rows = tc.per_slot ? size_t(total_a) : size_t((total_a + tc.topk - 1) / tc.topk);
+            std::vector<__half> hx(x_rows * size_t(cols));
+            for (auto & v : hx) v = __float2half(rnd());
+            __half * dx = up(hx);
+            __nv_bfloat16 * dy_nar = nullptr, * dy_w128 = nullptr;
+            ck(cudaMalloc(&dy_nar, out_el * 2));
+            ck(cudaMalloc(&dy_w128, (out_el + 2 * pad_el) * 2));
+            ck(cudaMemsetAsync(dy_nar, 0xA5, out_el * 2, s));
+            ck(cudaMemsetAsync(dy_w128, 0xA5, (out_el + 2 * pad_el) * 2, s));
+            for (int p = 0; p < kNarPasses; ++p) {
+                check(wf->expert_gemm_with_host_counts(m9, dx, dy_nar, rows, nullptr, n_cnt[size_t(p)].data(),
+                                                       d_ng[size_t(p)], 32, E9, tc.topk, tc.per_slot, s),
+                      "wide128 ref narrow pass cols=" + std::to_string(cols));
+            }
+            check(wf->expert_gemm_with_host_counts(m9, dx, dy_w128 + pad_el, rows, nullptr, h_cnt.data(), dgw,
+                                                   cap, E9, tc.topk, tc.per_slot, s),
+                  "wide128+wide64+narrow pass cols=" + std::to_string(cols));
+            ck(cudaStreamSynchronize(s));
+            const auto r_nar = down(dy_nar, out_el);
+            const auto r_got = down(dy_w128, out_el + 2 * pad_el);
+            const bool ok_guard = guard_ok_128(r_got, 0, pad_el) && guard_ok_128(r_got, pad_el + out_el, pad_el);
+            double num = 0.0, den = 0.0;
+            size_t bdiffs = 0;
+            for (size_t i = 0; i < out_el; ++i) {
+                uint16_t a = 0, b = 0;
+                std::memcpy(&a, &r_nar[i], 2);
+                std::memcpy(&b, &r_got[pad_el + i], 2);
+                if (a != b) ++bdiffs;
+                const double fa = __bfloat162float(r_nar[i]), fb = __bfloat162float(r_got[pad_el + i]);
+                num += (fa - fb) * (fa - fb);
+                den += fa * fa;
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-12));
+            std::printf("x3_moe wide128 all-9 codecs rows=%d cols=%d per_slot=%d: bit_diffs=%zu rel=%.2e guard=%s\n",
+                        rows, cols, tc.per_slot ? 1 : 0, bdiffs, rel, ok_guard ? "OK" : "OVERWRITE");
+            if (wf->has_matvec_ld()) {
+                check(bdiffs == 0, "wide128 all-9 codecs bitwise == narrow pmoe cols=" + std::to_string(cols));
+            } else {
+                check(rel < 1e-3, "wide128 fallback close to narrow under x3v cols=" + std::to_string(cols));
+            }
+            check(ok_guard, "wide128 no leading/trailing OOB write cols=" + std::to_string(cols));
+            cudaFree(dx); cudaFree(dy_nar); cudaFree(dy_w128);
+        }
+        for (int p = 0; p < kNarPasses; ++p) cudaFree(d_ng[size_t(p)]);
+        cudaFree(dgw);
+    }
+
     {   // Fused dense pair_matvec_f32 (equal & asymmetric rows, cols=5120 kparts>1) and grouped_slices_matvec_f32
         // (groups = 4, 8, and 12 crossing XW_MAX_PARTS = 8, cols=2048 kparts>1): bitwise identity vs per-matrix
         // matvec_f32 across NB=1 and NB=2 (n=1..16), leading+trailing OOB sentinels, poisoned-output rejection
@@ -1597,8 +1789,8 @@ int main(int argc, char ** argv) try {
                     if (r2 > 0) check(std::sqrt(e2 / r2) < 1e-2, "K1.0 expert matvec vs host GEMV");
                     cudaFree(dx); cudaFree(de); cudaFree(ds); cudaFree(y0); cudaFree(y1);
                 }
-            // prompt path: narrow and wide passes for every width; layouts given, absent (read from the slots), device counts
-            const int cnt_e[E] = {75, 1, 48, 33, 17, 64}, cap = 75;
+            // prompt path: narrow, wide64, and wide128 passes for every width (incl. KH=2 at 96); layouts given, absent, device counts
+            const int cnt_e[E] = {96, 1, 81, 33, 17, 64}, cap = 96;
             int total = 0;
             std::vector<int> ce(E), cs(E), ge(size_t(E) * cap, -1), gs(ge);
             for (int e = 0; e < E; ++e) {

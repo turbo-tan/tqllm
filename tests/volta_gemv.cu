@@ -271,8 +271,9 @@ void bench() {
     }
 }
 #if VOLTA_API
-void test_volta_i8h_fused_parity() {
-    const int k = 512, lr = 256, st = 4, rows = 512, nc = 6;
+// 24 rows: an --np block; above 16 the kernels returned without writing their output
+void test_volta_i8h_fused_parity(int nc) {
+    const int k = 512, lr = 256, st = 4, rows = 512;
     const auto rg = raw_blocks(8, int64_t(rows) * k / 32);
     const auto ru = raw_blocks(8, int64_t(rows) * k / 32);
     const std::vector<char> cg(rg.begin(), rg.end()), cu(ru.begin(), ru.end());
@@ -312,7 +313,7 @@ void test_volta_i8h_fused_parity() {
         std::puts("FAIL: volta kq_i8h 1-row vs batch parity");
         std::exit(1);
     }
-    std::puts("ok   volta kq_i8h 1-row == 6-row parity");
+    std::printf("ok   volta kq_i8h 1-row == %d-row parity\n", nc);
 }
 #endif
 }  // namespace
@@ -356,7 +357,7 @@ int main(int argc, char ** argv) {
     test_format(1, "F16", 300, 1024, true);
     test_head_formats(600, 1024);
 #if VOLTA_API
-    test_volta_i8h_fused_parity();
+    for (const int nc : {6, 24}) test_volta_i8h_fused_parity(nc);
 #endif
     if (cudaGetLastError() != cudaSuccess) { std::puts("FAIL: CUDA error"); return 1; }
     std::puts("volta gemv: PASS");
