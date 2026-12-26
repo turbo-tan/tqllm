@@ -218,6 +218,26 @@ static void fit_chunks() {
     }
 }
 
+// held_run: experts read at the start lie one after the other, in the base and in every chunk, and a run ends with its piece
+static void held_runs() {
+    const std::vector<size_t> sizes{100};
+    std::vector<char> base(1600), c0(1600), c1(1600);
+    HostExpertTier tier(1, 64, sizes, base.data(), base.size(), [](int, int e, char * d) { std::memset(d, 1 + e, 100); }, 1, 1600, 2);
+    tier.attach(0, c0.data()); tier.attach(1, c1.data());
+    require(warm_tier(tier, {1}, 64) == 48, "T10b: 48 of 64 experts read");
+    std::vector<int> ids(64); std::iota(ids.begin(), ids.end(), 0);
+    size_t at = 0; int runs = 0;
+    while (at < ids.size()) {
+        const size_t n = tier.held_run(0, ids, at, ids.size());
+        if (!n) { require(tier.peek(0, ids[at]) < 0, "T10b: 0 only for an expert that is not held"); ++at; continue; }
+        const char * p = tier.find(0, ids[at]);
+        for (size_t k = 0; k < n; ++k) require(tier.find(0, ids[at + k]) == p + k * 100, "T10b: the experts of a run lie one after the other");
+        at += n; ++runs;
+    }
+    require(runs == 3, "T10b: one run per piece, not " + std::to_string(runs));
+    require(tier.held_run(0, ids, 1, 5) == 4 && tier.held_run(0, {0, 2, 3}, 0, 3) == 1, "T10b: a run ends with the asked experts and at a gap");
+}
+
 // T11 warm_tier fills every free block, each layer its class's share, reading each expert once and evicting nothing
 static void warm_start() {
     const std::vector<size_t> sizes{100, 100, 300};
@@ -1942,7 +1962,7 @@ void run_host_expert_tier_wtinylfu_tests();
 int main() {
     try {
         lru_order(); unfenced_blocks_wait(); fence_covers_submitted_only(); pins_hold(); released_blocks(); released_stays(); ensure_reads_once(); size_classes(); demote_once();
-        elastic_chunks(); fit_chunks(); warm_start(); demote_and_byte_stats(); persistent_read_pool(); part_loader_fanout();
+        elastic_chunks(); fit_chunks(); held_runs(); warm_start(); demote_and_byte_stats(); persistent_read_pool(); part_loader_fanout();
         frequency_admission_and_bypass(); chunk_slack_packing(); async_cpu_lane_fetch(); ext_pins_and_touch_dma();
         streaming_cpu_lane_fetch(); fair_prefill_scan_lot_admission(); freq_gated_nonblocking_demote();
         exception_safety_and_abort_cleanup(); multiclass_freq_aging_and_find_pinned();

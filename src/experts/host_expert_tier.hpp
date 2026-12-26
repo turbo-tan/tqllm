@@ -233,6 +233,17 @@ public:
     int peek(int layer, int expert) const { return cls(layer).index.peek(layer, expert); }
     // Side-effect-free pointer lookup for an already-ensured expert (no hit-stat increment).
     const char * peek_ptr(int layer, int expert) const { const auto & c = cls(layer); const int b = c.index.peek(layer, expert); return b < 0 ? nullptr : block(c, b); }
+    // How many of ids[at, end) lie one after the other, block_bytes(layer) apart, in one piece of memory (the base or one chunk:
+    // a copy may not cross two allocations). 0: ids[at] is not held.
+    size_t held_run(int layer, const std::vector<int> & ids, size_t at, size_t end) const {
+        const auto & c = cls(layer);
+        if (at >= end) return 0;
+        const int first = c.index.peek(layer, ids[at]); if (first < 0) return 0;
+        const int stop = first < c.base_blocks ? c.base_blocks : first + c.per_chunk - (first - c.base_blocks) % c.per_chunk;
+        size_t n = 1;
+        while (at + n < end && first + int(n) < stop && c.index.peek(layer, ids[at + n]) == first + int(n)) ++n;
+        return n;
+    }
     void set_part_loader(int parts, LoadPart fn) {
         if (parts <= 1 || !fn) { parts_ = 1; part_load_ = nullptr; raw_part_load_ = nullptr; return; }
         parts_ = parts;

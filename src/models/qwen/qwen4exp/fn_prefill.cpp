@@ -6,6 +6,7 @@
 #include "volta_expert.hpp"
 #include "decode_rules.hpp"
 #include "host_expert_tier.hpp"
+#include "expert_run_copy.hpp"
 #include "routed_work.hpp"
 #include "formats/weight/nvfp4_mma_experts.cuh"
 
@@ -135,12 +136,10 @@ void DecodeModel::stage_upload(PrefillStage & st, MixedExpertCache & cache, int 
             for (size_t r = g0; r < g1; ++r) upload_compact(src[r - g0], r - g0, st.plan[r]);
             finish_compact_meta();
         } else {
-            for (size_t r = g0; r < g1; ++r) {
-                size_t po = 0;
-                for (int i = 0; i < 6; ++i) {
-                    if (lay.piece[i]) ck(cudaMemcpyAsync(st.half[b] + off[i] + (r - g0) * lay.piece[i], src[r - g0] + po, lay.piece[i], cudaMemcpyHostToDevice, st.copy));
-                    po += lay.piece[i];
-                }
+            // neighbours in the tier go in one call per part, as from the pinned pack below
+            for (size_t r = g0, n = 0; r < g1; r += n) {
+                n = std::max<size_t>(1, tier.held_run(layer, st.plan, r, g1));
+                ck(tqllm::upload_expert_run(src[r - g0], n, tier.block_bytes(layer), lay.piece, st.half[b], off, r - g0, st.copy));
             }
             st.copy_bytes += double(W) * lay.block;
         }
@@ -158,12 +157,7 @@ void DecodeModel::stage_upload(PrefillStage & st, MixedExpertCache & cache, int 
     } else {
         for (size_t r0 = g0; r0 < g1;) {
             size_t r1 = r0 + 1; while (r1 < g1 && st.plan[r1] == st.plan[r1 - 1] + 1) ++r1;
-            const char * src = lay.src0 + size_t(st.plan[r0]) * lay.block; size_t po = 0;
-            for (int i = 0; i < 6; ++i) {
-                if (lay.piece[i]) ck(cudaMemcpy2DAsync(st.half[b] + off[i] + (r0 - g0) * lay.piece[i], lay.piece[i], src + po, lay.block,
-                                                       lay.piece[i], r1 - r0, cudaMemcpyHostToDevice, st.copy));
-                po += lay.piece[i];
-            }
+            ck(tqllm::upload_expert_run(lay.src0 + size_t(st.plan[r0]) * lay.block, r1 - r0, lay.block, lay.piece, st.half[b], off, r0 - g0, st.copy));
             st.copy_bytes += double(r1 - r0) * lay.block; r0 = r1;
         }
     }
