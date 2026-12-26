@@ -65,10 +65,10 @@ struct DecodeModel {
     std::unique_ptr<Device<__nv_bfloat16>> res_keep_b;  // the layer-major prefill's BF16 wide rows (prefill_wide_bf16)  // [n][width] of the last step, persistent (grows with the prefill chunk)
     AttentionState mtp_att; std::unique_ptr<Device<float>> mtp_h;  // MTP block KV and its last wide output
     float draft_conf = 1.f;  // top probability of the last MTP draft (FnConfig::draft_tau)
-    bool kv_moved_mid_prompt = false;  // kv_make_room moved pages of this prompt; kv_to_host ends it
     // After a long prompt: the trunk's K/V pages wholly below len - keep move to pinned host memory (same addresses);
     // returns the device bytes freed. TQFN_KV_HOST_KEEP: positions kept on the device (32768); TQFN_KV_HOST=0: off.
-    size_t kv_to_host(size_t keep_rows = SIZE_MAX, bool reset_gather_cache = true) {
+    // moved_mid_prompt: kv_make_room moved pages of this prompt (kv_gather_asks_again).
+    size_t kv_to_host(size_t keep_rows = SIZE_MAX, bool reset_gather_cache = true, bool moved_mid_prompt = false) {
         const size_t keep = keep_rows == SIZE_MAX ? size_t(fn_kv_host_keep(cp)) : keep_rows;
         size_t freed = 0;
         for (size_t l = 0; l <= att.size(); ++l) {  // the trunk's attention layers, then the MTP layer (index L, its own gather)
@@ -87,13 +87,12 @@ struct DecodeModel {
                 if (!a.v->on_host[i] && a.v->move(i, true)) freed += a.v->page;
             if (a.k->any_host() || a.v->any_host()) {
                 const bool fresh = size_t(l) >= host_gathers().size() || !host_gathers()[size_t(l)];
-                if (tqllm::flashnext::kv_gather_asks_again(freed, kv_moved_mid_prompt) && l < host_gather_oom_epoch().size())
+                if (tqllm::flashnext::kv_gather_asks_again(freed, moved_mid_prompt) && l < host_gather_oom_epoch().size())
                     host_gather_oom_epoch()[l] = UINT64_MAX;
                 make_host_gather(cp, int(l));  // decode reads these rows through it: made before the bank refill
                 if (host_gather(int(l)) && (fresh || !had_host || reset_gather_cache)) host_gather(int(l))->reset_cache(a.k->p, nullptr);
             }
         }
-        kv_moved_mid_prompt = false;
         return freed;
     }
     // Between two chunks of a long prompt that the device does not hold: the oldest pages go to host memory so that the rows
@@ -116,7 +115,6 @@ struct DecodeModel {
                 }
             }
         }
-        kv_moved_mid_prompt = kv_moved_mid_prompt || freed;
         if (tqllm::debug_on("mem") || tqllm::debug_on("fn_prefill_log"))
             std::fprintf(stderr, "tqllm: K/V room for rows up to %zu: %zu rows a buffer on the device, %.0f MB of the oldest to host memory (%.0f MB free before)\n",
                          rows_end, device_rows, freed / 1048576.0, free_bytes / 1048576.0);

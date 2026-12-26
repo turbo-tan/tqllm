@@ -1682,6 +1682,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     }
     bool stepped = false;  // turn: a short chunk ran as decode steps since the last layer-major chunk
     bool tail_refilled = false;
+    bool kv_moved = false;  // kv_make_room moved pages of this prompt; local: a cancelled prompt leaves nothing for the next one
     for (int b = b0, e = 0; b < P; b = e) {
         e = chunk_end(b, step_rows);
         // decode steps build the banks of lent layers from the memory the plan had counted for its layer-major chunks
@@ -1703,7 +1704,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                     using kclk = std::chrono::steady_clock; const auto k0 = kclk::now();
                     const bool had_any_host = std::any_of(S().model_->att.begin(), S().model_->att.end(),
                         [](const auto & a) { return a.k && a.k->vmm && (a.k->any_host() || a.v->any_host()); });
-                    if (const size_t freed = S().model_->kv_to_host(SIZE_MAX, !had_any_host)) {
+                    if (const size_t freed = S().model_->kv_to_host(SIZE_MAX, !had_any_host, kv_moved)) {
                         if (!had_any_host) ++f_.cp->rt.kv_epoch;
                         std::fprintf(stderr, "tqllm: attention KV: %.0f MB of old positions moved to host memory in %.0f ms\n", freed / 1048576.0,
                                      std::chrono::duration<double, std::milli>(kclk::now() - k0).count());
@@ -1798,7 +1799,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 [](const auto & a) { return a.k && a.k->vmm && (a.k->any_host() || a.v->any_host()); });
             const size_t most = f_.cp->rt.kv_plan_rows ? kv_init_device_rows(*f_.cp, size_t(S().model_->kv_capacity), kv_keep)
                                                        : tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384));
-            if (S().model_->kv_make_room(size_t(next_end), most, free_now(), kv_headroom) && !had_any_host) ++f_.cp->rt.kv_epoch;
+            const bool moved = S().model_->kv_make_room(size_t(next_end), most, free_now(), kv_headroom) > 0;
+            kv_moved = kv_moved || moved;
+            if (moved && !had_any_host) ++f_.cp->rt.kv_epoch;
             S().model_->ensure_kv_tail_on_device(std::min(S().model_->kv_capacity, next_end));
         }
     }
@@ -1855,7 +1858,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         using kclk = std::chrono::steady_clock; const auto k0 = kclk::now();
         const bool had_any_host = std::any_of(S().model_->att.begin(), S().model_->att.end(),
             [](const auto & a) { return a.k && a.k->vmm && (a.k->any_host() || a.v->any_host()); });
-        if (const size_t freed = S().model_->kv_to_host(SIZE_MAX, !had_any_host)) {
+        if (const size_t freed = S().model_->kv_to_host(SIZE_MAX, !had_any_host, kv_moved)) {
             if (!had_any_host) ++f_.cp->rt.kv_epoch;
             std::fprintf(stderr, "tqllm: attention KV: %.0f MB of old positions moved to host memory in %.0f ms\n", freed / 1048576.0,
                          std::chrono::duration<double, std::milli>(kclk::now() - k0).count());
