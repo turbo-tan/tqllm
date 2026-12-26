@@ -322,6 +322,7 @@ set_tests_properties(tqsense-format PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(test-tqsense-readouts tests/tqsense_readouts.cpp)  # tqSense readouts: request parsing / validation and response JSON
 target_include_directories(test-tqsense-readouts PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME tqsense-readouts COMMAND test-tqsense-readouts)
+add_test(NAME tqsense-readouts-plan COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tqsense_readouts_plan.py)  # the live test's lengths, no GPU
 add_executable(test-draft-tree-8k tests/draft_tree_8k.cpp src/spec/draft_tree.cpp)  # the 8K release lattice fixture: baselines (ctest) and the policy gate (--gate)
 add_test(NAME draft-tree-8k COMMAND test-draft-tree-8k)
 set_tests_properties(draft-tree-8k PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
