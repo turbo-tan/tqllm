@@ -16,13 +16,16 @@ __global__ void __launch_bounds__(128) mma_hc_up_mix_k(
     const int ra = s * h + min(row_base + g, h - 1);
     const int rb = HALF_ROW ? ra : (s * h + min(row_base + g + 8, h - 1));
     const uint32_t NEG1024 = 0xE400E400u;
-    float c[NT][4] = {}, first[CHAINS == 2 ? NT : 1][4] = {};
+    float c[NT][4] = {}; [[maybe_unused]] float first[CHAINS == 2 ? NT : 1][4] = {};
     for (int sb = t; sb < 8; sb += 4) {
-        if constexpr (CHAINS == 2) if (sb >= 4)
+        if constexpr (CHAINS == 2) {  // braces: nvcc 12.8 on Windows loses the statement after a bare pragma here
+            if (sb >= 4) {
 #pragma unroll
-            for (int nt = 0; nt < NT; ++nt)
+                for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
-                for (int i = 0; i < 4; ++i) { first[nt][i] = c[nt][i]; c[nt][i] = 0.f; }
+                    for (int i = 0; i < 4; ++i) { first[nt][i] = c[nt][i]; c[nt][i] = 0.f; }
+            }
+        }
         uint4 x[NT][4];
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt)
@@ -58,11 +61,12 @@ __global__ void __launch_bounds__(128) mma_hc_up_mix_k(
             }
         }
     }
-    if constexpr (CHAINS == 2)
+    if constexpr (CHAINS == 2) {
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
             for (int i = 0; i < 4; ++i) c[nt][i] = __fadd_rn(first[nt][i], c[nt][i]);
+    }
     __shared__ float sm[4][8 * NT][HALF_ROW ? 8 : 16];
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
