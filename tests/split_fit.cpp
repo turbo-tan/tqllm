@@ -290,6 +290,86 @@ int main() {
         check(s7.kind == tqllm::SplitFitStep::fail && l7 == 2,
               "impossible budget jumps to min_ctx and fails in 2 loads");
     }
+    {   // NemoChonk 422B VMM 2 MiB granule step model (#589): 12 DSA layers, K=512 B/row, V=512 B/row, IK=256 B/row, idx=32*4 B/pos.
+        // Between 57344 (847.000 MiB) and 58368 (919.125 MiB) lies a 72.125 MiB cliff; linear kv_bytes_per_pos bounces
+        // 65536 -> 58368 -> 54272 -> 55296 -> 56320 -> 57344 (6 loads).
+        auto vmm_kv_bytes = [](uint32_t c) -> uint64_t {
+            constexpr uint64_t gran = 2ull << 20;
+            constexpr uint64_t n_attn = 12, row_k = 512, row_v = 512, row_ik = 256, idx_rows = 32;
+            if (c <= 16384u) return n_attn * uint64_t(c) * (row_k + row_v + row_ik) + idx_rows * uint64_t(c) * 4u;
+            const uint64_t gk = (uint64_t(c) * row_k + gran - 1u) / gran;
+            const uint64_t gv = (uint64_t(c) * row_v + gran - 1u) / gran;
+            const uint64_t gik = (uint64_t(c) * row_ik + gran - 1u) / gran;
+            return n_attn * (gk + gv + gik) * gran + idx_rows * uint64_t(c) * 4u;
+        };
+        auto run_vmm = [&](uint32_t asked, uint32_t min_ctx, uint64_t tier_kv_budget, uint64_t no_tier_kv_budget, bool exact_kv) {
+            tqllm::SplitFit f(asked, min_ctx, margin);
+            uint32_t ctx = asked;
+            int loads = 0;
+            tqllm::SplitFitStep step{tqllm::SplitFitStep::fail, 0};
+            bool dropped = false;
+            std::vector<uint32_t> trace;
+            while (loads < 12) {
+                ++loads;
+                trace.push_back(ctx);
+                const uint64_t kv = vmm_kv_bytes(ctx);
+                const bool ok_tier = tier_kv_budget >= kv;
+                const bool ok_any = no_tier_kv_budget >= kv;
+                uint32_t th = 0, nh = 0;
+                if (exact_kv) {
+                    th = tqllm::fit_ctx_from_kv_cost(ctx, tier_kv_budget, kv, vmm_kv_bytes);
+                    nh = tqllm::fit_ctx_from_kv_cost(ctx, no_tier_kv_budget, kv, vmm_kv_bytes);
+                } else {
+                    const uint64_t kv_pp = std::max<uint64_t>(15488, (kv + ctx - 1u) / ctx);
+                    th = tqllm::fit_ctx_from_headroom(ctx, tier_kv_budget, kv, kv_pp);
+                    nh = tqllm::fit_ctx_from_headroom(ctx, no_tier_kv_budget, kv, kv_pp);
+                }
+                const tqllm::SplitLoad ld{ok_any, ok_any ? margin : 0, margin * 20, true,
+                                          (ok_any && !ok_tier) ? (12ull << 30) : 0, th, nh};
+                step = f.next(ctx, {ld});
+                dropped = ld.dropped_tier > 0;
+                if (step.kind != tqllm::SplitFitStep::load) break;
+                ctx = step.ctx;
+            }
+            return std::tuple<tqllm::SplitFitStep, int, bool, uint32_t, std::vector<uint32_t>>{
+                step, loads, dropped, f.passed_over(), std::move(trace)};
+        };
+        const auto [sv1, lv1, dv1, pv1, tv1] = run_vmm(65536, 4096, 865ull << 20, 930ull << 20, true);
+        std::printf("VMM c1_12g_65k: keeps %u after %d loads (passed_over %u, trace:", sv1.ctx, lv1, pv1);
+        for (uint32_t c : tv1) std::printf(" %u", c);
+        std::printf(")\n");
+        check(sv1.kind == tqllm::SplitFitStep::keep && sv1.ctx == 57344 && !dv1 && lv1 == 2 && pv1 == 61440,
+              "VMM c1_12g_65k jumps 65536 -> 57344 in 2 loads (passed_over 61440)");
+        for (uint64_t b_mib : {863ull, 870ull}) {
+            const auto [sb, lb, db, pb, tb] = run_vmm(65536, 4096, b_mib << 20, 930ull << 20, true);
+            check(sb.kind == tqllm::SplitFitStep::keep && sb.ctx == 57344 && !db && lb == 2 && pb == 61440,
+                  "VMM bug-window " + std::to_string(b_mib) + " MiB jumps in 2 loads");
+        }
+        const auto [sv3, lv3, dv3, pv3, tv3] = run_vmm(65536, 4096, 828ull << 20, 930ull << 20, true);
+        check(sv3.kind == tqllm::SplitFitStep::keep && sv3.ctx == 53248 && !dv3 && lv3 == 2 && pv3 == 61440,
+              "VMM c3_auto_65k jumps 65536 -> 53248 in 2 loads (passed_over 61440)");
+        const auto [sv4, lv4, dv4, pv4, tv4] = run_vmm(65536, 61440, 865ull << 20, 930ull << 20, true);
+        check(sv4.kind == tqllm::SplitFitStep::keep && sv4.ctx == 61440 && dv4 && lv4 == 2 && pv4 == 0,
+              "VMM c4_12g_fitc61k jumps 65536 -> 61440 dropped in 2 loads");
+        const auto [sv5, lv5, dv5, pv5, tv5] = run_vmm(61440, 4096, 865ull << 20, 930ull << 20, true);
+        check(sv5.kind == tqllm::SplitFitStep::keep && sv5.ctx == 57344 && !dv5 && lv5 == 2 && pv5 == 61440,
+              "VMM c5_12g_61k jumps 61440 -> 57344 in 2 loads (passed_over 61440)");
+        const auto [sv6, lv6, dv6, pv6, tv6] = run_vmm(57344, 4096, 865ull << 20, 930ull << 20, true);
+        check(sv6.kind == tqllm::SplitFitStep::keep && sv6.ctx == 57344 && !dv6 && lv6 == 1 && pv6 == 0,
+              "VMM exact 57344 keeps in 1 load");
+        check(tqllm::fit_ctx_from_kv_cost(65536, 100, 100, [](uint32_t) { return uint64_t(0); }) == 0u,
+              "fit_ctx_from_kv_cost zero cost -> unknown");
+        check(tqllm::fit_ctx_from_kv_cost(65536, 1, vmm_kv_bytes(65536) + 1u, vmm_kv_bytes) == 1u,
+              "fit_ctx_from_kv_cost deficit >= cur_kv -> sentinel 1");
+        check(tqllm::fit_ctx_from_kv_cost(58000, 847ull << 20, vmm_kv_bytes(58000), vmm_kv_bytes) == 57344u,
+              "fit_ctx_from_kv_cost exact 847 MiB hits 57344");
+        check(tqllm::fit_ctx_from_kv_cost(58000, (847ull << 20) - 1u, vmm_kv_bytes(58000), vmm_kv_bytes) == 56320u,
+              "fit_ctx_from_kv_cost 847 MiB - 1 B steps down to 56320");
+        check(tqllm::fit_ctx_from_kv_cost(16384, 242ull << 20, vmm_kv_bytes(16384), vmm_kv_bytes) == 16384u,
+              "fit_ctx_from_kv_cost flat <= 16384 exact");
+        check(tqllm::fit_ctx_from_kv_cost(16384, UINT64_MAX, 0, vmm_kv_bytes) == (UINT32_MAX / 1024u * 1024u),
+              "fit_ctx_from_kv_cost huge surplus saturates cleanly");
+    }
     std::puts(failures ? "split fit: FAILED" : "split fit: OK");
     return failures ? 1 : 0;
 }
