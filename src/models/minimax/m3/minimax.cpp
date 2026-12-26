@@ -556,23 +556,24 @@ private:
     static int splits(int cols) { return std::max(1, std::min(64, cols / 512)); }
 
     double num(const std::string & k) const { return meta_.num(a_ + k); }
+    int whole(const char * k, int least = 0) const { return meta_.whole(a_ + k, least); }
 
     void configure() {
         const std::string arch = meta_.str("general.architecture");
         if (arch != "minimax-m3") throw std::runtime_error("minimax: wrong architecture " + arch);
         a_ = arch + ".";
-        H_ = int(num("embedding_length")); hq_ = int(num("attention.head_count")); hk_ = int(num("attention.head_count_kv"));
-        hd_ = int(num("attention.key_length")); rot_ = int(num("rope.dimension_count")); theta_ = float(num("rope.freq_base"));
-        experts_ = int(num("expert_count")); topk_ = int(num("expert_used_count")); eff_ = int(num("expert_feed_forward_length"));
-        ff_ = int(num("feed_forward_length")); sh_ff_ = int(num("expert_shared_feed_forward_length"));
-        dense_lead_ = int(num("leading_dense_block_count")); w_scale_ = float(num("expert_weights_scale"));
+        H_ = whole("embedding_length", 1); hq_ = whole("attention.head_count", 1); hk_ = whole("attention.head_count_kv", 1);
+        hd_ = whole("attention.key_length", 1); rot_ = whole("rope.dimension_count"); theta_ = float(num("rope.freq_base"));
+        experts_ = whole("expert_count", 1); topk_ = whole("expert_used_count", 1); eff_ = whole("expert_feed_forward_length");
+        ff_ = whole("feed_forward_length"); sh_ff_ = whole("expert_shared_feed_forward_length");
+        dense_lead_ = whole("leading_dense_block_count"); w_scale_ = float(num("expert_weights_scale"));
         alpha_ = float(num("swiglu_alpha")); limit_ = float(num("swiglu_limit"));
-        eps_ = float(num("attention.layer_norm_rms_epsilon")); vocab_ = int(num("vocab_size"));
+        eps_ = float(num("attention.layer_norm_rms_epsilon")); vocab_ = whole("vocab_size");
         eos_ = uint32_t(meta_.num("tokenizer.ggml.eos_token_id", 0));
-        ih_ = int(num("indexer.head_count")); idim_ = int(num("indexer.key_length")); itopk_ = int(num("indexer.top_k_blocks"));
-        iblock_ = int(num("indexer.block_size")); ilocal_ = int(num("indexer.local_blocks"));
-        if (context_ > uint32_t(num("context_length"))) throw std::runtime_error("minimax: context beyond the model's");
-        L_.resize(size_t(num("block_count")));
+        ih_ = whole("indexer.head_count"); idim_ = whole("indexer.key_length"); itopk_ = whole("indexer.top_k_blocks");
+        iblock_ = whole("indexer.block_size", 1); ilocal_ = whole("indexer.local_blocks");
+        if (context_ > uint32_t(whole("context_length"))) throw std::runtime_error("minimax: context beyond the model's");
+        L_.resize(size_t(whole("block_count", 1)));
         if (hq_ % W_ || hk_ % W_ || eff_ % W_ || ff_ % W_ || sh_ff_ % W_)
             throw std::runtime_error("minimax: heads / ff widths do not split over " + std::to_string(W_) + " ranks");
         hql_ = hq_ / W_; hkl_ = hk_ / W_; effl_ = eff_ / W_; ffl_ = ff_ / W_; shl_ = sh_ff_ / W_;
@@ -759,9 +760,9 @@ private:
         map_files(dmeta_);
         cur_ = &dmeta_;
         const std::string a = "minimax-m3.";
-        dblock_ = int(dmeta_.num(a + "dspark.block_size")); dmask_ = int(dmeta_.num(a + "dspark.mask_token_id"));
-        drank_ = int(dmeta_.num(a + "dspark.markov_rank")); dwindow_ = int(dmeta_.num(a + "dspark.sliding_window"));
-        dff_ = int(dmeta_.num(a + "dspark.feed_forward_length"));
+        dblock_ = dmeta_.whole(a + "dspark.block_size"); dmask_ = dmeta_.whole(a + "dspark.mask_token_id");
+        drank_ = dmeta_.whole(a + "dspark.markov_rank"); dwindow_ = dmeta_.whole(a + "dspark.sliding_window");
+        dff_ = dmeta_.whole(a + "dspark.feed_forward_length");
         const std::string ids = dmeta_.str(a + "dspark.target_layers");
         for (size_t at = 0; at < ids.size();) {
             const size_t c = ids.find(',', at);
@@ -772,7 +773,7 @@ private:
         dfc_ = mat("dspark.fc.weight");
         if (dfc_.cols != int(target_layers_.size()) * H_) throw std::runtime_error("minimax: draft fc width");
         dhid_norm_ = vec("dspark.hidden_norm.weight"); dout_norm_ = vec("dspark.output_norm.weight");
-        D_.resize(size_t(dmeta_.num(a + "block_count")));
+        D_.resize(size_t(dmeta_.whole(a + "block_count", 1)));
         for (size_t l = 0; l < D_.size(); ++l) {
             auto & Y = D_[l];
             const std::string p = "dspark.blk." + std::to_string(l) + ".";

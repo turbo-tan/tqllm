@@ -187,20 +187,20 @@ Dflash2Drafter::Dflash2Drafter(const std::string & path, int target_hidden, int 
       shortlist_k_(shortlist_k), shortlist_map_(shortlist_map), eps_(eps) {
     const auto f = gguf_open(path);
     const std::string A = "dflash.";
-    if (int(f.num(A + "embedding_length")) != hidden_) throw std::runtime_error("DFlash2 drafter: hidden size differs from the target");
+    if (f.whole(A + "embedding_length") != hidden_) throw std::runtime_error("DFlash2 drafter: hidden size differs from the target");
     if (f.tensors.count("markov_w1.weight")) throw std::runtime_error("DFlash2 drafter: a DSpark file (not supported by this module)");
-    ffn_ = int(f.num(A + "feed_forward_length")); heads_ = int(f.num(A + "attention.head_count"));
-    kvheads_ = int(f.num(A + "attention.head_count_kv")); hd_ = int(f.num(A + "attention.key_length"));
-    block_ = int(f.num(A + "block_size")); group_ = int(f.num(A + "conv_group_size"));
-    window_ = int(f.num(A + "attention.sliding_window", 0)); rank_ = int(f.num(A + "selector_rank"));
+    ffn_ = f.whole(A + "feed_forward_length", 1); heads_ = f.whole(A + "attention.head_count", 1);
+    kvheads_ = f.whole(A + "attention.head_count_kv", 1); hd_ = f.whole(A + "attention.key_length");
+    block_ = f.whole(A + "block_size", 1); group_ = f.whole(A + "conv_group_size", 1);
+    window_ = f.whole_or(A + "attention.sliding_window", 0); rank_ = f.whole(A + "selector_rank", 1);
     theta_ = float(f.num(A + "rope.freq_base"));
-    mask_id_ = uint32_t(f.num("tokenizer.ggml.mask_token_id"));
+    mask_id_ = uint32_t(f.whole("tokenizer.ggml.mask_token_id"));
     if (f.has(A + "tap_mode") && f.str(A + "tap_mode") == "next_attn_mix") next_attn_mix_ = true;
-    if (hd_ != 128 || int(f.num(A + "selector_top_k")) != 16 || int(f.num(A + "conv_kernel_size")) != 2 || block_ > 16 || window_ <= 0)
+    if (hd_ != 128 || f.whole(A + "selector_top_k") != 16 || f.whole(A + "conv_kernel_size") != 2 || block_ > 16 || window_ <= 0)
         throw std::runtime_error("DFlash2 drafter: unsupported shape");
     for (double v : dflash2_target_layers_from_gguf(f.kv.at(A + "target_layers").arr, hidden_))
         layers_.push_back(int(v) - 1);  // one-based in the GGUF
-    const int H = hidden_, nf = int(layers_.size()), qd = heads_ * hd_, kd = kvheads_ * hd_, nl = int(f.num(A + "block_count"));
+    const int H = hidden_, nf = int(layers_.size()), qd = heads_ * hd_, kd = kvheads_ * hd_, nl = f.whole(A + "block_count", 1);
 
     const Upload up = [this](const void * h, size_t b) { void * d = dev(b); ck(cudaMemcpy(d, h, b, cudaMemcpyHostToDevice)); return static_cast<const void *>(d); };
     auto format = [](uint32_t type) {

@@ -143,12 +143,32 @@ static void check_expert_count() {
     check(gguf_expert_count(shared) == 0, "2-D shared expert reports 0 (not an expert tensor)");
 }
 
+// ---- whole() / whole_or(): sizes and counts that go into an int --------------------------------
+static void check_whole() {
+    printf("\n[whole()]\n");
+    GgufFile f;
+    auto set = [&](double v) { GgufValue n; n.num = v; f.kv["x.count"] = n; };
+    set(2147483647.0);
+    check(f.whole("x.count") == 2147483647 && f.whole_or("x.count", 3) == 2147483647, "the largest int is read");
+    set(0);
+    check(f.whole("x.count") == 0, "0 is read when nothing asks for more");
+    expect_throw([&] { f.whole("x.count", 1); }, "x.count", "0 where at least 1 is needed");
+    for (const double bad : {-1.0, 0.5, 2147483648.0, 1e300}) {
+        set(bad);
+        expect_throw([&] { f.whole("x.count"); }, "x.count", "whole() out of range");
+        expect_throw([&] { f.whole_or("x.count", 3); }, "x.count", "whole_or() out of range");
+    }
+    expect_throw([&] { f.whole("x.none"); }, "x.none", "whole() on an absent key");
+    check(f.whole_or("x.none", 3) == 3, "whole_or() falls back on an absent key");
+}
+
 int main() {
     printf("=== C1 arch-detection host gate (no GPU, no model, no CUDA) ===\n");
     check_str_and_has();
     check_arch_prefix_derivation();
     check_shape_string();
     check_expert_count();
+    check_whole();
 
     if (failures) {
         printf("\nFAIL: %d check(s)\n", failures);

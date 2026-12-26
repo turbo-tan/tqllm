@@ -308,6 +308,13 @@ uint64_t GgufFile::count(const std::string & key, uint64_t fallback, uint64_t mo
         throw std::runtime_error("GGUF key " + key + " must be a whole number from 0 to " + std::to_string(most));
     return uint64_t(v);
 }
+int GgufFile::whole(const std::string & key, int least) const {
+    const double v = num(key);
+    if (!(v >= least && v <= std::numeric_limits<int>::max()) || v != std::floor(v))
+        throw std::runtime_error("GGUF key " + key + " must be a whole number of at least " + std::to_string(least));
+    return int(v);
+}
+int GgufFile::whole_or(const std::string & key, int fallback) const { return has(key) ? whole(key) : fallback; }
 
 // String KV. `value()` stores strings in GgufValue::str and leaves it empty for numeric values, so
 // an empty result for a PRESENT key means the key is not a string - report that distinctly rather

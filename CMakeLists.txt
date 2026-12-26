@@ -994,6 +994,11 @@ if(TQLLM_CUDA)
   target_include_directories(test-qwen35-gdn-bf16-ba PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-qwen35-gdn-bf16-ba PRIVATE tqllm CUDA::cudart)
   add_test(NAME qwen35_gdn_bf16_ba COMMAND test-qwen35-gdn-bf16-ba)
+  # sizes and counts the engines read from a file: a value out of range is refused by name
+  add_executable(test-engine-numbers tests/engine_numbers.cpp)
+  target_include_directories(test-engine-numbers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test-engine-numbers PRIVATE tqllm CUDA::cudart)
+  add_test(NAME engine_numbers COMMAND test-engine-numbers)
   # TQ3_4S grouped experts at the 35B-A3B shape, on the stack that carries the shared expert beside the routed ones
   add_executable(test-qwen35-expert-tq3 tests/qwen35_expert_tq3.cu)
   target_include_directories(test-qwen35-expert-tq3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

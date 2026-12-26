@@ -1,6 +1,7 @@
 #pragma once
 // qwen35 engine internals: device buffers, config readers, layer / MTP / DFlash records. Included by qwen35_engine.hpp.
 // Expects that header's includes before it.
+#include <limits>
 namespace tqllm {
 namespace qwen35_detail {
 
@@ -80,6 +81,7 @@ struct Config {
 inline uint32_t u32(const Json & o, const char * k) {
     const Json * v = o.get(k);
     if (!v) throw std::runtime_error(std::string("config.json missing ") + k);
+    if (!(v->num >= 0 && v->num <= std::numeric_limits<int32_t>::max())) throw std::runtime_error(std::string("config.json: ") + k + " is out of range");
     return uint32_t(v->num);
 }
 
@@ -115,7 +117,7 @@ inline Config read_config(const std::filesystem::path & dir) {
     if (!lt || lt->arr.size() != c.layers) throw std::runtime_error("config.json layer_types missing or wrong length");
     for (const auto & x : lt->arr) c.full.push_back(x.str == "full_attention");
     if (c.conv_k != 4) throw std::runtime_error("Gated DeltaNet conv kernel must be 4");
-    if (c.lin_vheads % c.lin_kheads) throw std::runtime_error("linear value heads must be a multiple of key heads");
+    if (!c.lin_kheads || c.lin_vheads % c.lin_kheads) throw std::runtime_error("linear value heads must be a multiple of key heads");
     return c;
 }
 
@@ -221,30 +223,30 @@ inline Config config_from_gguf(const GgufFile & f) {
     c.gated_attention = arch != "qwen3";
     if (f.has("pplx.embedding_length"))  // pplx-embed-v2-context: bidirectional attention, no LM head
         throw std::runtime_error("a contextual embedding model, not a chat model: tqserve serves it on POST /v1/embeddings");
-    const uint32_t blocks = uint32_t(f.num(A + "block_count"));
-    const uint32_t nextn = uint32_t(f.num(A + "nextn_predict_layers", 0));
+    const uint32_t blocks = uint32_t(f.whole(A + "block_count"));
+    const uint32_t nextn = uint32_t(f.whole_or(A + "nextn_predict_layers", 0));
     if (nextn > blocks) throw std::runtime_error("nextn_predict_layers exceeds block_count");
     c.layers = blocks - nextn;
-    c.hidden = uint32_t(f.num(A + "embedding_length"));
-    c.heads = uint32_t(f.num(A + "attention.head_count"));
-    c.kvheads = uint32_t(f.num(A + "attention.head_count_kv"));
-    c.head_dim = uint32_t(f.num(A + "attention.key_length", c.hidden / c.heads));
-    c.rot_dim = uint32_t(f.num(A + "rope.dimension_count", c.head_dim));
+    c.hidden = uint32_t(f.whole(A + "embedding_length", 1));
+    c.heads = uint32_t(f.whole(A + "attention.head_count", 1));
+    c.kvheads = uint32_t(f.whole(A + "attention.head_count_kv", 1));
+    c.head_dim = uint32_t(f.whole_or(A + "attention.key_length", int(c.hidden / c.heads)));
+    c.rot_dim = uint32_t(f.whole_or(A + "rope.dimension_count", int(c.head_dim)));
     c.theta = float(f.num(A + "rope.freq_base"));
-    c.ctx_train = uint32_t(f.num(A + "context_length", 0));
+    c.ctx_train = uint32_t(f.whole_or(A + "context_length", 0));
     if (const auto it = f.kv.find(A + "rope.scaling.type"); it != f.kv.end()) c.rope_type = it->second.str;
     c.rope_factor = float(f.num(A + "rope.scaling.factor", 1.0));
-    c.rope_orig_ctx = uint32_t(f.num(A + "rope.scaling.original_context_length", 0));
+    c.rope_orig_ctx = uint32_t(f.whole_or(A + "rope.scaling.original_context_length", 0));
     if (const auto it = f.kv.find(A + "rope.dimension_sections"); it != f.kv.end() && it->second.arr.size() >= 3)
         for (int i = 0; i < 3; ++i) c.msec[i] = int(it->second.arr[size_t(i)]);
     c.eps = float(f.num(A + "attention.layer_norm_rms_epsilon"));
     if (c.gated_attention) {
-    c.lin_kheads = uint32_t(f.num(A + "ssm.group_count"));
-    c.lin_vheads = uint32_t(f.num(A + "ssm.time_step_rank"));
-    c.lin_dk = uint32_t(f.num(A + "ssm.state_size"));
-    c.lin_dv = uint32_t(f.num(A + "ssm.inner_size")) / c.lin_vheads;
-    c.conv_k = uint32_t(f.num(A + "ssm.conv_kernel"));
-    c.full_interval = uint32_t(f.num(A + "full_attention_interval"));
+    c.lin_kheads = uint32_t(f.whole(A + "ssm.group_count", 1));
+    c.lin_vheads = uint32_t(f.whole(A + "ssm.time_step_rank", 1));
+    c.lin_dk = uint32_t(f.whole(A + "ssm.state_size", 1));
+    c.lin_dv = uint32_t(f.whole(A + "ssm.inner_size")) / c.lin_vheads;
+    c.conv_k = uint32_t(f.whole(A + "ssm.conv_kernel"));
+    c.full_interval = uint32_t(f.whole(A + "full_attention_interval", 1));
     } else {
         c.lin_kheads = c.lin_vheads = 1; c.lin_dk = c.lin_dv = 32; c.conv_k = 4;
         c.full_interval = 1;
@@ -252,15 +254,15 @@ inline Config config_from_gguf(const GgufFile & f) {
     }
 
     if (!c.moe) {
-        c.ffn = uint32_t(f.num(A + "feed_forward_length"));
+        c.ffn = uint32_t(f.whole(A + "feed_forward_length"));
     } else {
         // The MoE file declares no `feed_forward_length` - only the per-expert and shared-expert
         // widths. `ffn` carries the per-expert width so the existing FFN plumbing keeps meaning
         // "the intermediate width of the FFN being applied".
-        c.expert_count = uint32_t(f.num(A + "expert_count"));
-        c.expert_used = uint32_t(f.num(A + "expert_used_count"));
-        c.expert_ff = uint32_t(f.num(A + "expert_feed_forward_length"));
-        c.shared_ff = uint32_t(f.num(A + "expert_shared_feed_forward_length"));
+        c.expert_count = uint32_t(f.whole(A + "expert_count"));
+        c.expert_used = uint32_t(f.whole(A + "expert_used_count"));
+        c.expert_ff = uint32_t(f.whole(A + "expert_feed_forward_length"));
+        c.shared_ff = uint32_t(f.whole(A + "expert_shared_feed_forward_length"));
         c.ffn = std::max(c.expert_ff, c.shared_ff);  // per-token FFN buffers serve the routed and the shared expert
         if (c.expert_count == 0 || c.expert_used == 0 || c.expert_used > c.expert_count)
             throw std::runtime_error("qwen35moe: expert_count/expert_used_count inconsistent (" +
@@ -309,6 +311,7 @@ inline Config config_from_gguf(const GgufFile & f) {
     }
 
     const auto & emb = f.tensors.at("token_embd.weight");
+    if (emb.ne.size() != 2) throw std::runtime_error("token_embd.weight is not a matrix");
     c.vocab = uint32_t(emb.ne[1]);
     c.tied = !f.tensors.count("output.weight");
     c.tiled = true;

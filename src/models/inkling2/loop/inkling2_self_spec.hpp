@@ -9,11 +9,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -65,6 +67,18 @@ inline tqllm::Json read_json_file(const std::filesystem::path & f) {
     std::ifstream in(f, std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     return tqllm::Parser(text).parse();
+}
+// a number of a DFlash2 folder's config.json that must be there; json_whole: a size or count from `least` up to INT_MAX
+inline double json_num(const tqllm::Json & j, const char * k) {
+    const auto * v = j.get(k);
+    if (!v) throw std::runtime_error(std::string("inkling2 DFlash2 config: missing ") + k);
+    return v->num;
+}
+inline int json_whole(const tqllm::Json & j, const char * k, int least = 1) {
+    const double v = json_num(j, k);
+    if (!(v >= least && v <= std::numeric_limits<int>::max()) || v != std::floor(v))
+        throw std::runtime_error(std::string("inkling2 DFlash2 config: ") + k + " must be a whole number of at least " + std::to_string(least));
+    return int(v);
 }
 
 inline void apply_self_lora(cublasHandle_t blas, const SelfLora & lr, const bf16 * x, bf16 * y, int n, void * tmp_p);
