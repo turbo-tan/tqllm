@@ -185,7 +185,10 @@ void NemoChonkCuda::synchronize_blocking(const char * what) {
     } else {
         nemochonk_check(cudaStreamSynchronize(s()), what);
     }
+    cpu_out_up.settle();
+    mtp_embed_up.settle();
     graph_pos_up.settle();
+    gdp_rollback_pending = false;
     check_expert_slots();
 }
 
@@ -242,6 +245,9 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     cudaEvent_t ev = nullptr;
     nemochonk_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "creating router CUDA event");
     route_ev.reset(ev);
+    cudaEvent_t xev = nullptr;
+    nemochonk_check(cudaEventCreateWithFlags(&xev, cudaEventDisableTiming), "creating CPU latent CUDA event");
+    cpu_x_ev.reset(xev);
     cudaEvent_t sev = nullptr;
     nemochonk_check(cudaEventCreateWithFlags(&sev, cudaEventBlockingSync | cudaEventDisableTiming),
                     "creating blocking sync CUDA event");
@@ -317,6 +323,7 @@ NemoChonkCuda::~NemoChonkCuda() {
     cpu_out_up = CopyFence{};
     graph_pos_up = CopyFence{};
     sync_ev.reset();
+    cpu_x_ev.reset();
     route_ev.reset();
     d2h_stream.reset();
     miss_stream.reset();

@@ -120,4 +120,17 @@ cudaGraph_t capture_graph(cudaStream_t s, F && fn, const GraphAuxStream * aux = 
     }
     return g;
 }
+
+// Records an event on `s`, automatically using cudaEventRecordExternal when `s` is actively capturing a CUDA graph
+// so host-side synchronization (e.g. cudaEventSynchronize on router / CPU-lane D2H handoffs) observes the event on
+// every replay. Do NOT use for intra-graph fork/join events (e.g. mhc_ready / mhc_done), which must remain regular
+// graph-internal dependencies via cudaEventRecord().
+inline cudaError_t record_stream_event(cudaEvent_t ev, cudaStream_t s) noexcept {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    const cudaError_t q = cudaStreamIsCapturing(s, &st);
+    if (q != cudaSuccess) return q;
+    return (st == cudaStreamCaptureStatusActive)
+        ? cudaEventRecordWithFlags(ev, s, cudaEventRecordExternal)
+        : cudaEventRecord(ev, s);
+}
 }  // namespace tqllm
