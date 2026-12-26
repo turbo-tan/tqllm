@@ -288,14 +288,14 @@ bool FlashNextEngine::spec_advance() try {
         tqllm::flashnext::split_greedy_head_ok(bool(run.split), run.head_only, run.split ? run.split->world() : 1);
     const bool use_tree = dfl_on && dfl && head && !run.split && run.tree && dfl_tree_cfg &&
                           !dflash_use_dcut(f_.slots >= f_.cp->config.experts) && dflash_want > 1;
+    static const int copy_min = [] {
+        const char * s = std::getenv("TQFN_COPY_MIN");
+        return s ? std::atoi(s) : 6;
+    }();
     if (use_tree) {
         static const int tree_budget_cfg = [] {
             const char * s = std::getenv("TQFN_DFL_TREE_BUDGET");
             return s ? std::atoi(s) : 7;
-        }();
-        static const int copy_min = [] {
-            const char * s = std::getenv("TQFN_COPY_MIN");
-            return s ? std::atoi(s) : 6;
         }();
         const int tree_budget = std::clamp(tree_budget_cfg, 1, DecodeModel::FullStepGraphs::kMaxN - 1);
         std::vector<int> tree_toks, tree_par, tree_dep;
@@ -400,7 +400,7 @@ bool FlashNextEngine::spec_advance() try {
                 }
                 else if (dfl) {  // one sequence with a DFlash2 drafter (manifest dflash=): its block chain instead of MTP drafts
                     const int dlim = S().req_drafts_ > 0 ? S().req_drafts_ : (drafts > 0 ? drafts : f_.drafter->block() - 1);
-                    const int want = std::min(dlim, f_.drafter->block() - 1);
+                    const int want = tqllm::flashnext::chain_drafts(std::min(dlim, f_.drafter->block() - 1), run.exact);
                     const auto td0 = std::chrono::steady_clock::now();
                     f_.drafter->set_noise(S().temp_ > 0.f, S().seed_, uint32_t(S().out_.size()), S().temp_,
                                           tqllm::flashnext::coupled_draft_log_cut(S().top_k_, S().top_p_));
@@ -416,9 +416,10 @@ bool FlashNextEngine::spec_advance() try {
                     }
                     dr.assign(d.begin(), d.begin() + std::min(keep, int(d.size())));
                     if (want > 1 && !dr.empty()) {
-                        const int copy_cap = std::max(want, tqllm::flashnext::copy_max_drafts(run.exact));
-                        auto cdr = tqllm::flashnext::copy_draft_indexed(S().ctx_, S().ctx_index_, copy_history_, copy_cap);
-                        if (!cdr.empty() && cdr[0] == dr[0] && cdr.size() > dr.size()) dr.assign(cdr.begin(), cdr.end());
+                        int match = 0;
+                        const auto cdr = tqllm::flashnext::copy_draft_indexed(S().ctx_, S().ctx_index_, copy_history_, tqllm::flashnext::copy_max_drafts(run.exact), &match);
+                        if (const int take = tqllm::flashnext::copy_over_chain(match, int(cdr.size()), copy_min, int(dr.size()), run.exact); take > 0 && cdr[0] == dr[0])
+                            dr.assign(cdr.begin(), cdr.begin() + take);
                     }
                 } else if (f_.mtp_cache && drafts > 0) {
                     draft_noise(uint32_t(S().out_.size()) + 1);  // the chain drafts output indexes size + 1, ... (d1_ is size + 0)

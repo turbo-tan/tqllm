@@ -1704,6 +1704,10 @@ int main() {
         check(match == 8 && copy_over_tree(match, int(c8.size()), 6, false) == 15, "copy over tree: a quote of 8 tokens is copied, 15 drafts with --exact off");
         check(copy_over_tree(match, int(c8.size()), 6, true) == 7, "copy over tree: 8 rows with --exact on");
         check(copy_over_tree(8, 5, 6, true) == 0 && copy_over_tree(8, 15, 0, false) == 0, "copy over tree: a short continuation, or TQFN_COPY_MIN=0, keeps the tree");
+        // the same limits for the drafter's chain (--split layer, --no-tree), and its own 15 drafts keep to 8 rows with --exact on
+        check(chain_drafts(15, true) == 7 && chain_drafts(15, false) == 15 && chain_drafts(3, true) == 3, "chain: 7 drafts with --exact on");
+        check(copy_over_chain(8, 15, 6, 4, true) == 7 && copy_over_chain(8, 15, 6, 7, true) == 0 && copy_over_chain(8, 15, 6, 7, false) == 15, "copy over chain: longer than the chain, 8 rows with --exact on");
+        check(copy_over_chain(3, 15, 6, 1, false) == 0 && copy_over_chain(8, 15, 0, 1, false) == 0, "copy over chain: a 3-token repeat, or TQFN_COPY_MIN=0, keeps the chain");
         std::vector<CopyHistoryEntry> past(1); past[0].toks = ctx; std::vector<int> fresh{5, 1040, 1041, 1042, 1043, 1044, 1045};
         CopyIndex idx2; auto ch = copy_draft_indexed(fresh, idx2, past, 7, &match);
         check(match == 6 && ch.size() == 7 && ch[0] == 1046, "copy over tree: the match is counted in an earlier request too");

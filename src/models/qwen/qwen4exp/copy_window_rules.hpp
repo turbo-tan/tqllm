@@ -21,6 +21,13 @@ inline int copy_max_drafts(bool exact) { return exact ? kCopyWideMid : kCopyWide
 inline int copy_over_tree(int match_len, int copy_len, int match_min, bool exact) {
     return match_min > 0 && match_len >= match_min && copy_len >= match_min ? std::min(copy_len, copy_max_drafts(exact)) : 0;
 }
+// The same for the drafter's chain (--split layer, TQFN_DFL_TREE=0) of `drafted` tokens: a copy only when it is longer.
+inline int copy_over_chain(int match_len, int copy_len, int match_min, int drafted, bool exact) {
+    const int take = copy_over_tree(match_len, copy_len, match_min, exact);
+    return take > drafted ? take : 0;
+}
+// The drafter's chain itself: with --exact on no more than that step width either (its block has 15 drafts)
+inline int chain_drafts(int want, bool exact) { return std::min(want, copy_max_drafts(exact)); }
 // the copy rate: per copy step, half the old rate plus half the share of its drafts kept (1 at a request's start)
 inline float copy_rate_after(float rate, int offered, int kept) {
     return offered > 0 ? 0.5f * rate + 0.5f * float(kept) / float(offered) : rate;
