@@ -330,7 +330,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     bool temp_bank = false;
     bool gpu_resident_pass = false;
     bool gpu_staged_pass = false;
-    if (!pf_int8 && !tqllm::debug_cstr("pf_mmq_check") && n <= 8192 && tqllm::has_mma_m16n8() &&
+    if (!pf_int8 && !tqllm::debug_cstr("pf_mmq_check") && tqllm::prefill_gpu_pass_ok(n, E) && tqllm::has_mma_m16n8() &&
         (cache.bank_ready(layer) || cache.has_layout(layer))) {
         const Mat bm0 = cache.bank_mat(layer, 0), bm1 = cache.bank_mat(layer, 1), bm2 = cache.bank_mat(layer, 2);
         const bool all_a8 = a8_experts && bm0.fmt && bm1.fmt && bm2.fmt &&
@@ -499,7 +499,9 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     ArenaMark mmq_scratch; std::unique_ptr<Device<uint8_t>> pf_mq; std::unique_ptr<Device<int2>> pf_tiles;
     if (need_mmq) {
         size_t nt = 1;
-        if (gpu_resident_pass) nt = std::max<size_t>(1, size_t(tqllm_cuda::mmq_device_tiles_bound(A, E, 8)));
+        if (gpu_resident_pass || gpu_staged_pass)
+            for (const auto & ps : passes)
+                nt = std::max(nt, size_t(std::max(tqllm_cuda::mmq_device_tiles_bound(A, ps.W, 8), ps.W)));
         else for (const auto & ps : passes) nt = std::max(nt, size_t(tqllm_cuda::mmq_max_tiles(ps.cap, ps.W)));
         pf_mq = std::make_unique<Device<uint8_t>>(tqllm_cuda::mmq_act_bytes(n, h)); pf_tiles = std::make_unique<Device<int2>>(nt);
         tqllm_cuda::mmq_quantize_act(pf_xr->p, n, h, pf_mq ? pf_mq->p : nullptr, nullptr, gu_layout);
