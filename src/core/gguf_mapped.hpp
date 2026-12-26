@@ -1,5 +1,6 @@
 #pragma once
 #include "gguf.hpp"
+#include "platform/os_file.hpp"
 #include <cstddef>
 #include <map>
 #include <set>
@@ -66,6 +67,8 @@ public:
     // Read one tensor once so its pages are cached; returns the bytes read.
     size_t warm_tensor(const std::string & name, int threads) const;
     bool is_warmed(const std::string & name) const { return warmed_.count(name) > 0; }
+    // One tensor's pages for pinning (MappedFile::shared_pages); empty for a folder's or a replaced tensor.
+    os::MappedFile::SharedPages shared_pages(const std::string & name) const;
     // Reclaim clean file-backed pages after upload; existing views remain readable.
     bool discard_pages(GgufBytes bytes) const noexcept;
     bool discard_pages() const noexcept;

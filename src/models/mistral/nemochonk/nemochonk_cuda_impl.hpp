@@ -367,7 +367,7 @@ struct NemoChonkMtp {
     std::vector<float> last_draft_probs; // cumulative joint prob of each drafted token (for profile calibration)
 };
 
-struct NemoChonkCuda final : Engine, MemoryLoans {
+struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     NemoChonkCuda(const GgufFile & g, NemoChonkConfig cfg, uint32_t ctx, LayerRange range,
                   std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                   size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false,
@@ -383,7 +383,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     bool incremental() const override { return true; }
     bool native_mtp() const override { return mtp_enabled; }
     bool adaptive_depth() const override { return mtp_enabled; }
-    bool has_chunked_prefill() const override { return !tp; }
+    ChunkedPrefill * chunked_prefill() override { return tp ? nullptr : this; }
     bool prompt_cache_enabled() const override { return prompt_cache_on; }
     void spec_begin(const std::vector<uint32_t> & ids, uint32_t limit, int drafts) override;
     void spec_prefill_begin(const std::vector<uint32_t> & ids, uint32_t limit, int drafts) override;
@@ -399,8 +399,6 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     int lend_device_memory(size_t bytes) override;
     void return_device_memory() noexcept override;
     std::vector<uint32_t> spec_finish(uint64_t * stats) override;
-    std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & ids, uint32_t limit,
-                                        int drafts, uint64_t * stats) override;
     const std::vector<uint32_t> & spec_tokens(int) const override { return generated; }
     void spec_live_stats(int, uint64_t & drafted, uint64_t & accepted) const override {
         drafted = spec_count.drafted;

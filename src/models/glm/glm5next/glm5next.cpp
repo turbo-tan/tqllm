@@ -364,11 +364,6 @@ public:
         }
         if (drafter_) drafter_->select_sequence(cur_);
     }
-    std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & prompt, uint32_t count, int d, uint64_t * stats) override {
-        spec_begin(prompt, count, d);
-        while (spec_advance()) {}
-        return spec_finish(stats);
-    }
     bool graph_stats(GraphStats & out) const override {
         out = graph_runner_.stats();
         return true;

@@ -12,6 +12,8 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -21,6 +23,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -129,16 +132,55 @@ struct NgramModule {
 };
 
 struct NgramTable {
+    struct BatchScratch {
+        static constexpr size_t kPage = os::kDirectIoAlign;
+        struct PageReq {
+            size_t file_idx = 0;
+            uint64_t page_off = 0;
+            size_t min_need = 0;
+        };
+        struct RowSpan {
+            size_t w_slot = 0;
+            size_t w_head = 0;
+            size_t s_slot = 0;
+            size_t s_head = 0;
+        };
+        struct RowLoc {
+            size_t w_file = 0;
+            size_t s_file = 0;
+            uint64_t w_off = 0;
+            uint64_t s_off = 0;
+        };
+        std::vector<PageReq> pages;
+        std::vector<RowSpan> spans;
+        std::vector<RowLoc> locs;
+        std::vector<os::DirectReadOp> ops;
+        std::vector<int64_t> got;
+        std::vector<uint8_t> raw_buf;
+
+        uint8_t * aligned_pages(size_t n_pages) {
+            const size_t need = n_pages * kPage + kPage;
+            if (raw_buf.size() < need) raw_buf.resize(need);
+            const uintptr_t p = reinterpret_cast<uintptr_t>(raw_buf.data());
+            const size_t pad = (kPage - (p & (kPage - 1u))) & (kPage - 1u);
+            return raw_buf.data() + pad;
+        }
+    };
+
     std::vector<std::unique_ptr<os::ReadFile>> files;
     std::vector<std::string> file_paths;
     std::vector<NgramModule> mods;
     uint64_t head_dim = 0;
     uint64_t scale_cols = 0;
     uint64_t total_rows = 0;
+    mutable std::atomic<bool> async_direct_io_{false};
+    mutable std::atomic<bool> logged_async_fallback_{false};
 
-    // Lightweight persistent I/O pool (lazy-started on first parallel gather) so decode/verify Engram
-    // random preads run at NVMe queue depth up to 32 instead of serial QD=1 or per-call thread spawns.
+    // Lightweight persistent I/O pool (lazy-started on first multi-batch gather).
+    // With Linux io_uring + O_DIRECT (QD=64 per worker), 4 threads reach peak NVMe random 4 KiB IOPS (256 in-flight)
+    // while leaving CPU cores free; without async direct I/O, scales up to 32 threads for pread concurrency.
     mutable std::mutex run_mu_;
+    mutable BatchScratch main_sc_;  // guarded by run_mu_; freed in ~NgramTable()
     mutable std::mutex pool_mu_;
     mutable std::condition_variable cv_work_;
     mutable std::condition_variable cv_done_;
@@ -147,7 +189,7 @@ struct NgramTable {
     mutable int job_active_ = 0;
     mutable std::atomic<size_t> job_next_{0};
     mutable size_t job_total_ = 0;
-    mutable const std::function<void(size_t, uint8_t *, uint8_t *)> * job_fn_ = nullptr;
+    mutable const std::function<void(size_t, BatchScratch &)> * job_fn_ = nullptr;
     mutable std::exception_ptr job_err_;
     mutable bool pool_stop_ = false;
 #if defined(__linux__)
@@ -184,36 +226,41 @@ struct NgramTable {
         }
     }
 
-    void ensure_pool() const {
-        if (!workers_.empty()) return;
-        // Random 4 KiB NVMe Engram reads are I/O-latency bound; deeper queue depth (up to 32 threads)
-        // saturates multi-channel NVMe IOPS (~3-4x over 8 threads) without competing on CPU ALU.
+    size_t pool_threads() const noexcept {
         const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
-        const size_t n_threads = std::min<size_t>(32, std::max<size_t>(8, hw * 2u));
-        const size_t n_bg = n_threads - 1;
-        // Pre-allocate every worker's scratch on the owning thread before launching any thread so
-        // worker bodies never allocate and startup failures propagate cleanly without dangling threads.
-        std::vector<std::vector<uint8_t>> qbufs(n_bg), sbufs(n_bg);
-        for (size_t i = 0; i < n_bg; ++i) {
-            qbufs[i].resize(static_cast<size_t>(head_dim));
-            sbufs[i].resize(static_cast<size_t>(scale_cols));
+        return async_direct_io_.load(std::memory_order_acquire)
+            ? std::min<size_t>(4, hw)
+            : std::min<size_t>(32, std::max<size_t>(8, hw * 2u));
+    }
+
+    void ensure_pool() const {
+        const size_t n_threads = pool_threads();
+        const size_t want_bg = n_threads > 1 ? n_threads - 1 : 0;
+        if (workers_.size() >= want_bg) return;
+        const size_t add_bg = want_bg - workers_.size();
+        // Construct per-worker scratch objects before launching threads so allocation failures propagate cleanly.
+        std::vector<BatchScratch> scratches(add_bg);
+        uint64_t start_gen = 0;
+        {
+            std::lock_guard<std::mutex> lk(pool_mu_);
+            start_gen = job_gen_;
+            pool_stop_ = false;
         }
-        pool_stop_ = false;
-        workers_.reserve(n_bg);
+        workers_.reserve(want_bg);
 #if defined(__linux__)
         const bool restore_aff = has_init_affinity_;
         const cpu_set_t init_aff = init_affinity_;
 #endif
         try {
-            for (size_t i = 0; i < n_bg; ++i) {
+            for (size_t i = 0; i < add_bg; ++i) {
 #if defined(__linux__)
-                workers_.emplace_back([this, restore_aff, init_aff,
-                                       qbuf = std::move(qbufs[i]), sbuf = std::move(sbufs[i])]() mutable {
+                workers_.emplace_back([this, restore_aff, init_aff, start_gen,
+                                       sc = std::move(scratches[i])]() mutable {
                     if (restore_aff) (void) pthread_setaffinity_np(pthread_self(), sizeof(init_aff), &init_aff);
 #else
-                workers_.emplace_back([this, qbuf = std::move(qbufs[i]), sbuf = std::move(sbufs[i])]() mutable {
+                workers_.emplace_back([this, start_gen, sc = std::move(scratches[i])]() mutable {
 #endif
-                    uint64_t seen = 0;
+                    uint64_t seen = start_gen;
                     for (;;) {
                         std::unique_lock<std::mutex> lk(pool_mu_);
                         cv_work_.wait(lk, [&] { return pool_stop_ || job_gen_ != seen; });
@@ -225,7 +272,7 @@ struct NgramTable {
                         std::exception_ptr local_err;
                         for (size_t idx; (idx = job_next_.fetch_add(1, std::memory_order_relaxed)) < total;) {
                             try {
-                                (*fn)(idx, qbuf.data(), sbuf.data());
+                                (*fn)(idx, sc);
                             } catch (...) {
                                 if (!local_err) local_err = std::current_exception();
                             }
@@ -236,6 +283,9 @@ struct NgramTable {
                     }
                 });
             }
+        } catch (const std::system_error &) {
+            // Respect OS thread limits gracefully: keep any workers already started (or run inline on main_sc_).
+            return;
         } catch (...) {
             {
                 std::lock_guard<std::mutex> lk(pool_mu_);
@@ -249,20 +299,23 @@ struct NgramTable {
         }
     }
 
-    void dispatch_io(size_t total, const std::function<void(size_t, uint8_t *, uint8_t *)> & fn) const {
-        if (total < 4) {
-            std::vector<uint8_t> qbuf(static_cast<size_t>(head_dim)), sbuf(static_cast<size_t>(scale_cols));
-            for (size_t i = 0; i < total; ++i) fn(i, qbuf.data(), sbuf.data());
+    void dispatch_batches(size_t total_batches, const std::function<void(size_t, BatchScratch &)> & fn) const {
+        if (total_batches == 0) return;
+        if (total_batches == 1) {
+            thread_local BatchScratch sc;
+            fn(0, sc);
             return;
         }
         std::lock_guard<std::mutex> run_lk(run_mu_);
-        // Allocate caller scratch BEFORE publishing work so allocation failure can never unwind past active workers.
-        std::vector<uint8_t> qbuf(static_cast<size_t>(head_dim)), sbuf(static_cast<size_t>(scale_cols));
         ensure_pool();
+        if (workers_.empty()) {
+            for (size_t b = 0; b < total_batches; ++b) fn(b, main_sc_);
+            return;
+        }
         {
             std::lock_guard<std::mutex> lk(pool_mu_);
             job_next_.store(0, std::memory_order_relaxed);
-            job_total_ = total;
+            job_total_ = total_batches;
             job_fn_ = &fn;
             job_err_ = nullptr;
             job_active_ = int(workers_.size());
@@ -282,9 +335,9 @@ struct NgramTable {
         } join_guard{this, false};
         cv_work_.notify_all();
         std::exception_ptr main_err;
-        for (size_t idx; (idx = job_next_.fetch_add(1, std::memory_order_relaxed)) < total;) {
+        for (size_t idx; (idx = job_next_.fetch_add(1, std::memory_order_relaxed)) < total_batches;) {
             try {
-                fn(idx, qbuf.data(), sbuf.data());
+                fn(idx, main_sc_);
             } catch (...) {
                 if (!main_err) main_err = std::current_exception();
             }
@@ -302,22 +355,148 @@ struct NgramTable {
         if (worker_err) std::rethrow_exception(worker_err);
     }
 
-    void decode_row(uint64_t row, uint8_t * qbuf, uint8_t * sbuf, float * dst) const {
-        if (row >= total_rows) throw std::runtime_error("hf: DeepSeek-V4.1 ngram row out of range");
+    size_t batch_row_limit() const noexcept {
+        constexpr size_t kMaxBatchPages = 512;
+        const size_t wp = size_t((head_dim + BatchScratch::kPage - 1u) / BatchScratch::kPage) + 1u;
+        const size_t sp = size_t((scale_cols + BatchScratch::kPage - 1u) / BatchScratch::kPage) + 1u;
+        const size_t per_row = std::max<size_t>(1, wp + sp);
+        const size_t cap = std::max<size_t>(1, kMaxBatchPages / per_row);
+        const size_t target = async_direct_io_.load(std::memory_order_acquire) ? 128u : 16u;
+        return std::min(cap, target);
+    }
+
+    size_t choose_batch_rows(size_t n_groups) const noexcept {
+        const size_t cap = batch_row_limit();
+        const size_t n_threads = pool_threads();
+        if (n_groups == 0 || n_threads <= 1) return cap;
+        if (async_direct_io_.load(std::memory_order_acquire)) {
+            // Keep small 1-token decode gathers (<= 32 rows, ~1 ring burst) on the lock-free single-batch path;
+            // fan out verify (33..512 rows) evenly across all 4 rings (QD=256) and chunk larger prefills finely
+            // enough for dynamic work stealing without tail skew.
+            if (n_groups <= 32u) return std::min(cap, n_groups);
+            if (n_groups <= n_threads * cap) {
+                return std::min(cap, std::max<size_t>(16u, (n_groups + n_threads - 1u) / n_threads));
+            }
+            const size_t target_batches = std::max(n_threads * 4u, (n_groups + cap - 1u) / cap);
+            return std::min(cap, std::max<size_t>(32u, (n_groups + target_batches - 1u) / target_batches));
+        }
+        // Without async direct I/O (macOS, Windows, seccomp-blocked io_uring, or non-O_DIRECT filesystems),
+        // dispatch fine-grained batches so the thread pool immediately achieves QD=16..32 concurrency on decode/verify.
+        if (n_groups < 4u) return std::min(cap, n_groups);
+        return std::min(cap, std::max<size_t>(1u, (n_groups + n_threads * 2u - 1u) / (n_threads * 2u)));
+    }
+
+    // Read and decode a strictly ascending slice of unique rows [g0, g1) using 4 KiB page deduplication and
+    // batched O_DIRECT I/O (Linux io_uring QD=64). Because rows are ascending, consecutive weight pages (Pass 1)
+    // and scale pages (Pass 2) share overlapping 4 KiB pages without re-reading while keeping every multi-page
+    // straddle contiguous in `sc.raw_buf`. When `sorted_rows != nullptr`, writes directly to `out + (g0 + u) * hd`
+    // (zero-sort fast path for pre-sorted RowCache miss lists); otherwise scatters through `order`/`groups`.
+    void decode_groups_batch(const uint64_t * sorted_rows,
+                             const std::pair<uint64_t, size_t> * order,
+                             const std::pair<size_t, size_t> * groups,
+                             size_t g0, size_t g1, float * out, BatchScratch & sc) const {
+        const size_t n_rows = g1 - g0;
+        if (n_rows == 0) return;
+        sc.locs.resize(n_rows);
+        sc.spans.resize(n_rows);
+        sc.pages.clear();
+
         size_t m = 0;
-        while (m + 1 < mods.size() && row >= mods[m + 1].start_row) ++m;
-        const NgramModule & mod = mods[m];
-        const uint64_t local = row - mod.start_row;
-        if (files[mod.w_file]->read_direct_at(qbuf, size_t(head_dim), mod.w_begin + local * head_dim) != int64_t(head_dim) ||
-            files[mod.s_file]->read_direct_at(sbuf, size_t(scale_cols), mod.s_begin + local * scale_cols) != int64_t(scale_cols))
-            throw std::runtime_error("hf: DeepSeek-V4.1 ngram_embedding pread failed or hit EOF");
+        for (size_t u = 0; u < n_rows; ++u) {
+            const uint64_t row = sorted_rows ? sorted_rows[g0 + u] : order[groups[g0 + u].first].first;
+            if (row >= total_rows) throw std::runtime_error("hf: DeepSeek-V4.1 ngram row out of range");
+            while (m + 1 < mods.size() && row >= mods[m + 1].start_row) ++m;
+            const NgramModule & mod = mods[m];
+            const uint64_t local = row - mod.start_row;
+            sc.locs[u] = {mod.w_file, mod.s_file, mod.w_begin + local * head_dim, mod.s_begin + local * scale_cols};
+        }
+
+        auto add_span = [&](size_t file_idx, uint64_t off, uint64_t len, size_t & slot_out, size_t & head_out) {
+            constexpr uint64_t kP = BatchScratch::kPage;
+            const uint64_t p0 = off & ~(kP - 1u);
+            const uint64_t end = off + len;
+            const uint64_t p_last = (end - 1u) & ~(kP - 1u);
+            head_out = size_t(off - p0);
+            size_t first_slot = 0;
+            for (uint64_t p = p0; p <= p_last; p += kP) {
+                size_t slot = 0;
+                if (!sc.pages.empty() && sc.pages.back().file_idx == file_idx && sc.pages.back().page_off == p) {
+                    slot = sc.pages.size() - 1;
+                } else {
+                    slot = sc.pages.size();
+                    sc.pages.push_back({file_idx, p, 0});
+                }
+                if (p == p0) first_slot = slot;
+                const size_t need = size_t(std::min<uint64_t>(kP, end - p));
+                if (need > sc.pages[slot].min_need) sc.pages[slot].min_need = need;
+            }
+            slot_out = first_slot;
+        };
+
+        for (size_t u = 0; u < n_rows; ++u) {
+            add_span(sc.locs[u].w_file, sc.locs[u].w_off, head_dim, sc.spans[u].w_slot, sc.spans[u].w_head);
+        }
+        for (size_t u = 0; u < n_rows; ++u) {
+            add_span(sc.locs[u].s_file, sc.locs[u].s_off, scale_cols, sc.spans[u].s_slot, sc.spans[u].s_head);
+        }
+
+        const size_t n_pages = sc.pages.size();
+        uint8_t * page_buf = sc.aligned_pages(n_pages);
+        sc.got.resize(n_pages);
+        if (async_direct_io_.load(std::memory_order_acquire)) {
+            sc.ops.resize(n_pages);
+            for (size_t i = 0; i < n_pages; ++i) {
+                sc.ops[i] = {files[sc.pages[i].file_idx].get(), page_buf + i * BatchScratch::kPage,
+                             BatchScratch::kPage, sc.pages[i].page_off};
+            }
+            bool used_async = false;
+            const bool ok = os::read_direct_batch(sc.ops.data(), n_pages, sc.got.data(), &used_async);
+            if (n_pages > 0 && !used_async) {
+                // Real io_uring ring failed at runtime (e.g. RLIMIT_MEMLOCK / EMFILE); expand to the wide pread pool.
+                async_direct_io_.store(false, std::memory_order_release);
+                if (!logged_async_fallback_.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr,
+                                 "hf: DeepSeek-V4.1 io_uring direct batch unavailable at runtime; "
+                                 "falling back to multi-thread pread pool\n");
+                }
+            }
+            if (!ok) {
+                throw std::runtime_error("hf: DeepSeek-V4.1 ngram_embedding pread failed or hit EOF");
+            }
+        } else {
+            for (size_t i = 0; i < n_pages; ++i) {
+                sc.got[i] = files[sc.pages[i].file_idx]->read_direct_at(page_buf + i * BatchScratch::kPage,
+                                                                        BatchScratch::kPage, sc.pages[i].page_off);
+                if (sc.got[i] < 0) {
+                    throw std::runtime_error("hf: DeepSeek-V4.1 ngram_embedding pread failed or hit EOF");
+                }
+            }
+        }
+        for (size_t i = 0; i < n_pages; ++i) {
+            if (sc.got[i] < 0 || size_t(sc.got[i]) < sc.pages[i].min_need) {
+                throw std::runtime_error("hf: DeepSeek-V4.1 ngram_embedding pread failed or hit EOF");
+            }
+        }
+
         const auto & qtab = e4m3_lut();
         const auto & stab = e8m0_lut();
-        for (uint64_t g = 0; g < scale_cols; ++g) {
-            const float sc = stab[sbuf[g]];
-            const uint8_t * qp = qbuf + g * 32;
-            float * dp = dst + g * 32;
-            for (int j = 0; j < 32; ++j) dp[j] = qtab[qp[j]] * sc;
+        const size_t hd = size_t(head_dim);
+        for (size_t u = 0; u < n_rows; ++u) {
+            const uint8_t * qbuf = page_buf + sc.spans[u].w_slot * BatchScratch::kPage + sc.spans[u].w_head;
+            const uint8_t * sbuf = page_buf + sc.spans[u].s_slot * BatchScratch::kPage + sc.spans[u].s_head;
+            float * first = out + (sorted_rows ? (g0 + u) : order[groups[g0 + u].first].second) * hd;
+            for (uint64_t g = 0; g < scale_cols; ++g) {
+                const float sc_f = stab[sbuf[g]];
+                const uint8_t * qp = qbuf + g * 32;
+                float * dp = first + g * 32;
+                for (int j = 0; j < 32; ++j) dp[j] = qtab[qp[j]] * sc_f;
+            }
+            if (!sorted_rows) {
+                const auto [i0, i1] = groups[g0 + u];
+                for (size_t k = i0 + 1; k < i1; ++k) {
+                    std::memcpy(out + order[k].second * hd, first, hd * sizeof(float));
+                }
+            }
         }
     }
 };
@@ -420,6 +599,14 @@ GgufTensor build_engram_table(const HfFolder & h, const std::vector<int> & engra
     if (row_cursor > std::numeric_limits<uint64_t>::max() / (head_dim * 4u))
         throw std::runtime_error("hf: DeepSeek-V4.1 ngram_embedding byte size overflow");
     tab->total_rows = row_cursor;
+    bool all_direct = os::read_direct_batch_available() && !tab->files.empty();
+    for (const auto & f : tab->files) {
+        if (!f->direct_io_available()) {
+            all_direct = false;
+            break;
+        }
+    }
+    tab->async_direct_io_.store(all_direct, std::memory_order_release);
 
     GgufTensor t;
     t.type = GGML_F32;
@@ -430,15 +617,26 @@ GgufTensor build_engram_table(const HfFolder & h, const std::vector<int> & engra
     };
     t.gather = [tab](const std::vector<uint64_t> & want, float * out) {
         const size_t n = want.size();
-        const size_t hd = size_t(tab->head_dim);
         if (n == 0) return;
-        if (n == 1) {
-            std::vector<uint8_t> qbuf(hd), sbuf(size_t(tab->scale_cols));
-            tab->decode_row(want[0], qbuf.data(), sbuf.data(), out);
+        bool strictly_sorted = true;
+        for (size_t i = 1; i < n; ++i) {
+            if (want[i] <= want[i - 1]) {
+                strictly_sorted = false;
+                break;
+            }
+        }
+        if (strictly_sorted) {
+            const size_t batch_rows = tab->choose_batch_rows(n);
+            const size_t n_batches = (n + batch_rows - 1u) / batch_rows;
+            tab->dispatch_batches(n_batches, [&](size_t b, NgramTable::BatchScratch & sc) {
+                const size_t g0 = b * batch_rows;
+                const size_t g1 = std::min(n, g0 + batch_rows);
+                tab->decode_groups_batch(want.data(), nullptr, nullptr, g0, g1, out, sc);
+            });
             return;
         }
-        // Sort & deduplicate requests by row index so disk I/O is ordered and never reads a row twice,
-        // then dispatch over the persistent I/O pool to keep NVMe queue depth high on decode, verify & prefill.
+        // Sort & deduplicate requests by row index so disk I/O is ordered, deduplicates shared 4 KiB
+        // weight/scale pages, and batches scattered O_DIRECT reads through os::read_direct_batch().
         std::vector<std::pair<uint64_t, size_t>> order(n);
         for (size_t i = 0; i < n; ++i) order[i] = {want[i], i};
         std::sort(order.begin(), order.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
@@ -450,12 +648,12 @@ GgufTensor build_engram_table(const HfFolder & h, const std::vector<int> & engra
             groups.emplace_back(i, j);
             i = j;
         }
-        tab->dispatch_io(groups.size(), [&](size_t g, uint8_t * qbuf, uint8_t * sbuf) {
-            const auto [i0, i1] = groups[g];
-            float * first = out + order[i0].second * hd;
-            tab->decode_row(order[i0].first, qbuf, sbuf, first);
-            for (size_t k = i0 + 1; k < i1; ++k)
-                std::memcpy(out + order[k].second * hd, first, hd * sizeof(float));
+        const size_t batch_rows = tab->choose_batch_rows(groups.size());
+        const size_t n_batches = (groups.size() + batch_rows - 1u) / batch_rows;
+        tab->dispatch_batches(n_batches, [&](size_t b, NgramTable::BatchScratch & sc) {
+            const size_t g0 = b * batch_rows;
+            const size_t g1 = std::min(groups.size(), g0 + batch_rows);
+            tab->decode_groups_batch(nullptr, order.data(), groups.data(), g0, g1, out, sc);
         });
     };
     return t;

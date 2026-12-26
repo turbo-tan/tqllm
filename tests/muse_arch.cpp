@@ -996,11 +996,16 @@ int main() {
             "auto skips integrated GPUs and non-mappable devices");
 
         // --qsa-from: the indexers are part of the need. 16 GB card, 256K context, Q4 K/V, drafter: dense attention fits
-        // with the embedding table in VRAM, sparse attention only without it.
+        // with the embedding table in VRAM, sparse attention only without it (direct picks attention omits gather copies).
         const uint64_t MiB = 1024ull * 1024ull, free16 = 15850u * MiB, dense_need = 15600u * MiB;
-        const uint64_t qsa = muse_qsa_plan_bytes(13u, 262144u, 1152u, 16, 4095);
-        req(qsa > 550u * MiB && qsa < 800u * MiB, "QSA indexers at 256K need about 0.6 GiB");
-        req(muse_qsa_plan_bytes(13u, 65536u, 1152u, 16, 4095) < 280u * MiB, "QSA indexers at 64K are small");
+        const uint64_t qsa = muse_qsa_plan_bytes(13u, 262144u, 16, 4095);
+        const uint64_t qsa_64k = muse_qsa_plan_bytes(13u, 65536u, 16, 4095);
+        req(qsa > 530u * MiB && qsa < 545u * MiB, "QSA indexers at 256K need ~538 MiB (0.53 GiB) without gather copy");
+        req(qsa_64k > 170u * MiB && qsa_64k < 180u * MiB, "QSA indexers at 64K need ~175 MiB without gather copy");
+        req(qsa - muse_qsa_plan_bytes(13u, 262144u, 16, 0) == 16ull * 4095ull * 5ull,
+            "QSA width term accounts only for picks positions (4B) + valid mask (1B)");
+        req(qsa - muse_qsa_plan_bytes(13u, 262144u, 0, 4095) == 16ull * ((262144ull / 4ull) * 4ull + 4095ull * 5ull),
+            "QSA verify_rows term scales with selection scratch only");
         req(!muse_should_embed_on_host(-1, false, true, embd_q8, dense_need, free16) &&
                 muse_should_embed_on_host(-1, false, true, embd_q8, dense_need + qsa, free16),
             "auto moves the embedding table to RAM when the QSA indexers do not fit beside it");
