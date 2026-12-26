@@ -59,6 +59,7 @@ public:
     // Drop this file's pages from memory; views stay valid and fault back in on access.
     void release_pages() const;
     // Drop one tensor's pages (whole pages inside it); its view stays valid and faults back in on access.
+    // Nothing for a name this file does not hold: a model in several files releases a layer's tensors in all of them.
     void release_tensor(const std::string & name) const;
     // Start asynchronous OS read-ahead for one tensor (MADV_WILLNEED; no-op on folders or replaced tensors).
     void prefetch_tensor(const std::string & name) const noexcept;
