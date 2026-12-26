@@ -144,7 +144,7 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
     for (auto * m : ms) m->join_accept();
     if (g_arena) g_arena->used = 0;
     ms[0]->last_multi_head_done = false;
-    const bool use_gpu_ple = cp.run.owns_ple(c) && cp.gpu_ple_iq4nl() != nullptr;
+    const bool use_gpu_ple = cp.run.owns_ple(c) && cp.gpu_ple() != nullptr;
     std::vector<Seg> segs; std::vector<uint64_t> rows, ple_rows; int n = 0;
     std::vector<std::vector<int>> ple_metas;
     if (use_gpu_ple) ple_metas.resize(ms.size(), std::vector<int>(tqllm_cuda::kPleMetaInts, 0));
@@ -180,7 +180,7 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
         max_kv_cap = std::max(max_kv_cap, m.kv_capacity);
     }
     static std::map<std::pair<const Checkpoint *, uint64_t>, int> multi_warmed;
-    const bool use_gpu_embd = (cp.gpu_embd_q5k() != nullptr);
+    const bool use_gpu_embd = (cp.gpu_embd() != nullptr);
     const int emb_tag = (use_gpu_embd ? 0 : 1) | (use_gpu_ple ? 2 : 0);
     std::vector<float> embedding;
     auto gather_host_embedding = [&] {
@@ -450,13 +450,13 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
                 {
                 auto residual = std::make_unique<Device<float>>(Device<float>::View{}, gm.res0->p, size_t(width) * n);
                 if (use_gpu_embd)
-                    tqllm_cuda::fn_gather_q5k_rows_f32(cp.gpu_embd_q5k(), gm.d_toks_ptr(), gm.de->p, h, n, cp.gpu_embd_vocab(), nullptr);
+                    tqllm_cuda::fn_gather_embd_rows_f32(cp.gpu_embd_type(), cp.gpu_embd(), gm.d_toks_ptr(), gm.de->p, h, n, cp.gpu_embd_vocab(), nullptr);
                 tqllm_cuda::hc_init(gm.de->p, residual->p, h, c.hc, n, nullptr);
                 const float * dp_ptr = nullptr;
                 if (use_gpu_ple) {
                     for (size_t i = 0; i < segs.size(); ++i)
-                        tqllm_cuda::fn_gather_ple_iq4nl(cp.gpu_ple_iq4nl(), gm.d_ple_meta_ptr(int(i)),
-                                                        gm.d_toks_ptr() + segs[i].off, gm.dp->p + size_t(segs[i].off) * h, cp.gpu_ple_hash(), segs[i].n, nullptr);
+                        tqllm_cuda::fn_gather_ple(cp.gpu_ple_type(), cp.gpu_ple(), gm.d_ple_meta_ptr(int(i)),
+                                                  gm.d_toks_ptr() + segs[i].off, gm.dp->p + size_t(segs[i].off) * h, cp.gpu_ple_hash(), segs[i].n, nullptr);
                     dp_ptr = gm.dp->p;
                 } else if (cp.run.owns_ple(c)) {
                     dp_ptr = gm.dp->p;
@@ -562,7 +562,7 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
     std::unique_ptr<Device<float>> de;
     if (use_gpu_embd) {
         de = std::make_unique<Device<float>>(size_t(n) * h);
-        tqllm_cuda::fn_gather_q5k_rows_f32(cp.gpu_embd_q5k(), ensure_toks(), de->p, h, n, cp.gpu_embd_vocab(), nullptr);
+        tqllm_cuda::fn_gather_embd_rows_f32(cp.gpu_embd_type(), cp.gpu_embd(), ensure_toks(), de->p, h, n, cp.gpu_embd_vocab(), nullptr);
     } else {
         gather_host_embedding();
         de = std::make_unique<Device<float>>(embedding.size()); de->put(embedding);
@@ -580,8 +580,8 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
         d_meta.put(flat_metas);
         const int * toks_p = ensure_toks();
         for (size_t i = 0; i < segs.size(); ++i)
-            tqllm_cuda::fn_gather_ple_iq4nl(cp.gpu_ple_iq4nl(), d_meta.p + i * size_t(tqllm_cuda::kPleMetaInts),
-                                            toks_p + segs[i].off, dp_buf->p + size_t(segs[i].off) * h, cp.gpu_ple_hash(), segs[i].n, nullptr);
+            tqllm_cuda::fn_gather_ple(cp.gpu_ple_type(), cp.gpu_ple(), d_meta.p + i * size_t(tqllm_cuda::kPleMetaInts),
+                                      toks_p + segs[i].off, dp_buf->p + size_t(segs[i].off) * h, cp.gpu_ple_hash(), segs[i].n, nullptr);
         dp_ptr = dp_buf->p;
     } else if (cp.run.owns_ple(c)) {
         ple = cp.file("per_layer_token_embd.weight").gather_rows("per_layer_token_embd.weight", ple_rows);

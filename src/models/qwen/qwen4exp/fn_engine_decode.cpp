@@ -117,23 +117,29 @@ void FlashNextEngine::remember_copy(SlotState & sl) {
 }
 tqllm::Dflash2Drafter::EmbedFn FlashNextEngine::dfl_embed() {
     return [this](const std::vector<uint32_t> & toks, __nv_bfloat16 * out, cudaStream_t s) {
+        if (toks.empty()) return;
         const size_t H = size_t(f_.cp->config.hidden);
-        if (const uint8_t * tbl = f_.cp->gpu_embd_q5k()) {
-            static int * h_ids = nullptr;
-            static size_t h_cap = 0;
-            static std::unique_ptr<Device<int>> d_ids;
-            if (h_cap < toks.size()) {
-                if (h_ids) ck(cudaFreeHost(h_ids));
-                ck(cudaMallocHost(reinterpret_cast<void **>(&h_ids), toks.size() * sizeof(int)));
-                h_cap = toks.size();
+        if (const uint8_t * tbl = f_.cp->gpu_embd()) {
+            if (!f_.dfl_ids_h2d_done) ck(cudaEventCreateWithFlags(&f_.dfl_ids_h2d_done, cudaEventDisableTiming));
+            if (!f_.dfl_ids_kern_done) ck(cudaEventCreateWithFlags(&f_.dfl_ids_kern_done, cudaEventDisableTiming));
+            ck(cudaEventSynchronize(f_.dfl_ids_h2d_done));
+            if (f_.dfl_h_ids_cap < toks.size()) {
+                if (f_.dfl_h_ids) { ck(cudaFreeHost(f_.dfl_h_ids)); f_.dfl_h_ids = nullptr; f_.dfl_h_ids_cap = 0; }
+                ck(cudaMallocHost(reinterpret_cast<void **>(&f_.dfl_h_ids), toks.size() * sizeof(int)));
+                f_.dfl_h_ids_cap = toks.size();
             }
-            if (!d_ids || d_ids->count < toks.size()) {
-                PersistentAlloc keep;
-                d_ids = std::make_unique<Device<int>>(toks.size());
+            if (f_.dfl_d_ids_cap < toks.size()) {
+                ck(cudaEventSynchronize(f_.dfl_ids_kern_done));
+                if (f_.dfl_d_ids) { ck(cudaFree(f_.dfl_d_ids)); f_.dfl_d_ids = nullptr; f_.dfl_d_ids_cap = 0; }
+                ck(cudaMalloc(reinterpret_cast<void **>(&f_.dfl_d_ids), toks.size() * sizeof(int)));
+                f_.dfl_d_ids_cap = toks.size();
             }
-            for (size_t i = 0; i < toks.size(); ++i) h_ids[i] = int(toks[i]);
-            ck(cudaMemcpyAsync(d_ids->p, h_ids, toks.size() * sizeof(int), cudaMemcpyHostToDevice, s));
-            tqllm_cuda::fn_gather_q5k_rows_bf16(tbl, d_ids->p, out, int(H), int(toks.size()), f_.cp->gpu_embd_vocab(), s);
+            for (size_t i = 0; i < toks.size(); ++i) f_.dfl_h_ids[i] = int(toks[i]);
+            ck(cudaStreamWaitEvent(s, f_.dfl_ids_kern_done, 0));
+            ck(cudaMemcpyAsync(f_.dfl_d_ids, f_.dfl_h_ids, toks.size() * sizeof(int), cudaMemcpyHostToDevice, s));
+            ck(cudaEventRecord(f_.dfl_ids_h2d_done, s));
+            tqllm_cuda::fn_gather_embd_rows_bf16(f_.cp->gpu_embd_type(), tbl, f_.dfl_d_ids, out, int(H), int(toks.size()), f_.cp->gpu_embd_vocab(), s);
+            ck(cudaEventRecord(f_.dfl_ids_kern_done, s));
             return;
         }
         static std::map<const void *, std::pair<uint32_t, std::unique_ptr<Device<__nv_bfloat16>>>> mask_cache;
@@ -678,7 +684,11 @@ int FlashNextEngine::lend_device_memory(size_t bytes) {
     }
     ck(cudaDeviceSynchronize());
     trim_default_mempool();
-    const size_t fr = tqllm::device_free_bytes();
+    size_t fr = tqllm::device_free_bytes();
+    if (fr < bytes && f_.cp->gpu_embd_bytes() > 0) {
+        (void) release_gpu_embd_if_loaded("image encode room");
+        fr = tqllm::device_free_bytes();
+    }
     if (fr >= bytes) return 0;
     const size_t held = f_.cache->stats().device_bytes;
     const int n = banks().lend(bytes);
@@ -686,6 +696,79 @@ int FlashNextEngine::lend_device_memory(size_t bytes) {
     std::fprintf(stderr, "tqllm: image encode needs %zu MB, %zu MB free: lent %d expert banks (%zu MB), %zu MB free\n", bytes >> 20, fr >> 20, n,
                  lent >> 20, tqllm::device_free_bytes() >> 20);
     return n;
+}
+
+tqllm::BankOwner & FlashNextEngine::banks() {
+    if (!banks_) {
+        auto ops = tqllm::bank_owner_ops(*f_.cache);
+        ops.loan.free_bytes = [] { return tqllm::device_free_bytes(); };
+        // as the prefill's refill: the bank is rebuilt at the slots the free memory gives it now, loaded with as many of its
+        // held experts as the unified refill policy says (prepare refuses more experts than the bank has slots); vision
+        // loans affect only the serving rank, so refill each bank locally with split=false
+        ops.loan.refill = [this](int l, const std::vector<int> & top) {
+            return refill_layer_bank(l, top, 0, false, false) ? tqllm::BankReturn::Loaded : tqllm::BankReturn::Later;
+        };
+        ops.loan.rollback = nullptr;  // refill_layer_bank rolls back itself (the prefill's refill calls it too)
+        ops.stale = [this] { ++f_.cp->rt.bank_epoch; };
+        banks_ = std::make_unique<tqllm::BankOwner>(std::move(ops));
+    }
+    return *banks_;
+}
+
+bool FlashNextEngine::refill_layer_bank(int l, const std::vector<int> & routed, size_t tail_count, bool split,
+                                        bool full_res_needs_model_slots, bool log_slow) {
+    if (routed.empty()) return false;
+    try {
+        const int cap = f_.cache->plan_slots(l);
+        const tqllm::LayerBankBytes cost = f_.cache->layer_bank_bytes(l);
+        const size_t spare = tqllm::flashnext::lent_refill_keep_bytes(
+            f_.cp->run.small_card, slots_.size(), f_.slots, f_.cp->config.experts, bool(f_.drafter));
+        if (cost.banked() ? !tqllm::can_refill_lent_bytes(tqllm::device_free_bytes(), cost.at(cap), spare) : cap <= 0) {
+            f_.cache->unplan_slots(l);
+            return false;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        struct Say { bool on; int l, cap; std::chrono::steady_clock::time_point t0;
+            ~Say() { const double b = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                     if (on && b > 20) std::fprintf(stderr, "tqllm: refill layer %d: %d slots, plan 0 ms, build %.0f ms\n", l, cap, b); } } say{log_slow, l, cap, t0};
+        const bool full_res = full_res_needs_model_slots
+            ? (tqllm::flashnext::preload_all_experts(cap, f_.cache->experts()) && f_.slots >= f_.cp->config.experts)
+            : (cap >= f_.cache->experts());
+        const auto pol = tqllm::flashnext::select_refill_policy(
+            split, f_.cp->run.unified_memory, full_res, tqllm::has_mma_m16n8(), cap, f_.cp->run.small_card);
+        const std::vector<int> top = f_.cache->fit_subset(l, routed);
+        const auto ld = tqllm::flashnext::plan_refill(std::min(top.size(), size_t(cap)), tail_count, pol);
+        size_t seed_n = ld.now;
+        if (f_.tier && f_.tier->has_layer(l)) {
+            const int act = f_.tier->class_active_blocks(l);
+            if (act > 0 && seed_n > size_t(act)) seed_n = size_t(act);
+        }
+        f_.cache->prepare(l, std::vector<int>(top.begin(), top.begin() + ptrdiff_t(seed_n)));
+        if (!f_.tier && ld.later) {
+            f_.cache->queue_refill(l, std::vector<int>(top.begin() + ptrdiff_t(seed_n),
+                                                       top.begin() + ptrdiff_t(ld.now + ld.later)));
+        }
+        return f_.cache->bank_ready(l);
+    } catch (...) {
+        f_.cache->rollback_refill(l);
+        throw;
+    }
+}
+
+const char * FlashNextEngine::vision_mode_error() const {
+    const auto & run = f_.cp->run;
+    if (run.experts) return "image input does not support --split experts";
+    if (run.split && (run.split->world() != 2 || slots_.size() != 1))
+        return "image input with --split layer requires two ranks and --np 1";
+    return nullptr;
+}
+
+const char * FlashNextEngine::vision_model_error() const {
+    const auto & cp = *f_.cp;
+    if (cp.msec[0] <= 0 || cp.msec[1] <= 0 || cp.msec[2] <= 0)
+        return "this model file has no M-RoPE sections (rope.dimension_sections): no image input";
+    if (f_.drafter) return "image input does not run with a DFlash2 drafter (manifest dflash=)";
+    return nullptr;
 }
 
 void FlashNextEngine::return_device_memory() noexcept {

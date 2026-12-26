@@ -28,7 +28,7 @@ namespace {
 int prompt_chunk() { return inkling2_prompt_chunk(); }
 constexpr uint32_t kEos = 200006;  // generation_config eos_token_id
 
-class Inkling2Engine final : public Engine {
+class Inkling2Engine final : public Engine, public ChunkedPrefill {
 public:
     // drafter: -md FOLDER (a DFlash2 drafter folder), else --mtp (the DSpark head in the checkpoint's mtp.safetensors)
     // slots > 1 (--np): batched plain decoding over the slots (Inkling2Model::step_batch); a greedy request running alone
@@ -323,7 +323,7 @@ public:
         if (np_ > 1) { Gen & g = gen_[size_t(cur_)]; g.temp = temp_; g.top_p = top_p_; g.top_k = top_k_; g.rng.seed(seed); }
     }
     bool incremental() const override { return true; }
-    bool has_chunked_prefill() const override { return true; }
+    ChunkedPrefill * chunked_prefill() override { return this; }
     void spec_prefill_begin(const std::vector<uint32_t> & prompt, uint32_t count, int d) override {
         if (prompt.empty()) throw std::runtime_error("inkling2: empty prompt");
         if (prompt.size() + 8 >= context_) throw std::runtime_error("inkling2: prompt fills the context");

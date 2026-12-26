@@ -911,7 +911,11 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     // appended here, so chunks must be prepared in prompt order). A multi-chunk prefill prepares the next chunk on a thread
     // while the current one runs on the GPU (step(tokens, &next)); the gathers were 0.25 s of GPU idle per 16K chunk.
     struct HostPrep { std::vector<int> tokens; std::vector<float> embedding, ple; size_t hist0 = 0; };
-    HostPrep prepare_host(const std::vector<int> & tokens, const std::vector<int> * parents = nullptr);
+    // skip_rows: card_gathers_rows() of the moment the prep was asked for; the function may run on a thread (prepare_next)
+    HostPrep prepare_host(const std::vector<int> & tokens, const std::vector<int> * parents, bool skip_rows);
+    bool card_gathers_rows() const {
+        return tqllm::flashnext::card_gathers_rows(cp.gpu_embd() != nullptr, bool(cp.run.split), bool(cp.rt.hot_map), !img_rows.empty(), keep_embeddings);
+    }
     void prepare_next(std::vector<int> tokens);
     HostPrep take_prep(const std::vector<int> & tokens);  // prep_next_ when it was made for these tokens, else made now
     std::future<HostPrep> prep_next_;
@@ -945,7 +949,8 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
 
     // Runs n new tokens through the trunk; returns the head-input rows [n][hidden]; keeps the wide rows in res_keep.
     // next: the tokens of the chunk that follows (its host prep starts now, on a thread).
-    bool gpu_ple_active() const { return cp.run.owns_ple(c) && cp.gpu_ple_iq4nl() != nullptr; }
+    bool gpu_ple_active() const { return cp.run.owns_ple(c) && cp.gpu_ple() != nullptr; }
+    bool gpu_prefill_prep_active() const { return card_gathers_rows() && gpu_ple_active(); }
     std::unique_ptr<Device<float>> step(const std::vector<int> & tokens, const std::vector<int> * next = nullptr,
                                         HostPrep * prepared = nullptr, bool greedy_head = false, int run_passes = -1);
     std::vector<int> self_draft(int first_token, int count, int draft_passes = 1);

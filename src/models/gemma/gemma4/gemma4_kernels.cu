@@ -1,4 +1,5 @@
 #include "gemma4_kernels.cuh"
+#include "common_kernels.cuh"
 
 #include <cfloat>
 #include <cmath>
@@ -1240,105 +1241,6 @@ __global__ void __launch_bounds__(256) attention_swa_prefill_gqa_k(
     }
 }
 
-__global__ void bf16_to_f16_vec8_k(const uint4 * __restrict__ x, uint4 * __restrict__ y, size_t nvec) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < nvec) {
-        const uint4 xv = x[i];
-        const __nv_bfloat162 * x2 = reinterpret_cast<const __nv_bfloat162 *>(&xv);
-        uint4 yv;
-        __half2 * y2 = reinterpret_cast<__half2 *>(&yv);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 f = __bfloat1622float2(x2[j]);
-            y2[j] = __floats2half2_rn(f.x, f.y);
-        }
-        y[i] = yv;
-    }
-}
-
-__global__ void f16_to_bf16_vec8_k(const uint4 * __restrict__ x, uint4 * __restrict__ y, size_t nvec) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < nvec) {
-        const uint4 xv = x[i];
-        const __half2 * x2 = reinterpret_cast<const __half2 *>(&xv);
-        uint4 yv;
-        __nv_bfloat162 * y2 = reinterpret_cast<__nv_bfloat162 *>(&yv);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 f = __half22float2(x2[j]);
-            y2[j] = __floats2bfloat162_rn(f.x, f.y);
-        }
-        y[i] = yv;
-    }
-}
-
-__global__ void bf16_to_f16_k(const bf16 * x, __half * y, size_t n) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        y[i] = __float2half_rn(__bfloat162float(x[i]));
-    }
-}
-
-__global__ void f16_to_bf16_k(const __half * x, bf16 * y, size_t n) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        y[i] = __float2bfloat16_rn(__half2float(x[i]));
-    }
-}
-
-__global__ void f32_to_bf16_k(const float * x, bf16 * y, size_t n) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        y[i] = __float2bfloat16_rn(x[i]);
-    }
-}
-
-__global__ void __launch_bounds__(kBlockThreads) argmax_f32_k(const float * x, int n, uint32_t * out) {
-    __shared__ float smem_v[8];
-    __shared__ uint32_t smem_i[8];
-
-    float best_v = -FLT_MAX;
-    uint32_t best_i = 0;
-    for (int i = threadIdx.x; i < n; i += kBlockThreads) {
-        const float v = x[i];
-        const uint32_t ui = static_cast<uint32_t>(i);
-        if (v > best_v || (v == best_v && ui < best_i)) {
-            best_v = v;
-            best_i = ui;
-        }
-    }
-
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
-        const uint32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
-        if (ov > best_v || (ov == best_v && oi < best_i)) {
-            best_v = ov;
-            best_i = oi;
-        }
-    }
-
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    if (lane == 0) {
-        smem_v[warp] = best_v;
-        smem_i[warp] = best_i;
-    }
-    __syncthreads();
-
-    if (threadIdx.x == 0) {
-        float gv = smem_v[0];
-        uint32_t gi = smem_i[0];
-        for (int w = 1; w < 8; ++w) {
-            if (smem_v[w] > gv || (smem_v[w] == gv && smem_i[w] < gi)) {
-                gv = smem_v[w];
-                gi = smem_i[w];
-            }
-        }
-        *out = gi;
-    }
-}
-
 }  // namespace
 
 namespace tqllm_gemma4 {
@@ -1753,48 +1655,19 @@ void attention_swa(
 }
 
 void bf16_to_f16(const bf16 * x, __half * y, size_t n, cudaStream_t stream) {
-    if (n == 0) {
-        return;
-    }
-    if ((n & 7u) == 0 && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 15u) == 0) {
-        const size_t nvec = n >> 3;
-        const unsigned blocks = static_cast<unsigned>((nvec + kBlockThreads - 1) / kBlockThreads);
-        bf16_to_f16_vec8_k<<<blocks, kBlockThreads, 0, stream>>>(
-            reinterpret_cast<const uint4 *>(x), reinterpret_cast<uint4 *>(y), nvec);
-        return;
-    }
-    const unsigned blocks = static_cast<unsigned>((n + kBlockThreads - 1) / kBlockThreads);
-    bf16_to_f16_k<<<blocks, kBlockThreads, 0, stream>>>(x, y, n);
+    tqllm_cuda::common::bf16_to_f16(x, y, int64_t(n), stream);
 }
 
 void f16_to_bf16(const __half * x, bf16 * y, size_t n, cudaStream_t stream) {
-    if (n == 0) {
-        return;
-    }
-    if ((n & 7u) == 0 && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 15u) == 0) {
-        const size_t nvec = n >> 3;
-        const unsigned blocks = static_cast<unsigned>((nvec + kBlockThreads - 1) / kBlockThreads);
-        f16_to_bf16_vec8_k<<<blocks, kBlockThreads, 0, stream>>>(
-            reinterpret_cast<const uint4 *>(x), reinterpret_cast<uint4 *>(y), nvec);
-        return;
-    }
-    const unsigned blocks = static_cast<unsigned>((n + kBlockThreads - 1) / kBlockThreads);
-    f16_to_bf16_k<<<blocks, kBlockThreads, 0, stream>>>(x, y, n);
+    tqllm_cuda::common::f16_to_bf16(x, y, int64_t(n), stream);
 }
 
 void f32_to_bf16(const float * x, bf16 * y, size_t n, cudaStream_t stream) {
-    if (n == 0) {
-        return;
-    }
-    const unsigned blocks = static_cast<unsigned>((n + kBlockThreads - 1) / kBlockThreads);
-    f32_to_bf16_k<<<blocks, kBlockThreads, 0, stream>>>(x, y, n);
+    tqllm_cuda::common::f32_to_bf16(x, y, int64_t(n), stream);
 }
 
 void argmax_f32(const float * x, int n, uint32_t * out, cudaStream_t stream) {
-    if (n <= 0) {
-        return;
-    }
-    argmax_f32_k<<<1, kBlockThreads, 0, stream>>>(x, n, out);
+    tqllm_cuda::common::argmax_u32(x, n, out, stream);
 }
 
 }  // namespace tqllm_gemma4

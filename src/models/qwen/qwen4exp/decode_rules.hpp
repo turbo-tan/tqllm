@@ -625,10 +625,11 @@ inline bool fast_accumulate(bool exact, int rows) { return !exact && rows >= kFa
 // --prompt-cache: prompt tokens a slot reuses. Its last prompt `seq` left its state at `snap` (kTail before that prompt's
 // end); a new prompt reuses [0, snap) when it is longer than snap and equals seq on [0, snap] (the token at snap pairs with
 // residual snap - 1 in the MTP KV). Anything else prefills from 0.
+// Compared as bytes: ids are 32 bits on both sides, and a request asks several times over its whole prompt.
 template<class A, class B> inline int reusable_prefix(const A & seq, int snap, const B & prompt) {
+    static_assert(sizeof(seq[0]) == 4 && sizeof(prompt[0]) == 4, "token ids are 32 bits");
     if (snap <= 0 || prompt.size() <= size_t(snap) || seq.size() <= size_t(snap)) return 0;
-    for (size_t i = 0; i <= size_t(snap); ++i) if (int64_t(seq[i]) != int64_t(prompt[i])) return 0;
-    return snap;
+    return std::memcmp(seq.data(), prompt.data(), (size_t(snap) + 1) * 4) == 0 ? snap : 0;
 }
 inline bool image_snapshot_matches(const std::vector<tqllm::ImageSpanKey> & prev,
                                    const std::vector<tqllm::ImageSpanKey> & cur, uint32_t snap) {
@@ -903,6 +904,20 @@ constexpr float kDraftTau = 0.75f;
 inline float mtp_draft_tau(int cc, int experts, bool unified = false) {
     if (experts > 256 || (cc >= 120 && unified)) return kDraftTau;
     return (cc / 10 == 7) ? 0.80f : 0.88f;
+}
+// A chunk's host prep leaves the embedding rows out when the card gathers them from its word table. Decided on the engine's
+// thread, before the prep's thread starts: that thread must read neither the table's pointer (make_room or the kept K/V's
+// growth gives the table back meanwhile) nor keep_rows (set after the first prep started). A table given back later:
+// fill_prompt_rows.
+inline bool card_gathers_rows(bool table_on_card, bool split, bool hot_map, bool images, bool keep_rows) {
+    return table_on_card && !split && !hot_map && !images && !keep_rows;
+}
+// A prompt chunk's host embedding rows: gathered first when the prep skipped them (the word table was on the GPU and was given
+// back since), then copied to `keep` (the MTP catch-up's rows; nullptr: not kept). The other order left `keep` unwritten.
+template <class GatherFn>
+inline void fill_prompt_rows(std::vector<float> & rows, float * keep, GatherFn && gather) {
+    if (rows.empty()) rows = gather();
+    if (keep) std::memcpy(keep, rows.data(), rows.size() * sizeof(float));
 }
 // DFlash2 chain cut (Dflash2Drafter::set_tau: a chain stops at its first draft below this probability among its position's 16
 // best). With every expert resident (GB10) each further verify row reads more distinct experts, so unsure drafts cost more
