@@ -1,4 +1,4 @@
-"""coherence_gate.py: the pass rule, the garbage test, server failures and the exit code (fake tqserve, no GPU)."""
+"""coherence_gate.py: the pass rule, the garbage test, server failures, real-usage checks, and exit codes (fake tqserve, no GPU)."""
 import importlib.util, os, socket, subprocess, sys
 
 import pytest
@@ -13,9 +13,10 @@ def port():
     s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
 
 
-def row(tmp_path, mode):
-    r = cg.run_row(FAKE, "m", f"FAKE_MODE={mode}", "--model x.gguf", port(), str(tmp_path))
-    r["pass"] = "error" not in r and len(r["checks"]) == len(cg.QS) + len(cg.CONC) and all(c["ok"] for c in r["checks"].values())
+def row(tmp_path, mode, checks=(), args="--model x.gguf", require_reasoning=False, extra_env=""):
+    env = f"FAKE_MODE={mode}" + (f" {extra_env}" if extra_env else "")
+    r = cg.run_row(FAKE, "m", env, args, port(), str(tmp_path), checks=checks, require_reasoning=require_reasoning)
+    r["pass"] = cg.row_passed(r, checks)
     return r
 
 
@@ -50,6 +51,36 @@ def test_concurrency_answer_checked(tmp_path):
     assert not r["pass"] and not r["checks"]["c_capital"]["ok"]
 
 
+def test_full_suite_passes(tmp_path):
+    r = row(tmp_path, "good", checks=cg.EXTRA_CHECKS, args="--model x.gguf --context 32768 --qsa-from 16384",
+            require_reasoning=True)
+    assert r["pass"], r
+    for k in ("thinking", "sampling_quality", "sampling_seed", "tools_call", "tools_followup",
+              "deep_start", "deep_mid", "deep_end"):
+        assert r["checks"][k]["ok"], (k, r["checks"].get(k))
+
+
+@pytest.mark.parametrize("mode,checks,bad_key,req_reason", [
+    ("bad_thinking", ("thinking",), "thinking", False),
+    ("loop_reasoning", ("thinking",), "thinking", False),
+    ("empty_reasoning", ("thinking",), "thinking", True),
+    ("nondet_sampling", ("sampling",), "sampling_seed", False),
+    ("garbage_sampling", ("sampling",), "sampling_quality", False),
+    ("bad_tool_name", ("tools",), "tools_call", False),
+    ("bad_tool_json", ("tools",), "tools_call", False),
+    ("bad_tool_followup", ("tools",), "tools_followup", False),
+    ("wrong_deep_mid", ("deep",), "deep_mid", False),
+])
+def test_real_usage_failures(tmp_path, mode, checks, bad_key, req_reason):
+    r = row(tmp_path, mode, checks=checks, require_reasoning=req_reason)
+    assert not r["pass"] and not r["checks"][bad_key]["ok"], r
+
+
+def test_empty_reasoning_passes_when_optional(tmp_path):
+    r = row(tmp_path, "empty_reasoning", checks=("thinking",), require_reasoning=False)
+    assert r["pass"] and r["checks"]["thinking"]["ok"], r
+
+
 @pytest.mark.parametrize("text,ok", [
     ("The sea is calm tonight and the boats rest in the harbour.", True),
     ("question question question question question", False),        # one token five times in a row
@@ -60,13 +91,22 @@ def test_plain_sentence_rule(text, ok):
     assert cg.plain(text) is ok
 
 
+def test_deep_target_respects_qsa_from_and_health_context():
+    t1 = cg.compute_deep_target_tokens(["--qsa-from", "24576"], {"context": 32768}, "auto")
+    assert t1 == 26624
+    t2 = cg.compute_deep_target_tokens(["--qsa-from", "4096"], {"context": 32768}, "auto")
+    assert t2 == 24576
+    t3 = cg.compute_deep_target_tokens([], {"context": 16384}, "auto")
+    assert t3 == 14336
+
+
 def test_main_exit_code_and_matrix(tmp_path):
     m = tmp_path / "matrix.txt"
-    m.write_text("# comment\ngood | FAKE_MODE=good | --model a.gguf\nbad | FAKE_MODE=garbage | --model b.gguf\n")
+    m.write_text("# comment\ngood | FAKE_MODE=good | --model a.gguf | full\nbad | FAKE_MODE=garbage | --model b.gguf\n")
     out = tmp_path / "out"
     p = subprocess.run([sys.executable, os.path.join(HERE, "..", "coherence_gate.py"), FAKE, str(m), "--out", str(out),
                         "--port", str(port())], capture_output=True, text=True, timeout=120)
     assert p.returncode == 1 and "PASS good" in p.stdout and "FAIL bad" in p.stdout and "1/2 rows" in p.stdout
     p = subprocess.run([sys.executable, os.path.join(HERE, "..", "coherence_gate.py"), FAKE, str(m), "--out", str(out),
-                        "--port", str(port()), "--only", "good"], capture_output=True, text=True, timeout=120)
+                        "--port", str(port()), "--only", "good", "--suite", "full"], capture_output=True, text=True, timeout=120)
     assert p.returncode == 0 and "coherence gate: PASS (1/1 rows)" in p.stdout

@@ -1,8 +1,9 @@
-"""tools/coherence_gate.py: a server that dies during load reports how it died (exit code or signal) and its last log
-line, so an intermittent load failure in a release gate can be diagnosed from results.json alone."""
+"""tools/coherence_gate.py: load-failure diagnosis plus real-usage checks (thinking, sampling, tools, deep needles)."""
 import importlib.util
 import os
+import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,15 @@ REPO = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("coherence_gate", REPO / "tools/coherence_gate.py")
 cg = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cg)
+FAKE = str(REPO / "tools/tests_coherence/fake_tqserve.py")
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
 
 
 def fake_server(d, body):
@@ -24,7 +34,7 @@ def fake_server(d, body):
 class LoadExitReason(unittest.TestCase):
     def run_fake(self, body):
         with tempfile.TemporaryDirectory() as d:
-            return cg.run_row(fake_server(d, body), "fake", "-", "--model x.gguf", 18999, d)
+            return cg.run_row(fake_server(d, body), "fake", "-", "--model x.gguf", free_port(), d)
 
     def test_signal_and_last_line(self):
         res = self.run_fake('echo "deepseek41: pinned host expert tier 108/108 chunks"; kill -SEGV $$')
@@ -63,6 +73,59 @@ PY'''.replace("SEQ", str(len(cg.QS)))
     def test_home_expanded_in_every_token(self):
         self.assertEqual(cg.expand_args("--model ~/m.gguf -md ~/d.gguf"),
                          ["--model", os.path.expanduser("~/m.gguf"), "-md", os.path.expanduser("~/d.gguf")])
+
+
+class RealUsageChecks(unittest.TestCase):
+    def run_mode(self, mode, checks, args="--model x.gguf --context 32768 --qsa-from 16384", require_reasoning=False):
+        with tempfile.TemporaryDirectory() as d:
+            r = cg.run_row(FAKE, "m", f"FAKE_MODE={mode}", args, free_port(), d,
+                           checks=checks, require_reasoning=require_reasoning)
+            r["pass"] = cg.row_passed(r, checks)
+            return r
+
+    def test_full_suite_passes(self):
+        r = self.run_mode("good", cg.EXTRA_CHECKS, require_reasoning=True)
+        self.assertTrue(r["pass"], r)
+        for k in ("thinking", "sampling_quality", "sampling_seed", "tools_call", "tools_followup",
+                  "deep_start", "deep_mid", "deep_end"):
+            self.assertTrue(r["checks"][k]["ok"], (k, r["checks"].get(k)))
+
+    def test_real_usage_failure_modes(self):
+        cases = [
+            ("bad_thinking", ("thinking",), "thinking", False),
+            ("loop_reasoning", ("thinking",), "thinking", False),
+            ("empty_reasoning", ("thinking",), "thinking", True),
+            ("nondet_sampling", ("sampling",), "sampling_seed", False),
+            ("garbage_sampling", ("sampling",), "sampling_quality", False),
+            ("bad_tool_name", ("tools",), "tools_call", False),
+            ("bad_tool_json", ("tools",), "tools_call", False),
+            ("bad_tool_followup", ("tools",), "tools_followup", False),
+            ("wrong_deep_mid", ("deep",), "deep_mid", False),
+        ]
+        for mode, checks, bad_key, req_reason in cases:
+            with self.subTest(mode=mode):
+                r = self.run_mode(mode, checks, require_reasoning=req_reason)
+                self.assertFalse(r["pass"], r)
+                self.assertFalse(r["checks"][bad_key]["ok"], r)
+
+    def test_cli_suite_full_and_matrix_column(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = Path(d) / "matrix.txt"
+            m.write_text("ok_full | FAKE_MODE=good | --model a.gguf --context 32768 | full\n"
+                         "bad_think | FAKE_MODE=bad_thinking | --model b.gguf | thinking\n")
+            out = Path(d) / "out"
+            p = subprocess.run([sys.executable, str(REPO / "tools/coherence_gate.py"), FAKE, str(m),
+                                "--out", str(out), "--port", str(free_port())],
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn("PASS ok_full", p.stdout)
+            self.assertIn("FAIL bad_think", p.stdout)
+            p2 = subprocess.run([sys.executable, str(REPO / "tools/coherence_gate.py"), FAKE, str(m),
+                                 "--only", "ok_full", "--suite", "full", "--out", str(out),
+                                 "--port", str(free_port())],
+                                capture_output=True, text=True, timeout=120)
+            self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+            self.assertIn("coherence gate: PASS (1/1 rows)", p2.stdout)
 
 
 if __name__ == "__main__":
