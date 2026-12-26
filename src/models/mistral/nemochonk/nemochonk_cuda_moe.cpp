@@ -236,22 +236,24 @@ void NemoChonkCuda::project_2mat_experts_gemm(int mi, const Mat & u, const Mat &
                                 n * topk, out_b, pre_shared, host_counts);
         return;
     }
-    const bool u_ok = host_counts
-        ? u.fmt->expert_gemm_with_host_counts(u, xh, expert_up_b, F, moe_slot_counts, host_counts,
-                                              moe_slot_groups, n, n_slots, topk, /*per_expert_input=*/false, s())
-        : u.fmt->expert_gemm(u, xh, expert_up_b, F, moe_slot_counts, moe_slot_groups,
-                             n, n_slots, topk, /*per_expert_input=*/false, s());
-    if (!u_ok) {
-        u.fmt->expert_matvec(u, xh, expert_up_b, F, slot_ids, n, topk, /*per_expert_input=*/false, s());
+    const bool u_fused = !u.fmt->has_expert_a8() &&
+        u.fmt->expert_gemm_clamped_relu_sqr_h(u, xh, expert_act_h, F, cfg.relu_clamp,
+                                              moe_slot_counts, host_counts, moe_slot_groups,
+                                              n, n_slots, topk, /*per_slot_input=*/false, s());
+    if (!u_fused) {
+        const bool u_ok = u.fmt->expert_gemm_with_host_counts(
+            u, xh, expert_up_b, F, moe_slot_counts, host_counts, moe_slot_groups,
+            n, n_slots, topk, /*per_slot_input=*/false, s());
+        if (!u_ok) {
+            u.fmt->expert_matvec(u, xh, expert_up_b, F, slot_ids, n, topk, /*per_slot_input=*/false, s());
+        }
+        nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, n * topk * F, cfg.relu_clamp, s());
     }
-    nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, n * topk * F, cfg.relu_clamp, s());
-    const bool d_ok = host_counts
-        ? d.fmt->expert_gemm_with_host_counts(d, expert_act_h, out_b, L, moe_slot_counts, host_counts,
-                                              moe_slot_groups, n, n_slots, topk, /*per_expert_input=*/true, s())
-        : d.fmt->expert_gemm(d, expert_act_h, out_b, L, moe_slot_counts, moe_slot_groups,
-                             n, n_slots, topk, /*per_expert_input=*/true, s());
+    const bool d_ok = d.fmt->expert_gemm_with_host_counts(
+        d, expert_act_h, out_b, L, moe_slot_counts, host_counts, moe_slot_groups,
+        n, n_slots, topk, /*per_slot_input=*/true, s());
     if (!d_ok) {
-        d.fmt->expert_matvec(d, expert_act_h, out_b, L, slot_ids, n, topk, /*per_expert_input=*/true, s());
+        d.fmt->expert_matvec(d, expert_act_h, out_b, L, slot_ids, n, topk, /*per_slot_input=*/true, s());
     }
 }
 
