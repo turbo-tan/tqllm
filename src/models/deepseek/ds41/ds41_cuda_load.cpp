@@ -290,6 +290,15 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     route_trace.open(debug_cstr("ds41_route_trace"),
                      {cfg.n_layer, cfg.n_experts, cfg.n_experts_used, lo, hi, cfg.hidden, cfg.ff_exp},
                      tp ? tp->rank() : -1);
+    cluster_route_trace_prefill = route_trace.prefill;
+    if (tp && tp->world() > 1) {
+        const int32_t mine_rt = cluster_route_trace_prefill ? 1 : 0;
+        std::vector<int32_t> all_rt(size_t(tp->world()), 0);
+        tp->ctl_all_gather(&mine_rt, all_rt.data(), sizeof mine_rt);
+        for (int32_t v : all_rt) {
+            if (v != 0) cluster_route_trace_prefill = true;
+        }
+    }
 }
 
 bool Ds41Cuda::drain_streams() noexcept {
@@ -297,11 +306,20 @@ bool Ds41Cuda::drain_streams() noexcept {
     const auto main = cudaStreamSynchronize(s());
     const auto side = mhc_stream ? cudaStreamSynchronize(mhc_stream.get()) : cudaSuccess;
     const auto miss = bank_miss_stream ? cudaStreamSynchronize(bank_miss_stream) : cudaSuccess;
+    const auto sh2d = (super_pf_work && super_pf_work->h2d_stream)
+                          ? cudaStreamSynchronize(super_pf_work->h2d_stream.get())
+                          : cudaSuccess;
+    const auto sd2h = (super_pf_work && super_pf_work->d2h_stream)
+                          ? cudaStreamSynchronize(super_pf_work->d2h_stream.get())
+                          : cudaSuccess;
     const bool drip = bank ? bank->quiesce_drip_noexcept() : true;
-    if (main == cudaSuccess && side == cudaSuccess && miss == cudaSuccess && drip) return true;
-    std::fprintf(stderr, "deepseek41: stream drain failed (main: %s, mHC: %s, miss: %s, drip: %s)\n",
+    if (main == cudaSuccess && side == cudaSuccess && miss == cudaSuccess &&
+        sh2d == cudaSuccess && sd2h == cudaSuccess && drip)
+        return true;
+    std::fprintf(stderr,
+                 "deepseek41: stream drain failed (main: %s, mHC: %s, miss: %s, super_h2d: %s, super_d2h: %s, drip: %s)\n",
                  cudaGetErrorString(main), cudaGetErrorString(side), cudaGetErrorString(miss),
-                 drip ? "ok" : "error");
+                 cudaGetErrorString(sh2d), cudaGetErrorString(sd2h), drip ? "ok" : "error");
     return false;
 }
 
@@ -1366,9 +1384,16 @@ void Ds41Cuda::allocate_state() {
     kv_memory = make_cuda_kv_memory(s());
     swa.init(*kv_memory, hi - lo, ring_rows, swa_row_bytes);
     // Allocated here, not on first use: every rank of a split must agree on which rewinds are possible.
-    if (prompt_reuse && uint32_t(ring_rows) < capacity)
+    // Also allocate when YOCO prefill can prune SWA rows even if the ring itself never wraps (`ring_rows == capacity`).
+    const int swa_pt_rows = Ds41SwaPoints::rows(cfg.sliding_window, compress_align());
+    const bool yoco_possible =
+        ds41_plan_yoco_prefill(cfg.n_layer, cfg.kv_src_of, cfg.engram_layers, cfg.sliding_window,
+                               int(std::min<uint32_t>(capacity, uint32_t(std::numeric_limits<int>::max()))),
+                               swa_pt_rows, cluster_dspark_ring_cap, /*enable=*/true)
+            .active();
+    if (prompt_reuse && (uint32_t(ring_rows) < capacity || yoco_possible))
         swa_point_rows.assign(Ds41SwaPoints::kMax, std::vector<char>(
-            size_t(Ds41SwaPoints::rows(cfg.sliding_window, compress_align())) * size_t(hi - lo) * swa_row_bytes));
+            size_t(swa_pt_rows) * size_t(hi - lo) * swa_row_bytes));
     compressed.resize(cfg.n_layer);
     pending_values.resize(cfg.n_layer);
     pending_gates.resize(cfg.n_layer);

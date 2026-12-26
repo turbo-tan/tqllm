@@ -357,6 +357,150 @@ void test_dense_prefill_int8_plan() {
     check(ds41_dense_i8_min_tokens(false) == 64 && ds41_dense_i8_min_tokens(true) == 128,
           "ds41_dense_i8_min_tokens: 64 without fused gemm, 128 with fused gemm");
 }
+
+void test_yoco_prefill_plan() {
+    using namespace tqllm;
+    // 1. DeepSeek-V4.1 40-layer shape: kv_sources = [2, 8, 14, 20], engram = [1, 14], W = 128, swa_save = 162.
+    std::vector<int> kv40(40, -1);
+    for (int l = 2; l < 8; ++l) kv40[size_t(l)] = 2;
+    for (int l = 8; l < 14; ++l) kv40[size_t(l)] = 8;
+    for (int l = 14; l < 20; ++l) kv40[size_t(l)] = 14;
+    for (int l = 20; l < 40; ++l) kv40[size_t(l)] = 20;
+    const std::vector<int> eng40 = {1, 14};
+
+    auto check_cone_invariants = [&](const Ds41YocoPlan &p, int L, int cut, int W, int total,
+                                     int swa_save, int dspark_cap, const char *tag) {
+        check(p.active() && p.cut_layer == cut, tag);
+        check(int(p.in_start.size()) == L && int(p.kv_start.size()) == L && int(p.out_start.size()) == L, tag);
+        for (int l = 0; l < cut; ++l) {
+            check(p.start_in(l) == 0 && p.start_kv(l) == 0 && p.start_out(l) == 0, tag);
+        }
+        check(p.start_in(cut) == 0, tag);
+        check(p.start_out(L - 1) == total - 1, tag);
+        const int64_t tail_kv = std::max<int64_t>({1, W, swa_save, dspark_cap});
+        const int exp_last_kv = tail_kv >= total ? 0 : int(total - tail_kv);
+        check(p.start_kv(L - 1) == exp_last_kv && p.start_in(L - 1) == exp_last_kv, tag);
+        for (int l = cut; l < L; ++l) {
+            // Every active query at t >= out_start[l] has its full [t - (W - 1), t] local SWA window covered.
+            const int need_kv_for_out = std::max(0, p.start_out(l) - (W - 1));
+            check(p.start_in(l) <= p.start_kv(l) && p.start_kv(l) <= need_kv_for_out && p.start_kv(l) <= p.start_out(l),
+                  tag);
+            if (l > cut) {
+                // Exact layer-boundary handoff: layer l consumes exactly layer l-1's active outputs.
+                check(p.start_in(l) == p.start_out(l - 1), tag);
+                check(p.start_kv(l - 1) <= p.start_kv(l) && p.start_out(l - 1) <= p.start_out(l), tag);
+            }
+            if (dspark_cap > 0) {
+                const int ds_from = std::max(0, total - dspark_cap);
+                check(p.start_in(l) <= ds_from, tag);
+            }
+        }
+    };
+
+    // 24K with DSpark (ring_cap=1152) and without DSpark (ring_cap=0).
+    {
+        const auto p_ds = ds41_plan_yoco_prefill(40, kv40, eng40, 128, 26820, 162, 1152, true);
+        check_cone_invariants(p_ds, 40, 20, 128, 26820, 162, 1152, "yoco DS41-40L 26820 w/ DSpark");
+        check(p_ds.start_out(39) == 26819 && p_ds.start_in(39) == 26820 - 1152, "yoco 26820 L39 exact bounds");
+        check(p_ds.start_out(38) == 26820 - 1152 && p_ds.start_kv(38) == 26820 - 1152 - 127,
+              "yoco 26820 L38 exact bounds");
+        check(p_ds.start_out(20) == 26820 - (1152 + 18 * 127) && p_ds.start_kv(20) == 26820 - (1152 + 19 * 127),
+              "yoco 26820 L20 cut exact bounds");
+
+        const auto p_no = ds41_plan_yoco_prefill(40, kv40, eng40, 128, 26820, 162, 0, true);
+        check_cone_invariants(p_no, 40, 20, 128, 26820, 162, 0, "yoco DS41-40L 26820 no DSpark");
+        check(p_no.start_in(39) == 26820 - 162 && p_no.start_out(20) == 26820 - (162 + 18 * 127),
+              "yoco 26820 no-DSpark uses swa_save_rows=162 tail");
+    }
+
+    // Medium (4096) and short (200) prompts: early layers above cut saturate cleanly at 0 while L39 still prunes.
+    {
+        const auto p_4k = ds41_plan_yoco_prefill(40, kv40, eng40, 128, 4096, 162, 1152, true);
+        check_cone_invariants(p_4k, 40, 20, 128, 4096, 162, 1152, "yoco DS41-40L 4096");
+        check(p_4k.start_out(20) == 4096 - (1152 + 18 * 127), "yoco 4096 L20 still prunes >650 tokens");
+
+        const auto p_200 = ds41_plan_yoco_prefill(40, kv40, eng40, 128, 200, 162, 1152, true);
+        check_cone_invariants(p_200, 40, 20, 128, 200, 162, 1152, "yoco DS41-40L 200 w/ DSpark");
+        check(p_200.start_in(39) == 0 && p_200.start_out(39) == 199,
+              "yoco 200 saturates kv/in to 0 while pruning L39 output to 1 token");
+    }
+
+    // Negative / guard cases: route_trace (enable=false), Engram at or above cut, cut==last, no kv_src, tiny total.
+    {
+        check(!ds41_plan_yoco_prefill(40, kv40, eng40, 128, 26820, 162, 1152, /*enable=*/false).active(),
+              "yoco disabled when enable=false");
+        check(!ds41_plan_yoco_prefill(40, kv40, {1, 20}, 128, 26820, 162, 1152, true).active(),
+              "yoco disabled when Engram layer == cut_layer");
+        check(!ds41_plan_yoco_prefill(40, kv40, {1, 25}, 128, 26820, 162, 1152, true).active(),
+              "yoco disabled when Engram layer > cut_layer");
+        std::vector<int> kv_last = kv40;
+        kv_last[39] = 39;
+        check(!ds41_plan_yoco_prefill(40, kv_last, eng40, 128, 26820, 162, 1152, true).active(),
+              "yoco disabled when last kv source is final layer");
+        check(!ds41_plan_yoco_prefill(40, std::vector<int>(40, -1), eng40, 128, 26820, 162, 1152, true).active(),
+              "yoco disabled when model has no kv source");
+        check(!ds41_plan_yoco_prefill(40, kv40, eng40, 128, 1, 162, 1152, true).active(),
+              "yoco disabled for 1-token prompt");
+        check(!ds41_plan_yoco_prefill(1, {0}, {}, 128, 1024, 162, 0, true).active(),
+              "yoco disabled for 1-layer model");
+        check(!ds41_plan_yoco_prefill(40, kv40, eng40, 0, 1024, 162, 0, true).active(),
+              "yoco disabled when sliding_window <= 0");
+        check(!ds41_plan_yoco_prefill(40, {0, 0}, eng40, 128, 1024, 162, 0, true).active(),
+              "yoco disabled on mismatched kv_src_of size");
+        // Out-of-range accessors and min_swa_retained on empty plan return 0 safely.
+        const Ds41YocoPlan empty{};
+        check(!empty.active() && empty.start_in(-1) == 0 && empty.start_kv(99) == 0 && empty.start_out(0) == 0 &&
+              empty.min_swa_retained(0, 100) == 0u,
+              "yoco empty/out-of-range accessors return 0");
+        // Malformed kv_src_of where a layer above cut references a source > cut must be rejected.
+        std::vector<int> kv_bad = kv40;
+        kv_bad[30] = 25;
+        check(!ds41_plan_yoco_prefill(40, kv_bad, eng40, 128, 26820, 162, 1152, true).active(),
+              "yoco disabled when kv_src_of[l] > cut");
+    }
+
+    // Boundary & edge cases: cut == 0, full_total == 2, sliding_window == 1, swa_save_rows > full_total,
+    // negative optional caps, near-INT_MAX full_total, and min_swa_retained window clipping.
+    {
+        const auto p_cut0 = ds41_plan_yoco_prefill(3, {0, 0, 0}, {}, 8, 100, 16, 0, true);
+        check_cone_invariants(p_cut0, 3, 0, 8, 100, 16, 0, "yoco cut == 0");
+        check(p_cut0.start_out(2) == 99 && p_cut0.start_kv(2) == 84 && p_cut0.start_out(1) == 84 &&
+              p_cut0.start_kv(1) == 77 && p_cut0.start_out(0) == 77 && p_cut0.start_kv(0) == 70 &&
+              p_cut0.start_in(0) == 0,
+              "yoco cut == 0 exact offsets");
+
+        const auto p_t2 = ds41_plan_yoco_prefill(40, kv40, eng40, 128, 2, 162, 0, true);
+        check_cone_invariants(p_t2, 40, 20, 128, 2, 162, 0, "yoco full_total == 2");
+        check(p_t2.start_out(39) == 1 && p_t2.start_kv(39) == 0, "yoco full_total == 2 prunes L39 output only");
+
+        const auto p_w1 = ds41_plan_yoco_prefill(4, {0, 0, 0, 0}, {}, 1, 50, 1, 0, true);
+        check_cone_invariants(p_w1, 4, 0, 1, 50, 1, 0, "yoco sliding_window == 1");
+        check(p_w1.start_out(3) == 49 && p_w1.start_kv(3) == 49 && p_w1.start_out(0) == 49 &&
+              p_w1.start_kv(0) == 49 && p_w1.start_in(0) == 0,
+              "yoco sliding_window == 1 exact single-token cone");
+
+        const auto p_big_save = ds41_plan_yoco_prefill(40, kv40, eng40, 128, 100, 500, -16, true);
+        check_cone_invariants(p_big_save, 40, 20, 128, 100, 500, -16, "yoco swa_save_rows > full_total & negative cap");
+        check(p_big_save.start_kv(39) == 0 && p_big_save.start_out(39) == 99,
+              "yoco swa_save_rows > full_total saturates kv_start to 0");
+
+        const auto p_neg = ds41_plan_yoco_prefill(40, kv40, eng40, 128, 1000, -10, -20, true);
+        check_cone_invariants(p_neg, 40, 20, 128, 1000, -10, -20, "yoco negative optional caps");
+        check(p_neg.start_kv(39) == 1000 - 128, "yoco negative caps fall back to sliding_window");
+
+        const int huge = std::numeric_limits<int>::max() - 5;
+        const auto p_huge = ds41_plan_yoco_prefill(40, kv40, eng40, 128, huge, 162, 1152, true);
+        check_cone_invariants(p_huge, 40, 20, 128, huge, 162, 1152, "yoco near-INT_MAX full_total");
+
+        // min_swa_retained: kv_last = 84 on p_cut0.
+        check(p_cut0.min_swa_retained(0, 0) == 0u &&
+              p_cut0.min_swa_retained(0, 50) == 50u &&
+              p_cut0.min_swa_retained(50, 50) == 84u &&
+              p_cut0.min_swa_retained(84, 16) == 0u &&
+              p_cut0.min_swa_retained(90, 10) == 0u,
+              "yoco min_swa_retained clips to [wpos, min(wpos+n, kv_last)]");
+    }
+}
 }  // namespace
 
 int main() {
@@ -365,6 +509,7 @@ int main() {
     test_gb10_unified_memory_and_prefix_rules();
     test_lent_bank_refill_headroom();
     test_dense_prefill_int8_plan();
+    test_yoco_prefill_plan();
     if (failures) return 1;
     std::puts("ds41_prefill_plan: ok");
     return 0;

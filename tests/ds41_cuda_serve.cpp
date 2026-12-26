@@ -1928,3 +1928,7 @@ int ds41_cuda_serve_tests(const std::string &iq_path) {
     }
     return g_failures;
 }
+
+std::string ds41_test_write_synth_dspark(const std::string &dir, const Ds41Config &cfg) {
+    return write_synth_dspark_gguf(dir, cfg);
+}

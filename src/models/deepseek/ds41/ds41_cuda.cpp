@@ -181,7 +181,7 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     return true;
 }
 
-void Ds41Cuda::record_cached(const uint32_t *ids, uint32_t pos, int n) {
+void Ds41Cuda::record_cached(const uint32_t *ids, uint32_t pos, int n, uint32_t min_swa_retained) {
     swa_points.truncate(pos);
     if (pos == 0) {
         swa_retained_from = 0;
@@ -197,6 +197,7 @@ void Ds41Cuda::record_cached(const uint32_t *ids, uint32_t pos, int n) {
     }
     if (position > uint32_t(ring_rows))
         swa_retained_from = std::max(swa_retained_from, position - uint32_t(ring_rows));
+    swa_retained_from = std::max(swa_retained_from, min_swa_retained);
 }
 
 uint32_t Ds41Cuda::compute_resume(const std::vector<uint32_t> &ids,

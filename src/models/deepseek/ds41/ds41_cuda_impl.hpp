@@ -245,7 +245,7 @@ struct Ds41SuperPrefillWork {
     int *tk_ids_host = nullptr;
     uint8_t *cand_host = nullptr;
 
-    CopyFence in_done, in_free, out_ready;  // dev_h_in filled / read, dev_h_out filled
+    CopyFence in_done, in_free, out_ready, topk_d2h;  // dev_h_in filled / read, dev_h_out filled, tk_ids_host D2H
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, Ds41PipeStreamFree> h2d_stream, d2h_stream;
 
     ~Ds41SuperPrefillWork() {
@@ -745,6 +745,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     Ds41Prof prof;
     Ds41TierLog tier_log;
     Ds41RouteTrace route_trace;
+    bool cluster_route_trace_prefill = false;  // rank-agreed at init so split ranks never diverge on YOCO relay shape
 
     Ds41Matrix head;
     const float *final_norm = nullptr, *window_freq = nullptr, *compressed_freq = nullptr;
@@ -898,6 +899,14 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                              const ExpertCacheStats &before) noexcept;
     void relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
                        float *h_buf, float *pre_buf, int *tk_counts, int *tk_ids, uint8_t *cand, int cand_stride);
+    void relay_ckv_only(const Ds41Cut &cut, bool send, int pos, int n) {
+        relay_buffers(cut, send, pos, n, nullptr, nullptr, nullptr, nullptr, nullptr, 0);
+    }
+    Ds41YocoPlan plan_yoco(int end_pos) const {
+        return ds41_plan_yoco_prefill(cfg.n_layer, cfg.kv_src_of, cfg.engram_layers, cfg.sliding_window, end_pos,
+                                      Ds41SwaPoints::rows(cfg.sliding_window, compress_align()),
+                                      cluster_dspark_ring_cap, !cluster_route_trace_prefill);
+    }
     void relay(const Ds41Cut &cut, bool send, int pos, int n);
     // client: the request's sampling (spec_* path); otherwise the greedy argmax of step() / Model::generate
     uint32_t pick_next_token(uint32_t token_pos, bool need_logits_on_rank0, bool client);
@@ -926,7 +935,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                            bool client = false);
     void finish_prefill_cancel(bool broadcast);
     uint32_t compute_resume(const std::vector<uint32_t> &ids, const std::vector<ImageSpanKey> &cur_imgs = {}) const;
-    void record_cached(const uint32_t *ids, uint32_t pos, int n);
+    void record_cached(const uint32_t *ids, uint32_t pos, int n, uint32_t min_swa_retained = 0);
     uint32_t compress_align() const;
     void save_swa_point(uint32_t end);
     void restore_swa_point(uint32_t resume);

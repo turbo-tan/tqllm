@@ -1214,6 +1214,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
 
 void Ds41Cuda::relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
                              float *h_buf, float *pre_buf, int *tk_counts, int *tk_ids, uint8_t *cand, int cand_stride) {
+    if (n <= 0 || (!h_buf && cut.kv.empty() && cut.index_keys.empty())) return;
     const int peer = tp->rank() + (send ? 1 : -1);
     auto transfer = [&](void *data, size_t bytes) {
         if (!bytes) return;
@@ -1229,15 +1230,17 @@ void Ds41Cuda::relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
         }
     };
     tp->group_begin();
-    transfer(h_buf, size_t(n) * cfg.hc_mult * cfg.hidden * sizeof(float));
-    transfer(pre_buf, size_t(n) * cfg.hc_mult * sizeof(float));
+    if (h_buf) {
+        transfer(h_buf, size_t(n) * cfg.hc_mult * cfg.hidden * sizeof(float));
+        transfer(pre_buf, size_t(n) * cfg.hc_mult * sizeof(float));
+    }
     rows(cut.kv, true, ckv_row_bytes);
     rows(cut.index_keys, false, ik_row_bytes);
-    if (cut.topk) {
+    if (h_buf && cut.topk) {
         transfer(tk_counts, size_t(n) * sizeof(int));
         transfer(tk_ids, size_t(n) * cfg.indexer_top_k * sizeof(int));
     }
-    if (cut.candidates) transfer(cand, size_t(n) * size_t(cand_stride));
+    if (h_buf && cut.candidates) transfer(cand, size_t(n) * size_t(cand_stride));
     tp->group_end();
 }
 
