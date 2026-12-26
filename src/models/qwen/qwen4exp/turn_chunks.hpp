@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace tqllm::flashnext {
@@ -137,6 +138,53 @@ inline int turn_min_chunk(int new_tokens) { return new_tokens < 2048 ? std::max(
 // time, "no tokens or no chunk"). A smaller configured chunk is kept, as for plain prompts and the turn grid.
 inline int prefill_min_chunk(int chunk, int new_tokens, bool turn) {
     return turn ? std::min(turn_min_chunk(new_tokens), chunk) : std::min(2048, chunk);
+}
+
+// message-start splits strictly past `from` (counts unread message boundaries for the --turn-chunks fast hint)
+inline size_t turn_unread_splits(const std::vector<int> & starts, int from) {
+    return size_t(starts.end() - std::upper_bound(starts.begin(), starts.end(), from));
+}
+// Layer-outer prefill (every layer over a group of chunks, so a layer's streamed experts are uploaded once per group):
+// how many leading chunks [b, e) run that way. Every chunk up to the prompt-cache snapshot boundary (the snapshot is
+// taken once they are done; the tail after it runs as before), each of kTurnShort+ tokens (shorter chunks are not
+// layer-major); 0 unless at least two (one chunk is layer-major already).
+inline int layer_outer_chunks(const std::vector<std::pair<int, int>> & spans, int snap) {
+    int n = 0;
+    for (const auto & [b, e] : spans) {
+        if (e - b < kTurnShort || (snap > 0 && e > snap)) break;
+        ++n;
+    }
+    return n >= 2 ? n : 0;
+}
+// Expert stream passes over all spans: ceil(outer / group) layer-outer group passes plus one pass per remaining
+// layer-major span (>= kTurnShort). Replaces (n + g - 1) / g + plan.chunks - n, which underflowed size_t whenever
+// --turn-chunks exact split a prompt into more message spans than plan.chunks.
+inline size_t layer_outer_stream_passes(const std::vector<std::pair<int, int>> & spans, int outer, int group) {
+    const int n = std::clamp(outer, 0, int(spans.size()));
+    const int g = std::max(1, group);
+    size_t passes = n > 0 ? size_t((n + g - 1) / g) : 0;
+    for (size_t i = size_t(n); i < spans.size(); ++i)
+        if (spans[i].second - spans[i].first >= kTurnShort) ++passes;
+    return passes;
+}
+// Longest single span [b, e) across the whole prompt (both layer-outer and trailing chunks).
+inline int layer_outer_max_span(const std::vector<std::pair<int, int>> & spans) {
+    int mx = 0;
+    for (const auto & [b, e] : spans) mx = std::max(mx, e - b);
+    return mx;
+}
+// Largest token total of any consecutive group [g0, min(n, g0 + group)) in [0, n), checking every group step_outer runs.
+inline size_t layer_outer_group_tokens(const std::vector<std::pair<int, int>> & spans, int n, int group) {
+    const int m = std::clamp(n, 0, int(spans.size()));
+    const int g = std::max(1, group);
+    size_t worst = 0;
+    for (int g0 = 0; g0 < m; g0 += g) {
+        const int g1 = std::min(m, g0 + g);
+        size_t sum = 0;
+        for (int i = g0; i < g1; ++i) sum += size_t(std::max(0, spans[size_t(i)].second - spans[size_t(i)].first));
+        worst = std::max(worst, sum);
+    }
+    return worst;
 }
 
 }  // namespace tqllm::flashnext

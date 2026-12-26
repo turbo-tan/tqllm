@@ -255,7 +255,8 @@ inline PlanRoom plan_room(size_t budget, size_t free_now, size_t banks, size_t s
 
 // The scratch arena a chunk and its selection block need: the measured per-token rule (prefill_arena_bytes) plus one
 // block's QSA score scratch (only when QSA runs for the chunk) and headroom.
-inline size_t prefill_arena_req(size_t arena_prefill, int chunk, int block, int attention_heads, size_t headroom = size_t(64) << 20,
+constexpr size_t kPrefillArenaHeadroom = size_t(64) << 20;
+inline size_t prefill_arena_req(size_t arena_prefill, int chunk, int block, int attention_heads, size_t headroom = kPrefillArenaHeadroom,
                                 bool qsa_active = true, size_t score_elem_bytes = 8) {
     const size_t qsa = qsa_active ? size_t(std::max(0, block)) * size_t(std::max(0, attention_heads)) * 2052 * score_elem_bytes : 0;
     return std::min<size_t>(arena_prefill, prefill_arena_bytes(chunk)) + qsa + headroom;
@@ -418,6 +419,24 @@ inline void count_short_chunk_scratch(PrefillPlan & p, size_t & arena, const Pre
     const size_t extra = std::min(want - arena, most - p.need);
     arena += extra; p.chunk.arena += extra; p.trunk_peak += extra; p.catchup_peak += extra; p.need += extra;
     p.release = std::max(p.release, p.need > free_bytes ? p.need - free_bytes : 0);
+}
+// Layer-outer prefill runs one span at a time through prefill_layer while holding a group's wide/PLE rows beside it:
+// when every span is shorter than the planned chunk (e.g. --turn-chunks exact over many short messages), per-chunk
+// buffers and arena only need max_span rows instead of the whole chunk. context_bytes and dense_cache_bytes stay intact.
+inline PrefillTuning layer_outer_tuning(const PrefillShape & s, const PrefillTuning & base, int stage_k, int max_span,
+                                        int block, size_t arena_prefill, int attention_heads, bool qsa_active,
+                                        size_t score_elem_bytes) {
+    PrefillTuning t = base;
+    t.stage = stage_k;
+    if (max_span > 0 && max_span < base.chunk) {
+        t.policy.piece_tokens = max_span;
+        const int arena_toks = std::max(256, max_span);
+        const int score_q = qsa_active ? std::min(block, max_span) : 0;
+        t.arena_bytes = std::max(
+            prefill_arena_req(arena_prefill, arena_toks, score_q, attention_heads, kPrefillArenaHeadroom, qsa_active, score_elem_bytes),
+            prefill_scratch_bytes(s, max_span));
+    }
+    return t;
 }
 // The room of a prompt whose plan on the fixed room did not fit (PlanShort: another program took GPU memory since the
 // start). `free_bytes`: what was free with the banks released, the MTP bank (`mtp_bank`) included; of it `mtp` counts for
