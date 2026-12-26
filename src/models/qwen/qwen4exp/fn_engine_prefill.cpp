@@ -1682,7 +1682,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     }
     bool stepped = false;  // turn: a short chunk ran as decode steps since the last layer-major chunk
     bool tail_refilled = false;
-    bool kv_moved = false;  // kv_make_room moved pages of this prompt; local: a cancelled prompt leaves nothing for the next one
+    bool kv_moved = false;  // kv_make_room moved pages of this prompt; local: a prompt that ends with an error leaves nothing for the next one
     for (int b = b0, e = 0; b < P; b = e) {
         e = chunk_end(b, step_rows);
         // decode steps build the banks of lent layers from the memory the plan had counted for its layer-major chunks
@@ -1704,7 +1704,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                     using kclk = std::chrono::steady_clock; const auto k0 = kclk::now();
                     const bool had_any_host = std::any_of(S().model_->att.begin(), S().model_->att.end(),
                         [](const auto & a) { return a.k && a.k->vmm && (a.k->any_host() || a.v->any_host()); });
-                    if (const size_t freed = S().model_->kv_to_host(SIZE_MAX, !had_any_host, kv_moved)) {
+                    if (const size_t freed = S().model_->kv_to_host(SIZE_MAX, !had_any_host)) {
                         if (!had_any_host) ++f_.cp->rt.kv_epoch;
                         std::fprintf(stderr, "tqllm: attention KV: %.0f MB of old positions moved to host memory in %.0f ms\n", freed / 1048576.0,
                                      std::chrono::duration<double, std::milli>(kclk::now() - k0).count());
@@ -1861,10 +1861,11 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         using kclk = std::chrono::steady_clock; const auto k0 = kclk::now();
         const bool had_any_host = std::any_of(S().model_->att.begin(), S().model_->att.end(),
             [](const auto & a) { return a.k && a.k->vmm && (a.k->any_host() || a.v->any_host()); });
-        if (const size_t freed = S().model_->kv_to_host(SIZE_MAX, !had_any_host, kv_moved)) {
+        if (const size_t freed = S().model_->kv_to_host(SIZE_MAX, !had_any_host)) {
             if (!had_any_host) ++f_.cp->rt.kv_epoch;
             std::fprintf(stderr, "tqllm: attention KV: %.0f MB of old positions moved to host memory in %.0f ms\n", freed / 1048576.0,
                          std::chrono::duration<double, std::milli>(kclk::now() - k0).count());
+            if (kv_moved) S().model_->make_host_kv_gathers(true);  // before the banks below grow into the freed memory
             // banks an earlier long prompt left below their slot target grow back into the freed memory with the refill
             const size_t rk = f_.cp->run.small_card
                 ? tqllm::flashnext::bank_tier_keep_bytes(true, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter)
@@ -1886,7 +1887,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         ++f_.cp->rt.kv_epoch;
         if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: FP8 activation rows back to the start size: %.0f MB freed\n", fr / 1048576.0);
     }
-    if (S().model_) S().model_->make_host_kv_gathers();  // decode's host K/V gathers, before the refill below takes the memory
+    if (S().model_) S().model_->make_host_kv_gathers(kv_moved);  // decode's host K/V gathers, before the refill below takes the memory
     stamp("before the bank refill"); if (tqllm::debug_on("mem")) ledger("before the bank refill");
     if (S().model_) S().model_->sync_refill_counts(*f_.cache);
     refill_borrowed(); f_.cp->rt.trim_below = SIZE_MAX;

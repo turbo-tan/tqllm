@@ -176,9 +176,22 @@ int main() {
         check(moved(98304, 122880, 65536) == 122880 - 65536, "kv room: far short -> the missing rows only");
         check(moved(0, 24576, 8192) == 0 && kv_chunk_host_pages(98304, 122880, 0, 0, pg) == 0 && kv_chunk_host_pages(98304, 122880, 0, row, 0) == 0,
               "kv room: nothing written, or no pages -> nothing moves");
-        // read buffers refused during the prompt are asked for again only when this prompt moved pages between two chunks
-        check(!kv_gather_asks_again(size_t(616) << 20, false) && kv_gather_asks_again(size_t(616) << 20, true) && !kv_gather_asks_again(0, true),
-              "a refused K/V read buffer is retried only after a move inside the prompt");
+        // read buffers refused during the prompt are asked for again only when this prompt moved pages between two chunks, and
+        // then by every layer after all of them gave their pages back: 11 layers free 56 MB each, a buffer needs 32 MB and
+        // 1 GB left. Layer 0 asks while its own 56 MB are the only ones back, is refused, and that mark must not stand.
+        for (const bool moved_pages : {true, false}) {
+            std::vector<uint64_t> refused(11, 7);  // all refused while the chunks ran
+            std::vector<size_t> layers; std::vector<char> made(11, 0);
+            size_t free = mb(700);
+            const auto ask = [&](size_t l) { if (made[l] || refused[l] == 7) return;
+                                             if (free < mb(32) + mb(1024)) { refused[l] = 7; return; } made[l] = 1; free -= mb(32); };
+            for (size_t l = 0; l < 11; ++l) { free += mb(56); ask(l); layers.push_back(l); }  // the move after the prompt
+            free += mb(128);                                                                  // the prompt's scratch
+            kv_gathers_after_prompt(refused, moved_pages, layers, ask);
+            const auto n = std::count(made.begin(), made.end(), char(1));
+            check(moved_pages ? made[0] && n == 11 : n == 0, moved_pages ? "kv gathers: after a move inside the prompt every layer asks again once the memory is back"
+                                                                         : "kv gathers: without a move inside the prompt a refusal stands");
+        }
         // a 250K prompt in chunks of 24576 on a card for 100000 rows: the device never holds more than its pages, each page
         // moves once, in all what the request is short of; the short pieces after a move (< 1 page) move nothing
         size_t host = 0, most_dev = 0; int moves = 0, small_moves = 0;

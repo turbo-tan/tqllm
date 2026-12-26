@@ -109,10 +109,16 @@ inline size_t kv_chunk_host_pages(size_t written_rows, size_t rows_end, size_t d
     const size_t end = pages(std::max(written_rows, rows_end)), dev = pages(device_rows);
     return std::min(written_rows * row_bytes / page, end > dev ? end - dev : 0);
 }
-// After the prompt a layer asks again for a K/V read buffer that did not fit during it, only when pages moved between two
-// chunks (kv_chunk_host_pages: the buffers were asked for while the chunks held the memory). Else the refusal stands: asking
-// again took 290 MB from the bank refill, and the reply after it ran out of memory (two slots, 16 GB, 45K prompt).
-inline bool kv_gather_asks_again(size_t freed, bool moved_mid_prompt) { return freed > 0 && moved_mid_prompt; }
+// After the prompt every layer in `layers` asks for its K/V read buffer (`make`), once all of them have given their old pages
+// back. `refused`: a layer's mark that it did not fit (UINT64_MAX: none), and `make` skips a marked layer. When pages moved
+// between two chunks (kv_chunk_host_pages) the marks go first: those buffers were refused while the chunks held the memory.
+// Else a refusal stands: asking again took 290 MB from the bank refill, and the reply after it ran out of memory (two slots,
+// 16 GB, 45K prompt).
+template <class Make>
+inline void kv_gathers_after_prompt(std::vector<uint64_t> & refused, bool moved_mid_prompt, const std::vector<size_t> & layers, Make make) {
+    if (moved_mid_prompt) std::fill(refused.begin(), refused.end(), UINT64_MAX);
+    for (size_t l : layers) make(l);
+}
 // Where the next page of an attention K/V buffer goes (#241): on the device while the buffer's device pages stay within
 // the share the memory plan gave it (the decode tail its keep was sized for), else pinned host memory. No free-memory
 // floor: the plan already kept the share free beside the banks, and a page the device cannot map falls back to the host

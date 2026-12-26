@@ -68,8 +68,7 @@ struct DecodeModel {
     int kv_cards() const { return tqllm::flashnext::kv_world(bool(cp.run.split), cp.run.small_card, cp.run.ranges.size()); }  // measured on 24 GB cards
     // After a long prompt: the trunk's K/V pages wholly below len - keep move to pinned host memory (same addresses);
     // returns the device bytes freed. TQFN_KV_HOST_KEEP: positions kept on the device (32768); TQFN_KV_HOST=0: off.
-    // moved_mid_prompt: kv_make_room moved pages of this prompt (kv_gather_asks_again).
-    size_t kv_to_host(size_t keep_rows = SIZE_MAX, bool reset_gather_cache = true, bool moved_mid_prompt = false) {
+    size_t kv_to_host(size_t keep_rows = SIZE_MAX, bool reset_gather_cache = true) {
         const size_t keep = keep_rows == SIZE_MAX ? size_t(fn_kv_host_keep(cp)) : keep_rows;
         size_t freed = 0;
         for (size_t l = 0; l <= att.size(); ++l) {  // the trunk's attention layers, then the MTP layer (index L, its own gather)
@@ -88,8 +87,6 @@ struct DecodeModel {
                 if (!a.v->on_host[i] && a.v->move(i, true)) freed += a.v->page;
             if (a.k->any_host() || a.v->any_host()) {
                 const bool fresh = size_t(l) >= host_gathers().size() || !host_gathers()[size_t(l)];
-                if (tqllm::flashnext::kv_gather_asks_again(freed, moved_mid_prompt) && l < host_gather_oom_epoch().size())
-                    host_gather_oom_epoch()[l] = UINT64_MAX;
                 make_host_gather(cp, int(l));  // decode reads these rows through it: made before the bank refill
                 if (host_gather(int(l)) && (fresh || !had_host || reset_gather_cache)) host_gather(int(l))->reset_cache(a.k->p, nullptr);
             }
@@ -189,10 +186,12 @@ struct DecodeModel {
     // Every layer with a K/V page on the host gets its gather before the bank refill takes the free memory (decode reads
     // through it). The unwritten tail of a VMM buffer starts on the host, so a prompt below TQFN_KV_HOST_KEEP, which
     // kv_to_host skips, has one too: made at the first token instead, an 8.6K prompt on a 16 GB card ran out of memory.
-    void make_host_kv_gathers() {
+    // moved_mid_prompt: kv_make_room moved pages of this prompt (kv_gathers_after_prompt).
+    void make_host_kv_gathers(bool moved_mid_prompt) {
+        std::vector<size_t> layers;
         for (size_t l = 0; l <= att.size(); ++l)
-            if (auto & a = l < att.size() ? att[l] : mtp_att; a.k && a.v && a.k->vmm && (a.k->any_host() || a.v->any_host()))
-                make_host_gather(cp, int(l));
+            if (auto & a = l < att.size() ? att[l] : mtp_att; a.k && a.v && a.k->vmm && (a.k->any_host() || a.v->any_host())) layers.push_back(l);
+        tqllm::flashnext::kv_gathers_after_prompt(host_gather_oom_epoch(), moved_mid_prompt, layers, [&](size_t l) { make_host_gather(cp, int(l)); });
     }
     size_t kv_device_bytes() const {
         size_t total = 0;
