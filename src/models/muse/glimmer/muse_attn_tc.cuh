@@ -479,7 +479,9 @@ muse_attn_prefill_tc_hd128_k(
 // Global tile-to-split mapping (k0 / 32) % n_splits == split_id keeps every query's FP32 accumulation order
 // 100% invariant to rows (M=1 plain decode vs M=8/16 DFlash2 verify) and base_pos, while reading KV once per
 // 64 flattened (row, gqa_head) queries instead of once per row.
-// Grid: dim3(n_splits, n_head_kv, (rows * gqa + 63) / 64), blockDim.x = 128 (4 warps, BM = 64, BN = 32).
+// Dense grid: dim3(n_splits, n_head_kv, (rows * gqa + 63) / 64).
+// Indirect QSA picks grid (`picks != nullptr`): dim3(rows * ((gqa + 63) / 64), n_splits, n_head_kv), scheduling
+// all active verify rows on the same KV split together in Wave 1 for L2 locality while reading KV directly via `picks`.
 template <int BM = 64, int BN = 32, int K_BITS = 16, int V_BITS = 16>
 __global__ void __launch_bounds__(128, 2) muse_attn_decode_tc_split_hd128_k(
     const bf16 * __restrict__ q,
@@ -497,7 +499,10 @@ __global__ void __launch_bounds__(128, 2) muse_attn_decode_tc_split_hd128_k(
     int window,
     int ring,
     const int * __restrict__ tree_dep = nullptr,
-    const uint16_t * __restrict__ tree_anc = nullptr
+    const uint16_t * __restrict__ tree_anc = nullptr,
+    const int32_t * __restrict__ picks = nullptr,
+    int pick_width = 0,
+    uint32_t row_mask = 0xffffffffu
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int D = 128;
@@ -505,12 +510,19 @@ __global__ void __launch_bounds__(128, 2) muse_attn_decode_tc_split_hd128_k(
     __shared__ __align__(16) bf16 sk[BN][LDS];
     __shared__ __align__(16) bf16 sv[BN][LDS];
 
-    const int split_id = int(blockIdx.x);
-    const int kv_h = int(blockIdx.y);
+    const int split_id = picks ? int(blockIdx.y) : int(blockIdx.x);
     const int gqa = n_head / n_head_kv;
     const int total_q = rows * gqa;
-    const int q_blk_base = int(blockIdx.z) * BM;
-    if (q_blk_base >= total_q) {
+    const int q_blocks_per_row = (gqa + BM - 1) / BM;
+    const int kv_h = picks ? int(blockIdx.z) : int(blockIdx.y);
+    const int pick_row = picks ? (int(blockIdx.x) / q_blocks_per_row) : 0;
+    if (picks) {
+        if (pick_row >= rows || (row_mask != 0xffffffffu && (pick_row >= 32 || !((row_mask >> pick_row) & 1u)))) {
+            return;
+        }
+    }
+    const int q_blk_base = picks ? ((int(blockIdx.x) % q_blocks_per_row) * BM) : (int(blockIdx.z) * BM);
+    if (!picks && q_blk_base >= total_q) {
         return;
     }
 
@@ -523,16 +535,23 @@ __global__ void __launch_bounds__(128, 2) muse_attn_decode_tc_split_hd128_k(
 
     const int qi0 = q_blk_base + wm + g;
     const int qi1 = qi0 + 8;
-    const bool act0 = qi0 < total_q;
-    const bool act1 = qi1 < total_q;
+    const bool warp_active = picks ? ((q_blk_base + wm) < gqa) : ((q_blk_base + wm) < total_q);
+    const bool act0 = picks ? (qi0 < gqa) : (qi0 < total_q);
+    const bool act1 = picks ? (qi1 < gqa) : (qi1 < total_q);
 
-    const int base_pos = *dpos;
-    const int row_min = q_blk_base / gqa;
-    const int row_max = min(total_q - 1, q_blk_base + BM - 1) / gqa;
-    const int blk_qpos_min = tree_dep ? base_pos : (base_pos + row_min);
+    const int eff_window = picks ? 0 : window;
+    const int eff_ring = picks ? 0 : ring;
+    const int * eff_tdep = picks ? nullptr : tree_dep;
+    const uint16_t * eff_tanc = picks ? nullptr : tree_anc;
+    const int32_t * row_picks = picks ? (picks + size_t(pick_row) * size_t(pick_width)) : nullptr;
+
+    const int base_pos = picks ? (pick_width - 1) : *dpos;
+    const int row_min = picks ? 0 : (q_blk_base / gqa);
+    const int row_max = picks ? 0 : (min(total_q - 1, q_blk_base + BM - 1) / gqa);
+    const int blk_qpos_min = eff_tdep ? base_pos : (base_pos + row_min);
     const int blk_qpos_max = base_pos + row_max;
-    const int blk_k_start = (window > 0 && blk_qpos_min + 1 > window) ? (blk_qpos_min + 1 - window) : 0;
-    const int blk_k_end = blk_qpos_max + 1;
+    const int blk_k_start = (eff_window > 0 && blk_qpos_min + 1 > eff_window) ? (blk_qpos_min + 1 - eff_window) : 0;
+    const int blk_k_end = picks ? pick_width : (blk_qpos_max + 1);
 
     const int t_beg = blk_k_start / BN;
     const int t_end = (blk_k_end + BN - 1) / BN;
@@ -543,15 +562,15 @@ __global__ void __launch_bounds__(128, 2) muse_attn_decode_tc_split_hd128_k(
     if (t_first >= t_end) {
         if (t == 0) {
             if (act0) {
-                const int r0 = qi0 / gqa;
-                const int h0 = kv_h * gqa + (qi0 % gqa);
+                const int r0 = picks ? pick_row : (qi0 / gqa);
+                const int h0 = kv_h * gqa + (picks ? qi0 : (qi0 % gqa));
                 float * rec0 = part + ((size_t(r0) * size_t(n_head) + size_t(h0)) * size_t(n_splits) + size_t(split_id)) * size_t(kAttnDecodeSplitStride);
                 rec0[0] = -FLT_MAX;
                 rec0[1] = 0.0f;
             }
             if (act1) {
-                const int r1 = qi1 / gqa;
-                const int h1 = kv_h * gqa + (qi1 % gqa);
+                const int r1 = picks ? pick_row : (qi1 / gqa);
+                const int h1 = kv_h * gqa + (picks ? qi1 : (qi1 % gqa));
                 float * rec1 = part + ((size_t(r1) * size_t(n_head) + size_t(h1)) * size_t(n_splits) + size_t(split_id)) * size_t(kAttnDecodeSplitStride);
                 rec1[0] = -FLT_MAX;
                 rec1[1] = 0.0f;
@@ -562,38 +581,34 @@ __global__ void __launch_bounds__(128, 2) muse_attn_decode_tc_split_hd128_k(
 
     const uint4 zero4 = make_uint4(0, 0, 0, 0);
     uint32_t q_frag[8][4];
-    const bf16 * q_ptr0 = nullptr;
-    const bf16 * q_ptr1 = nullptr;
-    if (act0) {
-        const int r0 = qi0 / gqa;
-        const int h0 = kv_h * gqa + (qi0 % gqa);
-        q_ptr0 = q + (size_t(r0) * size_t(n_head) + size_t(h0)) * D;
-    }
-    if (act1) {
-        const int r1 = qi1 / gqa;
-        const int h1 = kv_h * gqa + (qi1 % gqa);
-        q_ptr1 = q + (size_t(r1) * size_t(n_head) + size_t(h1)) * D;
-    }
+    if (warp_active) {
+        const int r0 = act0 ? (picks ? pick_row : (qi0 / gqa)) : 0;
+        const int h0 = act0 ? (kv_h * gqa + (picks ? qi0 : (qi0 % gqa))) : 0;
+        const int r1 = act1 ? (picks ? pick_row : (qi1 / gqa)) : 0;
+        const int h1 = act1 ? (kv_h * gqa + (picks ? qi1 : (qi1 % gqa))) : 0;
+        const bf16 * q_ptr0 = act0 ? (q + (size_t(r0) * size_t(n_head) + size_t(h0)) * D) : nullptr;
+        const bf16 * q_ptr1 = act1 ? (q + (size_t(r1) * size_t(n_head) + size_t(h1)) * D) : nullptr;
 #pragma unroll
-    for (int kstep = 0; kstep < 8; ++kstep) {
-        const int kk = kstep * 16;
-        q_frag[kstep][0] = act0 ? __ldg(reinterpret_cast<const uint32_t *>(q_ptr0 + kk + 2 * t)) : 0u;
-        q_frag[kstep][1] = act1 ? __ldg(reinterpret_cast<const uint32_t *>(q_ptr1 + kk + 2 * t)) : 0u;
-        q_frag[kstep][2] = act0 ? __ldg(reinterpret_cast<const uint32_t *>(q_ptr0 + kk + 8 + 2 * t)) : 0u;
-        q_frag[kstep][3] = act1 ? __ldg(reinterpret_cast<const uint32_t *>(q_ptr1 + kk + 8 + 2 * t)) : 0u;
+        for (int kstep = 0; kstep < 8; ++kstep) {
+            const int kk = kstep * 16;
+            q_frag[kstep][0] = act0 ? __ldg(reinterpret_cast<const uint32_t *>(q_ptr0 + kk + 2 * t)) : 0u;
+            q_frag[kstep][1] = act1 ? __ldg(reinterpret_cast<const uint32_t *>(q_ptr1 + kk + 2 * t)) : 0u;
+            q_frag[kstep][2] = act0 ? __ldg(reinterpret_cast<const uint32_t *>(q_ptr0 + kk + 8 + 2 * t)) : 0u;
+            q_frag[kstep][3] = act1 ? __ldg(reinterpret_cast<const uint32_t *>(q_ptr1 + kk + 8 + 2 * t)) : 0u;
+        }
     }
 
-    const int qr0 = act0 ? (qi0 / gqa) : 0;
-    const int qr1 = act1 ? (qi1 / gqa) : 0;
+    const int qr0 = (act0 && !picks) ? (qi0 / gqa) : 0;
+    const int qr1 = (act1 && !picks) ? (qi1 / gqa) : 0;
     const int slot_qpos0 = act0 ? (base_pos + qr0) : -1;
     const int slot_qpos1 = act1 ? (base_pos + qr1) : -1;
-    const int qpos0 = act0 ? (base_pos + (tree_dep ? tree_dep[qr0] : qr0)) : -1;
-    const int qpos1 = act1 ? (base_pos + (tree_dep ? tree_dep[qr1] : qr1)) : -1;
-    const uint16_t mask0 = (act0 && tree_anc) ? tree_anc[qr0] : 0xffffu;
-    const uint16_t mask1 = (act1 && tree_anc) ? tree_anc[qr1] : 0xffffu;
-    const int kbeg0 = (window > 0 && qpos0 + 1 > window) ? (qpos0 + 1 - window) : 0;
-    const int kbeg1 = (window > 0 && qpos1 + 1 > window) ? (qpos1 + 1 - window) : 0;
-    const int blk_kbeg_max = (window > 0 && blk_qpos_max + 1 > window) ? (blk_qpos_max + 1 - window) : 0;
+    const int qpos0 = act0 ? (base_pos + (eff_tdep ? eff_tdep[qr0] : qr0)) : -1;
+    const int qpos1 = act1 ? (base_pos + (eff_tdep ? eff_tdep[qr1] : qr1)) : -1;
+    const uint16_t mask0 = (act0 && eff_tanc) ? eff_tanc[qr0] : 0xffffu;
+    const uint16_t mask1 = (act1 && eff_tanc) ? eff_tanc[qr1] : 0xffffu;
+    const int kbeg0 = (eff_window > 0 && qpos0 + 1 > eff_window) ? (qpos0 + 1 - eff_window) : 0;
+    const int kbeg1 = (eff_window > 0 && qpos1 + 1 > eff_window) ? (qpos1 + 1 - eff_window) : 0;
+    const int blk_kbeg_max = (eff_window > 0 && blk_qpos_max + 1 > eff_window) ? (blk_qpos_max + 1 - eff_window) : 0;
 
     float o_acc[16][4] = {};
     float m0 = -FLT_MAX;
@@ -606,19 +621,34 @@ __global__ void __launch_bounds__(128, 2) muse_attn_decode_tc_split_hd128_k(
     auto issue_cp_tile = [&](bf16 dst[BN][LDS], const uint4 * src_v, int tile_idx) {
         const int tk0 = tile_idx * BN;
         const int tk_len = min(BN, blk_k_end - tk0);
-        const int tslot0 = (ring > 0) ? (tk0 % ring) : tk0;
+        if (row_picks) {
+            const int last_k = blk_k_end - 1;
 #pragma unroll
-        for (int step = 0; step < kv_vecs; step += 128) {
-            const int idx = step + tid;
-            const int j = idx >> 4;
-            const int c16 = idx & 15;
-            const bool pred = (j < tk_len);
-            int slot = tslot0 + j;
-            if (ring > 0 && slot >= ring) {
-                slot -= ring;
+            for (int step = 0; step < kv_vecs; step += 128) {
+                const int idx = step + tid;
+                const int j = idx >> 4;
+                const int c16 = idx & 15;
+                const bool pred = (j < tk_len);
+                // Clamp index so pick load is always in-bounds; when !pred, cp.async src_bytes=0 zeroes SMEM without touching global memory.
+                const int slot = __ldg(row_picks + min(tk0 + j, last_k));
+                const size_t h_idx = size_t(slot) * size_t(n_head_kv) + size_t(kv_h);
+                muse_cp_async16_cg(&dst[j][c16 * 8], src_v + h_idx * 16u + size_t(c16), pred);
             }
-            const size_t h_idx = size_t(slot) * size_t(n_head_kv) + size_t(kv_h);
-            muse_cp_async16_cg(&dst[j][c16 * 8], pred ? (src_v + h_idx * 16u + size_t(c16)) : src_v, pred);
+        } else {
+            const int tslot0 = (eff_ring > 0) ? (tk0 % eff_ring) : tk0;
+#pragma unroll
+            for (int step = 0; step < kv_vecs; step += 128) {
+                const int idx = step + tid;
+                const int j = idx >> 4;
+                const int c16 = idx & 15;
+                const bool pred = (j < tk_len);
+                int slot = tslot0 + j;
+                if (eff_ring > 0 && slot >= eff_ring) {
+                    slot -= eff_ring;
+                }
+                const size_t h_idx = size_t(slot) * size_t(n_head_kv) + size_t(kv_h);
+                muse_cp_async16_cg(&dst[j][c16 * 8], pred ? (src_v + h_idx * 16u + size_t(c16)) : src_v, pred);
+            }
         }
         asm volatile("cp.async.commit_group;\n");
     };
@@ -630,52 +660,70 @@ __global__ void __launch_bounds__(128, 2) muse_attn_decode_tc_split_hd128_k(
     for (int t_tile = t_first; t_tile < t_end; t_tile += n_splits) {
         const int k0 = t_tile * BN;
         const int k_tile = min(BN, blk_k_end - k0);
-        const int slot0 = (ring > 0) ? (k0 % ring) : k0;
         if constexpr (K_BITS == 16 && V_BITS == 16) {
             issue_cp_tile(sv, reinterpret_cast<const uint4 *>(vc), t_tile);
             asm volatile("cp.async.wait_group 1;\n");
             __syncthreads();
         } else {
-            for (int idx = tid; idx < kv_vecs; idx += 128) {
-                const int j = idx >> 4;
-                const int c16 = idx & 15;
-                if (j < k_tile) {
-                    int slot = slot0 + j;
-                    if (ring > 0 && slot >= ring) {
-                        slot -= ring;
+            if (row_picks) {
+                for (int idx = tid; idx < kv_vecs; idx += 128) {
+                    const int j = idx >> 4;
+                    const int c16 = idx & 15;
+                    if (j < k_tile) {
+                        const int slot = __ldg(row_picks + k0 + j);
+                        const size_t h_idx = size_t(slot) * size_t(n_head_kv) + size_t(kv_h);
+                        *reinterpret_cast<uint4 *>(&sk[j][c16 * 8]) = muse_load_kv_tile_vec8<K_BITS>(kc, kc_s, h_idx, c16);
+                        *reinterpret_cast<uint4 *>(&sv[j][c16 * 8]) = muse_load_kv_tile_vec8<V_BITS>(vc, vc_s, h_idx, c16);
+                    } else {
+                        *reinterpret_cast<uint4 *>(&sk[j][c16 * 8]) = zero4;
+                        *reinterpret_cast<uint4 *>(&sv[j][c16 * 8]) = zero4;
                     }
-                    const size_t h_idx = size_t(slot) * size_t(n_head_kv) + size_t(kv_h);
-                    *reinterpret_cast<uint4 *>(&sk[j][c16 * 8]) = muse_load_kv_tile_vec8<K_BITS>(kc, kc_s, h_idx, c16);
-                    *reinterpret_cast<uint4 *>(&sv[j][c16 * 8]) = muse_load_kv_tile_vec8<V_BITS>(vc, vc_s, h_idx, c16);
-                } else {
-                    *reinterpret_cast<uint4 *>(&sk[j][c16 * 8]) = zero4;
-                    *reinterpret_cast<uint4 *>(&sv[j][c16 * 8]) = zero4;
+                }
+            } else {
+                const int slot0 = (eff_ring > 0) ? (k0 % eff_ring) : k0;
+                for (int idx = tid; idx < kv_vecs; idx += 128) {
+                    const int j = idx >> 4;
+                    const int c16 = idx & 15;
+                    if (j < k_tile) {
+                        int slot = slot0 + j;
+                        if (eff_ring > 0 && slot >= eff_ring) {
+                            slot -= eff_ring;
+                        }
+                        const size_t h_idx = size_t(slot) * size_t(n_head_kv) + size_t(kv_h);
+                        *reinterpret_cast<uint4 *>(&sk[j][c16 * 8]) = muse_load_kv_tile_vec8<K_BITS>(kc, kc_s, h_idx, c16);
+                        *reinterpret_cast<uint4 *>(&sv[j][c16 * 8]) = muse_load_kv_tile_vec8<V_BITS>(vc, vc_s, h_idx, c16);
+                    } else {
+                        *reinterpret_cast<uint4 *>(&sk[j][c16 * 8]) = zero4;
+                        *reinterpret_cast<uint4 *>(&sv[j][c16 * 8]) = zero4;
+                    }
                 }
             }
             __syncthreads();
         }
 
         float s_acc[4][4] = {};
+        if (warp_active) {
 #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            const int kn_ld = ni * 8 + (lane & 7);
+            for (int ni = 0; ni < 4; ++ni) {
+                const int kn_ld = ni * 8 + (lane & 7);
 #pragma unroll
-            for (int kpair = 0; kpair < 4; ++kpair) {
-                uint32_t bk[4];
-                tqllm_dev::ldsm<4, false>(bk, &sk[kn_ld][kpair * 32 + (lane >> 3) * 8]);
-                const int ks0 = kpair * 2;
-                const int ks1 = ks0 + 1;
-                tqllm_dev::mma_f32_bf16_k16r(
-                    s_acc[ni][0], s_acc[ni][1], s_acc[ni][2], s_acc[ni][3],
-                    q_frag[ks0][0], q_frag[ks0][1], q_frag[ks0][2], q_frag[ks0][3],
-                    bk[0], bk[1]);
-                tqllm_dev::mma_f32_bf16_k16r(
-                    s_acc[ni][0], s_acc[ni][1], s_acc[ni][2], s_acc[ni][3],
-                    q_frag[ks1][0], q_frag[ks1][1], q_frag[ks1][2], q_frag[ks1][3],
-                    bk[2], bk[3]);
+                for (int kpair = 0; kpair < 4; ++kpair) {
+                    uint32_t bk[4];
+                    tqllm_dev::ldsm<4, false>(bk, &sk[kn_ld][kpair * 32 + (lane >> 3) * 8]);
+                    const int ks0 = kpair * 2;
+                    const int ks1 = ks0 + 1;
+                    tqllm_dev::mma_f32_bf16_k16r(
+                        s_acc[ni][0], s_acc[ni][1], s_acc[ni][2], s_acc[ni][3],
+                        q_frag[ks0][0], q_frag[ks0][1], q_frag[ks0][2], q_frag[ks0][3],
+                        bk[0], bk[1]);
+                    tqllm_dev::mma_f32_bf16_k16r(
+                        s_acc[ni][0], s_acc[ni][1], s_acc[ni][2], s_acc[ni][3],
+                        q_frag[ks1][0], q_frag[ks1][1], q_frag[ks1][2], q_frag[ks1][3],
+                        bk[2], bk[3]);
+                }
             }
         }
-        const bool tree_tile = (tree_anc != nullptr) && (k0 + BN - 1 >= base_pos);
+        const bool tree_tile = (eff_tanc != nullptr) && (k0 + BN - 1 >= base_pos);
         if constexpr (K_BITS == 16 && V_BITS == 16) {
             if (!tree_tile && t_tile + n_splits < t_end) {
                 __syncthreads();
@@ -683,41 +731,33 @@ __global__ void __launch_bounds__(128, 2) muse_attn_decode_tc_split_hd128_k(
             }
         }
 
-        const bool full_valid = act0 && act1 && !tree_tile && (k0 >= blk_kbeg_max) && (k0 + BN - 1 <= base_pos + row_min) && (k_tile == BN);
-        float mt0 = -FLT_MAX;
-        float mt1 = -FLT_MAX;
+        if (tree_tile) {
 #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            const int kc0 = k0 + ni * 8 + 2 * t;
-            const int kc1 = kc0 + 1;
-            float v00 = s_acc[ni][0] * scale;
-            float v01 = s_acc[ni][1] * scale;
-            float v10 = s_acc[ni][2] * scale;
-            float v11 = s_acc[ni][3] * scale;
-            if (!full_valid) {
-                auto key_ok = [&](bool act, int kbeg, int slot_qp, uint16_t mask, int kc) -> bool {
-                    if (!act || kc < kbeg || kc > slot_qp || kc >= k0 + k_tile) return false;
-                    if (tree_anc && kc >= base_pos) return ((mask >> (kc - base_pos)) & 1u) != 0;
+            for (int ni = 0; ni < 4; ++ni) {
+                const int kc0 = k0 + ni * 8 + 2 * t;
+                const int kc1 = kc0 + 1;
+                float v00 = s_acc[ni][0] * scale;
+                float v01 = s_acc[ni][1] * scale;
+                float v10 = s_acc[ni][2] * scale;
+                float v11 = s_acc[ni][3] * scale;
+                auto key_ok = [&](bool act, int kbeg, int slot_qp, uint16_t mask, int kc_i) -> bool {
+                    if (!act || kc_i < kbeg || kc_i > slot_qp || kc_i >= k0 + k_tile) return false;
+                    if (eff_tanc && kc_i >= base_pos) return ((mask >> (kc_i - base_pos)) & 1u) != 0;
                     return true;
                 };
                 if (!key_ok(act0, kbeg0, slot_qpos0, mask0, kc0)) v00 = -FLT_MAX;
                 if (!key_ok(act0, kbeg0, slot_qpos0, mask0, kc1)) v01 = -FLT_MAX;
                 if (!key_ok(act1, kbeg1, slot_qpos1, mask1, kc0)) v10 = -FLT_MAX;
                 if (!key_ok(act1, kbeg1, slot_qpos1, mask1, kc1)) v11 = -FLT_MAX;
+                s_acc[ni][0] = v00;
+                s_acc[ni][1] = v01;
+                s_acc[ni][2] = v10;
+                s_acc[ni][3] = v11;
             }
-            s_acc[ni][0] = v00;
-            s_acc[ni][1] = v01;
-            s_acc[ni][2] = v10;
-            s_acc[ni][3] = v11;
-            mt0 = fmaxf(mt0, fmaxf(v00, v01));
-            mt1 = fmaxf(mt1, fmaxf(v10, v11));
-        }
-
-        if (tree_tile) {
             if constexpr (K_BITS == 16 && V_BITS == 16) {
                 asm volatile("cp.async.wait_group 0;\n");
-                __syncthreads();
             }
+            __syncthreads();
             float raw00[4], raw01[4], raw10[4], raw11[4];
 #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
@@ -734,10 +774,10 @@ __global__ void __launch_bounds__(128, 2) muse_attn_decode_tc_split_hd128_k(
                 for (int j = 0; j < BN; ++j) {
                     phys_of_eff[j] = (j < prefix_keep) ? int8_t(j) : int8_t(-1);
                 }
-                const uint16_t anc_r = tree_anc[r];
+                const uint16_t anc_r = eff_tanc[r];
                 for (int c = 0; c < 16 && (prefix_len + c) < k_tile; ++c) {
                     if (((anc_r >> c) & 1u) != 0) {
-                        const int j_eff = prefix_len + tree_dep[c];
+                        const int j_eff = prefix_len + eff_tdep[c];
                         if (j_eff >= 0 && j_eff < BN) {
                             phys_of_eff[j_eff] = int8_t(prefix_len + c);
                         }
@@ -875,57 +915,91 @@ __global__ void __launch_bounds__(128, 2) muse_attn_decode_tc_split_hd128_k(
             }
             continue;
         }
-#pragma unroll
-        for (int off = 1; off < 4; off <<= 1) {
-            mt0 = fmaxf(mt0, __shfl_xor_sync(0xffffffffu, mt0, off));
-            mt1 = fmaxf(mt1, __shfl_xor_sync(0xffffffffu, mt1, off));
-        }
 
-        const bool valid0 = act0 && (mt0 > -FLT_MAX * 0.5f);
-        const bool valid1 = act1 && (mt1 > -FLT_MAX * 0.5f);
-        const float mn0 = valid0 ? fmaxf(m0, mt0) : m0;
-        const float mn1 = valid1 ? fmaxf(m1, mt1) : m1;
-        const float alpha0 = (valid0 && l0 > 0.0f) ? __expf(m0 - mn0) : 0.0f;
-        const float alpha1 = (valid1 && l1 > 0.0f) ? __expf(m1 - mn1) : 0.0f;
-
-        float lt0 = 0.0f;
-        float lt1 = 0.0f;
+        bool valid0 = false;
+        bool valid1 = false;
+        float alpha0 = 0.0f;
+        float alpha1 = 0.0f;
         uint32_t p_frag[2][4];
+        if (warp_active) {
+            const bool full_valid = act0 && act1 && (k0 >= blk_kbeg_max) && (k0 + BN - 1 <= base_pos + row_min) && (k_tile == BN);
+            float mt0 = -FLT_MAX;
+            float mt1 = -FLT_MAX;
 #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-            const int n0 = ks * 2;
-            const int n1 = ks * 2 + 1;
-            const float p00 = (valid0 && s_acc[n0][0] > -FLT_MAX * 0.5f) ? __expf(s_acc[n0][0] - mn0) : 0.0f;
-            const float p01 = (valid0 && s_acc[n0][1] > -FLT_MAX * 0.5f) ? __expf(s_acc[n0][1] - mn0) : 0.0f;
-            const float p10 = (valid1 && s_acc[n0][2] > -FLT_MAX * 0.5f) ? __expf(s_acc[n0][2] - mn1) : 0.0f;
-            const float p11 = (valid1 && s_acc[n0][3] > -FLT_MAX * 0.5f) ? __expf(s_acc[n0][3] - mn1) : 0.0f;
-            const float q00 = (valid0 && s_acc[n1][0] > -FLT_MAX * 0.5f) ? __expf(s_acc[n1][0] - mn0) : 0.0f;
-            const float q01 = (valid0 && s_acc[n1][1] > -FLT_MAX * 0.5f) ? __expf(s_acc[n1][1] - mn0) : 0.0f;
-            const float q10 = (valid1 && s_acc[n1][2] > -FLT_MAX * 0.5f) ? __expf(s_acc[n1][2] - mn1) : 0.0f;
-            const float q11 = (valid1 && s_acc[n1][3] > -FLT_MAX * 0.5f) ? __expf(s_acc[n1][3] - mn1) : 0.0f;
-            lt0 += (p00 + p01) + (q00 + q01);
-            lt1 += (p10 + p11) + (q10 + q11);
-            const __nv_bfloat162 b0 = __floats2bfloat162_rn(p00, p01);
-            const __nv_bfloat162 b1 = __floats2bfloat162_rn(p10, p11);
-            const __nv_bfloat162 b2 = __floats2bfloat162_rn(q00, q01);
-            const __nv_bfloat162 b3 = __floats2bfloat162_rn(q10, q11);
-            p_frag[ks][0] = *reinterpret_cast<const uint32_t *>(&b0);
-            p_frag[ks][1] = *reinterpret_cast<const uint32_t *>(&b1);
-            p_frag[ks][2] = *reinterpret_cast<const uint32_t *>(&b2);
-            p_frag[ks][3] = *reinterpret_cast<const uint32_t *>(&b3);
-        }
+            for (int ni = 0; ni < 4; ++ni) {
+                const int kc0 = k0 + ni * 8 + 2 * t;
+                const int kc1 = kc0 + 1;
+                float v00 = s_acc[ni][0] * scale;
+                float v01 = s_acc[ni][1] * scale;
+                float v10 = s_acc[ni][2] * scale;
+                float v11 = s_acc[ni][3] * scale;
+                if (!full_valid) {
+                    auto key_ok = [&](bool act, int kbeg, int slot_qp, int kc_i) -> bool {
+                        return act && kc_i >= kbeg && kc_i <= slot_qp && kc_i < k0 + k_tile;
+                    };
+                    if (!key_ok(act0, kbeg0, slot_qpos0, kc0)) v00 = -FLT_MAX;
+                    if (!key_ok(act0, kbeg0, slot_qpos0, kc1)) v01 = -FLT_MAX;
+                    if (!key_ok(act1, kbeg1, slot_qpos1, kc0)) v10 = -FLT_MAX;
+                    if (!key_ok(act1, kbeg1, slot_qpos1, kc1)) v11 = -FLT_MAX;
+                }
+                s_acc[ni][0] = v00;
+                s_acc[ni][1] = v01;
+                s_acc[ni][2] = v10;
+                s_acc[ni][3] = v11;
+                mt0 = fmaxf(mt0, fmaxf(v00, v01));
+                mt1 = fmaxf(mt1, fmaxf(v10, v11));
+            }
 #pragma unroll
-        for (int off = 1; off < 4; off <<= 1) {
-            lt0 += __shfl_xor_sync(0xffffffffu, lt0, off);
-            lt1 += __shfl_xor_sync(0xffffffffu, lt1, off);
-        }
-        if (valid0) {
-            m0 = mn0;
-            l0 = l0 * alpha0 + lt0;
-        }
-        if (valid1) {
-            m1 = mn1;
-            l1 = l1 * alpha1 + lt1;
+            for (int off = 1; off < 4; off <<= 1) {
+                mt0 = fmaxf(mt0, __shfl_xor_sync(0xffffffffu, mt0, off));
+                mt1 = fmaxf(mt1, __shfl_xor_sync(0xffffffffu, mt1, off));
+            }
+
+            valid0 = act0 && (mt0 > -FLT_MAX * 0.5f);
+            valid1 = act1 && (mt1 > -FLT_MAX * 0.5f);
+            const float mn0 = valid0 ? fmaxf(m0, mt0) : m0;
+            const float mn1 = valid1 ? fmaxf(m1, mt1) : m1;
+            alpha0 = (valid0 && l0 > 0.0f) ? __expf(m0 - mn0) : 0.0f;
+            alpha1 = (valid1 && l1 > 0.0f) ? __expf(m1 - mn1) : 0.0f;
+
+            float lt0 = 0.0f;
+            float lt1 = 0.0f;
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                const int n0 = ks * 2;
+                const int n1 = ks * 2 + 1;
+                const float p00 = (valid0 && s_acc[n0][0] > -FLT_MAX * 0.5f) ? __expf(s_acc[n0][0] - mn0) : 0.0f;
+                const float p01 = (valid0 && s_acc[n0][1] > -FLT_MAX * 0.5f) ? __expf(s_acc[n0][1] - mn0) : 0.0f;
+                const float p10 = (valid1 && s_acc[n0][2] > -FLT_MAX * 0.5f) ? __expf(s_acc[n0][2] - mn1) : 0.0f;
+                const float p11 = (valid1 && s_acc[n0][3] > -FLT_MAX * 0.5f) ? __expf(s_acc[n0][3] - mn1) : 0.0f;
+                const float q00 = (valid0 && s_acc[n1][0] > -FLT_MAX * 0.5f) ? __expf(s_acc[n1][0] - mn0) : 0.0f;
+                const float q01 = (valid0 && s_acc[n1][1] > -FLT_MAX * 0.5f) ? __expf(s_acc[n1][1] - mn0) : 0.0f;
+                const float q10 = (valid1 && s_acc[n1][2] > -FLT_MAX * 0.5f) ? __expf(s_acc[n1][2] - mn1) : 0.0f;
+                const float q11 = (valid1 && s_acc[n1][3] > -FLT_MAX * 0.5f) ? __expf(s_acc[n1][3] - mn1) : 0.0f;
+                lt0 += (p00 + p01) + (q00 + q01);
+                lt1 += (p10 + p11) + (q10 + q11);
+                const __nv_bfloat162 b0 = __floats2bfloat162_rn(p00, p01);
+                const __nv_bfloat162 b1 = __floats2bfloat162_rn(p10, p11);
+                const __nv_bfloat162 b2 = __floats2bfloat162_rn(q00, q01);
+                const __nv_bfloat162 b3 = __floats2bfloat162_rn(q10, q11);
+                p_frag[ks][0] = *reinterpret_cast<const uint32_t *>(&b0);
+                p_frag[ks][1] = *reinterpret_cast<const uint32_t *>(&b1);
+                p_frag[ks][2] = *reinterpret_cast<const uint32_t *>(&b2);
+                p_frag[ks][3] = *reinterpret_cast<const uint32_t *>(&b3);
+            }
+#pragma unroll
+            for (int off = 1; off < 4; off <<= 1) {
+                lt0 += __shfl_xor_sync(0xffffffffu, lt0, off);
+                lt1 += __shfl_xor_sync(0xffffffffu, lt1, off);
+            }
+            if (valid0) {
+                m0 = mn0;
+                l0 = l0 * alpha0 + lt0;
+            }
+            if (valid1) {
+                m1 = mn1;
+                l1 = l1 * alpha1 + lt1;
+            }
         }
 
         if constexpr (K_BITS == 16 && V_BITS == 16) {
@@ -937,44 +1011,46 @@ __global__ void __launch_bounds__(128, 2) muse_attn_decode_tc_split_hd128_k(
             __syncthreads();
         }
 
+        if (warp_active) {
 #pragma unroll
-        for (int dpair = 0; dpair < 8; ++dpair) {
-            const int di0 = dpair * 2;
-            const int di1 = di0 + 1;
-            float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
-            float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+            for (int dpair = 0; dpair < 8; ++dpair) {
+                const int di0 = dpair * 2;
+                const int di1 = di0 + 1;
+                float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
+                float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
 #pragma unroll
-            for (int ks = 0; ks < 2; ++ks) {
-                uint32_t bv[4];
-                tqllm_dev::ldsm<4, true>(bv, &sv[ks * 16 + (lane & 15)][dpair * 16 + (lane >> 4) * 8]);
-                tqllm_dev::mma_f32_bf16_k16r(
-                    e0, e1, e2, e3,
-                    p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3],
-                    bv[0], bv[1]);
-                tqllm_dev::mma_f32_bf16_k16r(
-                    f0, f1, f2, f3,
-                    p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3],
-                    bv[2], bv[3]);
-            }
-            if (valid0) {
-                o_acc[di0][0] = (o_acc[di0][0] * alpha0 + (e0 + 0.0f)) + 0.0f;
-                o_acc[di0][1] = (o_acc[di0][1] * alpha0 + (e1 + 0.0f)) + 0.0f;
-                o_acc[di1][0] = (o_acc[di1][0] * alpha0 + (f0 + 0.0f)) + 0.0f;
-                o_acc[di1][1] = (o_acc[di1][1] * alpha0 + (f1 + 0.0f)) + 0.0f;
-            }
-            if (valid1) {
-                o_acc[di0][2] = (o_acc[di0][2] * alpha1 + (e2 + 0.0f)) + 0.0f;
-                o_acc[di0][3] = (o_acc[di0][3] * alpha1 + (e3 + 0.0f)) + 0.0f;
-                o_acc[di1][2] = (o_acc[di1][2] * alpha1 + (f2 + 0.0f)) + 0.0f;
-                o_acc[di1][3] = (o_acc[di1][3] * alpha1 + (f3 + 0.0f)) + 0.0f;
+                for (int ks = 0; ks < 2; ++ks) {
+                    uint32_t bv[4];
+                    tqllm_dev::ldsm<4, true>(bv, &sv[ks * 16 + (lane & 15)][dpair * 16 + (lane >> 4) * 8]);
+                    tqllm_dev::mma_f32_bf16_k16r(
+                        e0, e1, e2, e3,
+                        p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3],
+                        bv[0], bv[1]);
+                    tqllm_dev::mma_f32_bf16_k16r(
+                        f0, f1, f2, f3,
+                        p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3],
+                        bv[2], bv[3]);
+                }
+                if (valid0) {
+                    o_acc[di0][0] = (o_acc[di0][0] * alpha0 + (e0 + 0.0f)) + 0.0f;
+                    o_acc[di0][1] = (o_acc[di0][1] * alpha0 + (e1 + 0.0f)) + 0.0f;
+                    o_acc[di1][0] = (o_acc[di1][0] * alpha0 + (f0 + 0.0f)) + 0.0f;
+                    o_acc[di1][1] = (o_acc[di1][1] * alpha0 + (f1 + 0.0f)) + 0.0f;
+                }
+                if (valid1) {
+                    o_acc[di0][2] = (o_acc[di0][2] * alpha1 + (e2 + 0.0f)) + 0.0f;
+                    o_acc[di0][3] = (o_acc[di0][3] * alpha1 + (e3 + 0.0f)) + 0.0f;
+                    o_acc[di1][2] = (o_acc[di1][2] * alpha1 + (f2 + 0.0f)) + 0.0f;
+                    o_acc[di1][3] = (o_acc[di1][3] * alpha1 + (f3 + 0.0f)) + 0.0f;
+                }
             }
         }
         __syncthreads();
     }
 
     if (act0) {
-        const int r0 = qi0 / gqa;
-        const int h0 = kv_h * gqa + (qi0 % gqa);
+        const int r0 = picks ? pick_row : (qi0 / gqa);
+        const int h0 = kv_h * gqa + (picks ? qi0 : (qi0 % gqa));
         float * rec0 = part + ((size_t(r0) * size_t(n_head) + size_t(h0)) * size_t(n_splits) + size_t(split_id)) * size_t(kAttnDecodeSplitStride);
         if (t == 0) {
             rec0[0] = m0;
@@ -986,8 +1062,8 @@ __global__ void __launch_bounds__(128, 2) muse_attn_decode_tc_split_hd128_k(
         }
     }
     if (act1) {
-        const int r1 = qi1 / gqa;
-        const int h1 = kv_h * gqa + (qi1 % gqa);
+        const int r1 = picks ? pick_row : (qi1 / gqa);
+        const int h1 = kv_h * gqa + (picks ? qi1 : (qi1 % gqa));
         float * rec1 = part + ((size_t(r1) * size_t(n_head) + size_t(h1)) * size_t(n_splits) + size_t(split_id)) * size_t(kAttnDecodeSplitStride);
         if (t == 0) {
             rec1[0] = m1;
@@ -1001,5 +1077,6 @@ __global__ void __launch_bounds__(128, 2) muse_attn_decode_tc_split_hd128_k(
 #else
     (void)q; (void)kc; (void)vc; (void)kc_s; (void)vc_s; (void)part;
     (void)dpos; (void)rows; (void)n_head; (void)n_head_kv; (void)n_splits; (void)scale; (void)window; (void)ring;
+    (void)tree_dep; (void)tree_anc; (void)picks; (void)pick_width; (void)row_mask;
 #endif
 }

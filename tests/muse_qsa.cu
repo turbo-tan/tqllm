@@ -211,6 +211,291 @@ float order_case(int bits) {
     }
     return worst;
 }
+
+// Direct indirect-picks attention must match gather-into-contiguous + rows=1 attention bit-for-bit across all
+// 9 (k_bits, v_bits) pairs, all 4 PrepOut modes, partial/interleaved row_mask (leaving masked-off outputs untouched
+// and never reading masked-off picks), odd pick_width, multi-chunk rows > 16, gqa > 64, and CUDA graph capture/replay.
+int direct_vs_gathered_case() {
+    using tqllm_muse::PrepOut;
+    constexpr int kDim = 128;
+    constexpr int kCacheLen = 4608;
+    std::mt19937 rng(202604);
+    int fails = 0;
+
+    auto row_bytes = [](int bits, int n_kv) -> std::pair<size_t, size_t> {
+        return bits == 16 ? std::pair<size_t, size_t>{size_t(n_kv) * 256u, 0u}
+                          : std::pair<size_t, size_t>{size_t(n_kv) * (bits == 8 ? 128u : 64u), size_t(n_kv) * 8u};
+    };
+    auto rand_bf16 = [&](size_t n, float a) {
+        std::vector<__nv_bfloat16> v(n);
+        std::uniform_real_distribution<float> u(-a, a);
+        for (auto & x : v) x = __float2bfloat16(u(rng));
+        return v;
+    };
+    auto make_plane = [&](int bits, int n_kv, std::vector<char> & raw, std::vector<__half> & scales) {
+        const auto rb = row_bytes(bits, n_kv);
+        raw.resize(size_t(kCacheLen) * rb.first);
+        if (bits == 16) {
+            const auto bf = rand_bf16(raw.size() / 2u, 1.f);
+            std::memcpy(raw.data(), bf.data(), raw.size());
+            scales.clear();
+        } else {
+            for (char & c : raw) c = char(rng());
+            scales.resize(size_t(kCacheLen) * (rb.second / sizeof(__half)));
+            std::uniform_real_distribution<float> us(bits == 8 ? 0.004f : 0.06f, bits == 8 ? 0.015f : 0.18f);
+            for (__half & h : scales) h = __float2half(us(rng));
+        }
+    };
+
+    auto run_config = [&](const char * label, int k_bits, int v_bits, int n_head, int n_kv,
+                          int rows, int width, uint32_t row_mask, PrepOut mode, bool test_graph,
+                          size_t gate_extra = 128u, int seq_hint_override = -1, bool stress_dups = false) {
+        const size_t qd = size_t(n_head) * kDim;
+        const size_t gate_stride = qd + gate_extra;
+        const auto kb = row_bytes(k_bits, n_kv), vb = row_bytes(v_bits, n_kv);
+
+        std::vector<char> hk, hv;
+        std::vector<__half> hks, hvs;
+        make_plane(k_bits, n_kv, hk, hks);
+        make_plane(v_bits, n_kv, hv, hvs);
+        const auto hq = rand_bf16(size_t(rows) * qd, 1.f);
+        const auto hgate = rand_bf16(size_t(rows) * gate_stride, 2.f);
+
+        auto gen_picks = [&](bool dups) {
+            std::vector<int32_t> hp(size_t(rows) * size_t(width), -999999);
+            std::uniform_int_distribution<int32_t> upos(0, kCacheLen - 1);
+            int active_seen = 0;
+            for (int r = 0; r < rows; ++r) {
+                if (row_mask != 0xffffffffu && !((row_mask >> r) & 1u)) continue;
+                int32_t * row_p = hp.data() + size_t(r) * size_t(width);
+                if (dups && active_seen == 0) {
+                    const int32_t single = upos(rng);
+                    for (int w = 0; w < width; ++w) row_p[w] = single;
+                } else if (dups && active_seen == 1) {
+                    for (int w = 0; w < width;) {
+                        const int32_t p = upos(rng);
+                        const int run = std::min(width - w, 2 + int(rng() % 4u));
+                        for (int k = 0; k < run; ++k) row_p[w++] = p;
+                    }
+                } else {
+                    for (int w = 0; w < width; ++w) row_p[w] = upos(rng);
+                }
+                ++active_seen;
+            }
+            return hp;
+        };
+        const auto hpicks = gen_picks(stress_dups);
+
+        const Dev<__nv_bfloat16> dq(hq), dgate(hgate);
+        const Dev<char> dkc(hk), dvc(hv);
+        const Dev<__half> dks(hks.empty() ? std::vector<__half>(1, __float2half(1.f)) : hks);
+        const Dev<__half> dvs(hvs.empty() ? std::vector<__half>(1, __float2half(1.f)) : hvs);
+        const __half * p_ks = kb.second ? dks.p : nullptr;
+        const __half * p_vs = vb.second ? dvs.p : nullptr;
+        const Dev<int32_t> dpicks(hpicks);
+        const Dev<int> dlast(std::vector<int>{width - 1});
+        const Dev<float> dpart(size_t(tqllm_muse::kAttnSplitScratchRows) * size_t(n_head) *
+                               size_t(tqllm_muse::kAttnDecodeMaxSplits) * size_t(tqllm_muse::kAttnDecodeSplitStride));
+
+        const size_t out_bytes = size_t(rows) * qd * sizeof(uint16_t);
+        const Dev<uint8_t> dout_ref(out_bytes), dout_dir(out_bytes);
+        const Dev<char> dgk(size_t(width) * kb.first), dgv(size_t(width) * vb.first);
+        const Dev<char> dgks(std::max<size_t>(1u, size_t(width) * kb.second));
+        const Dev<char> dgvs(std::max<size_t>(1u, size_t(width) * vb.second));
+        const float scale = 1.f / std::sqrt(float(kDim));
+        const int seq_arg = (seq_hint_override >= 0) ? seq_hint_override : width;
+
+        auto compute_ref = [&] {
+            ok(cudaMemset(dout_ref.p, 0xA5, out_bytes));
+            for (int r = 0; r < rows; ++r) {
+                if (row_mask != 0xffffffffu && !((row_mask >> r) & 1u)) continue;
+                const int32_t * rp = dpicks.p + size_t(r) * size_t(width);
+                tqllm_cuda::qsa_gather_rows(dkc.p, rp, width, int(kb.first), dgk.p, nullptr);
+                tqllm_cuda::qsa_gather_rows(dvc.p, rp, width, int(vb.first), dgv.p, nullptr);
+                if (kb.second) tqllm_cuda::qsa_gather_rows(p_ks, rp, width, int(kb.second), dgks.p, nullptr);
+                if (vb.second) tqllm_cuda::qsa_gather_rows(p_vs, rp, width, int(vb.second), dgvs.p, nullptr);
+                // Poison dpart with positive float (+0.747f) so unwritten empty splits corrupt output.
+                ok(cudaMemset(dpart.p, 0x3F, dpart.n * sizeof(float)));
+                tqllm_muse::attention_hd128_gated_quant(
+                    dq.p + size_t(r) * qd, dgk.p, dgv.p,
+                    kb.second ? reinterpret_cast<const __half *>(dgks.p) : nullptr,
+                    vb.second ? reinterpret_cast<const __half *>(dgvs.p) : nullptr,
+                    k_bits, v_bits, dgate.p + size_t(r) * gate_stride, gate_stride,
+                    dout_ref.p + size_t(r) * qd * sizeof(uint16_t), dpart.p, dlast.p,
+                    1, width, n_head, n_kv, scale, mode, nullptr);
+            }
+            ok(cudaDeviceSynchronize());
+            return dout_ref.get();
+        };
+        auto check_sentinel = [&](const std::vector<uint8_t> & got, const char * tag) {
+            for (int r = 0; r < rows; ++r) {
+                if (row_mask == 0xffffffffu || ((row_mask >> r) & 1u)) continue;
+                const size_t base = size_t(r) * qd * sizeof(uint16_t);
+                const size_t len = qd * sizeof(uint16_t);
+                for (size_t i = 0; i < len; ++i) {
+                    if (got[base + i] != 0xA5u) {
+                        std::printf("FAIL [muse_qsa] direct_vs_gathered (%s/%s): masked-off row %d overwritten at byte %zu\n",
+                                    label, tag, r, i);
+                        ++fails;
+                        break;
+                    }
+                }
+            }
+        };
+
+        const auto href = compute_ref();
+        ok(cudaMemset(dout_dir.p, 0xA5, out_bytes));
+        ok(cudaMemset(dpart.p, 0x3F, dpart.n * sizeof(float)));
+        tqllm_muse::attention_hd128_gated_quant(
+            dq.p, dkc.p, dvc.p, p_ks, p_vs, k_bits, v_bits, dgate.p, gate_stride,
+            dout_dir.p, dpart.p, nullptr, rows, seq_arg, n_head, n_kv, scale, mode, nullptr,
+            nullptr, nullptr, dpicks.p, width, row_mask);
+        ok(cudaDeviceSynchronize());
+
+        const auto hdir = dout_dir.get();
+        if (std::memcmp(href.data(), hdir.data(), out_bytes) != 0) {
+            size_t bad = 0;
+            for (size_t i = 0; i < out_bytes; ++i) bad += (href[i] != hdir[i]);
+            std::printf("FAIL [muse_qsa] direct_vs_gathered (%s): %zu/%zu bytes differ (k=%d v=%d rows=%d W=%d mask=0x%x mode=%d)\n",
+                        label, bad, out_bytes, k_bits, v_bits, rows, width, row_mask, int(mode));
+            ++fails;
+        }
+        check_sentinel(hdir, "eager");
+
+        if (test_graph) {
+            cudaStream_t gs = nullptr;
+            ok(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+            const Dev<uint8_t> dout_g(out_bytes);
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            ok(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
+            tqllm_muse::attention_hd128_gated_quant(
+                dq.p, dkc.p, dvc.p, p_ks, p_vs, k_bits, v_bits, dgate.p, gate_stride,
+                dout_g.p, dpart.p, nullptr, rows, seq_arg, n_head, n_kv, scale, mode, gs,
+                nullptr, nullptr, dpicks.p, width, row_mask);
+            ok(cudaStreamEndCapture(gs, &graph));
+            ok(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            // Replay 1: initial picks with poisoned dpart and output.
+            ok(cudaMemsetAsync(dout_g.p, 0xA5, out_bytes, gs));
+            ok(cudaMemsetAsync(dpart.p, 0x3F, dpart.n * sizeof(float), gs));
+            ok(cudaGraphLaunch(exec, gs));
+            ok(cudaStreamSynchronize(gs));
+            const auto hg1 = dout_g.get();
+            if (std::memcmp(href.data(), hg1.data(), out_bytes) != 0) {
+                std::printf("FAIL [muse_qsa] direct_vs_gathered (%s): CUDA graph replay 1 differs\n", label);
+                ++fails;
+            }
+            check_sentinel(hg1, "graph1");
+            // Replay 2: mutate picks in-place (as select_batch*_dpos does) and verify updated picks take effect.
+            const auto hpicks2 = gen_picks(false);
+            ok(cudaMemcpy(dpicks.p, hpicks2.data(), hpicks2.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            const auto href2 = compute_ref();
+            ok(cudaMemsetAsync(dout_g.p, 0xA5, out_bytes, gs));
+            ok(cudaMemsetAsync(dpart.p, 0x3F, dpart.n * sizeof(float), gs));
+            ok(cudaGraphLaunch(exec, gs));
+            ok(cudaStreamSynchronize(gs));
+            const auto hg2 = dout_g.get();
+            if (std::memcmp(href2.data(), hg2.data(), out_bytes) != 0) {
+                std::printf("FAIL [muse_qsa] direct_vs_gathered (%s): CUDA graph replay 2 (mutated picks) differs\n", label);
+                ++fails;
+            }
+            if (std::memcmp(href.data(), hg2.data(), out_bytes) == 0) {
+                std::printf("FAIL [muse_qsa] direct_vs_gathered (%s): CUDA graph replay 2 ignored mutated picks\n", label);
+                ++fails;
+            }
+            check_sentinel(hg2, "graph2");
+            cudaGraphExecDestroy(exec);
+            cudaGraphDestroy(graph);
+            cudaStreamDestroy(gs);
+        }
+    };
+
+    // Guard & boundary-contract checks for both attention_hd128_gated (16/16) and launch_attn_hd128_quant (4/4).
+    for (int bits : {16, 4}) {
+        constexpr int n_head = 32, n_kv = 2, rows = 4, width = 8;
+        const size_t qd = size_t(n_head) * kDim;
+        const size_t out_bytes = size_t(rows) * qd * sizeof(uint16_t);
+        const auto rb = row_bytes(bits, n_kv);
+        const Dev<__nv_bfloat16> dq(size_t(rows) * qd), dgate(size_t(rows) * qd);
+        const Dev<char> dkc(size_t(16) * rb.first), dvc(size_t(16) * rb.first);
+        const Dev<__half> dks(std::max<size_t>(1u, size_t(16) * (rb.second / sizeof(__half))));
+        const Dev<__half> dvs(std::max<size_t>(1u, size_t(16) * (rb.second / sizeof(__half))));
+        const Dev<int32_t> bad_picks(std::vector<int32_t>(size_t(rows) * size_t(width), -999999));
+        const Dev<float> dpart(size_t(tqllm_muse::kAttnSplitScratchRows) * size_t(n_head) *
+                               size_t(tqllm_muse::kAttnDecodeMaxSplits) * size_t(tqllm_muse::kAttnDecodeSplitStride));
+        const Dev<uint8_t> dout(out_bytes);
+        const __half * p_ks = rb.second ? dks.p : nullptr;
+        const __half * p_vs = rb.second ? dvs.p : nullptr;
+        const float scale = 1.f / std::sqrt(float(kDim));
+
+        bool threw = false;
+        try {
+            tqllm_muse::attention_hd128_gated_quant(
+                dq.p, dkc.p, dvc.p, p_ks, p_vs, bits, bits, dgate.p, qd, dout.p, dpart.p, nullptr,
+                33, width, n_head, n_kv, scale, PrepOut::Bf16, nullptr, nullptr, nullptr, bad_picks.p, width, 1u);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        if (!threw) {
+            std::printf("FAIL [muse_qsa] guard (bits=%d): rows=33 with picks did not throw invalid_argument\n", bits);
+            ++fails;
+        }
+        // No-op guards: row_mask==0, high-bits-only row_mask, pick_width==0, rows==0 must not read bad_picks or touch dout.
+        struct NoOp { int r; int w; uint32_t m; const char * name; };
+        for (const NoOp & c : {NoOp{rows, width, 0u, "mask0"}, NoOp{rows, width, 0xF0u, "highbits"},
+                               NoOp{rows, 0, 0xffffffffu, "width0"}, NoOp{0, width, 0xffffffffu, "rows0"}}) {
+            ok(cudaMemset(dout.p, 0xA5, out_bytes));
+            tqllm_muse::attention_hd128_gated_quant(
+                dq.p, dkc.p, dvc.p, p_ks, p_vs, bits, bits, dgate.p, qd, dout.p, dpart.p, nullptr,
+                c.r, width, n_head, n_kv, scale, PrepOut::Bf16, nullptr, nullptr, nullptr, bad_picks.p, c.w, c.m);
+            ok(cudaDeviceSynchronize());
+            const auto got = dout.get();
+            if (std::any_of(got.begin(), got.end(), [](uint8_t b) { return b != 0xA5u; })) {
+                std::printf("FAIL [muse_qsa] guard (bits=%d, %s): no-op launch overwrote output\n", bits, c.name);
+                ++fails;
+            }
+        }
+    }
+
+    // All 9 (k_bits, v_bits) pairs with partial interleaved row_mask and odd width.
+    const int bits_list[3] = {16, 8, 4};
+    for (int kb : bits_list) {
+        for (int vb : bits_list) {
+            run_config("9-pair-mask", kb, vb, 32, 2, 8, 67, 0x5Au, PrepOut::Bf16, kb == vb && kb != 8);
+        }
+    }
+    // All 4 PrepOut modes on BF16 and Q4/Q4 (including contiguous gate_stride==qd and non-16B gate_stride==qd+4).
+    for (PrepOut mode : {PrepOut::Bf16, PrepOut::F16Plain, PrepOut::F16Tq3Rot32, PrepOut::F16Tq4Rot128}) {
+        run_config("modes-bf16", 16, 16, 32, 2, 6, 95, 0x2Du, mode, false, 0u);
+        run_config("modes-q4q4", 4, 4, 32, 2, 6, 95, 0x2Du, mode, false, 4u);
+    }
+    // Tiny pick_width edge cases (1, 15, 31, 32) exercising empty splits (t_first >= t_end) and single-tile boundaries.
+    for (int w : {1, 15, 31, 32}) {
+        run_config("tiny-bf16", 16, 16, 32, 2, 4, w, 0xAu, PrepOut::Bf16, false);
+        run_config("tiny-q4q4", 4, 4, 32, 2, 4, w, 0xAu, PrepOut::F16Tq4Rot128, false);
+    }
+    // Full QSA width 4095 (non-multiple of 32, 24 splits), rows=1 and rows=16 with partial mask + mismatched seq_hint.
+    run_config("w4095-r1-bf16", 16, 16, 32, 2, 1, 4095, 0x1u, PrepOut::Bf16, false, 128u, 99999);
+    run_config("w4095-r16-bf16", 16, 16, 32, 2, 16, 4095, 0xA55Au, PrepOut::F16Tq4Rot128, true);
+    run_config("w4095-r16-q8q4", 8, 4, 32, 2, 16, 4095, 0xA55Au, PrepOut::F16Tq3Rot32, false);
+    // Multi-chunk rows > 16: both chunks + graph replay, chunk 0 masked off, chunk 1 masked off, and max rows=32.
+    run_config("chunk20-both-bf16", 16, 16, 32, 2, 20, 131, 0x000D5001u, PrepOut::Bf16, true);
+    run_config("chunk20-hi-q4q4", 4, 4, 32, 2, 20, 131, 0x000F0000u, PrepOut::F16Plain, false);
+    run_config("chunk20-lo-q8q8", 8, 8, 32, 2, 20, 131, 0x00005001u, PrepOut::Bf16, false);
+    run_config("max32-edges-bf16", 16, 16, 32, 2, 32, 65, 0x80000001u, PrepOut::Bf16, false);
+    run_config("max32-all-q4q4", 4, 4, 32, 2, 32, 65, 0xffffffffu, PrepOut::F16Plain, false);
+    // Non-multiple-of-8/16 gqa (lane-divergent act0/act1) and q_blocks_per_row > 1 with n_kv > 1.
+    run_config("gqa5-w15-bf16", 16, 16, 40, 8, 4, 15, 0xDu, PrepOut::Bf16, false);
+    run_config("gqa12-w15-q4q4", 4, 4, 24, 2, 4, 15, 0xDu, PrepOut::F16Tq4Rot128, false);
+    run_config("gqa20-bf16", 16, 16, 40, 2, 4, 71, 0xBu, PrepOut::Bf16, false);
+    run_config("gqa70-kv2-bf16", 16, 16, 140, 2, 4, 99, 0xBu, PrepOut::Bf16, false);
+    run_config("gqa70-kv2-q8q8", 8, 8, 140, 2, 4, 99, 0xBu, PrepOut::F16Tq4Rot128, false);
+    // Deterministic duplicate picks stress (single repeated slot + repeated runs across tile/split boundaries).
+    run_config("dups-bf16", 16, 16, 32, 2, 4, 131, 0xFu, PrepOut::Bf16, false, 128u, -1, true);
+    run_config("dups-q4q4", 4, 4, 32, 2, 4, 131, 0xFu, PrepOut::Bf16, false, 128u, -1, true);
+
+    return fails;
+}
 }  // namespace
 
 // dir: muse_mini_qsa.gguf (indexers on its global layer) and the drafter of run_muse15_sampled_spec_case
@@ -225,6 +510,7 @@ int run_muse_qsa_case(const std::filesystem::path & dir) {
     };
     fails += selection_case();
     fails += load_case();
+    fails += direct_vs_gathered_case();
     // Attention returns BF16, whose step is up to 2^-7 of a value: the same keys in another order may land one step apart (measured
     // on random keys: 0.0065 of the head's largest output), and no tolerance below the step can hold for the picks' order.
     constexpr float kStep = 1.f / 128;
@@ -261,7 +547,7 @@ int run_muse_qsa_case(const std::filesystem::path & dir) {
     };
     MuseQsaRule & over = muse_qsa_override();
     struct Reset { MuseQsaRule & r; ~Reset() { r = {-1, 4092}; } } reset{over};
-    for (const char * kv : {"bf16", "q8/q8", "q4/q4"}) {
+    for (const char * kv : {"bf16", "q8/q8", "q4/q4", "bf16/q4"}) {
         const std::string tag = std::string(kv) + ": ";
         auto make = [&](int from) { return make_muse_engine_gguf(f, "", kContext, "", kv, false, {}, {}, false, 1, 0, from); };
         auto dense = make(0), sparse = make(4096);

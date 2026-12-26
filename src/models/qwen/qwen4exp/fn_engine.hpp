@@ -28,6 +28,16 @@ struct FnServe {
     std::vector<std::string> ggufs; std::string mtp, experts, draft_vocab, hot_map_path, cold_store_path;
     std::string dflash;  // manifest dflash=: the DFlash2 drafter GGUF (one sequence drafts with it; several use MTP)
     std::unique_ptr<tqllm::Dflash2Drafter> drafter; std::unique_ptr<Device<__nv_bfloat16>> dfl_feat; size_t dfl_feat_rows = 0;
+    int * dfl_h_ids = nullptr; size_t dfl_h_ids_cap = 0;
+    int * dfl_d_ids = nullptr; size_t dfl_d_ids_cap = 0;
+    cudaEvent_t dfl_ids_h2d_done = nullptr, dfl_ids_kern_done = nullptr;
+    void release_dfl_ids() noexcept {
+        if (dfl_ids_kern_done) { (void) cudaEventSynchronize(dfl_ids_kern_done); (void) cudaEventDestroy(dfl_ids_kern_done); dfl_ids_kern_done = nullptr; }
+        if (dfl_ids_h2d_done) { (void) cudaEventSynchronize(dfl_ids_h2d_done); (void) cudaEventDestroy(dfl_ids_h2d_done); dfl_ids_h2d_done = nullptr; }
+        if (dfl_d_ids) { (void) cudaFree(dfl_d_ids); dfl_d_ids = nullptr; dfl_d_ids_cap = 0; }
+        if (dfl_h_ids) { (void) cudaFreeHost(dfl_h_ids); dfl_h_ids = nullptr; dfl_h_ids_cap = 0; }
+    }
+    ~FnServe() { release_dfl_ids(); }
     std::string layer_slots;  // manifest layer_slots=: per-layer expert slots when no experts file carries a .slots plan
     std::string loop_adapter; int loop_passes = 0; float loop_cd_omega = -1.f; bool self_spec = false;
     std::unique_ptr<ColdExpertStore> cold_store;
@@ -218,6 +228,18 @@ private:
     tqllm::Dflash2Drafter::HeadFn dfl_head();
     void trace_step(int slots, int drafts, const std::vector<std::pair<size_t, std::vector<int>>> & per_slot, const std::vector<int> & slot_ids);
     uint64_t batched_steps_ = 0, serial_steps_ = 0;  // spec_step: one verify pass for all slots / one slot at a time (TQLLM_DEBUG=mem)
+    bool gpu_embd_released_ = false;  // set when GPU token_embd was released under VRAM pressure so regrow_banks can reload it
+    size_t release_gpu_embd_if_loaded(const char * why) {
+        const size_t rel = f_.cp ? f_.cp->release_gpu_embd() : 0;
+        if (!rel) return 0;
+        gpu_embd_released_ = true;
+        ++f_.cp->rt.bank_epoch;
+        if (f_.drafter) f_.drafter->invalidate_graphs();
+        ck(tqllm::trim_device_pool());
+        std::fprintf(stderr, "tqllm: released GPU token_embd (%.0f MB)%s%s\n",
+                     rel / 1048576.0, (why && *why) ? ": " : "", why ? why : "");
+        return rel;
+    }
     SlotState & S() { return slots_[size_t(cur_)]; }
     uint32_t slot_context() const { return context_; }  // Model passes the per-slot context (tqserve: --context / --np)
     // the shared caches copy misses on the active slot's stream

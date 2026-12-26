@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <stdexcept>
 
 namespace {
 using tqllm_muse::bf16;
@@ -664,8 +665,8 @@ __global__ void __launch_bounds__(256) muse_attn_prefill_hd128_k(
 #include "muse_attn_tc.cuh"
 #include "muse_attn_tc_volta.cuh"
 
-// Warp-GQA split-K decode attention (rows == 1, HD == 128).
-// Grid: dim3(n_splits, n_head_kv * gqa_chunks), blockDim.x = min(gqa, 16) * 32.
+// Warp-GQA split-K decode attention (HD == 128; rows >= 1 via blockIdx.z).
+// Grid: dim3(n_splits, n_head_kv * gqa_chunks, rows), blockDim.x = min(gqa, 16) * 32.
 __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_k(
     const bf16 * __restrict__ q,
     const bf16 * __restrict__ kc,
@@ -680,7 +681,10 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_k(
     int window,
     int ring,
     const int * __restrict__ tree_dep = nullptr,
-    const uint16_t * __restrict__ tree_anc = nullptr
+    const uint16_t * __restrict__ tree_anc = nullptr,
+    const int32_t * __restrict__ picks = nullptr,
+    int pick_width = 0,
+    uint32_t row_mask = 0xffffffffu
 ) {
     const int split_id = int(blockIdx.x);
     const int kv_chunk = int(blockIdx.y);
@@ -694,13 +698,22 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_k(
     }
     const int h = kv_h * gqa + h_local;
     const int row = int(blockIdx.z);
+    if (picks && row_mask != 0xffffffffu && (row >= 32 || !((row_mask >> row) & 1u))) {
+        return;
+    }
 
-    const int base_pos = *dpos;
-    const int q_pos = base_pos + row;
-    const int rope_qpos = base_pos + (tree_dep ? tree_dep[row] : row);
-    const uint16_t tree_mask = tree_anc ? tree_anc[row] : 0xffffu;
-    const int k_start = (window > 0 && rope_qpos + 1 > window) ? (rope_qpos + 1 - window) : 0;
-    const int k_end = q_pos + 1;
+    const int eff_window = picks ? 0 : window;
+    const int eff_ring = picks ? 0 : ring;
+    const int * eff_tdep = picks ? nullptr : tree_dep;
+    const uint16_t * eff_tanc = picks ? nullptr : tree_anc;
+    const int32_t * row_picks = picks ? (picks + size_t(row) * size_t(pick_width)) : nullptr;
+
+    const int base_pos = picks ? (pick_width - 1) : *dpos;
+    const int q_pos = picks ? (pick_width - 1) : (base_pos + row);
+    const int rope_qpos = picks ? (pick_width - 1) : (base_pos + (eff_tdep ? eff_tdep[row] : row));
+    const uint16_t tree_mask = eff_tanc ? eff_tanc[row] : 0xffffu;
+    const int k_start = (eff_window > 0 && rope_qpos + 1 > eff_window) ? (rope_qpos + 1 - eff_window) : 0;
+    const int k_end = picks ? pick_width : (q_pos + 1);
     const int k_len = k_end - k_start;
     const int chunk = (k_len + n_splits - 1) / n_splits;
     const int s_beg = k_start + split_id * chunk;
@@ -731,11 +744,11 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_k(
     const uint2 * vc_u2 = reinterpret_cast<const uint2 *>(vc);
 
     int kpos = s_beg;
-    for (; kpos + 3 < s_end && (!tree_anc || kpos + 3 < base_pos); kpos += 4) {
-        const int slot0 = (ring > 0) ? ((kpos + 0) % ring) : (kpos + 0);
-        const int slot1 = (ring > 0) ? ((kpos + 1) % ring) : (kpos + 1);
-        const int slot2 = (ring > 0) ? ((kpos + 2) % ring) : (kpos + 2);
-        const int slot3 = (ring > 0) ? ((kpos + 3) % ring) : (kpos + 3);
+    for (; kpos + 3 < s_end && (!eff_tanc || kpos + 3 < base_pos); kpos += 4) {
+        const int slot0 = row_picks ? __ldg(row_picks + kpos + 0) : ((eff_ring > 0) ? ((kpos + 0) % eff_ring) : (kpos + 0));
+        const int slot1 = row_picks ? __ldg(row_picks + kpos + 1) : ((eff_ring > 0) ? ((kpos + 1) % eff_ring) : (kpos + 1));
+        const int slot2 = row_picks ? __ldg(row_picks + kpos + 2) : ((eff_ring > 0) ? ((kpos + 2) % eff_ring) : (kpos + 2));
+        const int slot3 = row_picks ? __ldg(row_picks + kpos + 3) : ((eff_ring > 0) ? ((kpos + 3) % eff_ring) : (kpos + 3));
 
         const size_t b0 = (size_t(slot0) * size_t(n_head_kv) + size_t(kv_h)) * 32u + size_t(lane);
         const size_t b1 = (size_t(slot1) * size_t(n_head_kv) + size_t(kv_h)) * 32u + size_t(lane);
@@ -793,10 +806,10 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_k(
     }
 
     for (; kpos < s_end; ++kpos) {
-        if (tree_anc && kpos >= base_pos && !((tree_mask >> (kpos - base_pos)) & 1u)) {
+        if (eff_tanc && kpos >= base_pos && !((tree_mask >> (kpos - base_pos)) & 1u)) {
             continue;
         }
-        const int slot = (ring > 0) ? (kpos % ring) : kpos;
+        const int slot = row_picks ? __ldg(row_picks + kpos) : ((eff_ring > 0) ? (kpos % eff_ring) : kpos);
         const size_t base = (size_t(slot) * size_t(n_head_kv) + size_t(kv_h)) * 32u + size_t(lane);
 
         const uint2 kraw = __ldg(kc_u2 + base);
@@ -837,7 +850,8 @@ __global__ void __launch_bounds__(128) muse_attn_decode_merge_gate_plain_hd128_k
     size_t gate_stride,
     void * __restrict__ out,
     int n_head,
-    int n_splits
+    int n_splits,
+    uint32_t row_mask = 0xffffffffu
 ) {
     __shared__ float sm_m[4];
     __shared__ float sm_l[4];
@@ -845,6 +859,9 @@ __global__ void __launch_bounds__(128) muse_attn_decode_merge_gate_plain_hd128_k
 
     const int h = int(blockIdx.x);
     const int row = int(blockIdx.y);
+    if (row_mask != 0xffffffffu && (row >= 32 || !((row_mask >> row) & 1u))) {
+        return;
+    }
     const int d4 = int(threadIdx.x);  // 0..31 -> d0 = 4 * d4
     const int p = int(threadIdx.y);   // 0..3
     const float * h_part = part + (size_t(row) * size_t(n_head) + size_t(h)) * size_t(n_splits) * size_t(kAttnDecodeSplitStride);
@@ -936,7 +953,8 @@ __global__ void __launch_bounds__(512) muse_attn_decode_merge_gate_hd128_k(
     size_t gate_stride,
     void * __restrict__ out,
     int n_head,
-    int n_splits
+    int n_splits,
+    uint32_t row_mask = 0xffffffffu
 ) {
     __shared__ float sm_m[4];
     __shared__ float sm_l[4];
@@ -944,6 +962,9 @@ __global__ void __launch_bounds__(512) muse_attn_decode_merge_gate_hd128_k(
 
     const int h = int(blockIdx.x);
     const int row = int(blockIdx.y);
+    if (row_mask != 0xffffffffu && (row >= 32 || !((row_mask >> row) & 1u))) {
+        return;
+    }
     const int d = int(threadIdx.x);
     const int p = int(threadIdx.y);
     const float * h_part = part + (size_t(row) * size_t(n_head) + size_t(h)) * size_t(n_splits) * size_t(kAttnDecodeSplitStride);
@@ -1517,26 +1538,27 @@ void prep_qkv_q4(const bf16 * q_in, size_t q_in_stride,
 
 void attention_hd128_merge_gate(const float * part, const bf16 * gate, size_t gate_stride,
                                 void * out, int rows, int n_head, int n_splits,
-                                PrepOut mode, cudaStream_t s) {
+                                PrepOut mode, cudaStream_t s, uint32_t row_mask) {
+    if (rows <= 0 || row_mask == 0u) return;
     const dim3 merge_grid{unsigned(n_head), unsigned(rows)};
     const dim3 merge_block(128u, 4u);
     const dim3 plain_block(32u, 4u);
     switch (mode) {
         case PrepOut::Bf16:
             muse_attn_decode_merge_gate_plain_hd128_k<true><<<merge_grid, plain_block, 0, s>>>(
-                part, gate, gate_stride, out, n_head, n_splits);
+                part, gate, gate_stride, out, n_head, n_splits, row_mask);
             break;
         case PrepOut::F16Plain:
             muse_attn_decode_merge_gate_plain_hd128_k<false><<<merge_grid, plain_block, 0, s>>>(
-                part, gate, gate_stride, out, n_head, n_splits);
+                part, gate, gate_stride, out, n_head, n_splits, row_mask);
             break;
         case PrepOut::F16Tq3Rot32:
             muse_attn_decode_merge_gate_hd128_k<PrepOut::F16Tq3Rot32><<<merge_grid, merge_block, 0, s>>>(
-                part, gate, gate_stride, out, n_head, n_splits);
+                part, gate, gate_stride, out, n_head, n_splits, row_mask);
             break;
         case PrepOut::F16Tq4Rot128:
             muse_attn_decode_merge_gate_hd128_k<PrepOut::F16Tq4Rot128><<<merge_grid, merge_block, 0, s>>>(
-                part, gate, gate_stride, out, n_head, n_splits);
+                part, gate, gate_stride, out, n_head, n_splits, row_mask);
             break;
     }
 }
@@ -1546,10 +1568,17 @@ void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
                            void * out, float * part, const int * dpos,
                            int rows, int seq_hint, int n_head, int n_head_kv,
                            float scale, int window, int ring, PrepOut mode, cudaStream_t s,
-                           const int * d_tree_dep, const uint16_t * d_tree_anc) {
+                           const int * d_tree_dep, const uint16_t * d_tree_anc,
+                           const int32_t * picks, int pick_width, uint32_t row_mask) {
+    if (picks) {
+        if (rows <= 0 || pick_width <= 0 || row_mask == 0u) return;
+        if (rows > 32) {
+            throw std::invalid_argument("muse: indirect QSA attention supports at most 32 rows");
+        }
+    }
     const int gqa = n_head / n_head_kv;
     const bool tc_ok = muse_dev_has_tc_sm80();
-    if (rows > 16) {
+    if (rows > 16 && !picks) {
         if (tc_ok) {
             const dim3 grid64(static_cast<unsigned>(n_head_kv), static_cast<unsigned>((rows * gqa + 63) / 64), 1u);
             const dim3 grid128(static_cast<unsigned>(n_head_kv), static_cast<unsigned>((rows * gqa + 127) / 128), 1u);
@@ -1597,40 +1626,94 @@ void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
         return;
     }
 
-    const int eff_seq = (window > 0 && seq_hint > window) ? window : std::max(1, seq_hint);
+    const int eff_window = picks ? 0 : window;
+    const int eff_ring = picks ? 0 : ring;
+    const int eff_seq = picks ? std::max(1, pick_width)
+                              : ((eff_window > 0 && seq_hint > eff_window) ? eff_window : std::max(1, seq_hint));
+    const uint32_t active_mask = picks ? row_mask : 0xffffffffu;
+    auto chunk_row_mask = [&](int row_offset, int chunk_rows) -> uint32_t {
+        if (active_mask == 0xffffffffu) return 0xffffffffu;
+        const uint32_t shifted = active_mask >> row_offset;
+        const uint32_t low = (chunk_rows >= 32) ? 0xffffffffu : ((1u << chunk_rows) - 1u);
+        return shifted & low;
+    };
+
+    static_assert(sizeof(bf16) == sizeof(__half), "muse: PrepOut elements must share 2-byte stride");
+    constexpr int scratch_rows = kAttnSplitScratchRows;
+    const size_t row_elems = size_t(n_head) * 128u;
     if (tc_ok) {
-        const int q_blocks = (rows * gqa + 63) / 64;
         const int n_splits = (n_head >= 32)
-            ? ((window > 0) ? std::clamp((eff_seq + 63) / 64, 4, 20) : std::clamp((eff_seq + 63) / 64, 4, 24))
-            : ((window > 0) ? std::clamp((eff_seq + 255) / 256, 4, 8) : std::clamp((eff_seq + 63) / 64, 4, 24));
-        const dim3 tc_grid{static_cast<unsigned>(n_splits), static_cast<unsigned>(n_head_kv), static_cast<unsigned>(q_blocks)};
-        muse_attn_decode_tc_split_hd128_k<64, 32, 16, 16><<<tc_grid, 128, 0, s>>>(
-            q, kc, vc, nullptr, nullptr, part, dpos, rows, n_head, n_head_kv, n_splits, scale, window, ring,
-            d_tree_dep, d_tree_anc);
-        attention_hd128_merge_gate(part, gate, gate_stride, out, rows, n_head, n_splits, mode, s);
+            ? ((eff_window > 0) ? std::clamp((eff_seq + 63) / 64, 4, 20) : std::clamp((eff_seq + 63) / 64, 4, 24))
+            : ((eff_window > 0) ? std::clamp((eff_seq + 255) / 256, 4, 8) : std::clamp((eff_seq + 63) / 64, 4, 24));
+        for (int row_offset = 0; row_offset < rows; row_offset += scratch_rows) {
+            const int chunk_rows = std::min(rows - row_offset, scratch_rows);
+            const uint32_t cmask = chunk_row_mask(row_offset, chunk_rows);
+            if (cmask == 0u) continue;
+            const size_t offset = size_t(row_offset) * row_elems;
+            const int32_t * chunk_picks = picks ? (picks + size_t(row_offset) * size_t(pick_width)) : nullptr;
+            // For indirect QSA verify, keep row*q_blk innermost so Wave 1 runs all chunk_rows on the same
+            // KV splits concurrently and shares common selected KV pages in L2.
+            const dim3 tc_grid = picks
+                ? dim3{static_cast<unsigned>(chunk_rows * ((gqa + 63) / 64)),
+                       static_cast<unsigned>(n_splits),
+                       static_cast<unsigned>(n_head_kv)}
+                : dim3{static_cast<unsigned>(n_splits),
+                       static_cast<unsigned>(n_head_kv),
+                       static_cast<unsigned>((chunk_rows * gqa + 63) / 64)};
+            muse_attn_decode_tc_split_hd128_k<64, 32, 16, 16><<<tc_grid, 128, 0, s>>>(
+                q + offset, kc, vc, nullptr, nullptr, part, dpos, chunk_rows, n_head, n_head_kv, n_splits,
+                scale, eff_window, eff_ring,
+                picks ? nullptr : d_tree_dep, picks ? nullptr : d_tree_anc,
+                chunk_picks, pick_width, cmask);
+            attention_hd128_merge_gate(part, gate + size_t(row_offset) * gate_stride, gate_stride,
+                                       static_cast<char *>(out) + offset * sizeof(bf16),
+                                       chunk_rows, n_head, n_splits, mode, s, cmask);
+        }
         return;
     }
     if (muse_dev_is_sm70() && eff_seq > 1024) {
-        const int q_blocks = (rows * gqa + 31) / 32;
-        const int n_splits = (window > 0)
+        const int n_splits = (eff_window > 0)
             ? std::clamp((eff_seq + 63) / 64, 4, 20)
             : std::clamp((eff_seq + 63) / 64, 4, 24);
-        const dim3 tc_grid{unsigned(n_splits), unsigned(n_head_kv), unsigned(q_blocks)};
-        muse_attn_decode_tc_volta_split_hd128_k<16, 16><<<tc_grid, 128, 0, s>>>(
-            q, kc, vc, nullptr, nullptr, part, dpos, rows, n_head, n_head_kv,
-            n_splits, 0, scale, window, ring, d_tree_dep, d_tree_anc);
-        attention_hd128_merge_gate(part, gate, gate_stride, out, rows, n_head, n_splits, mode, s);
+        for (int row_offset = 0; row_offset < rows; row_offset += scratch_rows) {
+            const int chunk_rows = std::min(rows - row_offset, scratch_rows);
+            const uint32_t cmask = chunk_row_mask(row_offset, chunk_rows);
+            if (cmask == 0u) continue;
+            const size_t offset = size_t(row_offset) * row_elems;
+            const int32_t * chunk_picks = picks ? (picks + size_t(row_offset) * size_t(pick_width)) : nullptr;
+            const dim3 tc_grid = picks
+                ? dim3{unsigned(chunk_rows * ((gqa + 31) / 32)), unsigned(n_splits), unsigned(n_head_kv)}
+                : dim3{unsigned(n_splits), unsigned(n_head_kv), unsigned((chunk_rows * gqa + 31) / 32)};
+            muse_attn_decode_tc_volta_split_hd128_k<16, 16><<<tc_grid, 128, 0, s>>>(
+                q + offset, kc, vc, nullptr, nullptr, part, dpos, chunk_rows, n_head, n_head_kv,
+                n_splits, row_offset, scale, eff_window, eff_ring,
+                picks ? nullptr : d_tree_dep, picks ? nullptr : d_tree_anc,
+                chunk_picks, pick_width, cmask);
+            attention_hd128_merge_gate(part, gate + size_t(row_offset) * gate_stride, gate_stride,
+                                       static_cast<char *>(out) + offset * sizeof(bf16),
+                                       chunk_rows, n_head, n_splits, mode, s, cmask);
+        }
         return;
     }
     const int n_splits = std::clamp((eff_seq + 15) / 16, 4, 40);
     const int gqa_chunks = (gqa + 15) / 16;
     const int threads = std::min(gqa, 16) * 32;
-    const dim3 split_grid(unsigned(n_splits), unsigned(n_head_kv * gqa_chunks), unsigned(rows));
-    muse_attn_decode_split_hd128_k<<<split_grid, unsigned(threads), 0, s>>>(
-        q, kc, vc, part, dpos, n_head, n_head_kv, gqa_chunks, n_splits, scale, window, ring,
-        d_tree_dep, d_tree_anc);
-
-    attention_hd128_merge_gate(part, gate, gate_stride, out, rows, n_head, n_splits, mode, s);
+    for (int row_offset = 0; row_offset < rows; row_offset += scratch_rows) {
+        const int chunk_rows = std::min(rows - row_offset, scratch_rows);
+        const uint32_t cmask = chunk_row_mask(row_offset, chunk_rows);
+        if (cmask == 0u) continue;
+        const size_t offset = size_t(row_offset) * row_elems;
+        const int32_t * chunk_picks = picks ? (picks + size_t(row_offset) * size_t(pick_width)) : nullptr;
+        const dim3 split_grid(unsigned(n_splits), unsigned(n_head_kv * gqa_chunks), unsigned(chunk_rows));
+        muse_attn_decode_split_hd128_k<<<split_grid, unsigned(threads), 0, s>>>(
+            q + offset, kc, vc, part, dpos, n_head, n_head_kv, gqa_chunks, n_splits,
+            scale, eff_window, eff_ring,
+            picks ? nullptr : d_tree_dep, picks ? nullptr : d_tree_anc,
+            chunk_picks, pick_width, cmask);
+        attention_hd128_merge_gate(part, gate + size_t(row_offset) * gate_stride, gate_stride,
+                                   static_cast<char *>(out) + offset * sizeof(bf16),
+                                   chunk_rows, n_head, n_splits, mode, s, cmask);
+    }
 }
 
 void attention_hd128_gated_q4(const bf16 * q, const uint8_t * kc_q, const uint8_t * vc_q,
@@ -1870,78 +1953,6 @@ void f16_to_bf16(const __half * x, bf16 * y, size_t n, cudaStream_t s) {
         return;
     }
     muse_from_f16_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(x, y, n);
-}
-
-namespace {
-__global__ void __launch_bounds__(256) muse_compact_tree_kv_k(
-    const MuseTreeKvDesc * __restrict__ descs,
-    const int * __restrict__ path,
-    int m,
-    int pos
-) {
-    const MuseTreeKvDesc d = descs[blockIdx.x];
-    auto copy_plane = [&](void * base, size_t rb, int src_slot, int dst_slot) {
-        if (!base || rb == 0) return;
-        const auto * s = static_cast<const uint8_t *>(base) + size_t(src_slot) * rb;
-        auto * t = static_cast<uint8_t *>(base) + size_t(dst_slot) * rb;
-        if ((rb & 15u) == 0u && (reinterpret_cast<uintptr_t>(s) & 15u) == 0u && (reinterpret_cast<uintptr_t>(t) & 15u) == 0u) {
-            const size_t nv = rb >> 4;
-            const auto * s4 = reinterpret_cast<const uint4 *>(s);
-            auto * t4 = reinterpret_cast<uint4 *>(t);
-            for (size_t i = size_t(threadIdx.x); i < nv; i += size_t(blockDim.x)) {
-                t4[i] = s4[i];
-            }
-        } else {
-            for (size_t i = size_t(threadIdx.x); i < rb; i += size_t(blockDim.x)) {
-                t[i] = s[i];
-            }
-        }
-    };
-    for (int j = 1; j < m; ++j) {
-        const int src_rel = path[j];
-        if (src_rel != j) {
-            const int dst_slot = (d.ring > 0) ? ((pos + j) % d.ring) : (pos + j);
-            const int src_slot = (d.ring > 0) ? ((pos + src_rel) % d.ring) : (pos + src_rel);
-            copy_plane(d.kc, d.row_bytes_k, src_slot, dst_slot);
-            copy_plane(d.vc, d.row_bytes_v, src_slot, dst_slot);
-            copy_plane(d.kc_s, d.row_bytes_s, src_slot, dst_slot);
-            copy_plane(d.vc_s, d.row_bytes_s, src_slot, dst_slot);
-        }
-        __syncthreads();
-    }
-}
-
-__global__ void __launch_bounds__(256) muse_compact_tree_feat_k(
-    bf16 * __restrict__ feat,
-    size_t feat_dim,
-    const int * __restrict__ path,
-    int m
-) {
-    const size_t nv = (feat_dim * sizeof(bf16)) >> 4;
-    for (int j = 1; j < m; ++j) {
-        const int src_rel = path[j];
-        if (src_rel != j) {
-            const auto * s4 = reinterpret_cast<const uint4 *>(feat + size_t(src_rel) * feat_dim);
-            auto * t4 = reinterpret_cast<uint4 *>(feat + size_t(j) * feat_dim);
-            for (size_t i = size_t(threadIdx.x); i < nv; i += size_t(blockDim.x)) {
-                t4[i] = s4[i];
-            }
-        }
-        __syncthreads();
-    }
-}
-}  // namespace
-
-void compact_tree_kv(const MuseTreeKvDesc * d_descs, int n_layers, const int * d_path, int m, int pos, cudaStream_t s) {
-    if (n_layers > 0 && m > 1) {
-        muse_compact_tree_kv_k<<<unsigned(n_layers), 256, 0, s>>>(d_descs, d_path, m, pos);
-    }
-}
-
-void compact_tree_feat(bf16 * feat, size_t feat_dim, const int * d_path, int m, cudaStream_t s) {
-    if (feat && feat_dim > 0 && m > 1) {
-        muse_compact_tree_feat_k<<<1, 256, 0, s>>>(feat, feat_dim, d_path, m);
-    }
 }
 
 void bf16_to_f32(const bf16 * x, float * y, size_t n, cudaStream_t s) {
