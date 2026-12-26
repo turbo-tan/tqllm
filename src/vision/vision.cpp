@@ -123,6 +123,9 @@ float f16_bits_to_f32(uint16_t b) {
 std::vector<float> host_f32(const GgufFile & f, const std::string & name, size_t expect) {
     const auto it = f.tensors.find(name);
     if (it == f.tensors.end()) throw std::runtime_error("mmproj: missing tensor " + name);
+    uint64_t have = 1;
+    for (const uint64_t d : it->second.ne) have *= d;
+    if (have < expect) throw std::runtime_error("mmproj: tensor " + name + " has " + std::to_string(have) + " values, expected " + std::to_string(expect));
     const auto raw = f.read(it->second);
     std::vector<float> out(expect);
     if (it->second.type == GGML_F32 && raw.size() == expect * 4) std::memcpy(out.data(), raw.data(), raw.size());
@@ -157,13 +160,18 @@ public:
     Qwen3VL(const GgufFile & f, cudaStream_t s) : st(s) {
         if (f.kv.count("clip.projector_type") == 0 || f.kv.at("clip.projector_type").str != "qwen3vl_merger")
             throw std::runtime_error("mmproj: only projector qwen3vl_merger is supported");
-        n_embd = int(f.num("clip.vision.embedding_length"));
-        n_ff = int(f.num("clip.vision.feed_forward_length"));
-        n_layer = int(f.num("clip.vision.block_count"));
-        n_head = int(f.num("clip.vision.attention.head_count"));
-        patch = int(f.num("clip.vision.patch_size"));
-        proj = int(f.num("clip.vision.projection_dim"));
-        merge = int(f.num("clip.vision.spatial_merge_size", 2));
+        auto size = [&](const char * k, uint64_t most, uint64_t fallback = 0) {
+            const uint64_t v = f.count(std::string("clip.vision.") + k, fallback, most);
+            if (v == 0) throw std::runtime_error(std::string("mmproj: clip.vision.") + k + " is missing or 0");
+            return int(v);
+        };
+        n_embd = size("embedding_length", 65536);
+        n_ff = size("feed_forward_length", 262144);
+        n_layer = size("block_count", 1024);
+        n_head = size("attention.head_count", 1024);
+        patch = size("patch_size", 256);
+        proj = size("projection_dim", 65536);
+        merge = size("spatial_merge_size", 256, 2);
         eps = float(f.num("clip.vision.attention.layer_norm_epsilon", 1e-6));
         if (const auto it = f.kv.find("clip.vision.is_deepstack_layers"); it != f.kv.end())
             for (double v : it->second.arr)
@@ -187,6 +195,7 @@ public:
         patch_w = up(w0);
         patch_b = up(host_f32(f, "v.patch_embd.bias", n_embd));
         const auto & pe = f.tensors.at("v.position_embd.weight");
+        if (pe.ne.size() < 2) throw std::runtime_error("mmproj: v.position_embd.weight is not a matrix");
         pos_side = int(std::lround(std::sqrt(double(pe.ne[1]))));
         pos_tab = host_f32(f, "v.position_embd.weight", size_t(n_embd) * pe.ne[1]);
         blk.resize(size_t(n_layer));

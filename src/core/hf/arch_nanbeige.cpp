@@ -16,7 +16,8 @@ void hf_map_nanbeige(const HfFolder & h, GgufFile & f) {
     const std::string A = "nanbeige.";
     auto key = [&](const std::string & k, double v) { f.kv[A + k].num = v; };
     const int L = h.count("num_hidden_layers");
-    const int loops = h.config().get("num_loops") ? h.count("num_loops") : 1;
+    const Json * n_loops = h.config().get("num_loops");
+    const int loops = n_loops && n_loops->kind != Json::Null ? h.count("num_loops") : 1;
     bool skip = false;
     try { skip = h.num("skip_loop_final_norm") != 0; } catch (const std::exception &) {}
     f.kv["general.name"].str = "Nanbeige4";

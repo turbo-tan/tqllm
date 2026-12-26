@@ -96,6 +96,14 @@ int main() {
                "\"num_key_value_heads\":2,\"head_dim\":4,\"vocab_size\":32,\"max_position_embeddings\":4096,\"rope_theta\":10000,\"rms_norm_eps\":1e-05}";
     }
     check(nanbeige_config(hf_open((root / "noloop").string())).loops == 1, "no num_loops: one pass");
+    {
+        std::ifstream in(root / "noloop" / "config.json");
+        std::string cfg((std::istreambuf_iterator<char>(in)), {});
+        cfg.insert(cfg.size() - 1, ",\"num_loops\":null");
+        in.close();
+        std::ofstream(root / "noloop" / "config.json") << cfg;
+    }
+    check(nanbeige_config(hf_open((root / "noloop").string())).loops == 1, "num_loops null: one pass");
 
     GgufFile g = f;
     g.tensors.erase("blk.1.ffn_down.weight");

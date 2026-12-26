@@ -146,6 +146,14 @@ int main() {
               std::memcmp(r.parts[0].data.get(), b.parts[0].data.get(), 64) == 0, "a state file reads back the same blob");
         { std::ofstream t(path, std::ios::binary | std::ios::trunc); t << "TQSTATE1"; }
         try { read_state_blob(path); check(false, "a truncated file throws"); } catch (const std::runtime_error &) {}
+        {   // a part larger than the reader's first piece of memory
+            StateBlob big = blob(43, (size_t(40) << 20) + 3, "", 9);
+            auto * d = static_cast<unsigned char *>(big.parts[0].data.get());
+            for (size_t i = 0; i < big.parts[0].bytes; ++i) d[i] = static_cast<unsigned char>(i * 7 + (i >> 16));
+            write_state_blob(path, big);
+            const StateBlob back = read_state_blob(path);
+            check(back.parts[0].bytes == big.parts[0].bytes && std::memcmp(back.parts[0].data.get(), d, back.parts[0].bytes) == 0, "a 40 MB part reads back the same");
+        }
         std::remove(path.c_str());
         std::string wire;  // the socket form: the same bytes, its size known up front, a ceiling on the reader
         check(encode_state_blob(b, [&](const void * q, size_t n) { wire.append(static_cast<const char *>(q), n); return true; }) && wire.size() == encoded_size(b),

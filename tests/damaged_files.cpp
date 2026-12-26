@@ -189,6 +189,7 @@ int main(int argc, char ** argv) {
     fs::create_directories(dir);
     // counts and ids just large enough to pass the limit above when they are believed
     const uint32_t many = 1u << 27;
+    use_tokenizer(file(tokenizer_file((1u << 21) - 1, (1u << 21) - 2)));  // the largest ids
     refuse("tokenizer file with a token id out of range", read_tokenizer, tokenizer_file(1u << 21));
     refuse("tokenizer file with a special id out of range", read_tokenizer, tokenizer_file(1, 1u << 21));
     refuse("tokenizer file with too many merges", read_tokenizer, tokenizer_file(1, 3, many));
@@ -205,18 +206,28 @@ int main(int argc, char ** argv) {
             put<uint32_t>(n, 4); put<uint64_t>(n, 1); put<uint32_t>(n, 1);
             return n;
         };
-        read_gguf(nested(3));
+        read_gguf(nested(9));
         refuse("GGUF with arrays nested too deep", read_gguf, nested(10));
+    }
+    for (const double v : {-1.0, 0.5, 1e300, 65536.0}) {  // the number of files a model is split into
+        S o = gguf_head(0, 1); str(o, "split.count"); put<uint32_t>(o, 12); put(o, v);
+        refuse("GGUF with split.count " + std::to_string(v), read_gguf, o);
     }
     {   // a state from a file or from a sender that names a large total: tokens that do not follow
         S o = state_file();
         const uint64_t n = many;
-        std::memcpy(&o[8 + 4 + 8 + 4 + 4], &n, 8);  // after magic, version, conversation, turn, positions
-        refuse("state file with too many tokens", read_state, o);
-        refuse("sent state without its tokens", [](const S & b) {
+        const Read sent = [](const S & b) {
             size_t at = 0;
             tqllm::decode_state_blob([&](void * p, size_t k) { if (k > b.size() - at) return false; std::memcpy(p, b.data() + at, k); at += k; return true; }, size_t(4) << 30, "sender");
-        }, o);
+        };
+        sent(o);
+        std::memcpy(&o[8 + 4 + 8 + 4 + 4], &n, 8);  // after magic, version, conversation, turn, positions
+        refuse("state file with too many tokens", read_state, o);
+        refuse("sent state without its tokens", sent, o);
+        o = state_file();
+        std::memcpy(&o[o.size() - 16], &n, 8);  // the size of the last part, before its 8 bytes
+        refuse("state file with a part past its end", read_state, o);
+        refuse("sent state without its last part", sent, o);
     }
     exl3_folder();
     for (const char * bad : {"134217728", "-1", "0.5", "1e300"})

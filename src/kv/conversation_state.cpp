@@ -258,8 +258,19 @@ StateBlob decode_state_blob(const std::function<bool(void *, size_t)> & source, 
         pod(kind); pod(layer); pod(bytes);
         room(size_t(bytes));
         p.kind = StatePart::Kind(kind); p.layer = layer; p.bytes = size_t(bytes);
-        std::shared_ptr<char> d(new char[p.bytes ? p.bytes : 1], std::default_delete<char[]>());
-        read(d.get(), p.bytes);
+        const std::default_delete<char[]> drop;
+        size_t space = std::min<size_t>(p.bytes, size_t(16) << 20);
+        std::shared_ptr<char> d(new char[space ? space : 1], drop);
+        for (size_t at = 0; at < p.bytes;) {  // a part is up to gigabytes: its memory doubles as the bytes arrive
+            if (at == space) {
+                space = std::min(p.bytes, 2 * space);
+                std::shared_ptr<char> more(new char[space], drop);
+                std::memcpy(more.get(), d.get(), at);
+                d = std::move(more);
+            }
+            read(d.get() + at, space - at);
+            at = space;
+        }
         p.data = d;
         b.parts.push_back(std::move(p));
     }
