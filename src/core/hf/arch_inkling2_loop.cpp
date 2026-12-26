@@ -18,13 +18,13 @@ namespace tqllm {
 void hf_map_inkling2_loop(const HfFolder & h, GgufFile & f) {
     const std::string A = "inkling2-loop.";
     auto key = [&](const std::string & k, double v) { f.kv[A + k].num = v; };
-    const int L = int(h.num("num_hidden_layers"));
-    const uint64_t vocab = uint64_t(h.num("vocab_size")), out_vocab = uint64_t(h.num("unpadded_vocab_size"));
-    const int D = int(h.num("hidden_size")), I = int(h.num("intermediate_size"));
+    const int L = h.count("num_hidden_layers");
+    const uint64_t vocab = h.count("vocab_size"), out_vocab = h.count("unpadded_vocab_size");
+    const int D = h.count("hidden_size"), I = h.count("intermediate_size");
     const Json * loop = h.section("loop_config");
     if (!loop) throw std::runtime_error("inkling2-loop: no loop_config");
     auto lk = [&](const char * k) { const Json * v = loop->get(k); if (!v) throw std::runtime_error(std::string("inkling2-loop: loop_config.") + k); return v->num; };
-    const int core0 = int(lk("core_start")), core1 = int(lk("core_end"));
+    const int core0 = hf_whole(lk("core_start"), "core_start"), core1 = hf_whole(lk("core_end"), "core_end");
     const double block = h.num("n_layers_per_attn_res_block");
     f.kv["general.name"].str = "Inkling-2-Mini";
     key("block_count", L);

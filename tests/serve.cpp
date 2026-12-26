@@ -511,6 +511,10 @@ void test_chat_prompt() {
     const auto b6 = tqserve::parse_request(
         R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"reasoning_budget_tokens":50,"reasoning_budget_message":" Time is up."}})", 512, "", true, true);
     check(b6.ok && b6.thinking_budget == 50 && b6.message_set && b6.budget_message == " Time is up.", "budget and message via chat_template_kwargs");
+    for (const char * v : {"-2", "1.5", "2147483648", "1e300"}) {
+        const auto r = tqserve::parse_request(std::string(R"({"messages":[{"role":"user","content":"Hi"}],"thinking_budget":)") + v + "}", 512, "", true, true);
+        check(!r.ok && r.error.find("thinking_budget") != std::string::npos, "a thinking budget outside the range is refused");
+    }
     check(tqserve::trim_incomplete_utf8(std::string("ab\xE2\x82")) == "ab", "half of a 3-byte character is dropped");
     check(tqserve::trim_incomplete_utf8(std::string("ab\xE2\x82\xAC")) == std::string("ab\xE2\x82\xAC"), "a whole character is kept");
     check(tqserve::trim_incomplete_utf8("plain") == "plain", "ascii untouched");

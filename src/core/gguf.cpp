@@ -26,16 +26,26 @@ struct Reader {
         if (!in) throw std::runtime_error("truncated GGUF header");
         return v;
     }
+    // Counts and lengths come from the file: checked against the bytes left before anything of that size is allocated.
+    uint64_t left() {
+        const auto at = in.tellg();
+        in.seekg(0, std::ios::end);
+        const auto end = in.tellg();
+        in.seekg(at);
+        return end > at ? uint64_t(end - at) : 0;
+    }
+    void fits(uint64_t n) { if (n > 65536 && n > left()) throw std::runtime_error("truncated GGUF header"); }
     std::string str() {
         const auto n = get<uint64_t>();
         if (n > (1u << 30)) throw std::runtime_error("bad GGUF string length");
+        fits(n);
         std::string s(n, '\0');
         in.read(s.data(), std::streamsize(n));
         if (!in) throw std::runtime_error("truncated GGUF string");
         return s;
     }
     // Reads a value of GGUF type `t`; numbers go to v.num (or v.arr; exact 64-bit arrays also keep uarr / iarr), strings to v.str (or v.strs).
-    void value(uint32_t t, GgufValue & v, bool in_array = false) {
+    void value(uint32_t t, GgufValue & v, bool in_array = false, int depth = 0) {
         auto push = [&](double x) { in_array ? v.arr.push_back(x) : void(v.num = x); };
         switch (t) {
             case 0: push(get<uint8_t>()); break;
@@ -53,12 +63,14 @@ struct Reader {
                 break;
             }
             case 9: {
+                if (depth > 8) throw std::runtime_error("GGUF arrays nested too deep");  // one call each: a file's nesting must not fill the stack
                 const auto et = get<uint32_t>();
                 const auto n = get<uint64_t>();
+                fits(n);  // an element is at least one byte
                 if (et == 10) v.uarr.reserve(size_t(n));
                 if (et == 11) v.iarr.reserve(size_t(n));
                 if (et <= 7 || (et >= 10 && et <= 12)) v.arr.reserve(size_t(n));
-                for (uint64_t i = 0; i < n; ++i) value(et, v, true);
+                for (uint64_t i = 0; i < n; ++i) value(et, v, true, depth + 1);
                 break;
             }
             case 10: {

@@ -758,6 +758,15 @@ bool HfFolder::has_fitq2_packed(const std::string & module) const {
 std::string HfFolder::architecture() const {
     return hf_root_arch(root_);
 }
+int hf_whole(double v, const std::string & key, int least) {
+    if (!(v >= least && v <= 16777216.0) || v != std::floor(v))
+        throw std::runtime_error("hf: config '" + key + "' must be a whole number from " + std::to_string(least) + " to 16777216");
+    return int(v);
+}
+uint64_t hf_dim(const SafeTensor & t, size_t i) {
+    if (i >= t.shape.size()) throw std::runtime_error("hf: a tensor in " + t.file + " has " + std::to_string(t.shape.size()) + " dimensions, expected at least " + std::to_string(i + 1));
+    return t.shape[i];
+}
 double HfFolder::num(const char * key) const { return need(*cfg_, key).num; }
 const Json * HfFolder::section(const char * key) const {
     const Json * v = cfg_->get(key);
@@ -811,7 +820,7 @@ GgufTensor HfFolder::matrix(const std::string & m, const HfBlockOrder & rows, co
             return base;
         }
         const auto & w = at(m + ".weight");
-        return values(m + ".weight", type_of(w), {w.shape[0], w.shape[1]}, nullptr, rows);
+        return values(m + ".weight", type_of(w), {hf_dim(w, 0), hf_dim(w, 1)}, nullptr, rows);
     }
     for (const HfBlockOrder * o : {&rows, &cols})
         if (!o->order.empty() && (o->block % 128 || o->offset % 128))
@@ -1285,6 +1294,7 @@ bool post_processor_adds_bos(const Json * pp, const std::string & bos_str) {
 }
 
 void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, const fitq::File * fitq) const {
+    if (vocab > (uint64_t(1) << 24)) throw std::runtime_error("hf: invalid vocab_size " + std::to_string(vocab));  // sizes the tables below
     auto read = [&](const char * name) { return hf_read_sidecar(dir_, fitq, name); };
     std::vector<std::string> tokens(vocab);
     std::vector<double> types(vocab, 5);  // unused
@@ -1299,10 +1309,11 @@ void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, 
         const Json t = Parser(tj).parse();
         c = Parser(cj).parse();
         for (const auto & [piece, id] : need(need(t, "model"), "vocab").obj)
-            if (size_t(id.num) < vocab) { tokens[size_t(id.num)] = piece; types[size_t(id.num)] = 1; }
+            if (id.num >= 0 && id.num < double(vocab)) { tokens[size_t(id.num)] = piece; types[size_t(id.num)] = 1; }
         for (const auto & a : need(t, "added_tokens").arr) {
-            const size_t i = size_t(need(a, "id").num);
-            if (i >= vocab) continue;
+            const double id = need(a, "id").num;
+            if (!(id >= 0 && id < double(vocab))) continue;
+            const size_t i = size_t(id);
             tokens[i] = need(a, "content").str;
             const Json * sp = a.get("special");
             types[i] = sp && sp->kind == Json::Bool && sp->num != 0 ? 3 : 4;  // control : user-defined
@@ -1626,7 +1637,7 @@ GgufTensor HfFolder::nvfp4_experts(const std::string & m, uint64_t row0, uint64_
     const SafeTensor w = at(m), sc = at(m + "_scale"), amax = at(m + "_amax"), den = at(m + "_outer_scale_denominator");
     if (w.dtype != "U8" || sc.dtype != "F8_E4M3" || amax.dtype != "F32" || den.dtype != "F32" || den.bytes != 4)
         throw std::runtime_error("hf: " + m + " is not a modelopt NVFP4 expert stack");
-    const ExpertRows r = expert_rows(w, w.shape[2] * 2, row0, stride, nrows, m);
+    const ExpertRows r = expert_rows(w, hf_dim(w, 2) * 2, row0, stride, nrows, m);
     if (r.cols % 128 || sc.shape.size() != 3 || sc.shape[2] * 16 != r.cols || sc.shape[1] != r.rows || amax.bytes != r.experts * 4)
         throw std::runtime_error("hf: " + m + " NVFP4 scale shapes");
     const uint64_t nb = r.cols / 128, per = r.nrows * nb * 76;
@@ -1658,7 +1669,7 @@ GgufTensor HfFolder::nvfp4_experts(const std::string & m, uint64_t row0, uint64_
 GgufTensor HfFolder::mxfp8_experts(const std::string & m, uint64_t row0, uint64_t stride, uint64_t nrows) const {
     const SafeTensor w = at(m), sc = at(m + "_scale");
     if (w.dtype != "F8_E4M3" || sc.dtype != "U8") throw std::runtime_error("hf: " + m + " is not an MXFP8 expert stack");
-    const ExpertRows r = expert_rows(w, w.shape[2], row0, stride, nrows, m);
+    const ExpertRows r = expert_rows(w, hf_dim(w, 2), row0, stride, nrows, m);
     if (r.cols % 32 || sc.shape.size() != 3 || sc.shape[1] != r.rows || sc.shape[2] * 32 != r.cols)
         throw std::runtime_error("hf: " + m + " MXFP8 scale shapes (one E8M0 per 32 along a row)");
     const uint64_t rb = r.cols + r.cols / 32, per = r.nrows * rb;

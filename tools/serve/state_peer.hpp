@@ -91,9 +91,9 @@ inline StateFetch fetch_state(const Peer & owner, const std::vector<uint32_t> & 
         try { return std::stod(head.substr(p + std::strlen(name))); } catch (...) { return -1; }
     };
     const double length = field("Content-Length: "), positions = field("X-Tqllm-State-Positions: "), conv = field("X-Tqllm-State-Conv: ");
-    if (length <= 0 || positions <= 0) { r.why = "owner's answer names no size / positions"; return r; }
-    r.bytes = size_t(length); r.positions = uint32_t(positions); r.owner_conv = conv > 0 ? uint64_t(conv) : 0;
-    if (r.bytes > kStateFetchMax) { r.why = "state of " + std::to_string(r.bytes) + " bytes is above the fetch ceiling"; return r; }
+    if (!(length > 0) || !(positions > 0)) { r.why = "owner's answer names no size / positions"; return r; }
+    if (length > double(kStateFetchMax) || positions > 4294967295.0) { r.why = "owner names a state above the fetch ceiling"; return r; }
+    r.bytes = size_t(length); r.positions = uint32_t(positions); r.owner_conv = conv > 0 && conv < 9007199254740992.0 ? uint64_t(conv) : 0;
     if (!decide(r.positions, r.bytes)) { r.why = "prefill is cheaper"; return r; }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000 + int64_t(r.bytes / (200u << 20)) * 1000);
     size_t taken = 0;

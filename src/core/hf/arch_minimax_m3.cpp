@@ -10,8 +10,8 @@ namespace tqllm {
 void hf_map_minimax_m3(const HfFolder & h, GgufFile & f) {
     const std::string A = "minimax-m3.";
     auto key = [&](const std::string & k, double v) { f.kv[A + k].num = v; };
-    const int L = int(h.num("num_hidden_layers"));
-    const uint64_t E = uint64_t(h.num("num_local_experts")), vocab = uint64_t(h.num("vocab_size"));
+    const int L = h.count("num_hidden_layers");
+    const uint64_t E = h.count("num_local_experts"), vocab = h.count("vocab_size");
     f.kv["general.name"].str = "MiniMax-M3.1-Flash";
     key("block_count", L);
     key("context_length", h.num("max_position_embeddings"));

@@ -31,6 +31,11 @@ struct V2Packed;
 // blocks of `block` rows (or columns) after `offset` in a new order: block j of the result is the stored block order[j]
 struct HfBlockOrder { std::vector<uint32_t> order; uint64_t block = 0, offset = 0; };
 
+// A size, count or index of a config file as an integer; anything but a whole number from `least` to 2^24 is refused.
+int hf_whole(double v, const std::string & key, int least = 0);
+// Dimension i of a stored tensor; a tensor with fewer dimensions is refused.
+uint64_t hf_dim(const SafeTensor & t, size_t i);
+
 class HfFolder {
 public:
     explicit HfFolder(const std::string & path, const fitq::File * fitq = nullptr);
@@ -42,6 +47,7 @@ public:
     const Json & config() const { return *cfg_; }  // text_config of a multimodal checkpoint, else the root
     std::string architecture() const;              // architectures[0]
     double num(const char * key) const;            // a number of config(); throws when missing
+    int count(const char * key, int least = 0) const { return hf_whole(num(key), key, least); }  // a size or count of config()
     const Json * section(const char * key) const;  // an object of config(), or nullptr
     bool has(const std::string & tensor) const { return index_.count(tensor) != 0; }
     bool has_fitq2_packed(const std::string & module) const;

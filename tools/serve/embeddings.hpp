@@ -47,7 +47,7 @@ inline EmbedRequest parse_embed_request(const std::string & body) {
         r.base64 = f->str == "base64";
     }
     if (const auto * dm = in.get("dimensions")) {
-        if (dm->kind != tqllm::Json::Number || dm->num < 1 || dm->num != std::floor(dm->num)) { r.error = "\"dimensions\" must be a positive integer"; return r; }
+        if (dm->kind != tqllm::Json::Number || !(dm->num >= 1 && dm->num <= 2147483647.0) || dm->num != std::floor(dm->num)) { r.error = "\"dimensions\" must be a positive integer"; return r; }
         r.dimensions = long(dm->num);
     }
     const auto * x = in.get("input");

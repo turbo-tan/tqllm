@@ -17,7 +17,19 @@
 namespace tqllm {
 namespace {
 template<class T> T read(std::istream & in) { T x{}; in.read(reinterpret_cast<char *>(&x), sizeof(x)); if (!in) throw std::runtime_error("truncated tokenizer data"); return x; }
-std::string read_string(std::istream & in, uint32_t n) { std::string s(n, '\0'); in.read(s.data(), n); if (!in) throw std::runtime_error("truncated tokenizer string"); return s; }
+// Counts, lengths and ids come from the file: checked before anything of that size is allocated.
+void fits(std::istream & in, uint64_t bytes) {
+    const auto at = in.tellg(); in.seekg(0, std::ios::end); const auto end = in.tellg(); in.seekg(at);
+    if (end < at || bytes > uint64_t(end - at)) throw std::runtime_error("truncated tokenizer data");
+}
+uint32_t read_token_id(std::istream & in) {
+    const auto id = read<uint32_t>(in);
+    if (id >= (1u << 21)) throw std::runtime_error("tokenizer file: token id " + std::to_string(id) + " is out of range");
+    return id;
+}
+// A token id of GGUF metadata (kept as a double); anything that is no id means "none".
+uint32_t metadata_id(double v) { return v >= 0 && v < 4294967295.0 ? uint32_t(v) : UINT32_MAX; }
+std::string read_string(std::istream & in, uint32_t n) { if (n > 65536) fits(in, n); std::string s(n, '\0'); in.read(s.data(), n); if (!in) throw std::runtime_error("truncated tokenizer string"); return s; }
 std::string read_u16_string(std::istream & in) { return read_string(in, read<uint16_t>(in)); }
 void append_utf8(std::string & out, uint32_t cp) {
     if (cp <= 0x7f) out.push_back(char(cp));
@@ -66,11 +78,11 @@ void Tokenizer::load(const std::string & path) {
     eos_id_ = read<uint32_t>(in);
     id_to_piece_.clear(); piece_to_id_.clear(); special_to_id_.clear(); user_specials_.clear(); merges_.clear(); merge_rank_.clear();
     id_to_piece_.resize(300000);
-    for (uint32_t i = 0; i < nv; ++i) { auto id=read<uint32_t>(in); auto s=read_u16_string(in); if (id>=id_to_piece_.size()) id_to_piece_.resize(id+1); id_to_piece_[id]=s; piece_to_id_.emplace(std::move(s),id); }
-    merges_.reserve(nm);
+    for (uint32_t i = 0; i < nv; ++i) { auto id=read_token_id(in); auto s=read_u16_string(in); if (id>=id_to_piece_.size()) id_to_piece_.resize(id+1); id_to_piece_[id]=s; piece_to_id_.emplace(std::move(s),id); }
+    fits(in, uint64_t(nm) * 4); merges_.reserve(nm);
     for (uint32_t i = 0; i < nm; ++i) { auto a=read_u16_string(in), b=read_u16_string(in); const auto rank=static_cast<uint32_t>(i); merge_rank_.emplace(a+char(0)+b,rank); merges_.emplace_back(std::move(a),std::move(b)); }
-    for (uint32_t i = 0; i < ns; ++i) { auto id=read<uint32_t>(in); auto s=read_u16_string(in); if (!s.empty()) special_to_id_.emplace(std::move(s),id); }  // an empty special would match everywhere and stop encode() advancing
-    const auto nr=read<uint32_t>(in); unicode_ranges_.clear(); unicode_ranges_.reserve(nr);
+    for (uint32_t i = 0; i < ns; ++i) { auto id=read_token_id(in); auto s=read_u16_string(in); if (!s.empty()) special_to_id_.emplace(std::move(s),id); }  // an empty special would match everywhere and stop encode() advancing
+    const auto nr=read<uint32_t>(in); unicode_ranges_.clear(); fits(in, uint64_t(nr) * 9); unicode_ranges_.reserve(nr);
     for (uint32_t i=0;i<nr;++i) { const auto a=read<uint32_t>(in); const auto b=read<uint32_t>(in); const auto m=read<uint8_t>(in); unicode_ranges_.emplace_back(a,b,m); }
     const auto regex_len=read<uint32_t>(in); marks_in_letters_=read_string(in,regex_len).find("\\p{M}")!=std::string::npos;
     o200k_ = false; tekken_ = false; tekken_num3_ = false; digits3_ = false; spm_ = false; spm_bpe_ = false; deepseek3_ = false; ignore_merges_ = false; tiktoken_ranks_ = false;
@@ -108,7 +120,7 @@ void Tokenizer::load_gguf(const std::string & path) {
     id_to_piece_.resize(std::max<size_t>(300000, tokens.size()));
     // token_type: 1 normal, 3 control, 4 user-defined (both matched atomically, as HF added tokens), 5 unused padding
     for (size_t i = 0; i < tokens.size(); ++i) {
-        const int t = int(types[i]);
+        const int t = types[i] >= 0 && types[i] <= 6 ? int(types[i]) : 0;
         if (t == 1 || (is_gemma4 && t == 6)) { id_to_piece_[i] = tokens[i]; piece_to_id_.emplace(tokens[i], uint32_t(i)); }
         else if ((t == 3 || t == 4) && !tokens[i].empty()) special_to_id_.emplace(tokens[i], uint32_t(i));  // an empty one would match everywhere
         if (t == 4 && !tokens[i].empty()) user_specials_.push_back(tokens[i]);
@@ -122,11 +134,11 @@ void Tokenizer::load_gguf(const std::string & path) {
     }
     eot_id_ = eom_id_ = bos_id_ = UINT32_MAX;
     add_bos_ = false;
-    eos_id_ = uint32_t(g.num("tokenizer.ggml.eos_token_id"));
-    if (g.has("tokenizer.ggml.eot_token_id")) eot_id_ = uint32_t(g.num("tokenizer.ggml.eot_token_id"));
+    eos_id_ = metadata_id(g.num("tokenizer.ggml.eos_token_id"));
+    if (g.has("tokenizer.ggml.eot_token_id")) eot_id_ = metadata_id(g.num("tokenizer.ggml.eot_token_id"));
     else if (is_gemma4) { const auto it = special_to_id_.find("<turn|>"); if (it != special_to_id_.end()) eot_id_ = it->second; }
-    if (g.has("tokenizer.ggml.eom_token_id")) eom_id_ = uint32_t(g.num("tokenizer.ggml.eom_token_id"));
-    if (g.has("tokenizer.ggml.bos_token_id")) bos_id_ = uint32_t(g.num("tokenizer.ggml.bos_token_id"));
+    if (g.has("tokenizer.ggml.eom_token_id")) eom_id_ = metadata_id(g.num("tokenizer.ggml.eom_token_id"));
+    if (g.has("tokenizer.ggml.bos_token_id")) bos_id_ = metadata_id(g.num("tokenizer.ggml.bos_token_id"));
     if (g.has("tokenizer.ggml.add_bos_token")) add_bos_ = g.num("tokenizer.ggml.add_bos_token") != 0;
     else if (is_tekken_pre) add_bos_ = true;
     unicode_ranges_.assign(std::begin(ranges), std::end(ranges));

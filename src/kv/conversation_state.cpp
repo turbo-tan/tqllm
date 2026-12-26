@@ -218,12 +218,23 @@ bool encode_state_blob(const StateBlob & b, const std::function<bool(const void 
 
 StateBlob decode_state_blob(const std::function<bool(void *, size_t)> & source, size_t max_bytes, const std::string & where) {
     size_t used = 0;
+    auto room = [&](size_t n) {  // before anything of a size from the sender is allocated
+        if (n > max_bytes - used) throw std::runtime_error(where + ": larger than the " + std::to_string(max_bytes) + "-byte ceiling");
+    };
     auto read = [&](void * p, size_t n) {
-        if ((used += n) > max_bytes) throw std::runtime_error(where + ": larger than the " + std::to_string(max_bytes) + "-byte ceiling");
+        room(n); used += n;
         if (n && !source(p, n)) throw std::runtime_error(where + ": truncated");
     };
     auto pod = [&](auto & v) { read(&v, sizeof v); };
-    auto str = [&](std::string & s) { uint64_t n = 0; pod(n); if (n > (uint64_t(1) << 32)) throw std::runtime_error(where + ": corrupt string length"); s.resize(size_t(n)); read(s.data(), size_t(n)); };
+    // The sender names the count and the total: memory grows with the bytes that arrive, a step at a time.
+    auto grow = [&](auto & v, uint64_t n, size_t width) {
+        room(size_t(n) * width);
+        for (size_t at = 0, step; at < n; at += step) {
+            step = std::min<size_t>(size_t(n) - at, size_t(1) << 20);
+            v.resize(at + step); read(v.data() + at, step * width);
+        }
+    };
+    auto str = [&](std::string & s) { uint64_t n = 0; pod(n); if (n > (uint64_t(1) << 32)) throw std::runtime_error(where + ": corrupt string length"); grow(s, n, 1); };
     char magic[8]{}; read(magic, sizeof magic);
     if (std::memcmp(magic, kMagic, sizeof magic)) throw std::runtime_error(where + ": not a state file");
     uint32_t v = 0; pod(v);
@@ -232,12 +243,12 @@ StateBlob decode_state_blob(const std::function<bool(void *, size_t)> & source, 
     pod(b.meta.conv); pod(b.meta.turn); pod(b.meta.positions);
     uint64_t nt = 0; pod(nt);
     if (nt > (uint64_t(1) << 31)) throw std::runtime_error(where + ": corrupt token count");
-    b.meta.tokens.resize(size_t(nt)); read(b.meta.tokens.data(), size_t(nt) * 4);
+    grow(b.meta.tokens, nt, 4);
     str(b.meta.layout); str(b.meta.entity);
     if (v >= 2) {
         uint64_t ni = 0; pod(ni);
         if (ni > (uint64_t(1) << 20)) throw std::runtime_error(where + ": corrupt image count");
-        b.meta.images.resize(size_t(ni));
+        room(size_t(ni) * 24); b.meta.images.resize(size_t(ni));
         for (auto & im : b.meta.images) { pod(im.at); pod(im.count); pod(im.nx); pod(im.ny); pod(im.key); }
     }
     uint64_t np = 0; pod(np);
@@ -245,7 +256,7 @@ StateBlob decode_state_blob(const std::function<bool(void *, size_t)> & source, 
     for (uint64_t i = 0; i < np; ++i) {
         StatePart p; uint8_t kind = 0; int32_t layer = 0; uint64_t bytes = 0;
         pod(kind); pod(layer); pod(bytes);
-        if (bytes > max_bytes) throw std::runtime_error(where + ": part " + std::to_string(i) + " larger than the ceiling");
+        room(size_t(bytes));
         p.kind = StatePart::Kind(kind); p.layer = layer; p.bytes = size_t(bytes);
         std::shared_ptr<char> d(new char[p.bytes ? p.bytes : 1], std::default_delete<char[]>());
         read(d.get(), p.bytes);
@@ -265,7 +276,8 @@ void write_state_blob(const std::string & path, const StateBlob & b) {
 StateBlob read_state_blob(const std::string & path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("conversation state file " + path + ": cannot open");
-    return decode_state_blob([&](void * p, size_t n) { f.read(static_cast<char *>(p), std::streamsize(n)); return bool(f); }, SIZE_MAX,
+    f.seekg(0, std::ios::end); const auto size = f.tellg(); f.seekg(0);
+    return decode_state_blob([&](void * p, size_t n) { f.read(static_cast<char *>(p), std::streamsize(n)); return bool(f); }, size < 0 ? 0 : size_t(size),
                              "conversation state file " + path);
 }
 
