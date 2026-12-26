@@ -12,6 +12,7 @@
 #include "tqueue.hpp"
 #include "expert_prediction.hpp"
 #include "host_expert_tier.hpp"
+#include "pinned_host_cuda.hpp"
 #include <deque>
 #include <cstdio>
 #include <algorithm>
