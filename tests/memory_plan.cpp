@@ -176,6 +176,9 @@ int main() {
         check(moved(98304, 122880, 65536) == 122880 - 65536, "kv room: far short -> the missing rows only");
         check(moved(0, 24576, 8192) == 0 && kv_chunk_host_pages(98304, 122880, 0, 0, pg) == 0 && kv_chunk_host_pages(98304, 122880, 0, row, 0) == 0,
               "kv room: nothing written, or no pages -> nothing moves");
+        // read buffers refused during the prompt are asked for again only when this prompt moved pages between two chunks
+        check(!kv_gather_asks_again(size_t(616) << 20, false) && kv_gather_asks_again(size_t(616) << 20, true) && !kv_gather_asks_again(0, true),
+              "a refused K/V read buffer is retried only after a move inside the prompt");
         // a 250K prompt in chunks of 24576 on a card for 100000 rows: the device never holds more than its pages, each page
         // moves once, in all what the request is short of; the short pieces after a move (< 1 page) move nothing
         size_t host = 0, most_dev = 0; int moves = 0, small_moves = 0;

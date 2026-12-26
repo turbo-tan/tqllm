@@ -102,6 +102,10 @@ inline size_t kv_chunk_host_pages(size_t written_rows, size_t rows_end, size_t d
     const size_t end = pages(std::max(written_rows, rows_end)), dev = pages(device_rows);
     return std::min(written_rows * row_bytes / page, end > dev ? end - dev : 0);
 }
+// After the prompt a layer asks again for a K/V read buffer that did not fit during it, only when pages moved between two
+// chunks (kv_chunk_host_pages: the buffers were asked for while the chunks held the memory). Else the refusal stands: asking
+// again took 290 MB from the bank refill, and the reply after it ran out of memory (two slots, 16 GB, 45K prompt).
+inline bool kv_gather_asks_again(size_t freed, bool moved_mid_prompt) { return freed > 0 && moved_mid_prompt; }
 // Where the next page of an attention K/V buffer goes (#241): on the device while the buffer's device pages stay within
 // the share the memory plan gave it (the decode tail its keep was sized for), else pinned host memory. No free-memory
 // floor: the plan already kept the share free beside the banks, and a page the device cannot map falls back to the host
