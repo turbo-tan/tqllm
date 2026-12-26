@@ -5,6 +5,7 @@
 #include "ds41_kernels.cuh"
 #include "gguf.hpp"
 #include "graph_capture.hpp"
+#include "int8_gemm.cuh"
 #include "moe_common.cuh"
 #include "quant_kernels.cuh"
 #include "u4h_grouped_f32.hpp"
@@ -1036,11 +1037,49 @@ void test_mqa_tc_h32_ckv_f16_and_fused_fp8() {
     if (!tqllm_cuda::ds41_dequant_ckv_fp4_to_f16(d_ckv4, d_ckv_h, 0, 17, D, nullptr) ||
         !tqllm_cuda::ds41_dequant_ckv_fp4_to_f16(d_ckv4, d_ckv_h, 17, n_ckv - 17, D, nullptr))
         throw std::runtime_error("ds41_dequant_ckv_fp4_to_f16 returned false");
+    // Independent ground truth for CKV FP4->FP16 dequantization vs ds41_fp4_round(d_ckv_f).
+    {
+        tqllm_cuda::ds41_fp4_round(d_ckv_f, n_ckv, D, 16, true, nullptr);
+        check(cudaDeviceSynchronize());
+        std::vector<float> ckv_ref(h_ckv.size());
+        std::vector<uint16_t> ckv_h_bits(h_ckv.size());
+        check(cudaMemcpy(ckv_ref.data(), d_ckv_f, ckv_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(ckv_h_bits.data(), d_ckv_h, ckv_h_bits.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < ckv_ref.size(); ++i) {
+            const float got = __half2float(__ushort_as_half(ckv_h_bits[i]));
+            if (!std::isfinite(got) || std::fabs(got - ckv_ref[i]) > 1e-4f)
+                throw std::runtime_error("ds41_dequant_ckv_fp4_to_f16 mismatch vs ds41_fp4_round");
+        }
+    }
 
     if (!tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q, d_s, d_swa_h, d_ckv4, d_ids, d_cnt, d_ref_f,
                                              nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, true,
                                              true, true, d_ckv_h))
         throw std::runtime_error("ds41_sparse_attn_mqa_tc (ckv_f16) returned false");
+    // Independent ground truth for H32 F32 output vs Dual-FP16 reference (fast_fp16=false).
+    {
+        std::vector<float> f_h32(h_q.size()), f_dual_h(h_q.size());
+        check(cudaMemcpy(f_h32.data(), d_ref_f, f_h32.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        float *d_dual_o = nullptr;
+        check(cudaMalloc(&d_dual_o, h_q.size() * sizeof(float)));
+        if (!tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q, d_s, d_swa_h, d_ckv4, d_ids, d_cnt, d_dual_o,
+                                                 nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, true,
+                                                 true, false, nullptr))
+            throw std::runtime_error("ds41_sparse_attn_mqa_tc (dual swa_fp16 ground truth) returned false");
+        check(cudaDeviceSynchronize());
+        check(cudaMemcpy(f_dual_h.data(), d_dual_o, f_dual_h.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaFree(d_dual_o));
+        double e2 = 0.0, r2 = 0.0;
+        for (size_t i = 0; i < f_h32.size(); ++i) {
+            const double d = double(f_h32[i]) - double(f_dual_h[i]);
+            e2 += d * d;
+            r2 += double(f_dual_h[i]) * double(f_dual_h[i]);
+            if (!std::isfinite(f_h32[i]) || std::fabs(d) > 3e-3)
+                throw std::runtime_error("h32 F32 max_abs mismatch vs Dual-FP16 reference");
+        }
+        if (std::sqrt(e2 / std::max(r2, 1e-12)) > 2e-3)
+            throw std::runtime_error("h32 F32 rel_rms mismatch vs Dual-FP16 reference");
+    }
     tqllm_cuda::ds41_rope_tail(d_ref_f, nh, D, rd, d_freqs, pos0, 1, true, T, nullptr, nullptr, 0);
     tqllm_cuda::ds41_fp8_round_to_half(d_ref_f, d_ref_h, T * nh, D, nullptr);
 
@@ -1063,13 +1102,9 @@ void test_mqa_tc_h32_ckv_f16_and_fused_fp8() {
     check(cudaMemcpy(bref.data(), d_ref_h, bref.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
     if (b0 != b1) throw std::runtime_error("h32 fused fp8 ckv_f16 != inline fp4");
     for (size_t i = 0; i < b1.size(); ++i) {
-        if (b1[i] != bref[i]) {
-            __half h1, hr;
-            std::memcpy(&h1, &b1[i], 2);
-            std::memcpy(&hr, &bref[i], 2);
-            if (std::fabs(__half2float(h1) - __half2float(hr)) > 1e-4f)
-                throw std::runtime_error("h32 fused fp8 mismatch vs reference");
-        }
+        if (b1[i] != bref[i] &&
+            std::fabs(__half2float(__ushort_as_half(b1[i])) - __half2float(__ushort_as_half(bref[i]))) > 1e-4f)
+            throw std::runtime_error("h32 fused fp8 mismatch vs reference");
     }
     // fast_fp16=true with swa_fp16=false falls through cleanly to Dual-FP16 k_mqa_tc_512<false> (ignores ckv_f16).
     if (tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q, d_s, d_swa_f, nullptr, d_ids, d_cnt, d_ref_f,
@@ -1096,6 +1131,228 @@ void test_mqa_tc_h32_ckv_f16_and_fused_fp8() {
     check(cudaDeviceSynchronize());
     check(cudaMemcpy(f_dual.data(), d_ref_f, f_dual.size() * sizeof(float), cudaMemcpyDeviceToHost));
     if (f_fast != f_dual) throw std::runtime_error("fast_fp16=true + swa_fp16=false did not match Dual-FP16 bitwise");
+
+    // Fused FP16-Q forward RoPE + MQA + inverse RoPE + E4M3FN -> FP16 (q16_fp8) and -> Grouped INT8 (q16_i8).
+    {
+        constexpr int o_groups = nh / 8;
+        constexpr int grp_w = 8 * D;
+        float *d_q_rot = nullptr, *d_sx0 = nullptr, *d_sx1 = nullptr, *d_sx_ref = nullptr;
+        __half *d_qh = nullptr, *d_qh_big = nullptr;
+        int8_t *d_x8_0 = nullptr, *d_x8_1 = nullptr, *d_x8_ref = nullptr;
+        check(cudaMalloc(&d_q_rot, h_q.size() * sizeof(float)));
+        check(cudaMalloc(&d_qh, h_q.size() * sizeof(__half)));
+        check(cudaMalloc(&d_qh_big, h_q.size() * sizeof(__half)));
+        check(cudaMalloc(&d_x8_0, h_q.size()));
+        check(cudaMalloc(&d_x8_1, h_q.size()));
+        check(cudaMalloc(&d_x8_ref, h_q.size()));
+        check(cudaMalloc(&d_sx0, size_t(o_groups) * T * sizeof(float)));
+        check(cudaMalloc(&d_sx1, size_t(o_groups) * T * sizeof(float)));
+        check(cudaMalloc(&d_sx_ref, size_t(o_groups) * T * sizeof(float)));
+
+        // 1) Exact bitwise parity of fused forward RoPE: FP16-representable Q rotated in-kernel vs ds41_rope_tail.
+        tqllm_cuda::common::f32_to_half(d_q, d_qh, int(h_q.size()), nullptr);
+        tqllm_cuda::common::half_to_f32(d_qh, d_q_rot, int64_t(h_q.size()), nullptr);
+        tqllm_cuda::ds41_rope_tail(d_q_rot, nh, D, rd, d_freqs, pos0, 1, false, T, nullptr, nullptr, 0);
+
+        if (!tqllm_cuda::ds41_sparse_attn_mqa_tc_f16_fp8(d_q_rot, d_s, d_swa_h, d_ckv4, d_ckv_h, d_ids, d_cnt, d_ref_h,
+                                                         d_freqs, nh, D, rd, win, ring_cap, pos0, max_topk, scale, true,
+                                                         T, nullptr, true, true))
+            throw std::runtime_error("ds41_sparse_attn_mqa_tc_f16_fp8 (rotated FP16-Q ref) returned false");
+        if (!tqllm_cuda::ds41_sparse_attn_mqa_tc_q16_fp8(d_qh, d_s, d_swa_h, d_ckv4, nullptr, d_ids, d_cnt, d_out_h0,
+                                                         d_freqs, nh, D, rd, win, ring_cap, pos0, max_topk, scale, true,
+                                                         T, nullptr, true, true) ||
+            !tqllm_cuda::ds41_sparse_attn_mqa_tc_q16_fp8(d_qh, d_s, d_swa_h, d_ckv4, d_ckv_h, d_ids, d_cnt, d_out_h1,
+                                                         d_freqs, nh, D, rd, win, ring_cap, pos0, max_topk, scale, true,
+                                                         T, nullptr, true, true))
+            throw std::runtime_error("ds41_sparse_attn_mqa_tc_q16_fp8 returned false");
+        if (!tqllm_cuda::ds41_sparse_attn_mqa_tc_q16_i8(d_qh, d_s, d_swa_h, d_ckv4, nullptr, d_ids, d_cnt, d_x8_0, d_sx0,
+                                                        d_freqs, nh, D, rd, o_groups, win, ring_cap, pos0, max_topk,
+                                                        scale, true, T, nullptr, true, true) ||
+            !tqllm_cuda::ds41_sparse_attn_mqa_tc_q16_i8(d_qh, d_s, d_swa_h, d_ckv4, d_ckv_h, d_ids, d_cnt, d_x8_1, d_sx1,
+                                                        d_freqs, nh, D, rd, o_groups, win, ring_cap, pos0, max_topk,
+                                                        scale, true, T, nullptr, true, true))
+            throw std::runtime_error("ds41_sparse_attn_mqa_tc_q16_i8 returned false");
+        tqllm_cuda::int8_quant_grouped_rows(d_out_h1, T, o_groups, grp_w, d_x8_ref, d_sx_ref, nullptr);
+        check(cudaDeviceSynchronize());
+
+        check(cudaMemcpy(b0.data(), d_out_h0, b0.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(b1.data(), d_out_h1, b1.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(bref.data(), d_ref_h, bref.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        if (b0 != b1) throw std::runtime_error("q16_fp8 ckv_f16 != inline fp4");
+        if (b1 != bref) throw std::runtime_error("q16_fp8 fused forward RoPE must match ds41_rope_tail + f16_fp8 bitwise");
+
+        // 2) Full FP32 Q rounded to FP16 pre-RoPE vs post-RoPE: bounded E4M3FN boundary crossings.
+        check(cudaMemcpy(d_q_rot, d_q, h_q.size() * sizeof(float), cudaMemcpyDeviceToDevice));
+        tqllm_cuda::ds41_rope_tail(d_q_rot, nh, D, rd, d_freqs, pos0, 1, false, T, nullptr, nullptr, 0);
+        if (!tqllm_cuda::ds41_sparse_attn_mqa_tc_f16_fp8(d_q_rot, d_s, d_swa_h, d_ckv4, d_ckv_h, d_ids, d_cnt, d_ref_h,
+                                                         d_freqs, nh, D, rd, win, ring_cap, pos0, max_topk, scale, true,
+                                                         T, nullptr, true, true))
+            throw std::runtime_error("ds41_sparse_attn_mqa_tc_f16_fp8 (rotated FP32-Q ref) returned false");
+        check(cudaDeviceSynchronize());
+        check(cudaMemcpy(bref.data(), d_ref_h, bref.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        double err2 = 0.0, ref2 = 0.0;
+        size_t ndiff = 0;
+        for (size_t i = 0; i < b1.size(); ++i) {
+            if (b1[i] != bref[i]) ++ndiff;
+            const float f1 = __half2float(__ushort_as_half(b1[i]));
+            const float fr = __half2float(__ushort_as_half(bref[i]));
+            const double d = double(f1) - double(fr);
+            err2 += d * d;
+            ref2 += double(fr) * double(fr);
+        }
+        if (std::sqrt(err2 / std::max(ref2, 1e-12)) > 5e-3 || ndiff * 50u > b1.size())
+            throw std::runtime_error("q16_fp8 relative RMS mismatch vs FP32 pre-RoPE f16_fp8");
+
+        std::vector<int8_t> vx0(h_q.size()), vx1(h_q.size()), vxref(h_q.size());
+        std::vector<float> vs0(size_t(o_groups) * T), vs1(size_t(o_groups) * T), vsref(size_t(o_groups) * T);
+        check(cudaMemcpy(vx0.data(), d_x8_0, vx0.size(), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(vx1.data(), d_x8_1, vx1.size(), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(vxref.data(), d_x8_ref, vxref.size(), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(vs0.data(), d_sx0, vs0.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(vs1.data(), d_sx1, vs1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(vsref.data(), d_sx_ref, vsref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        if (vx0 != vx1 || vs0 != vs1) throw std::runtime_error("q16_i8 ckv_f16 != inline fp4");
+        if (vx1 != vxref || vs1 != vsref) throw std::runtime_error("q16_i8 must match q16_fp8 + int8_quant_grouped_rows bitwise");
+
+        // 3) SWA-only (has_ckv=false, null compressed pointers) + exact tile boundaries (total=1, 16, 32) + topk=0.
+        auto check_q16_i8_eq_fp8 = [&](int pos_c, int win_c, bool has_ckv_c, int max_tk_c,
+                                       const int * ids_c, const int * cnt_c, const char * tag) {
+            if (!tqllm_cuda::ds41_sparse_attn_mqa_tc_q16_fp8(d_qh, d_s, d_swa_h, has_ckv_c ? d_ckv4 : nullptr,
+                                                             has_ckv_c ? d_ckv_h : nullptr, ids_c, cnt_c, d_out_h1,
+                                                             d_freqs, nh, D, rd, win_c, ring_cap, pos_c, max_tk_c,
+                                                             scale, has_ckv_c, T, nullptr, true, true) ||
+                !tqllm_cuda::ds41_sparse_attn_mqa_tc_q16_i8(d_qh, d_s, d_swa_h, has_ckv_c ? d_ckv4 : nullptr,
+                                                            has_ckv_c ? d_ckv_h : nullptr, ids_c, cnt_c, d_x8_1, d_sx1,
+                                                            d_freqs, nh, D, rd, o_groups, win_c, ring_cap, pos_c,
+                                                            max_tk_c, scale, has_ckv_c, T, nullptr, true, true))
+                throw std::runtime_error(std::string("q16 edge case returned false: ") + tag);
+            tqllm_cuda::int8_quant_grouped_rows(d_out_h1, T, o_groups, grp_w, d_x8_ref, d_sx_ref, nullptr);
+            check(cudaDeviceSynchronize());
+            check(cudaMemcpy(vx1.data(), d_x8_1, vx1.size(), cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(vxref.data(), d_x8_ref, vxref.size(), cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(vs1.data(), d_sx1, vs1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(vsref.data(), d_sx_ref, vsref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            if (vx1 != vxref || vs1 != vsref) throw std::runtime_error(std::string("q16_i8 edge mismatch: ") + tag);
+        };
+        check_q16_i8_eq_fp8(pos0, win, false, 0, nullptr, nullptr, "SWA-only null ckv/topk");
+        check_q16_i8_eq_fp8(0, win, false, 0, nullptr, nullptr, "pos0=0 (total=1..T)");
+        check_q16_i8_eq_fp8(pos0, win, true, 0, nullptr, nullptr, "has_ckv=true max_topk=0 null topk_counts");
+        {
+            std::vector<int> h_cnt_b = {5, 21, 0, 16};  // total = 16, 32, 11, 27 with win=11
+            int *d_cnt_b = nullptr;
+            check(cudaMalloc(&d_cnt_b, h_cnt_b.size() * sizeof(int)));
+            check(cudaMemcpy(d_cnt_b, h_cnt_b.data(), h_cnt_b.size() * sizeof(int), cudaMemcpyHostToDevice));
+            check_q16_i8_eq_fp8(pos0, win, true, max_topk, d_ids, d_cnt_b, "exact tile boundaries total=16/32/0");
+            check(cudaFree(d_cnt_b));
+        }
+        // Also verify Dual-FP16 k_mqa_tc_512 handles has_ckv=true, max_topk=0, topk_counts=nullptr cleanly.
+        if (!tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q, d_s, d_swa_h, d_ckv4, nullptr, nullptr, d_ref_f,
+                                                 nh, D, win, ring_cap, pos0, 0, scale, true, T, nullptr, true,
+                                                 true, false, nullptr))
+            throw std::runtime_error("Dual-FP16 k_mqa_tc_512 failed on has_ckv=true max_topk=0 null topk_counts");
+        check(cudaDeviceSynchronize());
+
+        // 4) Large-V (20000 across 16 uniform keys) FP16-PV overflow regression + sink-dominated zero-weight case.
+        {
+            std::vector<__half> h_swa_big(size_t(ring_cap) * D, __float2half(20000.0f));
+            std::vector<__half> h_q_zero(h_q.size(), __float2half(0.0f));
+            std::vector<float> h_s_zero(nh, -100.0f), h_s_dom(nh, 100.0f);
+            __half *d_swa_big = nullptr;
+            float *d_s_alt = nullptr;
+            check(cudaMalloc(&d_swa_big, h_swa_big.size() * sizeof(__half)));
+            check(cudaMalloc(&d_s_alt, size_t(nh) * sizeof(float)));
+            check(cudaMemcpy(d_swa_big, h_swa_big.data(), h_swa_big.size() * sizeof(__half), cudaMemcpyHostToDevice));
+            check(cudaMemcpy(d_qh_big, h_q_zero.data(), h_q_zero.size() * sizeof(__half), cudaMemcpyHostToDevice));
+            check(cudaMemcpy(d_s_alt, h_s_zero.data(), size_t(nh) * sizeof(float), cudaMemcpyHostToDevice));
+            if (!tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q_rot, d_s_alt, d_swa_big, nullptr, nullptr, nullptr, d_ref_f,
+                                                     nh, D, 16, ring_cap, 16, 0, 0.0f, false, T, nullptr, true, true,
+                                                     true, nullptr))
+                throw std::runtime_error("h32 large-V overflow test returned false");
+            check(cudaDeviceSynchronize());
+            std::vector<float> f_big(h_q.size());
+            check(cudaMemcpy(f_big.data(), d_ref_f, f_big.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (float v : f_big)
+                if (!std::isfinite(v) || std::fabs(v - 20000.0f) > 32.0f)
+                    throw std::runtime_error("h32 large-V (20000 x 16 keys) overflowed FP16 PV");
+            // Sink-dominated (sink = +100 -> psum ~ 1e-43 -> inv_p guarded to 0): output must be exact 0, never NaN.
+            check(cudaMemcpy(d_s_alt, h_s_dom.data(), size_t(nh) * sizeof(float), cudaMemcpyHostToDevice));
+            if (!tqllm_cuda::ds41_sparse_attn_mqa_tc_q16_fp8(d_qh_big, d_s_alt, d_swa_big, nullptr, nullptr, nullptr,
+                                                             nullptr, d_out_h1, d_freqs, nh, D, rd, 16, ring_cap, 16, 0,
+                                                             0.0f, false, T, nullptr, true, true) ||
+                !tqllm_cuda::ds41_sparse_attn_mqa_tc_q16_i8(d_qh_big, d_s_alt, d_swa_big, nullptr, nullptr, nullptr,
+                                                            nullptr, d_x8_1, d_sx1, d_freqs, nh, D, rd, o_groups, 16,
+                                                            ring_cap, 16, 0, 0.0f, false, T, nullptr, true, true))
+                throw std::runtime_error("h32 sink-dominated test returned false");
+            check(cudaDeviceSynchronize());
+            check(cudaMemcpy(b1.data(), d_out_h1, b1.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(vx1.data(), d_x8_1, vx1.size(), cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(vs1.data(), d_sx1, vs1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (uint16_t u : b1)
+                if (__half2float(__ushort_as_half(u)) != 0.0f)
+                    throw std::runtime_error("h32 sink-dominated q16_fp8 must be 0");
+            for (int8_t qv : vx1)
+                if (qv != 0) throw std::runtime_error("h32 sink-dominated q16_i8 must be 0");
+            for (float sc : vs1)
+                if (sc != 1.0f) throw std::runtime_error("h32 sink-dominated q16_i8 scale must be 1.0f");
+            check(cudaFree(d_swa_big));
+            check(cudaFree(d_s_alt));
+        }
+
+        // 5) Large finite tail Q values (55000 rotated by 45 deg > 65504) must clamp cleanly without NaN/Inf.
+        std::vector<__half> h_qbig(h_q.size(), __float2half(0.25f));
+        for (int t = 0; t < T; ++t)
+            for (int h = 0; h < nh; ++h)
+                for (int d = D - rd; d < D; ++d)
+                    h_qbig[(size_t(t) * nh + h) * D + d] = __float2half((d & 1) ? -55000.0f : 55000.0f);
+        check(cudaMemcpy(d_qh_big, h_qbig.data(), h_qbig.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        if (!tqllm_cuda::ds41_sparse_attn_mqa_tc_q16_fp8(d_qh_big, d_s, d_swa_h, d_ckv4, d_ckv_h, d_ids, d_cnt, d_out_h1,
+                                                         d_freqs, nh, D, rd, win, ring_cap, pos0, max_topk, scale, true,
+                                                         T, nullptr, true, true) ||
+            !tqllm_cuda::ds41_sparse_attn_mqa_tc_q16_i8(d_qh_big, d_s, d_swa_h, d_ckv4, d_ckv_h, d_ids, d_cnt, d_x8_1,
+                                                        d_sx1, d_freqs, nh, D, rd, o_groups, win, ring_cap, pos0,
+                                                        max_topk, scale, true, T, nullptr, true, true))
+            throw std::runtime_error("q16 large-Q clamp case returned false");
+        tqllm_cuda::int8_quant_grouped_rows(d_out_h1, T, o_groups, grp_w, d_x8_ref, d_sx_ref, nullptr);
+        check(cudaDeviceSynchronize());
+        check(cudaMemcpy(b1.data(), d_out_h1, b1.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(vx1.data(), d_x8_1, vx1.size(), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(vxref.data(), d_x8_ref, vxref.size(), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(vs1.data(), d_sx1, vs1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(vsref.data(), d_sx_ref, vsref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        bool any_nz = false;
+        for (uint16_t u : b1) {
+            const float f = __half2float(__ushort_as_half(u));
+            if (!std::isfinite(f)) throw std::runtime_error("q16_fp8 large-Q produced non-finite output");
+            if (f != 0.0f) any_nz = true;
+        }
+        if (!any_nz) throw std::runtime_error("q16_fp8 large-Q produced all-zero output");
+        if (vx1 != vxref || vs1 != vsref) throw std::runtime_error("q16_i8 large-Q != q16_fp8 + quant");
+
+        // 6) Negative guard rejections for q16_fp8 and q16_i8.
+        auto call_i8 = [&](const __half * qp, const void * sw, const int * idp, int8_t * xp, float * sp,
+                           int og, int mtk, int tc, bool s16) {
+            return tqllm_cuda::ds41_sparse_attn_mqa_tc_q16_i8(qp, d_s, sw, d_ckv4, d_ckv_h, idp, d_cnt, xp, sp,
+                                                              d_freqs, nh, D, rd, og, win, ring_cap, pos0, mtk, scale,
+                                                              true, tc, nullptr, true, s16);
+        };
+        if (call_i8(d_qh, d_swa_h, d_ids, d_x8_1, d_sx1, o_groups - 1, max_topk, T, true) ||
+            call_i8(d_qh, d_swa_h, d_ids, d_x8_1, d_sx1, o_groups, max_topk, 1, true) ||
+            call_i8(d_qh, d_swa_f, d_ids, d_x8_1, d_sx1, o_groups, max_topk, T, false) ||
+            call_i8(d_qh + 1, d_swa_h, d_ids, d_x8_1, d_sx1, o_groups, max_topk, T, true) ||
+            call_i8(d_qh, d_swa_h, d_ids, d_x8_1 + 1, d_sx1, o_groups, max_topk, T, true) ||
+            call_i8(d_qh, d_swa_h, nullptr, d_x8_1, d_sx1, o_groups, max_topk, T, true) ||
+            call_i8(d_qh, d_swa_h, d_ids, d_x8_1, nullptr, o_groups, max_topk, T, true) ||
+            call_i8(d_qh, d_swa_h, d_ids, d_x8_1, d_sx1, o_groups, 513, T, true) ||
+            tqllm_cuda::ds41_sparse_attn_mqa_tc_q16_fp8(d_qh + 1, d_s, d_swa_h, d_ckv4, d_ckv_h, d_ids, d_cnt, d_out_h1,
+                                                        d_freqs, nh, D, rd, win, ring_cap, pos0, max_topk, scale, true,
+                                                        T, nullptr, true, true))
+            throw std::runtime_error("q16_fp8/q16_i8 failed to reject invalid geometry/alignment/null args");
+
+        check(cudaFree(d_q_rot)); check(cudaFree(d_qh)); check(cudaFree(d_qh_big));
+        check(cudaFree(d_x8_0)); check(cudaFree(d_x8_1)); check(cudaFree(d_x8_ref));
+        check(cudaFree(d_sx0)); check(cudaFree(d_sx1)); check(cudaFree(d_sx_ref));
+    }
+
     check(cudaFree(d_q)); check(cudaFree(d_s)); check(cudaFree(d_swa_f)); check(cudaFree(d_ckv_f));
     check(cudaFree(d_freqs)); check(cudaFree(d_ref_f)); check(cudaFree(d_swa_h)); check(cudaFree(d_ckv_h));
     check(cudaFree(d_out_h0)); check(cudaFree(d_out_h1)); check(cudaFree(d_ref_h)); check(cudaFree(d_ckv4));

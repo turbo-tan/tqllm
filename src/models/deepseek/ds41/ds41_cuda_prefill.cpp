@@ -238,44 +238,101 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
     if (sub_prof) sub_lap(t_sub, sub_prof->attn_dq_ms);
     void *ring = e.swa.row_raw(local_layer, true, 0);
     const void *comp = source < 0 ? nullptr : e.compressed[source].row_raw(0, true, 0);
+    // Keeping max(input_half_bytes, max_x) >= heads * D ensures that if q16_i8 ever fell back to
+    // q16_fp8 (HalfFp8), attention_output_at still has step_sz >= 1 and cannot trip its logic_error.
     const bool oa_i8_fused_ok =
         bool(oa_i8) && e.i8_gemm && e.i8_ext_sx && e.cfg.o_groups > 1 &&
         ((heads * D / e.cfg.o_groups) % 16) == 0 && (e.cfg.o_lora_rank % 4) == 0 &&
         size_t(e.cfg.o_groups) <= e.i8_ext_sx_cap &&
         std::max(e.input_half_elems * sizeof(__half), e.i8_gemm->max_x()) >= size_t(heads) * size_t(D);
+    const bool oa_fast_ready = oa_i8_fused_ok ||
+                               (oa_dq_contiguous && oa_dq_ptr != nullptr && oa_dq_ptr[0] != nullptr);
+    const bool fused_f16_base = e.reference_quant && e.compact_ckv && e.cfg.hidden >= 1024 &&
+                                D == 512 && rd == 64 && heads >= 32 && (heads % 32) == 0 &&
+                                e.cfg.o_groups > 1 && oa_fast_ready && pf.q && pf.attended &&
+                                e.cfg.sliding_window > 0 && e.ring_rows >= e.cfg.sliding_window &&
+                                e.cfg.indexer_top_k >= 0 && e.cfg.indexer_top_k <= 512 &&
+                                tqllm::has_mma_m16n8();
+    const float attn_scale = 1.f / std::sqrt(float(D));
+    const size_t att_i32_elems = pf.attended ? size_t(pf.attn_chunk) * size_t(heads) * size_t(D) : 0u;
     for (int d = 0; d < n; d += attn_chunk) {
         const int ns = std::min(attn_chunk, n - d);
-        if (qb_i8 && w.qb.mat.fmt && ns > w.qb.mat.fmt->max_matvec_cols() &&
-            e.project_i8_prequant(w.qb.mat, qb_i8, pf.qr + size_t(d) * e.cfg.q_lora_rank, nullptr, pf.q, ns)) {
-        } else if (!qb_i8 && !qb_dq && !(pre_qb && e.dequant_owner == w.qb.mat.p) &&
-                   e.project_i8_on_the_fly(w.qb.mat, pf.qr + size_t(d) * e.cfg.q_lora_rank, nullptr, pf.q, ns)) {
-        } else if (qb_dq && w.qb.mat.fmt && ns > w.qb.mat.fmt->max_matvec_cols()) {
-            e.project_with_half_weights(w.qb.mat, qb_dq, pf.qr + size_t(d) * e.cfg.q_lora_rank, pf.q, ns);
-        } else if (pre_qb && e.dequant_owner == w.qb.mat.p) {
-            e.project_with_dequant(w.qb.mat, pf.qr + size_t(d) * e.cfg.q_lora_rank, pf.q, ns, true);
-        } else {
-            e.project(w.qb.mat, pf.qr + size_t(d) * e.cfg.q_lora_rank, pf.q, ns);
-        }
-        ds41_rope_tail(pf.q, heads, D, rd, freq, wpos + d, 1, false, ns, e.s());
-        if (sub_prof) sub_lap(t_sub, sub_prof->attn_qb_ms);
         const int swa_step = (e.ring_rows >= int(e.capacity))
                                  ? ns
                                  : std::max(1, std::min(ns, e.ring_rows - e.cfg.sliding_window + 1));
-        const bool oa_fast_ready = oa_i8_fused_ok ||
-                                   (oa_dq_contiguous && oa_dq_ptr != nullptr && oa_dq_ptr[0] != nullptr);
-        const bool can_fused_f16 = swa_step == ns && ns >= 256 && e.reference_quant && e.compact_ckv &&
-                                   e.cfg.hidden >= 1024 && D == 512 && rd == 64 && heads >= 32 &&
-                                   (heads % 32) == 0 && e.cfg.o_groups > 1 && oa_fast_ready;
-        bool did_fused = false;
+        const bool can_fused_f16 = fused_f16_base && swa_step == ns && ns >= 256 && ns <= 65535 &&
+                                   e.ring_rows >= ns;
+        const bool can_fused_i8 = can_fused_f16 && oa_i8_fused_ok && heads == e.cfg.o_groups * 8 &&
+                                  size_t(e.cfg.o_groups) * size_t(ns) <= e.i8_ext_sx_cap;
+        const bool qb_gt_mv = w.qb.mat.fmt != nullptr && ns > w.qb.mat.fmt->max_matvec_cols();
+        const bool want_q_f16 = can_fused_f16 && qb_gt_mv && w.qb.mat.rows == heads * D;
+        const __half *qb_w_h = qb_dq ? qb_dq : ((pre_qb && e.dequant_owner == w.qb.mat.p) ? e.dequant_half : nullptr);
+        const float *qr_d = pf.qr + size_t(d) * e.cfg.q_lora_rank;
+        auto *q_h = reinterpret_cast<__half *>(pf.q);
+        auto *att_i32 = reinterpret_cast<int32_t *>(pf.attended);
+        bool q_is_f16 = false;
+        if (want_q_f16) {
+            if (qb_i8 &&
+                e.project_i8_prequant_h(w.qb.mat, qb_i8, qr_d, nullptr, q_h, att_i32, att_i32_elems, ns)) {
+                q_is_f16 = true;
+            } else if (!qb_i8 && !qb_w_h &&
+                       e.project_i8_on_the_fly_h(w.qb.mat, qr_d, nullptr, q_h, att_i32, att_i32_elems, ns)) {
+                q_is_f16 = true;
+            } else if (qb_w_h) {
+                e.project_with_half_weights_h(w.qb.mat, qb_w_h, qr_d, q_h, ns);
+                q_is_f16 = true;
+            } else if (ns > w.qb.mat.fmt->fused_gemm_cols() && e.dequant_once(w.qb.mat)) {
+                e.project_with_half_weights_h(w.qb.mat, e.dequant_half, qr_d, q_h, ns);
+                q_is_f16 = true;
+            }
+        }
+        if (!q_is_f16) {
+            if (qb_i8 && qb_gt_mv && e.project_i8_prequant(w.qb.mat, qb_i8, qr_d, nullptr, pf.q, ns)) {
+            } else if (!qb_i8 && !qb_w_h && e.project_i8_on_the_fly(w.qb.mat, qr_d, nullptr, pf.q, ns)) {
+            } else if (qb_w_h && (qb_gt_mv || !qb_dq)) {
+                e.project_with_half_weights(w.qb.mat, qb_w_h, qr_d, pf.q, ns);
+            } else {
+                e.project(w.qb.mat, qr_d, pf.q, ns);
+            }
+            ds41_rope_tail(pf.q, heads, D, rd, freq, wpos + d, 1, false, ns, e.s());
+        }
+        if (sub_prof) sub_lap(t_sub, sub_prof->attn_qb_ms);
+        Ds41AttnOutMode att_mode = Ds41AttnOutMode::F32;
         if (can_fused_f16) {
             ds41_swa_write_ring(pf.kv + size_t(d) * D, ring, D, e.ring_rows, wpos + d, ns, e.s(), e.compact_ckv);
-            did_fused = ds41_sparse_attn_mqa_tc_f16_fp8(
-                pf.q, w.sinks, ring, comp, comp_f16, tk_ids + size_t(d) * e.cfg.indexer_top_k,
-                tk_counts + d, reinterpret_cast<__half *>(pf.attended), freq, heads, D, rd,
-                e.cfg.sliding_window, e.ring_rows, wpos + d, e.cfg.indexer_top_k,
-                1.f / std::sqrt(float(D)), source >= 0, ns, e.s(), e.compact_ckv, e.compact_ckv);
+            const int *tk_ids_d = tk_ids + size_t(d) * e.cfg.indexer_top_k;
+            const int *tk_cnt_d = tk_counts + d;
+            if (q_is_f16) {
+                if (can_fused_i8 &&
+                    ds41_sparse_attn_mqa_tc_q16_i8(
+                        q_h, w.sinks, ring, comp, comp_f16, tk_ids_d, tk_cnt_d,
+                        reinterpret_cast<int8_t *>(pf.attended), e.i8_ext_sx, freq,
+                        heads, D, rd, e.cfg.o_groups, e.cfg.sliding_window, e.ring_rows, wpos + d,
+                        e.cfg.indexer_top_k, attn_scale, source >= 0, ns, e.s())) {
+                    att_mode = Ds41AttnOutMode::GroupedI8;
+                } else if (ds41_sparse_attn_mqa_tc_q16_fp8(
+                               q_h, w.sinks, ring, comp, comp_f16, tk_ids_d, tk_cnt_d,
+                               reinterpret_cast<__half *>(pf.attended), freq, heads, D, rd,
+                               e.cfg.sliding_window, e.ring_rows, wpos + d, e.cfg.indexer_top_k,
+                               attn_scale, source >= 0, ns, e.s())) {
+                    att_mode = Ds41AttnOutMode::HalfFp8;
+                }
+            } else if (ds41_sparse_attn_mqa_tc_f16_fp8(
+                           pf.q, w.sinks, ring, comp, comp_f16, tk_ids_d, tk_cnt_d,
+                           reinterpret_cast<__half *>(pf.attended), freq, heads, D, rd,
+                           e.cfg.sliding_window, e.ring_rows, wpos + d, e.cfg.indexer_top_k,
+                           attn_scale, source >= 0, ns, e.s())) {
+                att_mode = Ds41AttnOutMode::HalfFp8;
+            }
         }
-        if (!did_fused) {
+        if (att_mode == Ds41AttnOutMode::F32) {
+            if (q_is_f16) {
+                common::half_to_f32(q_h, pf.attended, int64_t(ns) * heads * D, e.s());
+                ds41_check(cudaMemcpyAsync(pf.q, pf.attended, size_t(ns) * size_t(heads) * size_t(D) * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, e.s()),
+                           "restoring FP32 Q after fused MQA fallback");
+                ds41_rope_tail(pf.q, heads, D, rd, freq, wpos + d, 1, false, ns, e.s());
+            }
             for (int sub = 0; sub < ns; sub += swa_step) {
                 const int nsub = std::min(swa_step, ns - sub);
                 const bool fast_fp16 = nsub >= 256 && e.reference_quant && e.compact_ckv && e.cfg.hidden >= 1024;
@@ -286,7 +343,7 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
                                             tk_ids + size_t(d + sub) * e.cfg.indexer_top_k,
                                             tk_counts + d + sub, pf.attended + size_t(sub) * heads * D, heads, D,
                                             e.cfg.sliding_window, e.ring_rows, wpos + d + sub, e.cfg.indexer_top_k,
-                                            1.f / std::sqrt(float(D)), source >= 0, nsub, e.s(), e.compact_ckv,
+                                            attn_scale, source >= 0, nsub, e.s(), e.compact_ckv,
                                             e.compact_ckv, fast_fp16, comp_f16)) {
                     continue;
                 }
@@ -294,14 +351,14 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
                                  tk_ids + size_t(d + sub) * e.cfg.indexer_top_k, tk_counts + d + sub,
                                  pf.attended + size_t(sub) * heads * D, heads, D, e.cfg.sliding_window,
                                  e.ring_rows, wpos + d + sub, e.cfg.indexer_top_k,
-                                 1.f / std::sqrt(float(D)), source >= 0, nsub, e.s(), nullptr, 0,
+                                 attn_scale, source >= 0, nsub, e.s(), nullptr, 0,
                                  e.compact_ckv, e.compact_ckv, nullptr, fast_fp16);
             }
         }
         if (sub_prof) sub_lap(t_sub, sub_prof->attn_mqa_ms);
         e.attention_output_at(w, freq, wpos + d, ns, pf.attended, pf.o_mid, pf.group_in, pf.group_out,
                               pf.y + size_t(d) * H, oa_dq_ptr, ob_dq,
-                              oa_dq_contiguous, nullptr, did_fused, oa_i8, ob_i8);
+                              oa_dq_contiguous, nullptr, att_mode, oa_i8, ob_i8);
         if (sub_prof) sub_lap(t_sub, sub_prof->attn_out_ms);
     }
     e.hc_post_window(pf.y, pf.h, pf.post, pf.comb, n);

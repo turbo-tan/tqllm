@@ -18,6 +18,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 
 namespace tqllm {
 using namespace tqllm_cuda;
@@ -169,35 +170,74 @@ void Ds41Cuda::gemm_i8_to_f32(const int8_t *w8, const int8_t *x8, int rows, int 
     tqllm_cuda::int8_i32_to_f32_scaled(acc, out, n, rows, sw, sx, s());
 }
 
-bool Ds41Cuda::project_i8_prequant(const Mat &w, Ds41I8Mat w_i8,
-                                   const float *input_f32, const __half *input_h, float *output, int n,
-                                   const int8_t *pre_x8, const float *pre_sx) {
-    if (!i8_gemm || !w_i8 || n <= 0 || w.rows <= 0 || w.cols <= 0) return false;
+bool Ds41Cuda::project_i8_impl(const Mat &w, Ds41I8Mat w_i8, bool on_the_fly,
+                               const float *input_f32, const __half *input_h, void *output, bool out_half,
+                               int32_t *i32_scratch, size_t i32_elems, int n,
+                               const int8_t *pre_x8, const float *pre_sx) {
+    if (!i8_gemm || !output || n <= 0 || w.rows <= 0 || w.cols <= 0) return false;
     if ((w.rows % 4) != 0 || (w.cols % 4) != 0) return false;
-    if (pre_x8 && pre_sx) {
-        gemm_i8_to_f32(w_i8.w8, pre_x8, w.rows, w.cols, n, output, w_i8.sw, pre_sx);
-        return true;
+    if (on_the_fly) {
+        if (!dense_i8_ready(w, n)) return false;
+    } else if (!w_i8) {
+        return false;
     }
-    if (!input_h && !input_f32) return false;
-    const int step = int(std::min<size_t>(size_t(i8_gemm->max_tok()), i8_gemm->max_x() / size_t(w.cols)));
-    if (step <= 0) return false;
+    const bool has_pre = pre_x8 && pre_sx;
+    if (!has_pre && !input_h && !input_f32) return false;
+    const size_t max_i32_tok = out_half ? (i32_scratch ? (i32_elems / size_t(w.rows)) : 0u) : size_t(n);
+    if (max_i32_tok == 0) return false;
+    const size_t step_sz = has_pre
+                               ? std::min<size_t>(size_t(n), max_i32_tok)
+                               : std::min<size_t>({size_t(i8_gemm->max_tok()),
+                                                   i8_gemm->max_x() / size_t(w.cols), max_i32_tok});
+    if (step_sz == 0) return false;
+    if (on_the_fly) {
+        if (!dequant_to_i8(w, i8_gemm->w8(), i8_sw)) return false;
+        w_i8 = {i8_gemm->w8(), i8_sw};
+    }
+    const int step = int(step_sz);
     for (int d = 0; d < n; d += step) {
         const int nd = std::min(step, n - d);
-        if (input_h) {
-            i8_gemm->quant_x(input_h + size_t(d) * size_t(w.cols), w.cols, nd, w.cols, s());
-        } else {
-            i8_gemm->quant_x_f32(input_f32 + size_t(d) * size_t(w.cols), w.cols, nd, w.cols, s());
+        const int8_t *x8 = has_pre ? (pre_x8 + size_t(d) * size_t(w.cols)) : nullptr;
+        const float *sx = has_pre ? (pre_sx + d) : i8_gemm->sx();
+        if (!has_pre) {
+            if (input_h) i8_gemm->quant_x(input_h + size_t(d) * size_t(w.cols), w.cols, nd, w.cols, s());
+            else i8_gemm->quant_x_f32(input_f32 + size_t(d) * size_t(w.cols), w.cols, nd, w.cols, s());
         }
-        gemm_i8_to_f32(w_i8.w8, nullptr, w.rows, w.cols, nd, output + size_t(d) * size_t(w.rows), w_i8.sw, i8_gemm->sx());
+        if (out_half) {
+            i8_gemm->gemm_prequant_ext(w_i8.w8, x8, w.rows, w.cols, nd, i32_scratch, w.rows, s());
+            tqllm_cuda::int8_i32_to_h_scaled(i32_scratch, static_cast<__half *>(output) + size_t(d) * size_t(w.rows),
+                                             nd, w.rows, w_i8.sw, sx, s());
+        } else {
+            gemm_i8_to_f32(w_i8.w8, x8, w.rows, w.cols, nd,
+                           static_cast<float *>(output) + size_t(d) * size_t(w.rows), w_i8.sw, sx);
+        }
     }
     return true;
 }
 
-bool Ds41Cuda::project_i8_on_the_fly(const Mat &w, const float *input_f32, const __half *input_h,
-                                     float *output, int n, const int8_t *pre_x8, const float *pre_sx) {
-    if (!dense_i8_ready(w, n)) return false;
-    if (!dequant_to_i8(w, i8_gemm->w8(), i8_sw)) return false;
-    return project_i8_prequant(w, {i8_gemm->w8(), i8_sw}, input_f32, input_h, output, n, pre_x8, pre_sx);
+void Ds41Cuda::gemm_half_weights(const Mat &w, const __half *w_h, const float *input,
+                                 void *output, bool out_half, int n) {
+    if (!w.fmt || !w_h || !input || !output || w.rows <= 0 || w.cols <= 0)
+        throw std::logic_error("deepseek41: gemm_half_weights requires valid quantized matrix and buffers");
+    if (size_t(w.cols) > input_half_elems)
+        throw std::runtime_error("deepseek41: projection width exceeds input_half buffer");
+    const float one = 1.f, zero = 0.f;
+    const int step = int(std::min<size_t>(input_half_elems / size_t(w.cols),
+                                          size_t(std::numeric_limits<int>::max() / w.cols)));
+    const cudaDataType_t out_type = out_half ? CUDA_R_16F : CUDA_R_32F;
+    const size_t elem_b = out_half ? sizeof(__half) : sizeof(float);
+    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+    for (int d = 0; d < n; d += step) {
+        const int nd = std::min(step, n - d);
+        common::f32_to_half(input + size_t(d) * size_t(w.cols), input_half, nd * w.cols, s());
+        void *dst = static_cast<char *>(output) + size_t(d) * size_t(w.rows) * elem_b;
+        status = cublasGemmEx(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, nd, w.cols, &one,
+                              w_h, CUDA_R_16F, w.cols, input_half, CUDA_R_16F, w.cols,
+                              &zero, dst, out_type, w.rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (status != CUBLAS_STATUS_SUCCESS) break;
+    }
+    if (status != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("deepseek41: projection GEMM failed with status " + std::to_string(status));
 }
 
 void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized) {
@@ -225,39 +265,29 @@ void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *out
             status = cublasSgemm(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, n, w.cols,
                                  &one, weights, w.cols, input, w.cols, &zero, output, w.rows);
         }
-    } else {
-        if (size_t(w.cols) > input_half_elems)
-            throw std::runtime_error("deepseek41: projection width exceeds input_half buffer");
-        if (!already_dequantized && n <= w.fmt->max_matvec_cols()) {
-            common::f32_to_half(input, input_half, n * w.cols, s());
-            w.fmt->matvec_f32(w, input_half, output, n, s());
-            return;
-        }
-        if (!already_dequantized && w.cols % 64 == 0 && w.fmt->has_gemm() &&
-            n <= w.fmt->fused_gemm_cols() && size_t(n) * size_t(w.cols) <= input_half_elems) {
-            common::f32_to_half(input, input_half, n * w.cols, s());
-            if (w.fmt->gemm_f32(w, input_half, output, n, s())) return;
-        }
-        if (already_dequantized) {
-            if (dequant_owner != w.p)
-                throw std::logic_error("deepseek41: dequant_half does not hold the requested matrix");
-        } else {
-            dequant_once(w);
-        }
-        const int step = int(std::min<size_t>(input_half_elems / size_t(w.cols),
-                                              size_t(std::numeric_limits<int>::max() / std::max(1, w.cols))));
-        for (int d = 0; d < n; d += step) {
-            const int nd = std::min(step, n - d);
-            common::f32_to_half(input + size_t(d) * w.cols, input_half, nd * w.cols, s());
-            status = cublasGemmEx(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, nd, w.cols, &one,
-                                 dequant_half, CUDA_R_16F, w.cols, input_half, CUDA_R_16F, w.cols,
-                                 &zero, output + size_t(d) * w.rows, CUDA_R_32F, w.rows,
-                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-            if (status != CUBLAS_STATUS_SUCCESS) break;
-        }
+        if (status != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("deepseek41: projection GEMM failed with status " + std::to_string(status));
+        return;
     }
-    if (status != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("deepseek41: projection GEMM failed with status " + std::to_string(status));
+    if (size_t(w.cols) > input_half_elems)
+        throw std::runtime_error("deepseek41: projection width exceeds input_half buffer");
+    if (!already_dequantized && n <= w.fmt->max_matvec_cols()) {
+        common::f32_to_half(input, input_half, n * w.cols, s());
+        w.fmt->matvec_f32(w, input_half, output, n, s());
+        return;
+    }
+    if (!already_dequantized && w.cols % 64 == 0 && w.fmt->has_gemm() &&
+        n <= w.fmt->fused_gemm_cols() && size_t(n) * size_t(w.cols) <= input_half_elems) {
+        common::f32_to_half(input, input_half, n * w.cols, s());
+        if (w.fmt->gemm_f32(w, input_half, output, n, s())) return;
+    }
+    if (already_dequantized) {
+        if (dequant_owner != w.p)
+            throw std::logic_error("deepseek41: dequant_half does not hold the requested matrix");
+    } else {
+        dequant_once(w);
+    }
+    gemm_half_weights(w, dequant_half, input, output, false, n);
 }
 
 void Ds41Cuda::project_with_half_in(const Mat &w, const float *input_f32, const __half *input_h, float *output, int n) {
@@ -290,23 +320,13 @@ void Ds41Cuda::project_with_half_weights(const Mat &w, const __half *w_h, const 
         project(w, input, output, n);
         return;
     }
-    if (size_t(w.cols) > input_half_elems)
-        throw std::runtime_error("deepseek41: projection width exceeds input_half buffer");
-    const float one = 1.f, zero = 0.f;
-    const int step = int(std::min<size_t>(input_half_elems / size_t(w.cols),
-                                          size_t(std::numeric_limits<int>::max() / std::max(1, w.cols))));
-    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
-    for (int d = 0; d < n; d += step) {
-        const int nd = std::min(step, n - d);
-        common::f32_to_half(input + size_t(d) * w.cols, input_half, nd * w.cols, s());
-        status = cublasGemmEx(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, nd, w.cols, &one,
-                              w_h, CUDA_R_16F, w.cols, input_half, CUDA_R_16F, w.cols,
-                              &zero, output + size_t(d) * w.rows, CUDA_R_32F, w.rows,
-                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-        if (status != CUBLAS_STATUS_SUCCESS) break;
-    }
-    if (status != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("deepseek41: projection GEMM failed with status " + std::to_string(status));
+    gemm_half_weights(w, w_h, input, output, false, n);
+}
+
+void Ds41Cuda::project_with_half_weights_h(const Mat &w, const __half *w_h, const float *input,
+                                           __half *output_h, int n) {
+    if (n <= 0) return;
+    gemm_half_weights(w, w_h, input, output_h, true, n);
 }
 
 void Ds41Cuda::project(const Mat &w, const float *input, float *output, int n) {
@@ -546,10 +566,12 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
 void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
                                    float *att, float *mid, float *gin, float *gout, float *y_out,
                                    const __half *const *oa_dq, const __half *ob_dq, bool oa_dq_contiguous,
-                                   const int *pos_dev, bool att_is_half_fp8,
+                                   const int *pos_dev, Ds41AttnOutMode att_mode,
                                    Ds41I8Mat oa_i8, Ds41I8Mat ob_i8) {
     const int D = cfg.head_dim, heads = cfg.n_heads, rd = cfg.rope_dim;
-    if (!att_is_half_fp8) ds41_rope_tail(att, heads, D, rd, freq, pos, 1, true, n, s(), pos_dev, 0);
+    const bool att_is_half_fp8 = (att_mode == Ds41AttnOutMode::HalfFp8);
+    const bool att_is_grouped_i8 = (att_mode == Ds41AttnOutMode::GroupedI8);
+    if (att_mode == Ds41AttnOutMode::F32) ds41_rope_tail(att, heads, D, rd, freq, pos, 1, true, n, s(), pos_dev, 0);
     const int groups = cfg.o_groups, width = heads * D / groups, rank = cfg.o_lora_rank;
     const int att_stride = heads * D, mid_stride = groups * rank;
     const int oa_step = att_stride > 0
@@ -574,12 +596,14 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
     }
     bool did_grouped_i8 = false;
     if (groups > 1 && n > 1 && i8_gemm && oa_i8 && all_quant_oa &&
-        (att_is_half_fp8 || n > oa_max_mv) && (width % 16) == 0 && (rank % 4) == 0 &&
-        i8_ext_sx && size_t(groups) <= i8_ext_sx_cap) {
+        (att_mode != Ds41AttnOutMode::F32 || n > oa_max_mv) && (width % 16) == 0 && (rank % 4) == 0 &&
+        i8_ext_sx && size_t(groups) * (att_is_grouped_i8 ? size_t(n) : 1u) <= i8_ext_sx_cap) {
         const size_t in_bytes = input_half_elems * sizeof(__half);
         int8_t *x8_oa = nullptr;
         size_t step_sz = 0;
-        if (att_is_half_fp8) {
+        if (att_is_grouped_i8) {
+            step_sz = size_t(n);
+        } else if (att_is_half_fp8) {
             const bool use_in = in_bytes >= i8_gemm->max_x();
             x8_oa = use_in ? reinterpret_cast<int8_t *>(input_half) : i8_gemm->x8();
             const size_t x8_cap = use_in ? in_bytes : i8_gemm->max_x();
@@ -608,35 +632,49 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
             }
             const int nd_step = int(step_sz);
             const int64_t stride_w = int64_t(rank) * int64_t(width);
+            const int8_t * const att_x8 = reinterpret_cast<const int8_t *>(att);
             for (int d = 0; d < n; d += nd_step) {
                 const int nd = std::min(nd_step, n - d);
-                const __half *att_h = att_is_half_fp8
-                                          ? (reinterpret_cast<const __half *>(att) + size_t(d) * size_t(att_stride))
-                                          : input_half;
-                if (!att_is_half_fp8) {
-                    if (reference_quant) ds41_fp8_round_to_half(att + size_t(d) * size_t(att_stride), input_half,
-                                                                nd * groups, width, s());
-                    else common::f32_to_half(att + size_t(d) * size_t(att_stride), input_half, nd * att_stride, s());
+                const int8_t *x8_in = x8_oa;
+                int64_t stride_x = int64_t(nd) * int64_t(width);
+                const float *sx_in = i8_ext_sx;
+                int sx_stride = nd;
+                if (att_is_grouped_i8) {
+                    x8_in = att_x8 + size_t(d) * size_t(width);
+                    stride_x = int64_t(n) * int64_t(width);
+                    sx_in = i8_ext_sx + size_t(d);
+                    sx_stride = n;
+                } else {
+                    const __half *att_h = att_is_half_fp8
+                                              ? (reinterpret_cast<const __half *>(att) + size_t(d) * size_t(att_stride))
+                                              : input_half;
+                    if (!att_is_half_fp8) {
+                        if (reference_quant) ds41_fp8_round_to_half(att + size_t(d) * size_t(att_stride), input_half,
+                                                                    nd * groups, width, s());
+                        else common::f32_to_half(att + size_t(d) * size_t(att_stride), input_half, nd * att_stride, s());
+                    }
+                    tqllm_cuda::int8_quant_grouped_rows(att_h, nd, groups, width, x8_oa, i8_ext_sx, s());
                 }
-                tqllm_cuda::int8_quant_grouped_rows(att_h, nd, groups, width, x8_oa, i8_ext_sx, s());
                 int32_t *mid_d = reinterpret_cast<int32_t *>(mid) +
                                  (use_ob ? size_t(0) : size_t(d) * size_t(mid_stride));
-                i8_gemm->gemm_prequant_batched(oa_i8.w8, stride_w, x8_oa, int64_t(nd) * int64_t(width),
+                i8_gemm->gemm_prequant_batched(oa_i8.w8, stride_w, x8_in, stride_x,
                                                rank, width, nd, mid_d, mid_stride, int64_t(rank), groups, s());
                 if (use_ob) {
                     tqllm_cuda::int8_i32_grouped_to_i8_scaled(mid_d, i8_gemm->x8(), i8_ext_sx2,
-                                                              nd, groups, rank, oa_i8.sw, i8_ext_sx, s());
+                                                              nd, groups, rank, oa_i8.sw, sx_in, s(), sx_stride);
                     gemm_i8_to_f32(use_ob.w8, nullptr, w.ob.mat.rows, w.ob.mat.cols, nd,
                                    y_out + size_t(d) * size_t(w.ob.mat.rows), use_ob.sw, i8_ext_sx2);
                 } else {
                     tqllm_cuda::int8_i32_grouped_to_f32_scaled(mid_d, mid + size_t(d) * size_t(mid_stride),
-                                                               nd, groups, rank, oa_i8.sw, i8_ext_sx, s());
+                                                               nd, groups, rank, oa_i8.sw, sx_in, s(), sx_stride);
                 }
             }
             did_grouped_i8 = true;
             ob_done = bool(use_ob);
         }
     }
+    if (!did_grouped_i8 && att_is_grouped_i8)
+        throw std::logic_error("deepseek41: GroupedI8 attention output without supported grouped INT8 OA path");
     const bool ob_i8_half_ready =
         ob_i8 && i8_gemm && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols() &&
         w.ob.mat.cols == mid_stride && (w.ob.mat.rows % 4) == 0 && (w.ob.mat.cols % 4) == 0 &&

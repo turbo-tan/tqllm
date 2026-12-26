@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstdint>
 #include "device_caps.hpp"
 #include "dev_alloc.cuh"
 #include "int8_gemm.cuh"
@@ -247,6 +248,27 @@ __global__ void i32_scaled_k(const int32_t * c, T * out, int ntok, int ldo, cons
     }
 }
 
+__global__ void __launch_bounds__(256) i32_scaled_h_vec8_k(
+        const int32_t * __restrict__ c, __half * __restrict__ out, int ntok, int ldo8,
+        const float * __restrict__ sw, const float * __restrict__ sx) {
+    const int n8 = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (n8 >= ldo8) return;
+    const float4 sa = reinterpret_cast<const float4 *>(sw)[2 * n8];
+    const float4 sb = reinterpret_cast<const float4 *>(sw)[2 * n8 + 1];
+    for (int m = int(blockIdx.y); m < ntok; m += int(gridDim.y)) {
+        const size_t idx8 = size_t(m) * size_t(ldo8) + size_t(n8);
+        const int4 ca = reinterpret_cast<const int4 *>(c)[2 * idx8];
+        const int4 cb = reinterpret_cast<const int4 *>(c)[2 * idx8 + 1];
+        const float xm = sx[m];
+        __align__(16) __half2 h[4];
+        h[0] = __floats2half2_rn(float(ca.x) * sa.x * xm, float(ca.y) * sa.y * xm);
+        h[1] = __floats2half2_rn(float(ca.z) * sa.z * xm, float(ca.w) * sa.w * xm);
+        h[2] = __floats2half2_rn(float(cb.x) * sb.x * xm, float(cb.y) * sb.y * xm);
+        h[3] = __floats2half2_rn(float(cb.z) * sb.z * xm, float(cb.w) * sb.w * xm);
+        reinterpret_cast<uint4 *>(out)[idx8] = *reinterpret_cast<const uint4 *>(h);
+    }
+}
+
 __global__ void __launch_bounds__(256) i32_scaled_f32_vec4_k(
         const int32_t * c, float * out, int ntok, int ldo4,
         const float * __restrict__ sw, const float * __restrict__ sx) {
@@ -343,7 +365,7 @@ __global__ void __launch_bounds__(256) i32_scaled_f32_split_k(
 }
 __global__ void __launch_bounds__(256) i32_grouped_to_f32_vec4_k(
         const int32_t * c, float * out, int ntok, int r4, int ldo4,
-        const float * __restrict__ sw, const float * __restrict__ sx) {
+        const float * __restrict__ sw, const float * __restrict__ sx, int sx_stride) {
     const int n4 = int(blockIdx.x) * 256 + int(threadIdx.x);
     if (n4 >= ldo4) return;
     const int g = n4 / r4;
@@ -351,7 +373,7 @@ __global__ void __launch_bounds__(256) i32_grouped_to_f32_vec4_k(
     for (int m = int(blockIdx.y); m < ntok; m += int(gridDim.y)) {
         const size_t idx4 = size_t(m) * size_t(ldo4) + size_t(n4);
         const int4 cv = reinterpret_cast<const int4 *>(c)[idx4];
-        const float xm = sx[size_t(g) * size_t(ntok) + size_t(m)];
+        const float xm = sx[size_t(g) * size_t(sx_stride) + size_t(m)];
         reinterpret_cast<float4 *>(out)[idx4] = make_float4(
             float(cv.x) * sv.x * xm, float(cv.y) * sv.y * xm,
             float(cv.z) * sv.z * xm, float(cv.w) * sv.w * xm);
@@ -360,20 +382,20 @@ __global__ void __launch_bounds__(256) i32_grouped_to_f32_vec4_k(
 
 __global__ void __launch_bounds__(256) i32_grouped_to_f32_k(
         const int32_t * c, float * out, int ntok, int rank, int ldo,
-        const float * __restrict__ sw, const float * __restrict__ sx) {
+        const float * __restrict__ sw, const float * __restrict__ sx, int sx_stride) {
     const int n = int(blockIdx.x) * 256 + int(threadIdx.x);
     if (n >= ldo) return;
     const int g = n / rank;
     const float sv = sw[n];
     for (int m = int(blockIdx.y); m < ntok; m += int(gridDim.y)) {
         const size_t idx = size_t(m) * size_t(ldo) + size_t(n);
-        out[idx] = float(c[idx]) * sv * sx[size_t(g) * size_t(ntok) + size_t(m)];
+        out[idx] = float(c[idx]) * sv * sx[size_t(g) * size_t(sx_stride) + size_t(m)];
     }
 }
 
 __global__ void __launch_bounds__(256) i32_grouped_to_i8_k(
         const int32_t * __restrict__ c, int8_t * __restrict__ out, float * __restrict__ out_sx,
-        int ntok, int groups, int rank, const float * __restrict__ sw, const float * __restrict__ sx) {
+        int groups, int rank, const float * __restrict__ sw, const float * __restrict__ sx, int sx_stride) {
     const int m = int(blockIdx.x);
     const int ldo = groups * rank;
     const int32_t * crow = c + size_t(m) * size_t(ldo);
@@ -389,7 +411,7 @@ __global__ void __launch_bounds__(256) i32_grouped_to_i8_k(
         const float4 * sw4 = reinterpret_cast<const float4 *>(sw);
         for (int i = threadIdx.x; i < c8; i += 256) {
             const int g = i / r8;
-            const float xm = sx[size_t(g) * size_t(ntok) + size_t(m)];
+            const float xm = sx[size_t(g) * size_t(sx_stride) + size_t(m)];
             const int4 a = c4[2 * i], b = c4[2 * i + 1];
             const float4 sa = sw4[2 * i], sb = sw4[2 * i + 1];
             am = fmaxf(am, fmaxf(fmaxf(fabsf(float(a.x) * sa.x * xm), fabsf(float(a.y) * sa.y * xm)),
@@ -400,7 +422,7 @@ __global__ void __launch_bounds__(256) i32_grouped_to_i8_k(
     } else {
         for (int col = threadIdx.x; col < ldo; col += 256) {
             const int g = col / rank;
-            const float v = float(crow[col]) * sw[col] * sx[size_t(g) * size_t(ntok) + size_t(m)];
+            const float v = float(crow[col]) * sw[col] * sx[size_t(g) * size_t(sx_stride) + size_t(m)];
             am = fmaxf(am, fabsf(v));
         }
     }
@@ -416,7 +438,7 @@ __global__ void __launch_bounds__(256) i32_grouped_to_i8_k(
         uint2 * o2 = reinterpret_cast<uint2 *>(orow);
         for (int i = threadIdx.x; i < c8; i += 256) {
             const int g = i / r8;
-            const float xm = sx[size_t(g) * size_t(ntok) + size_t(m)];
+            const float xm = sx[size_t(g) * size_t(sx_stride) + size_t(m)];
             const int4 a = c4[2 * i], b = c4[2 * i + 1];
             const float4 sa = sw4[2 * i], sb = sw4[2 * i + 1];
             __align__(8) int8_t q[8];
@@ -433,7 +455,7 @@ __global__ void __launch_bounds__(256) i32_grouped_to_i8_k(
     } else {
         for (int col = threadIdx.x; col < ldo; col += 256) {
             const int g = col / rank;
-            const float v = (float(crow[col]) * sw[col] * sx[size_t(g) * size_t(ntok) + size_t(m)]) * inv;
+            const float v = (float(crow[col]) * sw[col] * sx[size_t(g) * size_t(sx_stride) + size_t(m)]) * inv;
             orow[col] = quant_i8(v);
         }
     }
@@ -472,8 +494,21 @@ void int8_i32_to_bf16_scaled(const int32_t * c, __nv_bfloat16 * out, int ntok, i
         i32_scaled_k<__nv_bfloat16><<<dim3(unsigned((ldo + 255) / 256), unsigned(std::min(ntok, 65535))), 256, 0, s>>>(c, out, ntok, ldo, sw, sx);
 }
 void int8_i32_to_h_scaled(const int32_t * c, __half * out, int ntok, int ldo, const float * sw, const float * sx, cudaStream_t s) {
-    if (ntok > 0 && ldo > 0)
-        i32_scaled_k<__half><<<dim3(unsigned((ldo + 255) / 256), unsigned(std::min(ntok, 65535))), 256, 0, s>>>(c, out, ntok, ldo, sw, sx);
+    if (ntok <= 0 || ldo <= 0) return;
+    const unsigned gy = unsigned(std::min(ntok, 65535));
+    const std::uintptr_t cb = reinterpret_cast<std::uintptr_t>(c);
+    const std::uintptr_t ob = reinterpret_cast<std::uintptr_t>(out);
+    const size_t n_el = size_t(ntok) * size_t(ldo);
+    const bool disjoint = (ob <= cb && cb - ob >= n_el * sizeof(__half)) ||
+                          (cb <= ob && ob - cb >= n_el * sizeof(int32_t));
+    if (!disjoint) throw std::invalid_argument("int8_i32_to_h_scaled: c and out must not overlap");
+    if ((ldo & 7) == 0 && (cb & 15u) == 0u && (ob & 15u) == 0u &&
+        (reinterpret_cast<std::uintptr_t>(sw) & 15u) == 0u) {
+        const int ldo8 = ldo >> 3;
+        i32_scaled_h_vec8_k<<<dim3(unsigned((ldo8 + 255) / 256), gy), 256, 0, s>>>(c, out, ntok, ldo8, sw, sx);
+        return;
+    }
+    i32_scaled_k<__half><<<dim3(unsigned((ldo + 255) / 256), gy), 256, 0, s>>>(c, out, ntok, ldo, sw, sx);
 }
 void int8_i32_to_f32_scaled(const int32_t * c, float * out, int ntok, int ldo, const float * sw, const float * sx, cudaStream_t s) {
     if (ntok <= 0 || ldo <= 0) return;
@@ -536,23 +571,29 @@ void int8_quant_grouped_rows(const __half * in, int ntok, int groups, int width,
 }
 
 void int8_i32_grouped_to_f32_scaled(const int32_t * c, float * out, int ntok, int groups, int rank,
-                                    const float * sw, const float * sx, cudaStream_t s) {
+                                    const float * sw, const float * sx, cudaStream_t s, int sx_stride) {
     if (ntok <= 0 || groups <= 0 || rank <= 0) return;
+    if (sx_stride < 0 || (sx_stride > 0 && sx_stride < ntok))
+        throw std::invalid_argument("int8_i32_grouped_to_f32_scaled: invalid sx_stride");
+    const int eff_stride = sx_stride > 0 ? sx_stride : ntok;
     const int ldo = groups * rank;
     const unsigned gy = unsigned(std::min(ntok, 65535));
-    if ((rank & 3) == 0 && (reinterpret_cast<uintptr_t>(c) & 15u) == 0u &&
-        (reinterpret_cast<uintptr_t>(out) & 15u) == 0u && (reinterpret_cast<uintptr_t>(sw) & 15u) == 0u) {
+    if ((rank & 3) == 0 && (reinterpret_cast<std::uintptr_t>(c) & 15u) == 0u &&
+        (reinterpret_cast<std::uintptr_t>(out) & 15u) == 0u && (reinterpret_cast<std::uintptr_t>(sw) & 15u) == 0u) {
         const int ldo4 = ldo >> 2;
-        i32_grouped_to_f32_vec4_k<<<dim3(unsigned((ldo4 + 255) / 256), gy), 256, 0, s>>>(c, out, ntok, rank >> 2, ldo4, sw, sx);
+        i32_grouped_to_f32_vec4_k<<<dim3(unsigned((ldo4 + 255) / 256), gy), 256, 0, s>>>(c, out, ntok, rank >> 2, ldo4, sw, sx, eff_stride);
         return;
     }
-    i32_grouped_to_f32_k<<<dim3(unsigned((ldo + 255) / 256), gy), 256, 0, s>>>(c, out, ntok, rank, ldo, sw, sx);
+    i32_grouped_to_f32_k<<<dim3(unsigned((ldo + 255) / 256), gy), 256, 0, s>>>(c, out, ntok, rank, ldo, sw, sx, eff_stride);
 }
 
 void int8_i32_grouped_to_i8_scaled(const int32_t * c, int8_t * out, float * out_sx, int ntok, int groups, int rank,
-                                   const float * sw, const float * sx, cudaStream_t s) {
+                                   const float * sw, const float * sx, cudaStream_t s, int sx_stride) {
     if (ntok <= 0 || groups <= 0 || rank <= 0) return;
-    i32_grouped_to_i8_k<<<unsigned(ntok), 256, 0, s>>>(c, out, out_sx, ntok, groups, rank, sw, sx);
+    if (sx_stride < 0 || (sx_stride > 0 && sx_stride < ntok))
+        throw std::invalid_argument("int8_i32_grouped_to_i8_scaled: invalid sx_stride");
+    const int eff_stride = sx_stride > 0 ? sx_stride : ntok;
+    i32_grouped_to_i8_k<<<unsigned(ntok), 256, 0, s>>>(c, out, out_sx, groups, rank, sw, sx, eff_stride);
 }
 
 bool Int8Gemm::supported() { return tqllm::has_mma_m16n8(); }

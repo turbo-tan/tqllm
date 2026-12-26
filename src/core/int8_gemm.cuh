@@ -20,7 +20,8 @@ namespace tqllm_cuda {
 void int8_quant_rows(const __half * in, int rows, int cols, int ld_in, int8_t * out, float * scale, cudaStream_t s);
 // Grouped transpose-quantise: in[ntok, groups * width] FP16 -> out[groups, ntok, width] INT8, scale[groups, ntok] FP32.
 void int8_quant_grouped_rows(const __half * in, int ntok, int groups, int width, int8_t * out, float * scale, cudaStream_t s);
-// out[m * ldo + n] = bf16(c[m * ldo + n] * sw[n] * sx[m]) / fp16 (same), n < ldo, m < ntok
+// out[m * ldo + n] = bf16(c[m * ldo + n] * sw[n] * sx[m]) / fp16 (same), n < ldo, m < ntok.
+// int8_i32_to_h_scaled requires disjoint c and out buffers (4B -> 2B); overlapping buffers throw std::invalid_argument.
 // SmoothQuant-style column scales for one int8 GEMM (x / scale, w * scale: the product is unchanged, the activation
 // outlier channels move into the weights, whose per-row int8 has room): scale[c] = ax[c]^alpha / aw[c]^(1 - alpha),
 // ax / aw the column abs-max of x and of w (int8_colmax_h accumulates into a zeroed out[cols])
@@ -38,13 +39,14 @@ struct Int8SplitDesc {
 void int8_i32_to_f32_scaled(const int32_t * c, float * out, int ntok, int ldo, const float * sw, const float * sx, cudaStream_t s);
 void int8_i32_to_f32_scaled_split(const int32_t * c, const Int8SplitDesc & splits, int ntok, int ldo,
                                   const float * sw, const float * sx, cudaStream_t s);
-// Grouped dequant of strided-batched int32 output c[ntok, groups * rank] with sw[groups * rank] and sx[groups, ntok].
-// Safe in-place when c == reinterpret_cast<const int32_t *>(out).
+// Grouped dequant of strided-batched int32 output c[ntok, groups * rank] with sw[groups * rank] and sx[groups, sx_stride]
+// (sx_stride == 0 defaults to ntok; negative or < ntok throws std::invalid_argument). Safe in-place when c == out.
 void int8_i32_grouped_to_f32_scaled(const int32_t * c, float * out, int ntok, int groups, int rank,
-                                    const float * sw, const float * sx, cudaStream_t s);
-// Fused grouped dequant + per-token INT8 requantisation into out[ntok, groups * rank] and out_sx[ntok].
+                                    const float * sw, const float * sx, cudaStream_t s, int sx_stride = 0);
+// Fused grouped dequant + per-token INT8 requantisation into out[ntok, groups * rank] and out_sx[ntok]
+// (sx_stride == 0 defaults to ntok; negative or < ntok throws std::invalid_argument).
 void int8_i32_grouped_to_i8_scaled(const int32_t * c, int8_t * out, float * out_sx, int ntok, int groups, int rank,
-                                   const float * sw, const float * sx, cudaStream_t s);
+                                   const float * sw, const float * sx, cudaStream_t s, int sx_stride = 0);
 
 class Int8Gemm {
 public:
