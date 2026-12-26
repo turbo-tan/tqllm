@@ -1942,7 +1942,7 @@ if(BUILD_TESTING)
   target_link_libraries(test-exact-strict PRIVATE tqllm)
   if(TQLLM_CUDA)
     target_link_libraries(test-exact-strict PRIVATE CUDA::cudart)
-  elseif(NOT TQLLM_CPU)
+  elseif(NOT TQLLM_CPU AND NOT TQLLM_VULKAN)  # CUDA, CPU, and Vulkan already compile model.cpp / registry.cpp into tqllm
     target_sources(test-exact-strict PRIVATE src/engine/model.cpp src/engine/registry.cpp)
     target_compile_definitions(test-exact-strict PRIVATE TQLLM_NEED_BUILTIN_ENGINES_STUB=1)
   endif()
