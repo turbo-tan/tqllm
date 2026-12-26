@@ -191,6 +191,7 @@ struct NgramTable {
     };
     mutable std::mutex run_mu_;
     mutable BatchScratch main_sc_;  // guarded by run_mu_; freed in ~NgramTable()
+    mutable size_t async_probed_bg_ = 0;  // guarded by run_mu_; count of bg workers probed in order for io_uring
     mutable std::mutex pool_mu_;
     mutable std::condition_variable cv_done_;
     mutable std::vector<std::unique_ptr<WorkerSlot>> slots_;
@@ -320,20 +321,68 @@ struct NgramTable {
     void dispatch_batches(size_t total_batches,
                           const std::function<void(size_t, BatchScratch &, size_t)> & fn) const {
         if (total_batches == 0) return;
-        if (total_batches == 1) {
+        if (total_batches == 1 &&
+            (!async_direct_io_.load(std::memory_order_acquire) ||
+             async_ring_seen_ok_.load(std::memory_order_acquire))) {
             thread_local BatchScratch sc;
             fn(0, sc, 0);
             return;
         }
         std::lock_guard<std::mutex> run_lk(run_mu_);
-        const size_t use_threads = std::min(pool_threads(), total_batches);
+        size_t start_batch = 0;
+        // Probe io_uring deterministically on worker 0 first, then background workers in strict ascending order
+        // (1, 2, ...), so a tight per-process RLIMIT_MEMLOCK ceiling caps `async_ring_cap_` to the exact workers
+        // that hold live rings instead of racing and falsely disabling io_uring globally.
+        if (async_direct_io_.load(std::memory_order_acquire)) {
+            if (!async_ring_seen_ok_.load(std::memory_order_acquire)) {
+                fn(start_batch++, main_sc_, 0);
+                if (start_batch >= total_batches) return;
+            }
+            if (async_direct_io_.load(std::memory_order_acquire)) {
+                const size_t probe_threads = std::min(pool_threads(), total_batches);
+                ensure_pool(probe_threads);
+                const size_t target_bg = std::min(workers_.size(), probe_threads > 1 ? (probe_threads - 1u) : 0u);
+                while (async_probed_bg_ < target_bg && start_batch < total_batches &&
+                       async_direct_io_.load(std::memory_order_acquire) &&
+                       async_probed_bg_ + 1u < async_ring_cap_.load(std::memory_order_acquire)) {
+                    const size_t w = async_probed_bg_;
+                    const size_t b = start_batch++;
+                    job_next_.store(b, std::memory_order_relaxed);
+                    job_total_ = b + 1u;
+                    job_fn_ = &fn;
+                    {
+                        std::lock_guard<std::mutex> lk(pool_mu_);
+                        job_err_ = nullptr;
+                        job_active_ = 1;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(slots_[w]->mu);
+                        ++slots_[w]->gen;
+                    }
+                    slots_[w]->cv.notify_one();
+                    std::exception_ptr probe_err;
+                    {
+                        std::unique_lock<std::mutex> lk(pool_mu_);
+                        cv_done_.wait(lk, [&] { return job_active_ == 0; });
+                        job_fn_ = nullptr;
+                        probe_err = job_err_;
+                        job_err_ = nullptr;
+                    }
+                    if (probe_err) std::rethrow_exception(probe_err);
+                    ++async_probed_bg_;
+                }
+                if (start_batch >= total_batches) return;
+            }
+        }
+        const size_t rem_batches = total_batches - start_batch;
+        const size_t use_threads = std::min(pool_threads(), rem_batches);
         ensure_pool(use_threads);
         const size_t active_bg = std::min(workers_.size(), use_threads > 1 ? (use_threads - 1u) : 0u);
         if (active_bg == 0) {
-            for (size_t b = 0; b < total_batches; ++b) fn(b, main_sc_, 0);
+            for (size_t b = start_batch; b < total_batches; ++b) fn(b, main_sc_, 0);
             return;
         }
-        job_next_.store(0, std::memory_order_relaxed);
+        job_next_.store(start_batch, std::memory_order_relaxed);
         job_total_ = total_batches;
         job_fn_ = &fn;
         {
@@ -487,13 +536,16 @@ struct NgramTable {
             if (n_pages > 0) {
                 if (used_async) {
                     async_ring_seen_ok_.store(true, std::memory_order_release);
-                } else if (worker_idx > 0 && async_ring_seen_ok_.load(std::memory_order_acquire)) {
-                    // Per-process ring ceiling (e.g. RLIMIT_MEMLOCK / EMFILE on Linux < 5.12): cap active ring
-                    // count to the workers that succeeded instead of disabling io_uring globally.
-                    size_t cur = async_ring_cap_.load(std::memory_order_relaxed);
-                    while (worker_idx < cur &&
-                           !async_ring_cap_.compare_exchange_weak(cur, worker_idx, std::memory_order_release,
-                                                                  std::memory_order_relaxed)) {}
+                } else if (async_ring_seen_ok_.load(std::memory_order_acquire)) {
+                    // Per-process ring ceiling (e.g. RLIMIT_MEMLOCK / EMFILE on Linux < 5.12): keep io_uring enabled
+                    // for workers that already hold rings, and clamp active pool workers when a background worker
+                    // (worker_idx > 0) hits the ceiling.
+                    if (worker_idx > 0) {
+                        size_t cur = async_ring_cap_.load(std::memory_order_relaxed);
+                        while (worker_idx < cur &&
+                               !async_ring_cap_.compare_exchange_weak(cur, worker_idx, std::memory_order_release,
+                                                                      std::memory_order_relaxed)) {}
+                    }
                 } else {
                     // io_uring unavailable on this process/filesystem: expand to the wide pread pool.
                     async_direct_io_.store(false, std::memory_order_release);

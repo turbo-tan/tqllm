@@ -1,6 +1,7 @@
 // Flash-Next MTP drafting: the MTP layer on prompt rows (catch-up) and drafts from its own output.
 #include <cstring>
 #include "fn_model.hpp"
+#include "core/pinned_host_cuda.hpp"
 #include "core/device_caps.hpp"
 #include "decode_rules.hpp"
 
@@ -89,7 +90,7 @@ void ensure_draft_noise(DecodeModel::MtpGraphs & g) {
     static_assert(sizeof(tqllm_cuda::FnDraftNoise) == 6 * sizeof(uint32_t), "FnDraftNoise layout");
     g.d_noise = std::make_unique<Device<uint32_t>>(6);
     g.d_noise_scratch = std::make_unique<Device<float>>(size_t(tqllm_cuda::kFnCoupledPickScratch));
-    ck(cudaHostAlloc(&g.h_noise, DecodeModel::MtpGraphs::kNoiseRing * sizeof(tqllm_cuda::FnDraftNoise), cudaHostAllocDefault));
+    ck(tqllm::pin_host(reinterpret_cast<void **>(&g.h_noise), DecodeModel::MtpGraphs::kNoiseRing * sizeof(tqllm_cuda::FnDraftNoise)));
     g.noise_now = tqllm_cuda::FnDraftNoise{0, 0, 0, 1.f, 0.f};
     g.h_noise[0] = g.noise_now;
     ck(cudaMemcpy(g.d_noise->p, g.h_noise, sizeof(tqllm_cuda::FnDraftNoise), cudaMemcpyHostToDevice));
@@ -150,17 +151,17 @@ void prepare_mtp_capture_buffers(DecodeModel & self, int saved_len, int rows, bo
         g.d_logits = std::make_unique<Device<float>>(size_t(cp.draft_head_rows()));
     if (!g.d_pack) g.d_pack = std::make_unique<Device<uint32_t>>(2 + tqllm_cuda::kFnSoftmaxPeakScratch);
     ensure_draft_noise(g);
-    if (!g.h_toks) ck(cudaHostAlloc(&g.h_toks, size_t(MN) * sizeof(int), cudaHostAllocDefault));
-    if (!g.h_pos) ck(cudaHostAlloc(&g.h_pos, sizeof(int), cudaHostAllocDefault));
-    if (!g.h_pack) ck(cudaHostAlloc(&g.h_pack, 2 * sizeof(uint32_t), cudaHostAllocDefault));
+    if (!g.h_toks) ck(tqllm::pin_host(reinterpret_cast<void **>(&g.h_toks), size_t(MN) * sizeof(int)));
+    if (!g.h_pos) ck(tqllm::pin_host(reinterpret_cast<void **>(&g.h_pos), sizeof(int)));
+    if (!g.h_pack) ck(tqllm::pin_host(reinterpret_cast<void **>(&g.h_pack), 2 * sizeof(uint32_t)));
     if (!for_chain && !cp.gpu_embd() && !g.h_de)
-        ck(cudaHostAlloc(&g.h_de, size_t(MN) * size_t(h) * sizeof(float), cudaHostAllocDefault));
+        ck(tqllm::pin_host(reinterpret_cast<void **>(&g.h_de), size_t(MN) * size_t(h) * sizeof(float)));
     if (for_chain) {
         constexpr int MC = DecodeModel::MtpGraphs::kMaxChain;
         if (!g.d_pos_chain) g.d_pos_chain = std::make_unique<Device<int>>(MC);
         if (!g.d_chain_packs) g.d_chain_packs = std::make_unique<Device<uint32_t>>(2 * MC);
-        if (!g.h_pos_chain) ck(cudaHostAlloc(&g.h_pos_chain, MC * sizeof(int), cudaHostAllocDefault));
-        if (!g.h_chain_packs) ck(cudaHostAlloc(&g.h_chain_packs, 2 * MC * sizeof(uint32_t), cudaHostAllocDefault));
+        if (!g.h_pos_chain) ck(tqllm::pin_host(reinterpret_cast<void **>(&g.h_pos_chain), MC * sizeof(int)));
+        if (!g.h_chain_packs) ck(tqllm::pin_host(reinterpret_cast<void **>(&g.h_chain_packs), 2 * MC * sizeof(uint32_t)));
     }
     if (self.mtp_att.qsa) {
         self.mtp_att.qsa->reserve_dpos(MN, cudaStreamPerThread);
@@ -329,7 +330,7 @@ int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * 
 DecodeModel::MtpEmbPinned & DecodeModel::mtp_emb_pinned(int h) {
     static MtpEmbPinned mp;
     if (!mp.pin[0]) for (int i = 0; i < 2; ++i) {
-        ck(cudaHostAlloc(reinterpret_cast<void **>(&mp.pin[i]), size_t(2048) * size_t(h) * sizeof(float), cudaHostAllocDefault));
+        ck(tqllm::pin_host(reinterpret_cast<void **>(&mp.pin[i]), size_t(2048) * size_t(h) * sizeof(float)));
         ck(cudaEventCreateWithFlags(&mp.done[i], cudaEventDisableTiming));
     }
     return mp;

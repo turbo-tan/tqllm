@@ -36,20 +36,30 @@ __device__ __forceinline__ __half2 u8_to_h2(uint32_t codes, uint32_t sel) {
     return __hadd2(*reinterpret_cast<const __half2 *>(&u), *reinterpret_cast<const __half2 *>(&neg1152));
 }
 
+// Pack the low 4-bit nibbles of 4 bytes into bits 0..15 in 3 instructions.
+__device__ __forceinline__ uint32_t pack_lo_nibbles4(uint32_t x) {
+    const uint32_t m = x & 0x0F0F0F0Fu;
+    return __byte_perm(m | (m >> 4), 0u, 0x4420u);
+}
+
+// Decode 4 packed MXFP4 bytes (8 E2M1 nibbles: 4 low -> lo_a/lo_b, 4 high -> hi_a/hi_b) into 4 __half2 pairs.
+__device__ __forceinline__ void decode4(uint32_t packed,
+                                        __half2 & lo_a, __half2 & lo_b,
+                                        __half2 & hi_a, __half2 & hi_b) {
+    const uint32_t cl = codes4(pack_lo_nibbles4(packed));
+    lo_a = u8_to_h2(cl, 0x5140u);
+    lo_b = u8_to_h2(cl, 0x5342u);
+    const uint32_t ch = codes4(pack_lo_nibbles4(packed >> 4));
+    hi_a = u8_to_h2(ch, 0x5140u);
+    hi_b = u8_to_h2(ch, 0x5342u);
+}
+
 // Unpack one 32-weight MXFP4 block (uint4 `q`) into 16 __half2 weights (w[0..7] = low nibbles 0..15, w[8..15] = high 16..31).
 __device__ __forceinline__ void unpack32(uint4 q, __half2 w[16]) {
     const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const uint32_t v = qw[i];
-        const uint32_t lo4 = (v & 0xFu) | ((v >> 4) & 0xF0u) | ((v >> 8) & 0xF00u) | ((v >> 12) & 0xF000u);
-        const uint32_t hi4 = ((v >> 4) & 0xFu) | ((v >> 8) & 0xF0u) | ((v >> 12) & 0xF00u) | ((v >> 16) & 0xF000u);
-        const uint32_t cl = codes4(lo4);
-        const uint32_t ch = codes4(hi4);
-        w[2 * i + 0] = u8_to_h2(cl, 0x5140u);
-        w[2 * i + 1] = u8_to_h2(cl, 0x5342u);
-        w[8 + 2 * i + 0] = u8_to_h2(ch, 0x5140u);
-        w[8 + 2 * i + 1] = u8_to_h2(ch, 0x5342u);
+        decode4(qw[i], w[2 * i + 0], w[2 * i + 1], w[8 + 2 * i + 0], w[8 + 2 * i + 1]);
     }
 }
 

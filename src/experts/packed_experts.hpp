@@ -8,6 +8,7 @@
 #include "quant_kernels.cuh"
 #include "tq3_expert_cache.hpp"
 #include "packed_span.hpp"
+#include "../core/platform/std_fds.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -73,7 +74,7 @@ inline PackedExperts open_packed(const std::string & path) {
         off += b * uint64_t(pe.experts);
     }
     packed_detail::need(pe.bytes == off, "packed file size differs from its header");
-    const int fd = ::open(path.c_str(), O_RDONLY);
+    const int fd = off_std_fds(::open(path.c_str(), O_RDONLY));
     packed_detail::need(fd >= 0, "cannot open " + path);
     void * m = ::mmap(nullptr, pe.bytes, PROT_READ, MAP_SHARED, fd, 0);
     ::close(fd);

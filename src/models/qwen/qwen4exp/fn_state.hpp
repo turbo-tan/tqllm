@@ -1,6 +1,7 @@
 #pragma once
 // Flash-Next per-sequence state: GDN recurrent state, attention K/V buffers and QSA indexer keys.
 #include "fn_checkpoint.hpp"
+#include "core/pinned_host.hpp"
 #include "decode_rules.hpp"
 #include "memory_plan.hpp"
 #include "fn_loop_cuda.cuh"
@@ -66,7 +67,7 @@ struct KvBuf {
                 // 700 MB of K/V pages, about 690 MB free beside the banks), and the QSA indexer allocated next failed
                 // "out of memory (qwen4exp_qsa.cu:1209)"
                 for (size_t i = 0; i < on_host.size(); ++i)
-                    if (!map_host_page(i)) { m.unreserve(p, reserved); throw std::runtime_error("out of memory: attention KV page"); }
+                    if (!map_host_page(i)) { m.unreserve(p, reserved); throw std::runtime_error(tqllm::pin_refused_text(page, tqllm::is_wsl())); }
                 return;
             }
         }

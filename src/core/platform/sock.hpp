@@ -1,5 +1,6 @@
 #pragma once
 // Minimal TCP socket layer for the multi-GPU control and data links: POSIX sockets, or Winsock on Windows.
+#include "std_fds.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -39,7 +40,7 @@ inline fd_t tcp() {
     const SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     return s == INVALID_SOCKET ? kBad : fd_t(s);
 #else
-    return fd_t(::socket(AF_INET, SOCK_STREAM, 0));
+    return fd_t(tqllm::off_std_fds(::socket(AF_INET, SOCK_STREAM, 0)));
 #endif
 }
 inline void close(fd_t fd) {
@@ -101,7 +102,7 @@ inline fd_t accept(fd_t ls) {
     const SOCKET s = ::accept(SOCKET(ls), nullptr, nullptr);
     return s == INVALID_SOCKET ? kBad : fd_t(s);
 #else
-    return fd_t(::accept(int(ls), nullptr, nullptr));
+    return fd_t(tqllm::off_std_fds(::accept(int(ls), nullptr, nullptr)));
 #endif
 }
 inline bool connect(fd_t fd, const std::string & ip, int port) {

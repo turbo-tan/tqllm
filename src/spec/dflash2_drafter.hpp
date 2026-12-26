@@ -72,8 +72,8 @@ public:
     size_t device_bytes() const { return bytes_; }
     // stop a chain at the first draft below this probability among its position's 16 best (0: always block - 1)
     void set_tau(float t) { tau_ = t; }
-    // sampled request: the next draft() chain picks by the target's Gumbel noise for output indexes base, base + 1, ...
-    // (dflash_chain_coupled); off = the greedy lattice chain
+    // sampled request: the next draft() chain or draft_tree() picks by the target's Gumbel noise for output indexes base,
+    // base + 1, ... (dflash_chain_coupled, TreeNoise); off = the greedy lattice chain or tree
     void set_noise(bool on, uint64_t seed, uint32_t base, float temp, float log_cut) {
         noise_on_ = on && temp > 0.f; noise_seed_ = seed; noise_base_ = base; noise_inv_temp_ = temp > 0.f ? 1.f / temp : 1.f;
         noise_log_cut_ = log_cut;

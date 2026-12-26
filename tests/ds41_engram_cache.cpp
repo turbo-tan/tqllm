@@ -237,6 +237,16 @@ void test_compact_mxfp8_cache_and_prefetch() {
     Ds41RowReader ref_rr;
     ref_rr.open(g, "per_layer_token_embd.weight");
 
+    // Unopened reader: set_cache_bytes and prefetch_rows must be safe no-ops.
+    {
+        Ds41RowReader unopened;
+        unopened.set_cache_bytes(64u << 10);
+        const int64_t r0 = 0;
+        unopened.prefetch_rows(&r0, 1);
+        check(unopened.cache_capacity_rows() == 0 && unopened.cache_bytes() == 0,
+              "unopened Ds41RowReader ignores set_cache_bytes and prefetch_rows");
+    }
+
     // Overflow & boundary budget checks: SIZE_MAX caps cleanly to nrows; 0 disables.
     Ds41RowReader ovf_rr;
     ovf_rr.open(g, "per_layer_token_embd.weight");

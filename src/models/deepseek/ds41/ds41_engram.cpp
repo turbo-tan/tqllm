@@ -481,7 +481,7 @@ void Ds41RowReader::open(const GgufFile & g, const std::string & tensor_name) {
 
 void Ds41RowReader::set_cache_bytes(size_t bytes) {
     cache_.reset();
-    if (!bytes || cols_ <= 0 || num_rows_ <= 0) return;
+    if (!is_open() || !bytes || cols_ <= 0 || num_rows_ <= 0) return;
     constexpr size_t kMax = std::numeric_limits<size_t>::max();
     const size_t ht_max_cap = (kMax >> 2) / sizeof(int32_t);
     const size_t max_rows = std::min({size_t(num_rows_), size_t(std::numeric_limits<int32_t>::max()), ht_max_cap});
@@ -570,7 +570,7 @@ void Ds41RowReader::fetch_sorted_raw(const std::vector<uint64_t> & uniq_rows, ui
 void Ds41RowReader::prefetch_rows(const int64_t * rows, size_t count,
                                   const std::atomic<bool> * cancel,
                                   const std::function<void()> & before_chunk) const {
-    if (count == 0 || !cache_) return;
+    if (!is_open() || count == 0 || !cache_) return;
     if (cancel && cancel->load(std::memory_order_acquire)) return;
 
     std::vector<int64_t> valid;
