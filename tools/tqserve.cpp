@@ -20,6 +20,7 @@
 #include "tqsense.hpp"
 #include "flags_gen.hpp"
 #if TQLLM_WITH_CUDA
+#include "device_code.hpp"
 #include "device_free_cuda.hpp"
 #include "kv_format.hpp"
 #include "models/qwen/qwen35/pplx_embed.hpp"
@@ -614,6 +615,15 @@ int main(int argc, char ** argv) {
         // the pictures' encoder and the embedding model load without a tqllm::Model, so the limit starts here
         (void) tqllm::engines();
         const tqllm::VramBudget vram_budget(size_t(std::max(0L, engine.vram_budget_mb)) << 20);
+#if TQLLM_WITH_CUDA
+        {   // before any weights are read: a card this build has no code for stops here, with the way out
+            int current = 0, visible = 0;
+            if (cudaGetDevice(&current) == cudaSuccess && cudaGetDeviceCount(&visible) == cudaSuccess)
+                tqllm::require_gpu_code(tqllm::cards_in_use(current, visible, engine.split_layers, engine.split_tp,
+                                                            engine.tp_explicit || engine.tp_world > 1, int(engine.split_at.size())));
+            else (void) cudaGetLastError();
+        }
+#endif
         std::cerr << "tqserve: loading model from " << model_path << "\n";
         tqllm::Tokenizer tokenizer;
         tokenizer.load(tokenizer_path);

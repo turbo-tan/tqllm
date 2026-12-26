@@ -1056,20 +1056,22 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                       cp->draft_head_topk16_bf16(x, n, vals, idx, scr, s);
                   });
           }
+          size_t post_need = need;
+          if (!f.drafter && mrun.dflash) {
+              auto m = mrun;
+              m.dflash = false;
+              m.pool_headroom = 0;
+              post_need = tqllm::flashnext::auto_plan_keep_bytes(m, state_est, state, reserve);
+          }
           if (f.slots >= c.experts) {
-              checkpoint.prepare_gpu_embd(need);
-              if (!f.drafter && run.head_here() && !run.small_card && tqllm::device_free_bytes() > (size_t(768) << 20)) checkpoint.prepare_verify_head();
+              checkpoint.prepare_gpu_embd(post_need);
+              if (!f.drafter && run.head_here() && !run.small_card &&
+                  tqllm::device_free_bytes() > std::max(post_need, size_t(768) << 20))
+                  checkpoint.prepare_verify_head(post_need);
           }
           // Multi-slot discrete cards: post-bank head / embedding uploads should stay above `post_need`; under --split layer
           // every rank agrees on "enough room" via split_min so any single short rank triggers a lockstep resize.
           if (slots_.size() > 1 && (run.split || (!run.small_card && f.slots > 1))) {
-              size_t post_need = need;
-              if (!f.drafter && mrun.dflash) {
-                  auto m = mrun;
-                  m.dflash = false;
-                  m.pool_headroom = 0;
-                  post_need = tqllm::flashnext::auto_plan_keep_bytes(m, state_est, state, reserve);
-              }
               size_t fr_after = post_need;
               if (!run.small_card && f.slots > 1) {
                   ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
@@ -1085,6 +1087,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                                    fr_after / 1048576.0, post_need / 1048576.0);
                   else
                       std::fprintf(stderr, "tqllm: WARNING: another --split layer rank fell short after post-bank uploads; resizing banks\n");
+                  if (checkpoint.gpu_embd_bytes() > 0) (void) release_gpu_embd_if_loaded("post-bank resize");
                   size_banks(post_need);
               }
           }
@@ -1265,7 +1268,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         if (const size_t n = checkpoint.warm_tensors(8, run.owns_ple(c) ? host_ram : 0., ple_available()))
             std::fprintf(stderr, "tqllm: per-layer token embedding cached again after the banks: %.1f GB in %.0f s\n", n / 1e9,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-        if (run.owns_ple(c)) checkpoint.prepare_gpu_ple();
+        if (run.owns_ple(c))
+            checkpoint.prepare_gpu_ple(tqllm::flashnext::host_keep_for_requests(mem_shape(), mem_run(), run.unified_memory, c.hidden, f.seq_fixed,
+                                       tqllm::flashnext::park_reserve_bytes(run.unified_memory, tqllm::host_ram_bytes())));
     }
     if(f.cold_reclaim_hot) {
         ck(cudaDeviceSynchronize());
