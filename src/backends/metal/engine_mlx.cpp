@@ -55,8 +55,6 @@ public:
     ~MlxQwen35Engine() override;
     int slots() const override;
     uint32_t context() const override;
-    bool kv_idle_pending() const override;
-    bool kv_idle_step() override;
     bool has_drafter() const override;
     bool native_mtp() const override;
     bool incremental() const override;
@@ -203,8 +201,6 @@ MlxQwen35Engine::MlxQwen35Engine(const std::string& weights, const std::string& 
 MlxQwen35Engine::~MlxQwen35Engine() = default;  // Impl is complete here
 int MlxQwen35Engine::slots() const {return 1;}
 uint32_t MlxQwen35Engine::context() const {return impl_->context_;}
-bool MlxQwen35Engine::kv_idle_pending() const {return false;}
-bool MlxQwen35Engine::kv_idle_step() {return false;}
 bool MlxQwen35Engine::has_drafter() const {return impl_->drafter != nullptr;}
 bool MlxQwen35Engine::native_mtp() const {return false;}
 bool MlxQwen35Engine::first_logits(std::vector<float>& out) const {out = impl_->first; return !out.empty();}

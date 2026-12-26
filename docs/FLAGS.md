@@ -42,6 +42,9 @@ command-line options (`docs/CONFIG.md`).
 | Flag | Default | What it does | Use instead |
 |---|---|---|---|
 | `TQLLM_DEBUG` | off | comma list of diagnostics, each key or key:value; every key is in config/debug_keys.yaml and the Debug keys table below |  |
+| `TQLLM_KERNEL_TRACE_DIR` | - | folder for the records of tools/dev/kernel_trace.cpp (which kernels a process launches); read by that library only, not by the engine |  |
+| `TQLLM_KERNEL_TRACE_LABEL` | - | name of the run in those records, for a model run that is no ctest |  |
+| `TQLLM_KERNEL_TRACE_CUPTI` | - | path of the libcupti.so the trace library loads (default: libcupti.so of the library path) |  |
 | `TQLLM_DFLASH_DRAFTS` | - | Muse DFlash2: override max draft tokens per speculative round (0..block-1) |  |
 | `TQLLM_DFLASH_TAU` | 0 | Muse DFlash2: confidence threshold among top-16 candidates to truncate draft chain |  |
 | `TQLLM_TOPK_MT` | 0 | multi-tile override for u4h/k3 topk16 verification head (0 = auto) |  |
@@ -203,7 +206,7 @@ Generated from `config/debug_keys.yaml`.
 | `nc_place_trace` |  | NemoChonk: one stderr line per routed-MoE call with the expert placement (VRAM hit, sync promote, GPU scratch, CPU lane, async promote) for determinism diffs |
 | `profile` |  | spec round phases |
 | `profile_decode` | 1 | with profile_req: the capture covers that request's decode instead of its prefill |
-| `profile_req` | N | cudaProfilerStart at the N-th request's prefill, stop after it (nsys --capture-range=cudaProfilerApi); also times the first LM-head use |
+| `profile_req` | N | cudaProfilerStart at the N-th request's prefill, stop after it (nsys --capture-range=cudaProfilerApi); also times the first LM-head use and logs each request's host times (tqserve: encode, wait, kept prefix; engine: req +) |
 | `gputime` |  | Qwen4 MLX: print GPU timeline covered per decode step (QWEN4_GPU); set MLX_MAX_OPS_PER_BUFFER large; not for scored runs |
 | `opcount` |  | Qwen4 MLX: print graph primitives per decode step (QWEN4_OPS); disables intermediate async_eval, not for scored runs |
 | `q4d_time` |  | Q4MetalDecode: synchronise between bridge phases and print their wall times (Q4D_TIME); not for scored runs |

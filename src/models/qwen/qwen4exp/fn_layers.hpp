@@ -362,6 +362,16 @@ inline void kv_decode_tail_to_device(AttentionState & a, size_t k_rb, size_t v_r
     a.k->ensure_range_on_device(k_rb, pos, end, a.len, false);
     a.v->ensure_range_on_device(v_rb, pos, end, a.len, false);
 }
+// the QSA selection scratch every layer shares, for a step of `rows` queries (qsa_scratch_rows)
+inline tqllm_cuda::QsaBatchScratch * shared_qsa_scratch(const Checkpoint & cp, int rows, int ratio, int top_k) {
+    auto & batch = cp.rt.qsa_batch;
+    if (!batch || batch->max_queries < rows) {
+        batch.reset(); ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
+        batch = std::make_unique<tqllm_cuda::QsaBatchScratch>(
+            tqllm::flashnext::qsa_scratch_rows(rows, cp.rt.kv_capacity, tqllm::device_free_bytes()), cp.rt.kv_capacity, ratio, top_k);
+    }
+    return batch.get();
+}
 inline void attention_core(const Checkpoint & checkpoint, const float * input_p, float * result, int n,
                            int layer, const Fixtures * fixtures, AttentionState * carry, const AttnPre * pre = nullptr, float * raw_out = nullptr,
                            const __half * input_h = nullptr, const __nv_bfloat16 * input_b = nullptr,
@@ -561,16 +571,9 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
             Device<float> iq(size_t(n) * iheads * idim);
             checkpoint.project(prefix + "indexer.q_proj.weight", input.p, iq.p, c.hidden, iheads * idim, n);
             const float * qnorm = checkpoint.dense_device(prefix + "indexer.q_norm.weight");
-            auto & rt_batch = checkpoint.rt.qsa_batch;
             const int qb = std::min(n, checkpoint.rt.qsa_block);
             tqllm_cuda::QsaBatchScratch * batch_ptr = qsa_batch_in;
-            if (!batch_ptr) {
-                if (!rt_batch || rt_batch->max_queries < qb) {
-                    rt_batch.reset(); ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
-                    rt_batch = std::make_unique<tqllm_cuda::QsaBatchScratch>(std::max(qb, 16), checkpoint.rt.kv_capacity, ratio, top_k);
-                }
-                batch_ptr = rt_batch.get();
-            }
+            if (!batch_ptr) batch_ptr = shared_qsa_scratch(checkpoint, qb, ratio, top_k);
             for (int q0 = 0; q0 < n; q0 += qb) {
                 const int nb = std::min(qb, n - q0);
                 require(!d_par || (q0 == 0 && nb == n), "QSA tree verify requires single batch");

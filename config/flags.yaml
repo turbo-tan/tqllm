@@ -27,6 +27,18 @@ flags:
     kind: debug
     default: "off"
     doc: "comma list of diagnostics, each key or key:value; every key is in config/debug_keys.yaml and the Debug keys table below"
+  - name: TQLLM_KERNEL_TRACE_DIR
+    kind: debug
+    default: "-"
+    doc: "folder for the records of tools/dev/kernel_trace.cpp (which kernels a process launches); read by that library only, not by the engine"
+  - name: TQLLM_KERNEL_TRACE_LABEL
+    kind: debug
+    default: "-"
+    doc: "name of the run in those records, for a model run that is no ctest"
+  - name: TQLLM_KERNEL_TRACE_CUPTI
+    kind: debug
+    default: "-"
+    doc: "path of the libcupti.so the trace library loads (default: libcupti.so of the library path)"
   - name: TQLLM_MATVEC_RULE
     kind: user
     default: "-"

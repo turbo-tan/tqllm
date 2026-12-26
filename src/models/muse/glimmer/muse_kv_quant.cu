@@ -69,9 +69,17 @@ void launch_attn_hd128_quant(const bf16 * q, const void * kc, const void * vc,
                              void * out, float * part, const int * dpos,
                              int rows, int seq_hint, int n_head, int n_head_kv,
                              float scale, PrepOut mode, cudaStream_t s,
-                             const int * d_tree_dep, const uint16_t * d_tree_anc) {
+                             const int * d_tree_dep, const uint16_t * d_tree_anc,
+                             const int32_t * picks = nullptr, int pick_width = 0,
+                             uint32_t row_mask = 0xffffffffu) {
+    if (picks) {
+        if (rows <= 0 || pick_width <= 0 || row_mask == 0u) return;
+        if (rows > 32) {
+            throw std::invalid_argument("muse: indirect QSA attention supports at most 32 rows");
+        }
+    }
     const int gqa = n_head / n_head_kv;
-    if (rows > 16 && muse_dev_has_tc_sm80()) {
+    if (rows > 16 && !picks && muse_dev_has_tc_sm80()) {
         const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>((rows * gqa + 63) / 64), 1u);
         switch (mode) {
             case PrepOut::Bf16:
@@ -94,50 +102,83 @@ void launch_attn_hd128_quant(const bf16 * q, const void * kc, const void * vc,
         return;
     }
 
-    const int eff_seq = std::max(1, seq_hint);
+    const int eff_seq = picks ? std::max(1, pick_width) : std::max(1, seq_hint);
+    const uint32_t active_mask = picks ? row_mask : 0xffffffffu;
+    auto chunk_row_mask = [&](int row_offset, int chunk_rows) -> uint32_t {
+        if (active_mask == 0xffffffffu) return 0xffffffffu;
+        const uint32_t shifted = active_mask >> row_offset;
+        const uint32_t low = (chunk_rows >= 32) ? 0xffffffffu : ((1u << chunk_rows) - 1u);
+        return shifted & low;
+    };
+
+    constexpr int scratch_rows = tqllm_muse::kAttnSplitScratchRows;
+    const size_t row_elems = size_t(n_head) * 128u;
+    static_assert(sizeof(bf16) == sizeof(__half), "all PrepOut modes store 2-byte elements");
     if (muse_dev_has_tc_sm80()) {
-        const int q_blocks = (rows * gqa + 63) / 64;
         const int n_splits = std::clamp((eff_seq + 63) / 64, 4, 24);
-        const dim3 tc_grid{static_cast<unsigned>(n_splits), static_cast<unsigned>(n_head_kv), static_cast<unsigned>(q_blocks)};
-        muse_attn_decode_tc_split_hd128_k<64, 32, K_BITS, V_BITS><<<tc_grid, 128, 0, s>>>(
-            q, kc, vc, kc_s, vc_s, part, dpos, rows, n_head, n_head_kv, n_splits, scale, 0, 0,
-            d_tree_dep, d_tree_anc);
-        tqllm_muse::attention_hd128_merge_gate(part, gate, gate_stride, out, rows, n_head, n_splits, mode, s);
+        for (int row_offset = 0; row_offset < rows; row_offset += scratch_rows) {
+            const int chunk_rows = std::min(rows - row_offset, scratch_rows);
+            const uint32_t cmask = chunk_row_mask(row_offset, chunk_rows);
+            if (cmask == 0u) continue;
+            const size_t offset = size_t(row_offset) * row_elems;
+            const int32_t * chunk_picks = picks ? (picks + size_t(row_offset) * size_t(pick_width)) : nullptr;
+            const dim3 tc_grid = picks
+                ? dim3{static_cast<unsigned>(chunk_rows * ((gqa + 63) / 64)),
+                       static_cast<unsigned>(n_splits),
+                       static_cast<unsigned>(n_head_kv)}
+                : dim3{static_cast<unsigned>(n_splits),
+                       static_cast<unsigned>(n_head_kv),
+                       static_cast<unsigned>((chunk_rows * gqa + 63) / 64)};
+            muse_attn_decode_tc_split_hd128_k<64, 32, K_BITS, V_BITS><<<tc_grid, 128, 0, s>>>(
+                q + offset, kc, vc, kc_s, vc_s, part, dpos, chunk_rows, n_head, n_head_kv, n_splits, scale, 0, 0,
+                picks ? nullptr : d_tree_dep, picks ? nullptr : d_tree_anc,
+                chunk_picks, pick_width, cmask);
+            tqllm_muse::attention_hd128_merge_gate(part, gate + size_t(row_offset) * gate_stride, gate_stride,
+                                                 static_cast<char *>(out) + offset * sizeof(bf16),
+                                                 chunk_rows, n_head, n_splits, mode, s, cmask);
+        }
         return;
     }
     if (muse_dev_is_sm70()) {
         const int n_splits = std::clamp((eff_seq + 63) / 64, 4, 24);
-        constexpr int scratch_rows = tqllm_muse::kAttnSplitScratchRows;
-        const size_t row_elems = size_t(n_head) * 128u;
         for (int row_offset = 0; row_offset < rows; row_offset += scratch_rows) {
             const int chunk_rows = std::min(rows - row_offset, scratch_rows);
+            const uint32_t cmask = chunk_row_mask(row_offset, chunk_rows);
+            if (cmask == 0u) continue;
             const size_t offset = size_t(row_offset) * row_elems;
-            const int q_blocks = (chunk_rows * gqa + 31) / 32;
-            const dim3 tc_grid{unsigned(n_splits), unsigned(n_head_kv), unsigned(q_blocks)};
+            const int32_t * chunk_picks = picks ? (picks + size_t(row_offset) * size_t(pick_width)) : nullptr;
+            const dim3 tc_grid = picks
+                ? dim3{unsigned(chunk_rows * ((gqa + 31) / 32)), unsigned(n_splits), unsigned(n_head_kv)}
+                : dim3{unsigned(n_splits), unsigned(n_head_kv), unsigned((chunk_rows * gqa + 31) / 32)};
             muse_attn_decode_tc_volta_split_hd128_k<K_BITS, V_BITS><<<tc_grid, 128, 0, s>>>(
                 q + offset, kc, vc, kc_s, vc_s, part, dpos, chunk_rows, n_head, n_head_kv,
-                n_splits, row_offset, scale, 0, 0, d_tree_dep, d_tree_anc);
+                n_splits, row_offset, scale, 0, 0,
+                picks ? nullptr : d_tree_dep, picks ? nullptr : d_tree_anc,
+                chunk_picks, pick_width, cmask);
             tqllm_muse::attention_hd128_merge_gate(part, gate + size_t(row_offset) * gate_stride, gate_stride,
                                                  static_cast<char *>(out) + offset * sizeof(bf16),
-                                                 chunk_rows, n_head, n_splits, mode, s);
+                                                 chunk_rows, n_head, n_splits, mode, s, cmask);
         }
         return;
     }
     const int n_splits = std::clamp((eff_seq + 15) / 16, 4, kAttnDecodeMaxSplits);
     const int gqa_chunks = (gqa + 15) / 16;
     const int threads = std::min(gqa, 16) * 32;
-    constexpr int scratch_rows = tqllm_muse::kAttnSplitScratchRows;
-    const size_t row_elems = size_t(n_head) * 128u;
     for (int row_offset = 0; row_offset < rows; row_offset += scratch_rows) {
         const int chunk_rows = std::min(rows - row_offset, scratch_rows);
+        const uint32_t cmask = chunk_row_mask(row_offset, chunk_rows);
+        if (cmask == 0u) continue;
         const size_t offset = size_t(row_offset) * row_elems;
+        const int32_t * chunk_picks = picks ? (picks + size_t(row_offset) * size_t(pick_width)) : nullptr;
         const dim3 split_grid(unsigned(n_splits), unsigned(n_head_kv * gqa_chunks), unsigned(chunk_rows));
         muse_attn_decode_split_hd128_quant_k<K_BITS, V_BITS><<<split_grid, unsigned(threads), 0, s>>>(
             q + offset, kc, vc, kc_s, vc_s, part, dpos, n_head, n_head_kv, gqa_chunks,
-            n_splits, row_offset, scale, d_tree_dep, d_tree_anc);
+            n_splits, row_offset, scale,
+            picks ? nullptr : d_tree_dep, picks ? nullptr : d_tree_anc,
+            chunk_picks, pick_width, cmask);
         tqllm_muse::attention_hd128_merge_gate(part, gate + size_t(row_offset) * gate_stride, gate_stride,
                                              static_cast<char *>(out) + offset * sizeof(bf16),
-                                             chunk_rows, n_head, n_splits, mode, s);
+                                             chunk_rows, n_head, n_splits, mode, s, cmask);
     }
 }
 
@@ -181,22 +222,23 @@ void attention_hd128_gated_quant(const bf16 * q, const void * kc, const void * v
                                  void * out, float * part, const int * dpos,
                                  int rows, int seq_hint, int n_head, int n_head_kv,
                                  float scale, PrepOut mode, cudaStream_t s,
-                                 const int * d_tree_dep, const uint16_t * d_tree_anc) {
+                                 const int * d_tree_dep, const uint16_t * d_tree_anc,
+                                 const int32_t * picks, int pick_width, uint32_t row_mask) {
     const int code = k_bits * 100 + v_bits;
     switch (code) {
         case 1616:
             attention_hd128_gated(q, static_cast<const bf16 *>(kc), static_cast<const bf16 *>(vc),
                                   gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv,
-                                  scale, 0, 0, mode, s, d_tree_dep, d_tree_anc);
+                                  scale, 0, 0, mode, s, d_tree_dep, d_tree_anc, picks, pick_width, row_mask);
             return;
-        case 808: launch_attn_hd128_quant<8, 8>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
-        case 404: launch_attn_hd128_quant<4, 4>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
-        case 804: launch_attn_hd128_quant<8, 4>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
-        case 408: launch_attn_hd128_quant<4, 8>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
-        case 1608: launch_attn_hd128_quant<16, 8>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
-        case 816: launch_attn_hd128_quant<8, 16>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
-        case 1604: launch_attn_hd128_quant<16, 4>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
-        case 416: launch_attn_hd128_quant<4, 16>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
+        case 808: launch_attn_hd128_quant<8, 8>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc, picks, pick_width, row_mask); return;
+        case 404: launch_attn_hd128_quant<4, 4>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc, picks, pick_width, row_mask); return;
+        case 804: launch_attn_hd128_quant<8, 4>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc, picks, pick_width, row_mask); return;
+        case 408: launch_attn_hd128_quant<4, 8>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc, picks, pick_width, row_mask); return;
+        case 1608: launch_attn_hd128_quant<16, 8>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc, picks, pick_width, row_mask); return;
+        case 816: launch_attn_hd128_quant<8, 16>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc, picks, pick_width, row_mask); return;
+        case 1604: launch_attn_hd128_quant<16, 4>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc, picks, pick_width, row_mask); return;
+        case 416: launch_attn_hd128_quant<4, 16>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc, picks, pick_width, row_mask); return;
         default:
             throw std::invalid_argument("muse: unsupported KV bit pair");
     }
@@ -308,6 +350,78 @@ void tp_load_pair_sysmem_u2(const void * src_sysmem, void * dst_a, size_t bytes_
         static_cast<const uint2 *>(src_sysmem),
         static_cast<uint2 *>(dst_a), n2_a,
         static_cast<uint2 *>(dst_b), n2_total);
+}
+
+namespace {
+__global__ void __launch_bounds__(256) muse_compact_tree_kv_k(
+    const MuseTreeKvDesc * __restrict__ descs,
+    const int * __restrict__ path,
+    int m,
+    int pos
+) {
+    const MuseTreeKvDesc d = descs[blockIdx.x];
+    auto copy_plane = [&](void * base, size_t rb, int src_slot, int dst_slot) {
+        if (!base || rb == 0) return;
+        const auto * s = static_cast<const uint8_t *>(base) + size_t(src_slot) * rb;
+        auto * t = static_cast<uint8_t *>(base) + size_t(dst_slot) * rb;
+        if ((rb & 15u) == 0u && (reinterpret_cast<uintptr_t>(s) & 15u) == 0u && (reinterpret_cast<uintptr_t>(t) & 15u) == 0u) {
+            const size_t nv = rb >> 4;
+            const auto * s4 = reinterpret_cast<const uint4 *>(s);
+            auto * t4 = reinterpret_cast<uint4 *>(t);
+            for (size_t i = size_t(threadIdx.x); i < nv; i += size_t(blockDim.x)) {
+                t4[i] = s4[i];
+            }
+        } else {
+            for (size_t i = size_t(threadIdx.x); i < rb; i += size_t(blockDim.x)) {
+                t[i] = s[i];
+            }
+        }
+    };
+    for (int j = 1; j < m; ++j) {
+        const int src_rel = path[j];
+        if (src_rel != j) {
+            const int dst_slot = (d.ring > 0) ? ((pos + j) % d.ring) : (pos + j);
+            const int src_slot = (d.ring > 0) ? ((pos + src_rel) % d.ring) : (pos + src_rel);
+            copy_plane(d.kc, d.row_bytes_k, src_slot, dst_slot);
+            copy_plane(d.vc, d.row_bytes_v, src_slot, dst_slot);
+            copy_plane(d.kc_s, d.row_bytes_s, src_slot, dst_slot);
+            copy_plane(d.vc_s, d.row_bytes_s, src_slot, dst_slot);
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256) muse_compact_tree_feat_k(
+    bf16 * __restrict__ feat,
+    size_t feat_dim,
+    const int * __restrict__ path,
+    int m
+) {
+    const size_t nv = (feat_dim * sizeof(bf16)) >> 4;
+    for (int j = 1; j < m; ++j) {
+        const int src_rel = path[j];
+        if (src_rel != j) {
+            const auto * s4 = reinterpret_cast<const uint4 *>(feat + size_t(src_rel) * feat_dim);
+            auto * t4 = reinterpret_cast<uint4 *>(feat + size_t(j) * feat_dim);
+            for (size_t i = size_t(threadIdx.x); i < nv; i += size_t(blockDim.x)) {
+                t4[i] = s4[i];
+            }
+        }
+        __syncthreads();
+    }
+}
+}  // namespace
+
+void compact_tree_kv(const MuseTreeKvDesc * d_descs, int n_layers, const int * d_path, int m, int pos, cudaStream_t s) {
+    if (n_layers > 0 && m > 1) {
+        muse_compact_tree_kv_k<<<unsigned(n_layers), 256, 0, s>>>(d_descs, d_path, m, pos);
+    }
+}
+
+void compact_tree_feat(bf16 * feat, size_t feat_dim, const int * d_path, int m, cudaStream_t s) {
+    if (feat && feat_dim > 0 && m > 1) {
+        muse_compact_tree_feat_k<<<1, 256, 0, s>>>(feat, feat_dim, d_path, m);
+    }
 }
 
 }  // namespace tqllm_muse
