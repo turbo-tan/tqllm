@@ -637,4 +637,10 @@ inline uint64_t most_host_ram(const RequestHostRam & ram, uint64_t chunks, Avail
     return most();
 }
 
+// Whether startup fills partial GPU expert banks (slots < experts): discrete cards with packed experts or a warmed
+// host tier DMA from pinned RAM in ~0.2 s (0 disk reads); unified memory and unwarmed tiers skip partial banks.
+inline bool preload_partial_banks(bool unified_memory, bool has_tier, int tier_warmed, bool has_expert_profile) noexcept {
+    return !unified_memory && (!has_tier || tier_warmed > 0) && !has_expert_profile;
+}
+
 }  // namespace tqllm::flashnext

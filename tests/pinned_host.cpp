@@ -170,6 +170,56 @@ int main() {
               "too little RAM takes the elastic pieces only");
         for (int k = 0; k < t.chunks(); ++k) if (t.attached(k)) unpin(t.detach(k));
     }
+    {   // Idle 1-chunk attach up to OS pin ceiling, refusal backoff, ChunkLimit stop (no spin), and request detach-only.
+        HostExpertTier t(2, 64, {expert, expert}, base.data(), base.size(),
+                         [&](int l, int e, char * d) { std::memset(d, l * 64 + e, expert); }, 2, chunk, 6);
+        sys.limit = 5 * kMb;  // allows 2 chunks of 2 MB; 3rd chunk is refused
+        tqllm::ChunkLimit idle_lim;
+        const uint64_t idle_need = 4 * kMb;
+        bool idle_climbed = false;
+        auto idle_step = [&]() -> bool {
+            if (!tqllm::tier_can_attach_chunk(t, idle_need, plenty(), idle_lim.most(idle_need), chunk)) return false;
+            const int before = t.attached_chunks();
+            bool refused = false;
+            (void) tqllm::fit_tier_chunks(t, idle_need, plenty,
+                                          [&](size_t b) { char * m = pin(b); refused |= !m; return m; },
+                                          unpin, true, idle_lim.most(idle_need), 0, 1, chunk);
+            const int mid = t.attached_chunks();
+            if (refused) {
+                if (mid > before || idle_climbed) { (void) tqllm::give_back_chunk(t, unpin); idle_climbed = false; }
+                idle_lim.refused(idle_need, t.attached_chunks());
+            } else if (mid > before) {
+                idle_climbed = true;
+            }
+            return t.attached_chunks() != before;
+        };
+        check(idle_step() && t.attached_chunks() == 1, "idle slice 1 attaches 1 chunk");
+        check(idle_step() && t.attached_chunks() == 2, "idle slice 2 attaches 2nd chunk");
+        check(idle_step() && t.attached_chunks() == 1, "idle slice 3 hits pin cap and backs off 1 climbed chunk");
+        check(!tqllm::tier_can_attach_chunk(t, idle_need, plenty(), idle_lim.most(idle_need), chunk),
+              "after refusal, idle_pending turns false immediately (zero spin)");
+        // Existing chunk is preserved when a fresh refusal occurs without prior idle climb.
+        sys.limit = 2 * kMb;  // only the 1 already-attached chunk fits; trying another refuses with !idle_climbed
+        tqllm::ChunkLimit fresh_lim;
+        bool refused = false;
+        const int before = t.attached_chunks();
+        (void) tqllm::fit_tier_chunks(t, idle_need, plenty,
+                                      [&](size_t b) { char * m = pin(b); refused |= !m; return m; },
+                                      unpin, true, fresh_lim.most(idle_need), 0, 1, chunk);
+        if (refused) {
+            if (t.attached_chunks() > before || idle_climbed) (void) tqllm::give_back_chunk(t, unpin);
+            fresh_lim.refused(idle_need, t.attached_chunks());
+        }
+        check(refused && t.attached_chunks() == 1, "refusal without climbing preserves existing settled chunk");
+        check(!tqllm::tier_can_attach_chunk(t, idle_need, plenty(), fresh_lim.most(idle_need), chunk),
+              "fresh refusal also stops further idle attach attempts");
+        // Request path (attach = false) never allocates pinned memory even when plenty of headroom opens up.
+        sys.limit = 100 * kMb;
+        int req_allocs = 0;
+        check(tqllm::fit_tier_chunks(t, idle_need, plenty, [&](size_t b) { ++req_allocs; return pin(b); }, unpin, false) == 1 &&
+              req_allocs == 0, "request path never pins elastic chunks synchronously");
+        for (int k = 0; k < t.chunks(); ++k) if (t.attached(k)) unpin(t.detach(k));
+    }
 #endif
     for (int k = 0; k < tier.chunks(); ++k) if (tier.attached(k)) unpin(tier.detach(k));
     check(sys.pinned == 0, "all pinned memory came back");

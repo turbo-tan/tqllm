@@ -621,7 +621,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
     };
     // the expert tier in RAM makes room for this request's host buffers; false: they do not fit even so. The device is synced
-    // here: no copy reads a chunk that goes. alone = false (another request runs): chunks are given back, none is added
+    // here: no copy reads a chunk that goes. Requests only detach chunks; elastic chunks attach while idle.
     auto fit_host_ram = [&](bool alone) {
         if (!f_.tier || !f_.tier->chunks()) return true;
         const auto ram = host_ram(seq_rows, !reuse_model);
@@ -629,7 +629,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         // a prompt that does not fit even with every chunk given back leaves the running requests' experts where they are
         const uint64_t most = alone ? 0 : tqllm::flashnext::most_host_ram(ram, uint64_t(f_.tier->attached_chunks(f_.tier_fixed)) * f_.tier->chunk_bytes(),
             [&] { return f_.host_available(); }, [] { tqllm::reclaim_host_caches(); });
-        const uint64_t available = alone || ram.fits(most) ? f_.fit_tier(ram.keep, alone) : most;
+        const uint64_t available = alone || ram.fits(most) ? f_.fit_tier(ram.keep, false) : most;
         if (alone || ram.fits(available)) return true;
         std::fprintf(stderr, "tqllm: this request takes %.0f MB of host RAM at its start and %.0f MB must stay free; %.0f MB are available beside the running requests\n",
                      ram.start / 1048576.0, tqllm::kHostRamKeep / 1048576.0, available / 1048576.0);
@@ -1953,7 +1953,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
 void FlashNextEngine::drain_idle() {
     const auto lk = ep_lock();
     if (banks_lent()) return_device_memory();
-    if (f_.cp->run.split || f_.tier || !f_.cache || !f_.cache->refill_queued()) return;
+    if (f_.cp->run.split) return;
+    if (f_.tier) { (void) attach_idle_tier(1); return; }
+    if (!f_.cache || !f_.cache->refill_queued()) return;
     const auto pol = select_refill_policy(false, f_.cp->run.unified_memory, false, tqllm::has_mma_m16n8(),
                                           f_.slots, f_.cp->run.small_card);
     if (!pol.drain_on_done) return;

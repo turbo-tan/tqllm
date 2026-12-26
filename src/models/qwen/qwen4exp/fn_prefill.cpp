@@ -114,37 +114,83 @@ void DecodeModel::stage_upload(PrefillStage & st, MixedExpertCache & cache, int 
     if (lay.host_tier) {  // per-expert blocks: the tier's, or read from the drive into the ring
         HostExpertTier & tier = *cache.host_tier();
         // layer-outer: the layer's ring half holds every expert read for it (slot = expert id), so its later chunks
-        // upload them again from RAM; else this staging half's ring holds the group's reads (slot = position)
+        // upload them again from RAM; else this staging half's ring packs only this wave's cold reads contiguously
         const bool whole = st.outer && st.ring_layer == layer;
         const int rb = whole ? (layer & 1) : b;
-        if (!whole) {
-            if (st.pre.valid()) st.pre.get();
-            ring_grow(st, size_t(st.K) * lay.block);
-            st.ring[b].copied.wait("Flash-Next expert read ring");  // this half's last upload has read it
-        }
         cache.tier_before(st.copy);  // an evicted expert's device-to-host copy into the tier lands before it is read here
-        std::vector<const char *> src(W); std::vector<int> cold; std::vector<char *> into;
+        std::vector<const char *> src(W, nullptr);
+        std::vector<uint8_t> from_ring(W, 0u);
+        std::vector<int> cold;
+        std::vector<size_t> cold_pos;
+        bool used_ring = false;
         for (size_t r = g0; r < g1; ++r) {
             const int e = st.plan[r];
-            char * slot = st.ring[rb].host.data() + (whole ? size_t(e) : r - g0) * lay.block;
-            if (const char * p = tier.find(layer, e)) src[r - g0] = p;
-            else if (whole && st.ring_have[size_t(e)]) src[r - g0] = slot;
-            else { cold.push_back(e); into.push_back(slot); src[r - g0] = slot; if (whole) st.ring_have[size_t(e)] = 1; }
+            const size_t k = r - g0;
+            if (const char * p = tier.find(layer, e)) {
+                src[k] = p;
+            } else if (whole && size_t(e) < st.ring_have.size() && st.ring_have[size_t(e)]) {
+                src[k] = st.ring[rb].host.data() + size_t(e) * lay.block;
+                from_ring[k] = 1u;
+                used_ring = true;
+            } else {
+                cold.push_back(e);
+                cold_pos.push_back(k);
+                from_ring[k] = 1u;
+            }
         }
-        tier.read_into(layer, cold, into);
+        if (!cold.empty()) {
+            std::vector<char *> into;
+            into.reserve(cold.size());
+            if (!whole) {
+                if (st.pre.valid()) st.pre.get();
+                ring_grow(st, cold.size() * lay.block);
+                st.ring[b].copied.wait("Flash-Next expert read ring");  // this half's last upload has read it
+                for (size_t i = 0; i < cold.size(); ++i) {
+                    char * slot = st.ring[b].host.data() + i * lay.block;
+                    into.push_back(slot);
+                    src[cold_pos[i]] = slot;
+                }
+            } else {
+                const size_t full = size_t(cache.experts()) * lay.block;
+                if (st.ring_half_bytes() < full || st.ring_have.size() < size_t(cache.experts())) {
+                    if (st.pre.valid()) st.pre.get();
+                    ring_grow(st, full);
+                    st.ring[rb].copied.wait("Flash-Next expert read ring");
+                    st.ring_have.assign(size_t(cache.experts()), 0);
+                }
+                for (size_t i = 0; i < cold.size(); ++i) {
+                    const int e = cold[i];
+                    char * slot = st.ring[rb].host.data() + size_t(e) * lay.block;
+                    into.push_back(slot);
+                    src[cold_pos[i]] = slot;
+                    st.ring_have[size_t(e)] = 1;
+                }
+            }
+            used_ring = true;
+            tier.read_into(layer, cold, into);
+        }
         if (wv.compact) {
             for (size_t r = g0; r < g1; ++r) upload_compact(src[r - g0], r - g0, st.plan[r]);
             finish_compact_meta();
         } else {
-            // neighbours in the tier go in one call per part, as from the pinned pack below
+            // neighbours in the tier or packed consecutively in the ring go in one call per part
             for (size_t r = g0, n = 0; r < g1; r += n) {
-                n = std::max<size_t>(1, tier.held_run(layer, st.plan, r, g1));
-                ck(tqllm::upload_expert_run(src[r - g0], n, tier.block_bytes(layer), lay.piece, st.half[b], off, r - g0, st.copy));
+                const size_t k = r - g0;
+                const size_t held = from_ring[k] ? 0u : tier.held_run(layer, st.plan, r, g1);
+                if (held > 0) {
+                    n = held;
+                    ck(tqllm::upload_expert_run(src[k], n, tier.block_bytes(layer), lay.piece, st.half[b], off, k, st.copy));
+                } else {
+                    size_t lim = 1;
+                    while (k + lim < W && from_ring[k + lim]) ++lim;
+                    n = std::max<size_t>(1, tqllm::contiguous_ptr_run(src.data() + k, lim, lay.block));
+                    ck(tqllm::upload_expert_run(src[k], n, lay.block, lay.piece, st.half[b], off, k, st.copy));
+                }
             }
             st.copy_bytes += double(W) * lay.block;
         }
         ck(cudaEventRecord(st.ready[b], st.copy));
-        st.ring[rb].copied.record(st.copy, "Flash-Next expert read ring");
+        if (used_ring) st.ring[rb].copied.record(st.copy, "Flash-Next expert read ring");
         cache.tier_after(st.ready[b]);  // the tier reuses the blocks read here only after these copies
         return;
     }
@@ -165,15 +211,26 @@ void DecodeModel::stage_upload(PrefillStage & st, MixedExpertCache & cache, int 
 }
 
 // layer-outer with a host tier: `layer`'s ring half takes its streamed experts (slot = expert id). Once every upload of
-// the layer two back (the same half) is done, the half is this layer's: its read-ahead (if it ran) is kept.
-static void ring_take(DecodeModel::PrefillStage & st, MixedExpertCache & cache, int layer, size_t block) {
+// the layer two back (the same half) is done, the half is this layer's: its read-ahead (if it ran) is kept. When every
+// expert in `plan` is already resident in the tier, skips growing and syncing the ring altogether.
+static void ring_take(DecodeModel::PrefillStage & st, MixedExpertCache & cache, int layer, size_t block,
+                      const std::vector<int> & plan) {
     const int rb = layer & 1;
-    if (st.pre_layer == layer) { if (st.pre.valid()) st.pre.get(); st.ring_have = st.pre_read; }
-    else {
+    if (st.pre_layer == layer) {
         if (st.pre.valid()) st.pre.get();
-        ring_grow(st, size_t(cache.experts()) * block);
-        st.ring[rb].copied.wait("Flash-Next expert read ring");
-        st.ring_have.assign(size_t(cache.experts()), 0);
+        st.ring_have = st.pre_read;
+    } else {
+        HostExpertTier & tier = *cache.host_tier();
+        bool any_cold = false;
+        for (int e : plan) if (tier.peek(layer, e) < 0) { any_cold = true; break; }
+        if (any_cold) {
+            if (st.pre.valid()) st.pre.get();
+            ring_grow(st, size_t(cache.experts()) * block);
+            st.ring[rb].copied.wait("Flash-Next expert read ring");
+            st.ring_have.assign(size_t(cache.experts()), 0);
+        } else {
+            st.ring_have.clear();
+        }
     }
     st.pre_layer = -1; st.ring_layer = layer;
 }
@@ -182,15 +239,21 @@ void DecodeModel::stage_prefetch(PrefillStage & st, MixedExpertCache & cache, in
     if (!st.outer || layer >= cache.layers() || !st.copy || !cache.has_layout(layer)) return;
     const auto lay = cache.bank_layout(layer);
     if (!lay.host_tier || st.layer == layer || st.ring_layer == layer) return;
+    HostExpertTier & tier = *cache.host_tier();
+    std::vector<int> ids;
+    for (int e : stage_plan(cache, layer)) if (tier.peek(layer, e) < 0) ids.push_back(e);
+    if (ids.empty()) return;
     if (st.pre.valid()) st.pre.get();
     if (st.ring_half_bytes() < size_t(cache.experts()) * lay.block) return;  // grown when the layer is staged
     const int rb = layer & 1;
     st.ring[rb].copied.wait("Flash-Next expert read ring");  // the uploads of the layer two back read this half
-    HostExpertTier & tier = *cache.host_tier();
     st.pre_read.assign(size_t(cache.experts()), 0);
-    std::vector<int> ids; std::vector<char *> into;
-    for (int e : stage_plan(cache, layer))
-        if (tier.peek(layer, e) < 0) { ids.push_back(e); into.push_back(st.ring[rb].host.data() + size_t(e) * lay.block); st.pre_read[size_t(e)] = 1; }
+    std::vector<char *> into;
+    into.reserve(ids.size());
+    for (int e : ids) {
+        into.push_back(st.ring[rb].host.data() + size_t(e) * lay.block);
+        st.pre_read[size_t(e)] = 1;
+    }
     st.pre_layer = layer;
     st.pre = std::async(std::launch::async, [&tier, layer, ids = std::move(ids), into = std::move(into)] { tier.read_into(layer, ids, into); });
 }
@@ -211,8 +274,8 @@ void DecodeModel::stage_begin(PrefillStage & st, MixedExpertCache & cache, int l
     if (!lay.streamable()) { st.plan.clear(); return; }
     const size_t need = layer_stage_need(cache, layer, st.K);
     if (need > st.half_bytes) { stage_alloc(st, need, st.K); st.cache = &cache; st.layer = layer; st.issued = 0; }  // before any upload
-    if (st.outer && lay.host_tier) ring_take(st, cache, layer, lay.block);
     st.plan = stage_plan(cache, layer);
+    if (st.outer && lay.host_tier) ring_take(st, cache, layer, lay.block, st.plan);
     const int groups = st.K > 0 ? int((st.plan.size() + size_t(st.K) - 1) / size_t(st.K)) : 0;
     for (; st.issued < std::min(groups, 2); ++st.issued) stage_upload(st, cache, layer, st.issued);
 }

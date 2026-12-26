@@ -846,8 +846,9 @@ int main() {
               !tile_full_banks(true, false, true, true) && !tile_full_banks(true, false, false, false),
               "full banks are tiled once: never when the host tier filled them tiled");
         check(host_tier_chunks(G * 3) == 10 && host_tier_chunks(0) == 4, "elastic chunks: buffers + 2 GB in 512 MB chunks");
-        check(warm_host_tier(24569, 24576) && !warm_host_tier(8441, 24576) && warm_host_tier(22119, 24576) && !warm_host_tier(22118, 24576),
-              "the tier is filled at start only when it holds 90 % of the experts (64 GB yes, 31 GB no)");
+        check(warm_host_tier(24569, 24576) && !warm_host_tier(8441, 24576) && warm_host_tier(12288, 24576) && !warm_host_tier(12287, 24576) &&
+              warm_host_tier(7313, 10240) && warm_host_tier(8606, 10240) && !warm_host_tier(0, 0),
+              "the tier is filled at start when it holds at least 50 % of the experts (64 GB & tight WSL 2 yes, 31 GB SATA no)");
         check(host_tier_keep(true, G) == G + kHostTierReserve && host_tier_keep(false, G) == kHostTierDecodeReserve,
               "a long prompt keeps its buffers + the reserve; decode the decode reserve");
     }
