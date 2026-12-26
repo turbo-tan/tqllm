@@ -28,7 +28,7 @@ class Scheduler {
 public:
     Scheduler(const tqllm::Tokenizer & tokenizer, tqllm::Model & model, uint32_t slot_context)
         : tokenizer_(tokenizer), model_(model), context_(slot_context), active_(size_t(model.slots())),
-          phase_(size_t(model.slots()), SlotPhase::Idle), used_(size_t(model.slots()), 0), limit_(model.slots()) {
+          phase_(size_t(model.slots()), SlotPhase::Idle), held_(size_t(model.slots())), used_(size_t(model.slots()), 0), limit_(model.slots()) {
         slot_text_.resize(active_.size()); slot_tokens_.resize(active_.size());
         thread_ = std::thread([this] { run(); });
     }
@@ -118,7 +118,7 @@ public:
         BoxStatus b;
         b.ok = true;
         for (size_t s = 0; s < active_.size(); ++s) {
-            if (active_[s]) { ++b.busy; continue; }
+            if (taken(s)) { ++b.busy; continue; }
             b.reuse = std::max(b.reuse, reuse_tokens(slot_text_[s], prompt_text, cpt_.set ? cpt_.v : 4.0));
         }
         // conversations a slot handed over to the engine's prompt park resume in any free slot (an estimate: the park may
@@ -172,15 +172,26 @@ public:
             });
         } catch (...) {}
     }
+    // One chat with a thinking budget: its thinking and its answer are two requests to the engine, but one for the queue.
+    // The slot stays the chat's between them (held_), until the answer has it or the scope ends.
     struct BudgetScope {
         Scheduler * s = nullptr;
-        explicit BudgetScope(Scheduler * p) noexcept : s(p) { if (s) s->begin_budget(); }
-        ~BudgetScope() { if (s && !context_lost()) s->end_budget(); }
+        std::shared_ptr<const int> hold;
+        BudgetScope(Scheduler * p, ChatRequest & req) : s(p) {
+            if (!s) return;
+            req.budget_hold = hold = std::make_shared<const int>(0);
+            s->begin_budget();
+        }
+        ~BudgetScope() {
+            if (!s) return;
+            s->release_hold(hold);
+            if (!context_lost()) s->end_budget();
+        }
     };
     std::string status_json() {
         std::lock_guard<std::mutex> lock(mutex_);
         int busy = 0;
-        for (const auto & j : active_) busy += j != nullptr;
+        for (size_t s = 0; s < active_.size(); ++s) busy += taken(s);
         return "{\"allocated\":" + std::to_string(active_.size()) + ",\"slots\":" + std::to_string(limit_) +
                ",\"busy\":" + std::to_string(busy) + ",\"queued\":" + std::to_string(queue_.size()) + "}";
     }
@@ -353,7 +364,42 @@ private:
             hold_s_.add(std::chrono::duration<double>(std::chrono::steady_clock::now() - job->start).count());
         }
         phase_[size_t(s)] = SlotPhase::Idle;
-        complete(job);
+        // the thinking ended at its budget: the answer follows in this slot
+        const bool hold = job->req.budget_hold && job->req.continuation == 1 && job->result.error.empty() && job->result.finish_reason == "length";
+        complete(job, hold ? s : -1);
+    }
+
+    // a slot that runs a request, or waits for the answer of the chat whose thinking it just ended
+    bool taken(size_t s) const { return active_[s] != nullptr || held_[s].owner != nullptr; }
+    bool any_held() const {
+        for (const auto & h : held_) if (h.owner) return true;
+        return false;
+    }
+    int others_beside(int s) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        int n = 0;
+        for (size_t o = 0; o < active_.size(); ++o) n += int(o) != s && taken(o);
+        return n;
+    }
+    // the slot held for this request's thinking phase, -1: none
+    int held_slot(const Job & job) const {
+        for (size_t s = 0; s < held_.size(); ++s)
+            if (job.req.budget_hold && held_[s].owner == job.req.budget_hold) return int(s);
+        return -1;
+    }
+    // The next request to admit: an answer whose thinking holds a slot goes first; while a slot is held nothing else is
+    // admitted (another prompt's start drops the state of a slot that is not running, Engine::set_continuation).
+    std::deque<std::shared_ptr<Job>>::iterator next_admission() {
+        for (auto it = queue_.begin(); it != queue_.end(); ++it) if (held_slot(**it) >= 0) return it;
+        return any_held() ? queue_.end() : queue_.begin();
+    }
+    void drop_hold(size_t s) { held_[s] = {}; ++finished_; }  // mutex_ held: the chat is over for the queue
+    void release_hold(const std::shared_ptr<const int> & owner) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (size_t s = 0; s < held_.size(); ++s) if (owner && held_[s].owner == owner) drop_hold(s);
+        }
+        wake_.notify_all();
     }
 
     // the engine forgets a failed request's slot (Engine::spec_abort): otherwise it still counts it as running, refuses
@@ -423,9 +469,7 @@ private:
         if (job->req.observation) job->req.observation->prefill(job->result.prompt_tokens);
         begin_readouts(model_, job->req);
         if (!job->images.spans.empty()) {
-            int others = 0;
-            for (size_t o = 0; o < active_.size(); ++o) others += int(o) != s && active_[o] != nullptr;
-            if (others == 0) {
+            if (others_beside(s) == 0) {
                 job->images_released = true;
                 attach_and_release_prompt_images(model_, job->images);
             } else {
@@ -463,11 +507,10 @@ private:
     }
     void handle_prefill_exception(int s, const std::exception & e) {
         auto & job = active_[size_t(s)];
-        int others = 0;
-        for (size_t o = 0; o < active_.size(); ++o) others += int(o) != s && active_[o] != nullptr;
+        const int others = others_beside(s);
         if (!job->images_released && on_prefill_error(e.what(), others) == OnOom::Requeue) {  // queue, not stop: retried after one finishes
-            std::fprintf(stderr, "tqserve: not enough memory for a %zu-token prompt beside %d running: queued until one finishes\n",
-                         job->prompt.size(), others);
+            std::fprintf(stderr, "tqserve: not enough memory for a %zu-token prompt beside %d running: queued until one finishes (%s)\n",
+                         job->prompt.size(), others, e.what());
             abort_slot(s);  // the retry starts on a clean slot, not on this prefill's leftovers
             phase_[size_t(s)] = SlotPhase::Idle;
             std::lock_guard<std::mutex> lock(mutex_);
@@ -592,13 +635,14 @@ private:
         for (size_t s = 0; s < active_.size(); ++s)
             if (active_[s]) { active_[s]->result.error = error; abort_slot(int(s)); phase_[s] = SlotPhase::Idle; complete(active_[s]); }
     }
-    void complete(std::shared_ptr<Job> & job) {
+    void complete(std::shared_ptr<Job> & job, int hold = -1) {
         job->images = {};
         if (!job->result.error.empty()) std::fprintf(stderr, "tqserve: request failed (HTTP 500): %s\n", job->result.error.c_str());
         {
             std::lock_guard<std::mutex> lock(mutex_);
             job->done = true;
-            ++finished_;
+            if (hold >= 0) held_[size_t(hold)] = {job->req.budget_hold, std::chrono::steady_clock::now() + kAnswerWait};
+            else ++finished_;
             job.reset();  // under the lock: status_json / route_status read active_ from connection threads
         }
         done_.notify_all();
@@ -614,7 +658,16 @@ private:
                     for (const auto & j : active_) if (j) return false;
                     return true;
                 };
-                auto has_work = [&] { return stop_ || !queue_.empty() || !idle() || !tasks_.empty(); };
+                // a held slot's answer comes at once; one that does not (a client that stopped reading) loses the slot
+                for (size_t s = 0; s < held_.size(); ++s)
+                    if (held_[s].owner && std::chrono::steady_clock::now() >= held_[s].until) drop_hold(s);
+                auto has_work = [&] { return stop_ || next_admission() != queue_.end() || !idle() || !tasks_.empty(); };
+                if (!has_work() && any_held()) {
+                    auto until = std::chrono::steady_clock::time_point::max();
+                    for (const auto & h : held_) if (h.owner) until = std::min(until, h.until);
+                    wake_.wait_until(lock, until, [&] { return has_work() || !any_held(); });
+                    continue;
+                }
                 if (!has_work() && preparing_ == 0 && !idle_failed &&
                     !context_lost() && model_.available() && model_.idle_pending()) {
                     lock.unlock();
@@ -658,31 +711,36 @@ private:
                     return;
                 }
                 int busy = 0;
-                for (const auto & j : active_) busy += j != nullptr;
-                // first come first served; each request takes the free slot that reuses most of its prompt (an agent's
-                // next turn goes back to the slot holding its conversation), else the free slot reused least recently
-                while (!queue_.empty() && busy < limit_ && admission_open(finished_, wait_until_)) {
+                for (size_t s = 0; s < active_.size(); ++s) busy += taken(s);
+                // an answer takes the slot its thinking holds, before all others. Then first come first served; each request
+                // takes the free slot that reuses most of its prompt (an agent's next turn goes back to the slot holding its
+                // conversation), else the free slot reused least recently
+                for (auto next = next_admission(); next != queue_.end(); next = next_admission()) {
+                    const std::shared_ptr<Job> job = *next;
+                    const int own = held_slot(*job);
+                    if (own < 0 && (busy >= limit_ || !admission_open(finished_, wait_until_))) break;
                     int best = -1; uint32_t reuse = 0;
                     for (size_t s = 0; s < active_.size(); ++s) {
-                        if (active_[s]) continue;
-                        const uint32_t r = model_.prefix_reuse(int(s), queue_.front()->prompt, queue_.front()->images.spans);
+                        if (own >= 0 ? int(s) != own : active_[s] != nullptr) continue;
+                        const uint32_t r = model_.prefix_reuse(int(s), job->prompt, job->images.spans);
                         if (best < 0 || r > reuse || (r == reuse && used_[s] < used_[size_t(best)])) { best = int(s); reuse = r; }
                     }
                     if (best < 0) break;
-                    ++busy;
+                    if (own >= 0) held_[size_t(own)] = {};  // counted in busy already
+                    else ++busy;
                     used_[size_t(best)] = ++clock_;
                     if (!slot_text_[size_t(best)].empty()) {  // its kept state goes to the engine's park (if it has one)
                         parked_text_.push_front({std::move(slot_text_[size_t(best)]), std::move(slot_tokens_[size_t(best)])});
                         if (parked_text_.size() > 4 * active_.size()) parked_text_.pop_back();
                     }
                     slot_text_[size_t(best)].clear(); slot_tokens_[size_t(best)].clear();  // its K/V is about to be overwritten
-                    queue_.front()->reused = reuse;
+                    job->reused = reuse;
                     if (tqllm::debug_on("park"))  // the conversation key the router logs too (router.hpp HolderMemory::key)
-                        std::fprintf(stderr, "tqserve: admit key %zx -> slot %d, reuse %u of %zu\n", HolderMemory::key(queue_.front()->req.prompt_text) & 0xffffff,
-                                     best, reuse, queue_.front()->prompt.size());
-                    active_[size_t(best)] = queue_.front();
+                        std::fprintf(stderr, "tqserve: admit key %zx -> slot %d, reuse %u of %zu\n", HolderMemory::key(job->req.prompt_text) & 0xffffff,
+                                     best, reuse, job->prompt.size());
+                    active_[size_t(best)] = job;
                     phase_[size_t(best)] = SlotPhase::PendingPrefill;
-                    queue_.pop_front();
+                    queue_.erase(next);
                     admitted.push_back(active_[size_t(best)]);
                 }
             }
@@ -752,6 +810,9 @@ private:
     uint32_t context_;
     std::vector<std::shared_ptr<Job>> active_;  // engine thread only
     std::vector<SlotPhase> phase_;              // engine thread only
+    struct SlotHold { std::shared_ptr<const int> owner; std::chrono::steady_clock::time_point until{}; };
+    static constexpr std::chrono::seconds kAnswerWait{2};  // from the end of the thinking to the answer's request
+    std::vector<SlotHold> held_;  // per slot: the chat whose answer it waits for
     std::vector<uint64_t> used_;  // admission clock per slot (least recently used free slot first)
     uint64_t clock_ = 0;
     unsigned long long finished_ = 0, wait_until_ = 0;  // after an out-of-memory requeue, admission waits for one finish

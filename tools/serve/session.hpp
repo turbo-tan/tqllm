@@ -270,6 +270,7 @@ struct ChatRequest {
     std::vector<std::string> images;  // image_url parts in prompt order (data: URIs)
     bool return_token_ids = false;  // add the generated token ids to the response (choices[0].token_ids)
     int continuation = 0;  // server-owned: thinking budget phase (1 / 2, Engine::set_continuation), never parsed
+    std::shared_ptr<const int> budget_hold;  // server-owned: the same in both phases of one chat (Scheduler::BudgetScope)
     bool ok = false;
     std::string error;
 };

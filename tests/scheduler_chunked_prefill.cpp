@@ -1032,6 +1032,84 @@ int main() {
         check(waiting.get().find("shutting down") != std::string::npos, "test 9: and it is told why");
     }
 
+    // Test 10: a chat with a thinking budget is two requests to the engine (thinking, answer). A prompt that waits for memory
+    // or arrives between the two is not let in there: its start dropped the state the answer continues from, and the
+    // answer waited for the whole prompt and then read its own again (RTX 5060 Ti, --np 2, a 91K prompt: 69 s).
+    for (const bool refused_first : {true, false}) {
+        MockConfig cfg;
+        cfg.slots = 2;
+        if (refused_first) { cfg.oom_slot = 1; cfg.oom_chunk = 1; }
+        g_cfg = &cfg;
+        std::promise<void> decoding, go;
+        std::shared_future<void> release = go.get_future();
+        std::atomic<bool> first{true};
+        cfg.on_decode_step = [&](int s) { if (s == 0 && first.exchange(false)) { decoding.set_value(); release.wait(); } };
+        tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+        tqserve::Scheduler sched(tok, model, 1024);
+        tqserve::ChatRequest chat, other;
+        chat.chat = other.chat = false;
+        chat.prompt_ids = make_prompt(4, 1); chat.max_tokens = 6; chat.return_token_ids = true;
+        other.prompt_ids = make_prompt(8, 5); other.max_tokens = 3; other.return_token_ids = true;
+        const auto queued = [&](const char * n) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (sched.status_json().find(std::string("\"queued\":") + n) == std::string::npos && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+        };
+        std::future<tqserve::DecodeResult> late;
+        {
+            tqserve::Scheduler::BudgetScope scope(&sched, chat);
+            auto thinking = chat; thinking.continuation = 1;
+            auto one = std::async(std::launch::async, [&] { return sched.submit(thinking); });
+            decoding.get_future().wait();
+            if (refused_first) {
+                late = std::async(std::launch::async, [&] { return sched.submit(other); });
+                queued("1");
+            }
+            go.set_value();
+            const auto a = one.get();
+            check(a.error.empty() && a.finish_reason == "length", "test 10: the thinking ends at its budget");
+            check(sched.status_json().find("\"busy\":1") != std::string::npos, "test 10: its slot stays the chat's");
+            if (!refused_first) { late = std::async(std::launch::async, [&] { return sched.submit(other); }); queued("1"); }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the server puts the answer's prompt together
+            auto answer = chat; answer.continuation = 2;
+            const auto b = sched.submit(answer);
+            check(b.error.empty() && b.token_ids.size() == 6, "test 10: the answer is complete");
+        }
+        check(late.get().error.empty(), "test 10: the waiting prompt runs after it");
+        std::lock_guard<std::mutex> lk(cfg.mu);
+        // the phases the engine saw: nothing starts between the thinking (1) and the answer (2)
+        size_t one = 0; while (one < cfg.continuations.size() && cfg.continuations[one] != 1) ++one;
+        std::vector<int> after(cfg.continuations.begin() + std::ptrdiff_t(std::min(one, cfg.continuations.size())), cfg.continuations.end());
+        while (!after.empty() && after.back() == 0) after.pop_back();
+        check(after == (refused_first ? std::vector<int>({1, 0, 2}) : std::vector<int>({1, 2})),
+              refused_first ? "test 10: a refused prompt waits for the answer" : "test 10: a prompt that arrives between the two waits for the answer");
+        if (refused_first) check(cfg.oom_fired == 1, "test 10: the prompt was refused once");
+        int own = 0;
+        for (const auto & e : cfg.events) own += e == "P0";
+        check(own >= 2, "test 10: the answer runs in the slot of its thinking");
+    }
+    // Test 11: a slot held for an answer that never comes is free again: at the end of the chat, or after a short wait when
+    // the chat's connection hangs.
+    for (const bool hangs : {false, true}) {
+        MockConfig cfg;
+        cfg.slots = 1;
+        g_cfg = &cfg;
+        tqllm::Model model("scheduler-chunked.fixture", "", 1024, 1);
+        tqserve::Scheduler sched(tok, model, 1024);
+        tqserve::ChatRequest chat, other;
+        chat.chat = other.chat = false;
+        chat.prompt_ids = make_prompt(4, 1); chat.max_tokens = 3;
+        other.prompt_ids = make_prompt(8, 5); other.max_tokens = 3;
+        auto scope = std::make_unique<tqserve::Scheduler::BudgetScope>(&sched, chat);
+        auto thinking = chat; thinking.continuation = 1;
+        check(sched.submit(thinking).error.empty(), "test 11: the thinking ends");
+        auto late = std::async(std::launch::async, [&] { return sched.submit(other); });
+        if (!hangs) scope.reset();
+        const bool in_time = late.wait_for(std::chrono::seconds(hangs ? 10 : 1)) == std::future_status::ready;
+        check(in_time, hangs ? "test 11: a hanging chat loses its slot" : "test 11: the end of the chat frees its slot");
+        scope.reset();
+        check(late.get().error.empty(), "test 11: the next prompt runs");
+    }
+
     std::filesystem::remove_all(dir);
     std::printf(fail ? "scheduler-chunked-prefill: FAIL (%d)\n" : "scheduler-chunked-prefill: PASS\n", fail);
     return fail ? 1 : 0;
