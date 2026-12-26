@@ -143,21 +143,9 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
         }
     };
 
-    if (mat_uses_matvec(w, n)) {
-        if (need <= input_half_elems) {
-            w.fmt->matvec_f32(w, ensure_half(), output, n, s());
-            return;
-        }
-        const int raw_step = max_half_step(n);
-        const int mv_step = (w.type == GGML_BF16) ? (raw_step >= 16 ? (raw_step & ~15) : raw_step)
-                                                  : std::min(w.fmt->max_matvec_cols(), raw_step);
-        if (mv_step > 0) {
-            for (int d = 0; d < n; d += mv_step) {
-                const int nd = std::min(mv_step, n - d);
-                w.fmt->matvec_f32(w, slice_half(d, nd), output + size_t(d) * size_t(w.rows), nd, s());
-            }
-            return;
-        }
+    if (mat_wants_half(w, n)) {
+        w.fmt->matvec_f32(w, ensure_half(), output, n, s());
+        return;
     }
 
     // Native BF16 / F16 cuBLAS GEMM without dequant_half scratch (saves 1.6 GiB on output.weight & speeds up prefill).
