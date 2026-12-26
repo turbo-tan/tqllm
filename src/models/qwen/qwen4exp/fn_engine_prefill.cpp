@@ -648,7 +648,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         const std::vector<int> skip = regrow_skip();
         // asked before release_decode_buffers: what that gives back (pool blocks, FP8 rows, gathers) is not known yet, so only
         // the plan and the budget decide here, and regrow checks the memory afterwards
-        if (!f_.cache->needs_regrow(rk, skip, SIZE_MAX) && !f_.tier && (!any_gather || keep_buffers) && !need_head && !need_embd) return;
+        if (tqllm::flashnext::start_keeps_memory(f_.cache->needs_regrow(rk, skip, SIZE_MAX), any_gather && !keep_buffers, need_head || need_embd,
+                                                 [&] { return f_.tier_settled(host_ram(seq_rows, !reuse_model).keep); })) return;
         // what the last request's state left goes first, so regrow reads the device's real free memory
         release_decode_buffers(!keep_buffers);
         (void) fit_host_ram(true);  // a long prompt's host buffers take the elastic chunks' RAM; decode gives it back

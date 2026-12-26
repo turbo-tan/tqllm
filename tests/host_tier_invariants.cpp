@@ -178,10 +178,15 @@ int main() {
             for (int step = 0; step < 12; ++step) {
                 others = rng() % (ram + 1);
                 const uint64_t need = rng() % (uint64_t(8) << 30);
-                const int n = tqllm::fit_tier_chunks(t.t, need, available, alloc, release);
+                const int most = rng() % 3 ? 9 : int(rng() % 10), n0 = t.t.attached_chunks();
+                const uint64_t have = available(), taken0 = taken;
+                const bool settled = tqllm::tier_chunks_settled(t.t, need, have, most);
+                const int n = tqllm::fit_tier_chunks(t.t, need, available, alloc, release, true, most);
+                check(!settled || (n == n0 && taken == taken0), t.what + ": settled, and the fit changed the chunks");
+                check(settled || have < need || n != n0, t.what + ": not settled, and the fit changed nothing");
                 check(n == t.t.attached_chunks() && uint64_t(n) * chunk == taken, t.what + ": attached chunks are the memory taken");
                 check(n == 0 || available() >= need, t.what + ": the RAM a prompt needs is not left available");
-                check(n == 9 || available() < need + chunk || t.t.missing_bytes() < chunk, t.what + ": a chunk that fits was not used");
+                check(n == 9 || n == most || available() < need + chunk || t.t.missing_bytes() < chunk, t.what + ": a chunk that fits was not used");
                 const int l = int(rng() % 40);
                 check(t.layer_call(l, int(rng() % uint64_t(s.experts))), t.what + ": a layer finds its blocks with chunks coming and going");
             }
@@ -304,6 +309,22 @@ int main() {
         }
         const RequestHostRam kept = request_host_ram(prompt, count, rows, false, rows_per_token, kv_row, 32768, kv_row, index_row, 0);
         check(kept.start == 0 && kept.fits(1), "a request that keeps its state takes no RAM at its start");
+    }
+    {   // a short chat after another: with a tier too, the memory stays as it is unless its chunks have to change
+        using tqllm::flashnext::start_keeps_memory;
+        std::vector<char> base(5400), more(1000);
+        tqllm::HostExpertTier tier(1, 64, {100}, base.data(), base.size(), [](int, int, char *) {}, 1, 1000, 1);
+        const auto keeps = [&](uint64_t need, uint64_t available) {
+            return start_keeps_memory(false, false, false, [&] { return tqllm::tier_chunks_settled(tier, need, available); });
+        };
+        check(!keeps(500, 1500), "a chunk that fits is attached at the request's start");
+        check(keeps(500, 1400), "no RAM for one more chunk: nothing to do");
+        tier.attach(0, more.data());
+        check(keeps(500, 1500), "the chunk is there: nothing to do");
+        check(!keeps(500, 400), "a request that needs the chunk's RAM gets it back");
+        int asked = 0; const auto settled = [&] { ++asked; return true; };
+        check(!start_keeps_memory(true, false, false, settled) && !start_keeps_memory(false, true, false, settled) &&
+              !start_keeps_memory(false, false, true, settled) && asked == 0, "banks, gathers or copies to change: the long way, the tier not asked");
     }
     std::printf("host tier: %d tiers of %zu file shapes checked, %d failures\n", tiers, all.size(), fails);
     return fails ? 1 : 0;

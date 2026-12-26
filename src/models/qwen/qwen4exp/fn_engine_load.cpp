@@ -50,6 +50,13 @@ static char * try_pin(size_t bytes) {  // nullptr: refused, and nothing is given
     (void) cudaGetLastError(); return nullptr;
 }
 static void unpin(char * m) { if (m) ck(cudaFreeHost(m)); }
+bool FnServe::tier_settled(uint64_t need) {
+    if (!tier || !tier->chunks()) return true;
+    if (!tqllm::tier_chunks_settled(*tier, need, host_available(), tier_limit.most(need))) return false;
+    ck(cudaDeviceSynchronize());
+    (void) tier->mark();  // as fit_tier_chunks: what the last request touched may be given back to this one
+    tier_need = need; return true;
+}
 uint64_t FnServe::fit_tier(uint64_t need, bool attach) {
     if (!tier || !tier->chunks()) return host_available();
     tier_need = need;

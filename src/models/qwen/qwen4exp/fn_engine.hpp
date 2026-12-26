@@ -71,6 +71,7 @@ struct FnServe {
     tqllm::ChunkLimit tier_limit; uint64_t tier_need = 0; int tier_fixed = 0;  // what the system refused so far; the running request's need; the chunks of the tier's own size
     std::unique_ptr<tqllm::PinnedGiver> tier_giver; std::atomic<std::thread::id> tier_thread{};  // the thread in the engine now (ep_lock): only it takes chunks from the tier
     static uint64_t host_available();  // host RAM available now
+    bool tier_settled(uint64_t need);  // fit_tier(need) would change nothing; `need` is then the running request's
     uint64_t fit_tier(uint64_t need, bool attach = true);  // the tier's elastic chunks to the RAM available (host_expert_tier.hpp fit_tier_chunks); returns what is available then
 };
 class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationStates, public tqllm::MemoryLoans {

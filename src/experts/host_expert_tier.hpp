@@ -1670,6 +1670,14 @@ inline int fit_tier_chunks(HostExpertTier & tier, uint64_t need, Available avail
     return tier.attached_chunks();
 }
 
+// fit_tier_chunks with the same values would change nothing. False too when too little is available: the caller then also asks
+// other holders of host RAM to give some back.
+inline bool tier_chunks_settled(const HostExpertTier & tier, uint64_t need, uint64_t available, int most = std::numeric_limits<int>::max()) {
+    const int n = tier.attached_chunks();
+    if (available < need || n > most) return false;
+    return n == tier.chunks() || n == most || available < need + tier.chunk_bytes() || tier.missing_bytes() < tier.chunk_bytes();
+}
+
 // How many chunks a request starts with, from what was left when the system refused pinned memory to an earlier one. It holds for
 // requests that need as much RAM or more: after a long prompt a short one takes its chunks again.
 struct ChunkLimit {
