@@ -31,6 +31,7 @@ void check(bool ok, const char * what) { if (!ok) { std::printf("FAIL: %s\n", wh
 
 extern "C" {
 cudaError_t CUDARTAPI cudaMallocHost(void ** p, size_t n) { *p = std::malloc(n); return *p ? cudaSuccess : cudaErrorMemoryAllocation; }
+cudaError_t CUDARTAPI cudaHostAlloc(void ** p, size_t n, unsigned) { return cudaMallocHost(p, n); }
 cudaError_t CUDARTAPI cudaFreeHost(void * p) { std::free(p); return cudaSuccess; }
 cudaError_t CUDARTAPI cudaMemcpyAsync(void * d, const void * s, size_t n, cudaMemcpyKind, cudaStream_t) {
     card.work.push_back([=] { std::memcpy(d, s, n); });

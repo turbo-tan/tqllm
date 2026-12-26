@@ -115,6 +115,9 @@ struct PluginPatch final : WeightFormat {
         return !d.gpu_matvec && base->matvec_ld(m, x, y, n, ldy, s);
     }
     bool has_matvec_ld() const override { return !d.gpu_matvec && base->has_matvec_ld(); }
+    bool has_native_expert_gemm(const Mat & m, int rows) const override {
+        return base->has_native_expert_gemm(m, rows);
+    }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int a, const int * b, const int * c, int e, int f, int g, bool h,
                      cudaStream_t s) const override { return base->expert_gemm(m, x, y, a, b, c, e, f, g, h, s); }
     bool expert_gemm_with_host_counts(const Mat & m, const __half * x, __nv_bfloat16 * y, int a, const int * b, const int * hb,

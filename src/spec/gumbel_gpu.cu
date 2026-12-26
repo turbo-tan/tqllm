@@ -1,5 +1,6 @@
 // Exact whole-vocabulary GPU Gumbel-max sampling (see gumbel_gpu.hpp).
 #include "gumbel_gpu.hpp"
+#include "core/pinned_host_cuda.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -205,7 +206,7 @@ void GumbelGpuSampler::ensure_buffers() {
 
 void GumbelGpuSampler::ensure_penalty_buffers() {
     if (!d_pen_) check_cuda(cudaMalloc(&d_pen_, sizeof(GumbelPenaltyBuf)), "allocating device penalties");
-    if (!h_pen_) check_cuda(cudaMallocHost(&h_pen_, sizeof(GumbelPenaltyBuf)), "allocating pinned penalties");
+    if (!h_pen_) check_cuda(tqllm::pin_host(reinterpret_cast<void **>(&h_pen_), sizeof(GumbelPenaltyBuf)), "allocating pinned penalties");
     if (!pen_done_) check_cuda(cudaEventCreateWithFlags(&pen_done_, cudaEventDisableTiming), "creating penalty event");
 }
 
