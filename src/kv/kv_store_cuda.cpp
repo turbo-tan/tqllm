@@ -1,4 +1,4 @@
-#include "core/pinned_host.hpp"
+#include "core/pinned_host_cuda.hpp"
 #include "dev_alloc.cuh"
 #include "kv_store.hpp"
 
