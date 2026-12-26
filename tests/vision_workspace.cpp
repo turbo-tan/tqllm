@@ -32,14 +32,14 @@ void text(std::string & out, const std::string & value) {
     out += value;
 }
 
-void write_projector(const std::filesystem::path & path) {
+void write_projector(const std::filesystem::path & path, uint32_t heads = 1, uint64_t positions = 64, uint64_t width = 32) {
     std::string metadata, tensors, data;
     text(metadata, "clip.projector_type");
     put<uint32_t>(metadata, 8);
     text(metadata, "qwen3vl_merger");
     const std::pair<const char *, uint32_t> fields[] = {
         {"embedding_length", 32}, {"feed_forward_length", 64}, {"block_count", 1},
-        {"attention.head_count", 1}, {"patch_size", 2}, {"projection_dim", 16},
+        {"attention.head_count", heads}, {"patch_size", 2}, {"projection_dim", 16},
     };
     for (const auto & [key, value] : fields) {
         text(metadata, std::string("clip.vision.") + key);
@@ -65,7 +65,7 @@ void write_projector(const std::filesystem::path & path) {
     };
     linear("v.patch_embd", 12, 32);
     tensor("v.patch_embd.weight.1", 12, 32);
-    tensor("v.position_embd.weight", 32, 64);
+    if (positions) tensor("v.position_embd.weight", width, positions);
     for (const char * name : {"v.blk.0.ln1", "v.blk.0.ln2", "v.post_ln"}) {
         tensor(std::string(name) + ".weight", 32);
         tensor(std::string(name) + ".bias", 32);
@@ -124,6 +124,18 @@ int main(int argc, char ** argv) try {
         const std::filesystem::path & path;
         ~RemoveFixture() { std::error_code error; std::filesystem::remove(path, error); }
     } cleanup{path};
+    for (const uint32_t heads : {0u, 64u, 0xffffffffu}) {  // refused with an error, not a stopped process
+        write_projector(path, heads);
+        bool refused = false;
+        try { tqllm::VisionEncoder::load(path.string(), nullptr); } catch (const std::runtime_error &) { refused = true; }
+        if (!refused) throw std::runtime_error("a projector with " + std::to_string(heads) + " attention heads was loaded");
+    }
+    for (const auto & [positions, width] : {std::pair<uint64_t, uint64_t>{63, 32}, {3, 32}, {0, 32}, {64, 48}, {64, 16}}) {  // not a square grid as wide as the model
+        write_projector(path, 1, positions, width);
+        bool refused = false;
+        try { tqllm::VisionEncoder::load(path.string(), nullptr); } catch (const std::runtime_error &) { refused = true; }
+        if (!refused) throw std::runtime_error("a position table of " + std::to_string(positions) + " x " + std::to_string(width) + " was loaded");
+    }
     write_projector(path);
     const auto encoder = tqllm::VisionEncoder::load(path.string(), nullptr);
     tqllm::VisionImage image{16, 16, std::vector<float>(3 * 16 * 16, 1.f)};

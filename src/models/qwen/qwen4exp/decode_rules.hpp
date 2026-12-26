@@ -387,10 +387,11 @@ inline int slot_floor(int target, int tier_a, int tier_b, int min_slots = 64) {
     return std::min(target, std::max(min_slots, int(int64_t(target) * tier_a / tier_b)));
 }
 
-// Slot tiers (a bank sized to what is free, the free memory shared by every layer a refill rebuilds) for one sequence,
-// small cards included: without them a 12 GB refill after a 16K prompt rebuilt full banks down to its keep and left 4 of
+// Slot tiers (a bank sized to what is free, the free memory shared by every layer a refill rebuilds) for any number of
+// sequences, small cards included: without them a 12 GB refill after a 16K prompt rebuilt full banks down to its keep and left 4 of
 // 48 layers without one (every expert of those layers a PCIe miss: decode 9.5 tok/s instead of ~48).
-inline bool slot_tiers(size_t sequences, bool keep_override) { return sequences == 1 && !keep_override; }
+// Two slots on a 16 GB card had 38 of 40 banks back after a 45K prompt, 34 after 91K: 78 MB free and 236 banks dropped in 160 tokens.
+inline bool slot_tiers(bool keep_override) { return !keep_override; }
 
 // What regrow() at a request's start keeps free: the base room plus the request's own state, scaled from one sequence's
 // full-context state (a long request after a long request keeps the smaller banks instead of rebuilding them unchanged).
@@ -502,10 +503,10 @@ inline size_t bank_tier_keep_bytes(bool small_card, bool single_slot_full) {
     if (!small_card) return size_t(256) << 20;
     return single_slot_full ? (size_t(256) << 20) : (size_t(512) << 20);
 }
-// Spare VRAM headroom preserved when refilling vision- or KV-lent banks outside a prefill plan:
-// matches set_layer_tiers' keep on single-slot small cards, and 256 MiB elsewhere (including --np > 1).
+// What stays free beside the expert banks, the one rule for sizing a bank (set_layer_tiers), the prompt's refill
+// (refill_borrowed) and each bank it builds (refill_layer_bank). With 256 MB in one place and 512 in another, a refill goes below its keep.
 inline size_t lent_refill_keep_bytes(bool small_card, size_t sequences, int slots, int experts, bool has_drafter) {
-    return bank_tier_keep_bytes(small_card && sequences == 1, slots >= experts && !has_drafter);
+    return bank_tier_keep_bytes(small_card, sequences == 1 && slots >= experts && !has_drafter);
 }
 inline size_t full_step_graph_min_free_bytes() { return bank_tier_keep_bytes(false, true) / 2; }
 // regrow() / grow_into() already verify post-swap fr >= keep_free + grow (and shrink_to_free() increases free VRAM),

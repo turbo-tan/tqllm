@@ -253,6 +253,7 @@ struct MuseEngine final : Engine, MemoryLoans {
     uint32_t * h_tp_dfl_i1_ = nullptr;
     bool host_stage_busy_ = false;
     std::string kernels_tag_;
+    int64_t reused_ = -1;  // prompt_reused()
     int continuation_ = 0;
     bool prompt_cache_ = false;
     struct Gen {
@@ -471,6 +472,7 @@ struct MuseEngine final : Engine, MemoryLoans {
     void set_sampling(float t, float top_p, int top_k, uint64_t seed, float presence) override;
     void set_penalties(float repeat, float frequency) override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p) const override;
+    int64_t prompt_reused() const override { return reused_; }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) const override;
     using Engine::share_kept;
     bool share_kept(const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) override;

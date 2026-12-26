@@ -3,6 +3,7 @@
 // Flash-Next decode rules (no CUDA): the F39 verify path choice, the F38 slots=auto keep, the adaptive draft stop.
 #include "models/qwen/qwen4exp/reply_step.hpp"
 #include "models/qwen/qwen4exp/decode_rules.hpp"
+#include "models/qwen/qwen4exp/memory_plan.hpp"
 #include "models/qwen/qwen4exp/prefill_plan.hpp"
 #include "experts/packed_span.hpp"
 #include "core/device_free.hpp"
@@ -282,8 +283,27 @@ int main() {
     check(slot_floor(70, 40, 157) == 64 && slot_floor(50, 40, 157) == 50, "floor never below 64, never above the target");
     check(verify_slot_min(5, 10) == 64 && verify_slot_min(3, 10) == 40, "verify floor: 6 rows x top-10 -> 64, 4 rows -> 40");
     check(slot_floor(57, 0, 57, verify_slot_min(3, 10)) == 40, "small card: a 57-slot layer can share down to 40");
-    check(slot_tiers(1, false), "one sequence: slot tiers, small cards included (12 GB refill left 4 of 48 layers without a bank)");
-    check(!slot_tiers(4, false) && !slot_tiers(1, true), "np > 1 or a keep override: no tiers");
+    check(slot_tiers(false), "slot tiers for any number of sequences, small cards included (12 GB refill left 4 of 48 layers without a bank)");
+    check(!slot_tiers(true), "a keep override: no tiers");
+    check(bank_floor_slots(1, 3, 10, 106, 256) == 40 && bank_floor_slots(1, 5, 10, 106, 256) == 64, "one sequence: the verify floor");
+    check(bank_floor_slots(2, 3, 10, 106, 256) == 80, "two sequences: 2 x 4 rows x 10 experts");
+    check(bank_floor_slots(4, 3, 10, 106, 256) == 90, "four sequences, 106 slots in the smallest bank: 3 active x 3 rows need the most");
+    check(bank_floor_slots(2, 3, 8, 160, 256, 16) == 96 && bank_floor_slots(1, 0, 8, 160, 256, 16) == 64, "DFlash2: 6 rows for each of two, 8 rows alone");
+    check(bank_floor_slots(8, 3, 8, 256, 256) == 224, "banks with every expert may shrink: 7 active x 4 rows");
+    check(solo_drafts_held(7, 2, 8, 48, 256) == 2 && solo_drafts_held(7, 2, 8, 64, 256) == 7 && solo_drafts_held(7, 3, 8, 16, 256) == 1 &&
+          solo_drafts_held(7, 3, 8, 256, 256) == 7 && solo_drafts_held(15, 0, 8, 100, 256) == 11, "a step alone: the rows the smallest bank holds");
+    // F39: drafts are chosen from the smallest bank before a step; a bank another request's prompt then shrinks to its
+    // floor still holds every expert of that step, all different, so the step never takes the waves path
+    for (int seqs = 1; seqs <= 16; ++seqs) for (int d = 0; d <= 7; ++d) for (int k : {4, 8, 10}) for (int planned = 24; planned < 256; planned += 7) {
+        const int least = std::min(planned, bank_floor_slots(seqs, d, k, planned, 256));
+        for (int now = least; now <= planned; ++now) for (int active = 1; active <= seqs; ++active) {
+            const int chosen = batch_drafts(active, d, k, now, 256);
+            if (chosen < 0 || (active == 1 && planned < (d + 1) * k)) continue;  // steps alone / never fitted
+            std::vector<int> all; for (int i = 0; i < active * (chosen + 1) * k; ++i) all.push_back(i);
+            check(!layer_takes_waves(all, active * (chosen + 1), k, least, true), "a step keeps the split path in a bank shrunk to its floor");
+            check(chosen == batch_drafts(active, d, k, planned, 256), "a bank shrunk to its floor lowers no drafts");
+        }
+    }
     std::vector<int> verify6; for (int i = 0; i < 60; ++i) verify6.push_back(i);
     check(!layer_takes_waves(verify6, 6, topk, slot_floor(101, 144, 157), true), "6-row verify keeps the split path at the floor");
 
@@ -1656,15 +1676,15 @@ int main() {
         check(full_res.now == 96 && full_res.later == 0,
               "full-resident single GPU reloads full held set immediately");
 
-        // #295: lent-bank refill headroom keeps small-card single-slot tier margin and 256 MiB elsewhere (--np > 1)
+        // #295, #567: one keep for sizing the banks and for refilling them, whatever the number of sequences
         const size_t MB = size_t(1) << 20;
         check(lent_refill_keep_bytes(false, 1, 128, 256, false) == 256 * MB &&
               lent_refill_keep_bytes(false, 4, 128, 256, false) == 256 * MB &&
               lent_refill_keep_bytes(true, 1, 256, 256, false) == 256 * MB &&
               lent_refill_keep_bytes(true, 1, 128, 256, false) == 512 * MB &&
               lent_refill_keep_bytes(true, 1, 256, 256, true) == 512 * MB &&
-              lent_refill_keep_bytes(true, 2, 128, 256, false) == 256 * MB,
-              "lent_refill_keep_bytes matches small-card single-slot tier keep and uses 256 MiB elsewhere (--np > 1)");
+              lent_refill_keep_bytes(true, 2, 128, 256, false) == 512 * MB && lent_refill_keep_bytes(true, 2, 256, 256, false) == 512 * MB,
+              "lent_refill_keep_bytes is bank_tier_keep_bytes: 512 MB on a small card but for one sequence with every expert resident");
     }
     {   // Volta sm_70 small-card defaults: next-layer guess prefetch off, tau 0.80 for <=256 experts
         check(!next_layer_prefetch(70, true) && next_layer_prefetch(70, false) && next_layer_prefetch(86, true) && next_layer_prefetch(120, true),
