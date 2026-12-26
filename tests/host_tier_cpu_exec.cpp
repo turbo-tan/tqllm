@@ -1,4 +1,5 @@
 #include "host_tier_cpu_exec.hpp"
+#include "host_tier_cpu_act.hpp"
 #include "cpu_iq.hpp"
 #include "gguf.hpp"
 #include "host_tier_speeds.hpp"
@@ -43,6 +44,17 @@ float bf2f(uint16_t b) {
     float f = 0.0f;
     std::memcpy(&f, &u, 4);
     return f;
+}
+
+double rel_err_bf16(const uint16_t * ref, const uint16_t * got, size_t n, double * out_ref2 = nullptr) {
+    double err2 = 0.0, ref2 = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double a = bf2f(ref[i]), b = bf2f(got[i]);
+        err2 += (a - b) * (a - b);
+        ref2 += a * a;
+    }
+    if (out_ref2) *out_ref2 = ref2;
+    return std::sqrt(err2 / std::max(1e-12, ref2));
 }
 
 void check(bool cond, const std::string & msg) {
@@ -156,25 +168,13 @@ void test_x3_multithread_dedup(int kh) {
     exec4.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out4.data());
     // K-slice count depends on thread count for KH in {4,5,6}, so FP32 reduction order can differ by ~1e-6 rel_rms;
     // KH outside {4,5,6} uses identical K order across thread counts and must be bit-identical.
-    auto bf2f = [](uint16_t b) {
-        const uint32_t u = uint32_t(b) << 16;
-        float f;
-        std::memcpy(&f, &u, 4);
-        return f;
-    };
-    double err2 = 0.0, ref2 = 0.0;
-    for (size_t i = 0; i < out1.size(); ++i) {
-        if (kh < 4 || kh > 6) {
-            check(out1[i] == out4[i], "X3 4-thread run is bit-identical to 1-thread run for KH=" + std::to_string(kh));
-        } else {
-            const double a = bf2f(out1[i]), b = bf2f(out4[i]);
-            err2 += (a - b) * (a - b);
-            ref2 += a * a;
-        }
-    }
-    if (kh >= 4 && kh <= 6) {
-        const double rel_rms = std::sqrt(err2 / std::max(1e-12, ref2));
-        check(rel_rms < 1e-3, "X3 4-thread run matches 1-thread run within FP32 K-slice tolerance for KH=" + std::to_string(kh));
+    if (kh < 4 || kh > 6) {
+        check(out1 == out4, "X3 4-thread run is bit-identical to 1-thread run for KH=" + std::to_string(kh));
+    } else {
+        double ref2 = 0.0;
+        const double rel_rms = rel_err_bf16(out1.data(), out4.data(), out1.size(), &ref2);
+        check(ref2 > 0.0 && rel_rms < 1e-3,
+              "X3 4-thread run matches 1-thread run within FP32 K-slice tolerance for KH=" + std::to_string(kh));
     }
     // Verify park() + wake produces identical output.
     exec4.park();
@@ -182,16 +182,27 @@ void test_x3_multithread_dedup(int kh) {
     exec4.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out4_park.data());
     check(out4_park == out4, "X3 4-thread run after park() is bit-identical");
 
-    // Batch invariance: running a single assignment alone matches its row in the multi-token batch.
+    // Batch invariance: running a single assignment alone is bit-identical on 1t (fixed K order across M=1..3)
+    // and on 4t for KH outside {4,5,6}; on 4t for KH in {4,5,6} dynamic K-slice counts vary with batch size so
+    // FP32 reduction order stays within tight relative RMS tolerance.
     for (size_t i = 0; i < asgs.size(); ++i) {
         HostTierCpuAssignment solo = asgs[i];
         solo.out_row = 0;
-        std::vector<uint16_t> ys(size_t(H), 0);
-        exec4.run(desc, x.data(), N_TOK, &solo, 1, ys.data());
-        for (int c = 0; c < H; ++c) {
-            const uint16_t a = ys[size_t(c)], b = out4[i * size_t(H) + size_t(c)];
-            // Float32 summation order is identical per token -> bit-identical.
-            check(a == b, "X3 batch invariance bit-identical for assignment " + std::to_string(i));
+        std::vector<uint16_t> y1(size_t(H), 0), y4(size_t(H), 0);
+        exec1.run(desc, x.data(), N_TOK, &solo, 1, y1.data());
+        exec4.run(desc, x.data(), N_TOK, &solo, 1, y4.data());
+        const uint16_t * row1 = out1.data() + i * size_t(H);
+        const uint16_t * row4 = out4.data() + i * size_t(H);
+        check(std::memcmp(y1.data(), row1, size_t(H) * sizeof(uint16_t)) == 0,
+              "X3 1t batch invariance bit-identical for assignment " + std::to_string(i));
+        if (kh < 4 || kh > 6) {
+            check(std::memcmp(y4.data(), row4, size_t(H) * sizeof(uint16_t)) == 0,
+                  "X3 4t batch invariance bit-identical for assignment " + std::to_string(i));
+        } else {
+            double r2 = 0.0;
+            const double rel = rel_err_bf16(y4.data(), row4, size_t(H), &r2);
+            check(r2 > 0.0 && rel < 1e-3,
+                  "X3 4t batch invariance within FP32 K-slice tolerance for assignment " + std::to_string(i));
         }
     }
 }
@@ -257,19 +268,7 @@ void test_x3_prefill_chunk_multibatch() {
     std::vector<uint16_t> out4(asgs.size() * size_t(H), 0x5A5Au);
     exec1.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out1.data());
     exec4.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out4.data());
-    auto bf2f = [](uint16_t b) {
-        const uint32_t u = uint32_t(b) << 16;
-        float f;
-        std::memcpy(&f, &u, 4);
-        return f;
-    };
-    double err2 = 0.0, ref2 = 0.0;
-    for (size_t i = 0; i < out1.size(); ++i) {
-        const double a = bf2f(out1[i]), b = bf2f(out4[i]);
-        err2 += (a - b) * (a - b);
-        ref2 += a * a;
-    }
-    check(std::sqrt(err2 / std::max(1e-12, ref2)) < 1e-3,
+    check(rel_err_bf16(out1.data(), out4.data(), out1.size()) < 1e-3,
           "X3 48-token multi-batch 4-thread matches 1-thread within K-slice FP32 tolerance");
     // Determinism across repeated 4-thread runs.
     std::vector<uint16_t> out4_b(asgs.size() * size_t(H), 0x3C3Cu);
@@ -315,19 +314,7 @@ void test_x3_wide_prefill_token_indices() {
     exec1.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out1.data());
     exec4.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out4.data());
     exec4.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out4_b.data());
-    auto bf2f = [](uint16_t b) {
-        const uint32_t u = uint32_t(b) << 16;
-        float f;
-        std::memcpy(&f, &u, 4);
-        return f;
-    };
-    double err2 = 0.0, ref2 = 0.0;
-    for (size_t i = 0; i < out1.size(); ++i) {
-        const double a = bf2f(out1[i]), b = bf2f(out4[i]);
-        err2 += (a - b) * (a - b);
-        ref2 += a * a;
-    }
-    check(std::sqrt(err2 / std::max(1e-12, ref2)) < 1e-3,
+    check(rel_err_bf16(out1.data(), out4.data(), out1.size()) < 1e-3,
           "X3 wide n_tokens=200 4-thread run matches 1-thread run within K-slice FP32 tolerance");
     check(out4_b == out4, "X3 wide n_tokens=200 4-thread run is bit-deterministic");
     for (size_t i = 0; i < asgs.size(); ++i) {
@@ -1421,48 +1408,7 @@ void test_x3_nband_chunks() {
 }
 
 void test_x3_kslice_and_sched_helpers() {
-    // 1. host_tier_x3_kslice_count: degenerate inputs, min_unit > n_units, and INT_MAX overflow safety.
-    check(host_tier_x3_kslice_count(144, 4, 4, 1, 1) == 1, "kslice_count 1t returns 1");
-    check(host_tier_x3_kslice_count(144, 4, 4, 16, 16, 1) == 1, "kslice_count max_kslice=1 returns 1");
-    check(host_tier_x3_kslice_count(0, 4, 4, 16, 16) == 1, "kslice_count zero n_units safe");
-    check(host_tier_x3_kslice_count(144, 0, 4, 16, 16) == 1, "kslice_count zero min_unit safe");
-    check(host_tier_x3_kslice_count(16, 32, 1, 16, 16) == 1, "kslice_count min_unit > n_units returns 1");
-    const int kIntMax = std::numeric_limits<int>::max();
-    check(host_tier_x3_kslice_count(16, 4, kIntMax / 2, kIntMax, kIntMax, 64) == 4 &&
-              host_tier_x3_kslice_count(16, 4, kIntMax, kIntMax, kIntMax, 64) == 1,
-          "kslice_count large int64 arithmetic does not overflow");
-
-    // Invariant across DS41 (h_blks=40 gu, tk=144 dn) & NemoChonk (tk=448 dn) on 4..32t, single & double wave:
-    struct Geom { int n_units, min_u, mult; };
-    const Geom geoms[] = {{40, 1, 2}, {144, 4, 1}, {448, 4, 1}};
-    for (const auto & g : geoms) {
-        for (int th : {4, 8, 12, 16, 32}) {
-            for (int ne = 1; ne <= 16; ++ne) {
-                for (int wmult : {1, 2}) {
-                    const int ns = host_tier_x3_kslice_count(g.n_units, g.min_u, ne * g.mult, th, wmult * th);
-                    check(ns >= 1 && ns <= 64 && (g.n_units % ns) == 0 && (g.n_units / ns) >= g.min_u,
-                          "kslice_count returns valid bounded divisor");
-                }
-            }
-        }
-    }
-    struct KCase { int n_units, min_u, base_items, th, min_items, max_want; bool exact; };
-    const KCase kcases[] = {
-        {144, 4, 5, 16, 16, 8, false},   // DS41 dn 16t ne=5 avoids 16 slices
-        {144, 4, 7, 16, 16, 10, false},  // DS41 dn 16t ne=7 avoids 16 slices
-        {448, 4, 2, 12, 12, 16, false},  // NC422 dn 12t ne=2 avoids 64 slices
-        {448, 4, 5, 12, 12, 10, false},  // NC422 dn 12t ne=5 avoids 64 slices
-        {448, 4, 8, 12, 12, 8, false},   // NC422 dn 12t ne=8 avoids 64 slices
-        {40, 1, 8, 12, 12, 12, false},   // DS41 gu 12t ne=4 avoids 40 slices
-        {40, 1, 16, 16, 16, 1, true},    // DS41 gu 16t ne=8 keeps exact 1 slice
-        {144, 4, 8, 16, 16, 2, true},    // DS41 dn 16t ne=8 keeps exact 2 slices
-    };
-    for (const auto & c : kcases) {
-        const int ns = host_tier_x3_kslice_count(c.n_units, c.min_u, c.base_items, c.th, c.min_items);
-        check(c.exact ? (ns == c.max_want) : (ns <= c.max_want), "kslice_count concrete table check");
-    }
-
-    // 2. host_tier_x3_lpt_fused_ok: exact integer threshold (including exact equality boundary on 6t).
+    // 1. host_tier_x3_lpt_fused_ok: exact integer threshold (including exact equality boundary on 6t).
     const int nts_eq[7] = {34, 34, 33, 30, 30, 19, 15};
     const int nts_over[7] = {34, 34, 33, 30, 30, 20, 15};
     const int nts_bal[12] = {8, 7, 6, 5, 4, 4, 3, 3, 3, 2, 2, 1};
@@ -1544,20 +1490,13 @@ void test_x3_lpt_fused_and_async_single_wave() {
         std::vector<uint16_t> y1(asgs.size() * size_t(H), 0xA5A5u), y4(asgs.size() * size_t(H), 0x5A5Au);
         e1.run(d_sw, x_rt.data(), N_TOK, asgs.data(), int(asgs.size()), y1.data());
         e4.run(d_sw, x_rt.data(), N_TOK, asgs.data(), int(asgs.size()), y4.data());
-        double err2 = 0.0, ref2 = 0.0;
-        for (size_t i = 0; i < y1.size(); ++i) {
-            auto bf = [](uint16_t b) { uint32_t u = uint32_t(b) << 16; float f; std::memcpy(&f, &u, 4); return f; };
-            const double a = bf(y1[i]), b = bf(y4[i]);
-            err2 += (a - b) * (a - b); ref2 += a * a;
-        }
-        check(std::sqrt(err2 / std::max(1e-12, ref2)) < 1e-3, "LPT imbalanced ne=5 on 4t matches 1t");
+        check(rel_err_bf16(y1.data(), y4.data(), y1.size()) < 1e-3, "LPT imbalanced ne=5 on 4t matches 1t");
     }
 
     // 2. Single-wave 720-asg uniform X3 async vs 1t sync (plus sync run() still rejects > kMaxAssign).
     auto verify_experts = [&](const HostTierCpuLayerDesc & d, const std::vector<HostTierCpuAssignment> & asgs,
                               const std::vector<uint16_t> & got, std::initializer_list<int> exps, int nt_e,
                               const char * msg, bool exact = true) {
-        auto bf = [](uint16_t b) { uint32_t u = uint32_t(b) << 16; float f; std::memcpy(&f, &u, 4); return f; };
         for (int e_chk : exps) {
             std::vector<HostTierCpuAssignment> one;
             for (int t = 0; t < nt_e; ++t) {
@@ -1571,12 +1510,7 @@ void test_x3_lpt_fused_and_async_single_wave() {
             if (exact) {
                 check(std::memcmp(y_ref.data(), got.data() + base, y_ref.size() * sizeof(uint16_t)) == 0, msg);
             } else {
-                double err2 = 0.0, ref2 = 0.0;
-                for (size_t i = 0; i < y_ref.size(); ++i) {
-                    const double a = bf(y_ref[i]), b = bf(got[base + i]);
-                    err2 += (a - b) * (a - b); ref2 += a * a;
-                }
-                check(std::sqrt(err2 / std::max(1e-12, ref2)) < 1e-3, msg);
+                check(rel_err_bf16(y_ref.data(), got.data() + base, y_ref.size()) < 1e-3, msg);
             }
         }
     };
@@ -1801,6 +1735,134 @@ void test_hetero_desc_ff_and_speed_keys() {
           "SpeedStore persists distinct _f256 and _f512 class keys");
 }
 
+void test_x3_plan_kslices_and_swiglu() {
+    // 1) Degenerate inputs for host_tier_x3_plan_kslices.
+    check(host_tier_x3_plan_kslices(40, 1, nullptr, 4, 16).tasks.empty(), "plan_kslices rejects nullptr");
+    const int one = 1;
+    check(host_tier_x3_plan_kslices(40, 1, &one, 0, 16).tasks.empty(), "plan_kslices rejects n_mats=0");
+    check(host_tier_x3_plan_kslices(0, 1, &one, 1, 16).tasks.empty(), "plan_kslices rejects n_units=0");
+    {
+        const int nts[2] = {1, 2};
+        const auto p_small = host_tier_x3_plan_kslices(3, 8, nts, 2, 16);
+        check(p_small.mat_ns == std::vector<int>({1, 1}) && p_small.tasks.size() == 2 && p_small.total_acc_slots == 3u,
+              "plan_kslices clamps to ns=1 when n_units < min_unit");
+        const auto p_1t = host_tier_x3_plan_kslices(40, 1, nts, 2, 1);
+        check(p_1t.mat_ns == std::vector<int>({1, 1}) && p_1t.tasks.size() == 2, "plan_kslices uses ns=1 on 1 thread");
+    }
+
+    // 2) Full coverage, non-overlap, LPT task ordering, and exact slot accounting across DS41 & NemoChonk shapes.
+    auto verify_plan = [](int n_units, int min_u, const std::vector<int> & nts, int th) {
+        const auto p = host_tier_x3_plan_kslices(n_units, min_u, nts.data(), int(nts.size()), th, 64);
+        const int nm = int(nts.size());
+        check(int(p.mat_ns.size()) == nm && int(p.mat_acc_off.size()) == nm, "plan_kslices vector sizes match");
+        size_t exp_acc = 0, exp_tasks = 0;
+        for (int m = 0; m < nm; ++m) {
+            check(p.mat_ns[size_t(m)] >= 1 && p.mat_ns[size_t(m)] <= 64, "plan_kslices mat_ns in [1, 64]");
+            check(p.mat_acc_off[size_t(m)] == exp_acc, "plan_kslices mat_acc_off exact prefix sum");
+            exp_acc += size_t(std::max(1, nts[size_t(m)])) * size_t(p.mat_ns[size_t(m)]);
+            exp_tasks += size_t(p.mat_ns[size_t(m)]);
+        }
+        check(p.total_acc_slots == exp_acc && p.tasks.size() == exp_tasks, "plan_kslices total counts exact");
+        std::vector<std::vector<int>> cov(size_t(nm), std::vector<int>(size_t(n_units), 0));
+        int64_t prev_w = std::numeric_limits<int64_t>::max();
+        for (const auto & tk : p.tasks) {
+            check(tk.mat >= 0 && tk.mat < nm && tk.slice_idx >= 0 && tk.slice_idx < p.mat_ns[size_t(tk.mat)],
+                  "plan_kslices task indices valid");
+            check(tk.u0 >= 0 && tk.u1 > tk.u0 && tk.u1 <= n_units, "plan_kslices non-empty slice range");
+            const int eff_min = std::max(1, min_u);
+            if (n_units >= eff_min)
+                check(tk.u1 - tk.u0 >= eff_min, "plan_kslices slice respects min_unit floor");
+            const int64_t w = int64_t(tk.u1 - tk.u0) * host_tier_x3_tok_weight(nts[size_t(tk.mat)]);
+            check(w <= prev_w, "plan_kslices tasks sorted in descending LPT weight order");
+            prev_w = w;
+            for (int u = tk.u0; u < tk.u1; ++u) ++cov[size_t(tk.mat)][size_t(u)];
+        }
+        for (int m = 0; m < nm; ++m)
+            for (int u = 0; u < n_units; ++u)
+                check(cov[size_t(m)][size_t(u)] == 1, "plan_kslices partitions [0, n_units) exactly once");
+        return p;
+    };
+    for (int th : {1, 4, 8, 12, 16, 32}) {
+        for (int ne : {1, 2, 3, 5, 6, 7, 9, 10, 12}) {
+            (void) verify_plan(40, 1, std::vector<int>(size_t(2 * ne), 1), th);
+            (void) verify_plan(144, 4, std::vector<int>(size_t(ne), 1), th);
+            (void) verify_plan(448, 4, std::vector<int>(size_t(ne), 1), th);
+        }
+    }
+    // Small max_total < eff_threads (e.g. NemoChonk Stage 1 h_blks=6,12) must NOT collapse to ns=1.
+    for (int th : {12, 16}) {
+        const auto p_nc6 = verify_plan(6, 1, {1}, th);
+        check(p_nc6.mat_ns == std::vector<int>({6}), "plan_kslices NemoChonk h_blks=6 fans out across 6 threads");
+    }
+    for (int th : {16, 20, 24, 32}) {
+        const auto p_nc12 = verify_plan(12, 1, {1}, th);
+        check(p_nc12.mat_ns == std::vector<int>({12}), "plan_kslices NemoChonk h_blks=12 fans out across 12 threads");
+    }
+    {
+        const auto p_big = verify_plan(144, 4, {1, 1}, std::numeric_limits<int>::max());
+        check(p_big.mat_ns == std::vector<int>({36, 36}), "plan_kslices INT_MAX eff_threads clamps safely");
+    }
+    const auto p_dn3 = verify_plan(144, 4, {1, 1, 1}, 16);
+    check(p_dn3.tasks.size() == 16u && p_dn3.mat_ns == std::vector<int>({6, 5, 5}), "plan_kslices DS41 dn ne=3 -> 16 exact");
+    const auto p_dn5 = verify_plan(144, 4, {1, 1, 1, 1, 1}, 16);
+    check(p_dn5.tasks.size() == 16u && p_dn5.mat_ns == std::vector<int>({4, 3, 3, 3, 3}), "plan_kslices DS41 dn ne=5 -> 16 exact");
+    const auto p_het = verify_plan(144, 4, {4, 4, 1, 1}, 16);
+    check(p_het.mat_ns[0] >= p_het.mat_ns[2] && p_het.mat_ns[1] >= p_het.mat_ns[3],
+          "plan_kslices gives heavier multi-token matrices >= slices than 1-token matrices");
+
+    // 3) AVX2 SwiGLU accuracy & special-value parity:
+    //    lanes [0..7] hold strictly finite boundary inputs (exercises AVX2 vector path, incl. +/-87, >87, |u|>limit);
+    //    lanes [8..15] hold +/-Inf and NaN (exercises nonfin scalar fallback).
+    const float inf = std::numeric_limits<float>::infinity();
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> gv(128), uv(128), out_v(128), out_s(128);
+    for (int i = 0; i < 128; ++i) {
+        gv[size_t(i)] = -14.0f + 0.22f * float(i);
+        uv[size_t(i)] = 9.0f - 0.15f * float(i);
+    }
+    const float edge_g[16] = {-200.f, -87.5f, -87.0f, -86.5f, -0.0f, 86.5f, 87.0f, 150.f,
+                              inf, -inf, qnan, 1.0f, -1.0f, 12.0f, -12.0f, 0.0f};
+    const float edge_u[16] = {3.0f, -2.0f, 1.5f, -1.5f, 2.0f, -2.0f, 25.0f, -25.0f,
+                              1.0f, 1.0f, 1.0f, inf, -inf, qnan, 25.0f, 1.0f};
+    for (int i = 0; i < 16; ++i) { gv[size_t(i)] = edge_g[i]; uv[size_t(i)] = edge_u[i]; }
+    for (float lim : {0.0f, 10.0f}) {
+        for (int n : {1, 7, 8, 15, 23, 128}) {
+            host_tier_act::swiglu_range(gv.data(), uv.data(), out_v.data(), n, lim);
+            host_tier_act::swiglu_scalar(gv.data(), uv.data(), out_s.data(), n, lim);
+            for (int i = 0; i < n; ++i) {
+                const float a = out_v[size_t(i)], b = out_s[size_t(i)];
+                if (std::isnan(b)) {
+                    check(std::isnan(a), "swiglu_range preserves NaN");
+                } else if (std::isinf(b)) {
+                    check(std::isinf(a) && std::signbit(a) == std::signbit(b), "swiglu_range preserves +/-Inf");
+                } else {
+                    const float tol = 1e-5f * std::max(1.0f, std::fabs(b));
+                    check(std::fabs(a - b) <= tol, "swiglu_range matches scalar within 1e-5");
+                }
+            }
+        }
+    }
+
+    // 4) AVX2 ClampedReluSqr accuracy parity (rclamp=0 and rclamp=16, negative/zero/small/normal/saturated).
+    const float crs_in[32] = {
+        -100.f, -1.0f, -1e-4f, -0.0f, 0.0f, 1e-5f, 5e-4f, 1e-3f,
+        0.01f, 0.5f, 2.0f, 8.0f, 16.0f, 40.0f, 160.0f, 500.0f,
+        -5.0f, 0.25f, 3.5f, 12.0f, 24.0f, 64.0f, 200.0f, 1000.0f,
+        -0.5f, 0.0f, 1e-6f, 0.1f, 4.0f, 15.5f, 80.0f, 320.0f,
+    };
+    for (float rc : {0.0f, 16.0f}) {
+        for (int n : {1, 7, 8, 15, 32}) {
+            host_tier_act::clamped_relu_sqr_range(crs_in, out_v.data(), n, rc);
+            host_tier_act::clamped_relu_sqr_scalar(crs_in, out_s.data(), n, rc);
+            for (int i = 0; i < n; ++i) {
+                const float a = out_v[size_t(i)], b = out_s[size_t(i)];
+                const float tol = 1e-5f * std::max(1.0f, std::fabs(b));
+                check(std::fabs(a - b) <= tol, "clamped_relu_sqr_range matches scalar within 1e-5");
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() try {
@@ -1808,6 +1870,7 @@ int main() try {
     test_f16_to_f32();
     test_x3_nband_chunks();
     test_x3_kslice_and_sched_helpers();
+    test_x3_plan_kslices_and_swiglu();
     for (int kh : {4, 5, 6, 7, 8}) test_x3_multithread_dedup(kh);
     test_x3_prefill_chunk_multibatch();
     test_x3_wide_prefill_token_indices();
