@@ -68,16 +68,16 @@ inline tqllm::Json read_json_file(const std::filesystem::path & f) {
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     return tqllm::Parser(text).parse();
 }
-// a number of a DFlash2 folder's config.json that must be there; json_whole: a size or count from `least` up to INT_MAX
+// a number of a drafter's or an adapter's JSON config that must be there; json_whole: a size or count from `least` up to INT_MAX
 inline double json_num(const tqllm::Json & j, const char * k) {
     const auto * v = j.get(k);
-    if (!v) throw std::runtime_error(std::string("inkling2 DFlash2 config: missing ") + k);
+    if (!v || v->kind != tqllm::Json::Number || !std::isfinite(v->num)) throw std::runtime_error(std::string("inkling2: config: no number under ") + k);
     return v->num;
 }
 inline int json_whole(const tqllm::Json & j, const char * k, int least = 1) {
     const double v = json_num(j, k);
     if (!(v >= least && v <= std::numeric_limits<int>::max()) || v != std::floor(v))
-        throw std::runtime_error(std::string("inkling2 DFlash2 config: ") + k + " must be a whole number of at least " + std::to_string(least));
+        throw std::runtime_error(std::string("inkling2: config: ") + k + " must be a whole number of at least " + std::to_string(least));
     return int(v);
 }
 
@@ -250,8 +250,8 @@ inline int load_self_lora_adapter(const std::string & adapter_dir, const std::ve
         std::ifstream in(cfg_path, std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         const auto j = tqllm::Parser(text).parse();
-        if (const auto * rj = j.get("r")) cfg_r = int(rj->num);
-        if (const auto * aj = j.get("lora_alpha")) lora_alpha = float(aj->num);
+        if (j.get("r")) cfg_r = json_whole(j, "r");
+        if (j.get("lora_alpha")) lora_alpha = float(json_num(j, "lora_alpha"));
     }
 
     const auto idx = tqllm::safetensors_index_file(st_path);

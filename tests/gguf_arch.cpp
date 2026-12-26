@@ -160,6 +160,17 @@ static void check_whole() {
     }
     expect_throw([&] { f.whole("x.none"); }, "x.none", "whole() on an absent key");
     check(f.whole_or("x.none", 3) == 3, "whole_or() falls back on an absent key");
+    f.kv["x.count"].num = 1.5;
+    check(f.real("x.count") == 1.5, "real() reads a fraction");
+    f.kv["x.text"].str = "3"; f.kv["x.list"].arr = {3};
+    for (const char * k : {"x.text", "x.list"}) {
+        expect_throw([&] { f.whole(k); }, k, "whole() on a value that is no number");
+        expect_throw([&] { f.real(k); }, k, "real() on a value that is no number");
+    }
+    check_int_product("x", {46340, 46340});
+    check_int_product("x", {0, 2147483647});
+    expect_throw([] { check_int_product("x.a x x.b", {46341, 46341}); }, "x.a", "a product above the largest int");
+    expect_throw([] { check_int_product("x.a x x.b", {2147483647, 2147483647, 2147483647}); }, "x.a", "a product above 64 bits");
 }
 
 int main() {

@@ -81,8 +81,26 @@ struct Config {
 inline uint32_t u32(const Json & o, const char * k) {
     const Json * v = o.get(k);
     if (!v) throw std::runtime_error(std::string("config.json missing ") + k);
-    if (!(v->num >= 0 && v->num <= std::numeric_limits<int32_t>::max())) throw std::runtime_error(std::string("config.json: ") + k + " is out of range");
+    if (v->kind != Json::Number || !(v->num >= 0 && v->num <= std::numeric_limits<int32_t>::max()) || v->num != std::floor(v->num))
+        throw std::runtime_error(std::string("config.json: ") + k + " must be a whole number from 0 to 2147483647");
     return uint32_t(v->num);
+}
+inline double real(const Json & o, const char * k) {
+    const Json * v = o.get(k);
+    if (!v || v->kind != Json::Number || !std::isfinite(v->num)) throw std::runtime_error(std::string("config.json: no number under ") + k);
+    return v->num;
+}
+// what the engine divides by or multiplies as int, for a folder's config.json and a GGUF's metadata alike
+inline void check_sizes(const Config & c) {
+    for (const uint32_t v : {c.hidden, c.heads, c.kvheads, c.head_dim, c.lin_kheads, c.lin_vheads, c.lin_dk, c.lin_dv})
+        if (!v) throw std::runtime_error("qwen35: a size or a head count of the model is 0");
+    if (c.heads % c.kvheads || c.lin_vheads % c.lin_kheads) throw std::runtime_error("qwen35: heads must be a multiple of the key (and value) heads");
+    if (c.layers > uint32_t(kMostLayers)) throw std::runtime_error("qwen35: block_count (num_hidden_layers) is out of range");
+    if (c.conv_k != 4) throw std::runtime_error("Gated DeltaNet conv kernel must be 4");
+    if (!c.rot_dim || c.rot_dim % 2 || c.rot_dim > c.head_dim) throw std::runtime_error("qwen35: the rotary size must be even and at most the head size");
+    check_int_product("qwen35: head count x head size", {c.heads, c.head_dim, 4});
+    check_int_product("qwen35: linear attention heads x head size", {c.lin_vheads, std::max(c.lin_dk, c.lin_dv), 4});
+    check_int_product("qwen35: 2 x the hidden or the feed-forward size", {2, std::max(c.hidden, c.ffn)});
 }
 
 inline Config read_config(const std::filesystem::path & dir) {
@@ -105,19 +123,19 @@ inline Config read_config(const std::filesystem::path & dir) {
     c.lin_dk = u32(t, "linear_key_head_dim");
     c.lin_dv = u32(t, "linear_value_head_dim");
     c.conv_k = u32(t, "linear_conv_kernel_dim");
-    c.eps = float(t.get("rms_norm_eps")->num);
+    c.eps = float(real(t, "rms_norm_eps"));
     const Json * rp = t.get("rope_parameters");
     if (!rp) throw std::runtime_error("config.json missing rope_parameters");
-    c.theta = float(rp->get("rope_theta")->num);
-    const Json * prf = rp->get("partial_rotary_factor");
-    c.rot_dim = uint32_t(c.head_dim * (prf ? prf->num : 1.0));
+    c.theta = float(real(*rp, "rope_theta"));
+    const double part = rp->get("partial_rotary_factor") ? real(*rp, "partial_rotary_factor") : 1.0;
+    if (!(part > 0 && part <= 1)) throw std::runtime_error("config.json: partial_rotary_factor must be above 0 and at most 1");
+    c.rot_dim = uint32_t(c.head_dim * part);
     const Json * tie = root.get("tie_word_embeddings");
     c.tied = tie && tie->num != 0;
     const Json * lt = t.get("layer_types");
     if (!lt || lt->arr.size() != c.layers) throw std::runtime_error("config.json layer_types missing or wrong length");
     for (const auto & x : lt->arr) c.full.push_back(x.str == "full_attention");
-    if (c.conv_k != 4) throw std::runtime_error("Gated DeltaNet conv kernel must be 4");
-    if (!c.lin_kheads || c.lin_vheads % c.lin_kheads) throw std::runtime_error("linear value heads must be a multiple of key heads");
+    check_sizes(c);
     return c;
 }
 
@@ -232,14 +250,18 @@ inline Config config_from_gguf(const GgufFile & f) {
     c.kvheads = uint32_t(f.whole(A + "attention.head_count_kv", 1));
     c.head_dim = uint32_t(f.whole_or(A + "attention.key_length", int(c.hidden / c.heads)));
     c.rot_dim = uint32_t(f.whole_or(A + "rope.dimension_count", int(c.head_dim)));
-    c.theta = float(f.num(A + "rope.freq_base"));
+    c.theta = float(f.real(A + "rope.freq_base"));
     c.ctx_train = uint32_t(f.whole_or(A + "context_length", 0));
     if (const auto it = f.kv.find(A + "rope.scaling.type"); it != f.kv.end()) c.rope_type = it->second.str;
     c.rope_factor = float(f.num(A + "rope.scaling.factor", 1.0));
     c.rope_orig_ctx = uint32_t(f.whole_or(A + "rope.scaling.original_context_length", 0));
     if (const auto it = f.kv.find(A + "rope.dimension_sections"); it != f.kv.end() && it->second.arr.size() >= 3)
-        for (int i = 0; i < 3; ++i) c.msec[i] = int(it->second.arr[size_t(i)]);
-    c.eps = float(f.num(A + "attention.layer_norm_rms_epsilon"));
+        for (int i = 0; i < 3; ++i) {
+            const double v = it->second.arr[size_t(i)];
+            if (!(v >= 0 && v <= c.head_dim) || v != std::floor(v)) throw std::runtime_error("GGUF key " + A + "rope.dimension_sections is out of range");
+            c.msec[i] = int(v);
+        }
+    c.eps = float(f.real(A + "attention.layer_norm_rms_epsilon"));
     if (c.gated_attention) {
     c.lin_kheads = uint32_t(f.whole(A + "ssm.group_count", 1));
     c.lin_vheads = uint32_t(f.whole(A + "ssm.time_step_rank", 1));
@@ -310,6 +332,7 @@ inline Config config_from_gguf(const GgufFile & f) {
         }
     }
 
+    check_sizes(c);
     const auto & emb = f.tensors.at("token_embd.weight");
     if (emb.ne.size() != 2) throw std::runtime_error("token_embd.weight is not a matrix");
     c.vocab = uint32_t(emb.ne[1]);

@@ -714,11 +714,10 @@ struct Inkling2Model::Impl {
             for (const auto & note : inkling2_gguf_adapt(f)) std::fprintf(stderr, "inkling2: GGUF: %s\n", note.c_str());
         if (f.str("general.architecture") != "inkling2-loop") throw std::runtime_error("inkling2: not an inkling2-loop model: " + path);
         const std::string A = "inkling2-loop.";
-        auto num = [&](const char * k) { return f.num(A + k); };
-        auto whole = [&](const char * k, int least = 0) { return f.whole(A + k, least); };
+        auto num = [&](const char * k) { return f.real(A + k); }; auto whole = [&](const char * k, int least = 0) { return f.whole(A + k, least); };
         D = whole("embedding_length", 1); L = whole("block_count", 1); H = whole("attention.head_count", 1);
         G = whole("attention.head_count_kv", 1); E = whole("expert_count", 1); topk = whole("expert_used_count", 1);
-        I = whole("expert_feed_forward_length"); V = whole("output_vocab_size", 1); Vfull = whole("vocab_size");
+        I = whole("expert_feed_forward_length", 1); V = whole("output_vocab_size", 1); Vfull = whole("vocab_size");
         window = whole("attention.sliding_window"); ext = whole("attention.relative_extent");
         eps = float(num("attention.layer_norm_rms_epsilon")); qk_clip = float(num("attention.qk_clip"));
         rel_clip = float(num("attention.relative_clip")); log_alpha = float(num("attention.log_scale_alpha"));
@@ -727,12 +726,13 @@ struct Inkling2Model::Impl {
         core0 = whole("loop.core_start"); core1 = whole("loop.core_end"); passes = whole("loop.num_passes", 1);
         rank = whole("loop.gate_rank");
         if (whole("attention.key_length") != HD || whole("attention.relative_length") != DR || whole("shortconv.l_cache") != 4 ||
-            whole("attn_res.block_size") != 6 || topk > 16)
+            whole("attn_res.block_size") != 6 || topk > 16 || topk > E || H % G || window > 1 << 24 || passes > 1024)
             throw std::runtime_error("inkling2: unsupported shape");
         const std::string full = f.str(A + "attention.full_layers");
         if (full.size() < size_t(L) || core0 > core1 || core1 > L) throw std::runtime_error("inkling2: attention.full_layers or the loop's layers do not match block_count");
-        embed = raw("token_embd.weight", GGML_BF16);
-        embed_ptr = embed.as<bf16>();
+        check_int_product("inkling2: attention.head_count x attention.key_length", {H, HD}); check_int_product("inkling2: embedding_length x 6", {D, 6});
+        check_int_product("inkling2: expert_used_count x expert_feed_forward_length", {topk, I}); check_int_product("inkling2: loop.num_passes x block_count", {passes, L});
+        embed = raw("token_embd.weight", GGML_BF16); embed_ptr = embed.as<bf16>();
         embed_norm = f32("token_embd_norm.weight");
         out_norm = f32("output_norm.weight");
         out_q = f32("output_res_q.weight");
@@ -1438,14 +1438,14 @@ struct Inkling2Model::Impl {
         df_H = json_whole(cfg, "num_attention_heads"); df_G = json_whole(cfg, "num_key_value_heads"); df_I = json_whole(cfg, "intermediate_size");
         if (cfg.get("rms_norm_eps")) df_eps = float(json_num(cfg, "rms_norm_eps"));
         df_window = json_whole(cfg, "sliding_window");
-        if (const auto * rp = cfg.get("rope_parameters")) if (const auto * th = rp->get("rope_theta")) df_theta = float(th->num);
+        if (const auto * rp = cfg.get("rope_parameters")) if (const auto * th = rp->get("rope_theta")) df_theta = float(json_num(*rp, "rope_theta"));
         df_group = json_whole(dc, "conv_group_size");
-        std::vector<int> taps_ids;
-        if (const auto * t = dc.get("target_layer_ids")) for (const auto & v : t->arr) taps_ids.push_back(int(v.num));
+        std::vector<double> taps_ids;
+        if (const auto * t = dc.get("target_layer_ids")) for (const auto & v : t->arr) taps_ids.push_back(v.num);
         const auto * mode = dc.get("selector_softcap_mode");
-        if (Dd != D || HDd != 128 || df_G != G || df_H % df_G || taps_ids != std::vector<int>{5, 23, 41, 48} || json_whole(dc, "block_size") != mtp_block ||
+        if (Dd != D || HDd != 128 || df_G != G || df_H % df_G || taps_ids != std::vector<double>{5, 23, 41, 48} || json_whole(dc, "block_size") != mtp_block ||
             json_whole(dc, "conv_kernel_size") != 2 || json_whole(dc, "selector_top_k") != 16 || json_whole(dc, "selector_rank") != 256 || D % df_group ||
-            !mode || mode->str != "after_correction" || df_window <= 0)
+            !mode || mode->str != "after_correction" || df_window > 1 << 24)
             throw std::runtime_error("inkling2: unsupported DFlash2 drafter configuration in " + dir);
         const auto idx = safetensors_index_file(std::filesystem::path(dir) / "model.safetensors");
         auto get = [&](const std::string & n) {
@@ -1511,7 +1511,7 @@ struct Inkling2Model::Impl {
         }
         if (df_sel.rows != 256) throw std::runtime_error("inkling2 DFlash2: selector shape");
         {   // the mask row: the target's normalised input row of the mask token (embedding + embed_norm)
-            const int mask = json_whole(dc, "mask_token_id", 0);
+            const int mask = json_whole(dc, "mask_token_id", 0); if (uint64_t(mask) >= T("token_embd.weight").ne.at(1)) throw std::runtime_error("inkling2 DFlash2: mask_token_id beyond the vocabulary");
             Dev mt = upload(&mask, 4), mf(size_t(D) * 4);
             K::embed(embed_ptr, mt.as<int>(), embed_norm.as<float>(), mf.as<float>(), 1, D, eps, s);
             df_mask = Dev(size_t(D) * 2);

@@ -193,13 +193,19 @@ Dflash2Drafter::Dflash2Drafter(const std::string & path, int target_hidden, int 
     kvheads_ = f.whole(A + "attention.head_count_kv", 1); hd_ = f.whole(A + "attention.key_length");
     block_ = f.whole(A + "block_size", 1); group_ = f.whole(A + "conv_group_size", 1);
     window_ = f.whole_or(A + "attention.sliding_window", 0); rank_ = f.whole(A + "selector_rank", 1);
-    theta_ = float(f.num(A + "rope.freq_base"));
+    theta_ = float(f.real(A + "rope.freq_base"));
     mask_id_ = uint32_t(f.whole("tokenizer.ggml.mask_token_id"));
     if (f.has(A + "tap_mode") && f.str(A + "tap_mode") == "next_attn_mix") next_attn_mix_ = true;
-    if (hd_ != 128 || f.whole(A + "selector_top_k") != 16 || f.whole(A + "conv_kernel_size") != 2 || block_ > 16 || window_ <= 0)
+    if (hd_ != 128 || f.whole(A + "selector_top_k") != 16 || f.whole(A + "conv_kernel_size") != 2 || block_ > 16 || window_ <= 0 || window_ > 1 << 24 || f.whole(A + "block_count") > kMostLayers || heads_ % kvheads_ || hidden_ % group_)
         throw std::runtime_error("DFlash2 drafter: unsupported shape");
     for (double v : dflash2_target_layers_from_gguf(f.kv.at(A + "target_layers").arr, hidden_))
-        layers_.push_back(int(v) - 1);  // one-based in the GGUF
+        if (!(v >= 1 && v <= 65536) || v != std::floor(v)) throw std::runtime_error("DFlash2 drafter: " + A + "target_layers holds no layer number");
+        else layers_.push_back(int(v) - 1);  // one-based in the GGUF; the target checks them against its own layer count
+    if (layers_.empty()) throw std::runtime_error("DFlash2 drafter: " + A + "target_layers is empty");
+    check_int_product("DFlash2 drafter: " + A + "attention.head_count x attention.key_length", {heads_, hd_, 3});
+    check_int_product("DFlash2 drafter: 2 x " + A + "feed_forward_length", {2, ffn_});
+    check_int_product("DFlash2 drafter: " + A + "target_layers x embedding_length", {int64_t(layers_.size()), hidden_});
+    check_int_product("DFlash2 drafter: " + A + "block_count x the key and value rows", {f.whole(A + "block_count", 1), 2, kvheads_, hd_});
     const int H = hidden_, nf = int(layers_.size()), qd = heads_ * hd_, kd = kvheads_ * hd_, nl = f.whole(A + "block_count", 1);
 
     const Upload up = [this](const void * h, size_t b) { void * d = dev(b); ck(cudaMemcpy(d, h, b, cudaMemcpyHostToDevice)); return static_cast<const void *>(d); };

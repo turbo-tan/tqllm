@@ -151,7 +151,7 @@ public:
         load();
         if (!tokenizer.empty() && !meta_.has("tokenizer.ggml.eos_token_id")) {  // the converter writes no tokenizer keys
             const GgufFile tg = gguf_open_shard(tokenizer);
-            if (tg.has("tokenizer.ggml.eos_token_id")) eos_ = uint32_t(tg.num("tokenizer.ggml.eos_token_id"));
+            if (tg.has("tokenizer.ggml.eos_token_id")) eos_ = tg.token_id("tokenizer.ggml.eos_token_id", 0);
         }
         if (!draft.empty()) load_draft(draft);
         if (!draft.empty() && !draft_vocab.empty()) load_draft_vocab(draft_vocab);
@@ -555,7 +555,7 @@ private:
     static constexpr int kSmallRows = 512;
     static int splits(int cols) { return std::max(1, std::min(64, cols / 512)); }
 
-    double num(const std::string & k) const { return meta_.num(a_ + k); }
+    double num(const std::string & k) const { return meta_.real(a_ + k); }
     int whole(const char * k, int least = 0) const { return meta_.whole(a_ + k, least); }
 
     void configure() {
@@ -563,17 +563,26 @@ private:
         if (arch != "minimax-m3") throw std::runtime_error("minimax: wrong architecture " + arch);
         a_ = arch + ".";
         H_ = whole("embedding_length", 1); hq_ = whole("attention.head_count", 1); hk_ = whole("attention.head_count_kv", 1);
-        hd_ = whole("attention.key_length", 1); rot_ = whole("rope.dimension_count"); theta_ = float(num("rope.freq_base"));
-        experts_ = whole("expert_count", 1); topk_ = whole("expert_used_count", 1); eff_ = whole("expert_feed_forward_length");
+        hd_ = whole("attention.key_length", 1); rot_ = whole("rope.dimension_count", 2); theta_ = float(num("rope.freq_base"));
+        experts_ = whole("expert_count", 1); topk_ = whole("expert_used_count", 1); eff_ = whole("expert_feed_forward_length", 1);
         ff_ = whole("feed_forward_length"); sh_ff_ = whole("expert_shared_feed_forward_length");
         dense_lead_ = whole("leading_dense_block_count"); w_scale_ = float(num("expert_weights_scale"));
         alpha_ = float(num("swiglu_alpha")); limit_ = float(num("swiglu_limit"));
-        eps_ = float(num("attention.layer_norm_rms_epsilon")); vocab_ = whole("vocab_size");
-        eos_ = uint32_t(meta_.num("tokenizer.ggml.eos_token_id", 0));
+        eps_ = float(num("attention.layer_norm_rms_epsilon")); vocab_ = whole("vocab_size", 1);
+        eos_ = meta_.token_id("tokenizer.ggml.eos_token_id", 0);
         ih_ = whole("indexer.head_count"); idim_ = whole("indexer.key_length"); itopk_ = whole("indexer.top_k_blocks");
         iblock_ = whole("indexer.block_size", 1); ilocal_ = whole("indexer.local_blocks");
         if (context_ > uint32_t(whole("context_length"))) throw std::runtime_error("minimax: context beyond the model's");
+        if (whole("block_count", 1) > kMostLayers || experts_ > kMostExperts) throw std::runtime_error("minimax: block_count or expert_count is out of range");
         L_.resize(size_t(whole("block_count", 1)));
+        if (dense_lead_ >= int(L_.size()) || topk_ > experts_) throw std::runtime_error("minimax: leading_dense_block_count or expert_used_count is out of range");
+        // the rotation runs on the first rope.dimension_count values of every query, key and indexer row
+        if (rot_ % 2 || rot_ > hd_ || (idim_ > 0 && rot_ > idim_)) throw std::runtime_error("minimax: rope.dimension_count is odd or above a head's size");
+        if (hq_ % hk_) throw std::runtime_error("minimax: attention.head_count is not a multiple of attention.head_count_kv");
+        check_int_product("minimax: attention.head_count x attention.key_length", {hq_, hd_, 3});
+        check_int_product("minimax: indexer.head_count x indexer.key_length", {ih_, idim_});
+        check_int_product("minimax: expert_used_count x a feed-forward or hidden size", {topk_, std::max(eff_, H_)});
+        check_int_product("minimax: 2 x a feed-forward width", {2, std::max(ff_, sh_ff_)});
         if (hq_ % W_ || hk_ % W_ || eff_ % W_ || ff_ % W_ || sh_ff_ % W_)
             throw std::runtime_error("minimax: heads / ff widths do not split over " + std::to_string(W_) + " ranks");
         hql_ = hq_ / W_; hkl_ = hk_ / W_; effl_ = eff_ / W_; ffl_ = ff_ / W_; shl_ = sh_ff_ / W_;
@@ -760,9 +769,11 @@ private:
         map_files(dmeta_);
         cur_ = &dmeta_;
         const std::string a = "minimax-m3.";
-        dblock_ = dmeta_.whole(a + "dspark.block_size"); dmask_ = dmeta_.whole(a + "dspark.mask_token_id");
-        drank_ = dmeta_.whole(a + "dspark.markov_rank"); dwindow_ = dmeta_.whole(a + "dspark.sliding_window");
-        dff_ = dmeta_.whole(a + "dspark.feed_forward_length");
+        dblock_ = dmeta_.whole(a + "dspark.block_size", 1); dmask_ = dmeta_.whole(a + "dspark.mask_token_id");
+        drank_ = dmeta_.whole(a + "dspark.markov_rank", 1); dwindow_ = dmeta_.whole(a + "dspark.sliding_window");
+        dff_ = dmeta_.whole(a + "dspark.feed_forward_length", 1);
+        if (dblock_ > 1024 || dwindow_ > 1 << 24 || uint64_t(dmask_) >= meta_.tensors.at("token_embd.weight").ne.at(1)) throw std::runtime_error("minimax: dspark.block_size, sliding_window or mask_token_id is out of range");
+        check_int_product("minimax: 2 x dspark.feed_forward_length", {2, dff_});
         const std::string ids = dmeta_.str(a + "dspark.target_layers");
         for (size_t at = 0; at < ids.size();) {
             const size_t c = ids.find(',', at);
@@ -773,6 +784,7 @@ private:
         dfc_ = mat("dspark.fc.weight");
         if (dfc_.cols != int(target_layers_.size()) * H_) throw std::runtime_error("minimax: draft fc width");
         dhid_norm_ = vec("dspark.hidden_norm.weight"); dout_norm_ = vec("dspark.output_norm.weight");
+        if (dmeta_.whole(a + "block_count", 1) > kMostLayers) throw std::runtime_error("minimax: the draft's block_count is out of range");
         D_.resize(size_t(dmeta_.whole(a + "block_count", 1)));
         for (size_t l = 0; l < D_.size(); ++l) {
             auto & Y = D_[l];

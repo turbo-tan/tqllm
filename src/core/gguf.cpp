@@ -319,7 +319,19 @@ int GgufFile::whole(const std::string & key, int least) const {
         throw std::runtime_error("GGUF key " + key + " must be a whole number of at least " + std::to_string(least));
     return int(v);
 }
+double GgufFile::real(const std::string & key) const {
+    const double v = num(key);
+    if (!holds_number(kv.at(key)) || std::isnan(v)) throw std::runtime_error("GGUF key " + key + " must be a number");
+    return v;
+}
 int GgufFile::whole_or(const std::string & key, int fallback, int least) const { return has(key) ? whole(key, least) : fallback; }
+void check_int_product(const std::string & what, std::initializer_list<int64_t> factors) {
+    int64_t p = 1;
+    for (const int64_t f : factors) {
+        if (f < 0 || (f > 0 && p > std::numeric_limits<int>::max() / f)) throw std::runtime_error(what + " is out of range");
+        p *= f;
+    }
+}
 
 // String KV. `value()` stores strings in GgufValue::str and leaves it empty for numeric values, so
 // an empty result for a PRESENT key means the key is not a string - report that distinctly rather
