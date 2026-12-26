@@ -1597,4 +1597,36 @@ inline constexpr int ds41_dense_i8_min_tokens(bool has_fused_gemm) noexcept {
     return has_fused_gemm ? 128 : 64;
 }
 
+// Minimum per-expert assignment count to switch a Plain-basis expert projection from its grouped
+// kernel to dequant_h + cuBLAS FP16 GEMM (returns INT_MAX to stay on the native grouped kernel).
+// Formats with a fast native grouped kernel (e.g. X3 pmoe_wide / pmoe_wide128) stay on
+// that kernel at all token counts: register-direct FP16-acc Tensor Cores run at 2x the peak rate of
+// CUBLAS_COMPUTE_32F on consumer Ampere/Ada/Blackwell GPUs with zero FP16 weight DRAM round-trip.
+inline constexpr int ds41_expert_cublas_min_tokens(bool mmq_supported, bool native_expert_gemm) noexcept {
+    if (native_expert_gemm) return std::numeric_limits<int>::max();
+    return mmq_supported ? 512 : 256;
+}
+
+// Cap speculative super-prefill HostTier prefetch (`start_prefill_admit_free`) so background NVMe
+// reads finish inside ~75% of the remaining GPU attention + shared-expert window before
+// `finish_prefill_admit_free()`, avoiding multi-second synchronous stalls on cold prompts while
+// still warming the hottest missing experts for zero-stall VRAM seeding. `disk_gbps` is measured
+// once per machine, so divide by `local_ranks` when multiple local ranks share the same drive.
+inline size_t ds41_plan_super_admit_cap(size_t miss_count, double rem_gpu_ms,
+                                        double disk_gbps, size_t slot_bytes,
+                                        int local_ranks = 1) noexcept {
+    if (miss_count == 0 || !std::isfinite(rem_gpu_ms) || rem_gpu_ms <= 0.0 || slot_bytes == 0)
+        return 0u;
+    const double machine_gbps = (std::isfinite(disk_gbps) && disk_gbps > 0.0)
+                                    ? std::clamp(disk_gbps, 0.2, 32.0)
+                                    : 3.5;
+    const double eff_gbps = machine_gbps / double(std::max(1, local_ranks));
+    const double exp_ms = (double(slot_bytes) / 1.0e6) / eff_gbps;
+    const double raw = (0.75 * rem_gpu_ms) / exp_ms;
+    if (!(raw >= 1.0)) return 0u;
+    constexpr double kTwoPow64 = 18446744073709551616.0;
+    if (raw >= kTwoPow64 || raw >= double(miss_count)) return miss_count;
+    return std::min(miss_count, size_t(std::floor(raw)));
+}
+
 }  // namespace tqllm
