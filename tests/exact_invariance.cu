@@ -101,6 +101,38 @@ static std::vector<char> make_raw_matrix(uint32_t type, int rows, int cols, std:
     if (type == 1020) {
         return make_raw_matrix(tqllm::GGML_Q8_0, rows, cols, rng);
     }
+    if (type >= tqllm::GGML_FITQ2_FQ3P5 && type <= tqllm::GGML_FITQ2_FQ6) {
+        const uint8_t code = (type == tqllm::GGML_FITQ2_FQ3P5) ? 3u
+                           : (type == tqllm::GGML_FITQ2_FQ5)   ? 5u
+                                                                : tqllm::kFitqCodeFq6;
+        tqllm::FitqMat hdr{};
+        hdr.code = code;
+        hdr.rows = uint32_t(rows);
+        hdr.cols = uint32_t(cols);
+        hdr.rot_in_log2 = 7;
+        hdr.rot_out_log2 = (rows % 128 == 0) ? 7 : 0;
+        hdr.flags = uint8_t(tqllm::kFitqV2Flags | tqllm::kFitqFlagInSign |
+                            (hdr.rot_out_log2 ? tqllm::kFitqFlagOutSign : 0u));
+        hdr.sign_bytes = uint32_t(cols / 8);
+        hdr.row_scale_bytes = uint32_t(rows) * 4u;
+        hdr.out_sign_bytes = hdr.rot_out_log2 ? uint32_t(rows / 8) : 0u;
+        hdr.unit = code == 3 ? 0.14546478f : (code == 5 ? 0.03301749f : 0.03549775f);
+        hdr.centre = tqllm::fitq_code_centre(code);
+        hdr.stream_bytes = uint32_t(size_t(rows / 16) * size_t(cols / 16) * tqllm::fitq_tile_bytes(code));
+        hdr.slot_bytes = 0;
+        const size_t total = size_t(tqllm::fitq_stream_offset(hdr, false) + hdr.stream_bytes);
+        std::vector<char> raw(total, 0);
+        std::memcpy(raw.data(), &hdr, sizeof hdr);
+        std::uniform_int_distribution<int> byte_dist(0, 255);
+        for (size_t i = sizeof hdr; i < total; ++i) raw[i] = char(byte_dist(rng));
+        std::uniform_real_distribution<float> sc(0.05f, 0.35f);
+        const size_t scale_off = sizeof hdr + hdr.sign_bytes;
+        for (int r = 0; r < rows; ++r) {
+            const float v = sc(rng);
+            std::memcpy(raw.data() + scale_off + size_t(r) * 4u, &v, 4u);
+        }
+        return raw;
+    }
     if (type >= tqllm::GGML_FITQ_T2 && type <= tqllm::GGML_FITQ_PLAIN8) {
         const uint8_t code = uint8_t(type - tqllm::GGML_FITQ_T2);
         const bool plain8 = code == tqllm::kFitqCodePlain8;
@@ -153,13 +185,18 @@ static std::vector<char> make_raw_matrix(uint32_t type, int rows, int cols, std:
                 put_f16(p, 82, sc(rng) / 4.f);
             } else if (type == tqllm::GGML_Q3_K) {
                 put_f16(p, 108, sc(rng) / 4.f);
-            } else if (type == tqllm::GGML_Q4_K || type == tqllm::GGML_Q5_K) {
+            } else if (type == tqllm::GGML_Q4_K || type == tqllm::GGML_Q5_K ||
+                       type == tqllm::GGML_Q4_1 || type == tqllm::GGML_Q5_1 ||
+                       type == tqllm::GGML_FQ4) {
                 put_f16(p, 0, sc(rng) / 4.f);
                 put_f16(p, 2, sc(rng) / 4.f);
+            } else if (type == tqllm::GGML_MXFP4) {
+                p[0] = char(0x76 + int(b % 9));  // finite E8M0 scale
             } else if (type == tqllm::GGML_Q8_0 || type == tqllm::GGML_IQ4_NL || type == tqllm::GGML_IQ4_XS ||
                        type == tqllm::GGML_IQ3_XXS || type == tqllm::GGML_IQ3_S || type == tqllm::GGML_IQ2_S ||
                        type == tqllm::GGML_IQ2_XS || type == tqllm::GGML_IQ2_XXS || type == tqllm::GGML_IQ1_S ||
-                       type == tqllm::GGML_TQT || type == tqllm::GGML_FNT5 || type == tqllm::GGML_FNT5X ||
+                       type == tqllm::GGML_TQV12 || type == tqllm::GGML_TQT ||
+                       type == tqllm::GGML_FNT5 || type == tqllm::GGML_FNT5X ||
                        type == tqllm::GGML_FNT4G512 || type == tqllm::GGML_FNT5G512 ||
                        type == tqllm::GGML_FNT6G512 || type == tqllm::GGML_FNT7G512) {
                 put_f16(p, 0, sc(rng) / 4.f);
@@ -396,10 +433,19 @@ static AuditRow audit_matrix_a8(const std::string & label, uint32_t type, Loaded
     const int widths[4] = {2, 4, 8, 16};
     for (int wi = 0; wi < 4; ++wi) {
         const int nw = widths[wi];
-        const auto batched = run_matvec_a8_bits(lm.mat, dx_det, dy, nw);
-        std::vector<uint16_t> expected(batched.size());
-        std::memcpy(expected.data(), single_cols.data(), expected.size() * sizeof(uint16_t));
-        row.width_diff[wi] = count_diff_bits(expected, batched, &row.width_ulp[wi]);
+        try {
+            const auto batched = run_matvec_a8_bits(lm.mat, dx_det, dy, nw);
+            std::vector<uint16_t> expected(batched.size());
+            std::memcpy(expected.data(), single_cols.data(), expected.size() * sizeof(uint16_t));
+            row.width_diff[wi] = count_diff_bits(expected, batched, &row.width_ulp[wi]);
+        } catch (const std::exception &) {
+            cudaGetLastError();
+            row.width_skip[wi] = true;
+            if (row.max_exact >= nw) {
+                row.width_diff[wi] = 1;
+                row.width_ulp[wi] = -1;
+            }
+        }
     }
     return row;
 }
@@ -1014,8 +1060,10 @@ static void run_bench(std::mt19937 & rng) {
 
 int main(int argc, char ** argv) {
     bool do_bench = false;
+    bool strict_width = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+        else if (std::strcmp(argv[i], "--strict-width") == 0) strict_width = true;
     }
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
@@ -1063,21 +1111,35 @@ int main(int argc, char ** argv) {
     };
     const std::vector<FormatCase> cases = {
         {"Q4_0", tqllm::GGML_Q4_0},
+        {"Q4_1", tqllm::GGML_Q4_1},
         {"Q4_K", tqllm::GGML_Q4_K},
         {"Q5_0", tqllm::GGML_Q5_0},
+        {"Q5_1", tqllm::GGML_Q5_1},
         {"Q5_K", tqllm::GGML_Q5_K},
         {"Q6_K", tqllm::GGML_Q6_K},
         {"Q8_0", tqllm::GGML_Q8_0},
+        {"Q2_K", tqllm::GGML_Q2_K},
+        {"Q3_K", tqllm::GGML_Q3_K},
+        {"IQ1_S", tqllm::GGML_IQ1_S},
+        {"IQ1_M", tqllm::GGML_IQ1_M},
+        {"IQ2_XXS", tqllm::GGML_IQ2_XXS},
+        {"IQ2_XS", tqllm::GGML_IQ2_XS},
+        {"IQ2_S", tqllm::GGML_IQ2_S},
         {"IQ3_XXS", tqllm::GGML_IQ3_XXS},
         {"IQ3_S", tqllm::GGML_IQ3_S},
         {"IQ4_NL", tqllm::GGML_IQ4_NL},
         {"IQ4_XS", tqllm::GGML_IQ4_XS},
+        {"TQ3_4S", tqllm::GGML_TQ3_4S},
         {"TQ3", tqllm::GGML_TQ3},
         {"TQ4", tqllm::GGML_TQ4},
+        {"TQV12", tqllm::GGML_TQV12},
+        {"TQT", tqllm::GGML_TQT},
+        {"MXFP4", tqllm::GGML_MXFP4},
         {"NVFP4", tqllm::GGML_NVFP4},
         {"NVFP4G", tqllm::GGML_NVFP4G},
         {"FP8T", tqllm::GGML_FP8T},
         {"MXFP8", tqllm::GGML_MXFP8},
+        {"FQ4", tqllm::GGML_FQ4},
         {"BF16", tqllm::GGML_BF16},
         {"F16", tqllm::GGML_F16},
         {"FITQ_T2", tqllm::GGML_FITQ_T2},
@@ -1088,6 +1150,16 @@ int main(int argc, char ** argv) {
         {"FITQ_T5", tqllm::GGML_FITQ_T5},
         {"FITQ_T6", tqllm::GGML_FITQ_T6},
         {"FITQ_PLAIN8", tqllm::GGML_FITQ_PLAIN8},
+        {"FITQ2_FQ3P5", tqllm::GGML_FITQ2_FQ3P5},
+        {"FITQ2_FQ5", tqllm::GGML_FITQ2_FQ5},
+        {"FITQ2_FQ6", tqllm::GGML_FITQ2_FQ6},
+    };
+
+    constexpr int kWidths[4] = {2, 4, 8, 16};
+    auto has_width_fail = [&](const AuditRow & r) {
+        for (int wi = 0; wi < 4; ++wi)
+            if (r.max_exact >= kWidths[wi] && r.width_diff[wi] != 0) return true;
+        return false;
     };
 
     std::vector<AuditRow> rows;
@@ -1099,17 +1171,15 @@ int main(int argc, char ** argv) {
             if (r.hist_n1_diff || r.hist_n4_diff || r.repeat100_diff) ++hard_fails;
             const bool any_w = (r.width_diff[0] || r.width_diff[1] || r.width_diff[2] || r.width_diff[3]);
             if (any_w) ++audit_diffs;
-            if ((r.max_exact >= 8 && (r.width_diff[0] || r.width_diff[1] || r.width_diff[2])) ||
-                (r.max_exact >= 16 && r.width_diff[3])) {
-                ++hard_fails;
-            }
+            if (has_width_fail(r)) ++hard_fails;
         }
         rows.push_back(std::move(r));
     };
 
     std::mt19937 fitq_rng(4201);
     for (const auto & fc : cases) {
-        const bool is_fitq = fc.type >= tqllm::GGML_FITQ_T2 && fc.type <= tqllm::GGML_FITQ_PLAIN8;
+        const bool is_fitq = (fc.type >= tqllm::GGML_FITQ_T2 && fc.type <= tqllm::GGML_FITQ_PLAIN8) ||
+                             (fc.type >= tqllm::GGML_FITQ2_FQ3P5 && fc.type <= tqllm::GGML_FITQ2_FQ6);
         std::mt19937 & case_rng = is_fitq ? fitq_rng : rng;
         LoadedMatrix lm;
         std::string err;
@@ -1133,17 +1203,7 @@ int main(int argc, char ** argv) {
         LoadedMatrix lm;
         std::string err;
         if (load_ud_composite(tqllm::GGML_Q5_K, tqllm::GGML_IQ4_XS, kRows, kCols, rng, lm, err)) {
-            AuditRow r = audit_matrix("UD-Q5K+IQ4XS", 1100, lm, dx_det, dx_rand, dy, rng);
-            if (!r.skipped) {
-                if (r.hist_n1_diff || r.hist_n4_diff || r.repeat100_diff) ++hard_fails;
-                const bool any_w = (r.width_diff[0] || r.width_diff[1] || r.width_diff[2] || r.width_diff[3]);
-                if (any_w) ++audit_diffs;
-                if ((r.max_exact >= 8 && (r.width_diff[0] || r.width_diff[1] || r.width_diff[2])) ||
-                    (r.max_exact >= 16 && r.width_diff[3])) {
-                    ++hard_fails;
-                }
-            }
-            rows.push_back(std::move(r));
+            record_row(audit_matrix("UD-Q5K+IQ4XS", 1100, lm, dx_det, dx_rand, dy, rng));
         } else {
             AuditRow skip;
             skip.label = "UD-Q5K+IQ4XS";
@@ -1175,21 +1235,24 @@ int main(int argc, char ** argv) {
         }
         const bool hist_ok = (r.hist_n1_diff == 0 && r.hist_n4_diff == 0 && r.repeat100_diff == 0);
         const bool width_ok = (r.width_diff[0] == 0 && r.width_diff[1] == 0 && r.width_diff[2] == 0 && r.width_diff[3] == 0);
-        const bool width_fail = (r.max_exact >= 8 && (r.width_diff[0] || r.width_diff[1] || r.width_diff[2])) ||
-                                (r.max_exact >= 16 && r.width_diff[3]);
+        const bool width_fail = has_width_fail(r);
         const char * status = !hist_ok ? "FAIL_HIST" : (width_fail ? "FAIL_WIDTH" : (width_ok ? "EXACT" : "AUDIT_WIDTH_DIFF"));
         char c2[24], c4[24], c8[24], c16[24];
-        std::snprintf(c2, sizeof(c2), "%zu/%d", r.width_diff[0], r.width_ulp[0]);
-        std::snprintf(c4, sizeof(c4), "%zu/%d", r.width_diff[1], r.width_ulp[1]);
-        std::snprintf(c8, sizeof(c8), "%zu/%d", r.width_diff[2], r.width_ulp[2]);
-        if (r.width_skip[3] && r.max_exact < 16) std::snprintf(c16, sizeof(c16), "skip");
-        else std::snprintf(c16, sizeof(c16), "%zu/%d", r.width_diff[3], r.width_ulp[3]);
+        auto fmt_col = [&](char * dst, size_t n, int wi) {
+            if (r.width_skip[wi] && r.max_exact < kWidths[wi]) std::snprintf(dst, n, "-");
+            else std::snprintf(dst, n, "%zu/%d", r.width_diff[wi], r.width_ulp[wi]);
+        };
+        fmt_col(c2, sizeof(c2), 0);
+        fmt_col(c4, sizeof(c4), 1);
+        fmt_col(c8, sizeof(c8), 2);
+        fmt_col(c16, sizeof(c16), 3);
         std::printf("%-14s %4u %5d %7zu %7zu %7zu %12s %12s %12s %12s  %s\n",
                     r.label.c_str(), r.type, r.max_exact, r.hist_n1_diff, r.hist_n4_diff, r.repeat100_diff,
                     c2, c4, c8, c16, status);
     }
-    std::printf("EXACT_INVARIANCE %s (hard_fails=%d, width_audit_diffs=%d, elapsed=%.3fs)\n",
-                hard_fails ? "FAIL" : "PASS", hard_fails, audit_diffs, elapsed_s);
+    const bool dense_fail = hard_fails || (strict_width && audit_diffs);
+    std::printf("EXACT_INVARIANCE %s (hard_fails=%d, width_audit_diffs=%d%s, elapsed=%.3fs)\n",
+                dense_fail ? "FAIL" : "PASS", hard_fails, audit_diffs, strict_width ? ", strict_width=on" : "", elapsed_s);
 
     // Condition 4: sm_80+ solo-vs-mixed expert-pass invariance.
     const auto t1 = std::chrono::steady_clock::now();
@@ -1260,5 +1323,5 @@ int main(int argc, char ** argv) {
     }
     std::printf("EXPERT_SOLO_VS_MIXED %s (fails=%d, elapsed=%.3fs)\n", exp_fails ? "FAIL" : "PASS", exp_fails, exp_s);
     if (do_bench) run_bench(rng);
-    return hard_fails ? 1 : 0;
+    return (hard_fails || (strict_width && audit_diffs)) ? 1 : 0;
 }

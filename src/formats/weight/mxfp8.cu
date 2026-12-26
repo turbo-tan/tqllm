@@ -237,7 +237,8 @@ void mxfp8_matvec(const void * w, const __half * x, void * y, bool f32_out, int 
     if (!ldy) ldy = rows;
     const auto * q = static_cast<const uint8_t *>(w);
     const bool vec16 = (k % 512) == 0 && (reinterpret_cast<uintptr_t>(q) & 15u) == 0u;
-    const bool splitk = vec16 && rows <= 2048 && k >= 2048 && n <= 8;
+    // Keep SPLIT_K independent of n: launch_unified already splits n > 8 into <= 8-col chunks, so n=1..16 stays bit-exact.
+    const bool splitk = vec16 && rows <= 2048 && k >= 2048;
     if (splitk) {
         f32_out ? launch_unified<true, true, true>(q, x, y, rows, k, n, s, ldy)
                 : launch_unified<false, true, true>(q, x, y, rows, k, n, s, ldy);

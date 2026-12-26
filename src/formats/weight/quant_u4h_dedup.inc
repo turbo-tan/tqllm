@@ -25,7 +25,7 @@ struct DedupBlock {  // one row's 32-weight block
         else r1 = __ldg(q + 2 + ib), r2 = __ldg(q + 10 + ib);
     }
     static __device__ __forceinline__ void scale(float db, uint32_t & sv, uint32_t & cv) {
-        const __half2 p = __floats2half2_rn(db, -64.f * db), s2 = __low2half2(p), m2 = __high2half2(p);  // U4hTile's (s, m)
+        const __half2 p = u4h_pow2_sm(db, -64.f), s2 = __low2half2(p), m2 = __high2half2(p);  // U4hTile's (s, m)
         sv = *reinterpret_cast<const uint32_t *>(&s2);
         cv = iqh_c(0x5400u, sv, *reinterpret_cast<const uint32_t *>(&m2));  // codes are 64 +- g
     }

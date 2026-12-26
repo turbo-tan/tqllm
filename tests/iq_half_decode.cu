@@ -23,8 +23,10 @@ __global__ void element_k(float mul, unsigned long long * bad, unsigned long lon
     const int sc = i >> 16;
     const float d = __half2float(__ushort_as_half(dbits));
     const float db = d * (0.5f + float(sc)) * mul;  // IQ3_XXS: mul 0.5, IQ2_S: 0.25 (as U4hTile)
-    const __half2 p = __floats2half2_rn(db, -64.f * db);
+    const __half s = __float2half_rn(db);
+    const __half2 p = __halves2half2(s, __float2half_rn(-64.f * __half2float(s)));
     const uint32_t sv = h2u(__low2half2(p)), mv = h2u(__high2half2(p)), cv = iqh_c(0x5400u, sv, mv);
+    if ((mv & 0x7C00u) != 0x7C00u && (cv & 0x7FFF7FFFu) != 0u) atomicAdd(bad, 1ull);  // finite m = -64*s => exact zero DC bias
     for (uint32_t g = 1; g < 64; ++g)
         for (uint32_t sb = 0; sb < 4; ++sb) {  // sign bits of weights 0, 1 of a word with magnitudes (g, 63 - g / 2)
             const uint32_t gw = g | ((63 - g / 2) << 8);
