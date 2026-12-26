@@ -755,6 +755,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const float * lat_p, cons
         auto ensure_cpu_x = [&]() {
             if (x_ready) return;
             const auto t_xs0 = prof_dec ? PClock::now() : PClock::time_point{};
+            wait_cpu_x();
             cpu_out_up.wait("nemochonk: CPU-lane outputs");
             const size_t x_elems = size_t(n) * size_t(L);
             if (cpu_x_f32.size() < x_elems) cpu_x_f32.resize(x_elems);
@@ -914,6 +915,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const float * lat_p, cons
     }
 
     if (trace) {
+        wait_cpu_x();
         const uint64_t hx = trace_hash(pinned_cpu_x, size_t(n) * size_t(L) * 2u);
         const uint64_t ho = trace_hash(pinned_cpu_out, cpu_out_asg.size() * size_t(L) * 2u);
         const uint64_t hr = trace_hash(host_ids.data(), host_ids.size() * sizeof(int));
@@ -976,16 +978,69 @@ void NemoChonkCuda::flush_deferred_async_promotes(bool committed_only, int max_p
     (void)bank->promote_async_batch(batch, max_bytes);
 }
 
+bool NemoChonkCuda::moe_shared_a8_view(int mi, const float * lat_p, int n, A8Act & out, bool run_act) const {
+    if (!lat_p || !a8_shared_act_buf || n <= 0 || mi < 0 || size_t(mi) >= moe_a8_in_desc.size()) return false;
+    const Mat & desc = moe_a8_in_desc[size_t(mi)];
+    if (!desc.meta) return false;
+    const size_t sb = desc.fmt->a8_act_bytes(cfg.moe_latent_dim, n);
+    if (sb == 0 || sb > a8_shared_act_bytes) return false;
+    out = desc.fmt->a8_act_view(a8_shared_act_buf, cfg.moe_latent_dim, n);
+    if (run_act) desc.fmt->act_a8(desc, lat_p, n, cfg.moe_latent_dim, out, s());
+    return true;
+}
+
+const float * NemoChonkCuda::emit_moe_route_and_latent(const NemoChonkLayer & w, const float * norm_in,
+                                                       const __half * norm_h, int n, bool overlap_ready,
+                                                       bool full_gpu, bool need_lat_h, bool copy_cpu_x,
+                                                       const char * tag) {
+    const int E = cfg.n_expert, K = cfg.n_expert_used, L = cfg.moe_latent_dim;
+    const float * rl_p = nullptr;
+    const float * lat_p = nullptr;
+    const bool split_early = overlap_ready && !full_gpu && !w.moe_pre_fused.p;
+    A8Act pre_a8{};
+    const A8Act * sa = nullptr;
+    if (split_early) {
+        // Signal route_ev as soon as routed IDs land on host, overlapping latent_down + f32_to_half +
+        // D2H(pinned_cpu_x) + mixer + shared FFN with host bank/HostTier lookup.
+        sa = (w.moe_pre_a8_share && prepare_shared_a8(w.router, norm_in, n, pre_a8)) ? &pre_a8 : nullptr;
+        project(w.router, norm_in, norm_h, route_logits, n, sa);
+        rl_p = route_logits;
+    } else {
+        project_moe_pre(w, norm_in, norm_h, n, rl_p, lat_p);
+    }
+    moe_common::route_sigmoid_topk(rl_p, w.router_bias, expert_ids, route_weights, E, K,
+                                   cfg.expert_weights_norm, cfg.routed_scale, cfg.router_bias_on_logits, n, s());
+    if (overlap_ready && !full_gpu) {
+        nemochonk_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(n) * size_t(K) * sizeof(int),
+                                        cudaMemcpyDeviceToHost, s()), tag);
+        record_stream_event(route_ev.get(), tag);
+    }
+    if (split_early) {
+        project(w.latent_down, norm_in, norm_h, lat_buf, n, sa);
+        lat_p = lat_buf;
+    }
+    if (overlap_ready) {
+        if (need_lat_h) common::f32_to_half(lat_p, expert_lat_h, n * L, s());
+        if (!full_gpu && copy_cpu_x) {
+            nemochonk_check(cudaMemcpyAsync(pinned_cpu_x, expert_lat_h, size_t(n) * size_t(L) * sizeof(__half),
+                                            cudaMemcpyDeviceToHost, s()), tag);
+            record_stream_event(cpu_x_ev.get(), tag);
+        }
+    }
+    return lat_p;
+}
+
 void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float * lat_p, int n,
                                            bool is_prefill, bool save_verify, bool overlap_ready, bool full_gpu,
-                                           bool skip_det_tick, bool defer_combine_post) {
+                                           bool skip_det_tick, bool defer_combine_post, bool pre_shared_ready,
+                                           bool cpu_x_staged) {
     const int mi = w.moe_idx;
     const int L = cfg.moe_latent_dim, F = moe_ff_of(mi);
     const int E = cfg.n_expert, K = cfg.n_expert_used;
     const bool unbanked = (w.float_experts[0].p != nullptr);
     // The CPU lane and the GPU kernels round apart, so residency picks output bits: one deterministic epoch per call.
     if (bank && !skip_det_tick) bank->det_tick();
-    const bool use_cpu = !unbanked && !full_gpu && overlap_ready && n <= kNemoChonkCpuSmallMax &&
+    const bool use_cpu = !unbanked && !full_gpu && overlap_ready && cpu_x_staged && n <= kNemoChonkCpuSmallMax &&
                          n * K <= HostTierCpuExec::kMaxAssign && bank != nullptr &&
                          cpu_lane_active(mi) && bank->bank_ready(mi);
     const bool lu_h = mat_wants_half(w.latent_up, n);
@@ -995,17 +1050,8 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                                      : 0u;
 
     A8Act exp_shared{};
-    const A8Act * pre_shared = nullptr;
-    if (!unbanked && lat_p && a8_shared_act_buf && n > 0 &&
-        mi >= 0 && size_t(mi) < moe_a8_in_desc.size() && moe_a8_in_desc[size_t(mi)].meta) {
-        const Mat & desc = moe_a8_in_desc[size_t(mi)];
-        const size_t sb = desc.fmt->a8_act_bytes(L, n);
-        if (sb > 0 && sb <= a8_shared_act_bytes) {
-            exp_shared = desc.fmt->a8_act_view(a8_shared_act_buf, L, n);
-            desc.fmt->act_a8(desc, lat_p, n, L, exp_shared, s());
-            pre_shared = &exp_shared;
-        }
-    }
+    const A8Act * pre_shared =
+        (!unbanked && moe_shared_a8_view(mi, lat_p, n, exp_shared, !pre_shared_ready)) ? &exp_shared : nullptr;
 
     if (unbanked) {
         moe_common::expert_matvec_f32(static_cast<const float *>(w.float_experts[0].p), lat_p, expert_up_f,
@@ -1149,7 +1195,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                     std::vector<int> cpu_pf_out_asg;
                     const bool res_first_ok = size_t(mi) < moe_res_first_eligible.size() && moe_res_first_eligible[size_t(mi)] != 0;
                     const size_t slot_b = size_t(mi) < moe_slot_bytes.size() ? moe_slot_bytes[size_t(mi)] : 0u;
-                    if (res_first_ok && overlap_ready && ready && cpu_lane_active(mi) && !cold_uniq.empty() &&
+                    if (res_first_ok && overlap_ready && cpu_x_staged && ready && cpu_lane_active(mi) && !cold_uniq.empty() &&
                         slot_b > 0 && cpu_pf_max_asg > 0 &&
                         pinned_cpu_x && pinned_cpu_out && pinned_cpu_asg && cpu_out_dev_b && cpu_asg_dev_ids) {
                         std::vector<std::vector<int>> buckets(static_cast<size_t>(E));
@@ -1206,6 +1252,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                                 for (int e : cold_uniq) {
                                     if (!on_cpu[size_t(e)]) gpu_cold_uniq.push_back(e);
                                 }
+                                wait_cpu_x();
                                 cpu_out_up.wait("nemochonk: CPU-lane outputs");
                                 async_cpu_guard.exec = cpu_exec.get();
                                 cpu_exec->start_async_f16(moe_cpu_desc[size_t(mi)],
@@ -1466,7 +1513,7 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
 
     if (do_lg && full_gpu) {
         auto & lg = decode_graphs.layer_graphs[size_t(layer_slot_idx)][size_t(n - 1)];
-        clear_stale_partial_slots(lg);
+        clear_stale_partial_slot(lg);
         if (bank) bank->det_tick();
         const auto key = DecodeGraphState::make_key(
             DecodeGraphState::kLgFullGpu | (save_verify ? DecodeGraphState::kLgSaveVerify : 0u),
@@ -1475,7 +1522,7 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
         auto emit_full = [&](const int * dp, const NemoChonkDsaGraphPlan * pl) {
             run_block_moe(w, pos, n, false, save_verify, dp, pl, /*assume_full_gpu=*/true, /*layer_slot_idx=*/-1);
         };
-        (void)run_layer_graph(lg.mid, key, epoch,
+        (void)run_layer_graph(lg.pre, key, epoch,
                               [&]() { emit_full(d_pos, dsa_plan); },
                               [&]() { emit_full(nullptr, nullptr); });
         return;
@@ -1483,25 +1530,10 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
 
     const float * lat_p = (w.moe_pre_fused.p && n == 1) ? (moe_pre_out + E) : lat_buf;
     auto emit_pre = [&]() {
-        const float * rl_p = nullptr;
-        const float * lp = nullptr;
         nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_moe_read, w.ffn_pre_exp_norm, shortcut_buf,
                                         sc_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
-        project_moe_pre(w, shortcut_buf, sc_h ? input_half : nullptr, n, rl_p, lp);
-        lat_p = lp;
-        moe_common::route_sigmoid_topk(rl_p, w.router_bias, expert_ids, route_weights, E, K,
-                                       cfg.expert_weights_norm, cfg.routed_scale, cfg.router_bias_on_logits, n, s());
-        if (overlap_ready) {
-            if (need_lat_h) common::f32_to_half(lp, expert_lat_h, n * L, s());
-            if (!full_gpu) {
-                nemochonk_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(n) * size_t(K) * sizeof(int),
-                                                cudaMemcpyDeviceToHost, s()), "reading routed IDs");
-                if (copy_cpu_x) {
-                    nemochonk_check(cudaMemcpyAsync(pinned_cpu_x, expert_lat_h, size_t(n) * size_t(L) * sizeof(__half),
-                                                    cudaMemcpyDeviceToHost, s()), "reading latent inputs");
-                }
-            }
-        }
+        lat_p = emit_moe_route_and_latent(w, shortcut_buf, sc_h ? input_half : nullptr, n,
+                                          overlap_ready, full_gpu, need_lat_h, copy_cpu_x, "shortcut route");
     };
     auto emit_mix = [&](const int * dp, const NemoChonkDsaGraphPlan * pl) {
         run_mixer(w, pos, n, save_verify, dp, pl);
@@ -1529,21 +1561,26 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
 
     if (do_lg && !full_gpu) {
         auto & lg = decode_graphs.layer_graphs[size_t(layer_slot_idx)][size_t(n - 1)];
+        A8Act pre_a8{};
+        const bool pre_act_a8 = moe_shared_a8_view(mi, lat_p, n, pre_a8, /*run_act=*/false);
         const auto pre_key = DecodeGraphState::make_key(
             (copy_cpu_x ? DecodeGraphState::kLgCopyCpuX : 0u) |
-            (need_lat_h ? DecodeGraphState::kLgNeedLatH : 0u));
-        (void)run_layer_graph(lg.pre, pre_key, 0u, emit_pre, emit_pre);
-        nemochonk_check(cudaEventRecord(route_ev.get(), s()), "recording shortcut route event");
+            (need_lat_h ? DecodeGraphState::kLgNeedLatH : 0u) |
+            (save_verify ? DecodeGraphState::kLgSaveVerify : 0u),
+            w.is_gdp ? nullptr : dsa_plan);
+        auto emit_pre_mix = [&](const int * dp, const NemoChonkDsaGraphPlan * pl) {
+            emit_pre();
+            emit_mix(dp, pl);
+            if (pre_act_a8) (void)moe_shared_a8_view(mi, lat_p, n, pre_a8, /*run_act=*/true);
+        };
+        (void)run_layer_graph(lg.pre, pre_key, 0u,
+                              [&]() { emit_pre_mix(d_pos, dsa_plan); },
+                              [&]() { emit_pre_mix(nullptr, nullptr); });
         (void)cudaStreamQuery(s());
 
-        const auto mix_key = DecodeGraphState::make_key(
-            save_verify ? DecodeGraphState::kLgSaveVerify : 0u, w.is_gdp ? nullptr : dsa_plan);
-        (void)run_layer_graph(lg.mid, mix_key, 0u,
-                              [&]() { emit_mix(d_pos, dsa_plan); },
-                              [&]() { emit_mix(nullptr, nullptr); });
-
         run_moe_routed_experts(w, lat_p, n, is_prefill, save_verify, overlap_ready, /*full_gpu=*/false,
-                               /*skip_det_tick=*/false, /*defer_combine_post=*/true);
+                               /*skip_det_tick=*/false, /*defer_combine_post=*/true,
+                               /*pre_shared_ready=*/pre_act_a8, /*cpu_x_staged=*/copy_cpu_x);
 
         (void)run_layer_graph(lg.post, DecodeGraphState::make_key(0u), 0u,
                               [&]() { emit_post(true); }, [&]() { emit_post(true); });
@@ -1552,10 +1589,7 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
 
     // 1. Pre-mixer shortcut readout + router + latent_down (MUST read streams_buf before mixer writes it!)
     emit_pre();
-    if (overlap_ready && !full_gpu) {
-        nemochonk_check(cudaEventRecord(route_ev.get(), s()), "recording shortcut route event");
-        if (!is_prefill) (void)cudaStreamQuery(s());
-    }
+    if (overlap_ready && !full_gpu && !is_prefill) (void)cudaStreamQuery(s());
 
     const bool trace_blk = nc_trace_on();
     const size_t tr_off = size_t(n - 1) * size_t(cfg.hc_mult) * size_t(H);  // last token's streams
@@ -1580,7 +1614,8 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     }
 
     // 3. Routed experts -> combine + RMSNorm -> latent_up
-    run_moe_routed_experts(w, lat_p, n, is_prefill, save_verify, overlap_ready, full_gpu, assume_full_gpu);
+    run_moe_routed_experts(w, lat_p, n, is_prefill, save_verify, overlap_ready, full_gpu, assume_full_gpu,
+                           /*defer_combine_post=*/false, /*pre_shared_ready=*/false, /*cpu_x_staged=*/copy_cpu_x);
 
     // 4. shared + routed -> residual write
     emit_post(false);
