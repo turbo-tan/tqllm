@@ -1118,6 +1118,10 @@ int main(int argc, char ** argv) {
                 try { default_kwargs = tqllm::parse_json(template_kwargs_text); } catch (const std::exception & e) { std::cerr << "tqserve: --chat-template-kwargs: " << e.what() << "\n"; return 2; }
             }
             std::cerr << "tqserve: chat template: Jinja (" << src.size() << " bytes), llama.cpp's engine\n";
+            if (tqserve::template_uses_current_date(src) && !(default_kwargs.kind == tqllm::Json::Object && default_kwargs.get("current_date"))) {
+                std::cerr << "tqserve: chat template: puts today's date into the prompt, so the same question can get another answer on another day; "
+                             "fix the date with --chat-template-kwargs '{\"current_date\":\"YYYY-MM-DD\"}'\n";
+            }
             const auto te = tqserve::detect_template_effort(src);
             template_effort = te.has_effort;
             template_has_max = te.has_max;

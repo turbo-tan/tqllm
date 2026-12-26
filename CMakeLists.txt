@@ -1936,6 +1936,10 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME glm-think-off COMMAND test-glm-think-off ${CMAKE_CURRENT_SOURCE_DIR}/tests/template/glm53_chat_template.jinja
            ${CMAKE_CURRENT_SOURCE_DIR}/tests/template/qwen38_chat_template.jinja)
+  add_executable(test-template-date tests/template_date.cpp)  # a chat template that writes today's date: a given current_date wins (#518)
+  target_include_directories(test-template-date PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tools/serve)
+  target_link_libraries(test-template-date PRIVATE tqjinja)
+  add_test(NAME template-date COMMAND test-template-date)
   add_executable(test-inkling2-reasoning-split tests/inkling2_reasoning_split.cpp)  # Inkling-2: the thinking message -> reasoning_content in every mode
   target_include_directories(test-inkling2-reasoning-split PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/tools/serve)
   target_link_libraries(test-inkling2-reasoning-split PRIVATE tqllm)
