@@ -11,6 +11,7 @@
 #include "engine.hpp"
 #include "bank_owner.hpp"
 #include "device_free_cuda.hpp"
+#include "host_pinned_chunk_cuda.hpp"
 #include "host_staging.hpp"
 #include "expert_bank_plan.hpp"
 #include "graph_runner.hpp"
@@ -590,9 +591,10 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     bool host_tier_enabled_in_bank = false;
     bool host_tier_copy_back = false;
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
-    std::vector<size_t> host_tier_chunk_mmap_bytes;
+    HostPinnedChunkTable host_tier_chunks;
     std::unique_ptr<HostExpertTier> host_tier;
-    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp) noexcept;
+    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, size_t reserve_b, bool allow_thp,
+                                 size_t avail_hint = 0, size_t total_hint = 0) noexcept;
     void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept;
     int host_tier_layer_max_miss(int local_layer) const;
     std::unique_ptr<HostTierCpuExec> cpu_exec;
