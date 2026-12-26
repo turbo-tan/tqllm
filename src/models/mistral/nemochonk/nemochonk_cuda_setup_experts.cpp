@@ -28,6 +28,27 @@ size_t tensor_elements(const GgufTensor & t) {
 }  // namespace
 
 size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail) {
+    // Model-wide check before the n_local_moe == 0 early return so lockstep policies (copy_index_on) match on all ranks.
+    model_fitq2_or_x3_experts = false;
+    auto check_fitq2_or_x3 = [&](const std::string & up_name, const std::string & dn_name) {
+        for (const auto & name : {up_name, dn_name}) {
+            const auto it = g.tensors.find(name);
+            if (it != g.tensors.end() &&
+                (it->second.type == GGML_FITQ2_EXPS || it->second.type == GGML_X3)) {
+                model_fitq2_or_x3_experts = true;
+                return;
+            }
+        }
+    };
+    for (int blk = 0; blk < cfg.n_layer && !model_fitq2_or_x3_experts; ++blk) {
+        if (!cfg.layers[size_t(blk)].has_moe) continue;
+        check_fitq2_or_x3(nemochonk_tensor_name(cfg, blk, NemoChonkRole::FfnUpExps),
+                          nemochonk_tensor_name(cfg, blk, NemoChonkRole::FfnDownExps));
+    }
+    if (!model_fitq2_or_x3_experts && mtp_enabled && cfg.has_mtp) {
+        check_fitq2_or_x3(nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpExps),
+                          nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps));
+    }
     // Account for mandatory lazy runtime buffers (GDP verify snapshots + initial DSA indexer scores) upfront;
     // indexer growth above kNemoChonkLazyKvInitRows shares lazy_kv_unmapped_b (+47 MiB/GPU permanent bank VRAM).
     size_t lazy_vram_reserve = 0, lazy_idx_unmapped_b = 0;
@@ -65,6 +86,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     moe_a8_in_desc.assign(size_t(n_local_moe), Mat{});
     moe_is_a8.assign(size_t(n_local_moe), 0);
     fitq2_experts = false;
+    x3_experts = false;
     moe_res_first_eligible.assign(size_t(n_local_moe), 0);
     moe_tensor_names.assign(size_t(n_local_moe), {});
     moe_disk_order.assign(size_t(n_local_moe), {});
@@ -75,7 +97,6 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     std::vector<std::tuple<const WeightFormat *, int, int, size_t>> warmed;
     bool tier_ok = true;
     bool any_float_experts = false;
-    bool any_x3_experts = false;
     bool any_a8_experts = false;
     bool any_unbuffered_make_slice = false;
 
@@ -171,7 +192,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         if (tu.slice_disk_order && tu.slice_disk_order->size() == size_t(cfg.n_expert)) {
             moe_disk_order[size_t(mi)] = tu.slice_disk_order;
         }
-        if (tu.type == GGML_X3 || td.type == GGML_X3) any_x3_experts = true;
+        if (tu.type == GGML_X3 || td.type == GGML_X3) x3_experts = true;
         if (tu.type == GGML_FITQ2_EXPS || td.type == GGML_FITQ2_EXPS) fitq2_experts = true;
         const bool u_a8 = wfu && wfu->has_expert_a8();
         const bool d_a8 = wfd && wfd->has_expert_a8();
@@ -239,8 +260,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     // Warm MMQ runtime state before measuring free VRAM so its module allocations do not eat into keep_free.
     if (any_mmq_experts) tqllm_cuda::mmq_warm();
 
-    if (any_x3_experts || any_a8_experts) {
-        const size_t x3_ints = any_x3_experts ? (size_t(cfg.n_expert) * size_t(kNemoChonkCpuSmallMax)) : 0u;
+    if (x3_experts || any_a8_experts) {
+        const size_t x3_ints = x3_experts ? (size_t(cfg.n_expert) * size_t(kNemoChonkCpuSmallMax)) : 0u;
         const size_t a8_ints = any_a8_experts ? (size_t(cfg.n_expert_used) * size_t(kNemoChonkCpuSmallMax)) : 0u;
         x3_dedup_slice_ints = std::max(x3_ints, a8_ints);
         x3_dedup_groups_h = alloc_host<int>(size_t(kX3DedupRing) * x3_dedup_slice_ints);
@@ -512,7 +533,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                     : (model_all_experts_b > host_avail);
             const bool est_nvme_spill =
                 likely_partial &&
-                (fitq2_experts && ht_plan.want_bytes > 0
+                (fitq2_or_x3_experts() && ht_plan.want_bytes > 0
                      ? nemochonk_host_tier_scan_guard(ht_plan.want_bytes, total_all_experts_b, est_vram_host_b, est_true_partial)
                      : est_true_partial);
             if (all_fast_cpu_decode && est_nvme_spill && transient_slots >= 2) {
@@ -667,7 +688,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     std::vector<int> tier_vram_slots = plan.slots;
     if (mtp.loaded && mtp.layer.has_moe && mtp.layer.moe_idx >= 0 &&
         size_t(mtp.layer.moe_idx) < slot_bytes.size() && slot_bytes[size_t(mtp.layer.moe_idx)] > 0 &&
-        tier_vram_slots[size_t(mtp.layer.moe_idx)] < (fitq2_experts ? (cfg.n_expert * 3) / 4 : cfg.n_expert)) {
+        tier_vram_slots[size_t(mtp.layer.moe_idx)] < (fitq2_or_x3_experts() ? (cfg.n_expert * 3) / 4 : cfg.n_expert)) {
         const auto coalesced_sb = host_tier_coalesce_size_classes(slot_bytes, max_tier_class_ratio);
         const size_t mtp_sb = coalesced_sb[size_t(mtp.layer.moe_idx)];
         int same_cls = 0;
@@ -677,7 +698,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     bool use_deficit_class_weights = false;
     int tier_cap_chunks = 0;
     if (tier_ok && ht_plan.elastic_chunks > 0) {
-        const int cap_chunks = fitq2_experts ? ht_plan.elastic_chunks : 0;  // 0: no cap, the plain split per class
+        const int cap_chunks = fitq2_or_x3_experts() ? ht_plan.elastic_chunks : 0;  // 0: no cap, the plain split per class
         const auto wp = HostExpertTier::pack_chunk(
             slot_bytes, ht_plan.chunk_bytes, cfg.n_expert, tier_vram_slots, max_tier_class_ratio, cap_chunks);
         bool ok = true;
@@ -699,7 +720,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 const auto tr = host_tier_trim_chunk_plan(
                     ht_plan.chunk_bytes, ht_plan.elastic_chunks, ht_plan.want_bytes,
                     wp.packed_bytes, max_slot_b, trim_align, wp.all_capped, wp.max_needed_chunks);
-                if (fitq2_experts && tr.trimmed) {
+                if (fitq2_or_x3_experts() && tr.trimmed) {
                     const auto tp_chk = HostExpertTier::pack_chunk(
                         slot_bytes, tr.chunk_bytes, cfg.n_expert, tier_vram_slots, max_tier_class_ratio, cap_chunks);
                     bool trim_ok = (tp_chk.total_blocks >= wp.total_blocks);
@@ -772,7 +793,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         const bool use_col_down = want_col_down;
         bool mxfp4_multi_part = use_col_down && direct_io_ok;
         bool use_14part = mxfp4_multi_part;
-        bool fitq2_multi_part = false;
+        bool slice_multi_part = false;
         if (use_col_down) {
             for (int mi = 0; mi < n_local_moe; ++mi) {
                 if (!slot_bytes[size_t(mi)]) continue;
@@ -799,17 +820,17 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 const auto & pr_u = (*projs)[size_t(mi)][1];
                 const auto & pr_d = (*projs)[size_t(mi)][2];
                 if (pr_u.read_slice_part && pr_d.read_slice_part && !pr_u.aux_stride && !pr_d.aux_stride) {
-                    fitq2_multi_part = true;
+                    slice_multi_part = true;
                     break;
                 }
             }
         }
 
-        const int up_parts = use_14part ? 8 : (mxfp4_multi_part ? 2 : (fitq2_multi_part ? 6 : 1));
-        const int dn_parts = use_14part ? 6 : (mxfp4_multi_part ? 4 : (fitq2_multi_part ? 6 : 1));
+        const int up_parts = use_14part ? 8 : (mxfp4_multi_part ? 2 : (slice_multi_part ? 6 : 1));
+        const int dn_parts = use_14part ? 6 : (mxfp4_multi_part ? 4 : (slice_multi_part ? 6 : 1));
         const int n_parts = up_parts + dn_parts;
         const int hw_conc = std::max(1, int(std::thread::hardware_concurrency()));
-        const int max_readers = (use_14part || fitq2_multi_part) ? 12 : (mxfp4_multi_part ? 10 : 8);
+        const int max_readers = (use_14part || slice_multi_part) ? 12 : (mxfp4_multi_part ? 10 : 8);
         const int readers = direct_io_ok
                                 ? std::max(1, std::min(max_readers, hw_conc))
                                 : std::max(1, std::min(max_readers, hw_conc / local_ranks));
@@ -817,8 +838,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                                   int mi, int expert, int part_idx, char * dst, bool allow_col_major) {
             // 2-part: 0=up, 1=down.
             // Multi-part (MXFP4): 0..up_parts-1=up row slices, up_parts..=down row slices (14-part 8u+6d).
-            // Multi-part (FITQ 2.0): 6u+6d disjoint O_DIRECT stream slices (non-FITQ2 layers like MXFP4 MTP
-            // execute whole projection on slice_idx==0 and no-op on slice_idx>0).
+            // Multi-part (FITQ 2.0 / EXL3): 6u+6d disjoint O_DIRECT stream slices (layers without
+            // read_slice_part, like MXFP4 MTP, execute whole projection on slice_idx==0 and no-op on slice_idx>0).
             const int p = (part_idx < up_parts) ? 1 : 2;
             const int slice_idx = (part_idx < up_parts) ? part_idx : (part_idx - up_parts);
             const int slice_cnt = (part_idx < up_parts) ? up_parts : dn_parts;
