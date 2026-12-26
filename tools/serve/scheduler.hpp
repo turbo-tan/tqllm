@@ -245,7 +245,7 @@ private:
         ChatRequest req;
         std::vector<uint32_t> prompt;
         PreparedImages images;
-        uint32_t count = 0, reused = 0;  // reused: prompt tokens the engine resumed at admission (prefix_reuse)
+        uint32_t count = 0, reused = 0;  // reused: prefix_reuse at admission, then what the engine took
         DecodeResult result;
         bool done = false;
         bool stream = false;  // stream: partial / version updated after every step
@@ -498,6 +498,7 @@ private:
                 tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
                 tqllm::PrefillCancellation cancel([&] { return is_cancelled(s); });
                 model_.spec_begin(job->prompt, job->count, draft_length());
+                job->reused = model_.prompt_reused(job->reused);
             }
             if (is_cancelled(s)) throw tqllm::PrefillCancelled();
             complete_slot_prefill(s, first_published);
@@ -537,6 +538,7 @@ private:
                     tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
                     tqllm::PrefillCancellation cancel([&] { return is_cancelled(pending_slot); });
                     model_.spec_prefill_begin(job->prompt, job->count, draft_length());
+                    job->reused = model_.prompt_reused(job->reused);
                     prefilling_slot = pending_slot;
                 } catch (const tqllm::PrefillCancelled &) {
                     cancel_slot(pending_slot);

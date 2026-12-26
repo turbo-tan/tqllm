@@ -847,6 +847,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
                 resume = 0;
             }
         }
+        reused_ = resume;
         if (pc_snap.pos > resume) {
             pc_snap.pos = 0;
             pc_snap.mtp_valid = false;
