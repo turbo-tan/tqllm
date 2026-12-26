@@ -194,7 +194,8 @@ void k6_rescore_argmax(const uint8_t * w6, const uint8_t * kr, bool tiled, const
     if ((fmt != 6 && fmt != 7) || !w6 || !kr || !xh || !cand || !out || k <= 0 || k % 256 || ncols <= 0)
         throw std::invalid_argument("k6_rescore_argmax: invalid argument");
     const auto * kh = reinterpret_cast<const __half2 *>(kr);
-    const auto launch = [&]<int F>(std::integral_constant<int, F>) {
+    const auto launch = [&](auto tag) {  // C++17: the Windows build
+        constexpr int F = decltype(tag)::value;
         if (tiled) k6_rescore_argmax_k<F, true><<<ncols, 256, 0, s>>>(w6, kh, xh, cand, k, out);
         else k6_rescore_argmax_k<F, false><<<ncols, 256, 0, s>>>(w6, kh, xh, cand, k, out);
     };
@@ -208,7 +209,8 @@ void k6_merge_rescore_argmax(const uint8_t * w6, const uint8_t * kr, bool tiled,
     const auto * cv = static_cast<const float *>(scratch);
     const auto * ci = reinterpret_cast<const uint32_t *>(cv + size_t(ncols) * size_t(ncand));
     const auto * kh = reinterpret_cast<const __half2 *>(kr);
-    const auto launch = [&]<int F>(std::integral_constant<int, F>) {
+    const auto launch = [&](auto tag) {  // C++17: the Windows build
+        constexpr int F = decltype(tag)::value;
         if (tiled) k6_merge_rescore_argmax_k<F, true><<<ncols, 256, 0, s>>>(w6, kh, xh, cv, ci, ncand, k, out);
         else k6_merge_rescore_argmax_k<F, false><<<ncols, 256, 0, s>>>(w6, kh, xh, cv, ci, ncand, k, out);
     };
@@ -226,7 +228,9 @@ static void up_mix_launch(const uint8_t * w6, const uint8_t * kr, bool tiled, co
     for (int c0 = 0; c0 < ncols; c0 += 16) {
         const int nc = std::min(16, ncols - c0);
         const auto go = [&](auto dt, auto half, auto nt) {
-            mma_hc_up_mix_k<FMT, decltype(dt)::value, decltype(half)::value, decltype(nt)::value, CHAINS><<<grid, 128, 0, s>>>(
+            constexpr bool DT = decltype(dt)::value, HALF = decltype(half)::value;
+            constexpr int NT = decltype(nt)::value;
+            mma_hc_up_mix_k<FMT, DT, HALF, NT, CHAINS><<<grid, 128, 0, s>>>(
                 w6, kh, lowh + int64_t(c0) * 256, rs_x + int64_t(c0) * 4 * h, rs ? rs + int64_t(c0) * 4 : nullptr, gamma,
                 mixed + int64_t(c0) * h, mixed_h ? mixed_h + int64_t(c0) * h : nullptr, h, nc);
         };
