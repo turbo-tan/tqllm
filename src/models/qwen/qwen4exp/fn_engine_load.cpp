@@ -306,17 +306,18 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     }
     bool pack_in_memory = build_pack_in_memory(!f.experts.empty(), integrated != 0, !f.hot_map_path.empty(), pack_bytes * 1.02, host_ram,
                                                      pack_avail, pack_beside);
-    // The block is pinned here, before anything is sized for it: the system can refuse it with RAM left. In WSL 2, where the limit
-    // is unknown, what the load pins next has to fit beside it too: the MTP layer's pack and its read buffers.
+    // The block is pinned here, before anything is sized for it: the system can refuse it with RAM left. It gives nothing
+    // back later, so in WSL 2, where the limit is unknown and the driver takes a part of it too, the block needs the same room beside
+    // it as in RAM. Without that room the experts go into the tier's pieces, and a buffer refused later gets one of them.
     PackedExperts pack; char * pack_host = nullptr; bool pack_refused = false;
     if (pack_in_memory) {
         pack = pack_layout(checkpoint, run.split ? int(run.lr.lo) : 0, run.split ? int(run.lr.hi) : c.layers);
-        pack_host = tqllm::pin_whole(pack.bytes, tqllm::is_wsl() ? size_t(mtp_bytes) + size_t(tqllm::flashnext::kHostTierChunk) : 0, try_pin, unpin);
+        pack_host = tqllm::pin_whole(pack.bytes, tqllm::is_wsl() ? size_t(pack_beside) : 0, try_pin, unpin);
         if (!pack_host) { pack_refused = true; pack_in_memory = false; }
     }
     if (f.experts.empty() && !integrated && !pack_in_memory)
         std::fprintf(stderr, "tqllm: experts read from the GGUF on demand (%s)\n", !f.hot_map_path.empty() ? "hot/cold tiers" :
-                     pack_refused ? ("the system does not let the server pin " + std::to_string(pack.bytes >> 20) + " MB of RAM for all of them").c_str() :
+                     pack_refused ? ("the system does not let the server pin " + std::to_string(pack.bytes >> 20) + " MB of RAM in one block with room for the rest").c_str() :
                      "a pinned pack would not fit this machine's RAM");
     const bool on_demand = f.experts.empty() && !integrated && !pack_in_memory && f.hot_map_path.empty();
     const auto arch = tqllm::flashnext::arch_defaults(tqllm::device_caps().cc, false, integrated);

@@ -41,15 +41,15 @@ class PinnedGiver {
     static std::pair<std::mutex, std::vector<PinnedGiver *>> & givers() { static std::pair<std::mutex, std::vector<PinnedGiver *>> g; return g; }
     std::function<size_t(size_t)> fn_;
 };
-// One block that must leave room for `beside` bytes pinned right after it: nullptr when either is refused, and nothing is held
-// then. beside = 0: only the block is asked for.
+// One block that must leave room for `beside` bytes pinned later: nullptr when they do not fit together, and nothing is held
+// then. `beside` goes first: a refused block takes no time, a large one that has to go again does. 0: only the block.
 template <class Alloc, class Free>
 inline char * pin_whole(size_t bytes, size_t beside, Alloc alloc, Free release) {
+    char * room = beside ? alloc(beside) : nullptr;
+    if (beside && !room) return nullptr;
     char * p = alloc(bytes);
-    if (!p || !beside) return p;
-    if (char * b = alloc(beside)) { release(b); return p; }
-    release(p);
-    return nullptr;
+    if (room) release(room);
+    return p;
 }
 // alloc(): false when refused. Asked again for as long as something is given back for it. false: refused for good.
 template <class Alloc>
