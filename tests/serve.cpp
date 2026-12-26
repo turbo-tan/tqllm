@@ -1005,6 +1005,32 @@ int main(int argc, char ** argv) {
             512, "", true, true, "xhigh", &open_assistant);
         check(with_tools.ok && with_tools.prompt_text.ends_with("<|start|>assistant"),
               "muse_channels + think_off_without_tools: tools leave <|start|>assistant open");
+        {  // the level the template gets: thinking off with tools is the lowest one, however the request says it
+            const bool saved_verbatim = so.verbatim_effort, saved_no_off = so.effort_no_off;
+            so.verbatim_effort = so.effort_no_off = true;
+            std::string level;
+            const tqserve::PromptRenderer see_level = [&](const tqllm::Json &, const tqllm::Json *, const tqllm::Json & kw) {
+                const auto * e = kw.get("reasoning_effort");
+                level = e && e->kind == tqllm::Json::String ? e->str : "";
+                return std::string("<|start|>assistant");
+            };
+            const auto level_of = [&](const std::string & extra, bool tools, bool thinking) {
+                const std::string body = R"({"messages":[{"role":"user","content":"hi"}])" + extra +
+                    (tools ? R"(,"tools":[{"type":"function","function":{"name":"now","parameters":{"type":"object","properties":{}}}}])" : "") + "}";
+                level = "not rendered";
+                const auto r = tqserve::parse_request(body, 512, "", true, thinking, "xhigh", &see_level);
+                return r.ok ? level : "error: " + r.error;
+            };
+            const std::string off = R"(,"chat_template_kwargs":{"enable_thinking":false})";
+            check(level_of("", true, false) == "low", "muse: --reasoning off with tools asks for the lowest level");
+            check(level_of(off, true, true) == "low", "muse: enable_thinking false with tools asks for the lowest level");
+            check(level_of(R"(,"reasoning_effort":"none")", true, true) == "low", "muse: reasoning_effort none with tools asks for the lowest level");
+            check(level_of(R"(,"reasoning_effort":"medium","chat_template_kwargs":{"reasoning_effort":"xhigh"})", true, true) == "xhigh",
+                  "muse: a named level is kept with tools");
+            check(level_of(off, false, true).empty(), "muse: without tools the prompt itself closes the reasoning");
+            so.verbatim_effort = saved_verbatim;
+            so.effort_no_off = saved_no_off;
+        }
 
         tqserve::DecodeResult r1;
         r1.text = "Reading now.<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">docs/STATUS.md</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";

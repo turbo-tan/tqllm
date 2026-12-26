@@ -614,6 +614,15 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 th.kind = tqllm::Json::Bool;
                 th.num = req.thinking ? 1 : 0;
                 put("enable_thinking", th);
+                // Muse picks the recipient itself when it has tools, so think_off cannot close its reasoning. Its template knows
+                // no enable_thinking and falls back to the highest level: ask for the lowest one.
+                if (serve_options().muse_channels && serve_options().think_off_without_tools && !req.thinking && tools &&
+                    tools->kind == tqllm::Json::Array && !tools->arr.empty()) {
+                    tqllm::Json low;
+                    low.kind = tqllm::Json::String;
+                    low.str = "low";
+                    put("reasoning_effort", low);
+                }
                 tqllm::Json msgs = *messages;
                 if (!system.empty() && !(msgs.arr.front().kind == tqllm::Json::Object && msgs.arr.front().get("role") &&
                                          msgs.arr.front().get("role")->str == "system")) {
