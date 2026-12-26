@@ -1265,14 +1265,21 @@ inline void extract_inkling_tool_calls(DecodeResult & r) {
     }
     static const std::string key = "{\"name\":";
     size_t first = std::string::npos, at = 0;
+    std::string left;
+    bool open = false;
     while ((at = r.text.find(key, at)) != std::string::npos) {
         const size_t end = json_object_end(r.text, at);
-        if (end == std::string::npos) break;
+        if (end == std::string::npos) {
+            left += r.text.substr(at);
+            open = true;
+            break;
+        }
         tqllm::Json j;
-        try { j = tqllm::parse_json(r.text.substr(at, end - at)); } catch (const std::exception &) { at = end; continue; }
+        try { j = tqllm::parse_json(r.text.substr(at, end - at)); }
+        catch (const std::exception &) { left += r.text.substr(at, end - at); at = end; continue; }
         const auto * name = j.get("name");
         const auto * args = j.get("args");
-        if (!name || name->kind != tqllm::Json::String || !args || args->kind != tqllm::Json::Object) { at = end; continue; }
+        if (!name || name->kind != tqllm::Json::String || !args || args->kind != tqllm::Json::Object) { left += r.text.substr(at, end - at); at = end; continue; }
         size_t start = at;
         if (start >= name->str.size() && r.text.compare(start - name->str.size(), name->str.size(), name->str) == 0) start -= name->str.size();
         if (first == std::string::npos) first = start;
@@ -1284,10 +1291,7 @@ inline void extract_inkling_tool_calls(DecodeResult & r) {
         r.tool_calls.push_back(std::move(call));
         at = end;
     }
-    if (!r.tool_calls.empty()) {
-        r.text = trim(r.text.substr(0, first));
-        r.finish_reason = "tool_calls";
-    }
+    if (!r.tool_calls.empty()) end_tool_calls(r, first, left, open);
 }
 
 // The tokenizer normally drops the special DSML marker (token 128825), leaving
@@ -1329,17 +1333,17 @@ inline void extract_dsml_tool_calls(DecodeResult & r, ToolOpener opener) {
     static constexpr std::string_view kParClose0 = "</ parameter>";
     static constexpr std::string_view kParClose1 = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>";
 
-    const std::string_view env(r.text);
-    std::vector<ToolCall> calls;
-    size_t at = opener.invocation;
+    const std::string text = r.text;
+    const std::string_view env(text);
+    const bool cut = r.finish_reason == "length";
+    size_t at = opener.invocation, call_at = at;
+    bool open = true;  // until the closing </ calls>, or the end of a reply that the model ended
     while ((at = env.find_first_not_of(" \t\r\n", at)) != std::string_view::npos) {
         if (dsml_tag_size(env, at, kCallsClose0, kCallsClose1)) {
-            if (!calls.empty()) {
-                r.tool_calls = std::move(calls);
-                r.finish_reason = "tool_calls";
-            }
+            open = false;
             break;
         }
+        call_at = at;
         const size_t inv_len = dsml_tag_size(env, at, kDsmlInvoke0, kDsmlInvoke1);
         if (!inv_len) break;
         at += inv_len;
@@ -1373,12 +1377,17 @@ inline void extract_dsml_tool_calls(DecodeResult & r, ToolOpener opener) {
             if (!force_string && valid_json_text(value)) args += value;
             else jstr(args, value);
         }
-        if (!inv_close) break;
+        // Every parameter is closed and the model ended the reply: only the closing tag is missing.
+        if (!inv_close && (cut || at != std::string_view::npos)) break;
         call.arguments = args + "}";
-        calls.push_back(std::move(call));
-        at += inv_close;
+        r.tool_calls.push_back(std::move(call));
+        if (inv_close) at += inv_close;
+        if (at == std::string_view::npos || env.find_first_not_of(" \t\r\n", at) == std::string_view::npos) {
+            open = false;  // the last call is complete
+            break;
+        }
     }
-    r.text = trim(r.text.substr(0, opener.at));
+    end_tool_calls(r, opener.at, open ? text.substr(call_at) : std::string(), open);
 }
 
 inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std::set<std::string>> * string_params,
@@ -1394,14 +1403,24 @@ inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std
         return;
     }
     size_t at = first_fn;
+    const bool cut = r.finish_reason == "length";
+    std::string left;
+    bool open = false;
     while ((at = r.text.find("<function=", at)) != std::string::npos) {
         const auto end = r.text.find("</function>", at);
+        if (end == std::string::npos && cut) {
+            open = true;
+            break;
+        }
         const std::string block = r.text.substr(at, end == std::string::npos ? std::string::npos : end - at);
         at = end == std::string::npos ? r.text.size() : end + 11;
         const auto fe = block.find('>');
-        if (fe == std::string::npos) continue;
         ToolCall call;
-        call.name = trim(block.substr(10, fe - 10));
+        if (fe != std::string::npos) call.name = trim(block.substr(10, fe - 10));
+        if (call.name.empty()) {
+            left += block + (end == std::string::npos ? "" : "</function>");
+            continue;
+        }
         std::string args = "{";
         size_t p = fe;
         while ((p = block.find("<parameter=", p)) != std::string::npos) {
@@ -1422,10 +1441,7 @@ inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std
         call.arguments = args + "}";
         r.tool_calls.push_back(std::move(call));
     }
-    if (!r.tool_calls.empty()) {
-        r.text = trim(r.text.substr(0, opener.at));
-        r.finish_reason = "tool_calls";
-    }
+    end_tool_calls(r, opener.at, left, open);
 }
 
 inline void usage_timings(std::string & out, const DecodeResult & result);
