@@ -995,6 +995,43 @@ int main() {
         }
     }
 
+    // Test 9: shutdown() releases a caller that waits for the engine thread (an image being prepared, a conversation being
+    // fetched). tqserve waits for its connection threads before it destroys the scheduler.
+    {
+        MockConfig cfg;
+        cfg.slots = 2;
+        g_cfg = &cfg;
+        std::promise<void> decoding, go;
+        std::shared_future<void> release = go.get_future();
+        std::atomic<bool> held{false}, asked{false};
+        cfg.on_decode_step = [&](int) {
+            if (!held.exchange(true)) decoding.set_value();
+            release.wait();
+        };
+        tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+        tqserve::Scheduler sched(tok, model, 1024);
+        tqserve::ChatRequest r;
+        r.chat = false; r.prompt_ids = make_prompt(4, 1); r.max_tokens = 40;
+        auto running = std::async(std::launch::async, [&] { return sched.submit(r); });
+        decoding.get_future().wait();
+        auto waiting = std::async(std::launch::async, [&] {
+            try { asked = true; sched.on_engine([](tqllm::Model &) { return 0; }); return std::string(); }
+            catch (const std::exception & e) { return std::string(e.what()); }
+        });
+        while (!asked) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        auto stop = std::async(std::launch::async, [&] { sched.shutdown(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        go.set_value();
+        stop.get();
+        check(running.get().error.find("shutting down") != std::string::npos, "test 9: the running request ends with the shutdown");
+        if (waiting.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+            std::fprintf(stderr, "FAIL: test 9: a caller waiting for the engine thread is not released by the shutdown\n");
+            std::_Exit(1);  // it would wait for ever
+        }
+        check(waiting.get().find("shutting down") != std::string::npos, "test 9: and it is told why");
+    }
+
     std::filesystem::remove_all(dir);
     std::printf(fail ? "scheduler-chunked-prefill: FAIL (%d)\n" : "scheduler-chunked-prefill: PASS\n", fail);
     return fail ? 1 : 0;
