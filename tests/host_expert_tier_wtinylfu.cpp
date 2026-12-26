@@ -378,6 +378,38 @@ void wtinylfu_host_expert_tier_cpu_lane_decode() {
             "WT5: burst e=30 promoted to Main and survives 1-shot scans while 1-shots 31,32 exit Window");
 }
 
+void wtinylfu_dead_corpse_reclamation() {
+    // 1) Direct Main TinyLFU (allow_window=false): a freshly accessed 1-shot miss (cand_f == 1)
+    //    reclaims a completely decayed corpse (vic_f == 0), but still bypasses live victims (vic_f >= 1).
+    HostTierIndex idx(1, 64, 16);
+    idx.set_frequency_admission(true);
+    for (int e = 0; e < 16; ++e) {
+        require(idx.try_take_admit(0, e, {}) >= 0, "WT6: fill Main");
+        if (e >= 2) idx.credit(0, e, 5);  // e=0,1 stay decayed at freq == 0
+    }
+    idx.unpin_all();
+    idx.complete(idx.mark() + 1);
+    require(idx.find_cpu(0, 30) < 0 && idx.frequency(0, 30) == 1, "WT6: 1-shot miss increments cand_f to 1");
+    const int b0 = idx.try_take_admit(0, 30, {}, /*for_cpu=*/true, /*allow_window=*/false);
+    require(b0 >= 0 && idx.peek(0, 30) == b0 && idx.peek(0, 0) < 0,
+            "WT6: direct Main fallback lets cand_f=1 reclaim vic_f=0 corpse e=0");
+    idx.unpin_all();
+
+    // 2) try_take_demote: a low-frequency demoted expert (hint_freq == 1) reclaims remaining vic_f == 0 corpse e=1,
+    //    and once all Main residents are live (vic_f >= 1), both paths bypass cand_f == 1.
+    const int bd = idx.try_take_demote(0, 31, {}, /*hint_freq=*/1);
+    require(bd >= 0 && idx.peek(0, 31) == bd && idx.peek(0, 1) < 0,
+            "WT6: try_take_demote lets cand_f=1 reclaim vic_f=0 corpse e=1");
+    idx.unpin_all();
+    idx.complete(idx.mark() + 1);
+    // Every resident now has freq >= 1 (e=30,31 have freq=1; e=2..15 have freq=5).
+    require(idx.find_cpu(0, 32) < 0 && idx.frequency(0, 32) == 1, "WT6: 1-shot miss 32 has cand_f=1");
+    require(idx.try_take_admit(0, 32, {}, /*for_cpu=*/true, /*allow_window=*/false) < 0,
+            "WT6: direct Main fallback still bypasses cand_f=1 against live vic_f=1");
+    require(idx.try_take_demote(0, 33, {}, /*hint_freq=*/1) < 0,
+            "WT6: try_take_demote still bypasses cand_f=1 against live vic_f=1");
+}
+
 }  // namespace
 
 void run_host_expert_tier_wtinylfu_tests() {
@@ -386,4 +418,5 @@ void run_host_expert_tier_wtinylfu_tests() {
     wtinylfu_fence_and_pinned_fallback();
     wtinylfu_widened_sample_and_f0_early_exit();
     wtinylfu_host_expert_tier_cpu_lane_decode();
+    wtinylfu_dead_corpse_reclamation();
 }

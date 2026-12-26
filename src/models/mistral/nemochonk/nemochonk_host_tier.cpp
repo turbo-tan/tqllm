@@ -183,10 +183,10 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     const bool true_partial_ram = tqllm::host_tier_partial_ram(attached_bytes, eff_total_b,
                                                                cb ? eff_vram_b : 0u);
     const bool full_disjoint = nemochonk_host_tier_full_disjoint(attached_bytes, eff_total_b, true_partial_ram);
-    // The wider guard (up to 98 % coverage) is for FITQ 2.0 files; the others keep the 85 % limit.
-    const bool scan_guard = fitq2_experts ? nemochonk_host_tier_scan_guard(attached_bytes, eff_total_b,
-                                                                           eff_vram_b, true_partial_ram)
-                                          : true_partial_ram;
+    // The wider guard (up to 98 % coverage) is for FITQ 2.0 / EXL3 files; the others keep the 85 % limit.
+    const bool scan_guard = fitq2_or_x3_experts() ? nemochonk_host_tier_scan_guard(attached_bytes, eff_total_b,
+                                                                                   eff_vram_b, true_partial_ram)
+                                                  : true_partial_ram;
     const bool eff_cb = cb || full_disjoint;
     const bool eff_decode_excl = full_disjoint || (true_partial_ram && !cb);
     const bool partial_ram = disjoint_cb || true_partial_ram;

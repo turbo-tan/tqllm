@@ -296,7 +296,9 @@ public:
         }
         const uint16_t cand_f = freq_[k];
         const uint16_t vic_f = freq_[size_t(blocks_[size_t(vic)].key)];
-        if (cand_f < 2 || (vic_f >= 2 && cand_f < vic_f)) {
+        // Bypass 1-shot cold misses against any live resident (vic_f >= 1), but let freshly accessed
+        // misses (cand_f >= 1) reclaim completely decayed corpses (vic_f == 0).
+        if (!main_admits(cand_f, vic_f)) {
             ++stats_.bypassed;
             return -1;
         }
@@ -342,8 +344,8 @@ public:
     // - When `!freq_mode_`, delegates to `take()` (full-RAM / copy-back behavior unchanged).
     // - When `freq_mode_`, raises `freq_[k]` to at least `hint_freq` (reflecting L1 VRAM warmth not
     //   observed by HostTier), always reclaims a safe free or released VRAM-duplicate block with zero
-    //   live eviction, and otherwise evicts a safe victim ONLY if `cand_f >= 2 && cand_f >= vic_f`
-    //   (never stalling on a CUDA fence or evicting a strictly hotter HostTier resident for a cold victim).
+    //   live eviction, and otherwise evicts a safe victim ONLY when `main_admits(cand_f, vic_f)` holds
+    //   (`cand_f >= 2 && cand_f >= vic_f`, or `cand_f >= 1 && vic_f == 0` to reclaim decayed corpses).
     int try_take_demote(int layer, int expert, const std::function<void()> & fence, uint16_t hint_freq = 0) {
         if (!freq_mode_) return take(layer, expert, fence);
         const size_t k = key(layer, expert);
@@ -360,7 +362,7 @@ public:
         }
         const uint16_t cand_f = freq_[k];
         const uint16_t vic_f = freq_[size_t(blocks_[size_t(vic)].key)];
-        if (cand_f < 2 || cand_f < vic_f) {
+        if (!main_admits(cand_f, vic_f)) {
             ++stats_.bypassed;
             return -1;
         }
@@ -464,6 +466,9 @@ private:
     static constexpr int kMaxVictimSample = 1024;
     static constexpr int kWinMinActive = 20;
     static constexpr int kWinDivisor = 10;
+    static bool main_admits(uint16_t cand_f, uint16_t vic_f) noexcept {
+        return cand_f >= 2 ? (cand_f >= vic_f) : (cand_f >= 1 && vic_f == 0);
+    }
     struct Block {
         int64_t key = -1;
         uint64_t used = 0;

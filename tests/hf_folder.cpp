@@ -740,6 +740,136 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
             check(!x3_padded_slot_held(empty.data(), empty.size(), 128, 256), "a slot of another shape holds no width");
             for (uint32_t w = 16; w <= 96; w += 8)
                 check(!x3_padded_slot_words(128, 128, x3_trellis_bytes(128, 128, w) + 512), "a uniform body is never a padded slot");
+
+            // 4d) Multi-part disjoint O_DIRECT X3 read_slice_part (uniform + padded mixed-K, >= 512 KiB trellis -> 6 parts).
+            {
+                const fs::path pd2 = base_dir / "x3-multipart";
+                fs::create_directories(pd2);
+                std::ofstream(pd2 / "config.json") << R"({"architectures":["SomethingElse"]})";
+                std::map<std::string, T> p2ts;
+                trellis(p2ts, "u0", 512, 512, 31, 32);  // 512 KiB trellis (> 6 * 68 KiB)
+                trellis(p2ts, "u1", 512, 512, 47, 32);
+                trellis(p2ts, "m1", 512, 512, 63, 48);  // 768 KiB trellis
+                write_safetensors(pd2 / "model.safetensors", p2ts);
+
+                const HfFolder ph(pd2.string());
+                const auto unif_t = ph.stack({"u0", "u1"}, /*require_uniform=*/true);
+                const auto pad_t = ph.stack({"u0", "m1"}, /*require_uniform=*/false, /*pad_mixed=*/true);
+                check(bool(unif_t.read_slice_part) && bool(pad_t.read_slice_part),
+                      "X3 stacks expose multi-part read_slice_part");
+
+                auto verify_parts = [&](const GgufTensor & st, uint64_t e, const char * label) {
+                    const int rows = int(st.ne[1]), cols = int(st.ne[0]);
+                    const size_t body_sz = st.slot_bytes
+                        ? size_t(st.slot_bytes)
+                        : size_t(st.bytes / st.ne[2] - sizeof(X3Record));
+                    std::vector<char> ref(body_sz, char(0x3C));
+                    st.read_slice_body(e, ref.data(), ref.size(), false);
+                    for (int np : {1, 2, 6}) {
+                        for (bool direct : {false, true}) {
+                            std::vector<char> got(body_sz, char(0xA5));
+                            if (np > 1) {
+                                std::vector<std::thread> ths;
+                                ths.reserve(size_t(np));
+                                for (int p = 0; p < np; ++p) {
+                                    ths.emplace_back([&, p]() {
+                                        st.read_slice_part(e, p, np, got.data(), got.size(), direct);
+                                    });
+                                }
+                                for (auto & th : ths) th.join();
+                            } else {
+                                st.read_slice_part(e, 0, 1, got.data(), got.size(), direct);
+                            }
+                            if (st.slot_bytes) {
+                                const uint32_t w_ref = x3_padded_slot_held(ref.data(), ref.size(), rows, cols);
+                                const uint32_t w_got = x3_padded_slot_held(got.data(), got.size(), rows, cols);
+                                const size_t tr_off = x3_slot_trellis_offset(rows, cols);
+                                const size_t tb = x3_trellis_bytes(rows, cols, w_ref);
+                                const bool match = w_got == w_ref && w_ref > 0 &&
+                                    std::memcmp(got.data(), ref.data(), X3_SLOT_HEADER) == 0 &&
+                                    std::memcmp(got.data() + x3_slot_suh_offset(), ref.data() + x3_slot_suh_offset(), size_t(cols) * 2u) == 0 &&
+                                    std::memcmp(got.data() + x3_slot_svh_offset(cols), ref.data() + x3_slot_svh_offset(cols), size_t(rows) * 2u) == 0 &&
+                                    std::memcmp(got.data() + tr_off, ref.data() + tr_off, tb) == 0;
+                                check(match, std::string(label) + " np=" + std::to_string(np) + (direct ? " direct" : " buffered"));
+                            } else {
+                                check(got == ref, std::string(label) + " np=" + std::to_string(np) + (direct ? " direct" : " buffered"));
+                            }
+                        }
+                    }
+                };
+                for (uint64_t e = 0; e < 2; ++e) {
+                    verify_parts(unif_t, e, "X3 uniform read_slice_part");
+                    verify_parts(pad_t, e, "X3 padded read_slice_part");
+                }
+                // Small-trellis single-part fallback (128x128 words=32/48 -> 4/6 KiB trellis < 6 * 68 KiB).
+                verify_parts(pad, 1, "X3 small-trellis read_slice_part");
+                // Trailing suh/svh placed after trellis in file order -> exercises trailing_scales (scale_part = n_parts - 1).
+                {
+                    const fs::path pd_tr = base_dir / "x3-trailing-scales";
+                    fs::create_directories(pd_tr);
+                    std::ofstream(pd_tr / "config.json") << R"({"architectures":["SomethingElse"]})";
+                    std::map<std::string, T> raw_ts;
+                    trellis(raw_ts, "u0", 512, 512, 83, 32);
+                    trellis(raw_ts, "m1", 512, 512, 97, 48);
+                    std::vector<std::pair<std::string, T>> ordered;
+                    for (const char * pfx : {"u0", "m1"}) {
+                        for (const char * sfx : {".trellis", ".suh", ".svh", ".mul1"}) {
+                            const std::string k = std::string(pfx) + sfx;
+                            ordered.emplace_back(k, raw_ts.at(k));
+                        }
+                    }
+                    std::string hdr = "{";
+                    uint64_t off = 0;
+                    for (const auto & [nm, ent] : ordered) {
+                        if (hdr.size() > 1) hdr += ",";
+                        hdr += "\"" + nm + "\":{\"dtype\":\"" + ent.dtype + "\",\"shape\":[";
+                        for (size_t i = 0; i < ent.shape.size(); ++i) hdr += (i ? "," : "") + std::to_string(ent.shape[i]);
+                        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + ent.data.size()) + "]}";
+                        off += ent.data.size();
+                    }
+                    hdr += "}";
+                    while (hdr.size() % 8) hdr += " ";
+                    std::ofstream o(pd_tr / "model.safetensors", std::ios::binary);
+                    const uint64_t hn = hdr.size();
+                    o.write(reinterpret_cast<const char *>(&hn), 8);
+                    o.write(hdr.data(), std::streamsize(hdr.size()));
+                    for (const auto & [nm, ent] : ordered) { (void)nm; o.write(ent.data.data(), std::streamsize(ent.data.size())); }
+                    o.close();
+                    const HfFolder pht(pd_tr.string());
+                    verify_parts(pht.stack({"u0"}, /*require_uniform=*/true), 0, "X3 trailing-scales uniform");
+                    verify_parts(pht.stack({"u0", "m1"}, /*require_uniform=*/false, /*pad_mixed=*/true), 1, "X3 trailing-scales padded");
+                }
+                // Cross-shard suh/svh (different ReadFile from trellis) still matches byte-for-byte across n_parts.
+                {
+                    const fs::path pd3 = base_dir / "x3-cross-shard";
+                    fs::create_directories(pd3);
+                    std::ofstream(pd3 / "config.json") << R"({"architectures":["SomethingElse"]})";
+                    std::ofstream(pd3 / "model.safetensors.index.json") << R"({"weight_map":{
+"t0.trellis":"model-00001-of-00002.safetensors","t0.mul1":"model-00001-of-00002.safetensors",
+"t0.suh":"model-00002-of-00002.safetensors","t0.svh":"model-00002-of-00002.safetensors"}})";
+                    std::map<std::string, T> tr_shard, sc_shard;
+                    std::map<std::string, T> full_ts;
+                    trellis(full_ts, "t0", 512, 512, 71, 32);
+                    tr_shard["t0.trellis"] = full_ts.at("t0.trellis");
+                    tr_shard["t0.mul1"] = full_ts.at("t0.mul1");
+                    sc_shard["t0.suh"] = full_ts.at("t0.suh");
+                    sc_shard["t0.svh"] = full_ts.at("t0.svh");
+                    write_safetensors(pd3 / "model-00001-of-00002.safetensors", tr_shard);
+                    write_safetensors(pd3 / "model-00002-of-00002.safetensors", sc_shard);
+                    const HfFolder ph3(pd3.string());
+                    const auto cs_t = ph3.stack({"t0"}, /*require_uniform=*/true);
+                    verify_parts(cs_t, 0, "X3 cross-shard read_slice_part");
+                }
+                std::vector<char> tmp(size_t(unif_t.bytes / 2u - sizeof(X3Record)), 0);
+                expect_throw([&] { unif_t.read_slice_part(0, -1, 6, tmp.data(), tmp.size(), false); },
+                             "X3 read_slice_part rejects negative part_idx");
+                expect_throw([&] { unif_t.read_slice_part(0, 6, 6, tmp.data(), tmp.size(), false); },
+                             "X3 read_slice_part rejects part_idx >= n_parts");
+                expect_throw([&] { unif_t.read_slice_part(0, 0, 0, tmp.data(), tmp.size(), false); },
+                             "X3 read_slice_part rejects n_parts <= 0");
+                expect_throw([&] { unif_t.read_slice_part(2, 0, 2, tmp.data(), tmp.size(), false); },
+                             "X3 read_slice_part rejects out-of-range expert index");
+            }
         }
     }
 }
