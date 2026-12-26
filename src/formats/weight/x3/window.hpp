@@ -22,7 +22,8 @@ constexpr int XW_MAX_ITEM_SLICES = 160;   // k slices per gemv item: the A stage
 constexpr int XW_MOE_MAX_ITEM_SLICES = XW_MAX_ITEM_SLICES;
 
 // gemv block geometry: WK warps split an item's k slices, each warp owns WNT adjacent 16-column tiles,
-// PF k slices of weights in flight per warp, fp16 accumulators folded to fp32 every FOLD slices.
+// default PF k slices of weights in flight per warp (wide codecs override via xw_gemv_pf), fp16 accumulators
+// folded to fp32 every FOLD slices.
 struct XwGeom {
     static constexpr int WK = 8, WNT = 4, PF = 4, FOLD = 2;
     static constexpr int THREADS = WK * 32;

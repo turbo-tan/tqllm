@@ -244,6 +244,20 @@ void window_identity(const x3::X3Codec* c, int rows, int cols) {
         const std::vector<__nv_bfloat16> yn = run(n);
         eq = std::memcmp(yn.data(), y16.data(), yn.size() * sizeof(__nv_bfloat16)) == 0;
     }
+    // Cross-check upper batch half (cols 8..15, NB = 2) bit-for-bit against single-column NB = 1 launches.
+    for (int col = 8; col < x3::XW_MAX_N && eq; ++col) {
+        cudaMemset(d_y, 0, size_t(rows) * sizeof(__nv_bfloat16));
+        x3::XwList L;
+        x3::xw_begin(L, cols, 1);
+        x3::xw_add(L, d_t, d_suh, d_svh, rows, 0, num_sms());
+        x3::xw_bind_scratch(L, d_ws);
+        c->window(L, d_x + size_t(col) * cols, d_y, rows, 0);
+        cudaError_t err = cudaDeviceSynchronize();
+        check(err == cudaSuccess, std::string(c->name) + ": window NB=1 upper-col launch (" + cudaGetErrorString(err) + ")");
+        std::vector<__nv_bfloat16> yc(static_cast<size_t>(rows));
+        cudaMemcpy(yc.data(), d_y, yc.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+        eq = std::memcmp(yc.data(), y16.data() + size_t(col) * rows, yc.size() * sizeof(__nv_bfloat16)) == 0;
+    }
     check(eq, std::string(c->name) + ": window column bit-identical n=1..16 (rows=" + std::to_string(rows) +
               " cols=" + std::to_string(cols) + ")");
 
@@ -556,8 +570,11 @@ int main() {
         i8_identity(&table[i], 256, 256);
         i8_identity(&table[i], 256, 384);
         i8_identity(&table[i], 384, 256);
+        window_identity(&table[i], 256, 128);    // myn = 1 < PF
         window_identity(&table[i], 256, 256);
-        window_identity(&table[i], 1024, 6144);   // kparts > 1
+        window_identity(&table[i], 256, 384);    // odd myn = 3 (refill + tail fold)
+        window_identity(&table[i], 1024, 6144);  // kparts > 1
+        if (table[i].words >= 80) window_identity(&table[i], 1024, 5632);  // K5/K6 odd myn = 11 with kp = 4
         if (table[i].has_x3v) col_identity(&table[i], 8448, 5120);  // size_n>8192 -> CFG1
     }
     format_matvec_f32();
