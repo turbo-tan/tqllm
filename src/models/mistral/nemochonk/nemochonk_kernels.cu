@@ -242,6 +242,59 @@ __global__ void clamped_relu_sqr_f32_k(const float * in, float * out_f32,
     if (out_h) out_h[i] = __float2half(v);
 }
 
+__global__ void __launch_bounds__(256) clamped_relu_sqr_f32_to_half_vec4_k(
+        const float * __restrict__ in, __half * __restrict__ out, int count, float clamp_scale) {
+    const int count4 = count >> 2;
+    const size_t idx = size_t(blockIdx.x) * 256u + size_t(threadIdx.x);
+    if (idx < size_t(count4)) {
+        const float4 f = reinterpret_cast<const float4 *>(in)[idx];
+        const __half2 h0 = __floats2half2_rn(clamped_relu_sqr_dev(f.x, clamp_scale),
+                                             clamped_relu_sqr_dev(f.y, clamp_scale));
+        const __half2 h1 = __floats2half2_rn(clamped_relu_sqr_dev(f.z, clamp_scale),
+                                             clamped_relu_sqr_dev(f.w, clamp_scale));
+        uint2 out_v;
+        out_v.x = *reinterpret_cast<const uint32_t *>(&h0);
+        out_v.y = *reinterpret_cast<const uint32_t *>(&h1);
+        reinterpret_cast<uint2 *>(out)[idx] = out_v;
+        return;
+    }
+    const size_t tail_off = idx - size_t(count4);
+    if (tail_off < size_t(count & 3)) {
+        const size_t ti = (size_t(count4) << 2) + tail_off;
+        out[ti] = __float2half(clamped_relu_sqr_dev(in[ti], clamp_scale));
+    }
+}
+
+__global__ void clamped_relu_sqr_f32_to_bf16_k(const float * __restrict__ in, __nv_bfloat16 * __restrict__ out,
+                                               int count, float clamp_scale) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    out[i] = __float2bfloat16_rn(clamped_relu_sqr_dev(in[i], clamp_scale));
+}
+
+__global__ void __launch_bounds__(256) clamped_relu_sqr_f32_to_bf16_vec4_k(
+        const float * __restrict__ in, __nv_bfloat16 * __restrict__ out, int count, float clamp_scale) {
+    const int count4 = count >> 2;
+    const size_t idx = size_t(blockIdx.x) * 256u + size_t(threadIdx.x);
+    if (idx < size_t(count4)) {
+        const float4 f = reinterpret_cast<const float4 *>(in)[idx];
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(clamped_relu_sqr_dev(f.x, clamp_scale),
+                                                       clamped_relu_sqr_dev(f.y, clamp_scale));
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(clamped_relu_sqr_dev(f.z, clamp_scale),
+                                                       clamped_relu_sqr_dev(f.w, clamp_scale));
+        uint2 out_v;
+        out_v.x = *reinterpret_cast<const uint32_t *>(&b0);
+        out_v.y = *reinterpret_cast<const uint32_t *>(&b1);
+        reinterpret_cast<uint2 *>(out)[idx] = out_v;
+        return;
+    }
+    const size_t tail_off = idx - size_t(count4);
+    if (tail_off < size_t(count & 3)) {
+        const size_t ti = (size_t(count4) << 2) + tail_off;
+        out[ti] = __float2bfloat16_rn(clamped_relu_sqr_dev(in[ti], clamp_scale));
+    }
+}
+
 // Note: `in` and `out` may alias in-place (`expert_up_b == expert_act_h`), so omit __restrict__ and __ldg.
 __global__ void clamped_relu_sqr_bf16_to_half_k(const __nv_bfloat16 * in, __half * out,
                                                 int count, float clamp_scale) {
@@ -785,10 +838,35 @@ void layernorm_f32(const float * x, const float * w, const float * b,
 void clamped_relu_sqr_f32(const float * in, float * out_f32, __half * out_h,
                           int count, float clamp_scale, cudaStream_t s) {
     if (count <= 0) return;
-    const int threads = 256;
-    const int blocks = (count + threads - 1) / threads;
-    clamped_relu_sqr_f32_k<<<blocks, threads, 0, s>>>(in, out_f32, out_h, count, clamp_scale);
+    constexpr int threads = 256;
+    if (!out_f32 && out_h && count >= 4 &&
+        (reinterpret_cast<uintptr_t>(in) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(out_h) & 7u) == 0u) {
+        const size_t total_work = size_t(count >> 2) + size_t(count & 3);
+        const unsigned blocks = unsigned((total_work + size_t(threads - 1)) / size_t(threads));
+        clamped_relu_sqr_f32_to_half_vec4_k<<<blocks, threads, 0, s>>>(in, out_h, count, clamp_scale);
+    } else {
+        const unsigned blocks = unsigned((size_t(count) + size_t(threads - 1)) / size_t(threads));
+        clamped_relu_sqr_f32_k<<<blocks, threads, 0, s>>>(in, out_f32, out_h, count, clamp_scale);
+    }
     check_launch("clamped_relu_sqr_f32");
+}
+
+void clamped_relu_sqr_f32_to_bf16(const float * in, __nv_bfloat16 * out,
+                                  int count, float clamp_scale, cudaStream_t s) {
+    if (count <= 0) return;
+    constexpr int threads = 256;
+    if (count >= 4 &&
+        (reinterpret_cast<uintptr_t>(in) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(out) & 7u) == 0u) {
+        const size_t total_work = size_t(count >> 2) + size_t(count & 3);
+        const unsigned blocks = unsigned((total_work + size_t(threads - 1)) / size_t(threads));
+        clamped_relu_sqr_f32_to_bf16_vec4_k<<<blocks, threads, 0, s>>>(in, out, count, clamp_scale);
+    } else {
+        const unsigned blocks = unsigned((size_t(count) + size_t(threads - 1)) / size_t(threads));
+        clamped_relu_sqr_f32_to_bf16_k<<<blocks, threads, 0, s>>>(in, out, count, clamp_scale);
+    }
+    check_launch("clamped_relu_sqr_f32_to_bf16");
 }
 
 void clamped_relu_sqr_bf16_to_half(const __nv_bfloat16 * in, __half * out,

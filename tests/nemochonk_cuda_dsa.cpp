@@ -753,6 +753,35 @@ void test_super_window_kernels() {
     };
     check_sorted_merge(37, 29, "sparse");
     check_sorted_merge(19, 97, "dense");
+
+    // Clamped ReLU^2 output-only FP16/BF16 vec4 + scalar + tail boundary (count4 == 256 -> total_work > 256).
+    auto check_relu_sqr_typed = [&](int cnt, int off, float clamp_s) {
+        const auto in_f = rng.vec(size_t(cnt + off), 2.5f);
+        DevBuf<float> d_in(in_f.size()), d_ref_f(size_t(cnt));
+        DevBuf<__half> d_ref_h(size_t(cnt)), d_got_h(size_t(cnt + off));
+        DevBuf<__nv_bfloat16> d_got_b(size_t(cnt + off));
+        d_in.upload(in_f);
+        clamped_relu_sqr_f32(d_in.p + off, d_ref_f.p, d_ref_h.p, cnt, clamp_s, nullptr);
+        clamped_relu_sqr_f32(d_in.p + off, nullptr, d_got_h.p + off, cnt, clamp_s, nullptr);
+        clamped_relu_sqr_f32_to_bf16(d_in.p + off, d_got_b.p + off, cnt, clamp_s, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto ref_f = d_ref_f.download(size_t(cnt));
+        const auto ref_h = d_ref_h.download(size_t(cnt));
+        const auto got_h_all = d_got_h.download(size_t(cnt + off));
+        const auto got_b_all = d_got_b.download(size_t(cnt + off));
+        for (int i = 0; i < cnt; ++i) {
+            CHECK(__half_as_ushort(got_h_all[size_t(off + i)]) == __half_as_ushort(ref_h[size_t(i)]));
+            const __nv_bfloat16 want_b = __float2bfloat16_rn(ref_f[size_t(i)]);
+            CHECK(__bfloat16_as_ushort(got_b_all[size_t(off + i)]) == __bfloat16_as_ushort(want_b));
+        }
+    };
+    for (float cs : {0.0f, 5.0f}) {
+        check_relu_sqr_typed(1024, 0, cs);
+        check_relu_sqr_typed(1027, 0, cs);
+        check_relu_sqr_typed(19, 1, cs);
+        check_relu_sqr_typed(3, 0, cs);
+    }
+    std::fprintf(stderr, "nemochonk-cuda: clamped_relu_sqr_f32 output-only FP16/BF16 vec4 + tails bit-exact OK\n");
 }
 
 void test_clamped_relu_sqr_grouped() {

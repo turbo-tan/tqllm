@@ -52,6 +52,8 @@ void layernorm_f32(const float * x, const float * w, const float * b,
 // Clamped squared-ReLU: x <= 0 ? 0 : (clamp * tanh(x / clamp))^2 (or x^2 if clamp <= 0).
 void clamped_relu_sqr_f32(const float * in, float * out_f32, __half * out_h,
                           int count, float clamp_scale, cudaStream_t s);
+void clamped_relu_sqr_f32_to_bf16(const float * in, __nv_bfloat16 * out,
+                                  int count, float clamp_scale, cudaStream_t s);
 void clamped_relu_sqr_bf16_to_half(const __nv_bfloat16 * in, __half * out,
                                    int count, float clamp_scale, cudaStream_t s);
 void clamped_relu_sqr_bf16_to_half_grouped(const __nv_bfloat16 * in, __half * out,
