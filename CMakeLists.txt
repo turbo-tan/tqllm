@@ -658,7 +658,7 @@ if(TQLLM_CUDA)
     src/backends/cuda/builtin_cuda.cpp src/backends/cuda/builtin_qwen35.cpp src/backends/cuda/qwen2_engine.cpp
     src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp
     src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp
-    src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp
+    src/models/qwen/qwen35/qwen35_state.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp
     src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp
     src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
     src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp

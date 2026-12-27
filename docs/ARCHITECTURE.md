@@ -125,7 +125,7 @@ Kernels that belong to one architecture are not waiting to be shared:
   `ChunkedPrefill`, `LoraAdapters`, `WeightViews`, `MemoryLoans` in `src/engine/engine.hpp`): the engine that has it returns
   itself, the others return nullptr. `LockstepEngine` forwards each remaining call by hand;
   `tests/test_lockstep_forwarding.py` lists the ones it does not, with the reason.
-- `inkling2_model.cpp` and `qwen35_forward.cpp` are over 2,000 lines (`tests/size_allowlist.txt`).
+- `inkling2_model.cpp` is over 2,000 lines (`tests/size_allowlist.txt`).
 
 ## Request path
 

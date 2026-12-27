@@ -2,7 +2,7 @@
 #include "device_free_cuda.hpp"
 #include "hf_folder.hpp"
 // The qwen35 engine class (declarations; small and template methods inline). Definitions: qwen35.cpp (factory),
-// qwen35_load.cpp, qwen35_forward.cpp, qwen35_spec.cpp. Internal to src/models/qwen/qwen35/.
+// qwen35_load.cpp, qwen35_forward.cpp, qwen35_spec.cpp, qwen35_state.cpp. Internal to src/models/qwen/qwen35/.
 #include "prefill_observer_cuda.hpp"
 // Qwen3.5 dense hybrid decode engine (text path): Gated DeltaNet + gated full attention, BF16 weights.
 #include "dev_alloc.cuh"
@@ -1820,7 +1820,7 @@ public:
     bool has_drafter() const override { return dfl.present; }
     bool native_mtp() const override { return opt.native_mtp && mtp.present && !dfl.present; }  // MTP only (no -md)
     void select_slot(int s) override;
-    // the slot's kept state (the prompt park's parts) as a conversation state blob, and back into a slot (qwen35_forward.cpp)
+    // the slot's kept state (the prompt park's parts) as a conversation state blob, and back into a slot (qwen35_state.cpp)
     ConversationStates * conversation_states() override { return this; }
     std::unique_ptr<StateBlob> export_state(int slot) override;
     std::string import_state(int slot, const StateBlob & blob) override;
