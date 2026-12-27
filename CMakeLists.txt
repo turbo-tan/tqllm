@@ -1013,7 +1013,7 @@ if(TQLLM_CUDA)
   add_test(NAME nemotron-h-kernels COMMAND test-nemotron-h-kernels)
   set_tests_properties(nemotron-h-kernels PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
   set_tests_properties(nanbeige-gpu PROPERTIES SKIP_RETURN_CODE 77)
-  add_executable(test-muse-gpu tests/muse_gpu.cu tests/muse_tree_gpu.cu tests/muse_sampled_spec.cu tests/muse_turns.cu tests/muse_qsa.cu src/models/muse/glimmer/muse_cpu.cpp)  # Muse Glimmer GPU engine vs CPU reference
+  add_executable(test-muse-gpu tests/muse_gpu.cu tests/muse_norm_gpu.cu tests/muse_tree_gpu.cu tests/muse_sampled_spec.cu tests/muse_turns.cu tests/muse_qsa.cu src/models/muse/glimmer/muse_cpu.cpp)  # Muse Glimmer GPU engine vs CPU reference
   target_include_directories(test-muse-gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
   target_link_libraries(test-muse-gpu PRIVATE tqllm CUDA::cudart CUDA::cuda_driver)
   target_compile_options(test-muse-gpu PRIVATE -UNDEBUG)  # its checks are assert()
