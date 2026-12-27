@@ -927,7 +927,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
                                 pc_snap.pos = 0;
                                 pc_snap.mtp_valid = false;
                             }
-                        } else if (a != sys_target && !inside_image(a)) {
+                        } else if (a > sys_target && !inside_image(a)) {
                             anchor_target = a;
                         }
                     }
@@ -935,12 +935,6 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
                 }
             }
         }
-
-        // Ensure snapshot targets remain exact chunk stops even if >16 turns coalesced or `[INST]`/`[/INST]` overlapped.
-        if (sys_target > 0) boundaries.push_back(sys_target);
-        if (anchor_target > 0) boundaries.push_back(anchor_target);
-        std::sort(boundaries.begin(), boundaries.end());
-        boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
 
         copy_idx.reset();
         if (copy_index_on()) {

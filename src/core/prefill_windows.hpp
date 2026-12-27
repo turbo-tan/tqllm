@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <optional>
+#include <span>
 #include <type_traits>
 #include <vector>
 
@@ -51,16 +52,13 @@ struct PrefillCursor {
     size_t left() const noexcept { return end - at; }
     bool done() const noexcept { return at >= end; }
     // The next pass: at most `limit` tokens, and not across a stop (a position whose state is kept; 0 = none).
-    int next(int limit, std::initializer_list<size_t> stops = {}) const noexcept {
-        return next(limit, stops.begin(), stops.size());
+    int next(int limit, std::initializer_list<size_t> stops) const noexcept {
+        return next(limit, std::span<const size_t>(stops.begin(), stops.size()));
     }
-    int next(int limit, const std::vector<size_t> & stops) const noexcept {
-        return next(limit, stops.data(), stops.size());
-    }
-    int next(int limit, const size_t * stops, size_t n_stops) const noexcept {
+    int next(int limit, std::span<const size_t> stops = {}) const noexcept {
         size_t to = std::min(end, at + size_t(std::max(0, limit)));
-        for (size_t i = 0; i < n_stops; ++i)
-            if (stops[i] > at && stops[i] < to) to = stops[i];
+        for (const size_t s : stops)
+            if (s > at && s < to) to = s;
         return int(to - at);
     }
     bool last(int n) const noexcept { return at + size_t(std::max(0, n)) >= end; }

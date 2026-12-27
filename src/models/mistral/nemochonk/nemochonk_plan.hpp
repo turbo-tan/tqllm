@@ -1667,26 +1667,14 @@ inline std::vector<size_t> nemochonk_turn_boundaries(const std::vector<uint32_t>
         }
     }
     if (tok_inst_end != ~0u) {
-        std::vector<size_t> ends;
+        const size_t sys_b = out.empty() ? 0u : out.back();
         for (size_t i = 0; i < ids.size(); ++i) {
             if (ids[i] == tok_inst_end) {
                 const size_t a = i + 1;
-                if (a > 0 && a <= ids.size() && !inside_img(a)) ends.push_back(a);
+                if (a > 0 && a <= ids.size() && a != sys_b && !inside_img(a)) out.push_back(a);
             }
         }
-        // Keep every turn boundary for normal <= 16-turn conversations; coalesce very short older turns
-        // (>= 128 tokens spacing) only when a conversation exceeds 16 turns, while always keeping the last 4.
-        const bool coalesce = ends.size() > 16u;
-        size_t prev = out.empty() ? 0u : out.back();
-        for (size_t k = 0; k < ends.size(); ++k) {
-            const size_t a = ends[k];
-            if (!out.empty() && a <= out.back()) continue;
-            const bool keep_tail = (k + 4u >= ends.size());
-            if (!coalesce || keep_tail || (a - prev) >= 128u) {
-                out.push_back(a);
-                prev = a;
-            }
-        }
+        std::sort(out.begin(), out.end());
     }
     return out;
 }

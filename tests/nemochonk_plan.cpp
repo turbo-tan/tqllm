@@ -1085,6 +1085,29 @@ int main() {
         const auto b_img = nemochonk_turn_boundaries(t1, kInst, kInstEnd, img_spans);
         check(b_img.size() == 1 && b_img[0] == 320,
               "turn_boundaries: excludes split points strictly inside an image token span");
+
+        // [/INST]+1 < sys_target is kept sorted and stays prefix-invariant before/after later [INST] and [/INST].
+        std::vector<uint32_t> early(400, 10);
+        early[200] = kInstEnd; early[300] = kInst;
+        std::vector<uint32_t> early_ext = early;
+        early_ext.resize(450, 11); early_ext[350] = kInstEnd;
+        check(nemochonk_turn_boundaries({early.begin(), early.begin() + 250}, kInst, kInstEnd) == std::vector<size_t>{201u},
+              "turn_boundaries: prefix before sys [INST] keeps early [/INST]+1");
+        check(nemochonk_turn_boundaries(early, kInst, kInstEnd) == std::vector<size_t>({201u, 300u}) &&
+              nemochonk_turn_boundaries(early_ext, kInst, kInstEnd) == std::vector<size_t>({201u, 300u, 351u}),
+              "turn_boundaries: retains [/INST]+1 < sys_target sorted and prefix-invariant across later [/INST]");
+        // Strict prefix invariance across >16 short (<128-token) turns (t16 is an exact prefix of t17..t21).
+        std::vector<uint32_t> conv(280, 10); conv.push_back(kInst);
+        std::vector<size_t> prev_b, expected = {280u};
+        bool short_turns_ok = true;
+        for (int turn = 1; turn <= 21; ++turn) {
+            if (turn > 1) { conv.insert(conv.end(), 10, 11); conv.push_back(kInst); }
+            conv.insert(conv.end(), 10, 12); conv.push_back(kInstEnd); expected.push_back(conv.size());
+            const auto cur_b = nemochonk_turn_boundaries(conv, kInst, kInstEnd);
+            short_turns_ok &= (cur_b == expected) && (prev_b.empty() || std::equal(prev_b.begin(), prev_b.end(), cur_b.begin()));
+            prev_b = cur_b;
+        }
+        check(short_turns_ok, "turn_boundaries: >16 short (<128-token) turns stay strictly prefix-invariant");
     }
 
     // 13. Full-disjoint L1+L2 HostTier mode when 85% <= HostTier < 100% (e.g. 8/10 GiB TQ_Compact).
