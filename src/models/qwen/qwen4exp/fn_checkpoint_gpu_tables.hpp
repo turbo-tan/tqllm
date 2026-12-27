@@ -33,9 +33,9 @@ inline void Checkpoint::prepare_gpu_ple(size_t keep_host) const {
     const std::string mem_text((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
     const size_t avail = tqllm::host_available_bytes(mem_text);
     if (!tqllm::flashnext::optional_pin_fits(v.size, avail, keep_host)) {
-        if (tqllm::debug_on("graphs") || tqllm::debug_on("mem"))
-            std::fprintf(stderr, "tqllm: PLE gpu mapping skipped (%.1f GB table, %.1f GB avail, %.1f GB kept for requests); using host gather\n",
-                         v.size / 1e9, avail / 1e9, keep_host / 1e9);
+        const std::string msg = tqllm::flashnext::format_gpu_table_skip_warning(
+            "PLE", v.size, avail, keep_host, "using host gather (decode may be ~35-40% slower)", "avail");
+        std::fputs(msg.c_str(), stderr);
         return;
     }
 
@@ -146,7 +146,15 @@ inline void Checkpoint::prepare_gpu_embd(size_t keep_free) const {
     const size_t min_keep = tqllm::flashnext::context_keep(tqllm::flashnext::MemShape{}, tqllm::flashnext::MemRun{}).reserve;
     const size_t margin = std::max(keep_free, min_keep);
     const size_t free_b = tqllm::device_free_bytes();
-    if (free_b <= margin || free_b - margin < raw.size) return;
+    if (free_b <= margin || free_b - margin < raw.size) {
+        if (!gpu_embd_skip_warned_) {
+            const std::string msg = tqllm::flashnext::format_gpu_table_skip_warning(
+                "token_embd", raw.size, free_b, margin, "using host lookup", "free");
+            std::fputs(msg.c_str(), stderr);
+            gpu_embd_skip_warned_ = true;
+        }
+        return;
+    }
     try {
         PersistentAlloc keep;
         auto buf = std::make_unique<Device<uint8_t>>(raw.size);
@@ -154,6 +162,7 @@ inline void Checkpoint::prepare_gpu_embd(size_t keep_free) const {
         gpu_embd_ = std::move(buf);
         gpu_embd_vocab_ = int(t.ne[1]);
         gpu_embd_type_ = t.type;
+        gpu_embd_skip_warned_ = false;
     } catch (const std::exception &) {
         (void) cudaGetLastError();
     }

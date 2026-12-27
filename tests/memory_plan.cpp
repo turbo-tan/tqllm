@@ -1383,6 +1383,30 @@ int main() {
         check(!pins(tqxm, ram64, free64 - 13 * GiB, 1, 65536, true, 0, false), "64 GB RAM with 13 GB more in use by other programs");
         check(!pins(iq4, 121 * GiB, iq4 + 24 * GiB, 4, 1048576, false, 832, true), "GB10 with 24 GB left beside the table");
         check(!optional_pin_fits(100 * GiB, 50 * GiB, 0) && optional_pin_fits(50 * GiB, 50 * GiB, 0), "a table larger than what is available");
+        // #628: skip warning formatting covers GB/MB thresholds, 5-arg default, null safety, and exact fit boundaries.
+        const std::string ple_warn = format_gpu_table_skip_warning(
+            "PLE", 21800000000ULL, 55000000000ULL, 38000000000ULL,
+            "using host gather (decode may be ~35-40% slower)", "avail");
+        check(!optional_pin_fits(21800000000ULL, 55000000000ULL, 38000000000ULL) &&
+                  ple_warn == "tqllm: WARNING: PLE gpu mapping skipped (21.8 GB table, 55.0 GB avail, 38.0 GB kept); "
+                              "using host gather (decode may be ~35-40% slower)\n",
+              "#628: PLE skip warning formats GB values, host gather fallback, and newline");
+        const std::string embd_warn = format_gpu_table_skip_warning(
+            "token_embd", 310000000ULL, 1200000000ULL, 1100000000ULL, "using host lookup", "free");
+        check(embd_warn == "tqllm: WARNING: token_embd gpu mapping skipped (310 MB table, 1.2 GB free, 1.1 GB kept); "
+                           "using host lookup\n",
+              "#628: token_embd skip warning formats mixed MB/GB values with free label");
+        const std::string boundary_warn = format_gpu_table_skip_warning(
+            "tbl", 999999999ULL, 1000000000ULL, 0ULL, "using host lookup");
+        check(boundary_warn == "tqllm: WARNING: tbl gpu mapping skipped (1000 MB table, 1.0 GB avail, 0 MB kept); "
+                               "using host lookup\n",
+              "#628: skip warning switches from MB to GB at 1e9 bytes and defaults mem label to avail");
+        const std::string null_warn = format_gpu_table_skip_warning(nullptr, 0ULL, 0ULL, 0ULL, "", nullptr);
+        check(null_warn == "tqllm: WARNING: table gpu mapping skipped (0 MB table, 0 MB avail, 0 MB kept); "
+                           "using host fallback\n",
+              "#628: skip warning handles null and empty strings safely");
+        check(!optional_pin_fits(1000ULL, 1499ULL, 500ULL) && optional_pin_fits(1000ULL, 1500ULL, 500ULL),
+              "#628: optional_pin_fits boundary is exact at avail == table + keep");
     }
 
     // #592: 16 GB RTX 5080, Qwen4-35B-A3B, --turn-chunks exact over 65 messages (87.7K and 45.1K prompts).

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <string>
@@ -247,6 +248,27 @@ inline bool plan_counts_gathers(bool kv_host, bool qsa, size_t cap, size_t kv_ke
 // Pinning a table that the CPU can read too (the per-layer token embedding) is optional: only beside `keep`.
 inline bool optional_pin_fits(size_t table, size_t available, size_t keep) {
     return available >= table && available - table >= keep;
+}
+// Unconditional warning text when an optional GPU table (PLE, token_embd) skips mapping due to free-memory headroom.
+inline std::string format_gpu_table_skip_warning(const char * label, size_t table_bytes, size_t avail_bytes,
+                                                 size_t keep_bytes, const char * fallback,
+                                                 const char * avail_label = "avail") {
+    const auto fmt_size = [](char * dst, size_t n, size_t bytes) {
+        if (bytes >= 1000000000ULL)
+            std::snprintf(dst, n, "%.1f GB", double(bytes) / 1e9);
+        else
+            std::snprintf(dst, n, "%.0f MB", double(bytes) / 1e6);
+    };
+    char tb[32], ab[32], kb[32], buf[384];
+    fmt_size(tb, sizeof(tb), table_bytes);
+    fmt_size(ab, sizeof(ab), avail_bytes);
+    fmt_size(kb, sizeof(kb), keep_bytes);
+    std::snprintf(buf, sizeof(buf),
+                  "tqllm: WARNING: %s gpu mapping skipped (%s table, %s %s, %s kept); %s\n",
+                  label && *label ? label : "table", tb, ab,
+                  avail_label && *avail_label ? avail_label : "avail", kb,
+                  fallback && *fallback ? fallback : "using host fallback");
+    return std::string(buf);
 }
 // One K/V buffer: the bytes of a row, what it holds on the device now, and its mapping page (0: not known).
 struct KvHeld { size_t row_bytes, device_bytes, page = 0; };
