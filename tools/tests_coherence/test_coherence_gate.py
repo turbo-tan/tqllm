@@ -118,8 +118,12 @@ def test_deep_target_clamps_and_rejects_oversized_explicit():
     assert cg.compute_deep_target_tokens([], {"context": 4096}, "3456") == 3456
     assert cg.compute_deep_target_tokens(["--context", "32768", "--np", "4"], {}, "auto") == 6144
     assert cg.compute_deep_target_tokens(["--context", "32768", "--np", "4", "-kvu"], {}, "auto") == 24576
-    assert cg.slot_context(["--context", "16384", "--context", "32768", "--np", "2", "--np", "4"], {}) == 8192
-    assert cg.parse_flag_int(["--context=8192", "--context", "16384"], "--context") == 16384
+    assert cg.slot_context(["--context", "16384", "--context", "32768", "--np", "4", "--np", "2"], {}) == 16384
+    assert cg.parse_flag_int(["--context", "16384", "--context", "32768"], "--context") == 32768
+    assert cg.parse_flag_int(["--np", "4", "--np", "2"], "--np") == 2
+    assert cg.parse_flag_int(["--qsa-from", "24576", "--qsa-from", "off"], "--qsa-from") == 0
+    assert cg.parse_flag_int(["--context", "16384", "--context"], "--context") == 0
+    assert cg.parse_flag_int(["--context", "8192", "--context=16384"], "--context") == 16384
     with pytest.raises(ValueError, match="3000"):
         cg.compute_deep_target_tokens([], {"context": 3000}, "auto")
     with pytest.raises(ValueError, match="8192"):
