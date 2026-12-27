@@ -1447,15 +1447,15 @@ inline bool qsa_host_raw_fits(size_t need_bytes, size_t available_bytes, size_t 
 // Layer-outer prefill span/group/pass helpers (layer_outer_chunks, layer_outer_stream_passes, layer_outer_max_span,
 // layer_outer_group_tokens): turn_chunks.hpp.
 constexpr uint64_t kHostTierReserve = uint64_t(5) << 30;
-// The host tier is filled at start (host_expert_tier.hpp warm_tier) only when it holds nearly every expert: then the fill
-// is the working set (.188 in 64 GB: 24,569 of 24,576, first prompts 24-60 -> 97-112 tok/s). A tier of a third of them
-// (.77, 31 GB) would read ~17 GB of experts picked by id from a SATA drive at start and keep few of the ones prompts route to.
+// The host tier is filled at start (host_expert_tier.hpp warm_tier) when it holds at least half of the experts:
+// full tiers (.188 64 GB) and tight-RAM partial tiers (WSL 2 71-84%) avoid cold disk faults on first requests, while
+// small tiers (.77 31 GB SATA: 34%) still skip pre-reading experts by id that few prompts would hit.
 // Every bank full: tile the experts in place, unless they came tiled (a pinned pack, or the host tier that holds the pack's
 // layout). Tiled a second time, 6 % of the blocks are where the kernels read them (24 GB card, 32 GB RAM, UD-IQ4_XS).
 inline bool tile_full_banks(bool tile_banks, bool experts_tiled, bool has_pack, bool every_bank_full) {
     return tile_banks && !experts_tiled && !has_pack && every_bank_full;
 }
-inline bool warm_host_tier(uint64_t tier_blocks, uint64_t experts_total) { return tier_blocks * 10 >= experts_total * 9; }
+inline bool warm_host_tier(uint64_t tier_blocks, uint64_t experts_total) { return experts_total > 0 && tier_blocks * 2 >= experts_total; }
 // The tier's elastic chunks (host_expert_tier.hpp attach / detach): what RAM a prompt of several chunks needs beside the base
 // tier (its host buffers: rows, a K/V tail past kv_keep positions; sized like the base tier, with kHostTierReserve) is held
 // by experts while it is not needed, with kHostTierDecodeReserve left available in decode and for one-chunk prompts (31 GB
@@ -1474,8 +1474,8 @@ inline uint64_t sequence_host_bytes(uint64_t rows, uint64_t kv_per_row, uint64_t
     const uint64_t all = rows * (kv_per_row + index_per_row);
     return all > counted ? all - counted : 0;
 }
-inline int host_tier_chunks(uint64_t full_prompt_host) {
-    return int((full_prompt_host + kHostTierReserve - kHostTierDecodeReserve) / kHostTierChunk);
+inline int host_tier_chunks(uint64_t full_prompt_host, bool split = false) {
+    return split ? 0 : int((full_prompt_host + kHostTierReserve - kHostTierDecodeReserve) / kHostTierChunk);
 }
 // RAM the elastic chunks leave available for what comes next
 inline uint64_t host_tier_keep(bool multi_chunk_prompt, uint64_t prompt_host) {

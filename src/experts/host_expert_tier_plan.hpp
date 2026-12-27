@@ -389,8 +389,16 @@ inline std::vector<int> host_tier_pack_class_blocks(size_t bytes, const std::vec
 inline std::vector<int> host_tier_base_class_blocks(size_t bytes, const std::vector<size_t> & sizes,
                                                     std::vector<size_t> counts, int floor_blocks) {
     auto even = host_tier_pack_class_blocks(bytes, sizes, counts);
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    const size_t fb = size_t(std::max(0, floor_blocks));
     size_t floors = 0;
-    for (size_t k = 0; k < sizes.size() && k < counts.size(); ++k) if (counts[k]) floors += sizes[k] * size_t(std::max(0, floor_blocks));
+    for (size_t k = 0; k < sizes.size() && k < counts.size(); ++k) {
+        if (!counts[k] || !sizes[k] || !fb) continue;
+        if (sizes[k] > max_sz / fb) return even;
+        const size_t need = sizes[k] * fb;
+        if (floors > max_sz - need) return even;
+        floors += need;
+    }
     if (floors > bytes) return even;
     std::vector<int> fixed(even.size(), 0);
     for (size_t k = 0; k < even.size(); ) {  // a class raised to the floor leaves less for the others: look again from the first
@@ -400,6 +408,106 @@ inline std::vector<int> host_tier_base_class_blocks(size_t bytes, const std::vec
     }
     for (size_t k = 0; k < even.size(); ++k) even[k] += fixed[k];
     return even;
+}
+
+// Count how many pointers starting at ptrs[0] lie contiguously `stride` bytes apart (0 when n == 0 or ptrs[0] == nullptr).
+inline size_t contiguous_ptr_run(const char * const * ptrs, size_t n, size_t stride) noexcept {
+    if (!n || !ptrs || !ptrs[0]) return 0;
+    size_t run = 1;
+    while (run < n && ptrs[run] == ptrs[run - 1] + stride) ++run;
+    return run;
+}
+
+// Pack one chunk's blocks across size classes for a base+chunk tier without per-layer VRAM deficits.
+// Weights and caps follow each class's remaining uncached experts (`counts[k] * experts - base_blocks[k]`) over
+// `target_chunks`, so a small class lifted to its per-layer floor in the base cannot waste chunk blocks past its
+// total experts while leaving larger classes short.
+inline std::vector<int> host_tier_plan_chunk_blocks(size_t chunk_bytes, const std::vector<size_t> & sizes,
+                                                    const std::vector<size_t> & counts,
+                                                    const std::vector<int> & base_blocks, int experts,
+                                                    int target_chunks) {
+    if (!chunk_bytes || sizes.empty() || sizes.size() != counts.size() || sizes.size() != base_blocks.size() ||
+        experts <= 0 || target_chunks <= 0) {
+        return host_tier_pack_class_blocks(chunk_bytes, sizes, counts);
+    }
+    std::vector<size_t> rem(sizes.size(), 0);
+    std::vector<int> caps(sizes.size(), 0);
+    bool any_rem = false;
+    for (size_t k = 0; k < sizes.size(); ++k) {
+        if (!counts[k] || !sizes[k]) continue;
+        if (counts[k] > std::numeric_limits<size_t>::max() / size_t(experts)) {
+            return host_tier_pack_class_blocks(chunk_bytes, sizes, counts);
+        }
+        const size_t total = counts[k] * size_t(experts);
+        const size_t base = base_blocks[k] > 0 ? size_t(base_blocks[k]) : 0u;
+        if (total <= base) continue;
+        rem[k] = total - base;
+        any_rem = true;
+        const size_t c = 1u + (rem[k] - 1u) / size_t(target_chunks);
+        caps[k] = int(std::min<size_t>(c, size_t(std::numeric_limits<int>::max())));
+    }
+    if (!any_rem) return std::vector<int>(sizes.size(), 0);
+    return host_tier_pack_class_blocks(chunk_bytes, sizes, rem, caps);
+}
+
+// When the caller's budget intends to hold every expert across base + `target_chunks` chunks, raise `base_bytes`
+// slightly (never above `max_base_bytes`, and at most one chunk) to absorb multi-class chunk packing slack so
+// every size class reaches 100% expert coverage instead of leaving a handful of experts uncached.
+inline size_t host_tier_full_base_bytes(size_t base_bytes, size_t max_base_bytes, size_t chunk_bytes, int target_chunks,
+                                        const std::vector<size_t> & sizes, const std::vector<size_t> & counts,
+                                        int experts) {
+    if (!chunk_bytes || target_chunks <= 0 || sizes.size() <= 1 || sizes.size() != counts.size() || experts <= 0 ||
+        max_base_bytes <= base_bytes) {
+        return base_bytes;
+    }
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    const size_t cap = std::min(max_base_bytes, base_bytes <= max_sz - chunk_bytes
+                                                    ? base_bytes + chunk_bytes
+                                                    : max_base_bytes);
+    auto shortage = [&](size_t b, size_t & miss) -> bool {
+        const auto bb = host_tier_base_class_blocks(b, sizes, counts, experts);
+        const auto cb = host_tier_plan_chunk_blocks(chunk_bytes, sizes, counts, bb, experts, target_chunks);
+        miss = 0;
+        for (size_t k = 0; k < sizes.size(); ++k) {
+            if (!counts[k] || !sizes[k]) continue;
+            if (counts[k] > max_sz / size_t(experts)) return false;
+            const size_t total = counts[k] * size_t(experts);
+            const size_t c_bk = size_t(std::max(0, cb[k]));
+            if (c_bk > max_sz / size_t(target_chunks)) return false;
+            const size_t chunk_have = size_t(target_chunks) * c_bk;
+            const size_t b_bk = size_t(std::max(0, bb[k]));
+            if (b_bk > max_sz - chunk_have) return false;
+            const size_t have = b_bk + chunk_have;
+            if (total > have) {
+                const size_t rem_blocks = total - have;
+                if (rem_blocks > max_sz / sizes[k]) return false;
+                const size_t rem_bytes = rem_blocks * sizes[k];
+                if (miss > max_sz - rem_bytes) return false;
+                miss += rem_bytes;
+            }
+        }
+        return true;
+    };
+    size_t best_b = base_bytes;
+    size_t best_miss = 0;
+    if (!shortage(base_bytes, best_miss)) return base_bytes;
+    if (!best_miss) return best_b;
+    size_t cur = base_bytes;
+    size_t cur_miss = best_miss;
+    for (int step = 0; step < 6 && best_miss > 0 && cur < cap; ++step) {
+        const size_t add = cur_miss;
+        if (!add) break;
+        const size_t next = (add >= cap - cur) ? cap : cur + add;
+        if (next == cur) break;
+        cur = next;
+        if (!shortage(cur, cur_miss)) return base_bytes;
+        if (cur_miss < best_miss) {
+            best_miss = cur_miss;
+            best_b = cur;
+        }
+        if (cur == cap) break;
+    }
+    return best_b;
 }
 
 struct HostTierTrimResult {

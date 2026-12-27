@@ -85,7 +85,9 @@ public:
                                          : counts;
         const auto caps = class_caps(weights, has_deficit, target_chunks);
         const auto base_blocks = host_tier_base_class_blocks(bytes, sizes, weights, experts);
-        const auto chunk_blocks = host_tier_pack_class_blocks(chunk_bytes, sizes, weights, caps);
+        const auto chunk_blocks = (!has_deficit && target_chunks > 0 && sizes.size() > 1 && chunk_bytes > 0)
+            ? host_tier_plan_chunk_blocks(chunk_bytes, sizes, counts, base_blocks, experts, target_chunks)
+            : host_tier_pack_class_blocks(chunk_bytes, sizes, weights, caps);
         char * at = memory; size_t chunk_at = 0;
         for (size_t k = 0; k < sizes.size(); ++k) {
             const int blocks = base_blocks[k];
@@ -153,7 +155,9 @@ public:
         chunk_mem_[size_t(chunk)] = nullptr;
         return m;
     }
-    // Summary of how one elastic chunk of `bytes` packs across size classes (matches constructor layout).
+    // Summary of how one elastic chunk of `bytes` packs across size classes (matches constructor layout when
+    // `has_deficit` is true, `target_chunks == 0`, or `sizes.size() <= 1`; for multi-class base+chunk tiers without
+    // VRAM deficits and `target_chunks > 0`, the constructor uses `host_tier_plan_chunk_blocks()` with `base_blocks`).
     struct ChunkPack {
         std::vector<int> per_layer;
         int total_blocks = 0;
@@ -215,6 +219,14 @@ public:
         group_size_classes(layer_bytes, sizes, counts);
         return std::accumulate(sizes.begin(), sizes.end(), size_t(0)) * size_t(std::max(0, experts));
     }
+    // Base byte size adjusted (at most to `max_base_bytes`) to absorb multi-class chunk packing slack when
+    // base + `target_chunks` chunks intend to hold every expert of every size class.
+    static size_t full_base_bytes(const std::vector<size_t> & layer_bytes, size_t base_bytes, size_t max_base_bytes,
+                                  size_t chunk_bytes, int target_chunks, int experts, double max_class_ratio = 1.0) {
+        std::vector<size_t> sizes, counts;
+        group_size_classes(layer_bytes, sizes, counts, nullptr, max_class_ratio);
+        return host_tier_full_base_bytes(base_bytes, max_base_bytes, chunk_bytes, target_chunks, sizes, counts, experts);
+    }
     // Backing slot stride of `layer`'s size class (>= layer_bytes(layer) when classes are coalesced).
     size_t block_bytes(int layer) const { return cls(layer).bytes; }
     // Exact expert payload byte size of `layer` (matches MixedExpertCache::expert_bytes).
@@ -233,6 +245,17 @@ public:
     int peek(int layer, int expert) const { return cls(layer).index.peek(layer, expert); }
     // Side-effect-free pointer lookup for an already-ensured expert (no hit-stat increment).
     const char * peek_ptr(int layer, int expert) const { const auto & c = cls(layer); const int b = c.index.peek(layer, expert); return b < 0 ? nullptr : block(c, b); }
+    // How many of ids[at, end) lie one after the other, block_bytes(layer) apart, in one piece of memory (the base or one chunk:
+    // a copy may not cross two allocations). 0: ids[at] is not held.
+    size_t held_run(int layer, const std::vector<int> & ids, size_t at, size_t end) const {
+        const auto & c = cls(layer);
+        if (at >= end) return 0;
+        const int first = c.index.peek(layer, ids[at]); if (first < 0) return 0;
+        const int stop = first < c.base_blocks ? c.base_blocks : first + c.per_chunk - (first - c.base_blocks) % c.per_chunk;
+        size_t n = 1;
+        while (at + n < end && first + int(n) < stop && c.index.peek(layer, ids[at + n]) == first + int(n)) ++n;
+        return n;
+    }
     void set_part_loader(int parts, LoadPart fn) {
         if (parts <= 1 || !fn) { parts_ = 1; part_load_ = nullptr; raw_part_load_ = nullptr; return; }
         parts_ = parts;
@@ -1253,6 +1276,24 @@ public:
         const auto & c = cls(layer);
         return (c.index.active() - c.index.resident()) + c.index.releasable();
     }
+    // bytes of the experts the tier has no block for: what one more chunk could hold of use
+    size_t missing_bytes() const {
+        size_t n = 0;
+        for (const auto & c : classes_) n += size_t(std::max(0, c->layer_count * experts_ - c->index.active())) * c->bytes;
+        return n;
+    }
+    // bytes actually packed into one elastic chunk across all size classes (<= chunk_bytes_; smaller when
+    // chunk_bytes_ is not a multiple of block size, e.g. 369 * 1454080 < 512 MiB on Qwen4-35B)
+    size_t chunk_packed_bytes() const {
+        size_t n = 0;
+        for (const auto & c : classes_) n += size_t(std::max(0, c->per_chunk)) * c->bytes;
+        return n;
+    }
+    int chunk_block_count() const {
+        int n = 0;
+        for (const auto & c : classes_) n += std::max(0, c->per_chunk);
+        return n;
+    }
     int resident() const { int n = 0; for (const auto & c : classes_) n += c->index.resident(); return n; }
     // Backing slot bytes in pinned RAM (`c->bytes`, >= payload `layer_bytes` under class coalescing);
     // I/O counters in `stats()` report exact payload bytes (`layer_bytes_`).
@@ -1643,24 +1684,61 @@ private:
 #endif
 };
 
+// Exact overflow-free check for `available >= need + chunk + margin`.
+inline bool tier_ram_covers(uint64_t available, uint64_t need, uint64_t chunk, uint64_t margin) noexcept {
+    if (available < need) return false;
+    const uint64_t spare = available - need;
+    return spare >= chunk && spare - chunk >= margin;
+}
+
+// Whether one more elastic chunk can attach while leaving `need + attach_margin` available (hysteresis avoids
+// attach/detach ping-pong on small host RAM dips between requests).
+inline bool tier_can_attach_chunk(const HostExpertTier & tier, uint64_t need, uint64_t available,
+                                  int most = std::numeric_limits<int>::max(), uint64_t attach_margin = 0) {
+    const int n = tier.attached_chunks();
+    if (n >= tier.chunks() || n >= most) return false;
+    const uint64_t chunk = uint64_t(tier.chunk_bytes());
+    const size_t fill = tier.chunk_packed_bytes();
+    if (!chunk || !fill || tier.missing_bytes() < fill) return false;
+    return tier_ram_covers(available, need, chunk, attach_margin);
+}
+
 // The tier's elastic chunks follow the RAM left available (decode_rules.hpp host_tier_keep): chunks are detached (their
-// memory freed) until `need` bytes are available, then detached chunks attached again while one more still leaves `need`.
-// The caller has drained every copy (device sync) and holds no tier pins. attach = false: chunks are only given back (a
-// prompt beside a running reply). most: never more than this many (what give_back_chunk left when the system refused pinned
-// memory): chunks a smaller request took again go. fixed: the first chunks belong to the tier's own size (attach_fixed) and do not go for RAM. Returns the chunks attached.
+// memory freed) until `need` bytes are available, then detached chunks attached again while one more still leaves
+// `need + attach_margin` and the experts without a block would fill it (bounded by `max_attach` chunks per call).
+// The caller has drained every copy (device sync) and holds no tier pins. attach = false: chunks are only given back
+// (request start, or a prompt beside a running reply). most: never more than this many (what give_back_chunk left when
+// the system refused pinned memory): chunks a smaller request took again go. fixed: the first chunks belong to the tier's
+// own size (attach_fixed) and do not go for RAM. Returns the chunks attached.
 template <class Available, class Alloc, class Free>
 inline int fit_tier_chunks(HostExpertTier & tier, uint64_t need, Available available, Alloc alloc, Free release, bool attach = true,
-                           int most = std::numeric_limits<int>::max(), int fixed = 0) {
+                           int most = std::numeric_limits<int>::max(), int fixed = 0,
+                           int max_attach = std::numeric_limits<int>::max(), uint64_t attach_margin = 0) {
     tier.mark();  // nothing is in flight: what the last step touched may go
     for (int k = tier.chunks() - 1; k >= 0 && (tier.attached_chunks() > most || (k >= fixed && available() < need)); --k)
         if (tier.attached(k)) release(tier.detach(k));
-    for (int k = 0; attach && k < tier.chunks() && tier.attached_chunks() < most; ++k) {
+    int added = 0;
+    const uint64_t chunk = uint64_t(tier.chunk_bytes());
+    const size_t fill = tier.chunk_packed_bytes();
+    for (int k = 0; attach && added < max_attach && k < tier.chunks() && tier.attached_chunks() < most; ++k) {
         if (tier.attached(k)) continue;
-        if (available() < need + tier.chunk_bytes()) break;
+        if (!fill || tier.missing_bytes() < fill || !tier_ram_covers(available(), need, chunk, attach_margin)) break;
         char * m = alloc(tier.chunk_bytes()); if (!m) break;
         tier.attach(k, m);
+        ++added;
     }
     return tier.attached_chunks();
+}
+
+// fit_tier_chunks with the same values would change nothing. False too when too little is available: the caller then also asks
+// other holders of host RAM to give some back. attach = false: request path only detaches and never pins synchronously.
+inline bool tier_chunks_settled(const HostExpertTier & tier, uint64_t need, uint64_t available,
+                                int most = std::numeric_limits<int>::max(), bool attach = true,
+                                uint64_t attach_margin = 0) {
+    const int n = tier.attached_chunks();
+    if (available < need || n > most) return false;
+    if (!attach) return true;
+    return !tier_can_attach_chunk(tier, need, available, most, attach_margin);
 }
 
 // How many chunks a request starts with, from what was left when the system refused pinned memory to an earlier one. It holds for
@@ -1689,6 +1767,45 @@ inline size_t give_back_chunk(HostExpertTier & tier, Free release) {
     return 0;
 }
 
+struct TierFitResult {
+    int before = 0;
+    int after = 0;
+    bool refused = false;
+    bool backed_off = false;
+};
+
+// Fit elastic chunks to available host RAM while applying pin-refusal backoff and ChunkLimit updates.
+// When `idle_limit` is true, pin-cap refusals are keyed at 0 so a later drop in idle `need` (after keeping
+// a slot model or growing the stream ring) cannot retry into the same OS pin ceiling.
+template <class Available, class Alloc, class Free>
+inline TierFitResult fit_tier_with_backoff(HostExpertTier & tier, uint64_t need, ChunkLimit & limit,
+                                           bool & idle_climbed, Available available, Alloc alloc, Free release,
+                                           bool attach = true, int fixed = 0,
+                                           int max_attach = std::numeric_limits<int>::max(),
+                                           uint64_t attach_margin = 0, bool idle_limit = false) {
+    TierFitResult res;
+    res.before = tier.attached_chunks();
+    bool refused = false;
+    const int most = limit.most(need);
+    (void) fit_tier_chunks(tier, need, available,
+                           [&](size_t bytes) { char * m = alloc(bytes); refused |= !m; return m; },
+                           release, attach, most, fixed, max_attach, attach_margin);
+    const int mid = tier.attached_chunks();
+    if (mid < res.before) idle_climbed = false;
+    if (refused) {
+        if (mid > res.before || idle_climbed) {
+            res.backed_off = give_back_chunk(tier, release) > 0;
+            idle_climbed = false;
+        }
+        limit.refused(idle_limit ? 0 : need, tier.attached_chunks());
+    } else if (idle_limit && mid > res.before) {
+        idle_climbed = true;
+    }
+    res.after = tier.attached_chunks();
+    res.refused = refused;
+    return res;
+}
+
 // The tier's own memory as chunks, so that a refused buffer can take some of it back: the first `fixed` ones are attached.
 // The system refuses one: the last goes back too, for what the driver pins by itself. false: refused.
 template <class Alloc, class Free>
@@ -1701,24 +1818,47 @@ inline bool attach_fixed(HostExpertTier & tier, int fixed, Alloc alloc, Free rel
     return true;
 }
 
-// Fill the tier's free blocks at start (a cold tier made the first requests read every expert from the drive: .188 in a
-// 64 GB scope ran its first short prompts at 24-60 tok/s and the same prompts warm at 67-80). Layers take turns, `step`
-// experts each, so every layer gets its share of its size class; nothing is evicted. owned[l]: the tier holds layer l.
-// Returns the experts read.
-inline int warm_tier(HostExpertTier & tier, const std::vector<char> & owned, int experts, int step = 64) {
+// Fill the tier's free blocks (at start or after attaching new chunks; skipping already-resident experts). Layers
+// take turns, `step` experts each, so every layer gets its share of its size class; nothing is evicted. owned[l]:
+// the tier holds layer l. `max_reads > 0` caps total experts read in this call (0 = unbounded). Returns newly read count.
+inline int warm_tier(HostExpertTier & tier, const std::vector<char> & owned, int experts, int step = 64,
+                     int max_reads = 0) {
     int read = 0;
-    for (int start = 0; start < experts; start += step) {
+    const int nlayers = int(owned.size());
+    std::vector<int> next(size_t(nlayers), 0);
+    struct MarkGuard {
+        HostExpertTier & tier;
+        ~MarkGuard() noexcept { tier.mark(); }
+    } mark_guard{tier};
+    for (;;) {
         bool any = false;
-        for (int l = 0; l < int(owned.size()); ++l) {
+        for (int l = 0; l < nlayers; ++l) {
             if (!owned[size_t(l)]) continue;
-            const int n = std::min({step, experts - start, tier.room(l)});
-            if (n <= 0) continue;
-            std::vector<int> ids; for (int i = 0; i < n; ++i) ids.push_back(start + i);
-            tier.ensure(l, ids, [] {}); tier.unpin_all(); read += n; any = true;
+            int cap = std::min(step, tier.room(l));
+            if (max_reads > 0) cap = std::min(cap, max_reads - read);
+            if (cap <= 0) continue;
+            std::vector<int> ids;
+            ids.reserve(size_t(cap));
+            for (int & e = next[size_t(l)]; e < experts && int(ids.size()) < cap; ++e) {
+                if (tier.peek(l, e) < 0) ids.push_back(e);
+            }
+            if (ids.empty()) continue;
+            struct UnpinGuard {
+                HostExpertTier & tier;
+                bool active = true;
+                ~UnpinGuard() noexcept {
+                    if (active) tier.unpin_all();
+                }
+            } unpin_guard{tier};
+            tier.ensure(l, ids, [] {});
+            tier.unpin_all();
+            unpin_guard.active = false;
+            read += int(ids.size());
+            any = true;
+            if (max_reads > 0 && read >= max_reads) return read;
         }
         if (!any) break;
     }
-    tier.mark();  // the read is over: a buffer the load pins next may take a chunk back
     return read;
 }
 

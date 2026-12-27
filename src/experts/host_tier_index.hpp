@@ -431,9 +431,10 @@ public:
     void restore(const std::vector<int> & bs) {
         for (int b : bs) { auto & x = blocks_.at(size_t(b)); if (!x.off) continue; x.off = false; x.used = 0; --off_; free_push_front({b, 0}); }
     }
-    // Non-allocating range restore for transactional chunk attachment (no heap allocations, never throws).
+    // Non-allocating range restore for transactional chunk attachment (no heap allocations, never throws). The first block is
+    // taken first: experts read one after the other then lie one after the other (HostExpertTier::held_run).
     void restore_range(int begin, int end) noexcept {
-        for (int b = begin; b < end; ++b) {
+        for (int b = end - 1; b >= begin; --b) {
             if (b < 0 || size_t(b) >= blocks_.size()) continue;
             auto & x = blocks_[size_t(b)];
             if (!x.off) continue;

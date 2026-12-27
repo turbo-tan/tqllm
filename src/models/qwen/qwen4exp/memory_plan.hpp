@@ -626,6 +626,12 @@ struct HostRowBytes { uint64_t kv = 0, index = 0; };
 inline HostRowBytes request_host_rows(int trunk_here, uint64_t trunk_kv, bool mtp_here, uint64_t bf16_kv, uint64_t index) {
     return {uint64_t(trunk_here) * trunk_kv + (mtp_here ? bf16_kv : 0), uint64_t(trunk_here + (mtp_here ? 1 : 0)) * index};
 }
+// A new sequence starts on the memory as the last one left it: every bank at its target, nothing that wants device room, and
+// (tier_settled, asked last) the expert tier's chunks as this request needs them
+template <class Settled>
+inline bool start_keeps_memory(bool banks_grow, bool gathers_go, bool copies_missing, Settled tier_settled) {
+    return !banks_grow && !gathers_go && !copies_missing && tier_settled();
+}
 // The host RAM a request finds beside running ones once the tier has given back all it can (`chunks` bytes). Buffers of
 // finished requests that wait for reuse are given back before it is refused, not when it fits without that
 template <class Available, class Reclaim>
@@ -635,6 +641,12 @@ inline uint64_t most_host_ram(const RequestHostRam & ram, uint64_t chunks, Avail
     if (ram.fits(first)) return first;
     reclaim();
     return most();
+}
+
+// Whether startup fills partial GPU expert banks (slots < experts): discrete cards with packed experts or a warmed
+// host tier DMA from pinned RAM in ~0.2 s (0 disk reads); unified memory and unwarmed tiers skip partial banks.
+inline bool preload_partial_banks(bool unified_memory, bool has_tier, int tier_warmed, bool has_expert_profile) noexcept {
+    return !unified_memory && (!has_tier || tier_warmed > 0) && !has_expert_profile;
 }
 
 }  // namespace tqllm::flashnext

@@ -69,9 +69,12 @@ struct FnServe {
     std::unique_ptr<tqllm::flashnext::TierLoader> tier_loader; std::unique_ptr<tqllm::HostExpertTier> tier; char * tier_mem = nullptr;
     uint64_t tier_rows_per_token = 0, tier_kv_per_token = 0, tier_ring_half = 0;  // ring: one half of the prefill stream ring at full size  // a prompt's host bytes per token (decode_rules.hpp prompt_host_bytes)
     tqllm::ChunkLimit tier_limit; uint64_t tier_need = 0; int tier_fixed = 0;  // what the system refused so far; the running request's need; the chunks of the tier's own size
+    bool tier_idle_attached = false;  // true after an idle attach climbed toward the pin cap, cleared on detach / give-back
+    std::vector<char> tier_owned;  // layers held by the host tier on this rank
     std::unique_ptr<tqllm::PinnedGiver> tier_giver; std::atomic<std::thread::id> tier_thread{};  // the thread in the engine now (ep_lock): only it takes chunks from the tier
     static uint64_t host_available();  // host RAM available now
-    uint64_t fit_tier(uint64_t need, bool attach = true);  // the tier's elastic chunks to the RAM available (host_expert_tier.hpp fit_tier_chunks); returns what is available then
+    bool tier_settled(uint64_t need);  // fit_tier(need, false) would change nothing; `need` is then the running request's
+    uint64_t fit_tier(uint64_t need, bool attach = false);  // the tier's elastic chunks to the RAM available (host_expert_tier.hpp fit_tier_chunks); returns what is available then
 };
 class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationStates, public tqllm::MemoryLoans {
     FnServe f_; uint32_t context_;
@@ -279,6 +282,9 @@ private:
     // Guarded single-layer bank refill shared by return_device_memory() and BankLedger ops.refill.
     bool refill_layer_bank(int l, const std::vector<int> & top, size_t tail_count, bool split,
                            bool full_res_needs_model_slots, bool log_slow = false);
+    uint64_t idle_tier_need() const;
+    bool tier_can_attach_idle() const;
+    bool attach_idle_tier(int max_attach);
 public:
     FlashNextEngine(const std::string & manifest, uint32_t context, int nslots, const FnConfig & options);
     // TQLLM_DEBUG=mem: where the device memory is (MiB); "other" = KV, QSA keys, recurrent state, CUDA context
@@ -422,6 +428,7 @@ public:
     // `prefix`, the next prompt up to the next message start) from the state kept at the generation prompt; the next
     // request then resumes at that message start and reads only its new message. Exact: the answer's message is a chunk
     // of its own in a cold read too.
+    bool idle_pending() const override;
     void drain_idle() override;
     bool prefill_ahead(int s, const std::vector<uint32_t> & prefix) override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override {

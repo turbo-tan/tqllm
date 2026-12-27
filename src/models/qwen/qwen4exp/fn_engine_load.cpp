@@ -50,18 +50,20 @@ static char * try_pin(size_t bytes) {  // nullptr: refused, and nothing is given
     (void) cudaGetLastError(); return nullptr;
 }
 static void unpin(char * m) { if (m) ck(cudaFreeHost(m)); }
+bool FnServe::tier_settled(uint64_t need) {
+    if (!tier || !tier->chunks()) return true;
+    if (!tqllm::tier_chunks_settled(*tier, need, host_available(), tier_limit.most(need), false)) return false;
+    ck(cudaDeviceSynchronize());
+    (void) tier->mark();  // as fit_tier_chunks: what the last request touched may be given back to this one
+    tier_need = need; return true;
+}
 uint64_t FnServe::fit_tier(uint64_t need, bool attach) {
     if (!tier || !tier->chunks()) return host_available();
     tier_need = need;
     if (host_available() < need) tqllm::reclaim_host_caches();
     const int before = tier->attached_chunks(tier_fixed);
-    bool refused = false;
-    (void) tqllm::fit_tier_chunks(*tier, need, host_available, [&](size_t bytes) { char * m = try_pin(bytes); refused |= !m; return m; }, unpin,
-                                  attach, tier_limit.most(need), tier_fixed);
-    if (refused) {  // the last one goes back too, for what the driver pins by itself
-        (void) tqllm::give_back_chunk(*tier, unpin);
-        tier_limit.refused(need, tier->attached_chunks());
-    }
+    (void) tqllm::fit_tier_with_backoff(*tier, need, tier_limit, tier_idle_attached, host_available, try_pin, unpin,
+                                        attach, tier_fixed);
     const int now = tier->attached_chunks(tier_fixed);
     if (now != before)
         std::fprintf(stderr, "tqllm: host expert tier: elastic chunks %d -> %d (%.1f GB kept available)\n", before, now, need / 1e9);
@@ -343,18 +345,29 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         const uint64_t prompt_host = rows_host + attn * tail * 2 * uint64_t(checkpoint.attention_kvheads) * uint64_t(checkpoint.attention_dim) * 2;
         const uint64_t ring = 2 * uint64_t(c.experts) * block;  // the prefill stream ring: a whole layer per half (layer-outer)
         const uint64_t mtp_pack = mtp_bytes;  // pinned below
-        uint64_t mean = 0; int owned = 0; for (size_t b : layer_bytes) if (b) { mean += b; ++owned; }
-        mean = owned ? mean / uint64_t(owned) : 0;
+        uint64_t total_expert_bytes = 0; int owned = 0;
+        for (size_t b : layer_bytes) if (b) { total_expert_bytes += uint64_t(b) * uint64_t(c.experts); ++owned; }
+        const uint64_t owned_experts = uint64_t(owned) * uint64_t(c.experts);
+        const uint64_t mean = owned_experts ? total_expert_bytes / owned_experts : 0;
         // the blocks the RAM holds at the mean expert size (each size class gets its share of the bytes)
         const int want = tqllm::flashnext::host_tier_blocks(avail, prompt_host + mtp_pack, ring, tqllm::flashnext::kHostTierReserve, mean,
-                                                            uint64_t(c.layers) * uint64_t(c.experts), 2 * c.experts);
-        size_t bytes = size_t(want) * mean;
+                                                            owned_experts, 2 * c.experts);
+        const uint64_t taken = prompt_host + mtp_pack + ring + tqllm::flashnext::kHostTierReserve;
+        const uint64_t budget_bytes = avail > taken ? avail - taken : 0;
+        size_t bytes = (owned_experts && uint64_t(want) == owned_experts)
+            ? size_t(std::min<uint64_t>(total_expert_bytes, budget_bytes))
+            : size_t(want) * mean;
         const size_t least = std::max(size_t(2 * c.experts) * block, tqllm::HostExpertTier::least_bytes(layer_bytes, c.experts));
         if (bytes < tqllm::HostExpertTier::least_bytes(layer_bytes, c.experts)) bytes = 0;  // no tier: experts go to the card as read
         // a small base that always stays, the rest as chunks: a buffer the system refuses later gets one of them back
         const size_t chunk = size_t(tqllm::flashnext::kHostTierChunk);
         f.tier_fixed = bytes > least ? int((bytes - least) / chunk) : 0;
         bytes -= size_t(f.tier_fixed) * chunk;
+        if (bytes && f.tier_fixed > 0 && owned_experts && uint64_t(want) == owned_experts) {
+            const size_t fixed_bytes = size_t(f.tier_fixed) * chunk;
+            const size_t max_base = budget_bytes > fixed_bytes ? size_t(budget_bytes - fixed_bytes) : bytes;
+            bytes = tqllm::HostExpertTier::full_base_bytes(layer_bytes, bytes, max_base, chunk, f.tier_fixed, c.experts);
+        }
         if (bytes && !(f.tier_mem = try_pin(bytes))) {
             std::fprintf(stderr, "tqllm: host expert tier: the system did not let the server pin %.0f MB: no tier, slower\n", bytes / 1048576.0);
             bytes = 0; f.tier_fixed = 0;
@@ -363,10 +376,13 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         if (blocks > 0) {
             auto * loader = f.tier_loader.get();
             // the elastic chunks hold experts with the RAM a long prompt's host buffers take while no such prompt runs
-            const int chunks = tqllm::flashnext::host_tier_chunks(prompt_host);
+            // (--split layer never attaches elastic chunks at startup, idle, or request start, so reserve 0 slots there)
+            const int chunks = tqllm::flashnext::host_tier_chunks(prompt_host, bool(run.split));
+            f.tier_owned.assign(size_t(c.layers), 0);
+            for (int l = 0; l < c.layers; ++l) f.tier_owned[size_t(l)] = !run.split || run.lr.owns(uint32_t(l));
             f.tier = std::make_unique<tqllm::HostExpertTier>(c.layers, c.experts, layer_bytes, f.tier_mem, bytes,
                 [loader](int layer, int expert, char * dst) { loader->load(layer, expert, dst); }, 8,
-                chunk, f.tier_fixed + chunks);
+                chunk, f.tier_fixed + chunks, 0, std::vector<int>{}, 1.0, f.tier_fixed);
             f.tier_thread = std::this_thread::get_id();
             f.tier_giver = std::make_unique<tqllm::PinnedGiver>([&f](size_t need) -> size_t {
                 if (!f.tier || std::this_thread::get_id() != f.tier_thread) return 0;
@@ -374,6 +390,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                 if (cudaDeviceSynchronize() != cudaSuccess) return 0;
                 const size_t given = tqllm::give_back_chunk(*f.tier, unpin);
                 if (given) {
+                    f.tier_idle_attached = false;
                     f.tier_limit.refused(f.tier_need, f.tier->attached_chunks());
                     std::fprintf(stderr, "tqllm: host expert tier: %.1f GB given back, the system refused to pin %.0f MB\n", given / 1e9, need / 1048576.0);
                 }
@@ -386,8 +403,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
             f.tier_ring_half = uint64_t(c.experts) * block;  // fitted at each request start (after the MTP pack is pinned)
             if (tile_banks) { tqllm_cuda::set_tiled_experts(true); run.tile_experts = true; }  // the tier holds the pinned pack's tiled layout
         }
-        if (f.tier) std::fprintf(stderr, "tqllm: host expert tier: %d elastic chunks of %.0f MB (attached at each request start while RAM allows)\n",
-                                 f.tier->chunks() - f.tier_fixed, chunk / 1048576.0);
+        if (f.tier && f.tier->chunks() > f.tier_fixed)
+            std::fprintf(stderr, "tqllm: host expert tier: %d elastic chunks of %.0f MB (attached while idle as RAM allows)\n",
+                         f.tier->chunks() - f.tier_fixed, chunk / 1048576.0);
         std::fprintf(stderr, "tqllm: host expert tier: %d blocks of %.2f MB mean (%d size classes) = %.1f GB pinned (%.1f GB available, %.1f GB kept for a full prompt's host buffers, %.1f GB ring, %.0f GB reserve) in %.1f s\n",
                      blocks, mean / 1e6, f.tier ? f.tier->classes() : 0, bytes / 1e9, avail / 1e9, prompt_host / 1e9, ring / 1e9,
                      tqllm::flashnext::kHostTierReserve / 1e9, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -572,14 +590,13 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         tqllm::size_rate_group_slots(*f.cache, l, stack, c.topk, c.topk * (std::max(0, group_drafts) + 1) * int(slots_.size()));
     }
     ::apply_layer_slots(*f.cache, f.experts, f.slots, f.layer_slots, slots_.size() > 1 ? int(slots_.size()) * c.topk : 0);
+    int tier_warmed = 0;
     if (f.tier) {
         f.cache->set_host_tier(f.tier.get());
         const auto t0 = std::chrono::steady_clock::now();
-        std::vector<char> owned(size_t(c.layers), 0);
-        for (int l = 0; l < c.layers; ++l) owned[size_t(l)] = !run.split || run.lr.owns(uint32_t(l));
-        uint64_t total = 0; for (char o : owned) total += o ? uint64_t(c.experts) : 0;
-        const int read = tqllm::flashnext::warm_host_tier(uint64_t(f.tier->blocks()), total) ? tqllm::warm_tier(*f.tier, owned, c.experts) : 0;
-        std::fprintf(stderr, "tqllm: host expert tier: %d experts read at start in %.1f s\n", read,
+        uint64_t total = 0; for (char o : f.tier_owned) total += o ? uint64_t(c.experts) : 0;
+        tier_warmed = tqllm::flashnext::warm_host_tier(uint64_t(f.tier->blocks()), total) ? tqllm::warm_tier(*f.tier, f.tier_owned, c.experts) : 0;
+        std::fprintf(stderr, "tqllm: host expert tier: %d experts read at start in %.1f s\n", tier_warmed,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     // packed experts in pinned memory, tiled in place (same steps as --decode). Without an experts file (a GB10 with
@@ -1186,15 +1203,26 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           ck(cudaDeviceSynchronize());
           std::fprintf(stderr, "tqllm: expert banks seeded from %s: %d experts\n", prof, seeded);
       }
-      {   // fill full banks everywhere and partial banks on discrete RAM-packed cards at start-up (decode_rules.hpp)
+      {   // fill full banks everywhere and partial banks on discrete RAM-packed or warmed-tier cards at start-up
           using pclk = std::chrono::steady_clock; const auto t0 = pclk::now();
           int layers_filled = 0, full_layers = 0, loaded = 0;
-          const bool preload_partial = !run.unified_memory && !f.tier && !tqllm::debug_cstr("expert_profile");
+          const bool has_profile = tqllm::debug_cstr("expert_profile") != nullptr;
+          const bool preload_partial = tqllm::flashnext::preload_partial_banks(run.unified_memory, bool(f.tier), tier_warmed, has_profile);
           for (int l = 0; l < c.layers; ++l) {
               if (!f.cache->has_layout(l)) continue;
               const int k = startup_preload_count(f.cache->slots(l), c.experts, preload_partial);
               if (k <= 0) continue;
-              std::vector<int> ids(static_cast<size_t>(k)); for (int e = 0; e < k; ++e) ids[size_t(e)] = e;
+              std::vector<int> ids;
+              if (f.tier && k < c.experts) {
+                  // Partial bank with a warmed host tier: preload only tier-resident experts (pinned RAM DMA, zero disk reads).
+                  ids.reserve(size_t(k));
+                  for (int e = 0; e < c.experts && int(ids.size()) < k; ++e)
+                      if (f.tier->peek(l, e) >= 0) ids.push_back(e);
+              } else {
+                  ids.resize(static_cast<size_t>(k));
+                  for (int e = 0; e < k; ++e) ids[size_t(e)] = e;
+              }
+              if (ids.empty()) continue;
               ids = f.cache->fit_subset(l, ids);
               const auto before = f.cache->stats().misses;
               (void) f.cache->prepare(l, ids); f.cache->wait_misses();
@@ -1202,7 +1230,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               if (k >= c.experts) ++full_layers;
           }
           if (f.mtp_cache) {
-              const int k = startup_preload_count(f.mtp_cache->slots(), c.experts, preload_partial);
+              const bool mtp_partial = tqllm::flashnext::preload_partial_banks(run.unified_memory, false, 0, has_profile);
+              const int k = startup_preload_count(f.mtp_cache->slots(), c.experts, mtp_partial);
               if (k > 0) {
                   std::vector<int> ids(static_cast<size_t>(k)); for (int e = 0; e < k; ++e) ids[size_t(e)] = e;
                   (void) f.mtp_cache->prepare(c.layers, ids); f.mtp_cache->wait_misses(); ++layers_filled;
@@ -1210,6 +1239,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               }
           }
           ck(cudaDeviceSynchronize());
+          if (f.tier) f.tier->complete(f.tier->mark() + 1);
           if (layers_filled)
               std::fprintf(stderr, "tqllm: expert banks filled at start-up: %d layers (%d full of %d experts, %d loaded) in %.1f s\n",
                            layers_filled, full_layers, c.experts, loaded, std::chrono::duration<double>(pclk::now() - t0).count());
@@ -1368,11 +1398,79 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // everywhere on the broadcast rows)
     f.cp->run.head_only = f.cp->run.split && slots_.size() == 1;
     f.cp->run.last_rank = !f.cp->run.split || f.cp->run.split->rank() == f.cp->run.split->world() - 1;
+    if (!f.cp->run.split && f.tier) (void) attach_idle_tier(std::numeric_limits<int>::max());
+    warm_decode_graphs();
     if (f.cp->run.ep) {  // --split experts: rank 0 reads the lease; rank 1 lends this box while it has no request of its own
         f.cp->run.experts = std::make_shared<tqllm::ExpertParallel>(f.cp->run.ep, flashnext_expert_shard(*f.cp, *f.cache));
         f.cp->run.experts->start([this] { for (const auto & sl : slots_) if (sl.serving_) return false; return true; });
     }
-    warm_decode_graphs();
+}
+
+uint64_t FlashNextEngine::idle_tier_need() const {
+    if (!f_.tier || !f_.cp) return 0;
+    const uint64_t ring_left = 2 * (f_.tier_ring_half - std::min<uint64_t>(f_.tier_ring_half, DecodeModel::stage().ring_half_bytes()));
+    const bool kv_host = kv_host_enabled(f_.cp.get());
+    const size_t kv_keep = size_t(fn_kv_host_keep(*f_.cp));
+    const bool need_mtp = f_.mtp_cache != nullptr && f_.drafts > 0 && !f_.cp->run.self_spec;
+    const bool need_new_slot = std::any_of(slots_.begin(), slots_.end(), [](const SlotState & sl) { return !sl.model_; });
+    size_t rows = 0;
+    if (need_new_slot) {
+        rows = slots_.size() > 1
+            ? tqllm::flashnext::multi_sequence_rows(caching(), 8192, 4096, size_t(slot_context()))
+            : (caching() ? tqllm::flashnext::cached_sequence_rows(16384, 32768, size_t(slot_context()))
+                         : std::min<size_t>(size_t(slot_context()), 16384));
+    }
+    const bool host_pages = kv_host && tqllm::flashnext::kv_vmm_pages(
+        tqllm::has_mma_m16n8(), std::max(rows, size_t(f_.kv_capacity_full)), kv_keep, 1, f_.cp->run.parallel && caching());
+    const uint64_t bf16 = 4 * uint64_t(f_.cp->attention_kvheads) * uint64_t(f_.cp->attention_dim);
+    const auto row = tqllm::flashnext::request_host_rows(f_.cp->count_attention_slots(true),
+        f_.mem_shape.kv_pos_bytes ? f_.mem_shape.kv_pos_bytes : bf16,
+        need_mtp && f_.cp->run.head_here(), bf16, uint64_t(f_.cp->config.index_dim) * sizeof(float));
+    return tqllm::flashnext::request_host_ram(0, 0, rows, need_new_slot, f_.tier_rows_per_token, f_.tier_kv_per_token,
+        kv_host ? kv_keep : 0, host_pages ? row.kv : 0, row.index, ring_left).keep;
+}
+
+bool FlashNextEngine::tier_can_attach_idle() const {
+    if (!f_.tier || !f_.tier->chunks()) return false;
+    const uint64_t need = idle_tier_need();
+    return tqllm::tier_can_attach_chunk(*f_.tier, need, FnServe::host_available(),
+                                        f_.tier_limit.most(need), uint64_t(f_.tier->chunk_bytes()));
+}
+
+bool FlashNextEngine::idle_pending() const {
+    return f_.cp && !f_.cp->run.split && tier_can_attach_idle();
+}
+
+bool FlashNextEngine::attach_idle_tier(int max_attach) {
+    if (!f_.tier || !f_.tier->chunks() || max_attach <= 0) return false;
+    const uint64_t need = idle_tier_need();
+    const uint64_t margin = uint64_t(f_.tier->chunk_bytes());
+    const int most = f_.tier_limit.most(need);
+    if (!tqllm::tier_can_attach_chunk(*f_.tier, need, FnServe::host_available(), most, margin)) return false;
+    ck(cudaDeviceSynchronize());
+    f_.tier->complete(f_.tier->mark() + 1);
+    f_.tier_need = need;
+    const auto fit = tqllm::fit_tier_with_backoff(*f_.tier, need, f_.tier_limit, f_.tier_idle_attached,
+                                                  FnServe::host_available, try_pin, unpin, true, f_.tier_fixed,
+                                                  max_attach, margin, true);
+    if (fit.after > fit.before) {
+        uint64_t owned_experts = 0;
+        for (char o : f_.tier_owned) owned_experts += o ? uint64_t(f_.cp->config.experts) : 0;
+        int warmed = 0;
+        if (tqllm::flashnext::warm_host_tier(uint64_t(f_.tier->blocks()), owned_experts)) {
+            const int max_warm = max_attach == std::numeric_limits<int>::max()
+                ? 0
+                : std::max(1, f_.tier->chunk_block_count());
+            warmed = tqllm::warm_tier(*f_.tier, f_.tier_owned, f_.cp->config.experts, 64, max_warm);
+            f_.tier->complete(f_.tier->mark() + 1);
+        }
+        std::fprintf(stderr, "tqllm: host expert tier: idle attached chunks %d -> %d of %d (%d warmed, %.1f GB kept available)\n",
+                     fit.before, fit.after, f_.tier->chunks(), warmed, need / 1e9);
+    } else if (fit.after != fit.before) {
+        std::fprintf(stderr, "tqllm: host expert tier: chunks %d -> %d of %d (%.1f GB kept available)\n",
+                     fit.before, fit.after, f_.tier->chunks(), need / 1e9);
+    }
+    return fit.after != fit.before;
 }
 
 // One sequence with MTP: the decode graphs of a short chat (every verify width of the MTP window, both recurrent-buffer

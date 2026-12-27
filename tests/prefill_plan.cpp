@@ -670,6 +670,20 @@ int main() {
         expect(same, "slots of their own size: every plan counts exactly the staging its uploads need");
         expect(uniform, "one slot size: staging is the number of experts times their size");
     }
+    {   // grow_prefill_ring: no-op preserves metadata; growing waits for pre before reallocating and clears pre/ring state.
+        int ring_layer = 3, pre_layer = 4;
+        std::vector<char> pre_read{1, 0, 1}, ring_have{0, 1, 1};
+        std::vector<int> order;
+        const bool g0 = tqllm::grow_prefill_ring(1024, 1024, ring_layer, pre_layer, pre_read, ring_have,
+                                                 [&] { order.push_back(1); }, [&](size_t) { order.push_back(2); });
+        expect(!g0 && order.empty() && ring_layer == 3 && pre_layer == 4 && pre_read.size() == 3 && ring_have.size() == 3,
+               "grow_prefill_ring: sufficient capacity leaves ring and read-ahead metadata intact");
+        const bool g1 = tqllm::grow_prefill_ring(1024, 2048, ring_layer, pre_layer, pre_read, ring_have,
+                                                 [&] { order.push_back(1); }, [&](size_t) { order.push_back(2); });
+        expect(g1 && order == std::vector<int>({1, 2}) && ring_layer == -1 && pre_layer == -1 &&
+               pre_read.empty() && ring_have.empty(),
+               "grow_prefill_ring: growing waits for read-ahead first and invalidates pre_layer/pre_read/ring_layer/ring_have");
+    }
     std::printf(fails ? "PREFILL_PLAN FAIL\n" : "PREFILL_PLAN PASS\n");
     return fails ? 1 : 0;
 }
