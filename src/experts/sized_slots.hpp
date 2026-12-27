@@ -63,6 +63,10 @@ public:
     }
     // bytes of a bank of n slots: the sum over table(n)
     size_t bytes(int n) const { return bytes_.at(size_t(n)); }
+    // mean stored payload bytes per expert across all experts in this layer
+    size_t mean_bytes() const noexcept {
+        return size_.empty() ? 0u : std::max<size_t>(1u, bytes_.back() / size_.size());
+    }
     // the slots of a bank of n, largest first
     std::vector<Size> table(int n) const {
         if (n < 0 || n > experts_count()) throw std::invalid_argument("sized slots: slot count out of range");

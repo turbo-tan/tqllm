@@ -44,10 +44,20 @@ bool NemoChonkCuda::prepare_shared_a8(const Mat & anchor, const float * x_f32, i
 
 bool NemoChonkCuda::prepare_shared_a8(const Mat * const * ms, int count, uint8_t mask,
                                       const float * x_f32, int n, A8Act & out) {
-    if ((mask & (mask - 1u)) == 0u) return false;
-    for (int i = 0; i < count; ++i)
-        if (mask & (1u << i)) return prepare_shared_a8(*ms[i], x_f32, n, out);
-    return false;
+    if (!ms || count < 2) return false;
+    const int lim = std::min(count, 8);
+    const uint8_t valid = (lim == 8) ? uint8_t(0xFFu) : uint8_t((1u << lim) - 1u);
+    mask &= valid;
+    uint8_t present = 0u;
+    const Mat * anchor = nullptr;
+    for (int i = 0; i < lim; ++i) {
+        if ((mask & (1u << i)) && ms[i]) {
+            present |= uint8_t(1u << i);
+            if (!anchor) anchor = ms[i];
+        }
+    }
+    if ((present & (present - 1u)) == 0u || !anchor) return false;
+    return prepare_shared_a8(*anchor, x_f32, n, out);
 }
 
 void NemoChonkCuda::project_moe_pre(const NemoChonkLayer & w, const float * x_in, const __half * x_h, int n,
@@ -734,7 +744,7 @@ void NemoChonkCuda::run_trunk_layers(int n, int pos, bool is_prefill, bool save_
                     nemochonk_cuda::hc_write_inplace(streams_buf, y_buf, w.hc_ffn_mix, w.hc_ffn_write, H, n, s());
                 }
             };
-            if (use_layer_graphs && layer_graphs_enabled()) {
+            if (use_layer_graphs && layer_graphs_enabled() && layer_a8_dense_ws_fits(w, n)) {
                 auto & slot = decode_graphs.layer_graphs[size_t(li)][size_t(n - 1)].pre;
                 const auto key = DecodeGraphState::make_key(
                     save_verify ? DecodeGraphState::kLgSaveVerify : 0u, w.is_gdp ? nullptr : dsa_plan);
@@ -949,7 +959,8 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
                     if (sample) project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
                 };
                 if (!is_prefill && !capture && !ingest_mtp && sample && n == 1 && pos > 0 &&
-                    layer_graphs_enabled() && !graph_trace_on()) {
+                    layer_graphs_enabled() && !graph_trace_on() &&
+                    a8_dense_ws_fits(head, 1, a8_dense_ws, a8_dense_ws_bytes)) {
                     const auto hkey = DecodeGraphState::make_key(mtp.loaded ? DecodeGraphState::kLgMtpHOut : 0u);
                     (void)run_layer_graph(decode_graphs.head_graphs[0], hkey, 0u, emit_head, emit_head);
                 } else {
@@ -1002,7 +1013,8 @@ void NemoChonkCuda::forward_verify(const uint32_t * ids, int pos, int n, uint32_
                                                 mtp.loaded ? mtp.h_trunk_buf : nullptr);
                 project_head_rows(x_buf, head_h ? input_half : nullptr, scores, n);
             };
-            if (pos > 0 && n >= 1 && n <= kNemoChonkVerifyMax && layer_graphs_enabled() && !graph_trace_on()) {
+            if (pos > 0 && n >= 1 && n <= kNemoChonkVerifyMax && layer_graphs_enabled() && !graph_trace_on() &&
+                a8_dense_ws_fits(head, n, a8_dense_ws, a8_dense_ws_bytes)) {
                 const auto hkey = DecodeGraphState::make_key(
                     DecodeGraphState::kLgSaveVerify | (mtp.loaded ? DecodeGraphState::kLgMtpHOut : 0u));
                 (void)run_layer_graph(decode_graphs.head_graphs[size_t(n - 1)], hkey, 0u, emit_vhead, emit_vhead);

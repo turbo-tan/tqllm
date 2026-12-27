@@ -345,19 +345,8 @@ Ds41Cuda::~Ds41Cuda() {
     }
     if (host_tier) {
         (void) cudaDeviceSynchronize();
-        for (int k = host_tier->chunks() - 1; k >= 0; --k) {
-            if (char *m = host_tier->release_chunk_noexcept(k)) free_host_tier_chunk(k, m);
-        }
+        host_tier_release_all_noexcept(*host_tier, host_tier_chunks);
     }
-}
-
-char * Ds41Cuda::alloc_host_tier_chunk(int chunk_idx, size_t bytes, size_t reserve_b, bool allow_thp,
-                                       size_t avail_hint, size_t total_hint) noexcept {
-    return host_tier_chunks.alloc(chunk_idx, bytes, reserve_b, allow_thp, avail_hint, total_hint);
-}
-
-void Ds41Cuda::free_host_tier_chunk(int chunk_idx, char * ptr) noexcept {
-    host_tier_chunks.free(chunk_idx, ptr);
 }
 
 void Ds41Cuda::TiledExpertsGuard::set(bool v) {
@@ -1200,26 +1189,21 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
 void Ds41Cuda::finalize_a8_workspaces(const std::vector<const WeightFormat *> &exp_fmts) {
     const int H = cfg.hidden, F = cfg.ff_exp, K = cfg.n_experts_used;
     const int max_n = std::max(chunk, kDs41VerifyMax);
-    const int max_a = max_n * K;
+    const A8ExpertRoutes r_flat{nullptr, nullptr, nullptr, max_n, K};
     for (size_t ll = 0; ll < local.size() && ll < exp_fmts.size(); ++ll) {
         const WeightFormat *wf = exp_fmts[ll];
         if (!wf || !wf->has_expert_a8()) continue;
         if (ll < moe_a8_in_desc.size() && moe_a8_in_desc[ll].meta) {
             a8_shared_act_bytes = std::max(a8_shared_act_bytes, wf->a8_act_bytes(H, max_n));
         }
-        a8_exp_act_ws_bytes = std::max({a8_exp_act_ws_bytes,
-                                        2u * wf->a8_act_bytes(H, max_a),
-                                        wf->a8_act_bytes(F, max_a)});
-        const A8ExpertRoutes r_flat{nullptr, nullptr, nullptr, max_n, K};
-        a8_exp_extra_ws_bytes = std::max({a8_exp_extra_ws_bytes,
-                                          wf->expert_a8_extra_bytes(F, H, r_flat, /*paired=*/true),
-                                          wf->expert_a8_extra_bytes(H, F, r_flat, /*paired=*/false)});
+        const auto need = a8_expert_ws_need(wf, wf, H, F, r_flat, /*paired=*/true);
+        a8_exp_act_ws_bytes = std::max(a8_exp_act_ws_bytes, need.act);
+        a8_exp_extra_ws_bytes = std::max(a8_exp_extra_ws_bytes, need.extra);
     }
     // Dense A8 and routed expert A8 run sequentially on stream s(): unify into one buffer
     // [a8_exp_extra_ws | a8_exp_act_ws] aliased with a8_dense_ws.
     const size_t exp_act_off = (a8_exp_extra_ws_bytes + 15u) & ~size_t(15u);
-    const size_t exp_total = exp_act_off + a8_exp_act_ws_bytes;
-    a8_dense_ws_bytes = std::max(a8_dense_ws_bytes, exp_total);
+    a8_dense_ws_bytes = std::max(a8_dense_ws_bytes, exp_act_off + a8_exp_act_ws_bytes);
     if (a8_dense_ws_bytes > 0) a8_dense_ws = allocate(a8_dense_ws_bytes);
     if (a8_exp_extra_ws_bytes > 0) a8_exp_extra_ws = a8_dense_ws;
     if (a8_exp_act_ws_bytes > 0) a8_exp_act_ws = static_cast<char *>(a8_dense_ws) + exp_act_off;
@@ -1315,7 +1299,7 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         if (avail_now() < need) {
             const uint64_t detach_target = need + chunk_b;
             for (int k = host_tier->chunks() - 1; k >= 0 && avail_now() < detach_target; --k)
-                if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
+                if (host_tier->attached(k)) host_tier_chunks.free(k, host_tier->detach(k));
         }
         now = host_tier->attached_chunks();
     } else {
@@ -1342,16 +1326,10 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         stop_free_vram_b = att.stop_free_vram_b;
         now = host_tier->attached_chunks();
     }
-    const size_t min_class_blocks = size_t(std::max(32, 4 * cfg.n_experts_used));
-    bool class_ok = now >= host_tier_min_viable_chunks && size_t(host_tier->blocks()) >= host_tier_min_blocks;
-    for (size_t ll = 0; ll < layer_tier_per_chunk.size() && class_ok; ++ll) {
-        if (!layer_slot_bytes[ll]) continue;
-        if (!host_tier->has_layer(int(ll)) || host_tier->class_active_blocks(int(ll)) < int(min_class_blocks))
-            class_ok = false;
-    }
-    if (!class_ok) {
-        for (int k = host_tier->chunks() - 1; k >= 0; --k)
-            if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
+    const int min_class_blocks = std::max(32, 4 * cfg.n_experts_used);
+    if (now < host_tier_min_viable_chunks || size_t(std::max(0, host_tier->blocks())) < host_tier_min_blocks ||
+        !host_tier->layers_viable(min_class_blocks)) {
+        host_tier_detach_all(*host_tier, host_tier_chunks);
         host_tier_enabled_in_bank = false;
         host_tier_copy_back = false;
         host_tier_discard_pages->store(false, std::memory_order_relaxed);
@@ -1383,11 +1361,12 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         host_tier_target_chunks = now;
     }
     const size_t attached_bytes = size_t(now) * host_tier->chunk_bytes();
-    const Ds41HostTierMode mode = ds41_host_tier_mode(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
+    const auto cov = host_tier->effective_coverage(host_tier_total_experts_b, host_tier_vram_bank_b);
+    const Ds41HostTierMode mode = ds41_host_tier_mode(attached_bytes, cov.total_bytes, cov.vram_bytes);
     host_tier_copy_back = mode.copy_back;
     host_tier->set_frequency_admission(mode.scan_guard);
     host_tier_discard_pages->store(
-        ds41_host_tier_should_discard_pages(mode.partial_ram, attached_bytes, host_tier_total_experts_b,
+        ds41_host_tier_should_discard_pages(mode.partial_ram, attached_bytes, cov.total_bytes,
                                             host_tier_model_experts_b, host_ram_bytes(), model_exceeds_ram),
         std::memory_order_relaxed);
     bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/mode.copy_back,
@@ -1502,9 +1481,12 @@ void Ds41Cuda::plan_layer_major(size_t keep_free) {
     const int split_world = tp ? tp->world() : 1;
     const bool model_exceeds_ram =
         host_ram_bytes() > 0 && std::max(host_tier_model_experts_b, host_tier_model_total_b) > host_ram_bytes();
+    const size_t eff_total_b = host_tier
+        ? host_tier->effective_coverage(host_tier_total_experts_b, 0u).total_bytes
+        : host_tier_total_experts_b;
     const bool partial_or_big =
         model_exceeds_ram ||
-        (host_tier && ds41_host_tier_partial_ram(tier_bytes, host_tier_total_experts_b, 0u));
+        (host_tier && ds41_host_tier_partial_ram(tier_bytes, eff_total_b, 0u));
     const int max_win = ds41_prefill_window_limit(
         capacity, free_headroom, chunk, work_fn, cfg.n_experts, min_slots, tier_bytes, borrow_at_max,
         split_world, partial_or_big);

@@ -42,8 +42,7 @@ std::string class_name(const HostTierCpuLayerDesc & d) {
     if (d.widths.any())  // padded slots: the experts' widths count, not the slot size alone
         for (const auto & w : d.widths.up_down) s += '_' + std::to_string(w[0]) + '.' + std::to_string(w[1]);
     if (d.compact_sized && d.compact_sized->experts_count() > 0) {
-        const int ne = d.compact_sized->experts_count();
-        s += "_csz" + std::to_string(d.compact_sized->bytes(ne) / size_t(ne));
+        s += "_csz" + std::to_string(d.compact_sized->mean_bytes());
     }
     return s;
 }
@@ -230,8 +229,7 @@ HostTierSpeeds host_tier_speeds(SpeedStore & store, HostTierCpuExec * cpu, const
             t.pass_ms = v[0]; t.tok_ms = v[1]; t.vec_width = int(v[2]);
             size_t eff_b = l < slot_bytes.size() ? slot_bytes[l] : 0u;
             if (layers[l].compact_sized && layers[l].compact_sized->experts_count() > 0) {
-                const int ne = layers[l].compact_sized->experts_count();
-                eff_b = layers[l].compact_sized->bytes(ne) / size_t(ne);
+                eff_b = layers[l].compact_sized->mean_bytes();
             }
             if (t.valid() && eff_b) { sum += double(eff_b) / (t.estimate_ms(1) * 1.0e6); ++n; }
         }

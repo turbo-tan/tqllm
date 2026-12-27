@@ -490,12 +490,8 @@ void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, 
                 w.shared_up.mat.fmt && w.shared_up.mat.fmt->has_a8();
             if (reuse_a8) {
                 const A8Act sub_a8 = w.shared_gate.mat.fmt->a8_act_slice(*shared_a8, H, d);
-                const size_t g_ws = w.shared_gate.mat.fmt->a8_workspace_bytes(w.shared_gate.mat, nd, true);
-                const size_t u_ws = w.shared_up.mat.fmt->a8_workspace_bytes(w.shared_up.mat, nd, true);
-                w.shared_gate.mat.fmt->project_a8(w.shared_gate.mat, nullptr, g_buf, A8OutMode::F32, nd, e.s(),
-                                                  e.a8_ws_or_null(e.a8_dense_ws, e.a8_dense_ws_bytes, g_ws, e.s()), &sub_a8);
-                w.shared_up.mat.fmt->project_a8(w.shared_up.mat, nullptr, u_buf, A8OutMode::F32, nd, e.s(),
-                                                e.a8_ws_or_null(e.a8_dense_ws, e.a8_dense_ws_bytes, u_ws, e.s()), &sub_a8);
+                e.project(w.shared_gate.mat, nullptr, g_buf, nd, &sub_a8);
+                e.project(w.shared_up.mat, nullptr, u_buf, nd, &sub_a8);
             } else {
                 e.project_with_half_in(w.shared_gate.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, g_buf, nd);
                 e.project_with_half_in(w.shared_up.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, u_buf, nd);
@@ -528,12 +524,8 @@ void run_prefill_shared_expert_whole(Ds41Cuda &e, const Ds41Layer &w, int l, int
             for (int d = 0; d < total; d += a8_step) {
                 const int nd = std::min(a8_step, total - d);
                 const A8Act sub_a8 = w.shared_gate.mat.fmt->a8_act_slice(*shared_a8, H, d);
-                const size_t g_ws = w.shared_gate.mat.fmt->a8_workspace_bytes(w.shared_gate.mat, nd, true);
-                const size_t u_ws = w.shared_up.mat.fmt->a8_workspace_bytes(w.shared_up.mat, nd, true);
-                w.shared_gate.mat.fmt->project_a8(w.shared_gate.mat, nullptr, pf.q, A8OutMode::F32, nd, e.s(),
-                                                  e.a8_ws_or_null(e.a8_dense_ws, e.a8_dense_ws_bytes, g_ws, e.s()), &sub_a8);
-                w.shared_up.mat.fmt->project_a8(w.shared_up.mat, nullptr, pf.attended, A8OutMode::F32, nd, e.s(),
-                                                e.a8_ws_or_null(e.a8_dense_ws, e.a8_dense_ws_bytes, u_ws, e.s()), &sub_a8);
+                e.project(w.shared_gate.mat, nullptr, pf.q, nd, &sub_a8);
+                e.project(w.shared_up.mat, nullptr, pf.attended, nd, &sub_a8);
                 swiglu_clamp_rows(pf.q, pf.attended, pf.q, nd, sh_w, e.cfg.swiglu_clamp_shexp[l], e.s());
                 e.project(w.shared_down.mat, pf.q, whole_y + size_t(d) * size_t(H), nd);
             }
