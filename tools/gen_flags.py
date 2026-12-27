@@ -126,10 +126,10 @@ def used_names():
 
 
 def foreign_env_reads():
-    """getenv names in the engine (src/) outside the registry's TQLLM_* / TQFN_* names: switches nobody can find"""
+    """getenv / env_bool / env_int names in the engine (src/) outside the registry's TQLLM_* / TQFN_* names"""
     found = set()
     for p in list(ROOT.glob("src/**/*.[ch]pp")) + list(ROOT.glob("src/**/*.cu*")) + list(ROOT.glob("src/**/*.mm")) + list(ROOT.glob("src/**/*.h")):
-        for n in re.findall(r'getenv\(\s*"([A-Za-z0-9_]+)"', p.read_text(errors="ignore")):
+        for n in re.findall(r'\b(?:getenv|env_(?:bool|int))\(\s*"([A-Za-z0-9_]+)"', p.read_text(errors="ignore")):
             if not re.match(r"(TQLLM|TQFN)_", n):
                 found.add(f"{n} ({p.relative_to(ROOT)})")
     return found

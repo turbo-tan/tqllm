@@ -1,9 +1,10 @@
 #pragma once
 // Pure host helpers for parsing boolean and base-10 integer environment overrides (no CUDA).
 
-#include <cerrno>
+#include <charconv>
 #include <climits>
 #include <cstdlib>
+#include <system_error>
 
 namespace tqllm {
 
@@ -51,6 +52,27 @@ inline bool eq_ascii_ci(const char * begin, const char * end, const char * lower
     return p == end && *q == '\0';
 }
 
+// Uses _dupenv_s on Windows (avoids C4996 and static-buffer lifetime issues). On POSIX, callers must not race
+// std::getenv with concurrent setenv/unsetenv (read during startup or while the environment is immutable).
+template <typename T, typename Fn>
+inline T with_env_value(const char * name, T def, Fn && fn) {
+    if (!name || !*name) {
+        return def;
+    }
+#ifdef _WIN32
+    char * buf = nullptr;
+    if (_dupenv_s(&buf, nullptr, name) != 0 || !buf) {
+        std::free(buf);
+        return def;
+    }
+    const T result = fn(buf);
+    std::free(buf);
+    return result;
+#else
+    return fn(std::getenv(name));
+#endif
+}
+
 }  // namespace env_flags_detail
 
 inline bool parse_env_bool(const char * raw, bool def) {
@@ -78,28 +100,14 @@ inline bool parse_env_bool(const char * raw, bool def) {
     return def;
 }
 
-// Uses _dupenv_s on Windows (avoids C4996 and static-buffer lifetime issues). On POSIX, callers must not race
-// std::getenv with concurrent setenv/unsetenv (read during startup or while the environment is immutable).
 inline bool env_bool(const char * name, bool def) {
-    if (!name || !*name) {
-        return def;
-    }
-#ifdef _WIN32
-    char * buf = nullptr;
-    if (_dupenv_s(&buf, nullptr, name) != 0 || !buf) {
-        std::free(buf);
-        return def;
-    }
-    const bool result = parse_env_bool(buf, def);
-    std::free(buf);
-    return result;
-#else
-    return parse_env_bool(std::getenv(name), def);
-#endif
+    return env_flags_detail::with_env_value(name, def, [def](const char * raw) {
+        return parse_env_bool(raw, def);
+    });
 }
 
-// Parses a base-10 signed integer and clamps valid values to [lo, hi]. Returns def unclamped on invalid input,
-// inverted bounds (lo > hi), or long long overflow (ERANGE is treated as invalid rather than clamped).
+// Parses a base-10 signed integer with std::from_chars (never touches errno) and clamps valid values to [lo, hi].
+// Returns def unclamped on invalid input, inverted bounds (lo > hi), or long long overflow (treated as invalid).
 inline long long parse_env_int(const char * raw, long long def, long long lo = LLONG_MIN, long long hi = LLONG_MAX) {
     if (lo > hi || !raw) {
         return def;
@@ -110,20 +118,17 @@ inline long long parse_env_int(const char * raw, long long def, long long lo = L
     if (begin == end) {
         return def;
     }
-    const char * digits = begin;
-    if (*digits == '+' || *digits == '-') {
-        ++digits;
+    // std::from_chars rejects leading '+'; allow one only when directly followed by an ASCII digit.
+    const char * parse_begin = begin;
+    if (*parse_begin == '+') {
+        ++parse_begin;
+        if (parse_begin == end || !env_flags_detail::is_ascii_digit(*parse_begin)) {
+            return def;
+        }
     }
-    if (digits == end || !env_flags_detail::is_ascii_digit(*digits)) {
-        return def;
-    }
-    const int saved_errno = errno;
-    errno = 0;
-    char * parsed_end = nullptr;
-    const long long value = std::strtoll(begin, &parsed_end, 10);
-    const int parse_errno = errno;
-    errno = saved_errno;
-    if (parse_errno == ERANGE || parsed_end != end) {
+    long long value = 0;
+    const std::from_chars_result res = std::from_chars(parse_begin, end, value, 10);
+    if (res.ec != std::errc{} || res.ptr != end) {
         return def;
     }
     if (value < lo) {
@@ -136,21 +141,9 @@ inline long long parse_env_int(const char * raw, long long def, long long lo = L
 }
 
 inline long long env_int(const char * name, long long def, long long lo = LLONG_MIN, long long hi = LLONG_MAX) {
-    if (!name || !*name) {
-        return def;
-    }
-#ifdef _WIN32
-    char * buf = nullptr;
-    if (_dupenv_s(&buf, nullptr, name) != 0 || !buf) {
-        std::free(buf);
-        return def;
-    }
-    const long long result = parse_env_int(buf, def, lo, hi);
-    std::free(buf);
-    return result;
-#else
-    return parse_env_int(std::getenv(name), def, lo, hi);
-#endif
+    return env_flags_detail::with_env_value(name, def, [def, lo, hi](const char * raw) {
+        return parse_env_int(raw, def, lo, hi);
+    });
 }
 
 }  // namespace tqllm

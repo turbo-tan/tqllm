@@ -125,6 +125,7 @@ static void int_valid_and_boundaries() {
         {"  -12\t\r\n", -12},
         {"\n\r\t+99 ", 99},
         {"9223372036854775807", LLONG_MAX},
+        {"+9223372036854775807", LLONG_MAX},
         {"9223372036854775807 ", LLONG_MAX},
         {"-9223372036854775808", LLONG_MIN},
         {" -9223372036854775808\t", LLONG_MIN},
@@ -155,9 +156,11 @@ static void int_invalid_and_overflow() {
         "",
         "   \t\r\n  ",
         "+",
+        "+ ",
         "-",
         "+ 1",
         "- 1",
+        "+-1",
         "++1",
         "--1",
         "0x10",
@@ -188,16 +191,33 @@ static void int_invalid_and_overflow() {
 // parse_env_int preserves the caller's errno across valid, invalid, and overflowing parses.
 static void int_preserves_errno() {
     errno = EDOM;
-    check(parse_env_int("42", -1) == 42, "errno valid parse value");
-    check(errno == EDOM, "errno preserved on valid parse");
+    {
+        const long long v = parse_env_int("42", -1);
+        const int err = errno;
+        check(v == 42, "errno valid parse value");
+        check(err == EDOM, "errno preserved on valid parse");
+    }
     errno = EDOM;
-    check(parse_env_int("9223372036854775808", -1) == -1, "errno overflow fallback");
-    check(errno == EDOM, "errno preserved on overflow");
+    {
+        const long long v = parse_env_int("9223372036854775808", -1);
+        const int err = errno;
+        check(v == -1, "errno overflow fallback");
+        check(err == EDOM, "errno preserved on overflow");
+    }
     errno = 0;
-    check(parse_env_int("9223372036854775808", -1) == -1 && errno == 0, "errno=0 preserved on overflow");
+    {
+        const long long v = parse_env_int("9223372036854775808", -1);
+        const int err = errno;
+        check(v == -1, "errno=0 overflow fallback");
+        check(err == 0, "errno=0 preserved on overflow");
+    }
     errno = EDOM;
-    check(parse_env_int("bad", -1) == -1, "errno invalid fallback");
-    check(errno == EDOM, "errno preserved on invalid parse");
+    {
+        const long long v = parse_env_int("bad", -1);
+        const int err = errno;
+        check(v == -1, "errno invalid fallback");
+        check(err == EDOM, "errno preserved on invalid parse");
+    }
 }
 
 // Live env_bool covers unset, empty, falsy override when def=true, truthy, invalid, and null/empty var name.

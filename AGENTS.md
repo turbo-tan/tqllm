@@ -191,7 +191,8 @@ the NOTICE or presents tqLLM's work as its own is declined: no merge, no listing
     `retired`; `tools/gen_flags.py` regenerates `docs/FLAGS.md` and `src/core/flags_gen.hpp`), diagnostics go behind
     `TQLLM_DEBUG=<key>` (`config/debug_keys.yaml`), and a removed name moves to `config/flags_removed.yaml`.
     Never use bare `std::getenv(...) != nullptr` for boolean switches (`FOO=0` must return `false`, and `FOO=""` must
-    preserve `def`); use `tqllm::env_bool` / `tqllm::env_int` (`src/core/env_flags.hpp`) for fallback parsing.
+    preserve the default); use `tqllm::env_bool` / `tqllm::env_int` (`src/core/env_flags.hpp`) for environment lookups,
+    or `tqllm::parse_env_bool` / `tqllm::parse_env_int` in pure headers (rule 17) that must not call `std::getenv`.
 17. A bug gets a unit test that fails on the old code and passes on the new one, next to the closest existing test.
     Put the decision in a pure function (as `decode_rules.hpp`, `prefill_plan.hpp`) so a CPU test can reach it. A test
     that fails only sometimes is a bug, not a pass.
@@ -208,13 +209,13 @@ the NOTICE or presents tqLLM's work as its own is declined: no merge, no listing
       would need a switch per model, the models do not share it; share the smaller piece that is really equal.
     - Attention kernels stay separate per K/V layout. No part is widened for a user that does not exist yet.
 20. **Small, single-purpose pull requests.** Keep each pull request to one logical change (target <= ~400 net LOC and
-    <= ~6 production files). Split pure helper extraction or refactors from behavior changes. Keep source files under
-    1,950 lines (headroom below the 2,000-line lint cap in `tools/check_tree.py`). Run an independent adversarial diff
-    review before pushing.
-21. **C++ and CUDA safety invariants.** Keep zero process-global mutable static state across `Engine` / `Checkpoint`
-    instances or `--np > 1` slots. Use RAII or transactional wrappers for GPU handles and scratch allocations. Never
-    allocate device memory or synchronize the host inside CUDA graph capture, and use checked or saturating arithmetic
-    on memory plans. Factor decisions into pure CUDA-free host headers with CPU unit tests first.
+    <= ~6 production files). Split pure helper extraction or refactors from behavior changes; a new shared runtime part
+    still follows "Changing a shared part" below (move its first two users, or move one and name the second, in the same
+    or directly following PR). Keep source files under 1,950 lines (headroom below the 2,000-line lint cap in
+    `tools/check_tree.py`). Run an independent adversarial diff review before pushing.
+21. **C++ and CUDA safety invariants.** Keep zero process-global mutable static state across `Engine` instances or
+    `--np > 1` slots. Use RAII or transactional wrappers for GPU handles and scratch allocations. Never allocate device
+    memory or synchronize the host inside CUDA graph capture, and use checked or saturating arithmetic on memory plans.
 
 ### Changing a shared part
 
