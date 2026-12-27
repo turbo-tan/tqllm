@@ -13,13 +13,29 @@ using namespace fitq2_test;
 
 void test_dense_codes_and_shapes() {
     std::printf("-- test_dense_codes_and_shapes --\n");
-    struct Case { uint32_t type; uint8_t code; int rows; int cols; bool rot_out; std::vector<int> ns; };
+    struct Case { uint32_t type; uint8_t code; int rows; int cols; bool rot_in; bool rot_out; std::vector<int> ns; };
     const std::vector<Case> cases = {
-        {GGML_FITQ2_FQ3P5, 3, 256, 256, true, {1, 4, 8, 9, 32, 40}},
-        {GGML_FITQ2_FQ5,   5, 256, 2048, true, {1, 8, 17}},
-        {GGML_FITQ2_FQ5,   5, 128, 22528, true, {1, 3, 12}},   // cols > 8192 (dense w2)
-        {GGML_FITQ2_FQ6,   kFitqCodeFq6, 256, 4096, true, {1, 8, 33}}, // small-M splits=8 on n<=8
-        {GGML_FITQ2_FQ6,   kFitqCodeFq6, 384, 512, false, {1, 5, 35}}, // rot_out == 1 (output.weight)
+        {GGML_FITQ2_FQ0P5,  kFitqCodeFq0p5,  128, 256,  true,  true,  {1, 4, 8, 9, 33}},
+        {GGML_FITQ2_FQ0P75, kFitqCodeFq0p75, 128, 256,  true,  false, {1, 4, 8, 9, 33}},
+        {GGML_FITQ2_FQ1,    kFitqCodeFq1,    128, 256,  true,  true,  {1, 4, 8, 9, 33}},
+        {GGML_FITQ2_FQ1P25, kFitqCodeFq1p25, 128, 256,  true,  true,  {1, 4, 8, 9, 33}},
+        {GGML_FITQ2_FQ1P5,  kFitqCodeFq1p5,  128, 256,  true,  false, {1, 4, 8, 9, 33}},
+        {GGML_FITQ2_FQ1P75, kFitqCodeFq1p75, 128, 256,  true,  true,  {1, 4, 8, 9, 33}},
+        {GGML_FITQ2_FQ2,    kFitqCodeFq2,    128, 256,  true,  true,  {1, 4, 8, 9, 33}},
+        {GGML_FITQ2_FQ2P5,  kFitqCodeFq2p5,  128, 256,  true,  false, {1, 4, 8, 9, 33}},
+        {GGML_FITQ2_FQ3,    kFitqCodeFq3,    128, 256,  true,  true,  {1, 4, 8, 9, 33}},
+        {GGML_FITQ2_FQ3P5,  kFitqCodeFq3p5,  256, 256,  true,  true,  {1, 4, 8, 9, 32, 40}},
+        {GGML_FITQ2_FQ4,    kFitqCodeFq4,    128, 256,  true,  true,  {1, 4, 8, 9, 33}},
+        {GGML_FITQ2_FQ4P5,  kFitqCodeFq4p5,  128, 256,  true,  false, {1, 4, 8, 9, 33}},
+        {GGML_FITQ2_FQ5,    kFitqCodeFq5,    256, 2048, true,  true,  {1, 8, 17}},
+        {GGML_FITQ2_FQ5,    kFitqCodeFq5,    128, 22528,true,  true,  {1, 3, 12}},   // cols > 8192 (dense w2)
+        {GGML_FITQ2_FQ5P5,  kFitqCodeFq5p5,  128, 256,  true,  true,  {1, 4, 8, 9, 33}},
+        {GGML_FITQ2_FQ6,    kFitqCodeFq6,    256, 4096, true,  true,  {1, 8, 33}},   // small-M splits=8 on n<=8
+        {GGML_FITQ2_FQ6,    kFitqCodeFq6,    384, 512,  true,  false, {1, 5, 35}},   // rot_out == 1 (output.weight)
+        {GGML_FITQ2_PLAIN8, kFitqCodePlain8, 256, 2048, false, false, {1, 4, 8, 9, 33}}, // rot_in=1, rot_out=1 (wo_a)
+        {GGML_FITQ2_PLAIN8, kFitqCodePlain8, 256, 512,  false, true,  {1, 4, 8, 9, 33}}, // rot_in=1, rot_out=128
+        {GGML_FITQ2_PLAIN8, kFitqCodePlain8, 256, 512,  true,  false, {1, 4, 8, 9, 33}}, // rot_in=128, rot_out=1
+        {GGML_FITQ2_PLAIN8, kFitqCodePlain8, 256, 512,  true,  true,  {1, 4, 8, 9, 33}}, // rot_in=128, rot_out=128
     };
 
     uint32_t seed = 100u;
@@ -27,7 +43,7 @@ void test_dense_codes_and_shapes() {
         const auto * fmt = weight_format(tc.type);
         check(fmt != nullptr && fmt->has_a8(), "FITQ2 dense format registered with A8");
         check(fmt->max_exact_cols() == 8 && fmt->max_batch_cols() == 8, "FITQ2 max_exact/batch_cols == 8");
-        const auto raw = make_v2_payload(tc.code, tc.rows, tc.cols, tc.rot_out, false, seed++);
+        const auto raw = make_v2_payload(tc.code, tc.rows, tc.cols, tc.rot_out, false, seed++, nullptr, tc.rot_in);
         OwnedPool pool;
         const Mat m = fmt->load(raw, tc.rows, tc.cols, pool.uploader(), nullptr);
 
@@ -172,6 +188,17 @@ void test_shared_act_multichunk_and_cuda_graph() {
     const auto key_b = fmt->a8_input_key(raw_b.data(), raw_b.size());
     check(!key_a.empty() && key_a == key_b, "shared FITQ2 a8_input_key must match");
     check((uint8_t(key_a[0]) & 0x80u) != 0u, "FITQ2 a8_input_key must carry v2 tag bit");
+
+    // Verify plain8 a8_input_key: rot_in=128 matches packed with same signs; rot_in=1 has distinct key.
+    {
+        const auto * p8f = weight_format(GGML_FITQ2_PLAIN8);
+        const auto p8_r128 = make_v2_payload(kFitqCodePlain8, rows, cols, false, false, 510u, &shared_signs, true);
+        const auto p8_r1 = make_v2_payload(kFitqCodePlain8, rows, cols, false, false, 511u, nullptr, false);
+        const auto kp8_128 = p8f->a8_input_key(p8_r128.data(), p8_r128.size());
+        const auto kp8_1 = p8f->a8_input_key(p8_r1.data(), p8_r1.size());
+        check(kp8_128 == key_a && !kp8_1.empty() && kp8_1 != key_a,
+              "plain8 a8_input_key shares with packed at rot_in=128 and is distinct at rot_in=1");
+    }
 
     OwnedPool pool;
     const Mat ma = fmt->load(raw_a, rows, cols, pool.uploader(), nullptr);
@@ -705,13 +732,16 @@ void test_decode_fused_norot_and_splitk() {
     OwnedPool dpool;
     auto dup = dpool.uploader();
 
-    // 1. Dense fused mma8 (splits=1, rot_out=1): bit-exact vs unfused mma8 + epilogue across codes {3,5,8},
-    //    n in {1, 2, 4, 7, 8}, all 4 A8OutModes, unaligned outputs with sentinel guards, and CUDA graphs
-    //    (both shared_act zero-ws AND unshared explicit-ws with +1B unaligned workspace + lm_head >16384 shape)!
-    for (const auto & [code, gguf_type] : std::vector<std::pair<uint8_t, uint32_t>>{
-             {3u, GGML_FITQ2_FQ3P5}, {5u, GGML_FITQ2_FQ5}, {kFitqCodeFq6, GGML_FITQ2_FQ6}}) {
+    // 1. Dense fused mma8 (splits=1, rot_out=1): bit-exact vs unfused mma8 + epilogue across fq3p5/fq5/fq6 + plain8
+    //    (both rot_in=1 and rot_in=128), n in {1, 2, 4, 7, 8}, all 4 A8OutModes, unaligned outputs with sentinel guards,
+    //    and CUDA graphs (both shared_act zero-ws AND unshared explicit-ws with +1B unaligned workspace + lm_head >16384)!
+    for (const auto & [code, gguf_type, rot_in] : std::vector<std::tuple<uint8_t, uint32_t, bool>>{
+             {kFitqCodeFq3p5, GGML_FITQ2_FQ3P5, true}, {kFitqCodeFq5, GGML_FITQ2_FQ5, true},
+             {kFitqCodeFq6, GGML_FITQ2_FQ6, true}, {kFitqCodePlain8, GGML_FITQ2_PLAIN8, false},
+             {kFitqCodePlain8, GGML_FITQ2_PLAIN8, true}}) {
         const int rows = 256, cols = 512;  // cols < 2048 -> v2_split_k == 1
-        const auto raw = make_v2_payload(code, rows, cols, /*rot_out=*/false, false, 4100u + code);
+        const auto raw = make_v2_payload(code, rows, cols, /*rot_out=*/false, false,
+                                         4100u + code + (rot_in ? 0u : 50u), nullptr, rot_in);
         const auto * fmt = weight_format(gguf_type);
         const Mat m = fmt->load(raw, rows, cols, dup, nullptr);
         check(fmt->a8_workspace_bytes(m, 8, true) == 0u, "rot_out=1 splits=1 shared_act workspace == 0");
@@ -722,7 +752,9 @@ void test_decode_fused_norot_and_splitk() {
         const A8Act sh = fmt->a8_act_view(dact.p, cols, 8);
         fmt->act_a8(m, dx.p, 8, cols, sh, nullptr);
         DevBuf<float> dacc(size_t(8) * rows);
-        const V2Mma mma = (code == 3u) ? v2_mma_fq3p5 : (code == 5u ? v2_mma_fq5 : v2_mma_fq6);
+        const V2Mma mma = (code == kFitqCodeFq3p5) ? v2_mma_fq3p5
+                        : (code == kFitqCodeFq5 ? v2_mma_fq5
+                        : (code == kFitqCodeFq6 ? v2_mma_fq6 : v2_mma_plain8));
 
         for (int n : {1, 2, 4, 7, 8}) {
             for (A8OutMode mode : {A8OutMode::F32, A8OutMode::BF16, A8OutMode::BF16AsF32, A8OutMode::F16FromBf16}) {
@@ -959,9 +991,65 @@ void test_negative_contracts() {
     const auto * efmt = weight_format(GGML_FITQ2_EXPS);
     OwnedPool pool;
 
-    auto bad = make_v2_payload(5, 128, 128, true, false, 1111u);
+    auto bad = make_v2_payload(kFitqCodeFq5, 128, 128, true, false, 1111u);
     bad[0] = 'X';
     expect_throw([&] { (void) fmt->load(bad, 128, 128, pool.uploader(), nullptr); }, "bad magic");
+
+    // Malformed F32 s_row (NaN, +0, -0, +Inf, -Inf, +subnormal, -subnormal) must be rejected before GPU upload,
+    // while valid negative normal F32 scales (-1.0f, |s| >= 2^-126 per FORMAT.md s1.2 rule 9) must succeed and match CPU.
+    for (const auto & [gtype, code, rot_in] : std::vector<std::tuple<uint32_t, uint8_t, bool>>{
+             {GGML_FITQ2_PLAIN8, kFitqCodePlain8, false},
+             {GGML_FITQ2_PLAIN8, kFitqCodePlain8, true},
+             {GGML_FITQ2_FQ5, kFitqCodeFq5, true}}) {
+        const auto * dfmt = weight_format(gtype);
+        const auto base = make_v2_payload(code, 128, 128, false, false, 1118u + code, nullptr, rot_in);
+        const size_t sc_off = sizeof(FitqMat) + (rot_in ? size_t(128 / 8) : 0u);
+        for (uint32_t bad_bits : {0x7FC00000u, 0x00000000u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x00000047u, 0x80000047u}) {
+            auto corrupt = base;
+            std::memcpy(corrupt.data() + sc_off + 4u * 7u, &bad_bits, 4u);
+            expect_throw([&] { (void) dfmt->load(corrupt, 128, 128, pool.uploader(), nullptr); },
+                         "invalid F32 s_row rejected by GPU loader");
+        }
+        auto signed_raw = base;
+        const uint32_t neg_one = 0xBF800000u;  // -1.0f (valid finite normal)
+        std::memcpy(signed_raw.data() + sc_off + 4u * 7u, &neg_one, 4u);
+        const Mat sm = dfmt->load(signed_raw, 128, 128, pool.uploader(), nullptr);
+        const auto sx = make_inputs(128, 1, 1190u + code);
+        DevBuf<float> dsx(128), dsy(128);
+        dsx.put(sx);
+        dfmt->project_a8(sm, dsx.p, dsy.p, A8OutMode::F32, 1, nullptr);
+        ck(cudaDeviceSynchronize());
+        const auto sy = dsy.get(128);
+        std::vector<float> sref(128);
+        fitq2_a8_block128_matvec(signed_raw, sx.data(), sref.data(), 128, 128);
+        for (int r = 0; r < 128; ++r) {
+            check(std::fabs(sy[r] - sref[r]) <= 5e-4f, "valid negative normal F32 s_row GPU/CPU parity");
+        }
+    }
+
+    // Expert-slot F32 s_row validation parity across load(), validate_expert_slot(), and load_into().
+    {
+        const auto exp_base = make_v2_payload(kFitqCodeFq2, 128, 128, true, true, 1199u);
+        const size_t sc_off = sizeof(FitqMat) + size_t(128 / 8);
+        alignas(16) std::vector<char> exp_dst(exp_base.size(), 0);
+        Mat exp_out{};
+        for (uint32_t bad_bits : {0x7FC00000u, 0x00000000u, 0x80000000u, 0x7F800000u, 0x00000047u, 0x80000047u}) {
+            auto corrupt = exp_base;
+            std::memcpy(corrupt.data() + sc_off + 4u * 3u, &bad_bits, 4u);
+            expect_throw([&] { (void) efmt->load(corrupt, 128, 128, pool.uploader(), nullptr); },
+                         "expert load rejects invalid F32 s_row");
+            expect_throw([&] { efmt->validate_expert_slot(corrupt.data(), corrupt.size(), 128, 128); },
+                         "validate_expert_slot rejects invalid F32 s_row");
+            check(!efmt->load_into(corrupt.data(), corrupt.size(), 128, 128, exp_dst.data(), exp_dst.size(), nullptr, 0, exp_out),
+                  "expert load_into returns false on invalid F32 s_row");
+        }
+        auto signed_exp = exp_base;
+        const uint32_t neg_one = 0xBF800000u;
+        std::memcpy(signed_exp.data() + sc_off + 4u * 3u, &neg_one, 4u);
+        efmt->validate_expert_slot(signed_exp.data(), signed_exp.size(), 128, 128);
+        check(efmt->load_into(signed_exp.data(), signed_exp.size(), 128, 128, exp_dst.data(), exp_dst.size(), nullptr, 0, exp_out),
+              "expert load_into accepts valid negative normal F32 s_row");
+    }
 
     // Reject v1-flagged payload under GGML_FITQ2_FQ5 host dequant.
     auto v1_flag = make_v2_payload(5, 128, 128, true, false, 1112u);
@@ -1066,18 +1154,21 @@ void test_fused_clamped_relu_sqr_parity() {
         check(any_nz, std::string(msg) + " (all zeros)");
     };
 
-    // 1. Dense project_a8_clamped_relu_sqr across fq3p5/fq5/fq6, rot_out={true,false}, decode (n=1,5) + prefill32 (n=16) + wide128 (n=64,133),
-    //    unaligned scalar (!in_vec) input, all-zero warp skip, edge IEEE-754 inputs, BF16 output mode, and CUDA graph capture.
-    const struct { uint32_t gguf; uint8_t code; int rows; int cols; bool rot_out; } dcases[] = {
-        {GGML_FITQ2_FQ3P5, 3, 256, 256, true},
-        {GGML_FITQ2_FQ5,   5, 256, 512, false},
-        {GGML_FITQ2_FQ6,   kFitqCodeFq6, 128, 384, true},
+    // 1. Dense project_a8_clamped_relu_sqr across fq3p5/fq5/fq6 + plain8 (rot_in=false/true), rot_out={true,false},
+    //    decode (n=1,5) + prefill32 (n=16) + wide128 (n=64,133), unaligned scalar (!in_vec) input, all-zero warp skip,
+    //    edge IEEE-754 inputs, BF16 output mode, and CUDA graph capture.
+    const struct { uint32_t gguf; uint8_t code; int rows; int cols; bool rot_in; bool rot_out; } dcases[] = {
+        {GGML_FITQ2_FQ3P5,  kFitqCodeFq3p5,  256, 256, true,  true},
+        {GGML_FITQ2_FQ5,    kFitqCodeFq5,    256, 512, true,  false},
+        {GGML_FITQ2_FQ6,    kFitqCodeFq6,    128, 384, true,  true},
+        {GGML_FITQ2_PLAIN8, kFitqCodePlain8, 128, 256, false, false},
+        {GGML_FITQ2_PLAIN8, kFitqCodePlain8, 128, 256, true,  true},
     };
     uint32_t seed = 6100u;
     for (const auto & dc : dcases) {
         const auto * fmt = weight_format(dc.gguf);
         check(fmt != nullptr, "FITQ2 dense format registered");
-        const auto raw = make_v2_payload(dc.code, dc.rows, dc.cols, dc.rot_out, false, seed++);
+        const auto raw = make_v2_payload(dc.code, dc.rows, dc.cols, dc.rot_out, false, seed++, nullptr, dc.rot_in);
         const Mat m = fmt->load(raw, dc.rows, dc.cols, up, nullptr);
         for (int n : {1, 5, 16, 64, 133}) {
             auto xh = make_inputs(dc.cols, n, seed++);

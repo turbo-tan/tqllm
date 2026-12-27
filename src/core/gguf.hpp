@@ -76,11 +76,19 @@ enum GgmlType : uint32_t {
     GGML_FITQ_T2 = 351, GGML_FITQ_T2P5 = 352, GGML_FITQ_T3 = 353, GGML_FITQ_T3P5 = 354,
     GGML_FITQ_T4 = 355, GGML_FITQ_T5 = 356, GGML_FITQ_T6 = 357, GGML_FITQ_PLAIN8 = 358,
     GGML_FITQ_INT8ROW = 359, GGML_FITQ_PACKEDROW = 360,
-    // FITQ 2.0 weight formats (361 for expert banks, 362-364 for dense matrices: input-major, F32 s_row, Block-128 A8).
+    // FITQ 2.0 weight formats (361 for expert banks, 362-377 for dense matrices: input-major packed fq0p5..fq6
+    // and row-major plain8, F32 s_row, Block-128 A8).
     GGML_FITQ2_EXPS = 361,
     GGML_FITQ2_FQ3P5 = 362, GGML_FITQ2_FQ5 = 363, GGML_FITQ2_FQ6 = 364,
+    GGML_FITQ2_PLAIN8 = 365,
+    GGML_FITQ2_FQ0P5 = 366, GGML_FITQ2_FQ0P75 = 367, GGML_FITQ2_FQ1 = 368,
+    GGML_FITQ2_FQ1P25 = 369, GGML_FITQ2_FQ1P5 = 370, GGML_FITQ2_FQ1P75 = 371,
+    GGML_FITQ2_FQ2 = 372, GGML_FITQ2_FQ2P5 = 373, GGML_FITQ2_FQ3 = 374,
+    GGML_FITQ2_FQ4 = 375, GGML_FITQ2_FQ4P5 = 376, GGML_FITQ2_FQ5P5 = 377,
 };
-inline bool gguf_is_fitq2(uint32_t t) { return t >= GGML_FITQ2_EXPS && t <= GGML_FITQ2_FQ6; }
+inline bool gguf_is_fitq2(uint32_t t) { return t >= GGML_FITQ2_EXPS && t <= GGML_FITQ2_FQ5P5; }
+inline bool gguf_is_fitq2_dense(uint32_t t) { return t >= GGML_FITQ2_FQ3P5 && t <= GGML_FITQ2_FQ5P5; }
+inline bool gguf_is_fitq_internal(uint32_t t) { return t >= GGML_FITQ_EXPS && t <= GGML_FITQ2_FQ5P5; }
 inline bool gguf_fnt_mix(uint32_t t) { return t >= GGML_FNT4X && t <= GGML_FNT7X; }
 inline bool gguf_fnt_g512(uint32_t t) { return (t >= GGML_FNT4G512 && t <= GGML_FNT7G512) || (t >= GGML_FNT8G512 && t <= GGML_FNT3G512); }
 inline bool gguf_is_fnt(uint32_t t) { return t >= GGML_FNT4 && t <= GGML_FNT3; }  // 330 .. 346, no gaps

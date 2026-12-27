@@ -37,20 +37,38 @@ void test_wide128_dense_and_grouped_parity() {
 
     // 1. Dense 128-col fused kernel (tokens >= 64): starts with COLD CUDA graph capture (before any eager
     //    wide128 launch on this device) to prove v2_set_dyn_smem_once is capture-safe, then checks nb==1
-    //    (cols=128) and odd nb==3 (cols=384) plus d_cols=1024 across all 3 codes, rot_out=false/true,
-    //    all 4 A8OutModes (aligned & +1 elem unaligned), odd tails {64..193}, and non-16B act.q fallback.
-    const struct { GgmlType type; uint8_t code; bool rot_out; } d_cases[] = {
-        {GGML_FITQ2_FQ3P5, 3u, true},
-        {GGML_FITQ2_FQ5,   5u, false},
-        {GGML_FITQ2_FQ6,   kFitqCodeFq6, true},
+    //    (cols=128) and odd nb==3 (cols=384) across all 15 packed codes + all 4 plain8 (rot_in, rot_out)
+    //    combos, plus d_cols=1024, all 4 A8OutModes (aligned & +1 elem unaligned), odd tails, and non-16B act.q.
+    const struct { GgmlType type; uint8_t code; bool rot_in; bool rot_out; } d_cases[] = {
+        {GGML_FITQ2_FQ0P5,  kFitqCodeFq0p5,  true,  true},
+        {GGML_FITQ2_FQ0P75, kFitqCodeFq0p75, true,  false},
+        {GGML_FITQ2_FQ1,    kFitqCodeFq1,    true,  true},
+        {GGML_FITQ2_FQ1P25, kFitqCodeFq1p25, true,  false},
+        {GGML_FITQ2_FQ1P5,  kFitqCodeFq1p5,  true,  true},
+        {GGML_FITQ2_FQ1P75, kFitqCodeFq1p75, true,  true},
+        {GGML_FITQ2_FQ2,    kFitqCodeFq2,    true,  false},
+        {GGML_FITQ2_FQ2P5,  kFitqCodeFq2p5,  true,  true},
+        {GGML_FITQ2_FQ3,    kFitqCodeFq3,    true,  true},
+        {GGML_FITQ2_FQ3P5,  kFitqCodeFq3p5,  true,  true},
+        {GGML_FITQ2_FQ4,    kFitqCodeFq4,    true,  false},
+        {GGML_FITQ2_FQ4P5,  kFitqCodeFq4p5,  true,  true},
+        {GGML_FITQ2_FQ5,    kFitqCodeFq5,    true,  false},
+        {GGML_FITQ2_FQ5P5,  kFitqCodeFq5p5,  true,  true},
+        {GGML_FITQ2_FQ6,    kFitqCodeFq6,    true,  true},
+        {GGML_FITQ2_PLAIN8, kFitqCodePlain8, false, false},
+        {GGML_FITQ2_PLAIN8, kFitqCodePlain8, false, true},
+        {GGML_FITQ2_PLAIN8, kFitqCodePlain8, true,  false},
+        {GGML_FITQ2_PLAIN8, kFitqCodePlain8, true,  true},
     };
     const int d_rows = 256, d_cols = 1024;
     for (const auto & dc : d_cases) {
         const auto * fmt = weight_format(dc.type);
+        const bool full_sweep = (dc.code == kFitqCodeFq3p5 || dc.code == kFitqCodeFq5 || dc.code == kFitqCodeFq6 ||
+                                 (dc.code == kFitqCodePlain8 && dc.rot_in == dc.rot_out));
         // Cold-start CUDA graph capture on nb==1 (cols=128) BEFORE any eager wide128 launch for this Code.
         {
             const int c1 = 128, n1 = 129;
-            const auto raw1 = make_v2_payload(dc.code, d_rows, c1, dc.rot_out, false, 2900u + dc.code);
+            const auto raw1 = make_v2_payload(dc.code, d_rows, c1, dc.rot_out, false, 2900u + dc.code + (dc.rot_in ? 0u : 50u), nullptr, dc.rot_in);
             const Mat m1 = fmt->load(raw1, d_rows, c1, up, nullptr);
             const auto x1 = make_inputs(c1, n1, 2950u + dc.code);
             DevBuf<float> dx1(x1.size()), dy_gr(size_t(n1) * d_rows), dy_ref(size_t(n1) * d_rows);
@@ -69,7 +87,7 @@ void test_wide128_dense_and_grouped_parity() {
         // Odd nb==3 (cols=384) check so final K-block executes from pipeline stage cur==0.
         {
             const int c3 = 384, n3 = 65;
-            const auto raw3 = make_v2_payload(dc.code, d_rows, c3, dc.rot_out, false, 2960u + dc.code);
+            const auto raw3 = make_v2_payload(dc.code, d_rows, c3, dc.rot_out, false, 2960u + dc.code + (dc.rot_in ? 0u : 50u), nullptr, dc.rot_in);
             const Mat m3 = fmt->load(raw3, d_rows, c3, up, nullptr);
             const auto x3 = make_inputs(c3, n3, 2970u + dc.code);
             DevBuf<float> dx3(x3.size()), dy_w(size_t(n3) * d_rows), dy_r(size_t(n3) * d_rows);
@@ -82,8 +100,9 @@ void test_wide128_dense_and_grouped_parity() {
             ck(cudaDeviceSynchronize());
             check_bitwise_eq<float>(dy_w.get(), dy_r.get(), "wide128 dense odd nb=3 mismatch");
         }
+        if (!full_sweep) continue;
 
-        const auto raw = make_v2_payload(dc.code, d_rows, d_cols, dc.rot_out, false, 3000u + dc.code);
+        const auto raw = make_v2_payload(dc.code, d_rows, d_cols, dc.rot_out, false, 3000u + dc.code + (dc.rot_in ? 0u : 50u), nullptr, dc.rot_in);
         const Mat m = fmt->load(raw, d_rows, d_cols, up, nullptr);
         for (int n : {64, 65, 97, 127, 128, 129, 193}) {
             const auto x = make_inputs(d_cols, n, 3100u + uint32_t(dc.code * 32 + n));
@@ -158,21 +177,25 @@ void test_wide128_dense_and_grouped_parity() {
               v2_plan_grouped_mode(st_wide, hidden / 128, true) == V2GroupedMode::Wide128,
               "wide128 test fixture must select V2GroupedMode::Wide128");
     }
-    for (uint8_t code : {uint8_t(3), uint8_t(5), uint8_t(kFitqCodeFq6)}) {
-        const bool rot_out = (code != 5);
+    // Mixed 15-code banks (code == 0 sentinel) exercise V2RuntimeTileDecoder across all 15 codes (across g/u/d).
+    constexpr size_t kNumCodes = std::size(kAllV2PackedCodes);
+    for (uint8_t code : {kFitqCodeFq3p5, kFitqCodeFq5, kFitqCodeFq6, uint8_t(0)}) {
+        const bool rot_out = (code != kFitqCodeFq5);
         std::vector<uint8_t> signs(size_t(hidden / 8), uint8_t(0x69u ^ code));
-        std::vector<char> g0_raw, g_cat, u_cat, d_cat;
-        size_t sb_g = 0, sb_u = 0, sb_d = 0;
+        std::vector<std::vector<char>> grs(slots), urs(slots), drs(slots);
         for (int s = 0; s < slots; ++s) {
-            const auto gr = make_v2_payload(code, ff, hidden, rot_out, true, 3200u + uint32_t(code * 32 + s * 3), &signs);
-            const auto ur = make_v2_payload(code, ff, hidden, !rot_out, true, 3200u + uint32_t(code * 32 + s * 3 + 1), &signs);
-            const auto dr = make_v2_payload(code, hidden, ff, rot_out, true, 3200u + uint32_t(code * 32 + s * 3 + 2));
-            if (s == 0) g0_raw = gr;
-            sb_g = gr.size(); sb_u = ur.size(); sb_d = dr.size();
-            g_cat.insert(g_cat.end(), gr.begin(), gr.end());
-            u_cat.insert(u_cat.end(), ur.begin(), ur.end());
-            d_cat.insert(d_cat.end(), dr.begin(), dr.end());
+            const uint8_t cg = code ? code : kAllV2PackedCodes[size_t(s) % kNumCodes];
+            const uint8_t cu = code ? code : kAllV2PackedCodes[size_t(s + 5) % kNumCodes];
+            const uint8_t cd = code ? code : kAllV2PackedCodes[size_t(s + 10) % kNumCodes];
+            grs[s] = make_v2_payload(cg, ff, hidden, rot_out, true, 3200u + uint32_t(code * 32 + s * 3), &signs);
+            urs[s] = make_v2_payload(cu, ff, hidden, !rot_out, true, 3200u + uint32_t(code * 32 + s * 3 + 1), &signs);
+            drs[s] = make_v2_payload(cd, hidden, ff, rot_out, true, 3200u + uint32_t(code * 32 + s * 3 + 2));
         }
+        size_t sb_g = 0, sb_u = 0, sb_d = 0;
+        const auto g0_raw = grs[0];
+        const auto g_cat = pack_padded_v2_bank(grs, sb_g);
+        const auto u_cat = pack_padded_v2_bank(urs, sb_u);
+        const auto d_cat = pack_padded_v2_bank(drs, sb_d);
         const Mat gb{up(g_cat.data(), g_cat.size()), GGML_FITQ2_EXPS, ff * slots, hidden, nullptr, efmt, nullptr, uint32_t(sb_g)};
         const Mat ub{up(u_cat.data(), u_cat.size()), GGML_FITQ2_EXPS, ff * slots, hidden, nullptr, efmt, nullptr, uint32_t(sb_u)};
         const Mat db{up(d_cat.data(), d_cat.size()), GGML_FITQ2_EXPS, hidden * slots, ff, nullptr, efmt, nullptr, uint32_t(sb_d)};
@@ -292,7 +315,12 @@ void test_hybrid_grouped_and_smem_fallback() {
     OwnedPool pool;
     auto up = pool.uploader();
     const auto * efmt = weight_format(GGML_FITQ2_EXPS);
-    const bool native_wide_exp = tqllm::has_mma_m16n8() && tqllm_dev::smem_optin() >= 68608u;
+    const bool native_wide_exp =
+#if defined(TQLLM_SM70_EMULATE)
+        false;
+#else
+        tqllm::has_mma_m16n8() && tqllm_dev::smem_optin() >= 68608u;
+#endif
 
     // 1. Genuine V2GroupedMode::Hybrid (rows=7168 -> 56 row blocks, 25 slots [not %4] hitting narrow-only
     //    1..32 and 33..64 (1 or 2 narrow tiles), wide-only (65, 128, 193), split wide+1n {129, 145, 160, 257, 260}

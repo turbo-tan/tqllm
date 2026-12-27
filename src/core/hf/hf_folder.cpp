@@ -623,6 +623,7 @@ struct HfFolder::ShardMaps {
             read_file_range(shards[sl.s_row.shard], sl.s_row.begin, sl.s_row.bytes, dst + sr_off, false, "fitq2 s_row");
             read_file_range(shards[sl.streams.shard], sl.streams.begin, slen, dst + st_off, drop_pages, "fitq2 streams");
         }
+        fitq::validate_fitq2_f32_scales({dst, dst_bytes}, hdr, "hf: FITQ2");
         std::memcpy(dst, &hdr, sizeof(hdr));
     }
 

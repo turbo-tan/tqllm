@@ -1030,9 +1030,11 @@ int main() {
         check(!cpu_miss_supports_type(307) && !cpu_miss_supports_type(308) && !cpu_miss_supports_type(330) && !cpu_miss_supports_type(334) && !cpu_miss_supports_type(341) &&
               !cpu_miss_supports_type(342) && !cpu_miss_supports_type(343) && !cpu_miss_supports_type(346) &&
               !cpu_miss_supports_type(350) && !cpu_miss_supports_type(358) && !cpu_miss_auto_type(350, true) &&
-              !cpu_miss_supports_type(361) && !cpu_miss_supports_type(362) && !cpu_miss_supports_type(363) && !cpu_miss_supports_type(364) &&
               !cpu_miss_auto_type(361, true) && !cpu_miss_supports_type(-1),
               "CpuMissPool excludes TQT2/TQT3/FNT/FITQ/FITQ2 types");
+        for (int t = 361; t <= 377; ++t) {
+            check(!cpu_miss_supports_type(t), "CpuMissPool excludes all internal FITQ2 types (361..377)");
+        }
         check(cpu_miss_threads(8, false, 32, false, true, false, false, false) == 0,
               "unsupported trunk format: CPU miss pool stays off even with TQFN_CPU_MISS=8");
         check(cpu_miss_threads(-1, false, 32, false, true, false, false, true, false) == 0,

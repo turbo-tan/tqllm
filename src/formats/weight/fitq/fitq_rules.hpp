@@ -125,13 +125,12 @@ struct V2MmaPlan {
     int splits = 1;
 };
 
-constexpr V2MmaPlan plan_v2_dense_mma(int rows, int cols, int n) {
+constexpr V2MmaPlan plan_v2_dense_mma(int rows, int cols, int n, bool plain8 = false) {
     V2MmaPlan p{};
     if (rows <= 0 || cols <= 0 || n <= 0) return p;
     p.tile = prefill_tile(n);
-    const int max_cap = n <= 8 ? 8 : kV2PrefillMaxCap;
-    p.cap = n < max_cap ? n : max_cap;
-    p.splits = v2_split_k(cols, rows, n);
+    p.cap = n < kV2PrefillMaxCap ? n : kV2PrefillMaxCap;
+    p.splits = plain8 ? 1 : v2_split_k(cols, rows, n);
     return p;
 }
 
@@ -219,9 +218,9 @@ constexpr V2GroupedMode v2_plan_grouped_mode(const V2GroupedTileStats & st, int 
 }
 
 constexpr size_t v2_exact_workspace_bytes(int rows, int cols, int n, bool has_shared_act,
-                                          uint32_t layout = (7u << 8)) {
+                                          uint32_t layout = (7u << 8), bool plain8 = false) {
     if (rows <= 0 || cols <= 0 || n <= 0) return 0;
-    const auto p = plan_v2_dense_mma(rows, cols, n);
+    const auto p = plan_v2_dense_mma(rows, cols, n, plain8);
     const size_t act_b = has_shared_act ? 0 : fitq2_act_buf_bytes(cols, p.cap);
     const size_t acc_b = v2_plan_uses_fused(p, layout)
         ? 0
@@ -233,10 +232,10 @@ constexpr size_t v2_exact_workspace_bytes(int rows, int cols, int n, bool has_sh
 // Monotonic upper bound over 1..n tokens so a caller reserving once for max_tokens
 // never under-allocates when v2_split_k() jumps at tokens <= 8.
 constexpr size_t v2_dense_workspace_bytes(int rows, int cols, int n, bool has_shared_act,
-                                          uint32_t layout = (7u << 8)) {
-    const size_t own = v2_exact_workspace_bytes(rows, cols, n, has_shared_act, layout);
+                                          uint32_t layout = (7u << 8), bool plain8 = false) {
+    const size_t own = v2_exact_workspace_bytes(rows, cols, n, has_shared_act, layout, plain8);
     if (n <= 8) return own;
-    const size_t at8 = v2_exact_workspace_bytes(rows, cols, 8, has_shared_act, layout);
+    const size_t at8 = v2_exact_workspace_bytes(rows, cols, 8, has_shared_act, layout, plain8);
     return own > at8 ? own : at8;
 }
 

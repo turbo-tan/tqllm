@@ -76,11 +76,13 @@ __device__ __forceinline__ void v2_activate_block128(
     }
     float v[4];
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        v[i] = __fmul_rn(__bfloat162float(__float2bfloat16_rn(r[i])), kV2Gain128);
+    for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(__float2bfloat16_rn(r[i]));
+    if (signs) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = __fmul_rn(v[i], kV2Gain128);
+        v2_apply_signs4(v, signs, c0);
+        fwht_warp_128(v[0], v[1], v[2], v[3], lane);
     }
-    v2_apply_signs4(v, signs, c0);
-    fwht_warp_128(v[0], v[1], v[2], v[3], lane);
 
     float peak = fmaxf(1e-8f, fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
     #pragma unroll

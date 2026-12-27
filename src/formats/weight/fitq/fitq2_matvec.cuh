@@ -6,7 +6,7 @@
 
 namespace tqllm::fitq {
 
-// Decode / small-batch Block-128 MMA kernel for FITQ 2.0 (fq3p5/fq5/fq6).
+// Decode / small-batch Block-128 MMA kernel for FITQ 2.0 (all 15 packed codes fq0p5..fq6).
 // 128 threads = 1 row-tile (16 output rows) x 4 K-warps per CTA (8 CTAs/SM at <= 64 regs, 2 KiB SMEM);
 // each K-warp owns whole 128-blocks and software-pipelines weight loads via v2_mma_k_loop.
 // When FusedNoRotOut is true (splits == 1 && rot_out == 1, e.g. lm_head fq6), folds unit * s_row in-place
@@ -121,22 +121,7 @@ __global__ void __launch_bounds__(256, 4) fitq2_mma32_fused_k(
         m, act, V2OffsetRowMap{token0}, tok_count,
         block_row0 + int(warp) * 16, warp, lane, smem, acc);
     v2_transpose_acc32_to_smem(acc, tok_count, warp, lane, smem);
-
-    const auto & h = *static_cast<const FitqSlot *>(m.meta);
-    const bool has_rot_out = h.rot_out_log2 != 0u;
-    const float gain = has_rot_out ? kV2Gain128 : 1.f;
-    const int r0 = block_row0 + (int(lane) << 2);
-    const float4 sc = *reinterpret_cast<const float4 *>(static_cast<const float *>(m.aux) + r0);
-
-    const int c_iters = (tok_count + 7) >> 3;
-    for (int it = 0; it < c_iters; ++it) {
-        const int c = (it << 3) + int(warp);
-        if (c >= tok_count) break;
-        const float4 d4 = *reinterpret_cast<const float4 *>(smem.dots + c * kV2PrefillSmemStride + (int(lane) << 2));
-        float v[4];
-        v2_finish_block128(h, d4, sc, has_rot_out, gain, r0, int(lane), v);
-        v2_store_dense_out4(out, size_t(token0 + c) * size_t(m.rows) + size_t(r0), v, mode);
-    }
+    v2_dense_epilogue32(m, token0, block_row0, tok_count, warp, lane, smem, out, mode);
 }
 
 // Cooperative 2-stage pipelined 128-column x 128-row prefill Block-128 MMA + epilogue kernel
@@ -182,19 +167,22 @@ void launch_v2_mma(const Mat & m, A8Act act, int tokens, int tile, int splits, f
         const dim3 grid(m.rows >> 4, gy, splits);
         if (splits == 1 && (m.layout >> 8) == 0u && !accum) {
             if (!out || !m.meta || !m.aux) throw std::invalid_argument("FITQ2 mma8: fused out/meta/aux must be non-null");
-            tqllm_dev::prefer_l1(reinterpret_cast<const void *>(fitq2_mma8_k<Code, true>), 128);
+            static tqllm_dev::PerDevice l1_fused;
+            v2_prefer_l1_once(l1_fused, reinterpret_cast<const void *>(fitq2_mma8_k<Code, true>), 128);
             fitq2_mma8_k<Code, true><<<grid, 128, 0, s>>>(m, act, tokens, nullptr, out, mode);
         } else {
             if (!accum) throw std::invalid_argument("FITQ2 mma8: accum must be non-null");
-            tqllm_dev::prefer_l1(reinterpret_cast<const void *>(fitq2_mma8_k<Code, false>), 128);
+            static tqllm_dev::PerDevice l1_split;
+            v2_prefer_l1_once(l1_split, reinterpret_cast<const void *>(fitq2_mma8_k<Code, false>), 128);
             fitq2_mma8_k<Code, false><<<grid, 128, 0, s>>>(m, act, tokens, accum, nullptr, mode);
         }
     } else if (tile == 32 && splits == 1) {
-        if (!out) throw std::invalid_argument("FITQ2 mma32: out must be non-null");
+        if (!out || !m.meta || !m.aux) throw std::invalid_argument("FITQ2 mma32: out/meta/aux must be non-null");
         const int gy = m.rows >> 7;
         if (gy > kMaxGridY) throw std::invalid_argument("FITQ2 mma32: row count exceeds gridDim.y");
         constexpr size_t kWideSmem = sizeof(V2Prefill128Smem);
-        if (v2_use_dense_wide128(tokens, tqllm::has_mma_m16n8()) && tqllm_dev::smem_optin() >= kWideSmem) {
+        if (v2_host_allow_wide128() && v2_use_dense_wide128(tokens, tqllm::has_mma_m16n8()) &&
+            tqllm_dev::smem_optin() >= kWideSmem) {
             static tqllm_dev::PerDevice wide_optin;
             v2_set_dyn_smem_once(wide_optin, fitq2_mma128_fused_k<Code>, kWideSmem, "fitq2_mma128_fused_k");
             const dim3 grid((tokens + kV2Prefill128Cols - 1) / kV2Prefill128Cols, gy, 1);
