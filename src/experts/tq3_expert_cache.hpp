@@ -165,11 +165,11 @@ public:
                                               int max_promote = 1, bool require_in_tier = false,
                                               std::vector<int> * async_promote = nullptr,
                                               float * async_promote_gain = nullptr);
-    // True when `layer` can run non-blocking background VRAM promotions on the cache's low-priority drip stream.
-    // Deterministic placement (NemoChonk; the first call turns it on): async copies count as landed only after the epoch
-    // that issued them (one det_tick per routed-MoE call), then the host waits for them, so residency never depends on
-    // DMA timing.
+    // Deterministic placement (NemoChonk): async copies count as landed only after the epoch that issued them
+    // (one det_tick per routed-MoE call), then the host waits for them, so residency never depends on DMA timing.
+    void set_deterministic(bool on) noexcept;
     void det_tick();
+    // True when `layer` can run non-blocking background VRAM promotions on the cache's low-priority drip stream.
     bool can_promote_async(int layer) const;
     struct AsyncPromoteItem {
         int layer = -1;

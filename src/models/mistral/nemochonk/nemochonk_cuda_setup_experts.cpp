@@ -650,6 +650,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         (!bank_budget_explicit && (dsa_kv.lazy() || dsa_ik_kv.lazy())) ? (budget + max_layer_bank_b) : budget;
     bank = std::make_unique<MixedExpertCache>(n_local_moe, cfg.n_expert, cfg.moe_latent_dim, max_ff_exp,
                                               max_slots, cache_budget, source, s());
+    bank->set_deterministic(true);
     if (std::any_of(moe_ff.begin(), moe_ff.end(), [&](int f) { return f != max_ff_exp; })) {
         bank->set_layer_ff(moe_ff);
     }

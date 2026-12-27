@@ -1220,7 +1220,9 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
                     const float sc = s.policy.blended(layer, id);
                     if (recent_heat >= 1.2f && sc > thresh) cands.push_back({sc, id});
                 }
-                std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+                std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) {
+                    return a.first != b.first ? a.first > b.first : a.second < b.second;
+                });
                 const bool use_async = (async_promote && async_capable);
                 std::vector<int> & dst = use_async ? *async_promote : promote;
                 for (size_t i = 0; i < cands.size() && int(dst.size()) < max_promote; ++i)
@@ -1280,6 +1282,10 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
         }
     }
     return promote;
+}
+
+void MixedExpertCache::set_deterministic(bool on) noexcept {
+    state_->det = on;
 }
 
 void MixedExpertCache::det_tick() {
