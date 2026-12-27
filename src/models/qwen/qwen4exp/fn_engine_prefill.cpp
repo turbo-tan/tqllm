@@ -51,7 +51,10 @@ void FlashNextEngine::refill_borrowed(bool before_catchup, bool try_lent) {
     trim_default_mempool();
     lap("pool trim");
     const size_t sc_keep = tqllm::flashnext::bank_tier_keep_bytes(true, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter);
-    const size_t keep_free = tqllm::refill_keep_free_bytes(f_.cp->run.small_card, sc_keep, before_catchup ? S().plan_catchup_bytes_ : 0);
+    const size_t mtp_pending = before_catchup ? 0 : pending_mtp_reserve(f_.mtp_cache.get(), f_.cp->config.layers, f_.mtp_bank_bytes);
+    const size_t keep_free = tqllm::prefill_add_sat(
+        tqllm::refill_keep_free_bytes(f_.cp->run.small_card, sc_keep, before_catchup ? S().plan_catchup_bytes_ : 0),
+        mtp_pending);
     if (all > 0 && !f_.drafter && !f_.cp->run.small_card && slots_.size() == 1 && f_.slots >= f_.cp->config.experts &&
         f_.cp->verify_head_bytes() > 0 && all < size_t(f_.cp->config.layers)) {
         const size_t held_layers = size_t(f_.cp->config.layers) - all;
@@ -1753,8 +1756,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             ~BuildKeep() { if (c) c->set_build_keep(0); }
         } build_keep{e - b < kTurnShort && S().ledger_ && S().ledger_->state() == tqllm::BankLedger::State::Borrowed ? f_.cache.get() : nullptr};
         if (build_keep.c)
-            build_keep.c->set_build_keep(tqllm::flashnext::bank_tier_keep_bytes(
-                f_.cp->run.small_card, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter));
+            build_keep.c->set_build_keep(tqllm::prefill_add_sat(
+                tqllm::flashnext::bank_tier_keep_bytes(
+                    f_.cp->run.small_card, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter),
+                pending_mtp_reserve(f_.mtp_cache.get(), f_.cp->config.layers, f_.mtp_bank_bytes)));
         auto & dm = *S().model_;  // a kept state inside this chunk is taken while its layers run (prefill_layer)
         struct DflCapReset {
             DecodeModel & m; __nv_bfloat16 * restore_out;

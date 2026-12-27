@@ -329,10 +329,36 @@ inline std::vector<tqllm::flashnext::HostGatherOom> & host_gather_oom() {
     static std::vector<tqllm::flashnext::HostGatherOom> e;
     return e;
 }
+inline std::vector<uint64_t> & host_gather_cache_epochs() {
+    static std::vector<uint64_t> e;
+    return e;
+}
+inline bool host_gather_epoch_ok(int layer, uint64_t kv_epoch) {
+    const auto & e = host_gather_cache_epochs();
+    return layer >= 0 && size_t(layer) < e.size() && e[size_t(layer)] == kv_epoch;
+}
+inline void host_gather_mark_reset(int layer, uint64_t kv_epoch) {
+    if (layer < 0) return;
+    auto & e = host_gather_cache_epochs();
+    if (size_t(layer) >= e.size()) e.resize(size_t(layer) + 1, UINT64_MAX);
+    e[size_t(layer)] = kv_epoch;
+}
+inline void reset_host_gather_cache(const Checkpoint & cp, int layer, const void * keys, cudaStream_t stream) {
+    if (auto & g = host_gather(layer)) {
+        g->reset_cache(keys, stream);
+        host_gather_mark_reset(layer, cp.rt.kv_epoch);
+    }
+}
+template <class Cache>
+inline size_t pending_mtp_reserve(const Cache * mc, int layer, size_t mtp_bank_bytes) noexcept {
+    return tqllm::flashnext::mtp_pending_reserve_bytes(
+        mc != nullptr, mc && mc->bank_ready(layer), mc && mc->has_layout(layer), mtp_bank_bytes);
+}
 inline bool release_host_gathers() {
     bool had = false;
     ck(cudaDeviceSynchronize());
     for (auto & g : host_gathers()) { had |= bool(g); g.reset(); }
+    for (auto & e : host_gather_cache_epochs()) e = UINT64_MAX;
     had |= tqllm_cuda::QsaGather::shrink_shared(0) > 0;
     return had;
 }
@@ -491,6 +517,7 @@ inline void make_host_gather(const Checkpoint & checkpoint, int layer,
     try {
         gather = std::make_unique<tqllm_cuda::QsaGather>(max_cells, k_row, v_row, cache_rows,
                                                          shared_ready ? decode_rows : init_rows, shared);  // the MTP layer's keeps its own
+        host_gather_mark_reset(layer, checkpoint.rt.kv_epoch);  // ctor clears tag_ to empty (-1)
     } catch (const std::runtime_error & e) {
         if (!std::strstr(e.what(), "out of memory")) throw;
         (void)cudaGetLastError();
@@ -775,16 +802,22 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                     if (cs == cudaStreamCaptureStatusNone)
                         make_host_gather(checkpoint, sl, max_slice, need_cells);
                 }
-                if (want_gather && host_gather(sl) &&
-                    (d_pos ? tqllm::flashnext::qsa_gather_dpos_ready(host_gather(sl)->scratch_cells(), need_cells,
-                                                                     host_gather(sl)->scratch_rows(), nb, sel.width)
-                           : ensure_host_gather_scratch(checkpoint, sl, *host_gather(sl), need_cells, max_slice))) {
-                    static std::vector<uint64_t> epochs;
-                    if (size_t(sl) >= epochs.size()) epochs.resize(size_t(sl) + 1, 0);
-                    auto & gather = host_gather(sl);
-                    const int written_from = epochs[size_t(sl)] == checkpoint.rt.kv_epoch ? pos : 0;  // a new request: the cache starts empty
-                    if (!d_pos && epochs[size_t(sl)] != checkpoint.rt.kv_epoch) gather->reset_cache(carry->k->p, nullptr);
-                    epochs[size_t(sl)] = checkpoint.rt.kv_epoch;
+                auto & gather_ref = host_gather(sl);
+                bool epoch_ok = want_gather && gather_ref && host_gather_epoch_ok(sl, checkpoint.rt.kv_epoch);
+                const int written_from = epoch_ok ? pos : 0;  // a new request: the cache starts empty
+                if (!d_pos && want_gather && gather_ref && !epoch_ok) {
+                    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                    cudaStreamIsCapturing(cudaStreamPerThread, &cs);
+                    if (cs == cudaStreamCaptureStatusNone) {
+                        reset_host_gather_cache(checkpoint, sl, carry->k->p, nullptr);
+                        epoch_ok = true;
+                    }
+                }
+                if (want_gather && gather_ref &&
+                    (d_pos ? tqllm::flashnext::qsa_gather_dpos_ready(gather_ref->scratch_cells(), need_cells,
+                                                                     gather_ref->scratch_rows(), nb, sel.width, epoch_ok)
+                           : ensure_host_gather_scratch(checkpoint, sl, *gather_ref, need_cells, max_slice))) {
+                    auto & gather = gather_ref;
                     const int host_cells = std::max(carry->k->host_rows(k_row_bytes), carry->v->host_rows(v_row_bytes));
                     if (nb < 32) {
                         gather->run(sel.positions, sel.valid, nb, sel.width, (d_pos ? d_pos_max : pos) + (d_par ? n : (q0 + 1)),

@@ -150,10 +150,18 @@ inline bool qsa_gather_growth_fits(size_t free_bytes, size_t row_bytes, int cur_
         return false;
     return row_bytes > 0 && free_bytes >= need && free_bytes - need >= keep_bytes;
 }
-// Whether an existing gather's pre-allocated cells and scratch rows can serve a d_pos (graph-capture) call without allocating.
-inline bool qsa_gather_dpos_ready(int scratch_cells, int need_cells, int scratch_rows, int nb, int width) noexcept {
-    return nb > 0 && width > 0 && need_cells > 0 && scratch_cells >= need_cells &&
+// Whether an existing gather's pre-allocated cells, scratch rows, and validated cache epoch can serve a d_pos
+// (graph-capture) call without allocating or reading stale cache tags.
+inline bool qsa_gather_dpos_ready(int scratch_cells, int need_cells, int scratch_rows, int nb, int width,
+                                  bool epoch_ok) noexcept {
+    return epoch_ok && nb > 0 && width > 0 && need_cells > 0 && scratch_cells >= need_cells &&
            int64_t(scratch_rows) >= int64_t(nb) * int64_t(width);
+}
+// Headroom reserved for an enabled MTP bank that has not yet been restored so trunk refills and short-piece bank builds
+// do not claim its VRAM first (#538). Returns 0 when MTP is absent, already ready, or has no layout.
+inline size_t mtp_pending_reserve_bytes(bool enabled, bool ready, bool has_layout, size_t mtp_bank_bytes) noexcept {
+    if (!enabled || ready || !has_layout || !mtp_bank_bytes) return 0;
+    return prefill_add_sat(mtp_bank_bytes, kExpertBankMaxPadding);
 }
 // Keep threshold passed to qsa_gather_mtp_action so shrinking/releasing gathers honors both the gather reserve and
 // can_refill_lent_bytes's spare + kExpertBankMaxPadding requirement.

@@ -257,13 +257,20 @@ int main() {
               qsa_host_gather_max_cells(0, 0) == 2 * kFullStepMaxN &&
               qsa_host_gather_need_cells(100, 17, 16) == 132 &&
               qsa_host_gather_need_cells(100, 1, 95) == 195 &&
-              !qsa_gather_dpos_ready(1024, 2048, decode_rows, 16, 2051) &&
-              !qsa_gather_dpos_ready(2048, 2048, 0, 16, 2051) &&
-              !qsa_gather_dpos_ready(2048, 2048, 16, 16, 2051) &&
-              qsa_gather_dpos_ready(2048, 2048, decode_rows, 16, 2051) &&
-              !qsa_gather_dpos_ready(2048, 2048, decode_rows, 17, 2051) &&
-              !qsa_gather_dpos_ready(2048, 2048, decode_rows, 0, 2051) &&
-              !qsa_gather_dpos_ready(2048, 0, decode_rows, 16, 2051) &&
+              !qsa_gather_dpos_ready(1024, 2048, decode_rows, 16, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 2048, 0, 16, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 2048, 16, 16, 2051, true) &&
+              qsa_gather_dpos_ready(2048, 2048, decode_rows, 16, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 2048, decode_rows, 16, 2051, false) &&
+              !qsa_gather_dpos_ready(2048, 2048, decode_rows, 17, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 2048, decode_rows, 0, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 0, decode_rows, 16, 2051, true) &&
+              mtp_pending_reserve_bytes(true, false, true, mb(104)) == mb(104) + tqllm::kExpertBankMaxPadding &&
+              mtp_pending_reserve_bytes(false, false, true, mb(104)) == 0 &&
+              mtp_pending_reserve_bytes(true, true, true, mb(104)) == 0 &&
+              mtp_pending_reserve_bytes(true, false, false, mb(104)) == 0 &&
+              mtp_pending_reserve_bytes(true, false, true, 0) == 0 &&
+              mtp_pending_reserve_bytes(true, false, true, SIZE_MAX) == SIZE_MAX &&
               qsa_gather_growth_fits(sc_keep + size_t(2048) * 8, row_bytes, 1024, 2048, decode_rows, decode_rows, sc_keep) &&
               !qsa_gather_growth_fits(sc_keep + size_t(2048) * 8 - 1, row_bytes, 1024, 2048, decode_rows, decode_rows, sc_keep) &&
               qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8), row_bytes, 2048, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
