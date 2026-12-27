@@ -1742,7 +1742,7 @@ inline constexpr double kDs41SuperSubMsPerTok = 0.008;
 inline constexpr double kDs41SuperSharedMsPerTok = 0.0007;
 
 inline double ds41_super_admit_rem_gpu_ms(int n_moe, int first_moe_nw, bool has_shared_expert) noexcept {
-    const int rem_tok = std::max(0, n_moe - std::max(0, first_moe_nw));
+    const int rem_tok = std::max(0, std::max(0, n_moe) - std::max(0, first_moe_nw));
     const double sub_ms = kDs41SuperSubMsPerTok * double(rem_tok);
     const double sh_ms = has_shared_expert ? (kDs41SuperSharedMsPerTok * double(std::max(0, n_moe))) : 0.0;
     return sub_ms + sh_ms;
@@ -1751,7 +1751,7 @@ inline double ds41_super_admit_rem_gpu_ms(int n_moe, int first_moe_nw, bool has_
 // Deterministic sub-window index at which super-prefill waits on `first_moe_wi`'s router D2H and
 // kicks background HostTier admission (after queueing sub-window `first_moe_wi + 1` on the stream).
 inline constexpr int ds41_super_admit_trigger_wi(int first_moe_wi, int n_subs) noexcept {
-    if (first_moe_wi < 0 || first_moe_wi + 1 >= n_subs) return -1;
+    if (first_moe_wi < 0 || n_subs <= 1 || first_moe_wi >= n_subs - 1) return -1;
     return first_moe_wi + 1;
 }
 
@@ -1759,6 +1759,8 @@ inline constexpr int ds41_super_admit_trigger_wi(int first_moe_wi, int n_subs) n
 // without polling ReadPool completion (`host_tier_read_into_done()`). Spreads RAM waves evenly ahead
 // of each NVMe wave so admission/eviction order and wave execution never vary with drive latency.
 inline std::vector<uint8_t> ds41_plan_pipe_waves(size_t n_nvme, size_t n_scr) {
+    if (n_nvme > std::numeric_limits<size_t>::max() - n_scr)
+        throw std::length_error("ds41_plan_pipe_waves: wave count overflow");
     std::vector<uint8_t> plan(n_nvme + n_scr, 0u);
     if (n_nvme == 0u) return plan;
     const size_t q = n_scr / n_nvme;

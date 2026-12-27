@@ -345,7 +345,7 @@ struct MixedExpertCache::State {
     // det (turned on by det_tick): an async copy (bank ready, drip flight, tier epoch) counts as landed only once the logical epoch
     // that issued it has ended (det_tick, one per routed-MoE call), and then the host waits for it. Without this the
     // residency the next placement reads depends on whether a DMA happened to finish, i.e. on wall-clock timing.
-    bool det = false; uint64_t det_epoch = 1;
+    bool det = false; uint64_t det_epoch = 1; uint64_t det_tier_lag = 0;
     // true when the copy recorded on `ev` in epoch `rec_epoch` counts as complete now (blocks in det mode once `lag`
     // epochs have ended since the record; a larger lag gives the copy stream time to pass it, so the wait is free)
     bool copy_landed(cudaEvent_t ev, uint64_t rec_epoch, uint64_t lag = 1) const {
@@ -530,7 +530,8 @@ struct MixedExpertCache::State {
             // Tier epochs only gate host-block reuse (completion is conservative), so in det mode they land one decode
             // step (one epoch per routed-MoE layer) after their record: by then the copy stream is long past them and
             // the host never stalls on a DMA that the previous layer queued behind GPU work.
-            if (!copy_landed(tier_evs.front().ev, tier_evs.front().epoch, uint64_t(std::max(1, layers)))) break;
+            const uint64_t tier_lag = det_tier_lag > 0 ? det_tier_lag : uint64_t(std::max(1, layers));
+            if (!copy_landed(tier_evs.front().ev, tier_evs.front().epoch, tier_lag)) break;
             tier->complete(tier_evs.front().mark + 1);
             tier_spare_evs.push_back(tier_evs.front().ev);
             tier_evs.pop_front();

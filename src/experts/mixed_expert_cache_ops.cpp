@@ -1290,8 +1290,9 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
     return promote;
 }
 
-void MixedExpertCache::set_deterministic(bool on) noexcept {
+void MixedExpertCache::set_deterministic(bool on, uint64_t tier_lag) noexcept {
     state_->det = on;
+    state_->det_tier_lag = tier_lag;
 }
 
 void MixedExpertCache::det_tick() {

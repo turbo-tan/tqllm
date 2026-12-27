@@ -71,17 +71,22 @@ class SuperPrefillTest(unittest.TestCase):
         self.assertIn("ds41_super_admit_trigger_wi(", sp_src)
 
         pf_src = (DS41 / "ds41_cuda_prefill.cpp").read_text()
-        self.assertNotIn("drip_bw_bpus =", pf_src)
+        for fname in ("ds41_cuda_prefill.cpp", "ds41_cuda_prefill_moe.cpp", "ds41_cuda_super_prefill.cpp",
+                      "ds41_cuda_forward.cpp", "ds41_cuda.cpp"):
+            self.assertNotIn("drip_bw_bpus =", (DS41 / fname).read_text(), msg=fname)
         self.assertNotIn("cudaEventQuery(drip_t1", pf_src)
 
         load_src = (DS41 / "ds41_cuda_load.cpp").read_text()
-        self.assertIn("bank->set_deterministic(true);", load_src)
+        self.assertIn("bank->set_deterministic(true, /*tier_lag=*/1u);", load_src)
 
         fwd_src = (DS41 / "ds41_cuda_forward.cpp").read_text()
-        self.assertGreaterEqual(fwd_src.count("bank->det_tick()"), 3)
+        self.assertEqual(fwd_src.count("bank->det_tick()"), 3)
 
         cuda_src = (DS41 / "ds41_cuda.cpp").read_text()
-        self.assertIn("bank->det_tick()", cuda_src)
+        verify_body = cuda_src.split("void Ds41Cuda::run_verify_moe_routed(", 1)[1].split("if (run_moe_cpu_lane(", 1)[0]
+        self.assertIn("if (bank) bank->det_tick();", verify_body)
+        self.assertEqual(cuda_src.count("det_tick()"), 1)
+        self.assertEqual(moe_src.count("det_tick()"), 1)
 
 
 if __name__ == "__main__":

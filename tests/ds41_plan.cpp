@@ -1739,15 +1739,19 @@ void test_determinism_planners() {
           "super_admit_rem_gpu_ms: fixed structural estimate without shared expert");
     check(ds41_super_admit_rem_gpu_ms(100, 200, false) == 0.0 &&
               ds41_super_admit_rem_gpu_ms(0, 0, true) == 0.0 &&
-              ds41_super_admit_rem_gpu_ms(-5, -1, true) == 0.0,
-          "super_admit_rem_gpu_ms: clamps non-positive remainders to 0");
+              ds41_super_admit_rem_gpu_ms(-5, -1, true) == 0.0 &&
+              ds41_super_admit_rem_gpu_ms(std::numeric_limits<int>::min(), std::numeric_limits<int>::max(), false) ==
+                  0.0,
+          "super_admit_rem_gpu_ms: clamps non-positive remainders without signed underflow");
     check(ds41_plan_super_admit_cap(200, ms_shared, 3.5, size_t(20) * 1000 * 1000, 1) == 5u,
           "super_admit_rem_gpu_ms: composes cleanly with ds41_plan_super_admit_cap");
 
     check(ds41_super_admit_trigger_wi(0, 2) == 1 && ds41_super_admit_trigger_wi(0, 6) == 1 &&
               ds41_super_admit_trigger_wi(2, 4) == 3 && ds41_super_admit_trigger_wi(1, 2) == -1 &&
-              ds41_super_admit_trigger_wi(-1, 4) == -1 && ds41_super_admit_trigger_wi(0, 1) == -1,
-          "super_admit_trigger_wi: deterministic sub-window trigger");
+              ds41_super_admit_trigger_wi(-1, 4) == -1 && ds41_super_admit_trigger_wi(0, 1) == -1 &&
+              ds41_super_admit_trigger_wi(std::numeric_limits<int>::max(), 4) == -1 &&
+              ds41_super_admit_trigger_wi(0, std::numeric_limits<int>::min()) == -1,
+          "super_admit_trigger_wi: deterministic sub-window trigger without signed overflow");
 }
 
 }  // namespace
