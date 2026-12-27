@@ -1,59 +1,16 @@
 #pragma once
-// Multi-CTA norm and basis-prep kernels for Muse Glimmer small-row decode/verify (sm_70+ compatible).
-// Included inside muse_kernels.cu's anonymous namespace so it shares PrepOut, warp_sum, kMuseTq3Signs,
-// muse_tq4_sign, and emit_prep_elem without duplicating constant tables.
+// Multi-CTA norm and basis-prep kernels for Muse Glimmer small-row decode/verify on sm_70.
+// Included inside muse_kernels.cu's anonymous namespace so it shares PrepOut, warp_sum, block_sum,
+// emit_prep_tq4, emit_prep_elem, and muse_dev_is_sm70 without duplicating constant tables or helpers.
 
 static constexpr int kNormTile = 128;
 static constexpr int kNormMaxSplits = 64;
-static constexpr int kNormMultiCtaMaxRows = 32;
+static constexpr int kNormMultiCtaMaxRows = 64;
 
-inline int norm_multi_cta_splits(int rows, int n, const float * part, size_t part_floats) {
-    if (!part || rows <= 0 || rows > kNormMultiCtaMaxRows || n <= kNormTile) return 1;
+inline int norm_multi_cta_splits(int rows, int n, const float * part, size_t part_floats, int part_planes = 2) {
+    if (!part || !muse_dev_is_sm70() || rows <= 0 || rows > kNormMultiCtaMaxRows || n <= kNormTile) return 1;
     const int n_splits = std::min((n + kNormTile - 1) / kNormTile, kNormMaxSplits);
-    return (n_splits > 1 && part_floats >= 2u * size_t(rows) * size_t(n_splits)) ? n_splits : 1;
-}
-
-// 128-thread block helper: one 128-element TQ4 rotation per step (i = i0 + threadIdx.x).
-// All 128 threads in the CTA must execute this helper together; sm_rot has 256 floats (ping-ponged across stages 32/64).
-__device__ __forceinline__ void emit_prep_tq4_128(
-    __half * out, size_t base, int i0, int n, float val, float * sm_rot
-) {
-    const int tid = int(threadIdx.x);
-    const int i = i0 + tid;
-    float v = 0.0f;
-    if (i < n) {
-        const bf16 b = __float2bfloat16_rn(val);
-        v = __bfloat162float(b) * muse_tq4_sign(tid);
-    }
-#pragma unroll
-    for (int s = 1; s < 32; s <<= 1) {
-        const float o = __shfl_xor_sync(0xffffffffu, v, s);
-        v = (tid & s) ? (o - v) : (v + o);
-    }
-    sm_rot[tid] = v;
-    __syncthreads();
-    v = (tid & 32) ? (sm_rot[tid ^ 32] - v) : (v + sm_rot[tid ^ 32]);
-    sm_rot[128 + tid] = v;
-    __syncthreads();
-    v = (tid & 64) ? (sm_rot[128 + (tid ^ 64)] - v) : (v + sm_rot[128 + (tid ^ 64)]);
-    if (i < n) {
-        out[base + size_t(i)] = __float2half_rn(v * 0.08838834764831845f);
-    }
-}
-
-__device__ __forceinline__ float block_sum_128(float v, float * smem) {
-    v = warp_sum(v);
-    if ((threadIdx.x & 31) == 0) {
-        smem[threadIdx.x >> 5] = v;
-    }
-    __syncthreads();
-    float total = 0.0f;
-#pragma unroll
-    for (int w = 0; w < 4; ++w) {
-        total += smem[w];
-    }
-    __syncthreads();
-    return total;
+    return (n_splits > 1 && part_floats >= size_t(part_planes) * size_t(rows) * size_t(n_splits)) ? n_splits : 1;
 }
 
 // Deterministic reduction of n_splits <= 64 partial sums across threads 0..63 in a 128-thread CTA.
@@ -86,7 +43,7 @@ __global__ void __launch_bounds__(128) muse_norm_sum_sq_part_k(
             sum += a * a;
         }
     }
-    const float bsum = block_sum_128(sum, smem);
+    const float bsum = block_sum<128>(sum, smem);
     if (threadIdx.x == 0) part[size_t(row) * size_t(n_splits) + size_t(split)] = bsum;
 }
 
@@ -109,11 +66,12 @@ __global__ void __launch_bounds__(128) muse_rms_scaleless_update_part_k(
             sum1 += xn * xn;
         }
     }
-    const float bsum = block_sum_128(sum1, smem);
+    const float bsum = block_sum<128>(sum1, smem);
     if (threadIdx.x == 0) part[size_t(rows + row) * size_t(n_splits) + size_t(split)] = bsum;
 }
 
-// Pass 2 for multi-CTA post_resid_prenorm_prep: updates residual x in place and writes partial sum-of-squares to part2.
+// Pass 2 for multi-CTA post_resid_prenorm_prep: updates residual x in place and optionally writes sum-of-squares to part2.
+template <bool WRITE_PART2>
 __global__ void __launch_bounds__(128) muse_post_resid_update_part_k(
     const bf16 * __restrict__ pr, const float * __restrict__ post_w, float post_eps, float post_offset,
     bf16 * __restrict__ x, float * __restrict__ part, int n
@@ -131,15 +89,19 @@ __global__ void __launch_bounds__(128) muse_post_resid_update_part_k(
             const bf16 po = __float2bfloat16_rn((post_w[i] + post_offset) * (__bfloat162float(pr[base + size_t(i)]) * inv_post));
             const bf16 x_new = __float2bfloat16_rn(__bfloat162float(x[base + size_t(i)]) + __bfloat162float(po));
             x[base + size_t(i)] = x_new;
-            const float xn = __bfloat162float(x_new);
-            sum_x += xn * xn;
+            if constexpr (WRITE_PART2) {
+                const float xn = __bfloat162float(x_new);
+                sum_x += xn * xn;
+            }
         }
     }
-    const float bsum = block_sum_128(sum_x, smem);
-    if (threadIdx.x == 0) part[size_t(rows + row) * size_t(n_splits) + size_t(split)] = bsum;
+    if constexpr (WRITE_PART2) {
+        const float bsum = block_sum<128>(sum_x, smem);
+        if (threadIdx.x == 0) part[size_t(rows + row) * size_t(n_splits) + size_t(split)] = bsum;
+    }
 }
 
-// Pass 3 shared by multi-CTA prenorm kernels: reads partial sum-of-squares from part2 and emits PrepOut.
+// Pass 3 (or Pass 2 when from_part2 == false) shared by multi-CTA prenorm kernels: reads partial sum-of-squares and emits PrepOut.
 template <PrepOut MODE>
 __global__ void __launch_bounds__(128) muse_prenorm_prep_from_part_k(
     const bf16 * __restrict__ x, const float * __restrict__ w, const float * __restrict__ part,
@@ -147,10 +109,10 @@ __global__ void __launch_bounds__(128) muse_prenorm_prep_from_part_k(
 ) {
     __shared__ float smem[4];
     __shared__ float sm_rot[MODE == PrepOut::F16Tq4Rot128 ? 256 : 1];
-    const int split = int(blockIdx.x), n_splits = int(gridDim.x), row = int(blockIdx.y), rows = int(gridDim.y);
+    const int split = int(blockIdx.x), n_splits = int(gridDim.x), row = int(blockIdx.y);
     const size_t base = size_t(row) * size_t(n);
     const float inv =
-        rsqrtf(reduce_part_row(part + size_t(rows + row) * size_t(n_splits), n_splits, smem) / float(n) + eps);
+        rsqrtf(reduce_part_row(part + size_t(row) * size_t(n_splits), n_splits, smem) / float(n) + eps);
     const int num_tiles = (n + kNormTile - 1) / kNormTile;
     const int lane = int(threadIdx.x) & 31;
     for (int tile = split; tile < num_tiles; tile += n_splits) {
@@ -158,33 +120,70 @@ __global__ void __launch_bounds__(128) muse_prenorm_prep_from_part_k(
         const int i = i0 + int(threadIdx.x);
         const float scaled = (i < n) ? ((w[i] + offset) * (__bfloat162float(x[base + size_t(i)]) * inv)) : 0.0f;
         if constexpr (MODE == PrepOut::F16Tq4Rot128) {
-            emit_prep_tq4_128(static_cast<__half *>(out), base, i0, n, scaled, sm_rot);
-        } else if constexpr (MODE == PrepOut::F16Tq3Rot32) {
-            const bf16 b = __float2bfloat16_rn(scaled);
-            const float r = muse_wht32(__bfloat162float(b) * kMuseTq3Signs[lane], lane);
-            if (i < n) static_cast<__half *>(out)[base + size_t(i)] = __float2half_rn(r);
-        } else if (i < n) {
-            emit_prep_elem<MODE>(out, base + size_t(i), scaled, lane);
+            emit_prep_tq4<128>(static_cast<__half *>(out), base, i0, n, scaled, sm_rot);
+        } else {
+            emit_prep_elem<MODE>(out, base + size_t(i), scaled, lane, i < n);
         }
     }
 }
 
 inline void launch_prenorm_prep_from_part(const bf16 * x, const float * w, const float * part, void * out,
                                           int rows, int n, int n_splits, float eps, float offset,
-                                          PrepOut mode, cudaStream_t s) {
+                                          PrepOut mode, cudaStream_t s, bool from_part2 = true) {
     const dim3 grid{unsigned(n_splits), unsigned(rows), 1u};
+    const float * part_in = from_part2 ? (part + size_t(rows) * size_t(n_splits)) : part;
     switch (mode) {
         case PrepOut::Bf16:
-            muse_prenorm_prep_from_part_k<PrepOut::Bf16><<<grid, 128, 0, s>>>(x, w, part, out, n, eps, offset);
+            muse_prenorm_prep_from_part_k<PrepOut::Bf16><<<grid, 128, 0, s>>>(x, w, part_in, out, n, eps, offset);
             break;
         case PrepOut::F16Plain:
-            muse_prenorm_prep_from_part_k<PrepOut::F16Plain><<<grid, 128, 0, s>>>(x, w, part, out, n, eps, offset);
+            muse_prenorm_prep_from_part_k<PrepOut::F16Plain><<<grid, 128, 0, s>>>(x, w, part_in, out, n, eps, offset);
             break;
         case PrepOut::F16Tq3Rot32:
-            muse_prenorm_prep_from_part_k<PrepOut::F16Tq3Rot32><<<grid, 128, 0, s>>>(x, w, part, out, n, eps, offset);
+            muse_prenorm_prep_from_part_k<PrepOut::F16Tq3Rot32><<<grid, 128, 0, s>>>(x, w, part_in, out, n, eps, offset);
             break;
         case PrepOut::F16Tq4Rot128:
-            muse_prenorm_prep_from_part_k<PrepOut::F16Tq4Rot128><<<grid, 128, 0, s>>>(x, w, part, out, n, eps, offset);
+            muse_prenorm_prep_from_part_k<PrepOut::F16Tq4Rot128><<<grid, 128, 0, s>>>(x, w, part_in, out, n, eps, offset);
             break;
     }
+}
+
+inline bool launch_rms_scaleless_multicta(bf16 * x, const float * attn_norm_w, void * prenorm_out,
+                                          int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s,
+                                          float * part, size_t part_floats) {
+    const int n_splits = norm_multi_cta_splits(rows, n, part, part_floats, 2);
+    if (n_splits <= 1) return false;
+    const dim3 grid{unsigned(n_splits), unsigned(rows), 1u};
+    muse_norm_sum_sq_part_k<<<grid, 128, 0, s>>>(x, part, n);
+    muse_rms_scaleless_update_part_k<<<grid, 128, 0, s>>>(x, part, n, eps);
+    launch_prenorm_prep_from_part(x, attn_norm_w, part, prenorm_out, rows, n, n_splits, eps, offset, mode, s, true);
+    return true;
+}
+
+inline bool launch_rms_centered_multicta(const bf16 * x, const float * w, void * out,
+                                         int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s,
+                                         float * part, size_t part_floats) {
+    const int n_splits = norm_multi_cta_splits(rows, n, part, part_floats, 1);
+    if (n_splits <= 1) return false;
+    const dim3 grid{unsigned(n_splits), unsigned(rows), 1u};
+    muse_norm_sum_sq_part_k<<<grid, 128, 0, s>>>(x, part, n);
+    launch_prenorm_prep_from_part(x, w, part, out, rows, n, n_splits, eps, offset, mode, s, false);
+    return true;
+}
+
+inline bool launch_post_resid_multicta(const bf16 * pr, const float * post_w, float post_eps, float post_offset,
+                                       bf16 * x, const float * next_w, float next_eps, float next_offset,
+                                       void * next_out, int rows, int n, PrepOut next_mode, cudaStream_t s,
+                                       float * part, size_t part_floats) {
+    const int n_splits = norm_multi_cta_splits(rows, n, part, part_floats, next_w ? 2 : 1);
+    if (n_splits <= 1) return false;
+    const dim3 grid{unsigned(n_splits), unsigned(rows), 1u};
+    muse_norm_sum_sq_part_k<<<grid, 128, 0, s>>>(pr, part, n);
+    if (!next_w) {
+        muse_post_resid_update_part_k<false><<<grid, 128, 0, s>>>(pr, post_w, post_eps, post_offset, x, part, n);
+        return true;
+    }
+    muse_post_resid_update_part_k<true><<<grid, 128, 0, s>>>(pr, post_w, post_eps, post_offset, x, part, n);
+    launch_prenorm_prep_from_part(x, next_w, part, next_out, rows, n, n_splits, next_eps, next_offset, next_mode, s, true);
+    return true;
 }

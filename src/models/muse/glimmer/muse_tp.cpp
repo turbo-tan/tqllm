@@ -950,7 +950,8 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
                 } else {
                     void * pre_out = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(D.norm.as<bf16>()) : D.xh.p;
                     mk::rms_centered_prep(D.x.as<bf16>(), D.tp_layers[0].attn_norm.as<float>(), pre_out,
-                                          n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream);
+                                          n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream,
+                                          D.part.as<float>(), D.part.n / sizeof(float));
                 }
             }
         } else {
@@ -1374,7 +1375,8 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
                         : D.xh.p;
                     mk::rms_centered_prep(D.x.as<bf16>() + size_t(n - 1) * size_t(H),
                                           D.tp_out_norm.as<float>(), head_in,
-                                          1, H, hp.f_norm_rms_eps, 0.0f, final_head_mode, D.stream);
+                                          1, H, hp.f_norm_rms_eps, 0.0f, final_head_mode, D.stream,
+                                          D.part.as<float>(), D.part.n / sizeof(float));
                 }
                 if (final_head_mode == mk::PrepOut::Bf16) {
                     prep_input(hm.fmt->basis(), D.norm.as<bf16>(), H, head_rows);

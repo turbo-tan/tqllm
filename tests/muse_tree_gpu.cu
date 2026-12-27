@@ -1139,8 +1139,11 @@ int run_muse15_exact_path_case(const std::filesystem::path & dir) {
     return fails;
 }
 
+int check_multicta_norm_prep();
+
 int run_muse15_extra_cases(const std::filesystem::path & dir, int dev_count) {
     int fails = 0;
+    fails += check_multicta_norm_prep();
     fails += run_muse15_bf16_np4_batch_cap_case(dir);
     fails += run_muse15_tree_verify_case(dir);
     fails += run_muse15_volta_splitk_tile_case();

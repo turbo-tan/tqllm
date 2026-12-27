@@ -28,9 +28,9 @@ __device__ __forceinline__ float muse_tq4_sign(int d) {
     return ((kMuseTq4S1[d >> 5] >> (d & 31)) & 1u) ? -1.0f : 1.0f;
 }
 
-// 256-thread block helper: two independent 128-element TQ4 rotations per step (i = i0 + threadIdx.x).
-// All 256 threads in the CTA must execute this helper together; sm_rot has 512 floats (ping-ponged across stages 32/64).
-__device__ __forceinline__ void emit_prep_tq4_256(
+// Block helper: 128-element TQ4 rotation(s) per step (i = i0 + threadIdx.x); sm_rot has 2 * BLOCK_THREADS floats.
+template <int BLOCK_THREADS>
+__device__ __forceinline__ void emit_prep_tq4(
     __half * out, size_t base, int i0, int n, float val, float * sm_rot
 ) {
     const int tid = int(threadIdx.x);
@@ -49,9 +49,9 @@ __device__ __forceinline__ void emit_prep_tq4_256(
     sm_rot[tid] = v;
     __syncthreads();
     v = (d & 32) ? (sm_rot[tid ^ 32] - v) : (v + sm_rot[tid ^ 32]);
-    sm_rot[256 + tid] = v;
+    sm_rot[BLOCK_THREADS + tid] = v;
     __syncthreads();
-    v = (d & 64) ? (sm_rot[256 + (tid ^ 64)] - v) : (v + sm_rot[256 + (tid ^ 64)]);
+    v = (d & 64) ? (sm_rot[BLOCK_THREADS + (tid ^ 64)] - v) : (v + sm_rot[BLOCK_THREADS + (tid ^ 64)]);
     if (i < n) {
         out[base + size_t(i)] = __float2half_rn(v * 0.08838834764831845f);
     }
@@ -65,7 +65,10 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float block_sum_256(float v, float * smem) {
+template <int BLOCK_THREADS>
+__device__ __forceinline__ float block_sum(float v, float * smem) {
+    static_assert((BLOCK_THREADS % 32) == 0, "block_sum requires warp multiple");
+    constexpr int n_warps = BLOCK_THREADS >> 5;
     v = warp_sum(v);
     if ((threadIdx.x & 31) == 0) {
         smem[threadIdx.x >> 5] = v;
@@ -73,7 +76,7 @@ __device__ __forceinline__ float block_sum_256(float v, float * smem) {
     __syncthreads();
     float total = 0.0f;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) {
+    for (int w = 0; w < n_warps; ++w) {
         total += smem[w];
     }
     __syncthreads();
@@ -90,15 +93,15 @@ __device__ __forceinline__ float muse_wht32(float v, int lane) {
 }
 
 template <PrepOut MODE>
-__device__ __forceinline__ void emit_prep_elem(void * out, size_t idx, float val, int lane) {
+__device__ __forceinline__ void emit_prep_elem(void * out, size_t idx, float val, int lane, bool active = true) {
     const bf16 b = __float2bfloat16_rn(val);
     if constexpr (MODE == PrepOut::Bf16) {
-        static_cast<bf16 *>(out)[idx] = b;
+        if (active) static_cast<bf16 *>(out)[idx] = b;
     } else if constexpr (MODE == PrepOut::F16Plain) {
-        static_cast<__half *>(out)[idx] = __float2half_rn(__bfloat162float(b));
+        if (active) static_cast<__half *>(out)[idx] = __float2half_rn(__bfloat162float(b));
     } else {
         const float r = muse_wht32(__bfloat162float(b) * kMuseTq3Signs[lane], lane);
-        static_cast<__half *>(out)[idx] = __float2half_rn(r);
+        if (active) static_cast<__half *>(out)[idx] = __float2half_rn(r);
     }
 }
 
@@ -120,7 +123,7 @@ __global__ void muse_rms_scaleless_k(const bf16 * x, bf16 * y, int n, float eps)
         const float a = __bfloat162float(xr[i]);
         v += a * a;
     }
-    const float inv = rsqrtf(block_sum_256(v, smem) / float(n) + eps);
+    const float inv = rsqrtf(block_sum<256>(v, smem) / float(n) + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         yr[i] = __float2bfloat16_rn(__bfloat162float(xr[i]) * inv);
     }
@@ -135,7 +138,7 @@ __global__ void muse_rms_centered_k(const bf16 * x, const float * w, bf16 * y, i
         const float a = __bfloat162float(xr[i]);
         v += a * a;
     }
-    const float inv = rsqrtf(block_sum_256(v, smem) / float(n) + eps);
+    const float inv = rsqrtf(block_sum<256>(v, smem) / float(n) + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float scale = w[i] + offset;
         yr[i] = __float2bfloat16_rn(scale * (__bfloat162float(xr[i]) * inv));
@@ -161,7 +164,7 @@ __global__ void __launch_bounds__(256) muse_rms_scaleless_and_prenorm_k(
             cache[c++] = a;
             sum0 += a * a;
         }
-        const float inv0 = rsqrtf(block_sum_256(sum0, smem) / float(n) + eps);
+        const float inv0 = rsqrtf(block_sum<256>(sum0, smem) / float(n) + eps);
 
         float sum1 = 0.0f;
         c = 0;
@@ -172,14 +175,14 @@ __global__ void __launch_bounds__(256) muse_rms_scaleless_and_prenorm_k(
             cache[c++] = xn;
             sum1 += xn * xn;
         }
-        const float inv1 = rsqrtf(block_sum_256(sum1, smem) / float(n) + eps);
+        const float inv1 = rsqrtf(block_sum<256>(sum1, smem) / float(n) + eps);
 
         c = 0;
         if constexpr (MODE == PrepOut::F16Tq4Rot128) {
             for (int i0 = 0; i0 < n; i0 += 256) {
                 const int i = i0 + int(threadIdx.x);
                 const float scaled = (i < n) ? ((attn_norm_w[i] + offset) * (cache[c++] * inv1)) : 0.0f;
-                emit_prep_tq4_256(static_cast<__half *>(prenorm_out), base, i0, n, scaled, sm_rot);
+                emit_prep_tq4<256>(static_cast<__half *>(prenorm_out), base, i0, n, scaled, sm_rot);
             }
         } else {
             for (int i = threadIdx.x; i < n; i += 256) {
@@ -195,7 +198,7 @@ __global__ void __launch_bounds__(256) muse_rms_scaleless_and_prenorm_k(
         const float a = __bfloat162float(xr[i]);
         sum0 += a * a;
     }
-    const float inv0 = rsqrtf(block_sum_256(sum0, smem) / float(n) + eps);
+    const float inv0 = rsqrtf(block_sum<256>(sum0, smem) / float(n) + eps);
 
     float sum1 = 0.0f;
     for (int i = threadIdx.x; i < n; i += 256) {
@@ -204,13 +207,13 @@ __global__ void __launch_bounds__(256) muse_rms_scaleless_and_prenorm_k(
         const float xn = __bfloat162float(xb);
         sum1 += xn * xn;
     }
-    const float inv1 = rsqrtf(block_sum_256(sum1, smem) / float(n) + eps);
+    const float inv1 = rsqrtf(block_sum<256>(sum1, smem) / float(n) + eps);
 
     if constexpr (MODE == PrepOut::F16Tq4Rot128) {
         for (int i0 = 0; i0 < n; i0 += 256) {
             const int i = i0 + int(threadIdx.x);
             const float scaled = (i < n) ? ((attn_norm_w[i] + offset) * (__bfloat162float(xr[i]) * inv1)) : 0.0f;
-            emit_prep_tq4_256(static_cast<__half *>(prenorm_out), base, i0, n, scaled, sm_rot);
+            emit_prep_tq4<256>(static_cast<__half *>(prenorm_out), base, i0, n, scaled, sm_rot);
         }
     } else {
         for (int i = threadIdx.x; i < n; i += 256) {
@@ -239,13 +242,13 @@ __global__ void __launch_bounds__(256) muse_rms_centered_prep_k(
             cache[c++] = a;
             sum += a * a;
         }
-        const float inv = rsqrtf(block_sum_256(sum, smem) / float(n) + eps);
+        const float inv = rsqrtf(block_sum<256>(sum, smem) / float(n) + eps);
         c = 0;
         if constexpr (MODE == PrepOut::F16Tq4Rot128) {
             for (int i0 = 0; i0 < n; i0 += 256) {
                 const int i = i0 + int(threadIdx.x);
                 const float scaled = (i < n) ? ((w[i] + offset) * (cache[c++] * inv)) : 0.0f;
-                emit_prep_tq4_256(static_cast<__half *>(out), base, i0, n, scaled, sm_rot);
+                emit_prep_tq4<256>(static_cast<__half *>(out), base, i0, n, scaled, sm_rot);
             }
         } else {
             for (int i = threadIdx.x; i < n; i += 256) {
@@ -261,12 +264,12 @@ __global__ void __launch_bounds__(256) muse_rms_centered_prep_k(
         const float a = __bfloat162float(xr[i]);
         sum += a * a;
     }
-    const float inv = rsqrtf(block_sum_256(sum, smem) / float(n) + eps);
+    const float inv = rsqrtf(block_sum<256>(sum, smem) / float(n) + eps);
     if constexpr (MODE == PrepOut::F16Tq4Rot128) {
         for (int i0 = 0; i0 < n; i0 += 256) {
             const int i = i0 + int(threadIdx.x);
             const float scaled = (i < n) ? ((w[i] + offset) * (__bfloat162float(xr[i]) * inv)) : 0.0f;
-            emit_prep_tq4_256(static_cast<__half *>(out), base, i0, n, scaled, sm_rot);
+            emit_prep_tq4<256>(static_cast<__half *>(out), base, i0, n, scaled, sm_rot);
         }
     } else {
         for (int i = threadIdx.x; i < n; i += 256) {
@@ -1084,7 +1087,7 @@ __global__ void __launch_bounds__(256) muse_post_resid_only_k(
             cache[c++] = a;
             sum += a * a;
         }
-        const float inv = rsqrtf(block_sum_256(sum, smem) / float(n) + post_eps);
+        const float inv = rsqrtf(block_sum<256>(sum, smem) / float(n) + post_eps);
         c = 0;
         for (int i = threadIdx.x; i < n; i += 256) {
             const bf16 po = __float2bfloat16_rn((post_w[i] + post_offset) * (cache[c++] * inv));
@@ -1098,7 +1101,7 @@ __global__ void __launch_bounds__(256) muse_post_resid_only_k(
         const float a = __bfloat162float(prr[i]);
         sum += a * a;
     }
-    const float inv = rsqrtf(block_sum_256(sum, smem) / float(n) + post_eps);
+    const float inv = rsqrtf(block_sum<256>(sum, smem) / float(n) + post_eps);
     for (int i = threadIdx.x; i < n; i += 256) {
         const bf16 po = __float2bfloat16_rn((post_w[i] + post_offset) * (__bfloat162float(prr[i]) * inv));
         xr[i] = __float2bfloat16_rn(__bfloat162float(xr[i]) + __bfloat162float(po));
@@ -1134,7 +1137,7 @@ __global__ void __launch_bounds__(256) muse_post_resid_prenorm_prep_k(
             cache[c++] = a;
             sum_pr += a * a;
         }
-        const float inv_post = rsqrtf(block_sum_256(sum_pr, smem) / float(n) + post_eps);
+        const float inv_post = rsqrtf(block_sum<256>(sum_pr, smem) / float(n) + post_eps);
 
         float sum_x = 0.0f;
         c = 0;
@@ -1146,14 +1149,14 @@ __global__ void __launch_bounds__(256) muse_post_resid_prenorm_prep_k(
             cache[c++] = xn;
             sum_x += xn * xn;
         }
-        const float inv_next = rsqrtf(block_sum_256(sum_x, smem) / float(n) + next_eps);
+        const float inv_next = rsqrtf(block_sum<256>(sum_x, smem) / float(n) + next_eps);
 
         c = 0;
         if constexpr (MODE == PrepOut::F16Tq4Rot128) {
             for (int i0 = 0; i0 < n; i0 += 256) {
                 const int i = i0 + int(threadIdx.x);
                 const float scaled = (i < n) ? ((next_w[i] + next_offset) * (cache[c++] * inv_next)) : 0.0f;
-                emit_prep_tq4_256(static_cast<__half *>(next_out), base, i0, n, scaled, sm_rot);
+                emit_prep_tq4<256>(static_cast<__half *>(next_out), base, i0, n, scaled, sm_rot);
             }
         } else {
             for (int i = threadIdx.x; i < n; i += 256) {
@@ -1169,7 +1172,7 @@ __global__ void __launch_bounds__(256) muse_post_resid_prenorm_prep_k(
         const float a = __bfloat162float(prr[i]);
         sum_pr += a * a;
     }
-    const float inv_post = rsqrtf(block_sum_256(sum_pr, smem) / float(n) + post_eps);
+    const float inv_post = rsqrtf(block_sum<256>(sum_pr, smem) / float(n) + post_eps);
 
     float sum_x = 0.0f;
     for (int i = threadIdx.x; i < n; i += 256) {
@@ -1179,13 +1182,13 @@ __global__ void __launch_bounds__(256) muse_post_resid_prenorm_prep_k(
         const float xn = __bfloat162float(x_new);
         sum_x += xn * xn;
     }
-    const float inv_next = rsqrtf(block_sum_256(sum_x, smem) / float(n) + next_eps);
+    const float inv_next = rsqrtf(block_sum<256>(sum_x, smem) / float(n) + next_eps);
 
     if constexpr (MODE == PrepOut::F16Tq4Rot128) {
         for (int i0 = 0; i0 < n; i0 += 256) {
             const int i = i0 + int(threadIdx.x);
             const float scaled = (i < n) ? ((next_w[i] + next_offset) * (__bfloat162float(xr[i]) * inv_next)) : 0.0f;
-            emit_prep_tq4_256(static_cast<__half *>(next_out), base, i0, n, scaled, sm_rot);
+            emit_prep_tq4<256>(static_cast<__half *>(next_out), base, i0, n, scaled, sm_rot);
         }
     } else {
         for (int i = threadIdx.x; i < n; i += 256) {
@@ -1235,7 +1238,7 @@ __global__ void __launch_bounds__(256) muse_swiglu_prep_k(
         val = silu * u;
     }
     if constexpr (MODE == PrepOut::F16Tq4Rot128) {
-        emit_prep_tq4_256(static_cast<__half *>(out), size_t(row) * size_t(ff), i0, ff, val, sm_rot);
+        emit_prep_tq4<256>(static_cast<__half *>(out), size_t(row) * size_t(ff), i0, ff, val, sm_rot);
     } else {
         emit_prep_elem<MODE>(out, size_t(row) * size_t(ff) + size_t(i), val, int(threadIdx.x) & 31);
     }
@@ -1451,15 +1454,7 @@ void rms_centered(const bf16 * x, const float * w, bf16 * y, int rows, int n, fl
 void rms_scaleless_and_prenorm(bf16 * x, const float * attn_norm_w, void * prenorm_out,
                                int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s,
                                float * part, size_t part_floats) {
-    if (rows <= 0 || n <= 0) {
-        return;
-    }
-    const int n_splits = norm_multi_cta_splits(rows, n, part, part_floats);
-    if (n_splits > 1) {
-        const dim3 grid{unsigned(n_splits), unsigned(rows), 1u};
-        muse_norm_sum_sq_part_k<<<grid, 128, 0, s>>>(x, part, n);
-        muse_rms_scaleless_update_part_k<<<grid, 128, 0, s>>>(x, part, n, eps);
-        launch_prenorm_prep_from_part(x, attn_norm_w, part, prenorm_out, rows, n, n_splits, eps, offset, mode, s);
+    if (rows <= 0 || n <= 0 || launch_rms_scaleless_multicta(x, attn_norm_w, prenorm_out, rows, n, eps, offset, mode, s, part, part_floats)) {
         return;
     }
     switch (mode) {
@@ -1483,7 +1478,11 @@ void rms_scaleless_and_prenorm(bf16 * x, const float * attn_norm_w, void * preno
 }
 
 void rms_centered_prep(const bf16 * x, const float * w, void * out,
-                       int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s) {
+                       int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s,
+                       float * part, size_t part_floats) {
+    if (rows <= 0 || n <= 0 || launch_rms_centered_multicta(x, w, out, rows, n, eps, offset, mode, s, part, part_floats)) {
+        return;
+    }
     switch (mode) {
         case PrepOut::Bf16:
             muse_rms_centered_prep_k<PrepOut::Bf16><<<rows, 256, 0, s>>>(x, w, out, n, eps, offset);
@@ -1749,19 +1748,13 @@ void post_resid_prenorm_prep(const bf16 * pr, const float * post_w, float post_e
                              bf16 * x, const float * next_w, float next_eps, float next_offset,
                              void * next_out, int rows, int n, PrepOut next_mode, cudaStream_t s,
                              float * part, size_t part_floats) {
-    if (rows <= 0 || n <= 0) {
+    if (rows <= 0 || n <= 0 ||
+        launch_post_resid_multicta(pr, post_w, post_eps, post_offset, x, next_w, next_eps, next_offset,
+                                   next_out, rows, n, next_mode, s, part, part_floats)) {
         return;
     }
     if (!next_w) {
         muse_post_resid_only_k<<<rows, 256, 0, s>>>(pr, post_w, post_eps, post_offset, x, n);
-        return;
-    }
-    const int n_splits = norm_multi_cta_splits(rows, n, part, part_floats);
-    if (n_splits > 1) {
-        const dim3 grid{unsigned(n_splits), unsigned(rows), 1u};
-        muse_norm_sum_sq_part_k<<<grid, 128, 0, s>>>(pr, part, n);
-        muse_post_resid_update_part_k<<<grid, 128, 0, s>>>(pr, post_w, post_eps, post_offset, x, part, n);
-        launch_prenorm_prep_from_part(x, next_w, part, next_out, rows, n, n_splits, next_eps, next_offset, next_mode, s);
         return;
     }
     switch (next_mode) {

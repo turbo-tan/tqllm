@@ -1003,8 +1003,9 @@ void MuseEngine::allocate() {
                                     size_t(mk::kAttnDecodeMaxSplits) * size_t(mk::kAttnDecodeSplitStride);
             D.part = Buf(p_floats * sizeof(float));
         } else {
-            const int p_floats = tqllm_cuda::attention_gen256_partial_floats(int(hp.n_head), int(context_), rows_);
-            D.part = Buf(size_t(p_floats) * sizeof(float));
+            const size_t p_floats = std::max<size_t>(
+                size_t(tqllm_cuda::attention_gen256_partial_floats(int(hp.n_head), int(context_), rows_)), 8192u);
+            D.part = Buf(p_floats * sizeof(float));
         }
     }
 
@@ -1506,7 +1507,8 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
                                           n, H, hp.f_norm_rms_eps, norm_offset, D.stream);
             } else {
                 mk::rms_centered_prep(x, layer_[0].attn_norm.as<float>(), pre_out,
-                                      n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream);
+                                      n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream,
+                                      D.part.as<float>(), D.part.n / sizeof(float));
             }
         } else if (attn_preq_fq4) {
             mk::rms_scaleless_and_prenorm_fq4(x, layer_[0].attn_norm.as<float>(), D.fq4_xt.p, D.fq4_meta.p,
@@ -1521,7 +1523,8 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
                                   n, H, hp.f_norm_rms_eps, norm_offset, D.stream);
     } else {
         mk::rms_centered_prep(x, layer_[l_beg].attn_norm.as<float>(), pre_out,
-                              n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream);
+                              n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream,
+                              D.part.as<float>(), D.part.n / sizeof(float));
     }
 
     const mk::PrepOut final_head_mode = head_prep_mode();
@@ -1746,7 +1749,8 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
             }
         } else {
             mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
-                                        x, nullptr, 0.0f, 0.0f, nullptr, n, H, mk::PrepOut::Bf16, D.stream);
+                                        x, nullptr, 0.0f, 0.0f, nullptr, n, H, mk::PrepOut::Bf16, D.stream,
+                                        D.part.as<float>(), D.part.n / sizeof(float));
         }
         if (drafter_ && capture_feat_ && !skip_feat_tap_ && feat_slot_[l] >= 0 && !tap_done) {
             if (is_last_rank) {
@@ -1816,7 +1820,8 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
     if (n > 1) {
         void * head_in = (final_head_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
         mk::rms_centered_prep(x + size_t(n - 1) * size_t(H), out_norm_.as<float>(), head_in,
-                              1, H, hp.f_norm_rms_eps, 0.0f, final_head_mode, D.stream);
+                              1, H, hp.f_norm_rms_eps, 0.0f, final_head_mode, D.stream,
+                              D.part.as<float>(), D.part.n / sizeof(float));
     }
     linear_head_prepared(nr, final_head_mode);
     mk::logit_scale_softcap_argmax(logits_.as<float>(), hp.vocab_size, hp.f_logit_scale,

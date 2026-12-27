@@ -99,7 +99,8 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
         const mk::PrepOut h_mode = head_prep_mode();
         void * h_out = (h_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
         mk::rms_centered_prep(x, out_norm_.as<float>(), h_out,
-                              total_n, H, hp.f_norm_rms_eps, 0.0f, h_mode, D.stream);
+                              total_n, H, hp.f_norm_rms_eps, 0.0f, h_mode, D.stream,
+                              D.part.as<float>(), D.part.n / sizeof(float));
         linear_head_verify_prepared(nr, h_mode, total_n);
         mk::logit_scale_softcap_argmax_rows(vlog_.as<float>(), total_n, hp.vocab_size, hp.f_logit_scale,
                                             hp.f_final_logit_softcapping, amax_v_.as<float>(),
