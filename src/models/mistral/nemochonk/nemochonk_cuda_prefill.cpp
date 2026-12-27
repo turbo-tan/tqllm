@@ -132,7 +132,7 @@ int NemoChonkCuda::choose_super_window(int total, std::vector<int> * pass_widths
     const size_t local_ranks = size_t(std::max(1, tp ? tp->local_ranks() : 1));
     const size_t avail_host = host_available_ram_bytes() / local_ranks;
     const bool multi_gpu = tp && tp->world() > 1;
-    const int max_win = kNemoChonkSuperMaxPartialRam;
+    const int max_win = super_max_win;
 
     const size_t max_slot_b = max_moe_slot_bytes;
     const size_t stride_est = max_slot_b ? ((max_slot_b + 4095u) & ~size_t(4095u)) : 0u;

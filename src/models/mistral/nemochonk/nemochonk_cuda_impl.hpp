@@ -370,7 +370,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
                   size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false,
                   bool prompt_cache = true, int prefill_int8 = -1,
                   NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
-                  SplitFitHint * fit_hint = nullptr);
+                  SplitFitHint * fit_hint = nullptr,
+                  int chunk_override = 0, int super_max_override = 0);
     ~NemoChonkCuda() override;
 
     // Engine interface
@@ -454,6 +455,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     const std::shared_ptr<TpComm> tp;
     const int chunk;
     const int pf_chunk;
+    const int super_max_win;
     const bool mtp_enabled;
     const bool prompt_cache_on;
     int64_t reused_ = -1;  // prompt_reused()

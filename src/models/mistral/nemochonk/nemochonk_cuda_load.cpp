@@ -197,12 +197,25 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
                              size_t * planned_experts, size_t shared_host_avail, bool enable_mtp,
                              bool prompt_cache, int prefill_int8,
                              NemoChonkDenseQuant dense_quant,
-                             SplitFitHint * fit_hint)
+                             SplitFitHint * fit_hint,
+                             int chunk_override, int super_max_override)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
-      tp(std::move(comm)), chunk(int(std::min<uint32_t>(ctx, uint32_t(nemochonk_default_chunk(cfg.hidden))))),
-      pf_chunk(chunk), mtp_enabled(enable_mtp), prompt_cache_on(prompt_cache),
+      tp(std::move(comm)),
+      chunk(int(std::min<uint32_t>(
+          ctx, uint32_t(nemochonk_resolve_chunk(chunk_override, nemochonk_default_chunk(cfg.hidden), cfg.n_expert_used))))),
+      pf_chunk(chunk),
+      super_max_win(nemochonk_resolve_super_max(super_max_override, kNemoChonkSuperMaxPartialRam)),
+      mtp_enabled(enable_mtp), prompt_cache_on(prompt_cache),
       prefill_int8_opt(prefill_int8), dense_quant_mode(dense_quant),
       copy_idx(SuffixCopyOptions{4, enable_mtp ? 20 : 4, 64, 64}) {
+    bool chunk_clamped = false;
+    const int eff_chunk = nemochonk_resolve_chunk(chunk_override, nemochonk_default_chunk(cfg.hidden),
+                                                  cfg.n_expert_used, &chunk_clamped);
+    if (chunk_clamped) {
+        std::fprintf(stderr,
+                     "nemochonk: --nemochonk-chunk %d clamped to %d (gather rows = chunk x top-k %d must stay <= %d)\n",
+                     chunk_override, eff_chunk, std::max(1, cfg.n_expert_used), kNemoChonkGatherGridMaxY);
+    }
     if (ctx == 0 || ctx > uint32_t(std::numeric_limits<int>::max() / 2))
         throw std::invalid_argument("nemochonk: invalid context length " + std::to_string(ctx));
     if (lo < 0 || hi > cfg.n_layer || lo >= hi)

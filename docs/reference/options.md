@@ -259,6 +259,8 @@ readout). Only the first generated token carries logprobs (a `max_tokens: 1` sco
 | `--dense-quant off\|q8_0\|fp8\|nvfp4\|auto` | off | NemoChonk CUDA: opt-in load-time quantization of non-sensitive BF16/F16 dense projections (`Q8E`, `MXFP8`, `NVF4`/`NVF4T`) while keeping router gates (`ffn_gate_inp`) and DeltaNet/indexer gates (`ssm_alpha`, `ssm_beta`, `idx_attn_k`, `idx_proj`) unquantized; `auto` selects `q8_0` on Ampere, `fp8` on Blackwell when resident, and `nvfp4` on tight-VRAM Blackwell |
 | `--prefill-fp8 on\|off` | off | FP8 prefill GEMMs (sm_89+): about +40 % prefill on GB10 but KLD ~0.01 vs FP16 prefill, so opt-in; slower on 16 GB cards |
 | `--prefill-int8 on\|off` | on for RTX 30 / 40 / 50 | int8 prefill GEMMs (RTX 50: +11-13 % prefill on a 5060 Ti; RTX 40 by analogy). IQ4_XS GGUF weights go straight to int8; plain-basis weights (llama.cpp GGUFs) get SmoothQuant column scales, which keep the KLD at the FP16 prefill's (RTX 3090, Qwen3.8-27B IQ4_XS: prefill +20-25 % over FP16, +5-7 % over int8 before) |
+| `--nemochonk-chunk N` | 0 (auto) | NemoChonk prefill chunk / activation scratch rows (`0`: engine default `512` when `hidden > 4096`, `1024` otherwise; override `32..8192`, clamped so `chunk * top_k <= 65535`) |
+| `--nemochonk-super-max N` | 0 (auto) | NemoChonk layer-outer super-window cap in tokens (`0`: engine default `32768`; override `64..131072`) |
 
 ### Memory fit: what it does and how to override it
 

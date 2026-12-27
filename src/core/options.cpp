@@ -158,6 +158,8 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
         if (v != "on" && v != "off") throw std::invalid_argument("--prefill-fp8 must be on or off");
         o.prefill_fp8 = v == "on" ? 1 : 0;
     }
+    else if (a == "--nemochonk-chunk") o.nemo_chunk = count(0);
+    else if (a == "--nemochonk-super-max") o.nemo_super_max = count(0);
     else if (a == "--prompt-cache") {
         const std::string v = value();
         if (v != "on" && v != "off") throw std::invalid_argument("--prompt-cache must be on or off");
