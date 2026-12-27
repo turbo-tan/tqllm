@@ -8,6 +8,7 @@
 #include "device_free_cuda.hpp"
 #include "host_expert_tier_plan.hpp"
 #include "host_pinned_chunk_cuda.hpp"
+#include "host_tier_attach.hpp"
 #include "host_tier_speeds.hpp"
 #include "prefill_observer.hpp"
 #include "tp_comm.hpp"
@@ -70,25 +71,10 @@ void NemoChonkCuda::free_host_tier_chunk(int chunk_idx, char * ptr) noexcept {
 
 int NemoChonkCuda::attach_host_tier_chunks(int max_add, size_t ram_floor, size_t vram_floor, bool allow_thp) {
     if (!host_tier || max_add <= 0) return 0;
-    const size_t chunk_b = host_tier->chunk_bytes();
-    const size_t total_b = host_ram_bytes();
-    int added = 0;
-    for (int k = 0; k < host_tier->chunks() && added < max_add; ++k) {
-        if (host_tier->attached(k)) continue;
-        const size_t avail_b = host_available_ram_bytes();
-        if (avail_b < chunk_b || avail_b - chunk_b < ram_floor) break;
-        if (vram_floor > 0 && device_free_bytes() <= vram_floor) break;
-        char * m = alloc_host_tier_chunk(k, chunk_b, allow_thp, avail_b, total_b);
-        if (!m) break;
-        try {
-            host_tier->attach(k, m);
-        } catch (...) {
-            free_host_tier_chunk(k, m);
-            throw;
-        }
-        ++added;
-    }
-    return added;
+    return host_tier_attach_chunks_loop(
+               *host_tier, host_tier_chunks, host_tier->chunks(), max_add,
+               ram_floor, vram_floor, host_tier_reserve_b, allow_thp)
+        .added;
 }
 
 void NemoChonkCuda::calibrate_cpu_lane_once() {
@@ -189,7 +175,7 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     // payload bytes would overestimate coverage by up to kHostTierDefaultCoalesceRatio).
     size_t tier_unit_total_b = 0;
     for (int mi = 0; mi < n_local_moe; ++mi) {
-        if (host_tier->has_layer(mi)) tier_unit_total_b += host_tier->block_bytes(mi) * size_t(cfg.n_expert);
+        if (host_tier->has_layer(mi)) tier_unit_total_b += host_tier->layer_backing_bytes(mi);
     }
     const size_t eff_total_b = (tier_unit_total_b > host_tier_total_experts_b) ? tier_unit_total_b : host_tier_total_experts_b;
     const size_t eff_vram_b = (eff_total_b > host_tier_total_experts_b && host_tier_total_experts_b > 0)
@@ -339,7 +325,7 @@ void NemoChonkCuda::fit_host_tier() {
                 if (it == cls_sizes.end()) {
                     c_idx = int(cls_sizes.size());
                     cls_sizes.push_back(cb);
-                    est_cls_rooms.push_back(want_chunks * host_tier->layer_per_chunk(mi));
+                    est_cls_rooms.push_back(want_chunks * host_tier->layer_total_per_chunk(mi));
                 } else {
                     c_idx = int(it - cls_sizes.begin());
                 }

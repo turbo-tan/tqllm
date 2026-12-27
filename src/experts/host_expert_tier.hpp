@@ -14,12 +14,11 @@
 // Blocks pinned during one cache call are never taken by that call.
 #include "host_expert_tier_plan.hpp"
 #include "host_tier_index.hpp"
+#include "host_tier_read_pool.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -32,13 +31,11 @@
 #include <numeric>
 #include <new>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 #include <vector>
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
-#include <sys/resource.h>
 #endif
 
 namespace tqllm {
@@ -313,6 +310,12 @@ public:
         for (int ci : layer_cls(layer)) m = std::min(m, classes_[size_t(ci)]->per_chunk);
         return m == std::numeric_limits<int>::max() ? 0 : m;
     }
+    int layer_total_per_chunk(int layer) const {
+        if (!has_expert_classes_) return cls(layer).per_chunk;
+        int sum = 0;
+        for (int ci : layer_cls(layer)) sum += classes_[size_t(ci)]->per_chunk;
+        return sum;
+    }
     // the expert's bytes if held (touched), else null
     const char * find(int layer, int expert) { auto & c = cls_exp(layer, expert); const int b = c.index.find(layer, expert); return b < 0 ? nullptr : block(c, b); }
     // Same as find(), plus pins the block until unpin_all() so interleaved demotions in the same batch cannot evict it.
@@ -567,7 +570,7 @@ public:
                 ~PoolGuard() noexcept { if (armed) self->release_pool(); }
             } pool_guard{this, true};
             start_pool_locked();
-            ReadPool & p = *pool_;
+            HostTierReadPool & p = *pool_;
             const size_t n_miss = out.miss_pos.size();
             const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;
             const size_t total_jobs = n_miss * P;
@@ -1066,7 +1069,7 @@ public:
                 ~PoolGuard() noexcept { if (armed) self->release_pool(); }
             } pool_guard{this, true};
             start_pool_locked();
-            ReadPool & p = *pool_;
+            HostTierReadPool & p = *pool_;
             const size_t n_miss = out.miss_pos.size();
             const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;
             const size_t total_jobs = n_miss * P;
@@ -1528,30 +1531,6 @@ private:
         return *classes_[size_t(k)];
     }
     const Class & cls(int layer) const { return const_cast<HostExpertTier *>(this)->cls(layer); }
-    struct ReadPool {
-        std::mutex mu;
-        std::condition_variable cv_work, cv_done;
-        std::vector<std::thread> workers;
-        bool stop = false;
-        uint64_t gen = 0;
-        size_t active = 0;
-        size_t total_jobs = 0;
-        std::atomic<size_t> next{0};
-        std::atomic<size_t> remaining_workers{0};
-        const std::function<void(size_t)> * job = nullptr;
-        std::function<void()> on_all_done;
-        std::mutex err_mu;
-        std::exception_ptr error;
-        std::vector<uint8_t> failed;
-        ~ReadPool() noexcept {
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                stop = true;
-            }
-            cv_work.notify_all();
-            for (auto & t : workers) if (t.joinable()) t.join();
-        }
-    };
     void load_miss_part(int layer, int id, size_t P, size_t part, char * dst, bool use_raw) const {
         if (P > 1) {
             if (use_raw && raw_part_load_) raw_part_load_(layer, id, int(part), dst);
@@ -1560,51 +1539,19 @@ private:
             load_(layer, id, dst);
         }
     }
-    void publish_pool_job(ReadPool & p, size_t total_jobs, std::function<void(size_t)> job,
+    void publish_pool_job(HostTierReadPool & p, size_t total_jobs, std::function<void(size_t)> job,
                           std::function<void()> on_done) noexcept {
         async_job_ = std::move(job);
-        p.on_all_done = std::move(on_done);
-        p.total_jobs = total_jobs;
-        p.next.store(0, std::memory_order_relaxed);
-        p.remaining_workers.store(p.workers.size(), std::memory_order_relaxed);
-        p.job = &async_job_;
-        p.error = nullptr;
-        {
-            std::lock_guard<std::mutex> plk(p.mu);
-            p.active = p.workers.size();
-            ++p.gen;
-        }
-        p.cv_work.notify_all();
+        p.publish(total_jobs, &async_job_, std::move(on_done));
     }
-    void abort_pool_job(ReadPool & p) noexcept {
-        p.next.store(p.total_jobs, std::memory_order_relaxed);
-        {
-            std::unique_lock<std::mutex> lk(p.mu);
-            p.cv_done.wait(lk, [&] { return p.active == 0; });
-        }
-        p.job = nullptr;
-        p.on_all_done = nullptr;
+    void abort_pool_job(HostTierReadPool & p) noexcept {
+        p.abort();
         async_job_ = nullptr;
         release_pool();
     }
-    void join_pool_with_help(ReadPool & p, std::exception_ptr & error,
+    void join_pool_with_help(HostTierReadPool & p, std::exception_ptr & error,
                              std::vector<uint8_t> & failed, bool & main_helped) {
-        for (size_t i; (i = p.next.fetch_add(1, std::memory_order_relaxed)) < p.total_jobs;) {
-            main_helped = true;
-            try { async_job_(i); } catch (...) {
-                std::lock_guard<std::mutex> g(p.err_mu);
-                if (!p.error) p.error = std::current_exception();
-                p.failed[i] = 1u;
-            }
-        }
-        {
-            std::unique_lock<std::mutex> lk(p.mu);
-            p.cv_done.wait(lk, [&] { return p.active == 0; });
-        }
-        p.job = nullptr;
-        p.on_all_done = nullptr;
-        error = p.error;
-        failed = std::move(p.failed);
+        p.join_with_help(async_job_, error, failed, main_helped);
         async_job_ = nullptr;
         release_pool();
     }
@@ -1632,55 +1579,11 @@ private:
     }
     void start_pool_locked() {
         if (pool_ || readers_ <= 1) return;
-        auto p = std::make_unique<ReadPool>();
-        const int n_bg = readers_ - 1;
-        p->workers.reserve(size_t(n_bg));
 #if defined(__linux__)
-        const bool restore_aff = has_init_affinity_;
-        const cpu_set_t init_aff = init_affinity_;
-        const bool low_prio = reader_low_prio_;
-#endif
-        for (int w = 0; w < n_bg; ++w) {
-#if defined(__linux__)
-            p->workers.emplace_back([rp = p.get(), restore_aff, init_aff, low_prio] {
-                if (low_prio) {
-                    errno = 0;
-                    const int cur = getpriority(PRIO_PROCESS, 0);
-                    const int target = (cur == -1 && errno != 0) ? 10 : std::min(19, cur + 10);
-                    (void) setpriority(PRIO_PROCESS, 0, target);
-                }
-                if (restore_aff) {
-                    (void) pthread_setaffinity_np(pthread_self(), sizeof(init_aff), &init_aff);
-                }
+        pool_ = std::make_unique<HostTierReadPool>(readers_ - 1, reader_low_prio_, has_init_affinity_, init_affinity_);
 #else
-            p->workers.emplace_back([rp = p.get()] {
+        pool_ = std::make_unique<HostTierReadPool>(readers_ - 1);
 #endif
-                uint64_t seen = 0;
-                for (;;) {
-                    {
-                        std::unique_lock<std::mutex> lk(rp->mu);
-                        rp->cv_work.wait(lk, [&] { return rp->stop || rp->gen != seen; });
-                        if (rp->stop) return;
-                        seen = rp->gen;
-                    }
-                    for (size_t i; (i = rp->next.fetch_add(1, std::memory_order_relaxed)) < rp->total_jobs;) {
-                        try { (*rp->job)(i); } catch (...) {
-                            std::lock_guard<std::mutex> g(rp->err_mu);
-                            if (!rp->error) rp->error = std::current_exception();
-                            rp->failed[i] = 1u;
-                        }
-                    }
-                    if (rp->remaining_workers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        if (rp->on_all_done) rp->on_all_done();
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(rp->mu);
-                        if (--rp->active == 0) rp->cv_done.notify_one();
-                    }
-                }
-            });
-        }
-        pool_ = std::move(p);
     }
     // runs n jobs on up to readers_ persistent threads (the calling thread included); a failed job runs `undo`
     // and the first error is rethrown after every job has finished
@@ -1708,33 +1611,9 @@ private:
                 pool_ready = true;
             } catch (...) {}
             if (pool_ready) {
-                ReadPool & p = *pool_;
-                p.total_jobs = n;
-                p.next.store(0, std::memory_order_relaxed);
-                p.remaining_workers.store(p.workers.size(), std::memory_order_relaxed);
-                p.job = &job;
-                p.on_all_done = nullptr;
-                p.error = nullptr;
-                {
-                    std::lock_guard<std::mutex> lk(p.mu);
-                    p.active = p.workers.size();
-                    ++p.gen;
-                }
-                p.cv_work.notify_all();
-                for (size_t i; (i = p.next.fetch_add(1, std::memory_order_relaxed)) < n;) {
-                    try { job(i); } catch (...) {
-                        std::lock_guard<std::mutex> g(p.err_mu);
-                        if (!p.error) p.error = std::current_exception();
-                        p.failed[i] = 1u;
-                    }
-                }
-                {
-                    std::unique_lock<std::mutex> lk(p.mu);
-                    p.cv_done.wait(lk, [&] { return p.active == 0; });
-                }
-                p.job = nullptr;
-                error = p.error;
-                failed = std::move(p.failed);
+                bool dummy = false;
+                pool_->publish(n, &job, nullptr);
+                pool_->join_with_help(job, error, failed, dummy);
                 ran_pool = true;
             }
         }
@@ -1808,7 +1687,7 @@ private:
     void release_pool() noexcept { pool_busy_.store(false, std::memory_order_release); }
     std::atomic<bool> pool_busy_{false};
     std::function<void(size_t)> async_job_;
-    std::unique_ptr<ReadPool> pool_;
+    std::unique_ptr<HostTierReadPool> pool_;
     bool reader_low_prio_ = false;
 #if defined(__linux__)
     bool has_init_affinity_ = false;

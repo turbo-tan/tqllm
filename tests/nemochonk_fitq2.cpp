@@ -1707,6 +1707,125 @@ void test_fitq2_bf16_read_write_close_calls() {
     std::printf("  nemochonk_fitq2 BF16 read/write close calls OK\n");
 }
 
+// Mixed-code FITQ 2.0 (fq2p5 / fq3p5 / fq5 in the same MoE layer): exercises NemoChonk's compact
+// per-expert HostExpertTier classes, compact_sized CPU lane, exact layer_backing_bytes(), full-VRAM
+// vs partial-VRAM decode/prefill parity, and NemoChonkCuda::a8_ws_or_null capture-time guard.
+void test_mixed_code_fitq2_compact_host_tier() {
+    std::printf("-- test_mixed_code_fitq2_compact_host_tier --\n");
+    GgufFile g = make_synthetic_fitq2_nemochonk(/*all_shared_in=*/true);
+    static constexpr int n_exp = 128, latent = 128, F_exp = 4096;
+    g.kv["nemochonk.expert_feed_forward_length"].arr = {0.0, double(F_exp), double(F_exp), double(F_exp)};
+
+    const uint8_t codes[3] = {kFitqCodeFq2p5, kFitqCodeFq3p5, kFitqCodeFq5};
+    uint32_t seed = 77000u;
+    for (int b = 1; b <= 3; ++b) {
+        const std::string p = "blk." + std::to_string(b) + ".";
+        const auto shared_s = make_signs(latent, seed++);
+        auto ups = std::make_shared<std::vector<std::vector<char>>>(3);
+        auto dns = std::make_shared<std::vector<std::vector<char>>>(3);
+        for (int c = 0; c < 3; ++c) {
+            (*ups)[size_t(c)] = make_v2_payload(codes[c], F_exp, latent, true, true, seed++, &shared_s, 0.04f);
+            (*dns)[size_t(c)] = make_v2_payload(codes[c], latent, F_exp, true, true, seed++, nullptr, 0.04f);
+        }
+        auto exp_kind = [](uint64_t e) -> size_t { return (e < 52u) ? 0u : ((e < 104u) ? 1u : 2u); };
+        auto reg_mixed = [&](const std::string & name, int rows, int cols,
+                             std::shared_ptr<std::vector<std::vector<char>>> slices) {
+            size_t max_slot = 0;
+            for (const auto & s : *slices) max_slot = std::max(max_slot, s.size());
+            auto layouts = std::make_shared<std::vector<uint8_t>>(size_t(n_exp), 0u);
+            for (int e = 0; e < n_exp; ++e) {
+                (*layouts)[size_t(e)] = fitq2_pack_layout(codes[exp_kind(uint64_t(e))], true);
+            }
+            GgufTensor t;
+            t.type = GGML_FITQ2_EXPS;
+            t.ne = {uint64_t(cols), uint64_t(rows), uint64_t(n_exp)};
+            t.bytes = uint64_t(max_slot) * uint64_t(n_exp);
+            t.slot_bytes = max_slot;
+            t.uniform_slices = false;
+            t.slice_layouts = layouts;
+            t.read_slice_part = [slices, max_slot, exp_kind](uint64_t e, int part_idx, int,
+                                                             char * dst, size_t dst_b, bool) {
+                if (part_idx > 0) return;
+                const auto & src = (*slices)[exp_kind(e)];
+                CHK(e < uint64_t(n_exp) && (dst_b == src.size() || dst_b == max_slot));
+                std::memcpy(dst, src.data(), src.size());
+                if (dst_b > src.size()) std::memset(dst + src.size(), 0, dst_b - src.size());
+            };
+            const auto rp = t.read_slice_part;
+            t.read_slice_body = [rp](uint64_t e, char * dst, size_t dst_b, bool dp) { rp(e, 0, 1, dst, dst_b, dp); };
+            const auto rb = t.read_slice_body;
+            t.make_slice = [rb, max_slot](uint64_t e) {
+                std::vector<char> out(max_slot);
+                rb(e, out.data(), out.size(), false);
+                return out;
+            };
+            g.tensors[name] = std::move(t);
+        };
+        reg_mixed(p + "ffn_up_exps.weight", F_exp, latent, ups);
+        reg_mixed(p + "ffn_down_exps.weight", latent, F_exp, dns);
+        const auto desc = make_a8_input_desc(latent, shared_s);
+        GgufValue & v = g.kv["tqllm.a8." + p + "gate_input"];
+        v.num = 7.0;
+        v.str.assign(desc.data(), desc.size());
+    }
+
+    const NemoChonkConfig cfg = nemochonk_parse_config(g);
+    nemochonk_validate_schema(g, cfg);
+    const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, 256, /*with_mtp=*/false);
+    const size_t part_budget = (plan.moe_slot_bytes[0] + plan.moe_slot_bytes[1] + plan.moe_slot_bytes[2]) * 12u;
+
+    NemoChonkCuda gpu_full(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                           size_t(512) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/false, false);
+    NemoChonkCuda gpu_part(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                           part_budget, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/false, false);
+    gpu_part.fit_host_tier();
+    CHK(gpu_part.host_tier != nullptr && gpu_part.host_tier->has_expert_classes());
+    CHK(gpu_part.host_tier->classes() == 3);
+    CHK(gpu_part.host_tier->layer_backing_bytes(0) < gpu_part.moe_slot_bytes[0] * size_t(n_exp));
+    CHK(gpu_part.moe_bank[0].sized != nullptr);
+    if (HostTierCpuExec::default_threads() > 0) {
+        CHK(gpu_part.moe_cpu_desc[0].compact_sized != nullptr);
+    }
+
+    // Verify NemoChonkCuda::a8_ws_or_null fails loudly when undersized during active CUDA graph capture.
+    {
+        cudaStream_t cap_s = nullptr;
+        CHK(cudaStreamCreateWithFlags(&cap_s, cudaStreamNonBlocking) == cudaSuccess);
+        CHK(cudaStreamBeginCapture(cap_s, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+        bool threw = false;
+        try {
+            (void) NemoChonkCuda::a8_ws_or_null(gpu_full.a8_dense_ws, 16u, 32u, cap_s);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        cudaGraph_t tmp_g = nullptr;
+        (void) cudaStreamEndCapture(cap_s, &tmp_g);
+        if (tmp_g) (void) cudaGraphDestroy(tmp_g);
+        (void) cudaStreamDestroy(cap_s);
+        CHK(threw);
+    }
+
+    std::vector<uint32_t> prompt(24);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 17u + 5u) % 256u);
+    uint32_t tf = gpu_full.forward(prompt.data(), 0, int(prompt.size()), true, nullptr, true, false, false);
+    uint32_t tp = gpu_part.forward(prompt.data(), 0, int(prompt.size()), true, nullptr, true, false, false);
+    const auto lf = download_logits(gpu_full);
+    const auto lp = download_logits(gpu_part);
+    const auto mp = compare_vecs(lf, lp);
+    CHK(tf == tp && mp.cosine > 0.9999 && mp.max_abs < 0.05);
+    for (int s = 0; s < 6; ++s) {
+        const uint32_t pos = uint32_t(prompt.size()) + uint32_t(s);
+        tf = gpu_full.step(tf, pos, true, nullptr);
+        tp = gpu_part.step(tp, pos, true, nullptr);
+        CHK(tf == tp);
+    }
+    std::printf("  mixed-code FITQ2 compact HostTier OK (classes=%d, backing=%.2f vs widest=%.2f MiB, cos=%.6f)\n",
+                gpu_part.host_tier->classes(),
+                double(gpu_part.host_tier->layer_backing_bytes(0)) / double(size_t(1) << 20),
+                double(gpu_part.moe_slot_bytes[0] * size_t(n_exp)) / double(size_t(1) << 20),
+                mp.cosine);
+}
+
 }  // namespace
 
 int main() {
@@ -1717,6 +1836,7 @@ int main() {
     }
     test_fitq2_nemochonk_end_to_end();
     test_mixed_fitq2_mxfp4_host_tier();
+    test_mixed_code_fitq2_compact_host_tier();
     test_fitq2_bf16_read_write_close_calls();
     test_mixed_expert_cache_layer_ff();
     std::printf("nemochonk-fitq2: ALL PASSED\n");
