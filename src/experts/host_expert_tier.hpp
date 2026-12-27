@@ -1289,6 +1289,11 @@ public:
         for (const auto & c : classes_) n += size_t(std::max(0, c->per_chunk)) * c->bytes;
         return n;
     }
+    int chunk_block_count() const {
+        int n = 0;
+        for (const auto & c : classes_) n += std::max(0, c->per_chunk);
+        return n;
+    }
     int resident() const { int n = 0; for (const auto & c : classes_) n += c->index.resident(); return n; }
     // Backing slot bytes in pinned RAM (`c->bytes`, >= payload `layer_bytes` under class coalescing);
     // I/O counters in `stats()` report exact payload bytes (`layer_bytes_`).
@@ -1815,16 +1820,22 @@ inline bool attach_fixed(HostExpertTier & tier, int fixed, Alloc alloc, Free rel
 
 // Fill the tier's free blocks (at start or after attaching new chunks; skipping already-resident experts). Layers
 // take turns, `step` experts each, so every layer gets its share of its size class; nothing is evicted. owned[l]:
-// the tier holds layer l. Returns the newly read expert count.
-inline int warm_tier(HostExpertTier & tier, const std::vector<char> & owned, int experts, int step = 64) {
+// the tier holds layer l. `max_reads > 0` caps total experts read in this call (0 = unbounded). Returns newly read count.
+inline int warm_tier(HostExpertTier & tier, const std::vector<char> & owned, int experts, int step = 64,
+                     int max_reads = 0) {
     int read = 0;
     const int nlayers = int(owned.size());
     std::vector<int> next(size_t(nlayers), 0);
+    struct MarkGuard {
+        HostExpertTier & tier;
+        ~MarkGuard() noexcept { tier.mark(); }
+    } mark_guard{tier};
     for (;;) {
         bool any = false;
         for (int l = 0; l < nlayers; ++l) {
             if (!owned[size_t(l)]) continue;
-            const int cap = std::min(step, tier.room(l));
+            int cap = std::min(step, tier.room(l));
+            if (max_reads > 0) cap = std::min(cap, max_reads - read);
             if (cap <= 0) continue;
             std::vector<int> ids;
             ids.reserve(size_t(cap));
@@ -1832,11 +1843,22 @@ inline int warm_tier(HostExpertTier & tier, const std::vector<char> & owned, int
                 if (tier.peek(l, e) < 0) ids.push_back(e);
             }
             if (ids.empty()) continue;
-            tier.ensure(l, ids, [] {}); tier.unpin_all(); read += int(ids.size()); any = true;
+            struct UnpinGuard {
+                HostExpertTier & tier;
+                bool active = true;
+                ~UnpinGuard() noexcept {
+                    if (active) tier.unpin_all();
+                }
+            } unpin_guard{tier};
+            tier.ensure(l, ids, [] {});
+            tier.unpin_all();
+            unpin_guard.active = false;
+            read += int(ids.size());
+            any = true;
+            if (max_reads > 0 && read >= max_reads) return read;
         }
         if (!any) break;
     }
-    tier.mark();  // the read is over: a buffer the load pins next may take a chunk back
     return read;
 }
 

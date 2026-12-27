@@ -1484,8 +1484,8 @@ inline uint64_t sequence_host_bytes(uint64_t rows, uint64_t kv_per_row, uint64_t
     const uint64_t all = rows * (kv_per_row + index_per_row);
     return all > counted ? all - counted : 0;
 }
-inline int host_tier_chunks(uint64_t full_prompt_host) {
-    return int((full_prompt_host + kHostTierReserve - kHostTierDecodeReserve) / kHostTierChunk);
+inline int host_tier_chunks(uint64_t full_prompt_host, bool split = false) {
+    return split ? 0 : int((full_prompt_host + kHostTierReserve - kHostTierDecodeReserve) / kHostTierChunk);
 }
 // RAM the elastic chunks leave available for what comes next
 inline uint64_t host_tier_keep(bool multi_chunk_prompt, uint64_t prompt_host) {

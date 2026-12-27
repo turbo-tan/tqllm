@@ -376,7 +376,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         if (blocks > 0) {
             auto * loader = f.tier_loader.get();
             // the elastic chunks hold experts with the RAM a long prompt's host buffers take while no such prompt runs
-            const int chunks = tqllm::flashnext::host_tier_chunks(prompt_host);
+            // (--split layer never attaches elastic chunks at startup, idle, or request start, so reserve 0 slots there)
+            const int chunks = tqllm::flashnext::host_tier_chunks(prompt_host, bool(run.split));
             f.tier_owned.assign(size_t(c.layers), 0);
             for (int l = 0; l < c.layers; ++l) f.tier_owned[size_t(l)] = !run.split || run.lr.owns(uint32_t(l));
             f.tier = std::make_unique<tqllm::HostExpertTier>(c.layers, c.experts, layer_bytes, f.tier_mem, bytes,
@@ -402,8 +403,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
             f.tier_ring_half = uint64_t(c.experts) * block;  // fitted at each request start (after the MTP pack is pinned)
             if (tile_banks) { tqllm_cuda::set_tiled_experts(true); run.tile_experts = true; }  // the tier holds the pinned pack's tiled layout
         }
-        if (f.tier) std::fprintf(stderr, "tqllm: host expert tier: %d elastic chunks of %.0f MB (attached while idle as RAM allows)\n",
-                                 f.tier->chunks() - f.tier_fixed, chunk / 1048576.0);
+        if (f.tier && f.tier->chunks() > f.tier_fixed)
+            std::fprintf(stderr, "tqllm: host expert tier: %d elastic chunks of %.0f MB (attached while idle as RAM allows)\n",
+                         f.tier->chunks() - f.tier_fixed, chunk / 1048576.0);
         std::fprintf(stderr, "tqllm: host expert tier: %d blocks of %.2f MB mean (%d size classes) = %.1f GB pinned (%.1f GB available, %.1f GB kept for a full prompt's host buffers, %.1f GB ring, %.0f GB reserve) in %.1f s\n",
                      blocks, mean / 1e6, f.tier ? f.tier->classes() : 0, bytes / 1e9, avail / 1e9, prompt_host / 1e9, ring / 1e9,
                      tqllm::flashnext::kHostTierReserve / 1e9, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -1396,12 +1398,12 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // everywhere on the broadcast rows)
     f.cp->run.head_only = f.cp->run.split && slots_.size() == 1;
     f.cp->run.last_rank = !f.cp->run.split || f.cp->run.split->rank() == f.cp->run.split->world() - 1;
+    if (!f.cp->run.split && f.tier) (void) attach_idle_tier(std::numeric_limits<int>::max());
+    warm_decode_graphs();
     if (f.cp->run.ep) {  // --split experts: rank 0 reads the lease; rank 1 lends this box while it has no request of its own
         f.cp->run.experts = std::make_shared<tqllm::ExpertParallel>(f.cp->run.ep, flashnext_expert_shard(*f.cp, *f.cache));
         f.cp->run.experts->start([this] { for (const auto & sl : slots_) if (sl.serving_) return false; return true; });
     }
-    if (!f.cp->run.split && f.tier) (void) attach_idle_tier(std::numeric_limits<int>::max());
-    warm_decode_graphs();
 }
 
 uint64_t FlashNextEngine::idle_tier_need() const {
@@ -1456,7 +1458,10 @@ bool FlashNextEngine::attach_idle_tier(int max_attach) {
         for (char o : f_.tier_owned) owned_experts += o ? uint64_t(f_.cp->config.experts) : 0;
         int warmed = 0;
         if (tqllm::flashnext::warm_host_tier(uint64_t(f_.tier->blocks()), owned_experts)) {
-            warmed = tqllm::warm_tier(*f_.tier, f_.tier_owned, f_.cp->config.experts);
+            const int max_warm = max_attach == std::numeric_limits<int>::max()
+                ? 0
+                : std::max(1, f_.tier->chunk_block_count());
+            warmed = tqllm::warm_tier(*f_.tier, f_.tier_owned, f_.cp->config.experts, 64, max_warm);
             f_.tier->complete(f_.tier->mark() + 1);
         }
         std::fprintf(stderr, "tqllm: host expert tier: idle attached chunks %d -> %d of %d (%d warmed, %.1f GB kept available)\n",

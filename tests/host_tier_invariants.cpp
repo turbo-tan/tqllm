@@ -452,6 +452,31 @@ int main() {
         check(!tqllm::tier_can_attach_chunk(t_short, 0, uint64_t(4) << 30),
               "tier_can_attach_chunk skips sub-chunk remainder (368 * 1454080)");
     }
+    {   // warm_tier() RAII unpin on throw (no leaked pins blocking detach) and bounded max_reads per idle slice.
+        const std::vector<size_t> s1{100};
+        std::vector<char> b(1600), c0(1600);
+        HostExpertTier tf(1, 64, s1, b.data(), b.size(),
+                          [](int, int e, char * d) {
+                              if (e == 5) throw std::runtime_error("simulated disk read error");
+                              std::memset(d, 1 + e, 100);
+                          }, 1, 1600, 1);
+        tf.attach(0, c0.data());
+        bool threw = false;
+        try { (void) tqllm::warm_tier(tf, {1}, 64, 16); } catch (const std::runtime_error &) { threw = true; }
+        check(threw, "warm_tier propagates read error");
+        check(tf.detach(0) == c0.data(), "detach succeeds after warm_tier throw (no leaked pins)");
+        int reads = 0;
+        HostExpertTier tb(1, 64, s1, b.data(), b.size(),
+                          [&](int, int e, char * d) { ++reads; std::memset(d, 1 + e, 100); }, 1, 1600, 1);
+        tb.attach(0, c0.data());
+        check(tqllm::warm_tier(tb, {1}, 64, 16, 10) == 10 && reads == 10 && tb.resident() == 10,
+              "warm_tier max_reads=10 warms exactly 10 experts");
+        check(tqllm::warm_tier(tb, {1}, 64, 16, 10) == 10 && reads == 20 && tb.resident() == 20,
+              "warm_tier follow-up bounded call warms next 10 distinct experts");
+        check(tqllm::warm_tier(tb, {1}, 64, 16, 0) == 12 && reads == 32 && tb.resident() == 32,
+              "warm_tier max_reads=0 finishes remaining free blocks");
+        check(tb.chunk_block_count() == 16, "chunk_block_count reports per-chunk block capacity");
+    }
     {   // contiguous_ptr_run coalesces adjacent cold ring blocks and stops at gaps or nulls.
         char buf[6 * 64];
         const char * ptrs[6] = {buf, buf + 64, buf + 128, buf + 256, buf + 320, nullptr};
