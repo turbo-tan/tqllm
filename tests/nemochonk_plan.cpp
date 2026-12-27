@@ -1968,6 +1968,26 @@ int main() {
               "deferred_async_promote_bytes: max_promotes > 0 clamps peer byte budget");
     }
 
+    {   // Preload retry margin (overflow-safe) and plan-derived batch size (#421).
+        constexpr size_t kMax = std::numeric_limits<size_t>::max(), kMiB = size_t(1) << 20;
+        check(!nemochonk_preload_retry_ready(100u, 100u, 0u) && !nemochonk_preload_retry_ready(100u, 100u, 64u) &&
+                  !nemochonk_preload_retry_ready(101u, 100u, 64u) && !nemochonk_preload_retry_ready(163u, 100u, 64u) &&
+                  nemochonk_preload_retry_ready(164u, 100u, 64u) && nemochonk_preload_retry_ready(200u, 100u, 64u) &&
+                  nemochonk_preload_retry_ready(501u, 500u, 0u) && !nemochonk_preload_retry_ready(99u, 100u, 0u),
+              "preload_retry_ready: margin, strict growth at 0, and no underflow");
+        check(!nemochonk_preload_retry_ready(kMax - 10u, kMax - 20u, 100u) && nemochonk_preload_retry_ready(kMax, kMax - 100u, 100u) &&
+                  !nemochonk_preload_retry_ready(100u, kMax, kMax) && nemochonk_preload_retry_ready(kMax, 0u, kMax),
+              "preload_retry_ready: overflow-safe at SIZE_MAX");
+        check(nemochonk_preload_batch_for_plan(0u, 0u, 512) == 32 && nemochonk_preload_batch_for_plan(0u, 256u * kMiB, 512) == 32 &&
+                  nemochonk_preload_batch_for_plan(8u * kMiB, 0u, 512) == 32 && nemochonk_preload_batch_for_plan(8u * kMiB, 160u * kMiB, 0) == 32 &&
+                  nemochonk_preload_batch_for_plan(8u * kMiB, 16u * kMiB, 512) == 8 && nemochonk_preload_batch_for_plan(8u * kMiB, 1u, 512) == 8 &&
+                  nemochonk_preload_batch_for_plan(8u * kMiB, 160u * kMiB, 512) == 20 && nemochonk_preload_batch_for_plan(8u * kMiB, 256u * kMiB, 512) == 32 &&
+                  nemochonk_preload_batch_for_plan(8u * kMiB, 1024u * kMiB, 512) == 64 && nemochonk_preload_batch_for_plan(1u, kMax, 512) == 64 &&
+                  nemochonk_preload_batch_for_plan(8u * kMiB, 1024u * kMiB, 16) == 16 && nemochonk_preload_batch_for_plan(0u, 0u, 4) == 4 &&
+                  nemochonk_preload_batch_for_plan(8u * kMiB, 16u * kMiB, 4) == 4,
+              "preload_batch_for_plan: defaults to 32, clamps [8, 64], caps at n_expert");
+    }
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;

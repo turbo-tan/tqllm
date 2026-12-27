@@ -1782,7 +1782,30 @@ struct NemoChonkDecodeGraphKey {
     bool operator==(const NemoChonkDecodeGraphKey &) const = default;
 };
 
+inline constexpr int kNemoChonkPreloadBatchMin = 8;
 inline constexpr int kNemoChonkPreloadBatch = 32;  // bounds prepare() staging; 128/512 load no faster (#360)
+inline constexpr int kNemoChonkPreloadBatchMax = 64;
+inline constexpr int kNemoChonkPreloadRetryCooldownMs = 5000;
+
+// Overflow-safe retry gate for paused background preload: free VRAM must grow past `paused_free_b`
+// by at least `need_margin_b` (and strictly grow when `need_margin_b == 0`).
+inline constexpr bool nemochonk_preload_retry_ready(size_t free_b, size_t paused_free_b,
+                                                    size_t need_margin_b) noexcept {
+    return free_b > paused_free_b && (free_b - paused_free_b) >= need_margin_b;
+}
+
+// Plan-derived preload slice size clamped to [8, 64] and `n_expert`; defaults to 32 when unset.
+inline constexpr int nemochonk_preload_batch_for_plan(size_t expert_bytes, size_t staging_budget_b,
+                                                      int n_expert) noexcept {
+    if (n_expert <= 0) return kNemoChonkPreloadBatch;
+    int batch = kNemoChonkPreloadBatch;
+    if (expert_bytes > 0 && staging_budget_b > 0) {
+        const size_t fit = staging_budget_b / expert_bytes;
+        batch = fit >= size_t(kNemoChonkPreloadBatchMax) ? kNemoChonkPreloadBatchMax
+                : (fit <= size_t(kNemoChonkPreloadBatchMin) ? kNemoChonkPreloadBatchMin : int(fit));
+    }
+    return batch > n_expert ? n_expert : batch;
+}
 
 // Incremental cursor for background full-bank expert preloading (#362): walks full-capacity MoE layers
 // in slices of up to `batch_size` non-resident experts, skipping partial layers and experts already loaded
