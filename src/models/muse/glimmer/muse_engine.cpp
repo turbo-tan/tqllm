@@ -998,15 +998,11 @@ void MuseEngine::allocate() {
             }
         }
 
-        if (hp.n_embd_head_k == 128) {
-            const size_t p_floats = size_t(kMaxVerifyN) * size_t(hp.n_head) *
-                                    size_t(mk::kAttnDecodeMaxSplits) * size_t(mk::kAttnDecodeSplitStride);
-            D.part = Buf(p_floats * sizeof(float));
-        } else {
-            const size_t p_floats = std::max<size_t>(
-                size_t(tqllm_cuda::attention_gen256_partial_floats(int(hp.n_head), int(context_), rows_)), 8192u);
-            D.part = Buf(p_floats * sizeof(float));
-        }
+        const size_t p_floats = (hp.n_embd_head_k == 128)
+            ? size_t(kMaxVerifyN) * size_t(hp.n_head) * size_t(mk::kAttnDecodeMaxSplits) * size_t(mk::kAttnDecodeSplitStride)
+            : std::max<size_t>(
+                  size_t(tqllm_cuda::attention_gen256_partial_floats(int(hp.n_head), int(context_), rows_)), 8192u);
+        D.part = Buf(p_floats * sizeof(float));
     }
 
     const uint32_t ring_pos = muse_swa_ring_size(hp.n_swa, context_, uint32_t(rows_));
@@ -1435,6 +1431,8 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
     bf16 * pr = D.proj.as<bf16>();
     bf16 * gu = D.gate_up.as<bf16>();
     bf16 * mlp = D.mlp.as<bf16>();
+    float * part = D.part.as<float>();
+    const size_t part_n = D.part.n / sizeof(float);
     const int * dp = D.dpos.as<int>();
 
     if (r == 0) {
@@ -1507,24 +1505,21 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
                                           n, H, hp.f_norm_rms_eps, norm_offset, D.stream);
             } else {
                 mk::rms_centered_prep(x, layer_[0].attn_norm.as<float>(), pre_out,
-                                      n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream,
-                                      D.part.as<float>(), D.part.n / sizeof(float));
+                                      n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream, part, part_n);
             }
         } else if (attn_preq_fq4) {
             mk::rms_scaleless_and_prenorm_fq4(x, layer_[0].attn_norm.as<float>(), D.fq4_xt.p, D.fq4_meta.p,
                                               n, H, hp.f_norm_rms_eps, norm_offset, D.stream);
         } else {
             mk::rms_scaleless_and_prenorm(x, layer_[0].attn_norm.as<float>(), pre_out,
-                                          n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream,
-                                          D.part.as<float>(), D.part.n / sizeof(float));
+                                          n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream, part, part_n);
         }
     } else if (attn_preq_fq4) {
         mk::rms_centered_prep_fq4(x, layer_[l_beg].attn_norm.as<float>(), D.fq4_xt.p, D.fq4_meta.p,
                                   n, H, hp.f_norm_rms_eps, norm_offset, D.stream);
     } else {
         mk::rms_centered_prep(x, layer_[l_beg].attn_norm.as<float>(), pre_out,
-                              n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream,
-                              D.part.as<float>(), D.part.n / sizeof(float));
+                              n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream, part, part_n);
     }
 
     const mk::PrepOut final_head_mode = head_prep_mode();
@@ -1660,8 +1655,7 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
             void * ffn_in = (ffn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
             mk::post_resid_prenorm_prep(pr, L.attn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                         x, L.ffn_norm.as<float>(), hp.f_norm_rms_eps, norm_offset,
-                                        ffn_in, n, H, ffn_mode, D.stream,
-                                        D.part.as<float>(), D.part.n / sizeof(float));
+                                        ffn_in, n, H, ffn_mode, D.stream, part, part_n);
         }
 
         const mk::PrepOut down_mode = prep_mode_for(L.ffn_down);
@@ -1731,8 +1725,7 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
                 void * next_in = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
                 mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                             x, layer_[l + 1u].attn_norm.as<float>(), hp.f_norm_rms_eps, norm_offset,
-                                            next_in, n, H, attn_mode, D.stream,
-                                            D.part.as<float>(), D.part.n / sizeof(float));
+                                            next_in, n, H, attn_mode, D.stream, part, part_n);
             }
         } else if (is_last_rank && head && (all_rows || n == 1)) {
             if (head_fq4_preq) {
@@ -1744,13 +1737,11 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
                 void * head_in = (final_head_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
                 mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                             x, out_norm_.as<float>(), hp.f_norm_rms_eps, 0.0f,
-                                            head_in, n, H, final_head_mode, D.stream,
-                                            D.part.as<float>(), D.part.n / sizeof(float));
+                                            head_in, n, H, final_head_mode, D.stream, part, part_n);
             }
         } else {
             mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
-                                        x, nullptr, 0.0f, 0.0f, nullptr, n, H, mk::PrepOut::Bf16, D.stream,
-                                        D.part.as<float>(), D.part.n / sizeof(float));
+                                        x, nullptr, 0.0f, 0.0f, nullptr, n, H, mk::PrepOut::Bf16, D.stream, part, part_n);
         }
         if (drafter_ && capture_feat_ && !skip_feat_tap_ && feat_slot_[l] >= 0 && !tap_done) {
             if (is_last_rank) {
@@ -1820,8 +1811,7 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
     if (n > 1) {
         void * head_in = (final_head_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
         mk::rms_centered_prep(x + size_t(n - 1) * size_t(H), out_norm_.as<float>(), head_in,
-                              1, H, hp.f_norm_rms_eps, 0.0f, final_head_mode, D.stream,
-                              D.part.as<float>(), D.part.n / sizeof(float));
+                              1, H, hp.f_norm_rms_eps, 0.0f, final_head_mode, D.stream, part, part_n);
     }
     linear_head_prepared(nr, final_head_mode);
     mk::logit_scale_softcap_argmax(logits_.as<float>(), hp.vocab_size, hp.f_logit_scale,
