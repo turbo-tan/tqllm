@@ -365,6 +365,7 @@ bool FlashNextEngine::restore_mtp_bank() {
     if (!mc || !f_.mtp_bank_bytes) return false;
     const int L = f_.cp->config.layers;
     if (mc->bank_ready(L) || !mc->has_layout(L)) return false;
+    if (!reclaim_host_gathers_for_mtp(*f_.cp, f_.mtp_bank_bytes)) return false;
     std::vector<int> ids(size_t(std::min(mc->plan_slots(L), mc->experts())));
     for (size_t e = 0; e < ids.size(); ++e) ids[e] = int(e);
     (void) mc->prepare(L, ids); mc->wait_misses(); ck(cudaDeviceSynchronize());
@@ -951,6 +952,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     tqllm::PrefillTuning tu;
     tqllm::PlanRoom base_room;
     int attn = 0, plan_cap = 0, plan_T = T;
+    const size_t gather_rb = f_.mem_shape.kv_pos_bytes ? f_.mem_shape.kv_pos_bytes : size_t(2) * size_t(checkpoint.attention_kvheads) * size_t(checkpoint.attention_dim) * 2;
     bool plan_grid = false;  // tune_for sizes the turn grid's plan, a constant of the server (plan_counts_gathers)
     size_t banks_total = 0;
     const size_t mtp_bank = f_.mtp_bank_bytes;  // the MTP bank, snapshotted at start (a multi-chunk prompt drops it)
@@ -985,7 +987,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         const bool uses_qsa = P0 + plan_T > sparse_from_plan;
         const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
         const bool gather_ready = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
-        const size_t gather_bytes = tqllm::flashnext::plan_counts_gathers(kv_host, uses_qsa, size_t(plan_cap), kv_keep, gather_ready, plan_grid) ? (size_t(320) << 20) : 0;
+        const size_t gather_bytes = tqllm::flashnext::plan_counts_gathers(kv_host, uses_qsa, size_t(plan_cap), kv_keep, gather_ready, plan_grid) ? tqllm::flashnext::qsa_gather_plan_bytes(attn, gather_rb, tqllm::flashnext::kQsaGatherCacheRows, plan_cap + 8) : 0;
         t.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, attn, checkpoint.attention_kvheads, checkpoint.attention_dim,
                                                        c.index_dim, 4, 2048, f_.mem_shape.kv_pos_bytes, uses_qsa, kv_dev_rows) + gather_bytes;
         // the QSA score scratch holds one block of queries when the prompt enters QSA; shorter prompts never allocate it
@@ -1267,7 +1269,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                                                             size_t(64) << 20, false) : areq;
                 const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
                 const bool gather_ready = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
-                const size_t gather_bytes = tqllm::flashnext::plan_counts_gathers(kv_host, qsa_active, size_t(plan_cap), kv_keep, gather_ready) ? (size_t(320) << 20) : 0;
+                const size_t gather_bytes = tqllm::flashnext::plan_counts_gathers(kv_host, qsa_active, size_t(plan_cap), kv_keep, gather_ready) ? tqllm::flashnext::qsa_gather_plan_bytes(attn, gather_rb, tqllm::flashnext::kQsaGatherCacheRows, plan_cap + 8) : 0;
                 tn.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, unalloc_attn, checkpoint.attention_kvheads,
                                                                 checkpoint.attention_dim, c.index_dim, 4, 2048,
                                                                 f_.mem_shape.kv_pos_bytes, qsa_active, kv_dev_rows) + host_kv_back + gather_bytes;
@@ -1462,10 +1464,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             // "9892 MB needed, 9740 MB free after releasing 40 banks" with ~450 MB of them held)
             if (free_now() < before + short_bytes) {
                 const size_t g0 = free_now();
-                bool had = false;
-                ck(cudaDeviceSynchronize());
-                for (auto & g : host_gathers()) { had |= bool(g); g.reset(); }
-                tqllm_cuda::QsaGather::shrink_shared(0);
+                const bool had = release_host_gathers();
                 if (had) {
                     ++f_.cp->rt.bank_epoch; ++f_.cp->rt.kv_epoch;  // kept graphs hold the freed gathers' addresses
                     ck(tqllm::trim_device_pool());

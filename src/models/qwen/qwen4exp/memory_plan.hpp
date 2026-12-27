@@ -8,6 +8,7 @@
 #include "experts/expert_bank_plan.hpp"
 #include "core/device_free.hpp"
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdlib>
 #include <cstdint>
@@ -25,7 +26,88 @@ constexpr size_t kMiB = size_t(1) << 20;
 // 119K prompt after a 45K one was refused ("12115 MB needed, 11731 MB free after releasing 40 banks").
 constexpr int kQsaGatherRowsPerQuery = 2048 + 4 - 1;
 constexpr int kQsaGatherDecodeQueries = 16;
-inline int qsa_gather_rows(int queries) { return queries * kQsaGatherRowsPerQuery; }
+constexpr int kQsaGatherCacheRows = 16384;
+inline int qsa_gather_rows(int queries) {
+    if (queries <= 0) return 0;
+    if (queries > INT_MAX / kQsaGatherRowsPerQuery) return INT_MAX;
+    return queries * kQsaGatherRowsPerQuery;
+}
+inline bool qsa_add_mul(size_t & acc, size_t count, size_t stride) {
+    if (stride && count > (SIZE_MAX - acc) / stride) return false;
+    acc += count * stride;
+    return true;
+}
+// Keep headroom left free beside a host K/V gather allocation (#538): at least the bank refill keep (512 MiB small card,
+// 256 MiB large), the QSA prefill kernel reserve (384/512 MiB or explicit --prefill-reserve-mb), and on non-small discrete
+// cards at least 768 MiB (3 x 256 MiB, matching regrow_keep's base so 24 GB / --split layer cards do not dip below it).
+inline size_t qsa_gather_keep_bytes(bool small_card, bool reserve_set, long reserve_mb, bool mma_m16n8 = true,
+                                    bool unified_memory = false) {
+    const size_t base = std::max(bank_tier_keep_bytes(small_card, false),
+                                 select_prefill_reserve_bytes(reserve_set, reserve_mb, true, mma_m16n8));
+    const size_t discrete_floor = (!small_card && !unified_memory) ? size_t(3) * bank_tier_keep_bytes(false, false) : 0;
+    return std::max(base, discrete_floor);
+}
+// Largest qsa_host_gather_slice used for a batch of `nb` queries (decode stays at kQsaGatherDecodeQueries).
+inline int qsa_host_gather_max_slice(int nb) {
+    if (nb < 32) return kQsaGatherDecodeQueries;
+    const int first = qsa_host_gather_slice(nb);
+    return std::max(first, qsa_host_gather_slice(nb - first));
+}
+// Shared trunk scratch can be reused without allocating only when a trunk gather exists AND its rows cover init_rows.
+inline bool qsa_gather_shared_ready(bool shared, bool has_trunk_gather, int existing_shared_rows,
+                                    int decode_rows, int slice_queries = kQsaGatherDecodeQueries) {
+    const int init_rows = std::max(std::max(0, decode_rows), qsa_gather_rows(slice_queries));
+    return shared && has_trunk_gather && existing_shared_rows >= init_rows;
+}
+// Device bytes a new host K/V gather allocates (#538), including QsaGather's non-K/V metadata (tag_+claim_ per cached row,
+// pos+list per scratch row, flags+map per cell when !shared_ready). Callers pass init_rows directly to QsaGather when
+// !shared_ready so the first prefill gather (shared or MTP) does not allocate and immediately retire decode rows; if a
+// smaller shared buffer already exists, it stays retired so charging init_rows covers growth + retired bytes. Returns
+// SIZE_MAX on overflow.
+inline size_t qsa_gather_alloc_bytes(size_t row_bytes, int cache_rows, int decode_rows, bool shared_ready,
+                                     int slice_queries = kQsaGatherDecodeQueries, int max_cells = 0) {
+    size_t bytes = 0;
+    const size_t c_rows = size_t(std::max(0, cache_rows));
+    if (!qsa_add_mul(bytes, c_rows, row_bytes) || !qsa_add_mul(bytes, c_rows, 2 * sizeof(int))) return SIZE_MAX;
+    if (!shared_ready) {
+        const size_t rows_added = size_t(std::max(std::max(0, decode_rows), qsa_gather_rows(slice_queries)));
+        if (!qsa_add_mul(bytes, rows_added, row_bytes) ||
+            !qsa_add_mul(bytes, rows_added, sizeof(int32_t) + sizeof(int)) ||
+            !qsa_add_mul(bytes, size_t(std::max(0, max_cells)), 2 * sizeof(int)))
+            return SIZE_MAX;
+    }
+    return bytes;
+}
+inline bool qsa_gather_fits(size_t free_bytes, size_t row_bytes, int cache_rows, int decode_rows,
+                            bool shared_ready, size_t keep_bytes, int slice_queries = kQsaGatherDecodeQueries,
+                            int max_cells = 0) {
+    const size_t need = qsa_gather_alloc_bytes(row_bytes, cache_rows, decode_rows, shared_ready, slice_queries, max_cells);
+    return row_bytes > 0 && need != SIZE_MAX && free_bytes >= need && free_bytes - need >= keep_bytes;
+}
+// Prefill-plan peak for host K/V gathers (#538): one shared prefill scratch sized for slice_queries + cell maps, plus
+// each attention layer's row cache and tag/claim metadata (e.g. ~580 MiB for 10 trunk layers, ~612 MiB for 11).
+inline size_t qsa_gather_plan_bytes(int attn_layers, size_t row_bytes, int cache_rows, int max_cells,
+                                    int slice_queries = 64) {
+    if (attn_layers <= 0 || !row_bytes || cache_rows <= 0) return 0;
+    const int dec_rows = qsa_gather_rows(kQsaGatherDecodeQueries);
+    size_t total = qsa_gather_alloc_bytes(row_bytes, cache_rows, dec_rows, false, slice_queries, max_cells);
+    if (total == SIZE_MAX) return SIZE_MAX;
+    if (attn_layers > 1) {
+        const size_t rest = qsa_gather_alloc_bytes(row_bytes, cache_rows, dec_rows, true, slice_queries, max_cells);
+        if (rest == SIZE_MAX || !qsa_add_mul(total, size_t(attn_layers - 1), rest)) return SIZE_MAX;
+    }
+    return total;
+}
+// Before restoring the MTP bank between chunks: shrink oversized shared prefill gather rows back to decode size first
+// (preserving all per-layer row caches); release all gathers only if restoring MTP would still dip below keep_bytes.
+enum class GatherReclaim { None, ShrinkShared, ReleaseAll };
+inline GatherReclaim qsa_gather_mtp_action(size_t free_bytes, size_t mtp_bank_bytes, size_t keep_bytes,
+                                           int shared_rows, int decode_rows, bool has_gathers) {
+    if (free_bytes >= mtp_bank_bytes && free_bytes - mtp_bank_bytes >= keep_bytes) return GatherReclaim::None;
+    if (shared_rows > decode_rows) return GatherReclaim::ShrinkShared;
+    if (has_gathers) return GatherReclaim::ReleaseAll;
+    return GatherReclaim::None;
+}
 // The largest prefill chunk (tokens); fn_engine_prefill.cpp plans chunks up to it.
 constexpr int kPrefillChunkMax = 32768;
 // Rows of one attention K/V buffer the plan keeps on the device when old K/V moves to host memory: the decode window

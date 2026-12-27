@@ -129,6 +129,147 @@ int main() {
         check(kv_device_rows(16384, 1024) == 2 * 16384 + 1024, "kv device rows: a known chunk replaces the largest");
         check(qsa_gather_rows(kQsaGatherDecodeQueries) == 16 * 2051, "gather rows: sized for a 16-query decode verify block, not a 64-query prefill slice");
     }
+    // #538 secondary bug (grow3 on RTX 5060 Ti 16 GB): make_host_gather used a hardcoded 1 GiB reserve and charged
+    // the shared decode scratch on every trunk layer (~1120 MiB threshold). On ballast, free VRAM dropped
+    // 1968 -> 1774 -> 1094 MiB after layer 3, locking layers 7..39 out (9/10 attention layers read host K/V over PCIe);
+    // even clean dropped 1260 -> 1100 MiB and locked layers 27..39 out.
+    {
+        const size_t row_bytes = 2048;  // Qwen4-35B-A3B BF16 K+V: 1024 + 1024 bytes/row
+        const int cache_rows = kQsaGatherCacheRows;
+        const int decode_rows = qsa_gather_rows(kQsaGatherDecodeQueries);
+        const int slice64_rows = qsa_gather_rows(64);
+        const int max_cells = 126984;
+        const size_t cache_bytes = row_bytes * size_t(cache_rows) + size_t(cache_rows) * 8;         // ~32.125 MiB (CK/CV + tag/claim)
+        const size_t decode_bytes = row_bytes * size_t(decode_rows) + size_t(decode_rows) * 8;      // ~64.34 MiB (K/V + pos/list)
+        const size_t slice64_bytes = row_bytes * size_t(slice64_rows) + size_t(slice64_rows) * 8;   // ~257.38 MiB (K/V + pos/list)
+        const size_t map_bytes = size_t(max_cells) * 8;                                             // ~0.97 MiB (flags + map)
+        const size_t sc_keep = qsa_gather_keep_bytes(true, false, 0, true, false);
+        const size_t lc_keep = qsa_gather_keep_bytes(false, false, 0, true, false);
+        const size_t um_keep = qsa_gather_keep_bytes(false, false, 0, true, true);
+        const size_t volta_keep = qsa_gather_keep_bytes(true, false, 0, false, false);
+        const size_t user_keep = qsa_gather_keep_bytes(true, true, 768, true, false);
+        check(sc_keep == mb(512), "qsa gather keep: small card uses 512 MiB bank_tier_keep_bytes");
+        check(lc_keep == mb(768), "qsa gather keep: non-small discrete card floors at 768 MiB (regrow_keep)");
+        check(um_keep == mb(384), "qsa gather keep: unified memory keeps 384 MiB QSA prefill reserve");
+        check(volta_keep == mb(512), "qsa gather keep: Volta small card uses 512 MiB reserve");
+        check(user_keep == mb(768), "qsa gather keep: honors explicit --prefill-reserve-mb");
+        check(qsa_gather_keep_bytes(false, true, 0, true, false) == mb(768),
+              "qsa gather keep: explicit 0 reserve still floors non-small discrete card at 768 MiB");
+        check(qsa_gather_keep_bytes(true, true, 0, true, false) == mb(512),
+              "qsa gather keep: explicit 0 reserve still keeps bank tier reserve (512 MiB small card)");
+        // Allocation sizing includes non-K/V metadata (tag/claim, pos/list, flags/map) and constructs at init_rows directly
+        // so the first prefill gather (shared or MTP) does not double-count or retire decode rows.
+        check(qsa_gather_alloc_bytes(row_bytes, cache_rows, decode_rows, false, 64, max_cells) == cache_bytes + slice64_bytes + map_bytes,
+              "qsa gather alloc: first prefill gather (shared or MTP) counts cache + 64-query rows + metadata without decode double-count");
+        check(qsa_gather_alloc_bytes(row_bytes, cache_rows, decode_rows, false, kQsaGatherDecodeQueries, max_cells) == cache_bytes + decode_bytes + map_bytes,
+              "qsa gather alloc: first decode gather counts cache + decode rows + metadata");
+        check(qsa_gather_alloc_bytes(row_bytes, cache_rows, decode_rows, true, 64, max_cells) == cache_bytes,
+              "qsa gather alloc: subsequent shared trunk gathers count only cache + tag/claim");
+        // Finding 1: shared_ready is true only when a trunk gather exists AND shared_rows() >= init_rows.
+        check(qsa_gather_shared_ready(true, true, slice64_rows, decode_rows, 64) &&
+              !qsa_gather_shared_ready(true, true, decode_rows, decode_rows, 64) &&
+              !qsa_gather_shared_ready(true, false, slice64_rows, decode_rows, 64) &&
+              !qsa_gather_shared_ready(false, true, slice64_rows, decode_rows, 64),
+              "qsa gather shared_ready: requires shared trunk gather AND shared_rows() >= init_rows");
+        // Finding 2 & 6: nb == 32..63 -> later 64-query slice is NOT ready; nb = 95 picks max(47, 48) = 48.
+        const int slice48_rows = qsa_gather_rows(qsa_host_gather_max_slice(48));
+        check(qsa_host_gather_max_slice(16) == kQsaGatherDecodeQueries &&
+              qsa_host_gather_max_slice(48) == 48 &&
+              qsa_host_gather_max_slice(64) == 64 &&
+              qsa_host_gather_max_slice(95) == 48 &&
+              qsa_host_gather_max_slice(96) == 64 &&
+              !qsa_gather_shared_ready(true, true, slice48_rows, decode_rows, qsa_host_gather_max_slice(2048)),
+              "qsa gather slice: nb 32..63 sizes accurately and is not treated as ready for a 64-query slice");
+        // Reproduce grow3 ballast (np1_ballast_r1): 1968 -> 1774 at layer 3 -> 1094 at layer 7.
+        {
+            size_t free_b = mb(1774);
+            int made = 0;
+            // Layer 3: first shared gather in prefill chunk 1 (slice_queries = 64).
+            const bool l3 = qsa_gather_fits(free_b, row_bytes, cache_rows, decode_rows, false, sc_keep, 64, max_cells);
+            if (l3) ++made;
+            // Real log drops 1774 -> 1094 MiB after layer 3 (worst case even with prior retired buffer).
+            free_b = mb(1094);
+            for (int l = 7; l <= 39; l += 4) {
+                if (qsa_gather_fits(free_b, row_bytes, cache_rows, decode_rows, true, sc_keep, 64, max_cells)) {
+                    ++made;
+                    free_b -= cache_bytes;
+                }
+            }
+            check(l3 && made == 10 && free_b == mb(1094) - 9 * cache_bytes && free_b > mb(800),
+                  "qsa gather grow3 ballast: all 10 trunk attention layers fit (1774 -> 1094 -> ~805 MiB free)");
+            // Finding 3: chunk 2 (+264 KV + 64 pool) leaves ~477 MiB; chunk 3 MTP restore (104 MiB) would leave ~373 MiB (< 512),
+            // so restore_mtp_bank shrinks shared rows to decode size first (preserving all 10 caches -> ~566 MiB free).
+            const size_t after_c2 = free_b - mb(264 + 64);
+            check(after_c2 > mb(470) && after_c2 < mb(485) && after_c2 - mb(104) < sc_keep &&
+                  qsa_gather_mtp_action(after_c2, mb(104), sc_keep, slice64_rows, decode_rows, true) == GatherReclaim::ShrinkShared &&
+                  qsa_gather_mtp_action(after_c2 + (slice64_bytes - decode_bytes), mb(104), sc_keep, decode_rows, decode_rows, true) == GatherReclaim::None &&
+                  qsa_gather_mtp_action(mb(400), mb(104), sc_keep, decode_rows, decode_rows, true) == GatherReclaim::ReleaseAll &&
+                  qsa_gather_mtp_action(mb(400), mb(104), sc_keep, decode_rows, decode_rows, false) == GatherReclaim::None,
+                  "qsa gather MTP restore (806 -> 478 -> 374 MiB): shrinks shared rows first, releases all only if still short");
+        }
+        // Reproduce grow3 clean (np1_clean): layer 3 already present, layers 7..39 start at 1260 MiB (old code stopped at 1100 MiB).
+        {
+            size_t free_b = mb(1260);
+            int made = 1;  // layer 3 already built
+            for (int l = 7; l <= 39; l += 4) {
+                if (qsa_gather_fits(free_b, row_bytes, cache_rows, decode_rows, true, sc_keep, 64, max_cells)) {
+                    ++made;
+                    free_b -= cache_bytes;
+                }
+            }
+            check(made == 10 && free_b == mb(1260) - 9 * cache_bytes,
+                  "qsa gather grow3 clean: all 10 trunk attention layers fit (1260 -> ~971 MiB free)");
+        }
+        // Finding 3: plan gather budget reflects real peak (~580 MiB for 10 trunk layers, ~612 MiB with MTP), not 320 MiB.
+        const size_t plan10 = qsa_gather_plan_bytes(10, row_bytes, cache_rows, 131080, 64);
+        const size_t plan11 = qsa_gather_plan_bytes(11, row_bytes, cache_rows, 131080, 64);
+        check(plan10 > mb(575) && plan10 < mb(585) && plan11 > mb(607) && plan11 < mb(617) && plan11 - plan10 == cache_bytes,
+              "qsa gather plan budget: matches ~580 MiB (10 layers) / ~612 MiB (11 layers) peak instead of 320 MiB");
+        // Genuinely low VRAM / 3.3 gate post-refill decode (150-512 MiB free) must still refuse safely without OOM.
+        check(!qsa_gather_fits(mb(512), row_bytes, cache_rows, decode_rows, true, sc_keep, kQsaGatherDecodeQueries, max_cells),
+              "qsa gather low VRAM: 512 MiB post-refill decode refuses to protect the 512 MiB reserve");
+        check(!qsa_gather_fits(mb(400), row_bytes, cache_rows, decode_rows, true, sc_keep, kQsaGatherDecodeQueries, max_cells),
+              "qsa gather low VRAM: 400 MiB free (3.3 gate) refuses safely");
+        check(!qsa_gather_fits(mb(150), row_bytes, cache_rows, decode_rows, false, sc_keep, kQsaGatherDecodeQueries, max_cells),
+              "qsa gather low VRAM: 150 MiB free refuses safely");
+        check(!qsa_gather_fits(sc_keep + cache_bytes - 1, row_bytes, cache_rows, decode_rows, true, sc_keep, kQsaGatherDecodeQueries, max_cells) &&
+              qsa_gather_fits(sc_keep + cache_bytes, row_bytes, cache_rows, decode_rows, true, sc_keep, kQsaGatherDecodeQueries, max_cells),
+              "qsa gather boundary: exact 512 MiB + cache + tag/claim threshold for subsequent shared layer");
+        // Tight prefill where first shared or MTP gather's 64-query allocation would dip below keep must refuse safely.
+        const size_t first_prefill_need = cache_bytes + slice64_bytes + map_bytes;
+        check(!qsa_gather_fits(mb(750), row_bytes, cache_rows, decode_rows, false, sc_keep, 64, max_cells) &&
+              qsa_gather_fits(first_prefill_need + sc_keep, row_bytes, cache_rows, decode_rows, false, sc_keep, 64, max_cells) &&
+              !qsa_gather_fits(first_prefill_need + sc_keep - 1, row_bytes, cache_rows, decode_rows, false, sc_keep, 64, max_cells),
+              "qsa gather prefill first-layer boundary: guards 64-query rows + metadata without decode double-count");
+        // Finding 6: overflow / negative / reserve_mb clamp safety.
+        check(!qsa_gather_fits(SIZE_MAX, SIZE_MAX / 2, cache_rows, decode_rows, true, sc_keep, 64, max_cells) &&
+              qsa_gather_alloc_bytes(SIZE_MAX / 2, cache_rows, decode_rows, true, 64, max_cells) == SIZE_MAX &&
+              qsa_gather_rows(-5) == 0 &&
+              qsa_gather_rows(INT_MAX) == INT_MAX &&
+              select_prefill_reserve_bytes(true, LONG_MAX, true, true) == ((SIZE_MAX >> 20) << 20),
+              "qsa gather overflow safety: guards row_bytes*rows, negative/huge queries, and LONG_MAX reserve_mb");
+        check(!qsa_gather_fits(mb(100), mb(200), 1, 0, true, sc_keep, kQsaGatherDecodeQueries, max_cells),
+              "qsa gather underflow: free < need refuses cleanly");
+        check(qsa_gather_fits(SIZE_MAX, row_bytes, cache_rows, decode_rows, true, sc_keep, 64, max_cells),
+              "qsa gather max free: fits without need + keep overflow");
+        // Quantized KV (half row size) halves only the K/V portion while keeping metadata exact.
+        check(qsa_gather_alloc_bytes(row_bytes / 2, cache_rows, decode_rows, true, 64, max_cells) ==
+              (row_bytes / 2) * size_t(cache_rows) + size_t(cache_rows) * 8,
+              "qsa gather alloc: scales K/V with actual KV format row bytes and keeps tag/claim metadata");
+        // Partial fit: 624 MiB free admits 3 layers (~527.6 MiB left) and refuses the 4th (< 512 + ~32.1 MiB).
+        {
+            size_t free_b = mb(624);
+            int made = 0;
+            for (int l = 7; l <= 39; l += 4) {
+                if (qsa_gather_fits(free_b, row_bytes, cache_rows, decode_rows, true, sc_keep, 64, max_cells)) {
+                    ++made;
+                    free_b -= cache_bytes;
+                }
+            }
+            check(made == 3 && free_b == mb(624) - 3 * cache_bytes,
+                  "qsa gather partial fit: 624 MiB free admits 3 layers (~528 MiB left) and refuses the 4th");
+        }
+    }
     // #241: a multi-chunk prompt's K/V rows on the device come from the plan's leftover room, not a fixed decode window.
     // 16 GB 5060 Ti, 118947-token prompt + 256 reply in 28672-row chunks: the plan counts 2 x 16384 + 28672 rows; 11 K/V
     // layers of 2048 bytes a position; the card keeps ~2 GB free through the prefill. 16feb53a3 kept the counted rows

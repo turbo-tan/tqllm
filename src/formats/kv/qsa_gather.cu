@@ -190,6 +190,7 @@ struct QsaGather::Scratch {
     }
 };
 static QsaGather::Scratch & shared_gather_scratch() { static QsaGather::Scratch g; return g; }
+int QsaGather::shared_rows() { return shared_gather_scratch().rows; }
 size_t QsaGather::shrink_shared(int max_rows) {
     Scratch & g = shared_gather_scratch();
     if (g.rows <= max_rows || !g.row_k_bytes) return 0;

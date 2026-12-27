@@ -430,7 +430,10 @@ inline int prefill_one_pass_max(int sub, bool all_experts_resident, size_t free_
     return (!all_experts_resident || free_bytes < (size_t(1536) << 20)) ? std::max(sub, 2560) : sub;
 }
 inline size_t select_prefill_reserve_bytes(bool reserve_set, long reserve_mb, bool qsa_active, bool mma_m16n8 = true) {
-    if (reserve_set) return size_t(std::max(0L, reserve_mb)) << 20;
+    if (reserve_set) {
+        const uint64_t mb = reserve_mb <= 0 ? 0 : std::min<uint64_t>(uint64_t(reserve_mb), uint64_t(SIZE_MAX >> 20));
+        return size_t(mb) << 20;
+    }
     if (!mma_m16n8) return size_t(qsa_active ? 512 : 320) << 20;
     return size_t(qsa_active ? 384 : 256) << 20;
 }
