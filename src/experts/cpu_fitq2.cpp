@@ -1153,8 +1153,12 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
             wave_max_nt = groups[order[size_t(eff_threads - 1)]].nt;
         }
     }
-    const int n_fused =
+    int n_fused =
         fitq2_plan_fused_experts(ne, min_nt, max_nt, wave_max_nt, eff_threads, fast_2mat_fq3p5, f_blks);
+    // For 3-mat SwiGLU with ne < eff_threads / 2 (e.g. ne=6,7 on 16t), 0-barrier fused leaves >50% of
+    // cores idle while split_gu Stage 1 + 2-way K-slice Stage 3 saturates 2*ne cores (12-14 of 16) with
+    // zero Stage 1 K-slice reduction.
+    if (has_gate && fitq2_kslice_ok() && n_fused == ne && ne < (eff_threads / 2)) n_fused = 0;
     if (n_fused == ne) {
         fused_idx.resize(size_t(ne));
         std::iota(fused_idx.begin(), fused_idx.end(), 0);
@@ -1303,7 +1307,7 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
     // Stage 1+2: prefer proportional 1D N-band tiling on `up` whenever every chunk keeps >= 14
     // contiguous 128-row bands (>= 112 tiles/kt = 12.5+ KiB sequential streaming: 0 partials,
     // 0 Stage 1b barrier, bitwise exact vs 1t). Otherwise use 2D (ks_k x ks_n, each N-chunk >= 14 bands)
-    // or 1D K-slicing along `h_blks` (reusing `scratch.dn_fp32` for `up` partials).
+    // or 1D K-slicing along `h_blks` (with split gate/up matrix tasks when cheaper for SwiGLU).
     constexpr size_t kMaxKSliceRowSlots = 512u;
     constexpr int kMinUpNbandWidth = 14;
     const bool kslice_ok = fitq2_kslice_ok();
@@ -1316,35 +1320,76 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
     const bool up_nband_wide = (f_blks / max_up_c) >= kMinUpNbandWidth;
 
     int ks_k = 1, ks_n = 1;
+    bool split_gu = false;
     if (!up_nband_wide && kslice_ok) {
-        // Default 1D K-slice along h_blks.
-        ks_k = fitq2_pick_chunks(h_blks, p_ne, eff_threads, par_hetero, kslice_max);
-        int best_tasks = p_ne * ks_k;
-        // Try 2D (ks_k x ks_n) when N-bands can split into >= 14-band chunks so small p_ne (e.g. 1..2 on 422B)
-        // saturates all eff_threads cores with 3x smaller partials and 3x less Stage 1b reduction.
-        const int max_kn = std::min(f_blks / kMinUpNbandWidth, eff_threads / (p_ne * 2));
-        for (int kn = max_kn; kn >= 2; --kn) {
-            const int kk = std::min({h_blks, kslice_max, eff_threads / (p_ne * kn)});
-            if (kk < 2) continue;
-            const int tasks = p_ne * kk * kn;
-            if (tasks > best_tasks || (tasks == best_tasks && kk < ks_k)) {
-                best_tasks = tasks;
-                ks_k = kk;
-                ks_n = kn;
+        if (!has_gate) {
+            // Default 1D K-slice along h_blks (2-mat ClampedReluSqr path unchanged).
+            ks_k = fitq2_pick_chunks(h_blks, p_ne, eff_threads, par_hetero, kslice_max);
+            int best_tasks = p_ne * ks_k;
+            // Try 2D (ks_k x ks_n) when N-bands can split into >= 14-band chunks so small p_ne (e.g. 1..2 on 422B)
+            // saturates all eff_threads cores with 3x smaller partials and 3x less Stage 1b reduction.
+            const int max_kn = std::min(f_blks / kMinUpNbandWidth, eff_threads / (p_ne * 2));
+            for (int kn = max_kn; kn >= 2; --kn) {
+                const int kk = std::min({h_blks, kslice_max, eff_threads / (p_ne * kn)});
+                if (kk < 2) continue;
+                const int tasks = p_ne * kk * kn;
+                if (tasks > best_tasks || (tasks == best_tasks && kk < ks_k)) {
+                    best_tasks = tasks;
+                    ks_k = kk;
+                    ks_n = kn;
+                }
+            }
+        } else {
+            // 3-mat SwiGLU: compare paired (gate+up per task) vs split (independent gate & up tasks)
+            // across 1D contiguous K-slice and wide 2D (ks_k x ks_n, each N-chunk >= 14 bands).
+            double best_cost = 1e30;
+            auto consider_gu = [&](bool sp, int kk, int kn) {
+                if (kk < 1 || kn < 1 || (!sp && kk < 2)) return;
+                if (size_t(par_flat) * size_t(kk) * 2u > kMaxKSliceRowSlots) return;
+                const int64_t n_mats = int64_t(sp ? 2 : 1) * int64_t(p_ne);
+                const int64_t tasks = n_mats * int64_t(kk) * int64_t(kn);
+                const int64_t waves = (tasks + eff_threads - 1) / eff_threads;
+                const int max_k = 1 + (h_blks - 1) / kk;
+                const int max_f = 1 + (f_blks - 1) / kn;
+                const double cost = double(waves) * double(sp ? 1 : 2) * double(max_k) * double(max_f) *
+                                    (1.0 + 0.035 * double(kk - 1) + 0.015 * double(kn - 1));
+                if (cost < best_cost - 1e-6) {
+                    best_cost = cost;
+                    split_gu = sp;
+                    ks_k = kk;
+                    ks_n = kn;
+                }
+            };
+            const int max_kn = std::max(1, f_blks / kMinUpNbandWidth);
+            for (bool sp : {false, true}) {
+                const int n_mats = (sp ? 2 : 1) * p_ne;
+                const int kk1 = fitq2_pick_chunks(h_blks, n_mats, eff_threads, par_hetero, kslice_max);
+                consider_gu(sp, kk1, 1);
+                if (eff_threads >= n_mats * 2) {
+                    const int kn_lim = std::min(max_kn, eff_threads / (n_mats * 2));
+                    for (int kn = 1; kn <= kn_lim; ++kn) {
+                        const int kk_lim = std::min({h_blks, kslice_max, eff_threads / (n_mats * kn)});
+                        for (int kk = (sp ? 1 : 2); kk <= kk_lim; ++kk) consider_gu(sp, kk, kn);
+                    }
+                }
             }
         }
     }
     const bool use_kslice_up =
-        ks_k > 1 && size_t(par_flat) * size_t(ks_k) * size_t(has_gate ? 2u : 1u) <= kMaxKSliceRowSlots;
+        (ks_k > 1 || split_gu) && size_t(par_flat) * size_t(ks_k) * size_t(has_gate ? 2u : 1u) <= kMaxKSliceRowSlots;
     if (use_kslice_up) {
         const size_t need_ks = size_t(par_flat) * size_t(ks_k) * size_t(ff);
         if (has_gate && scratch.ks_g.size() < need_ks) scratch.ks_g.resize(need_ks);
         if (scratch.dn_fp32.size() < need_ks) scratch.dn_fp32.resize(need_ks);
-        dispatch(p_ne * ks_k * ks_n, [&](int item) {
+        const int n_gu_tasks = (split_gu ? 2 : 1) * p_ne * ks_k * ks_n;
+        dispatch(n_gu_tasks, [&](int item) {
             const int ni = item % ks_n;
-            const int tmp = item / ks_n;
+            int tmp = item / ks_n;
             const int ki = tmp % ks_k;
-            const int pi = tmp / ks_k;
+            tmp /= ks_k;
+            const bool run_g = has_gate && (!split_gu || (tmp & 1) == 0);
+            const bool run_u = !split_gu || (tmp & 1) == 1;
+            const int pi = split_gu ? (tmp >> 1) : tmp;
             const int gi = par_idx[size_t(pi)];
             const int poff = par_off[size_t(pi)];
             const auto & grp = groups[gi];
@@ -1362,13 +1407,17 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
                     const size_t flat = size_t(grp.off + k0 + k);
                     const size_t pflat = size_t(poff + k0 + k);
                     const size_t y_slot = (pflat * size_t(ks_k) + size_t(ki)) * size_t(ff) + row_off;
-                    gp[k] = has_gate ? (scratch.ks_g.data() + y_slot) : nullptr;
-                    up[k] = scratch.dn_fp32.data() + y_slot;
-                    if (has_gate) ag_p[k] = gu_act_ptr(true, flat, pflat);
-                    au_p[k] = gu_act_ptr(false, flat, pflat);
+                    if (run_g) {
+                        gp[k] = scratch.ks_g.data() + y_slot;
+                        ag_p[k] = gu_act_ptr(true, flat, pflat);
+                    }
+                    if (run_u) {
+                        up[k] = scratch.dn_fp32.data() + y_slot;
+                        au_p[k] = gu_act_ptr(false, flat, pflat);
+                    }
                 }
-                if (has_gate) fitq2_matmul_tiles_dispatch_ptrs(pv.g, ag_p, m, rt_lo, rt_hi, kb.lo, kb.hi, gp);
-                fitq2_matmul_tiles_dispatch_ptrs(pv.u, au_p, m, rt_lo, rt_hi, kb.lo, kb.hi, up);
+                if (run_g) fitq2_matmul_tiles_dispatch_ptrs(pv.g, ag_p, m, rt_lo, rt_hi, kb.lo, kb.hi, gp);
+                if (run_u) fitq2_matmul_tiles_dispatch_ptrs(pv.u, au_p, m, rt_lo, rt_hi, kb.lo, kb.hi, up);
             }
         });
         const int red_chunks = fitq2_pick_chunks(f_blks, p_ne, eff_threads, par_hetero);
