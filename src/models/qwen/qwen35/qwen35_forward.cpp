@@ -71,7 +71,7 @@ uint32_t Qwen35Engine::step(uint32_t id, uint32_t pos, bool sample, float * capt
     else if (embed.type == GGML_Q6_K) tqllm_cuda::q6k_row(embed.p, int(id), xp, H, stream);
     else if (embed.type == GGML_IQ3_S) tqllm_cuda::iq3s_row(embed.p, int(id), xp, H, stream);
     else if (embed.type == GGML_IQ4_XS) tqllm_cuda::iq4xs_row(embed.p, int(id), xp, H, stream);
-    else tqllm_cuda::gather(static_cast<const bf16 *>(embed.p), xp, int(id), H, stream);
+    else tqllm_cuda::common::gather_bf16_row(static_cast<const bf16 *>(embed.p), int(id), xp, H, stream);
     if (quantized) tqllm_cuda::sumsq(xp, part_x.as<float>(), H, stream);
     uint32_t attn_i = 0, lin_i = 0;
     for (uint32_t l = 0; l < cfg.layers; ++l) {
@@ -97,7 +97,7 @@ uint32_t Qwen35Engine::step(uint32_t id, uint32_t pos, bool sample, float * capt
             tqllm_cuda::rms_f(k, hd, L.k_norm, k, hd, hd, kvh, cfg.eps, stream);
             tqllm_cuda::rope_partial(q, nh, hd, int(cfg.rot_dim), int(pos), cfg.theta, stream);
             tqllm_cuda::rope_partial(k, kvh, hd, int(cfg.rot_dim), int(pos), cfg.theta, stream);
-            tqllm_cuda::cache_write(k, v, kc, vc, int(pos), kvh, hd, stream);
+            tqllm_cuda::common::cache_write_bf16(k, v, kc, vc, int(pos), kvh, hd, stream);
             if (!cfg.gated_attention) {
                 h_pos[0] = int(pos); h_pos[1] = int(pos) + 1;
                 ck(cudaMemcpyAsync(v_pos.p, h_pos, 2 * sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -135,7 +135,7 @@ uint32_t Qwen35Engine::step(uint32_t id, uint32_t pos, bool sample, float * capt
             ++lin_i;
         }
         if (quantized) tqllm_cuda::add_sumsq(mp, rp, part_m.as<float>(), H, stream);  // mix = residual + mixer
-        else tqllm_cuda::residual(mp, rp, H, stream);
+        else tqllm_cuda::common::residual_add_bf16(mp, rp, int64_t(H), stream);
 
         norm_prep(mp, L.post_norm, part_m.as<float>(), np, H);
         if (cfg.moe) throw std::runtime_error("qwen35moe: expert FFN forward is not implemented yet (C2 step 2)");
@@ -148,11 +148,11 @@ uint32_t Qwen35Engine::step(uint32_t id, uint32_t pos, bool sample, float * capt
             mm(L.w_gate, np, gate.as<bf16>());
             mm(L.w_up, np, up.as<bf16>());
         }
-        tqllm_cuda::swiglu(gp, upp, act.as<bf16>(), F, stream);
+        tqllm_cuda::common::swiglu_bf16(gp, upp, act.as<bf16>(), int64_t(F), stream);
         prep(act.as<bf16>(), F);
         mm(L.w_down, act.as<bf16>(), xp);
         if (quantized) tqllm_cuda::add_sumsq(xp, mp, part_x.as<float>(), H, stream);
-        else tqllm_cuda::residual(xp, mp, H, stream);
+        else tqllm_cuda::common::residual_add_bf16(xp, mp, int64_t(H), stream);
         if (capture && l + 1 < cfg.layers) to_host(xp, H, capture + size_t(l) * H);
     }
     if (!sample) {
@@ -1573,12 +1573,12 @@ void Qwen35Engine::dspark_forward(uint32_t pos) {
                                      d_pos.as<int>(), NB, int(bucket), dfl.heads, dfl.kvheads,
                                      1.f / std::sqrt(float(dfl.hd)), false, stream);
         mmx(L.wo, O, Bb, NB);
-        tqllm_cuda::residual(Bb, R, NB * H, stream);  // Bb = ffn_inp
+        tqllm_cuda::common::residual_add_bf16(Bb, R, int64_t(NB) * H, stream);  // Bb = ffn_inp
         tqllm_cuda::rms_f_multi(Bb, H, 0, L.ffn_norm, A, H, 0, H, 1, NB, cfg.eps, stream);
         mmx(L.w_gu, A, T, NB);
         tqllm_cuda::swiglu_multi(T, NB, F, ACT, stream);
         mmx(L.down, ACT, X, NB);
-        tqllm_cuda::residual(X, Bb, NB * H, stream);
+        tqllm_cuda::common::residual_add_bf16(X, Bb, int64_t(NB) * H, stream);
     }
     auto * TE = d_te.as<bf16>();
     tqllm_cuda::rms_f_multi(X, H, 0, dfl.out_norm, TE, H, 0, H, 1, NB, cfg.eps, stream);
