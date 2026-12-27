@@ -154,13 +154,25 @@ def expand_args(args):
 
 
 def parse_flag_int(args_list, flag):
-    for i, tok in enumerate(args_list):
+    val = 0
+    prefix = flag + "="
+    i = 0
+    while i < len(args_list):
+        tok = args_list[i]
         if tok == flag and i + 1 < len(args_list):
             try:
-                return int(args_list[i + 1])
+                val = int(args_list[i + 1])
             except ValueError:
-                return 0
-    return 0
+                val = 0
+            i += 2
+            continue
+        if tok.startswith(prefix):
+            try:
+                val = int(tok[len(prefix):])
+            except ValueError:
+                val = 0
+        i += 1
+    return val
 
 
 def parse_checks_spec(spec, base_checks):
@@ -236,7 +248,7 @@ def row_passed(res, checks=()):
 
 
 def slot_context(args_list, health):
-    """Live per-slot context from /health, falling back to --context divided by --np unless --kv-unified."""
+    """Live per-slot context from /health, falling back to --context divided by --np unless --kv-unified / -kvu."""
     if isinstance(health, dict):
         try:
             health_ctx = int(health.get("context") or 0)
@@ -246,7 +258,7 @@ def slot_context(args_list, health):
             return health_ctx
     ctx = parse_flag_int(args_list, "--context")
     np = parse_flag_int(args_list, "--np")
-    if ctx > 0 and np > 1 and "--kv-unified" not in args_list:
+    if ctx > 0 and np > 1 and not ("--kv-unified" in args_list or "-kvu" in args_list):
         return ctx // np
     return ctx
 
@@ -266,7 +278,7 @@ def longdoc_context_error(prompt, health_ctx, max_tokens=LONGDOC_MAX_TOKENS):
 def compute_deep_target_tokens(args_list, health, deep_tokens="auto"):
     health_ctx = slot_context(args_list, health)
     if str(deep_tokens) != "auto":
-        target = max(DEEP_MIN_TARGET_TOKENS, int(deep_tokens))
+        target = max(DEEP_MIN_REPS * DEEP_FILLER_TOKENS, int(deep_tokens))
         if health_ctx > 0 and target + DEEP_HEADROOM_TOKENS > health_ctx:
             raise ValueError(
                 f"deep target {target} tok + {DEEP_HEADROOM_TOKENS} headroom exceeds "
@@ -276,8 +288,6 @@ def compute_deep_target_tokens(args_list, health, deep_tokens="auto"):
     qsa_from = parse_flag_int(args_list, "--qsa-from")
     if health_ctx >= 20480:
         return min(health_ctx - 2048, max(24576, qsa_from + 2048))
-    if health_ctx >= 12288:
-        return health_ctx - 2048
     if health_ctx > 0:
         if health_ctx < DEEP_MIN_SLOT_CONTEXT:
             raise ValueError(
