@@ -273,6 +273,9 @@ struct PrefillPlan {
     size_t host_copies = 0;  // expert bytes streamed from host over the whole prompt (all experts once per layer-chunk)
 };
 
+inline size_t prefill_add_sat(size_t a, size_t b) noexcept { return b > SIZE_MAX - a ? SIZE_MAX : a + b; }
+inline size_t prefill_mul_sat(size_t a, size_t b) noexcept { return a && b > SIZE_MAX / a ? SIZE_MAX : a * b; }
+
 inline PrefillPlan prefill_plan(const PrefillShape & s, const PrefillTuning & t, int prompt_tokens, size_t free_bytes) {
     if (prompt_tokens <= 0) throw std::invalid_argument("prefill_plan: no tokens");
     PrefillPlan p;
@@ -287,12 +290,12 @@ inline PrefillPlan prefill_plan(const PrefillShape & s, const PrefillTuning & t,
               stg + p.chunk.arena + t.workspace_bytes;
         return std::pair<size_t, size_t>{tp, cp};
     };
-    const size_t ctx_total = t.context_bytes + size_t(prompt_tokens) * t.context_bytes_per_token;
+    const size_t ctx_total = prefill_add_sat(t.context_bytes, prefill_mul_sat(size_t(prompt_tokens), t.context_bytes_per_token));
     bool skip_staging = false;
     std::pair<size_t, size_t> peaks{0, 0};
     if (t.policy.all_experts_resident && free_bytes > 0) {
         const auto p0 = calc_peaks(0, t.policy.mtp_bank_resident);
-        if (std::max(p0.first, p0.second) + ctx_total <= free_bytes) {
+        if (prefill_add_sat(std::max(p0.first, p0.second), ctx_total) <= free_bytes) {
             p.chunk.staging = 0;
             skip_staging = true;
             peaks = p0;
@@ -301,7 +304,7 @@ inline PrefillPlan prefill_plan(const PrefillShape & s, const PrefillTuning & t,
     if (!skip_staging) peaks = calc_peaks(p.chunk.staging, false);
     p.trunk_peak = peaks.first;
     p.catchup_peak = peaks.second;
-    p.need = std::max(p.trunk_peak, p.catchup_peak) + ctx_total;
+    p.need = prefill_add_sat(std::max(p.trunk_peak, p.catchup_peak), ctx_total);
     p.release = p.need > free_bytes ? p.need - free_bytes : 0;
     p.host_copies = skip_staging ? 0 : size_t(p.chunks) * size_t(s.layers) * size_t(s.experts) * s.expert_block_bytes;
     return p;
@@ -443,8 +446,8 @@ inline PrefillTuning layer_outer_tuning(const PrefillShape & s, const PrefillTun
 inline void apply_layer_outer_group(PrefillPlan & plan, size_t group_bytes, size_t free_bytes) {
     const size_t peak0 = std::max(plan.trunk_peak, plan.catchup_peak);
     const size_t ctx_bytes = plan.need > peak0 ? plan.need - peak0 : 0;
-    plan.trunk_peak += group_bytes;
-    plan.need = std::max(plan.trunk_peak, plan.catchup_peak) + ctx_bytes;
+    plan.trunk_peak = prefill_add_sat(plan.trunk_peak, group_bytes);
+    plan.need = prefill_add_sat(std::max(plan.trunk_peak, plan.catchup_peak), ctx_bytes);
     plan.release = plan.need > free_bytes ? plan.need - free_bytes : 0;
 }
 // The room of a prompt whose plan on the fixed room did not fit (PlanShort: another program took GPU memory since the

@@ -89,7 +89,7 @@ struct DecodeModel {
             if (a.k->any_host() || a.v->any_host()) {
                 const bool fresh = size_t(l) >= host_gathers().size() || !host_gathers()[size_t(l)];
                 make_host_gather(cp, int(l));  // decode reads these rows through it: made before the bank refill
-                if (host_gather(int(l)) && (fresh || !had_host || reset_gather_cache)) host_gather(int(l))->reset_cache(a.k->p, nullptr);
+                if (host_gather(int(l)) && (fresh || !had_host || reset_gather_cache)) reset_host_gather_cache(cp, int(l), a.k->p, nullptr);
             }
         }
         return freed;
@@ -194,7 +194,7 @@ struct DecodeModel {
         std::vector<size_t> layers;
         for (size_t l = 0; l <= att.size(); ++l)
             if (auto & a = l < att.size() ? att[l] : mtp_att; a.k && a.v && a.k->vmm && (a.k->any_host() || a.v->any_host())) layers.push_back(l);
-        tqllm::flashnext::kv_gathers_after_prompt(host_gather_oom_epoch(), moved_mid_prompt, layers, [&](size_t l) { make_host_gather(cp, int(l)); });
+        tqllm::flashnext::kv_gathers_after_prompt(host_gather_oom(), moved_mid_prompt, layers, [&](size_t l) { make_host_gather(cp, int(l)); });
     }
     size_t kv_device_bytes() const {
         size_t total = 0;
@@ -587,7 +587,7 @@ struct DecodeModel {
             auto & a = l < att.size() ? att[l] : mtp_att;
             if (a.k && a.v && (a.k->any_host() || a.v->any_host())) {
                 make_host_gather(cp, int(l));
-                if (host_gather(int(l))) host_gather(int(l))->reset_cache(a.k->p, nullptr);
+                if (host_gather(int(l))) reset_host_gather_cache(cp, int(l), a.k->p, nullptr);
             }
         }
         full_graphs.kv_epoch = cp.rt.kv_epoch;

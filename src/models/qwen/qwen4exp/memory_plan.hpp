@@ -49,7 +49,7 @@ inline size_t qsa_gather_keep_bytes(bool small_card, bool reserve_set, long rese
 }
 // Largest qsa_host_gather_slice used for a batch of `nb` queries (decode stays at kQsaGatherDecodeQueries).
 inline int qsa_host_gather_max_slice(int nb) {
-    if (nb < 32) return kQsaGatherDecodeQueries;
+    if (nb < 32) return std::max(kQsaGatherDecodeQueries, nb);
     const int first = qsa_host_gather_slice(nb);
     return std::max(first, qsa_host_gather_slice(nb - first));
 }
@@ -97,6 +97,128 @@ inline size_t qsa_gather_plan_bytes(int attn_layers, size_t row_bytes, int cache
         if (rest == SIZE_MAX || !qsa_add_mul(total, size_t(attn_layers - 1), rest)) return SIZE_MAX;
     }
     return total;
+}
+// Remaining device bytes trunk host K/V gathers may still allocate for a prefill plan (#538): unbuilt trunk attention
+// layers pay their row cache + tag/claim metadata, and shared scratch (rows + pos/list, plus flags/map when no trunk
+// gather exists yet) is paid when no trunk gather exists or shared_rows < need_rows. The turn grid plan (`grid`) counts
+// every trunk layer and fresh shared scratch so server grid constants do not drift (#271). Returns SIZE_MAX on overflow.
+inline size_t qsa_gather_remaining_bytes(int trunk_attn_layers, int built_trunk_layers, int shared_rows,
+                                         size_t row_bytes, int cache_rows, int max_cells,
+                                         int slice_queries = 64, bool grid = false) {
+    if (trunk_attn_layers <= 0 || !row_bytes || cache_rows <= 0) return 0;
+    const int dec_rows = qsa_gather_rows(kQsaGatherDecodeQueries);
+    const int need_rows = std::max(dec_rows, qsa_gather_rows(slice_queries));
+    const int built = grid ? 0 : std::clamp(built_trunk_layers, 0, trunk_attn_layers);
+    const int unbuilt = trunk_attn_layers - built;
+    const bool need_shared = grid || built == 0 || shared_rows < need_rows;
+    size_t total = 0;
+    if (unbuilt > 0) {
+        const size_t cache_one = qsa_gather_alloc_bytes(row_bytes, cache_rows, dec_rows, true, slice_queries, max_cells);
+        if (cache_one == SIZE_MAX || !qsa_add_mul(total, size_t(unbuilt), cache_one)) return SIZE_MAX;
+    }
+    if (need_shared) {
+        const size_t scratch = qsa_gather_alloc_bytes(row_bytes, 0, dec_rows, false, slice_queries,
+                                                      built == 0 ? max_cells : 0);
+        if (scratch == SIZE_MAX || total > SIZE_MAX - scratch) return SIZE_MAX;
+        total += scratch;
+    }
+    return total;
+}
+// Rounded capacity matching DecodeModel's kv_capacity plus headroom for full-step decode / tree verify cells.
+inline int qsa_host_gather_max_cells(int kv_cap, int kv_cap_full) noexcept {
+    const int64_t cap = std::max<int64_t>(0, std::max(kv_cap, kv_cap_full));
+    const int64_t aligned = ((cap + 1023) / 1024) * 1024;
+    const int64_t total = aligned + int64_t(2) * kFullStepMaxN;
+    return total > INT_MAX ? INT_MAX : int(total);
+}
+inline int qsa_host_gather_need_cells(int base_pos, int cut_add, int tokens) noexcept {
+    const int64_t total = int64_t(base_pos) + int64_t(cut_add) + int64_t(tokens) - 1;
+    return total <= 0 ? 0 : (total > INT_MAX ? INT_MAX : int(total));
+}
+// Whether growing an existing gather's cell maps and/or row scratch leaves keep_bytes free (no row cache re-charge).
+inline bool qsa_gather_growth_fits(size_t free_bytes, size_t row_bytes, int cur_cells, int need_cells,
+                                   int cur_rows, int need_rows, size_t keep_bytes) {
+    const bool grow_cells = cur_cells < need_cells;
+    const bool grow_rows = cur_rows < need_rows;
+    if (!grow_cells && !grow_rows) return true;
+    const size_t rows = grow_rows ? size_t(std::max(0, need_rows)) : 0;
+    const size_t cells = grow_cells ? size_t(std::max(0, need_cells)) : 0;
+    size_t need = 0;
+    if (!qsa_add_mul(need, rows, row_bytes) ||
+        !qsa_add_mul(need, rows, sizeof(int32_t) + sizeof(int)) ||
+        !qsa_add_mul(need, cells, 2 * sizeof(int)))
+        return false;
+    return row_bytes > 0 && free_bytes >= need && free_bytes - need >= keep_bytes;
+}
+// Whether an existing gather's pre-allocated cells, scratch rows, and validated cache epoch can serve a d_pos
+// (graph-capture) call without allocating or reading stale cache tags.
+inline bool qsa_gather_dpos_ready(int scratch_cells, int need_cells, int scratch_rows, int nb, int width,
+                                  bool epoch_ok) noexcept {
+    return epoch_ok && nb > 0 && width > 0 && need_cells > 0 && scratch_cells >= need_cells &&
+           int64_t(scratch_rows) >= int64_t(nb) * int64_t(width);
+}
+// Headroom reserved for an enabled MTP bank that has not yet been restored so trunk refills and short-piece bank builds
+// do not claim its VRAM first (#538). Returns 0 when MTP is absent, already ready, or has no layout.
+inline size_t mtp_pending_reserve_bytes(bool enabled, bool ready, bool has_layout, size_t mtp_bank_bytes) noexcept {
+    if (!enabled || ready || !has_layout || !mtp_bank_bytes) return 0;
+    return prefill_add_sat(mtp_bank_bytes, kExpertBankMaxPadding);
+}
+// Whether refill_borrowed() keeps its BankLedger for retry instead of dropping remaining borrowed layers:
+// while catch-up is pending, or while an enabled MTP bank is still unbuilt and layers remain unfilled.
+inline bool keep_refill_ledger(bool before_catchup, bool has_unfilled, bool mtp_still_pending) noexcept {
+    return has_unfilled && (before_catchup || mtp_still_pending);
+}
+// Defer refill_borrowed() before return_device_memory(), refill_rebuilds(), and trim_default_mempool() when a previous
+// post-prefill refill stalled on pending MTP and free VRAM has not grown since.
+inline bool should_defer_refill(bool before_catchup, size_t mtp_pending, size_t wait_free, size_t cur_free) noexcept {
+    return !before_catchup && mtp_pending > 0 && wait_free > 0 && cur_free <= wait_free;
+}
+// Skip tearing down decode-built banks while pending MTP still blocks refilling them.
+inline bool should_run_refill_rebuilds(bool before_catchup, size_t mtp_pending) noexcept {
+    return before_catchup || mtp_pending == 0;
+}
+// Per-layer cache validation record for shared host_gathers() (#538): tracks kv_epoch, owning Checkpoint pointer,
+// K-plane pointer, and whether a newly constructed gather still has empty tags (-1). Prevents another Engine instance
+// (both starting at kv_epoch == 0) or another --np slot from reading stale cached rows on a d_pos step.
+struct HostGatherEpoch {
+    uint64_t epoch = UINT64_MAX;
+    const void * owner = nullptr;
+    const void * keys = nullptr;
+    bool fresh_empty = false;
+    bool ok(uint64_t kv_epoch, const void * cur_owner, const void * cur_keys) const noexcept {
+        return epoch == kv_epoch && owner == cur_owner && (fresh_empty || keys == cur_keys);
+    }
+    void mark_fresh(uint64_t kv_epoch, const void * cur_owner) noexcept {
+        epoch = kv_epoch;
+        owner = cur_owner;
+        keys = nullptr;
+        fresh_empty = true;
+    }
+    void mark_reset(uint64_t kv_epoch, const void * cur_owner, const void * cur_keys) noexcept {
+        epoch = kv_epoch;
+        owner = cur_owner;
+        keys = cur_keys;
+        fresh_empty = false;
+    }
+    void bind_keys(uint64_t kv_epoch, const void * cur_owner, const void * cur_keys) noexcept {
+        if (epoch == kv_epoch && owner == cur_owner && fresh_empty) {
+            keys = cur_keys;
+            fresh_empty = false;
+        }
+    }
+    void clear() noexcept {
+        epoch = UINT64_MAX;
+        owner = nullptr;
+        keys = nullptr;
+        fresh_empty = false;
+    }
+};
+// Keep threshold passed to qsa_gather_mtp_action so shrinking/releasing gathers honors both the gather reserve and
+// can_refill_lent_bytes's spare + kExpertBankMaxPadding requirement.
+inline size_t qsa_gather_mtp_keep_bytes(size_t keep_bytes, size_t spare_bytes) noexcept {
+    const size_t padded = spare_bytes <= SIZE_MAX - kExpertBankMaxPadding
+        ? spare_bytes + kExpertBankMaxPadding : SIZE_MAX;
+    return std::max(keep_bytes, padded);
 }
 // Before restoring the MTP bank between chunks: shrink oversized shared prefill gather rows back to decode size first
 // (preserving all per-layer row caches); release all gathers only if restoring MTP would still dip below keep_bytes.
@@ -212,9 +334,33 @@ inline KvRoomPages kv_chunk_room_pages(const std::vector<uint8_t> & on_host, siz
 // between two chunks (kv_chunk_host_pages) the marks go first: those buffers were refused while the chunks held the memory.
 // Else a refusal stands: asking again took 290 MB from the bank refill, and the reply after it ran out of memory (two slots,
 // 16 GB, 45K prompt).
+// Per-layer refusal record for host K/V gather creation (#538): remember the bank_epoch and the smallest init_rows that
+// did not fit in that epoch so a refused 64-query prefill gather does not block a smaller 16-query decode gather.
+struct HostGatherOom {
+    uint64_t epoch = UINT64_MAX;
+    int rows = INT_MAX;
+    bool skips(uint64_t bank_epoch, int init_rows) const noexcept {
+        return epoch == bank_epoch && init_rows >= rows;
+    }
+    void record(uint64_t bank_epoch, int init_rows) noexcept {
+        if (epoch != bank_epoch || init_rows < rows) {
+            epoch = bank_epoch;
+            rows = init_rows;
+        }
+    }
+    void clear() noexcept {
+        epoch = UINT64_MAX;
+        rows = INT_MAX;
+    }
+};
 template <class Make>
 inline void kv_gathers_after_prompt(std::vector<uint64_t> & refused, bool moved_mid_prompt, const std::vector<size_t> & layers, Make make) {
     if (moved_mid_prompt) std::fill(refused.begin(), refused.end(), UINT64_MAX);
+    for (size_t l : layers) make(l);
+}
+template <class Make>
+inline void kv_gathers_after_prompt(std::vector<HostGatherOom> & refused, bool moved_mid_prompt, const std::vector<size_t> & layers, Make make) {
+    if (moved_mid_prompt) for (auto & r : refused) r.clear();
     for (size_t l : layers) make(l);
 }
 // Where the next page of an attention K/V buffer goes (#241): on the device while the buffer's device pages stay within

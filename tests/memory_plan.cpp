@@ -1,5 +1,6 @@
 // Flash-Next start-up memory plan (memory_plan.hpp, no CUDA): pinned to the numbers of real starts.
 #include "models/qwen/qwen4exp/memory_plan.hpp"
+#include "formats/kv/qsa_gather_state.hpp"
 #include "core/prefill_windows.hpp"
 #include "core/prompt_change.hpp"
 #include <cstdio>
@@ -171,15 +172,19 @@ int main() {
               !qsa_gather_shared_ready(true, false, slice64_rows, decode_rows, 64) &&
               !qsa_gather_shared_ready(false, true, slice64_rows, decode_rows, 64),
               "qsa gather shared_ready: requires shared trunk gather AND shared_rows() >= init_rows");
-        // Finding 2 & 6: nb == 32..63 -> later 64-query slice is NOT ready; nb = 95 picks max(47, 48) = 48.
+        // Finding 2 & 6: nb in [17, 31] uses max(16, nb); nb == 32..63 -> later 64-query slice is NOT ready; nb = 95 picks 48.
         const int slice48_rows = qsa_gather_rows(qsa_host_gather_max_slice(48));
         check(qsa_host_gather_max_slice(16) == kQsaGatherDecodeQueries &&
+              qsa_host_gather_max_slice(17) == 17 &&
+              qsa_host_gather_max_slice(24) == 24 &&
+              qsa_host_gather_max_slice(31) == 31 &&
               qsa_host_gather_max_slice(48) == 48 &&
               qsa_host_gather_max_slice(64) == 64 &&
               qsa_host_gather_max_slice(95) == 48 &&
               qsa_host_gather_max_slice(96) == 64 &&
+              !qsa_gather_shared_ready(true, true, decode_rows, decode_rows, qsa_host_gather_max_slice(17)) &&
               !qsa_gather_shared_ready(true, true, slice48_rows, decode_rows, qsa_host_gather_max_slice(2048)),
-              "qsa gather slice: nb 32..63 sizes accurately and is not treated as ready for a 64-query slice");
+              "qsa gather slice: nb 17..31 and 32..63 size accurately and are not treated as ready for larger slices");
         // Reproduce grow3 ballast (np1_ballast_r1): 1968 -> 1774 at layer 3 -> 1094 at layer 7.
         {
             size_t free_b = mb(1774);
@@ -220,11 +225,300 @@ int main() {
             check(made == 10 && free_b == mb(1260) - 9 * cache_bytes,
                   "qsa gather grow3 clean: all 10 trunk attention layers fit (1260 -> ~971 MiB free)");
         }
-        // Finding 3: plan gather budget reflects real peak (~580 MiB for 10 trunk layers, ~612 MiB with MTP), not 320 MiB.
+        // Finding 3: plan gather budget reflects real peak (~580 MiB for 10 shared trunk layers). qsa_gather_plan_bytes(11)
+        // models 11 shared layers (+cache_bytes); MTP actually constructs with shared = false and always BF16 (attn_kv_fmt),
+        // so its private gather costs cache + 64-query scratch + cell maps (~290 MiB), not ~32 MiB.
         const size_t plan10 = qsa_gather_plan_bytes(10, row_bytes, cache_rows, 131080, 64);
         const size_t plan11 = qsa_gather_plan_bytes(11, row_bytes, cache_rows, 131080, 64);
-        check(plan10 > mb(575) && plan10 < mb(585) && plan11 > mb(607) && plan11 < mb(617) && plan11 - plan10 == cache_bytes,
-              "qsa gather plan budget: matches ~580 MiB (10 layers) / ~612 MiB (11 layers) peak instead of 320 MiB");
+        const size_t mtp_map_bytes = size_t(131080) * 8;
+        const size_t mtp_private_bf16 = qsa_gather_alloc_bytes(row_bytes, cache_rows, decode_rows, false, 64, 131080);
+        check(plan10 > mb(575) && plan10 < mb(585) && plan11 > mb(607) && plan11 < mb(617) &&
+              plan11 - plan10 == cache_bytes &&
+              mtp_private_bf16 == cache_bytes + slice64_bytes + mtp_map_bytes && mtp_private_bf16 > mb(285) && mtp_private_bf16 < mb(295),
+              "qsa gather plan budget: 10 shared trunk layers ~580 MiB; MTP private BF16 gather (shared = false) ~290 MiB");
+        // Follow-up item 2: remaining plan bytes charge unbuilt trunk layers and shrunk-scratch regrowth (and full peak for grid).
+        const size_t plan_map_bytes = size_t(131080) * 8;
+        check(qsa_gather_remaining_bytes(10, 0, 0, row_bytes, cache_rows, 131080, 64, false) == plan10 &&
+              qsa_gather_remaining_bytes(10, 1, slice64_rows, row_bytes, cache_rows, 131080, 64, false) == 9 * cache_bytes &&
+              qsa_gather_remaining_bytes(10, 10, decode_rows, row_bytes, cache_rows, 131080, 64, false) == slice64_bytes &&
+              qsa_gather_remaining_bytes(10, 10, slice64_rows, row_bytes, cache_rows, 131080, 64, false) == 0 &&
+              qsa_gather_remaining_bytes(10, 3, decode_rows, row_bytes, cache_rows, 131080, 64, false) == 7 * cache_bytes + slice64_bytes &&
+              qsa_gather_remaining_bytes(10, 10, slice64_rows, row_bytes, cache_rows, 131080, 64, true) == plan10 &&
+              qsa_gather_remaining_bytes(10, 0, 0, SIZE_MAX / 2, cache_rows, 131080, 64, false) == SIZE_MAX &&
+              qsa_gather_remaining_bytes(10, 1, 0, row_bytes, cache_rows, 131080, 64, false) == 9 * cache_bytes + slice64_bytes &&
+              qsa_gather_remaining_bytes(0, 0, 0, row_bytes, cache_rows, 131080, 64, false) == 0 &&
+              // Trunk-only split count (5, matching planned_host_gather_bytes) charges 0 when all 5 trunk layers are ready;
+              // passing MTP-inclusive 6 instead is what previously over-charged one cache_bytes.
+              qsa_gather_remaining_bytes(plan_attention_layers(10, 5, true, false), 5, slice64_rows, row_bytes, cache_rows, 131080, 64, false) == 0 &&
+              qsa_gather_remaining_bytes(plan_attention_layers(10, 5, true, true), 5, slice64_rows, row_bytes, cache_rows, 131080, 64, false) == cache_bytes &&
+              tqllm::prefill_add_sat(1024, SIZE_MAX) == SIZE_MAX && tqllm::prefill_add_sat(1024, 2048) == 3072 &&
+              qsa_host_gather_max_cells(131000, 0) == 131072 + 2 * kFullStepMaxN &&
+              qsa_host_gather_max_cells(131072, 131072) == 131072 + 2 * kFullStepMaxN &&
+              qsa_host_gather_max_cells(0, 0) == 2 * kFullStepMaxN &&
+              qsa_host_gather_need_cells(100, 17, 16) == 132 &&
+              qsa_host_gather_need_cells(100, 1, 95) == 195 &&
+              !qsa_gather_dpos_ready(1024, 2048, decode_rows, 16, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 2048, 0, 16, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 2048, 16, 16, 2051, true) &&
+              qsa_gather_dpos_ready(2048, 2048, decode_rows, 16, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 2048, decode_rows, 16, 2051, false) &&
+              !qsa_gather_dpos_ready(2048, 2048, decode_rows, 17, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 2048, decode_rows, 0, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 0, decode_rows, 16, 2051, true) &&
+              mtp_pending_reserve_bytes(true, false, true, mb(104)) == mb(104) + tqllm::kExpertBankMaxPadding &&
+              mtp_pending_reserve_bytes(false, false, true, mb(104)) == 0 &&
+              mtp_pending_reserve_bytes(true, true, true, mb(104)) == 0 &&
+              mtp_pending_reserve_bytes(true, false, false, mb(104)) == 0 &&
+              mtp_pending_reserve_bytes(true, false, true, 0) == 0 &&
+              mtp_pending_reserve_bytes(true, false, true, SIZE_MAX) == SIZE_MAX &&
+              keep_refill_ledger(true, true, false) &&
+              keep_refill_ledger(false, true, true) &&
+              !keep_refill_ledger(false, true, false) &&
+              !keep_refill_ledger(false, false, true) &&
+              !keep_refill_ledger(true, false, true) &&
+              should_defer_refill(false, mb(104), mb(512), mb(512)) &&
+              should_defer_refill(false, mb(104), mb(512), mb(400)) &&
+              !should_defer_refill(false, mb(104), mb(512), mb(513)) &&
+              !should_defer_refill(false, mb(104), 0, mb(400)) &&
+              !should_defer_refill(false, 0, mb(512), mb(400)) &&
+              !should_defer_refill(true, mb(104), mb(512), mb(400)) &&
+              should_run_refill_rebuilds(false, 0) &&
+              should_run_refill_rebuilds(true, mb(104)) &&
+              !should_run_refill_rebuilds(false, mb(104)) &&
+              qsa_gather_growth_fits(sc_keep + size_t(2048) * 8, row_bytes, 1024, 2048, decode_rows, decode_rows, sc_keep) &&
+              !qsa_gather_growth_fits(sc_keep + size_t(2048) * 8 - 1, row_bytes, 1024, 2048, decode_rows, decode_rows, sc_keep) &&
+              qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8), row_bytes, 2048, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
+              !qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8) - 1, row_bytes, 2048, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
+              qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8) + size_t(2048) * 8, row_bytes, 1024, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
+              !qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8) + size_t(2048) * 8 - 1, row_bytes, 1024, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
+              qsa_gather_growth_fits(0, row_bytes, 2048, 2048, decode_rows, decode_rows, sc_keep) &&
+              plan10 == 10 * cache_bytes + slice64_bytes + plan_map_bytes,
+              "qsa gather remaining bytes: charges unbuilt trunk layers, shrunk-scratch regrowth, and full peak on grid");
+        // prefill_plan and apply_layer_outer_group saturate SIZE_MAX context_bytes / group terms instead of wrapping.
+        {
+            tqllm::PrefillShape ps;
+            ps.hidden = 2048; ps.hc = 4; ps.expert_ff = 512; ps.topk = 8; ps.experts = 256; ps.layers = 40;
+            ps.expert_block_bytes = 1699000; ps.wide_bf16 = true;
+            tqllm::PrefillTuning pt;
+            pt.chunk = 8192; pt.sub = 2048; pt.stage = 128; pt.arena_bytes = mb(128);
+            pt.context_bytes = SIZE_MAX; pt.policy.all_experts_resident = true;
+            const auto sat_ctx = tqllm::prefill_plan(ps, pt, 1024, size_t(16) << 30);
+            pt.context_bytes = 0; pt.context_bytes_per_token = SIZE_MAX / 2;
+            const auto sat_mul = tqllm::prefill_plan(ps, pt, 1024, size_t(16) << 30);
+            tqllm::PrefillPlan outer_sat = sat_ctx;
+            outer_sat.trunk_peak = size_t(4) << 30;
+            outer_sat.catchup_peak = size_t(2) << 30;
+            outer_sat.need = SIZE_MAX;
+            tqllm::apply_layer_outer_group(outer_sat, size_t(8) << 30, size_t(16) << 30);
+            const std::vector<std::pair<int, int>> spans = {{0, 1024}, {1024, 2048}, {2048, 3072}};
+            const size_t g_sat = tqllm::prefill_mul_sat(size_t(layer_outer_group_tokens(spans, 3, 2)), SIZE_MAX / 2);
+            check(sat_ctx.need == SIZE_MAX && sat_ctx.host_copies > 0 &&
+                  sat_mul.need == SIZE_MAX && sat_mul.host_copies > 0 &&
+                  outer_sat.need == SIZE_MAX && outer_sat.release == SIZE_MAX - (size_t(16) << 30) &&
+                  g_sat == SIZE_MAX && tqllm::prefill_add_sat(outer_sat.need, 4096) == SIZE_MAX,
+                  "prefill_plan and layer-outer saturation: SIZE_MAX context/group terms never wrap");
+        }
+        // Incremental scratch regrowth check for an existing gather (no cache or cell maps re-charged).
+        const size_t slice24_bytes = row_bytes * size_t(qsa_gather_rows(24)) + size_t(qsa_gather_rows(24)) * 8;
+        check(qsa_gather_fits(sc_keep + slice24_bytes, row_bytes, 0, decode_rows, false, sc_keep, 24, 0) &&
+              !qsa_gather_fits(sc_keep + slice24_bytes - 1, row_bytes, 0, decode_rows, false, sc_keep, 24, 0),
+              "qsa gather scratch regrowth: guards exact incremental rows for nb = 24");
+        // Follow-up item 4: MTP reclaim threshold honors spare + kExpertBankMaxPadding and can_refill_lent_bytes.
+        const size_t mtp_pad_keep = qsa_gather_mtp_keep_bytes(sc_keep, sc_keep);
+        const size_t borderline_free = mb(104) + sc_keep + tqllm::kExpertBankMaxPadding - 1;
+        check(mtp_pad_keep == sc_keep + tqllm::kExpertBankMaxPadding &&
+              qsa_gather_mtp_action(borderline_free, mb(104), sc_keep, slice64_rows, decode_rows, true) == GatherReclaim::None &&
+              qsa_gather_mtp_action(borderline_free, mb(104), mtp_pad_keep, slice64_rows, decode_rows, true) == GatherReclaim::ShrinkShared &&
+              !tqllm::can_refill_lent_bytes(borderline_free, mb(104), sc_keep) &&
+              tqllm::can_refill_lent_bytes(borderline_free + 1, mb(104), sc_keep) &&
+              !tqllm::can_refill_lent_bytes(mb(104), mb(104), sc_keep) &&
+              qsa_gather_mtp_keep_bytes(sc_keep, SIZE_MAX) == SIZE_MAX,
+              "qsa gather MTP refill: padded keep triggers shrink/release and matches can_refill_lent_bytes");
+        // Round 6: HostGatherEpoch isolates cross-instance (owner) and cross-slot (keys) cache state.
+        {
+            const int owner1 = 1, owner2 = 2, k1 = 1, k2 = 2;
+            HostGatherEpoch ep;
+            check(!ep.ok(0, &owner1, &k1), "host gather epoch: default rejects d_pos");
+            ep.mark_fresh(0, &owner1);
+            check(ep.ok(0, &owner1, &k1) && !ep.ok(0, &owner2, &k1) && !ep.ok(1, &owner1, &k1),
+                  "host gather epoch: fresh_empty allows owner1 at matching epoch, rejects owner2 and stale epoch");
+            ep.bind_keys(0, &owner1, &k1);
+            check(ep.ok(0, &owner1, &k1) && !ep.ok(0, &owner1, &k2) && !ep.ok(0, &owner2, &k1),
+                  "host gather epoch: binding slot0 keys blocks slot1 keys and owner2 even at same kv_epoch");
+            ep.bind_keys(0, &owner1, &k2);
+            check(ep.ok(0, &owner1, &k1) && !ep.ok(0, &owner1, &k2),
+                  "host gather epoch: bind_keys does not overwrite already-bound slot keys");
+            ep.mark_reset(0, &owner1, &k2);
+            check(!ep.ok(0, &owner1, &k1) && ep.ok(0, &owner1, &k2),
+                  "host gather epoch: mark_reset transfers validity to slot1 keys");
+            ep.clear();
+            check(!ep.ok(0, &owner1, &k2), "host gather epoch: clear invalidates entry");
+        }
+        // Follow-up item 5: 64-query prefill refusal does not poison 16-query decode gather in the same bank_epoch.
+        {
+            HostGatherOom rec;
+            check(!rec.skips(3, slice64_rows) && !rec.skips(3, decode_rows), "host gather oom: default skips nothing");
+            rec.record(3, slice64_rows);
+            check(rec.skips(3, slice64_rows) && !rec.skips(3, decode_rows) && !rec.skips(3, slice48_rows) &&
+                  !rec.skips(4, slice64_rows),
+                  "host gather oom: 64-query refusal skips 64, allows 16/48 in same epoch and 64 in next epoch");
+            rec.record(3, decode_rows);
+            check(rec.skips(3, decode_rows) && rec.skips(3, slice48_rows) && rec.skips(3, slice64_rows),
+                  "host gather oom: smaller refusal lowers threshold for epoch");
+            rec.record(4, slice64_rows);
+            check(rec.skips(4, slice64_rows) && !rec.skips(4, decode_rows),
+                  "host gather oom: new epoch replaces earlier smaller threshold");
+            std::vector<HostGatherOom> ooms(2);
+            ooms[0].record(7, slice64_rows);
+            ooms[1].record(7, decode_rows);
+            int dec_tried = 0, pf_tried = 0;
+            kv_gathers_after_prompt(ooms, false, {0, 1}, [&](size_t l) {
+                if (!ooms[l].skips(7, decode_rows)) ++dec_tried;
+                if (!ooms[l].skips(7, slice64_rows)) ++pf_tried;
+            });
+            check(dec_tried == 1 && pf_tried == 0,
+                  "kv_gathers_after_prompt(HostGatherOom): without mid-prompt move, layer 0 allows decode while skipping 64");
+            dec_tried = 0;
+            kv_gathers_after_prompt(ooms, true, {0, 1}, [&](size_t l) {
+                if (!ooms[l].skips(7, decode_rows)) ++dec_tried;
+            });
+            check(dec_tried == 2,
+                  "kv_gathers_after_prompt(HostGatherOom): mid-prompt move clears refusal records");
+        }
+        // Follow-up item 3: transactional QsaScratchState need() and shrink(0) under injected OOM faults.
+        {
+            struct FakeMem {
+                int next_id = 1, op = 0, fail_at = -1, syncs = 0;
+                std::set<void *> live;
+                void * alloc(size_t) {
+                    if (op++ == fail_at) throw std::runtime_error("out of memory");
+                    void * p = reinterpret_cast<void *>(uintptr_t(next_id++ << 4));
+                    live.insert(p);
+                    return p;
+                }
+                void zero(void *, size_t) {
+                    if (op++ == fail_at) throw std::runtime_error("out of memory");
+                }
+                size_t scan_temp(void *, void *, int n) { return size_t(n) * 4; }
+                void sync() {
+                    ++syncs;
+                    if (op++ == fail_at) throw std::runtime_error("out of memory");
+                }
+                void free_one(void * p) { live.erase(p); }
+            };
+            // Fresh shared scratch: fail at every step (flags, map, zero, ctl, ctl zero, k, v, pos, list, sync).
+            bool all_atomic = true;
+            for (int f = 0; f < 10; ++f) {
+                FakeMem mem; mem.fail_at = f;
+                tqllm_cuda::QsaScratchState g;
+                bool threw = false;
+                try {
+                    tqllm_cuda::qsa_scratch_need(
+                        g, 64, 16, 1024, 1024,
+                        [&](size_t b) { return mem.alloc(b); },
+                        [&](void * p, size_t b) { mem.zero(p, b); },
+                        [&](void * nf, void * nm, int n) { return mem.scan_temp(nf, nm, n); },
+                        [&] { mem.sync(); },
+                        [&](void * p) { mem.free_one(p); });
+                } catch (const std::runtime_error &) { threw = true; }
+                all_atomic = all_atomic && threw && mem.live.empty() && !g.has_any_buffer() &&
+                             g.cells == 0 && g.rows == 0 && g.row_k_bytes == 0 && g.row_v_bytes == 0;
+            }
+            check(all_atomic, "qsa scratch need: fresh partial OOM at every step frees locals and leaves state empty");
+            // Existing shared scratch: fail during growth (retired and old pointers must stay intact).
+            {
+                FakeMem mem;
+                tqllm_cuda::QsaScratchState g;
+                auto run = [&](int cells, int rows, int fail_at) {
+                    mem.op = 0; mem.fail_at = fail_at;
+                    tqllm_cuda::qsa_scratch_need(
+                        g, cells, rows, 1024, 1024,
+                        [&](size_t b) { return mem.alloc(b); },
+                        [&](void * p, size_t b) { mem.zero(p, b); },
+                        [&](void * nf, void * nm, int n) { return mem.scan_temp(nf, nm, n); },
+                        [&] { mem.sync(); },
+                        [&](void * p) { mem.free_one(p); });
+                };
+                run(64, 16, -1);
+                const size_t base_live = mem.live.size();
+                void * old_k = g.k; void * old_v = g.v; void * old_f = g.flags;
+                bool threw = false;
+                try { run(128, 32, 4); } catch (const std::runtime_error &) { threw = true; }
+                check(threw && mem.live.size() == base_live && g.cells == 64 && g.rows == 16 &&
+                      g.k == old_k && g.v == old_v && g.flags == old_f && g.retired.empty(),
+                      "qsa scratch need: growth partial OOM preserves live buffers and retired list");
+                run(128, 32, -1);
+                check(g.cells == 128 && g.rows == 32 && g.retired.size() == 6 && g.retired_bytes > 0,
+                      "qsa scratch need: growth retires replaced buffers with byte accounting");
+                // shrink(dec_rows) when rows == 32 frees retired + shrinks cleanly.
+                const size_t shrunk = tqllm_cuda::qsa_scratch_shrink(
+                    g, 16, [&] { mem.sync(); }, [&](void * p) { mem.free_one(p); },
+                    [&](int c, int r, size_t, size_t) { run(c, r, -1); });
+                check(shrunk > 0 && g.rows == 16 && g.retired.empty() && g.retired_bytes == 0,
+                      "qsa scratch shrink(16): frees retired buffers and shrinks rows cleanly");
+                // shrink(0) when rows == 0 but buffers/retired remain must still free everything.
+                void * stranded = mem.alloc(64);
+                g.retired.push_back(stranded); g.retired_bytes += 64;
+                g.rows = 0; g.row_k_bytes = 0; g.row_v_bytes = 0;
+                const size_t freed_zero = tqllm_cuda::qsa_scratch_shrink(
+                    g, 0, [&] { mem.sync(); }, [&](void * p) { mem.free_one(p); },
+                    [&](int, int, size_t, size_t) { check(false, "shrink(0) must not reallocate"); });
+                check(freed_zero > 0 && mem.live.empty() && !g.has_any_buffer() && g.cells == 0 && g.rows == 0,
+                      "qsa scratch shrink(0): frees non-null and retired buffers even when rows == 0");
+                const int syncs_before = mem.syncs;
+                check(tqllm_cuda::qsa_scratch_shrink(
+                          g, 0, [&] { mem.sync(); }, [&](void * p) { mem.free_one(p); },
+                          [&](int, int, size_t, size_t) {}) == 0 && mem.syncs == syncs_before,
+                      "qsa scratch shrink(0): empty scratch is a no-op without device sync");
+            }
+            // Scan mode partial OOM (temp alloc fails) + shrink(dec_rows) failure leaves state zeroed with no leaks.
+            {
+                FakeMem mem;
+                tqllm_cuda::QsaScratchState g;
+                g.scan = true; g.owned = true;
+                mem.op = 0; mem.fail_at = 2;
+                bool threw = false;
+                try {
+                    tqllm_cuda::qsa_scratch_need(
+                        g, 64, 16, 1024, 1024,
+                        [&](size_t b) { return mem.alloc(b); },
+                        [&](void * p, size_t b) { mem.zero(p, b); },
+                        [&](void * nf, void * nm, int n) { return mem.scan_temp(nf, nm, n); },
+                        [&] { mem.sync(); },
+                        [&](void * p) { mem.free_one(p); });
+                } catch (const std::runtime_error &) { threw = true; }
+                check(threw && mem.live.empty() && !g.has_any_buffer(),
+                      "qsa scratch need (scan): temp OOM frees flags/map and leaves state empty");
+                mem.op = 0; mem.fail_at = -1;
+                tqllm_cuda::qsa_scratch_need(
+                    g, 64, 32, 1024, 1024,
+                    [&](size_t b) { return mem.alloc(b); },
+                    [&](void * p, size_t b) { mem.zero(p, b); },
+                    [&](void * nf, void * nm, int n) { return mem.scan_temp(nf, nm, n); },
+                    [&] { mem.sync(); },
+                    [&](void * p) { mem.free_one(p); });
+                threw = false;
+                try {
+                    tqllm_cuda::qsa_scratch_shrink(
+                        g, 16, [&] { mem.sync(); }, [&](void * p) { mem.free_one(p); },
+                        [&](int c, int r, size_t kr, size_t vr) {
+                            mem.op = 0; mem.fail_at = 1;
+                            tqllm_cuda::qsa_scratch_need(
+                                g, c, r, kr, vr,
+                                [&](size_t b) { return mem.alloc(b); },
+                                [&](void * p, size_t b) { mem.zero(p, b); },
+                                [&](void * nf, void * nm, int n) { return mem.scan_temp(nf, nm, n); },
+                                [&] { mem.sync(); },
+                                [&](void * p) { mem.free_one(p); });
+                        });
+                } catch (const std::runtime_error &) { threw = true; }
+                check(threw && g.rows == 0 && !g.k && !g.v && !g.pos && g.row_k_bytes == 0 && g.row_v_bytes == 0 &&
+                      mem.live.size() == 3,
+                      "qsa scratch shrink(16): failed realloc leaves rows=0, row_bytes=0, and keeps cell buffers valid");
+                g.release_all([&](void * p) { mem.free_one(p); });
+                check(mem.live.empty(), "qsa scratch release_all frees remaining scan cell buffers");
+            }
+        }
         // Genuinely low VRAM / 3.3 gate post-refill decode (150-512 MiB free) must still refuse safely without OOM.
         check(!qsa_gather_fits(mb(512), row_bytes, cache_rows, decode_rows, true, sc_keep, kQsaGatherDecodeQueries, max_cells),
               "qsa gather low VRAM: 512 MiB post-refill decode refuses to protect the 512 MiB reserve");
@@ -246,7 +540,7 @@ int main() {
               qsa_gather_alloc_bytes(SIZE_MAX / 2, cache_rows, decode_rows, true, 64, max_cells) == SIZE_MAX &&
               qsa_gather_rows(-5) == 0 &&
               qsa_gather_rows(INT_MAX) == INT_MAX &&
-              select_prefill_reserve_bytes(true, LONG_MAX, true, true) == ((SIZE_MAX >> 20) << 20),
+              select_prefill_reserve_bytes(true, LONG_MAX, true, true) == (size_t(std::min<uint64_t>(uint64_t(LONG_MAX), uint64_t(SIZE_MAX >> 20))) << 20),
               "qsa gather overflow safety: guards row_bytes*rows, negative/huge queries, and LONG_MAX reserve_mb");
         check(!qsa_gather_fits(mb(100), mb(200), 1, 0, true, sc_keep, kQsaGatherDecodeQueries, max_cells),
               "qsa gather underflow: free < need refuses cleanly");
