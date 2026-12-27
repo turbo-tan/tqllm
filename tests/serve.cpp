@@ -489,12 +489,15 @@ void test_tool_stream_limit() {
             r = parse("Hi. " + f.one, "length");
             check(front(r) && r.finish_reason == (block ? "length" : "tool_calls"), n + "a complete call at the token limit");
             r = parse("Hi. " + f.one + f.two_open, "length");
-            check(front(r) && r.finish_reason == "length" && r.text == "Hi.", n + "a second call cut by the token limit does not run, the reason stays length");
+            const std::string cut_tail = block ? ("Hi. " + f.one + f.two_open) : ("Hi.\n" + tqserve::trim(f.two_open));
+            check(front(r) && r.finish_reason == "length" && r.text == cut_tail,
+                  n + "a second call cut by the token limit does not run, preserves raw text and length");
             if (!f.no_end.empty()) {
                 r = parse("Hi. " + f.one + f.no_end, "stop");
                 check(r.tool_calls.size() == 2 && r.tool_calls[1].name == "write" && r.finish_reason == "tool_calls", n + "the last call only lacks its closing tag");
                 r = parse("Hi. " + f.one + f.no_end, "length");
-                check(front(r) && r.finish_reason == "length", n + "the same reply cut there");
+                const std::string no_end_text = block ? ("Hi. " + f.one + f.no_end) : ("Hi.\n" + tqserve::trim(f.no_end));
+                check(front(r) && r.finish_reason == "length" && r.text == no_end_text, n + "the same reply cut there");
             }
             r = parse("Hi. " + f.one + f.two_open, "stop", true);
             check(one(r) && r.finish_reason == "stop" && r.text == "Hi.", n + "a second call cut by the client's stop text does not run, the reason stays stop");
@@ -502,7 +505,7 @@ void test_tool_stream_limit() {
             r = parse("Hi. " + half, "stop", true);
             check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi.", n + "a call cut by the client's stop text leaves no markup");
             r = parse("Hi. " + half, "length");
-            check(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Hi.", n + "a call cut by the token limit leaves no markup");
+            check(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Hi. " + half, n + "a call cut by the token limit preserves raw text");
             r = parse("Hi. " + half, "stop");
             check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi. " + half, n + "a call the model left inside a parameter does not run and stays in the answer");
             r = parse("Hi. " + f.one + f.bad, "stop");
@@ -512,7 +515,8 @@ void test_tool_stream_limit() {
             r = parse("Hi. " + envelope + f.bad, "stop");
             check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi. " + envelope + f.bad, n + "an unreadable call alone stays in the answer as written");
             r = parse("Hi. " + envelope + f.two_open, "length");
-            check(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Hi.", n + "a cut call alone: no call, no markup, length");
+            check(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Hi. " + envelope + f.two_open,
+                  n + "a cut call alone: no call, preserves raw text, length");
         }
         const auto parse = [&](const std::string & text, const char * reason, bool at_stop_text = false) {
             tqserve::DecodeResult r; r.text = text; r.finish_reason = reason; r.at_stop_text = at_stop_text; tqserve::extract_tool_calls(r); return r;
@@ -523,7 +527,12 @@ void test_tool_stream_limit() {
         check(r.tool_calls.size() == 1 && r.text == "Hi. " + bad, "tool calls, inkling: an unreadable call in front of a good one stays in the answer once");
         for (const std::string open : {R"(write{"name":)", R"(write{"name":"wri)", R"(write{"name":"write","ar)"}) {
             r = parse("Hi. " + open, "length");
-            check(r.tool_calls.empty() && r.text == "Hi." && r.finish_reason == "length", "tool calls, inkling: a cut call leaves no markup: " + open);
+            check(r.tool_calls.empty() && r.text == "Hi. " + open && r.finish_reason == "length",
+                  "tool calls, inkling: a cut call preserves raw text: " + open);
+            r = parse("Hi. " + ink_ls + open, "length");
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.text == "Hi.\n" + open &&
+                  r.finish_reason == "length",
+                  "tool calls, inkling: a cut second call preserves its name prefix and length: " + open);
         }
         for (const std::string json : {R"(Here: {"name":"Bob","age":4)", R"(Here: {"name":"Bob","age":42} done)", R"(x{"name":"Bob","a)"}) {
             r = parse(json, "length");
@@ -547,13 +556,22 @@ void test_tool_stream_limit() {
         }
         const std::string literal = "<function=write>\n<parameter=text>\nfoo </function> bar";
         r = parse("Hi. " + literal, "length");
-        check(r.tool_calls.empty() && r.text == "Hi." && r.finish_reason == "length", "tool calls, qwen: </function> inside a cut value does not end the call");
+        check(r.tool_calls.empty() && r.text == "Hi. " + literal && r.finish_reason == "length",
+              "tool calls, qwen: </function> inside a cut value does not end the call and preserves raw text");
         r = parse("Hi. " + literal + "\n</parameter>\n</function>\n" + qwen_ls, "stop");
         check(r.tool_calls.size() == 2 && tqllm::parse_json(r.tool_calls[0].arguments).get("text")->str == "foo </function> bar", "tool calls, qwen: </function> inside a value is text");
         r = parse("<function=write>\n<parameter=text>\nall\n</function>\n" + qwen_ls, "stop");
         check(r.tool_calls.size() == 2 && tqllm::parse_json(r.tool_calls[0].arguments).get("text")->str == "all", "tool calls, qwen: </function> also ends a parameter the model did not close");
         r = parse("<function=write>\n<parameter=text>\nall\n</function>\n<function=ls>\n<parameter=dir>\na", "length");
-        check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "write" && r.finish_reason == "length", "tool calls, qwen: such a call in front of a cut one still arrives");
+        check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "write" && r.finish_reason == "length" &&
+              r.text == "<function=ls>\n<parameter=dir>\na",
+              "tool calls, qwen: such a call in front of a cut one still arrives and keeps cut text");
+        r = parse("Hi. <atem:function_calls>\n", "length");
+        check(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Hi. <atem:function_calls>\n",
+              "tool calls, muse: an unclosed <atem:function_calls> cut at length preserves raw text");
+        r = parse("Hi. <atem:function_calls>\n", "stop", true);
+        check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi.",
+              "tool calls, muse: an unclosed <atem:function_calls> cut by stop text strips markup");
         so.keep_high = kh;
     }
     // whatever streams is a prefix of the parsed answer (up to the whitespace trim): the streamed text never shows markup
@@ -1273,20 +1291,22 @@ int main(int argc, char ** argv) {
         check(args6.get("content")->str == "line1\n  indented line2",
               "atem: multiline and leading spaces preserved");
 
-        // Truncated XML at max_tokens: no fabricated partial call, raw XML stripped, finish_reason preserved.
+        // Truncated XML at max_tokens: no fabricated partial call, raw XML preserved, finish_reason preserved.
         tqserve::DecodeResult r7;
         r7.finish_reason = "length";
         r7.text = "Checking.<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">docs/A";
         tqserve::extract_tool_calls(r7, nullptr);
-        check(r7.tool_calls.empty() && r7.finish_reason == "length" && r7.text == "Checking.",
-              "atem: truncated parameter keeps length finish and strips raw XML");
+        check(r7.tool_calls.empty() && r7.finish_reason == "length" &&
+              r7.text == "Checking.<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">docs/A",
+              "atem: truncated parameter keeps length finish and preserves raw XML");
 
         tqserve::DecodeResult r8;
         r8.finish_reason = "length";
         r8.text = "<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">docs/A</atem:parameter>";
         tqserve::extract_tool_calls(r8, nullptr);
-        check(r8.tool_calls.empty() && r8.finish_reason == "length" && r8.text.empty(),
-              "atem: truncated invoke keeps length finish and fabricates no call");
+        check(r8.tool_calls.empty() && r8.finish_reason == "length" &&
+              r8.text == "<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">docs/A</atem:parameter>",
+              "atem: truncated invoke keeps length finish, fabricates no call, and preserves raw XML");
 
         // Self-closing invoke and parameter followed by a normal invoke.
         tqserve::DecodeResult r9;

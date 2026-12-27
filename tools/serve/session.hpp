@@ -1342,8 +1342,9 @@ inline void extract_dsml_tool_calls(DecodeResult & r, ToolOpener opener) {
             break;
         }
     }
-    if (cut && !closed) r.tool_calls.clear(), open = true;  // the token limit cut the block: all of its calls or none
-    end_tool_calls(r, opener.at, open ? text.substr(call_at) : std::string(), open);
+    const bool cleared = cut && !closed;
+    if (cleared) r.tool_calls.clear(), open = true;  // the token limit cut the block: all of its calls or none
+    end_tool_calls(r, opener.at, open ? text.substr(cleared ? opener.at : call_at) : std::string(), open);
 }
 
 // The </function> that ends the call at `at` (npos: none), and whether its last parameter has no end. A </function> inside

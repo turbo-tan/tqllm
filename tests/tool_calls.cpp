@@ -96,35 +96,50 @@ int main() {
         tqserve::DecodeResult r;
         r.text = "Writing.\n< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">abc";
         tqserve::extract_tool_calls(r);
-        expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Writing.",
-               "DSML: call cut inside a parameter is dropped, finish_reason kept, markup not answered");
+        expect(r.tool_calls.empty() && r.finish_reason == "length" &&
+               r.text == "Writing.\n< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">abc",
+               "DSML: call cut inside a parameter is dropped, finish_reason kept, raw text preserved");
+    }
+    {
+        tqserve::DecodeResult r;
+        r.text = "Writing.\n< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">abc";
+        r.finish_reason = "stop";
+        r.at_stop_text = true;
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Writing.",
+               "DSML: call cut by client stop text drops markup and keeps stop");
     }
     {
         tqserve::DecodeResult r;
         r.text = "< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">abc</ parameter>\n</ inv";
         tqserve::extract_tool_calls(r);
-        expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text.empty(), "DSML: call cut before </ invoke> is dropped");
+        expect(r.tool_calls.empty() && r.finish_reason == "length" &&
+               r.text == "< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">abc</ parameter>\n</ inv",
+               "DSML: call cut before </ invoke> is dropped and raw text preserved");
     }
     {
         tqserve::DecodeResult r;
         r.text = "< calls>\n< invoke name=\"ping\">\n</ invoke>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">ab";
         tqserve::extract_tool_calls(r);
-        expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text.empty(),
-               "DSML: a cut second invocation discards the whole envelope");
+        expect(r.tool_calls.empty() && r.finish_reason == "length" &&
+               r.text == "< calls>\n< invoke name=\"ping\">\n</ invoke>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">ab",
+               "DSML: a cut second invocation discards the whole envelope and preserves raw text");
     }
     for (const std::string tail : {"", " \t\n"}) {
         tqserve::DecodeResult r;
         r.text = "Checking.\n< calls>< invoke name=\"ping\"></ invoke>" + tail;
         tqserve::extract_tool_calls(r);
-        expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Checking.",
-               "DSML: a closed invocation alone is not a closed envelope");
+        expect(r.tool_calls.empty() && r.finish_reason == "length" &&
+               r.text == "Checking.\n< calls>< invoke name=\"ping\"></ invoke>" + tail,
+               "DSML: a closed invocation alone is not a closed envelope and preserves raw text");
     }
     for (const std::string tail : {"<", "< invoke"}) {
         tqserve::DecodeResult r;
         r.text = "Checking.\n< calls>" + tail;
         tqserve::extract_tool_calls(r);
-        expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Checking.",
-               "DSML: an envelope cut before its first invocation discards the markup");
+        expect(r.tool_calls.empty() && r.finish_reason == "length" &&
+               r.text == "Checking.\n< calls>" + tail,
+               "DSML: an envelope cut before its first invocation preserves raw text");
     }
     {
         tqserve::DecodeResult r;

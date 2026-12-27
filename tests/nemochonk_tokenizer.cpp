@@ -583,7 +583,8 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         CHECK(ended.tool_calls.size() == 1 && ended.finish_reason == "tool_calls");
 #ifndef TQ_OLD_FINISH
         tqserve::finish(tok, mureq, full, kv, 0, true);
-        CHECK(kv.tool_calls.empty() && kv.finish_reason == "length" && kv.text == "Hi.");
+        CHECK(kv.tool_calls.empty() && kv.finish_reason == "length" &&
+              kv.text == "Hi. <atem:invoke name=\"write\"><atem:parameter name=\"text\">all</atem:parameter>");
 #endif
         so = saved;
 

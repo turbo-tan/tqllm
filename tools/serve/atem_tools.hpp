@@ -220,11 +220,11 @@ inline void append_xml_tool_param_value(
 
 // The one end of every text format's parser. `left`: what looked like a call and could not be read as one; `open`: the last
 // call has no end. A reply the model ended keeps `left` in its answer, so nothing disappears without a word. A reply cut by
-// the token limit or by the client's own stop text loses it and keeps its reason: a half-written call must not run, half a
-// call is not an answer, and the client must see the cut.
+// the client's own stop text strips `left` and keeps "stop". A reply cut by the token limit or engine never emits a
+// half-written call in `tool_calls`, preserves `left` in `text`, and keeps "length".
 template <class ResT>
 inline void end_tool_calls(ResT & r, size_t prose_end, const std::string & left, bool open) {
-    const bool cut = r.finish_reason == "length" || r.at_stop_text, keep = !cut && !left.empty();
+    const bool cut = r.finish_reason == "length" || r.at_stop_text, keep = !r.at_stop_text && !left.empty();
     if (r.tool_calls.empty() && keep) return;
     std::string text = atem_trim(std::string_view(r.text).substr(0, prose_end));
     if (keep) text += (text.empty() ? "" : "\n") + atem_trim(left);
@@ -258,6 +258,7 @@ inline bool extract_atem_tool_calls_impl(
         left = atem_trim(std::string_view(r.text).substr(first_calls + kCallsOpen.size()));
         open = left.empty();
         if (left == "</atem:function_calls>") left.clear();
+        else if (open) left = r.text.substr(first_calls);
     }
     while (at != std::string::npos) {
         at = r.text.find(kInvOpen, at);

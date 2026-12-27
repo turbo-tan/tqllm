@@ -148,15 +148,22 @@ int main() {
     std::printf("STREAM_INCREMENTAL %d / %d streams byte-identical to the whole-prefix reference\n", cases - failures, cases);
     std::printf("STREAM_FINAL %d / %d streams concatenate to the non-stream answer\n", cases - final_failures, cases);
     const std::string frame = "Checking.\n< calls>" + std::string(32, ' ') + "< invoke name=\"ping\"></ invoke>";
-    struct StreamCase { std::string raw, text; bool calls; std::string stop = {}; };
+    const std::string qwen_ls = "<function=ls>\n<parameter=dir>\na\n</parameter>\n</function>\n";
+    const std::string qwen_cut = "<function=write>\n<parameter=text>\nhalf a li";
+    struct StreamCase { std::string raw, text; bool calls; std::string stop = {}; std::string call_name = "ping"; };
     for (const StreamCase &c : {StreamCase{frame + "</ calls>", "Checking.", true},
-                                StreamCase{frame, "Checking.", false},
-                                StreamCase{frame + " \t\n", "Checking.", false},
-                                StreamCase{"Checking.\n< calls>< invoke name=\"ping\">< parameter name=\"text\" string=\"true\">test", "Checking.", false},
-                                StreamCase{frame + "< invoke name=\"write\">< parameter name=\"text\"", "Checking.", false},
-                                StreamCase{"Checking.\n< calls><", "Checking.", false},
-                                StreamCase{"Checking.\n< calls>< invoke", "Checking.", false},
+                                StreamCase{frame, frame, false},
+                                StreamCase{frame + " \t\n", frame, false},
+                                StreamCase{"Checking.\n< calls>< invoke name=\"ping\">< parameter name=\"text\" string=\"true\">test",
+                                           "Checking.\n< calls>< invoke name=\"ping\">< parameter name=\"text\" string=\"true\">test", false},
+                                StreamCase{frame + "< invoke name=\"write\">< parameter name=\"text\"",
+                                           frame + "< invoke name=\"write\">< parameter name=\"text\"", false},
+                                StreamCase{"Checking.\n< calls><", "Checking.\n< calls><", false},
+                                StreamCase{"Checking.\n< calls>< invoke", "Checking.\n< calls>< invoke", false},
                                 StreamCase{"Checking.\n< calls>< invSTOP tail", "Checking.", false, "STOP"},
+                                StreamCase{"Hi. " + qwen_cut, "Hi. " + qwen_cut, false},
+                                StreamCase{"Hi. " + qwen_ls + qwen_cut, "Hi.\n" + qwen_cut, true, {}, "ls"},
+                                StreamCase{"Hi. " + qwen_cut + "STOP", "Hi.", false, "STOP"},
                                 StreamCase{"The marker < calls>", "The marker < calls>", false},
                                 StreamCase{"The marker < calls> is literal.", "The marker < calls> is literal.", false},
                                 StreamCase{"The marker < calls> is literal. <function=ping></function>", "The marker < calls> is literal.", true}}) {
@@ -171,13 +178,13 @@ int main() {
         tqserve::DecodeResult fin;
         tqserve::finish(tok, req, gen, fin);
         writer.close(fin);
-        const std::string reason = c.calls ? "tool_calls" : c.stop.empty() ? "length" : "stop";
+        const std::string reason = (c.calls && c.raw.find(qwen_cut) == std::string::npos) ? "tool_calls" : c.stop.empty() ? "length" : "stop";
         const bool ok = out.find("\"finish_reason\":\"" + reason + "\"") != std::string::npos &&
                         (out.find("\"tool_calls\":[") != std::string::npos) == c.calls &&
-                        (out.find("\"name\":\"ping\"") != std::string::npos) == c.calls &&
+                        (out.find("\"name\":\"" + c.call_name + "\"") != std::string::npos) == c.calls &&
                         content == c.text && fin.text == content;
         if (!ok) {
-            std::printf("DSML stream for %s: got content '%s' and finish '%s'\n", c.raw.c_str(), content.c_str(), fin.finish_reason.c_str());
+            std::printf("DSML/Qwen stream for %s: got content '%s' and finish '%s'\n", c.raw.c_str(), content.c_str(), fin.finish_reason.c_str());
             ++final_failures;
         }
     }

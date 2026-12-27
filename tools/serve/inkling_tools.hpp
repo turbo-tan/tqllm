@@ -56,7 +56,7 @@ inline void extract_inkling_tool_calls(ResT & r) {
             const size_t start = inkling_open_call(r.text, at, at + key.size());
             if (first == std::string::npos && start == std::string::npos) break;
             if (first == std::string::npos) first = start;
-            left += r.text.substr(at);
+            left += r.text.substr(start == std::string::npos ? at : start);
             open = true;
             break;
         }
