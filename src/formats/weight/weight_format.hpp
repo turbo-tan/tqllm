@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace tqllm {
@@ -67,6 +69,23 @@ struct A8ExpertOutput {
     void * values = nullptr;
     int * dots = nullptr;  // optional raw signed integer products, for parity checks
 };
+
+// Returns `ws` when `need == 0` or `need <= cap`, or `nullptr` outside CUDA graph capture so format
+// kernels may use stream-ordered scratch. Throws loudly if undersized during active stream capture.
+inline void * a8_ws_or_null(void * ws, size_t cap, size_t need, cudaStream_t stream,
+                             const char * tag = "tqllm") {
+    if (need == 0u) return ws;
+    if (ws && need <= cap) return ws;
+    if (stream) {
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+            throw std::runtime_error(std::string(tag) +
+                                     ": pre-allocated FITQ A8 workspace too small during CUDA graph capture (" +
+                                     std::to_string(need) + " > " + std::to_string(cap) + ")");
+        }
+    }
+    return nullptr;
+}
 
 // Uploads host bytes to device memory owned by the engine; returns the device pointer.
 using Upload = std::function<const void *(const void * host, size_t bytes)>;

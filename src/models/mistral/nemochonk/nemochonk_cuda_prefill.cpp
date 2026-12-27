@@ -999,14 +999,14 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                 A8ExpertRoutes r_sw = r_sw_base;
                                 r_sw.shared_row_map = row_map;
                                 const size_t ex_b = m.fmt->expert_a8_extra_bytes(rows, cols, r_sw, false);
-                                void * ex_ws = a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, ex_b);
+                                void * ex_ws = a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, ex_b, s());
                                 if (shared_act.q) {
                                     m.fmt->expert_gateup_a8(m, {}, rows, nullptr, r_sw, {yout}, {}, /*bf16=*/true, s(),
                                                             nullptr, shared_act, ex_ws);
                                 } else {
                                     const size_t act_b = m.fmt->a8_act_bytes(cols, a_batch);
                                     m.fmt->expert_down_a8(m, rows, xin, r_sw, {yout}, /*bf16=*/true, s(),
-                                                          a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, act_b), ex_ws);
+                                                          a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, act_b, s()), ex_ws);
                                 }
                                 ok = true;
                             } else if (use_mmq) {
@@ -1043,9 +1043,9 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                             dn_fused = d.fmt->has_expert_a8() &&
                                 d.fmt->expert_down_a8_bf16_clamped_relu_sqr(
                                     d, L, expert_up_b, cfg.relu_clamp, r_sw_base, {expert_down_b}, /*bf16=*/true, s(),
-                                    a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, d.fmt->a8_act_bytes(F, a_batch)),
+                                    a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, d.fmt->a8_act_bytes(F, a_batch), s()),
                                     a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes,
-                                                  d.fmt->expert_a8_extra_bytes(L, F, r_sw_base, false)));
+                                                  d.fmt->expert_a8_extra_bytes(L, F, r_sw_base, false), s()));
                             if (!dn_fused) {
                                 nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h,
                                                                               a_batch * F, cfg.relu_clamp, s());

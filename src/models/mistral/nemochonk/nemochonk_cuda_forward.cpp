@@ -110,7 +110,7 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
     if (w.fmt->has_a8()) {
         const size_t need_ws = w.fmt->a8_workspace_bytes(w, n, shared_a8 != nullptr);
         w.fmt->project_a8(w, input_f32, output, A8OutMode::F32, n, s(),
-                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need_ws), shared_a8);
+                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need_ws, s()), shared_a8);
         return;
     }
 
@@ -683,7 +683,7 @@ void NemoChonkCuda::run_2mat_ffn(const Mat & up, const Mat & down, float * out, 
     if (down.fmt && down.fmt->has_a8()) {
         const size_t need_ws = down.fmt->a8_workspace_bytes(down, n, /*has_shared_act=*/false);
         if (down.fmt->project_a8_clamped_relu_sqr(down, ffn_hid_buf, out, A8OutMode::F32, n, cfg.relu_clamp, s(),
-                                                  a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need_ws))) {
+                                                  a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need_ws, s()))) {
             return;
         }
     }

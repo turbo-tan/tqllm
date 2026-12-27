@@ -1107,8 +1107,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     }
     void require_usable() const;
     void validate(const uint32_t * ids, uint32_t pos, size_t n) const;
-    static void * a8_ws_or_null(void * base, size_t cap, size_t need) noexcept {
-        return (base && need <= cap) ? base : nullptr;
+    static void * a8_ws_or_null(void * base, size_t cap, size_t need, cudaStream_t stream) {
+        return tqllm::a8_ws_or_null(base, cap, need, stream, "nemochonk");
     }
     bool mat_wants_half(const Mat & m, int n) const;
     bool dsa_wants_half(const NemoChonkLayer & w, int n) const;

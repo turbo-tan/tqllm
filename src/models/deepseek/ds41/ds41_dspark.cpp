@@ -752,7 +752,7 @@ void Ds41Dspark::project(const Mat & w, const float * x_f32, const __half * x_h,
         int step = n;
         while (step > 1 && w.fmt->a8_workspace_bytes(w, step, false) > a8_ws_bytes_) step /= 2;
         const size_t step_need = w.fmt->a8_workspace_bytes(w, step, false);
-        void * ws = Ds41Cuda::a8_ws_or_null(a8_ws_, a8_ws_bytes_, step_need, stream_);
+        void * ws = tqllm::a8_ws_or_null(a8_ws_, a8_ws_bytes_, step_need, stream_, "deepseek41 dspark");
         for (int d = 0; d < n; d += step) {
             const int nd = std::min(step, n - d);
             w.fmt->project_a8(w, x_f32 + size_t(d) * size_t(w.cols),
