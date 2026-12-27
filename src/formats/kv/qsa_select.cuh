@@ -253,6 +253,7 @@ public:
     // the expert bank refill; never inside graph capture. Returns the bytes freed: when not 0, captured graphs that read the
     // old rows must be dropped (the caller bumps the K/V epoch)
     static size_t shrink_shared(int max_rows);
+    static int shared_rows();
     struct Stats { uint64_t host_rows = 0, cache_hits = 0; };  // rows of host cells copied, of those served by the cache
     Stats stats() const;
     const void * keys() const;

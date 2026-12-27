@@ -9,7 +9,7 @@ src/models/qwen/qwen4exp/fn_checkpoint.hpp 10
 src/models/qwen/qwen4exp/fn_engine.hpp 1
 src/models/qwen/qwen4exp/fn_engine_decode.cpp 1
 src/models/qwen/qwen4exp/fn_engine_load.cpp 15
-src/models/qwen/qwen4exp/fn_engine_prefill.cpp 22
+src/models/qwen/qwen4exp/fn_engine_prefill.cpp 20
 src/models/qwen/qwen4exp/fn_graphs.hpp 2
 src/models/qwen/qwen4exp/fn_layer_forward.cpp 1
 src/models/qwen/qwen4exp/fn_mixer_rows.hpp 1

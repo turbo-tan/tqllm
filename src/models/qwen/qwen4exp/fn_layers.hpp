@@ -326,6 +326,32 @@ inline std::unique_ptr<tqllm_cuda::QsaGather> & host_gather(int layer) {
 // A gather that does not fit (its row cache is ~32 MB per layer; a 16 GB card at 64K context has ~150-500 MB free once the
 // prompt ran, 3.3 gate) stays null and attention reads in place; not retried until the banks were sized again (bank_epoch).
 inline std::vector<uint64_t> & host_gather_oom_epoch() { static std::vector<uint64_t> e; return e; }
+inline bool release_host_gathers() {
+    bool had = false;
+    ck(cudaDeviceSynchronize());
+    for (auto & g : host_gathers()) { had |= bool(g); g.reset(); }
+    tqllm_cuda::QsaGather::shrink_shared(0);
+    return had;
+}
+inline bool reclaim_host_gathers_for_mtp(const Checkpoint & cp, size_t mtp_bank_bytes) {
+    const int dec_rows = tqllm::flashnext::qsa_gather_rows(tqllm::flashnext::kQsaGatherDecodeQueries);
+    const size_t keep = tqllm::flashnext::qsa_gather_keep_bytes(cp.run.small_card, cp.run.tune.reserve_set,
+        cp.run.tune.reserve_mb, tqllm::has_mma_m16n8(), cp.run.unified_memory);
+    const auto has_any = [] {
+        return std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
+    };
+    auto act = tqllm::flashnext::qsa_gather_mtp_action(tqllm::device_free_bytes(), mtp_bank_bytes, keep,
+        tqllm_cuda::QsaGather::shared_rows(), dec_rows, has_any());
+    if (act == tqllm::flashnext::GatherReclaim::ShrinkShared) {
+        if (tqllm_cuda::QsaGather::shrink_shared(dec_rows)) { ++cp.rt.kv_epoch; ck(tqllm::trim_device_pool()); }
+        act = tqllm::flashnext::qsa_gather_mtp_action(tqllm::device_free_bytes(), mtp_bank_bytes, keep,
+            tqllm_cuda::QsaGather::shared_rows(), dec_rows, has_any());
+    }
+    if (act == tqllm::flashnext::GatherReclaim::ReleaseAll && release_host_gathers()) {
+        ++cp.rt.bank_epoch; ++cp.rt.kv_epoch; ck(tqllm::trim_device_pool());
+    }
+    return tqllm::device_free_bytes() >= mtp_bank_bytes;
+}
 inline void make_host_gather(const Checkpoint & checkpoint, int layer,
                              int slice_queries = tqllm::flashnext::kQsaGatherDecodeQueries) {
     auto & gather = host_gather(layer); if (gather) return;
@@ -335,27 +361,31 @@ inline void make_host_gather(const Checkpoint & checkpoint, int layer,
     const auto & kvf = attn_kv_fmt(checkpoint, layer);
     const size_t k_row = kvf.key_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
     const size_t v_row = kvf.value_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
-    // a gather is a speed path only: made while its own allocation leaves the engine's keep reserve free (its row cache
-    // plus, when no shared trunk gather exists yet, the per-call rows and any prefill slice growth), else attention reads
-    // in place (#538: the old 1 GiB + double-counted shared rows locked layers 7..39 out on a 16 GB card at 1094 MiB free)
+    // a gather is a speed path only: made while its own allocation (including metadata) leaves the engine's keep reserve
+    // free; shared trunk scratch counts as ready only when its current rows already cover init_rows (#538).
     const int trunk_slots = checkpoint.trunk_state_slots();
     const bool shared = layer < trunk_slots;
     auto & gathers = host_gathers();
-    const bool shared_ready = shared && std::any_of(
+    const bool has_trunk = shared && std::any_of(
         gathers.begin(), gathers.begin() + std::min(size_t(std::max(0, trunk_slots)), gathers.size()),
         [](const auto & g) { return bool(g); });
-    const int cache_rows = 16384;
+    const int cache_rows = tqllm::flashnext::kQsaGatherCacheRows;
+    const int max_cells = std::max(checkpoint.rt.kv_capacity, checkpoint.rt.kv_capacity_full) + 8;
     const int decode_rows = tqllm::flashnext::qsa_gather_rows(tqllm::flashnext::kQsaGatherDecodeQueries);
+    const int init_rows = std::max(decode_rows, tqllm::flashnext::qsa_gather_rows(slice_queries));
+    const bool shared_ready = tqllm::flashnext::qsa_gather_shared_ready(
+        shared, has_trunk, shared ? tqllm_cuda::QsaGather::shared_rows() : 0, decode_rows, slice_queries);
     const size_t keep_bytes = tqllm::flashnext::qsa_gather_keep_bytes(
-        checkpoint.run.small_card, checkpoint.run.tune.reserve_set, checkpoint.run.tune.reserve_mb, tqllm::has_mma_m16n8());
+        checkpoint.run.small_card, checkpoint.run.tune.reserve_set, checkpoint.run.tune.reserve_mb,
+        tqllm::has_mma_m16n8(), checkpoint.run.unified_memory);
     if (!tqllm::flashnext::qsa_gather_fits(tqllm::device_free_bytes(), k_row + v_row, cache_rows, decode_rows,
-                                           shared_ready, keep_bytes, slice_queries)) {
+                                           shared_ready, keep_bytes, slice_queries, max_cells)) {
         oom[size_t(layer)] = checkpoint.rt.bank_epoch; return;
     }
     PersistentAlloc keep;
     try {
-        gather = std::make_unique<tqllm_cuda::QsaGather>(std::max(checkpoint.rt.kv_capacity, checkpoint.rt.kv_capacity_full) + 8, k_row, v_row, cache_rows,
-                                                         decode_rows, shared);  // the MTP layer's keeps its own
+        gather = std::make_unique<tqllm_cuda::QsaGather>(max_cells, k_row, v_row, cache_rows,
+                                                         shared_ready ? decode_rows : init_rows, shared);  // the MTP layer's keeps its own
     } catch (const std::runtime_error & e) {
         if (!std::strstr(e.what(), "out of memory")) throw;
         (void)cudaGetLastError();
@@ -634,14 +664,8 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                 if (want_gather && !host_gather(sl)) {
                     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
                     cudaStreamIsCapturing(cudaStreamPerThread, &cs);
-                    if (cs == cudaStreamCaptureStatusNone) {
-                        int slice_q = tqllm::flashnext::kQsaGatherDecodeQueries;
-                        if (sl < checkpoint.trunk_state_slots() && nb >= 32) {
-                            const int first = tqllm::flashnext::qsa_host_gather_slice(nb);
-                            slice_q = std::max(first, tqllm::flashnext::qsa_host_gather_slice(nb - first));
-                        }
-                        make_host_gather(checkpoint, sl, slice_q);
-                    }
+                    if (cs == cudaStreamCaptureStatusNone)
+                        make_host_gather(checkpoint, sl, tqllm::flashnext::qsa_host_gather_max_slice(nb));
                 }
                 if (want_gather && host_gather(sl)) {
                     static std::vector<uint64_t> epochs;
