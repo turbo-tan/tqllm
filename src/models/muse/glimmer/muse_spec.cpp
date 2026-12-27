@@ -630,7 +630,6 @@ struct MuseEngine::StepOps : SlotOps {
     float draft_path_prob[kMaxVerifyN]{};
     int draft_b = 0, draft_tree_n = 0, draft_max_drafts = 0;
     bool draft_has_prob = false;
-    bool draft_want_chain = false;
     uint64_t graph_events = 0;
     std::chrono::steady_clock::time_point t0;
 
@@ -661,7 +660,6 @@ struct MuseEngine::StepOps : SlotOps {
         draft_max_drafts = max_drafts;
         draft_tree_n = 0;
         draft_has_prob = false;
-        draft_want_chain = (tile_rem <= draft_b);
         graph_events = e.graph_warmup_capture_count();
         t0 = std::chrono::steady_clock::now();
         Dflash2TreeDraft d{};
@@ -671,7 +669,7 @@ struct MuseEngine::StepOps : SlotOps {
             e.drafter_->set_noise(false, 0u, 0u, 0.f, 0.f);
             const float inv_t = greedy ? kDflashTreeCalInvTemp : std::min(10.0f, kDflashTreeCalInvTemp / st.sp.temperature);
             d = e.drafter_->draft_tree_candidates(g.tok, g.pos, draft_b, e.dfl_embed(), e.dfl_head(), inv_t, 0.0f,
-                                                  /*want_chain=*/draft_want_chain);
+                                                  /*want_chain=*/tile_rem <= draft_b);
         }
         if (e.devs_.size() == 1u && !e.tp_mode_) {
             e.host_stage_busy_ = false;  // draft_tree_candidates synchronized devs_[0].stream
@@ -741,12 +739,9 @@ struct MuseEngine::StepOps : SlotOps {
             const double ms = step_ms();
             const bool steady = (e.graph_warmup_capture_count() == graph_events);
             const bool trimmed = draft_b < Dflash2TreePolicy::draft_budget_for(draft_max_drafts, explicit_cap);
-            if (steady && trimmed && !draft_want_chain) {
-                st.tree_policy.record_narrow(n, ms);
-            }
             if (steady) {
                 st.tree_policy.note_draft_result(draft_b, draft_has_prob ? draft_path_prob : nullptr,
-                                                 draft_tree_n, n, draft_max_drafts, explicit_cap, eligible_wide);
+                                                 draft_tree_n, draft_max_drafts, explicit_cap, eligible_wide);
             }
             st.tree_policy.record(n, (steady && !trimmed) ? ms : 0.0, eligible_wide);
         }
