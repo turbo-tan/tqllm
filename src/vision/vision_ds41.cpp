@@ -5,7 +5,6 @@
 // Uses native BF16 tensor-core GEMMs on Ampere+ (sm_80+) and FP16 fallback on Volta (AGENTS.md rule 13).
 #include "vision_internal.hpp"
 
-#include "dequant.hpp"
 #include "device_caps.hpp"
 #include "vision_kernels.cuh"
 #include "vision_plan.hpp"
@@ -28,86 +27,9 @@
 namespace tqllm {
 namespace {
 
-void ck(cudaError_t e) {
-    if (e != cudaSuccess) throw std::runtime_error(std::string("vision: ") + cudaGetErrorString(e));
-}
-void cb(cublasStatus_t s) {
-    if (s != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("vision: cuBLAS error " + std::to_string(int(s)));
-}
+using namespace vision_detail;
 
-struct DeviceOutOfMemory : std::runtime_error {
-    size_t requested = 0;
-    size_t free_at_fail = 0;
-    DeviceOutOfMemory(const std::string & msg, size_t req, size_t free_b)
-        : std::runtime_error(msg), requested(req), free_at_fail(free_b) {}
-};
-
-struct Dev {
-    void * p = nullptr;
-    size_t n = 0;
-    Dev() = default;
-    explicit Dev(size_t bytes) : n(bytes) {
-        if (!bytes) return;
-        const auto error = cudaMalloc(&p, bytes);
-        if (error == cudaErrorMemoryAllocation) {
-            size_t free_b = 0, total_b = 0;
-            const auto info = cudaMemGetInfo(&free_b, &total_b);
-            throw DeviceOutOfMemory(std::string("vision: ") + cudaGetErrorString(error) + " allocating " +
-                                    std::to_string(bytes) + " bytes" +
-                                    (info == cudaSuccess ? " (" + std::to_string(free_b) + " bytes free)" : ""),
-                                    bytes, info == cudaSuccess ? free_b : 0u);
-        }
-        ck(error);
-    }
-    Dev(Dev && o) noexcept : p(o.p), n(o.n) { o.p = nullptr, o.n = 0; }
-    Dev & operator=(Dev && o) noexcept {
-        std::swap(p, o.p);
-        std::swap(n, o.n);
-        return *this;
-    }
-    Dev(const Dev &) = delete;
-    ~Dev() {
-        if (p) cudaFree(p);
-    }
-    template <class T> T * as() const { return static_cast<T *>(p); }
-};
-
-struct CublasHandle {
-    cublasHandle_t h = nullptr;
-    CublasHandle() = default;
-    ~CublasHandle() noexcept { if (h) cublasDestroy(h); }
-    CublasHandle(const CublasHandle &) = delete;
-    CublasHandle & operator=(const CublasHandle &) = delete;
-    operator cublasHandle_t() const noexcept { return h; }
-};
-
-uint16_t f32_to_bf16_bits(float v) {
-    uint32_t u;
-    std::memcpy(&u, &v, 4);
-    if ((u & 0x7F800000u) == 0x7F800000u) return uint16_t((u >> 16) | ((u & 0xFFFFu) ? 0x40u : 0u));
-    u += 0x7FFFu + ((u >> 16) & 1u);
-    return uint16_t(u >> 16);
-}
-
-float round_to_bf16_f32(float v) {
-    const uint32_t u = uint32_t(f32_to_bf16_bits(v)) << 16;
-    float out;
-    std::memcpy(&out, &u, 4);
-    return out;
-}
-
-uint16_t f32_to_f16_bits(float f) {
-    const __half h = __float2half_rn(f);
-    uint16_t b;
-    std::memcpy(&b, &h, 2);
-    return b;
-}
-
-float f16_bits_to_f32(uint16_t b) {
-    __half_raw r;
-    r.x = b;
-    return __half2float(__half(r));
-}
+float round_to_bf16_f32(float v) { return bf16_bits_to_f32(f32_to_bf16_bits(v)); }
 
 std::vector<float> host_f32(const GgufFile & f, const std::string & name, size_t expect) {
     const auto it = f.tensors.find(name);
@@ -128,23 +50,11 @@ std::vector<float> host_f32(const GgufFile & f, const std::string & name, size_t
     const auto raw = f.read(t);
     if (raw.size() != size_t(expect_bytes))
         throw std::runtime_error("mmproj: tensor " + name + " short read");
-    std::vector<float> out(expect);
-    if (t.type == GGML_F32) {
-        std::memcpy(out.data(), raw.data(), raw.size());
-    } else if (t.type == GGML_F16) {
-        for (size_t i = 0; i < expect; ++i) {
-            uint16_t b;
-            std::memcpy(&b, raw.data() + 2 * i, 2);
-            out[i] = f16_bits_to_f32(b);
-        }
-    } else {
-        try {
-            dequantize_host(t.type, raw.data(), out.data(), int64_t(expect));
-        } catch (const std::exception & e) {
-            throw std::runtime_error("mmproj: tensor " + name + " (type " + std::to_string(t.type) + "): " + e.what());
-        }
+    try {
+        return decode_f32_bytes(t.type, raw.data(), raw.size(), expect);
+    } catch (const std::runtime_error & e) {
+        throw std::runtime_error("mmproj: tensor " + name + " (type " + std::to_string(t.type) + "): " + e.what());
     }
-    return out;
 }
 
 }  // namespace
@@ -328,16 +238,16 @@ public:
         cb(cublasSetStream(blas, st));
 
         const size_t kk = size_t(3) * size_t(patch) * size_t(patch);
-        patch_w = up_f32(host_f32(f, "v.patch_embd.weight", kk * size_t(n_embd)));
+        patch_w = upload_f32(host_f32(f, "v.patch_embd.weight", kk * size_t(n_embd)));
         if (f.tensors.count("v.patch_embd.bias"))
-            patch_b = up_f32(host_f32(f, "v.patch_embd.bias", size_t(n_embd)));
+            patch_b = upload_f32(host_f32(f, "v.patch_embd.bias", size_t(n_embd)));
 
         blk.resize(size_t(n_layer));
         for (int l = 0; l < n_layer; ++l) {
             const std::string p = "v.blk." + std::to_string(l) + ".";
             auto & B = blk[size_t(l)];
-            B.ln1w = up_f32(host_f32(f, p + "ln1.weight", size_t(n_embd)));
-            B.ln2w = up_f32(host_f32(f, p + "ln2.weight", size_t(n_embd)));
+            B.ln1w = upload_f32(host_f32(f, p + "ln1.weight", size_t(n_embd)));
+            B.ln2w = upload_f32(host_f32(f, p + "ln2.weight", size_t(n_embd)));
             B.qkv = load_lin(f, p + "attn_qkv", n_embd, 3 * n_embd);
             B.o = load_lin(f, p + "attn_out", n_embd, n_embd);
             B.gate = load_lin(f, p + "ffn_gate", n_embd, n_ff);
@@ -345,14 +255,14 @@ public:
             B.down = load_lin(f, p + "ffn_down", n_ff, n_embd);
         }
 
-        post_w = up_f32(host_f32(f, "v.post_ln.weight", size_t(n_embd)));
+        post_w = upload_f32(host_f32(f, "v.post_ln.weight", size_t(n_embd)));
         const int unfold_w = n_embd * merge * merge;
         mm1 = load_lin(f, "mm.1", unfold_w, proj);
         mm2 = load_lin(f, "mm.2", proj, proj);
 
-        tok_start = up_f32(host_f32(f, "v.token_embd.img_start", size_t(proj)));
-        tok_newline = up_f32(host_f32(f, "v.image_newline", size_t(proj)));
-        tok_end = up_f32(host_f32(f, "v.token_embd.img_end", size_t(proj)));
+        tok_start = upload_f32(host_f32(f, "v.token_embd.img_start", size_t(proj)));
+        tok_newline = upload_f32(host_f32(f, "v.image_newline", size_t(proj)));
+        tok_end = upload_f32(host_f32(f, "v.token_embd.img_end", size_t(proj)));
     }
 
     ~DeepSeek41V() override = default;
@@ -550,12 +460,6 @@ private:
         return d_out.as<float>();
     }
 
-    Dev up_f32(const std::vector<float> & v) {
-        Dev d(v.size() * sizeof(float));
-        ck(cudaMemcpy(d.p, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice));
-        return d;
-    }
-
     Ds41Lin load_lin(const GgufFile & f, const std::string & p, int in, int out) {
         Ds41Lin L;
         L.in = in;
@@ -581,7 +485,7 @@ private:
             ck(cudaMemcpy(L.w.p, packed.data(), packed.size() * 2, cudaMemcpyHostToDevice));
         }
         const std::string bn = p + ".bias";
-        if (f.tensors.count(bn)) L.b = up_f32(host_f32(f, bn, size_t(out)));
+        if (f.tensors.count(bn)) L.b = upload_f32(host_f32(f, bn, size_t(out)));
         return L;
     }
 
