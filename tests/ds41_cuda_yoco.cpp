@@ -31,6 +31,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -683,11 +684,90 @@ void run_yoco_host_staged_pipe(const std::string &parent_dir) {
           tag + ": 2-rank split (cut=3) host-staged pipe_ready YOCO matches ref (max_abs=" + std::to_string(diff_sp3) + ")");
     std::fprintf(stderr, "ds41 yoco host-pipe parity: 1gpu=%.2e sp2=%.2e sp3=%.2e\n", diff16, diff_sp2, diff_sp3);
 }
+void run_prefill_det_tick_prof_parity(const std::string &iq_path) {
+    const GgufFile g = gguf_open(iq_path);
+    const Ds41Config cfg = ds41_parse_config(g);
+    const uint32_t V = uint32_t(cfg.vocab);
+
+    auto measure_fences = [&](bool disable_fast_path) -> uint64_t {
+        auto eng = make_ds41_engine(g, cfg, 512, LayerRange{0, uint32_t(cfg.n_layer)}, {}, 0,
+                                    /*reference_quant=*/true, 0, nullptr, false);
+        eng->set_ignore_eos(true);
+        ds41_set_prefill_window(*eng, 2048);
+        auto &ds = static_cast<Ds41Cuda &>(*eng);
+        std::vector<uint32_t> prompt(size_t(std::max(ds.chunk + 1, 192)));
+        for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 7u + 3u) % V);
+        check(ds.use_layer_major(prompt.size()), "det_tick parity fixture must use layer-major prefill");
+        // Populate full VRAM banks for every layer so the fast-path guard bank->full_bank() succeeds.
+        std::vector<int> all_ids(size_t(cfg.n_experts));
+        for (int e = 0; e < cfg.n_experts; ++e) all_ids[size_t(e)] = e;
+        for (int l = 0; l < cfg.n_layer; ++l) {
+            (void) ds.bank->prepare(l, all_ids);
+            ds.bank->wait_misses();
+        }
+        const size_t slot_b = ds.max_layer_slot_bytes;
+        const size_t tier_blocks = 1u;
+        char *tm = nullptr;
+        struct PinFree { char **p; ~PinFree() { if (p && *p) cudaFreeHost(*p); } } guard{&tm};
+        ds41_check(cudaMallocHost(reinterpret_cast<void **>(&tm), tier_blocks * slot_b),
+                   "allocating det_tick parity HostExpertTier");
+        auto load_fn = [slot_b](int l, int e, char *dst) {
+            std::memset(dst, (l * 17 + e) & 0x7f, slot_b);
+        };
+        ds.host_tier = std::make_unique<HostExpertTier>(cfg.n_layer, cfg.n_experts, ds.layer_slot_bytes, nullptr, 0,
+                                                        load_fn, 1, tier_blocks * slot_b, 1);
+        ds.host_tier->attach(0, tm);
+        tm = nullptr;  // owned by Ds41Cuda::~Ds41Cuda() via free_host_tier_chunk()
+        ds.bank->set_host_tier(ds.host_tier.get(), /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true);
+        ds.host_tier_enabled_in_bank = true;
+        ds.bank->set_deterministic(true, /*tier_lag=*/1u);
+        // Seed the single HostTier block, mark it touched in the open GPU DMA epoch, and close that epoch
+        // via tier_epoch() at the current det_epoch (demote() later fences iff det_epoch never advanced).
+        {
+            HostExpertTier::CpuLaneFetch f0{};
+            ds.bank->begin_cpu_lane_fetch(0, {0}, f0);
+            ds.bank->finish_cpu_lane_fetch(f0);
+            ds.bank->release_host_tier_pins();
+            ds.host_tier->touch_for_dma(0, 0);
+            HostExpertTier::CpuLaneFetch f0_touch{};
+            ds.bank->begin_cpu_lane_fetch(0, {0}, f0_touch);
+            ds.bank->finish_cpu_lane_fetch(f0_touch);
+            ds.bank->release_host_tier_pins();
+        }
+        std::vector<int> full_check;
+        check(ds.bank->full_bank(0, full_check), "det_tick parity fixture must be full-bank on layer 0");
+        ds.route_trace.prefill = disable_fast_path;
+        eng->chunked_prefill()->spec_prefill_begin(prompt, 1, -1);
+        while (eng->chunked_prefill()->spec_prefill_step()) {}
+        // Poll tier_evs and evict the single HostTier block: fences iff det_epoch never advanced past step 0.
+        uint64_t fenced = 0;
+        {
+            std::vector<const char *> ptrs;
+            std::vector<int> blks;
+            ds.bank->pin_host_tier_ram_hits_ext(0, {0}, ptrs, blks);
+            ds.bank->unpin_host_tier_ext(0, blks);
+            char *dst = ds.host_tier->demote(0, 1, [&]() {
+                ++fenced;
+                ds.host_tier->complete(ds.host_tier->mark() + 1);
+            });
+            check(dst != nullptr, "det_tick parity: demote reclaimed single HostTier block");
+        }
+        ds.bank->set_host_tier(nullptr);
+        return fenced;
+    };
+
+    const uint64_t fences_fast = measure_fences(/*disable_fast_path=*/false);
+    const uint64_t fences_fallback = measure_fences(/*disable_fast_path=*/true);
+    check(fences_fast == fences_fallback && fences_fast == 0,
+          "prefill_layer_major_window full-bank MMQ det_tick parity: fast_path fences=" +
+              std::to_string(fences_fast) + " vs route_trace.prefill fences=" + std::to_string(fences_fallback));
+}
 }  // namespace
 
 int ds41_cuda_yoco_tests(const std::string &iq_path) {
     g_yoco_failures = 0;
     if (!device_caps(0).mma_m16n8) return 0;
+    run_prefill_det_tick_prof_parity(iq_path);
     const std::string parent = std::filesystem::path(iq_path).parent_path().string();
     run_yoco_variant(parent, /*cut_ratio=*/1);
     run_yoco_variant(parent, /*cut_ratio=*/2);

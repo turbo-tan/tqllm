@@ -350,7 +350,7 @@ struct MixedExpertCache::State {
     // epochs have ended since the record; a larger lag gives the copy stream time to pass it, so the wait is free)
     bool copy_landed(cudaEvent_t ev, uint64_t rec_epoch, uint64_t lag = 1) const {
         if (det) {
-            if (rec_epoch + lag > det_epoch) return false;
+            if (det_epoch < rec_epoch || det_epoch - rec_epoch < lag) return false;
             checked(cudaEventSynchronize(ev));
             return true;
         }
@@ -392,7 +392,7 @@ struct MixedExpertCache::State {
     }
     // experts read from the GGUF on demand: the host RAM tier is the prepacked source (host_expert_tier.hpp). Its blocks
     // are reused once the copy stream has passed the epoch that last read/wrote them (tier_evs), or after a fence.
-    struct TierEpochEv { uint64_t mark; cudaEvent_t ev; uint64_t epoch; };
+    struct TierEpochEv { uint64_t mark; cudaEvent_t ev; uint64_t epoch; uint64_t lag; };
     HostExpertTier * tier = nullptr;
     std::deque<TierEpochEv> tier_evs;
     std::vector<cudaEvent_t> tier_spare_evs;
@@ -524,14 +524,13 @@ struct MixedExpertCache::State {
                                      const std::vector<float> & proj, int cap, bool borrowed, bool incremental,
                                      const std::vector<uint8_t> * skip_mask);
     std::function<void()> tier_fence;
+    uint64_t default_tier_lag() const noexcept { return det_tier_lag > 0 ? det_tier_lag : uint64_t(std::max(1, layers)); }
     void tier_poll() {
         if (!tier) return;
         while (!tier_evs.empty()) {
-            // Tier epochs only gate host-block reuse (completion is conservative), so in det mode they land one decode
-            // step (one epoch per routed-MoE layer) after their record: by then the copy stream is long past them and
-            // the host never stalls on a DMA that the previous layer queued behind GPU work.
-            const uint64_t tier_lag = det_tier_lag > 0 ? det_tier_lag : uint64_t(std::max(1, layers));
-            if (!copy_landed(tier_evs.front().ev, tier_evs.front().epoch, tier_lag)) break;
+            // Tier epochs only gate host-block reuse (completion is conservative). In det mode each entry stores its
+            // own epoch lag (default_tier_lag() for foreground miss_stream work; full-pass std::max(1, layers) for s.drip).
+            if (!copy_landed(tier_evs.front().ev, tier_evs.front().epoch, tier_evs.front().lag)) break;
             tier->complete(tier_evs.front().mark + 1);
             tier_spare_evs.push_back(tier_evs.front().ev);
             tier_evs.pop_front();
@@ -545,7 +544,7 @@ struct MixedExpertCache::State {
     }
     // every cache call opens an epoch and tracks completion on its copy stream with a bounded event ring;
     // never drops cross-stream events (syncs and retires the oldest event if the ring saturates at 128).
-    void tier_epoch(cudaStream_t copy_stream = nullptr) {
+    void tier_epoch(cudaStream_t copy_stream = nullptr, uint64_t lag_override = 0) {
         if (!tier) return;
         tier_poll();
         while (tier_evs.size() >= 128) {
@@ -561,7 +560,8 @@ struct MixedExpertCache::State {
         cudaStream_t rec_s = copy_stream ? copy_stream : (miss_stream ? miss_stream : stream);
         const cudaError_t rec = cudaEventRecord(ev, rec_s);
         if (rec != cudaSuccess) { tier_spare_evs.push_back(ev); checked(rec); }
-        tier_evs.push_back({closed, ev, det_epoch});
+        const uint64_t lag = lag_override > 0 ? lag_override : default_tier_lag();
+        tier_evs.push_back({closed, ev, det_epoch, lag});
     }
     bool async_promote_capable() const {
         return tier && registered && miss_stream && !host_coherent();

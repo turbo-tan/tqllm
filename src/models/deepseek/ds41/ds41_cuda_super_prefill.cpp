@@ -942,15 +942,13 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 n_full_subs >= 2 && host_tier->safe_free_blocks(local_layer) > 0 &&
                 host_tier->layer_resident(local_layer) < host_tier->layer_blocks_share(local_layer);
             const int admit_trigger_wi = want_admit_pref ? ds41_super_admit_trigger_wi(first_moe_wi, M) : -1;
-            bool admit_pending = admit_trigger_wi >= 0;
             bool admit_kicked = false;
             // Declared before admit_guard so exception/cancel unwinds abort ReadPool before resuming Engram prefetch.
             Ds41EngramPrefetcher::PauseGuard admit_engram_pause;
             PrefillAdmitGuard admit_guard{host_tier_enabled_in_bank ? host_tier.get() : nullptr};
             auto kick_admit = [&]() {
-                if (!admit_pending) return;
+                if (admit_trigger_wi < 0) return;
                 wi0_routed.wait("deepseek41: first sub-window's routed experts");
-                admit_pending = false;
                 const double rem_gpu_ms =
                     ds41_super_admit_rem_gpu_ms(n_moe, first_moe_nw, cfg.n_expert_shared != 0);
                 std::vector<int> counts(size_t(E), 0);
@@ -1233,7 +1231,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                     ds41_check(cudaMemcpyAsync(sp.pinned_ids + size_t(out_woff) * size_t(K), pf.ids,
                                                size_t(out_nw) * size_t(K) * sizeof(int), cudaMemcpyDeviceToHost, s()),
                                "reading super-window routed experts");
-                    if (wi == first_moe_wi && admit_pending) {
+                    if (wi == first_moe_wi && admit_trigger_wi >= 0) {
                         wi0_routed.record(s(), "deepseek41: first sub-window's routed experts");
                     }
                     if (wi + 1 == M)

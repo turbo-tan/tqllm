@@ -1607,7 +1607,7 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                 for (const auto & c : grp.commits) s.tier->release(grp.layer, c.id);
             }
         }
-        s.tier_epoch(s.drip);
+        s.tier_epoch(s.drip, std::max(s.default_tier_lag(), uint64_t(std::max(1, s.layers))));
         return total_commits;
     } catch (...) {
         const bool drip_synced = !s.drip || cudaStreamSynchronize(s.drip) == cudaSuccess;
@@ -1729,11 +1729,6 @@ void MixedExpertCache::begin_host_tier_read_into(int layer, const std::vector<in
     s.tier_poll();
     s.tier->begin_read_into(layer, expert_ids, stage_buf, stage_stride, admit_free, out,
                             cold_evict_budget, admit_mask);
-}
-
-bool MixedExpertCache::host_tier_read_into_done(const HostExpertTier::ReadIntoJob & out) const noexcept {
-    auto & s = *state_;
-    return s.tier ? s.tier->read_into_done(out) : false;
 }
 
 void MixedExpertCache::finish_host_tier_read_into(HostExpertTier::ReadIntoJob & out) {

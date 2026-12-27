@@ -171,7 +171,7 @@ public:
                                               bool require_empty_in_tier = false);
     // Deterministic placement: async copies count as landed only after the epoch that issued them
     // (one det_tick per routed-MoE call), then the host waits for them, so residency never depends on DMA timing.
-    // `tier_lag` overrides the tier_poll epoch lag (0 = default std::max(1, layers), matching NemoChonk).
+    // `tier_lag` overrides the foreground tier_poll epoch lag (0 = default std::max(1, layers)); s.drip keeps full-pass lag.
     void set_deterministic(bool on, uint64_t tier_lag = 0) noexcept;
     void det_tick();
     // True when `layer` can run non-blocking background VRAM promotions on the cache's low-priority drip stream.
@@ -186,7 +186,7 @@ public:
     int promote_async(int layer, const std::vector<int> & expert_ids, bool defer_heat = false);
     // Queue a paced batch of background D2H+H2D VRAM promotions across one or more layers in a single drip flight
     // (bounded by `max_bytes` when non-zero; always admits at least one valid item). Records per-layer `bank.ready`
-    // events and a single `drip_done` / `tier_epoch(drip)` at completion.
+    // events and a single `drip_done` / `tier_epoch(drip, full-pass lag)` at completion.
     int promote_async_batch(const std::vector<AsyncPromoteItem> & items, size_t max_bytes = 0);
     // Non-throwing drain of the background drip/async-promotion stream (for engine error cleanup & stream drains).
     bool quiesce_drip_noexcept() noexcept;
@@ -210,7 +210,6 @@ public:
                                    HostExpertTier::ReadIntoJob & out,
                                    int * cold_evict_budget = nullptr,
                                    const std::vector<uint8_t> * admit_mask = nullptr);
-    bool host_tier_read_into_done(const HostExpertTier::ReadIntoJob & out) const noexcept;
     // On throw, `out.ext_blocks` has already been unpinned and cleared; callers must not unpin again on error.
     void finish_host_tier_read_into(HostExpertTier::ReadIntoJob & out);
     void abort_host_tier_read_into(HostExpertTier::ReadIntoJob & out) noexcept;

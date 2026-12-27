@@ -1184,6 +1184,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                              pf.down_b, pf.d_tiles, pf.tiles_cap, s(), nullptr, nullptr, int(total_asg)))
                             throw std::runtime_error("deepseek41: full-bank MMQ down GEMM failed");
                         if (auto *ht = bank->host_tier()) ht->mark_layer_seen(local_layer);
+                        bank->det_tick();
                         used_gpu_resident = true;
                     }
                 }
