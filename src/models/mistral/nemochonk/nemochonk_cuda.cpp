@@ -1194,7 +1194,9 @@ bool NemoChonkCuda::spec_advance() {
     first_logits_ready = false;
     try {
         uint32_t pos = position;  // forward and commit_verify move the engine's own
-        return spec_runner.advance({generated, pending_token, pos, generation_limit, capacity}, spec_count, StepOps{*this});
+        const bool more = spec_runner.advance({generated, pending_token, pos, generation_limit, capacity}, spec_count, StepOps{*this});
+        if (more && local_preload_pending) preload_during_decode_step();
+        return more;
     } catch (...) {
         fail();
         throw;

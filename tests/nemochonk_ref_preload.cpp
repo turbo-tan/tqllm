@@ -110,8 +110,9 @@ void run_nemochonk_preload_tests(const fs::path & dir, const fs::path & mxfp4_hf
     const auto ref16 = m_after.generate_spec(p16, 6, -1, nullptr);
     const auto ref17 = m_after.generate_spec(p17, 6, -1, nullptr);
     const auto ref20 = m_after.generate_spec(p20, 10, -1, nullptr);
+    const auto ref32 = m_after.generate_spec(p12, 32, -1, nullptr);
     const auto ref512 = m_after.generate_spec(p512, 4, -1, nullptr);
-    CHECK(ref12.size() == 10u && ref20.size() == 10u && ref512.size() == 4u);
+    CHECK(ref12.size() == 10u && ref20.size() == 10u && ref32.size() == 32u && ref512.size() == 4u);
 
     // Before preload (0%): immediate request on startup, then drain remaining slices cleanly.
     {
@@ -125,6 +126,22 @@ void run_nemochonk_preload_tests(const fs::path & dir, const fs::path & mxfp4_hf
         (void) drain_all(m_before);
         CHECK(!m_before.idle_pending());
         CHECK(m_before.generate_spec(p12, 10, -1, nullptr) == ref12);
+    }
+
+    // Longer answer (>= 16 tokens) on a cold model advances and completes background preload during decode (#421 bullet 1).
+    {
+        Model m_long_dec(exl3_dir.string(), "", 640, 1, o1);
+        m_long_dec.set_ignore_eos(true);
+        CHECK(m_long_dec.idle_pending());
+        CHECK(m_long_dec.generate_spec(p12, 32, -1, nullptr) == ref32);
+        CHECK(!m_long_dec.idle_pending());
+    }
+    {
+        Model m_mtp_long_dec(exl3_dir.string(), "", 640, 1, o1_mtp);
+        m_mtp_long_dec.set_ignore_eos(true);
+        CHECK(m_mtp_long_dec.native_mtp() && m_mtp_long_dec.idle_pending());
+        CHECK(m_mtp_long_dec.generate_spec(p12, 32, 3, nullptr) == ref32);
+        CHECK(!m_mtp_long_dec.idle_pending());
     }
 
     // Deterministic cross-thread worker preemption mid-preload (rendezvous after slice 1 -> request -> finish).
@@ -576,6 +593,13 @@ void run_nemochonk_preload_tests(const fs::path & dir, const fs::path & mxfp4_hf
             CHECK(m2_after.generate_spec(p20, 10, -1, nullptr) == ref20);
         }
         {
+            Model m2_long_dec(exl3_dir.string(), "", 640, 1, o2_sym);
+            m2_long_dec.set_ignore_eos(true);
+            CHECK(m2_long_dec.idle_pending());
+            CHECK(m2_long_dec.generate_spec(p12, 32, -1, nullptr) == ref32);
+            CHECK(!m2_long_dec.idle_pending());
+        }
+        {
             Model m2_long(exl3_dir.string(), "", 640, 1, o2_sym);
             m2_long.set_ignore_eos(true);
             CHECK(m2_long.idle_pending());
@@ -636,7 +660,66 @@ void run_nemochonk_preload_tests(const fs::path & dir, const fs::path & mxfp4_hf
             CHECK(!m2_asym_pf.idle_pending());
             CHECK(m2_asym_pf.generate_spec(p512, 4, -1, nullptr) == ref512);
         }
-        std::fprintf(stderr, "nemochonk-parity [bg-preload #362] 1-GPU & 2-GPU (sym + asym p512 + MTP + MXFP4 + loans): EXACT\n");
+
+        // 4c. Request cancellation during background preload with --split layer (#421 bullet 3):
+        //     covers both prefill/post-begin abort (PrefillCancellation + spec_abort) and mid-decode
+        //     cancellation (spec_stop + spec_finish) on symmetric (with/without MTP) and asymmetric splits.
+        {
+            Model m2_cancel(exl3_dir.string(), "", 640, 1, o2_sym);
+            m2_cancel.set_ignore_eos(true);
+            CHECK(m2_cancel.idle_pending());
+            m2_cancel.drain_idle();
+            CHECK(m2_cancel.idle_pending());
+            {
+                PrefillCancellation cancel([] { return true; });
+                m2_cancel.spec_begin(p12, 10, -1);
+                m2_cancel.spec_abort(0);
+            }
+            CHECK(m2_cancel.available() && m2_cancel.idle_pending());
+            (void) drain_all(m2_cancel);
+            CHECK(!m2_cancel.idle_pending());
+            CHECK(m2_cancel.generate_spec(p12, 10, -1, nullptr) == ref12);
+            CHECK(m2_cancel.generate_spec(p20, 10, -1, nullptr) == ref20);
+        }
+        {
+            EngineOptions o2_mtp = o2_sym;
+            o2_mtp.no_mtp = false;
+            Model m2_cancel_mtp(exl3_dir.string(), "", 640, 1, o2_mtp);
+            m2_cancel_mtp.set_ignore_eos(true);
+            CHECK(m2_cancel_mtp.native_mtp() && m2_cancel_mtp.idle_pending());
+            m2_cancel_mtp.drain_idle();
+            CHECK(m2_cancel_mtp.idle_pending());
+            m2_cancel_mtp.spec_begin(p12, 20, 3);
+            CHECK(m2_cancel_mtp.spec_advance());
+            m2_cancel_mtp.spec_stop();
+            CHECK(!m2_cancel_mtp.spec_finish(nullptr).empty());
+            CHECK(m2_cancel_mtp.available() && m2_cancel_mtp.idle_pending());
+            (void) drain_all(m2_cancel_mtp);
+            CHECK(!m2_cancel_mtp.idle_pending());
+            CHECK(m2_cancel_mtp.generate_spec(p12, 10, 3, nullptr) == ref12);
+        }
+        {
+            Model m2_asym_cancel(exl3_dir.string(), "", 640, 1, o2_asym);
+            m2_asym_cancel.set_ignore_eos(true);
+            CHECK(m2_asym_cancel.idle_pending());
+            m2_asym_cancel.drain_idle();
+            CHECK(m2_asym_cancel.idle_pending());
+            {
+                PrefillCancellation cancel([] { return true; });
+                m2_asym_cancel.spec_begin(p12, 10, -1);
+                m2_asym_cancel.spec_abort(0);
+            }
+            CHECK(m2_asym_cancel.available() && m2_asym_cancel.idle_pending());
+            m2_asym_cancel.spec_begin(p12, 20, -1);
+            CHECK(m2_asym_cancel.spec_advance());
+            m2_asym_cancel.spec_stop();
+            CHECK(!m2_asym_cancel.spec_finish(nullptr).empty());
+            CHECK(m2_asym_cancel.available() && m2_asym_cancel.idle_pending());
+            (void) drain_all(m2_asym_cancel);
+            CHECK(!m2_asym_cancel.idle_pending());
+            CHECK(m2_asym_cancel.generate_spec(p512, 4, -1, nullptr) == ref512);
+        }
+        std::fprintf(stderr, "nemochonk-parity [bg-preload #362] 1-GPU & 2-GPU (sym + asym p512 + cancel + MTP + MXFP4 + loans): EXACT\n");
     } else {
         std::fprintf(stderr, "nemochonk-parity [bg-preload #362] 1-GPU (before/during/after/MTP/MXFP4/loans): EXACT\n");
     }
