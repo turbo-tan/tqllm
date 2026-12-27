@@ -899,10 +899,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         mtp_live_ok = false;
         mtp_pending_count = 0;
 
-        std::vector<size_t> boundaries;
-        if (prompt_cache_on) {
-            boundaries = nemochonk_turn_boundaries(ids, tok_inst, tok_inst_end, cur_imgs);
-        }
+        std::vector<size_t> boundaries = nemochonk_turn_boundaries(ids, tok_inst, tok_inst_end, cur_imgs);
         auto inside_image = [&](size_t p) {
             for (const auto & im : cur_imgs) {
                 if (uint64_t(im.at) < uint64_t(p) && uint64_t(p) < uint64_t(im.at) + uint64_t(im.count)) return true;
@@ -938,6 +935,12 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
                 }
             }
         }
+
+        // Ensure snapshot targets remain exact chunk stops even if >16 turns coalesced or `[INST]`/`[/INST]` overlapped.
+        if (sys_target > 0) boundaries.push_back(sys_target);
+        if (anchor_target > 0) boundaries.push_back(anchor_target);
+        std::sort(boundaries.begin(), boundaries.end());
+        boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
 
         copy_idx.reset();
         if (copy_index_on()) {
@@ -1014,8 +1017,8 @@ bool NemoChonkCuda::spec_prefill_step() {
         const int pos = int(cur.at);
         std::vector<int> super_passes;
         const int super_w = pf_session.allow_super ? choose_super_window(int(cur.left()), &super_passes) : 0;
-        // a super-window keeps the states at the two targets on its way; the chunks stop there
-        const int n = super_w > 0 ? super_w : cur.next(chunk, {pf_session.sys_target, pf_session.anchor_target});
+        // a super-window keeps the states at the two targets on its way; chunked prefills stop at prefix-invariant turn boundaries
+        const int n = super_w > 0 ? super_w : cur.next(chunk, pf_session.boundaries);
         const bool is_last = cur.last(n);
 
         const uint32_t tok = (super_w > 0)

@@ -50,6 +50,24 @@ int main() {
         lasts += c.last(n); read += size_t(n); c.take(n); on_stop |= c.at == 300;
     }
     check(read == 900 && lasts == 1 && on_stop && c.passes == 4 && c.left() == 0, "the prompt is read once, with a stop");
+    // Vector stops keep multi-turn resumed chunk widths identical to a cold full read from the same turn boundary.
+    {
+        const std::vector<size_t> turns = {280, 320, 365};
+        std::vector<int> cold_tail, resumed;
+        PrefillCursor cold(0, 367);
+        while (!cold.done()) {
+            const int n = cold.next(1024, turns);
+            if (cold.at >= 320) cold_tail.push_back(n);
+            cold.take(n);
+        }
+        PrefillCursor res(320, 367);
+        while (!res.done()) {
+            const int n = res.next(1024, turns);
+            resumed.push_back(n);
+            res.take(n);
+        }
+        check(cold_tail == resumed && resumed == std::vector<int>{45, 2}, "vector stops match cold and resumed chunk widths");
+    }
     check(PrefillCursor(50, 20).done(), "an empty prompt");
     std::function<void(uint32_t, uint32_t, uint32_t)> none, thrower = [](uint32_t, uint32_t, uint32_t) { throw std::runtime_error("client gone"); };
     uint32_t seen = 0; const std::function<void(uint32_t, uint32_t, uint32_t)> ok = [&](uint32_t at, uint32_t end, uint32_t from) { seen = at + end + from; };

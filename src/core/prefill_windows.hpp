@@ -52,9 +52,15 @@ struct PrefillCursor {
     bool done() const noexcept { return at >= end; }
     // The next pass: at most `limit` tokens, and not across a stop (a position whose state is kept; 0 = none).
     int next(int limit, std::initializer_list<size_t> stops = {}) const noexcept {
+        return next(limit, stops.begin(), stops.size());
+    }
+    int next(int limit, const std::vector<size_t> & stops) const noexcept {
+        return next(limit, stops.data(), stops.size());
+    }
+    int next(int limit, const size_t * stops, size_t n_stops) const noexcept {
         size_t to = std::min(end, at + size_t(std::max(0, limit)));
-        for (const size_t s : stops)
-            if (s > at && s < to) to = s;
+        for (size_t i = 0; i < n_stops; ++i)
+            if (stops[i] > at && stops[i] < to) to = stops[i];
         return int(to - at);
     }
     bool last(int n) const noexcept { return at + size_t(std::max(0, n)) >= end; }
