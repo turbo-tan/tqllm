@@ -14,7 +14,7 @@ set(TQLLM_CPU_SOURCES
 )
 # the backend's sources go into tqllm itself: register_builtin_engines() (builtin_cpu.cpp) is called by registry.cpp
 target_sources(tqllm PRIVATE ${TQLLM_CPU_SOURCES} src/engine/model.cpp src/engine/registry.cpp src/formats/weight/dequant.cpp
-               src/formats/weight/tqsense.cpp src/core/gguf_mapped.cpp)
+               src/formats/weight/tqsense.cpp $<TARGET_OBJECTS:tqllm-gguf-mapped-host>)
 target_include_directories(tqllm PRIVATE ${TQ_CPU_SRC})
 target_link_libraries(tqllm PUBLIC Threads::Threads)
 target_compile_definitions(tqllm PUBLIC TQLLM_WITH_CPU=1)
