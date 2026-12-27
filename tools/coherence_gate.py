@@ -11,7 +11,7 @@ Matrix file (one row per line, '#' comments):  NAME | ENV (or -) | tqserve args 
 Basic checks per row (greedy, thinking off; default --suite basic), all must pass:
   capital  -> contains "Paris"            mult -> contains "391"
   colours  -> red, yellow and blue        sea  -> a plain sentence (letters >= 70 %, no token repeated 5 times in a row)
-  longdoc  -> "7319" from a fact hidden at the start of an 8.6K-token document (needs --context >= 16384)
+  longdoc  -> "7319" from a fact hidden at the start of an 8.6K-token document (needs >= 16384 tokens per slot)
   concurrency -> 4 different questions at once (the server's --np slots): each answer correct
 
 Optional real-usage checks (--suite full, individual flags --thinking/--sampling/--tools/--deep, or 4th matrix column):
@@ -42,6 +42,13 @@ CONC = [("c_capital", "What is the capital of Japan? One word.", lambda a: "toky
 EXTRA_CHECKS = ("thinking", "sampling", "tools", "deep")
 CHECK_MODIFIERS = EXTRA_CHECKS + ("sampling_seed",)
 DEFAULT_THINKING_MAX_TOKENS = 4096
+LONGDOC_MAX_TOKENS = 200
+DEEP_MAX_TOKENS = 128
+DEEP_HEADROOM_TOKENS = 640  # DEEP_MAX_TOKENS + prompt wrapper, chat template, and filler-estimate slack
+DEEP_MIN_TARGET_TOKENS = 4096
+DEEP_FILLER_TOKENS = 33
+DEEP_MIN_REPS = 90
+DEEP_MIN_SLOT_CONTEXT = DEEP_MIN_REPS * DEEP_FILLER_TOKENS + DEEP_HEADROOM_TOKENS
 THINKING_PROMPT = ("A train departs at 09:15, travels for 3 hours, stops for 25 minutes, and then travels for 2 more "
                    "hours. What time does it arrive? Give the final time in HH:MM format.")
 SAMPLING_PROMPT = "Describe a quiet mountain lake at dawn in two sentences."
@@ -228,28 +235,62 @@ def row_passed(res, checks=()):
             all(k in res["checks"] and res["checks"][k]["ok"] for k in want))
 
 
-def compute_deep_target_tokens(args_list, health, deep_tokens="auto"):
-    if str(deep_tokens) != "auto":
-        return max(4096, int(deep_tokens))
-    qsa_from = parse_flag_int(args_list, "--qsa-from")
-    health_ctx = 0
+def slot_context(args_list, health):
+    """Live per-slot context from /health, falling back to --context divided by --np unless --kv-unified."""
     if isinstance(health, dict):
         try:
             health_ctx = int(health.get("context") or 0)
         except (TypeError, ValueError):
             health_ctx = 0
+        if health_ctx > 0:
+            return health_ctx
+    ctx = parse_flag_int(args_list, "--context")
+    np = parse_flag_int(args_list, "--np")
+    if ctx > 0 and np > 1 and "--kv-unified" not in args_list:
+        return ctx // np
+    return ctx
+
+
+def longdoc_context_error(prompt, health_ctx, max_tokens=LONGDOC_MAX_TOKENS):
+    """Return a diagnostic message if longdoc cannot fit in the live slot context, else None."""
     if health_ctx <= 0:
-        health_ctx = parse_flag_int(args_list, "--context")
+        return None
+    est_prompt = (len(prompt) + 5) // 6
+    need = est_prompt + max_tokens
+    if need > health_ctx:
+        return (f"longdoc needs ~{est_prompt} prompt + {max_tokens} reply tok ({need}) "
+                f"> slot context {health_ctx} (raise --context or lower --np)")
+    return None
+
+
+def compute_deep_target_tokens(args_list, health, deep_tokens="auto"):
+    health_ctx = slot_context(args_list, health)
+    if str(deep_tokens) != "auto":
+        target = max(DEEP_MIN_TARGET_TOKENS, int(deep_tokens))
+        if health_ctx > 0 and target + DEEP_HEADROOM_TOKENS > health_ctx:
+            raise ValueError(
+                f"deep target {target} tok + {DEEP_HEADROOM_TOKENS} headroom exceeds "
+                f"slot context {health_ctx} (raise --context or lower --np)"
+            )
+        return target
+    qsa_from = parse_flag_int(args_list, "--qsa-from")
     if health_ctx >= 20480:
         return min(health_ctx - 2048, max(24576, qsa_from + 2048))
     if health_ctx >= 12288:
         return health_ctx - 2048
+    if health_ctx > 0:
+        if health_ctx < DEEP_MIN_SLOT_CONTEXT:
+            raise ValueError(
+                f"deep check needs slot context >= {DEEP_MIN_SLOT_CONTEXT} tok "
+                f"(got {health_ctx}; raise --context or lower --np)"
+            )
+        return min(health_ctx - DEEP_HEADROOM_TOKENS, max(DEEP_MIN_TARGET_TOKENS, health_ctx - 2048))
     return 10240
 
 
 def build_deep_prompt(target_tokens):
     # FILLER is ~33 tokens per copy; place 3 distinct needles at 10%, 50%, and 90%.
-    reps = max(90, int(target_tokens // 33))
+    reps = max(DEEP_MIN_REPS, int(target_tokens // DEEP_FILLER_TOKENS))
     i1 = max(1, reps // 10)
     i2 = max(i1 + 1, reps // 2)
     i3 = max(i2 + 1, (reps * 9) // 10)
@@ -337,7 +378,7 @@ def run_tools_checks(url):
 def run_deep_checks(url, args_list, health, deep_tokens="auto"):
     target = compute_deep_target_tokens(args_list, health, deep_tokens)
     prompt = build_deep_prompt(target)
-    r = ask_chat(url, [{"role": "user", "content": prompt}], max_tokens=128, temperature=0, thinking=False)
+    r = ask_chat(url, [{"role": "user", "content": prompt}], max_tokens=DEEP_MAX_TOKENS, temperature=0, thinking=False)
     ans = r["content"]
     out = {}
     for key, _, code in DEEP_NEEDLES:
@@ -387,9 +428,16 @@ def run_row(tq, name, env, args, port, log_dir, checks=(), deep_tokens="auto", r
             res["error"] = "not healthy after 30 min"; return res
         if health:
             res["health"] = health
+        slot_ctx = slot_context(args_list, health)
         for qn, q, ok in QS:
+            if qn == "longdoc":
+                ctx_err = longdoc_context_error(q, slot_ctx, LONGDOC_MAX_TOKENS)
+                if ctx_err:
+                    res["checks"][qn] = {"ok": False, "answer": f"ERROR {ctx_err}"[:120]}
+                    continue
             try:
-                a = ask(url, q); res["checks"][qn] = {"ok": bool(ok(a)), "answer": a[:120]}
+                a = ask(url, q, max_tokens=LONGDOC_MAX_TOKENS if qn == "longdoc" else 200)
+                res["checks"][qn] = {"ok": bool(ok(a)), "answer": a[:120]}
             except Exception as ex:
                 res["checks"][qn] = {"ok": False, "answer": f"ERROR {ex}"[:120]}
             if p.poll() is not None:
