@@ -150,6 +150,12 @@ public:
     bool has_expert_a8() const override { return v2_s8_supported(); }
     bool has_expert_a8_shared_row_map() const override { return v2_s8_supported(); }
 
+    bool expert_layout_supported(uint8_t layout) const override {
+        return fitq_is_v2_packed_code(fitq2_layout_code(layout));
+    }
+    size_t expert_layout_bytes(int rows, int cols, uint8_t layout) const override {
+        return fitq2_layout_slot_bytes(rows, cols, layout);
+    }
     bool expert_slot_layout(uint32_t type, int rows, int cols, size_t bytes, size_t & slot) const override {
         if (type != GGML_FITQ2_EXPS || rows <= 0 || (rows % 128) != 0 || cols <= 0 || (cols % 128) != 0 ||
             bytes <= sizeof(FitqMat) || (bytes % 64) != 0 || bytes > UINT32_MAX) {
@@ -159,8 +165,15 @@ public:
         return true;
     }
     void validate_expert_slot(const char * slot, size_t bytes, int rows, int cols) const override {
-        const auto hdr = checked_v2_header(slot, bytes, GGML_FITQ2_EXPS, rows, cols);
-        validate_fitq2_f32_scales({slot, bytes}, hdr, name());
+        size_t eff = bytes;
+        if (slot && bytes >= sizeof(FitqMat)) {
+            FitqMat peek{};
+            std::memcpy(&peek, slot, sizeof peek);
+            if (peek.slot_bytes >= sizeof(FitqMat) && peek.slot_bytes <= bytes && (peek.slot_bytes % 64u) == 0u)
+                eff = size_t(peek.slot_bytes);
+        }
+        const auto hdr = checked_v2_header(slot, eff, GGML_FITQ2_EXPS, rows, cols);
+        validate_fitq2_f32_scales({slot, eff}, hdr, name());
     }
     void check_expert_support() const override {
         require_v2_s8(name());
@@ -170,11 +183,19 @@ public:
     }
     bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
                    void * dst_p, size_t dst_bytes, void * /*dst_aux*/, size_t aux_bytes, Mat & out) const override {
-        if (!raw || !dst_p || aux_bytes != 0 || (reinterpret_cast<uintptr_t>(dst_p) & 15u) != 0u) return false;
+        if (!raw || !dst_p || aux_bytes != 0 || raw_bytes < sizeof(FitqMat) ||
+            (reinterpret_cast<uintptr_t>(dst_p) & 15u) != 0u)
+            return false;
+        FitqMat peek{};
+        std::memcpy(&peek, raw, sizeof peek);
+        const size_t eff = (peek.slot_bytes >= sizeof(FitqMat) && peek.slot_bytes <= raw_bytes &&
+                            (peek.slot_bytes % 64u) == 0u)
+                               ? size_t(peek.slot_bytes)
+                               : raw_bytes;
         FitqMat hdr{};
-        if (!try_validate_fitq2_header(raw, raw_bytes, rows, cols, -1, 1, hdr)) return false;
-        if (!try_validate_fitq2_f32_scales(raw, raw_bytes, hdr)) return false;
-        if (dst_bytes != hdr.slot_bytes) return false;
+        if (!try_validate_fitq2_header(raw, eff, rows, cols, -1, 1, hdr)) return false;
+        if (!try_validate_fitq2_f32_scales(raw, eff, hdr)) return false;
+        if (dst_bytes < hdr.slot_bytes) return false;
         std::memcpy(dst_p, raw, hdr.slot_bytes);
         out = {dst_p, GGML_FITQ2_EXPS, rows, cols, nullptr, this, nullptr, hdr.slot_bytes};
         return true;

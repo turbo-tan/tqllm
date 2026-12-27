@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace tqllm {
@@ -224,6 +225,43 @@ constexpr uint32_t fitq2_row_words(uint8_t code, uint32_t width) {
         tail_w = wc + wf;
     }
     return nfull * uint32_t(p.tile_words) + tail_w;
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr uint8_t fitq2_pack_layout(uint8_t code, bool rot_out) {
+    return uint8_t((code & 0x7fu) | (rot_out ? 0x80u : 0u));
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr uint8_t fitq2_layout_code(uint8_t layout) {
+    return uint8_t(layout & 0x7fu);
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr bool fitq2_layout_rot_out(uint8_t layout) {
+    return (layout & 0x80u) != 0u;
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr size_t fitq2_layout_slot_bytes(int rows, int cols, uint8_t layout) {
+    const uint8_t code = fitq2_layout_code(layout);
+    if (rows <= 0 || cols <= 0 || (rows & 127) != 0 || (cols & 127) != 0 || !fitq_is_v2_packed_code(code))
+        return 0u;
+    const bool rot_out = fitq2_layout_rot_out(layout);
+    const uint64_t end_hdr = sizeof(FitqMat) + uint64_t(cols >> 3) + uint64_t(rows) * 4ull +
+                             (rot_out ? uint64_t(rows >> 3) : 0ull);
+    const uint64_t st_off = (end_hdr + 15ull) & ~uint64_t(15);
+    const uint64_t stream_b = uint64_t(rows >> 4) * uint64_t(cols >> 4) * uint64_t(fitq_tile_bytes(code));
+    const uint64_t total = (st_off + stream_b + 63ull) & ~uint64_t(63);
+    return total <= 0xffffffffull ? size_t(total) : 0u;
 }
 
 } // namespace tqllm

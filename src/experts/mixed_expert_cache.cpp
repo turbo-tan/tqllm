@@ -13,6 +13,7 @@ void dump_expert_links(const char * why) {
 MixedExpertCache::MixedExpertCache(int l, int e, int h, int f, int c, size_t b, Source s, cudaStream_t st)
     : state_(std::make_unique<State>(l, e, h, f, c, b, std::move(s), st)) {}
 MixedExpertCache::~MixedExpertCache() = default;
+void MixedExpertCache::set_compact_host_blocks(bool enabled) { state_->compact_host_blocks = enabled; }
 std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & ids, int temporary_slots) { return prepare_impl(layer, ids, temporary_slots, false, false, true, 1, false); }
 std::vector<int> MixedExpertCache::prepare_verify(int layer, const std::vector<int> & ids, int n_tokens, bool defer_heat) { return prepare_impl(layer, ids, 0, false, false, true, std::max(1, n_tokens), defer_heat); }
 std::vector<int> MixedExpertCache::prepare_prefill_lot(int layer, const std::vector<int> & ids, int temporary_slots, bool protect_scan, size_t hot_stream_cap) { return prepare_impl(layer, ids, temporary_slots, true, protect_scan, true, 1, false, hot_stream_cap); }
@@ -153,7 +154,8 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         s.tier_epoch();
         if (!missing.empty()) {
             const size_t exp_b = State::expert_bytes(*bank);
-            if (s.tier->layer_bytes(layer) != exp_b || s.tier->block_bytes(layer) < exp_b)
+            if (s.tier->layer_bytes(layer) != exp_b ||
+                (!s.tier->has_expert_classes() && s.tier->block_bytes(layer) < exp_b))
                 throw std::invalid_argument("mixed cache: host tier differs from bank row layout");
             if (scan_bypass || hot_stream_bypass) {
                 // Scan-resistant prefill lot:
@@ -710,7 +712,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             s.counters.transfer_bytes += off;
             batch_commit.push_back({id, target});
         } else if (packed_src) {
-            const size_t total = State::expert_bytes(*bank);
+            const size_t total = s.compact_host_block(*bank) ? SizedSlots::total(bank->sized->of(id)) : State::expert_bytes(*bank);
             idle_host(); std::memcpy(s.staging + offset, packed_src, total);
             for_each_bank_plane(*bank, target, id, [&](char * dev, size_t po, size_t bytes) {
                 scatter.push_back({s.device_staging + offset + po, dev, bytes});

@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <thread>
@@ -24,6 +25,7 @@
 #include "cpu_iq.hpp"
 #include "cpu_kquant.hpp"
 #include "cpu_x3.hpp"
+#include "sized_slots.hpp"
 
 namespace tqllm {
 
@@ -55,6 +57,9 @@ struct HostTierCpuLayerDesc {
     bool down_col_major = false;  // ClampedReluSqr + split MXFP4 down stored column-major for sparse CPU execution
     HostTierCpuWidths widths{};   // padded X3 slots: what calibrate() measures (run() reads each slot's own record)
     int ff = 0;                   // optional per-layer intermediate size (0 -> executor's max ff)
+    // Optional compact host block sizes (HostExpertTier per-expert classes): projections packed back-to-back at
+    // compact_sized->of(expert_id) byte sizes instead of widest piece[] strides; calibrate() samples 12 sizes.
+    std::shared_ptr<const SizedSlots> compact_sized = nullptr;
 };
 
 struct HostTierCpuAssignment {
