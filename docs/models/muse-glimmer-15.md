@@ -106,15 +106,17 @@ Under `--exact on` and `--exact strict`, the CUDA engine disables `Int8Gemm` pre
 `Fp8Gemm` MXFP8 prefill (`n >= 256` on `NVF4` W4A16, `sm_120+`), `NVF4` W4A16 dynamic E2M1 activation quantization
 (`n >= 256`), non-native `m.fmt->gemm()` kernels (`TQT` / `TQT3` / `TQ4` / `TQV` `mma_f16acc_k16r` and `TQ3_4S`
 `tq3_gemm_h_k<true>` `mma_f16h`), and lossy TP=2 sysmem BFP10/BFP15x8 allreduce staging for `GGML_FQ4` (falling back
-to exact BF16 sysmem staging when P2P/UVA is off across two GPUs). Prefill routes through `dequant_h` + `cublasGemmEx`
-(`CUBLAS_COMPUTE_32F`), while checkpoint-native quantized-activation formats (`FQ4` W4A8 on 1 GPU and MMA-supported
+to lossless-for-BF16 sysmem staging after rounding each rank's partial `o`/`ffn_down` output from FP32 -> BF16 when
+P2P/UVA is off across two GPUs). Prefill routes through `dequant_h` + `cublasGemmEx`
+(`CUBLAS_COMPUTE_32F`), while checkpoint-native quantized-activation formats (`FQ4` W4A8 where enabled and MMA-supported
 `NVF4` `layout==1` W4A4) keep their native kernels. When `kv_format` is omitted, total VRAM is under 48 GiB (or lacks
 VMM), and global BF16 KV exceeds 4 GiB, `--exact on` warns about the automatic Q4-g32 downgrade while `--exact strict`
 refuses to load. Lossy `-ctk` / `-ctv` / `--kv` and `--qsa-from N` remain conflicts. Residual approximations:
 FP32 -> FP16 -> BF16 double rounding in `cublasGemmEx` prefill outputs (in synthetic `tqt4` `n=128` parity tests vs
 token-by-token `step()`, this gives `max=0.03325` vs `0.02834` for direct `__float2bfloat16_rn` in `tqt_gemm_h_k`, both
-`top1=1`), `__expf` and BF16 softmax `P` rounding in FlashAttention, `rsqrtf` in RMSNorm, and `muse_tp.cpp` not
-forwarding `all_rows` as `exact_verify` into `linear_prepared`.
+`top1=1`), FP32 -> BF16 partial-output rounding before cross-rank summation on non-P2P TP=2 `GGML_FQ4` (vs FP32 allreduce
+on P2P/same-device TP=2), `__expf` and BF16 softmax `P` rounding in FlashAttention, `rsqrtf` in RMSNorm, and
+`muse_tp.cpp` not forwarding `all_rows` as `exact_verify` into `linear_prepared`.
 
 Measured on one GB10 (`sm_121`, `--context 8192 --np 1`, no drafter, BF16/BF16 KV, `temperature 0`,
 `enable_thinking: false`, `ignore_eos: true`, `Prompt date: 2026-12-24` for chat prompts and `none` for raw `/v1/completions`,
