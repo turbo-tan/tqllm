@@ -169,6 +169,53 @@ public:
         return best;
     }
 
+    // True when n=16 verify is >= 8% slower than n=8 (e.g. RTX 3090 NCOL=8 cliff: 34.0 / 29.6 = 1.149).
+    // Flat GPUs (e.g. GB10: 77.0 / 74.0 = 1.041) never trim draft_b because capping verify width saves too little.
+    bool steep_wide_cliff() const {
+        return has_time(8) && has_time(16) && estimate_ms(16) >= kNarrowMinCliffRatio * estimate_ms(8);
+    }
+
+    // Adaptive draft budget (n_head) for the next tree step. After a streak of low-tail wide-eligible steps
+    // on a device with a steep n=8 -> n=16 verify cliff (steep_wide_cliff()), trims drafting from 15 to 7
+    // (saving head_topk, lattice, and wide-verify work on unseen prose) while re-opening the full budget on
+    // the next step whenever the 8th node's probability recovers, the cliff flattens, or every
+    // kNarrowProbeSteps steps.
+    int preferred_draft_budget(int max_drafts, bool explicit_cap = false) const {
+        const int full_b = draft_budget_for(max_drafts, explicit_cap);
+        if (explicit_cap || full_b < kMaxN - 1) return full_b;
+        if (req_.narrow_hold && steep_wide_cliff()) return 7;
+        return full_b;
+    }
+
+    // Call only on steady-state tree steps (after dec.n >= 2 and verify graph replay; before record()).
+    void note_draft_result(int draft_b, const float * tree_prob, int tree_n,
+                           int max_drafts, bool explicit_cap = false, bool eligible_wide = true) {
+        if (explicit_cap || draft_budget_for(max_drafts, false) < kMaxN - 1) return;
+        if (!steep_wide_cliff()) {
+            clear_narrow_hold();
+            return;
+        }
+        if (!tree_prob || tree_n < 8 || !std::isfinite(tree_prob[7])) return;
+        const float tail_p = tree_prob[7];
+        if (draft_b <= 7) {
+            const bool recovered = (tail_p >= kNarrowTailThresh);
+            if (recovered || ++req_.narrow_streak >= kNarrowProbeSteps) {
+                if (recovered && req_.narrow_hold && req_.wide_ema < 0.5) req_.wide_ema = 0.5;
+                clear_narrow_hold();
+            }
+            return;
+        }
+        if (tail_p < kNarrowTailThresh) {
+            if (eligible_wide && ++req_.low_wide_streak >= kNarrowEnterSteps) {
+                req_.narrow_hold = true;
+                req_.narrow_streak = 0;
+                req_.low_wide_streak = 0;
+            }
+        } else {
+            clear_narrow_hold();
+        }
+    }
+
     // Fallback chain draft width (want = n - 1) when tile_rem < kDflashTreeMinTileRem skips tree construction.
     int preferred_chain_width(int max_want, bool explicit_cap = false) const {
         max_want = std::clamp(max_want, 0, kMaxN - 1);
@@ -176,6 +223,7 @@ public:
         const int max_n = max_want + 1;
         const int cap_n = (explicit_cap || max_n < kDflashTreeBuckets[0]) ? max_n : largest_bucket_le(max_n);
         if (cap_n <= 8) return cap_n - 1;
+        if (!explicit_cap && req_.narrow_hold && steep_wide_cliff()) return 7;
         if (req_.wide_obs >= 2 && req_.wide_ema < 0.35) return 7;
         return cap_n - 1;
     }
@@ -198,6 +246,10 @@ public:
 
 private:
     static constexpr size_t kMaxServed = 32;
+    static constexpr float kNarrowTailThresh = 0.14f;
+    static constexpr double kNarrowMinCliffRatio = 1.08;
+    static constexpr int kNarrowEnterSteps = 3;
+    static constexpr int kNarrowProbeSteps = 24;
 
     struct Mean {
         double n = 0.0, sum = 0.0;
@@ -227,11 +279,20 @@ private:
         return (req_.time[n] + prior_[n]).mean();
     }
 
+    void clear_narrow_hold() {
+        req_.narrow_hold = false;
+        req_.narrow_streak = 0;
+        req_.low_wide_streak = 0;
+    }
+
     struct Req {
         int context = 0;
         std::array<Mean, kMaxN + 1> time{};
         double wide_ema = 0.5;
         int wide_obs = 0;
+        bool narrow_hold = false;
+        int narrow_streak = 0;
+        int low_wide_streak = 0;
     };
     struct Served {
         int context = 0;
