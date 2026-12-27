@@ -60,6 +60,36 @@ __global__ void fp_dequant_h_k(const T * __restrict__ w, __half * out, size_t n)
         out[i] = __float2half(to_f(w[i]));
 }
 
+template <typename T>
+__global__ void fp_expert_matvec_k(const T * __restrict__ w, const __half * __restrict__ x,
+                                   __nv_bfloat16 * __restrict__ y, int rows, int k,
+                                   const int * __restrict__ ids, int assign0, int topk, bool per_expert_input) {
+    const int assign = assign0 + int(blockIdx.y);
+    const int e = ids[assign];
+    if (e < 0) return;
+    const int row = int(blockIdx.x) * (int(blockDim.x) / 32) + int(threadIdx.x) / 32;
+    if (row >= rows) return;
+    const int lane = int(threadIdx.x) & 31;
+    const int x_row = per_expert_input ? assign : (assign / topk);
+    const T * wr = w + (size_t(e) * size_t(rows) + size_t(row)) * size_t(k);
+    const __half * xr = x + size_t(x_row) * size_t(k);
+    float acc = 0.0f;
+    if ((k % 8) == 0) {
+        for (int i = lane * 8; i < k; i += 256) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4 *>(wr + i));
+            const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(xr + i));
+            const T * we = reinterpret_cast<const T *>(&wv);
+            const __half * xe = reinterpret_cast<const __half *>(&xv);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc += to_f(we[j]) * __half2float(xe[j]);
+        }
+    } else {
+        for (int i = lane; i < k; i += 32) acc += to_f(wr[i]) * __half2float(xr[i]);
+    }
+    for (int o = 16; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[size_t(assign) * size_t(rows) + size_t(row)] = __float2bfloat16(acc);
+}
+
 template <typename T, int N, bool F32>
 __global__ void __launch_bounds__(128) fp_matvec_splitk4_k(
     const T * __restrict__ w, const __half * __restrict__ x, void * y, int rows, int k, int ldy
@@ -391,5 +421,22 @@ void fp_dequant_h(bool bf16, const void * w, __half * out, size_t n, cudaStream_
     const int blocks = int(std::min<size_t>((n + 255) / 256, 4096));
     if (bf16) fp_dequant_h_k<<<blocks, 256, 0, s>>>(static_cast<const __nv_bfloat16 *>(w), out, n);
     else fp_dequant_h_k<<<blocks, 256, 0, s>>>(static_cast<const __half *>(w), out, n);
+}
+void fp_expert_matvec(bool bf16, const void * w, const __half * x, __nv_bfloat16 * y, int rows, int k,
+                      const int * ids, int n, int topk, bool per_expert_input, cudaStream_t s) {
+    if (rows <= 0 || k <= 0 || n <= 0 || topk <= 0) return;
+    const int total = n * topk;
+    const unsigned gx = unsigned((rows + 3) / 4);
+    for (int a0 = 0; a0 < total; a0 += 65535) {
+        const unsigned gy = unsigned(std::min(65535, total - a0));
+        const dim3 grid{gx, gy, 1u}, block{128u, 1u, 1u};
+        if (bf16) {
+            fp_expert_matvec_k<__nv_bfloat16><<<grid, block, 0, s>>>(
+                static_cast<const __nv_bfloat16 *>(w), x, y, rows, k, ids, a0, topk, per_expert_input);
+        } else {
+            fp_expert_matvec_k<__half><<<grid, block, 0, s>>>(
+                static_cast<const __half *>(w), x, y, rows, k, ids, a0, topk, per_expert_input);
+        }
+    }
 }
 }  // namespace tqllm_cuda

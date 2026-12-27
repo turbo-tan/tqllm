@@ -505,6 +505,10 @@ void fp_matvec(bool bf16, const void * w, const __half * x, void * y, bool f32_o
 void fp_matvec_bf16(const void * w, const __nv_bfloat16 * x, void * y, bool f32_out, int rows, int k, int n, cudaStream_t,
                     int ldy = 0);
 void fp_dequant_h(bool bf16, const void * w, __half * out, size_t n, cudaStream_t);
+// Stacked BF16 / F16 experts [experts * rows][k]: y [n * topk][rows] BF16 for ids [n][topk] (negative ids skipped);
+// x [n][k], or [n * topk][k] with per_expert_input.
+void fp_expert_matvec(bool bf16, const void * w, const __half * x, __nv_bfloat16 * y, int rows, int k,
+                      const int * ids, int n, int topk, bool per_expert_input, cudaStream_t);
 // Load-time block-32/16 requantizer from BF16/F16 [rows, k] to Q8E (dst_fmt == 0: w8 + fp16 scales),
 // MXFP8 (dst_fmt == 1: packed row E4M3 + UE8M0), or NVF4 (dst_fmt == 2: E2M1 nibbles + E4M3/16 + row F32 global).
 void dense_requant_from_fp(bool src_bf16, int dst_fmt, const void * src_dev, uint8_t * dst_w, void * dst_aux,

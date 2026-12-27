@@ -832,6 +832,35 @@ int main(int argc, char ** argv) {
             check(g_known.str("general.architecture") == "dflash" && g_unk.str("general.architecture") == "dflash",
                   "deepseek41-dflash-draft with known/unknown dflash.* keys completes normalization");
         }
+        {
+            // Verify mtp.<last>.markov_head.{embed,head}.weight aliases (official DS41 FITQ 2.0 MTP naming) and BF16 CPU offload flag.
+            GgufFile g_mk = make_mock_dspark(target, /*sliced_oa=*/false, /*with_conf=*/true);
+            g_mk.kv["general.architecture"].str = "deepseek41-dspark";
+            auto mv = [&](const std::string & from, const std::string & to) {
+                auto node = g_mk.tensors.extract(from);
+                node.key() = to;
+                g_mk.tensors.insert(std::move(node));
+            };
+            mv("fc.weight", "mtp.0.main_proj.weight");
+            mv("enc.output_norm.weight", "mtp.0.main_norm.weight");
+            mv("output_norm.weight", "mtp.1.norm.weight");
+            mv("markov_w1.weight", "mtp.1.markov_head.embed.weight");
+            mv("markov_w2.weight", "mtp.1.markov_head.head.weight");
+            mv("conf_proj.weight", "mtp.1.confidence_head.proj.weight");
+            for (int l = 0; l < 2; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                g_mk.tensors[p + "ffn_gate_exps.weight"].type = GGML_BF16;
+                g_mk.tensors[p + "ffn_up_exps.weight"].type = GGML_BF16;
+                g_mk.tensors[p + "ffn_down_exps.weight"].type = GGML_BF16;
+            }
+            ds41_normalize_dspark_gguf(g_mk);
+            const Ds41DsparkConfig cmk = ds41_parse_dspark_config(g_mk, target);
+            ds41_validate_dspark_schema(g_mk, cmk);
+            const Ds41DsparkSplitInfo sinfo = ds41_dspark_split_info(g_mk);
+            check(sinfo.cpu_offload_supported, "BF16 DSpark experts report cpu_offload_supported=true");
+            check(sinfo.routed_expert_types == std::vector<uint32_t>{GGML_BF16},
+                  "BF16 DSpark experts report GGML_BF16 routed_expert_types");
+        }
     }
 
     std::puts("ds41_dspark_schema: ok");

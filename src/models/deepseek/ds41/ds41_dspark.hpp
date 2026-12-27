@@ -97,6 +97,7 @@ private:
     int tap_index(int layer) const;
     void * alloc(size_t bytes);
     const void * upload(const void * src, size_t bytes);
+    void ensure_a8_ws(size_t bytes);
     void project(const Mat & w, const float * x_f32, const __half * x_h, float * y_f32, int n);
     void project_pair(const Mat & a, const Mat & b, const float * x_f32, const __half * x_h,
                       float * ya, float * yb, int n);
@@ -142,6 +143,9 @@ private:
     __half * x_in_half_ = nullptr; // [B, H] dedicated normalized sublayer input (never aliased by project())
     __half * proj_half_ = nullptr; // scratch half input for project() when x_h == nullptr
     size_t proj_half_elems_ = 0;
+    Ds41Allocation a8_ws_alloc_;
+    void * a8_ws_ = nullptr;
+    size_t a8_ws_bytes_ = 0;
 
     float * blk_emb_ = nullptr;    // [B, H]
     float * h_ = nullptr;          // [B, hc, H]
