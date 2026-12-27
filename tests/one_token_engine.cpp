@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -438,6 +439,77 @@ void same_answers() {
         }
     }
 }
+
+void checked_argmax_guard() {
+    struct BadArgmaxEngine final : OneTokenEngine {
+        uint32_t first_pick = 0;
+        uint32_t next_pick = 0;
+        int pick_calls = 0;
+        int run_calls = 0;
+        uint32_t vocab_ = kVocab;
+        void check_prompt(const Ids &) const override {}
+        void read_prompt(const Ids &) override {}
+        void run_token(uint32_t, uint32_t) override { ++run_calls; }
+        uint32_t pick(const Ids &) override { return ++pick_calls == 1 ? first_pick : next_pick; }
+        bool is_end(uint32_t token) const override { return token == kEos; }
+        void synchronize() override {}
+        uint32_t layers() const override { return 1; }
+        uint32_t hidden() const override { return 1; }
+        uint32_t vocab() const override { return vocab_; }
+        uint32_t eos() const override { return kEos; }
+        uint32_t context() const override { return kContext; }
+    };
+
+    // Valid boundary tokens (0 and vocab - 1) pass through OneTokenEngine::spec_begin / spec_advance.
+    for (uint32_t good : {0u, kVocab - 1u}) {
+        BadArgmaxEngine e;
+        e.set_ignore_eos(true);
+        e.first_pick = good;
+        e.spec_begin({1u, 2u}, 1, 0);
+        expect(!e.spec_advance() && e.spec_tokens(0) == Ids{good},
+               "OneTokenEngine accepts valid boundary token " + std::to_string(good));
+    }
+
+    // Out-of-range tokens (vocab, Qwen2 0xffffffffu, Nanbeige INT_MAX) and zero vocab are rejected by
+    // OneTokenEngine itself, leaving gen_.done == true so spec_advance() emits nothing.
+    struct BadCase { uint32_t tok; uint32_t vocab; const char * what; };
+    for (const BadCase c : {
+             BadCase{kVocab, kVocab, "id == vocab"},
+             BadCase{0xffffffffu, kVocab, "0xffffffffu empty marker"},
+             BadCase{uint32_t(INT_MAX), kVocab, "INT_MAX empty marker"},
+             BadCase{0u, 0u, "zero vocab"},
+         }) {
+        BadArgmaxEngine e;
+        e.first_pick = c.tok;
+        e.vocab_ = c.vocab;
+        bool threw = false;
+        try {
+            e.spec_begin({1u, 2u}, 4, 0);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        expect(threw, std::string("OneTokenEngine::spec_begin rejects ") + c.what);
+        expect(!e.spec_advance(), std::string("OneTokenEngine::spec_advance emits nothing after spec_begin throws (") + c.what + ")");
+        expect(e.spec_tokens(0).empty() && e.run_calls == 0,
+               std::string("OneTokenEngine leaves no tokens or run_token calls after ") + c.what);
+    }
+
+    // Out-of-range token on a later decode step in spec_advance() also throws and resets state.
+    for (uint32_t bad : {kVocab, 0xffffffffu, uint32_t(INT_MAX)}) {
+        BadArgmaxEngine e;
+        e.first_pick = 1u;
+        e.next_pick = bad;
+        e.spec_begin({1u, 2u}, 4, 0);
+        bool threw = false;
+        try {
+            (void) e.spec_advance();
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        expect(threw && !e.spec_advance() && e.spec_tokens(0).empty(),
+               "OneTokenEngine::spec_advance rejects out-of-range token and clears state");
+    }
+}
 }  // namespace
 
 int main() {
@@ -446,6 +518,7 @@ int main() {
     same_answers();
     nothing_left();
     default_generate_spec();
+    checked_argmax_guard();
     std::printf("one_token_engine: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }

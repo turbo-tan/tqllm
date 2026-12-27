@@ -85,6 +85,8 @@ public:
     // the format plus whether the drafter keeps its far-context caches (far_row_bytes per row), kv_tier.hpp plan_kv
     KvPlan plan_kv_format(int prompt_rows,int answer_rows,int prefill_chunk,size_t far_row_bytes) const;
     bool exact() const;
+    bool has_qsa() const;
+    int qsa_from() const;
     void qsa_from(int keys);  // --qsa-from: sparse attention past this many keys (-1: the file's value, 0: off)
     void set_exact(bool on);  // --exact on: BF16 KV first at every length (memory still decides)
     // memory for a new request's plan: in use now without this engine's KV buffers, the working set, the prefill transient
