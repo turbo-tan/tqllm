@@ -176,6 +176,8 @@ class SlotContextBudget(unittest.TestCase):
         self.assertEqual(cg.compute_deep_target_tokens(["--qsa-from", "24576"], {"context": 32768}, "auto"), 26624)
         self.assertEqual(cg.compute_deep_target_tokens(["--qsa-from", "4096"], {"context": 32768}, "auto"), 24576)
         self.assertEqual(cg.compute_deep_target_tokens([], {"context": 16384}, "auto"), 14336)
+        self.assertEqual(cg.compute_deep_target_tokens([], {"context": 12288}, "auto"), 10240)
+        self.assertEqual(cg.compute_deep_target_tokens([], {"context": 5000}, "auto"), 4096)
 
     def test_explicit_deep_tokens_exceeding_slot_raises(self):
         with self.assertRaisesRegex(ValueError, "8192"):
@@ -184,8 +186,24 @@ class SlotContextBudget(unittest.TestCase):
             cg.compute_deep_target_tokens([], {"context": 8192}, "8000")
         with self.assertRaisesRegex(ValueError, "4096"):
             cg.compute_deep_target_tokens([], {"context": 4096}, "4096")
+        self.assertEqual(cg.compute_deep_target_tokens([], {"context": 4096}, "3456"), 3456)
+        self.assertEqual(cg.compute_deep_target_tokens([], {"context": 4096}, "2000"), 2970)
         self.assertEqual(cg.compute_deep_target_tokens([], {"context": 8192}, "6000"), 6000)
         self.assertEqual(cg.compute_deep_target_tokens([], {}, "10240"), 10240)
+
+    def test_slot_context_kvu_and_repeated_flags_last_wins(self):
+        self.assertEqual(cg.slot_context(["--context", "32768", "--np", "4", "-kvu"], {}), 32768)
+        self.assertEqual(
+            cg.compute_deep_target_tokens(["--context", "32768", "--np", "4", "-kvu"], {}, "auto"),
+            24576,
+        )
+        self.assertEqual(
+            cg.slot_context(["--context", "16384", "--context", "32768", "--np", "2", "--np", "4"], {}),
+            8192,
+        )
+        self.assertEqual(cg.parse_flag_int(["--context", "16384", "--context=32768"], "--context"), 32768)
+        self.assertEqual(cg.parse_flag_int(["--np=2", "--np", "4"], "--np"), 4)
+        self.assertEqual(cg.parse_flag_int(["--context", "bad", "--context", "16384"], "--context"), 16384)
 
     def test_run_row_8192_slot_reports_longdoc_error_and_clamps_deep(self):
         with tempfile.TemporaryDirectory() as d:
@@ -214,13 +232,15 @@ class SlotContextBudget(unittest.TestCase):
 
     def test_matrix_example_full_row_fits_slot_context(self):
         rows = cg.parse_matrix_rows(REPO / "tools/coherence_matrix.example.txt")
+        self.assertTrue(rows)
+        longdoc_q = next(q for qn, q, _ in cg.QS if qn == "longdoc")
+        for name, _, args, _ in rows:
+            slot_ctx = cg.slot_context(cg.expand_args(args), {})
+            self.assertIsNone(cg.longdoc_context_error(longdoc_q, slot_ctx), f"{name}: {slot_ctx}")
         full_rows = [r for r in rows if "deep" in cg.parse_checks_spec(r[3], ())]
         self.assertTrue(full_rows)
         for name, _, args, _ in full_rows:
-            args_list = cg.expand_args(args)
-            ctx = cg.parse_flag_int(args_list, "--context")
-            np = cg.parse_flag_int(args_list, "--np")
-            slot_ctx = ctx // np if (np > 1 and "--kv-unified" not in args_list) else ctx
+            slot_ctx = cg.slot_context(cg.expand_args(args), {})
             self.assertGreaterEqual(slot_ctx, 16384, f"{name}: slot context {slot_ctx} < 16384")
 
 
