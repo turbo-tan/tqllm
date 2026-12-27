@@ -4,7 +4,6 @@
 //
 // reconstruct_had_kernel  : fused dequant + both-side Hadamard, emits ORIGINAL-basis weights
 //                           W = diag(suh) . H128 . W_hat . H128 . diag(svh) per 128x128 tile.
-// x3_reconstruct_plain_kernel : dequant + tensor-core-layout shuffle only (TRANSFORMED basis).
 #include "had128.cuh"
 #include "x3_layout.hpp"
 #include <cuda_fp16.h>
@@ -15,7 +14,6 @@ namespace tqllm {
 namespace x3 {
 
 #define X3_RH_THREADS 256
-#define X3_RP_THREADS 256
 
 // T is the (rows/16, cols/16, Codec::words) trellis; suh[cols], svh[rows]; rows/cols multiples of 128.
 // OutMajor (tqLLM addition, epilogue only): write the tile as [out][in] with row stride ld_out, the engine's
@@ -224,76 +222,6 @@ void reconstruct_had_rows_i8(int8_t* W, int ld, const uint16_t* T, const half* s
     dim3 grid((m + 127) / 128, (n + 127) / 128);
     reconstruct_had_kernel<Codec, true, true><<<grid, X3_RH_THREADS, 0, stream>>>(reinterpret_cast<half*>(W), T, suh,
                                                                                   svh, m / 16, 0, ld, sc);
-}
-
-// W is (n, m) row-major fp16 in the TRANSFORMED basis; T is (n/16, m/16, words); m multiple of 128.
-template <class Codec>
-__global__ __launch_bounds__(X3_RP_THREADS)
-void x3_reconstruct_plain_kernel(half* __restrict__ g_unpacked, const uint16_t* __restrict__ g_packed,
-                                 int packed_blocks_n, int packed_n_offset) {
-    constexpr int packed_size = Codec::words;  // in uint16s
-
-    int t = threadIdx.x;
-    int lane_id = t % 32;
-    int warp_id = t / 32;
-    int k = blockIdx.y;
-    int n = blockIdx.x * 8;
-    int tiles_n = gridDim.x;
-    int out_blocks_n = tiles_n * 8;
-
-    __shared__ uint32_t s_packed[8][packed_size / 2];
-    g_packed += (size_t) (k * packed_blocks_n + packed_n_offset + n) * packed_size;
-    if (t < packed_size)
-        ((int4*) s_packed)[t] = ((const int4*) g_packed)[t];
-    __syncthreads();
-
-    half2 frag[4];
-    Codec::decode(reinterpret_cast<const uint16_t*>(s_packed[warp_id]), lane_id, frag);
-
-    __shared__ half2 tile[16][8][8];
-
-    half2 n0 = __shfl_down_sync(0xFFFFFFFF, frag[0], 4, 32);
-    half2 n1 = __shfl_down_sync(0xFFFFFFFF, frag[1], 4, 32);
-    half2 n2 = __shfl_down_sync(0xFFFFFFFF, frag[2], 4, 32);
-    half2 n3 = __shfl_down_sync(0xFFFFFFFF, frag[3], 4, 32);
-
-    if (!(lane_id & 4)) {
-        half2 m0 = __halves2half2(__low2half(frag[0]), __low2half(n0));
-        half2 m1 = __halves2half2(__high2half(frag[0]), __high2half(n0));
-        half2 m2 = __halves2half2(__low2half(frag[1]), __low2half(n1));
-        half2 m3 = __halves2half2(__high2half(frag[1]), __high2half(n1));
-        half2 m4 = __halves2half2(__low2half(frag[2]), __low2half(n2));
-        half2 m5 = __halves2half2(__high2half(frag[2]), __high2half(n2));
-        half2 m6 = __halves2half2(__low2half(frag[3]), __low2half(n3));
-        half2 m7 = __halves2half2(__high2half(frag[3]), __high2half(n3));
-        int r0 = (lane_id % 4) * 2;
-        int r1 = r0 + 1;
-        int r2 = r0 + 8;
-        int r3 = r0 + 9;
-        int c0 = lane_id / 8;
-        int c1 = c0 + 4;
-        tile[r0][warp_id][c0] = m0;
-        tile[r1][warp_id][c0] = m1;
-        tile[r2][warp_id][c0] = m2;
-        tile[r3][warp_id][c0] = m3;
-        tile[r0][warp_id][c1] = m4;
-        tile[r1][warp_id][c1] = m5;
-        tile[r2][warp_id][c1] = m6;
-        tile[r3][warp_id][c1] = m7;
-    }
-    __syncthreads();
-
-    int r = t / 16;
-    int c = t % 16;
-    int4* tile_int4 = (reinterpret_cast<int4*> (tile));
-    int4* out_int4 = ((int4*) g_unpacked) + (size_t) (k * 16 + r) * 2 * out_blocks_n + n * 2 + c;
-    *out_int4 = tile_int4[t];
-}
-
-template <class Codec>
-void reconstruct_plain(half* W, const uint16_t* T, int n, int m, cudaStream_t stream) {
-    dim3 grid(m / 128, n / 16);
-    x3_reconstruct_plain_kernel<Codec><<<grid, X3_RP_THREADS, 0, stream>>>(W, T, m / 16, 0);
 }
 
 }  // namespace x3

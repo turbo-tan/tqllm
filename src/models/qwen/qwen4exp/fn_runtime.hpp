@@ -87,11 +87,6 @@ inline void ck(cudaError_t rc, const char * file = __builtin_FILE(), int line = 
 }
 inline void require(bool ok, const std::string & why) { if (!ok) throw std::runtime_error(why); }
 inline bool exact_f32() { return false; }  // the fp32 reference path is for tests only
-inline void f32_to_half_host(const float * src, __half * dst, size_t count) {
-    std::vector<float> v(count); ck(cudaMemcpy(v.data(), src, count * sizeof(float), cudaMemcpyDeviceToHost));
-    std::vector<__half> h(count); for (size_t i = 0; i < count; ++i) h[i] = __float2half_rn(v[i]);
-    ck(cudaMemcpy(dst, h.data(), count * sizeof(__half), cudaMemcpyHostToDevice));
-}
 inline bool bf16_act() { return false; }  // FP16 activations
 inline void round_bf16_device(float * p, size_t count) {
     std::vector<float> v(count); ck(cudaMemcpy(v.data(), p, count * sizeof(float), cudaMemcpyDeviceToHost));
