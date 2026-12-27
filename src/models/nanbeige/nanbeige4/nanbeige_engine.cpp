@@ -32,18 +32,7 @@ namespace nk = tqllm_nanbeige;
 void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(std::string("nanbeige: ") + cudaGetErrorString(e)); }
 void cb(cublasStatus_t e) { if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("nanbeige: cuBLAS call failed: " + std::to_string(int(e))); }
 
-struct Buf {
-    void * p = nullptr;
-    size_t n = 0;
-    Buf() = default;
-    explicit Buf(size_t bytes) : n(bytes) { if (bytes) ck(tqllm_cuda::dev_malloc(&p, bytes)); }
-    ~Buf() { if (p) tqllm_cuda::dev_free(p); }
-    Buf(Buf && o) noexcept : p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)) {}
-    Buf & operator=(Buf && o) noexcept { if (this != &o) { if (p) tqllm_cuda::dev_free(p); p = std::exchange(o.p, nullptr); n = std::exchange(o.n, 0); } return *this; }
-    Buf(const Buf &) = delete;
-    Buf & operator=(const Buf &) = delete;
-    template <class T> T * as() const { return static_cast<T *>(p); }
-};
+using Buf = tqllm_cuda::DevBuf;
 
 uint16_t f32_to_bf16(float f) { uint32_t u; std::memcpy(&u, &f, 4); return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }
 

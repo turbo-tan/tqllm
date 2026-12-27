@@ -5,7 +5,10 @@
 #include <atomic>
 #include <cstddef>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
+#include <utility>
 
 namespace tqllm_cuda {
 inline std::atomic<size_t> & dev_bytes_counter() { static std::atomic<size_t> n{0}; return n; }
@@ -30,4 +33,43 @@ inline cudaError_t dev_free(void * p) {
     return cudaFree(p);
 }
 inline size_t dev_bytes() { return dev_bytes_counter().load(); }
+
+// Move-only RAII wrapper for counted device allocations (dev_malloc / dev_free).
+struct DevBuf {
+    void * p = nullptr;
+    size_t bytes = 0;
+
+    DevBuf() = default;
+    explicit DevBuf(size_t n) : DevBuf() {
+        if (!n) return;
+        const cudaError_t e = dev_malloc(&p, n);
+        if (e != cudaSuccess) {
+            p = nullptr;
+            throw std::runtime_error(std::string("cuda: ") + cudaGetErrorString(e));
+        }
+        bytes = n;
+    }
+    ~DevBuf() noexcept { reset(); }
+    DevBuf(DevBuf && o) noexcept
+        : p(std::exchange(o.p, nullptr)), bytes(std::exchange(o.bytes, 0)) {}
+    DevBuf & operator=(DevBuf && o) noexcept {
+        if (this != &o) {
+            reset();
+            p = std::exchange(o.p, nullptr);
+            bytes = std::exchange(o.bytes, 0);
+        }
+        return *this;
+    }
+    DevBuf(const DevBuf &) = delete;
+    DevBuf & operator=(const DevBuf &) = delete;
+
+    void reset() noexcept {
+        if (p) {
+            (void)dev_free(p);
+            p = nullptr;
+        }
+        bytes = 0;
+    }
+    template <class T> T * as() const noexcept { return static_cast<T *>(p); }
+};
 }  // namespace tqllm_cuda
