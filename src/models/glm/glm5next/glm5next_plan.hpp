@@ -4,9 +4,12 @@
 // larger pass reads the ~100 GB of experts fewer times per token. The largest of 4096 / 2048 / 1024 / 512 rows whose
 // activations (row_bytes each) fit beside `fixed` (slot state, drafter, FP16 GEMM image) and `reserve`; 512 when none
 // does (the size every load used before).
+#include "env_flags.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -28,6 +31,27 @@ inline std::string glm_tp_mismatch(const std::vector<std::pair<uint32_t, int32_t
                    " with " + std::to_string(ranks[r].first) + " positions a slot, rank 0 --np " + std::to_string(ranks[0].second) +
                    " with " + std::to_string(ranks[0].first) + " (glm-gpu --tp-rank 1 takes rank 0's --np and --context / --np)";
     return {};
+}
+
+struct GlmExpertBankEnv {
+    int slots = 0;
+    long long budget_mb = 0;
+    bool bank_mode = false;
+};
+
+// Parse TQLLM_GLM_EXPERT_SLOTS / TQLLM_GLM_EXPERT_BUDGET_MB overrides for MixedExpertCache bank mode.
+inline GlmExpertBankEnv parse_glm_expert_bank_env(const char * slots_raw, const char * budget_raw,
+                                                  int experts, int topk) {
+    const long long slots_v = parse_env_int(slots_raw, 0);
+    if (slots_v < 0 || slots_v > experts)
+        throw std::runtime_error("glm5next: TQLLM_GLM_EXPERT_SLOTS out of range");
+    const int slots = int(slots_v);
+    if (slots > 0 && slots < topk)
+        throw std::runtime_error("glm5next: TQLLM_GLM_EXPERT_SLOTS " + std::to_string(slots) +
+                                 " is below expert_used_count " + std::to_string(topk) +
+                                 ": one token's experts must fit");
+    const long long budget_mb = parse_env_int(budget_raw, 0, 0, 1LL << 30);
+    return {slots, budget_mb, slots > 0 || budget_mb > 0};
 }
 
 }  // namespace tqllm

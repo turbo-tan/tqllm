@@ -2,6 +2,7 @@
 #include "debug.hpp"
 #include "device_code.hpp"
 #include "device_free_cuda.hpp"
+#include "env_flags.hpp"
 #include "muse_engine.hpp"
 
 #include <algorithm>
@@ -682,13 +683,10 @@ void MuseEngine::open_drafter(const std::string & path) {
     max_drafts_ = std::min(drafter_->block(), kMaxVerifyN) - 1;
     // sm_80+ FQ4 / NVF4T Tensor-Core matvec + split-K FA2 runs M=16 within ~3% of M=8, so always draft full block-1.
     fixed_drafts_ = ((head_.type == GGML_FQ4 || (!tp_mode_ && head_.type == 1018)) && has_mma_m16n8());
-    if (const char * ed = std::getenv("TQLLM_DFLASH_DRAFTS")) {
-        const int v = std::atoi(ed);
-        if (v >= 0 && v <= max_drafts_) {
-            max_drafts_ = v;
-            fixed_drafts_ = true;
-            env_draft_cap_ = true;
-        }
+    if (const long long v = tqllm::env_int("TQLLM_DFLASH_DRAFTS", -1); v >= 0 && v <= max_drafts_) {
+        max_drafts_ = int(v);
+        fixed_drafts_ = true;
+        env_draft_cap_ = true;
     }
     if (const char * et = std::getenv("TQLLM_DFLASH_TAU")) {
         drafter_->set_tau(float(std::atof(et)));

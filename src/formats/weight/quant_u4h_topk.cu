@@ -1,3 +1,4 @@
+#include "env_flags.hpp"
 #include "quant_u4h.cuh"
 
 namespace {
@@ -226,8 +227,8 @@ int launch_u4h_topk16_chunks_impl(const uint8_t * w, const __half2 * sm, const _
     const int nchunks = topk16_nchunks(rows);
     auto * cv = static_cast<float *>(scratch);
     auto * ci = reinterpret_cast<uint32_t *>(cv + size_t(ncols) * nchunks * 16);
-    static const int env_mt = std::getenv("TQLLM_TOPK_MT") ? std::atoi(std::getenv("TQLLM_TOPK_MT")) : 0;
     if constexpr (FMT == 2 && DT) {
+        static const int env_mt = int(tqllm::env_int("TQLLM_TOPK_MT", 0, 0, 4));
         if (env_mt == 1)
             launch_u4h_topk16_batch<FMT, DT, 1>(w, sm, xh, rows, k, ncols, cv, ci, s);
         else if (ncols > 8 && env_mt != 2)
