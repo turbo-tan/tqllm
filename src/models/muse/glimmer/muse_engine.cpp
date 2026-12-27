@@ -2,6 +2,7 @@
 // Q8_0/Q8E/I8H, IQ*, BF16, FP16, F32), native quantized token-embedding gather, fused scaleless embed_norm,
 // packed QKVG & GateUp projections, hybrid SWA (RoPE + ring-buffer KV) / global (NoPE + BF16/Q8-g32/Q4-g32 KV)
 // attention, in-process multi-GPU layer split (--split layer + auto-split), batched verify logits, and CUDA Graphs.
+#include "common_kernels.cuh"
 #include "device_free_cuda.hpp"
 #include "muse_engine.hpp"
 #include "nvfp4_dense_mma.cuh"
@@ -963,7 +964,8 @@ void MuseEngine::allocate() {
             const bool use_i8 = exact_policy_.allow_i8_prefill &&
                                 (prefill_int8_ == 1 || tqllm_cuda::Int8Gemm::default_on()) &&
                                 tqllm_cuda::Int8Gemm::supported() && (max_out % 4 == 0);
-            D.gemm_c = Buf(R * max_out * (use_i8 ? sizeof(int32_t) : sizeof(__half)));
+            D.gemm_c = Buf(std::max(R * max_out * (use_i8 ? sizeof(int32_t) : sizeof(__half)),
+                                    size_t(max_out) * sizeof(float)));
             if (use_i8) {
                 D.i8_min_n = 17;
                 size_t max_rows_mat = max_out, max_k = std::max<size_t>(H, FF);  // max_k: the widest input (attn_output has q_dim columns, which can pass H and FF)
@@ -1064,10 +1066,10 @@ void MuseEngine::allocate() {
             const float zero = 0.0f;
             const int wm = (D.gemm_w_elems >= 65536u && max_in >= 256u && max_out >= 256u) ? 256 : 16;
             for (int tn : {32, 31, 16, 15}) {
-                if (size_t(tn) <= R) {
+                if (size_t(tn) <= R && size_t(wm) * size_t(tn) * sizeof(float) <= D.gemm_c.n) {
                     cb(cublasGemmEx(D.blas, CUBLAS_OP_T, CUBLAS_OP_N, wm, tn, wm, &one,
                                     D.gemm_w.p, CUDA_R_16F, wm, D.xh.p, CUDA_R_16F, wm, &zero,
-                                    D.gemm_c.p, CUDA_R_16F, wm, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                    D.gemm_c.p, CUDA_R_32F, wm, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                 }
             }
             if (D.i8 && D.range.lo < D.range.hi) {
@@ -1223,7 +1225,7 @@ void MuseEngine::gemm_dequant_cublas(const Mat & m, const __half * xh, bf16 * ou
     const float alpha = 1.0f;
     const float beta = 0.0f;
     __half * w_buf = D.gemm_w.as<__half>();
-    __half * c_buf = D.gemm_c.as<__half>();
+    float * c_buf = D.gemm_c.as<float>();
     const int n16_fp = (n + 15) & ~15;
     const bool can_pad_fp = (xh == D.xh.as<const __half>()) && (n16_fp > n) && (n16_fp <= rows_);
     const int n_gemm = can_pad_fp ? n16_fp : n;
@@ -1231,13 +1233,20 @@ void MuseEngine::gemm_dequant_cublas(const Mat & m, const __half * xh, bf16 * ou
         ck(cudaMemsetAsync(D.xh.as<__half>() + size_t(n) * size_t(m.cols), 0,
                            size_t(n16_fp - n) * size_t(m.cols) * sizeof(__half), D.stream));
     }
+    const size_t c_floats = D.gemm_c.n / sizeof(float);
+    const int c_step = std::max(1, int(c_floats / size_t(m.rows)));
     const size_t full = size_t(m.rows) * size_t(m.cols);
     if (full <= D.gemm_w_elems) {
         m.fmt->dequant_h(m, w_buf, D.stream);
-        cb(cublasGemmEx(D.blas, CUBLAS_OP_T, CUBLAS_OP_N, m.rows, n_gemm, m.cols, &alpha, w_buf, CUDA_R_16F, m.cols,
-                        xh, CUDA_R_16F, m.cols, &beta, c_buf, CUDA_R_16F, m.rows,
-                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-        mk::f16_to_bf16(c_buf, output, size_t(n) * size_t(m.rows), D.stream);
+        for (int c0 = 0; c0 < n; c0 += c_step) {
+            const int nc = std::min(c_step, n - c0);
+            const int nc_gemm = (c0 + nc < n) ? nc : std::min(c_step, n_gemm - c0);
+            cb(cublasGemmEx(D.blas, CUBLAS_OP_T, CUBLAS_OP_N, m.rows, nc_gemm, m.cols, &alpha, w_buf, CUDA_R_16F, m.cols,
+                            xh + size_t(c0) * size_t(m.cols), CUDA_R_16F, m.cols, &beta, c_buf, CUDA_R_32F, m.rows,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            tqllm_cuda::common::f32_to_bf16(c_buf, output + size_t(c0) * size_t(m.rows),
+                                            int64_t(nc) * int64_t(m.rows), D.stream);
+        }
         return;
     }
     const size_t rb = m.fmt->row_bytes(m.cols);
@@ -1251,20 +1260,25 @@ void MuseEngine::gemm_dequant_cublas(const Mat & m, const __half * xh, bf16 * ou
         }
         return;
     }
-    for (int r0 = 0; r0 < m.rows; r0 += step) {
-        const int nr = std::min(step, m.rows - r0);
-        Mat sub = m;
-        sub.rows = nr;
-        sub.p = static_cast<const uint8_t *>(m.p) + size_t(r0) * rb;
-        if (m.aux && arb > 0) {
-            sub.aux = static_cast<const uint8_t *>(m.aux) + size_t(r0) * arb;
+    for (int c0 = 0; c0 < n; c0 += c_step) {
+        const int nc = std::min(c_step, n - c0);
+        const int nc_gemm = (c0 + nc < n) ? nc : std::min(c_step, n_gemm - c0);
+        for (int r0 = 0; r0 < m.rows; r0 += step) {
+            const int nr = std::min(step, m.rows - r0);
+            Mat sub = m;
+            sub.rows = nr;
+            sub.p = static_cast<const uint8_t *>(m.p) + size_t(r0) * rb;
+            if (m.aux && arb > 0) {
+                sub.aux = static_cast<const uint8_t *>(m.aux) + size_t(r0) * arb;
+            }
+            m.fmt->dequant_h(sub, w_buf, D.stream);
+            cb(cublasGemmEx(D.blas, CUBLAS_OP_T, CUBLAS_OP_N, nr, nc_gemm, m.cols, &alpha, w_buf, CUDA_R_16F, m.cols,
+                            xh + size_t(c0) * size_t(m.cols), CUDA_R_16F, m.cols, &beta, c_buf + r0, CUDA_R_32F, m.rows,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         }
-        m.fmt->dequant_h(sub, w_buf, D.stream);
-        cb(cublasGemmEx(D.blas, CUBLAS_OP_T, CUBLAS_OP_N, nr, n_gemm, m.cols, &alpha, w_buf, CUDA_R_16F, m.cols,
-                        xh, CUDA_R_16F, m.cols, &beta, c_buf + r0, CUDA_R_16F, m.rows,
-                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        tqllm_cuda::common::f32_to_bf16(c_buf, output + size_t(c0) * size_t(m.rows),
+                                        int64_t(nc) * int64_t(m.rows), D.stream);
     }
-    mk::f16_to_bf16(c_buf, output, size_t(n) * size_t(m.rows), D.stream);
 }
 
 // The runtime keeps a refused launch as its last error only. Every step looks for its own after it, so one found before a step
