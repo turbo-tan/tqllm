@@ -65,7 +65,7 @@ is [AGENTS.md](../AGENTS.md#rules) rule 19 and the section after it.
 | `src/experts/bank_owner.hpp` over `bank_loans.hpp` | bank memory is lent (an image, a growing conversation, a long prompt) and comes back; graphs that hold bank pointers are invalidated as part of it | ds41, nemochonk, qwen4exp | `bank_loans` |
 | `src/experts/routed_work.hpp` | a prompt window's tokens are sorted by expert and cut into grouped GEMM calls | ds41, nemochonk, qwen4exp | `routed-work` |
 | `src/experts/stacked_experts.hpp` | the file stores each projection as one stack of all experts | ds41, glm5next, m3, nemochonk | `glm_expert_bank` |
-| `src/experts/moe_common.cuh`, `src/core/common_kernels.cuh` | routing functions, expert output sums; FP32 matvec, RMS norm, conversions. Pick the function with your model's math; add one when none has it | ds41, glm5next, m3, nemochonk, nemotron_h; common kernels also qwen4exp | through the engines |
+| `src/experts/moe_common.cuh`, `src/core/common_kernels.cuh` | routing functions, expert output sums; FP32 matvec, RMS norm, conversions, BF16 elementwise/gather/cache-write. Pick the function with your model's math; add one when none has it | moe_common: ds41, glm5next, m3, nemochonk, nemotron_h; common_kernels: every CUDA engine | `common-kernels-contract`, through the engines |
 | `src/formats/kv/qsa_select.cuh`, `kv_qsa.cuh` | attention with a trained indexer: block scores, top-k, gather, selected attention. The model gives a shape and indexer weights | qwen4exp; muse (selection and row gather) | `qsa_rules`, `qsa_*`, `qwen4exp_qsa`, `muse-gpu` |
 | `src/kv/kv_store.hpp` | K/V of a new engine: device and host tiers, paged pool | ds41, glm5next, nemochonk, qwen35; qwen4exp uses its `KvMemory` | `kv_store`, `kv_host`, `kv_compact` |
 | `src/spec/token_sampling.hpp`, `gumbel_gpu.hpp` | sampling from the head's top 16; `gumbel_gpu` draws from the whole vocabulary on the GPU | most engines; `gumbel_gpu`: ds41, nemochonk | `sampling`, `gumbel_gpu` |
@@ -112,8 +112,6 @@ Kernels that belong to one architecture are not waiting to be shared:
 
 ### Not shared yet
 
-- `qwen35_engine.hpp` includes `qwen2_kernels.cuh` for four small kernels: one model including another, and one of the 2
-  rows in `tests/layering_allowlist.txt`.
 - ds41, nemochonk and qwen35 each have a radix top-K for their indexer (#385).
 - The DFlash2 drafter and qwen4exp's per-layer / multi-slot graphs (`fn_graphs.hpp`, `fn_step_multi.cpp`) capture graphs without `graph_runner.hpp`; qwen35 and Inkling-2 use `graph_capture.hpp` directly.
 - K/V: muse, m3, gemma4, nanbeige4, nemotron_h and Inkling-2 allocate their own buffers; qwen4exp has its own buffers over
@@ -125,7 +123,7 @@ Kernels that belong to one architecture are not waiting to be shared:
   `ChunkedPrefill`, `LoraAdapters`, `WeightViews`, `MemoryLoans` in `src/engine/engine.hpp`): the engine that has it returns
   itself, the others return nullptr. `LockstepEngine` forwards each remaining call by hand;
   `tests/test_lockstep_forwarding.py` lists the ones it does not, with the reason.
-- `inkling2_model.cpp` and `qwen35_forward.cpp` are over 2,000 lines (`tests/size_allowlist.txt`).
+- `inkling2_model.cpp` is over 2,000 lines (`tests/size_allowlist.txt`).
 
 ## Request path
 
@@ -328,12 +326,7 @@ is the parked Neural Engine route. [MLX_BACKEND.md](MLX_BACKEND.md) is the older
 
 Found with no callers in the build but left in place; remove them in a change of their own:
 
-- `recurrent_forward`, `attention_forward`, `replay_mix` (`qwen4exp/fn_layers.hpp`) and `f32_to_half_host`
-  (`fn_runtime.hpp`): used only by the retired stage tool in `archive/`.
-- `mma_f16_k8`, `mma_f16acc_k8`, `mma_s8_m8n8k16`, `mma_tf32` (`src/core/common.cuh`): unused PTX wrappers of the
-  core set.
 - `expand_u` (`src/formats/weight/tq4_matvec.cuh`): kept on purpose for Blackwell trials.
-- `wrap_idx` (`x3/codec_mul1.cuh`), `reconstruct_plain` (`x3/reconstruct.cuh`): unused parts of the ported X3 code.
 - `tile8`, `e2m1_scaled` (`inkling2/loop/inkling2_rows.hpp`, Metal source): need a Mac build to check.
 - `TQFN_DFL_TREE` (linear-chain DFlash2 verify) and `TQFN_DENSE_INT8` (int8 dense prefill, measured slower): still read,
   so removing them changes what a setting does.

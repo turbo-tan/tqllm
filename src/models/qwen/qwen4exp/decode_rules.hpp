@@ -1835,6 +1835,16 @@ struct LiveDraftWindow {
     }
 };
 
+// Coordinate spec_advance()'s draft window across --split layer ranks that all draft (!head_only).
+// Every rank enters min_all under the same (split && !head_only) guard; never guard it by residency.
+template<class MinAll>
+inline int agree_split_drafts(bool split, bool head_only, int req_drafts, int base_drafts,
+                              const LiveDraftWindow & live, bool every_expert_resident, const MinAll & min_all) {
+    int drafts = req_drafts > 0 ? req_drafts : live.window(base_drafts, every_expert_resident);
+    if (split && !head_only) min_all(drafts);
+    return drafts;
+}
+
 // DrafterChoice, select_drafter_by_residency, should_load_dflash: dflash_rules.hpp, included at the top.
 // MTP step graphs are local to the last rank under --split layer --np 1 (head_only), so only other split modes block them.
 inline bool split_blocks_mtp_graph(bool split, bool head_only, bool last_rank) {

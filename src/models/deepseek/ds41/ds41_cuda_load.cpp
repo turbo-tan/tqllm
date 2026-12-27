@@ -817,6 +817,9 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         return out;
     };
     bank = std::make_unique<MixedExpertCache>(int(local.size()), cfg.n_experts, cfg.hidden, cfg.ff_exp, max_slots, budget, source, s());
+    // tier_lag = 1 recycles completed HostTier blocks on the next layer deterministically without starving
+    // safe_free_blocks() across short prefill/verify passes (default lag = layers keeps blocks pinned for a full pass).
+    bank->set_deterministic(true, /*tier_lag=*/1u);
     auto caps = plan.slots;
     for (int &cap : caps) cap = std::max(cap, 1);
     bank->set_layer_slots(caps);
@@ -1050,7 +1053,7 @@ void Ds41Cuda::calibrate_cpu_lane_once() {
     host_ddr_gbps = sp.ddr_gbps;
     disk_gbps = sp.disk_gbps;
     layer_cpu_cost = sp.cost;
-    drip_bw_bpus = pcie_h2d_gbps * 1000.0;
+    if (pcie_h2d_gbps > 0.0) drip_bw_bpus = pcie_h2d_gbps * 1000.0;
     std::fprintf(stderr, "deepseek41: layers %d..%d, host-tier CPU lane calibrated (%d/%zu layers, %d threads, %.1f MiB GPU scratch, "
                  "%.1f GB/s PCIe, %.1f GB/s DDR, %.1f GB/s disk, %.1f GB/s CPU)\n",
                  lo, hi - 1, sp.eligible, local.size(), cpu_exec->threads(), double(cpu_lane_scratch_bytes) / double(size_t(1) << 20),

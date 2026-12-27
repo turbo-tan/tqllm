@@ -224,6 +224,7 @@ public:
     mutable std::unique_ptr<Device<uint8_t>> gpu_embd_;
     mutable int gpu_embd_vocab_ = 0;
     mutable uint32_t gpu_embd_type_ = 0;
+    mutable bool gpu_embd_skip_warned_ = false;
     mutable void * ple_host_reg_ = nullptr;
     mutable size_t ple_host_reg_bytes_ = 0;
     mutable tqllm::os::MappedFile::SharedPages ple_host_pages_;  // what ple_host_reg_ pins

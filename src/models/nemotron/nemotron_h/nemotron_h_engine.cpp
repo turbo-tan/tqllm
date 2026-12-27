@@ -51,38 +51,7 @@ void cb(cublasStatus_t e) {
     }
 }
 
-struct Buf {
-    void * p = nullptr;
-    size_t n = 0;
-
-    Buf() = default;
-    explicit Buf(size_t bytes) : n(bytes) {
-        if (bytes) {
-            ck(tqllm_cuda::dev_malloc(&p, bytes));
-        }
-    }
-    ~Buf() {
-        if (p) {
-            tqllm_cuda::dev_free(p);
-        }
-    }
-    Buf(Buf && o) noexcept : p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)) {}
-    Buf & operator=(Buf && o) noexcept {
-        if (this != &o) {
-            if (p) {
-                tqllm_cuda::dev_free(p);
-            }
-            p = std::exchange(o.p, nullptr);
-            n = std::exchange(o.n, 0);
-        }
-        return *this;
-    }
-    Buf(const Buf &) = delete;
-    Buf & operator=(const Buf &) = delete;
-
-    template <class T>
-    T * as() const { return static_cast<T *>(p); }
-};
+using Buf = tqllm_cuda::DevBuf;
 
 uint16_t f32_to_bf16_bits(float f) {
     uint32_t u = 0;
@@ -642,13 +611,13 @@ struct NemotronHEngine final : OneTokenEngine {
 
     void reset_mamba_states() {
         for (auto & b : conv_state_) {
-            if (b.n) {
-                ck(cudaMemsetAsync(b.p, 0, b.n, stream));
+            if (b.bytes) {
+                ck(cudaMemsetAsync(b.p, 0, b.bytes, stream));
             }
         }
         for (auto & b : ssm_state_) {
-            if (b.n) {
-                ck(cudaMemsetAsync(b.p, 0, b.n, stream));
+            if (b.bytes) {
+                ck(cudaMemsetAsync(b.p, 0, b.bytes, stream));
             }
         }
     }

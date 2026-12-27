@@ -1474,6 +1474,7 @@ void Ds41Cuda::run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int
     const int local_layer = layer - lo;
     (void) w;
 
+    if (bank) bank->det_tick();
     const std::vector<int> req_ids(pinned_experts, pinned_experts + total_asg);
     const bool defer_heat = (n > 1) && local_layer >= 0 && size_t(local_layer) < verify_pending.layer_routes.size();
     if (defer_heat) verify_pending.layer_routes[size_t(local_layer)] = req_ids;

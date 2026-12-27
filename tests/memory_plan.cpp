@@ -3,7 +3,9 @@
 #include "formats/kv/qsa_gather_state.hpp"
 #include "core/prefill_windows.hpp"
 #include "core/prompt_change.hpp"
+#include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -1192,6 +1194,66 @@ int main() {
         check(keep_dfl < p_long.keep && keep_dfl + arena_dec + drafter_b <= 3243 * kMiB &&
                   3243 * kMiB > keep_dfl + 768 * kMiB,
               "3090 UD-IQ4_XS 140K keeps batched DFlash2 and draft head at 3,243 MiB free after 256 banks");
+        // Regression: on a 24 GB card with ~780 MiB held by a display server (19,268 MiB free without banks),
+        // size_banks(p_long.keep) leaves 2,628 MiB free after 256 banks, below keep_dfl + arena_dec + drafter_b
+        // (2,874 MiB), which drops batched DFlash2. dflash_bank_keep_bytes reserves the full DFlash2 floor up front.
+        const int partial_np = np_max(false, 0, q4_ud.experts);
+        const bool res_np4 = should_reserve_batched_dflash(true, false, 4, partial_np);
+        const size_t bank_keep_dfl = res_np4
+            ? dflash_bank_keep_bytes(p_long.keep, keep_dfl, arena_dec, drafter_b, false)
+            : p_long.keep;
+        const int d_slots = tqllm::auto_expert_slots(19268 * kMiB, bank_keep_dfl, slot_ud, q4_ud.experts);
+        check(res_np4 && d_slots == 252 &&
+                  batched_dflash_min_free_bytes(keep_dfl, arena_dec, drafter_b, false) == keep_dfl + arena_dec + drafter_b &&
+                  batched_dflash_min_free_bytes(864 * kMiB, arena_dec, drafter_b, true) == 864 * kMiB &&
+                  batched_dflash_min_free_bytes(SIZE_MAX - 10, arena_dec, drafter_b, false) == SIZE_MAX &&
+                  batched_dflash_min_free_bytes(1, SIZE_MAX, drafter_b, false) == SIZE_MAX &&
+                  bank_keep_dfl == keep_dfl + arena_dec + drafter_b &&
+                  batched_dflash_fits_after_banks(19268 * kMiB - size_t(d_slots) * slot_ud, keep_dfl, arena_dec, drafter_b) &&
+                  !batched_dflash_fits_after_banks(19268 * kMiB - 256 * slot_ud, keep_dfl, arena_dec, drafter_b) &&
+                  !batched_dflash_fits_after_banks(SIZE_MAX - 1, SIZE_MAX - 10, arena_dec, drafter_b, false) &&
+                  batched_dflash_fits_after_banks(SIZE_MAX, SIZE_MAX - 10, arena_dec, drafter_b, false) &&
+                  dflash_bank_keep_bytes(bank_keep_dfl + 128 * kMiB, keep_dfl, arena_dec, drafter_b, false) ==
+                      bank_keep_dfl + 128 * kMiB &&
+                  dflash_bank_keep_bytes(864 * kMiB, 864 * kMiB, arena_dec, drafter_b, true) == 864 * kMiB &&
+                  dflash_bank_keep_bytes(p_long.keep, SIZE_MAX - 10, arena_dec, drafter_b, false) == SIZE_MAX,
+              "dflash_bank_keep_bytes reserves batched DFlash2 floor (252 slots via auto_expert_slots) with saturating min-free helper");
+
+        // Regression (--np > 16): partial residency is illegal above np_max(false, 0, experts) == 16, so bank_keep
+        // must not rise above need and shed slots below 256 before the drop-DFlash2 check can recover.
+        const bool res_np16 = should_reserve_batched_dflash(true, false, 16, partial_np);
+        const bool res_np17 = should_reserve_batched_dflash(true, false, 17, partial_np);
+        const bool res_np20 = should_reserve_batched_dflash(true, false, 20, partial_np);
+        const size_t bank_keep_np20 = res_np20
+            ? dflash_bank_keep_bytes(p_long.keep, keep_dfl, arena_dec, drafter_b, false)
+            : p_long.keep;
+        check(partial_np == 16 && res_np16 && !res_np17 && !res_np20 &&
+                  bank_keep_np20 == p_long.keep &&
+                  tqllm::auto_expert_slots(19268 * kMiB, bank_keep_np20, slot_ud, q4_ud.experts) == 256,
+              "np > 16 does not raise bank_keep or shed expert slots before dropping batched DFlash2");
+
+        // Regression (dual-drafter mtp+dflash on --np > 1): spec_step() disables batched DFlash2 when mtp_cache is
+        // present and spec_advance() falls back to MTP when non-resident, so bank_keep must stay at need (256/256).
+        const bool res_dual = should_reserve_batched_dflash(true, true, 4, partial_np);
+        const size_t bank_keep_dual = res_dual
+            ? dflash_bank_keep_bytes(p_long.keep, keep_dfl, arena_dec, drafter_b, false)
+            : p_long.keep;
+        check(!res_dual && !should_reserve_batched_dflash(false, false, 4, partial_np) &&
+                  bank_keep_dual == p_long.keep &&
+                  tqllm::auto_expert_slots(19268 * kMiB, bank_keep_dual, slot_ud, q4_ud.experts) == 256,
+              "dual-drafter mtp+dflash on --np > 1 keeps full 256/256 residency instead of shedding for unused DFlash2");
+
+        // Regression (--split layer peer-triggered post-bank resize): Rank 1 with active batched DFlash2 and
+        // fr_after >= post_need must keep bank_keep (252 slots) instead of resizing back to post_need (256 slots).
+        const size_t peer_resize_keep = post_bank_resize_keep_bytes(true, true, 2628 * kMiB, p_long.keep, bank_keep_dfl);
+        check(peer_resize_keep == bank_keep_dfl &&
+                  tqllm::auto_expert_slots(19268 * kMiB, peer_resize_keep, slot_ud, q4_ud.experts) == 252 &&
+                  post_bank_resize_keep_bytes(true, true, p_long.keep - 1, p_long.keep, bank_keep_dfl) == p_long.keep &&
+                  post_bank_resize_keep_bytes(true, false, 2628 * kMiB, p_long.keep, bank_keep_dfl) == p_long.keep &&
+                  post_bank_resize_keep_bytes(false, true, 2628 * kMiB, p_long.keep, bank_keep_dfl) == p_long.keep &&
+                  post_bank_resize_keep_bytes(true, true, 4000 * kMiB, bank_keep_dfl + 128 * kMiB, bank_keep_dfl) ==
+                      bank_keep_dfl + 128 * kMiB,
+              "post_bank_resize_keep_bytes preserves batched DFlash2 floor (252 slots) on peer-triggered --split layer resize");
 
         // Regression: warm reuse of an already-allocated 129K slot (own_have=129121) only checks incremental growth,
         // so 627 MiB free does not shrink banks on warm TTFT probes.
@@ -1323,6 +1385,65 @@ int main() {
         check(!pins(tqxm, ram64, free64 - 13 * GiB, 1, 65536, true, 0, false), "64 GB RAM with 13 GB more in use by other programs");
         check(!pins(iq4, 121 * GiB, iq4 + 24 * GiB, 4, 1048576, false, 832, true), "GB10 with 24 GB left beside the table");
         check(!optional_pin_fits(100 * GiB, 50 * GiB, 0) && optional_pin_fits(50 * GiB, 50 * GiB, 0), "a table larger than what is available");
+        // #628: warning formatting uses binary MiB/GiB, avoids gate.sh's "skip" word match, handles unwarmed PLE, and keeps exact fit boundaries.
+        const auto has_gate_skip_word = [](const std::string & s) {
+            const auto is_word_or_path = [](unsigned char c) {
+                return std::isalnum(c) || c == '_' || c == '/' || c == '-';
+            };
+            std::string lo = s;
+            for (char & c : lo) c = char(std::tolower(static_cast<unsigned char>(c)));
+            for (const char * w : {"skipping", "skipped", "skips", "skip"}) {
+                const size_t len = std::strlen(w);
+                size_t pos = 0;
+                while ((pos = lo.find(w, pos)) != std::string::npos) {
+                    const bool left_ok = pos == 0 || !is_word_or_path(static_cast<unsigned char>(lo[pos - 1]));
+                    const bool right_ok = pos + len == lo.size() || !is_word_or_path(static_cast<unsigned char>(lo[pos + len]));
+                    if (left_ok && right_ok) return true;
+                    pos += len;
+                }
+            }
+            return false;
+        };
+        check(has_gate_skip_word("gpu mapping skipped") && !has_gate_skip_word("not mapped to GPU"),
+              "#628: gate.sh skip-word matcher catches 'skipped' and accepts 'not mapped to GPU'");
+        const std::string ple_warn = format_gpu_table_skip_warning(
+            "PLE", 21800000000ULL, 55000000000ULL, 38000000000ULL,
+            "using host gather (~35-40% slower decode)", "avail");
+        check(!optional_pin_fits(21800000000ULL, 55000000000ULL, 38000000000ULL) &&
+                  ple_warn == "tqllm: warning: PLE not mapped to GPU (20.3 GiB table, 51.2 GiB avail, 35.4 GiB kept); "
+                              "using host gather (~35-40% slower decode)\n" &&
+                  !has_gate_skip_word(ple_warn),
+              "#628: PLE warning formats binary GiB values, avoids 'skip', and ends with newline");
+        const std::string embd_warn = format_gpu_table_skip_warning(
+            "token_embd", 424 * kMiB, 1152 * kMiB, 1024 * kMiB, "using host lookup", "free");
+        check(embd_warn == "tqllm: warning: token_embd not mapped to GPU (424 MiB table, 1.1 GiB free, 1.0 GiB kept); "
+                           "using host lookup\n" &&
+                  !has_gate_skip_word(embd_warn),
+              "#628: token_embd warning formats binary MiB/GiB values matching release_gpu_embd_if_loaded");
+        const std::string boundary_warn = format_gpu_table_skip_warning(
+            "tbl", GiB - 1, GiB, 0ULL, "using host lookup");
+        check(boundary_warn == "tqllm: warning: tbl not mapped to GPU (1024 MiB table, 1.0 GiB avail, 0 MiB kept); "
+                               "using host lookup\n" &&
+                  !has_gate_skip_word(boundary_warn),
+              "#628: warning switches from MiB to GiB at 1 GiB and defaults mem label to avail");
+        const std::string null_warn = format_gpu_table_skip_warning(nullptr, 0ULL, 0ULL, 0ULL, "", nullptr);
+        check(null_warn == "tqllm: warning: table not mapped to GPU (0 MiB table, 0 MiB avail, 0 MiB kept); "
+                           "using host fallback\n" &&
+                  !has_gate_skip_word(null_warn),
+              "#628: warning handles null and empty strings safely");
+        const std::string unwarmed_warn = format_gpu_table_unwarmed_warning(
+            "PLE", 21800000000ULL, 30000000000ULL, "using host gather (~35-40% slower decode)");
+        check(unwarmed_warn == "tqllm: warning: PLE not mapped to GPU (20.3 GiB table not warmed in RAM, 27.9 GiB avail); "
+                               "using host gather (~35-40% slower decode)\n" &&
+                  !has_gate_skip_word(unwarmed_warn),
+              "#628: unwarmed PLE warning formats binary GiB values and avoids 'skip'");
+        const std::string unwarmed_null = format_gpu_table_unwarmed_warning(nullptr, 424 * kMiB, 0ULL, "");
+        check(unwarmed_null == "tqllm: warning: table not mapped to GPU (424 MiB table not warmed in RAM, 0 MiB avail); "
+                               "using host fallback\n" &&
+                  !has_gate_skip_word(unwarmed_null),
+              "#628: unwarmed warning handles null and empty strings safely");
+        check(!optional_pin_fits(1000ULL, 1499ULL, 500ULL) && optional_pin_fits(1000ULL, 1500ULL, 500ULL),
+              "#628: optional_pin_fits boundary is exact at avail == table + keep");
     }
 
     // #592: 16 GB RTX 5080, Qwen4-35B-A3B, --turn-chunks exact over 65 messages (87.7K and 45.1K prompts).

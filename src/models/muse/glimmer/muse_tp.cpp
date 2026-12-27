@@ -492,7 +492,7 @@ void MuseEngine::allocate_tp() {
         auto consider_mat = [&](const Mat & m) {
             if (!m.fmt || !m.p) return;
             const int fused_cap = std::max(128, m.fmt->fused_gemm_cols());
-            if (m.fmt->has_gemm() && rows_ <= fused_cap) return;
+            if ((exact_policy_.allow_f16acc_gemm && m.fmt->has_gemm() && rows_ <= fused_cap) || m.type == GGML_FQ4) return;
             if (rows_ <= m.fmt->max_matvec_cols()) return;
             const size_t full = size_t(m.rows) * size_t(m.cols);
             const bool sliceable = m.fmt->row_bytes(m.cols) > 0;
@@ -513,8 +513,11 @@ void MuseEngine::allocate_tp() {
         if (need_gemm_elems > 0) {
             D.gemm_w_elems = need_gemm_elems;
             D.gemm_w = Buf(D.gemm_w_elems * sizeof(__half));
-            const bool use_i8 = tqllm_cuda::Int8Gemm::default_on() && tqllm_cuda::Int8Gemm::supported() && (max_out % 4 == 0);
-            D.gemm_c = Buf(R * max_out * (use_i8 ? sizeof(int32_t) : sizeof(__half)));
+            const bool use_i8 = exact_policy_.allow_i8_prefill &&
+                                (prefill_int8_ == 1 || tqllm_cuda::Int8Gemm::default_on()) &&
+                                tqllm_cuda::Int8Gemm::supported() && (max_out % 4 == 0);
+            D.gemm_c = Buf(std::max(R * max_out * (use_i8 ? sizeof(int32_t) : sizeof(__half)),
+                                    size_t(max_out) * sizeof(float)));
             if (use_i8) {
                 D.i8_min_n = 17;
                 size_t max_rows_mat = max_out, max_k = std::max<size_t>(H, FF_loc);  // max_k: the widest input (attn_output has q_dim columns, which can pass H and FF)
@@ -585,10 +588,10 @@ void MuseEngine::allocate_tp() {
             const float zero = 0.0f;
             const int wm = (D.gemm_w_elems >= 65536u && max_in >= 256u && max_out >= 256u) ? 256 : 16;
             for (int tn : {32, 31, 16, 15}) {
-                if (size_t(tn) <= R) {
+                if (size_t(tn) <= R && size_t(wm) * size_t(tn) * sizeof(float) <= D.gemm_c.n) {
                     cb(cublasGemmEx(D.blas, CUBLAS_OP_T, CUBLAS_OP_N, wm, tn, wm, &one,
                                     D.gemm_w.p, CUDA_R_16F, wm, D.xh.p, CUDA_R_16F, wm, &zero,
-                                    D.gemm_c.p, CUDA_R_16F, wm, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                    D.gemm_c.p, CUDA_R_32F, wm, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                 }
             }
             if (D.i8 && !D.tp_layers.empty()) {
@@ -948,7 +951,8 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
                 } else {
                     void * pre_out = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(D.norm.as<bf16>()) : D.xh.p;
                     mk::rms_centered_prep(D.x.as<bf16>(), D.tp_layers[0].attn_norm.as<float>(), pre_out,
-                                          n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream);
+                                          n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream,
+                                          D.part.as<float>(), D.part.n / sizeof(float));
                 }
             }
         } else {
@@ -962,7 +966,8 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
                 } else {
                     void * pre_out = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(D.norm.as<bf16>()) : D.xh.p;
                     mk::rms_scaleless_and_prenorm(D.x.as<bf16>(), D.tp_layers[0].attn_norm.as<float>(), pre_out,
-                                                  n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream);
+                                                  n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream,
+                                                  D.part.as<float>(), D.part.n / sizeof(float));
                 }
             }
         }
@@ -1089,9 +1094,10 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
         const int window = is_swa ? int(hp.n_swa) : 0;
         const float theta = is_swa ? hp.layer_rope_base(l) : 0.0f;
         const bool quant_kv = !is_swa && (k_bits_ != 16 || v_bits_ != 16);
-        const bool o_fq4_tp = (can_fuse_fq4_h && (QD_loc % 256) == 0 && is_fq4_tok(devs_[0].tp_layers[l].o));
+        const bool allow_bfp_tp = !use_sysmem || exact_policy_.allow_lossy_tp_transport;
+        const bool o_fq4_tp = (allow_bfp_tp && can_fuse_fq4_h && (QD_loc % 256) == 0 && is_fq4_tok(devs_[0].tp_layers[l].o));
         const bool ffn_preq_fq4 = ffn_fq4_of(l);
-        const bool down_fq4_tp = (can_fuse_fq4_h && (FF_loc % 256) == 0 && is_fq4_tok(devs_[0].tp_layers[l].ffn_down));
+        const bool down_fq4_tp = (allow_bfp_tp && can_fuse_fq4_h && (FF_loc % 256) == 0 && is_fq4_tok(devs_[0].tp_layers[l].ffn_down));
         const bool sync_tp_amax = !use_sysmem;
 
         // Local QKVG + QK-norm + RoPE + KV cache + Gated Attention on both GPUs in parallel.
@@ -1370,7 +1376,8 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
                         : D.xh.p;
                     mk::rms_centered_prep(D.x.as<bf16>() + size_t(n - 1) * size_t(H),
                                           D.tp_out_norm.as<float>(), head_in,
-                                          1, H, hp.f_norm_rms_eps, 0.0f, final_head_mode, D.stream);
+                                          1, H, hp.f_norm_rms_eps, 0.0f, final_head_mode, D.stream,
+                                          D.part.as<float>(), D.part.n / sizeof(float));
                 }
                 if (final_head_mode == mk::PrepOut::Bf16) {
                     prep_input(hm.fmt->basis(), D.norm.as<bf16>(), H, head_rows);

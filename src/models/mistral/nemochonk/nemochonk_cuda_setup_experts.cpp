@@ -171,9 +171,12 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                     throw std::runtime_error("nemochonk: " + tname + " has padded expert slots without a slot reader");
                 for (size_t e = 0; e < t.slice_layouts->size(); ++e)
                     if (!wf->expert_layout_supported((*t.slice_layouts)[e]))
-                        throw std::runtime_error("nemochonk: expert " + std::to_string(e) + " of " + tname + " is stored at " +
-                                                 std::to_string((*t.slice_layouts)[e] * 0.5).substr(0, 4) +
-                                                 " bits per weight, a width this build has no expert kernels for");
+                        throw std::runtime_error(t.type == GGML_FITQ2_EXPS
+                            ? ("nemochonk: expert " + std::to_string(e) + " of " + tname +
+                               " has unsupported FITQ2 layout " + std::to_string(unsigned((*t.slice_layouts)[e])))
+                            : ("nemochonk: expert " + std::to_string(e) + " of " + tname + " is stored at " +
+                               std::to_string((*t.slice_layouts)[e] * 0.5).substr(0, 4) +
+                               " bits per weight, a width this build has no expert kernels for"));
                 padded_expert_fmt = wf;
             }
             if (!t.file.empty()) experts_file = t.file;
@@ -426,7 +429,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     {
         std::vector<uint8_t> up, dn;
         for (const auto & pr : *projs) {
-            if (!pr[1].slice_layouts && !pr[2].slice_layouts) continue;
+            if ((pr[1].type != GGML_X3 && pr[2].type != GGML_X3) || (!pr[1].slice_layouts && !pr[2].slice_layouts)) continue;
             // a projection that is uniform in this layer has one width; its slots are not padded and calibrate reads that size
             for (int e = 0; e < cfg.n_expert; ++e) {
                 up.push_back(pr[1].slice_layouts ? (*pr[1].slice_layouts)[size_t(e)] : uint8_t(4));
@@ -450,7 +453,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         d.relu_clamp = cfg.relu_clamp;
         d.down_col_major = down_col_major;
         d.ff = one_width ? 0 : moe_ff_of(mi);
-        if (pr[1].slice_layouts || pr[2].slice_layouts) d.widths = padded_widths;
+        if ((pr[1].type == GGML_X3 || pr[2].type == GGML_X3) && (pr[1].slice_layouts || pr[2].slice_layouts)) d.widths = padded_widths;
         return d;
     };
     const int max_ff_exp = cfg.max_ff_exp();

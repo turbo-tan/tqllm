@@ -448,9 +448,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         std::vector<uint8_t> disk_handled;
         std::vector<HostTierCpuAssignment> ram_asgs, miss_asgs;
     } cpu_lane_scratch;
-    double drip_bw_bpus = 0.0;        // EMA of refill bandwidth (bytes/us)
-    uint64_t drip_pending_bytes = 0;
-    bool drip_timing_pending = false;
+    double drip_bw_bpus = 0.0;        // Fixed calibrated/fallback refill bandwidth (bytes/us)
     struct PendingAsyncPromote {
         int local_layer = -1;
         int expert_id = -1;
@@ -536,7 +534,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     } expert_mt_guard;
     bool tiled_experts = false;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, mhc_stream;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, cpu_x_ev, mhc_ready, mhc_done, pos_ev, drip_t0, drip_t1, peer_wait_ev;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, cpu_x_ev, mhc_ready, mhc_done, pos_ev, peer_wait_ev;
     // Owned before `blas` so constructor exception unwind destroys `blas` before freeing its user workspace.
     Ds41Allocation blas_ws_owner;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;

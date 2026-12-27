@@ -36,12 +36,16 @@ void rms_scaleless(const bf16 * x, bf16 * y, int rows, int n, float eps, cudaStr
 void rms_centered(const bf16 * x, const float * w, bf16 * y, int rows, int n, float eps, float offset, cudaStream_t s);
 
 // Fused in-place scale-free embed_norm on x [rows, n] + layer-0 attn_norm into prenorm_out.
+// When part != nullptr with sufficient capacity, sm_70 small-row calls split across multiple CTAs per row.
 void rms_scaleless_and_prenorm(bf16 * x, const float * attn_norm_w, void * prenorm_out,
-                               int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s);
+                               int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s,
+                               float * part = nullptr, size_t part_floats = 0);
 
 // Centered RMSNorm with direct basis conversion (Bf16 / F16Plain / F16Tq3Rot32 / F16Tq4Rot128).
+// When part != nullptr with sufficient capacity, sm_70 small-row calls split across multiple CTAs per row.
 void rms_centered_prep(const bf16 * x, const float * w, void * out,
-                       int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s);
+                       int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s,
+                       float * part = nullptr, size_t part_floats = 0);
 
 // Fused norm / residual / SwiGLU -> FQ4 per-token INT8 B-fragment tiles + Fq4ActGrp metadata (1 <= rows <= 16, n <= 8192 / ff <= 20480).
 void rms_scaleless_and_prenorm_fq4(bf16 * x, const float * attn_norm_w, void * x_tiles, void * act_meta,
@@ -167,9 +171,11 @@ void attention_hd128_merge_gate(const float * part, const bf16 * gate, size_t ga
 void attn_sigmoid_gate(const bf16 * attn_out, const bf16 * gate, bf16 * y, size_t n, cudaStream_t s);
 
 // Fused post-norm on pr + residual add into x + optional next pre-norm with basis preparation.
+// When part != nullptr with sufficient capacity, sm_70 small-row calls split across multiple CTAs per row.
 void post_resid_prenorm_prep(const bf16 * pr, const float * post_w, float post_eps, float post_offset,
                              bf16 * x, const float * next_w, float next_eps, float next_offset,
-                             void * next_out, int rows, int n, PrepOut next_mode, cudaStream_t s);
+                             void * next_out, int rows, int n, PrepOut next_mode, cudaStream_t s,
+                             float * part = nullptr, size_t part_floats = 0);
 
 // Muse SwiGLU MLP activation: y[i] = silu(gate[i]) * up[i].
 void swiglu(const bf16 * gate, const bf16 * up, bf16 * y, size_t n, cudaStream_t s);

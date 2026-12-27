@@ -2,6 +2,7 @@
 #include "debug.hpp"
 #include "device_code.hpp"
 #include "device_free_cuda.hpp"
+#include "env_flags.hpp"
 #include "muse_engine.hpp"
 
 #include <algorithm>
@@ -75,19 +76,16 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
     const uint32_t n_global_layers = hp.global_layer_count();
     const size_t KD = hp.kv_dim();
     const size_t global_kv_bf16_bytes = size_t(n_global_layers) * size_t(context_) * KD * 4u * size_t(slots_);
-    const bool has_vmm = MuseVmmBuffer::vmm_supported(dev0);
-    size_t init_total0 = 0;
-    (void) tqllm::driver_free_bytes(&init_total0);
+    const bool has_vmm0 = MuseVmmBuffer::vmm_supported(dev0);
 
+    // Step 1: resolve prefill/kernel/transport policy flags early; defer auto-Q4 KV until chosen_devs are known.
+    exact_policy_ = muse_resolve_exact_policy(
+        exact_, exact_strict_, prefill_int8_, prefill_fp8_,
+        /*kv_auto_empty=*/false, /*vmm_bf16_fits=*/true,
+        hp.n_embd_head_k == 128, 0u, prop0.major);
     if (kv_format_opt_.empty()) {
-        const bool vmm_bf16_fits = has_vmm && init_total0 >= (48ULL << 30);
-        if (!vmm_bf16_fits && hp.n_embd_head_k == 128 && global_kv_bf16_bytes > (4ULL << 30) && prop0.major >= 8) {
-            k_bits_ = 4;
-            v_bits_ = 4;
-        } else {
-            k_bits_ = 16;
-            v_bits_ = 16;
-        }
+        k_bits_ = 16;
+        v_bits_ = 16;
     } else {
         const size_t slash = kv_format_opt_.find('/');
         if (slash == std::string::npos) {
@@ -107,7 +105,7 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
         ? muse_swa_ring_size(hp.n_swa, context_, 1024u)
         : context_;
 
-    std::vector<uint64_t> layer_cost(hp.n_layer, 0);
+    std::vector<uint64_t> layer_base_cost(hp.n_layer, 0);
     uint64_t embd_bytes = 0;
     uint64_t head_bytes = 0;
     for (const auto & kv : f.tensors) {
@@ -118,7 +116,7 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
             if (dot != std::string::npos) {
                 const uint32_t l = static_cast<uint32_t>(std::stoul(name.substr(4, dot - 4)));
                 if (l < hp.n_layer) {
-                    layer_cost[l] += tb;
+                    layer_base_cost[l] += tb;
                 }
             }
         } else if (name == "token_embd.weight") {
@@ -129,17 +127,23 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
             head_bytes = tb;
         }
     }
-    std::vector<uint64_t> layer_cost_full = layer_cost;
-    for (uint32_t l = 0; l < hp.n_layer; ++l) {
-        const bool is_swa = hp.is_swa(l);
-        const uint64_t initial_global_pos = has_vmm ? std::min<uint64_t>(context_, 65536ULL) : uint64_t(context_);
-        const uint64_t global_tok_b = uint64_t(kv_plane_bytes_per_pos(k_bits_, hp.n_head_kv, hp.n_embd_head_k) +
-                                               kv_plane_bytes_per_pos(v_bits_, hp.n_head_kv, hp.n_embd_head_k));
-        const uint64_t kv_l = is_swa ? (2ULL * est_ring * KD * 2ULL) : (initial_global_pos * global_tok_b);
-        const uint64_t kv_l_full = is_swa ? kv_l : (uint64_t(context_) * global_tok_b);
-        layer_cost[l] += kv_l * uint64_t(slots_);
-        layer_cost_full[l] += kv_l_full * uint64_t(slots_);
-    }
+    std::vector<uint64_t> layer_cost(hp.n_layer, 0);
+    std::vector<uint64_t> layer_cost_full(hp.n_layer, 0);
+    auto fill_layer_costs = [&](int kb, int vb, bool vmm_on) {
+        layer_cost = layer_base_cost;
+        layer_cost_full = layer_base_cost;
+        const uint64_t initial_global_pos = vmm_on ? std::min<uint64_t>(context_, 65536ULL) : uint64_t(context_);
+        const uint64_t global_tok_b = uint64_t(kv_plane_bytes_per_pos(kb, hp.n_head_kv, hp.n_embd_head_k) +
+                                               kv_plane_bytes_per_pos(vb, hp.n_head_kv, hp.n_embd_head_k));
+        for (uint32_t l = 0; l < hp.n_layer; ++l) {
+            const bool is_swa = hp.is_swa(l);
+            const uint64_t kv_l = is_swa ? (2ULL * est_ring * KD * 2ULL) : (initial_global_pos * global_tok_b);
+            const uint64_t kv_l_full = is_swa ? kv_l : (uint64_t(context_) * global_tok_b);
+            layer_cost[l] += kv_l * uint64_t(slots_);
+            layer_cost_full[l] += kv_l_full * uint64_t(slots_);
+        }
+    };
+    fill_layer_costs(k_bits_, v_bits_, has_vmm0);
 
     uint64_t draft_est_bytes = 0;
     if (!draft.empty()) {
@@ -306,12 +310,22 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
     bool rank0_integrated = false;
     bool rank0_can_map = true;
 
+    std::vector<int> rank_major(size_t(W), 0);
+    std::vector<int> rank_minor(size_t(W), 0);
+    std::vector<bool> rank_has_vmm(size_t(W), true);
+    std::vector<uint64_t> rank_total_bytes(size_t(W), 0);
+    bool all_have_vmm = true;
+    uint64_t min_total_bytes = ~0ULL;
+    int min_cc_major = 99;
+
     for (int r = 0; r < W; ++r) {
         const int d = chosen_devs[size_t(r)];
         devs_[size_t(r)].dev = d;
         ck(cudaSetDevice(d));
         cudaDeviceProp prop{};
         ck(cudaGetDeviceProperties(&prop, d));
+        rank_major[size_t(r)] = prop.major;
+        rank_minor[size_t(r)] = prop.minor;
         if (prop.integrated) any_integrated = true;
         if (!prop.canMapHostMemory) all_can_map = false;
         if (r == 0) {
@@ -321,13 +335,78 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
         if (prop.major < 7) {
             throw std::runtime_error("muse: GPU " + std::to_string(d) + " requires compute capability 7.0+");
         }
-        const bool volta_kv_trial = allow_volta_kv && prop.major == 7 && prop.minor == 0;
-        if ((k_bits_ != 16 || v_bits_ != 16) && prop.major < 8 && !volta_kv_trial) {
+        min_cc_major = std::min(min_cc_major, prop.major);
+        const bool vmm_d = MuseVmmBuffer::vmm_supported(d);
+        rank_has_vmm[size_t(r)] = vmm_d;
+        if (!vmm_d) all_have_vmm = false;
+        size_t total_d = 0;
+        const size_t free_d = tqllm::driver_free_bytes(&total_d);
+        const size_t dup = size_t(std::max(1, dev_dup_count[d]));
+        dev_free[size_t(r)] = free_d / dup;
+        rank_total_bytes[size_t(r)] = uint64_t(total_d / dup);
+        min_total_bytes = std::min(min_total_bytes, rank_total_bytes[size_t(r)]);
+    }
+
+    std::vector<LayerRange> ranges;
+    if (!tp_mode_ && W == 1) {
+        ranges.push_back({0u, hp.n_layer});
+    } else if (!tp_mode_ && !split_at_.empty()) {
+        ranges = split_ranges(hp.n_layer, W, split_at_);
+    }
+
+    // Step 2: evaluate auto-Q4 global KV / --exact strict refusal using actual chosen_devs and per-GPU KV size.
+    auto resolve_kv_policy = [&](const std::vector<LayerRange> & rgs) {
+        bool vmm_bf16_ok = all_have_vmm && min_total_bytes >= (48ULL << 30);
+        std::vector<uint32_t> constrained_gl;
+        if (!tp_mode_ && !rgs.empty()) {
+            for (size_t r = 0; r < rgs.size(); ++r) {
+                if (rank_has_vmm[r] && rank_total_bytes[r] >= (48ULL << 30)) continue;
+                uint32_t gl = 0u;
+                for (uint32_t l = rgs[r].lo; l < rgs[r].hi; ++l) {
+                    if (!hp.is_swa(l)) ++gl;
+                }
+                constrained_gl.push_back(gl);
+            }
+            vmm_bf16_ok = constrained_gl.empty();
+        }
+        const uint64_t per_gpu_kv_bytes = vmm_bf16_ok
+            ? 0u
+            : muse_per_gpu_global_kv_bytes(uint64_t(global_kv_bf16_bytes), W, constrained_gl, n_global_layers);
+        try {
+            exact_policy_ = muse_resolve_exact_policy(
+                exact_, exact_strict_, prefill_int8_, prefill_fp8_,
+                kv_format_opt_.empty(), vmm_bf16_ok,
+                hp.n_embd_head_k == 128, per_gpu_kv_bytes, min_cc_major);
+        } catch (...) {
+            (void) cudaSetDevice(dev0);
+            throw;
+        }
+    };
+    const int init_k_bits = k_bits_;
+    const int init_v_bits = v_bits_;
+    resolve_kv_policy(ranges);
+    if (kv_format_opt_.empty()) {
+        k_bits_ = v_bits_ = exact_policy_.auto_kv_q4 ? 4 : 16;
+        if (exact_policy_.warn_auto_kv_q4) {
+            std::fprintf(stderr, "tqserve: WARN --exact on: global KV cache forced to Q4-g32 by memory\n");
+            note += "exact on: global KV cache forced to Q4-g32 by memory;";
+        }
+    }
+    if (k_bits_ != init_k_bits || v_bits_ != init_v_bits || all_have_vmm != has_vmm0) {
+        fill_layer_costs(k_bits_, v_bits_, all_have_vmm);
+        total_layers_cost = 0;
+        total_layers_cost_full = 0;
+        for (uint64_t c : layer_cost) total_layers_cost += c;
+        for (uint64_t c : layer_cost_full) total_layers_cost_full += c;
+    }
+
+    for (int r = 0; r < W; ++r) {
+        const bool volta_kv_trial = allow_volta_kv && rank_major[size_t(r)] == 7 && rank_minor[size_t(r)] == 0;
+        if ((k_bits_ != 16 || v_bits_ != 16) && rank_major[size_t(r)] < 8 && !volta_kv_trial) {
             throw std::runtime_error("muse: KV format '" + kv_format_opt_ +
                                      "' requires head_dim=128 on sm_80+ (use -ctk bf16 -ctv bf16)");
         }
-        dev_free[size_t(r)] = tqllm::driver_free_bytes() / size_t(std::max(1, dev_dup_count[d]));
-
+        ck(cudaSetDevice(chosen_devs[size_t(r)]));
         ck(cudaStreamCreateWithFlags(&devs_[size_t(r)].stream, cudaStreamNonBlocking));
         cb(cublasCreate(&devs_[size_t(r)].blas));
         cb(cublasSetStream(devs_[size_t(r)].blas, devs_[size_t(r)].stream));
@@ -380,12 +459,6 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
     // In TP=2 both ranks read token_embd directly; in 1-GPU and --split layer only rank 0 does.
     const bool embd_integrated = tp_mode_ ? any_integrated : rank0_integrated;
     const bool embd_can_map = tp_mode_ ? all_can_map : rank0_can_map;
-    std::vector<LayerRange> ranges;
-    if (!tp_mode_ && W == 1) {
-        ranges.push_back({0u, hp.n_layer});
-    } else if (!tp_mode_ && !split_at_.empty()) {
-        ranges = split_ranges(hp.n_layer, W, split_at_);
-    }
 
     if (tp_mode_) {
         const uint64_t need_with_embd =
@@ -451,6 +524,18 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
         }
         const auto bounds = bounds_by_budget(layer_cost, budget);
         ranges = split_ranges(hp.n_layer, W, bounds);
+        if (kv_format_opt_.empty() && !exact_policy_.auto_kv_q4) {
+            resolve_kv_policy(ranges);
+            if (exact_policy_.auto_kv_q4) {
+                k_bits_ = v_bits_ = 4;
+                if (exact_policy_.warn_auto_kv_q4) {
+                    std::fprintf(stderr, "tqserve: WARN --exact on: global KV cache forced to Q4-g32 by memory\n");
+                    note += "exact on: global KV cache forced to Q4-g32 by memory;";
+                }
+                fill_layer_costs(k_bits_, v_bits_, all_have_vmm);
+                ranges = split_ranges(hp.n_layer, W, bounds_by_budget(layer_cost, budget));
+            }
+        }
     }
 
     layer_rank_.assign(hp.n_layer, 0);
@@ -598,13 +683,10 @@ void MuseEngine::open_drafter(const std::string & path) {
     max_drafts_ = std::min(drafter_->block(), kMaxVerifyN) - 1;
     // sm_80+ FQ4 / NVF4T Tensor-Core matvec + split-K FA2 runs M=16 within ~3% of M=8, so always draft full block-1.
     fixed_drafts_ = ((head_.type == GGML_FQ4 || (!tp_mode_ && head_.type == 1018)) && has_mma_m16n8());
-    if (const char * ed = std::getenv("TQLLM_DFLASH_DRAFTS")) {
-        const int v = std::atoi(ed);
-        if (v >= 0 && v <= max_drafts_) {
-            max_drafts_ = v;
-            fixed_drafts_ = true;
-            env_draft_cap_ = true;
-        }
+    if (const long long v = tqllm::env_int("TQLLM_DFLASH_DRAFTS", -1); v >= 0 && v <= max_drafts_) {
+        max_drafts_ = int(v);
+        fixed_drafts_ = true;
+        env_draft_cap_ = true;
     }
     if (const char * et = std::getenv("TQLLM_DFLASH_TAU")) {
         drafter_->set_tau(float(std::atof(et)));

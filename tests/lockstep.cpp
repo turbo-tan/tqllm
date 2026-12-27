@@ -301,6 +301,54 @@ int main() {
         check(tqllm::prefill_cancelled(), "outer cancel scope observes trip");
     }
     check(!tqllm::prefill_cancelled(), "prefill_cancelled cleared after scope exit");
+
+    // Request cancellation during active background preload (idle_pending == true):
+    // both prefill/post-begin abort (spec_begin -> spec_abort) and mid-decode stop (spec_begin -> spec_advance ->
+    // spec_stop -> spec_finish) must keep rank 1 in lockstep and allow subsequent drain_idle() to complete.
+    {
+        auto p = std::make_shared<Pipe>();
+        auto * s0 = new Log, * s1 = new Log;
+        s0->idle_left = 3;
+        s1->idle_left = 3;
+        s0->collective_drain_idle = true;
+        s1->collective_drain_idle = true;
+        tqllm::LockstepEngine rank0(std::unique_ptr<tqllm::Engine>(s0), p, 0);
+        tqllm::LockstepEngine rank1(std::unique_ptr<tqllm::Engine>(s1), p, 1);
+
+        check(rank0.idle_pending(), "split cancel: idle_pending true initially");
+        rank0.drain_idle();  // slice 1 of 3
+        check(rank0.idle_pending(), "split cancel: idle_pending remains true after partial drain");
+
+        // Case 1: prefill / post-spec_begin cancellation (PrefillCancellation active -> spec_abort).
+        {
+            tqllm::PrefillCancellation cancel([] { return true; });
+            rank0.spec_begin({10, 11, 12}, 20, 3);
+            rank0.spec_abort(0);
+        }
+        check(rank0.available() && rank0.idle_pending(),
+              "split cancel: prefill abort preserves availability and idle_pending");
+
+        // Case 2: mid-decode cancellation (spec_begin -> spec_advance -> spec_stop -> spec_finish).
+        rank0.spec_begin({20, 21}, 20, 3);
+        check(rank0.spec_advance(), "split cancel: spec_advance runs");
+        rank0.spec_stop();
+        check(rank0.spec_finish(nullptr) == std::vector<uint32_t>{7}, "split cancel: spec_finish returns");
+        check(rank0.available() && rank0.idle_pending(),
+              "split cancel: mid-decode stop preserves availability and idle_pending");
+
+        // Drain remaining preload slices after cancellations.
+        while (rank0.idle_pending()) rank0.drain_idle();
+        check(!rank0.idle_pending(), "split cancel: idle_pending becomes false once drained");
+
+        rank0.stop_followers();
+        rank1.follow();
+        check(p->q.empty() && rank0.available() && rank1.available(),
+              "split cancel: follower consumed all frames cleanly");
+        check(s0->o.str() == s1->o.str(), "split cancel: rank 1 replayed exact calls in lockstep");
+        check(s1->o.str().find("drain_idle\nbegin 20 3 10 11 12\nabort 0\nbegin 20 3 20 21\nadvance\nstop\nfinish\ndrain_idle\ndrain_idle\n") != std::string::npos,
+              "split cancel: follower trace shows partial drain -> abort -> mid-decode stop -> finish drain");
+    }
+
     if (failures) { std::fprintf(stderr, "rank 0:\n%s\nrank 1:\n%s", l0->o.str().c_str(), l1->o.str().c_str()); return 1; }
     std::puts("lockstep: ok");
     return 0;

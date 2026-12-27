@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -24,8 +25,15 @@ inline void resolve_thinking_budget_impl(ReqT & parsed, int32_t server_budget, c
     } else if (may_think && !parsed.budget_set && parsed.thinking_budget < 0 && answer_reserve > 0 &&
                !think_close.empty() && parsed.max_tokens > 256) {
         const uint32_t qtr = std::max<uint32_t>(256u, parsed.max_tokens / 4u);
-        const uint32_t reserve = std::min<uint32_t>(answer_reserve, muse_channels ? std::min<uint32_t>(512u, qtr) : qtr);
-        parsed.thinking_budget = static_cast<int32_t>(parsed.max_tokens - reserve);
+        // Tool calls above 2048 max_tokens (e.g. write_file at 3072/4096) need up to half the budget for arguments;
+        // non-tool requests, <= 2048 limits, and muse_channels keep the qtr / 512 reserve caps.
+        const uint32_t cap = muse_channels
+            ? std::min<uint32_t>(512u, qtr)
+            : (parsed.tools && parsed.max_tokens > 2048u ? parsed.max_tokens / 2u : qtr);
+        const uint32_t reserve = std::min<uint32_t>(answer_reserve, cap);
+        const uint32_t budget = std::min<uint32_t>(parsed.max_tokens - reserve,
+                                                   static_cast<uint32_t>(std::numeric_limits<int32_t>::max()));
+        parsed.thinking_budget = static_cast<int32_t>(budget);
         parsed.auto_budget = muse_channels;
     }
     if (parsed.thinking_budget == 0 && may_think) {  // budget 0: end thinking immediately (llama.cpp): force message + end tag

@@ -121,7 +121,7 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/fitq)
 # built once each and linked as objects (build budget, AGENTS.md rule 12)
 set(TQLLM_FITQ_SOURCES src/core/fitq_file.cpp src/core/fitq_json.cpp src/core/fitq_codec.cpp src/core/fitq_sha256.cpp src/core/fitq_v2.cpp src/core/image_cache_key.cpp src/core/hf/fitq_qwen4_exp.cpp)
 add_library(tqllm-os-host OBJECT ${TQLLM_OS_SOURCE})
-add_library(tqllm-gguf-host OBJECT src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41.cpp src/core/hf/ds41_engram_norm.cpp src/core/hf/arch_nemochonk.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/hf/arch_muse_glimmer.cpp src/core/hf/arch_dflash2.cpp src/core/safetensors.cpp ${TQLLM_FITQ_SOURCES})
+add_library(tqllm-gguf-host OBJECT src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_folder_tokenizer.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41.cpp src/core/hf/ds41_engram_norm.cpp src/core/hf/arch_nemochonk.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/hf/arch_muse_glimmer.cpp src/core/hf/arch_dflash2.cpp src/core/safetensors.cpp ${TQLLM_FITQ_SOURCES})
 add_library(tqllm-gguf-mapped-host OBJECT src/core/gguf_mapped.cpp)
 add_library(tqllm-cpu-x3-host OBJECT src/experts/cpu_x3.cpp)
 add_library(tqllm-host-tier-exec-host OBJECT src/experts/host_tier_cpu_exec.cpp)
@@ -403,6 +403,15 @@ add_test(NAME bank_loans COMMAND test-bank-loans)
 add_executable(test-decode-rules tests/decode_rules.cpp)  # Flash-Next F39 verify path, F38 keep, adaptive drafts (no CUDA)
 target_include_directories(test-decode-rules PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME decode-rules COMMAND test-decode-rules)
+add_executable(test-split-draft-len tests/split_draft_len.cpp)  # --split layer spec_advance draft window agreement (no CUDA)
+target_include_directories(test-split-draft-len PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(test-split-draft-len PRIVATE Threads::Threads)
+add_test(NAME split-draft-len COMMAND test-split-draft-len)
+set_tests_properties(split-draft-len PROPERTIES LABELS cpu)
+add_executable(test-env-flags tests/env_flags.cpp)  # env_bool / env_int parsing and clamping (no CUDA)
+target_include_directories(test-env-flags PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+add_test(NAME env-flags COMMAND test-env-flags)
+set_tests_properties(env-flags PROPERTIES LABELS cpu)
 add_executable(test-copy-rules tests/copy_rules.cpp)  # copy drafts: match, window, limits (no CUDA)
 target_include_directories(test-copy-rules PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME copy-rules COMMAND test-copy-rules)
@@ -653,7 +662,7 @@ if(TQLLM_CUDA)
     src/backends/cuda/builtin_cuda.cpp src/backends/cuda/builtin_qwen35.cpp src/backends/cuda/qwen2_engine.cpp
     src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp
     src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp
-    src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp
+    src/models/qwen/qwen35/qwen35_state.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp
     src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp
     src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
     src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp
@@ -1008,7 +1017,7 @@ if(TQLLM_CUDA)
   add_test(NAME nemotron-h-kernels COMMAND test-nemotron-h-kernels)
   set_tests_properties(nemotron-h-kernels PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
   set_tests_properties(nanbeige-gpu PROPERTIES SKIP_RETURN_CODE 77)
-  add_executable(test-muse-gpu tests/muse_gpu.cu tests/muse_tree_gpu.cu tests/muse_sampled_spec.cu tests/muse_turns.cu tests/muse_qsa.cu src/models/muse/glimmer/muse_cpu.cpp)  # Muse Glimmer GPU engine vs CPU reference
+  add_executable(test-muse-gpu tests/muse_gpu.cu tests/muse_norm_gpu.cu tests/muse_tree_gpu.cu tests/muse_sampled_spec.cu tests/muse_turns.cu tests/muse_qsa.cu src/models/muse/glimmer/muse_cpu.cpp)  # Muse Glimmer GPU engine vs CPU reference
   target_include_directories(test-muse-gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
   target_link_libraries(test-muse-gpu PRIVATE tqllm CUDA::cudart CUDA::cuda_driver)
   target_compile_options(test-muse-gpu PRIVATE -UNDEBUG)  # its checks are assert()

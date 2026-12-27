@@ -828,63 +828,9 @@ void Ds41Cuda::fail_prefill_setup(Ds41PrefillBorrow &borrow) {
 // Refill of lent banks while this rank waits: a failure (out of memory, an unreadable shard) drops the rest of the queue
 // and leaves those experts to their misses; it never fails the token or the split.
 int Ds41Cuda::drip_refill_quietly(size_t budget) {
-    if (!bank) return 0;
-    if (drip_timing_pending && drip_t0 && drip_t1) {
-        const cudaError_t q = cudaEventQuery(drip_t1.get());
-        if (q == cudaSuccess) {
-            float ms = 0.f;
-            if (cudaEventElapsedTime(&ms, drip_t0.get(), drip_t1.get()) == cudaSuccess && ms > 0.01f && drip_pending_bytes > 0) {
-                const double rate = double(drip_pending_bytes) / (double(ms) * 1000.0);
-                drip_bw_bpus = drip_bw_bpus > 0.0 ? (0.75 * drip_bw_bpus + 0.25 * rate) : rate;
-            }
-            drip_timing_pending = false;
-            drip_pending_bytes = 0;
-        } else if (q != cudaErrorNotReady) {
-            (void)cudaGetLastError();
-            drip_timing_pending = false;
-            drip_pending_bytes = 0;
-        }
-    }
-    if (!bank->refill_queued() || !budget) return 0;
+    if (!bank || !bank->refill_queued() || !budget) return 0;
     try {
-        const uint64_t bytes_before = bank->stats().pf_copy_bytes;
-        bool started_gpu_timer = false;
-        if (host_tier_enabled_in_bank && bank_miss_stream && !drip_timing_pending) {
-            if (!drip_t0) {
-                cudaEvent_t ev = nullptr;
-                if (cudaEventCreate(&ev) == cudaSuccess) drip_t0.reset(ev);
-                else (void)cudaGetLastError();
-            }
-            if (!drip_t1) {
-                cudaEvent_t ev = nullptr;
-                if (cudaEventCreate(&ev) == cudaSuccess) drip_t1.reset(ev);
-                else (void)cudaGetLastError();
-            }
-            if (drip_t0 && drip_t1) {
-                if (cudaEventRecord(drip_t0.get(), bank_miss_stream) == cudaSuccess) started_gpu_timer = true;
-                else (void)cudaGetLastError();
-            }
-        }
-        const auto t0 = std::chrono::steady_clock::now();
-        const int n = bank->drip_refill(budget, /*ram_only=*/host_tier_ram_only_refill());
-        const uint64_t moved = bank->stats().pf_copy_bytes - bytes_before;
-        if (n > 0 && moved > 0) {
-            if (started_gpu_timer) {
-                if (cudaEventRecord(drip_t1.get(), bank_miss_stream) == cudaSuccess) {
-                    drip_pending_bytes = moved;
-                    drip_timing_pending = true;
-                } else {
-                    (void)cudaGetLastError();
-                }
-            } else if (!host_tier_enabled_in_bank) {
-                const double dt_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                if (dt_us > 10.0) {
-                    const double rate = double(moved) / dt_us;
-                    drip_bw_bpus = drip_bw_bpus > 0.0 ? (0.75 * drip_bw_bpus + 0.25 * rate) : rate;
-                }
-            }
-        }
-        return n;
+        return bank->drip_refill(budget, /*ram_only=*/host_tier_ram_only_refill());
     } catch (const std::exception &e) {
         (void)cudaGetLastError();
         std::fprintf(stderr, "deepseek41: bank refill stopped: %s\n", e.what());
@@ -1238,6 +1184,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                              pf.down_b, pf.d_tiles, pf.tiles_cap, s(), nullptr, nullptr, int(total_asg)))
                             throw std::runtime_error("deepseek41: full-bank MMQ down GEMM failed");
                         if (auto *ht = bank->host_tier()) ht->mark_layer_seen(local_layer);
+                        bank->det_tick();
                         used_gpu_resident = true;
                     }
                 }

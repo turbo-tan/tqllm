@@ -3,7 +3,6 @@
 #include "tqllm/model.hpp"
 #include "debug.hpp"
 #include "../../engine/fit_context.hpp"
-#include "dev_alloc.cuh"
 #include "attention_decode.cuh"
 #include "qwen2_kernels.cuh"
 #include "cuda_engines.hpp"
@@ -55,33 +54,7 @@ std::string rstr(std::istream & in, uint16_t n) {
     return s;
 }
 
-// Owning device allocation.
-struct Buf {
-    void * p = nullptr;
-    size_t n = 0;
-
-    Buf() = default;
-    explicit Buf(size_t bytes) : n(bytes) {
-        if (bytes) ck(tqllm_cuda::dev_malloc(&p, bytes));
-    }
-    ~Buf() {
-        if (p) tqllm_cuda::dev_free(p);
-    }
-    Buf(Buf && o) noexcept : p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)) {}
-    Buf & operator=(Buf && o) noexcept {
-        if (this != &o) {
-            if (p) tqllm_cuda::dev_free(p);
-            p = std::exchange(o.p, nullptr);
-            n = std::exchange(o.n, 0);
-        }
-        return *this;
-    }
-    Buf(const Buf &) = delete;
-    Buf & operator=(const Buf &) = delete;
-
-    template <class T> T * as() { return static_cast<T *>(p); }
-    template <class T> const T * as() const { return static_cast<const T *>(p); }
-};
+using Buf = tqllm_cuda::DevBuf;
 
 struct Weight {
     WeightInfo info;

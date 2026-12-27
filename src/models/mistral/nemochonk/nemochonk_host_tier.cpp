@@ -34,6 +34,25 @@ namespace tqllm {
 
 namespace {
 
+int preload_batch_for_layer(const std::vector<size_t> & slot_bytes, size_t max_slot_b, int mi,
+                            double pcie_gbps, bool host_tier_on, int n_expert,
+                            int tier_class_cap) {
+    const size_t eb = (mi >= 0 && size_t(mi) < slot_bytes.size() && slot_bytes[size_t(mi)] > 0)
+                          ? slot_bytes[size_t(mi)]
+                          : max_slot_b;
+    // Derive an H2D slice budget (~20 ms) when host tier is active and throughput is > 0
+    // (measure_pcie_h2d_gbps() falls back to 12.0 GB/s on coherent GPUs or probe failure, cached by
+    // SpeedStore); uncalibrated (<= 0) or non-tier runs keep kNemoChonkPreloadBatch (32).
+    // Always cap by tier_class_cap so bank->prepare() never exhausts HostExpertTier::ensure().
+    size_t slice_budget_b = 0u;
+    if (host_tier_on && pcie_gbps > 0.0) {
+        const size_t drip_b = nemochonk_idle_drip_batch_bytes(eb, pcie_gbps, true);
+        const size_t max_sz = std::numeric_limits<size_t>::max();
+        slice_budget_b = drip_b > max_sz / 2u ? max_sz : drip_b * 2u;
+    }
+    return nemochonk_preload_batch_for_plan(eb, slice_budget_b, n_expert, tier_class_cap);
+}
+
 bool host_tier_high_cap(size_t model_experts_b, size_t model_total_b) noexcept {
     return nemochonk_host_tier_high_cap(uint64_t(model_experts_b), uint64_t(model_total_b), uint64_t(host_ram_bytes()));
 }
@@ -778,6 +797,9 @@ void NemoChonkCuda::fail() noexcept {
     local_preload_pending = false;
     preload_paused = false;
     preload_paused_free_b = 0;
+    preload_paused_unbuilt_layer = -1;
+    preload_paused_needs_full_fit = false;
+    preload_last_retry = {};
     lent_retry_pending = false;
     cluster_preload_pending.store(false, std::memory_order_release);
     if (tp) {
@@ -841,6 +863,9 @@ void NemoChonkCuda::refresh_preload_state_local(bool reset_cursor) {
         preload_cursor.reset();
         preload_paused = false;
         preload_paused_free_b = 0;
+        preload_paused_unbuilt_layer = -1;
+        preload_paused_needs_full_fit = false;
+        preload_last_retry = {};
         if (bank) preload_seen_drops = bank->stats().bank_drops;
     }
     if (!bank || unusable) {
@@ -886,26 +911,54 @@ void NemoChonkCuda::preload_full_banks_step_local(bool throw_on_error) {
     }
     auto holds_all = [this](int mi) { return preload_layer_eligible(mi); };
     auto is_resident = [this](int mi, int e) { return bank->resident(mi, e); };
-    const int saved_layer = preload_cursor.layer;
-    const int saved_expert = preload_cursor.next_expert;
+    int mi = -1;
+    int saved_layer = preload_cursor.layer;
+    int saved_expert = preload_cursor.next_expert;
+    int batch_sz = kNemoChonkPreloadBatch;
     std::vector<int> ids;
-    const int mi = preload_cursor.next_batch(n_local_moe, cfg.n_expert, kNemoChonkPreloadBatch,
-                                             holds_all, is_resident, ids);
+    if (preload_cursor.has_remaining(n_local_moe, cfg.n_expert, holds_all, is_resident)) {
+        saved_layer = preload_cursor.layer;
+        saved_expert = preload_cursor.next_expert;
+        const int tier_cap = (host_tier_enabled_in_bank && host_tier && host_tier->has_layer(saved_layer))
+                                 ? host_tier->class_active_blocks(saved_layer)
+                                 : 0;
+        batch_sz = preload_batch_for_layer(
+            moe_slot_bytes, max_moe_slot_bytes, saved_layer, pcie_h2d_gbps,
+            host_tier_enabled_in_bank, cfg.n_expert, tier_cap);
+        mi = preload_cursor.next_batch(n_local_moe, cfg.n_expert, batch_sz,
+                                       holds_all, is_resident, ids);
+    }
+    auto pause_preload = [&](bool reset_cursor, int unbuilt_layer, bool needs_full_fit,
+                             size_t free_before_trim) {
+        if (reset_cursor) {
+            preload_cursor.reset();
+        } else {
+            preload_cursor.layer = saved_layer;
+            preload_cursor.next_expert = saved_expert;
+        }
+        // Use the lower of pre-trim and post-trim free bytes so a spike already reclaimed by
+        // trim_cuda_mempool() does not mask recovery behind the hysteresis floor.
+        const size_t free_after_trim = device_free_bytes();
+        local_preload_pending = false;
+        preload_paused = true;
+        preload_paused_free_b = std::min(free_before_trim, free_after_trim);
+        preload_paused_unbuilt_layer = unbuilt_layer;
+        preload_paused_needs_full_fit = needs_full_fit;
+        preload_last_retry = std::chrono::steady_clock::now();
+    };
     if (mi >= 0 && !ids.empty()) {
         // Plan unbuilt banks before calling prepare() so transient VRAM pressure lowering choose_cap(mi)
-        // below E (or below 32) pauses cleanly instead of building a stunted bank or throwing "active set exceeds slots".
+        // below E (or below batch size) pauses cleanly instead of building a stunted bank or throwing.
         NemoChonkSlotPlanGuard plan_guard(*bank, mi);
         if (!bank->bank_ready(mi) && plan_guard.cap < cfg.n_expert) {
             if (throw_on_error) {
                 throw std::runtime_error("nemochonk: insufficient VRAM to preload full bank on layer " +
                                          std::to_string(mi));
             }
+            const size_t free_before_trim = device_free_bytes();
             trim_cuda_mempool();
-            preload_cursor.layer = saved_layer;
-            preload_cursor.next_expert = saved_expert;
-            local_preload_pending = false;
-            preload_paused = true;
-            preload_paused_free_b = device_free_bytes();
+            pause_preload(/*reset_cursor=*/false, /*unbuilt_layer=*/mi,
+                          /*needs_full_fit=*/false, free_before_trim);
             std::fprintf(stderr, "nemochonk: background expert preload paused on layer %d "
                          "(planned %d/%d slots under VRAM pressure)\n",
                          mi, plan_guard.cap, cfg.n_expert);
@@ -927,12 +980,10 @@ void NemoChonkCuda::preload_full_banks_step_local(bool throw_on_error) {
                 throw;
             }
             // Resource pressure (OOM): restore cursor so a later regrow/free can retry, and pause preload.
+            const size_t free_before_trim = device_free_bytes();
             trim_cuda_mempool();
-            preload_cursor.layer = saved_layer;
-            preload_cursor.next_expert = saved_expert;
-            local_preload_pending = false;
-            preload_paused = true;
-            preload_paused_free_b = device_free_bytes();
+            pause_preload(/*reset_cursor=*/false, /*unbuilt_layer=*/-1,
+                          /*needs_full_fit=*/false, free_before_trim);
             std::fprintf(stderr, "nemochonk: background expert preload paused on layer %d: %s\n", mi, e.what());
             return;
         } catch (...) {
@@ -946,11 +997,10 @@ void NemoChonkCuda::preload_full_banks_step_local(bool throw_on_error) {
             // background preload so it never oscillates between evicting and reloading full banks.
             std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
             clear_bank_decode_graphs();
+            const size_t free_before_trim = device_free_bytes();
             trim_cuda_mempool();
-            preload_cursor.reset();
-            local_preload_pending = false;
-            preload_paused = true;
-            preload_paused_free_b = device_free_bytes();
+            pause_preload(/*reset_cursor=*/true, /*unbuilt_layer=*/-1,
+                          /*needs_full_fit=*/true, free_before_trim);
             if (!throw_on_error) {
                 std::fprintf(stderr, "nemochonk: background expert preload paused on layer %d (VRAM bank eviction)\n",
                              mi);
@@ -978,16 +1028,65 @@ void NemoChonkCuda::preload_full_banks_step_local(bool throw_on_error) {
     }
 }
 
-void NemoChonkCuda::maybe_retry_paused_preload() noexcept {
-    if (unusable.load(std::memory_order_acquire) || !preload_initialized) return;
+void NemoChonkCuda::maybe_retry_paused_preload_local(bool enforce_cooldown) noexcept {
+    if (unusable.load(std::memory_order_acquire) || !preload_initialized || !preload_paused || !bank) {
+        return;
+    }
     try {
-        if (preload_paused && bank) {
-            const NemoChonkScopedDevice dev_guard(owner_dev);
-            trim_cuda_mempool();
-            if (device_free_bytes() > preload_paused_free_b) {
-                refresh_preload_state_local(/*reset_cursor=*/true);
+        const auto now = std::chrono::steady_clock::now();
+        const bool has_last = preload_last_retry != std::chrono::steady_clock::time_point{};
+        const int64_t elapsed_ms = has_last
+            ? std::chrono::duration_cast<std::chrono::milliseconds>(now - preload_last_retry).count()
+            : 0;
+        if (enforce_cooldown && nemochonk_preload_cooldown_active(elapsed_ms, has_last)) return;
+        if (enforce_cooldown) preload_last_retry = now;
+        const NemoChonkScopedDevice dev_guard(owner_dev);
+        trim_cuda_mempool();
+        const size_t free_now = device_free_bytes();
+        // Bounded hysteresis floor (kExpertBankMaxPadding) avoids jitter churn without starving recovery
+        // after transient VRAM pressure clears; unbuilt-bank pauses re-check NemoChonkSlotPlanGuard
+        // and eviction pauses wait until all unbuilt eligible full banks fit together.
+        if (!nemochonk_preload_retry_ready(free_now, preload_paused_free_b,
+                                           kExpertBankMaxPadding)) {
+            return;
+        }
+        if (preload_paused_needs_full_fit && bank->stats().bank_drops == preload_seen_drops) {
+            const size_t max_sz = std::numeric_limits<size_t>::max();
+            size_t need_b = std::max(bank_keep_free, kNemoChonkMinDecodeReserve);
+            const size_t lazy_b = remaining_lazy_vram_pad();
+            need_b = lazy_b > max_sz - need_b ? max_sz : need_b + lazy_b;
+            for (int l = 0; l < n_local_moe; ++l) {
+                if (!preload_layer_eligible(l) || bank->bank_ready(l)) continue;
+                const size_t lb = moe_bank_bytes(l, cfg.n_expert);
+                const size_t pad = kExpertBankMaxPadding > max_sz - lb ? max_sz : lb + kExpertBankMaxPadding;
+                need_b = pad > max_sz - need_b ? max_sz : need_b + pad;
+            }
+            if (free_now < need_b) {
+                preload_paused_free_b = free_now;
+                return;
             }
         }
+        if (preload_paused_unbuilt_layer >= 0 &&
+            bank->stats().bank_drops == preload_seen_drops &&
+            !bank->bank_ready(preload_paused_unbuilt_layer) &&
+            preload_layer_eligible(preload_paused_unbuilt_layer)) {
+            const NemoChonkSlotPlanGuard plan_guard(*bank, preload_paused_unbuilt_layer);
+            if (plan_guard.cap < cfg.n_expert) {
+                preload_paused_free_b = free_now;
+                return;
+            }
+        }
+        refresh_preload_state_local(/*reset_cursor=*/true);
+    } catch (...) {
+        if (tp) fail();
+    }
+}
+
+void NemoChonkCuda::maybe_retry_paused_preload() noexcept {
+    if (unusable.load(std::memory_order_acquire) || !preload_initialized) return;
+    maybe_retry_paused_preload_local(/*enforce_cooldown=*/false);
+    if (unusable.load(std::memory_order_acquire)) return;
+    try {
         const bool any_more = tp_any_flag(has_actionable_idle_work(), /*throw_on_lost=*/false);
         cluster_preload_pending.store(any_more, std::memory_order_release);
     } catch (...) {
@@ -1015,6 +1114,18 @@ void NemoChonkCuda::finish_preload_for_prompt(size_t new_tokens) {
     }
     const bool any_more = tp_any_flag(has_actionable_idle_work(), /*throw_on_lost=*/true);
     cluster_preload_pending.store(any_more, std::memory_order_release);
+}
+
+void NemoChonkCuda::preload_during_decode_step() {
+    if (unusable.load(std::memory_order_acquire) || !preload_initialized) return;
+    const int max_slices = nemochonk_decode_preload_slices(
+        generated.size(), local_preload_pending, preload_paused);
+    for (int s = 0; s < max_slices && local_preload_pending && !preload_paused; ++s) {
+        preload_full_banks_step_local(/*throw_on_error=*/false);
+    }
+    if (!tp) {
+        cluster_preload_pending.store(has_actionable_idle_work(), std::memory_order_release);
+    }
 }
 
 void NemoChonkCuda::preload_full_banks() {

@@ -151,14 +151,35 @@ void test_slot_parse_and_parity() {
                                       64u);
     check(cpu::fitq2_slot_code(131072, 65536, huge_slot) == 0, "rejects > UINT32_MAX slot_bytes");
 
-    const uint8_t codes[3] = {3, 5, kFitqCodeFq6};
+    const uint8_t codes[] = {
+        kFitqCodeFq0p5, kFitqCodeFq0p75, kFitqCodeFq1, kFitqCodeFq1p25, kFitqCodeFq1p5,
+        kFitqCodeFq1p75, kFitqCodeFq2, kFitqCodeFq2p5, kFitqCodeFq3, kFitqCodeFq3p5,
+        kFitqCodeFq4, kFitqCodeFq4p5, kFitqCodeFq5, kFitqCodeFq5p5, kFitqCodeFq6,
+    };
     for (uint8_t code : codes) {
         for (int rot_out = 0; rot_out <= 1; ++rot_out) {
             constexpr int rows = 384, cols = 256;
             auto slot = make_v2_slot(code, rows, cols, rot_out != 0, 100u + uint32_t(code * 17 + rot_out));
-            check(cpu::fitq2_slot_code(rows, cols, slot.size()) == code, "fitq2_slot_code matches");
+            check(cpu::fitq2_slot_size_ok(rows, cols, slot.size()), "fitq2_slot_size_ok accepts valid slot");
             cpu::Fitq2SlotView vw{};
             check(cpu::fitq2_slot_parse(slot.data(), slot.size(), rows, cols, vw), "fitq2_slot_parse valid");
+            check(vw.hdr.code == code, "fitq2_slot_parse preserves hdr.code");
+
+            // Also verify mixed-code padded slots (narrower code padded to widest layer slot, e.g. fq2p5 in fq3p5 bank).
+            if (code == kFitqCodeFq2p5 || code == kFitqCodeFq1p5) {
+                const size_t wide_b = make_v2_slot(kFitqCodeFq3p5, rows, cols, true, 777u).size();
+                if (wide_b > slot.size()) {
+                    std::vector<char> padded(wide_b, 0);
+                    std::memcpy(padded.data(), slot.data(), slot.size());
+                    FitqMat ph{};
+                    std::memcpy(&ph, padded.data(), sizeof(ph));
+                    ph.slot_bytes = uint32_t(wide_b);
+                    std::memcpy(padded.data(), &ph, sizeof(ph));
+                    cpu::Fitq2SlotView pvw{};
+                    check(cpu::fitq2_slot_parse(padded.data(), padded.size(), rows, cols, pvw) && pvw.hdr.code == code,
+                          "fitq2_slot_parse accepts mixed-code padded slot");
+                }
+            }
 
             // Negative header & alignment checks
             cpu::Fitq2SlotView bad_vw{};
@@ -357,6 +378,8 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
     run_case(3, true, F_pruned, false);
     run_case(3, false, F_pruned, false);
     run_case(3, true, F_pruned, true);
+    run_case(kFitqCodeFq2p5, true, F_pruned, true);
+    run_case(kFitqCodeFq1p75, true, F_pruned, true);
     run_case(5, true, F_pruned, false);
     run_case(kFitqCodeFq6, false, F_pruned, false);
 
@@ -1052,6 +1075,48 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
                               8u * size_t(Hw2) * sizeof(uint16_t)) == 0,
                   "wide-F het10 unsplit experts (ns==1 bypass) match 1t bitwise");
         }
+
+        // Wide-H SwiGLU (DS41-proportioned H=2048 -> h_blks=16 >= 2*8, F=1152 -> f_blks=9):
+        // exercises split_gu Stage 1 (ne=1,2,4), Stage 3 Grid2D (ne=1,2), and Stage 3 pure NBand1D (ne=3,4,6,8).
+        {
+            constexpr int Hd = 2048, Fd = 1152, NEd = 8, NTd = 2;
+            std::vector<std::vector<char>> dexps(static_cast<size_t>(NEd));
+            size_t dg_b = 0, du_b = 0, dd_b = 0;
+            for (int e = 0; e < NEd; ++e) {
+                auto g = make_v2_slot(kFitqCodeFq2p5, Fd, Hd, true, 9800u + uint32_t(e * 3));
+                auto u = make_v2_slot(kFitqCodeFq3, Fd, Hd, true, 9801u + uint32_t(e * 3));
+                auto d = make_v2_slot(kFitqCodeFq3p5, Hd, Fd, true, 9802u + uint32_t(e * 3));
+                dg_b = g.size(); du_b = u.size(); dd_b = d.size();
+                dexps[size_t(e)].resize(dg_b + du_b + dd_b);
+                std::memcpy(dexps[size_t(e)].data(), g.data(), dg_b);
+                std::memcpy(dexps[size_t(e)].data() + dg_b, u.data(), du_b);
+                std::memcpy(dexps[size_t(e)].data() + dg_b + du_b, d.data(), dd_b);
+            }
+            HostTierCpuLayerDesc dds{};
+            dds.gate_type = dds.up_type = dds.down_type = GGML_FITQ2_EXPS;
+            dds.piece[0] = dg_b; dds.piece[2] = du_b; dds.piece[4] = dd_b;
+            dds.activation = HostTierMoeAct::SwiGLU;
+            dds.swiglu_limit = 7.0f;
+            dds.ff = Fd;
+            std::vector<float> xd(size_t(NTd) * size_t(Hd));
+            for (size_t i = 0; i < xd.size(); ++i) xd[i] = std::cos(float(i) * 0.013f) * 0.4f;
+            HostTierCpuExec ed1(Hd, Fd, 1), ed16(Hd, Fd, 16);
+            for (int ne_d : {1, 2, 3, 4, 5, 6, 8}) {
+                std::vector<HostTierCpuAssignment> ad;
+                for (int e = 0; e < ne_d; ++e) ad.push_back({e % NTd, e, e, dexps[size_t(e)].data()});
+                std::vector<uint16_t> y1(size_t(ne_d) * size_t(Hd), 0u), y16a(size_t(ne_d) * size_t(Hd), 1u),
+                    y16b(size_t(ne_d) * size_t(Hd), 2u);
+                ed1.run(dds, xd.data(), NTd, ad.data(), ne_d, y1.data());
+                ed16.run(dds, xd.data(), NTd, ad.data(), ne_d, y16a.data());
+                ed16.run(dds, xd.data(), NTd, ad.data(), ne_d, y16b.data());
+                check(y16a == y16b, "DS41-shaped wide-H SwiGLU 16t is bit-deterministic");
+                if (!cpu::fitq2_cpu_fast()) {
+                    check(y1 == y16a, "scalar DS41-shaped wide-H SwiGLU matches 1t bitwise");
+                } else {
+                    check(max_bf16_ulp(y1, y16a) <= 1, "DS41-shaped wide-H SwiGLU matches 1t <= 1 BF16 ULP");
+                }
+            }
+        }
         std::printf("  shared in_signs + wide-K/F + ne=10/12/17/18/20/26 prop/fused + >512/sparse async: OK\n");
     }
 }
@@ -1102,6 +1167,89 @@ void bench_422b_expert_latency() {
                 csp.s1_up_ms, csp.s3_dn_ms);
 }
 
+void bench_ds41_all_codes() {
+    // DS41-Flash routed expert shape (H=5120, F=2304, SwiGLU) across all 15 FITQ 2.0 packed codes + ne=1..8 sweep.
+    constexpr int H = 5120, F = 2304;
+    const int nt = HostTierCpuExec::default_threads();
+    HostTierCpuExec exec(H, F, nt);
+    const double ddr = exec.measure_ddr_gbps();
+    std::printf("  -- bench DS41 SwiGLU expert (H=%d, F=%d, %d threads, DDR=%.1f GB/s) --\n", H, F, nt, ddr);
+    const uint8_t codes[] = {
+        kFitqCodeFq0p5,  kFitqCodeFq0p75, kFitqCodeFq1,   kFitqCodeFq1p25, kFitqCodeFq1p5,
+        kFitqCodeFq1p75, kFitqCodeFq2,    kFitqCodeFq2p5, kFitqCodeFq3,    kFitqCodeFq3p5,
+        kFitqCodeFq4,    kFitqCodeFq4p5,  kFitqCodeFq5,   kFitqCodeFq5p5,  kFitqCodeFq6,
+    };
+    const char * names[] = {
+        "fq0p5",  "fq0p75", "fq1",   "fq1p25", "fq1p5",
+        "fq1p75", "fq2",    "fq2p5", "fq3",    "fq3p5",
+        "fq4",    "fq4p5",  "fq5",   "fq5p5",  "fq6",
+    };
+    for (size_t i = 0; i < sizeof(codes); ++i) {
+        const uint8_t code = codes[i];
+        const size_t g_b = make_v2_slot(code, F, H, true, 900u + uint32_t(code)).size();
+        const size_t u_b = g_b;
+        const size_t d_b = make_v2_slot(code, H, F, true, 950u + uint32_t(code)).size();
+        HostTierCpuLayerDesc desc{};
+        desc.gate_type = GGML_FITQ2_EXPS;
+        desc.up_type = GGML_FITQ2_EXPS;
+        desc.down_type = GGML_FITQ2_EXPS;
+        desc.piece[0] = g_b;
+        desc.piece[2] = u_b;
+        desc.piece[4] = d_b;
+        desc.activation = HostTierMoeAct::SwiGLU;
+        desc.ff = F;
+        const auto cal = exec.calibrate(desc);
+        const double mb = double(g_b + u_b + d_b) / 1e6;
+        const double m1 = cal.estimate_ms(1), m4 = cal.estimate_ms(4);
+        std::printf("    %-6s (code=%2u, %5.2f MB): cold-RAM m1=%.3f ms (%5.1f GB/s), m4=%.3f ms (%5.1f GB/s)\n",
+                    names[i], unsigned(code), mb, m1, mb / std::max(m1, 1e-6), m4, mb / std::max(m4, 1e-6));
+    }
+    // Cold-RAM ne=1..8 sweep on DS41 fq2p5 (representative 2.60bpw decode/verify expert).
+    const size_t g_b = make_v2_slot(kFitqCodeFq2p5, F, H, true, 991).size();
+    const size_t d_b = make_v2_slot(kFitqCodeFq2p5, H, F, true, 992).size();
+    const size_t tot_b = 2u * g_b + d_b;
+    const int n_ring = std::max(24, int(((size_t(192) << 20) + tot_b - 1u) / tot_b));
+    std::vector<char> ring(size_t(n_ring) * tot_b, 0);
+    for (int i = 0; i < n_ring; ++i) {
+        char * dst = ring.data() + size_t(i) * tot_b;
+        cpu::fitq2_seed_cal_slot(dst, g_b, F, H, i * 3 + 1);
+        cpu::fitq2_seed_cal_slot(dst + g_b, g_b, F, H, i * 3 + 2);
+        cpu::fitq2_seed_cal_slot(dst + 2u * g_b, d_b, H, F, i * 3 + 3);
+    }
+    HostTierCpuLayerDesc desc{};
+    desc.gate_type = desc.up_type = desc.down_type = GGML_FITQ2_EXPS;
+    desc.piece[0] = g_b; desc.piece[2] = g_b; desc.piece[4] = d_b;
+    desc.activation = HostTierMoeAct::SwiGLU;
+    desc.ff = F;
+    std::vector<float> x(size_t(H), 0.125f);
+    std::vector<uint16_t> y(size_t(8) * size_t(H), 0);
+    std::printf("  -- DS41 H=%d F=%d fq2p5 (%.2f MB/exp) cold-RAM ne=1..8 sweep --\n", H, F, double(tot_b) / 1e6);
+    int cur = 0;
+    for (int ne : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        double samples[9];
+        HostTierCpuExec::StageProf sp{};
+        exec.set_stage_prof(&sp);
+        for (int it = 0; it < 11; ++it) {
+            HostTierCpuAssignment asgs[8];
+            for (int e = 0; e < ne; ++e) {
+                const int rid = (cur++) % n_ring;
+                asgs[e] = {0, e, rid, ring.data() + size_t(rid) * tot_b};
+            }
+            if (it == 2) sp = {};
+            const auto t0 = std::chrono::steady_clock::now();
+            exec.run(desc, x.data(), 1, asgs, ne, y.data());
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (it >= 2) samples[it - 2] = ms;
+        }
+        exec.set_stage_prof(nullptr);
+        std::sort(samples, samples + 9);
+        const double med = samples[4];
+        const double tot_mb = double(ne) * double(tot_b) / 1e6;
+        std::printf("    ne=%d: med=%.3f ms (%.3f ms/exp, %5.1f GB/s) [up=%.2fms dn=%.2fms]\n",
+                    ne, med, med / double(ne), tot_mb / std::max(med, 1e-6), sp.s1_up_ms / 9.0, sp.s3_dn_ms / 9.0);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) try {
@@ -1112,7 +1260,10 @@ int main(int argc, char ** argv) try {
     test_quantize_edge_cases();
     test_slot_parse_and_parity();
     test_host_tier_cpu_exec_fitq2_and_hetero_ff();
-    if (do_bench) bench_422b_expert_latency();
+    if (do_bench) {
+        bench_422b_expert_latency();
+        bench_ds41_all_codes();
+    }
     std::printf("cpu-fitq2: ALL PASSED\n");
     return 0;
 } catch (const std::exception & e) {
