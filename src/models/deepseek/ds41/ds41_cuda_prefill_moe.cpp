@@ -752,7 +752,9 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
     cpu_lane.start(e, local_layer, n_tokens, pf_cpu_th, pf, xh_d2h_pending);
 
     // At most one ReadIntoJob flies at a time, always for wave `nvme_wi`.
-    size_t scr_at = 0, nvme_wi = 0;
+    const size_t n_scr_waves = scr_half > 0 ? (scr_cold_ids.size() + size_t(scr_half) - 1u) / size_t(scr_half) : 0u;
+    const std::vector<uint8_t> wave_plan = ds41_plan_pipe_waves(nvme_waves.size(), n_scr_waves);
+    size_t scr_at = 0, nvme_wi = 0, plan_i = 0;
     auto maybe_launch_next_nvme = [&]() {
         if (read_guard.job.active || nvme_wi >= nvme_waves.size()) return;
         if (ready_nvme.active() && ready_nvme.slot == nvme_waves[nvme_wi].slot) return;
@@ -760,9 +762,8 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
     };
     auto stage_ready = [&]() -> bool {
         if (ready_nvme.active()) return true;
-        if (scr_at < scr_cold_ids.size()) return true;
-        if (nvme_wi >= nvme_waves.size()) return true;
-        return read_guard.job.active && e.bank->host_tier_read_into_done(read_guard.job);
+        if (plan_i >= wave_plan.size()) return true;
+        return wave_plan[plan_i] == 0u;
     };
 
     using PipeWave = ExpertWave<MixedExpertCache>;
@@ -790,10 +791,9 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
     StagedWaves<MixedExpertCache, PipeWave> waves(*e.bank, [&](int grp) -> std::optional<PipeWave> {
         if (ready_nvme.active()) return drain_ready_nvme_slice(grp);
         maybe_launch_next_nvme();
-        if (scr_at >= scr_cold_ids.size() && nvme_wi >= nvme_waves.size()) return std::nullopt;
-        const bool nvme_ready = nvme_wi < nvme_waves.size() && read_guard.job.active &&
-                                e.bank->host_tier_read_into_done(read_guard.job);
-        if (nvme_wi < nvme_waves.size() && (scr_at >= scr_cold_ids.size() || nvme_ready)) {
+        if (plan_i >= wave_plan.size()) return std::nullopt;
+        const bool take_nvme = (wave_plan[plan_i++] != 0u);
+        if (take_nvme) {
             const auto &ws = nvme_waves[nvme_wi++];
             if (!read_guard.job.async_active && !read_guard.job.miss_pos.empty()) {
                 nvme_engram_pause.pause(e.engram_prefetch.get());
@@ -1087,6 +1087,7 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
     const bool want_cpu_pf_xh = ds41_want_prefill_cpu_lane(e, local_layer, n_tokens, allow_cpu_lane, layer_borrowed);
 
     ds41_check(cudaEventSynchronize(e.route_ev.get()), "waiting for layer-major routed experts");
+    if (e.bank) e.bank->det_tick();
     e.lap(Ds41Prof::route);
 
     const int tail_start = route_tail_start(n_tokens, K);

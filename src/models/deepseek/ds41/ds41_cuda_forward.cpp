@@ -1023,6 +1023,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
             shared_output = shared;
         }
         ds41_check(cudaEventSynchronize(route_ev.get()), "waiting for routed experts");
+        if (bank) bank->det_tick();
         lap(Ds41Prof::route);
 
         const std::vector<int> req_ids(pinned_experts, pinned_experts + K);
@@ -1096,6 +1097,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
         return;
     }
     common::f32_to_half(x, expert_input, n * H, s());
+    if (bank) bank->det_tick();
     const int local_layer = layer - lo;
     const size_t total_asg = size_t(n) * size_t(K);
     const bool use_pinned_route = pinned_experts && size_t(n) <= size_t(std::max(chunk, kDs41VerifyMax));
@@ -1692,6 +1694,7 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
 
     const float *shared_output = cfg.n_expert_shared ? shared : nullptr;
     ds41_check(cudaEventSynchronize(route_ev.get()), "waiting for routed experts");
+    if (bank) bank->det_tick();
     const std::vector<int> req_ids(pinned_experts, pinned_experts + K);
     if (run_moe_cpu_lane(local_layer, layer, 1, expert_input, req_ids, limit, shared_output,
                          /*defer_heat=*/false, /*do_hc_post=*/true, copy_cpu_x)) {
