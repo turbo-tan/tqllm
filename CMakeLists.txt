@@ -661,7 +661,7 @@ if(TQLLM_CUDA)
     src/models/qwen/qwen35/qwen35_state.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp
     src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp
     src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
-    src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp
+    src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp src/experts/mixed_expert_cache_tier.cpp
     src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp $<TARGET_OBJECTS:tqllm-cpu-x3-host>
     src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/cpu_fitq2.cpp $<TARGET_OBJECTS:tqllm-host-tier-exec-host> src/experts/host_tier_speeds.cpp
     src/experts/moe_cpu_pool.cpp

@@ -145,9 +145,16 @@ public:
     }
     int class_active_blocks(int layer) const {
         if (!has_expert_classes_) return cls(layer).index.active();
-        int m = std::numeric_limits<int>::max();
-        for (int ci : layer_cls(layer)) m = std::min(m, classes_[size_t(ci)]->index.active());
-        return m == std::numeric_limits<int>::max() ? 0 : m;
+        int sum_active = 0;
+        int cap = std::numeric_limits<int>::max();
+        for (int ci : layer_cls(layer)) {
+            const int act = classes_[size_t(ci)]->index.active();
+            const int cnt = layer_class_counts_[size_t(layer)][size_t(ci)];
+            sum_active += act;
+            // A class whose pool already holds every expert of `layer` in that class cannot exhaust on `layer`.
+            if (act < cnt) cap = std::min(cap, act);
+        }
+        return std::min(sum_active, cap);
     }
     int chunks() const { return int(chunk_mem_.size()); }
     size_t chunk_bytes() const { return chunk_bytes_; }
@@ -252,20 +259,51 @@ public:
     }
     // the smallest base memory that holds a whole layer of every size class: with less, one layer call can miss more experts
     // than its class has blocks
-    static size_t least_bytes(const std::vector<size_t> & layer_bytes, int experts) {
-        const auto ec = host_tier_build_expert_classes(int(layer_bytes.size()), experts, layer_bytes);
-        return std::accumulate(ec.sizes.begin(), ec.sizes.end(), size_t(0)) * size_t(std::max(0, experts));
+    static size_t least_bytes(const std::vector<size_t> & layer_bytes, int experts,
+                              const std::vector<std::shared_ptr<const SizedSlots>> & layer_sized = {},
+                              double max_class_ratio = 1.0) {
+        const auto ec = host_tier_build_expert_classes(int(layer_bytes.size()), experts, layer_bytes,
+                                                       layer_sized, max_class_ratio);
+        if (!ec.per_expert)
+            return std::accumulate(ec.sizes.begin(), ec.sizes.end(), size_t(0)) * size_t(std::max(0, experts));
+        size_t sum = 0;
+        for (size_t k = 0; k < ec.sizes.size(); ++k) {
+            int max_cnt = 0;
+            for (size_t l = 0; l < ec.layer_class_counts.size(); ++l)
+                max_cnt = std::max(max_cnt, ec.layer_class_counts[l][k]);
+            sum += ec.sizes[k] * size_t(max_cnt);
+        }
+        return sum;
     }
     // Base byte size adjusted (at most to `max_base_bytes`) to absorb multi-class chunk packing slack when
     // base + `target_chunks` chunks intend to hold every expert of every size class.
     static size_t full_base_bytes(const std::vector<size_t> & layer_bytes, size_t base_bytes, size_t max_base_bytes,
-                                  size_t chunk_bytes, int target_chunks, int experts, double max_class_ratio = 1.0) {
-        const auto ec = host_tier_build_expert_classes(int(layer_bytes.size()), experts, layer_bytes, {}, max_class_ratio);
-        return host_tier_full_base_bytes(base_bytes, max_base_bytes, chunk_bytes, target_chunks, ec.sizes, ec.layer_counts, experts);
+                                  size_t chunk_bytes, int target_chunks, int experts, double max_class_ratio = 1.0,
+                                  const std::vector<std::shared_ptr<const SizedSlots>> & layer_sized = {}) {
+        const auto ec = host_tier_build_expert_classes(int(layer_bytes.size()), experts, layer_bytes,
+                                                       layer_sized, max_class_ratio);
+        if (ec.per_expert) {
+            int base_floor = experts;
+            if (!ec.expert_counts.empty())
+                base_floor = int(std::min<size_t>(size_t(experts), *std::min_element(ec.expert_counts.begin(), ec.expert_counts.end())));
+            return host_tier_full_base_bytes(base_bytes, max_base_bytes, chunk_bytes, target_chunks,
+                                             ec.sizes, ec.expert_counts, 1, base_floor);
+        }
+        return host_tier_full_base_bytes(base_bytes, max_base_bytes, chunk_bytes, target_chunks,
+                                         ec.sizes, ec.layer_counts, experts);
     }
     // Backing slot stride of `layer`'s widest size class (>= layer_bytes(layer) when classes are coalesced).
     size_t block_bytes(int layer) const { return cls(layer).bytes; }
     size_t block_bytes(int layer, int expert) const { return cls_exp(layer, expert).bytes; }
+    // Total backing bytes needed by `layer` across its size classes in this tier.
+    size_t layer_backing_bytes(int layer) const {
+        if (!has_layer(layer)) return 0;
+        if (!has_expert_classes_) return cls(layer).bytes * size_t(experts_);
+        size_t sum = 0;
+        for (int ci : layer_cls(layer))
+            sum += classes_[size_t(ci)]->bytes * size_t(layer_class_counts_[size_t(layer)][size_t(ci)]);
+        return sum;
+    }
     size_t expert_payload_bytes(int layer, int expert) const { return payload_bytes(layer, expert); }
     // Exact expert payload byte size of `layer` (widest slot when per-expert classes active; matches MixedExpertCache::expert_bytes).
     size_t layer_bytes(int layer) const { (void) cls(layer); return layer_bytes_[size_t(layer)]; }

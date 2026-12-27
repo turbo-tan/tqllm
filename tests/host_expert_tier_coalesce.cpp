@@ -444,6 +444,51 @@ static void test_per_expert_sized_classes() {
     require(d1 == c1.data() && tier.attached_chunks() == 1, "detach works with per-expert classes");
     tier.attach(1, d1);
     require(tier.attached_chunks() == 2, "re-attach works with per-expert classes");
+
+    // 6) Exact per-expert backing bytes, least_bytes / full_base_bytes with layer_sized,
+    //    sized_slot_compact_plane, host_tier_elastic_meta_chunks, and outlier-safe class_active_blocks.
+    const size_t expect_l0_b = 8u * 6144u + 8u * 4096u + 8u * 2048u;
+    const size_t expect_l1_b = 12u * 4096u + 12u * 2048u;
+    require(tier.layer_backing_bytes(0) == expect_l0_b && tier.layer_backing_bytes(1) == expect_l1_b,
+            "layer_backing_bytes returns exact sum across per-expert classes");
+    require(HostExpertTier::least_bytes(layer_bytes, kExp, layer_sized) == (8u * 6144u + 12u * 4096u + 12u * 2048u),
+            "least_bytes with layer_sized sums max per-layer class counts");
+    const size_t fbb = HostExpertTier::full_base_bytes(
+        layer_bytes, kChunk, 3u * kChunk, kChunk, 2, kExp, 1.0, layer_sized);
+    require(fbb >= kChunk && fbb <= 3u * kChunk, "full_base_bytes accepts layer_sized");
+    size_t po = 0, pb = 0;
+    tqllm::sized_slot_compact_plane(layer_sized[0].get(), 10, 2, 999u, 888u, po, pb);
+    require(po == 1536u + 1536u && pb == 1024u, "sized_slot_compact_plane computes exact compact offset/bytes");
+    tqllm::sized_slot_compact_plane(nullptr, 10, 2, 999u, 888u, po, pb);
+    require(po == 999u && pb == 888u, "sized_slot_compact_plane falls back to uniform defaults when null");
+    require(tqllm::host_tier_elastic_meta_chunks(40, 2, 2, kChunk, 10, layer_bytes, 1000) == 60 &&
+            tqllm::host_tier_elastic_meta_chunks(40, 1, 1, kChunk, 10, layer_bytes, 1000) == 40,
+            "host_tier_elastic_meta_chunks adds +50% multi-GPU headroom");
+
+    // Saturated small outlier class (cnt=2, active >= 2) must not throttle class_active_blocks(layer),
+    // while an unsaturated outlier class (active=1 < cnt=2) must still bound class_active_blocks safely.
+    {
+        constexpr int kOutE = 64;
+        std::vector<tqllm::SizedSlots::Size> so;
+        for (int e = 0; e < kOutE; ++e) {
+            const uint32_t b = (e < 2) ? 8192u : 2048u;
+            so.push_back({0u, b, 0u});
+        }
+        const std::vector<std::shared_ptr<const tqllm::SizedSlots>> osz{
+            std::make_shared<const tqllm::SizedSlots>(so, 2),
+        };
+        const size_t oc_b = 65536u;  // 1 block of 8192 + 28 blocks of 2048 per chunk
+        std::vector<char> m0(oc_b, 0), m1(oc_b, 0);
+        HostExpertTier ot(1, kOutE, {8192u}, nullptr, 0,
+                          [](int, int, char * dst) { std::memset(dst, 0, 2048u); },
+                          1, oc_b, 2, 0, {}, 1.0, 2, osz);
+        ot.attach(0, m0.data());
+        require(ot.class_active_blocks(0) == 1,
+                "unsaturated small outlier class (1/2 experts covered) still bounds class_active_blocks safely");
+        ot.attach(1, m1.data());
+        require(ot.class_active_blocks(0) == 56,
+                "saturated small outlier class (2/2 experts covered) does not throttle class_active_blocks");
+    }
 }
 
 int main() {

@@ -457,17 +457,18 @@ inline std::vector<int> host_tier_plan_chunk_blocks(size_t chunk_bytes, const st
 // every size class reaches 100% expert coverage instead of leaving a handful of experts uncached.
 inline size_t host_tier_full_base_bytes(size_t base_bytes, size_t max_base_bytes, size_t chunk_bytes, int target_chunks,
                                         const std::vector<size_t> & sizes, const std::vector<size_t> & counts,
-                                        int experts) {
+                                        int experts, int base_floor_override = -1) {
     if (!chunk_bytes || target_chunks <= 0 || sizes.size() <= 1 || sizes.size() != counts.size() || experts <= 0 ||
         max_base_bytes <= base_bytes) {
         return base_bytes;
     }
+    const int base_floor = base_floor_override >= 0 ? base_floor_override : experts;
     const size_t max_sz = std::numeric_limits<size_t>::max();
     const size_t cap = std::min(max_base_bytes, base_bytes <= max_sz - chunk_bytes
                                                     ? base_bytes + chunk_bytes
                                                     : max_base_bytes);
     auto shortage = [&](size_t b, size_t & miss) -> bool {
-        const auto bb = host_tier_base_class_blocks(b, sizes, counts, experts);
+        const auto bb = host_tier_base_class_blocks(b, sizes, counts, base_floor);
         const auto cb = host_tier_plan_chunk_blocks(chunk_bytes, sizes, counts, bb, experts, target_chunks);
         miss = 0;
         for (size_t k = 0; k < sizes.size(); ++k) {
@@ -718,6 +719,25 @@ inline std::vector<size_t> host_tier_expert_class_weights(
         }
     }
     return w;
+}
+
+// Multi-GPU single-host elastic chunk metadata headroom (+50%, capped at full rank coverage) so
+// closed-loop cross-rank rebalancing can shift chunks between ranks without growing pinned RAM.
+inline int host_tier_elastic_meta_chunks(int elastic_chunks, int local_ranks, int world_ranks,
+                                         size_t chunk_bytes, int blocks_per_chunk,
+                                         const std::vector<size_t> & layer_bytes, int experts_per_layer) noexcept {
+    if (elastic_chunks <= 0 || local_ranks <= 1 || local_ranks != world_ranks || !chunk_bytes || experts_per_layer <= 0)
+        return elastic_chunks;
+    const size_t bpc = size_t(std::max(1, blocks_per_chunk));
+    size_t total_blocks = 0;
+    for (size_t sb : layer_bytes) {
+        if (sb) total_blocks += size_t(experts_per_layer);
+    }
+    if (!total_blocks) return elastic_chunks;
+    const size_t full_chunks = (total_blocks + bpc - 1u) / bpc;
+    const int full_i = int(std::min<size_t>(full_chunks, size_t(std::numeric_limits<int>::max())));
+    const int grown = std::min(full_i, (elastic_chunks * 3) / 2);
+    return std::max(elastic_chunks, grown);
 }
 
 }  // namespace tqllm

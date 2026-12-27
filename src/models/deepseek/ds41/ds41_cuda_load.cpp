@@ -11,6 +11,7 @@
 #include "device_free_cuda.hpp"
 #include "expert_bank_plan.hpp"
 #include "host_pinned_chunk_cuda.hpp"
+#include "host_tier_attach.hpp"
 #include "host_tier_speeds.hpp"
 #include "os_file.hpp"
 #include "quant_kernels.cuh"
@@ -1068,12 +1069,10 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             const int gu_parts = 2 * per_proj_parts;
             if (part_idx < gu_parts && lp[0].read_pair_slice_part &&
                 lp[0].direct_slice_ok(tiled) && lp[1].direct_slice_ok(tiled)) {
-                size_t off0 = lp[0].dst_off, b0 = lp[0].stride, off1 = lp[1].dst_off, b1 = lp[1].stride;
-                if (const auto &sz = (*sized_copy)[size_t(l)]) {
-                    const auto &es = sz->of(expert);
-                    off0 = 0u; b0 = size_t(es[0]);
-                    off1 = b0; b1 = size_t(es[1]);
-                }
+                size_t off0 = 0, b0 = 0, off1 = 0, b1 = 0;
+                const SizedSlots * sz = (*sized_copy)[size_t(l)].get();
+                sized_slot_compact_plane(sz, expert, 0, lp[0].dst_off, lp[0].stride, off0, b0);
+                sized_slot_compact_plane(sz, expert, 1, lp[1].dst_off, lp[1].stride, off1, b1);
                 lp[0].read_pair_slice_part(uint64_t(expert), part_idx, gu_parts,
                                            dst + off0, b0, dst + off1, b1, drop_pages);
                 return;
@@ -1081,13 +1080,9 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             const int p = part_idx / per_proj_parts;
             const int slice_idx = part_idx % per_proj_parts;
             const auto &pr = lp[size_t(p)];
-            size_t dst_off = pr.dst_off;
-            size_t dst_b = pr.stride;
-            if (const auto &sz = (*sized_copy)[size_t(l)]) {
-                const auto &es = sz->of(expert);
-                dst_off = (p > 0 ? size_t(es[0]) : 0u) + (p > 1 ? size_t(es[1]) : 0u);
-                dst_b = size_t(es[size_t(p)]);
-            }
+            size_t dst_off = 0, dst_b = 0;
+            sized_slot_compact_plane((*sized_copy)[size_t(l)].get(), expert, p,
+                                     pr.dst_off, pr.stride, dst_off, dst_b);
             char *dst_p = dst + dst_off;
             char *dst_aux = pr.aux_stride ? (dst_p + dst_b) : nullptr;
             const bool direct_ok = pr.direct_slice_ok(tiled);
@@ -1342,42 +1337,21 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
                                       ? (unbuilt_bank_b + kDs41MinDecodeReserve)
                                       : std::numeric_limits<size_t>::max();
         vram_floor_b = vram_floor;
-        const size_t total_b = host_ram_bytes();
-        int added = 0;
-        for (int k = 0; k < cap_chunks && added < target_add; ++k) {
-            if (host_tier->attached(k)) continue;
-            const uint64_t cur_a = avail_now();
-            if (cur_a < chunk_b || cur_a - chunk_b < fit_need) {
-                ram_stopped = true;
-                break;
-            }
-            const size_t cur_vram = device_free_bytes();
-            if (cur_vram <= vram_floor) {
-                vram_stopped = true;
-                stop_free_vram_b = cur_vram;
-                break;
-            }
-            char *m = alloc_host_tier_chunk(k, host_tier->chunk_bytes(), size_t(fit_need),
-                                            /*allow_thp=*/first_fit, size_t(cur_a), total_b);
-            if (!m) {
-                alloc_failed = true;
-                break;
-            }
-            try {
-                host_tier->attach(k, m);
-            } catch (...) {
-                free_host_tier_chunk(k, m);
-                throw;
-            }
-            ++added;
-        }
+        const HostTierAttachOutcome att = host_tier_attach_chunks_loop(
+            *host_tier, host_tier_chunks, cap_chunks, target_add,
+            size_t(fit_need), vram_floor, size_t(fit_need), /*allow_thp=*/first_fit);
+        ram_stopped = att.ram_stopped;
+        vram_stopped = att.vram_stopped;
+        alloc_failed = att.alloc_failed;
+        stop_free_vram_b = att.stop_free_vram_b;
         now = host_tier->attached_chunks();
     }
     const size_t min_class_blocks = size_t(std::max(32, 4 * cfg.n_experts_used));
     bool class_ok = now >= host_tier_min_viable_chunks && size_t(host_tier->blocks()) >= host_tier_min_blocks;
     for (size_t ll = 0; ll < layer_tier_per_chunk.size() && class_ok; ++ll) {
         if (!layer_slot_bytes[ll]) continue;
-        if (size_t(now) * size_t(layer_tier_per_chunk[ll]) < min_class_blocks) class_ok = false;
+        if (!host_tier->has_layer(int(ll)) || host_tier->class_active_blocks(int(ll)) < int(min_class_blocks))
+            class_ok = false;
     }
     if (!class_ok) {
         for (int k = host_tier->chunks() - 1; k >= 0; --k)
