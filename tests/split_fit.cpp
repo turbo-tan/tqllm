@@ -235,18 +235,6 @@ int main() {
         check(w.find("48.0 GiB") != std::string::npos && w.find("49152") != std::string::npos && w.find("smaller --context") != std::string::npos &&
               ws.find("smaller --context") == std::string::npos && ws.find("lower -fitc") != std::string::npos, "the warning: what, cost, what to do");
     }
-    {   // fit_ctx_from_headroom math
-        constexpr uint64_t kv_pp = 100ull << 10;
-        check(tqllm::fit_ctx_from_headroom(65536, 100, 100, 0) == 0, "zero kv_per_pos -> unknown");
-        check(tqllm::fit_ctx_from_headroom(65536, 5000ull << 20, (5000ull << 20) + 8192ull * kv_pp, kv_pp) == 57344,
-              "exact deficit trim aligns to 57344");
-        check(tqllm::fit_ctx_from_headroom(57344, (5000ull << 20) + 512ull * kv_pp, 5000ull << 20, kv_pp) == 57344,
-              "surplus below kAlign keeps 57344");
-        check(tqllm::fit_ctx_from_headroom(53248, (5000ull << 20) + 4096ull * kv_pp, 5000ull << 20, kv_pp) == 57344,
-              "surplus >= kAlign steps up to 57344");
-        check(tqllm::fit_ctx_from_headroom(65536, 100ull << 20, 10000ull << 20, kv_pp) == 1u,
-              "huge deficit returns below-kAlign sentinel 1");
-    }
     {   // Measured tier_fit_ctx cuts 6-7 binary search loads to 2 loads while preserving passed_over()
         auto run_hinted = [&](uint32_t asked, uint32_t min_ctx, uint32_t tier_max, uint32_t no_tier_max, uint32_t first_ctx = 0) {
             tqllm::SplitFit f(asked, min_ctx, margin);
@@ -302,7 +290,7 @@ int main() {
             const uint64_t gik = (uint64_t(c) * row_ik + gran - 1u) / gran;
             return n_attn * (gk + gv + gik) * gran + idx_rows * uint64_t(c) * 4u;
         };
-        auto run_vmm = [&](uint32_t asked, uint32_t min_ctx, uint64_t tier_kv_budget, uint64_t no_tier_kv_budget, bool exact_kv) {
+        auto run_vmm = [&](uint32_t asked, uint32_t min_ctx, uint64_t tier_kv_budget, uint64_t no_tier_kv_budget) {
             tqllm::SplitFit f(asked, min_ctx, margin);
             uint32_t ctx = asked;
             int loads = 0;
@@ -315,15 +303,8 @@ int main() {
                 const uint64_t kv = vmm_kv_bytes(ctx);
                 const bool ok_tier = tier_kv_budget >= kv;
                 const bool ok_any = no_tier_kv_budget >= kv;
-                uint32_t th = 0, nh = 0;
-                if (exact_kv) {
-                    th = tqllm::fit_ctx_from_kv_cost(ctx, tier_kv_budget, kv, vmm_kv_bytes);
-                    nh = tqllm::fit_ctx_from_kv_cost(ctx, no_tier_kv_budget, kv, vmm_kv_bytes);
-                } else {
-                    const uint64_t kv_pp = std::max<uint64_t>(15488, (kv + ctx - 1u) / ctx);
-                    th = tqllm::fit_ctx_from_headroom(ctx, tier_kv_budget, kv, kv_pp);
-                    nh = tqllm::fit_ctx_from_headroom(ctx, no_tier_kv_budget, kv, kv_pp);
-                }
+                const uint32_t th = tqllm::fit_ctx_from_kv_cost(ctx, tier_kv_budget, kv, vmm_kv_bytes);
+                const uint32_t nh = tqllm::fit_ctx_from_kv_cost(ctx, no_tier_kv_budget, kv, vmm_kv_bytes);
                 const tqllm::SplitLoad ld{ok_any, ok_any ? margin : 0, margin * 20, true,
                                           (ok_any && !ok_tier) ? (12ull << 30) : 0, th, nh};
                 step = f.next(ctx, {ld});
@@ -334,27 +315,27 @@ int main() {
             return std::tuple<tqllm::SplitFitStep, int, bool, uint32_t, std::vector<uint32_t>>{
                 step, loads, dropped, f.passed_over(), std::move(trace)};
         };
-        const auto [sv1, lv1, dv1, pv1, tv1] = run_vmm(65536, 4096, 865ull << 20, 930ull << 20, true);
+        const auto [sv1, lv1, dv1, pv1, tv1] = run_vmm(65536, 4096, 865ull << 20, 930ull << 20);
         std::printf("VMM c1_12g_65k: keeps %u after %d loads (passed_over %u, trace:", sv1.ctx, lv1, pv1);
         for (uint32_t c : tv1) std::printf(" %u", c);
         std::printf(")\n");
         check(sv1.kind == tqllm::SplitFitStep::keep && sv1.ctx == 57344 && !dv1 && lv1 == 2 && pv1 == 61440,
               "VMM c1_12g_65k jumps 65536 -> 57344 in 2 loads (passed_over 61440)");
         for (uint64_t b_mib : {863ull, 870ull}) {
-            const auto [sb, lb, db, pb, tb] = run_vmm(65536, 4096, b_mib << 20, 930ull << 20, true);
+            const auto [sb, lb, db, pb, tb] = run_vmm(65536, 4096, b_mib << 20, 930ull << 20);
             check(sb.kind == tqllm::SplitFitStep::keep && sb.ctx == 57344 && !db && lb == 2 && pb == 61440,
                   "VMM bug-window " + std::to_string(b_mib) + " MiB jumps in 2 loads");
         }
-        const auto [sv3, lv3, dv3, pv3, tv3] = run_vmm(65536, 4096, 828ull << 20, 930ull << 20, true);
+        const auto [sv3, lv3, dv3, pv3, tv3] = run_vmm(65536, 4096, 828ull << 20, 930ull << 20);
         check(sv3.kind == tqllm::SplitFitStep::keep && sv3.ctx == 53248 && !dv3 && lv3 == 2 && pv3 == 61440,
               "VMM c3_auto_65k jumps 65536 -> 53248 in 2 loads (passed_over 61440)");
-        const auto [sv4, lv4, dv4, pv4, tv4] = run_vmm(65536, 61440, 865ull << 20, 930ull << 20, true);
+        const auto [sv4, lv4, dv4, pv4, tv4] = run_vmm(65536, 61440, 865ull << 20, 930ull << 20);
         check(sv4.kind == tqllm::SplitFitStep::keep && sv4.ctx == 61440 && dv4 && lv4 == 2 && pv4 == 0,
               "VMM c4_12g_fitc61k jumps 65536 -> 61440 dropped in 2 loads");
-        const auto [sv5, lv5, dv5, pv5, tv5] = run_vmm(61440, 4096, 865ull << 20, 930ull << 20, true);
+        const auto [sv5, lv5, dv5, pv5, tv5] = run_vmm(61440, 4096, 865ull << 20, 930ull << 20);
         check(sv5.kind == tqllm::SplitFitStep::keep && sv5.ctx == 57344 && !dv5 && lv5 == 2 && pv5 == 61440,
               "VMM c5_12g_61k jumps 61440 -> 57344 in 2 loads (passed_over 61440)");
-        const auto [sv6, lv6, dv6, pv6, tv6] = run_vmm(57344, 4096, 865ull << 20, 930ull << 20, true);
+        const auto [sv6, lv6, dv6, pv6, tv6] = run_vmm(57344, 4096, 865ull << 20, 930ull << 20);
         check(sv6.kind == tqllm::SplitFitStep::keep && sv6.ctx == 57344 && !dv6 && lv6 == 1 && pv6 == 0,
               "VMM exact 57344 keeps in 1 load");
         check(tqllm::fit_ctx_from_kv_cost(65536, 100, 100, [](uint32_t) { return uint64_t(0); }) == 0u,
@@ -369,6 +350,121 @@ int main() {
               "fit_ctx_from_kv_cost flat <= 16384 exact");
         check(tqllm::fit_ctx_from_kv_cost(16384, UINT64_MAX, 0, vmm_kv_bytes) == (UINT32_MAX / 1024u * 1024u),
               "fit_ctx_from_kv_cost huge surplus saturates cleanly");
+    }
+    {   // Bug 1: hinted retries must never drop below unaligned -fitc (min_ctx_)
+        tqllm::SplitFit f(6144, 5000, margin);
+        const auto s1 = f.next(6144, {{true, margin, margin * 20, true, 12ull << 30, 5120, 6144}});
+        check(s1.kind == tqllm::SplitFitStep::load && s1.ctx == 5120, "bug1a: 6144 -> 5120");
+        const auto s2 = f.next(5120, {{true, margin, margin * 20, true, 12ull << 30, 5000, 6144}});
+        check(s2.kind == tqllm::SplitFitStep::load && s2.ctx == 5000,
+              "bug1a: unaligned -fitc 5000 clamps target to 5000, got " + std::to_string(s2.ctx));
+        const auto s3 = f.next(5000, {{true, margin, margin * 20, true, 0, 5000, 6144}});
+        check(s3.kind == tqllm::SplitFitStep::keep && s3.ctx == 5000, "bug1a: keeps 5000");
+
+        tqllm::SplitFit f2(5120, 5000, margin);
+        const auto s4 = f2.next(5120, {{true, margin, margin * 20, true, 12ull << 30, 5120, 5120}});
+        check(s4.kind == tqllm::SplitFitStep::load && s4.ctx == 5000,
+              "bug1b: contradicted hint at 5120 with -fitc 5000 tries 5000, got " + std::to_string(s4.ctx));
+    }
+    {   // Bug 2: partial/contradicted hints, kMaxLoads guard on fitting branch, and aligned bad_ clamp
+        tqllm::SplitFit f_oom(65536, 4096, margin);
+        const auto s_oom = f_oom.next(65536, {
+            {false, 0, margin * 20, true, 0, 0, 0},
+            {true, margin + 1, margin * 20, true, 0, 98304, 98304},
+        });
+        check(s_oom.kind == tqllm::SplitFitStep::load && s_oom.ctx == 32768,
+              "bug2a: OOM rank with h=0 invalidates peer hint, halves to 32768, got " + std::to_string(s_oom.ctx));
+
+        tqllm::SplitFit f_drop(65536, 4096, margin);
+        const auto s_drop = f_drop.next(65536, {
+            {true, margin, margin * 20, true, 12ull << 30, 0, 65536},
+            {true, margin + 1, margin * 20, true, 0, 98304, 98304},
+        });
+        check(s_drop.kind == tqllm::SplitFitStep::load && s_drop.ctx == 32768,
+              "bug2b: tier-dropping rank with tier_fit_ctx=0 invalidates peer hint, got " + std::to_string(s_drop.ctx));
+
+        tqllm::SplitFit f_con0(65536, 4096, margin);
+        const auto s_con0 = f_con0.next(65536, {{false, 0, margin * 20, true, 0, 65536, 65536}});
+        check(s_con0.kind == tqllm::SplitFitStep::load && s_con0.ctx == 32768,
+              "bug2c: contradicted hint hb>=ctx with ok==0 halves to 32768, got " + std::to_string(s_con0.ctx));
+
+        tqllm::SplitFit f_con_ok(65536, 4096, margin);
+        check(f_con_ok.next(65536, {{false, 0, margin * 20, true, 0, 0, 0}}).ctx == 32768, "bug2d setup 1");
+        check(f_con_ok.next(32768, {{true, margin, margin * 20, true, 0, 49152, 49152}}).ctx == 49152, "bug2d setup 2");
+        const auto s_con_ok = f_con_ok.next(49152, {{false, 0, margin * 20, true, 0, 49152, 49152}});
+        check(s_con_ok.kind == tqllm::SplitFitStep::load && s_con_ok.ctx != 48128 && s_con_ok.ctx == 16384,
+              "bug2d: contradicted hint with ok>0 falls back to between(), got " + std::to_string(s_con_ok.ctx));
+
+        tqllm::SplitFit f_cap(65536, 4096, margin);
+        check(f_cap.next(65536, {{false, 0, margin * 20, true, 0, 61440, 61440}}).ctx == 61440, "bug2e load 1");
+        check(f_cap.next(61440, {{false, 0, margin * 20, true, 0, 57344, 57344}}).ctx == 57344, "bug2e load 2");
+        check(f_cap.next(57344, {{false, 0, margin * 20, true, 0, 53248, 53248}}).ctx == 53248, "bug2e load 3");
+        check(f_cap.next(53248, {{false, 0, margin * 20, true, 0, 49152, 49152}}).ctx == 49152, "bug2e load 4");
+        check(f_cap.next(49152, {{false, 0, margin * 20, true, 0, 45056, 45056}}).ctx == 45056, "bug2e load 5");
+        check(f_cap.next(45056, {{false, 0, margin * 20, true, 0, 32768, 32768}}).ctx == 32768, "bug2e load 6");
+        check(f_cap.next(32768, {{true, margin, margin * 20, true, 0, 0, 0}}).ctx == 16384, "bug2e load 7");
+        const auto s_cap = f_cap.next(16384, {{true, margin, margin * 20, true, 0, 40960, 40960}});
+        check(s_cap.kind == tqllm::SplitFitStep::load && s_cap.ctx == 32768,
+              "bug2e: loads_>=kMaxLoads ignores hint when ctx<ok_ and reloads ok_=32768, got " + std::to_string(s_cap.ctx));
+
+        tqllm::SplitFit f_align(50000, 4096, margin);
+        check(f_align.next(50000, {{false, 0, margin * 20, true, 0, 40960, 40960}}).ctx == 40960, "bug2f load 1");
+        check(f_align.next(40960, {{true, margin, margin * 20, true, 0, 0, 0}}).ctx == 20480, "bug2f load 2");
+        const auto s_align = f_align.next(50000, {{false, 0, margin * 20, true, 0, 49152, 49152}});
+        check(s_align.kind == tqllm::SplitFitStep::load && s_align.ctx == 49152,
+              "bug2f: unaligned bad_=50000 aligns hinted retry to 49152, got " + std::to_string(s_align.ctx));
+    }
+    {   // Bug 3: passed_over() clamps below raw failing tier-dropped loads and requires nb > tb
+        tqllm::SplitFit f_p1(65536, 4096, margin);
+        check(f_p1.next(65536, {{true, margin - 1, margin * 20, true, 12ull << 30, 57344, 65536}}).ctx == 57344, "bug3a load 1");
+        check(f_p1.next(57344, {{true, margin, margin * 20, true, 0, 57344, 65536}}).kind == tqllm::SplitFitStep::keep, "bug3a load 2");
+        check(f_p1.passed_over() == 64512,
+              "bug3a: passed_over clamps below raw-failing dropped-tier 65536 to 64512, got " + std::to_string(f_p1.passed_over()));
+
+        tqllm::SplitFit f_p2(65536, 4096, margin);
+        check(f_p2.next(65536, {{true, margin - 1, margin * 20, true, 0, 57344, 57344}}).ctx == 57344, "bug3b load 1");
+        check(f_p2.next(57344, {{true, margin, margin * 20, true, 0, 57344, 57344}}).kind == tqllm::SplitFitStep::keep, "bug3b load 2");
+        check(f_p2.passed_over() == 0,
+              "bug3b: passed_over returns 0 when tb==nb (no host tier), got " + std::to_string(f_p2.passed_over()));
+        tqllm::SplitFit f_p2b(65536, 4096, margin);
+        check(f_p2b.next(65536, {{true, margin - 1, margin * 20, true, 0, 57344, 57344}}).ctx == 57344, "bug3b2 load 1");
+        check(f_p2b.next(57344, {{true, margin, margin * 20, true, 0, 61440, 61440}}).kind == tqllm::SplitFitStep::load, "bug3b2 load 2");
+        check(f_p2b.next(61440, {{true, margin - 1, margin * 20, true, 0, 57344, 57344}}).ctx == 57344, "bug3b2 load 3");
+        check(f_p2b.passed_over() == 0,
+              "bug3b2: passed_over returns 0 when tb==nb=61440 (no host tier), got " + std::to_string(f_p2b.passed_over()));
+
+        tqllm::SplitFit f_p3(65536, 4096, margin);
+        check(f_p3.next(65536, {{true, margin - 1, margin * 20, true, 0, 57344, 57344}}).ctx == 57344, "bug3c load 1");
+        check(f_p3.next(57344, {{true, margin, margin * 20, true, 0, 0, 61440}}).kind == tqllm::SplitFitStep::load, "bug3c load 2");
+        check(f_p3.passed_over() == 0,
+              "bug3c: passed_over returns 0 when tier_fit_ctx is unknown, got " + std::to_string(f_p3.passed_over()));
+    }
+    {   // Bug 4: reloading a previously fitting ok_ that now drops tier must not return {load, ok_}
+        tqllm::SplitFit f_r1(65536, 4096, margin);
+        check(f_r1.next(65536, {{true, margin, margin * 20, true, 12ull << 30, 32768, 65536}}).ctx == 32768, "bug4a load 1");
+        check(f_r1.next(32768, {{true, margin, margin * 20, true, 0, 49152, 65536}}).ctx == 49152, "bug4a load 2");
+        check(f_r1.next(49152, {{true, margin, margin * 20, true, 12ull << 30, 32768, 65536}}).ctx == 32768, "bug4a load 3");
+        const auto s_r1 = f_r1.next(32768, {{true, margin, margin * 20, true, 12ull << 30, 28672, 65536}});
+        check(s_r1.kind == tqllm::SplitFitStep::load && s_r1.ctx == 28672,
+              "bug4a: invalidates ok_=32768 and tries 28672, got kind=" + std::to_string(s_r1.kind) + " ctx=" + std::to_string(s_r1.ctx));
+
+        tqllm::SplitFit f_r2(65536, 32768, margin);
+        check(f_r2.next(65536, {{true, margin, margin * 20, true, 12ull << 30, 32768, 65536}}).ctx == 32768, "bug4b load 1");
+        check(f_r2.next(32768, {{true, margin, margin * 20, true, 0, 49152, 65536}}).ctx == 49152, "bug4b load 2");
+        check(f_r2.next(49152, {{true, margin, margin * 20, true, 12ull << 30, 32768, 65536}}).ctx == 32768, "bug4b load 3");
+        const auto s_r2 = f_r2.next(32768, {{true, margin, margin * 20, true, 12ull << 30, 0, 65536}});
+        check(s_r2.kind == tqllm::SplitFitStep::load && s_r2.ctx != 32768 && s_r2.ctx == 65536,
+              "bug4b: reload failure at min_ctx falls back via without_tier(), got kind=" + std::to_string(s_r2.kind) +
+                  " ctx=" + std::to_string(s_r2.ctx));
+
+        tqllm::SplitFit f_r3(65536, 4096, margin);
+        check(f_r3.next(65536, {{false, 0, margin * 20, true, 0, 32768, 32768}}).ctx == 32768, "bug4c load 1");
+        check(f_r3.next(32768, {{true, margin + (200ull << 20), margin * 20, true, 0, 0, 0}}).ctx == 16384, "bug4c load 2");
+        check(f_r3.next(16384, {{true, margin + (400ull << 20), margin * 20, true, 0, 0, 0}}).ctx == 49152, "bug4c load 3");
+        check(f_r3.next(49152, {{false, 0, margin * 20, true, 0, 32768, 32768}}).ctx == 32768, "bug4c load 4");
+        const auto s_r3 = f_r3.next(32768, {{true, margin, margin * 20, true, 12ull << 30, 0, 65536}});
+        check(s_r3.kind == tqllm::SplitFitStep::load && s_r3.ctx < 32768,
+              "bug4c: reload failure with lower ok_=16384 never returns 32768, got ctx=" + std::to_string(s_r3.ctx));
     }
     std::puts(failures ? "split fit: FAILED" : "split fit: OK");
     return failures ? 1 : 0;

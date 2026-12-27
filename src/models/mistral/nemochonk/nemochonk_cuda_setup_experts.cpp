@@ -65,6 +65,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     const size_t lazy_kv_unmapped_b =
         (dsa_kv.full_bytes() - dsa_kv.mapped_bytes()) + (dsa_ik_kv.full_bytes() - dsa_ik_kv.mapped_bytes()) + lazy_idx_unmapped_b;
     // Exact KV + indexer-scores byte cost at candidate context `c`, including 2 MiB VMM granule rounding above 16K rows.
+    const uint64_t vmm_gran = (kv_memory && kv_memory->granule() > 0) ? uint64_t(kv_memory->granule()) : 0u;
     auto kv_bytes_for = [&](uint32_t c) -> uint64_t {
         if (attn_caches.empty() || c == 0) return 0;
         const uint64_t c_chunk = std::min<uint64_t>(c, uint64_t(nemochonk_default_chunk(cfg.hidden)));
@@ -72,21 +73,15 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         const uint64_t n_attn = uint64_t(attn_caches.size());
         const uint64_t kv_row_b = uint64_t(cfg.head_dim) * sizeof(__nv_bfloat16);
         const uint64_t ik_row_b = uint64_t(cfg.idx_head_dim) * sizeof(__nv_bfloat16);
-        const bool use_vmm = c > uint32_t(kNemoChonkLazyKvInitRows);
-        auto plane_b = [&](const NemoChonkKv & kv, uint64_t r0, uint64_t r1) -> uint64_t {
-            if (use_vmm && kv.vmm_mem && kv.vmm_gran > 0) {
-                const uint64_t g = uint64_t(kv.vmm_gran);
-                const uint64_t g0 = r0 ? (uint64_t(c) * r0 + g - 1u) / g : 0u;
-                const uint64_t g1 = r1 ? (uint64_t(c) * r1 + g - 1u) / g : 0u;
-                return n_attn * (g0 + g1) * g;
-            }
-            return n_attn * uint64_t(c) * (r0 + r1);
-        };
-        return plane_b(dsa_kv, kv_row_b, kv_row_b) + plane_b(dsa_ik_kv, ik_row_b, 0u) + max_idx_rows * uint64_t(c) * sizeof(float);
+        return nemochonk_kv_plane_bytes(c, n_attn, kv_row_b, kv_row_b, vmm_gran) +
+               nemochonk_kv_plane_bytes(c, n_attn, ik_row_b, 0u, vmm_gran) +
+               max_idx_rows * uint64_t(c) * sizeof(float);
     };
     if (n_local_moe == 0) {
         if (fit_hint) {
-            const uint32_t bound = fit_ctx_from_kv_cost(capacity, device_free_bytes(), keep_free + lazy_vram_reserve + lazy_kv_unmapped_b, kv_bytes_for);
+            const uint64_t need_bytes = uint64_t(keep_free) + uint64_t(lazy_vram_reserve) + uint64_t(lazy_kv_unmapped_b) +
+                                        uint64_t(a8_dense_ws_bytes) + uint64_t(a8_shared_act_bytes);
+            const uint32_t bound = fit_ctx_from_kv_cost(capacity, device_free_bytes(), need_bytes, kv_bytes_for);
             fit_hint->tier_fit_ctx = bound;
             fit_hint->no_tier_fit_ctx = bound;
         }

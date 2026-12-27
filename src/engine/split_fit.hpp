@@ -66,7 +66,7 @@ public:
             oks_.push_back({ctx, ranks});
             if (ctx >= ok_) { ok_ = ctx; ok_free_ = ranks; }
             if (ctx == ok_ && (ctx >= asked_ || loads_ >= kMaxLoads)) return {SplitFitStep::keep, ctx};
-            if (has_hb) {
+            if (has_hb && loads_ < kMaxLoads) {
                 if (hb <= ok_) return ctx == ok_ ? SplitFitStep{SplitFitStep::keep, ctx} : SplitFitStep{SplitFitStep::load, ok_};
                 uint32_t target = std::min(asked_, hb / kAlign * kAlign);
                 if (bad_ && target >= bad_) target = (bad_ - 1) / kAlign * kAlign;
@@ -85,23 +85,30 @@ public:
             return {SplitFitStep::fail, ctx};
         }
         if (!bad_ || ctx < bad_) { bad_ = ctx; bad_free_ = ranks; }
+        if (ok_ && ctx <= ok_) {
+            oks_.erase(std::remove_if(oks_.begin(), oks_.end(), [&](const Ok & o) { return o.ctx >= ctx; }), oks_.end());
+            ok_ = 0;
+            ok_free_.clear();
+            tried_est_ = 0;
+            for (const auto & o : oks_) if (o.ctx >= ok_) { ok_ = o.ctx; ok_free_ = o.ranks; }
+        }
         if (std::all_of(ranks.begin(), ranks.end(), [](const SplitLoad & r) { return r.loaded; })) fails_.push_back({ctx, ranks});
         if (ok_) {  // a fitting context is known: try between (or measure below it), or go back to it
-            if (has_hb && loads_ < kMaxLoads) {
+            if (has_hb && loads_ < kMaxLoads && hb < ctx && hb < bad_) {
                 if (hb <= ok_) return {SplitFitStep::load, ok_};
-                uint32_t target = std::min(bad_ > kAlign ? bad_ - kAlign : ok_, hb / kAlign * kAlign);
+                const uint32_t target = std::min((bad_ - 1) / kAlign * kAlign, hb / kAlign * kAlign);
                 if (target > ok_ && !already_tried(target)) return {SplitFitStep::load, target};
             }
             const uint32_t up = loads_ < kMaxLoads ? between() : ok_;
             return {SplitFitStep::load, up ? up : ok_};
         }
         if (ctx <= min_ctx_) return without_tier(ctx);
-        if (has_hb && loads_ < kMaxLoads) {
+        if (has_hb && loads_ < kMaxLoads && hb < ctx) {
             if (hb < min_ctx_) {
                 if (!already_tried(min_ctx_)) return {SplitFitStep::load, min_ctx_};
             } else {
-                const uint32_t max_below = ctx > kAlign ? (ctx - 1) / kAlign * kAlign : min_ctx_;
-                const uint32_t target = std::min(max_below, std::max(min_ctx_, hb / kAlign * kAlign));
+                const uint32_t max_below = ctx > kAlign ? std::max(min_ctx_, (ctx - 1) / kAlign * kAlign) : min_ctx_;
+                const uint32_t target = std::max(min_ctx_, std::min(max_below, hb / kAlign * kAlign));
                 if (target < ctx && !already_tried(target)) return {SplitFitStep::load, target};
             }
         }
@@ -136,12 +143,12 @@ public:
         if (!take_dropped_) {
             for (const auto & o : seen_) if (o.ctx > ok_ && dropped(o.ranks) && fits(o.ranks)) c = std::max(c, o.ctx);
             if (!c && ok_ && ok_ < asked_) {
-                uint32_t nb = 0;
+                uint32_t nb = 0, tb = 0;
                 for (const auto & o : seen_) {
-                    if (o.ctx == ok_ && hint_bound(o.ranks, false, nb) && nb >= ok_ + kAlign) {
+                    if (o.ctx == ok_ && hint_bound(o.ranks, false, nb) && hint_bound(o.ranks, true, tb) && nb > tb && nb >= ok_ + kAlign) {
                         uint32_t est = std::min(asked_, nb / kAlign * kAlign);
                         for (const auto & f : seen_) {
-                            if (f.ctx > ok_ && !dropped(f.ranks) && !fits(f.ranks) && f.ctx <= est)
+                            if (f.ctx > ok_ && !fits(f.ranks) && f.ctx <= est)
                                 est = f.ctx > kAlign ? (f.ctx - 1) / kAlign * kAlign : 0;
                         }
                         if (est > ok_) c = std::max(c, est);
@@ -159,12 +166,15 @@ private:
     bool already_tried(uint32_t ctx) const {
         return std::any_of(seen_.begin(), seen_.end(), [&](const Ok & o) { return o.ctx == ctx; });
     }
-    static bool hint_bound(const std::vector<SplitLoad> & ranks, bool with_tier, uint32_t & out) {
+    bool hint_bound(const std::vector<SplitLoad> & ranks, bool with_tier, uint32_t & out) const {
         bool any = false;
         uint32_t mn = UINT32_MAX;
         for (const auto & r : ranks) {
             const uint32_t h = with_tier ? r.tier_fit_ctx : r.no_tier_fit_ctx;
-            if (!h) continue;
+            if (!h) {
+                if (!r.loaded || r.free_b < margin_ || (with_tier && r.dropped_tier > 0)) return false;
+                continue;
+            }
             any = true;
             mn = std::min(mn, h == 1u ? 0u : h);
         }

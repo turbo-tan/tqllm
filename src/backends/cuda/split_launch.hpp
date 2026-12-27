@@ -47,8 +47,7 @@ std::unique_ptr<Engine> run_single_fit(const char * label, uint32_t req_ctx, uin
                                        const EngineOptions & opt,
                                        const std::function<std::unique_ptr<Engine>(uint32_t, size_t *)> & load,
                                        const std::function<void(Engine &)> & after_keep,
-                                       const SplitFitHint * fit_hint = nullptr,
-                                       uint32_t first_ctx = 0);
+                                       const SplitFitHint * fit_hint = nullptr);
 
 struct InProcSplitState {
     std::shared_ptr<TpComm> root_comm;

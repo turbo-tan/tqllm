@@ -41,6 +41,24 @@ inline constexpr int nemochonk_default_chunk(int hidden) noexcept {
     return (hidden > 4096) ? kNemoChonkLargeChunk : kNemoChonkChunk;
 }
 
+// Per-KV-cache bytes across `n_attn` layers at context `c`, matching NemoChonkKv::init's VMM granule rounding
+// (even when extrapolating upward from a `capacity <= kNemoChonkLazyKvInitRows` load where `vmm_mem` is null).
+inline uint64_t nemochonk_kv_plane_bytes(uint32_t c, uint64_t n_attn, uint64_t key_row_b, uint64_t val_row_b,
+                                         uint64_t vmm_gran) noexcept {
+    if (n_attn == 0 || c == 0) return 0u;
+    if (vmm_gran > 0 && c > uint32_t(kNemoChonkLazyKvInitRows) && key_row_b > 0) {
+        auto grans = [vmm_gran](uint64_t rows, uint64_t row_b) -> uint64_t {
+            return row_b ? (rows * row_b + vmm_gran - 1u) / vmm_gran : 0u;
+        };
+        const uint64_t tot_g0 = grans(c, key_row_b);
+        const uint64_t ini_g0 = std::min(tot_g0, grans(uint64_t(kNemoChonkLazyKvInitRows), key_row_b));
+        const uint64_t tot_g1 = grans(c, val_row_b);
+        const uint64_t ini_g1 = std::min(tot_g1, grans(uint64_t(kNemoChonkLazyKvInitRows), val_row_b));
+        if (tot_g0 > ini_g0 || tot_g1 > ini_g1) return n_attn * (tot_g0 + tot_g1) * vmm_gran;
+    }
+    return n_attn * uint64_t(c) * (key_row_b + val_row_b);
+}
+
 struct NemoChonkVramPlan {
     bool embed_on_host = true;           // token_embd.weight kept in mapped/pinned host RAM (0 GPU VRAM)
     uint64_t non_expert_bytes = 0;       // dense weights + norms + KV + indexer K + GDP states (excluding tok_embd if host)

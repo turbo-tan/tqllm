@@ -1,5 +1,7 @@
 #include "split_launch.hpp"
 
+#include <algorithm>
+
 namespace tqllm {
 namespace {
 // one line when the load that is kept gave up its experts in host RAM
@@ -68,7 +70,8 @@ std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t 
                 std::fprintf(stderr, "tqserve: fit: %s%s\n", e->note.c_str(),
                              fit.passed_over() ? "" : " (choose yourself with a smaller --context or --split-at)");
             }
-            warn_dropped_tier(*e, ctx, opt.fit_lossy);
+            const bool allow_lossy = std::all_of(ranks.begin(), ranks.end(), [](const SplitLoad & r) { return r.fit_lossy; });
+            warn_dropped_tier(*e, ctx, allow_lossy);
             after_keep(*e);
             return e;
         }
@@ -84,8 +87,7 @@ std::unique_ptr<Engine> run_single_fit(const char * label, uint32_t req_ctx, uin
                                        const EngineOptions & opt,
                                        const std::function<std::unique_ptr<Engine>(uint32_t, size_t *)> & load,
                                        const std::function<void(Engine &)> & after_keep,
-                                       const SplitFitHint * fit_hint,
-                                       uint32_t first_ctx) {
+                                       const SplitFitHint * fit_hint) {
     if (!opt.fit) {
         auto e = load(req_ctx, nullptr);
         warn_dropped_tier(*e, req_ctx, false);
@@ -93,15 +95,15 @@ std::unique_ptr<Engine> run_single_fit(const char * label, uint32_t req_ctx, uin
         return e;
     }
     SplitFit fit(req_ctx, opt.fit_min_ctx, margin);
-    const uint32_t init_ctx = (opt.fit_lossy && first_ctx >= opt.fit_min_ctx && first_ctx < req_ctx) ? first_ctx : req_ctx;
-    for (uint32_t ctx = init_ctx;;) {
+    const bool allow_lossy = opt.fit_lossy && !opt.exact_strict;
+    for (uint32_t ctx = req_ctx;;) {
         size_t planned_exp = 0;
         auto e = fit_try_load([&] { return load(ctx, &planned_exp); }, [] { cudaGetLastError(); });
         size_t tot = 0;
         size_t fr = device_free_bytes(&tot);
         fr = fr > planned_exp ? fr - planned_exp : 0;
         const uint64_t dropped = e ? uint64_t(e->memory_report().dropped_tier) : 0u;
-        const SplitFitStep step = fit.next(ctx, {{e != nullptr, uint64_t(fr), uint64_t(tot), opt.fit_lossy, dropped,
+        const SplitFitStep step = fit.next(ctx, {{e != nullptr, uint64_t(fr), uint64_t(tot), allow_lossy, dropped,
                                                   fit_hint ? fit_hint->tier_fit_ctx : 0u,
                                                   fit_hint ? fit_hint->no_tier_fit_ctx : 0u}});
         if (dropped && step.kind == SplitFitStep::load)
@@ -113,13 +115,13 @@ std::unique_ptr<Engine> run_single_fit(const char * label, uint32_t req_ctx, uin
                 std::fprintf(stderr, "tqserve: fit: %s%s\n", e->note.c_str(),
                              fit.passed_over() ? "" : " (choose yourself with a smaller --context)");
             }
-            warn_dropped_tier(*e, ctx, opt.fit_lossy);
+            warn_dropped_tier(*e, ctx, allow_lossy);
             after_keep(*e);
             return e;
         }
         e.reset();
         cudaGetLastError();
-        if (!opt.fit_lossy || opt.exact_strict)
+        if (!allow_lossy)
             throw std::runtime_error(std::string(label) + ": does not fit at the requested context " + std::to_string(req_ctx) +
                                      (opt.exact_strict
                                           ? ", and --exact strict refuses a shorter one. Ask for a smaller --context, or use --exact on / --exact off"
