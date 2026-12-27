@@ -40,11 +40,18 @@ def _logical_instructions(text):
 def _stages(text):
     stages = []
     for line in _logical_instructions(text):
-        if line.upper().startswith("FROM "):
+        if re.match(r"^FROM\s+", line, re.IGNORECASE):
             stages.append([line])
         elif stages:
             stages[-1].append(line)
     return stages
+
+
+def _find_instruction(lines, predicate):
+    for idx, line in enumerate(lines):
+        if predicate(line):
+            return idx, line
+    return None, None
 
 
 class DockerfilePaths(unittest.TestCase):
@@ -84,30 +91,73 @@ class DockerfilePaths(unittest.TestCase):
             f"runtime stage should match builder Ubuntu {ubuntu_ver}: {runtime_from}",
         )
 
-        build_text = "\n".join(stages[0])
+        build_stage = stages[0]
         runtime_text = "\n".join(runtime_stage)
         all_text = "\n".join(instructions)
 
         self.assertIn("NVIDIA_VISIBLE_DEVICES=all", runtime_text)
         self.assertIn("NVIDIA_DRIVER_CAPABILITIES=compute,utility", runtime_text)
-        self.assertIn('NVIDIA_REQUIRE_CUDA="cuda>=13.0"', runtime_text)
-        self.assertRegex(runtime_text, r"\bldconfig\b")
-        self.assertIn("COPY --from=build /out/lib/ /usr/lib/", runtime_stage)
+        self.assertRegex(runtime_text, r"""NVIDIA_REQUIRE_CUDA=["']?cuda>=13\.0["']?""")
         self.assertIn(
-            "COPY --from=build /out/licenses/ /usr/local/share/tqllm/licenses/nvidia/",
-            runtime_stage,
+            "LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64",
+            runtime_text,
         )
-        self.assertIn(r"libcuda\.so\.1 => not found", runtime_text)
-        self.assertIn("copy_so()", build_text)
-        self.assertIn('cp -aL "$lic"', build_text)
-        self.assertIn("cp -aL /usr/share/doc/libnccl2/copyright", build_text)
-        self.assertIn("EULA.txt", build_text)
-        self.assertIn("libnccl2/copyright", build_text)
-        self.assertIn("x86_64-linux-gnu", build_text)
-        self.assertIn("aarch64-linux-gnu", build_text)
+
+        copy_libs_idx, _ = _find_instruction(
+            runtime_stage,
+            lambda line: re.match(r"^COPY\s+(?:--\S+\s+)*--from=build\s+/out/lib/\s+/usr/lib/\s*$", line),
+        )
+        self.assertIsNotNone(copy_libs_idx, "runtime stage must copy /out/lib/ to /usr/lib/")
+        copy_lics_idx, _ = _find_instruction(
+            runtime_stage,
+            lambda line: re.match(
+                r"^COPY\s+(?:--\S+\s+)*--from=build\s+/out/licenses/\s+/usr/local/share/tqllm/licenses/nvidia/\s*$",
+                line,
+            ),
+        )
+        self.assertIsNotNone(copy_lics_idx, "runtime stage must copy /out/licenses/ to licenses/nvidia/")
+
+        verify_idx, verify_line = _find_instruction(
+            runtime_stage,
+            lambda line: line.upper().startswith("RUN ") and "ldconfig" in line and "ldd" in line,
+        )
+        self.assertIsNotNone(verify_idx, "runtime stage must run ldconfig and ldd verification")
+        self.assertLess(copy_libs_idx, verify_idx, "/out/lib/ must be copied before runtime ldconfig/ldd check")
+        self.assertIn("set -eu", verify_line)
+        self.assertLess(verify_line.index("ldconfig"), verify_line.index("ldd"))
+        for binary in ("/usr/local/bin/tqserve", "/usr/local/bin/tqtokenize", "/usr/local/bin/tqfn-pack"):
+            self.assertIn(binary, verify_line)
+        self.assertIn("libcuda", verify_line)
+        self.assertIn("not found", verify_line)
+        self.assertIn("exit 1", verify_line)
+
+        stage_idx, stage_line = _find_instruction(
+            build_stage,
+            lambda line: line.upper().startswith("RUN ") and "libcudart.so.13" in line,
+        )
+        self.assertIsNotNone(stage_idx, "build stage must have a library/license staging RUN instruction")
+        copy_src_idx, _ = _find_instruction(
+            build_stage,
+            lambda line: re.match(r"^COPY\s+src(?:/|\s)", line),
+        )
+        self.assertIsNotNone(copy_src_idx, "build stage must copy src/")
+        self.assertLess(stage_idx, copy_src_idx, "library staging should precede COPY src for layer caching")
+
+        self.assertIn("/usr/local/cuda/EULA.txt", stage_line)
+        self.assertIn("/usr/share/doc/cuda-cudart-13-0/copyright", stage_line)
+        self.assertIn("/out/licenses/EULA.txt", stage_line)
+        self.assertIn("/usr/share/doc/libnccl2/copyright", stage_line)
+        self.assertIn("/out/licenses/NCCL-copyright", stage_line)
+        self.assertIn("exit 1", stage_line)
+        self.assertIn("x86_64-linux-gnu", stage_line)
+        self.assertIn("aarch64-linux-gnu", stage_line)
 
         for lib in REQUIRED_CUDA_LIBS:
-            self.assertIn(lib, build_text, f"required runtime library missing from build staging: {lib}")
+            self.assertRegex(
+                stage_line,
+                rf"(?<![\w.]){re.escape(lib)}(?![\w.])",
+                f"required runtime library missing from build staging: {lib}",
+            )
 
         bad = sorted(set(EXCLUDED_CUDA_LIB_RE.findall(all_text)))
         self.assertEqual(bad, [], f"excluded CUDA libraries referenced in Dockerfile: {bad}")
