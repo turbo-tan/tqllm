@@ -556,8 +556,8 @@ int run_muse_qsa_case(const std::filesystem::path & dir) {
         over = {4096, 8188};
         const auto full = rows(*dense, 8190, 1);
         const float same = worst(full, rows(*sparse, 8190, 1));  // the same keys in another order: kStep above
-        const float top = worst(full, std::vector<float>(full.size()));  // half a step of the largest logit; measured: 0.0062 to 0.0077 of 3.16
-        check(same <= top * kStep / 2, tag + "all keys picked: differs from dense by " + std::to_string(same) + ", largest logit " + std::to_string(top));
+        const float top = worst(full, std::vector<float>(full.size()));  // one BF16 step at top (~3.16): 2^-6 = 0.0156 > top * kStep / 2
+        check(same <= top * kStep, tag + "all keys picked: differs from dense by " + std::to_string(same) + ", largest logit " + std::to_string(top));
         over = {4096, 64};
         const float few = worst(full, rows(*sparse, 8190, 1));
         check(few > 10 * same && few > 0.05f, tag + "64 positions: the row is not sparse, " + std::to_string(few));

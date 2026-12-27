@@ -516,7 +516,8 @@ void MuseEngine::allocate_tp() {
             const bool use_i8 = exact_policy_.allow_i8_prefill &&
                                 (prefill_int8_ == 1 || tqllm_cuda::Int8Gemm::default_on()) &&
                                 tqllm_cuda::Int8Gemm::supported() && (max_out % 4 == 0);
-            D.gemm_c = Buf(R * max_out * (use_i8 ? sizeof(int32_t) : sizeof(__half)));
+            D.gemm_c = Buf(std::max(R * max_out * (use_i8 ? sizeof(int32_t) : sizeof(__half)),
+                                    size_t(max_out) * sizeof(float)));
             if (use_i8) {
                 D.i8_min_n = 17;
                 size_t max_rows_mat = max_out, max_k = std::max<size_t>(H, FF_loc);  // max_k: the widest input (attn_output has q_dim columns, which can pass H and FF)
@@ -587,10 +588,10 @@ void MuseEngine::allocate_tp() {
             const float zero = 0.0f;
             const int wm = (D.gemm_w_elems >= 65536u && max_in >= 256u && max_out >= 256u) ? 256 : 16;
             for (int tn : {32, 31, 16, 15}) {
-                if (size_t(tn) <= R) {
+                if (size_t(tn) <= R && size_t(wm) * size_t(tn) * sizeof(float) <= D.gemm_c.n) {
                     cb(cublasGemmEx(D.blas, CUBLAS_OP_T, CUBLAS_OP_N, wm, tn, wm, &one,
                                     D.gemm_w.p, CUDA_R_16F, wm, D.xh.p, CUDA_R_16F, wm, &zero,
-                                    D.gemm_c.p, CUDA_R_16F, wm, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                    D.gemm_c.p, CUDA_R_32F, wm, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                 }
             }
             if (D.i8 && !D.tp_layers.empty()) {
