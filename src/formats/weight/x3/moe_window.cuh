@@ -5,6 +5,7 @@
 // depends on the expert shape only, so a token's output is the same at every batch size.
 #include "common.cuh"  // set_dyn_smem
 #include "gemv_window.cuh"
+#include "codec_mul1.cuh"
 
 namespace tqllm {
 namespace x3 {
@@ -631,9 +632,32 @@ static __global__ void xw_pmoe_out(const XwPmoeList* __restrict__ Lg, __nv_bfloa
 // feeds 512 columns (the decode geometry splits k across the warps and feeds 64; there the 49 KB A stage outweighed the
 // 24 KB of K4 weights it served). No cross-warp reduction: each warp writes its columns' partial sums.
 template <class Codec>
-__device__ __forceinline__ void xw_pmoe_kloop(const XwPart& P, int cols, int n, int kp, int tile0, int k_slices,
-                                              int ks0, int ntiles, const uint32_t* xw_smem, int a_stride,
-                                              float* out) {
+__device__ __forceinline__ void xw_pmoe_prefetch(const XwPart& P, int tile0, int k_slices, int ks0, int ntiles,
+                                                 uint32_t (&pf)[XwGeom::PF][Codec::loads_ceil(XwGeom::WNT)]) {
+    using G = XwGeom;
+    constexpr int TWORDS = Codec::u32words;
+    constexpr int LOADS = Codec::loads_ceil(G::WNT);
+    constexpr int LSTRIDE = Codec::ld_stride_ceil(G::WNT);
+    const int lane = threadIdx.x & 31;
+    const size_t slice_stride = (size_t) ntiles * TWORDS;
+    const uint32_t* bp = P.B + (size_t) x3_tile_offset(ks0, tile0, ntiles) * TWORDS + lane;
+    #pragma unroll
+    for (int d = 0; d < G::PF; ++d)
+        if (d < k_slices) {
+            #pragma unroll
+            for (int l = 0; l < LOADS; ++l) {
+                const int nlanes = Codec::ld_lanes_load(G::WNT, l);
+                pf[d][l] = (nlanes < 32)
+                               ? (lane < nlanes ? __ldcs(bp + (size_t) d * slice_stride + l * LSTRIDE) : 0u)
+                               : __ldcs(bp + (size_t) d * slice_stride + l * LSTRIDE);
+            }
+        }
+}
+
+template <class Codec>
+__device__ __forceinline__ void xw_pmoe_kloop(const XwPart& P, int n, int tile0, int k_slices, int ks0, int ntiles,
+                                              const uint32_t* xw_smem, int a_stride, float* out,
+                                              uint32_t (&pf)[XwGeom::PF][Codec::loads_ceil(XwGeom::WNT)]) {
     using G = XwGeom;
     constexpr int NB = 2;
     constexpr bool PACKED = Codec::packed_ceil_wnt(G::WNT);
@@ -649,13 +673,6 @@ __device__ __forceinline__ void xw_pmoe_kloop(const XwPart& P, int cols, int n, 
             return lane < nlanes ? __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0u;
         return __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE);
     };
-    uint32_t pf[G::PF][LOADS];
-    #pragma unroll
-    for (int d = 0; d < G::PF; ++d)
-        if (d < k_slices) {
-            #pragma unroll
-            for (int l = 0; l < LOADS; ++l) pf[d][l] = ld_b(d, l);
-        }
     const int r0 = lane >> 2;
     bool r_ok[NB];
     const uint32_t* As[NB];
@@ -728,6 +745,14 @@ __device__ __forceinline__ void xw_pmoe_kloop(const XwPart& P, int cols, int n, 
 }
 
 template <class Codec>
+__device__ __forceinline__ void xw_pmoe_kloop_run(const XwPart& P, int n, int tile0, int k_slices, int ks0,
+                                                  int ntiles, const uint32_t* xw_smem, int a_stride, float* out) {
+    uint32_t pf[XwGeom::PF][Codec::loads_ceil(XwGeom::WNT)];
+    xw_pmoe_prefetch<Codec>(P, tile0, k_slices, ks0, ntiles, pf);
+    xw_pmoe_kloop<Codec>(P, n, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out, pf);
+}
+
+template <class Codec>
 __device__ __forceinline__ void xw_pmoe_item(const XwPart& P, int cols, int n, int item) {
     using G = XwGeom;
     constexpr bool MIXED = Codec::is_mixed;
@@ -742,34 +767,43 @@ __device__ __forceinline__ void xw_pmoe_item(const XwPart& P, int cols, int n, i
     const bool active = tile0 < ntiles;
     extern __shared__ __align__(16) uint32_t xw_smem[];
     const int a_words = k_slices * 8, a_stride = xw_a_stride(k_slices);
-    {
+    auto stage_a = [&]() {
         const uint4* src = reinterpret_cast<const uint4*>(P.A) + (size_t) kp * a_words / 4;
         for (int idx = threadIdx.x; idx < n * a_words / 4; idx += G::THREADS) {
             const int r = idx / (a_words / 4), c = idx % (a_words / 4);
             reinterpret_cast<uint4*>(xw_smem + r * a_stride)[c] = src[(size_t) r * (cols / 8) + c];
         }
         __syncthreads();
-    }
-    if (active) {
-        float* out = P.P + (size_t) kp * n * P.rows + tile0 * 16;
-        if constexpr (MIXED) {
+    };
+    if constexpr (!MIXED) {
+        // Overlap initial B-slice loads with A staging + barrier on specialized narrow codecs.
+        uint32_t pf[G::PF][Codec::loads_ceil(G::WNT)];
+        if (active) xw_pmoe_prefetch<Codec>(P, tile0, k_slices, ks0, ntiles, pf);
+        stage_a();
+        if (active) {
+            float* out = P.P + (size_t) kp * n * P.rows + tile0 * 16;
+            xw_pmoe_kloop<Codec>(P, n, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out, pf);
+        }
+    } else {
+        stage_a();
+        if (active) {
+            float* out = P.P + (size_t) kp * n * P.rows + tile0 * 16;
             switch (P.out_off) {
-                case 16: xw_pmoe_kloop<Mul1Codec<2>>(P, cols, n, kp, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out); break;
-                case 24: xw_pmoe_kloop<Mul1Codec<3>>(P, cols, n, kp, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out); break;
-                case 32: xw_pmoe_kloop<Mul1Codec<4>>(P, cols, n, kp, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out); break;
-                case 40: xw_pmoe_kloop<Mul1Codec<5>>(P, cols, n, kp, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out); break;
-                case 48: xw_pmoe_kloop<Mul1Codec<6>>(P, cols, n, kp, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out); break;
-                case 56: xw_pmoe_kloop<Mul1Codec<7>>(P, cols, n, kp, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out); break;
-                default: xw_pmoe_kloop<Mul1Codec<8>>(P, cols, n, kp, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out); break;
+                case 16: xw_pmoe_kloop_run<Mul1Codec<2>>(P, n, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out); break;
+                case 24: xw_pmoe_kloop_run<Mul1Codec<3>>(P, n, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out); break;
+                case 32: xw_pmoe_kloop_run<Mul1Codec<4>>(P, n, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out); break;
+                case 40: xw_pmoe_kloop_run<Mul1Codec<5>>(P, n, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out); break;
+                case 48: xw_pmoe_kloop_run<Mul1Codec<6>>(P, n, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out); break;
+                case 56: xw_pmoe_kloop_run<Mul1Codec<7>>(P, n, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out); break;
+                case 64: xw_pmoe_kloop_run<Mul1Codec<8>>(P, n, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out); break;
+                default: break;
             }
-        } else {
-            xw_pmoe_kloop<Codec>(P, cols, n, kp, tile0, k_slices, ks0, ntiles, xw_smem, a_stride, out);
         }
     }
     __syncthreads();   // the next item restages A
 }
 template <class Codec>
-__global__ __launch_bounds__(XwGeom::THREADS, Codec::is_mixed ? 2 : 1) void xw_pmoe_gemv(const XwPmoeList* __restrict__ Lg) {
+__global__ __launch_bounds__(XwGeom::THREADS, 1) void xw_pmoe_gemv(const XwPmoeList* __restrict__ Lg) {
     __shared__ XwPart P;
     __shared__ int base;
     const int items = Lg->items;

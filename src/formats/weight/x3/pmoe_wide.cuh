@@ -15,6 +15,7 @@
 //   - `FUSED_OUT = false` (`kparts > 1`): writes per-kpart FP32 partials to `P` for `xw_pmoe_out`.
 #include "x3_dispatch_internal.cuh"
 #include "gemv_window.cuh"
+#include "codec_mul1.cuh"
 
 namespace tqllm {
 namespace x3 {
@@ -39,39 +40,61 @@ constexpr int xw_pmoe_reg_min_blocks() {
     return Codec::u32words <= 32 ? 2 : 1;
 }
 
+template <class Codec, bool Mixed = Codec::is_mixed>
+struct XwWideLoadTraits {
+    static constexpr bool packed = Codec::packed_wnt(1);
+    static constexpr int raw_loads = Codec::loads(1);
+    static constexpr int loads = (raw_loads > 0) ? raw_loads : 1;
+    static constexpr int ld_lanes = (raw_loads > 0) ? Codec::ld_lanes_wnt(1) : Codec::u32words;
+    static constexpr int lstride = (raw_loads > 0) ? Codec::ld_stride_wnt(1) : Codec::u32words;
+};
+
+template <class Codec>
+struct XwWideLoadTraits<Codec, true> {
+    static constexpr bool packed = false;
+    static constexpr int loads = 1;
+    static constexpr int ld_lanes = 32;
+    static constexpr int lstride = 32;
+};
+
 template <class Codec, int BN, int K_TILE, bool FUSED_OUT>
 __device__ __forceinline__ void xw_pmoe_reg_kloop(const XwPart& P, int group, int kp, int cols, uint32_t* s_a,
                                                   float2 (&acc)[BN / 8][2]) {
+    constexpr bool MIXED = Codec::is_mixed;
+    if constexpr (MIXED) {
+        if (P.out_off < 16 || P.out_off > 64 || (P.out_off & 7) != 0) return;
+    }
     constexpr int N_PAIRS = BN / 16;
     constexpr int ROW_U4 = K_TILE * 2;
     constexpr int ROW_U32 = K_TILE * 8;
     constexpr int STAGE_U32 = BN * ROW_U32;
     constexpr int TOT_U4 = BN * ROW_U4;
-    constexpr bool PACKED = Codec::packed_wnt(1);
-    constexpr int TWORDS = Codec::u32words;
-    constexpr int RAW_LOADS = Codec::loads(1);
-    constexpr int LOADS = (RAW_LOADS > 0) ? RAW_LOADS : 1;
-    constexpr int LD_LANES = (RAW_LOADS > 0) ? Codec::ld_lanes_wnt(1) : TWORDS;
-    constexpr int LSTRIDE = (RAW_LOADS > 0) ? Codec::ld_stride_wnt(1) : TWORDS;
+    using WT = XwWideLoadTraits<Codec>;
+    constexpr bool PACKED = WT::packed;
+    constexpr int LOADS = WT::loads;
+    const int twords = MIXED ? (P.out_off >> 1) : Codec::u32words;
 
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const typename Codec::Lane codec(lane);
+    const typename Codec::Lane codec(lane, P.out_off);
     const half2 hzero = __half2half2(__ushort_as_half(0));
     const int col_u4 = cols >> 3;
     const int ntiles = P.rows >> 4;
     const int k_slices = FUSED_OUT ? (cols >> 4) : ((cols >> 4) / P.kparts);
     const int n_tiles_k = (k_slices + K_TILE - 1) / K_TILE;
     const int ks0 = FUSED_OUT ? 0 : (kp * k_slices);
-    const size_t slice_stride = (size_t) ntiles * TWORDS;
-    const uint32_t* bp = P.B + (size_t) x3_tile_offset(ks0, group * 8 + warp, ntiles) * TWORDS + lane;
+    const size_t slice_stride = (size_t) ntiles * twords;
+    const uint32_t* bp = P.B + (size_t) x3_tile_offset(ks0, group * 8 + warp, ntiles) * twords + lane;
     const int nv = P.nv;
     const uint4* a_src_base = reinterpret_cast<const uint4*>(P.A) + (size_t) ks0 * 2;
 
     auto ld_b = [&](int ks, int l) -> uint32_t {
-        if constexpr (LD_LANES < 32)
-            return lane < LD_LANES ? __ldcs(bp + (size_t) ks * slice_stride + l * LSTRIDE) : 0u;
+        if constexpr (MIXED) {
+            (void) l;
+            return lane < twords ? __ldcs(bp + (size_t) ks * slice_stride) : 0u;
+        } else if constexpr (WT::ld_lanes < 32)
+            return lane < WT::ld_lanes ? __ldcs(bp + (size_t) ks * slice_stride + l * WT::lstride) : 0u;
         else
-            return __ldcs(bp + (size_t) ks * slice_stride + l * LSTRIDE);
+            return __ldcs(bp + (size_t) ks * slice_stride + l * WT::lstride);
     };
     auto stage_a = [&](int kt, int buf_idx) {
         uint32_t* dst = s_a + buf_idx * STAGE_U32;
@@ -179,7 +202,6 @@ xw_pmoe_reg_gemv(const XwPmoeList* __restrict__ Lg, __nv_bfloat16* __restrict__ 
     constexpr int STAGES_A = 2;                   // 32 KiB static SMEM
     constexpr int O_STRIDE = 132;                 // +4 float skew -> conflict-free 32 x 128 epilogue
     static_assert(STAGES_A * STAGE_U32 >= 32 * O_STRIDE, "s_a must fit the 32-token fused epilogue staging tile");
-    constexpr bool MIXED = Codec::is_mixed;
 
     __shared__ XwPart P;
     __shared__ int s_group, s_kp;
@@ -216,19 +238,7 @@ xw_pmoe_reg_gemv(const XwPmoeList* __restrict__ Lg, __nv_bfloat16* __restrict__ 
         #pragma unroll
         for (int h = 0; h < NB; ++h) acc[h][0] = acc[h][1] = make_float2(0.f, 0.f);
 
-        if constexpr (MIXED) {
-            switch (P.out_off) {
-                case 16: xw_pmoe_reg_kloop<Mul1Codec<2>, BN, K_TILE, FUSED_OUT>(P, group, kp, cols, s_a, acc); break;
-                case 24: xw_pmoe_reg_kloop<Mul1Codec<3>, BN, K_TILE, FUSED_OUT>(P, group, kp, cols, s_a, acc); break;
-                case 32: xw_pmoe_reg_kloop<Mul1Codec<4>, BN, K_TILE, FUSED_OUT>(P, group, kp, cols, s_a, acc); break;
-                case 40: xw_pmoe_reg_kloop<Mul1Codec<5>, BN, K_TILE, FUSED_OUT>(P, group, kp, cols, s_a, acc); break;
-                case 48: xw_pmoe_reg_kloop<Mul1Codec<6>, BN, K_TILE, FUSED_OUT>(P, group, kp, cols, s_a, acc); break;
-                case 56: xw_pmoe_reg_kloop<Mul1Codec<7>, BN, K_TILE, FUSED_OUT>(P, group, kp, cols, s_a, acc); break;
-                default: xw_pmoe_reg_kloop<Mul1Codec<8>, BN, K_TILE, FUSED_OUT>(P, group, kp, cols, s_a, acc); break;
-            }
-        } else {
-            xw_pmoe_reg_kloop<Codec, BN, K_TILE, FUSED_OUT>(P, group, kp, cols, s_a, acc);
-        }
+        xw_pmoe_reg_kloop<Codec, BN, K_TILE, FUSED_OUT>(P, group, kp, cols, s_a, acc);
 
         const int g = lane >> 2, q2 = (lane & 3) * 2;
         const int ep_group = s_group, ep_rows = P.rows, ep_nv = P.nv;

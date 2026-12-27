@@ -21,9 +21,10 @@ inline bool xw_pmoe_is_mixable_mul1(uint16_t codec_id, int words) {
     return codec_id == 1 && words >= 16 && words <= 64 && (words % 8) == 0;
 }
 
-// Coalesce under-filled (count < tier.lim) mixable Mul1 lists within each pass tier into packed
-// mixed-codec lists of up to tier.lim parts. Saturated lists (count == tier.lim) keep their fast
-// dedicated per-codec kernels; any packed bin whose parts share one codec also stays specialized.
+// Coalesce under-filled (0 < count < tier.lim) mixable Mul1 lists within each pass tier into packed
+// mixed-codec lists of up to tier.lim parts, only when doing so strictly reduces the tier's launch
+// count. Saturated lists (count == tier.lim) keep their fast dedicated per-codec kernels; any packed
+// bin whose parts share one codec also stays specialized.
 template <class ListT, class AptrT, class PptrT>
 inline void xw_pmoe_coalesce_mixed_lists(std::vector<ListT>& lists, std::vector<int>& list_codec,
                                          const std::vector<uint8_t>& codec_mixable, int mix_bucket,
@@ -38,15 +39,26 @@ inline void xw_pmoe_coalesce_mixed_lists(std::vector<ListT>& lists, std::vector<
     };
 
     int cand_cnt[3] = {0, 0, 0};
+    int cand_parts[3] = {0, 0, 0};
     for (size_t i = 0; i < lists.size(); ++i) {
         const int ci = list_codec[i];
         const int t = tier_of(lists[i].n);
         if (t >= 0 && ci >= 0 && size_t(ci) < codec_mixable.size() && codec_mixable[size_t(ci)] &&
-            lists[i].count < tiers[t].lim) {
+            lists[i].count > 0 && lists[i].count < tiers[t].lim) {
             ++cand_cnt[t];
+            cand_parts[t] += lists[i].count;
         }
     }
-    if (cand_cnt[0] < 2 && cand_cnt[1] < 2 && cand_cnt[2] < 2) return;
+    bool tier_merge[3] = {false, false, false};
+    bool any_merge = false;
+    for (int t = 0; t < 3; ++t) {
+        if (cand_cnt[t] >= 2 && tiers[t].lim > 0 &&
+            (cand_parts[t] + tiers[t].lim - 1) / tiers[t].lim < cand_cnt[t]) {
+            tier_merge[t] = true;
+            any_merge = true;
+        }
+    }
+    if (!any_merge) return;
 
     std::vector<ListT> out;
     std::vector<int> out_codec;
@@ -58,8 +70,8 @@ inline void xw_pmoe_coalesce_mixed_lists(std::vector<ListT>& lists, std::vector<
         const ListT& src = lists[i];
         const int ci = list_codec[i];
         const int t = tier_of(src.n);
-        const bool merge = (t >= 0 && cand_cnt[t] >= 2 && ci >= 0 && size_t(ci) < codec_mixable.size() &&
-                            codec_mixable[size_t(ci)] && src.count < tiers[t].lim);
+        const bool merge = (t >= 0 && tier_merge[t] && ci >= 0 && size_t(ci) < codec_mixable.size() &&
+                            codec_mixable[size_t(ci)] && src.count > 0 && src.count < tiers[t].lim);
         if (!merge) {
             out.push_back(src);
             out_codec.push_back(ci);

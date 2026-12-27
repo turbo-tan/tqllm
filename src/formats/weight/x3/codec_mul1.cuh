@@ -226,7 +226,6 @@ struct Mul1Codec {
     static __host__ __device__ constexpr int loads_ceil(int WNT) {
         return packed_ceil_wnt(WNT) ? (WNT * u32words + 31) / 32 : (WNT * u32words / ld_stride);
     }
-    static __host__ __device__ constexpr int max_loads(int WNT) { return loads(WNT); }
 
     // ---- sq path (int8 dp4a): windows x codebook magic, then dp4a against int8 activations ----
     static constexpr bool supports_sq = true;
@@ -244,7 +243,7 @@ struct Mul1Codec {
     // low word is always g=0's low or high word (3 shuffles/tile instead of 4) and fits in 1 uint32.
     struct Lane {
         uint32_t meta;
-        __device__ explicit Lane(int lane_, int = 0) : meta(uint32_t(lane_)) {
+        static __device__ __forceinline__ uint32_t pack_meta(int lane_) {
             if constexpr (frac) {
                 static_assert(ka <= 3 && u32words <= 32, "frac 3-word reuse assumes ka <= 3");
                 constexpr int P = 2 * ka + 1;
@@ -256,12 +255,15 @@ struct Mul1Codec {
                 const int i2_1 = (e1 - 1) >> 5;
                 const int sh1 = ((i2_1 + 1) << 5) - e1;
                 const uint32_t same = (i2_1 == i2_0) ? 1u : 0u;
-                meta = uint32_t(i1_0) | (uint32_t(i2_0) << 5) | (uint32_t(i2_1) << 10) |
+                return uint32_t(i1_0) | (uint32_t(i2_0) << 5) | (uint32_t(i2_1) << 10) |
                        (same << 15) | (uint32_t(sh0) << 16) | (uint32_t(sh1) << 21);
             }
+            return uint32_t(lane_);
         }
+        __device__ explicit Lane(int lane_, int = 0) : meta(pack_meta(lane_)) {}
         template <bool PACKED>
-        __device__ __forceinline__ void tile(const uint32_t* bw, int t, FragB& f0, FragB& f1) const {
+        static __device__ __forceinline__ void tile_meta(const uint32_t* bw, int t, uint32_t meta, FragB& f0,
+                                                         FragB& f1) {
             if constexpr (frac) {
                 constexpr int P = 2 * ka + 1;
                 const int src0 = int(meta & 31u);
@@ -294,6 +296,10 @@ struct Mul1Codec {
             } else {
                 regs_decode<PACKED>(bw, t, int(meta), f0, f1);
             }
+        }
+        template <bool PACKED>
+        __device__ __forceinline__ void tile(const uint32_t* bw, int t, FragB& f0, FragB& f1) const {
+            tile_meta<PACKED>(bw, t, meta, f0, f1);
         }
     };
 
@@ -408,18 +414,43 @@ struct Mul1Codec {
     }
 };
 
-// Mixed-codec tag for pmoe lists (KH = 2..8): xw_pmoe_item / xw_pmoe_reg_gemv dispatch per part via P.out_off.
+// Mixed-codec tag for pmoe lists (KH = 2..8): xw_pmoe_item / xw_pmoe_reg_kloop dispatch per part via P.out_off.
 struct Mul1MixCodec {
     static constexpr bool is_mixed = true;
     static constexpr int  u32words = 32;  // upper bound across KH <= 8
-    static __host__ __device__ constexpr bool packed_wnt(int) { return false; }
-    static __host__ __device__ constexpr bool packed_ceil_wnt(int) { return false; }
-    static __host__ __device__ constexpr int ld_stride_wnt(int) { return 32; }
-    static __host__ __device__ constexpr int ld_lanes_wnt(int)  { return 32; }
-    static __host__ __device__ constexpr int ld_lanes_load(int, int) { return 32; }
-    static __host__ __device__ constexpr int loads(int) { return 1; }
-    static __host__ __device__ constexpr int loads_ceil(int) { return 1; }
-    static __host__ __device__ constexpr int ld_stride_ceil(int) { return 32; }
+
+    // Single-tile (WNT = 1, PACKED = false) lane decoder for pmoe_wide.cuh: hoists frac meta once per part
+    // and switches only on tile decode so the K-loop is not duplicated 7x in SASS.
+    struct Lane {
+        uint32_t meta;
+        int words;
+        __device__ __forceinline__ Lane(int lane_, int words_) : meta(uint32_t(lane_)), words(words_) {
+            switch (words_) {
+                case 24: meta = Mul1Codec<3>::Lane::pack_meta(lane_); break;
+                case 40: meta = Mul1Codec<5>::Lane::pack_meta(lane_); break;
+                case 56: meta = Mul1Codec<7>::Lane::pack_meta(lane_); break;
+                default: break;
+            }
+        }
+        template <bool PACKED>
+        __device__ __forceinline__ void tile(const uint32_t* bw, int t, FragB& f0, FragB& f1) const {
+            static_assert(!PACKED, "Mul1MixCodec::Lane::tile expects WNT = 1 (PACKED = false)");
+            switch (words) {
+                case 16: Mul1Codec<2>::regs_decode<false>(bw, t, int(meta), f0, f1); break;
+                case 24: Mul1Codec<3>::Lane::template tile_meta<false>(bw, t, meta, f0, f1); break;
+                case 32: Mul1Codec<4>::regs_decode<false>(bw, t, int(meta), f0, f1); break;
+                case 40: Mul1Codec<5>::Lane::template tile_meta<false>(bw, t, meta, f0, f1); break;
+                case 48: Mul1Codec<6>::regs_decode<false>(bw, t, int(meta), f0, f1); break;
+                case 56: Mul1Codec<7>::Lane::template tile_meta<false>(bw, t, meta, f0, f1); break;
+                case 64: Mul1Codec<8>::regs_decode<false>(bw, t, int(meta), f0, f1); break;
+                default: {
+                    const half2 hzero = __half2half2(__ushort_as_half(0));
+                    f0[0] = f0[1] = f1[0] = f1[1] = hzero;
+                    break;
+                }
+            }
+        }
+    };
 };
 
 }  // namespace x3
