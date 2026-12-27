@@ -179,40 +179,52 @@ int main() {
         bool idle_climbed = false;
         auto idle_step = [&]() -> bool {
             if (!tqllm::tier_can_attach_chunk(t, idle_need, plenty(), idle_lim.most(idle_need), chunk)) return false;
-            const int before = t.attached_chunks();
-            bool refused = false;
-            (void) tqllm::fit_tier_chunks(t, idle_need, plenty,
-                                          [&](size_t b) { char * m = pin(b); refused |= !m; return m; },
-                                          unpin, true, idle_lim.most(idle_need), 0, 1, chunk);
-            const int mid = t.attached_chunks();
-            if (refused) {
-                if (mid > before || idle_climbed) { (void) tqllm::give_back_chunk(t, unpin); idle_climbed = false; }
-                idle_lim.refused(idle_need, t.attached_chunks());
-            } else if (mid > before) {
-                idle_climbed = true;
-            }
-            return t.attached_chunks() != before;
+            const auto fit = tqllm::fit_tier_with_backoff(t, idle_need, idle_lim, idle_climbed, plenty, pin, unpin,
+                                                          true, 0, 1, chunk, true);
+            return fit.after != fit.before;
         };
         check(idle_step() && t.attached_chunks() == 1, "idle slice 1 attaches 1 chunk");
         check(idle_step() && t.attached_chunks() == 2, "idle slice 2 attaches 2nd chunk");
         check(idle_step() && t.attached_chunks() == 1, "idle slice 3 hits pin cap and backs off 1 climbed chunk");
         check(!tqllm::tier_can_attach_chunk(t, idle_need, plenty(), idle_lim.most(idle_need), chunk),
               "after refusal, idle_pending turns false immediately (zero spin)");
+        // Regression: idle_tier_need shrinking (5.5 GB -> 3.7 GB after warm_decode_graphs or ring growth) must not retry.
+        const uint64_t big_need = uint64_t(5500) * kMb, small_need = uint64_t(3700) * kMb;
+        {   // Starting at fixed = 1 chunk, OS pin cap permits 3 chunks (7 MB); climbing hits cap and backs off to fixed + 1 (2).
+            HostExpertTier ts(2, 64, {expert, expert}, base.data(), base.size(),
+                              [&](int l, int e, char * d) { std::memset(d, l * 64 + e, expert); }, 2, chunk, 6);
+            ts.attach(0, pin(chunk));  // fixed = 1
+            sys.limit = sys.pinned + 5 * kMb;  // room for 2 more chunks, refuses 3rd
+            tqllm::ChunkLimit shrink_lim;
+            bool shrink_climbed = false;
+            const auto s1 = tqllm::fit_tier_with_backoff(ts, big_need, shrink_lim, shrink_climbed, plenty, pin, unpin,
+                                                         true, 1, 1, chunk, true);
+            const auto s2 = tqllm::fit_tier_with_backoff(ts, big_need, shrink_lim, shrink_climbed, plenty, pin, unpin,
+                                                         true, 1, 1, chunk, true);
+            const auto s3 = tqllm::fit_tier_with_backoff(ts, big_need, shrink_lim, shrink_climbed, plenty, pin, unpin,
+                                                         true, 1, 1, chunk, true);
+            check(!s1.refused && s1.after == 2 && !s2.refused && s2.after == 3 && s3.refused && s3.after == 2,
+                  "shrink regression: cap refusal at 5.5 GB backs off to fixed + 1");
+            check(!tqllm::tier_can_attach_chunk(ts, small_need, plenty(), shrink_lim.most(small_need), chunk),
+                  "shrink regression: shrinking idle need 5.5 GB -> 3.7 GB stays capped (no attach/warm/refuse/detach loop)");
+            for (int k = 0; k < ts.chunks(); ++k) if (ts.attached(k)) unpin(ts.detach(k));
+        }
         // Existing chunk is preserved when a fresh refusal occurs without prior idle climb.
         sys.limit = 2 * kMb;  // only the 1 already-attached chunk fits; trying another refuses with !idle_climbed
         tqllm::ChunkLimit fresh_lim;
-        bool refused = false;
-        const int before = t.attached_chunks();
-        (void) tqllm::fit_tier_chunks(t, idle_need, plenty,
-                                      [&](size_t b) { char * m = pin(b); refused |= !m; return m; },
-                                      unpin, true, fresh_lim.most(idle_need), 0, 1, chunk);
-        if (refused) {
-            if (t.attached_chunks() > before || idle_climbed) (void) tqllm::give_back_chunk(t, unpin);
-            fresh_lim.refused(idle_need, t.attached_chunks());
-        }
-        check(refused && t.attached_chunks() == 1, "refusal without climbing preserves existing settled chunk");
+        bool fresh_climbed = false;
+        const auto f_res = tqllm::fit_tier_with_backoff(t, idle_need, fresh_lim, fresh_climbed, plenty, pin, unpin,
+                                                        true, 0, 1, chunk, true);
+        check(f_res.refused && f_res.after == 1, "refusal without climbing preserves existing settled chunk");
         check(!tqllm::tier_can_attach_chunk(t, idle_need, plenty(), fresh_lim.most(idle_need), chunk),
               "fresh refusal also stops further idle attach attempts");
+        // Non-idle fit_tier_with_backoff (idle_limit = false) preserves normal shrink-and-retry ChunkLimit semantics.
+        tqllm::ChunkLimit req_lim;
+        bool req_climbed = false;
+        const auto r_res = tqllm::fit_tier_with_backoff(t, big_need, req_lim, req_climbed, plenty, pin, unpin,
+                                                        true, 0, 1, chunk, false);
+        check(r_res.refused && r_res.after == 1 && req_lim.most(big_need) == 1 && req_lim.most(small_need) > t.chunks(),
+              "non-idle refusal keeps per-need ChunkLimit so smaller requests can still shrink-and-retry");
         // Request path (attach = false) never allocates pinned memory even when plenty of headroom opens up.
         sys.limit = 100 * kMb;
         int req_allocs = 0;

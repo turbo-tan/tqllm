@@ -5,6 +5,7 @@
 #include "fnt.cuh"
 #include "volta_expert.hpp"
 #include "decode_rules.hpp"
+#include "prefill_plan.hpp"
 #include "host_expert_tier.hpp"
 #include "expert_run_copy.hpp"
 #include "routed_work.hpp"
@@ -40,10 +41,10 @@ void DecodeModel::stage_alloc(PrefillStage & st, size_t need, int K) {
 
 // the pinned host ring: both halves of `need` bytes (grown after every copy and read-ahead from it is done)
 static void ring_grow(DecodeModel::PrefillStage & st, size_t need) {
-    if (st.ring_half_bytes() >= need) return;
-    if (st.pre.valid()) st.pre.get();
-    for (auto & r : st.ring) (void)r.take(need, "Flash-Next expert read ring");
-    st.ring_layer = -1;
+    (void) tqllm::grow_prefill_ring(
+        st.ring_half_bytes(), need, st.ring_layer, st.pre_layer, st.pre_read, st.ring_have,
+        [&] { if (st.pre.valid()) st.pre.get(); },
+        [&](size_t n) { for (auto & r : st.ring) (void)r.take(n, "Flash-Next expert read ring"); });
 }
 
 static size_t layer_stage_need(const MixedExpertCache & cache, int layer, int K) {
@@ -157,6 +158,7 @@ void DecodeModel::stage_upload(PrefillStage & st, MixedExpertCache & cache, int 
                     ring_grow(st, full);
                     st.ring[rb].copied.wait("Flash-Next expert read ring");
                     st.ring_have.assign(size_t(cache.experts()), 0);
+                    st.ring_layer = layer;
                 }
                 for (size_t i = 0; i < cold.size(); ++i) {
                     const int e = cold[i];

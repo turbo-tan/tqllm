@@ -392,7 +392,6 @@ int main() {
     {   // Idle attachment: 1 chunk per slice, hysteresis margin prevents attach/detach ping-pong, and overflow-safe bounds.
         const size_t chunk = size_t(512) << 20;
         const size_t exp_b = size_t(1) << 20;
-        std::vector<char> base_stub(1);
         HostExpertTier t(8, 256, std::vector<size_t>(8, exp_b), fake_memory(kBase), 256 * exp_b,
                          [](int, int, char *) {}, 1, chunk, 3);
         const uint64_t need = uint64_t(3) << 30;
@@ -421,6 +420,37 @@ int main() {
         check(!tqllm::tier_chunks_settled(t, need, avail, 3, false), "request not settled when available < need");
         check(tqllm::fit_tier_chunks(t, need, get_avail, alloc, rel, false, 3, 0) == 0 && frees == 1,
               "request path detaches when available < need");
+    }
+    {   // host_tier_full_base_bytes: clamp add > cap without unsigned underflow, and return base_bytes on size_t overflow.
+        const size_t max_sz = std::numeric_limits<size_t>::max();
+        const size_t b_clamped = tqllm::host_tier_full_base_bytes(1000, 1100, 500, 2, {400, 600}, {1, 1}, 4);
+        check(b_clamped >= 1000 && b_clamped <= 1100,
+              "host_tier_full_base_bytes clamps add > cap to max_base_bytes without underflow");
+        check(tqllm::host_tier_full_base_bytes(100, 200, 100, 2, {1, 2}, {max_sz / 2, 1}, 4) == 100,
+              "host_tier_full_base_bytes returns base_bytes on counts[k] * experts overflow");
+        check(tqllm::host_tier_full_base_bytes(100, 200, 100, 2, {1, max_sz / 2}, {1, 2}, 2) == 100,
+              "host_tier_full_base_bytes returns base_bytes on (total - have) * sizes[k] overflow");
+        check(tqllm::host_tier_full_base_bytes(100, 200, 100, 2, {max_sz / 3, max_sz / 3 + 100}, {1, 1}, 2) == 100,
+              "host_tier_full_base_bytes returns base_bytes on miss addition overflow");
+    }
+    {   // Qwen4-35B exact chunk pack: 369 * 1454080 = 536555520 < 512 MiB still fills one chunk; 368 leaves a sub-chunk gap.
+        const size_t chunk = size_t(512) << 20;
+        const size_t slot = 1454080;
+        const int total = 512;
+        const int held_fill = total - 369;
+        HostExpertTier t_fill(2, 256, {slot, slot}, fake_memory(kBase), size_t(held_fill) * slot,
+                              [](int, int, char *) {}, 1, chunk, 1);
+        check(t_fill.missing_bytes() < chunk && tqllm::tier_can_attach_chunk(t_fill, 0, uint64_t(4) << 30),
+              "tier_can_attach_chunk allows attaching when 369 * 1454080 fills a 512 MiB chunk");
+        size_t allocs = 0;
+        const int n_fill = tqllm::fit_tier_chunks(
+            t_fill, 0, [] { return uint64_t(4) << 30; },
+            [&](size_t) { ++allocs; return fake_memory(kChunks); }, [](char *) {});
+        check(n_fill == 1 && allocs == 1, "fit_tier_chunks attaches when 369 * 1454080 fills a 512 MiB chunk");
+        HostExpertTier t_short(2, 256, {slot, slot}, fake_memory(kBase), size_t(held_fill + 1) * slot,
+                               [](int, int, char *) {}, 1, chunk, 1);
+        check(!tqllm::tier_can_attach_chunk(t_short, 0, uint64_t(4) << 30),
+              "tier_can_attach_chunk skips sub-chunk remainder (368 * 1454080)");
     }
     {   // contiguous_ptr_run coalesces adjacent cold ring blocks and stops at gaps or nulls.
         char buf[6 * 64];

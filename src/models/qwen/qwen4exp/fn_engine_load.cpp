@@ -61,20 +61,9 @@ uint64_t FnServe::fit_tier(uint64_t need, bool attach) {
     if (!tier || !tier->chunks()) return host_available();
     tier_need = need;
     if (host_available() < need) tqllm::reclaim_host_caches();
-    const int before_all = tier->attached_chunks();
     const int before = tier->attached_chunks(tier_fixed);
-    bool refused = false;
-    (void) tqllm::fit_tier_chunks(*tier, need, host_available, [&](size_t bytes) { char * m = try_pin(bytes); refused |= !m; return m; }, unpin,
-                                  attach, tier_limit.most(need), tier_fixed);
-    const int mid_all = tier->attached_chunks();
-    if (mid_all < before_all) tier_idle_attached = false;
-    if (refused) {  // back off one chunk only when we climbed toward the pin limit, keeping driver headroom
-        if (mid_all > before_all || tier_idle_attached) {
-            (void) tqllm::give_back_chunk(*tier, unpin);
-            tier_idle_attached = false;
-        }
-        tier_limit.refused(need, tier->attached_chunks());
-    }
+    (void) tqllm::fit_tier_with_backoff(*tier, need, tier_limit, tier_idle_attached, host_available, try_pin, unpin,
+                                        attach, tier_fixed);
     const int now = tier->attached_chunks(tier_fixed);
     if (now != before)
         std::fprintf(stderr, "tqllm: host expert tier: elastic chunks %d -> %d (%.1f GB kept available)\n", before, now, need / 1e9);
@@ -1458,23 +1447,11 @@ bool FlashNextEngine::attach_idle_tier(int max_attach) {
     if (!tqllm::tier_can_attach_chunk(*f_.tier, need, FnServe::host_available(), most, margin)) return false;
     ck(cudaDeviceSynchronize());
     f_.tier->complete(f_.tier->mark() + 1);
-    const int before_all = f_.tier->attached_chunks();
-    bool refused = false;
-    (void) tqllm::fit_tier_chunks(*f_.tier, need, FnServe::host_available,
-                                  [&](size_t bytes) { char * m = try_pin(bytes); refused |= !m; return m; },
-                                  unpin, true, most, f_.tier_fixed, max_attach, margin);
-    const int mid_all = f_.tier->attached_chunks();
-    if (mid_all < before_all) f_.tier_idle_attached = false;
-    if (refused) {
-        if (mid_all > before_all || f_.tier_idle_attached) {
-            (void) tqllm::give_back_chunk(*f_.tier, unpin);
-            f_.tier_idle_attached = false;
-        }
-        f_.tier_limit.refused(need, f_.tier->attached_chunks());
-    }
-    const int now_all = f_.tier->attached_chunks();
-    if (now_all > before_all) {
-        f_.tier_idle_attached = true;
+    f_.tier_need = need;
+    const auto fit = tqllm::fit_tier_with_backoff(*f_.tier, need, f_.tier_limit, f_.tier_idle_attached,
+                                                  FnServe::host_available, try_pin, unpin, true, f_.tier_fixed,
+                                                  max_attach, margin, true);
+    if (fit.after > fit.before) {
         uint64_t owned_experts = 0;
         for (char o : f_.tier_owned) owned_experts += o ? uint64_t(f_.cp->config.experts) : 0;
         int warmed = 0;
@@ -1483,12 +1460,12 @@ bool FlashNextEngine::attach_idle_tier(int max_attach) {
             f_.tier->complete(f_.tier->mark() + 1);
         }
         std::fprintf(stderr, "tqllm: host expert tier: idle attached chunks %d -> %d of %d (%d warmed, %.1f GB kept available)\n",
-                     before_all, now_all, f_.tier->chunks(), warmed, need / 1e9);
-    } else if (now_all != before_all) {
+                     fit.before, fit.after, f_.tier->chunks(), warmed, need / 1e9);
+    } else if (fit.after != fit.before) {
         std::fprintf(stderr, "tqllm: host expert tier: chunks %d -> %d of %d (%.1f GB kept available)\n",
-                     before_all, now_all, f_.tier->chunks(), need / 1e9);
+                     fit.before, fit.after, f_.tier->chunks(), need / 1e9);
     }
-    return now_all != before_all;
+    return fit.after != fit.before;
 }
 
 // One sequence with MTP: the decode graphs of a short chat (every verify width of the MTP window, both recurrent-buffer

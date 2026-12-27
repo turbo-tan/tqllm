@@ -459,4 +459,21 @@ inline std::vector<int> borrow_banks(BankLedger & ledger, const PrefillPlan & p,
     return ledger.borrow(p.release, mode, count, p.need, bankless, spare_bytes);
 }
 
+// Grow both pinned prefill stream ring halves to at least `need` bytes. Because reallocating invalidates every
+// previously cached ring slot and any read-ahead targeting the old allocation, `wait_pre()` must complete before
+// `grow(need)` and all ring/read-ahead layer metadata must be cleared on growth.
+template <class WaitPre, class Grow>
+inline bool grow_prefill_ring(size_t have_bytes, size_t need, int & ring_layer, int & pre_layer,
+                              std::vector<char> & pre_read, std::vector<char> & ring_have,
+                              WaitPre wait_pre, Grow grow) {
+    if (have_bytes >= need) return false;
+    wait_pre();
+    grow(need);
+    ring_layer = -1;
+    pre_layer = -1;
+    pre_read.clear();
+    ring_have.clear();
+    return true;
+}
+
 }  // namespace tqllm

@@ -389,8 +389,16 @@ inline std::vector<int> host_tier_pack_class_blocks(size_t bytes, const std::vec
 inline std::vector<int> host_tier_base_class_blocks(size_t bytes, const std::vector<size_t> & sizes,
                                                     std::vector<size_t> counts, int floor_blocks) {
     auto even = host_tier_pack_class_blocks(bytes, sizes, counts);
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    const size_t fb = size_t(std::max(0, floor_blocks));
     size_t floors = 0;
-    for (size_t k = 0; k < sizes.size() && k < counts.size(); ++k) if (counts[k]) floors += sizes[k] * size_t(std::max(0, floor_blocks));
+    for (size_t k = 0; k < sizes.size() && k < counts.size(); ++k) {
+        if (!counts[k] || !sizes[k] || !fb) continue;
+        if (sizes[k] > max_sz / fb) return even;
+        const size_t need = sizes[k] * fb;
+        if (floors > max_sz - need) return even;
+        floors += need;
+    }
     if (floors > bytes) return even;
     std::vector<int> fixed(even.size(), 0);
     for (size_t k = 0; k < even.size(); ) {  // a class raised to the floor leaves less for the others: look again from the first
@@ -452,34 +460,49 @@ inline size_t host_tier_full_base_bytes(size_t base_bytes, size_t max_base_bytes
         max_base_bytes <= base_bytes) {
         return base_bytes;
     }
-    const size_t cap = std::min(max_base_bytes, base_bytes <= std::numeric_limits<size_t>::max() - chunk_bytes
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    const size_t cap = std::min(max_base_bytes, base_bytes <= max_sz - chunk_bytes
                                                     ? base_bytes + chunk_bytes
                                                     : max_base_bytes);
-    auto shortage = [&](size_t b) -> size_t {
+    auto shortage = [&](size_t b, size_t & miss) -> bool {
         const auto bb = host_tier_base_class_blocks(b, sizes, counts, experts);
         const auto cb = host_tier_plan_chunk_blocks(chunk_bytes, sizes, counts, bb, experts, target_chunks);
-        size_t miss = 0;
+        miss = 0;
         for (size_t k = 0; k < sizes.size(); ++k) {
             if (!counts[k] || !sizes[k]) continue;
+            if (counts[k] > max_sz / size_t(experts)) return false;
             const size_t total = counts[k] * size_t(experts);
-            const size_t have = size_t(std::max(0, bb[k])) + size_t(target_chunks) * size_t(std::max(0, cb[k]));
-            if (total > have) miss += (total - have) * sizes[k];
+            const size_t c_bk = size_t(std::max(0, cb[k]));
+            if (c_bk > max_sz / size_t(target_chunks)) return false;
+            const size_t chunk_have = size_t(target_chunks) * c_bk;
+            const size_t b_bk = size_t(std::max(0, bb[k]));
+            if (b_bk > max_sz - chunk_have) return false;
+            const size_t have = b_bk + chunk_have;
+            if (total > have) {
+                const size_t rem_blocks = total - have;
+                if (rem_blocks > max_sz / sizes[k]) return false;
+                const size_t rem_bytes = rem_blocks * sizes[k];
+                if (miss > max_sz - rem_bytes) return false;
+                miss += rem_bytes;
+            }
         }
-        return miss;
+        return true;
     };
     size_t best_b = base_bytes;
-    size_t best_miss = shortage(base_bytes);
+    size_t best_miss = 0;
+    if (!shortage(base_bytes, best_miss)) return base_bytes;
     if (!best_miss) return best_b;
     size_t cur = base_bytes;
+    size_t cur_miss = best_miss;
     for (int step = 0; step < 6 && best_miss > 0 && cur < cap; ++step) {
-        const size_t add = shortage(cur);
+        const size_t add = cur_miss;
         if (!add) break;
-        const size_t next = (cur > cap - add) ? cap : cur + add;
+        const size_t next = (add >= cap - cur) ? cap : cur + add;
         if (next == cur) break;
         cur = next;
-        const size_t m = shortage(cur);
-        if (m < best_miss) {
-            best_miss = m;
+        if (!shortage(cur, cur_miss)) return base_bytes;
+        if (cur_miss < best_miss) {
+            best_miss = cur_miss;
             best_b = cur;
         }
         if (cur == cap) break;

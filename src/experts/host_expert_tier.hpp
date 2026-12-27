@@ -155,7 +155,9 @@ public:
         chunk_mem_[size_t(chunk)] = nullptr;
         return m;
     }
-    // Summary of how one elastic chunk of `bytes` packs across size classes (matches constructor layout).
+    // Summary of how one elastic chunk of `bytes` packs across size classes (matches constructor layout when
+    // `has_deficit` is true, `target_chunks == 0`, or `sizes.size() <= 1`; for multi-class base+chunk tiers without
+    // VRAM deficits and `target_chunks > 0`, the constructor uses `host_tier_plan_chunk_blocks()` with `base_blocks`).
     struct ChunkPack {
         std::vector<int> per_layer;
         int total_blocks = 0;
@@ -1280,6 +1282,13 @@ public:
         for (const auto & c : classes_) n += size_t(std::max(0, c->layer_count * experts_ - c->index.active())) * c->bytes;
         return n;
     }
+    // bytes actually packed into one elastic chunk across all size classes (<= chunk_bytes_; smaller when
+    // chunk_bytes_ is not a multiple of block size, e.g. 369 * 1454080 < 512 MiB on Qwen4-35B)
+    size_t chunk_packed_bytes() const {
+        size_t n = 0;
+        for (const auto & c : classes_) n += size_t(std::max(0, c->per_chunk)) * c->bytes;
+        return n;
+    }
     int resident() const { int n = 0; for (const auto & c : classes_) n += c->index.resident(); return n; }
     // Backing slot bytes in pinned RAM (`c->bytes`, >= payload `layer_bytes` under class coalescing);
     // I/O counters in `stats()` report exact payload bytes (`layer_bytes_`).
@@ -1684,7 +1693,8 @@ inline bool tier_can_attach_chunk(const HostExpertTier & tier, uint64_t need, ui
     const int n = tier.attached_chunks();
     if (n >= tier.chunks() || n >= most) return false;
     const uint64_t chunk = uint64_t(tier.chunk_bytes());
-    if (!chunk || tier.missing_bytes() < tier.chunk_bytes()) return false;
+    const size_t fill = tier.chunk_packed_bytes();
+    if (!chunk || !fill || tier.missing_bytes() < fill) return false;
     return tier_ram_covers(available, need, chunk, attach_margin);
 }
 
@@ -1704,9 +1714,10 @@ inline int fit_tier_chunks(HostExpertTier & tier, uint64_t need, Available avail
         if (tier.attached(k)) release(tier.detach(k));
     int added = 0;
     const uint64_t chunk = uint64_t(tier.chunk_bytes());
+    const size_t fill = tier.chunk_packed_bytes();
     for (int k = 0; attach && added < max_attach && k < tier.chunks() && tier.attached_chunks() < most; ++k) {
         if (tier.attached(k)) continue;
-        if (tier.missing_bytes() < tier.chunk_bytes() || !tier_ram_covers(available(), need, chunk, attach_margin)) break;
+        if (!fill || tier.missing_bytes() < fill || !tier_ram_covers(available(), need, chunk, attach_margin)) break;
         char * m = alloc(tier.chunk_bytes()); if (!m) break;
         tier.attach(k, m);
         ++added;
@@ -1749,6 +1760,45 @@ inline size_t give_back_chunk(HostExpertTier & tier, Free release) {
     for (int k = tier.chunks() - 1; k >= 0; --k)
         if (tier.attached(k) && tier.chunk_idle(k)) { release(tier.detach(k)); return tier.chunk_bytes(); }
     return 0;
+}
+
+struct TierFitResult {
+    int before = 0;
+    int after = 0;
+    bool refused = false;
+    bool backed_off = false;
+};
+
+// Fit elastic chunks to available host RAM while applying pin-refusal backoff and ChunkLimit updates.
+// When `idle_limit` is true, pin-cap refusals are keyed at 0 so a later drop in idle `need` (after keeping
+// a slot model or growing the stream ring) cannot retry into the same OS pin ceiling.
+template <class Available, class Alloc, class Free>
+inline TierFitResult fit_tier_with_backoff(HostExpertTier & tier, uint64_t need, ChunkLimit & limit,
+                                           bool & idle_climbed, Available available, Alloc alloc, Free release,
+                                           bool attach = true, int fixed = 0,
+                                           int max_attach = std::numeric_limits<int>::max(),
+                                           uint64_t attach_margin = 0, bool idle_limit = false) {
+    TierFitResult res;
+    res.before = tier.attached_chunks();
+    bool refused = false;
+    const int most = limit.most(need);
+    (void) fit_tier_chunks(tier, need, available,
+                           [&](size_t bytes) { char * m = alloc(bytes); refused |= !m; return m; },
+                           release, attach, most, fixed, max_attach, attach_margin);
+    const int mid = tier.attached_chunks();
+    if (mid < res.before) idle_climbed = false;
+    if (refused) {
+        if (mid > res.before || idle_climbed) {
+            res.backed_off = give_back_chunk(tier, release) > 0;
+            idle_climbed = false;
+        }
+        limit.refused(idle_limit ? 0 : need, tier.attached_chunks());
+    } else if (idle_limit && mid > res.before) {
+        idle_climbed = true;
+    }
+    res.after = tier.attached_chunks();
+    res.refused = refused;
+    return res;
 }
 
 // The tier's own memory as chunks, so that a refused buffer can take some of it back: the first `fixed` ones are attached.
