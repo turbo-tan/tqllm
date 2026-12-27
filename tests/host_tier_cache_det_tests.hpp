@@ -210,10 +210,13 @@ static inline void run_det_tier_lag_controls() {
                 (void) cache.prepare(0, {0, 1});
                 cache.wait_misses();
                 cache.det_tick();
+                // Fetch {2, 3} to evict both prior released residents {0, 1} from the 2-block tier so
+                // promote_async_batch performs a real D2H demotion (instead of a zero-copy demote_hit
+                // that leaves an untouched pre-drip block safe for prepare(0, {4})).
                 {
-                    HostExpertTier::CpuLaneFetch f2{};
-                    cache.begin_cpu_lane_fetch(0, {2}, f2);
-                    cache.finish_cpu_lane_fetch(f2);
+                    HostExpertTier::CpuLaneFetch f23{};
+                    cache.begin_cpu_lane_fetch(0, {2, 3}, f23);
+                    cache.finish_cpu_lane_fetch(f23);
                     cache.release_host_tier_pins();
                 }
                 cache.det_tick();
@@ -225,9 +228,11 @@ static inline void run_det_tier_lag_controls() {
                 }
                 require(cache.promote_async_batch({{0, 2, false}}, 0) == 1,
                         std::string("det_lag_controls ") + label + ": promote_async_batch issued 1");
+                require(tier.stats().demotes == 1,
+                        std::string("det_lag_controls ") + label + ": demoted evicted slot into tier");
                 for (int t = 0; t < ticks; ++t) cache.det_tick();
                 const uint64_t f0 = tier.index_stats().fences;
-                (void) cache.prepare(0, {3});
+                (void) cache.prepare(0, {4});
                 cache.wait_misses();
                 const uint64_t df = tier.index_stats().fences - f0;
                 require(expect_fence ? (df > 0) : (df == 0),

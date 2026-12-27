@@ -755,6 +755,7 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
     const size_t n_scr_waves = scr_half > 0 ? (scr_cold_ids.size() + size_t(scr_half) - 1u) / size_t(scr_half) : 0u;
     const std::vector<uint8_t> wave_plan = ds41_plan_pipe_waves(nvme_waves.size(), n_scr_waves);
     size_t scr_at = 0, nvme_wi = 0, plan_i = 0;
+    bool seed_tier_retired = deferred_seed.empty();
     auto maybe_launch_next_nvme = [&]() {
         if (read_guard.job.active || nvme_wi >= nvme_waves.size()) return;
         if (ready_nvme.active() && ready_nvme.slot == nvme_waves[nvme_wi].slot) return;
@@ -808,6 +809,14 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
                                   nvme_cold_ids.begin() + ptrdiff_t(ws.begin + ws.count));
             ready_nvme.ptrs = std::move(read_guard.job.ptrs);
             ready_nvme.row_major = std::move(read_guard.job.ptr_row_major);
+            // Retire deferred_seed's H2D tier epochs once after wave 0's NVMe read (keeping wave 0
+            // overlapped with seed H2D) and before wave 1+ reserves blocks, so released VRAM duplicates
+            // are reclaimed deterministically within the same layer without advancing det_epoch
+            // (drains s.tier_evs in FIFO order; s.drip_flying / drip_epoch / bank.ready_epoch stay unchanged).
+            if (!seed_tier_retired) {
+                if (nvme_wi < nvme_waves.size()) e.bank->sync_host_tier_epochs();
+                seed_tier_retired = true;
+            }
             maybe_launch_next_nvme();
             if (!read_guard.job.async_active) nvme_engram_pause.resume();
             return drain_ready_nvme_slice(grp);
