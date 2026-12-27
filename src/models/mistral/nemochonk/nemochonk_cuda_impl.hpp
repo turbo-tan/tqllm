@@ -440,6 +440,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     void init_background_preload(bool sync_tp = true);
     void refresh_preload_state_local(bool reset_cursor);
     void preload_full_banks_step_local(bool throw_on_error = false);
+    void preload_during_decode_step();
     void maybe_retry_paused_preload_local(bool enforce_cooldown) noexcept;
     void maybe_retry_paused_preload() noexcept;
     void finish_preload_for_prompt(size_t new_tokens);

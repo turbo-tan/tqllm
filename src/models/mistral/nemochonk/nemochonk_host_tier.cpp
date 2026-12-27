@@ -1116,6 +1116,18 @@ void NemoChonkCuda::finish_preload_for_prompt(size_t new_tokens) {
     cluster_preload_pending.store(any_more, std::memory_order_release);
 }
 
+void NemoChonkCuda::preload_during_decode_step() {
+    if (unusable.load(std::memory_order_acquire) || !preload_initialized) return;
+    const int max_slices = nemochonk_decode_preload_slices(
+        generated.size(), local_preload_pending, preload_paused);
+    for (int s = 0; s < max_slices && local_preload_pending && !preload_paused; ++s) {
+        preload_full_banks_step_local(/*throw_on_error=*/false);
+    }
+    if (!tp) {
+        cluster_preload_pending.store(has_actionable_idle_work(), std::memory_order_release);
+    }
+}
+
 void NemoChonkCuda::preload_full_banks() {
     // Initialize even on bankless ranks (!bank) so preload_initialized stays symmetric across split ranks.
     if (!preload_initialized) {

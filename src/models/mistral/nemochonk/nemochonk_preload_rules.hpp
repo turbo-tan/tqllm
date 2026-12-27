@@ -11,6 +11,22 @@ inline constexpr int kNemoChonkPreloadBatchMin = 8;
 inline constexpr int kNemoChonkPreloadBatch = 32;  // bounds prepare() staging; 128/512 load no faster (#360)
 inline constexpr int kNemoChonkPreloadBatchMax = 64;
 inline constexpr int kNemoChonkPreloadRetryCooldownMs = 5000;
+inline constexpr size_t kNemoChonkDecodePreloadWarmTokens = 16;
+inline constexpr int kNemoChonkDecodePreloadSlicesPerStep = 1;
+
+// Deterministic per-step slice quota for advancing background full-bank preloading between decode
+// steps while an answer runs (#421 bullet 1). Waits until `generated_tokens >= warm_tokens` so TTFT
+// and short replies stay uncontended, then grants each decode step a fixed slice count (preserving
+// #574 HostExpertTier determinism and avoiding wall-clock budget overshoot).
+inline constexpr int nemochonk_decode_preload_slices(
+    size_t generated_tokens, bool local_preload_pending, bool preload_paused,
+    size_t warm_tokens = kNemoChonkDecodePreloadWarmTokens,
+    int slices_per_step = kNemoChonkDecodePreloadSlicesPerStep) noexcept {
+    if (!local_preload_pending || preload_paused || slices_per_step <= 0 || generated_tokens < warm_tokens) {
+        return 0;
+    }
+    return slices_per_step;
+}
 
 // Overflow-safe retry gate for paused background preload: free VRAM must grow past `paused_free_b`
 // by at least `need_margin_b` (and strictly grow when `need_margin_b == 0`).

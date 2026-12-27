@@ -155,6 +155,59 @@ inline void run_preload_plan_tests(CheckFn && check) {
           "preload_batch: n_expert 0 still respects tier_class_cap");
     check(nemochonk_preload_batch_for_plan(8u * kMiB, 1024u * kMiB, 12, 35) == 12,
           "preload_batch: n_expert smaller than tier_class_cap wins");
+
+    // 6. Deterministic per-step decode preload slice quota while one answer runs (#421 bullet 1).
+    check(nemochonk_decode_preload_slices(0u, true, false) == 0,
+          "decode_preload_slices: 0 tokens keeps TTFT uncontended");
+    check(nemochonk_decode_preload_slices(kNemoChonkDecodePreloadWarmTokens - 1u, true, false) == 0,
+          "decode_preload_slices: below warm token threshold returns 0");
+    check(nemochonk_decode_preload_slices(kNemoChonkDecodePreloadWarmTokens, true, false) ==
+              kNemoChonkDecodePreloadSlicesPerStep,
+          "decode_preload_slices: at warm threshold enables slice quota");
+    check(nemochonk_decode_preload_slices(400u, true, false) == kNemoChonkDecodePreloadSlicesPerStep,
+          "decode_preload_slices: long answer receives fixed slice quota");
+    check(nemochonk_decode_preload_slices(400u, false, false) == 0,
+          "decode_preload_slices: non-pending preload returns 0");
+    check(nemochonk_decode_preload_slices(400u, true, true) == 0,
+          "decode_preload_slices: paused preload returns 0");
+    check(nemochonk_decode_preload_slices(400u, true, false, 16u, 0) == 0,
+          "decode_preload_slices: zero quota disables decode preload");
+    check(nemochonk_decode_preload_slices(400u, true, false, 16u, -1) == 0,
+          "decode_preload_slices: negative quota returns 0");
+    check(nemochonk_decode_preload_slices(10u, true, false, 0u, 2) == 2,
+          "decode_preload_slices: custom warm/quota returns custom slice count");
+
+    // Simulated 400-token decode drains a multi-layer cursor during generation while <= 15-token replies keep it pending.
+    {
+        const std::vector<bool> holds = {true, true};
+        std::vector<std::vector<bool>> res(2, std::vector<bool>(48, false));
+        auto holds_fn = [&](int l) { return holds[size_t(l)]; };
+        auto res_fn = [&](int l, int e) { return res[size_t(l)][size_t(e)]; };
+
+        NemoChonkPreloadCursor short_cur;
+        for (size_t tok = 1; tok <= 15; ++tok) {
+            const int slices = nemochonk_decode_preload_slices(tok, true, false);
+            for (int s = 0; s < slices; ++s) {
+                std::vector<int> batch;
+                const int mi = short_cur.next_batch(2, 48, 32, holds_fn, res_fn, batch);
+                if (mi >= 0) for (int e : batch) res[size_t(mi)][size_t(e)] = true;
+            }
+        }
+        check(short_cur.has_remaining(2, 48, holds_fn, res_fn),
+              "decode_preload_slices: <=15-token answer leaves preload pending");
+
+        NemoChonkPreloadCursor long_cur;
+        for (size_t tok = 1; tok <= 400 && long_cur.has_remaining(2, 48, holds_fn, res_fn); ++tok) {
+            const int slices = nemochonk_decode_preload_slices(tok, true, false);
+            for (int s = 0; s < slices; ++s) {
+                std::vector<int> batch;
+                const int mi = long_cur.next_batch(2, 48, 32, holds_fn, res_fn, batch);
+                if (mi >= 0) for (int e : batch) res[size_t(mi)][size_t(e)] = true;
+            }
+        }
+        check(!long_cur.has_remaining(2, 48, holds_fn, res_fn),
+              "decode_preload_slices: 400-token answer completes preload during decode");
+    }
 }
 
 }  // namespace nemochonk_plan_tests
