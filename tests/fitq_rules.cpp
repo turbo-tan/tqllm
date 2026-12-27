@@ -59,6 +59,13 @@ int main() {
         v2_plan_uses_fused(plan_v2_dense_mma(262144, 5632, 4), 7u | (7u << 8)) ||
         v2_plan_uses_fused(plan_v2_dense_mma(15360, 5632, 4), 7u) ||
         !v2_plan_uses_fused(plan_v2_dense_mma(15360, 5632, 9), 7u | (7u << 8)) ||
+        plan_v2_dense_mma(256, 4096, 4, /*plain8=*/true).splits != 1 ||
+        plan_v2_dense_mma(256, 4096, 8, /*plain8=*/true).splits != 1 ||
+        !v2_plan_uses_fused(plan_v2_dense_mma(256, 4096, 4, /*plain8=*/true), 0u) ||
+        !v2_plan_uses_fused(plan_v2_dense_mma(256, 4096, 4, /*plain8=*/true), 7u) ||
+        v2_plan_uses_fused(plan_v2_dense_mma(256, 4096, 4, /*plain8=*/true), 7u << 8) ||
+        v2_exact_workspace_bytes(256, 4096, 8, true, 0u, /*plain8=*/true) != 0u ||
+        v2_exact_workspace_bytes(256, 4096, 8, true, 7u << 8, /*plain8=*/true) == 0u ||
         v2_exact_workspace_bytes(262144, 5632, 8, true, 7u) != 0u ||
         v2_exact_workspace_bytes(262144, 5632, 8, true, 7u | (7u << 8)) == 0u ||
         v2_use_dense_wide128(63, true) || !v2_use_dense_wide128(64, true) || v2_use_dense_wide128(512, false)) {
@@ -164,18 +171,21 @@ int main() {
     }
     for (int rows : {128, 2048, 8320, 16512}) {
         for (int cols : {512, 2048, 4096, 5632}) {
-            for (uint32_t layout : {7u, 7u | (7u << 8)}) {
-                for (bool shared : {false, true}) {
-                    size_t prev = 0;
-                    for (int n : {1, 2, 4, 7, 8, 9, 32, 64, 512, 1024}) {
-                        const size_t exact = v2_exact_workspace_bytes(rows, cols, n, shared, layout);
-                        const size_t bound = v2_dense_workspace_bytes(rows, cols, n, shared, layout);
-                        if (bound < exact || bound < prev) {
-                            std::fprintf(stderr, "FITQ 2.0 workspace non-monotonic at r=%d c=%d n=%d lay=%u sh=%d\n",
-                                         rows, cols, n, layout, int(shared));
-                            return 1;
+            for (bool plain8 : {false, true}) {
+                for (uint32_t layout : {0u, 7u, 7u << 8, 7u | (7u << 8)}) {
+                    if (!plain8 && (layout & 0xffu) == 0u) continue;
+                    for (bool shared : {false, true}) {
+                        size_t prev = 0;
+                        for (int n : {1, 2, 4, 7, 8, 9, 32, 64, 512, 1024}) {
+                            const size_t exact = v2_exact_workspace_bytes(rows, cols, n, shared, layout, plain8);
+                            const size_t bound = v2_dense_workspace_bytes(rows, cols, n, shared, layout, plain8);
+                            if (bound < exact || bound < prev) {
+                                std::fprintf(stderr, "FITQ 2.0 workspace non-monotonic at r=%d c=%d n=%d p8=%d lay=%u sh=%d\n",
+                                             rows, cols, n, int(plain8), layout, int(shared));
+                                return 1;
+                            }
+                            prev = bound;
                         }
-                        prev = bound;
                     }
                 }
             }

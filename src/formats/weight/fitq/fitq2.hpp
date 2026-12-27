@@ -54,10 +54,36 @@ inline A8Act slice_v2_act(const A8Act & a, int cols, int off) {
 
 using V2Mma = void (*)(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
                        void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_plain8(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                   void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq0p5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                  void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq0p75(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                   void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq1(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq1p25(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                   void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq1p5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                  void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq1p75(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                   void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq2(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq2p5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                  void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq3(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                void * out, A8OutMode mode, cudaStream_t);
 void v2_mma_fq3p5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                  void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq4(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq4p5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
                   void * out, A8OutMode mode, cudaStream_t);
 void v2_mma_fq5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
                 void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq5p5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                  void * out, A8OutMode mode, cudaStream_t);
 void v2_mma_fq6(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
                 void * out, A8OutMode mode, cudaStream_t);
 

@@ -28,9 +28,22 @@ struct V2TypeSpec {
 
 V2TypeSpec v2_type_spec(uint32_t type) {
     switch (type) {
-        case GGML_FITQ2_FQ3P5: return {3, "FITQ2 FQ3P5", v2_mma_fq3p5};
-        case GGML_FITQ2_FQ5:   return {5, "FITQ2 FQ5", v2_mma_fq5};
-        case GGML_FITQ2_FQ6:   return {kFitqCodeFq6, "FITQ2 FQ6", v2_mma_fq6};
+        case GGML_FITQ2_PLAIN8: return {kFitqCodePlain8, "FITQ2 PLAIN8", v2_mma_plain8};
+        case GGML_FITQ2_FQ0P5:  return {kFitqCodeFq0p5,  "FITQ2 FQ0P5",  v2_mma_fq0p5};
+        case GGML_FITQ2_FQ0P75: return {kFitqCodeFq0p75, "FITQ2 FQ0P75", v2_mma_fq0p75};
+        case GGML_FITQ2_FQ1:    return {kFitqCodeFq1,    "FITQ2 FQ1",    v2_mma_fq1};
+        case GGML_FITQ2_FQ1P25: return {kFitqCodeFq1p25, "FITQ2 FQ1P25", v2_mma_fq1p25};
+        case GGML_FITQ2_FQ1P5:  return {kFitqCodeFq1p5,  "FITQ2 FQ1P5",  v2_mma_fq1p5};
+        case GGML_FITQ2_FQ1P75: return {kFitqCodeFq1p75, "FITQ2 FQ1P75", v2_mma_fq1p75};
+        case GGML_FITQ2_FQ2:    return {kFitqCodeFq2,    "FITQ2 FQ2",    v2_mma_fq2};
+        case GGML_FITQ2_FQ2P5:  return {kFitqCodeFq2p5,  "FITQ2 FQ2P5",  v2_mma_fq2p5};
+        case GGML_FITQ2_FQ3:    return {kFitqCodeFq3,    "FITQ2 FQ3",    v2_mma_fq3};
+        case GGML_FITQ2_FQ3P5:  return {kFitqCodeFq3p5,  "FITQ2 FQ3P5",  v2_mma_fq3p5};
+        case GGML_FITQ2_FQ4:    return {kFitqCodeFq4,    "FITQ2 FQ4",    v2_mma_fq4};
+        case GGML_FITQ2_FQ4P5:  return {kFitqCodeFq4p5,  "FITQ2 FQ4P5",  v2_mma_fq4p5};
+        case GGML_FITQ2_FQ5:    return {kFitqCodeFq5,    "FITQ2 FQ5",    v2_mma_fq5};
+        case GGML_FITQ2_FQ5P5:  return {kFitqCodeFq5p5,  "FITQ2 FQ5P5",  v2_mma_fq5p5};
+        case GGML_FITQ2_FQ6:    return {kFitqCodeFq6,    "FITQ2 FQ6",    v2_mma_fq6};
         default: throw std::runtime_error("FITQ2: unexpected GGUF type");
     }
 }
@@ -59,6 +72,7 @@ Mat load_v2_matrix(const WeightFormat & format, uint32_t type, const std::vector
                    int rows, int cols, const Upload & up) {
     require_v2_s8(format.name());
     const auto hdr = checked_v2_header(raw.data(), raw.size(), type, rows, cols);
+    validate_fitq2_f32_scales(raw, hdr, format.name());
     const bool expert = type == GGML_FITQ2_EXPS;
     const auto * device = static_cast<const char *>(up(raw.data(), raw.size()));
     if (!device) throw std::runtime_error(std::string(format.name()) + ": upload returned no device storage");
@@ -90,9 +104,10 @@ void multiply_v2_dense(const Mat & m, const void * x, V2DenseActKind act_kind, v
     if (!y) throw std::runtime_error("FITQ2: null output pointer");
     const size_t out_elem = a8_out_elem_bytes(mode);
     auto * y_bytes = static_cast<char *>(y);
-    const auto plan = plan_v2_dense_mma(m.rows, m.cols, n);
+    const bool plain8 = m.type == GGML_FITQ2_PLAIN8;
+    const auto plan = plan_v2_dense_mma(m.rows, m.cols, n, plain8);
     const bool fused = v2_plan_uses_fused(plan, m.layout);
-    const size_t need = v2_exact_workspace_bytes(m.rows, m.cols, n, shared_act != nullptr, m.layout);
+    const size_t need = v2_exact_workspace_bytes(m.rows, m.cols, n, shared_act != nullptr, m.layout, plain8);
     Scratch scratch(workspace, need, s);
     char * p = need ? align_ptr_v2(scratch.as<char>(), 16u) : nullptr;
     A8Act local_act{};
@@ -144,7 +159,8 @@ public:
         return true;
     }
     void validate_expert_slot(const char * slot, size_t bytes, int rows, int cols) const override {
-        (void) checked_v2_header(slot, bytes, GGML_FITQ2_EXPS, rows, cols);
+        const auto hdr = checked_v2_header(slot, bytes, GGML_FITQ2_EXPS, rows, cols);
+        validate_fitq2_f32_scales({slot, bytes}, hdr, name());
     }
     void check_expert_support() const override {
         require_v2_s8(name());
@@ -157,6 +173,7 @@ public:
         if (!raw || !dst_p || aux_bytes != 0 || (reinterpret_cast<uintptr_t>(dst_p) & 15u) != 0u) return false;
         FitqMat hdr{};
         if (!try_validate_fitq2_header(raw, raw_bytes, rows, cols, -1, 1, hdr)) return false;
+        if (!try_validate_fitq2_f32_scales(raw, raw_bytes, hdr)) return false;
         if (dst_bytes != hdr.slot_bytes) return false;
         std::memcpy(dst_p, raw, hdr.slot_bytes);
         out = {dst_p, GGML_FITQ2_EXPS, rows, cols, nullptr, this, nullptr, hdr.slot_bytes};
@@ -276,18 +293,22 @@ public:
         if (!raw || bytes < sizeof(FitqMat)) return {};
         FitqMat hdr{};
         std::memcpy(&hdr, raw, sizeof hdr);
+        const bool plain8 = spec_.code == kFitqCodePlain8;
+        const bool rot_in_ok = plain8 ? (hdr.rot_in_log2 == 0u || hdr.rot_in_log2 == 7u) : (hdr.rot_in_log2 == 7u);
+        const uint8_t want_flags = uint8_t((plain8 ? kFitqV2Plain8Flags : kFitqV2Flags) |
+                                           (hdr.rot_in_log2 ? kFitqFlagInSign : 0u));
         if (hdr.magic != FitqMat{}.magic || hdr.code != spec_.code || hdr.slot_bytes != 0 ||
-            hdr.rot_in_log2 != 7 || (hdr.flags & ~kFitqFlagOutSign) != (kFitqV2Flags | kFitqFlagInSign)) {
+            !rot_in_ok || (hdr.flags & ~kFitqFlagOutSign) != want_flags) {
             return {};
         }
         if (hdr.cols == 0 || (hdr.cols % 128u) != 0u) return {};
-        const size_t expected_signs = size_t(hdr.cols) / 8u;
+        const size_t expected_signs = hdr.rot_in_log2 ? (size_t(hdr.cols) / 8u) : 0u;
         if (hdr.sign_bytes != expected_signs || bytes < sizeof(FitqMat) + expected_signs) return {};
         // Tag bit 0x80 distinguishes FITQ 2.0 Block-128 keys from FITQ 1.0 keys.
         std::vector<char> key(1 + sizeof(uint32_t) + expected_signs);
         key[0] = char(0x80u | hdr.rot_in_log2);
         std::memcpy(key.data() + 1, &hdr.cols, sizeof(uint32_t));
-        std::memcpy(key.data() + 1 + sizeof(uint32_t), raw + sizeof(FitqMat), expected_signs);
+        if (expected_signs) std::memcpy(key.data() + 1 + sizeof(uint32_t), raw + sizeof(FitqMat), expected_signs);
         return key;
     }
     void act_a8(const Mat & m, const float * x, int n, int cols, A8Act out, cudaStream_t s) const override {
@@ -300,7 +321,7 @@ public:
         }
     }
     size_t a8_workspace_bytes(const Mat & m, int tokens, bool has_shared_act) const override {
-        return v2_dense_workspace_bytes(m.rows, m.cols, tokens, has_shared_act, m.layout);
+        return v2_dense_workspace_bytes(m.rows, m.cols, tokens, has_shared_act, m.layout, type_ == GGML_FITQ2_PLAIN8);
     }
     void project_a8(const Mat & m, const float * x, void * y, A8OutMode mode, int tokens, cudaStream_t s,
                     void * workspace, const A8Act * shared_act) const override {
@@ -329,7 +350,7 @@ namespace formats {
 
 void register_fitq2() {
     register_weight_format(GGML_FITQ2_EXPS, std::make_unique<Fitq2Experts>());
-    for (uint32_t type : {GGML_FITQ2_FQ3P5, GGML_FITQ2_FQ5, GGML_FITQ2_FQ6}) {
+    for (uint32_t type = GGML_FITQ2_FQ3P5; type <= GGML_FITQ2_FQ5P5; ++type) {
         const uint8_t code = v2_type_spec(type).code;
         register_weight_format(type, std::make_unique<Fitq2Format>(type));
         register_host_dequant_rows(type, [type, code](const void * src, size_t src_bytes, float * dst, int64_t rows, int64_t cols) {

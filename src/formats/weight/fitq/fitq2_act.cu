@@ -13,7 +13,8 @@ __global__ void __launch_bounds__(128) fitq2_act_k(Mat m, const T * __restrict__
     if (b >= nb) return;
     const int tok = tok0 + int(blockIdx.y);
     const auto & h = *static_cast<const FitqSlot *>(m.meta);
-    v2_activate_block128<T, PreAct>(in + size_t(tok) * size_t(m.cols), b, nb, in_signs(h), act, tok,
+    const uint8_t * signs = h.rot_in_log2 ? in_signs(h) : nullptr;
+    v2_activate_block128<T, PreAct>(in + size_t(tok) * size_t(m.cols), b, nb, signs, act, tok,
                                     int(threadIdx.x) & 31, clamp_scale);
 }
 
