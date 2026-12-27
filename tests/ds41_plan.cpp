@@ -1702,6 +1702,54 @@ void test_coexec_partitioners() {
     }
 }
 
+void test_determinism_planners() {
+    using tqllm::ds41_plan_pipe_waves;
+    using tqllm::ds41_plan_super_admit_cap;
+    using tqllm::ds41_super_admit_rem_gpu_ms;
+    using tqllm::ds41_super_admit_trigger_wi;
+
+    check(ds41_plan_pipe_waves(0, 0).empty(), "pipe_waves: empty");
+    check(ds41_plan_pipe_waves(0, 3) == std::vector<uint8_t>({0, 0, 0}), "pipe_waves: ram only");
+    check(ds41_plan_pipe_waves(2, 0) == std::vector<uint8_t>({1, 1}), "pipe_waves: nvme only");
+    check(ds41_plan_pipe_waves(4, 4) == std::vector<uint8_t>({0, 1, 0, 1, 0, 1, 0, 1}), "pipe_waves: 1:1");
+    check(ds41_plan_pipe_waves(4, 2) == std::vector<uint8_t>({0, 1, 0, 1, 1, 1}), "pipe_waves: fewer ram than nvme");
+    check(ds41_plan_pipe_waves(4, 13) ==
+              std::vector<uint8_t>({0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1}),
+          "pipe_waves: spreads extra ram evenly ahead of nvme waves");
+
+    for (size_t n_nvme = 0; n_nvme <= 8; ++n_nvme) {
+        for (size_t n_scr = 0; n_scr <= 20; ++n_scr) {
+            const auto plan = ds41_plan_pipe_waves(n_nvme, n_scr);
+            const auto repeat = ds41_plan_pipe_waves(n_nvme, n_scr);
+            size_t cnt_nvme = 0, cnt_scr = 0;
+            for (uint8_t v : plan) {
+                if (v == 1u) ++cnt_nvme;
+                else if (v == 0u) ++cnt_scr;
+            }
+            check(plan == repeat && plan.size() == n_nvme + n_scr && cnt_nvme == n_nvme && cnt_scr == n_scr,
+                  "pipe_waves: exact counts and deterministic repeat");
+        }
+    }
+
+    const double ms_shared = ds41_super_admit_rem_gpu_ms(8192, 4096, true);
+    const double ms_nosh = ds41_super_admit_rem_gpu_ms(8192, 4096, false);
+    check(std::fabs(ms_shared - (0.008 * 4096.0 + 0.0007 * 8192.0)) < 1e-12,
+          "super_admit_rem_gpu_ms: fixed structural estimate with shared expert");
+    check(std::fabs(ms_nosh - (0.008 * 4096.0)) < 1e-12,
+          "super_admit_rem_gpu_ms: fixed structural estimate without shared expert");
+    check(ds41_super_admit_rem_gpu_ms(100, 200, false) == 0.0 &&
+              ds41_super_admit_rem_gpu_ms(0, 0, true) == 0.0 &&
+              ds41_super_admit_rem_gpu_ms(-5, -1, true) == 0.0,
+          "super_admit_rem_gpu_ms: clamps non-positive remainders to 0");
+    check(ds41_plan_super_admit_cap(200, ms_shared, 3.5, size_t(20) * 1000 * 1000, 1) == 5u,
+          "super_admit_rem_gpu_ms: composes cleanly with ds41_plan_super_admit_cap");
+
+    check(ds41_super_admit_trigger_wi(0, 2) == 1 && ds41_super_admit_trigger_wi(0, 6) == 1 &&
+              ds41_super_admit_trigger_wi(2, 4) == 3 && ds41_super_admit_trigger_wi(1, 2) == -1 &&
+              ds41_super_admit_trigger_wi(-1, 4) == -1 && ds41_super_admit_trigger_wi(0, 1) == -1,
+          "super_admit_trigger_wi: deterministic sub-window trigger");
+}
+
 }  // namespace
 
 int main() {
@@ -1715,6 +1763,7 @@ int main() {
     test_slot_weights();
     test_adaptive_heat_policy();
     test_coexec_partitioners();
+    test_determinism_planners();
     if (failures) return 1;
     std::puts("ds41_plan: ok");
     return 0;

@@ -57,6 +57,32 @@ class SuperPrefillTest(unittest.TestCase):
         self.assertRegex(allocation, r"\s*if \(prof\.on\) \{")
         self.assertNotIn('getenv("TQLLM_DEBUG")', allocation)
 
+    def test_ds41_host_decisions_are_deterministic(self):
+        moe_src = (DS41 / "ds41_cuda_prefill_moe.cpp").read_text()
+        self.assertNotIn("host_tier_read_into_done", moe_src)
+        self.assertIn("ds41_plan_pipe_waves(", moe_src)
+        self.assertIn("det_tick()", moe_src)
+
+        sp_src = (DS41 / "ds41_cuda_super_prefill.cpp").read_text()
+        self.assertNotIn("wi0_routed.done(", sp_src)
+        self.assertNotIn("SpanEma", sp_src)
+        self.assertNotIn("cudaEventElapsedTime", sp_src)
+        self.assertIn("ds41_super_admit_rem_gpu_ms(", sp_src)
+        self.assertIn("ds41_super_admit_trigger_wi(", sp_src)
+
+        pf_src = (DS41 / "ds41_cuda_prefill.cpp").read_text()
+        self.assertNotIn("drip_bw_bpus =", pf_src)
+        self.assertNotIn("cudaEventQuery(drip_t1", pf_src)
+
+        load_src = (DS41 / "ds41_cuda_load.cpp").read_text()
+        self.assertIn("bank->set_deterministic(true);", load_src)
+
+        fwd_src = (DS41 / "ds41_cuda_forward.cpp").read_text()
+        self.assertGreaterEqual(fwd_src.count("bank->det_tick()"), 3)
+
+        cuda_src = (DS41 / "ds41_cuda.cpp").read_text()
+        self.assertIn("bank->det_tick()", cuda_src)
+
 
 if __name__ == "__main__":
     unittest.main()

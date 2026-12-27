@@ -817,6 +817,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         return out;
     };
     bank = std::make_unique<MixedExpertCache>(int(local.size()), cfg.n_experts, cfg.hidden, cfg.ff_exp, max_slots, budget, source, s());
+    bank->set_deterministic(true);
     auto caps = plan.slots;
     for (int &cap : caps) cap = std::max(cap, 1);
     bank->set_layer_slots(caps);
