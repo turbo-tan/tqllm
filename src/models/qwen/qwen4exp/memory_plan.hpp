@@ -124,12 +124,36 @@ inline size_t qsa_gather_remaining_bytes(int trunk_attn_layers, int built_trunk_
     }
     return total;
 }
-inline size_t qsa_add_sat(size_t a, size_t b) noexcept {
-    return b > SIZE_MAX - a ? SIZE_MAX : a + b;
+// Rounded capacity matching DecodeModel's kv_capacity plus headroom for full-step decode / tree verify cells.
+inline int qsa_host_gather_max_cells(int kv_cap, int kv_cap_full) noexcept {
+    const int64_t cap = std::max<int64_t>(0, std::max(kv_cap, kv_cap_full));
+    const int64_t aligned = ((cap + 1023) / 1024) * 1024;
+    const int64_t total = aligned + int64_t(2) * kFullStepMaxN;
+    return total > INT_MAX ? INT_MAX : int(total);
 }
-// Whether an existing gather's pre-allocated scratch rows can serve a d_pos (graph-capture) call without allocating.
-inline bool qsa_gather_dpos_ready(int scratch_rows, int nb, int width) noexcept {
-    return nb > 0 && width > 0 && int64_t(scratch_rows) >= int64_t(nb) * int64_t(width);
+inline int qsa_host_gather_need_cells(int base_pos, int cut_add, int tokens) noexcept {
+    const int64_t total = int64_t(base_pos) + int64_t(cut_add) + int64_t(tokens) - 1;
+    return total <= 0 ? 0 : (total > INT_MAX ? INT_MAX : int(total));
+}
+// Whether growing an existing gather's cell maps and/or row scratch leaves keep_bytes free (no row cache re-charge).
+inline bool qsa_gather_growth_fits(size_t free_bytes, size_t row_bytes, int cur_cells, int need_cells,
+                                   int cur_rows, int need_rows, size_t keep_bytes) {
+    const bool grow_cells = cur_cells < need_cells;
+    const bool grow_rows = cur_rows < need_rows;
+    if (!grow_cells && !grow_rows) return true;
+    const size_t rows = grow_rows ? size_t(std::max(0, need_rows)) : 0;
+    const size_t cells = grow_cells ? size_t(std::max(0, need_cells)) : 0;
+    size_t need = 0;
+    if (!qsa_add_mul(need, rows, row_bytes) ||
+        !qsa_add_mul(need, rows, sizeof(int32_t) + sizeof(int)) ||
+        !qsa_add_mul(need, cells, 2 * sizeof(int)))
+        return false;
+    return row_bytes > 0 && free_bytes >= need && free_bytes - need >= keep_bytes;
+}
+// Whether an existing gather's pre-allocated cells and scratch rows can serve a d_pos (graph-capture) call without allocating.
+inline bool qsa_gather_dpos_ready(int scratch_cells, int need_cells, int scratch_rows, int nb, int width) noexcept {
+    return nb > 0 && width > 0 && need_cells > 0 && scratch_cells >= need_cells &&
+           int64_t(scratch_rows) >= int64_t(nb) * int64_t(width);
 }
 // Keep threshold passed to qsa_gather_mtp_action so shrinking/releasing gathers honors both the gather reserve and
 // can_refill_lent_bytes's spare + kExpertBankMaxPadding requirement.

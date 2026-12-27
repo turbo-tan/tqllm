@@ -247,15 +247,33 @@ int main() {
               qsa_gather_remaining_bytes(10, 0, 0, SIZE_MAX / 2, cache_rows, 131080, 64, false) == SIZE_MAX &&
               qsa_gather_remaining_bytes(10, 1, 0, row_bytes, cache_rows, 131080, 64, false) == 9 * cache_bytes + slice64_bytes &&
               qsa_gather_remaining_bytes(0, 0, 0, row_bytes, cache_rows, 131080, 64, false) == 0 &&
+              // Trunk-only split count (5, matching planned_host_gather_bytes) charges 0 when all 5 trunk layers are ready;
+              // passing MTP-inclusive 6 instead is what previously over-charged one cache_bytes.
               qsa_gather_remaining_bytes(plan_attention_layers(10, 5, true, false), 5, slice64_rows, row_bytes, cache_rows, 131080, 64, false) == 0 &&
               qsa_gather_remaining_bytes(plan_attention_layers(10, 5, true, true), 5, slice64_rows, row_bytes, cache_rows, 131080, 64, false) == cache_bytes &&
-              qsa_add_sat(1024, SIZE_MAX) == SIZE_MAX && qsa_add_sat(1024, 2048) == 3072 &&
-              !qsa_gather_dpos_ready(0, 16, 2051) && !qsa_gather_dpos_ready(16, 16, 2051) &&
-              qsa_gather_dpos_ready(decode_rows, 16, 2051) && !qsa_gather_dpos_ready(decode_rows, 17, 2051) &&
-              !qsa_gather_dpos_ready(decode_rows, 0, 2051) &&
+              tqllm::prefill_add_sat(1024, SIZE_MAX) == SIZE_MAX && tqllm::prefill_add_sat(1024, 2048) == 3072 &&
+              qsa_host_gather_max_cells(131000, 0) == 131072 + 2 * kFullStepMaxN &&
+              qsa_host_gather_max_cells(131072, 131072) == 131072 + 2 * kFullStepMaxN &&
+              qsa_host_gather_max_cells(0, 0) == 2 * kFullStepMaxN &&
+              qsa_host_gather_need_cells(100, 17, 16) == 132 &&
+              qsa_host_gather_need_cells(100, 1, 95) == 195 &&
+              !qsa_gather_dpos_ready(1024, 2048, decode_rows, 16, 2051) &&
+              !qsa_gather_dpos_ready(2048, 2048, 0, 16, 2051) &&
+              !qsa_gather_dpos_ready(2048, 2048, 16, 16, 2051) &&
+              qsa_gather_dpos_ready(2048, 2048, decode_rows, 16, 2051) &&
+              !qsa_gather_dpos_ready(2048, 2048, decode_rows, 17, 2051) &&
+              !qsa_gather_dpos_ready(2048, 2048, decode_rows, 0, 2051) &&
+              !qsa_gather_dpos_ready(2048, 0, decode_rows, 16, 2051) &&
+              qsa_gather_growth_fits(sc_keep + size_t(2048) * 8, row_bytes, 1024, 2048, decode_rows, decode_rows, sc_keep) &&
+              !qsa_gather_growth_fits(sc_keep + size_t(2048) * 8 - 1, row_bytes, 1024, 2048, decode_rows, decode_rows, sc_keep) &&
+              qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8), row_bytes, 2048, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
+              !qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8) - 1, row_bytes, 2048, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
+              qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8) + size_t(2048) * 8, row_bytes, 1024, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
+              !qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8) + size_t(2048) * 8 - 1, row_bytes, 1024, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
+              qsa_gather_growth_fits(0, row_bytes, 2048, 2048, decode_rows, decode_rows, sc_keep) &&
               plan10 == 10 * cache_bytes + slice64_bytes + plan_map_bytes,
               "qsa gather remaining bytes: charges unbuilt trunk layers, shrunk-scratch regrowth, and full peak on grid");
-        // prefill_plan saturates SIZE_MAX context_bytes and prompt_tokens * context_bytes_per_token instead of wrapping.
+        // prefill_plan and apply_layer_outer_group saturate SIZE_MAX context_bytes / group terms instead of wrapping.
         {
             tqllm::PrefillShape ps;
             ps.hidden = 2048; ps.hc = 4; ps.expert_ff = 512; ps.topk = 8; ps.experts = 256; ps.layers = 40;
@@ -266,9 +284,18 @@ int main() {
             const auto sat_ctx = tqllm::prefill_plan(ps, pt, 1024, size_t(16) << 30);
             pt.context_bytes = 0; pt.context_bytes_per_token = SIZE_MAX / 2;
             const auto sat_mul = tqllm::prefill_plan(ps, pt, 1024, size_t(16) << 30);
+            tqllm::PrefillPlan outer_sat = sat_ctx;
+            outer_sat.trunk_peak = size_t(4) << 30;
+            outer_sat.catchup_peak = size_t(2) << 30;
+            outer_sat.need = SIZE_MAX;
+            tqllm::apply_layer_outer_group(outer_sat, size_t(8) << 30, size_t(16) << 30);
+            const std::vector<std::pair<int, int>> spans = {{0, 1024}, {1024, 2048}, {2048, 3072}};
+            const size_t g_sat = tqllm::prefill_mul_sat(size_t(layer_outer_group_tokens(spans, 3, 2)), SIZE_MAX / 2);
             check(sat_ctx.need == SIZE_MAX && sat_ctx.host_copies > 0 &&
-                  sat_mul.need == SIZE_MAX && sat_mul.host_copies > 0,
-                  "prefill_plan saturation: SIZE_MAX context_bytes or overflowing per-token term stays SIZE_MAX and keeps staging");
+                  sat_mul.need == SIZE_MAX && sat_mul.host_copies > 0 &&
+                  outer_sat.need == SIZE_MAX && outer_sat.release == SIZE_MAX - (size_t(16) << 30) &&
+                  g_sat == SIZE_MAX && tqllm::prefill_add_sat(outer_sat.need, 4096) == SIZE_MAX,
+                  "prefill_plan and layer-outer saturation: SIZE_MAX context/group terms never wrap");
         }
         // Incremental scratch regrowth check for an existing gather (no cache or cell maps re-charged).
         const size_t slice24_bytes = row_bytes * size_t(qsa_gather_rows(24)) + size_t(qsa_gather_rows(24)) * 8;

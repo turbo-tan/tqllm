@@ -982,8 +982,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         const bool uses_qsa = P0 + plan_T > sparse_from_plan;
         const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
         const size_t gather_bytes = planned_host_gather_bytes(checkpoint, kv_host, uses_qsa, plan_cap, kv_keep, plan_grid, gather_rb);
-        t.context_bytes = tqllm::flashnext::qsa_add_sat(tqllm::prefill_context_bytes(plan_cap, block, attn, checkpoint.attention_kvheads, checkpoint.attention_dim,
-                                                                                     c.index_dim, 4, 2048, f_.mem_shape.kv_pos_bytes, uses_qsa, kv_dev_rows), gather_bytes);
+        t.context_bytes = tqllm::prefill_add_sat(tqllm::prefill_context_bytes(plan_cap, block, attn, checkpoint.attention_kvheads, checkpoint.attention_dim,
+                                                                              c.index_dim, 4, 2048, f_.mem_shape.kv_pos_bytes, uses_qsa, kv_dev_rows), gather_bytes);
         // the QSA score scratch holds one block of queries when the prompt enters QSA; shorter prompts never allocate it
         const int score_q = uses_qsa ? std::min(block, plan_T) : 0;
         t.arena_bytes = tqllm::prefill_arena_req(f_.arena_prefill, arena_chunk, score_q, checkpoint.attention_heads, size_t(64) << 20, uses_qsa, qsa_score_elem(uses_qsa, plan_T, chunk));
@@ -1263,10 +1263,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                                                             size_t(64) << 20, false) : areq;
                 const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
                 const size_t gather_bytes = planned_host_gather_bytes(checkpoint, kv_host, qsa_active, plan_cap, kv_keep, false, gather_rb);
-                const size_t ctx_b = tqllm::flashnext::qsa_add_sat(tqllm::prefill_context_bytes(plan_cap, block, unalloc_attn, checkpoint.attention_kvheads,
+                const size_t ctx_b = tqllm::prefill_add_sat(tqllm::prefill_context_bytes(plan_cap, block, unalloc_attn, checkpoint.attention_kvheads,
                                                                 checkpoint.attention_dim, c.index_dim, 4, 2048,
                                                                 f_.mem_shape.kv_pos_bytes, qsa_active, kv_dev_rows), host_kv_back);
-                tn.context_bytes = tqllm::flashnext::qsa_add_sat(ctx_b, gather_bytes);
+                tn.context_bytes = tqllm::prefill_add_sat(ctx_b, gather_bytes);
                 tn.workspace_bytes = tqllm::flashnext::select_prefill_reserve_bytes(
                     f_.cp->run.tune.reserve_set, f_.cp->run.tune.reserve_mb, qsa_active, tqllm::has_mma_m16n8());
                 tn.policy.expert_io = volta_direct ? tqllm::PrefillExpertIo::DirectOut : tqllm::PrefillExpertIo::FullIntermediates;
@@ -1283,7 +1283,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 // buffers needed ("host K/V back 572 MB" counted, 1936 MB moved: out of memory at 122K on 16 GB)
                 if (const size_t counted = tqllm::flashnext::kv_back_counted(host_kv_back, move_kv_back ? host_kv_all : host_kv_back, p_sized.need, fr + banks_total);
                     counted > host_kv_back) {
-                    tn.context_bytes = tqllm::flashnext::qsa_add_sat(tn.context_bytes, counted - host_kv_back); host_kv_back = counted;
+                    tn.context_bytes = tqllm::prefill_add_sat(tn.context_bytes, counted - host_kv_back); host_kv_back = counted;
                     p_sized = tqllm::prefill_plan(sh, tn, T, fr);
                 }
                 if (tqllm::debug_on("mem"))
@@ -1394,13 +1394,14 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                     t2.stage = k;
                     p2 = tqllm::prefill_plan(sh, t2, T, free_b);
                     g = tqllm::largest_prefill_window(n, 1, [&](int k_chunks) {
-                        return p2.need + tqllm::flashnext::layer_outer_group_tokens(spans, n, k_chunks) * per_token <= room ? std::optional(k_chunks) : std::nullopt;
+                        const size_t g_bytes = tqllm::prefill_mul_sat(size_t(tqllm::flashnext::layer_outer_group_tokens(spans, n, k_chunks)), per_token);
+                        return tqllm::prefill_add_sat(p2.need, g_bytes) <= room ? std::optional(k_chunks) : std::nullopt;
                     }).value_or(1);
                     if (g >= 2) { k2 = k; break; }
                 }
                 if (g >= 2) {
                     outer = n; outer_group = g; plan = p2; f_.cp->rt.prefill_stage = k2;
-                    tqllm::apply_layer_outer_group(plan, tqllm::flashnext::layer_outer_group_tokens(spans, n, g) * per_token, free_b);
+                    tqllm::apply_layer_outer_group(plan, tqllm::prefill_mul_sat(size_t(tqllm::flashnext::layer_outer_group_tokens(spans, n, g)), per_token), free_b);
                     plan.host_copies = plan.host_copies / size_t(std::max(1, plan.chunks)) * tqllm::flashnext::layer_outer_stream_passes(spans, outer, outer_group);
                     if (max_span > 0 && max_span < chunk) arena_req = plan.chunk.arena;
                 }
@@ -1897,10 +1898,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             S().model_->ensure_kv_tail_on_device(tqllm::flashnext::request_rows_end(P, count, f_.drafts, S().model_->kv_capacity));
     }
     // a long prompt's prefill slices grew the shared gather rows: back to the decode size before the refill takes the memory
-    if (const size_t fr = tqllm_cuda::QsaGather::shrink_shared(tqllm::flashnext::qsa_gather_rows(tqllm::flashnext::kQsaGatherDecodeQueries))) {
-        ++f_.cp->rt.kv_epoch;
+    if (const size_t fr = shrink_shared_host_gather(*f_.cp, tqllm::flashnext::qsa_gather_rows(tqllm::flashnext::kQsaGatherDecodeQueries)))
         if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: host K/V gather rows back to the decode size: %.0f MB freed\n", fr / 1048576.0);
-    }
     if (const size_t fr = f_.cp->shrink_fp8_x()) {  // and the FP8 activation rows the prompt's projections grew
         ++f_.cp->rt.kv_epoch;
         if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: FP8 activation rows back to the start size: %.0f MB freed\n", fr / 1048576.0);

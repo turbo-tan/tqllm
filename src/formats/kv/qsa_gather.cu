@@ -175,6 +175,10 @@ struct QsaGather::Scratch : QsaScratchState {
 static QsaGather::Scratch & shared_gather_scratch() { static QsaGather::Scratch g; return g; }
 int QsaGather::shared_rows() { return shared_gather_scratch().rows; }
 int QsaGather::scratch_rows() const { return sc_ ? sc_->rows : 0; }
+int QsaGather::scratch_cells() const { return sc_ ? sc_->cells : 0; }
+void QsaGather::reserve_scratch(int max_cells, int max_rows, cudaStream_t stream) {
+    if (sc_) sc_->need(max_cells, max_rows, row_k_bytes_, row_v_bytes_, stream);
+}
 size_t QsaGather::shrink_shared(int max_rows) {
     Scratch & g = shared_gather_scratch();
     return qsa_scratch_shrink(

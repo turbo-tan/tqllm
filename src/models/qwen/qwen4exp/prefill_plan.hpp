@@ -446,8 +446,8 @@ inline PrefillTuning layer_outer_tuning(const PrefillShape & s, const PrefillTun
 inline void apply_layer_outer_group(PrefillPlan & plan, size_t group_bytes, size_t free_bytes) {
     const size_t peak0 = std::max(plan.trunk_peak, plan.catchup_peak);
     const size_t ctx_bytes = plan.need > peak0 ? plan.need - peak0 : 0;
-    plan.trunk_peak += group_bytes;
-    plan.need = std::max(plan.trunk_peak, plan.catchup_peak) + ctx_bytes;
+    plan.trunk_peak = prefill_add_sat(plan.trunk_peak, group_bytes);
+    plan.need = prefill_add_sat(std::max(plan.trunk_peak, plan.catchup_peak), ctx_bytes);
     plan.release = plan.need > free_bytes ? plan.need - free_bytes : 0;
 }
 // The room of a prompt whose plan on the fixed room did not fit (PlanShort: another program took GPU memory since the
