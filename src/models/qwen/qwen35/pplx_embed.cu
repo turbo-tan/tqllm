@@ -1,4 +1,5 @@
 #include "pplx_embed.hpp"
+#include "pplx_gemm_policy.hpp"
 #include "common_kernels.cuh"
 
 #include "device_caps.hpp"
@@ -950,13 +951,22 @@ private:
         cublasLtMatmulDescDestroy(op);
     }
 #endif
-    // Exact BF16 GEMM via cuBLASLt with bucketed heuristic autotune (falls back to cublasGemmEx if needed).
+    // Exact BF16 GEMM via a single fixed row-invariant cuBLASLt algorithm per (out, in), falling back to cublasGemmEx.
     void gemm_bf16_lt(const __nv_bfloat16 * X, const __nv_bfloat16 * W, __nv_bfloat16 * Y, size_t rows, int in, int out) {
         const int r = int(rows);
         const float one = 1.f, zero = 0.f;
-        if (!blas_lt_ || r <= 4096) {
+        auto fallback_gemm = [&]() {
             ck(cublasGemmEx(blas_fast_, CUBLAS_OP_T, CUBLAS_OP_N, out, r, in, &one, W, CUDA_R_16BF, in,
-                            X, CUDA_R_16BF, in, &zero, Y, CUDA_R_16BF, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "gemm (bf16)");
+                            X, CUDA_R_16BF, in, &zero, Y, CUDA_R_16BF, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm (bf16)");
+        };
+        if (!blas_lt_) {
+            fallback_gemm();
+            return;
+        }
+        const auto key = std::make_pair(out, in);
+        auto it = bf16_algos_.find(key);
+        if (it != bf16_algos_.end() && !it->second.valid) {
+            fallback_gemm();
             return;
         }
         cublasLtMatmulDesc_t op;
@@ -964,58 +974,76 @@ private:
         const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
         ck(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)), "bf16 ta");
         ck(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)), "bf16 tb");
-        cublasLtMatrixLayout_t la, lb, lc;
+        cublasLtMatrixLayout_t la;
         ck(cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, in, out, in), "bf16 la");
-        ck(cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, in, r, in), "bf16 lb");
-        ck(cublasLtMatrixLayoutCreate(&lc, CUDA_R_16BF, out, r, out), "bf16 lc");
 
-        const int rb = (r <= 256) ? 256 : (r <= 1024) ? 1024 : (r <= 4096) ? 4096 : 16384;
-        const auto key = std::make_tuple(out, in, rb);
-        auto it = bf16_algos_.find(key);
-        auto pick_algo = [&]() -> bool {
-            cublasLtMatmulPreference_t pref;
-            ck(cublasLtMatmulPreferenceCreate(&pref), "bf16 pref");
-            ck(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes_, sizeof(lt_ws_bytes_)), "bf16 ws");
-            cublasLtMatmulHeuristicResult_t h[8]{};
-            int nh = 0;
-            cublasLtMatmulAlgoGetHeuristic(blas_lt_, op, la, lb, lc, lc, pref, 8, h, &nh);
-            cublasLtMatmulPreferenceDestroy(pref);
-            if (!nh) return false;
-            int best = 0;
-            if (nh > 1) {
-                cudaEvent_t e0, e1;
-                cudaEventCreate(&e0); cudaEventCreate(&e1);
-                float best_ms = 1e30f;
+        auto pick_algo = [&](int out_dim, int in_dim) -> CachedAlgo {
+            CachedAlgo picked{};
+            const uint64_t max_ws = uint64_t(lt_ws_bytes_);
+            const uint32_t red_none = CUBLASLT_REDUCTION_SCHEME_NONE;
+            for (int probe_r : pplx_bf16_probe_rows()) {
+                cublasLtMatrixLayout_t lb_p, lc_p;
+                ck(cublasLtMatrixLayoutCreate(&lb_p, CUDA_R_16BF, in_dim, probe_r, in_dim), "bf16 probe lb");
+                ck(cublasLtMatrixLayoutCreate(&lc_p, CUDA_R_16BF, out_dim, probe_r, out_dim), "bf16 probe lc");
+                cublasLtMatmulPreference_t pref;
+                ck(cublasLtMatmulPreferenceCreate(&pref), "bf16 pref");
+                ck(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws)), "bf16 ws");
+                ck(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_none, sizeof(red_none)), "bf16 red");
+                cublasLtMatmulHeuristicResult_t h[32]{};
+                int nh = 0;
+                const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(blas_lt_, op, la, lb_p, lc_p, lc_p, pref, 32, h, &nh);
+                cublasLtMatmulPreferenceDestroy(pref);
+                cublasLtMatrixLayoutDestroy(lc_p);
+                cublasLtMatrixLayoutDestroy(lb_p);
+                if (hst != CUBLAS_STATUS_SUCCESS || nh <= 0) continue;
+
+                std::vector<PplxBf16AlgoCandidate> cands(static_cast<size_t>(nh));
                 for (int i = 0; i < nh; ++i) {
-                    if (cublasLtMatmul(blas_lt_, op, &one, W, la, X, lb, &zero, Y, lc, Y, lc, &h[i].algo, lt_ws_, lt_ws_bytes_, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS) continue;
-                    cudaEventRecord(e0, cudaStreamPerThread);
-                    const bool ok = cublasLtMatmul(blas_lt_, op, &one, W, la, X, lb, &zero, Y, lc, Y, lc, &h[i].algo, lt_ws_, lt_ws_bytes_, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS;
-                    cudaEventRecord(e1, cudaStreamPerThread);
-                    cudaEventSynchronize(e1);
-                    float ms = 0.f;
-                    cudaEventElapsedTime(&ms, e0, e1);
-                    if (ok && ms < best_ms) best_ms = ms, best = i;
+                    int32_t splitk = 0;
+                    uint32_t red = 0;
+                    size_t sz_s = 0, sz_r = 0;
+                    const bool ok_s = cublasLtMatmulAlgoConfigGetAttribute(&h[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz_s) == CUBLAS_STATUS_SUCCESS && sz_s == sizeof(splitk);
+                    const bool ok_r = cublasLtMatmulAlgoConfigGetAttribute(&h[i].algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red), &sz_r) == CUBLAS_STATUS_SUCCESS && sz_r == sizeof(red);
+                    cands[size_t(i)] = (ok_s && ok_r) ? PplxBf16AlgoCandidate{int(splitk), red, h[i].workspaceSize}
+                                                      : PplxBf16AlgoCandidate{2, 0u, h[i].workspaceSize};
                 }
-                cudaEventDestroy(e0); cudaEventDestroy(e1);
+                const int best = pplx_bf16_select_algo(cands, lt_ws_bytes_, int(pass_tokens_), [&](size_t idx, int cr) {
+                    cublasLtMatrixLayout_t lb_c = nullptr, lc_c = nullptr;
+                    if (cublasLtMatrixLayoutCreate(&lb_c, CUDA_R_16BF, in_dim, cr, in_dim) != CUBLAS_STATUS_SUCCESS) return false;
+                    if (cublasLtMatrixLayoutCreate(&lc_c, CUDA_R_16BF, out_dim, cr, out_dim) != CUBLAS_STATUS_SUCCESS) {
+                        cublasLtMatrixLayoutDestroy(lb_c);
+                        return false;
+                    }
+                    cublasLtMatmulHeuristicResult_t chk{};
+                    const cublasStatus_t cst = cublasLtMatmulAlgoCheck(blas_lt_, op, la, lb_c, lc_c, lc_c, &h[idx].algo, &chk);
+                    cublasLtMatrixLayoutDestroy(lc_c);
+                    cublasLtMatrixLayoutDestroy(lb_c);
+                    return cst == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= lt_ws_bytes_;
+                });
+                if (best >= 0) {
+                    picked.algo = h[best].algo;
+                    picked.valid = true;
+                    break;
+                }
             }
-            bf16_algos_[key] = h[best].algo;
-            return true;
+            return picked;
         };
-        bool ok = (it != bf16_algos_.end()) || pick_algo();
-        if (ok) {
-            auto & algo = bf16_algos_[key];
-            if (cublasLtMatmul(blas_lt_, op, &one, W, la, X, lb, &zero, Y, lc, Y, lc, &algo, lt_ws_, lt_ws_bytes_, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS) {
-                ok = pick_algo() && cublasLtMatmul(blas_lt_, op, &one, W, la, X, lb, &zero, Y, lc, Y, lc, &bf16_algos_[key], lt_ws_, lt_ws_bytes_, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS;
-            }
+
+        if (it == bf16_algos_.end()) it = bf16_algos_.emplace(key, pick_algo(out, in)).first;
+        const CachedAlgo & cached = it->second;
+        bool ok = false;
+        if (cached.valid) {
+            cublasLtMatrixLayout_t lb, lc;
+            ck(cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, in, r, in), "bf16 lb");
+            ck(cublasLtMatrixLayoutCreate(&lc, CUDA_R_16BF, out, r, out), "bf16 lc");
+            ok = cublasLtMatmul(blas_lt_, op, &one, W, la, X, lb, &zero, Y, lc, Y, lc, &cached.algo,
+                                lt_ws_, lt_ws_bytes_, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS;
+            cublasLtMatrixLayoutDestroy(lc);
+            cublasLtMatrixLayoutDestroy(lb);
         }
-        cublasLtMatrixLayoutDestroy(lc);
-        cublasLtMatrixLayoutDestroy(lb);
         cublasLtMatrixLayoutDestroy(la);
         cublasLtMatmulDescDestroy(op);
-        if (!ok) {
-            ck(cublasGemmEx(blas_fast_, CUBLAS_OP_T, CUBLAS_OP_N, out, r, in, &one, W, CUDA_R_16BF, in,
-                            X, CUDA_R_16BF, in, &zero, Y, CUDA_R_16BF, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm (bf16)");
-        }
+        if (!ok) fallback_gemm();
     }
     // Y[rows][out] = X W^T (exact BF16 Tensor Cores with FP32 accumulate, or MXFP8/FP8 when --exact off --prefill-fp8 on)
     void mm_bf16(const __nv_bfloat16 * X, const FMat & M, __nv_bfloat16 * Y, size_t rows, int in, int out) {
@@ -1336,7 +1364,12 @@ private:
     cublasLtHandle_t blas_lt_ = nullptr;
     void * lt_ws_ = nullptr;
     size_t lt_ws_bytes_ = 0;
-    std::map<std::tuple<int, int, int>, cublasLtMatmulAlgo_t> fp8_algos_, bf16_algos_;
+    struct CachedAlgo {
+        cublasLtMatmulAlgo_t algo{};
+        bool valid = false;
+    };
+    std::map<std::tuple<int, int, int>, cublasLtMatmulAlgo_t> fp8_algos_;
+    std::map<std::pair<int, int>, CachedAlgo> bf16_algos_;
     Buf fp8_x_, fp8_sx_, fp8_c_;
     static constexpr int kSide = 8;
     static constexpr size_t kGridY = 65535;
