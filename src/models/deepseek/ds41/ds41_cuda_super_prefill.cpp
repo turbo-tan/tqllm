@@ -525,6 +525,30 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
 
         // Advance Engram hashes chronologically once across the entire super-window.
         const std::vector<int64_t> hashes = advance_engram_hashes(ids, total, has_img ? img_mask.data() : nullptr);
+        // Destroyed BEFORE `hashes` so any background Engram cache prefetch drains before `hashes` goes out of scope.
+        Ds41EngramPrefetcher::DrainGuard super_engram_drain{engram_prefetch.get()};
+
+        std::vector<int> pf_engram_layers;
+        const bool can_cache_pf_engram = engram_prefetch && engram.is_open() &&
+                                         engram.cache_capacity_rows() > 0 && !hashes.empty() && cfg.engram_cols > 0;
+        if (can_cache_pf_engram) {
+            for (int l = lo; l < hi; ++l)
+                if (local[size_t(l - lo)].engram_gate && cfg.engram_index(l) >= 0) pf_engram_layers.push_back(l);
+        }
+        size_t next_pf_eng = 0;
+        int prefetched_cache_eidx = -1;
+        auto maybe_prefetch_engram_cache = [&](int cur_layer) {
+            if (!can_cache_pf_engram || prefetched_cache_eidx >= 0) return;
+            while (next_pf_eng < pf_engram_layers.size() && pf_engram_layers[next_pf_eng] <= cur_layer) ++next_pf_eng;
+            if (next_pf_eng >= pf_engram_layers.size()) return;
+            const int target_l = pf_engram_layers[next_pf_eng];
+            const int eidx = cfg.engram_index(target_l);
+            const size_t layer_rows = size_t(total) * size_t(cfg.engram_cols);
+            const int64_t *layer_hashes = hashes.data() + size_t(eidx) * layer_rows;
+            engram_prefetch->start({{eidx, layer_hashes, layer_rows, nullptr}}, false);
+            prefetched_cache_eidx = eidx;
+            ++next_pf_eng;
+        };
         std::vector<int64_t> emb_rows;
         if (lo == 0) {
             emb_rows.resize(size_t(total));
@@ -626,7 +650,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             ~PrefillAdmitGuard() {
                 if (ht) ht->abort_prefill_admit_free();
             }
-        } admit_guard{host_tier_enabled_in_bank ? host_tier.get() : nullptr};
+        };
 
         auto active_sub_slice = [&](int layer, int wi_idx) -> std::pair<int, int> {
             const int l_in_off = std::clamp(yoco.start_in(layer) - wpos, 0, total);
@@ -726,6 +750,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 return;
             }
             const int eidx = cfg.engram_index(target_l);
+            if (prefetched_cache_eidx == eidx) return;
             const int cols = cfg.engram_cols;
             const int64_t *layer_hashes =
                 hashes.data() + (size_t(eidx) * size_t(total) + size_t(target_woff)) * size_t(cols);
@@ -940,6 +965,8 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             }
         }
 
+        if (can_cache_pf_engram) maybe_prefetch_engram_cache(lo - 1);
+
         for (int l = lo; l < hi; ++l) {
             gate.check();
             const auto &w = local[l - lo];
@@ -977,6 +1004,9 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 want_admit_pref && first_moe_wi >= 0 && first_moe_nw * 2 >= subs[size_t(first_moe_wi)].second;
             bool admit_pending = want_admit_pref;
             bool admit_kicked = false;
+            // Declared before admit_guard so exception/cancel unwinds abort ReadPool before resuming Engram prefetch.
+            Ds41EngramPrefetcher::PauseGuard admit_engram_pause;
+            PrefillAdmitGuard admit_guard{host_tier_enabled_in_bank ? host_tier.get() : nullptr};
             (void)sh_span.sample(/*query_first=*/true);
             auto try_kick_admit = [&](int rem_tokens, bool block_wait) {
                 if (!admit_pending) return;
@@ -1026,7 +1056,9 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 std::vector<int> miss_ids;
                 miss_ids.reserve(cap);
                 for (size_t i = 0; i < cap; ++i) miss_ids.push_back(miss[i].second);
+                admit_engram_pause.pause(engram_prefetch.get());
                 admit_kicked = host_tier->start_prefill_admit_free(local_layer, miss_ids);
+                if (!admit_kicked) admit_engram_pause.resume();
             };
 
             if (sp.pipe_ready && l > lo && !h2d_pending) {
@@ -1191,6 +1223,10 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         }
                         const bool pre_dq = dequant_once(w.engram.mat);
                         const size_t eff_q = size_t(std::min(out_nw, out_attn_chunk)) * heads * D;
+                        if (wi == 0 && prefetched_cache_eidx == eidx) {
+                            engram_prefetch->wait(eidx);
+                            prefetched_cache_eidx = -1;
+                        }
                         if (size_t(out_nw) * engram_w <= eff_q && size_t(hc + 1) * H <= eff_q) {
                             const size_t eng_elems = size_t(out_nw) * engram_w;
                             if (row_pref_kind == RowPrefKind::Engram && row_pref_layer == l && row_pref_wi == wi) {
@@ -1244,6 +1280,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         }
                         lap(Ds41Prof::embed);
                         sub_tick(sub_prof.engram_ms, t_wi);
+                        if (wi + 1 == M) maybe_prefetch_engram_cache(l);
                     } else if (prof.on) {
                         t_wi = Ds41Prof::Clock::now();
                     }
@@ -1306,8 +1343,16 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 }
                 sub_tick(sub_prof.shared_exp_ms, t_sh);
             }
-            if (admit_kicked) host_tier->finish_prefill_admit_free();
+            if (admit_kicked) {
+                host_tier->finish_prefill_admit_free();
+                admit_engram_pause.resume();
+            }
             if (row_pref_kind == RowPrefKind::None && l + 1 < hi && local[size_t(l + 1 - lo)].engram_gate) {
+                const int next_eidx = cfg.engram_index(l + 1);
+                if (prefetched_cache_eidx == next_eidx && engram_prefetch && engram_prefetch->is_done(next_eidx)) {
+                    engram_prefetch->wait(next_eidx);
+                    prefetched_cache_eidx = -1;
+                }
                 const int slot = (row_stage.copied.busy() && !sp.row_alt.copied.busy()) ? 1 : 0;
                 kick_engram_pref(l + 1, 0, slot);
             }

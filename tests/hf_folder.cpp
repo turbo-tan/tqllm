@@ -218,10 +218,12 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
                      "read_slice_body rejects out-of-range expert index");
     }
 
-    // Check Engram lazy MXFP8 gather (unsorted + duplicate rows).
+    // Check Engram lazy MXFP8 gather (unsorted + duplicate rows) and raw GGML_MXFP8 gather parity.
     {
         const auto & et = f.tensors.at("per_layer_token_embd.weight");
-        check(bool(et.gather) && et.ne == std::vector<uint64_t>({edim, 88}), "ds41 HF Engram gather table shape");
+        check(bool(et.gather) && bool(et.gather_raw) && et.gather_raw_type == GGML_MXFP8 &&
+                  et.ne == std::vector<uint64_t>({edim, 88}),
+              "ds41 HF Engram gather + gather_raw table shape");
         const std::vector<uint64_t> rows = {70, 5, 70, 0};
         std::vector<float> out(rows.size() * size_t(edim), -99.f);
         et.gather(rows, out.data());
@@ -231,6 +233,22 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
               std::fabs(out[2 * edim + 0] - 0.75f) < 1e-6f &&
               std::fabs(out[3 * edim + 0] - 1.0f) < 1e-6f,
               "ds41 HF Engram MXFP8 gather decodes unsorted + duplicate rows accurately");
+        const size_t raw_b = size_t(edim) + size_t(edim) / 32u;
+        std::vector<uint8_t> raw_unsorted(rows.size() * raw_b, 0xA5u);
+        et.gather_raw(rows, raw_unsorted.data());
+        check(raw_unsorted[0 * raw_b + 0] == 0x3Cu && raw_unsorted[0 * raw_b + edim] == 126u &&
+              raw_unsorted[1 * raw_b + 0] == 0x40u && raw_unsorted[1 * raw_b + 7] == 0xB8u &&
+              raw_unsorted[1 * raw_b + edim] == 129u &&
+              std::memcmp(raw_unsorted.data() + 2 * raw_b, raw_unsorted.data() + 0 * raw_b, raw_b) == 0 &&
+              raw_unsorted[3 * raw_b + 0] == 0x38u && raw_unsorted[3 * raw_b + edim] == 127u,
+              "ds41 HF Engram gather_raw unsorted + duplicate packs exact E4M3 + E8M0 bytes");
+        const std::vector<uint64_t> srows = {0, 5, 70};
+        std::vector<uint8_t> raw_sorted(srows.size() * raw_b, 0x5Au);
+        et.gather_raw(srows, raw_sorted.data());
+        check(std::memcmp(raw_sorted.data() + 0 * raw_b, raw_unsorted.data() + 3 * raw_b, raw_b) == 0 &&
+              std::memcmp(raw_sorted.data() + 1 * raw_b, raw_unsorted.data() + 1 * raw_b, raw_b) == 0 &&
+              std::memcmp(raw_sorted.data() + 2 * raw_b, raw_unsorted.data() + 0 * raw_b, raw_b) == 0,
+              "ds41 HF Engram gather_raw sorted fast-path matches unsorted path byte-for-byte");
     }
 
     // 3. Multi-module padded Engram shard + parallel (>64 requests, >=256 distinct rows) gather regression test.
@@ -451,31 +469,50 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
             const GgufFile uf = gguf_open(ud.string());
             const auto & uet = uf.tensors.at("per_layer_token_embd.weight");
             const uint64_t total_r = lrows0 + lrows1;
-            // count == 0 no-op.
+            const size_t raw_b = size_t(edim) + 1u;
+            auto row_raw_match = [&](const uint8_t * got_raw, uint64_t g_row) -> bool {
+                const bool m1 = g_row >= lrows0;
+                const uint64_t local = m1 ? (g_row - lrows0) : g_row;
+                const uint64_t seed = m1 ? 3u : 1u;
+                for (uint64_t c = 0; c < edim; ++c)
+                    if (got_raw[size_t(c)] != row_qbyte(local, c, seed)) return false;
+                return got_raw[size_t(edim)] == row_sbyte(local, 0, seed);
+            };
+            // count == 0 no-op for both gather and gather_raw.
             uet.gather({}, nullptr);
-            // 1-row gather on boundaries + actual 4 KiB weight-straddling rows (bitwise memcmp, catching -0.0 vs +0.0).
+            uet.gather_raw({}, nullptr);
+            // 1-row gather & gather_raw on boundaries + actual 4 KiB weight-straddling rows.
             std::vector<uint64_t> singles = {0, lrows0 - 1, lrows0, total_r - 1};
             for (uint64_t sr : straddle_rows) singles.push_back(sr);
             for (uint64_t r : singles) {
                 std::vector<float> one(size_t(edim), -99.f);
+                std::vector<uint8_t> one_raw(raw_b, 0xA5u);
                 uet.gather({r}, one.data());
+                uet.gather_raw({r}, one_raw.data());
                 check(row_bits_match(one.data(), r), "engram unique 1-row gather matches exact FP32 bits");
+                check(row_raw_match(one_raw.data(), r), "engram unique 1-row gather_raw matches exact bytes");
             }
-            // Boundary sizes: 32 (1-batch fast path), 33 (4-ring fanout), 128, 129 (both strictly-sorted and unsorted).
+            // Boundary sizes: 32 (1-batch), 33 (verify <=4-ring fanout), 128, 129 (full-ring fanout),
+            // both strictly-sorted and unsorted, for both gather and gather_raw.
             for (size_t sz : {size_t(32), size_t(33), size_t(128), size_t(129)}) {
                 std::vector<uint64_t> sorted_q(sz), unsort_q(sz);
                 for (size_t i = 0; i < sz; ++i) sorted_q[i] = (i * (total_r - 1u)) / (sz - 1u);
                 for (size_t i = 0; i < sz; ++i) unsort_q[i] = sorted_q[sz - 1u - i];
                 std::vector<float> so(sz * size_t(edim), -99.f), uo(sz * size_t(edim), -99.f);
+                std::vector<uint8_t> sr(sz * raw_b, 0x5Au), ur(sz * raw_b, 0xA5u);
                 uet.gather(sorted_q, so.data());
                 uet.gather(unsort_q, uo.data());
+                uet.gather_raw(sorted_q, sr.data());
+                uet.gather_raw(unsort_q, ur.data());
                 bool ok_b = true;
                 for (size_t i = 0; i < sz; ++i) {
                     if (!row_bits_match(so.data() + i * size_t(edim), sorted_q[i]) ||
-                        !row_bits_match(uo.data() + i * size_t(edim), unsort_q[i]))
+                        !row_bits_match(uo.data() + i * size_t(edim), unsort_q[i]) ||
+                        !row_raw_match(sr.data() + i * raw_b, sorted_q[i]) ||
+                        !row_raw_match(ur.data() + i * raw_b, unsort_q[i]))
                         ok_b = false;
                 }
-                check(ok_b, "engram boundary batch size (sorted + unsorted) matches FP32 bits");
+                check(ok_b, "engram boundary batch size (sorted + unsorted) matches FP32 and raw bytes");
             }
             // Full table unsorted + duplicates (>600 unique rows across multiple batches and 4 KiB page straddles).
             std::vector<uint64_t> all_req;
@@ -483,13 +520,17 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
             for (uint64_t i = 0; i < total_r; ++i) all_req.push_back((i * 197u + 13u) % total_r);
             for (uint64_t i = 0; i < 64; ++i) all_req.push_back((i * 7u) % total_r);
             std::vector<float> all_out(all_req.size() * size_t(edim), -99.f);
+            std::vector<uint8_t> all_raw(all_req.size() * raw_b, 0xA5u);
             uet.gather(all_req, all_out.data());
+            uet.gather_raw(all_req, all_raw.data());
             bool all_exact = true;
             for (size_t i = 0; i < all_req.size(); ++i) {
-                if (!row_bits_match(all_out.data() + i * size_t(edim), all_req[i])) all_exact = false;
+                if (!row_bits_match(all_out.data() + i * size_t(edim), all_req[i]) ||
+                    !row_raw_match(all_raw.data() + i * raw_b, all_req[i]))
+                    all_exact = false;
             }
-            check(all_exact, "engram multi-batch 4 KiB page-dedup gather matches every unique row bit-for-bit");
-            // Concurrent 3-thread gather: 1 single-batch fast-path thread + 2 multi-batch threads contending on run_mu_.
+            check(all_exact, "engram multi-batch 4 KiB page-dedup gather & gather_raw match every unique row");
+            // Concurrent 3-thread gather + gather_raw: 1 single-batch fast-path + 2 multi-batch threads on run_mu_.
             std::atomic<bool> conc_ok{true};
             std::thread t0([&] {
                 std::vector<uint64_t> q = singles;
@@ -501,30 +542,34 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
                 }
             });
             auto run_multi = [&] {
-                std::vector<float> o(all_req.size() * size_t(edim));
+                std::vector<uint8_t> o(all_req.size() * raw_b);
                 for (int it = 0; it < 4; ++it) {
-                    uet.gather(all_req, o.data());
-                    if (std::memcmp(o.data(), all_out.data(), o.size() * sizeof(float)) != 0) conc_ok = false;
+                    uet.gather_raw(all_req, o.data());
+                    if (std::memcmp(o.data(), all_raw.data(), o.size()) != 0) conc_ok = false;
                 }
             };
             std::thread t1(run_multi), t2(run_multi);
             t0.join();
             t1.join();
             t2.join();
-            check(conc_ok.load(), "engram concurrent 1-batch + dual multi-batch gather exact");
-            // OOB on 1-row fast path AND multi-batch worker pool, followed by valid recovery gather.
+            check(conc_ok.load(), "engram concurrent 1-batch + dual multi-batch gather & gather_raw exact");
+            // OOB on 1-row fast path AND multi-batch worker pool (both gather and gather_raw), followed by recovery.
             expect_throw([&] {
                 std::vector<float> o(static_cast<size_t>(edim), 0.0f);
                 uet.gather({total_r}, o.data());
             }, "engram gather rejects 1-row out-of-range");
             expect_throw([&] {
+                std::vector<uint8_t> o(raw_b, 0u);
+                uet.gather_raw({total_r}, o.data());
+            }, "engram gather_raw rejects 1-row out-of-range");
+            expect_throw([&] {
                 std::vector<uint64_t> bad_req;
                 bad_req.reserve(257);
                 for (uint64_t r = 0; r < 256; ++r) bad_req.push_back(r);
                 bad_req.push_back(total_r);
-                std::vector<float> o(bad_req.size() * size_t(edim), 0.0f);
-                uet.gather(bad_req, o.data());
-            }, "engram multi-batch worker pool propagates out-of-range exception");
+                std::vector<uint8_t> o(bad_req.size() * raw_b, 0u);
+                uet.gather_raw(bad_req, o.data());
+            }, "engram multi-batch worker pool propagates gather_raw out-of-range exception");
             std::vector<float> rec_out(all_req.size() * size_t(edim), -99.f);
             uet.gather(all_req, rec_out.data());
             check(std::memcmp(rec_out.data(), all_out.data(), rec_out.size() * sizeof(float)) == 0,
@@ -631,7 +676,7 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
             for (size_t i = 0; i < sb_q.size(); ++i)
                 if (!mg_bits_match(sb_out.data() + i * size_t(mg_edim), sb_q[i])) sb_ok = false;
             check(sb_ok, "multigroup single-batch scale+weight straddle gather exact FP32 bits");
-            // Large multi-batch gather (>1200 rows, >80 4 KiB pages) covering every straddle and module boundary.
+            // Large multi-batch gather & gather_raw (>1200 rows, >80 4 KiB pages) covering every straddle & module boundary.
             std::vector<uint64_t> big_q;
             big_q.reserve(1400);
             for (uint64_t r = 0; r < mg_tot; r += 3) big_q.push_back(r);
@@ -639,10 +684,23 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
             for (uint64_t wr : weight_straddles) big_q.push_back(wr);
             std::vector<float> big_out(big_q.size() * size_t(mg_edim), -99.f);
             mget.gather(big_q, big_out.data());
+            const size_t mg_raw_b = size_t(mg_edim + mg_scols);
+            std::vector<uint8_t> big_raw(big_q.size() * mg_raw_b, 0xA5u);
+            mget.gather_raw(big_q, big_raw.data());
             bool big_ok = true;
-            for (size_t i = 0; i < big_q.size(); ++i)
+            for (size_t i = 0; i < big_q.size(); ++i) {
                 if (!mg_bits_match(big_out.data() + i * size_t(mg_edim), big_q[i])) big_ok = false;
-            check(big_ok, "multigroup >1200-row multi-batch Engram gather (scale+weight straddles) exact FP32 bits");
+                const uint64_t gr = big_q[i];
+                const bool m1 = gr >= mg_r0;
+                const uint64_t local = m1 ? (gr - mg_r0) : gr;
+                const uint64_t seed = m1 ? 11u : 7u;
+                const uint8_t * rp = big_raw.data() + i * mg_raw_b;
+                for (uint64_t c = 0; c < mg_edim; ++c)
+                    if (rp[size_t(c)] != row_qbyte(local, c, seed)) big_ok = false;
+                for (uint64_t g = 0; g < mg_scols; ++g)
+                    if (rp[size_t(mg_edim + g)] != row_sbyte(local, g, seed)) big_ok = false;
+            }
+            check(big_ok, "multigroup >1200-row multi-batch Engram gather & gather_raw (scale+weight straddles) exact");
         }
 
         // 4. Malformed rejection checks:
@@ -891,9 +949,12 @@ int run_real_check(const std::string & exl3_dir, const std::string & gguf_path) 
     }
     const auto & eng = hf.tensors.at("per_layer_token_embd.weight");
     const uint64_t edim = uint64_t(hf.num("deepseek41.embedding_length_per_layer_input"));
-    check(bool(eng.gather) && eng.ne.size() == 2 && eng.ne[0] == edim && edim > 0, "--real EXL3 Engram gather table");
+    check(bool(eng.gather) && bool(eng.gather_raw) && eng.gather_raw_type == GGML_MXFP8 &&
+              eng.ne.size() == 2 && eng.ne[0] == edim && edim > 0, "--real EXL3 Engram gather + gather_raw table");
     std::vector<float> sample(4 * size_t(eng.ne[0]), 0.f);
+    std::vector<uint8_t> sample_raw(4 * size_t(edim + edim / 32u), 0u);
     eng.gather({0, 17, 1024, eng.ne[1] - 1}, sample.data());
+    eng.gather_raw({0, 17, 1024, eng.ne[1] - 1}, sample_raw.data());
     bool any_nz = false;
     for (float v : sample) {
         check(std::isfinite(v), "--real EXL3 Engram gathered value finite");

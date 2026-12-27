@@ -127,12 +127,18 @@ struct GgufTensor {
     uint64_t slot_bytes = 0;
     std::shared_ptr<const std::vector<uint8_t>> slice_layouts;
     std::function<void(const std::vector<uint64_t> &, float *)> gather;
+    // Optional thread-safe raw compressed row gather (packed `gather_raw_type` rows whose byte stride matches
+    // `gguf_block_layout(gather_raw_type, ...)`, e.g. GGML_MXFP8 = cols E4M3 + cols/32 E8M0) so bounded host row
+    // caches can store compact rows (~3.5-4x higher capacity) without FP32 expansion. When populated, `gather`
+    // must also be populated and `gather_raw_type != 0` (0 = unset / GGML_F32).
+    std::function<void(const std::vector<uint64_t> &, uint8_t *)> gather_raw;
+    uint32_t gather_raw_type = 0;
     std::function<size_t(int)> warm;
     std::function<void()> release;  // drop the stored ranges behind a built tensor
     // An expert stack whose experts are stored at different rates: null for every other tensor. ne[2] then counts all
     // experts, while type / offset / bytes describe group 0 only: address experts with gguf_expert_slice.
     std::shared_ptr<const GgufRateGroups> rate_groups;
-    bool built() const { return make || make_slice || gather || !parts.empty() || !header.empty(); }
+    bool built() const { return make || make_slice || gather || gather_raw || !parts.empty() || !header.empty(); }
 };
 // Rate groups of an expert stack `<name>` (docs/reference/formats.md "Rate groups"): group 0 is the tensor `<name>`,
 // group g > 0 the tensor `<name>.g`, each an ordinary stack [cols, rows, experts of the group] of one type, widest first.
