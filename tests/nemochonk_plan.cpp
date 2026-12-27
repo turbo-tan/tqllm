@@ -1863,6 +1863,25 @@ int main() {
     }
 
     {
+        // nemochonk_kv_plane_bytes matches NemoChonkKv::init VMM granule rounding (including upward extrapolation).
+        constexpr uint64_t kGran = 2ull << 20;
+        check(nemochonk_kv_plane_bytes(58368, 12, 512, 512, kGran) == 12ull * 30ull * kGran,
+              "kv_plane_bytes: 58368 K+V rounds each plane to 15 x 2 MiB granules");
+        check(nemochonk_kv_plane_bytes(58368, 12, 256, 0, kGran) == 12ull * 8ull * kGran,
+              "kv_plane_bytes: 58368 IK rounds to 8 x 2 MiB granules");
+        check(nemochonk_kv_plane_bytes(16384, 12, 512, 512, kGran) == 12ull * 16384ull * 1024ull,
+              "kv_plane_bytes: <= 16384 stays flat");
+        check(nemochonk_kv_plane_bytes(58368, 12, 512, 512, 0u) == 12ull * 58368ull * 1024ull,
+              "kv_plane_bytes: vmm_gran=0 stays flat");
+        check(nemochonk_kv_plane_bytes(17000, 12, 256, 0, 16ull << 20) == 12ull * 17000ull * 256ull,
+              "kv_plane_bytes: tot_g == ini_g stays flat (matches NemoChonkKv::init)");
+        check(nemochonk_kv_plane_bytes(58368, 12, 0, 512, kGran) == 12ull * 58368ull * 512ull,
+              "kv_plane_bytes: key_row_b=0 stays flat (matches NemoChonkKv::init)");
+        check(nemochonk_kv_plane_bytes(58368, 0, 512, 512, kGran) == 0u,
+              "kv_plane_bytes: n_attn=0 returns 0");
+    }
+
+    {
         // Deterministic super-window Pass-B wave interleaving (#574).
         check(nemochonk_plan_super_pass_b_waves(0, 4, 13) ==
                   std::vector<uint8_t>({0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1}),

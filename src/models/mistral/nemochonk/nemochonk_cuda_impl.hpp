@@ -369,7 +369,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
                   std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                   size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false,
                   bool prompt_cache = true, int prefill_int8 = -1,
-                  NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off);
+                  NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
+                  SplitFitHint * fit_hint = nullptr);
     ~NemoChonkCuda() override;
 
     // Engine interface
@@ -425,6 +426,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
         EngineMemory m;
         m.kv_device = kv_bytes_total;
         m.placed_embed = embedding.host_bytes();
+        m.dropped_tier = host_tier_dropped_b;
         return m;
     }
 
@@ -738,6 +740,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t host_tier_total_experts_b = 0;
     size_t host_tier_model_experts_b = 0;
     size_t host_tier_model_total_b = 0;
+    size_t host_tier_dropped_b = 0;  // RAM of a tier setup_experts() gave up for lack of VRAM (memory_report().dropped_tier)
     size_t host_tier_vram_bank_b = 0;
     size_t host_tier_reserve_b = 0;
     int host_tier_min_viable_chunks = 0;
@@ -1034,7 +1037,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
 
     // Setup helpers
     void load_weights(const GgufFile & g);
-    size_t setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail);
+    size_t setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail,
+                         SplitFitHint * fit_hint = nullptr);
     void detach_host_tier_from_bank(const char * what);
     bool apply_host_tier_bank_policy(int attached, int before);
     void rebalance_host_tier_across_ranks();

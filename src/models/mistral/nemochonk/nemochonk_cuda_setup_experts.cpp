@@ -6,6 +6,7 @@
 #include "host_pinned_chunk.hpp"
 #include "os_file.hpp"
 #include "quant_kernels.cuh"
+#include "split_fit_hint.hpp"
 #include "stacked_experts.hpp"
 #include "tp_comm.hpp"
 
@@ -28,7 +29,8 @@ size_t tensor_elements(const GgufTensor & t) {
 
 }  // namespace
 
-size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail) {
+size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail,
+                                    SplitFitHint * fit_hint) {
     // Model-wide check before the n_local_moe == 0 early return so lockstep policies (copy_index_on) match on all ranks.
     model_fitq2_or_x3_experts = false;
     auto check_fitq2_or_x3 = [&](const std::string & up_name, const std::string & dn_name) {
@@ -62,7 +64,27 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     }
     const size_t lazy_kv_unmapped_b =
         (dsa_kv.full_bytes() - dsa_kv.mapped_bytes()) + (dsa_ik_kv.full_bytes() - dsa_ik_kv.mapped_bytes()) + lazy_idx_unmapped_b;
+    // Exact KV + indexer-scores byte cost at candidate context `c`, including 2 MiB VMM granule rounding above 16K rows.
+    const uint64_t vmm_gran = (kv_memory && kv_memory->granule() > 0) ? uint64_t(kv_memory->granule()) : 0u;
+    auto kv_bytes_for = [&](uint32_t c) -> uint64_t {
+        if (attn_caches.empty() || c == 0) return 0;
+        const uint64_t c_chunk = std::min<uint64_t>(c, uint64_t(nemochonk_default_chunk(cfg.hidden)));
+        const uint64_t max_idx_rows = (c > uint32_t(cfg.idx_top_k)) ? std::min<uint64_t>(c_chunk, uint64_t(kNemoChonkIdxChunk)) : 0u;
+        const uint64_t n_attn = uint64_t(attn_caches.size());
+        const uint64_t kv_row_b = uint64_t(cfg.head_dim) * sizeof(__nv_bfloat16);
+        const uint64_t ik_row_b = uint64_t(cfg.idx_head_dim) * sizeof(__nv_bfloat16);
+        return nemochonk_kv_plane_bytes(c, n_attn, kv_row_b, kv_row_b, vmm_gran) +
+               nemochonk_kv_plane_bytes(c, n_attn, ik_row_b, 0u, vmm_gran) +
+               max_idx_rows * uint64_t(c) * sizeof(float);
+    };
     if (n_local_moe == 0) {
+        if (fit_hint) {
+            const uint64_t need_bytes = uint64_t(keep_free) + uint64_t(lazy_vram_reserve) + uint64_t(lazy_kv_unmapped_b) +
+                                        uint64_t(a8_dense_ws_bytes) + uint64_t(a8_shared_act_bytes);
+            const uint32_t bound = fit_ctx_from_kv_cost(capacity, device_free_bytes(), need_bytes, kv_bytes_for);
+            fit_hint->tier_fit_ctx = bound;
+            fit_hint->no_tier_fit_ctx = bound;
+        }
         finalize_a8_workspaces({});
         return lazy_vram_reserve + lazy_kv_unmapped_b;
     }
@@ -324,6 +346,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     for (const auto & kv : g.tensors) model_total_b += size_t(kv.second.bytes);
     host_tier_model_experts_b = model_all_experts_b;
     host_tier_model_total_b = model_total_b;
+    host_tier_dropped_b = 0;
 
     int coherent = 0;
     {
@@ -554,8 +577,19 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             transient_scratch_vram = 0;
             padding_with_tier = padding + ht_plan.vram_overhead + cpu_lane_dev_vram + down_trans_vram + kPostPlanVramSlack;
         }
+        if (fit_hint) {
+            const size_t no_tier_need = keep_free + padding + kPostPlanVramSlack + lazy_kv_unmapped_b + min_bank;
+            const size_t tier_need = ht_plan.elastic_chunks > 0
+                ? (keep_free + padding + ht_plan.vram_overhead + cpu_lane_dev_vram + down_trans_vram + kPostPlanVramSlack + lazy_kv_unmapped_b + min_bank)
+                : no_tier_need;
+            const uint64_t no_tier_req = uint64_t(no_tier_need) < UINT64_MAX ? uint64_t(no_tier_need) + 1u : UINT64_MAX;
+            const uint64_t tier_req = uint64_t(tier_need) < UINT64_MAX ? uint64_t(tier_need) + 1u : UINT64_MAX;
+            fit_hint->tier_fit_ctx = fit_ctx_from_kv_cost(capacity, free_vram, tier_req, kv_bytes_for);
+            fit_hint->no_tier_fit_ctx = fit_ctx_from_kv_cost(capacity, free_vram, no_tier_req, kv_bytes_for);
+        }
         if (free_vram <= keep_free + padding_with_tier + lazy_kv_unmapped_b + min_bank && ht_plan.elastic_chunks > 0) {
-            // Drop optional host tier before failing VRAM fit on tight GPUs.
+            // Drop optional host tier before failing VRAM fit on tight GPUs. Reported: --fit prefers a shorter context that keeps it.
+            host_tier_dropped_b = std::max(ht_plan.want_bytes, size_t(ht_plan.elastic_chunks) * ht_plan.chunk_bytes);
             ht_plan.elastic_chunks = 0;
             ht_plan.want_bytes = 0;
             ht_plan.vram_overhead = 0;
