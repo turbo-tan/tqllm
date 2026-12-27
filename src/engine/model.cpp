@@ -17,11 +17,15 @@
 
 namespace tqllm {
 namespace {
-// --exact on conflicts (approximations asked for explicitly): one WARN each, the asked options win; returns the /health note
+// --exact on conflicts (approximations asked for explicitly): one WARN each, the asked options win; --exact strict
+// refuses at load; returns the /health note
 std::string check_mode(const std::filesystem::path & p, const EngineOptions & o, const EngineEntry & engine, int slots) {
-    const auto conflicts = exact_conflicts(o, p.extension() == ".tqfn", !engine.exact_path,
-                                           [](const char * n) -> const char * { return std::getenv(n); }, slots);
+    const bool is_flashnext = (p.extension() == ".tqfn" || engine.name == "flashnext");
+    const auto conflicts = exact_conflicts(o, is_flashnext, !engine.exact_path,
+                                           [](const char * n) -> const char * { return std::getenv(n); }, slots,
+                                           engine.native_qsa);
     if (conflicts.empty()) return {};
+    if (o.exact_strict) throw std::invalid_argument(exact_strict_error(p.string(), conflicts));
     warn_exact_conflicts(conflicts, std::cerr);
     std::string note = "exact on, overridden by:";
     for (const auto & c : conflicts) note += " " + c.substr(0, c.find(':')) + ";";
@@ -116,6 +120,10 @@ void Model::spec_live_stats(int slot, uint64_t & drafted, uint64_t & accepted) c
 uint32_t Model::prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const { return impl_->e->prefix_reuse(slot, prompt); }
 uint32_t Model::prefix_reuse(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const {
     return impl_->e->prefix_reuse(slot, prompt, images);
+}
+uint32_t Model::prompt_reused(uint32_t forecast) const {
+    const int64_t n = impl_->e->prompt_reused();
+    return n < 0 ? forecast : uint32_t(n);
 }
 bool Model::share_kept(int slot, const std::vector<uint32_t> & prompt) { select_slot(slot); return impl_->e->share_kept(prompt); }
 bool Model::share_kept(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) {

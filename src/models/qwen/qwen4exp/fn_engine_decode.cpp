@@ -1,11 +1,19 @@
 // Flash-Next decode: speculative MTP steps per slot and token selection.
 #include "fn_engine.hpp"
+#include "core/pinned_host_cuda.hpp"
 #include "fn_phases.hpp"
 #include "token_sampling.hpp"
 #include <cstring>
 #include <map>
 
 namespace tqllm::flashnext {
+
+namespace {
+int presence_lastn_cfg() {
+    static const int lastn = [] { const char * e = std::getenv("TQFN_PRESENCE_LASTN"); return e ? std::max(0, std::atoi(e)) : 64; }();
+    return lastn;
+}
+}  // namespace
 
 void FlashNextEngine::verify(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next) {
     const auto lk = ep_lock();
@@ -31,7 +39,7 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
     auto & checkpoint = *f_.cp;
     if (S().temp_ <= 0.f) return checkpoint.head_argmax_rows(rows, n);
     // presence penalty: logit - presence for the tokens in the window (the output so far, then this block's drafts)
-    static const int lastn = [] { const char * e = std::getenv("TQFN_PRESENCE_LASTN"); return e ? std::max(0, std::atoi(e)) : 64; }();
+    const int lastn = presence_lastn_cfg();
     const bool pen = S().presence_ > 0.f;
     const double pen_f = pen ? std::exp(-double(S().presence_) / double(S().temp_)) : 1.0;
     std::vector<int> win;  // lastn > 0: the window's tokens before row 0
@@ -63,10 +71,7 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
         // row i is the draw after drafts[0, i): once a draft was not the draw, the later rows saw the wrong context
         if (drafts && i > 0 && (i - 1 >= int(drafts->size()) || r[size_t(i - 1)] != (*drafts)[size_t(i - 1)])) break;
         if (parents && i > 0 && r[size_t(parents[i])] != block[i]) continue;  // off the drawn path (a parent comes first)
-        if (parents && pen) {
-            path.clear();
-            for (int a = i; a >= 0; a = a ? parents[a] : -1) path.insert(path.begin(), block[a]);
-        }
+        if (parents && pen) tree_ancestor_path(block, parents, i, path);
         cand.clear();
         bool already_sorted = false;
         if (graph_filtered) {
@@ -127,7 +132,7 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
                             cand.resize(std::max<size_t>(1, std::min(keep, cand.size()))); total = 0; for (auto & c : cand) total += c.first; }
         // Gumbel-max over the kept candidates: an exact sample of their renormalised probabilities, and a function of
         // (seed, output index) only, so the draw does not depend on what was drafted (token_sampling.hpp)
-        const uint32_t idx = pos0 >= 0 ? uint32_t(pos0 + (depths ? depths[i] : i)) : 0x80000000u + S().loose_draws_++;
+        const uint32_t idx = pos0 >= 0 ? pick_draw_index(pos0, depths, i) : 0x80000000u + S().loose_draws_++;
         const uint64_t key = tqllm::gumbel_key(S().seed_, idx);
         double best = -std::numeric_limits<double>::infinity(); r[size_t(i)] = cand.front().second;
         for (auto & c : cand) {
@@ -186,7 +191,7 @@ tqllm::Dflash2Drafter::EmbedFn FlashNextEngine::dfl_embed() {
             ck(cudaEventSynchronize(f_.dfl_ids_h2d_done));
             if (f_.dfl_h_ids_cap < toks.size()) {
                 if (f_.dfl_h_ids) { ck(cudaFreeHost(f_.dfl_h_ids)); f_.dfl_h_ids = nullptr; f_.dfl_h_ids_cap = 0; }
-                ck(cudaMallocHost(reinterpret_cast<void **>(&f_.dfl_h_ids), toks.size() * sizeof(int)));
+                ck(tqllm::pin_host(reinterpret_cast<void **>(&f_.dfl_h_ids), toks.size() * sizeof(int)));
                 f_.dfl_h_ids_cap = toks.size();
             }
             if (f_.dfl_d_ids_cap < toks.size()) {
@@ -212,7 +217,7 @@ tqllm::Dflash2Drafter::EmbedFn FlashNextEngine::dfl_embed() {
             if (h_cap < need) {
                 ck(cudaEventSynchronize(emb_h2d_done));
                 if (h_anchor) ck(cudaFreeHost(h_anchor));
-                ck(cudaMallocHost(reinterpret_cast<void **>(&h_anchor), need * sizeof(__nv_bfloat16)));
+                ck(tqllm::pin_host(reinterpret_cast<void **>(&h_anchor), need * sizeof(__nv_bfloat16)));
                 h_cap = need;
             } else {
                 ck(cudaEventSynchronize(emb_h2d_done));
@@ -349,26 +354,38 @@ bool FlashNextEngine::spec_advance() try {
         tqllm::flashnext::split_greedy_head_ok(bool(run.split), run.head_only, run.split ? run.split->world() : 1);
     const bool use_tree = dfl_on && dfl && head && !run.split && run.tree && dfl_tree_cfg &&
                           !dflash_use_dcut(f_.slots >= f_.cp->config.experts) && dflash_want > 1;
+    // several slots: another request's prompt may have made the banks smaller than this step's rows need (solo_drafts_held).
+    // Every rank asks with the same count, so all take part in split_min
+    const auto held = [&](int offered) {
+        if (slots_.size() < 2 || !run.exact || offered <= 0) return offered;
+        int fewest = f_.cache->least_slots();
+        if (run.split) DecodeModel::split_min(*run.split, &fewest);
+        return tqllm::flashnext::solo_drafts_held(offered, f_.drafts, checkpoint.config.topk, fewest, checkpoint.config.experts);
+    };
+    static const int copy_min = [] {
+        const char * s = std::getenv("TQFN_COPY_MIN");
+        return s ? std::atoi(s) : 6;
+    }();
     if (use_tree) {
         static const int tree_budget_cfg = [] {
             const char * s = std::getenv("TQFN_DFL_TREE_BUDGET");
             return s ? std::atoi(s) : 7;
         }();
-        static const int copy_min = [] {
-            const char * s = std::getenv("TQFN_COPY_MIN");
-            return s ? std::atoi(s) : 6;
-        }();
-        const int tree_budget = std::clamp(tree_budget_cfg, 1, DecodeModel::FullStepGraphs::kMaxN - 1);
+        const int tree_budget = std::max(1, held(std::clamp(tree_budget_cfg, 1, DecodeModel::FullStepGraphs::kMaxN - 1)));
         std::vector<int> tree_toks, tree_par, tree_dep;
-        static const bool tree_coupled = [] { const char * s = std::getenv("TQFN_DFL_TREE_COUPLED"); return !s || std::atoi(s) != 0; }();
-        static const float tree_sharp = [] { const char * s = std::getenv("TQFN_DFL_TREE_SHARP"); return s ? float(std::atof(s)) : 0.75f; }();
-        f_.drafter->set_noise(tree_coupled && S().temp_ > 0.f, S().seed_, uint32_t(S().out_.size()), S().temp_,
+        // Softmax sharpness for Gumbel-coupled sampled trees: 0.5 balances depth vs sibling breadth
+        // (RTX 3090 Qwen4-35B-A3B-GSQ-RCO-IQ3_S, 6 prompts x 256 tok, T=1.0 top_p=0.95 top_k=20:
+        //  0.5 -> 224.1 tok/s, 0.75 -> 219.9 tok/s, 1.0 -> 214.4 tok/s; 6/6 identical text).
+        constexpr float kCoupledTreeSharp = 0.5f;
+        f_.drafter->set_noise(S().temp_ > 0.f, S().seed_, uint32_t(S().out_.size()), S().temp_,
                               tqllm::flashnext::coupled_draft_log_cut(S().top_k_, S().top_p_));
         f_.drafter->draft_tree(uint32_t(y), pos0, tree_budget, dfl_embed(), dfl_head(), tree_toks, tree_par, tree_dep,
-                               S().temp_ > 0.f && tree_coupled ? tree_sharp : 1.f);
+                               S().temp_ > 0.f ? kCoupledTreeSharp : 1.f);
         if (copy_min > 0 && tree_toks.size() >= 2) {
-            auto cdr = tqllm::flashnext::copy_draft_indexed(S().ctx_, S().ctx_index_, copy_history_, DecodeModel::FullStepGraphs::kMaxN - 1);
-            if (int(cdr.size()) >= copy_min && cdr[0] == tree_toks[1]) {
+            int match = 0;
+            auto cdr = tqllm::flashnext::copy_draft_indexed(S().ctx_, S().ctx_index_, copy_history_, tqllm::flashnext::copy_max_drafts(run.exact), &match);
+            if (const int take = tqllm::flashnext::copy_over_tree(match, held(int(cdr.size())), copy_min, run.exact); take > 0 && cdr[0] == tree_toks[1]) {
+                cdr.resize(size_t(take));
                 tree_toks.resize(1 + cdr.size());
                 tree_par.resize(1 + cdr.size());
                 tree_dep.resize(1 + cdr.size());
@@ -388,9 +405,8 @@ bool FlashNextEngine::spec_advance() try {
         ph.mark("blocked");
         const bool overlapped = head && (!run.split || run.head_only);
         const float sample_head_t = (!greedy_head && head && !run.split && S().temp_ > 0.f) ? S().temp_ : 0.f;
-        static const int sample_lastn = [] { const char * e = std::getenv("TQFN_PRESENCE_LASTN"); return e ? std::max(0, std::atoi(e)) : 64; }();
-        const int sample_head_k = (sample_head_t > 0.f && S().top_k_ > 0 && (S().presence_ <= 0.f || sample_lastn > 0))
-                                      ? (S().top_k_ + (S().presence_ > 0.f ? sample_lastn : 0)) : 0;
+        const int sample_head_k = sample_head_topk_budget(sample_head_t, S().top_k_, S().presence_, presence_lastn_cfg(),
+                                                          DecodeModel::FullStepGraphs::kSampleTopkMax);
         auto rows = block.chain() ? S().model_->step(tree_toks, nullptr, nullptr, greedy_head, -1, sample_head_t, sample_head_k)
                                   : S().model_->step_tree(tree_toks, tree_par, tree_dep, greedy_head, sample_head_t, sample_head_k);
         ph.mark("trunk");
@@ -470,7 +486,7 @@ bool FlashNextEngine::spec_advance() try {
                 }
                 else if (dfl) {  // one sequence with a DFlash2 drafter (manifest dflash=): its block chain instead of MTP drafts
                     const int dlim = S().req_drafts_ > 0 ? S().req_drafts_ : (drafts > 0 ? drafts : f_.drafter->block() - 1);
-                    const int want = std::min(dlim, f_.drafter->block() - 1);
+                    const int want = tqllm::flashnext::chain_drafts(std::min(dlim, f_.drafter->block() - 1), run.exact);
                     const auto td0 = std::chrono::steady_clock::now();
                     f_.drafter->set_noise(S().temp_ > 0.f, S().seed_, uint32_t(S().out_.size()), S().temp_,
                                           tqllm::flashnext::coupled_draft_log_cut(S().top_k_, S().top_p_));
@@ -486,9 +502,10 @@ bool FlashNextEngine::spec_advance() try {
                     }
                     dr.assign(d.begin(), d.begin() + std::min(keep, int(d.size())));
                     if (want > 1 && !dr.empty()) {
-                        const int copy_cap = std::max(want, DecodeModel::FullStepGraphs::kMaxN - 1);
-                        auto cdr = tqllm::flashnext::copy_draft_indexed(S().ctx_, S().ctx_index_, copy_history_, copy_cap);
-                        if (!cdr.empty() && cdr[0] == dr[0] && cdr.size() > dr.size()) dr.assign(cdr.begin(), cdr.end());
+                        int match = 0;
+                        const auto cdr = tqllm::flashnext::copy_draft_indexed(S().ctx_, S().ctx_index_, copy_history_, tqllm::flashnext::copy_max_drafts(run.exact), &match);
+                        if (const int take = tqllm::flashnext::copy_over_chain(match, int(cdr.size()), copy_min, int(dr.size()), run.exact); take > 0 && cdr[0] == dr[0])
+                            dr.assign(cdr.begin(), cdr.begin() + take);
                     }
                 } else if (f_.mtp_cache && drafts > 0) {
                     draft_noise(uint32_t(S().out_.size()) + 1);  // the chain drafts output indexes size + 1, ... (d1_ is size + 0)
@@ -513,15 +530,15 @@ bool FlashNextEngine::spec_advance() try {
         }
         ph.mark("drafted");
         if (run.head_only) from_head(run, dr);
+        dr.resize(size_t(held(int(dr.size()))));
         ph.mark("blocked");
         const auto tv0 = std::chrono::steady_clock::now();
         tqllm::spec::SpecBlock<int> chain;
         chain.start(y); chain.append(dr.begin(), dr.end());
         const auto & block = chain.tok;
         const float sample_head_t = (!greedy_head && head && !run.split && S().temp_ > 0.f) ? S().temp_ : 0.f;
-        static const int sample_lastn = [] { const char * e = std::getenv("TQFN_PRESENCE_LASTN"); return e ? std::max(0, std::atoi(e)) : 64; }();
-        const int sample_head_k = (sample_head_t > 0.f && S().top_k_ > 0 && (S().presence_ <= 0.f || sample_lastn > 0))
-                                      ? (S().top_k_ + (S().presence_ > 0.f ? sample_lastn : 0)) : 0;
+        const int sample_head_k = sample_head_topk_budget(sample_head_t, S().top_k_, S().presence_, presence_lastn_cfg(),
+                                                          DecodeModel::FullStepGraphs::kSampleTopkMax);
         auto rows = S().model_->step(block, nullptr, nullptr, greedy_head, -1, sample_head_t, sample_head_k);
         ph.mark("trunk");
         std::vector<int> v;
@@ -619,8 +636,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     // the fewest slots of any layer (per-layer slot tiers): a step whose routed experts exceed one layer's bank takes the
     // waves path there, which sums the down projection in another order than np 1 (F39; np 8, 11-03: 86 slots in the
     // smallest layer vs 122 on average, 1-2 of 8 answers differed at a near tie)
-    int fewest = f_.cp->config.experts;
-    for (int l = 0; l < f_.cp->config.layers; ++l) if (f_.cache->has_layout(l)) fewest = std::min(fewest, f_.cache->slots(l));
+    int fewest = f_.cache->least_slots();
     // --split layer: the smallest bank over every rank (split_batch_drafts, tests/decode_rules.cpp); each rank alone sees
     // only its own layers and picked its own draft count ("the ranks diverged" at np 8, 11-30)
     std::vector<int> per_rank{fewest};

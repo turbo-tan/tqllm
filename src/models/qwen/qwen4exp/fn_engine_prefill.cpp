@@ -414,9 +414,10 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
     auto * two_rank_single_slot = split_prefill_setup_peer(f_.cp->run.split.get(), slots_.size());
     bool agreed_failure = false;
     in_hand_ = 0;
-    // One sequence on one card: a prompt whose plan no longer fits (another program took GPU memory since the start) is
-    // cleaned up and planned once more on what is free, in smaller chunks, instead of being refused.
-    const bool again = slots_.size() == 1 && !f_.cp->run.split && !ep_helper();
+    // One card, no other request running: a prompt whose plan does not fit (another program took GPU memory since the start,
+    // the other slots keep state, #542) is cleaned up and planned once more on what is free, in smaller chunks.
+    const auto runs = [&](const SlotState & sl) { return &sl != &S() && !sl.done_ && sl.model_; };
+    const bool again = tqllm::plan_again_in_hand(int(std::count_if(slots_.begin(), slots_.end(), runs)), bool(f_.cp->run.split), bool(ep_helper()));
     const auto images = again ? S().img_pending_ : decltype(S().img_pending_){};
     try {
         try { spec_begin_impl(prompt, count, two_rank_single_slot, agreed_failure); }
@@ -427,7 +428,7 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
             S().img_pending_ = images; S().req_drafts_ = drafts; in_hand_ = e.free_bytes;
             try { spec_begin_impl(prompt, count, two_rank_single_slot, agreed_failure); }
             catch (const tqllm::PlanShort & s) {
-                throw std::runtime_error(tqllm::plan_short_message(s.need_bytes, s.free_bytes, f_.plan_budget + f_.mtp_bank_bytes));
+                throw std::runtime_error(tqllm::plan_short_message(s.need_bytes, s.free_bytes, slots_.size() == 1 ? f_.plan_budget + f_.mtp_bank_bytes : 0));
             }
         }
     } catch (...) {
@@ -468,6 +469,23 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // a chat prompt (turn chunks) resumes only at a kept message start, never from the last reply's own state (live_)
     const bool chat_prompt = turns() && turn_prompt(prompt, f_.cp->run.im_start);
     bool chat = !held && chat_prompt;
+    // TQFN_KV_GROW_REPLY: the reply's rows past the first kReplyRows are mapped while it is written (grow_reply)
+    const size_t reserve = tqllm::flashnext::reply_reserve_rows(count, tqllm::flashnext::kv_grow_reply_on() && cur_imgs.empty());
+    const bool kv_host = kv_host_enabled(f_.cp.get());
+    const size_t kv_keep = size_t(fn_kv_host_keep(*f_.cp));
+    const bool need_mtp = f_.mtp_cache != nullptr && f_.drafts > 0 && !f_.cp->run.self_spec;
+    auto host_ram = [&](size_t rows, bool new_state) {  // this request's, on `rows` rows of state
+        const uint64_t ring_left = 2 * (f_.tier_ring_half - std::min<uint64_t>(f_.tier_ring_half, DecodeModel::stage().ring_half_bytes()));
+        const bool host_pages = kv_host && tqllm::flashnext::kv_vmm_pages(
+            tqllm::has_mma_m16n8(), std::max(rows, size_t(f_.kv_capacity_full)), kv_keep, 1, f_.cp->run.parallel && caching());
+        const uint64_t bf16 = 4 * uint64_t(f_.cp->attention_kvheads) * uint64_t(f_.cp->attention_dim);
+        const auto row = tqllm::flashnext::request_host_rows(f_.cp->count_attention_slots(true), f_.mem_shape.kv_pos_bytes ? f_.mem_shape.kv_pos_bytes : bf16,
+            need_mtp && f_.cp->run.head_here(), bf16, uint64_t(f_.cp->config.index_dim) * sizeof(float));
+        return tqllm::flashnext::request_host_ram(prompt.size(), count, rows, new_state, f_.tier_rows_per_token, f_.tier_kv_per_token,
+            kv_host ? kv_keep : 0, host_pages ? row.kv : 0, row.index, ring_left);
+    };
+    // the tier notes a refused buffer under this request, also before fit_tier or without it (a resumed conversation)
+    if (f_.tier) f_.tier_need = host_ram(std::min(size_t(slot_context()), prompt.size() + reserve + 16), true).keep;
     int P0 = 0;  // prompt positions [0, P0) come from this slot's last request
     bool verify_prefix = false;
     prepare([&] {
@@ -514,8 +532,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     }
     // a kept sequence has the capacity of the request that built it (cached_sequence_rows / multi_sequence_rows): a request
     // it does not hold grows it (kept_sequence_rows); only when the memory cannot hold that is the prompt read afresh
-    // TQFN_KV_GROW_REPLY: the reply's rows past the first kReplyRows are mapped while it is written (grow_reply)
-    const size_t reserve = tqllm::flashnext::reply_reserve_rows(count, tqllm::flashnext::kv_grow_reply_on() && cur_imgs.empty());
     const bool grow_prefix = P0 && !kept_sequence_fits(prompt.size(), reserve, size_t(S().model_->kv_capacity));
     if (P0 && (two_rank_single_slot || grow_prefix)) {
         int ok = 1;
@@ -533,6 +549,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         } else if (split) DecodeModel::split_min(*split, &ok);
         if (!ok) { std::fprintf(stderr, "tqllm: prompt cache: the kept K/V cannot grow to this request: the prompt is read afresh\n"); P0 = 0; }
     }
+    reused_ = P0;
     size_t seq_rows = (f_.cp->run.kv_unified && slots_.size() > 1)
                           ? (P0 ? size_t(S().model_->kv_capacity)
                                 : std::min<size_t>(size_t(slot_context()), ((prompt.size() + reserve + 64) + 511) / 512 * 512))
@@ -555,8 +572,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (drop.block) S().drop_block();
     }
     S().snap_ = S().live_ = 0;  // set again once this prefill has completed
-    const bool kv_host = kv_host_enabled(f_.cp.get());
-    const size_t kv_keep = size_t(fn_kv_host_keep(*f_.cp));
     auto regrow_keep = [&](size_t rows_for_state) {
         const size_t base = f_.cp->run.small_card
             ? tqllm::flashnext::bank_tier_keep_bytes(true, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter)
@@ -605,9 +620,25 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: host K/V gather rows released: %.0f MB\n", fr / 1048576.0);
         }
     };
+    // the expert tier in RAM makes room for this request's host buffers; false: they do not fit even so. The device is synced
+    // here: no copy reads a chunk that goes. alone = false (another request runs): chunks are given back, none is added
+    auto fit_host_ram = [&](bool alone) {
+        if (!f_.tier || !f_.tier->chunks()) return true;
+        const auto ram = host_ram(seq_rows, !reuse_model);
+        ck(cudaDeviceSynchronize());
+        // a prompt that does not fit even with every chunk given back leaves the running requests' experts where they are
+        const uint64_t most = alone ? 0 : tqllm::flashnext::most_host_ram(ram, uint64_t(f_.tier->attached_chunks(f_.tier_fixed)) * f_.tier->chunk_bytes(),
+            [&] { return f_.host_available(); }, [] { tqllm::reclaim_host_caches(); });
+        const uint64_t available = alone || ram.fits(most) ? f_.fit_tier(ram.keep, alone) : most;
+        if (alone || ram.fits(available)) return true;
+        std::fprintf(stderr, "tqllm: this request takes %.0f MB of host RAM at its start and %.0f MB must stay free; %.0f MB are available beside the running requests\n",
+                     ram.start / 1048576.0, tqllm::kHostRamKeep / 1048576.0, available / 1048576.0);
+        return false;
+    };
     auto regrow_banks = [&] {
         const bool need_head = !f_.drafter && f_.cp->run.head_here() && !f_.cp->run.small_card &&
-                               f_.slots >= f_.cp->config.experts && f_.cp->verify_head_bytes() == 0;
+                               f_.slots >= f_.cp->config.experts && f_.cp->verify_head_bytes() == 0 &&
+                               !(f_.cp->run.split && slots_.size() > 1);  // there the ranks agreed on the copy at load
         const bool need_embd = gpu_embd_released_ && f_.slots >= f_.cp->config.experts && f_.cp->gpu_embd_bytes() == 0;
         const bool any_gather = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
         // a short prompt on the kept buffers (under the 256 tokens that count as a long prompt below) needs none of this memory;
@@ -620,21 +651,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (!f_.cache->needs_regrow(rk, skip, SIZE_MAX) && !f_.tier && (!any_gather || keep_buffers) && !need_head && !need_embd) return;
         // what the last request's state left goes first, so regrow reads the device's real free memory
         release_decode_buffers(!keep_buffers);
-        if (f_.tier && f_.tier->chunks()) {  // a long prompt's host buffers take the elastic chunks' RAM; decode gives it back
-            const uint64_t prompt_host = tqllm::flashnext::prompt_host_bytes(uint64_t(prompt.size() + count), f_.tier_rows_per_token,
-                                                                            f_.tier_kv_per_token, kv_host ? kv_keep : 0);
-            // the prefill stream ring grows on first use: what it still lacks is kept too
-            const uint64_t ring_left = 2 * (f_.tier_ring_half - std::min<uint64_t>(f_.tier_ring_half, DecodeModel::stage().ring_half_bytes()));
-            const bool long_prompt = prompt.size() > size_t(16384);
-            const uint64_t attn = uint64_t(f_.cp->count_attention_slots());
-            const bool host_pages = kv_host && tqllm::flashnext::kv_vmm_pages(
-                tqllm::has_mma_m16n8(), std::max(seq_rows, size_t(f_.kv_capacity_full)), kv_keep, 1, f_.cp->run.parallel && caching());
-            const uint64_t own = reuse_model ? 0 : tqllm::flashnext::sequence_host_bytes(
-                seq_rows, !host_pages ? 0 : f_.mem_shape.kv_pos_bytes ? attn * f_.mem_shape.kv_pos_bytes : f_.tier_kv_per_token,
-                attn * uint64_t(f_.cp->config.index_dim) * sizeof(float),
-                long_prompt ? prompt_host - uint64_t(prompt.size() + count) * f_.tier_rows_per_token : 0);
-            f_.fit_tier(tqllm::flashnext::host_tier_keep(long_prompt, prompt_host) + own + ring_left);
-        }
+        (void) fit_host_ram(true);  // a long prompt's host buffers take the elastic chunks' RAM; decode gives it back
         ck(tqllm::trim_device_pool());
         const auto g0 = std::chrono::steady_clock::now();
         const int grown = banks().regrow(rk);
@@ -761,14 +778,16 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         // queues it until a running request finishes ("out of memory" -> tqserve's admission requeue, admission.hpp)
         // --split layer: each rank checks its own card's memory; admitted on one and refused on another, the ranks ran
         // different sets of requests ("the ranks diverged", np 8, 11-30): admitted only where every rank has room
-        std::vector<int> per_rank{fits ? 1 : 0};
+        const bool ram_fits = !fits || !others || P0 || fit_host_ram(false);
+        std::vector<int> per_rank{fits && ram_fits ? 1 : 0};
         if (f_.cp->run.split) { int ok = per_rank[0]; DecodeModel::split_min(*f_.cp->run.split, &ok); per_rank.push_back(ok); }
         if (!tqllm::flashnext::split_admit(per_rank)) {
             refused_ = true;  // nothing taken yet: spec_begin does not clean up
-            throw std::runtime_error("out of memory: this request's K/V does not fit beside the running requests; it waits for one to finish");
+            throw std::runtime_error(ram_fits ? "out of memory: this request's K/V does not fit beside the running requests; it waits for one to finish"
+                                              : "out of memory: not enough host RAM for this prompt beside the running requests; it waits for one to finish");
         }
     }
-    std::vector<int> ids;
+    std::vector<int> ids, starts; bool noted_change = false;
     prepare([&] {
         if (slots_.size() == 1 && f_.kv_capacity_full) {  // one sequence: size attention state (and free oversized QSA scratch) before regrow
             const int need = reuse_model ? S().model_->kv_capacity : int(std::min<size_t>(size_t(f_.kv_capacity_full), (seq_rows + 1023) / 1024 * 1024));
@@ -778,6 +797,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             return &sl != &S() && !sl.done_ && sl.model_;
         });
         if (!P0 && (slots_.size() == 1 || (!other_active && f_.cache && (f_.cache->needs_regrow(regrow_keep(seq_rows), regrow_skip(), SIZE_MAX) || gpu_embd_released_)))) regrow_banks();
+        else if (!P0 && !other_active) (void) fit_host_ram(true);  // the banks are as they should be, the tier may not be
         // a resumed conversation keeps its banks and gathers as they are; what its last decode grew goes, so the plan
         // reads the free memory it will have (#241 round 3)
         else if (tqllm::flashnext::start_releases_decode_buffers(P0, slots_.size())) {
@@ -828,8 +848,13 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             if (had_rope) { S().model_->full_graphs.clear(); S().model_->mtp_graphs.clear(); }
         }
         ids.assign(prompt.begin(), prompt.end());
+        if (chat) starts = turn_starts(ids, f_.cp->run.im_start);
         if (P0) std::fprintf(stderr, "tqllm: prompt cache: %d of %zu prompt tokens reused\n", P0, prompt.size());
-        if (caching()) tqllm::note_prompt_change(S().seq_, prompt, size_t(P0), tqllm::debug_on("reuse"));
+        if (caching()) {
+            const bool exact_turn = chat && !f_.cp->run.turn_fast;
+            noted_change = tqllm::note_prompt_change(S().seq_, prompt, size_t(P0), tqllm::debug_on("reuse"),
+                tqllm::turn_fast_hint(exact_turn, exact_turn ? turn_unread_splits(starts, P0) : 0, prompt.size() - size_t(P0)));
+        }
     });
     const DecodeModel::RopeScope rope_scope(S().model_.get());  // an image prompt's M-RoPE positions for the prefill below
     // This diagnostic runs trunk forwards on both ranks; its exceptions cannot take a setup vote.
@@ -850,7 +875,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // kTurnMin, a chunk of kTurnShort tokens or more runs layer-major and a shorter one as kTurnStep-row decode steps, every
     // piece writes its MTP keys / values itself, and the state is kept at the last message start, so a prompt's reply is
     // the same cold and resumed. A chat prompt with no message start past kTurnMin is read as before and keeps nothing.
-    std::vector<int> starts;
     int snap = 0;
     bool snap_at_start = false, turn = false, turn_lm = false, planned = false;
     int keep_snap = cont ? held_snap : P0;  // no new snapshot: the restored one still holds P0 (phase 2: phase 1's)
@@ -899,7 +923,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
     } unpark_guard{checkpoint, heads_parked, parking_heads, two_rank_single_slot, agreed_failure, f_.drafter.get()};
     std::unique_ptr<Device<float>> last_row;  // heads parked: the last chunk's head row, picked once they are back
-    const bool need_mtp = f_.mtp_cache != nullptr && f_.drafts > 0 && !f_.cp->run.self_spec;
     size_t bounded_need = 0;
     auto finalize_schedule = [&](bool planned) {
         // Both ranks exchange their proposals, including a rank that skipped planning. Text and image turns share
@@ -947,6 +970,11 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         : (f_.cp->run.small_card || !tqllm::has_mma_m16n8())
             ? (size_t(1024 + std::max(0L, f_.cp->run.tune.reserve_mb)) << 20)
             : (size_t(std::max(0L, f_.cp->run.tune.reserve_mb)) << 20);
+    auto qsa_score_elem = [&](bool uses_qsa, int n_toks, int ch) {
+        const bool kv_host_stays = S().model_ && S().model_->any_host_kv() && !(turn ? turn_lm : kv_back_for_prompt(n_toks, ch));
+        return tqllm::flashnext::tune_score_elem_bytes(tqllm::has_mma_m16n8(), tqllm::flashnext::qsa_score_elem_bytes(
+            uses_qsa, tqllm_cuda::qsa_tc_ok(checkpoint.attention_heads, checkpoint.attention_kvheads, checkpoint.attention_dim), kv_host_stays));
+    };
     auto tune_for = [&](int chunk, int block) {
         tqllm::PrefillTuning t = tu;
         const int arena_chunk = (volta_sc && !turn && plan_T > 0 && plan_T <= chunk)
@@ -961,10 +989,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                                        c.index_dim, 4, 2048, f_.mem_shape.kv_pos_bytes, uses_qsa, kv_dev_rows) + gather_bytes;
         // the QSA score scratch holds one block of queries when the prompt enters QSA; shorter prompts never allocate it
         const int score_q = uses_qsa ? std::min(block, plan_T) : 0;
-        const bool kv_host_stays = S().model_ && S().model_->any_host_kv() && !(turn ? turn_lm : kv_back_for_prompt(plan_T, chunk));
-        const size_t score_elem = tqllm::flashnext::tune_score_elem_bytes(tqllm::has_mma_m16n8(), tqllm::flashnext::qsa_score_elem_bytes(
-            uses_qsa, tqllm_cuda::qsa_tc_ok(checkpoint.attention_heads, checkpoint.attention_kvheads, checkpoint.attention_dim), kv_host_stays));
-        t.arena_bytes = tqllm::prefill_arena_req(f_.arena_prefill, arena_chunk, score_q, checkpoint.attention_heads, size_t(64) << 20, uses_qsa, score_elem);
+        t.arena_bytes = tqllm::prefill_arena_req(f_.arena_prefill, arena_chunk, score_q, checkpoint.attention_heads, size_t(64) << 20, uses_qsa, qsa_score_elem(uses_qsa, plan_T, chunk));
         return t;
     };
     prepare([&] {
@@ -972,7 +997,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         S().t_begin_ = std::chrono::steady_clock::now(); S().prefill_us_ = S().decode_us_ = 0;
         S().ctx_ = ids; S().ctx_index_.reset(); S().plen_ = ids.size(); S().copied_ = 0; S().copy_rate_ = 1.f; S().allow_wide_copy_ = true;
         S().out_.clear(); S().out_view_.clear(); S().pen_upto_ = 0; std::fill(S().pen_seen_.begin(), S().pen_seen_.end(), uint8_t(0)); S().generate_ = int(count); S().steps_ = S().toks_ = S().offered_ = 0; S().taken_ = {}; S().refilled_ = false; S().pick_ = {}; S().live_drafts_ = {}; S().dcut_ = {}; if (f_.cp->run.unified_memory || f_.slots >= c.experts) S().dcut_.seed_unified();
-        if (chat) starts = turn_starts(ids, f_.cp->run.im_start);
         turn = chat && (!starts.empty() || P0 > 0);
         if (!cont) S().chat_ = chat;  // phase 2: phase 1's prompt kind decides what a next turn resumes from
         snap = cont ? 0 : chat ? turn_kept_at(starts, P0) : caching() ? snapshot_at(P, P0, kTail) : 0;
@@ -1086,6 +1110,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                                       tqllm::flashnext::turn_grid_step_block_max(f_.cp->run.small_card, int(slots_.size())));
             plan_cap = seq_cap; plan_T = T; plan_grid = false; tu = tu_now;
             grid = whole.chunk; block = in_hand_ ? std::min(whole.block, choice.block) : whole.block;
+            if (block > choice.block) {  // the chunk was fitted with a smaller block: it has to fit what is there with this one too
+                const int fits = tqllm::chunk_for_block(sh, tune_for, T, std::max(base_room.room, base_room.have) + heads_parked, mtp_bank, chunk, block, min_chunk);
+                if (fits) chunk = fits; else block = choice.block;
+            }
             // --split layer, one sequence: the split pipeline's own constant grid (kSplitTurnGrid)
             if (f_.cp->run.split && f_.cp->run.head_only && !f_.cp->run.tune.chunk_set) grid = kSplitTurnGrid;  // the same on every rank
         }
@@ -1270,14 +1298,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 // 480 MB safety headroom for dynamic KV/dense-pool/prefill allocations so tight cards cannot OOM;
                 // >16K prompts (e.g. Issue #170 28K) borrow banks and use large chunks instead of small chunks.
                 constexpr size_t kNoBorrowHeadroom = size_t(480) << 20;
-                constexpr int kLongNoBorrowMinChunk = 4096;
                 bool picked_no_borrow = false;
-                const bool allow_long_no_borrow = !f_.cp->run.exact || !turn || (!gsnap && !bsnap) || turn_fast;
-                if (all_res && !f_.cp->run.tune.chunk_set &&
-                    ((T > 1024 && T <= 16896 && (!turn || (!gsnap && !bsnap) || T <= 16896)) ||
-                     (T > 16896 && allow_long_no_borrow)) &&
-                    p_sized.release > 0) {
-                    const int no_borrow_min = (T > 16896) ? kLongNoBorrowMinChunk : tqllm::flashnext::kLayerMajorChunkMin;
+                if (all_res && !f_.cp->run.tune.chunk_set && (!turn || T <= 16896 || (!gsnap && !bsnap)) &&
+                    T > 1024 && T <= 16896 && p_sized.release > 0) {
                     const size_t fixed_free = std::max(base_room.room, banks_total) - banks_total;
                     const size_t fixed_mtp = mtp_bank;
                     auto make_tn = [&](int c_try, bool keep_mtp) {
@@ -1299,7 +1322,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                     const size_t room_p1 = fixed_free > kNoBorrowHeadroom ? fixed_free - kNoBorrowHeadroom : 0;
                     auto picked = room_p1 > 0
                         ? tqllm::pick_resident_no_borrow_chunk(
-                              sh, T, room_p1, chunk, no_borrow_min,
+                              sh, T, room_p1, chunk, tqllm::flashnext::kLayerMajorChunkMin,
                               [&](int c_try) { return make_tn(c_try, true); })
                         : tqllm::ResidentNoBorrowChoice{};
                     bool drop_mtp = false;
@@ -1307,7 +1330,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                         const size_t room_p2 = fixed_free + fixed_mtp > kNoBorrowHeadroom ? fixed_free + fixed_mtp - kNoBorrowHeadroom : 0;
                         if (room_p2 > 0) {
                             picked = tqllm::pick_resident_no_borrow_chunk(
-                                sh, T, room_p2, chunk, no_borrow_min,
+                                sh, T, room_p2, chunk, tqllm::flashnext::kLayerMajorChunkMin,
                                 [&](int c_try) { return make_tn(c_try, false); });
                             if (picked.chunk > 0) drop_mtp = true;
                         }
@@ -1353,37 +1376,36 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                              plan.trunk_peak / 1048576.0, plan.catchup_peak / 1048576.0,
                              (S().model_ ? S().model_->kv_device_bytes() : 0) / 1048576.0);
         }
-        // experts read from the GGUF on demand: the chunks up to the snapshot run layer-outer when the device holds a whole
-        // layer's streamed experts and every chunk's rows (the chunk and block above stay as chosen: the text follows them)
+        // experts read from the GGUF on demand: layer-outer when the device holds a layer's experts and chunk rows
         const bool has_pinned_pack = f_.cache->has_layout(0) && f_.cache->bank_layout(0).src0 != nullptr;
         const bool outer_ram = !f_.cache->host_tier() && !all_res && has_pinned_pack && f_.cp->run.small_card && !gsnap && !bsnap;
         if (!(checkpoint.loop_adapter && checkpoint.loop_adapter->active()) && (f_.cache->host_tier() || outer_ram) && !f_.dfl_feat && !f_.cp->run.split && slots_.size() == 1 && T > chunk) {
             const int rows = prompt_step_rows(turn, live, P0 ? S().snap_rows_ : 0, T, chunk);
             for (int b = P0, e = 0; b < P; b = e) { e = chunk_end(b, rows); spans.push_back({b, e}); }
-            if (const int n = tqllm::flashnext::layer_outer_chunks(spans, snap)) {
-                // the largest group of chunks whose rows (BF16 or fp32 wide rows and PLE rows) fit beside the plan, with a
-                // whole layer staged on the device when that fits (one upload per layer), else the engine's stage groups
-                // uploaded again for each chunk from the pinned ring (the drive still read once per layer and group);
-                // the groups run one after another
+            const int outer_lim = tqllm::flashnext::layer_outer_limit(snap, gsnap, P0);
+            if (const int n = tqllm::flashnext::layer_outer_chunks(spans, outer_lim)) {
+                // largest group of chunks whose rows fit beside the plan (whole layer staged if it fits, else stage groups)
                 const size_t mtp_room = mtp_bank ? mtp_bank : (f_.mtp_cache ? f_.mtp_cache->stats().device_bytes : 0);
                 const size_t room = room_for(mtp_room, heads_parked).room, free_b = std::max(room, banks_total) - banks_total;
                 const size_t per_token = size_t(W) * (sh.wide_bf16 ? 2 : 4) + (checkpoint.run.owns_ple(c) ? size_t(c.hidden) * 4 : 0);
+                const int max_span = tqllm::flashnext::layer_outer_max_span(spans);
+                const bool uses_qsa = P0 + T > sparse_from_plan;
+                tqllm::PrefillTuning t2 = tqllm::layer_outer_tuning(sh, tu, tu.stage, max_span, block, f_.arena_prefill, checkpoint.attention_heads, uses_qsa, qsa_score_elem(uses_qsa, T, chunk));
                 tqllm::PrefillPlan p2; int g = 0, k2 = 0;
                 for (const int k : {c.experts, tu.stage}) {
                     if (outer_ram && k != c.experts) break;
-                    tqllm::PrefillTuning t2 = tu; t2.stage = k; p2 = tqllm::prefill_plan(sh, t2, T, free_b);
-                    const auto most = tqllm::largest_prefill_window(n, 1, [&](int k_chunks) {
-                        return p2.need + size_t(spans[size_t(k_chunks) - 1].second - spans[0].first) * per_token <= room
-                                   ? std::optional(k_chunks) : std::nullopt;
-                    });
-                    g = most.value_or(1);
+                    t2.stage = k;
+                    p2 = tqllm::prefill_plan(sh, t2, T, free_b);
+                    g = tqllm::largest_prefill_window(n, 1, [&](int k_chunks) {
+                        return p2.need + tqllm::flashnext::layer_outer_group_tokens(spans, n, k_chunks) * per_token <= room ? std::optional(k_chunks) : std::nullopt;
+                    }).value_or(1);
                     if (g >= 2) { k2 = k; break; }
                 }
                 if (g >= 2) {
                     outer = n; outer_group = g; plan = p2; f_.cp->rt.prefill_stage = k2;
-                    plan.need += size_t(spans[size_t(g) - 1].second - spans[0].first) * per_token;
-                    plan.release = plan.need > free_b ? plan.need - free_b : 0;
-                    plan.host_copies = plan.host_copies / size_t(std::max(1, plan.chunks)) * size_t((n + g - 1) / g + plan.chunks - n);
+                    tqllm::apply_layer_outer_group(plan, tqllm::flashnext::layer_outer_group_tokens(spans, n, g) * per_token, free_b);
+                    plan.host_copies = plan.host_copies / size_t(std::max(1, plan.chunks)) * tqllm::flashnext::layer_outer_stream_passes(spans, outer, outer_group);
+                    if (max_span > 0 && max_span < chunk) arena_req = plan.chunk.arena;
                 }
                 std::fprintf(stderr, "tqllm: prefill: %d chunks layer-outer%s (groups of %d, %d experts staged at once: plan %.0f MB + %.0f MB of rows per chunk, room %.0f MB)\n",
                              outer, outer ? "" : " does not fit, chunk by chunk", g, k2, p2.need / 1048576.0,
@@ -1392,7 +1414,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
         if (planned && f_.cp->run.small_card && !all_res) {
             const size_t fr = free_now() + (T > chunk && f_.mtp_cache ? f_.mtp_cache->stats().device_bytes : 0);  // cleared below
-            tqllm::count_short_chunk_scratch(plan, arena_req, sh, std::min(T, chunk), fr, fr + banks_total - banks_total / 64);  // a lent bank frees a little less
+            tqllm::count_short_chunk_scratch(plan, arena_req, sh, int(plan.chunk.tokens), fr, fr + banks_total - banks_total / 64);  // a lent bank frees a little less
         }
         // small cards release every bank for a multi-chunk prompt: a kept bank grows by its misses during the prompt
         // (slots=auto banks start below their cap) and OOMed at "expert bank upload ... 54 MiB free"
@@ -1497,15 +1519,17 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             std::fprintf(stderr, "tqllm: prefill of %d tokens, every expert resident: needs %.0f MB, %.0f MB free, no bank lent\n",
                          T, bounded_need / 1048576.0, free_now() / 1048576.0);
         else if (!borrowed.empty() || tqllm::debug_on("mem")) {
-            int nchunks = plan.chunks;
+            int nchunks = plan.chunks; size_t stream_bytes = plan.host_copies;
             if (turn && !turn_fast) {
-                nchunks = 0;
+                nchunks = 0; int lm_chunks = 0;
                 const int pc = turn_piece_chunk(starts, P0, P, grid, chunk);
-                for (int b = P0; b < P; b = turn_chunk_end(starts, b, P, pc)) ++nchunks;
+                for (int b = P0, e; b < P; b = e) { e = turn_chunk_end(starts, b, P, pc); ++nchunks; if (e - b >= kTurnShort) ++lm_chunks; }
+                if (!outer) stream_bytes = plan.host_copies / size_t(std::max(1, plan.chunks)) * size_t(lm_chunks);
             }
-            std::fprintf(stderr, "tqllm: prefill of %d tokens in %d chunks of %d%s: needs %.0f MB (chunk %.0f, catch-up %.0f), released %zu expert banks (%.0f MB), %.0f MB free, %.1f GB of experts to stream\n",
+            const bool hint_fast = !noted_change && tqllm::turn_fast_hint_worth_noting(turn && !turn_fast, turn_unread_splits(starts, P0), size_t(T));
+            std::fprintf(stderr, "tqllm: prefill of %d tokens in %d chunks of %d%s: needs %.0f MB (chunk %.0f, catch-up %.0f), released %zu expert banks (%.0f MB), %.0f MB free, %.1f GB of experts to stream%s\n",
                          T, nchunks, chunk, heads_parked ? " (heads parked)" : "", plan.need / 1048576.0, plan.trunk_peak / 1048576.0, plan.catchup_peak / 1048576.0, borrowed.size(),
-                         ledger.borrowed_bytes() / 1048576.0, free_now() / 1048576.0, plan.host_copies / 1e9);
+                         ledger.borrowed_bytes() / 1048576.0, free_now() / 1048576.0, stream_bytes / 1e9, hint_fast ? " (exact turn chunks; --turn-chunks fast reads in plain chunks)" : "");
         }
     };
     bool host_res = false, kv_inline = false;
@@ -1548,7 +1572,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             if (need_mtp && tqllm::flashnext::prefill_residuals_on_host(head, chunk) && f_.res_host_cap < size_t(P) * W) {
                 if (f_.res_host) ck(cudaFreeHost(f_.res_host));
                 f_.res_host = nullptr; f_.res_host_cap = 0;
-                ck(cudaMallocHost(reinterpret_cast<void **>(&f_.res_host), size_t(P) * W * sizeof(float)));
+                ck(tqllm::pin_host(reinterpret_cast<void **>(&f_.res_host), size_t(P) * W * sizeof(float)));
                 f_.res_host_cap = size_t(P) * W;
             }
         }
@@ -1682,6 +1706,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     }
     bool stepped = false;  // turn: a short chunk ran as decode steps since the last layer-major chunk
     bool tail_refilled = false;
+    bool kv_moved = false;  // kv_make_room moved pages of this prompt; local: a prompt that ends with an error leaves nothing for the next one
     for (int b = b0, e = 0; b < P; b = e) {
         e = chunk_end(b, step_rows);
         // decode steps build the banks of lent layers from the memory the plan had counted for its layer-major chunks
@@ -1773,31 +1798,38 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         // beyond the kernels' own scratch (the sized plan's workspace, select_prefill_reserve_bytes: the chunk choice's
         // 2 GB admission term left 1.5 GB of it unused here) is the room more rows can take, up to the whole request. The plan's chunk terms (and so the chunk, the block and the text) are left as chosen; the plan counts
         // about 2.5 GB more than a 119K prompt's chunk allocates on a 16 GB card, which kept 54K of its rows on the host.
+        const size_t kv_headroom = tqllm::flashnext::select_prefill_reserve_bytes(
+            f_.cp->run.tune.reserve_set, f_.cp->run.tune.reserve_mb, P0 + T > sparse_from_plan, tqllm::has_mma_m16n8());
         if (host_res && kv_host && b == b0 && e < P && slots_.size() == 1) {
             size_t round_bytes = 0;
             const auto held = S().model_->kv_held(round_bytes);
             const size_t cap = size_t(std::max(0, S().model_->kv_capacity)), fr = free_now();
             const size_t share = std::min(cap, kv_init_device_rows(*f_.cp, cap, kv_keep));
             const size_t want = std::min(cap, size_t(P) + size_t(count));
-            const size_t headroom = tqllm::flashnext::select_prefill_reserve_bytes(
-                f_.cp->run.tune.reserve_set, f_.cp->run.tune.reserve_mb, P0 + T > sparse_from_plan, tqllm::has_mma_m16n8());
-            const size_t spare = fr > headroom ? fr - headroom : 0;
+            const size_t spare = fr > kv_headroom ? fr - kv_headroom : 0;
             f_.cp->rt.kv_plan_rows = tqllm::flashnext::kv_plan_device_rows(want, share, spare, held, round_bytes);
             S().model_->apply_kv_plan_rows();
             if (tqllm::debug_on("mem") || tqllm::debug_on("fn_prefill_log"))
                 std::fprintf(stderr, "tqllm: K/V plan: %zu of %zu request rows on the device (share %zu; %.0f MB held, %.0f MB free, %.0f MB kernel headroom)\n",
-                             kv_init_device_rows(*f_.cp, cap, kv_keep), want, share, S().model_->kv_device_bytes() / 1048576.0, fr / 1048576.0, headroom / 1048576.0);
+                             kv_init_device_rows(*f_.cp, cap, kv_keep), want, share, S().model_->kv_device_bytes() / 1048576.0, fr / 1048576.0, kv_headroom / 1048576.0);
         }
-        // the old K/V streams to host memory only once the next chunk's rows pass the share the plan gave this request
-        // (kv_plan_rows): a request the device holds keeps every row there and reads none over PCIe (#241, 54.9 -> 44 s
-        // at 119K on a 16 GB card with only this move skipped)
+        // Old K/V goes to host memory only once the next chunk's rows pass the share the plan gave this request (kv_plan_rows),
+        // and then only the pages that chunk needs (#538): a request the device holds keeps every row there and reads none
+        // over PCIe (#241, 54.9 -> 44 s at 119K on a 16 GB card). Without a measured share (several sequences): the plan's rows.
         const int next_end = e < P ? chunk_end(e, step_rows) : P;
         if (host_res && kv_host && e > int(2 * kv_keep) && e < P &&
             size_t(next_end) > kv_init_device_rows(*f_.cp, size_t(S().model_->kv_capacity), kv_keep)) {
             const bool had_any_host = std::any_of(S().model_->att.begin(), S().model_->att.end(),
                 [](const auto & a) { return a.k && a.k->vmm && (a.k->any_host() || a.v->any_host()); });
-            if (S().model_->kv_to_host(SIZE_MAX, false) && !had_any_host) ++f_.cp->rt.kv_epoch;
-            S().model_->ensure_kv_tail_on_device(std::min(S().model_->kv_capacity, next_end + 4096));
+            const int cards = S().model_->kv_cards();
+            const size_t share = kv_init_device_rows(*f_.cp, size_t(S().model_->kv_capacity), kv_keep);
+            const size_t most = f_.cp->rt.kv_plan_rows ? share
+                : tqllm::flashnext::kv_device_rows(tqllm::flashnext::kv_host_keep(kv_keep, cards), std::max(chunk, 16384));
+            const bool moved = tqllm::flashnext::kv_chunk_moves(size_t(e), size_t(next_end), share, kv_keep, cards) &&
+                               S().model_->kv_make_room(size_t(next_end), most, free_now(), kv_headroom) > 0;
+            kv_moved = kv_moved || moved;
+            if (moved && !had_any_host) ++f_.cp->rt.kv_epoch;
+            S().model_->ensure_kv_tail_on_device(std::min(S().model_->kv_capacity, next_end));
         }
     }
     S().model_->prompt_chunks = false;
@@ -1857,6 +1889,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             if (!had_any_host) ++f_.cp->rt.kv_epoch;
             std::fprintf(stderr, "tqllm: attention KV: %.0f MB of old positions moved to host memory in %.0f ms\n", freed / 1048576.0,
                          std::chrono::duration<double, std::milli>(kclk::now() - k0).count());
+            if (kv_moved) S().model_->make_host_kv_gathers(true);  // before the banks below grow into the freed memory
             // banks an earlier long prompt left below their slot target grow back into the freed memory with the refill
             const size_t rk = f_.cp->run.small_card
                 ? tqllm::flashnext::bank_tier_keep_bytes(true, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter)
@@ -1878,7 +1911,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         ++f_.cp->rt.kv_epoch;
         if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: FP8 activation rows back to the start size: %.0f MB freed\n", fr / 1048576.0);
     }
-    if (S().model_) S().model_->make_host_kv_gathers();  // decode's host K/V gathers, before the refill below takes the memory
+    if (S().model_) S().model_->make_host_kv_gathers(kv_moved);  // decode's host K/V gathers, before the refill below takes the memory
     stamp("before the bank refill"); if (tqllm::debug_on("mem")) ledger("before the bank refill");
     if (S().model_) S().model_->sync_refill_counts(*f_.cache);
     refill_borrowed(); f_.cp->rt.trim_below = SIZE_MAX;

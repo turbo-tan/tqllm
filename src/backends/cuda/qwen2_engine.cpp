@@ -369,6 +369,7 @@ struct Qwen2Engine final : Engine {
         uint32_t next = 0;
         ck(cudaMemcpyAsync(&next, token.p, sizeof(next), cudaMemcpyDeviceToHost, stream));
         ck(cudaStreamSynchronize(stream));
+        if (next >= cfg.vocab) throw std::runtime_error("qwen2: non-finite logits (argmax returned no valid token)");
         return next;
     }
     void verify(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next) override {

@@ -23,9 +23,9 @@ std::vector<bool> qwen4_exp_metadata(const HfFolder & h, GgufFile & f, const std
     auto key = [&](const std::string & k, double v) { f.kv[A + k].num = v; };
     auto arr = [&](const std::string & k, std::vector<double> v) { f.kv[A + k].arr = std::move(v); };
     const Json & c = h.config();
-    const int L = int(h.num("num_hidden_layers"));
-    const uint64_t kh = uint64_t(h.num("linear_num_key_heads")), vh = uint64_t(h.num("linear_num_value_heads"));
-    const uint64_t hd = uint64_t(h.num("linear_value_head_dim"));
+    const int L = h.count("num_hidden_layers");
+    const uint64_t kh = h.count("linear_num_key_heads", 1), vh = h.count("linear_num_value_heads");
+    const uint64_t hd = h.count("linear_value_head_dim", 1);
     const bool qwen4_moe = h.architecture() == "Qwen4MoeForConditionalGeneration";
     f.kv["general.name"].str = qwen4_moe ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next";
     key("block_count", L);
@@ -45,7 +45,7 @@ std::vector<bool> qwen4_exp_metadata(const HfFolder & h, GgufFile & f, const std
     key("ssm.group_count", double(kh));
     key("ssm.time_step_rank", double(vh));
     key("ssm.inner_size", double(vh * hd));
-    key("full_attention_interval", h.num("full_attention_interval"));
+    key("full_attention_interval", h.count("full_attention_interval", 1));
     key("hyper_connection.count", h.num("hc_count"));
     key("hyper_connection.low_rank", h.num("hc_lowrank"));
     key("attention.indexer.head_count", h.num("indexer_n_heads"));
@@ -59,11 +59,11 @@ std::vector<bool> qwen4_exp_metadata(const HfFolder & h, GgufFile & f, const std
     if (!rope) throw std::runtime_error("hf: qwen4_exp without rope_parameters");
     const Json * rtheta = rope->get("rope_theta");
     const Json * rpart = rope->get("partial_rotary_factor");
-    key("rope.freq_base", rtheta ? rtheta->num : (c.get("rope_theta") ? h.num("rope_theta") : 1e7));
-    key("rope.dimension_count", std::floor(h.num("head_dim") * (rpart ? rpart->num : 0.25)));
+    key("rope.freq_base", rtheta ? hf_number(*rtheta, "rope_theta") : (c.get("rope_theta") ? h.num("rope_theta") : 1e7));
+    key("rope.dimension_count", std::floor(h.num("head_dim") * (rpart ? hf_number(*rpart, "partial_rotary_factor") : 0.25)));
     std::vector<double> sections;
     if (const Json * msec = rope->get("mrope_section"))
-        for (const auto & v : msec->arr) sections.push_back(v.num);
+        for (const auto & v : msec->arr) sections.push_back(hf_number(v, "mrope_section"));
     while (sections.size() < 4) sections.push_back(0);
     arr("rope.dimension_sections", sections);
     const Json * types = c.get("layer_types");
@@ -77,15 +77,15 @@ std::vector<bool> qwen4_exp_metadata(const HfFolder & h, GgufFile & f, const std
     }
     arr("attention.compress_ratios", ratios);
     arr("ple.layers", ple_layers);
-    if (const Json * img = h.root().get("image_token_id")) key("ple.image_token_id", img->num);
+    if (const Json * img = h.root().get("image_token_id")) key("ple.image_token_id", hf_number(*img, "image_token_id"));
     return full;
 }
 
 void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
     const Json & c = h.config();
-    const int L = int(h.num("num_hidden_layers"));
-    const uint64_t kh = uint64_t(h.num("linear_num_key_heads")), vh = uint64_t(h.num("linear_num_value_heads"));
-    const uint64_t hd = uint64_t(h.num("linear_value_head_dim")), kd = uint64_t(h.num("linear_key_head_dim"));
+    const int L = h.count("num_hidden_layers");
+    const uint64_t kh = h.count("linear_num_key_heads", 1), vh = h.count("linear_num_value_heads");
+    const uint64_t hd = h.count("linear_value_head_dim", 1), kd = h.count("linear_key_head_dim", 1);
     const bool qwen4_moe = h.architecture() == "Qwen4MoeForConditionalGeneration";
     const std::string P = h.has("language_model.model.embed_tokens.weight") ? "language_model.model."
                         : h.has("model.language_model.embed_tokens.weight") ? "model.language_model."
@@ -109,7 +109,7 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
         if (h.has(e + "ngram_embedding.shard_0.weight") || h.has(e + "ngram_embedding.shards.0.weight")) {
             const std::string s0 = h.has(e + "ngram_embedding.shard_0.weight") ? "ngram_embedding.shard_0.weight" : "ngram_embedding.shards.0.weight";
             const auto & t0 = h.at(e + s0);
-            key("embedding_length_per_layer_input", double(t0.dtype == "U32" ? t0.shape[1] * 8 : t0.shape[1]));
+            key("embedding_length_per_layer_input", double(t0.dtype == "U32" ? hf_dim(t0, 1) * 8 : hf_dim(t0, 1)));
         } else if (c.get("ple_embed_dim")) {
             key("embedding_length_per_layer_input", h.num("ple_embed_dim"));
         }
@@ -118,13 +118,13 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
         if (h.has(e + "ngram_heads_vocab_sizes")) arr("ple.head_vocab_sizes", ints("ngram_heads_vocab_sizes"));
     }
 
-    const uint64_t vocab = uint64_t(c.get("vocab_size") ? h.num("vocab_size") : h.at(P + "embed_tokens.weight").shape[0]);
+    const uint64_t vocab = (c.get("vocab_size") ? uint64_t(h.count("vocab_size")) : hf_dim(h.at(P + "embed_tokens.weight"), 0));
     h.tokenizer(f, qwen4_moe ? "qwen4" : "qwen35", vocab);
 
     const Json * qcfg = h.root().get("quantization");
     const bool mlx_direct = qcfg && ((qcfg->get("mode") && qcfg->get("mode")->str != "affine") ||
-                                     (qcfg->get("group_size") && int(qcfg->get("group_size")->num) != 32) ||
-                                     (qcfg->get("bits") && int(qcfg->get("bits")->num) != 4));
+                                     (qcfg->get("group_size") && qcfg->get("group_size")->num != 32) ||
+                                     (qcfg->get("bits") && qcfg->get("bits")->num != 4));
     if (mlx_direct || !h.affine4(P + "embed_tokens")) return;
 
     auto & T = f.tensors;
@@ -132,7 +132,7 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
     T["output.weight"] = h.q4(LM);
     T["output_hc_down.weight"] = h.dequant(P + "hyper_connection_mixer.input_mix_weight_down", GGML_BF16);
     T["output_hc_up.weight"] = h.dequant(P + "hyper_connection_mixer.input_mix_weight_up", GGML_BF16);
-    T["output_hc_norm.weight"] = h.values(P + "hyper_connection_mixer.hc_norm.weight", GGML_F32, {h.at(P + "hyper_connection_mixer.hc_norm.weight").shape[0]});
+    T["output_hc_norm.weight"] = h.values(P + "hyper_connection_mixer.hc_norm.weight", GGML_F32, {hf_dim(h.at(P + "hyper_connection_mixer.hc_norm.weight"), 0)});
 
     // the GDN value-head order (above); kd * kh is one of q / k
     HfBlockOrder heads; for (uint64_t j = 0; j < vh; ++j) heads.order.push_back(uint32_t((j % kh) * (vh / kh) + j / kh));
@@ -142,7 +142,7 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
     // one decoder block: trunk layers (s = layers.N.) and the MTP block (s = mtp.layers.0.), d = blk.N.
     auto block = [&](const std::string & s, const std::string & d, bool attn, bool mtp) {
         const uint32_t router = mtp ? GGML_F32 : GGML_BF16;  // the GGUF engine's MTP router is F32
-        auto vec = [&](const std::string & n) { return h.values(n, GGML_F32, {h.at(n).shape[0]}); };
+        auto vec = [&](const std::string & n) { return h.values(n, GGML_F32, {hf_dim(h.at(n), 0)}); };
         auto mixer = [&](const std::string & n) { return mtp ? h.q4(n) : h.dequant(n, GGML_BF16); };
         for (const char * part : {"attn", "mlp"}) {
             const std::string hc = s + part + "_hyper_connection.", g = d + "hc_" + (part[0] == 'a' ? "attn" : "ffn") + "_";
@@ -159,7 +159,7 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
             T[d + "attn_q_norm.weight"] = vec(s + "self_attn.q_norm.weight");
             T[d + "attn_k_norm.weight"] = vec(s + "self_attn.k_norm.weight");
             const std::string ix = s + "self_attn.indexer.";
-            const uint64_t iq = uint64_t(h.num("indexer_n_heads") * h.num("indexer_head_dim")), ik = uint64_t(h.num("indexer_head_dim"));
+            const uint64_t iq = uint64_t(h.count("indexer_n_heads", 1)) * uint64_t(h.count("indexer_head_dim", 1)), ik = h.count("indexer_head_dim", 1);
             T[d + "indexer.q_proj.weight"] = h.dequant(ix + "index_qk_proj", GGML_BF16, {}, 0, iq);
             T[d + "indexer.k_proj.weight"] = h.dequant(ix + "index_qk_proj", GGML_BF16, {}, iq, ik);
             T[d + "indexer.q_norm.weight"] = vec(ix + "q_layernorm.weight");
@@ -174,7 +174,7 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
             T[d + "ssm_a"] = h.values(la + "A_log", GGML_F32, {vh}, neg_exp, order(1, 0));
             T[d + "ssm_dt.bias"] = h.values(la + "dt_bias", GGML_F32, {vh}, nullptr, order(1, 0));
             const auto & conv = h.at(la + "conv1d.weight");
-            T[d + "ssm_conv1d.weight"] = h.values(la + "conv1d.weight", GGML_F32, {conv.shape[0], conv.shape[1]}, nullptr, order(hd, qk));
+            T[d + "ssm_conv1d.weight"] = h.values(la + "conv1d.weight", GGML_F32, {hf_dim(conv, 0), hf_dim(conv, 1)}, nullptr, order(hd, qk));
             T[d + "ssm_norm.weight"] = vec(la + "norm.weight");
         }
         T[d + "ffn_gate_inp.weight"] = h.dequant(s + "mlp.gate", router);
@@ -192,12 +192,12 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
         block(s, d, full[size_t(l)], false);
         if (h.has(s + "ple.key_proj.weight")) {
             const auto & conv = h.at(s + "ple.conv1d.weight");
-            T[d + "ple_conv1d.weight"] = h.values(s + "ple.conv1d.weight", GGML_F16, {conv.shape[0], conv.shape[1]});
+            T[d + "ple_conv1d.weight"] = h.values(s + "ple.conv1d.weight", GGML_F16, {hf_dim(conv, 0), hf_dim(conv, 1)});
             T[d + "ple_key.weight"] = h.dequant(s + "ple.key_proj", GGML_BF16);
             T[d + "ple_value.weight"] = h.dequant(s + "ple.value_proj", GGML_BF16);
             for (const char * n : {"conv", "key", "query"}) {
                 const std::string src = s + "ple.norm_" + n + ".weight";
-                T[d + "ple_norm_" + n + ".weight"] = h.values(src, GGML_F32, {h.at(src).shape[0]});
+                T[d + "ple_norm_" + n + ".weight"] = h.values(src, GGML_F32, {hf_dim(h.at(src), 0)});
             }
             std::vector<std::string> shards;
             for (int i = 0;; ++i) {
@@ -212,11 +212,11 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
         const std::string d = "blk." + std::to_string(L) + ".";
         block(M + "layers.0.", d, true, true);
         T[d + "nextn.eh_proj.weight"] = h.q4_cols({M + "fc_embedding", M + "fc_hidden"});
-        T[d + "nextn.enorm.weight"] = h.values(M + "pre_fc_norm_embedding.weight", GGML_F32, {h.at(M + "pre_fc_norm_embedding.weight").shape[0]});
-        T[d + "nextn.hnorm.weight"] = h.values(M + "pre_fc_norm_hidden.weight", GGML_F32, {h.at(M + "pre_fc_norm_hidden.weight").shape[0]});
+        T[d + "nextn.enorm.weight"] = h.values(M + "pre_fc_norm_embedding.weight", GGML_F32, {hf_dim(h.at(M + "pre_fc_norm_embedding.weight"), 0)});
+        T[d + "nextn.hnorm.weight"] = h.values(M + "pre_fc_norm_hidden.weight", GGML_F32, {hf_dim(h.at(M + "pre_fc_norm_hidden.weight"), 0)});
         T[d + "nextn.hc_head_down.weight"] = h.q4(M + "hyper_connection_mixer.input_mix_weight_down");
         T[d + "nextn.hc_head_up.weight"] = h.q4(M + "hyper_connection_mixer.input_mix_weight_up");
-        T[d + "nextn.hc_head_norm.weight"] = h.values(M + "hyper_connection_mixer.hc_norm.weight", GGML_F32, {h.at(M + "hyper_connection_mixer.hc_norm.weight").shape[0]});
+        T[d + "nextn.hc_head_norm.weight"] = h.values(M + "hyper_connection_mixer.hc_norm.weight", GGML_F32, {hf_dim(h.at(M + "hyper_connection_mixer.hc_norm.weight"), 0)});
     }
 }
 

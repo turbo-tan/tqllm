@@ -1,5 +1,7 @@
 // Flash-Next start-up memory plan (memory_plan.hpp, no CUDA): pinned to the numbers of real starts.
 #include "models/qwen/qwen4exp/memory_plan.hpp"
+#include "core/prefill_windows.hpp"
+#include "core/prompt_change.hpp"
 #include <cstdio>
 #include <set>
 #include <stdexcept>
@@ -62,6 +64,13 @@ int main() {
         check(!fp8_gemm_buffers_here(true, nullptr), "#241 round 3: a small card makes no FP8 GEMM buffers by default (3.2.0)");
         check(fp8_gemm_buffers_here(true, "1"), "TQFN_PREFILL_MXFP8=1 still opts a small card in");
         check(fp8_gemm_buffers_here(false, nullptr) && !fp8_gemm_buffers_here(false, "0"), "larger cards keep them unless TQFN_PREFILL_MXFP8=0");
+        check(!fp8_gemm_buffers_here(false, nullptr, /*exact_strict=*/true) &&
+              !fp8_gemm_buffers_here(true, "1", /*exact_strict=*/true),
+              "--exact strict disables FP8 GEMM buffers regardless of card size or env");
+        check(prefill_mxfp8_enabled(false, nullptr) && prefill_mxfp8_enabled(false, "1") &&
+              !prefill_mxfp8_enabled(false, "0") &&
+              !prefill_mxfp8_enabled(true, nullptr) && !prefill_mxfp8_enabled(true, "1"),
+              "--exact strict disables default-on SM12x MXFP8 prefill");
     }
     {   // #241 follow-up (RTX 5060 Ti 16 GB, --np 1, --prompt-cache on): after Hindsight traffic a 119K prompt that starts a
         // new conversation was refused "12122 MB needed, 12085 MB free after releasing 40 banks" (37 MB short). The slot
@@ -164,6 +173,66 @@ int main() {
         const size_t big = kv_plan_device_rows(1000000, counted, mb(2048), at_share, round);
         check(big > counted && big < 1000000, "kv plan rows: a 1M request streams beyond the planned share");
     }
+    // #538: a plan a few rows short moves what the next chunk needs, not every row before the last 16,384
+    {
+        const size_t pg = mb(2), row = 1024, per = pg / row;  // 2048 rows a page
+        const auto moved = [&](size_t written, size_t end, size_t dev) { return kv_chunk_host_pages(written, end, dev, row, pg) * per; };
+        check(moved(98304, 122245, 122077) <= per, "kv room: 168 rows short (the report) moves at most one page, not 82K rows");
+        check(moved(98304, 122881, 122880) == per, "kv room: one row short, over a page end -> one page");
+        check(moved(98304, 122880, 122880) == 0 && moved(98304, 100000, 122880) == 0, "kv room: exactly fits, or with room -> nothing moves");
+        check(moved(98304, 122880, 24576) == 98304, "kv room: only the chunk itself fits -> every old row");
+        check(moved(98304, 122880, 0) == 98304 && moved(99000, 122880, 0) == 98304, "kv room: no room -> the full pages, never the one being written");
+        check(moved(98304, 122880, 65536) == 122880 - 65536, "kv room: far short -> the missing rows only");
+        check(moved(0, 24576, 8192) == 0 && kv_chunk_host_pages(98304, 122880, 0, 0, pg) == 0 && kv_chunk_host_pages(98304, 122880, 0, row, 0) == 0,
+              "kv room: nothing written, or no pages -> nothing moves");
+        // read buffers refused during the prompt are asked for again only when this prompt moved pages between two chunks, and
+        // then by every layer after all of them gave their pages back: 11 layers free 56 MB each, a buffer needs 32 MB and
+        // 1 GB left. Layer 0 asks while its own 56 MB are the only ones back, is refused, and that mark must not stand.
+        for (const bool moved_pages : {true, false}) {
+            std::vector<uint64_t> refused(11, 7);  // all refused while the chunks ran
+            std::vector<size_t> layers; std::vector<char> made(11, 0);
+            size_t free = mb(700);
+            const auto ask = [&](size_t l) { if (made[l] || refused[l] == 7) return;
+                                             if (free < mb(32) + mb(1024)) { refused[l] = 7; return; } made[l] = 1; free -= mb(32); };
+            for (size_t l = 0; l < 11; ++l) { free += mb(56); ask(l); layers.push_back(l); }  // the move after the prompt
+            free += mb(128);                                                                  // the prompt's scratch
+            kv_gathers_after_prompt(refused, moved_pages, layers, ask);
+            const auto n = std::count(made.begin(), made.end(), char(1));
+            check(moved_pages ? made[0] && n == 11 : n == 0, moved_pages ? "kv gathers: after a move inside the prompt every layer asks again once the memory is back"
+                                                                         : "kv gathers: without a move inside the prompt a refusal stands");
+        }
+        // a 250K prompt in chunks of 24576 on a card for 100000 rows: the device never holds more than its pages, each page
+        // moves once, in all what the request is short of; the short pieces after a move (< 1 page) move nothing
+        size_t host = 0, most_dev = 0; int moves = 0, small_moves = 0;
+        const std::vector<size_t> ends = {24576, 49152, 73728, 98304, 122800, 122840, 122880, 147456, 172032, 196608, 221184, 245760, 250000};
+        for (size_t i = 0; i + 1 < ends.size(); ++i) {
+            const size_t h = std::max(host, moved(ends[i], ends[i + 1], 100000));
+            if (h > host) { ++moves; small_moves += ends[i + 1] - ends[i] < per; }
+            host = h; most_dev = std::max(most_dev, (ends[i + 1] + per - 1) / per * per - host);
+        }
+        check(most_dev <= (100000 + per - 1) / per * per && host == (250000 + per - 1) / per * per - (100000 + per - 1) / per * per,
+              "kv room: a long prompt keeps to its device rows and moves in all only what is missing");
+        check(moves == 7 && small_moves == 0, "kv room: short pieces after a move move nothing");
+        // --split layer on two 24 GB cards: each holds half the layers and keeps every row up to 131072, as after the prompt
+        const int two = kv_world(true, false, 2);
+        check(two == 2 && kv_world(true, true, 2) == 1 && kv_world(false, false, 2) == 1, "kv room: cards that share the K/V of a sequence");
+        check(!kv_chunk_moves(98304, 122880, 90112, 32768, two) && !kv_chunk_moves(131072, 139264, 90112, 32768, two),
+              "kv room: two cards move nothing between chunks up to 131072 rows");
+        check(kv_chunk_moves(139264, 147456, 90112, 32768, two) && kv_chunk_moves(98304, 122880, 90112, 32768, 1),
+              "kv room: past that, or on one card, old pages may move");
+        check(!kv_chunk_moves(98304, 90112, 90112, 32768, 1), "kv room: a chunk the device holds moves nothing");
+        // the rows the device can hold for the next chunk: what is held + free - scratch - rounding, at most the plan's
+        const std::vector<KvHeld> held(22, KvHeld{row, mb(96), pg});  // 98304 rows each
+        check(kv_chunk_device_rows(122077, held, mb(1071), mb(384)) == 122077, "kv room: free memory for the plan's rows -> the plan's rows");
+        check(kv_chunk_device_rows(122077, held, mb(384 + 44), mb(384)) == 98304, "kv room: no spare memory -> what is held now");
+        check(kv_chunk_device_rows(122077, held, mb(384 + 44 - 22), mb(384)) == 97280, "kv room: free memory under the scratch -> rows go back for it");
+        check(kv_chunk_device_rows(122077, held, 0, mb(9000)) == 0 && kv_chunk_device_rows(5, {}, 0, 0) == 5, "kv room: limits");
+        // the plan counts pages where it can: a request that fits in whole pages is not cut by the rounding allowance
+        const size_t round = 22 * pg, want = 122409, need = 22 * ((want + per - 1) / per * pg - mb(96));
+        check(kv_plan_device_rows(want, 65536, need, held, round) == want, "kv plan rows: the whole request fits in pages -> all of it on the device");
+        const size_t less = kv_plan_device_rows(want, 65536, need - 1, held, round);
+        check(less < want && less > 98304, "kv plan rows: one byte less -> the rows with the rounding allowance");
+    }
     // #241 review: host pages are a prefix of the written pages. A page model of KvBuf (1 = host): the constructor gives
     // the share to the oldest pages, so a state import that copies past the share in at once had the newest rows on the
     // host after device ones (host_rows() = 0); kv_fill_host_pages moves the share to the newest. Decode writing page by
@@ -255,7 +324,7 @@ int main() {
         const SlotPlan p = auto_slot_plan(fn, r, mb(16298), slot, 286 * kMiB);
         check(p.keep == 2514 * kMiB, "3090 np 8 keeps 2514 MB, no per-request K/V up front (got " + std::to_string(p.keep / kMiB) + ")");
         check(p.slots == 145, "3090 np 8: 145 slots (keeping every request's 8K K/V cost 19, 11-05)");
-        check(!p.tiers && p.drafts == 3, "np 8: no tiers, manifest drafts");
+        check(p.tiers && p.drafts == 3, "np 8: tiered banks, manifest drafts");
         // the draft cutoff today's batch_drafts applies at 145 slots: 8 sequences x 1 row x top-10 fit, 2 rows do not
         check(batch_drafts(8, p.drafts, fn.topk, 145, fn.experts) == 0, "3090 np 8: no drafts per slot at 145 slots (the np 8 limit)");
         check(batch_drafts(16, p.drafts, fn.topk, p.slots, fn.experts) == -1, "np 16: not even one row per slot fits (serial steps)");
@@ -819,6 +888,190 @@ int main() {
         check(!pins(tqxm, ram64, free64 - 13 * GiB, 1, 65536, true, 0, false), "64 GB RAM with 13 GB more in use by other programs");
         check(!pins(iq4, 121 * GiB, iq4 + 24 * GiB, 4, 1048576, false, 832, true), "GB10 with 24 GB left beside the table");
         check(!optional_pin_fits(100 * GiB, 50 * GiB, 0) && optional_pin_fits(50 * GiB, 50 * GiB, 0), "a table larger than what is available");
+    }
+
+    // #592: 16 GB RTX 5080, Qwen4-35B-A3B, --turn-chunks exact over 65 messages (87.7K and 45.1K prompts).
+    // Old layer-outer sized p2 with full chunk=24576 (missing room by ~152 MB at 87.7K -> chunk-by-chunk 64 passes),
+    // wrapped plan.host_copies to ~18.4e9 GB when outer (64) > plan.chunks (2 or 4), and checked only group 0's tokens.
+    {
+        tqllm::PrefillShape q4;
+        q4.hidden = 2048; q4.hc = 4; q4.expert_ff = 512; q4.topk = 8;
+        q4.experts = 256; q4.layers = 40; q4.expert_block_bytes = 1420 * 1024;
+        q4.wide_bf16 = true;
+        const int chunk = 24576, block = 2048, attn = 11, attn_heads = 16;
+        const size_t arena_prefill = 2600 * kMiB;
+        const size_t kv_dev_rows = kv_device_rows(16384, std::max(chunk, 16384));
+        const size_t per_token = size_t(q4.hidden) * size_t(q4.hc) * 2;  // BF16 wide rows
+        const size_t banks_16gb = 8500 * kMiB;
+        const size_t one_pass_bytes = size_t(q4.layers) * size_t(q4.experts) * q4.expert_block_bytes;
+
+        auto make_base = [&](int T, int ctx_cap) {
+            tqllm::PrefillTuning tu;
+            tu.chunk = chunk; tu.sub = block; tu.stage = 64;
+            tu.dense_cache_bytes = 142 * kMiB; tu.mtp_bank_bytes = 528 * kMiB; tu.workspace_bytes = 1024 * kMiB;
+            tu.context_bytes = tqllm::prefill_context_bytes(ctx_cap, block, attn, 2, 256, 128, 4, 2048, 832, true, kv_dev_rows) + 320 * kMiB;
+            tu.arena_bytes = tqllm::prefill_arena_req(arena_prefill, chunk, std::min(block, T), attn_heads, 64 * kMiB, true, 8);
+            return tu;
+        };
+
+        // (a) 87.7K / 65 msgs (64 x 1370 + 20-token assistant tail): old plan misses 9644 MB room by 152 MB,
+        //     layer_outer_tuning sizes buffers to max_span=1370 so all 64 chunks fit in 1 group (1 pass, ~14.9 GB).
+        std::vector<std::pair<int, int>> s87;
+        for (int i = 0; i < 64; ++i) s87.push_back({i * 1370, (i + 1) * 1370});
+        s87.push_back({64 * 1370, 64 * 1370 + 20});
+        const int T87 = 87700, n87 = layer_outer_chunks(s87, 64 * 1370), max87 = layer_outer_max_span(s87);
+        const auto tu87 = make_base(T87, 98304);
+        tqllm::PrefillTuning old87 = tu87; old87.stage = q4.experts;
+        const size_t p2_old_need_87 = tqllm::prefill_plan(q4, old87, T87, 0).need;
+        const size_t room_87 = p2_old_need_87 + size_t(s87[1].second - s87[0].first) * per_token - 152 * kMiB;
+        const size_t free_b_87 = std::max(room_87, banks_16gb) - banks_16gb;
+        const auto old_win_87 = tqllm::largest_prefill_window(n87, 1, [&](int k) {
+            return p2_old_need_87 + layer_outer_group_tokens(s87, n87, k) * per_token <= room_87 ? std::optional(k) : std::nullopt;
+        });
+        check(!old_win_87.has_value(), "#592 87.7K/65msg: unshrunk chunk=24576 tuning misses room by 152 MB (g=1 fallback)");
+
+        const auto t2_87 = tqllm::layer_outer_tuning(q4, tu87, q4.experts, max87, block, arena_prefill, attn_heads, true, 8);
+        check(t2_87.context_bytes == tu87.context_bytes && t2_87.dense_cache_bytes == tu87.dense_cache_bytes &&
+              t2_87.policy.piece_tokens == max87 && t2_87.stage == q4.experts,
+              "#592 87.7K/65msg: layer_outer_tuning sets piece_tokens=max_span and preserves context/dense_cache");
+        auto p2_87 = tqllm::prefill_plan(q4, t2_87, T87, free_b_87);
+        const auto new_win_87 = tqllm::largest_prefill_window(n87, 1, [&](int k) {
+            return p2_87.need + layer_outer_group_tokens(s87, n87, k) * per_token <= room_87 ? std::optional(k) : std::nullopt;
+        });
+        check(new_win_87.value_or(1) == 64 && p2_87.chunk.tokens == size_t(max87),
+              "#592 87.7K/65msg: layer_outer_tuning fits all 64 chunks in one outer group (g=64)");
+        const size_t passes_87 = layer_outer_stream_passes(s87, n87, new_win_87.value_or(1));
+        const size_t stream_87 = p2_87.host_copies / size_t(std::max(1, p2_87.chunks)) * passes_87;
+        check(passes_87 == 1 && stream_87 == one_pass_bytes && stream_87 < 20ULL * 1000 * 1000 * 1000,
+              "#592 87.7K/65msg: stream pass count is 1 (~14.9 GB, never wraps to 18.4e9 GB)");
+        // count_short_chunk_scratch with plan.chunk.tokens must not re-bloat arena_req (old min(T, chunk) did!)
+        size_t arena_87 = std::max(t2_87.arena_bytes, tqllm::prefill_arena_bytes(std::max(256, max87)));
+        const size_t arena_before = arena_87, need_before = p2_87.need;
+        tqllm::count_short_chunk_scratch(p2_87, arena_87, q4, int(p2_87.chunk.tokens), free_b_87, room_87);
+        check(arena_87 == arena_before && p2_87.need == need_before,
+              "#592 87.7K/65msg: count_short_chunk_scratch(plan.chunk.tokens) does not re-bloat shrunk arena");
+        auto p2_bloat = p2_87; size_t arena_bloat = arena_before;
+        tqllm::count_short_chunk_scratch(p2_bloat, arena_bloat, q4, std::min(T87, chunk), free_b_87, room_87);
+        check(arena_bloat > arena_before, "#592 87.7K/65msg: old min(T, chunk) would have re-bloated arena_req");
+        // Full-chunk max_span leaves piece_tokens and arena_bytes untouched
+        const auto t2_full = tqllm::layer_outer_tuning(q4, tu87, q4.experts, chunk, block, arena_prefill, attn_heads, true, 8);
+        check(t2_full.policy.piece_tokens == 0 && t2_full.arena_bytes == tu87.arena_bytes && t2_full.stage == q4.experts,
+              "#592: layer_outer_tuning with max_span >= chunk preserves piece_tokens and arena_bytes");
+
+        // (b) 45.1K / 65 msgs (64 x 704 + 44-token tail): fits all 64 in 1 pass, no wrap when outer(64) > plan.chunks(2).
+        std::vector<std::pair<int, int>> s45;
+        for (int i = 0; i < 64; ++i) s45.push_back({i * 704, (i + 1) * 704});
+        s45.push_back({64 * 704, 64 * 704 + 44});
+        const int T45 = 45100, n45 = layer_outer_chunks(s45, 64 * 704), max45 = layer_outer_max_span(s45);
+        const auto tu45 = make_base(T45, 65536);
+        const auto t2_45 = tqllm::layer_outer_tuning(q4, tu45, q4.experts, max45, block, arena_prefill, attn_heads, true, 8);
+        const auto p2_45 = tqllm::prefill_plan(q4, t2_45, T45, free_b_87);
+        const auto win_45 = tqllm::largest_prefill_window(n45, 1, [&](int k) {
+            return p2_45.need + layer_outer_group_tokens(s45, n45, k) * per_token <= room_87 ? std::optional(k) : std::nullopt;
+        });
+        check(p2_45.chunks == 2 && n45 == 64 && win_45.value_or(1) == 64 &&
+              layer_outer_stream_passes(s45, n45, win_45.value_or(1)) == 1 &&
+              layer_outer_stream_passes(s45, 0, 1) == 64,
+              "#592 45.1K/65msg: fits g=64 (1 pass) with no unsigned wrap, chunk-by-chunk counts 64 LM passes");
+
+        // (c) Uneven spans: short messages in group 0, long messages in group 1 (latent multi-group OOM guard).
+        const std::vector<std::pair<int, int>> uneven{{0, 500}, {500, 1000}, {1000, 14000}, {14000, 27000}};
+        const int max_u = layer_outer_max_span(uneven);
+        const auto t2_u = tqllm::layer_outer_tuning(q4, tu45, q4.experts, max_u, block, arena_prefill, attn_heads, true, 8);
+        const auto p2_u = tqllm::prefill_plan(q4, t2_u, 27000, 0);
+        // Tight room: covers group 0 of 1000 tokens (k=2), rejects k=3 (14000) and rejects group 1 of 26000 (k=2)
+        const size_t room_tight = p2_u.need + 13500 * per_token;
+        const auto old_u = tqllm::largest_prefill_window(4, 1, [&](int k) {
+            return p2_u.need + size_t(uneven[size_t(k) - 1].second - uneven[0].first) * per_token <= room_tight ? std::optional(k) : std::nullopt;
+        });
+        const auto new_u = tqllm::largest_prefill_window(4, 1, [&](int k) {
+            return p2_u.need + layer_outer_group_tokens(uneven, 4, k) * per_token <= room_tight ? std::optional(k) : std::nullopt;
+        });
+        check(old_u.value_or(1) == 2 && !new_u.has_value(),
+              "#592 uneven spans: old group-0 check falsely approved g=2 (OOM on group 1), new check rejects it");
+        // 6 spans (500, 500, 5000, 5000, 5000, 5000): g=2 fits all 3 groups (max 10K <= 10.5K) while g=3..6 overflow
+        const std::vector<std::pair<int, int>> six{{0, 500}, {500, 1000}, {1000, 6000}, {6000, 11000}, {11000, 16000}, {16000, 21000}};
+        const size_t room_six = p2_u.need + 10500 * per_token;
+        const auto old_six = tqllm::largest_prefill_window(6, 1, [&](int k) {
+            return p2_u.need + size_t(six[size_t(k) - 1].second - six[0].first) * per_token <= room_six ? std::optional(k) : std::nullopt;
+        });
+        const auto win_six = tqllm::largest_prefill_window(6, 1, [&](int k) {
+            return p2_u.need + layer_outer_group_tokens(six, 6, k) * per_token <= room_six ? std::optional(k) : std::nullopt;
+        });
+        check(old_six.value_or(1) == 3 && win_six.value_or(1) == 2 && layer_outer_stream_passes(six, 6, 2) == 3,
+              "#592 uneven 6-span multi-group: old picked g=3 (group 1 OOM 15K), new picks g=2 (max 10K) -> 3 passes");
+
+        // (d) PR #595 review Bug 1: single-message / warm turn split across >=5 grid chunks must NOT hint --turn-chunks fast.
+        {
+            const std::vector<int> single_msg_starts{65536};  // one 65K user message + <|im_start|>assistant\n
+            const int P_single = 65540, ch_single = 16384;
+            int nchunks = 0;
+            for (int b = 0, e; b < P_single; b = e) { e = turn_chunk_end(single_msg_starts, b, P_single, ch_single); ++nchunks; }
+            check(nchunks == 5 && turn_unread_splits(single_msg_starts, 0) == 1 &&
+                  tqllm::turn_fast_hint_worth_noting(true, size_t(std::max(0, nchunks - 1)), size_t(P_single)) &&
+                  !tqllm::turn_fast_hint_worth_noting(true, turn_unread_splits(single_msg_starts, 0), size_t(P_single)),
+                  "#595 bug 1: cold 65K single-message prompt (5 chunks, 1 split) suppresses --turn-chunks fast hint");
+            const std::vector<int> warm_starts{1024, 66560};
+            int nchunks_warm = 0;
+            for (int b = 1024, e; b < 66564; b = e) { e = turn_chunk_end(warm_starts, b, 66564, ch_single); ++nchunks_warm; }
+            check(nchunks_warm == 5 && turn_unread_splits(warm_starts, 1024) == 1 &&
+                  !tqllm::turn_fast_hint_worth_noting(true, turn_unread_splits(warm_starts, 1024), 65540),
+                  "#595 bug 1: warm single-message turn across 5 chunks suppresses --turn-chunks fast hint");
+            const std::vector<int> multi_starts{1370, 2740, 4110, 5480, 9000};
+            check(turn_unread_splits(multi_starts, 0) == 5 &&
+                  tqllm::turn_fast_hint_worth_noting(true, turn_unread_splits(multi_starts, 0), 9004),
+                  "#595 bug 1: cold multi-message prompt (>=4 splits, >=8192 tokens) keeps --turn-chunks fast hint");
+        }
+
+        // (e) PR #595 review Bug 2: host_tier() layer-outer groups must never cross gsnap.
+        {
+            // Last user message > grid (24576) with >= kTurnShort remainder before snap (28000)
+            const std::vector<std::pair<int, int>> sp_gsnap{{0, 8192}, {8192, 16384}, {16384, 24576}, {24576, 28000}, {28000, 28020}};
+            const int lim_inner = layer_outer_limit(28000, 24576, 0);
+            const int n_old = layer_outer_chunks(sp_gsnap, 28000), n_new = layer_outer_chunks(sp_gsnap, lim_inner);
+            check(lim_inner == 24576 && n_old == 4 && n_new == 3 && sp_gsnap[size_t(n_new) - 1].second == 24576,
+                  "#595 bug 2: gsnap before snap caps layer_outer_chunks at gsnap so no group crosses it");
+            // Single long chat message (snap == 0, gsnap > P0)
+            const std::vector<std::pair<int, int>> sp_single{{0, 16384}, {16384, 32768}, {32768, 40000}};
+            const int lim_single = layer_outer_limit(0, 32768, 0);
+            check(lim_single == 32768 && layer_outer_chunks(sp_single, lim_single) == 2 &&
+                  sp_single[size_t(layer_outer_chunks(sp_single, lim_single)) - 1].second == 32768,
+                  "#595 bug 2: snap == 0 with gsnap > P0 caps layer_outer_chunks at gsnap");
+            // Resumed at gsnap (gsnap == P0): keep snap limit; defensive gsnap >= snap > 0 also keeps snap
+            check(layer_outer_limit(65000, 16384, 16384) == 65000 && layer_outer_limit(24576, 28000, 0) == 24576 &&
+                  layer_outer_limit(24576, 0, 0) == 24576,
+                  "#595 bug 2: gsnap == P0 or gsnap == 0 or gsnap >= snap preserves snap");
+        }
+
+        // (f) PR #595 review Bug 4: apply_layer_outer_group updates trunk_peak so ledger_resident_credit keeps ctx cap.
+        {
+            const size_t group_bytes = layer_outer_group_tokens(s87, n87, 64) * per_token;
+            const size_t ctx_before = p2_87.need - std::max(p2_87.trunk_peak, p2_87.catchup_peak);
+            tqllm::PrefillPlan old_pl = p2_87;
+            old_pl.need += group_bytes;  // old buggy update: peak stayed unchanged, inflating need - peak
+            tqllm::PrefillPlan new_pl = p2_87;
+            tqllm::apply_layer_outer_group(new_pl, group_bytes, free_b_87);
+            const size_t kv_res = 924 * kMiB, idx_res = 198 * kMiB;
+            const size_t over_kv = ctx_before + 500 * kMiB;  // e.g. quantized trunk KV beside BF16 MTP KV > ctx_before
+            const size_t old_credit = ledger_resident_credit(false, over_kv, idx_res, old_pl.need, std::max(old_pl.trunk_peak, old_pl.catchup_peak));
+            const size_t new_credit = ledger_resident_credit(false, over_kv, idx_res, new_pl.need, std::max(new_pl.trunk_peak, new_pl.catchup_peak));
+            check(new_pl.need - std::max(new_pl.trunk_peak, new_pl.catchup_peak) == ctx_before &&
+                  new_pl.trunk_peak == p2_87.trunk_peak + group_bytes &&
+                  old_credit > ctx_before && new_credit == ctx_before,
+                  "#595 bug 4: apply_layer_outer_group preserves need - max(trunk, catchup) == ctx_bytes");
+            check(ledger_resident_credit(false, kv_res, idx_res, new_pl.need, std::max(new_pl.trunk_peak, new_pl.catchup_peak)) ==
+                  std::min(kv_res + idx_res, ctx_before),
+                  "#595 bug 4: ordinary resumed K/V + indexer credit capped at ctx_bytes");
+            // When catchup_peak > trunk_peak, adding group_bytes raises need only by the excess over catchup_peak
+            tqllm::PrefillPlan cp_pl; cp_pl.trunk_peak = 100 * kMiB; cp_pl.catchup_peak = 500 * kMiB; cp_pl.need = 700 * kMiB;
+            tqllm::apply_layer_outer_group(cp_pl, 600 * kMiB, 300 * kMiB);
+            check(cp_pl.trunk_peak == 700 * kMiB && cp_pl.need == 900 * kMiB && cp_pl.release == 600 * kMiB &&
+                  cp_pl.need - std::max(cp_pl.trunk_peak, cp_pl.catchup_peak) == 200 * kMiB,
+                  "#595 bug 4: catchup_peak > trunk_peak branch preserves ctx_bytes and updates release");
+            // Hoisted arena_req reuse: plan.chunk.arena equals max(t2.arena_bytes, prefill_arena_bytes(max(256, max_span)))
+            check(p2_87.chunk.arena == std::max(t2_87.arena_bytes, tqllm::prefill_arena_bytes(std::max(256, max87))),
+                  "#595 bug 4: p2.chunk.arena matches arena_req when arena_now == 0");
+        }
     }
 
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");

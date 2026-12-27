@@ -155,10 +155,10 @@ struct NemoChonkSuperWork {
     CopyFence & h2d_fence(size_t slot) { return h_host_reg ? dev_h2d[slot] : stage->h_in[slot].copied; }
     CopyFence & d2h_fence(size_t slot) { return h_host_reg ? dev_d2h[slot] : stage->h_out[slot].copied; }
 
-    void finish_h_out_slot(size_t b, const char * what, const std::function<void()> & poll_fn = {}) {
+    void finish_h_out_slot(size_t b, const char * what) {
         auto & out = stage->h_out[b];
         if (!out.copied.busy()) return;
-        out.copied.wait(what, poll_fn);
+        out.copied.wait(what);
         std::memcpy(h_host + size_t(h_out_woff[b]) * stream_stride,
                     out.host.data(),
                     size_t(h_out_nw[b]) * stream_stride * sizeof(float));
@@ -170,7 +170,7 @@ struct NemoChonkSuperWork {
         for (int b = 0; b < 2; ++b) finish_h_out_slot(size_t(b), "waiting for super-window stream D2H staging");
     }
 
-    void upload_h_sub(float * dst_dev, int woff, int nw, int slot_idx, const std::function<void()> & poll_fn = {}) {
+    void upload_h_sub(float * dst_dev, int woff, int nw, int slot_idx) {
         const size_t bytes = size_t(nw) * stream_stride * sizeof(float);
         if (!h_stage_ready) {
             nemochonk_check(cudaMemcpyAsync(dst_dev, h_host + size_t(woff) * stream_stride, bytes,
@@ -179,15 +179,14 @@ struct NemoChonkSuperWork {
             return;
         }
         auto & in = stage->h_in[size_t(slot_idx & 1)];
-        in.copied.wait("nemochonk: super-window stream upload", poll_fn);
+        in.copied.wait("nemochonk: super-window stream upload");
         std::memcpy(in.host.data(), h_host + size_t(woff) * stream_stride, bytes);
         nemochonk_check(cudaMemcpyAsync(dst_dev, in.host.data(), bytes, cudaMemcpyHostToDevice, owner_stream),
                         "uploading super-window streams");
         in.copied.record(owner_stream, "nemochonk: super-window stream upload");
     }
 
-    void save_h_sub(const float * src_streams, int dst_woff, int nw, int slot_idx, int src_tok_off = 0,
-                    const std::function<void()> & poll_fn = {}) {
+    void save_h_sub(const float * src_streams, int dst_woff, int nw, int slot_idx, int src_tok_off = 0) {
         const size_t bytes = size_t(nw) * stream_stride * sizeof(float);
         const float * src_dev = src_streams + size_t(src_tok_off) * stream_stride;
         if (!h_stage_ready) {
@@ -197,7 +196,7 @@ struct NemoChonkSuperWork {
             return;
         }
         const size_t b = size_t(slot_idx & 1);
-        finish_h_out_slot(b, "waiting for prior super-window stream D2H staging", poll_fn);
+        finish_h_out_slot(b, "waiting for prior super-window stream D2H staging");
         nemochonk_check(cudaMemcpyAsync(stage->h_out[b].host.data(), src_dev, bytes,
                                         cudaMemcpyDeviceToHost, owner_stream),
                         "saving super-window streams");
@@ -207,7 +206,7 @@ struct NemoChonkSuperWork {
     }
 
     void stage_h2d(float * const async_dev_s[2], const std::vector<std::pair<int, int>> & subs,
-                   int target_wi, bool wait_d2h, const std::function<void()> & poll_fn = {}) {
+                   int target_wi, bool wait_d2h) {
         const size_t slot = size_t(target_wi & 1);
         const int woff_t = subs[size_t(target_wi)].first;
         const int nw_t = subs[size_t(target_wi)].second;
@@ -215,7 +214,7 @@ struct NemoChonkSuperWork {
         const float * src_host = h_host + size_t(woff_t) * stream_stride;
         if (!h_host_reg) {
             auto & in = stage->h_in[slot];
-            in.copied.wait("nemochonk: super-window stream upload", poll_fn);
+            in.copied.wait("nemochonk: super-window stream upload");
             std::memcpy(in.host.data(), src_host, bytes);
             src_host = in.host.data();
         }
@@ -248,7 +247,7 @@ struct NemoChonkSuperWork {
         }
         if (h_host) {
 #if defined(__linux__)
-            nemochonk_munmap_host_chunk(h_host, h_host_bytes);
+            host_munmap_chunk(h_host, h_host_bytes);
 #else
             std::free(h_host);
 #endif
@@ -279,7 +278,7 @@ struct NemoChonkSuperWork {
             const size_t raw_h_bytes = size_t(W) * size_t(S) * size_t(H) * sizeof(float);
 #if defined(__linux__)
             size_t mapped_b = 0;
-            void * mp = nemochonk_mmap_host_chunk(raw_h_bytes, /*align_2m=*/false, mapped_b);
+            void * mp = host_mmap_chunk(raw_h_bytes, /*align_2m=*/false, mapped_b);
             if (!mp || mapped_b == 0) throw std::bad_alloc();
             h_host = static_cast<float *>(mp);
             h_host_bytes = mapped_b;
@@ -413,7 +412,6 @@ struct NemoChonkSuperWork {
                 d_scatter_asg[size_t(b)] = reinterpret_cast<int *>(take(sz_map));
             }
         }
-        if (int(cache.sub_done.size()) < n_subs) cache.sub_done.resize(size_t(n_subs));
 
         if (scr_half > 0 && max_expert_slot_bytes > 0) {
             const size_t stride = (max_expert_slot_bytes + 4095u) & ~size_t(4095u);

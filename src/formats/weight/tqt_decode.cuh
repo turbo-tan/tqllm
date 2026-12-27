@@ -8,19 +8,26 @@
 
 namespace tqllm_cuda {
 namespace tqtk {
+// (z & 0x8FFF8FFF) ^ 0x3B603B60 of both hash words, added as FP16 pairs. One LOP3 takes one immediate, so with two constants each
+// word costs two. The mask therefore comes from a register: blockDim.z is 1 in every launch, which the compiler does not know (a
+// plain constant is folded back into a second LOP3; so is threadIdx.z on sm_120).
+__device__ __forceinline__ uint32_t hash_pair(uint32_t z, uint32_t z2) {
+    const uint32_t mask = 0x8FFF8FFEu | blockDim.z;
+    return tqllm_dev::hadd2u((z & mask) ^ 0x3B603B60u, (z2 & mask) ^ 0x3B603B60u);
+}
 // the two FP16 values (unscaled) of an 18-bit window in bits 0-17 of v (higher bits are shifted out)
 __device__ __forceinline__ uint32_t pair_win(uint32_t v) {
     const uint32_t x = v * 0xDE6C4000u + 0x9F054000u;  // (w * HA + HB) << 14
     const uint32_t y = __funnelshift_l(x, x, 16);
     const uint32_t z = y * 0x2C1B3C6Du + 0x9E3779B9u, z2 = z * 0x297A2D39u + 0x7F4A7C15u;
-    return tqllm_dev::hadd2u((z & 0x8FFF8FFFu) ^ 0x3B603B60u, (z2 & 0x8FFF8FFFu) ^ 0x3B603B60u);
+    return hash_pair(z, z2);
 }
 // the same hash at L = 16 (TQT2, tqt2-c1-v1): the 16-bit window in bits 0-15 of v
 __device__ __forceinline__ uint32_t pair_win16(uint32_t v) {
     const uint32_t x = v * 0x79B10000u + 0x7C150000u;  // (w * HA + HB) << 16
     const uint32_t y = __funnelshift_l(x, x, 16);
     const uint32_t z = y * 0x2C1B3C6Du + 0x9E3779B9u, z2 = z * 0x297A2D39u + 0x7F4A7C15u;
-    return tqllm_dev::hadd2u((z & 0x8FFF8FFFu) ^ 0x3B603B60u, (z2 & 0x8FFF8FFFu) ^ 0x3B603B60u);
+    return hash_pair(z, z2);
 }
 // pair p (0..15) of a segment: E = {x, y, z, w, first word of the next segment}
 __device__ __forceinline__ uint32_t pair(const uint32_t (&E)[5], int p) {

@@ -123,6 +123,8 @@ public:
     // without a bank gets its size planned here (plan_slots), so ask this before slots(), which knows the target only.
     bool fits_together(int layer, const std::vector<int> & ids, int slots = 0);
     int sure_slots(int layer);
+    // For a step that is still to be chosen: the experts every layer is sure to hold at once (least_bank_slots). Plans nothing.
+    int least_slots() const;
     // `ids` (most important first) without the ones that find no slot beside the earlier ones; empty_only: in the bank's
     // empty slots, nothing evicted. Uniform slots: `ids`.
     std::vector<int> fit_subset(int layer, const std::vector<int> & ids, bool empty_only = false);
@@ -163,11 +165,11 @@ public:
                                               int max_promote = 1, bool require_in_tier = false,
                                               std::vector<int> * async_promote = nullptr,
                                               float * async_promote_gain = nullptr);
-    // True when `layer` can run non-blocking background VRAM promotions on the cache's low-priority drip stream.
-    // Deterministic placement (NemoChonk; the first call turns it on): async copies count as landed only after the epoch
-    // that issued them (one det_tick per routed-MoE call), then the host waits for them, so residency never depends on
-    // DMA timing.
+    // Deterministic placement (NemoChonk): async copies count as landed only after the epoch that issued them
+    // (one det_tick per routed-MoE call), then the host waits for them, so residency never depends on DMA timing.
+    void set_deterministic(bool on) noexcept;
     void det_tick();
+    // True when `layer` can run non-blocking background VRAM promotions on the cache's low-priority drip stream.
     bool can_promote_async(int layer) const;
     struct AsyncPromoteItem {
         int layer = -1;

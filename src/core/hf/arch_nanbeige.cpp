@@ -15,11 +15,11 @@ namespace tqllm {
 void hf_map_nanbeige(const HfFolder & h, GgufFile & f) {
     const std::string A = "nanbeige.";
     auto key = [&](const std::string & k, double v) { f.kv[A + k].num = v; };
-    const int L = int(h.num("num_hidden_layers"));
-    int loops = 1;
-    try { loops = int(h.num("num_loops")); } catch (const std::exception &) {}
-    bool skip = false;
-    try { skip = h.num("skip_loop_final_norm") != 0; } catch (const std::exception &) {}
+    const int L = h.count("num_hidden_layers");
+    const Json * n_loops = h.config().get("num_loops");
+    const int loops = n_loops && n_loops->kind != Json::Null ? h.count("num_loops") : 1;
+    const Json * no_norm = h.config().get("skip_loop_final_norm");  // true / false
+    const bool skip = no_norm && no_norm->num != 0;
     f.kv["general.name"].str = "Nanbeige4";
     key("block_count", L);
     key("context_length", h.num("max_position_embeddings"));
@@ -34,7 +34,7 @@ void hf_map_nanbeige(const HfFolder & h, GgufFile & f) {
     key("loop.num_passes", loops);
     key("loop.norm_each_pass", skip ? 0 : 1);
 
-    if (std::filesystem::exists(h.dir() / "tokenizer.json")) h.tokenizer(f, "nanbeige", uint64_t(h.num("vocab_size")));  // the schema test folders carry none
+    if (std::filesystem::exists(h.dir() / "tokenizer.json")) h.tokenizer(f, "nanbeige", h.count("vocab_size"));  // the schema test folders carry none
 
     auto & T = f.tensors;
     T["token_embd.weight"] = h.plain("model.embed_tokens.weight");

@@ -81,29 +81,29 @@ template <class C> __device__ __forceinline__ uint32_t load_seg_pair(const uint3
 __device__ __forceinline__ int xs_swiz(int tok, int t, int i) {
     return ((i & 1) << 3) | (((tok ^ (i >> 1)) & 1) << 2) | (((t >> 1) ^ (i & 1)) << 1) | (t & 1);
 }
+// The streams and scales of the two rows a lane decodes: rows g and g + 8 of its tile (clamped to the matrix), from its
+// k-part's first scale group on.
+struct RowPair { const uint32_t * wa, * wb; const __half * sa, * sb; };
 // One pass: rows [row0, row0 + RT * 16) of expert e against nc <= XCOLS staged columns xs [XCOLS][cols + kXPad]
 // (or directly from pre-rotated global xr[in_row_g][cols] via L1/L2 when PRE_ROT == true); returns the lane's 4 outputs
 // (rows g, g + 8 x columns 2t, 2t + 1) on the k-part-0 warps (valid = true).
 template <class C, bool NC1 = false, bool PRE_ROT = false>
-__device__ __forceinline__ void mma_pass(const uint32_t * __restrict__ w, const __half * __restrict__ sc, const __half * xs,
-                                         int64_t erow0, int rows_left, int cols, int nc, float * red, float (&out)[4], bool & valid) {
+__device__ __forceinline__ void mma_pass(const RowPair & p, const __half * xs, int cols, int nc, float * red, float (&out)[4], bool & valid) {
     constexpr int NW = 2 * C::KB;
     const int lane = threadIdx.x & 31, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
-    const int ng = cols / C::G, KG = kparts_ng(ng), kp = warp % KG, rt = warp / KG;
+    const int ng = cols / C::G, KG = kparts_ng(ng), kp = warp % KG;
     const int gpp = ng / KG;  // scale groups per k-part
-    const int nb = cols / 128, xstride = cols + kXPad;
-    const int ra = min(rt * 16 + g, rows_left - 1), rb = min(rt * 16 + g + 8, rows_left - 1);
-    const uint32_t * wa = w + (erow0 + ra) * int64_t(nb) * NW;
-    const uint32_t * wb = w + (erow0 + rb) * int64_t(nb) * NW;
+    const int xstride = cols + kXPad;
+    xs += kp * gpp * C::G;
     float c[4] = {0.f, 0.f, 0.f, 0.f};
-    for (int gi = kp * gpp; gi < (kp + 1) * gpp; ++gi) {
+    for (int gi = 0; gi < gpp; ++gi) {
         float tmp[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int bb = 0; bb < C::NB; ++bb) {
             const int b = gi * C::NB + bb;
             uint32_t Ea[5], Eb[5];
-            load_seg_words<C>(wa + b * NW, t, Ea);
-            load_seg_words<C>(wb + b * NW, t, Eb);
+            load_seg_words<C>(p.wa + b * NW, t, Ea);
+            load_seg_words<C>(p.wb + b * NW, t, Eb);
             if constexpr (NC1 || PRE_ROT) {
                 const uint4 * xp = reinterpret_cast<const uint4 *>(xs + b * 128 + t * 32);
                 const bool active = NC1 ? (g == 0) : (g < nc);
@@ -128,7 +128,7 @@ __device__ __forceinline__ void mma_pass(const uint32_t * __restrict__ w, const 
                             load_seg_pair<C>(Eb, 2 * u + 1), xw[2 * u], xw[2 * u + 1]);
             }
         }
-        const float sa = __half2float(__ldg(sc + (erow0 + ra) * ng + gi)), sb = __half2float(__ldg(sc + (erow0 + rb) * ng + gi));
+        const float sa = __half2float(__ldg(p.sa + gi)), sb = __half2float(__ldg(p.sb + gi));
         c[0] = __fadd_rn(c[0], __fmul_rn(sa, tmp[0])); c[1] = __fadd_rn(c[1], __fmul_rn(sa, tmp[1]));  // product, then sum:
         c[2] = __fadd_rn(c[2], __fmul_rn(sb, tmp[2])); c[3] = __fadd_rn(c[3], __fmul_rn(sb, tmp[3]));  // k_gemm's order
     }
@@ -150,18 +150,27 @@ __device__ __forceinline__ void mma_pass(const uint32_t * __restrict__ w, const 
 template <class C, bool NC1 = false, bool PRE_ROT = false>
 __device__ __forceinline__ void bank_pass(const BankOf<C> & bank, int e, int rows, int row0, const __half * xs, int rows_left, int cols,
                                           int nc, float * red, float (&out)[4], bool & valid) {
+    const int g = (threadIdx.x & 31) / 4, warp = threadIdx.x / 32, ng = cols / C::G, KG = kparts_ng(ng), rt = warp / KG;
+    const int gi0 = warp % KG * (ng / KG);  // the k-part's first scale group
+    const int ra = min(rt * 16 + g, rows_left - 1), rb = min(rt * 16 + g + 8, rows_left - 1);
+    // the pass starts at `row` of b; one row is ng groups of `words` words of streams and one scale
+    const auto row_pair = [&](const StackBank & b, int64_t row, int64_t words) {
+        const int64_t a = (row + ra) * ng + gi0, c = (row + rb) * ng + gi0;
+        return RowPair{b.w + a * words, b.w + c * words, b.sc + a, b.sc + c};
+    };
     if constexpr (C::kAnyRate) {
+        // The row pointers come from the slot's k, before the branch on it. With one set per rate inside the branch, nvcc
+        // moved all of them out of the expert loop and reloaded them from the stack in every decode step (sm_86).
         const tqllm::FntSlot * s = bank.slot(e);
-        if (with_rate(s->k, [&](auto code) {
-                using K = decltype(code);
-                const StackBank b = slot_planes<K>(s, rows, cols);
-                mma_pass<K, NC1, PRE_ROT>(b.w, b.sc, xs, row0, rows_left, cols, nc, red, out, valid);
-            })) return;
-        valid = (threadIdx.x / 32) % kparts_ng(cols / C::G) == 0;
+        const int64_t words = int64_t(C::NB * 2) * s->k;
+        const uint32_t * w = reinterpret_cast<const uint32_t *>(s + 1);
+        const RowPair p = row_pair({w, reinterpret_cast<const __half *>(w + size_t(rows) * ng * words)}, row0, words);
+        if (with_rate(s->k, [&](auto code) { mma_pass<decltype(code), NC1, PRE_ROT>(p, xs, cols, nc, red, out, valid); })) return;
+        valid = warp % KG == 0;
 #pragma unroll
         for (int i = 0; i < 4; ++i) out[i] = nanf("");
     } else {
-        mma_pass<C, NC1, PRE_ROT>(bank.w, bank.sc, xs, int64_t(e) * rows + row0, rows_left, cols, nc, red, out, valid);
+        mma_pass<C, NC1, PRE_ROT>(row_pair(bank, int64_t(e) * rows + row0, C::NB * 2 * C::KB), xs, cols, nc, red, out, valid);
     }
 }
 // shared layout: xs [xcols][cols + kXPad] FP16, then red [8 warps][32][4] F32
@@ -194,6 +203,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma(BankOf<C> bank,
                                                 int experts, const int * __restrict__ ids, int topk, bool per_expert,
                                                 const int * __restrict__ dmap, int ngroups, const int * __restrict__ counts,
                                                 const int * __restrict__ groups, int capacity) {
+    using D = ImmMaskAt<C, 8>;
     constexpr int XCOLS = (MODE == 0) ? 1 : kCols;
     extern __shared__ __align__(16) unsigned char smem[];
     __half * xs = PRE_ROT ? nullptr : reinterpret_cast<__half *>(smem);
@@ -219,7 +229,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma(BankOf<C> bank,
             static_assert(PRE_ROT, "whole-matrix columns: rotated inputs only");
             const int c0 = int(blockIdx.y) * 8, nc = min(8, topk - c0);
             float v[4]; bool valid;
-            bank_pass<C, false, true>(bank, 0, rows, row0, x + int64_t(c0 + (g < nc ? g : 0)) * cols, rows_left, cols, nc, red, v, valid);
+            bank_pass<D, false, true>(bank, 0, rows, row0, x + int64_t(c0 + (g < nc ? g : 0)) * cols, rows_left, cols, nc, red, v, valid);
             if (valid) {
                 const int r = rt * 16 + g;
                 const auto put = [&](int col, int rr, float val) {
@@ -233,7 +243,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma(BankOf<C> bank,
             const int * e = dmap + int64_t(item) * kDedupStride;
             const int in_row = g < nc ? __ldg(e + 2 + g) : 0;
             float v[4]; bool valid;
-            bank_pass<C, false, true>(bank, expert, rows, row0, x + int64_t(in_row) * cols, rows_left, cols, nc, red, v, valid);
+            bank_pass<D, false, true>(bank, expert, rows, row0, x + int64_t(in_row) * cols, rows_left, cols, nc, red, v, valid);
             if (valid) {
                 const int r = rt * 16 + g;
                 const auto put = [&](int col, int rr, float val) {
@@ -263,7 +273,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma(BankOf<C> bank,
                     __syncthreads();
                 }
                 float v[4]; bool valid;
-                bank_pass<C, MODE == 0, PRE_ROT>(bank, bad ? 0 : expert, rows, row0, xp_pass, rows_left, cols, nc, red, v, valid);
+                bank_pass<D, MODE == 0, PRE_ROT>(bank, bad ? 0 : expert, rows, row0, xp_pass, rows_left, cols, nc, red, v, valid);
                 if (valid) {
                     const int r = rt * 16 + g;
                     const auto put = [&](int col, int rr, float val) {
@@ -285,6 +295,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma2(BankOf<C> bank_
                                                  const __half * __restrict__ x, __nv_bfloat16 * __restrict__ ya, __nv_bfloat16 * __restrict__ yb,
                                                  int rows, int cols, int experts, const int * __restrict__ ids, int topk,
                                                  const int * __restrict__ dmap, int ngroups) {
+    using D = ImmMaskAt<C, 6>;
     constexpr int XCOLS = (MODE == 0) ? 1 : kCols;
     extern __shared__ __align__(16) unsigned char smem[];
     __half * xs = PRE_ROT ? nullptr : reinterpret_cast<__half *>(smem);
@@ -309,7 +320,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma2(BankOf<C> bank_
             float va[4]; bool valid;
             {
                 const int in_row = g < nc ? __ldg(e + 2 + g) : 0;
-                bank_pass<C, false, true>(bank_a, expert, rows, row0, x + int64_t(in_row) * cols, rows_left, cols, nc, red, va, valid);
+                bank_pass<D, false, true>(bank_a, expert, rows, row0, x + int64_t(in_row) * cols, rows_left, cols, nc, red, va, valid);
             }
             if (valid) {
                 const auto put = [&](int col, int rr, float val) {
@@ -321,7 +332,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma2(BankOf<C> bank_
             float vb[4];
             {
                 const int in_row = g < nc ? __ldg(e + 2 + g) : 0;
-                bank_pass<C, false, true>(bank_b, expert, rows, row0, x + int64_t(in_row) * cols, rows_left, cols, nc, red, vb, valid);
+                bank_pass<D, false, true>(bank_b, expert, rows, row0, x + int64_t(in_row) * cols, rows_left, cols, nc, red, vb, valid);
             }
             if (valid) {
                 const auto put = [&](int col, int rr, float val) {
@@ -351,7 +362,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma2(BankOf<C> bank_
                 const int e_in = bad ? 0 : expert;
                 const int r = rt * 16 + g;
                 float va[4]; bool valid;
-                bank_pass<C, MODE == 0, PRE_ROT>(bank_a, e_in, rows, row0, xp_pass, rows_left, cols, nc, red, va, valid);
+                bank_pass<D, MODE == 0, PRE_ROT>(bank_a, e_in, rows, row0, xp_pass, rows_left, cols, nc, red, va, valid);
                 if (valid) {
                     const auto put = [&](int col, int rr, float val) {
                         if (col < nc && rr < rows_left) {
@@ -362,7 +373,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma2(BankOf<C> bank_
                     put(2 * t, r, va[0]); put(2 * t + 1, r, va[1]); put(2 * t, r + 8, va[2]); put(2 * t + 1, r + 8, va[3]);
                 }
                 float vb[4];
-                bank_pass<C, MODE == 0, PRE_ROT>(bank_b, e_in, rows, row0, xp_pass, rows_left, cols, nc, red, vb, valid);
+                bank_pass<D, MODE == 0, PRE_ROT>(bank_b, e_in, rows, row0, xp_pass, rows_left, cols, nc, red, vb, valid);
                 if (valid) {
                     const auto put = [&](int col, int rr, float val) {
                         if (col < nc && rr < rows_left) {

@@ -6,6 +6,7 @@
 #include "fitq_rules.hpp"
 #include "graph_plan.hpp"
 #include "host_expert_tier_plan.hpp"
+#include "host_pinned_chunk.hpp"
 #include "image_cache_key.hpp"
 #include "nemochonk_config.hpp"
 #include "prefill_windows.hpp"
@@ -13,7 +14,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -633,139 +633,30 @@ inline HostTierPlan nemochonk_plan_host_tier(size_t host_avail, size_t host_tota
                           rank_tier_weight, total_tier_weight, 0, direct_io_supported, high_cap);
 }
 
-// Linux /sys/kernel/mm/transparent_hugepage/defrag policy:
-// - Async: [defer] or [never] (no direct synchronous compaction on MADV_HUGEPAGE)
-// - Madvise: [madvise] or [defer+madvise] (direct compaction only on MADV_HUGEPAGE VMAs; un-advised VMAs may still
-//   receive already-free 2 MiB pages when enabled=[always] without direct compaction)
-// - Always: [always] or unreadable/unrecognized text (fail closed: direct compaction even on un-advised VMAs)
-enum class NemoChonkThpDefrag : uint8_t {
-    Async = 0,
-    Madvise = 1,
-    Always = 2,
-};
+// Shared Linux THP defrag/buddyinfo policy aliases (canonical definitions in host_pinned_chunk.hpp).
+using NemoChonkThpDefrag = HostThpDefrag;
 
 inline constexpr NemoChonkThpDefrag nemochonk_parse_thp_defrag(std::string_view text) noexcept {
-    const size_t l = text.find('[');
-    if (l == std::string_view::npos) return NemoChonkThpDefrag::Always;
-    const size_t r = text.find(']', l + 1u);
-    if (r == std::string_view::npos) return NemoChonkThpDefrag::Always;
-    const std::string_view active = text.substr(l + 1u, r - (l + 1u));
-    if (active == "defer" || active == "never") return NemoChonkThpDefrag::Async;
-    if (active == "madvise" || active == "defer+madvise") return NemoChonkThpDefrag::Madvise;
-    return NemoChonkThpDefrag::Always;
+    return host_parse_thp_defrag(text);
 }
 
 inline constexpr bool nemochonk_parse_thp_sync_defrag(std::string_view text) noexcept {
-    return nemochonk_parse_thp_defrag(text) != NemoChonkThpDefrag::Async;
+    return host_parse_thp_sync_defrag(text);
 }
 
-// Parse Linux /proc/buddyinfo text and sum free bytes in order >= min_order contiguous blocks (>= thp_bytes)
-// across pinnable zones (DMA32, Normal, HighMem; excludes DMA, Movable, and Device).
-// Returns std::nullopt when parameters are invalid or no valid pinnable zone line with counts through min_order exists.
 inline std::optional<uint64_t> nemochonk_parse_buddyinfo_thp_bytes(
     std::string_view text, uint64_t page_bytes = 4096u,
-    uint64_t thp_bytes = uint64_t(2) << 20) noexcept {
-    if (page_bytes == 0u || (page_bytes & (page_bytes - 1u)) != 0u ||
-        thp_bytes < page_bytes || (thp_bytes & (thp_bytes - 1u)) != 0u) {
-        return std::nullopt;
-    }
-    uint32_t min_order = 0u;
-    while (min_order < 32u && (page_bytes << min_order) < thp_bytes) ++min_order;
-    if (min_order >= 32u || (page_bytes << min_order) != thp_bytes) return std::nullopt;
-
-    auto is_ws = [](char c) noexcept { return c == ' ' || c == '\t'; };
-    uint64_t total = 0u;
-    bool any = false;
-    size_t pos = 0u;
-    while (pos < text.size()) {
-        size_t nl = text.find('\n', pos);
-        if (nl == std::string_view::npos) nl = text.size();
-        std::string_view line = text.substr(pos, nl - pos);
-        pos = (nl < text.size()) ? (nl + 1u) : text.size();
-        while (!line.empty() && (line.back() == '\r' || is_ws(line.back()))) line.remove_suffix(1u);
-
-        size_t i = 0u;
-        while (i < line.size() && is_ws(line[i])) ++i;
-        if (line.size() - i < 4u || line.substr(i, 4u) != "Node") continue;
-        i += 4u;
-        if (i >= line.size() || !is_ws(line[i])) continue;
-        while (i < line.size() && is_ws(line[i])) ++i;
-        const size_t n0 = i;
-        while (i < line.size() && line[i] >= '0' && line[i] <= '9') ++i;
-        if (i == n0 || i >= line.size() || line[i] != ',') continue;
-        ++i;
-        while (i < line.size() && is_ws(line[i])) ++i;
-        if (line.size() - i < 4u || line.substr(i, 4u) != "zone") continue;
-        i += 4u;
-        if (i >= line.size() || !is_ws(line[i])) continue;
-        while (i < line.size() && is_ws(line[i])) ++i;
-        const size_t z0 = i;
-        while (i < line.size() && !is_ws(line[i])) ++i;
-        const std::string_view zone = line.substr(z0, i - z0);
-        if (zone != "DMA32" && zone != "Normal" && zone != "HighMem") continue;
-
-        uint32_t order = 0u;
-        uint64_t line_bytes = 0u;
-        bool bad = false;
-        while (i < line.size()) {
-            while (i < line.size() && is_ws(line[i])) ++i;
-            if (i >= line.size()) break;
-            const size_t t0 = i;
-            while (i < line.size() && !is_ws(line[i])) ++i;
-            uint64_t cnt = 0u;
-            const auto res = std::from_chars(line.data() + t0, line.data() + i, cnt);
-            if (res.ptr != line.data() + i) { bad = true; break; }
-            if (res.ec == std::errc::result_out_of_range) {
-                cnt = std::numeric_limits<uint64_t>::max();
-            } else if (res.ec != std::errc{}) {
-                bad = true;
-                break;
-            }
-            if (order >= min_order && cnt > 0u) {
-                uint64_t add = std::numeric_limits<uint64_t>::max();
-                if (order < 64u && page_bytes <= (std::numeric_limits<uint64_t>::max() >> order)) {
-                    const uint64_t blk_b = page_bytes << order;
-                    if (cnt <= std::numeric_limits<uint64_t>::max() / blk_b) add = cnt * blk_b;
-                }
-                line_bytes = (line_bytes <= std::numeric_limits<uint64_t>::max() - add)
-                                 ? (line_bytes + add)
-                                 : std::numeric_limits<uint64_t>::max();
-            }
-            ++order;
-        }
-        if (bad || order <= min_order) continue;
-        any = true;
-        total = (total <= std::numeric_limits<uint64_t>::max() - line_bytes)
-                    ? (total + line_bytes)
-                    : std::numeric_limits<uint64_t>::max();
-    }
-    if (!any) return std::nullopt;
-    return total;
+    uint64_t thp_bytes = kHostThpPageBytes) noexcept {
+    return host_parse_buddyinfo_thp_bytes(text, page_bytes, thp_bytes);
 }
 
-// Decide whether a Linux HostTier chunk allocation should request 2 MiB THP (MADV_HUGEPAGE).
-// Requires the kernel PMD THP size (`thp_bytes`) to match the 2 MiB mapping/fault stride.
-// Under synchronous THP compaction (defrag=[madvise]/[always]/[defer+madvise]), allows THP whenever
-// `avail >= host_ram / 2` (covering freshly copied models where RAM is mostly clean reclaimable page cache
-// and /proc/buddyinfo shows few free order-9 blocks) OR /proc/buddyinfo shows >= chunk_bytes + 2 GiB of
-// already-free pinnable 2 MiB buddy blocks.
 inline constexpr bool nemochonk_should_use_thp(uint64_t chunk_bytes, uint64_t reserve_bytes,
                                                uint64_t host_avail_bytes, uint64_t host_total_bytes,
                                                bool sync_defrag,
                                                std::optional<uint64_t> free_thp_bytes = std::nullopt,
-                                               uint64_t thp_bytes = uint64_t(2) << 20) noexcept {
-    constexpr uint64_t kThpAlign = uint64_t(2) << 20;
-    constexpr uint64_t kAvailMargin = uint64_t(4) << 30;
-    constexpr uint64_t kBuddyMargin = uint64_t(2) << 30;
-    if (thp_bytes != kThpAlign || chunk_bytes < kThpAlign || host_total_bytes <= (uint64_t(32) << 30)) return false;
-    if (host_avail_bytes < kAvailMargin ||
-        host_avail_bytes - kAvailMargin < reserve_bytes ||
-        host_avail_bytes - kAvailMargin - reserve_bytes < chunk_bytes) {
-        return false;
-    }
-    if (!sync_defrag) return true;
-    if (host_avail_bytes >= host_total_bytes / 2u) return true;
-    return free_thp_bytes && *free_thp_bytes >= kBuddyMargin && *free_thp_bytes - kBuddyMargin >= chunk_bytes;
+                                               uint64_t thp_bytes = kHostThpPageBytes) noexcept {
+    return host_should_use_thp_chunk(chunk_bytes, reserve_bytes, host_avail_bytes, host_total_bytes,
+                                     sync_defrag, free_thp_bytes, thp_bytes);
 }
 
 // Available-RAM reserve floor used when attaching elastic HostTier chunks:
@@ -1032,6 +923,57 @@ inline std::vector<int> nemochonk_plan_super_passes(int total, int chunk, int ag
         rem_sub = (rem_tok + chunk - 1) / chunk;
     }
     return passes;
+}
+
+// Deterministic Pass-B wave schedule interleaving RAM scratch waves (`0`) and NVMe waves (`1`)
+// without polling ReadPool completion (`read_into_done()`). Keeps the FP32 accumulation order and
+// HostTier admission sequence invariant to drive latency while hiding every non-pre NVMe wave behind
+// evenly distributed RAM scratch waves.
+// - `n_pre` (0..2) Pass-A pre-waves occupy the front of `nvme_waves`; `n_rem = n_nvme - n_pre` read in Pass B.
+// - When `n_rem > 0`, drain `n_pre` pre-waves first to free their staging slots (starting with 1 RAM wave
+//   when `n_pre == 1 && n_scr > 0` so `waves.begin()` overlaps `run_res_lot()` while pre-wave 0 finishes),
+//   then spread remaining RAM waves evenly across the `n_rem` gaps immediately before each remaining NVMe wave.
+// - When `n_rem == 0`, place RAM waves between pre-wave 0 and 1 (if `n_pre == 2`) or before pre-wave 0
+//   (if `n_pre == 1`) so any in-flight Pass-A pre-wave overlaps RAM waves deterministically.
+inline std::vector<uint8_t> nemochonk_plan_super_pass_b_waves(size_t n_pre, size_t n_nvme, size_t n_scr) {
+    if (n_pre > n_nvme) n_pre = n_nvme;
+    const size_t n_rem = n_nvme - n_pre;
+    std::vector<uint8_t> plan(n_nvme + n_scr, 0u);
+    if (n_rem == 0) {
+        if (n_pre == 2) {
+            plan[0] = 1u;
+            plan[n_scr + 1u] = 1u;
+        } else {
+            for (size_t i = 0; i < n_pre; ++i) plan[n_scr + i] = 1u;
+        }
+        return plan;
+    }
+    size_t pos = 0;
+    size_t scr_rem = n_scr;
+    if (n_pre == 1 && scr_rem > 0) {
+        ++pos;
+        --scr_rem;
+    }
+    for (size_t i = 0; i < n_pre; ++i) plan[pos++] = 1u;
+    const size_t q = scr_rem / n_rem;
+    const size_t r = scr_rem % n_rem;
+    for (size_t g = 0; g < n_rem; ++g) {
+        pos += q + (g < r ? 1u : 0u);
+        plan[pos++] = 1u;
+    }
+    return plan;
+}
+
+// Deterministic byte budget for deferred async VRAM promotions (`flush_deferred_async_promotes`).
+// On single-GPU (or zero slot size), returns 1 so `promote_async_batch` admits at most one valid
+// candidate. On multi-GPU, caps promotions to the deterministic peer cap and caller's `max_promotes`.
+inline size_t nemochonk_deferred_async_promote_bytes(bool multi_gpu, bool fitq2_scan_bypass_only,
+                                                     bool partial_ram, size_t max_slot_bytes,
+                                                     int max_promotes = 0) noexcept {
+    if (!multi_gpu || max_slot_bytes == 0u) return size_t(1);
+    size_t cap = fitq2_scan_bypass_only ? 1u : (partial_ram ? 3u : 2u);
+    if (max_promotes > 0) cap = std::min(cap, size_t(max_promotes));
+    return cap * max_slot_bytes;
 }
 
 // Per-rank snapshot for closed-loop cross-rank HostExpertTier RAM rebalancing on multi-GPU `--split layer`.

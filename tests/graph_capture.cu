@@ -56,6 +56,36 @@ int main() {
     check(ok, "a later capture records and replays");
     if (ex) cudaGraphExecDestroy(ex);
     if (g) cudaGraphDestroy(g);
+
+    // record_stream_event: works outside capture (regular event) and inside capture (cudaEventRecordExternal).
+    int * h_pin = nullptr;
+    cudaEvent_t ev = nullptr;
+    cudaMallocHost(&h_pin, sizeof(int));
+    cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+    *h_pin = 0;
+    const int init_v = 42;
+    cudaMemcpyAsync(d, &init_v, sizeof(int), cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(h_pin, d, sizeof(int), cudaMemcpyDeviceToHost, s);
+    check(tqllm::record_stream_event(ev, s) == cudaSuccess && cudaEventSynchronize(ev) == cudaSuccess && *h_pin == 42,
+          "record_stream_event works outside graph capture");
+    cudaGraph_t ge = tqllm::capture_graph(s, [&] {
+        cudaMemcpyAsync(h_pin, d, sizeof(int), cudaMemcpyDeviceToHost, s);
+        if (tqllm::record_stream_event(ev, s) != cudaSuccess) throw std::runtime_error("record_stream_event failed");
+    });
+    cudaGraphExec_t exe = tqllm::instantiate_graph(ge);
+    bool replay_ok = true;
+    for (int v : {77, 123, 999}) {
+        *h_pin = -1;
+        cudaMemcpyAsync(d, &v, sizeof(int), cudaMemcpyHostToDevice, s);
+        if (cudaGraphLaunch(exe, s) != cudaSuccess || cudaEventSynchronize(ev) != cudaSuccess || *h_pin != v) {
+            replay_ok = false;
+            break;
+        }
+    }
+    check(replay_ok, "record_stream_event inside capture syncs host on every replay");
+    cudaGraphExecDestroy(exe);
+    cudaEventDestroy(ev);
+    cudaFreeHost(h_pin);
     cudaStreamDestroy(s);
     cudaFree(d);
     if (failures) { std::printf("%d failure(s)\n", failures); return 1; }

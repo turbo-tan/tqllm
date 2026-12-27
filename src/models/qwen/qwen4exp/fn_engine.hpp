@@ -21,6 +21,9 @@
 #include "expert_read_pool.hpp"
 #include "expert_fetch_queue.hpp"
 #include "fn_host_tier.hpp"
+#include "core/pinned_host.hpp"
+#include <atomic>
+#include <thread>
 
 namespace tqllm::flashnext {
 using ColdFetchQueue=ExpertFetchQueue<std::array<ExpertPayload,3>>;
@@ -65,7 +68,10 @@ struct FnServe {
     // experts read from the GGUF on demand: the pinned host tier under the banks (decode_rules.hpp host_tier_blocks)
     std::unique_ptr<tqllm::flashnext::TierLoader> tier_loader; std::unique_ptr<tqllm::HostExpertTier> tier; char * tier_mem = nullptr;
     uint64_t tier_rows_per_token = 0, tier_kv_per_token = 0, tier_ring_half = 0;  // ring: one half of the prefill stream ring at full size  // a prompt's host bytes per token (decode_rules.hpp prompt_host_bytes)
-    void fit_tier(uint64_t need);  // the tier's elastic chunks to the RAM available (host_expert_tier.hpp fit_tier_chunks)
+    tqllm::ChunkLimit tier_limit; uint64_t tier_need = 0; int tier_fixed = 0;  // what the system refused so far; the running request's need; the chunks of the tier's own size
+    std::unique_ptr<tqllm::PinnedGiver> tier_giver; std::atomic<std::thread::id> tier_thread{};  // the thread in the engine now (ep_lock): only it takes chunks from the tier
+    static uint64_t host_available();  // host RAM available now
+    uint64_t fit_tier(uint64_t need, bool attach = true);  // the tier's elastic chunks to the RAM available (host_expert_tier.hpp fit_tier_chunks); returns what is available then
 };
 class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationStates, public tqllm::MemoryLoans {
     FnServe f_; uint32_t context_;
@@ -221,7 +227,12 @@ private:
     // --split experts, rank 1: every serving call holds the box lock, so the helper computes rank 0's forwards only between
     // them and only while no request of this box's own is in a slot (src/experts/expert_parallel.hpp)
     tqllm::ExpertParallel * ep_helper() const { return f_.cp && f_.cp->run.experts && f_.cp->run.experts->rank() == 1 ? f_.cp->run.experts.get() : nullptr; }
-    std::unique_lock<std::recursive_mutex> ep_lock() { auto * e = ep_helper(); return e ? e->lock() : std::unique_lock<std::recursive_mutex>(); }
+    // every serving call starts here. The calls do not overlap, but each may come from another thread (one per request with one
+    // slot, the idle prefill's own): the tier gives its chunks to the thread of the call that runs
+    std::unique_lock<std::recursive_mutex> ep_lock() {
+        auto * e = ep_helper(); auto lk = e ? e->lock() : std::unique_lock<std::recursive_mutex>();
+        f_.tier_thread = std::this_thread::get_id(); return lk;
+    }
     void ep_note_state() noexcept { try { if (auto * e = ep_helper()) e->note_idle(); } catch (...) {} }  // under ep_lock: idle again -> lease to rank 0
     std::function<void()> first_token_hook_;  // set_first_token_hook
     tqllm::Dflash2Drafter::EmbedFn dfl_embed();
@@ -312,6 +323,7 @@ public:
     // thinking budget phases (Engine::set_continuation): phase 1's finish keeps its state for phase 2 (held_); any other
     // phase releases what an earlier phase 1 held in an idle slot (a phase 1 that had no phase 2)
     int continuation_ = 0;
+    int64_t reused_ = -1;  // prompt_reused()
     void set_continuation(int phase) override {
         const auto lk = ep_lock();
         continuation_ = phase;
@@ -420,6 +432,7 @@ public:
         const auto cur_imgs = tqllm::make_image_span_keys(images);
         return uint32_t(std::max(reuse(slots_[size_t(s)], prompt, cur_imgs), park_best(prompt, cur_imgs, nullptr)));  // a parked state resumes in any slot
     }
+    int64_t prompt_reused() const override { return reused_; }
     void select_slot(int s) override { require(s >= 0 && s < int(slots_.size()), "Flash-Next slot out of range"); cur_ = s; }
     // one step for every listed slot: each drafts with its own MTP state, one verify pass covers all of them
     // (TQFN_SLOT_BATCH=0, a single active slot, more than 64 rows or more experts than cache slots: one slot at a time)

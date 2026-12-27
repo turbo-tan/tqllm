@@ -5,6 +5,7 @@
 #include "fn_checkpoint.hpp"
 #include "host_expert_tier.hpp"
 #include "packed_experts.hpp"
+#include "std_fds.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -64,7 +65,7 @@ private:
         std::lock_guard<std::mutex> hold(lock_);
         auto it = fds_.find(path);
         if (it != fds_.end()) return it->second;
-        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        const int fd = off_std_fds(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
         if (fd < 0) throw std::runtime_error("host tier: cannot open " + path);
         fds_.emplace(path, fd); return fd;
     }

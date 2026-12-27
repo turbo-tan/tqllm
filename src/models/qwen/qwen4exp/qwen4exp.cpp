@@ -135,6 +135,16 @@ StackedSource qwen4exp_stacked_source(const GgufFile & f, const MergedSplit & s)
     return {{s.a, s.b}, ta.type, ta.ne[0], ta.ne[1] + tb.ne[1]};
 }
 
+bool qwen4exp_mixer_pair(const MergedSplit & s) { return s.merged.find(".hc_") != std::string::npos; }
+bool qwen4exp_mixer_rows_type(uint32_t type) { return type == GGML_Q8_0 || type == GGML_Q6_K; }
+bool qwen4exp_stacks_mixer(const GgufFile & f, const MergedSplit & s) {
+    const auto a = f.tensors.find(s.a), b = f.tensors.find(s.b);
+    if (!qwen4exp_mixer_pair(s) || f.tensors.count(s.merged) || a == f.tensors.end() || b == f.tensors.end()) return false;
+    const auto & ta = a->second, & tb = b->second;
+    return qwen4exp_mixer_rows_type(ta.type) && ta.type == tb.type && ta.ne.size() == 2 && tb.ne.size() == 2 &&
+           ta.ne[0] == tb.ne[0] && tb.ne[1] == s.rows_b && !ta.built() && !tb.built();
+}
+
 size_t qwen4exp_table_row_bytes(uint32_t type, uint64_t cols) {
     if (type != GGML_F32 && type != GGML_F16 && type != GGML_BF16 && type != GGML_Q8_0 && type != GGML_IQ4_NL) return 0;
     uint64_t elems = 0, bytes = 0;

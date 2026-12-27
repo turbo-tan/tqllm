@@ -370,6 +370,16 @@ int MixedExpertCache::sure_slots(int layer) {
     const auto own = layer >= 0 && layer < state_->layers ? state_->sized(layer) : nullptr;
     return own && n < state_->experts ? std::min(n, own->sure()) : n;
 }
+int MixedExpertCache::least_slots() const {
+    const auto & s = *state_;
+    bool every = true; for (int l = 0; l < s.layers; ++l) every = every && (!has_layout(l) || s.banks.count(l));
+    int least = s.experts;
+    for (int l = 0; l < s.layers; ++l) if (has_layout(l)) {
+        const auto own = s.sized(l); const int cap = slots(l);
+        least = std::min(least, least_bank_slots(every, cap, s.layer_floor.empty() ? cap : s.layer_floor[size_t(l)], own ? own->sure() : 0, s.experts));
+    }
+    return least;
+}
 std::vector<int> MixedExpertCache::fit_subset(int layer, const std::vector<int> & ids, bool empty_only) {
     auto & s = *state_;
     const auto own = layer >= 0 && layer < s.layers ? s.sized(layer) : nullptr;
@@ -601,6 +611,7 @@ void MixedExpertCache::tier_before(cudaStream_t other) {
 void MixedExpertCache::tier_after(cudaEvent_t done) {
     auto & s = *state_; if (!s.tier) return;
     checked(cudaStreamWaitEvent(s.miss_stream ? s.miss_stream : s.stream, done, 0));
+    s.tier_epoch();  // the read is over with these copies: its blocks may be given back or used again after them
 }
 Mat MixedExpertCache::gate() const { if (state_->active < 0) throw std::logic_error("mixed cache: no active bank"); return state_->view(*state_->banks.at(state_->active), 0); }
 Mat MixedExpertCache::up() const { if (state_->active < 0) throw std::logic_error("mixed cache: no active bank"); return state_->view(*state_->banks.at(state_->active), 1); }
@@ -1011,12 +1022,12 @@ void MixedExpertCache::reserve_staging(int min_cap) {
     if (grow_host) {
         if (s.staging) cudaFreeHost(s.staging);
         s.staging = nullptr; s.staging_bytes = 0;
-        checked(cudaMallocHost(reinterpret_cast<void **>(&s.staging), need)); s.staging_bytes = need;
+        checked(pin_host(reinterpret_cast<void **>(&s.staging), need)); s.staging_bytes = need;
     }
     if (grow_alt) {
         if (s.staging_alt) cudaFreeHost(s.staging_alt);
         s.staging_alt = nullptr; s.staging_alt_bytes = 0;
-        checked(cudaMallocHost(reinterpret_cast<void **>(&s.staging_alt), need)); s.staging_alt_bytes = need;
+        checked(pin_host(reinterpret_cast<void **>(&s.staging_alt), need)); s.staging_alt_bytes = need;
     }
     if (grow_dev) {
         if (s.device_staging) { cudaFree(s.device_staging); s.device_staging = nullptr; s.device_staging_bytes = 0; }
@@ -1209,7 +1220,9 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
                     const float sc = s.policy.blended(layer, id);
                     if (recent_heat >= 1.2f && sc > thresh) cands.push_back({sc, id});
                 }
-                std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+                std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) {
+                    return a.first != b.first ? a.first > b.first : a.second < b.second;
+                });
                 const bool use_async = (async_promote && async_capable);
                 std::vector<int> & dst = use_async ? *async_promote : promote;
                 for (size_t i = 0; i < cands.size() && int(dst.size()) < max_promote; ++i)
@@ -1269,6 +1282,10 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
         }
     }
     return promote;
+}
+
+void MixedExpertCache::set_deterministic(bool on) noexcept {
+    state_->det = on;
 }
 
 void MixedExpertCache::det_tick() {
@@ -1441,6 +1458,30 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                     static const std::vector<uint8_t> no_protected;
                     target = s.policy.pick_victim(layer, bank.ids, bank.ages, bank.dripping, is_protected,
                                                   no_protected, false, skipped_drip, &bank.in_use, unfit.empty() ? nullptr : &unfit);
+                    // Under partial-RAM demotion, prefer evicting a RAM-backed VRAM slot (zero D2H copy and
+                    // zero HostTier eviction) over a VRAM-only ("homeless") resident when heat is comparable.
+                    const int target_id = (target >= 0) ? bank.ids[size_t(target)] : -1;
+                    if (target_id >= 0 && tier_do_demote && s.tier->peek(layer, target_id) < 0) {
+                        const float max_ram_sc = s.policy.blended(layer, target_id) * 1.15f + 0.05f;
+                        const bool target_in_use = bank.in_use[size_t(target)] != 0;
+                        int best_ram = -1;
+                        float best_ram_sc = 0.0f;
+                        for (int j = 0; j < bank.cap; ++j) {
+                            const int old = bank.ids[size_t(j)];
+                            if (old < 0 || is_protected(old) || bank.dripping[size_t(j)] ||
+                                (!unfit.empty() && unfit[size_t(j)])) continue;
+                            if (!target_in_use && bank.in_use[size_t(j)]) continue;
+                            if (s.tier->peek(layer, old) < 0) continue;
+                            const float vj = s.policy.blended(layer, old);
+                            if (vj <= max_ram_sc &&
+                                (best_ram < 0 || vj < best_ram_sc ||
+                                 (vj == best_ram_sc && bank.ages[size_t(j)] < bank.ages[size_t(best_ram)]))) {
+                                best_ram = j;
+                                best_ram_sc = vj;
+                            }
+                        }
+                        if (best_ram >= 0) target = best_ram;
+                    }
                 } else if (target < 0) {
                     double vt = 0.0;
                     for (int pass = 0; pass < 2 && target < 0; ++pass) {

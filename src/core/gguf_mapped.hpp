@@ -30,6 +30,7 @@ class MappedGguf {
     mutable std::set<std::string> on_demand_;  // advise_random: a gather asks for all its rows' pages at once
     mutable std::set<std::string> warmed_;  // warm_tensor read it whole: its rows are cached
     GgufBytes checked(const GgufTensor &) const;
+    bool row_stack(const std::string & name) const { return !folder_ && !file_.tensors.at(name).parts.empty(); }
     struct Raw {};
     MappedGguf(const std::string & path, Raw);
 public:
@@ -49,6 +50,11 @@ public:
     // A tensor `name` that is rows [row0, row0 + rows) of the 2-D tensor `of` (row-major, so contiguous bytes; zero-copy):
     // llama.cpp's merged shared-input tensors (attn_qkv_gate = attn_qkv rows then attn_gate rows) seen under the split names.
     void add_row_view(const std::string & name, const std::string & of, uint64_t row0, uint64_t rows);
+    // The inverse: a tensor `name` whose rows are those of the matrix `a`, then those of `b` (one type, same columns). Its bytes
+    // lie in two places of the file: read() joins them, tensor() refuses it.
+    void add_row_stack(const std::string & name, const std::string & a, const std::string & b);
+    // A tensor's bytes as a buffer of its own: every tensor, a row stack too.
+    std::vector<char> read(const std::string & name) const;
     GgufBytes expert(const std::string & name, uint64_t index) const;
     // One expert's bytes; for a folder's expert built on read (MLX 4-bit -> Q4_1), also the buffer that owns them.
     std::pair<GgufBytes, std::shared_ptr<const void>> expert_owned(const std::string & name, uint64_t index) const;

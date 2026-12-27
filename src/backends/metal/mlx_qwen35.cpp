@@ -1811,6 +1811,11 @@ KvPlan Qwen35::plan_kv_format(int prompt_rows,int answer_rows,int prefill_chunk,
     return plan_kv(rows,attention_layers(),impl_->kvheads,impl_->hd,kv_budget(prefill_chunk),far_row_bytes+impl_->qsa_row_bytes(),lean,request_kv_first(prompt_rows,answer_rows,impl_->exact));
 }
 bool Qwen35::exact() const {return impl_->exact;}
+bool Qwen35::has_qsa() const {
+    for(const auto& q:impl_->qsa) if(q) return true;
+    return false;
+}
+int Qwen35::qsa_from() const {return impl_->qsa_min;}
 void Qwen35::qsa_from(int keys) {
     auto& i=*impl_;
     if(keys>=0) {i.qsa_min=keys;return;}

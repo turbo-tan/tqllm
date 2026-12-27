@@ -17,8 +17,20 @@
 namespace tqllm {
 using namespace tqllm_cuda;
 
+namespace {
+// Narrow BF16 control, DSA indexer, and MoE router projections (ssm_alpha/beta, indexer wk/proj/wq_b, router gate,
+// all <= 1024 rows up to Flash 422B) run fp_matvec across all n so reading (n > 8) and writing (n = 1) share identical
+// 10-bit FP16 activations and column-invariant FP32 accumulation instead of 7-bit BF16 cuBLAS Tensor Core rounding.
+constexpr int kNemoChonkBf16MatvecMaxRows = 1024;
+
+bool mat_uses_matvec(const Mat & m, int n) noexcept {
+    return m.fmt && !m.fmt->has_a8() &&
+           (n <= m.fmt->max_matvec_cols() || (m.type == GGML_BF16 && m.rows <= kNemoChonkBf16MatvecMaxRows));
+}
+}  // namespace
+
 bool NemoChonkCuda::mat_wants_half(const Mat & m, int n) const {
-    return m.fmt && !m.fmt->has_a8() && n <= m.fmt->max_matvec_cols() && size_t(n) * size_t(m.cols) <= input_half_elems;
+    return mat_uses_matvec(m, n) && size_t(n) * size_t(m.cols) <= input_half_elems;
 }
 
 bool NemoChonkCuda::prepare_shared_a8(const Mat & anchor, const float * x_f32, int n, A8Act & out) {
@@ -54,6 +66,7 @@ void NemoChonkCuda::project_moe_pre(const NemoChonkLayer & w, const float * x_in
         return;
     }
     const bool both_bf16 = allow_bf16_reuse && w.router.type == GGML_BF16 && w.latent_down.type == GGML_BF16 &&
+                           !mat_uses_matvec(w.router, n) && !mat_uses_matvec(w.latent_down, n) &&
                            input_bf16 && size_t(n) * size_t(cfg.hidden) <= input_half_elems;
     A8Act pre_a8{};
     const A8Act * sa = (w.moe_pre_a8_share && prepare_shared_a8(w.router, x_in, n, pre_a8)) ? &pre_a8 : nullptr;
@@ -130,7 +143,7 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
         }
     };
 
-    if (n <= w.fmt->max_matvec_cols() && need <= input_half_elems) {
+    if (mat_wants_half(w, n)) {
         w.fmt->matvec_f32(w, ensure_half(), output, n, s());
         return;
     }
@@ -589,6 +602,7 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
     const int q_off = (last_row_only && n > 1) ? (n - 1) : 0;
     const int n_q = (last_row_only && n > 1) ? 1 : n;
     const int q_pos = pos + q_off;
+    const int * d_pos_q = (d_pos && q_off > 0) ? (d_pos + 1) : d_pos;
     const float * x_q = x_buf + size_t(q_off) * size_t(cfg.hidden);
     const __half * x_qh = x_h ? (x_h + size_t(q_off) * size_t(cfg.hidden)) : nullptr;
     if (w.dsa_fused.p || w.dsa_qkv_fused.p) {
@@ -603,7 +617,7 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
     const float scale = 1.0f / std::sqrt(float(hd));
     if (!use_sparse) {
         nemochonk_cuda::dsa_dense_mqa(q_p, ac.k, ac.v, dsa_out, cfg.n_head, hd, q_pos, n_q, scale, s(),
-                                      dsa_mqa_split_scratch, d_pos);
+                                      dsa_mqa_split_scratch, d_pos_q);
     } else {
         if (!w.dsa_fused.p && !w.dsa_idx_fused.p)
             project(w.idx_proj, x_q, x_qh, dsa_iw, n_q, q_off == 0 ? dsa_sa(4) : nullptr);
@@ -623,11 +637,11 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
                                              ac.ik, dsa_idx_scores,
                                              dsa_topk_ids + size_t(t0) * size_t(cfg.idx_top_k),
                                              ih, id, q_pos + t0, step, cfg.idx_top_k, s(), dsa_topk_scratch,
-                                             d_pos, idx_stride, force_mb);
+                                             d_pos_q, idx_stride, force_mb);
         }
         nemochonk_cuda::dsa_sparse_mqa(q_p, ac.k, ac.v, dsa_topk_ids, dsa_out,
                                        cfg.n_head, hd, q_pos, n_q, cfg.idx_top_k, scale, s(),
-                                       dsa_mqa_split_scratch, d_pos);
+                                       dsa_mqa_split_scratch, d_pos_q);
     }
     project(w.wo, dsa_out, nullptr, y_buf, n_q);
 }
@@ -699,16 +713,6 @@ void NemoChonkCuda::overlay_prompt_images(const std::vector<NemoChonkPendingImag
     }
 }
 
-namespace {
-void record_relay_wait(std::chrono::steady_clock::time_point t_wait0, bool profile,
-                       double & relay_ms, double & ewma_us) {
-    const double dt_us = std::chrono::duration<double, std::micro>(
-        std::chrono::steady_clock::now() - t_wait0).count();
-    if (profile) relay_ms += dt_us * 1.0e-3;
-    if (dt_us > 10.0) ewma_us = ewma_us > 0.0 ? (0.75 * ewma_us + 0.25 * dt_us) : dt_us;
-}
-}  // namespace
-
 void NemoChonkCuda::run_trunk_layers(int n, int pos, bool is_prefill, bool save_verify, float * capture,
                                      const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan,
                                      bool assume_full_gpu, bool use_layer_graphs) {
@@ -731,7 +735,7 @@ void NemoChonkCuda::run_trunk_layers(int n, int pos, bool is_prefill, bool save_
                 }
             };
             if (use_layer_graphs && layer_graphs_enabled()) {
-                auto & slot = decode_graphs.layer_graphs[size_t(li)][size_t(n - 1)].mid;
+                auto & slot = decode_graphs.layer_graphs[size_t(li)][size_t(n - 1)].pre;
                 const auto key = DecodeGraphState::make_key(
                     save_verify ? DecodeGraphState::kLgSaveVerify : 0u, w.is_gdp ? nullptr : dsa_plan);
                 (void)run_layer_graph(slot, key, 0u,
@@ -774,21 +778,21 @@ void NemoChonkCuda::run_trunk(const uint32_t * ids, int pos, int n, bool is_pref
                                         cudaMemcpyHostToDevice, s()), "uploading token embeddings");
         nemochonk_cuda::hc_init_streams(x_buf, streams_buf, S, H, n, s());
     } else {
-        const auto t_wait0 = std::chrono::steady_clock::now();
+        const auto t_wait0 = (!is_prefill && debug_on("profile"))
+                                 ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
         if (!is_prefill) flush_deferred_async_promotes();
         relay_streams(/*send=*/false, n);
         // Block (0% CPU) until upstream peer relay completes so idle local ranks never spin-steal
         // physical CPU cores from the active rank's HostTierCpuExec worker pool (decode, incremental, or async prefill).
         if (cpu_exec || n <= kNemoChonkCpuSmallMax) {
             synchronize_blocking("waiting for incoming peer relay");
-            if (!is_prefill) {
-                record_relay_wait(t_wait0, debug_on("profile"), dec_prof.relay_ms, last_relay_wait_us);
-            }
+            note_relay_wait(t_wait0);
         }
     }
 
     if (use_lg && layer_graphs_enabled()) {
-        upload_layer_graph_pos(pos, "nemochonk: layer graph position");
+        upload_layer_graph_pos(pos, n, "nemochonk: layer graph position");
         d_pos_ptr = decode_graphs.d_pos;
         plan_ptr = &dsa_plan;
     }
@@ -865,7 +869,9 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
     }
 
     if (tp) {
-        const auto t_wait0 = std::chrono::steady_clock::now();
+        const auto t_wait0 = (!is_prefill && debug_on("profile"))
+                                 ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
         const int last = tp->world() - 1;
         const bool send_logits = (n == 1 && (need_logits_on_rank0 || full_logits_));
         if (send_logits) {
@@ -889,9 +895,7 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
         if (hi < cfg.n_layer) {
             if (send_logits && tp->rank() == 0) synchronize_blocking("waiting for peer logits");
             else check_expert_slots();  // the peer's token used this rank's streams, so its experts have run
-            if (!is_prefill) {
-                record_relay_wait(t_wait0, debug_on("profile"), dec_prof.relay_ms, last_relay_wait_us);
-            }
+            note_relay_wait(t_wait0);
             const int * src = all.data() + size_t(last) * size_t(n);
             for (int t = 0; t < n; ++t) pinned_next_tokens[t] = src[t];
         }
@@ -1081,7 +1085,7 @@ void NemoChonkCuda::commit_verify(int k) {
                                                           cfg.gdp_v_hr_order, cfg.gdp_beta_hr_order);
                 }
             }
-            synchronize();
+            gdp_rollback_pending = true;
         }
 
         position = verify_pending.pos + uint32_t(k);

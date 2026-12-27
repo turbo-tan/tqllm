@@ -11,6 +11,7 @@
 #include "engine.hpp"
 #include "bank_owner.hpp"
 #include "device_free_cuda.hpp"
+#include "host_pinned_chunk_cuda.hpp"
 #include "host_staging.hpp"
 #include "expert_bank_plan.hpp"
 #include "graph_runner.hpp"
@@ -245,7 +246,7 @@ struct Ds41SuperPrefillWork {
     int *tk_ids_host = nullptr;
     uint8_t *cand_host = nullptr;
 
-    CopyFence in_done, in_free, out_ready;  // dev_h_in filled / read, dev_h_out filled
+    CopyFence in_done, in_free, out_ready, topk_d2h;  // dev_h_in filled / read, dev_h_out filled, tk_ids_host D2H
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, Ds41PipeStreamFree> h2d_stream, d2h_stream;
 
     ~Ds41SuperPrefillWork() {
@@ -535,19 +536,31 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     } expert_mt_guard;
     bool tiled_experts = false;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, mhc_stream;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev, drip_t0, drip_t1, peer_wait_ev;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, cpu_x_ev, mhc_ready, mhc_done, pos_ev, drip_t0, drip_t1, peer_wait_ev;
     // Owned before `blas` so constructor exception unwind destroys `blas` before freeing its user workspace.
     Ds41Allocation blas_ws_owner;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
+    static constexpr uint64_t kPreGraphKeyValid = 1ull;
+    static constexpr uint64_t kPreGraphKeyIdxIq = 2ull;
+    static constexpr uint64_t kPreGraphKeyCopyCpuX = 4ull;
+    static constexpr int kPreGraphKeyIdxCapShift = 3;
     struct VerifyLayerGraphs {
         GraphSlot<uint64_t> pre[2];
-        GraphSlot<uint64_t> shared;
     };
     struct DecodeLayerGraphs {
         GraphSlot<uint64_t> pre[2];
-        GraphSlot<uint64_t> shared;
         GraphSlot<std::array<const void *, 6>, uint64_t> moe_hit;
         std::array<VerifyLayerGraphs, kDs41VerifyMax - 1> verify;
+        template <class Fn>
+        void for_each_slot(Fn &&fn) {
+            fn(pre[0]);
+            fn(pre[1]);
+            fn(moe_hit);
+            for (auto &vg : verify) {
+                fn(vg.pre[0]);
+                fn(vg.pre[1]);
+            }
+        }
     };
     std::vector<DecodeLayerGraphs> decode_graphs;
     PerLayerGraphRunner layer_graph_runner;
@@ -556,13 +569,28 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     bool decode_graphs_disabled() const noexcept { return layer_graph_runner.disabled(); }
     void set_decode_graphs_disabled(bool v) {
         if (v) {
-            synchronize();
-            clear_decode_graphs();
+            (void) layer_graph_runner.invalidate_slots(
+                s(),
+                [this](auto &&fn) {
+                    for (auto &dg : decode_graphs) dg.for_each_slot(fn);
+                },
+                "before disabling decode graphs");
         }
         layer_graph_runner.set_disabled(v);
     }
+    // Precondition: caller has already drained streams (e.g. PerLayerGraphRunner::Hooks::on_disable or destructor).
     void clear_decode_graphs() noexcept {
         for (auto &dg : decode_graphs) dg = DecodeLayerGraphs{};
+    }
+    void clear_moe_decode_graphs() noexcept {
+        (void) layer_graph_runner.invalidate_slots(
+            s(),
+            [this](auto &&fn) {
+                for (auto &dg : decode_graphs) fn(dg.moe_hit);
+            },
+            "before clearing stale MoE decode graphs",
+            /*force_drain=*/false,
+            /*rethrow_on_fatal=*/false);
     }
     cudaStream_t s() const { return stream.get(); }
     bool drain_streams() noexcept;
@@ -590,9 +618,10 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     bool host_tier_enabled_in_bank = false;
     bool host_tier_copy_back = false;
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
-    std::vector<size_t> host_tier_chunk_mmap_bytes;
+    HostPinnedChunkTable host_tier_chunks;
     std::unique_ptr<HostExpertTier> host_tier;
-    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp) noexcept;
+    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, size_t reserve_b, bool allow_thp,
+                                 size_t avail_hint = 0, size_t total_hint = 0) noexcept;
     void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept;
     int host_tier_layer_max_miss(int local_layer) const;
     std::unique_ptr<HostTierCpuExec> cpu_exec;
@@ -620,7 +649,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     Ds41NvmeRing pf_nvme_ring;
     Ds41RowReader embedding, engram;
     size_t engram_cache_bytes = 0;
-    // Persistent single-thread async prefetcher for Engram rows on decode and verify passes:
+    // Persistent single-thread async prefetcher for Engram rows on decode, verify, and prefill passes:
     // fetches layer 1 behind layer 0 and layer 14 behind layers 1..13. Destroyed before `engram`.
     class Ds41EngramPrefetcher {
     public:
@@ -628,12 +657,27 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
             int eidx = -1;
             const int64_t *rows = nullptr;
             size_t count = 0;
-            float *dst = nullptr;
+            float *dst = nullptr;  // nullptr => cache-only prefetch via reader_->prefetch_rows()
+        };
+        struct DrainGuard {
+            Ds41EngramPrefetcher *pf = nullptr;
+            DrainGuard() = default;
+            explicit DrainGuard(Ds41EngramPrefetcher *p) noexcept : pf(p) {}
+            DrainGuard(const DrainGuard &) = delete;
+            DrainGuard &operator=(const DrainGuard &) = delete;
+            ~DrainGuard() {
+                if (pf) pf->drain();
+            }
         };
         explicit Ds41EngramPrefetcher(const Ds41RowReader *reader) : reader_(reader) {
             worker_ = std::thread([this] { run_loop(); });
         }
         ~Ds41EngramPrefetcher() noexcept {
+            cancel_.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> plk(pause_mu_);
+                pause_cv_.notify_all();
+            }
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 stop_ = true;
@@ -644,17 +688,53 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         Ds41EngramPrefetcher(const Ds41EngramPrefetcher &) = delete;
         Ds41EngramPrefetcher &operator=(const Ds41EngramPrefetcher &) = delete;
 
+        // Ref-counted RAII pause around HostTier NVMe reads so background random 4 KiB Engram prefetch
+        // yields the SSD queue to sequential 13 MB expert waves and runs during NVMe-idle GPU windows.
+        struct PauseGuard {
+            Ds41EngramPrefetcher *pf = nullptr;
+            PauseGuard() = default;
+            explicit PauseGuard(Ds41EngramPrefetcher *p) noexcept { pause(p); }
+            PauseGuard(const PauseGuard &) = delete;
+            PauseGuard &operator=(const PauseGuard &) = delete;
+            void pause(Ds41EngramPrefetcher *p) noexcept {
+                if (pf == p) return;
+                resume();
+                if (p) {
+                    pf = p;
+                    pf->pause();
+                }
+            }
+            void resume() noexcept {
+                if (pf) {
+                    pf->resume();
+                    pf = nullptr;
+                }
+            }
+            ~PauseGuard() noexcept { resume(); }
+        };
+
+        // Precondition: caller must not hold an active PauseGuard when calling start() or wait() while
+        // a prior batch is still running (busy_ == true).
         void start(std::vector<Task> tasks, bool bf16_round) {
             if (tasks.empty()) return;
             std::unique_lock<std::mutex> lk(mu_);
             cv_done_.wait(lk, [&] { return !busy_; });
+            done_.assign(tasks.size(), 0);
             tasks_ = std::move(tasks);
-            done_.assign(tasks_.size(), 0);
             bf16_round_ = bf16_round;
+            cancel_.store(false, std::memory_order_release);
             err_ = nullptr;
             busy_ = true;
             ++gen_;
             cv_work_.notify_one();
+        }
+
+        bool is_done(int eidx) noexcept {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (size_t i = 0; i < tasks_.size(); ++i) {
+                if (tasks_[i].eidx == eidx) return !busy_ || i >= done_.size() || done_[i] != 0;
+            }
+            return true;
         }
 
         void wait(int eidx) {
@@ -667,7 +747,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                 }
             }
             if (idx == tasks_.size()) return;
-            cv_done_.wait(lk, [&] { return done_[idx] != 0 || !busy_; });
+            cv_done_.wait(lk, [&] { return !busy_ || idx >= done_.size() || done_[idx] != 0; });
             if (err_) {
                 auto e = err_;
                 err_ = nullptr;
@@ -676,6 +756,11 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         }
 
         void drain() noexcept {
+            cancel_.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> plk(pause_mu_);
+                pause_cv_.notify_all();
+            }
             std::unique_lock<std::mutex> lk(mu_);
             cv_done_.wait(lk, [&] { return !busy_; });
             tasks_.clear();
@@ -684,6 +769,25 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         }
 
     private:
+        friend struct PauseGuard;
+        void pause() noexcept {
+            std::lock_guard<std::mutex> lk(pause_mu_);
+            ++pause_count_;
+            paused_flag_.store(true, std::memory_order_release);
+        }
+        void resume() noexcept {
+            std::lock_guard<std::mutex> lk(pause_mu_);
+            if (pause_count_ > 0 && --pause_count_ == 0) {
+                paused_flag_.store(false, std::memory_order_release);
+                pause_cv_.notify_all();
+            }
+        }
+        void wait_if_paused() noexcept {
+            if (!paused_flag_.load(std::memory_order_acquire) || cancel_.load(std::memory_order_acquire)) return;
+            std::unique_lock<std::mutex> lk(pause_mu_);
+            pause_cv_.wait(lk, [&] { return pause_count_ == 0 || cancel_.load(std::memory_order_acquire); });
+        }
+
         void run_loop() {
             uint64_t seen = 0;
             for (;;) {
@@ -700,10 +804,17 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                 // `tasks_` is immutable while `busy_ == true` (start()/drain() wait for `!busy_`).
                 for (size_t i = 0; i < n_tasks; ++i) {
                     std::exception_ptr e;
-                    try {
-                        reader_->gather_f32(tasks_[i].rows, tasks_[i].count, tasks_[i].dst, bf16);
-                    } catch (...) {
-                        e = std::current_exception();
+                    if (!cancel_.load(std::memory_order_acquire)) {
+                        try {
+                            if (tasks_[i].dst) {
+                                reader_->gather_f32(tasks_[i].rows, tasks_[i].count, tasks_[i].dst, bf16);
+                            } else {
+                                reader_->prefetch_rows(tasks_[i].rows, tasks_[i].count, &cancel_,
+                                                       [this]() { wait_if_paused(); });
+                            }
+                        } catch (...) {
+                            e = std::current_exception();
+                        }
                     }
                     {
                         std::lock_guard<std::mutex> lk(mu_);
@@ -724,11 +835,16 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         const Ds41RowReader *reader_ = nullptr;
         std::mutex mu_;
         std::condition_variable cv_work_, cv_done_;
+        std::mutex pause_mu_;
+        std::condition_variable pause_cv_;
+        int pause_count_ = 0;
+        std::atomic<bool> paused_flag_{false};
         std::vector<Task> tasks_;
         std::vector<uint8_t> done_;
         bool bf16_round_ = false;
         bool busy_ = false;
         bool stop_ = false;
+        std::atomic<bool> cancel_{false};
         uint64_t gen_ = 0;
         std::exception_ptr err_;
         std::thread worker_;
@@ -745,6 +861,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     Ds41Prof prof;
     Ds41TierLog tier_log;
     Ds41RouteTrace route_trace;
+    bool cluster_route_trace_prefill = false;  // rank-agreed at init so split ranks never diverge on YOCO relay shape
 
     Ds41Matrix head;
     const float *final_norm = nullptr, *window_freq = nullptr, *compressed_freq = nullptr;
@@ -885,6 +1002,12 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                                 int *slot_buf, int *asg_buf, int &n_hit, int &n_miss) const;
     void project_experts(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
                          const int *slot_ids, int n, int topk, float limit, __nv_bfloat16 *out_b);
+    bool can_stage_cpu_x(int local_layer, int n) const noexcept {
+        return pinned_cpu_x && cpu_x_ev && cpu_lane_active(local_layer) &&
+               n > 0 && n <= std::min(chunk, HostTierCpuExec::kMaxTokens);
+    }
+    void stage_moe_route_d2h(const __half *xh, int n, bool copy_cpu_x);
+    bool run_graphed_layer_pre(const Ds41Layer &w, int layer, int pos, int n);
     bool can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) const;
     bool can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, int n) const;
     void forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos);
@@ -898,6 +1021,14 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                              const ExpertCacheStats &before) noexcept;
     void relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
                        float *h_buf, float *pre_buf, int *tk_counts, int *tk_ids, uint8_t *cand, int cand_stride);
+    void relay_ckv_only(const Ds41Cut &cut, bool send, int pos, int n) {
+        relay_buffers(cut, send, pos, n, nullptr, nullptr, nullptr, nullptr, nullptr, 0);
+    }
+    Ds41YocoPlan plan_yoco(int end_pos) const {
+        return ds41_plan_yoco_prefill(cfg.n_layer, cfg.kv_src_of, cfg.engram_layers, cfg.sliding_window, end_pos,
+                                      Ds41SwaPoints::rows(cfg.sliding_window, compress_align()),
+                                      cluster_dspark_ring_cap, !cluster_route_trace_prefill);
+    }
     void relay(const Ds41Cut &cut, bool send, int pos, int n);
     // client: the request's sampling (spec_* path); otherwise the greedy argmax of step() / Model::generate
     uint32_t pick_next_token(uint32_t token_pos, bool need_logits_on_rank0, bool client);
@@ -905,14 +1036,14 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     void commit_verify(int k);
     void run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h);
     void run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int n, const __half *xh,
-                               const float *shared_output, bool do_hc_post);
+                               const float *shared_output, bool do_hc_post, bool cpu_x_staged);
     void run_verify_dedup_phase(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
                                 const int *d_gu, const int *d_dn, int grp_off, int grp_cnt,
                                 int asg_off, int asg_cnt, float limit, __nv_bfloat16 *out_down_b = nullptr);
     bool run_moe_cpu_lane(int local_layer, int layer, int n, const __half *xh,
                           const std::vector<int> &req_ids, float limit,
                           const float *shared_output, bool defer_heat, bool do_hc_post,
-                          bool is_prefill_chunk = false);
+                          bool cpu_x_staged, bool is_prefill_chunk = false);
     uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr,
                      bool is_prefill = false, bool need_logits_on_rank0 = true, bool client = false);
     uint32_t prefill_layer_major_window(const uint32_t *ids, int wpos, int n, int widx, bool do_sample,
@@ -926,7 +1057,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                            bool client = false);
     void finish_prefill_cancel(bool broadcast);
     uint32_t compute_resume(const std::vector<uint32_t> &ids, const std::vector<ImageSpanKey> &cur_imgs = {}) const;
-    void record_cached(const uint32_t *ids, uint32_t pos, int n);
+    void record_cached(const uint32_t *ids, uint32_t pos, int n, uint32_t min_swa_retained = 0);
     uint32_t compress_align() const;
     void save_swa_point(uint32_t end);
     void restore_swa_point(uint32_t resume);

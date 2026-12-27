@@ -129,7 +129,7 @@ public:
             if (raw.size() <= 16384) {
                 const auto j = tqllm::parse_json(raw);
                 const auto * p = (j.kind == tqllm::Json::Object) ? j.get("pid") : nullptr;
-                if (p && p->kind == tqllm::Json::Number && int(p->num) != cur_pid) {
+                if (p && p->kind == tqllm::Json::Number && p->num != double(cur_pid)) {
                     return;  // another server process already replaced this port's lease
                 }
             }

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -26,16 +27,26 @@ struct Reader {
         if (!in) throw std::runtime_error("truncated GGUF header");
         return v;
     }
+    // Counts and lengths come from the file: checked against the bytes left before anything of that size is allocated.
+    uint64_t left() {
+        const auto at = in.tellg();
+        in.seekg(0, std::ios::end);
+        const auto end = in.tellg();
+        in.seekg(at);
+        return end > at ? uint64_t(end - at) : 0;
+    }
+    void fits(uint64_t n, uint64_t each = 1) { if (n > 65536 && n > left() / each) throw std::runtime_error("truncated GGUF header"); }
     std::string str() {
         const auto n = get<uint64_t>();
         if (n > (1u << 30)) throw std::runtime_error("bad GGUF string length");
+        fits(n);
         std::string s(n, '\0');
         in.read(s.data(), std::streamsize(n));
         if (!in) throw std::runtime_error("truncated GGUF string");
         return s;
     }
     // Reads a value of GGUF type `t`; numbers go to v.num (or v.arr; exact 64-bit arrays also keep uarr / iarr), strings to v.str (or v.strs).
-    void value(uint32_t t, GgufValue & v, bool in_array = false) {
+    void value(uint32_t t, GgufValue & v, bool in_array = false, int depth = 0) {
         auto push = [&](double x) { in_array ? v.arr.push_back(x) : void(v.num = x); };
         switch (t) {
             case 0: push(get<uint8_t>()); break;
@@ -49,16 +60,22 @@ struct Reader {
             case 8: {
                 auto s = str();
                 if (in_array) v.strs.push_back(std::move(s));
-                else v.str = std::move(s);
+                else v.str = std::move(s), v.number = false;
                 break;
             }
             case 9: {
+                v.number = false;
+                if (depth > 8) throw std::runtime_error("GGUF arrays nested too deep");  // one call each: a file's nesting must not fill the stack
                 const auto et = get<uint32_t>();
                 const auto n = get<uint64_t>();
-                if (et == 10) v.uarr.reserve(size_t(n));
-                if (et == 11) v.iarr.reserve(size_t(n));
-                if (et <= 7 || (et >= 10 && et <= 12)) v.arr.reserve(size_t(n));
-                for (uint64_t i = 0; i < n; ++i) value(et, v, true);
+                static constexpr uint8_t least[13] = {1, 1, 2, 2, 4, 4, 4, 1, 8, 12, 8, 8, 8};  // bytes of one element in the file
+                if (et > 12) throw std::runtime_error("unknown GGUF value type " + std::to_string(et));
+                fits(n, least[et]);
+                const size_t first = size_t(std::min<uint64_t>(n, uint64_t(1) << 20));  // more than that grows as it is read
+                if (et == 10) v.uarr.reserve(first);
+                if (et == 11) v.iarr.reserve(first);
+                if (et != 8 && et != 9) v.arr.reserve(first);
+                for (uint64_t i = 0; i < n; ++i) value(et, v, true, depth + 1);
                 break;
             }
             case 10: {
@@ -287,6 +304,46 @@ double GgufFile::num(const std::string & key, double fallback) const {
     const auto it = kv.find(key);
     return it == kv.end() ? fallback : it->second.num;
 }
+// A string or an array under the key leaves num at 0, which is no number of the file. The folder readers fill values by
+// hand: there the content decides.
+static bool holds_number(const GgufValue & v) { return v.number && v.str.empty() && v.strs.empty() && v.arr.empty() && v.iarr.empty() && v.uarr.empty(); }
+uint64_t GgufFile::count(const std::string & key, uint64_t fallback, uint64_t most) const {
+    const auto it = kv.find(key);
+    if (it == kv.end()) return fallback;
+    const double v = it->second.num;
+    if (!holds_number(it->second) || !(v >= 0 && v <= double(most)) || v != std::floor(v))
+        throw std::runtime_error("GGUF key " + key + " must be a whole number from 0 to " + std::to_string(most));
+    return uint64_t(v);
+}
+int GgufFile::whole(const std::string & key, int least) const {
+    const double v = num(key);
+    if (!holds_number(kv.at(key)) || !(v >= least && v <= std::numeric_limits<int>::max()) || v != std::floor(v))
+        throw std::runtime_error("GGUF key " + key + " must be a whole number of at least " + std::to_string(least));
+    return int(v);
+}
+double GgufFile::real(const std::string & key) const {
+    const double v = num(key);
+    if (!holds_number(kv.at(key)) || !std::isfinite(v)) throw std::runtime_error("GGUF key " + key + " must be a number");
+    return v;
+}
+int GgufFile::whole_or(const std::string & key, int fallback, int least) const { return has(key) ? whole(key, least) : fallback; }
+uint32_t GgufFile::token_id(const std::string & key, uint32_t fallback) const {
+    if (!has(key)) return fallback;
+    const double v = real(key);
+    return v == -1 || v == 4294967295.0 ? ~uint32_t(0) : uint32_t(whole(key));
+}
+uint32_t GgufFile::token_in(const std::string & key, uint64_t vocab) const {
+    const int id = whole(key);
+    if (uint64_t(id) >= vocab) throw std::runtime_error("GGUF key " + key + " = " + std::to_string(id) + " lies beyond the vocabulary of " + std::to_string(vocab));
+    return uint32_t(id);
+}
+void check_int_product(const std::string & what, std::initializer_list<int64_t> factors) {
+    int64_t p = 1;
+    for (const int64_t f : factors) {
+        if (f < 0 || (f > 0 && p > std::numeric_limits<int>::max() / f)) throw std::runtime_error(what + " is out of range");
+        p *= f;
+    }
+}
 
 // String KV. `value()` stores strings in GgufValue::str and leaves it empty for numeric values, so
 // an empty result for a PRESENT key means the key is not a string - report that distinctly rather
@@ -368,6 +425,7 @@ bool parse_split_name(const std::string & path, uint64_t expected_count, SplitNa
     return true;
 }
 
+constexpr uint64_t kMaxShards = 65535;  // split.count is a 16-bit number in the files
 struct ShardHints {
     int unsloth_mxfp8 = -1;  // -1 = auto (peek shard 0 if needed), 0 = false, 1 = true
     uint64_t alignment = 0;  // 0 = auto (inherit shard 0 general.alignment if absent)
@@ -388,7 +446,7 @@ bool peek_split_shard0(const std::string & path, uint64_t count, GgufDialect dia
     const std::string shard0 = sn.path_for(0);
     if (!std::ifstream(shard0, std::ios::binary)) return false;
     const GgufFile s0 = open_shard_impl(shard0, dialect, {0, 32});
-    if (uint64_t(s0.num("split.no", 1)) != 0 || uint64_t(s0.num("split.count", 0)) != count) return false;
+    if (s0.count("split.no", 1) != 0 || s0.count("split.count", 0) != count) return false;
     out_unsloth = uses_mxfp8(s0);
     out_alignment = s0.alignment;
     return true;
@@ -520,7 +578,7 @@ GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHin
                                      " is not valid in physical GGUF files");
         t.offset = r.get<uint64_t>();
         if (t.type == GGML_X3) {  // self-describing X3Record groups (the K can differ per expert): size from x3.bytes.<name>
-            t.bytes = uint64_t(f.num("x3.bytes." + name, 0));
+            t.bytes = f.count("x3.bytes." + name, 0);
             if (!t.bytes) throw std::runtime_error("GGUF X3 tensor " + name + " has no x3.bytes." + name);
         } else {
             t.bytes = tensor_bytes(t.type, n, name, t.ne);
@@ -531,8 +589,8 @@ GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHin
                                      [](const auto & kv) { return kv.second.type == GGML_F8_E4M3; });
     bool unsloth_producer = hints.unsloth_mxfp8 > 0 || is_unsloth_producer(f);
     uint64_t inherited_align = hints.alignment;
-    const uint64_t sno = uint64_t(f.num("split.no", 0));
-    const uint64_t scount = uint64_t(f.num("split.count", 1));
+    const uint64_t sno = f.count("split.no", 0);
+    const uint64_t scount = f.count("split.count", 1, kMaxShards);
     const bool need_align = !f.has("general.alignment") && inherited_align == 0 && sno > 0 && scount > 1;
     const bool need_unsloth = has_t43 && hints.unsloth_mxfp8 < 0 && !unsloth_producer &&
                               !f.has("general.quantized_by") && sno > 0 && scount > 1;
@@ -544,8 +602,7 @@ GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHin
             if (need_unsloth) unsloth_producer = s0_unsloth;
         }
     }
-    const uint64_t align = f.has("general.alignment") ? uint64_t(f.num("general.alignment"))
-                                                      : (inherited_align ? inherited_align : 32);
+    const uint64_t align = f.count("general.alignment", inherited_align ? inherited_align : 32);
     f.alignment = align;
     uint64_t data = uint64_t(r.in.tellg());
     if (align == 0 || (align & (align - 1))) throw std::runtime_error("GGUF alignment must be a power of two");
@@ -648,13 +705,13 @@ std::string find_alt_shard(const std::filesystem::path & shard0, uint64_t idx, u
     // Prefer the smaller valid matching shard first (e.g. Q8_0 ngram over BF16 ngram when both exist).
     std::sort(cands.begin(), cands.end());
     const bool has_tc = first.has("split.tensors.count");
-    const uint64_t tc = has_tc ? uint64_t(first.num("split.tensors.count")) : 0;
+    const uint64_t tc = first.count("split.tensors.count", 0);
     for (const auto & [sz, cand] : cands) {
         (void)sz;
         try {
             const GgufFile s = open_shard_impl(cand, dialect, hints);
-            if (uint64_t(s.num("split.no", -1)) != idx || uint64_t(s.num("split.count", 0)) != count) continue;
-            if (has_tc && s.has("split.tensors.count") && uint64_t(s.num("split.tensors.count")) != tc) continue;
+            if (s.count("split.no", ~uint64_t(0)) != idx || s.count("split.count", 0) != count) continue;
+            if (has_tc && s.has("split.tensors.count") && s.count("split.tensors.count", 0) != tc) continue;
             std::fprintf(stderr, "tqllm: split GGUF shard %llu/%llu resolved via fallback: %s\n",
                          static_cast<unsigned long long>(idx + 1), static_cast<unsigned long long>(count), cand.c_str());
             return cand;
@@ -664,14 +721,14 @@ std::string find_alt_shard(const std::filesystem::path & shard0, uint64_t idx, u
     return {};
 }
 std::vector<std::string> split_paths(const std::string & path, GgufDialect dialect, GgufFile & first) {
-    const uint64_t count = uint64_t(first.num("split.count", 1));
+    const uint64_t count = first.count("split.count", 1, kMaxShards);
     if (count <= 1) return {path};
     SplitName sn;
     if (!parse_split_name(path, count, sn))
         throw std::runtime_error("split GGUF " + path + ": expected a name ending -NNNNN-of-" + std::to_string(count) + ".gguf");
     const std::string shard0 = sn.path_for(0);
     if (path != shard0) first = gguf_open_shard(shard0, dialect);
-    if (uint64_t(first.num("split.no", 0)) != 0 || uint64_t(first.num("split.count", 1)) != count)
+    if (first.count("split.no", 0) != 0 || first.count("split.count", 1) != count)
         throw std::runtime_error("split GGUF " + shard0 + ": not the first of " + std::to_string(count) + " shards");
     const ShardHints hints{uses_mxfp8(first) ? 1 : 0, first.alignment};
     std::vector<std::string> out;
@@ -723,16 +780,16 @@ GgufFile gguf_open(const std::string & path, GgufDialect dialect) {
     for (uint64_t i = 1; i < count; ++i) {
         const auto & p = paths[i];
         GgufFile s = open_shard_impl(p, dialect, hints);
-        if (uint64_t(s.num("split.no", -1)) != i || uint64_t(s.num("split.count", 0)) != count)
+        if (s.count("split.no", ~uint64_t(0)) != i || s.count("split.count", 0) != count)
             throw std::runtime_error("split GGUF " + p + ": split.no / split.count do not match its name");
         for (auto & [n, t] : s.tensors) {
             t.file = p;
             if (!all.tensors.emplace(n, t).second) throw std::runtime_error("split GGUF: tensor " + n + " is in two shards");
         }
     }
-    if (all.has("split.tensors.count") && uint64_t(all.num("split.tensors.count")) != all.tensors.size())
+    if (all.has("split.tensors.count") && all.count("split.tensors.count", 0) != all.tensors.size())
         throw std::runtime_error("split GGUF: " + std::to_string(all.tensors.size()) + " tensors found, split.tensors.count says " +
-                                 std::to_string(uint64_t(all.num("split.tensors.count"))));
+                                 std::to_string(all.count("split.tensors.count", 0)));
     paw_adapt(all);
     return all;
 }

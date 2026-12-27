@@ -748,11 +748,13 @@ void logits_filter_exp_packed(const float * logits, int V, int n, const float * 
                               FilterCand * out_topk, int topk_stride) {
     if (!logits || !d_params || !row_max_bits || !out_cand || !out_count || V <= 0 || n <= 0 || max_cand <= 0)
         throw std::invalid_argument("logits_filter_exp_packed: invalid args");
+    if (out_topk && topk_stride > 0 && max_cand > 4096)
+        throw std::invalid_argument("logits_filter_exp_packed: max_cand > 4096 not supported with out_topk");
     logits_filter_init_k<<<1, 32, 0, stream>>>(row_max_bits, out_count, n);
     const unsigned bx = unsigned(std::min(64, std::max(1, (V + 255) / 256)));
     logits_row_max_k<<<dim3(bx, unsigned(n)), 256, 0, stream>>>(logits, V, row_max_bits);
     logits_filter_exp_packed_k<<<dim3(bx, unsigned(n)), 256, 0, stream>>>(logits, V, d_params, row_max_bits, out_cand, out_count, max_cand);
-    if (out_topk && topk_stride > 0 && max_cand <= 4096) {
+    if (out_topk && topk_stride > 0) {
         logits_topk_select_k<<<unsigned(n), 256, 0, stream>>>(out_cand, out_count, d_params, max_cand, out_topk, topk_stride);
     }
 }

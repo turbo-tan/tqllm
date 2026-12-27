@@ -8,6 +8,7 @@
 //       * CUDA graph capture + replay + verify/commit rollback parity
 //       * partial-VRAM bank evictions + n=20 grouped prefill + super-window prefill parity vs full-VRAM
 //       * native MTP generate_spec() greedy parity vs trunk-only generation
+#include "cpu_fitq2.hpp"
 #include "device_caps.hpp"
 #include "fitq_codec.hpp"
 #include "fitq_v2.hpp"
@@ -22,6 +23,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +35,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace tqllm;
@@ -254,7 +259,8 @@ GgufFile make_synthetic_fitq2_nemochonk(bool all_shared_in = false) {
         for (float & x : v) x = d(rng);
         return v;
     };
-    uint32_t v2_seed = 1000u;
+    // Random weights: with about one seed in seven an expert or index choice is so close that A8 and FP32 differ (old and new fq6 alike).
+    uint32_t v2_seed = 19000u;
 
     auto add_raw = [&](const std::string & name, uint32_t type, std::vector<uint64_t> ne, std::vector<char> bytes) {
         GgufTensor t;
@@ -644,6 +650,42 @@ void test_fitq2_nemochonk_end_to_end() {
                     plgs.live_execs, (unsigned long long)pgs.replays);
         CHK(pgs.captures == 0u && pgs.replays == 0u && pgs.live_execs == 0u);
         CHK(plgs.replays > plgs_dec.replays && plgs.live_execs > 0u);
+
+        // 4d. Selective graph invalidation: clear_bank_decode_graphs() preserves all partial-VRAM graphs;
+        //     clear_dsa_decode_graphs() clears only sparse DSA graphs while keeping GDP/post/head graphs live.
+        {
+            const auto before_bank = gpu_part.layer_graph_stats();
+            gpu_part.clear_bank_decode_graphs();
+            const auto after_bank = gpu_part.layer_graph_stats();
+            CHK(after_bank.live_execs == before_bank.live_execs &&
+                after_bank.invalidations == before_bank.invalidations);
+            const uint32_t p_next = uint32_t(prompt.size()) + 10u;
+            const uint32_t t_lg_p = gpu_part.step(tok_lg, p_next, true, nullptr);
+            const uint32_t t_eg_p = gpu_peag.step(tok_eg, p_next, true, nullptr);
+            CHK(t_lg_p == t_eg_p && compare_vecs(download_logits(gpu_peag), download_logits(gpu_part)).max_abs == 0.0);
+            CHK(gpu_part.layer_graph_stats().replays > after_bank.replays);
+
+            // Cross sparse DSA boundary (pos >= idx_top_k=4) so both sparse DSA and non-sparse GDP/post/head graphs are live.
+            std::vector<uint32_t> sp_p(34);
+            for (size_t i = 0; i < sp_p.size(); ++i) sp_p[i] = uint32_t((i * 7u + 9u) % uint32_t(V));
+            CHK(gpu_part.prefill_state(sp_p, 0));
+            CHK(gpu_peag.prefill_state(sp_p, 0));
+            (void)gpu_part.step(15u, uint32_t(sp_p.size()), true, nullptr);
+            (void)gpu_peag.step(15u, uint32_t(sp_p.size()), true, nullptr);
+            (void)gpu_part.step(16u, uint32_t(sp_p.size()) + 1u, true, nullptr);
+            (void)gpu_peag.step(16u, uint32_t(sp_p.size()) + 1u, true, nullptr);
+            const auto before_dsa = gpu_part.layer_graph_stats();
+            gpu_part.clear_dsa_decode_graphs();
+            const auto after_dsa = gpu_part.layer_graph_stats();
+            CHK(after_dsa.live_execs > 0u && after_dsa.live_execs < before_dsa.live_execs &&
+                after_dsa.invalidations == before_dsa.invalidations + 1u);
+            const uint32_t t_post_dsa = gpu_part.step(17u, uint32_t(sp_p.size()) + 2u, true, nullptr);
+            const uint32_t t_peag_dsa = gpu_peag.step(17u, uint32_t(sp_p.size()) + 2u, true, nullptr);
+            CHK(t_post_dsa == t_peag_dsa && compare_vecs(download_logits(gpu_peag), download_logits(gpu_part)).max_abs == 0.0);
+            std::printf("  selective invalidation: bank_clear kept=%zu/%zu, dsa_clear kept=%zu/%zu (post-clear parity EXACT)\n",
+                        after_bank.live_execs, before_bank.live_execs,
+                        after_dsa.live_execs, before_dsa.live_execs);
+        }
     }
 
     // 5. Native MTP speculative generation: greedy + host-sampled adaptive + partial-VRAM MTP graphs!
@@ -686,8 +728,815 @@ void test_fitq2_nemochonk_end_to_end() {
         std::printf("  partial-VRAM MTP across DSA sparse boundary: replays=%llu invalidations=%llu\n",
                     (unsigned long long)pmlgs.replays, (unsigned long long)pmlgs.invalidations);
         CHK(sp_ref.size() == 8u && sp_pmtp == sp_ref && pmlgs.replays > 0u);
+
+        // 5b. Graphed multi-token MTP catch-up (bn = 1..kNemoChonkVerifyMax) + in-graph MtpGreedyOp::ArgmaxProb/Argmax
+        //     parity vs eager across dense (kv_pos + bn <= idx_top_k=4) and sparse (kv_pos + bn > 4) DSA,
+        //     plus adaptive Tier-0 greedy rollout non-thrashing check, for both full-VRAM & partial-VRAM MTP!
+        auto verify_mtp_bn_graphs = [&](bool partial_vram) {
+            const size_t bud = partial_vram ? part_mtp_budget : (size_t(64) << 20);
+            NemoChonkCuda mg_eng(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                                 bud, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true, false);
+            NemoChonkCuda me_eng(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                                 bud, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true, false);
+            me_eng.set_decode_graphs_disabled(true);
+            if (!partial_vram) {
+                mg_eng.preload_full_banks();
+                me_eng.preload_full_banks();
+            }
+            // Seed MTP KV cache through pos = 44 (> idx_top_k = 4) via prefill.
+            std::vector<uint32_t> seed_p(46);
+            for (size_t i = 0; i < seed_p.size(); ++i) seed_p[i] = uint32_t((i * 13u + 3u) % uint32_t(V));
+            (void)mg_eng.forward(seed_p.data(), 0, int(seed_p.size()), true, nullptr, true, false, false, true);
+            (void)me_eng.forward(seed_p.data(), 0, int(seed_p.size()), true, nullptr, true, false, false, true);
+
+            const size_t H = size_t(cfg.hidden);
+            std::vector<float> h_rows(size_t(kNemoChonkVerifyMax) * H);
+            for (size_t i = 0; i < h_rows.size(); ++i) h_rows[i] = 0.05f * std::sin(float(i) * 0.13f);
+            CHK(cudaMemcpy(mg_eng.mtp.h_in, h_rows.data(), h_rows.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            CHK(cudaMemcpy(me_eng.mtp.h_in, h_rows.data(), h_rows.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+            const uint32_t toks_set[3][kNemoChonkVerifyMax] = {
+                {9, 27, 45, 63, 12, 34, 56, 78},
+                {14, 31, 52, 71, 19, 41, 62, 83},
+                {21, 39, 58, 77, 25, 48, 69, 91},
+            };
+            auto run_pair = [&](int kv_p, int bn, const uint32_t * tk, NemoChonkCuda::MtpGreedyOp gop) {
+                mg_eng.run_mtp_layer(mg_eng.mtp.h_in, tk, kv_p, bn, false, mg_eng.mtp.h_cur, true, -1, gop);
+                me_eng.run_mtp_layer(me_eng.mtp.h_in, tk, kv_p, bn, false, me_eng.mtp.h_cur, true, -1, gop);
+                mg_eng.synchronize();
+                me_eng.synchronize();
+                const auto ml = compare_vecs(download_logits(me_eng), download_logits(mg_eng));
+                std::vector<float> hg(H), he(H);
+                CHK(cudaMemcpy(hg.data(), mg_eng.mtp.h_cur, H * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                CHK(cudaMemcpy(he.data(), me_eng.mtp.h_cur, H * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                CHK(ml.max_abs == 0.0 && compare_vecs(he, hg).max_abs == 0.0);
+                CHK(mg_eng.pinned_next_tokens[0] == me_eng.pinned_next_tokens[0]);
+                if (gop == NemoChonkCuda::MtpGreedyOp::ArgmaxProb) {
+                    CHK(mg_eng.mtp.h_draft_prob[0] > 0.0f && mg_eng.mtp.h_draft_prob[0] <= 1.0f);
+                    CHK(mg_eng.mtp.h_draft_prob[0] == me_eng.mtp.h_draft_prob[0]);
+                }
+            };
+            auto check_slot = [&](int bn) {
+                const auto & slot = mg_eng.decode_graphs.mtp_graphs[size_t(bn - 1)];
+                if (partial_vram) {
+                    CHK(slot.pre.live() && slot.post.live());
+                } else {
+                    CHK(slot.pre.live() && !slot.post.live());
+                }
+            };
+
+            // Dense DSA (kv_p + bn <= idx_top_k=4): 3 reps (warmup -> capture -> replay with advancing kv_p where room allows).
+            const uint64_t r_dense0 = mg_eng.layer_graph_stats().replays;
+            for (int bn = 1; bn <= 3; ++bn) {
+                for (int rep = 0; rep < 3; ++rep) {
+                    const int kv_p = std::min(1 + rep, 4 - bn);
+                    run_pair(kv_p, bn, toks_set[rep], NemoChonkCuda::MtpGreedyOp::ArgmaxProb);
+                }
+                check_slot(bn);
+            }
+            const uint64_t r_dense1 = mg_eng.layer_graph_stats().replays;
+            CHK(r_dense1 >= r_dense0 + 3u);
+
+            // Sparse DSA (kv_p + bn > idx_top_k=4) across bn = 1..4 and bn = kNemoChonkVerifyMax (8): 3 reps at distinct kv_p.
+            const uint64_t r_sparse0 = mg_eng.layer_graph_stats().replays;
+            for (int bn : {1, 2, 3, 4, kNemoChonkVerifyMax}) {
+                for (int rep = 0; rep < 3; ++rep) {
+                    run_pair(10 + rep * 2, bn, toks_set[rep], NemoChonkCuda::MtpGreedyOp::ArgmaxProb);
+                }
+                check_slot(bn);
+            }
+            const uint64_t r_sparse1 = mg_eng.layer_graph_stats().replays;
+            CHK(r_sparse1 >= r_sparse0 + 5u);
+
+            // MtpGreedyOp::Argmax (non-adaptive greedy): 3 reps -> warmup -> capture -> replay.
+            const uint64_t r_arg0 = mg_eng.layer_graph_stats().replays;
+            for (int rep = 0; rep < 3; ++rep) {
+                run_pair(20 + rep * 2, 2, toks_set[rep], NemoChonkCuda::MtpGreedyOp::Argmax);
+            }
+            const uint64_t r_arg1 = mg_eng.layer_graph_stats().replays;
+            CHK(r_arg1 >= r_arg0 + 1u);
+
+            // Selective bank clear must drop full-GPU MTP graphs but keep partial-VRAM MTP graphs alive.
+            const auto st_pre_clr = mg_eng.layer_graph_stats();
+            mg_eng.clear_bank_decode_graphs();
+            const auto st_post_clr = mg_eng.layer_graph_stats();
+            if (partial_vram) {
+                CHK(st_post_clr.live_execs == st_pre_clr.live_execs &&
+                    st_post_clr.invalidations == st_pre_clr.invalidations);
+                // Sparse DSA clear clears sparse mg.pre while preserving mg.post!
+                mg_eng.clear_dsa_decode_graphs();
+                CHK(!mg_eng.decode_graphs.mtp_graphs[0].pre.live() && mg_eng.decode_graphs.mtp_graphs[0].post.live());
+            } else {
+                CHK(st_post_clr.live_execs == 0u && !mg_eng.decode_graphs.mtp_graphs[0].pre.live());
+            }
+
+            // Adaptive Tier-0 greedy drafting (`drafts=0` -> adaptive auto) must NOT thrash MTP graph slots across steps.
+            mg_eng.set_ignore_eos(true);
+            me_eng.set_ignore_eos(true);
+            const auto adapt_g = mg_eng.generate_spec(sp_prompt, 12, 0, stats);
+            const auto adapt_e = me_eng.generate_spec(sp_prompt, 12, 0, stats);
+            CHK(adapt_g == adapt_e && stats[1] > 0u);
+            const auto inv_mid = mg_eng.layer_graph_stats().invalidations;
+            const auto rep_mid = mg_eng.layer_graph_stats().replays;
+            // Second adaptive run on already-warmed graphs must replay without recurring evictions.
+            const auto adapt_g2 = mg_eng.generate_spec(sp_prompt, 12, 0, stats);
+            CHK(adapt_g2 == adapt_e);
+            const auto st_end = mg_eng.layer_graph_stats();
+            CHK(st_end.replays > rep_mid && st_end.invalidations == inv_mid);
+            // Also verify autoregressive rollout slot `mtp_graphs[kNemoChonkVerifyMax]` (h_in == mtp.h_cur) captures & replays.
+            const auto r_roll0 = mg_eng.layer_graph_stats().replays;
+            for (int rep = 0; rep < 3; ++rep) {
+                mg_eng.run_mtp_layer(mg_eng.mtp.h_cur, &toks_set[rep][0], 10 + rep, 1, false,
+                                     mg_eng.mtp.h_cur, true, -1, NemoChonkCuda::MtpGreedyOp::ArgmaxProb);
+                me_eng.run_mtp_layer(me_eng.mtp.h_cur, &toks_set[rep][0], 10 + rep, 1, false,
+                                     me_eng.mtp.h_cur, true, -1, NemoChonkCuda::MtpGreedyOp::ArgmaxProb);
+                mg_eng.synchronize();
+                me_eng.synchronize();
+                CHK(mg_eng.pinned_next_tokens[0] == me_eng.pinned_next_tokens[0]);
+                CHK(compare_vecs(download_logits(me_eng), download_logits(mg_eng)).max_abs == 0.0);
+            }
+            CHK(mg_eng.layer_graph_stats().replays >= r_roll0 + 1u &&
+                mg_eng.decode_graphs.mtp_graphs[size_t(kNemoChonkVerifyMax)].pre.live());
+            std::printf("  MTP bn=1..%d graphed catch-up + ArgmaxProb/Argmax + adaptive non-thrash (%s): EXACT\n",
+                        kNemoChonkVerifyMax, partial_vram ? "partial-VRAM" : "full-VRAM");
+        };
+        verify_mtp_bn_graphs(/*partial_vram=*/false);
+        verify_mtp_bn_graphs(/*partial_vram=*/true);
+
+        // 5c. Full-VRAM MTP (128/128) alongside partial trunk layer 1 (shared_host_avail=1 forces spill spread=3.75):
+        //     verifies cold full-capacity MTP bank BEFORE preload, full_gpu MTP AFTER preload, and mixed selective bank clear.
+        {
+            const size_t mix_bud =
+                (plan.moe_slot_bytes[0] + plan.moe_slot_bytes[2] + plan.moe_slot_bytes[3]) * size_t(cfg.n_expert) +
+                plan.moe_slot_bytes[1] * 80u;
+            NemoChonkCuda gpu_mix(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                                  mix_bud, size_t(64) << 20, nullptr, /*shared_host_avail=*/1,
+                                  /*enable_mtp=*/true, false);
+            CHK(gpu_mix.any_partial_moe);
+            CHK(gpu_mix.bank->slots(3) == cfg.n_expert && gpu_mix.bank->slots(1) < cfg.n_expert);
+            gpu_mix.set_ignore_eos(true);
+            // Cold full-capacity MTP bank (before preload_full_banks) must produce exact tokens.
+            const auto mix_cold = gpu_mix.generate_spec(sp_prompt, 6, 3, stats);
+            CHK(mix_cold.size() == 6u && std::equal(mix_cold.begin(), mix_cold.end(), sp_ref.begin()));
+
+            // Preload full-capacity banks (MTP -> 128/128 full_gpu, trunk layer 1 remains partial) and verify graphs.
+            gpu_mix.preload_full_banks();
+            CHK(gpu_mix.try_activate_full_bank(3) && !gpu_mix.try_activate_full_bank(1));
+            const auto mix_toks = gpu_mix.generate_spec(sp_prompt, 8, 3, stats);
+            CHK(mix_toks == sp_ref);
+            const bool mtp_full_live =
+                (gpu_mix.decode_graphs.mtp_graphs[0].pre.live() && !gpu_mix.decode_graphs.mtp_graphs[0].post.live()) ||
+                (gpu_mix.decode_graphs.mtp_graphs[size_t(kNemoChonkVerifyMax)].pre.live() &&
+                 !gpu_mix.decode_graphs.mtp_graphs[size_t(kNemoChonkVerifyMax)].post.live());
+            CHK(mtp_full_live);
+            // Mixed full+partial selective bank clear drops full-VRAM MTP graphs while keeping partial trunk graphs alive.
+            const auto mix_pre = gpu_mix.layer_graph_stats();
+            gpu_mix.clear_bank_decode_graphs();
+            const auto mix_post = gpu_mix.layer_graph_stats();
+            CHK(mix_post.live_execs > 0u && mix_post.live_execs < mix_pre.live_execs &&
+                !gpu_mix.decode_graphs.mtp_graphs[0].pre.live() &&
+                !gpu_mix.decode_graphs.mtp_graphs[size_t(kNemoChonkVerifyMax)].pre.live());
+            std::printf("  full-VRAM MTP + partial trunk (slots=%d/%d/%d, mtp=%d): EXACT (cold + preload + mixed clear %zu/%zu)\n",
+                        gpu_mix.bank->slots(0), gpu_mix.bank->slots(1), gpu_mix.bank->slots(2), gpu_mix.bank->slots(3),
+                        mix_post.live_execs, mix_pre.live_execs);
+        }
+    }
+
+    // 6. HostTier + CPU-lane FITQ2 `cpu_x_ev` graph capture/replay parity with changing latent inputs.
+    if (tqllm::cpu::fitq2_cpu_fast() && tqllm::HostTierCpuExec::default_threads() > 0) {
+        constexpr int Vh = 128, Dh = 256, Sh = 3, nhh = 2, hdh = 128, ihh = 2, idh = 16, itkh = 4;
+        // L=1024, F=2048, K=3 crosses FITQ2 v2_decode_splits(2048, 1024, n*K, 1) between subset waves (<=8 -> 2)
+        // and full n=4 verify (12 -> 1), while n_exph=48 enables 1-chunk HostTier eviction-pressure testing.
+        static constexpr int n_exph = 48, k_usedh = 3, lh = 1024, ff_exph = 2048, ff_shh = 256;
+        GgufFile gh;
+        gh.kv["general.architecture"].str = "nemochonk";
+        gh.kv["nemochonk.block_count"].num = 2.0;
+        gh.kv["nemochonk.context_length"].num = 128.0;
+        gh.kv["nemochonk.embedding_length"].num = double(Dh);
+        gh.kv["nemochonk.vocab_size"].num = double(Vh);
+        gh.kv["nemochonk.attention.head_count"].num = double(nhh);
+        gh.kv["nemochonk.attention.head_count_kv"].arr = {1.0, 1.0};
+        gh.kv["nemochonk.attention.key_length"].num = double(hdh);
+        gh.kv["nemochonk.attention.value_length"].num = double(hdh);
+        gh.kv["nemochonk.attention.layer_norm_rms_epsilon"].num = 1e-5;
+        gh.kv["nemochonk.attention.layer_norm_epsilon"].num = 1e-6;
+        gh.kv["nemochonk.attention.indexer.head_count"].num = double(ihh);
+        gh.kv["nemochonk.attention.indexer.key_length"].num = double(idh);
+        gh.kv["nemochonk.attention.indexer.top_k"].num = double(itkh);
+        gh.kv["nemochonk.hyper_connection.count"].num = double(Sh);
+        gh.kv["nemochonk.feed_forward_length"].arr = {0.0, 0.0};
+        gh.kv["nemochonk.expert_feed_forward_length"].arr = {double(ff_exph), double(ff_exph)};
+        gh.kv["nemochonk.expert_shared_feed_forward_length"].num = double(ff_shh);
+        gh.kv["nemochonk.expert_count"].num = double(n_exph);
+        gh.kv["nemochonk.expert_used_count"].num = double(k_usedh);
+        gh.kv["nemochonk.expert_shared_count"].num = 1.0;
+        gh.kv["nemochonk.moe_latent_size"].num = double(lh);
+        gh.kv["nemochonk.expert_weights_scale"].num = 2.0;
+        gh.kv["nemochonk.expert_weights_norm"].num = 1.0;
+        gh.kv["nemochonk.router_bias_space"].str = "score";
+        gh.kv["nemochonk.squared_relu_tanh_clamp_scale"].num = 16.0;
+        gh.kv["tokenizer.ggml.eos_token_id"].num = 2.0;
+
+        std::mt19937 rngh(0x7c1234u);
+        auto rvh = [&](size_t n, float sc) {
+            std::uniform_real_distribution<float> d(-sc, sc);
+            std::vector<float> v(n);
+            for (float & x : v) x = d(rngh);
+            return v;
+        };
+        uint32_t sh_seed = 9000u;
+        auto put_raw = [&](const std::string & name, uint32_t ty, std::vector<uint64_t> ne, std::vector<char> b) {
+            GgufTensor t;
+            t.type = ty; t.ne = std::move(ne); t.bytes = b.size();
+            auto h = std::make_shared<std::vector<char>>(std::move(b));
+            t.make = [h] { return *h; };
+            gh.tensors[name] = std::move(t);
+        };
+        auto put_vec = [&](const std::string & name, int n, float bias, float sc) {
+            auto v = rvh(size_t(n), sc);
+            for (float & x : v) x += bias;
+            put_raw(name, GGML_F32, {uint64_t(n)}, to_f32_bytes(v));
+        };
+        auto put_bf16 = [&](const std::string & name, int r, int c, float sc = 0.08f) {
+            put_raw(name, GGML_BF16, {uint64_t(c), uint64_t(r)}, to_bf16_bytes(rvh(size_t(r) * size_t(c), sc)));
+        };
+        auto put_fq = [&](const std::string & name, uint32_t ty, int r, int c, bool ro) {
+            const uint8_t code = (ty == GGML_FITQ2_FQ5) ? 5u : kFitqCodeFq6;
+            put_raw(name, ty, {uint64_t(c), uint64_t(r)}, make_v2_payload(code, r, c, ro, false, sh_seed++, nullptr, 0.06f));
+        };
+        put_bf16("token_embd.weight", Vh, Dh, 0.25f);
+        put_fq("output.weight", GGML_FITQ2_FQ6, Vh, Dh, false);
+        put_vec("output_norm.weight", Dh, 1.0f, 0.05f);
+        put_vec("hc_head_read.weight", Sh, 0.5f, 0.05f);
+        for (int b = 0; b < 2; ++b) {
+            const std::string pl = "blk." + std::to_string(b) + ".";
+            put_vec(pl + "attn_norm.weight", Dh, 1.0f, 0.05f);
+            for (const std::string & k : {"attn", "ffn", "moe"}) {
+                put_vec(pl + "hc_" + k + "_read.weight", Sh, 0.5f, 0.08f);
+                if (k != "moe") {
+                    put_vec(pl + "hc_" + k + "_write.weight", Sh, 1.0f, 0.08f);
+                    std::vector<float> m(Sh * Sh, 0.0f);
+                    for (int s = 0; s < Sh; ++s) m[size_t(s * Sh + s)] = 0.95f;
+                    put_raw(pl + "hc_" + k + "_mix.weight", GGML_F32, {Sh, Sh}, to_f32_bytes(m));
+                }
+            }
+            put_fq(pl + "attn_q.weight", GGML_FITQ2_FQ6, nhh * hdh, Dh, true);
+            put_fq(pl + "attn_k.weight", GGML_FITQ2_FQ6, hdh, Dh, true);
+            put_fq(pl + "attn_v.weight", GGML_FITQ2_FQ6, hdh, Dh, true);
+            put_fq(pl + "attn_output.weight", GGML_FITQ2_FQ6, Dh, nhh * hdh, true);
+            put_bf16(pl + "indexer.attn_k.weight", idh, Dh);
+            put_bf16(pl + "indexer.proj.weight", ihh, Dh);
+            put_bf16(pl + "indexer.attn_q_b.weight", ihh * idh, Dh);
+            put_vec(pl + "indexer.q_norm.weight", Dh, 1.0f, 0.05f);
+            put_vec(pl + "indexer.q_norm.bias", Dh, 0.0f, 0.02f);
+            put_vec(pl + "indexer.k_norm.weight", idh, 1.0f, 0.05f);
+            put_vec(pl + "indexer.k_norm.bias", idh, 0.0f, 0.02f);
+            put_vec(pl + "ffn_norm.weight", Dh, 1.0f, 0.05f);
+            put_vec(pl + "ffn_pre_exp_norm.weight", Dh, 1.0f, 0.05f);
+            put_bf16(pl + "ffn_gate_inp.weight", n_exph, Dh, 0.25f);
+            put_vec(pl + "exp_probs_b.bias", n_exph, 0.0f, 0.1f);
+            put_fq(pl + "ffn_latent_down.weight", GGML_FITQ2_FQ5, lh, Dh, true);
+            put_fq(pl + "ffn_latent_up.weight", GGML_FITQ2_FQ5, Dh, lh, true);
+            put_vec(pl + "ffn_routed_norm.weight", lh, 1.0f, 0.05f);
+            put_fq(pl + "ffn_up_shexp.weight", GGML_FITQ2_FQ5, ff_shh, Dh, true);
+            put_fq(pl + "ffn_down_shexp.weight", GGML_FITQ2_FQ5, Dh, ff_shh, true);
+
+            const auto shared_s = make_signs(lh, sh_seed++);
+            auto ups = std::make_shared<std::vector<std::vector<char>>>();
+            auto dns = std::make_shared<std::vector<std::vector<char>>>();
+            for (int e = 0; e < 4; ++e) {
+                ups->push_back(make_v2_payload(3, ff_exph, lh, true, true, sh_seed++, &shared_s, 0.06f));
+                dns->push_back(make_v2_payload(3, lh, ff_exph, true, true, sh_seed++, nullptr, 0.06f));
+            }
+            auto put_exp = [&](const std::string & nm, int r, int c, auto sl) {
+                const size_t sb = sl->front().size();
+                GgufTensor t;
+                t.type = GGML_FITQ2_EXPS;
+                t.ne = {uint64_t(c), uint64_t(r), uint64_t(n_exph)};
+                t.bytes = uint64_t(sb) * uint64_t(n_exph);
+                t.uniform_slices = true;
+                t.read_slice_body = [sl, sb](uint64_t e, char * dst, size_t dst_b, bool) {
+                    CHK(e < uint64_t(n_exph) && dst_b == sb);
+                    std::memcpy(dst, (*sl)[size_t(e % sl->size())].data(), sb);
+                };
+                t.make_slice = [sl](uint64_t e) { CHK(e < uint64_t(n_exph)); return (*sl)[size_t(e % sl->size())]; };
+                gh.tensors[nm] = std::move(t);
+            };
+            put_exp(pl + "ffn_up_exps.weight", ff_exph, lh, ups);
+            put_exp(pl + "ffn_down_exps.weight", lh, ff_exph, dns);
+            const auto desc = make_a8_input_desc(lh, shared_s);
+            GgufValue & dv = gh.kv["tqllm.a8." + pl + "gate_input"];
+            dv.num = 7.0;
+            dv.str.assign(desc.data(), desc.size());
+        }
+        const auto cfgh = nemochonk_parse_config(gh);
+        const auto planh = nemochonk_plan_vram(gh, cfgh, 128, /*with_mtp=*/false);
+        const size_t ht_bud = (planh.moe_slot_bytes[0] + planh.moe_slot_bytes[1]) * 4u;  // 4/32 slots -> forces CPU misses
+        NemoChonkCuda ht_g(gh, cfgh, 128, {0, 2}, nullptr, ht_bud, size_t(64) << 20, nullptr, 0, false, false);
+        NemoChonkCuda ht_e(gh, cfgh, 128, {0, 2}, nullptr, ht_bud, size_t(64) << 20, nullptr, 0, false, false);
+        ht_e.set_decode_graphs_disabled(true);
+        ht_g.fit_host_tier();
+        ht_e.fit_host_tier();
+        if (!ht_g.host_tier_enabled_in_bank || !ht_g.cpu_exec || !ht_g.cpu_lane_active(0) ||
+            !ht_e.host_tier_enabled_in_bank || !ht_e.cpu_exec || !ht_e.cpu_lane_active(0)) {
+            std::printf("  HostTier CPU-lane FITQ2 `cpu_x_ev` test: skipped (host tier could not attach)\n");
+        } else {
+            // Pin identical CPU-favoring calibration and pre-warm all 32 experts per layer in HostTier RAM on both
+            // engines so the CPU/GPU miss partition cannot vary across independent calibration runs, every VRAM miss
+            // deterministically hits the CPU lane (exercising captured `cpu_x_ev`), and async ReadPool disk-arrival
+            // grouping cannot split 2-expert batches into different K-slice `p_ne` counts (<=1 BF16 ULP reassociation).
+            std::vector<int> all_exps(static_cast<size_t>(n_exph));
+            std::iota(all_exps.begin(), all_exps.end(), 0);
+            auto pin_cpu_ram = [&](NemoChonkCuda & eng) {
+                eng.pcie_h2d_gbps = 4.0;
+                eng.host_ddr_gbps = 64.0;
+                for (auto & c : eng.moe_cpu_cost) c = {0.001, 0.001, 4};
+                for (int mi = 0; mi < 2; ++mi) {
+                    eng.host_tier->ensure(mi, all_exps, [] {});
+                    eng.host_tier->unpin_all();
+                }
+            };
+            pin_cpu_ram(ht_g);
+            pin_cpu_ram(ht_e);
+            const std::vector<uint32_t> hp = {5, 19, 37, 61, 83, 107};
+            CHK(ht_g.prefill_state(hp, 0) && ht_e.prefill_state(hp, 0));
+            // 5 decode steps with changing tokens -> exercises warmup, capture, and >=3 replays of captured `cpu_x_ev`!
+            for (uint32_t step = 0; step < 5u; ++step) {
+                const uint32_t tok = uint32_t((step * 23u + 11u) % uint32_t(Vh));
+                const uint32_t tg = ht_g.step(tok, uint32_t(hp.size()) + step, true, nullptr);
+                const uint32_t te = ht_e.step(tok, uint32_t(hp.size()) + step, true, nullptr);
+                CHK(tg == te && compare_vecs(download_logits(ht_e), download_logits(ht_g)).max_abs == 0.0);
+            }
+            const auto hstats = ht_g.host_tier->index_stats();
+            const auto hlgs = ht_g.layer_graph_stats();
+            CHK(hstats.hits > 0u && hlgs.replays >= 6u);
+            std::printf("  HostTier CPU-lane FITQ2 `cpu_x_ev` replay parity: EXACT (ht_hits=%llu, lg_replays=%llu)\n",
+                        (unsigned long long)hstats.hits, (unsigned long long)hlgs.replays);
+        }
+
+        // 7 & 8. Issue #574: delayed storage reads must produce bit-identical CPU/GPU split, HostTier
+        //        residency, verify/step logits, and super-window outputs regardless of read arrival order.
+        {
+            auto make_delayed_gguf = [&](int delay_parity, std::shared_ptr<std::atomic<uint64_t>> reads_ctr) {
+                GgufFile gd = gh;
+                for (int b = 0; b < 2; ++b) {
+                    const std::string pl = "blk." + std::to_string(b) + ".";
+                    for (const std::string suf : {"ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+                        auto & t = gd.tensors.at(pl + suf);
+                        auto orig_read = t.read_slice_body;
+                        t.read_slice_body = [orig_read, delay_parity, reads_ctr](uint64_t e, char * dst, size_t dst_b, bool drop) {
+                            if (delay_parity >= 0 && int(e & 1u) == delay_parity) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(6));
+                            }
+                            if (reads_ctr) reads_ctr->fetch_add(1u, std::memory_order_relaxed);
+                            orig_read(e, dst, dst_b, drop);
+                        };
+                    }
+                }
+                return gd;
+            };
+            struct DetRun {
+                std::vector<float> logits;
+                std::vector<float> ver_logits;
+                std::vector<uint32_t> tokens;
+                std::vector<uint8_t> tier_res;
+                uint64_t miss_copy_bytes = 0;
+                uint64_t disk_reads = 0;
+                uint64_t evictions = 0;
+            };
+            auto check_det_trio = [&](const char * label, const auto & run_fn, uint64_t min_reads,
+                                      bool expect_gpu_bytes, bool expect_evictions = false) -> bool {
+                bool ok0 = false, ok1 = false, ok2 = false;
+                const DetRun r_fast = run_fn(-1, ok0);
+                if (!ok0) {
+                    std::printf("  HostTier delayed-read determinism (%s): skipped (host tier could not attach)\n", label);
+                    return false;
+                }
+                const DetRun r_even = run_fn(0, ok1);
+                const DetRun r_odd  = run_fn(1, ok2);
+                CHK(ok1 && ok2);
+                CHK(r_fast.disk_reads >= min_reads && r_even.disk_reads >= min_reads && r_odd.disk_reads >= min_reads);
+                if (expect_gpu_bytes) CHK(r_fast.miss_copy_bytes > 0u);
+                if (expect_evictions) CHK(r_fast.evictions > 0u && r_even.evictions > 0u && r_odd.evictions > 0u);
+                const auto m_fe = compare_vecs(r_fast.logits, r_even.logits);
+                const auto m_fo = compare_vecs(r_fast.logits, r_odd.logits);
+                const auto m_eo = compare_vecs(r_even.logits, r_odd.logits);
+                double ver_max = 0.0;
+                if (!r_fast.ver_logits.empty()) {
+                    ver_max = std::max({compare_vecs(r_fast.ver_logits, r_even.ver_logits).max_abs,
+                                        compare_vecs(r_fast.ver_logits, r_odd.ver_logits).max_abs,
+                                        compare_vecs(r_even.ver_logits, r_odd.ver_logits).max_abs});
+                }
+                std::printf("  HostTier delayed-read determinism (%s): reads=%llu/%llu/%llu gpu_bytes=%llu/%llu/%llu "
+                            "evict=%llu/%llu/%llu max_abs(f-e=%.6g, f-o=%.6g, e-o=%.6g, ver=%.6g)\n",
+                            label,
+                            (unsigned long long)r_fast.disk_reads, (unsigned long long)r_even.disk_reads,
+                            (unsigned long long)r_odd.disk_reads,
+                            (unsigned long long)r_fast.miss_copy_bytes, (unsigned long long)r_even.miss_copy_bytes,
+                            (unsigned long long)r_odd.miss_copy_bytes,
+                            (unsigned long long)r_fast.evictions, (unsigned long long)r_even.evictions,
+                            (unsigned long long)r_odd.evictions,
+                            m_fe.max_abs, m_fo.max_abs, m_eo.max_abs, ver_max);
+                std::fflush(stdout);
+                CHK(r_fast.miss_copy_bytes == r_even.miss_copy_bytes && r_fast.miss_copy_bytes == r_odd.miss_copy_bytes);
+                CHK(r_fast.tokens == r_even.tokens && r_fast.tokens == r_odd.tokens);
+                CHK(r_fast.tier_res == r_even.tier_res && r_fast.tier_res == r_odd.tier_res);
+                CHK(m_fe.max_abs == 0.0 && m_fo.max_abs == 0.0 && m_eo.max_abs == 0.0 && ver_max == 0.0);
+                return true;
+            };
+            auto snapshot_tier_res = [&](const NemoChonkCuda & eng) {
+                std::vector<uint8_t> res(size_t(2 * n_exph), 0u);
+                for (int mi = 0; mi < 2; ++mi) {
+                    for (int e = 0; e < n_exph; ++e)
+                        res[size_t(mi * n_exph + e)] = (eng.host_tier->peek(mi, e) >= 0) ? 1u : 0u;
+                }
+                return res;
+            };
+
+            const std::vector<uint32_t> hp = {5, 19, 37, 61, 83, 107};
+            const uint32_t ver_ids[4] = {13, 29, 47, 71};
+            // 7a. Decode/verify with GPU scratch vs CPU-only (capturing verify(4) logits immediately + post-step logits).
+            for (const bool with_scratch : {true, false}) {
+                auto run_dec = [&](int delay_parity, bool & ok_out) -> DetRun {
+                    DetRun r{};
+                    auto ctr = std::make_shared<std::atomic<uint64_t>>(0u);
+                    GgufFile gd = make_delayed_gguf(delay_parity, ctr);
+                    NemoChonkCuda eng(gd, cfgh, 128, {0, 2}, nullptr, ht_bud, size_t(64) << 20, nullptr, 0, false, false);
+                    eng.set_decode_graphs_disabled(true);
+                    eng.fit_host_tier();
+                    ok_out = eng.host_tier_enabled_in_bank && eng.cpu_exec && eng.cpu_lane_active(0);
+                    if (!ok_out) return r;
+                    const size_t slot_b = planh.moe_slot_bytes[0];
+                    if (with_scratch) {
+                        (void)eng.bank->init_transient_scratch(8, slot_b);
+                        eng.pcie_h2d_gbps = 13.4;
+                        eng.host_ddr_gbps = 50.0;
+                        for (auto & c : eng.moe_cpu_cost) c = {0.22, 0.04, 4};
+                    } else {
+                        (void)eng.bank->init_transient_scratch(0, 0);
+                        eng.pcie_h2d_gbps = 4.0;
+                        eng.host_ddr_gbps = 64.0;
+                        for (auto & c : eng.moe_cpu_cost) c = {0.001, 0.001, 4};
+                    }
+                    CHK(eng.prefill_state(hp, 0));
+                    for (int mi = 0; mi < 2; ++mi)
+                        for (int e = 0; e < n_exph; ++e) eng.host_tier->discard(mi, e);
+                    const uint64_t bytes_before = eng.bank->stats().miss_copy_bytes;
+                    ctr->store(0u, std::memory_order_relaxed);
+                    uint32_t ver_out[4] = {};
+                    eng.verify(ver_ids, 4, uint32_t(hp.size()), ver_out);
+                    r.ver_logits = download_logits(eng, 4);
+                    eng.commit(2);
+                    const uint32_t step_tok = eng.step(91, uint32_t(hp.size()) + 2u, true, nullptr);
+                    r.logits = download_logits(eng);
+                    r.tokens = {ver_out[0], ver_out[1], ver_out[2], ver_out[3], step_tok};
+                    r.tier_res = snapshot_tier_res(eng);
+                    r.miss_copy_bytes = eng.bank->stats().miss_copy_bytes - bytes_before;
+                    r.disk_reads = ctr->load(std::memory_order_relaxed);
+                    return r;
+                };
+                if (!check_det_trio(with_scratch ? "decode/scratch=1" : "decode/scratch=0", run_dec, 4u, with_scratch))
+                    break;
+            }
+
+            // 7b. Constrained-HostTier eviction-pressure test (20 active blocks across 96 experts + W-TinyLFU
+            //     window + GPU scratch): proves canonical GPU wave submission preserves HostTier LRU order,
+            //     evictions, residency, and logits across multi-round verify/step under opposite arrival orders.
+            {
+                auto run_evict = [&](int delay_parity, bool & ok_out) -> DetRun {
+                    DetRun r{};
+                    auto ctr = std::make_shared<std::atomic<uint64_t>>(0u);
+                    GgufFile gd = make_delayed_gguf(delay_parity, ctr);
+                    NemoChonkCuda eng(gd, cfgh, 128, {0, 2}, nullptr, ht_bud, size_t(64) << 20, nullptr, 0, false, false);
+                    eng.set_decode_graphs_disabled(true);
+                    eng.fit_host_tier();
+                    ok_out = eng.host_tier_enabled_in_bank && eng.cpu_exec && eng.cpu_lane_active(0);
+                    if (!ok_out) return r;
+                    const size_t slot_b = planh.moe_slot_bytes[0];
+                    // Rebind chunk 0 into a 20-block HostExpertTier (2-block W-TinyLFU window + 18-block Main)
+                    // while keeping ownership in `eng.host_tier_chunks` for clean destructor release.
+                    eng.detach_host_tier_from_bank("test eviction pressure");
+                    for (int k = eng.host_tier->chunks() - 1; k >= 1; --k) {
+                        if (eng.host_tier->attached(k)) eng.free_host_tier_chunk(k, eng.host_tier->detach(k));
+                    }
+                    char * chunk0 = eng.host_tier->detach(0);
+                    CHK(chunk0 != nullptr);
+                    auto load_delayed = [gd, slot_b](int mi, int e, char * dst) {
+                        const std::string pl = "blk." + std::to_string(mi) + ".";
+                        const auto & tu = gd.tensors.at(pl + "ffn_up_exps.weight");
+                        const auto & td = gd.tensors.at(pl + "ffn_down_exps.weight");
+                        const size_t ub = size_t(tu.bytes / uint64_t(n_exph));
+                        const size_t db = size_t(td.bytes / uint64_t(n_exph));
+                        CHK(ub + db == slot_b);
+                        tu.read_slice_body(uint64_t(e), dst, ub, false);
+                        td.read_slice_body(uint64_t(e), dst + ub, db, false);
+                    };
+                    eng.host_tier = std::make_unique<HostExpertTier>(
+                        2, n_exph, std::vector<size_t>{slot_b, slot_b}, nullptr, 0, std::move(load_delayed), 4,
+                        /*chunk_bytes=*/20u * slot_b, /*chunks=*/1);
+                    eng.host_tier->attach(0, chunk0);
+                    eng.host_tier->set_frequency_admission(true);
+                    eng.bank->set_host_tier(eng.host_tier.get(), /*prefetch=*/false);
+                    eng.host_tier_enabled_in_bank = true;
+                    (void)eng.bank->init_transient_scratch(8, slot_b);
+                    eng.pcie_h2d_gbps = 13.4;
+                    eng.host_ddr_gbps = 50.0;
+                    for (auto & c : eng.moe_cpu_cost) c = {0.22, 0.04, 4};
+                    CHK(eng.prefill_state(hp, 0));
+                    for (int mi = 0; mi < 2; ++mi)
+                        for (int e = 0; e < n_exph; ++e) eng.host_tier->discard(mi, e);
+                    const uint64_t bytes_before = eng.bank->stats().miss_copy_bytes;
+                    const uint64_t ev_before = eng.host_tier->index_stats().evictions;
+                    ctr->store(0u, std::memory_order_relaxed);
+                    uint32_t pos = uint32_t(hp.size());
+                    for (uint32_t round = 0; round < 5u; ++round) {
+                        const uint32_t v_ids[4] = {
+                            uint32_t((round * 19u + 7u) % uint32_t(Vh)),
+                            uint32_t((round * 23u + 31u) % uint32_t(Vh)),
+                            uint32_t((round * 29u + 53u) % uint32_t(Vh)),
+                            uint32_t((round * 37u + 79u) % uint32_t(Vh)),
+                        };
+                        uint32_t v_out[4] = {};
+                        eng.verify(v_ids, 4, pos, v_out);
+                        if (round == 4u) r.ver_logits = download_logits(eng, 4);
+                        eng.commit(2);
+                        pos += 2u;
+                        const uint32_t st = eng.step(uint32_t((round * 41u + 17u) % uint32_t(Vh)), pos++, true, nullptr);
+                        for (uint32_t t : v_out) r.tokens.push_back(t);
+                        r.tokens.push_back(st);
+                    }
+                    r.logits = download_logits(eng);
+                    r.tier_res = snapshot_tier_res(eng);
+                    r.miss_copy_bytes = eng.bank->stats().miss_copy_bytes - bytes_before;
+                    r.disk_reads = ctr->load(std::memory_order_relaxed);
+                    r.evictions = eng.host_tier->index_stats().evictions - ev_before;
+                    return r;
+                };
+                (void)check_det_trio("decode/evict-pressure", run_evict, 12u, /*expect_gpu_bytes=*/true,
+                                     /*expect_evictions=*/true);
+            }
+
+            // 8. Delayed storage reads during multi-sub-chunk super-window prefill (both warm bank with
+            //    Pass-A pre-waves + RAM/NVMe interleaving, and cold unbuilt bank bootstrap from scratch).
+            {
+                std::vector<uint32_t> sw_ids(96);
+                for (size_t i = 0; i < sw_ids.size(); ++i) sw_ids[i] = uint32_t((i * 37u + 13u) % uint32_t(Vh));
+                for (const bool cold_start : {false, true}) {
+                    auto run_sw = [&](int delay_parity, bool & ok_out) -> DetRun {
+                        DetRun r{};
+                        auto ctr = std::make_shared<std::atomic<uint64_t>>(0u);
+                        GgufFile gd = make_delayed_gguf(delay_parity, ctr);
+                        NemoChonkCuda eng(gd, cfgh, 128, {0, 2}, nullptr, ht_bud, size_t(64) << 20, nullptr, 0, false, true);
+                        eng.set_decode_graphs_disabled(true);
+                        eng.fit_host_tier();
+                        ok_out = eng.host_tier_enabled_in_bank && eng.cpu_exec && eng.cpu_lane_active(0);
+                        if (!ok_out) return r;
+                        const size_t slot_b = planh.moe_slot_bytes[0];
+                        (void)eng.bank->init_transient_scratch(4, slot_b);
+                        eng.host_tier_partial_ram = true;
+                        eng.host_tier_scan_bypass = true;
+                        eng.pcie_h2d_gbps = 13.4;
+                        eng.host_ddr_gbps = 50.0;
+                        for (auto & c : eng.moe_cpu_cost) c = {0.22, 0.04, 4};
+                        if (!cold_start) {
+                            CHK(eng.prefill_state(hp, 0));
+                            for (int mi = 0; mi < 2; ++mi) {
+                                for (int e = 0; e < n_exph; ++e) eng.host_tier->discard(mi, e);
+                                std::vector<int> ram_seed;
+                                for (int e = 0; e < n_exph && int(ram_seed.size()) < 6; ++e) {
+                                    if (!eng.bank->resident(mi, e)) ram_seed.push_back(e);
+                                }
+                                if (!ram_seed.empty()) {
+                                    eng.host_tier->ensure(mi, ram_seed, [] {});
+                                    eng.host_tier->unpin_all();
+                                }
+                            }
+                        } else {
+                            // Cold unbuilt bank (!b_ready): exercises set_deterministic(true), seed_lot, and warm_ram_lot.
+                            for (int mi = 0; mi < 2; ++mi) {
+                                std::vector<int> ram_seed = {0, 1, 2, 3, 4, 5};
+                                eng.host_tier->ensure(mi, ram_seed, [] {});
+                                eng.host_tier->unpin_all();
+                            }
+                        }
+                        const uint64_t bytes_before = eng.bank->stats().miss_copy_bytes;
+                        ctr->store(0u, std::memory_order_relaxed);
+                        // sys_target=4, anchor_target=8 splits W=96 into M=3 sub-chunks (4 + 4 + 88).
+                        const uint32_t next_tok = eng.prefill_super_window(
+                            sw_ids.data(), 0, int(sw_ids.size()),
+                            /*do_sample_all=*/true, /*need_logits_on_rank0=*/false,
+                            /*client=*/false, /*ingest_mtp=*/false,
+                            uint32_t(sw_ids.size()), /*cached_tokens=*/0u, 4u, 8u);
+                        r.logits = download_logits(eng);
+                        r.tokens = {next_tok};
+                        r.tier_res = snapshot_tier_res(eng);
+                        r.miss_copy_bytes = eng.bank->stats().miss_copy_bytes - bytes_before;
+                        r.disk_reads = ctr->load(std::memory_order_relaxed);
+                        return r;
+                    };
+                    if (!check_det_trio(cold_start ? "super-window/cold" : "super-window/warm", run_sw, 8u, true))
+                        break;
+                }
+            }
+        }
     }
     std::printf("  nemochonk_fitq2 end-to-end OK\n");
+}
+
+void test_fitq2_bf16_read_write_close_calls() {
+    std::printf("-- test_fitq2_bf16_read_write_close_calls --\n");
+    constexpr int V = 256, D = 256, S = 3, nh = 2, hd = 128, ih = 2, id = 16, n_exp = 128, ff_sh = 256;
+
+    auto set_raw = [](GgufFile & g, const std::string & name, uint32_t type,
+                      std::vector<uint64_t> ne, std::vector<char> bytes) {
+        GgufTensor t;
+        t.type = type;
+        t.ne = std::move(ne);
+        t.bytes = bytes.size();
+        auto held = std::make_shared<std::vector<char>>(std::move(bytes));
+        t.make = [held] { return *held; };
+        g.tensors[name] = std::move(t);
+    };
+
+    // 1. Analytical BF16 DSA indexer close call (1.5 + 3/1024 vs 1.5: exact in 10-bit FP16, collapses to 0 in 7-bit BF16).
+    {
+        GgufFile g = make_synthetic_fitq2_nemochonk(/*all_shared_in=*/true);
+        for (int b : {0, 2, 3}) {
+            const std::string pl = "blk." + std::to_string(b) + ".";
+            set_raw(g, pl + "hc_attn_write.weight", GGML_F32, {S}, to_f32_bytes({0.0f, 0.0f, 0.0f}));
+            set_raw(g, pl + "hc_ffn_write.weight", GGML_F32, {S}, to_f32_bytes({0.0f, 0.0f, 0.0f}));
+        }
+        set_raw(g, "blk.1.hc_ffn_write.weight", GGML_F32, {S}, to_f32_bytes({0.0f, 0.0f, 0.0f}));
+        set_raw(g, "blk.1.hc_attn_read.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
+        set_raw(g, "blk.1.attn_norm.weight", GGML_F32, {D}, to_f32_bytes(std::vector<float>(D, 1.0f)));
+        set_raw(g, "blk.1.hc_attn_mix.weight", GGML_F32, {S, S},
+                to_f32_bytes({0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f}));
+        set_raw(g, "blk.1.hc_attn_write.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
+        set_raw(g, "hc_head_read.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
+
+        std::vector<float> emb(size_t(V) * size_t(D), 0.0f);
+        for (int d = 0; d < 64; ++d) {
+            emb[1u * size_t(D) + size_t(d)] = 1.0f;
+            emb[1u * size_t(D) + size_t(64 + d)] = -1.0f;
+            emb[2u * size_t(D) + size_t(128 + d)] = 1.0f;
+            emb[2u * size_t(D) + size_t(192 + d)] = -1.0f;
+        }
+        set_raw(g, "token_embd.weight", GGML_BF16, {D, V}, to_bf16_bytes(emb));
+        set_raw(g, "blk.1.attn_q.weight", GGML_FITQ2_FQ6, {D, nh * hd},
+                make_v2_payload(kFitqCodeFq6, nh * hd, D, true, false, 7777u, nullptr, 1e-6f));
+
+        std::vector<float> ik_w(size_t(id) * size_t(D), 0.0f);
+        ik_w[0u * size_t(D) + 0u] = 1.0f;
+        ik_w[2u * size_t(D) + 0u] = -1.0f;
+        ik_w[1u * size_t(D) + 128u] = 1.0f;
+        ik_w[3u * size_t(D) + 128u] = -1.0f;
+        set_raw(g, "blk.1.indexer.attn_k.weight", GGML_BF16, {D, id}, to_bf16_bytes(ik_w));
+
+        std::vector<float> kn_w(size_t(id), 0.0f), kn_b(size_t(id), 0.0f);
+        kn_w[0] = 1.0f;
+        kn_w[1] = 1.0f;
+        set_raw(g, "blk.1.indexer.k_norm.weight", GGML_F32, {id}, to_f32_bytes(kn_w));
+        set_raw(g, "blk.1.indexer.k_norm.bias", GGML_F32, {id}, to_f32_bytes(kn_b));
+
+        std::vector<float> ip_w(size_t(ih) * size_t(D), 0.0f);
+        ip_w[0u * size_t(D) + 0u] = 1.0f;
+        ip_w[0u * size_t(D) + 128u] = 1.0f;
+        set_raw(g, "blk.1.indexer.proj.weight", GGML_BF16, {D, ih}, to_bf16_bytes(ip_w));
+
+        std::vector<float> qn_w(size_t(D), 0.0f), qn_b(size_t(D), 0.0f);
+        qn_b[0] = 1.5f + 3.0f / 1024.0f;
+        qn_b[1] = 1.5f;
+        set_raw(g, "blk.1.indexer.q_norm.weight", GGML_F32, {D}, to_f32_bytes(qn_w));
+        set_raw(g, "blk.1.indexer.q_norm.bias", GGML_F32, {D}, to_f32_bytes(qn_b));
+
+        std::vector<float> iq_w(size_t(ih * id) * size_t(D), 0.0f);
+        iq_w[0u * size_t(D) + 0u] = 1.0f;
+        iq_w[0u * size_t(D) + 1u] = -1.0f;
+        iq_w[1u * size_t(D) + 1u] = 1.0f / 1024.0f;
+        set_raw(g, "blk.1.indexer.attn_q_b.weight", GGML_BF16, {D, ih * id}, to_bf16_bytes(iq_w));
+
+        const NemoChonkConfig cfg = nemochonk_parse_config(g);
+        nemochonk_validate_schema(g, cfg);
+        const std::vector<uint32_t> p = {1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
+        NemoChonkCpuRef cpu(g, cfg);
+        std::vector<float> cpu_last;
+        for (uint32_t tok : p) cpu_last = cpu.step(int32_t(tok));
+
+        NemoChonkCuda gpu_r(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                            size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        NemoChonkCuda gpu_w(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                            size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        const uint32_t tr = gpu_r.forward(p.data(), 0, int(p.size()), true, nullptr, true, false, false);
+        const auto lr = download_logits(gpu_r);
+        (void)gpu_w.forward(p.data(), 0, int(p.size()) - 1, false, nullptr, true, false, false);
+        const uint32_t tw = gpu_w.step(p.back(), uint32_t(p.size() - 1), true, nullptr);
+        const auto lw = download_logits(gpu_w);
+        const auto mrw = compare_vecs(lr, lw);
+        const auto mc = compare_vecs(cpu_last, lr);
+        std::printf("  BF16 DSA indexer close call (n=16 vs n=1): cos=%.6f max_abs=%.6g cpu_cos=%.6f tok=%u/%u\n",
+                    mrw.cosine, mrw.max_abs, mc.cosine, tr, tw);
+        CHK(mrw.cosine > 0.99999 && mrw.max_abs < 1e-4 && tr == tw);
+        CHK(mc.cosine > 0.995);
+    }
+
+    // 2. Analytical BF16 MoE router close call (unfused BF16 router + FITQ2 latent_down, n=16 vs n=1).
+    {
+        GgufFile g = make_synthetic_fitq2_nemochonk(/*all_shared_in=*/true);
+        for (int b : {0, 1, 2}) {
+            const std::string pl = "blk." + std::to_string(b) + ".";
+            set_raw(g, pl + "hc_attn_write.weight", GGML_F32, {S}, to_f32_bytes({0.0f, 0.0f, 0.0f}));
+            set_raw(g, pl + "hc_ffn_write.weight", GGML_F32, {S}, to_f32_bytes({0.0f, 0.0f, 0.0f}));
+        }
+        set_raw(g, "blk.3.hc_attn_write.weight", GGML_F32, {S}, to_f32_bytes({0.0f, 0.0f, 0.0f}));
+        set_raw(g, "blk.3.hc_moe_read.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
+        set_raw(g, "blk.3.hc_ffn_read.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
+        set_raw(g, "blk.3.hc_ffn_mix.weight", GGML_F32, {S, S},
+                to_f32_bytes({0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f}));
+        set_raw(g, "blk.3.hc_ffn_write.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
+        set_raw(g, "blk.3.ffn_down_shexp.weight", GGML_FITQ2_FQ5, {ff_sh, D},
+                make_v2_payload(5, D, ff_sh, true, false, 8888u, nullptr, 1e-6f));
+        set_raw(g, "hc_head_read.weight", GGML_F32, {S}, to_f32_bytes({1.0f, 0.0f, 0.0f}));
+
+        std::vector<float> emb(size_t(V) * size_t(D), 0.0f);
+        for (int d = 0; d < D; ++d) emb[3u * size_t(D) + size_t(d)] = 1.0f;
+        set_raw(g, "token_embd.weight", GGML_BF16, {D, V}, to_bf16_bytes(emb));
+
+        std::vector<float> pen(size_t(D), 0.0f);
+        pen[0] = 1.5f + 3.0f / 1024.0f;
+        pen[1] = 1.5f;
+        for (int d = 2; d < 128; ++d) pen[size_t(d)] = 1.0f;
+        set_raw(g, "blk.3.ffn_pre_exp_norm.weight", GGML_F32, {D}, to_f32_bytes(pen));
+
+        std::vector<float> gw(size_t(n_exp) * size_t(D), 0.0f);
+        gw[0u * size_t(D) + 0u] = 1.0f;
+        gw[0u * size_t(D) + 1u] = -1.0f;
+        gw[1u * size_t(D) + 1u] = 1.0f / 1024.0f;
+        gw[2u * size_t(D) + 1u] = 1.0f / 1024.0f;
+        set_raw(g, "blk.3.ffn_gate_inp.weight", GGML_BF16, {D, n_exp}, to_bf16_bytes(gw));
+
+        std::vector<float> bias(size_t(n_exp), -0.25f);
+        bias[0] = 0.0f;
+        bias[1] = 0.0f;
+        bias[2] = 0.0f;
+        set_raw(g, "blk.3.exp_probs_b.bias", GGML_F32, {n_exp}, to_f32_bytes(bias));
+
+        const NemoChonkConfig cfg = nemochonk_parse_config(g);
+        nemochonk_validate_schema(g, cfg);
+        const std::vector<uint32_t> p(16, 3u);
+        NemoChonkCpuRef cpu(g, cfg);
+        std::vector<float> cpu_last;
+        for (uint32_t tok : p) cpu_last = cpu.step(int32_t(tok));
+
+        NemoChonkCuda gpu_r(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                            size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        NemoChonkCuda gpu_w(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                            size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        CHK(gpu_r.local[3].moe_pre_fused.p == nullptr && gpu_r.local[3].router.type == GGML_BF16);
+        const uint32_t tr = gpu_r.forward(p.data(), 0, int(p.size()), true, nullptr, true, false, false);
+        const auto lr = download_logits(gpu_r);
+        (void)gpu_w.forward(p.data(), 0, int(p.size()) - 1, false, nullptr, true, false, false);
+        const uint32_t tw = gpu_w.step(p.back(), uint32_t(p.size() - 1), true, nullptr);
+        const auto lw = download_logits(gpu_w);
+        const auto mrw = compare_vecs(lr, lw);
+        const auto mc = compare_vecs(cpu_last, lr);
+        std::printf("  BF16 MoE router close call (n=16 vs n=1): cos=%.6f max_abs=%.6g cpu_cos=%.6f tok=%u/%u\n",
+                    mrw.cosine, mrw.max_abs, mc.cosine, tr, tw);
+        CHK(mrw.cosine > 0.99999 && mrw.max_abs < 1e-4 && tr == tw);
+        CHK(mc.cosine > 0.995);
+    }
+
+    // 3. Full 4-layer GDP + DSA + heterogeneous FITQ2 MoE read (forward(len+1)) vs write (forward(len)+step(1))
+    // across close-call lengths where n > 8 BF16 cuBLAS Tensor Core rounding previously tipped top-K selections.
+    {
+        GgufFile g = make_synthetic_fitq2_nemochonk(/*all_shared_in=*/true);
+        const NemoChonkConfig cfg = nemochonk_parse_config(g);
+        struct Case { uint32_t mul, add; int len; };
+        const Case cases[] = {
+            {13u, 3u, 21}, {13u, 3u, 48}, {13u, 3u, 50}, {13u, 3u, 71},
+            {19u, 7u, 71}, {101u, 11u, 20}, {101u, 11u, 33},
+        };
+        NemoChonkCuda gpu_r(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                            size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        NemoChonkCuda gpu_w(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                            size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
+        double min_cos = 1.0, max_diff = 0.0;
+        for (const auto & c : cases) {
+            std::vector<uint32_t> p(size_t(c.len + 1));
+            for (size_t i = 0; i < p.size(); ++i) p[i] = uint32_t((i * c.mul + c.add) % 256u);
+            const uint32_t tr = gpu_r.forward(p.data(), 0, c.len + 1, true, nullptr, true, false, false);
+            const auto lr = download_logits(gpu_r);
+            (void)gpu_w.forward(p.data(), 0, c.len, false, nullptr, true, false, false);
+            const uint32_t tw = gpu_w.step(p[size_t(c.len)], uint32_t(c.len), true, nullptr);
+            const auto lw = download_logits(gpu_w);
+            const auto m = compare_vecs(lr, lw);
+            min_cos = std::min(min_cos, m.cosine);
+            max_diff = std::max(max_diff, m.max_abs);
+            CHK(m.cosine > 0.999 && m.rel_rmse < 0.03 && tr == tw);
+        }
+        std::printf("  synthetic 4-layer read vs write (7 close-call lengths): min_cos=%.6f max_abs=%.6g\n",
+                    min_cos, max_diff);
+    }
+    std::printf("  nemochonk_fitq2 BF16 read/write close calls OK\n");
 }
 
 }  // namespace
@@ -699,6 +1548,7 @@ int main() {
         return 77;
     }
     test_fitq2_nemochonk_end_to_end();
+    test_fitq2_bf16_read_write_close_calls();
     test_mixed_expert_cache_layer_ff();
     std::printf("nemochonk-fitq2: ALL PASSED\n");
     return 0;

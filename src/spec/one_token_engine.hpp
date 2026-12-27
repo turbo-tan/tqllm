@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <random>
+#include <stdexcept>
 #include <utility>
 
 namespace tqllm {
@@ -21,36 +22,45 @@ struct OneTokenEngine : Engine {
     void set_penalties(float repeat, float frequency) override { sp_.repeat = repeat; sp_.frequency = frequency; }
 
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override {
+        gen_ = Gen{};  // a request that fails here leaves nothing behind
         check_prompt(prompt);
         const auto t0 = Clock::now();
         read_prompt(prompt);
-        gen_ = Gen{};
-        gen_.count = count; gen_.pos = uint32_t(prompt.size()); gen_.done = count == 0;
-        gen_.tok = pick({});
-        gen_.t1 = Clock::now();
-        gen_.prefill_us = us(gen_.t1 - t0);
+        Gen g;
+        g.count = count; g.pos = uint32_t(prompt.size());
+        g.tok = checked_pick({});
+        g.done = count == 0;
+        g.t1 = Clock::now();
+        g.prefill_us = us(g.t1 - t0);
+        gen_ = std::move(g);
     }
     bool spec_advance() override {
         if (gen_.done) return false;
-        if (is_end(gen_.tok) && !ignore_eos_) { gen_.done = true; return false; }
-        gen_.out.push_back(gen_.tok);
-        if (gen_.out.size() >= gen_.count || gen_.pos + 1 >= context()) { gen_.done = true; return false; }
-        run_token(gen_.tok, gen_.pos);
-        ++gen_.pos;
-        gen_.tok = pick(gen_.out);
-        ++gen_.steps;
-        return true;
+        try {
+            if (is_end(gen_.tok) && !ignore_eos_) { gen_.done = true; return false; }
+            gen_.out.push_back(gen_.tok);
+            if (gen_.out.size() >= gen_.count || gen_.pos + 1 >= context()) { gen_.done = true; return false; }
+            run_token(gen_.tok, gen_.pos);
+            ++gen_.pos;
+            gen_.tok = checked_pick(gen_.out);
+            ++gen_.steps;
+            return true;
+        } catch (...) {
+            gen_ = Gen{};
+            throw;
+        }
     }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
         if (stats) {  // steps, drafted, accepted, decode microseconds, prefill microseconds
             stats[0] = gen_.steps; stats[1] = 0; stats[2] = 0;
-            stats[3] = us(Clock::now() - gen_.t1);
+            stats[3] = gen_.t1 == Clock::time_point{} ? 0 : us(Clock::now() - gen_.t1);
             stats[4] = gen_.prefill_us;
         }
         auto out = std::move(gen_.out);
         gen_ = Gen{};
         return out;
     }
+    void spec_abort(int s) override { if (s == 0) gen_ = Gen{}; }
     const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
 
 protected:
@@ -64,6 +74,11 @@ protected:
     std::mt19937_64 rng_{0};
 
 private:
+    uint32_t checked_pick(const std::vector<uint32_t> & recent) {
+        const uint32_t tok = pick(recent);
+        if (tok >= vocab()) throw std::runtime_error("non-finite logits (argmax returned no valid token)");
+        return tok;
+    }
     using Clock = std::chrono::steady_clock;
     static uint64_t us(Clock::duration d) { return uint64_t(std::chrono::duration<double, std::micro>(d).count()); }
     struct Gen {

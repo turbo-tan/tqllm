@@ -330,7 +330,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     bool temp_bank = false;
     bool gpu_resident_pass = false;
     bool gpu_staged_pass = false;
-    if (!pf_int8 && !tqllm::debug_cstr("pf_mmq_check") && tqllm::prefill_gpu_pass_ok(n, E) && tqllm::has_mma_m16n8() &&
+    if (!pf_int8 && !tqllm::debug_cstr("pf_mmq_check") && n <= 8192 && tqllm::has_mma_m16n8() &&
         (cache.bank_ready(layer) || cache.has_layout(layer))) {
         const Mat bm0 = cache.bank_mat(layer, 0), bm1 = cache.bank_mat(layer, 1), bm2 = cache.bank_mat(layer, 2);
         const bool all_a8 = a8_experts && bm0.fmt && bm1.fmt && bm2.fmt &&

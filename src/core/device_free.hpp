@@ -208,7 +208,8 @@ inline size_t size_under_ceiling(size_t total) {
 inline size_t room_under(size_t ceiling, size_t used) {
     return !ceiling ? std::numeric_limits<size_t>::max() : ceiling > used ? ceiling - used : 0;
 }
-inline bool host_ram_fits(size_t need_bytes, size_t available_bytes, size_t min_keep_bytes = size_t(2) << 30) {
+constexpr size_t kHostRamKeep = size_t(2) << 30;  // left available after a pinned host buffer
+inline bool host_ram_fits(size_t need_bytes, size_t available_bytes, size_t min_keep_bytes = kHostRamKeep) {
     return !available_bytes || !need_bytes || (need_bytes <= available_bytes && available_bytes - need_bytes >= min_keep_bytes);
 }
 inline std::pair<std::mutex, std::vector<std::function<void()>>> & host_reclaim_hooks() {
@@ -229,7 +230,7 @@ inline void reclaim_host_caches() {
     }
     for (auto & fn : fns) fn();
 }
-inline void require_host_ram_for(const char * what, size_t need_bytes, size_t min_keep_bytes = size_t(2) << 30) {
+inline void require_host_ram_for(const char * what, size_t need_bytes, size_t min_keep_bytes = kHostRamKeep) {
     auto read_avail = [] {
         std::ifstream mi("/proc/meminfo");
         const std::string text = mi ? std::string(std::istreambuf_iterator<char>(mi), {}) : std::string();

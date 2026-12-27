@@ -58,6 +58,7 @@ is [AGENTS.md](../AGENTS.md#rules) rule 19 and the section after it.
 |---|---|---|---|
 | `src/core/graph_runner.hpp` over `graph_plan.hpp`, `graph_capture.hpp` | a step is captured as a CUDA graph and replayed. `FullStepGraphRunner`: one graph (or a few segments) per step, cached by key and epoch. `PerLayerGraphRunner` (ds41 only): static pieces around host work in each layer. The file handles warm-up, eviction, failed captures, low memory and draining | ds41 (with its DSpark drafter), gemma4, glm5next, muse, nanbeige4, nemochonk, nemotron_h, qwen4exp | `graph-plan`, `graph_runner`, `graph_runner_engines`, `graph_capture`, `graph_capture_alloc` |
 | `src/core/host_staging.hpp` | the GPU copies from or to pinned host memory: `PinnedArray`, `StagedBlock` (memory with the fence of its last copy), `StripedCopy` (large copies through two slots) | ds41, nemochonk, qwen4exp | `host_staging` |
+| `src/core/host_pinned_chunk.hpp`, `host_pinned_chunk_cuda.hpp` | Linux anonymous `mmap` + 2 MiB THP buddyinfo policy and `cudaHostRegister` pinned host chunks (`HostPinnedChunkTable`), with synchronous `munmap` on free | ds41, nemochonk (and `host_tier_cpu_exec` DDR probe) | `host-pinned-chunk` |
 | `src/core/prefill_windows.hpp` | a long prompt is read in windows: window size, the size split ranks agree on, the cursor. What one pass does stays in the engine | ds41, nemochonk, qwen4exp | `prefill-windows` |
 | `src/core/device_free_cuda.hpp` | anything is sized from free memory: `device_free_bytes()` never says more than `--vram-budget` leaves; `cudaMemGetInfo` does not know the budget | every CUDA engine that plans memory | `device-free`, `vram_start` |
 | `src/experts/tq3_expert_cache.hpp` (`MixedExpertCache`), `host_expert_tier.hpp` | not every expert fits on the GPU: banks of expert slots per layer, misses, prefetch; the tier keeps the rest in RAM | cache: ds41, glm5next, m3, nemochonk, qwen4exp; tier: ds41, nemochonk, qwen4exp | `mixed_expert_cache`, `expert_cache*`, `host_expert_tier`, `host_tier_cache` |
@@ -231,14 +232,17 @@ probability of 0.75. A DFlash2 drafter (`-md FILE`, `src/spec/dflash2_drafter.hp
 verifies it as a tree (`TQFN_DFL_TREE`, default on). Verify blocks compute every row as its single step would, so greedy
 output with drafts equals plain greedy decoding.
 
-### `--exact on|off`
+### `--exact on|off|strict`
 
 `--exact on` (default) is repeatable: the same request gives the same text on every run and at every context depth,
 and a row's result does not depend on its block: verify width, draft count, `--np` batch and the banks resident do not
 change the text (ctest `exact-invariance` for the weight formats, `decode-rules` for the rules, `qsa_tc` for the QSA group
-union). `--exact off` adds measured approximations: fp16 accumulation for prefill GEMM blocks of 256+ rows
+union). `--exact strict` refuses to load instead of warning when an engine has no exact path, an approximation is asked
+for, or the memory fit would apply a lossy change (on Metal, memory-forced non-BF16 KV is refused per request, and
+`qwen35-mlx` QSA is refused at load from its effective threshold; on Flash-Next SM12x, default-on MXFP8 prefill/head
+GEMMs are turned off automatically; FITQ files still use their format's native int8 activations). `--exact off` adds measured approximations: fp16 accumulation for prefill GEMM blocks of 256+ rows
 (`fast_accumulate`), a deterministic route-tail skip (rank 8 on one card, 10 under `--split layer`) and the CPU miss
-pool. See [options](reference/options.md#exact-and-speed---exact-onoff).
+pool. See [options](reference/options.md#exact-and-speed---exact-onoffstrict).
 
 ### CUDA graphs
 
