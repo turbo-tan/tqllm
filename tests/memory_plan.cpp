@@ -1192,6 +1192,19 @@ int main() {
         check(keep_dfl < p_long.keep && keep_dfl + arena_dec + drafter_b <= 3243 * kMiB &&
                   3243 * kMiB > keep_dfl + 768 * kMiB,
               "3090 UD-IQ4_XS 140K keeps batched DFlash2 and draft head at 3,243 MiB free after 256 banks");
+        // Regression: on a 24 GB card with ~780 MiB held by a display server (19,268 MiB free without banks),
+        // size_banks(p_long.keep) leaves 2,628 MiB free after 256 banks, below keep_dfl + arena_dec + drafter_b
+        // (2,874 MiB), which drops batched DFlash2. dflash_bank_keep_bytes reserves the full DFlash2 floor up front.
+        const size_t bank_keep_dfl = dflash_bank_keep_bytes(p_long.keep, keep_dfl, arena_dec, drafter_b, false);
+        const size_t d_slots = (19268 * kMiB - bank_keep_dfl) / slot_ud;
+        check(bank_keep_dfl == keep_dfl + arena_dec + drafter_b &&
+                  batched_dflash_fits_after_banks(19268 * kMiB - d_slots * slot_ud, keep_dfl, arena_dec, drafter_b) &&
+                  !batched_dflash_fits_after_banks(19268 * kMiB - 256 * slot_ud, keep_dfl, arena_dec, drafter_b) &&
+                  dflash_bank_keep_bytes(bank_keep_dfl + 128 * kMiB, keep_dfl, arena_dec, drafter_b, false) ==
+                      bank_keep_dfl + 128 * kMiB &&
+                  dflash_bank_keep_bytes(864 * kMiB, 864 * kMiB, arena_dec, drafter_b, true) == 864 * kMiB &&
+                  dflash_bank_keep_bytes(p_long.keep, SIZE_MAX - 10, arena_dec, drafter_b, false) == SIZE_MAX,
+              "dflash_bank_keep_bytes reserves batched DFlash2 floor so display-server VRAM sheds a few slots instead of dropping DFlash2");
 
         // Regression: warm reuse of an already-allocated 129K slot (own_have=129121) only checks incremental growth,
         // so 627 MiB free does not shrink banks on warm TTFT probes.

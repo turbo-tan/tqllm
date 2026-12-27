@@ -1070,13 +1070,20 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                   }
               }
           };
-          size_banks(need);
+          const bool multi_dfl = slots_.size() > 1 && f.drafter;
+          // Reserve the batched DFlash2 floor up front so a few hundred MiB held by a display server sheds
+          // slots instead of filling banks to 256 and immediately dropping batched DFlash2 below.
+          const size_t keep_dfl_base = multi_dfl
+              ? (run.small_card ? need : tqllm::flashnext::dflash_check_keep_bytes(need, mrun.pool_headroom))
+              : need;
+          const size_t bank_keep = multi_dfl
+              ? tqllm::flashnext::dflash_bank_keep_bytes(need, keep_dfl_base, f.arena_decode, f.drafter->device_bytes(), run.small_card)
+              : need;
+          size_banks(bank_keep);
           require(nslots <= tqllm::flashnext::np_max(false, f.slots, c.experts),
                   "Flash-Next serves up to --np 16 unless every expert is resident (slots=" + std::to_string(c.experts) + " in the manifest)");
-          if (slots_.size() > 1 && f.drafter) {
+          if (multi_dfl) {
               const int min_slots = tqllm::flashnext::dflash_multi_verify_slots(int(slots_.size()), c.topk, f.slots >= c.experts);
-              // A small card's keep holds no pool headroom; elsewhere it is taken out, the arena and the drafter are added below.
-              const size_t keep_dfl_base = run.small_card ? need : tqllm::flashnext::dflash_check_keep_bytes(need, mrun.pool_headroom);
               int keep_dfl = (f.slots >= min_slots &&
                               tqllm::flashnext::batched_dflash_fits_after_banks(
                                   tqllm::device_free_bytes(), keep_dfl_base, f.arena_decode, f.drafter->device_bytes(), run.small_card)) ? 1 : 0;

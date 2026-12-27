@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <vector>
 
 namespace tqllm::flashnext {
@@ -73,6 +74,20 @@ inline bool batched_dflash_fits_after_banks(size_t free_after_banks, size_t keep
                                             bool small_card = false) {
     if (small_card) return free_after_banks >= keep_need;
     return free_after_banks >= keep_need + arena_decode_bytes + drafter_bytes;
+}
+
+// Keep budget for initial size_banks() when multi-slot DFlash2 is loaded: reserves at least the
+// batched_dflash_fits_after_banks() floor (saturating on overflow) so bank sizing sheds a few slots
+// instead of over-allocating resident banks and dropping batched DFlash2 when a display server holds
+// a few hundred MiB. Small cards already include kSmallCardDflashKeepBytes in auto_keep.
+inline size_t dflash_bank_keep_bytes(size_t auto_keep, size_t keep_dfl_base,
+                                     size_t arena_decode_bytes, size_t drafter_bytes,
+                                     bool small_card = false) noexcept {
+    if (small_card) return auto_keep;
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    const size_t dfl_extra = arena_decode_bytes > kMax - drafter_bytes ? kMax : arena_decode_bytes + drafter_bytes;
+    const size_t dfl_req = keep_dfl_base > kMax - dfl_extra ? kMax : keep_dfl_base + dfl_extra;
+    return std::max(auto_keep, dfl_req);
 }
 
 // --split layer: every rank must agree before loading or keeping batched DFlash2, so block sizes never diverge.
