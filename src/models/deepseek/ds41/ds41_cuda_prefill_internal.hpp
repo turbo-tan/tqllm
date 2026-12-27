@@ -19,6 +19,37 @@ struct ScopedInputHalf {
     ~ScopedInputHalf() { ptr = saved_ptr; elems = saved_elems; }
 };
 
+struct ScopedPfView {
+    Ds41PrefillWork &pf;
+    float *saved_h;
+    float *saved_pre;
+    int *saved_tk_counts;
+    int *saved_tk_ids;
+    uint8_t *saved_cand;
+    ScopedPfView(Ds41PrefillWork &w, int off, int hc, int H, int idx_topk, bool shift_idx)
+        : pf(w), saved_h(w.h), saved_pre(w.pre), saved_tk_counts(w.topk_counts),
+          saved_tk_ids(w.topk_ids), saved_cand(w.cand) {
+        if (off > 0) {
+            pf.h += size_t(off) * size_t(hc) * size_t(H);
+            pf.pre += size_t(off) * size_t(hc);
+            if (shift_idx) {
+                if (pf.topk_counts) pf.topk_counts += size_t(off);
+                if (pf.topk_ids) pf.topk_ids += size_t(off) * size_t(idx_topk);
+                if (pf.cand) pf.cand += size_t(off) * size_t(pf.cand_stride);
+            }
+        }
+    }
+    ~ScopedPfView() {
+        pf.h = saved_h;
+        pf.pre = saved_pre;
+        pf.topk_counts = saved_tk_counts;
+        pf.topk_ids = saved_tk_ids;
+        pf.cand = saved_cand;
+    }
+    ScopedPfView(const ScopedPfView &) = delete;
+    ScopedPfView &operator=(const ScopedPfView &) = delete;
+};
+
 struct Ds41SuperSubProf {
     double super_h2d_ms = 0.0;
     double engram_ms = 0.0;
@@ -100,6 +131,10 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
                                int attn_chunk, Ds41PrefillWork &pf, Ds41SuperSubProf *sub_prof = nullptr,
                                Ds41CkvF16Cache *ckv_f16 = nullptr,
                                const Ds41AttnLayerCache *layer_cache = nullptr);
+void run_prefill_attn_kv_only(Ds41Cuda &e, const Ds41Layer &w, int l, int local_layer, int wpos, int n,
+                              int attn_chunk, Ds41PrefillWork &pf, int write_swa_from, bool write_compress,
+                              Ds41SuperSubProf *sub_prof = nullptr,
+                              const Ds41AttnLayerCache *layer_cache = nullptr);
 void run_prefill_float_moe_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int wpos, int n, Ds41PrefillWork &pf);
 void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int n, int attn_chunk,
                                         Ds41PrefillWork &pf);

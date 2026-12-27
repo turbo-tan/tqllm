@@ -126,7 +126,7 @@ __device__ __forceinline__ void xw_out_body(const XwList& L, Out* __restrict__ y
 [[maybe_unused]] static __global__ void xw_out_f32(XwList L, float* __restrict__ y, int ldy) { xw_out_body(L, y, ldy); }
 
 // ---------------------------------------------------------------------------------------------------------
-// gemv: a persistent grid walks the items (XwGeom: WK k-split warps x WNT tiles, PF slices in flight).
+// gemv: a persistent grid walks the items (XwGeom: WK k-split warps x WNT tiles, up to PF slices in flight).
 // NB = batch halves of 8 columns (1: n <= 8, 2: n <= 16); every half gets its own mma on the same decoded tile.
 
 // mma.m16n8k16 with the decoded tile as A (16 output columns x 16 k) and the batch as B (16 k x 8
@@ -163,11 +163,19 @@ __device__ __forceinline__ int xw_part_rows(const List& L, const Part&) { return
 template <class List, class Part>
 __device__ __forceinline__ int xw_part_kparts(const List& L, const Part&) { return L.kparts; }
 
+// Prefetch ring depth for xw_item: wide codecs (K5 / K6, u32words >= 40, 5..6 warp loads per slice) hold
+// 20..24 prefetch registers at PF = 4, pushing K6 past 128 regs (1 block/SM) and spilling K5 NB = 2 to stack.
+// PF = 2 keeps both K5 and K6 within 128 registers (2 blocks/SM, zero spill) with the same FOLD = 2 cadence.
+template <class Codec>
+__host__ __device__ constexpr int xw_gemv_pf() { return Codec::u32words >= 40 ? 2 : XwGeom::PF; }
+
 // One item (part, column group, k part): P_part[kp][t][group columns]. `smem` is the block's stage: the dynamic
 // shared memory for the dense lists, which starts after the MoE kernel's compact list copy.
 template <class Codec, int NB, class List>
 __device__ __forceinline__ void xw_item(const List& L, int item, uint32_t* xw_smem) {
     using G = XwGeom;
+    constexpr int PF = xw_gemv_pf<Codec>();
+    static_assert(PF % G::FOLD == 0, "xw_gemv_pf must be a multiple of XwGeom::FOLD");
     constexpr bool PACKED = Codec::packed_wnt(G::WNT);
     constexpr int TWORDS = Codec::u32words;
     constexpr int LOADS = Codec::loads(G::WNT);
@@ -205,9 +213,9 @@ __device__ __forceinline__ void xw_item(const List& L, int item, uint32_t* xw_sm
             return __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE);
     };
 
-    uint32_t pf[G::PF][LOADS];
+    uint32_t pf[PF][LOADS];
     #pragma unroll
-    for (int d = 0; d < G::PF; ++d)
+    for (int d = 0; d < PF; ++d)
         if (d < myn) {
             #pragma unroll
             for (int l = 0; l < LOADS; ++l) pf[d][l] = ld_b(d, l);
@@ -250,9 +258,9 @@ __device__ __forceinline__ void xw_item(const List& L, int item, uint32_t* xw_sm
             acc[t][h][0] = acc[t][h][1] = make_float2(0.f, 0.f);
         }
 
-    for (int ib = 0; ib < myn; ib += G::PF) {
+    for (int ib = 0; ib < myn; ib += PF) {
         #pragma unroll
-        for (int d = 0; d < G::PF; ++d) {
+        for (int d = 0; d < PF; ++d) {
             const int i = ib + d;
             if (i >= myn) break;
             uint32_t bw[LOADS];
@@ -264,9 +272,9 @@ __device__ __forceinline__ void xw_item(const List& L, int item, uint32_t* xw_sm
                 alo[h] = r_ok[h] ? As[h][i * 8] : 0u;
                 ahi[h] = r_ok[h] ? As[h][i * 8 + 4] : 0u;
             }
-            if (i + G::PF < myn) {
+            if (i + PF < myn) {
                 #pragma unroll
-                for (int l = 0; l < LOADS; ++l) pf[d][l] = ld_b(i + G::PF, l);
+                for (int l = 0; l < LOADS; ++l) pf[d][l] = ld_b(i + PF, l);
             }
             #pragma unroll
             for (int t = 0; t < G::WNT; ++t) {
@@ -323,12 +331,11 @@ __device__ __forceinline__ void xw_item(const List& L, int item, uint32_t* xw_sm
 }
 
 // Persistent: a resident grid walks the items, so block start-up and drain are paid once per launch.
-// Blocks per SM the compiler is asked for: a 256-thread block at K5 / K6 holds 145-161 registers, which is the whole
-// register file, so one block per SM runs the dense stage. Asking for two caps it at 128 and the K5 decode fits that
-// (no spill; cold 6144x6144 K5 57.6 / 59.0 / 64.1 us against 67.7 / 77.5 / 80.6 at n = 1 / 4 / 8, +17-24 %), while the
-// K6 decode spills to stack and loses 2-4 %, so the bound follows the codec's words per tile.
+// Blocks per SM the compiler is asked for: with PF = 2 and 3-word K5/K6 extraction, all mul1 codecs through
+// K6 (u32words <= 48) fit in <= 128 registers on both NB = 1 and NB = 2 (zero stack spills on sm_80/86/89/120),
+// running 2 blocks/SM (16 warps/SM) instead of 1.
 template <class Codec>
-constexpr int xw_gemv_min_blocks() { return Codec::u32words <= 40 ? 2 : 1; }
+constexpr int xw_gemv_min_blocks() { return Codec::u32words <= 48 ? 2 : 1; }
 
 template <class Codec, int NB>
 __global__ __launch_bounds__(XwGeom::THREADS, xw_gemv_min_blocks<Codec>()) void xw_gemv(XwList L) {

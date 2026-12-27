@@ -128,10 +128,12 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
         // explicit --kv / -ub / --gemm-rows / --context is never overridden. -fitl off refuses them instead.
         if (const std::string lossy = fit_result_changes(asked, {opt.kv_format(), en->context(), long(opt.ubatch), long(opt.gemm_rows)});
             !lossy.empty()) {
-            if (!opt.fit_lossy)
+            if (!opt.fit_lossy || opt.exact_strict)
                 throw std::runtime_error("does not fit as asked (" + std::to_string(slots) + " slot(s), context " + std::to_string(asked.ctx) +
                                          " per slot, KV " + asked.kv + "): it would need " + lossy +
-                                         ". Ask for that explicitly (--kv, -ub, --gemm-rows), use fewer slots (--np) or a smaller --context, or drop -fitl off");
+                                         (opt.exact_strict
+                                              ? " (refused by --exact strict). Use fewer slots (--np), a smaller --context, or --exact on / --exact off"
+                                              : ". Ask for that explicitly (--kv, -ub, --gemm-rows), use fewer slots (--np) or a smaller --context, or drop -fitl off"));
             note = "to fit " + std::to_string(slots) + " slot(s) x " + std::to_string(asked.ctx) + " in GPU memory: " + lossy;
             if (opt.exact) {
                 note = "exact on: " + note;
@@ -345,7 +347,7 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
             case 3: if (!user_pf) { opt.ubatch = 512; what = "prefill buffers 512"; applied = true; } break;
             // q4 K + trellis 2-bit V: lowest KLD of the compact caches at 64K-200K (results/20261006_kv_longctx_kld)
             // below sm_80 only the BF16 cache has attention kernels
-            case 4: if (!user_kv && !tqllm_dev::attn_volta()) { opt.kv = "q4/tcq2"; what = "KV cache q4/tcq2"; applied = true; } break;
+            case 4: if (!user_kv && !opt.exact_strict && !tqllm_dev::attn_volta()) { opt.kv = "q4/tcq2"; what = "KV cache q4/tcq2"; applied = true; } break;
             case 5: if (!opt.gemm_rows) { opt.gemm_rows = 2048; what = "prefill FP16 weight blocks of 2048 rows"; applied = true; } break;
             case 6:  // KV tail to host memory (exact; decode reads it over PCIe) before giving up context
             case 7:  // refine while each step frees memory (the per-token estimate undershoots: buffers grow with the tail)

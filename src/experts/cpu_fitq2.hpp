@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <utility>
 #include <vector>
 
 namespace tqllm { namespace cpu {
@@ -33,7 +34,9 @@ struct Fitq2BandScratch {
     std::vector<float> dn_fp32;  // Reused for Stage 1 K-slice up partials, then Stage 3 K-slice down partials
     std::vector<int> uniq_toks;
     std::vector<int> tok_idx;
-    std::vector<int> fused_idx, par_idx, order, par_off;
+    std::vector<int> fused_idx, par_idx, order, par_off, par_nts;
+    std::vector<int> chunks, dn_slot_off, split_idx;
+    std::vector<std::pair<int, int>> tasks;
 };
 
 struct Fitq2ExpertGroup {
@@ -107,6 +110,12 @@ void fitq2_matmul_bands_scalar(const Fitq2SlotView & w, const Fitq2ActBlock * ac
 // predicted makespan with a contiguity penalty per extra split (pure planner helper).
 int fitq2_pick_chunks(int n_units, int ne, int eff_threads, bool hetero = false, int max_chunks = 0) noexcept;
 
+// Choose per-expert chunk counts `out_chunks[0..ne-1]` for `n_units` units across `eff_threads` cores
+// (greedy makespan minimization for heterogeneous `nts` with `ne < eff_threads`, falling back to
+// `fitq2_pick_chunks` when uniform or `ne >= eff_threads`). Returns total tasks `sum(out_chunks)`.
+int fitq2_plan_prop_chunks(const int * nts, int ne, int n_units, int eff_threads,
+                           int max_chunks, int * out_chunks) noexcept;
+
 // Pure planner helper returning how many experts (0, eff_threads, or ne) run in the 0-barrier
 // per-expert fused wave; the remaining (ne - fused) experts go to the K-sliced / band-parallel tail.
 // `wave_max_nt` is the max `nt` among the `min(ne, eff_threads)` lightest experts (equals `max_nt`
@@ -115,8 +124,9 @@ int fitq2_plan_fused_experts(int ne, int min_nt, int max_nt, int wave_max_nt, in
                              bool fast_2mat_fq3p5, int f_blks) noexcept;
 
 // Full FITQ 2.0 MoE expert-batch executor used by HostTierCpuExec (balanced fused, contiguous K-sliced,
-// and band-parallel dispatch; bit-deterministic across repeated runs at fixed `(ne, eff_threads)`, and
-// matching 1t bit-for-bit on fused/band paths or within <= 1 BF16 ULP under K-slice FP32 reassociation).
+// and band-parallel dispatch; bit-deterministic across repeated runs at fixed `(ne, eff_threads)`,
+// matching 1t bit-for-bit on fused/band/scalar paths and within FP32 K-slice reassociation error,
+// typically <= 1 BF16 ULP, under AVX2 K-slicing).
 void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat, int hidden, int ff,
                         bool has_gate, int eff_threads, const float * x_f32,
                         Fitq2Act128Fn act128, float act_param, Fitq2StoreBf16Fn store_bf16,

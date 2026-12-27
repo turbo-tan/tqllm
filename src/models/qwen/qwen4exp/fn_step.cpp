@@ -919,6 +919,8 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
 
 void DecodeModel::step_outer(const std::vector<std::vector<int>> & chunks, const std::function<void(size_t, const Device<float> &)> & done) {
     require(!chunks.empty() && !loop_on() && g_arena && !spec && !cp.rt.hot_map && !cp.run.split && !(cap_layers && cap_out), "layer-outer prefill: unsupported setup");
+    // Shrink Group 1's res_keep before Group 2+ prep so it does not stack on top of k.wide + de + k.wide_b.
+    if (res_keep && res_keep->count > size_t(64) * width) { PersistentAlloc keep; res_keep.reset(); res_keep = std::make_unique<Device<float>>(size_t(64) * width); }
     const int sub = std::max(16, cp.rt.sub_req > 0 ? std::min(cp.run.tune.sub, cp.rt.sub_req) : cp.run.tune.sub);
     struct Chunk { int n = 0, pos = 0; bool bf16 = false; std::unique_ptr<Device<float>> wide, ple; std::unique_ptr<Device<__nv_bfloat16>> wide_b; };
     std::vector<Chunk> ck_(chunks.size());
@@ -930,18 +932,20 @@ void DecodeModel::step_outer(const std::vector<std::vector<int>> & chunks, const
         HostPrep prep = take_prep(tokens);  // the first chunk's started ahead (spec_begin), the others' made here
         spec_pos0 = position; spec_n = k.n; spec_hist0 = prep.hist0;
         PersistentAlloc keep;
-        Device<float> de(size_t(k.n) * h);
-        if (prep.embedding.empty() && cp.gpu_embd() && img_rows.empty() && !keep_embeddings) {
-            Device<int> d_toks(size_t(k.n));
-            d_toks.put(tokens);
-            tqllm_cuda::fn_gather_embd_rows_f32(cp.gpu_embd_type(), cp.gpu_embd(), d_toks.p, de.p, h, k.n, cp.gpu_embd_vocab(), nullptr);
-        } else {
-            tqllm::flashnext::fill_prompt_rows(prep.embedding, keep_embeddings ? prompt_emb.p.get() + size_t(position) * h : nullptr, [&] {
-                return cp.file("token_embd.weight").gather_rows("token_embd.weight", std::vector<uint64_t>(tokens.begin(), tokens.end())); });
-            de.put(prep.embedding);
-        }
         k.wide = std::make_unique<Device<float>>(size_t(width) * k.n);
-        tqllm_cuda::hc_init(de.p, k.wide->p, h, c.hc, k.n, nullptr);
+        {
+            Device<float> de(size_t(k.n) * h);
+            if (prep.embedding.empty() && cp.gpu_embd() && img_rows.empty() && !keep_embeddings) {
+                Device<int> d_toks(size_t(k.n));
+                d_toks.put(tokens);
+                tqllm_cuda::fn_gather_embd_rows_f32(cp.gpu_embd_type(), cp.gpu_embd(), d_toks.p, de.p, h, k.n, cp.gpu_embd_vocab(), nullptr);
+            } else {
+                tqllm::flashnext::fill_prompt_rows(prep.embedding, keep_embeddings ? prompt_emb.p.get() + size_t(position) * h : nullptr, [&] {
+                    return cp.file("token_embd.weight").gather_rows("token_embd.weight", std::vector<uint64_t>(tokens.begin(), tokens.end())); });
+                de.put(prep.embedding);
+            }
+            tqllm_cuda::hc_init(de.p, k.wide->p, h, c.hc, k.n, nullptr);
+        }
         k.ple = std::make_unique<Device<float>>(prep.ple.size()); k.ple->put(prep.ple);
         k.bf16 = prefill_wide_bf16(std::min(sub, k.n));
         if (k.bf16) {

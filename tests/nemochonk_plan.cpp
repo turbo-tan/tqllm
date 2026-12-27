@@ -1911,6 +1911,44 @@ int main() {
         check_reject(100, 0, 2, 64, "mxfp4_row_slice: rejects unaligned rows");
     }
 
+    {
+        // Deterministic super-window Pass-B wave interleaving (#574).
+        check(nemochonk_plan_super_pass_b_waves(0, 4, 13) ==
+                  std::vector<uint8_t>({0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1}),
+              "super_pass_b_waves: n_pre=0 spreads 13 RAM waves evenly before 4 NVMe waves");
+        check(nemochonk_plan_super_pass_b_waves(2, 6, 8) ==
+                  std::vector<uint8_t>({1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1}),
+              "super_pass_b_waves: n_pre=2 drains both pre-waves then spreads RAM across 4 remaining NVMe waves");
+        check(nemochonk_plan_super_pass_b_waves(1, 4, 7) ==
+                  std::vector<uint8_t>({0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1}),
+              "super_pass_b_waves: n_pre=1 leads with 1 RAM wave for waves.begin() overlap");
+        check(nemochonk_plan_super_pass_b_waves(1, 3, 0) == std::vector<uint8_t>({1, 1, 1}),
+              "super_pass_b_waves: n_scr=0 emits only NVMe waves");
+        check(nemochonk_plan_super_pass_b_waves(2, 2, 3) == std::vector<uint8_t>({1, 0, 0, 0, 1}),
+              "super_pass_b_waves: n_rem=0, n_pre=2 places RAM waves between pre-wave 0 and 1");
+        check(nemochonk_plan_super_pass_b_waves(1, 1, 3) == std::vector<uint8_t>({0, 0, 0, 1}),
+              "super_pass_b_waves: n_rem=0, n_pre=1 places RAM waves before pre-wave 0");
+        check(nemochonk_plan_super_pass_b_waves(5, 2, 1) == std::vector<uint8_t>({1, 0, 1}),
+              "super_pass_b_waves: clamps n_pre > n_nvme cleanly");
+    }
+
+    {
+        // Deterministic deferred async promotion byte budget + max_promotes clamp (#594).
+        constexpr size_t slot = 8u << 20;
+        check(nemochonk_deferred_async_promote_bytes(false, false, true, slot, 0) == 1u &&
+                  nemochonk_deferred_async_promote_bytes(false, false, true, slot, 1) == 1u &&
+                  nemochonk_deferred_async_promote_bytes(true, false, true, 0u, 1) == 1u,
+              "deferred_async_promote_bytes: single-GPU or zero slot returns 1");
+        check(nemochonk_deferred_async_promote_bytes(true, true, true, slot, 0) == slot &&
+                  nemochonk_deferred_async_promote_bytes(true, false, true, slot, 0) == 3u * slot &&
+                  nemochonk_deferred_async_promote_bytes(true, false, false, slot, 0) == 2u * slot,
+              "deferred_async_promote_bytes: multi-GPU peer caps (1/3/2 slots)");
+        check(nemochonk_deferred_async_promote_bytes(true, false, true, slot, 1) == slot &&
+                  nemochonk_deferred_async_promote_bytes(true, false, true, slot, 2) == 2u * slot &&
+                  nemochonk_deferred_async_promote_bytes(true, false, false, slot, 5) == 2u * slot,
+              "deferred_async_promote_bytes: max_promotes > 0 clamps peer byte budget");
+    }
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;

@@ -24,7 +24,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +36,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace tqllm;
@@ -903,7 +906,9 @@ void test_fitq2_nemochonk_end_to_end() {
     // 6. HostTier + CPU-lane FITQ2 `cpu_x_ev` graph capture/replay parity with changing latent inputs.
     if (tqllm::cpu::fitq2_cpu_fast() && tqllm::HostTierCpuExec::default_threads() > 0) {
         constexpr int Vh = 128, Dh = 256, Sh = 3, nhh = 2, hdh = 128, ihh = 2, idh = 16, itkh = 4;
-        static constexpr int n_exph = 32, k_usedh = 2, lh = 512, ff_exph = 2048, ff_shh = 256;
+        // L=1024, F=2048, K=3 crosses FITQ2 v2_decode_splits(2048, 1024, n*K, 1) between subset waves (<=8 -> 2)
+        // and full n=4 verify (12 -> 1), while n_exph=48 enables 1-chunk HostTier eviction-pressure testing.
+        static constexpr int n_exph = 48, k_usedh = 3, lh = 1024, ff_exph = 2048, ff_shh = 256;
         GgufFile gh;
         gh.kv["general.architecture"].str = "nemochonk";
         gh.kv["nemochonk.block_count"].num = 2.0;
@@ -1068,6 +1073,272 @@ void test_fitq2_nemochonk_end_to_end() {
             CHK(hstats.hits > 0u && hlgs.replays >= 6u);
             std::printf("  HostTier CPU-lane FITQ2 `cpu_x_ev` replay parity: EXACT (ht_hits=%llu, lg_replays=%llu)\n",
                         (unsigned long long)hstats.hits, (unsigned long long)hlgs.replays);
+        }
+
+        // 7 & 8. Issue #574: delayed storage reads must produce bit-identical CPU/GPU split, HostTier
+        //        residency, verify/step logits, and super-window outputs regardless of read arrival order.
+        {
+            auto make_delayed_gguf = [&](int delay_parity, std::shared_ptr<std::atomic<uint64_t>> reads_ctr) {
+                GgufFile gd = gh;
+                for (int b = 0; b < 2; ++b) {
+                    const std::string pl = "blk." + std::to_string(b) + ".";
+                    for (const std::string suf : {"ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+                        auto & t = gd.tensors.at(pl + suf);
+                        auto orig_read = t.read_slice_body;
+                        t.read_slice_body = [orig_read, delay_parity, reads_ctr](uint64_t e, char * dst, size_t dst_b, bool drop) {
+                            if (delay_parity >= 0 && int(e & 1u) == delay_parity) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(6));
+                            }
+                            if (reads_ctr) reads_ctr->fetch_add(1u, std::memory_order_relaxed);
+                            orig_read(e, dst, dst_b, drop);
+                        };
+                    }
+                }
+                return gd;
+            };
+            struct DetRun {
+                std::vector<float> logits;
+                std::vector<float> ver_logits;
+                std::vector<uint32_t> tokens;
+                std::vector<uint8_t> tier_res;
+                uint64_t miss_copy_bytes = 0;
+                uint64_t disk_reads = 0;
+                uint64_t evictions = 0;
+            };
+            auto check_det_trio = [&](const char * label, const auto & run_fn, uint64_t min_reads,
+                                      bool expect_gpu_bytes, bool expect_evictions = false) -> bool {
+                bool ok0 = false, ok1 = false, ok2 = false;
+                const DetRun r_fast = run_fn(-1, ok0);
+                if (!ok0) {
+                    std::printf("  HostTier delayed-read determinism (%s): skipped (host tier could not attach)\n", label);
+                    return false;
+                }
+                const DetRun r_even = run_fn(0, ok1);
+                const DetRun r_odd  = run_fn(1, ok2);
+                CHK(ok1 && ok2);
+                CHK(r_fast.disk_reads >= min_reads && r_even.disk_reads >= min_reads && r_odd.disk_reads >= min_reads);
+                if (expect_gpu_bytes) CHK(r_fast.miss_copy_bytes > 0u);
+                if (expect_evictions) CHK(r_fast.evictions > 0u && r_even.evictions > 0u && r_odd.evictions > 0u);
+                const auto m_fe = compare_vecs(r_fast.logits, r_even.logits);
+                const auto m_fo = compare_vecs(r_fast.logits, r_odd.logits);
+                const auto m_eo = compare_vecs(r_even.logits, r_odd.logits);
+                double ver_max = 0.0;
+                if (!r_fast.ver_logits.empty()) {
+                    ver_max = std::max({compare_vecs(r_fast.ver_logits, r_even.ver_logits).max_abs,
+                                        compare_vecs(r_fast.ver_logits, r_odd.ver_logits).max_abs,
+                                        compare_vecs(r_even.ver_logits, r_odd.ver_logits).max_abs});
+                }
+                std::printf("  HostTier delayed-read determinism (%s): reads=%llu/%llu/%llu gpu_bytes=%llu/%llu/%llu "
+                            "evict=%llu/%llu/%llu max_abs(f-e=%.6g, f-o=%.6g, e-o=%.6g, ver=%.6g)\n",
+                            label,
+                            (unsigned long long)r_fast.disk_reads, (unsigned long long)r_even.disk_reads,
+                            (unsigned long long)r_odd.disk_reads,
+                            (unsigned long long)r_fast.miss_copy_bytes, (unsigned long long)r_even.miss_copy_bytes,
+                            (unsigned long long)r_odd.miss_copy_bytes,
+                            (unsigned long long)r_fast.evictions, (unsigned long long)r_even.evictions,
+                            (unsigned long long)r_odd.evictions,
+                            m_fe.max_abs, m_fo.max_abs, m_eo.max_abs, ver_max);
+                std::fflush(stdout);
+                CHK(r_fast.miss_copy_bytes == r_even.miss_copy_bytes && r_fast.miss_copy_bytes == r_odd.miss_copy_bytes);
+                CHK(r_fast.tokens == r_even.tokens && r_fast.tokens == r_odd.tokens);
+                CHK(r_fast.tier_res == r_even.tier_res && r_fast.tier_res == r_odd.tier_res);
+                CHK(m_fe.max_abs == 0.0 && m_fo.max_abs == 0.0 && m_eo.max_abs == 0.0 && ver_max == 0.0);
+                return true;
+            };
+            auto snapshot_tier_res = [&](const NemoChonkCuda & eng) {
+                std::vector<uint8_t> res(size_t(2 * n_exph), 0u);
+                for (int mi = 0; mi < 2; ++mi) {
+                    for (int e = 0; e < n_exph; ++e)
+                        res[size_t(mi * n_exph + e)] = (eng.host_tier->peek(mi, e) >= 0) ? 1u : 0u;
+                }
+                return res;
+            };
+
+            const std::vector<uint32_t> hp = {5, 19, 37, 61, 83, 107};
+            const uint32_t ver_ids[4] = {13, 29, 47, 71};
+            // 7a. Decode/verify with GPU scratch vs CPU-only (capturing verify(4) logits immediately + post-step logits).
+            for (const bool with_scratch : {true, false}) {
+                auto run_dec = [&](int delay_parity, bool & ok_out) -> DetRun {
+                    DetRun r{};
+                    auto ctr = std::make_shared<std::atomic<uint64_t>>(0u);
+                    GgufFile gd = make_delayed_gguf(delay_parity, ctr);
+                    NemoChonkCuda eng(gd, cfgh, 128, {0, 2}, nullptr, ht_bud, size_t(64) << 20, nullptr, 0, false, false);
+                    eng.set_decode_graphs_disabled(true);
+                    eng.fit_host_tier();
+                    ok_out = eng.host_tier_enabled_in_bank && eng.cpu_exec && eng.cpu_lane_active(0);
+                    if (!ok_out) return r;
+                    const size_t slot_b = planh.moe_slot_bytes[0];
+                    if (with_scratch) {
+                        (void)eng.bank->init_transient_scratch(8, slot_b);
+                        eng.pcie_h2d_gbps = 13.4;
+                        eng.host_ddr_gbps = 50.0;
+                        for (auto & c : eng.moe_cpu_cost) c = {0.22, 0.04, 4};
+                    } else {
+                        (void)eng.bank->init_transient_scratch(0, 0);
+                        eng.pcie_h2d_gbps = 4.0;
+                        eng.host_ddr_gbps = 64.0;
+                        for (auto & c : eng.moe_cpu_cost) c = {0.001, 0.001, 4};
+                    }
+                    CHK(eng.prefill_state(hp, 0));
+                    for (int mi = 0; mi < 2; ++mi)
+                        for (int e = 0; e < n_exph; ++e) eng.host_tier->discard(mi, e);
+                    const uint64_t bytes_before = eng.bank->stats().miss_copy_bytes;
+                    ctr->store(0u, std::memory_order_relaxed);
+                    uint32_t ver_out[4] = {};
+                    eng.verify(ver_ids, 4, uint32_t(hp.size()), ver_out);
+                    r.ver_logits = download_logits(eng, 4);
+                    eng.commit(2);
+                    const uint32_t step_tok = eng.step(91, uint32_t(hp.size()) + 2u, true, nullptr);
+                    r.logits = download_logits(eng);
+                    r.tokens = {ver_out[0], ver_out[1], ver_out[2], ver_out[3], step_tok};
+                    r.tier_res = snapshot_tier_res(eng);
+                    r.miss_copy_bytes = eng.bank->stats().miss_copy_bytes - bytes_before;
+                    r.disk_reads = ctr->load(std::memory_order_relaxed);
+                    return r;
+                };
+                if (!check_det_trio(with_scratch ? "decode/scratch=1" : "decode/scratch=0", run_dec, 4u, with_scratch))
+                    break;
+            }
+
+            // 7b. Constrained-HostTier eviction-pressure test (20 active blocks across 96 experts + W-TinyLFU
+            //     window + GPU scratch): proves canonical GPU wave submission preserves HostTier LRU order,
+            //     evictions, residency, and logits across multi-round verify/step under opposite arrival orders.
+            {
+                auto run_evict = [&](int delay_parity, bool & ok_out) -> DetRun {
+                    DetRun r{};
+                    auto ctr = std::make_shared<std::atomic<uint64_t>>(0u);
+                    GgufFile gd = make_delayed_gguf(delay_parity, ctr);
+                    NemoChonkCuda eng(gd, cfgh, 128, {0, 2}, nullptr, ht_bud, size_t(64) << 20, nullptr, 0, false, false);
+                    eng.set_decode_graphs_disabled(true);
+                    eng.fit_host_tier();
+                    ok_out = eng.host_tier_enabled_in_bank && eng.cpu_exec && eng.cpu_lane_active(0);
+                    if (!ok_out) return r;
+                    const size_t slot_b = planh.moe_slot_bytes[0];
+                    // Rebind chunk 0 into a 20-block HostExpertTier (2-block W-TinyLFU window + 18-block Main)
+                    // while keeping ownership in `eng.host_tier_chunks` for clean destructor release.
+                    eng.detach_host_tier_from_bank("test eviction pressure");
+                    for (int k = eng.host_tier->chunks() - 1; k >= 1; --k) {
+                        if (eng.host_tier->attached(k)) eng.free_host_tier_chunk(k, eng.host_tier->detach(k));
+                    }
+                    char * chunk0 = eng.host_tier->detach(0);
+                    CHK(chunk0 != nullptr);
+                    auto load_delayed = [gd, slot_b](int mi, int e, char * dst) {
+                        const std::string pl = "blk." + std::to_string(mi) + ".";
+                        const auto & tu = gd.tensors.at(pl + "ffn_up_exps.weight");
+                        const auto & td = gd.tensors.at(pl + "ffn_down_exps.weight");
+                        const size_t ub = size_t(tu.bytes / uint64_t(n_exph));
+                        const size_t db = size_t(td.bytes / uint64_t(n_exph));
+                        CHK(ub + db == slot_b);
+                        tu.read_slice_body(uint64_t(e), dst, ub, false);
+                        td.read_slice_body(uint64_t(e), dst + ub, db, false);
+                    };
+                    eng.host_tier = std::make_unique<HostExpertTier>(
+                        2, n_exph, std::vector<size_t>{slot_b, slot_b}, nullptr, 0, std::move(load_delayed), 4,
+                        /*chunk_bytes=*/20u * slot_b, /*chunks=*/1);
+                    eng.host_tier->attach(0, chunk0);
+                    eng.host_tier->set_frequency_admission(true);
+                    eng.bank->set_host_tier(eng.host_tier.get(), /*prefetch=*/false);
+                    eng.host_tier_enabled_in_bank = true;
+                    (void)eng.bank->init_transient_scratch(8, slot_b);
+                    eng.pcie_h2d_gbps = 13.4;
+                    eng.host_ddr_gbps = 50.0;
+                    for (auto & c : eng.moe_cpu_cost) c = {0.22, 0.04, 4};
+                    CHK(eng.prefill_state(hp, 0));
+                    for (int mi = 0; mi < 2; ++mi)
+                        for (int e = 0; e < n_exph; ++e) eng.host_tier->discard(mi, e);
+                    const uint64_t bytes_before = eng.bank->stats().miss_copy_bytes;
+                    const uint64_t ev_before = eng.host_tier->index_stats().evictions;
+                    ctr->store(0u, std::memory_order_relaxed);
+                    uint32_t pos = uint32_t(hp.size());
+                    for (uint32_t round = 0; round < 5u; ++round) {
+                        const uint32_t v_ids[4] = {
+                            uint32_t((round * 19u + 7u) % uint32_t(Vh)),
+                            uint32_t((round * 23u + 31u) % uint32_t(Vh)),
+                            uint32_t((round * 29u + 53u) % uint32_t(Vh)),
+                            uint32_t((round * 37u + 79u) % uint32_t(Vh)),
+                        };
+                        uint32_t v_out[4] = {};
+                        eng.verify(v_ids, 4, pos, v_out);
+                        if (round == 4u) r.ver_logits = download_logits(eng, 4);
+                        eng.commit(2);
+                        pos += 2u;
+                        const uint32_t st = eng.step(uint32_t((round * 41u + 17u) % uint32_t(Vh)), pos++, true, nullptr);
+                        for (uint32_t t : v_out) r.tokens.push_back(t);
+                        r.tokens.push_back(st);
+                    }
+                    r.logits = download_logits(eng);
+                    r.tier_res = snapshot_tier_res(eng);
+                    r.miss_copy_bytes = eng.bank->stats().miss_copy_bytes - bytes_before;
+                    r.disk_reads = ctr->load(std::memory_order_relaxed);
+                    r.evictions = eng.host_tier->index_stats().evictions - ev_before;
+                    return r;
+                };
+                (void)check_det_trio("decode/evict-pressure", run_evict, 12u, /*expect_gpu_bytes=*/true,
+                                     /*expect_evictions=*/true);
+            }
+
+            // 8. Delayed storage reads during multi-sub-chunk super-window prefill (both warm bank with
+            //    Pass-A pre-waves + RAM/NVMe interleaving, and cold unbuilt bank bootstrap from scratch).
+            {
+                std::vector<uint32_t> sw_ids(96);
+                for (size_t i = 0; i < sw_ids.size(); ++i) sw_ids[i] = uint32_t((i * 37u + 13u) % uint32_t(Vh));
+                for (const bool cold_start : {false, true}) {
+                    auto run_sw = [&](int delay_parity, bool & ok_out) -> DetRun {
+                        DetRun r{};
+                        auto ctr = std::make_shared<std::atomic<uint64_t>>(0u);
+                        GgufFile gd = make_delayed_gguf(delay_parity, ctr);
+                        NemoChonkCuda eng(gd, cfgh, 128, {0, 2}, nullptr, ht_bud, size_t(64) << 20, nullptr, 0, false, true);
+                        eng.set_decode_graphs_disabled(true);
+                        eng.fit_host_tier();
+                        ok_out = eng.host_tier_enabled_in_bank && eng.cpu_exec && eng.cpu_lane_active(0);
+                        if (!ok_out) return r;
+                        const size_t slot_b = planh.moe_slot_bytes[0];
+                        (void)eng.bank->init_transient_scratch(4, slot_b);
+                        eng.host_tier_partial_ram = true;
+                        eng.host_tier_scan_bypass = true;
+                        eng.pcie_h2d_gbps = 13.4;
+                        eng.host_ddr_gbps = 50.0;
+                        for (auto & c : eng.moe_cpu_cost) c = {0.22, 0.04, 4};
+                        if (!cold_start) {
+                            CHK(eng.prefill_state(hp, 0));
+                            for (int mi = 0; mi < 2; ++mi) {
+                                for (int e = 0; e < n_exph; ++e) eng.host_tier->discard(mi, e);
+                                std::vector<int> ram_seed;
+                                for (int e = 0; e < n_exph && int(ram_seed.size()) < 6; ++e) {
+                                    if (!eng.bank->resident(mi, e)) ram_seed.push_back(e);
+                                }
+                                if (!ram_seed.empty()) {
+                                    eng.host_tier->ensure(mi, ram_seed, [] {});
+                                    eng.host_tier->unpin_all();
+                                }
+                            }
+                        } else {
+                            // Cold unbuilt bank (!b_ready): exercises set_deterministic(true), seed_lot, and warm_ram_lot.
+                            for (int mi = 0; mi < 2; ++mi) {
+                                std::vector<int> ram_seed = {0, 1, 2, 3, 4, 5};
+                                eng.host_tier->ensure(mi, ram_seed, [] {});
+                                eng.host_tier->unpin_all();
+                            }
+                        }
+                        const uint64_t bytes_before = eng.bank->stats().miss_copy_bytes;
+                        ctr->store(0u, std::memory_order_relaxed);
+                        // sys_target=4, anchor_target=8 splits W=96 into M=3 sub-chunks (4 + 4 + 88).
+                        const uint32_t next_tok = eng.prefill_super_window(
+                            sw_ids.data(), 0, int(sw_ids.size()),
+                            /*do_sample_all=*/true, /*need_logits_on_rank0=*/false,
+                            /*client=*/false, /*ingest_mtp=*/false,
+                            uint32_t(sw_ids.size()), /*cached_tokens=*/0u, 4u, 8u);
+                        r.logits = download_logits(eng);
+                        r.tokens = {next_tok};
+                        r.tier_res = snapshot_tier_res(eng);
+                        r.miss_copy_bytes = eng.bank->stats().miss_copy_bytes - bytes_before;
+                        r.disk_reads = ctr->load(std::memory_order_relaxed);
+                        return r;
+                    };
+                    if (!check_det_trio(cold_start ? "super-window/cold" : "super-window/warm", run_sw, 8u, true))
+                        break;
+                }
+            }
         }
     }
     std::printf("  nemochonk_fitq2 end-to-end OK\n");

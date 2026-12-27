@@ -287,6 +287,15 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     route_trace.open(debug_cstr("ds41_route_trace"),
                      {cfg.n_layer, cfg.n_experts, cfg.n_experts_used, lo, hi, cfg.hidden, cfg.ff_exp},
                      tp ? tp->rank() : -1);
+    cluster_route_trace_prefill = route_trace.prefill;
+    if (tp && tp->world() > 1) {
+        const int32_t mine_rt = cluster_route_trace_prefill ? 1 : 0;
+        std::vector<int32_t> all_rt(size_t(tp->world()), 0);
+        tp->ctl_all_gather(&mine_rt, all_rt.data(), sizeof mine_rt);
+        for (int32_t v : all_rt) {
+            if (v != 0) cluster_route_trace_prefill = true;
+        }
+    }
 }
 
 bool Ds41Cuda::drain_streams() noexcept {
@@ -294,11 +303,20 @@ bool Ds41Cuda::drain_streams() noexcept {
     const auto main = cudaStreamSynchronize(s());
     const auto side = mhc_stream ? cudaStreamSynchronize(mhc_stream.get()) : cudaSuccess;
     const auto miss = bank_miss_stream ? cudaStreamSynchronize(bank_miss_stream) : cudaSuccess;
+    const auto sh2d = (super_pf_work && super_pf_work->h2d_stream)
+                          ? cudaStreamSynchronize(super_pf_work->h2d_stream.get())
+                          : cudaSuccess;
+    const auto sd2h = (super_pf_work && super_pf_work->d2h_stream)
+                          ? cudaStreamSynchronize(super_pf_work->d2h_stream.get())
+                          : cudaSuccess;
     const bool drip = bank ? bank->quiesce_drip_noexcept() : true;
-    if (main == cudaSuccess && side == cudaSuccess && miss == cudaSuccess && drip) return true;
-    std::fprintf(stderr, "deepseek41: stream drain failed (main: %s, mHC: %s, miss: %s, drip: %s)\n",
+    if (main == cudaSuccess && side == cudaSuccess && miss == cudaSuccess &&
+        sh2d == cudaSuccess && sd2h == cudaSuccess && drip)
+        return true;
+    std::fprintf(stderr,
+                 "deepseek41: stream drain failed (main: %s, mHC: %s, miss: %s, super_h2d: %s, super_d2h: %s, drip: %s)\n",
                  cudaGetErrorString(main), cudaGetErrorString(side), cudaGetErrorString(miss),
-                 drip ? "ok" : "error");
+                 cudaGetErrorString(sh2d), cudaGetErrorString(sd2h), drip ? "ok" : "error");
     return false;
 }
 
@@ -539,12 +557,14 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         std::shared_ptr<os::ReadFile> raw_file;
         std::function<std::vector<char>(uint64_t)> make_slice;
         std::function<void(uint64_t, char *, size_t, bool)> read_slice_body;
+        std::function<void(uint64_t, int, int, char *, size_t, bool)> read_slice_part;
         std::string name;
         uint32_t type = 0;
         const WeightFormat *wf = nullptr;
         int rows = 0, cols = 0;
         size_t stride = 0, aux_stride = 0, raw_bytes = 0, dst_off = 0;
         int tile_bpb = 0;
+        bool direct_slice_ok(bool tiled) const noexcept { return !aux_stride && !(tiled && tile_bpb > 0); }
     };
     std::vector<size_t> slot_bytes(local.size());
     std::map<std::string, const MappedGguf *> shard;
@@ -590,9 +610,11 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             std::shared_ptr<os::ReadFile> raw_file;
             std::function<std::vector<char>(uint64_t)> make_slice;
             std::function<void(uint64_t, char *, size_t, bool)> read_slice_body;
+            std::function<void(uint64_t, int, int, char *, size_t, bool)> read_slice_part;
             if (t.make_slice) {
                 make_slice = t.make_slice;
                 read_slice_body = t.read_slice_body;
+                read_slice_part = t.read_slice_part;
             } else {
                 const auto &path = t.file.empty() ? g.path : t.file;
                 auto &m = shard[path];
@@ -616,6 +638,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             const size_t dst_off = slot_bytes[size_t(ll)];
             (*projs)[size_t(ll)][size_t(p)] = {
                 mapping, std::move(raw_file), std::move(make_slice), std::move(read_slice_body),
+                std::move(read_slice_part),
                 tname, t.type, wf, rows, cols, st, ax, raw_b, dst_off, bpb};
             slot_bytes[size_t(ll)] += st + ax;
         }
@@ -875,17 +898,39 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     bank->set_loader_drip(true);
     bank->set_adaptive_heat(true);
     if (will_create_host_tier) {
-        // Scale reader threads up to 12 per rank (bounded by hardware threads / local_ranks) so O_DIRECT
-        // 3-projection fan-out saturates NVMe queue depth across 16-expert prefill waves.
-        const int readers = std::max(1, std::min(12, int(std::max(1u, std::thread::hardware_concurrency()) / size_t(local_ranks))));
-        auto load_part_fn = [projs, tiled = tiled_experts,
-                             discard = host_tier_discard_pages](int l, int expert, int p, char *dst) {
+        const bool direct_io_ok = ds41_os_direct_io_supported();
+        bool has_slice_part = false;
+        if (direct_io_ok) {
+            for (size_t ll = 0; ll < local.size() && !has_slice_part; ++ll) {
+                if (!layer_slot_bytes[ll]) continue;
+                for (int p = 0; p < 3; ++p) {
+                    const auto &pr = (*projs)[ll][size_t(p)];
+                    if (pr.read_slice_part && pr.direct_slice_ok(tiled_experts)) {
+                        has_slice_part = true;
+                        break;
+                    }
+                }
+            }
+        }
+        const Ds41HostTierPartPlan part_plan = ds41_host_tier_part_plan(
+            int(std::thread::hardware_concurrency()), local_ranks, direct_io_ok, has_slice_part);
+        auto load_part_fn = [projs, tiled = tiled_experts, per_proj_parts = part_plan.per_proj_parts,
+                             discard = host_tier_discard_pages](int l, int expert, int part_idx, char *dst) {
             thread_local std::vector<char> scratch, slice_buf;
             const bool drop_pages = discard && discard->load(std::memory_order_relaxed);
+            const int p = part_idx / per_proj_parts;
+            const int slice_idx = part_idx % per_proj_parts;
             const auto &pr = (*projs)[size_t(l)][size_t(p)];
             char *dst_p = dst + pr.dst_off;
             char *dst_aux = pr.aux_stride ? (dst_p + pr.stride) : nullptr;
-            if (pr.read_slice_body && !pr.aux_stride && !(tiled && pr.tile_bpb > 0)) {
+            const bool direct_ok = pr.direct_slice_ok(tiled);
+            if (direct_ok && pr.read_slice_part) {
+                pr.read_slice_part(uint64_t(expert), slice_idx, per_proj_parts, dst_p, pr.stride, drop_pages);
+                return;
+            }
+            // Projections without direct multi-part slicing load once on slice_idx == 0; extra stripe slots are no-ops.
+            if (slice_idx > 0) return;
+            if (direct_ok && pr.read_slice_body) {
                 pr.read_slice_body(uint64_t(expert), dst_p, pr.stride, drop_pages);
                 return;
             }
@@ -920,17 +965,17 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             }
             if (drop_pages && !used_direct && pr.map) (void) pr.map->discard_pages(raw);
         };
-        auto load_fn = [load_part_fn](int l, int expert, char *dst) {
-            for (int p = 0; p < 3; ++p) load_part_fn(l, expert, p, dst);
+        auto load_fn = [load_part_fn, n_parts = part_plan.n_parts](int l, int expert, char *dst) {
+            for (int pt = 0; pt < n_parts; ++pt) load_part_fn(l, expert, pt, dst);
         };
         layer_tier_per_chunk = std::move(class_per_chunk);
         host_tier = std::make_unique<HostExpertTier>(
             int(local.size()), cfg.n_experts, layer_slot_bytes,
-            nullptr, 0, std::move(load_fn), readers,
+            nullptr, 0, std::move(load_fn), part_plan.readers,
             host_tier_plan.chunk_bytes, host_tier_plan.elastic_chunks,
             use_deficit_class_weights ? cfg.n_experts : 0,
             use_deficit_class_weights ? plan.slots : std::vector<int>{});
-        host_tier->set_part_loader(3, std::move(load_part_fn));
+        host_tier->set_part_loader(part_plan.n_parts, std::move(load_part_fn));
         host_tier_target_chunks = host_tier->chunks();
         if (host_ram_bytes() > 0 && std::max(model_all_experts_b, host_tier_model_total_b) > host_ram_bytes()) {
             // Reclaim clean GGUF page cache populated during load_weights() across all shards before any rank
@@ -1299,9 +1344,16 @@ void Ds41Cuda::allocate_state() {
     kv_memory = make_cuda_kv_memory(s());
     swa.init(*kv_memory, hi - lo, ring_rows, swa_row_bytes);
     // Allocated here, not on first use: every rank of a split must agree on which rewinds are possible.
-    if (prompt_reuse && uint32_t(ring_rows) < capacity)
+    // Also allocate when YOCO prefill can prune SWA rows even if the ring itself never wraps (`ring_rows == capacity`).
+    const int swa_pt_rows = Ds41SwaPoints::rows(cfg.sliding_window, compress_align());
+    const bool yoco_possible =
+        ds41_plan_yoco_prefill(cfg.n_layer, cfg.kv_src_of, cfg.engram_layers, cfg.sliding_window,
+                               int(std::min<uint32_t>(capacity, uint32_t(std::numeric_limits<int>::max()))),
+                               swa_pt_rows, cluster_dspark_ring_cap, /*enable=*/true)
+            .active();
+    if (prompt_reuse && (uint32_t(ring_rows) < capacity || yoco_possible))
         swa_point_rows.assign(Ds41SwaPoints::kMax, std::vector<char>(
-            size_t(Ds41SwaPoints::rows(cfg.sliding_window, compress_align())) * size_t(hi - lo) * swa_row_bytes));
+            size_t(swa_pt_rows) * size_t(hi - lo) * swa_row_bytes));
     compressed.resize(cfg.n_layer);
     pending_values.resize(cfg.n_layer);
     pending_gates.resize(cfg.n_layer);
