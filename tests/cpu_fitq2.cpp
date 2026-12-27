@@ -1125,6 +1125,45 @@ void bench_422b_expert_latency() {
                 csp.s1_up_ms, csp.s3_dn_ms);
 }
 
+void bench_ds41_all_codes() {
+    // DS41-Flash routed expert shape (H=4096, F=1536, SwiGLU) across all 15 FITQ 2.0 packed codes.
+    constexpr int H = 4096, F = 1536;
+    const int nt = HostTierCpuExec::default_threads();
+    HostTierCpuExec exec(H, F, nt);
+    const double ddr = exec.measure_ddr_gbps();
+    std::printf("  -- bench DS41 SwiGLU expert (H=%d, F=%d, %d threads, DDR=%.1f GB/s) --\n", H, F, nt, ddr);
+    const uint8_t codes[] = {
+        kFitqCodeFq0p5,  kFitqCodeFq0p75, kFitqCodeFq1,   kFitqCodeFq1p25, kFitqCodeFq1p5,
+        kFitqCodeFq1p75, kFitqCodeFq2,    kFitqCodeFq2p5, kFitqCodeFq3,    kFitqCodeFq3p5,
+        kFitqCodeFq4,    kFitqCodeFq4p5,  kFitqCodeFq5,   kFitqCodeFq5p5,  kFitqCodeFq6,
+    };
+    const char * names[] = {
+        "fq0p5",  "fq0p75", "fq1",   "fq1p25", "fq1p5",
+        "fq1p75", "fq2",    "fq2p5", "fq3",    "fq3p5",
+        "fq4",    "fq4p5",  "fq5",   "fq5p5",  "fq6",
+    };
+    for (size_t i = 0; i < sizeof(codes); ++i) {
+        const uint8_t code = codes[i];
+        const size_t g_b = make_v2_slot(code, F, H, true, 900u + uint32_t(code)).size();
+        const size_t u_b = g_b;
+        const size_t d_b = make_v2_slot(code, H, F, true, 950u + uint32_t(code)).size();
+        HostTierCpuLayerDesc desc{};
+        desc.gate_type = GGML_FITQ2_EXPS;
+        desc.up_type = GGML_FITQ2_EXPS;
+        desc.down_type = GGML_FITQ2_EXPS;
+        desc.piece[0] = g_b;
+        desc.piece[2] = u_b;
+        desc.piece[4] = d_b;
+        desc.activation = HostTierMoeAct::SwiGLU;
+        desc.ff = F;
+        const auto cal = exec.calibrate(desc);
+        const double mb = double(g_b + u_b + d_b) / 1e6;
+        const double m1 = cal.estimate_ms(1), m4 = cal.estimate_ms(4);
+        std::printf("    %-6s (code=%2u, %5.2f MB): cold-RAM m1=%.3f ms (%5.1f GB/s), m4=%.3f ms (%5.1f GB/s)\n",
+                    names[i], unsigned(code), mb, m1, mb / std::max(m1, 1e-6), m4, mb / std::max(m4, 1e-6));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) try {
@@ -1135,7 +1174,10 @@ int main(int argc, char ** argv) try {
     test_quantize_edge_cases();
     test_slot_parse_and_parity();
     test_host_tier_cpu_exec_fitq2_and_hetero_ff();
-    if (do_bench) bench_422b_expert_latency();
+    if (do_bench) {
+        bench_422b_expert_latency();
+        bench_ds41_all_codes();
+    }
     std::printf("cpu-fitq2: ALL PASSED\n");
     return 0;
 } catch (const std::exception & e) {

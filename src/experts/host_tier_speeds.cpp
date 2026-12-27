@@ -1,5 +1,6 @@
 #include "host_tier_speeds.hpp"
 
+#include "gguf.hpp"
 #include "os_file.hpp"
 
 #include <algorithm>
@@ -29,8 +30,11 @@ std::string hash_name(const std::string & s) {
 std::string class_name(const HostTierCpuLayerDesc & d) {
     uint32_t clamp_bits = 0;
     std::memcpy(&clamp_bits, &d.relu_clamp, sizeof clamp_bits);
+    const bool is_fitq2 = (d.gate_type == GGML_FITQ2_EXPS || d.up_type == GGML_FITQ2_EXPS ||
+                           d.down_type == GGML_FITQ2_EXPS);
     char name[256];
-    std::snprintf(name, sizeof name, "class_%u_%u_%u_%u_%u_%08x_%zu_%zu_%zu_%zu_%zu_%zu", d.gate_type, d.up_type, d.down_type,
+    std::snprintf(name, sizeof name, "%s_%u_%u_%u_%u_%u_%08x_%zu_%zu_%zu_%zu_%zu_%zu",
+                  is_fitq2 ? "class_fq2k2" : "class", d.gate_type, d.up_type, d.down_type,
                   unsigned(d.activation), unsigned(d.down_col_major), clamp_bits, d.piece[0], d.piece[1], d.piece[2], d.piece[3],
                   d.piece[4], d.piece[5]);
     std::string s = name;

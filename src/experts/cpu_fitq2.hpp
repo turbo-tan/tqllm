@@ -2,7 +2,7 @@
 // Fast CPU matvec / matmul for FITQ 2.0 (GGML_FITQ2_EXPS) routed expert slots stored directly in
 // HostExpertTier pinned RAM: [FitqMat 64B][in_signs][s_row F32][out_signs][16B pad][input_major streams].
 // Matches fitq::fitq2_a8_block128_matvec and GPU Fitq2Experts (Block-128 A8 + FWHT-128 + F32 s_row)
-// for fq3p5 (code=3, pure AVX2 4-row SIMD path), fq5 (code=5), and fq6 (code=8), with portable scalar fallback.
+// across all 15 FITQ 2.0 packed codes (fq0p5..fq6) via pure AVX2 SIMD kernels, with portable scalar fallback.
 #include "fitq_mat.hpp"
 
 #include <cstddef>
