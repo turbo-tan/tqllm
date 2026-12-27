@@ -255,6 +255,21 @@ int main() {
               !qsa_gather_dpos_ready(decode_rows, 0, 2051) &&
               plan10 == 10 * cache_bytes + slice64_bytes + plan_map_bytes,
               "qsa gather remaining bytes: charges unbuilt trunk layers, shrunk-scratch regrowth, and full peak on grid");
+        // prefill_plan saturates SIZE_MAX context_bytes and prompt_tokens * context_bytes_per_token instead of wrapping.
+        {
+            tqllm::PrefillShape ps;
+            ps.hidden = 2048; ps.hc = 4; ps.expert_ff = 512; ps.topk = 8; ps.experts = 256; ps.layers = 40;
+            ps.expert_block_bytes = 1699000; ps.wide_bf16 = true;
+            tqllm::PrefillTuning pt;
+            pt.chunk = 8192; pt.sub = 2048; pt.stage = 128; pt.arena_bytes = mb(128);
+            pt.context_bytes = SIZE_MAX; pt.policy.all_experts_resident = true;
+            const auto sat_ctx = tqllm::prefill_plan(ps, pt, 1024, size_t(16) << 30);
+            pt.context_bytes = 0; pt.context_bytes_per_token = SIZE_MAX / 2;
+            const auto sat_mul = tqllm::prefill_plan(ps, pt, 1024, size_t(16) << 30);
+            check(sat_ctx.need == SIZE_MAX && sat_ctx.host_copies > 0 &&
+                  sat_mul.need == SIZE_MAX && sat_mul.host_copies > 0,
+                  "prefill_plan saturation: SIZE_MAX context_bytes or overflowing per-token term stays SIZE_MAX and keeps staging");
+        }
         // Incremental scratch regrowth check for an existing gather (no cache or cell maps re-charged).
         const size_t slice24_bytes = row_bytes * size_t(qsa_gather_rows(24)) + size_t(qsa_gather_rows(24)) * 8;
         check(qsa_gather_fits(sc_keep + slice24_bytes, row_bytes, 0, decode_rows, false, sc_keep, 24, 0) &&

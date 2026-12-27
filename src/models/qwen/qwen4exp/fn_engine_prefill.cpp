@@ -1283,7 +1283,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 // buffers needed ("host K/V back 572 MB" counted, 1936 MB moved: out of memory at 122K on 16 GB)
                 if (const size_t counted = tqllm::flashnext::kv_back_counted(host_kv_back, move_kv_back ? host_kv_all : host_kv_back, p_sized.need, fr + banks_total);
                     counted > host_kv_back) {
-                    tn.context_bytes += counted - host_kv_back; host_kv_back = counted;
+                    tn.context_bytes = tqllm::flashnext::qsa_add_sat(tn.context_bytes, counted - host_kv_back); host_kv_back = counted;
                     p_sized = tqllm::prefill_plan(sh, tn, T, fr);
                 }
                 if (tqllm::debug_on("mem"))
