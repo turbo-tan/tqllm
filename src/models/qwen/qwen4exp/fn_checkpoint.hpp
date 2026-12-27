@@ -240,41 +240,70 @@ public:
     mutable std::unique_ptr<Device<__half>> fp8_tmp_;
     mutable const __half * fp8_x_ptr_ = nullptr;
     mutable int fp8_x_tok_ = 0, fp8_x_k_ = 0;
+    size_t max_dense_w_elems = 0;
+    int max_dense_x_cols = 0;
     bool prefill_mxfp8_on() const {
-        static const bool env_on = tqllm::flashnext::prefill_mxfp8_enabled(false, std::getenv("TQFN_PREFILL_MXFP8"));
-        return !run.exact_strict && env_on;
+        return !run.exact_strict && run.prefill_mxfp8_override != 0 && rt.fp8_allow_alloc &&
+               (!rt.fp8_planned || rt.fp8_plan.mode != tqllm::flashnext::Fp8PrefillMode::Off);
+    }
+    // Prefill FP8 GEMM device bytes (excludes head_fp8_-only fp8_tmp_ when fp8_ is unallocated).
+    size_t fp8_prefill_device_bytes() const {
+        return fp8_ ? (fp8_->device_bytes() + (fp8_tmp_ ? fp8_tmp_->count * sizeof(__half) : 0)) : 0;
+    }
+    size_t fp8_device_bytes() const {
+        return (fp8_ ? fp8_->device_bytes() : 0) + (fp8_tmp_ ? fp8_tmp_->count * sizeof(__half) : 0);
+    }
+    size_t fp8_resident_bytes() const { return fp8_ ? fp8_->resident_used() : 0; }
+    void release_fp8_all() const { fp8_.reset(); fp8_tmp_.reset(); fp8_x_ptr_ = nullptr; fp8_x_tok_ = fp8_x_k_ = 0; }
+    size_t release_fp8_if_needed(bool keep_buffers) const {
+        const size_t before = fp8_prefill_device_bytes();
+        if (!before) { fp8_tmp_.reset(); return 0; }
+        if (tqllm::flashnext::should_release_fp8_prefill(keep_buffers, fp8_resident_bytes(), tqllm::device_free_bytes())) {
+            release_fp8_all(); return before;
+        }
+        fp8_tmp_.reset(); (void) shrink_fp8_x();
+        const size_t after = fp8_prefill_device_bytes();
+        return before > after ? before - after : 0;
+    }
+    tqllm::flashnext::Fp8PrefillConfig fp8_prefill_config(int tokens, int sub, bool batch_mode = false) const {
+        return {tqllm_cuda::Fp8Gemm::mxfp8_supported(), run.exact_strict,
+                dense_int8_mode() || f32_q6_projection || exact_f32() || cpu_q8_projection, run.prefill_mxfp8_override,
+                tokens, batch_mode ? 1 : run.tune.dense_min, sub, config.hidden, max_dense_x_cols, max_dense_w_elems,
+                batch_mode ? 0 : fp8_prefill_device_bytes(), tqllm_cuda::Fp8Gemm::kDefaultWsBytes, tqllm_cuda::Fp8Gemm::kCompactWsBytes};
     }
     bool ensure_fp8() const {
-        if (fp8_) return true;
+        if (fp8_) { if (rt.fp8_planned) fp8_->set_res_budget(rt.fp8_plan.res_budget); return true; }
+        if (!prefill_mxfp8_on()) return false;
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return false;
-        if (!tqllm::flashnext::fp8_gemm_buffers_here(run.small_card, std::getenv("TQFN_PREFILL_MXFP8"), run.exact_strict)) return false;
-        const size_t fr = tqllm::device_free_bytes();
-        // ~100 MB workspace enables MXFP8 matmul on 16-32 GB Blackwell GPUs; only cache persistent weights with ample headroom
-        if (fr < (size_t(512) << 20)) return false;
+        tqllm::flashnext::Fp8PrefillPlan plan = rt.fp8_plan;
+        if (!rt.fp8_planned) {
+            const size_t fr = tqllm::device_free_bytes();
+            const size_t keep = tqllm::flashnext::fp8_unplanned_keep_bytes(run.tune.reserve_set, run.tune.reserve_mb, tqllm::has_mma_m16n8());
+            const auto cfg = fp8_prefill_config(rt.block_seqs > 1 ? 256 : std::max(1, run.tune.dense_min), run.tune.sub, rt.block_seqs > 1);
+            plan = tqllm::flashnext::select_fp8_prefill_plan(cfg, fr > keep ? fr - keep : 0);
+        }
+        if (plan.mode == tqllm::flashnext::Fp8PrefillMode::Off || tqllm::device_free_bytes() < plan.init_bytes) return false;
         PersistentAlloc keep;
         auto g = std::make_unique<tqllm_cuda::Fp8Gemm>();
-        const size_t res_budget = (!run.small_card && fr >= (size_t(12) << 30))
-            ? std::min<size_t>(size_t(4) << 30, (fr - (size_t(8) << 30)) / 2)
-            : 0;
-        g->init(size_t(32) << 20, size_t(32) << 20, 16384, 8192, res_budget);
+        g->init(plan.max_w, plan.init_x, plan.max_rows, plan.max_tok, plan.res_budget, plan.ws_bytes);
         fp8_ = std::move(g);
         return true;
     }
     // a long prompt's FP8 activation rows back to the init size (#241: 224 MB kept after a 44.8K prompt on a 16 GB card)
     size_t shrink_fp8_x() const { return (fp8_ ? fp8_->shrink_x() : 0) + (head_fp8_ ? head_fp8_->shrink_x() : 0); }
-    bool ensure_head_fp8(int rows, int k) const {
+    bool ensure_head_fp8(int rows, int k, int max_count = 256) const {
         if (head_fp8_) return true;
-        if (run.small_card || run.exact_strict) return false;
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return false;
-        const size_t need = size_t(rows) * size_t(k) + tqllm_cuda::Fp8Gemm::mxfp8_scale_bytes(rows, k) + (size_t(64) << 20);
-        if (tqllm::device_free_bytes() < need + (size_t(128) << 20)) return false;
-        PersistentAlloc keep;
+        const size_t ws = tqllm_cuda::Fp8Gemm::kDefaultWsBytes;
+        const size_t keep = tqllm::flashnext::fp8_unplanned_keep_bytes(run.tune.reserve_set, run.tune.reserve_mb, tqllm::has_mma_m16n8());
+        if (!tqllm::flashnext::head_fp8_fits(run.exact_strict, tqllm::device_free_bytes(), rows, k, ws, keep, max_count)) return false;
+        const size_t need = size_t(rows) * size_t(k) + tqllm_cuda::Fp8Gemm::mxfp8_scale_bytes(rows, k) + ws;
+        PersistentAlloc keep_alloc;
         auto g = std::make_unique<tqllm_cuda::Fp8Gemm>();
-        g->init(size_t(16) << 20, size_t(k) * 256, rows, 256, need);
-        head_fp8_ = std::move(g);
-        return true;
+        g->init(std::min<size_t>(size_t(rows) * size_t(k), tqllm_cuda::Fp8Gemm::kCompactWsBytes / 2), size_t(k) * 256, rows, 256, need, ws);
+        head_fp8_ = std::move(g); return true;
     }
     // Projections that share one input convert it to FP16 once inside a SharedInput scope (same values as per call).
     mutable const float * half_src_ = nullptr; mutable size_t half_count_ = 0; mutable const __half * half_ = nullptr;
@@ -408,6 +437,14 @@ public:
             for (const auto & half : {m->a, m->b}) bf16_view_parent_.emplace(half, m->merged);
         }
         find_mixer_rows();
+        for (const auto & [name, idx] : owners_) {
+            if (name.rfind("blk.", 0) != 0 || name.find("_exps") != std::string::npos) continue;
+            const auto & t = files_[idx]->file().tensors.at(name);
+            if (t.ne.size() == 2 && t.type != GGML_BF16 && t.type != GGML_F32 && t.type != GGML_F16 && t.type != GGML_TQ3_4S) {
+                max_dense_w_elems = std::max(max_dense_w_elems, size_t(t.ne[0]) * size_t(t.ne[1]));
+                max_dense_x_cols = std::max(max_dense_x_cols, int(t.ne[0]));
+            }
+        }
         if (!files_.empty()) {
             const auto it = files_[0]->file().kv.find("tokenizer.ggml.tokens");
             if (it != files_[0]->file().kv.end()) {
@@ -859,7 +896,7 @@ public:
         const size_t V = r->m.rows, H = config.hidden;
         const DraftHeadU4h * vh = choosing_copy(*r);
         if (!r->m.fmt->has_a8() && count >= 64 && !exact_f32() && !cpu_q8_projection && !f32_q6_projection &&
-            (H % 32) == 0 && (V % 16) == 0 && tqllm_cuda::Fp8Gemm::mxfp8_supported() && ensure_head_fp8(int(V), int(H))) {
+            (H % 32) == 0 && (V % 16) == 0 && tqllm_cuda::Fp8Gemm::mxfp8_supported() && ensure_head_fp8(int(V), int(H), count)) {
             const void * key = r->m.p;
             const __half * whp = nullptr;
             if (!head_fp8_->cached(key)) {
@@ -1283,7 +1320,7 @@ public:
         reserve_dfl_head_in(count);
         tqllm_cuda::bf16_to_h(rows, dfl_head_in_->p, int(size_t(count) * H), s);
         if (count >= 64 && !exact_f32() && !cpu_q8_projection && !f32_q6_projection &&
-            (H % 32) == 0 && (V % 16) == 0 && tqllm_cuda::Fp8Gemm::mxfp8_supported() && ensure_head_fp8(int(V), int(H))) {
+            (H % 32) == 0 && (V % 16) == 0 && tqllm_cuda::Fp8Gemm::mxfp8_supported() && ensure_head_fp8(int(V), int(H), count)) {
             const void * key = r.m.p;
             const __half * whp = nullptr;
             if (!head_fp8_->cached(key)) {
@@ -1750,10 +1787,7 @@ public:
                 const __half * whp = nullptr;
                 if (!key || !fp8_->cached(key)) {
                     const size_t need = size_t(rows) * cols;
-                    if (!fp8_tmp_ || fp8_tmp_->count < need) {
-                        PersistentAlloc keep;
-                        fp8_tmp_ = std::make_unique<Device<__half>>(need);
-                    }
+                    if (!fp8_tmp_ || fp8_tmp_->count < need) { PersistentAlloc keep; fp8_tmp_ = std::make_unique<Device<__half>>(need); }
                     matrix.fmt->dequant_h(matrix, fp8_tmp_->p, nullptr);
                     whp = fp8_tmp_->p;
                 }

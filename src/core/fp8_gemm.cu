@@ -194,8 +194,10 @@ bool Fp8Gemm::default_on() {
     return (void)ma, (void)mi, false;
 }
 
-void Fp8Gemm::init(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t resident_bytes) {
+void Fp8Gemm::init(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t resident_bytes, size_t ws_bytes) {
     res_budget_ = resident_bytes;
+    ws_bytes_ = ws_bytes;
+    sw_sx_bytes_ = size_t(max_rows) * 4 + size_t(max_tok) * 4;
     mxfp8_ = mxfp8_supported();
     cl(cublasLtCreate(&lt_), "create");
     ck(tqllm_cuda::dev_malloc(&w8_, max_w), "w8");

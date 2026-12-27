@@ -47,11 +47,13 @@ struct PrefillSizingPolicy {
     bool kv_inline_single_chunk = false;// 1-chunk kv_inline: MTP K/V runs per chunk inside arena, no post-trunk staging peak
     size_t arena_now = 0;               // already-allocated arena bytes deducted from additional device bytes needed
     size_t staging_now = 0;             // already-allocated staging bytes deducted from staging
+    size_t fp8_now = 0;                 // already-allocated FP8 GEMM bytes deducted from fp8_gemm
 };
 
 struct PrefillTuning {
     int chunk = 8192, sub = 2048, stage = 192;
     size_t arena_bytes = 0, dense_cache_bytes = 0;  // --prefill-arena-mb, --dense-cache-mb
+    size_t fp8_gemm_bytes = 0;                      // admitted MXFP8 prefill GEMM buffers
     size_t workspace_bytes = size_t(1024) << 20;    // attention / GDN / QSA scratch the kernels allocate on first use
     size_t mtp_bank_bytes = 0;                      // the MTP layer's expert bank, built in the catch-up after the trunk
     size_t context_bytes = 0;                       // prefill_context_bytes(): the attention state the request allocates at first use
@@ -61,8 +63,8 @@ struct PrefillTuning {
 
 // Device bytes of one prefill chunk of n tokens (the per-chunk buffers of DecodeModel::prefill_layer and its staging).
 struct PrefillChunkBytes {
-    size_t tokens = 0, activations = 0, expert_io = 0, staging = 0, residual = 0, arena = 0, dense_cache = 0, workspace = 0;
-    size_t total() const { return activations + expert_io + staging + residual + arena + dense_cache + workspace; }
+    size_t tokens = 0, activations = 0, expert_io = 0, staging = 0, residual = 0, arena = 0, dense_cache = 0, fp8_gemm = 0, workspace = 0;
+    size_t total() const { return activations + expert_io + staging + residual + arena + dense_cache + fp8_gemm + workspace; }
 };
 
 inline size_t align256(size_t b) { return (b + 255) / 256 * 256; }
@@ -232,6 +234,7 @@ inline PrefillChunkBytes prefill_chunk_bytes(const PrefillShape & s, const Prefi
     const size_t full_arena = std::max(t.arena_bytes, prefill_arena_bytes(arena_toks));
     b.arena = full_arena > t.policy.arena_now ? full_arena - t.policy.arena_now : 0;
     b.dense_cache = (t.policy.one_pass_max > 0 && int(n) <= t.policy.one_pass_max) ? 0 : t.dense_cache_bytes;
+    b.fp8_gemm = t.fp8_gemm_bytes > t.policy.fp8_now ? t.fp8_gemm_bytes - t.policy.fp8_now : 0;
     b.workspace = t.workspace_bytes;
     return b;
 }
@@ -447,6 +450,16 @@ inline void apply_layer_outer_group(PrefillPlan & plan, size_t group_bytes, size
     const size_t peak0 = std::max(plan.trunk_peak, plan.catchup_peak);
     const size_t ctx_bytes = plan.need > peak0 ? plan.need - peak0 : 0;
     plan.trunk_peak = prefill_add_sat(plan.trunk_peak, group_bytes);
+    plan.need = prefill_add_sat(std::max(plan.trunk_peak, plan.catchup_peak), ctx_bytes);
+    plan.release = plan.need > free_bytes ? plan.need - free_bytes : 0;
+}
+// Add admitted MXFP8 prefill buffer bytes to the trunk peak while preserving need - max(trunk_peak, catchup_peak).
+inline void apply_fp8_gemm_plan(PrefillPlan & plan, size_t fp8_add_bytes, size_t free_bytes) {
+    if (!fp8_add_bytes) return;
+    const size_t peak0 = std::max(plan.trunk_peak, plan.catchup_peak);
+    const size_t ctx_bytes = plan.need > peak0 ? plan.need - peak0 : 0;
+    plan.chunk.fp8_gemm = prefill_add_sat(plan.chunk.fp8_gemm, fp8_add_bytes);
+    plan.trunk_peak = prefill_add_sat(plan.trunk_peak, fp8_add_bytes);
     plan.need = prefill_add_sat(std::max(plan.trunk_peak, plan.catchup_peak), ctx_bytes);
     plan.release = plan.need > free_bytes ? plan.need - free_bytes : 0;
 }

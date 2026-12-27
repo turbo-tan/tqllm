@@ -28,13 +28,20 @@ void fp8_h_to_bf16_scaled(const __half * c, __nv_bfloat16 * out, int ntok, int l
 class Fp8Gemm {
 public:
     static constexpr float kMul = 448.f * 448.f;  // the GEMM runs with alpha 1 / 448^2 (FP16 output cannot overflow)
+    static constexpr size_t kDefaultWsBytes = size_t(64) << 20;
+    static constexpr size_t kCompactWsBytes = size_t(32) << 20;
     static bool supported();        // compute capability >= 8.9
     static bool mxfp8_supported();  // compute capability >= 12.0 with CUDA 12.8+ (VEC32_UE8M0 scales)
     static bool default_on();  // off everywhere: costs KLD ~0.01 vs FP16 prefill (GB10, 2026-10-09); --prefill-fp8 on opts in
     static size_t mxfp8_scale_bytes(int rows, int k);
     // buffers sized for W up to max_w elements, X up to max_x elements, max_rows W rows, max_tok tokens;
     // resident_bytes > 0: keep up to that many bytes of quantised weights (keyed by the weight pointer)
-    void init(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t resident_bytes = 0);
+    void init(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t resident_bytes = 0,
+              size_t ws_bytes = kDefaultWsBytes);
+    size_t workspace_bytes() const { return ws_bytes_; }
+    size_t device_bytes() const {
+        return w8_cap_ + x8_cap_ + sw_sx_bytes_ + mx_sw_cap_ + mx_sx_cap_ + ws_bytes_ + res_used_;
+    }
     // the activation buffers a long prompt grew (prepare_prequant_x) back to their init size; returns the bytes freed.
     // Not inside graph capture; a graph captured with the grown buffers must be rebuilt (the caller's epoch).
     size_t shrink_x();
@@ -56,6 +63,7 @@ public:
     void gemm_mxfp8_packed_f32(const uint8_t * packed_w, int rows, int k, int tok, float * y, int ldo, cudaStream_t s);
     const float * sx() const { return sx_; }
     size_t resident_used() const { return res_used_; }
+    void set_res_budget(size_t b) { res_budget_ = b; }
 
 private:
     cublasLtMatmulAlgo_t pick_algo(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
@@ -73,9 +81,9 @@ private:
     size_t w8_cap_ = 0, x8_cap_ = 0, x8_init_ = 0, mx_sx_init_ = 0;
     float * sw_ = nullptr, * sx_ = nullptr;
     uint8_t * mx_sw_ = nullptr, * mx_sx_ = nullptr;
-    size_t mx_sw_cap_ = 0, mx_sx_cap_ = 0;
+    size_t mx_sw_cap_ = 0, mx_sx_cap_ = 0, sw_sx_bytes_ = 0;
     void * ws_ = nullptr;
-    size_t ws_bytes_ = size_t(64) << 20;
+    size_t ws_bytes_ = kDefaultWsBytes;
     size_t res_budget_ = 0, res_used_ = 0;
     std::map<const void *, Resident> res_;
     std::map<std::tuple<int, int, int, int, int>, cublasLtMatmulAlgo_t> algos_;

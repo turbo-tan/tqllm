@@ -15,6 +15,7 @@
 #include "fn_ablate.hpp"
 #include "core/tp_comm.hpp"
 #include "core/split_bounds.hpp"
+#include "core/env_flags.hpp"
 #include "core/platform/std_fds.hpp"
 #include <filesystem>
 #include "decode_rules.hpp"
@@ -214,6 +215,12 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     for (auto & a : f.arg_store) f.argv.push_back(a.data());
     f.fixtures = std::make_unique<Fixtures>();
     f.cp = std::make_unique<Checkpoint>(int(f.argv.size()), f.argv.data(), fitq_mtp); f.cp->resident = true; f.cp->reclaim_expert_pages=f.cold_reclaim_hot; f.cp->run = options;
+    {
+        const bool t_def = tqllm::env_bool("TQFN_PREFILL_MXFP8", true);
+        const bool f_def = tqllm::env_bool("TQFN_PREFILL_MXFP8", false);
+        const long long iv = (t_def == f_def) ? -1 : tqllm::env_int("TQFN_PREFILL_MXFP8", -1);
+        f.cp->run.prefill_mxfp8_override = (t_def == f_def) ? (t_def ? 1 : 0) : (iv >= 0 ? (iv != 0 ? 1 : 0) : -1);
+    }
     if (fitq_mtp) require(f.cp->has_mtp, "FITQ --mtp: checkpoint has no MTP block; run without --mtp");
     if (!f.loop_adapter.empty()) {
         f.cp->loop_adapter = tqllm::flashnext::LoopAdapter::load(
@@ -950,6 +957,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     if (const size_t warm_arena = std::max(f.arena_decode, tqllm::prefill_arena_bytes(512)); f.arena.size > warm_arena) {
         ck(cudaFree(f.arena.base)); ck(cudaMalloc(&f.arena.base, warm_arena)); f.arena.size = warm_arena; f.arena.used = 0; }
     checkpoint.preload_a8_mats();
+    checkpoint.rt.fp8_allow_alloc = false;  // warm-up must not allocate prefill MXFP8 buffers before slots=auto sizes banks
     const int stage_full = run.tune.stage; run.tune.stage = std::min(run.tune.stage, 32);
     { const auto w0 = std::chrono::steady_clock::now();
       DecodeModel warm(checkpoint, *f.fixtures, *f.cache, 640 + 3 * 64);  // 64 + 512 tokens, then up to three slots=auto rebuilds of 64
@@ -1408,6 +1416,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     }
     // the default stream is per thread: the engine thread's stream is not ordered after the loading thread's work
     ck(cudaDeviceSynchronize());
+    checkpoint.rt.fp8_allow_alloc = true;
     // --split layer, one sequence: from here the head, MTP and drafter run on the last rank only (the warm-up above ran them
     // everywhere on the broadcast rows)
     f.cp->run.head_only = f.cp->run.split && slots_.size() == 1;

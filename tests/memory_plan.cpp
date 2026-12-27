@@ -62,18 +62,178 @@ int main() {
               "#241 round 3: K/V to bring back = the written host pages (24 MB), not every host page (" + std::to_string(all >> 20) + " MB)");
         check(kv_written_host_bytes(on_host, pg, cap * row, cap, 0) == 0, "nothing written: nothing to bring back");
     }
-    {   // #241 round 3: start-up free 170 MB below 3.2.0 on a 16 GB card: the FP8 GEMM buffers (64 + 32 + 32 + 2 MB) were
-        // made on small cards since ac3b30ccd, before slots=auto sized the banks
-        check(!fp8_gemm_buffers_here(true, nullptr), "#241 round 3: a small card makes no FP8 GEMM buffers by default (3.2.0)");
-        check(fp8_gemm_buffers_here(true, "1"), "TQFN_PREFILL_MXFP8=1 still opts a small card in");
-        check(fp8_gemm_buffers_here(false, nullptr) && !fp8_gemm_buffers_here(false, "0"), "larger cards keep them unless TQFN_PREFILL_MXFP8=0");
-        check(!fp8_gemm_buffers_here(false, nullptr, /*exact_strict=*/true) &&
-              !fp8_gemm_buffers_here(true, "1", /*exact_strict=*/true),
-              "--exact strict disables FP8 GEMM buffers regardless of card size or env");
+    {   // #260: MXFP8 prefill buffers are sized and admitted by the computed memory plan (Full -> Compact -> Off),
+        // replacing the fixed card-size cutoff cliff while preserving TQFN_PREFILL_MXFP8 and --exact strict overrides.
         check(prefill_mxfp8_enabled(false, nullptr) && prefill_mxfp8_enabled(false, "1") &&
               !prefill_mxfp8_enabled(false, "0") &&
               !prefill_mxfp8_enabled(true, nullptr) && !prefill_mxfp8_enabled(true, "1"),
               "--exact strict disables default-on SM12x MXFP8 prefill");
+        check(fp8_prefill_env_override(nullptr) == -1 && fp8_prefill_env_override("") == -1 &&
+              fp8_prefill_env_override("0") == 0 && fp8_prefill_env_override("off") == 0 &&
+              fp8_prefill_env_override("1") == 1 && fp8_prefill_env_override("on") == 1,
+              "fp8_prefill_env_override preserves auto (-1) / off (0) / on (1) semantics");
+
+        // Qwen4-35B-A3B geometry (hidden=2048, widest dense quantized matrix ssm_out=4096, max weights=12 MiB elems):
+        Fp8PrefillConfig cfg;
+        cfg.supported = true;
+        cfg.tokens = 16384;
+        cfg.dense_min = 256;
+        cfg.sub = 2048;
+        cfg.hidden = 2048;
+        cfg.max_x_cols = 4096;
+        cfg.max_w_elems = 12 * kMiB;
+
+        const Fp8PrefillPlan p_full = select_fp8_prefill_plan(cfg, mb(2000));
+        Fp8PrefillConfig cfg_hidden = cfg; cfg_hidden.max_x_cols = 0;
+        const Fp8PrefillPlan p_hidden = select_fp8_prefill_plan(cfg_hidden, mb(2000));
+        check(p_full.mode == Fp8PrefillMode::Full && p_full.ws_bytes == 64 * kMiB && p_full.res_budget == 0 &&
+              p_full.peak_bytes > p_hidden.peak_bytes && p_full.peak_bytes > mb(180) && p_full.peak_bytes < mb(205),
+              "#260: 2 GB prefill headroom admits Full MXFP8 buffers (~188 MiB peak at 16K x 4096)");
+
+        // Tight headroom (e.g. 150 MiB): Full (~188 MiB) does not fit, Compact (~136 MiB with 32 MiB ws) fits!
+        const Fp8PrefillPlan p_compact = select_fp8_prefill_plan(cfg, mb(150));
+        check(p_compact.mode == Fp8PrefillMode::Compact && p_compact.ws_bytes == 32 * kMiB &&
+              p_compact.peak_bytes <= mb(150) && p_compact.peak_bytes < p_full.peak_bytes,
+              "#260: tight 150 MiB headroom steps down to Compact MXFP8 buffers (32 MiB ws)");
+
+        // Very tight headroom (e.g. 50 MiB): disables cleanly without borrowing or OOM!
+        const Fp8PrefillPlan p_off = select_fp8_prefill_plan(cfg, mb(50));
+        check(p_off.mode == Fp8PrefillMode::Off && p_off.peak_bytes == 0 && p_off.add_bytes == 0,
+              "#260: 50 MiB headroom disables MXFP8 buffers cleanly");
+
+        // Overrides: TQFN_PREFILL_MXFP8=0 disables even with huge headroom; =1 forces Compact even when tight;
+        // --exact strict always disables even with TQFN_PREFILL_MXFP8=1; tokens < dense_min disables.
+        Fp8PrefillConfig cfg_off = cfg; cfg_off.env_override = 0;
+        Fp8PrefillConfig cfg_on = cfg; cfg_on.env_override = 1;
+        Fp8PrefillConfig cfg_strict = cfg_on; cfg_strict.exact_strict = true;
+        Fp8PrefillConfig cfg_short = cfg; cfg_short.tokens = 128;
+        check(select_fp8_prefill_plan(cfg_off, mb(20000)).mode == Fp8PrefillMode::Off &&
+              select_fp8_prefill_plan(cfg_on, mb(50)).mode == Fp8PrefillMode::Compact &&
+              select_fp8_prefill_plan(cfg_strict, mb(20000)).mode == Fp8PrefillMode::Off &&
+              select_fp8_prefill_plan(cfg_short, mb(20000)).mode == Fp8PrefillMode::Off,
+              "#260: honors TQFN_PREFILL_MXFP8=0/1, --exact strict, and dense_min");
+
+        // Huge headroom (>= 12 GiB, e.g. GB10 / 48-96 GB cards) enables persistent weight caching; already-resident
+        // fp8_now deducts existing allocation from add_bytes.
+        const Fp8PrefillPlan p_big = select_fp8_prefill_plan(cfg, size_t(16) << 30);
+        check(p_big.mode == Fp8PrefillMode::Full && p_big.res_budget == (size_t(4) << 30),
+              "#260: >=12 GiB headroom enables persistent MXFP8 weight cache without card-size switch");
+        Fp8PrefillConfig cfg_reuse = cfg; cfg_reuse.fp8_now = p_full.peak_bytes;
+        check(select_fp8_prefill_plan(cfg_reuse, mb(16)).mode == Fp8PrefillMode::Full &&
+              select_fp8_prefill_plan(cfg_reuse, mb(16)).add_bytes == 0,
+              "#260: already-allocated fp8_now is deducted so warm buffers need 0 additional headroom");
+
+        // End-to-end 16 GB RTX 5060 Ti prefill admission scenarios via admit_fp8_prefill:
+        // (1) 92K multi-chunk cache-off prefill borrowing all 40 banks (~11.3 GiB room, ~9.5 GiB plan): admits Full MXFP8!
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(9500); plan.catchup_peak = mb(6900); plan.need = mb(9500);
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.borrow_all = true; ain.small_card = true;
+            ain.free_now = mb(690); ain.mtp_live = mb(104); ain.banks_total = mb(10590);
+            ain.cfg = cfg; ain.cfg.tokens = 28672;
+            const size_t ctx_before = plan.need - std::max(plan.trunk_peak, plan.catchup_peak);
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Full &&
+                  plan.trunk_peak == mb(9500) + admitted.add_bytes &&
+                  plan.chunk.fp8_gemm == admitted.add_bytes &&
+                  ledger.need == mb(9500) + admitted.add_bytes &&
+                  plan.need - std::max(plan.trunk_peak, plan.catchup_peak) == ctx_before,
+                  "#260: 16 GB 92K prefill with borrowed banks admits Full MXFP8 and preserves ctx term");
+        }
+        // (2) Tight 119K prompt on 16 GB card (only ~40 MiB headroom): disables MXFP8 cleanly without exceeding room!
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(9500); plan.catchup_peak = mb(6900); plan.need = mb(11344);
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.borrow_all = true; ain.small_card = true;
+            ain.free_now = mb(690); ain.mtp_live = mb(104); ain.banks_total = mb(10590);
+            ain.cfg = cfg; ain.cfg.tokens = 28672;
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Off && plan.need == mb(11344) && ledger.need == mb(11344),
+                  "#260: tight 16 GB 119K prompt (40 MiB spare) disables MXFP8 so the prompt still fits");
+        }
+        // (3) Resident no-borrow short prompt (4K tokens, ~90 MiB free above p_sized.need, ~85 MiB compact fits!):
+        // Compact fits without borrowing (release stays 0), while Full (~154 MiB) would exceed free_now and stay off.
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(500); plan.catchup_peak = mb(200); plan.need = mb(600); plan.release = 0;
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.stay_resident = true; ain.small_card = true; ain.free_now = mb(690);
+            ain.cfg = cfg; ain.cfg.tokens = 4096;
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Compact && plan.release == 0 && ledger.release == 0,
+                  "#260: 16 GB 4K resident prompt admits Compact MXFP8 without triggering bank borrows");
+        }
+        // (4) picked_no_borrow=true with clear_mtp_for_resident (mtp_live > 0): plan_add exceeds free_now alone
+        //     but fits inside free_now + mtp_live, so neither plan nor ledger requests bank borrows.
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(500); plan.catchup_peak = mb(200); plan.need = mb(640); plan.release = 0;
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.picked_no_borrow = true; ain.stay_resident = true; ain.small_card = true;
+            ain.free_now = mb(690); ain.mtp_live = mb(104); ain.no_borrow_headroom = mb(8);
+            ain.cfg = cfg; ain.cfg.tokens = 4096;
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Compact &&
+                  ledger.need > ain.free_now && ledger.need <= ain.free_now + ain.mtp_live &&
+                  plan.release == 0 && ledger.release == 0,
+                  "#260: picked_no_borrow with mtp_live>0 keeps release==0 when plan+fp8 fits free_now + mtp_live");
+        }
+        // Release policy & head FP8 check (no card-size switch):
+        check(should_release_fp8_prefill(false, 0, mb(10000)) &&
+              !should_release_fp8_prefill(true, 0, mb(10000)) &&
+              !should_release_fp8_prefill(false, mb(500), mb(4000)) &&
+              should_release_fp8_prefill(false, mb(500), mb(1000)),
+              "#260: release policy releases transient FP8 buffers after prefill and keeps warm buffers when ample");
+        check(!head_fp8_fits(false, mb(2200), 248320, 2048, 64 * kMiB, mb(512), 256) &&
+              head_fp8_fits(false, mb(2500), 248320, 2048, 64 * kMiB, mb(512), 256) &&
+              !head_fp8_fits(true, mb(2500), 248320, 2048, 64 * kMiB, mb(512), 256),
+              "#260: head_fp8_fits checks full head + init + fp8_tmp + logits + keep without small_card switch");
+
+        // Joint chunk + FP8 selection: when plain chunk 28672 leaves only ~100 MiB (92K on 16 GB),
+        // prefill_choice_with_fp8 steps down 1/8 to 24576 so Full MXFP8 fits, while staying at 16384 Off if ultra-tight.
+        tqllm::PrefillShape sh35;
+        sh35.hidden = 2048; sh35.hc = 4; sh35.expert_ff = 512; sh35.topk = 8; sh35.experts = 256; sh35.layers = 40;
+        const auto tune_mock = [&](int ch, int bl) {
+            tqllm::PrefillTuning tn;
+            tn.chunk = ch; tn.sub = std::min(2048, bl); tn.stage = 192;
+            tn.arena_bytes = size_t(ch) * 160 * 1024;
+            tn.context_bytes = mb(2000);
+            tn.workspace_bytes = mb(1024);
+            return tn;
+        };
+        const size_t need_28k = tqllm::prefill_plan(sh35, tune_mock(28672, 1024), 92253, 0).need;
+        const size_t room_28k = need_28k + mb(80) - mb(104);  // fits 28672 plain (+80 MiB spare), excludes 32768 and Full FP8
+        const auto c_plain = tqllm::prefill_choice(sh35, tune_mock, 92253, room_28k, mb(104), 0, 32768, 1024, 2048);
+        const auto c_joint = prefill_choice_with_fp8(sh35, tune_mock, cfg, 92253, room_28k, mb(104), 0, 32768, 1024, 2048);
+        const auto c_explicit = prefill_choice_with_fp8(sh35, tune_mock, cfg, 92253, room_28k, mb(104), 0, 28672, 1024, 2048, true, false);
+        const auto c_step = prefill_choice_with_fp8(sh35, tune_mock, cfg, 92253, room_28k, mb(104), 0, 28672, 1024, 2048, false, true);
+        check(c_plain.chunk == 28672 && c_joint.chunk == 24576 && c_joint.need <= room_28k + mb(104) &&
+              c_explicit.chunk == 28672 && c_step.chunk == 24576,
+              "#260: prefill_choice_with_fp8 steps 28672->24576 when chunk_set=false/step_first=true and keeps explicit chunk_set=true");
+        // Ultra-tight room: cannot fit Compact FP8 within min_chunk floor -> falls back to plain chunk cleanly.
+        const size_t min_need = tqllm::prefill_plan(sh35, tune_mock(16384, 512), 92253, 0).need;
+        const auto c_tight = prefill_choice_with_fp8(sh35, tune_mock, cfg, 92253, min_need + mb(20), 0, 0, 16384, 512, 16384);
+        check(c_tight.chunk == 16384, "#260: prefill_choice_with_fp8 falls back to plain chunk when FP8 does not fit");
+
+        // Forced TQFN_PREFILL_MXFP8=1 on a tight chunk caps ledger_plan growth at headroom so prompt is not refused.
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(9500); plan.catchup_peak = mb(6900); plan.need = mb(11244);
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.borrow_all = true; ain.small_card = true;
+            ain.free_now = mb(690); ain.mtp_live = mb(104); ain.banks_total = mb(10590);
+            ain.cfg = cfg_on; ain.cfg.tokens = 28672;
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Compact && ledger.need == mb(11384),
+                  "#260: TQFN_PREFILL_MXFP8=1 caps ledger growth at headroom instead of refusing prompt");
+        }
     }
     {   // #241 follow-up (RTX 5060 Ti 16 GB, --np 1, --prompt-cache on): after Hindsight traffic a 119K prompt that starts a
         // new conversation was refused "12122 MB needed, 12085 MB free after releasing 40 banks" (37 MB short). The slot

@@ -286,6 +286,7 @@ void DecodeModel::release_prefill() {
     const bool keep = tqllm::flashnext::keep_prefill_buffers(cp.run.unified_memory, tqllm::device_free_bytes());  // decode_rules.hpp
     if (!keep) cp.rt.dhc.release();
     ck(cudaDeviceSynchronize());
+    (void) cp.release_fp8_if_needed(keep);
     {   // this sequence's layer-major buffers always go (np 8 x ~1 GB at a 16K chunk if every slot kept its own)
         pf_inject.reset(); pf_weights.reset(); pf_sw.reset(); pf_sd.reset(); pf_xr.reset(); pf_ax.reset();
         pf_routed.reset(); pf_idx.reset(); pf_eg.reset(); pf_eu.reset(); pf_ed.reset(); pf_xr_f32.reset();
