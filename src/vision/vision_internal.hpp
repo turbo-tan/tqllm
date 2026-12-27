@@ -138,7 +138,14 @@ static inline std::vector<float> decode_f32_bytes(uint32_t type, const char * ra
             out[i] = f16_bits_to_f32(b);
         }
     } else {
-        dequantize_host(type, raw, out.data(), int64_t(elems));
+        uint64_t blk_elems = 0, blk_bytes = 0;
+        if (!gguf_block_layout(type, blk_elems, blk_bytes) || blk_elems == 0 || blk_bytes == 0)
+            throw std::runtime_error("vision: unsupported tensor type " + std::to_string(type));
+        if (uint64_t(elems) % blk_elems != 0)
+            throw std::runtime_error("vision: tensor element count not a multiple of block size");
+        if (uint64_t(raw_bytes) / blk_bytes < uint64_t(elems) / blk_elems)
+            throw std::runtime_error("vision: short quantized tensor buffer");
+        if (elems) dequantize_host(type, raw, out.data(), int64_t(elems));
     }
     return out;
 }
