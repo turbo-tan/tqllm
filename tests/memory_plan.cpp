@@ -1195,16 +1195,63 @@ int main() {
         // Regression: on a 24 GB card with ~780 MiB held by a display server (19,268 MiB free without banks),
         // size_banks(p_long.keep) leaves 2,628 MiB free after 256 banks, below keep_dfl + arena_dec + drafter_b
         // (2,874 MiB), which drops batched DFlash2. dflash_bank_keep_bytes reserves the full DFlash2 floor up front.
-        const size_t bank_keep_dfl = dflash_bank_keep_bytes(p_long.keep, keep_dfl, arena_dec, drafter_b, false);
-        const size_t d_slots = (19268 * kMiB - bank_keep_dfl) / slot_ud;
-        check(bank_keep_dfl == keep_dfl + arena_dec + drafter_b &&
-                  batched_dflash_fits_after_banks(19268 * kMiB - d_slots * slot_ud, keep_dfl, arena_dec, drafter_b) &&
+        const int partial_np = np_max(false, 0, q4_ud.experts);
+        const bool res_np4 = should_reserve_batched_dflash(true, false, 4, partial_np);
+        const size_t bank_keep_dfl = res_np4
+            ? dflash_bank_keep_bytes(p_long.keep, keep_dfl, arena_dec, drafter_b, false)
+            : p_long.keep;
+        const int d_slots = tqllm::auto_expert_slots(19268 * kMiB, bank_keep_dfl, slot_ud, q4_ud.experts);
+        check(res_np4 && d_slots == 252 &&
+                  batched_dflash_min_free_bytes(keep_dfl, arena_dec, drafter_b, false) == keep_dfl + arena_dec + drafter_b &&
+                  batched_dflash_min_free_bytes(864 * kMiB, arena_dec, drafter_b, true) == 864 * kMiB &&
+                  batched_dflash_min_free_bytes(SIZE_MAX - 10, arena_dec, drafter_b, false) == SIZE_MAX &&
+                  batched_dflash_min_free_bytes(1, SIZE_MAX, drafter_b, false) == SIZE_MAX &&
+                  bank_keep_dfl == keep_dfl + arena_dec + drafter_b &&
+                  batched_dflash_fits_after_banks(19268 * kMiB - size_t(d_slots) * slot_ud, keep_dfl, arena_dec, drafter_b) &&
                   !batched_dflash_fits_after_banks(19268 * kMiB - 256 * slot_ud, keep_dfl, arena_dec, drafter_b) &&
+                  !batched_dflash_fits_after_banks(SIZE_MAX - 1, SIZE_MAX - 10, arena_dec, drafter_b, false) &&
+                  batched_dflash_fits_after_banks(SIZE_MAX, SIZE_MAX - 10, arena_dec, drafter_b, false) &&
                   dflash_bank_keep_bytes(bank_keep_dfl + 128 * kMiB, keep_dfl, arena_dec, drafter_b, false) ==
                       bank_keep_dfl + 128 * kMiB &&
                   dflash_bank_keep_bytes(864 * kMiB, 864 * kMiB, arena_dec, drafter_b, true) == 864 * kMiB &&
                   dflash_bank_keep_bytes(p_long.keep, SIZE_MAX - 10, arena_dec, drafter_b, false) == SIZE_MAX,
-              "dflash_bank_keep_bytes reserves batched DFlash2 floor so display-server VRAM sheds a few slots instead of dropping DFlash2");
+              "dflash_bank_keep_bytes reserves batched DFlash2 floor (252 slots via auto_expert_slots) with saturating min-free helper");
+
+        // Regression (--np > 16): partial residency is illegal above np_max(false, 0, experts) == 16, so bank_keep
+        // must not rise above need and shed slots below 256 before the drop-DFlash2 check can recover.
+        const bool res_np16 = should_reserve_batched_dflash(true, false, 16, partial_np);
+        const bool res_np17 = should_reserve_batched_dflash(true, false, 17, partial_np);
+        const bool res_np20 = should_reserve_batched_dflash(true, false, 20, partial_np);
+        const size_t bank_keep_np20 = res_np20
+            ? dflash_bank_keep_bytes(p_long.keep, keep_dfl, arena_dec, drafter_b, false)
+            : p_long.keep;
+        check(partial_np == 16 && res_np16 && !res_np17 && !res_np20 &&
+                  bank_keep_np20 == p_long.keep &&
+                  tqllm::auto_expert_slots(19268 * kMiB, bank_keep_np20, slot_ud, q4_ud.experts) == 256,
+              "np > 16 does not raise bank_keep or shed expert slots before dropping batched DFlash2");
+
+        // Regression (dual-drafter mtp+dflash on --np > 1): spec_step() disables batched DFlash2 when mtp_cache is
+        // present and spec_advance() falls back to MTP when non-resident, so bank_keep must stay at need (256/256).
+        const bool res_dual = should_reserve_batched_dflash(true, true, 4, partial_np);
+        const size_t bank_keep_dual = res_dual
+            ? dflash_bank_keep_bytes(p_long.keep, keep_dfl, arena_dec, drafter_b, false)
+            : p_long.keep;
+        check(!res_dual && !should_reserve_batched_dflash(false, false, 4, partial_np) &&
+                  bank_keep_dual == p_long.keep &&
+                  tqllm::auto_expert_slots(19268 * kMiB, bank_keep_dual, slot_ud, q4_ud.experts) == 256,
+              "dual-drafter mtp+dflash on --np > 1 keeps full 256/256 residency instead of shedding for unused DFlash2");
+
+        // Regression (--split layer peer-triggered post-bank resize): Rank 1 with active batched DFlash2 and
+        // fr_after >= post_need must keep bank_keep (252 slots) instead of resizing back to post_need (256 slots).
+        const size_t peer_resize_keep = post_bank_resize_keep_bytes(true, true, 2628 * kMiB, p_long.keep, bank_keep_dfl);
+        check(peer_resize_keep == bank_keep_dfl &&
+                  tqllm::auto_expert_slots(19268 * kMiB, peer_resize_keep, slot_ud, q4_ud.experts) == 252 &&
+                  post_bank_resize_keep_bytes(true, true, p_long.keep - 1, p_long.keep, bank_keep_dfl) == p_long.keep &&
+                  post_bank_resize_keep_bytes(true, false, 2628 * kMiB, p_long.keep, bank_keep_dfl) == p_long.keep &&
+                  post_bank_resize_keep_bytes(false, true, 2628 * kMiB, p_long.keep, bank_keep_dfl) == p_long.keep &&
+                  post_bank_resize_keep_bytes(true, true, 4000 * kMiB, bank_keep_dfl + 128 * kMiB, bank_keep_dfl) ==
+                      bank_keep_dfl + 128 * kMiB,
+              "post_bank_resize_keep_bytes preserves batched DFlash2 floor (252 slots) on peer-triggered --split layer resize");
 
         // Regression: warm reuse of an already-allocated 129K slot (own_have=129121) only checks incremental growth,
         // so 627 MiB free does not shrink banks on warm TTFT probes.

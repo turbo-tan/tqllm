@@ -65,29 +65,51 @@ inline bool should_load_dflash(int nslots, bool dflash_available, bool mtp_avail
                               small_volta, has_mmproj) == nullptr;
 }
 
-// Keep batched DFlash2 on full-resident cards only when post-bank free VRAM covers multi-slot keep, decode arena,
-// and drafter-scale graph/KV headroom without shrinking resident banks; on small cards (16 GB), `keep_need` already
-// includes `kSmallCardDflashKeepBytes` and both drafter and arena are allocated before bank sizing, while
-// `FullMultiGraphs` stay disabled on partial banks.
-inline bool batched_dflash_fits_after_banks(size_t free_after_banks, size_t keep_need,
-                                            size_t arena_decode_bytes, size_t drafter_bytes,
-                                            bool small_card = false) {
-    if (small_card) return free_after_banks >= keep_need;
-    return free_after_banks >= keep_need + arena_decode_bytes + drafter_bytes;
+// Minimum post-bank free VRAM required to keep batched DFlash2 active (saturating on overflow).
+// On small cards (16 GB), `keep_need` already includes `kSmallCardDflashKeepBytes` and both drafter and arena
+// are allocated before bank sizing.
+inline size_t batched_dflash_min_free_bytes(size_t keep_need, size_t arena_decode_bytes,
+                                            size_t drafter_bytes, bool small_card = false) noexcept {
+    if (small_card) return keep_need;
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    const size_t dfl_extra = arena_decode_bytes > kMax - drafter_bytes ? kMax : arena_decode_bytes + drafter_bytes;
+    return keep_need > kMax - dfl_extra ? kMax : keep_need + dfl_extra;
 }
 
-// Keep budget for initial size_banks() when multi-slot DFlash2 is loaded: reserves at least the
-// batched_dflash_fits_after_banks() floor (saturating on overflow) so bank sizing sheds a few slots
-// instead of over-allocating resident banks and dropping batched DFlash2 when a display server holds
-// a few hundred MiB. Small cards already include kSmallCardDflashKeepBytes in auto_keep.
+// Keep batched DFlash2 on full-resident cards only when post-bank free VRAM covers multi-slot keep, decode arena,
+// and drafter-scale graph/KV headroom without shrinking resident banks; `FullMultiGraphs` stay disabled on partial banks.
+inline bool batched_dflash_fits_after_banks(size_t free_after_banks, size_t keep_need,
+                                            size_t arena_decode_bytes, size_t drafter_bytes,
+                                            bool small_card = false) noexcept {
+    return free_after_banks >= batched_dflash_min_free_bytes(keep_need, arena_decode_bytes, drafter_bytes, small_card);
+}
+
+// Whether initial size_banks() may raise its keep budget above auto_keep to preserve batched DFlash2:
+// only multi-slot DFlash2-only runs where partial residency is allowed (nslots <= partial_np_max, i.e. 16).
+// Dual-drafter runs (has_mtp) never use batched DFlash2 in spec_step() and fall back to MTP when non-resident;
+// --np > 16 requires full residency, so shedding slots before the drop check would fail startup.
+inline bool should_reserve_batched_dflash(bool multi_dfl, bool has_mtp, int nslots, int partial_np_max) noexcept {
+    return multi_dfl && !has_mtp && nslots <= partial_np_max;
+}
+
+// Keep budget for initial size_banks() when batched DFlash2 reservation is enabled: reserves at least the
+// batched_dflash_min_free_bytes() floor so bank sizing sheds a few slots instead of over-allocating resident
+// banks and dropping batched DFlash2 when a display server holds a few hundred MiB. Small cards already include
+// kSmallCardDflashKeepBytes in auto_keep.
 inline size_t dflash_bank_keep_bytes(size_t auto_keep, size_t keep_dfl_base,
                                      size_t arena_decode_bytes, size_t drafter_bytes,
                                      bool small_card = false) noexcept {
     if (small_card) return auto_keep;
-    constexpr size_t kMax = std::numeric_limits<size_t>::max();
-    const size_t dfl_extra = arena_decode_bytes > kMax - drafter_bytes ? kMax : arena_decode_bytes + drafter_bytes;
-    const size_t dfl_req = keep_dfl_base > kMax - dfl_extra ? kMax : keep_dfl_base + dfl_extra;
-    return std::max(auto_keep, dfl_req);
+    return std::max(auto_keep, batched_dflash_min_free_bytes(keep_dfl_base, arena_decode_bytes, drafter_bytes, false));
+}
+
+// Keep budget for a post-bank lockstep resize: when batched DFlash2 was reserved, is still active, and this rank
+// still meets post_need (peer-triggered resize under --split layer), keep bank_keep instead of regrowing past the floor.
+inline size_t post_bank_resize_keep_bytes(bool reserve_batched_dfl, bool drafter_active,
+                                          size_t free_after, size_t post_need, size_t bank_keep) noexcept {
+    return (reserve_batched_dfl && drafter_active && free_after >= post_need)
+        ? std::max(post_need, bank_keep)
+        : post_need;
 }
 
 // --split layer: every rank must agree before loading or keeping batched DFlash2, so block sizes never diverge.
