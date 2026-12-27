@@ -111,6 +111,17 @@ def test_deep_target_respects_qsa_from_and_health_context():
     assert t3 == 14336
 
 
+def test_deep_target_clamps_and_rejects_oversized_explicit():
+    assert cg.compute_deep_target_tokens(["--context", "32768", "--qsa-from", "4096", "--np", "4"],
+                                         {"context": 8192}, "auto") == 6144
+    assert cg.compute_deep_target_tokens([], {"context": 4096}, "auto") == 3456
+    assert cg.compute_deep_target_tokens(["--context", "32768", "--np", "4"], {}, "auto") == 6144
+    with pytest.raises(ValueError, match="3000"):
+        cg.compute_deep_target_tokens([], {"context": 3000}, "auto")
+    with pytest.raises(ValueError, match="8192"):
+        cg.compute_deep_target_tokens([], {"context": 8192}, "10240")
+
+
 def test_main_exit_code_and_matrix(tmp_path):
     m = tmp_path / "matrix.txt"
     m.write_text("# comment\ngood | FAKE_MODE=good | --model a.gguf | full\nbad | FAKE_MODE=garbage | --model b.gguf\n")
