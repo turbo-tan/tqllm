@@ -1430,6 +1430,8 @@ __global__ void muse_to_f32_k(const bf16 * x, float * y, size_t n) {
     }
 }
 
+#include "muse_norm_multicta.cuh"
+
 }  // namespace
 
 namespace tqllm_muse {
@@ -1447,7 +1449,19 @@ void rms_centered(const bf16 * x, const float * w, bf16 * y, int rows, int n, fl
 }
 
 void rms_scaleless_and_prenorm(bf16 * x, const float * attn_norm_w, void * prenorm_out,
-                               int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s) {
+                               int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s,
+                               float * part, size_t part_floats) {
+    if (rows <= 0 || n <= 0) {
+        return;
+    }
+    const int n_splits = norm_multi_cta_splits(rows, n, part, part_floats);
+    if (n_splits > 1) {
+        const dim3 grid{unsigned(n_splits), unsigned(rows), 1u};
+        muse_norm_sum_sq_part_k<<<grid, 128, 0, s>>>(x, part, n);
+        muse_rms_scaleless_update_part_k<<<grid, 128, 0, s>>>(x, part, n, eps);
+        launch_prenorm_prep_from_part(x, attn_norm_w, part, prenorm_out, rows, n, n_splits, eps, offset, mode, s);
+        return;
+    }
     switch (mode) {
         case PrepOut::Bf16:
             muse_rms_scaleless_and_prenorm_k<PrepOut::Bf16><<<rows, 256, 0, s>>>(
@@ -1733,9 +1747,21 @@ void attn_sigmoid_gate(const bf16 * attn_out, const bf16 * gate, bf16 * y, size_
 
 void post_resid_prenorm_prep(const bf16 * pr, const float * post_w, float post_eps, float post_offset,
                              bf16 * x, const float * next_w, float next_eps, float next_offset,
-                             void * next_out, int rows, int n, PrepOut next_mode, cudaStream_t s) {
+                             void * next_out, int rows, int n, PrepOut next_mode, cudaStream_t s,
+                             float * part, size_t part_floats) {
+    if (rows <= 0 || n <= 0) {
+        return;
+    }
     if (!next_w) {
         muse_post_resid_only_k<<<rows, 256, 0, s>>>(pr, post_w, post_eps, post_offset, x, n);
+        return;
+    }
+    const int n_splits = norm_multi_cta_splits(rows, n, part, part_floats);
+    if (n_splits > 1) {
+        const dim3 grid{unsigned(n_splits), unsigned(rows), 1u};
+        muse_norm_sum_sq_part_k<<<grid, 128, 0, s>>>(pr, part, n);
+        muse_post_resid_update_part_k<<<grid, 128, 0, s>>>(pr, post_w, post_eps, post_offset, x, part, n);
+        launch_prenorm_prep_from_part(x, next_w, part, next_out, rows, n, n_splits, next_eps, next_offset, next_mode, s);
         return;
     }
     switch (next_mode) {

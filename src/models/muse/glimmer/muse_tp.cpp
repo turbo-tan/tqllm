@@ -964,7 +964,8 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
                 } else {
                     void * pre_out = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(D.norm.as<bf16>()) : D.xh.p;
                     mk::rms_scaleless_and_prenorm(D.x.as<bf16>(), D.tp_layers[0].attn_norm.as<float>(), pre_out,
-                                                  n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream);
+                                                  n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream,
+                                                  D.part.as<float>(), D.part.n / sizeof(float));
                 }
             }
         }

@@ -1949,7 +1949,7 @@ int run_muse15_vmm_and_nvfp4_multislot_case(const std::filesystem::path & dir) {
 namespace tqllm {
 int run_muse15_extra_cases(const std::filesystem::path & dir, int dev_count);
 int run_muse15_sampled_spec_case(const std::filesystem::path & dir, int gpu_count);
-int run_muse_qsa_case(const std::filesystem::path & dir);
+int run_muse_qsa_case(const std::filesystem::path & dir); int check_multicta_norm_prep();
 }  // namespace tqllm
 int main() {
     int count = 0;
@@ -1982,7 +1982,7 @@ int main() {
                                  GGML_TQ3_4S, false, 8e-2f, true, 16u, GGML_Q8_0, 20u);
     }
     fails += run_muse15_verify_and_hf_case(dir);
-    fails += check_prep_tq4_rot128_bit_exact();
+    fails += check_prep_tq4_rot128_bit_exact(); fails += tqllm::check_multicta_norm_prep();
     fails += run_muse15_tqt_case("muse15_tqt3_3090", dir, GGML_TQT3, GGML_TQT3, GGML_TQT);
     fails += run_muse15_tqt_case("muse15_tqt3_all", dir, GGML_TQT3, GGML_TQT3, GGML_TQT3);
     fails += run_muse15_tqt_case("muse15_tqt3_mix", dir, GGML_TQT, GGML_TQT3, GGML_TQT);
