@@ -320,14 +320,17 @@ bool FlashNextEngine::spec_advance() try {
                                                f_.slots, f_.cp->run.small_card);
     auto & ph = tqllm::flashnext::Phases::get(); ph.step(); ph.mark("start");
     auto & checkpoint = *f_.cp;
+    auto & run = checkpoint.run;
     const bool resident = f_.slots >= checkpoint.config.experts;
-    const int drafts = S().req_drafts_ > 0 ? S().req_drafts_ : S().live_drafts_.window(f_.drafts, resident);
+    const int drafts = tqllm::flashnext::agree_split_drafts(
+        bool(run.split), run.head_only, S().req_drafts_, f_.drafts, S().live_drafts_, resident,
+        [&](int & v) { DecodeModel::split_min(*run.split, &v); });
     const uint64_t step_misses0 = f_.cache ? f_.cache->stats().misses : 0;
     const int y = S().out_.back();
     const bool dfl_on = tqllm::flashnext::request_uses_dflash(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_);
     const bool mtp_on = tqllm::flashnext::request_uses_mtp(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_);
     // head_only: drafting, the head and the MTP layer run on the last rank; it sends the block and the picked tokens
-    auto & run = f_.cp->run; const bool head = run.head_here();
+    const bool head = run.head_here();
     int which = 1;
     if (dfl_on && head) {
         const auto choice = tqllm::flashnext::select_drafter_by_residency(dfl_on, bool(f_.mtp_cache), resident);
