@@ -894,6 +894,86 @@ int main(int argc, char ** argv) {
         check(non_muse_8k.thinking_budget == 6144 && !non_muse_8k.auto_budget &&
               nm_p1.max_tokens == 6144 && !nm_guard.armed,
               "non-Muse max_tokens=8192 preserves reserve=2048, phase1.max_tokens=6144, unarmed ThinkingBudgetGuard");
+
+        // #613: auto answer reserve allows up to max_tokens/2 only for non-Muse tool requests with max_tokens > 2048;
+        // non-tool requests and max_tokens <= 2048 stay bit-identical to the max(256, max_tokens/4) clamp.
+        const std::string tools_json = R"("tools":[{"type":"function","function":{"name":"write_file","parameters":{"type":"object"}}}])";
+        auto req_256_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":256,)" + tools_json + "}", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(req_256_tools, -1, "\nTime is up.\n", 2048);
+        check(req_256_tools.tools && req_256_tools.max_tokens == 256 && req_256_tools.thinking_budget == -1,
+              "auto reserve: max_tokens=256 with tools keeps thinking_budget=-1");
+
+        auto req_1536_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1536,)" + tools_json + "}", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(req_1536_tools, -1, "\nTime is up.\n", 2048);
+        check(req_1536_tools.tools && req_1536_tools.max_tokens == 1536 && req_1536_tools.thinking_budget == 1152,
+              "auto reserve: max_tokens=1536 with tools caps reserve at qtr=384 (budget=1152)");
+
+        auto req_2048_plain = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":2048})", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(req_2048_plain, -1, "\nTime is up.\n", 2048);
+        check(!req_2048_plain.tools && req_2048_plain.max_tokens == 2048 && req_2048_plain.thinking_budget == 1536,
+              "auto reserve: max_tokens=2048 without tools caps reserve at qtr=512 (budget=1536)");
+
+        auto req_2048_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":2048,)" + tools_json + "}", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(req_2048_tools, -1, "\nTime is up.\n", 2048);
+        check(req_2048_tools.tools && req_2048_tools.max_tokens == 2048 && req_2048_tools.thinking_budget == 1536,
+              "auto reserve: max_tokens=2048 with tools stays capped at qtr=512 (budget=1536)");
+
+        auto req_3072_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":3072,)" + tools_json + "}", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(req_3072_tools, -1, "\nTime is up.\n", 2048);
+        check(req_3072_tools.tools && req_3072_tools.max_tokens == 3072 && req_3072_tools.thinking_budget == 1536,
+              "auto reserve: max_tokens=3072 with tools and reserve=2048 caps reserve at max_tokens/2=1536 (budget=1536)");
+
+        auto req_4096_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4096,)" + tools_json + "}", 8192, "", true, true);
+        tqserve::resolve_thinking_budget(req_4096_tools, -1, "\nTime is up.\n", 2048);
+        check(req_4096_tools.tools && req_4096_tools.max_tokens == 4096 && req_4096_tools.thinking_budget == 2048,
+              "auto reserve: max_tokens=4096 with tools and reserve=2048 reserves 2048 (budget=2048)");
+
+        auto req_4096_plain = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4096})", 8192, "", true, true);
+        tqserve::resolve_thinking_budget(req_4096_plain, -1, "\nTime is up.\n", 2048);
+        check(!req_4096_plain.tools && req_4096_plain.max_tokens == 4096 && req_4096_plain.thinking_budget == 3072,
+              "auto reserve: max_tokens=4096 without tools stays capped at qtr=1024 (budget=3072)");
+
+        auto req_2049_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":2049,)" + tools_json + "}", 8192, "", true, true);
+        tqserve::resolve_thinking_budget(req_2049_tools, -1, "\nTime is up.\n", 8192);
+        check(req_2049_tools.tools && req_2049_tools.max_tokens == 2049 && req_2049_tools.thinking_budget == 1025,
+              "auto reserve: max_tokens=2049 with tools crosses >2048 boundary (cap=1024, budget=1025)");
+
+        auto req_4096_empty_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4096,"tools":[]})", 8192, "", true, true);
+        tqserve::resolve_thinking_budget(req_4096_empty_tools, -1, "\nTime is up.\n", 8192);
+        check(!req_4096_empty_tools.tools && req_4096_empty_tools.max_tokens == 4096 &&
+              req_4096_empty_tools.thinking_budget == 3072,
+              "auto reserve: empty tools array behaves like non-tool request (budget=3072)");
+
+        auto req_8192_tools_srv = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":8192,)" + tools_json + "}", 16384, "", true, true);
+        tqserve::resolve_thinking_budget(req_8192_tools_srv, -1, "\nTime is up.\n", 8192);
+        check(req_8192_tools_srv.tools && req_8192_tools_srv.max_tokens == 8192 &&
+              req_8192_tools_srv.thinking_budget == 4096,
+              "auto reserve: max_tokens=8192 with tools and default reserve=8192 caps at half (budget=4096)");
+
+        auto req_4096_tools_small_res = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4096,)" + tools_json + "}", 8192, "", true, true);
+        tqserve::resolve_thinking_budget(req_4096_tools_small_res, -1, "\nTime is up.\n", 1024);
+        check(req_4096_tools_small_res.tools && req_4096_tools_small_res.max_tokens == 4096 &&
+              req_4096_tools_small_res.thinking_budget == 3072,
+              "auto reserve: smaller reserve=1024 is honored below max_tokens/2 cap (budget=3072)");
+
+        auto req_4096_tools_unlim = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4096,"thinking_budget":-1,)" + tools_json + "}",
+            8192, "", true, true);
+        tqserve::resolve_thinking_budget(req_4096_tools_unlim, -1, "\nTime is up.\n", 8192);
+        check(req_4096_tools_unlim.tools && req_4096_tools_unlim.max_tokens == 4096 &&
+              req_4096_tools_unlim.thinking_budget == -1,
+              "auto reserve: explicit thinking_budget=-1 with tools stays unlimited");
     }
     {   // OpenAI usage.prompt_tokens_details.cached_tokens
         tqserve::DecodeResult dr;
@@ -970,6 +1050,12 @@ int main(int argc, char ** argv) {
         tqserve::resolve_thinking_budget(p2_req, -1, "\nBudget reached; state final results in 5 brief lines.", 8192);
         check(p2_req.max_tokens == 3500 && p2_req.thinking_budget == 2988 && p2_req.auto_budget,
               "muse_channels: max_tokens=3500 caps auto answer_reserve at 512 (budget=2988)");
+        auto p2_tool_req = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"weather"}],"max_tokens":4096,"tools":[{"type":"function","function":{"name":"get_w","parameters":{"type":"object"}}}]})",
+            8192, "", true, true, "xhigh", &open_assistant);
+        tqserve::resolve_thinking_budget(p2_tool_req, -1, "\nBudget reached; state final results in 5 brief lines.", 2048);
+        check(p2_tool_req.tools && p2_tool_req.max_tokens == 4096 && p2_tool_req.thinking_budget == 3584 && p2_tool_req.auto_budget,
+              "muse_channels: max_tokens=4096 with tools still caps auto answer_reserve at min(512, qtr)=512 (budget=3584)");
         const auto p2_phase1 = tqserve::make_budget_phase1(p2_req, {1u, 2u, 3u}, true);
         check(p2_phase1.max_tokens == 3500 && p2_phase1.continuation == 1,
               "make_budget_phase1 preserves full max_tokens under muse_channels");
