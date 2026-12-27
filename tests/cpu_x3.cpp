@@ -526,10 +526,16 @@ int main() try {
         tqllm::x3::xw_pmoe_max_wide_parts(188, 64, 64, 16) != 16 ||
         tqllm::x3::xw_pmoe_max_wide_parts(188, 128, 64, 16) != 8 ||
         tqllm::x3::xw_pmoe_max_wide_parts(188, 64, 64, 12) != 12 ||
-        tqllm::x3::xw_pmoe_wide_min_tokens(7168, 16) != 24 ||
-        tqllm::x3::xw_pmoe_wide_min_tokens(4096, 16) != 24 ||
-        tqllm::x3::xw_pmoe_wide_min_tokens(4096, 8) != 16 ||
-        tqllm::x3::xw_pmoe_wide_min_tokens(1536, 16) != 32) {
+        tqllm::x3::xw_pmoe_wide_min_tokens(7168, 16, 82) != 33 ||
+        tqllm::x3::xw_pmoe_wide_min_tokens(7168, 16, 127) != 33 ||
+        tqllm::x3::xw_pmoe_wide_min_tokens(4096, 16, 48) != 33 ||
+        tqllm::x3::xw_pmoe_wide_min_tokens(4096, 8, 82) != 17 ||
+        tqllm::x3::xw_pmoe_wide_min_tokens(1536, 16, 82) != 33 ||
+        tqllm::x3::xw_pmoe_wide_min_tokens(7168, 16, 188) != 24 ||
+        tqllm::x3::xw_pmoe_wide_min_tokens(4096, 16, 128) != 24 ||
+        tqllm::x3::xw_pmoe_wide_min_tokens(4095, 16, 188) != 32 ||
+        tqllm::x3::xw_pmoe_wide_min_tokens(4096, 8, 188) != 16 ||
+        tqllm::x3::xw_pmoe_wide_min_tokens(1536, 16, 188) != 32) {
         throw std::runtime_error("cpu_x3: xw_pmoe big-SM policy failed");
     }
     std::puts("cpu_x3: ok");

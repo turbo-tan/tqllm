@@ -829,14 +829,14 @@ inline constexpr int nemochonk_super_min_single_chunk(bool fitq2_experts, bool n
 
 // Transient GPU VRAM required for a layer-outer super-window of `tokens` tokens with sub-batch `batch_cap`:
 // whole_lat_h [tokens, L] FP16 + whole_lat_acc [tokens, L] FP32 + whole_weights [tokens, K] FP32 +
-// d_batch_xh [batch_cap, L] FP16 + double-buffered metadata (counts[E], groups[E * chunk], gather/scatter[2 * batch_cap]).
+// d_batch_xh [batch_cap, L] FP16 + quad-buffered metadata (counts[E], groups[E * chunk], gather/scatter[2 * batch_cap]).
 inline uint64_t nemochonk_super_prefill_dev_bytes(int tokens, int latent_dim, int top_k, int batch_cap,
                                                   int n_expert = 512, int chunk = 512) {
     if (tokens <= 0 || latent_dim <= 0 || top_k <= 0 || batch_cap <= 0) return 0;
     const uint64_t t = uint64_t(tokens), L = uint64_t(latent_dim), K = uint64_t(top_k), B = uint64_t(batch_cap);
     const uint64_t E = uint64_t(std::max(0, n_expert));
     const uint64_t C = uint64_t(std::max(0, chunk));
-    const uint64_t meta_b = 2u * (E + E * C + 2u * B) * 4u;
+    const uint64_t meta_b = 4u * (E + E * C + 2u * B) * 4u;
     return t * (L * 6u + K * 4u) + B * L * 2u + meta_b + (uint64_t(4) << 20);
 }
 
@@ -1384,7 +1384,7 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
 
         const uint64_t C = std::min<uint64_t>(
             ctx, uint64_t(nemochonk_resolve_chunk(chunk_override, nemochonk_default_chunk(cfg.hidden), cfg.n_expert_used)));
-        const uint64_t W = std::min<uint64_t>(ctx, uint64_t(kNemoChonkPrefillWindow));
+        const uint64_t W = C;
         const uint64_t H = uint64_t(cfg.hidden);
         const uint64_t L = uint64_t(cfg.moe_latent_dim);
         const uint64_t K = uint64_t(cfg.n_expert_used);
@@ -1426,8 +1426,8 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
         // GDP and DSA layers execute sequentially on stream s() and share one unioned mixer scratch region.
         scratch += std::max(gdp_mixer_b, dsa_mixer_b);
         if (!vp.moe_slot_bytes.empty()) {
-            // routed_out_buf aliases shortcut_buf; W-sized layer-major prefill buffers hold expert_lat_h,
-            // route_weights, expert_ids/decode_asg_ids/full_dev_slots, and expert_down_b across up to W=4352 tokens.
+            // routed_out_buf aliases shortcut_buf; W-sized (= C) runtime MoE buffers hold
+            // route_weights, expert_ids/decode_asg_ids/full_dev_slots, expert_lat_h, and expert_down_b.
             scratch += C * (2u * H + 2u * L + E) * 4u + E * C * 4u +
                        W * 4u * K * 4u + W * L * 2u + W * K * L * 2u;
             scratch += uint64_t(vp.moe_slot_bytes.size()) * uint64_t(kExpertBankMaxPadding) + (uint64_t(16) << 20);

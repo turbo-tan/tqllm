@@ -133,6 +133,74 @@ void test_dsa_indexer_tensor_core() {
     CHECK(dl_1b.download(size_t(ln * lk)) == dl_mb.download(size_t(ln * lk)));
     std::fprintf(stderr, "nemochonk-cuda: DSA TC128x8 20K (n=32) multi-block topk=EXACT\n");
 
+    // Persistent multi-step TC128 indexer check exceeding 2 * sm_count * 64 tokens, including trailing full and
+    // partial kNegInf tiles, verified against CPU BF16-rounded score reference for both idx_h in {4, 8}.
+    {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        CHECK(cudaGetDevice(&dev) == cudaSuccess);
+        CHECK(cudaGetDeviceProperties(&prop, dev) == cudaSuccess);
+        const int p_sm = std::max(1, prop.multiProcessorCount);
+        const int p_seq = 2 * p_sm * 64 + 195;  // > 2 * sm_count full tiles plus 3 full + 1 partial trailing tile
+        const int p_n = 33;                     // > 2 y-blocks for idx_h=4 (pass_t=32) and 3 y-blocks for idx_h=8
+        const int p_pos = p_seq - p_n - 128;    // leaves >= 1 full + partial trailing tile purely masked to kNegInf
+        const int p_k = 32;
+        const auto p_ik = rng.vec(size_t(p_seq) * idx_d, 0.35f);
+        std::vector<float> p_ik_bf(p_ik.size());
+        for (size_t i = 0; i < p_ik.size(); ++i) p_ik_bf[i] = round_bf16(p_ik[i]);
+        DevBuf<float> dp_ik(p_ik.size());
+        DevBuf<__nv_bfloat16> dp_ikc(p_ik.size());
+        dp_ik.upload(p_ik);
+        dsa_kv_write(dp_ik.p, dp_ik.p, dp_ik.p, dp_ikc.p, dp_ikc.p, dp_ikc.p, idx_d, idx_d, 0, p_seq, nullptr);
+        for (int idx_h : {4, 8}) {
+            const float w_scale = 1.0f / std::sqrt(float(idx_h * idx_d));
+            const auto p_iq = rng.vec(size_t(p_n) * size_t(idx_h) * idx_d, 0.35f);
+            const auto p_iw = rng.vec(size_t(p_n) * size_t(idx_h), 0.6f);
+            std::vector<float> p_iq_bf(p_iq.size());
+            for (size_t i = 0; i < p_iq.size(); ++i) p_iq_bf[i] = round_bf16(p_iq[i]);
+            DevBuf<float> dp_iq(p_iq.size()), dp_iw(p_iw.size()), dp_sc(size_t(p_n) * size_t(p_seq));
+            DevBuf<int> dp_tk(size_t(p_n) * p_k);
+            dp_iq.upload(p_iq);
+            dp_iw.upload(p_iw);
+            CHECK(cudaMemset(dp_sc.p, 0x7F, size_t(p_n) * size_t(p_seq) * sizeof(float)) == cudaSuccess);
+            dsa_indexer_topk(dp_iq.p, dp_iw.p, dp_ikc.p, dp_sc.p, dp_tk.p, idx_h, idx_d, p_pos, p_n, p_k, nullptr,
+                             nullptr, nullptr, p_seq);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const auto got_sc = dp_sc.download(size_t(p_n) * size_t(p_seq));
+            double max_valid_diff = 0.0;
+            constexpr float kNegInf = -3.402823466e+38f;
+            for (int t = 0; t < p_n; ++t) {
+                const int vlen = p_pos + t + 1;
+                const float * got_row = got_sc.data() + size_t(t) * size_t(p_seq);
+                for (int j = 0; j < p_seq; ++j) {
+                    if (j >= vlen) {
+                        CHECK(got_row[j] == kNegInf);
+                        continue;
+                    }
+                    // Spot-check dense coverage across early tiles, boundary tiles, and persistent step >= 1 tiles.
+                    const bool check_key = (j < 192) || (j >= 2 * p_sm * 64 - 128) || ((j & 63) == 0) ||
+                                           ((j & 63) == 63);
+                    if (!check_key) {
+                        CHECK(std::isfinite(got_row[j]));
+                        continue;
+                    }
+                    float tot = 0.0f;
+                    for (int h = 0; h < idx_h; ++h) {
+                        const float * qh = p_iq_bf.data() + (size_t(t) * size_t(idx_h) + size_t(h)) * idx_d;
+                        const float * kh = p_ik_bf.data() + size_t(j) * idx_d;
+                        float dot = 0.0f;
+                        for (int d = 0; d < idx_d; ++d) dot += qh[d] * kh[d];
+                        if (dot > 0.0f) tot += dot * (p_iw[size_t(t) * size_t(idx_h) + size_t(h)] * w_scale);
+                    }
+                    max_valid_diff = std::max(max_valid_diff, std::fabs(double(got_row[j]) - double(tot)));
+                }
+            }
+            CHECK(max_valid_diff < 1e-5);
+            std::fprintf(stderr, "nemochonk-cuda: DSA TC128x%d persistent (seq=%d, n=%d) max_diff=%.2e OK\n",
+                         idx_h, p_seq, p_n, max_valid_diff);
+        }
+    }
+
     // Long-context verify path (seq_len >= 32768, n in {2, 4, 8}): batched verify MUST match independent n=1
     // single-token decode BIT-IDENTICALLY (including a BF16-sensitive near-tie pair right at the top-K cutoff).
     const int v_seq = 32773, v_k = 2048;

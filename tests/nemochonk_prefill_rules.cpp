@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -42,6 +43,10 @@ void test_chunk_and_super_max_rules() {
           "resolve_chunk: clamps 8192 x 8 to 8191");
     check(nemochonk_resolve_chunk(4096, 512, 0, &clamped) == 4096 && !clamped,
           "resolve_chunk: guards top_k=0");
+    check(nemochonk_resolve_chunk(0, 1024, 64, &clamped) == 1023 && clamped,
+          "resolve_chunk: clamps default_chunk 1024 x 64 to 1023");
+    check(nemochonk_resolve_chunk(-1, 512, 200, &clamped) == 327 && clamped,
+          "resolve_chunk: clamps negative override default_chunk 512 x 200 to 327");
     bool threw = false;
     try { (void)nemochonk_resolve_chunk(16, 512, 10); } catch (const std::invalid_argument &) { threw = true; }
     check(threw, "resolve_chunk: rejects < 32");
@@ -94,6 +99,23 @@ void test_sorted_scatter_map() {
         v = int((s >> 10) % 1024u);
     }
     verify_matches_std_sort(big, "scatter_sort: randomized dense");
+    verify_matches_std_sort({42}, "scatter_sort: single element");
+    verify_matches_std_sort({7, 7, 7, 7, 7}, "scatter_sort: all equal");
+    verify_matches_std_sort({0, 1, 2, 2, 10, 500, 500, 327679}, "scatter_sort: already sorted");
+    verify_matches_std_sort({327679, 65535, 255, 0, -1, std::numeric_limits<int>::min(),
+                             std::numeric_limits<int>::max(), -1, 0, 327679},
+                            "scatter_sort: signed extremes and duplicates");
+    // Real super-window sparse assignment range: W = 32768, K = 10 (max_a = 327679), n = 5120.
+    std::vector<int> sw(5120);
+    s = 987654321u;
+    for (size_t i = 0; i < sw.size(); ++i) {
+        s = s * 1664525u + 1013904223u;
+        sw[i] = (i % 17u == 0u) ? 327679 : int(s % 327680u);
+    }
+    sw[0] = 327679;
+    sw[2560] = 0;
+    sw[5119] = 327679;
+    verify_matches_std_sort(sw, "scatter_sort: W=32768 K=10 n=5120 sparse with duplicates");
 }
 
 }  // namespace

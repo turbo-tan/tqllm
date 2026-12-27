@@ -937,7 +937,7 @@ private:
             static_assert(x3::XW_PMOE_COLS % x3::XW_PMOE_WIDE_COLS == 0,
                           "wide pmoe column group must divide narrow pmoe column group");
             const int dev_sms = num_sms();
-            const int w64_min_tokens = x3::xw_pmoe_wide_min_tokens(m.cols, N);
+            const int w64_min_tokens = x3::xw_pmoe_wide_min_tokens(m.cols, N, dev_sms);
             bool can_wide = true, can_wide128 = true;
             for (size_t c = 0; c < ncodecs; ++c) {
                 can_wide = can_wide && rb.codec_at(c)->pmoe_wide != nullptr;

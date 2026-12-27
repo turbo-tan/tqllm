@@ -364,16 +364,20 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
         cudaStream_t copy_s = bank_miss_stream ? bank_miss_stream : (miss_stream ? miss_stream.get() : s());
         cudaStream_t d2h_s = (d2h_stream && d2h_stream.get() != s()) ? d2h_stream.get() : copy_s;
         bool allow_streams_alt = false;
+        size_t alt_need_pad = 0;
         if (!in_vram_streams && copy_s != s() && max_pass_subs >= 2) {
             const size_t alt_b = size_t(chunk) * h_stride * sizeof(float);
+            const int eff_chunk_est = std::min(max_pass_w, chunk);
+            const size_t arena_est = size_t(nemochonk_super_prefill_dev_bytes(
+                max_pass_w, L, K, eff_chunk_est * K, E, eff_chunk_est));
             const size_t free_v = device_free_bytes();
-            const size_t need_pad = unbuilt_planned_bytes() + remaining_lazy_vram_pad(sw_horizon) + (size_t(160) << 20);
-            if (free_v > need_pad + alt_b) allow_streams_alt = true;
+            alt_need_pad = unbuilt_planned_bytes() + remaining_lazy_vram_pad(sw_horizon) + (size_t(160) << 20);
+            if (free_v > alt_need_pad + arena_est + alt_b) allow_streams_alt = true;
         }
         const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
         sp.allocate(max_pass_w, chunk, H, S, L, E, K, s(), copy_s, d2h_s, sw_cache, nvme_wave_slots, max_slot_b,
                     in_vram_streams, any_cpu_layer, pinned_cpu_x, max_pass_subs, allow_streams_alt, local_ranks,
-                    all_banked_moe_a8 ? sw_a8_wf : nullptr);
+                    all_banked_moe_a8 ? sw_a8_wf : nullptr, alt_need_pad);
         struct TempDequantScratchGuard {
             __half *& ptr; size_t & elems; __half * orig_ptr; size_t orig_elems;
             MixedExpertCache * cache = nullptr; bool attached_scratch = false;
@@ -1035,7 +1039,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                                   d.fmt->expert_a8_extra_bytes(L, F, r_sw_base, false)));
                             if (!dn_fused) {
                                 nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h,
-                                                                              a_batch * F, cfg.relu_clamp, s());
+                                                                              size_t(a_batch) * size_t(F), cfg.relu_clamp, s());
                             }
                         }
                         if (!dn_fused) run_proj(d, L, F, expert_act_h, expert_down_b, d_mmq, "down");

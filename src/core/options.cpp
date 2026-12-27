@@ -277,6 +277,7 @@ const char * engine_options_usage() {
            "          Flash-Next prefill: [--prefill-chunk N (16384)] [--prefill-sub N (2048)] [--prefill-stage N (192)] [--prefill-reserve-mb N (1000)]\n"
            "          [--prefill-arena-mb N (3800)] [--dense-cache-mb N (600)] [--prefill-borrow auto|all|N (auto)]\n"
            "          Flash-Next: [--ablate FILE (directional ablation from a TQAB file; docs/reference/options.md)]\n"
+           "          NemoChonk: [--nemochonk-chunk N] [--nemochonk-super-max N]\n"
            "          Looped models: [--loop-adapter FILE [--loop-passes N] [--loop-cd-omega F]] [--self-spec [--self-draft-adapter FILE]]\n"
            "          [-fit on|off (on)] [-fitt MiB free after loading (768; 256 under WSL)] [--vram-budget MiB GPU memory per card the engines plan inside (the whole card)] [-fitc smallest context the fit may set (4096)] [--mtp (draft with the model's own MTP head; text-only, greedy or sampled, --np 1) (not with -md)] [--no-mtp (disable native MTP where it defaults on, e.g. NemoChonk)] [-fitl on|off (on: pick KV / context / prefill buffers to fit and announce them; off: refuse instead)] [--allow-reduced-context] [--gemm-rows N (prefill FP16 weight blocks of N rows; 0 whole matrices)]\n"
            "          [--slot-reserve MiB free per parallel slot (128)] [--graph-cache captured CUDA graphs kept (256)] [--graph-keep-mb MiB: a graph miss also evicts while less is free (384)]\n";
