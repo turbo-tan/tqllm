@@ -13,6 +13,7 @@
 #include "quant_kernels.cuh"
 #include "x3.cuh"
 #include "window.hpp"
+#include "pmoe_mix_policy.hpp"
 
 static_assert(tqllm::x3::XW_DMAP_COLS == tqllm_cuda::kDedupCols &&
               tqllm::x3::XW_DMAP_STRIDE == tqllm_cuda::kDedupStride,
@@ -970,6 +971,17 @@ private:
                 plan_wide(WN128, can_wide128),
             };
 
+            std::vector<uint8_t> codec_mixable(ncodecs, 0);
+            bool any_mixable = false;
+            if (rb.bank.padded && ncodecs > 1) {
+                for (size_t c = 0; c < ncodecs; ++c) {
+                    const auto* cd = rb.codec_at(c);
+                    codec_mixable[c] = x3::xw_pmoe_is_mixable_mul1(cd->id, cd->words) ? 1 : 0;
+                    any_mixable = any_mixable || (codec_mixable[c] != 0);
+                }
+            }
+            const int mix_bucket = int(ncodecs);
+
             auto& lists = sc.pm_lists;
             auto& list_codec = sc.pm_list_codec;
             lists.clear();
@@ -1045,6 +1057,17 @@ private:
                     }
                 }
             }
+            if (any_mixable) {
+                const x3::XwPmoeTierSpec tier_specs[3] = {
+                    {tiers[0].n, tiers[0].col_blk, tiers[0].lim, tiers[0].a, tiers[0].p},
+                    {tiers[1].n, tiers[1].col_blk, tiers[1].lim, tiers[1].a, tiers[1].p},
+                    {tiers[2].n, tiers[2].col_blk, tiers[2].lim, tiers[2].a, tiers[2].p},
+                };
+                x3::xw_pmoe_coalesce_mixed_lists(
+                    lists, list_codec, codec_mixable, mix_bucket, tier_specs, rows, m.cols, kp,
+                    +[](void* p) { return static_cast<half*>(p); },
+                    +[](void* p) { return static_cast<float*>(p); });
+            }
             if (lists.empty()) return true;
             const size_t list_bytes = lists.size() * sizeof(x3::XwPmoeList);
             auto* dl = static_cast<x3::XwPmoeList*>(grow(reinterpret_cast<void**>(&sc.moe_pl), sc.moe_pl_cap, list_bytes));
@@ -1100,11 +1123,19 @@ private:
             if (rb.bank.padded && layouts_known) x3::x3_slot_check(dl, int(lists.size()), rb.bank, s);
             // the lists share the A / P scratch: launches in stream order, each list's outputs written before the next
             for (size_t i = 0; i < lists.size(); ++i) {
-                const auto* codec = rb.codec_at(size_t(list_codec[i]));
-                const auto fn = (lists[i].n == WN128) ? codec->pmoe_wide128
-                              : (lists[i].n == WN)    ? codec->pmoe_wide
-                                                      : codec->pmoe;
-                fn(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
+                const int ci = list_codec[i];
+                if (ci == mix_bucket) {
+                    const auto fn = (lists[i].n == WN128) ? &x3::x3_mul1_mix_pmoe_wide128
+                                  : (lists[i].n == WN)    ? &x3::x3_mul1_mix_pmoe_wide
+                                                          : &x3::x3_mul1_mix_pmoe;
+                    fn(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
+                } else {
+                    const auto* codec = rb.codec_at(size_t(ci));
+                    const auto fn = (lists[i].n == WN128) ? codec->pmoe_wide128
+                                  : (lists[i].n == WN)    ? codec->pmoe_wide
+                                                          : codec->pmoe;
+                    fn(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
+                }
             }
             return true;
         }

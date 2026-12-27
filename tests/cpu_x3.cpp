@@ -1,5 +1,6 @@
 #include "cpu_x3.hpp"
 #include "x3_record.hpp"
+#include "x3/pmoe_mix_policy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -508,6 +509,109 @@ void test_kslice_subnormal_and_nonfinite() {
     check(any_nonfin, "+Inf input propagates cleanly through fallback");
 }
 
+void test_pmoe_mix_coalesce() {
+    check(tqllm::x3::xw_pmoe_is_mixable_mul1(tqllm::X3_CODEC_MUL1, 16), "KH=2 mixable");
+    check(tqllm::x3::xw_pmoe_is_mixable_mul1(tqllm::X3_CODEC_MUL1, 40), "KH=5 mixable");
+    check(tqllm::x3::xw_pmoe_is_mixable_mul1(tqllm::X3_CODEC_MUL1, 64), "KH=8 mixable");
+    check(!tqllm::x3::xw_pmoe_is_mixable_mul1(tqllm::X3_CODEC_MUL1, 80), "KH=10 not mixable");
+    check(!tqllm::x3::xw_pmoe_is_mixable_mul1(2, 32), "non-mul1 codec not mixable");
+
+    struct FakePart {
+        int rows = 0, kparts = 1, item0 = 0, out_off = 0;
+        uint16_t * A = nullptr;
+        float * P = nullptr;
+    };
+    struct FakeList {
+        FakePart p[16];
+        int count = 0, cols = 0, n = 0, items = 0;
+    };
+
+    const int rows = 1536, cols = 7168, kp = 7;
+    uint16_t a_nar[16 * 16] = {};
+    float p_nar[16 * 16] = {};
+    uint16_t a_w64[8 * 64] = {};
+    float p_w64[8 * 64] = {};
+    const tqllm::x3::XwPmoeTierSpec tiers[3] = {
+        {16, 1024, 16, a_nar, p_nar},
+        {64, 128, 8, a_w64, p_w64},
+        {128, 128, 0, nullptr, nullptr},
+    };
+    const int item_step_nar = ((rows + 1023) / 1024) * kp;
+    const std::vector<uint8_t> mixable = {1, 1, 1, 1, 0};  // 4 mixable + 1 non-mixable (e.g. KH=10)
+    const int mix_bucket = 5;
+    auto cast_a = +[](void * p) { return static_cast<uint16_t *>(p); };
+    auto cast_p = +[](void * p) { return static_cast<float *>(p); };
+
+    // 4 under-filled narrow lists of 4 parts (wave_16) -> 1 mixed list of 16 parts
+    {
+        std::vector<FakeList> lists(4);
+        std::vector<int> list_codec = {0, 1, 2, 3};
+        for (int c = 0; c < 4; ++c) {
+            lists[size_t(c)].count = 4;
+            lists[size_t(c)].cols = cols;
+            lists[size_t(c)].n = 16;
+            lists[size_t(c)].items = 4 * item_step_nar;
+            for (int u = 0; u < 4; ++u) {
+                lists[size_t(c)].p[u] = {rows, kp, u * item_step_nar, 16 + 8 * c, nullptr, nullptr};
+            }
+        }
+        tqllm::x3::xw_pmoe_coalesce_mixed_lists(lists, list_codec, mixable, mix_bucket, tiers, rows, cols, kp,
+                                                cast_a, cast_p);
+        check(lists.size() == 1 && list_codec.size() == 1, "wave_16 4x4 coalesces into 1 list");
+        check(list_codec[0] == mix_bucket && lists[0].count == 16 && lists[0].items == 16 * item_step_nar,
+              "coalesced wave_16 list count/items/codec");
+        for (int u = 0; u < 16; ++u) {
+            check(lists[0].p[u].item0 == u * item_step_nar, "coalesced item0 exact");
+            check(lists[0].p[u].out_off == 16 + 8 * (u / 4), "coalesced out_off preserved");
+            check(lists[0].p[u].A == a_nar + size_t(u) * 16 * size_t(cols), "coalesced A offset exact");
+            check(lists[0].p[u].P == p_nar + size_t(u) * size_t(kp) * 16 * size_t(rows), "coalesced P offset exact");
+        }
+    }
+
+    // Full narrow list (count=16) + non-mixable list + two partial lists -> full & non-mixable stay specialized
+    {
+        std::vector<FakeList> lists(4);
+        std::vector<int> list_codec = {0, 4, 1, 2};
+        lists[0].count = 16; lists[0].cols = cols; lists[0].n = 16; lists[0].items = 16 * item_step_nar;
+        lists[1].count = 3;  lists[1].cols = cols; lists[1].n = 16; lists[1].items = 3 * item_step_nar;
+        lists[2].count = 2;  lists[2].cols = cols; lists[2].n = 16; lists[2].items = 2 * item_step_nar;
+        lists[3].count = 3;  lists[3].cols = cols; lists[3].n = 16; lists[3].items = 3 * item_step_nar;
+        for (int c = 0; c < 4; ++c)
+            for (int u = 0; u < lists[size_t(c)].count; ++u)
+                lists[size_t(c)].p[u] = {rows, kp, u * item_step_nar, 16 + 8 * list_codec[size_t(c)], nullptr, nullptr};
+
+        tqllm::x3::xw_pmoe_coalesce_mixed_lists(lists, list_codec, mixable, mix_bucket, tiers, rows, cols, kp,
+                                                cast_a, cast_p);
+        check(lists.size() == 3, "full + non-mixable preserved, 2 partials merged");
+        check(list_codec[0] == 0 && lists[0].count == 16, "full list kept specialized");
+        check(list_codec[1] == 4 && lists[1].count == 3, "non-mixable list untouched");
+        check(list_codec[2] == mix_bucket && lists[2].count == 5, "two partials merged into mixed list");
+    }
+
+    // Single-codec packed partials stay specialized (not mix_bucket); wide64 and narrow stay disjoint
+    {
+        std::vector<FakeList> lists(4);
+        std::vector<int> list_codec = {1, 1, 0, 2};
+        lists[0].count = 2; lists[0].n = 16;
+        lists[1].count = 3; lists[1].n = 16;
+        lists[2].count = 2; lists[2].n = 64;
+        lists[3].count = 2; lists[3].n = 64;
+        for (int i = 0; i < 4; ++i) {
+            lists[size_t(i)].cols = cols;
+            const int cb = (lists[size_t(i)].n == 64) ? 128 : 1024;
+            const int step = ((rows + cb - 1) / cb) * kp;
+            lists[size_t(i)].items = lists[size_t(i)].count * step;
+            for (int u = 0; u < lists[size_t(i)].count; ++u)
+                lists[size_t(i)].p[u] = {rows, kp, u * step, 24, nullptr, nullptr};
+        }
+        tqllm::x3::xw_pmoe_coalesce_mixed_lists(lists, list_codec, mixable, mix_bucket, tiers, rows, cols, kp,
+                                                cast_a, cast_p);
+        check(lists.size() == 2, "narrow and wide64 each coalesce separately");
+        check(list_codec[0] == 1 && lists[0].n == 16 && lists[0].count == 5, "single-codec merge stays specialized");
+        check(list_codec[1] == mix_bucket && lists[1].n == 64 && lists[1].count == 4, "wide64 merges into mixed");
+    }
+}
+
 }  // namespace
 
 int main() try {
@@ -520,6 +624,7 @@ int main() try {
     test_dequant_records_f32();
     test_kslice_wide_nt_blk_and_prefetch();
     test_kslice_subnormal_and_nonfinite();
+    test_pmoe_mix_coalesce();
     std::puts("cpu_x3: ok");
     return 0;
 } catch (const std::exception & e) {

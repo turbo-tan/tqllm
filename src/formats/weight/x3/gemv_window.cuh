@@ -176,10 +176,10 @@ __device__ __forceinline__ void xw_item(const List& L, int item, uint32_t* xw_sm
     using G = XwGeom;
     constexpr int PF = xw_gemv_pf<Codec>();
     static_assert(PF % G::FOLD == 0, "xw_gemv_pf must be a multiple of XwGeom::FOLD");
-    constexpr bool PACKED = Codec::packed_wnt(G::WNT);
+    constexpr bool PACKED = Codec::packed_ceil_wnt(G::WNT);
     constexpr int TWORDS = Codec::u32words;
-    constexpr int LOADS = Codec::loads(G::WNT);
-    constexpr int LSTRIDE = Codec::ld_stride_wnt(G::WNT);
+    constexpr int LOADS = Codec::loads_ceil(G::WNT);
+    constexpr int LSTRIDE = Codec::ld_stride_ceil(G::WNT);
 
     int pi = 0;
     if constexpr (std::is_same_v<List, XwList>) {
@@ -207,10 +207,10 @@ __device__ __forceinline__ void xw_item(const List& L, int item, uint32_t* xw_sm
     const size_t slice_stride = (size_t) ntiles * TWORDS;
     const uint32_t* bp = P.B + (size_t) x3_tile_offset(ks0, group * G::WNT, ntiles) * TWORDS + lane;
     auto ld_b = [&](int i, int l) -> uint32_t {
-        if constexpr (Codec::ld_lanes_wnt(G::WNT) < 32)
-            return lane < Codec::ld_lanes_wnt(G::WNT) ? __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0u;
-        else
-            return __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE);
+        const int nlanes = Codec::ld_lanes_load(G::WNT, l);
+        if (nlanes < 32)
+            return lane < nlanes ? __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0u;
+        return __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE);
     };
 
     uint32_t pf[PF][LOADS];

@@ -439,6 +439,72 @@ int main() try {
         }
         std::printf("own-size slots: %d sets above top-k placed, %d refused\n", crowded, refused);
     }
+    {   // Coalesced mixed-width prompt across all Mul1MixCodec widths KH={2..8} + non-mixable KH=10,
+        // covering narrow16, wide64, and wide128 at kparts=1 (FUSED_OUT=1) and kparts=2 (FUSED_OUT=0).
+        constexpr int E8 = 8;
+        constexpr int KH8[E8] = {2, 3, 4, 5, 6, 7, 8, 10};
+        const int cnt8[E8] = {10, 40, 80, 12, 50, 90, 8, 45};
+        std::uniform_real_distribution<float> rnd(-1.0f, 1.0f);
+        std::vector<void *> ref_allocs;
+        auto up_fn = [&](const void * src, size_t nbytes) -> const void * {
+            void * dst = nullptr;
+            check(cudaMalloc(&dst, nbytes));
+            check(cudaMemcpy(dst, src, nbytes, cudaMemcpyHostToDevice));
+            ref_allocs.push_back(dst);
+            return dst;
+        };
+        for (const auto & dims : {std::array<int, 2>{512, 1024}, std::array<int, 2>{384, 3072}}) {
+            const int rows = dims[0], cols = dims[1];
+            const size_t slot_b = x3_padded_slot_bytes(rows, cols, 80);
+            std::vector<char> recs, slots(size_t(E8) * slot_b, char(0x5a));
+            std::vector<uint8_t> layouts(E8);
+            for (int e = 0; e < E8; ++e) {
+                const X3Record rec = x3_record_make(uint32_t(rows), uint32_t(cols), uint32_t(8 * KH8[e]), X3_CODEC_MUL1);
+                std::vector<uint16_t> tr(x3_trellis_bytes(rows, cols, rec.words) / 2);
+                for (auto & w : tr) w = uint16_t(rng() >> 16);
+                std::vector<__half> sc(size_t(rows) + size_t(cols));
+                for (auto & h : sc) h = __float2half(0.5f + std::fabs(rnd(rng)));
+                auto put = [&](const void * p, size_t n) { recs.insert(recs.end(), static_cast<const char *>(p), static_cast<const char *>(p) + n); };
+                put(&rec, sizeof rec); put(tr.data(), tr.size() * 2); put(sc.data(), sc.size() * 2);
+                char * sl = slots.data() + size_t(e) * slot_b;
+                std::memcpy(sl, &rec, sizeof rec);
+                std::memcpy(sl + x3_slot_trellis_offset(rows, cols), tr.data(), tr.size() * 2);
+                std::memcpy(sl + x3_slot_suh_offset(), sc.data(), sc.size() * 2);
+                layouts[size_t(e)] = uint8_t(KH8[e]);
+            }
+            wf->warm_expert_bank(rows, cols, slot_b);
+            const Mat ref = wf->load(recs, rows * E8, cols, up_fn, st);
+            Device<char> d_slots(slots.size());
+            d_slots.put(slots);
+            Mat bank{d_slots.p, GGML_X3, rows * E8, cols, nullptr, wf, nullptr, uint32_t(slot_b)};
+            bank.slot_layouts = layouts.data();
+            const int cap = 96;
+            int total = 0;
+            std::vector<int> cs(E8), gs(size_t(E8) * cap, -1);
+            for (int e = 0; e < E8; ++e) {
+                cs[size_t(e)] = cnt8[e];
+                for (int i = 0; i < cnt8[e]; ++i) gs[size_t(e) * cap + i] = total++;
+            }
+            std::vector<__half> x(size_t(total) * cols);
+            for (auto & v : x) v = __float2half(rnd(rng));
+            Device<__half> dx(x.size()); dx.put(x);
+            Device<int> dgs(gs.size()); dgs.put(gs);
+            const size_t el = size_t(total) * rows;
+            Device<__nv_bfloat16> y0(el), y1(el);
+            check(cudaMemsetAsync(y0.p, 0xA5, el * 2, st));
+            check(cudaMemsetAsync(y1.p, 0x5A, el * 2, st));
+            require(wf->expert_gemm_with_host_counts(ref, dx.p, y0.p, rows, nullptr, cs.data(), dgs.p, cap, E8, 1, true, st),
+                    "mixed-width 8-codec ref expert_gemm");
+            require(wf->expert_gemm_with_host_counts(bank, dx.p, y1.p, rows, nullptr, cs.data(), dgs.p, cap, E8, 1, true, st),
+                    "mixed-width 8-codec coalesced expert_gemm");
+            check(cudaStreamSynchronize(st));
+            wf->check_expert_slots();
+            const auto a = y0.get(el), b = y1.get(el);
+            require(std::memcmp(a.data(), b.data(), el * 2) == 0, "mixed-width 8-codec coalesced gemm == descriptor bit-for-bit");
+        }
+        for (void * p : ref_allocs) cudaFree(p);
+        ref_allocs.clear();
+    }
     check(cudaStreamDestroy(ms));
     check(cudaStreamDestroy(st));
     std::puts("X3 padded expert bank (mixed widths: evictions, copy-back, rebuild, transient scratch, grouped prompt) PASS");
