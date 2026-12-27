@@ -31,10 +31,68 @@ RUN --mount=type=cache,target=/root/.cache/ccache \
         LD_LIBRARY_PATH=/usr/local/cuda/compat /out/tqserve --version 2>&1 | tee /tmp/version; \
         grep -q "^tqserve $C" /tmp/version || { echo "tqserve --version does not report commit $C"; exit 1; } ;; esac; }
 
-FROM nvidia/cuda:13.0.1-runtime-ubuntu24.04
+# Stage only the shared libraries tqserve, tqtokenize and tqfn-pack need (direct + transitive DT_NEEDED),
+# keeping relative SONAME symlinks under /usr/lib/<multiarch> for both x86_64-linux-gnu and aarch64-linux-gnu.
+# libcuda.so.1 and libnvidia-ml.so.1 come from the host driver via nvidia-container-toolkit; libwebp7 and
+# standard system libraries come from Ubuntu.
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) multiarch=x86_64-linux-gnu ;; \
+      arm64) multiarch=aarch64-linux-gnu ;; \
+      *) echo "unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    dest="/out/lib/${multiarch}"; \
+    mkdir -p "$dest" /out/licenses; \
+    copy_so() { \
+      src="$1"; \
+      [ -e "$src" ] || { echo "missing required library: $src" >&2; exit 1; }; \
+      real="$(readlink -f "$src")"; \
+      [ -f "$real" ] || { echo "library target is not a regular file: $src -> $real" >&2; exit 1; }; \
+      cp -a "$real" "$dest/$(basename "$real")"; \
+      if [ "$(basename "$src")" != "$(basename "$real")" ]; then \
+        ln -sfn "$(basename "$real")" "$dest/$(basename "$src")"; \
+      fi; \
+    }; \
+    for lib in \
+      /usr/local/cuda/lib64/libcudart.so.13 \
+      /usr/local/cuda/lib64/libcublas.so.13 \
+      /usr/local/cuda/lib64/libcublasLt.so.13 \
+      /usr/local/cuda/lib64/libcusolver.so.12 \
+      /usr/local/cuda/lib64/libcusparse.so.12 \
+      /usr/local/cuda/lib64/libnvJitLink.so.13 \
+      "/usr/lib/${multiarch}/libnccl.so.2"; do \
+      copy_so "$lib"; \
+    done; \
+    for bin in /out/tqserve /out/tqtokenize /out/tqfn-pack; do \
+      LD_LIBRARY_PATH="${dest}:/usr/local/cuda/compat" ldd "$bin" > /tmp/ldd.out; \
+      cat /tmp/ldd.out; \
+      if grep -q 'not found' /tmp/ldd.out; then \
+        echo "unresolved shared library in $bin" >&2; exit 1; \
+      fi; \
+      if grep -E '=> /usr/local/cuda' /tmp/ldd.out | grep -vqE '=> /usr/local/cuda[^/]*/compat/'; then \
+        echo "CUDA library not staged in $dest for $bin" >&2; exit 1; \
+      fi; \
+    done; \
+    rm -f /tmp/ldd.out; \
+    for lic in /usr/local/cuda/EULA.txt /usr/local/cuda/DOCS /usr/local/cuda/README /NGC-DL-CONTAINER-LICENSE; do \
+      if [ -f "$lic" ]; then cp -aL "$lic" /out/licenses/; fi; \
+    done; \
+    [ -f /out/licenses/EULA.txt ] || { echo "missing CUDA EULA.txt" >&2; exit 1; }; \
+    if [ -f /usr/share/doc/libnccl2/copyright ]; then \
+      cp -aL /usr/share/doc/libnccl2/copyright /out/licenses/NCCL-copyright; \
+    else \
+      echo "missing libnccl2 copyright notice" >&2; exit 1; \
+    fi
+
+FROM ubuntu:24.04
+# Required by nvidia-container-toolkit to expose the host driver (libcuda.so.1) and NVML (libnvidia-ml.so.1).
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    NVIDIA_REQUIRE_CUDA="cuda>=13.0"
 # libwebp7: the runtime half of WebP input; the build stage links against libwebp-dev
 RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates curl libwebp7 \
       && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/lib/ /usr/lib/
 COPY --from=build /out/tqserve /usr/local/bin/tqserve
 COPY --from=build /out/tqtokenize /usr/local/bin/tqtokenize
 COPY --from=build /out/tqfn-pack /usr/local/bin/tqfn-pack
@@ -44,8 +102,16 @@ COPY docker/entrypoint.sh /usr/local/bin/tqllm-entrypoint
 # directly, not the build stage, because the build stage never copied them in.
 COPY LICENSE NOTICE /usr/local/share/tqllm/
 COPY licenses/ /usr/local/share/tqllm/licenses/
+COPY --from=build /out/licenses/ /usr/local/share/tqllm/licenses/nvidia/
 COPY third_party/jinja/LICENSE /usr/local/share/tqllm/third_party/jinja/LICENSE
 COPY third_party/jinja/NOTICE /usr/local/share/tqllm/third_party/jinja/NOTICE
-RUN chmod +x /usr/local/bin/tqllm-entrypoint
+RUN ldconfig && chmod +x /usr/local/bin/tqllm-entrypoint && \
+    for bin in /usr/local/bin/tqserve /usr/local/bin/tqtokenize /usr/local/bin/tqfn-pack; do \
+      ldd "$bin" > /tmp/ldd.out; \
+      if grep 'not found' /tmp/ldd.out | grep -vqE '^[[:space:]]*libcuda\.so\.1 => not found$'; then \
+        cat /tmp/ldd.out >&2; exit 1; \
+      fi; \
+    done; \
+    rm -f /tmp/ldd.out
 EXPOSE 8086
 ENTRYPOINT ["tqllm-entrypoint"]
