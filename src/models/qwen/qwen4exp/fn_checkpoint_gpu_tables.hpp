@@ -7,7 +7,7 @@ inline void Checkpoint::prepare_gpu_ple(size_t keep_host) const {
     const char * env = std::getenv("TQFN_GPU_PLE");
     if (env && *env && std::atoi(env) == 0) return;
     const auto & f = file("per_layer_token_embd.weight");
-    if (f.folder() || !f.is_warmed("per_layer_token_embd.weight")) return;
+    if (f.folder()) return;
     const auto & t = f.file().tensors.at("per_layer_token_embd.weight");
     if (t.built() || !tqllm_cuda::fn_ple_gpu_type_supported(t.type) || t.ne.size() != 2 ||
         config.ple_dim <= 0 || t.ne[0] != uint64_t(config.ple_dim) || (config.ple_dim % 32) || t.ne[1] == 0)
@@ -22,8 +22,7 @@ inline void Checkpoint::prepare_gpu_ple(size_t keep_host) const {
     uint64_t blk = 0, bpb = 0;
     if (!tqllm::gguf_block_layout(t.type, blk, bpb) || !blk || (uint64_t(config.ple_dim) % blk) != 0) return;
     const uint64_t row_b = (uint64_t(config.ple_dim) / blk) * bpb;
-    const auto v = f.tensor("per_layer_token_embd.weight");
-    if (!row_b || !v.data || (uintptr_t(v.data) & 1u) != 0u || v.size / row_b < t.ne[1]) return;
+    if (!row_b || t.bytes / row_b < t.ne[1]) return;
     for (int hd = 0; hd < num_heads; ++hd) {
         const uint64_t vs = config.ple.vocab_sizes[size_t(hd)], off = config.ple.offsets[size_t(hd)];
         if (vs == 0 || off > t.ne[1] || vs > t.ne[1] - off) return;
@@ -32,9 +31,18 @@ inline void Checkpoint::prepare_gpu_ple(size_t keep_host) const {
     std::ifstream mi("/proc/meminfo");
     const std::string mem_text((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
     const size_t avail = tqllm::host_available_bytes(mem_text);
+    if (!f.is_warmed("per_layer_token_embd.weight")) {
+        const std::string msg = tqllm::flashnext::format_gpu_table_unwarmed_warning(
+            "PLE", size_t(t.bytes), avail, "using host gather (~35-40% slower decode)");
+        std::fputs(msg.c_str(), stderr);
+        return;
+    }
+
+    const auto v = f.tensor("per_layer_token_embd.weight");
+    if (!v.data || (uintptr_t(v.data) & 1u) != 0u || v.size / row_b < t.ne[1]) return;
     if (!tqllm::flashnext::optional_pin_fits(v.size, avail, keep_host)) {
         const std::string msg = tqllm::flashnext::format_gpu_table_skip_warning(
-            "PLE", v.size, avail, keep_host, "using host gather (decode may be ~35-40% slower)", "avail");
+            "PLE", v.size, avail, keep_host, "using host gather (~35-40% slower decode)", "avail");
         std::fputs(msg.c_str(), stderr);
         return;
     }
@@ -146,7 +154,7 @@ inline void Checkpoint::prepare_gpu_embd(size_t keep_free) const {
     const size_t min_keep = tqllm::flashnext::context_keep(tqllm::flashnext::MemShape{}, tqllm::flashnext::MemRun{}).reserve;
     const size_t margin = std::max(keep_free, min_keep);
     const size_t free_b = tqllm::device_free_bytes();
-    if (free_b <= margin || free_b - margin < raw.size) {
+    if (!tqllm::flashnext::optional_pin_fits(raw.size, free_b, margin)) {
         if (!gpu_embd_skip_warned_) {
             const std::string msg = tqllm::flashnext::format_gpu_table_skip_warning(
                 "token_embd", raw.size, free_b, margin, "using host lookup", "free");

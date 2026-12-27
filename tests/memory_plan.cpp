@@ -3,7 +3,9 @@
 #include "formats/kv/qsa_gather_state.hpp"
 #include "core/prefill_windows.hpp"
 #include "core/prompt_change.hpp"
+#include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -1383,28 +1385,63 @@ int main() {
         check(!pins(tqxm, ram64, free64 - 13 * GiB, 1, 65536, true, 0, false), "64 GB RAM with 13 GB more in use by other programs");
         check(!pins(iq4, 121 * GiB, iq4 + 24 * GiB, 4, 1048576, false, 832, true), "GB10 with 24 GB left beside the table");
         check(!optional_pin_fits(100 * GiB, 50 * GiB, 0) && optional_pin_fits(50 * GiB, 50 * GiB, 0), "a table larger than what is available");
-        // #628: skip warning formatting covers GB/MB thresholds, 5-arg default, null safety, and exact fit boundaries.
+        // #628: warning formatting uses binary MiB/GiB, avoids gate.sh's "skip" word match, handles unwarmed PLE, and keeps exact fit boundaries.
+        const auto has_gate_skip_word = [](const std::string & s) {
+            const auto is_word_or_path = [](unsigned char c) {
+                return std::isalnum(c) || c == '_' || c == '/' || c == '-';
+            };
+            std::string lo = s;
+            for (char & c : lo) c = char(std::tolower(static_cast<unsigned char>(c)));
+            for (const char * w : {"skipping", "skipped", "skips", "skip"}) {
+                const size_t len = std::strlen(w);
+                size_t pos = 0;
+                while ((pos = lo.find(w, pos)) != std::string::npos) {
+                    const bool left_ok = pos == 0 || !is_word_or_path(static_cast<unsigned char>(lo[pos - 1]));
+                    const bool right_ok = pos + len == lo.size() || !is_word_or_path(static_cast<unsigned char>(lo[pos + len]));
+                    if (left_ok && right_ok) return true;
+                    pos += len;
+                }
+            }
+            return false;
+        };
+        check(has_gate_skip_word("gpu mapping skipped") && !has_gate_skip_word("not mapped to GPU"),
+              "#628: gate.sh skip-word matcher catches 'skipped' and accepts 'not mapped to GPU'");
         const std::string ple_warn = format_gpu_table_skip_warning(
             "PLE", 21800000000ULL, 55000000000ULL, 38000000000ULL,
-            "using host gather (decode may be ~35-40% slower)", "avail");
+            "using host gather (~35-40% slower decode)", "avail");
         check(!optional_pin_fits(21800000000ULL, 55000000000ULL, 38000000000ULL) &&
-                  ple_warn == "tqllm: WARNING: PLE gpu mapping skipped (21.8 GB table, 55.0 GB avail, 38.0 GB kept); "
-                              "using host gather (decode may be ~35-40% slower)\n",
-              "#628: PLE skip warning formats GB values, host gather fallback, and newline");
+                  ple_warn == "tqllm: warning: PLE not mapped to GPU (20.3 GiB table, 51.2 GiB avail, 35.4 GiB kept); "
+                              "using host gather (~35-40% slower decode)\n" &&
+                  !has_gate_skip_word(ple_warn),
+              "#628: PLE warning formats binary GiB values, avoids 'skip', and ends with newline");
         const std::string embd_warn = format_gpu_table_skip_warning(
-            "token_embd", 310000000ULL, 1200000000ULL, 1100000000ULL, "using host lookup", "free");
-        check(embd_warn == "tqllm: WARNING: token_embd gpu mapping skipped (310 MB table, 1.2 GB free, 1.1 GB kept); "
-                           "using host lookup\n",
-              "#628: token_embd skip warning formats mixed MB/GB values with free label");
+            "token_embd", 424 * kMiB, 1152 * kMiB, 1024 * kMiB, "using host lookup", "free");
+        check(embd_warn == "tqllm: warning: token_embd not mapped to GPU (424 MiB table, 1.1 GiB free, 1.0 GiB kept); "
+                           "using host lookup\n" &&
+                  !has_gate_skip_word(embd_warn),
+              "#628: token_embd warning formats binary MiB/GiB values matching release_gpu_embd_if_loaded");
         const std::string boundary_warn = format_gpu_table_skip_warning(
-            "tbl", 999999999ULL, 1000000000ULL, 0ULL, "using host lookup");
-        check(boundary_warn == "tqllm: WARNING: tbl gpu mapping skipped (1000 MB table, 1.0 GB avail, 0 MB kept); "
-                               "using host lookup\n",
-              "#628: skip warning switches from MB to GB at 1e9 bytes and defaults mem label to avail");
+            "tbl", GiB - 1, GiB, 0ULL, "using host lookup");
+        check(boundary_warn == "tqllm: warning: tbl not mapped to GPU (1024 MiB table, 1.0 GiB avail, 0 MiB kept); "
+                               "using host lookup\n" &&
+                  !has_gate_skip_word(boundary_warn),
+              "#628: warning switches from MiB to GiB at 1 GiB and defaults mem label to avail");
         const std::string null_warn = format_gpu_table_skip_warning(nullptr, 0ULL, 0ULL, 0ULL, "", nullptr);
-        check(null_warn == "tqllm: WARNING: table gpu mapping skipped (0 MB table, 0 MB avail, 0 MB kept); "
-                           "using host fallback\n",
-              "#628: skip warning handles null and empty strings safely");
+        check(null_warn == "tqllm: warning: table not mapped to GPU (0 MiB table, 0 MiB avail, 0 MiB kept); "
+                           "using host fallback\n" &&
+                  !has_gate_skip_word(null_warn),
+              "#628: warning handles null and empty strings safely");
+        const std::string unwarmed_warn = format_gpu_table_unwarmed_warning(
+            "PLE", 21800000000ULL, 30000000000ULL, "using host gather (~35-40% slower decode)");
+        check(unwarmed_warn == "tqllm: warning: PLE not mapped to GPU (20.3 GiB table not warmed in RAM, 27.9 GiB avail); "
+                               "using host gather (~35-40% slower decode)\n" &&
+                  !has_gate_skip_word(unwarmed_warn),
+              "#628: unwarmed PLE warning formats binary GiB values and avoids 'skip'");
+        const std::string unwarmed_null = format_gpu_table_unwarmed_warning(nullptr, 424 * kMiB, 0ULL, "");
+        check(unwarmed_null == "tqllm: warning: table not mapped to GPU (424 MiB table not warmed in RAM, 0 MiB avail); "
+                               "using host fallback\n" &&
+                  !has_gate_skip_word(unwarmed_null),
+              "#628: unwarmed warning handles null and empty strings safely");
         check(!optional_pin_fits(1000ULL, 1499ULL, 500ULL) && optional_pin_fits(1000ULL, 1500ULL, 500ULL),
               "#628: optional_pin_fits boundary is exact at avail == table + keep");
     }

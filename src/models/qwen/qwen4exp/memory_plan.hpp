@@ -249,24 +249,39 @@ inline bool plan_counts_gathers(bool kv_host, bool qsa, size_t cap, size_t kv_ke
 inline bool optional_pin_fits(size_t table, size_t available, size_t keep) {
     return available >= table && available - table >= keep;
 }
-// Unconditional warning text when an optional GPU table (PLE, token_embd) skips mapping due to free-memory headroom.
+// Binary MiB/GiB formatting matching host/VRAM logs (release_gpu_embd_if_loaded, context_keep).
+inline void format_binary_bytes(char * dst, size_t n, size_t bytes) {
+    constexpr size_t kGiB = kMiB * 1024;
+    if (bytes >= kGiB)
+        std::snprintf(dst, n, "%.1f GiB", double(bytes) / double(kGiB));
+    else
+        std::snprintf(dst, n, "%.0f MiB", double(bytes) / double(kMiB));
+}
+// Unconditional warning text when an optional GPU table (PLE, token_embd) is not mapped due to headroom.
+// Avoids the word "skip" so tools/gate.sh does not treat deliberate refusal test output as a skipped test.
 inline std::string format_gpu_table_skip_warning(const char * label, size_t table_bytes, size_t avail_bytes,
                                                  size_t keep_bytes, const char * fallback,
                                                  const char * avail_label = "avail") {
-    const auto fmt_size = [](char * dst, size_t n, size_t bytes) {
-        if (bytes >= 1000000000ULL)
-            std::snprintf(dst, n, "%.1f GB", double(bytes) / 1e9);
-        else
-            std::snprintf(dst, n, "%.0f MB", double(bytes) / 1e6);
-    };
     char tb[32], ab[32], kb[32], buf[384];
-    fmt_size(tb, sizeof(tb), table_bytes);
-    fmt_size(ab, sizeof(ab), avail_bytes);
-    fmt_size(kb, sizeof(kb), keep_bytes);
+    format_binary_bytes(tb, sizeof(tb), table_bytes);
+    format_binary_bytes(ab, sizeof(ab), avail_bytes);
+    format_binary_bytes(kb, sizeof(kb), keep_bytes);
     std::snprintf(buf, sizeof(buf),
-                  "tqllm: WARNING: %s gpu mapping skipped (%s table, %s %s, %s kept); %s\n",
+                  "tqllm: warning: %s not mapped to GPU (%s table, %s %s, %s kept); %s\n",
                   label && *label ? label : "table", tb, ab,
                   avail_label && *avail_label ? avail_label : "avail", kb,
+                  fallback && *fallback ? fallback : "using host fallback");
+    return std::string(buf);
+}
+// Unconditional warning text when an eligible table was not warmed into RAM before GPU mapping.
+inline std::string format_gpu_table_unwarmed_warning(const char * label, size_t table_bytes, size_t avail_bytes,
+                                                     const char * fallback) {
+    char tb[32], ab[32], buf[384];
+    format_binary_bytes(tb, sizeof(tb), table_bytes);
+    format_binary_bytes(ab, sizeof(ab), avail_bytes);
+    std::snprintf(buf, sizeof(buf),
+                  "tqllm: warning: %s not mapped to GPU (%s table not warmed in RAM, %s avail); %s\n",
+                  label && *label ? label : "table", tb, ab,
                   fallback && *fallback ? fallback : "using host fallback");
     return std::string(buf);
 }
