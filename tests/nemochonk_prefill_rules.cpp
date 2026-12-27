@@ -72,7 +72,7 @@ void test_sorted_scatter_map() {
         const int cap = n + 7;
         std::vector<int> got(size_t(2 * cap), -999);
         nemochonk_fill_sorted_scatter_map(asg.data(), n, cap, got.data());
-        std::vector<std::pair<int, int>> want(size_t(n));
+        std::vector<std::pair<int, int>> want(static_cast<size_t>(n));
         for (int r = 0; r < n; ++r) want[size_t(r)] = {asg[size_t(r)], r};
         std::sort(want.begin(), want.end());
         for (int i = 0; i < n; ++i) {

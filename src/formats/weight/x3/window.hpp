@@ -180,6 +180,18 @@ constexpr bool xw_pmoe_promote_narrow_tails(int tail_cnt, int w64_rem, int w64_l
            int64_t(w64_rem + tail_cnt) * w64_items <= int64_t(2) * dev_sms;
 }
 
+// Max wide prompt-MoE parts per launch: big-SM cards (e.g. RTX PRO 6000: 188 SM / 128 MiB L2)
+// allow 16 BN=64 parts (1024 tokens) per list; smaller GPUs (GB10, RTX 30/50) stay at 8.
+constexpr int xw_pmoe_max_wide_parts(int dev_sms, int pass_n, int max_parts) noexcept {
+    const int cap = (pass_n == XW_PMOE_WIDE_N && dev_sms >= 128) ? 16 : 8;
+    return cap < max_parts ? cap : max_parts;
+}
+
+// Minimum tokens in a prompt-expert run to enter the BN=64 wide path directly (lower for wide-K down matrices).
+constexpr int xw_pmoe_wide_min_tokens(int cols, int narrow_n) noexcept {
+    return cols >= 4096 ? 24 : 2 * narrow_n;
+}
+
 // k split for one part: doubled while the launch is short of items or an item exceeds XW_MAX_ITEM_SLICES,
 // keeping >= 8 slices per warp. Depends on (rows, cols) only, never n: column t is then bit-identical for
 // every n (the drafter's verify batch equals plain decode).
