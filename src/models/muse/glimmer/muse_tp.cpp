@@ -492,7 +492,7 @@ void MuseEngine::allocate_tp() {
         auto consider_mat = [&](const Mat & m) {
             if (!m.fmt || !m.p) return;
             const int fused_cap = std::max(128, m.fmt->fused_gemm_cols());
-            if (m.fmt->has_gemm() && rows_ <= fused_cap) return;
+            if ((exact_policy_.allow_f16acc_gemm && m.fmt->has_gemm() && rows_ <= fused_cap) || m.type == GGML_FQ4) return;
             if (rows_ <= m.fmt->max_matvec_cols()) return;
             const size_t full = size_t(m.rows) * size_t(m.cols);
             const bool sliceable = m.fmt->row_bytes(m.cols) > 0;
@@ -513,7 +513,9 @@ void MuseEngine::allocate_tp() {
         if (need_gemm_elems > 0) {
             D.gemm_w_elems = need_gemm_elems;
             D.gemm_w = Buf(D.gemm_w_elems * sizeof(__half));
-            const bool use_i8 = tqllm_cuda::Int8Gemm::default_on() && tqllm_cuda::Int8Gemm::supported() && (max_out % 4 == 0);
+            const bool use_i8 = exact_policy_.allow_i8_prefill &&
+                                (prefill_int8_ == 1 || tqllm_cuda::Int8Gemm::default_on()) &&
+                                tqllm_cuda::Int8Gemm::supported() && (max_out % 4 == 0);
             D.gemm_c = Buf(R * max_out * (use_i8 ? sizeof(int32_t) : sizeof(__half)));
             if (use_i8) {
                 D.i8_min_n = 17;
@@ -1089,9 +1091,10 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
         const int window = is_swa ? int(hp.n_swa) : 0;
         const float theta = is_swa ? hp.layer_rope_base(l) : 0.0f;
         const bool quant_kv = !is_swa && (k_bits_ != 16 || v_bits_ != 16);
-        const bool o_fq4_tp = (can_fuse_fq4_h && (QD_loc % 256) == 0 && is_fq4_tok(devs_[0].tp_layers[l].o));
+        const bool allow_bfp_tp = !use_sysmem || exact_policy_.allow_lossy_tp_transport;
+        const bool o_fq4_tp = (allow_bfp_tp && can_fuse_fq4_h && (QD_loc % 256) == 0 && is_fq4_tok(devs_[0].tp_layers[l].o));
         const bool ffn_preq_fq4 = ffn_fq4_of(l);
-        const bool down_fq4_tp = (can_fuse_fq4_h && (FF_loc % 256) == 0 && is_fq4_tok(devs_[0].tp_layers[l].ffn_down));
+        const bool down_fq4_tp = (allow_bfp_tp && can_fuse_fq4_h && (FF_loc % 256) == 0 && is_fq4_tok(devs_[0].tp_layers[l].ffn_down));
         const bool sync_tp_amax = !use_sysmem;
 
         // Local QKVG + QK-norm + RoPE + KV cache + Gated Attention on both GPUs in parallel.

@@ -68,8 +68,10 @@ MuseEngine::MuseEngine(const std::string & path, const std::string & tokpath, ui
                        const std::string & draft, const std::string & kv_format,
                        bool split_layers, const std::vector<uint32_t> & split_at,
                        const std::vector<int> & device_override, bool split_tp, int slots, int embed_host,
-                       int qsa_from, size_t image_bytes)
-    : context_(ctx), slots_(std::max(1, slots)), kv_format_opt_(kv_format),
+                       int qsa_from, size_t image_bytes, bool exact, bool exact_strict,
+                       int prefill_int8, int prefill_fp8)
+    : context_(ctx), slots_(std::max(1, slots)), kv_format_opt_(kv_format), exact_(exact), exact_strict_(exact_strict),
+      prefill_int8_(prefill_int8), prefill_fp8_(prefill_fp8),
       split_layers_(split_layers), split_tp_(split_tp), embed_host_opt_(embed_host),
       split_at_(split_at), device_override_(device_override), qsa_from_opt_(qsa_from), image_bytes_(image_bytes) {
     if (!context_) {
@@ -93,8 +95,10 @@ MuseEngine::MuseEngine(const GgufFile & f, const std::string & tokpath, uint32_t
                        const std::string & draft, const std::string & kv_format,
                        bool split_layers, const std::vector<uint32_t> & split_at,
                        const std::vector<int> & device_override, bool split_tp, int slots, int embed_host,
-                       int qsa_from, size_t image_bytes)
-    : context_(ctx), slots_(std::max(1, slots)), kv_format_opt_(kv_format),
+                       int qsa_from, size_t image_bytes, bool exact, bool exact_strict,
+                       int prefill_int8, int prefill_fp8)
+    : context_(ctx), slots_(std::max(1, slots)), kv_format_opt_(kv_format), exact_(exact), exact_strict_(exact_strict),
+      prefill_int8_(prefill_int8), prefill_fp8_(prefill_fp8),
       split_layers_(split_layers), split_tp_(split_tp), embed_host_opt_(embed_host),
       split_at_(split_at), device_override_(device_override), qsa_from_opt_(qsa_from), image_bytes_(image_bytes) {
     if (!context_) {
@@ -695,7 +699,7 @@ void MuseEngine::load(const GgufFile & f) {
             }
             if (m.type == 1018) {
                 tile_dense(m, cur().stream);
-                if (!w4a4 && tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) {
+                if (!w4a4 && exact_policy_.allow_nvf4_dyn_a4 && tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) {
                     auto meta = tqllm_cuda::nvfp4_dense_prepare_meta(m.aux, m.rows, m.cols, 0.0f, uploader(), cur().stream);
                     m.meta = meta.get();
                     cur().lt_meta.push_back(std::move(meta));
@@ -930,10 +934,12 @@ void MuseEngine::allocate() {
         bool has_nvf4_w4a16 = false;
         auto consider_mat = [&](const Mat & m) {
             if (!m.fmt || !m.p) return;
-            if (m.type == 1018 && m.meta && tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) return;
+            if (m.type == 1018 && (exact_policy_.allow_nvf4_dyn_a4 || m.layout == 1u) && m.meta &&
+                tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) return;
             if (m.type == 1018) has_nvf4_w4a16 = true;
             const int fused_cap = std::max(128, m.fmt->fused_gemm_cols());
-            if (m.fmt->has_gemm() && rows_ <= fused_cap) return;
+            if (!exact_policy_.allow_f16acc_gemm && m.type == GGML_FQ4 && m.fmt->has_gemm()) return;
+            if (exact_policy_.allow_f16acc_gemm && m.fmt->has_gemm() && rows_ <= fused_cap) return;
             if (rows_ <= m.fmt->max_matvec_cols()) return;
             const size_t full = size_t(m.rows) * size_t(m.cols);
             const bool sliceable = m.fmt->row_bytes(m.cols) > 0;
@@ -954,7 +960,9 @@ void MuseEngine::allocate() {
         if (need_gemm_elems > 0) {
             D.gemm_w_elems = need_gemm_elems;
             D.gemm_w = Buf(D.gemm_w_elems * sizeof(__half));
-            const bool use_i8 = tqllm_cuda::Int8Gemm::default_on() && tqllm_cuda::Int8Gemm::supported() && (max_out % 4 == 0);
+            const bool use_i8 = exact_policy_.allow_i8_prefill &&
+                                (prefill_int8_ == 1 || tqllm_cuda::Int8Gemm::default_on()) &&
+                                tqllm_cuda::Int8Gemm::supported() && (max_out % 4 == 0);
             D.gemm_c = Buf(R * max_out * (use_i8 ? sizeof(int32_t) : sizeof(__half)));
             if (use_i8) {
                 D.i8_min_n = 17;
@@ -979,7 +987,7 @@ void MuseEngine::allocate() {
                     std::fprintf(stderr, "muse: INT8 Tensor-Core prefill GEMM enabled (min_n=%d, max_rows=%zu, rows=%zu)\n",
                                  D.i8_min_n, max_rows_mat, R);
                 }
-            } else if (has_nvf4_w4a16 && tqllm_cuda::Fp8Gemm::mxfp8_supported() &&
+            } else if (exact_policy_.allow_fp8_prefill && has_nvf4_w4a16 && tqllm_cuda::Fp8Gemm::mxfp8_supported() &&
                        (H % 32 == 0) && (QD % 32 == 0)) {
                 const size_t max_k = std::max<size_t>({H, QD, FF});
                 D.fp8 = std::make_unique<tqllm_cuda::Fp8Gemm>();
@@ -1327,17 +1335,18 @@ void MuseEngine::linear_prepared(const Mat & m, const bf16 * fallback_in, bf16 *
         }
         return;
     }
-    if (n >= 256 && m.type == 1018 && m.meta && tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) {
+    if (exact_policy_.allow_nvf4_dyn_a4 && n >= 256 && m.type == 1018 && m.meta &&
+        tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) {
         tqllm_cuda::nvfp4_dense_mma(static_cast<const uint8_t *>(m.p), m.aux, m.meta,
                                     m.layout == 0u, xh, output, false, m.rows, m.cols, n, m.rows, D.stream);
         return;
     }
-    if (m.type == 1018 && m.layout == 1u && m.fmt->has_gemm() && m.fmt->gemm(m, xh, output, n, D.stream)) {
-        return;
-    }
     const int fused_cap = std::max(128, m.fmt->fused_gemm_cols());
-    if ((n <= fused_cap || !D.gemm_w.p) && (!tp_mode_ || m.type != GGML_FQ4) &&
-        m.fmt->has_gemm() && m.fmt->gemm(m, xh, output, n, D.stream)) {
+    const bool allow_gemm =
+        (m.type == GGML_FQ4)
+            ? (!tp_mode_ && (!exact_policy_.allow_f16acc_gemm || n <= fused_cap || !D.gemm_w.p))
+            : (exact_policy_.allow_f16acc_gemm && (n <= fused_cap || !D.gemm_w.p));
+    if (allow_gemm && m.fmt->has_gemm() && m.fmt->gemm(m, xh, output, n, D.stream)) {
         return;
     }
     if (n <= m.fmt->max_batch_cols() || !D.gemm_w.p) {
@@ -1953,7 +1962,8 @@ std::unique_ptr<Engine> make_muse_engine(const std::string & path, const std::st
                                          bool split_layers, const std::vector<uint32_t> & split_at,
                                          bool split_tp, int slots, int embed_host, const MuseLoadOptions & load) {
     auto e = std::make_unique<muse_detail::MuseEngine>(path, tokenizer, context, draft, kv_format, split_layers, split_at,
-                                                       std::vector<int>{}, split_tp, slots, embed_host, load.qsa_from, load.image_bytes);
+                                                       std::vector<int>{}, split_tp, slots, embed_host, load.qsa_from, load.image_bytes,
+                                                       load.exact, load.exact_strict, load.prefill_int8, load.prefill_fp8);
     if (!load.tree) e->set_tree(false);
     e->set_prompt_cache(load.prompt_cache);
     return e;
@@ -1963,10 +1973,12 @@ std::unique_ptr<muse_detail::MuseEngine> make_muse_engine_gguf(const GgufFile & 
                                               const std::string & draft, const std::string & kv_format,
                                               bool split_layers, const std::vector<uint32_t> & split_at,
                                               const std::vector<int> & device_override, bool split_tp, int slots,
-                                              int embed_host, int qsa_from, size_t image_bytes) {
+                                              int embed_host, int qsa_from, size_t image_bytes,
+                                              bool exact, bool exact_strict,
+                                              int prefill_int8, int prefill_fp8) {
     return std::make_unique<muse_detail::MuseEngine>(f, tokenizer, context, draft, kv_format,
                                                      split_layers, split_at, device_override, split_tp, slots, embed_host, qsa_from,
-                                                     image_bytes);
+                                                     image_bytes, exact, exact_strict, prefill_int8, prefill_fp8);
 }
 
 }  // namespace tqllm
