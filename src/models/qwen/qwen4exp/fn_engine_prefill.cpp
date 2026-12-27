@@ -22,8 +22,12 @@ void trim_default_mempool() {
 }
 
 void FlashNextEngine::refill_borrowed(bool before_catchup, bool try_lent) {
+    auto & led = S().ledger_;
+    const size_t mtp_pending = before_catchup ? 0 : pending_mtp_reserve(f_.mtp_cache.get(), f_.cp->config.layers, f_.mtp_bank_bytes);
+    if (led && tqllm::flashnext::should_defer_refill(before_catchup, mtp_pending, S().refill_wait_free_, tqllm::device_free_bytes())) return;
     if (!before_catchup && try_lent && banks_lent()) return_device_memory();  // safe, clamped, non-throwing refill for deferred vision/KV loans
-    auto & led = S().ledger_; if (!led) return;
+    if (!led) return;
+    S().refill_wait_free_ = 0;
     using pclk = std::chrono::steady_clock; const auto r0 = pclk::now();
     const size_t all = led->borrowed_total();
     if (led->state() == tqllm::BankLedger::State::Borrowed) led->buffers_released();
@@ -36,14 +40,15 @@ void FlashNextEngine::refill_borrowed(bool before_catchup, bool try_lent) {
     auto lap = [&, t = r0](const char * what) mutable { if (phases) { const auto n = pclk::now();
         std::fprintf(stderr, "tqllm: refill %s %.0f ms\n", what, std::chrono::duration<double, std::milli>(n - t).count()); t = n; } };
     int rebuilt = 0;
-    for (int l : refill_rebuilds(led->borrowed_layers(), [this](int l) { return f_.cache->bank_ready(l); })) {
-        if (S().model_) {
-            auto & fallback = S().model_->pf_refill;
-            if (!fallback.count(l)) fallback.emplace(l, f_.cache->hot_resident_experts(l));
+    if (tqllm::flashnext::should_run_refill_rebuilds(before_catchup, mtp_pending))
+        for (int l : refill_rebuilds(led->borrowed_layers(), [this](int l) { return f_.cache->bank_ready(l); })) {
+            if (S().model_) {
+                auto & fallback = S().model_->pf_refill;
+                if (!fallback.count(l)) fallback.emplace(l, f_.cache->hot_resident_experts(l));
+            }
+            f_.cache->release_bank(l);
+            ++rebuilt;
         }
-        f_.cache->release_bank(l);
-        ++rebuilt;
-    }
     lap(rebuilt ? "rebuild releases" : "no rebuilds");
     // small cards: stop while the warm-up's keep (512 MB) is still free; a refill to the last megabyte left the first
     // decode step's bank upload 88 MiB (12 GB, 16K prompt in 2 x 10240): the rest come back as ordinary misses. With slot
@@ -51,9 +56,6 @@ void FlashNextEngine::refill_borrowed(bool before_catchup, bool try_lent) {
     trim_default_mempool();
     lap("pool trim");
     const size_t sc_keep = tqllm::flashnext::bank_tier_keep_bytes(true, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter);
-    const size_t mtp_pending = before_catchup ? 0 : pending_mtp_reserve(f_.mtp_cache.get(), f_.cp->config.layers, f_.mtp_bank_bytes);
-    if (!before_catchup && mtp_pending > 0 && S().refill_wait_free_ && tqllm::device_free_bytes() <= S().refill_wait_free_) return;
-    S().refill_wait_free_ = 0;
     const size_t keep_free = tqllm::prefill_add_sat(
         tqllm::refill_keep_free_bytes(f_.cp->run.small_card, sc_keep, before_catchup ? S().plan_catchup_bytes_ : 0),
         mtp_pending);
@@ -997,7 +999,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (profiling) ck(cudaProfilerStart());
         S().t_begin_ = std::chrono::steady_clock::now(); S().prefill_us_ = S().decode_us_ = 0;
         S().ctx_ = ids; S().ctx_index_.reset(); S().plen_ = ids.size(); S().copied_ = 0; S().copy_rate_ = 1.f; S().allow_wide_copy_ = true;
-        S().out_.clear(); S().out_view_.clear(); S().pen_upto_ = 0; std::fill(S().pen_seen_.begin(), S().pen_seen_.end(), uint8_t(0)); S().generate_ = int(count); S().steps_ = S().toks_ = S().offered_ = 0; S().taken_ = {}; S().refilled_ = false; S().pick_ = {}; S().live_drafts_ = {}; S().dcut_ = {}; if (f_.cp->run.unified_memory || f_.slots >= c.experts) S().dcut_.seed_unified();
+        S().out_.clear(); S().out_view_.clear(); S().pen_upto_ = 0; std::fill(S().pen_seen_.begin(), S().pen_seen_.end(), uint8_t(0)); S().generate_ = int(count); S().steps_ = S().toks_ = S().offered_ = 0; S().taken_ = {}; S().refilled_ = false; S().refill_wait_free_ = 0; S().pick_ = {}; S().live_drafts_ = {}; S().dcut_ = {}; if (f_.cp->run.unified_memory || f_.slots >= c.experts) S().dcut_.seed_unified();
         turn = chat && (!starts.empty() || P0 > 0);
         if (!cont) S().chat_ = chat;  // phase 2: phase 1's prompt kind decides what a next turn resumes from
         snap = cont ? 0 : chat ? turn_kept_at(starts, P0) : caching() ? snapshot_at(P, P0, kTail) : 0;
@@ -1479,7 +1481,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                              short_bytes >> 20, (double(after) - double(before)) / 1048576.0, moved / 1048576.0);
             }
         };
-        S().ledger_ = std::make_unique<tqllm::BankLedger>(std::move(ops));
+        S().ledger_ = std::make_unique<tqllm::BankLedger>(std::move(ops)); S().refill_wait_free_ = 0;
         std::vector<int> bankless; for (int l = 0; l < c.layers; ++l) if (!f_.cache->bank_ready(l) && f_.cache->has_layout(l)) bankless.push_back(l);
         auto & ledger = *S().ledger_;
         // The plan counts this sequence's K/V at its whole capacity (context_bytes), but the rows already on the device are

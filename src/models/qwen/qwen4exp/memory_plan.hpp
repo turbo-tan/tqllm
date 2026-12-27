@@ -168,6 +168,15 @@ inline size_t mtp_pending_reserve_bytes(bool enabled, bool ready, bool has_layou
 inline bool keep_refill_ledger(bool before_catchup, bool has_unfilled, bool mtp_still_pending) noexcept {
     return has_unfilled && (before_catchup || mtp_still_pending);
 }
+// Defer refill_borrowed() before return_device_memory(), refill_rebuilds(), and trim_default_mempool() when a previous
+// post-prefill refill stalled on pending MTP and free VRAM has not grown since.
+inline bool should_defer_refill(bool before_catchup, size_t mtp_pending, size_t wait_free, size_t cur_free) noexcept {
+    return !before_catchup && mtp_pending > 0 && wait_free > 0 && cur_free <= wait_free;
+}
+// Skip tearing down decode-built banks while pending MTP still blocks refilling them.
+inline bool should_run_refill_rebuilds(bool before_catchup, size_t mtp_pending) noexcept {
+    return before_catchup || mtp_pending == 0;
+}
 // Per-layer cache validation record for shared host_gathers() (#538): tracks kv_epoch, owning Checkpoint pointer,
 // K-plane pointer, and whether a newly constructed gather still has empty tags (-1). Prevents another Engine instance
 // (both starting at kv_epoch == 0) or another --np slot from reading stale cached rows on a d_pos step.

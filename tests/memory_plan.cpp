@@ -276,6 +276,15 @@ int main() {
               !keep_refill_ledger(false, true, false) &&
               !keep_refill_ledger(false, false, true) &&
               !keep_refill_ledger(true, false, true) &&
+              should_defer_refill(false, mb(104), mb(512), mb(512)) &&
+              should_defer_refill(false, mb(104), mb(512), mb(400)) &&
+              !should_defer_refill(false, mb(104), mb(512), mb(513)) &&
+              !should_defer_refill(false, mb(104), 0, mb(400)) &&
+              !should_defer_refill(false, 0, mb(512), mb(400)) &&
+              !should_defer_refill(true, mb(104), mb(512), mb(400)) &&
+              should_run_refill_rebuilds(false, 0) &&
+              should_run_refill_rebuilds(true, mb(104)) &&
+              !should_run_refill_rebuilds(false, mb(104)) &&
               qsa_gather_growth_fits(sc_keep + size_t(2048) * 8, row_bytes, 1024, 2048, decode_rows, decode_rows, sc_keep) &&
               !qsa_gather_growth_fits(sc_keep + size_t(2048) * 8 - 1, row_bytes, 1024, 2048, decode_rows, decode_rows, sc_keep) &&
               qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8), row_bytes, 2048, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
