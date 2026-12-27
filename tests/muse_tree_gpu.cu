@@ -3,6 +3,8 @@
 #include "formats/weight/quant_kernels.cuh"
 #include "muse_engine.hpp"
 #include "muse_kernels.cuh"
+#include "tqllm/model.hpp"
+#include "tqllm/options.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -959,12 +961,109 @@ int run_muse15_embed_host_case(const std::filesystem::path & dir, int dev_count)
     return fails;
 }
 
+int run_muse15_exact_path_case(const std::filesystem::path & dir) {
+    int fails = 0;
+    const std::string tqt4 = (dir / "muse15_tqt4_quant.gguf").string();
+    const std::string tqt3 = (dir / "muse15_tqt3_all_quant.gguf").string();
+    if (!std::filesystem::exists(tqt4) || !std::filesystem::exists(tqt3)) {
+        std::puts("FAIL [muse15_exact_path] missing synthetic tqt4/tqt3 GGUFs");
+        return 1;
+    }
+
+    // 1. Model-level --exact strict succeeds with empty fit_note() once exact_path is true.
+    {
+        EngineOptions opts;
+        opts.exact = true;
+        opts.exact_strict = true;
+        try {
+            Model m(tqt4, "", 256u, 1, opts);
+            if (!m.fit_note().empty()) {
+                std::printf("FAIL [muse15_exact_path] unexpected fit_note under --exact strict: %s\n", m.fit_note().c_str());
+                ++fails;
+            }
+        } catch (const std::exception & e) {
+            std::printf("FAIL [muse15_exact_path] --exact strict threw: %s\n", e.what());
+            ++fails;
+        }
+    }
+
+    auto copy_logits = [](const muse_detail::MuseEngine & e, size_t v) {
+        std::vector<float> out(v);
+        cudaMemcpy(out.data(), e.logits(), v * sizeof(float), cudaMemcpyDeviceToHost);
+        return out;
+    };
+    auto diff_stats = [](const std::vector<float> & a, const std::vector<float> & b) {
+        double sum = 0.0, mx = 0.0;
+        bool bad = false;
+        size_t ia = 0, ib = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) bad = true;
+            const double d = std::fabs(double(a[i]) - double(b[i]));
+            sum += d;
+            mx = std::max(mx, d);
+            if (a[i] > a[ia]) ia = i;
+            if (b[i] > b[ib]) ib = i;
+        }
+        return std::make_tuple(mx, sum / double(a.size()), ia == ib, bad);
+    };
+
+    const int n_pf = 128;
+    std::vector<uint32_t> prompt(n_pf, 0u);
+    for (int i = 0; i < n_pf; ++i) prompt[size_t(i)] = uint32_t((i * 7 + 3) % 64);
+
+    for (const auto & [name, path] : {std::pair<const char *, std::string>{"tqt4", tqt4},
+                                      std::pair<const char *, std::string>{"tqt3", tqt3}}) {
+        const GgufFile f = gguf_open(path);
+        auto e_on = make_muse_engine_gguf(f, "", 256u, "", "bf16", false, {}, {}, false, 1, 0, 0, 0, true, false);
+        auto e_off = make_muse_engine_gguf(f, "", 256u, "", "bf16", false, {}, {}, false, 1, 0, 0, 0, false, false);
+        auto e_ref = make_muse_engine_gguf(f, "", 256u, "", "bf16", false, {}, {}, false, 1, 0, 0, 0, true, false);
+
+        if (e_on->exact_policy_.allow_i8_prefill || e_on->exact_policy_.allow_fp8_prefill ||
+            e_on->exact_policy_.allow_nvf4_dyn_a4 || e_on->exact_policy_.allow_f16acc_gemm ||
+            e_on->devs_[0].i8 || e_on->devs_[0].fp8) {
+            std::printf("FAIL [muse15_exact_path:%s] exact=true left an approx prefill path active\n", name);
+            ++fails;
+        }
+        if (!e_off->exact_policy_.allow_i8_prefill || !e_off->exact_policy_.allow_fp8_prefill ||
+            !e_off->exact_policy_.allow_nvf4_dyn_a4 || !e_off->exact_policy_.allow_f16acc_gemm) {
+            std::printf("FAIL [muse15_exact_path:%s] exact=false did not enable fast prefill switches\n", name);
+            ++fails;
+        }
+
+        // Token-by-token step() reference uses FP32-accumulated matvec at every position.
+        for (int i = 0; i < n_pf; ++i) {
+            (void) e_ref->step(prompt[size_t(i)], uint32_t(i), i + 1 == n_pf, nullptr);
+        }
+        e_on->forward(prompt.data(), n_pf, 0u, true, false);
+        e_off->forward(prompt.data(), n_pf, 0u, true, false);
+        e_on->synchronize();
+        e_off->synchronize();
+
+        const size_t V = e_ref->vocab();
+        const auto l_ref = copy_logits(*e_ref, V);
+        const auto l_on = copy_logits(*e_on, V);
+        const auto l_off = copy_logits(*e_off, V);
+        const auto [mx_on, mean_on, top1_on, bad_on] = diff_stats(l_on, l_ref);
+        const auto [mx_off, mean_off, top1_off, bad_off] = diff_stats(l_off, l_ref);
+        std::printf("  exact_path %-4s n=%d vs step(): exact_on max=%.5f mean=%.5f top1=%d | exact_off max=%.5f mean=%.5f top1=%d\n",
+                    name, n_pf, mx_on, mean_on, int(top1_on), mx_off, mean_off, int(top1_off));
+        if (bad_on || bad_off || !top1_on || mx_on > 0.06) {
+            std::printf("FAIL [muse15_exact_path:%s] exact_on non-finite, top1 mismatch, or >0.06 from step()\n", name);
+            ++fails;
+        }
+    }
+
+    std::printf("case %-18s -> %s\n", "muse15_exact_path", fails ? "FAIL" : "PASS");
+    return fails;
+}
+
 int run_muse15_extra_cases(const std::filesystem::path & dir, int dev_count) {
     int fails = 0;
     fails += run_muse15_bf16_np4_batch_cap_case(dir);
     fails += run_muse15_tree_verify_case(dir);
     fails += run_muse15_volta_splitk_tile_case();
     fails += run_muse15_embed_host_case(dir, dev_count);
+    fails += run_muse15_exact_path_case(dir);
     return fails;
 }
 

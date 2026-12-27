@@ -492,7 +492,7 @@ void MuseEngine::allocate_tp() {
         auto consider_mat = [&](const Mat & m) {
             if (!m.fmt || !m.p) return;
             const int fused_cap = std::max(128, m.fmt->fused_gemm_cols());
-            if (m.fmt->has_gemm() && rows_ <= fused_cap) return;
+            if (exact_policy_.allow_f16acc_gemm && m.fmt->has_gemm() && rows_ <= fused_cap) return;
             if (rows_ <= m.fmt->max_matvec_cols()) return;
             const size_t full = size_t(m.rows) * size_t(m.cols);
             const bool sliceable = m.fmt->row_bytes(m.cols) > 0;
@@ -513,7 +513,8 @@ void MuseEngine::allocate_tp() {
         if (need_gemm_elems > 0) {
             D.gemm_w_elems = need_gemm_elems;
             D.gemm_w = Buf(D.gemm_w_elems * sizeof(__half));
-            const bool use_i8 = tqllm_cuda::Int8Gemm::default_on() && tqllm_cuda::Int8Gemm::supported() && (max_out % 4 == 0);
+            const bool use_i8 = exact_policy_.allow_i8_prefill && tqllm_cuda::Int8Gemm::default_on() &&
+                                tqllm_cuda::Int8Gemm::supported() && (max_out % 4 == 0);
             D.gemm_c = Buf(R * max_out * (use_i8 ? sizeof(int32_t) : sizeof(__half)));
             if (use_i8) {
                 D.i8_min_n = 17;

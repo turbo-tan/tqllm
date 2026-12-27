@@ -1093,6 +1093,39 @@ int main() {
             "images: --embed-host off is kept, so the drafter goes");
         req(!plan(-1, false, 0u, image, card16).drafter && !plan(-1, false, 0u, image, card16).embed_on_host,
             "images: without a drafter nothing changes");
+
+        // Muse CUDA exact-mode policy (#388).
+        const uint64_t kv_5g = 5u * GiB, kv_3g = 3u * GiB;
+        const auto on_fit = muse_resolve_exact_policy(true, false, true, true, true, true, true, kv_5g, 12);
+        req(!on_fit.allow_i8_prefill && !on_fit.allow_fp8_prefill && !on_fit.allow_nvf4_dyn_a4 &&
+                !on_fit.allow_f16acc_gemm && !on_fit.auto_kv_q4 && !on_fit.warn_auto_kv_q4,
+            "exact on with VMM BF16 disables approx prefill GEMMs and keeps BF16 KV");
+        const auto on_q4 = muse_resolve_exact_policy(true, false, true, true, true, false, true, kv_5g, 8);
+        req(!on_q4.allow_i8_prefill && !on_q4.allow_fp8_prefill && !on_q4.allow_nvf4_dyn_a4 &&
+                !on_q4.allow_f16acc_gemm && on_q4.auto_kv_q4 && on_q4.warn_auto_kv_q4,
+            "exact on warns when memory forces Q4-g32 global KV");
+        const auto on_small_kv = muse_resolve_exact_policy(true, false, true, true, true, false, true, kv_3g, 8);
+        req(!on_small_kv.auto_kv_q4 && !on_small_kv.warn_auto_kv_q4,
+            "exact on keeps BF16 KV when global KV <= 4 GiB");
+        const auto off_q4 = muse_resolve_exact_policy(false, false, true, false, true, false, true, kv_5g, 8);
+        req(off_q4.allow_i8_prefill && !off_q4.allow_fp8_prefill && off_q4.allow_nvf4_dyn_a4 &&
+                off_q4.allow_f16acc_gemm && off_q4.auto_kv_q4 && !off_q4.warn_auto_kv_q4,
+            "exact off allows opt-in fast prefill GEMMs and silent auto Q4-g32 KV");
+        const auto strict_fit = muse_resolve_exact_policy(true, true, true, true, true, true, true, kv_5g, 12);
+        req(!strict_fit.auto_kv_q4 && !strict_fit.warn_auto_kv_q4 && !strict_fit.allow_i8_prefill,
+            "exact strict loads cleanly when VMM BF16 fits");
+        const auto strict_explicit = muse_resolve_exact_policy(true, true, true, true, false, false, true, kv_5g, 8);
+        req(!strict_explicit.auto_kv_q4 && !strict_explicit.warn_auto_kv_q4,
+            "exact strict ignores auto-KV check when kv format is explicit");
+        const auto strict_sm70 = muse_resolve_exact_policy(true, true, true, true, true, false, true, kv_5g, 7);
+        req(!strict_sm70.auto_kv_q4, "exact strict keeps BF16 KV on sm_70");
+        bool threw = false;
+        try {
+            (void) muse_resolve_exact_policy(true, true, true, true, true, false, true, kv_5g, 8);
+        } catch (const std::invalid_argument & e) {
+            threw = std::string(e.what()).find("--exact strict") != std::string::npos;
+        }
+        req(threw, "exact strict throws when memory forces Q4-g32 global KV");
     }
 
     std::printf("test-muse-arch: ALL PASS\n");

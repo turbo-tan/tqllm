@@ -190,4 +190,20 @@ struct MuseImagePlan {
 MuseImagePlan muse_plan_images(int mode, bool integrated, bool can_map_host, bool embed_on_host, uint64_t embd_bytes,
                                uint64_t need, uint64_t draft_bytes, uint64_t image_bytes, uint64_t avail_vram);
 
+struct MuseExactPolicy {
+    bool allow_i8_prefill = false;   // Int8Gemm (W8A8) prefill GEMMs (n >= 17)
+    bool allow_fp8_prefill = false;  // Fp8Gemm MXFP8 (W8A8) prefill GEMMs (n >= 256)
+    bool allow_nvf4_dyn_a4 = false;  // NVF4 W4A16 dynamic E2M1 activation quantization (n >= 256)
+    bool allow_f16acc_gemm = false;  // m.fmt->gemm() (e.g. TQT/TQT3/TQ4/TQV mma_f16acc_k16r)
+    bool auto_kv_q4 = false;         // auto-downgrade global NoPE KV to Q4-g32 when VRAM lacks VMM BF16
+    bool warn_auto_kv_q4 = false;    // warn under --exact on when memory forces Q4-g32 KV
+};
+
+// Resolves Muse CUDA exact-mode switches. Throws std::invalid_argument under exact_strict if memory forces Q4-g32 KV.
+MuseExactPolicy muse_resolve_exact_policy(bool exact, bool exact_strict,
+                                          bool want_i8_prefill, bool want_fp8_prefill,
+                                          bool kv_auto_empty, bool vmm_bf16_fits,
+                                          bool head_dim_128, uint64_t global_kv_bf16_bytes,
+                                          int cc_major);
+
 }  // namespace tqllm

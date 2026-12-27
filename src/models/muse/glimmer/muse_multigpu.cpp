@@ -79,14 +79,15 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
     size_t init_total0 = 0;
     (void) tqllm::driver_free_bytes(&init_total0);
 
+    exact_policy_ = muse_resolve_exact_policy(
+        exact_, exact_strict_, /*want_i8_prefill=*/true, /*want_fp8_prefill=*/true,
+        kv_format_opt_.empty(), has_vmm && init_total0 >= (48ULL << 30),
+        hp.n_embd_head_k == 128, uint64_t(global_kv_bf16_bytes), prop0.major);
     if (kv_format_opt_.empty()) {
-        const bool vmm_bf16_fits = has_vmm && init_total0 >= (48ULL << 30);
-        if (!vmm_bf16_fits && hp.n_embd_head_k == 128 && global_kv_bf16_bytes > (4ULL << 30) && prop0.major >= 8) {
-            k_bits_ = 4;
-            v_bits_ = 4;
-        } else {
-            k_bits_ = 16;
-            v_bits_ = 16;
+        k_bits_ = v_bits_ = exact_policy_.auto_kv_q4 ? 4 : 16;
+        if (exact_policy_.warn_auto_kv_q4) {
+            std::fprintf(stderr, "tqserve: WARN --exact on: global KV cache forced to Q4-g32 by memory\n");
+            note += "exact on: global KV cache forced to Q4-g32 by memory;";
         }
     } else {
         const size_t slash = kv_format_opt_.find('/');

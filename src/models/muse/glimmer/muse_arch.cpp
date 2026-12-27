@@ -649,4 +649,28 @@ MuseImagePlan muse_plan_images(int mode, bool integrated, bool can_map_host, boo
     return {embed_on_host, with_both <= avail_vram};
 }
 
+MuseExactPolicy muse_resolve_exact_policy(bool exact, bool exact_strict,
+                                          bool want_i8_prefill, bool want_fp8_prefill,
+                                          bool kv_auto_empty, bool vmm_bf16_fits,
+                                          bool head_dim_128, uint64_t global_kv_bf16_bytes,
+                                          int cc_major) {
+    MuseExactPolicy p{};
+    const bool force_q4 = kv_auto_empty && !vmm_bf16_fits && head_dim_128 &&
+                          global_kv_bf16_bytes > (4ULL << 30) && cc_major >= 8;
+    if (exact && exact_strict && force_q4) {
+        throw std::invalid_argument(
+            "--exact strict refused automatic global KV downgrade to Q4-g32 (VRAM/VMM insufficient for BF16 KV). "
+            "Use a smaller --context, pass -ctk bf16 -ctv bf16, or use --exact on / --exact off");
+    }
+    p.auto_kv_q4 = force_q4;
+    p.warn_auto_kv_q4 = exact && !exact_strict && force_q4;
+    if (!exact) {
+        p.allow_i8_prefill = want_i8_prefill;
+        p.allow_fp8_prefill = want_fp8_prefill;
+        p.allow_nvf4_dyn_a4 = true;
+        p.allow_f16acc_gemm = true;
+    }
+    return p;
+}
+
 }  // namespace tqllm
