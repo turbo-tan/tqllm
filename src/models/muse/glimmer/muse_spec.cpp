@@ -738,11 +738,12 @@ struct MuseEngine::StepOps : SlotOps {
         if (from == From::tree) {
             const double ms = step_ms();
             const bool steady = (e.graph_warmup_capture_count() == graph_events);
+            const bool trimmed = draft_b < Dflash2TreePolicy::draft_budget_for(draft_max_drafts, explicit_cap);
             if (steady) {
                 st.tree_policy.note_draft_result(draft_b, draft_has_prob ? draft_path_prob : nullptr,
                                                  draft_tree_n, n, draft_max_drafts, explicit_cap, eligible_wide);
             }
-            st.tree_policy.record(n, steady ? ms : 0.0, eligible_wide);
+            st.tree_policy.record(n, (steady && !trimmed) ? ms : 0.0, eligible_wide);
         }
     }
     void commit(const spec::SpecBlock<> & b, const spec::SpecWalk<> & w) {

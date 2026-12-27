@@ -189,15 +189,15 @@ public:
         const float tail_p = tree_prob[7];
         if (!std::isfinite(tail_p)) return;
         if (draft_b <= 7) {
-            if (tail_p >= kNarrowTailThresh || ++req_.narrow_streak >= kNarrowProbeSteps) {
+            const bool recovered = (tail_p >= kNarrowTailThresh);
+            if (recovered || ++req_.narrow_streak >= kNarrowProbeSteps) {
+                if (recovered && req_.narrow_hold && req_.wide_ema < 0.5) req_.wide_ema = 0.5;
                 req_.narrow_hold = false;
                 req_.narrow_streak = 0;
                 req_.low_wide_streak = 0;
             }
-        } else if (!eligible_wide && tail_p < kNarrowTailThresh) {
-            return;
         } else if (chosen_n <= 8 && tail_p < kNarrowTailThresh) {
-            if (++req_.low_wide_streak >= kNarrowEnterSteps) {
+            if (eligible_wide && ++req_.low_wide_streak >= kNarrowEnterSteps) {
                 req_.narrow_hold = true;
                 req_.narrow_streak = 0;
                 req_.low_wide_streak = 0;

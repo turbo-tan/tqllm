@@ -460,24 +460,49 @@ void test_dflash_tree_policy() {
         expect(tile.preferred_draft_budget(15, false) == 15,
                "tree_policy: short tile_rem <= 8 steps never trigger narrow hold");
 
-        // (d) preferred_chain_width() follows narrow_hold immediately without forced-narrow steps corrupting wide_ema.
+        // (d) preferred_chain_width() follows narrow_hold immediately on real note_draft_result() -> record() pairing;
+        // strong-tail recovery lifts wide_ema while the 24-step periodic probe does not.
         Dflash2TreePolicy cw;
         cw.begin(512);
         cw.record(16, 33.8, true);
         cw.record(8, 29.3, true);
         expect(cw.preferred_chain_width(15, false) == 15, "tree_policy: chain width starts at 15");
-        for (int i = 0; i < 3; ++i) cw.note_draft_result(15, low_p, 16, 8, 15, false);
+        for (int i = 0; i < 3; ++i) {
+            cw.note_draft_result(15, low_p, 16, 8, 15, false, true);
+            cw.record(8, 29.3, true);
+        }
         expect(cw.preferred_draft_budget(15, false) == 7, "tree_policy: narrow hold entered for chain-width check");
         expect(cw.preferred_chain_width(15, false) == 7,
                "tree_policy: preferred_chain_width drops to 7 immediately on narrow hold");
+        const double cw_ms8 = cw.estimate_ms(8);
         for (int i = 0; i < 6; ++i) {
-            cw.record(8, 29.3, false);  // forced-narrow step is not eligible_wide
-            cw.note_draft_result(7, low_p, 8, 8, 15, false);
+            cw.note_draft_result(7, low_p, 8, 8, 15, false, false);
+            cw.record(8, 0.0, false);  // trimmed draft_b=7 step skips timing ms and is not eligible_wide
         }
-        cw.note_draft_result(7, high_p, 8, 8, 15, false);
+        expect(cw.estimate_ms(8) == cw_ms8, "tree_policy: trimmed draft_b=7 steps skip req_.time[8] updates");
+        cw.note_draft_result(7, high_p, 8, 8, 15, false, false);
+        cw.record(8, 0.0, false);
         expect(cw.preferred_draft_budget(15, false) == 15, "tree_policy: draft budget restored to 15 on recovery");
         expect(cw.preferred_chain_width(15, false) == 15,
                "tree_policy: preferred_chain_width restores to 15 immediately on recovery");
+
+        Dflash2TreePolicy cw_probe;
+        cw_probe.begin(512);
+        cw_probe.record(16, 33.8, true);
+        cw_probe.record(8, 29.3, true);
+        for (int i = 0; i < 3; ++i) {
+            cw_probe.note_draft_result(15, low_p, 16, 8, 15, false, true);
+            cw_probe.record(8, 29.3, true);
+        }
+        expect(cw_probe.preferred_draft_budget(15, false) == 7, "tree_policy: probe check enters narrow hold");
+        for (int i = 0; i < 24; ++i) {
+            cw_probe.note_draft_result(7, low_p, 8, 8, 15, false, false);
+            cw_probe.record(8, 0.0, false);
+        }
+        expect(cw_probe.preferred_draft_budget(15, false) == 15,
+               "tree_policy: 24-step periodic probe re-opens draft budget to 15");
+        expect(cw_probe.preferred_chain_width(15, false) == 7,
+               "tree_policy: 24-step periodic probe does not lift wide_ema for chain width");
 
         // (e) Degenerate inputs (tree_n == 1, tree_n == 7, nullptr, NaN) and max_drafts in 11..14.
         Dflash2TreePolicy deg;
@@ -531,6 +556,16 @@ void test_dflash_tree_policy() {
         tb_hi.note_draft_result(15, low_p, 16, 8, 15, false, true);
         expect(tb_hi.preferred_draft_budget(15, false) == 15,
                "tree_policy: high tail at tile_rem < 16 resets low_wide_streak");
+        Dflash2TreePolicy tb_wide;
+        tb_wide.begin(512);
+        tb_wide.record(16, 33.8, true);
+        tb_wide.record(8, 29.3, true);
+        tb_wide.note_draft_result(15, low_p, 16, 8, 15, false, true);
+        tb_wide.note_draft_result(15, low_p, 16, 8, 15, false, true);
+        tb_wide.note_draft_result(15, low_p, 16, 12, 15, false, false);  // chosen_n > 8 breaks streak despite !eligible_wide
+        tb_wide.note_draft_result(15, low_p, 16, 8, 15, false, true);
+        expect(tb_wide.preferred_draft_budget(15, false) == 15,
+               "tree_policy: chosen_n > 8 at tile_rem < 16 resets low_wide_streak even with low tail");
         Dflash2TreePolicy gb10_t4;
         gb10_t4.begin(512);
         gb10_t4.record(16, 77.0, true);
