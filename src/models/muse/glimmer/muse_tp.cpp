@@ -1090,9 +1090,10 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
         const int window = is_swa ? int(hp.n_swa) : 0;
         const float theta = is_swa ? hp.layer_rope_base(l) : 0.0f;
         const bool quant_kv = !is_swa && (k_bits_ != 16 || v_bits_ != 16);
-        const bool o_fq4_tp = (can_fuse_fq4_h && (QD_loc % 256) == 0 && is_fq4_tok(devs_[0].tp_layers[l].o));
+        const bool allow_bfp_tp = !use_sysmem || exact_policy_.allow_lossy_tp_transport;
+        const bool o_fq4_tp = (allow_bfp_tp && can_fuse_fq4_h && (QD_loc % 256) == 0 && is_fq4_tok(devs_[0].tp_layers[l].o));
         const bool ffn_preq_fq4 = ffn_fq4_of(l);
-        const bool down_fq4_tp = (can_fuse_fq4_h && (FF_loc % 256) == 0 && is_fq4_tok(devs_[0].tp_layers[l].ffn_down));
+        const bool down_fq4_tp = (allow_bfp_tp && can_fuse_fq4_h && (FF_loc % 256) == 0 && is_fq4_tok(devs_[0].tp_layers[l].ffn_down));
         const bool sync_tp_amax = !use_sysmem;
 
         // Local QKVG + QK-norm + RoPE + KV cache + Gated Attention on both GPUs in parallel.

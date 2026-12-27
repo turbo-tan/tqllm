@@ -654,6 +654,9 @@ MuseExactPolicy muse_resolve_exact_policy(bool exact, bool exact_strict,
                                           bool kv_auto_empty, bool vmm_bf16_fits,
                                           bool head_dim_128, uint64_t global_kv_bf16_bytes,
                                           int cc_major) {
+    if (exact_strict && !exact) {
+        throw std::invalid_argument("muse: exact_strict requires exact=true");
+    }
     MuseExactPolicy p{};
     const bool force_q4 = kv_auto_empty && !vmm_bf16_fits && head_dim_128 &&
                           global_kv_bf16_bytes > (4ULL << 30) && cc_major >= 8;
@@ -669,6 +672,7 @@ MuseExactPolicy muse_resolve_exact_policy(bool exact, bool exact_strict,
         p.allow_fp8_prefill = want_fp8_prefill;
         p.allow_nvf4_dyn_a4 = true;
         p.allow_f16acc_gemm = true;
+        p.allow_lossy_tp_transport = true;
     }
     return p;
 }

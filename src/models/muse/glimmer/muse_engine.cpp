@@ -1335,7 +1335,8 @@ void MuseEngine::linear_prepared(const Mat & m, const bf16 * fallback_in, bf16 *
                                     m.layout == 0u, xh, output, false, m.rows, m.cols, n, m.rows, D.stream);
         return;
     }
-    if (((m.type == 1018 && m.layout == 1u) || (m.type == GGML_FQ4 && !tp_mode_)) &&
+    if (((m.type == 1018 && m.layout == 1u && m.meta && tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) ||
+         (m.type == GGML_FQ4 && !tp_mode_)) &&
         m.fmt->has_gemm() && m.fmt->gemm(m, xh, output, n, D.stream)) {
         return;
     }
