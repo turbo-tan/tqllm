@@ -11,6 +11,7 @@
 #include "nemochonk_config.hpp"
 #include "nemochonk_preload_rules.hpp"
 #include "prefill_windows.hpp"
+#include "sized_slots_gguf.hpp"
 #include "x3_record.hpp"
 
 #include <algorithm>
@@ -82,17 +83,7 @@ struct NemoChonkVramPlan {
 // up_slot / down_slot: the slot of a projection that is uniform in this layer. The planner and setup_experts both call this.
 inline std::shared_ptr<const SizedSlots> nemochonk_sized_slots(const GgufTensor & up, const GgufTensor & down, uint64_t up_slot,
                                                               uint64_t down_slot, int n_expert, int n_expert_used) {
-    const bool up_mixed = up.slot_bytes && up.slice_layouts, down_mixed = down.slot_bytes && down.slice_layouts;
-    if ((!up_mixed && !down_mixed) || n_expert <= 0) return nullptr;
-    const auto bytes = [n_expert](const GgufTensor & t, bool mixed, uint64_t slot, size_t e) {
-        if (!mixed) return uint32_t(slot);
-        if (int(t.slice_layouts->size()) != n_expert) throw std::invalid_argument("nemochonk: expert layouts per expert expected");
-        return uint32_t(x3_padded_slot_bytes(int(t.ne[1]), int(t.ne[0]), uint32_t((*t.slice_layouts)[e]) * 8));
-    };
-    std::vector<SizedSlots::Size> size;
-    for (size_t e = 0; e < size_t(n_expert); ++e)
-        size.push_back({0, bytes(up, up_mixed, up_slot, e), bytes(down, down_mixed, down_slot, e)});
-    return std::make_shared<const SizedSlots>(std::move(size), std::clamp(n_expert_used, 1, n_expert));
+    return build_gguf_sized_slots({nullptr, &up, &down}, {0u, up_slot, down_slot}, n_expert, n_expert_used);
 }
 
 // Bank bytes in the RAM tier's unit. The tier's sums count every expert at the widest size, so what VRAM holds has to be
