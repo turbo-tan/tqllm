@@ -866,7 +866,7 @@ int Ds41Cuda::drip_refill_quietly(size_t budget) {
             }
         }
         const auto t0 = std::chrono::steady_clock::now();
-        const int n = bank->drip_refill(budget);
+        const int n = bank->drip_refill(budget, /*ram_only=*/host_tier_ram_only_refill());
         const uint64_t moved = bank->stats().pf_copy_bytes - bytes_before;
         if (n > 0 && moved > 0) {
             if (started_gpu_timer) {
@@ -886,14 +886,44 @@ int Ds41Cuda::drip_refill_quietly(size_t budget) {
         }
         return n;
     } catch (const std::exception &e) {
+        (void)cudaGetLastError();
         std::fprintf(stderr, "deepseek41: bank refill stopped: %s\n", e.what());
         for (int l = 0; l < int(local.size()); ++l) bank->queue_refill(l, {});
         return 0;
     }
 }
 
+void Ds41Cuda::finish_peer_prefill_borrow(Ds41PrefillBorrow &borrow) {
+    // Final window sent to the next rank: once send completes, release pf_work and seed this rank's
+    // borrowed banks while downstream ranks finish prefill. Under partial-RAM HostTier, drain all
+    // RAM-resident queued experts asynchronously on bank_miss_stream (drip_from_loader keeps s() unblocked
+    // so pick_next_token never stalls on refill H2D); otherwise cap refill to current_peer_drip_budget().
+    synchronize_blocking("waiting for prefill peer relay send");
+    release_prefill_borrow(borrow, /*allow_refill=*/true);
+    const size_t drip_b = host_tier_ram_only_refill() ? (SIZE_MAX / 4) : current_peer_drip_budget();
+    if (drip_b > 0) drip_refill_quietly(drip_b);
+}
+
 void Ds41Cuda::seed_refill(int l, const std::vector<int> &experts) {
-    load_bank(*bank, l, experts, size_t(kDs41RefillSeedSlots), size_t(std::max(0, bank->slots(l))));
+    const size_t slots = size_t(std::max(0, bank->slots(l)));
+    if (experts.empty() || slots == 0) return;
+    if (host_tier_ram_only_refill() && host_tier->has_layer(l)) {
+        std::vector<int> ram_first;
+        ram_first.reserve(std::min(experts.size(), slots));
+        for (int id : experts) {
+            if (ram_first.size() >= slots) break;
+            if (host_tier->peek(l, id) >= 0) ram_first.push_back(id);
+        }
+        if (!ram_first.empty()) {
+            load_bank(*bank, l, ram_first, size_t(kDs41RefillSeedSlots), slots);
+            return;
+        }
+        // None of `experts` is RAM-resident: seed a single expert to allocate the bank without stalling on
+        // kDs41RefillSeedSlots synchronous NVMe reads per borrowed layer; decode fills remaining slots from RAM hits.
+        load_bank(*bank, l, experts, size_t(1), size_t(1));
+        return;
+    }
+    load_bank(*bank, l, experts, size_t(kDs41RefillSeedSlots), slots);
 }
 
 uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int n, int widx, bool do_sample,
@@ -1235,12 +1265,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             relay_yoco(outgoing, true, hi);
             lap(Ds41Prof::relay_send);
             if (do_sample && bank && (borrow.release_work_after || bank->refill_queued())) {
-                // Final window sent to the next rank: once send completes, release pf_work and seed
-                // this rank's borrowed banks while downstream ranks compute the remaining layers.
-                // Cap the extra refill to current_peer_drip_budget() so rank 0 never stalls pick_next_token.
-                synchronize_blocking("waiting for prefill peer relay send");
-                release_prefill_borrow(borrow, /*allow_refill=*/true);
-                if (const size_t drip_b = current_peer_drip_budget(); drip_b > 0) drip_refill_quietly(drip_b);
+                finish_peer_prefill_borrow(borrow);
             }
         }
 

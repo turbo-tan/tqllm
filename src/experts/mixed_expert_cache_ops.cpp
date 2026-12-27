@@ -116,10 +116,10 @@ void MixedExpertCache::queue_refill(int layer, const std::vector<int> & ids) {
     if (v.empty()) s.refill_queue.erase(layer); else s.refill_queue[layer].assign(v.begin(), v.end());
 }
 bool MixedExpertCache::refill_queued() const { return !state_->refill_queue.empty(); }
-int MixedExpertCache::drip_refill(size_t budget) {
+int MixedExpertCache::drip_refill(size_t budget, bool ram_only) {
     auto & s = *state_;
     if (s.refill_queue.empty()) return 0;
-    if ((!s.prepacked || s.tier) && s.loader_drip) return drip_from_loader(budget);
+    if ((!s.prepacked || s.tier) && s.loader_drip) return drip_from_loader(budget, ram_only);
     if (!s.prepacked || !s.registered || s.tier) { s.refill_queue.clear(); return 0; }  // pageable pack or tiered source: misses only
     if (s.drip_flying) {
         if (!s.copy_landed(s.drip_done, s.drip_epoch)) return 0;
@@ -208,24 +208,27 @@ int MixedExpertCache::drip_refill(size_t budget) {
     if (issued) { checked(cudaEventRecord(s.drip_done, s.drip)); s.drip_flying = true; s.drip_epoch = s.det_epoch; recorded = true; }
     return issued;
 }
-// GGUF loader source (DS41, set_loader_drip): no pinned pack to copy from, so the queued experts take the miss path (CPU
-// repack, copies on the miss stream) into empty slots only, at least one per call. They are guesses, not uses: prepare's
-// use stamp and miss accounting are undone (age 0, frequency and heat as before, the bank's LRU stamp, counted as
-// prefetches), so a routed expert is never evicted for one. Like the pack's drip, the bank stays pending on its copies
-// until its next prepare, so full_bank() never exposes slots still being written.
-int MixedExpertCache::drip_from_loader(size_t budget) {
+// GGUF loader source (DS41, set_loader_drip): copies queued experts via the miss path into empty slots only, at least
+// one per call (or 0 with `ram_only` if none are in HostTier RAM). Miss/heat accounting is undone (age 0, counted as
+// prefetches), and completion stays tracked per-bank via `bank.ready` / `bank.pending`.
+int MixedExpertCache::drip_from_loader(size_t budget, bool ram_only) {
     auto & s = *state_;
+    if (s.miss_pending) s.wait_misses_impl();
     size_t used = 0; int issued = 0;
     for (auto it = s.refill_queue.begin(); it != s.refill_queue.end() && (used < budget || !issued);) {
         const int layer = it->first; auto & q = it->second;
         const auto b = s.banks.find(layer);
-        if (b == s.banks.end()) { it = s.refill_queue.erase(it); continue; }
+        if (b == s.banks.end() || (ram_only && s.tier && !s.tier->has_layer(layer))) {
+            it = s.refill_queue.erase(it); continue;
+        }
         State::Bank & bank = *b->second;
         const size_t per = State::expert_bytes(bank);
         const int empty = int(std::count(bank.ids.begin(), bank.ids.end(), -1));
+        const bool filter_ram = ram_only && s.tier != nullptr;
         std::vector<int> batch;
         while (!q.empty() && int(batch.size()) < empty && ((!issued && batch.empty()) || used + per * (batch.size() + 1) <= budget)) {
             const int id = q.front(); q.pop_front();
+            if (filter_ram && s.tier->peek(layer, id) < 0) continue;
             if (std::find(bank.ids.begin(), bank.ids.end(), id) == bank.ids.end() &&
                 std::find(batch.begin(), batch.end(), id) == batch.end()) {
                 batch.push_back(id);
@@ -235,15 +238,13 @@ int MixedExpertCache::drip_from_loader(size_t budget) {
         if (!batch.empty()) {
             const uint64_t bytes_before = s.counters.transfer_bytes;
             const auto slot = prepare_impl(layer, batch, 0, false, false, /*demand_accounting=*/false);
-            for (size_t i = 0; i < batch.size(); ++i) {
-                bank.ages[size_t(slot[i])] = 0;
-                bank.inflight[size_t(slot[i])] = 1;
-            }
             s.counters.pf_copy_bytes += s.counters.transfer_bytes - bytes_before;
             s.prefetch_count += batch.size();
             cudaStream_t copies = s.miss_stream ? s.miss_stream : s.stream;
             if (!bank.ready) checked(cudaEventCreateWithFlags(&bank.ready, cudaEventDisableTiming));
             checked(cudaEventRecord(bank.ready, copies)); bank.pending = true; bank.ready_epoch = s.det_epoch;
+            s.miss_pending = false;  // tracked per-bank via bank.ready; do not serialize s.stream across layers
+            for (size_t i = 0; i < batch.size(); ++i) { bank.ages[size_t(slot[i])] = 0; bank.inflight[size_t(slot[i])] = 1; }
             used += per * batch.size(); issued += int(batch.size());
         }
         if (q.empty() || std::count(bank.ids.begin(), bank.ids.end(), -1) == 0) it = s.refill_queue.erase(it); else ++it;
@@ -1150,7 +1151,7 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
                                                             int n_tokens, bool defer_heat, bool has_gpu_hits,
                                                             int max_promote, bool require_in_tier,
                                                             std::vector<int> * async_promote,
-                                                            float * async_promote_gain) {
+                                                            float * async_promote_gain, bool require_empty_in_tier) {
     auto & s = *state_;
     std::vector<int> promote;
     if (async_promote) async_promote->clear();
@@ -1179,14 +1180,19 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
     for (int j = 0; j < bank.cap; ++j) empty_slots += (bank.ids[size_t(j)] < 0);
     if (empty_slots > 0) {
         int cap = empty_slots;
+        const std::vector<int> * cands = &uniq;
+        std::vector<int> ram_cands;
         if (s.tier && s.tier->has_layer(layer)) {
-            const int tier_active = s.tier->class_active_blocks(layer);
-            if (tier_active > 0) {
-                const int max_tier = std::max(1, tier_active / (s.tier_copy_back ? 2 : 1));
-                cap = std::min(cap, max_tier);
+            if (const int ta = s.tier->class_active_blocks(layer); ta > 0)
+                cap = std::min(cap, std::max(1, ta / (s.tier_copy_back ? 2 : 1)));
+            if (require_empty_in_tier) {
+                for (int id : uniq) if (s.tier->peek(layer, id) >= 0) ram_cands.push_back(id);
+                cands = &ram_cands;
             }
+        } else if (s.tier && require_empty_in_tier) {
+            cands = &ram_cands;
         }
-        promote = fit_subset(layer, uniq, /*empty_only=*/true);  // slots of their own size: only the ones an empty slot holds
+        promote = fit_subset(layer, *cands, /*empty_only=*/true);  // slots of their own size: only the ones an empty slot holds
         if (int(promote.size()) > cap) promote.resize(size_t(cap));
     }
     if ((empty_slots == 0 || (bank.sized && promote.empty())) && max_promote > 0 && use_adaptive) {

@@ -1403,9 +1403,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             }
             lap(Ds41Prof::relay_send);
             if (do_sample && bank && (borrow.release_work_after || bank->refill_queued())) {
-                synchronize_blocking("waiting for prefill peer relay send");
-                release_prefill_borrow(borrow, /*allow_refill=*/true);
-                if (const size_t drip_b = current_peer_drip_budget(); drip_b > 0) drip_refill_quietly(drip_b);
+                finish_peer_prefill_borrow(borrow);
             }
         }
 

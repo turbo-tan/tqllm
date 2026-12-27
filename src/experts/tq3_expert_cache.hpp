@@ -90,7 +90,7 @@ class MixedExpertCache {
                                   bool prefill_lot, bool protect_scan, bool demand_accounting = true,
                                   int verify_tokens = 1, bool defer_heat = false,
                                   size_t hot_stream_cap = kMaxHotStream);
-    int drip_from_loader(size_t budget);
+    int drip_from_loader(size_t budget, bool ram_only);
 public:
     using Source = std::function<std::array<ExpertPayload, 3>(int layer, int expert)>;
     MixedExpertCache(int layers, int experts, int hidden, int ff, int slots, size_t budget_bytes, Source, cudaStream_t);
@@ -157,6 +157,9 @@ public:
     // Account for decode/verify misses executed on the CPU host-tier lane and return at most `max_promote`
     // expert IDs that warrant VRAM promotion (empty slots, or strictly hotter than the coldest resident
     // with hysteresis). Returned IDs are NOT accounted here so the caller can hand them to prepare()/prepare_verify().
+    // `require_in_tier`: restrict full-bank replacements to experts currently resident in HostExpertTier RAM.
+    // `require_empty_in_tier`: also restrict empty-slot fills to RAM-resident experts (avoids NVMe stalls on
+    // partial-RAM HostTier while keeping non-RAM misses on the async CPU lane).
     // When `async_promote` is non-null and the bank is full on a split host-tier GPU, hot replacement candidates
     // are placed into `*async_promote` (and accounted here) so the caller can execute them on the CPU/scratch
     // lane immediately and call `promote_async()` after layer compute with zero stall.
@@ -164,7 +167,8 @@ public:
                                               int n_tokens, bool defer_heat, bool has_gpu_hits,
                                               int max_promote = 1, bool require_in_tier = false,
                                               std::vector<int> * async_promote = nullptr,
-                                              float * async_promote_gain = nullptr);
+                                              float * async_promote_gain = nullptr,
+                                              bool require_empty_in_tier = false);
     // Deterministic placement (NemoChonk): async copies count as landed only after the epoch that issued them
     // (one det_tick per routed-MoE call), then the host waits for them, so residency never depends on DMA timing.
     void set_deterministic(bool on) noexcept;
@@ -264,8 +268,10 @@ public:
     // issued. release_bank / clear drop a layer's queue. Without a pack, drip_refill drops the queue unless
     // set_loader_drip(true) (DS41): then the queue keeps the caller's order and loads through the miss path, as guesses a
     // routed expert outlives.
+    // `ram_only`: when a HostExpertTier is active, skip queued experts not currently resident in host RAM so
+    // background refill never issues storage reads or contends with active decode NVMe fetches.
     void queue_refill(int layer, const std::vector<int> & expert_ids);
-    int drip_refill(size_t budget);
+    int drip_refill(size_t budget, bool ram_only = false);
     bool refill_queued() const;
     void set_loader_drip(bool on);
     // sm_70 one card: a prepare waits for the drip batch in flight only when it reads an expert the batch writes (and
