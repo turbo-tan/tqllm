@@ -175,25 +175,30 @@ public:
     // node's probability recovers or every kNarrowProbeSteps steps.
     int preferred_draft_budget(int max_drafts, bool explicit_cap = false) const {
         const int full_b = draft_budget_for(max_drafts, explicit_cap);
-        if (explicit_cap || full_b <= 7) return full_b;
+        if (explicit_cap || full_b < kMaxN - 1) return full_b;
         if (req_.narrow_hold && has_time(8) && has_time(16)) return 7;
         return full_b;
     }
 
+    // Call only on steady-state tree steps (after dec.n >= 2 and verify graph replay, before record()).
     void note_draft_result(int draft_b, const float * tree_prob, int tree_n, int chosen_n,
-                           int max_drafts, bool explicit_cap = false) {
-        if (explicit_cap || draft_budget_for(max_drafts, false) <= 7) return;
-        const int top_k = std::min(tree_n - 1, 7);
-        const float tail_p = (tree_prob && top_k >= 1 && std::isfinite(tree_prob[top_k])) ? tree_prob[top_k] : 0.f;
+                           int max_drafts, bool explicit_cap = false, bool eligible_wide = true) {
+        if (explicit_cap || draft_budget_for(max_drafts, false) < kMaxN - 1) return;
+        if (!(has_time(8) && has_time(16))) return;
+        if (!tree_prob || tree_n < 8) return;
+        const float tail_p = tree_prob[7];
+        if (!std::isfinite(tail_p)) return;
         if (draft_b <= 7) {
             if (tail_p >= kNarrowTailThresh || ++req_.narrow_streak >= kNarrowProbeSteps) {
                 req_.narrow_hold = false;
                 req_.narrow_streak = 0;
+                req_.low_wide_streak = 0;
             }
-        } else if (chosen_n <= 8 && tail_p < kNarrowTailThresh) {
+        } else if (eligible_wide && chosen_n <= 8 && tail_p < kNarrowTailThresh) {
             if (++req_.low_wide_streak >= kNarrowEnterSteps) {
                 req_.narrow_hold = true;
                 req_.narrow_streak = 0;
+                req_.low_wide_streak = 0;
             }
         } else {
             req_.low_wide_streak = 0;
@@ -208,6 +213,7 @@ public:
         const int max_n = max_want + 1;
         const int cap_n = (explicit_cap || max_n < kDflashTreeBuckets[0]) ? max_n : largest_bucket_le(max_n);
         if (cap_n <= 8) return cap_n - 1;
+        if (req_.narrow_hold && has_time(8) && has_time(16)) return 7;
         if (req_.wide_obs >= 2 && req_.wide_ema < 0.35) return 7;
         return cap_n - 1;
     }

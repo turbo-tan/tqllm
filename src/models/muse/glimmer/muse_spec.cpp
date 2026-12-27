@@ -627,6 +627,9 @@ struct MuseEngine::StepOps : SlotOps {
     bool width_policy = false, eligible_wide = false;
     int dep[kMaxVerifyN]{};
     uint32_t next[kMaxVerifyN]{};
+    float draft_path_prob[kMaxVerifyN]{};
+    int draft_b = 0, draft_tree_n = 0, draft_max_drafts = 0;
+    bool draft_has_prob = false;
     uint64_t graph_events = 0;
     std::chrono::steady_clock::time_point t0;
 
@@ -653,7 +656,10 @@ struct MuseEngine::StepOps : SlotOps {
         // Keep tree verify nodes inside a single BN=32 attention tile so BF16 softmax/MMA order stays bit-exact with plain decoding.
         const int tile_rem = 32 - int(g.pos & 31u);
         if (!tree_capable || tile_rem < kDflashTreeMinTileRem) return false;
-        const int draft_b = st.tree_policy.preferred_draft_budget(max_drafts, explicit_cap);
+        draft_b = st.tree_policy.preferred_draft_budget(max_drafts, explicit_cap);
+        draft_max_drafts = max_drafts;
+        draft_tree_n = 0;
+        draft_has_prob = false;
         graph_events = e.graph_warmup_capture_count();
         t0 = std::chrono::steady_clock::now();
         Dflash2TreeDraft d{};
@@ -670,8 +676,10 @@ struct MuseEngine::StepOps : SlotOps {
         }
         const Dflash2TreeDecision dec = st.tree_policy.choose(d.path_prob, d.n, d.chain_prob, d.chain_n, tile_rem,
                                                               draft_b + 1, explicit_cap);
-        st.tree_policy.note_draft_result(draft_b, d.path_prob, d.n, dec.n, max_drafts, explicit_cap);
         if (dec.n < 2) return false;
+        draft_tree_n = d.n;
+        draft_has_prob = (d.n >= 8);
+        if (draft_has_prob) std::copy(d.path_prob, d.path_prob + std::min(d.n, kMaxVerifyN), draft_path_prob);
         const uint32_t * toks = dec.use_tree ? d.tok : d.chain_tok;
         b.append(toks + 1, toks + dec.n);
         if (dec.use_tree && !Dflash2TreePolicy::prefix_is_chain(d.par, d.dep, dec.n)) {
@@ -679,7 +687,7 @@ struct MuseEngine::StepOps : SlotOps {
             b.parent[0] = -1;
             std::copy(d.dep, d.dep + dec.n, dep);
         }
-        eligible_wide = (tile_rem >= kMaxVerifyN) && (max_drafts + 1 >= kMaxVerifyN);
+        eligible_wide = (tile_rem >= kMaxVerifyN) && (draft_b + 1 >= kMaxVerifyN);
         from = From::tree;
         return true;
     }
@@ -729,7 +737,12 @@ struct MuseEngine::StepOps : SlotOps {
         }
         if (from == From::tree) {
             const double ms = step_ms();
-            st.tree_policy.record(n, e.graph_warmup_capture_count() != graph_events ? 0.0 : ms, eligible_wide);
+            const bool steady = (e.graph_warmup_capture_count() == graph_events);
+            if (steady) {
+                st.tree_policy.note_draft_result(draft_b, draft_has_prob ? draft_path_prob : nullptr,
+                                                 draft_tree_n, n, draft_max_drafts, explicit_cap, eligible_wide);
+            }
+            st.tree_policy.record(n, steady ? ms : 0.0, eligible_wide);
         }
     }
     void commit(const spec::SpecBlock<> & b, const spec::SpecWalk<> & w) {

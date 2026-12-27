@@ -408,6 +408,101 @@ void test_dflash_tree_policy() {
         }
         expect(gb10.preferred_draft_budget(15, false) == 15, "tree_policy: flat timing never narrows draft budget");
     }
+
+    // 10. Regression tests for Issue #300 adaptive draft budget edge cases.
+    {
+        // (a) Cold-start lo_probe=8 on flat timing must not advance low_wide_streak before has_time(8) exists.
+        Dflash2TreePolicy cold;
+        cold.begin(512);
+        cold.record(16, 77.0, true);
+        for (int i = 0; i < 5; ++i) {
+            const Dflash2TreeDecision dc = cold.choose(low_p, 16, nullptr, 0, 24, 16);
+            expect(dc.n == 8, "tree_policy: cold probe picks lo_probe=8");
+            cold.note_draft_result(15, low_p, 16, dc.n, 15, false);
+        }
+        cold.record(8, 74.0, true);
+        cold.record(16, 77.0, true);
+        cold.record(8, 29.3, true);
+        cold.record(16, 33.8, true);
+        cold.note_draft_result(15, low_p, 16, 8, 15, false);
+        cold.note_draft_result(15, low_p, 16, 8, 15, false);
+        expect(cold.preferred_draft_budget(15, false) == 15,
+               "tree_policy: cold-start lo_probe steps do not pre-charge low_wide_streak");
+        cold.note_draft_result(15, low_p, 16, 8, 15, false);
+        expect(cold.preferred_draft_budget(15, false) == 7,
+               "tree_policy: enters narrow hold only after 3 steady-state low-tail steps");
+
+        // (b) Single low-tail wide step right after recovery and right after 24-step probe must not re-enter narrow hold.
+        cold.note_draft_result(7, high_p, 8, 8, 15, false);
+        expect(cold.preferred_draft_budget(15, false) == 15, "tree_policy: recovery re-opens budget to 15");
+        cold.note_draft_result(15, low_p, 16, 8, 15, false);
+        expect(cold.preferred_draft_budget(15, false) == 15,
+               "tree_policy: single low-tail step after recovery does not snap back to 7");
+        cold.note_draft_result(15, low_p, 16, 8, 15, false);
+        cold.note_draft_result(15, low_p, 16, 8, 15, false);
+        expect(cold.preferred_draft_budget(15, false) == 7, "tree_policy: re-enters narrow hold after 3 fresh steps");
+        for (int i = 0; i < 24; ++i) cold.note_draft_result(7, low_p, 8, 8, 15, false);
+        expect(cold.preferred_draft_budget(15, false) == 15, "tree_policy: 24-step probe re-opens budget to 15");
+        cold.note_draft_result(15, low_p, 16, 8, 15, false);
+        expect(cold.preferred_draft_budget(15, false) == 15,
+               "tree_policy: single low-tail step after 24-step probe does not snap back to 7");
+
+        // (c) Short tile_rem in [4, 8] with ch_lo on flat timing must not enter narrow hold.
+        Dflash2TreePolicy tile;
+        tile.begin(512);
+        tile.record(16, 77.0, true);
+        tile.record(8, 74.0, true);
+        for (int trem = 4; trem <= 8; ++trem) {
+            const Dflash2TreeDecision dt = tile.choose(low_p, 16, ch_lo, 16, trem, 16);
+            expect(dt.n <= 8, "tree_policy: short tile_rem with ch_lo chooses <= 8");
+            tile.note_draft_result(15, low_p, 16, dt.n, 15, false, /*eligible_wide=*/trem >= 16);
+        }
+        expect(tile.preferred_draft_budget(15, false) == 15,
+               "tree_policy: short tile_rem <= 8 steps never trigger narrow hold");
+
+        // (d) preferred_chain_width() follows narrow_hold immediately without forced-narrow steps corrupting wide_ema.
+        Dflash2TreePolicy cw;
+        cw.begin(512);
+        cw.record(16, 33.8, true);
+        cw.record(8, 29.3, true);
+        expect(cw.preferred_chain_width(15, false) == 15, "tree_policy: chain width starts at 15");
+        for (int i = 0; i < 3; ++i) cw.note_draft_result(15, low_p, 16, 8, 15, false);
+        expect(cw.preferred_draft_budget(15, false) == 7, "tree_policy: narrow hold entered for chain-width check");
+        expect(cw.preferred_chain_width(15, false) == 7,
+               "tree_policy: preferred_chain_width drops to 7 immediately on narrow hold");
+        for (int i = 0; i < 6; ++i) {
+            cw.record(8, 29.3, false);  // forced-narrow step is not eligible_wide
+            cw.note_draft_result(7, low_p, 8, 8, 15, false);
+        }
+        cw.note_draft_result(7, high_p, 8, 8, 15, false);
+        expect(cw.preferred_draft_budget(15, false) == 15, "tree_policy: draft budget restored to 15 on recovery");
+        expect(cw.preferred_chain_width(15, false) == 15,
+               "tree_policy: preferred_chain_width restores to 15 immediately on recovery");
+
+        // (e) Degenerate inputs (tree_n == 1, tree_n == 7, nullptr, NaN) and max_drafts in 11..14.
+        Dflash2TreePolicy deg;
+        deg.begin(512);
+        deg.record(16, 33.8, true);
+        deg.record(8, 29.3, true);
+        float nan_p[16]{};
+        for (float & v : nan_p) v = std::numeric_limits<float>::quiet_NaN();
+        for (int i = 0; i < 5; ++i) {
+            deg.note_draft_result(15, low_p, 1, 8, 15, false);
+            deg.note_draft_result(15, low_p, 7, 8, 15, false);
+            deg.note_draft_result(15, nullptr, 16, 8, 15, false);
+            deg.note_draft_result(15, nan_p, 16, 8, 15, false);
+        }
+        expect(deg.preferred_draft_budget(15, false) == 15,
+               "tree_policy: degenerate tree_n/nullptr/NaN never enter narrow hold");
+        for (int i = 0; i < 3; ++i) deg.note_draft_result(15, low_p, 16, 8, 15, false);
+        expect(deg.preferred_draft_budget(15, false) == 7, "tree_policy: enters narrow hold on valid wide inputs");
+        for (int md = 11; md <= 14; ++md) {
+            expect(deg.preferred_draft_budget(md, false) == 11,
+                   "tree_policy: max_drafts in 11..14 stays at bucket budget 11");
+        }
+        deg.note_draft_result(7, nan_p, 8, 8, 15, false);
+        expect(deg.preferred_draft_budget(15, false) == 7, "tree_policy: NaN tail_p does not exit narrow hold");
+    }
 }
 
 int main() {
