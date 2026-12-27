@@ -79,7 +79,8 @@ void weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_id
 // Deterministic form of the above: rows sorted by assignment id (sorted_asg[i], source row src_row[i]); each token's
 // rows are added in that order by one thread per column, so the sum is independent of scheduling.
 void weighted_sorted_add_bf16_f32(const __nv_bfloat16 * src, const int * sorted_asg, const int * src_row,
-                                  const float * weights, float * dst, int count, int width, int top_k, cudaStream_t s);
+                                  const float * weights, float * dst, int tokens, int count, int width, int top_k,
+                                  cudaStream_t s);
 
 // Unpack row-fused projection outputs [n, sum(w_i)] into separate contiguous buffers [n, w_i] (for n > 1).
 void split_2_f32(const float * src, float * d0, int w0, float * d1, int w1, int n, cudaStream_t s);

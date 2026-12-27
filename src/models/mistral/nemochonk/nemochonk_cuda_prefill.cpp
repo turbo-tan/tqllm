@@ -29,19 +29,6 @@
 namespace tqllm {
 namespace {
 
-// Sort a merge batch's (assignment, source row) pairs by assignment into `map` (sorted ids at [0, n), rows at
-// [cap, cap + n)) for weighted_sorted_add_bf16_f32: the FP32 merge order then depends only on routing.
-void fill_sorted_scatter_map(const int * asg, int n, int cap, int * map) {
-    std::vector<std::pair<int, int>> v(static_cast<size_t>(n));
-    for (int r = 0; r < n; ++r) v[size_t(r)] = {asg[r], r};
-    std::sort(v.begin(), v.end());
-    for (int i = 0; i < n; ++i) {
-        map[i] = v[size_t(i)].first;
-        map[cap + i] = v[size_t(i)].second;
-    }
-}
-
-
 using namespace tqllm_cuda;
 
 using nemochonk_detail::SuperExtPinGuard;
@@ -976,7 +963,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                                         cudaMemcpyHostToDevice, s()),
                                         "uploading super-window gather map");
                         int * h_sorted = sp.sorted_scatter_map(buf);
-                        fill_sorted_scatter_map(h.assignment, a_batch, sp.batch_cap, h_sorted);
+                        nemochonk_fill_sorted_scatter_map(h.assignment, a_batch, sp.batch_cap, h_sorted);
                         nemochonk_check(cudaMemcpyAsync(sp.d_scatter_asg[size_t(buf)], h_sorted,
                                                         size_t(a_batch) * sizeof(int),
                                                         cudaMemcpyHostToDevice, s()),
@@ -1058,7 +1045,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                         "uploading super-window sorted rows");
                         nemochonk_cuda::weighted_sorted_add_bf16_f32(expert_down_b, sp.d_scatter_asg[size_t(buf)],
                                                                      sp.d_gather_tok[size_t(buf)], sp.whole_weights,
-                                                                     sp.whole_lat_acc, a_batch, L, K, s());
+                                                                     sp.whole_lat_acc, W, a_batch, L, K, s());
                         meta.copied.record(s(), "nemochonk: super-window metadata");
                     };
 
@@ -1349,7 +1336,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                                             cudaMemcpyHostToDevice, s()),
                                             "uploading super-window CPU-lane outputs");
                             int * h_sorted = sp.sorted_scatter_map(buf);
-                            fill_sorted_scatter_map(sw_cache.cpu_asg.data() + off, cnt, sp.batch_cap, h_sorted);
+                            nemochonk_fill_sorted_scatter_map(sw_cache.cpu_asg.data() + off, cnt, sp.batch_cap, h_sorted);
                             nemochonk_check(cudaMemcpyAsync(sp.d_scatter_asg[size_t(buf)], h_sorted,
                                                             size_t(cnt) * sizeof(int),
                                                             cudaMemcpyHostToDevice, s()),
@@ -1359,7 +1346,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                             "uploading super-window CPU-lane sorted rows");
                             nemochonk_cuda::weighted_sorted_add_bf16_f32(expert_down_b, sp.d_scatter_asg[size_t(buf)],
                                                                          sp.d_gather_tok[size_t(buf)], sp.whole_weights,
-                                                                         sp.whole_lat_acc, cnt, L, K, s());
+                                                                         sp.whole_lat_acc, W, cnt, L, K, s());
                             meta.copied.record(s(), "nemochonk: super-window metadata");
                         }
                         sw_cache.cpu_out.copied.record(s(), "nemochonk: super-window CPU outputs");

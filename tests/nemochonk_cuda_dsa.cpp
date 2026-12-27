@@ -712,6 +712,47 @@ void test_super_window_kernels() {
     const double diff = max_diff(ref_acc, d_acc.download(ref_acc.size()));
     std::fprintf(stderr, "nemochonk-cuda: gather_rows_h + weighted_scatter_add_bf16_f32 max_diff=%.7f\n", diff);
     CHECK(diff < 1e-5);
+
+    // Deterministic sorted merge: verify exact bitwise match on both sparse (count < 2*tokens) and dense
+    // (count >= 2*tokens) paths against exact sequential FP32 accumulation in ascending assignment order.
+    auto check_sorted_merge = [&](int n_tok, int cnt, const char * label) {
+        std::vector<int> asg(size_t(cnt));
+        for (int r = 0; r < cnt; ++r) asg[size_t(r)] = (r * 7 + 3) % (n_tok * K);
+        std::vector<float> init_acc = rng.vec(size_t(n_tok * L), 0.3f);
+        std::vector<float> w_m = rng.vec(size_t(n_tok * K), 0.6f);
+        std::vector<float> src_m_f = rng.vec(size_t(cnt * L), 0.5f);
+        std::vector<__nv_bfloat16> src_m(src_m_f.size());
+        for (size_t i = 0; i < src_m_f.size(); ++i) src_m[i] = __float2bfloat16(src_m_f[i]);
+
+        std::vector<int> map(size_t(2 * cnt));
+        nemochonk_fill_sorted_scatter_map(asg.data(), cnt, cnt, map.data());
+
+        std::vector<float> ref_m = init_acc;
+        for (int i = 0; i < cnt; ++i) {
+            const int a = map[size_t(i)];
+            const int sr = map[size_t(cnt + i)];
+            const int tok = a / K;
+            for (int d = 0; d < L; ++d) {
+                ref_m[size_t(tok * L + d)] += w_m[size_t(a)] * __bfloat162float(src_m[size_t(sr * L + d)]);
+            }
+        }
+
+        DevBuf<__nv_bfloat16> dm_src(src_m.size());
+        DevBuf<int> dm_asg(size_t(cnt)), dm_row(size_t(cnt));
+        DevBuf<float> dm_w(w_m.size()), dm_acc(ref_m.size());
+        dm_src.upload(src_m);
+        dm_asg.upload(std::vector<int>(map.begin(), map.begin() + cnt));
+        dm_row.upload(std::vector<int>(map.begin() + cnt, map.end()));
+        dm_w.upload(w_m);
+        dm_acc.upload(init_acc);
+        weighted_sorted_add_bf16_f32(dm_src.p, dm_asg.p, dm_row.p, dm_w.p, dm_acc.p, n_tok, cnt, L, K, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto got_m = dm_acc.download(ref_m.size());
+        CHECK(std::memcmp(ref_m.data(), got_m.data(), ref_m.size() * sizeof(float)) == 0);
+        std::fprintf(stderr, "nemochonk-cuda: weighted_sorted_add_bf16_f32 (%s) bit-exact OK\n", label);
+    };
+    check_sorted_merge(37, 29, "sparse");
+    check_sorted_merge(19, 97, "dense");
 }
 
 void test_clamped_relu_sqr_grouped() {

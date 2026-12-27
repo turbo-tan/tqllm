@@ -2,9 +2,13 @@
 #include "nemochonk_prefill_rules.hpp"
 #include "tqllm/options.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace tqllm;
 
@@ -62,10 +66,41 @@ void test_chunk_and_super_max_rules() {
           "cli: parses --nemochonk-super-max");
 }
 
+void test_sorted_scatter_map() {
+    auto verify_matches_std_sort = [](const std::vector<int> & asg, const char * label) {
+        const int n = int(asg.size());
+        const int cap = n + 7;
+        std::vector<int> got(size_t(2 * cap), -999);
+        nemochonk_fill_sorted_scatter_map(asg.data(), n, cap, got.data());
+        std::vector<std::pair<int, int>> want(size_t(n));
+        for (int r = 0; r < n; ++r) want[size_t(r)] = {asg[size_t(r)], r};
+        std::sort(want.begin(), want.end());
+        for (int i = 0; i < n; ++i) {
+            if (got[size_t(i)] != want[size_t(i)].first || got[size_t(cap + i)] != want[size_t(i)].second) {
+                check(false, label);
+                return;
+            }
+        }
+        check(true, label);
+    };
+    verify_matches_std_sort({}, "scatter_sort: empty");
+    verify_matches_std_sort({7, 3, 7, 0, 3, 2, 7, 0, 1}, "scatter_sort: dense duplicates preserve order");
+    verify_matches_std_sort({5, -1, 3, -1, 0, 5}, "scatter_sort: negative fallback");
+    verify_matches_std_sort({1000, 2, 500, 0}, "scatter_sort: sparse fallback");
+    std::vector<int> big(512);
+    uint32_t s = 1234567u;
+    for (int & v : big) {
+        s = s * 1664525u + 1013904223u;
+        v = int((s >> 10) % 1024u);
+    }
+    verify_matches_std_sort(big, "scatter_sort: randomized dense");
+}
+
 }  // namespace
 
 int main() {
     test_chunk_and_super_max_rules();
+    test_sorted_scatter_map();
     if (fails) {
         std::fprintf(stderr, "nemochonk_prefill_rules: %d FAILED\n", fails);
         return 1;

@@ -354,23 +354,62 @@ __global__ void weighted_scatter_add_bf16_f32_k(const __nv_bfloat16 * __restrict
     atomicAdd(&dst[size_t(tok) * size_t(width) + size_t(d)], w * v);
 }
 
-// Deterministic merge: rows sorted by assignment id (token-major), one thread per (token run, column) adds the run's
-// rows in order, so the FP32 sum never depends on atomic arrival order.
+// Deterministic merge: rows sorted by assignment id (token-major).
+// When TokenBlock is true (dense batches: count >= 2 * tokens), each block owns tokens via grid-stride and binary
+// searches [tok * top_k, (tok + 1) * top_k) once per token, avoiding wasted CTAs on non-first assignment rows.
+// When TokenBlock is false (sparse batches), blocks iterate assignment rows and only the first row of a run sums it.
+template <bool TokenBlock>
 __global__ void weighted_sorted_add_bf16_f32_k(const __nv_bfloat16 * __restrict__ src, const int * __restrict__ sorted_asg,
                                                const int * __restrict__ src_row, const float * __restrict__ weights,
-                                               float * __restrict__ dst, int count, int width, int top_k) {
-    const int i = blockIdx.y;
-    if (i >= count) return;
+                                               float * __restrict__ dst, int tokens, int count, int width, int top_k) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= width) return;
-    const int tok = sorted_asg[i] / top_k;
-    if (i > 0 && sorted_asg[i - 1] / top_k == tok) return;  // not the first row of its token run
-    float acc = dst[size_t(tok) * size_t(width) + size_t(d)];
-    for (int j = i; j < count && sorted_asg[j] / top_k == tok; ++j) {
-        const int a = sorted_asg[j];
-        acc = __fadd_rn(acc, __fmul_rn(weights[a], __bfloat162float(src[size_t(src_row[j]) * size_t(width) + size_t(d)])));
+    if constexpr (TokenBlock) {
+        __shared__ int s_begin, s_end;
+        for (int tok = blockIdx.y; tok < tokens; tok += gridDim.y) {
+            if (threadIdx.x == 0) {
+                const int64_t first_key = int64_t(tok) * int64_t(top_k);
+                const int64_t last_key = first_key + int64_t(top_k);
+                int lo = 0, hi = count;
+                while (lo < hi) {
+                    const int mid = lo + ((hi - lo) >> 1);
+                    if (int64_t(sorted_asg[mid]) < first_key) lo = mid + 1;
+                    else hi = mid;
+                }
+                s_begin = lo;
+                hi = count;
+                while (lo < hi) {
+                    const int mid = lo + ((hi - lo) >> 1);
+                    if (int64_t(sorted_asg[mid]) < last_key) lo = mid + 1;
+                    else hi = mid;
+                }
+                s_end = lo;
+            }
+            __syncthreads();
+            if (d < width && s_begin < s_end) {
+                float acc = dst[size_t(tok) * size_t(width) + size_t(d)];
+                for (int j = s_begin; j < s_end; ++j) {
+                    const int a = sorted_asg[j];
+                    acc = __fadd_rn(acc, __fmul_rn(weights[a],
+                        __bfloat162float(src[size_t(src_row[j]) * size_t(width) + size_t(d)])));
+                }
+                dst[size_t(tok) * size_t(width) + size_t(d)] = acc;
+            }
+            __syncthreads();
+        }
+    } else {
+        if (d >= width) return;
+        for (int i = blockIdx.y; i < count; i += gridDim.y) {
+            const int tok = sorted_asg[i] / top_k;
+            if (i > 0 && sorted_asg[i - 1] / top_k == tok) continue;  // not the first row of its token run
+            float acc = dst[size_t(tok) * size_t(width) + size_t(d)];
+            for (int j = i; j < count && sorted_asg[j] / top_k == tok; ++j) {
+                const int a = sorted_asg[j];
+                acc = __fadd_rn(acc, __fmul_rn(weights[a],
+                    __bfloat162float(src[size_t(src_row[j]) * size_t(width) + size_t(d)])));
+            }
+            dst[size_t(tok) * size_t(width) + size_t(d)] = acc;
+        }
     }
-    dst[size_t(tok) * size_t(width) + size_t(d)] = acc;
 }
 
 __global__ void scatter_rows_bf16_vec8_k(const uint4 * __restrict__ src, const int * __restrict__ dst_idx,
@@ -837,11 +876,20 @@ void weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_id
 }
 
 void weighted_sorted_add_bf16_f32(const __nv_bfloat16 * src, const int * sorted_asg, const int * src_row,
-                                  const float * weights, float * dst, int count, int width, int top_k, cudaStream_t s) {
+                                  const float * weights, float * dst, int tokens, int count, int width, int top_k,
+                                  cudaStream_t s) {
     if (count <= 0 || width <= 0 || top_k <= 0) return;
     const int threads = 256;
-    const dim3 grid((width + threads - 1) / threads, count);
-    weighted_sorted_add_bf16_f32_k<<<grid, threads, 0, s>>>(src, sorted_asg, src_row, weights, dst, count, width, top_k);
+    const int blocks_x = (width + threads - 1) / threads;
+    if (tokens > 0 && count >= 2 * tokens) {
+        const dim3 grid(blocks_x, tokens < 65535 ? tokens : 65535);
+        weighted_sorted_add_bf16_f32_k<true><<<grid, threads, 0, s>>>(
+            src, sorted_asg, src_row, weights, dst, tokens, count, width, top_k);
+    } else {
+        const dim3 grid(blocks_x, count < 65535 ? count : 65535);
+        weighted_sorted_add_bf16_f32_k<false><<<grid, threads, 0, s>>>(
+            src, sorted_asg, src_row, weights, dst, tokens, count, width, top_k);
+    }
     check_launch("weighted_sorted_add_bf16_f32");
 }
 
