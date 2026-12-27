@@ -1862,6 +1862,55 @@ int main() {
               "nemochonk_fitq2_scratch_bytes: joined gdp_qkvg above 8192 rows reserves two splits");
     }
 
+    // Per-layer MXFP4 multi-part plan & row-slice partitioning (nemochonk_host_tier_part_plan / nemochonk_mxfp4_row_slice).
+    {
+        const auto p_single = nemochonk_host_tier_part_plan(false, false);
+        const auto p_def = nemochonk_host_tier_part_plan(false, true);
+        const auto p_mixed = nemochonk_host_tier_part_plan(true, false);
+        const auto p_full14 = nemochonk_host_tier_part_plan(true, true);
+        check(p_single.up_parts == 1 && p_single.dn_parts == 1 && p_single.n_parts() == 2 && p_single.max_readers == 8,
+              "host_tier_part_plan: single-part fallback 1u+1d, 8 readers");
+        check(p_def.up_parts == 1 && p_def.dn_parts == 1 && p_def.max_readers == 8,
+              "host_tier_part_plan: !any_mp ignores all_14part");
+        check(p_mixed.up_parts == 6 && p_mixed.dn_parts == 6 && p_mixed.n_parts() == 12 && p_mixed.max_readers == 12,
+              "host_tier_part_plan: mixed/multi-part 6u+6d, 12 readers");
+        check(p_full14.up_parts == 8 && p_full14.dn_parts == 6 && p_full14.n_parts() == 14 && p_full14.max_readers == 12,
+              "host_tier_part_plan: all-MXFP4 14-part 8u+6d, 12 readers");
+
+        auto verify_cover = [&](int rows, int slices, int gran, const char * label) {
+            int cur = 0, nonempty = 0;
+            for (int s = 0; s < slices; ++s) {
+                int r0 = -1, r1 = -1;
+                if (nemochonk_mxfp4_row_slice(rows, s, slices, gran, r0, r1)) {
+                    check(r0 == cur && r1 > r0 && (r0 % gran) == 0 && (r1 % gran) == 0, label);
+                    cur = r1;
+                    ++nonempty;
+                } else {
+                    check(r0 == 0 && r1 == 0, label);
+                }
+            }
+            check(cur == rows && nonempty == std::min(slices, rows / gran), label);
+        };
+        verify_cover(7168, 8, 64, "mxfp4_row_slice: 7168 / 8 (gran=64, 14-part up)");
+        verify_cover(7168, 6, 64, "mxfp4_row_slice: 7168 / 6 (gran=64, mixed 6u+6d MTP up)");
+        verify_cover(1536, 6, 128, "mxfp4_row_slice: 1536 / 6 (gran=128, MTP down)");
+        verify_cover(1536, 4, 128, "mxfp4_row_slice: 1536 / 4 (gran=128, 4-part down)");
+        verify_cover(896, 6, 128, "mxfp4_row_slice: uneven 896 / 6 (gran=128)");
+        verify_cover(256, 6, 128, "mxfp4_row_slice: sparse 256 / 6 (gran=128, 2 non-empty)");
+        verify_cover(128, 6, 128, "mxfp4_row_slice: tiny 128 / 6 (gran=128, 5 empty + 1 full)");
+        verify_cover(384, 1, 64, "mxfp4_row_slice: single slice 384 / 1 (gran=64)");
+        auto check_reject = [&](int rows, int idx, int cnt, int gran, const char * label) {
+            int r0 = 7, r1 = 9;
+            check(!nemochonk_mxfp4_row_slice(rows, idx, cnt, gran, r0, r1) && r0 == 0 && r1 == 0, label);
+        };
+        check_reject(7168, -1, 6, 64, "mxfp4_row_slice: rejects slice_idx < 0");
+        check_reject(7168, 6, 6, 64, "mxfp4_row_slice: rejects slice_idx >= slice_cnt");
+        check_reject(7168, 0, 0, 64, "mxfp4_row_slice: rejects slice_cnt <= 0");
+        check_reject(0, 0, 2, 64, "mxfp4_row_slice: rejects rows <= 0");
+        check_reject(7168, 0, 2, 0, "mxfp4_row_slice: rejects gran <= 0");
+        check_reject(100, 0, 2, 64, "mxfp4_row_slice: rejects unaligned rows");
+    }
+
     {
         // nemochonk_kv_plane_bytes matches NemoChonkKv::init VMM granule rounding (including upward extrapolation).
         constexpr uint64_t kGran = 2ull << 20;

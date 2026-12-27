@@ -1,4 +1,5 @@
 #include "hf_folder.hpp"
+#include "hf_mxfp4.hpp"
 #include "os_file.hpp"
 #include "hf_arch.hpp"
 #include "fitq_file.hpp"
@@ -356,6 +357,29 @@ struct HfFolder::ShardMaps {
             buf = static_cast<char *>(p);
             cap = need;
             return buf;
+        }
+    };
+
+    struct ShardTable {
+        explicit ShardTable(std::shared_ptr<ShardMaps> m) : maps(std::move(m)) {}
+        std::shared_ptr<ShardMaps> maps;
+        std::shared_ptr<std::vector<std::shared_ptr<tqllm::os::ReadFile>>> files =
+            std::make_shared<std::vector<std::shared_ptr<tqllm::os::ReadFile>>>();
+        std::map<std::string, uint16_t> ids;
+        uint16_t intern(const std::string & path, const char * kind) {
+            if (const auto it = ids.find(path); it != ids.end()) return it->second;
+            if (files->size() >= std::numeric_limits<uint16_t>::max())
+                throw std::runtime_error(std::string("hf: too many safetensors shards in ") + kind);
+            const uint16_t id = uint16_t(files->size());
+            files->push_back(maps->open(path));
+            ids.emplace(path, id);
+            return id;
+        }
+        std::vector<uint16_t> shard_ranks() const {
+            std::vector<uint16_t> ranks(files->size(), 0u);
+            uint16_t rk = 0;
+            for (const auto & kv : ids) ranks[kv.second] = rk++;
+            return ranks;
         }
     };
 
@@ -1097,24 +1121,15 @@ GgufTensor HfFolder::stack(const std::vector<std::string> & modules, bool requir
                                          " trellis words; needs 128-aligned dims and 1.0 to 6.0 bpw)");
         t.slice_layouts = std::move(layouts);
     }
-    auto maps = shard_maps();
-    auto shards = std::make_shared<std::vector<std::shared_ptr<tqllm::os::ReadFile>>>();
-    std::map<std::string, uint16_t> shard_ids;
-    auto intern_shard = [&](const SafeTensor & st) -> uint16_t {
-        auto [it, inserted] = shard_ids.emplace(st.file, uint16_t(shards->size()));
-        if (inserted) {
-            if (shards->size() >= std::numeric_limits<uint16_t>::max())
-                throw std::runtime_error("hf: too many safetensors shards in X3 stack");
-            shards->push_back(maps->open(st.file));
-        }
-        return it->second;
-    };
+    ShardMaps::ShardTable st(shard_maps());
     struct X3ShardRefs { uint16_t tr = 0, suh = 0, svh = 0; };
     auto refs = std::make_shared<std::vector<X3ShardRefs>>();
     refs->reserve(slices->size());
     for (const X3SliceMeta & s : *slices) {
-        refs->push_back({intern_shard(s.tr), intern_shard(s.suh), intern_shard(s.svh)});
+        refs->push_back({st.intern(s.tr.file, "X3 stack"), st.intern(s.suh.file, "X3 stack"),
+                         st.intern(s.svh.file, "X3 stack")});
     }
+    auto shards = std::move(st.files);
     auto read_part = [slices, shards, refs, slot = t.slot_bytes](uint64_t e, int part_idx, int n_parts,
                                                                  char * dst, size_t dst_bytes, bool drop_pages) {
         if (e >= slices->size()) throw std::runtime_error("hf: expert index");
@@ -1162,18 +1177,10 @@ GgufTensor HfFolder::fitq2_stack(const std::vector<std::string> & modules, std::
     if (!fitq2_) throw std::runtime_error("hf: fitq2_stack called without a FITQ 2.0 manifest");
     if (modules.empty()) throw std::runtime_error("hf: empty FITQ 2.0 expert stack");
 
-    auto maps = shard_maps();
-    auto shards = std::make_shared<std::vector<std::shared_ptr<tqllm::os::ReadFile>>>();
-    std::map<std::string, uint16_t> shard_ids;
-    auto intern_shard = [&](const SafeTensor & st) -> ShardMaps::Fitq2PartLoc {
-        if (!st.bytes) return {};
-        auto [it, inserted] = shard_ids.emplace(st.file, uint16_t(shards->size()));
-        if (inserted) {
-            if (shards->size() >= std::numeric_limits<uint16_t>::max())
-                throw std::runtime_error("hf: too many safetensors shards in FITQ 2.0 stack");
-            shards->push_back(maps->open(st.file));
-        }
-        return {st.begin, uint32_t(st.bytes), it->second};
+    ShardMaps::ShardTable st(shard_maps());
+    auto intern_shard = [&](const SafeTensor & s) -> ShardMaps::Fitq2PartLoc {
+        if (!s.bytes) return {};
+        return {s.begin, uint32_t(s.bytes), st.intern(s.file, "FITQ 2.0 stack")};
     };
 
     auto slices = std::make_shared<std::vector<ShardMaps::Fitq2Slice>>();
@@ -1234,7 +1241,7 @@ GgufTensor HfFolder::fitq2_stack(const std::vector<std::string> & modules, std::
             sign_reads.push_back({(*slices)[e].out_signs, cached_out->data() + e * size_t(base_hdr.out_sign_bytes)});
         }
     }
-    ShardMaps::read_coalesced_spans(*shards, sign_reads);
+    ShardMaps::read_coalesced_spans(*st.files, sign_reads);
 
     if (all_shared_sign && shared_in_out) {
         FitqSlot hdr{};
@@ -1248,21 +1255,20 @@ GgufTensor HfFolder::fitq2_stack(const std::vector<std::string> & modules, std::
             if (cached_in) {
                 std::memcpy(shared_in_out->data() + sizeof hdr, cached_in->data(), base_hdr.sign_bytes);
             } else {
-                maps->read_into(first_in_signs, shared_in_out->data() + sizeof hdr, false);
+                st.maps->read_into(first_in_signs, shared_in_out->data() + sizeof hdr, false);
             }
         }
     }
 
     auto disk_keys = std::make_shared<std::vector<uint64_t>>(n_exp, 0u);
     {
-        std::vector<uint16_t> shard_rank(shards->size(), 0u);
-        uint16_t rk = 0;
-        for (const auto & kv : shard_ids) shard_rank[kv.second] = rk++;
+        const auto shard_rank = st.shard_ranks();
         for (size_t e = 0; e < n_exp; ++e) {
-            const auto & st = (*slices)[e].streams;
-            (*disk_keys)[e] = pack_disk_key(shard_rank[st.shard], st.begin);
+            const auto & sl = (*slices)[e].streams;
+            (*disk_keys)[e] = pack_disk_key(shard_rank[sl.shard], sl.begin);
         }
     }
+    auto shards = std::move(st.files);
 
     const uint64_t total_bytes = uint64_t(slot) * modules.size();
     GgufTensor t;
@@ -1764,73 +1770,79 @@ GgufTensor HfFolder::mxfp8_experts(const std::string & m, uint64_t row0, uint64_
 
 GgufTensor HfFolder::mxfp4_expert_list(const std::vector<std::string> & modules) const {
     if (modules.empty()) throw std::runtime_error("hf: empty MXFP4 expert list");
-    struct Pair { SafeTensor w, sc; };
-    auto pairs = std::make_shared<std::vector<Pair>>();
-    pairs->reserve(modules.size());
+    struct Mxfp4Slice { uint64_t w_begin = 0, sc_begin = 0; uint16_t w_shard = 0, sc_shard = 0; };
+    ShardMaps::ShardTable st(shard_maps());
+    auto slices = std::make_shared<std::vector<Mxfp4Slice>>();
+    slices->reserve(modules.size());
+    std::string first_w_file;
     uint64_t rows = 0, cols = 0;
     for (size_t i = 0; i < modules.size(); ++i) {
-        const SafeTensor w = at(modules[i] + ".weight");
-        const SafeTensor sc = at(modules[i] + ".weight_scale");
+        const SafeTensor w = at(modules[i] + ".weight"), sc = at(modules[i] + ".weight_scale");
         if (w.dtype != "U8" || sc.dtype != "U8" || w.shape.size() != 2 || sc.shape.size() != 2)
             throw std::runtime_error("hf: " + modules[i] + " is not an MXFP4 U8 weight + U8 weight_scale matrix");
         const uint64_t r = w.shape[0];
         if (r == 0 || w.shape[1] == 0 || w.shape[1] > (std::numeric_limits<uint64_t>::max() / 2u))
             throw std::runtime_error("hf: " + modules[i] + " invalid MXFP4 weight shape");
-        const uint64_t c = w.shape[1] * 2u;
-        if ((c % 32u) != 0 || sc.shape[0] != r || sc.shape[1] != c / 32u)
+        const uint64_t c = w.shape[1] * 2u, nb_i = c / 32u;
+        if ((c % 32u) != 0 || sc.shape[0] != r || sc.shape[1] != nb_i)
             throw std::runtime_error("hf: " + modules[i] + " MXFP4 scale shape mismatch");
-        const uint64_t nb_i = c / 32u;
         if (r > std::numeric_limits<uint64_t>::max() / (nb_i * 17u))
             throw std::runtime_error("hf: " + modules[i] + " MXFP4 tensor size overflow");
         if (w.bytes != r * w.shape[1] || sc.bytes != r * nb_i)
             throw std::runtime_error("hf: " + modules[i] + " MXFP4 payload size mismatch (truncated safetensors)");
-        if (i == 0) { rows = r; cols = c; }
+        if (i == 0) { rows = r; cols = c; first_w_file = w.file; }
         else if (r != rows || c != cols) throw std::runtime_error("hf: " + modules[i] + " MXFP4 expert shape differs");
-        pairs->push_back({w, sc});
+        slices->push_back({w.begin, sc.begin, st.intern(w.file, "MXFP4 stack"), st.intern(sc.file, "MXFP4 stack")});
     }
-    const uint64_t nb = cols / 32u;
-    const uint64_t per = rows * nb * 17u;
+    const uint64_t nb = cols / 32u, per = rows * nb * 17u, total_w_bytes = rows * nb * 16u;
     if (modules.size() > std::numeric_limits<uint64_t>::max() / per)
         throw std::runtime_error("hf: MXFP4 expert list byte size overflow");
+
+    auto disk_keys = std::make_shared<std::vector<uint64_t>>(slices->size(), 0u);
+    const auto shard_rank = st.shard_ranks();
+    for (size_t e = 0; e < slices->size(); ++e)
+        (*disk_keys)[e] = pack_disk_key(shard_rank[(*slices)[e].w_shard], (*slices)[e].w_begin);
+    auto shards = std::move(st.files);
+
     GgufTensor t;
     t.type = GGML_MXFP4;
     t.ne = {cols, rows, modules.size()};
     t.bytes = modules.size() * per;
-    t.file = pairs->front().w.file;
+    t.file = std::move(first_w_file);
     t.uniform_slices = true;
-    t.slice_disk_order = make_slice_disk_order(
-        *pairs,
-        [](const Pair & p) -> const std::string & { return p.w.file; },
-        [](const Pair & p) { return p.w.begin; });
-    auto maps = shard_maps();
-    t.read_slice_body = [pairs, rows, nb, per, maps](uint64_t e, char * dst_raw, size_t dst_bytes, bool drop_pages) {
-        if (e >= pairs->size()) throw std::runtime_error("hf: MXFP4 expert index");
-        if (!dst_raw || dst_bytes != size_t(per))
-            throw std::invalid_argument("hf: MXFP4 read_slice_body destination size mismatch");
-        const Pair & p = (*pairs)[size_t(e)];
+    t.slice_disk_order = std::move(disk_keys);
+    t.read_slice_rows = [slices, shards, rows, nb, total_w_bytes](
+                            uint64_t e, uint64_t row0, uint64_t nrows,
+                            char * dst_raw, size_t dst_bytes, bool drop_pages) {
+        if (e >= slices->size()) throw std::runtime_error("hf: MXFP4 expert index");
+        if (row0 > rows || nrows > rows - row0)
+            throw std::invalid_argument("hf: MXFP4 read_slice_rows row range out of bounds");
+        if (uint64_t(dst_bytes) != nrows * nb * 17u || (nrows > 0 && !dst_raw))
+            throw std::invalid_argument("hf: MXFP4 read_slice_rows destination size mismatch");
+        if (nrows == 0) return;
+        const Mxfp4Slice & sl = (*slices)[size_t(e)];
+        const auto & wf = (*shards)[sl.w_shard], & sf = (*shards)[sl.sc_shard];
+        const uint64_t nblk = nrows * nb, w_off = sl.w_begin + row0 * nb * 16u, w_bytes = nblk * 16u;
+        const uint64_t s_off = sl.sc_begin + row0 * nb, s_bytes = nblk;
+        const char * w_ptr = nullptr;
         thread_local std::vector<char> wbuf, sbuf;
-        if (wbuf.size() < size_t(p.w.bytes)) wbuf.resize(size_t(p.w.bytes));
-        if (sbuf.size() < size_t(p.sc.bytes)) sbuf.resize(size_t(p.sc.bytes));
-        maps->read_into(p.w, wbuf.data(), drop_pages);
-        maps->read_into(p.sc, sbuf.data(), false);
-        const auto * wp = reinterpret_cast<const uint8_t *>(wbuf.data());
-        const auto * sp = reinterpret_cast<const uint8_t *>(sbuf.data());
-        auto * dst = reinterpret_cast<uint8_t *>(dst_raw);
-        // Repack compressed-tensors interleaved nibbles (2i in low, 2i+1 in high) to ggml split-half MXFP4
-        // (1B E8M0 scale + 16B nibbles where byte j holds elem j in low nibble and elem j+16 in high nibble).
-        for (uint64_t r = 0; r < rows; ++r) {
-            for (uint64_t b = 0; b < nb; ++b) {
-                const uint8_t * src = wp + (r * nb + b) * 16u;
-                uint8_t * o = dst + (r * nb + b) * 17u;
-                o[0] = sp[r * nb + b];
-                for (int k = 0; k < 8; ++k) {
-                    const uint8_t a = src[k];
-                    const uint8_t c = src[8 + k];
-                    o[1 + 2 * k]     = uint8_t((a & 0x0Fu) | ((c & 0x0Fu) << 4));
-                    o[1 + 2 * k + 1] = uint8_t((a >> 4)    | (c & 0xF0u));
-                }
-            }
+        if (drop_pages && w_bytes >= 65536u && wf->direct_io_available())
+            (void)ShardMaps::read_coalesced_direct(wf, w_off, w_off + w_bytes, w_ptr);
+        if (!w_ptr) {
+            if (wbuf.size() < size_t(w_bytes)) wbuf.resize(size_t(w_bytes));
+            ShardMaps::read_file_range(wf, w_off, w_bytes, wbuf.data(), false, "mxfp4 weights");
+            if (drop_pages && total_w_bytes >= 65536u) ShardMaps::drop_pages_inward(*wf, w_off, w_bytes);
+            w_ptr = wbuf.data();
         }
+        if (sbuf.size() < size_t(s_bytes)) sbuf.resize(size_t(s_bytes));
+        ShardMaps::read_file_range(sf, s_off, s_bytes, sbuf.data(), false, "mxfp4 scales");
+        hf_repack_mxfp4_blocks(reinterpret_cast<const uint8_t *>(w_ptr),
+                               reinterpret_cast<const uint8_t *>(sbuf.data()),
+                               reinterpret_cast<uint8_t *>(dst_raw), nblk);
+    };
+    const auto read_rows = t.read_slice_rows;
+    t.read_slice_body = [read_rows, rows](uint64_t e, char * dst_raw, size_t dst_bytes, bool drop_pages) {
+        read_rows(e, 0, rows, dst_raw, dst_bytes, drop_pages);
     };
     const auto read_body = t.read_slice_body;
     t.make_slice = [read_body, per](uint64_t e) {
@@ -1838,13 +1850,9 @@ GgufTensor HfFolder::mxfp4_expert_list(const std::vector<std::string> & modules)
         read_body(e, out.data(), out.size(), true);
         return out;
     };
-    t.make = [t] {
-        std::vector<char> out;
-        out.reserve(size_t(t.bytes));
-        for (uint64_t e = 0; e < t.ne[2]; ++e) {
-            const auto s = t.make_slice(e);
-            out.insert(out.end(), s.begin(), s.end());
-        }
+    t.make = [read_body, count = modules.size(), per, total = t.bytes] {
+        std::vector<char> out(static_cast<size_t>(total));
+        for (size_t e = 0; e < count; ++e) read_body(e, out.data() + e * size_t(per), size_t(per), true);
         return out;
     };
     return t;

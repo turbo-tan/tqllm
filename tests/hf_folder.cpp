@@ -932,6 +932,151 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
     }
 }
 
+void test_mxfp4_multipart(const fs::path & base_dir) {
+    // Non-periodic deterministic byte generator so every row has distinct weight and scale bytes
+    // (catches any ignored or miscomputed row0 offset).
+    auto nonperiodic = [](size_t n, uint32_t seed) {
+        std::vector<char> out(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t x = uint32_t(i) * 0x9E3779B1u ^ seed;
+            x ^= x >> 16;
+            x *= 0x27D4EB2Du;
+            out[i] = char((x ^ (x >> 15)) & 0xFFu);
+        }
+        return out;
+    };
+    auto make_mxfp4_ref = [](const std::vector<char> & w, const std::vector<char> & sc, uint64_t rows, uint64_t nb) {
+        std::vector<char> ref(size_t(rows * nb * 17u));
+        for (uint64_t r = 0; r < rows; ++r) {
+            for (uint64_t b = 0; b < nb; ++b) {
+                const auto * src = reinterpret_cast<const uint8_t *>(w.data()) + (r * nb + b) * 16u;
+                auto * o = reinterpret_cast<uint8_t *>(ref.data()) + (r * nb + b) * 17u;
+                o[0] = uint8_t(sc[size_t(r * nb + b)]);
+                for (int k = 0; k < 8; ++k) {
+                    const uint8_t a = src[k];
+                    const uint8_t c = src[8 + k];
+                    o[1 + 2 * k]     = uint8_t((a & 0x0Fu) | ((c & 0x0Fu) << 4));
+                    o[1 + 2 * k + 1] = uint8_t((a >> 4)    | (c & 0xF0u));
+                }
+            }
+        }
+        return ref;
+    };
+
+    // 1. Large 1024x1024 fixture: 512 B/row -> 512 KiB/expert; 6 concurrent uneven threads where 4 slices
+    //    exceed the 64 KiB O_DIRECT threshold simultaneously and 2 stay buffered (< 64 KiB).
+    const fs::path mxd = base_dir / "mxfp4-multipart";
+    fs::create_directories(mxd);
+    std::ofstream(mxd / "config.json") << R"({"architectures":["SomethingElse"]})";
+    const uint64_t rows = 1024, cols = 1024, nb = cols / 32u;
+    std::map<std::string, T> mx_ts;
+    std::vector<std::vector<char>> refs;
+    for (int e = 0; e < 2; ++e) {
+        const auto w_bytes = nonperiodic(size_t(rows * (cols / 2u)), 17u + 31u * uint32_t(e));
+        const auto s_bytes = nonperiodic(size_t(rows * nb), 91u + 13u * uint32_t(e));
+        refs.push_back(make_mxfp4_ref(w_bytes, s_bytes, rows, nb));
+        mx_ts["e" + std::to_string(e) + ".weight"] = {"U8", {rows, cols / 2u}, w_bytes};
+        mx_ts["e" + std::to_string(e) + ".weight_scale"] = {"U8", {rows, nb}, s_bytes};
+    }
+    write_safetensors(mxd / "model.safetensors", mx_ts);
+    const HfFolder mxh(mxd.string());
+    const auto mxt = mxh.mxfp4_expert_list({"e0", "e1"});
+    check(bool(mxt.read_slice_rows) && bool(mxt.read_slice_body),
+          "mxfp4_expert_list exposes read_slice_rows and read_slice_body");
+    const size_t row_b = size_t(nb * 17u);
+    {
+        std::vector<char> full_ref;
+        full_ref.reserve(refs[0].size() + refs[1].size());
+        full_ref.insert(full_ref.end(), refs[0].begin(), refs[0].end());
+        full_ref.insert(full_ref.end(), refs[1].begin(), refs[1].end());
+        check(mxt.make() == full_ref, "mxfp4_expert_list make matches concatenated scalar references");
+    }
+    for (uint64_t e = 0; e < 2; ++e) {
+        check(mxt.make_slice(e) == refs[size_t(e)], "mxfp4_expert_list make_slice matches scalar reference");
+        for (bool direct : {false, true}) {
+            std::vector<char> body(rows * row_b, char(0x5A));
+            mxt.read_slice_body(e, body.data(), body.size(), direct);
+            check(body == refs[size_t(e)],
+                  std::string("mxfp4_expert_list read_slice_body ") + (direct ? "direct" : "buffered"));
+
+            // 6 concurrent uneven row slices covering [0, 1024): 4 slices >= 96 KiB (direct) + 2 slices = 32 KiB (buffered).
+            std::vector<char> par(rows * row_b, char(0xA5));
+            const std::vector<std::pair<uint64_t, uint64_t>> slices = {
+                {0, 64}, {64, 192}, {256, 64}, {320, 256}, {576, 192}, {768, 256}
+            };
+            std::vector<std::thread> ths;
+            for (const auto & [r0, nr] : slices) {
+                ths.emplace_back([&, r0, nr]() {
+                    mxt.read_slice_rows(e, r0, nr, par.data() + r0 * row_b, nr * row_b, direct);
+                });
+            }
+            for (auto & th : ths) th.join();
+            check(par == refs[size_t(e)],
+                  std::string("mxfp4_expert_list 6-thread read_slice_rows ") + (direct ? "direct" : "buffered"));
+        }
+    }
+
+    // 2. Odd block count (cols = 96, nb = 3) + zero-row no-op.
+    mxt.read_slice_rows(0, rows, 0, nullptr, 0, true);
+    {
+        const fs::path mxo = base_dir / "mxfp4-odd-nb";
+        fs::create_directories(mxo);
+        std::ofstream(mxo / "config.json") << R"({"architectures":["SomethingElse"]})";
+        const uint64_t orows = 37, ocols = 96, onb = ocols / 32u;
+        const auto ow = nonperiodic(size_t(orows * (ocols / 2u)), 103u);
+        const auto os = nonperiodic(size_t(orows * onb), 211u);
+        const auto oref = make_mxfp4_ref(ow, os, orows, onb);
+        std::map<std::string, T> ots;
+        ots["o0.weight"] = {"U8", {orows, ocols / 2u}, ow};
+        ots["o0.weight_scale"] = {"U8", {orows, onb}, os};
+        write_safetensors(mxo / "model.safetensors", ots);
+        const HfFolder pho(mxo.string());
+        const auto to = pho.mxfp4_expert_list({"o0"});
+        const size_t orow_b = size_t(onb * 17u);
+        std::vector<char> got(size_t(orows) * orow_b, 0);
+        to.read_slice_rows(0, 0, 13, got.data(), 13u * orow_b, true);
+        to.read_slice_rows(0, 13, 24, got.data() + 13u * orow_b, 24u * orow_b, false);
+        check(got == oref, "mxfp4_expert_list odd nb=3 read_slice_rows matches scalar reference");
+    }
+
+    // 3. Cross-shard weight/scale split.
+    {
+        const fs::path mxcs = base_dir / "mxfp4-cross-shard";
+        fs::create_directories(mxcs);
+        std::ofstream(mxcs / "config.json") << R"({"architectures":["SomethingElse"]})";
+        std::ofstream(mxcs / "model.safetensors.index.json") << R"({"weight_map":{
+"x0.weight":"model-00001-of-00002.safetensors","x0.weight_scale":"model-00002-of-00002.safetensors"}})";
+        std::map<std::string, T> s1, s2;
+        s1["x0.weight"] = mx_ts.at("e0.weight");
+        s2["x0.weight_scale"] = mx_ts.at("e0.weight_scale");
+        write_safetensors(mxcs / "model-00001-of-00002.safetensors", s1);
+        write_safetensors(mxcs / "model-00002-of-00002.safetensors", s2);
+        const HfFolder ph_cs(mxcs.string());
+        const auto t_cs = ph_cs.mxfp4_expert_list({"x0"});
+        std::vector<char> got(rows * row_b, 0);
+        t_cs.read_slice_rows(0, 0, 384, got.data(), 384u * row_b, true);
+        t_cs.read_slice_rows(0, 384, 640, got.data() + 384u * row_b, 640u * row_b, true);
+        check(got == refs[0], "mxfp4_expert_list cross-shard read_slice_rows matches scalar reference");
+    }
+
+    // 4. Bounds, wraparound, and destination-size validation.
+    std::vector<char> small_buf(64 * row_b, 0);
+    expect_throw([&] { mxt.read_slice_rows(2, 0, 64, small_buf.data(), small_buf.size(), false); },
+                 "mxfp4 read_slice_rows rejects out-of-range expert");
+    expect_throw([&] { mxt.read_slice_rows(0, rows + 1, 0, nullptr, 0, false); },
+                 "mxfp4 read_slice_rows rejects row0 > rows");
+    expect_throw([&] { mxt.read_slice_rows(0, rows - 32, 64, small_buf.data(), small_buf.size(), false); },
+                 "mxfp4 read_slice_rows rejects row0 + nrows > rows");
+    expect_throw([&] { mxt.read_slice_rows(0, 1, std::numeric_limits<uint64_t>::max(), small_buf.data(), small_buf.size(), false); },
+                 "mxfp4 read_slice_rows rejects uint64_t row0 + nrows wraparound");
+    expect_throw([&] { mxt.read_slice_rows(0, 0, 0, small_buf.data(), 1, false); },
+                 "mxfp4 read_slice_rows rejects nrows == 0 with non-zero dst_bytes");
+    expect_throw([&] { mxt.read_slice_rows(0, 0, 64, small_buf.data(), small_buf.size() - 1, false); },
+                 "mxfp4 read_slice_rows rejects mismatched dst_bytes");
+    expect_throw([&] { mxt.read_slice_rows(0, 0, 64, nullptr, small_buf.size(), false); },
+                 "mxfp4 read_slice_rows rejects null dst for nrows > 0");
+}
+
 int run_real_check(const std::string & exl3_dir, const std::string & gguf_path) {
     check(hf_folder_arch(exl3_dir) == "deepseek41", "--real EXL3 folder detected as deepseek41");
     const GgufFile hf = gguf_open(exl3_dir);
@@ -1379,6 +1524,7 @@ int main(int argc, char ** argv) try {
         check(self == ref, "os::copy_nontemporal: overlapping range falls back to memmove");
     }
     test_ds41_engram_norm_and_hf(dir);
+    test_mxfp4_multipart(dir);
     std::printf(ok ? "hf_folder: OK\n" : "hf_folder: FAILED\n");
     return ok ? 0 : 1;
 } catch (const std::exception & ex) { std::fprintf(stderr, "hf_folder: %s\n", ex.what()); return 1; }
