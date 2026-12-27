@@ -170,10 +170,11 @@ public:
     }
 
     // Adaptive draft budget (n_head) for the next tree step. After a streak of low-tail chosen_n < kMaxN
-    // selections (n <= 12) on a device where both n=8 and n=16 timings are known and draft_b=7 meets the
+    // selections (n <= 12) on a device where both n=8 and n=16 timings are known and trimmed steps meet the
     // latency-gain guard (narrow_gain_ok()), trims drafting from 15 to 7 (saving head_topk and lattice work
     // on unseen prose) while re-opening the full budget on the next step whenever the 8th node's probability
-    // recovers, narrow_gain_ok() fails, or every kNarrowProbeSteps steps.
+    // recovers, narrow_gain_ok() fails (entering a kNarrowRecheckSteps cooldown before re-probing), or every
+    // kNarrowProbeSteps steps.
     int preferred_draft_budget(int max_drafts, bool explicit_cap = false) const {
         const int full_b = draft_budget_for(max_drafts, explicit_cap);
         if (explicit_cap || full_b < kMaxN - 1) return full_b;
@@ -182,35 +183,44 @@ public:
     }
 
     // Call only on steady-state tree steps (after dec.n >= 2, verify graph replay, and record_narrow() when
-    // trimmed; before record()).
+    // trimmed without want_chain; before record()).
     void note_draft_result(int draft_b, const float * tree_prob, int tree_n, int chosen_n,
                            int max_drafts, bool explicit_cap = false, bool eligible_wide = true) {
         if (explicit_cap || draft_budget_for(max_drafts, false) < kMaxN - 1) return;
         if (!(has_time(8) && has_time(16))) return;
-        if (!tree_prob || tree_n < 8) return;
+        const bool gain_ok = narrow_gain_ok();
+        if (!tree_prob || tree_n < 8 || !std::isfinite(tree_prob[7])) {
+            if (!gain_ok && (draft_b <= 7 || req_.narrow_cooldown == 0)) enter_narrow_cooldown();
+            return;
+        }
         const float tail_p = tree_prob[7];
-        if (!std::isfinite(tail_p)) return;
         if (draft_b <= 7) {
             const bool recovered = (tail_p >= kNarrowTailThresh);
-            if (recovered || !narrow_gain_ok() || ++req_.narrow_streak >= kNarrowProbeSteps) {
+            if (recovered || !gain_ok || ++req_.narrow_streak >= kNarrowProbeSteps) {
                 if (recovered && req_.narrow_hold && req_.wide_ema < 0.5) req_.wide_ema = 0.5;
-                req_.narrow_hold = false;
-                req_.narrow_streak = 0;
-                req_.low_wide_streak = 0;
+                if (!gain_ok) enter_narrow_cooldown();
+                else clear_narrow_hold();
             }
-        } else if (chosen_n < kMaxN && tail_p < kNarrowTailThresh) {
-            if (!narrow_gain_ok()) {
-                req_.narrow_hold = false;
-                req_.narrow_streak = 0;
-                req_.low_wide_streak = 0;
+            return;
+        }
+        if (req_.narrow_cooldown > 0) {
+            if (--req_.narrow_cooldown == 0) req_.narrow_time = {};
+            return;
+        }
+        if (!gain_ok) {
+            enter_narrow_cooldown();
+            return;
+        }
+        if (chosen_n < kMaxN && tail_p < kNarrowTailThresh) {
+            if (chosen_n == 12 && !narrow_beats_12(tree_prob, tree_n)) {
+                clear_narrow_hold();
             } else if (eligible_wide && ++req_.low_wide_streak >= kNarrowEnterSteps) {
                 req_.narrow_hold = true;
                 req_.narrow_streak = 0;
                 req_.low_wide_streak = 0;
             }
         } else {
-            req_.low_wide_streak = 0;
-            req_.narrow_hold = false;
+            clear_narrow_hold();
         }
     }
 
@@ -226,12 +236,11 @@ public:
         return cap_n - 1;
     }
 
-    // Record one steady-state trimmed (draft_b <= 7) verify step without touching req_.time[n].
+    // Record one steady-state trimmed (draft_b <= 7) tree verify step for n in {4, 6, 8} without touching req_.time[n].
     void record_narrow(int n, double ms) {
-        if (n != 8 || !(ms > 0.0) || !std::isfinite(ms)) return;
-        const double cur = req_.narrow_time8.mean();
-        if (cur > 0.0 && ms > 2.5 * cur) ms = 2.5 * cur;
-        req_.narrow_time8.add_decay(ms, 0.92);
+        const int idx = narrow_bucket_idx(n);
+        if (idx < 0 || !(ms > 0.0) || !std::isfinite(ms)) return;
+        req_.narrow_time[size_t(idx)].add(ms);
     }
 
     // Record one steady-state verify step. Pass ms <= 0.0 when a CUDA graph warmup/capture occurred.
@@ -256,6 +265,7 @@ private:
     static constexpr double kNarrowGainRatio = 0.94;
     static constexpr int kNarrowEnterSteps = 3;
     static constexpr int kNarrowProbeSteps = 24;
+    static constexpr int kNarrowRecheckSteps = 64;
 
     struct Mean {
         double n = 0.0, sum = 0.0;
@@ -263,6 +273,40 @@ private:
         double mean() const { return n > 0.0 ? sum / n : 0.0; }
         Mean operator+(const Mean & o) const { return {n + o.n, sum + o.sum}; }
     };
+
+    struct Med5 {
+        std::array<double, 5> buf{};
+        int count = 0;
+        int next = 0;
+        void add(double v) {
+            buf[size_t(next)] = v;
+            next = (next + 1) % 5;
+            if (count < 5) ++count;
+        }
+        double median() const {
+            const int m = std::clamp(count, 0, 5);
+            if (m == 0) return 0.0;
+            std::array<double, 5> tmp = buf;
+            for (int i = 1; i < m; ++i) {
+                const double key = tmp[size_t(i)];
+                int j = i;
+                while (j > 0 && tmp[size_t(j - 1)] > key) {
+                    tmp[size_t(j)] = tmp[size_t(j - 1)];
+                    --j;
+                }
+                tmp[size_t(j)] = key;
+            }
+            if (m & 1) return tmp[size_t(m / 2)];
+            return 0.5 * (tmp[size_t(m / 2 - 1)] + tmp[size_t(m / 2)]);
+        }
+    };
+
+    static int narrow_bucket_idx(int n) {
+        if (n == 4) return 0;
+        if (n == 6) return 1;
+        if (n == 8) return 2;
+        return -1;
+    }
 
     static void expected_accepted(const float * prob, int n, double * out) {
         out[1] = 1.0;
@@ -285,23 +329,64 @@ private:
         return (req_.time[n] + prior_[n]).mean();
     }
 
+    double narrow_med(int n) const {
+        const int idx = narrow_bucket_idx(n);
+        if (idx < 0) return 0.0;
+        return req_.narrow_time[size_t(idx)].median();
+    }
+
+    // Return the widest measured trimmed bucket {8, 6, 4} and its median latency, or {0, 0.0} if none.
+    int narrow_probe_bucket(double & ms_out) const {
+        for (int n : {8, 6, 4}) {
+            if (const double m = narrow_med(n); m > 0.0) {
+                ms_out = m;
+                return n;
+            }
+        }
+        ms_out = 0.0;
+        return 0;
+    }
+
     bool narrow_gain_ok() const {
-        if (!(req_.narrow_time8.n > 0.0)) return true;
-        // Require >=6% latency saving for draft_b=7 (n=8) vs draft_b=15 (n=12) to offset skipped nodes 8..11
-        // on low-tail prose (RTX 3090: ~0.83-0.91; flat GPUs like GB10: ~0.96-0.98). Uses measured mean_time(12)
-        // when available, else estimate_ms(12) interpolated between n=8 and n=16.
-        return req_.narrow_time8.mean() < kNarrowGainRatio * estimate_ms(12);
+        double t_narrow = 0.0;
+        if (narrow_probe_bucket(t_narrow) == 0) return true;
+        // Require >=6% latency saving for draft_b=7 (preferring n=8, falling back to n=6/4) vs draft_b=15
+        // (n=12) to offset skipped nodes 8..11 on low-tail prose (RTX 3090: ~0.83-0.91; flat GPUs like GB10:
+        // ~0.96-0.98). Uses measured mean_time(12) when available, else interpolated estimate_ms(12).
+        return t_narrow < kNarrowGainRatio * estimate_ms(12);
+    }
+
+    bool narrow_beats_12(const float * tree_prob, int tree_n) const {
+        if (!tree_prob || tree_n < 12) return true;
+        double t_narrow = 0.0;
+        const int n_m = narrow_probe_bucket(t_narrow);
+        if (n_m == 0) return true;
+        double exp_acc[kMaxN + 1]{};
+        expected_accepted(tree_prob, 12, exp_acc);
+        return (exp_acc[n_m] / t_narrow) > (exp_acc[12] / estimate_ms(12));
+    }
+
+    void clear_narrow_hold() {
+        req_.narrow_hold = false;
+        req_.narrow_streak = 0;
+        req_.low_wide_streak = 0;
+    }
+
+    void enter_narrow_cooldown() {
+        clear_narrow_hold();
+        req_.narrow_cooldown = kNarrowRecheckSteps;
     }
 
     struct Req {
         int context = 0;
         std::array<Mean, kMaxN + 1> time{};
-        Mean narrow_time8{};
+        std::array<Med5, 3> narrow_time{};  // trimmed draft_b<=7 medians for buckets {4, 6, 8}
         double wide_ema = 0.5;
         int wide_obs = 0;
         bool narrow_hold = false;
         int narrow_streak = 0;
         int low_wide_streak = 0;
+        int narrow_cooldown = 0;
     };
     struct Served {
         int context = 0;

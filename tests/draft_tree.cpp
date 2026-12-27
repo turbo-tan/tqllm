@@ -620,11 +620,11 @@ void test_dflash_tree_policy() {
                "tree_policy: record_narrow(8, ms) does not contaminate req_.time[8]");
         expect(nr_steep.preferred_draft_budget(15, false) == 7,
                "tree_policy: steep narrow_time8 saving (27.5 vs 31.5) keeps narrow hold");
-        // Verify spike clamping against established narrow_time8 (27.5 -> single 500 ms spike clamped to 68.75).
+        // With only 1 prior sample [27.5], a 500 ms spike pushes the 2-sample median to 263.75 and triggers cooldown.
         nr_steep.record_narrow(8, 500.0);
         nr_steep.note_draft_result(7, low_p, 8, 8, 15, false, false);
         expect(nr_steep.preferred_draft_budget(15, false) == 15,
-               "tree_policy: clamped narrow_time8 spike exits narrow hold immediately");
+               "tree_policy: 2-sample Med5 spike exits narrow hold immediately");
         nr_steep.begin(512);
         expect(nr_steep.estimate_ms(8) == 29.3, "tree_policy: begin() keeps pure draft_b=15 prior for n=8");
         for (int i = 0; i < 3; ++i) nr_steep.note_draft_result(15, low_p, 16, 12, 15, false, true);
@@ -688,6 +688,131 @@ void test_dflash_tree_policy() {
                "tree_policy: unprofitable narrow step with strong tail clears narrow hold");
         expect(nr_rec.preferred_chain_width(15, false) == 15,
                "tree_policy: unprofitable narrow step with strong tail still lifts wide_ema");
+
+        // (i) Med5 resists a single 500 ms OS jitter spike once >= 3 samples exist, and a first-sample spike
+        // recovers cleanly after the 64-step wide cooldown (never permanently locking out narrow hold).
+        Dflash2TreePolicy nr_med;
+        nr_med.begin(512);
+        nr_med.record(16, 33.8, true);
+        nr_med.record(12, 31.5, true);
+        nr_med.record(8, 29.3, true);
+        for (int i = 0; i < 3; ++i) nr_med.note_draft_result(15, low_p, 16, 12, 15, false, true);
+        expect(nr_med.preferred_draft_budget(15, false) == 7, "tree_policy: med5 enters narrow hold");
+        for (int i = 0; i < 3; ++i) {
+            nr_med.record_narrow(8, 27.5);
+            nr_med.note_draft_result(7, low_p, 8, 8, 15, false, false);
+        }
+        nr_med.record_narrow(8, 500.0);
+        nr_med.note_draft_result(7, low_p, 8, 8, 15, false, false);
+        expect(nr_med.preferred_draft_budget(15, false) == 7,
+               "tree_policy: single 500 ms spike does not move Med5 median or exit narrow hold");
+        nr_med.record_narrow(8, 27.5);
+        nr_med.note_draft_result(7, low_p, 8, 8, 15, false, false);
+        expect(nr_med.preferred_draft_budget(15, false) == 7,
+               "tree_policy: Med5 stays in narrow hold after post-spike sample");
+
+        Dflash2TreePolicy nr_spike1;
+        nr_spike1.begin(512);
+        nr_spike1.record(16, 33.8, true);
+        nr_spike1.record(12, 31.5, true);
+        nr_spike1.record(8, 29.3, true);
+        for (int i = 0; i < 3; ++i) nr_spike1.note_draft_result(15, low_p, 16, 12, 15, false, true);
+        nr_spike1.record_narrow(8, 500.0);
+        nr_spike1.note_draft_result(7, low_p, 8, 8, 15, false, false);
+        expect(nr_spike1.preferred_draft_budget(15, false) == 15,
+               "tree_policy: first-sample 500 ms spike exits narrow hold into cooldown");
+        for (int i = 0; i < 64; ++i) {
+            nr_spike1.note_draft_result(15, low_p, 16, 12, 15, false, true);
+            expect(nr_spike1.preferred_draft_budget(15, false) == 15,
+                   "tree_policy: stays at 15 during 64-step wide cooldown");
+        }
+        for (int i = 0; i < 3; ++i) nr_spike1.note_draft_result(15, low_p, 16, 12, 15, false, true);
+        expect(nr_spike1.preferred_draft_budget(15, false) == 7,
+               "tree_policy: recovers from first-sample spike after 64-step cooldown + 3 low-tail steps");
+        nr_spike1.record_narrow(8, 27.5);
+        nr_spike1.note_draft_result(7, low_p, 8, 8, 15, false, false);
+        expect(nr_spike1.preferred_draft_budget(15, false) == 7,
+               "tree_policy: fresh probe after cooldown clears stale spike and keeps narrow hold");
+
+        // (j) record_narrow() tracks n=4 and n=6 separately without contaminating req_.time[4/6]; flat n=4/6
+        // exits narrow hold, and n=8 takes precedence over n=4/6 once measured.
+        for (int nb : {4, 6}) {
+            Dflash2TreePolicy nr_sub;
+            nr_sub.begin(512);
+            nr_sub.record(16, 77.0, true);
+            nr_sub.record(12, 75.5, true);
+            nr_sub.record(8, 74.0, true);
+            for (int i = 0; i < 3; ++i) nr_sub.note_draft_result(15, low_p, 16, 12, 15, false, true);
+            expect(nr_sub.preferred_draft_budget(15, false) == 7, "tree_policy: enters narrow hold for n=4/6 test");
+            nr_sub.record_narrow(nb, 74.0);
+            expect(!nr_sub.has_time(nb), "tree_policy: record_narrow(4/6) does not contaminate req_.time[4/6]");
+            nr_sub.note_draft_result(7, low_p, 8, nb, 15, false, false);
+            expect(nr_sub.preferred_draft_budget(15, false) == 15,
+                   "tree_policy: flat n=4/6 trimmed latency exits narrow hold");
+        }
+        Dflash2TreePolicy nr_prec;
+        nr_prec.begin(512);
+        nr_prec.record(16, 33.8, true);
+        nr_prec.record(12, 31.5, true);
+        nr_prec.record(8, 29.3, true);
+        for (int i = 0; i < 3; ++i) nr_prec.note_draft_result(15, low_p, 16, 12, 15, false, true);
+        nr_prec.record_narrow(4, 26.0);
+        nr_prec.record_narrow(6, 27.0);
+        nr_prec.note_draft_result(7, low_p, 8, 4, 15, false, false);
+        expect(nr_prec.preferred_draft_budget(15, false) == 7,
+               "tree_policy: steep n=4/6 trimmed latency stays in narrow hold");
+        nr_prec.record_narrow(8, 31.0);
+        nr_prec.note_draft_result(7, low_p, 8, 8, 15, false, false);
+        expect(nr_prec.preferred_draft_budget(15, false) == 15,
+               "tree_policy: narrow_med(8) takes precedence over n=4/6 once measured");
+
+        // (k) When chosen_n == 12 on wide steps with tree_n >= 12, compare actual expected tok/ms
+        // exp_acc[8] / narrow_med(8) vs exp_acc[12] / estimate_ms(12).
+        float p_mid_hi[16]{1.0f, 0.50f, 0.20f, 0.25f, 0.12f, 0.10f, 0.12f, 0.08f,
+                           0.13f, 0.13f, 0.13f, 0.13f, 0.01f, 0.01f, 0.01f, 0.01f};
+        float p_mid_lo[16]{1.0f, 0.50f, 0.20f, 0.25f, 0.12f, 0.10f, 0.12f, 0.08f,
+                           0.05f, 0.05f, 0.05f, 0.05f, 0.01f, 0.01f, 0.01f, 0.01f};
+        Dflash2TreePolicy nr_rate;
+        nr_rate.begin(512);
+        nr_rate.record(16, 33.8, true);
+        nr_rate.record(12, 31.5, true);
+        nr_rate.record(8, 29.3, true);
+        for (int i = 0; i < 3; ++i) nr_rate.note_draft_result(15, low_p, 16, 12, 15, false, true);
+        nr_rate.record_narrow(8, 27.5);
+        nr_rate.note_draft_result(7, low_p, 8, 8, 15, false, false);
+        expect(nr_rate.preferred_draft_budget(15, false) == 7, "tree_policy: rate test measures narrow_med(8)=27.5");
+        // Exit via periodic probe (keeps narrow_med(8)=27.5 and no cooldown).
+        for (int i = 0; i < 24; ++i) nr_rate.note_draft_result(7, low_p, 8, 8, 15, false, false);
+        expect(nr_rate.preferred_draft_budget(15, false) == 15, "tree_policy: rate test exits via 24-step probe");
+        // High tree_prob[8..11]=0.13: 2.89/31.5 (0.09175) > 2.37/27.5 (0.08618) -> refuses trimming.
+        for (int i = 0; i < 6; ++i) nr_rate.note_draft_result(15, p_mid_hi, 16, 12, 15, false, true);
+        expect(nr_rate.preferred_draft_budget(15, false) == 15,
+               "tree_policy: chosen_n=12 with high prob[8..11]=0.13 refuses trimming");
+        // Low tree_prob[8..11]=0.05: 2.57/31.5 (0.08159) < 2.37/27.5 (0.08618) -> enters narrow hold immediately (no cooldown).
+        for (int i = 0; i < 3; ++i) nr_rate.note_draft_result(15, p_mid_lo, 16, 12, 15, false, true);
+        expect(nr_rate.preferred_draft_budget(15, false) == 7,
+               "tree_policy: chosen_n=12 with low prob[8..11]=0.05 enters narrow hold");
+
+        // (l) Early returns on tree_n < 8 or non-finite tail_p still clear narrow hold when !narrow_gain_ok().
+        for (int mode = 0; mode < 3; ++mode) {
+            Dflash2TreePolicy nr_early;
+            nr_early.begin(512);
+            nr_early.record(16, 77.0, true);
+            nr_early.record(12, 75.5, true);
+            nr_early.record(8, 74.0, true);
+            for (int i = 0; i < 3; ++i) nr_early.note_draft_result(15, low_p, 16, 12, 15, false, true);
+            nr_early.record_narrow(8, 74.0);
+            if (mode == 0) nr_early.note_draft_result(7, low_p, 4, 4, 15, false, false);
+            else if (mode == 1) nr_early.note_draft_result(7, nan_p, 8, 8, 15, false, false);
+            else nr_early.note_draft_result(15, low_p, 4, 4, 15, false, false);
+            expect(nr_early.preferred_draft_budget(15, false) == 15,
+                   "tree_policy: early return on tree_n < 8 or NaN tail_p clears narrow hold when !narrow_gain_ok()");
+            // Confirm narrow_hold was actually cleared (not merely masked by narrow_gain_ok()): raise estimate_ms(12)
+            // so 74.0 < 0.94 * estimate_ms(12) becomes true again.
+            for (int k = 0; k < 10; ++k) nr_early.record(12, 90.0, true);
+            expect(nr_early.preferred_draft_budget(15, false) == 15,
+                   "tree_policy: early return cleared narrow_hold permanently rather than masking it");
+        }
     }
 }
 
