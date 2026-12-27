@@ -542,17 +542,21 @@ struct MixedExpertCache::State {
             tier_evs.pop_front();
         }
     }
-    // every cache call opens an epoch and tracks completion on its copy stream with a bounded event ring;
-    // never drops cross-stream events (syncs and retires the oldest event if the ring saturates at 128).
-    void tier_epoch(cudaStream_t copy_stream = nullptr, uint64_t lag_override = 0) {
+    void tier_sync_evs(size_t keep = 0) {
         if (!tier) return;
-        tier_poll();
-        while (tier_evs.size() >= 128) {
+        while (tier_evs.size() > keep) {
             checked(cudaEventSynchronize(tier_evs.front().ev));
             tier->complete(tier_evs.front().mark + 1);
             tier_spare_evs.push_back(tier_evs.front().ev);
             tier_evs.pop_front();
         }
+    }
+    // every cache call opens an epoch and tracks completion on its copy stream with a bounded event ring;
+    // never drops cross-stream events (syncs and retires the oldest event if the ring saturates at 128).
+    void tier_epoch(cudaStream_t copy_stream = nullptr, uint64_t lag_override = 0) {
+        if (!tier) return;
+        tier_poll();
+        tier_sync_evs(127);
         const uint64_t closed = tier->mark();
         cudaEvent_t ev = nullptr;
         if (!tier_spare_evs.empty()) { ev = tier_spare_evs.back(); tier_spare_evs.pop_back(); }

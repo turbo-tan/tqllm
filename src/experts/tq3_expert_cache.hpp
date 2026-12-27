@@ -213,6 +213,8 @@ public:
     // On throw, `out.ext_blocks` has already been unpinned and cleared; callers must not unpin again on error.
     void finish_host_tier_read_into(HostExpertTier::ReadIntoJob & out);
     void abort_host_tier_read_into(HostExpertTier::ReadIntoJob & out) noexcept;
+    // Synchronize and retire all queued HostExpertTier epoch events in FIFO order without advancing det_epoch.
+    void sync_host_tier_epochs();
     // Shared double-buffered transient GPU scratch bank for co-executing RAM-hit misses on GPU in parallel
     // with the CPU lane without evicting or demoting hot VRAM bank residents.
     struct TransientScratchBatch {
