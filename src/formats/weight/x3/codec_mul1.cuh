@@ -303,30 +303,40 @@ struct Mul1Codec {
             BFE16_IMM(w3, b, 8); BFE16_IMM(w2, b, 10); BFE16_IMM(w1, b, 12); BFE16_IMM(w0, b, 14);
             mul1_decode8(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
         } else if constexpr (bits == 5 || bits == 6) {
-            // exl3_dq.cuh dq_dispatch: two dq4 groups. Unpacked, load 2t holds tile words 0..S-1 (lane = word),
-            // load 2t+1 the rest, so each group's two words are one shuffle each. Packed, the tile's words are at
-            // slice index u32words*t + idx, i.e. in registers base / base+1 at lane off + idx.
+            // exl3_dq.cuh dq_dispatch: two dq4 groups over a <=58-bit span (at most 3 consecutive uint32 words).
+            // Since b0(g=1) = b0(g=0) + 4*bits < b2(g=0) - 1, g=1's low word is always g=0's low or high word,
+            // saving one word fetch (two warp shuffles) per tile with identical extracted windows.
             constexpr int S = half_words;
-            constexpr int RW = 2 * S;                 // uint32 words per tile
+            constexpr int RW = 2 * S;                 // uint32 words per tile (40 or 48)
             const int base = PACKED ? RW * t / 32 : 0, off = PACKED ? RW * t % 32 : 0;
-            uint32_t w[8];
-            #pragma unroll
-            for (int g = 0; g < 2; ++g) {
-                const int t0 = (lane << 3) + (g << 2);
-                const int b0 = (t0 + 257) * bits - 16;
-                const int b2 = b0 + 3 * bits + 16;
-                const int i0 = (b0 / 32) % RW, i2 = ((b2 - 1) / 32) % RW;
-                const int s2 = ((b2 - 1) / 32 + 1) * 32 - b2;
-                const uint32_t a = PACKED ? pick_packed(bw, base, off, RW, i0)
-                                          : pick_word(bw[2 * t], bw[2 * t + 1], i0, S);
-                const uint32_t b = PACKED ? pick_packed(bw, base, off, RW, i2)
-                                          : pick_word(bw[2 * t], bw[2 * t + 1], i2, S);
-                w[4 * g + 3] = fshift(b, a, s2)            & 0xffff;
-                w[4 * g + 2] = fshift(b, a, s2 + bits)     & 0xffff;
-                w[4 * g + 1] = fshift(b, a, s2 + bits * 2) & 0xffff;
-                w[4 * g + 0] = fshift(b, a, s2 + bits * 3) & 0xffff;
-            }
-            mul1_decode8(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], f0, f1);
+            const int b0_0 = ((lane << 3) + 257) * bits - 16;
+            const int b2_0 = b0_0 + 3 * bits + 16;
+            const int b0_1 = b0_0 + 4 * bits;
+            const int b2_1 = b0_1 + 3 * bits + 16;
+            const int r0_0 = b0_0 >> 5;
+            const int r2_0 = (b2_0 - 1) >> 5;
+            const int r0_1 = b0_1 >> 5;
+            const int r2_1 = (b2_1 - 1) >> 5;
+            auto get_w = [&](int r) -> uint32_t {
+                const int idx = wrap_idx<bits>(r);
+                return PACKED ? pick_packed(bw, base, off, RW, idx)
+                              : pick_word(bw[2 * t], bw[2 * t + 1], idx, S);
+            };
+            const uint32_t v0 = get_w(r0_0);
+            const uint32_t v1 = get_w(r2_0);
+            const uint32_t v2 = get_w(r2_1);
+            const int s0 = ((r2_0 + 1) << 5) - b2_0;
+            const int s1 = ((r2_1 + 1) << 5) - b2_1;
+            const uint32_t g1a = (r0_1 == r0_0) ? v0 : v1;
+            const uint32_t w3 = fshift(v1, v0, s0)            & 0xffff;
+            const uint32_t w2 = fshift(v1, v0, s0 + bits)     & 0xffff;
+            const uint32_t w1 = fshift(v1, v0, s0 + bits * 2) & 0xffff;
+            const uint32_t w0 = fshift(v1, v0, s0 + bits * 3) & 0xffff;
+            const uint32_t w7 = fshift(v2, g1a, s1)            & 0xffff;
+            const uint32_t w6 = fshift(v2, g1a, s1 + bits)     & 0xffff;
+            const uint32_t w5 = fshift(v2, g1a, s1 + bits * 2) & 0xffff;
+            const uint32_t w4 = fshift(v2, g1a, s1 + bits * 3) & 0xffff;
+            mul1_decode8(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
         } else if constexpr (frac) {
             constexpr int P = 2 * ka + 1;
             uint32_t w[8];

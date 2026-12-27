@@ -713,16 +713,6 @@ void NemoChonkCuda::overlay_prompt_images(const std::vector<NemoChonkPendingImag
     }
 }
 
-namespace {
-void record_relay_wait(std::chrono::steady_clock::time_point t_wait0, bool profile,
-                       double & relay_ms, double & ewma_us) {
-    const double dt_us = std::chrono::duration<double, std::micro>(
-        std::chrono::steady_clock::now() - t_wait0).count();
-    if (profile) relay_ms += dt_us * 1.0e-3;
-    if (dt_us > 10.0) ewma_us = ewma_us > 0.0 ? (0.75 * ewma_us + 0.25 * dt_us) : dt_us;
-}
-}  // namespace
-
 void NemoChonkCuda::run_trunk_layers(int n, int pos, bool is_prefill, bool save_verify, float * capture,
                                      const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan,
                                      bool assume_full_gpu, bool use_layer_graphs) {
@@ -788,16 +778,16 @@ void NemoChonkCuda::run_trunk(const uint32_t * ids, int pos, int n, bool is_pref
                                         cudaMemcpyHostToDevice, s()), "uploading token embeddings");
         nemochonk_cuda::hc_init_streams(x_buf, streams_buf, S, H, n, s());
     } else {
-        const auto t_wait0 = std::chrono::steady_clock::now();
+        const auto t_wait0 = (!is_prefill && debug_on("profile"))
+                                 ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
         if (!is_prefill) flush_deferred_async_promotes();
         relay_streams(/*send=*/false, n);
         // Block (0% CPU) until upstream peer relay completes so idle local ranks never spin-steal
         // physical CPU cores from the active rank's HostTierCpuExec worker pool (decode, incremental, or async prefill).
         if (cpu_exec || n <= kNemoChonkCpuSmallMax) {
             synchronize_blocking("waiting for incoming peer relay");
-            if (!is_prefill) {
-                record_relay_wait(t_wait0, debug_on("profile"), dec_prof.relay_ms, last_relay_wait_us);
-            }
+            note_relay_wait(t_wait0);
         }
     }
 
@@ -879,7 +869,9 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
     }
 
     if (tp) {
-        const auto t_wait0 = std::chrono::steady_clock::now();
+        const auto t_wait0 = (!is_prefill && debug_on("profile"))
+                                 ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
         const int last = tp->world() - 1;
         const bool send_logits = (n == 1 && (need_logits_on_rank0 || full_logits_));
         if (send_logits) {
@@ -903,9 +895,7 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
         if (hi < cfg.n_layer) {
             if (send_logits && tp->rank() == 0) synchronize_blocking("waiting for peer logits");
             else check_expert_slots();  // the peer's token used this rank's streams, so its experts have run
-            if (!is_prefill) {
-                record_relay_wait(t_wait0, debug_on("profile"), dec_prof.relay_ms, last_relay_wait_us);
-            }
+            note_relay_wait(t_wait0);
             const int * src = all.data() + size_t(last) * size_t(n);
             for (int t = 0; t < n; ++t) pinned_next_tokens[t] = src[t];
         }

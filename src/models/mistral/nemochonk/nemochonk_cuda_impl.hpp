@@ -773,6 +773,12 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
         std::vector<uint64_t> disk_by_mi;
         HostTierCpuExec::StageProf cpu_stage{};
     } dec_prof;
+    void note_relay_wait(std::chrono::steady_clock::time_point t0) noexcept {
+        if (t0 != std::chrono::steady_clock::time_point{}) {
+            dec_prof.relay_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+        }
+    }
     bool host_tier_fitted_once = false;
     bool host_tier_enabled_in_bank = false;
     bool host_tier_partial_ram = false;
@@ -853,7 +859,6 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
         bool committed_row0 = false;
     };
     std::vector<PendingAsyncPromote> pending_async_promotes;
-    double last_relay_wait_us = 0.0;
     std::vector<float> cpu_x_f32;
 
     bool cpu_lane_active(int moe_idx) const {
@@ -1015,8 +1020,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
         StagedBlock<uint16_t, kSleepingWait> cpu_out;  // and cpu_asg, same fence
         PinnedArray<int> cpu_asg;
 
-        CopyFence embed{kSleepingWait}, pass_a_done;
-        std::vector<CopyFence> sub_done;  // router ids of each sub-chunk are in pinned_ids
+        CopyFence embed{kSleepingWait}, pass_a_done, sub0_done;  // sub0_done: sub-chunk 0 router ids in pinned_ids
 
         void settle() noexcept {  // no copy uses this memory, or the device buffers it is copied to, any more
             for (auto & b : nvme) b.copied.settle();
@@ -1026,7 +1030,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
             cpu_out.copied.settle();
             embed.settle();
             pass_a_done.settle();
-            for (auto & f : sub_done) f.settle();
+            sub0_done.settle();
         }
         void release() noexcept { *this = SuperStageCache{}; }
     } sw_cache;
@@ -1136,7 +1140,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     void project_2mat_experts_dedup(int mi, const Mat & u, const Mat & d, const float * lat_p, const __half * xh,
                                     const std::vector<int> & slot_ids, const std::vector<int> & asg_ids,
                                     int topk, int * h_gu, int * h_dn, int * h_slots, int * h_asg,
-                                    __nv_bfloat16 * out_b, int dmap_off = 0, const A8Act * pre_shared = nullptr);
+                                    __nv_bfloat16 * out_b, int dmap_off = 0, const A8Act * pre_shared = nullptr,
+                                    int n_tokens = 0);
     bool try_activate_full_bank(int mi);
     bool all_local_moe_full_resident(std::vector<uint64_t> * bank_gens_out = nullptr);
     void run_full_bank_experts(int mi, int n, const float * lat_p, const A8Act * pre_shared = nullptr);

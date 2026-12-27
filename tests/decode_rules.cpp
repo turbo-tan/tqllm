@@ -490,6 +490,20 @@ int main() {
         check(layer_outer_chunks(S{{0, 16384}, {16384, 20000}}, 0) == 2, "no snapshot: every chunk");
         check(layer_outer_chunks(S{{0, 16384}, {16384, 16500}, {16500, 20000}}, 0) == 0, "a short chunk second: one layer-major chunk only, nothing to gain");
         check(layer_outer_chunks(S{{0, 9000}}, 0) == 0, "one chunk: as before");
+        // #592: stream passes never underflow when outer > plan.chunks, max span scans all spans, group tokens checks every group
+        S s65; for (int i = 0; i < 64; ++i) s65.push_back({i * 1370, (i + 1) * 1370}); s65.push_back({64 * 1370, 64 * 1370 + 20});
+        check(layer_outer_chunks(s65, 64 * 1370) == 64 && layer_outer_stream_passes(s65, 64, 64) == 1 && layer_outer_stream_passes(s65, 64, 20) == 4,
+              "#592: 65-msg turn prompt counts 1 pass for g=64 and 4 passes for g=20 (ignoring 20-token tail)");
+        S s65_long_tail = s65; s65_long_tail.back() = {64 * 1370, 64 * 1370 + 4000};
+        check(layer_outer_stream_passes(s65_long_tail, 64, 64) == 2 && layer_outer_max_span(s65_long_tail) == 4000,
+              "#592: trailing >=256 span adds 1 stream pass and updates max_span across all spans");
+        check(layer_outer_stream_passes(s65, 0, 1) == 64 && layer_outer_max_span(s65) == 1370,
+              "#592: outer=0 counts all >=256 spans; max_span matches longest span");
+        const S uneven{{0, 500}, {500, 1000}, {1000, 9000}, {9000, 17000}};
+        check(layer_outer_group_tokens(uneven, 4, 2) == 16000 && layer_outer_group_tokens(uneven, 4, 4) == 17000 && layer_outer_group_tokens(uneven, 4, 1) == 8000,
+              "#592: layer_outer_group_tokens returns the worst consecutive group (not just group 0)");
+        check(turn_unread_splits({1024, 2400, 3800, 5200}, 2400) == 2 && turn_unread_splits({1024, 2400}, 0) == 2,
+              "#592: turn_unread_splits counts splits strictly past P0");
     }
 
     {   // the HF manifest's 3090 plan on a GB10 (512 slots = every expert): no layer below 512

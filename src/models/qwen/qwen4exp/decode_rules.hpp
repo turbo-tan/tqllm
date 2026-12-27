@@ -1444,18 +1444,8 @@ inline bool qsa_host_raw_fits(size_t need_bytes, size_t available_bytes, size_t 
 // prompt's host buffers (`prompt_host`: residual rows, embeddings, the K/V tail), the prefill stream ring and `reserve` for
 // the box and the page cache the per-token reads need (embedding rows, dense weights); at most the experts the banks do
 // not hold; none when fewer than `min_blocks` fit (a tier smaller than one layer call's misses only adds copies).
-// Layer-outer prefill (experts read from the GGUF on demand: every layer over all chunks, so a layer's streamed experts
-// are read once per prompt): how many leading chunks [b, e) run that way. Every chunk up to the prompt-cache snapshot
-// boundary (the snapshot is taken once they are done; the tail after it runs as before), each of 256+ tokens (shorter
-// chunks are not layer-major); 0 unless at least two (one chunk is layer-major already).
-inline int layer_outer_chunks(const std::vector<std::pair<int, int>> & spans, int snap) {
-    int n = 0;
-    for (const auto & [b, e] : spans) {
-        if (e - b < 256 || (snap > 0 && e > snap)) break;
-        ++n;
-    }
-    return n >= 2 ? n : 0;
-}
+// Layer-outer prefill span/group/pass helpers (layer_outer_chunks, layer_outer_stream_passes, layer_outer_max_span,
+// layer_outer_group_tokens): turn_chunks.hpp.
 constexpr uint64_t kHostTierReserve = uint64_t(5) << 30;
 // The host tier is filled at start (host_expert_tier.hpp warm_tier) only when it holds nearly every expert: then the fill
 // is the working set (.188 in 64 GB: 24,569 of 24,576, first prompts 24-60 -> 97-112 tok/s). A tier of a third of them

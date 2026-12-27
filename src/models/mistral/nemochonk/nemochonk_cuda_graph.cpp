@@ -242,14 +242,13 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
     if (lo == 0) {
         embedding.gather_f32(ids, size_t(n), pinned_embed);
     } else {
-        const auto t_wait0 = std::chrono::steady_clock::now();
+        const auto t_wait0 = debug_on("profile")
+                                 ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
         flush_deferred_async_promotes();
         relay_streams(/*send=*/false, n);
         synchronize_blocking("waiting for incoming peer relay");
-        const double dt_us = std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - t_wait0).count();
-        if (debug_on("profile")) dec_prof.relay_ms += dt_us * 1.0e-3;
-        if (dt_us > 10.0) last_relay_wait_us = last_relay_wait_us > 0.0 ? (0.75 * last_relay_wait_us + 0.25 * dt_us) : dt_us;
+        note_relay_wait(t_wait0);
     }
 
     auto emit_body = [&](const int * d_pos_ptr, const NemoChonkDsaGraphPlan * plan_ptr) {

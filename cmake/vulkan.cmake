@@ -103,7 +103,7 @@ add_custom_target(tqvk_shaders DEPENDS ${TQ_VK_HEADERS})
 set(TQLLM_VULKAN_SOURCES src/models/inkling2/loop/inkling2_gguf.cpp src/experts/cpu_moe.cpp src/experts/cpu_kquant.cpp ${TQ_VK_SRC}/vk_device.cpp ${TQ_VK_SRC}/vk_shaders.cpp src/formats/weight/tqsense.cpp ${TQ_VK_SRC}/vk_iq.cpp ${TQ_VK_SRC}/engine_qwen4_vulkan.cpp ${TQ_VK_SRC}/engine_vulkan.cpp
     ${TQ_VK_SRC}/builtin_vulkan.cpp ${TQ_VK_SRC}/engine_inkling_vulkan.cpp ${TQ_VK_SRC}/engine_muse_vulkan.cpp)
 target_sources(tqllm PRIVATE ${TQLLM_VULKAN_SOURCES} src/engine/model.cpp src/engine/registry.cpp src/formats/weight/dequant.cpp
-               src/core/gguf_mapped.cpp)
+               $<TARGET_OBJECTS:tqllm-gguf-mapped-host>)
 add_dependencies(tqllm tqvk_shaders)
 # inkling_situ.hpp must not be fused into fma: its mul / add steps equal the activation shader's bit for bit
 set_source_files_properties(${TQ_VK_SRC}/engine_inkling_vulkan.cpp tests/vulkan_ops.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
