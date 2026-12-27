@@ -440,7 +440,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     void init_background_preload(bool sync_tp = true);
     void refresh_preload_state_local(bool reset_cursor);
     void preload_full_banks_step_local(bool throw_on_error = false);
-    void maybe_retry_paused_preload(bool enforce_cooldown = false, bool sync_tp = true) noexcept;
+    void maybe_retry_paused_preload_local(bool enforce_cooldown) noexcept;
+    void maybe_retry_paused_preload() noexcept;
     void finish_preload_for_prompt(size_t new_tokens);
     void preload_full_banks();
     bool bank_full_for_layer(int layer) const;
@@ -845,7 +846,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     bool local_preload_pending = false;
     bool preload_paused = false;
     size_t preload_paused_free_b = 0;
-    size_t preload_paused_margin_b = 0;
+    int preload_paused_unbuilt_layer = -1;
+    bool preload_paused_needs_full_fit = false;
     std::chrono::steady_clock::time_point preload_last_retry{};
     bool lent_retry_pending = false;
     std::atomic<bool> cluster_preload_pending{false};

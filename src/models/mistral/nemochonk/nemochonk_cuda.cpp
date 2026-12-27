@@ -138,7 +138,7 @@ void NemoChonkCuda::drain_idle() {
         }
         if (!tp) fit_host_tier();
         if (!dripped_any && preload_paused) {
-            maybe_retry_paused_preload(/*enforce_cooldown=*/true, /*sync_tp=*/false);
+            maybe_retry_paused_preload_local(/*enforce_cooldown=*/true);
         }
         if (!dripped_any && local_preload_pending) {
             preload_full_banks_step_local(/*throw_on_error=*/false);
