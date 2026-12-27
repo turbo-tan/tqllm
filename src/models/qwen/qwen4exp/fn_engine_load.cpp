@@ -1070,22 +1070,32 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                   }
               }
           };
-          size_banks(need);
-          require(nslots <= tqllm::flashnext::np_max(false, f.slots, c.experts),
-                  "Flash-Next serves up to --np 16 unless every expert is resident (slots=" + std::to_string(c.experts) + " in the manifest)");
-          if (slots_.size() > 1 && f.drafter) {
+          const bool multi_dfl = slots_.size() > 1 && f.drafter;
+          const bool reserve_batched_dfl = tqllm::flashnext::should_reserve_batched_dflash(
+              multi_dfl, bool(f.mtp_cache), nslots, tqllm::flashnext::np_max(false, 0, c.experts));
+          // Reserve the batched DFlash2 floor up front so a few hundred MiB held by a display server sheds
+          // slots instead of filling banks to 256 and immediately dropping batched DFlash2 below.
+          const size_t keep_dfl_base = multi_dfl
+              ? (run.small_card ? need : tqllm::flashnext::dflash_check_keep_bytes(need, mrun.pool_headroom))
+              : need;
+          const size_t bank_keep = reserve_batched_dfl
+              ? tqllm::flashnext::dflash_bank_keep_bytes(need, keep_dfl_base, f.arena_decode, f.drafter->device_bytes(), run.small_card)
+              : need;
+          size_banks(bank_keep);
+          if (multi_dfl) {
               const int min_slots = tqllm::flashnext::dflash_multi_verify_slots(int(slots_.size()), c.topk, f.slots >= c.experts);
-              // A small card's keep holds no pool headroom; elsewhere it is taken out, the arena and the drafter are added below.
-              const size_t keep_dfl_base = run.small_card ? need : tqllm::flashnext::dflash_check_keep_bytes(need, mrun.pool_headroom);
-              int keep_dfl = (f.slots >= min_slots &&
+              const bool np_ok = nslots <= tqllm::flashnext::np_max(false, f.slots, c.experts);
+              int keep_dfl = (f.slots >= min_slots && np_ok &&
                               tqllm::flashnext::batched_dflash_fits_after_banks(
                                   tqllm::device_free_bytes(), keep_dfl_base, f.arena_decode, f.drafter->device_bytes(), run.small_card)) ? 1 : 0;
               if (run.split) DecodeModel::split_min(*run.split, &keep_dfl);
               if (!keep_dfl) {
-                  const size_t req_free = keep_dfl_base + (run.small_card ? 0 : f.arena_decode + f.drafter->device_bytes());
-                  std::fprintf(stderr, "tqllm: dropping batched DFlash2 (%d slots/layer, min %d, %.0f MB free after banks vs %.0f MB %s)\n",
+                  const size_t req_free = tqllm::flashnext::batched_dflash_min_free_bytes(
+                      keep_dfl_base, f.arena_decode, f.drafter->device_bytes(), run.small_card);
+                  std::fprintf(stderr, "tqllm: dropping batched DFlash2 (%d slots/layer, min %d, %.0f MB free after banks vs %.0f MB %s%s)\n",
                                f.slots, min_slots, tqllm::device_free_bytes() / 1048576.0,
-                               req_free / 1048576.0, run.small_card ? "small-card keep" : "keep+arena+drafter");
+                               req_free / 1048576.0, run.small_card ? "small-card keep" : "keep+arena+drafter",
+                               np_ok ? "" : ", np requires full residency");
                   f.drafter.reset(); f.dfl_feat.reset(); f.dfl_feat_rows = 0;
                   if (!f.mtp_cache) f.drafts = 0;
                   ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
@@ -1100,6 +1110,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                   }
               }
           }
+          require(nslots <= tqllm::flashnext::np_max(false, f.slots, c.experts),
+                  "Flash-Next serves up to --np 16 unless every expert is resident (slots=" + std::to_string(c.experts) + " in the manifest)");
           if (slots_.size() == 1 || f.drafter)
               f.drafts = auto_slot_drafts(manifest_drafts, f.drafts, f.slots, c.experts, f.slots >= c.experts ? 0 : cpu_pool_rows_now());
           checkpoint.head_keep_ = f.slots >= c.experts ? need : 0;
@@ -1152,7 +1164,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                   else
                       std::fprintf(stderr, "tqllm: WARNING: another --split layer rank fell short after post-bank uploads; resizing banks\n");
                   if (checkpoint.gpu_embd_bytes() > 0) (void) release_gpu_embd_if_loaded("post-bank resize");
-                  size_banks(post_need);
+                  const size_t resize_keep = tqllm::flashnext::post_bank_resize_keep_bytes(
+                      reserve_batched_dfl, bool(f.drafter), fr_after, post_need, bank_keep);
+                  size_banks(resize_keep);
               }
           }
           // --split layer: each rank keeps the slots its card holds (placement only); the draft count sets every forward's
