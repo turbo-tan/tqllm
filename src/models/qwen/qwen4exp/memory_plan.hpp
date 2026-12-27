@@ -163,6 +163,47 @@ inline size_t mtp_pending_reserve_bytes(bool enabled, bool ready, bool has_layou
     if (!enabled || ready || !has_layout || !mtp_bank_bytes) return 0;
     return prefill_add_sat(mtp_bank_bytes, kExpertBankMaxPadding);
 }
+// Whether refill_borrowed() keeps its BankLedger for retry instead of dropping remaining borrowed layers:
+// while catch-up is pending, or while an enabled MTP bank is still unbuilt and layers remain unfilled.
+inline bool keep_refill_ledger(bool before_catchup, bool has_unfilled, bool mtp_still_pending) noexcept {
+    return has_unfilled && (before_catchup || mtp_still_pending);
+}
+// Per-layer cache validation record for shared host_gathers() (#538): tracks kv_epoch, owning Checkpoint pointer,
+// K-plane pointer, and whether a newly constructed gather still has empty tags (-1). Prevents another Engine instance
+// (both starting at kv_epoch == 0) or another --np slot from reading stale cached rows on a d_pos step.
+struct HostGatherEpoch {
+    uint64_t epoch = UINT64_MAX;
+    const void * owner = nullptr;
+    const void * keys = nullptr;
+    bool fresh_empty = false;
+    bool ok(uint64_t kv_epoch, const void * cur_owner, const void * cur_keys) const noexcept {
+        return epoch == kv_epoch && owner == cur_owner && (fresh_empty || keys == cur_keys);
+    }
+    void mark_fresh(uint64_t kv_epoch, const void * cur_owner) noexcept {
+        epoch = kv_epoch;
+        owner = cur_owner;
+        keys = nullptr;
+        fresh_empty = true;
+    }
+    void mark_reset(uint64_t kv_epoch, const void * cur_owner, const void * cur_keys) noexcept {
+        epoch = kv_epoch;
+        owner = cur_owner;
+        keys = cur_keys;
+        fresh_empty = false;
+    }
+    void bind_keys(uint64_t kv_epoch, const void * cur_owner, const void * cur_keys) noexcept {
+        if (epoch == kv_epoch && owner == cur_owner && fresh_empty) {
+            keys = cur_keys;
+            fresh_empty = false;
+        }
+    }
+    void clear() noexcept {
+        epoch = UINT64_MAX;
+        owner = nullptr;
+        keys = nullptr;
+        fresh_empty = false;
+    }
+};
 // Keep threshold passed to qsa_gather_mtp_action so shrinking/releasing gathers honors both the gather reserve and
 // can_refill_lent_bytes's spare + kExpertBankMaxPadding requirement.
 inline size_t qsa_gather_mtp_keep_bytes(size_t keep_bytes, size_t spare_bytes) noexcept {

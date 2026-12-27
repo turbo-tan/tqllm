@@ -271,6 +271,11 @@ int main() {
               mtp_pending_reserve_bytes(true, false, false, mb(104)) == 0 &&
               mtp_pending_reserve_bytes(true, false, true, 0) == 0 &&
               mtp_pending_reserve_bytes(true, false, true, SIZE_MAX) == SIZE_MAX &&
+              keep_refill_ledger(true, true, false) &&
+              keep_refill_ledger(false, true, true) &&
+              !keep_refill_ledger(false, true, false) &&
+              !keep_refill_ledger(false, false, true) &&
+              !keep_refill_ledger(true, false, true) &&
               qsa_gather_growth_fits(sc_keep + size_t(2048) * 8, row_bytes, 1024, 2048, decode_rows, decode_rows, sc_keep) &&
               !qsa_gather_growth_fits(sc_keep + size_t(2048) * 8 - 1, row_bytes, 1024, 2048, decode_rows, decode_rows, sc_keep) &&
               qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8), row_bytes, 2048, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
@@ -320,6 +325,26 @@ int main() {
               !tqllm::can_refill_lent_bytes(mb(104), mb(104), sc_keep) &&
               qsa_gather_mtp_keep_bytes(sc_keep, SIZE_MAX) == SIZE_MAX,
               "qsa gather MTP refill: padded keep triggers shrink/release and matches can_refill_lent_bytes");
+        // Round 6: HostGatherEpoch isolates cross-instance (owner) and cross-slot (keys) cache state.
+        {
+            const int owner1 = 1, owner2 = 2, k1 = 1, k2 = 2;
+            HostGatherEpoch ep;
+            check(!ep.ok(0, &owner1, &k1), "host gather epoch: default rejects d_pos");
+            ep.mark_fresh(0, &owner1);
+            check(ep.ok(0, &owner1, &k1) && !ep.ok(0, &owner2, &k1) && !ep.ok(1, &owner1, &k1),
+                  "host gather epoch: fresh_empty allows owner1 at matching epoch, rejects owner2 and stale epoch");
+            ep.bind_keys(0, &owner1, &k1);
+            check(ep.ok(0, &owner1, &k1) && !ep.ok(0, &owner1, &k2) && !ep.ok(0, &owner2, &k1),
+                  "host gather epoch: binding slot0 keys blocks slot1 keys and owner2 even at same kv_epoch");
+            ep.bind_keys(0, &owner1, &k2);
+            check(ep.ok(0, &owner1, &k1) && !ep.ok(0, &owner1, &k2),
+                  "host gather epoch: bind_keys does not overwrite already-bound slot keys");
+            ep.mark_reset(0, &owner1, &k2);
+            check(!ep.ok(0, &owner1, &k1) && ep.ok(0, &owner1, &k2),
+                  "host gather epoch: mark_reset transfers validity to slot1 keys");
+            ep.clear();
+            check(!ep.ok(0, &owner1, &k2), "host gather epoch: clear invalidates entry");
+        }
         // Follow-up item 5: 64-query prefill refusal does not poison 16-query decode gather in the same bank_epoch.
         {
             HostGatherOom rec;

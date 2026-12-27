@@ -52,6 +52,8 @@ void FlashNextEngine::refill_borrowed(bool before_catchup, bool try_lent) {
     lap("pool trim");
     const size_t sc_keep = tqllm::flashnext::bank_tier_keep_bytes(true, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter);
     const size_t mtp_pending = before_catchup ? 0 : pending_mtp_reserve(f_.mtp_cache.get(), f_.cp->config.layers, f_.mtp_bank_bytes);
+    if (!before_catchup && mtp_pending > 0 && S().refill_wait_free_ && tqllm::device_free_bytes() <= S().refill_wait_free_) return;
+    S().refill_wait_free_ = 0;
     const size_t keep_free = tqllm::prefill_add_sat(
         tqllm::refill_keep_free_bytes(f_.cp->run.small_card, sc_keep, before_catchup ? S().plan_catchup_bytes_ : 0),
         mtp_pending);
@@ -68,7 +70,7 @@ void FlashNextEngine::refill_borrowed(bool before_catchup, bool try_lent) {
         }
     }
     if (all > 0 && f_.slots >= f_.cp->config.experts && f_.cp->gpu_embd_bytes() > 0) {
-        const size_t need_full = keep_free + led->borrowed_bytes();
+        const size_t need_full = tqllm::prefill_add_sat(keep_free, led->borrowed_bytes());
         if (tqllm::device_free_bytes() < need_full) {
             (void) release_gpu_embd_if_loaded("refilling borrowed expert banks full");
         }
@@ -96,10 +98,15 @@ void FlashNextEngine::refill_borrowed(bool before_catchup, bool try_lent) {
         }
     }
     if (all && done > 0) { S().refilled_ = true; ++f_.cp->rt.bank_epoch; }
-    if (before_catchup && !led->borrowed_layers().empty()) return;
+    const bool mtp_still_pending = pending_mtp_reserve(f_.mtp_cache.get(), f_.cp->config.layers, f_.mtp_bank_bytes) > 0;
+    if (tqllm::flashnext::keep_refill_ledger(before_catchup, !led->borrowed_layers().empty(), mtp_still_pending)) {
+        if (!before_catchup && mtp_still_pending && done == 0) S().refill_wait_free_ = std::max<size_t>(1, tqllm::device_free_bytes());
+        return;
+    }
     if (S().model_) { S().model_->pf_refill.clear(); S().model_->pf_refill_tail.clear(); }
     S().borrowed_.reset();
     S().plan_catchup_bytes_ = 0;
+    S().refill_wait_free_ = 0;
     led.reset();
 }
 
@@ -608,15 +615,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
         ck(tqllm::trim_device_pool());
         if (!gathers) return;
-        bool had_gather = false;
-        for (auto & g : host_gathers()) { had_gather |= bool(g); g.reset(); }
-        // a kept request graph (keep_request_graphs: same buffers, banks and arena) holds the freed gathers' addresses
-        if (had_gather) ++f_.cp->rt.bank_epoch;
-        // the shared rows: kept past the last gather they held a 16 GB card's 262 MB the fixed plan room counts as free
-        // (#241: a 118.9K prompt after a 44.8K one, 12115 MB needed, 11923 MB free)
-        if (const size_t fr = tqllm_cuda::QsaGather::shrink_shared(0)) {
-            ++f_.cp->rt.kv_epoch;
-            if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: host K/V gather rows released: %.0f MB\n", fr / 1048576.0);
+        if (release_host_gathers()) {  // clears epochs + frees shared rows (#241); kept graphs hold freed addresses
+            ++f_.cp->rt.bank_epoch; ++f_.cp->rt.kv_epoch;
+            if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: host K/V gather rows released\n");
         }
     };
     // the expert tier in RAM makes room for this request's host buffers; false: they do not fit even so. The device is synced

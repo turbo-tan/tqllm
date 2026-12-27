@@ -193,6 +193,13 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
         gm.release_buffers();
         gm.cp_ptr = &cp;
         gm.fail = false;
+        gm.kv_epoch = UINT64_MAX;
+    }
+    if (gm.kv_epoch != cp.rt.kv_epoch) {
+        // Re-warm eagerly (!d_pos) after kv_epoch changes so gather caches reset before capture.
+        gm.clear();
+        gm.kv_epoch = cp.rt.kv_epoch;
+        multi_warmed[std::make_pair(&cp, cp.rt.bank_epoch)] = 0;
     }
     const bool warmed_ok = eligible && !gm.fail && (++multi_warmed[std::make_pair(&cp, cp.rt.bank_epoch)] >= 2);
     if (warmed_ok) {
