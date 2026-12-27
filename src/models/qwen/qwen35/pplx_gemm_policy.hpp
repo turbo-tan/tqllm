@@ -14,9 +14,9 @@ struct PplxBf16AlgoCandidate {
     size_t workspace_bytes = 0;
 };
 
-// Rejects split-K and non-default reduction schemes whose cross-chunk reduction order can vary with row count.
+// Rejects split-K (< 0 or > 1) and non-default reduction schemes whose cross-chunk reduction order can vary with row count.
 inline bool pplx_bf16_algo_row_invariant(int splitk, uint32_t red_scheme, size_t ws_bytes, size_t max_ws_bytes) {
-    return splitk <= 1 && red_scheme == 0u && ws_bytes <= max_ws_bytes;
+    return splitk >= 0 && splitk <= 1 && red_scheme == 0u && ws_bytes <= max_ws_bytes;
 }
 
 // Canonical fixed probe row counts, independent of the caller's batch size so batch-first and single-first
@@ -26,6 +26,7 @@ inline std::array<int, 2> pplx_bf16_probe_rows() {
 }
 
 // Canonical row counts covering small, medium, and max-pass sizes that a selected algorithm must pass checks on.
+// Calls with rows > pass_tokens (e.g. a single oversized input) fall back safely to cublasGemmEx if rejected at runtime.
 inline std::vector<int> pplx_bf16_check_rows(int pass_tokens) {
     return {1, 8, 24, 128, 1024, 4096, std::max(4096, pass_tokens)};
 }

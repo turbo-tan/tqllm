@@ -25,12 +25,15 @@ void test_row_invariant() {
     check(tqllm::pplx_bf16_algo_row_invariant(1, 0u, 0, kMaxWs), "splitk=1 red=0 ws=0 accepted");
     check(tqllm::pplx_bf16_algo_row_invariant(0, 0u, 1024, kMaxWs), "splitk=0 red=0 ws=1024 accepted");
     check(tqllm::pplx_bf16_algo_row_invariant(1, 0u, kMaxWs, kMaxWs), "ws==max_ws accepted");
+    check(tqllm::pplx_bf16_algo_row_invariant(1, 0u, 0, 0), "max_ws=0 ws=0 accepted");
 
+    check(!tqllm::pplx_bf16_algo_row_invariant(-1, 0u, 0, kMaxWs), "splitk=-1 rejected");
     check(!tqllm::pplx_bf16_algo_row_invariant(2, 0u, 0, kMaxWs), "splitk=2 rejected");
     check(!tqllm::pplx_bf16_algo_row_invariant(8, 0u, 0, kMaxWs), "splitk=8 rejected");
     check(!tqllm::pplx_bf16_algo_row_invariant(1, 1u, 0, kMaxWs), "red_scheme=1 (inplace) rejected");
     check(!tqllm::pplx_bf16_algo_row_invariant(1, 2u, 0, kMaxWs), "red_scheme=2 (compute_type) rejected");
     check(!tqllm::pplx_bf16_algo_row_invariant(1, 0u, kMaxWs + 1, kMaxWs), "ws>max_ws rejected");
+    check(!tqllm::pplx_bf16_algo_row_invariant(1, 0u, 1, 0), "max_ws=0 ws=1 rejected");
 }
 
 void test_probe_and_check_rows() {
