@@ -1118,16 +1118,10 @@ void NemoChonkCuda::finish_preload_for_prompt(size_t new_tokens) {
 
 void NemoChonkCuda::preload_during_decode_step() {
     if (unusable.load(std::memory_order_acquire) || !preload_initialized) return;
-    const int budget_ms = nemochonk_decode_preload_budget_ms(
+    const int max_slices = nemochonk_decode_preload_slices(
         generated.size(), local_preload_pending, preload_paused);
-    if (budget_ms <= 0) return;
-    const auto start = std::chrono::steady_clock::now();
-    const int64_t budget_us = int64_t(budget_ms) * 1000;
-    while (local_preload_pending && !preload_paused) {
+    for (int s = 0; s < max_slices && local_preload_pending && !preload_paused; ++s) {
         preload_full_banks_step_local(/*throw_on_error=*/false);
-        const int64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - start).count();
-        if (elapsed_us >= budget_us) break;
     }
     if (!tp) {
         cluster_preload_pending.store(has_actionable_idle_work(), std::memory_order_release);
