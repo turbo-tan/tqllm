@@ -102,6 +102,8 @@ struct HostTierReadPool {
         for (auto & t : workers) if (t.joinable()) t.join();
     }
 
+    // Precondition: caller must pre-size `failed` to at least `n_jobs` before calling `publish()`
+    // so worker failure recording (`failed[i] = 1u`) stays in-bounds and `publish()` remains noexcept.
     void publish(size_t n_jobs, const std::function<void(size_t)> * fn,
                  std::function<void()> on_done) noexcept {
         on_all_done = std::move(on_done);

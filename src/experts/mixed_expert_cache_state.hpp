@@ -154,14 +154,19 @@ struct MixedExpertCache::State {
     std::vector<std::shared_ptr<const SizedSlots>> sized_slots;  // per layer; null: every slot has the same size
     std::vector<std::pair<int, std::vector<int>>> sized_room;    // per layer: SizedSlots::room of a bank of `first` slots
     bool compact_host_blocks = false;
+    std::vector<int8_t> compact_host_layers;  // -1: unset (inherit tier/global), 0: non-compact, 1: compact
     std::shared_ptr<const SizedSlots> sized(int layer) const {
         return size_t(layer) < sized_slots.size() ? sized_slots[size_t(layer)] : nullptr;
     }
     bool compact_host_block(int layer) const noexcept {
-        return (compact_host_blocks || (tier && tier->has_expert_classes())) && sized(layer) != nullptr;
+        if (layer < 0 || sized(layer) == nullptr) return false;
+        if (size_t(layer) < compact_host_layers.size() && compact_host_layers[size_t(layer)] >= 0)
+            return compact_host_layers[size_t(layer)] != 0;
+        if (tier && tier->has_layer(layer)) return tier->layer_has_compact_blocks(layer);
+        return compact_host_blocks;
     }
     bool compact_host_block(const Bank & bank) const noexcept {
-        return (compact_host_blocks || (tier && tier->has_expert_classes())) && bank.sized != nullptr;
+        return bank.sized != nullptr && compact_host_block(bank.layer);
     }
     LayerBankBytes bank_cost(int layer) const { return {slot_bytes(layer), sized(layer)}; }
     // bytes of one of the six pieces (saved_piece) in a bank of `cap` slots

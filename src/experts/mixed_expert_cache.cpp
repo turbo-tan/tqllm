@@ -13,7 +13,16 @@ void dump_expert_links(const char * why) {
 MixedExpertCache::MixedExpertCache(int l, int e, int h, int f, int c, size_t b, Source s, cudaStream_t st)
     : state_(std::make_unique<State>(l, e, h, f, c, b, std::move(s), st)) {}
 MixedExpertCache::~MixedExpertCache() = default;
-void MixedExpertCache::set_compact_host_blocks(bool enabled) { state_->compact_host_blocks = enabled; }
+void MixedExpertCache::set_compact_host_blocks(bool enabled) {
+    state_->compact_host_layers.clear();
+    state_->compact_host_blocks = enabled;
+}
+void MixedExpertCache::set_compact_host_blocks(int layer, bool enabled) {
+    auto & s = *state_;
+    if (layer < 0 || layer >= s.layers) throw std::out_of_range("mixed cache: layer out of range");
+    if (s.compact_host_layers.size() != size_t(s.layers)) s.compact_host_layers.assign(size_t(s.layers), int8_t(-1));
+    s.compact_host_layers[size_t(layer)] = int8_t(enabled ? 1 : 0);
+}
 std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & ids, int temporary_slots) { return prepare_impl(layer, ids, temporary_slots, false, false, true, 1, false); }
 std::vector<int> MixedExpertCache::prepare_verify(int layer, const std::vector<int> & ids, int n_tokens, bool defer_heat) { return prepare_impl(layer, ids, 0, false, false, true, std::max(1, n_tokens), defer_heat); }
 std::vector<int> MixedExpertCache::prepare_prefill_lot(int layer, const std::vector<int> & ids, int temporary_slots, bool protect_scan, size_t hot_stream_cap) { return prepare_impl(layer, ids, temporary_slots, true, protect_scan, true, 1, false, hot_stream_cap); }
@@ -155,7 +164,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         if (!missing.empty()) {
             const size_t exp_b = State::expert_bytes(*bank);
             if (s.tier->layer_bytes(layer) != exp_b ||
-                (!s.tier->has_expert_classes() && s.tier->block_bytes(layer) < exp_b))
+                (!s.tier->layer_has_compact_blocks(layer) && s.tier->block_bytes(layer) < exp_b))
                 throw std::invalid_argument("mixed cache: host tier differs from bank row layout");
             if (scan_bypass || hot_stream_bypass) {
                 // Scan-resistant prefill lot:

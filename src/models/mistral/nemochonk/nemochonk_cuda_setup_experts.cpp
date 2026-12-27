@@ -415,8 +415,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         }
     }
     host_tier_min_viable_chunks = tier_ok
-        ? host_tier_min_chunks(min_total_blocks, size_t(init_pack.total_blocks), slot_bytes,
-                               init_pack.per_layer, min_class_blocks)
+        ? host_tier_min_chunks_for_classes(min_total_blocks, size_t(init_pack.total_blocks),
+                                           init_pack.per_class, init_pack.class_expert_counts, min_class_blocks)
         : std::numeric_limits<int>::max();
 
     const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
@@ -762,8 +762,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             if (slot_bytes[mi] && wp.per_layer[mi] <= 0) { ok = false; break; }
         }
         if (ok) {
-            const int weighted_min_chunks = host_tier_min_chunks(
-                min_total_blocks, size_t(wp.total_blocks), slot_bytes, wp.per_layer, min_class_blocks);
+            const int weighted_min_chunks = host_tier_min_chunks_for_classes(
+                min_total_blocks, size_t(wp.total_blocks), wp.per_class, wp.class_expert_counts, min_class_blocks);
             if (weighted_min_chunks <= ht_plan.elastic_chunks) {
                 host_tier_min_viable_chunks = weighted_min_chunks;
                 use_deficit_class_weights = true;
@@ -779,13 +779,15 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 if (fitq2_or_x3_experts() && tr.trimmed) {
                     const auto tp_chk = HostExpertTier::pack_chunk(
                         slot_bytes, tr.chunk_bytes, cfg.n_expert, tier_vram_slots, max_tier_class_ratio, cap_chunks, layer_ht_sized);
-                    bool trim_ok = (tp_chk.total_blocks >= wp.total_blocks);
-                    for (size_t mi = 0; mi < slot_bytes.size() && trim_ok; ++mi) {
-                        if (slot_bytes[mi] && tp_chk.per_layer[mi] < wp.per_layer[mi]) trim_ok = false;
+                    bool trim_ok = (tp_chk.total_blocks >= wp.total_blocks &&
+                                    tp_chk.per_class.size() == wp.per_class.size());
+                    for (size_t k = 0; k < wp.per_class.size() && trim_ok; ++k) {
+                        if (tp_chk.per_class[k] < wp.per_class[k]) trim_ok = false;
                     }
                     if (trim_ok) {
-                        const int trim_min = host_tier_min_chunks(
-                            min_total_blocks, size_t(tp_chk.total_blocks), slot_bytes, tp_chk.per_layer, min_class_blocks);
+                        const int trim_min = host_tier_min_chunks_for_classes(
+                            min_total_blocks, size_t(tp_chk.total_blocks),
+                            tp_chk.per_class, tp_chk.class_expert_counts, min_class_blocks);
                         if (trim_min <= tr.elastic_chunks) {
                             ht_plan.chunk_bytes = tr.chunk_bytes;
                             ht_plan.elastic_chunks = tr.elastic_chunks;
@@ -806,8 +808,12 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                                               by_slots, max_tier_class_ratio, cap, layer_ht_sized);
         };
         const auto split_of = [&](const HostExpertTier::ChunkPack & c) {
-            return NemoChonkTierSplit{nemochonk_tier_need_chunks(tier_block_bytes, c.per_layer, floor_plan.slots, cfg.n_expert),
-                                      host_tier_min_chunks(min_total_blocks, size_t(c.total_blocks), slot_bytes, c.per_layer, min_class_blocks)};
+            const int need = c.per_expert
+                ? nemochonk_tier_need_chunks(c.per_class, c.layer_class_counts, floor_plan.slots, cfg.n_expert)
+                : nemochonk_tier_need_chunks(tier_block_bytes, c.per_layer, floor_plan.slots, cfg.n_expert);
+            const int min_ch = host_tier_min_chunks_for_classes(
+                min_total_blocks, size_t(c.total_blocks), c.per_class, c.class_expert_counts, min_class_blocks);
+            return NemoChonkTierSplit{need, min_ch};
         };
         const std::vector<NemoChonkTierSplit> splits = {
             split_of(use_deficit_class_weights ? pack(tier_vram_slots, tier_cap_chunks) : pack({}, 0)),  // in use
@@ -999,7 +1005,9 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             use_deficit_class_weights ? cfg.n_expert : 0,
             use_deficit_class_weights ? tier_vram_slots : std::vector<int>{},
             max_tier_class_ratio, tier_cap_chunks, layer_ht_sized);
-        if (any_ht_sized) bank->set_compact_host_blocks(true);
+        for (int mi = 0; mi < n_local_moe; ++mi) {
+            if (layer_ht_sized[size_t(mi)]) bank->set_compact_host_blocks(mi, true);
+        }
         host_tier_chunks.assign(size_t(tier_meta_chunks));
         host_tier->set_reader_low_priority(cpu_threads > 0);
         host_tier->set_part_loader(n_parts, std::move(load_part_fn));
@@ -1067,8 +1075,19 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                      lo, hi - 1, n_local_moe, min_slots, max_slots, cfg.n_expert, double(plan.bytes) / double(size_t(1) << 30));
     }
     size_t missing_b = 0;
-    for (size_t mi = 0; mi < tier_block_bytes.size(); ++mi)
-        missing_b += tier_block_bytes[mi] * size_t(std::max(0, cfg.n_expert - floor_plan.slots[mi]));
+    for (size_t mi = 0; mi < tier_block_bytes.size(); ++mi) {
+        const size_t miss = size_t(std::max(0, cfg.n_expert - floor_plan.slots[mi]));
+        if (!miss) continue;
+        if (host_tier && host_tier->has_layer(int(mi)) && host_tier->layer_has_compact_blocks(int(mi))) {
+            missing_b += (host_tier->layer_backing_bytes(int(mi)) * miss + size_t(cfg.n_expert) - 1u) /
+                         size_t(cfg.n_expert);
+        } else if (mi < layer_ht_sized.size() && layer_ht_sized[mi]) {
+            missing_b += (layer_ht_sized[mi]->bytes(cfg.n_expert) * miss + size_t(cfg.n_expert) - 1u) /
+                         size_t(cfg.n_expert);
+        } else {
+            missing_b += tier_block_bytes[mi] * miss;
+        }
+    }
     if (!coherent)
         std::fprintf(stderr, "nemochonk: blocks %d..%d, %s\n", lo, hi - 1,
                      nemochonk_ram_line(host_tier ? size_t(host_tier_target_chunks) * host_tier->chunk_bytes() : 0u, missing_b).c_str());

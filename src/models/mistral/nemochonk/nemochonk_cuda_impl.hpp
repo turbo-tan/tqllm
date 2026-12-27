@@ -1081,13 +1081,13 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     // In the unit of host_tier_total_experts_b, which it is compared with (compact per-expert sum when compact HostTier is active).
     uint64_t current_vram_bank_bytes() const {
         if (!bank) return uint64_t(host_tier_vram_bank_b);
-        const bool compact_ht = host_tier && host_tier->has_expert_classes();
         uint64_t bytes = 0;
         const size_t n = std::min(moe_slot_bytes.size(), size_t(n_local_moe));
         for (size_t mi = 0; mi < n; ++mi) {
             const int sl = bank->slots(int(mi));
             if (sl <= 0 || moe_slot_bytes[mi] == 0) continue;
-            if (compact_ht && mi < moe_bank.size() && moe_bank[mi].sized &&
+            if (host_tier && host_tier->layer_has_compact_blocks(int(mi)) &&
+                mi < moe_bank.size() && moe_bank[mi].sized &&
                 moe_bank[mi].sized->experts_count() == cfg.n_expert) {
                 bytes += uint64_t(moe_bank[mi].sized->bytes(std::min(sl, cfg.n_expert)));
             } else {

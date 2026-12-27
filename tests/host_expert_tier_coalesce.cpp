@@ -488,6 +488,23 @@ static void test_per_expert_sized_classes() {
         ot.attach(1, m1.data());
         require(ot.class_active_blocks(0) == 56,
                 "saturated small outlier class (2/2 experts covered) does not throttle class_active_blocks");
+
+        // Outlier class with pop=2 < min_class_blocks=32 must saturate in 2 chunks (not 32) under
+        // host_tier_min_chunks_for_classes, and class_caps must cap it at pop=2 (all_capped=true).
+        const auto op = HostExpertTier::pack_chunk({8192u}, oc_b, kOutE, {16}, 1.0, 2, osz);
+        require(op.per_expert && op.per_class == std::vector<int>({1, 24}) &&
+                    op.class_expert_counts == std::vector<size_t>({2u, 62u}) && op.all_capped,
+                "pack_chunk exposes per_expert class counts and caps outlier class at its population");
+        require(tqllm::host_tier_min_chunks_for_classes(32u, size_t(op.total_blocks), op.per_class,
+                                                        op.class_expert_counts, 32u) == 2,
+                "host_tier_min_chunks_for_classes caps outlier class demand at pop=2 (2 chunks, not 32)");
+        require(tqllm::host_tier_min_chunks_for_classes(32u, 28u, {0, 28}, {2u, 62u}, 32u) ==
+                    std::numeric_limits<int>::max(),
+                "host_tier_min_chunks_for_classes still rejects zero-block active outlier class");
+        require(ot.layer_has_compact_blocks(0) && !ot.layer_has_compact_blocks(1) &&
+                    ot.class_per_chunk(0) == 1 && ot.class_per_chunk(1) == 28 &&
+                    ot.layer_class_ids(0) == std::vector<int>({0, 1}),
+                "HostExpertTier exposes per-layer compact flag, class_per_chunk, and layer_class_ids");
     }
 }
 

@@ -1917,6 +1917,19 @@ int main() {
               "deferred_async_promote_bytes: max_promotes > 0 clamps peer byte budget");
     }
 
+    {
+        // Per-expert outlier class need_chunks & shared-class fast_cold_warm quotas (no double-counting).
+        const std::vector<int> per_cls = {1, 28};
+        const std::vector<std::vector<int>> lcc = {{2, 62}, {2, 62}, {2, 62}};
+        check(nemochonk_tier_need_chunks(per_cls, lcc, {16, 16, 64}, 64) == 4,
+              "nemochonk_tier_need_chunks(per_expert): outlier class needs 4 chunks (not 96) and skips full layer");
+        check(nemochonk_tier_need_chunks({0, 28}, lcc, {16, 64, 64}, 64) == std::numeric_limits<int>::max(),
+              "nemochonk_tier_need_chunks(per_expert): empty class with missing experts returns INT_MAX");
+        const auto q = nemochonk_fair_cold_quotas_shared({120, 120, 100}, {{0, 1, 2}, {1, 2}, {3}}, {40, 60, 60, 50}, 32);
+        check(q[0] + q[1] == 160 && q[0] == 96 && q[1] == 64 && q[2] == 50,
+              "nemochonk_fair_cold_quotas_shared: shared sub-classes counted once, disjoint class kept independent");
+    }
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;

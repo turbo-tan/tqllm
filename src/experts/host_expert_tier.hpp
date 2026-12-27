@@ -81,12 +81,13 @@ public:
         const bool has_deficit = (experts_per_layer > 0 && layer_vram_slots.size() == layer_bytes.size());
         const auto weights = host_tier_expert_class_weights(ec, layer_bytes, experts_per_layer, layer_vram_slots);
         has_expert_classes_ = ec.per_expert;
+        layer_compact_ = std::move(ec.layer_compact);
         class_of_ = std::move(ec.layer_class_of);
         expert_class_ = std::move(ec.expert_class_of);
         expert_bytes_ = std::move(ec.expert_bytes);
         layer_classes_ = std::move(ec.layer_classes);
         layer_class_counts_ = std::move(ec.layer_class_counts);
-        const auto caps = class_caps(weights, has_deficit, target_chunks);
+        const auto caps = class_caps(weights, ec.expert_counts, has_deficit, target_chunks);
         int base_floor = experts;
         if (has_expert_classes_ && !ec.expert_counts.empty())
             base_floor = int(std::min<size_t>(size_t(experts), *std::min_element(ec.expert_counts.begin(), ec.expert_counts.end())));
@@ -125,6 +126,9 @@ public:
     }
     bool frequency_admission() const { return freq_mode_; }
     bool has_expert_classes() const noexcept { return has_expert_classes_; }
+    bool layer_has_compact_blocks(int layer) const noexcept {
+        return layer >= 0 && size_t(layer) < layer_compact_.size() && layer_compact_[size_t(layer)] != 0u;
+    }
     bool has_layer(int layer) const { return layer >= 0 && layer < layers_ && class_of_[size_t(layer)] >= 0; }
     void credit(int layer, int expert, uint16_t weight = 1) { cls_exp(layer, expert).index.credit(layer, expert, weight); }
     uint16_t frequency(int layer, int expert) const { return cls_exp(layer, expert).index.frequency(layer, expert); }
@@ -192,6 +196,9 @@ public:
     struct ChunkPack {
         std::vector<int> per_layer;
         std::vector<int> per_class;
+        std::vector<size_t> class_expert_counts;
+        std::vector<std::vector<int>> layer_class_counts;
+        bool per_expert = false;
         int total_blocks = 0;
         size_t packed_bytes = 0;
         bool all_capped = false;
@@ -208,9 +215,12 @@ public:
         const auto ec = host_tier_build_expert_classes(int(layer_bytes.size()), eff_exp, layer_bytes, layer_sized, max_class_ratio);
         const bool has_deficit = (experts_per_layer > 0 && layer_vram_slots.size() == layer_bytes.size());
         const auto weights = host_tier_expert_class_weights(ec, layer_bytes, experts_per_layer, layer_vram_slots);
-        const auto caps = class_caps(weights, has_deficit, target_chunks);
+        const auto caps = class_caps(weights, ec.expert_counts, has_deficit, target_chunks);
         const auto packed = host_tier_pack_class_blocks(bytes, ec.sizes, weights, caps);
+        out.per_expert = ec.per_expert;
         out.per_class = packed;
+        out.class_expert_counts = ec.expert_counts;
+        if (ec.per_expert) out.layer_class_counts = ec.layer_class_counts;
         bool any_active = false;
         bool all_cap = !caps.empty();
         size_t need_ch = 0;
@@ -310,11 +320,11 @@ public:
         for (int ci : layer_cls(layer)) m = std::min(m, classes_[size_t(ci)]->per_chunk);
         return m == std::numeric_limits<int>::max() ? 0 : m;
     }
-    int layer_total_per_chunk(int layer) const {
-        if (!has_expert_classes_) return cls(layer).per_chunk;
-        int sum = 0;
-        for (int ci : layer_cls(layer)) sum += classes_[size_t(ci)]->per_chunk;
-        return sum;
+    int class_per_chunk(int ci) const { return classes_.at(size_t(ci))->per_chunk; }
+    std::vector<int> layer_class_ids(int layer) const {
+        if (!has_layer(layer)) return {};
+        if (!has_expert_classes_) return {class_of_[size_t(layer)]};
+        return layer_classes_[size_t(layer)];
     }
     // the expert's bytes if held (touched), else null
     const char * find(int layer, int expert) { auto & c = cls_exp(layer, expert); const int b = c.index.find(layer, expert); return b < 0 ? nullptr : block(c, b); }
@@ -1469,17 +1479,21 @@ public:
 
 private:
     static std::vector<int> class_caps(const std::vector<size_t> & def_weights,
+                                       const std::vector<size_t> & expert_counts,
                                        bool has_deficit,
                                        int target_chunks) {
         // Caps only redistribute surplus blocks into peer classes when >= 2 classes exist.
-        // Floor effective deficit at 32 blocks so tiny-deficit / full-VRAM classes do not cap to 1 block/chunk
-        // and fail downstream per-class minimum-block checks on small (< 32-chunk) hosts.
+        // Floor effective deficit at min(32, class_expert_count) blocks so tiny-deficit classes do not cap to
+        // 1 block/chunk and fail downstream minimum-block checks without inflating small outlier classes beyond
+        // their total expert population.
         if (target_chunks <= 0 || !has_deficit || def_weights.size() <= 1) return {};
         constexpr size_t kMinClassBlocksFloor = 32u;
         std::vector<int> caps(def_weights.size(), 0);
         for (size_t k = 0; k < def_weights.size(); ++k) {
             if (!def_weights[k]) continue;
-            const size_t eff_def = std::max(def_weights[k], kMinClassBlocksFloor);
+            const size_t pop = (k < expert_counts.size()) ? expert_counts[k] : 0u;
+            const size_t floor_k = (pop > 0u) ? std::min(kMinClassBlocksFloor, pop) : kMinClassBlocksFloor;
+            const size_t eff_def = std::max(def_weights[k], floor_k);
             const size_t c = 1u + (eff_def - 1u) / size_t(target_chunks);
             caps[k] = int(std::min<size_t>(c, size_t(std::numeric_limits<int>::max())));
         }
@@ -1648,6 +1662,7 @@ private:
     int readers_;
     bool freq_mode_ = false;
     bool has_expert_classes_ = false;
+    std::vector<uint8_t> layer_compact_;
     std::vector<size_t> layer_bytes_;
     std::vector<int> class_of_;
     std::vector<int16_t> expert_class_;

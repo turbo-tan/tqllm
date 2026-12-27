@@ -19,6 +19,7 @@
 #include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_plan.hpp"
 #include "tq3_expert_cache.hpp"
+#include "x3_record.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -1824,6 +1825,96 @@ void test_mixed_code_fitq2_compact_host_tier() {
                 double(gpu_part.host_tier->layer_backing_bytes(0)) / double(size_t(1) << 20),
                 double(gpu_part.moe_slot_bytes[0] * size_t(n_exp)) / double(size_t(1) << 20),
                 mp.cosine);
+
+    // Mixed FITQ2_EXPS (blk.1, blk.3) + mixed-width X3 SizedSlots (blk.2): verifies per-layer compact
+    // HostExpertTier gating (FITQ2 compact, X3 widest-stride), current_vram_bank_bytes() accounting,
+    // and full-VRAM vs partial-VRAM forward/step parity without corrupting X3 down planes (#633).
+    {
+        GgufFile gm = g;
+        gm.kv.erase("tqllm.a8.blk.2.gate_input");
+        auto make_x3_layer = [&](const std::string & name, int rows, int cols, uint32_t base_seed) {
+            const size_t max_slot = x3_padded_slot_bytes(rows, cols, 32u);
+            auto layouts = std::make_shared<std::vector<uint8_t>>(size_t(n_exp), 0u);
+            auto slots = std::make_shared<std::vector<std::vector<char>>>(size_t(n_exp));
+            std::mt19937 rng(base_seed);
+            for (int e = 0; e < n_exp; ++e) {
+                const uint8_t w = (e & 1) ? uint8_t(4) : uint8_t(2);
+                (*layouts)[size_t(e)] = w;
+                auto & buf = (*slots)[size_t(e)];
+                buf.assign(max_slot, 0);
+                const X3Record rec = x3_record_make(uint32_t(rows), uint32_t(cols), uint32_t(8u * w), X3_CODEC_MUL1);
+                std::memcpy(buf.data(), &rec, sizeof rec);
+                for (int i = 0; i < cols; ++i) {
+                    const uint16_t s = (rng() & 1u) ? 0x3c00u : 0xbc00u;
+                    std::memcpy(buf.data() + x3_slot_suh_offset() + size_t(i) * 2u, &s, 2);
+                }
+                for (int i = 0; i < rows; ++i) {
+                    const uint16_t s = (rng() & 1u) ? 0x2c00u : 0xac00u;  // +/- 0.0625 FP16
+                    std::memcpy(buf.data() + x3_slot_svh_offset(cols) + size_t(i) * 2u, &s, 2);
+                }
+                const size_t tb = x3_trellis_bytes(rows, cols, uint32_t(8u * w));
+                const size_t toff = x3_slot_trellis_offset(rows, cols);
+                for (size_t i = 0; i + 2u <= tb; i += 2u) {
+                    const uint16_t v = uint16_t(rng());
+                    std::memcpy(buf.data() + toff + i, &v, 2);
+                }
+            }
+            GgufTensor t;
+            t.type = GGML_X3;
+            t.ne = {uint64_t(cols), uint64_t(rows), uint64_t(n_exp)};
+            t.bytes = uint64_t(max_slot) * uint64_t(n_exp);
+            t.slot_bytes = max_slot;
+            t.uniform_slices = false;
+            t.slice_layouts = layouts;
+            t.read_slice_body = [slots, max_slot](uint64_t e, char * dst, size_t dst_b, bool) {
+                CHK(e < uint64_t(n_exp) && dst_b == max_slot);
+                std::memcpy(dst, (*slots)[size_t(e)].data(), max_slot);
+            };
+            const auto rb = t.read_slice_body;
+            t.make_slice = [rb, max_slot](uint64_t e) {
+                std::vector<char> out(max_slot);
+                rb(e, out.data(), max_slot, false);
+                return out;
+            };
+            gm.tensors[name] = std::move(t);
+        };
+        make_x3_layer("blk.2.ffn_up_exps.weight", F_exp, latent, 88001u);
+        make_x3_layer("blk.2.ffn_down_exps.weight", latent, F_exp, 88002u);
+
+        const NemoChonkConfig cfg_m = nemochonk_parse_config(gm);
+        nemochonk_validate_schema(gm, cfg_m);
+        const NemoChonkVramPlan plan_m = nemochonk_plan_vram(gm, cfg_m, 256, /*with_mtp=*/false);
+        const size_t part_m = (plan_m.moe_slot_bytes[0] + plan_m.moe_slot_bytes[1] + plan_m.moe_slot_bytes[2]) * 12u;
+        NemoChonkCuda full_m(gm, cfg_m, 256, {0, uint32_t(cfg_m.n_layer)}, nullptr,
+                             size_t(512) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/false, false);
+        NemoChonkCuda part_m_eng(gm, cfg_m, 256, {0, uint32_t(cfg_m.n_layer)}, nullptr,
+                                 part_m, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/false, false);
+        part_m_eng.fit_host_tier();
+        CHK(part_m_eng.host_tier != nullptr && part_m_eng.host_tier->has_expert_classes());
+        CHK(part_m_eng.host_tier->layer_has_compact_blocks(0) &&
+            !part_m_eng.host_tier->layer_has_compact_blocks(1) &&
+            part_m_eng.host_tier->layer_has_compact_blocks(2));
+        CHK(part_m_eng.moe_bank[0].sized != nullptr && part_m_eng.moe_bank[1].sized != nullptr);
+        uint64_t expect_vram_b = 0;
+        for (int mi = 0; mi < 3; ++mi) {
+            const int sl = part_m_eng.bank->slots(mi);
+            expect_vram_b += (mi == 1)
+                ? uint64_t(sl) * uint64_t(part_m_eng.moe_slot_bytes[size_t(mi)])
+                : uint64_t(part_m_eng.moe_bank[size_t(mi)].sized->bytes(std::min(sl, n_exp)));
+        }
+        CHK(part_m_eng.current_vram_bank_bytes() == expect_vram_b);
+        uint32_t tm_f = full_m.forward(prompt.data(), 0, int(prompt.size()), true, nullptr, true, false, false);
+        uint32_t tm_p = part_m_eng.forward(prompt.data(), 0, int(prompt.size()), true, nullptr, true, false, false);
+        const auto m_mix = compare_vecs(download_logits(full_m), download_logits(part_m_eng));
+        CHK(tm_f == tm_p && m_mix.cosine > 0.9999 && m_mix.max_abs < 0.05);
+        for (int s = 0; s < 4; ++s) {
+            const uint32_t pos = uint32_t(prompt.size()) + uint32_t(s);
+            tm_f = full_m.step(tm_f, pos, true, nullptr);
+            tm_p = part_m_eng.step(tm_p, pos, true, nullptr);
+            CHK(tm_f == tm_p);
+        }
+        std::printf("  mixed FITQ2 + X3 SizedSlots per-layer compact HostTier OK (cos=%.6f)\n", m_mix.cosine);
+    }
 }
 
 }  // namespace

@@ -310,29 +310,24 @@ void NemoChonkCuda::fit_host_tier() {
                 }
             } bulk_guard(bulk_warming_flag.get());
 
-            std::vector<size_t> cls_sizes;
-            std::vector<int> layer_cls(size_t(n_local_moe), -1);
             std::vector<int> layer_cold(size_t(n_local_moe), 0);
-            std::vector<int> est_cls_rooms;
+            std::vector<std::vector<int>> layer_cls_ids(static_cast<size_t>(n_local_moe));
             const int want_chunks = std::min(host_tier->chunks(), target_add);
             for (int mi = 0; mi < n_local_moe; ++mi) {
                 const size_t sb = size_t(mi) < moe_slot_bytes.size() ? moe_slot_bytes[size_t(mi)] : 0u;
                 const int cap = bank->slots(mi);
                 if (!sb || cap >= cfg.n_expert || !host_tier->has_layer(mi)) continue;
-                const size_t cb = host_tier->block_bytes(mi);
-                auto it = std::find(cls_sizes.begin(), cls_sizes.end(), cb);
-                int c_idx = -1;
-                if (it == cls_sizes.end()) {
-                    c_idx = int(cls_sizes.size());
-                    cls_sizes.push_back(cb);
-                    est_cls_rooms.push_back(want_chunks * host_tier->layer_total_per_chunk(mi));
-                } else {
-                    c_idx = int(it - cls_sizes.begin());
-                }
-                layer_cls[size_t(mi)] = c_idx;
                 layer_cold[size_t(mi)] = cfg.n_expert - cap;
+                layer_cls_ids[size_t(mi)] = host_tier->layer_class_ids(mi);
             }
-            const auto quotas = nemochonk_fair_cold_quotas(layer_cold, layer_cls, est_cls_rooms, 32);
+            const int nc = host_tier->classes();
+            std::vector<int> cls_rooms(size_t(nc), 0);
+            for (int ci = 0; ci < nc; ++ci) {
+                cls_rooms[size_t(ci)] = int(std::min<int64_t>(
+                    int64_t(want_chunks) * int64_t(host_tier->class_per_chunk(ci)),
+                    int64_t(std::numeric_limits<int>::max())));
+            }
+            const auto quotas = nemochonk_fair_cold_quotas_shared(layer_cold, layer_cls_ids, cls_rooms, 32);
 
             int cuda_dev = owner_dev;
             if (cuda_dev < 0) (void) cudaGetDevice(&cuda_dev);

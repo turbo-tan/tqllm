@@ -801,12 +801,12 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     }
     // Check per-size-class blocks inside one elastic chunk so no active layer class is ever empty.
     const double tier_class_ratio = any_layer_sized ? 1.05 : 1.0;
-    std::vector<int> class_per_chunk(local.size(), 0);
+    HostExpertTier::ChunkPack tier_pack{};
     if (tier_ok) {
-        class_per_chunk = HostExpertTier::class_blocks_for(
+        tier_pack = HostExpertTier::pack_chunk(
             slot_bytes, kDs41HostTierChunk, 0, {}, tier_class_ratio, 0, layer_sized);
         for (size_t ll = 0; ll < local.size(); ++ll) {
-            if (slot_bytes[ll] && class_per_chunk[ll] <= 0) { tier_ok = false; break; }
+            if (slot_bytes[ll] && tier_pack.per_layer[ll] <= 0) { tier_ok = false; break; }
         }
     }
     const size_t free_pre = device_free_bytes();
@@ -965,30 +965,26 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     int tier_cap_chunks = 0;
     if (tier_ok && host_tier_plan.elastic_chunks > 0) {
         const int cap_ch = any_layer_sized ? host_tier_plan.elastic_chunks : 0;
-        const auto weighted_per_chunk = HostExpertTier::class_blocks_for(
+        const auto wp = HostExpertTier::pack_chunk(
             layer_slot_bytes, host_tier_plan.chunk_bytes, cfg.n_experts, plan.slots,
             tier_class_ratio, cap_ch, layer_sized);
         bool ok = true;
         for (size_t ll = 0; ll < local.size(); ++ll) {
-            if (layer_slot_bytes[ll] && weighted_per_chunk[ll] <= 0) { ok = false; break; }
+            if (layer_slot_bytes[ll] && wp.per_layer[ll] <= 0) { ok = false; break; }
         }
-        if (ok) {
-            class_per_chunk = weighted_per_chunk;
-            use_deficit_class_weights = true;
-            tier_cap_chunks = cap_ch;
+        if (ok) { tier_pack = wp; use_deficit_class_weights = true; tier_cap_chunks = cap_ch; }
+        else if (host_tier_plan.chunk_bytes != kDs41HostTierChunk) {
+            tier_pack = HostExpertTier::pack_chunk(layer_slot_bytes, host_tier_plan.chunk_bytes, 0, {}, tier_class_ratio, 0, layer_sized);
         }
     }
-    const size_t total_blocks_per_chunk = tier_ok ? size_t(HostExpertTier::blocks_for(
-        layer_slot_bytes, host_tier_plan.chunk_bytes,
-        use_deficit_class_weights ? cfg.n_experts : 0,
-        use_deficit_class_weights ? plan.slots : std::vector<int>{},
-        tier_class_ratio, tier_cap_chunks, layer_sized)) : 0;
     host_tier_min_viable_chunks = tier_ok
-        ? ds41_host_tier_min_chunks(host_tier_min_blocks, total_blocks_per_chunk, layer_slot_bytes, class_per_chunk, min_class_blocks)
+        ? host_tier_min_chunks_for_classes(host_tier_min_blocks, size_t(tier_pack.total_blocks),
+                                           tier_pack.per_class, tier_pack.class_expert_counts, min_class_blocks)
         : std::numeric_limits<int>::max();
     const bool will_create_host_tier =
         any_partial && host_tier_plan.elastic_chunks >= host_tier_min_viable_chunks && host_tier_plan.elastic_chunks > 0;
-    if (will_create_host_tier && any_layer_sized) bank->set_compact_host_blocks(true);
+    if (will_create_host_tier && any_layer_sized)
+        for (size_t ll = 0; ll < local.size(); ++ll) if (layer_sized[ll]) bank->set_compact_host_blocks(int(ll), true);
     const int cpu_threads = HostTierCpuExec::default_threads();
     auto make_cpu_desc = [&](size_t ll) {
         const auto &pr = (*projs)[ll];
@@ -1130,7 +1126,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         auto load_fn = [load_part_fn, n_parts = part_plan.n_parts](int l, int expert, char *dst) {
             for (int pt = 0; pt < n_parts; ++pt) load_part_fn(l, expert, pt, dst);
         };
-        layer_tier_per_chunk = std::move(class_per_chunk);
+        layer_tier_per_chunk = std::move(tier_pack.per_layer);
         host_tier = std::make_unique<HostExpertTier>(
             int(local.size()), cfg.n_experts, layer_slot_bytes,
             nullptr, 0, std::move(load_fn), part_plan.readers,
