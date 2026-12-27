@@ -1165,11 +1165,11 @@ void topk16_big(const float * x, int len, int rows, float * vals, uint32_t * idx
 }
 
 void bf16_to_h(const __nv_bfloat16 * x, __half * y, int n, cudaStream_t s) {
-    bf16_to_h_k<<<(n + 255) / 256, 256, 0, s>>>(x, y, n);
+    tqllm_cuda::common::bf16_to_f16(x, y, int64_t(n), s);
 }
 
 void bf16_to_f32(const __nv_bfloat16 * x, float * y, int n, cudaStream_t s) {
-    bf16_to_f32_k<<<(n + 255) / 256, 256, 0, s>>>(x, y, n);
+    tqllm_cuda::common::bf16_to_f32(x, y, int64_t(n), s);
 }
 
 } // namespace tqllm_cuda

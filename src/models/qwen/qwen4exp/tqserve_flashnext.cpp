@@ -39,7 +39,7 @@ std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, cons
         a.unsupported_manifest = !o.loop_adapter.empty();
         if (const char * err = tqllm::flashnext::fitq_admission_error(a)) throw std::invalid_argument(err);
     }
-    FnConfig cfg; cfg.exact = o.exact; cfg.tree = o.tree; cfg.gdn_state_f16 = o.gdn_state_f16; cfg.native_mtp = o.native_mtp;
+    FnConfig cfg; cfg.exact = o.exact; cfg.exact_strict = o.exact_strict; cfg.tree = o.tree; cfg.gdn_state_f16 = o.gdn_state_f16; cfg.native_mtp = o.native_mtp;
     cfg.kv_unified = o.kv_unified; cfg.has_mmproj = o.has_mmproj;
     cfg.prompt_cache = o.prompt_cache; cfg.prompt_cache_set = o.prompt_cache_set; cfg.prompt_park = o.prompt_park; cfg.turn_fast = o.turn_fast; cfg.draft_history = o.draft_history;
     cfg.ablate = o.ablate; cfg.draft_model = o.draft_model; cfg.draft_keep_mtp = o.draft_keep_mtp; cfg.draft_vocab = o.draft_vocab; cfg.qsa_from = o.qsa_from; cfg.kv = flashnext_kv_option(o);
@@ -84,5 +84,5 @@ const bool registered_flashnext = (tqllm::register_engine({"flashnext", [](const
                                                                return p.extension() == ".tqfn" || tqllm::fitq::is_fitq_source(p) ||
                                                                       (p.extension() == ".gguf" && tqllm::gguf_architecture(p.string()) == "qwen4exp");
                                                            },
-                                                           &make_flashnext, /*exact_path*/ true, /*shared_context*/ true}), true);
+                                                           &make_flashnext, /*exact_path*/ true, /*shared_context*/ true, /*native_qsa*/ true}), true);
 }  // namespace

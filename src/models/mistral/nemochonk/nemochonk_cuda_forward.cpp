@@ -17,8 +17,20 @@
 namespace tqllm {
 using namespace tqllm_cuda;
 
+namespace {
+// Narrow BF16 control, DSA indexer, and MoE router projections (ssm_alpha/beta, indexer wk/proj/wq_b, router gate,
+// all <= 1024 rows up to Flash 422B) run fp_matvec across all n so reading (n > 8) and writing (n = 1) share identical
+// 10-bit FP16 activations and column-invariant FP32 accumulation instead of 7-bit BF16 cuBLAS Tensor Core rounding.
+constexpr int kNemoChonkBf16MatvecMaxRows = 1024;
+
+bool mat_uses_matvec(const Mat & m, int n) noexcept {
+    return m.fmt && !m.fmt->has_a8() &&
+           (n <= m.fmt->max_matvec_cols() || (m.type == GGML_BF16 && m.rows <= kNemoChonkBf16MatvecMaxRows));
+}
+}  // namespace
+
 bool NemoChonkCuda::mat_wants_half(const Mat & m, int n) const {
-    return m.fmt && !m.fmt->has_a8() && n <= m.fmt->max_matvec_cols() && size_t(n) * size_t(m.cols) <= input_half_elems;
+    return mat_uses_matvec(m, n) && size_t(n) * size_t(m.cols) <= input_half_elems;
 }
 
 bool NemoChonkCuda::prepare_shared_a8(const Mat & anchor, const float * x_f32, int n, A8Act & out) {
@@ -54,6 +66,7 @@ void NemoChonkCuda::project_moe_pre(const NemoChonkLayer & w, const float * x_in
         return;
     }
     const bool both_bf16 = allow_bf16_reuse && w.router.type == GGML_BF16 && w.latent_down.type == GGML_BF16 &&
+                           !mat_uses_matvec(w.router, n) && !mat_uses_matvec(w.latent_down, n) &&
                            input_bf16 && size_t(n) * size_t(cfg.hidden) <= input_half_elems;
     A8Act pre_a8{};
     const A8Act * sa = (w.moe_pre_a8_share && prepare_shared_a8(w.router, x_in, n, pre_a8)) ? &pre_a8 : nullptr;
@@ -130,7 +143,7 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
         }
     };
 
-    if (n <= w.fmt->max_matvec_cols() && need <= input_half_elems) {
+    if (mat_wants_half(w, n)) {
         w.fmt->matvec_f32(w, ensure_half(), output, n, s());
         return;
     }

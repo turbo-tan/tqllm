@@ -1,6 +1,7 @@
 #include "nemochonk_kernels.cuh"
 #include "common.cuh"
 #include "common_kernels.cuh"
+#include "radix_topk.cuh"
 #include "device_caps.hpp"
 
 #include <cmath>
@@ -11,6 +12,9 @@
 namespace tqllm::nemochonk_cuda {
 namespace {
 
+using tqllm_cuda::common::float_to_sortable_u32;
+using tqllm_cuda::common::radix_compact_threshold_256;
+using tqllm_cuda::common::radix_find_bin_256;
 using tqllm_cuda::common::warp_sum;
 
 void check_attn_launch(const char * what) {
@@ -19,60 +23,6 @@ void check_attn_launch(const char * what) {
 }
 
 constexpr float kNegInf = -3.402823466e+38f;
-
-__device__ __forceinline__ uint32_t float_to_order_key(float f) {
-    if (isnan(f)) return 0u;  // sort NaN lowest so it never displaces finite scores
-    if (f == 0.0f) f = 0.0f;  // canonicalize -0.0f -> +0.0f
-    const uint32_t u = __float_as_uint(f);
-    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-}
-
-// Exclusive prefix sum over 256 threads of arbitrary uint32_t values; returns block total.
-__device__ __forceinline__ uint32_t block_excl_scan_256_u32(uint32_t v, uint32_t * warp_tot, uint32_t & excl) {
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    uint32_t x = v;
-#pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const uint32_t n = __shfl_up_sync(0xffffffffu, x, off);
-        if (lane >= off) x += n;
-    }
-    if (lane == 31) warp_tot[warp] = x;
-    __syncthreads();
-    if (warp == 0) {
-        uint32_t wt = (lane < 8) ? warp_tot[lane] : 0u;
-#pragma unroll
-        for (int off = 1; off < 8; off <<= 1) {
-            const uint32_t n = __shfl_up_sync(0xffffffffu, wt, off);
-            if (lane >= off) wt += n;
-        }
-        if (lane < 8) warp_tot[lane] = wt;
-    }
-    __syncthreads();
-    const uint32_t warp_off = (warp > 0) ? warp_tot[warp - 1] : 0u;
-    excl = warp_off + (x - v);
-    return warp_tot[7];
-}
-
-// Fast 1-bit exclusive prefix sum over 256 threads via __ballot_sync + __popc (2 syncthreads, 0 loops).
-__device__ __forceinline__ uint32_t block_excl_scan_256_bit(int bit, uint32_t * warp_tot, uint32_t & excl) {
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const uint32_t mask = __ballot_sync(0xffffffffu, bit != 0);
-    const uint32_t lane_excl = uint32_t(__popc(mask & ((1u << lane) - 1u)));
-    if (lane == 31) warp_tot[warp] = uint32_t(__popc(mask));
-    __syncthreads();
-    uint32_t warp_off = 0u;
-    uint32_t total = 0u;
-#pragma unroll
-    for (int w = 0; w < 8; ++w) {
-        if (w < warp) warp_off += warp_tot[w];
-        total += warp_tot[w];
-    }
-    __syncthreads();
-    excl = warp_off + lane_excl;
-    return total;
-}
 
 __global__ void dsa_kv_write_k(const float * __restrict__ k_in, const float * __restrict__ v_in,
                                const float * __restrict__ ik_in,
@@ -866,38 +816,98 @@ __global__ void dsa_indexer_scores_generic_k(const float * __restrict__ iq, cons
     if (lane == 0) scores_buf[size_t(t) * size_t(seq_len) + size_t(j)] = total;
 }
 
-// Helper: find chosen bucket & update (prefix_val, rem_k) from a 1024- or 2048-bin histogram across 256 threads.
 template <int kShift, int kNbins>
 __device__ __forceinline__ void radix_reduce_bins_256(const uint32_t * __restrict__ hist,
                                                       uint32_t cur_pref, uint32_t cur_rem,
                                                       uint32_t * warp_tot,
                                                       uint32_t & out_pref, uint32_t & out_rem) {
-    constexpr int kBinsPerThread = kNbins / 256;
-    const int tx = threadIdx.x;
-    const int b_hi = kNbins - 1 - tx * kBinsPerThread;
-
-    uint32_t my_sum = 0u;
-#pragma unroll
-    for (int i = 0; i < kBinsPerThread; ++i) my_sum += hist[b_hi - i];
-
-    uint32_t excl = 0u;
-    (void)block_excl_scan_256_u32(my_sum, warp_tot, excl);
-    const uint32_t incl = excl + my_sum;
-
-    if (excl < cur_rem && cur_rem <= incl) {
-        uint32_t acc = excl;
-#pragma unroll
-        for (int i = 0; i < kBinsPerThread; ++i) {
-            const int b = b_hi - i;
-            const uint32_t c = hist[b];
-            if (acc + c >= cur_rem) {
-                out_pref = cur_pref | (uint32_t(b) << kShift);
-                out_rem = cur_rem - acc;
-                break;
-            }
-            acc += c;
-        }
+    int b = 0;
+    uint32_t before = 0u, count = 0u;
+    if (radix_find_bin_256<kNbins>(hist, cur_rem, warp_tot, b, before, count)) {
+        out_pref = cur_pref | (uint32_t(b) << kShift);
+        out_rem = cur_rem - before;
     }
+}
+
+// 1-block 3-pass (11, 11, 10)-bit MSB radix threshold finder on 256 threads (hist2048 has >= 2048 entries).
+template <class KeyFn>
+__device__ __forceinline__ void radix_topk_threshold_11_11_10_256(int n, int top_k,
+                                                                  uint32_t * hist2048, uint32_t * warp_tot,
+                                                                  uint32_t & s_pref, uint32_t & s_rem,
+                                                                  KeyFn key_fn) {
+    const int tx = int(threadIdx.x);
+    if (tx == 0) {
+        s_pref = 0u;
+        s_rem = uint32_t(top_k);
+    }
+    __syncthreads();
+
+    for (int i = tx; i < 2048; i += 256) hist2048[i] = 0u;
+    __syncthreads();
+    for (int j = tx; j < n; j += 256) {
+        const uint32_t key = key_fn(j);
+        atomicAdd(&hist2048[(key >> 21) & 0x7ffu], 1u);
+    }
+    __syncthreads();
+    radix_reduce_bins_256<21, 2048>(hist2048, 0u, uint32_t(top_k), warp_tot, s_pref, s_rem);
+    __syncthreads();
+
+    for (int i = tx; i < 2048; i += 256) hist2048[i] = 0u;
+    __syncthreads();
+    {
+        const uint32_t cur_pref = s_pref;
+        for (int j = tx; j < n; j += 256) {
+            const uint32_t key = key_fn(j);
+            if ((key & 0xffe00000u) == cur_pref) atomicAdd(&hist2048[(key >> 10) & 0x7ffu], 1u);
+        }
+        __syncthreads();
+        radix_reduce_bins_256<10, 2048>(hist2048, cur_pref, s_rem, warp_tot, s_pref, s_rem);
+        __syncthreads();
+    }
+
+    for (int i = tx; i < 1024; i += 256) hist2048[i] = 0u;
+    __syncthreads();
+    {
+        const uint32_t cur_pref = s_pref;
+        for (int j = tx; j < n; j += 256) {
+            const uint32_t key = key_fn(j);
+            if ((key & 0xfffffc00u) == cur_pref) atomicAdd(&hist2048[key & 0x3ffu], 1u);
+        }
+        __syncthreads();
+        radix_reduce_bins_256<0, 1024>(hist2048, cur_pref, s_rem, warp_tot, s_pref, s_rem);
+        __syncthreads();
+    }
+}
+
+// Complete 1-block 3-pass (11, 11, 10)-bit radix top-K + ascending-index selection for float scores (256 threads).
+__device__ __forceinline__ void radix_select_topk_1b_256(const float * __restrict__ sc,
+                                                         int valid, int top_k,
+                                                         int * __restrict__ out_row,
+                                                         uint32_t * hist2048, uint32_t * warp_tot,
+                                                         uint32_t & s_pref, uint32_t & s_rem) {
+    if (top_k <= 0) return;
+    const int tx = int(threadIdx.x);
+    if (valid <= top_k) {
+        for (int i = tx; i < top_k; i += 256) out_row[i] = (i < valid) ? i : -1;
+        return;
+    }
+    struct FloatKey {
+        const float * p;
+        __device__ __forceinline__ uint32_t operator()(int j) const { return float_to_sortable_u32<true>(p[j]); }
+        __device__ __forceinline__ uint32_t operator()(int j, bool &, int &) const {
+            return float_to_sortable_u32<true>(p[j]);
+        }
+    };
+    struct RowEmit {
+        int * out;
+        int cap;
+        __device__ __forceinline__ void operator()(uint32_t dst, int j) const {
+            if (int(dst) < cap) out[dst] = j;
+        }
+    };
+    const FloatKey kf{sc};
+    radix_topk_threshold_11_11_10_256(valid, top_k, hist2048, warp_tot, s_pref, s_rem, kf);
+    radix_compact_threshold_256(0, valid, s_pref, s_rem, warp_tot, kf, RowEmit{out_row, top_k});
 }
 
 // Fast single-block 3-pass (11, 11, 10)-bit radix threshold + single-pass warp-ballot compaction.
@@ -906,87 +916,15 @@ __global__ void __launch_bounds__(256) dsa_select_topk_1b_k(const float * __rest
                                                             int * __restrict__ topk_ids,
                                                             int pos, int seq_len, int top_k,
                                                             const int * __restrict__ d_pos) {
-    const int t = blockIdx.x;
-    const int tx = threadIdx.x;  // 0..255
-    const int valid = (d_pos ? *d_pos : pos) + t + 1;
-    int * out_row = topk_ids + size_t(t) * size_t(top_k);
-
-    if (valid <= top_k) {
-        for (int i = tx; i < top_k; i += 256) out_row[i] = (i < valid) ? i : -1;
-        return;
-    }
-
-    const float * sc = scores_buf + size_t(t) * size_t(seq_len);
     __shared__ uint32_t hist[2048];
     __shared__ uint32_t warp_tot[8];
     __shared__ uint32_t s_pref;
     __shared__ uint32_t s_rem;
-
-    if (tx == 0) {
-        s_pref = 0u;
-        s_rem = uint32_t(top_k);
-    }
-    __syncthreads();
-
-    // Pass 0: top 11 bits (shift 21, 2048 bins)
-    for (int i = tx; i < 2048; i += 256) hist[i] = 0u;
-    __syncthreads();
-    for (int j = tx; j < valid; j += 256) {
-        const uint32_t key = float_to_order_key(sc[j]);
-        atomicAdd(&hist[(key >> 21) & 0x7ffu], 1u);
-    }
-    __syncthreads();
-    radix_reduce_bins_256<21, 2048>(hist, 0u, uint32_t(top_k), warp_tot, s_pref, s_rem);
-    __syncthreads();
-
-    // Pass 1: middle 11 bits (shift 10, 2048 bins)
-    for (int i = tx; i < 2048; i += 256) hist[i] = 0u;
-    __syncthreads();
-    {
-        const uint32_t cur_pref = s_pref;
-        for (int j = tx; j < valid; j += 256) {
-            const uint32_t key = float_to_order_key(sc[j]);
-            if ((key & 0xffe00000u) == cur_pref) atomicAdd(&hist[(key >> 10) & 0x7ffu], 1u);
-        }
-        __syncthreads();
-        radix_reduce_bins_256<10, 2048>(hist, cur_pref, s_rem, warp_tot, s_pref, s_rem);
-        __syncthreads();
-    }
-
-    // Pass 2: low 10 bits (shift 0, 1024 bins)
-    for (int i = tx; i < 1024; i += 256) hist[i] = 0u;
-    __syncthreads();
-    {
-        const uint32_t cur_pref = s_pref;
-        for (int j = tx; j < valid; j += 256) {
-            const uint32_t key = float_to_order_key(sc[j]);
-            if ((key & 0xfffffc00u) == cur_pref) atomicAdd(&hist[key & 0x3ffu], 1u);
-        }
-        __syncthreads();
-        radix_reduce_bins_256<0, 1024>(hist, cur_pref, s_rem, warp_tot, s_pref, s_rem);
-        __syncthreads();
-    }
-
-    const uint32_t thresh = s_pref;
-    const uint32_t eq_take = s_rem;
-    uint32_t eq_seen = 0u;
-    uint32_t out_written = 0u;
-
-    for (int base = 0; base < valid; base += 256) {
-        const int j = base + tx;
-        const bool in_range = (j < valid);
-        const uint32_t key = in_range ? float_to_order_key(sc[j]) : 0u;
-        const int is_gt = (in_range && key > thresh) ? 1 : 0;
-        const int is_eq = (in_range && key == thresh) ? 1 : 0;
-        uint32_t eq_off = 0u;
-        const uint32_t blk_eq = block_excl_scan_256_bit(is_eq, warp_tot, eq_off);
-        const int take = (is_gt || (is_eq && (eq_seen + eq_off < eq_take))) ? 1 : 0;
-        uint32_t out_off = 0u;
-        const uint32_t blk_take = block_excl_scan_256_bit(take, warp_tot, out_off);
-        if (take && int(out_written + out_off) < top_k) out_row[out_written + out_off] = j;
-        eq_seen += blk_eq;
-        out_written += blk_take;
-    }
+    const int t = blockIdx.x;
+    const int valid = (d_pos ? *d_pos : pos) + t + 1;
+    radix_select_topk_1b_256(scores_buf + size_t(t) * size_t(seq_len),
+                             valid, top_k, topk_ids + size_t(t) * size_t(top_k),
+                             hist, warp_tot, s_pref, s_rem);
 }
 
 // ---- Multi-block parallel 3-pass (11, 11, 10)-bit radix top-K for long contexts (seq_len > 16384) ----
@@ -1029,7 +967,7 @@ __global__ void __launch_bounds__(256) dsa_topk_mb_hist_k(const float * __restri
 
     const float * sc = scores_buf + size_t(t) * size_t(seq_len);
     for (int j = b_lo + tx; j < b_hi; j += 256) {
-        const uint32_t key = float_to_order_key(sc[j]);
+        const uint32_t key = float_to_sortable_u32<true>(sc[j]);
         if constexpr (kPass == 0) {
             atomicAdd(&sh_hist[(key >> kShift) & kBinMask], 1u);
         } else {
@@ -1087,7 +1025,7 @@ __global__ void __launch_bounds__(256) dsa_topk_mb_count_k(const float * __restr
 
     uint32_t gt_c = 0u, eq_c = 0u;
     for (int j = b_lo + tx; j < b_hi; j += 256) {
-        const uint32_t key = float_to_order_key(sc[j]);
+        const uint32_t key = float_to_sortable_u32<true>(sc[j]);
         if (key > thresh) ++gt_c;
         else if (key == thresh) ++eq_c;
     }
@@ -1146,7 +1084,6 @@ __global__ void __launch_bounds__(256) dsa_topk_mb_scatter_k(const float * __res
                                                              const int * __restrict__ d_pos) {
     const int b = blockIdx.x;
     const int t = blockIdx.y;
-    const int tx = threadIdx.x;
     const int valid = (d_pos ? *d_pos : pos) + t + 1;
     const int chunk_sz = (valid + kDsaTopkBlocks - 1) / kDsaTopkBlocks;
     const int b_lo = b * chunk_sz;
@@ -1165,26 +1102,13 @@ __global__ void __launch_bounds__(256) dsa_topk_mb_scatter_k(const float * __res
     int * out_row = topk_ids + size_t(t) * size_t(top_k);
     __shared__ uint32_t warp_tot[8];
 
-    uint32_t eq_local = 0u;
-    uint32_t out_local = 0u;
-    for (int off = b_lo; off < b_hi; off += 256) {
-        const int j = off + tx;
-        const bool in_range = (j < b_hi);
-        const uint32_t key = in_range ? float_to_order_key(sc[j]) : 0u;
-        const int is_gt = (in_range && key > thresh) ? 1 : 0;
-        const int is_eq = (in_range && key == thresh) ? 1 : 0;
-        uint32_t eq_off = 0u;
-        const uint32_t blk_eq = block_excl_scan_256_bit(is_eq, warp_tot, eq_off);
-        const int take = (is_gt || (is_eq && (eq_local + eq_off < eq_rem))) ? 1 : 0;
-        uint32_t out_off = 0u;
-        const uint32_t blk_take = block_excl_scan_256_bit(take, warp_tot, out_off);
-        if (take) {
-            const uint32_t dst = out_base + out_local + out_off;
+    radix_compact_threshold_256(
+        b_lo, b_hi, thresh, eq_rem, warp_tot,
+        [&](int j, bool &, int &) -> uint32_t { return float_to_sortable_u32<true>(sc[j]); },
+        [&](uint32_t local_off, int j) {
+            const uint32_t dst = out_base + local_off;
             if (int(dst) < top_k) out_row[dst] = j;
-        }
-        eq_local += blk_eq;
-        out_local += blk_take;
-    }
+        });
 }
 
 template <bool kSparse>

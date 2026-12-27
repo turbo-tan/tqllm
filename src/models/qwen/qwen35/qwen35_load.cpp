@@ -525,6 +525,9 @@ void Qwen35Engine::qsa_setup() {
     }
     qsa.mass_left = kvf->compressed() ? 0 : tqllm::debug_int("qsa_mass");  // the report reads BF16 keys
     qsa.on = true;
+    if (opt.exact_strict)
+        throw std::invalid_argument("--exact strict refused sparse QSA attention (rows past " + std::to_string(qsa.from) +
+                                    " keys would attend sparsely; pass --qsa-from off to keep attention dense, or use --exact on / --exact off)");
     if (opt.exact)
         std::fprintf(stderr, "tqllm: WARN: --exact on with a QSA file: rows past %d keys attend sparsely, so the text differs from dense "
                      "attention (spec output still equals plain decoding); --qsa-from off keeps attention dense\n", qsa.from);
