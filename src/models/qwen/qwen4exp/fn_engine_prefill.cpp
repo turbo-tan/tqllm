@@ -363,14 +363,9 @@ void FlashNextEngine::attach_images(DecodeModel & m, SlotState::PendingImages & 
 bool FlashNextEngine::restore_mtp_bank() {
     auto * mc = f_.mtp_cache.get();
     if (!mc || !f_.mtp_bank_bytes) return false;
-    const int L = f_.cp->config.layers;
-    if (mc->bank_ready(L) || !mc->has_layout(L)) return false;
-    if (!reclaim_host_gathers_for_mtp(*f_.cp, f_.mtp_bank_bytes)) return false;
-    std::vector<int> ids(size_t(std::min(mc->plan_slots(L), mc->experts())));
-    for (size_t e = 0; e < ids.size(); ++e) ids[e] = int(e);
-    (void) mc->prepare(L, ids); mc->wait_misses(); ck(cudaDeviceSynchronize());
-    ++f_.cp->rt.bank_epoch;
-    return true;
+    const size_t spare = tqllm::flashnext::lent_refill_keep_bytes(
+        f_.cp->run.small_card, slots_.size(), f_.slots, f_.cp->config.experts, bool(f_.drafter));
+    return restore_mtp_bank_checked(*f_.cp, *mc, f_.cp->config.layers, f_.mtp_bank_bytes, spare);
 }
 
 bool FlashNextEngine::abort_prefill(tqllm::TpComm * agreed_split) {
@@ -986,8 +981,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         t.chunk = arena_chunk; t.sub = std::min(f_.cp->run.tune.sub, block);
         const bool uses_qsa = P0 + plan_T > sparse_from_plan;
         const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
-        const bool gather_ready = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
-        const size_t gather_bytes = tqllm::flashnext::plan_counts_gathers(kv_host, uses_qsa, size_t(plan_cap), kv_keep, gather_ready, plan_grid) ? tqllm::flashnext::qsa_gather_plan_bytes(attn, gather_rb, tqllm::flashnext::kQsaGatherCacheRows, plan_cap + 8) : 0;
+        const size_t gather_bytes = planned_host_gather_bytes(checkpoint, kv_host, uses_qsa, plan_cap, kv_keep, plan_grid, attn, gather_rb);
         t.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, attn, checkpoint.attention_kvheads, checkpoint.attention_dim,
                                                        c.index_dim, 4, 2048, f_.mem_shape.kv_pos_bytes, uses_qsa, kv_dev_rows) + gather_bytes;
         // the QSA score scratch holds one block of queries when the prompt enters QSA; shorter prompts never allocate it
@@ -1268,8 +1262,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 tn.arena_bytes = score_elem == 0 ? tqllm::prefill_arena_req(f_.arena_prefill, std::max(256, n), 0, checkpoint.attention_heads,
                                                                             size_t(64) << 20, false) : areq;
                 const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
-                const bool gather_ready = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
-                const size_t gather_bytes = tqllm::flashnext::plan_counts_gathers(kv_host, qsa_active, size_t(plan_cap), kv_keep, gather_ready) ? tqllm::flashnext::qsa_gather_plan_bytes(attn, gather_rb, tqllm::flashnext::kQsaGatherCacheRows, plan_cap + 8) : 0;
+                const size_t gather_bytes = planned_host_gather_bytes(checkpoint, kv_host, qsa_active, plan_cap, kv_keep, false, attn, gather_rb);
                 tn.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, unalloc_attn, checkpoint.attention_kvheads,
                                                                 checkpoint.attention_dim, c.index_dim, 4, 2048,
                                                                 f_.mem_shape.kv_pos_bytes, qsa_active, kv_dev_rows) + host_kv_back + gather_bytes;

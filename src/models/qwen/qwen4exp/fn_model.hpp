@@ -194,7 +194,7 @@ struct DecodeModel {
         std::vector<size_t> layers;
         for (size_t l = 0; l <= att.size(); ++l)
             if (auto & a = l < att.size() ? att[l] : mtp_att; a.k && a.v && a.k->vmm && (a.k->any_host() || a.v->any_host())) layers.push_back(l);
-        tqllm::flashnext::kv_gathers_after_prompt(host_gather_oom_epoch(), moved_mid_prompt, layers, [&](size_t l) { make_host_gather(cp, int(l)); });
+        tqllm::flashnext::kv_gathers_after_prompt(host_gather_oom(), moved_mid_prompt, layers, [&](size_t l) { make_host_gather(cp, int(l)); });
     }
     size_t kv_device_bytes() const {
         size_t total = 0;
