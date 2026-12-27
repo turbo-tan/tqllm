@@ -137,15 +137,16 @@ void run_prefill_attn_kv_only(Ds41Cuda &e, const Ds41Layer &w, int l, int local_
                               const Ds41AttnLayerCache *layer_cache = nullptr);
 void run_prefill_float_moe_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int wpos, int n, Ds41PrefillWork &pf);
 void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int n, int attn_chunk,
-                                        Ds41PrefillWork &pf);
+                                        Ds41PrefillWork &pf, const A8Act *shared_a8 = nullptr);
 void run_prefill_shared_expert_whole(Ds41Cuda &e, const Ds41Layer &w, int l, int total,
-                                     const __half *whole_xh, float *whole_y, Ds41PrefillWork &pf);
+                                     const __half *whole_xh, float *whole_y, Ds41PrefillWork &pf,
+                                     const A8Act *shared_a8 = nullptr);
 bool ds41_want_prefill_cpu_lane(const Ds41Cuda &e, int local_layer, int n_tokens, bool allow_cpu_lane,
                                 bool layer_borrowed);
 void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, int n_tokens, uint32_t cached,
                                  bool allow_cpu_lane, const int *routed_ids, const __half *src_xh,
                                  __nv_bfloat16 *down_b_dst, float *y_dst, const float *weights_dst,
                                  Ds41PrefillWork &pf, Ds41PrefillBorrow &borrow, Ds41CancelGate &gate,
-                                 bool &xh_d2h_pending);
+                                 bool &xh_d2h_pending, const A8Act *shared_a8 = nullptr);
 
 }  // namespace tqllm

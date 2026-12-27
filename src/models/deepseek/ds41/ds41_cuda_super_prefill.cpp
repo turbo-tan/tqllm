@@ -114,7 +114,7 @@ bool uniform_quant_oa(const Ds41Layer &lw, const Ds41Config &cfg) {
     const int gw = cfg.n_heads * cfg.head_dim / cfg.o_groups, gr = cfg.o_lora_rank;
     for (int g = 0; g < cfg.o_groups; ++g) {
         const Mat &gm = lw.oa.groups[size_t(g)];
-        if (!gm.fmt || gm.rows != gr || gm.cols != gw) return false;
+        if (!gm.fmt || gm.fmt->has_a8() || gm.rows != gr || gm.cols != gw) return false;
     }
     return true;
 }
@@ -150,10 +150,10 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
     size_t unbuilt_bytes = 0, max_temp_bank = 0;
     for (size_t l = 0; l < local.size(); ++l) {
         if (!layer_slot_bytes[l] || !layer_planned_slots[l]) continue;
-        planned_bytes[l] = layer_slot_bytes[l] * size_t(layer_planned_slots[l]) + kExpertBankMaxPadding;
+        planned_bytes[l] = planned_bank_bytes_for(l, layer_planned_slots[l]) + kExpertBankMaxPadding;
         if (!bank->bank_ready(int(l))) unbuilt_bytes += planned_bytes[l];
         const int temp_slots = std::min(layer_planned_slots[l], temp_bank_slots());
-        max_temp_bank = std::max(max_temp_bank, layer_slot_bytes[l] * size_t(temp_slots) + kExpertBankMaxPadding);
+        max_temp_bank = std::max(max_temp_bank, planned_bank_bytes_for(l, temp_slots) + kExpertBankMaxPadding);
     }
     const size_t free_now = device_free_bytes();
     const size_t effective_free = free_now > unbuilt_bytes ? free_now - unbuilt_bytes : 0;
@@ -247,7 +247,7 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                                        : 0u;
     size_t max_layer_dq_bytes = 0;
     auto mat_layer_dq_bytes = [&](const Mat &m) -> size_t {
-        if (!m.fmt) return 0u;
+        if (!m.fmt || m.fmt->has_a8()) return 0u;
         if (dense_i8_eligible(m)) {
             return ds41_align256(size_t(m.rows) * size_t(m.cols)) +
                    ds41_align256(size_t(m.rows) * sizeof(float));
@@ -287,6 +287,14 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
     const bool fit_cand_vram =
         cand_vram_bytes > 0 && head_avail >= extra_vram_ask + cand_vram_bytes + kDs41AllocSlack;
     if (fit_cand_vram) extra_vram_ask += cand_vram_bytes;
+    const bool any_moe_a8_shared = a8_exp_fmt && std::any_of(moe_a8_in_desc.begin(), moe_a8_in_desc.end(),
+                                                             [](const Mat &m) { return m.meta != nullptr; });
+    const size_t whole_a8_bytes = (plan.super_cap > win_cap && any_moe_a8_shared)
+                                      ? ds41_align256(a8_exp_fmt->a8_act_bytes(cfg.hidden, plan.super_cap))
+                                      : 0u;
+    const bool fit_whole_a8 =
+        whole_a8_bytes > 0 && head_avail >= extra_vram_ask + whole_a8_bytes + kDs41AllocSlack;
+    if (fit_whole_a8) extra_vram_ask += whole_a8_bytes;
 
     if (plan.super_cap > win_cap) {
         const Ds41SuperStateLayout planned_lay{plan.h_in_vram, plan.h_in_vram || fit_pipe_dev,
@@ -392,6 +400,13 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                 sp->cand_in_vram = false;
                 sp->cand_bits_stride = 0;
                 sp->dev_cand_bits = nullptr;
+            }
+        }
+        if (alloc_ok && fit_whole_a8) {
+            uint8_t *a8_p = nullptr;
+            if (try_dev(a8_p, whole_a8_bytes)) {
+                sp->whole_a8_buf = a8_p;
+                sp->whole_a8_bytes = whole_a8_bytes;
             }
         }
         if (alloc_ok) {
@@ -968,7 +983,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 }
                 const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
                 const size_t cap = ds41_plan_super_admit_cap(miss.size(), rem_gpu_ms, disk_gbps,
-                                                             host_tier->layer_bytes(local_layer), local_ranks);
+                                                             mean_layer_slot_bytes(size_t(local_layer)), local_ranks);
                 if (cap == 0u) return;
                 std::partial_sort(miss.begin(), miss.begin() + ptrdiff_t(cap), miss.end(),
                                   [](const auto &a, const auto &b) {
@@ -998,7 +1013,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 Ds41Prof::Clock::time_point t_dq = prof.on ? Ds41Prof::Clock::now() : Ds41Prof::Clock::time_point{};
                 Ds41SlabBump layer_slab{sp.layer_dq, sp.layer_dq_bytes, 0};
                 auto dequant_cached = [&](const Mat &m, const __half *&dst_h, Ds41I8Mat &dst_i8) {
-                    if (!m.fmt) return;
+                    if (!m.fmt || m.fmt->has_a8()) return;
                     if (dense_i8_eligible(m)) {
                         dst_i8 = layer_slab.try_dequant_i8(*this, m);
                         if (dst_i8) return;
@@ -1043,6 +1058,14 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                     dequant_cached(w.kv.mat, attn_layer_cache.kv_dq, attn_layer_cache.kv_i8);
                 }
                 sub_tick(sub_prof.attn_dq_ms, t_dq);
+            }
+
+            A8Act layer_whole_a8{};
+            if (layer_banked && sp.whole_a8_buf && size_t(local_layer) < moe_a8_in_desc.size() &&
+                moe_a8_in_desc[size_t(local_layer)].meta && total > 0) {
+                const Mat &desc = moe_a8_in_desc[size_t(local_layer)];
+                const size_t sb = desc.fmt->a8_act_bytes(H, total);
+                if (sb > 0 && sb <= sp.whole_a8_bytes) layer_whole_a8 = desc.fmt->a8_act_view(sp.whole_a8_buf, H, total);
             }
 
             for (int wi = first_wi; wi < M; ++wi) {
@@ -1224,6 +1247,10 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 } else {
                     __half *ffn_xh = sp.whole_xh + size_t(out_woff) * size_t(H);
                     prepare_into(w.ffn, pf.h, pf.pre, pf.y, pf.mix, pf.post, pf.comb, out_nw, false, ffn_xh, pf.h_ss);
+                    if (layer_whole_a8.q) {
+                        const Mat &desc = moe_a8_in_desc[size_t(local_layer)];
+                        desc.fmt->act_a8(desc, pf.y, out_nw, H, desc.fmt->a8_act_slice(layer_whole_a8, H, out_woff), s());
+                    }
                     project_with_half_in(w.router.mat, pf.y, ffn_xh, pf.route_scores, out_nw);
                     moe_common::route_sqrt_softplus(pf.route_scores, w.router_bias, pf.ids,
                                                     sp.whole_weights + size_t(out_woff) * size_t(K), E, K,
@@ -1243,11 +1270,17 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 if (wi == admit_trigger_wi) kick_admit();
             }
 
+            A8Act moe_shared_a8{};
+            if (layer_banked && n_moe > 0 && layer_whole_a8.q) {
+                const Mat &desc = moe_a8_in_desc[size_t(local_layer)];
+                moe_shared_a8 = desc.fmt->a8_act_slice(layer_whole_a8, H, l_out_off);
+            }
             if (layer_banked && n_moe > 0) {
                 Ds41Prof::Clock::time_point t_sh = prof.on ? Ds41Prof::Clock::now() : Ds41Prof::Clock::time_point{};
                 if (cfg.n_expert_shared) {
                     run_prefill_shared_expert_whole(*this, w, l, n_moe, sp.whole_xh + size_t(l_out_off) * size_t(H),
-                                                    sp.whole_y + size_t(l_out_off) * size_t(H), pf);
+                                                    sp.whole_y + size_t(l_out_off) * size_t(H), pf,
+                                                    moe_shared_a8.q ? &moe_shared_a8 : nullptr);
                 } else if (!sp.use_down_b) {
                     ds41_check(cudaMemsetAsync(sp.whole_y + size_t(l_out_off) * size_t(H), 0,
                                                size_t(n_moe) * size_t(H) * sizeof(float), s()),
@@ -1279,7 +1312,8 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                                           : nullptr,
                                             sp.whole_y + size_t(l_out_off) * size_t(H),
                                             sp.whole_weights + size_t(l_out_off) * size_t(K),
-                                            pf, borrow, gate, unused_xh_pending);
+                                            pf, borrow, gate, unused_xh_pending,
+                                            moe_shared_a8.q ? &moe_shared_a8 : nullptr);
                 sub_tick(sub_prof.routed_moe_ms, t_moe);
                 pending_ffn_post = true;
             } else {
@@ -1322,7 +1356,8 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         if (hi == cfg.n_layer && do_sample) {
             load_state(total - 1, 1, /*use_pipe=*/false, M - 1);
             ds41_hc_pre(pf.h, pf.pre, x, hc, H, 1, s());
-            const bool head_half = head.mat.fmt && 1 <= head.mat.fmt->max_matvec_cols() &&
+            const bool head_half = head.mat.fmt && !head.mat.fmt->has_a8() &&
+                                   1 <= head.mat.fmt->max_matvec_cols() &&
                                    size_t(H) <= input_half_elems;
             common::rmsnorm(x, final_norm, x, head_half ? input_half : nullptr, H, cfg.rms_eps, s());
             if (head_half) project_half(head.mat, x, input_half, scores);

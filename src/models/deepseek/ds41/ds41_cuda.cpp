@@ -375,12 +375,14 @@ BankOwner &Ds41Cuda::banks() {
         ops.loan.free_bytes = [] { return device_free_bytes(); };
         ops.loan.remember = [this](int l) { return size_t(std::max(0, bank->slots(l))); };
         ops.loan.refill = [this](int l, const std::vector<int> &hot) {
-            const size_t sb = (l >= 0 && size_t(l) < layer_slot_bytes.size()) ? layer_slot_bytes[size_t(l)] : 0u;
             const int ps = (l >= 0 && size_t(l) < layer_planned_slots.size() && layer_planned_slots[size_t(l)] > 0)
                                ? layer_planned_slots[size_t(l)]
                                : ((l >= 0 && l < bank->layers()) ? bank->slots(l) : 0);
             if (ps <= 0) return BankReturn::Forget;
-            if (!can_refill_lent_bank(device_free_bytes(), sb, ps, kDs41BorrowSpare)) return BankReturn::Later;
+            const size_t bb = l >= 0 ? planned_bank_bytes_for(size_t(l), ps) : 0u;
+            if (bb ? !can_refill_lent_bytes(device_free_bytes(), bb, kDs41BorrowSpare)
+                   : !can_refill_lent_bank(device_free_bytes(), 0u, ps, kDs41BorrowSpare))
+                return BankReturn::Later;
             seed_refill(l, hot);
             return BankReturn::Loaded;
         };
@@ -915,10 +917,15 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     auto & async_promote = sc.async_promote;
     async_promote.clear();
     float async_promote_gain = 0.0f;
-    const auto promote = bank->plan_cpu_lane_promotions(
+    auto promote = bank->plan_cpu_lane_promotions(
         local_layer, miss_asg_ids, n, defer_heat, /*has_gpu_hits=*/n_vram_hit > 0, max_promote,
         /*require_in_tier=*/bank->host_tier() != nullptr, &async_promote, &async_promote_gain,
         /*require_empty_in_tier=*/host_tier_ram_only_refill());
+    if (!promote.empty()) {
+        std::vector<int> cand = hit_uniq;
+        cand.insert(cand.end(), promote.begin(), promote.end());
+        if (!bank->fits_together(local_layer, cand)) promote.clear();
+    }
     auto is_promoted = [&](int id) {
         return std::find(promote.begin(), promote.end(), id) != promote.end();
     };
@@ -951,6 +958,8 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     }
 
     // 1) Launch GPU VRAM hits + any async promotion DMA FIRST so they overlap with CPU execution.
+    const A8Act pre_sa = (!is_prefill_chunk && cfg.n_expert_shared) ? pre_shared_moe_a8(local_layer, n) : A8Act{};
+    const A8Act *pre_psa = pre_sa.q ? &pre_sa : nullptr;
     bool has_gpu_prom = false;
     bool can_dedup = false;
     auto & dedup_slices = sc.dedup_slices;
@@ -988,7 +997,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
             ds41_check(cudaMemcpyAsync(decode_asg_ids, asg_buf, size_t(n_gpu) * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading CPU-lane GPU asg IDs");
             if (n_gh > 0) {
-                project_experts(g, u, d, xh, expert_ids, 1, n_gh, limit, decode_tmp_b);
+                project_experts(local_layer, g, u, d, x, xh, expert_ids, 1, n_gh, limit, decode_tmp_b, pre_psa);
                 ds41_scatter_rows_bf16(decode_tmp_b, decode_asg_ids, down_b, n_gh, H, s());
             }
         } else {
@@ -1039,7 +1048,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                 ds41_check(cudaMemcpyAsync(verify_dmap, pinned_dmap, 2 * size_t(total_asg) * sizeof(int),
                                           cudaMemcpyHostToDevice, s()), "uploading CPU-lane verify slot IDs");
                 if (any_gh) {
-                    project_experts(g, u, d, xh, verify_dmap, n, K, limit, down_b);
+                    project_experts(local_layer, g, u, d, x, xh, verify_dmap, n, K, limit, down_b, pre_psa);
                 }
             }
         }
@@ -1048,7 +1057,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
         if (has_gpu_prom) {
             bank->wait_misses();
             if (n == 1) {
-                project_experts(g, u, d, xh, expert_ids + n_gpu_hit_1, 1, n_gpu_prom_1, limit, decode_tmp_b);
+                project_experts(local_layer, g, u, d, x, xh, expert_ids + n_gpu_hit_1, 1, n_gpu_prom_1, limit, decode_tmp_b, pre_psa);
                 ds41_scatter_rows_bf16(decode_tmp_b, decode_asg_ids + n_gpu_hit_1, down_b, n_gpu_prom_1, H, s());
             } else if (can_dedup) {
                 for (const auto &sl : dedup_slices) {
@@ -1060,7 +1069,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                     }
                 }
             } else {
-                project_experts(g, u, d, xh, verify_dmap + total_asg, n, K, limit, down_b);
+                project_experts(local_layer, g, u, d, x, xh, verify_dmap + total_asg, n, K, limit, down_b, pre_psa);
             }
         }
         // Flush queued GPU hit kernels before CPU threads saturate host cores.
@@ -1095,7 +1104,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     if (!cpu_lane_calibrated) calibrate_cpu_lane_once();
     const int scr_slots = (pinned_scr_ids && dev_scr_ids && bank->host_tier()) ? bank->transient_scratch_slots() : 0;
     const int scr_half = scr_slots / 2;
-    const size_t slot_b = size_t(local_layer) < layer_slot_bytes.size() ? layer_slot_bytes[size_t(local_layer)] : 0;
+    const size_t slot_b = mean_layer_slot_bytes(size_t(local_layer));
     const double pcie_gbps = pcie_h2d_gbps > 0.0 ? pcie_h2d_gbps : 13.0;
     const size_t max_cpu_asg_dev = size_t(std::min(chunk, HostTierCpuExec::kMaxTokens)) * size_t(K);
     size_t scr_ids_cur = 0;
@@ -1137,6 +1146,10 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                                    tb.gate.fmt->has_expert_dedup() &&
                                    tb.up.fmt->has_expert_dedup() &&
                                    tb.down.fmt->has_expert_dedup();
+            const bool scr_a8 = tb.gate.fmt && tb.up.fmt && tb.down.fmt &&
+                                tb.gate.fmt->has_expert_a8() &&
+                                tb.up.fmt->has_expert_a8() &&
+                                tb.down.fmt->has_expert_a8();
             if (single_asg_each && cw <= K) {
                 const size_t off = alloc_scr_ids(size_t(2 * cw));
                 int *h_sl = pinned_scr_ids + off;
@@ -1147,8 +1160,48 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                 }
                 ds41_check(cudaMemcpyAsync(dev_scr_ids + off, h_sl, size_t(2 * cw) * sizeof(int),
                                           cudaMemcpyHostToDevice, s()), "uploading transient scratch slot IDs");
-                project_experts(tb.gate, tb.up, tb.down, xh, dev_scr_ids + off, 1, cw, limit, decode_tmp_b);
+                project_experts(local_layer, tb.gate, tb.up, tb.down, x, xh, dev_scr_ids + off, 1, cw, limit, decode_tmp_b, pre_psa);
                 ds41_scatter_rows_bf16(decode_tmp_b, dev_scr_ids + off + cw, down_b, cw, H, s());
+            } else if (scr_a8) {
+                int grp_cnt = 0;
+                for (int j = 0; j < cw; ++j) {
+                    const int m = int(asgs_of_u[scr_u[wi + size_t(j)]].size());
+                    grp_cnt += (m + kDs41VerifyDedupCols - 1) / kDs41VerifyDedupCols;
+                }
+                if (grp_cnt > 0) {
+                    const size_t map_ints = size_t(grp_cnt) * size_t(kDs41VerifyDedupStride);
+                    const size_t need_ints = size_t(total_asg) + map_ints;
+                    const size_t off = alloc_scr_ids(need_ints);
+                    int *h_slots = pinned_scr_ids + off;
+                    int *h_gu = h_slots + total_asg;
+                    std::fill_n(h_slots, size_t(total_asg), -1);
+                    std::fill_n(h_gu, map_ints, 0);
+                    int gi = 0;
+                    for (int j = 0; j < cw; ++j) {
+                        const int slot = tb.slot_base + j;
+                        const auto &asgs = asgs_of_u[scr_u[wi + size_t(j)]];
+                        for (size_t ao = 0; ao < asgs.size(); ao += size_t(kDs41VerifyDedupCols)) {
+                            const int cnt = int(std::min<size_t>(size_t(kDs41VerifyDedupCols), asgs.size() - ao));
+                            int *gu = h_gu + size_t(gi) * size_t(kDs41VerifyDedupStride);
+                            gu[0] = slot;
+                            gu[1] = cnt;
+                            for (int c = 0; c < cnt; ++c) {
+                                const int a = asgs[ao + size_t(c)];
+                                h_slots[a] = slot;
+                                gu[2 + c] = a / K;
+                                gu[2 + kDs41VerifyDedupCols + c] = a;
+                            }
+                            ++gi;
+                        }
+                    }
+                    ds41_check(cudaMemcpyAsync(dev_scr_ids + off, h_slots, need_ints * sizeof(int),
+                                              cudaMemcpyHostToDevice, s()),
+                               "uploading transient scratch A8 dedup maps");
+                    const int *d_slots = dev_scr_ids + off;
+                    const int *d_gu = d_slots + total_asg;
+                    const A8ExpertRoutes routes{d_slots, nullptr, nullptr, n, K, 0, 0, d_gu, grp_cnt};
+                    project_experts_a8(local_layer, tb.gate, tb.up, tb.down, x, routes, total_asg, limit, down_b, pre_psa);
+                }
             } else if (scr_dedup) {
                 // Build deduplicated group maps across all tokens in the wave so each scratch expert is read once
                 // and down writes directly into down_b[a] with zero gather/scatter kernel launches.
@@ -1236,7 +1289,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                     const int *d_sl = d_tok + mt;
                     const int *d_as = d_sl + mt * cw;
                     ds41_gather_rows_h(xh, d_tok, input_half, mt, H, s());
-                    project_experts(tb.gate, tb.up, tb.down, input_half, d_sl, mt, cw, limit, cpu_out_dev_b);
+                    project_experts(local_layer, tb.gate, tb.up, tb.down, nullptr, input_half, d_sl, mt, cw, limit, cpu_out_dev_b);
                     ds41_scatter_rows_bf16(cpu_out_dev_b, d_as, down_b, mt * cw, H, s());
                 }
             }
@@ -1486,11 +1539,12 @@ void Ds41Cuda::run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int
 
     auto uniq = req_ids;
     std::sort(uniq.begin(), uniq.end());
-    const int n_unique = int(std::unique(uniq.begin(), uniq.end()) - uniq.begin());
+    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+    const int n_unique = int(uniq.size());
     const int tier_cap = host_tier_layer_max_miss(local_layer);
     const int wave_slots = tier_cap > 0 ? std::min(bank->slots(local_layer), tier_cap) : bank->slots(local_layer);
 
-    if (n_unique <= wave_slots) {
+    if (n_unique <= wave_slots && bank->fits_together(local_layer, uniq)) {
         if (prof.on) {
             prof.chunk.unique += uint64_t(n_unique);
             prof.chunk.waves += 1;
@@ -1539,6 +1593,8 @@ void Ds41Cuda::run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int
                 any_miss |= (m != 0);
             }
         }
+        const A8Act ver_sa = cfg.n_expert_shared ? pre_shared_moe_a8(local_layer, n) : A8Act{};
+        const A8Act *ver_psa = ver_sa.q ? &ver_sa : nullptr;
         if (any_hit && any_miss) {
             // Overlap hit expert compute with async PCIe DMA of missing experts. Every banked WeightFormat
             // skips id == -1 without touching other rows, so the two passes are bit-identical to one pass.
@@ -1548,17 +1604,17 @@ void Ds41Cuda::run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int
             }
             ds41_check(cudaMemcpyAsync(verify_dmap, pinned_dmap, 2 * size_t(total_asg) * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading verify split expert slot IDs");
-            project_experts(g, u, d, xh, verify_dmap, n, K, limit, down_b);
+            project_experts(local_layer, g, u, d, x, xh, verify_dmap, n, K, limit, down_b, ver_psa);
             bank->wait_misses();
             lap(Ds41Prof::load);
-            project_experts(g, u, d, xh, verify_dmap + total_asg, n, K, limit, down_b);
+            project_experts(local_layer, g, u, d, x, xh, verify_dmap + total_asg, n, K, limit, down_b, ver_psa);
         } else {
             std::copy(slots.begin(), slots.end(), pinned_experts);
             ds41_check(cudaMemcpyAsync(expert_ids, pinned_experts, slots.size() * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading verify expert slot IDs");
             if (any_miss || missed.size() != slots.size()) bank->wait_misses();
             lap(Ds41Prof::load);
-            project_experts(g, u, d, xh, expert_ids, n, K, limit, down_b);
+            project_experts(local_layer, g, u, d, x, xh, expert_ids, n, K, limit, down_b, ver_psa);
         }
         moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), n);
         if (do_hc_post) ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
@@ -1575,24 +1631,38 @@ void Ds41Cuda::run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int
         for (const auto &wave : waves) prof.chunk.requested += wave.ids.size();
     }
     for (const auto &wave : waves) {
-        const int first = wave.first, count = wave.tokens;
-        const auto begin = host_experts.begin() + first * K;
-        const std::vector<int> wave_req(begin, begin + count * K);
-        const auto slots = route_trace.on
-            ? prepare_traced_experts(layer, pos + first, wave_req, false, count, defer_heat)
-            : bank->prepare_verify(local_layer, wave_req, count, defer_heat);
-        std::copy(slots.begin(), slots.end(), pinned_experts + first * K);
-        int *wave_ids = expert_ids + first * K;
-        ds41_check(cudaMemcpyAsync(wave_ids, pinned_experts + first * K, slots.size() * sizeof(int),
-                                  cudaMemcpyHostToDevice, s()), "uploading verify wave slot IDs");
-        bank->wait_misses();
-        lap(Ds41Prof::load);
-        const auto g = bank->gate(), u = bank->up(), d = bank->down();
-        project_experts(g, u, d, xh + size_t(first) * H, wave_ids, count, K, limit, down_b);
-        moe_common::moe_sum(down_b, route_weights + first * K,
-                            shared_output ? shared_output + size_t(first) * H : nullptr,
-                            y + size_t(first) * H, K, H, s(), count);
-        lap(Ds41Prof::expert);
+        int cur = wave.first;
+        const int wave_end = wave.first + wave.tokens;
+        while (cur < wave_end) {
+            int count = wave_end - cur;
+            while (count > 1) {
+                const std::vector<int> chk(host_experts.begin() + cur * K, host_experts.begin() + (cur + count) * K);
+                if (bank->fits_together(local_layer, chk)) break;
+                --count;
+            }
+            const int first = cur;
+            cur += count;
+            const auto begin = host_experts.begin() + first * K;
+            const std::vector<int> wave_req(begin, begin + count * K);
+            const auto slots = route_trace.on
+                ? prepare_traced_experts(layer, pos + first, wave_req, false, count, defer_heat)
+                : bank->prepare_verify(local_layer, wave_req, count, defer_heat);
+            std::copy(slots.begin(), slots.end(), pinned_experts + first * K);
+            int *wave_ids = expert_ids + first * K;
+            ds41_check(cudaMemcpyAsync(wave_ids, pinned_experts + first * K, slots.size() * sizeof(int),
+                                      cudaMemcpyHostToDevice, s()), "uploading verify wave slot IDs");
+            bank->wait_misses();
+            lap(Ds41Prof::load);
+            const auto g = bank->gate(), u = bank->up(), d = bank->down();
+            const A8Act wave_sa = cfg.n_expert_shared ? pre_shared_moe_a8(local_layer, n) : A8Act{};
+            const A8Act wave_sub = wave_sa.q ? moe_a8_in_desc[size_t(local_layer)].fmt->a8_act_slice(wave_sa, H, first) : A8Act{};
+            project_experts(local_layer, g, u, d, x + size_t(first) * H, xh + size_t(first) * H, wave_ids, count, K, limit, down_b,
+                            wave_sub.q ? &wave_sub : nullptr);
+            moe_common::moe_sum(down_b, route_weights + first * K,
+                                shared_output ? shared_output + size_t(first) * H : nullptr,
+                                y + size_t(first) * H, K, H, s(), count);
+            lap(Ds41Prof::expert);
+        }
     }
     if (do_hc_post) ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
 }
@@ -1727,10 +1797,11 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
         const bool dev_sampled = !use_sampling || use_gpu_gumbel;
         if (hi == cfg.n_layer) {
             ds41_hc_pre(h, pre, x, hc, H, n, s());
-            const int head_step = (head.mat.fmt && head.mat.fmt->max_matvec_cols() > 0)
+            const bool head_a8 = head.mat.fmt && head.mat.fmt->has_a8();
+            const int head_step = (!head_a8 && head.mat.fmt && head.mat.fmt->max_matvec_cols() > 0)
                                       ? head.mat.fmt->max_matvec_cols()
                                       : n;
-            const bool head_half = head.mat.fmt && head_step >= 1 && size_t(n) * size_t(H) <= input_half_elems;
+            const bool head_half = !head_a8 && head.mat.fmt && head_step >= 1 && size_t(n) * size_t(H) <= input_half_elems;
             common::rmsnorm(x, final_norm, x, head_half ? input_half : nullptr, H, cfg.rms_eps, s(), n);
             for (int d = 0; d < n; d += head_step) {
                 const int nd = std::min(head_step, n - d);
