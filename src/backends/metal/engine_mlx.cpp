@@ -4,6 +4,7 @@
 // defaults (an environment variable that is already set wins). Greedy is exact (output == the target's own greedy
 // decode); a request with temperature > 0 uses speculative sampling with the same drafter (exact distribution).
 #include "debug.hpp"
+#include "env_flags.hpp"
 #include "release_defaults.hpp"
 #include "engine_mlx.hpp"
 #include "tqllm/tokenizer.hpp"
@@ -26,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -162,7 +164,7 @@ MlxQwen35Engine::MlxQwen35Engine(const std::string& weights, const std::string& 
     if (slots != 1) throw std::invalid_argument("the MLX backend serves one request at a time (--np 1)");
     mlx_backend::apply_release_defaults();
     auto& i = *impl_;
-    if (const char* c = std::getenv("TQLLM_MLX_PREFILL_CHUNK")) i.chunk = std::max(128, std::atoi(c));
+    i.chunk = int(tqllm::env_int("TQLLM_MLX_PREFILL_CHUNK", i.chunk, 128, INT_MAX));
     mx::set_cache_limit(size_t(512) * 1024 * 1024);
     i.residency = std::make_unique<ScopedWiredLimitHolder>();
     i.engine = std::make_unique<Qwen35>(weights, int(context));

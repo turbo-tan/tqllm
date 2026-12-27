@@ -14,9 +14,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -679,9 +681,63 @@ void test_kquant_requant() {
     }
 }
 
+bool set_env_var(const char * name, const char * value) {
+#ifdef _WIN32
+    return _putenv_s(name, value ? value : "") == 0;
+#else
+    return value ? (setenv(name, value, 1) == 0) : (unsetenv(name) == 0);
+#endif
+}
+
+struct EnvGuard {
+    const char * name;
+    bool had_prev = false;
+    std::string prev;
+
+    explicit EnvGuard(const char * n) : name(n) {
+#ifdef _WIN32
+        char * p = nullptr;
+        if (_dupenv_s(&p, nullptr, name) == 0 && p) {
+            had_prev = true;
+            prev = p;
+        }
+        std::free(p);
+#else
+        if (const char * p = std::getenv(name)) {
+            had_prev = true;
+            prev = p;
+        }
+#endif
+    }
+
+    ~EnvGuard() { set_env_var(name, had_prev ? prev.c_str() : nullptr); }
+};
+
+void test_default_cpu_threads_env() {
+    EnvGuard guard("TQLLM_THREADS");
+    require(set_env_var("TQLLM_THREADS", nullptr), "unset TQLLM_THREADS");
+    const int auto_threads = default_cpu_threads();
+    require(auto_threads > 0, "auto default_cpu_threads is positive");
+#ifndef _WIN32
+    require(set_env_var("TQLLM_THREADS", ""), "set empty TQLLM_THREADS");
+    require(default_cpu_threads() == auto_threads, "empty TQLLM_THREADS falls back to auto");
+#endif
+    for (const char * fallback : {"   ", "abc", "0", "-4", "1junk", "2junk"}) {
+        require(set_env_var("TQLLM_THREADS", fallback), "set fallback TQLLM_THREADS");
+        require(default_cpu_threads() == auto_threads, "non-positive/invalid TQLLM_THREADS falls back to auto");
+    }
+    require(set_env_var("TQLLM_THREADS", "3"), "set TQLLM_THREADS=3");
+    require(default_cpu_threads() == 3, "TQLLM_THREADS=3 respected");
+    require(set_env_var("TQLLM_THREADS", "  5\t"), "set whitespace-padded TQLLM_THREADS");
+    require(default_cpu_threads() == 5, "whitespace-padded TQLLM_THREADS respected");
+    require(set_env_var("TQLLM_THREADS", "999"), "set high TQLLM_THREADS");
+    require(default_cpu_threads() == 256, "TQLLM_THREADS clamped to 256");
+}
+
 }  // namespace
 
 int main() {
+    test_default_cpu_threads_env();
     test_q4_tile4_and_sparse_rows();
     test_bf16_q8_and_stack();
     test_q8_gemm_exact();
