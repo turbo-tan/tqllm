@@ -407,6 +407,30 @@ void run_nemochonk_preload_tests(const fs::path & dir, const fs::path & mxfp4_hf
             CHECK(eng_cold->generate_spec(p48, 4, -1, nullptr) == ht_ref48);
             (void) drain_all_engine(*eng_cold);
             CHECK(nemochonk_bank_full(*eng_cold, 1));
+
+            // Cold-drain regression (#608): running drain_idle() cold with an attached HostExpertTier whose
+            // class_active_blocks(0) < ht_E must cap preload batch_sz <= class_active_blocks(0) rather than
+            // exhausting HostExpertTier::ensure() and calling fail().
+            {
+                auto eng_drain = make_nemochonk_engine(gh, cfg_ht, 128, {0, uint32_t(cfg_ht.n_layer)}, {},
+                                                       mix_budget, size_t(64) << 20, nullptr, 0,
+                                                       /*enable_mtp=*/false);
+                eng_drain->set_ignore_eos(true);
+                nemochonk_fit_host_tier(*eng_drain);
+                nemochonk_init_background_preload(*eng_drain);
+                auto & ncd = dynamic_cast<NemoChonkCuda &>(*eng_drain);
+                CHECK(ncd.bank && ncd.bank->slots(0) == ht_E && ncd.bank->slots(1) < ht_E);
+                CHECK(ncd.host_tier && ncd.host_tier_enabled_in_bank);
+                CHECK(ncd.pcie_h2d_gbps > 0.0);
+                CHECK(ncd.host_tier->class_active_blocks(0) < ht_E);
+                CHECK(!ncd.bank->bank_ready(0) && ncd.idle_pending());
+                ncd.drain_idle();
+                CHECK(ncd.available() && ncd.bank->bank_ready(0));
+                (void) drain_all_engine(*eng_drain);
+                CHECK(ncd.available() && !ncd.idle_pending());
+                CHECK(nemochonk_bank_full(*eng_drain, 1));
+                CHECK(eng_drain->generate_spec(p48, 4, -1, nullptr) == ht_ref48);
+            }
             fs::remove_all(ht_dir);
         }
     }

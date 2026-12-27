@@ -279,11 +279,16 @@ fails on every skip that `tools/gate_skips.txt` does not name with a reason. A n
   a record line with the counts. Copy the skipped names into the pull request.
 - **Exactness**: `tools/rc_gate.py --old OLD/tqserve --new NEW/tqserve ...` sends the same greedy prompts to both builds;
   the new text must equal the old byte for byte (compare md5 of the replies), and `--np-check N` checks that each of N
-  concurrent answers equals its `--np 1` answer. A change that is not meant to be exact says so and shows KLD and a
-  task score instead.
+  concurrent answers equals its `--np 1` answer. Pass `--exact strict` on arms whose engine has an exact path so a
+  memory-forced lossy fallback, default-on SM12x MXFP8 prefill, or stray approximation env var fails fast instead of
+  warning silently. Add `--thinking`, `--sampling`, `--tools-check`, or repeatable `--long-prompt` (each checked
+  individually against `--max-long-loss`) when touching reasoning, sampling, drafter/MTP, tool parsing, or long-context
+  paths. A change that is not meant to be exact says so and shows KLD and a task score instead.
 - **Coherence**: `tools/coherence_gate.py build/tqserve MATRIX` (rows as in `tools/coherence_matrix.example.txt`):
   known answers, an 8.6K-token needle and four questions at once, per (model file, GPU class). Required for every
-  supported pair (rule 14).
+  supported pair (rule 14). Add `--suite full` (or individual `--thinking` / `--sampling` / `--tools` / `--deep`, or a
+  4th matrix column such as `full,-sampling_seed` where repeat-seed parity is not guaranteed) before releases, for new
+  model/GPU support, and on changes touching reasoning, sampling, tool calls, QSA, or long context.
 - **Build budget**: `tools/check_build_budget.py --build-dir build` after a build; `--archs 86 70 120 --build-root DIR`
   when adding kernels (rule 12).
 - **Kernel changes**: `tools/kernel_diff.py` compares the machine code of two builds per architecture: a refactoring of

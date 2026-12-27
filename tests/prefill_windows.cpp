@@ -3,7 +3,9 @@
 
 #include <cstdio>
 #include <functional>
+#include <span>
 #include <stdexcept>
+#include <vector>
 
 using namespace tqllm;
 static int bad = 0;
@@ -50,6 +52,55 @@ int main() {
         lasts += c.last(n); read += size_t(n); c.take(n); on_stop |= c.at == 300;
     }
     check(read == 900 && lasts == 1 && on_stop && c.passes == 4 && c.left() == 0, "the prompt is read once, with a stop");
+    // Vector stops keep multi-turn resumed chunk widths identical to a cold full read from the same turn boundary.
+    {
+        const std::vector<size_t> turns = {280, 320, 365};
+        std::vector<int> cold_tail, resumed;
+        PrefillCursor cold(0, 367);
+        while (!cold.done()) {
+            const int n = cold.next(1024, turns);
+            if (cold.at >= 320) cold_tail.push_back(n);
+            cold.take(n);
+        }
+        PrefillCursor res(320, 367);
+        while (!res.done()) {
+            const int n = res.next(1024, turns);
+            resumed.push_back(n);
+            res.take(n);
+        }
+        check(cold_tail == resumed && resumed == std::vector<int>{45, 2}, "vector stops match cold and resumed chunk widths");
+
+        // Tighter limit (128) exercises both turn stops and intra-turn chunking across cold and resumed walks.
+        std::vector<int> cold_128, cold_128_tail, res_128;
+        PrefillCursor c128(0, 367);
+        while (!c128.done()) {
+            const int n = c128.next(128, turns);
+            cold_128.push_back(n);
+            if (c128.at >= 320) cold_128_tail.push_back(n);
+            c128.take(n);
+        }
+        PrefillCursor r128(320, 367);
+        while (!r128.done()) {
+            const int n = r128.next(128, turns);
+            res_128.push_back(n);
+            r128.take(n);
+        }
+        check(cold_128 == std::vector<int>({128, 128, 24, 40, 45, 2}), "limit 128 combines intra-turn chunks and turn stops");
+        check(cold_128_tail == res_128 && res_128 == std::vector<int>({45, 2}), "limit 128 resumed tail matches cold read");
+
+        // Empty vector and empty span stops, out-of-range stops, unsorted/duplicate stops, and limit <= 0.
+        const std::vector<size_t> empty_vec;
+        const std::span<const size_t> empty_span;
+        check(PrefillCursor(0, 300).next(128, empty_vec) == 128, "empty vector stops");
+        check(PrefillCursor(0, 300).next(128, empty_span) == 128, "empty span stops");
+        check(PrefillCursor(0, 300).next(128, {}) == 128, "empty initializer_list stops");
+        const std::vector<size_t> oor = {0, 50, 100, 200, 500};
+        check(PrefillCursor(100, 200).next(256, std::span<const size_t>(oor)) == 100, "ignores out-of-range stops (0, <=at, ==end, >end)");
+        const std::vector<size_t> messy = {300, 150, 150, 220, 120, 120};
+        check(PrefillCursor(100, 500).next(256, messy) == 20, "handles unsorted and duplicate stops");
+        check(PrefillCursor(100, 500).next(0, messy) == 0 && PrefillCursor(100, 500).next(-5, messy) == 0, "limit <= 0 returns 0");
+        check(PrefillCursor(100, 500).next(0, empty_span) == 0 && PrefillCursor(100, 500).next(-1, empty_span) == 0, "limit <= 0 with empty span returns 0");
+    }
     check(PrefillCursor(50, 20).done(), "an empty prompt");
     std::function<void(uint32_t, uint32_t, uint32_t)> none, thrower = [](uint32_t, uint32_t, uint32_t) { throw std::runtime_error("client gone"); };
     uint32_t seen = 0; const std::function<void(uint32_t, uint32_t, uint32_t)> ok = [&](uint32_t at, uint32_t end, uint32_t from) { seen = at + end + from; };
