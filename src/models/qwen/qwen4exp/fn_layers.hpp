@@ -29,10 +29,6 @@ inline bool gdn_fused_enabled() {
     }();
     return on;
 }
-inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p, float * result, int n,
-                           int layer, const Fixtures * fixtures, RecurrentState * carry, const GdnPre * pre = nullptr, float * raw_out = nullptr,
-                           const __half * input_h = nullptr, const __nv_bfloat16 * input_b = nullptr,
-                           const int * d_par = nullptr, const int * d_dep = nullptr);
 // the GDN alpha and beta projections of a decode block (BF16 weights) in one segmented launch: the same bits as two project()
 // calls (tests/glue_fuse.cu); other cases: the two calls
 inline void project_alpha_beta(const Checkpoint & checkpoint, const std::string & prefix, const float * x, float * alpha, float * beta,
@@ -54,16 +50,10 @@ inline void project_alpha_beta(const Checkpoint & checkpoint, const std::string 
 inline bool decode_half_input(const Checkpoint & checkpoint, const std::string & name, int n, const Fixtures * fixtures) {
     return (n < 64 || (checkpoint.rt.block_seqs > 1 && !checkpoint.batch_fp8_active(n))) && !fixtures && !tqllm::debug_cstr("dump_gdn") && checkpoint.takes_half_input(name);
 }
-inline std::vector<float> recurrent_forward(const Checkpoint & checkpoint, const std::vector<float> & mixed,
-                                        int layer, const Fixtures * fixtures = nullptr, RecurrentState * carry = nullptr) {
-    const int n = int(mixed.size() / checkpoint.config.hidden);
-    Device<float> input(mixed.size()), out(size_t(n) * checkpoint.config.hidden); input.put(mixed);
-    recurrent_core(checkpoint, input.p, out.p, n, layer, fixtures, carry); return out.get();
-}
 inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p, float * result, int n,
-                           int layer, const Fixtures * fixtures, RecurrentState * carry, const GdnPre * pre, float * raw_out,
-                           const __half * input_h, const __nv_bfloat16 * input_b,
-                           const int * d_par, const int * d_dep) {
+                           int layer, const Fixtures * fixtures, RecurrentState * carry, const GdnPre * pre = nullptr, float * raw_out = nullptr,
+                           const __half * input_h = nullptr, const __nv_bfloat16 * input_b = nullptr,
+                           const int * d_par = nullptr, const int * d_dep = nullptr) {
     (void) d_dep;
     const SideBranchScope branch_scope;
     const auto & c = checkpoint.config;
@@ -565,19 +555,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                            const __half * input_h = nullptr, const __nv_bfloat16 * input_b = nullptr,
                            const int * d_pos = nullptr, int d_pos_max = 0,
                            tqllm_cuda::QsaBatchScratch * qsa_batch_in = nullptr,
-                           const int * d_par = nullptr, const int * d_dep = nullptr, int state_slot = -1);
-inline std::vector<float> attention_forward(const Checkpoint & checkpoint, const std::vector<float> & mixed,
-                                        int layer, const Fixtures * fixtures = nullptr, AttentionState * carry = nullptr) {
-    const int n = int(mixed.size() / checkpoint.config.hidden);
-    Device<float> input(mixed.size()), out(size_t(n) * checkpoint.config.hidden); input.put(mixed);
-    attention_core(checkpoint, input.p, out.p, n, layer, fixtures, carry); return out.get();
-}
-inline void attention_core(const Checkpoint & checkpoint, const float * input_p, float * result, int n,
-                           int layer, const Fixtures * fixtures, AttentionState * carry, const AttnPre * pre, float * raw_out,
-                           const __half * input_h, const __nv_bfloat16 * input_b,
-                           const int * d_pos, int d_pos_max,
-                           tqllm_cuda::QsaBatchScratch * qsa_batch_in,
-                           const int * d_par, const int * d_dep, int state_slot) {
+                           const int * d_par = nullptr, const int * d_dep = nullptr, int state_slot = -1) {
     const SideBranchScope branch_scope;
     const auto & c = checkpoint.config;
     const int sl = state_slot >= 0 ? state_slot : layer;
@@ -1060,7 +1038,6 @@ inline bool attention_multi(const Checkpoint & checkpoint, const float * input_p
     for (const auto & sg : segs) sg.carry->len += sg.n;
     return true;
 }
-struct MixerResult { std::vector<float> mixed, inject; };
 // Device GR Read for decode: mixed [n][h] and inject [n][streams] stay on the device.
 // normalized_bf16: the BF16 image of `normalized`, made by hc_norm_bf16; the down / inject projections read it and
 // the low-rank activation is written with its image too, so no projection converts its input
@@ -1197,31 +1174,4 @@ inline void mix_device_qdi(const Checkpoint & checkpoint, const std::string & pr
           checkpoint.project(prefix + "up.weight", low_key, logits.p, lr, width, n); }
         tqllm_cuda::hc_mix_rs(rs_x, rs, rs_gamma, logits.p, mixed, h, streams, n, nullptr, mixed_h);
     }
-}
-inline MixerResult replay_mix(const Fixtures & fixtures, const Checkpoint & checkpoint, const std::string & suffix,
-                              size_t occurrence, const Device<float> & normalized, bool head = false, bool screen = true) {
-    const auto & c = checkpoint.config;
-    const int h = c.hidden, streams = c.hc, width = h * streams, n = int(normalized.count / width);
-    const std::string prefix = head ? "output_hc_" : "blk." + suffix.substr(1) + (occurrence ? ".hc_ffn_" : ".hc_attn_");
-    Device<float> low(size_t(n) * c.hc_low_rank), logits(normalized.count), mixed(size_t(n) * h);
-    checkpoint.project(prefix + "down.weight", normalized.p, low.p, width, c.hc_low_rank, n);
-    tqllm_cuda::hc_low_silu(low.p, int(low.count), streams, nullptr);
-    checkpoint.project(prefix + "up.weight", low.p, logits.p, c.hc_low_rank, width, n);
-    auto gates = logits.get();
-    for (auto & value : gates) value = 1.f / (1.f + std::exp(-value));
-    const std::string tag = head ? "head" : suffix + "/" + std::to_string(occurrence);
-    // A 2 percent stage screen covers the reference's Q8 activation rounding, not full-model KLD.
-    if (screen) compare("hc_projected_gate" + tag, gates, fixtures.values("hc_gate" + suffix, occurrence), .02);
-    tqllm_cuda::hc_mix(normalized.p, logits.p, mixed.p, h, streams, n, nullptr);
-    MixerResult result{mixed.get(), {}};
-    if (head && fixtures.has("result_norm")) {
-        if (screen) compare("hc_head_collapse", result.mixed, fixtures.values("result_norm"), .02);
-    } else if (!head) {
-        if (screen) compare("hc_projected_mix" + tag, result.mixed, fixtures.values("hc_mixed" + suffix, occurrence), .02);
-        Device<float> inject(size_t(n) * streams);
-        checkpoint.project(prefix + "inject.weight", normalized.p, inject.p, width, streams, n);
-        result.inject = inject.get();
-        if (screen) compare("hc_projected_inject" + tag, result.inject, fixtures.values("hc_inject" + suffix, occurrence), .02);
-    }
-    return result;
 }

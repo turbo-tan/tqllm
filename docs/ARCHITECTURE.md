@@ -328,12 +328,7 @@ is the parked Neural Engine route. [MLX_BACKEND.md](MLX_BACKEND.md) is the older
 
 Found with no callers in the build but left in place; remove them in a change of their own:
 
-- `recurrent_forward`, `attention_forward`, `replay_mix` (`qwen4exp/fn_layers.hpp`) and `f32_to_half_host`
-  (`fn_runtime.hpp`): used only by the retired stage tool in `archive/`.
-- `mma_f16_k8`, `mma_f16acc_k8`, `mma_s8_m8n8k16`, `mma_tf32` (`src/core/common.cuh`): unused PTX wrappers of the
-  core set.
 - `expand_u` (`src/formats/weight/tq4_matvec.cuh`): kept on purpose for Blackwell trials.
-- `wrap_idx` (`x3/codec_mul1.cuh`), `reconstruct_plain` (`x3/reconstruct.cuh`): unused parts of the ported X3 code.
 - `tile8`, `e2m1_scaled` (`inkling2/loop/inkling2_rows.hpp`, Metal source): need a Mac build to check.
 - `TQFN_DFL_TREE` (linear-chain DFlash2 verify) and `TQFN_DENSE_INT8` (int8 dense prefill, measured slower): still read,
   so removing them changes what a setting does.
