@@ -169,6 +169,38 @@ public:
         return best;
     }
 
+    // Adaptive draft budget (n_head) for the next tree step. After a streak of narrow low-tail selections
+    // on a device where both n=8 and n=16 timings are known, trims drafting from 15 to 7 (saving head_topk
+    // and lattice work on unseen prose) while re-opening the full budget on the next step whenever the 8th
+    // node's probability recovers or every kNarrowProbeSteps steps.
+    int preferred_draft_budget(int max_drafts, bool explicit_cap = false) const {
+        const int full_b = draft_budget_for(max_drafts, explicit_cap);
+        if (explicit_cap || full_b <= 7) return full_b;
+        if (req_.narrow_hold && has_time(8) && has_time(16)) return 7;
+        return full_b;
+    }
+
+    void note_draft_result(int draft_b, const float * tree_prob, int tree_n, int chosen_n,
+                           int max_drafts, bool explicit_cap = false) {
+        if (explicit_cap || draft_budget_for(max_drafts, false) <= 7) return;
+        const int top_k = std::min(tree_n - 1, 7);
+        const float tail_p = (tree_prob && top_k >= 1 && std::isfinite(tree_prob[top_k])) ? tree_prob[top_k] : 0.f;
+        if (draft_b <= 7) {
+            if (tail_p >= kNarrowTailThresh || ++req_.narrow_streak >= kNarrowProbeSteps) {
+                req_.narrow_hold = false;
+                req_.narrow_streak = 0;
+            }
+        } else if (chosen_n <= 8 && tail_p < kNarrowTailThresh) {
+            if (++req_.low_wide_streak >= kNarrowEnterSteps) {
+                req_.narrow_hold = true;
+                req_.narrow_streak = 0;
+            }
+        } else {
+            req_.low_wide_streak = 0;
+            req_.narrow_hold = false;
+        }
+    }
+
     // Fallback chain draft width (want = n - 1) when tile_rem < kDflashTreeMinTileRem skips tree construction.
     int preferred_chain_width(int max_want, bool explicit_cap = false) const {
         max_want = std::clamp(max_want, 0, kMaxN - 1);
@@ -198,6 +230,9 @@ public:
 
 private:
     static constexpr size_t kMaxServed = 32;
+    static constexpr float kNarrowTailThresh = 0.14f;
+    static constexpr int kNarrowEnterSteps = 3;
+    static constexpr int kNarrowProbeSteps = 24;
 
     struct Mean {
         double n = 0.0, sum = 0.0;
@@ -232,6 +267,9 @@ private:
         std::array<Mean, kMaxN + 1> time{};
         double wide_ema = 0.5;
         int wide_obs = 0;
+        bool narrow_hold = false;
+        int narrow_streak = 0;
+        int low_wide_streak = 0;
     };
     struct Served {
         int context = 0;

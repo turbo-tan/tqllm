@@ -653,7 +653,7 @@ struct MuseEngine::StepOps : SlotOps {
         // Keep tree verify nodes inside a single BN=32 attention tile so BF16 softmax/MMA order stays bit-exact with plain decoding.
         const int tile_rem = 32 - int(g.pos & 31u);
         if (!tree_capable || tile_rem < kDflashTreeMinTileRem) return false;
-        const int draft_b = Dflash2TreePolicy::draft_budget_for(max_drafts, explicit_cap);
+        const int draft_b = st.tree_policy.preferred_draft_budget(max_drafts, explicit_cap);
         graph_events = e.graph_warmup_capture_count();
         t0 = std::chrono::steady_clock::now();
         Dflash2TreeDraft d{};
@@ -670,6 +670,7 @@ struct MuseEngine::StepOps : SlotOps {
         }
         const Dflash2TreeDecision dec = st.tree_policy.choose(d.path_prob, d.n, d.chain_prob, d.chain_n, tile_rem,
                                                               draft_b + 1, explicit_cap);
+        st.tree_policy.note_draft_result(draft_b, d.path_prob, d.n, dec.n, max_drafts, explicit_cap);
         if (dec.n < 2) return false;
         const uint32_t * toks = dec.use_tree ? d.tok : d.chain_tok;
         b.append(toks + 1, toks + dec.n);

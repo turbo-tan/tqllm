@@ -367,6 +367,47 @@ void test_dflash_tree_policy() {
     expect(d_nan.n >= 2 && d_nan.n <= 16, "tree_policy: NaN probabilities produce a valid bucket");
     const Dflash2TreeDecision d_zero = pol.choose(nullptr, 1, nullptr, 0, 1, 1);
     expect(d_zero.n == 1 && !d_zero.use_tree, "tree_policy: degenerate n=1 returns {1, false}");
+    // 9. Adaptive draft budget narrows 15 -> 7 on steep-timing prose streaks, stays 15 on flat/code/explicit caps,
+    // recovers immediately on strong tail probabilities, probes every 24 narrow steps, and resets cleanly in begin().
+    {
+        Dflash2TreePolicy ab;
+        ab.begin(512);
+        expect(ab.preferred_draft_budget(15, false) == 15, "tree_policy: draft budget stays 15 before timing probes");
+        ab.record(16, 33.8, true);
+        ab.record(8, 29.3, true);
+        expect(ab.preferred_draft_budget(15, false) == 15, "tree_policy: draft budget stays 15 before low-tail streak");
+        for (int i = 0; i < 2; ++i) ab.note_draft_result(15, low_p, 16, 8, 15, false);
+        expect(ab.preferred_draft_budget(15, false) == 15, "tree_policy: two narrow steps do not yet enter narrow hold");
+        ab.note_draft_result(15, low_p, 16, 8, 15, false);
+        expect(ab.preferred_draft_budget(15, false) == 7, "tree_policy: three low-tail narrow steps trim draft budget to 7");
+        expect(ab.preferred_draft_budget(15, true) == 15, "tree_policy: explicit cap bypasses narrow hold");
+        expect(ab.preferred_draft_budget(5, false) == 5, "tree_policy: small max_drafts bypasses narrow hold");
+        // Immediate recovery when the 8th node probability rises (e.g. prose -> code transition).
+        ab.note_draft_result(7, high_p, 8, 8, 15, false);
+        expect(ab.preferred_draft_budget(15, false) == 15, "tree_policy: strong tail immediately re-opens full draft budget");
+        // Re-enter narrow hold and verify periodic safety probe after 24 narrow steps.
+        for (int i = 0; i < 3; ++i) ab.note_draft_result(15, low_p, 16, 8, 15, false);
+        expect(ab.preferred_draft_budget(15, false) == 7, "tree_policy: re-enters narrow hold after new low-tail streak");
+        for (int i = 0; i < 23; ++i) ab.note_draft_result(7, low_p, 8, 8, 15, false);
+        expect(ab.preferred_draft_budget(15, false) == 7, "tree_policy: stays narrow before 24th narrow step");
+        ab.note_draft_result(7, low_p, 8, 8, 15, false);
+        expect(ab.preferred_draft_budget(15, false) == 15, "tree_policy: probes full draft budget after 24 narrow steps");
+        // New request resets narrow state cleanly.
+        for (int i = 0; i < 3; ++i) ab.note_draft_result(15, low_p, 16, 8, 15, false);
+        expect(ab.preferred_draft_budget(15, false) == 7, "tree_policy: narrow hold active before begin()");
+        ab.begin(512);
+        expect(ab.preferred_draft_budget(15, false) == 15, "tree_policy: begin() clears narrow hold");
+        // Flat timing (GB10-like) picks n=16 and never enters narrow hold.
+        Dflash2TreePolicy gb10;
+        gb10.begin(512);
+        gb10.record(16, 77.0, true);
+        gb10.record(8, 74.0, true);
+        for (int i = 0; i < 10; ++i) {
+            const Dflash2TreeDecision dg = gb10.choose(low_p, 16, nullptr, 0, 24, 16);
+            gb10.note_draft_result(15, low_p, 16, dg.n, 15, false);
+        }
+        expect(gb10.preferred_draft_budget(15, false) == 15, "tree_policy: flat timing never narrows draft budget");
+    }
 }
 
 int main() {
