@@ -30,7 +30,7 @@ std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t 
     }
     SplitFit fit(req_ctx, opt.fit_min_ctx, margin);
     struct Wire {
-        uint32_t ctx; uint32_t loaded; uint64_t free_b, total_b; uint32_t lossy, pad; uint64_t dropped_tier;
+        uint32_t ctx; uint32_t loaded; uint64_t free_b, total_b; uint32_t lossy, exact_strict; uint64_t dropped_tier;
         uint32_t tier_fit_ctx, no_tier_fit_ctx;
     };
     for (uint32_t ctx = req_ctx;;) {
@@ -38,7 +38,8 @@ std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t 
         size_t tot = 0;
         size_t free_now = device_free_bytes(&tot);
         free_now = free_now > exp_bytes ? free_now - exp_bytes : 0;
-        const Wire mine{ctx, e ? 1u : 0u, e ? uint64_t(free_now) : 0u, uint64_t(tot), (opt.fit_lossy && !opt.exact_strict) ? 1u : 0u, 0u,
+        const Wire mine{ctx, e ? 1u : 0u, e ? uint64_t(free_now) : 0u, uint64_t(tot), (opt.fit_lossy && !opt.exact_strict) ? 1u : 0u,
+                        opt.exact_strict ? 1u : 0u,
                         e ? uint64_t(e->memory_report().dropped_tier) : 0u,
                         fit_hint ? fit_hint->tier_fit_ctx : 0u,
                         fit_hint ? fit_hint->no_tier_fit_ctx : 0u};
@@ -77,7 +78,10 @@ std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t 
         }
         e.reset();
         cudaGetLastError();
-        if (step.kind == SplitFitStep::fail || step.ctx == ctx) throw std::runtime_error(fit.failure(ctx));
+        if (step.kind == SplitFitStep::fail || step.ctx == ctx) {
+            const bool any_strict = std::any_of(all.begin(), all.end(), [](const Wire & w) { return w.exact_strict != 0; });
+            throw std::runtime_error(fit.failure(ctx, any_strict));
+        }
         std::fprintf(stderr, "tqllm: fit: --split layer: every rank loads again at context %u\n", step.ctx);
         ctx = step.ctx;
     }

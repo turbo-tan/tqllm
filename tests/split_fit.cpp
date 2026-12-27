@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -465,6 +466,44 @@ int main() {
         const auto s_r3 = f_r3.next(32768, {{true, margin, margin * 20, true, 12ull << 30, 0, 65536}});
         check(s_r3.kind == tqllm::SplitFitStep::load && s_r3.ctx < 32768,
               "bug4c: reload failure with lower ok_=16384 never returns 32768, got ctx=" + std::to_string(s_r3.ctx));
+    }
+    {   // Adversarial follow-up #1: contradicted hints (hb >= bad_) in fitting branch and without_tier()
+        tqllm::SplitFit f_hb(65536, 4096, margin);
+        check(f_hb.next(65536, {{false, 0, margin * 20, true, 0, 32768, 32768}}).ctx == 32768, "rev1a load 1");
+        check(f_hb.next(32768, {{true, margin + (100ull << 20), margin * 20, true, 0, 0, 0}}).ctx == 16384, "rev1a load 2");
+        check(f_hb.next(16384, {{true, margin + (300ull << 20), margin * 20, true, 0, 0, 0}}).ctx == 40960, "rev1a load 3");
+        check(f_hb.next(49152, {{false, 0, margin * 20, true, 0, 0, 0}}).ctx == 40960, "rev1a load 4");
+        const auto s_hb = f_hb.next(40960, {{true, margin + (40ull << 20), margin * 20, true, 0, 49152, 49152}});
+        check(s_hb.kind == tqllm::SplitFitStep::load && s_hb.ctx == 46080,
+              "rev1a: fitting branch ignores contradicted hb>=bad_ and uses between()=46080, got " + std::to_string(s_hb.ctx));
+
+        tqllm::SplitFit f_wt(65536, 4096, margin);
+        check(f_wt.next(65536, {{true, margin - 1, margin * 20, true, 12ull << 30, 0, 0}}).ctx == 32768, "rev1b load 1");
+        check(f_wt.next(32768, {{true, margin, margin * 20, true, 12ull << 30, 0, 0}}).ctx == 16384, "rev1b load 2");
+        check(f_wt.next(16384, {{true, margin, margin * 20, true, 12ull << 30, 0, 0}}).ctx == 8192, "rev1b load 3");
+        check(f_wt.next(8192, {{true, margin, margin * 20, true, 12ull << 30, 0, 0}}).ctx == 4096, "rev1b load 4");
+        const auto s_wt = f_wt.next(4096, {{true, margin, margin * 20, true, 12ull << 30, 0, 65536}});
+        check(s_wt.kind == tqllm::SplitFitStep::load && s_wt.ctx == 49152,
+              "rev1b: without_tier ignores contradicted nb>=bad_ and uses between()=49152, got " + std::to_string(s_wt.ctx));
+    }
+    {   // Adversarial follow-up #2: passed_over() uses the most recent visit to ok_
+        tqllm::SplitFit f_po(65536, 4096, margin);
+        check(f_po.next(65536, {{false, 0, margin * 20, true, 0, 32768, 32768}}).ctx == 32768, "rev2 load 1");
+        check(f_po.next(32768, {{true, margin, margin * 20, true, 0, 49152, 61440}}).ctx == 49152, "rev2 load 2");
+        check(f_po.next(49152, {{false, 0, margin * 20, true, 0, 32768, 32768}}).ctx == 32768, "rev2 load 3");
+        check(f_po.next(32768, {{true, margin, margin * 20, true, 0, 32768, 32768}}).kind == tqllm::SplitFitStep::keep, "rev2 load 4");
+        check(f_po.passed_over() == 0,
+              "rev2: passed_over uses most recent ok_ load (tb==nb) instead of stale earlier hint, got " +
+                  std::to_string(f_po.passed_over()));
+    }
+    {   // Adversarial follow-up #3: --exact strict failure message names --exact strict (not -fitl off)
+        tqllm::SplitFit f_es(65536, 4096, margin);
+        const auto s_es = f_es.next(65536, {{false, 0, margin * 20, false, 0, 0, 0}});
+        check(s_es.kind == tqllm::SplitFitStep::fail, "rev3: refused");
+        const std::string msg_strict = f_es.failure(65536, true);
+        check(msg_strict.find("--exact strict") != std::string::npos && msg_strict.find("-fitl off") == std::string::npos &&
+                  msg_strict.find("use --exact on / --exact off") != std::string::npos,
+              "rev3: exact_strict failure names --exact strict: " + msg_strict);
     }
     std::puts(failures ? "split fit: FAILED" : "split fit: OK");
     return failures ? 1 : 0;

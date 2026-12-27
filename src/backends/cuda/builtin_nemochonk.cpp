@@ -278,7 +278,7 @@ void register_nemochonk() {
                          const NemoChonkDenseQuant dense_quant = nemochonk_resolve_dense_quant(
                              o.dense_quant, mxfp8_native, nvfp4_native, vram_constrained);
                          uint32_t start_c = c;
-                         if (o.fit && o.fit_lossy && eff_cap_b > 0 && eff_cap_b <= kNemoChonkLowVramContextThreshold) {
+                         if (o.fit && o.fit_lossy && !o.exact_strict && eff_cap_b > 0 && eff_cap_b <= kNemoChonkLowVramContextThreshold) {
                              const auto bplan = nemochonk_plan_budget(
                                  g, cfg, c, eff_cap_b, o.fit_target_mb, use_mtp, true, o.fit_min_ctx, dense_quant);
                              if (bplan.chosen_context > 0 && bplan.chosen_context < start_c) {

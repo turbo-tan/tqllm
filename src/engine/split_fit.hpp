@@ -66,10 +66,9 @@ public:
             oks_.push_back({ctx, ranks});
             if (ctx >= ok_) { ok_ = ctx; ok_free_ = ranks; }
             if (ctx == ok_ && (ctx >= asked_ || loads_ >= kMaxLoads)) return {SplitFitStep::keep, ctx};
-            if (has_hb && loads_ < kMaxLoads) {
+            if (has_hb && loads_ < kMaxLoads && (!bad_ || hb < bad_)) {
                 if (hb <= ok_) return ctx == ok_ ? SplitFitStep{SplitFitStep::keep, ctx} : SplitFitStep{SplitFitStep::load, ok_};
-                uint32_t target = std::min(asked_, hb / kAlign * kAlign);
-                if (bad_ && target >= bad_) target = (bad_ - 1) / kAlign * kAlign;
+                const uint32_t target = std::min(asked_, hb / kAlign * kAlign);
                 if (target > ok_ && !already_tried(target)) return {SplitFitStep::load, target};
                 if (ctx == ok_) return {SplitFitStep::keep, ctx};
             }
@@ -116,10 +115,12 @@ public:
         return {SplitFitStep::load, half >= ctx ? min_ctx_ : half};
     }
 
-    // the error when nothing fits even at -fitc, or (-fitl off) the asked context does not fit: what each rank saw
-    std::string failure(uint32_t ctx) const {
+    // the error when nothing fits even at -fitc, or (-fitl off / --exact strict) the asked context does not fit: what each rank saw
+    std::string failure(uint32_t ctx, bool exact_strict = false) const {
+        const char * reason = exact_strict ? "--exact strict" : "-fitl off";
+        const char * fix = exact_strict ? "use --exact on / --exact off" : "drop -fitl off";
         std::string s = refused_ ? "--split layer: the model does not fit at the asked context " + std::to_string(ctx) +
-                                       " per slot, and -fitl off refuses a shorter one"
+                                       " per slot, and " + reason + " refuses a shorter one"
                                  : "--split layer: the model does not fit on these GPUs even at context " + std::to_string(ctx) + " (-fitc)";
         for (size_t r = 0; r < last_fail_.size(); ++r) {
             const auto & x = last_fail_[r];
@@ -133,7 +134,7 @@ public:
                 std::snprintf(buf, sizeof buf, "; rank %zu: fits (%.2f GB free)", r, double(x.free_b) / 1e9);
             s += buf;
         }
-        if (refused_) return s + ". Ask for a smaller --context, use --split-at to move layers to the card with room, fewer slots (--np), or drop -fitl off";
+        if (refused_) return s + ". Ask for a smaller --context, use --split-at to move layers to the card with room, fewer slots (--np), or " + fix;
         return s + ". Use --split-at to move layers to the card with room, fewer slots (--np), or a smaller model file";
     }
     uint32_t ok() const { return ok_; }
@@ -144,8 +145,9 @@ public:
             for (const auto & o : seen_) if (o.ctx > ok_ && dropped(o.ranks) && fits(o.ranks)) c = std::max(c, o.ctx);
             if (!c && ok_ && ok_ < asked_) {
                 uint32_t nb = 0, tb = 0;
-                for (const auto & o : seen_) {
-                    if (o.ctx == ok_ && hint_bound(o.ranks, false, nb) && hint_bound(o.ranks, true, tb) && nb > tb && nb >= ok_ + kAlign) {
+                for (auto it = seen_.rbegin(); it != seen_.rend(); ++it) {
+                    if (it->ctx != ok_) continue;
+                    if (hint_bound(it->ranks, false, nb) && hint_bound(it->ranks, true, tb) && nb > tb && nb >= ok_ + kAlign) {
                         uint32_t est = std::min(asked_, nb / kAlign * kAlign);
                         for (const auto & f : seen_) {
                             if (f.ctx > ok_ && !fits(f.ranks) && f.ctx <= est)
@@ -153,6 +155,7 @@ public:
                         }
                         if (est > ok_) c = std::max(c, est);
                     }
+                    break;
                 }
             }
         }
@@ -212,9 +215,8 @@ private:
             uint32_t nb = 0;
             if (hint_bound(seen_.back().ranks, false, nb)) {
                 if (nb <= ok_) to = ok_;
-                else {
-                    uint32_t target = std::min(asked_, nb / kAlign * kAlign);
-                    if (bad_ && target >= bad_) target = (bad_ - 1) / kAlign * kAlign;
+                else if (!bad_ || nb < bad_) {
+                    const uint32_t target = std::min(asked_, nb / kAlign * kAlign);
                     if (target > ok_ && !already_tried(target)) to = target;
                 }
             }
