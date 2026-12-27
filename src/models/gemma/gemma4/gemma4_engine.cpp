@@ -54,40 +54,7 @@ void cb(cublasStatus_t e) {
     }
 }
 
-struct DevBuf {
-    void * p = nullptr;
-    size_t n = 0;
-
-    DevBuf() = default;
-    explicit DevBuf(size_t bytes) : n(bytes) {
-        if (bytes) {
-            ck(tqllm_cuda::dev_malloc(&p, bytes));
-        }
-    }
-    ~DevBuf() {
-        if (p) {
-            tqllm_cuda::dev_free(p);
-        }
-    }
-    DevBuf(DevBuf && o) noexcept : p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)) {}
-    DevBuf & operator=(DevBuf && o) noexcept {
-        if (this != &o) {
-            if (p) {
-                tqllm_cuda::dev_free(p);
-            }
-            p = std::exchange(o.p, nullptr);
-            n = std::exchange(o.n, 0);
-        }
-        return *this;
-    }
-    DevBuf(const DevBuf &) = delete;
-    DevBuf & operator=(const DevBuf &) = delete;
-
-    template <class T>
-    T * as() const {
-        return static_cast<T *>(p);
-    }
-};
+using tqllm_cuda::DevBuf;
 
 uint16_t f32_to_bf16_bits(float f) {
     uint32_t u = 0;
