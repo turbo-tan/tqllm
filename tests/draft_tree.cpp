@@ -562,10 +562,10 @@ void test_dflash_tree_policy() {
         tb_wide.record(8, 29.3, true);
         tb_wide.note_draft_result(15, low_p, 16, 8, 15, false, true);
         tb_wide.note_draft_result(15, low_p, 16, 8, 15, false, true);
-        tb_wide.note_draft_result(15, low_p, 16, 12, 15, false, false);  // chosen_n > 8 breaks streak despite !eligible_wide
+        tb_wide.note_draft_result(15, low_p, 16, 16, 15, false, false);  // chosen_n == kMaxN breaks streak despite !eligible_wide
         tb_wide.note_draft_result(15, low_p, 16, 8, 15, false, true);
         expect(tb_wide.preferred_draft_budget(15, false) == 15,
-               "tree_policy: chosen_n > 8 at tile_rem < 16 resets low_wide_streak even with low tail");
+               "tree_policy: chosen_n == kMaxN at tile_rem < 16 resets low_wide_streak even with low tail");
         Dflash2TreePolicy gb10_t4;
         gb10_t4.begin(512);
         gb10_t4.record(16, 77.0, true);
@@ -576,6 +576,118 @@ void test_dflash_tree_policy() {
         }
         expect(gb10_t4.preferred_draft_budget(15, false) == 15,
                "tree_policy: flat timing at tile_rem=4 never enters narrow hold");
+
+        // (g) Low-tail chosen_n == 12 enters narrow hold after 3 wide-eligible steps and preserves streak
+        // across !eligible_wide boundaries without advancing it; chosen_n == 16 resets streak and exits hold.
+        Dflash2TreePolicy n12;
+        n12.begin(512);
+        n12.record(16, 33.8, true);
+        n12.record(8, 29.3, true);
+        n12.note_draft_result(15, low_p, 16, 12, 15, false, true);
+        n12.note_draft_result(15, low_p, 16, 12, 15, false, true);
+        n12.note_draft_result(15, low_p, 16, 12, 15, false, false);  // tile-censored n=12 preserves streak (still 2)
+        expect(n12.preferred_draft_budget(15, false) == 15,
+               "tree_policy: tile-censored low-tail n=12 does not advance low_wide_streak");
+        n12.note_draft_result(15, low_p, 16, 12, 15, false, true);
+        expect(n12.preferred_draft_budget(15, false) == 7,
+               "tree_policy: three wide-eligible low-tail n=12 steps enter narrow hold");
+        n12.note_draft_result(15, low_p, 16, 16, 15, false, true);
+        expect(n12.preferred_draft_budget(15, false) == 15,
+               "tree_policy: chosen_n == 16 exits narrow hold even with low tail");
+
+        // (h) Separate narrow_time8 tracking never contaminates req_.time[8] or prior_, stays trimmed on steep
+        // RTX 3090 latency savings, and disables trimming without 3-step thrashing on flat latency.
+        Dflash2TreePolicy nr_steep;
+        nr_steep.begin(512);
+        nr_steep.record(16, 33.8, true);
+        nr_steep.record(12, 31.5, true);
+        nr_steep.record(8, 29.3, true);
+        for (int i = 0; i < 3; ++i) {
+            nr_steep.note_draft_result(15, low_p, 16, 12, 15, false, true);
+            nr_steep.record(12, 31.5, true);
+        }
+        expect(nr_steep.preferred_draft_budget(15, false) == 7,
+               "tree_policy: unmeasured narrow_time8 allows first trimmed probe");
+        nr_steep.record_narrow(4, 1.0);
+        nr_steep.record_narrow(6, 1.0);
+        nr_steep.record_narrow(12, 1.0);
+        nr_steep.record_narrow(8, 0.0);
+        nr_steep.record_narrow(8, std::numeric_limits<double>::quiet_NaN());
+        nr_steep.record_narrow(8, 27.5);
+        nr_steep.note_draft_result(7, low_p, 8, 8, 15, false, false);
+        nr_steep.record(8, 0.0, false);
+        expect(nr_steep.estimate_ms(8) == 29.3,
+               "tree_policy: record_narrow(8, ms) does not contaminate req_.time[8]");
+        expect(nr_steep.preferred_draft_budget(15, false) == 7,
+               "tree_policy: steep narrow_time8 saving (27.5 vs 31.5) keeps narrow hold");
+        // Verify spike clamping against established narrow_time8 (27.5 -> single 500 ms spike clamped to 68.75).
+        nr_steep.record_narrow(8, 500.0);
+        nr_steep.note_draft_result(7, low_p, 8, 8, 15, false, false);
+        expect(nr_steep.preferred_draft_budget(15, false) == 15,
+               "tree_policy: clamped narrow_time8 spike exits narrow hold immediately");
+        nr_steep.begin(512);
+        expect(nr_steep.estimate_ms(8) == 29.3, "tree_policy: begin() keeps pure draft_b=15 prior for n=8");
+        for (int i = 0; i < 3; ++i) nr_steep.note_draft_result(15, low_p, 16, 12, 15, false, true);
+        expect(nr_steep.preferred_draft_budget(15, false) == 7,
+               "tree_policy: begin() clears per-request narrow_time8 without carrying stale lockout");
+
+        Dflash2TreePolicy nr_flat;
+        nr_flat.begin(512);
+        nr_flat.record(16, 77.0, true);
+        nr_flat.record(12, 75.5, true);
+        nr_flat.record(8, 74.0, true);
+        for (int i = 0; i < 3; ++i) {
+            nr_flat.note_draft_result(15, low_p, 16, 12, 15, false, true);
+            nr_flat.record(12, 75.5, true);
+        }
+        expect(nr_flat.preferred_draft_budget(15, false) == 7,
+               "tree_policy: flat GPU probes draft_b=7 once before narrow_time8 is measured");
+        nr_flat.record_narrow(8, 74.0);
+        nr_flat.note_draft_result(7, low_p, 8, 8, 15, false, false);
+        nr_flat.record(8, 0.0, false);
+        expect(nr_flat.estimate_ms(8) == 74.0, "tree_policy: flat record_narrow does not contaminate req_.time[8]");
+        expect(nr_flat.preferred_draft_budget(15, false) == 15,
+               "tree_policy: flat narrow_time8 (74.0 vs 75.5) exits narrow hold");
+        bool thrashed = false;
+        for (int i = 0; i < 12; ++i) {
+            nr_flat.note_draft_result(15, low_p, 16, 12, 15, false, true);
+            nr_flat.record(12, 75.5, true);
+            if (nr_flat.preferred_draft_budget(15, false) != 15) thrashed = true;
+        }
+        expect(!thrashed, "tree_policy: flat narrow_time8 does not thrash back into narrow hold");
+
+        // Same check without measured time[12] (uses interpolated estimate_ms(12) ~75.97).
+        Dflash2TreePolicy nr_flat_est;
+        nr_flat_est.begin(512);
+        nr_flat_est.record(16, 77.0, true);
+        nr_flat_est.record(8, 74.0, true);
+        for (int i = 0; i < 3; ++i) nr_flat_est.note_draft_result(15, low_p, 16, 12, 15, false, true);
+        nr_flat_est.record_narrow(8, 74.0);
+        nr_flat_est.note_draft_result(7, low_p, 8, 8, 15, false, false);
+        expect(nr_flat_est.preferred_draft_budget(15, false) == 15,
+               "tree_policy: flat narrow_time8 vs interpolated estimate_ms(12) exits narrow hold");
+        nr_flat_est.note_draft_result(15, low_p, 16, 12, 15, false, true);
+        nr_flat_est.note_draft_result(15, low_p, 16, 12, 15, false, true);
+        nr_flat_est.note_draft_result(15, low_p, 16, 12, 15, false, true);
+        expect(nr_flat_est.preferred_draft_budget(15, false) == 15,
+               "tree_policy: flat interpolated narrow_time8 does not thrash back into narrow hold");
+
+        // Unprofitable narrow_time8 plus strong-tail recovery still lifts wide_ema for preferred_chain_width().
+        Dflash2TreePolicy nr_rec;
+        nr_rec.begin(512);
+        nr_rec.record(16, 77.0, true);
+        nr_rec.record(12, 75.5, true);
+        nr_rec.record(8, 74.0, true);
+        for (int i = 0; i < 3; ++i) {
+            nr_rec.note_draft_result(15, low_p, 16, 8, 15, false, true);
+            nr_rec.record(8, 74.0, true);
+        }
+        nr_rec.record_narrow(8, 74.0);
+        nr_rec.note_draft_result(7, high_p, 8, 8, 15, false, false);
+        expect(nr_rec.preferred_draft_budget(15, false) == 15,
+               "tree_policy: unprofitable narrow step with strong tail clears narrow hold");
+        expect(nr_rec.preferred_chain_width(15, false) == 15,
+               "tree_policy: unprofitable narrow step with strong tail still lifts wide_ema");
     }
 }
 
