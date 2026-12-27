@@ -26,14 +26,6 @@ __global__ void rope_k(__nv_bfloat16 * x,int heads,int dim,int pos,float theta) 
     x[i]=__float2bfloat16_rn(a*c-b*s);
     x[i+half]=__float2bfloat16_rn(a*s+b*c);
 }
-__global__ void cache_k(const __nv_bfloat16 * k,const __nv_bfloat16 * v,__nv_bfloat16 * kc,__nv_bfloat16 * vc,int pos,int kvh,int dim) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<kvh*dim){
-        int64_t dst=int64_t(pos)*kvh*dim+i;
-        kc[dst]=k[i];
-        vc[dst]=v[i];
-    }
-}
 __global__ void scores_k(const __nv_bfloat16 * q,const __nv_bfloat16 * kc,float * score,int seq,int ctx,int heads,int kvheads,int dim,float scale) {
     int h=blockIdx.x,p=blockIdx.y,t=threadIdx.x;
     if(h>=heads||p>=seq)return;
@@ -82,25 +74,17 @@ __global__ void attend_k(const float * a,const __nv_bfloat16 * vc,__nv_bfloat16 
     for(int p=0;p<seq;++p)z+=a[h*ctx+p]*__bfloat162float(vc[(int64_t(p)*kvheads+kh)*dim+d]);
     y[h*dim+d]=__float2bfloat16_rn(z);
 }
-__global__ void swiglu_k(const __nv_bfloat16 * g,const __nv_bfloat16 * u,__nv_bfloat16 * y,int n) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<n){
-        float a=__bfloat162float(g[i]);
-        float s=1.f/(1.f+expf(-a));
-        y[i]=__float2bfloat16_rn(a*s*__bfloat162float(u[i]));
-    }
-}
 }
 namespace tqllm_cuda {
 void gather(const __nv_bfloat16*w,__nv_bfloat16*y,int tok,int n,cudaStream_t s){tqllm_cuda::common::gather_bf16_row(w,tok,y,n,s);}
 void rms(const __nv_bfloat16*x,const __nv_bfloat16*w,__nv_bfloat16*y,int n,float e,cudaStream_t s){rms_k<<<1,256,0,s>>>(x,w,y,n,e);}
 void bias(const __nv_bfloat16*x,const __nv_bfloat16*b,__nv_bfloat16*y,int n,cudaStream_t s){bias_k<<<(n+255)/256,256,0,s>>>(x,b,y,n);}
 void rope(__nv_bfloat16*x,int h,int d,int p,float t,cudaStream_t s){rope_k<<<(h*d+255)/256,256,0,s>>>(x,h,d,p,t);}
-void cache_write(const __nv_bfloat16*k,const __nv_bfloat16*v,__nv_bfloat16*kc,__nv_bfloat16*vc,int p,int h,int d,cudaStream_t s){cache_k<<<(h*d+255)/256,256,0,s>>>(k,v,kc,vc,p,h,d);}
+void cache_write(const __nv_bfloat16*k,const __nv_bfloat16*v,__nv_bfloat16*kc,__nv_bfloat16*vc,int p,int h,int d,cudaStream_t s){tqllm_cuda::common::cache_write_bf16(k,v,kc,vc,p,h,d,s);}
 void scores(const __nv_bfloat16*q,const __nv_bfloat16*k,float*x,int seq,int ctx,int h,int kh,int d,float scale,cudaStream_t s){scores_k<<<dim3(h,seq),64,0,s>>>(q,k,x,seq,ctx,h,kh,d,scale);}
 void softmax(float*x,int seq,int ctx,int h,cudaStream_t s){softmax_k<<<h,256,0,s>>>(x,seq,ctx,h);}
 void attend(const float*a,const __nv_bfloat16*v,__nv_bfloat16*y,int seq,int ctx,int h,int kh,int d,cudaStream_t s){attend_k<<<h,d,0,s>>>(a,v,y,seq,ctx,h,kh,d);}
 void residual(__nv_bfloat16*x,const __nv_bfloat16*y,int n,cudaStream_t s){tqllm_cuda::common::residual_add_bf16(x,y,int64_t(n),s);}
-void swiglu(const __nv_bfloat16*g,const __nv_bfloat16*u,__nv_bfloat16*y,int n,cudaStream_t s){swiglu_k<<<(n+255)/256,256,0,s>>>(g,u,y,n);}
+void swiglu(const __nv_bfloat16*g,const __nv_bfloat16*u,__nv_bfloat16*y,int n,cudaStream_t s){tqllm_cuda::common::swiglu_bf16(g,u,y,int64_t(n),s);}
 void argmax(const float*x,int n,uint32_t*y,cudaStream_t s){tqllm_cuda::common::argmax_ge_neginf_u32(x,n,y,0xffffffffu,s);}
 }

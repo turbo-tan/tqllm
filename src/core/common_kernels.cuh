@@ -1,7 +1,6 @@
 #pragma once
-// FP32 kernels shared by model engines (moved from the GLM-5.3 engine, 11-02, now used by GLM-5.3 and MiniMax-M3): row
-// matvec (plain and split-k), RMSNorm, column gather, type conversions, add, argmax; and the block / warp reductions
-// their kernels and the engines' own kernels build on.
+// Shared CUDA kernels and device reductions: FP32 row matvec (plain and split-k), RMSNorm, column gather,
+// type conversions, BF16 residual add / cache write / SwiGLU / gather, FP32 add, and argmax variants.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -63,6 +62,11 @@ void half_to_f32(const __half * x, float * y, int64_t n, cudaStream_t s);
 void f32_to_half(const float * x, __half * y, int64_t n, cudaStream_t s);
 // x[i] = bf16(float(x[i]) + float(y[i]))
 void residual_add_bf16(__nv_bfloat16 * x, const __nv_bfloat16 * y, int64_t n, cudaStream_t s);
+// kc[pos][h][d] = k[h][d], vc[pos][h][d] = v[h][d]
+void cache_write_bf16(const __nv_bfloat16 * k, const __nv_bfloat16 * v, __nv_bfloat16 * kc, __nv_bfloat16 * vc,
+                      int pos, int kvheads, int dim, cudaStream_t s);
+// y[i] = bf16(a * sigm(a) * float(u[i])), a = float(g[i]); y may alias g or u
+void swiglu_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __nv_bfloat16 * y, int64_t n, cudaStream_t s);
 // out[r][c] = table[ids[r]][c], c < hidden, r < rows
 void gather_bf16(const __nv_bfloat16 * table, const uint32_t * ids, __nv_bfloat16 * out, int rows, int hidden, cudaStream_t s);
 // out[c] = table[token][c], c < hidden

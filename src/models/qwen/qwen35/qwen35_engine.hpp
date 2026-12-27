@@ -20,7 +20,7 @@
 #include "attention_decode.cuh"
 #include "attention_gen.cuh"
 #include "attn_route.hpp"
-#include "qwen2_kernels.cuh"
+#include "common_kernels.cuh"
 #include "gguf.hpp"
 #include "prefill_chunk.hpp"
 #include "gemm_buffer.hpp"
@@ -1408,7 +1408,7 @@ public:
                 }
                 mmx(L.wo, O, A, DB);
                 conv(A, DYN, L.attn_conv_base, 1, Bb);
-                tqllm_cuda::residual(Bb, R, DB * H, stream);
+                tqllm_cuda::common::residual_add_bf16(Bb, R, int64_t(DB) * H, stream);
                 tqllm_cuda::rms_f_multi(Bb, H, 0, L.ffn_norm, A, H, 0, H, 1, DB, cfg.eps, stream);
                 if (!dfl.dspine) mmx(L.conv_ffn, A, DYNF, DB);
                 conv(A, DYNF, L.ffn_conv_base, 0, X);
@@ -1416,7 +1416,7 @@ public:
                 tqllm_cuda::swiglu_multi(T, DB, dfl.ffn, ACT, stream);
                 mmx(L.down, ACT, A, DB);
                 conv(A, DYNF, L.ffn_conv_base, 1, X);
-                tqllm_cuda::residual(X, Bb, DB * H, stream);
+                tqllm_cuda::common::residual_add_bf16(X, Bb, int64_t(DB) * H, stream);
                 if (dfl.dspine) dspine_write(l, DB);
             }
             auto * TE = d_te.as<bf16>();
@@ -1561,7 +1561,7 @@ public:
             mmx(L.wo, O, A, B);
             if (dfl.dspine) ck(cudaMemcpyAsync(Bb, A, size_t(B) * H * 2, cudaMemcpyDeviceToDevice, stream));
             else tqllm_cuda::dflash_conv(A, DYN, cr, L.attn_conv_base, 1, Bb, B, H, dfl.group, stream);
-            tqllm_cuda::residual(Bb, R, B * H, stream);  // Bb = ffn_inp
+            tqllm_cuda::common::residual_add_bf16(Bb, R, int64_t(B) * H, stream);  // Bb = ffn_inp
             tqllm_cuda::rms_f_multi(Bb, H, 0, L.ffn_norm, A, H, 0, H, 1, B, cfg.eps, stream);
             if (!dfl.dspine) mmx(L.conv_ffn, A, DYNF, B);
             if (dfl.dspine) ck(cudaMemcpyAsync(X, A, size_t(B) * H * 2, cudaMemcpyDeviceToDevice, stream));
@@ -1571,7 +1571,7 @@ public:
             mmx(L.down, ACT, A, B);
             if (dfl.dspine) ck(cudaMemcpyAsync(X, A, size_t(B) * H * 2, cudaMemcpyDeviceToDevice, stream));
             else tqllm_cuda::dflash_conv(A, DYNF, cr, L.ffn_conv_base, 1, X, B, H, dfl.group, stream);
-            tqllm_cuda::residual(X, Bb, B * H, stream);
+            tqllm_cuda::common::residual_add_bf16(X, Bb, int64_t(B) * H, stream);
             if (dfl.dspine) dspine_write(l, B);
         }
         auto * TE = d_te.as<bf16>();

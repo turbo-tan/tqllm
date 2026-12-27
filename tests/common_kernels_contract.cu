@@ -297,6 +297,118 @@ void test_adds_and_gather() {
         require(raw16(h_row[size_t(c)]) == raw16(tbl[size_t(11) * H + c]), "gather_bf16_row mismatch");
 }
 
+void test_cache_write_and_swiglu_bf16() {
+    const __nv_bfloat16 kSentinel = bf16_from_bits(0x55AAu);
+
+    // cache_write_bf16: writes exact [pos][kvheads][dim] slice without touching adjacent slots, and ignores invalid args.
+    constexpr int kCtx = 10, kKvHeads = 3, kDim = 97, kWidth = kKvHeads * kDim;
+    std::vector<__nv_bfloat16> hk0(kWidth), hv0(kWidth), hk7(kWidth), hv7(kWidth);
+    for (int i = 0; i < kWidth; ++i) {
+        hk0[size_t(i)] = bf16_from_bits(uint16_t(0x3800u + (i * 13) % 1024));
+        hv0[size_t(i)] = bf16_from_bits(uint16_t(0xBC00u + (i * 17) % 1024));
+        hk7[size_t(i)] = bf16_from_bits(uint16_t(0x3C00u + (i * 19) % 1024));
+        hv7[size_t(i)] = bf16_from_bits(uint16_t(0xC000u + (i * 23) % 1024));
+    }
+    DevBuf<__nv_bfloat16> dk0(kWidth), dv0(kWidth), dk7(kWidth), dv7(kWidth);
+    DevBuf<__nv_bfloat16> dkc(size_t(kCtx) * kWidth), dvc(size_t(kCtx) * kWidth);
+    dk0.put(hk0);
+    dv0.put(hv0);
+    dk7.put(hk7);
+    dv7.put(hv7);
+    dkc.put(std::vector<__nv_bfloat16>(size_t(kCtx) * kWidth, kSentinel));
+    dvc.put(std::vector<__nv_bfloat16>(size_t(kCtx) * kWidth, kSentinel));
+
+    // No-op guards: offset base by 2 rows so erroneous writes to pos=-1 or pos=0 clobber checked sentinel rows 1 or 2.
+    __nv_bfloat16 * const dkc_off = dkc.p + 2 * kWidth;
+    __nv_bfloat16 * const dvc_off = dvc.p + 2 * kWidth;
+    tqllm_cuda::common::cache_write_bf16(dk0.p, dv0.p, dkc_off, dvc_off, -1, kKvHeads, kDim, nullptr);
+    tqllm_cuda::common::cache_write_bf16(dk0.p, dv0.p, dkc_off, dvc_off, 0, 0, kDim, nullptr);
+    tqllm_cuda::common::cache_write_bf16(dk0.p, dv0.p, dkc_off, dvc_off, 0, -1, kDim, nullptr);
+    tqllm_cuda::common::cache_write_bf16(dk0.p, dv0.p, dkc_off, dvc_off, 0, kKvHeads, 0, nullptr);
+    tqllm_cuda::common::cache_write_bf16(dk0.p, dv0.p, dkc_off, dvc_off, 0, kKvHeads, -1, nullptr);
+    // Valid writes with distinct payloads at pos = 0 and pos = 7
+    tqllm_cuda::common::cache_write_bf16(dk0.p, dv0.p, dkc.p, dvc.p, 0, kKvHeads, kDim, nullptr);
+    tqllm_cuda::common::cache_write_bf16(dk7.p, dv7.p, dkc.p, dvc.p, 7, kKvHeads, kDim, nullptr);
+    ck(cudaDeviceSynchronize());
+    auto hkc = dkc.get(), hvc = dvc.get();
+    for (int p = 0; p < kCtx; ++p) {
+        for (int i = 0; i < kWidth; ++i) {
+            const size_t idx = size_t(p) * kWidth + size_t(i);
+            if (p == 0) {
+                require(raw16(hkc[idx]) == raw16(hk0[size_t(i)]), "cache_write_bf16 pos=0 key mismatch");
+                require(raw16(hvc[idx]) == raw16(hv0[size_t(i)]), "cache_write_bf16 pos=0 value mismatch");
+            } else if (p == 7) {
+                require(raw16(hkc[idx]) == raw16(hk7[size_t(i)]), "cache_write_bf16 pos=7 key mismatch");
+                require(raw16(hvc[idx]) == raw16(hv7[size_t(i)]), "cache_write_bf16 pos=7 value mismatch");
+            } else {
+                require(raw16(hkc[idx]) == 0x55AAu, "cache_write_bf16 key sentinel clobbered");
+                require(raw16(hvc[idx]) == 0x55AAu, "cache_write_bf16 value sentinel clobbered");
+            }
+        }
+    }
+
+    // swiglu_bf16: edge sizes, unaligned offsets, exact special cases (0, -0, extremes, RNE, sNaN quieting), and in-place aliasing.
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-12.f, 12.f);
+    for (int n : {0, 1, 7, 8, 9, 513}) {
+        const int cap = n + 4;
+        std::vector<__nv_bfloat16> hg(cap, kSentinel), hu(cap, kSentinel);
+        for (int i = 0; i < n; ++i) {
+            hg[size_t(1 + i)] = __float2bfloat16_rn(dist(rng));
+            hu[size_t(1 + i)] = __float2bfloat16_rn(dist(rng));
+        }
+        if (n >= 8) {
+            hg[1] = __float2bfloat16_rn(0.0f);    hu[1] = __float2bfloat16_rn(3.5f);   // +0.0f -> 0x0000
+            hg[2] = __float2bfloat16_rn(-0.0f);   hu[2] = __float2bfloat16_rn(2.0f);   // -0.0f -> 0x8000
+            hg[3] = __float2bfloat16_rn(0.0f);    hu[3] = __float2bfloat16_rn(-2.0f);  // -0.0f -> 0x8000
+            hg[4] = __float2bfloat16_rn(20.0f);   hu[4] = __float2bfloat16_rn(1.25f);  // 25.0f -> 0x41C8
+            hg[5] = __float2bfloat16_rn(-20.0f);  hu[5] = __float2bfloat16_rn(4.0f);   // ~-1.65e-7 -> exact non-zero BF16
+            hg[6] = __float2bfloat16_rn(3.0f);    hu[6] = __float2bfloat16_rn(1.0f);   // RNE 0x4037 (truncation gives 0x4036)
+            hg[7] = bf16_from_bits(0x7F81u);      hu[7] = __float2bfloat16_rn(1.0f);   // sNaN in g
+            hg[8] = __float2bfloat16_rn(1.0f);    hu[8] = bf16_from_bits(0x7F81u);     // sNaN in u
+        }
+        DevBuf<__nv_bfloat16> dg(cap), du(cap), dy(cap), dg_ip(cap), du_ip(cap);
+        dg.put(hg); du.put(hu); dy.put(std::vector<__nv_bfloat16>(cap, kSentinel));
+        dg_ip.put(hg); du_ip.put(hu);
+        if (n == 0) tqllm_cuda::common::swiglu_bf16(dg.p + 1, du.p + 1, dy.p + 1, -1, nullptr);  // negative n no-op guard
+        tqllm_cuda::common::swiglu_bf16(dg.p + 1, du.p + 1, dy.p + 1, n, nullptr);
+        tqllm_cuda::common::swiglu_bf16(dg_ip.p + 1, du.p + 1, dg_ip.p + 1, n, nullptr);  // in-place y == g
+        tqllm_cuda::common::swiglu_bf16(dg.p + 1, du_ip.p + 1, du_ip.p + 1, n, nullptr);  // in-place y == u
+        ck(cudaDeviceSynchronize());
+        auto hy = dy.get(), hy_g = dg_ip.get(), hy_u = du_ip.get();
+        require(raw16(hy[0]) == 0x55AAu && raw16(hy[size_t(1 + n)]) == 0x55AAu, "swiglu_bf16 out-of-place guard");
+        require(raw16(hy_g[0]) == 0x55AAu && raw16(hy_g[size_t(1 + n)]) == 0x55AAu, "swiglu_bf16 in-place g guard");
+        require(raw16(hy_u[0]) == 0x55AAu && raw16(hy_u[size_t(1 + n)]) == 0x55AAu, "swiglu_bf16 in-place u guard");
+        if (n >= 8) {
+            require(raw16(hy[1]) == 0x0000u, "swiglu_bf16 (+0, 3.5) exact bits");
+            require(raw16(hy[2]) == 0x8000u, "swiglu_bf16 (-0, 2.0) exact -0 bits");
+            require(raw16(hy[3]) == 0x8000u, "swiglu_bf16 (+0, -2.0) exact -0 bits");
+            require(raw16(hy[4]) == 0x41C8u, "swiglu_bf16 (20, 1.25) exact bits");
+            require(raw16(hy[6]) == 0x4037u, "swiglu_bf16 (3, 1) exact RNE bits");
+        }
+        for (int i = 0; i < n; ++i) {
+            const float a = __bfloat162float(hg[size_t(1 + i)]);
+            const float u = __bfloat162float(hu[size_t(1 + i)]);
+            const float ref = a * (1.f / (1.f + std::exp(-a))) * u;
+            const uint16_t got = raw16(hy[size_t(1 + i)]);
+            require(got == raw16(hy_g[size_t(1 + i)]), "swiglu_bf16 in-place g != out-of-place");
+            require(got == raw16(hy_u[size_t(1 + i)]), "swiglu_bf16 in-place u != out-of-place");
+            if (std::isnan(ref)) {
+                require((got & 0x7FC0u) == 0x7FC0u, "swiglu_bf16 NaN must be quiet");
+            } else {
+                const uint16_t exp_bits = f32_to_bf16_bits_cpu(ref);
+                if (n >= 8 && i < 6) {
+                    require(got == exp_bits, "swiglu_bf16 special case bit mismatch at " + std::to_string(i));
+                } else {
+                    require((got & 0x8000u) == (exp_bits & 0x8000u) &&
+                                std::abs(int(got & 0x7FFFu) - int(exp_bits & 0x7FFFu)) <= 1,
+                            "swiglu_bf16 >1 ULP mismatch at " + std::to_string(i));
+                }
+            }
+        }
+    }
+}
+
 void test_argmax() {
     constexpr int N = 4099;
     std::vector<float> x(N, -10.f);
@@ -683,6 +795,7 @@ int main() {
     }
     test_conversions();
     test_adds_and_gather();
+    test_cache_write_and_swiglu_bf16();
     test_argmax();
     test_edge_sizes();
     test_radix_topk();
