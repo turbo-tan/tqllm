@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace tqllm::fitq {
 
@@ -100,19 +101,22 @@ constexpr int v2_split_k(int cols, int rows, int tokens) {
 }
 
 // Pure decode split-K planner for routed experts (flat & dedup).
-// Large-K short-N projections (cols >= 4096, rows <= 2048, e.g. down 1536x7168) always use splits = 2
-// so 32-row 4-K-warp dot_dedup saturates SMs without 128-row wave-tail stalls across K = 1..22+.
+// Large-K short-N projections (cols >= 4096, rows <= 2048, e.g. down 1536x7168) use splits = 4 so the
+// 128-row 4-CTA/SM dedup kernel saturates SMs across both partial-VRAM (a = 4..20) and full-VRAM verify.
 constexpr int v2_decode_splits(int rows, int cols, int assignments, int projections) noexcept {
-    if (cols >= 4096 && rows <= 2048) return 2;
+    if (cols >= 4096 && rows <= 2048) return 4;
     return (cols >= 1024 && int64_t(assignments) * ((rows + 31) / 32) * projections <= 512) ? 2 : 1;
 }
 
 // Monotonic flat/dedup decode extra-workspace upper bound over 1..assignments.
 constexpr size_t v2_expert_flat_extra_bytes(int rows, int cols, int64_t assignments, int projections) noexcept {
-    if (rows <= 0 || cols <= 0 || assignments <= 0 || projections <= 0) return 0;
+    if (rows <= 0 || cols <= 0 || assignments <= 0 || projections <= 0 ||
+        assignments > std::numeric_limits<int>::max()) return 0;
     const int64_t per = int64_t((rows + 31) / 32) * projections;
-    int64_t worst = (cols >= 4096 && rows <= 2048) ? (2 * assignments) : assignments;
-    if (cols >= 1024 && per > 0) {
+    int64_t worst = assignments;
+    if (cols >= 4096 && rows <= 2048) {
+        worst = 4 * assignments;
+    } else if (cols >= 1024 && per > 0) {
         const int64_t max_split2 = std::min<int64_t>(assignments, 512 / per);
         worst = std::max(worst, 2 * max_split2);
     }

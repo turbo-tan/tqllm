@@ -41,19 +41,19 @@ int main() {
         }
     }
 
-    // FITQ 2.0 pure dispatch & workspace rules (dense split-K, fused rot_out=1, routed down splits=2, wide128).
+    // FITQ 2.0 pure dispatch & workspace rules (dense split-K, fused rot_out=1, routed down splits=4, wide128).
     if (v2_split_k(5632, 262144, 1) != 1 || v2_split_k(5632, 16512, 8) != 1 ||
         v2_split_k(5632, 16384, 8) != 2 || v2_split_k(5632, 15360, 4) != 2 ||
         v2_split_k(5632, 8320, 1) != 2 || v2_split_k(2048, 8320, 1) != 1 ||
         v2_split_k(5632, 8192, 4) != 4 || v2_split_k(5632, 2048, 4) != 8 ||
         v2_split_k(2048, 2048, 4) != 2 || v2_split_k(1024, 2048, 4) != 1 ||
         v2_split_k(5632, 2048, 9) != 1 ||
-        v2_decode_splits(1536, 7168, 352, 1) != 2 || v2_decode_splits(1536, 7168, 352, 2) != 2 ||
-        v2_decode_splits(2048, 4096, 128, 1) != 2 || v2_decode_splits(2176, 4096, 128, 1) != 1 ||
+        v2_decode_splits(1536, 7168, 352, 1) != 4 || v2_decode_splits(1536, 7168, 352, 2) != 4 ||
+        v2_decode_splits(2048, 4096, 128, 1) != 4 || v2_decode_splits(2176, 4096, 128, 1) != 1 ||
         v2_decode_splits(7168, 1536, 48, 1) != 1 || v2_decode_splits(512, 1536, 32, 1) != 2 ||
         v2_decode_splits(512, 1536, 33, 1) != 1 || v2_decode_splits(512, 512, 1, 1) != 1 ||
-        v2_expert_flat_extra_bytes(1536, 7168, 352, 1) != size_t(2) * 352u * 1536u * sizeof(float) ||
-        v2_expert_flat_extra_bytes(1536, 7168, 352, 2) != size_t(4) * 352u * 1536u * sizeof(float) ||
+        v2_expert_flat_extra_bytes(1536, 7168, 352, 1) != size_t(4) * 352u * 1536u * sizeof(float) ||
+        v2_expert_flat_extra_bytes(1536, 7168, 352, 2) != size_t(8) * 352u * 1536u * sizeof(float) ||
         v2_expert_flat_extra_bytes(7168, 1536, 352, 1) != size_t(352) * 7168u * sizeof(float) ||
         !v2_plan_uses_fused(plan_v2_dense_mma(262144, 5632, 4), 7u) ||
         v2_plan_uses_fused(plan_v2_dense_mma(262144, 5632, 4), 7u | (7u << 8)) ||
@@ -190,6 +190,31 @@ int main() {
                 }
             }
         }
+    }
+    for (int rows : {128, 512, 1536, 2048, 2176, 7168}) {
+        for (int cols : {512, 1024, 1536, 4096, 7168}) {
+            for (int projections : {1, 2}) {
+                size_t prev = 0;
+                for (int a = 1; a <= 64; ++a) {
+                    const size_t exact =
+                        size_t(projections) * size_t(v2_decode_splits(rows, cols, a, projections)) *
+                        size_t(a) * size_t(rows) * sizeof(float);
+                    const size_t bound = v2_expert_flat_extra_bytes(rows, cols, a, projections);
+                    if (bound < exact || bound < prev) {
+                        std::fprintf(stderr, "FITQ 2.0 expert flat extra non-monotonic at r=%d c=%d p=%d a=%d\n",
+                                     rows, cols, projections, a);
+                        return 1;
+                    }
+                    prev = bound;
+                }
+            }
+        }
+    }
+    const int64_t big_a = int64_t(std::numeric_limits<int>::max()) + 1;
+    if (v2_expert_flat_extra_bytes(1536, 7168, big_a, 1) != 0u ||
+        v2_expert_flat_extra_bytes(1536, 7168, int64_t(std::numeric_limits<int>::max()) * std::numeric_limits<int>::max(), 2) != 0u) {
+        std::fputs("FITQ 2.0 v2_expert_flat_extra_bytes did not reject oversized assignment count\n", stderr);
+        return 1;
     }
     return 0;
 }

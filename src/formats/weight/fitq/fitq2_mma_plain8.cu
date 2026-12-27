@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(256, 4) fitq2_p8_mma32_fused_k(
     const V2OffsetRowMap row_map{token0};
 
     __shared__ V2PrefillSmem smem;
-    v2_stage_prefill32_block(act, x_base, q_aligned16, words, nb, row_map, tok_count, warp, lane, 0, smem.stage[0]);
+    v2_stage_prefill32_block(act, x_base, q_aligned16, words, nb, row_map, tok_count, warp, lane, 0, smem.stage[0], false);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !TQLLM_SM70_PATH
     tqllm_dev::cp_async_wait<0>();
 #endif
@@ -141,7 +141,7 @@ __global__ void __launch_bounds__(256, 4) fitq2_p8_mma32_fused_k(
         const V2PrefillActStage & cur = smem.stage[b & 1];
         if (b + 1 < nb) {
             v2_stage_prefill32_block(
-                act, x_base, q_aligned16, words, nb, row_map, tok_count, warp, lane, b + 1, smem.stage[(b + 1) & 1]);
+                act, x_base, q_aligned16, words, nb, row_map, tok_count, warp, lane, b + 1, smem.stage[(b + 1) & 1], false);
         }
 
         int dot[kV2PrefillCols / 8][4] = {};
@@ -199,7 +199,7 @@ __global__ void __launch_bounds__(512, 1) fitq2_p8_mma128_fused_k(
     const uint32_t ld_h = (lane >> 3) & 1u;
     const uint32_t ld_col_off = uint32_t(col_base + int((lane >> 4) << 3) + int(ld_r)) << 5;
 
-    v2_stage_prefill128_block(act, x_base, q_aligned16, words, nb, row_map, tok_count, warp, lane, 0, smem.pipe.act[0]);
+    v2_stage_prefill128_block(act, x_base, q_aligned16, words, nb, row_map, tok_count, warp, lane, 0, smem.pipe.act[0], false);
     #pragma unroll
     for (int s = 0; s < 4; ++s) {
         const size_t sw = size_t(s << 3);
@@ -218,7 +218,7 @@ __global__ void __launch_bounds__(512, 1) fitq2_p8_mma128_fused_k(
         uint2 nw[4];
         if (has_next) {
             v2_stage_prefill128_block(
-                act, x_base, q_aligned16, words, nb, row_map, tok_count, warp, lane, b + 1, smem.pipe.act[nxt]);
+                act, x_base, q_aligned16, words, nb, row_map, tok_count, warp, lane, b + 1, smem.pipe.act[nxt], false);
             const size_t b_w = size_t((b + 1) << 5);
             #pragma unroll
             for (int s = 0; s < 4; ++s) {

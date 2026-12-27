@@ -719,11 +719,11 @@ void test_routed_experts_all_modes() {
 
 void test_decode_fused_norot_and_splitk() {
     std::printf("-- test_decode_fused_norot_and_splitk --\n");
-    // Verify dense decode fused rot_out==1 (lm_head path), splits==2 (8320x4096), and routed down splits==2 (>512 regime).
+    // Verify dense decode fused rot_out==1 (lm_head path), splits==2 (8320x4096), and routed down splits==4 (>512 regime).
     check(v2_split_k(5632, 262144, 1) == 1 && v2_split_k(5632, 15360, 4) == 2 && v2_split_k(5632, 5632, 4) == 4,
           "v2_split_k decode rules");
-    check(v2_decode_splits(1536, 7168, 88, 1) == 2 && v2_decode_splits(7168, 1536, 48, 1) == 1,
-          "v2_decode_splits rules (down splits=2, up splits=1)");
+    check(v2_decode_splits(1536, 7168, 88, 1) == 4 && v2_decode_splits(7168, 1536, 48, 1) == 1,
+          "v2_decode_splits rules (down splits=4, up splits=1)");
     check(v2_exact_workspace_bytes(262144, 5632, 8, true, 7u) == 0u,
           "fused mma8 rot_out=1 with shared_act needs zero workspace");
     check(v2_exact_workspace_bytes(262144, 5632, 8, true, 7u | (7u << 8)) > 0u,
@@ -884,15 +884,15 @@ void test_decode_fused_norot_and_splitk() {
         }
     }
 
-    // 3. Routed down splits==2 in the >512 regime (rows=512 <= 2048, cols=4096, K=12, n=4 -> a=48,
+    // 3. Routed down splits==4 in the >512 regime (rows=512 <= 2048, cols=4096, K=12, n=4 -> a=48,
     //    a*(rows/32)=768 > 512): genuinely exercises the cols>=4096 && rows<=2048 rule for both
-    //    single (down) and paired (gateup) projections, flat & dedup + CUDA graph capture.
+    //    single (down) and paired (gateup) projections, flat & 128-row dedup + multi-replay CUDA graph capture.
     {
         const auto * efmt = weight_format(GGML_FITQ2_EXPS);
         const int rows = 512, cols = 4096, n_exp = 12, tokens = 4, topk = 12, a = tokens * topk;
-        check(int64_t(a) * ((rows + 31) / 32) > 512 && v2_decode_splits(rows, cols, a, 1) == 2 &&
-              v2_decode_splits(rows, cols, a, 2) == 2,
-              "routed down splits=2 test genuinely exercises >512 cols>=4096&&rows<=2048 branch");
+        check(int64_t(a) * ((rows + 31) / 32) > 512 && v2_decode_splits(rows, cols, a, 1) == 4 &&
+              v2_decode_splits(rows, cols, a, 2) == 4,
+              "routed down splits=4 test genuinely exercises >512 cols>=4096&&rows<=2048 branch");
         std::vector<std::vector<char>> raws(n_exp);
         for (int e = 0; e < n_exp; ++e) raws[e] = make_v2_payload(3, rows, cols, true, true, 4400u + uint32_t(e));
         const size_t sb = raws[0].size();
@@ -922,10 +922,10 @@ void test_decode_fused_norot_and_splitk() {
         A8ExpertRoutes r_dd{d_sl.p, nullptr, nullptr, tokens, topk, 0, 0, d_dm.p, n_exp};
         const size_t ex_b = efmt->expert_a8_extra_bytes(rows, cols, r_fl, false);
         const size_t ex_paired_b = efmt->expert_a8_extra_bytes(rows, cols, r_fl, true);
-        check(ex_b == size_t(2) * size_t(a) * size_t(rows) * sizeof(float),
-              "down splits=2 >512 extra_bytes == 2*a*rows*4");
-        check(ex_paired_b == size_t(4) * size_t(a) * size_t(rows) * sizeof(float),
-              "paired splits=2 >512 extra_bytes == 4*a*rows*4");
+        check(ex_b == size_t(4) * size_t(a) * size_t(rows) * sizeof(float),
+              "down splits=4 >512 extra_bytes == 4*a*rows*4");
+        check(ex_paired_b == size_t(8) * size_t(a) * size_t(rows) * sizeof(float),
+              "paired splits=4 >512 extra_bytes == 8*a*rows*4");
         DevBuf<char> dws(efmt->a8_act_bytes(cols, a)), dex(ex_b);
         efmt->expert_down_a8(db, rows, dx.p, r_fl, {dy_flat.p}, false, nullptr, dws.p, dex.p);
         ck(cudaDeviceSynchronize());
@@ -940,23 +940,40 @@ void test_decode_fused_norot_and_splitk() {
         ck(cudaGraphInstantiate(&gx, gr, nullptr, nullptr, 0));
         ck(cudaGraphLaunch(gx, gs));
         ck(cudaStreamSynchronize(gs));
+
+        const auto fl = dy_flat.get(size_t(a) * rows), dd = dy_dedup.get(size_t(a) * rows);
+        check(std::memcmp(fl.data(), dd.data(), fl.size() * sizeof(float)) == 0,
+              "down splits=4 flat vs dedup graph bitwise parity");
+        std::vector<float> ref_row(rows), x_row(cols);
+        auto check_down = [&](const std::vector<float> & got, const std::vector<__half> & xh, const char * msg) {
+            for (int idx : {0, 11, 24, 47}) {
+                for (int c = 0; c < cols; ++c) x_row[c] = __half2float(xh[size_t(idx) * cols + c]);
+                fitq2_a8_block128_matvec(raws[slots[idx]], x_row.data(), ref_row.data(), rows, cols);
+                for (int r = 0; r < rows; ++r)
+                    check(std::fabs(got[size_t(idx) * rows + r] - ref_row[r]) <= 2e-3f, msg);
+            }
+        };
+        check_down(dd, x_h, "down splits=4 dedup graph parity");
+        // Replay the same captured graph with fresh inputs to confirm zero stale accum_buf carry-over.
+        const auto x_f2 = make_inputs(cols, a, 4455u);
+        std::vector<__half> x_h2(x_f2.size());
+        for (size_t i = 0; i < x_f2.size(); ++i) x_h2[i] = __float2half_rn(x_f2[i]);
+        ck(cudaMemcpyAsync(dx.p, x_h2.data(), x_h2.size() * sizeof(__half), cudaMemcpyHostToDevice, gs));
+        ck(cudaGraphLaunch(gx, gs));
+        ck(cudaStreamSynchronize(gs));
         cudaGraphExecDestroy(gx);
         cudaGraphDestroy(gr);
         cudaStreamDestroy(gs);
+        check_down(dy_dedup.get(size_t(a) * rows), x_h2, "down splits=4 dedup graph replay #2 parity");
 
-        const auto fl = dy_flat.get(size_t(a) * rows), dd = dy_dedup.get(size_t(a) * rows);
-        std::vector<float> ref_row(rows), x_row(cols);
-        for (int idx : {0, 11, 24, 47}) {
-            for (int c = 0; c < cols; ++c) x_row[c] = __half2float(x_h[size_t(idx) * cols + c]);
-            fitq2_a8_block128_matvec(raws[slots[idx]], x_row.data(), ref_row.data(), rows, cols);
-            for (int r = 0; r < rows; ++r) {
-                const size_t o = size_t(idx) * rows + r;
-                check(std::fabs(fl[o] - ref_row[r]) <= 2e-3f, "down splits=2 flat parity");
-                check(std::fabs(dd[o] - ref_row[r]) <= 2e-3f, "down splits=2 dedup graph parity");
-            }
-        }
-
-        // Paired gate+up in the same >512 splits=2 regime (with explicit paired extra workspace in CUDA graph).
+        // Paired gate+up with distinct banks (FQ3P5 vs FQ5, opposite rot_out) in >512 splits=4 CUDA graph.
+        std::vector<std::vector<char>> raws_u(n_exp);
+        for (int e = 0; e < n_exp; ++e)
+            raws_u[e] = make_v2_payload((e & 1) ? kFitqCodeFq5 : kFitqCodeFq6, rows, cols, (e & 1) == 0, true, 4465u + e);
+        size_t sb_u = 0;
+        const auto bank_u_h = pack_padded_v2_bank(raws_u, sb_u);
+        const Mat db_u{dup(bank_u_h.data(), bank_u_h.size()), GGML_FITQ2_EXPS, rows * n_exp, cols,
+                       nullptr, efmt, nullptr, uint32_t(sb_u)};
         const auto x_tok = make_inputs(cols, tokens, 4460u);
         DevBuf<float> dx_tok(x_tok.size()), dg_out(size_t(a) * rows), du_out(size_t(a) * rows);
         dx_tok.put(x_tok);
@@ -966,7 +983,7 @@ void test_decode_fused_norot_and_splitk() {
         cudaGraph_t pgr = nullptr;
         cudaGraphExec_t pgx = nullptr;
         ck(cudaStreamBeginCapture(pgs, cudaStreamCaptureModeGlobal));
-        efmt->expert_gateup_a8(db, db, rows, dx_tok.p, r_dd, {dg_out.p}, {du_out.p}, false, pgs, dws_p.p, {}, dex_p.p);
+        efmt->expert_gateup_a8(db, db_u, rows, dx_tok.p, r_dd, {dg_out.p}, {du_out.p}, false, pgs, dws_p.p, {}, dex_p.p);
         ck(cudaStreamEndCapture(pgs, &pgr));
         ck(cudaGraphInstantiate(&pgx, pgr, nullptr, nullptr, 0));
         ck(cudaGraphLaunch(pgx, pgs));
@@ -975,12 +992,16 @@ void test_decode_fused_norot_and_splitk() {
         cudaGraphDestroy(pgr);
         cudaStreamDestroy(pgs);
         const auto gh = dg_out.get(size_t(a) * rows), uh = du_out.get(size_t(a) * rows);
-        check(gh == uh, "paired gateup splits=2 >512 identical banks match bitwise");
+        check(gh != uh, "paired asymmetric splits=4 banks produce distinct outputs");
+        std::vector<float> ref_u(rows);
         for (int idx : {0, 23, 47}) {
             const int tk = idx / topk;
             fitq2_a8_block128_matvec(raws[slots[idx]], x_tok.data() + size_t(tk) * cols, ref_row.data(), rows, cols);
-            for (int r = 0; r < rows; ++r)
-                check(std::fabs(gh[size_t(idx) * rows + r] - ref_row[r]) <= 2e-3f, "paired gateup splits=2 >512 parity");
+            fitq2_a8_block128_matvec(raws_u[slots[idx]], x_tok.data() + size_t(tk) * cols, ref_u.data(), rows, cols);
+            for (int r = 0; r < rows; ++r) {
+                check(std::fabs(gh[size_t(idx) * rows + r] - ref_row[r]) <= 2e-3f, "paired gate splits=4 >512 parity");
+                check(std::fabs(uh[size_t(idx) * rows + r] - ref_u[r]) <= 2e-3f, "paired up splits=4 >512 parity");
+            }
         }
     }
 }
@@ -1098,6 +1119,9 @@ void test_negative_contracts() {
     A8ExpertRoutes r_bad_hc{nullptr, d_sl.p, d_sl.p, 2, 1, 2, 4, nullptr, 0, bad_hc};
     expect_throw([&] { (void) efmt->expert_a8_extra_bytes(128, 128, r_bad_hc, false); },
                  "host_counts exceeding route capacity rejected");
+    A8ExpertRoutes r_ovf{d_sl.p, nullptr, nullptr, std::numeric_limits<int>::max(), std::numeric_limits<int>::max()};
+    expect_throw([&] { (void) efmt->expert_a8_extra_bytes(1536, 7168, r_ovf, true); },
+                 "flat expert_a8_extra_bytes assignment overflow rejected");
     expect_throw([&] { efmt->expert_gateup_a8(slot_m, {}, 128, d_out.p, r_bad_hc, {d_out.p}, {}, false, nullptr); },
                  "expert_gateup_a8 oversized host_counts rejected");
     expect_throw([&] { efmt->expert_down_a8(slot_m, 128, reinterpret_cast<const __half *>(d_out.p), r_bad_hc, {d_out.p}, false, nullptr); },
