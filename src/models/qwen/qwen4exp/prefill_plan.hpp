@@ -47,7 +47,6 @@ struct PrefillSizingPolicy {
     bool kv_inline_single_chunk = false;// 1-chunk kv_inline: MTP K/V runs per chunk inside arena, no post-trunk staging peak
     size_t arena_now = 0;               // already-allocated arena bytes deducted from additional device bytes needed
     size_t staging_now = 0;             // already-allocated staging bytes deducted from staging
-    size_t fp8_now = 0;                 // already-allocated FP8 GEMM bytes deducted from fp8_gemm
 };
 
 struct PrefillTuning {
@@ -234,7 +233,7 @@ inline PrefillChunkBytes prefill_chunk_bytes(const PrefillShape & s, const Prefi
     const size_t full_arena = std::max(t.arena_bytes, prefill_arena_bytes(arena_toks));
     b.arena = full_arena > t.policy.arena_now ? full_arena - t.policy.arena_now : 0;
     b.dense_cache = (t.policy.one_pass_max > 0 && int(n) <= t.policy.one_pass_max) ? 0 : t.dense_cache_bytes;
-    b.fp8_gemm = t.fp8_gemm_bytes > t.policy.fp8_now ? t.fp8_gemm_bytes - t.policy.fp8_now : 0;
+    b.fp8_gemm = t.fp8_gemm_bytes;
     b.workspace = t.workspace_bytes;
     return b;
 }
@@ -460,6 +459,19 @@ inline void apply_fp8_gemm_plan(PrefillPlan & plan, size_t fp8_add_bytes, size_t
     const size_t ctx_bytes = plan.need > peak0 ? plan.need - peak0 : 0;
     plan.chunk.fp8_gemm = prefill_add_sat(plan.chunk.fp8_gemm, fp8_add_bytes);
     plan.trunk_peak = prefill_add_sat(plan.trunk_peak, fp8_add_bytes);
+    plan.need = prefill_add_sat(std::max(plan.trunk_peak, plan.catchup_peak), ctx_bytes);
+    plan.release = plan.need > free_bytes ? plan.need - free_bytes : 0;
+}
+// Restore staging bytes when an all_experts_resident plan (staging == 0) must borrow banks.
+inline void apply_staging_restore(PrefillPlan & plan, size_t staging_bytes, size_t free_bytes,
+                                  bool kv_inline_single_chunk = false) {
+    if (!staging_bytes) return;
+    const size_t peak0 = std::max(plan.trunk_peak, plan.catchup_peak);
+    const size_t ctx_bytes = plan.need > peak0 ? plan.need - peak0 : 0;
+    plan.chunk.staging = prefill_add_sat(plan.chunk.staging, staging_bytes);
+    plan.trunk_peak = prefill_add_sat(plan.trunk_peak, staging_bytes);
+    if (!(plan.chunks == 1 && kv_inline_single_chunk))
+        plan.catchup_peak = prefill_add_sat(plan.catchup_peak, staging_bytes);
     plan.need = prefill_add_sat(std::max(plan.trunk_peak, plan.catchup_peak), ctx_bytes);
     plan.release = plan.need > free_bytes ? plan.need - free_bytes : 0;
 }

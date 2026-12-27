@@ -64,14 +64,13 @@ int main() {
     }
     {   // #260: MXFP8 prefill buffers are sized and admitted by the computed memory plan (Full -> Compact -> Off),
         // replacing the fixed card-size cutoff cliff while preserving TQFN_PREFILL_MXFP8 and --exact strict overrides.
-        check(prefill_mxfp8_enabled(false, nullptr) && prefill_mxfp8_enabled(false, "1") &&
-              !prefill_mxfp8_enabled(false, "0") &&
-              !prefill_mxfp8_enabled(true, nullptr) && !prefill_mxfp8_enabled(true, "1"),
-              "--exact strict disables default-on SM12x MXFP8 prefill");
+        Fp8PrefillConfig elig; elig.supported = true; elig.tokens = 256;
         check(fp8_prefill_env_override(nullptr) == -1 && fp8_prefill_env_override("") == -1 &&
               fp8_prefill_env_override("0") == 0 && fp8_prefill_env_override("off") == 0 &&
               fp8_prefill_env_override("1") == 1 && fp8_prefill_env_override("on") == 1,
               "fp8_prefill_env_override preserves auto (-1) / off (0) / on (1) semantics");
+        elig.exact_strict = true; elig.env_override = 1;
+        check(!fp8_prefill_eligible(elig), "--exact strict disables default-on SM12x MXFP8 prefill");
 
         // Qwen4-35B-A3B geometry (hidden=2048, widest dense quantized matrix ssm_out=4096, max weights=12 MiB elems):
         Fp8PrefillConfig cfg;
@@ -185,15 +184,22 @@ int main() {
                   "#260: picked_no_borrow with mtp_live>0 keeps release==0 when plan+fp8 fits free_now + mtp_live");
         }
         // Release policy & head FP8 check (no card-size switch):
-        check(should_release_fp8_prefill(false, 0, mb(10000)) &&
-              !should_release_fp8_prefill(true, 0, mb(10000)) &&
-              !should_release_fp8_prefill(false, mb(500), mb(4000)) &&
-              should_release_fp8_prefill(false, mb(500), mb(1000)),
-              "#260: release policy releases transient FP8 buffers after prefill and keeps warm buffers when ample");
+        check(should_release_fp8_prefill(false, 0, mb(10000), mb(2048)) &&
+              !should_release_fp8_prefill(true, 0, mb(10000), mb(2048)) &&
+              !should_release_fp8_prefill(false, mb(500), mb(4000), mb(2048)) &&
+              should_release_fp8_prefill(false, mb(500), mb(1000), mb(2048)),
+              "#260: release policy releases transient FP8 buffers after prefill and keeps warm buffers above keep_bytes");
         check(!head_fp8_fits(false, mb(2200), 248320, 2048, 64 * kMiB, mb(512), 256) &&
               head_fp8_fits(false, mb(2500), 248320, 2048, 64 * kMiB, mb(512), 256) &&
               !head_fp8_fits(true, mb(2500), 248320, 2048, 64 * kMiB, mb(512), 256),
               "#260: head_fp8_fits checks full head + init + fp8_tmp + logits + keep without small_card switch");
+        // #260 review Finding 4: head_fp8_reuse_fits re-checks VRAM when expanding shortlist -> full head or after fp8_tmp_ was freed.
+        check(!head_fp8_reuse_fits(false, mb(800), 248320, 2048, 256, mb(512), false, 0, mb(16), mb(4), mb(1), mb(1), 0, 0, true) &&
+              head_fp8_reuse_fits(false, mb(2300), 248320, 2048, 256, mb(512), false, 0, mb(16), mb(4), mb(1), mb(1), 0, 0, true) &&
+              head_fp8_reuse_fits(false, mb(600), 248320, 2048, 256, mb(512), true, 0, mb(16), mb(4), mb(1), mb(1), 0, mb(250), true) &&
+              !head_fp8_reuse_fits(false, mb(1550), 248320, 2048, 256, mb(512), false, 0, mb(16), mb(4), mb(1), mb(1), 0, 0, false) &&
+              head_fp8_reuse_fits(false, mb(2050), 248320, 2048, 256, mb(512), false, 0, mb(16), mb(4), mb(1), mb(1), 0, 0, false),
+              "#260 review 4: head_fp8_reuse_fits enforces free VRAM for shortlist->full expansion and freed fp8_tmp_");
 
         // Joint chunk + FP8 selection: when plain chunk 28672 leaves only ~100 MiB (92K on 16 GB),
         // prefill_choice_with_fp8 steps down 1/8 to 24576 so Full MXFP8 fits, while staying at 16384 Off if ultra-tight.
@@ -221,7 +227,7 @@ int main() {
         const auto c_tight = prefill_choice_with_fp8(sh35, tune_mock, cfg, 92253, min_need + mb(20), 0, 0, 16384, 512, 16384);
         check(c_tight.chunk == 16384, "#260: prefill_choice_with_fp8 falls back to plain chunk when FP8 does not fit");
 
-        // Forced TQFN_PREFILL_MXFP8=1 on a tight chunk caps ledger_plan growth at headroom so prompt is not refused.
+        // Forced TQFN_PREFILL_MXFP8=1 on a tight chunk must charge honestly (not clamp below init_bytes / add_bytes).
         {
             tqllm::PrefillPlan plan, ledger;
             plan.trunk_peak = mb(9500); plan.catchup_peak = mb(6900); plan.need = mb(11244);
@@ -231,8 +237,102 @@ int main() {
             ain.free_now = mb(690); ain.mtp_live = mb(104); ain.banks_total = mb(10590);
             ain.cfg = cfg_on; ain.cfg.tokens = 28672;
             const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
-            check(admitted.mode == Fp8PrefillMode::Compact && ledger.need == mb(11384),
-                  "#260: TQFN_PREFILL_MXFP8=1 caps ledger growth at headroom instead of refusing prompt");
+            check(admitted.mode == Fp8PrefillMode::Compact &&
+                  ledger.need == mb(11244) + admitted.add_bytes &&
+                  admitted.add_bytes >= admitted.init_bytes,
+                  "#260 review: TQFN_PREFILL_MXFP8=1 charges full add_bytes honestly instead of clamping below init_bytes");
+        }
+        // #260 review Finding 1a: res_budget must never be sized from unborrowed banks_total when borrowing banks.
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(3500); plan.catchup_peak = mb(2000); plan.need = mb(4096);
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.free_now = mb(1024); ain.banks_total = mb(16384);
+            ain.cfg = cfg;
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Full && admitted.res_budget == 0,
+                  "#260 review 1a: borrowing banks must not grant unbudgeted res_budget out of unborrowed banks_total");
+        }
+        // #260 review Finding 1c: borrow_spare_bytes (384 MiB on non-small_card) must be included when FP8 flips release 0 -> >0.
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(4000); plan.catchup_peak = mb(2000); plan.need = mb(4950); plan.release = 0;
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.free_now = mb(5000); ain.banks_total = mb(300);  // 350 MiB raw headroom, but 0-> >0 release needs 384 MiB spare!
+            ain.cfg = cfg;
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Off && ledger.need == mb(4950) && ledger.release == 0,
+                  "#260 review 1c: 0 -> >0 release flip accounts for 384 MiB borrow spare before admitting FP8");
+        }
+        // #260 review Finding 1a (unborrowed res_budget stability): granted only from unborrowed headroom above kept banks,
+        // and fp8_res_now prevents steady-state thrashing across consecutive requests.
+        {
+            tqllm::PrefillPlan base_p, plan, ledger;
+            base_p.trunk_peak = mb(3000); base_p.catchup_peak = mb(1500); base_p.need = mb(4096); base_p.release = 0;
+            plan = base_p; ledger = base_p;
+            Fp8AdmitInput ain;
+            ain.stay_resident = true; ain.free_now = mb(20000); ain.banks_total = mb(10000);
+            ain.cfg = cfg;
+            const Fp8PrefillPlan a1 = admit_fp8_prefill(ain, plan, ledger);
+            check(a1.mode == Fp8PrefillMode::Full && a1.res_budget > mb(3000) && a1.res_budget <= (size_t(4) << 30),
+                  "#260 review 1a: unborrowed >=12 GiB headroom grants res_budget without borrowing banks");
+            // Next request has free_now reduced by retained res_now == a1.res_budget: res_budget must stay equal!
+            tqllm::PrefillPlan p2 = base_p, l2 = base_p;
+            Fp8AdmitInput ain2 = ain;
+            ain2.free_now = ain.free_now - a1.res_budget;
+            ain2.cfg.fp8_res_now = a1.res_budget;
+            const Fp8PrefillPlan a2 = admit_fp8_prefill(ain2, p2, l2);
+            check(a2.res_budget == a1.res_budget && a2.add_bytes == a1.add_bytes,
+                  "#260 review 1a+2: retained fp8_res_now neither collapses add_bytes nor thrashes res_budget");
+        }
+        // #260 review Finding 1b: split rank whose all_experts_resident omitted staging (staging == 0) must restore
+        // staging_if_borrow when borrowing banks, and stay Off if staging + FP8 + spare does not fit avail.
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(3000); plan.catchup_peak = mb(1500); plan.need = mb(4000); plan.release = 0;
+            plan.chunk.staging = 0;
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.stay_resident = false; ain.free_now = mb(4050); ain.banks_total = mb(1000);
+            ain.staging_if_borrow = mb(500);
+            ain.cfg = cfg;
+            // Raw headroom is 1000+50=1050 MiB, enough for Full (~188) + spare (384), AND + staging (500) = 1072 > 1050!
+            // Compact (~136) + staging (500) + spare (384) = 1020 <= 1050 -> admits Compact and restores 500 MiB staging!
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Compact &&
+                  plan.chunk.staging == mb(500) &&
+                  ledger.need == mb(4000) + admitted.add_bytes + mb(500) &&
+                  ledger.release > 0,
+                  "#260 review 1b: split all_experts_resident restores staging_if_borrow when borrowing banks");
+        }
+        // #260 review Finding 1c: mtp_will_clear + mtp_live ordering helper.
+        {
+            check(!fp8_mtp_clears_before_admit(false, true, true, mb(100), true),
+                  "#260 review 1c: single-chunk prompt (T <= chunk) never clears MTP or counts mtp_live");
+            tqllm::PrefillPlan plan, ledger;
+            plan.need = mb(5000); plan.release = 0; ledger = plan; ledger.need = mb(5150); ledger.release = mb(150);
+            const auto settled = fp8_settle_mtp_clear(true, false, false, true, mb(500), mb(5000), plan, ledger);
+            check(settled.mtp_will_clear && ledger.release == 0 && plan.release == 0,
+                  "#260 review 1c: 0 -> >0 release flip on T>chunk clears MTP and settles release against mtp_live");
+        }
+        // #260 review Finding 3: output_hc_down.weight (max_x_cols=8192) and inline MTP eh_proj (m * hc x 2*h) sizing.
+        {
+            Fp8PrefillConfig cfg_hc = cfg;
+            cfg_hc.tokens = 2048; cfg_hc.sub = 2048; cfg_hc.hidden = 2048;
+            cfg_hc.max_x_cols = 8192;  // output_hc_down.weight (2048 * 4 = 8192)
+            cfg_hc.hc = 4; cfg_hc.mtp_eh_cols = 4096;  // eh_proj: 2048*4 = 8192 rows x 4096 cols = 32 MiB
+            const Fp8PrefillPlan p_with_eh = size_fp8_prefill_mode(cfg_hc, Fp8PrefillMode::Compact, 0);
+            Fp8PrefillConfig cfg_no_eh = cfg_hc; cfg_no_eh.hc = 0; cfg_no_eh.mtp_eh_cols = 0;
+            const Fp8PrefillPlan p_no_eh = size_fp8_prefill_mode(cfg_no_eh, Fp8PrefillMode::Compact, 0);
+            check(p_with_eh.peak_bytes >= p_no_eh.peak_bytes + mb(16),
+                  "#260 review 3: inline MTP eh_proj row expansion (8192x4096=32 MiB vs 2048x8192=16 MiB) is budgeted");
+            Fp8PrefillConfig cfg_4k = cfg_hc; cfg_4k.max_x_cols = 4096; cfg_4k.tokens = 16384;
+            Fp8PrefillConfig cfg_8k = cfg_4k; cfg_8k.max_x_cols = 8192;
+            check(size_fp8_prefill_mode(cfg_8k, Fp8PrefillMode::Full, 0).peak_bytes >
+                  size_fp8_prefill_mode(cfg_4k, Fp8PrefillMode::Full, 0).peak_bytes,
+                  "#260 review 3: output_hc_down max_x_cols=8192 increases Full peak over 4096");
         }
     }
     {   // #241 follow-up (RTX 5060 Ti 16 GB, --np 1, --prompt-cache on): after Hindsight traffic a 119K prompt that starts a

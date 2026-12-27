@@ -215,12 +215,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     for (auto & a : f.arg_store) f.argv.push_back(a.data());
     f.fixtures = std::make_unique<Fixtures>();
     f.cp = std::make_unique<Checkpoint>(int(f.argv.size()), f.argv.data(), fitq_mtp); f.cp->resident = true; f.cp->reclaim_expert_pages=f.cold_reclaim_hot; f.cp->run = options;
-    {
-        const bool t_def = tqllm::env_bool("TQFN_PREFILL_MXFP8", true);
-        const bool f_def = tqllm::env_bool("TQFN_PREFILL_MXFP8", false);
-        const long long iv = (t_def == f_def) ? -1 : tqllm::env_int("TQFN_PREFILL_MXFP8", -1);
-        f.cp->run.prefill_mxfp8_override = (t_def == f_def) ? (t_def ? 1 : 0) : (iv >= 0 ? (iv != 0 ? 1 : 0) : -1);
-    }
+    f.cp->run.prefill_mxfp8_override =
+        tqllm::env_flags_detail::with_env_value("TQFN_PREFILL_MXFP8", -1, tqllm::flashnext::fp8_prefill_env_override);
     if (fitq_mtp) require(f.cp->has_mtp, "FITQ --mtp: checkpoint has no MTP block; run without --mtp");
     if (!f.loop_adapter.empty()) {
         f.cp->loop_adapter = tqllm::flashnext::LoopAdapter::load(

@@ -38,10 +38,21 @@ public:
     // resident_bytes > 0: keep up to that many bytes of quantised weights (keyed by the weight pointer)
     void init(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t resident_bytes = 0,
               size_t ws_bytes = kDefaultWsBytes);
-    size_t workspace_bytes() const { return ws_bytes_; }
-    size_t device_bytes() const {
-        return w8_cap_ + x8_cap_ + sw_sx_bytes_ + mx_sw_cap_ + mx_sx_cap_ + ws_bytes_ + res_used_;
+    size_t scratch_bytes() const {
+        return (w8_ ? w8_cap_ : 0) + (x8_ ? x8_cap_ : 0) +
+               (sw_ ? sw_bytes_ : 0) + (sx_ ? sx_bytes_ : 0) +
+               (mx_sw_ ? mx_sw_cap_ : 0) + (mx_sx_ ? mx_sx_cap_ : 0) +
+               (ws_ ? ws_bytes_ : 0);
     }
+    size_t device_bytes() const { return scratch_bytes() + res_used_; }
+    size_t w8_cap() const { return w8_cap_; }
+    size_t x8_cap() const { return x8_cap_; }
+    size_t mx_sw_cap() const { return mx_sw_cap_; }
+    size_t mx_sx_cap() const { return mx_sx_cap_; }
+    size_t res_budget() const { return res_budget_; }
+    size_t evict_res_to(size_t budget);
+    bool needs_shrink(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t ws_bytes) const;
+    size_t shrink_to(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t resident_bytes, size_t ws_bytes);
     // the activation buffers a long prompt grew (prepare_prequant_x) back to their init size; returns the bytes freed.
     // Not inside graph capture; a graph captured with the grown buffers must be rebuilt (the caller's epoch).
     size_t shrink_x();
@@ -74,14 +85,14 @@ private:
                       cudaDataType_t out_type, cudaStream_t s);
     void ensure_mxfp8_w(const void * key, const __half * w, int rows, int k, cudaStream_t s,
                         const uint8_t *& w8_out, const uint8_t *& mx_sw_out);
-    struct Resident { uint8_t * w8; float * sw; uint8_t * mx_sw; };
+    struct Resident { uint8_t * w8; float * sw; uint8_t * mx_sw; size_t bytes; };
     cublasLtHandle_t lt_ = nullptr;
     bool mxfp8_ = false;
     uint8_t * w8_ = nullptr, * x8_ = nullptr;
     size_t w8_cap_ = 0, x8_cap_ = 0, x8_init_ = 0, mx_sx_init_ = 0;
     float * sw_ = nullptr, * sx_ = nullptr;
     uint8_t * mx_sw_ = nullptr, * mx_sx_ = nullptr;
-    size_t mx_sw_cap_ = 0, mx_sx_cap_ = 0, sw_sx_bytes_ = 0;
+    size_t mx_sw_cap_ = 0, mx_sx_cap_ = 0, sw_bytes_ = 0, sx_bytes_ = 0;
     void * ws_ = nullptr;
     size_t ws_bytes_ = kDefaultWsBytes;
     size_t res_budget_ = 0, res_used_ = 0;

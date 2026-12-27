@@ -473,15 +473,6 @@ inline KeptStateDrops kept_states_unread(int reused, int grid_snap, int block_sn
 // gathers: its prefill reads the kept rows through them, and the plan's make_room releases them only when it is short.
 // Several sequences keep everything: another slot's decode reads it.
 inline bool start_releases_decode_buffers(int reused, size_t sequences) { return (void)reused, sequences == 1; }
-// MXFP8 prefill GEMMs (SM12x default on unless TQFN_PREFILL_MXFP8=0; always off under --exact strict).
-inline bool prefill_mxfp8_enabled(bool exact_strict, const char * env) {
-    if (exact_strict) return false;
-    const bool t = tqllm::parse_env_bool(env, true);
-    const bool f = tqllm::parse_env_bool(env, false);
-    if (t == f) return t;
-    const long long v = tqllm::parse_env_int(env, -1);
-    return v >= 0 ? (v != 0) : true;
-}
 // Tri-state TQFN_PREFILL_MXFP8 override (-1: auto/plan decides, 0: off, 1: force on).
 inline int fp8_prefill_env_override(const char * env) noexcept {
     const bool t = tqllm::parse_env_bool(env, true);
@@ -497,10 +488,10 @@ inline size_t fp8_mxfp8_scale_bytes(int rows, int k) noexcept {
     const size_t kb_pad = tqllm::prefill_mul_sat((size_t(k) / 32 + 3) / 4, size_t(4));
     return tqllm::prefill_mul_sat(r_pad, kb_pad);
 }
-// Persistent MXFP8 weight cache budget when ample headroom remains beyond the prefill plan (zero on tight cards).
+// Persistent MXFP8 weight cache budget when ample unborrowed headroom remains beyond the prefill plan.
 inline size_t fp8_resident_weight_budget(size_t headroom_bytes) noexcept {
-    const size_t kGiB = kMiB * 1024;
-    return headroom_bytes >= kGiB * 12 ? std::min(kGiB * 4, (headroom_bytes - kGiB * 8) / 2) : 0;
+    const size_t gib = 4 * bank_tier_keep_bytes(false, true);
+    return headroom_bytes >= 12 * gib ? std::min(4 * gib, (headroom_bytes - 8 * gib) / 2) : 0;
 }
 // Immediate device bytes allocated by Fp8Gemm::init(max_w, init_x, max_rows, max_tok, ..., ws_bytes).
 inline size_t fp8_gemm_init_bytes(size_t max_w, size_t init_x, int max_rows, int max_tok, size_t ws_bytes) noexcept {
@@ -513,17 +504,23 @@ inline size_t fp8_gemm_init_bytes(size_t max_w, size_t init_x, int max_rows, int
     total = tqllm::prefill_add_sat(total, mx_sx);
     return tqllm::prefill_add_sat(total, ws_bytes);
 }
-// Peak device bytes held during prefill by Fp8Gemm (including x8/mx_sx growth up to peak_tokens x max(hidden, max_x_cols)) + fp8_tmp_.
+// Peak device bytes held during prefill by Fp8Gemm (including x8/mx_sx growth for trunk tokens and inline MTP eh_proj) + fp8_tmp_.
 inline size_t fp8_gemm_peak_bytes(size_t max_w, size_t init_x, int max_rows, int max_tok,
                                   int peak_tokens, int hidden, size_t ws_bytes,
-                                  size_t tmp_w_elems, int max_x_cols = 0) noexcept {
+                                  size_t tmp_w_elems, int max_x_cols = 0,
+                                  int mtp_eh_rows = 0, int mtp_eh_cols = 0) noexcept {
     const int x_cols = std::max(std::max(0, hidden), max_x_cols);
-    const size_t peak_x = std::max(init_x, tqllm::prefill_mul_sat(size_t(std::max(0, peak_tokens)), size_t(x_cols)));
+    const size_t trunk_x = tqllm::prefill_mul_sat(size_t(std::max(0, peak_tokens)), size_t(x_cols));
+    const size_t eh_x = tqllm::prefill_mul_sat(size_t(std::max(0, mtp_eh_rows)), size_t(std::max(0, mtp_eh_cols)));
+    const size_t peak_x = std::max({init_x, trunk_x, eh_x});
     const size_t sw_sx = (size_t(std::max(0, max_rows)) + size_t(std::max(0, max_tok))) * 4;
     const size_t mx_sw = std::max(max_w / 32 + size_t(std::max(0, max_rows)) * 4 + 262144,
                                   fp8_mxfp8_scale_bytes(max_rows, std::max(32, x_cols)));
-    const size_t mx_sx = std::max(peak_x / 32 + size_t(std::max(0, max_tok)) * 4 + 262144,
-                                  fp8_mxfp8_scale_bytes(peak_tokens, std::max(32, x_cols)));
+    const size_t eh_sx = (mtp_eh_rows > 0 && mtp_eh_cols > 0)
+        ? fp8_mxfp8_scale_bytes(mtp_eh_rows, std::max(32, mtp_eh_cols)) : 0;
+    const size_t mx_sx = std::max({peak_x / 32 + size_t(std::max(0, max_tok)) * 4 + 262144,
+                                   fp8_mxfp8_scale_bytes(peak_tokens, std::max(32, x_cols)),
+                                   eh_sx});
     const size_t tmp = tqllm::prefill_mul_sat(tmp_w_elems, size_t(2));
     size_t total = tqllm::prefill_add_sat(max_w, peak_x);
     total = tqllm::prefill_add_sat(total, sw_sx);
@@ -542,11 +539,14 @@ struct Fp8PrefillConfig {
     int dense_min = 256;
     int sub = 2048;
     int hidden = 0;
-    int max_x_cols = 0;         // widest dense quantized input width (e.g. ssm_out / attn_output / ffn_down)
+    int max_x_cols = 0;         // widest dense quantized input width (e.g. ssm_out / attn_output / output_hc_down)
     size_t max_w_elems = 0;     // largest dense quantized matrix (rows * cols)
-    size_t fp8_now = 0;         // already allocated prefill fp8_ (+ fp8_tmp_ when fp8_ is active) bytes
-    size_t ws_full = kMiB * 64;
-    size_t ws_compact = kMiB * 32;
+    size_t fp8_now = 0;         // retained prefill fp8_ scratch capacity (+ fp8_tmp_ when fp8_ active), excluding res_used_
+    size_t fp8_res_now = 0;     // currently retained fp8_->resident_used() bytes
+    int hc = 0;                 // > 0 when inline MTP eh_proj runs m * hc rows
+    int mtp_eh_cols = 0;        // eh_proj input width (2 * hidden, or hidden when split)
+    size_t ws_full = tqllm::prefill_arena_bytes(0) / 2;
+    size_t ws_compact = tqllm::prefill_arena_bytes(0) / 4;
 };
 struct Fp8PrefillPlan {
     Fp8PrefillMode mode = Fp8PrefillMode::Off;
@@ -557,7 +557,7 @@ struct Fp8PrefillPlan {
     size_t ws_bytes = 0;
     size_t res_budget = 0;
     size_t init_bytes = 0;      // immediate allocations in Fp8Gemm::init
-    size_t peak_bytes = 0;      // peak fp8_ + fp8_tmp_ bytes during prefill
+    size_t peak_bytes = 0;      // peak fp8_ scratch + fp8_tmp_ bytes during prefill
     size_t add_bytes = 0;       // additional bytes beyond fp8_now
 };
 inline bool fp8_prefill_eligible(const Fp8PrefillConfig & cfg) noexcept {
@@ -571,19 +571,24 @@ inline Fp8PrefillPlan size_fp8_prefill_mode(const Fp8PrefillConfig & cfg, Fp8Pre
     const size_t w_base = cfg.max_w_elems > 0 ? cfg.max_w_elems : h * h * 4;
     Fp8PrefillPlan p;
     p.mode = mode;
+    const size_t ws = mode == Fp8PrefillMode::Full
+        ? (cfg.ws_full ? cfg.ws_full : tqllm::prefill_arena_bytes(0) / 2)
+        : (cfg.ws_compact ? cfg.ws_compact : tqllm::prefill_arena_bytes(0) / 4);
+    p.ws_bytes = ws;
     if (mode == Fp8PrefillMode::Full) {
-        p.max_w = std::max(kMiB * 32, w_base);
-        p.init_x = kMiB * 32;
-        p.ws_bytes = cfg.ws_full;
+        p.max_w = std::max(ws / 2, w_base);
+        p.init_x = ws / 2;
         p.res_budget = fp8_resident_weight_budget(headroom_bytes);
     } else {
-        p.max_w = std::max(kMiB * 8, w_base);
+        p.max_w = std::max(ws / 4, w_base);
         const size_t sub_x = tqllm::prefill_mul_sat(size_t(std::max(1, cfg.sub > 0 ? cfg.sub : 2048)), size_t(x_cols));
-        p.init_x = std::clamp(sub_x, kMiB * 4, kMiB * 16);
-        p.ws_bytes = cfg.ws_compact;
+        p.init_x = std::clamp(sub_x, ws / 8, ws / 2);
     }
+    const int eh_m = (cfg.hc > 0 && cfg.mtp_eh_cols > 0) ? std::min(2048, std::max(0, cfg.tokens)) : 0;
+    const int eh_rows = eh_m * std::max(0, cfg.hc);
     p.init_bytes = fp8_gemm_init_bytes(p.max_w, p.init_x, p.max_rows, p.max_tok, p.ws_bytes);
-    p.peak_bytes = fp8_gemm_peak_bytes(p.max_w, p.init_x, p.max_rows, p.max_tok, cfg.tokens, cfg.hidden, p.ws_bytes, w_base, x_cols);
+    p.peak_bytes = fp8_gemm_peak_bytes(p.max_w, p.init_x, p.max_rows, p.max_tok, cfg.tokens, cfg.hidden,
+                                       p.ws_bytes, w_base, x_cols, eh_rows, cfg.mtp_eh_cols);
     p.add_bytes = p.peak_bytes > cfg.fp8_now ? p.peak_bytes - cfg.fp8_now : 0;
     return p;
 }
@@ -605,14 +610,14 @@ inline tqllm::PrefillChoice prefill_choice_with_fp8(
     int prompt_tokens, size_t room, size_t mtp_bytes, size_t heads, int chunk0, int block0, int min_chunk,
     bool chunk_set = false, bool step_first = false, int step_block_max = 512) {
     const auto plain = tqllm::prefill_choice(s, tune_for, prompt_tokens, room, mtp_bytes, heads, chunk0, block0, min_chunk, step_first, step_block_max);
-    Fp8PrefillConfig cfg0 = fp8_cfg; cfg0.fp8_now = 0; cfg0.tokens = prompt_tokens;
+    Fp8PrefillConfig cfg0 = fp8_cfg; cfg0.fp8_now = 0; cfg0.fp8_res_now = 0; cfg0.tokens = prompt_tokens;
     if (!plain.need || !fp8_prefill_eligible(cfg0) || plain.chunk < min_chunk) return plain;
     const int min_fp8 = (chunk_set || prompt_tokens <= plain.chunk) ? plain.chunk : std::max(min_chunk, plain.chunk * 3 / 4);
     for (const Fp8PrefillMode mode : {Fp8PrefillMode::Full, Fp8PrefillMode::Compact}) {
         const auto tune_fp8 = [&](int ch, int bl) {
             tqllm::PrefillTuning tn = tune_for(ch, bl);
             Fp8PrefillConfig mc = cfg0; mc.tokens = std::min(prompt_tokens, ch); mc.sub = std::min(mc.sub, bl);
-            tn.fp8_gemm_bytes = size_fp8_prefill_mode(mc, mode, room).peak_bytes;
+            tn.fp8_gemm_bytes = size_fp8_prefill_mode(mc, mode, 0).peak_bytes;
             return tn;
         };
         const auto fc = tqllm::prefill_choice(s, tune_fp8, prompt_tokens, room, mtp_bytes, heads, plain.chunk, block0, min_fp8, step_first, step_block_max);
@@ -642,12 +647,40 @@ inline bool head_fp8_fits(bool exact_strict, size_t free_bytes, int rows, int k,
     need = tqllm::prefill_add_sat(need, logits_chunk);
     return free_bytes >= need && free_bytes - need >= keep_bytes;
 }
+// Additional device bytes needed to run head MXFP8 on an already-initialized head_fp8_ instance.
+inline bool head_fp8_reuse_fits(bool exact_strict, size_t free_bytes, int rows, int k, int max_count,
+                                size_t keep_bytes, bool is_cached, size_t cur_tmp_bytes, size_t cur_w8_cap,
+                                size_t cur_mx_sw_cap, size_t cur_x8_cap, size_t cur_mx_sx_cap,
+                                size_t res_budget_rem, size_t cur_logits_bytes, bool alloc_logits = true) noexcept {
+    if (exact_strict || rows <= 0 || k <= 0) return false;
+    const size_t w8 = tqllm::prefill_mul_sat(size_t(rows), size_t(k));
+    const size_t scales = fp8_mxfp8_scale_bytes(rows, k);
+    const size_t tmp = tqllm::prefill_mul_sat(w8, size_t(2));
+    const int c = std::clamp(max_count, 1, 256);
+    const size_t x_need = tqllm::prefill_mul_sat(size_t(c), size_t(k));
+    const size_t sx_need = fp8_mxfp8_scale_bytes(c, k);
+    const size_t logits_need = alloc_logits
+        ? tqllm::prefill_mul_sat(size_t(c), tqllm::prefill_mul_sat(size_t(rows), sizeof(float))) : 0;
+    size_t need = 0;
+    if (!is_cached) {
+        need = tqllm::prefill_add_sat(need, tmp > cur_tmp_bytes ? tmp - cur_tmp_bytes : 0);
+        const size_t w_add = (tqllm::prefill_add_sat(w8, scales) <= res_budget_rem)
+            ? tqllm::prefill_add_sat(w8, scales)
+            : tqllm::prefill_add_sat(w8 > cur_w8_cap ? w8 - cur_w8_cap : 0,
+                                     scales > cur_mx_sw_cap ? scales - cur_mx_sw_cap : 0);
+        need = tqllm::prefill_add_sat(need, w_add);
+    }
+    need = tqllm::prefill_add_sat(need, x_need > cur_x8_cap ? x_need - cur_x8_cap : 0);
+    need = tqllm::prefill_add_sat(need, sx_need > cur_mx_sx_cap ? sx_need - cur_mx_sx_cap : 0);
+    need = tqllm::prefill_add_sat(need, logits_need > cur_logits_bytes ? logits_need - cur_logits_bytes : 0);
+    return free_bytes >= need && free_bytes - need >= keep_bytes;
+}
 // Release transient prefill FP8 buffers in release_prefill() so bank refills and subsequent requests keep full room;
-// retain persistent cached weights only when keep_buffers is active or ample free VRAM remains.
-inline bool should_release_fp8_prefill(bool keep_buffers, size_t resident_used, size_t free_bytes) noexcept {
+// retain persistent cached weights only when keep_buffers is active or free VRAM stays above keep_bytes.
+inline bool should_release_fp8_prefill(bool keep_buffers, size_t resident_used, size_t free_bytes, size_t keep_bytes) noexcept {
     if (keep_buffers) return false;
     if (resident_used == 0) return true;
-    return free_bytes < kMiB * 2048;
+    return free_bytes < keep_bytes;
 }
 struct Fp8AdmitInput {
     bool picked_no_borrow = false;
@@ -661,37 +694,92 @@ struct Fp8AdmitInput {
     size_t mtp_live = 0;
     size_t banks_total = 0;
     size_t no_borrow_headroom = 0;
+    size_t staging_if_borrow = 0;
+    bool kv_inline_single_chunk = false;
     std::vector<size_t> bank_bytes_lru;
     Fp8PrefillConfig cfg{};
 };
 inline Fp8PrefillPlan admit_fp8_prefill(const Fp8AdmitInput & in, tqllm::PrefillPlan & plan,
                                         tqllm::PrefillPlan & ledger_plan, size_t * out_headroom = nullptr) {
-    size_t avail = in.free_now;
+    const size_t free_with_mtp = tqllm::prefill_add_sat(in.free_now, in.mtp_live);
+    size_t avail = free_with_mtp;
     if (in.picked_no_borrow) {
-        const size_t la = in.free_now + in.mtp_live;
-        avail = la > in.no_borrow_headroom ? la - in.no_borrow_headroom : 0;
+        avail = free_with_mtp > in.no_borrow_headroom ? free_with_mtp - in.no_borrow_headroom : 0;
     } else if (!in.stay_resident) {
         size_t borrowable = in.banks_total;
         if (!in.borrow_all && in.borrow_count_mode) {
             const int k = std::clamp(in.borrow_count, 0, int(in.bank_bytes_lru.size()));
             borrowable = 0;
-            for (int i = 0; i < k; ++i) borrowable += in.bank_bytes_lru[size_t(i)];
+            for (int i = 0; i < k; ++i) borrowable = tqllm::prefill_add_sat(borrowable, in.bank_bytes_lru[size_t(i)]);
         }
-        avail = in.free_now + in.mtp_live + borrowable;
+        avail = tqllm::prefill_add_sat(free_with_mtp, borrowable);
     }
-    const size_t spare = tqllm::borrow_spare_bytes(ledger_plan, in.small_card && !in.all_res);
-    const size_t need_sp = tqllm::prefill_add_sat(ledger_plan.need, spare);
-    const size_t headroom = avail > need_sp ? avail - need_sp : 0;
-    if (out_headroom) *out_headroom = headroom;
-    const Fp8PrefillPlan fp8 = select_fp8_prefill_plan(in.cfg, headroom);
-    const size_t plan_add = std::min(fp8.add_bytes, headroom);
-    if (plan_add > 0) {
-        const size_t free_with_mtp = in.free_now + in.mtp_live;
-        tqllm::apply_fp8_gemm_plan(plan, plan_add, free_with_mtp);
-        ledger_plan.need = tqllm::prefill_add_sat(ledger_plan.need, plan_add);
-        ledger_plan.release = ledger_plan.need > free_with_mtp ? ledger_plan.need - free_with_mtp : 0;
+    const auto eval_add = [&](size_t add_bytes) {
+        struct Eval { bool fits = false; size_t stg = 0, need_after = 0, rel_after = 0, spare_after = 0; };
+        Eval ev;
+        const size_t need_tmp = tqllm::prefill_add_sat(ledger_plan.need, add_bytes);
+        const bool borrows = in.borrow_all || (in.borrow_count_mode && in.borrow_count > 0) || need_tmp > free_with_mtp;
+        ev.stg = (borrows && in.staging_if_borrow > 0) ? in.staging_if_borrow : 0;
+        ev.need_after = tqllm::prefill_add_sat(need_tmp, ev.stg);
+        ev.rel_after = ev.need_after > free_with_mtp ? ev.need_after - free_with_mtp : 0;
+        tqllm::PrefillPlan tmp_p; tmp_p.release = ev.rel_after;
+        ev.spare_after = tqllm::borrow_spare_bytes(tmp_p, in.small_card && !in.all_res);
+        ev.fits = tqllm::prefill_add_sat(ev.need_after, ev.spare_after) <= avail;
+        return ev;
+    };
+    if (out_headroom) {
+        const size_t base_spare = tqllm::borrow_spare_bytes(ledger_plan, in.small_card && !in.all_res);
+        const size_t base_req = tqllm::prefill_add_sat(ledger_plan.need, base_spare);
+        *out_headroom = avail > base_req ? avail - base_req : 0;
+    }
+    Fp8PrefillPlan fp8;
+    if (fp8_prefill_eligible(in.cfg)) {
+        const Fp8PrefillPlan full = size_fp8_prefill_mode(in.cfg, Fp8PrefillMode::Full, 0);
+        const Fp8PrefillPlan compact = size_fp8_prefill_mode(in.cfg, Fp8PrefillMode::Compact, 0);
+        if (eval_add(full.add_bytes).fits) fp8 = full;
+        else if (eval_add(compact.add_bytes).fits || in.cfg.env_override == 1) fp8 = compact;
+    }
+    const auto fin = eval_add(fp8.add_bytes);
+    if (fp8.add_bytes > 0) {
+        tqllm::apply_fp8_gemm_plan(plan, fp8.add_bytes, free_with_mtp);
+        ledger_plan.need = tqllm::prefill_add_sat(ledger_plan.need, fp8.add_bytes);
+    }
+    if (fin.stg > 0) {
+        tqllm::apply_staging_restore(plan, fin.stg, free_with_mtp, in.kv_inline_single_chunk);
+        ledger_plan.need = tqllm::prefill_add_sat(ledger_plan.need, fin.stg);
+    }
+    ledger_plan.release = ledger_plan.need > free_with_mtp ? ledger_plan.need - free_with_mtp : 0;
+    if (fp8.mode == Fp8PrefillMode::Full) {
+        const bool borrows_any = ledger_plan.release > 0 || in.borrow_all || (in.borrow_count_mode && in.borrow_count > 0);
+        if (!borrows_any) {
+            const size_t unb_base = in.picked_no_borrow
+                ? (free_with_mtp > in.no_borrow_headroom ? free_with_mtp - in.no_borrow_headroom : 0)
+                : free_with_mtp;
+            const size_t unb_with_res = tqllm::prefill_add_sat(unb_base, in.cfg.fp8_res_now);
+            const size_t unb_headroom = unb_with_res > ledger_plan.need ? unb_with_res - ledger_plan.need : 0;
+            fp8.res_budget = fp8_resident_weight_budget(unb_headroom);
+        } else {
+            fp8.res_budget = 0;
+        }
     }
     return fp8;
+}
+struct Fp8MtpClearResult { bool mtp_will_clear = false; size_t mtp_live = 0; };
+inline bool fp8_mtp_clears_before_admit(bool multi_chunk, bool borrow_all, bool clear_mtp_for_resident,
+                                        size_t plan_release, bool has_mtp_cache) noexcept {
+    return has_mtp_cache && multi_chunk && (borrow_all || clear_mtp_for_resident || plan_release > 0);
+}
+inline Fp8MtpClearResult fp8_settle_mtp_clear(bool multi_chunk, bool borrow_all, bool clear_mtp_for_resident,
+                                              bool has_mtp_cache, size_t mtp_live_all, size_t free_now,
+                                              tqllm::PrefillPlan & plan, tqllm::PrefillPlan & ledger_plan) noexcept {
+    const bool will_clear = fp8_mtp_clears_before_admit(
+        multi_chunk, borrow_all, clear_mtp_for_resident, std::max(plan.release, ledger_plan.release), has_mtp_cache);
+    if (will_clear && mtp_live_all > 0) {
+        const size_t free_after_mtp = tqllm::prefill_add_sat(free_now, mtp_live_all);
+        plan.release = plan.need > free_after_mtp ? plan.need - free_after_mtp : 0;
+        ledger_plan.release = ledger_plan.need > free_after_mtp ? ledger_plan.need - free_after_mtp : 0;
+    }
+    return {will_clear, will_clear ? mtp_live_all : 0};
 }
 // The part of a prefill plan's need already allocated by the sequence: its K/V pages on the device and the indexer keys
 // of its attention layers (the plan counts both per layer; #241 round 3: a resumed 60.9K turn on a 16 GB card was
