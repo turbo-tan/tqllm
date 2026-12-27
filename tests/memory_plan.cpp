@@ -129,6 +129,106 @@ int main() {
         check(kv_device_rows(16384, 1024) == 2 * 16384 + 1024, "kv device rows: a known chunk replaces the largest");
         check(qsa_gather_rows(kQsaGatherDecodeQueries) == 16 * 2051, "gather rows: sized for a 16-query decode verify block, not a 64-query prefill slice");
     }
+    // #538 secondary bug (grow3 on RTX 5060 Ti 16 GB): make_host_gather used a hardcoded 1 GiB reserve and charged
+    // the shared decode scratch on every trunk layer (~1120 MiB threshold). On ballast, free VRAM dropped
+    // 1968 -> 1774 -> 1094 MiB after layer 3, locking layers 7..39 out (9/10 attention layers read host K/V over PCIe);
+    // even clean dropped 1260 -> 1100 MiB and locked layers 27..39 out.
+    {
+        const size_t row_bytes = 2048;  // Qwen4-35B-A3B BF16 K+V: 1024 + 1024 bytes/row
+        const int cache_rows = 16384;
+        const int decode_rows = qsa_gather_rows(kQsaGatherDecodeQueries);
+        const size_t cache_bytes = row_bytes * size_t(cache_rows);              // 32 MiB
+        const size_t decode_bytes = row_bytes * size_t(decode_rows);            // ~64.09 MiB
+        const size_t slice64_bytes = row_bytes * size_t(qsa_gather_rows(64));   // ~256.38 MiB
+        const size_t sc_keep = qsa_gather_keep_bytes(true, false, 0, true);
+        const size_t lc_keep = qsa_gather_keep_bytes(false, false, 0, true);
+        const size_t volta_keep = qsa_gather_keep_bytes(true, false, 0, false);
+        const size_t user_keep = qsa_gather_keep_bytes(true, true, 768, true);
+        check(sc_keep == mb(512), "qsa gather keep: small card uses 512 MiB bank_tier_keep_bytes");
+        check(lc_keep == mb(384), "qsa gather keep: large card uses 384 MiB QSA prefill reserve");
+        check(volta_keep == mb(512), "qsa gather keep: Volta small card uses 512 MiB reserve");
+        check(user_keep == mb(768), "qsa gather keep: honors explicit --prefill-reserve-mb");
+        check(qsa_gather_keep_bytes(false, true, 0, true) == mb(256),
+              "qsa gather keep: explicit 0 reserve still keeps bank tier reserve (256 MiB large card)");
+        check(qsa_gather_keep_bytes(true, true, 0, true) == mb(512),
+              "qsa gather keep: explicit 0 reserve still keeps bank tier reserve (512 MiB small card)");
+        // Allocation sizing: first trunk gather in a 64-query prefill slice pays cache + decode + 64-query growth;
+        // subsequent shared trunk gathers pay only their per-layer cache (32 MiB).
+        check(qsa_gather_alloc_bytes(row_bytes, cache_rows, decode_rows, false, 64) == cache_bytes + decode_bytes + slice64_bytes,
+              "qsa gather alloc: first shared prefill gather counts cache + initial decode + 64-query growth");
+        check(qsa_gather_alloc_bytes(row_bytes, cache_rows, decode_rows, false, kQsaGatherDecodeQueries) == cache_bytes + decode_bytes,
+              "qsa gather alloc: first decode/MTP gather counts cache + decode rows");
+        check(qsa_gather_alloc_bytes(row_bytes, cache_rows, decode_rows, true, 64) == cache_bytes,
+              "qsa gather alloc: subsequent shared trunk gathers count only their 32 MiB row cache");
+        // Reproduce grow3 ballast (np1_ballast_r1): 1968 -> 1774 at layer 3 -> 1094 at layer 7.
+        {
+            size_t free_b = mb(1774);
+            int made = 0;
+            // Layer 3: first shared gather in prefill chunk 1 (slice_queries = 64).
+            const bool l3 = qsa_gather_fits(free_b, row_bytes, cache_rows, decode_rows, false, sc_keep, 64);
+            if (l3) ++made;
+            // Real log drops 1774 -> 1094 MiB after layer 3 (qsa_batch + layer 3 cache + 64-query scratch + retired).
+            free_b = mb(1094);
+            for (int l = 7; l <= 39; l += 4) {
+                if (qsa_gather_fits(free_b, row_bytes, cache_rows, decode_rows, true, sc_keep, 64)) {
+                    ++made;
+                    free_b -= cache_bytes;
+                }
+            }
+            check(l3 && made == 10 && free_b == mb(1094 - 9 * 32),
+                  "qsa gather grow3 ballast: all 10 trunk attention layers fit (1774 -> 1094 -> 806 MiB free)");
+        }
+        // Reproduce grow3 clean (np1_clean): layer 3 already present, layers 7..39 start at 1260 MiB (old code stopped at 1100 MiB).
+        {
+            size_t free_b = mb(1260);
+            int made = 1;  // layer 3 already built
+            for (int l = 7; l <= 39; l += 4) {
+                if (qsa_gather_fits(free_b, row_bytes, cache_rows, decode_rows, true, sc_keep, 64)) {
+                    ++made;
+                    free_b -= cache_bytes;
+                }
+            }
+            check(made == 10 && free_b == mb(1260 - 9 * 32),
+                  "qsa gather grow3 clean: all 10 trunk attention layers fit (1260 -> 972 MiB free)");
+        }
+        // Genuinely low VRAM / 3.3 gate post-refill decode (150-512 MiB free) must still refuse safely without OOM.
+        check(!qsa_gather_fits(mb(512), row_bytes, cache_rows, decode_rows, true, sc_keep, kQsaGatherDecodeQueries),
+              "qsa gather low VRAM: 512 MiB post-refill decode refuses to protect the 512 MiB reserve");
+        check(!qsa_gather_fits(mb(400), row_bytes, cache_rows, decode_rows, true, sc_keep, kQsaGatherDecodeQueries),
+              "qsa gather low VRAM: 400 MiB free (3.3 gate) refuses safely");
+        check(!qsa_gather_fits(mb(150), row_bytes, cache_rows, decode_rows, false, sc_keep, kQsaGatherDecodeQueries),
+              "qsa gather low VRAM: 150 MiB free refuses safely");
+        check(!qsa_gather_fits(mb(543), row_bytes, cache_rows, decode_rows, true, sc_keep, kQsaGatherDecodeQueries) &&
+              qsa_gather_fits(mb(544), row_bytes, cache_rows, decode_rows, true, sc_keep, kQsaGatherDecodeQueries),
+              "qsa gather boundary: exact 512 + 32 MiB threshold for subsequent shared layer");
+        // Tight prefill where first shared gather's 64-query growth would dip below keep must refuse safely.
+        const size_t first_prefill_need = cache_bytes + decode_bytes + slice64_bytes;
+        check(!qsa_gather_fits(mb(750), row_bytes, cache_rows, decode_rows, false, sc_keep, 64) &&
+              qsa_gather_fits(first_prefill_need + sc_keep, row_bytes, cache_rows, decode_rows, false, sc_keep, 64) &&
+              !qsa_gather_fits(first_prefill_need + sc_keep - 1, row_bytes, cache_rows, decode_rows, false, sc_keep, 64),
+              "qsa gather prefill first-layer boundary: guards 64-query growth + retired decode rows");
+        // Underflow / max-free safety: free < need and free = SIZE_MAX never wrap.
+        check(!qsa_gather_fits(mb(100), mb(200), 1, 0, true, sc_keep, kQsaGatherDecodeQueries),
+              "qsa gather underflow: free < need refuses cleanly");
+        check(qsa_gather_fits(SIZE_MAX, row_bytes, cache_rows, decode_rows, true, sc_keep, 64),
+              "qsa gather max free: fits without need + keep overflow");
+        // Quantized KV (half row size) halves the required allocation proportionally.
+        check(qsa_gather_alloc_bytes(row_bytes / 2, cache_rows, decode_rows, true, 64) == cache_bytes / 2,
+              "qsa gather alloc: scales with actual KV format row bytes");
+        // Also verify grow3 ballast with 400 MB extra headroom pressure still refuses cleanly before 512 MiB.
+        {
+            size_t free_b = mb(624);
+            int made = 0;
+            for (int l = 7; l <= 39; l += 4) {
+                if (qsa_gather_fits(free_b, row_bytes, cache_rows, decode_rows, true, sc_keep, 64)) {
+                    ++made;
+                    free_b -= cache_bytes;
+                }
+            }
+            check(made == 3 && free_b == mb(528),
+                  "qsa gather partial fit: 624 MiB free admits 3 layers (528 MiB left) and refuses the 4th");
+        }
+    }
     // #241: a multi-chunk prompt's K/V rows on the device come from the plan's leftover room, not a fixed decode window.
     // 16 GB 5060 Ti, 118947-token prompt + 256 reply in 28672-row chunks: the plan counts 2 x 16384 + 28672 rows; 11 K/V
     // layers of 2048 bytes a position; the card keeps ~2 GB free through the prefill. 16feb53a3 kept the counted rows

@@ -26,6 +26,31 @@ constexpr size_t kMiB = size_t(1) << 20;
 constexpr int kQsaGatherRowsPerQuery = 2048 + 4 - 1;
 constexpr int kQsaGatherDecodeQueries = 16;
 inline int qsa_gather_rows(int queries) { return queries * kQsaGatherRowsPerQuery; }
+// Keep headroom left free beside a host K/V gather allocation (#538): at least the bank refill keep (so decode never eats
+// the card's 256/512 MiB reserve, 3.3 gate) and the QSA prefill kernel reserve (384/512 MiB, or explicit --prefill-reserve-mb).
+inline size_t qsa_gather_keep_bytes(bool small_card, bool reserve_set, long reserve_mb, bool mma_m16n8 = true) {
+    return std::max(bank_tier_keep_bytes(small_card, false),
+                    select_prefill_reserve_bytes(reserve_set, reserve_mb, true, mma_m16n8));
+}
+// Device bytes a new host K/V gather needs before deciding whether it fits (#538): its per-layer row cache always, plus
+// its per-call compact rows when not already allocated by an earlier shared trunk gather. When a prefill slice
+// (slice_queries > kQsaGatherDecodeQueries) triggers the first shared gather, QsaGather::run grows the shared buffer
+// from decode size to slice_queries and retires the initial decode allocation, so charge both to stay above keep.
+inline size_t qsa_gather_alloc_bytes(size_t row_bytes, int cache_rows, int decode_rows, bool shared_ready,
+                                     int slice_queries = kQsaGatherDecodeQueries) {
+    size_t rows = size_t(std::max(0, cache_rows));
+    if (!shared_ready) {
+        rows += size_t(std::max(0, decode_rows));
+        if (slice_queries > kQsaGatherDecodeQueries)
+            rows += size_t(qsa_gather_rows(slice_queries));
+    }
+    return row_bytes * rows;
+}
+inline bool qsa_gather_fits(size_t free_bytes, size_t row_bytes, int cache_rows, int decode_rows,
+                            bool shared_ready, size_t keep_bytes, int slice_queries = kQsaGatherDecodeQueries) {
+    const size_t need = qsa_gather_alloc_bytes(row_bytes, cache_rows, decode_rows, shared_ready, slice_queries);
+    return free_bytes >= need && free_bytes - need >= keep_bytes;
+}
 // The largest prefill chunk (tokens); fn_engine_prefill.cpp plans chunks up to it.
 constexpr int kPrefillChunkMax = 32768;
 // Rows of one attention K/V buffer the plan keeps on the device when old K/V moves to host memory: the decode window
