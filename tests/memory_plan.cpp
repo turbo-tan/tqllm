@@ -247,6 +247,12 @@ int main() {
               qsa_gather_remaining_bytes(10, 0, 0, SIZE_MAX / 2, cache_rows, 131080, 64, false) == SIZE_MAX &&
               qsa_gather_remaining_bytes(10, 1, 0, row_bytes, cache_rows, 131080, 64, false) == 9 * cache_bytes + slice64_bytes &&
               qsa_gather_remaining_bytes(0, 0, 0, row_bytes, cache_rows, 131080, 64, false) == 0 &&
+              qsa_gather_remaining_bytes(plan_attention_layers(10, 5, true, false), 5, slice64_rows, row_bytes, cache_rows, 131080, 64, false) == 0 &&
+              qsa_gather_remaining_bytes(plan_attention_layers(10, 5, true, true), 5, slice64_rows, row_bytes, cache_rows, 131080, 64, false) == cache_bytes &&
+              qsa_add_sat(1024, SIZE_MAX) == SIZE_MAX && qsa_add_sat(1024, 2048) == 3072 &&
+              !qsa_gather_dpos_ready(0, 16, 2051) && !qsa_gather_dpos_ready(16, 16, 2051) &&
+              qsa_gather_dpos_ready(decode_rows, 16, 2051) && !qsa_gather_dpos_ready(decode_rows, 17, 2051) &&
+              !qsa_gather_dpos_ready(decode_rows, 0, 2051) &&
               plan10 == 10 * cache_bytes + slice64_bytes + plan_map_bytes,
               "qsa gather remaining bytes: charges unbuilt trunk layers, shrunk-scratch regrowth, and full peak on grid");
         // Incremental scratch regrowth check for an existing gather (no cache or cell maps re-charged).

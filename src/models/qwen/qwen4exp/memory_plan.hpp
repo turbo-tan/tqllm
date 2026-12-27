@@ -124,6 +124,13 @@ inline size_t qsa_gather_remaining_bytes(int trunk_attn_layers, int built_trunk_
     }
     return total;
 }
+inline size_t qsa_add_sat(size_t a, size_t b) noexcept {
+    return b > SIZE_MAX - a ? SIZE_MAX : a + b;
+}
+// Whether an existing gather's pre-allocated scratch rows can serve a d_pos (graph-capture) call without allocating.
+inline bool qsa_gather_dpos_ready(int scratch_rows, int nb, int width) noexcept {
+    return nb > 0 && width > 0 && int64_t(scratch_rows) >= int64_t(nb) * int64_t(width);
+}
 // Keep threshold passed to qsa_gather_mtp_action so shrinking/releasing gathers honors both the gather reserve and
 // can_refill_lent_bytes's spare + kExpertBankMaxPadding requirement.
 inline size_t qsa_gather_mtp_keep_bytes(size_t keep_bytes, size_t spare_bytes) noexcept {
