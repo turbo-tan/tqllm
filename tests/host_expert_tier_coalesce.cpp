@@ -319,6 +319,133 @@ static void test_base_floor_per_class() {
     require(t.class_active_blocks(0) == even[0] && t.class_active_blocks(7) == even[7], "a large tier keeps its split by bytes");
 }
 
+static void test_per_expert_sized_classes() {
+    // 2 layers x 24 experts, mixed sizes: 8 large (6144 B), 8 medium (4096 B), 8 small (2048 B) on layer 0;
+    // 12 medium (4096 B) + 12 small (2048 B) on layer 1. Widest per layer = 6144 / 4096.
+    constexpr int kLayers = 2, kExp = 24;
+    std::vector<tqllm::SizedSlots::Size> s0, s1;
+    for (int e = 0; e < kExp; ++e) {
+        const uint32_t p0 = (e < 8) ? 2048u : ((e < 16) ? 1536u : 512u);
+        const uint32_t p1 = (e < 8) ? 2048u : ((e < 16) ? 1536u : 512u);
+        const uint32_t p2 = (e < 8) ? 2048u : ((e < 16) ? 1024u : 1024u);
+        s0.push_back({p0, p1, p2});  // totals: 6144, 4096, 2048
+        const uint32_t q = (e < 12) ? 1536u : 512u;
+        const uint32_t q2 = (e < 12) ? 1024u : 1024u;
+        s1.push_back({q, q, q2});    // totals: 4096, 2048
+    }
+    const std::vector<std::shared_ptr<const tqllm::SizedSlots>> layer_sized{
+        std::make_shared<const tqllm::SizedSlots>(s0, 2),
+        std::make_shared<const tqllm::SizedSlots>(s1, 2),
+    };
+    const std::vector<size_t> layer_bytes{6144u, 4096u};
+    constexpr size_t kChunk = 64u * 1024u;
+
+    const auto pk_uniform = HostExpertTier::pack_chunk(layer_bytes, kChunk);
+    const auto pk_sized = HostExpertTier::pack_chunk(layer_bytes, kChunk, 0, {}, 1.0, 0, layer_sized);
+    require(pk_sized.per_class.size() == 3 && pk_sized.total_blocks > pk_uniform.total_blocks &&
+            pk_sized.per_layer[0] > 0 && pk_sized.per_layer[1] > 0,
+            "per-expert sized classes pack strictly more blocks per chunk than widest-slot uniform classes");
+
+    // Coalescing ratio merges close sizes and upward-merges tiny outlier classes.
+    {
+        std::vector<tqllm::SizedSlots::Size> s_out;
+        for (int e = 0; e < 48; ++e) {
+            const uint32_t b = (e == 0) ? 10000u : ((e < 24) ? 5000u : 4500u);
+            s_out.push_back({b, 0u, 0u});
+        }
+        const auto ec = tqllm::host_tier_build_expert_classes(
+            1, 48, {10000u}, {std::make_shared<const tqllm::SizedSlots>(s_out, 2)}, 1.15);
+        require(ec.per_expert && ec.sizes.size() == 1 && ec.sizes[0] == 10000u && ec.expert_counts[0] == 48u,
+                "single-expert outlier merges upward cleanly when ratio coalescing is enabled");
+    }
+
+    // End-to-end HostExpertTier lifecycle with per-expert classes (3 distinct classes on layer 0, 2 on layer 1).
+    auto load_fn = [&](int l, int e, char * dst) {
+        const size_t b = tqllm::SizedSlots::total(layer_sized[size_t(l)]->of(e));
+        std::memset(dst, char((l + 1) * 32 + e), b);
+    };
+    std::vector<char> c0(kChunk, 0), c1(kChunk, 0);
+    HostExpertTier tier(kLayers, kExp, layer_bytes, nullptr, 0, load_fn, 2, kChunk, 2,
+                        kExp, {4, 4}, 1.0, 2, layer_sized);
+    tier.set_part_loader(3, [&](int l, int e, int part, char * dst) {
+        const auto & sz = layer_sized[size_t(l)]->of(e);
+        const size_t off = (part > 0 ? size_t(sz[0]) : 0u) + (part > 1 ? size_t(sz[1]) : 0u);
+        std::memset(dst + off, char((l + 1) * 32 + e), sz[size_t(part)]);
+    });
+    tier.set_track_unique_reads(true);
+    tier.attach(0, c0.data());
+    tier.attach(1, c1.data());
+    require(tier.has_expert_classes() && tier.classes() == 3 &&
+            tier.block_bytes(0, 0) == 6144u && tier.block_bytes(0, 10) == 4096u && tier.block_bytes(0, 20) == 2048u &&
+            tier.expert_payload_bytes(0, 20) == 2048u && tier.layer_bytes(0) == 6144u,
+            "per-expert tier maps each expert to its exact size class");
+
+    // 1) ensure across all 3 size classes in one call + exact load_bytes + held_run stops at class boundary.
+    tier.ensure(0, {0, 1, 10, 20}, no_fence);
+    tier.unpin_all();
+    tier.complete(tier.mark() + 1);
+    require(tier.layer_resident(0) == 4 &&
+            tier.stats().load_bytes == uint64_t(6144u + 6144u + 4096u + 2048u),
+            "ensure across mixed classes charges exact compact load_bytes");
+    require(tier.held_run(0, {0, 1, 10}, 0, 3) == 2,
+            "held_run does not merge contiguous blocks from different size classes");
+    for (int e : {0, 1, 10, 20}) {
+        const char * p = tier.peek_ptr(0, e);
+        const size_t b = tier.expert_payload_bytes(0, e);
+        require(p && p[0] == char(32 + e) && p[b - 1] == char(32 + e),
+                "ensured expert bytes match across all 3 classes");
+    }
+
+    // 2) pin_ram_hits_ext + unpin_ext_blocks across all 3 classes via tagged handles.
+    std::vector<const char *> hit_ptrs;
+    std::vector<int> ext_blks;
+    tier.pin_ram_hits_ext(0, {0, 10, 20, 21}, hit_ptrs, ext_blks);
+    require(hit_ptrs[0] && hit_ptrs[1] && hit_ptrs[2] && !hit_ptrs[3] && ext_blks.size() == 3,
+            "pin_ram_hits_ext returns tagged handles across multiple classes");
+    tier.unpin_ext_blocks(0, ext_blks);
+
+    // 3) begin/finish_cpu_lane_fetch mixing RAM hits + disk misses across classes.
+    HostExpertTier::CpuLaneFetch fetch{};
+    tier.begin_cpu_lane_fetch(0, {0, 2, 11, 21}, no_fence, fetch, /*is_decode=*/true);
+    tier.finish_cpu_lane_fetch(fetch);
+    for (size_t i = 0; i < fetch.ids.size(); ++i) {
+        const int e = fetch.ids[i];
+        const size_t b = tier.expert_payload_bytes(0, e);
+        require(fetch.ptrs[i] && fetch.ptrs[i][b - 1] == char(32 + e),
+                "cpu_lane_fetch loads and returns exact compact experts across classes");
+    }
+    tier.unpin_all();
+
+    // 4) begin/finish_read_into mixing hits + admissions across classes + unpin_ext_blocks.
+    HostExpertTier::ReadIntoJob job{};
+    std::vector<char> stage(4u * 6144u, 0);
+    tier.begin_read_into(0, {10, 3, 12, 22}, stage.data(), 6144u, /*admit_free=*/true, job);
+    tier.finish_read_into(job);
+    require(job.ext_blocks.size() == 4, "begin/finish_read_into admits and ext-pins across all 3 classes");
+    for (size_t i = 0; i < job.ids.size(); ++i) {
+        const int e = job.ids[i];
+        const size_t b = tier.expert_payload_bytes(0, e);
+        require(job.ptrs[i] && job.ptrs[i][b - 1] == char(32 + e),
+                "read_into populates exact compact bytes across classes");
+    }
+    tier.unpin_ext_blocks(0, job.ext_blocks);
+
+    // 5) demote into smallest class + exact demote_bytes + detach/attach roundtrip.
+    const uint64_t db0 = tier.stats().demote_bytes;
+    char * dp = tier.demote(0, 23, no_fence);
+    require(dp && tier.stats().demote_bytes == db0 + 2048u, "demote charges exact compact expert bytes");
+    std::memset(dp, char(0x7B), 2048u);
+    tier.unpin_all();
+    tier.complete(tier.mark() + 1);
+    const char * got23 = tier.find(0, 23);
+    require(got23 == dp && got23[2047] == char(0x7B), "demoted small-class expert is retrievable");
+
+    char * d1 = tier.detach(1);
+    require(d1 == c1.data() && tier.attached_chunks() == 1, "detach works with per-expert classes");
+    tier.attach(1, d1);
+    require(tier.attached_chunks() == 2, "re-attach works with per-expert classes");
+}
+
 int main() {
     try {
         test_base_floor_per_class();
@@ -326,6 +453,7 @@ int main() {
         test_pack_class_blocks_proportional_and_caps();
         test_trim_chunk_plan_and_small_host_caps();
         test_coalesced_tier_end_to_end();
+        test_per_expert_sized_classes();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "host_expert_tier_coalesce: FAIL %s\n", e.what());
         return 1;

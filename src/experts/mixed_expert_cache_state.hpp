@@ -153,8 +153,15 @@ struct MixedExpertCache::State {
     }
     std::vector<std::shared_ptr<const SizedSlots>> sized_slots;  // per layer; null: every slot has the same size
     std::vector<std::pair<int, std::vector<int>>> sized_room;    // per layer: SizedSlots::room of a bank of `first` slots
+    bool compact_host_blocks = false;
     std::shared_ptr<const SizedSlots> sized(int layer) const {
         return size_t(layer) < sized_slots.size() ? sized_slots[size_t(layer)] : nullptr;
+    }
+    bool compact_host_block(int layer) const noexcept {
+        return (compact_host_blocks || (tier && tier->has_expert_classes())) && sized(layer) != nullptr;
+    }
+    bool compact_host_block(const Bank & bank) const noexcept {
+        return (compact_host_blocks || (tier && tier->has_expert_classes())) && bank.sized != nullptr;
     }
     LayerBankBytes bank_cost(int layer) const { return {slot_bytes(layer), sized(layer)}; }
     // bytes of one of the six pieces (saved_piece) in a bank of `cap` slots
@@ -1023,26 +1030,42 @@ struct MixedExpertCache::State {
     }
     // The first bank of a layer with slots of their own size: its layout comes from the format, one slot of the widest
     // expert, and the table must agree with what the experts store (set_expert_layouts).
-    void describe_sized(int layer, const std::array<ExpertPayload, 3> & sample) {
+    bool describe_sized_types(int layer, const std::array<uint32_t, 3> & types,
+                              const std::array<size_t, 3> & raw_bytes, bool throw_on_err) {
         const auto own = sized(layer);
-        const auto bad = [] { throw std::invalid_argument("mixed cache: slot sizes differ from the experts' layouts"); };
+        if (!own) return false;
+        if (const auto c = saved_cap.find(layer); c != saved_cap.end() && c->second > 0) return true;
+        auto fail = [&]() -> bool {
+            if (throw_on_err) throw std::invalid_argument("mixed cache: slot sizes differ from the experts' layouts");
+            return false;
+        };
         std::array<Mat, 3> mat{}; std::array<size_t, 6> piece{}; std::array<uint32_t, 3> type{};
         const int f = ff_of(layer);
         for (int p = 0; p < 3; ++p) {
             const size_t widest = own->widest()[size_t(p)];
-            if (!sample[p].bytes.data) { if (widest) bad(); continue; }
+            if (!raw_bytes[size_t(p)]) { if (widest) return fail(); continue; }
             const int cols = p == 2 ? f : hidden, rows = p == 2 ? hidden : f;
-            const auto * format = expert_weight_format(sample[p].type); const auto * of = layouts_of(layer, p);
+            const auto * format = expert_weight_format(types[size_t(p)]); const auto * of = layouts_of(layer, p);
             size_t slot = 0;
-            if (!format->expert_slot_layout(sample[p].type, rows, cols, sample[p].bytes.size, slot) || slot != widest || slot > UINT32_MAX) bad();
+            if (!format || !format->expert_slot_layout(types[size_t(p)], rows, cols, raw_bytes[size_t(p)], slot) ||
+                slot != widest || slot > UINT32_MAX) return fail();
             for (int e = 0; e < experts; ++e)
-                if (own->of(e)[size_t(p)] != (of ? format->expert_layout_bytes(rows, cols, (*of)[size_t(e)]) : slot)) bad();
+                if (own->of(e)[size_t(p)] != (of ? format->expert_layout_bytes(rows, cols, (*of)[size_t(e)]) : slot)) return fail();
             format->check_expert_support();
             format->warm_expert_bank(rows, cols, slot);
-            type[size_t(p)] = sample[p].type; piece[size_t(2 * p)] = slot;
-            mat[size_t(p)] = {nullptr, sample[p].type, rows, cols, nullptr, format, nullptr, uint32_t(slot)};
+            type[size_t(p)] = types[size_t(p)]; piece[size_t(2 * p)] = slot;
+            mat[size_t(p)] = {nullptr, types[size_t(p)], rows, cols, nullptr, format, nullptr, uint32_t(slot)};
         }
         saved_mat[layer] = mat; saved_piece[layer] = piece; saved_type[layer] = type; saved_cap[layer] = 1;
+        return true;
+    }
+    void describe_sized(int layer, const std::array<ExpertPayload, 3> & sample) {
+        std::array<uint32_t, 3> types{}; std::array<size_t, 3> raw_bytes{};
+        for (int p = 0; p < 3; ++p) {
+            types[size_t(p)] = sample[p].type;
+            raw_bytes[size_t(p)] = sample[p].bytes.data ? sample[p].bytes.size : 0u;
+        }
+        (void) describe_sized_types(layer, types, raw_bytes, /*throw_on_err=*/true);
     }
     std::unique_ptr<Bank> create(int layer, const std::array<ExpertPayload, 3> & sample, int capacity) {
         auto bank = std::make_unique<Bank>(*this, layer, capacity);
@@ -1201,18 +1224,23 @@ template <class B> inline double slot_value(const B & bank, int j, uint64_t freq
 template <class Bank, class F>
 inline size_t for_each_bank_plane(const Bank & bank, int slot, int id, F && fn, bool skip_down = false) {
     if (!bank.fits(slot, id)) throw std::logic_error("mixed cache: expert " + std::to_string(id) + " does not fit slot " + std::to_string(slot));
-    size_t off = 0, unused = 0;  // off: in the host block, whose pieces have the widest expert's size
+    const bool compact = bank.owner.compact_host_block(bank);
+    size_t off = 0, unused = 0;  // off: in the host block (compact back-to-back or widest-stride)
     for (int p = 0; p < 3; ++p) {
         if (!bank.stride[p]) continue;
         if (skip_down && p == 2) {
-            off += bank.stride[p] + bank.aux_stride[p];
+            off += (compact ? bank.held_bytes(p, id) : bank.stride[p]) + bank.aux_stride[p];
             continue;
         }
         const auto & d = bank.matrices[p];
         const size_t bytes = bank.held_bytes(p, id);
         fn(static_cast<char *>(const_cast<void *>(d.p)) + bank.at(p, slot), off, bytes);
-        unused += bank.stride[p] - bytes;
-        off += bank.stride[p];
+        if (compact) {
+            off += bytes;
+        } else {
+            unused += bank.stride[p] - bytes;
+            off += bank.stride[p];
+        }
         if (bank.aux_stride[p]) {
             fn(static_cast<char *>(const_cast<void *>(d.aux)) + size_t(slot) * bank.aux_stride[p], off, bank.aux_stride[p]);
             off += bank.aux_stride[p];

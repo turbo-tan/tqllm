@@ -19,20 +19,30 @@ using tqllm_cuda::kDedupStride;
 
 struct V2BankRef {
     const char * p;
+    const uint64_t * offsets;
     uint32_t layout;
     int cols;
+    bool allow_smaller;
 };
 
 __device__ __forceinline__ V2BankRef pick_v2_bank(const Mat & b0, const Mat & b1, int proj) {
-    return proj ? V2BankRef{static_cast<const char *>(b1.p), b1.layout, b1.cols}
-                : V2BankRef{static_cast<const char *>(b0.p), b0.layout, b0.cols};
+    const Mat & m = proj ? b1 : b0;
+    return V2BankRef{
+        static_cast<const char *>(m.p),
+        static_cast<const uint64_t *>(m.meta),
+        m.layout,
+        m.cols,
+        m.meta != nullptr || m.slot_layouts != nullptr,
+    };
 }
 
 __device__ __forceinline__ const FitqSlot & v2_slot_header(V2BankRef bank, int slot) {
-    return *reinterpret_cast<const FitqSlot *>(bank.p + size_t(slot) * size_t(bank.layout));
+    const size_t off = bank.offsets ? size_t(bank.offsets[slot]) : (size_t(slot) * size_t(bank.layout));
+    return *reinterpret_cast<const FitqSlot *>(bank.p + off);
 }
 
-__device__ __forceinline__ void v2_check_slot(const FitqSlot & h, int rows, int cols, uint32_t slot_bytes) {
+__device__ __forceinline__ void v2_check_slot(const FitqSlot & h, int rows, int cols, uint32_t slot_bytes,
+                                              bool allow_smaller) {
     int bad = 0;
     if ((threadIdx.x & 31u) == 0u) {
         const bool code_ok = fitq_is_v2_packed_code(h.code);
@@ -42,11 +52,15 @@ __device__ __forceinline__ void v2_check_slot(const FitqSlot & h, int rows, int 
         const uint64_t want_stream =
             code_ok ? (uint64_t(rows >> 4) * uint64_t(cols >> 4) * uint64_t(fitq_tile_bytes(h.code))) : 0ull;
         const uint64_t end_off = fitq_stream_offset(h, false) + want_stream;
+        const bool slot_ok = allow_smaller
+            ? (h.slot_bytes != 0u && (h.slot_bytes & 63u) == 0u && h.slot_bytes <= slot_bytes &&
+               end_off <= uint64_t(h.slot_bytes))
+            : (h.slot_bytes == slot_bytes && end_off <= uint64_t(slot_bytes));
         bad = (slot_bytes == 0u || (slot_bytes & 63u) != 0u || h.magic != 0x51544946u || !code_ok || !rot_ok ||
                h.flags != want_flags || h.rows != uint32_t(rows) || h.cols != uint32_t(cols) ||
-               h.slot_bytes != slot_bytes || h.sign_bytes != uint32_t(cols >> 3) ||
+               !slot_ok || h.sign_bytes != uint32_t(cols >> 3) ||
                uint64_t(h.row_scale_bytes) != uint64_t(rows) * 4ull || h.out_sign_bytes != want_out_signs ||
-               uint64_t(h.stream_bytes) != want_stream || end_off > uint64_t(slot_bytes) ||
+               uint64_t(h.stream_bytes) != want_stream ||
                !isfinite(h.unit) || h.unit <= 0.f || h.centre != fitq_code_centre(h.code))
                   ? 1
                   : 0;
@@ -60,7 +74,7 @@ __device__ __forceinline__ Mat v2_checked_slot_matrix(
     const Mat & b0, const Mat & b1, int proj, int slot, int rows, const FitqSlot *& h_out) {
     const V2BankRef bank = pick_v2_bank(b0, b1, proj);
     const auto & h = v2_slot_header(bank, slot);
-    v2_check_slot(h, rows, bank.cols, bank.layout);
+    v2_check_slot(h, rows, bank.cols, bank.layout, bank.allow_smaller);
     h_out = &h;
     Mat m;
     m.p = reinterpret_cast<const char *>(&h) + fitq_stream_offset(h, false);
@@ -208,7 +222,7 @@ __global__ void __launch_bounds__(128) fitq2_expert_act_k(
     }
     const V2BankRef bank = pick_v2_bank(b0, b1, int(blockIdx.z));
     const auto & h = v2_slot_header(bank, slot);
-    v2_check_slot(h, rows, bank.cols, bank.layout);
+    v2_check_slot(h, rows, bank.cols, bank.layout, bank.allow_smaller);
     const int row = per_assignment ? assignment : assignment / routes.topk;
     v2_activate_block128<T, PreAct>(input + size_t(row) * size_t(bank.cols), b, nb, in_signs(h),
                                     blockIdx.z ? act1 : act0, idx, int(threadIdx.x) & 31, clamp_scale);
@@ -271,7 +285,7 @@ __global__ void __launch_bounds__(256, 4) fitq2_expert_dot_decode_k(
     const int split = (splits == 1) ? 0 : int(uint32_t(blockIdx.z) % uint32_t(splits));
     const V2BankRef bank = pick_v2_bank(b0_mat, b1_mat, proj);
     const auto & h = v2_slot_header(bank, slot);
-    v2_check_slot(h, rows, bank.cols, bank.layout);
+    v2_check_slot(h, rows, bank.cols, bank.layout, bank.allow_smaller);
     const auto * w_base = reinterpret_cast<const uint32_t *>(reinterpret_cast<const char *>(&h) + fitq_stream_offset(h, false));
     const A8Act act = proj ? act1 : act0;
 
@@ -342,7 +356,7 @@ __global__ void __launch_bounds__(256, 3) fitq2_expert_dot_dedup_k(
     const int split = (splits == 1) ? 0 : int(uint32_t(blockIdx.z) % uint32_t(splits));
     const V2BankRef bank = pick_v2_bank(b0_mat, b1_mat, proj);
     const auto & h = v2_slot_header(bank, slot);
-    v2_check_slot(h, rows, bank.cols, bank.layout);
+    v2_check_slot(h, rows, bank.cols, bank.layout, bank.allow_smaller);
     const auto * w_base = reinterpret_cast<const uint32_t *>(reinterpret_cast<const char *>(&h) + fitq_stream_offset(h, false));
     const A8Act act = proj ? act1 : act0;
 
@@ -414,7 +428,7 @@ __global__ void __launch_bounds__(256, 4) fitq2_expert_dedup_fused_k(
     const int proj = int(blockIdx.z);
     const V2BankRef bank = pick_v2_bank(b0_mat, b1_mat, proj);
     const auto & h = v2_slot_header(bank, slot);
-    v2_check_slot(h, rows, bank.cols, bank.layout);
+    v2_check_slot(h, rows, bank.cols, bank.layout, bank.allow_smaller);
     const auto * w_base = reinterpret_cast<const uint32_t *>(reinterpret_cast<const char *>(&h) + fitq_stream_offset(h, false));
     const A8Act act = proj ? act1 : act0;
 
@@ -630,7 +644,8 @@ void check_v2_shared_a8(const A8Act & shared) {
 
 void check_v2_bank_mat(const Mat & bank, int expected_cols) {
     if (!bank.p || bank.cols != expected_cols || bank.cols <= 0 || (bank.cols & 127) != 0 ||
-        bank.layout == 0u || (bank.layout & 63u) != 0u || (reinterpret_cast<uintptr_t>(bank.p) & 15u) != 0u)
+        bank.layout == 0u || (bank.layout & 63u) != 0u || (reinterpret_cast<uintptr_t>(bank.p) & 15u) != 0u ||
+        (bank.meta && (reinterpret_cast<uintptr_t>(bank.meta) & 7u) != 0u))
         throw std::invalid_argument("FITQ2 experts: invalid or misaligned bank descriptor");
 }
 

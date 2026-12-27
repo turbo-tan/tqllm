@@ -991,7 +991,7 @@ bool MixedExpertCache::probe_layer_layout(int layer, const std::array<uint32_t, 
                                           const std::array<size_t, 3> & raw_bytes) {
     auto & s = *state_;
     if (layer < 0 || layer >= s.layers) throw std::out_of_range("mixed cache: invalid layer");
-    if (s.sized(layer)) return false;
+    if (s.sized(layer)) return s.describe_sized_types(layer, types, raw_bytes, /*throw_on_err=*/false);
     if (const auto c = s.saved_cap.find(layer); c != s.saved_cap.end() && c->second > 0) return true;
     std::array<Mat, 3> probed_mat{};
     std::array<size_t, 6> probed_piece{};
@@ -1882,11 +1882,13 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
     srcs.reserve(size_t(count) * 6u);
     bytes.reserve(size_t(count) * 6u);
     if (col_down) down_jobs.reserve(size_t(count));
+    const auto own = s.sized(layer);
+    const bool compact = s.compact_host_block(layer);
     size_t total_b = 0;
     for (int i = 0; i < count; ++i) {
         const char * src = ptrs[size_t(i)];
-        if (s.tier && s.tier->has_layer(layer) && expert_ids[size_t(i)] >= 0)
-            s.tier->touch_for_dma(layer, expert_ids[size_t(i)]);
+        const int id = expert_ids[size_t(i)];
+        if (s.tier && s.tier->has_layer(layer) && id >= 0) s.tier->touch_for_dma(layer, id);
         const bool col_down_i = col_down && !(ptr_row_major && ptr_row_major[i]);
         const int slot = slot_base + i;
         size_t po = 0;
@@ -1897,21 +1899,20 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
                 char * da = static_cast<char *>(const_cast<void *>(mats[size_t(p)].aux)) + size_t(slot) * aux_stride[size_t(p)];
                 down_jobs.push_back({src + po, src + po + stride[size_t(p)], dp, da, stride[size_t(p)], aux_stride[size_t(p)]});
                 po += stride[size_t(p)] + aux_stride[size_t(p)];
+                total_b += stride[size_t(p)] + aux_stride[size_t(p)];
                 continue;
             }
-            dsts.push_back(dp);
-            srcs.push_back(src + po);
-            bytes.push_back(stride[size_t(p)]);
-            po += stride[size_t(p)];
+            const size_t bp = (own && id >= 0) ? size_t(own->of(id)[size_t(p)]) : stride[size_t(p)];
+            dsts.push_back(dp); srcs.push_back(src + po); bytes.push_back(bp);
+            po += compact ? bp : stride[size_t(p)];
+            total_b += bp;
             if (aux_stride[size_t(p)]) {
                 char * da = static_cast<char *>(const_cast<void *>(mats[size_t(p)].aux)) + size_t(slot) * aux_stride[size_t(p)];
-                dsts.push_back(da);
-                srcs.push_back(src + po);
-                bytes.push_back(aux_stride[size_t(p)]);
+                dsts.push_back(da); srcs.push_back(src + po); bytes.push_back(aux_stride[size_t(p)]);
                 po += aux_stride[size_t(p)];
+                total_b += aux_stride[size_t(p)];
             }
         }
-        total_b += po;
     }
     if (!dsts.empty()) {
         checked(tqllm_cuda::memcpy_batch_async(dsts.data(), srcs.data(), bytes.data(), dsts.size(), up, split));
