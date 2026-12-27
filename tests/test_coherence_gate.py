@@ -198,12 +198,17 @@ class SlotContextBudget(unittest.TestCase):
             24576,
         )
         self.assertEqual(
-            cg.slot_context(["--context", "16384", "--context", "32768", "--np", "2", "--np", "4"], {}),
-            8192,
+            cg.slot_context(["--context", "16384", "--context", "32768", "--np", "4", "--np", "2"], {}),
+            16384,
         )
+        self.assertEqual(cg.parse_flag_int(["--context", "16384", "--context", "32768"], "--context"), 32768)
+        self.assertEqual(cg.parse_flag_int(["--np", "4", "--np", "2"], "--np"), 2)
+        self.assertEqual(cg.parse_flag_int(["--qsa-from", "24576", "--qsa-from", "off"], "--qsa-from"), 0)
         self.assertEqual(cg.parse_flag_int(["--context", "16384", "--context=32768"], "--context"), 32768)
         self.assertEqual(cg.parse_flag_int(["--np=2", "--np", "4"], "--np"), 4)
         self.assertEqual(cg.parse_flag_int(["--context", "bad", "--context", "16384"], "--context"), 16384)
+        self.assertEqual(cg.parse_flag_int(["--context", "16384", "--context"], "--context"), 0)
+        self.assertEqual(cg.parse_flag_int(["--context", "16384", "--context="], "--context"), 0)
 
     def test_run_row_8192_slot_reports_longdoc_error_and_clamps_deep(self):
         with tempfile.TemporaryDirectory() as d:
@@ -236,6 +241,7 @@ class SlotContextBudget(unittest.TestCase):
         longdoc_q = next(q for qn, q, _ in cg.QS if qn == "longdoc")
         for name, _, args, _ in rows:
             slot_ctx = cg.slot_context(cg.expand_args(args), {})
+            self.assertGreater(slot_ctx, 0, name)
             self.assertIsNone(cg.longdoc_context_error(longdoc_q, slot_ctx), f"{name}: {slot_ctx}")
         full_rows = [r for r in rows if "deep" in cg.parse_checks_spec(r[3], ())]
         self.assertTrue(full_rows)

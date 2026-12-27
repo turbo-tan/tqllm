@@ -159,14 +159,16 @@ def parse_flag_int(args_list, flag):
     i = 0
     while i < len(args_list):
         tok = args_list[i]
-        if tok == flag and i + 1 < len(args_list):
-            try:
-                val = int(args_list[i + 1])
-            except ValueError:
-                val = 0
-            i += 2
-            continue
-        if tok.startswith(prefix):
+        if tok == flag:
+            if i + 1 < len(args_list):
+                try:
+                    val = int(args_list[i + 1])
+                except ValueError:
+                    val = 0
+                i += 2
+                continue
+            val = 0
+        elif tok.startswith(prefix):
             try:
                 val = int(tok[len(prefix):])
             except ValueError:
