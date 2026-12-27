@@ -950,7 +950,7 @@ private:
             };
             auto plan_wide = [&](int pass_n, bool enabled) -> PassTier {
                 if (!enabled) return {pass_n, x3::XW_PMOE_WIDE_COLS, 0, A, nullptr};
-                const int max_wide_parts = x3::xw_pmoe_max_wide_parts(dev_sms, pass_n, x3::XW_PMOE_MAX_PARTS);
+                const int max_wide_parts = x3::xw_pmoe_max_wide_parts(dev_sms, pass_n, WN, x3::XW_PMOE_MAX_PARTS);
                 const size_t part_a_b = size_t(pass_n) * size_t(m.cols) * sizeof(half);
                 const size_t part_p_b = size_t(kp) * size_t(pass_n) * size_t(rows) * sizeof(float);
                 const bool need_p = (kp > 1);

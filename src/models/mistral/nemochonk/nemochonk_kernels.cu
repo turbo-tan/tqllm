@@ -959,7 +959,7 @@ void weighted_sorted_add_bf16_f32(const __nv_bfloat16 * src, const int * sorted_
     if (count <= 0 || width <= 0 || top_k <= 0) return;
     const int threads = 256;
     const int blocks_x = (width + threads - 1) / threads;
-    if (tokens > 0 && count >= 2 * tokens) {
+    if (tokens > 0 && int64_t(count) >= 2 * int64_t(tokens)) {
         const dim3 grid(blocks_x, tokens < 65535 ? tokens : 65535);
         weighted_sorted_add_bf16_f32_k<true><<<grid, threads, 0, s>>>(
             src, sorted_asg, src_row, weights, dst, tokens, count, width, top_k);

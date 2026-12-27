@@ -211,11 +211,12 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     bool chunk_clamped = false;
     const int eff_chunk = nemochonk_resolve_chunk(chunk_override, nemochonk_default_chunk(cfg.hidden),
                                                   cfg.n_expert_used, &chunk_clamped);
-    if (chunk_clamped) {
+    if (chunk_clamped && chunk < chunk_override) {
         std::fprintf(stderr,
                      "nemochonk: --nemochonk-chunk %d clamped to %d (gather rows = chunk x top-k %d must stay <= %d)\n",
-                     chunk_override, eff_chunk, std::max(1, cfg.n_expert_used), kNemoChonkGatherGridMaxY);
+                     chunk_override, chunk, std::max(1, cfg.n_expert_used), kNemoChonkGatherGridMaxY);
     }
+    (void)eff_chunk;
     if (ctx == 0 || ctx > uint32_t(std::numeric_limits<int>::max() / 2))
         throw std::invalid_argument("nemochonk: invalid context length " + std::to_string(ctx));
     if (lo < 0 || hi > cfg.n_layer || lo >= hi)

@@ -1,4 +1,5 @@
 #include "cpu_x3.hpp"
+#include "pmoe_policy.hpp"
 #include "x3_record.hpp"
 
 #include <algorithm>
@@ -520,14 +521,15 @@ int main() try {
     test_dequant_records_f32();
     test_kslice_wide_nt_blk_and_prefetch();
     test_kslice_subnormal_and_nonfinite();
-    if (x3::xw_pmoe_max_wide_parts(48, x3::XW_PMOE_WIDE_N, x3::XW_PMOE_MAX_PARTS) != 8 ||
-        x3::xw_pmoe_max_wide_parts(82, x3::XW_PMOE_WIDE_N, x3::XW_PMOE_MAX_PARTS) != 8 ||
-        x3::xw_pmoe_max_wide_parts(188, x3::XW_PMOE_WIDE_N, x3::XW_PMOE_MAX_PARTS) != 16 ||
-        x3::xw_pmoe_max_wide_parts(188, x3::XW_PMOE_WIDE128_N, x3::XW_PMOE_MAX_PARTS) != 8 ||
-        x3::xw_pmoe_max_wide_parts(188, x3::XW_PMOE_WIDE_N, 12) != 12 ||
-        x3::xw_pmoe_wide_min_tokens(7168, x3::XW_MAX_N) != 24 ||
-        x3::xw_pmoe_wide_min_tokens(4096, x3::XW_MAX_N) != 24 ||
-        x3::xw_pmoe_wide_min_tokens(1536, x3::XW_MAX_N) != 32) {
+    if (tqllm::x3::xw_pmoe_max_wide_parts(48, 64, 64, 16) != 8 ||
+        tqllm::x3::xw_pmoe_max_wide_parts(82, 64, 64, 16) != 8 ||
+        tqllm::x3::xw_pmoe_max_wide_parts(188, 64, 64, 16) != 16 ||
+        tqllm::x3::xw_pmoe_max_wide_parts(188, 128, 64, 16) != 8 ||
+        tqllm::x3::xw_pmoe_max_wide_parts(188, 64, 64, 12) != 12 ||
+        tqllm::x3::xw_pmoe_wide_min_tokens(7168, 16) != 24 ||
+        tqllm::x3::xw_pmoe_wide_min_tokens(4096, 16) != 24 ||
+        tqllm::x3::xw_pmoe_wide_min_tokens(4096, 8) != 16 ||
+        tqllm::x3::xw_pmoe_wide_min_tokens(1536, 16) != 32) {
         throw std::runtime_error("cpu_x3: xw_pmoe big-SM policy failed");
     }
     std::puts("cpu_x3: ok");

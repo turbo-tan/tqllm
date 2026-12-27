@@ -2,6 +2,7 @@
 // window.hpp: the host-visible plan of the X3 window GEMV (kernels in gemv_window.cu). Plain C++ so the
 // format layer (src/formats/x3.cpp) can build a list without seeing a kernel: one XwList = the row parts of
 // one matvec that share a codec; the codec table's `window` entry runs it.
+#include "pmoe_policy.hpp"
 #include "x3_record.hpp"
 
 #include <cuda_fp16.h>
@@ -178,18 +179,6 @@ constexpr bool xw_pmoe_promote_narrow_tails(int tail_cnt, int w64_rem, int w64_l
     if (tail_cnt <= w64_lim && int64_t(tail_cnt) * w64_items <= dev_sms) return true;
     return w64_rem > 0 && w64_rem < w64_lim && tail_cnt <= w64_lim - w64_rem &&
            int64_t(w64_rem + tail_cnt) * w64_items <= int64_t(2) * dev_sms;
-}
-
-// Max wide prompt-MoE parts per launch: big-SM cards (e.g. RTX PRO 6000: 188 SM / 128 MiB L2)
-// allow 16 BN=64 parts (1024 tokens) per list; smaller GPUs (GB10, RTX 30/50) stay at 8.
-constexpr int xw_pmoe_max_wide_parts(int dev_sms, int pass_n, int max_parts) noexcept {
-    const int cap = (pass_n == XW_PMOE_WIDE_N && dev_sms >= 128) ? 16 : 8;
-    return cap < max_parts ? cap : max_parts;
-}
-
-// Minimum tokens in a prompt-expert run to enter the BN=64 wide path directly (lower for wide-K down matrices).
-constexpr int xw_pmoe_wide_min_tokens(int cols, int narrow_n) noexcept {
-    return cols >= 4096 ? 24 : 2 * narrow_n;
 }
 
 // k split for one part: doubled while the launch is short of items or an item exceeds XW_MAX_ITEM_SLICES,

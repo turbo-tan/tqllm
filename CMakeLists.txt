@@ -245,7 +245,7 @@ target_include_directories(test-cpu-kquant PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/s
 add_test(NAME cpu-kquant COMMAND test-cpu-kquant)
 set_tests_properties(cpu-kquant PROPERTIES LABELS cpu)
 add_executable(test-cpu-x3 tests/cpu_x3.cpp $<TARGET_OBJECTS:tqllm-cpu-x3-host>)  # X3 mul1 experts on the CPU (EXL3)
-target_include_directories(test-cpu-x3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+target_include_directories(test-cpu-x3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/x3)
 add_test(NAME cpu-x3 COMMAND test-cpu-x3)
 set_tests_properties(cpu-x3 PROPERTIES LABELS cpu)
 add_executable(test-cpu-fitq2 tests/cpu_fitq2.cpp $<TARGET_OBJECTS:tqllm-host-tier-exec-host>

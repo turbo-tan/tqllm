@@ -716,15 +716,15 @@ void test_super_window_kernels() {
     // Deterministic sorted merge: verify exact bitwise match on both sparse (count < 2*tokens) and dense
     // (count >= 2*tokens) paths against exact sequential FP32 accumulation in ascending assignment order.
     auto check_sorted_merge = [&](int n_tok, int cnt, const char * label) {
-        std::vector<int> asg(size_t(cnt));
+        std::vector<int> asg(static_cast<size_t>(cnt));
         for (int r = 0; r < cnt; ++r) asg[size_t(r)] = (r * 7 + 3) % (n_tok * K);
-        std::vector<float> init_acc = rng.vec(size_t(n_tok * L), 0.3f);
-        std::vector<float> w_m = rng.vec(size_t(n_tok * K), 0.6f);
-        std::vector<float> src_m_f = rng.vec(size_t(cnt * L), 0.5f);
+        std::vector<float> init_acc = rng.vec(static_cast<size_t>(n_tok * L), 0.3f);
+        std::vector<float> w_m = rng.vec(static_cast<size_t>(n_tok * K), 0.6f);
+        std::vector<float> src_m_f = rng.vec(static_cast<size_t>(cnt * L), 0.5f);
         std::vector<__nv_bfloat16> src_m(src_m_f.size());
         for (size_t i = 0; i < src_m_f.size(); ++i) src_m[i] = __float2bfloat16(src_m_f[i]);
 
-        std::vector<int> map(size_t(2 * cnt));
+        std::vector<int> map(static_cast<size_t>(2 * cnt));
         nemochonk_fill_sorted_scatter_map(asg.data(), cnt, cnt, map.data());
 
         std::vector<float> ref_m = init_acc;
@@ -733,12 +733,13 @@ void test_super_window_kernels() {
             const int sr = map[size_t(cnt + i)];
             const int tok = a / K;
             for (int d = 0; d < L; ++d) {
-                ref_m[size_t(tok * L + d)] += w_m[size_t(a)] * __bfloat162float(src_m[size_t(sr * L + d)]);
+                volatile float prod = w_m[size_t(a)] * __bfloat162float(src_m[size_t(sr * L + d)]);
+                ref_m[size_t(tok * L + d)] = ref_m[size_t(tok * L + d)] + prod;
             }
         }
 
         DevBuf<__nv_bfloat16> dm_src(src_m.size());
-        DevBuf<int> dm_asg(size_t(cnt)), dm_row(size_t(cnt));
+        DevBuf<int> dm_asg(static_cast<size_t>(cnt)), dm_row(static_cast<size_t>(cnt));
         DevBuf<float> dm_w(w_m.size()), dm_acc(ref_m.size());
         dm_src.upload(src_m);
         dm_asg.upload(std::vector<int>(map.begin(), map.begin() + cnt));
@@ -757,9 +758,9 @@ void test_super_window_kernels() {
     // Clamped ReLU^2 output-only FP16/BF16 vec4 + scalar + tail boundary (count4 == 256 -> total_work > 256).
     auto check_relu_sqr_typed = [&](int cnt, int off, float clamp_s) {
         const auto in_f = rng.vec(size_t(cnt + off), 2.5f);
-        DevBuf<float> d_in(in_f.size()), d_ref_f(size_t(cnt));
-        DevBuf<__half> d_ref_h(size_t(cnt)), d_got_h(size_t(cnt + off));
-        DevBuf<__nv_bfloat16> d_got_b(size_t(cnt + off));
+        DevBuf<float> d_in(in_f.size()), d_ref_f(static_cast<size_t>(cnt));
+        DevBuf<__half> d_ref_h(static_cast<size_t>(cnt)), d_got_h(static_cast<size_t>(cnt + off));
+        DevBuf<__nv_bfloat16> d_got_b(static_cast<size_t>(cnt + off));
         d_in.upload(in_f);
         clamped_relu_sqr_f32(d_in.p + off, d_ref_f.p, d_ref_h.p, cnt, clamp_s, nullptr);
         clamped_relu_sqr_f32(d_in.p + off, nullptr, d_got_h.p + off, cnt, clamp_s, nullptr);

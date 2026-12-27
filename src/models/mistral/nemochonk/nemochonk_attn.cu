@@ -379,7 +379,19 @@ __global__ void __launch_bounds__(kHeads * 8) dsa_mqa_16x256_tc_k(
     const int valid_len = (d_pos ? *d_pos : pos) + t + 1;
     const bool use_sparse = kSparse && (valid_len > top_k);
     const int n_sel = use_sparse ? top_k : valid_len;
-    if (n_sel <= 0) return;
+    if (n_sel <= 0) {
+        float * out0 = out + (size_t(t) * size_t(n_head) + size_t(hg * kHeads + r0)) * 256u + size_t(wn * 64);
+        float * out1 = out + (size_t(t) * size_t(n_head) + size_t(hg * kHeads + r1)) * 256u + size_t(wn * 64);
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int c = nt * 8 + 2 * tl;
+            out0[c] = 0.0f;
+            out0[c + 1] = 0.0f;
+            out1[c] = 0.0f;
+            out1[c + 1] = 0.0f;
+        }
+        return;
+    }
     const int * sel_row = use_sparse ? (topk_ids + size_t(t) * size_t(top_k)) : nullptr;
 
     // Q is loaded into registers once, so its SMEM overlaps the double-buffered K (buf 0) / V (buf 1) stages.
@@ -1205,6 +1217,7 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
                       uint32_t * topk_scratch, const int * d_pos, int seq_stride, int force_use_mb) {
     if (n <= 0 || top_k <= 0) return;
     const int seq_len = (seq_stride > 0) ? seq_stride : (pos + n);
+    if (seq_len <= 0) return;
     // Keep decode & speculative verify (n <= kDsaMqaMaxSplitTokens = 8) on FP32 query scoring so verify
     // selects bit-identical top-K keys to single-token decode; use BF16 Tensor Cores for prefill (n > 8).
     const bool use_tc = (n > kDsaMqaMaxSplitTokens) &&
