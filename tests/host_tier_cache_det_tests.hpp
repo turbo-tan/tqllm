@@ -152,7 +152,7 @@ static inline void run_det_tier_lag_controls() {
         for (int p = 0; p < 3; ++p) pl[size_t(p)] = {type, {raw[size_t(e)][size_t(p)].data(), raw[size_t(e)][size_t(p)].size()}};
         return pl;
     };
-    auto check_case = [&](uint64_t tier_lag, int ticks, bool expect_fence, const char * label) {
+    auto check_case = [&](uint64_t tier_lag, int ticks, bool expect_fence, const char * label, bool sync_epochs = false) {
         char * mem = nullptr;
         check(cudaMallocHost(reinterpret_cast<void **>(&mem), size_t(tier_blocks) * block));
         {
@@ -168,6 +168,7 @@ static inline void run_det_tier_lag_controls() {
             (void) cache.prepare(0, {0, 1});
             cache.wait_misses();
             for (int t = 0; t < ticks; ++t) cache.det_tick();
+            if (sync_epochs) cache.sync_host_tier_epochs();
             const uint64_t f0 = tier.index_stats().fences;
             (void) cache.prepare(0, {2});
             cache.wait_misses();
@@ -182,7 +183,10 @@ static inline void run_det_tier_lag_controls() {
     };
     // Overflow guard: rec_epoch + UINT64_MAX must not wrap below det_epoch and prematurely retire tier_evs.
     check_case(std::numeric_limits<uint64_t>::max(), 1, /*expect_fence=*/true, "overflow_uint64_max");
-    // Explicit tier_lag=1 retires foreground miss_stream events after 1 det_tick.
+    // Explicit tier_lag=1 retires foreground miss_stream events after 1 det_tick;
+    // sync_host_tier_epochs() retires them at 0 ticks without advancing det_epoch.
+    check_case(1u, 0, /*expect_fence=*/true, "lag1_after_0_ticks_no_sync");
+    check_case(1u, 0, /*expect_fence=*/false, "lag1_after_0_ticks_sync", /*sync_epochs=*/true);
     check_case(1u, 1, /*expect_fence=*/false, "lag1_after_1_tick");
     // Default tier_lag=0 uses std::max(1, layers) == 4: still pinned at ticks 1 and 3, retired at tick 4.
     check_case(0u, 1, /*expect_fence=*/true, "default_after_1_tick");
@@ -194,7 +198,7 @@ static inline void run_det_tier_lag_controls() {
     check(cudaGetDevice(&dev));
     if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) coherent = 0;
     if (!coherent) {
-        auto check_drip = [&](int ticks, bool expect_fence, const char * label) {
+        auto check_drip = [&](int ticks, bool expect_fence, const char * label, bool sync_epochs = false) {
             char * mem = nullptr;
             check(cudaMallocHost(reinterpret_cast<void **>(&mem), size_t(tier_blocks) * block));
             {
@@ -231,6 +235,14 @@ static inline void run_det_tier_lag_controls() {
                 require(tier.stats().demotes == 1,
                         std::string("det_lag_controls ") + label + ": demoted evicted slot into tier");
                 for (int t = 0; t < ticks; ++t) cache.det_tick();
+                if (sync_epochs) {
+                    cache.sync_host_tier_epochs();
+                    require(!cache.can_promote_async(0),
+                            std::string("det_lag_controls ") + label + ": can_promote_async blocked before det_tick");
+                    cache.det_tick();
+                    require(cache.can_promote_async(0),
+                            std::string("det_lag_controls ") + label + ": can_promote_async unblocked after det_tick");
+                }
                 const uint64_t f0 = tier.index_stats().fences;
                 (void) cache.prepare(0, {4});
                 cache.wait_misses();
@@ -247,8 +259,10 @@ static inline void run_det_tier_lag_controls() {
         check_drip(1, /*expect_fence=*/true, "drip_lag4_after_1_tick");
         check_drip(3, /*expect_fence=*/true, "drip_lag4_after_3_ticks");
         check_drip(4, /*expect_fence=*/false, "drip_lag4_after_4_ticks");
+        // sync_host_tier_epochs() drains the lag=4 drip tier_ev without clearing bank.ready_epoch.
+        check_drip(0, /*expect_fence=*/false, "drip_lag4_sync_vs_ready_epoch", /*sync_epochs=*/true);
     }
-    std::printf("host_tier_cache: det tier lag controls ok (overflow, lag=1 vs default=4%s)\n",
+    std::printf("host_tier_cache: det tier lag controls ok (overflow, lag=1 vs default=4, sync_epochs%s)\n",
                 coherent ? ", drip skipped on coherent GPU" : ", drip=4");
 }
 

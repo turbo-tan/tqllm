@@ -1741,17 +1741,6 @@ void MixedExpertCache::abort_host_tier_read_into(HostExpertTier::ReadIntoJob & o
     if (s.tier) s.tier->abort_read_into(out);
 }
 
-void MixedExpertCache::sync_host_tier_epochs() {
-    auto & s = *state_;
-    if (!s.tier) return;
-    while (!s.tier_evs.empty()) {
-        checked(cudaEventSynchronize(s.tier_evs.front().ev));
-        s.tier->complete(s.tier_evs.front().mark + 1);
-        s.tier_spare_evs.push_back(s.tier_evs.front().ev);
-        s.tier_evs.pop_front();
-    }
-}
-
 size_t MixedExpertCache::init_transient_scratch(int num_slots, size_t max_slot_bytes) {
     auto & s = *state_;
     const bool drop = (num_slots < 2 || (num_slots & 1) != 0 || max_slot_bytes == 0);

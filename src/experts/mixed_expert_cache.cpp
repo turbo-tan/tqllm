@@ -944,6 +944,8 @@ std::vector<int> MixedExpertCache::prepare_for_compute(int layer, const std::vec
     return physical;
 }
 
+void MixedExpertCache::sync_host_tier_epochs() { state_->tier_sync_evs(); }
+
 void MixedExpertCache::set_layer_slots(const std::vector<int> & caps) {
     auto & s = *state_;
     if (!s.banks.empty()) throw std::logic_error("mixed cache: per-layer slots must be set before the first bank");

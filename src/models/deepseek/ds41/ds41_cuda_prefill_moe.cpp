@@ -720,7 +720,17 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
         if (!read_guard.job.async_active) nvme_engram_pause.resume();
     };
 
-    if (!nvme_waves.empty()) launch_nvme_wave(0);
+    bool seed_tier_retired = deferred_seed.empty();
+    if (!nvme_waves.empty()) {
+        // Reclaim deferred_seed's released HostTier duplicates before Wave 0 when Wave 0 cannot fit
+        // within currently free share (including single-wave cold layers); keep Wave 0 overlap otherwise.
+        if (!seed_tier_retired && ht &&
+            ht->layer_blocks_share(local_layer) - ht->layer_resident(local_layer) < int(nvme_waves[0].count)) {
+            e.bank->sync_host_tier_epochs();
+            seed_tier_retired = true;
+        }
+        launch_nvme_wave(0);
+    }
     size_t seed_ci = 0;
     auto run_one_seed_chunk = [&](bool meta_on_comp) {
         const auto &sc = deferred_seed[seed_ci++];
@@ -755,7 +765,6 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
     const size_t n_scr_waves = scr_half > 0 ? (scr_cold_ids.size() + size_t(scr_half) - 1u) / size_t(scr_half) : 0u;
     const std::vector<uint8_t> wave_plan = ds41_plan_pipe_waves(nvme_waves.size(), n_scr_waves);
     size_t scr_at = 0, nvme_wi = 0, plan_i = 0;
-    bool seed_tier_retired = deferred_seed.empty();
     auto maybe_launch_next_nvme = [&]() {
         if (read_guard.job.active || nvme_wi >= nvme_waves.size()) return;
         if (ready_nvme.active() && ready_nvme.slot == nvme_waves[nvme_wi].slot) return;
