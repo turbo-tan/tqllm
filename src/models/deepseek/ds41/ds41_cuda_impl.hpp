@@ -924,8 +924,12 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     int prepare_super_prefill(int total, int win_cap, int cand_stride, Ds41PrefillBorrow &borrow,
                               bool keep_dspark_last_win, int max_end_pos = 0);
     void release_prefill_borrow(Ds41PrefillBorrow &borrow, bool allow_refill);
+    void finish_peer_prefill_borrow(Ds41PrefillBorrow &borrow);
     void seed_refill(int l, const std::vector<int> &experts);  // load the hottest now, queue the rest (drip_refill)
     void fail_prefill_setup(Ds41PrefillBorrow &borrow);
+    bool host_tier_ram_only_refill() const noexcept {
+        return host_tier_enabled_in_bank && host_tier && host_tier->frequency_admission();
+    }
     int drip_refill_quietly(size_t budget);
     void flush_deferred_async_promotes();
     void run_peer_wait_work() {

@@ -44,19 +44,27 @@ public:
         current_ = stage_into(group_);
     }
     // compute(wave, group) puts wait_transient_scratch(group) before its first read of the wave. between() runs after a
-    // wave's half is free again.
-    template <class Compute, class Between>
-    void run(Compute && compute, Between && between) {
+    // wave's half is free again. When `stage_ready()` is false (e.g. next wave would block on background NVMe I/O),
+    // compute + release + between run FIRST so GPU compute and resident work overlap the blocking stage wait.
+    template <class Compute, class Between, class StageReady>
+    void run(Compute && compute, Between && between, StageReady && stage_ready) {
         begin();
         while (current_) {
-            std::optional<Wave> next = stage_into(group_ ^ 1);
+            std::optional<Wave> next;
+            const bool prefetched = stage_ready();
+            if (prefetched) next = stage_into(group_ ^ 1);
             compute(*current_, group_);
             bank_.release_transient_scratch(group_);
             staged_[group_] = false;
             between();
+            if (!prefetched) next = stage_into(group_ ^ 1);
             current_ = std::move(next);
             group_ ^= 1;
         }
+    }
+    template <class Compute, class Between>
+    void run(Compute && compute, Between && between) {
+        run(std::forward<Compute>(compute), std::forward<Between>(between), [] { return true; });
     }
     template <class Compute> void run(Compute && compute) { run(std::forward<Compute>(compute), [] {}); }
     // The half that was used longest ago: where a following set of waves starts.

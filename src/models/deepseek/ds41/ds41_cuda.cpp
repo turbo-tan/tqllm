@@ -638,6 +638,7 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     }
     if (done.layer_major) {
         release_prefill_borrow(done.borrow, /*allow_refill=*/true);
+        if (host_tier_ram_only_refill()) drip_refill_quietly(SIZE_MAX / 4);
         shrink_host_rows();
     }
     prefill_done = Clock::now();
@@ -916,7 +917,8 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     float async_promote_gain = 0.0f;
     const auto promote = bank->plan_cpu_lane_promotions(
         local_layer, miss_asg_ids, n, defer_heat, /*has_gpu_hits=*/n_vram_hit > 0, max_promote,
-        /*require_in_tier=*/bank->host_tier() != nullptr, &async_promote, &async_promote_gain);
+        /*require_in_tier=*/bank->host_tier() != nullptr, &async_promote, &async_promote_gain,
+        /*require_empty_in_tier=*/host_tier_ram_only_refill());
     auto is_promoted = [&](int id) {
         return std::find(promote.begin(), promote.end(), id) != promote.end();
     };
