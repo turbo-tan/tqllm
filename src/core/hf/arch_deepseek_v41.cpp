@@ -314,6 +314,7 @@ struct NgramTable {
             for (auto & th : workers_) if (th.joinable()) th.join();
             workers_.clear();
             slots_.clear();
+            async_probed_bg_ = 0;
             throw;
         }
     }

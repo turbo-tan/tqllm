@@ -823,7 +823,7 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
                         : size_t(st.bytes / st.ne[2] - sizeof(X3Record));
                     std::vector<char> ref(body_sz, char(0x3C));
                     st.read_slice_body(e, ref.data(), ref.size(), false);
-                    for (int np : {1, 2, 6}) {
+                    for (int np : {1, 2, 4, 6}) {
                         for (bool direct : {false, true}) {
                             std::vector<char> got(body_sz, char(0xA5));
                             if (np > 1) {

@@ -347,16 +347,30 @@ void test_kslice_wide_nt_blk_and_prefetch() {
             x3_matmul_block_scalar(view, xp, blk, r_ptrs);
         }
 
-        const int ms_full[5] = {1, 2, 3, 4, 6};
+        const int ms_full[6] = {1, 2, 3, 4, 5, 6};
         const int ms_ub[1] = {4};
         const int * ms = (tc.C > 128) ? ms_ub : ms_full;
-        const int n_m = (tc.C > 128) ? 1 : 5;
+        const int n_m = (tc.C > 128) ? 1 : 6;
+        std::vector<std::vector<float>> acc_m1(6, std::vector<float>(size_t(tc.R), 0.0f));
         for (int mi = 0; mi < n_m; ++mi) {
             const int m = ms[mi];
             std::vector<std::vector<float>> acc(size_t(m), std::vector<float>(size_t(tc.R), 0.0f));
             float * ap[6];
             for (int t = 0; t < m; ++t) ap[t] = acc[size_t(t)].data();
             x3_matmul_kslice(view, xh_ptrs, m, 0, tc.C / 16, ap, /*accumulate=*/false);
+            if (tc.C == 128 && m == 1) {
+                // Capture M=1 (SPLIT=false) reference for every token to verify 0-ULP parity vs M=2..6 (SPLIT=true).
+                for (int t = 0; t < 6; ++t) {
+                    const float * xp1 = xh_ptrs[t];
+                    float * ap1 = acc_m1[size_t(t)].data();
+                    x3_matmul_kslice(view, &xp1, 1, 0, tc.C / 16, &ap1, /*accumulate=*/false);
+                }
+            } else if (tc.C == 128) {
+                for (int t = 0; t < m; ++t) {
+                    check(acc[size_t(t)] == acc_m1[size_t(t)],
+                          "kslice M=1 vs M=" + std::to_string(m) + " 0-ULP parity kh=" + std::to_string(tc.kh));
+                }
+            }
             double e2 = 0.0, r2 = 0.0;
             for (int t = 0; t < m; ++t) {
                 const float * sc = acc[size_t(t)].data();
@@ -410,8 +424,9 @@ void test_kslice_wide_nt_blk_and_prefetch() {
         }
     }
     // Padded max-width slot: trellis ends at the exact buffer boundary (zero trailing bytes).
-    {
-        constexpr int R = 256, C = 128, kh = 6;
+    // Exercise KH in {4,5,6}, m=5 (RELOAD_CONST=true, SPLIT=true), and terminal sub-bands w=1..4 under ASan/UBSan.
+    for (int kh : {4, 5, 6}) {
+        constexpr int R = 256, C = 128;
         const size_t slot_b = tqllm::x3_padded_slot_bytes(R, C, uint32_t(8 * kh));
         std::vector<char> slot(slot_b, 0);
         const auto body = make_random_x3_body(R, C, kh);
@@ -424,13 +439,31 @@ void test_kslice_wide_nt_blk_and_prefetch() {
         std::memcpy(slot.data() + tqllm::x3_slot_trellis_offset(R, C), b, tr_b);
         X3BodyView pv;
         check(x3_body_parse(slot.data(), slot.size(), R, C, pv) && pv.kh == kh, "padded max-width parse");
-        std::vector<float> xv(C), xhv(C), acc(R, 0.0f);
-        for (int k = 0; k < C; ++k) xv[size_t(k)] = float(int(lcg() >> 23) - 256) * 0.01f;
-        (void) x3_pack_block128(xv.data(), pv.suh, xhv.data());
-        const float * xp = xhv.data();
-        float * ap = acc.data();
-        x3_matmul_kslice(pv, &xp, 1, 0, C / 16, &ap, /*accumulate=*/false);
-        for (float v : acc) check(std::isfinite(v), "padded max-width kslice finite");
+        std::vector<std::vector<float>> xhv(5, std::vector<float>(C));
+        const float * xps[5];
+        for (int t = 0; t < 5; ++t) {
+            std::vector<float> xv(C);
+            for (int k = 0; k < C; ++k) xv[size_t(k)] = float(int(lcg() >> 23) - 256) * 0.01f;
+            (void) x3_pack_block128(xv.data(), pv.suh, xhv[size_t(t)].data());
+            xps[t] = xhv[size_t(t)].data();
+        }
+        std::vector<std::vector<float>> acc(5, std::vector<float>(R, 0.0f));
+        float * aps[5];
+        for (int t = 0; t < 5; ++t) aps[t] = acc[size_t(t)].data();
+        x3_matmul_kslice(pv, xps, 5, 0, C / 16, aps, /*accumulate=*/false);
+        for (int t = 0; t < 5; ++t)
+            for (float v : acc[size_t(t)]) check(std::isfinite(v), "padded max-width kslice finite");
+        const int nt_hi = R / 16;
+        for (int w_tiles : {1, 2, 3, 4}) {
+            std::vector<std::vector<float>> sub(5, std::vector<float>(size_t(w_tiles) * 16u, 0.0f));
+            float * sps[5];
+            for (int t = 0; t < 5; ++t) sps[t] = sub[size_t(t)].data();
+            x3_matmul_kslice(pv, xps, 5, 0, C / 16, sps, /*accumulate=*/false, nt_hi - w_tiles, nt_hi);
+            for (int t = 0; t < 5; ++t)
+                for (int i = 0; i < w_tiles * 16; ++i)
+                    check(sub[size_t(t)][size_t(i)] == acc[size_t(t)][size_t(nt_hi - w_tiles) * 16u + size_t(i)],
+                          "padded max-width terminal sub-band exact match");
+        }
     }
 }
 

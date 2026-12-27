@@ -22,8 +22,8 @@ using namespace tqllm_cuda;
 
 namespace {
 
-// 16 experts/wave * 3 EXL3 projections = 48 ReadPool jobs (4 jobs/thread on 12 readers), balancing
-// NVMe queue depth against ~426 MiB double-buffered pinned host staging per rank.
+// 16 experts/wave = 192 ReadPool jobs (16 jobs/thread on 12 readers) for 4-way striped EXL3 projections
+// (48 jobs for 3-part GGUF), balancing NVMe queue depth against ~426 MiB double-buffered pinned host staging per rank.
 constexpr int kDs41PfNvmeWaveCap = 16;
 
 struct ExtPinGuard {
@@ -945,8 +945,11 @@ void run_prefill_moe_legacy_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
 
 bool ds41_want_prefill_cpu_lane(const Ds41Cuda &e, int local_layer, int n_tokens, bool allow_cpu_lane,
                                 bool layer_borrowed) {
-    if (!allow_cpu_lane || n_tokens > kDs41PlanPrefillMax || !e.cpu_lane_active(local_layer) || e.route_trace.on ||
-        !e.bank || !e.cpu_out_dev_b || !e.cpu_asg_dev_ids)
+    // run_prefill_routed_moe_lots() excludes the final 8 prompt tokens (`final_asg_start = max(0, n_tokens - 8) * K`)
+    // from ds41_select_prefill_cpu_experts(), so n_tokens <= 8 never schedules CPU experts; gating here skips the
+    // dead pf.xh D2H copy (for both YOCO pruned tail layers and normal short follow-ups).
+    if (!allow_cpu_lane || n_tokens <= 8 || n_tokens > kDs41PlanPrefillMax || !e.cpu_lane_active(local_layer) ||
+        e.route_trace.on || !e.bank || !e.cpu_out_dev_b || !e.cpu_asg_dev_ids)
         return false;
     const bool ready_for_cpu = layer_borrowed ? e.bank->has_layout(local_layer) : e.bank->bank_ready(local_layer);
     const auto *ht = e.bank->host_tier();

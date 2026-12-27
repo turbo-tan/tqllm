@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <random>
+#include <stdexcept>
 #include <utility>
 
 namespace tqllm {
@@ -26,8 +27,9 @@ struct OneTokenEngine : Engine {
         const auto t0 = Clock::now();
         read_prompt(prompt);
         Gen g;
-        g.count = count; g.pos = uint32_t(prompt.size()); g.done = count == 0;
-        g.tok = pick({});
+        g.count = count; g.pos = uint32_t(prompt.size());
+        g.tok = checked_pick({});
+        g.done = count == 0;
         g.t1 = Clock::now();
         g.prefill_us = us(g.t1 - t0);
         gen_ = std::move(g);
@@ -40,7 +42,7 @@ struct OneTokenEngine : Engine {
             if (gen_.out.size() >= gen_.count || gen_.pos + 1 >= context()) { gen_.done = true; return false; }
             run_token(gen_.tok, gen_.pos);
             ++gen_.pos;
-            gen_.tok = pick(gen_.out);
+            gen_.tok = checked_pick(gen_.out);
             ++gen_.steps;
             return true;
         } catch (...) {
@@ -72,6 +74,11 @@ protected:
     std::mt19937_64 rng_{0};
 
 private:
+    uint32_t checked_pick(const std::vector<uint32_t> & recent) {
+        const uint32_t tok = pick(recent);
+        if (tok >= vocab()) throw std::runtime_error("non-finite logits (argmax returned no valid token)");
+        return tok;
+    }
     using Clock = std::chrono::steady_clock;
     static uint64_t us(Clock::duration d) { return uint64_t(std::chrono::duration<double, std::micro>(d).count()); }
     struct Gen {

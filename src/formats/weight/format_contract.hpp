@@ -24,8 +24,7 @@ struct ContractReport {
     int rows_used = 0;
 };
 
-// Known gaps (the list may only shrink): the IQ2 / IQ1 / IQ3_XXS grids on the u4h kernel differ from the CPU reference by
-// 2-40 % of the group's largest value on a few hundred of 65,536 random values (10-31): one side decodes some encodings wrong.
+// Known gaps (the list may only shrink; currently empty).
 bool contract_known_gap(uint32_t type);
 bool contract_repacked(uint32_t type);
 
