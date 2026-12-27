@@ -538,6 +538,50 @@ void test_tool_stream_limit() {
             r = parse(json, "length");
             check(r.tool_calls.empty() && r.text == json, "tool calls, inkling: JSON of the answer is no call: " + json);
         }
+        // Inkling-2 cut second-call partial opener before {"name": completes (length vs stop text)
+        for (const std::string tail : {std::string(R"(write{"name)"), std::string(R"(write{)"), std::string(R"(write{"name")")}) {
+            r = parse("Hi. " + ink_ls + tail, "length");
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "length" &&
+                  r.text == "Hi.\n" + tail,
+                  "tool calls, inkling: cut partial opener after complete call keeps length and raw tail: " + tail);
+            r = parse("Hi. " + ink_ls + tail, "stop", true);
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "stop" &&
+                  r.text == "Hi.",
+                  "tool calls, inkling: cut partial opener by stop text strips tail and keeps stop: " + tail);
+        }
+        // Inkling-2 dot-joined prose before cut call must match at boundary, never inside "Sure."
+        r = parse("Hi. " + ink_ls + R"(Sure.read_file{"name":"re)", "length");
+        check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "length" &&
+              r.text == std::string("Hi.\n") + R"(read_file{"name":"re)",
+              "tool calls, inkling: dot-joined prose before cut second call matches read_file cleanly");
+        r = parse(R"(Sure.read_file{"name":"re)", "stop", true);
+        check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Sure.",
+              "tool calls, inkling: dot-joined prose before stop-cut call keeps Sure. intact");
+        r = parse(R"(Sure.fs.read_file{"name":"fs.re)", "stop", true);
+        check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Sure.",
+              "tool calls, inkling: dotted tool name after dot-joined prose keeps Sure. intact");
+        // Inkling-2 truncated or genuine reasoning containing {"name": must never leak into content
+        for (const bool opened : {true, false}) {
+            tqserve::DecodeResult tr;
+            tr.think_opened = opened;
+            tr.reasoning = R"(I should call write{"name":"write","args":{)";
+            tr.finish_reason = "length";
+            tqserve::extract_tool_calls(tr);
+            check(tr.reasoning == R"(I should call write{"name":"write","args":{)" && tr.text.empty() &&
+                  tr.tool_calls.empty() && tr.finish_reason == "length",
+                  "tool calls, inkling: truncated reasoning never leaks into content");
+        }
+        {
+            tqserve::DecodeResult tr;
+            tr.think_opened = true;
+            tr.reasoning = R"(I could call write{"name":"write","args":{"text":"a"}} but no.)";
+            tr.text = "No need.";
+            tr.finish_reason = "stop";
+            tqserve::extract_tool_calls(tr);
+            check(tr.reasoning == R"(I could call write{"name":"write","args":{"text":"a"}} but no.)" &&
+                  tr.text == "No need." && tr.tool_calls.empty() && tr.finish_reason == "stop",
+                  "tool calls, inkling: genuine reasoning with complete JSON call never executes or leaks");
+        }
         so.keep_high = false;
         const std::string all = "<atem:invoke name=\"write\"><atem:parameter name=\"text\">all</atem:parameter>";
         for (const std::string more : {"<atem:par", "<atem:parameter name=\"mode\">a", "</atem:inv"}) {
@@ -569,9 +613,57 @@ void test_tool_stream_limit() {
         r = parse("Hi. <atem:function_calls>\n", "length");
         check(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Hi. <atem:function_calls>\n",
               "tool calls, muse: an unclosed <atem:function_calls> cut at length preserves raw text");
+        r = parse("Hi. <atem:function_calls>\n", "stop");
+        check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi.",
+              "tool calls, muse: model-ended bare <atem:function_calls> keeps normal stop behavior");
         r = parse("Hi. <atem:function_calls>\n", "stop", true);
         check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi.",
               "tool calls, muse: an unclosed <atem:function_calls> cut by stop text strips markup");
+        // Cut second-call envelopes / partial openers after a completed call (ATEM/Muse, Qwen, DeepSeek DSML)
+        for (const auto & [suffix, want] : std::vector<std::pair<std::string, std::string>>{
+                 {"<atem:function_calls>", "<atem:function_calls>"},
+                 {"<atem:invoke", "<atem:invoke"},
+                 {"<atem:inv", "<atem:inv"},
+                 {"</atem:function_calls>\n<atem:function_calls>", "<atem:function_calls>"},
+                 {"</atem:function_calls>\n<atem:inv", "<atem:inv"}}) {
+            r = parse("Hi. <atem:function_calls>\n" + muse_ls + suffix, "length");
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "length" &&
+                  r.text == "Hi.\n" + want,
+                  "tool calls, muse: cut second opener preserves raw tail and length: " + suffix);
+            r = parse("Hi. <atem:function_calls>\n" + muse_ls + suffix, "stop", true);
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "stop" &&
+                  r.text == "Hi.",
+                  "tool calls, muse: cut second opener by stop text strips tail and keeps stop: " + suffix);
+        }
+        for (const auto & [suffix, want] : std::vector<std::pair<std::string, std::string>>{
+                 {"<tool_call>\n<func", "<tool_call>\n<func"},
+                 {"<function", "<function"},
+                 {"<tool_call>", "<tool_call>"},
+                 {"</tool_call>\n<tool_call>\n<func", "<tool_call>\n<func"}}) {
+            r = parse("Hi. " + qwen_ls + suffix, "length");
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "length" &&
+                  r.text == "Hi.\n" + want,
+                  "tool calls, qwen: cut second opener preserves raw tail and length: " + suffix);
+            r = parse("Hi. " + qwen_ls + suffix, "stop", true);
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "stop" &&
+                  r.text == "Hi.",
+                  "tool calls, qwen: cut second opener by stop text strips tail and keeps stop: " + suffix);
+        }
+        for (const std::string tail : {
+                 std::string("< calls>\n< invoke name=\"write\">< parameter name=\"text\" string=\"true\">half"),
+                 std::string("< calls>"),
+                 std::string("< cal"),
+                 std::string("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C cal")}) {
+            const std::string closed_first = "Hi. < calls>\n" + dsml_ls + "</ calls>\n";
+            r = parse(closed_first + tail, "length");
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "length" &&
+                  r.text == "Hi.\n" + tail,
+                  "tool calls, deepseek: cut second block after </ calls> preserves raw tail and length: " + tail);
+            r = parse(closed_first + tail, "stop", true);
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "stop" &&
+                  r.text == "Hi.",
+                  "tool calls, deepseek: cut second block by stop text strips tail and keeps stop: " + tail);
+        }
         so.keep_high = kh;
     }
     // whatever streams is a prefix of the parsed answer (up to the whitespace trim): the streamed text never shows markup

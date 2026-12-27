@@ -2,6 +2,7 @@
 // (finish() on the whole prefix per token, O(n^2)) sends, on fuzzed byte-level token streams fed in spec-sized steps:
 // thinking on / off, tools on / off, stop strings, EOS, multi-byte UTF-8 split across tokens, tool markers. Then the
 // per-token cost of a 20K-token stream vs a 2K one (linear: about flat per token).
+#include "api_adapters.hpp"
 #include "session.hpp"
 #include "tqllm/tokenizer.hpp"
 
@@ -150,7 +151,8 @@ int main() {
     const std::string frame = "Checking.\n< calls>" + std::string(32, ' ') + "< invoke name=\"ping\"></ invoke>";
     const std::string qwen_ls = "<function=ls>\n<parameter=dir>\na\n</parameter>\n</function>\n";
     const std::string qwen_cut = "<function=write>\n<parameter=text>\nhalf a li";
-    struct StreamCase { std::string raw, text; bool calls; std::string stop = {}; std::string call_name = "ping"; };
+    const std::string atem_ls = "<atem:function_calls>\n<atem:invoke name=\"ls\"><atem:parameter name=\"dir\">a</atem:parameter></atem:invoke>\n";
+    struct StreamCase { std::string raw, text; bool calls; std::string stop = {}; std::string call_name = "ping"; std::string reason = {}; };
     for (const StreamCase &c : {StreamCase{frame + "</ calls>", "Checking.", true},
                                 StreamCase{frame, frame, false},
                                 StreamCase{frame + " \t\n", frame, false},
@@ -161,9 +163,19 @@ int main() {
                                 StreamCase{"Checking.\n< calls><", "Checking.\n< calls><", false},
                                 StreamCase{"Checking.\n< calls>< invoke", "Checking.\n< calls>< invoke", false},
                                 StreamCase{"Checking.\n< calls>< invSTOP tail", "Checking.", false, "STOP"},
+                                StreamCase{frame + "</ calls>\n< calls>\n< inv", "Checking.\n< calls>\n< inv", true, {}, "ping", "length"},
+                                StreamCase{frame + "</ calls>\n< cal", "Checking.\n< cal", true, {}, "ping", "length"},
+                                StreamCase{frame + "</ calls>\n< calls>\n< invSTOP", "Checking.", true, "STOP", "ping", "stop"},
                                 StreamCase{"Hi. " + qwen_cut, "Hi. " + qwen_cut, false},
-                                StreamCase{"Hi. " + qwen_ls + qwen_cut, "Hi.\n" + qwen_cut, true, {}, "ls"},
+                                StreamCase{"Hi. " + qwen_ls + qwen_cut, "Hi.\n" + qwen_cut, true, {}, "ls", "length"},
+                                StreamCase{"Hi. " + qwen_ls + "<tool_call>\n<func", "Hi.\n<tool_call>\n<func", true, {}, "ls", "length"},
+                                StreamCase{"Hi. " + qwen_ls + "<function", "Hi.\n<function", true, {}, "ls", "length"},
+                                StreamCase{"Hi. " + qwen_ls + "<tool_call>\n<funcSTOP", "Hi.", true, "STOP", "ls", "stop"},
                                 StreamCase{"Hi. " + qwen_cut + "STOP", "Hi.", false, "STOP"},
+                                StreamCase{"Hi. " + atem_ls + "<atem:invoke", "Hi.\n<atem:invoke", true, {}, "ls", "length"},
+                                StreamCase{"Hi. " + atem_ls + "</atem:function_calls>\n<atem:function_calls>",
+                                           "Hi.\n<atem:function_calls>", true, {}, "ls", "length"},
+                                StreamCase{"Hi. " + atem_ls + "<atem:invokeSTOP", "Hi.", true, "STOP", "ls", "stop"},
                                 StreamCase{"The marker < calls>", "The marker < calls>", false},
                                 StreamCase{"The marker < calls> is literal.", "The marker < calls> is literal.", false},
                                 StreamCase{"The marker < calls> is literal. <function=ping></function>", "The marker < calls> is literal.", true}}) {
@@ -178,13 +190,14 @@ int main() {
         tqserve::DecodeResult fin;
         tqserve::finish(tok, req, gen, fin);
         writer.close(fin);
-        const std::string reason = (c.calls && c.raw.find(qwen_cut) == std::string::npos) ? "tool_calls" : c.stop.empty() ? "length" : "stop";
+        const std::string reason = !c.reason.empty() ? c.reason : c.calls ? "tool_calls" : c.stop.empty() ? "length" : "stop";
         const bool ok = out.find("\"finish_reason\":\"" + reason + "\"") != std::string::npos &&
                         (out.find("\"tool_calls\":[") != std::string::npos) == c.calls &&
                         (out.find("\"name\":\"" + c.call_name + "\"") != std::string::npos) == c.calls &&
                         content == c.text && fin.text == content;
         if (!ok) {
-            std::printf("DSML/Qwen stream for %s: got content '%s' and finish '%s'\n", c.raw.c_str(), content.c_str(), fin.finish_reason.c_str());
+            std::printf("DSML/Qwen/ATEM stream for %s: got content '%s' and finish '%s' (want '%s' / '%s')\n",
+                        c.raw.c_str(), content.c_str(), fin.finish_reason.c_str(), c.text.c_str(), reason.c_str());
             ++final_failures;
         }
     }
@@ -535,6 +548,233 @@ int main() {
         so.think_open = saved_to;
         so.think_close = saved_tc;
         so.think_off = saved_toff;
+    }
+    // Inkling-2 SSE + /v1/responses streaming regressions (#648 review):
+    // 1) Genuine <|content_thinking|> cut at max_tokens containing {"name": stays in reasoning_content only (no content leak/duplication).
+    // 2) Direct tool call with req.thinking=true cut before <|end_message|> streams once as content only (zero reasoning_content).
+    // 3) Completed call followed by cut partial opener write{"name preserves tail and keeps length.
+    {
+        std::vector<int> bs;
+        for (int b = 33; b < 127; ++b) bs.push_back(b);
+        for (int b = 161; b < 173; ++b) bs.push_back(b);
+        for (int b = 174; b < 256; ++b) bs.push_back(b);
+        std::vector<uint32_t> code(256);
+        for (int b : bs) code[b] = uint32_t(b);
+        int extra = 0;
+        for (int b = 0; b < 256; ++b) if (std::find(bs.begin(), bs.end(), b) == bs.end()) code[b] = 256 + extra++;
+        std::vector<std::string> itoks;
+        std::vector<int32_t> itypes;
+        for (int b = 0; b < 256; ++b) { itoks.push_back(utf8(code[b])); itypes.push_back(1); }
+        // 256: EOS, 257: message_model, 258: content_thinking, 259: end_message, 260: content_text, 261: content_invoke_tool_json
+        for (const char * t : {"<|content_model_end_sampling|>", "<|message_model|>", "<|content_thinking|>",
+                               "<|end_message|>", "<|content_text|>", "<|content_invoke_tool_json|>"}) {
+            itoks.push_back(t);
+            itypes.push_back(3);
+        }
+        GgufWriter iw;
+        iw.kv_str("general.architecture", "qwen35");
+        iw.kv_str("tokenizer.ggml.model", "gpt2");
+        iw.kv_str("tokenizer.ggml.pre", "qwen35");
+        iw.kv_strs("tokenizer.ggml.tokens", itoks);
+        iw.kv_i32s("tokenizer.ggml.token_type", itypes);
+        iw.kv_strs("tokenizer.ggml.merges", {});
+        iw.kv_u32("tokenizer.ggml.eos_token_id", 256);
+        const auto ipath = dir.string() + "/mock_inkling_stream.gguf";
+        iw.write(ipath);
+        tqllm::Tokenizer itok;
+        itok.load(ipath);
+
+        auto & so = tqserve::serve_options();
+        const auto saved_so = so;
+        so.keep_high = true;
+        so.think_open = "<|content_thinking|>";
+        so.think_close = "<|end_message|>";
+        so.think_off.clear();
+
+        auto run_inkling_sse = [&](const char * label, const std::vector<uint32_t> & gen,
+                                   const std::string & exp_r, const std::string & exp_c,
+                                   size_t exp_calls, const char * exp_reason) {
+            tqserve::ChatRequest req;
+            req.chat = true;
+            req.thinking = true;
+            req.tools = true;
+            req.max_tokens = uint32_t(gen.size());
+            tqserve::DecodeResult fin;
+            tqserve::finish(itok, req, gen, fin);
+            std::string sse_r, sse_c, sse_raw, ref_raw, resp_sse;
+            tqserve::ResponsesSse resp("inkling", [&](const std::string & e) { resp_sse += e; return true; });
+            resp.begin();
+            tqserve::StreamWriter w(itok, req, "inkling", [&](const std::string & s) {
+                sse_raw += s;
+                resp.feed(s);
+                if (s.rfind("data: {", 0) != 0) return true;
+                const auto j = tqllm::parse_json(s.substr(6));
+                const auto * ch = j.get("choices");
+                if (!ch || ch->arr.empty()) return true;
+                if (const auto * d = ch->arr[0].get("delta"); d && d->kind == tqllm::Json::Object) {
+                    if (const auto * rc = d->get("reasoning_content"); rc && rc->kind == tqllm::Json::String) sse_r += rc->str;
+                    if (const auto * ct = d->get("content"); ct && ct->kind == tqllm::Json::String) sse_c += ct->str;
+                }
+                return true;
+            });
+            tqserve::StreamWriter wref(itok, req, "inkling", [&](const std::string & s) { ref_raw += s; return true; });
+            std::vector<uint32_t> fed;
+            for (uint32_t id : gen) {
+                fed.push_back(id);
+                w.update(fed);
+                wref.update_reference(fed);
+            }
+            const bool ref_match = (sse_raw == ref_raw);
+            w.close(fin);
+            const bool resp_r = resp_sse.find("\"type\": \"reasoning\"") != std::string::npos;
+            const bool resp_m = resp_sse.find("\"type\": \"message\"") != std::string::npos;
+            const bool ok = ref_match && fin.reasoning == exp_r && fin.text == exp_c &&
+                            fin.tool_calls.size() == exp_calls && fin.finish_reason == exp_reason &&
+                            sse_r == exp_r && sse_c == exp_c &&
+                            resp_r == !exp_r.empty() && resp_m == !exp_c.empty();
+            if (!ok) {
+                std::printf("INKLING_SSE_FAIL [%s]: ref=%d fin(r='%s', c='%s', calls=%zu, fr='%s') sse(r='%s', c='%s') resp(r=%d, m=%d)\n",
+                            label, int(ref_match), fin.reasoning.c_str(), fin.text.c_str(), fin.tool_calls.size(),
+                            fin.finish_reason.c_str(), sse_r.c_str(), sse_c.c_str(), int(resp_r), int(resp_m));
+                ++final_failures;
+            }
+        };
+
+        // 1) Genuine thinking block cut at max_tokens containing {"name":
+        {
+            const std::string think_txt = R"(I should call write{"name":"write","args":{)";
+            std::vector<uint32_t> gen = {257, 258};
+            for (auto b : bytes(think_txt)) gen.push_back(b);
+            run_inkling_sse("cut_thinking_with_call_json", gen, think_txt, "", 0, "length");
+        }
+        // 2) Direct tool call with thinking=true cut before <|end_message|>
+        {
+            std::vector<uint32_t> gen = {257};
+            for (auto b : bytes("write")) gen.push_back(b);
+            gen.push_back(261);
+            for (auto b : bytes(R"({"name":"write","args":{"text":"half)")) gen.push_back(b);
+            run_inkling_sse("direct_cut_tool_call_thinking_on", gen, "",
+                            R"(write{"name":"write","args":{"text":"half)", 0, "length");
+        }
+        // 3) Direct completed tool call + cut partial second opener write{"name
+        {
+            std::vector<uint32_t> gen = {257};
+            for (auto b : bytes("ls")) gen.push_back(b);
+            gen.push_back(261);
+            for (auto b : bytes(R"({"name":"ls","args":{"dir":"a"}})")) gen.push_back(b);
+            gen.push_back(259);
+            gen.push_back(257);
+            for (auto b : bytes("write")) gen.push_back(b);
+            gen.push_back(261);
+            for (auto b : bytes(R"({"name)")) gen.push_back(b);
+            run_inkling_sse("direct_complete_plus_cut_partial_opener", gen, "", R"(write{"name)", 1, "length");
+        }
+        so = saved_so;
+    }
+    // Mistral Tekken v15 SSE streaming regressions (#648 review):
+    // cut calls at length preserve raw cut segment cleanly in content, while stop-text cuts strip it.
+    {
+        std::vector<int> bs;
+        for (int b = 33; b < 127; ++b) bs.push_back(b);
+        for (int b = 161; b < 173; ++b) bs.push_back(b);
+        for (int b = 174; b < 256; ++b) bs.push_back(b);
+        std::vector<uint32_t> code(256);
+        for (int b : bs) code[b] = uint32_t(b);
+        int extra = 0;
+        for (int b = 0; b < 256; ++b) if (std::find(bs.begin(), bs.end(), b) == bs.end()) code[b] = 256 + extra++;
+        std::vector<std::string> mtoks;
+        std::vector<int32_t> mtypes;
+        for (int b = 0; b < 256; ++b) { mtoks.push_back(utf8(code[b])); mtypes.push_back(1); }
+        // 256: EOS, 257: [THINK], 258: [/THINK], 259: [TOOL_CALLS], 260: [ARGS]
+        for (const char * t : {"</s>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"}) {
+            mtoks.push_back(t);
+            mtypes.push_back(3);
+        }
+        GgufWriter mw;
+        mw.kv_str("general.architecture", "qwen35");
+        mw.kv_str("tokenizer.ggml.model", "gpt2");
+        mw.kv_str("tokenizer.ggml.pre", "qwen35");
+        mw.kv_strs("tokenizer.ggml.tokens", mtoks);
+        mw.kv_i32s("tokenizer.ggml.token_type", mtypes);
+        mw.kv_strs("tokenizer.ggml.merges", {});
+        mw.kv_u32("tokenizer.ggml.eos_token_id", 256);
+        const auto mpath = dir.string() + "/mock_mistral_stream.gguf";
+        mw.write(mpath);
+        tqllm::Tokenizer mtok;
+        mtok.load(mpath);
+
+        auto & so = tqserve::serve_options();
+        const auto saved_so = so;
+        so.mistral_tools = true;
+        so.think_open = "[THINK]";
+        so.think_close = "[/THINK]";
+        so.think_off.clear();
+
+        auto run_mistral_sse = [&](const char * label, const std::vector<uint32_t> & gen,
+                                   const std::vector<std::string> & stops,
+                                   const std::string & exp_c, size_t exp_calls, const char * exp_reason) {
+            tqserve::ChatRequest req;
+            req.chat = true;
+            req.thinking = false;
+            req.tools = true;
+            req.stop = stops;
+            req.max_tokens = uint32_t(gen.size());
+            tqserve::DecodeResult fin;
+            tqserve::finish(mtok, req, gen, fin);
+            std::string sse_c, sse_raw, ref_raw;
+            tqserve::StreamWriter w(mtok, req, "mistral", [&](const std::string & s) {
+                sse_raw += s;
+                append_content(sse_c, s, true);
+                return true;
+            });
+            tqserve::StreamWriter wref(mtok, req, "mistral", [&](const std::string & s) { ref_raw += s; return true; });
+            std::vector<uint32_t> fed;
+            for (uint32_t id : gen) {
+                fed.push_back(id);
+                w.update(fed);
+                wref.update_reference(fed);
+            }
+            const bool ref_match = (sse_raw == ref_raw);
+            w.close(fin);
+            const bool ok = ref_match && fin.text == exp_c && fin.tool_calls.size() == exp_calls &&
+                            fin.finish_reason == exp_reason && sse_c == exp_c &&
+                            sse_raw.find(std::string("\"finish_reason\":\"") + exp_reason + "\"") != std::string::npos;
+            if (!ok) {
+                std::printf("MISTRAL_SSE_FAIL [%s]: ref=%d fin(c='%s', calls=%zu, fr='%s') sse(c='%s')\n",
+                            label, int(ref_match), fin.text.c_str(), fin.tool_calls.size(), fin.finish_reason.c_str(), sse_c.c_str());
+                ++final_failures;
+            }
+        };
+
+        {
+            std::vector<uint32_t> gen = bytes("Sure! ");
+            gen.push_back(259);
+            for (auto b : bytes("get_weather")) gen.push_back(b);
+            gen.push_back(260);
+            for (auto b : bytes(R"({"city":"Par)")) gen.push_back(b);
+            run_mistral_sse("solo_cut_with_prose", gen, {}, "Sure!\nget_weather{\"city\":\"Par", 0, "length");
+        }
+        {
+            std::vector<uint32_t> gen = bytes("Hi. ");
+            gen.push_back(259);
+            for (auto b : bytes("ls")) gen.push_back(b);
+            gen.push_back(260);
+            for (auto b : bytes(R"({"dir":"a"})")) gen.push_back(b);
+            gen.push_back(259);
+            for (auto b : bytes("write")) gen.push_back(b);
+            gen.push_back(260);
+            for (auto b : bytes(R"({"text":"ha)")) gen.push_back(b);
+            run_mistral_sse("complete_plus_cut_second", gen, {}, "Hi.\nwrite{\"text\":\"ha", 1, "length");
+        }
+        {
+            std::vector<uint32_t> gen = bytes("Sure! ");
+            gen.push_back(259);
+            for (auto b : bytes("get_weather")) gen.push_back(b);
+            gen.push_back(260);
+            for (auto b : bytes(R"({"city":"STOP"})")) gen.push_back(b);
+            run_mistral_sse("stop_cut_strips", gen, {"STOP"}, "Sure!", 0, "stop");
+        }
+        so = saved_so;
     }
     std::filesystem::remove_all(dir);
     const bool ok = failures == 0 && final_failures == 0 && linear && eog_ok;

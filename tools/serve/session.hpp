@@ -1031,13 +1031,19 @@ struct AnswerEnd {  // spec loops: the answer message ended (answer_open), so de
         return std::find(from, ids.end(), uint32_t(id)) != ids.end();
     }
 };
+// Inkling-2 templates do not pre-open <|content_thinking|>; a reply thinks only when the prompt opened it or the output
+// starts with think_open.
+inline bool prompt_opened_thinking(const ChatRequest & req) {
+    if (!req.thinking) return false;
+    return !serve_options().keep_high || !close_open_thinking(req.prompt_text).empty();
+}
 inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, const std::vector<uint32_t> & output,
                             DecodeResult & result) {
     if (serve_options().muse_channels) {
         split_muse_channels_impl(tokenizer, req, output, result);
         return;
     }
-    if (!req.thinking && (req.continuation == 2 || !opens_thinking(tokenizer, output))) return;
+    if (!prompt_opened_thinking(req) && (req.continuation == 2 || !opens_thinking(tokenizer, output))) return;
     result.think_opened = true;
     const auto think_end = tokenizer.encode(serve_options().think_close);
     const auto at = think_end.size() == 1 ? std::find(output.begin(), output.end(), think_end[0]) : output.end();
@@ -1215,7 +1221,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         if (guard.check(output) || check_thinking_budget(budget_guard, tokenizer, req, serve_options(), result.raw_token_ids)) break;
         result.text = tokenizer.decode(output);
         if (!req.stop.empty()) {
-            const bool th = req.thinking || (req.continuation != 2 && opens_thinking(tokenizer, output));
+            const bool th = prompt_opened_thinking(req) || (req.continuation != 2 && opens_thinking(tokenizer, output));
             auto from = output.begin();
             if (th) { const auto te = tokenizer.encode(serve_options().think_close); const auto at = te.size() == 1 ? std::find(output.begin(), output.end(), te[0]) : output.end(); from = at == output.end() ? output.end() : (at + 1); }
             const std::string ans = from == output.begin() ? result.text : tokenizer.decode({from, output.end()});
@@ -1294,8 +1300,9 @@ inline void extract_dsml_tool_calls(DecodeResult & r, ToolOpener opener) {
     bool open = true;  // until the closing </ calls>, or the end of a reply that the model ended
     bool closed = false;
     while ((at = env.find_first_not_of(" \t\r\n", at)) != std::string_view::npos) {
-        if (dsml_tag_size(env, at, kCallsClose0, kCallsClose1)) {
+        if (const size_t close_len = dsml_tag_size(env, at, kCallsClose0, kCallsClose1)) {
             open = false, closed = true;
+            at += close_len;
             break;
         }
         call_at = at;
@@ -1342,9 +1349,14 @@ inline void extract_dsml_tool_calls(DecodeResult & r, ToolOpener opener) {
             break;
         }
     }
-    const bool cleared = cut && !closed;
-    if (cleared) r.tool_calls.clear(), open = true;  // the token limit cut the block: all of its calls or none
-    end_tool_calls(r, opener.at, open ? text.substr(cleared ? opener.at : call_at) : std::string(), open);
+    if ((cut || r.at_stop_text) && closed) {
+        if (const size_t p = dsml_cut_opener(env, at); p != std::string_view::npos) {
+            call_at = p;
+            open = true;
+        }
+    }
+    if (cut && !closed) r.tool_calls.clear(), open = true;  // the token limit cut the block: all of its calls or none
+    end_tool_calls(r, opener.at, open ? text.substr(call_at) : std::string(), open);
 }
 
 // The </function> that ends the call at `at` (npos: none), and whether its last parameter has no end. A </function> inside
@@ -1381,7 +1393,10 @@ inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std
     const bool cut = r.finish_reason == "length" || r.at_stop_text;
     std::string left;
     bool open = false;
-    while ((at = r.text.find("<function=", at)) != std::string::npos) {
+    while (at < r.text.size()) {
+        const size_t next = r.text.find("<function=", at);
+        if (next == std::string::npos) break;
+        at = next;
         const auto [end, unclosed] = qwen_call_end(r.text, at);
         // half a call: a parameter that nothing ends, or cut by the token limit or the client's stop text
         // (then the last </function> may be text as well)
@@ -1419,6 +1434,12 @@ inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std
         }
         call.arguments = args + "}";
         r.tool_calls.push_back(std::move(call));
+    }
+    if (cut && !open && !r.tool_calls.empty() && at < r.text.size()) {
+        if (const size_t p = qwen_cut_opener(r.text, at); p != std::string::npos) {
+            left += r.text.substr(p);
+            open = true;
+        }
     }
     end_tool_calls(r, opener.at, left, open);
 }
@@ -1544,7 +1565,7 @@ public:
         plain_.return_token_ids = true;  // the reference detects thinking after finish() filters ignored EOS tokens
         for (const auto & st : req.stop) hold_ = std::max(hold_, st.empty() ? size_t(0) : st.size() - 1);
         end_id_ = answer_end_id(tok_, req);
-        thinking_ = req.thinking;
+        thinking_ = prompt_opened_thinking(req);
         muse_channels_ = serve_options().muse_channels;
         if (muse_channels_) {
             mc_start_id_ = tok_.special_id("<|start|>");
@@ -1590,7 +1611,7 @@ public:
             if (req_.tools && tool_calls_id_ >= 0) {
                 std::vector<uint32_t> vis; vis.reserve(prefix.size());
                 for (uint32_t id : prefix) { if (!tok_.is_eog(id)) vis.push_back(id); else if (!plain_.ignore_eos) break; }
-                strip_mistral_tool_prefix(vis, tool_calls_id_, think_id_, plain_.thinking || (plain_.continuation != 2 && opens_thinking(tok_, vis)));
+                strip_mistral_tool_prefix(vis, tool_calls_id_, think_id_, prompt_opened_thinking(plain_) || (plain_.continuation != 2 && opens_thinking(tok_, vis)));
                 prefix = std::move(vis);
             }
             finish(tok_, plain_, prefix, r);

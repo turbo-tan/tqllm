@@ -141,6 +141,24 @@ int main() {
                r.text == "Checking.\n< calls>" + tail,
                "DSML: an envelope cut before its first invocation preserves raw text");
     }
+    for (const std::string tail : {std::string("< calls>\n< invoke name=\"write\">< parameter name=\"text\" string=\"true\">ab"),
+                                   std::string("< calls>"), std::string("< cal"),
+                                   std::string("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C cal")}) {
+        tqserve::DecodeResult r;
+        r.text = "Checking.\n< calls>< invoke name=\"ping\"></ invoke></ calls>\n" + tail;
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ping" && r.finish_reason == "length" &&
+               r.text == "Checking.\n" + tail,
+               "DSML: cut second block or opener after </ calls> keeps length and preserves tail");
+        tqserve::DecodeResult s;
+        s.text = "Checking.\n< calls>< invoke name=\"ping\"></ invoke></ calls>\n" + tail;
+        s.finish_reason = "stop";
+        s.at_stop_text = true;
+        tqserve::extract_tool_calls(s);
+        expect(s.tool_calls.size() == 1 && s.tool_calls[0].name == "ping" && s.finish_reason == "stop" &&
+               s.text == "Checking.",
+               "DSML: stop-cut second block or opener after </ calls> keeps stop and strips tail");
+    }
     {
         tqserve::DecodeResult r;
         r.text = "The marker < calls>";

@@ -5,6 +5,7 @@
 
 #include <exception>
 #include <string>
+#include <string_view>
 
 namespace tqserve {
 
@@ -33,24 +34,37 @@ inline size_t inkling_open_call(const std::string & t, size_t at, size_t value) 
     const size_t end = t.find('"', ++value);
     const std::string name = t.substr(value, end == std::string::npos ? end : end - value);
     if (end == std::string::npos) {
-        const size_t start = t.substr(word, at - word).find(name);
-        return start == std::string::npos ? start : word + start;
+        if (name.empty()) return word;
+        const std::string_view token(t.data() + word, at - word);
+        for (size_t i = token.size(); i-- > 0;) {
+            if (i > 0 && token[i - 1] != '.' && token[i - 1] != ':' && token[i - 1] != '/') continue;
+            if (token.size() - i >= name.size() && token.compare(i, name.size(), name) == 0) return word + i;
+        }
+        return std::string::npos;
     }
     return !name.empty() && at - word >= name.size() && t.compare(at - name.size(), name.size(), name) == 0 ? at - name.size() : std::string::npos;
 }
 template <class ResT>
 inline void extract_inkling_tool_calls(ResT & r) {
-    // a reply that starts with a call (no thinking message, e.g. right after a tool result) ends its first message at
-    // <|end_message|> like a thinking block would: the split then put the call in reasoning; move it back
-    if (r.text.find("{\"name\":") == std::string::npos && r.reasoning.find("{\"name\":") != std::string::npos) {
+    // Only recover a call placed in reasoning when thinking did NOT open via <|content_thinking|>; genuine reasoning
+    // containing {"name": must never leak into content or execute as a tool call.
+    bool moved_reasoning = false;
+    std::string saved_reasoning, saved_text;
+    if (!r.think_opened && r.text.find("{\"name\":") == std::string::npos && r.reasoning.find("{\"name\":") != std::string::npos) {
+        saved_reasoning = r.reasoning;
+        saved_text = r.text;
         r.text = r.reasoning + r.text;
         r.reasoning.clear();
+        moved_reasoning = true;
     }
     static const std::string key = "{\"name\":";
     size_t first = std::string::npos, at = 0;
     std::string left;
     bool open = false;
-    while ((at = r.text.find(key, at)) != std::string::npos) {
+    while (at < r.text.size()) {
+        const size_t next = r.text.find(key, at);
+        if (next == std::string::npos) break;
+        at = next;
         const size_t end = json_object_end(r.text, at);
         if (end == std::string::npos) {  // half a call; without its name in front it is JSON of the answer
             const size_t start = inkling_open_call(r.text, at, at + key.size());
@@ -80,6 +94,23 @@ inline void extract_inkling_tool_calls(ResT & r) {
         call.arguments = call.arguments.substr(ap + 7, call.arguments.size() - ap - 8);
         r.tool_calls.push_back(std::move(call));
         at = end;
+    }
+    const bool cut = r.finish_reason == "length" || r.at_stop_text;
+    if (cut && !open && !r.tool_calls.empty() && at < r.text.size()) {
+        const size_t brace = r.text.rfind('{');
+        if (brace != std::string::npos && brace >= at &&
+            std::string_view(key).starts_with(std::string_view(r.text).substr(brace))) {
+            const size_t start = inkling_open_call(r.text, brace, r.text.size());
+            if (start != std::string::npos) {
+                left += r.text.substr(start);
+                open = true;
+            }
+        }
+    }
+    if (moved_reasoning && r.tool_calls.empty()) {
+        r.reasoning = std::move(saved_reasoning);
+        r.text = std::move(saved_text);
+        return;
     }
     if (!r.tool_calls.empty() || open) end_tool_calls(r, first, left, open);
 }

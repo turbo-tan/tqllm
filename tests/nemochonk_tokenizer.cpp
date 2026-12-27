@@ -369,6 +369,7 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         tqserve::finish(tok, treq, trunc, tres);
         CHECK(tres.tool_calls.empty());
         CHECK(tres.finish_reason == "length");
+        CHECK(tres.text == "get_weather");
 
         trunc.push_back(tok.special_id("[ARGS]"));
         push_t(tok.encode(R"({"city":"Par)"));
@@ -377,9 +378,21 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         tqserve::finish(tok, treq, trunc, bres);
         CHECK(bres.tool_calls.empty());
         CHECK(bres.finish_reason == "length");
-        CHECK(bres.text.empty());  // stripped tool syntax must not leak into prose
+        CHECK(bres.text == R"(get_weather{"city":"Par)");
 
-        // Valid 1st call + truncated 2nd call must preserve finish_reason == "length" (not "tool_calls").
+        // Truncated name.empty() call with preceding prose preserves raw cut segment separated by newline.
+        std::vector<uint32_t> empty_name = tok.encode("Sure! ");
+        empty_name.push_back(tok.special_id("[TOOL_CALLS]"));
+        empty_name.push_back(tok.special_id("[ARGS]"));
+        for (uint32_t id : tok.encode(R"({"city":"Par)")) empty_name.push_back(id);
+        treq.max_tokens = uint32_t(empty_name.size());
+        tqserve::DecodeResult enres;
+        tqserve::finish(tok, treq, empty_name, enres);
+        CHECK(enres.tool_calls.empty());
+        CHECK(enres.finish_reason == "length");
+        CHECK(enres.text == "Sure!\n{\"city\":\"Par");
+
+        // Valid 1st call + truncated 2nd call must preserve finish_reason == "length" and cut segment text.
         std::vector<uint32_t> trunc2;
         auto push_t2 = [&](const std::vector<uint32_t> & v) { trunc2.insert(trunc2.end(), v.begin(), v.end()); };
         trunc2.push_back(tok.special_id("[TOOL_CALLS]"));
@@ -395,6 +408,46 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         tqserve::finish(tok, treq, trunc2, bres2);
         CHECK(bres2.tool_calls.size() == 1);
         CHECK(bres2.finish_reason == "length");
+        CHECK(bres2.text == R"(get_time{"tz":"UT)");
+
+        // StreamWriter SSE matches finish() on prose + solo cut call and prose + valid 1st + cut 2nd call.
+        for (const bool with_first : {false, true}) {
+            std::vector<uint32_t> seq = tok.encode("Sure! ");
+            if (with_first) {
+                seq.push_back(tok.special_id("[TOOL_CALLS]"));
+                for (uint32_t id : tok.encode("get_weather")) seq.push_back(id);
+                seq.push_back(tok.special_id("[ARGS]"));
+                for (uint32_t id : tok.encode(R"({"city":"Paris"})")) seq.push_back(id);
+            }
+            seq.push_back(tok.special_id("[TOOL_CALLS]"));
+            for (uint32_t id : tok.encode("get_time")) seq.push_back(id);
+            seq.push_back(tok.special_id("[ARGS]"));
+            for (uint32_t id : tok.encode(R"({"tz":"UT)")) seq.push_back(id);
+            tqserve::ChatRequest s_req = req;
+            s_req.thinking = false;
+            s_req.max_tokens = uint32_t(seq.size());
+            tqserve::DecodeResult s_fin;
+            tqserve::finish(tok, s_req, seq, s_fin);
+            std::string sse_content, sse_raw;
+            tqserve::StreamWriter sw_cut(tok, s_req, "nemochonk", [&](const std::string & chunk) {
+                sse_raw += chunk;
+                if (chunk.rfind("data: {", 0) != 0) return true;
+                const auto nl = chunk.find('\n');
+                const auto j = tqllm::parse_json(chunk.substr(6, nl == std::string::npos ? std::string::npos : nl - 6));
+                if (const auto * ch = j.get("choices"); ch && !ch->arr.empty())
+                    if (const auto * d = ch->arr[0].get("delta"))
+                        if (const auto * c = d->get("content"); c && c->kind == tqllm::Json::String) sse_content += c->str;
+                return true;
+            });
+            for (size_t k = 1; k <= seq.size(); ++k)
+                CHECK(sw_cut.update(std::vector<uint32_t>(seq.begin(), seq.begin() + ptrdiff_t(k))));
+            CHECK(sw_cut.close(s_fin));
+            CHECK(s_fin.tool_calls.size() == size_t(with_first ? 1 : 0));
+            CHECK(s_fin.finish_reason == "length");
+            CHECK(s_fin.text == "Sure!\nget_time{\"tz\":\"UT");
+            CHECK(sse_content == s_fin.text);
+            CHECK(sse_raw.find("\"finish_reason\":\"length\"") != std::string::npos);
+        }
 
         // Stop string inside args ("Paris") must stop with zero calls (truncated JSON at stop).
         std::vector<uint32_t> span_stop;
