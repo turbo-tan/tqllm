@@ -682,6 +682,27 @@ inline bool should_release_fp8_prefill(bool keep_buffers, size_t resident_used, 
     if (resident_used == 0) return true;
     return free_bytes < keep_bytes;
 }
+// Retain cached head_fp8_ across prefills while keep_buffers is active or free VRAM stays at or above keep_bytes;
+// release_fp8_all() still drops head_fp8_ for ops.make_room, park_heads, and low-VRAM cleanup.
+inline bool should_release_head_fp8(bool keep_buffers, size_t free_bytes, size_t keep_bytes) noexcept {
+    return !keep_buffers && free_bytes < keep_bytes;
+}
+// Pre-borrow FP8 preparation: never shrink Full -> Compact scratch before borrow_banks() (admit_fp8_prefill already
+// credited retained scratch via fp8_now); only release prefill FP8 on Off or evict excess res_ (uncredited in fp8_now).
+enum class Fp8PreBorrowAction : uint8_t { None = 0, ReleasePrefill = 1, EvictResOnly = 2 };
+inline Fp8PreBorrowAction fp8_pre_borrow_action(Fp8PrefillMode mode, bool has_fp8, bool has_fp8_tmp,
+                                                bool keep_buffers, size_t res_used, size_t res_budget) noexcept {
+    if (mode == Fp8PrefillMode::Off)
+        return (!keep_buffers && (has_fp8 || has_fp8_tmp)) ? Fp8PreBorrowAction::ReleasePrefill : Fp8PreBorrowAction::None;
+    return (has_fp8 && res_used > res_budget) ? Fp8PreBorrowAction::EvictResOnly : Fp8PreBorrowAction::None;
+}
+// Additional prefill need after shrinking retained fp8_ scratch (Full -> Compact) from fp8_now_before to fp8_now_after,
+// restoring the portion of the freed scratch that admit_fp8_prefill() had credited against peak_bytes.
+inline size_t fp8_shrink_need_delta(size_t peak_bytes, size_t fp8_now_before, size_t fp8_now_after) noexcept {
+    const size_t add_before = peak_bytes > fp8_now_before ? peak_bytes - fp8_now_before : 0;
+    const size_t add_after = peak_bytes > fp8_now_after ? peak_bytes - fp8_now_after : 0;
+    return add_after > add_before ? add_after - add_before : 0;
+}
 struct Fp8AdmitInput {
     bool picked_no_borrow = false;
     bool stay_resident = false;

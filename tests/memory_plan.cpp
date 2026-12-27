@@ -334,6 +334,103 @@ int main() {
                   size_fp8_prefill_mode(cfg_4k, Fp8PrefillMode::Full, 0).peak_bytes,
                   "#260 review 3: output_hc_down max_x_cols=8192 increases Full peak over 4096");
         }
+        // #260 follow-up Edge 1: pre-borrow never shrinks Full -> Compact scratch or trims when !fp8_;
+        // post-borrow shrink updates ledger_plan.need via fp8_shrink_need_delta so borrow_banks and kv_to_device stay exact.
+        {
+            check(fp8_pre_borrow_action(Fp8PrefillMode::Compact, false, false, false, 0, 0) == Fp8PreBorrowAction::None &&
+                  fp8_pre_borrow_action(Fp8PrefillMode::Full, false, false, false, 0, 0) == Fp8PreBorrowAction::None &&
+                  fp8_pre_borrow_action(Fp8PrefillMode::Compact, true, false, false, 0, 0) == Fp8PreBorrowAction::None &&
+                  fp8_pre_borrow_action(Fp8PrefillMode::Compact, true, false, false, mb(500), 0) == Fp8PreBorrowAction::EvictResOnly &&
+                  fp8_pre_borrow_action(Fp8PrefillMode::Off, false, false, false, 0, 0) == Fp8PreBorrowAction::None &&
+                  fp8_pre_borrow_action(Fp8PrefillMode::Off, true, false, false, 0, 0) == Fp8PreBorrowAction::ReleasePrefill &&
+                  fp8_pre_borrow_action(Fp8PrefillMode::Off, false, true, false, 0, 0) == Fp8PreBorrowAction::ReleasePrefill &&
+                  fp8_pre_borrow_action(Fp8PrefillMode::Off, true, true, true, 0, 0) == Fp8PreBorrowAction::None,
+                  "#260 follow-up 1: pre-borrow never shrinks scratch or trims when !fp8_, and keeps head_fp8_-only on Off");
+
+            Fp8PrefillConfig cfg_fc = cfg;
+            cfg_fc.tokens = 24576;
+            const Fp8PrefillPlan full_m = size_fp8_prefill_mode(cfg_fc, Fp8PrefillMode::Full, 0);
+            const Fp8PrefillPlan comp_m = size_fp8_prefill_mode(cfg_fc, Fp8PrefillMode::Compact, 0);
+            const size_t full_scr = full_m.init_bytes, comp_scr = comp_m.init_bytes;
+            const size_t freed_scr = full_scr - comp_scr;
+            check(comp_m.peak_bytes > full_scr && full_scr > comp_scr && freed_scr > mb(50),
+                  "#260 follow-up 1 setup: Full -> Compact shrinks >50 MiB while Compact peak exceeds Full scratch");
+            cfg_fc.fp8_now = full_scr;
+
+            // (a) Non-small-card borrow_banks spare check: shrinking before borrow_banks double-counts freed_scr and
+            //     borrows fewer banks, leaving post-growth free VRAM below the 384 MiB spare; post-borrow shrink keeps it.
+            auto run_borrow = [&](bool shrink_before_borrow) {
+                tqllm::PrefillPlan plan, ledger;
+                plan.trunk_peak = mb(900); plan.catchup_peak = mb(500); plan.need = mb(1000); plan.release = 0;
+                ledger = plan;
+                Fp8AdmitInput ain;
+                ain.free_now = mb(980); ain.banks_total = mb(480); ain.cfg = cfg_fc;
+                const Fp8PrefillPlan ad = admit_fp8_prefill(ain, plan, ledger);
+                check(ad.mode == Fp8PrefillMode::Compact, "#260 follow-up 1a: admits Compact with retained Full scratch");
+                size_t free_b = ain.free_now + (shrink_before_borrow ? freed_scr : 0);
+                std::set<int> res; for (int l = 0; l < 8; ++l) res.insert(l);
+                tqllm::BankLedger::Ops ops;
+                ops.lru_layers = [&] { return std::vector<int>(res.begin(), res.end()); };
+                ops.bank_bytes = [&](int) { return mb(60); };
+                ops.release = [&](int l) { res.erase(l); free_b += mb(60); };
+                ops.refill = [&](int) { return true; };
+                ops.free_bytes = [&] { return free_b; };
+                tqllm::BankLedger bl(std::move(ops));
+                const size_t spare = tqllm::borrow_spare_bytes(ledger, false);
+                tqllm::borrow_banks(bl, ledger, tqllm::BorrowMode::Auto, 0, {}, spare);
+                if (!shrink_before_borrow) {
+                    free_b += freed_scr;
+                    ledger.need = tqllm::prefill_add_sat(ledger.need, fp8_shrink_need_delta(ad.peak_bytes, full_scr, comp_scr));
+                }
+                return std::tuple<size_t, size_t, size_t, size_t>{free_b, mb(1000) + (ad.peak_bytes - comp_scr), spare, ledger.need};
+            };
+            const auto [free_bug, peak_bug, spare_bug, need_bug] = run_borrow(true);
+            const auto [free_fix, peak_fix, spare_fix, need_fix] = run_borrow(false);
+            check(free_bug < peak_bug + spare_bug && free_fix >= peak_fix + spare_fix &&
+                  need_fix == peak_fix && need_bug < peak_bug &&
+                  kv_to_device_keep_free(need_fix, mb(100), mb(256)) == peak_fix - mb(100),
+                  "#260 follow-up 1a: post-borrow shrink + fp8_shrink_need_delta prevents borrow_banks/kv_to_device double-count");
+
+            // (b) PlanShort / make_room OOM guard: when available banks cannot cover Full->Compact peak, pre-borrow shrink
+            //     double-counts freed_scr and silently skips make_room / PlanShort, while post-borrow shrink catches it.
+            auto catches_short = [&](bool shrink_before_borrow) {
+                tqllm::PrefillPlan plan, ledger;
+                plan.trunk_peak = mb(900); plan.catchup_peak = mb(500); plan.need = mb(1000); plan.release = 0;
+                ledger = plan;
+                Fp8AdmitInput ain;
+                ain.small_card = true; ain.free_now = mb(980); ain.banks_total = mb(32);
+                ain.cfg = cfg_fc; ain.cfg.env_override = 1;  // forced Compact despite short banks
+                (void) admit_fp8_prefill(ain, plan, ledger);
+                size_t free_b = ain.free_now + (shrink_before_borrow ? freed_scr : 0);
+                std::set<int> res{0};
+                tqllm::BankLedger::Ops ops;
+                ops.lru_layers = [&] { return std::vector<int>(res.begin(), res.end()); };
+                ops.bank_bytes = [&](int) { return mb(32); };
+                ops.release = [&](int l) { res.erase(l); free_b += mb(32); };
+                ops.refill = [&](int) { return true; };
+                ops.free_bytes = [&] { return free_b; };
+                tqllm::BankLedger bl(std::move(ops));
+                try { tqllm::borrow_banks(bl, ledger, tqllm::BorrowMode::Auto, 0, {}, 0); return false; }
+                catch (const tqllm::PlanShort &) { return true; }
+            };
+            check(!catches_short(true) && catches_short(false),
+                  "#260 follow-up 1b: keeping Full scratch during borrow_banks catches OOM PlanShort instead of double-counting");
+            check(fp8_shrink_need_delta(mb(180), mb(132), mb(60)) == mb(72) &&
+                  fp8_shrink_need_delta(mb(100), mb(132), mb(60)) == mb(40) &&
+                  fp8_shrink_need_delta(mb(50), mb(132), mb(60)) == 0 &&
+                  fp8_shrink_need_delta(mb(180), mb(60), mb(60)) == 0,
+                  "#260 follow-up 1: fp8_shrink_need_delta handles peak > before, before > peak > after, and no-op cases");
+        }
+        // #260 follow-up Edge 2: release_fp8_if_needed drops fp8_+fp8_tmp_ when resident_used==0 but retains cached
+        // head_fp8_ while free_bytes >= keep_b, dropping head_fp8_ only when free_bytes < keep_b (and !keep_buffers).
+        {
+            check(should_release_fp8_prefill(false, 0, mb(4000), mb(1536)) &&
+                  !should_release_head_fp8(false, mb(4000), mb(1536)) &&
+                  !should_release_head_fp8(false, mb(1536), mb(1536)) &&
+                  should_release_head_fp8(false, mb(1536) - 1, mb(1536)) &&
+                  !should_release_head_fp8(true, mb(100), mb(1536)),
+                  "#260 follow-up 2: head_fp8_ survives borrowed prefill when free >= keep_b and drops when free < keep_b");
+        }
     }
     {   // #241 follow-up (RTX 5060 Ti 16 GB, --np 1, --prompt-cache on): after Hindsight traffic a 119K prompt that starts a
         // new conversation was refused "12122 MB needed, 12085 MB free after releasing 40 banks" (37 MB short). The slot

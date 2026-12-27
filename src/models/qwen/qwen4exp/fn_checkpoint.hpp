@@ -247,6 +247,8 @@ public:
         return !run.exact_strict && run.prefill_mxfp8_override != 0 && rt.fp8_allow_alloc &&
                (!rt.fp8_planned || rt.fp8_plan.mode != tqllm::flashnext::Fp8PrefillMode::Off);
     }
+    bool has_fp8() const { return bool(fp8_); }
+    bool has_fp8_tmp() const { return bool(fp8_tmp_); }
     // Prefill FP8 GEMM retained scratch capacity (excludes res_used_ and head_fp8_-only fp8_tmp_).
     size_t fp8_prefill_device_bytes() const {
         return fp8_ ? (fp8_->scratch_bytes() + (fp8_tmp_ ? fp8_tmp_->count * sizeof(__half) : 0)) : 0;
@@ -260,6 +262,12 @@ public:
         if (!fp8_tmp_ || fp8_tmp_->count < need) { fp8_tmp_.reset(); PersistentAlloc keep; fp8_tmp_ = std::make_unique<Device<__half>>(need); }
         return fp8_tmp_->p;
     }
+    size_t release_fp8_prefill() const {
+        const size_t before = fp8_device_bytes();
+        fp8_.reset(); fp8_tmp_.reset(); fp8_x_ptr_ = nullptr; fp8_x_tok_ = fp8_x_k_ = 0;
+        const size_t after = fp8_device_bytes();
+        return before > after ? before - after : 0;
+    }
     size_t release_fp8_all() const {
         const size_t freed = fp8_device_bytes();
         fp8_.reset(); head_fp8_.reset(); fp8_tmp_.reset(); fp8_x_ptr_ = nullptr; fp8_x_tok_ = fp8_x_k_ = 0;
@@ -267,6 +275,8 @@ public:
     }
     size_t release_fp8_if_needed(bool keep_buffers) const;
     tqllm::flashnext::Fp8PrefillConfig fp8_prefill_config(int tokens, int sub, bool batch_mode = false, bool mtp_inline = true) const;
+    bool evict_fp8_res_to_plan() const;
+    bool shrink_fp8_to_plan() const;
     bool sync_fp8_to_plan() const;
     bool ensure_fp8() const;
     // a long prompt's FP8 activation rows back to the init size (#241: 224 MB kept after a 44.8K prompt on a 16 GB card)

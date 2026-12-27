@@ -1440,9 +1440,15 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         size_t fp8_headroom = 0;
         const auto fp8_plan = tqllm::flashnext::admit_fp8_prefill(ain, plan, ledger_plan, &fp8_headroom);
         f_.cp->rt.fp8_planned = true; f_.cp->rt.fp8_plan = fp8_plan;
-        if (fp8_plan.mode == tqllm::flashnext::Fp8PrefillMode::Off && f_.cp->fp8_device_bytes() > 0 && !tqllm::flashnext::keep_prefill_buffers(f_.cp->run.unified_memory, free_now()))
-            release_fp8_and_trim(*f_.cp);
-        else if (fp8_plan.mode != tqllm::flashnext::Fp8PrefillMode::Off && f_.cp->sync_fp8_to_plan()) ck(tqllm::trim_device_pool());
+        const auto fp8_act = tqllm::flashnext::fp8_pre_borrow_action(
+            fp8_plan.mode, f_.cp->has_fp8(), f_.cp->has_fp8_tmp(),
+            tqllm::flashnext::keep_prefill_buffers(f_.cp->run.unified_memory, free_now()),
+            f_.cp->fp8_resident_bytes(), fp8_plan.res_budget);
+        if (fp8_act == tqllm::flashnext::Fp8PreBorrowAction::ReleasePrefill) {
+            ck(cudaDeviceSynchronize()); if (f_.cp->release_fp8_prefill() > 0) ++f_.cp->rt.kv_epoch; ck(tqllm::trim_device_pool());
+        } else if (fp8_plan.mode != tqllm::flashnext::Fp8PrefillMode::Off && f_.cp->evict_fp8_res_to_plan()) {
+            ck(tqllm::trim_device_pool());
+        }
         const bool mtp_will_clear = tqllm::flashnext::fp8_settle_mtp_clear(
             T > chunk, borrow_all, clear_mtp_for_resident, bool(f_.mtp_cache), mtp_live_all, ain.free_now, plan, ledger_plan).mtp_will_clear;
         if (tqllm::debug_on("mem")) std::fprintf(stderr, "LEDGER plan fp8: mode=%d headroom=%.0f MB add=%.0f MB peak=%.0f MB\n",
@@ -1510,9 +1516,16 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         std::vector<int> bankless; for (int l = 0; l < c.layers; ++l) if (!f_.cache->bank_ready(l) && f_.cache->has_layout(l)) bankless.push_back(l);
         auto & ledger = *S().ledger_;
         const int borrow_epoch0 = f_.cp->rt.bank_epoch;
-        kv_to_dev_keep = tqllm::flashnext::kv_to_device_keep_free(ledger_plan.need, written_host_kv, tu.workspace_bytes);
         tqllm::borrow_banks(ledger, ledger_plan, borrow_all ? tqllm::BorrowMode::All : f_.cp->run.tune.borrow, f_.cp->run.tune.borrow_count, bankless,
                             tqllm::borrow_spare_bytes(ledger_plan, f_.cp->run.small_card && !all_res));
+        const size_t fp8_before_shrink = f_.cp->fp8_prefill_device_bytes();
+        if (f_.cp->shrink_fp8_to_plan()) {
+            ck(tqllm::trim_device_pool());
+            ledger_plan.need = tqllm::prefill_add_sat(
+                ledger_plan.need,
+                tqllm::flashnext::fp8_shrink_need_delta(f_.cp->rt.fp8_plan.peak_bytes, fp8_before_shrink, f_.cp->fp8_prefill_device_bytes()));
+        }
+        kv_to_dev_keep = tqllm::flashnext::kv_to_device_keep_free(ledger_plan.need, written_host_kv, tu.workspace_bytes);
         S().plan_catchup_bytes_ = plan.catchup_peak;
         f_.cp->rt.trim_below = ledger.borrowed_bytes() + (f_.mtp_cache ? f_.mtp_cache->peak_device_bytes() : 0) + (size_t(512) << 20);
         for (const auto & [l, k] : banks().take_lent()) ledger.adopt(l);

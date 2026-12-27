@@ -189,12 +189,17 @@ inline size_t Checkpoint::release_gpu_embd() const {
 inline size_t Checkpoint::release_fp8_if_needed(bool keep_buffers) const {
     const size_t before = fp8_device_bytes();
     if (!before) return 0;
+    const size_t free_b = tqllm::device_free_bytes();
     const size_t keep_b = tqllm::prefill_add_sat(
         tqllm::flashnext::fp8_unplanned_keep_bytes(run.tune.reserve_set, run.tune.reserve_mb, tqllm::has_mma_m16n8()),
         4 * tqllm::flashnext::bank_tier_keep_bytes(false, true));
-    if (tqllm::flashnext::should_release_fp8_prefill(keep_buffers, fp8_resident_bytes(), tqllm::device_free_bytes(), keep_b))
-        return release_fp8_all();
-    fp8_tmp_.reset(); (void) shrink_fp8_x();
+    if (tqllm::flashnext::should_release_fp8_prefill(keep_buffers, fp8_resident_bytes(), free_b, keep_b))
+        (void) release_fp8_prefill();
+    else
+        fp8_tmp_.reset();
+    if (tqllm::flashnext::should_release_head_fp8(keep_buffers, free_b, keep_b))
+        head_fp8_.reset();
+    (void) shrink_fp8_x();
     const size_t after = fp8_device_bytes();
     return before > after ? before - after : 0;
 }
@@ -209,8 +214,31 @@ inline tqllm::flashnext::Fp8PrefillConfig Checkpoint::fp8_prefill_config(int tok
             tqllm_cuda::Fp8Gemm::kDefaultWsBytes, tqllm_cuda::Fp8Gemm::kCompactWsBytes};
 }
 
+inline bool Checkpoint::evict_fp8_res_to_plan() const {
+    if (!fp8_ || !rt.fp8_planned) return false;
+    if (fp8_->resident_used() <= rt.fp8_plan.res_budget) { fp8_->set_res_budget(rt.fp8_plan.res_budget); return false; }
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return false;
+    const size_t freed = fp8_->evict_res_to(rt.fp8_plan.res_budget);
+    if (freed) ++rt.kv_epoch;
+    return freed > 0;
+}
+
+inline bool Checkpoint::shrink_fp8_to_plan() const {
+    if (!fp8_ || !rt.fp8_planned || rt.fp8_plan.mode != tqllm::flashnext::Fp8PrefillMode::Compact) return false;
+    if (!fp8_->needs_shrink(rt.fp8_plan.max_w, rt.fp8_plan.init_x, rt.fp8_plan.max_rows, rt.fp8_plan.max_tok, rt.fp8_plan.ws_bytes))
+        return false;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return false;
+    const size_t freed = fp8_->shrink_to(rt.fp8_plan.max_w, rt.fp8_plan.init_x, rt.fp8_plan.max_rows, rt.fp8_plan.max_tok,
+                                         rt.fp8_plan.res_budget, rt.fp8_plan.ws_bytes);
+    if (freed) ++rt.kv_epoch;
+    return freed > 0;
+}
+
 inline bool Checkpoint::sync_fp8_to_plan() const {
-    if (!fp8_ || !rt.fp8_planned) return true;
+    if (!fp8_) return false;
+    if (!rt.fp8_planned) return true;
     const bool shrink = rt.fp8_plan.mode == tqllm::flashnext::Fp8PrefillMode::Compact &&
         fp8_->needs_shrink(rt.fp8_plan.max_w, rt.fp8_plan.init_x, rt.fp8_plan.max_rows, rt.fp8_plan.max_tok, rt.fp8_plan.ws_bytes);
     if (!shrink && fp8_->resident_used() <= rt.fp8_plan.res_budget) { fp8_->set_res_budget(rt.fp8_plan.res_budget); return true; }

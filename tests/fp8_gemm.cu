@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <random>
 #include <vector>
@@ -252,13 +253,34 @@ int main() {
             check(res_used > 0 && sg.scratch_bytes() == scr0 && sg.device_bytes() == scr0 + res_used,
                   "scratch_bytes excludes res_used_ after caching weight", double(res_used));
             const size_t evicted = sg.evict_res_to(0);
-            check(evicted == res_used && sg.resident_used() == 0 && !sg.cached(dw2),
-                  "evict_res_to(0) frees cached resident weights", double(evicted));
+            check(evicted == res_used && sg.resident_used() == 0 && !sg.cached(dw2) && sg.scratch_bytes() == scr0,
+                  "evict_res_to(0) frees only res_ and preserves Full scratch", double(evicted));
+            check(sg.evict_res_to(0) == 0, "evict_res_to(0) is a no-op when res_used == 0", 0);
             const size_t shrank = sg.shrink_to(w_sz, size_t(256) * KK, R, 512, 0, tqllm_cuda::Fp8Gemm::kCompactWsBytes);
-            check(shrank > 0 && sg.scratch_bytes() < scr0, "shrink_to shrinks Full -> Compact scratch", double(shrank));
+            check(shrank > 0 && sg.scratch_bytes() < scr0 && sg.scratch_bytes() == scr0 - shrank,
+                  "shrink_to shrinks Full -> Compact scratch after evict_res_to", double(shrank));
+            check(sg.shrink_to(w_sz, size_t(256) * KK, R, 512, 0, tqllm_cuda::Fp8Gemm::kCompactWsBytes) == 0,
+                  "shrink_to is a no-op when already Compact", 0);
             sg.quant_x(dx2, KK, 128, KK, nullptr);
             sg.gemm(dw2, dw2, R, KK, 128, y2, R, sw2, nullptr);
             check(cudaDeviceSynchronize() == cudaSuccess, "GEMM succeeds after shrink_to Full -> Compact", 0);
+            // Separate head_fp8 instance survives releasing transient prefill instance when free VRAM is ample.
+            {
+                auto head_g = std::make_unique<tqllm_cuda::Fp8Gemm>();
+                head_g->init(w_sz, x_sz, R, 512, res_cap * 2, tqllm_cuda::Fp8Gemm::kDefaultWsBytes);
+                head_g->quant_x(dx2, KK, 64, KK, nullptr);
+                head_g->gemm(dw2, dw2, R, KK, 64, y2, R, sw2, nullptr);
+                cudaDeviceSynchronize();
+                const size_t head_res = head_g->resident_used();
+                auto pref_g = std::make_unique<tqllm_cuda::Fp8Gemm>();
+                pref_g->init(w_sz, x_sz, R, 512, 0, tqllm_cuda::Fp8Gemm::kCompactWsBytes);
+                pref_g.reset();
+                check(head_g && head_g->cached(dw2) && head_g->resident_used() == head_res,
+                      "cached head Fp8Gemm survives releasing transient prefill Fp8Gemm", double(head_res));
+                head_g->quant_x(dx2, KK, 64, KK, nullptr);
+                head_g->gemm(dw2, nullptr, R, KK, 64, y2, R, sw2, nullptr);
+                check(cudaDeviceSynchronize() == cudaSuccess, "cached head Fp8Gemm runs without re-quantizing", 0);
+            }
             // OOM safety: impossible growth throws without double-freeing previously freed x8_ on destruction.
             bool threw_oom = false;
             try {
