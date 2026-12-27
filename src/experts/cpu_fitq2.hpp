@@ -59,9 +59,9 @@ using Fitq2DispatchFn = const std::function<void(int, const std::function<void(i
 // True when this host executes FITQ 2.0 via the accelerated AVX2 SIMD kernels (not scalar fallback).
 bool fitq2_cpu_fast() noexcept;
 
-// Returns FITQ 2.0 code id (3 = fq3p5, 5 = fq5, 8 = fq6) when (rows, cols, slot_bytes) matches a valid
+// Returns FITQ 2.0 packed code id (fq0p5..fq6) when (rows, cols, slot_bytes) matches a valid
 // 64B-aligned <= 4 GiB FITQ 2.0 expert slot (rot_out = 128 or 1), else 0. Callers needing authoritative
-// rot_out must inspect FitqMat::rot_out_log2 via fitq2_slot_parse().
+// code or rot_out (including mixed-code padded slots) must inspect FitqMat via fitq2_slot_parse().
 uint8_t fitq2_slot_code(int rows, int cols, size_t slot_bytes) noexcept;
 
 inline bool fitq2_slot_size_ok(int rows, int cols, size_t slot_bytes) noexcept {

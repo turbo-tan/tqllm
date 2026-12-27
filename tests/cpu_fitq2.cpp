@@ -151,14 +151,35 @@ void test_slot_parse_and_parity() {
                                       64u);
     check(cpu::fitq2_slot_code(131072, 65536, huge_slot) == 0, "rejects > UINT32_MAX slot_bytes");
 
-    const uint8_t codes[3] = {3, 5, kFitqCodeFq6};
+    const uint8_t codes[] = {
+        kFitqCodeFq0p5, kFitqCodeFq0p75, kFitqCodeFq1, kFitqCodeFq1p25, kFitqCodeFq1p5,
+        kFitqCodeFq1p75, kFitqCodeFq2, kFitqCodeFq2p5, kFitqCodeFq3, kFitqCodeFq3p5,
+        kFitqCodeFq4, kFitqCodeFq4p5, kFitqCodeFq5, kFitqCodeFq5p5, kFitqCodeFq6,
+    };
     for (uint8_t code : codes) {
         for (int rot_out = 0; rot_out <= 1; ++rot_out) {
             constexpr int rows = 384, cols = 256;
             auto slot = make_v2_slot(code, rows, cols, rot_out != 0, 100u + uint32_t(code * 17 + rot_out));
-            check(cpu::fitq2_slot_code(rows, cols, slot.size()) == code, "fitq2_slot_code matches");
+            check(cpu::fitq2_slot_size_ok(rows, cols, slot.size()), "fitq2_slot_size_ok accepts valid slot");
             cpu::Fitq2SlotView vw{};
             check(cpu::fitq2_slot_parse(slot.data(), slot.size(), rows, cols, vw), "fitq2_slot_parse valid");
+            check(vw.hdr.code == code, "fitq2_slot_parse preserves hdr.code");
+
+            // Also verify mixed-code padded slots (narrower code padded to widest layer slot, e.g. fq2p5 in fq3p5 bank).
+            if (code == kFitqCodeFq2p5 || code == kFitqCodeFq1p5) {
+                const size_t wide_b = make_v2_slot(kFitqCodeFq3p5, rows, cols, true, 777u).size();
+                if (wide_b > slot.size()) {
+                    std::vector<char> padded(wide_b, 0);
+                    std::memcpy(padded.data(), slot.data(), slot.size());
+                    FitqMat ph{};
+                    std::memcpy(&ph, padded.data(), sizeof(ph));
+                    ph.slot_bytes = uint32_t(wide_b);
+                    std::memcpy(padded.data(), &ph, sizeof(ph));
+                    cpu::Fitq2SlotView pvw{};
+                    check(cpu::fitq2_slot_parse(padded.data(), padded.size(), rows, cols, pvw) && pvw.hdr.code == code,
+                          "fitq2_slot_parse accepts mixed-code padded slot");
+                }
+            }
 
             // Negative header & alignment checks
             cpu::Fitq2SlotView bad_vw{};
@@ -357,6 +378,8 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
     run_case(3, true, F_pruned, false);
     run_case(3, false, F_pruned, false);
     run_case(3, true, F_pruned, true);
+    run_case(kFitqCodeFq2p5, true, F_pruned, true);
+    run_case(kFitqCodeFq1p75, true, F_pruned, true);
     run_case(5, true, F_pruned, false);
     run_case(kFitqCodeFq6, false, F_pruned, false);
 

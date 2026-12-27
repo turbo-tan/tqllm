@@ -21,7 +21,11 @@ namespace {
 static_assert(std::endian::native == std::endian::little, "cpu_fitq2 requires little-endian host");
 
 constexpr float kGain128 = 0.08838834764831844f;  // exact IEEE-754 float for 1.0f / std::sqrt(128.0f)
-constexpr uint8_t kFitq2Codes[3] = {3, 5, kFitqCodeFq6};
+constexpr uint8_t kFitq2Codes[15] = {
+    kFitqCodeFq0p5,  kFitqCodeFq0p75, kFitqCodeFq1,   kFitqCodeFq1p25, kFitqCodeFq1p5,
+    kFitqCodeFq1p75, kFitqCodeFq2,    kFitqCodeFq2p5, kFitqCodeFq3,    kFitqCodeFq3p5,
+    kFitqCodeFq4,    kFitqCodeFq4p5,  kFitqCodeFq5,   kFitqCodeFq5p5,  kFitqCodeFq6,
+};
 constexpr int kFitq2SubM = 4;
 
 inline uint8_t fitq2_flags(bool rot_out) noexcept {
@@ -98,19 +102,23 @@ void fitq2_finalize_band_scalar(const Fitq2SlotView & w, int blk128, float * y12
     }
 }
 
-// Compile-time specialized scalar tile decoder for FITQ 2.0 codes (3 = fq3p5, 5 = fq5, 8 = fq6):
-// eliminates all runtime divisions and jump tables.
+// Compile-time specialized scalar tile decoder for all 15 FITQ 2.0 packed codes (fq0p5..fq6):
+// eliminates runtime divisions and jump tables.
 template <uint8_t Code>
 inline void decode_tile_code(const uint8_t * tile, uint8_t out[256]) noexcept {
     constexpr FitqCodeParams p = fitq_code_params(Code);
-    constexpr unsigned coarse_step = unsigned(p.step_bits) - 4u * unsigned(p.fine_bits);
-    constexpr unsigned bits = 64u * coarse_step;
+    constexpr unsigned V = p.vec_len;
+    constexpr unsigned coarse_step = unsigned(p.step_bits) - V * unsigned(p.fine_bits);
+    constexpr unsigned ns = 256u / V;
+    constexpr unsigned bits = ns * coarse_step;
+    static_assert((bits & 31u) == 0u && bits >= 32u, "FITQ 2.0 256-value ring must be 32-bit aligned");
     constexpr unsigned wc = bits >> 5;
-    constexpr unsigned fine_off = 4u * ((bits + 31u) / 32u);
+    constexpr unsigned fine_off = 4u * wc;
+    constexpr unsigned nq = V / 4u;
     const uint8_t * fine = tile + fine_off;
     constexpr uint32_t kNib = 0x0f0f0f0fu;
 
-    for (unsigned step = 0; step < 64u; ++step) {
+    for (unsigned step = 0; step < ns; ++step) {
         const unsigned end = (step + 1u) * coarse_step;
         const unsigned pos = (end + bits - p.state_bits) % bits;
         const unsigned w0 = pos >> 5;
@@ -122,32 +130,55 @@ inline void decode_tile_code(const uint8_t * tile, uint8_t out[256]) noexcept {
 
         const unsigned ph = step & 3u;
         const uint32_t a = st * fitq_split_lo(ph);
-        uint32_t coarse = (a & kNib) + ((a >> 4) & kNib);
-        if constexpr (p.nibbles > 2u) {
-            const uint32_t b = st * fitq_split_hi(ph);
-            coarse += b & kNib;
-            if constexpr (p.nibbles > 3u) coarse += (b >> 4) & kNib;
+        uint32_t b = 0u;
+        if constexpr ((p.family == FitqCodeFamily::Q2 && nq > 1u) ||
+                      p.family == FitqCodeFamily::Q3 || p.family == FitqCodeFamily::Q4) {
+            b = st * fitq_split_hi(ph);
         }
 
-        uint32_t fw = 0;
-        if constexpr (p.fine_bits != 3u) {
-            constexpr unsigned spw = 8u / p.fine_bits;
-            constexpr uint32_t mask = ((1u << p.fine_bits) - 1u) * 0x01010101u;
-            fw = (load_le32(fine + 4u * (step / spw)) >> ((step % spw) * p.fine_bits)) & mask;
-        } else {
-            const unsigned grp = 3u * (step / 8u), idx = step % 8u;
-            if (idx < 6u) fw = (load_le32(fine + 4u * (grp + idx / 2u)) >> (3u * (idx % 2u))) & 0x07070707u;
-            else {
-                const uint32_t mid = load_le32(fine + 4u * (grp + 1u));
-                if (idx == 6u) fw = ((load_le32(fine + 4u * grp) >> 6) & 0x03030303u) | ((mid >> 4) & 0x04040404u);
-                else fw = ((mid >> 7) & 0x01010101u) | ((load_le32(fine + 4u * (grp + 2u)) >> 5) & 0x06060606u);
+        uint32_t fw = 0u;
+        if constexpr (p.fine_bits > 0u) {
+            if constexpr (p.fine_bits != 3u) {
+                constexpr unsigned spw = 8u / p.fine_bits;
+                constexpr uint32_t mask = ((1u << p.fine_bits) - 1u) * 0x01010101u;
+                fw = (load_le32(fine + 4u * (step / spw)) >> ((step % spw) * p.fine_bits)) & mask;
+            } else {
+                const unsigned grp = 3u * (step / 8u), idx = step % 8u;
+                if (idx < 6u) fw = (load_le32(fine + 4u * (grp + idx / 2u)) >> (3u * (idx % 2u))) & 0x07070707u;
+                else {
+                    const uint32_t mid = load_le32(fine + 4u * (grp + 1u));
+                    if (idx == 6u) fw = ((load_le32(fine + 4u * grp) >> 6) & 0x03030303u) | ((mid >> 4) & 0x04040404u);
+                    else fw = ((mid >> 7) & 0x01010101u) | ((load_le32(fine + 4u * (grp + 2u)) >> 5) & 0x06060606u);
+                }
             }
         }
-        const uint32_t word = uint32_t(p.coarse_scale) * coarse + uint32_t(p.fine_scale) * fw;
-        out[4u * step + 0u] = uint8_t(word);
-        out[4u * step + 1u] = uint8_t(word >> 8);
-        out[4u * step + 2u] = uint8_t(word >> 16);
-        out[4u * step + 3u] = uint8_t(word >> 24);
+
+        for (unsigned qi = 0; qi < nq; ++qi) {
+            uint32_t cw = 0u;
+            if constexpr (p.family == FitqCodeFamily::V16Lin) {
+                cw = (a >> (2u * qi)) & 0x03030303u;
+            } else if constexpr (p.family == FitqCodeFamily::V16Tern) {
+                const uint32_t s = a - ((a >> 1) & 0x55555555u);
+                cw = (s >> (2u * qi)) & 0x03030303u;
+            } else if constexpr (p.family == FitqCodeFamily::U4V8) {
+                cw = (a >> (4u * qi)) & 0x0f0f0f0fu;
+            } else if constexpr (p.family == FitqCodeFamily::Q2) {
+                const uint32_t src = (qi == 0u) ? a : b;
+                cw = (src & kNib) + ((src >> 4) & kNib);
+            } else if constexpr (p.family == FitqCodeFamily::Q3) {
+                cw = (a & kNib) + ((a >> 4) & kNib) + (b & kNib);
+            } else if constexpr (p.family == FitqCodeFamily::Q4) {
+                cw = (a & kNib) + ((a >> 4) & kNib) + (b & kNib) + ((b >> 4) & kNib);
+            }
+            const uint32_t word = (p.fine_bits > 0u)
+                                      ? (uint32_t(p.coarse_scale) * cw + uint32_t(p.fine_scale) * fw)
+                                      : cw;
+            const unsigned base = step * V + 4u * qi;
+            out[base + 0u] = uint8_t(word);
+            out[base + 1u] = uint8_t(word >> 8);
+            out[base + 2u] = uint8_t(word >> 16);
+            out[base + 3u] = uint8_t(word >> 24);
+        }
     }
 }
 
@@ -157,15 +188,30 @@ __attribute__((noinline))
 __declspec(noinline)
 #endif
 void decode_tile_scalar(uint8_t code_id, const uint8_t * tile, uint8_t out[256]) noexcept {
-    if (code_id == 3) decode_tile_code<3>(tile, out);
-    else if (code_id == 5) decode_tile_code<5>(tile, out);
-    else decode_tile_code<kFitqCodeFq6>(tile, out);
+    switch (code_id) {
+        case kFitqCodeFq0p5:  decode_tile_code<kFitqCodeFq0p5>(tile, out);  return;
+        case kFitqCodeFq0p75: decode_tile_code<kFitqCodeFq0p75>(tile, out); return;
+        case kFitqCodeFq1:    decode_tile_code<kFitqCodeFq1>(tile, out);    return;
+        case kFitqCodeFq1p25: decode_tile_code<kFitqCodeFq1p25>(tile, out); return;
+        case kFitqCodeFq1p5:  decode_tile_code<kFitqCodeFq1p5>(tile, out);  return;
+        case kFitqCodeFq1p75: decode_tile_code<kFitqCodeFq1p75>(tile, out); return;
+        case kFitqCodeFq2:    decode_tile_code<kFitqCodeFq2>(tile, out);    return;
+        case kFitqCodeFq2p5:  decode_tile_code<kFitqCodeFq2p5>(tile, out);  return;
+        case kFitqCodeFq3:    decode_tile_code<kFitqCodeFq3>(tile, out);    return;
+        case kFitqCodeFq3p5:  decode_tile_code<kFitqCodeFq3p5>(tile, out);  return;
+        case kFitqCodeFq4:    decode_tile_code<kFitqCodeFq4>(tile, out);    return;
+        case kFitqCodeFq4p5:  decode_tile_code<kFitqCodeFq4p5>(tile, out);  return;
+        case kFitqCodeFq5:    decode_tile_code<kFitqCodeFq5>(tile, out);    return;
+        case kFitqCodeFq5p5:  decode_tile_code<kFitqCodeFq5p5>(tile, out);  return;
+        case kFitqCodeFq6:    decode_tile_code<kFitqCodeFq6>(tile, out);    return;
+        default:              std::memset(out, 0, 256);                     return;
+    }
 }
 
 inline bool valid_slot_view(const Fitq2SlotView & w) noexcept {
     if (!w.streams || !w.row_scales || w.hdr.rows == 0 || w.hdr.cols == 0) return false;
     if ((w.hdr.rows & 127u) != 0 || (w.hdr.cols & 127u) != 0) return false;
-    if (w.hdr.code != 3 && w.hdr.code != 5 && w.hdr.code != kFitqCodeFq6) return false;
+    if (!fitq_is_v2_packed_code(w.hdr.code)) return false;
     if (w.tile_bytes != fitq_tile_bytes(w.hdr.code)) return false;
     if (w.hdr.rot_out_log2 == 7 && !w.out_signs) return false;
     return true;
@@ -613,7 +659,8 @@ void fitq2_accum_tiles_avx2_ptrs(const Fitq2SlotView & w, const Fitq2ActBlock * 
     const int nt = int(w.hdr.rows) >> 4;
     const size_t tb = size_t(w.tile_bytes);
     const size_t kt_stride = size_t(nt) * tb;
-    const float centre_shift = w.hdr.centre - 128.0f;
+    const bool xor_sign = fitq_v2_xor_sign(w.hdr.code);
+    const float centre_shift = fitq_v2_centre_shift(w.hdr.code);
     const bool is_fq3p5 = (w.hdr.code == 3);
 
     for (int b = b_lo; b < b_hi; ++b) {
@@ -664,10 +711,12 @@ void fitq2_accum_tiles_avx2_ptrs(const Fitq2SlotView & w, const Fitq2ActBlock * 
                 }
             }
             // Fold exact int32 block dots -> FP32 matching fitq2_a8_block128_matvec:
-            // dot_s8 = dot_u8 - qsum * 128; y[r] += (float(dot_s8) - centre_shift * float(qsum)) * step_b
+            // dot_s8 = dot_u8 - q_bias * qsum (q_bias = 128 for fq5/fq5p5/fq6, else 0);
+            // y[r] += (float(dot_s8) - centre_shift * float(qsum)) * step_b
+            const int32_t q_bias = xor_sign ? 128 : 0;
             for (int t = 0; t < M; ++t) {
                 const auto & ab = act_rows[t][b];
-                const __m256i vq128 = _mm256_set1_epi32(ab.qsum * 128);
+                const __m256i vqbias = _mm256_set1_epi32(ab.qsum * q_bias);
                 const __m256 vcterm = _mm256_set1_ps(centre_shift * float(ab.qsum));
                 const __m256 vstep = _mm256_set1_ps(ab.step);
                 const int32_t * dp = dots + size_t(t) * kDotStride;
@@ -675,13 +724,13 @@ void fitq2_accum_tiles_avx2_ptrs(const Fitq2SlotView & w, const Fitq2ActBlock * 
                 if (b == b_lo) {
                     for (int r = 0; r < sub_rows; r += 8) {
                         const __m256i du = _mm256_load_si256(reinterpret_cast<const __m256i *>(dp + r));
-                        const __m256 ds = _mm256_cvtepi32_ps(_mm256_sub_epi32(du, vq128));
+                        const __m256 ds = _mm256_cvtepi32_ps(_mm256_sub_epi32(du, vqbias));
                         _mm256_storeu_ps(yp + r, _mm256_mul_ps(_mm256_sub_ps(ds, vcterm), vstep));
                     }
                 } else {
                     for (int r = 0; r < sub_rows; r += 8) {
                         const __m256i du = _mm256_load_si256(reinterpret_cast<const __m256i *>(dp + r));
-                        const __m256 ds = _mm256_cvtepi32_ps(_mm256_sub_epi32(du, vq128));
+                        const __m256 ds = _mm256_cvtepi32_ps(_mm256_sub_epi32(du, vqbias));
                         const __m256 add = _mm256_mul_ps(_mm256_sub_ps(ds, vcterm), vstep);
                         _mm256_storeu_ps(yp + r, _mm256_add_ps(_mm256_loadu_ps(yp + r), add));
                     }
@@ -712,7 +761,8 @@ void fitq2_matmul_tiles_scalar_ptrs(const Fitq2SlotView & w, const Fitq2ActBlock
 
     const int nt = int(w.hdr.rows) >> 4;
     const size_t tb = size_t(w.tile_bytes);
-    const float centre_shift = w.hdr.centre - 128.0f;
+    const int32_t q_bias = fitq_v2_xor_sign(w.hdr.code) ? 128 : 0;
+    const float centre_shift = fitq_v2_centre_shift(w.hdr.code);
 
     for (int t0 = 0; t0 < m; t0 += kFitq2SubM) {
         const int cur_m = std::min(kFitq2SubM, m - t0);
@@ -734,7 +784,7 @@ void fitq2_matmul_tiles_scalar_ptrs(const Fitq2SlotView & w, const Fitq2ActBlock
                             for (int i = 0; i < 16; ++i) {
                                 int32_t acc = 0;
                                 const uint8_t * trow = tile_u8 + i * 16;
-                                for (int j = 0; j < 16; ++j) acc += (int32_t(trow[j]) - 128) * int32_t(qp[j]);
+                                for (int j = 0; j < 16; ++j) acc += (int32_t(trow[j]) - q_bias) * int32_t(qp[j]);
                                 dp[i] += acc;
                             }
                         }
@@ -962,7 +1012,7 @@ bool fitq2_slot_parse(const void * body, size_t body_bytes, int rows, int cols, 
     FitqMat hdr{};
     std::memcpy(&hdr, body, sizeof(hdr));
     if (hdr.magic != FitqMat{}.magic) return false;
-    if (hdr.code != 3 && hdr.code != 5 && hdr.code != kFitqCodeFq6) return false;
+    if (!fitq_is_v2_packed_code(hdr.code)) return false;
     if (hdr.rows != uint32_t(rows) || hdr.cols != uint32_t(cols)) return false;
     if (hdr.rot_in_log2 != 7 || (hdr.rot_out_log2 != 0 && hdr.rot_out_log2 != 7)) return false;
     for (uint32_t r : hdr.reserved) if (r != 0) return false;
@@ -976,9 +1026,9 @@ bool fitq2_slot_parse(const void * body, size_t body_bytes, int rows, int cols, 
     const uint32_t tb = fitq_tile_bytes(hdr.code);
     const uint64_t want_stream = uint64_t(rows >> 4) * uint64_t(cols >> 4) * uint64_t(tb);
     if (uint64_t(hdr.stream_bytes) != want_stream) return false;
-    if (hdr.slot_bytes == 0 || (hdr.slot_bytes & 63u) != 0 || size_t(hdr.slot_bytes) != body_bytes) return false;
+    if (hdr.slot_bytes == 0 || (hdr.slot_bytes & 63u) != 0 || size_t(hdr.slot_bytes) > body_bytes) return false;
     const uint64_t st_off = fitq_stream_offset(hdr, true);
-    if (st_off > body_bytes || uint64_t(hdr.stream_bytes) > body_bytes - st_off) return false;
+    if (st_off > hdr.slot_bytes || uint64_t(hdr.stream_bytes) > uint64_t(hdr.slot_bytes) - st_off) return false;
 
     const auto * base = static_cast<const uint8_t *>(body);
     out.hdr = hdr;
