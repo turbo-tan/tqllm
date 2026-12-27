@@ -1627,7 +1627,7 @@ int main() {
         // At small C=8 on 15360x5632, ws_8 (splits8 == 2) dominates: act_b(5632, 8)=47,872 + 8*15360*2*4=983,040 + 16 = 1,030,928.
         const uint64_t dense_c8 = nemochonk_fitq2_scratch_bytes(g2, cfg2, 8);
         check(dense_c8 == 1030928u + 47872u, "nemochonk_fitq2_scratch_bytes: 15360x5632 C=8 accounts for splits8=2");
-        // Routed down 1536x7168 (cols >= 4096 && rows <= 2048): flat_extra accounts for splits=2 (2 * 16 * K * L * 4).
+        // Routed down 1536x7168 (cols >= 4096 && rows <= 2048): flat_extra accounts for splits=4 (4 * 16 * K * L * 4).
         GgufFile g3;
         g3.tensors["blk.0.ffn_down_exps.weight"].type = GGML_FITQ2_EXPS;
         g3.tensors["blk.0.ffn_down_exps.weight"].ne = {7168, 1536, 512};
@@ -1643,9 +1643,9 @@ int main() {
         cfg3.layers[0].ff_exp = 7168;
         const uint64_t exp_c16 = nemochonk_fitq2_scratch_bytes(g3, cfg3, 16);
         check(exp_c16 == 12799488u, "nemochonk_fitq2_scratch_bytes: exact 422B expert scratch at C=16");
-        // Verify direct down-dominated flat_extra rule (rows=1536, cols=7168, a=16*22=352, splits=2).
-        check(fitq::v2_expert_flat_extra_bytes(1536, 7168, 352, 1) == 2u * 352u * 1536u * 4u,
-              "nemochonk_plan: shared fitq::v2_expert_flat_extra_bytes covers down splits=2");
+        // Verify direct down-dominated flat_extra rule (rows=1536, cols=7168, a=16*22=352, splits=4).
+        check(fitq::v2_expert_flat_extra_bytes(1536, 7168, 352, 1) == 4u * 352u * 1536u * 4u,
+              "nemochonk_plan: shared fitq::v2_expert_flat_extra_bytes covers down splits=4");
     }
 
     // Linux /proc/buddyinfo THP parser, defrag mode parser, THP policy, and HostTier attach reserve helpers.

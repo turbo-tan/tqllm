@@ -25,15 +25,14 @@ struct V2BankRef {
     bool allow_smaller;
 };
 
+// Construct V2BankRef by value on each side of the ternary rather than forming a `const Mat &` to by-value
+// kernel params b0/b1; taking &b0/&b1 forces NVCC to spill both 72 B Mat structs to local memory (STACK: 144 B).
 __device__ __forceinline__ V2BankRef pick_v2_bank(const Mat & b0, const Mat & b1, int proj) {
-    const Mat & m = proj ? b1 : b0;
-    return V2BankRef{
-        static_cast<const char *>(m.p),
-        static_cast<const uint64_t *>(m.meta),
-        m.layout,
-        m.cols,
-        m.meta != nullptr || m.slot_layouts != nullptr,
-    };
+    return proj
+        ? V2BankRef{static_cast<const char *>(b1.p), static_cast<const uint64_t *>(b1.meta),
+                    b1.layout, b1.cols, b1.meta != nullptr || b1.slot_layouts != nullptr}
+        : V2BankRef{static_cast<const char *>(b0.p), static_cast<const uint64_t *>(b0.meta),
+                    b0.layout, b0.cols, b0.meta != nullptr || b0.slot_layouts != nullptr};
 }
 
 __device__ __forceinline__ const FitqSlot & v2_slot_header(V2BankRef bank, int slot) {
@@ -229,60 +228,60 @@ __global__ void __launch_bounds__(128) fitq2_expert_act_k(
 }
 
 // ---- Flat decode path (routes.counts == nullptr, !routes.dedup) ----
+// Sequential b0..b1-1 accumulation (BStep = 1) matches v2_mma_k_loop_rt bit-for-bit so single-token flat
+// decode and multi-token dedup verification produce identical FP32/BF16 outputs for every matching split count.
 __device__ __forceinline__ void v2_decode_dot_warp_rt(
     uint8_t code, const uint32_t * __restrict__ w_base, int rows, int cols_dim, const A8Act & act, int x_idx,
-    int row0, int b0, int b1, uint32_t kp, uint32_t lane, float & acc_lo, float & acc_hi) {
-    const int b_start = b0 + int(kp);
-    if (b_start >= b1) return;
+    int row0, int b0, int b1, uint32_t lane, float & acc_lo, float & acc_hi) {
+    if (b0 >= b1) return;
     const V2RuntimeTileDecoder dec(code, lane);
     const uint32_t tw = dec.tile_words();
-    const float cshift = fitq_v2_centre_shift(code);
+    const float cshift = fitq_v2_gpu_centre_shift(code);
     const uint32_t t = lane & 3u;
     const int nb = cols_dim >> 7;
     const int words = cols_dim >> 2;
     const uint32_t nt = uint32_t(rows) >> 4;
     const uint32_t row_tile = uint32_t(row0) >> 4;
-    // Valid slots have cols >= 128 (kt = cols/16 >= 8) and 4 * kt * nt * tw = stream_bytes < slot_bytes <= UINT32_MAX,
-    // so k_tile_stride = nt * tw < 2^27 and b_tile_stride = 32 * k_tile_stride <= stream_bytes < 2^32.
+    // Valid slots have cols >= 128 and stream_bytes < slot_bytes <= UINT32_MAX, so U32 offsets fit in uint32_t.
     const uint32_t k_tile_stride = nt * tw;
-    const uint32_t b_tile_stride = 32u * k_tile_stride;
-    const uint32_t * x_row = reinterpret_cast<const uint32_t *>(act.q) + size_t(x_idx) * size_t(words) + t;
+    const uint32_t * wp = w_base + (uint32_t(b0 << 3) * nt + row_tile) * tw;
+    const uint32_t * xb = reinterpret_cast<const uint32_t *>(act.q) + size_t(x_idx) * size_t(words) + size_t(b0 << 5) + t;
+    const size_t act_base = size_t(x_idx) * size_t(nb);
 
-    size_t b_off = (size_t(uint32_t(b_start) << 3) * nt + row_tile) * tw;
-    for (int b = b_start; b < b1; b += 4) {
+    for (int b = b0; b < b1; ++b) {
         int d_lo = 0, d_hi = 0;
-        size_t t_off = b_off;
-        const uint32_t * xb = x_row + size_t(b << 5);
         #pragma unroll 1
         for (int s = 0; s < 4; ++s) {
             const uint32_t x0 = __ldg(xb + size_t(s << 3));
             const uint32_t x1 = __ldg(xb + size_t(s << 3) + 4u);
             uint32_t a0, a1, a2, a3;
-            dec.decode_tile_pair(w_base + t_off, w_base + t_off + k_tile_stride, lane, a0, a1, a2, a3);
+            dec.decode_tile_pair(wp, wp + k_tile_stride, lane, a0, a1, a2, a3);
             d_lo = __dp4a(int(a0), int(x0), d_lo);
             d_lo = __dp4a(int(a2), int(x1), d_lo);
             d_hi = __dp4a(int(a1), int(x0), d_hi);
             d_hi = __dp4a(int(a3), int(x1), d_hi);
-            t_off += 2u * size_t(k_tile_stride);
+            wp += 2u * k_tile_stride;
         }
         d_lo += __shfl_xor_sync(0xffffffffu, d_lo, 1);
         d_lo += __shfl_xor_sync(0xffffffffu, d_lo, 2);
         d_hi += __shfl_xor_sync(0xffffffffu, d_hi, 1);
         d_hi += __shfl_xor_sync(0xffffffffu, d_hi, 2);
-        v2_fold_block128_pair_rt(acc_lo, acc_hi, d_lo, d_hi, cshift, act, x_idx, nb, b);
-        b_off += size_t(b_tile_stride);
+        if (cshift != 0.f) v2_fold_block128_pair<true>(acc_lo, acc_hi, d_lo, d_hi, cshift, act, act_base + size_t(b));
+        else v2_fold_block128_pair<false>(acc_lo, acc_hi, d_lo, d_hi, 0.f, act, act_base + size_t(b));
+        xb += 32u;
     }
 }
 
+// 128-row (8 warps x 16 rows, BStep = 1) flat decode kernel with coalesced float4 accum stores.
 __global__ void __launch_bounds__(256, 4) fitq2_expert_dot_decode_k(
     Mat b0_mat, Mat b1_mat, int rows, A8ExpertRoutes routes, A8Act act0, A8Act act1,
-    float * __restrict__ accum_buf, int splits, bool shared, int y0) {
+    float * __restrict__ accum_buf, int split_shift, bool shared, int y0) {
     const int assign = y0 + int(blockIdx.y);
     const int slot = routes.slots[assign];
     if (slot < 0) return;
 
-    const int proj = (splits == 1) ? int(blockIdx.z) : int(uint32_t(blockIdx.z) / uint32_t(splits));
-    const int split = (splits == 1) ? 0 : int(uint32_t(blockIdx.z) % uint32_t(splits));
+    const int proj = int(blockIdx.z) >> split_shift;
+    const int split = int(blockIdx.z) & ((1 << split_shift) - 1);
     const V2BankRef bank = pick_v2_bank(b0_mat, b1_mat, proj);
     const auto & h = v2_slot_header(bank, slot);
     v2_check_slot(h, rows, bank.cols, bank.layout, bank.allow_smaller);
@@ -291,41 +290,39 @@ __global__ void __launch_bounds__(256, 4) fitq2_expert_dot_decode_k(
 
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
     const uint32_t warp = uint32_t(threadIdx.x) >> 5;
-    const uint32_t rt = warp >> 2, kp = warp & 3u;
-    const uint32_t g = lane >> 2, t = lane & 3u;
-
-    const int row0 = int(blockIdx.x) * 32 + int(rt) * 16;
+    const int row0 = int(blockIdx.x) * kV2RowTile + int(warp) * 16;
     const int nb = bank.cols >> 7;
-    const int blk0 = (splits == 1) ? 0 : int((uint32_t(nb) * uint32_t(split)) / uint32_t(splits));
-    const int blk1 = (splits == 1) ? nb : int((uint32_t(nb) * uint32_t(split + 1)) / uint32_t(splits));
+    const int blk0 = int((uint32_t(nb) * uint32_t(split)) >> split_shift);
+    const int blk1 = int((uint32_t(nb) * uint32_t(split + 1)) >> split_shift);
     const int x_idx = shared ? (assign / routes.topk) : assign;
 
     float acc_lo = 0.f, acc_hi = 0.f;
-    v2_decode_dot_warp_rt(h.code, w_base, rows, bank.cols, act, x_idx, row0, blk0, blk1, kp, lane, acc_lo, acc_hi);
+    v2_decode_dot_warp_rt(h.code, w_base, rows, bank.cols, act, x_idx, row0, blk0, blk1, lane, acc_lo, acc_hi);
 
-    __shared__ float red[2][4][16];
-    if (t == 0u) {
-        red[rt][kp][g] = acc_lo;
-        red[rt][kp][g + 8u] = acc_hi;
+    const uint32_t ep_lane = uint32_t(threadIdx.x) & 31u;
+    const uint32_t ep_warp = uint32_t(threadIdx.x) >> 5;
+    __shared__ __align__(16) float smem[kV2RowTile];
+    if ((ep_lane & 3u) == 0u) {
+        const uint32_t r_lo = ep_warp * 16u + (ep_lane >> 2);
+        smem[r_lo] = acc_lo;
+        smem[r_lo + 8u] = acc_hi;
     }
     __syncthreads();
 
-    if (kp == 0u && lane < 16u) {
-        const float sum = __fadd_rn(__fadd_rn(red[rt][0][lane], red[rt][1][lane]),
-                                    __fadd_rn(red[rt][2][lane], red[rt][3][lane]));
+    if (ep_warp == 0u) {
         const size_t total_a = size_t(routes.tokens) * size_t(routes.topk);
-        const size_t stride_proj = size_t(splits) * total_a * size_t(rows);
-        const size_t stride_split = total_a * size_t(rows);
-        accum_buf[size_t(proj) * stride_proj + size_t(split) * stride_split + size_t(assign) * size_t(rows) + row0 + int(lane)] = sum;
+        const int r0 = int(blockIdx.x) * kV2RowTile + (int(ep_lane) << 2);
+        const float4 a4 = *reinterpret_cast<const float4 *>(&smem[ep_lane << 2]);
+        *reinterpret_cast<float4 *>(
+            accum_buf + (size_t(blockIdx.z) * total_a + size_t(y0 + int(blockIdx.y))) * size_t(rows) + size_t(r0)) = a4;
     }
 }
 
 // ---- Deduplicated decode / verify path (up to 8 tokens sharing one expert slot) ----
-template<int BStep>
 __device__ __forceinline__ void v2_dedup_mma_warp_rt(
     uint8_t code, const uint32_t * __restrict__ w_base, int rows, int cols_dim, const A8Act & act,
     const int * __restrict__ e, int cols, bool shared,
-    int row0, int b0, int b1, uint32_t kp, uint32_t lane, float (&acc)[4]) {
+    int row0, int b0, int b1, uint32_t lane, float (&acc)[4]) {
     const uint32_t g = lane >> 2, t = lane & 3u;
     const int nb = cols_dim >> 7;
     const int words = cols_dim >> 2;
@@ -340,20 +337,37 @@ __device__ __forceinline__ void v2_dedup_mma_warp_rt(
     const int in_e = col_e < cols ? e[idx_off + col_e] : -1;
     const int in_o = (col_e + 1) < cols ? e[idx_off + col_e + 1] : -1;
 
-    v2_mma_k_loop_rt<BStep>(code, w_base, nt, row_tile, nb, b0, b1, kp, lane, x_row, act,
-                            in_e, in_o, acc);
+    v2_mma_k_loop_rt(code, w_base, nt, row_tile, nb, b0, b1, lane, x_row, act, in_e, in_o, acc);
 }
 
-__global__ void __launch_bounds__(256, 3) fitq2_expert_dot_dedup_k(
+__device__ __forceinline__ void v2_transpose_dedup_acc(
+    const float (&acc)[4], int cols, uint32_t warp, uint32_t lane, float (&smem)[kDedupCols][kV2SmemStride]) {
+    const int r_lo = int(warp) * 16 + int(lane >> 2);
+    const int col = int(2u * (lane & 3u));
+    if (col < cols) {
+        smem[col][r_lo] = acc[0];
+        smem[col][r_lo + 8] = acc[2];
+    }
+    if (col + 1 < cols) {
+        smem[col + 1][r_lo] = acc[1];
+        smem[col + 1][r_lo + 8] = acc[3];
+    }
+    __syncthreads();
+}
+
+// 128-row (8 warps x 16 rows, BStep = 1) split-K dedup MMA kernel with coalesced float4 accum stores.
+// Pairs with fitq2_expert_epilogue_decode_k when splits is a power of two > 1 (split_shift in {1, 2});
+// shift/mask indexing avoids live div/mod CSE across the K-loop so __launch_bounds__(256, 4) hits STACK: 0.
+__global__ void __launch_bounds__(256, 4) fitq2_expert_dot_dedup_k(
     Mat b0_mat, Mat b1_mat, int rows, A8ExpertRoutes routes, A8Act act0, A8Act act1,
-    float * __restrict__ accum_buf, int splits, bool shared, int y0) {
+    float * __restrict__ accum_buf, int split_shift, bool shared, int y0) {
     const int * e = routes.dedup + size_t(y0 + int(blockIdx.y)) * kDedupStride;
     const int slot = e[0];
     if (slot < 0) return;
     const int cols = e[1];
 
-    const int proj = (splits == 1) ? int(blockIdx.z) : int(uint32_t(blockIdx.z) / uint32_t(splits));
-    const int split = (splits == 1) ? 0 : int(uint32_t(blockIdx.z) % uint32_t(splits));
+    const int proj = int(blockIdx.z) >> split_shift;
+    const int split = int(blockIdx.z) & ((1 << split_shift) - 1);
     const V2BankRef bank = pick_v2_bank(b0_mat, b1_mat, proj);
     const auto & h = v2_slot_header(bank, slot);
     v2_check_slot(h, rows, bank.cols, bank.layout, bank.allow_smaller);
@@ -362,56 +376,30 @@ __global__ void __launch_bounds__(256, 3) fitq2_expert_dot_dedup_k(
 
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
     const uint32_t warp = uint32_t(threadIdx.x) >> 5;
-    const uint32_t rt = warp >> 2, kp = warp & 3u;
-
-    const int row0 = int(blockIdx.x) * 32 + int(rt) * 16;
+    const int row0 = int(blockIdx.x) * kV2RowTile + int(warp) * 16;
     const int nb = bank.cols >> 7;
-    const int blk0 = (splits == 1) ? 0 : int((uint32_t(nb) * uint32_t(split)) / uint32_t(splits));
-    const int blk1 = (splits == 1) ? nb : int((uint32_t(nb) * uint32_t(split + 1)) / uint32_t(splits));
+    const int blk0 = int((uint32_t(nb) * uint32_t(split)) >> split_shift);
+    const int blk1 = int((uint32_t(nb) * uint32_t(split + 1)) >> split_shift);
 
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
-    v2_dedup_mma_warp_rt<4>(h.code, w_base, rows, bank.cols, act, e, cols, shared, row0, blk0, blk1, kp, lane, acc);
+    v2_dedup_mma_warp_rt(h.code, w_base, rows, bank.cols, act, e, cols, shared, row0, blk0, blk1, lane, acc);
 
-    // Rematerialize warp/epilogue indices after MMA so they stay dead across the K-loop (REG<=80, STACK:0).
+    // Rematerialize epilogue indices after MMA so they stay dead across the K-loop (REG<=64, STACK:0).
     const uint32_t ep_lane = uint32_t(threadIdx.x) & 31u;
     const uint32_t ep_warp = uint32_t(threadIdx.x) >> 5;
-    const uint32_t ep_rt = ep_warp >> 2, ep_kp = ep_warp & 3u;
-    const uint32_t ep_g = ep_lane >> 2, ep_t = ep_lane & 3u;
+    const int * ep_e = routes.dedup + size_t(y0 + int(blockIdx.y)) * kDedupStride;
+    const int ep_cols = ep_e[1];
 
-    __shared__ float red[2][4][32][4];
-    if (ep_kp != 0u) {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) red[ep_rt][ep_kp][ep_lane][i] = acc[i];
-    }
-    __syncthreads();
+    __shared__ __align__(16) float smem[kDedupCols][kV2SmemStride];
+    v2_transpose_dedup_acc(acc, ep_cols, ep_warp, ep_lane, smem);
 
-    if (ep_kp == 0u) {
-        #pragma unroll
-        for (int q = 1; q < 4; ++q) {
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) acc[i] = __fadd_rn(acc[i], red[ep_rt][q][ep_lane][i]);
-        }
-        const int ep_proj = (splits == 1) ? int(blockIdx.z) : int(uint32_t(blockIdx.z) / uint32_t(splits));
-        const int ep_split = (splits == 1) ? 0 : int(uint32_t(blockIdx.z) % uint32_t(splits));
-        const int * ep_e = routes.dedup + size_t(y0 + int(blockIdx.y)) * kDedupStride;
-        const int ep_cols = ep_e[1];
-        const size_t total_a = size_t(routes.tokens) * size_t(routes.topk);
-        const size_t stride_proj = size_t(splits) * total_a * size_t(rows);
-        const size_t stride_split = total_a * size_t(rows);
-        float * dst = accum_buf + size_t(ep_proj) * stride_proj + size_t(ep_split) * stride_split;
-        const int row = int(blockIdx.x) * 32 + int(ep_rt) * 16 + int(ep_g);
-        const int col = int(2u * ep_t);
-        if (col < ep_cols) {
-            const int out_a = ep_e[2 + kDedupCols + col];
-            dst[size_t(out_a) * size_t(rows) + row] = acc[0];
-            dst[size_t(out_a) * size_t(rows) + row + 8] = acc[2];
-        }
-        if (col + 1 < ep_cols) {
-            const int out_a = ep_e[2 + kDedupCols + col + 1];
-            dst[size_t(out_a) * size_t(rows) + row] = acc[1];
-            dst[size_t(out_a) * size_t(rows) + row + 8] = acc[3];
-        }
-    }
+    if (int(ep_warp) >= ep_cols) return;
+    const int out_a = ep_e[2 + kDedupCols + int(ep_warp)];
+    const int r0 = int(blockIdx.x) * kV2RowTile + (int(ep_lane) << 2);
+    const size_t total_a = size_t(routes.tokens) * size_t(routes.topk);
+    const float4 a4 = *reinterpret_cast<const float4 *>(&smem[ep_warp][ep_lane << 2]);
+    *reinterpret_cast<float4 *>(
+        accum_buf + (size_t(blockIdx.z) * total_a + size_t(out_a)) * size_t(rows) + size_t(r0)) = a4;
 }
 
 // Single-launch fused dedup MMA + F32-scale + FWHT-128 + out_signs epilogue (128 output rows per CTA).
@@ -434,13 +422,12 @@ __global__ void __launch_bounds__(256, 4) fitq2_expert_dedup_fused_k(
 
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
     const uint32_t warp = uint32_t(threadIdx.x) >> 5;
-    const uint32_t g = lane >> 2, t = lane & 3u;
     const int block_row0 = int(blockIdx.x) * kV2RowTile;
     const int row0 = block_row0 + int(warp) * 16;
     const int nb = bank.cols >> 7;
 
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
-    v2_dedup_mma_warp_rt<1>(h.code, w_base, rows, bank.cols, act, e, cols, shared, row0, 0, nb, 0u, lane, acc);
+    v2_dedup_mma_warp_rt(h.code, w_base, rows, bank.cols, act, e, cols, shared, row0, 0, nb, lane, acc);
 
     // Rematerialize epilogue pointers after the MMA loop so h/e/cols stay dead across it (REG<=64, STACK:0).
     const int ep_proj = int(blockIdx.z);
@@ -448,17 +435,7 @@ __global__ void __launch_bounds__(256, 4) fitq2_expert_dedup_fused_k(
     const int ep_cols = ep_e[1];
 
     __shared__ __align__(16) float smem[kDedupCols][kV2SmemStride];
-    const int col = int(2u * t);
-    const int r_lo = int(warp) * 16 + int(g);
-    if (col < ep_cols) {
-        smem[col][r_lo] = acc[0];
-        smem[col][r_lo + 8] = acc[2];
-    }
-    if (col + 1 < ep_cols) {
-        smem[col + 1][r_lo] = acc[1];
-        smem[col + 1][r_lo + 8] = acc[3];
-    }
-    __syncthreads();
+    v2_transpose_dedup_acc(acc, ep_cols, warp, lane, smem);
 
     if (int(warp) >= ep_cols) return;
     const auto & ep_h = v2_slot_header(pick_v2_bank(b0_mat, b1_mat, ep_proj), ep_e[0]);
@@ -536,8 +513,7 @@ __device__ __forceinline__ void v2_fill_grouped_tile(
 }
 
 // ---- Grouped prefill path (routes.counts != nullptr, compact 32-column tiles) ----
-// 256 threads (8 warps) = 128 output rows; __launch_bounds__(256, 3) keeps <= 80 regs/thread for
-// 3 CTAs/SM (50% occupancy on sm_86; narrow32 fallback uses 8 B stack on sm_86 while decode/dedup/wide128 use 0 B).
+// 256 threads (8 warps) = 128 output rows; __launch_bounds__(256, 3) keeps <= 80 regs/thread, 0 B stack on sm_86.
 __global__ void __launch_bounds__(256, 3) fitq2_expert_prefill_k(
     Mat b0_mat, Mat b1_mat, int rows, A8ExpertRoutes routes,
     const int4 * __restrict__ tiles, const int * __restrict__ tile_count,
@@ -804,14 +780,17 @@ void v2_project(const Mat & b0, const Mat & b1, int rows, const void * input, V2
     const size_t acc_bytes = size_t(projections) * size_t(splits) * size_t(a) * size_t(rows) * sizeof(float);
     Scratch extra_ws(extra_workspace, acc_bytes, s);
     float * accum_buf = extra_ws.as<float>();
-    const int row_blocks = rows >> 5;
+    if (splits != 1 && splits != 2 && splits != 4)
+        throw std::logic_error("FITQ2 experts: decode splits must be a power of two in {1, 2, 4}");
+    const int split_shift = (splits == 4) ? 2 : (splits == 2 ? 1 : 0);
+    const int row_blocks = rows / kV2RowTile;
     if (routes.dedup && routes.dedup_groups > 0) {
         static tqllm_dev::PerDevice l1_dedup_dot;
         v2_prefer_l1_once(l1_dedup_dot, reinterpret_cast<const void *>(fitq2_expert_dot_dedup_k), 256);
         for (int y0 = 0; y0 < routes.dedup_groups; y0 += kMaxGridY) {
             const int ny = std::min(kMaxGridY, routes.dedup_groups - y0);
             fitq2_expert_dot_dedup_k<<<dim3(row_blocks, ny, projections * splits), 256, 0, s>>>(
-                b0, b1, rows, routes, a0, a1, accum_buf, splits, shared.q != nullptr, y0);
+                b0, b1, rows, routes, a0, a1, accum_buf, split_shift, shared.q != nullptr, y0);
         }
     } else {
         static tqllm_dev::PerDevice l1_decode_dot;
@@ -819,7 +798,7 @@ void v2_project(const Mat & b0, const Mat & b1, int rows, const void * input, V2
         for (int y0 = 0; y0 < a; y0 += kMaxGridY) {
             const int ny = std::min(kMaxGridY, a - y0);
             fitq2_expert_dot_decode_k<<<dim3(row_blocks, ny, projections * splits), 256, 0, s>>>(
-                b0, b1, rows, routes, a0, a1, accum_buf, splits, shared.q != nullptr, y0);
+                b0, b1, rows, routes, a0, a1, accum_buf, split_shift, shared.q != nullptr, y0);
         }
     }
     check_cuda(cudaGetLastError());
@@ -839,7 +818,10 @@ size_t v2_expert_extra_bytes(int rows, int cols, const A8ExpertRoutes & routes, 
         if (routes.slot_count <= 0 || routes.list_stride <= 0) return 0;
         return v2_grouped_bounds(routes, rows).extra_bytes();
     }
-    return v2_expert_flat_extra_bytes(rows, cols, int64_t(routes.tokens) * routes.topk, paired ? 2 : 1);
+    const int64_t a64 = int64_t(routes.tokens) * routes.topk;
+    if (a64 > std::numeric_limits<int>::max())
+        throw std::invalid_argument("FITQ2 experts: assignment count overflows int32");
+    return v2_expert_flat_extra_bytes(rows, cols, a64, paired ? 2 : 1);
 }
 
 void v2_expert_gateup_a8(const Mat & g, const Mat & u, int rows, const float * x, const A8ExpertRoutes & routes,
