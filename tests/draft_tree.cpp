@@ -502,6 +502,45 @@ void test_dflash_tree_policy() {
         }
         deg.note_draft_result(7, nan_p, 8, 8, 15, false);
         expect(deg.preferred_draft_budget(15, false) == 7, "tree_policy: NaN tail_p does not exit narrow hold");
+
+        // (f) Short tile_rem < 16 with low tail preserves low_wide_streak across tile boundaries (32 -> 32 -> 4 -> 32);
+        // high tail at tile_rem < 16 breaks the streak; flat timing at tile_rem = 4 never enters narrow hold.
+        Dflash2TreePolicy tb;
+        tb.begin(512);
+        tb.record(16, 33.8, true);
+        tb.record(8, 29.3, true);
+        const int trems[4] = {32, 32, 4, 32};
+        for (int s = 0; s < 4; ++s) {
+            const bool ew = (trems[s] >= 16);
+            tb.note_draft_result(15, low_p, 16, ew ? 8 : 4, 15, false, ew);
+            if (s < 3) {
+                expect(tb.preferred_draft_budget(15, false) == 15,
+                       "tree_policy: stays at 15 before 3rd wide-eligible low-tail step");
+            } else {
+                expect(tb.preferred_draft_budget(15, false) == 7,
+                       "tree_policy: enters narrow hold on 4th step across tile_rem=4 boundary");
+            }
+        }
+        Dflash2TreePolicy tb_hi;
+        tb_hi.begin(512);
+        tb_hi.record(16, 33.8, true);
+        tb_hi.record(8, 29.3, true);
+        tb_hi.note_draft_result(15, low_p, 16, 8, 15, false, true);
+        tb_hi.note_draft_result(15, low_p, 16, 8, 15, false, true);
+        tb_hi.note_draft_result(15, high_p, 16, 4, 15, false, false);  // high tail breaks streak
+        tb_hi.note_draft_result(15, low_p, 16, 8, 15, false, true);
+        expect(tb_hi.preferred_draft_budget(15, false) == 15,
+               "tree_policy: high tail at tile_rem < 16 resets low_wide_streak");
+        Dflash2TreePolicy gb10_t4;
+        gb10_t4.begin(512);
+        gb10_t4.record(16, 77.0, true);
+        gb10_t4.record(8, 74.0, true);
+        for (int s = 0; s < 6; ++s) {
+            const Dflash2TreeDecision dt = gb10_t4.choose(low_p, 16, ch_lo, 16, 4, 16);
+            gb10_t4.note_draft_result(15, low_p, 16, dt.n, 15, false, false);
+        }
+        expect(gb10_t4.preferred_draft_budget(15, false) == 15,
+               "tree_policy: flat timing at tile_rem=4 never enters narrow hold");
     }
 }
 

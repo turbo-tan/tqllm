@@ -194,7 +194,9 @@ public:
                 req_.narrow_streak = 0;
                 req_.low_wide_streak = 0;
             }
-        } else if (eligible_wide && chosen_n <= 8 && tail_p < kNarrowTailThresh) {
+        } else if (!eligible_wide && tail_p < kNarrowTailThresh) {
+            return;
+        } else if (chosen_n <= 8 && tail_p < kNarrowTailThresh) {
             if (++req_.low_wide_streak >= kNarrowEnterSteps) {
                 req_.narrow_hold = true;
                 req_.narrow_streak = 0;
