@@ -288,6 +288,8 @@ struct MuseLoadOptions {
     size_t image_bytes = 0;     // --mmproj: working memory of the largest image (EngineOptions::image_bytes)
     bool exact = true;          // --exact on|strict: true, --exact off: false
     bool exact_strict = false;  // --exact strict: refuse automatic lossy KV downgrade
+    int prefill_int8 = -1;      // --prefill-int8 auto|off|on (-1/0/1)
+    int prefill_fp8 = -1;       // --prefill-fp8 auto|off|on (-1/0/1)
 };
 std::unique_ptr<Engine> make_muse_engine(const std::string & path, const std::string & tokenizer, uint32_t context,
                                          const std::string & draft = {}, const std::string & kv_format = {},

@@ -201,6 +201,8 @@ struct MuseEngine final : Engine, MemoryLoans {
     int v_bits_ = 16;
     bool exact_ = true;
     bool exact_strict_ = false;
+    int prefill_int8_ = -1;
+    int prefill_fp8_ = -1;
     MuseExactPolicy exact_policy_{};
     size_t kv_total_bytes_ = 0;
     size_t kv_planned_bytes_ = 0;
@@ -371,13 +373,15 @@ struct MuseEngine final : Engine, MemoryLoans {
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
                int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0,
-               bool exact = true, bool exact_strict = false);
+               bool exact = true, bool exact_strict = false,
+               int prefill_int8 = -1, int prefill_fp8 = -1);
     MuseEngine(const GgufFile & f, const std::string & tokpath, uint32_t ctx,
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
                int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0,
-               bool exact = true, bool exact_strict = false);
+               bool exact = true, bool exact_strict = false,
+               int prefill_int8 = -1, int prefill_fp8 = -1);
     ~MuseEngine() override;
 
     void init_from_gguf(const GgufFile & f, const std::string & draft = {});
@@ -515,6 +519,7 @@ std::unique_ptr<muse_detail::MuseEngine> make_muse_engine_gguf(const GgufFile & 
                                               bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                                               const std::vector<int> & device_override = {}, bool split_tp = false,
                                               int slots = 1, int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0,
-                                              bool exact = true, bool exact_strict = false);
+                                              bool exact = true, bool exact_strict = false,
+                                              int prefill_int8 = -1, int prefill_fp8 = -1);
 
 }  // namespace tqllm

@@ -649,17 +649,33 @@ MuseImagePlan muse_plan_images(int mode, bool integrated, bool can_map_host, boo
     return {embed_on_host, with_both <= avail_vram};
 }
 
+uint64_t muse_per_gpu_global_kv_bytes(uint64_t global_kv_bf16_bytes, int world,
+                                      const std::vector<uint32_t> & rank_global_layers,
+                                      uint32_t n_global_layers) {
+    if (world <= 1) {
+        return global_kv_bf16_bytes;
+    }
+    if (!rank_global_layers.empty() && n_global_layers > 0u) {
+        uint32_t max_gl = 0u;
+        for (uint32_t gl : rank_global_layers) {
+            max_gl = std::max(max_gl, gl);
+        }
+        return uint64_t(max_gl) * (global_kv_bf16_bytes / uint64_t(n_global_layers));
+    }
+    return (global_kv_bf16_bytes + uint64_t(world) - 1u) / uint64_t(world);
+}
+
 MuseExactPolicy muse_resolve_exact_policy(bool exact, bool exact_strict,
-                                          bool want_i8_prefill, bool want_fp8_prefill,
+                                          int prefill_int8, int prefill_fp8,
                                           bool kv_auto_empty, bool vmm_bf16_fits,
-                                          bool head_dim_128, uint64_t global_kv_bf16_bytes,
+                                          bool head_dim_128, uint64_t per_gpu_global_kv_bf16_bytes,
                                           int cc_major) {
     if (exact_strict && !exact) {
         throw std::invalid_argument("muse: exact_strict requires exact=true");
     }
     MuseExactPolicy p{};
     const bool force_q4 = kv_auto_empty && !vmm_bf16_fits && head_dim_128 &&
-                          global_kv_bf16_bytes > (4ULL << 30) && cc_major >= 8;
+                          per_gpu_global_kv_bf16_bytes > (4ULL << 30) && cc_major >= 8;
     if (exact && exact_strict && force_q4) {
         throw std::invalid_argument(
             "--exact strict refused automatic global KV downgrade to Q4-g32 (VRAM/VMM insufficient for BF16 KV). "
@@ -667,9 +683,9 @@ MuseExactPolicy muse_resolve_exact_policy(bool exact, bool exact_strict,
     }
     p.auto_kv_q4 = force_q4;
     p.warn_auto_kv_q4 = exact && !exact_strict && force_q4;
+    p.allow_i8_prefill = (prefill_int8 == 1) || (prefill_int8 < 0 && !exact);
+    p.allow_fp8_prefill = (prefill_fp8 == 1) || (prefill_fp8 < 0 && !exact);
     if (!exact) {
-        p.allow_i8_prefill = want_i8_prefill;
-        p.allow_fp8_prefill = want_fp8_prefill;
         p.allow_nvf4_dyn_a4 = true;
         p.allow_f16acc_gemm = true;
         p.allow_lossy_tp_transport = true;

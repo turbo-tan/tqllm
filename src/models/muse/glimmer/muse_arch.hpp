@@ -200,11 +200,17 @@ struct MuseExactPolicy {
     bool warn_auto_kv_q4 = false;            // warn under --exact on when memory forces Q4-g32 KV
 };
 
-// Resolves Muse CUDA exact-mode switches. Throws std::invalid_argument under exact_strict if memory forces Q4-g32 KV.
+// Per-GPU global BF16 KV bytes used by the auto Q4-g32 policy (worst rank when explicit layer counts are given).
+uint64_t muse_per_gpu_global_kv_bytes(uint64_t global_kv_bf16_bytes, int world,
+                                      const std::vector<uint32_t> & rank_global_layers = {},
+                                      uint32_t n_global_layers = 0);
+
+// Resolves Muse CUDA exact-mode switches with tri-state prefill_int8/prefill_fp8 (-1 auto, 0 off, 1 on).
+// Throws std::invalid_argument under exact_strict if memory forces Q4-g32 KV.
 MuseExactPolicy muse_resolve_exact_policy(bool exact, bool exact_strict,
-                                          bool want_i8_prefill, bool want_fp8_prefill,
+                                          int prefill_int8, int prefill_fp8,
                                           bool kv_auto_empty, bool vmm_bf16_fits,
-                                          bool head_dim_128, uint64_t global_kv_bf16_bytes,
+                                          bool head_dim_128, uint64_t per_gpu_global_kv_bf16_bytes,
                                           int cc_major);
 
 }  // namespace tqllm

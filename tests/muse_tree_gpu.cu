@@ -989,7 +989,7 @@ int run_muse15_exact_path_case(const std::filesystem::path & dir) {
 
     auto copy_logits = [](const muse_detail::MuseEngine & e, size_t v) {
         std::vector<float> out(v);
-        cudaMemcpy(out.data(), e.logits(), v * sizeof(float), cudaMemcpyDeviceToHost);
+        muse_detail::ck(cudaMemcpy(out.data(), e.logits(), v * sizeof(float), cudaMemcpyDeviceToHost));
         return out;
     };
     auto diff_stats = [](const std::vector<float> & a, const std::vector<float> & b) {
@@ -1029,6 +1029,11 @@ int run_muse15_exact_path_case(const std::filesystem::path & dir) {
             std::printf("FAIL [muse15_exact_path:%s] exact=false did not enable fast prefill switches\n", name);
             ++fails;
         }
+        if (has_mma_m16n8() && (!e_on->devs_[0].gemm_w.p || e_off->devs_[0].gemm_w.p)) {
+            std::printf("FAIL [muse15_exact_path:%s] ctx=256 allocation split mismatch (on=%d off=%d)\n",
+                        name, int(e_on->devs_[0].gemm_w.p != nullptr), int(e_off->devs_[0].gemm_w.p != nullptr));
+            ++fails;
+        }
 
         // Token-by-token step() reference uses FP32-accumulated matvec at every position.
         for (int i = 0; i < n_pf; ++i) {
@@ -1049,6 +1054,83 @@ int run_muse15_exact_path_case(const std::filesystem::path & dir) {
                     name, n_pf, mx_on, mean_on, int(top1_on), mx_off, mean_off, int(top1_off));
         if (bad_on || bad_off || !top1_on || mx_on > 0.06) {
             std::printf("FAIL [muse15_exact_path:%s] exact_on non-finite, top1 mismatch, or >0.06 from step()\n", name);
+            ++fails;
+        }
+    }
+
+    // 2. ctx=512 (rows_=256 > 128) exercises the Int8Gemm allocation split on default_on cards.
+    {
+        const GgufFile f = gguf_open(tqt4);
+        auto e_on = make_muse_engine_gguf(f, "", 512u, "", "bf16", false, {}, {}, false, 1, 0, 0, 0, true, false);
+        auto e_off = make_muse_engine_gguf(f, "", 512u, "", "bf16", false, {}, {}, false, 1, 0, 0, 0, false, false);
+        if (e_on->rows_ < 256 || e_off->rows_ < 256) {
+            std::printf("FAIL [muse15_exact_path:ctx512] expected rows_>=256, got on=%d off=%d\n", e_on->rows_, e_off->rows_);
+            ++fails;
+        }
+        if (e_on->devs_[0].i8) {
+            std::puts("FAIL [muse15_exact_path:ctx512] exact=true allocated Int8Gemm");
+            ++fails;
+        }
+        if (tqllm_cuda::Int8Gemm::default_on() && tqllm_cuda::Int8Gemm::supported() && !e_off->devs_[0].i8) {
+            std::puts("FAIL [muse15_exact_path:ctx512] exact=false did not allocate Int8Gemm on default_on GPU");
+            ++fails;
+        }
+        std::vector<uint32_t> p256(256u, 0u);
+        for (size_t i = 0; i < p256.size(); ++i) p256[i] = uint32_t((i * 7 + 3) % 64);
+        e_on->forward(p256.data(), 256, 0u, true, false);
+        e_off->forward(p256.data(), 256, 0u, true, false);
+        e_on->synchronize();
+        e_off->synchronize();
+        const auto [mx, mean, top1, bad] = diff_stats(copy_logits(*e_on, e_on->vocab()), copy_logits(*e_off, e_off->vocab()));
+        std::printf("  exact_path tqt4 ctx=512 n=256: rows=%d i8_off=%d max=%.5f mean=%.5f top1=%d\n",
+                    e_off->rows_, int(e_off->devs_[0].i8 != nullptr), mx, mean, int(top1));
+        if (bad) {
+            std::puts("FAIL [muse15_exact_path:ctx512] non-finite logits");
+            ++fails;
+        }
+        if (tqllm_cuda::Int8Gemm::supported()) {
+            auto e_on_i8 = make_muse_engine_gguf(f, "", 512u, "", "bf16", false, {}, {}, false, 1, 0, 0, 0, true, false, 1, -1);
+            auto e_off_no8 = make_muse_engine_gguf(f, "", 512u, "", "bf16", false, {}, {}, false, 1, 0, 0, 0, false, false, 0, 0);
+            if (!e_on_i8->exact_policy_.allow_i8_prefill || !e_on_i8->devs_[0].i8) {
+                std::puts("FAIL [muse15_exact_path:prefill_int8_on] exact=true + prefill_int8=1 did not enable Int8Gemm");
+                ++fails;
+            }
+            if (e_off_no8->exact_policy_.allow_i8_prefill || e_off_no8->exact_policy_.allow_fp8_prefill || e_off_no8->devs_[0].i8) {
+                std::puts("FAIL [muse15_exact_path:prefill_off] exact=false + prefill_int8=0/fp8=0 left INT8/FP8 enabled");
+                ++fails;
+            }
+            e_on_i8->forward(p256.data(), 256, 0u, true, false);
+            e_off_no8->forward(p256.data(), 256, 0u, true, false);
+            e_on_i8->synchronize();
+            e_off_no8->synchronize();
+            const auto [mx2, mean2, top1_2, bad2] = diff_stats(copy_logits(*e_on_i8, e_on_i8->vocab()),
+                                                               copy_logits(*e_off_no8, e_off_no8->vocab()));
+            std::printf("  exact_path tqt4 override: on+i8 vs off+no8 max=%.5f mean=%.5f top1=%d\n",
+                        mx2, mean2, int(top1_2));
+            if (bad2) {
+                std::puts("FAIL [muse15_exact_path:override] non-finite logits");
+                ++fails;
+            }
+        }
+    }
+
+    // 3. GGML_FQ4 1-GPU (ctx=1024, rows_>256) and TP=2 (ctx=256) allocation sync with dispatch.
+    const auto fq4_dir = dir / "muse15_fq4_hf";
+    if (std::filesystem::exists(fq4_dir / "model.safetensors") && has_mma_m16n8()) {
+        const GgufFile fq4_g = gguf_open(fq4_dir.string());
+        auto fq4_on = make_muse_engine_gguf(fq4_g, "", 1024u, "", "bf16", false, {}, {}, false, 1, 0, 0, 0, true, false);
+        auto fq4_off = make_muse_engine_gguf(fq4_g, "", 1024u, "", "bf16", false, {}, {}, false, 1, 0, 0, 0, false, false);
+        if (fq4_on->devs_[0].gemm_w.p || fq4_on->devs_[0].i8) {
+            std::puts("FAIL [muse15_exact_path:fq4_1gpu] exact=true allocated unused gemm_w/i8 for FQ4");
+            ++fails;
+        }
+        if (fq4_off->rows_ <= 256 || !fq4_off->devs_[0].gemm_w.p) {
+            std::printf("FAIL [muse15_exact_path:fq4_1gpu] exact=false rows=%d missing gemm_w for FQ4\n", fq4_off->rows_);
+            ++fails;
+        }
+        auto fq4_tp_on = make_muse_engine_gguf(fq4_g, "", 256u, "", "bf16", false, {}, std::vector<int>{0, 0}, true, 1, 0, 0, 0, true, false);
+        if (fq4_tp_on->devs_[0].gemm_w.p || fq4_tp_on->devs_[1].gemm_w.p) {
+            std::puts("FAIL [muse15_exact_path:fq4_tp2] exact=true allocated gemm_w for FQ4 TP=2 at ctx=256");
             ++fails;
         }
     }
