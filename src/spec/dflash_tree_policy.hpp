@@ -192,10 +192,6 @@ public:
                            int max_drafts, bool explicit_cap = false, bool eligible_wide = true) {
         if (explicit_cap || draft_budget_for(max_drafts, false) < kMaxN - 1) return;
         if (!steep_wide_cliff()) {
-            if (draft_b <= 7 && tree_prob && tree_n >= 8 && std::isfinite(tree_prob[7]) &&
-                tree_prob[7] >= kNarrowTailThresh && req_.narrow_hold && req_.wide_ema < 0.5) {
-                req_.wide_ema = 0.5;
-            }
             clear_narrow_hold();
             return;
         }
@@ -227,7 +223,7 @@ public:
         const int max_n = max_want + 1;
         const int cap_n = (explicit_cap || max_n < kDflashTreeBuckets[0]) ? max_n : largest_bucket_le(max_n);
         if (cap_n <= 8) return cap_n - 1;
-        if (req_.narrow_hold && steep_wide_cliff()) return 7;
+        if (!explicit_cap && req_.narrow_hold && steep_wide_cliff()) return 7;
         if (req_.wide_obs >= 2 && req_.wide_ema < 0.35) return 7;
         return cap_n - 1;
     }

@@ -377,10 +377,12 @@ void test_dflash_tree_policy() {
         ab.record(8, 29.3, true);
         expect(ab.preferred_draft_budget(15, false) == 15, "tree_policy: draft budget stays 15 before low-tail streak");
         for (int i = 0; i < 2; ++i) ab.note_draft_result(15, low_p, 16, 15, false);
-        expect(ab.preferred_draft_budget(15, false) == 15, "tree_policy: two narrow steps do not yet enter narrow hold");
+        expect(ab.preferred_draft_budget(15, false) == 15, "tree_policy: two low-tail wide-eligible steps do not yet enter narrow hold");
         ab.note_draft_result(15, low_p, 16, 15, false);
-        expect(ab.preferred_draft_budget(15, false) == 7, "tree_policy: three low-tail narrow steps trim draft budget to 7");
+        expect(ab.preferred_draft_budget(15, false) == 7, "tree_policy: three low-tail wide-eligible steps trim draft budget to 7");
         expect(ab.preferred_draft_budget(15, true) == 15, "tree_policy: explicit cap bypasses narrow hold");
+        expect(ab.preferred_chain_width(15, false) == 7, "tree_policy: narrow hold trims fallback chain width to 7");
+        expect(ab.preferred_chain_width(15, true) == 15, "tree_policy: explicit cap bypasses narrow hold for chain width");
         expect(ab.preferred_draft_budget(5, false) == 5, "tree_policy: small max_drafts bypasses narrow hold");
         // Immediate recovery when the 8th node probability rises (e.g. prose -> code transition).
         ab.note_draft_result(7, high_p, 8, 15, false);
@@ -446,11 +448,11 @@ void test_dflash_tree_policy() {
         expect(cold.preferred_draft_budget(15, false) == 15,
                "tree_policy: single low-tail step after 24-step probe does not snap back to 7");
 
-        // (c) Short tile_rem in [4, 8] with ch_lo on flat timing must not enter narrow hold.
+        // (c) Short tile_rem in [4, 8] with ch_lo on steep timing must not enter narrow hold (tests eligible_wide == false).
         Dflash2TreePolicy tile;
         tile.begin(512);
-        tile.record(16, 77.0, true);
-        tile.record(8, 74.0, true);
+        tile.record(16, 34.0, true);
+        tile.record(8, 29.6, true);
         for (int trem = 4; trem <= 8; ++trem) {
             const Dflash2TreeDecision dt = tile.choose(low_p, 16, ch_lo, 16, trem, 16);
             expect(dt.n <= 8, "tree_policy: short tile_rem with ch_lo chooses <= 8");
@@ -503,29 +505,47 @@ void test_dflash_tree_policy() {
         expect(cw_probe.preferred_chain_width(15, false) == 7,
                "tree_policy: 24-step periodic probe does not lift wide_ema for chain width");
 
-        // (e) Degenerate inputs (tree_n == 1, tree_n == 7, nullptr, NaN) and max_drafts in 11..14.
+        // (e) Degenerate inputs (tree_n == 1, tree_n == 7, nullptr, NaN, +/-Inf) and max_drafts in 11..14.
         Dflash2TreePolicy deg;
         deg.begin(512);
         deg.record(16, 33.8, true);
         deg.record(8, 29.3, true);
         float nan_p[16]{};
-        for (float & v : nan_p) v = std::numeric_limits<float>::quiet_NaN();
+        float pinf_p[16]{};
+        float ninf_p[16]{};
+        for (int i = 0; i < 16; ++i) {
+            nan_p[i] = std::numeric_limits<float>::quiet_NaN();
+            pinf_p[i] = std::numeric_limits<float>::infinity();
+            ninf_p[i] = -std::numeric_limits<float>::infinity();
+        }
         for (int i = 0; i < 5; ++i) {
             deg.note_draft_result(15, low_p, 1, 15, false);
             deg.note_draft_result(15, low_p, 7, 15, false);
             deg.note_draft_result(15, nullptr, 16, 15, false);
             deg.note_draft_result(15, nan_p, 16, 15, false);
+            deg.note_draft_result(15, pinf_p, 16, 15, false);
+            deg.note_draft_result(15, ninf_p, 16, 15, false);
         }
         expect(deg.preferred_draft_budget(15, false) == 15,
-               "tree_policy: degenerate tree_n/nullptr/NaN never enter narrow hold");
-        for (int i = 0; i < 3; ++i) deg.note_draft_result(15, low_p, 16, 15, false);
-        expect(deg.preferred_draft_budget(15, false) == 7, "tree_policy: enters narrow hold on valid wide inputs");
+               "tree_policy: degenerate tree_n/nullptr/NaN/Inf never enter narrow hold");
+        // Mid-streak (low_wide_streak == 2): nullptr and tree_n < 8 neither advance nor clear the streak.
+        deg.note_draft_result(15, low_p, 16, 15, false);
+        deg.note_draft_result(15, low_p, 16, 15, false);
+        deg.note_draft_result(15, nullptr, 16, 15, false);
+        deg.note_draft_result(15, low_p, 7, 15, false);
+        expect(deg.preferred_draft_budget(15, false) == 15,
+               "tree_policy: mid-streak nullptr/tree_n < 8 do not advance low_wide_streak");
+        deg.note_draft_result(15, low_p, 16, 15, false);
+        expect(deg.preferred_draft_budget(15, false) == 7,
+               "tree_policy: mid-streak nullptr/tree_n < 8 preserve low_wide_streak");
         for (int md = 11; md <= 14; ++md) {
             expect(deg.preferred_draft_budget(md, false) == 11,
                    "tree_policy: max_drafts in 11..14 stays at bucket budget 11");
         }
         deg.note_draft_result(7, nan_p, 8, 15, false);
-        expect(deg.preferred_draft_budget(15, false) == 7, "tree_policy: NaN tail_p does not exit narrow hold");
+        deg.note_draft_result(7, pinf_p, 8, 15, false);
+        deg.note_draft_result(7, ninf_p, 8, 15, false);
+        expect(deg.preferred_draft_budget(15, false) == 7, "tree_policy: NaN/Inf tail_p does not exit narrow hold");
 
         // (f) Short tile_rem < 16 with low tail preserves low_wide_streak across tile boundaries (32 -> 32 -> 4 -> 32);
         // high tail at tile_rem < 16 breaks the streak; flat timing at tile_rem = 4 never enters narrow hold.
@@ -566,8 +586,8 @@ void test_dflash_tree_policy() {
                "tree_policy: flat timing at tile_rem=4 never enters narrow hold");
 
         // (g) steep_wide_cliff() on RTX 3090 (34.0 vs 29.6, +14.9% >= 8%) enters narrow hold after 3 low-tail
-        // wide-eligible steps even when choose() picked n=16 (e.g. noisy ems12 > ems16), while keeping
-        // req_.time[n] pure on trimmed steps.
+        // wide-eligible steps even when choose() picked n=16 (here rate(16) > rate(8) on p_c16, while ems12 > ems16
+        // only flips 12 -> 16), while keeping req_.time[n] pure on trimmed steps.
         Dflash2TreePolicy cliff;
         cliff.begin(512);
         cliff.record(16, 34.0, true);
@@ -579,7 +599,7 @@ void test_dflash_tree_policy() {
         for (int s = 0; s < 3; ++s) {
             const Dflash2TreeDecision dc = cliff.choose(p_c16, 16, nullptr, 0, 32, 16);
             expect(dc.use_tree && dc.n == 16,
-                   "tree_policy: low-tail prose with noisy ems12 > ems16 still chooses n=16");
+                   "tree_policy: p_c16 with rate(16) > rate(8) chooses n=16");
             cliff.note_draft_result(15, p_c16, 16, 15, false, true);
             cliff.record(dc.n, 34.0, true);
             if (s < 2) {
@@ -608,7 +628,7 @@ void test_dflash_tree_policy() {
         expect(thresh_eq.steep_wide_cliff(), "tree_policy: 1.080 ratio meets steep_wide_cliff threshold");
 
         // (h) GB10 flat timing (77.0 vs 74.0, +4.1% < 8%) never enters narrow hold even on tile_rem=32,
-        // and clears narrow_hold and low_wide_streak if timing flattens mid-request.
+        // and flattening mid-request clears narrow_hold and low_wide_streak.
         Dflash2TreePolicy flat_cli;
         flat_cli.begin(512);
         flat_cli.record(16, 77.0, true);
@@ -635,14 +655,11 @@ void test_dflash_tree_policy() {
                "tree_policy: raised n=8 latency flattens cliff below 1.08");
         expect(flatten_hold.preferred_draft_budget(15, false) == 15,
                "tree_policy: flattened timing opens draft budget immediately");
-        flatten_hold.note_draft_result(7, low_p, 8, 15, false, false);
-        expect(flatten_hold.preferred_chain_width(15, false) == 7,
-               "tree_policy: flattening on low tail does not lift wide_ema");
-        // Confirm narrow_hold was cleared (not merely masked): re-steepen n=8 without a new 3-step streak.
+        flatten_hold.note_draft_result(15, low_p, 16, 15, false, true);
         for (int s = 0; s < 60; ++s) flatten_hold.record(8, 29.6, true);
         expect(flatten_hold.steep_wide_cliff(), "tree_policy: restored n=8 latency re-steepens cliff");
         expect(flatten_hold.preferred_draft_budget(15, false) == 15,
-               "tree_policy: flattened note_draft_result cleared narrow_hold permanently");
+               "tree_policy: flattened note_draft_result cleared narrow_hold until a fresh streak");
 
         // Flattening mid-streak clears low_wide_streak so re-steepening requires 3 fresh steps.
         flatten_hold.note_draft_result(15, low_p, 16, 15, false, true);
@@ -657,27 +674,6 @@ void test_dflash_tree_policy() {
         flatten_hold.note_draft_result(15, low_p, 16, 15, false, true);
         expect(flatten_hold.preferred_draft_budget(15, false) == 7,
                "tree_policy: re-enters narrow hold after 3 fresh wide-eligible low-tail steps");
-
-        // (i) Strong-tail recovery lift still aligns preferred_chain_width() even when timing flattens mid-narrow_hold.
-        Dflash2TreePolicy flat_rec;
-        flat_rec.begin(512);
-        flat_rec.record(16, 34.0, true);
-        flat_rec.record(8, 29.6, true);
-        for (int s = 0; s < 3; ++s) {
-            flat_rec.note_draft_result(15, low_p, 16, 15, false, true);
-            flat_rec.record(8, 29.6, true);
-        }
-        expect(flat_rec.preferred_draft_budget(15, false) == 7,
-               "tree_policy: enters narrow hold before mid-hold flatten recovery");
-        for (int s = 0; s < 60; ++s) flat_rec.record(8, 33.0, true);
-        expect(!flat_rec.steep_wide_cliff(), "tree_policy: cliff flattened mid-narrow_hold");
-        expect(flat_rec.preferred_chain_width(15, false) == 7,
-               "tree_policy: low wide_ema still holds chain width at 7 before strong-tail recovery");
-        flat_rec.note_draft_result(7, high_p, 8, 15, false, false);
-        expect(flat_rec.preferred_draft_budget(15, false) == 15,
-               "tree_policy: flattened strong-tail recovery clears narrow hold");
-        expect(flat_rec.preferred_chain_width(15, false) == 15,
-               "tree_policy: flattened strong-tail recovery still lifts wide_ema for preferred_chain_width()");
     }
 }
 
