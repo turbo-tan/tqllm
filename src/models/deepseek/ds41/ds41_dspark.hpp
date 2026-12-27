@@ -57,7 +57,7 @@ class Ds41Dspark {
 public:
     Ds41Dspark(const GgufFile & draft_g, Ds41DsparkConfig dcfg, const Ds41Config & target_cfg,
                Ds41RowReader & embed_reader, KvMemory & kv_memory, bool reference_quant, cudaStream_t stream,
-               bool cpu_offload_experts = false);
+               bool cpu_offload_experts = false, const Mat * target_lm_head = nullptr);
     ~Ds41Dspark() noexcept;
 
     size_t kv_device_bytes() const { return ctx_kv_.pool ? ctx_kv_.pool->bytes(KvTier::device) : 0; }
@@ -70,6 +70,7 @@ public:
     }
     int ring_cap() const { return ring_cap_; }
     int max_draft_slots() const { return cfg_.max_slots(); }
+    size_t a8_workspace_bytes() const noexcept { return a8_ws_bytes_; }
     void set_policy(const DsparkSpecPolicy & p) { policy_ = p; }
     void set_conf_thresh(float t) { policy_.configure(/*partial_vram=*/true, t); }
 

@@ -561,9 +561,17 @@ void test_fitq2_target_end_to_end(const std::string &parent_dir) {
         check(ds_q4.dspark && ds_q4.dspark->cpu_experts_enabled() &&
                   ds_q4.dspark->cpu_experts_bytes() == expect_q4_b,
               "FITQ2 + embedded BF16 DSpark (H=256, F=256) quantizes CPU experts to GGML_Q4_K");
+        const size_t head_ws_need = ds_q4.head.mat.fmt
+            ? ds_q4.head.mat.fmt->a8_workspace_bytes(ds_q4.head.mat, ds_q4.dspark->max_draft_slots(), false)
+            : 0u;
+        const size_t dspark_ws_before = ds_q4.dspark->a8_workspace_bytes();
+        check(dspark_ws_before >= head_ws_need && head_ws_need > 0u,
+              "DSpark pre-sizes FITQ A8 workspace for target lm_head at init (no cold draft() realloc)");
         uint64_t st4[5] = {};
         const auto tok_q4 = eng_q4->generate_spec(short_p, 8, 4, st4);
         check(tok_q4 == tok_base, "FITQ2 + embedded BF16 DSpark (CPU Q4_K) matches greedy baseline token-for-token");
+        check(ds_q4.dspark->a8_workspace_bytes() == dspark_ws_before,
+              "DSpark FITQ A8 workspace stays unchanged across draft() calls");
         std::filesystem::remove_all(q4dir);
     }
 
@@ -621,6 +629,38 @@ void test_fitq2_target_end_to_end(const std::string &parent_dir) {
                 const auto &dg0 = ds.decode_graphs.at(0);
                 check(dg0.pre[0] && dg0.pre[1] && dg0.moe_hit,
                       "FITQ2 graph-eligible decode captured merged pre[0], pre[1], and moe_hit graphs");
+                // Verify exact byte-capacity checks in can_graph_decode_layer / can_graph_verify_layer
+                // and capture-time fail-loud guard in a8_ws_or_null.
+                const int test_pos = int(gp.size());
+                check(ds.can_graph_decode_layer(ds.local[0], 0, test_pos) &&
+                          ds.can_graph_verify_layer(ds.local[0], 0, test_pos, 3),
+                      "FITQ2 graph eligibility true with pre-sized A8 expert workspaces");
+                const size_t saved_act = ds.a8_exp_act_ws_bytes, saved_ex = ds.a8_exp_extra_ws_bytes;
+                ds.a8_exp_act_ws_bytes = 1u;
+                check(!ds.can_graph_decode_layer(ds.local[0], 0, test_pos) &&
+                          !ds.can_graph_verify_layer(ds.local[0], 0, test_pos, 3),
+                      "FITQ2 graph eligibility rejects undersized a8_exp_act_ws_bytes");
+                ds.a8_exp_act_ws_bytes = saved_act;
+                ds.a8_exp_extra_ws_bytes = 1u;
+                check(!ds.can_graph_decode_layer(ds.local[0], 0, test_pos) &&
+                          !ds.can_graph_verify_layer(ds.local[0], 0, test_pos, 3),
+                      "FITQ2 graph eligibility rejects undersized a8_exp_extra_ws_bytes");
+                ds.a8_exp_extra_ws_bytes = saved_ex;
+                // Under active stream capture, undersized workspace throws loudly rather than returning nullptr.
+                cudaStream_t cap_s = nullptr;
+                ds41_check(cudaStreamCreateWithFlags(&cap_s, cudaStreamNonBlocking), "creating capture test stream");
+                ds41_check(cudaStreamBeginCapture(cap_s, cudaStreamCaptureModeThreadLocal), "starting capture test");
+                bool threw_cap = false;
+                try {
+                    (void) Ds41Cuda::a8_ws_or_null(ds.a8_dense_ws, 16u, 32u, cap_s);
+                } catch (const std::runtime_error &) {
+                    threw_cap = true;
+                }
+                cudaGraph_t tmp_g = nullptr;
+                (void) cudaStreamEndCapture(cap_s, &tmp_g);
+                if (tmp_g) (void) cudaGraphDestroy(tmp_g);
+                (void) cudaStreamDestroy(cap_s);
+                check(threw_cap, "a8_ws_or_null throws loudly on undersized workspace during CUDA graph capture");
             }
             out_logits.resize(size_t(gV));
             ds41_check(cudaMemcpy(out_logits.data(), eng->logits(), size_t(gV) * sizeof(float), cudaMemcpyDeviceToHost),

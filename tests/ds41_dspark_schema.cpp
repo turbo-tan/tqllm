@@ -860,6 +860,33 @@ int main(int argc, char ** argv) {
             check(sinfo.cpu_offload_supported, "BF16 DSpark experts report cpu_offload_supported=true");
             check(sinfo.routed_expert_types == std::vector<uint32_t>{GGML_BF16},
                   "BF16 DSpark experts report GGML_BF16 routed_expert_types");
+
+            // Unaligned hidden/ff_exp (not multiple of 32) must be rejected for BF16/F16 CPU offload.
+            for (uint32_t fp_ty : {uint32_t(GGML_BF16), uint32_t(GGML_F16)}) {
+                Ds41Config bad_h_cfg = target;
+                bad_h_cfg.hidden = 48;  // not % 32
+                GgufFile g_bad_h = make_mock_dspark(bad_h_cfg, false, true);
+                for (int l = 0; l < 2; ++l) {
+                    const std::string p = "blk." + std::to_string(l) + ".";
+                    g_bad_h.tensors[p + "ffn_gate_exps.weight"].type = fp_ty;
+                    g_bad_h.tensors[p + "ffn_up_exps.weight"].type = fp_ty;
+                    g_bad_h.tensors[p + "ffn_down_exps.weight"].type = fp_ty;
+                }
+                check(!ds41_dspark_cpu_offload_supported(g_bad_h),
+                      "rejects BF16/F16 DSpark CPU offload when hidden % 32 != 0");
+
+                Ds41Config bad_f_cfg = target;
+                bad_f_cfg.ff_exp = 48;  // not % 32
+                GgufFile g_bad_f = make_mock_dspark(bad_f_cfg, false, true);
+                for (int l = 0; l < 2; ++l) {
+                    const std::string p = "blk." + std::to_string(l) + ".";
+                    g_bad_f.tensors[p + "ffn_gate_exps.weight"].type = fp_ty;
+                    g_bad_f.tensors[p + "ffn_up_exps.weight"].type = fp_ty;
+                    g_bad_f.tensors[p + "ffn_down_exps.weight"].type = fp_ty;
+                }
+                check(!ds41_dspark_cpu_offload_supported(g_bad_f),
+                      "rejects BF16/F16 DSpark CPU offload when ff_exp % 32 != 0");
+            }
         }
     }
 

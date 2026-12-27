@@ -919,8 +919,30 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t a8_exp_act_ws_bytes = 0;
     void *a8_exp_extra_ws = nullptr;
     size_t a8_exp_extra_ws_bytes = 0;
-    static void *a8_ws_or_null(void *ws, size_t cap, size_t need) noexcept {
-        return (ws && need <= cap) ? ws : nullptr;
+    static void *a8_ws_or_null(void *ws, size_t cap, size_t need, cudaStream_t stream) {
+        if (need == 0u) return ws;
+        if (ws && need <= cap) return ws;
+        if (stream) {
+            cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+                throw std::runtime_error(
+                    "deepseek41: pre-allocated FITQ A8 workspace too small during CUDA graph capture (" +
+                    std::to_string(need) + " > " + std::to_string(cap) + ")");
+            }
+        }
+        return nullptr;
+    }
+    bool a8_exp_ws_fits(int n) const {
+        if (!a8_exp_fmt) return true;
+        const int H = cfg.hidden, F = cfg.ff_exp, K = cfg.n_experts_used;
+        const int max_a = n * K;
+        const size_t act_need = std::max(2u * a8_exp_fmt->a8_act_bytes(H, max_a),
+                                         a8_exp_fmt->a8_act_bytes(F, max_a));
+        const A8ExpertRoutes r_flat{nullptr, nullptr, nullptr, n, K};
+        const size_t ex_need = std::max(a8_exp_fmt->expert_a8_extra_bytes(F, H, r_flat, /*paired=*/true),
+                                        a8_exp_fmt->expert_a8_extra_bytes(H, F, r_flat, /*paired=*/false));
+        return (act_need == 0u || (a8_exp_act_ws && act_need <= a8_exp_act_ws_bytes)) &&
+               (ex_need == 0u || (a8_exp_extra_ws && ex_need <= a8_exp_extra_ws_bytes));
     }
     A8Act pre_shared_moe_a8(int local_layer, int n) const noexcept {
         if (!a8_shared_act_buf || n <= 0 || local_layer < 0 ||

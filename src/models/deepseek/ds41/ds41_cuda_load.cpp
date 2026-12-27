@@ -277,7 +277,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
                 ds41_dspark_gpu_experts_supported(sinfo), target_cpu_lane, avail_for_target);
         }
         dspark = std::make_unique<Ds41Dspark>(*dspark_file, std::move(dspark_cfg), cfg, embedding,
-                                              *kv_memory, reference_quant, s(), cpu_exp);
+                                              *kv_memory, reference_quant, s(), cpu_exp, &head.mat);
         dspark_file.reset();
     }
     setup_experts(g, expert_budget, keep_free);

@@ -327,13 +327,13 @@ void exec_prefill_loaded_lot(Ds41Cuda &e, int local_layer, float limit, const __
             A8ExpertRoutes r_gu{nullptr, pf.d_counts[buf], pf.d_groups[buf], a_batch, 1, cur_slots_bank, cap,
                                 nullptr, 0, h_counts_gu, use_shared_a8 ? pf.d_tok_of[buf] : nullptr};
             const size_t gu_ex_b = g.fmt->expert_a8_extra_bytes(F, H, r_gu, use_shared_a8);
-            void *gu_ex_ws = Ds41Cuda::a8_ws_or_null(pf.a8_pf_extra_ws, pf.a8_pf_extra_ws_bytes, gu_ex_b);
+            void *gu_ex_ws = Ds41Cuda::a8_ws_or_null(pf.a8_pf_extra_ws, pf.a8_pf_extra_ws_bytes, gu_ex_b, e.s());
             if (use_shared_a8) {
                 g.fmt->expert_gateup_a8(g, u, F, nullptr, r_gu, {pf.batch_gate_b}, {pf.batch_up_b},
                                         /*bf16=*/true, e.s(), nullptr, *shared_a8, gu_ex_ws);
             } else {
                 const size_t gu_act_b = g.fmt->a8_act_bytes(H, a_batch);
-                void *gu_act_ws = Ds41Cuda::a8_ws_or_null(pf.a8_pf_act_ws, pf.a8_pf_act_ws_bytes, gu_act_b);
+                void *gu_act_ws = Ds41Cuda::a8_ws_or_null(pf.a8_pf_act_ws, pf.a8_pf_act_ws_bytes, gu_act_b, e.s());
                 g.fmt->expert_down_a8(g, F, pf.batch_xh, r_gu, {pf.batch_gate_b}, /*bf16=*/true, e.s(),
                                       gu_act_ws, gu_ex_ws);
                 u.fmt->expert_down_a8(u, F, pf.batch_xh, r_gu, {pf.batch_up_b}, /*bf16=*/true, e.s(),
@@ -345,8 +345,8 @@ void exec_prefill_loaded_lot(Ds41Cuda &e, int local_layer, float limit, const __
             const size_t dn_act_b = dm.fmt->a8_act_bytes(F, a_batch);
             const size_t dn_ex_b = dm.fmt->expert_a8_extra_bytes(H, F, r_dn, false);
             dm.fmt->expert_down_a8(dm, H, pf.batch_act, r_dn, {pf.batch_down_b}, /*bf16=*/true, e.s(),
-                                   Ds41Cuda::a8_ws_or_null(pf.a8_pf_act_ws, pf.a8_pf_act_ws_bytes, dn_act_b),
-                                   Ds41Cuda::a8_ws_or_null(pf.a8_pf_extra_ws, pf.a8_pf_extra_ws_bytes, dn_ex_b));
+                                   Ds41Cuda::a8_ws_or_null(pf.a8_pf_act_ws, pf.a8_pf_act_ws_bytes, dn_act_b, e.s()),
+                                   Ds41Cuda::a8_ws_or_null(pf.a8_pf_extra_ws, pf.a8_pf_extra_ws_bytes, dn_ex_b, e.s()));
             if (down_b_dst)
                 ds41_scatter_rows_bf16(pf.batch_down_b, pf.d_asg_of[buf], down_b_dst, a_batch, H, e.s());
             else

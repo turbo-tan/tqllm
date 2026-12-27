@@ -82,6 +82,8 @@ inline uint16_t dspark_f32_to_f16(float v) noexcept {
 
 // Quantize one BF16/F16 expert matrix [rows, cols] (cols % 32 == 0) into GGML_Q8_0 blocks (34 bytes per 32 weights).
 void dspark_quantize_fp_to_q8_0(const uint16_t * src, bool src_bf16, int rows, int cols, uint8_t * dst) {
+    if (rows < 0 || cols < 0 || (cols % 32) != 0)
+        throw std::invalid_argument("deepseek41 dspark: Q8_0 quantization requires cols % 32 == 0");
     const int nb = cols / 32;
     for (int r = 0; r < rows; ++r) {
         const uint16_t * srow = src + size_t(r) * size_t(cols);
@@ -112,6 +114,8 @@ void dspark_quantize_fp_to_q8_0(const uint16_t * src, bool src_bf16, int rows, i
 // Quantize one BF16/F16 expert matrix [rows, cols] (cols % 256 == 0) into GGML_Q4_K blocks (144 bytes per 256 weights).
 // Matches cpu::q4k_block / cpu::q45k_rows_mm_avx2 layout (d, dmin, 12B packed 6-bit scales/mins, 128B nibbles).
 void dspark_quantize_fp_to_q4_k(const uint16_t * src, bool src_bf16, int rows, int cols, uint8_t * dst) {
+    if (rows < 0 || cols < 0 || (cols % 256) != 0)
+        throw std::invalid_argument("deepseek41 dspark: Q4_K quantization requires cols % 256 == 0");
     const int nb = cols / 256;
     for (int r = 0; r < rows; ++r) {
         const uint16_t * srow = src + size_t(r) * size_t(cols);
@@ -205,7 +209,7 @@ const void * Ds41Dspark::upload(const void * src, size_t bytes) {
 
 Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Config & target_cfg,
                        Ds41RowReader & embed_reader, KvMemory & kv_memory, bool reference_quant, cudaStream_t stream,
-                       bool cpu_offload_experts)
+                       bool cpu_offload_experts, const Mat * target_lm_head)
     : cfg_(std::move(dcfg)), embed_reader_(embed_reader), reference_quant_(reference_quant),
       stream_(stream) {
     ds41_validate_dspark_schema(g, cfg_);
@@ -491,6 +495,7 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
         };
         track_a8(fc_.mat, std::max(kIngestTile, B));
         track_a8(markov_w2_.mat, 1);
+        if (target_lm_head) track_a8(*target_lm_head, max_draft_slots());
         for (const auto & w : layers_) {
             track_a8(w.attn.fn.mat, B);
             track_a8(w.ffn.fn.mat, B);
@@ -746,7 +751,8 @@ void Ds41Dspark::project(const Mat & w, const float * x_f32, const __half * x_h,
         }
         int step = n;
         while (step > 1 && w.fmt->a8_workspace_bytes(w, step, false) > a8_ws_bytes_) step /= 2;
-        void * ws = (w.fmt->a8_workspace_bytes(w, step, false) <= a8_ws_bytes_) ? a8_ws_ : nullptr;
+        const size_t step_need = w.fmt->a8_workspace_bytes(w, step, false);
+        void * ws = Ds41Cuda::a8_ws_or_null(a8_ws_, a8_ws_bytes_, step_need, stream_);
         for (int d = 0; d < n; d += step) {
             const int nd = std::min(step, n - d);
             w.fmt->project_a8(w, x_f32 + size_t(d) * size_t(w.cols),

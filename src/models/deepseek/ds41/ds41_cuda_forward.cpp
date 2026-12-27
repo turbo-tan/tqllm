@@ -205,7 +205,7 @@ void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *out
     if (w.fmt && w.fmt->has_a8()) {
         const size_t need_ws = w.fmt->a8_workspace_bytes(w, n, false);
         w.fmt->project_a8(w, input, output, A8OutMode::F32, n, s(),
-                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need_ws));
+                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need_ws, s()));
         return;
     }
     const float one = 1.f, zero = 0.f;
@@ -917,9 +917,9 @@ void Ds41Cuda::decode_shared_expert(const Ds41Layer &w, int layer, const __half 
         const size_t g_ws = w.shared_gate.mat.fmt->a8_workspace_bytes(w.shared_gate.mat, 1, true);
         const size_t u_ws = w.shared_up.mat.fmt->a8_workspace_bytes(w.shared_up.mat, 1, true);
         w.shared_gate.mat.fmt->project_a8(w.shared_gate.mat, nullptr, gate_f, A8OutMode::F32, 1, s(),
-                                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, g_ws), &sa);
+                                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, g_ws, s()), &sa);
         w.shared_up.mat.fmt->project_a8(w.shared_up.mat, nullptr, up_f, A8OutMode::F32, 1, s(),
-                                        a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, u_ws), &sa);
+                                        a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, u_ws, s()), &sa);
     } else {
         project_pair_half(w.shared_gate.mat, w.shared_up.mat, x, xh, gate_f, up_f);
     }
@@ -983,14 +983,14 @@ void Ds41Cuda::project_experts_a8(int local_layer, const Mat &g, const Mat &u, c
     const size_t gu_act_b = shared.q ? 0u : (2u * g.fmt->a8_act_bytes(H, max_a));
     const size_t gu_ex_b = g.fmt->expert_a8_extra_bytes(F, H, gu_routes, /*paired=*/true);
     g.fmt->expert_gateup_a8(g, u, F, x_f32, gu_routes, {gate_b}, {up_b}, /*bf16=*/true, s(),
-                            a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, gu_act_b), shared,
-                            a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, gu_ex_b));
+                            a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, gu_act_b, s()), shared,
+                            a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, gu_ex_b, s()));
     if (act_rows > 0) moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, act_rows * F, limit, s());
     const size_t dn_act_b = d.fmt->a8_act_bytes(F, max_a);
     const size_t dn_ex_b = d.fmt->expert_a8_extra_bytes(H, F, gu_routes, /*paired=*/false);
     d.fmt->expert_down_a8(d, H, expert_act, gu_routes, {out_b}, /*bf16=*/true, s(),
-                          a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, dn_act_b),
-                          a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, dn_ex_b));
+                          a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, dn_act_b, s()),
+                          a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, dn_ex_b, s()));
 }
 
 void Ds41Cuda::project_experts(int local_layer, const Mat &g, const Mat &u, const Mat &d,
@@ -1611,9 +1611,9 @@ void Ds41Cuda::verify_shared_expert(const Ds41Layer &w, int layer, int n, const 
         const size_t g_ws = w.shared_gate.mat.fmt->a8_workspace_bytes(w.shared_gate.mat, n, true);
         const size_t u_ws = w.shared_up.mat.fmt->a8_workspace_bytes(w.shared_up.mat, n, true);
         w.shared_gate.mat.fmt->project_a8(w.shared_gate.mat, nullptr, gate_f, A8OutMode::F32, n, s(),
-                                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, g_ws), &sa);
+                                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, g_ws, s()), &sa);
         w.shared_up.mat.fmt->project_a8(w.shared_up.mat, nullptr, up_f, A8OutMode::F32, n, s(),
-                                        a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, u_ws), &sa);
+                                        a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, u_ws, s()), &sa);
     } else if (!(xh && w.shared_gate.mat.fmt && !w.shared_gate.mat.fmt->has_a8() &&
                  w.shared_gate.mat.fmt == w.shared_up.mat.fmt &&
                  w.shared_gate.mat.cols == w.shared_up.mat.cols && n <= w.shared_gate.mat.fmt->max_matvec_cols() &&
@@ -1653,12 +1653,15 @@ bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) co
         const int mv = (pos + 1) / cfg.compress_ratios[layer];
         if (mv <= 0) return false;
     }
-    if (a8_exp_fmt && (!a8_exp_act_ws || !a8_exp_extra_ws)) return false;
+    if (!a8_exp_ws_fits(1)) return false;
     auto mv_ok = [this](const Mat &m) {
         if (!m.fmt) return true;
         if (m.fmt->has_a8()) return a8_dense_ws && m.fmt->a8_workspace_bytes(m, 1, false) <= a8_dense_ws_bytes;
         return 1 <= m.fmt->max_matvec_cols();
     };
+    if ((w.attn.fn.mat.fmt && w.attn.fn.mat.fmt->has_a8() && !mv_ok(w.attn.fn.mat)) ||
+        (w.ffn.fn.mat.fmt && w.ffn.fn.mat.fmt->has_a8() && !mv_ok(w.ffn.fn.mat)))
+        return false;
     if (!mv_ok(w.qa.mat) || !mv_ok(w.qb.mat) || !mv_ok(w.kv.mat) || !mv_ok(w.ob.mat) || !mv_ok(w.router.mat))
         return false;
     if (cfg.o_groups == 1 && !mv_ok(w.oa.mat)) return false;
@@ -1708,12 +1711,15 @@ bool Ds41Cuda::can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, in
         const int mv = (pos + 1) / cfg.compress_ratios[layer];
         if (mv <= 0) return false;
     }
-    if (a8_exp_fmt && (!a8_exp_act_ws || !a8_exp_extra_ws)) return false;
+    if (!a8_exp_ws_fits(n)) return false;
     auto mv_ok = [this, n](const Mat &m) {
         if (!m.fmt) return true;
         if (m.fmt->has_a8()) return a8_dense_ws && m.fmt->a8_workspace_bytes(m, n, false) <= a8_dense_ws_bytes;
         return n <= m.fmt->max_matvec_cols();
     };
+    if ((w.attn.fn.mat.fmt && w.attn.fn.mat.fmt->has_a8() && !mv_ok(w.attn.fn.mat)) ||
+        (w.ffn.fn.mat.fmt && w.ffn.fn.mat.fmt->has_a8() && !mv_ok(w.ffn.fn.mat)))
+        return false;
     if (!mv_ok(w.qa.mat) || !mv_ok(w.qb.mat) || !mv_ok(w.kv.mat) || !mv_ok(w.ob.mat) || !mv_ok(w.router.mat))
         return false;
     if (cfg.o_groups == 1 && !mv_ok(w.oa.mat)) return false;

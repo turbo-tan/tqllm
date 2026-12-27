@@ -524,9 +524,9 @@ struct HfFolder::ShardMaps {
                 if (coal_sr) read_lo = sl.s_row.begin;
                 const size_t span = size_t(src_hi - read_lo);
                 const char * base = nullptr;
-                thread_local std::vector<char> buf;
+                std::vector<char> buf;
                 if (!(drop_pages && span >= 65536u && read_coalesced_direct(shards[sl.streams.shard], read_lo, src_hi, base))) {
-                    if (buf.size() < span) buf.resize(span);
+                    buf.resize(span);
                     const int64_t got = shards[sl.streams.shard]->read_at(buf.data(), span, read_lo);
                     if (got < 0 || size_t(got) != span)
                         throw std::runtime_error("hf: short read from fitq2 sliced streams");
@@ -1320,7 +1320,7 @@ GgufTensor HfFolder::fitq2_stack_impl(const std::vector<std::string> & modules, 
     base_hdr.slot_bytes = slot;
 
     constexpr size_t kMaxSignCacheBytes = size_t(64) << 20;
-    const bool pair_mode = all_pair_2x;
+    const bool pair_mode = (pair_up_out != nullptr) && all_pair_2x;
     const size_t n_exp = modules.size();
     const size_t in_cache_b = all_shared_sign ? size_t(base_hdr.sign_bytes) : (n_exp * size_t(base_hdr.sign_bytes));
     const size_t out_stride_b = pair_mode ? (2u * size_t(base_hdr.out_sign_bytes)) : size_t(base_hdr.out_sign_bytes);
