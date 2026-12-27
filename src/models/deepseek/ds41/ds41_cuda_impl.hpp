@@ -638,9 +638,6 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     HostPinnedChunkTable host_tier_chunks;
     std::unique_ptr<HostExpertTier> host_tier;
-    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, size_t reserve_b, bool allow_thp,
-                                 size_t avail_hint = 0, size_t total_hint = 0) noexcept;
-    void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept;
     int host_tier_layer_max_miss(int local_layer) const;
     std::unique_ptr<HostTierCpuExec> cpu_exec;
     std::vector<HostTierCpuLayerDesc> layer_cpu_desc;
@@ -923,16 +920,10 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         return tqllm::a8_ws_or_null(ws, cap, need, stream, "deepseek41");
     }
     bool a8_exp_ws_fits(int n) const {
-        if (!a8_exp_fmt) return true;
-        const int H = cfg.hidden, F = cfg.ff_exp, K = cfg.n_experts_used;
-        const int max_a = n * K;
-        const size_t act_need = std::max(2u * a8_exp_fmt->a8_act_bytes(H, max_a),
-                                         a8_exp_fmt->a8_act_bytes(F, max_a));
-        const A8ExpertRoutes r_flat{nullptr, nullptr, nullptr, n, K};
-        const size_t ex_need = std::max(a8_exp_fmt->expert_a8_extra_bytes(F, H, r_flat, /*paired=*/true),
-                                        a8_exp_fmt->expert_a8_extra_bytes(H, F, r_flat, /*paired=*/false));
-        return (act_need == 0u || (a8_exp_act_ws && act_need <= a8_exp_act_ws_bytes)) &&
-               (ex_need == 0u || (a8_exp_extra_ws && ex_need <= a8_exp_extra_ws_bytes));
+        const auto need = tqllm::a8_expert_ws_need(a8_exp_fmt, a8_exp_fmt, cfg.hidden, cfg.ff_exp,
+                                                   {nullptr, nullptr, nullptr, n, cfg.n_experts_used}, /*paired=*/true);
+        return a8_ws_fits(a8_exp_act_ws, a8_exp_act_ws_bytes, need.act) &&
+               a8_ws_fits(a8_exp_extra_ws, a8_exp_extra_ws_bytes, need.extra);
     }
     A8Act pre_shared_moe_a8(int local_layer, int n) const noexcept {
         if (!a8_shared_act_buf || n <= 0 || local_layer < 0 ||
@@ -1019,10 +1010,11 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                              const int8_t *pre_x8 = nullptr, const float *pre_sx = nullptr);
     bool project_i8_on_the_fly(const Mat &w, const float *input_f32, const __half *input_h, float *output, int n,
                                const int8_t *pre_x8 = nullptr, const float *pre_sx = nullptr);
-    void project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized);
+    void project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized,
+                              const A8Act *shared_a8 = nullptr);
     void project_with_half_in(const Mat &w, const float *input_f32, const __half *input_h, float *output, int n);
     void project_with_half_weights(const Mat &w, const __half *w_h, const float *input, float *output, int n);
-    void project(const Mat &w, const float *input, float *output, int n);
+    void project(const Mat &w, const float *input, float *output, int n, const A8Act *shared_a8 = nullptr);
     void project_half(const Mat &w, const float *input_f32, const __half *input_h, float *output);
     void project_pair_half(const Mat &a, const Mat &b, const float *input_f32, const __half *input_h,
                            float *out_a, float *out_b);

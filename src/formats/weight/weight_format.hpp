@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -366,6 +367,43 @@ struct WeightFormat {
     // Row blocks of a composite matrix (non-null only for composite_format); each is a matrix of its own format.
     virtual const std::vector<Mat> * parts() const { return nullptr; }
 };
+
+inline bool a8_ws_fits(const void * ws, size_t cap, size_t need) noexcept {
+    return need == 0u || (ws != nullptr && need <= cap);
+}
+
+// True when `m` is non-A8 or `ws[cap]` covers `m.fmt->a8_workspace_bytes(m, n, false)`.
+inline bool a8_dense_ws_fits(const Mat & m, int n, const void * ws, size_t cap) {
+    return !m.fmt || !m.fmt->has_a8() || a8_ws_fits(ws, cap, m.fmt->a8_workspace_bytes(m, n, false));
+}
+
+struct A8ExpertWsNeed {
+    size_t act = 0;
+    size_t extra = 0;
+};
+
+// Required activation and extra workspace bytes for routed-expert A8 projections (`up_fmt` / `down_fmt`)
+// on `routes` (`paired`: 3-mat gate+up SwiGLU vs 2-mat up-only).
+inline A8ExpertWsNeed a8_expert_ws_need(const WeightFormat * up_fmt, const WeightFormat * down_fmt,
+                                        int in_dim, int ff_dim, const A8ExpertRoutes & routes, bool paired) {
+    A8ExpertWsNeed out{};
+    if (routes.tokens <= 0 || routes.topk <= 0) return out;
+    const int64_t a64 = int64_t(routes.tokens) * int64_t(routes.topk);
+    if (a64 > int64_t(std::numeric_limits<int>::max())) {
+        const size_t big = std::numeric_limits<size_t>::max();
+        return {big, big};
+    }
+    const int max_a = int(a64);
+    if (up_fmt && up_fmt->has_expert_a8()) {
+        out.act = std::max(out.act, up_fmt->expert_a8_act_bytes(in_dim, max_a, paired));
+        out.extra = std::max(out.extra, up_fmt->expert_a8_extra_bytes(ff_dim, in_dim, routes, paired));
+    }
+    if (down_fmt && down_fmt->has_expert_a8()) {
+        out.act = std::max(out.act, down_fmt->a8_act_bytes(ff_dim, max_a));
+        out.extra = std::max(out.extra, down_fmt->expert_a8_extra_bytes(in_dim, ff_dim, routes, false));
+    }
+    return out;
+}
 
 // Base for WeightFormat implementations with contiguous row-major storage (p + r0 * row_bytes, aux + r0 * aux_row_bytes):
 // inherits 1-row-aligned dequant_rows_h() with overflow-safe range, column-alignment, and aux-pointer validation.

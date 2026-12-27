@@ -311,6 +311,39 @@ public:
             sum += classes_[size_t(ci)]->bytes * size_t(layer_class_counts_[size_t(layer)][size_t(ci)]);
         return sum;
     }
+    struct EffectiveCoverage {
+        size_t total_bytes = 0;
+        size_t vram_bytes = 0;
+    };
+    // Express rank total/VRAM expert bytes in this tier's backing-block unit so size-class coalescing
+    // padding never overestimates attached-chunk coverage ratios.
+    EffectiveCoverage effective_coverage(size_t raw_total_bytes, size_t raw_vram_bytes) const {
+        const size_t max_sz = std::numeric_limits<size_t>::max();
+        size_t tier_unit_total_b = 0;
+        for (int l = 0; l < layers_; ++l) {
+            const size_t lb = layer_backing_bytes(l);
+            tier_unit_total_b = (lb > max_sz - tier_unit_total_b) ? max_sz : (tier_unit_total_b + lb);
+        }
+        const size_t eff_total_b = std::max(tier_unit_total_b, raw_total_bytes);
+        size_t eff_vram_b = std::min(raw_vram_bytes, eff_total_b);
+        if (eff_total_b > raw_total_bytes && raw_total_bytes > 0u) {
+            if (raw_vram_bytes >= raw_total_bytes) {
+                eff_vram_b = eff_total_b;
+            } else {
+                const double scaled = double(raw_vram_bytes) * (double(eff_total_b) / double(raw_total_bytes));
+                eff_vram_b = (scaled >= double(eff_total_b)) ? eff_total_b : size_t(scaled);
+            }
+        }
+        return {eff_total_b, eff_vram_b};
+    }
+    // True when every active layer (`layer_bytes_[l] != 0`) has at least `min_class_blocks` active blocks.
+    bool layers_viable(int min_class_blocks) const {
+        for (int l = 0; l < layers_; ++l) {
+            if (!layer_bytes_[size_t(l)]) continue;
+            if (!has_layer(l) || class_active_blocks(l) < min_class_blocks) return false;
+        }
+        return true;
+    }
     size_t expert_payload_bytes(int layer, int expert) const { return payload_bytes(layer, expert); }
     // Exact expert payload byte size of `layer` (widest slot when per-expert classes active; matches MixedExpertCache::expert_bytes).
     size_t layer_bytes(int layer) const { (void) cls(layer); return layer_bytes_[size_t(layer)]; }

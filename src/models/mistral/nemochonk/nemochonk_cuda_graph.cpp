@@ -176,13 +176,56 @@ bool NemoChonkCuda::all_local_moe_full_resident(std::vector<uint64_t> * bank_gen
     return true;
 }
 
+bool NemoChonkCuda::a8_exp_ws_fits(int mi, int n) const {
+    if (mi < 0 || size_t(mi) >= moe_a8_fmts.size()) return true;
+    const WeightFormat * u_fmt = moe_a8_fmts[size_t(mi)][0];
+    const WeightFormat * d_fmt = moe_a8_fmts[size_t(mi)][1];
+    if (!u_fmt && !d_fmt) return true;
+    // Mixed A8/non-A8 at n > 1 falls through to expert_gemm() with null scratch -> unsafe in graph capture.
+    if ((u_fmt == nullptr) != (d_fmt == nullptr) && n > 1) return false;
+    const int L = cfg.moe_latent_dim, F = moe_ff_of(mi), K = cfg.n_expert_used;
+    const A8ExpertRoutes r_flat{nullptr, nullptr, nullptr, n, K};
+    auto need = tqllm::a8_expert_ws_need(u_fmt, d_fmt, L, F, r_flat, /*paired=*/false);
+    if (n > 1 && !(dmap_gu && dmap_dn && n <= kNemoChonkCpuSmallMax && n * K <= 1024)) {
+        const int dummy = 0;
+        const A8ExpertRoutes r_grp{nullptr, &dummy, &dummy, n, K, cfg.n_expert, n};
+        const auto gn = tqllm::a8_expert_ws_need(u_fmt, d_fmt, L, F, r_grp, /*paired=*/false);
+        need.act = std::max(need.act, gn.act);
+        need.extra = std::max(need.extra, gn.extra);
+    }
+    return a8_ws_fits(a8_exp_act_ws, a8_exp_act_ws_bytes, need.act) &&
+           a8_ws_fits(a8_exp_extra_ws, a8_exp_extra_ws_bytes, need.extra);
+}
+
+bool NemoChonkCuda::layer_a8_dense_ws_fits(const NemoChonkLayer & w, int n) const {
+    for (const Mat * m : {&w.wq, &w.wk, &w.wv, &w.wo,
+                          &w.gdp_fused, &w.gdp_qkvg_fused, &w.gdp_qk_fused, &w.gdp_v_fused, &w.gdp_vg_fused,
+                          &w.gdp_ab_fused, &w.dsa_fused, &w.dsa_qkv_fused, &w.dsa_idx_fused,
+                          &w.wg, &w.w_alpha, &w.w_beta, &w.idx_wqb, &w.idx_wk, &w.idx_proj,
+                          &w.ffn_up, &w.ffn_down, &w.router, &w.latent_down, &w.latent_up,
+                          &w.moe_pre_fused, &w.shared_up, &w.shared_down}) {
+        if (!a8_dense_ws_fits(*m, n, a8_dense_ws, a8_dense_ws_bytes)) return false;
+    }
+    return true;
+}
+
+bool NemoChonkCuda::decode_graph_a8_ws_fits(int n, bool include_head) const {
+    if (include_head && !a8_dense_ws_fits(head, n, a8_dense_ws, a8_dense_ws_bytes)) return false;
+    for (const auto & w : local) {
+        if (!layer_a8_dense_ws_fits(w, n)) return false;
+        if (w.has_moe && !a8_exp_ws_fits(w.moe_idx, n)) return false;
+    }
+    return true;
+}
+
 bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, bool sample, bool save_verify,
                                          bool need_logits_on_rank0, bool client, uint32_t * next_out) {
     if (!save_verify && n != 1) return false;
     const bool eligible = nemochonk_can_graph_step(
         /*is_prefill=*/false, /*has_capture=*/false, pos, n, kNemoChonkVerifyMax,
         decode_graphs_disabled(), graph_trace_on(),
-        decode_graphs.d_pos != nullptr && decode_graphs.pinned_pos != nullptr, true);
+        decode_graphs.d_pos != nullptr && decode_graphs.pinned_pos != nullptr, true) &&
+        decode_graph_a8_ws_fits(n, (hi == cfg.n_layer) && sample);
     if (!eligible && decode_graphs.runner.plan().live_count() == 0) return false;
 
     std::vector<uint64_t> cur_gens;

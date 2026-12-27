@@ -186,10 +186,12 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
         const size_t tier_b = host_tier_enabled_in_bank && host_tier
             ? size_t(host_tier->attached_chunks()) * host_tier->chunk_bytes()
             : host_tier_plan.want_bytes;
+        const auto cov = host_tier
+            ? host_tier->effective_coverage(host_tier_total_experts_b, host_tier_vram_bank_b)
+            : HostExpertTier::EffectiveCoverage{host_tier_total_experts_b, host_tier_vram_bank_b};
         const bool true_partial =
             !host_tier ||
-            ds41_host_tier_partial_ram(tier_b, host_tier_total_experts_b,
-                                       host_tier_copy_back ? host_tier_vram_bank_b : 0u);
+            ds41_host_tier_partial_ram(tier_b, cov.total_bytes, host_tier_copy_back ? cov.vram_bytes : 0u);
         if (!true_partial) super_total = total / tp->world();
     }
 

@@ -1,4 +1,5 @@
 // HostExpertTier size-class coalescing, water-filling deficit caps, and chunk trimming tests (no GPU).
+#include "expert_bank_plan.hpp"
 #include "host_expert_tier.hpp"
 
 #include <cmath>
@@ -464,6 +465,49 @@ static void test_per_expert_sized_classes() {
     require(tqllm::host_tier_elastic_meta_chunks(40, 2, 2, kChunk, 10, layer_bytes, 1000) == 60 &&
             tqllm::host_tier_elastic_meta_chunks(40, 1, 1, kChunk, 10, layer_bytes, 1000) == 40,
             "host_tier_elastic_meta_chunks adds +50% multi-GPU headroom");
+
+    // 7) SizedSlots::mean_bytes(), LayerBankBytes::mean(), HostExpertTier::effective_coverage(), and layers_viable().
+    require(layer_sized[0]->mean_bytes() == expect_l0_b / size_t(kExp) &&
+            layer_sized[1]->mean_bytes() == expect_l1_b / size_t(kExp),
+            "SizedSlots::mean_bytes returns exact mean payload bytes across all experts");
+    {
+        const tqllm::LayerBankBytes lbb{6144u, layer_sized[0]};
+        require(lbb.mean(kExp) == layer_sized[0]->mean_bytes(),
+                "LayerBankBytes::mean delegates to SizedSlots::mean_bytes");
+        const size_t exact_total = expect_l0_b + expect_l1_b;
+        const auto cov_exact = tier.effective_coverage(exact_total, exact_total / 4u);
+        require(cov_exact.total_bytes == exact_total && cov_exact.vram_bytes == exact_total / 4u,
+                "effective_coverage preserves raw totals when tier backing equals payload sum");
+        // Simulate 10% coalescing slack: raw payload is lower than tier backing, so vram scales proportionally.
+        const size_t raw_smaller = (exact_total * 10u) / 11u;
+        const size_t raw_vram = raw_smaller / 2u;
+        const auto cov_scaled = tier.effective_coverage(raw_smaller, raw_vram);
+        require(cov_scaled.total_bytes == exact_total &&
+                cov_scaled.vram_bytes >= exact_total / 2u - 2u &&
+                cov_scaled.vram_bytes <= exact_total / 2u + 2u,
+                "effective_coverage scales VRAM bytes proportionally into tier-backing units");
+        // Edge cases: raw_vram >= raw_total clamps safely without double->size_t UB; raw_total == 0 or > backing clamps symmetrically.
+        const auto cov_clamp = tier.effective_coverage(raw_smaller, raw_smaller * 2u);
+        require(cov_clamp.total_bytes == exact_total && cov_clamp.vram_bytes == exact_total,
+                "effective_coverage clamps raw_vram >= raw_total to eff_total_b");
+        const auto cov_zero = tier.effective_coverage(0u, 1234u);
+        require(cov_zero.total_bytes == exact_total && cov_zero.vram_bytes == 1234u,
+                "effective_coverage handles raw_total == 0 without dividing by zero");
+        const auto cov_gt = tier.effective_coverage(exact_total * 2u, exact_total * 3u);
+        require(cov_gt.total_bytes == exact_total * 2u && cov_gt.vram_bytes == exact_total * 2u,
+                "effective_coverage clamps raw_vram symmetrically when raw_total > tier backing");
+        const int min_act = std::min(tier.class_active_blocks(0), tier.class_active_blocks(1));
+        require(tier.layers_viable(min_act), "layers_viable accepts attached tier at exact active-block threshold");
+        require(!tier.layers_viable(min_act + 1), "layers_viable rejects when any active layer falls below min_class_blocks");
+        // Tier with an inactive (0-byte) layer must skip layer 0 and only check active layer 1.
+        std::vector<char> sparse_buf(kChunk, 0);
+        tqllm::HostExpertTier sparse_tier(
+            2, kExp, {0u, 4096u}, nullptr, 0, [](int, int, char *) {}, 1, kChunk, 1);
+        sparse_tier.attach(0, sparse_buf.data());
+        require(sparse_tier.layers_viable(sparse_tier.class_active_blocks(1)) &&
+                !sparse_tier.layers_viable(sparse_tier.class_active_blocks(1) + 1),
+                "layers_viable skips inactive 0-byte layers and enforces active layers");
+    }
 
     // Saturated small outlier class (cnt=2, active >= 2) must not throttle class_active_blocks(layer),
     // while an unsaturated outlier class (active=1 < cnt=2) must still bound class_active_blocks safely.
