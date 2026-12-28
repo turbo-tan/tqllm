@@ -1030,9 +1030,13 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               bool(f.mtp_cache), bool(f.drafter), !f.mtp.empty(),
               int(slots_.size()), min_final_slots, c.experts,
               volta_small, options.has_mmproj, tqllm::has_mma_m16n8(),
-              keep_mtp_with_dflash) ? 1 : 0;
+              keep_mtp_with_dflash, run.self_spec) ? 1 : 0;
           if (run.split) DecodeModel::split_min(*run.split, &drop);
-          if (!drop) return;
+          if (!drop) {
+              if (options.draft_keep_mtp && f.mtp_cache && f.drafter)
+                  std::fprintf(stderr, "tqllm: --drafter auto: keeping MTP head for sampled requests (DFlash2 for greedy)\n");
+              return;
+          }
           if (warm.miss_stream && f.mtp_cache) f.mtp_cache->release_miss_stream(warm.miss_stream);
           warm.mtp_experts = nullptr;
           f.mtp_cache.reset();

@@ -355,8 +355,10 @@ bool FlashNextEngine::spec_advance() try {
         : 0;
     const bool greedy_head = head && S().temp_ <= 0.f &&
         tqllm::flashnext::split_greedy_head_ok(bool(run.split), run.head_only, run.split ? run.split->world() : 1);
-    const bool use_tree = dfl_on && dfl && head && !run.split && run.tree && dfl_tree_cfg &&
-                          !dflash_use_dcut(f_.slots >= f_.cp->config.experts) && dflash_want > 1;
+    const bool self_spec_active = run.self_spec && S().model_->loop_on() && drafts > 0;
+    const bool use_tree = tqllm::flashnext::should_use_dflash_tree(
+        dfl_on, dfl, head, bool(run.split), run.tree, dfl_tree_cfg,
+        dflash_use_dcut(f_.slots >= f_.cp->config.experts), dflash_want, self_spec_active);
     // several slots: another request's prompt may have made the banks smaller than this step's rows need (solo_drafts_held).
     // Every rank asks with the same count, so all take part in split_min
     const auto held = [&](int offered) {
@@ -374,7 +376,8 @@ bool FlashNextEngine::spec_advance() try {
             const char * s = std::getenv("TQFN_DFL_TREE_BUDGET");
             return s ? std::atoi(s) : 7;
         }();
-        const int tree_budget = std::max(1, held(std::clamp(tree_budget_cfg, 1, DecodeModel::FullStepGraphs::kMaxN - 1)));
+        const int tree_budget = std::max(1, held(tqllm::flashnext::dflash_tree_budget(
+            tree_budget_cfg, S().req_drafts_, DecodeModel::FullStepGraphs::kMaxN - 1)));
         std::vector<int> tree_toks, tree_par, tree_dep;
         // Softmax sharpness for Gumbel-coupled sampled trees: 0.5 balances depth vs sibling breadth
         // (RTX 3090 Qwen4-35B-A3B-GSQ-RCO-IQ3_S, 6 prompts x 256 tok, T=1.0 top_p=0.95 top_k=20:

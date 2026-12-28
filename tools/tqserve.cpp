@@ -205,8 +205,10 @@ void usage() {
               << tqllm::engine_options_usage()
               << "  GET /admin/slots: allocated / active limit / busy / queued; POST /admin/slots {\"slots\": k}: live parallelism (np > 1)\n"
                  "  --drafter auto|dflash2|mtp: Qwen4-35B-A3B, one user (default auto): auto loads DFlash2 (next to the model or\n"
-                 "    downloaded once) and the MTP head, greedy requests draft with DFlash2, sampled ones with MTP; dflash2 = DFlash2\n"
-                 "    only; mtp = MTP head only (same as --no-auto-draft)\n"
+                 "    downloaded once) and chooses the sampled policy after GPU sizing (full-resident Ampere+ single-slot text\n"
+                 "    servers drop MTP and use coupled DFlash2 for greedy and sampled requests; partial-resident, Volta,\n"
+                 "    --mmproj, --self-spec, or TQFN_KEEP_MTP_WITH_DFLASH=1 servers keep MTP for sampled requests); dflash2 =\n"
+                 "    DFlash2 only; mtp = MTP head only (same as --no-auto-draft)\n"
                  "  --no-auto-draft: do not attach the default drafter (= --drafter mtp)\n"
                  "  --np N: serve N requests concurrently (batched verify; drafts with -md, else one token per step); --context is split evenly across them\n"
                  "  --idle-exit-seconds N: exit cleanly after N seconds with no request in flight (0 = disabled; frees VRAM in on-demand setups)\n"
@@ -795,7 +797,7 @@ int main(int argc, char ** argv) {
                 if (auto d = tqllm::auto_drafter_path(model_path, f); !d.empty()) {
                     engine.draft_model = d;
                     engine.draft_keep_mtp = drafter_keep_mtp;
-                    std::cerr << "tqserve: drafting with DFlash2 " << d << (drafter_keep_mtp ? " for greedy requests, the MTP head for sampled ones" : "")
+                    std::cerr << "tqserve: drafting with DFlash2 " << d << (drafter_keep_mtp ? " (auto: sampled policy chosen after GPU sizing)" : "")
                               << " (--drafter auto|dflash2|mtp to change)\n";
                 }
             } else if (images && wanted(false)) {
