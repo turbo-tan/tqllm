@@ -147,6 +147,8 @@ constexpr bool v2_use_dense_wide128(int tokens, bool has_ampere_mma) noexcept {
 // Per-slot hybrid wide128/narrow32 tile split for grouped prefill (sm_80+ Ampere+):
 // full 128-col chunks and tails > 64 go to wide128 (>= 3x weight reuse), while small slots
 // or tails in [1, 64] go to 1 or 2 narrow32 tiles (4 CTAs/SM). Note: wide + narrow <= ceil(count / 32).
+constexpr size_t kV2GroupedCountsBytes = 32u;
+
 struct V2GroupedTileSplit {
     int64_t wide = 0;
     int64_t narrow = 0;

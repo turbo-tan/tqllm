@@ -28,6 +28,31 @@ void run_dense_ref32(const WeightFormat * fmt, const Mat & m, const A8Act & sh,
     }
 }
 
+__global__ void ref_clamped_relu_sqr_k(const __nv_bfloat16 * in, float * out, size_t n, float cs, bool round_f16) {
+    const size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    if (i >= n) return;
+    const float x = __bfloat162float(in[i]);
+    if (!(x > 0.0f)) {
+        out[i] = 0.0f;
+        return;
+    }
+    const float c = (cs > 0.0f) ? (cs * tanhf(x / cs)) : x;
+    const float y = c * c;
+    out[i] = round_f16 ? __half2float(__float2half(y)) : y;
+}
+
+__global__ void ref_clamped_relu_sqr_f32_k(const float * in, float * out, size_t n, float cs) {
+    const size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    if (i >= n) return;
+    const float x = in[i];
+    if (!(x > 0.0f)) {
+        out[i] = 0.0f;
+        return;
+    }
+    const float c = (cs > 0.0f) ? (cs * tanhf(x / cs)) : x;
+    out[i] = c * c;
+}
+
 } // namespace
 
 void test_wide128_dense_and_grouped_parity() {
@@ -535,6 +560,374 @@ void test_hybrid_grouped_and_smem_fallback() {
         ck(cudaDeviceSynchronize());
         check_bitwise_eq<__nv_bfloat16>(yw.get(), y32.get(), "tile-ratio Wide128 bitwise mismatch vs 32-col");
     }
+
+    // 4. Dual-end fast+gen grouped split across mixed codes:
+    //    (a) slot_layouts mixed bank across all 5 hot codes (fq3p5, fq3, fq2p5, fq4, fq2) + non-hot codes,
+    //        genuinely executing Wide128 (cold CUDA graph BEFORE eager) and Narrow32, with distinct output sentinels,
+    //    (b) paired gate+up with matching, mismatching, and mixed uniform+slot_layouts b0/b1 banks,
+    //    (c) padded uniform-stride bank (meta==nullptr, slot_layouts==nullptr) matching fq3p5 stride while
+    //        half the slots hold fq2p5/fq3/fq2 (proves device-side h.code check routes mismatches to generic),
+    //    (d) genuine Hybrid mixed-code split (all 4 kernels: wide_fast + wide_gen + narrow_fast + narrow_gen),
+    //    (e) device-side active==0 with host_counts==nullptr (verifies zero output writes and zero errors).
+    {
+        auto fill_sentinel = [](DevBuf<__nv_bfloat16> & buf, int byte_val) {
+            ck(cudaMemset(buf.p, byte_val, buf.count * sizeof(__nv_bfloat16)));
+        };
+        auto check_nonzero = [](const std::vector<__nv_bfloat16> & v, const char * msg) {
+            bool any = false;
+            for (const auto & x : v) {
+                uint16_t bits = 0;
+                std::memcpy(&bits, &x, 2);
+                if ((bits & 0x7FFFu) != 0u) { any = true; break; }
+            }
+            check(any, msg);
+        };
+
+        const int r = 256, c = 256, n_slots = 8, stride = 160;
+        std::vector<uint8_t> signs(size_t(c / 8), 0x6Du);
+        const std::array<uint8_t, 5> hot_codes = {
+            kFitqCodeFq3p5, kFitqCodeFq3, kFitqCodeFq2p5, kFitqCodeFq4, kFitqCodeFq2};
+        // Counts satisfying exact_tiles32 / 3 >= exact_tiles128 (29/3 >= 8) and exact_active / 65 >= 8 (844/65 >= 8).
+        const int cnts[n_slots] = {128, 96, 120, 72, 112, 88, 100, 128};
+        V2GroupedTileStats st_wide{};
+        int a_tot = 0;
+        for (int s = 0; s < n_slots; ++s) {
+            a_tot += cnts[s];
+            st_wide.add_slot(cnts[s], true);
+        }
+        check(v2_plan_grouped_mode(st_wide, r / 128, true) == V2GroupedMode::Wide128,
+              "mixed dual-end test counts must select Wide128");
+        std::vector<int> ch(cnts, cnts + n_slots), ah(size_t(n_slots) * stride, 0);
+        int p = 0;
+        for (int s = 0; s < n_slots; ++s)
+            for (int i = 0; i < cnts[s]; ++i) ah[size_t(s) * stride + i] = p++;
+        DevBuf<int> dc(n_slots), da(ah.size());
+        dc.put(ch); da.put(ah);
+
+        for (uint8_t hot : hot_codes) {
+            const uint8_t alt_other = (hot == kFitqCodeFq2) ? kFitqCodeFq3 : kFitqCodeFq2;
+            const uint8_t alt_other2 = (hot == kFitqCodeFq3) ? kFitqCodeFq2p5 : kFitqCodeFq3;
+            const uint8_t c0_list[n_slots] = {hot, kFitqCodeFq5, hot, alt_other, hot, kFitqCodeFq6, hot, kFitqCodeFq1p5};
+            const uint8_t c1_list[n_slots] = {hot, kFitqCodeFq5, alt_other, hot, hot, kFitqCodeFq6, alt_other2, hot};
+            std::vector<std::vector<char>> raws0(n_slots), raws1(n_slots);
+            std::vector<uint8_t> lay0(n_slots), lay1(n_slots);
+            for (int s = 0; s < n_slots; ++s) {
+                raws0[s] = make_v2_payload(c0_list[s], r, c, (s & 1) == 0, true, 8100u + uint32_t(hot * 16 + s), &signs);
+                raws1[s] = make_v2_payload(c1_list[s], r, c, (s & 2) == 0, true, 8500u + uint32_t(hot * 16 + s), &signs);
+                lay0[s] = fitq2_pack_layout(c0_list[s], (s & 1) == 0);
+                lay1[s] = fitq2_pack_layout(c1_list[s], (s & 2) == 0);
+            }
+            size_t sb0 = 0, sb1 = 0;
+            const auto bh0 = pack_padded_v2_bank(raws0, sb0);
+            const auto bh1 = pack_padded_v2_bank(raws1, sb1);
+            Mat bk0{up(bh0.data(), bh0.size()), GGML_FITQ2_EXPS, r * n_slots, c, nullptr, efmt, nullptr, uint32_t(sb0)};
+            Mat bk1{up(bh1.data(), bh1.size()), GGML_FITQ2_EXPS, r * n_slots, c, nullptr, efmt, nullptr, uint32_t(sb1)};
+            Mat bk0_gen = bk0, bk1_gen = bk1;  // slot_layouts==nullptr, sb == fq6 -> hot_code == 0 (pure generic ref)
+            bk0.slot_layouts = lay0.data();
+            bk1.slot_layouts = lay1.data();
+
+            const auto xf = make_inputs(c, a_tot, 8900u + uint32_t(hot));
+            DevBuf<float> dx(xf.size());
+            dx.put(xf);
+
+            // Check both Wide128 (host_counts != nullptr, COLD CUDA graph FIRST) and Narrow32 (host_counts == nullptr).
+            for (bool with_hc : {true, false}) {
+                A8ExpertRoutes rt{nullptr, dc.p, da.p, a_tot, 1, n_slots, stride, nullptr, 0, with_hc ? ch.data() : nullptr, nullptr};
+                DevBuf<char> ws_a(2u * efmt->a8_act_bytes(c, a_tot)), ws_b(2u * efmt->a8_act_bytes(c, a_tot));
+                DevBuf<char> ex_a(efmt->expert_a8_extra_bytes(r, c, rt, true)), ex_b(efmt->expert_a8_extra_bytes(r, c, rt, true));
+                DevBuf<__nv_bfloat16> yg_fast(size_t(a_tot) * r), yu_fast(size_t(a_tot) * r);
+                DevBuf<__nv_bfloat16> yg_gr(size_t(a_tot) * r), yu_gr(size_t(a_tot) * r);
+                DevBuf<__nv_bfloat16> yg_ref(size_t(a_tot) * r), yu_ref(size_t(a_tot) * r);
+                fill_sentinel(yg_gr, 0xAA); fill_sentinel(yu_gr, 0xAA);
+                fill_sentinel(yg_fast, 0x55); fill_sentinel(yu_fast, 0x55);
+                fill_sentinel(yg_ref, 0x33); fill_sentinel(yu_ref, 0x33);
+                run_in_cuda_graph([&](cudaStream_t gs) {
+                    efmt->expert_gateup_a8(bk0, bk1, r, dx.p, rt, {yg_gr.p}, {yu_gr.p}, true, gs, ws_a.p, {}, ex_a.p);
+                });
+                efmt->expert_gateup_a8(bk0, bk1, r, dx.p, rt, {yg_fast.p}, {yu_fast.p}, true, nullptr, ws_a.p, {}, ex_a.p);
+                efmt->expert_gateup_a8(bk0_gen, bk1_gen, r, dx.p, rt, {yg_ref.p}, {yu_ref.p}, true, nullptr, ws_b.p, {}, ex_b.p);
+                ck(cudaDeviceSynchronize());
+                const auto rg = yg_ref.get(), ru = yu_ref.get();
+                check_nonzero(rg, "mixed dual-end gate ref must be nonzero");
+                check_nonzero(ru, "mixed dual-end up ref must be nonzero");
+                check_bitwise_eq<__nv_bfloat16>(yg_fast.get(), rg, "mixed dual-end gate bitwise mismatch");
+                check_bitwise_eq<__nv_bfloat16>(yu_fast.get(), ru, "mixed dual-end up bitwise mismatch");
+                check_bitwise_eq<__nv_bfloat16>(yg_gr.get(), rg, "mixed dual-end graph gate bitwise mismatch");
+                check_bitwise_eq<__nv_bfloat16>(yu_gr.get(), ru, "mixed dual-end graph up bitwise mismatch");
+            }
+        }
+
+        // (b) Paired mixed uniform b0 (fq3p5, slot_layouts==nullptr) + slot_layouts b1 (mixed fq3p5/fq5).
+        {
+            std::vector<std::vector<char>> r0(n_slots), r1(n_slots);
+            std::vector<uint8_t> lay1(n_slots);
+            for (int s = 0; s < n_slots; ++s) {
+                r0[s] = make_v2_payload(kFitqCodeFq3p5, r, c, false, true, 9000u + uint32_t(s), &signs);
+                const uint8_t c1 = (s & 1) ? kFitqCodeFq5 : kFitqCodeFq3p5;
+                r1[s] = make_v2_payload(c1, r, c, false, true, 9040u + uint32_t(s), &signs);
+                lay1[s] = fitq2_pack_layout(c1, false);
+            }
+            size_t sb0 = 0, sb1 = 0;
+            const auto bh0 = pack_padded_v2_bank(r0, sb0);
+            const auto bh1 = pack_padded_v2_bank(r1, sb1);
+            Mat b_uni{up(bh0.data(), bh0.size()), GGML_FITQ2_EXPS, r * n_slots, c, nullptr, efmt, nullptr, uint32_t(sb0)};
+            Mat b_mix{up(bh1.data(), bh1.size()), GGML_FITQ2_EXPS, r * n_slots, c, nullptr, efmt, nullptr, uint32_t(sb1)};
+            Mat b_mix_ref = b_mix;
+            b_mix.slot_layouts = lay1.data();
+            const auto xf = make_inputs(c, a_tot, 9080u);
+            DevBuf<float> dx(xf.size());
+            dx.put(xf);
+            A8ExpertRoutes rt{nullptr, dc.p, da.p, a_tot, 1, n_slots, stride, nullptr, 0, ch.data(), nullptr};
+            DevBuf<char> ws_a(2u * efmt->a8_act_bytes(c, a_tot)), ex_a(efmt->expert_a8_extra_bytes(r, c, rt, true));
+            DevBuf<__nv_bfloat16> yg(size_t(a_tot) * r), yu(size_t(a_tot) * r), yg_r(size_t(a_tot) * r), yu_r(size_t(a_tot) * r);
+            fill_sentinel(yg, 0xAA); fill_sentinel(yu, 0xAA); fill_sentinel(yg_r, 0x55); fill_sentinel(yu_r, 0x55);
+            efmt->expert_gateup_a8(b_uni, b_mix, r, dx.p, rt, {yg.p}, {yu.p}, true, nullptr, ws_a.p, {}, ex_a.p);
+            efmt->expert_gateup_a8(b_uni, b_mix_ref, r, dx.p, rt, {yg_r.p}, {yu_r.p}, true, nullptr, ws_a.p, {}, ex_a.p);
+            ck(cudaDeviceSynchronize());
+            check_bitwise_eq<__nv_bfloat16>(yg.get(), yg_r.get(), "paired uniform+slot_layouts gate mismatch");
+            check_bitwise_eq<__nv_bfloat16>(yu.get(), yu_r.get(), "paired uniform+slot_layouts up mismatch");
+        }
+
+        // (c) Padded uniform-stride bank whose stride equals fq3p5 (match_uniform hits!), while half the slots
+        //     actually hold fq2p5 / fq3 / fq2 padded to fq3p5's slot_bytes (slot_layouts == nullptr).
+        {
+            const uint8_t pad_codes[n_slots] = {kFitqCodeFq3p5, kFitqCodeFq2p5, kFitqCodeFq3, kFitqCodeFq3p5,
+                                                kFitqCodeFq2, kFitqCodeFq3p5, kFitqCodeFq2p5, kFitqCodeFq3p5};
+            std::vector<std::vector<char>> raws_p(n_slots);
+            for (int s = 0; s < n_slots; ++s)
+                raws_p[s] = make_v2_payload(pad_codes[s], r, c, false, true, 9100u + uint32_t(s), &signs);
+            size_t sb_p = 0;
+            const auto bh_p = pack_padded_v2_bank(raws_p, sb_p);
+            check(sb_p == fitq2_layout_slot_bytes(r, c, fitq2_pack_layout(kFitqCodeFq3p5, false)),
+                  "padded mixed bank stride matches fq3p5 uniform stride");
+            Mat bk_pad{up(bh_p.data(), bh_p.size()), GGML_FITQ2_EXPS, r * n_slots, c, nullptr, efmt, nullptr, uint32_t(sb_p)};
+            // Reference bank with slot_layouts pointing at non-hot fq6 -> forces hot_code==0 (pure generic path).
+            std::vector<uint8_t> lay_none(n_slots, fitq2_pack_layout(kFitqCodeFq6, false));
+            Mat bk_ref = bk_pad;
+            bk_ref.slot_layouts = lay_none.data();
+
+            const int cnts_p[n_slots] = {128, 70, 68, 128, 75, 66, 90, 128};
+            V2GroupedTileStats st_p{};
+            int a_p = 0;
+            for (int s = 0; s < n_slots; ++s) { a_p += cnts_p[s]; st_p.add_slot(cnts_p[s], true); }
+            check(v2_plan_grouped_mode(st_p, r / 128, true) == V2GroupedMode::Wide128,
+                  "padded uniform-stride test counts must select Wide128");
+            std::vector<int> ch_p(cnts_p, cnts_p + n_slots), ah_p(size_t(n_slots) * stride, 0);
+            int pp = 0;
+            for (int s = 0; s < n_slots; ++s)
+                for (int i = 0; i < cnts_p[s]; ++i) ah_p[size_t(s) * stride + i] = pp++;
+            const auto xf_p = make_inputs(c, a_p, 9200u);
+            DevBuf<float> dx_p(xf_p.size());
+            dx_p.put(xf_p);
+            DevBuf<int> dc_p(n_slots), da_p(ah_p.size());
+            dc_p.put(ch_p); da_p.put(ah_p);
+            A8ExpertRoutes rt_p{nullptr, dc_p.p, da_p.p, a_p, 1, n_slots, stride, nullptr, 0, ch_p.data(), nullptr};
+            DevBuf<char> ws_p(efmt->a8_act_bytes(c, a_p)), ex_p(efmt->expert_a8_extra_bytes(r, c, rt_p, false));
+            DevBuf<__nv_bfloat16> y_pad(size_t(a_p) * r), y_ref(size_t(a_p) * r);
+            fill_sentinel(y_pad, 0xAA); fill_sentinel(y_ref, 0x55);
+            efmt->expert_gateup_a8({}, bk_pad, r, dx_p.p, rt_p, {}, {y_pad.p}, true, nullptr, ws_p.p, {}, ex_p.p);
+            efmt->expert_gateup_a8({}, bk_ref, r, dx_p.p, rt_p, {}, {y_ref.p}, true, nullptr, ws_p.p, {}, ex_p.p);
+            ck(cudaDeviceSynchronize());
+            check_bitwise_eq<__nv_bfloat16>(y_pad.get(), y_ref.get(), "padded uniform-stride mixed-code bitwise mismatch");
+        }
+
+        // (d) Dedicated Hybrid mixed-code split exercising ALL 4 kernels (wide_fast + wide_gen + narrow_fast + narrow_gen).
+        {
+            const int rh = 1024, ch_dim = 128, n_sh = 128, str_h = 160;
+            std::vector<uint8_t> hsigns(size_t(ch_dim / 8), 0x5Au);
+            std::vector<std::vector<char>> raws_h(n_sh);
+            std::vector<uint8_t> lay_h(n_sh);
+            std::vector<int> cnts_h(n_sh);
+            V2GroupedTileStats st_h{};
+            int a_h = 0;
+            for (int s = 0; s < n_sh; ++s) {
+                const uint8_t cd = (s & 1) ? kFitqCodeFq5 : kFitqCodeFq3p5;
+                raws_h[s] = make_v2_payload(cd, rh, ch_dim, (s & 2) == 0, true, 9250u + uint32_t(s), &hsigns);
+                lay_h[s] = fitq2_pack_layout(cd, (s & 2) == 0);
+                cnts_h[s] = (s < 64) ? (132 + (s & 15)) : (12 + (s & 15));  // 64 wide+narrow tails + 64 narrow-only
+                a_h += cnts_h[s];
+                st_h.add_slot(cnts_h[s], true);
+            }
+            check(v2_plan_grouped_mode(st_h, rh / 128, true) == V2GroupedMode::Hybrid,
+                  "dedicated Hybrid mixed-code fixture must select Hybrid");
+            size_t sb_h = 0;
+            const auto bh_h = pack_padded_v2_bank(raws_h, sb_h);
+            Mat bk_hyb{up(bh_h.data(), bh_h.size()), GGML_FITQ2_EXPS, rh * n_sh, ch_dim, nullptr, efmt, nullptr, uint32_t(sb_h)};
+            Mat bk_hyb_ref = bk_hyb;  // slot_layouts==nullptr, sb==fq5 -> hot_code==0 (pure generic)
+            bk_hyb.slot_layouts = lay_h.data();
+            const Mat sd_h = efmt->load_a8_input(raws_h[0], ch_dim, up, nullptr);
+
+            std::vector<int> ah_h(size_t(n_sh) * str_h, 0);
+            int ph = 0;
+            for (int s = 0; s < n_sh; ++s)
+                for (int i = 0; i < cnts_h[s]; ++i) ah_h[size_t(s) * str_h + i] = ph++;
+            const auto xf_h = make_inputs(ch_dim, a_h, 9300u);
+            DevBuf<float> dx_h(xf_h.size());
+            dx_h.put(xf_h);
+            DevBuf<char> dsh_h(efmt->a8_act_bytes(ch_dim, a_h));
+            const A8Act sh_h = efmt->a8_act_view(dsh_h.p, ch_dim, a_h);
+            efmt->act_a8(sd_h, dx_h.p, a_h, ch_dim, sh_h, nullptr);
+            DevBuf<int> dc_h(n_sh), da_h(ah_h.size());
+            dc_h.put(cnts_h); da_h.put(ah_h);
+            A8ExpertRoutes rt_h{nullptr, dc_h.p, da_h.p, a_h, 1, n_sh, str_h, nullptr, 0, cnts_h.data(), nullptr};
+            DevBuf<char> ex_h(efmt->expert_a8_extra_bytes(rh, ch_dim, rt_h, false));
+            DevBuf<__nv_bfloat16> y_h(size_t(a_h) * rh), y_h_ref(size_t(a_h) * rh);
+            fill_sentinel(y_h, 0xAA); fill_sentinel(y_h_ref, 0x55);
+            efmt->expert_gateup_a8({}, bk_hyb, rh, nullptr, rt_h, {}, {y_h.p}, true, nullptr, nullptr, sh_h, ex_h.p);
+            efmt->expert_gateup_a8({}, bk_hyb_ref, rh, nullptr, rt_h, {}, {y_h_ref.p}, true, nullptr, nullptr, sh_h, ex_h.p);
+            ck(cudaDeviceSynchronize());
+            const auto h_ref = y_h_ref.get();
+            check_nonzero(h_ref, "Hybrid mixed-code ref must be nonzero");
+            check_bitwise_eq<__nv_bfloat16>(y_h.get(), h_ref, "Hybrid 4-kernel mixed-code bitwise mismatch");
+        }
+
+        // (e) Device-side active==0 with host_counts==nullptr: zero output writes, zero CUDA errors.
+        {
+            const auto raw0 = make_v2_payload(kFitqCodeFq3p5, r, c, false, true, 9350u, &signs);
+            std::vector<char> bh0(size_t(n_slots) * raw0.size());
+            for (int s = 0; s < n_slots; ++s) std::memcpy(bh0.data() + size_t(s) * raw0.size(), raw0.data(), raw0.size());
+            Mat bk0{up(bh0.data(), bh0.size()), GGML_FITQ2_EXPS, r * n_slots, c, nullptr, efmt, nullptr, uint32_t(raw0.size())};
+            std::vector<int> zc(n_slots, 0), za(size_t(n_slots) * 8u, 0);
+            DevBuf<int> dzc(n_slots), dza(za.size());
+            dzc.put(zc); dza.put(za);
+            DevBuf<float> dx_z(size_t(8) * c);
+            A8ExpertRoutes rt_z{nullptr, dzc.p, dza.p, 8, 1, n_slots, 8, nullptr, 0, nullptr, nullptr};
+            DevBuf<char> ws_z(efmt->a8_act_bytes(c, 8)), ex_z(efmt->expert_a8_extra_bytes(r, c, rt_z, false));
+            DevBuf<__nv_bfloat16> y_z(size_t(8) * r);
+            fill_sentinel(y_z, 0xA5);
+            efmt->expert_gateup_a8({}, bk0, r, dx_z.p, rt_z, {}, {y_z.p}, true, nullptr, ws_z.p, {}, ex_z.p);
+            ck(cudaDeviceSynchronize());
+            const auto got_z = y_z.get();
+            for (const auto & v : got_z) {
+                uint16_t bits = 0;
+                std::memcpy(&bits, &v, 2);
+                check(bits == 0xA5A5u, "device-side active==0 must not touch output sentinel");
+            }
+        }
+    }
+
+    // 5. Bit-exact clamped-ReLU^2 pow2 fast-path vs GPU IEEE-754 division across all edge scales & inputs,
+    //    covering BOTH expert_down_a8_bf16_clamped_relu_sqr (F16 round) and dense project_a8_clamped_relu_sqr.
+    {
+        const int r = 128, c = 256, n_tok = 5;
+        const auto raw = make_v2_payload(kFitqCodeFq3p5, r, c, false, true, 9400u);
+        const Mat bk{up(raw.data(), raw.size()), GGML_FITQ2_EXPS, r, c, nullptr, efmt, nullptr, uint32_t(raw.size())};
+        const auto f_ref_mat = weight_format(GGML_FITQ2_FQ3P5);
+        const Mat dm = f_ref_mat->load(make_v2_payload(kFitqCodeFq3p5, r, c, false, false, 9400u), r, c, up, nullptr);
+
+        // Token 0: all negative/zero (!__any_sync skip); Token 1: sparse positive/negative mix;
+        // Token 2: finite edge inputs (+/-0, 2^-126, 2^-130, 0.5, 16, 1e3); Token 3: dense realistic;
+        // Token 4: non-finite edge inputs (-Inf, +Inf, NaN, 1e4f) isolated so Token 2 is never NaN-poisoned.
+        std::vector<__nv_bfloat16> x_bf(size_t(n_tok) * c, __float2bfloat16(-2.5f));
+        for (int i = 0; i < c; ++i) {
+            x_bf[size_t(0) * c + i] = (i & 1) ? __float2bfloat16(-0.0f) : __float2bfloat16(-float(i + 1) * 0.25f);
+            x_bf[size_t(1) * c + i] = __float2bfloat16((i % 5 == 0) ? float(i + 1) * 0.125f : -float(i) * 0.05f);
+            x_bf[size_t(3) * c + i] = __float2bfloat16(std::sin(float(i) * 0.37f) * 20.0f);
+        }
+        x_bf[size_t(2) * c + 0] = __float2bfloat16(-0.0f);
+        x_bf[size_t(2) * c + 1] = __float2bfloat16(+0.0f);
+        x_bf[size_t(2) * c + 2] = __float2bfloat16(std::ldexp(1.0f, -126));
+        x_bf[size_t(2) * c + 3] = __float2bfloat16(std::ldexp(1.0f, -130));
+        x_bf[size_t(2) * c + 4] = __float2bfloat16(0.5f);
+        x_bf[size_t(2) * c + 5] = __float2bfloat16(16.0f);
+        x_bf[size_t(2) * c + 6] = __float2bfloat16(1e3f);
+        x_bf[size_t(4) * c + 0] = __float2bfloat16(-std::numeric_limits<float>::infinity());
+        x_bf[size_t(4) * c + 1] = __float2bfloat16(std::numeric_limits<float>::quiet_NaN());
+        x_bf[size_t(4) * c + 2] = __float2bfloat16(1e4f);
+        x_bf[size_t(4) * c + 3] = __float2bfloat16(std::numeric_limits<float>::infinity());
+
+        std::vector<float> x_f32(x_bf.size());
+        for (size_t i = 0; i < x_bf.size(); ++i) x_f32[i] = __bfloat162float(x_bf[i]);
+
+        DevBuf<__nv_bfloat16> dx_bf(x_bf.size()), dy_exp(size_t(n_tok) * r), dy_ref(size_t(n_tok) * r);
+        DevBuf<__nv_bfloat16> dy_dense(size_t(n_tok) * r), dy_dense_ref(size_t(n_tok) * r);
+        DevBuf<float> dx_f32(x_f32.size()), dx_ref(x_bf.size());
+        dx_bf.put(x_bf);
+        dx_f32.put(x_f32);
+        const std::vector<int> ch{n_tok}, ah{0, 1, 2, 3, 4};
+        DevBuf<int> dc(1), da(n_tok);
+        dc.put(ch); da.put(ah);
+        A8ExpertRoutes rt{nullptr, dc.p, da.p, n_tok, 1, 1, n_tok, nullptr, 0, ch.data(), nullptr};
+        DevBuf<char> ws_e(efmt->a8_act_bytes(c, n_tok)), ex_e(efmt->expert_a8_extra_bytes(r, c, rt, false));
+
+        const float scales[] = {
+            16.0f, 8.0f, 1.0f, 0.25f, std::ldexp(1.0f, -6), std::ldexp(1.0f, -60),
+            std::ldexp(1.0f, -125), std::ldexp(1.0f, -126), std::ldexp(1.0f, -130),
+            std::ldexp(1.0f, 126), std::ldexp(1.0f, 127), 7.0f, 0.0f, -4.0f,
+            std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN(),
+        };
+        const int ref_blocks = int((x_bf.size() + 255u) / 256u);
+        for (float cs : scales) {
+            ref_clamped_relu_sqr_k<<<ref_blocks, 256>>>(dx_bf.p, dx_ref.p, x_bf.size(), cs, /*round_f16=*/true);
+            check(efmt->expert_down_a8_bf16_clamped_relu_sqr(bk, r, dx_bf.p, cs, rt, {dy_exp.p}, true, nullptr, ws_e.p, ex_e.p),
+                  "expert_down_a8_bf16_clamped_relu_sqr returned true");
+            f_ref_mat->project_a8(dm, dx_ref.p, dy_ref.p, A8OutMode::BF16, n_tok, nullptr);
+
+            ref_clamped_relu_sqr_f32_k<<<ref_blocks, 256>>>(dx_f32.p, dx_ref.p, x_f32.size(), cs);
+            check(f_ref_mat->project_a8_clamped_relu_sqr(dm, dx_f32.p, dy_dense.p, A8OutMode::BF16, n_tok, cs, nullptr),
+                  "dense project_a8_clamped_relu_sqr returned true");
+            f_ref_mat->project_a8(dm, dx_ref.p, dy_dense_ref.p, A8OutMode::BF16, n_tok, nullptr);
+            ck(cudaDeviceSynchronize());
+
+            auto verify_pair = [&](const std::vector<__nv_bfloat16> & got,
+                                   const std::vector<__nv_bfloat16> & ref, const char * tag) {
+                // Tokens 0..3 are strictly finite inputs -> 100% bitwise equality via check_bitwise_eq.
+                const std::vector<__nv_bfloat16> got_fin(got.begin(), got.begin() + ptrdiff_t(4 * r));
+                const std::vector<__nv_bfloat16> ref_fin(ref.begin(), ref.begin() + ptrdiff_t(4 * r));
+                check_bitwise_eq<__nv_bfloat16>(got_fin, ref_fin, tag);
+                if (std::isfinite(cs) && cs == 16.0f) {
+                    bool nz = false;
+                    for (int j = 0; j < r; ++j) {
+                        uint16_t bits = 0;
+                        std::memcpy(&bits, &got[size_t(3) * r + size_t(j)], 2);
+                        if ((bits & 0x7FFFu) != 0u) { nz = true; break; }
+                    }
+                    check(nz, "clamped_relu_sqr finite positive token 3 must be nonzero");
+                }
+                // Token 4 (+Inf/-Inf/NaN): exact bitwise match on finite/Inf and NaN-for-NaN parity.
+                for (int j = 0; j < r; ++j) {
+                    const size_t idx = size_t(4) * r + size_t(j);
+                    const float gf = __bfloat162float(got[idx]), rf = __bfloat162float(ref[idx]);
+                    if (std::isnan(rf)) {
+                        check(std::isnan(gf), "clamped_relu_sqr token 4 NaN parity");
+                    } else {
+                        uint16_t a = 0, b = 0;
+                        std::memcpy(&a, &got[idx], 2);
+                        std::memcpy(&b, &ref[idx], 2);
+                        check(a == b, "clamped_relu_sqr token 4 finite/Inf bitwise parity");
+                    }
+                }
+            };
+            verify_pair(dy_exp.get(), dy_ref.get(), "expert clamped_relu_sqr finite tokens 0..3 bitwise mismatch");
+            verify_pair(dy_dense.get(), dy_dense_ref.get(), "dense clamped_relu_sqr finite tokens 0..3 bitwise mismatch");
+        }
+    }
+}
+
+__global__ void ref_clamped_relu_sqr_k(const __nv_bfloat16 * in, float * out, size_t n, float cs, bool round_f16) {
+    const size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    if (i >= n) return;
+    const float x = __bfloat162float(in[i]);
+    if (!(x > 0.0f)) {
+        out[i] = 0.0f;
+        return;
+    }
+    const float c = (cs > 0.0f) ? (cs * tanhf(x / cs)) : x;
+    const float y = c * c;
+    out[i] = round_f16 ? __half2float(__float2half(y)) : y;
+}
+
+__global__ void ref_clamped_relu_sqr_f32_k(const float * in, float * out, size_t n, float cs) {
+    const size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    if (i >= n) return;
+    const float x = in[i];
+    if (!(x > 0.0f)) {
+        out[i] = 0.0f;
+        return;
+    }
+    const float c = (cs > 0.0f) ? (cs * tanhf(x / cs)) : x;
+    out[i] = c * c;
 }
 
 } // namespace fitq2_test

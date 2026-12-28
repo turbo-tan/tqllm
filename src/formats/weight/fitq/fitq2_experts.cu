@@ -25,15 +25,15 @@ struct V2BankRef {
     bool allow_smaller;
 };
 
+__device__ __forceinline__ V2BankRef v2_bank_ref(const Mat & b) {
+    return {static_cast<const char *>(b.p), static_cast<const uint64_t *>(b.meta),
+            b.layout, b.cols, b.meta != nullptr || b.slot_layouts != nullptr};
+}
+
+// Keep the ternary on V2BankRef values (never `v2_bank_ref(proj ? b1 : b0)`): selecting a `const Mat &`
+// at runtime forces NVCC to spill both 72 B kernel params into 144 B of local stack memory.
 __device__ __forceinline__ V2BankRef pick_v2_bank(const Mat & b0, const Mat & b1, int proj) {
-    const Mat & m = proj ? b1 : b0;
-    return V2BankRef{
-        static_cast<const char *>(m.p),
-        static_cast<const uint64_t *>(m.meta),
-        m.layout,
-        m.cols,
-        m.meta != nullptr || m.slot_layouts != nullptr,
-    };
+    return proj ? v2_bank_ref(b1) : v2_bank_ref(b0);
 }
 
 __device__ __forceinline__ const FitqSlot & v2_slot_header(V2BankRef bank, int slot) {
@@ -70,11 +70,12 @@ __device__ __forceinline__ void v2_check_slot(const FitqSlot & h, int rows, int 
     if (__shfl_sync(0xffffffffu, bad, 0)) __trap();
 }
 
-__device__ __forceinline__ Mat v2_checked_slot_matrix(
+template<bool Check = false>
+__device__ __forceinline__ Mat v2_slot_matrix(
     const Mat & b0, const Mat & b1, int proj, int slot, int rows, const FitqSlot *& h_out) {
     const V2BankRef bank = pick_v2_bank(b0, b1, proj);
     const auto & h = v2_slot_header(bank, slot);
-    v2_check_slot(h, rows, bank.cols, bank.layout, bank.allow_smaller);
+    if constexpr (Check) v2_check_slot(h, rows, bank.cols, bank.layout, bank.allow_smaller);
     h_out = &h;
     Mat m;
     m.p = reinterpret_cast<const char *>(&h) + fitq_stream_offset(h, false);
@@ -84,12 +85,22 @@ __device__ __forceinline__ Mat v2_checked_slot_matrix(
     return m;
 }
 
+template<int FixedCode>
+__device__ __forceinline__ int v2_dual_tile_pos(int tile_idx, int tile_limit) {
+    return (FixedCode >= 0) ? tile_idx : (tile_limit - 1 - tile_idx);
+}
+
 struct alignas(16) V2GroupedCounts {
-    int wide;
+    int wide_fast;
+    int wide_gen;
+    int wide_total;
     int active;
-    int narrow;
+    int narrow_fast;
+    int narrow_gen;
+    int narrow_total;
+    int pad;
 };
-static_assert(sizeof(V2GroupedCounts) == 16u && alignof(V2GroupedCounts) == 16u);
+static_assert(sizeof(V2GroupedCounts) == kV2GroupedCountsBytes && alignof(V2GroupedCounts) == 16u);
 
 constexpr size_t v2_grouped_assign_offset(int mt) { return sizeof(V2GroupedCounts) + size_t(mt) * sizeof(int4); }
 
@@ -154,7 +165,10 @@ __device__ __forceinline__ int v2_claim_range(int * counter, int delta, int limi
 }
 
 // Warp-parallel tile & active-assignment builder: 4 warps/CTA = 1 warp/slot, 32-lane coalesced copies.
+// Validates each active slot's header once (for b0 and optional b1) and partitions tiles into forward
+// [0..*_fast) slots matching `hot_code` and backward [max_* - *_gen..max_*) slots for generic fallback.
 __global__ void __launch_bounds__(128) fitq2_build_tiles_k(
+    Mat b0_mat, Mat b1_mat, int rows, uint8_t hot_code,
     A8ExpertRoutes routes, int4 * tiles_wide, int4 * tiles_narrow, V2GroupedCounts * counts_dev,
     int2 * active_assigns, int max_wide, int max_narrow, int max_active, V2GroupedMode mode) {
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
@@ -163,6 +177,17 @@ __global__ void __launch_bounds__(128) fitq2_build_tiles_k(
     const int slot = int(slot64);
     const int n = min(routes.counts[slot], routes.list_stride);
     if (n <= 0) return;
+
+    const V2BankRef bank0 = v2_bank_ref(b0_mat);
+    const auto & h0 = v2_slot_header(bank0, slot);
+    v2_check_slot(h0, rows, bank0.cols, bank0.layout, bank0.allow_smaller);
+    bool is_hot = (hot_code != 0u) && (h0.code == hot_code);
+    if (b1_mat.p) {
+        const V2BankRef bank1 = v2_bank_ref(b1_mat);
+        const auto & h1 = v2_slot_header(bank1, slot);
+        v2_check_slot(h1, rows, bank1.cols, bank1.layout, bank1.allow_smaller);
+        is_hot = is_hot && (h1.code == hot_code);
+    }
 
     int nw = 0, nn = 0;
     if (mode == V2GroupedMode::Hybrid) {
@@ -177,8 +202,10 @@ __global__ void __launch_bounds__(128) fitq2_build_tiles_k(
 
     int base_w = 0, base_n = 0, base_a = 0;
     if (lane == 0u) {
-        base_w = v2_claim_range(&counts_dev->wide, nw, max_wide);
-        base_n = v2_claim_range(&counts_dev->narrow, nn, max_narrow);
+        (void)v2_claim_range(&counts_dev->wide_total, nw, max_wide);
+        (void)v2_claim_range(&counts_dev->narrow_total, nn, max_narrow);
+        base_w = v2_claim_range(is_hot ? &counts_dev->wide_fast : &counts_dev->wide_gen, nw, max_wide);
+        base_n = v2_claim_range(is_hot ? &counts_dev->narrow_fast : &counts_dev->narrow_gen, nn, max_narrow);
         if (active_assigns) base_a = v2_claim_range(&counts_dev->active, n, max_active);
     }
     base_w = __shfl_sync(0xffffffffu, base_w, 0);
@@ -191,16 +218,19 @@ __global__ void __launch_bounds__(128) fitq2_build_tiles_k(
     }
     for (uint32_t i = lane; i < uint32_t(nw); i += 32u) {
         const int off = int(i << 7);
-        tiles_wide[uint32_t(base_w) + i] = make_int4(slot, off, base_a + off, 0);
+        const uint32_t pos = is_hot ? (uint32_t(base_w) + i) : (uint32_t(max_wide - 1) - (uint32_t(base_w) + i));
+        tiles_wide[pos] = make_int4(slot, off, base_a + off, 0);
     }
     const int narrow_base = (mode == V2GroupedMode::Hybrid) ? ((n >> 7) << 7) : 0;
     for (uint32_t i = lane; i < uint32_t(nn); i += 32u) {
         const int off = narrow_base + int(i << 5);
-        tiles_narrow[uint32_t(base_n) + i] = make_int4(slot, off, base_a + off, 0);
+        const uint32_t pos = is_hot ? (uint32_t(base_n) + i) : (uint32_t(max_narrow - 1) - (uint32_t(base_n) + i));
+        tiles_narrow[pos] = make_int4(slot, off, base_a + off, 0);
     }
 }
 
 // Block-128 activation for routed experts: 4 warps/CTA = 512 cols/CTA, zero shared memory.
+// Grouped mode (`active_assigns != nullptr`) already validated every active slot in fitq2_build_tiles_k.
 template<class T, V2PreAct PreAct = V2PreAct::None>
 __global__ void __launch_bounds__(128) fitq2_expert_act_k(
     Mat b0, Mat b1, int rows, const T * __restrict__ input, A8ExpertRoutes routes,
@@ -222,7 +252,7 @@ __global__ void __launch_bounds__(128) fitq2_expert_act_k(
     }
     const V2BankRef bank = pick_v2_bank(b0, b1, int(blockIdx.z));
     const auto & h = v2_slot_header(bank, slot);
-    v2_check_slot(h, rows, bank.cols, bank.layout, bank.allow_smaller);
+    if (!active_assigns) v2_check_slot(h, rows, bank.cols, bank.layout, bank.allow_smaller);
     const int row = per_assignment ? assignment : assignment / routes.topk;
     v2_activate_block128<T, PreAct>(input + size_t(row) * size_t(bank.cols), b, nb, in_signs(h),
                                     blockIdx.z ? act1 : act0, idx, int(threadIdx.x) & 31, clamp_scale);
@@ -489,7 +519,7 @@ __global__ void __launch_bounds__(128) fitq2_expert_epilogue_decode_k(
 
     const int proj = int(blockIdx.z);
     const FitqSlot * hp = nullptr;
-    const auto m = v2_checked_slot_matrix(b0_mat, b1_mat, proj, slot, rows, hp);
+    const auto m = v2_slot_matrix<true>(b0_mat, b1_mat, proj, slot, rows, hp);
     void * out_values = proj ? out1.values : out0.values;
 
     const int lane = int(threadIdx.x) & 31;
@@ -536,23 +566,25 @@ __device__ __forceinline__ void v2_fill_grouped_tile(
 }
 
 // ---- Grouped prefill path (routes.counts != nullptr, compact 32-column tiles) ----
-// 256 threads (8 warps) = 128 output rows; __launch_bounds__(256, 3) keeps <= 80 regs/thread for
-// 3 CTAs/SM (50% occupancy on sm_86; narrow32 fallback uses 8 B stack on sm_86 while decode/dedup/wide128 use 0 B).
+// FixedCode >= 0: forward-indexed tiles [0..tile_count) using compile-time WarpTileDecoder<FixedCode>.
+// FixedCode < 0: backward-indexed tiles [tile_limit - tile_count..tile_limit) using V2RuntimeTileDecoder.
+// Slot headers are validated once per active slot in fitq2_build_tiles_k before launch.
+template<int FixedCode>
 __global__ void __launch_bounds__(256, 3) fitq2_expert_prefill_k(
     Mat b0_mat, Mat b1_mat, int rows, A8ExpertRoutes routes,
-    const int4 * __restrict__ tiles, const int * __restrict__ tile_count,
+    const int4 * __restrict__ tiles, const int * __restrict__ tile_count, int tile_limit,
     A8Act act0, A8Act act1, A8ExpertOutput out0, A8ExpertOutput out1, bool bf16, bool shared) {
     const int tile_idx = int(blockIdx.x);
     if (tile_idx >= *tile_count) return;
-    const int4 tile = tiles[tile_idx];
+    const int pos = v2_dual_tile_pos<FixedCode>(tile_idx, tile_limit);
+    const int4 tile = tiles[pos];
     const int slot = tile.x, first = tile.y, act_base = tile.z;
     const int count = min(kV2ExpertTile, min(routes.counts[slot], routes.list_stride) - first);
     if (count <= 0) return;
 
     const int proj = int(blockIdx.z);
     const FitqSlot * hp = nullptr;
-    const auto m = v2_checked_slot_matrix(b0_mat, b1_mat, proj, slot, rows, hp);
-    const uint8_t code = hp->code;
+    const auto m = v2_slot_matrix(b0_mat, b1_mat, proj, slot, rows, hp);
     const A8Act act = proj ? act1 : act0;
 
     __shared__ int assignments[kV2ExpertTile], inputs[kV2ExpertTile];
@@ -566,12 +598,18 @@ __global__ void __launch_bounds__(256, 3) fitq2_expert_prefill_k(
     const V2ArrayRowMap map_in{inputs};
 
     float acc[kV2ExpertTile / 8][4] = {};
-    v2_mma32_smem_loop_rt(code, m, act, map_in, count, rb, warp, lane, smem, acc);
+    if constexpr (FixedCode >= 0) {
+        v2_mma32_smem_loop<FixedCode>(m, act, map_in, count, rb, warp, lane, smem, acc);
+    } else {
+        v2_mma32_smem_loop_rt(hp->code, m, act, map_in, count, rb, warp, lane, smem, acc);
+    }
     v2_transpose_acc32_to_smem(acc, count, warp, lane, smem);
 
     // Deliberately rematerialize epilogue pointers after the MMA loop so hp/sc_base/out stay dead across it (REG<=80).
     const int ep_proj = int(blockIdx.z);
-    const auto & h = v2_slot_header(pick_v2_bank(b0_mat, b1_mat, ep_proj), tiles[int(blockIdx.x)].x);
+    const int ep_pos = v2_dual_tile_pos<FixedCode>(int(blockIdx.x), tile_limit);
+    const int ep_slot = reinterpret_cast<const volatile int *>(tiles + ep_pos)[0];
+    const auto & h = v2_slot_header(pick_v2_bank(b0_mat, b1_mat, ep_proj), ep_slot);
     void * out_values = ep_proj ? out1.values : out0.values;
     const auto * sc_base = reinterpret_cast<const float *>(in_signs(h) + h.sign_bytes);
     const bool has_rot_out = h.rot_out_log2 != 0u;
@@ -592,12 +630,15 @@ __global__ void __launch_bounds__(256, 3) fitq2_expert_prefill_k(
 }
 
 // Wide 2-stage pipelined 128-column grouped prefill kernel (512 threads = 16 warps, 67 KiB dynamic SMEM, sm_80+).
+// FixedCode >= 0 uses compile-time WarpTileDecoder<FixedCode> (4-way upfront load_raw MLP, #pragma unroll, STACK:0);
+// FixedCode < 0 uses runtime V2RuntimeTileDecoder for remaining mixed-code tiles.
+template<int FixedCode>
 __global__ void __launch_bounds__(512, 1) fitq2_expert_prefill128_k(
     Mat b0_mat, Mat b1_mat, int rows, A8ExpertRoutes routes,
-    const int4 * __restrict__ tiles, const int * __restrict__ tile_count,
+    const int4 * __restrict__ tiles, const int * __restrict__ tile_count, int tile_limit,
     A8Act act0, A8Act act1, A8ExpertOutput out0, A8ExpertOutput out1, bool bf16, bool shared) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800 || TQLLM_SM70_PATH
-    (void)b0_mat; (void)b1_mat; (void)rows; (void)routes; (void)tiles; (void)tile_count;
+    (void)b0_mat; (void)b1_mat; (void)rows; (void)routes; (void)tiles; (void)tile_count; (void)tile_limit;
     (void)act0; (void)act1; (void)out0; (void)out1; (void)bf16; (void)shared;
     tqllm_dev::sm70::no_tensor_mma();
 #else
@@ -605,19 +646,19 @@ __global__ void __launch_bounds__(512, 1) fitq2_expert_prefill128_k(
     auto & xsmem = *reinterpret_cast<V2ExpertPrefill128Smem *>(dyn_smem);
     const int tile_idx = int(blockIdx.x);
     if (tile_idx >= *tile_count) return;
-    const int4 tile = tiles[tile_idx];
+    const int pos = v2_dual_tile_pos<FixedCode>(tile_idx, tile_limit);
+    const int4 tile = tiles[pos];
     const int slot = tile.x, first = tile.y, act_base = tile.z;
     const int count = min(kV2Prefill128Cols, min(routes.counts[slot], routes.list_stride) - first);
     if (count <= 0) return;
 
-    const int proj = int(blockIdx.z);
-    const FitqSlot * hp = nullptr;
-    const auto m = v2_checked_slot_matrix(b0_mat, b1_mat, proj, slot, rows, hp);
-    const uint8_t code = hp->code;
-    const A8Act act = proj ? act1 : act0;
-
     v2_fill_grouped_tile<kV2Prefill128Cols>(routes, slot, first, act_base, count, shared,
                                             xsmem.assignments, xsmem.inputs);
+
+    const int proj = int(blockIdx.z);
+    const FitqSlot * hp = nullptr;
+    const auto m = v2_slot_matrix(b0_mat, b1_mat, proj, slot, rows, hp);
+    const A8Act act = proj ? act1 : act0;
 
     const int row0 = int(blockIdx.y) * kV2RowTile;
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
@@ -625,10 +666,16 @@ __global__ void __launch_bounds__(512, 1) fitq2_expert_prefill128_k(
     const V2ArrayRowMap map_in{xsmem.inputs};
 
     float acc[2][4][4] = {};
-    v2_mma128_smem_loop_rt(code, m, act, map_in, count, row0, warp, lane, xsmem.body, acc);
-    // Deliberately rematerialize epilogue pointers after the MMA loop so hp/sc_base/out stay dead across it (REG<=128, STACK:0).
+    if constexpr (FixedCode >= 0) {
+        v2_mma128_smem_loop<FixedCode>(m, act, map_in, count, row0, warp, lane, xsmem.body, acc);
+    } else {
+        v2_mma128_smem_loop_rt(hp->code, m, act, map_in, count, row0, warp, lane, xsmem.body, acc);
+    }
+    // Volatile reload defeats NVCC CSE of `slot` across the MMA loop so `slot`/64b-sign-ext stay dead (REG<=128, STACK:0).
     const int ep_proj = int(blockIdx.z);
-    const auto & h = v2_slot_header(pick_v2_bank(b0_mat, b1_mat, ep_proj), tiles[int(blockIdx.x)].x);
+    const int ep_pos = v2_dual_tile_pos<FixedCode>(int(blockIdx.x), tile_limit);
+    const int ep_slot = reinterpret_cast<const volatile int *>(tiles + ep_pos)[0];
+    const auto & h = v2_slot_header(pick_v2_bank(b0_mat, b1_mat, ep_proj), ep_slot);
     void * out_values = ep_proj ? out1.values : out0.values;
     const auto * sc_base = reinterpret_cast<const float *>(in_signs(h) + h.sign_bytes);
     v2_epilogue128_from_acc(
@@ -636,6 +683,115 @@ __global__ void __launch_bounds__(512, 1) fitq2_expert_prefill128_k(
         V2ExpertStore4{out_values, xsmem.assignments, rows, bf16});
 #endif
 }
+
+constexpr uint8_t kV2GroupedHotCodes[5] = {
+    kFitqCodeFq3p5,
+    kFitqCodeFq3,
+    kFitqCodeFq2p5,
+    kFitqCodeFq4,
+    kFitqCodeFq2,
+};
+
+// Host-side hint selecting one compile-time specialized FITQ 2.0 expert code for the dual-end tile split.
+// Never trusted for correctness: fitq2_build_tiles_k checks each active slot's real device h.code and routes
+// any non-matching tile to the generic runtime fallback.
+uint8_t v2_pick_grouped_hot_code(const Mat & b0, const Mat & b1, int rows, const A8ExpertRoutes & routes) {
+    auto match_uniform = [&](const Mat & m) -> uint8_t {
+        if (m.meta || m.slot_layouts) return 0u;
+        for (uint8_t c : kV2GroupedHotCodes) {
+            const size_t b_no = fitq2_layout_slot_bytes(rows, m.cols, fitq2_pack_layout(c, false));
+            const size_t b_ro = fitq2_layout_slot_bytes(rows, m.cols, fitq2_pack_layout(c, true));
+            if ((b_no && size_t(m.layout) == b_no) || (b_ro && size_t(m.layout) == b_ro)) return c;
+        }
+        return 0u;
+    };
+    const uint8_t u0 = match_uniform(b0);
+    const uint8_t u1 = b1.p ? match_uniform(b1) : u0;
+    if (!b0.slot_layouts && (!b1.p || !b1.slot_layouts)) {
+        return (u0 != 0u && u0 == u1) ? u0 : 0u;
+    }
+    if ((!b0.slot_layouts && u0 == 0u) || (b1.p && !b1.slot_layouts && u1 == 0u)) return 0u;
+    int lim = routes.slot_count;
+    if (b0.slot_layouts) {
+        if (b0.rows <= 0 || (b0.rows % rows) != 0) return 0u;
+        lim = std::min(lim, b0.rows / rows);
+    }
+    if (b1.p && b1.slot_layouts) {
+        if (b1.rows <= 0 || (b1.rows % rows) != 0) return 0u;
+        lim = std::min(lim, b1.rows / rows);
+    }
+    int64_t score[std::size(kV2GroupedHotCodes)] = {};
+    int64_t total_cnt = 0;
+    for (int sl = 0; sl < lim; ++sl) {
+        const int64_t cnt = routes.host_counts
+            ? std::min<int64_t>(std::max(0, routes.host_counts[sl]), routes.list_stride)
+            : 1;
+        if (cnt <= 0) continue;
+        total_cnt += cnt;
+        const uint8_t c0 = b0.slot_layouts ? fitq2_layout_code(b0.slot_layouts[sl]) : u0;
+        const uint8_t c1 = b1.p ? (b1.slot_layouts ? fitq2_layout_code(b1.slot_layouts[sl]) : u1) : c0;
+        if (c0 != c1) continue;
+        for (size_t k = 0; k < std::size(kV2GroupedHotCodes); ++k) {
+            if (c0 == kV2GroupedHotCodes[k]) { score[k] += cnt; break; }
+        }
+    }
+    int best = -1;
+    int64_t best_cnt = 0;
+    for (size_t k = 0; k < std::size(kV2GroupedHotCodes); ++k) {
+        if (score[k] > best_cnt) { best_cnt = score[k]; best = int(k); }
+    }
+    // Require >= 25% of routed work to match the hot code before paying a dual-end launch.
+    return (best >= 0 && total_cnt > 0 && best_cnt * 4 >= total_cnt) ? kV2GroupedHotCodes[size_t(best)] : 0u;
+}
+
+struct V2PrefillLaunch {
+    const Mat & b0;
+    const Mat & b1;
+    int rows;
+    const A8ExpertRoutes & routes;
+    int gy;
+    int projections;
+    A8Act a0;
+    A8Act a1;
+    A8ExpertOutput o0;
+    A8ExpertOutput o1;
+    bool bf16;
+    bool shared;
+    cudaStream_t s;
+
+    template<bool Wide, int FixedCode>
+    void run_code(const int4 * tiles, const int * tile_count, int tile_limit) const {
+        const dim3 grid(tile_limit, gy, projections);
+        if constexpr (Wide) {
+            constexpr size_t kWideExpSmem = sizeof(V2ExpertPrefill128Smem);
+            static tqllm_dev::PerDevice wide_exp_optin;  // distinct per <true, FixedCode> instantiation
+            v2_set_dyn_smem_once(wide_exp_optin, fitq2_expert_prefill128_k<FixedCode>, kWideExpSmem, "fitq2_expert_prefill128_k");
+            fitq2_expert_prefill128_k<FixedCode><<<grid, 512, kWideExpSmem, s>>>(
+                b0, b1, rows, routes, tiles, tile_count, tile_limit, a0, a1, o0, o1, bf16, shared);
+        } else {
+            fitq2_expert_prefill_k<FixedCode><<<grid, 256, 0, s>>>(
+                b0, b1, rows, routes, tiles, tile_count, tile_limit, a0, a1, o0, o1, bf16, shared);
+        }
+        check_cuda(cudaGetLastError());
+    }
+
+    template<bool Wide>
+    void run_dual(uint8_t hot_code, const int4 * tiles, const int * fast_cnt, const int * gen_cnt, int tile_limit) const {
+        if (tile_limit <= 0) return;
+        static_assert(std::size(kV2GroupedHotCodes) == 5);
+        if (hot_code != 0u) {
+            switch (hot_code) {
+                case kFitqCodeFq3p5: run_code<Wide, kFitqCodeFq3p5>(tiles, fast_cnt, tile_limit); break;
+                case kFitqCodeFq3:   run_code<Wide, kFitqCodeFq3>(tiles, fast_cnt, tile_limit);   break;
+                case kFitqCodeFq2p5: run_code<Wide, kFitqCodeFq2p5>(tiles, fast_cnt, tile_limit); break;
+                case kFitqCodeFq4:   run_code<Wide, kFitqCodeFq4>(tiles, fast_cnt, tile_limit);   break;
+                case kFitqCodeFq2:   run_code<Wide, kFitqCodeFq2>(tiles, fast_cnt, tile_limit);   break;
+                default: throw std::logic_error("FITQ2 experts: unsupported grouped hot code");
+            }
+        }
+        run_code<Wide, -1>(tiles, gen_cnt, tile_limit);
+    }
+};
 
 void check_v2_shared_a8(const A8Act & shared) {
     if (shared.q && !v2_act_ptrs_valid(shared))
@@ -743,9 +899,10 @@ void v2_project(const Mat & b0, const Mat & b1, int rows, const void * input, V2
             ? reinterpret_cast<int2 *>(ex + v2_grouped_assign_offset(bounds.total_tiles()))
             : nullptr;
         check_cuda(cudaMemsetAsync(counts_dev, 0, sizeof(V2GroupedCounts), s));
+        const uint8_t hot_code = v2_pick_grouped_hot_code(b0, b1, rows, routes);
         const uint32_t build_blocks = (uint32_t(routes.slot_count) + 3u) / 4u;
         fitq2_build_tiles_k<<<build_blocks, 128, 0, s>>>(
-            routes, tiles_wide, tiles_narrow, counts_dev,
+            b0, b1, rows, hot_code, routes, tiles_wide, tiles_narrow, counts_dev,
             active_dev, bounds.wide_tiles, bounds.narrow_tiles, bounds.active, bounds.mode);
         check_cuda(cudaGetLastError());
 
@@ -759,19 +916,9 @@ void v2_project(const Mat & b0, const Mat & b1, int rows, const void * input, V2
         }
         const int gy = rows / kV2RowTile;
         if (gy > kMaxGridY) throw std::invalid_argument("FITQ2 experts: row count exceeds gridDim.y");
-        if (bounds.wide_tiles > 0) {
-            constexpr size_t kWideExpSmem = sizeof(V2ExpertPrefill128Smem);
-            static tqllm_dev::PerDevice wide_exp_optin;
-            v2_set_dyn_smem_once(wide_exp_optin, fitq2_expert_prefill128_k, kWideExpSmem, "fitq2_expert_prefill128_k");
-            fitq2_expert_prefill128_k<<<dim3(bounds.wide_tiles, gy, projections), 512, kWideExpSmem, s>>>(
-                b0, b1, rows, routes, tiles_wide, &counts_dev->wide, a0, a1, o0, o1, bf16, shared.q != nullptr);
-            check_cuda(cudaGetLastError());
-        }
-        if (bounds.narrow_tiles > 0) {
-            fitq2_expert_prefill_k<<<dim3(bounds.narrow_tiles, gy, projections), 256, 0, s>>>(
-                b0, b1, rows, routes, tiles_narrow, &counts_dev->narrow, a0, a1, o0, o1, bf16, shared.q != nullptr);
-            check_cuda(cudaGetLastError());
-        }
+        const V2PrefillLaunch launch{b0, b1, rows, routes, gy, projections, a0, a1, o0, o1, bf16, shared.q != nullptr, s};
+        launch.run_dual<true>(hot_code, tiles_wide, &counts_dev->wide_fast, &counts_dev->wide_gen, bounds.wide_tiles);
+        launch.run_dual<false>(hot_code, tiles_narrow, &counts_dev->narrow_fast, &counts_dev->narrow_gen, bounds.narrow_tiles);
         extra_ws.release();
         act_ws.release();
         return;
