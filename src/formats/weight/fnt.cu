@@ -40,7 +40,7 @@ namespace {
 void check(const TrellisCall & k) {
     const Trellis & t = k.t;
     const bool code = (t.kb >= 2 && t.kb <= 7 && !(t.mix && t.kb < 4) && (t.group == 640 || (t.group == 512 && !t.mix))) ||
-                      (t.kb == 8 && t.group == 512 && !t.mix) || (t.kb >= 2 && t.kb <= 5 && t.group == 768 && !t.mix) ||
+                      (t.kb == 8 && t.group == 512 && !t.mix) || (t.kb >= 2 && t.kb <= 8 && t.group == 768 && !t.mix) ||
                       ((t.kb == 4 || t.kb == 6 || t.kb == 8) && t.group == 128 && !t.mix);  // TQT2 / TQT3 / TQT 128-groups
     const bool slots = t.slots() && (t.group == 512 || t.group == 768) && !t.mix && (t.stride || t.at) && t.stride % 16 == 0;
     if (!(code || slots) || !k.w || (!k.sc && !slots) || (k.op != TrellisOp::DequantRot && !k.x) || !k.y || k.rows <= 0 || k.cols <= 0 || k.cols % t.group)

@@ -14,7 +14,7 @@ namespace tqllm::formats {
 namespace {
 // FNT-k / FNT-kX (docs/reference/formats.md "FNT"; GGUF types 330-333 / 338-341 + tqllm.fnt.code = "fnt-c2w16-v1"): per 640 weights an FP16
 // scale + 5 tail-biting trellis streams of k * 8 bytes (128 weights each); types 334-337 (k = 8: 342): per 512 weights a scale + 4 streams.
-// k = 2 / 3: types 343 / 344 (512 weights) and 345 / 346 (640). Types 380-383 (k = 2 .. 5): per 768 weights a scale + 6 streams.
+// k = 2 / 3: types 343 / 344 (512 weights) and 345 / 346 (640). Types 380-386 (k = 2 .. 8): per 768 weights a scale + 6 streams.
 // Split at load into streams [rows][cols / 128][k * 8 B] and scales [rows][cols / group], so a row range is a matrix of its
 // own (expert slots: row_bytes / aux_row_bytes).
 // Plain basis for the engine: the kernels rotate their inputs (fnt.cu).
@@ -150,7 +150,7 @@ struct FntSlots final : FntExperts {
         return true;
     }
     void validate_expert_slot(const char * slot, size_t bytes, int rows, int cols) const override { (void) fnt_slot_header(slot, bytes, rows, cols, group_); }
-    bool expert_layout_supported(uint8_t k) const override { return k >= 2 && k <= fnt_slot_max_k(group_); }
+    bool expert_layout_supported(uint8_t k) const override { return k >= 2 && k <= kFntSlotMaxK; }
     size_t expert_layout_bytes(int rows, int cols, uint8_t k) const override { return expert_layout_supported(k) ? fnt_slot_bytes(rows, cols, k, group_) : 0; }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
         (void) fnt_slot_header(raw.data(), raw.size(), rows, cols, group_);
@@ -175,7 +175,7 @@ void register_fnt() {
     for (uint32_t t = GGML_FNT4X; t <= GGML_FNT7X; ++t) register_weight_format(t, std::make_unique<Fnt>(t));
     for (uint32_t t = GGML_FNT4G512; t <= GGML_FNT7G512; ++t) register_weight_format(t, std::make_unique<Fnt>(t));
     for (uint32_t t = GGML_FNT8G512; t <= GGML_FNT3; ++t) register_weight_format(t, std::make_unique<Fnt>(t));  // FNT8/512, FNT2 and FNT3
-    for (uint32_t t = GGML_FNT2G768; t <= GGML_FNT5G768; ++t) register_weight_format(t, std::make_unique<Fnt>(t));
+    for (uint32_t t = GGML_FNT2G768; t <= GGML_FNT8G768; ++t) register_weight_format(t, std::make_unique<Fnt>(t));
     register_weight_format(GGML_FNT_SLOTS, std::make_unique<FntSlots>(512));
     register_weight_format(GGML_FNT_SLOTS768, std::make_unique<FntSlots>(768));
 }

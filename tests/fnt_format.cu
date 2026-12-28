@@ -6,7 +6,7 @@
 //  - dedup, grouped (prefill) and the plain matvec give the bits of expert_matvec per column; invalid ids give NaN;
 //  - the same for FNT-kX (types 338-341: the 5 blocks of each 640-group mixed by a 5-point Hartley transform);
 //  - the same for 512-weight groups (types 334-337, 342 for k = 8, 343 / 344 for k = 2 / 3: a scale per 4 blocks; Qwen4 MoE rows of 2048 and 512);
-//  - the same for 768-weight groups (types 380-383: a scale per 6 blocks; NemoChonk's up matrices, 4096 rows of 768).
+//  - the same for 768-weight groups (types 380-386: a scale per 6 blocks; NemoChonk's up matrices, 4096 rows of 768).
 // Each run prints an FNV-1a hash of every kernel output, so the 640-group bits can be compared across builds.
 #include "weight_format.hpp"
 #include "device_caps.hpp"
@@ -107,7 +107,7 @@ __global__ static void ref_swiglu_bf16_h_k(const __nv_bfloat16 * g, const __nv_b
 
 // kb 8: TQT routed experts (type 306 through expert_weight_format: the plain-basis view of the dense TQT layout, G = 128)
 static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = false, int G = 640) {
-    const bool tqt = kb == 8 && G != 512;  // kb 8 with G 512 is FNT8 (type 342)
+    const bool tqt = kb == 8 && G == 640;  // kb 8 with G 512 or 768 is FNT8 (types 342, 386)
     if (tqt) G = 128;
     const int experts = 3, topk = 2, nb = G / 128;
     const uint32_t type = tqt ? uint32_t(GGML_TQT) : G == 768 ? GGML_FNT2G768 + uint32_t(kb - 2) : kb < 4 ? (G == 512 ? GGML_FNT2G512 : GGML_FNT2) + uint32_t(kb - 2)
@@ -414,7 +414,7 @@ int main() {
         }
         run(8, 512, 2048, 60, false, false, 512);  // k = 8: > 32-token prefill chunks, split path
         run(8, 2048, 512, 40, true, false, 512);
-        for (int kb = 2; kb <= 5; ++kb) {  // 768-weight groups: one group a row (one k-part), then two and four (2 and 4 k-parts)
+        for (int kb = 2; kb <= 8; ++kb) {  // 768-weight groups: one group a row (one k-part), then two and four (2 and 4 k-parts)
             run(kb, 130, 768, 2, true, false, 768);
             run(kb, 70, 1536, 3, false, false, 768);
             run(kb, 40, 3072, 3, false, false, 768);

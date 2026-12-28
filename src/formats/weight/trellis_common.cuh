@@ -193,25 +193,19 @@ struct SlotBank {
     }
 };
 template <class C> using BankOf = std::conditional_t<C::kAnyRate, SlotBank, StackBank>;
-// f(code) with the code of a slot's rate k over NB blocks a scale; false: no such rate (fnt_slot_max_k)
-template <int NB> constexpr int kSlotMaxK = tqllm::fnt_slot_max_k(NB * 128);
+// f(code) with the code of a slot's rate k over NB blocks a scale; false: no such rate
+static_assert(tqllm::kFntSlotMaxK == 8);
 template <int NB, class F> __device__ __forceinline__ bool with_rate(uint32_t k, F && f) {
     switch (k) {
         case 2: f(Code<2, NB, 16>{}); return true;
         case 3: f(Code<3, NB, 16>{}); return true;
         case 4: f(Code<4, NB, 16>{}); return true;
         case 5: f(Code<5, NB, 16>{}); return true;
-        default: break;
+        case 6: f(Code<6, NB, 16>{}); return true;
+        case 7: f(Code<7, NB, 16>{}); return true;
+        case 8: f(Code<8, NB, 16>{}); return true;
+        default: return false;
     }
-    if constexpr (kSlotMaxK<NB> > 5) {
-        switch (k) {
-            case 6: f(Code<6, NB, 16>{}); return true;
-            case 7: f(Code<7, NB, 16>{}); return true;
-            case 8: f(Code<8, NB, 16>{}); return true;
-            default: break;
-        }
-    }
-    return false;
 }
 template <class C> __device__ __forceinline__ StackBank slot_planes(const tqllm::FntSlot * s, int rows, int cols) {
     const uint32_t * w = reinterpret_cast<const uint32_t *>(s + 1);
