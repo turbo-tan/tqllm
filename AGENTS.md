@@ -322,12 +322,10 @@ reference, a serve smoke test.
 What the code does not do yet ([details](docs/ARCHITECTURE.md#not-shared-yet)). Do not copy these; a pull request that fixes
 one removes it here.
 
-- `tests/layering_allowlist.txt` has 1 row: `src/core/gguf_mapped.cpp` includes `dequant.hpp` (against rule 1). No model
-  includes another model and no component includes a model header. The list may only shrink: the test fails on a new
-  violation and on a row that no longer applies.
+- `tests/layering_allowlist.txt` is empty since 3.9: no model includes another model, no component includes a model
+  header. Keep it empty: the test fails on every new violation.
 - Rule 4: only qwen35, glm5next, ds41 and nemochonk hold a `KvStore`. Rule 5: qwen4exp picks its dense projection kernels
   itself (`fn_checkpoint.hpp`). Rule 6: Inkling-2 and qwen35moe keep their experts without `MixedExpertCache`.
-- ds41, nemochonk and qwen35 each have their own radix top-K.
 - A new virtual in `src/engine/engine.hpp` also needs a decision in `LockstepEngine` (`src/engine/lockstep.hpp`);
   otherwise a layer split silently gets the default.
 

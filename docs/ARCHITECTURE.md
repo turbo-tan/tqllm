@@ -66,6 +66,7 @@ is [AGENTS.md](../AGENTS.md#rules) rule 19 and the section after it.
 | `src/experts/routed_work.hpp` | a prompt window's tokens are sorted by expert and cut into grouped GEMM calls | ds41, nemochonk, qwen4exp | `routed-work` |
 | `src/experts/stacked_experts.hpp` | the file stores each projection as one stack of all experts | ds41, glm5next, m3, nemochonk | `glm_expert_bank` |
 | `src/experts/moe_common.cuh`, `src/core/common_kernels.cuh` | routing functions, expert output sums; FP32 matvec, RMS norm, conversions, BF16 elementwise/gather/cache-write. Pick the function with your model's math; add one when none has it | moe_common: ds41, glm5next, m3, nemochonk, nemotron_h; common_kernels: every CUDA engine | `common-kernels-contract`, through the engines |
+| `src/core/radix_topk.cuh` | exact top-K of the sparse-attention indexers (ds41, nemochonk, qwen35, `qsa_select.cu`): threshold passes, then the kept indices in ascending order. The model keeps its scores and its NaN rule |
 | `src/formats/kv/qsa_select.cuh`, `kv_qsa.cuh` | attention with a trained indexer: block scores, top-k, gather, selected attention. The model gives a shape and indexer weights | qwen4exp; muse (selection and row gather) | `qsa_rules`, `qsa_*`, `qwen4exp_qsa`, `muse-gpu` |
 | `src/kv/kv_store.hpp` | K/V of a new engine: device and host tiers, paged pool | ds41, glm5next, nemochonk, qwen35; qwen4exp uses its `KvMemory` | `kv_store`, `kv_host`, `kv_compact` |
 | `src/spec/token_sampling.hpp`, `gumbel_gpu.hpp` | sampling from the head's top 16; `gumbel_gpu` draws from the whole vocabulary on the GPU | most engines; `gumbel_gpu`: ds41, nemochonk | `sampling`, `gumbel_gpu` |
@@ -112,7 +113,6 @@ Kernels that belong to one architecture are not waiting to be shared:
 
 ### Not shared yet
 
-- ds41, nemochonk and qwen35 each have a radix top-K for their indexer (#385).
 - The DFlash2 drafter and qwen4exp's per-layer / multi-slot graphs (`fn_graphs.hpp`, `fn_step_multi.cpp`) capture graphs without `graph_runner.hpp`; qwen35 and Inkling-2 use `graph_capture.hpp` directly.
 - K/V: muse, m3, gemma4, nanbeige4, nemotron_h and Inkling-2 allocate their own buffers; qwen4exp has its own buffers over
   `KvMemory`, and its own dense projection dispatch (`fn_checkpoint.hpp`).
