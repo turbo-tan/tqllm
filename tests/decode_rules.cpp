@@ -1687,20 +1687,18 @@ int main() {
     }
     {   // Volta-only kernel and slot choices stay off sm_80+
         using tqllm::flashnext::I8hKernel;
-        check(i8h_kernel(true, true, 4, 2048) == I8hKernel::Mma && i8h_kernel(false, true, 4, 2048) == I8hKernel::Fast &&
-              i8h_kernel(false, true, 2, 512) == I8hKernel::Fast, "sm_80+: I8H never takes the Volta kernel");
-        check(tqllm::flashnext::i8h_use_mma(true, true, false, 3, 8) == tqllm::flashnext::i8h_use_mma(true, true, false, 4, 8) &&
-              tqllm::flashnext::i8h_use_mma(true, true, true, 3, 8) == tqllm::flashnext::i8h_use_mma(true, true, true, 4, 8),
-              "i8h_use_mma: exact mode picks by shape only (3 rows == 4 rows)");
-        check(tqllm::flashnext::i8h_use_mma(false, true, false, 8, 8) && !tqllm::flashnext::i8h_use_mma(false, true, false, 16, 8),
-              "i8h_use_mma: non-exact swiglu uses MMA up to 8 tokens only");
-        check(i8h_kernel(false, false, 2, 512) == I8hKernel::Volta && i8h_kernel(false, false, 1, 512) == I8hKernel::Volta &&
-              i8h_kernel(false, false, 4, 48) == I8hKernel::Fast, "sm_70: Volta I8H kernel for 1+ tokens and cols % 32");
-        check(small_card_mtp_slots(true, 256, 23) == 64 && small_card_mtp_slots(true, 256, 8) == 64,
-              "sm_80+ small card keeps 64 MTP slots");
-        check(small_card_mtp_slots(false, 256, 23) == 256 && small_card_mtp_slots(false, 256, 8) == 144 &&
-              small_card_mtp_slots(false, 256, 30) == 144 && small_card_mtp_slots(false, 512, 23) == 64,
-              "sm_70 small card: all experts for quantised trunks, 144 for 8/16-bit, 64 above 256 experts");
+        check(i8h_kernel(true, true, 4, 2048) == I8hKernel::Mma && i8h_kernel(false, true, 4, 2048) == I8hKernel::Fast && i8h_kernel(false, true, 2, 512) == I8hKernel::Fast, "sm_80+: I8H never takes the Volta kernel");
+        check(i8h_use_mma(true, true, false, 3, 8) == i8h_use_mma(true, true, false, 4, 8) && i8h_use_mma(true, true, true, 3, 8) == i8h_use_mma(true, true, true, 4, 8), "i8h_use_mma: exact mode picks by shape only (3 rows == 4 rows)");
+        bool same_1_to_8 = true, prefill_mma = true;
+        for (int n = 1; n <= 8; ++n)
+            same_1_to_8 &= i8h_use_mma(false, true, false, n, 32) == i8h_use_mma(false, true, false, 1, 32) &&
+                           i8h_use_mma(false, true, false, n, 8) == i8h_use_mma(false, true, false, 1, 8) && !i8h_use_mma(false, true, false, n, 32);
+        for (int n = 9; n <= 32; ++n) prefill_mma &= i8h_use_mma(false, true, false, n, 32);
+        check(same_1_to_8 && prefill_mma && !i8h_use_mma(false, true, false, 16, 8) && !i8h_use_mma(false, true, false, 33, 32),
+              "i8h_use_mma: non-exact 1..8 matches n=1 (Fast when !big_shape); 9..32 uses MMA when max_fast_tok=32");
+        check(i8h_kernel(false, false, 2, 512) == I8hKernel::Volta && i8h_kernel(false, false, 1, 512) == I8hKernel::Volta && i8h_kernel(false, false, 4, 48) == I8hKernel::Fast, "sm_70: Volta I8H kernel for 1+ tokens and cols % 32");
+        check(small_card_mtp_slots(true, 256, 23) == 64 && small_card_mtp_slots(true, 256, 8) == 64, "sm_80+ small card keeps 64 MTP slots");
+        check(small_card_mtp_slots(false, 256, 23) == 256 && small_card_mtp_slots(false, 256, 8) == 144 && small_card_mtp_slots(false, 256, 30) == 144 && small_card_mtp_slots(false, 512, 23) == 64, "sm_70 small card: all experts for quantised trunks, 144 for 8/16-bit, 64 above 256 experts");
     }
     {   // CopyIndex must match linear copy_draft across short/long sequences, extensions, history, and resets
         std::vector<int> hist0(400), hist1(600);

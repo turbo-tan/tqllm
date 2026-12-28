@@ -1294,11 +1294,11 @@ inline int small_card_mtp_slots(bool mma, int experts, int trunk_type) {
     if (mma || experts > 256) return 64;
     return (trunk_type == 30 || trunk_type == 1 || trunk_type == 8) ? std::min(experts, 144) : experts;
 }
-// Resident Q8_0 (I8H) gate+up/split projection kernel: the mma kernel where the caller picked it, the Volta kernel
-// below sm_80 across all batch widths (on sm_80+ small matrices it misroutes UD-IQ4_XS), else the fast split-K matvec.
+// Resident Q8_0 (I8H) gate+up/split projection kernel: keep one path across n = 1..8 (Fast for !big_shape) so
+// speculative verify rows match the n = 1 matvec, and allow MMA for prefill widths (> 8) when !exact.
 enum class I8hKernel { Mma, Volta, Fast };
 inline bool i8h_use_mma(bool exact, bool has_mma, bool big_shape, int tokens, int max_fast_tok = 8) {
-    return has_mma && (big_shape || (!exact && tokens >= 4 && tokens <= max_fast_tok));
+    return has_mma && (big_shape || (!exact && tokens > 8 && tokens <= max_fast_tok));
 }
 inline I8hKernel i8h_kernel(bool use_mma, bool has_mma, int tokens, int cols) {
     if (use_mma) return I8hKernel::Mma;

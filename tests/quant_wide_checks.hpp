@@ -65,23 +65,38 @@ inline void run_i8h_wide_checks(int & failures) {
                         (max_l <= 5e-3f && max_i <= 5e-3f && !failures) ? "OK" : "FAIL");
         }
         {
-            // Real-row exactness check: same 3 rows inside a 3-row vs 4-row down_inject step must be bit-identical.
-            auto run_split_rule = [&](int toks, __half * dl, float * di) {
-                const bool mma = tqllm::flashnext::i8h_use_mma(true, true, (lr + st) > 512, toks, 32);
+            // Real-row exactness and --exact off verify-width parity: same rows across n = 1..8 must be bit-identical.
+            auto run_split_rule = [&](bool exact, int toks, const __half * xp, __half * dl, float * di) {
+                const bool mma = tqllm::flashnext::i8h_use_mma(exact, true, (lr + st) > 512, toks, 32);
                 const auto k = tqllm::flashnext::i8h_kernel(mma, true, toks, cols);
                 if (k == tqllm::flashnext::I8hKernel::Mma)
-                    tqllm_cuda::i8h_mma_split_k4(dw, dsc, dx, dl, di, lr, st, cols, toks, nullptr);
+                    tqllm_cuda::i8h_mma_split_k4(dw, dsc, xp, dl, di, lr, st, cols, toks, nullptr);
                 else
-                    tqllm_cuda::i8h_matvec_fast_split(dw, dsc, dx, dl, di, lr, st, cols, toks, nullptr);
+                    tqllm_cuda::i8h_matvec_fast_split(dw, dsc, xp, dl, di, lr, st, cols, toks, nullptr);
             };
-            run_split_rule(3, dl0, di0);
-            run_split_rule(4, dl1, di1);
+            run_split_rule(true, 3, dx, dl0, di0);
+            run_split_rule(true, 4, dx, dl1, di1);
             auto l3 = copy_to_host(dl0, size_t(3) * lr), l4 = copy_to_host(dl1, size_t(4) * lr);
             auto i3 = copy_to_host(di0, size_t(3) * st), i4 = copy_to_host(di1, size_t(4) * st);
             const bool eq = std::memcmp(l3.data(), l4.data(), size_t(3) * lr * sizeof(__half)) == 0 &&
                             std::memcmp(i3.data(), i4.data(), size_t(3) * st * sizeof(float)) == 0;
             if (!eq) ++failures;
             std::printf("i8h down_inject exact 3-vs-4 row parity: %s\n", eq ? "OK" : "FAIL");
+            for (int toks : {4, 8}) {
+                run_split_rule(false, toks, dx, dl1, di1);
+                auto lk = copy_to_host(dl1, size_t(toks) * lr);
+                auto ik = copy_to_host(di1, size_t(toks) * st);
+                bool veq = true;
+                for (int c = 0; c < toks; ++c) {
+                    run_split_rule(false, 1, dx + size_t(c) * cols, dl0, di0);
+                    auto l1 = copy_to_host(dl0, lr);
+                    auto i1 = copy_to_host(di0, st);
+                    veq &= std::memcmp(l1.data(), lk.data() + size_t(c) * lr, size_t(lr) * sizeof(__half)) == 0 &&
+                           std::memcmp(i1.data(), ik.data() + size_t(c) * st, size_t(st) * sizeof(float)) == 0;
+                }
+                if (!veq) ++failures;
+                std::printf("i8h down_inject non-exact 1-vs-%d verify parity: %s\n", toks, veq ? "OK" : "FAIL");
+            }
         }
         cudaFree(dw); cudaFree(dsc); cudaFree(dx); cudaFree(dl0); cudaFree(dl1); cudaFree(di0); cudaFree(di1);
     }
