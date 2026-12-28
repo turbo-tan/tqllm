@@ -116,8 +116,10 @@ public:
     // the slots: a caller that prepares such a set asks fit_prefix first and splits the set.
     void set_sized_slots(int layer, std::shared_ptr<const SizedSlots> slots);
     // Compact host blocks for sized layers: projections packed back-to-back at each expert's own SizedSlots sizes
-    // instead of the widest slot stride (automatically enabled whenever HostExpertTier has per-expert size classes).
+    // instead of the widest slot stride. When a HostExpertTier is attached, layers automatically follow
+    // `tier->layer_has_compact_blocks(layer)` unless overridden per layer.
     void set_compact_host_blocks(bool enabled);
+    void set_compact_host_blocks(int layer, bool enabled);
     // How many of ids[first ..] (at most `count`) one prepare can hold together, whatever the bank holds now: top-k or
     // more. Uniform slots: `count`. `slots`: of a bank of that size (a temporary one) instead of the layer's.
     size_t fit_prefix(int layer, const std::vector<int> & ids, size_t first, size_t count, int slots = 0);

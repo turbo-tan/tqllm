@@ -437,6 +437,107 @@ int main() try {
             try { (void) c.prepare(0, {0, 1, 2}); } catch (const std::invalid_argument &) { threw = true; }
             require(threw, "sizes must match the experts' layouts");
         }
+        {   // Mixed compact (layer 0, per-expert SizedSlots) + non-compact (layer 1, widest-stride SizedSlots)
+            // HostExpertTier & stage_transient_scratch regression (#633):
+            // layer 0 packs [up(e)|down(e)] back-to-back while layer 1 keeps [up(e) @ 0 | down(e) @ up_b].
+            const size_t block = up_b + dn_b;
+            const size_t chunk_b = size_t(experts) * block;
+            char * m0 = nullptr;
+            char * m1 = nullptr;
+            check(cudaMallocHost(&m0, chunk_b));
+            check(cudaMallocHost(&m1, chunk_b));
+            auto compact_bytes_of = [&](int l, int e) {
+                const auto & sz = own[size_t(l)]->of(e);
+                std::vector<char> buf(size_t(sz[1]) + size_t(sz[2]), 0);
+                std::memcpy(buf.data(), bytes_of(l, 0, e).data(), size_t(sz[1]));
+                std::memcpy(buf.data() + size_t(sz[1]), bytes_of(l, 1, e).data(), size_t(sz[2]));
+                return buf;
+            };
+            const std::vector<std::shared_ptr<const SizedSlots>> ht_sized = {own[0], nullptr};
+            HostExpertTier tier(layers, experts, {block, block}, nullptr, 0,
+                                [&](int l, int e, char * dst) {
+                                    if (l == 0) {
+                                        const auto buf = compact_bytes_of(0, e);
+                                        std::memcpy(dst, buf.data(), buf.size());
+                                    } else {
+                                        std::memcpy(dst, bytes_of(1, 0, e).data(), up_b);
+                                        std::memcpy(dst + up_b, bytes_of(1, 1, e).data(), dn_b);
+                                    }
+                                },
+                                2, chunk_b, 2, experts, {}, 1.0, 2, ht_sized);
+            tier.attach(0, m0);
+            tier.attach(1, m1);
+            require(tier.has_expert_classes() && tier.layer_has_compact_blocks(0) && !tier.layer_has_compact_blocks(1),
+                    "mixed compact + non-compact HostExpertTier reports per-layer compact state");
+
+            MixedExpertCache c(layers, experts, hidden, ff, cap, size_t(256) << 20, src, st);
+            size_slots(c);
+            c.set_miss_stream(ms);
+            // Global set_compact_host_blocks(true) must still respect tier->layer_has_compact_blocks(layer) per layer.
+            c.set_compact_host_blocks(true);
+            c.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/true, /*scan_bypass=*/false);
+            for (int l = 0; l < layers; ++l) {
+                std::vector<int> all_e;
+                for (int e = 0; e < experts; ++e) all_e.push_back(e);
+                tier.ensure(l, all_e, [] {});
+                tier.unpin_all();
+                tier.complete(tier.mark() + 1);
+            }
+            for (int l = 0; l < layers; ++l) {
+                const std::vector<int> ids = {0, 1, 2, 3, 4, 5};
+                for (size_t off = 0; off < ids.size(); off += size_t(topk)) {
+                    const std::vector<int> sub(ids.begin() + ptrdiff_t(off), ids.begin() + ptrdiff_t(off + topk));
+                    const auto sl = c.prepare(l, sub);
+                    c.wait_misses();
+                    require(outputs(c.up(), c.down(), sl, 1) == want(l, sub, 1),
+                            "mixed compact/non-compact prepare() H2D must match reference bitwise");
+                }
+            }
+            // Tier-backed stage_transient_scratch() on both layer 0 (compact==true) and layer 1 (compact==false).
+            require(c.init_transient_scratch(6, block) > 0, "mixed compact transient scratch");
+            for (int l = 0; l < layers; ++l) {
+                const std::vector<int> ids = {1, 4, 7};
+                std::vector<const char *> ptrs;
+                for (int e : ids) ptrs.push_back(tier.peek_ptr(l, e));
+                const int g = l & 1;
+                const auto tb = c.stage_transient_scratch(l, ids, ptrs, g);
+                c.wait_transient_scratch(g);
+                std::vector<int> sl;
+                for (int k = 0; k < topk; ++k) sl.push_back(tb.slot_base + k);
+                require(outputs(tb.up, tb.down, sl, 1) == want(l, ids, 1),
+                        "mixed compact/non-compact stage_transient_scratch() must match reference bitwise");
+                c.release_transient_scratch(g);
+            }
+            // Standalone stage_transient_scratch() with explicit per-layer compact flags (no HostExpertTier).
+            c.set_host_tier(nullptr);
+            c.set_compact_host_blocks(0, true);
+            c.set_compact_host_blocks(1, false);
+            for (int l = 0; l < layers; ++l) {
+                const std::vector<int> ids = {2, 5, 9};
+                std::vector<std::vector<char>> host;
+                std::vector<const char *> ptrs;
+                for (int e : ids) {
+                    if (l == 0) {
+                        host.push_back(compact_bytes_of(0, e));
+                    } else {
+                        host.push_back(bytes_of(1, 0, e));
+                        host.back().insert(host.back().end(), bytes_of(1, 1, e).begin(), bytes_of(1, 1, e).end());
+                    }
+                    ptrs.push_back(host.back().data());
+                }
+                const int g = l & 1;
+                const auto tb = c.stage_transient_scratch(l, ids, ptrs, g);
+                c.wait_transient_scratch(g);
+                std::vector<int> sl;
+                for (int k = 0; k < topk; ++k) sl.push_back(tb.slot_base + k);
+                require(outputs(tb.up, tb.down, sl, 1) == want(l, ids, 1),
+                        "standalone per-layer compact stage_transient_scratch() must match reference bitwise");
+                c.release_transient_scratch(g);
+            }
+            c.set_miss_stream(nullptr);
+            check(cudaFreeHost(m1));
+            check(cudaFreeHost(m0));
+        }
         std::printf("own-size slots: %d sets above top-k placed, %d refused\n", crowded, refused);
     }
     {   // Coalesced mixed-width prompt across all Mul1MixCodec widths KH={2..8} + non-mixable KH=10:

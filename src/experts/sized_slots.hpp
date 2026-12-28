@@ -178,4 +178,19 @@ private:
     std::vector<size_t> bytes_;  // per slot count
 };
 
+// Byte offset and payload size of projection `p` (0=gate, 1=up, 2=down) inside a compact HostExpertTier
+// block (or uniform default offset/stride when `sz == nullptr`).
+inline void sized_slot_compact_plane(const SizedSlots * sz, int expert, int p,
+                                     size_t default_off, size_t default_bytes,
+                                     size_t & out_off, size_t & out_bytes) noexcept {
+    if (sz) {
+        const auto & es = sz->of(expert);
+        out_off = (p > 0 ? size_t(es[0]) : 0u) + (p > 1 ? size_t(es[1]) : 0u);
+        out_bytes = size_t(es[size_t(p)]);
+    } else {
+        out_off = default_off;
+        out_bytes = default_bytes;
+    }
+}
+
 }  // namespace tqllm

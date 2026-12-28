@@ -1214,6 +1214,35 @@ inline int nemochonk_tier_need_chunks(const std::vector<size_t> & block_bytes, c
     return int(std::min(need, size_t(std::numeric_limits<int>::max())));
 }
 
+// Per-expert size-class overload: estimates missing experts in each class `k` from `layer_class_counts[l][k]`
+// scaled by each layer's VRAM deficit `max(0, n_expert - vram_slots[l])`, avoiding division of all-code missing
+// totals by the smallest sub-class rate.
+inline int nemochonk_tier_need_chunks(const std::vector<int> & per_class,
+                                      const std::vector<std::vector<int>> & layer_class_counts,
+                                      const std::vector<int> & vram_slots, int n_expert) {
+    if (n_expert <= 0) return 0;
+    const size_t nc = per_class.size();
+    std::vector<size_t> missing_cls(nc, 0u);
+    const size_t nl = std::min(layer_class_counts.size(), vram_slots.size());
+    for (size_t l = 0; l < nl; ++l) {
+        const int miss_l = std::max(0, n_expert - std::clamp(vram_slots[l], 0, n_expert));
+        if (miss_l == 0) continue;
+        const auto & row = layer_class_counts[l];
+        for (size_t k = 0; k < nc && k < row.size(); ++k) {
+            if (row[k] <= 0) continue;
+            const uint64_t m = (uint64_t(row[k]) * uint64_t(miss_l) + uint64_t(n_expert) - 1u) / uint64_t(n_expert);
+            missing_cls[k] += size_t(m);
+        }
+    }
+    size_t need = 0;
+    for (size_t k = 0; k < nc; ++k) {
+        if (!missing_cls[k]) continue;
+        if (per_class[k] <= 0) return std::numeric_limits<int>::max();
+        need = std::max(need, (missing_cls[k] + size_t(per_class[k]) - 1u) / size_t(per_class[k]));
+    }
+    return int(std::min(need, size_t(std::numeric_limits<int>::max())));
+}
+
 // The RAM tier of one GPU for a file whose experts need more than 60 % of the RAM (#382). It was planned for all of the
 // experts, so those in VRAM were pinned again. It is cut to the chunks the missing experts need plus one, and at least the
 // tier's minimum. `splits`: ways to split a chunk between the expert sizes, first the one in use; the one that needs the
@@ -1632,6 +1661,63 @@ inline std::vector<int> nemochonk_fair_cold_quotas(const std::vector<int> & laye
         if (!any) break;
     }
     return quotas;
+}
+
+// Fair cold-expert warming quotas when layers draw from overlapping per-expert size classes:
+// groups layers into connected components of shared classes and counts each distinct class's room once.
+inline std::vector<int> nemochonk_fair_cold_quotas_shared(const std::vector<int> & layer_cold_totals,
+                                                          const std::vector<std::vector<int>> & layer_class_ids,
+                                                          const std::vector<int> & class_rooms,
+                                                          int step = 32) {
+    const size_t n = layer_cold_totals.size();
+    const size_t nc = class_rooms.size();
+    if (n == 0 || layer_class_ids.size() != n || nc == 0 || step <= 0) return std::vector<int>(n, 0);
+    std::vector<int> parent(nc);
+    std::iota(parent.begin(), parent.end(), 0);
+    auto find_root = [&](int x) {
+        while (parent[size_t(x)] != x) x = parent[size_t(x)] = parent[size_t(parent[size_t(x)])];
+        return x;
+    };
+    auto unite = [&](int a, int b) {
+        a = find_root(a); b = find_root(b);
+        if (a != b) parent[size_t(b)] = a;
+    };
+    std::vector<uint8_t> cls_used(nc, 0u);
+    for (size_t mi = 0; mi < n; ++mi) {
+        if (layer_cold_totals[mi] <= 0) continue;
+        int first = -1;
+        for (int ci : layer_class_ids[mi]) {
+            if (ci < 0 || size_t(ci) >= nc) continue;
+            cls_used[size_t(ci)] = 1u;
+            if (first < 0) first = ci;
+            else unite(first, ci);
+        }
+    }
+    std::vector<int> root_to_comp(nc, -1);
+    std::vector<int64_t> comp_rooms64;
+    for (size_t ci = 0; ci < nc; ++ci) {
+        if (!cls_used[ci]) continue;
+        const int r = find_root(int(ci));
+        if (root_to_comp[size_t(r)] < 0) {
+            root_to_comp[size_t(r)] = int(comp_rooms64.size());
+            comp_rooms64.push_back(0);
+        }
+        comp_rooms64[size_t(root_to_comp[size_t(r)])] += std::max(0, class_rooms[ci]);
+    }
+    std::vector<int> comp_rooms(comp_rooms64.size(), 0);
+    for (size_t i = 0; i < comp_rooms64.size(); ++i)
+        comp_rooms[i] = int(std::min<int64_t>(comp_rooms64[i], int64_t(std::numeric_limits<int>::max())));
+    std::vector<int> layer_comp(n, -1);
+    for (size_t mi = 0; mi < n; ++mi) {
+        if (layer_cold_totals[mi] <= 0) continue;
+        for (int ci : layer_class_ids[mi]) {
+            if (ci >= 0 && size_t(ci) < nc && cls_used[size_t(ci)]) {
+                layer_comp[mi] = root_to_comp[size_t(find_root(ci))];
+                break;
+            }
+        }
+    }
+    return nemochonk_fair_cold_quotas(layer_cold_totals, layer_comp, comp_rooms, step);
 }
 
 // Prefix-invariant prefill split boundaries for multi-turn prompt caching:

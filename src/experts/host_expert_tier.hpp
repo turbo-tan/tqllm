@@ -14,12 +14,11 @@
 // Blocks pinned during one cache call are never taken by that call.
 #include "host_expert_tier_plan.hpp"
 #include "host_tier_index.hpp"
+#include "host_tier_read_pool.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -32,13 +31,11 @@
 #include <numeric>
 #include <new>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 #include <vector>
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
-#include <sys/resource.h>
 #endif
 
 namespace tqllm {
@@ -84,12 +81,13 @@ public:
         const bool has_deficit = (experts_per_layer > 0 && layer_vram_slots.size() == layer_bytes.size());
         const auto weights = host_tier_expert_class_weights(ec, layer_bytes, experts_per_layer, layer_vram_slots);
         has_expert_classes_ = ec.per_expert;
+        layer_compact_ = std::move(ec.layer_compact);
         class_of_ = std::move(ec.layer_class_of);
         expert_class_ = std::move(ec.expert_class_of);
         expert_bytes_ = std::move(ec.expert_bytes);
         layer_classes_ = std::move(ec.layer_classes);
         layer_class_counts_ = std::move(ec.layer_class_counts);
-        const auto caps = class_caps(weights, has_deficit, target_chunks);
+        const auto caps = class_caps(weights, ec.expert_counts, has_deficit, target_chunks);
         int base_floor = experts;
         if (has_expert_classes_ && !ec.expert_counts.empty())
             base_floor = int(std::min<size_t>(size_t(experts), *std::min_element(ec.expert_counts.begin(), ec.expert_counts.end())));
@@ -128,6 +126,9 @@ public:
     }
     bool frequency_admission() const { return freq_mode_; }
     bool has_expert_classes() const noexcept { return has_expert_classes_; }
+    bool layer_has_compact_blocks(int layer) const noexcept {
+        return layer >= 0 && size_t(layer) < layer_compact_.size() && layer_compact_[size_t(layer)] != 0u;
+    }
     bool has_layer(int layer) const { return layer >= 0 && layer < layers_ && class_of_[size_t(layer)] >= 0; }
     void credit(int layer, int expert, uint16_t weight = 1) { cls_exp(layer, expert).index.credit(layer, expert, weight); }
     uint16_t frequency(int layer, int expert) const { return cls_exp(layer, expert).index.frequency(layer, expert); }
@@ -145,9 +146,16 @@ public:
     }
     int class_active_blocks(int layer) const {
         if (!has_expert_classes_) return cls(layer).index.active();
-        int m = std::numeric_limits<int>::max();
-        for (int ci : layer_cls(layer)) m = std::min(m, classes_[size_t(ci)]->index.active());
-        return m == std::numeric_limits<int>::max() ? 0 : m;
+        int sum_active = 0;
+        int cap = std::numeric_limits<int>::max();
+        for (int ci : layer_cls(layer)) {
+            const int act = classes_[size_t(ci)]->index.active();
+            const int cnt = layer_class_counts_[size_t(layer)][size_t(ci)];
+            sum_active += act;
+            // A class whose pool already holds every expert of `layer` in that class cannot exhaust on `layer`.
+            if (act < cnt) cap = std::min(cap, act);
+        }
+        return std::min(sum_active, cap);
     }
     int chunks() const { return int(chunk_mem_.size()); }
     size_t chunk_bytes() const { return chunk_bytes_; }
@@ -188,6 +196,9 @@ public:
     struct ChunkPack {
         std::vector<int> per_layer;
         std::vector<int> per_class;
+        std::vector<size_t> class_expert_counts;
+        std::vector<std::vector<int>> layer_class_counts;
+        bool per_expert = false;
         int total_blocks = 0;
         size_t packed_bytes = 0;
         bool all_capped = false;
@@ -204,9 +215,12 @@ public:
         const auto ec = host_tier_build_expert_classes(int(layer_bytes.size()), eff_exp, layer_bytes, layer_sized, max_class_ratio);
         const bool has_deficit = (experts_per_layer > 0 && layer_vram_slots.size() == layer_bytes.size());
         const auto weights = host_tier_expert_class_weights(ec, layer_bytes, experts_per_layer, layer_vram_slots);
-        const auto caps = class_caps(weights, has_deficit, target_chunks);
+        const auto caps = class_caps(weights, ec.expert_counts, has_deficit, target_chunks);
         const auto packed = host_tier_pack_class_blocks(bytes, ec.sizes, weights, caps);
+        out.per_expert = ec.per_expert;
         out.per_class = packed;
+        out.class_expert_counts = ec.expert_counts;
+        if (ec.per_expert) out.layer_class_counts = ec.layer_class_counts;
         bool any_active = false;
         bool all_cap = !caps.empty();
         size_t need_ch = 0;
@@ -252,20 +266,51 @@ public:
     }
     // the smallest base memory that holds a whole layer of every size class: with less, one layer call can miss more experts
     // than its class has blocks
-    static size_t least_bytes(const std::vector<size_t> & layer_bytes, int experts) {
-        const auto ec = host_tier_build_expert_classes(int(layer_bytes.size()), experts, layer_bytes);
-        return std::accumulate(ec.sizes.begin(), ec.sizes.end(), size_t(0)) * size_t(std::max(0, experts));
+    static size_t least_bytes(const std::vector<size_t> & layer_bytes, int experts,
+                              const std::vector<std::shared_ptr<const SizedSlots>> & layer_sized = {},
+                              double max_class_ratio = 1.0) {
+        const auto ec = host_tier_build_expert_classes(int(layer_bytes.size()), experts, layer_bytes,
+                                                       layer_sized, max_class_ratio);
+        if (!ec.per_expert)
+            return std::accumulate(ec.sizes.begin(), ec.sizes.end(), size_t(0)) * size_t(std::max(0, experts));
+        size_t sum = 0;
+        for (size_t k = 0; k < ec.sizes.size(); ++k) {
+            int max_cnt = 0;
+            for (size_t l = 0; l < ec.layer_class_counts.size(); ++l)
+                max_cnt = std::max(max_cnt, ec.layer_class_counts[l][k]);
+            sum += ec.sizes[k] * size_t(max_cnt);
+        }
+        return sum;
     }
     // Base byte size adjusted (at most to `max_base_bytes`) to absorb multi-class chunk packing slack when
     // base + `target_chunks` chunks intend to hold every expert of every size class.
     static size_t full_base_bytes(const std::vector<size_t> & layer_bytes, size_t base_bytes, size_t max_base_bytes,
-                                  size_t chunk_bytes, int target_chunks, int experts, double max_class_ratio = 1.0) {
-        const auto ec = host_tier_build_expert_classes(int(layer_bytes.size()), experts, layer_bytes, {}, max_class_ratio);
-        return host_tier_full_base_bytes(base_bytes, max_base_bytes, chunk_bytes, target_chunks, ec.sizes, ec.layer_counts, experts);
+                                  size_t chunk_bytes, int target_chunks, int experts, double max_class_ratio = 1.0,
+                                  const std::vector<std::shared_ptr<const SizedSlots>> & layer_sized = {}) {
+        const auto ec = host_tier_build_expert_classes(int(layer_bytes.size()), experts, layer_bytes,
+                                                       layer_sized, max_class_ratio);
+        if (ec.per_expert) {
+            int base_floor = experts;
+            if (!ec.expert_counts.empty())
+                base_floor = int(std::min<size_t>(size_t(experts), *std::min_element(ec.expert_counts.begin(), ec.expert_counts.end())));
+            return host_tier_full_base_bytes(base_bytes, max_base_bytes, chunk_bytes, target_chunks,
+                                             ec.sizes, ec.expert_counts, 1, base_floor);
+        }
+        return host_tier_full_base_bytes(base_bytes, max_base_bytes, chunk_bytes, target_chunks,
+                                         ec.sizes, ec.layer_counts, experts);
     }
     // Backing slot stride of `layer`'s widest size class (>= layer_bytes(layer) when classes are coalesced).
     size_t block_bytes(int layer) const { return cls(layer).bytes; }
     size_t block_bytes(int layer, int expert) const { return cls_exp(layer, expert).bytes; }
+    // Total backing bytes needed by `layer` across its size classes in this tier.
+    size_t layer_backing_bytes(int layer) const {
+        if (!has_layer(layer)) return 0;
+        if (!has_expert_classes_) return cls(layer).bytes * size_t(experts_);
+        size_t sum = 0;
+        for (int ci : layer_cls(layer))
+            sum += classes_[size_t(ci)]->bytes * size_t(layer_class_counts_[size_t(layer)][size_t(ci)]);
+        return sum;
+    }
     size_t expert_payload_bytes(int layer, int expert) const { return payload_bytes(layer, expert); }
     // Exact expert payload byte size of `layer` (widest slot when per-expert classes active; matches MixedExpertCache::expert_bytes).
     size_t layer_bytes(int layer) const { (void) cls(layer); return layer_bytes_[size_t(layer)]; }
@@ -274,6 +319,12 @@ public:
         int m = std::numeric_limits<int>::max();
         for (int ci : layer_cls(layer)) m = std::min(m, classes_[size_t(ci)]->per_chunk);
         return m == std::numeric_limits<int>::max() ? 0 : m;
+    }
+    int class_per_chunk(int ci) const { return classes_.at(size_t(ci))->per_chunk; }
+    std::vector<int> layer_class_ids(int layer) const {
+        if (!has_layer(layer)) return {};
+        if (!has_expert_classes_) return {class_of_[size_t(layer)]};
+        return layer_classes_[size_t(layer)];
     }
     // the expert's bytes if held (touched), else null
     const char * find(int layer, int expert) { auto & c = cls_exp(layer, expert); const int b = c.index.find(layer, expert); return b < 0 ? nullptr : block(c, b); }
@@ -529,7 +580,7 @@ public:
                 ~PoolGuard() noexcept { if (armed) self->release_pool(); }
             } pool_guard{this, true};
             start_pool_locked();
-            ReadPool & p = *pool_;
+            HostTierReadPool & p = *pool_;
             const size_t n_miss = out.miss_pos.size();
             const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;
             const size_t total_jobs = n_miss * P;
@@ -1028,7 +1079,7 @@ public:
                 ~PoolGuard() noexcept { if (armed) self->release_pool(); }
             } pool_guard{this, true};
             start_pool_locked();
-            ReadPool & p = *pool_;
+            HostTierReadPool & p = *pool_;
             const size_t n_miss = out.miss_pos.size();
             const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;
             const size_t total_jobs = n_miss * P;
@@ -1428,17 +1479,21 @@ public:
 
 private:
     static std::vector<int> class_caps(const std::vector<size_t> & def_weights,
+                                       const std::vector<size_t> & expert_counts,
                                        bool has_deficit,
                                        int target_chunks) {
         // Caps only redistribute surplus blocks into peer classes when >= 2 classes exist.
-        // Floor effective deficit at 32 blocks so tiny-deficit / full-VRAM classes do not cap to 1 block/chunk
-        // and fail downstream per-class minimum-block checks on small (< 32-chunk) hosts.
+        // Floor effective deficit at min(32, class_expert_count) blocks so tiny-deficit classes do not cap to
+        // 1 block/chunk and fail downstream minimum-block checks without inflating small outlier classes beyond
+        // their total expert population.
         if (target_chunks <= 0 || !has_deficit || def_weights.size() <= 1) return {};
         constexpr size_t kMinClassBlocksFloor = 32u;
         std::vector<int> caps(def_weights.size(), 0);
         for (size_t k = 0; k < def_weights.size(); ++k) {
             if (!def_weights[k]) continue;
-            const size_t eff_def = std::max(def_weights[k], kMinClassBlocksFloor);
+            const size_t pop = (k < expert_counts.size()) ? expert_counts[k] : 0u;
+            const size_t floor_k = (pop > 0u) ? std::min(kMinClassBlocksFloor, pop) : kMinClassBlocksFloor;
+            const size_t eff_def = std::max(def_weights[k], floor_k);
             const size_t c = 1u + (eff_def - 1u) / size_t(target_chunks);
             caps[k] = int(std::min<size_t>(c, size_t(std::numeric_limits<int>::max())));
         }
@@ -1490,30 +1545,6 @@ private:
         return *classes_[size_t(k)];
     }
     const Class & cls(int layer) const { return const_cast<HostExpertTier *>(this)->cls(layer); }
-    struct ReadPool {
-        std::mutex mu;
-        std::condition_variable cv_work, cv_done;
-        std::vector<std::thread> workers;
-        bool stop = false;
-        uint64_t gen = 0;
-        size_t active = 0;
-        size_t total_jobs = 0;
-        std::atomic<size_t> next{0};
-        std::atomic<size_t> remaining_workers{0};
-        const std::function<void(size_t)> * job = nullptr;
-        std::function<void()> on_all_done;
-        std::mutex err_mu;
-        std::exception_ptr error;
-        std::vector<uint8_t> failed;
-        ~ReadPool() noexcept {
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                stop = true;
-            }
-            cv_work.notify_all();
-            for (auto & t : workers) if (t.joinable()) t.join();
-        }
-    };
     void load_miss_part(int layer, int id, size_t P, size_t part, char * dst, bool use_raw) const {
         if (P > 1) {
             if (use_raw && raw_part_load_) raw_part_load_(layer, id, int(part), dst);
@@ -1522,51 +1553,19 @@ private:
             load_(layer, id, dst);
         }
     }
-    void publish_pool_job(ReadPool & p, size_t total_jobs, std::function<void(size_t)> job,
+    void publish_pool_job(HostTierReadPool & p, size_t total_jobs, std::function<void(size_t)> job,
                           std::function<void()> on_done) noexcept {
         async_job_ = std::move(job);
-        p.on_all_done = std::move(on_done);
-        p.total_jobs = total_jobs;
-        p.next.store(0, std::memory_order_relaxed);
-        p.remaining_workers.store(p.workers.size(), std::memory_order_relaxed);
-        p.job = &async_job_;
-        p.error = nullptr;
-        {
-            std::lock_guard<std::mutex> plk(p.mu);
-            p.active = p.workers.size();
-            ++p.gen;
-        }
-        p.cv_work.notify_all();
+        p.publish(total_jobs, &async_job_, std::move(on_done));
     }
-    void abort_pool_job(ReadPool & p) noexcept {
-        p.next.store(p.total_jobs, std::memory_order_relaxed);
-        {
-            std::unique_lock<std::mutex> lk(p.mu);
-            p.cv_done.wait(lk, [&] { return p.active == 0; });
-        }
-        p.job = nullptr;
-        p.on_all_done = nullptr;
+    void abort_pool_job(HostTierReadPool & p) noexcept {
+        p.abort();
         async_job_ = nullptr;
         release_pool();
     }
-    void join_pool_with_help(ReadPool & p, std::exception_ptr & error,
+    void join_pool_with_help(HostTierReadPool & p, std::exception_ptr & error,
                              std::vector<uint8_t> & failed, bool & main_helped) {
-        for (size_t i; (i = p.next.fetch_add(1, std::memory_order_relaxed)) < p.total_jobs;) {
-            main_helped = true;
-            try { async_job_(i); } catch (...) {
-                std::lock_guard<std::mutex> g(p.err_mu);
-                if (!p.error) p.error = std::current_exception();
-                p.failed[i] = 1u;
-            }
-        }
-        {
-            std::unique_lock<std::mutex> lk(p.mu);
-            p.cv_done.wait(lk, [&] { return p.active == 0; });
-        }
-        p.job = nullptr;
-        p.on_all_done = nullptr;
-        error = p.error;
-        failed = std::move(p.failed);
+        p.join_with_help(async_job_, error, failed, main_helped);
         async_job_ = nullptr;
         release_pool();
     }
@@ -1594,55 +1593,11 @@ private:
     }
     void start_pool_locked() {
         if (pool_ || readers_ <= 1) return;
-        auto p = std::make_unique<ReadPool>();
-        const int n_bg = readers_ - 1;
-        p->workers.reserve(size_t(n_bg));
 #if defined(__linux__)
-        const bool restore_aff = has_init_affinity_;
-        const cpu_set_t init_aff = init_affinity_;
-        const bool low_prio = reader_low_prio_;
-#endif
-        for (int w = 0; w < n_bg; ++w) {
-#if defined(__linux__)
-            p->workers.emplace_back([rp = p.get(), restore_aff, init_aff, low_prio] {
-                if (low_prio) {
-                    errno = 0;
-                    const int cur = getpriority(PRIO_PROCESS, 0);
-                    const int target = (cur == -1 && errno != 0) ? 10 : std::min(19, cur + 10);
-                    (void) setpriority(PRIO_PROCESS, 0, target);
-                }
-                if (restore_aff) {
-                    (void) pthread_setaffinity_np(pthread_self(), sizeof(init_aff), &init_aff);
-                }
+        pool_ = std::make_unique<HostTierReadPool>(readers_ - 1, reader_low_prio_, has_init_affinity_, init_affinity_);
 #else
-            p->workers.emplace_back([rp = p.get()] {
+        pool_ = std::make_unique<HostTierReadPool>(readers_ - 1);
 #endif
-                uint64_t seen = 0;
-                for (;;) {
-                    {
-                        std::unique_lock<std::mutex> lk(rp->mu);
-                        rp->cv_work.wait(lk, [&] { return rp->stop || rp->gen != seen; });
-                        if (rp->stop) return;
-                        seen = rp->gen;
-                    }
-                    for (size_t i; (i = rp->next.fetch_add(1, std::memory_order_relaxed)) < rp->total_jobs;) {
-                        try { (*rp->job)(i); } catch (...) {
-                            std::lock_guard<std::mutex> g(rp->err_mu);
-                            if (!rp->error) rp->error = std::current_exception();
-                            rp->failed[i] = 1u;
-                        }
-                    }
-                    if (rp->remaining_workers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        if (rp->on_all_done) rp->on_all_done();
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(rp->mu);
-                        if (--rp->active == 0) rp->cv_done.notify_one();
-                    }
-                }
-            });
-        }
-        pool_ = std::move(p);
     }
     // runs n jobs on up to readers_ persistent threads (the calling thread included); a failed job runs `undo`
     // and the first error is rethrown after every job has finished
@@ -1670,33 +1625,9 @@ private:
                 pool_ready = true;
             } catch (...) {}
             if (pool_ready) {
-                ReadPool & p = *pool_;
-                p.total_jobs = n;
-                p.next.store(0, std::memory_order_relaxed);
-                p.remaining_workers.store(p.workers.size(), std::memory_order_relaxed);
-                p.job = &job;
-                p.on_all_done = nullptr;
-                p.error = nullptr;
-                {
-                    std::lock_guard<std::mutex> lk(p.mu);
-                    p.active = p.workers.size();
-                    ++p.gen;
-                }
-                p.cv_work.notify_all();
-                for (size_t i; (i = p.next.fetch_add(1, std::memory_order_relaxed)) < n;) {
-                    try { job(i); } catch (...) {
-                        std::lock_guard<std::mutex> g(p.err_mu);
-                        if (!p.error) p.error = std::current_exception();
-                        p.failed[i] = 1u;
-                    }
-                }
-                {
-                    std::unique_lock<std::mutex> lk(p.mu);
-                    p.cv_done.wait(lk, [&] { return p.active == 0; });
-                }
-                p.job = nullptr;
-                error = p.error;
-                failed = std::move(p.failed);
+                bool dummy = false;
+                pool_->publish(n, &job, nullptr);
+                pool_->join_with_help(job, error, failed, dummy);
                 ran_pool = true;
             }
         }
@@ -1731,6 +1662,7 @@ private:
     int readers_;
     bool freq_mode_ = false;
     bool has_expert_classes_ = false;
+    std::vector<uint8_t> layer_compact_;
     std::vector<size_t> layer_bytes_;
     std::vector<int> class_of_;
     std::vector<int16_t> expert_class_;
@@ -1770,7 +1702,7 @@ private:
     void release_pool() noexcept { pool_busy_.store(false, std::memory_order_release); }
     std::atomic<bool> pool_busy_{false};
     std::function<void(size_t)> async_job_;
-    std::unique_ptr<ReadPool> pool_;
+    std::unique_ptr<HostTierReadPool> pool_;
     bool reader_low_prio_ = false;
 #if defined(__linux__)
     bool has_init_affinity_ = false;

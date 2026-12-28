@@ -920,17 +920,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     void *a8_exp_extra_ws = nullptr;
     size_t a8_exp_extra_ws_bytes = 0;
     static void *a8_ws_or_null(void *ws, size_t cap, size_t need, cudaStream_t stream) {
-        if (need == 0u) return ws;
-        if (ws && need <= cap) return ws;
-        if (stream) {
-            cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
-                throw std::runtime_error(
-                    "deepseek41: pre-allocated FITQ A8 workspace too small during CUDA graph capture (" +
-                    std::to_string(need) + " > " + std::to_string(cap) + ")");
-            }
-        }
-        return nullptr;
+        return tqllm::a8_ws_or_null(ws, cap, need, stream, "deepseek41");
     }
     bool a8_exp_ws_fits(int n) const {
         if (!a8_exp_fmt) return true;

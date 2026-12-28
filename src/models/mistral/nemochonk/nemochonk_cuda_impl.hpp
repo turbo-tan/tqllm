@@ -1078,14 +1078,21 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     static bool expert_gemm_eligible(uint32_t type, const WeightFormat * fmt) noexcept {
         return fmt && (type == GGML_MXFP4 || type == GGML_X3 || fmt->expert_kernel_id() >= 0 || fmt->has_expert_a8());
     }
-    // In the unit of host_tier_total_experts_b, which it is compared with: every expert at the widest one's size.
+    // In the unit of host_tier_total_experts_b, which it is compared with (compact per-expert sum when compact HostTier is active).
     uint64_t current_vram_bank_bytes() const {
         if (!bank) return uint64_t(host_tier_vram_bank_b);
         uint64_t bytes = 0;
         const size_t n = std::min(moe_slot_bytes.size(), size_t(n_local_moe));
         for (size_t mi = 0; mi < n; ++mi) {
             const int sl = bank->slots(int(mi));
-            if (sl > 0 && moe_slot_bytes[mi] > 0) bytes += uint64_t(sl) * uint64_t(moe_slot_bytes[mi]);
+            if (sl <= 0 || moe_slot_bytes[mi] == 0) continue;
+            if (host_tier && host_tier->layer_has_compact_blocks(int(mi)) &&
+                mi < moe_bank.size() && moe_bank[mi].sized &&
+                moe_bank[mi].sized->experts_count() == cfg.n_expert) {
+                bytes += uint64_t(moe_bank[mi].sized->bytes(std::min(sl, cfg.n_expert)));
+            } else {
+                bytes += uint64_t(sl) * uint64_t(moe_slot_bytes[mi]);
+            }
         }
         return bytes > 0 ? bytes : uint64_t(host_tier_vram_bank_b);
     }
@@ -1107,8 +1114,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     }
     void require_usable() const;
     void validate(const uint32_t * ids, uint32_t pos, size_t n) const;
-    static void * a8_ws_or_null(void * base, size_t cap, size_t need) noexcept {
-        return (base && need <= cap) ? base : nullptr;
+    static void * a8_ws_or_null(void * base, size_t cap, size_t need, cudaStream_t stream) {
+        return tqllm::a8_ws_or_null(base, cap, need, stream, "nemochonk");
     }
     bool mat_wants_half(const Mat & m, int n) const;
     bool dsa_wants_half(const NemoChonkLayer & w, int n) const;

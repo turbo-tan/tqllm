@@ -1127,14 +1127,9 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         }
     }
     auto proj_slice = [&](int expert_id, int p, size_t & off_out, size_t & bytes_out) {
-        if (desc.compact_sized) {
-            const auto & sz = desc.compact_sized->of(expert_id);
-            off_out = (p > 0 ? size_t(sz[0]) : 0u) + (p > 1 ? size_t(sz[1]) : 0u);
-            bytes_out = size_t(sz[size_t(p)]);
-        } else {
-            off_out = (p == 0) ? off_g_w : (p == 1 ? off_u_w : off_d_w);
-            bytes_out = desc.piece[size_t(2 * p)];
-        }
+        const size_t def_off = (p == 0) ? off_g_w : (p == 1 ? off_u_w : off_d_w);
+        sized_slot_compact_plane(desc.compact_sized.get(), expert_id, p, def_off,
+                                 desc.piece[size_t(2 * p)], off_out, bytes_out);
     };
     int total_flat = 0;
     for (int g = 0; g < ne; ++g) {
