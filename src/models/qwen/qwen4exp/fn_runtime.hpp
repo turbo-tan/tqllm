@@ -14,6 +14,7 @@ namespace tqllm { class TpComm; }
 #include "kv_store.hpp"
 #include "kv_format.hpp"
 #include "decode_rules.hpp"
+#include "memory_plan.hpp"
 #include "layer_split.hpp"
 #include "qwen4exp.hpp"
 #include "dequant.hpp"
@@ -224,7 +225,8 @@ struct FnTune { int chunk = 16384, sub = 2048, stage = 192, dense_min = 256, bor
 struct FnConfig {
     FnTune tune;
     bool exact = false;  // --exact on: no CPU miss pool (CPU-served experts make greedy text vary run to run)
-    bool exact_strict = false;  // --exact strict: keep BF16 KV and disable default-on SM12x MXFP8 prefill/head GEMMs
+    bool exact_strict = false;  // --exact strict: keep BF16 KV (MXFP8 prefill/head GEMMs already need --exact off, #517)
+    int prefill_mxfp8_override = -1;  // TQFN_PREFILL_MXFP8: -1 auto/plan, 0 off, 1 force on
     bool tree = true;    // --no-tree: chain verify instead of tree verify with DFlash2
     bool gdn_state_f16 = false;  // --gdn-state f16: opt-in FP16 GDN recurrent state storage
     // slots=auto on a card with < 16 GB free after the dense weights (12 / 16 GB cards): CPU expert pool, small MTP bank and
@@ -315,6 +317,9 @@ struct FnRuntime {
     // it); the trim costs 60-100 ms of idle GPU, so a request whose refill fits without it skips it
     size_t trim_below = SIZE_MAX;
     DenseHalfCache dhc;
+    bool fp8_allow_alloc = true;  // disabled during start-up warm-up so slots=auto keeps clean start-up VRAM
+    bool fp8_planned = false;
+    tqllm::flashnext::Fp8PrefillPlan fp8_plan{};
     // pilot hot / cold split (hot_map=) and TQLLM_DEBUG=keep_map (expert pruning: per trunk layer [experts] device mask,
     // 0 kept, -inf pruned); null when off
     const std::vector<int32_t> * hot_map = nullptr;
