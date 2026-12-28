@@ -838,6 +838,7 @@ struct X3Format final : WeightFormat {
     // A prompt chunk, grouped by expert (counts [experts], groups [experts][capacity] of assignments): each expert
     // with tokens is reconstructed to FP16 once (dequant_rows) and multiplied by cuBLAS for all its tokens; the
     // decode step is the trellis matvec, the prompt is GEMM-bound.
+    bool has_expert_gemm() const override { return true; }
     bool has_native_expert_gemm(const Mat& m, int rows) const override {
         if (!x3::x3_window_enabled() || rows <= 0 || (rows % x3::XW_PMOE_WIDE_COLS) != 0) return false;
         ResolvedBank rb{};

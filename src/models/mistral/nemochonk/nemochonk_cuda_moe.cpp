@@ -1362,7 +1362,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         const auto lot_slots = bank->prepare_prefill_lot(mi, lot_experts, 0, protect);
                         bank->wait_misses();
                         const Mat u = bank->up(), d = bank->down();
-                        if (!expert_gemm_eligible(u.type, u.fmt) || !expert_gemm_eligible(d.type, d.fmt)) return false;
+                        if (!expert_gemm_eligible(u.fmt) || !expert_gemm_eligible(d.fmt)) return false;
                         std::vector<int> slot_of(size_t(E), -1);
                         for (size_t i = 0; i < lot_experts.size(); ++i) slot_of[size_t(lot_experts[i])] = lot_slots[i];
                         upload_lot_slots(slot_of, bank_cap);
@@ -1514,6 +1514,33 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
     }
 }
 
+void NemoChonkCuda::capture_moe_inputs(const NemoChonkLayer & w, const float * lat, const int * ids, const float * weights, int n) {
+    const bool head = &w == &mtp.layer;
+    int layer = -1;
+    if (head) {
+        layer = cfg.n_layer;
+    } else {
+        for (size_t i = 0; i < local.size(); ++i) {
+            if (&local[i] == &w) {
+                layer = lo + int(i);
+                break;
+            }
+        }
+        if (layer < 0) return;
+    }
+    if (!moe_dump->wants(layer)) return;
+    const size_t picks = size_t(n) * size_t(cfg.n_expert_used), values = size_t(n) * size_t(cfg.moe_latent_dim);
+    std::vector<float> x(values), wh(picks);
+    std::vector<int32_t> ih(picks);
+    nemochonk_check(cudaMemcpyAsync(x.data(), lat, values * 4, cudaMemcpyDeviceToHost, s()), "capturing expert inputs");
+    nemochonk_check(cudaMemcpyAsync(ih.data(), ids, picks * 4, cudaMemcpyDeviceToHost, s()), "capturing expert routes");
+    nemochonk_check(cudaMemcpyAsync(wh.data(), weights, picks * 4, cudaMemcpyDeviceToHost, s()), "capturing expert weights");
+    synchronize();
+    std::vector<__half> xh(values);
+    for (size_t i = 0; i < values; ++i) xh[i] = __float2half_rn(x[i]);
+    moe_dump->write(layer, n, cfg.moe_latent_dim, cfg.n_expert_used, xh.data(), ih.data(), wh.data(), nullptr);
+}
+
 // Unified Shortcut-MoE block (decode n == 1, verify n = 2..8, and chunked prefill n = 1..1024).
 void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify,
                                   const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan, bool assume_full_gpu,
@@ -1531,7 +1558,7 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     const bool need_lat_h = use_cpu || mi < 0 || size_t(mi) >= moe_is_a8.size() || !moe_is_a8[size_t(mi)];
     const bool copy_cpu_x = use_cpu && pinned_cpu_x != nullptr;
     const bool do_lg = (layer_slot_idx >= 0) && !is_prefill && !unbanked && !assume_full_gpu &&
-                       overlap_ready && layer_graphs_enabled() &&
+                       overlap_ready && layer_graphs_enabled() && !moe_dump->on() &&
                        layer_a8_dense_ws_fits(w, n) && (!full_gpu || a8_exp_ws_fits(mi, n));
 
     if (do_lg && full_gpu) {
@@ -1612,6 +1639,7 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
 
     // 1. Pre-mixer shortcut readout + router + latent_down (MUST read streams_buf before mixer writes it!)
     emit_pre();
+    if (moe_dump->on()) capture_moe_inputs(w, lat_p, expert_ids, route_weights, n);
     if (overlap_ready && !full_gpu && !is_prefill) (void)cudaStreamQuery(s());
 
     const bool trace_blk = nc_trace_on();

@@ -163,6 +163,7 @@ struct Mxfp4 final : WeightFormat {
     bool has_expert_matvec() const override { return true; }
     bool has_expert_matvec2() const override { return true; }
     bool has_expert_dedup() const override { return true; }
+    bool has_expert_gemm() const override { return true; }
     static void check_expert_bank(const char * op, const Mat & m, int rows, int experts, int capacity) {
         if (experts > 0 && capacity > 0 && (rows <= 0 || int64_t(experts) * int64_t(rows) > int64_t(m.rows)))
             throw std::invalid_argument(std::string("MXFP4: ") + op + " rows exceed matrix bank");

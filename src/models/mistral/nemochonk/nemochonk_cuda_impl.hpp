@@ -15,6 +15,7 @@
 #include "image_cache_key.hpp"
 #include "int8_gemm.cuh"
 #include "kv_store.hpp"
+#include "moe_dump.hpp"
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_plan.hpp"
 #include "os_file.hpp"
@@ -1126,6 +1127,11 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t dense_requant_count = 0;
     uint64_t dense_requant_src_bytes = 0;
     uint64_t dense_requant_dst_bytes = 0;
+    MoeDump moe_dump_owned{tqllm::moe_dump_spec()};
+    MoeDump * moe_dump = &moe_dump_owned;  // expert input capture (TQLLM_DEBUG=moe_dump)
+    // Appends n latent rows and their routes [n][top-k] when the capture wants w; trunk layers only.
+    void capture_moe_inputs(const NemoChonkLayer & w, const float * lat, const int * ids, const float * weights, int n);
+    void capture_mtp_moe_inputs(int n);
     __half * expert_lat_h = nullptr;      // [chunk, latent_dim]
     __nv_bfloat16 * expert_up_b = nullptr;    // [chunk * K, ff_exp]
     __half * expert_act_h = nullptr;          // [chunk * K, ff_exp]
@@ -1216,9 +1222,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     void restore_from_park(int park_idx, uint32_t pos);
 
     // Forward helpers
-    static bool expert_gemm_eligible(uint32_t type, const WeightFormat * fmt) noexcept {
-        return fmt && (type == GGML_MXFP4 || type == GGML_X3 || fmt->expert_kernel_id() >= 0 || fmt->has_expert_a8());
-    }
+    static bool expert_gemm_eligible(const WeightFormat * fmt) noexcept { return fmt && (fmt->has_expert_gemm() || fmt->has_expert_a8()); }
     // In the unit of host_tier_total_experts_b, which it is compared with (compact per-expert sum when compact HostTier is active).
     uint64_t current_vram_bank_bytes() const {
         if (!bank) return uint64_t(host_tier_vram_bank_b);

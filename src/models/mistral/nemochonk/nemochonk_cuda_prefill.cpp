@@ -657,7 +657,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
             const auto & w = local[size_t(blk - lo)];
             const bool is_banked_moe = w.has_moe && w.float_experts[0].p == nullptr && bank != nullptr;
             const bool skip_final_moe = is_banked_moe && (blk + 1 == hi) && (hi == cfg.n_layer) &&
-                                        !do_sample && !(mtp.loaded && ingest_mtp);
+                                        !do_sample && !(mtp.loaded && ingest_mtp) &&
+                                        !moe_dump->wants(blk);
             const bool sp_layer_a8_ready =
                 is_banked_moe && !skip_final_moe && sp.whole_a8.q != nullptr && layer_a8_fmt(w) == sw_a8_wf;
             // Snapshot CPU-lane eligibility before Pass A so Pass B never reads unstaged sp.h_lat_h if plan_slots shrinks.
@@ -860,6 +861,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                                    sp.whole_weights + size_t(woff) * size_t(K), E, K,
                                                    cfg.expert_weights_norm, cfg.routed_scale,
                                                    cfg.router_bias_on_logits, nw, s());
+                    if (moe_dump->on()) capture_moe_inputs(w, lat_p, ids_dst, sp.whole_weights + size_t(woff) * size_t(K), nw);
                     __half * lat_h_dst = nullptr;
                     if (!sp_layer_a8_ready || sp_layer_cpu_ready) {
                         __half * const lat_stage = sp.d_lat_h_stage[use_async_mpre ? cur_slot : 0u];

@@ -7,8 +7,11 @@
 #include "nemochonk_plan_preload_tests.hpp"
 
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <vector>
+
+namespace nemochonk_test { void run_nemochonk_rate_group_tests(const std::filesystem::path & dir); }  // nemochonk_rate_groups.cpp
 
 namespace {
 
@@ -1845,6 +1848,7 @@ int main() {
               "nemochonk_fitq2_scratch_bytes: joined gdp_qkvg above 8192 rows reserves two splits");
     }
 
+    nemochonk_test::run_nemochonk_rate_group_tests(std::filesystem::temp_directory_path());
     // Per-layer MXFP4 multi-part plan & row-slice partitioning (nemochonk_host_tier_part_plan / nemochonk_mxfp4_row_slice).
     {
         const auto p_single = nemochonk_host_tier_part_plan(false, false);

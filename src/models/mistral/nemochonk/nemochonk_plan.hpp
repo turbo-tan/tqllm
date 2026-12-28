@@ -5,6 +5,7 @@
 #include "cpu_kquant.hpp"
 #include "expert_bank_plan.hpp"
 #include "fitq_rules.hpp"
+#include "fnt_slots.hpp"
 #include "graph_plan.hpp"
 #include "host_expert_tier_plan.hpp"
 #include "host_pinned_chunk.hpp"

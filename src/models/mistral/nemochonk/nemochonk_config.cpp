@@ -5,6 +5,7 @@
 #include "fitq_codec.hpp"
 #include "fitq_v2.hpp"
 #include "nemochonk_pattern.hpp"
+#include "rate_group_slots.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -561,6 +562,7 @@ void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg) 
     auto check_expert_tensor = [&](const std::string & name, const std::vector<uint64_t> & expect) {
         check_tensor(g, name, expect);
         const auto & t = g.tensors.at(name);
+        if (t.rate_groups) throw std::runtime_error("nemochonk: expert tensor " + name + " still has rate groups (rate_groups_as_slots)");
         if ((t.type == GGML_X3 || t.type == GGML_FITQ2_EXPS) && !t.make_slice) {
             throw std::runtime_error("nemochonk: physical GGUF " +
                                      std::string(t.type == GGML_FITQ2_EXPS ? "FITQ 2.0" : "X3") +
@@ -848,7 +850,8 @@ void nemochonk_overlay_mtp_gguf(GgufFile & base, const std::string & mtp_path) {
     if (base_cfg.dialect != NemoChonkDialect::LlamaCpp)
         throw std::runtime_error("nemochonk: sidecar MTP overlay requires canonical LlamaCpp/HF dialect");
 
-    const GgufFile sidecar = gguf_open(mtp_path);
+    GgufFile sidecar = gguf_open(mtp_path);
+    rate_groups_as_slots(sidecar);
     if (!sidecar.has("general.architecture") || !nemochonk_is_arch(sidecar.str("general.architecture")))
         throw std::runtime_error("nemochonk: MTP sidecar GGUF is not a nemochonk model: " + mtp_path);
 

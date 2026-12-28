@@ -1,9 +1,10 @@
 #pragma once
 // Pure host (CUDA-free) helper to build per-layer SizedSlots tables from GGUF/HF routed expert
-// tensors that store per-expert layouts (GGML_X3 mixed bpw, GGML_FITQ2_EXPS mixed codes).
+// tensors that store per-expert layouts (GGML_X3 mixed bpw, GGML_FITQ2_EXPS mixed codes, FNT slots).
 // Shared across MoE engines (DeepSeek-V4.1, NemoChonk) so VRAM planners, MixedExpertCache,
 // HostExpertTier, and HostTierCpuExec walk one single source of truth.
 #include "fitq_mat.hpp"
+#include "fnt_slots.hpp"
 #include "gguf.hpp"
 #include "sized_slots.hpp"
 #include "x3_record.hpp"
@@ -20,6 +21,7 @@ namespace tqllm {
 inline uint32_t gguf_expert_layout_bytes(uint32_t type, int rows, int cols, uint8_t layout) noexcept {
     if (type == GGML_FITQ2_EXPS) return uint32_t(fitq2_layout_slot_bytes(rows, cols, layout));
     if (type == GGML_X3 || type == 0u) return uint32_t(x3_padded_slot_bytes(rows, cols, uint32_t(layout) * 8u));
+    if (type == GGML_FNT_SLOTS || type == GGML_FNT_SLOTS768) return uint32_t(fnt_slot_bytes(rows, cols, layout, type == GGML_FNT_SLOTS ? 512 : 768));
     return 0u;
 }
 
