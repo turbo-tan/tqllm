@@ -1,5 +1,6 @@
 #pragma once
 // Pure CUDA-free VRAM / host-RAM budget planner and multi-GPU layer split planner for NemoChonk.
+#include "nemochonk_unified_rules.hpp"
 #include "cpu_iq.hpp"
 #include "cpu_kquant.hpp"
 #include "expert_bank_plan.hpp"
@@ -1223,23 +1224,6 @@ inline size_t nemochonk_cold_host_tier_target_bytes(size_t total_experts_bytes, 
     return (cold_def <= total_experts_bytes - std::min(total_experts_bytes, slack))
                ? (cold_def + slack)
                : total_experts_bytes;
-}
-
-// Memory kept outside the expert banks. Where the GPU and the CPU share it (GB10), a large model leaves the system at least
-// 8 GiB and has 8 GiB for the work buffers of long prompts: without that the default plan takes all memory and the
-// machine stops answering.
-inline constexpr size_t kNemoChonkUnifiedSystemFloor = size_t(8) << 30;
-inline constexpr size_t kNemoChonkUnifiedReserve = kNemoChonkUnifiedSystemFloor + (size_t(8) << 30);
-inline constexpr size_t nemochonk_effective_keep_free(size_t keep_free, bool unified, size_t experts_bytes) noexcept {
-    return unified && experts_bytes > (size_t(1) << 30) ? std::max(keep_free, kNemoChonkUnifiedReserve) : keep_free;
-}
-
-// A GPU that shares its memory with the CPU (GB10) has one pool for the expert banks and the RAM tier: the tier may take
-// half of the pool and never cuts the banks below `min_bank`. The tier adds no memory there; it brings the direct disk
-// reads and the CPU lane that a model larger than memory needs. `asked`: TQLLM_HOST_TIER in bytes, 0 for auto.
-inline constexpr size_t nemochonk_unified_tier_cap(size_t pool_bytes, size_t min_bank, size_t asked = 0) noexcept {
-    const size_t half = std::min(pool_bytes / 2u, pool_bytes > min_bank ? pool_bytes - min_bank : size_t(0));
-    return asked ? std::min(asked, half) : half;
 }
 
 // Chunks of the RAM tier that hold every expert without a VRAM slot, each expert size in its own blocks. `block_bytes`: one

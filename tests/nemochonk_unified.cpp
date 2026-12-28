@@ -44,6 +44,25 @@ int main() {
     check(nemochonk_unified_tier_cap(5 * kGiB, 7 * kGiB) == 0, "unified_tier: no room for a tier");
     check(nemochonk_unified_tier_cap(0, 0) == 0, "unified_tier: empty pool");
 
+    check(nemochonk_unified_tier_cap(10 * kGiB, 7 * kGiB, 0, kGiB) == 2 * kGiB, "unified_tier: the tier's device buffers stay beside the banks' minimum");
+    check(nemochonk_unified_tier_cap(8 * kGiB, 7 * kGiB, 0, 2 * kGiB) == 0, "unified_tier: no room beside its own buffers");
+    // The tier's bytes are part of the overhead: a tier that shrinks later gives them back, the page tables stay.
+    check(nemochonk_unified_overhead(31 * kGiB, 30 * kGiB, 20 * kGiB) == 21 * kGiB, "unified_overhead: a smaller tier is charged less");
+    check(nemochonk_unified_overhead(31 * kGiB, 30 * kGiB, 30 * kGiB) == 31 * kGiB, "unified_overhead: unchanged tier");
+    check(nemochonk_unified_overhead(1 * kGiB, 0, 30 * kGiB) == 1 * kGiB, "unified_overhead: a card with its own memory is unchanged");
+
+    {   // Attaching between requests: 14 GiB free is above the tier's own reserve (12) and below the banks' reserve (16).
+        const size_t chunk = kGiB / 2, tier_res = 12 * kGiB, keep = kNemoChonkUnifiedReserve;
+        check(nemochonk_unified_attach_reserve(tier_res, keep, 0, chunk) == keep - chunk, "attach: the banks' reserve stays free");
+        check(nemochonk_unified_attach_reserve(tier_res, keep, 40 * kGiB, chunk) == keep + 40 * kGiB - chunk, "attach: banks not built yet are counted");
+        check(nemochonk_unified_attach_reserve(20 * kGiB, keep, 0, chunk) == 20 * kGiB, "attach: a larger reserve is kept");
+        check(nemochonk_unified_attach_reserve(0, keep, SIZE_MAX, chunk) == SIZE_MAX - chunk, "attach: no overflow");
+    }
+    check(nemochonk_shared_room(0, kGiB, 0), "room: a card with its own memory is not limited");
+    check(nemochonk_shared_room(9 * kGiB, kGiB, 8 * kGiB), "room: exactly the floor stays");
+    check(!nemochonk_shared_room(9 * kGiB, kGiB + 1, 8 * kGiB), "room: one byte below the floor");
+    check(!nemochonk_shared_room(7 * kGiB, 0, 8 * kGiB), "room: already below the floor");
+
     if (!g_fail) std::printf("nemochonk_unified: ok\n");
     return g_fail ? 1 : 0;
 }
