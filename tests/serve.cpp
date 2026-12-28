@@ -1376,6 +1376,56 @@ int main(int argc, char ** argv) {
                 }
         }
 
+        // A chat shortened twice (Fred's review of #684): rows overwritten before the first cut must not count as kept after it.
+        // A ring tagged by position plays every turn; what a turn reuses must still be there.
+        for (int window : {8, 2048}) {
+            const uint32_t spill = window == 8 ? 2u : 16u;
+            const int ring = window == 8 ? 14 : 3136;
+            std::vector<uint32_t> tags(size_t(ring), UINT32_MAX), copy, chat;
+            tqllm::MuseRingState st{ring, window, 0, 0, 0};
+            uint32_t turn_end = 0, kept_turns = 0, restored = 0;
+            bool ok = true;
+            auto write = [&](uint32_t from, uint32_t to) { for (uint32_t p = from; p < to; ++p) tags[p % uint32_t(ring)] = p; };
+            auto turn = [&](const std::vector<uint32_t> & prompt, uint32_t answer) {
+                const auto r = tqllm::muse_turn_reuse(chat, prompt, turn_end, st, {}, spill);
+                if (r.restore_model) tags = copy;
+                for (uint32_t p = r.keep > uint32_t(window) ? r.keep - uint32_t(window) : 0u; p < r.keep; ++p) ok &= tags[p % uint32_t(ring)] == p;
+                st.floor = tqllm::muse_floor_after(st, r.restore_model, r.keep, uint32_t(chat.size()), spill);
+                kept_turns += r.keep > 0;
+                restored += r.restore_model;
+                write(r.keep, uint32_t(prompt.size()));
+                chat = prompt;
+                turn_end = uint32_t(prompt.size());
+                st.saved_at = 0;
+                for (uint32_t i = 0; i < answer; ++i) {
+                    const uint32_t pos = uint32_t(chat.size());
+                    if (tqllm::muse_ring_copy_due(turn_end, pos, st, spill)) copy = tags, st.saved_at = pos, st.saved_floor = st.floor;
+                    write(pos, pos + 1u + spill);  // a rejected draft writes past the kept token
+                    chat.push_back(1000000u + pos);
+                }
+                return r.keep;
+            };
+            std::vector<uint32_t> text(9000);
+            for (size_t i = 0; i < text.size(); ++i) text[i] = uint32_t(100u + i);
+            auto head = [&](size_t n) { return std::vector<uint32_t>(text.begin(), text.begin() + long(n)); };
+            if (window == 2048) {
+                turn(head(4000), 1);
+                check(turn(head(3001), 1) == 3000u, "muse turn: the first cut keeps what the ring still holds");
+                check(turn(head(2), 1) == 0u, "muse turn: the second cut reads afresh, its rows are gone");
+            }
+            uint32_t rnd = 12345u;
+            auto next = [&](uint32_t n) { return (rnd = rnd * 1103515245u + 12345u) / 65536u % n; };
+            const uint32_t span = window == 8 ? 40u : 5000u;
+            for (int i = 0; i < (window == 8 ? 20000 : 300); ++i) {
+                auto p = head(1u + next(span));
+                if (next(3) == 0 && !chat.empty()) p.assign(chat.begin(), chat.end()), p.push_back(7u);  // the whole chat goes on
+                if (p.size() > 8000) p = head(1u + next(span));
+                turn(p, next(uint32_t(ring) * 2u));
+            }
+            check(ok, "muse turn: every position a turn reuses is still in the ring");
+            check(kept_turns > 50u && restored > 5u, "muse turn: the random chats do reuse and restore");
+        }
+
         // F5: muse_continuation_prefix_reuse exact SWA ring wrap formula (n_swa=2048: swa_ring=2240 -> 3485u, swa_ring=2048 -> 0u).
         {
             std::vector<uint32_t> held(3492);

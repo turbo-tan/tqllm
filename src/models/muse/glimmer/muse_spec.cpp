@@ -429,9 +429,7 @@ uint32_t MuseEngine::step(uint32_t id, uint32_t pos, bool sample, float *) {
     SlotState & st = sl();
     begin_turn(st, 0u);
     forward(&id, 1, pos, sample, false);
-    if (st.cached.size() > pos) {
-        st.cached.resize(pos);
-    }
+    if (st.cached.size() > pos) shorten_kept(st, pos);
     if (st.cached.size() == pos) {
         st.cached.push_back(id);
     }
@@ -450,9 +448,7 @@ bool MuseEngine::prefill_state(const std::vector<uint32_t> & tokens, uint32_t po
     }
     SlotState & st = sl();
     begin_turn(st, 0u);
-    if (st.cached.size() > pos) {
-        st.cached.resize(pos);
-    }
+    if (st.cached.size() > pos) shorten_kept(st, pos);
     run(tokens.data(), int(tokens.size()), pos, false);
     if (st.cached.size() == pos) {
         st.cached.insert(st.cached.end(), tokens.begin(), tokens.end());
@@ -511,12 +507,14 @@ void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count
     reused_ = keep;
     const bool same_turn = muse_same_turn(continuation_, st.turn_end, keep);
     if (same_turn) keep_turn_end(cur_slot_, uint32_t(st.cached.size()), uint32_t(prompt.size()));
+    MuseTurnReuse plan;
     if (prompt_cache_) {
         note_prompt_change(st.cached, prompt, keep, debug_on("reuse"));
-        const MuseTurnReuse plan = turn_reuse(st, prompt);
-        if (keep > 0u && plan.keep == keep) return_to_turn_end(cur_slot_, plan);
+        plan = turn_reuse(st, prompt);
+        if (plan.keep != keep) plan = {};
+        if (keep > 0u) return_to_turn_end(cur_slot_, plan);
     }
-    st.cached.resize(keep);
+    shorten_kept(st, keep, plan);
     shrink_slot_kv(cur_slot_, uint32_t(prompt.size()));
     if (keep == 0u) unpark_drafter(uint32_t(prompt.size()) + kMaxVerifyN);
     ensure_slot_kv(cur_slot_, step_end(prompt.size()));  // before the drafter reads along: this may take its memory
@@ -1001,9 +999,7 @@ void MuseEngine::verify_dev(int n, uint32_t pos, const uint32_t * h_drafts, uint
     } else {
         read_verify_top16(n);
     }
-    if (st.cached.size() > pos) {
-        st.cached.resize(pos);
-    }
+    if (st.cached.size() > pos) shorten_kept(st, pos);
     if (st.cached.size() == pos) {
         st.cached.push_back(anchor);
         if (n > 1) {
@@ -1021,9 +1017,7 @@ void MuseEngine::verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next
     }
     SlotState & st = sl();
     forward(t, n, pos, true, true);
-    if (st.cached.size() > pos) {
-        st.cached.resize(pos);
-    }
+    if (st.cached.size() > pos) shorten_kept(st, pos);
     if (st.cached.size() == pos) {
         st.cached.insert(st.cached.end(), t, t + n);
     }
