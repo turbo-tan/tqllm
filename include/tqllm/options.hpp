@@ -39,6 +39,8 @@ struct EngineOptions {
                                   // boxes and a restored one must not meet another conversation's stand-ins
     int prefill_int8 = -1;  // --prefill-int8 on|off: prefill GEMMs in int8 (per-row x per-token scales) default on RTX 30 / 40 / 50, opt-in elsewhere (sm_80+)
     int prefill_fp8 = -1;  // --prefill-fp8 on|off: prefill GEMMs in FP8 (E4M3, per-row x per-token scales); default on GB10 (validated), opt-in on other sm_89+ GPUs
+    int nemo_chunk = 0;      // --nemochonk-chunk N: NemoChonk prefill chunk rows (0: default 512 if hidden > 4096 else 1024; 32..8192)
+    int nemo_super_max = 0;  // --nemochonk-super-max N: NemoChonk super-window token cap (0: default 32768; 64..131072)
     bool prompt_cache = false;  // --prompt-cache on|off: each slot keeps its conversation's cache and prefills only the
                                 // part of a new prompt past the shared prefix (on with --kv-compact)
     bool prompt_cache_set = false;  // --prompt-cache given: without it an engine may choose by memory fit (Flash-Next on unified

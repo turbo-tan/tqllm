@@ -2,6 +2,7 @@
 // window.hpp: the host-visible plan of the X3 window GEMV (kernels in gemv_window.cu). Plain C++ so the
 // format layer (src/formats/x3.cpp) can build a list without seeing a kernel: one XwList = the row parts of
 // one matvec that share a codec; the codec table's `window` entry runs it.
+#include "pmoe_policy.hpp"
 #include "x3_record.hpp"
 
 #include <cuda_fp16.h>

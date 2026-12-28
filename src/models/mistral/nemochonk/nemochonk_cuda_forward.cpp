@@ -500,7 +500,8 @@ void NemoChonkCuda::project_head_rows(const float * x_in, const __half * x_h, fl
         const int step = std::max(1, head.fmt->max_matvec_cols());
         for (int d = 0; d < n; d += step) {
             const int nd = std::min(step, n - d);
-            project(head, x_in + size_t(d) * size_t(cfg.hidden), nullptr, out + size_t(d) * size_t(cfg.vocab), nd);
+            const size_t off = size_t(d) * size_t(head.cols);
+            project(head, x_in + off, x_h ? x_h + off : nullptr, out + size_t(d) * size_t(cfg.vocab), nd);
         }
         return;
     }
@@ -622,7 +623,7 @@ void NemoChonkCuda::run_gdp_layer(const NemoChonkLayer & w, int n, const __half 
         } else {
             if (w.gdp_vg_fused.p) {
                 float * vg_dst = (n == 1 && w.gdp_qk_fused.p) ? (gdp_fused_out + qd + kd) : gdp_fused_out;
-                project(w.gdp_vg_fused, x_buf, x_h, vg_dst, n);
+                project(w.gdp_vg_fused, x_buf, x_h, vg_dst, n, true, /*reuse_i8_x=*/qk_used_i8);
                 if (n == 1) {
                     v_p = vg_dst;
                     g_p = v_p + vd;
@@ -852,11 +853,23 @@ void NemoChonkCuda::run_2mat_ffn(const Mat & up, const Mat & down, float * out, 
             return;
         }
     }
-    const bool dn_half = down.fmt && !down.fmt->has_a8() &&
-                         (mat_wants_half(down, n) ||
-                          (down.type != GGML_BF16 && size_t(n) * size_t(down.cols) <= input_half_elems));
-    nemochonk_cuda::clamped_relu_sqr_f32(ffn_hid_buf, ffn_hid_buf, dn_half ? input_half : nullptr,
-                                         n * F, cfg.relu_clamp, s());
+    const size_t dn_elems = size_t(n) * size_t(down.cols);
+    const bool dn_a8 = down.fmt && down.fmt->has_a8();
+    // project() tries mat_wants_half() before native BF16 GEMM (covers small batches and rows <= 1024),
+    // so BF16 input reuse is valid only when project() enters the native BF16 GEMM path.
+    const bool dn_bf16 = down.fmt && !dn_a8 && down.type == GGML_BF16 && input_bf16 &&
+                         !mat_wants_half(down, n) && dn_elems <= input_half_elems;
+    const bool dn_half = down.fmt && !dn_a8 && !dn_bf16 &&
+                         (mat_wants_half(down, n) || (down.type != GGML_BF16 && dn_elems <= input_half_elems));
+    if (dn_bf16) {
+        nemochonk_cuda::clamped_relu_sqr_f32_to_bf16(ffn_hid_buf, input_bf16, size_t(n) * size_t(F), cfg.relu_clamp, s());
+        project(down, ffn_hid_buf, nullptr, out, n, /*allow_i8=*/false, /*reuse_i8_x=*/false,
+                /*reuse_bf16_x=*/true);
+        return;
+    }
+    // Every dn_half dispatch consumes input_half directly; skip writing the unread FP32 activation copy.
+    nemochonk_cuda::clamped_relu_sqr_f32(ffn_hid_buf, dn_half ? nullptr : ffn_hid_buf,
+                                         dn_half ? input_half : nullptr, size_t(n) * size_t(F), cfg.relu_clamp, s());
     project(down, ffn_hid_buf, dn_half ? input_half : nullptr, out, n, /*allow_i8=*/false);
 }
 

@@ -1147,10 +1147,11 @@ int main(int argc, char ** argv) try {
         check(!x3::xw_pmoe_promote_narrow_tails(9, 0, 8, 8, 170), "tail_promote: exceeds w64_lim");
         check(!x3::xw_pmoe_promote_narrow_tails(INT_MAX, 1, 8, 36, 82), "tail_promote: INT_MAX overflow safe");
 
-        // Live GPU bitwise check: 10 same-codec experts at c=13 (tail_cnt=10 > w64_lim=8 => stays unpromoted
-        // narrow16, exercising L.n<=XW_MAX_N zero-fill in xw_pmoe_had_in) must match per-expert promoted wide64
-        // (tail_cnt=1 => promoted to wide64, exercising L.n>XW_MAX_N skip-zero-fill) bit for bit.
-        const int E10 = 10, c10 = 13, r10 = 512, k10 = 1024;
+        // Live GPU bitwise check: (XW_PMOE_MAX_PARTS + 1) same-codec experts at c=13 (tail_cnt > w64_lim => stays
+        // unpromoted narrow16 on both <128-SM and >=128-SM cards, exercising L.n<=XW_MAX_N zero-fill in
+        // xw_pmoe_had_in) must match per-expert promoted wide64 (tail_cnt=1 => promoted to wide64, exercising
+        // L.n>XW_MAX_N skip-zero-fill) bit for bit.
+        const int E10 = x3::XW_PMOE_MAX_PARTS + 1, c10 = 13, r10 = 512, k10 = 1024;
         std::vector<char> raw10;
         for (int e = 0; e < E10; ++e) {
             const X3Record rec = x3_record_make(r10, k10, 48u, X3_CODEC_MUL1);
@@ -1181,7 +1182,7 @@ int main(int argc, char ** argv) try {
         ck(cudaMemsetAsync(dy_prom, 0xA5, size_t(tot10) * r10 * 2, s));
         check(wf->expert_gemm_with_host_counts(m10, dx10, dy_unprom, r10, nullptr, cnt10.data(), dg10, c10, E10, 1,
                                                true, s),
-              "tail_promote: 10-expert unpromoted narrow16 pass");
+              "tail_promote: (MAX_PARTS+1)-expert unpromoted narrow16 pass");
         for (int e = 0; e < E10; ++e) {
             std::vector<int> one_cnt(E10, 0);
             one_cnt[size_t(e)] = c10;

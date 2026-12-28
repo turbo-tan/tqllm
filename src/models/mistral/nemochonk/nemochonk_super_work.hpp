@@ -273,7 +273,7 @@ struct NemoChonkSuperWork {
                   int scr_half, size_t max_expert_slot_bytes,
                   bool in_vram_streams, bool want_cpu_stage, __half * shared_pinned_cpu_x,
                   int n_subs, bool allow_streams_alt = false, int local_ranks = 1,
-                  const WeightFormat * all_a8_wf = nullptr, size_t shared_floor = 0) {
+                  const WeightFormat * all_a8_wf = nullptr, size_t alt_need_pad = 0, size_t shared_floor = 0) {
         const int W = tokens;
         owner_stream = stream;
         this->stage = &cache;
@@ -316,21 +316,6 @@ struct NemoChonkSuperWork {
                     h_stage_ready = cache.h_in[size_t(b)].try_take(stage_elems) && cache.h_out[size_t(b)].try_take(stage_elems);
                 if (!h_stage_ready)
                     for (int b = 0; b < 2; ++b) { cache.h_in[size_t(b)].reset(); cache.h_out[size_t(b)].reset(); }
-            }
-            if ((h_host_reg || h_stage_ready) && allow_streams_alt && n_subs >= 2) {
-                void * p_alt = nullptr;
-                if (cudaMalloc(&p_alt, stage_bytes) == cudaSuccess && p_alt) {
-                    NemoChonkAlloc tmp_alt(p_alt);
-                    bool ev_ok = true;
-                    for (int b = 0; b < 2 && ev_ok; ++b)
-                        ev_ok = dev_h2d[size_t(b)].try_create() && dev_comp[size_t(b)].try_create() && dev_d2h[size_t(b)].try_create();
-                    if (ev_ok) {
-                        streams_alt_mem = std::move(tmp_alt);
-                        streams_alt = static_cast<float *>(streams_alt_mem.get());
-                    }
-                } else {
-                    (void)cudaGetLastError();
-                }
             }
         }
 
@@ -421,6 +406,27 @@ struct NemoChonkSuperWork {
                 d_groups[size_t(b)] = reinterpret_cast<int *>(take(sz_grp));
                 d_gather_tok[size_t(b)] = reinterpret_cast<int *>(take(sz_map));
                 d_scatter_asg[size_t(b)] = reinterpret_cast<int *>(take(sz_map));
+            }
+        }
+
+        // Allocate optional streams_alt only after the mandatory device arena has been reserved.
+        if (!in_vram_streams && (h_host_reg || h_stage_ready) && allow_streams_alt && n_subs >= 2) {
+            const size_t stage_bytes = size_t(chunk) * size_t(S) * size_t(H) * sizeof(float);
+            const size_t free_after_arena = device_free_bytes();
+            if (free_after_arena > alt_need_pad && free_after_arena - alt_need_pad > stage_bytes) {
+                void * p_alt = nullptr;
+                if (cudaMalloc(&p_alt, stage_bytes) == cudaSuccess && p_alt) {
+                    NemoChonkAlloc tmp_alt(p_alt);
+                    bool ev_ok = true;
+                    for (int b = 0; b < 2 && ev_ok; ++b)
+                        ev_ok = dev_h2d[size_t(b)].try_create() && dev_comp[size_t(b)].try_create() && dev_d2h[size_t(b)].try_create();
+                    if (ev_ok) {
+                        streams_alt_mem = std::move(tmp_alt);
+                        streams_alt = static_cast<float *>(streams_alt_mem.get());
+                    }
+                } else {
+                    (void)cudaGetLastError();
+                }
             }
         }
 

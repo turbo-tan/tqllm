@@ -29,19 +29,6 @@
 namespace tqllm {
 namespace {
 
-// Sort a merge batch's (assignment, source row) pairs by assignment into `map` (sorted ids at [0, n), rows at
-// [cap, cap + n)) for weighted_sorted_add_bf16_f32: the FP32 merge order then depends only on routing.
-void fill_sorted_scatter_map(const int * asg, int n, int cap, int * map) {
-    std::vector<std::pair<int, int>> v(static_cast<size_t>(n));
-    for (int r = 0; r < n; ++r) v[size_t(r)] = {asg[r], r};
-    std::sort(v.begin(), v.end());
-    for (int i = 0; i < n; ++i) {
-        map[i] = v[size_t(i)].first;
-        map[cap + i] = v[size_t(i)].second;
-    }
-}
-
-
 using namespace tqllm_cuda;
 
 using nemochonk_detail::SuperExtPinGuard;
@@ -125,7 +112,7 @@ int NemoChonkCuda::choose_super_window(int total, std::vector<int> * pass_widths
     const size_t local_ranks = size_t(std::max(1, tp ? tp->local_ranks() : 1));
     const size_t avail_host = host_available_ram_bytes() / local_ranks;
     const bool multi_gpu = tp && tp->world() > 1;
-    const int max_win = kNemoChonkSuperMaxPartialRam;
+    const int max_win = super_max_win;
 
     const size_t max_slot_b = max_moe_slot_bytes;
     const size_t stride_est = max_slot_b ? ((max_slot_b + 4095u) & ~size_t(4095u)) : 0u;
@@ -404,16 +391,20 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
         cudaStream_t copy_s = bank_miss_stream ? bank_miss_stream : (miss_stream ? miss_stream.get() : s());
         cudaStream_t d2h_s = (d2h_stream && d2h_stream.get() != s()) ? d2h_stream.get() : copy_s;
         bool allow_streams_alt = false;
+        size_t alt_need_pad = 0;
         if (!in_vram_streams && copy_s != s() && max_pass_subs >= 2) {
             const size_t alt_b = size_t(chunk) * h_stride * sizeof(float);
+            const int eff_chunk_est = std::min(max_pass_w, chunk);
+            const size_t arena_est = size_t(nemochonk_super_prefill_dev_bytes(
+                max_pass_w, L, K, eff_chunk_est * K, E, eff_chunk_est));
             const size_t free_v = device_free_bytes();
-            const size_t need_pad = shared_floor_b() + unbuilt_planned_bytes() + remaining_lazy_vram_pad(sw_horizon) + (size_t(160) << 20);
-            if (free_v > need_pad + alt_b) allow_streams_alt = true;
+            alt_need_pad = shared_floor_b() + unbuilt_planned_bytes() + remaining_lazy_vram_pad(sw_horizon) + (size_t(160) << 20);
+            if (free_v > alt_need_pad + arena_est + alt_b) allow_streams_alt = true;
         }
         const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
         sp.allocate(max_pass_w, chunk, H, S, L, E, K, s(), copy_s, d2h_s, sw_cache, nvme_wave_slots, max_slot_b,
                     in_vram_streams, any_cpu_layer, pinned_cpu_x, max_pass_subs, allow_streams_alt, local_ranks,
-                    all_banked_moe_a8 ? sw_a8_wf : nullptr, shared_floor_b());
+                    all_banked_moe_a8 ? sw_a8_wf : nullptr, alt_need_pad, shared_floor_b());
         struct TempDequantScratchGuard {
             __half *& ptr; size_t & elems; __half * orig_ptr; size_t orig_elems;
             MixedExpertCache * cache = nullptr; bool attached_scratch = false;
@@ -1043,7 +1034,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                                         cudaMemcpyHostToDevice, s()),
                                         "uploading super-window gather map");
                         int * h_sorted = sp.sorted_scatter_map(buf);
-                        fill_sorted_scatter_map(h.assignment, a_batch, sp.batch_cap, h_sorted);
+                        nemochonk_fill_sorted_scatter_map(h.assignment, a_batch, sp.batch_cap, h_sorted);
                         nemochonk_check(cudaMemcpyAsync(sp.d_scatter_asg[size_t(buf)], h_sorted,
                                                         size_t(a_batch) * sizeof(int),
                                                         cudaMemcpyHostToDevice, s()),
@@ -1115,7 +1106,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                                   d.fmt->expert_a8_extra_bytes(L, F, r_sw_base, false), s()));
                             if (!dn_fused) {
                                 nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h,
-                                                                              a_batch * F, cfg.relu_clamp, s());
+                                                                              size_t(a_batch) * size_t(F), cfg.relu_clamp, s());
                             }
                         }
                         if (!dn_fused) run_proj(d, L, F, expert_act_h, expert_down_b, d_mmq, "down");
@@ -1125,7 +1116,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                         "uploading super-window sorted rows");
                         nemochonk_cuda::weighted_sorted_add_bf16_f32(expert_down_b, sp.d_scatter_asg[size_t(buf)],
                                                                      sp.d_gather_tok[size_t(buf)], sp.whole_weights,
-                                                                     sp.whole_lat_acc, a_batch, L, K, s());
+                                                                     sp.whole_lat_acc, W, a_batch, L, K, s());
                         meta.copied.record(s(), "nemochonk: super-window metadata");
                     };
 
@@ -1419,7 +1410,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                                             cudaMemcpyHostToDevice, s()),
                                             "uploading super-window CPU-lane outputs");
                             int * h_sorted = sp.sorted_scatter_map(buf);
-                            fill_sorted_scatter_map(sw_cache.cpu_asg.data() + off, cnt, sp.batch_cap, h_sorted);
+                            nemochonk_fill_sorted_scatter_map(sw_cache.cpu_asg.data() + off, cnt, sp.batch_cap, h_sorted);
                             nemochonk_check(cudaMemcpyAsync(sp.d_scatter_asg[size_t(buf)], h_sorted,
                                                             size_t(cnt) * sizeof(int),
                                                             cudaMemcpyHostToDevice, s()),
@@ -1429,7 +1420,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                             "uploading super-window CPU-lane sorted rows");
                             nemochonk_cuda::weighted_sorted_add_bf16_f32(expert_down_b, sp.d_scatter_asg[size_t(buf)],
                                                                          sp.d_gather_tok[size_t(buf)], sp.whole_weights,
-                                                                         sp.whole_lat_acc, cnt, L, K, s());
+                                                                         sp.whole_lat_acc, W, cnt, L, K, s());
                             meta.copied.record(s(), "nemochonk: super-window metadata");
                         }
                         sw_cache.cpu_out.copied.record(s(), "nemochonk: super-window CPU outputs");

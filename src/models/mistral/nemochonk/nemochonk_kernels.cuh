@@ -51,9 +51,11 @@ void layernorm_f32(const float * x, const float * w, const float * b,
 
 // Clamped squared-ReLU: x <= 0 ? 0 : (clamp * tanh(x / clamp))^2 (or x^2 if clamp <= 0).
 void clamped_relu_sqr_f32(const float * in, float * out_f32, __half * out_h,
-                          int count, float clamp_scale, cudaStream_t s);
+                          size_t count, float clamp_scale, cudaStream_t s);
+void clamped_relu_sqr_f32_to_bf16(const float * in, __nv_bfloat16 * out,
+                                  size_t count, float clamp_scale, cudaStream_t s);
 void clamped_relu_sqr_bf16_to_half(const __nv_bfloat16 * in, __half * out,
-                                   int count, float clamp_scale, cudaStream_t s);
+                                   size_t count, float clamp_scale, cudaStream_t s);
 void clamped_relu_sqr_bf16_to_half_grouped(const __nv_bfloat16 * in, __half * out,
                                            const int * counts, const int * groups,
                                            int n_slots, int group_cap, int width,
@@ -79,7 +81,8 @@ void weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_id
 // Deterministic form of the above: rows sorted by assignment id (sorted_asg[i], source row src_row[i]); each token's
 // rows are added in that order by one thread per column, so the sum is independent of scheduling.
 void weighted_sorted_add_bf16_f32(const __nv_bfloat16 * src, const int * sorted_asg, const int * src_row,
-                                  const float * weights, float * dst, int count, int width, int top_k, cudaStream_t s);
+                                  const float * weights, float * dst, int tokens, int count, int width, int top_k,
+                                  cudaStream_t s);
 
 // Unpack row-fused projection outputs [n, sum(w_i)] into separate contiguous buffers [n, w_i] (for n > 1).
 void split_2_f32(const float * src, float * d0, int w0, float * d1, int w1, int n, cudaStream_t s);
