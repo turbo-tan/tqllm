@@ -313,7 +313,7 @@ void test_dequant_records_f32() {
 }
 
 void test_kslice_wide_nt_blk_and_prefetch() {
-    // Exercise widened L1d nt_blk regimes (1-pass, balanced multi-pass, kMaxNt=64 clamp), narrow tail
+    // Exercise widened L1d nt_blk regimes (1-pass, balanced multi-pass, M=4..6 kMaxNt=(352-18*M)/M), narrow tail
     // sub-bands (1, 2, 3, and 8 tiles where kPfDist=4 wraps into ki+1), single-tile kn=1 slices,
     // padded max-width slots (trellis ending at allocation boundary), and the rows=2688/cols=1536/KH=4/M=4
     // terminal-row pointer boundary under ASan/UBSan.
@@ -391,15 +391,18 @@ void test_kslice_wide_nt_blk_and_prefetch() {
                   "wide kslice parity kh=" + std::to_string(tc.kh) + " R=" + std::to_string(tc.R) +
                   " m=" + std::to_string(m));
 
-            // Narrow tail sub-bands [tiles_n - w, tiles_n) for w in {1, 2, 3, 8} + kn=1 final K-tile.
-            if (tc.C == 128 && m <= 3) {
+            // Narrow tail sub-bands [tiles_n - w, tiles_n) for w in {1, 2, 3, 8} + uneven kMaxNt/stream_once=false parity.
+            if (tc.C == 128 && (m <= 3 || (tc.kh == 6 && m >= 4))) {
                 const int nt_hi = tc.R / 16;
-                for (int w_tiles : {1, 2, 3, 8}) {
+                const std::vector<int> widths = (m <= 3) ? std::vector<int>{1, 2, 3, 8} : std::vector<int>{3, 41, 53, 71};
+                for (int w_tiles : widths) {
+                    if (w_tiles > nt_hi) continue;
                     const int nt_lo = nt_hi - w_tiles;
                     std::vector<std::vector<float>> sub(size_t(m), std::vector<float>(size_t(w_tiles) * 16u, 0.0f));
                     float * sp[6];
                     for (int t = 0; t < m; ++t) sp[t] = sub[size_t(t)].data();
-                    x3_matmul_kslice(view, xh_ptrs, m, 0, tc.C / 16, sp, /*accumulate=*/false, nt_lo, nt_hi);
+                    x3_matmul_kslice(view, xh_ptrs, m, 0, tc.C / 16, sp, /*accumulate=*/false, nt_lo, nt_hi,
+                                     /*stream_once=*/(w_tiles & 1) != 0);
                     for (int t = 0; t < m; ++t) {
                         for (int i = 0; i < w_tiles * 16; ++i)
                             check(sub[size_t(t)][size_t(i)] == acc[size_t(t)][size_t(nt_lo) * 16u + size_t(i)],
@@ -507,6 +510,70 @@ void test_kslice_subnormal_and_nonfinite() {
     bool any_nonfin = false;
     for (float v : acc_ref) if (!std::isfinite(v)) any_nonfin = true;
     check(any_nonfin, "+Inf input propagates cleanly through fallback");
+
+    // All -0.0f input takes the exact zero fast-path (no division by zero or NaN).
+    std::vector<float> x_neg0(C, -0.0f);
+    const float * x0p = x_neg0.data();
+    std::fill(acc_got.begin(), acc_got.end(), 123.0f);
+    x3_matmul_kslice(view, &x0p, 1, 0, C / 16, &gp, /*accumulate=*/false);
+    for (float v : acc_got) check(v == 0.0f, "-0.0f kslice produces exact 0.0f");
+
+    // Exact round-to-nearest-even proof for AVX2 int16 quantize_xh16_slice (both q0 lane 1 and q1 lane 9).
+    // With amax=32767 (inv=1.0f), 0.5 -> 0 (+255 bias only) and 1.5 -> 2 (-255 bias only); wrong rounding shifts
+    // rows by mul1(w[r,lane]) - 510 in [-510, +510]. Guarded to match cpu_x3.cpp's AVX2+FMA dispatch.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+        auto run1 = [&](int lane, float xv) {
+            float x[16] = {32767.0f};
+            x[lane] = xv;
+            std::vector<float> a(R, 0.0f);
+            const float * px = x;
+            float * pa = a.data();
+            x3_matmul_kslice(view, &px, 1, 0, 1, &pa, /*accumulate=*/false);
+            return a;
+        };
+        const struct { float half_v, even_v, diff; } tie_cases[4] = {
+            {0.5f, 0.0f, 255.0f}, {-0.5f, 0.0f, -255.0f}, {1.5f, 2.0f, -255.0f}, {-1.5f, -2.0f, 255.0f},
+        };
+        for (int lane : {1, 9}) {
+            for (const auto & tc : tie_cases) {
+                const auto ah = run1(lane, tc.half_v), ae = run1(lane, tc.even_v);
+                for (int r = 0; r < R; ++r)
+                    check(std::fabs((ah[size_t(r)] - ae[size_t(r)]) - tc.diff) <= 4.0f,
+                          "round-to-nearest-even tie parity lane=" + std::to_string(lane));
+            }
+        }
+    }
+#endif
+
+    // Halfway .5 ties, mixed subnormal+normal, and M=4..6 bit-exact parity vs M=1 (incl. stream_once=false).
+    const float tie_vals[16] = {
+        32767.0f, -32767.0f, 0.5f, -0.5f, 1.5f, -1.5f, 2.5f, -2.5f,
+        32766.5f, -32766.5f, 1e-40f, -1e-40f, -0.0f, 0.0f, 123.5f, -124.5f,
+    };
+    std::vector<std::vector<float>> tx(6, std::vector<float>(C, 0.0f));
+    const float * txp[6];
+    for (int t = 0; t < 6; ++t) {
+        for (int k = 0; k < C; ++k) tx[size_t(t)][size_t(k)] = tie_vals[(k + t * 3) & 15];
+        txp[t] = tx[size_t(t)].data();
+    }
+    std::vector<std::vector<float>> ref1(6, std::vector<float>(R, 0.0f));
+    for (int t = 0; t < 6; ++t) {
+        float * p1 = ref1[size_t(t)].data();
+        x3_matmul_kslice(view, &txp[t], 1, 0, C / 16, &p1, /*accumulate=*/false);
+        for (float v : ref1[size_t(t)]) check(std::isfinite(v), "tie kslice M=1 finite");
+    }
+    for (int m : {4, 5, 6}) {
+        for (bool so : {true, false}) {
+            std::vector<std::vector<float>> gotm(size_t(m), std::vector<float>(R, 0.0f));
+            float * pm[6];
+            for (int t = 0; t < m; ++t) pm[t] = gotm[size_t(t)].data();
+            x3_matmul_kslice(view, txp, m, 0, C / 16, pm, /*accumulate=*/false, 0, -1, so);
+            for (int t = 0; t < m; ++t)
+                check(gotm[size_t(t)] == ref1[size_t(t)],
+                      "tie/subnormal M=" + std::to_string(m) + " 0-ULP == M=1");
+        }
+    }
 }
 
 void test_pmoe_mix_coalesce() {

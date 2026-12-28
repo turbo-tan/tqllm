@@ -973,11 +973,13 @@ void test_x3_clamped_relu_sqr() {
                 HostTierCpuExec exec4_nb(H, F_nb, 4);
                 HostTierCpuExec::StageProf prof_nb{};
                 exec4_nb.set_stage_prof(&prof_nb);
-                for (int ne_case : {1, 2, 3, 5, 6, 7}) {
+                for (int ne_case : {1, 2, 3, 5, 6, 7, -5}) {
                     std::vector<HostTierCpuAssignment> nasgs;
                     int nrow = 0;
-                    for (int e = 0; e < ne_case; ++e) {
-                        const int nt_e = (e == 0 && ne_case == 7) ? 7
+                    const int n_exp = std::abs(ne_case);
+                    for (int e = 0; e < n_exp; ++e) {
+                        const int nt_e = (ne_case == -5) ? (5 - e)
+                                         : (e == 0 && ne_case == 7) ? 7
                                          : (e == 0 && (ne_case == 2 || ne_case == 5)) ? 4 : 1;
                         const char * bp = (e & 1) ? bnb1.data() : bnb0.data();
                         for (int t = 0; t < nt_e; ++t) nasgs.push_back({(e + t) % N_TOK, nrow++, e, bp});
@@ -1014,9 +1016,9 @@ void test_x3_clamped_relu_sqr() {
                 }
             }
 
-            // 3-matrix SwiGLU uneven N-band parity (H=512, F=2304 -> f_blks=18 on 4t -> nc=4),
-            // K-slice fallback boundary (H=512, F=1408 -> f_blks=11), and tall H>=F (H=1536, F=1536 ->
-            // f_blks=12 where nband_chunks==4, gated to full-width K-slice Stage 1+2).
+            // 3-matrix SwiGLU uneven N-band parity (H=256, F=2304 -> f_blks=18 on 4t -> use_nband),
+            // K-slice fallback boundary (H=256, F=1408 -> f_blks=11), and tall H>=F (H=1536, F=1536 ->
+            // f_blks=12 gated to full-width K-slice Stage 1+2).
             for (const auto [H_sw, F_sw] : {std::pair{H, 2304}, std::pair{H, 1408}, std::pair{1536, 1536}}) {
                 auto make_3mat = [&]() {
                     auto g = fill_x3(F_sw, H_sw, 6), u = fill_x3(F_sw, H_sw, 6), d = fill_x3(H_sw, F_sw, 6);
@@ -1368,43 +1370,6 @@ void test_iq2xxs_clamped_relu_sqr_fused_q8() {
     const HostTierCpuTiming tc_iq2 = exec4.calibrate(desc);
     check(tc_iq2.valid() && tc_iq2.estimate_ms(1) > 0.0 && tc_iq2.estimate_ms(4) >= tc_iq2.estimate_ms(1),
           "calibrate valid & monotonic for 2-mat IQ2_XXS ClampedReluSqr");
-}
-
-void test_x3_nband_chunks() {
-    struct Case { int f_blks, b_ne, threads; bool hetero; int want; };
-    const int imax = std::numeric_limits<int>::max();
-    const Case cases[] = {
-        // Degenerate / single-thread / overflow boundaries
-        {0, 1, 8, false, 0}, {2, 1, 8, false, 0}, {56, 0, 8, false, 0}, {56, 1, 1, false, 0},
-        {imax, 1, imax, false, 0}, {imax, 2, imax, true, 0}, {imax, 2, imax - 1, true, 0},
-        // 8-core exact-divisor preservation (F=7168 -> f_blks=56)
-        {56, 1, 8, false, 8}, {56, 1, 8, true, 8}, {56, 2, 8, false, 4}, {56, 2, 8, true, 8},
-        {56, 3, 8, false, 8}, {56, 4, 8, false, 2}, {56, 4, 8, true, 4}, {56, 8, 8, true, 2},
-        {56, 12, 8, true, 2}, {56, 16, 8, true, 1},
-        // 16-core uneven + hetero upgrade (f_blks=56)
-        {56, 1, 16, false, 16}, {56, 2, 16, false, 8}, {56, 2, 16, true, 16},
-        {56, 3, 16, false, 16}, {56, 4, 16, false, 4}, {56, 4, 16, true, 8},
-        // 12-core uneven & 14-thread capped prefill (f_blks=56)
-        {56, 1, 12, false, 12}, {56, 2, 12, false, 6}, {56, 2, 12, true, 12},
-        {56, 3, 12, false, 4}, {56, 3, 12, true, 8}, {56, 4, 12, false, 3},
-        {56, 1, 14, false, 14}, {56, 2, 14, false, 7}, {56, 2, 14, true, 14},
-        // 3-matrix SwiGLU geometry (F=2304 -> f_blks=18)
-        {18, 1, 8, false, 0}, {18, 2, 8, false, 4}, {18, 4, 8, false, 2}, {18, 4, 8, true, 4},
-        {18, 1, 16, false, 0}, {18, 4, 16, false, 4},
-        // K-slice fallback (floor < 3) & hetero doubling (floor < 6) boundaries
-        {56, 1, 24, false, 0}, {56, 2, 24, true, 12}, {56, 1, 32, false, 0}, {56, 2, 32, false, 16},
-        {11, 1, 4, false, 0}, {11, 2, 4, true, 2},
-        {12, 1, 4, false, 4}, {12, 2, 4, true, 4},
-        {14, 2, 4, false, 2}, {14, 2, 4, true, 4},
-        {19, 2, 6, false, 3}, {19, 2, 6, true, 6},
-    };
-    for (const auto & c : cases) {
-        const int got = host_tier_x3_nband_chunks(c.f_blks, c.b_ne, c.threads, c.hetero);
-        check(got == c.want,
-              "x3_nband_chunks(" + std::to_string(c.f_blks) + "," + std::to_string(c.b_ne) + "," +
-              std::to_string(c.threads) + "," + std::to_string(int(c.hetero)) + ")=" +
-              std::to_string(got) + " != " + std::to_string(c.want));
-    }
 }
 
 void test_x3_kslice_and_sched_helpers() {
@@ -1789,8 +1754,8 @@ void test_x3_plan_kslices_and_swiglu() {
     }
 
     // 2) Full coverage, non-overlap, LPT task ordering, and exact slot accounting across DS41 & NemoChonk shapes.
-    auto verify_plan = [](int n_units, int min_u, const std::vector<int> & nts, int th) {
-        const auto p = host_tier_x3_plan_kslices(n_units, min_u, nts.data(), int(nts.size()), th, 64);
+    auto verify_plan = [](int n_units, int min_u, const std::vector<int> & nts, int th, double ov = 0.045) {
+        const auto p = host_tier_x3_plan_kslices(n_units, min_u, nts.data(), int(nts.size()), th, 64, ov);
         const int nm = int(nts.size());
         check(int(p.mat_ns.size()) == nm && int(p.mat_acc_off.size()) == nm, "plan_kslices vector sizes match");
         size_t exp_acc = 0, exp_tasks = 0;
@@ -1847,6 +1812,11 @@ void test_x3_plan_kslices_and_swiglu() {
     const auto p_het = verify_plan(144, 4, {4, 4, 1, 1}, 16);
     check(p_het.mat_ns[0] >= p_het.mat_ns[2] && p_het.mat_ns[1] >= p_het.mat_ns[3],
           "plan_kslices gives heavier multi-token matrices >= slices than 1-token matrices");
+    // Stage 1 N-band overhead=0.015 avoids idle-core cliffs on ne=th-2/th-1 and weights heavy experts.
+    const auto p_nb14 = verify_plan(56, 3, std::vector<int>(14, 1), 16, 0.015);
+    check(p_nb14.tasks.size() >= 16u, "N-band ne=14 on 16t fills all 16 cores");
+    const auto p_nb_het = verify_plan(56, 3, {6, 5, 4, 3, 2, 1}, 16, 0.015);
+    check(p_nb_het.mat_ns[0] > p_nb_het.mat_ns[5], "N-band assigns more bands to heavier expert");
 
     // 3) AVX2 SwiGLU accuracy & special-value parity:
     //    lanes [0..7] hold strictly finite boundary inputs (exercises AVX2 vector path, incl. +/-87, >87, |u|>limit);
@@ -1965,7 +1935,6 @@ void test_pin_offset_disjoint_slices() {
 int main() try {
     test_supports();
     test_f16_to_f32();
-    test_x3_nband_chunks();
     test_x3_kslice_and_sched_helpers();
     test_x3_plan_kslices_and_swiglu();
     for (int kh : {4, 5, 6, 7, 8}) test_x3_multithread_dedup(kh);
