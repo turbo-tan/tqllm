@@ -1,3 +1,4 @@
+#include "core/device_caps.hpp"
 #include "common.cuh"
 #include "decode_rules.hpp"
 #include "device_caps.hpp"
@@ -835,7 +836,7 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
         float * work = gdn_work_acquire(need, s);
         if (!work) throw std::runtime_error("Flash-Next GDN: workspace allocation failed");
         float * qk = work, * gates = work + size_t(n) * 2 * kh * dim;
-        static const bool sm80 = [] { int dev = 0, ma = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma >= 8; }();
+        const bool sm80 = tqllm::has_mma_m16n8();  // of the current device
         if (sm80 && dim == 128 && n >= 16)
             fn_gdn_prep_gates4_k<<<dim3(unsigned((n + 3) / 4), unsigned(kh)), dim3(32, 4), 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, n, eps);
         else

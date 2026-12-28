@@ -6,6 +6,7 @@
 #pragma once
 namespace gdntc {
 constexpr int C = 16, S = 128, VS = 32;
+constexpr float ER = 16.f;  // the update is packed as e / ER: a residual can be a multiple of the largest FP16 state value
 struct Coef { float ce[C][C], co[C][C], b[C], bg[C], g[C], gc, pad[3]; };  // 16-byte multiple
 __device__ __forceinline__ void mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if __CUDA_ARCH__ >= 800
@@ -165,7 +166,7 @@ __global__ void __launch_bounds__(128) gdn_tc16_scan_k(const float * __restrict_
 #pragma unroll
                 for (int i = 0; i < 4; ++i) { e[i] = fmaf(q.ce[tq + i][j], r, e[i]); o[i] = fmaf(q.co[tq + i][j], r, o[i]); }
             }
-            *reinterpret_cast<uint32_t *>(&ES[v][tq]) = pack(e[0], e[1]); *reinterpret_cast<uint32_t *>(&ES[v][tq + 2]) = pack(e[2], e[3]);
+            *reinterpret_cast<uint32_t *>(&ES[v][tq]) = pack(e[0] / ER, e[1] / ER); *reinterpret_cast<uint32_t *>(&ES[v][tq + 2]) = pack(e[2] / ER, e[3] / ER);
 #pragma unroll
             for (int i = 0; i < 4; ++i) if (tq + i < cn) out[((int64_t(c) * C + tq + i) * vh + head) * S + v0 + v] = o[i]; }
         __syncthreads();
@@ -173,11 +174,12 @@ __global__ void __launch_bounds__(128) gdn_tc16_scan_k(const float * __restrict_
             a[0] = *reinterpret_cast<const uint32_t *>(&ES[vr][tg]); a[1] = *reinterpret_cast<const uint32_t *>(&ES[vr + 8][tg]);
             a[2] = *reinterpret_cast<const uint32_t *>(&ES[vr][8 + tg]); a[3] = *reinterpret_cast<const uint32_t *>(&ES[vr + 8][8 + tg]);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) { const __half * r = &KT[b][kb + i * 8 + g][tg];
+            for (int i = 0; i < 8; ++i) { const __half * r = &KT[b][kb + i * 8 + g][tg]; float d[4] = {};
+                mma(d, a, *reinterpret_cast<const uint32_t *>(r), *reinterpret_cast<const uint32_t *>(r + 8));
 #pragma unroll
-                for (int x = 0; x < 4; ++x) st[i][x] *= gc;
-                mma(st[i], a, *reinterpret_cast<const uint32_t *>(r), *reinterpret_cast<const uint32_t *>(r + 8)); } }
+                for (int x = 0; x < 4; ++x) st[i][x] = fmaf(d[x], ER, st[i][x] * gc); } }
         put_state();
+        __syncthreads();  // the next pass stages into this chunk's buffers: every thread is done reading them
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i)

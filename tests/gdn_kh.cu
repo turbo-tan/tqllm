@@ -53,6 +53,7 @@ int main() {
                 cudaMemcpy(da, ah.data(), ah.size() * 4, cudaMemcpyHostToDevice);
                 std::vector<float> yr[2], sr[2]; tqllm_cuda::fn_gdn_set_kh(1);
                 for (int fast = 0; fast < 2; ++fast) {
+                    cudaMemset(dy, 0xff, size_t(m) * vh * dim * 4); cudaMemset(dnext, 0xff, st.size() * 4);  // NaN: a value that is not written fails
                     tqllm_cuda::fn_gdn(dx, da, db, dn, dw, ds, dnext, dy, kh, vh, dim, m, eps, nullptr, false, grouped, fast != 0);
                     if (cudaDeviceSynchronize() != cudaSuccess) return 1;
                     yr[fast].resize(size_t(m) * vh * dim); sr[fast].resize(st.size());
@@ -91,6 +92,26 @@ int main() {
         }
         cudaFree(dx); cudaFree(da); cudaFree(db); cudaFree(dn); cudaFree(dw); cudaFree(ds); cudaFree(dnext); cudaFree(dy);
     }
+    }
+    {   // a residual above the largest FP16 value: the last token flips a state of 40000 (update -80000)
+        const int vh = 32, n = 256, channels = (2 * kh + vh) * dim; const size_t ns = size_t(vh) * dim * dim, no = size_t(n) * vh * dim;
+        std::vector<float> x(size_t(n) * channels), a(size_t(n) * vh, -30.f), b(size_t(n) * vh, 30.f), neg(vh, -1.f), bias(vh), st(ns);
+        for (int t = n - 2; t < n; ++t) {
+            float * r = &x[size_t(t) * channels];
+            for (int h = 0; h < kh; ++h) { r[h * dim] = 1.f; r[(kh + h) * dim] = t == n - 2 ? 1.f : -1.f; }
+            for (int h = 0; h < vh; ++h) r[(2 * kh + h) * dim] = 40000.f;
+        }
+        auto up = [](const std::vector<float> & v) { float * p; cudaMalloc(&p, v.size() * 4); cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice); return p; };
+        float * dx = up(x), * da = up(a), * db = up(b), * dn = up(neg), * dw = up(bias), * ds = up(st), * dnext = up(st), * dy; cudaMalloc(&dy, no * 4);
+        std::vector<float> y[2], nx[2]; tqllm_cuda::fn_gdn_set_kh(1);
+        for (int fast = 0; fast < 2; ++fast) {
+            cudaMemset(dy, 0xff, no * 4); cudaMemset(dnext, 0xff, ns * 4); y[fast].resize(no); nx[fast].resize(ns);
+            tqllm_cuda::fn_gdn(dx, da, db, dn, dw, ds, dnext, dy, kh, vh, dim, n, eps, nullptr, false, false, fast != 0);
+            cudaMemcpy(y[fast].data(), dy, no * 4, cudaMemcpyDeviceToHost); cudaMemcpy(nx[fast].data(), dnext, ns * 4, cudaMemcpyDeviceToHost);
+        }
+        const float eo = rel(y[0], y[1]), en = rel(nx[0], nx[1]); ok = ok && eo < 2e-3f && en < 2e-3f && nx[0][0] < -39000.f;
+        std::printf("GDN large update: state %.0f, max rel err out %.2e, state %.2e\n", nx[1][0], eo, en);
+        for (float * p : {dx, da, db, dn, dw, ds, dnext, dy}) cudaFree(p);
     }
     std::printf(ok ? "GDN_KH PASS\n" : "GDN_KH FAIL\n");
     return ok ? 0 : 1;
