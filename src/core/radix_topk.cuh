@@ -115,6 +115,173 @@ __device__ __forceinline__ bool radix_find_bin_256(const uint32_t * __restrict__
     return false;
 }
 
+// Warp-aggregated histogram increment for a single radix bin (scalar atomicAdd fallback below sm_70).
+template <class HistT>
+__device__ __forceinline__ void radix_hist_bin_warp(bool match, uint32_t bin, int lane, HistT * hist) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+    const uint32_t active = __ballot_sync(0xffffffffu, match);
+    if (match) {
+        const uint32_t peers = __match_any_sync(active, bin);
+        if (lane == __ffs(int(peers)) - 1) atomicAdd(&hist[bin], HistT(__popc(peers)));
+    }
+#else
+    (void)lane;
+    if (match) atomicAdd(&hist[bin], HistT(1));
+#endif
+}
+
+// One 256-thread histogram pass over keys matching (key & prev_mask) == prev_pref into hist[0..kNbins-1].
+template <int kNbins, bool kWarpAgg = true, bool kCheckPrefix = true, class KeyFn>
+__device__ __forceinline__ void radix_hist_pass_256(int n, int shift, uint32_t bmask,
+                                                    uint32_t prev_pref, uint32_t prev_mask,
+                                                    uint32_t * hist, KeyFn key_fn) {
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    for (int i = tid; i < kNbins; i += 256) hist[i] = 0u;
+    __syncthreads();
+    if constexpr (kWarpAgg) {
+        for (int base = 0; base < n; base += 256) {
+            const int i = base + tid;
+            bool active = false;
+            uint32_t bin = 0u;
+            if (i < n) {
+                const uint32_t u = key_fn(i);
+                if (!kCheckPrefix || (u & prev_mask) == prev_pref) {
+                    active = true;
+                    bin = (u >> shift) & bmask;
+                }
+            }
+            radix_hist_bin_warp(active, bin, lane, hist);
+        }
+    } else {
+        (void)lane;
+        for (int i = tid; i < n; i += 256) {
+            const uint32_t u = key_fn(i);
+            if (!kCheckPrefix || (u & prev_mask) == prev_pref) {
+                atomicAdd(&hist[(u >> shift) & bmask], 1u);
+            }
+        }
+    }
+    __syncthreads();
+}
+
+// Descending bin reduction over hist[0..kNbins-1] at bit offset shift, updating (out_pref, out_rem).
+template <int kNbins>
+__device__ __forceinline__ bool radix_reduce_bins_256(const uint32_t * __restrict__ hist,
+                                                      int shift,
+                                                      uint32_t cur_pref, uint32_t cur_rem,
+                                                      uint32_t * warp_tot,
+                                                      uint32_t & out_pref, uint32_t & out_rem,
+                                                      uint32_t * out_before = nullptr,
+                                                      uint32_t * out_count = nullptr) {
+    int b = 0;
+    uint32_t before = 0u, count = 0u;
+    if (radix_find_bin_256<kNbins>(hist, cur_rem, warp_tot, b, before, count)) {
+        out_pref = cur_pref | (uint32_t(b) << shift);
+        out_rem = cur_rem - before;
+        if (out_before) *out_before = before;
+        if (out_count) *out_count = count;
+        return true;
+    }
+    return false;
+}
+
+template <int kShift, int kNbins>
+__device__ __forceinline__ void radix_reduce_bins_256(const uint32_t * __restrict__ hist,
+                                                      uint32_t cur_pref, uint32_t cur_rem,
+                                                      uint32_t * warp_tot,
+                                                      uint32_t & out_pref, uint32_t & out_rem) {
+    (void)radix_reduce_bins_256<kNbins>(hist, kShift, cur_pref, cur_rem, warp_tot, out_pref, out_rem);
+}
+
+// One <=8-bit (256-bin) MSB radix pass on 256 threads with warp-aggregated histogramming and exact early-exit.
+template <int kNbins = 256, bool kWarpAgg = true, class KeyFn>
+__device__ __forceinline__ bool radix_topk_pass_256(int n, int shift, uint32_t bmask,
+                                                    uint32_t * hist, uint32_t * warp_tot,
+                                                    uint32_t & s_prefix, uint32_t & s_mask,
+                                                    int & s_rem, int & s_gt, int & s_done,
+                                                    KeyFn key_fn) {
+    const uint32_t pref = s_prefix;
+    const uint32_t msk = s_mask;
+    const int rem = s_rem;
+    const int gt = s_gt;
+    radix_hist_pass_256<kNbins, kWarpAgg, true>(n, shift, bmask, pref, msk, hist, key_fn);
+
+    uint32_t next_pref = 0u, next_rem = 0u, excl = 0u, v = 0u;
+    if (radix_reduce_bins_256<kNbins>(hist, shift, pref, uint32_t(rem), warp_tot,
+                                      next_pref, next_rem, &excl, &v)) {
+        s_prefix = next_pref;
+        s_mask = msk | (bmask << shift);
+        s_gt = gt + int(excl);
+        s_rem = int(next_rem);
+        if (v == next_rem) s_done = 1;
+    }
+    __syncthreads();
+    return s_done != 0;
+}
+
+// Exact 4x8-bit MSB radix threshold finder over n elements on a 256-thread block.
+template <class KeyFn>
+__device__ __forceinline__ void radix_topk_threshold_4x8_256(int n, int k,
+                                                             uint32_t * hist256, uint32_t * warp_tot,
+                                                             uint32_t & s_prefix, uint32_t & s_mask,
+                                                             int & s_rem, int & s_gt, int & s_done,
+                                                             uint32_t & thresh_out, int & eq_take_out,
+                                                             KeyFn key_fn) {
+    if (n <= 0 || k <= 0) {  // (UINT32_MAX, 0) selects nothing in radix_compact_threshold_256
+        thresh_out = UINT32_MAX;
+        eq_take_out = 0;
+        return;
+    }
+    if (threadIdx.x == 0) {
+        s_prefix = 0u;
+        s_mask = 0u;
+        s_rem = k;
+        s_gt = 0;
+        s_done = 0;
+    }
+    __syncthreads();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (radix_topk_pass_256(n, shift, 0xFFu, hist256, warp_tot, s_prefix, s_mask, s_rem, s_gt, s_done, key_fn)) {
+            break;
+        }
+    }
+    thresh_out = s_prefix;
+    eq_take_out = k - s_gt;
+}
+
+// 1-block 3-pass (11, 11, 10)-bit MSB radix threshold finder on 256 threads (hist2048 has >= 2048 entries).
+template <class KeyFn>
+__device__ __forceinline__ void radix_topk_threshold_11_11_10_256(int n, int top_k,
+                                                                  uint32_t * hist2048, uint32_t * warp_tot,
+                                                                  uint32_t & s_pref, uint32_t & s_rem,
+                                                                  KeyFn key_fn) {
+    if (int(threadIdx.x) == 0) {
+        s_pref = top_k > 0 ? 0u : UINT32_MAX;  // (UINT32_MAX, 0) selects nothing in radix_compact_threshold_256
+        s_rem = top_k > 0 ? uint32_t(top_k) : 0u;
+    }
+    __syncthreads();
+    if (n <= 0 || top_k <= 0) return;
+
+    radix_hist_pass_256<2048, false, false>(n, 21, 0x7ffu, 0u, 0u, hist2048, key_fn);
+    radix_reduce_bins_256<21, 2048>(hist2048, 0u, uint32_t(top_k), warp_tot, s_pref, s_rem);
+    __syncthreads();
+
+    {
+        const uint32_t cur_pref = s_pref;
+        radix_hist_pass_256<2048, false, true>(n, 10, 0x7ffu, cur_pref, 0xffe00000u, hist2048, key_fn);
+        radix_reduce_bins_256<10, 2048>(hist2048, cur_pref, s_rem, warp_tot, s_pref, s_rem);
+        __syncthreads();
+    }
+
+    {
+        const uint32_t cur_pref = s_pref;
+        radix_hist_pass_256<1024, false, true>(n, 0, 0x3ffu, cur_pref, 0xfffffc00u, hist2048, key_fn);
+        radix_reduce_bins_256<0, 1024>(hist2048, cur_pref, s_rem, warp_tot, s_pref, s_rem);
+        __syncthreads();
+    }
+}
+
 // Single-pass ascending-index compaction across [b_lo, b_hi) on 256 threads given (thresh, eq_take).
 // key_fn(idx, valid_item, item_val) may update valid_item and item_val (initialized to idx) while computing the key,
 // so callers that remap idx (e.g. active-block indirection) compute it once and receive item_val in emit_fn.

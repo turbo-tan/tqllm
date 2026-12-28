@@ -15,6 +15,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -626,6 +627,72 @@ __global__ void __launch_bounds__(256) radix_compact_test_k(const float * sc, co
         });
 }
 
+__global__ void __launch_bounds__(256) radix_threshold_4x8_test_k(const float * sc, int n, int k,
+                                                                   int * out, int out_cap) {
+    __shared__ uint32_t hist[256], warp_tot[8], s_prefix, s_mask;
+    __shared__ int s_rem, s_gt, s_done;
+    uint32_t thresh = 0u;
+    int eq_take = 0;
+    auto key_fn = [&](int idx) -> uint32_t {
+        return tqllm_cuda::common::float_to_sortable_u32<false>(sc[idx]);
+    };
+    tqllm_cuda::common::radix_topk_threshold_4x8_256(
+        n, k, hist, warp_tot, s_prefix, s_mask, s_rem, s_gt, s_done, thresh, eq_take, key_fn);
+    tqllm_cuda::common::radix_compact_threshold_256(
+        0, n, thresh, uint32_t(eq_take), warp_tot,
+        [&](int idx, bool &, int &) -> uint32_t { return key_fn(idx); },
+        [&](uint32_t local_off, int idx) {
+            if (int(local_off) < out_cap) out[local_off] = idx;
+        });
+}
+
+__global__ void __launch_bounds__(256) radix_threshold_11_11_10_test_k(const float * sc, int n, int k,
+                                                                       int * out, int out_cap) {
+    __shared__ uint32_t hist[2048], warp_tot[8], s_pref, s_rem;
+    auto key_fn = [&](int idx) -> uint32_t {
+        return tqllm_cuda::common::float_to_sortable_u32<true>(sc[idx]);
+    };
+    tqllm_cuda::common::radix_topk_threshold_11_11_10_256(n, k, hist, warp_tot, s_pref, s_rem, key_fn);
+    tqllm_cuda::common::radix_compact_threshold_256(
+        0, n, s_pref, s_rem, warp_tot,
+        [&](int idx, bool &, int &) -> uint32_t { return key_fn(idx); },
+        [&](uint32_t local_off, int idx) {
+            if (int(local_off) < out_cap) out[local_off] = idx;
+        });
+}
+
+__global__ void __launch_bounds__(256) radix_subpass_256_test_k(const uint32_t * keys, int n, int k,
+                                                                uint32_t init_pref, uint32_t init_mask,
+                                                                int * out, int out_cap) {
+    __shared__ uint32_t hist[256], warp_tot[8], s_prefix, s_mask;
+    __shared__ int s_rem, s_gt, s_done;
+    if (threadIdx.x == 0) {
+        s_prefix = init_pref;
+        s_mask = init_mask;
+        s_rem = k;
+        s_gt = 0;
+        s_done = 0;
+    }
+    __syncthreads();
+    constexpr int kShifts[3] = {12, 4, 0};
+    constexpr uint32_t kMasks[3] = {0xFFu, 0xFFu, 0x0Fu};
+    for (int p = 0; p < 3; ++p) {
+        if (tqllm_cuda::common::radix_topk_pass_256(
+                n, kShifts[p], kMasks[p], hist, warp_tot, s_prefix, s_mask, s_rem, s_gt, s_done,
+                [&](int idx) -> uint32_t { return keys[idx]; })) {
+            break;
+        }
+    }
+    const uint32_t thresh = s_prefix;
+    const uint32_t eq_take = uint32_t(k - s_gt);
+    tqllm_cuda::common::radix_compact_threshold_256(
+        0, n, thresh, eq_take, warp_tot,
+        [&](int idx, bool &, int &) -> uint32_t { return keys[idx]; },
+        [&](uint32_t local_off, int idx) {
+            if (int(local_off) < out_cap) out[local_off] = idx;
+        });
+}
+
 template <int kNbins>
 void check_radix_find_bin(uint32_t seed) {
     std::mt19937 rng(seed);
@@ -783,6 +850,110 @@ void test_radix_topk() {
     for (int i = 0; i < kN; ++i) {
         const uint32_t exp_calls = (i >= kLo && i < kHi) ? 1u : 0u;
         require(calls[size_t(i)] == exp_calls, "radix_compact_threshold_256 key_fn call count mismatch");
+    }
+
+    // Parity for radix_topk_threshold_4x8_256 and radix_topk_threshold_11_11_10_256 against CPU stable_sort.
+    auto check_threshold_parity = [&](const std::vector<float> & vals, int k) {
+        const int n = int(vals.size());
+        DevBuf<float> d_vals(static_cast<size_t>(n));
+        DevBuf<int> d_out4(static_cast<size_t>(k)), d_out11(static_cast<size_t>(k));
+        d_vals.put(vals);
+        d_out4.put(std::vector<int>(size_t(k), -1));
+        d_out11.put(std::vector<int>(size_t(k), -1));
+        radix_threshold_4x8_test_k<<<1, 256>>>(d_vals.p, n, k, d_out4.p, k);
+        radix_threshold_11_11_10_test_k<<<1, 256>>>(d_vals.p, n, k, d_out11.p, k);
+        ck(cudaGetLastError());
+        ck(cudaDeviceSynchronize());
+
+        auto oracle = [&](bool nan_to_zero) {
+            auto key_of = [&](float v) -> uint32_t {
+                if (std::isnan(v)) return nan_to_zero ? 0u : 0x007fffffu;
+                if (v == 0.0f) v = 0.0f;
+                uint32_t u = 0u;
+                std::memcpy(&u, &v, 4);
+                return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+            };
+            std::vector<int> idx(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) idx[size_t(i)] = i;
+            std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) {
+                return key_of(vals[size_t(a)]) > key_of(vals[size_t(b)]);
+            });
+            idx.resize(size_t(k));
+            std::sort(idx.begin(), idx.end());
+            return idx;
+        };
+        require(d_out4.get() == oracle(false), "radix_topk_threshold_4x8_256 parity mismatch");
+        require(d_out11.get() == oracle(true), "radix_topk_threshold_11_11_10_256 parity mismatch");
+    };
+
+    // Case 1: Mixed ties, -0/+0, +-inf, NaN, and non-multiple-of-256 length.
+    {
+        std::mt19937 rng2(20261228);
+        std::vector<float> vals(613);
+        for (size_t i = 0; i < vals.size(); ++i) vals[i] = palette[rng2() % palette.size()];
+        for (int k : {1, 17, 193, 612, 613}) check_threshold_parity(vals, k);
+    }
+    // Case 2: Exact bin-boundary early exit (top 64 items sit in a distinct upper byte/11-bit bucket).
+    {
+        std::vector<float> vals(519, 1.0f);
+        for (int i = 0; i < 64; ++i) vals[size_t((i * 7 + 3) % 519)] = 1024.0f + float(i % 5);
+        check_threshold_parity(vals, 64);
+    }
+    // Case 2b: Boundary guards (k > n, k == 0, n == 0) do not hang or trigger invalid memory access.
+    {
+        std::vector<float> vals{3.0f, -1.0f, 2.0f};
+        DevBuf<float> d_vals(vals.size());
+        DevBuf<int> d_out(8);
+        d_vals.put(vals);
+        d_out.put(std::vector<int>(8, -7));
+        radix_threshold_4x8_test_k<<<1, 256>>>(d_vals.p, 3, 5, d_out.p, 8);
+        auto got4_over = d_out.get();
+        require(got4_over[0] == 0 && got4_over[1] == 1 && got4_over[2] == 2 && got4_over[3] == -7,
+                "radix_topk_threshold_4x8_256 k > n guard mismatch");
+        d_out.put(std::vector<int>(8, -7));
+        radix_threshold_11_11_10_test_k<<<1, 256>>>(d_vals.p, 3, 5, d_out.p, 8);
+        auto got11_over = d_out.get();
+        require(got11_over[0] == 0 && got11_over[1] == 1 && got11_over[2] == 2 && got11_over[3] == -7,
+                "radix_topk_threshold_11_11_10_256 k > n guard mismatch");
+        // {n, k}: nothing to select, so the output stays untouched
+        const std::vector<int> untouched(8, -7);
+        for (const auto & nk : std::vector<std::pair<int, int>>{{3, 0}, {3, -1}, {0, 1}, {0, 0}}) {
+            d_out.put(untouched);
+            radix_threshold_4x8_test_k<<<1, 256>>>(d_vals.p, nk.first, nk.second, d_out.p, 8);
+            ck(cudaGetLastError());
+            ck(cudaDeviceSynchronize());
+            require(d_out.get() == untouched, "radix_topk_threshold_4x8_256 empty selection wrote output");
+            radix_threshold_11_11_10_test_k<<<1, 256>>>(d_vals.p, nk.first, nk.second, d_out.p, 8);
+            ck(cudaGetLastError());
+            ck(cudaDeviceSynchronize());
+            require(d_out.get() == untouched, "radix_topk_threshold_11_11_10_256 empty selection wrote output");
+        }
+    }
+    // Case 3: Sub-pass radix_topk_pass_256 (pre-settled top-12 prefix, 12+4+0 bit passes like DS41 k_idx_topk).
+    {
+        constexpr uint32_t kUpperPref = 0x80500000u;
+        constexpr uint32_t kUpperMask = 0xFFF00000u;
+        std::vector<uint32_t> keys(300);
+        for (int i = 0; i < 300; ++i) {
+            keys[size_t(i)] = kUpperPref | uint32_t((i * 7) % 16);  // equal above bit 4: all three passes run, with ties at the cutoff
+        }
+        const int k_sub = 77;
+        std::vector<int> expected_sub(keys.size());
+        for (int i = 0; i < int(keys.size()); ++i) expected_sub[size_t(i)] = i;
+        std::stable_sort(expected_sub.begin(), expected_sub.end(), [&](int a, int b) {
+            return keys[size_t(a)] > keys[size_t(b)];
+        });
+        expected_sub.resize(size_t(k_sub));
+        std::sort(expected_sub.begin(), expected_sub.end());
+
+        DevBuf<uint32_t> d_keys(keys.size());
+        DevBuf<int> d_out(static_cast<size_t>(k_sub));
+        d_keys.put(keys);
+        d_out.put(std::vector<int>(size_t(k_sub), -1));
+        radix_subpass_256_test_k<<<1, 256>>>(d_keys.p, int(keys.size()), k_sub, kUpperPref, kUpperMask, d_out.p, k_sub);
+        ck(cudaGetLastError());
+        ck(cudaDeviceSynchronize());
+        require(d_out.get() == expected_sub, "radix_topk_pass_256 subpass compaction mismatch");
     }
 }
 }  // namespace

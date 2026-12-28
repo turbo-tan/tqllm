@@ -11,6 +11,7 @@
 #include "qsa_rules.hpp"
 #include "qsa_select.cuh"
 #include "common.cuh"
+#include "radix_topk.cuh"
 #include <cub/block/block_scan.cuh>
 #include <mma.h>
 #include <cuda_bf16.h>
@@ -752,13 +753,6 @@ __global__ void __launch_bounds__(256) score_bits_tc_mma_k(const float * __restr
     (void)pooled_keys; (void)query; (void)qh_in; (void)ql_in; (void)scores; (void)blocks; (void)tokens; (void)first_position; (void)ratio;
 #endif
 }
-__device__ __forceinline__ void hist_bin_warp(bool match, uint32_t bin, int lane, unsigned * hist) {
-    const uint32_t active = __ballot_sync(0xffffffffu, match);
-    if (match) {
-        const uint32_t peers = __match_any_sync(active, bin);
-        if (lane == __ffs(int(peers)) - 1) atomicAdd(&hist[bin], unsigned(__popc(peers)));
-    }
-}
 // topk_sorted_k on score bits: 256-thread vectorized radix top-k (11, 11, 10 bits) + minimal bitonic sort.
 constexpr int kTopkSplits = kQsaTopkSplits;
 
@@ -797,14 +791,14 @@ __device__ __forceinline__ void topk_bits_range(const uint32_t * scores, int len
                 if (p == 0 || __any_sync(0xffffffffu, ok4 && (((ks[0] & mask) == prefix) || ((ks[1] & mask) == prefix) ||
                                                               ((ks[2] & mask) == prefix) || ((ks[3] & mask) == prefix)))) {
                     #pragma unroll
-                    for (int q = 0; q < 4; ++q) hist_bin_warp(ok4 && (ks[q] & mask) == prefix, (ks[q] >> shift) & bm, lane, hist);
+                    for (int q = 0; q < 4; ++q) tqllm_cuda::common::radix_hist_bin_warp(ok4 && (ks[q] & mask) == prefix, (ks[q] >> shift) & bm, lane, hist);
                 }
             }
         }
         for (int i = tail_start + tid; i < ((len - tail_start + 255) & ~255) + tail_start; i += 256) {
             const bool ok = i < len;
             const uint32_t k = ok ? scores[i] : 0u;
-            hist_bin_warp(ok && (k & mask) == prefix, (k >> shift) & bm, lane, hist);
+            tqllm_cuda::common::radix_hist_bin_warp(ok && (k & mask) == prefix, (k >> shift) & bm, lane, hist);
         }
         __syncthreads();
         const int bpt = nb >> 8;
