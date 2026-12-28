@@ -476,7 +476,7 @@ void HostTierCpuExec::f16_to_f32(const uint16_t * src, float * dst, size_t count
     for (size_t i = 0; i < count; ++i) dst[i] = fp16_bits_to_f32(src[i]);
 }
 
-HostTierCpuExec::HostTierCpuExec(int hidden, int ff, int threads)
+HostTierCpuExec::HostTierCpuExec(int hidden, int ff, int threads, int pin_offset)
     : H_(hidden), F_(ff), threads_(std::clamp(threads, 1, kMaxPoolThreads)) {
     if (H_ <= 0 || F_ <= 0 || (H_ % 32) != 0 || (F_ % 32) != 0)
         throw std::invalid_argument("HostTierCpuExec: invalid hidden/ff shape");
@@ -486,6 +486,15 @@ HostTierCpuExec::HostTierCpuExec(int hidden, int ff, int threads)
         auto order = discover_cpu_pin_order(phys_count, &core_of_cpu);
         if (int(order.size()) >= threads_) {
             pin_cpus_ = std::move(order);
+            // Rotate the first `threads_` physical cores by `pin_offset` so multi-GPU local ranks
+            // running capped pipelined CPU lanes (`max_threads = threads_ / local_ranks`) occupy
+            // disjoint physical cores instead of colliding on `pin_cpus_[0..cap-1]`.
+            if (pin_offset > 0) {
+                const int shift = pin_offset % threads_;
+                if (shift > 0) {
+                    std::rotate(pin_cpus_.begin(), pin_cpus_.begin() + shift, pin_cpus_.begin() + threads_);
+                }
+            }
             if (!core_of_cpu.empty()) {
                 worker_core_cpu_.assign(core_of_cpu.size(), 0u);
                 const std::pair<int, int> caller_core =

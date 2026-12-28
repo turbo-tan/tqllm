@@ -232,13 +232,17 @@ struct NemoChonkSuperWork {
 
     ~NemoChonkSuperWork() noexcept {
         settle_fences();
-        if (h_host != nullptr || std::uncaught_exceptions() > 0) {
-            if (owner_stream) (void)cudaStreamSynchronize(owner_stream);
-            if (copy_stream && copy_stream != owner_stream) (void)cudaStreamSynchronize(copy_stream);
-            if (d2h_stream && d2h_stream != owner_stream && d2h_stream != copy_stream)
-                (void)cudaStreamSynchronize(d2h_stream);
-        } else if (async_mpre_d2h && d2h_stream && d2h_stream != owner_stream) {
+        if (copy_stream && copy_stream != owner_stream) (void)cudaStreamSynchronize(copy_stream);
+        if (d2h_stream && d2h_stream != owner_stream && d2h_stream != copy_stream)
             (void)cudaStreamSynchronize(d2h_stream);
+        // Enqueue stream-ordered cudaFreeAsync before syncing owner_stream so cudaMemPoolTrimTo / plan_slots()
+        // immediately see 0 in-use async pool blocks on exit instead of deferred frees after the sync.
+        const bool had_async = (dev_arena_mem || vram_streams_mem || whole_a8_mem);
+        whole_a8_mem.reset();
+        vram_streams_mem.reset();
+        dev_arena_mem.reset();
+        if ((had_async || h_host != nullptr || std::uncaught_exceptions() > 0) && owner_stream) {
+            (void)cudaStreamSynchronize(owner_stream);
         }
         if (h_host_reg && h_host) {
             (void)cudaHostUnregister(h_host);

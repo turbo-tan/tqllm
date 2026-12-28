@@ -887,27 +887,46 @@ inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
 }
 
 inline constexpr int kNemoChonkSuperPipelineMinTokens = 16384;
+inline constexpr int kNemoChonkSuperPipelineMaxPasses = 6;
+
+// Break-even token count where splitting a warm multi-GPU super-window into 2 pipelined passes beats 1 serial pass,
+// scaled by the cluster's minimum VRAM+HostTier expert coverage percentage:
+// - 100% (full RAM, 0% NVMe spill): PCIe-only fixed sweep cost breaks even at 8K tokens.
+// - 70..99% (high-coverage partial-RAM): light NVMe spill breaks even at 10K tokens (2 passes 10K..30K, 3 passes 31K+).
+// - 50..69% (moderate/tight partial-RAM): conservative 16K break-even.
+// - <50% (deep NVMe spill): 0 (disable optional pipeline splitting).
+inline constexpr int nemochonk_super_pipeline_min_tokens(int min_cov_pct) noexcept {
+    if (min_cov_pct >= 100) return 8192;
+    if (min_cov_pct >= 70) return 10240;
+    if (min_cov_pct >= 50) return kNemoChonkSuperPipelineMinTokens;
+    return 0;
+}
 
 // Plan balanced super-window pass widths covering `total` tokens, each <= `agreed_cap`:
 // - Single-chunk (`total <= chunk`): `{total}`.
-// - Unavoidable multi-pass (`total > agreed_cap`): `ceil(n_sub / max_sub)` chunk-aligned balanced passes
+// - Unavoidable multi-pass (`total > agreed_cap`): at least `ceil(n_sub / max_sub)` chunk-aligned balanced passes
 //   executed inside one super-window allocation (eliminates lopsided tails and inter-pass barriers on 2+ GPUs).
-// - Warm multi-GPU (`world_ranks >= 2 && all_warm && total >= pipeline_min_tokens`): splits single-pass windows
-//   into 2 balanced pipelined passes so Rank 0 Pass 1 overlaps Rank 1 Pass 0 across devices.
+// - Warm multi-GPU (`world_ranks >= 2 && all_warm && pipeline_min_tokens > 0`): picks the pipeline-optimal pass count
+//   P* minimizing `((P + R - 1) / P) * total + (P - 1) * (pipeline_min_tokens / 2)`, advancing from P to P + 1 while
+//   `2 * (world_ranks - 1) * total >= P * (P + 1) * pipeline_min_tokens` (capped at `kNemoChonkSuperPipelineMaxPasses`
+//   and preserving healthy per-pass widths).
 inline std::vector<int> nemochonk_plan_super_passes(int total, int chunk, int agreed_cap,
                                                     int world_ranks, bool all_warm,
                                                     int pipeline_min_tokens = kNemoChonkSuperPipelineMinTokens) {
     if (total <= 0 || chunk <= 0 || agreed_cap <= 0) return {};
     if (total <= chunk) return (agreed_cap >= total) ? std::vector<int>{total} : std::vector<int>{};
     if (agreed_cap <= chunk) return {};
-    const int n_sub = (total + chunk - 1) / chunk;
+    const int n_sub = 1 + (total - 1) / chunk;
     const int max_sub = std::max(1, agreed_cap / chunk);
-    int n_passes = 1;
-    if (total > agreed_cap) {
-        n_passes = std::max(2, (n_sub + max_sub - 1) / max_sub);
-    } else if (world_ranks >= 2 && all_warm && pipeline_min_tokens > 0 &&
-               total >= pipeline_min_tokens && n_sub >= 2) {
-        n_passes = 2;
+    int n_passes = (total > agreed_cap) ? std::max(2, 1 + (n_sub - 1) / max_sub) : 1;
+    if (world_ranks >= 2 && all_warm && pipeline_min_tokens > 0) {
+        constexpr int kMinPassTok = 2048;
+        const int min_pass_tok = std::max(chunk, std::min(kMinPassTok, pipeline_min_tokens / 2));
+        const int max_opt = std::min({kNemoChonkSuperPipelineMaxPasses, n_sub, std::max(1, total / min_pass_tok)});
+        const int64_t lhs = 2 * int64_t(world_ranks - 1) * int64_t(total);
+        for (int p = 1; p < max_opt && lhs >= int64_t(p) * (p + 1) * int64_t(pipeline_min_tokens); ++p) {
+            n_passes = std::max(n_passes, p + 1);
+        }
     }
     if (n_passes == 1) return {total};
     std::vector<int> passes;
@@ -920,7 +939,7 @@ inline std::vector<int> nemochonk_plan_super_passes(int total, int chunk, int ag
             passes.push_back(rem_tok);
             break;
         }
-        int take_sub = std::clamp((rem_sub + left_p - 1) / left_p, 1, max_sub);
+        int take_sub = std::clamp(1 + (rem_sub - 1) / left_p, 1, max_sub);
         int take_tok = take_sub * chunk;
         if (left_p == 2 && rem_tok - take_tok < chunk && take_sub > 1 &&
             int64_t(rem_tok - (take_sub - 1) * chunk) <= int64_t(agreed_cap)) {
@@ -930,7 +949,7 @@ inline std::vector<int> nemochonk_plan_super_passes(int total, int chunk, int ag
         take_tok = std::min(take_tok, rem_tok - (left_p - 1));
         passes.push_back(take_tok);
         rem_tok -= take_tok;
-        rem_sub = (rem_tok + chunk - 1) / chunk;
+        rem_sub = 1 + (rem_tok - 1) / chunk;
     }
     return passes;
 }

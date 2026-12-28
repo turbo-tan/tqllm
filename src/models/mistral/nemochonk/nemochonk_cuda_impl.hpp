@@ -1102,8 +1102,27 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
                    : 0;
     }
     void trim_cuda_mempool() const noexcept {
-        (void)trim_device_pool(owner_dev >= 0 ? owner_dev : 0);
-        (void)cudaGetLastError();
+        const int dev = owner_dev >= 0 ? owner_dev : 0;
+        const bool prev_clean = (cudaPeekAtLastError() == cudaSuccess);
+        // Never touch cudaMemPoolTrimTo or sync during active CUDA graph capture, and skip stream sync entirely
+        // when the default mempool holds 0 reserved bytes (steady-state decode/preload fast path).
+        if (cudaStream_t st = s()) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+                if (prev_clean) (void)cudaGetLastError();
+                return;
+            }
+            cudaMemPool_t pool = nullptr;
+            uint64_t reserved = 0;
+            if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool &&
+                cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved) == cudaSuccess &&
+                reserved == 0) {
+                return;
+            }
+            (void)cudaStreamSynchronize(st);
+        }
+        (void)trim_device_pool(dev);
+        if (prev_clean) (void)cudaGetLastError();
     }
     void require_usable() const;
     void validate(const uint32_t * ids, uint32_t pos, size_t n) const;

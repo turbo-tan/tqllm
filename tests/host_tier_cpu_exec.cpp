@@ -1910,6 +1910,56 @@ void test_x3_plan_kslices_and_swiglu() {
     }
 }
 
+void test_pin_offset_disjoint_slices() {
+    constexpr int H = 256, F = 256;
+    HostTierCpuExec exec0(H, F, 4, 0), exec1(H, F, 4, 2), exec_wrap(H, F, 4, 6);
+    HostTierCpuExec exec_exact(H, F, 4, 4), exec_min(H, F, 4, std::numeric_limits<int>::min()), exec_t1(H, F, 1, 3);
+    const auto & p0 = exec0.pin_cpus(), & p1 = exec1.pin_cpus();
+    check(exec_min.pin_cpus() == p0 && exec_exact.pin_cpus() == p0 && exec_wrap.pin_cpus() == p1 && exec_t1.pin_cpus().empty(),
+          "pin_offset edge handling (INT_MIN, exact multiple, wrap, threads==1)");
+    if (p0.size() >= 4u) {
+        check(p1[0] == p0[2] && p1[1] == p0[3] && p1[2] == p0[0] && p1[3] == p0[1], "pin_offset rotates prefix");
+        for (size_t i = 4; i < p0.size(); ++i) check(p1[i] == p0[i], "pin_offset preserves tail CPUs");
+        for (size_t i = 0; i < 2; ++i)
+            for (size_t j = 0; j < 2; ++j) check(p0[i] != p1[j], "2-rank slices disjoint");
+        // Verify 3-rank non-divisible slice formula (threads=6, lr=3 -> offsets 0,2,4, cap=2) is pairwise disjoint.
+        HostTierCpuExec r0(H, F, 6, 0), r1(H, F, 6, 2), r2(H, F, 6, 4);
+        if (r0.pin_cpus().size() >= 6u) {
+            std::vector<int> used;
+            for (const auto * rp : {&r0.pin_cpus(), &r1.pin_cpus(), &r2.pin_cpus()})
+                for (size_t i = 0; i < 2; ++i) {
+                    check(std::find(used.begin(), used.end(), (*rp)[i]) == used.end(), "3-rank slices pairwise disjoint");
+                    used.push_back((*rp)[i]);
+                }
+        }
+    }
+    const size_t gu = size_t(cpu::kq_row_bytes(GGML_Q8_0, H)) * size_t(F);
+    const size_t dn = size_t(cpu::kq_row_bytes(GGML_Q8_0, F)) * size_t(H);
+    const HostTierCpuLayerDesc desc{GGML_Q8_0, GGML_Q8_0, GGML_Q8_0, {gu, 0, gu, 0, dn, 0}, 0.0f};
+    std::vector<char> blk0(gu * 2 + dn, 0), blk1(gu * 2 + dn, 0);
+    for (size_t i = 0; i < blk0.size(); ++i) {
+        blk0[i] = char(uint8_t(0x28u + (i % 17u)));
+        blk1[i] = char(uint8_t(0x24u + ((i * 3u) % 19u)));
+    }
+    std::vector<uint16_t> x16(size_t(4 * H));
+    for (int t = 0; t < 4; ++t)
+        for (int c = 0; c < H; ++c) x16[size_t(t * H + c)] = f32_to_fp16(0.05f * float(t + 1) + 0.001f * float(c & 7));
+    std::vector<float> x32(x16.size());
+    HostTierCpuExec::f16_to_f32(x16.data(), x32.data(), x16.size());
+    std::vector<HostTierCpuAssignment> asgs;
+    for (int t = 0; t < 4; ++t) asgs.push_back({t, t, t & 1, (t & 1) ? blk1.data() : blk0.data()});
+    std::vector<uint16_t> ref(x16.size(), 0), ref1(x16.size(), 3), o0(x16.size(), 1), o1(x16.size(), 2);
+    exec0.run(desc, x32.data(), 4, asgs.data(), 4, ref.data());
+    exec1.run(desc, x32.data(), 4, asgs.data(), 4, ref1.data());
+    check(ref1 == ref && std::memcmp(ref.data(), ref.data() + H, size_t(H) * sizeof(uint16_t)) != 0,
+          "rotated sync run() matches ref bit-exact with distinct non-trivial token outputs");
+    exec0.start_async_f16(desc, x16.data(), 4, asgs, o0.data(), /*max_threads=*/2);
+    exec1.start_async_f16(desc, x16.data(), 4, asgs, o1.data(), /*max_threads=*/2);
+    (void) exec0.wait_async();
+    (void) exec1.wait_async();
+    check(o0 == ref && o1 == ref, "concurrent disjoint-slice capped async pools match run() bit-exact");
+}
+
 }  // namespace
 
 int main() try {
@@ -1934,6 +1984,7 @@ int main() try {
     test_clamped_relu_sqr_fused_multithread();
     test_hetero_desc_ff_and_speed_keys();
     test_plan_disk_scratch_split();
+    test_pin_offset_disjoint_slices();
     std::puts("host_tier_cpu_exec: ok");
     return 0;
 } catch (const std::exception & e) {

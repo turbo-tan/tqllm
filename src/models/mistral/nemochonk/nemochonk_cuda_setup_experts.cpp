@@ -1033,7 +1033,9 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             cpu_out_dev_b = alloc<__nv_bfloat16>(cpu_pf_max_asg * L);
             cpu_asg_dev_ids = alloc<int>(cpu_pf_max_asg);
             cpu_x_f32.resize(small_tok * L);
-            cpu_exec = std::make_unique<HostTierCpuExec>(cfg.moe_latent_dim, cpu_max_ff, cpu_threads);
+            const int local_idx = (local_ranks > 1) ? std::clamp(local_ranks - 1 - tp->local_downstream(), 0, local_ranks - 1) : 0;
+            cpu_exec = std::make_unique<HostTierCpuExec>(
+                cfg.moe_latent_dim, cpu_max_ff, cpu_threads, (local_idx * cpu_threads) / local_ranks);
         }
     }
 
