@@ -728,8 +728,40 @@ int main() {
               "super_passes: empty when multi-chunk agreed_cap <= chunk");
         check(nemochonk_plan_super_passes(20000, 512, 12000, 2, true) == std::vector<int>({10240, 9760}),
               "super_passes: non-chunk-multiple agreed_cap stays <= agreed_cap");
-        check(nemochonk_plan_super_passes(30061, 512, 30061, 4, true) == std::vector<int>({15360, 14701}),
-              "super_passes: world_ranks=4 warm split produces 2 balanced passes");
+        check(nemochonk_plan_super_passes(30061, 512, 30061, 4, true) == std::vector<int>({10240, 10240, 9581}),
+              "super_passes: world_ranks=4 warm 30K split produces 3 balanced passes");
+
+        // Coverage-adaptive pipeline thresholds & multi-pass P* scaling (P = 1..6, plus unavoidable > 6).
+        check(nemochonk_super_pipeline_min_tokens(-5) == 0 && nemochonk_super_pipeline_min_tokens(49) == 0 &&
+                  nemochonk_super_pipeline_min_tokens(50) == kNemoChonkSuperPipelineMinTokens &&
+                  nemochonk_super_pipeline_min_tokens(69) == kNemoChonkSuperPipelineMinTokens &&
+                  nemochonk_super_pipeline_min_tokens(70) == 10240 && nemochonk_super_pipeline_min_tokens(99) == 10240 &&
+                  nemochonk_super_pipeline_min_tokens(100) == 8192 && nemochonk_super_pipeline_min_tokens(120) == 8192,
+              "super_pipeline_min_tokens: coverage tiers monotonic and exact");
+        auto check_plan = [](int tot, int ch, int cap, int r, bool warm, int tmin, size_t want_n, const char * msg) {
+            const auto p = nemochonk_plan_super_passes(tot, ch, cap, r, warm, tmin);
+            int64_t sum = 0;
+            for (int w : p) { check(w > 0 && w <= cap, msg); sum += w; }
+            check(p.size() == want_n && sum == tot, msg);
+        };
+        check_plan(10239, 512, 10239, 2, true, 10240, 1u, "70%+ cov: below 10240 stays 1 pass");
+        check_plan(10240, 512, 10240, 2, true, 10240, 2u, "70%+ cov: exact 10240 splits to 2 passes");
+        check(nemochonk_plan_super_passes(13298, 512, 13298, 2, true, 10240) == std::vector<int>({6656, 6642}) &&
+                  nemochonk_plan_super_passes(35773, 512, 32768, 2, true, 10240) == std::vector<int>({12288, 11776, 11709}),
+              "70%+ cov: 12K->2p and 35K->3p balanced splits");
+        check_plan(30719, 512, 32768, 2, true, 10240, 2u, "70%+ cov: 30719 stays 2 passes");
+        check_plan(30720, 512, 32768, 2, true, 10240, 3u, "70%+ cov: exact 30720 advances to 3 passes");
+        check_plan(8191, 512, 8191, 2, true, 8192, 1u, "full-RAM: 8191 stays 1 pass");
+        check_plan(8192, 512, 8192, 2, true, 8192, 2u, "full-RAM: exact 8192 splits to 2 passes");
+        check_plan(24575, 512, 24575, 2, true, 8192, 2u, "full-RAM: 24575 stays 2 passes");
+        check_plan(24576, 512, 24576, 2, true, 8192, 3u, "full-RAM: exact 24576 advances to 3 passes");
+        check_plan(131072, 512, 32768, 2, true, 8192, size_t(kNemoChonkSuperPipelineMaxPasses), "full-RAM: caps at 6");
+        check_plan(250000, 512, 32768, 2, true, 8192, 8u, "unavoidable > MaxPasses never capped");
+        check_plan(20000, 512, 20000, 2, true, 0, 1u, "T_min=0 disables optional split");
+        check_plan(48500, 512, 32768, 2, true, 0, 2u, "T_min=0 preserves unavoidable split");
+        check_plan(3072, 512, 3072, 4, true, 8192, 1u, "4-GPU 3K clamped to 1 pass by min_pass_tok");
+        check_plan(8192, 512, 8192, 4, true, 8192, 3u, "4-GPU 8K scales to 3 passes");
+        check_plan(40960, 512, 32768, 4, true, 8192, size_t(kNemoChonkSuperPipelineMaxPasses), "4-GPU 40K caps at 6");
     }
 
     // 8. Pure indexer-score sizing, shrink-keep cap, MTP continuation gate, and nemochonk_plan_vram union/conditionals.

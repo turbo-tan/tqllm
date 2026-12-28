@@ -483,39 +483,46 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             int n_dev_mp = 0;
             if (cudaGetDeviceCount(&n_dev_mp) == cudaSuccess && n_dev_mp >= 2 && device_caps(1).mma_m16n8) {
                 auto tps = TpComm::make_inproc({0, 1});
-                auto run_rank = [&](int r) -> std::pair<uint32_t, std::vector<float>> {
-                    CHECK(cudaSetDevice(r) == cudaSuccess);
-                    const uint32_t lo_r = (r == 0) ? 0u : 2u;
-                    const uint32_t hi_r = (r == 0) ? 2u : uint32_t(cfg_fl.n_layer);
-                    auto eng_r = make_nemochonk_engine(g_fl, cfg_fl, sw_ctx, {lo_r, hi_r}, tps[size_t(r)],
-                                                       partial_budget, size_t(64) << 20, nullptr, 0,
-                                                       /*enable_mtp=*/true);
-                    auto * nc_r = dynamic_cast<NemoChonkCuda *>(eng_r.get());
-                    CHECK(nc_r != nullptr);
-                    nc_r->set_ignore_eos(true);
-                    nc_r->spec_draft_limit = 2;
-                    const uint32_t tok_r = nc_r->prefill_super_window(
-                        long_ids.data(), 0, int(sw_len), /*do_sample=*/true, /*need_logits_on_rank0=*/true,
-                        /*client=*/true, /*ingest_mtp=*/true, sw_len, 0u, /*sys_target=*/1024u, /*anchor_target=*/1501u,
-                        &mp_widths);
-                    CHECK(nc_r->pc_sys.pos == 1024u && nc_r->pc_sys.mtp_valid);
-                    CHECK(nc_r->pc_anchor.pos == 1501u && nc_r->pc_anchor.mtp_valid);
-                    std::vector<float> lg;
-                    if (r == 0) {
-                        lg.resize(static_cast<size_t>(V));
-                        CHECK(cudaMemcpy(lg.data(), nc_r->scores, size_t(V) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
-                    }
-                    return {tok_r, std::move(lg)};
+                // Verify 2-pass and 3-pass 2-GPU pipelined super-windows (upfront in-VRAM peer relay on non-final
+                // passes across M >= 2 sub-chunks, streaming recv on final pass, and mid-SW sys/anchor snapshots).
+                auto run_2gpu_mp = [&](const std::vector<int> & widths, size_t sys_t) -> double {
+                    auto run_rank = [&](int r) -> std::pair<uint32_t, std::vector<float>> {
+                        CHECK(cudaSetDevice(r) == cudaSuccess);
+                        const uint32_t lo_r = (r == 0) ? 0u : 2u;
+                        const uint32_t hi_r = (r == 0) ? 2u : uint32_t(cfg_fl.n_layer);
+                        auto eng_r = make_nemochonk_engine(g_fl, cfg_fl, sw_ctx, {lo_r, hi_r}, tps[size_t(r)],
+                                                           partial_budget, size_t(64) << 20, nullptr, 0,
+                                                           /*enable_mtp=*/true);
+                        auto * nc_r = dynamic_cast<NemoChonkCuda *>(eng_r.get());
+                        CHECK(nc_r != nullptr);
+                        nc_r->set_ignore_eos(true);
+                        nc_r->spec_draft_limit = 2;
+                        const uint32_t tok_r = nc_r->prefill_super_window(
+                            long_ids.data(), 0, int(sw_len), /*do_sample=*/true, /*need_logits_on_rank0=*/true,
+                            /*client=*/true, /*ingest_mtp=*/true, sw_len, 0u, sys_t, /*anchor_target=*/1501u,
+                            &widths);
+                        CHECK(nc_r->pc_sys.pos == sys_t && nc_r->pc_sys.mtp_valid);
+                        CHECK(nc_r->pc_anchor.pos == 1501u && nc_r->pc_anchor.mtp_valid);
+                        std::vector<float> lg;
+                        if (r == 0) {
+                            lg.resize(static_cast<size_t>(V));
+                            CHECK(cudaMemcpy(lg.data(), nc_r->scores, size_t(V) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                        }
+                        return {tok_r, std::move(lg)};
+                    };
+                    auto f1 = std::async(std::launch::async, run_rank, 1);
+                    auto [tok_r0, lg_r0] = run_rank(0);
+                    auto [tok_r1, lg_r1] = f1.get();
+                    CHECK(cudaSetDevice(0) == cudaSuccess);
+                    CHECK(tok_r0 == out_full[0] && tok_r1 == out_full[0]);
+                    const double d = max_abs_diff(l_full, lg_r0);
+                    CHECK(d < 0.05 && cosine_sim(l_full, lg_r0) > 0.9999);
+                    return d;
                 };
-                auto f1 = std::async(std::launch::async, run_rank, 1);
-                auto [tok_r0, lg_r0] = run_rank(0);
-                auto [tok_r1, lg_r1] = f1.get();
-                CHECK(cudaSetDevice(0) == cudaSuccess);
-                CHECK(tok_r0 == out_full[0] && tok_r1 == out_full[0]);
-                const double d_mp2 = max_abs_diff(l_full, lg_r0);
-                CHECK(d_mp2 < 0.05 && cosine_sim(l_full, lg_r0) > 0.9999);
-                std::fprintf(stderr, "nemochonk-parity [flash-super-window multi-pass 2100t 1-GPU & 2-GPU pipelined]: max_abs=%.6f/%.6f EXACT\n",
-                             d_mp1, d_mp2);
+                const double d_mp2 = run_2gpu_mp(mp_widths, 1024u);
+                const double d_mp3 = run_2gpu_mp({768, 768, int(sw_len) - 1536}, 768u);
+                std::fprintf(stderr, "nemochonk-parity [flash-super-window multi-pass 2100t 1-GPU & 2-GPU 2p/3p pipelined]: max_abs=%.6f/%.6f/%.6f EXACT\n",
+                             d_mp1, d_mp2, d_mp3);
             } else {
                 std::fprintf(stderr, "nemochonk-parity [flash-super-window multi-pass 2100t 1-GPU]: max_abs=%.6f EXACT\n", d_mp1);
             }

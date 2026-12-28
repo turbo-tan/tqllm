@@ -98,7 +98,7 @@ public:
     // Fast IEEE-754 FP16 (uint16_t) -> FP32 row conversion (uses F16C when available).
     static void f16_to_f32(const uint16_t * src, float * dst, size_t count);
 
-    HostTierCpuExec(int hidden, int ff, int threads);
+    HostTierCpuExec(int hidden, int ff, int threads, int pin_offset = 0);
     ~HostTierCpuExec() noexcept;
     HostTierCpuExec(const HostTierCpuExec &) = delete;
     HostTierCpuExec & operator=(const HostTierCpuExec &) = delete;
@@ -106,6 +106,7 @@ public:
     int hidden() const { return H_; }
     int ff() const { return F_; }
     int threads() const { return threads_; }
+    const std::vector<int> & pin_cpus() const noexcept { return pin_cpus_; }
 
     // Execute `asgs[0..n_asg-1]` synchronously on the persistent worker pool (calling thread participates as worker 0).
     // Non-reentrant: concurrent run() calls on the same instance are not supported (shared mutable scratch buffers).
