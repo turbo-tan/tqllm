@@ -14,7 +14,8 @@ namespace {
 
 using tqllm_cuda::common::float_to_sortable_u32;
 using tqllm_cuda::common::radix_compact_threshold_256;
-using tqllm_cuda::common::radix_find_bin_256;
+using tqllm_cuda::common::radix_reduce_bins_256;
+using tqllm_cuda::common::radix_topk_threshold_11_11_10_256;
 using tqllm_cuda::common::warp_sum;
 
 void check_attn_launch(const char * what) {
@@ -849,69 +850,6 @@ __global__ void dsa_indexer_scores_generic_k(const float * __restrict__ iq, cons
         if (lane == 0 && dot > 0.0f) total += dot * s_iw[h];
     }
     if (lane == 0) scores_buf[size_t(t) * size_t(seq_len) + size_t(j)] = total;
-}
-
-template <int kShift, int kNbins>
-__device__ __forceinline__ void radix_reduce_bins_256(const uint32_t * __restrict__ hist,
-                                                      uint32_t cur_pref, uint32_t cur_rem,
-                                                      uint32_t * warp_tot,
-                                                      uint32_t & out_pref, uint32_t & out_rem) {
-    int b = 0;
-    uint32_t before = 0u, count = 0u;
-    if (radix_find_bin_256<kNbins>(hist, cur_rem, warp_tot, b, before, count)) {
-        out_pref = cur_pref | (uint32_t(b) << kShift);
-        out_rem = cur_rem - before;
-    }
-}
-
-// 1-block 3-pass (11, 11, 10)-bit MSB radix threshold finder on 256 threads (hist2048 has >= 2048 entries).
-template <class KeyFn>
-__device__ __forceinline__ void radix_topk_threshold_11_11_10_256(int n, int top_k,
-                                                                  uint32_t * hist2048, uint32_t * warp_tot,
-                                                                  uint32_t & s_pref, uint32_t & s_rem,
-                                                                  KeyFn key_fn) {
-    const int tx = int(threadIdx.x);
-    if (tx == 0) {
-        s_pref = 0u;
-        s_rem = uint32_t(top_k);
-    }
-    __syncthreads();
-
-    for (int i = tx; i < 2048; i += 256) hist2048[i] = 0u;
-    __syncthreads();
-    for (int j = tx; j < n; j += 256) {
-        const uint32_t key = key_fn(j);
-        atomicAdd(&hist2048[(key >> 21) & 0x7ffu], 1u);
-    }
-    __syncthreads();
-    radix_reduce_bins_256<21, 2048>(hist2048, 0u, uint32_t(top_k), warp_tot, s_pref, s_rem);
-    __syncthreads();
-
-    for (int i = tx; i < 2048; i += 256) hist2048[i] = 0u;
-    __syncthreads();
-    {
-        const uint32_t cur_pref = s_pref;
-        for (int j = tx; j < n; j += 256) {
-            const uint32_t key = key_fn(j);
-            if ((key & 0xffe00000u) == cur_pref) atomicAdd(&hist2048[(key >> 10) & 0x7ffu], 1u);
-        }
-        __syncthreads();
-        radix_reduce_bins_256<10, 2048>(hist2048, cur_pref, s_rem, warp_tot, s_pref, s_rem);
-        __syncthreads();
-    }
-
-    for (int i = tx; i < 1024; i += 256) hist2048[i] = 0u;
-    __syncthreads();
-    {
-        const uint32_t cur_pref = s_pref;
-        for (int j = tx; j < n; j += 256) {
-            const uint32_t key = key_fn(j);
-            if ((key & 0xfffffc00u) == cur_pref) atomicAdd(&hist2048[key & 0x3ffu], 1u);
-        }
-        __syncthreads();
-        radix_reduce_bins_256<0, 1024>(hist2048, cur_pref, s_rem, warp_tot, s_pref, s_rem);
-        __syncthreads();
-    }
 }
 
 // Complete 1-block 3-pass (11, 11, 10)-bit radix top-K + ascending-index selection for float scores (256 threads).
