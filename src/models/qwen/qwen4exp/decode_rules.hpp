@@ -875,8 +875,8 @@ inline bool kv_host_on(const char * env, bool vmm, bool unified) {
 // Never drop a routed expert when topk <= kTailSkipRank (e.g. topk = 8 has no 9th/10th tail to skip).
 constexpr int kTailSkipRank = 8, kTailSkipRankSplit = 10;
 inline int tail_skip_rank(bool exact, bool split = false, int topk = 0) {
-    if (exact || (topk > 0 && topk <= kTailSkipRank)) return 0;
-    return split ? kTailSkipRankSplit : kTailSkipRank;
+    const int r = split ? kTailSkipRankSplit : kTailSkipRank;
+    return (exact || (topk > 0 && (topk <= kTailSkipRank || topk < r))) ? 0 : r;
 }
 // A skipped assignment (weight 0) never becomes a CPU miss pool column: its output is multiplied by 0, and its target, the
 // token's first choice, is already the token's own column when it is missed (a second column of the same (token, expert)
@@ -1294,11 +1294,11 @@ inline int small_card_mtp_slots(bool mma, int experts, int trunk_type) {
     if (mma || experts > 256) return 64;
     return (trunk_type == 30 || trunk_type == 1 || trunk_type == 8) ? std::min(experts, 144) : experts;
 }
-// Resident Q8_0 (I8H) gate+up/split projection kernel: keep one path across n = 1..8 (Fast for !big_shape) so
-// speculative verify rows match the n = 1 matvec, and allow MMA for prefill widths (> 8) when !exact.
+// Resident Q8_0 (I8H) gate+up/split projection kernel: keep one path across n = 1..16 (Fast for !big_shape) so
+// 16-row speculative verify blocks match n = 1 decode, and allow MMA for 17..32 (max_fast_tok = 32) when !exact.
 enum class I8hKernel { Mma, Volta, Fast };
-inline bool i8h_use_mma(bool exact, bool has_mma, bool big_shape, int tokens, int max_fast_tok = 8) {
-    return has_mma && (big_shape || (!exact && tokens > 8 && tokens <= max_fast_tok));
+inline bool i8h_use_mma(bool exact, bool has_mma, bool big_shape, int tokens, int max_fast_tok = 32) {
+    return has_mma && (big_shape || (!exact && tokens > 16 && tokens <= max_fast_tok));
 }
 inline I8hKernel i8h_kernel(bool use_mma, bool has_mma, int tokens, int cols) {
     if (use_mma) return I8hKernel::Mma;
