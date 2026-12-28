@@ -51,6 +51,8 @@ int main() {
         expect(parse({}).split_at.empty(), "--split-at default: by free memory");
         expect(throws({"--tp-world", "1"}) && throws({"--split-at", "20,x"}), "bad --tp-world / --split-at rejected");
     }
+    expect(d.prompt_cache_or(true) && !d.prompt_cache_or(false) && !parse({"--prompt-cache", "off"}).prompt_cache_or(true) &&
+           parse({"--prompt-cache", "on"}).prompt_cache_or(false), "--prompt-cache given wins over an engine's default");
     expect(throws({"--prefill-chunk", "100"}), "--prefill-chunk below 256 rejected");
     expect(throws({"--prefill-sub", "8"}), "--prefill-sub below 16 rejected");
     expect(throws({"--prefill-stage", "0"}), "--prefill-stage below 1 rejected");

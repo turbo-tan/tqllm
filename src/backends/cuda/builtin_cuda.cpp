@@ -102,7 +102,7 @@ void register_builtin_engines() {
                              (!o.kv.empty() || !o.cache_k.empty() || !o.cache_v.empty()) ? o.kv_format() : std::string{};
                          const int embed_host = o.embed_host ? 1 : (o.embed_host_set ? 0 : (o.fit ? -1 : 0));
                          return make_muse_engine(m, t, c, o.draft_model, kv_fmt, o.split_layers, o.split_at, o.split_tp, slots, embed_host,
-                                                 {std::max(0, o.qsa_from), o.tree, o.prompt_cache, o.image_bytes, o.exact, o.exact_strict,
+                                                 {std::max(0, o.qsa_from), o.tree, o.prompt_cache_or(true), o.image_bytes, o.exact, o.exact_strict,
                                                   o.prefill_int8, o.prefill_fp8});
                      },
                      true});  // exact: --exact on/strict disables auto INT8/MXFP8/dyn-A4/f16-acc prefill GEMMs and warns/refuses auto Q4 KV

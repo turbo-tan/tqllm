@@ -20,7 +20,7 @@
 namespace tqllm {
 namespace {
 bool nemochonk_prompt_reuse(const EngineOptions & o) {
-    return o.prompt_cache_set ? o.prompt_cache : true;
+    return o.prompt_cache_or(true);
 }
 
 bool nemochonk_use_mtp(const NemoChonkConfig & cfg, const EngineOptions & o) {

@@ -45,6 +45,7 @@ struct EngineOptions {
                                 // part of a new prompt past the shared prefix (on with --kv-compact)
     bool prompt_cache_set = false;  // --prompt-cache given: without it an engine may choose by memory fit (Flash-Next on unified
                                     // memory with --exact off, decode_rules.hpp prompt_cache_by_fit)
+    bool prompt_cache_or(bool by_default) const { return prompt_cache_set ? prompt_cache : by_default; }
     int draft_history = -1;  // --draft-history on|off: drafts may copy text from earlier requests (a repeated or similar
                              // prompt decodes about 2x faster); -1: on with --exact off, off with --exact on, where the
                              // same request then always gives the same text whatever ran before it

@@ -35,14 +35,14 @@ in a request.
 
 ```bash
 tqserve --model Muse-Glimmer-1.5-30B-TQX_M.gguf -md Muse-Glimmer-1.5-30B-assistant-Q4_0.gguf \
-  --context 262144 -ctk q8_0 -ctv q8_0 --qsa-from 131072 --prompt-cache on --port 8080
+  --context 262144 -ctk q8_0 -ctv q8_0 --qsa-from 131072 --port 8080
 ```
 
 16 GB card, with the smaller file:
 
 ```bash
 tqserve --model Muse-Glimmer-1.5-30B-TQX_S.gguf -md Muse-Glimmer-1.5-30B-assistant-Q4_0.gguf \
-  --context 131072 -ctk q4_0 -ctv q4_0 --qsa-from 100000 --prompt-cache on --port 8080
+  --context 131072 -ctk q4_0 -ctv q4_0 --qsa-from 100000 --port 8080
 ```
 
 ## Memory on a 16 GB card
