@@ -607,6 +607,8 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         gemm(mm, x, y, rows, ps, per_expert);
     };
     auto run_pass = [&](const Mat (&m)[3], const Pass & ps) {
+        // sized above for every pass known then; a later bank pass can need more, and it starts on an idle device
+        if (need_mmq && !gpu_resident_pass && !gpu_staged_pass) tqllm_cuda::fit_tile_list(pf_tiles, ps.cap, ps.W);
         const tqllm::A8ExpertRoutes routes{nullptr, pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W,
                                            n, K, ps.W, ps.cap};
         if (fn_moe_a8(m[0], m[1], m[2], base.xr_f32, routes, ff, gate_a8.act, pf_ed->p,

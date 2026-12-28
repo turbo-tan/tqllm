@@ -322,6 +322,30 @@ void MixedExpertCache::set_batch_source(BatchSource source) { state_->batch_sour
 void MixedExpertCache::set_async_batch_source(AsyncBatchSource source) { state_->async_batch_source = std::move(source); }
 void MixedExpertCache::set_loader_miss_pipeline(bool enabled) { state_->pipeline_loader_misses = enabled && !state_->repack_pool_unavailable; }
 void MixedExpertCache::set_tiled_experts(bool enabled) { state_->tiled_experts = enabled; }
+std::pair<int, int> MixedExpertCache::tile_resident_bank(int layer, const std::function<void()> & retile_source) {
+    auto & s = *state_;
+    std::vector<int> all(size_t(s.experts)); for (int e = 0; e < s.experts; ++e) all[size_t(e)] = e;
+    s.tiled_experts = false;  // a missing expert joins an untiled bank; the whole bank is tiled below
+    (void) prepare_for_compute(layer, all);
+    const int cap = int(s.banks.at(layer)->ids.size());
+    int tiled = 0, kept = 0;
+    for (int p = 0; p < 3; ++p) {
+        const Mat m = bank_mat(layer, p);  // the slots stacked: m.rows = slots x rows
+        const int bpb = m.fmt ? tqllm_cuda::tiled_block_bytes(m.fmt->expert_kernel_id()) : 0;
+        if (bpb <= 0) { ++kept; continue; }  // the kernels read tiles only from formats that have them
+        const int rows = m.rows / cap;
+        if (m.rows % cap || rows % 16 || m.cols % 128) throw std::logic_error("tileable expert bank with an unexpected layout");
+        tqllm_cuda::tile_expert_rows_device(static_cast<char *>(const_cast<void *>(m.p)), cap, rows, m.cols, bpb, nullptr);
+        ++tiled;
+    }
+    if (tiled && s.prepacked && s.prepacked(layer, 0)) {
+        if (!retile_source) throw std::logic_error("tiled expert bank: its prepacked source is not tiled");
+        checked(cudaDeviceSynchronize());  // no upload may still read the source
+        retile_source();
+    }
+    s.tiled_experts = true;
+    return {tiled, kept};
+}
 void MixedExpertCache::set_adaptive_heat(bool enabled) {
     auto & s = *state_; if (enabled && s.policy.layers != s.layers) s.policy.init(s.layers, s.experts); s.adaptive_heat = enabled;
 }

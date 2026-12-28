@@ -773,7 +773,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
 // The banks lend that room the way grow_kept lends the kept K/V's growth, and come back right after the encode.
 int FlashNextEngine::lend_device_memory(size_t bytes) {
     const auto lk = ep_lock();
-    if (!f_.cache || f_.expert_banks_tiled_in_place) return 0;  // banks tiled in place at load have no tiled source to reload from
+    if (!f_.cache || f_.expert_banks_tiled_in_place) return 0;  // banks tiled in place at load stay on the card
     if (const auto & split = f_.cp->run.split) {
         if (split->rank() != 0 || vision_mode_error() || vision_model_error()) return 0;
     }
