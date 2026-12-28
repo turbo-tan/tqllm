@@ -962,6 +962,138 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t i8_dq_slab_elems = 0;
     size_t i8_max_w = 0;
     int i8_max_rows = 0;
+    struct LayerDqCache {
+        struct Entry {
+            const void * weight_p = nullptr;
+            const void * aux = nullptr;
+            const WeightFormat * fmt = nullptr;
+            const void * meta = nullptr;
+            uint32_t layout = 0;
+            int rows = 0;
+            int cols = 0;
+            uint32_t type = 0;
+            bool is_i8 = false;
+            void * data = nullptr;
+            float * sw = nullptr;
+        };
+        struct Pending {
+            LayerDqCache * owner = nullptr;
+            size_t saved = 0;
+            void * data = nullptr;
+            float * sw = nullptr;
+            bool is_i8 = false;
+            Pending() = default;
+            Pending(const Pending &) = delete;
+            Pending & operator=(const Pending &) = delete;
+            Pending(Pending && o) noexcept
+                : owner(o.owner), saved(o.saved), data(o.data), sw(o.sw), is_i8(o.is_i8) {
+                o.owner = nullptr;
+                o.data = nullptr;
+                o.sw = nullptr;
+            }
+            ~Pending() noexcept { abort(); }
+            explicit operator bool() const noexcept { return owner != nullptr && data != nullptr; }
+            void commit(const Mat & w) noexcept {
+                if (!owner || !data) return;
+                if (owner->count < kMaxEntries) {
+                    owner->entries[owner->count++] = {
+                        w.p, w.aux, w.fmt, w.meta, w.layout, w.rows, w.cols, w.type, is_i8, data, sw};
+                }
+                owner = nullptr;
+            }
+            void abort() noexcept {
+                if (owner) {
+                    if (saved <= owner->off) owner->off = saved;
+                    owner = nullptr;
+                }
+                data = nullptr;
+                sw = nullptr;
+            }
+        };
+        uint8_t * base = nullptr;
+        size_t cap = 0;
+        size_t off = 0;
+        bool aliases_bank_scratch = false;
+        bool read_only = false;
+        bool skip_i8_as_f16 = false;
+        static constexpr int kMaxEntries = 24;
+        Entry entries[kMaxEntries]{};
+        int count = 0;
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+
+        static constexpr size_t align256(size_t bytes) noexcept {
+            return (bytes > 0 && bytes <= std::numeric_limits<size_t>::max() - 255u)
+                       ? ((bytes + 255u) & ~size_t(255u))
+                       : 0u;
+        }
+        static size_t aligned_usable_bytes(const void * ptr, size_t bytes) noexcept {
+            if (!ptr || bytes == 0) return 0u;
+            const uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
+            if (raw > std::numeric_limits<uintptr_t>::max() - 255u) return 0u;
+            const uintptr_t aligned = (raw + 255u) & ~uintptr_t(255u);
+            const size_t pad = size_t(aligned - raw);
+            return (pad < bytes) ? (bytes - pad) : 0u;
+        }
+        void init(void * ptr, size_t bytes, bool aliases) noexcept {
+            base = nullptr; cap = 0; off = 0; count = 0;
+            aliases_bank_scratch = false; read_only = false; skip_i8_as_f16 = false;
+            hits = 0; misses = 0;
+            const size_t usable = aligned_usable_bytes(ptr, bytes);
+            if (usable == 0) return;
+            const uintptr_t aligned = (reinterpret_cast<uintptr_t>(ptr) + 255u) & ~uintptr_t(255u);
+            base = reinterpret_cast<uint8_t *>(aligned);
+            cap = usable;
+            aliases_bank_scratch = aliases;
+        }
+        bool active() const noexcept { return base != nullptr && cap > 0; }
+        void reset() noexcept { off = 0; count = 0; read_only = false; skip_i8_as_f16 = false; }
+        const Entry * lookup(const Mat & w, bool is_i8) noexcept {
+            if (!w.p) return nullptr;
+            for (int i = 0; i < count; ++i) {
+                const auto & e = entries[i];
+                if (e.weight_p == w.p && e.aux == w.aux && e.fmt == w.fmt && e.meta == w.meta &&
+                    e.layout == w.layout && e.rows == w.rows && e.cols == w.cols &&
+                    e.type == w.type && e.is_i8 == is_i8) {
+                    ++hits;
+                    return &e;
+                }
+            }
+            return nullptr;
+        }
+        void * alloc_aligned(size_t bytes) noexcept {
+            const size_t aligned = align256(bytes);
+            if (!base || aligned == 0 || off > cap || aligned > cap - off) return nullptr;
+            void * out = base + off;
+            off += aligned;
+            return out;
+        }
+        Pending reserve(const Mat & w, bool is_i8) noexcept {
+            Pending p;
+            if (!active() || read_only || !w.p || count >= kMaxEntries || w.rows <= 0 || w.cols <= 0) return p;
+            const size_t r = size_t(w.rows), c = size_t(w.cols);
+            const size_t elem_b = is_i8 ? 1u : sizeof(__half);
+            if (r > std::numeric_limits<size_t>::max() / elem_b ||
+                (r * elem_b) > std::numeric_limits<size_t>::max() / c) return p;
+            const size_t saved = off;
+            void * data = alloc_aligned(r * c * elem_b);
+            float * sw = is_i8 ? static_cast<float *>(alloc_aligned(r * sizeof(float))) : nullptr;
+            if (!data || (is_i8 && !sw)) {
+                off = saved;
+                return p;
+            }
+            p.owner = this;
+            p.saved = saved;
+            p.data = data;
+            p.sw = sw;
+            p.is_i8 = is_i8;
+            return p;
+        }
+    };
+    LayerDqCache * active_layer_dq = nullptr;
+    size_t layer_dq_cap_override = std::numeric_limits<size_t>::max();  // test hook (0 disables, small cap tests fallback)
+    uint64_t last_layer_dq_hits = 0;
+    bool last_layer_dq_aliased = false;
     std::unique_ptr<tqllm_cuda::Fp8Gemm> fp8_gemm;
     size_t fp8_max_w = 0;
     int fp8_max_rows = 0;
@@ -1148,6 +1280,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     bool dsa_wants_half(const NemoChonkLayer & w, int n) const;
     bool prepare_shared_a8(const Mat & anchor, const float * x_f32, int n, A8Act & out);
     bool prepare_shared_a8(const Mat * const * ms, int count, uint8_t mask, const float * x_f32, int n, A8Act & out);
+    size_t peak_layer_dq_bytes(bool include_mtp) const noexcept;
     void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n,
                  bool allow_i8 = true, bool reuse_i8_x = false, bool reuse_bf16_x = false,
                  const tqllm_cuda::Int8SplitDesc * splits = nullptr, bool * split_done = nullptr,

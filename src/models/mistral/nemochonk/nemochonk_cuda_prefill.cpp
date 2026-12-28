@@ -447,6 +447,16 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
         if (sw_a8_wf && !sp.whole_a8.q) {
             sp.attach_whole_a8(sw_a8_wf, max_pass_w, L, device_free_bytes(), borrow_pad, s());
         }
+        const bool may_multi_sub = (max_pass_w > chunk) || has_mid_sys || has_mid_anchor;
+        if (may_multi_sub && layer_dq_cap_override > 0) {
+            const size_t max_layer_dq_b = peak_layer_dq_bytes(hi == cfg.n_layer && mtp.loaded && ingest_mtp);
+            if (max_layer_dq_b > 0) {
+                const size_t ded_pad = unbuilt_planned_bytes() + remaining_lazy_vram_pad(sw_horizon) +
+                                       std::max(bank_keep_free, kNemoChonkMinDecodeReserve);
+                sp.attach_layer_dq(max_layer_dq_b, device_free_bytes(), ded_pad,
+                                   bank.get(), dequant_half, layer_dq_cap_override);
+            }
+        }
         const bool async_stream_io =
             (!in_vram_streams && sp.streams_alt != nullptr && (sp.h_host_reg || sp.h_stage_ready) && copy_s != s());
         const bool sw_cpu_ready = any_cpu_layer && sp.h_lat_h && sp.sw_cpu_cap > 0;
@@ -752,7 +762,15 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                 sp.stage_h2d(async_dev_s, subs, 0, need_full_h_d2h);
             }
             // ---------------- Pass A: sub-chunked Mixer + Shortcut Router + Shared Expert ----------------
+            {
+            nemochonk_detail::LayerDqScope ldq_scope(active_layer_dq, &sp.layer_dq, bank.get(), M >= 2);
+            int last_i8_wi = -1;
+            for (int i = 0; i < M; ++i) if (subs[size_t(i)].second >= 64) last_i8_wi = i;
             for (int wi = 0; wi < M; ++wi) {
+                if (active_layer_dq) {
+                    active_layer_dq->read_only = (wi + 1 == M);
+                    active_layer_dq->skip_i8_as_f16 = (wi < last_i8_wi);
+                }
                 if (layer_pa_nvme) {
                     if (wi == pa_wave0_wi) {
                         sw_cache.sub0_done.wait("nemochonk: super-window routed IDs");
@@ -904,6 +922,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                     }
                 }
 
+                if (wi + 1 == M) ldq_scope.end();
+
                 if (w.is_gdp) {
                     if (sys_rel > 0 && woff + nw == sys_rel) save_gdp_layer_snap(pc_sys, w.gdp_idx);
                     if (anchor_rel > 0 && woff + nw == anchor_rel) save_gdp_layer_snap(pc_anchor, w.gdp_idx);
@@ -933,6 +953,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                 } else if (!in_vram_streams && do_sample && wi + 1 == M) {
                     sp.save_h_sub(streams_buf, W - 1, 1, 0, nw - 1);
                 }
+            }
+            ldq_scope.end();
             }
 
             if (dense_cold_deferred) {
@@ -1760,8 +1782,16 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
         const auto t_fin0 = prof_sw ? SwClock::now() : SwClock::time_point{};
         if (!in_vram_streams) sp.flush_h_out();
         auto for_each_finalize_sub = [&](auto && body) {
+            const bool fin_ldq = M >= 2 && (pending_moe != nullptr || (hi == cfg.n_layer && mtp.loaded && ingest_mtp));
+            nemochonk_detail::LayerDqScope ldq_scope(active_layer_dq, &sp.layer_dq, bank.get(), fin_ldq);
+            int last_i8_wi = -1;
+            for (int i = 0; i < M; ++i) if (subs[size_t(i)].second >= 64) last_i8_wi = i;
             if (async_stream_io && M > 0) sp.stage_h2d(async_dev_s, subs, 0, /*wait_d2h=*/false);
             for (int wi = 0; wi < M; ++wi) {
+                if (active_layer_dq) {
+                    active_layer_dq->read_only = (wi + 1 == M);
+                    active_layer_dq->skip_i8_as_f16 = (wi < last_i8_wi);
+                }
                 const int woff = subs[size_t(wi)].first;
                 const int nw = subs[size_t(wi)].second;
                 const size_t cur_slot = size_t(wi & 1);
@@ -1782,6 +1812,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                     sp.dev_comp[cur_slot].record(s(), "nemochonk: finalize stream compute");
                 }
             }
+            ldq_scope.end();
         };
         if (hi < cfg.n_layer) {
             for_each_finalize_sub([&](int, int, int nw) { relay_streams(/*send=*/true, nw); });
@@ -1847,12 +1878,14 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
         }
         position = uint32_t(wpos + W);
         }  // for (pass_i)
+        last_layer_dq_hits = sp.layer_dq.hits;
+        last_layer_dq_aliased = sp.layer_dq.aliases_bank_scratch;
         if (prof_sw) {
             const double tot_ms = sw_ms(t_sw_start, SwClock::now());
             std::fprintf(stderr,
                          "nemochonk[sw_prof]: blocks %d..%d W=%d passes=%zu in_vram=%d wave=%d tot=%.0fms | "
                          "alloc=%.0fms pass_a=%.0fms pa_wait=%.0fms res=%.0fms ram_gpu=%.0fms cpu_wait=%.0fms nvme_wait=%.0fms nvme_gpu=%.0fms fin=%.0fms | "
-                         "exps res=%llu ram=%llu cpu=%llu nvme=%llu pa_nvme=%llu\n",
+                         "exps res=%llu ram=%llu cpu=%llu nvme=%llu pa_nvme=%llu | ldq=%llu/%llu(%s)\n",
                          lo, hi - 1, W_all, passes.size(), in_vram_streams ? 1 : 0, sp.nvme_wave_cap, tot_ms,
                          sw_alloc_ms, sw_pass_a_ms, sw_pass_a_wait_ms, sw_res_ms, sw_ram_gpu_ms, sw_cpu_wait_ms,
                          sw_nvme_wait_ms, sw_nvme_gpu_ms, sw_fin_ms,
@@ -1860,7 +1893,10 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                          static_cast<unsigned long long>(sw_ram_exps),
                          static_cast<unsigned long long>(sw_cpu_exps),
                          static_cast<unsigned long long>(sw_nvme_exps),
-                         static_cast<unsigned long long>(sw_pass_a_nvme_exps));
+                         static_cast<unsigned long long>(sw_pass_a_nvme_exps),
+                         static_cast<unsigned long long>(sp.layer_dq.hits),
+                         static_cast<unsigned long long>(sp.layer_dq.misses),
+                         sp.layer_dq.active() ? (sp.layer_dq.aliases_bank_scratch ? "scr" : "ded") : "off");
         }
         if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
         valid = true;

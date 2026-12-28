@@ -232,6 +232,8 @@ public:
     void attach_external_transient_scratch(void * dev_ptr, size_t bytes, int num_slots);
     void detach_external_transient_scratch() noexcept;
     int transient_scratch_slots() const;
+    void * transient_scratch_data() const noexcept;
+    size_t transient_scratch_bytes() const noexcept;
     TransientScratchBatch stage_transient_scratch(int layer, const std::vector<int> & expert_ids,
                                                   const std::vector<const char *> & ptrs, int group,
                                                   const uint8_t * ptr_row_major = nullptr);

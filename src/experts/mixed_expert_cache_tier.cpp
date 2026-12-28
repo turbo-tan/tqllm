@@ -133,6 +133,8 @@ void MixedExpertCache::detach_external_transient_scratch() noexcept {
 }
 
 int MixedExpertCache::transient_scratch_slots() const { return state_->scratch_slots; }
+void * MixedExpertCache::transient_scratch_data() const noexcept { return state_->scratch_dev; }
+size_t MixedExpertCache::transient_scratch_bytes() const noexcept { return state_->scratch_bytes; }
 
 MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratch(
     int layer, const std::vector<int> & expert_ids, const std::vector<const char *> & ptrs, int group,
