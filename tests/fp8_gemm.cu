@@ -294,6 +294,144 @@ int main() {
         }
         cudaFree(dw2); cudaFree(dx2); cudaFree(y2); cudaFree(sw2);
     }
+    // #666: MXFP8 algorithm selection must be deterministic across runs, capture vs eager, and request history.
+    if (tqllm_cuda::Fp8Gemm::mxfp8_supported()) {
+        const int R3 = 2048, K3 = 4096, MAXT3 = 2048;
+        std::vector<__half> w3(size_t(R3) * K3), x3(size_t(MAXT3) * K3);
+        for (auto & v : w3) v = __float2half(0.02f * g(rng));
+        for (auto & v : x3) v = __float2half(g(rng));
+        __half * dw3 = nullptr, * dx3 = nullptr;
+        float * y3a = nullptr, * y3b = nullptr;
+        auto has_nonzero = [](const std::vector<float> & v) {
+            for (float x : v) if (x != 0.f) return true;
+            return false;
+        };
+        const bool alloc_ok =
+            cudaMalloc(&dw3, w3.size() * 2) == cudaSuccess &&
+            cudaMalloc(&dx3, x3.size() * 2) == cudaSuccess &&
+            cudaMalloc(&y3a, size_t(MAXT3) * R3 * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&y3b, size_t(MAXT3) * R3 * sizeof(float)) == cudaSuccess &&
+            cudaMemcpy(dw3, w3.data(), w3.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+            cudaMemcpy(dx3, x3.data(), x3.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess;
+        check(alloc_ok, "#666: MXFP8 determinism test allocations", 0);
+        if (alloc_ok) {
+            const size_t res_cap3 = size_t(R3) * K3 + tqllm_cuda::Fp8Gemm::mxfp8_scale_bytes(R3, K3) + size_t(R3) * 4 + 262144;
+
+            // 1) Eager vs CUDA graph capture at tok=256 must select the same deterministic heuristic.
+            {
+                const int t = 256;
+                tqllm_cuda::Fp8Gemm g_eager, g_cap;
+                g_eager.init(size_t(R3) * K3, size_t(MAXT3) * K3, R3, MAXT3, res_cap3);
+                g_cap.init(size_t(R3) * K3, size_t(MAXT3) * K3, R3, MAXT3, res_cap3);
+                std::string err;
+                cudaStream_t cs = nullptr;
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                std::vector<float> a(size_t(t) * R3), b(size_t(t) * R3);
+                try {
+                    if (cudaMemset(y3a, 0, a.size() * sizeof(float)) != cudaSuccess ||
+                        cudaMemset(y3b, 0, b.size() * sizeof(float)) != cudaSuccess) {
+                        err = "memset failed";
+                    }
+                    g_eager.quant_x(dx3, K3, t, K3, nullptr);
+                    g_eager.gemm_f32(dw3, dw3, R3, K3, t, y3a, R3, nullptr);
+                    // Pre-cache weight residency before stream capture (key at t=1 differs from t=256).
+                    g_cap.quant_x(dx3, K3, 1, K3, nullptr);
+                    g_cap.gemm_f32(dw3, dw3, R3, K3, 1, y3b, R3, nullptr);
+                    if (cudaDeviceSynchronize() != cudaSuccess && err.empty()) err = "eager sync failed";
+                    if (cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking) != cudaSuccess && err.empty()) {
+                        err = "stream create failed";
+                    } else if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                        if (err.empty()) err = "begin capture failed";
+                    } else {
+                        try {
+                            g_cap.quant_x(dx3, K3, t, K3, cs);
+                            g_cap.gemm_f32(dw3, nullptr, R3, K3, t, y3b, R3, cs);
+                        } catch (const std::exception & e) {
+                            err = e.what();
+                        }
+                        const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
+                        if (err.empty() && ce != cudaSuccess) err = std::string("end capture: ") + cudaGetErrorString(ce);
+                    }
+                    if (err.empty() && cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) err = "graph instantiate failed";
+                    if (err.empty() && cudaMemsetAsync(y3b, 0, b.size() * sizeof(float), cs) != cudaSuccess) err = "memset capture failed";
+                    if (err.empty() && cudaGraphLaunch(exec, cs) != cudaSuccess) err = "graph launch failed";
+                    if (err.empty() && cudaStreamSynchronize(cs) != cudaSuccess) err = "capture sync failed";
+                    if (err.empty() && cudaMemcpy(a.data(), y3a, a.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        err = "memcpy y3a failed";
+                    }
+                    if (err.empty() && cudaMemcpy(b.data(), y3b, b.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        err = "memcpy y3b failed";
+                    }
+                } catch (const std::exception & e) {
+                    if (err.empty()) err = e.what();
+                }
+                cudaGetLastError();
+                if (exec) cudaGraphExecDestroy(exec);
+                if (graph) cudaGraphDestroy(graph);
+                if (cs) cudaStreamDestroy(cs);
+                const bool ok = err.empty() && has_nonzero(a) && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+                check(ok, "#666: MXFP8 eager == CUDA graph capture at tok=256", 0);
+            }
+
+            // 2) Cross-request history independence: tok=255 alone must match tok=255 after tok=256.
+            {
+                tqllm_cuda::Fp8Gemm g_solo, g_hist;
+                g_solo.init(size_t(R3) * K3, size_t(MAXT3) * K3, R3, MAXT3, res_cap3);
+                g_hist.init(size_t(R3) * K3, size_t(MAXT3) * K3, R3, MAXT3, res_cap3);
+                std::vector<float> a(size_t(255) * R3), b(size_t(255) * R3);
+                bool ok = cudaMemset(y3a, 0, a.size() * sizeof(float)) == cudaSuccess &&
+                          cudaMemset(y3b, 0, size_t(256) * R3 * sizeof(float)) == cudaSuccess;
+                try {
+                    g_solo.quant_x(dx3, K3, 255, K3, nullptr);
+                    g_solo.gemm_f32(dw3, dw3, R3, K3, 255, y3a, R3, nullptr);
+                    g_hist.quant_x(dx3, K3, 256, K3, nullptr);
+                    g_hist.gemm_f32(dw3, dw3, R3, K3, 256, y3b, R3, nullptr);
+                    ok = ok && cudaMemset(y3b, 0, size_t(256) * R3 * sizeof(float)) == cudaSuccess;
+                    g_hist.quant_x(dx3, K3, 255, K3, nullptr);
+                    g_hist.gemm_f32(dw3, dw3, R3, K3, 255, y3b, R3, nullptr);
+                    ok = ok && cudaDeviceSynchronize() == cudaSuccess &&
+                         cudaMemcpy(a.data(), y3a, a.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                         cudaMemcpy(b.data(), y3b, b.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                         has_nonzero(a) &&
+                         std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+                } catch (const std::exception &) {
+                    ok = false;
+                }
+                cudaGetLastError();
+                check(ok, "#666: MXFP8 tok=255 independent of prior tok=256", 0);
+            }
+
+            // 3) Repeated independent instances at tok=512 and tok=2048 must be bit-identical.
+            for (int t : {512, 2048}) {
+                std::vector<float> ref(size_t(t) * R3), cur(size_t(t) * R3);
+                bool all_eq = true;
+                for (int run = 0; run < 4; ++run) {
+                    tqllm_cuda::Fp8Gemm gr;
+                    gr.init(size_t(R3) * K3, size_t(MAXT3) * K3, R3, MAXT3, res_cap3);
+                    try {
+                        if (cudaMemset(y3a, 0, ref.size() * sizeof(float)) != cudaSuccess) all_eq = false;
+                        gr.quant_x(dx3, K3, t, K3, nullptr);
+                        gr.gemm_f32(dw3, dw3, R3, K3, t, y3a, R3, nullptr);
+                        if (cudaDeviceSynchronize() != cudaSuccess ||
+                            cudaMemcpy(run == 0 ? ref.data() : cur.data(), y3a, ref.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            all_eq = false;
+                        }
+                    } catch (const std::exception &) {
+                        all_eq = false;
+                    }
+                    cudaGetLastError();
+                    if (run == 0 && !has_nonzero(ref)) all_eq = false;
+                    if (run > 0 && std::memcmp(ref.data(), cur.data(), ref.size() * sizeof(float)) != 0) all_eq = false;
+                }
+                char what[96];
+                std::snprintf(what, sizeof what, "#666: MXFP8 4 independent runs bit-identical at tok=%d", t);
+                check(all_eq, what, 0);
+            }
+        }
+
+        cudaFree(dw3); cudaFree(dx3); cudaFree(y3a); cudaFree(y3b);
+    }
     if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
     std::puts("fp8_gemm: ok");
     return 0;

@@ -295,20 +295,12 @@ Fp8Gemm::~Fp8Gemm() {
 
 cublasLtMatmulAlgo_t Fp8Gemm::pick_algo(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
                                          cublasLtMatrixLayout_t lc, int rows, int k, int tok, int ldo, int out_type,
-                                         const uint8_t * w8, void * y, float a0, const char * tag, cudaStream_t s) {
+                                         const char * tag) {
+    // Select cuBLASLt's first valid heuristic deterministically so eager execution,
+    // CUDA graph capture, and cross-request batches never pick different split-K/tile
+    // reductions due to timing jitter or prior token-bucket cache entries.
     const auto key = std::make_tuple(rows, k, tok, ldo, out_type);
     if (auto it = algos_.find(key); it != algos_.end()) return it->second;
-    const int tok_b = ((tok + 63) / 64) * 64;
-    if (tok != tok_b) {
-        const auto bkey = std::make_tuple(rows, k, tok_b, ldo, out_type);
-        if (auto bit = algos_.find(bkey); bit != algos_.end()) {
-            cublasLtMatmulHeuristicResult_t chk{};
-            if (cublasLtMatmulAlgoCheck(lt_, op, la, lb, lc, lc, &bit->second, &chk) == CUBLAS_STATUS_SUCCESS &&
-                chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ws_bytes_) {
-                return algos_.emplace(key, bit->second).first->second;
-            }
-        }
-    }
     cublasLtMatmulPreference_t pref;
     cl(cublasLtMatmulPreferenceCreate(&pref), "pref");
     cl(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes_, sizeof(ws_bytes_)), "pref ws");
@@ -316,30 +308,12 @@ cublasLtMatmulAlgo_t Fp8Gemm::pick_algo(cublasLtMatmulDesc_t op, cublasLtMatrixL
     int nh = 0;
     cl(cublasLtMatmulAlgoGetHeuristic(lt_, op, la, lb, lc, lc, pref, 8, h, &nh), tag);
     cublasLtMatmulPreferenceDestroy(pref);
-    if (!nh) throw std::runtime_error("fp8 gemm: no cuBLASLt algorithm for this shape");
-    int best = 0;
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    cudaStreamIsCapturing(s, &cap);
-    if (nh > 1 && cap == cudaStreamCaptureStatusNone && (tok % 64 == 0 || tok >= 512)) {
-        const float b0 = 0.f;
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
-        float best_ms = 1e30f;
-        for (int i = 0; i < nh; ++i) {
-            if (cublasLtMatmul(lt_, op, &a0, w8, la, x8_, lb, &b0, y, lc, y, lc, &h[i].algo, ws_, ws_bytes_, s) != CUBLAS_STATUS_SUCCESS) continue;
-            cudaEventRecord(e0, s);
-            const bool ok = cublasLtMatmul(lt_, op, &a0, w8, la, x8_, lb, &b0, y, lc, y, lc, &h[i].algo, ws_, ws_bytes_, s) == CUBLAS_STATUS_SUCCESS;
-            cudaEventRecord(e1, s);
-            cudaEventSynchronize(e1);
-            float ms = 0.f;
-            cudaEventElapsedTime(&ms, e0, e1);
-            if (ok && ms < best_ms) best_ms = ms, best = i;
+    for (int i = 0; i < nh; ++i) {
+        if (h[i].state == CUBLAS_STATUS_SUCCESS && h[i].workspaceSize <= ws_bytes_) {
+            return algos_.emplace(key, h[i].algo).first->second;
         }
-        cudaEventDestroy(e0);
-        cudaEventDestroy(e1);
     }
-    return algos_.emplace(key, h[best].algo).first->second;
+    throw std::runtime_error("fp8 gemm: no cuBLASLt algorithm for this shape");
 }
 
 void Fp8Gemm::matmul(const uint8_t * w8, int rows, int k, int tok, __half * y, int ldo, cudaStream_t s) {
@@ -352,7 +326,7 @@ void Fp8Gemm::matmul(const uint8_t * w8, int rows, int k, int tok, __half * y, i
     cl(cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, k, rows, k), "la");
     cl(cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, k, tok, k), "lb");
     cl(cublasLtMatrixLayoutCreate(&lc, CUDA_R_16F, rows, tok, ldo), "lc");
-    const auto algo = pick_algo(op, la, lb, lc, rows, k, tok, ldo, int(CUDA_R_16F), w8, y, 1.f / (kE4M3Max * kE4M3Max), "heuristic", s);
+    const auto algo = pick_algo(op, la, lb, lc, rows, k, tok, ldo, int(CUDA_R_16F), "heuristic");
     const float alpha = 1.f / (kE4M3Max * kE4M3Max), beta = 0.f;
     const std::string shape = "matmul rows " + std::to_string(rows) + " k " + std::to_string(k) + " tok " + std::to_string(tok) +
                               " ldo " + std::to_string(ldo) + " y%16 " + std::to_string(reinterpret_cast<uintptr_t>(y) % 16);
@@ -381,7 +355,7 @@ void Fp8Gemm::matmul_mxfp8(const uint8_t * w8, const uint8_t * mx_sw, int rows, 
     cl(cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, k, rows, k), "mxfp8 la");
     cl(cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, k, tok, k), "mxfp8 lb");
     cl(cublasLtMatrixLayoutCreate(&lc, out_type, rows, tok, ldo), "mxfp8 lc");
-    const auto algo = pick_algo(op, la, lb, lc, rows, k, tok, ldo, int(out_type), w8, y, 1.f, "mxfp8 heuristic", s);
+    const auto algo = pick_algo(op, la, lb, lc, rows, k, tok, ldo, int(out_type), "mxfp8 heuristic");
     const float alpha = 1.f, beta = 0.f;
     const std::string shape = "mxfp8 matmul rows " + std::to_string(rows) + " k " + std::to_string(k) + " tok " + std::to_string(tok) +
                               " ldo " + std::to_string(ldo) + " y%16 " + std::to_string(reinterpret_cast<uintptr_t>(y) % 16);
