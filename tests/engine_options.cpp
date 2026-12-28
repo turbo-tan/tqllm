@@ -100,6 +100,16 @@ int main() {
            "exact + --draft-history on vs off");
     expect(tqllm::exact_conflicts(parse({}), true, false, cpu_miss).size() == 1 &&
            tqllm::exact_conflicts(parse({}), false, false, cpu_miss).empty(), "TQFN_* only for Flash-Next");
+    static const char * mxfp8_word = nullptr;
+    static const char * (*mxfp8_words)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_PREFILL_MXFP8") ? nullptr : mxfp8_word; };
+    for (const char * w : {"on", "true", "yes", "ON"}) {
+        mxfp8_word = w;
+        expect(tqllm::exact_conflicts(parse({}), true, false, mxfp8_words).size() == 1, "TQFN_PREFILL_MXFP8 on / true / yes conflicts like 1");
+    }
+    for (const char * w : {"off", "false", "no", ""}) {
+        mxfp8_word = w;
+        expect(tqllm::exact_conflicts(parse({}), true, false, mxfp8_words).empty(), "TQFN_PREFILL_MXFP8 off / false / no does not conflict");
+    }
     expect(tqllm::exact_conflicts(parse({}), true, false, mxfp8_on).size() == 1 &&
            tqllm::exact_conflicts(parse({}), true, false, mxfp8_off).empty() &&
            tqllm::exact_conflicts(parse({}), false, false, mxfp8_on).empty(),
