@@ -9,7 +9,7 @@
 #include <vector>
 static float rel(const std::vector<float> & a, const std::vector<float> & b) {
     double num = 0, den = 0;
-    for (size_t i = 0; i < a.size(); ++i) { num = std::max(num, double(std::fabs(a[i] - b[i]))); den = std::max(den, double(std::fabs(a[i]))); }
+    for (size_t i = 0; i < a.size(); ++i) { if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return INFINITY; num = std::max(num, double(std::fabs(a[i] - b[i]))); den = std::max(den, double(std::fabs(a[i]))); }
     return float(num / std::max(den, 1e-12));
 }
 int main() {
@@ -45,6 +45,24 @@ int main() {
         const float ey = rel(y[0], y[1]), es = rel(nx[0], nx[1]);
         ok = ok && ey < 1e-3f && es < 1e-3f;
         std::printf("GDN n=%d per-token %.1f us, key-head %.1f us (%.1fx); max rel err out %.2e, state %.2e\n", n, us[0], us[1], us[0] / us[1], ey, es);
+        if (vh == 2 * kh) for (int m : {256, 1000, n}) {  // the tensor-core scan: whole chunks, a short last chunk, value heads grouped by key head or not
+            if (m > n || n < 1024) continue;
+            for (int v = 0; v < 4; ++v) {
+                const bool grouped = v & 1, hard = v & 2;  // hard: every fifth token clears the state (a decay near 0), as real text does
+                std::vector<float> ah(a); if (hard) for (size_t i = 0; i < ah.size(); ++i) if (i / vh % 5 == 2) ah[i] = 300.f;
+                cudaMemcpy(da, ah.data(), ah.size() * 4, cudaMemcpyHostToDevice);
+                std::vector<float> yr[2], sr[2]; tqllm_cuda::fn_gdn_set_kh(1);
+                for (int fast = 0; fast < 2; ++fast) {
+                    tqllm_cuda::fn_gdn(dx, da, db, dn, dw, ds, dnext, dy, kh, vh, dim, m, eps, nullptr, false, grouped, fast != 0);
+                    if (cudaDeviceSynchronize() != cudaSuccess) return 1;
+                    yr[fast].resize(size_t(m) * vh * dim); sr[fast].resize(st.size());
+                    cudaMemcpy(yr[fast].data(), dy, yr[fast].size() * 4, cudaMemcpyDeviceToHost); cudaMemcpy(sr[fast].data(), dnext, sr[fast].size() * 4, cudaMemcpyDeviceToHost);
+                }
+                const float eo = rel(yr[0], yr[1]), en = rel(sr[0], sr[1]);
+                ok = ok && eo < 2e-3f && en < 2e-3f;  // false for NaN too
+                std::printf("GDN n=%d grouped %d cleared %d tensor-core scan: max rel err out %.2e, state %.2e\n", m, int(grouped), int(hard), eo, en);
+            }
+        }
         if (n == 64) {
             std::vector<__half> st_h(st.size());
             for (size_t i = 0; i < st.size(); ++i) st_h[i] = __float2half_rn(st[i]);

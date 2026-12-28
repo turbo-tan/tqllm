@@ -682,6 +682,7 @@ __global__ void __launch_bounds__(256) fn_gdn_seq_k(const float * qk, const floa
     __syncthreads();
     for (int i = tid; i < VS * dim; i += blockDim.x) gdn_st(next, (int64_t(head) * dim + v0 + i / dim) * dim + i % dim, S[(i / dim) * P + i % dim], state_f16);
 }
+#include "gdn_tc16.cuh"
 }  // namespace
 
 void fn_gdn_fused(const float * qkv, const float * history, const float * conv_w, float * next_history, float * conv_out,
@@ -821,7 +822,7 @@ void fn_gdn_release_workspaces() {
 }
 void fn_gdn(const float * qkv, const float * alpha, const float * beta, const float * neg_a,
             const float * bias, const float * state, float * next, float * out,
-            int kh, int vh, int dim, int n, float eps, cudaStream_t s, bool state_f16, bool grouped) {
+            int kh, int vh, int dim, int n, float eps, cudaStream_t s, bool state_f16, bool grouped, bool fast) {
     if (kh <= 0 || vh <= 0 || vh % kh || dim < 32 || dim > 256 || dim % 32 || n <= 0 ||
         vh > 65535 || (int64_t(2) * kh + vh) * dim * n > std::numeric_limits<int>::max() ||
         int64_t(vh) * dim * dim > std::numeric_limits<int>::max() || !std::isfinite(eps) || eps <= 0.f ||
@@ -839,6 +840,18 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
             fn_gdn_prep_gates4_k<<<dim3(unsigned((n + 3) / 4), unsigned(kh)), dim3(32, 4), 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, n, eps);
         else
             fn_gdn_prep_gates_k<<<dim3(n, kh), 32, 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, eps);
+        if (fast && sm80 && n >= 256 && dim == 128 && vh == 2 * kh) {
+            // the key-head kernel waits on every token: a wide card (188 SMs, 128 blocks) is not faster than a small one
+            const int chunks = (n + gdntc::C - 1) / gdntc::C; const size_t nk = size_t(kh) * chunks, half_k = nk * 3 * gdntc::C * gdntc::S;
+            float * wb = gdn_ws_acquire(g_gdn_ws.wbuf, half_k / 2 + size_t(vh) * chunks * sizeof(gdntc::Coef) / 4, s);
+            if (!wb) throw std::runtime_error("Flash-Next GDN: workspace allocation failed");
+            __half * kq = reinterpret_cast<__half *>(wb), * kt = kq + nk * 2 * gdntc::C * gdntc::S;
+            auto * cf = reinterpret_cast<gdntc::Coef *>(kq + half_k);
+            gdn_tc16_pack_k<<<dim3(kh, chunks), 128, 0, s>>>(qk, kq, kt, kh, n);
+            gdn_tc16_coef_k<<<dim3(kh, chunks), 128, 0, s>>>(kq, gates, cf, kh, vh, n, grouped);
+            gdn_tc16_scan_k<<<dim3(vh, 128 / gdntc::VS), 128, 0, s>>>(qkv, kq, kt, cf, state, next, out, kh, vh, n, chunks, state_f16, grouped);
+            return;
+        }
         // the key-head kernel (fn_gdn_kh_k) for prefills of 64+ tokens at the Flash-Next shape (dim 128,
         // 2 or 3 value heads per key head: one launch walks the sub-chunk with the state in registers
         if (g_gdn_kh > 0 && n >= 64 && dim == 128 && (vh == 2 * kh || vh == 3 * kh)) {
