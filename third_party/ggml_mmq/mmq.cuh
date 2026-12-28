@@ -1,7 +1,4 @@
 #pragma once
-#ifndef KO
-#define KO 0
-#endif
 
 #include "common.cuh"
 
@@ -527,7 +524,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
     const int i0 = (threadIdx.y / ntx) * (ntx*tile_C::I);
 
 #if !defined(AMD_MFMA_AVAILABLE) && !defined(AMD_WMMA_AVAILABLE)
-    if constexpr (TQ_ON && !fallback) {  // whole row tiles: gather the tile in shared memory, then every thread writes 8 neighbouring rows at once
+    if constexpr (TQ_ON && !fallback && type != GGML_TYPE_NVFP4) {  // whole row tiles (NVFP4 writes scaled floats): gather the tile in shared memory, then every thread writes 8 neighbouring rows at once
         constexpr int I = ggml_cuda_mmq_get_I(type, J, fallback), NT = ggml_cuda_mmq_get_nthreads(type, J, fallback);
         extern __shared__ int data_mul_mat_q[]; __nv_bfloat16 * sm = reinterpret_cast<__nv_bfloat16 *>(data_mul_mat_q + 2 * J);
 #pragma unroll

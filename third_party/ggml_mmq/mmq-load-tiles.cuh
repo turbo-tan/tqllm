@@ -832,7 +832,9 @@ static __device__ __forceinline__ void tq_load_tiles_q4_K(const char * __restric
         const uint8_t * p = reinterpret_cast<const uint8_t *>(x) + tq_u4h_block_off(r0 + i, 8 * sb + b, 16);
         const uint8_t * rp = tq_u4h.rec + (int64_t(r0 + i) * tq_u4h.nbq + sb) * 16;  // d, dmin, scales[12]
         if (((reinterpret_cast<uintptr_t>(p) | reinterpret_cast<uintptr_t>(rp)) & 15) == 0) { v[n] = __ldg(reinterpret_cast<const uint4 *>(p)); rec[n] = __ldg(reinterpret_cast<const uint4 *>(rp)); }
-        else { const uint32_t * a = reinterpret_cast<const uint32_t *>(p), * c = reinterpret_cast<const uint32_t *>(rp); v[n] = make_uint4(a[0], a[1], a[2], a[3]); rec[n] = make_uint4(c[0], c[1], c[2], c[3]); }
+        else { const unsigned short * a = reinterpret_cast<const unsigned short *>(p), * c = reinterpret_cast<const unsigned short *>(rp);
+               auto w = [](const unsigned short * h, int i) { return h[2 * i] | uint32_t(h[2 * i + 1]) << 16; };
+               v[n] = make_uint4(w(a, 0), w(a, 1), w(a, 2), w(a, 3)); rec[n] = make_uint4(w(c, 0), w(c, 1), w(c, 2), w(c, 3)); }
     }
 #pragma unroll
     for (int n = 0; n < N; ++n) {
