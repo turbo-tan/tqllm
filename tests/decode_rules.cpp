@@ -831,11 +831,11 @@ int main() {
               "tail skip is a function of the routed ids only (no residency, no host tier)");
         // the rule: --exact off skips at rank 8, --exact on never
         check(tail_skip_rank(true) == 0 && tail_skip_rank(false) == kTailSkipRank && kTailSkipRank == 8, "--exact off: R = 8; --exact on: off");
-        check(tail_skip_rank(false, true) == 10 && tail_skip_rank(true, true) == 0 && tail_skip_rank(false, false) == 8,
-              "--exact off: R = 10 with --split layer (no copies saved there, KLD 0.025 vs 0.066), R = 8 on one card");
-        check(tail_skip_targets(std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 10, tail_skip_rank(false, true)) ==
-              std::vector<int>{-1, -1, -1, -1, -1, -1, -1, -1, -1, 1}, "--split layer: only each token's 10th expert is skipped");
+        check(tail_skip_rank(false, true) == 10 && tail_skip_rank(true, true) == 0 && tail_skip_rank(false, false) == 8, "--exact off: R = 10 with --split layer (no copies saved there, KLD 0.025 vs 0.066), R = 8 on one card");
+        check(tail_skip_targets(std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 10, tail_skip_rank(false, true)) == std::vector<int>{-1, -1, -1, -1, -1, -1, -1, -1, -1, 1}, "--split layer: only each token's 10th expert is skipped");
         check(tail_skip_targets(routed, topk, tail_skip_rank(true)) == std::vector<int>(routed.size(), -1), "--exact on: nothing skipped");
+        check(tail_skip_rank(false, false, 8) == 0 && tail_skip_rank(false, true, 8) == 0 && tail_skip_rank(false, false, 10) == 8 && tail_skip_rank(false, true, 10) == 10, "tail_skip_rank: topk <= 8 never skips, topk = 10 keeps R = 8 / 10");
+        check(tail_skip_targets(std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8}, 8, tail_skip_rank(false, false, 8)) == std::vector<int>(8, -1), "topk = 8: all 8 routed experts kept");
         // a skipped assignment never becomes a CPU pool column, even when its target (the token's first choice) is missed; a
         // second column of the same (token, expert) is wasted CPU work and can pass the pool job's 64 columns
         check(cpu_column(false, true) && !cpu_column(true, true) && !cpu_column(true, false) && !cpu_column(false, false),

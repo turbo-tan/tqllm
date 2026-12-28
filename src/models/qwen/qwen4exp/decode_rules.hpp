@@ -872,8 +872,12 @@ inline bool kv_host_on(const char * env, bool vmm, bool unified) {
 // hot experts and a skipped expert is read anyway for another row, so the step time is the same for R 8-10 (2x 3090 32K:
 // 22.0-22.6 ms) and only quality moves: KLD vs exact 0.066 (R 8) / 0.043 (9) / 0.025 (10). (11-19: KLD 0.022 and decode
 // +21-30 % on one 3090 were for the old non-resident-only block rule, which was not deterministic.)
+// Never drop a routed expert when topk <= kTailSkipRank (e.g. topk = 8 has no 9th/10th tail to skip).
 constexpr int kTailSkipRank = 8, kTailSkipRankSplit = 10;
-inline int tail_skip_rank(bool exact, bool split = false) { return exact ? 0 : split ? kTailSkipRankSplit : kTailSkipRank; }
+inline int tail_skip_rank(bool exact, bool split = false, int topk = 0) {
+    if (exact || (topk > 0 && topk <= kTailSkipRank)) return 0;
+    return split ? kTailSkipRankSplit : kTailSkipRank;
+}
 // A skipped assignment (weight 0) never becomes a CPU miss pool column: its output is multiplied by 0, and its target, the
 // token's first choice, is already the token's own column when it is missed (a second column of the same (token, expert)
 // is wasted work, and n rows x topk duplicates overflow the pool job's 64 columns). When that target goes to the CPU the
