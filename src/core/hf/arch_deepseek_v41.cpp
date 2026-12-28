@@ -5,6 +5,8 @@
 // gathered on demand via pread.
 #include "hf_arch.hpp"
 #include "ds41_engram_norm.hpp"
+#include "fitq_codec.hpp"
+#include "fitq_v2.hpp"
 #include "os_file.hpp"
 
 #include <algorithm>
@@ -129,6 +131,10 @@ struct NgramModule {
     size_t s_file = 0;
     uint64_t w_begin = 0;
     uint64_t s_begin = 0;
+    uint64_t w_row_bytes = 0;
+    uint64_t s_row_bytes = 0;
+    uint8_t fitq2_code = 0;
+    float fitq2_unit = 0.0f;
 };
 
 struct NgramTable {
@@ -150,6 +156,7 @@ struct NgramTable {
             size_t s_file = 0;
             uint64_t w_off = 0;
             uint64_t s_off = 0;
+            size_t mod_idx = 0;
         };
         std::vector<PageReq> pages;
         std::vector<RowSpan> spans;
@@ -172,7 +179,10 @@ struct NgramTable {
     std::vector<NgramModule> mods;
     uint64_t head_dim = 0;
     uint64_t scale_cols = 0;
+    uint64_t max_w_row_bytes = 0;
+    uint64_t max_s_row_bytes = 0;
     uint64_t total_rows = 0;
+    bool is_fitq2_packedrow = false;
     size_t hw_ = 1;
     mutable std::atomic<bool> async_direct_io_{false};
     mutable std::atomic<bool> async_ring_seen_ok_{false};
@@ -433,8 +443,10 @@ struct NgramTable {
 
     size_t batch_row_limit() const noexcept {
         constexpr size_t kMaxBatchPages = 512;
-        const size_t wp = size_t((head_dim + BatchScratch::kPage - 1u) / BatchScratch::kPage) + 1u;
-        const size_t sp = size_t((scale_cols + BatchScratch::kPage - 1u) / BatchScratch::kPage) + 1u;
+        const uint64_t wb = max_w_row_bytes ? max_w_row_bytes : head_dim;
+        const uint64_t sb = max_s_row_bytes ? max_s_row_bytes : scale_cols;
+        const size_t wp = size_t((wb + BatchScratch::kPage - 1u) / BatchScratch::kPage) + 1u;
+        const size_t sp = size_t((sb + BatchScratch::kPage - 1u) / BatchScratch::kPage) + 1u;
         const size_t per_row = std::max<size_t>(1, wp + sp);
         const size_t cap = std::max<size_t>(1, kMaxBatchPages / per_row);
         const size_t target = async_direct_io_.load(std::memory_order_acquire) ? 128u : 16u;
@@ -491,7 +503,8 @@ struct NgramTable {
             while (m + 1 < mods.size() && row >= mods[m + 1].start_row) ++m;
             const NgramModule & mod = mods[m];
             const uint64_t local = row - mod.start_row;
-            sc.locs[u] = {mod.w_file, mod.s_file, mod.w_begin + local * head_dim, mod.s_begin + local * scale_cols};
+            sc.locs[u] = {mod.w_file, mod.s_file, mod.w_begin + local * mod.w_row_bytes,
+                          mod.s_begin + local * mod.s_row_bytes, m};
         }
 
         auto add_span = [&](size_t file_idx, uint64_t off, uint64_t len, size_t & slot_out, size_t & head_out) {
@@ -517,10 +530,12 @@ struct NgramTable {
         };
 
         for (size_t u = 0; u < n_rows; ++u) {
-            add_span(sc.locs[u].w_file, sc.locs[u].w_off, head_dim, sc.spans[u].w_slot, sc.spans[u].w_head);
+            const NgramModule & mod = mods[sc.locs[u].mod_idx];
+            add_span(sc.locs[u].w_file, sc.locs[u].w_off, mod.w_row_bytes, sc.spans[u].w_slot, sc.spans[u].w_head);
         }
         for (size_t u = 0; u < n_rows; ++u) {
-            add_span(sc.locs[u].s_file, sc.locs[u].s_off, scale_cols, sc.spans[u].s_slot, sc.spans[u].s_head);
+            const NgramModule & mod = mods[sc.locs[u].mod_idx];
+            add_span(sc.locs[u].s_file, sc.locs[u].s_off, mod.s_row_bytes, sc.spans[u].s_slot, sc.spans[u].s_head);
         }
 
         const size_t n_pages = sc.pages.size();
@@ -578,22 +593,41 @@ struct NgramTable {
         const size_t hd = size_t(head_dim);
         const size_t sc_cols = size_t(scale_cols);
         if (out_f32) {
-            const auto & qtab = e4m3_lut();
-            const auto & stab = e8m0_lut();
-            for (size_t u = 0; u < n_rows; ++u) {
-                const uint8_t * qbuf = page_buf + sc.spans[u].w_slot * BatchScratch::kPage + sc.spans[u].w_head;
-                const uint8_t * sbuf = page_buf + sc.spans[u].s_slot * BatchScratch::kPage + sc.spans[u].s_head;
-                float * first = out_f32 + (sorted_rows ? (g0 + u) : order[groups[g0 + u].first].second) * hd;
-                for (size_t g = 0; g < sc_cols; ++g) {
-                    const float sc_f = stab[sbuf[g]];
-                    const uint8_t * qp = qbuf + g * 32u;
-                    float * dp = first + g * 32u;
-                    for (int j = 0; j < 32; ++j) dp[j] = qtab[qp[j]] * sc_f;
+            if (is_fitq2_packedrow) {
+                for (size_t u = 0; u < n_rows; ++u) {
+                    const NgramModule & mod = mods[sc.locs[u].mod_idx];
+                    const uint8_t * st_buf = page_buf + sc.spans[u].w_slot * BatchScratch::kPage + sc.spans[u].w_head;
+                    const uint8_t * sc_buf = page_buf + sc.spans[u].s_slot * BatchScratch::kPage + sc.spans[u].s_head;
+                    float * first = out_f32 + (sorted_rows ? (g0 + u) : order[groups[g0 + u].first].second) * hd;
+                    fitq::decode_packedrow_v2(mod.fitq2_code, mod.fitq2_unit,
+                                              {sc_buf, size_t(mod.s_row_bytes)},
+                                              {st_buf, size_t(mod.w_row_bytes)},
+                                              {first, hd});
+                    if (!sorted_rows) {
+                        const auto [i0, i1] = groups[g0 + u];
+                        for (size_t k = i0 + 1; k < i1; ++k) {
+                            std::memcpy(out_f32 + order[k].second * hd, first, hd * sizeof(float));
+                        }
+                    }
                 }
-                if (!sorted_rows) {
-                    const auto [i0, i1] = groups[g0 + u];
-                    for (size_t k = i0 + 1; k < i1; ++k) {
-                        std::memcpy(out_f32 + order[k].second * hd, first, hd * sizeof(float));
+            } else {
+                const auto & qtab = e4m3_lut();
+                const auto & stab = e8m0_lut();
+                for (size_t u = 0; u < n_rows; ++u) {
+                    const uint8_t * qbuf = page_buf + sc.spans[u].w_slot * BatchScratch::kPage + sc.spans[u].w_head;
+                    const uint8_t * sbuf = page_buf + sc.spans[u].s_slot * BatchScratch::kPage + sc.spans[u].s_head;
+                    float * first = out_f32 + (sorted_rows ? (g0 + u) : order[groups[g0 + u].first].second) * hd;
+                    for (size_t g = 0; g < sc_cols; ++g) {
+                        const float sc_f = stab[sbuf[g]];
+                        const uint8_t * qp = qbuf + g * 32u;
+                        float * dp = first + g * 32u;
+                        for (int j = 0; j < 32; ++j) dp[j] = qtab[qp[j]] * sc_f;
+                    }
+                    if (!sorted_rows) {
+                        const auto [i0, i1] = groups[g0 + u];
+                        for (size_t k = i0 + 1; k < i1; ++k) {
+                            std::memcpy(out_f32 + order[k].second * hd, first, hd * sizeof(float));
+                        }
                     }
                 }
             }
@@ -662,6 +696,55 @@ GgufTensor build_engram_table(const HfFolder & h, const std::vector<int> & engra
                               const std::vector<uint64_t> & layer_row_counts, uint64_t head_dim) {
     if (head_dim == 0 || (head_dim % 32) != 0)
         throw std::runtime_error("hf: DeepSeek-V4.1 engram_head_dim must be a positive multiple of 32");
+
+    if (!engram_layers.empty() &&
+        h.has_fitq2_packedrow("layers." + std::to_string(engram_layers[0]) + ".engram.embed")) {
+        auto tab = std::make_shared<NgramTable>();
+        tab->head_dim = head_dim;
+        tab->scale_cols = 2u;
+        tab->is_fitq2_packedrow = true;
+        uint64_t row_cursor = 0;
+        for (size_t i = 0; i < engram_layers.size(); ++i) {
+            const std::string mod_name = "layers." + std::to_string(engram_layers[i]) + ".engram.embed";
+            const fitq::V2TableParts tp = h.fitq2_packedrow_parts(mod_name);
+            if (tp.cols != head_dim || tp.rows < layer_row_counts[i]) {
+                throw std::runtime_error("hf: DeepSeek-V4.1 FITQ 2.0 packedrow Engram shape mismatch for " + mod_name);
+            }
+            if (layer_row_counts[i] > std::numeric_limits<uint64_t>::max() - row_cursor)
+                throw std::runtime_error("hf: DeepSeek-V4.1 FITQ 2.0 Engram total rows overflow");
+            const uint64_t rw_bytes = uint64_t(fitq2_row_words(tp.code, tp.cols)) * 4u;
+            const size_t wf = tab->add_file(tp.data.file);
+            const size_t sf = tab->add_file(tp.scale.file);
+            tab->mods.push_back({row_cursor, wf, sf, tp.data.begin, tp.scale.begin,
+                                 rw_bytes, 2u, tp.code, tp.unit});
+            tab->max_w_row_bytes = std::max(tab->max_w_row_bytes, rw_bytes);
+            tab->max_s_row_bytes = std::max<uint64_t>(tab->max_s_row_bytes, 2u);
+            row_cursor += layer_row_counts[i];
+        }
+        if (row_cursor > std::numeric_limits<uint64_t>::max() / (head_dim * 4u))
+            throw std::runtime_error("hf: DeepSeek-V4.1 FITQ 2.0 Engram byte size overflow");
+        tab->total_rows = row_cursor;
+        bool all_direct = os::read_direct_batch_available() && !tab->files.empty();
+        for (const auto & f : tab->files) {
+            if (!f->direct_io_available()) {
+                all_direct = false;
+                break;
+            }
+        }
+        tab->async_direct_io_.store(all_direct, std::memory_order_release);
+
+        GgufTensor t;
+        t.type = GGML_F32;
+        t.ne = {head_dim, row_cursor};
+        t.bytes = row_cursor * head_dim * 4u;
+        t.make = []() -> std::vector<char> {
+            throw std::runtime_error("hf: DeepSeek-V4.1 per_layer_token_embd.weight is gathered by row, not read whole");
+        };
+        t.gather = [tab](const std::vector<uint64_t> & want, float * out) {
+            tab->gather_rows(want, out, nullptr);
+        };
+        return t;
+    }
 
     struct FoundTensor {
         bool ok = false;
@@ -750,7 +833,9 @@ GgufTensor build_engram_table(const HfFolder & h, const std::vector<int> & engra
             throw std::runtime_error("hf: DeepSeek-V4.1 ngram_embedding total rows overflow");
         const size_t wf = tab->add_file(w.file);
         const size_t sf = tab->add_file(sc.file);
-        tab->mods.push_back({row_cursor, wf, sf, w.begin, sc.begin});
+        tab->mods.push_back({row_cursor, wf, sf, w.begin, sc.begin, head_dim, tab->scale_cols, 0u, 0.0f});
+        tab->max_w_row_bytes = std::max(tab->max_w_row_bytes, head_dim);
+        tab->max_s_row_bytes = std::max(tab->max_s_row_bytes, tab->scale_cols);
         row_cursor += layer_row_counts[i];
     }
     if (row_cursor > std::numeric_limits<uint64_t>::max() / (head_dim * 4u))
@@ -841,9 +926,10 @@ Ds41CommonDims map_ds41_common_kv(const HfFolder & h, GgufFile & f, const std::s
 }
 
 // Shared per-layer tensor mapping for DeepSeek-V4.1 target layers (`layers.<l>.`) and DSpark layers (`mtp.<l>.`).
-void map_ds41_common_layer(const HfFolder & h, std::map<std::string, GgufTensor> & T,
+void map_ds41_common_layer(const HfFolder & h, GgufFile & f,
                            const std::string & s, const std::string & d, const Ds41CommonDims & dims,
                            bool router_f32, bool require_uniform_stack) {
+    auto & T = f.tensors;
     T[d + "attn_norm.weight"] = h.norm(s + "attn_norm.weight", false);
     T[d + "ffn_norm.weight"] = h.norm(s + "ffn_norm.weight", false);
     T[d + "attn_q_a.weight"] = h.matrix(s + "attn.wq_a");
@@ -852,7 +938,8 @@ void map_ds41_common_layer(const HfFolder & h, std::map<std::string, GgufTensor>
     T[d + "attn_kv.weight"] = h.matrix(s + "attn.wkv");
     T[d + "attn_kv_a_norm.weight"] = h.norm(s + "attn.kv_norm.weight", false);
     T[d + "attn_sinks.weight"] = h.norm(s + "attn.attn_sink", false);
-    if (h.has(s + "attn.wo_a.slice.0.trellis") || h.has(s + "attn.wo_a.slice.0.weight")) {
+    if (h.has(s + "attn.wo_a.slice.0.trellis") || h.has(s + "attn.wo_a.slice.0.weight") ||
+        h.has_fitq2_packed(s + "attn.wo_a.slice.0") || h.has_fitq2_plain8(s + "attn.wo_a.slice.0")) {
         for (int g = 0; g < dims.og; ++g)
             T[d + "attn_output_a.slice." + std::to_string(g) + ".weight"] =
                 h.matrix(s + "attn.wo_a.slice." + std::to_string(g));
@@ -877,19 +964,55 @@ void map_ds41_common_layer(const HfFolder & h, std::map<std::string, GgufTensor>
         T[d + "ffn_up_shexp.weight"] = h.matrix(s + "ffn.shared_experts.w3");
         T[d + "ffn_down_shexp.weight"] = h.matrix(s + "ffn.shared_experts.w2");
     }
-    std::vector<std::string> g_mods, u_mods, d_mods;
-    g_mods.reserve(size_t(dims.E));
-    u_mods.reserve(size_t(dims.E));
-    d_mods.reserve(size_t(dims.E));
-    for (int e = 0; e < dims.E; ++e) {
-        const std::string ep = s + "ffn.experts." + std::to_string(e) + ".";
-        g_mods.push_back(ep + "w1");
-        u_mods.push_back(ep + "w3");
-        d_mods.push_back(ep + "w2");
+    if (h.has_fitq2_packed(s + "ffn.experts.0.gate_up")) {
+        std::vector<std::string> gu_mods, dn_mods;
+        gu_mods.reserve(size_t(dims.E));
+        dn_mods.reserve(size_t(dims.E));
+        for (int e = 0; e < dims.E; ++e) {
+            const std::string ep = s + "ffn.experts." + std::to_string(e) + ".";
+            gu_mods.push_back(ep + "gate_up");
+            dn_mods.push_back(ep + "down");
+        }
+        std::vector<char> shared_in;
+        h.fitq2_gate_up_pair(gu_mods, uint32_t(dims.F), T[d + "ffn_gate_exps.weight"], T[d + "ffn_up_exps.weight"],
+                             &shared_in);
+        T[d + "ffn_down_exps.weight"] = h.fitq2_stack(dn_mods);
+        if (!shared_in.empty()) {
+            GgufValue & v = f.kv["tqllm.a8." + d + "gate_input"];
+            v.num = 7.0;
+            v.str.assign(shared_in.begin(), shared_in.end());
+        }
+    } else {
+        std::vector<std::string> g_mods, u_mods, d_mods;
+        g_mods.reserve(size_t(dims.E));
+        u_mods.reserve(size_t(dims.E));
+        d_mods.reserve(size_t(dims.E));
+        for (int e = 0; e < dims.E; ++e) {
+            const std::string ep = s + "ffn.experts." + std::to_string(e) + ".";
+            g_mods.push_back(ep + "w1");
+            u_mods.push_back(ep + "w3");
+            d_mods.push_back(ep + "w2");
+        }
+        if (h.has_fitq2_packed(g_mods[0])) {
+            std::vector<char> shared_g, shared_u;
+            T[d + "ffn_gate_exps.weight"] = h.fitq2_stack(g_mods, &shared_g);
+            T[d + "ffn_up_exps.weight"] = h.fitq2_stack(u_mods, &shared_u);
+            T[d + "ffn_down_exps.weight"] = h.fitq2_stack(d_mods);
+            if (!shared_g.empty() && shared_g == shared_u) {
+                GgufValue & v = f.kv["tqllm.a8." + d + "gate_input"];
+                v.num = 7.0;
+                v.str.assign(shared_g.begin(), shared_g.end());
+            }
+        } else if (h.has(g_mods[0] + ".trellis")) {
+            T[d + "ffn_gate_exps.weight"] = h.stack(g_mods, require_uniform_stack);
+            T[d + "ffn_up_exps.weight"] = h.stack(u_mods, require_uniform_stack);
+            T[d + "ffn_down_exps.weight"] = h.stack(d_mods, require_uniform_stack);
+        } else {
+            T[d + "ffn_gate_exps.weight"] = h.plain_stack(g_mods);
+            T[d + "ffn_up_exps.weight"] = h.plain_stack(u_mods);
+            T[d + "ffn_down_exps.weight"] = h.plain_stack(d_mods);
+        }
     }
-    T[d + "ffn_gate_exps.weight"] = h.stack(g_mods, require_uniform_stack);
-    T[d + "ffn_up_exps.weight"] = h.stack(u_mods, require_uniform_stack);
-    T[d + "ffn_down_exps.weight"] = h.stack(d_mods, require_uniform_stack);
 }
 
 }  // namespace
@@ -1040,14 +1163,14 @@ void hf_map_ds41(const HfFolder & h, GgufFile & f) {
     };
 
     // Global tensors (DeepSeek-V4.1 HF checkpoints use top-level embed.weight / norm.weight / head.*).
-    T["token_embd.weight"] = h.plain("embed.weight");
+    T["token_embd.weight"] = h.has_fitq2_int8row("embed") ? h.fitq2_int8row("embed") : h.plain("embed.weight");
     T["output_norm.weight"] = h.norm("norm.weight", false);
     T["output.weight"] = h.matrix("head");
 
     for (int l = 0; l < L; ++l) {
         const std::string s = "layers." + std::to_string(l) + ".";
         const std::string d = "blk." + std::to_string(l) + ".";
-        map_ds41_common_layer(h, T, s, d, dims, /*router_f32=*/false, /*require_uniform_stack=*/true);
+        map_ds41_common_layer(h, f, s, d, dims, /*router_f32=*/false, /*require_uniform_stack=*/true);
 
         if (has_id(kv_sources, l)) {
             T[d + "attn_compressor_kv.weight"] = h.matrix(s + "attn.compressor.wkv");
@@ -1105,13 +1228,25 @@ void hf_map_ds41_dspark(const HfFolder & h, GgufFile & f) {
     for (int l = 0; l < L; ++l) {
         const std::string s = "mtp." + std::to_string(l) + ".";
         const std::string d = "blk." + std::to_string(l) + ".";
-        map_ds41_common_layer(h, T, s, d, dims, /*router_f32=*/true, /*require_uniform_stack=*/false);
+        map_ds41_common_layer(h, f, s, d, dims, /*router_f32=*/true, /*require_uniform_stack=*/false);
     }
 
     const std::string last = "mtp." + std::to_string(L - 1) + ".";
     T["output_norm.weight"] = h.norm(last + "norm.weight", false);
-    T["markov_w1.weight"] = h.matrix(last + "markov_head.markov_w1");
-    T["markov_w2.weight"] = h.matrix(last + "markov_head.markov_w2");
+    const std::string mw1_mod = (h.has(last + "markov_head.markov_w1.weight") ||
+                                 h.has(last + "markov_head.markov_w1.trellis") ||
+                                 h.has_fitq2_packed(last + "markov_head.markov_w1") ||
+                                 h.has_fitq2_plain8(last + "markov_head.markov_w1"))
+                                    ? (last + "markov_head.markov_w1")
+                                    : (last + "markov_head.embed");
+    const std::string mw2_mod = (h.has(last + "markov_head.markov_w2.weight") ||
+                                 h.has(last + "markov_head.markov_w2.trellis") ||
+                                 h.has_fitq2_packed(last + "markov_head.markov_w2") ||
+                                 h.has_fitq2_plain8(last + "markov_head.markov_w2"))
+                                    ? (last + "markov_head.markov_w2")
+                                    : (last + "markov_head.head");
+    T["markov_w1.weight"] = h.matrix(mw1_mod);
+    T["markov_w2.weight"] = h.matrix(mw2_mod);
     if (h.has(last + "confidence_head.proj.weight")) {
         T["conf_proj.weight"] = h.values(last + "confidence_head.proj.weight", GGML_F32,
                                          {1u, uint64_t(dims.H + markov_rank)});

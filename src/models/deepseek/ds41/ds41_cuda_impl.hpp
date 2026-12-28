@@ -88,6 +88,7 @@ struct Ds41Layer {
     Ds41Matrix router, shared_gate, shared_up, shared_down;
     const float *router_bias;
     std::array<Mat, 3> float_experts{};
+    bool shared_gu_uses_moe_a8 = false;
 };
 
 struct Ds41Kv {
@@ -133,6 +134,8 @@ struct Ds41PrefillWork {
     int2 *d_tiles = nullptr;
     uint8_t *cand = nullptr;
     void *mq_x = nullptr, *mq_a = nullptr;
+    void *a8_pf_act_ws = nullptr, *a8_pf_extra_ws = nullptr, *a8_pf_shared_buf = nullptr;
+    size_t a8_pf_act_ws_bytes = 0, a8_pf_extra_ws_bytes = 0, a8_pf_shared_bytes = 0;
 
     RoutedWork work;  // the window's assignments by expert
 
@@ -221,6 +224,8 @@ struct Ds41SuperPrefillWork {
     StagedBlock<float> row_alt;  // embedding / Engram rows, in turn with Ds41Cuda::row_stage
 
     __half *whole_xh = nullptr;
+    void *whole_a8_buf = nullptr;
+    size_t whole_a8_bytes = 0;
     float *whole_y = nullptr;
     float *whole_weights = nullptr;
     __nv_bfloat16 *whole_down_b = nullptr;
@@ -339,7 +344,8 @@ class Ds41Dspark;
 // Shared dense tensor loaders used by both Ds41Cuda and Ds41Dspark (AGENTS.md rule 15).
 const float *ds41_load_vec_f32(const GgufFile &g, const std::string &name, const Upload &put);
 Ds41Matrix ds41_load_matrix(const GgufFile &g, const std::string &name, int groups, bool allow_tile_dense,
-                            const Upload &put, cudaStream_t stream, const char *err_prefix);
+                            const Upload &put, cudaStream_t stream, const char *err_prefix,
+                            std::vector<char> *a8_key_out = nullptr);
 Ds41Matrix ds41_load_grouped_matrix(const GgufFile &g, const std::string &prefix, int groups, bool allow_tile_dense,
                                     const Upload &put, cudaStream_t stream, const char *err_prefix);
 inline void ds41_warm_pair(const Mat &a, const Mat &b) {
@@ -515,7 +521,21 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     bool verify_recording = false;
     size_t expert_bytes = 0;
     std::vector<size_t> layer_slot_bytes;
+    std::vector<LayerBankBytes> layer_banks;
+    std::vector<std::shared_ptr<const SizedSlots>> layer_sized;
     std::vector<int> layer_planned_slots;
+    size_t planned_bank_bytes_for(size_t ll, int slots) const noexcept {
+        if (slots <= 0) return 0u;
+        if (ll < layer_banks.size() && layer_banks[ll].sized) return layer_banks[ll].at(slots);
+        if (ll >= layer_slot_bytes.size()) return 0u;
+        const size_t sb = layer_slot_bytes[ll];
+        if (sb && size_t(slots) > std::numeric_limits<size_t>::max() / sb) return std::numeric_limits<size_t>::max();
+        return sb * size_t(slots);
+    }
+    size_t mean_layer_slot_bytes(size_t ll) const noexcept {
+        if (ll < layer_banks.size() && layer_banks[ll].banked()) return layer_banks[ll].mean(cfg.n_experts);
+        return ll < layer_slot_bytes.size() ? layer_slot_bytes[ll] : 0u;
+    }
     std::vector<Ds41ResSlotCache> res_slot_cache;
     Ds41PrefillSession pf_session;
 
@@ -888,6 +908,51 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t i8_max_w = 0, i8_ext_sx_cap = 0;
     int i8_max_rows = 0;
     __nv_bfloat16 *gate_b, *up_b, *down_b, *decode_tmp_b = nullptr;
+    void *a8_dense_ws = nullptr;
+    size_t a8_dense_ws_bytes = 0;
+    void *a8_shared_act_buf = nullptr;
+    size_t a8_shared_act_bytes = 0;
+    std::vector<Mat> moe_a8_in_desc;
+    std::vector<std::vector<char>> shared_gate_a8_key, shared_up_a8_key;
+    const WeightFormat *a8_exp_fmt = nullptr;
+    void *a8_exp_act_ws = nullptr;
+    size_t a8_exp_act_ws_bytes = 0;
+    void *a8_exp_extra_ws = nullptr;
+    size_t a8_exp_extra_ws_bytes = 0;
+    static void *a8_ws_or_null(void *ws, size_t cap, size_t need, cudaStream_t stream) {
+        if (need == 0u) return ws;
+        if (ws && need <= cap) return ws;
+        if (stream) {
+            cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+                throw std::runtime_error(
+                    "deepseek41: pre-allocated FITQ A8 workspace too small during CUDA graph capture (" +
+                    std::to_string(need) + " > " + std::to_string(cap) + ")");
+            }
+        }
+        return nullptr;
+    }
+    bool a8_exp_ws_fits(int n) const {
+        if (!a8_exp_fmt) return true;
+        const int H = cfg.hidden, F = cfg.ff_exp, K = cfg.n_experts_used;
+        const int max_a = n * K;
+        const size_t act_need = std::max(2u * a8_exp_fmt->a8_act_bytes(H, max_a),
+                                         a8_exp_fmt->a8_act_bytes(F, max_a));
+        const A8ExpertRoutes r_flat{nullptr, nullptr, nullptr, n, K};
+        const size_t ex_need = std::max(a8_exp_fmt->expert_a8_extra_bytes(F, H, r_flat, /*paired=*/true),
+                                        a8_exp_fmt->expert_a8_extra_bytes(H, F, r_flat, /*paired=*/false));
+        return (act_need == 0u || (a8_exp_act_ws && act_need <= a8_exp_act_ws_bytes)) &&
+               (ex_need == 0u || (a8_exp_extra_ws && ex_need <= a8_exp_extra_ws_bytes));
+    }
+    A8Act pre_shared_moe_a8(int local_layer, int n) const noexcept {
+        if (!a8_shared_act_buf || n <= 0 || local_layer < 0 ||
+            size_t(local_layer) >= local.size() || !local[size_t(local_layer)].shared_gu_uses_moe_a8 ||
+            size_t(local_layer) >= moe_a8_in_desc.size() || !moe_a8_in_desc[size_t(local_layer)].meta)
+            return {};
+        const Mat &desc = moe_a8_in_desc[size_t(local_layer)];
+        const size_t sb = desc.fmt->a8_act_bytes(cfg.hidden, n);
+        return (sb > 0 && sb <= a8_shared_act_bytes) ? desc.fmt->a8_act_view(a8_shared_act_buf, cfg.hidden, n) : A8Act{};
+    }
 
     void *allocate(size_t bytes);
     void *allocate_host(size_t bytes);
@@ -896,6 +961,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     const void *upload(const void *src, size_t bytes);
     void load_weights(const GgufFile &g);
     void setup_experts(const GgufFile &g, size_t budget, size_t keep_free);
+    void finalize_a8_workspaces(const std::vector<const WeightFormat *> &exp_fmts);
     void calibrate_cpu_lane_once();
     void fit_host_tier(size_t extra_host_need = 0, bool allow_reattach = true, int max_chunks_override = -1);
     void fit_host_tier_for_request(size_t extra_host_need = 0);
@@ -1002,8 +1068,14 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     void verify_shared_expert(const Ds41Layer &w, int layer, int n, const __half *xh);
     void partition_decode_slots(const std::vector<int> &slots, const std::vector<uint8_t> &missed,
                                 int *slot_buf, int *asg_buf, int &n_hit, int &n_miss) const;
-    void project_experts(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
-                         const int *slot_ids, int n, int topk, float limit, __nv_bfloat16 *out_b);
+    void project_experts(int local_layer, const Mat &g, const Mat &u, const Mat &d,
+                         const float *x_f32, const __half *xh,
+                         const int *slot_ids, int n, int topk, float limit, __nv_bfloat16 *out_b,
+                         const A8Act *pre_shared = nullptr);
+    void project_experts_a8(int local_layer, const Mat &g, const Mat &u, const Mat &d,
+                            const float *x_f32, const A8ExpertRoutes &routes, int act_rows,
+                            float limit, __nv_bfloat16 *out_b, const A8Act *pre_shared = nullptr,
+                            const int *host_counts = nullptr);
     bool can_stage_cpu_x(int local_layer, int n) const noexcept {
         return pinned_cpu_x && cpu_x_ev && cpu_lane_active(local_layer) &&
                n > 0 && n <= std::min(chunk, HostTierCpuExec::kMaxTokens);

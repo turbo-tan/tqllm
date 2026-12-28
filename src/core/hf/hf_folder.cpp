@@ -2,6 +2,7 @@
 #include "hf_mxfp4.hpp"
 #include "os_file.hpp"
 #include "hf_arch.hpp"
+#include "fitq_codec.hpp"
 #include "fitq_file.hpp"
 #include "fitq_v2.hpp"
 #include "x3_record.hpp"
@@ -389,6 +390,10 @@ struct HfFolder::ShardMaps {
         float unit = 0.0f;
         float centre = 0.0f;
         uint32_t stream_bytes = 0;
+        uint32_t full_nt = 0;
+        uint32_t nt0 = 0;
+        uint32_t sub_nt = 0;
+        uint32_t tile_bytes = 0;
         Fitq2PartLoc in_signs, s_row, out_signs, streams;
     };
 
@@ -456,9 +461,12 @@ struct HfFolder::ShardMaps {
                                        const std::vector<std::shared_ptr<tqllm::os::ReadFile>> & shards,
                                        char * dst, size_t dst_bytes, bool drop_pages,
                                        const char * cached_in_ptr, const char * cached_out_ptr,
-                                       int part_idx, int n_parts) {
+                                       int part_idx, int n_parts,
+                                       const Fitq2Slice * sl1 = nullptr, char * dst1 = nullptr,
+                                       size_t dst1_bytes = 0, const char * cached_out1 = nullptr) {
         if (n_parts <= 0 || part_idx < 0 || part_idx >= n_parts)
             throw std::invalid_argument("hf: FITQ2 invalid part index");
+        const bool paired = (sl1 != nullptr);
         FitqMat hdr = base_hdr;
         hdr.code = sl.code;
         hdr.unit = sl.unit;
@@ -473,11 +481,111 @@ struct HfFolder::ShardMaps {
         const uint64_t st_off = fitq_stream_offset(hdr, aligned);
         const uint64_t st_end = st_off + hdr.stream_bytes;
         const size_t total = aligned ? size_t(own_slot) : size_t(st_end);
-        const bool size_ok = aligned
-            ? (dst_bytes == size_t(own_slot) || (dst_bytes == size_t(base_hdr.slot_bytes) && size_t(own_slot) <= dst_bytes))
-            : (dst_bytes == total);
-        if (!dst || !size_ok || st_end > total)
+        auto check_dst = [&](char * p, size_t b) {
+            const bool ok = aligned
+                ? (b == size_t(own_slot) || (b == size_t(base_hdr.slot_bytes) && size_t(own_slot) <= b))
+                : (b == total);
+            return p && ok && st_end <= total;
+        };
+        if (!check_dst(dst, dst_bytes) || (paired && !check_dst(dst1, dst1_bytes)))
             throw std::invalid_argument("hf: FITQ2 destination buffer size mismatch");
+
+        const bool row_sliced = sl.full_nt > sl.sub_nt && sl.sub_nt > 0;
+        if (paired && (!row_sliced || sl.nt0 != 0 || sl1->nt0 != sl.sub_nt || sl1->sub_nt != sl.sub_nt ||
+                       sl.full_nt != 2u * sl.sub_nt || sl1->streams.shard != sl.streams.shard ||
+                       sl1->streams.begin != sl.streams.begin))
+            throw std::invalid_argument("hf: FITQ2 invalid fused gate_up pair slice");
+        if (row_sliced) {
+            const uint64_t read_b = paired ? (uint64_t(hdr.stream_bytes) * 2u) : uint64_t(hdr.stream_bytes);
+            int eff_parts = n_parts;
+            if (eff_parts > 1 && read_b < uint64_t(eff_parts) * 65536u) {
+                if (part_idx > 0) return;
+                eff_parts = 1;
+            }
+            const uint64_t kt = uint64_t(hdr.cols) / 16u;
+            const uint64_t k_lo = (kt * uint64_t(part_idx)) / uint64_t(eff_parts);
+            const uint64_t k_hi = (kt * uint64_t(part_idx + 1)) / uint64_t(eff_parts);
+            bool done_srow = false;
+            auto copy_k_range = [&]() {
+                if (k_hi <= k_lo) return;
+                const uint64_t full_col_b = uint64_t(sl.full_nt) * uint64_t(sl.tile_bytes);
+                const uint64_t sub_col_b = uint64_t(sl.sub_nt) * uint64_t(sl.tile_bytes);
+                const uint64_t nt0_b = uint64_t(sl.nt0) * uint64_t(sl.tile_bytes);
+                const uint64_t src_lo = sl.streams.begin + k_lo * full_col_b + (paired ? 0u : nt0_b);
+                const uint64_t src_hi = paired
+                    ? (sl.streams.begin + k_hi * full_col_b)
+                    : (sl.streams.begin + (k_hi - 1u) * full_col_b + nt0_b + sub_col_b);
+                uint64_t read_lo = src_lo;
+                const uint64_t pair_sr_b = uint64_t(hdr.row_scale_bytes) * 2u;
+                const bool coal_sr = paired && part_idx == 0 && drop_pages &&
+                                     sl.s_row.shard == sl.streams.shard && sl1->s_row.shard == sl.streams.shard &&
+                                     sl1->s_row.begin == sl.s_row.begin + sl.s_row.bytes &&
+                                     sl.s_row.begin <= src_lo && (src_lo - sl.s_row.begin) <= pair_sr_b + 65536u;
+                if (coal_sr) read_lo = sl.s_row.begin;
+                const size_t span = size_t(src_hi - read_lo);
+                const char * base = nullptr;
+                std::vector<char> buf;
+                if (!(drop_pages && span >= 65536u && read_coalesced_direct(shards[sl.streams.shard], read_lo, src_hi, base))) {
+                    buf.resize(span);
+                    const int64_t got = shards[sl.streams.shard]->read_at(buf.data(), span, read_lo);
+                    if (got < 0 || size_t(got) != span)
+                        throw std::runtime_error("hf: short read from fitq2 sliced streams");
+                    base = buf.data();
+                }
+                if (coal_sr) {
+                    std::memcpy(dst + sr_off, base, hdr.row_scale_bytes);
+                    std::memcpy(dst1 + sr_off, base + hdr.row_scale_bytes, hdr.row_scale_bytes);
+                    done_srow = true;
+                }
+                const char * st_base = base + size_t(src_lo - read_lo);
+                char * dst_st = dst + st_off;
+                char * dst1_st = paired ? (dst1 + st_off) : nullptr;
+                for (uint64_t k = k_lo; k < k_hi; ++k) {
+                    const char * src_k = st_base + size_t((k - k_lo) * full_col_b);
+                    char * dst_k = dst_st + size_t(k * sub_col_b);
+                    if (drop_pages) {
+                        tqllm::os::copy_nontemporal(dst_k, src_k, size_t(sub_col_b));
+                        if (paired) tqllm::os::copy_nontemporal(dst1_st + size_t(k * sub_col_b), src_k + sub_col_b, size_t(sub_col_b));
+                    } else {
+                        std::memcpy(dst_k, src_k, size_t(sub_col_b));
+                        if (paired) std::memcpy(dst1_st + size_t(k * sub_col_b), src_k + sub_col_b, size_t(sub_col_b));
+                    }
+                }
+            };
+            if (part_idx > 0) {
+                copy_k_range();
+                return;
+            }
+            const uint64_t pre_pad = st_off - (out_off + hdr.out_sign_bytes);
+            auto init_meta = [&](char * d, size_t db, const Fitq2Slice & s, const char * out_p) {
+                std::memset(d, 0, sizeof(FitqMat));
+                if (pre_pad) std::memset(d + out_off + hdr.out_sign_bytes, 0, size_t(pre_pad));
+                if (total > st_end) std::memset(d + st_end, 0, total - size_t(st_end));
+                if (hdr.sign_bytes > 0) {
+                    if (cached_in_ptr) std::memcpy(d + in_off, cached_in_ptr, hdr.sign_bytes);
+                    else read_file_range(shards[s.in_signs.shard], s.in_signs.begin, s.in_signs.bytes, d + in_off, false, "fitq2 in_signs");
+                }
+                if (hdr.out_sign_bytes > 0) {
+                    if (out_p) std::memcpy(d + out_off, out_p, hdr.out_sign_bytes);
+                    else read_file_range(shards[s.out_signs.shard], s.out_signs.begin, s.out_signs.bytes, d + out_off, false, "fitq2 out_signs");
+                }
+                (void)db;
+            };
+            init_meta(dst, dst_bytes, sl, cached_out_ptr);
+            if (paired) init_meta(dst1, dst1_bytes, *sl1, cached_out1);
+            copy_k_range();
+            if (!done_srow) {
+                read_file_range(shards[sl.s_row.shard], sl.s_row.begin, sl.s_row.bytes, dst + sr_off, false, "fitq2 s_row");
+                if (paired) read_file_range(shards[sl1->s_row.shard], sl1->s_row.begin, sl1->s_row.bytes, dst1 + sr_off, false, "fitq2 s_row");
+            }
+            fitq::validate_fitq2_f32_scales({dst, dst_bytes}, hdr, "hf: FITQ2");
+            std::memcpy(dst, &hdr, sizeof(hdr));
+            if (paired) {
+                fitq::validate_fitq2_f32_scales({dst1, dst1_bytes}, hdr, "hf: FITQ2");
+                std::memcpy(dst1, &hdr, sizeof(hdr));
+            }
+            return;
+        }
 
         uint64_t s0 = 0, slen = 0;
         if (!aligned_part_range(sl.streams.begin, hdr.stream_bytes, part_idx, n_parts, s0, slen)) return;
@@ -560,7 +668,7 @@ struct HfFolder::ShardMaps {
             shards.push_back(f);
             return {t.begin, uint32_t(t.bytes), idx};
         };
-        const Fitq2Slice sl{p.hdr.code, p.hdr.unit, p.hdr.centre, p.hdr.stream_bytes,
+        const Fitq2Slice sl{p.hdr.code, p.hdr.unit, p.hdr.centre, p.hdr.stream_bytes, 0, 0, 0, 0,
                             add_shard(p.in_signs), add_shard(p.s_row), add_shard(p.out_signs), add_shard(p.streams)};
         write_fitq2_slice_part(p.hdr, sl, shards, dst, dst_bytes, false, nullptr, nullptr, 0, 1);
     }
@@ -737,8 +845,47 @@ const std::pair<const std::string, fitq::V2Packed> * HfFolder::find_fitq2(const 
     return nullptr;
 }
 
+const std::pair<const std::string, fitq::V2Plain8> * HfFolder::find_fitq2_plain8(const std::string & module) const {
+    if (!fitq2_) return nullptr;
+    if (const auto it = fitq2_->plain8.find(module + ".weight"); it != fitq2_->plain8.end()) return &*it;
+    if (const auto it = fitq2_->plain8.find(module); it != fitq2_->plain8.end()) return &*it;
+    return nullptr;
+}
+
+const std::pair<const std::string, fitq::V2Int8Row> * HfFolder::find_fitq2_int8row(const std::string & module) const {
+    if (!fitq2_) return nullptr;
+    if (const auto it = fitq2_->int8row.find(module + ".weight"); it != fitq2_->int8row.end()) return &*it;
+    if (const auto it = fitq2_->int8row.find(module); it != fitq2_->int8row.end()) return &*it;
+    return nullptr;
+}
+
+const std::pair<const std::string, fitq::V2PackedRow> * HfFolder::find_fitq2_packedrow(const std::string & module) const {
+    if (!fitq2_) return nullptr;
+    if (const auto it = fitq2_->packedrow.find(module + ".weight"); it != fitq2_->packedrow.end()) return &*it;
+    if (const auto it = fitq2_->packedrow.find(module); it != fitq2_->packedrow.end()) return &*it;
+    return nullptr;
+}
+
 bool HfFolder::has_fitq2_packed(const std::string & module) const {
     return find_fitq2(module) != nullptr;
+}
+
+bool HfFolder::has_fitq2_plain8(const std::string & module) const {
+    return find_fitq2_plain8(module) != nullptr;
+}
+
+bool HfFolder::has_fitq2_int8row(const std::string & module) const {
+    return find_fitq2_int8row(module) != nullptr;
+}
+
+bool HfFolder::has_fitq2_packedrow(const std::string & module) const {
+    return find_fitq2_packedrow(module) != nullptr;
+}
+
+fitq::V2TableParts HfFolder::fitq2_packedrow_parts(const std::string & module) const {
+    const auto * entry = find_fitq2_packedrow(module);
+    if (!entry) throw std::runtime_error("hf: missing FITQ 2.0 packedrow table " + module);
+    return fitq::resolve_fitq2_packedrow_parts(entry->first, entry->second, index_);
 }
 
 std::string HfFolder::architecture() const {
@@ -855,8 +1002,7 @@ GgufTensor HfFolder::matrix(const std::string & m, const HfBlockOrder & rows, co
 }
 
 GgufTensor HfFolder::matrix(const std::string & m) const {
-    if (const auto * entry = find_fitq2(m)) {
-        const fitq::V2MatParts parts = fitq::resolve_fitq2_parts(*fitq2_, entry->first, entry->second, index_);
+    auto make_fitq2_mat = [&](const fitq::V2MatParts & parts) {
         GgufTensor t;
         t.type = fitq::fitq2_dense_gguf_type(parts.hdr.code);
         t.ne = {parts.hdr.cols, parts.hdr.rows};
@@ -877,6 +1023,12 @@ GgufTensor HfFolder::matrix(const std::string & m) const {
             drop_part(sr);
         };
         return t;
+    };
+    if (const auto * entry = find_fitq2(m)) {
+        return make_fitq2_mat(fitq::resolve_fitq2_parts(*fitq2_, entry->first, entry->second, index_));
+    }
+    if (const auto * entry = find_fitq2_plain8(m)) {
+        return make_fitq2_mat(fitq::resolve_fitq2_plain8_parts(*fitq2_, entry->first, entry->second, index_));
     }
     if (has(m + ".weight_packed")) {
         const auto & wp = at(m + ".weight_packed");
@@ -1096,27 +1248,27 @@ GgufTensor HfFolder::stack(const std::vector<std::string> & modules, bool requir
     return t;
 }
 
-GgufTensor HfFolder::fitq2_stack(const std::vector<std::string> & modules, std::vector<char> * shared_in_out) const {
+GgufTensor HfFolder::fitq2_stack_impl(const std::vector<std::string> & modules, std::vector<char> * shared_in_out,
+                                      uint32_t row_start, uint32_t row_count, GgufTensor * pair_up_out) const {
     if (shared_in_out) shared_in_out->clear();
     if (!fitq2_) throw std::runtime_error("hf: fitq2_stack called without a FITQ 2.0 manifest");
     if (modules.empty()) throw std::runtime_error("hf: empty FITQ 2.0 expert stack");
-
+    if ((row_start % 128u) != 0 || (row_count % 128u) != 0)
+        throw std::runtime_error("hf: FITQ 2.0 expert row slice must align to 128");
     ShardMaps::ShardTable st(shard_maps());
     auto intern_shard = [&](const SafeTensor & s) -> ShardMaps::Fitq2PartLoc {
-        if (!s.bytes) return {};
-        return {s.begin, uint32_t(s.bytes), st.intern(s.file, "FITQ 2.0 stack")};
+        return s.bytes ? ShardMaps::Fitq2PartLoc{s.begin, uint32_t(s.bytes), st.intern(s.file, "FITQ 2.0 stack")}
+                       : ShardMaps::Fitq2PartLoc{};
     };
-
     auto slices = std::make_shared<std::vector<ShardMaps::Fitq2Slice>>();
     slices->reserve(modules.size());
     auto layouts = std::make_shared<std::vector<uint8_t>>();
     layouts->reserve(modules.size());
     FitqMat base_hdr{};
     SafeTensor first_in_signs{};
-    std::string first_stream_file;
-    std::string shared_sign_name;
-    bool all_shared_sign = true;
-    bool mixed_layouts = false;
+    std::string first_stream_file, shared_sign_name;
+    bool all_shared_sign = true, mixed_layouts = false;
+    bool all_pair_2x = (row_start == 0 && row_count > 0);
     uint32_t max_slot = 0;
 
     for (size_t e = 0; e < modules.size(); ++e) {
@@ -1125,119 +1277,260 @@ GgufTensor HfFolder::fitq2_stack(const std::vector<std::string> & modules, std::
         if (e == 0) shared_sign_name = entry->second.sign_in;
         else if (entry->second.sign_in != shared_sign_name) all_shared_sign = false;
         const fitq::V2MatParts p = fitq::resolve_fitq2_parts(*fitq2_, entry->first, entry->second, index_);
+        const uint32_t eff_rows = (row_count > 0) ? row_count : p.hdr.rows;
+        if (eff_rows == 0 || uint64_t(row_start) + uint64_t(eff_rows) > uint64_t(p.hdr.rows))
+            throw std::runtime_error("hf: FITQ 2.0 expert " + modules[e] + " row slice out of bounds");
+        const uint32_t tb = fitq_tile_bytes(p.hdr.code), kt = p.hdr.cols / 16u;
+        const uint32_t full_nt = p.hdr.rows / 16u, sub_nt = eff_rows / 16u, nt0 = row_start / 16u;
+        const uint64_t sub_stream_b = uint64_t(kt) * uint64_t(sub_nt) * uint64_t(tb);
+        if (sub_stream_b > std::numeric_limits<uint32_t>::max())
+            throw std::runtime_error("hf: FITQ 2.0 expert " + modules[e] + " stream bytes overflow");
+        if (full_nt != 2u * sub_nt) all_pair_2x = false;
+        FitqMat sl_hdr = p.hdr;
+        sl_hdr.rows = eff_rows;
+        sl_hdr.row_scale_bytes = eff_rows * 4u;
+        sl_hdr.out_sign_bytes = p.hdr.rot_out_log2 ? (eff_rows / 8u) : 0u;
+        sl_hdr.stream_bytes = uint32_t(sub_stream_b);
         if (e == 0) {
-            base_hdr = p.hdr;
+            base_hdr = sl_hdr;
             first_in_signs = p.in_signs;
             first_stream_file = p.streams.file;
-        } else if (p.hdr.rows != base_hdr.rows || p.hdr.cols != base_hdr.cols ||
-                   p.hdr.rot_in_log2 != base_hdr.rot_in_log2 || p.hdr.rot_out_log2 != base_hdr.rot_out_log2 ||
-                   p.hdr.sign_bytes != base_hdr.sign_bytes || p.hdr.out_sign_bytes != base_hdr.out_sign_bytes) {
+        } else if (sl_hdr.rows != base_hdr.rows || sl_hdr.cols != base_hdr.cols ||
+                   sl_hdr.rot_in_log2 != base_hdr.rot_in_log2 || sl_hdr.rot_out_log2 != base_hdr.rot_out_log2 ||
+                   sl_hdr.flags != base_hdr.flags ||
+                   sl_hdr.sign_bytes != base_hdr.sign_bytes || sl_hdr.out_sign_bytes != base_hdr.out_sign_bytes) {
             throw std::runtime_error("hf: FITQ 2.0 expert " + modules[e] + " shape or rotation differs in bank");
         }
-        max_slot = std::max(max_slot, fitq::fitq2_slot_bytes(p.hdr));
-        const uint8_t lay = fitq2_pack_layout(p.hdr.code, p.hdr.rot_out_log2 == 7);
+        max_slot = std::max(max_slot, fitq::fitq2_slot_bytes(sl_hdr));
+        const uint8_t lay = fitq2_pack_layout(sl_hdr.code, sl_hdr.rot_out_log2 == 7);
         if (e > 0 && lay != (*layouts)[0]) mixed_layouts = true;
         layouts->push_back(lay);
-        slices->push_back({p.hdr.code, p.hdr.unit, p.hdr.centre, p.hdr.stream_bytes,
-                           intern_shard(p.in_signs), intern_shard(p.s_row),
-                           intern_shard(p.out_signs), intern_shard(p.streams)});
+        ShardMaps::Fitq2PartLoc sr_loc = intern_shard(p.s_row);
+        sr_loc.begin += uint64_t(row_start) * 4u;
+        sr_loc.bytes = sl_hdr.row_scale_bytes;
+        ShardMaps::Fitq2PartLoc out_loc = intern_shard(p.out_signs);
+        if (out_loc.bytes > 0) { out_loc.begin += uint64_t(row_start) / 8u; out_loc.bytes = sl_hdr.out_sign_bytes; }
+        slices->push_back({sl_hdr.code, sl_hdr.unit, sl_hdr.centre, sl_hdr.stream_bytes,
+                           full_nt, nt0, sub_nt, tb,
+                           intern_shard(p.in_signs), sr_loc, out_loc, intern_shard(p.streams)});
     }
-
     const uint32_t slot = max_slot;
     if (slot == 0 || modules.size() > std::numeric_limits<size_t>::max() / size_t(slot))
         throw std::runtime_error("hf: FITQ 2.0 expert stack byte size overflow");
     base_hdr.slot_bytes = slot;
 
-    // Pre-cache all tiny sign bitsets (in_signs + out_signs, ~15-33 MB total across 422B) via coalesced
-    // sequential spans so runtime expert reads never issue random buffered 5 GB tail seeks.
     constexpr size_t kMaxSignCacheBytes = size_t(64) << 20;
+    const bool pair_mode = (pair_up_out != nullptr) && all_pair_2x;
     const size_t n_exp = modules.size();
     const size_t in_cache_b = all_shared_sign ? size_t(base_hdr.sign_bytes) : (n_exp * size_t(base_hdr.sign_bytes));
-    const size_t out_cache_b = n_exp * size_t(base_hdr.out_sign_bytes);
+    const size_t out_stride_b = pair_mode ? (2u * size_t(base_hdr.out_sign_bytes)) : size_t(base_hdr.out_sign_bytes);
     const bool cache_in = base_hdr.sign_bytes > 0 && in_cache_b <= kMaxSignCacheBytes;
-    const bool cache_out = base_hdr.out_sign_bytes > 0 && out_cache_b <= kMaxSignCacheBytes;
-
-    std::shared_ptr<std::vector<char>> cached_in;
-    std::shared_ptr<std::vector<char>> cached_out;
+    const bool cache_out = base_hdr.out_sign_bytes > 0 && (n_exp * out_stride_b) <= kMaxSignCacheBytes;
+    std::shared_ptr<std::vector<char>> cached_in, cached_out;
     std::vector<ShardMaps::CoalescedRead> sign_reads;
     sign_reads.reserve((cache_in ? (all_shared_sign ? 1u : n_exp) : 0u) + (cache_out ? n_exp : 0u));
     if (cache_in) {
         cached_in = std::make_shared<std::vector<char>>(in_cache_b);
         const size_t in_cnt = all_shared_sign ? 1u : n_exp;
-        for (size_t e = 0; e < in_cnt; ++e) {
+        for (size_t e = 0; e < in_cnt; ++e)
             sign_reads.push_back({(*slices)[e].in_signs, cached_in->data() + e * size_t(base_hdr.sign_bytes)});
-        }
     }
     if (cache_out) {
-        cached_out = std::make_shared<std::vector<char>>(out_cache_b);
+        cached_out = std::make_shared<std::vector<char>>(n_exp * out_stride_b);
         for (size_t e = 0; e < n_exp; ++e) {
-            sign_reads.push_back({(*slices)[e].out_signs, cached_out->data() + e * size_t(base_hdr.out_sign_bytes)});
+            ShardMaps::Fitq2PartLoc ol = (*slices)[e].out_signs;
+            if (pair_mode) ol.bytes = uint32_t(out_stride_b);
+            sign_reads.push_back({ol, cached_out->data() + e * out_stride_b});
         }
     }
     ShardMaps::read_coalesced_spans(*st.files, sign_reads);
-
     if (all_shared_sign && shared_in_out) {
         FitqSlot hdr{};
-        hdr.cols = base_hdr.cols;
-        hdr.rot_in_log2 = base_hdr.rot_in_log2;
-        hdr.flags = uint8_t(kFitqV2Flags | kFitqFlagInSign);
-        hdr.sign_bytes = base_hdr.sign_bytes;
+        hdr.cols = base_hdr.cols; hdr.rot_in_log2 = base_hdr.rot_in_log2;
+        hdr.flags = uint8_t(kFitqV2Flags | kFitqFlagInSign); hdr.sign_bytes = base_hdr.sign_bytes;
         shared_in_out->resize(sizeof hdr + size_t(base_hdr.sign_bytes));
         std::memcpy(shared_in_out->data(), &hdr, sizeof hdr);
         if (base_hdr.sign_bytes > 0) {
-            if (cached_in) {
-                std::memcpy(shared_in_out->data() + sizeof hdr, cached_in->data(), base_hdr.sign_bytes);
-            } else {
-                st.maps->read_into(first_in_signs, shared_in_out->data() + sizeof hdr, false);
-            }
+            if (cached_in) std::memcpy(shared_in_out->data() + sizeof hdr, cached_in->data(), base_hdr.sign_bytes);
+            else st.maps->read_into(first_in_signs, shared_in_out->data() + sizeof hdr, false);
         }
     }
-
     auto disk_keys = std::make_shared<std::vector<uint64_t>>(n_exp, 0u);
-    {
-        const auto shard_rank = st.shard_ranks();
-        for (size_t e = 0; e < n_exp; ++e) {
-            const auto & sl = (*slices)[e].streams;
-            (*disk_keys)[e] = pack_disk_key(shard_rank[sl.shard], sl.begin);
-        }
-    }
+    const auto shard_rank = st.shard_ranks();
+    for (size_t e = 0; e < n_exp; ++e)
+        (*disk_keys)[e] = pack_disk_key(shard_rank[(*slices)[e].streams.shard], (*slices)[e].streams.begin);
     auto shards = std::move(st.files);
 
-    const uint64_t total_bytes = uint64_t(slot) * modules.size();
-    GgufTensor t;
-    t.type = GGML_FITQ2_EXPS;
-    t.ne = {base_hdr.cols, base_hdr.rows, modules.size()};
-    t.bytes = total_bytes;
-    t.file = std::move(first_stream_file);
-    t.uniform_slices = !mixed_layouts;
-    if (mixed_layouts) {
-        t.slot_bytes = slot;
-        t.slice_layouts = std::move(layouts);
+    auto build_tensor = [&](bool second_half) {
+        const uint64_t total_bytes = uint64_t(slot) * n_exp;
+        GgufTensor t;
+        t.type = GGML_FITQ2_EXPS;
+        t.ne = {base_hdr.cols, base_hdr.rows, n_exp};
+        t.bytes = total_bytes;
+        t.file = first_stream_file;
+        t.uniform_slices = !mixed_layouts;
+        if (mixed_layouts) { t.slot_bytes = slot; t.slice_layouts = layouts; }
+        t.slice_disk_order = disk_keys;
+        t.read_slice_part = [slices, shards, cached_in, cached_out, all_shared_sign, base_hdr, out_stride_b, second_half](
+                                uint64_t e, int part_idx, int n_parts, char * dst, size_t dst_bytes, bool drop_pages) {
+            if (e >= slices->size()) throw std::runtime_error("hf: FITQ 2.0 expert index out of range");
+            ShardMaps::Fitq2Slice sl = (*slices)[size_t(e)];
+            if (second_half) {
+                sl.nt0 = sl.sub_nt;
+                sl.s_row.begin += sl.s_row.bytes;
+                if (sl.out_signs.bytes) sl.out_signs.begin += sl.out_signs.bytes;
+            }
+            const char * in_p = cached_in
+                ? (cached_in->data() + (all_shared_sign ? size_t(0) : (size_t(e) * size_t(base_hdr.sign_bytes))))
+                : nullptr;
+            const char * out_p = cached_out
+                ? (cached_out->data() + size_t(e) * out_stride_b + (second_half ? size_t(base_hdr.out_sign_bytes) : 0u))
+                : nullptr;
+            ShardMaps::write_fitq2_slice_part(base_hdr, sl, *shards, dst, dst_bytes, drop_pages, in_p, out_p, part_idx, n_parts);
+        };
+        if (!second_half && pair_mode) {
+            t.read_pair_slice_part = [slices, shards, cached_in, cached_out, all_shared_sign, base_hdr, out_stride_b](
+                                         uint64_t e, int part_idx, int n_parts,
+                                         char * dst0, size_t dst0_bytes, char * dst1, size_t dst1_bytes, bool drop_pages) {
+                if (e >= slices->size()) throw std::runtime_error("hf: FITQ 2.0 expert index out of range");
+                const auto & sl0 = (*slices)[size_t(e)];
+                ShardMaps::Fitq2Slice sl1 = sl0;
+                sl1.nt0 = sl0.sub_nt;
+                sl1.s_row.begin += sl0.s_row.bytes;
+                if (sl1.out_signs.bytes) sl1.out_signs.begin += sl0.out_signs.bytes;
+                const char * in_p = cached_in
+                    ? (cached_in->data() + (all_shared_sign ? size_t(0) : (size_t(e) * size_t(base_hdr.sign_bytes))))
+                    : nullptr;
+                const char * out0_p = cached_out ? (cached_out->data() + size_t(e) * out_stride_b) : nullptr;
+                const char * out1_p = out0_p ? (out0_p + size_t(base_hdr.out_sign_bytes)) : nullptr;
+                ShardMaps::write_fitq2_slice_part(base_hdr, sl0, *shards, dst0, dst0_bytes, drop_pages,
+                                                  in_p, out0_p, part_idx, n_parts, &sl1, dst1, dst1_bytes, out1_p);
+            };
+        }
+        const auto read_part = t.read_slice_part;
+        t.read_slice_body = [read_part](uint64_t e, char * dst, size_t dst_bytes, bool drop_pages) {
+            read_part(e, 0, 1, dst, dst_bytes, drop_pages);
+        };
+        const auto read_body = t.read_slice_body;
+        t.make_slice = [read_body, slot](uint64_t e) {
+            std::vector<char> out(static_cast<size_t>(slot));
+            read_body(e, out.data(), out.size(), false);
+            return out;
+        };
+        t.make = [read_body, n_exp, slot, total_bytes] {
+            std::vector<char> out(static_cast<size_t>(total_bytes));
+            for (size_t e = 0; e < n_exp; ++e) read_body(e, out.data() + e * size_t(slot), size_t(slot), false);
+            return out;
+        };
+        return t;
+    };
+    if (pair_up_out) {
+        if (!pair_mode) throw std::runtime_error("hf: FITQ 2.0 gate_up pair requires 2*row_count rows");
+        *pair_up_out = build_tensor(true);
     }
-    t.read_slice_part = [slices, shards, cached_in, cached_out, all_shared_sign, base_hdr](
-                            uint64_t e, int part_idx, int n_parts, char * dst, size_t dst_bytes, bool drop_pages) {
-        if (e >= slices->size()) throw std::runtime_error("hf: FITQ 2.0 expert index out of range");
-        const char * in_p = cached_in
-            ? (cached_in->data() + (all_shared_sign ? size_t(0) : (size_t(e) * size_t(base_hdr.sign_bytes))))
-            : nullptr;
-        const char * out_p = cached_out ? (cached_out->data() + size_t(e) * size_t(base_hdr.out_sign_bytes)) : nullptr;
-        ShardMaps::write_fitq2_slice_part(base_hdr, (*slices)[size_t(e)], *shards, dst, dst_bytes, drop_pages,
-                                          in_p, out_p, part_idx, n_parts);
+    return build_tensor(false);
+}
+
+GgufTensor HfFolder::fitq2_stack(const std::vector<std::string> & modules, std::vector<char> * shared_in_out,
+                                 uint32_t row_start, uint32_t row_count) const {
+    return fitq2_stack_impl(modules, shared_in_out, row_start, row_count, nullptr);
+}
+
+void HfFolder::fitq2_gate_up_pair(const std::vector<std::string> & modules, uint32_t row_count,
+                                  GgufTensor & gate_out, GgufTensor & up_out,
+                                  std::vector<char> * shared_in_out) const {
+    gate_out = fitq2_stack_impl(modules, shared_in_out, 0u, row_count, &up_out);
+}
+
+GgufTensor HfFolder::fitq2_int8row(const std::string & module) const {
+    const auto * entry = find_fitq2_int8row(module);
+    if (!entry) throw std::runtime_error("hf: missing FITQ 2.0 int8row table " + module);
+    const fitq::V2TableParts parts = fitq::resolve_fitq2_int8row_parts(entry->first, entry->second, index_);
+    const uint64_t rows = parts.rows, cols = parts.cols;
+    if (rows > std::numeric_limits<uint64_t>::max() / (cols * 4u))
+        throw std::runtime_error("hf: FITQ 2.0 int8row table byte size overflow");
+    auto maps = shard_maps();
+    auto scale_f = maps->open(parts.scale.file);
+    auto data_f = maps->open(parts.data.file);
+    const uint64_t scale_begin = parts.scale.begin;
+    const uint64_t data_begin = parts.data.begin;
+
+    GgufTensor t;
+    t.type = GGML_F32;
+    t.ne = {cols, rows};
+    t.bytes = rows * cols * 4u;
+    t.file = parts.data.file;
+    t.gather = [scale_f, data_f, scale_begin, data_begin, rows, cols](const std::vector<uint64_t> & want, float * out) {
+        if (want.empty()) return;
+        std::vector<uint8_t> u8_buf(static_cast<size_t>(cols));
+        uint8_t sc_buf[2];
+        for (size_t i = 0; i < want.size(); ++i) {
+            const uint64_t r = want[i];
+            if (r >= rows) throw std::runtime_error("hf: FITQ 2.0 int8row index out of range");
+            const int64_t gs = scale_f->read_at(sc_buf, 2u, scale_begin + r * 2u);
+            const int64_t gu = data_f->read_at(u8_buf.data(), static_cast<size_t>(cols), data_begin + r * cols);
+            if (gs != 2 || gu != int64_t(cols))
+                throw std::runtime_error("hf: short read from FITQ 2.0 int8row table");
+            fitq::decode_int8row_v2({sc_buf, 2u}, {u8_buf.data(), static_cast<size_t>(cols)}, {out + i * static_cast<size_t>(cols), static_cast<size_t>(cols)});
+        }
     };
-    const auto read_part = t.read_slice_part;
-    t.read_slice_body = [read_part](uint64_t e, char * dst, size_t dst_bytes, bool drop_pages) {
-        read_part(e, 0, 1, dst, dst_bytes, drop_pages);
+    const auto gather_fn = t.gather;
+    t.make = [gather_fn, rows, cols] {
+        std::vector<uint64_t> all(static_cast<size_t>(rows));
+        for (uint64_t r = 0; r < rows; ++r) all[static_cast<size_t>(r)] = r;
+        std::vector<char> out(static_cast<size_t>(rows * cols * 4u));
+        gather_fn(all, reinterpret_cast<float *>(out.data()));
+        return out;
     };
-    t.slice_disk_order = std::move(disk_keys);
+    return t;
+}
+
+GgufTensor HfFolder::plain_stack(const std::vector<std::string> & modules) const {
+    if (modules.empty()) throw std::runtime_error("hf: empty plain expert stack");
+    ShardMaps::ShardTable st(shard_maps());
+    struct PlainSlice { uint64_t begin = 0; uint16_t shard = 0; };
+    auto slices = std::make_shared<std::vector<PlainSlice>>();
+    slices->reserve(modules.size());
+    const SafeTensor & w0 = at(modules[0] + ".weight");
+    if (w0.shape.size() != 2 || w0.shape[0] == 0 || w0.shape[1] == 0)
+        throw std::runtime_error("hf: expert " + modules[0] + ".weight is not a 2D matrix");
+    const uint32_t ty = type_of(w0);
+    const uint64_t rows = w0.shape[0], cols = w0.shape[1], elem_b = (ty == GGML_F32) ? 4u : 2u;
+    if (rows > std::numeric_limits<uint64_t>::max() / cols || rows * cols > std::numeric_limits<uint64_t>::max() / elem_b)
+        throw std::runtime_error("hf: plain expert stack slice overflow");
+    const uint64_t slice_bytes = rows * cols * elem_b;
+    if (modules.size() > std::numeric_limits<uint64_t>::max() / slice_bytes)
+        throw std::runtime_error("hf: plain expert stack byte size overflow");
+    for (const std::string & m : modules) {
+        const SafeTensor & w = at(m + ".weight");
+        if (w.shape != w0.shape || w.dtype != w0.dtype || w.bytes != slice_bytes)
+            throw std::runtime_error("hf: plain expert " + m + ".weight shape/dtype/size differs in stack");
+        slices->push_back({w.begin, st.intern(w.file, "plain expert stack")});
+    }
+    auto disk_keys = std::make_shared<std::vector<uint64_t>>(modules.size(), 0u);
+    const auto shard_rank = st.shard_ranks();
+    for (size_t e = 0; e < modules.size(); ++e)
+        (*disk_keys)[e] = pack_disk_key(shard_rank[(*slices)[e].shard], (*slices)[e].begin);
+    auto shards = std::move(st.files);
+    GgufTensor t;
+    t.type = ty; t.ne = {cols, rows, modules.size()}; t.bytes = slice_bytes * modules.size();
+    t.file = w0.file; t.uniform_slices = true; t.slice_disk_order = std::move(disk_keys);
+    t.read_slice_body = [slices, shards, slice_bytes](uint64_t e, char * dst, size_t dst_bytes, bool drop_pages) {
+        if (e >= slices->size()) throw std::runtime_error("hf: plain expert index out of range");
+        if (!dst || dst_bytes != size_t(slice_bytes))
+            throw std::invalid_argument("hf: plain expert destination size mismatch");
+        const auto & sl = (*slices)[size_t(e)];
+        ShardMaps::read_file_range((*shards)[sl.shard], sl.begin, slice_bytes, dst, drop_pages, "plain expert");
+    };
     const auto read_body = t.read_slice_body;
-    t.make_slice = [read_body, slot](uint64_t e) {
-        std::vector<char> out(static_cast<size_t>(slot));
+    t.make_slice = [read_body, slice_bytes](uint64_t e) {
+        std::vector<char> out(static_cast<size_t>(slice_bytes));
         read_body(e, out.data(), out.size(), false);
         return out;
     };
-    t.make = [read_body, count = modules.size(), slot, total_bytes] {
-        std::vector<char> out(static_cast<size_t>(total_bytes));
-        for (size_t e = 0; e < count; ++e) read_body(e, out.data() + e * size_t(slot), size_t(slot), false);
+    t.make = [read_body, count = modules.size(), slice_bytes] {
+        std::vector<char> out(static_cast<size_t>(slice_bytes * count));
+        for (size_t e = 0; e < count; ++e) read_body(e, out.data() + e * size_t(slice_bytes), size_t(slice_bytes), false);
         return out;
     };
     return t;
@@ -1690,25 +1983,6 @@ std::string hf_folder_arch(const std::string & path) {
     const std::string a = hf_root_arch(root);
     const HfArch * h = a.empty() ? nullptr : hf_arch(a);
     return h ? h->arch : std::string();
-}
-
-GgufFile hf_open(const std::string & path) {
-    if (fitq::is_fitq_source(path)) {
-        const fitq::File source(path);
-        const HfFolder h(source.path().parent_path().string(), &source);
-        GgufFile f;
-        f.path = h.dir().string();
-        fitq_map_qwen4_exp(source, h, f);
-        return f;
-    }
-    const HfFolder h(path);
-    const HfArch * a = hf_arch(h.architecture());
-    if (!a) throw std::runtime_error("hf: no tensor map for architecture '" + h.architecture() + "' (" + path + ")");
-    GgufFile f;
-    f.path = path;
-    f.kv["general.architecture"].str = a->arch;
-    a->map(h, f);
-    return f;
 }
 
 }  // namespace tqllm

@@ -209,6 +209,21 @@ public:
     A8Act a8_act_slice(const A8Act & a, int cols, int offset) const override {
         return checked_v2_act_slice(a, cols, offset, "FITQ2 experts");
     }
+    std::vector<char> a8_input_key(const char * raw, size_t bytes) const override {
+        if (!raw || bytes < sizeof(FitqSlot)) return {};
+        FitqSlot hdr{};
+        std::memcpy(&hdr, raw, sizeof hdr);
+        if (hdr.magic != FitqSlot{}.magic || (hdr.flags & ~kFitqFlagOutSign) != (kFitqV2Flags | kFitqFlagInSign) ||
+            hdr.rot_in_log2 != 7u || hdr.cols == 0 || (hdr.cols % 128u) != 0u)
+            return {};
+        const size_t expected_signs = size_t(hdr.cols) / 8u;
+        if (hdr.sign_bytes != expected_signs || bytes < sizeof(FitqSlot) + expected_signs) return {};
+        std::vector<char> key(1 + sizeof(uint32_t) + expected_signs);
+        key[0] = char(0x80u | hdr.rot_in_log2);
+        std::memcpy(key.data() + 1, &hdr.cols, sizeof(uint32_t));
+        std::memcpy(key.data() + 1 + sizeof(uint32_t), raw + sizeof(FitqSlot), expected_signs);
+        return key;
+    }
     Mat load_a8_input(const std::vector<char> & raw, int cols, const Upload & up, cudaStream_t) const override {
         check_expert_support();
         const auto invalid = [](const char * field) { throw std::runtime_error(std::string("FITQ2 experts: invalid ") + field); };

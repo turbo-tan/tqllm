@@ -42,7 +42,11 @@ class SuperPrefillTest(unittest.TestCase):
         src = (DS41 / "ds41_cuda_prefill.cpp").read_text()
         fallback = src.split("const int fb_step = std::min(e.chunk, pf.win_cap);", 1)[1]
         before_project = fallback.split("run_prefill_shared_expert_sublayer(", 1)[0]
-        self.assertIn("if (!w.shared_gate.mat.fmt || !w.shared_up.mat.fmt)", before_project)
+        self.assertRegex(
+            before_project,
+            r"if \(!w\.shared_gate\.mat\.fmt \|\| !w\.shared_up\.mat\.fmt \|\|\s*"
+            r"w\.shared_gate\.mat\.fmt->has_a8\(\) \|\| w\.shared_up\.mat\.fmt->has_a8\(\)\)",
+        )
         self.assertIn("common::half_to_f32(pf.xh, pf.y, nd * H, e.s())", before_project)
 
     def test_radix_retry_waits_for_all_threads_to_read_shared_threshold(self):

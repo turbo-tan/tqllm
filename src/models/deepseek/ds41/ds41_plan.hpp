@@ -1294,16 +1294,18 @@ inline std::vector<double> ds41_slot_weights(const std::string &text, int layers
 // even if earlier sub-lots evicted residents scheduled later in `planned_lot`.
 template <class IsResident>
 inline std::vector<int> ds41_take_live_sublot(const std::vector<int> &planned_lot, size_t &cursor,
-                                              int max_miss_lot, IsResident &&is_resident) {
+                                              int max_miss_lot, IsResident &&is_resident,
+                                              size_t end_limit = SIZE_MAX) {
     std::vector<int> sub;
-    if (cursor >= planned_lot.size()) return sub;
+    const size_t lim = std::min(planned_lot.size(), end_limit);
+    if (cursor >= lim) return sub;
     if (max_miss_lot <= 0) {
-        sub.assign(planned_lot.begin() + ptrdiff_t(cursor), planned_lot.end());
-        cursor = planned_lot.size();
+        sub.assign(planned_lot.begin() + ptrdiff_t(cursor), planned_lot.begin() + ptrdiff_t(lim));
+        cursor = lim;
         return sub;
     }
     int misses = 0;
-    while (cursor < planned_lot.size()) {
+    while (cursor < lim) {
         const int e = planned_lot[cursor];
         const bool is_miss = !is_resident(e);
         if (is_miss && misses >= max_miss_lot && !sub.empty()) break;
