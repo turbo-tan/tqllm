@@ -226,6 +226,11 @@ inline size_t prefill_context_bytes(int context, int sub, int attention_layers, 
     return size_t(std::max(0, attention_layers)) * per_layer + scratch;
 }
 
+// GPU-resident / GPU-staged MMQ prefill routing pass (no host routing readback): up to 16K tokens when experts <= 512 (else 8K).
+inline bool prefill_gpu_pass_ok(int n, int experts) noexcept {
+    return n > 0 && experts > 0 && (n <= 8192 || (n <= 16384 && experts <= 512));
+}
+
 inline PrefillChunkBytes prefill_chunk_bytes(const PrefillShape & s, const PrefillTuning & t, int prompt_tokens) {
     if (s.hidden <= 0 || s.hc <= 0 || s.expert_ff <= 0 || s.topk <= 0 || t.chunk < 256 || t.stage < 1)
         throw std::invalid_argument("prefill_chunk_bytes: invalid shape or tuning");
@@ -234,8 +239,14 @@ inline PrefillChunkBytes prefill_chunk_bytes(const PrefillShape & s, const Prefi
     const size_t n = size_t(std::min(row_toks, t.chunk)), A = n * size_t(s.topk), h = size_t(s.hidden), ff = size_t(s.expert_ff);
     b.tokens = n;
     // pf_inject f32 [n hc], pf_weights f32 [A], pf_sw f32 [n], pf_xr half [n h], pf_sd f32 [n h], pf_routed int [A],
-    // pf_idx int (pass tables, bounded by 8 A), q8_1 tiles of the gate/up input (144 bytes per 128 values)
-    b.activations = n * size_t(s.hc) * 4 + A * 4 + n * 4 + n * h * 2 + n * h * 4 + A * 4 + 8 * A * 4 + n * ((h + 127) / 128) * 144;
+    // pf_idx int (pass tables: max(8 * A, E * (1 + gpu_idx_n)) when prefill_gpu_pass_ok allocates E * (1 + n) ints on
+    // device for the primary chunk or a secondary GPU-routed tail on a multi-chunk prompt; grow() never shrinks),
+    // q8_1 tiles of the gate/up input (144 bytes per 128 values)
+    const size_t gpu_idx_n = prefill_gpu_pass_ok(int(n), s.experts) ? n
+        : (prompt_tokens > int(n) && s.experts > 0
+            ? std::min<size_t>(size_t(prompt_tokens) - n, s.experts <= 512 ? 16384u : 8192u) : size_t(0));
+    const size_t pf_idx_bytes = std::max(8 * A * 4, gpu_idx_n ? size_t(s.experts) * (1 + gpu_idx_n) * 4 : size_t(0));
+    b.activations = n * size_t(s.hc) * 4 + A * 4 + n * 4 + n * h * 2 + n * h * 4 + A * 4 + pf_idx_bytes + n * ((h + 127) / 128) * 144;
     if (s.fitq_input_f32) b.activations += n * h * sizeof(float);  // pf_xr_f32
     // pf_eg, pf_eu bf16 [A ff], pf_ax half [A ff] (skipped on DirectOut), pf_ed bf16 [A h]
     b.expert_io = (t.policy.expert_io == PrefillExpertIo::DirectOut ? 0 : 3 * A * ff * 2) + A * h * 2;
@@ -388,6 +399,17 @@ inline int chunk_for_block(const PrefillShape & s, const PrefillTuningFn & tune_
     }
 }
 
+// Minimum chunk size for the resident no-borrow path (0: disabled for this prompt).
+// Prompts <= 16896 tokens may shrink down to min_chunk to avoid borrowing trunk banks.
+// Longer prompts (> 16896) keep main's chunk borders when --exact is on (chunk borders can change text) or when
+// chat-turn snapshots are active; under --exact off without snapshots, they may stay resident at >= 4096.
+inline int resident_no_borrow_min_chunk(int prompt_tokens, bool exact, bool turn, bool has_snap, int min_chunk) noexcept {
+    if (prompt_tokens <= 1024) return 0;
+    if (prompt_tokens <= 16896) return min_chunk;
+    if (exact || (turn && has_snap)) return 0;
+    return std::max(min_chunk, 4096);
+}
+
 struct ResidentNoBorrowChoice { int chunk = 0; PrefillPlan plan{}; };
 inline ResidentNoBorrowChoice pick_resident_no_borrow_chunk(
     const PrefillShape & s, int prompt_tokens, size_t free_bytes, int current_chunk, int min_chunk,
@@ -526,6 +548,11 @@ inline int banks_to_borrow(const PrefillPlan & p, const std::vector<size_t> & ba
 inline std::vector<int> borrow_banks(BankLedger & ledger, const PrefillPlan & p, BorrowMode mode, int count = 0,
                                      const std::vector<int> & bankless = {}, size_t spare_bytes = 0) {
     return ledger.borrow(p.release, mode, count, p.need, bankless, spare_bytes);
+}
+// Whether the ledger actually lent at least one trunk bank (borrow() with release == 0 still enters State::Borrowed,
+// e.g. Pass-2 resident no-borrow prompts that dropped MTP so 4K/8K buffers fit without borrowing trunk banks).
+inline bool ledger_has_lent_banks(const BankLedger * ledger) noexcept {
+    return ledger && ledger->state() == BankLedger::State::Borrowed && !ledger->borrowed_layers().empty();
 }
 
 // Grow both pinned prefill stream ring halves to at least `need` bytes. Because reallocating invalidates every
