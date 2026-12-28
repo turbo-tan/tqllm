@@ -79,7 +79,7 @@ public:
 private:
     cublasLtMatmulAlgo_t pick_algo(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
                                    cublasLtMatrixLayout_t lc, int rows, int k, int tok, int ldo, int out_type,
-                                   const uint8_t * w8, void * y, float a0, const char * tag, cudaStream_t s);
+                                   const char * tag);
     void matmul(const uint8_t * w8, int rows, int k, int tok, __half * y, int ldo, cudaStream_t s);
     void matmul_mxfp8(const uint8_t * w8, const uint8_t * mx_sw, int rows, int k, int tok, void * y, int ldo,
                       cudaDataType_t out_type, cudaStream_t s);
