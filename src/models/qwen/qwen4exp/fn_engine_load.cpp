@@ -307,7 +307,10 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         pack_beside = double(rows_host + attn * tail * 2 * uint64_t(checkpoint.attention_kvheads) * uint64_t(checkpoint.attention_dim) * 2 +
                              mtp_bytes + tqllm::flashnext::kHostTierReserve);
     }
-    bool pack_in_memory = build_pack_in_memory(!f.experts.empty(), integrated != 0, !f.hot_map_path.empty(), pack_bytes * 1.02, host_ram,
+    // TQFN_PACK_PIN=0: never pin the experts' pack in RAM (experts read from the GGUF on demand; the page cache keeps what
+    // is read). For a box that needs its RAM: when the banks hold every expert, only refills after a borrowing prefill read.
+    static const bool pack_pin_off = [] { const char * e = std::getenv("TQFN_PACK_PIN"); return e && *e == '0'; }();
+    bool pack_in_memory = !pack_pin_off && build_pack_in_memory(!f.experts.empty(), integrated != 0, !f.hot_map_path.empty(), pack_bytes * 1.02, host_ram,
                                                      pack_avail, pack_beside);
     // The block is pinned here, before anything is sized for it: the system can refuse it with RAM left. It gives nothing
     // back later, so in WSL 2, where the limit is unknown and the driver takes a part of it too, the block needs the same room beside
@@ -357,6 +360,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         size_t bytes = (owned_experts && uint64_t(want) == owned_experts)
             ? size_t(std::min<uint64_t>(total_expert_bytes, budget_bytes))
             : size_t(want) * mean;
+        // TQFN_HOST_TIER_MB=N: at most N MiB of pinned host tier (0: none) and no elastic chunks
+        const char * tier_cap = std::getenv("TQFN_HOST_TIER_MB");
+        if (tier_cap) bytes = std::min(bytes, size_t(std::max(0L, std::atol(tier_cap))) << 20);
         const size_t least = std::max(size_t(2 * c.experts) * block, tqllm::HostExpertTier::least_bytes(layer_bytes, c.experts));
         if (bytes < tqllm::HostExpertTier::least_bytes(layer_bytes, c.experts)) bytes = 0;  // no tier: experts go to the card as read
         // a small base that always stays, the rest as chunks: a buffer the system refuses later gets one of them back
@@ -377,7 +383,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
             auto * loader = f.tier_loader.get();
             // the elastic chunks hold experts with the RAM a long prompt's host buffers take while no such prompt runs
             // (--split layer never attaches elastic chunks at startup, idle, or request start, so reserve 0 slots there)
-            const int chunks = tqllm::flashnext::host_tier_chunks(prompt_host, bool(run.split));
+            const int chunks = tier_cap ? 0 : tqllm::flashnext::host_tier_chunks(prompt_host, bool(run.split));
             f.tier_owned.assign(size_t(c.layers), 0);
             for (int l = 0; l < c.layers; ++l) f.tier_owned[size_t(l)] = !run.split || run.lr.owns(uint32_t(l));
             f.tier = std::make_unique<tqllm::HostExpertTier>(c.layers, c.experts, layer_bytes, f.tier_mem, bytes,
