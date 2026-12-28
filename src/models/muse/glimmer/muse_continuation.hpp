@@ -40,13 +40,29 @@ inline uint32_t muse_continuation_prefix_reuse(const std::vector<uint32_t> & hel
 }
 
 // A K/V ring holds the last `ring` of `written` positions. It can continue after position `keep` when the `window`
-// positions before `keep` are still in it. ring <= 0: no ring, every position is kept.
-inline bool muse_window_serves(uint32_t keep, uint32_t written, int ring, int window) {
-    return ring <= 0 || written <= uint32_t(ring) || (written >= keep && uint64_t(written - keep) + uint64_t(window) <= uint64_t(ring));
+// positions before `keep` are still in it. ring <= 0: no ring, every position is kept. `floor`: the lowest position still in
+// the ring from before the kept tokens were last shortened; their length alone does not show what was overwritten.
+inline bool muse_window_serves(uint32_t keep, uint32_t written, int ring, int window, uint32_t floor = 0) {
+    if (ring <= 0) return true;
+    if ((keep > uint32_t(window) ? keep - uint32_t(window) : 0u) < floor) return false;
+    return written <= uint32_t(ring) || (written >= keep && uint64_t(written - keep) + uint64_t(window) <= uint64_t(ring));
 }
 
-// One K/V ring of a slot: its size, the window attention reads, and how many positions its host copy had seen (0: no copy).
-struct MuseRingState { int ring = 0, window = 0; uint32_t saved_at = 0; };
+// The lowest position a ring still holds after `written` positions, never below an earlier `floor`.
+inline uint32_t muse_ring_floor(uint32_t floor, uint32_t written, int ring) {
+    if (ring <= 0) return 0u;
+    return std::max(floor, written > uint32_t(ring) ? written - uint32_t(ring) : 0u);
+}
+
+// One K/V ring of a slot: its size, the window attention reads, how many positions its host copy had seen (0: no copy), and
+// the lowest position the ring and the copy hold.
+struct MuseRingState { int ring = 0, window = 0; uint32_t saved_at = 0, floor = 0, saved_floor = 0; };
+
+// The ring's floor once the slot continues after `keep` of `kept` tokens. keep 0 writes the ring anew from position 0.
+inline uint32_t muse_floor_after(const MuseRingState & r, bool restored, uint32_t keep, uint32_t kept, uint32_t spill) {
+    if (keep == 0) return 0u;
+    return restored ? muse_ring_floor(r.saved_floor, r.saved_at + spill, r.ring) : muse_ring_floor(r.floor, kept + spill, r.ring);
+}
 
 // A follow-up turn. The chat template usually drops the previous answer's reasoning, so the prompt leaves the kept tokens
 // where that answer began: `turn_end`, the length of the previous prompt. A ring that a long answer has overwritten comes
@@ -59,13 +75,13 @@ inline MuseTurnReuse muse_turn_reuse(const std::vector<uint32_t> & kept, const s
     size_t same = 0;
     while (same < most && kept[same] == prompt[same]) ++same;
     const uint32_t written = uint32_t(kept.size()) + spill;
-    auto live = [&](const MuseRingState & r, uint32_t keep) { return muse_window_serves(keep, written, r.ring, r.window); };
+    auto live = [&](const MuseRingState & r, uint32_t keep) { return muse_window_serves(keep, written, r.ring, r.window, r.floor); };
     if (same == 0) return {};
     if (live(model, uint32_t(same)) && live(drafter, uint32_t(same))) return {uint32_t(same), false, false};
     if (turn_end == 0 || turn_end > kept.size()) return {};
     const uint32_t keep = std::min(uint32_t(same), turn_end);
     auto copy = [&](const MuseRingState & r) {
-        return r.saved_at >= keep && r.saved_at > 0 && muse_window_serves(keep, r.saved_at + spill, r.ring, r.window);
+        return r.saved_at >= keep && r.saved_at > 0 && muse_window_serves(keep, r.saved_at + spill, r.ring, r.window, r.saved_floor);
     };
     MuseTurnReuse out{keep, !live(model, keep), !live(drafter, keep)};
     if ((out.restore_model && !copy(model)) || (out.restore_drafter && !copy(drafter))) return {};
