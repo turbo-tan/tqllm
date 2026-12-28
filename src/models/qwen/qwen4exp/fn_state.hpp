@@ -260,7 +260,7 @@ inline bool kv_host_enabled(const Checkpoint * cp) {
     static const bool on = [] {
         int dev = 0, unified = 0; cudaGetDevice(&dev);
         if (cudaDeviceGetAttribute(&unified, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) unified = 0;
-        return tqllm::flashnext::kv_host_on(std::getenv("TQFN_KV_HOST"), KvBuf::mem().granule() != 0, unified != 0);
+        return tqllm::flashnext::kv_host_on(tqllm::env_string("TQFN_KV_HOST").c_str(), KvBuf::mem().granule() != 0, unified != 0);
     }();
     return on;
 }
@@ -269,7 +269,7 @@ inline bool kv_host_enabled(const Checkpoint * cp) {
 inline const tqllm::KvFormat & kv_fmt(const Checkpoint * cp = nullptr) {
     if (cp && cp->rt.kv_fmt) return *cp->rt.kv_fmt;
     static const tqllm::KvFormat * f = [] {
-        const std::string resolved = tqllm::flashnext::resolve_fn_kv_name(std::getenv("TQFN_KV"));
+        const std::string resolved = tqllm::flashnext::resolve_fn_kv_name(tqllm::env_string("TQFN_KV").c_str());
         const tqllm::KvFormat * x = tqllm::kv_format(resolved);
         if (!x->selected_ok()) throw std::runtime_error(std::string("Flash-Next: KV format ") + x->name() + " has no selected-position attention");
         return x;
@@ -306,7 +306,7 @@ inline int fn_kv_host_keep(const Checkpoint & cp) {
     const auto & kf = kv_fmt(&cp);
     const size_t kv_pos = kf.key_bytes(1, cp.attention_kvheads, cp.attention_dim) +
                           kf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
-    return tqllm::flashnext::default_kv_host_keep(cp.run.small_card, std::getenv("TQFN_KV_HOST_KEEP"), kv_pos);
+    return tqllm::flashnext::default_kv_host_keep(cp.run.small_card, tqllm::env_string("TQFN_KV_HOST_KEEP").c_str(), kv_pos);
 }
 // The device rows of a K/V buffer of `cap` rows: the running prompt's planned rows (rt.kv_plan_rows) when set, never
 // below the decode share kv_device_rows; at most the buffer. Every KvBuf site (attention_core, the batched attention,

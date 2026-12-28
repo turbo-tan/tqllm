@@ -1169,7 +1169,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         for (int l = 0; l < c.layers && all_res; ++l) all_res = f_.cache->bank_ready(l) && f_.cache->slots(l) >= c.experts;
         const bool mtp_res = !need_mtp || !f_.mtp_cache || f_.mtp_cache->bank_ready(c.layers);
         const bool mtp_all_res = !need_mtp || !f_.mtp_cache || (f_.mtp_cache->bank_ready(c.layers) && f_.mtp_cache->slots(c.layers) >= c.experts);
-        bool volta_direct = !tqllm::has_mma_m16n8() && !std::getenv("TQFN_PREFILL_INT8") && c.expert_ff % 8 == 0 && c.hidden % 8 == 0;
+        bool volta_direct = tqllm::volta_direct_prefill_ok(tqllm::has_mma_m16n8(), tqllm::prefill_int8_mode(), c.expert_ff, c.hidden);
         for (int l = 0; l < c.layers && volta_direct; ++l) {
             if (!f_.cache->has_layout(l)) continue;
             const Mat m0 = f_.cache->bank_mat(l, 0);
