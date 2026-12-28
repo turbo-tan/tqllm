@@ -17,6 +17,8 @@ struct TemplateEffortInfo {
     bool has_effort = false;
     bool verbatim = false;
     bool has_max = false;
+    bool has_high = false;
+    bool has_medium = false;
     std::string default_effort = "xhigh";
 };
 
@@ -25,6 +27,8 @@ inline TemplateEffortInfo detect_template_effort(std::string_view src) {
     info.has_effort = src.find("reasoning_effort") != std::string_view::npos;
     if (!info.has_effort) return info;
     const bool mentions_xhigh = src.find("xhigh") != std::string_view::npos;
+    info.has_high = src.find("'high'") != std::string_view::npos || src.find("\"high\"") != std::string_view::npos;
+    info.has_medium = src.find("'medium'") != std::string_view::npos || src.find("\"medium\"") != std::string_view::npos;
     // Detect explicit effort-level "max" declarations (DS41-1214 effort_map or GLM-5.3 `else 'max'`)
     // without falsely matching unrelated `"max"` strings in xhigh-based templates (e.g. Qwen).
     const bool has_effort_map_max = src.find("effort_map") != std::string_view::npos &&
@@ -33,12 +37,17 @@ inline TemplateEffortInfo detect_template_effort(std::string_view src) {
                               (src.find("else 'max'") != std::string_view::npos || src.find("else \"max\"") != std::string_view::npos);
     const bool has_list_max = !mentions_xhigh &&
                               (src.find("'low'") != std::string_view::npos || src.find("\"low\"") != std::string_view::npos) &&
-                              (src.find("'high'") != std::string_view::npos || src.find("\"high\"") != std::string_view::npos) &&
+                              info.has_high &&
                               (src.find("'max'") != std::string_view::npos || src.find("\"max\"") != std::string_view::npos);
     info.has_max = has_effort_map_max || has_else_max || has_list_max;
+    const bool has_else_high = src.find("else 'high'") != std::string_view::npos || src.find("else \"high\"") != std::string_view::npos;
+    const bool mentions_else_xhigh = src.find("else 'xhigh'") != std::string_view::npos || src.find("else \"xhigh\"") != std::string_view::npos;
+    const bool mentions_default_xhigh = src.find("default('xhigh'") != std::string_view::npos || src.find("default(\"xhigh\"") != std::string_view::npos;
     if (!mentions_xhigh || has_effort_map_max) {
         info.verbatim = true;
         info.default_effort = has_else_max ? "max" : "high";
+    } else if (has_else_high || (info.has_high && !mentions_else_xhigh && !mentions_default_xhigh)) {
+        info.default_effort = "high";
     }
     return info;
 }

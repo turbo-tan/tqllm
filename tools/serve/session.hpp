@@ -57,6 +57,7 @@ struct ServeOptions {
     bool think_off_ends_at_close = false;
     bool keep_high = false;  // Inkling-2: template-native effort levels + Inkling-2 bare-name tool-call extraction
     bool verbatim_effort = false;  // template has its own reasoning_effort levels (e.g. DeepSeek-V4.1 low/medium/high/max/1..100, no xhigh): pass verbatim without changing tool-call parsing
+    bool effort_has_high = false;  // template explicitly supports "high" (e.g. Qwen4): keep "high" instead of mapping high -> xhigh
     bool mistral_tools = false;   // Mistral Tekken v15: [TOOL_CALLS]<name>[ARGS]<json> special-token tool calls
     bool mistral_effort = false;  // Mistral NemoChonk: low/high/max effort mapping + validation
     bool effort_no_off = false;   // Jinja template handles off via enable_thinking=false and rejects reasoning_effort="off"
@@ -553,7 +554,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
             } else if (!verbatim) {  // the native Qwen levels; verbatim: the template's own levels, passed unchanged
                 if (effort == "minimal") effort = "low";
                 if (effort == "none") effort = "off";
-                if (effort == "high" || effort == "max") effort = "xhigh";
+                if ((effort == "high" && !serve_options().effort_has_high) || effort == "max") effort = "xhigh";
             }
             req.reasoning_effort = effort;
             std::string effort_text;
@@ -565,7 +566,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 else if (effort == "low")
                     effort_text = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to "
                                   "the conclusion without unnecessary elaboration.";
-                else if (effort != "medium") {
+                else if (effort != "medium" && !(effort == "high" && serve_options().effort_has_high)) {
                     req.error = "reasoning_effort must be low, medium or xhigh";
                     return req;
                 }

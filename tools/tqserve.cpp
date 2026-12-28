@@ -1079,6 +1079,7 @@ int main(int argc, char ** argv) {
 #endif
     bool template_effort = false;  // the chat template reads reasoning_effort (the monitor chat then offers the levels)
     bool template_has_max = false;
+    bool template_has_medium = true;  // native/Qwen3.8 default; Jinja detection clears when template omits medium (e.g. Qwen4)
     tqserve::PromptRenderer renderer;
     tqllm::Json default_kwargs;
     if (use_jinja || !template_file.empty()) {
@@ -1128,12 +1129,15 @@ int main(int argc, char ** argv) {
             const auto te = tqserve::detect_template_effort(src);
             template_effort = te.has_effort;
             template_has_max = te.has_max;
-            if (te.verbatim && !tqserve::serve_options().keep_high) {
-                tqserve::serve_options().verbatim_effort = true;
+            template_has_medium = te.has_medium;
+            if (te.has_effort && !tqserve::serve_options().keep_high) {
+                tqserve::serve_options().effort_has_high = te.has_high;
                 if (!effort_set) effort = te.default_effort;
-                if (tqserve::serve_options().mistral_tools && te.has_max &&
-                    src.find("'medium'") == std::string::npos && src.find("\"medium\"") == std::string::npos) {
-                    tqserve::serve_options().mistral_effort = true;
+                if (te.verbatim) {
+                    tqserve::serve_options().verbatim_effort = true;
+                    if (tqserve::serve_options().mistral_tools && te.has_max && !te.has_medium) {
+                        tqserve::serve_options().mistral_effort = true;
+                    }
                 }
             }
             if (te.has_effort && !tqserve::serve_options().mistral_effort &&
@@ -1160,15 +1164,22 @@ int main(int argc, char ** argv) {
                 if (tqserve::serve_options().mistral_effort) {
                     if (!tqserve::normalize_mistral_effort(mon_effort, reasoning, effort_set).empty()) mon_effort = "high";
                 }
-                std::vector<std::string> lvls = tqserve::serve_options().mistral_effort
+                std::vector<std::string> lvls = (tqserve::serve_options().mistral_effort || !template_has_medium)
                     ? std::vector<std::string>{"low", "high"}
                     : std::vector<std::string>{"low", "medium", "high"};
                 if (template_has_max || tqserve::serve_options().mistral_effort) lvls.push_back("max");
                 monitor->reasoning(reasoning, lvls, mon_effort);
             } else {
-                std::string def = effort == "minimal" ? "low" : (effort == "high" || effort == "max") ? "xhigh" : effort;
-                monitor->reasoning(reasoning, (template_effort || !renderer) ? std::vector<std::string>{"low", "medium", "xhigh"}
-                                                                             : std::vector<std::string>{}, def);
+                const bool keep_high = tqserve::serve_options().effort_has_high;
+                std::string def = effort == "minimal" ? "low" : ((effort == "high" && !keep_high) || effort == "max") ? "xhigh" : effort;
+                std::vector<std::string> lvls;
+                if (template_effort || !renderer) {
+                    lvls.push_back("low");
+                    if (template_has_medium) lvls.push_back("medium");
+                    if (keep_high) lvls.push_back("high");
+                    lvls.push_back("xhigh");
+                }
+                monitor->reasoning(reasoning, std::move(lvls), def);
             }
         }
         std::cerr << "tqserve: engine turbo-tan/tqllm " TQLLM_COMMIT "\n";

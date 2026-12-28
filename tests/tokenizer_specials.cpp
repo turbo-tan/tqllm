@@ -3,6 +3,7 @@
 // input: "[D] " is split, "<|chunk_sep|>" is one token), and every id comes with the byte range of the text it covers.
 #include "tqllm/tokenizer.hpp"
 #include "chat_renderer.hpp"
+#include "session.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -201,6 +202,103 @@ int main() {
         const auto ids = bt.encode(render(msgs, nullptr, kw));
         check(join(ids) == "2 0 1 3 ", "model_chat_renderer: BOS / EOS ids in the encoded chat prompt: " + join(ids));
         std::remove(bpath.c_str());
+    }
+    {   // Qwen4 default reasoning effort token-ID parity (#292): a plain request must render
+        // "Reasoning effort is set to high." (1 token: " high") instead of "xhigh" (2 tokens: " x" + "high", +1 token).
+        GgufWriter q4;
+        q4.kv_str("general.architecture", "qwen35");
+        q4.kv_str("tokenizer.ggml.model", "gpt2");
+        q4.kv_str("tokenizer.ggml.pre", "qwen35");
+        const std::vector<std::string> q4_toks = {
+            // 0..17: base GPT-2 byte pieces
+            "R", "e", "a", "s", "o", "n", "i", "g", "f", "t", "h", "x", "H", ".", "u", "r", "y", "m",
+            // 18..19: space (U+0120) and newline (U+010A)
+            "\xc4\xa0", "\xc4\x8a",
+            // 20..22: control tokens
+            "<|im_start|>", "<|im_end|>", "<think>",
+            // 23..68: intermediate and merged word tokens (61="U+0120+x", 64="high", 68="U+0120+high")
+            "sy", "sys", "syst", "syste", "system",
+            "us", "use", "user",
+            "as", "ass", "assi", "assis", "assist", "assista", "assistan", "assistant",
+            "Hi", "Re", "Reas", "Reaso", "Reason", "Reasoni", "Reasonin", "Reasoning",
+            "\xc4\xa0" "e", "\xc4\xa0" "ef", "\xc4\xa0" "eff", "\xc4\xa0" "effo", "\xc4\xa0" "effor", "\xc4\xa0" "effort",
+            "\xc4\xa0" "i", "\xc4\xa0" "is",
+            "\xc4\xa0" "s", "\xc4\xa0" "se", "\xc4\xa0" "set",
+            "\xc4\xa0" "t", "\xc4\xa0" "to",
+            "\xc4\xa0" "x",
+            "hi", "hig", "high",
+            "\xc4\xa0" "h", "\xc4\xa0" "hi", "\xc4\xa0" "hig", "\xc4\xa0" "high"
+        };
+        std::vector<int32_t> q4_types(q4_toks.size(), 1);
+        q4_types[20] = q4_types[21] = q4_types[22] = 3;
+        const std::vector<std::string> q4_merges = {
+            "s y", "sy s", "sys t", "syst e", "syste m",
+            "u s", "us e", "use r",
+            "a s", "as s", "ass i", "assi s", "assis t", "assist a", "assista n", "assistan t",
+            "H i",
+            "R e", "Re as", "Reas o", "Reaso n", "Reason i", "Reasoni n", "Reasonin g",
+            "\xc4\xa0 e", "\xc4\xa0" "e f", "\xc4\xa0" "ef f", "\xc4\xa0" "eff o", "\xc4\xa0" "effo r", "\xc4\xa0" "effor t",
+            "\xc4\xa0 i", "\xc4\xa0" "i s",
+            "\xc4\xa0 s", "\xc4\xa0" "s e", "\xc4\xa0" "se t",
+            "\xc4\xa0 t", "\xc4\xa0" "t o",
+            "\xc4\xa0 x",
+            "\xc4\xa0 h", "\xc4\xa0" "h i", "\xc4\xa0" "hi g", "\xc4\xa0" "hig h",
+            "h i", "hi g", "hig h"
+        };
+        q4.kv_strs("tokenizer.ggml.tokens", q4_toks);
+        q4.kv_i32s("tokenizer.ggml.token_type", q4_types);
+        q4.kv_strs("tokenizer.ggml.merges", q4_merges);
+        q4.kv_u32("tokenizer.ggml.eos_token_id", 21);
+        const std::string q4_path = dir + "/qwen4_mock.gguf";
+        q4.write(q4_path);
+        tqllm::Tokenizer q4_tok;
+        q4_tok.load(q4_path);
+
+        const std::string q4_src =
+            "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+            "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+            "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}"
+            "{%- endif -%}"
+            "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+            "{{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}"
+            "{%- for m in messages -%}{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' -}}{%- endfor -%}"
+            "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think>\\n' -}}{%- endif -%}";
+        const auto te = tqserve::detect_template_effort(q4_src);
+        const auto renderer = tqserve::model_chat_parts_renderer(q4_src, q4_tok);
+        auto & so = tqserve::serve_options();
+        const bool saved_hh = so.effort_has_high;
+        so.effort_has_high = te.has_high;
+        const auto req = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}]})",
+                                                512, "", true, true, te.default_effort, &renderer, nullptr);
+        const auto req_xhi = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"xhigh"})",
+                                                    512, "", true, true, te.default_effort, &renderer, nullptr);
+        so.effort_has_high = saved_hh;
+        check(req.ok, "qwen4 mock request parses: " + req.error);
+        const auto got_ids = q4_tok.encode(req.prompt_text, tqllm::Tokenizer::Specials::all, nullptr, &req.literal_ranges);
+        const auto xhi_ids = q4_tok.encode(req_xhi.prompt_text, tqllm::Tokenizer::Specials::all, nullptr, &req_xhi.literal_ranges);
+        // HF reference: <|im_start|> system \n Reasoning <space>effort <space>is <space>set <space>to <space>high . <|im_end|> \n
+        //               <|im_start|> user \n Hi <|im_end|> \n <|im_start|> assistant \n <think> \n
+        auto id_of = [&](const std::string & s) -> uint32_t {
+            for (size_t i = 0; i < q4_toks.size(); ++i)
+                if (q4_toks[i] == s) return uint32_t(i);
+            return ~0u;
+        };
+        const std::vector<uint32_t> hf_ref = {
+            id_of("<|im_start|>"), id_of("system"), id_of("\xc4\x8a"),
+            id_of("Reasoning"), id_of("\xc4\xa0" "effort"), id_of("\xc4\xa0" "is"),
+            id_of("\xc4\xa0" "set"), id_of("\xc4\xa0" "to"), id_of("\xc4\xa0" "high"), id_of("."),
+            id_of("<|im_end|>"), id_of("\xc4\x8a"),
+            id_of("<|im_start|>"), id_of("user"), id_of("\xc4\x8a"),
+            id_of("Hi"), id_of("<|im_end|>"), id_of("\xc4\x8a"),
+            id_of("<|im_start|>"), id_of("assistant"), id_of("\xc4\x8a"),
+            id_of("<think>"), id_of("\xc4\x8a")
+        };
+        check(got_ids == hf_ref,
+              "Qwen4 plain prompt token IDs match HF reference (got " + std::to_string(got_ids.size()) +
+              " tokens vs HF " + std::to_string(hf_ref.size()) + ": " + join(got_ids) + " vs " + join(hf_ref) + ")");
+        check(xhi_ids.size() == hf_ref.size() + 1 && xhi_ids[8] == id_of("\xc4\xa0" "x") && xhi_ids[9] == id_of("high"),
+              "Qwen4 explicit xhigh splits into ' x' + 'high' (+1 token)");
+        std::remove(q4_path.c_str());
     }
     std::remove(path.c_str()); rmdir(dir.c_str());
     std::cout << (failures ? "tokenizer specials: FAILED\n" : "tokenizer specials: OK\n");
