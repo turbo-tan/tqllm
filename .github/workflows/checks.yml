@@ -50,7 +50,7 @@ jobs:
           fetch-depth: 0   # tests/test_no_private_paths.py reads git ls-files
 
       - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build cmake g++
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build cmake g++ ccache
 
       - uses: actions/setup-python@v5
         with:
@@ -59,11 +59,25 @@ jobs:
       - name: Install Python test dependencies
         run: python -m pip install numpy gguf
 
+      - name: ccache (restore and save)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-cpu-ubuntu2404-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-cpu-ubuntu2404-${{ github.ref_name }}-
+            ccache-cpu-ubuntu2404-main-
+
       - name: Configure (CPU only)
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTQLLM_CUDA=OFF
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTQLLM_CUDA=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build
-        run: cmake --build build -j 4
+        env:
+          CCACHE_COMPILERCHECK: content
+        run: |
+          ccache -z
+          cmake --build build -j 4
+          ccache -s
 
       - name: Build budget (per-object compile time, AGENTS.md rule 12)
         run: python3 tools/check_build_budget.py --build-dir build
@@ -77,10 +91,24 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build ccache
+      - name: ccache (restore)
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-cpu-ubuntu2404-${{ github.ref_name }}-
+          restore-keys: |
+            ccache-cpu-ubuntu2404-${{ github.ref_name }}-
+            ccache-cpu-ubuntu2404-main-
       - name: Configure and build the monitor fixture (CPU only)
+        env:
+          CCACHE_COMPILERCHECK: content
         run: |
-          cmake -S . -B build-monitor -DTQLLM_CUDA=OFF -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-monitor --target test-monitor -j 2
+          ccache -z
+          cmake -S . -B build-monitor -G Ninja -DTQLLM_CUDA=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-monitor --target test-monitor -j 4
+          ccache -s
       # the browsers and their system libraries come with the Playwright image: `playwright install --with-deps` on the
       # runner stalled on its apt mirror (gstreamer1.0-plugins-bad) until the job timed out, three runs in a row
       - name: Browser regression gate (no model or GPU)
