@@ -283,6 +283,7 @@ private:
     // Guarded single-layer bank refill shared by return_device_memory() and BankLedger ops.refill.
     bool refill_layer_bank(int l, const std::vector<int> & top, size_t tail_count, bool split,
                            bool full_res_needs_model_slots, bool log_slow = false);
+    void move_kv_to_host_and_regrow(bool make_gathers);
     uint64_t idle_tier_need() const;
     bool tier_can_attach_idle() const;
     bool attach_idle_tier(int max_attach);
