@@ -194,6 +194,54 @@ constexpr float fitq_v2_centre_shift(uint8_t code) {
     return fitq_v2_xor_sign(code) ? (fitq_code_centre(code) - 128.0f) : fitq_code_centre(code);
 }
 
+// GPU carry-free SWAR signed-int8 bias folding for integer-centre FITQ 2.0 packed codes:
+// (q + bias) ^ 0x80 == int8_t(q - centre) with max(q) + bias <= 248 < 256 (zero inter-byte carry),
+// making the per-block centre shift identically 0.0f in INT32 (0-ULP bit-exact vs FP32 subtraction
+// since |dot| and |centre * qsum| both stay strictly below 2^24).
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr uint8_t fitq_v2_gpu_bias(uint8_t code) {
+    if (!fitq_is_v2_packed_code(code)) return 0u;
+    const float c = fitq_code_params(code).centre;
+    const uint32_t ci = uint32_t(c);
+    return (c >= 0.0f && c < 128.0f && c == float(ci)) ? uint8_t(128u - ci) : 0u;
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr bool fitq_v2_gpu_xor_sign(uint8_t code) {
+    return fitq_v2_xor_sign(code) || fitq_v2_gpu_bias(code) != 0u;
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr float fitq_v2_gpu_centre_shift(uint8_t code) {
+    return fitq_v2_gpu_bias(code) != 0u ? 0.0f : fitq_v2_centre_shift(code);
+}
+
+constexpr bool fitq_v2_gpu_bias_consistent() {
+    for (uint8_t c = 0; c <= kFitqCodeMax; ++c) {
+        if (!fitq_is_v2_packed_code(c)) continue;
+        const uint8_t b = fitq_v2_gpu_bias(c);
+        if (b == 0u) continue;
+        if (b >= 128u) return false;
+        const auto p = fitq_code_params(c);
+        if (p.centre != float(128u - uint32_t(b))) return false;
+        const uint32_t max_c = p.nibbles ? uint32_t(p.nibbles) * 15u
+                             : (p.family == FitqCodeFamily::V16Tern ? 2u
+                             : (p.family == FitqCodeFamily::V16Lin ? 3u
+                             : (p.family == FitqCodeFamily::U4V8 ? 15u : 0u)));
+        const uint32_t max_f = (1u << p.fine_bits) - 1u;
+        const uint32_t max_q = uint32_t(p.coarse_scale) * max_c + uint32_t(p.fine_scale) * max_f;
+        if (max_q + uint32_t(b) > 255u) return false;
+    }
+    return true;
+}
+static_assert(fitq_v2_gpu_bias_consistent(), "FITQ 2.0 GPU bias folding must match integer centre without byte carry");
+
 #ifdef __CUDACC__
 __host__ __device__
 #endif

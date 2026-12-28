@@ -126,8 +126,8 @@ __device__ __forceinline__ uint32_t decode4(const uint32_t * words, int quad_idx
         uint32_t coarse = (x & mask) + ((x >> 4) & mask);
         if constexpr (fam >= FitqCodeFamily::Q3) {
             const uint32_t y = state * fitq_split_hi(phase);
-            coarse += y & mask;
-            if constexpr (fam == FitqCodeFamily::Q4) coarse += (y >> 4) & mask;
+            if constexpr (fam == FitqCodeFamily::Q4) coarse += (y & mask) + ((y >> 4) & mask);
+            else coarse += y & mask;
         }
         if constexpr (fine_bits == 0) {
             return coarse;
@@ -227,7 +227,7 @@ struct WarpTileDecoder {
         }
     }
 
-    template<bool XorSign = true>
+    template<bool XorSign = true, uint8_t BiasByte = 0u>
     __device__ __forceinline__ void decode_loaded(uint32_t cw, uint32_t fw,
                                                   uint32_t & q_lo, uint32_t & q_hi) const {
         const uint32_t s_lo = __funnelshift_l(__shfl_sync(0xffffffffu, cw, w1_lo),
@@ -256,11 +256,12 @@ struct WarpTileDecoder {
             uint32_t c1 = (x1 & mask) + ((x1 >> 4) & mask);
             if constexpr (family >= FitqCodeFamily::Q3) {
                 const uint32_t y0 = s_lo * k1, y1 = s_hi * k1;
-                c0 += y0 & mask;
-                c1 += y1 & mask;
                 if constexpr (family == FitqCodeFamily::Q4) {
-                    c0 += (y0 >> 4) & mask;
-                    c1 += (y1 >> 4) & mask;
+                    c0 += (y0 & mask) + ((y0 >> 4) & mask);
+                    c1 += (y1 & mask) + ((y1 >> 4) & mask);
+                } else {
+                    c0 += y0 & mask;
+                    c1 += y1 & mask;
                 }
             }
             if constexpr (fine == 0) {
@@ -284,6 +285,11 @@ struct WarpTileDecoder {
                 q_hi = uint32_t(mul_coarse) * c1 + uint32_t(mul_fine) * fl1;
             }
         }
+        if constexpr (BiasByte != 0u) {
+            constexpr uint32_t kBias4 = uint32_t(BiasByte) * 0x01010101u;
+            q_lo += kBias4;
+            q_hi += kBias4;
+        }
         if constexpr (XorSign) {
             q_lo ^= 0x80808080u;
             q_hi ^= 0x80808080u;
@@ -302,7 +308,7 @@ struct WarpTileDecoder {
 
     // Decodes two 16x16 tiles while issuing both tiles' __ldg loads before the first __shfl_sync,
     // doubling HBM memory-level parallelism on bandwidth-bound decode warps (bit-exact vs decode_tile).
-    template<bool XorSign = true>
+    template<bool XorSign = true, uint8_t BiasByte = 0u>
     __device__ __forceinline__ void decode_tile_pair(const uint32_t * __restrict__ tile0,
                                                      const uint32_t * __restrict__ tile1, uint32_t lane,
                                                      uint32_t & q0_lo, uint32_t & q0_hi,
@@ -310,8 +316,8 @@ struct WarpTileDecoder {
         uint32_t cw0, fw0, cw1, fw1;
         load_raw(tile0, lane, cw0, fw0);
         load_raw(tile1, lane, cw1, fw1);
-        decode_loaded<XorSign>(cw0, fw0, q0_lo, q0_hi);
-        decode_loaded<XorSign>(cw1, fw1, q1_lo, q1_hi);
+        decode_loaded<XorSign, BiasByte>(cw0, fw0, q0_lo, q0_hi);
+        decode_loaded<XorSign, BiasByte>(cw1, fw1, q1_lo, q1_hi);
     }
 };
 
@@ -322,9 +328,9 @@ struct V2RuntimeTileDecoder {
     uint32_t win_packed;   // [0..4] w0_lo | [5..9] w1_lo | [10..14] w0_hi | [15..19] w1_hi | [20..24] sh
                            // [25..26] phase | [27] use_hi_k0
     uint32_t fine_packed;  // [0..4] f_idx0_a | [5..9] f_idx0_b | [10..12] f_sh_a | [13..15] f_sh_b
-                           // [16..20] f_hi_off | [21..22] f3_kind (0:i<6, 1:i==6, 2:i==7)
+                           // [16..20] f_hi_off | [21..22] f3_kind (0:i<6, 1:i==6, 2:i==7) | [23..30] gpu_bias
     uint32_t meta;         // [0..4] wc | [5..10] wf | [11..13] family | [14..16] fine | [17] state24
-                           // [18] xor_sign | [19..21] q_sh | [22..24] mul_c | [25..28] mul_f | [29] single_load
+                           // [18] gpu_xor_sign | [19..21] q_sh | [22..24] mul_c | [25..28] mul_f | [29] single_load
 
     __device__ __forceinline__ V2RuntimeTileDecoder(uint8_t code, uint32_t lane) {
         const auto p = fitq_code_params(code);
@@ -363,9 +369,11 @@ struct V2RuntimeTileDecoder {
         uint32_t ia = 0u, ib = 0u, sha = 0u, shb = 0u, f3_kind = 0u;
         fitq_init_fine_lane(fine, single ? wc : 0u, lane, ia, ib, sha, shb, f3_kind);
         const uint32_t fine_hi_off = 4u * fine;
-        fine_packed = ia | (ib << 5) | (sha << 10) | (shb << 13) | (fine_hi_off << 16) | (f3_kind << 21);
+        const uint32_t gpu_bias = uint32_t(fitq_v2_gpu_bias(code));
+        fine_packed = ia | (ib << 5) | (sha << 10) | (shb << 13) | (fine_hi_off << 16) | (f3_kind << 21) |
+                      (gpu_bias << 23);
         meta = wc | (wf << 5) | (uint32_t(p.family) << 11) | (fine << 14) |
-               ((state == 24u ? 1u : 0u) << 17) | ((fitq_v2_xor_sign(code) ? 1u : 0u) << 18) |
+               ((state == 24u ? 1u : 0u) << 17) | ((fitq_v2_gpu_xor_sign(code) ? 1u : 0u) << 18) |
                (q_sh << 19) | (uint32_t(p.coarse_scale) << 22) | (uint32_t(p.fine_scale) << 25) |
                ((single ? 1u : 0u) << 29);
     }
@@ -405,8 +413,8 @@ struct V2RuntimeTileDecoder {
             c = (a & mask) + ((a >> 4) & mask);
             if (fam >= uint32_t(FitqCodeFamily::Q3)) {
                 const uint32_t b = s * fitq_split_hi(phase);
-                c += b & mask;
-                if (fam == uint32_t(FitqCodeFamily::Q4)) c += (b >> 4) & mask;
+                if (fam == uint32_t(FitqCodeFamily::Q4)) c += (b & mask) + ((b >> 4) & mask);
+                else c += b & mask;
             }
         } else {
             uint32_t x = a;
@@ -431,6 +439,8 @@ struct V2RuntimeTileDecoder {
             }
             c = ((meta >> 22) & 7u) * c + ((meta >> 25) & 15u) * fl;
         }
+        const uint32_t bias_b = (fine_packed >> 23) & 0xffu;
+        if (bias_b != 0u) c += bias_b * 0x01010101u;
         if (meta & (1u << 18)) c ^= 0x80808080u;
         return c;
     }
@@ -439,13 +449,6 @@ struct V2RuntimeTileDecoder {
                                                   uint32_t & q_lo, uint32_t & q_hi) const {
         q_lo = decode_half(cw, fw, win_packed & 31u, (win_packed >> 5) & 31u, 0u);
         q_hi = decode_half(cw, fw, (win_packed >> 10) & 31u, (win_packed >> 15) & 31u, (fine_packed >> 16) & 31u);
-    }
-
-    __device__ __forceinline__ void decode_tile(const uint32_t * __restrict__ tile, uint32_t lane,
-                                                uint32_t & q_lo, uint32_t & q_hi) const {
-        uint32_t cw, fw;
-        load_raw(tile, lane, cw, fw);
-        decode_loaded(cw, fw, q_lo, q_hi);
     }
 
     __device__ __forceinline__ void decode_tile_pair(const uint32_t * __restrict__ tile0,
