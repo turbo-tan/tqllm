@@ -1,5 +1,6 @@
 #include "cpu_x3.hpp"
 #include "x3_record.hpp"
+#include "x3/pmoe_mix_policy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -508,6 +509,229 @@ void test_kslice_subnormal_and_nonfinite() {
     check(any_nonfin, "+Inf input propagates cleanly through fallback");
 }
 
+void test_pmoe_mix_coalesce() {
+    check(!tqllm::x3::xw_pmoe_is_mixable_mul1(tqllm::X3_CODEC_MUL1, 8), "KH=1 not mixable");
+    check(tqllm::x3::xw_pmoe_is_mixable_mul1(tqllm::X3_CODEC_MUL1, 16), "KH=2 mixable");
+    check(!tqllm::x3::xw_pmoe_is_mixable_mul1(tqllm::X3_CODEC_MUL1, 20), "non-multiple-of-8 words not mixable");
+    check(tqllm::x3::xw_pmoe_is_mixable_mul1(tqllm::X3_CODEC_MUL1, 40), "KH=5 mixable");
+    check(tqllm::x3::xw_pmoe_is_mixable_mul1(tqllm::X3_CODEC_MUL1, 64), "KH=8 mixable");
+    check(!tqllm::x3::xw_pmoe_is_mixable_mul1(tqllm::X3_CODEC_MUL1, 80), "KH=10 not mixable");
+    check(!tqllm::x3::xw_pmoe_is_mixable_mul1(2, 32), "non-mul1 codec not mixable");
+
+    struct FakePart {
+        int rows = 0, kparts = 1, item0 = 0, out_off = 0;
+        uint16_t * A = nullptr;
+        float * P = nullptr;
+    };
+    struct FakeList {
+        FakePart p[16];
+        int count = 0, cols = 0, n = 0, items = 0;
+    };
+
+    // Use dimensions that fit strictly within the allocated backing vectors (zero OOB pointer arithmetic UB)
+    // while keeping rows non-divisible by each tier's col_blk to exercise ceiling division.
+    const int rows = 160, cols = 16, kp = 3;
+    std::vector<uint16_t> a_nar(size_t(16) * 16 * size_t(cols), 0);
+    std::vector<float> p_nar(size_t(16) * size_t(kp) * 16 * size_t(rows), 0.0f);
+    std::vector<uint16_t> a_w64(size_t(8) * 64 * size_t(cols), 0);
+    std::vector<float> p_w64(size_t(8) * size_t(kp) * 64 * size_t(rows), 0.0f);
+    std::vector<uint16_t> a_w128(size_t(4) * 128 * size_t(cols), 0);
+    const tqllm::x3::XwPmoeTierSpec tiers[3] = {
+        {16, 128, 16, a_nar.data(), p_nar.data()},
+        {64, 64, 8, a_w64.data(), p_w64.data()},
+        {128, 64, 4, a_w128.data(), nullptr},
+    };
+    const int item_step_nar = ((rows + 127) / 128) * kp;
+    const int item_step_w64 = ((rows + 63) / 64) * kp;
+    const std::vector<uint8_t> mixable = {1, 1, 1, 1, 0};  // 4 mixable + 1 non-mixable (e.g. KH=10)
+    const int mix_bucket = 5;
+    auto cast_a = +[](void * p) { return static_cast<uint16_t *>(p); };
+    auto cast_p = +[](void * p) { return static_cast<float *>(p); };
+
+    // 4 under-filled narrow lists of 4 parts (wave_16) -> 1 mixed list of 16 parts
+    {
+        std::vector<FakeList> lists(4);
+        std::vector<int> list_codec = {0, 1, 2, 3};
+        for (int c = 0; c < 4; ++c) {
+            lists[size_t(c)].count = 4;
+            lists[size_t(c)].cols = cols;
+            lists[size_t(c)].n = 16;
+            lists[size_t(c)].items = 4 * item_step_nar;
+            for (int u = 0; u < 4; ++u) {
+                lists[size_t(c)].p[u] = {rows, kp, u * item_step_nar, 16 + 8 * c, nullptr, nullptr};
+            }
+        }
+        tqllm::x3::xw_pmoe_coalesce_mixed_lists(lists, list_codec, mixable, mix_bucket, tiers, rows, cols, kp,
+                                                cast_a, cast_p);
+        check(lists.size() == 1 && list_codec.size() == 1, "wave_16 4x4 coalesces into 1 list");
+        check(list_codec[0] == mix_bucket && lists[0].count == 16 && lists[0].items == 16 * item_step_nar,
+              "coalesced wave_16 list count/items/codec");
+        for (int u = 0; u < 16; ++u) {
+            check(lists[0].p[u].item0 == u * item_step_nar, "coalesced item0 exact");
+            check(lists[0].p[u].out_off == 16 + 8 * (u / 4), "coalesced out_off preserved");
+            check(lists[0].p[u].A == a_nar.data() + size_t(u) * 16 * size_t(cols), "coalesced A offset exact");
+            check(lists[0].p[u].P == p_nar.data() + size_t(u) * size_t(kp) * 16 * size_t(rows),
+                  "coalesced P offset exact");
+        }
+    }
+
+    // Full narrow list (count=16) + non-mixable list + two partial lists -> full & non-mixable stay specialized
+    {
+        std::vector<FakeList> lists(4);
+        std::vector<int> list_codec = {0, 4, 1, 2};
+        lists[0].count = 16; lists[0].cols = cols; lists[0].n = 16; lists[0].items = 16 * item_step_nar;
+        lists[1].count = 3;  lists[1].cols = cols; lists[1].n = 16; lists[1].items = 3 * item_step_nar;
+        lists[2].count = 2;  lists[2].cols = cols; lists[2].n = 16; lists[2].items = 2 * item_step_nar;
+        lists[3].count = 3;  lists[3].cols = cols; lists[3].n = 16; lists[3].items = 3 * item_step_nar;
+        for (int c = 0; c < 4; ++c)
+            for (int u = 0; u < lists[size_t(c)].count; ++u)
+                lists[size_t(c)].p[u] = {rows, kp, u * item_step_nar, 16 + 8 * list_codec[size_t(c)], nullptr, nullptr};
+
+        tqllm::x3::xw_pmoe_coalesce_mixed_lists(lists, list_codec, mixable, mix_bucket, tiers, rows, cols, kp,
+                                                cast_a, cast_p);
+        check(lists.size() == 3, "full + non-mixable preserved, 2 partials merged");
+        check(list_codec[0] == 0 && lists[0].count == 16, "full list kept specialized");
+        check(list_codec[1] == 4 && lists[1].count == 3, "non-mixable list untouched");
+        check(list_codec[2] == mix_bucket && lists[2].count == 5, "two partials merged into mixed list");
+    }
+
+    // Single-codec packed partials stay specialized (not mix_bucket); wide64 and narrow stay disjoint
+    {
+        std::vector<FakeList> lists(4);
+        std::vector<int> list_codec = {1, 1, 0, 2};
+        lists[0].count = 2; lists[0].n = 16;
+        lists[1].count = 3; lists[1].n = 16;
+        lists[2].count = 2; lists[2].n = 64;
+        lists[3].count = 2; lists[3].n = 64;
+        for (int i = 0; i < 4; ++i) {
+            lists[size_t(i)].cols = cols;
+            const int step = (lists[size_t(i)].n == 64) ? item_step_w64 : item_step_nar;
+            lists[size_t(i)].items = lists[size_t(i)].count * step;
+            for (int u = 0; u < lists[size_t(i)].count; ++u)
+                lists[size_t(i)].p[u] = {rows, kp, u * step, 24, nullptr, nullptr};
+        }
+        tqllm::x3::xw_pmoe_coalesce_mixed_lists(lists, list_codec, mixable, mix_bucket, tiers, rows, cols, kp,
+                                                cast_a, cast_p);
+        check(lists.size() == 2, "narrow and wide64 each coalesce separately");
+        check(list_codec[0] == 1 && lists[0].n == 16 && lists[0].count == 5, "single-codec merge stays specialized");
+        check(list_codec[1] == mix_bucket && lists[1].n == 64 && lists[1].count == 4, "wide64 merges into mixed");
+    }
+
+    // No-win coalescing guard: merging must strictly reduce launch count (e.g. 6 + 5 at lim=8 stays 6 + 5 specialized)
+    {
+        std::vector<FakeList> lists(2);
+        std::vector<int> list_codec = {0, 1};
+        lists[0].count = 6; lists[0].cols = cols; lists[0].n = 64; lists[0].items = 6 * item_step_w64;
+        lists[1].count = 5; lists[1].cols = cols; lists[1].n = 64; lists[1].items = 5 * item_step_w64;
+        for (int i = 0; i < 2; ++i)
+            for (int u = 0; u < lists[size_t(i)].count; ++u)
+                lists[size_t(i)].p[u] = {rows, kp, u * item_step_w64, 16 + 8 * i,
+                                         a_w64.data() + size_t(u) * 64 * size_t(cols),
+                                         p_w64.data() + size_t(u) * size_t(kp) * 64 * size_t(rows)};
+        tqllm::x3::xw_pmoe_coalesce_mixed_lists(lists, list_codec, mixable, mix_bucket, tiers, rows, cols, kp,
+                                                cast_a, cast_p);
+        check(lists.size() == 2 && list_codec[0] == 0 && list_codec[1] == 1,
+              "no-win 6+5 at lim=8 stays two specialized lists");
+        check(lists[0].count == 6 && lists[1].count == 5, "no-win 6+5 counts unchanged");
+    }
+    {
+        // 3 lists with 6+6+5 = 17 parts at lim=8 -> ceil(17/8) = 3 launches (no win), while narrow 4+4 -> 1 (win)
+        std::vector<FakeList> lists(5);
+        std::vector<int> list_codec = {0, 1, 2, 0, 1};
+        const int counts[5] = {6, 6, 5, 4, 4};
+        const int ns[5] = {64, 64, 64, 16, 16};
+        for (int i = 0; i < 5; ++i) {
+            const int step = (ns[i] == 64) ? item_step_w64 : item_step_nar;
+            lists[size_t(i)].count = counts[i];
+            lists[size_t(i)].cols = cols;
+            lists[size_t(i)].n = ns[i];
+            lists[size_t(i)].items = counts[i] * step;
+            for (int u = 0; u < counts[i]; ++u)
+                lists[size_t(i)].p[u] = {rows, kp, u * step, 16 + 8 * list_codec[size_t(i)], nullptr, nullptr};
+        }
+        tqllm::x3::xw_pmoe_coalesce_mixed_lists(lists, list_codec, mixable, mix_bucket, tiers, rows, cols, kp,
+                                                cast_a, cast_p);
+        check(lists.size() == 4, "no-win wide64 6+6+5 untouched while narrow16 4+4 coalesces");
+        check(list_codec[0] == 0 && lists[0].count == 6 && lists[0].n == 64, "wide64 #0 stays specialized");
+        check(list_codec[1] == 1 && lists[1].count == 6 && lists[1].n == 64, "wide64 #1 stays specialized");
+        check(list_codec[2] == 2 && lists[2].count == 5 && lists[2].n == 64, "wide64 #2 stays specialized");
+        check(list_codec[3] == mix_bucket && lists[3].count == 8 && lists[3].n == 16, "narrow16 4+4 coalesced");
+    }
+
+    // Bin rollover (dst.count == tier.lim): 5 + 5 + 4 at lim=8 -> 2 launches (8 mixed + 6 mixed), offsets reset in bin 1
+    {
+        std::vector<FakeList> lists(3);
+        std::vector<int> list_codec = {0, 1, 2};
+        const int counts[3] = {5, 5, 4};
+        for (int i = 0; i < 3; ++i) {
+            lists[size_t(i)].count = counts[i];
+            lists[size_t(i)].cols = cols;
+            lists[size_t(i)].n = 64;
+            lists[size_t(i)].items = counts[i] * item_step_w64;
+            for (int u = 0; u < counts[i]; ++u)
+                lists[size_t(i)].p[u] = {rows, kp, u * item_step_w64, 16 + 8 * i, nullptr, nullptr};
+        }
+        tqllm::x3::xw_pmoe_coalesce_mixed_lists(lists, list_codec, mixable, mix_bucket, tiers, rows, cols, kp,
+                                                cast_a, cast_p);
+        check(lists.size() == 2, "rollover 5+5+4 at lim=8 reduces 3 launches to 2");
+        check(list_codec[0] == mix_bucket && lists[0].count == 8 && lists[0].items == 8 * item_step_w64,
+              "rollover bin 0 packed to tier.lim");
+        check(list_codec[1] == mix_bucket && lists[1].count == 6 && lists[1].items == 6 * item_step_w64,
+              "rollover bin 1 holds remaining 6 mixed parts");
+        for (int u = 0; u < 6; ++u) {
+            check(lists[1].p[u].item0 == u * item_step_w64, "rollover bin 1 item0 resets from 0");
+            check(lists[1].p[u].out_off == (u < 2 ? 24 : 32), "rollover bin 1 part order preserved");
+            check(lists[1].p[u].A == a_w64.data() + size_t(u) * 64 * size_t(cols), "rollover bin 1 A offset resets");
+            check(lists[1].p[u].P == p_w64.data() + size_t(u) * size_t(kp) * 64 * size_t(rows),
+                  "rollover bin 1 P offset resets");
+        }
+    }
+
+    // Bin rollover where spilled remainder bin contains only one codec -> remainder stays specialized
+    {
+        std::vector<FakeList> lists(3);
+        std::vector<int> list_codec = {0, 1, 2};
+        const int counts[3] = {4, 4, 3};
+        for (int i = 0; i < 3; ++i) {
+            lists[size_t(i)].count = counts[i];
+            lists[size_t(i)].cols = cols;
+            lists[size_t(i)].n = 64;
+            lists[size_t(i)].items = counts[i] * item_step_w64;
+            for (int u = 0; u < counts[i]; ++u)
+                lists[size_t(i)].p[u] = {rows, kp, u * item_step_w64, 16 + 8 * i, nullptr, nullptr};
+        }
+        tqllm::x3::xw_pmoe_coalesce_mixed_lists(lists, list_codec, mixable, mix_bucket, tiers, rows, cols, kp,
+                                                cast_a, cast_p);
+        check(lists.size() == 2, "rollover 4+4+3 at lim=8 reduces 3 launches to 2");
+        check(list_codec[0] == mix_bucket && lists[0].count == 8, "bin 0 mixed (4+4)");
+        check(list_codec[1] == 2 && lists[1].count == 3, "single-codec rollover remainder stays specialized");
+    }
+
+    // wide128 with tier.p == nullptr (kp == 1 fused wide epilogue) -> coalesces without touching P
+    {
+        const int kp1 = 1;
+        const int item_step_w128 = ((rows + 63) / 64) * kp1;
+        std::vector<FakeList> lists(2);
+        std::vector<int> list_codec = {0, 2};
+        lists[0].count = 1; lists[0].cols = cols; lists[0].n = 128; lists[0].items = 1 * item_step_w128;
+        lists[1].count = 2; lists[1].cols = cols; lists[1].n = 128; lists[1].items = 2 * item_step_w128;
+        lists[0].p[0] = {rows, kp1, 0, 32, nullptr, nullptr};
+        lists[1].p[0] = {rows, kp1, 0, 56, nullptr, nullptr};
+        lists[1].p[1] = {rows, kp1, item_step_w128, 56, nullptr, nullptr};
+        tqllm::x3::xw_pmoe_coalesce_mixed_lists(lists, list_codec, mixable, mix_bucket, tiers, rows, cols, kp1,
+                                                cast_a, cast_p);
+        check(lists.size() == 1 && list_codec[0] == mix_bucket && lists[0].n == 128 && lists[0].count == 3,
+              "wide128 kp=1 1+2 coalesces into 1 mixed list");
+        check(lists[0].items == 3 * item_step_w128, "wide128 kp=1 coalesced items exact");
+        for (int u = 0; u < 3; ++u) {
+            check(lists[0].p[u].item0 == u * item_step_w128, "wide128 kp=1 item0 exact");
+            check(lists[0].p[u].out_off == (u == 0 ? 32 : 56), "wide128 kp=1 out_off preserved");
+            check(lists[0].p[u].A == a_w128.data() + size_t(u) * 128 * size_t(cols), "wide128 kp=1 A offset exact");
+            check(lists[0].p[u].P == nullptr, "wide128 kp=1 keeps P == nullptr");
+        }
+    }
+}
+
 }  // namespace
 
 int main() try {
@@ -520,6 +744,7 @@ int main() try {
     test_dequant_records_f32();
     test_kslice_wide_nt_blk_and_prefetch();
     test_kslice_subnormal_and_nonfinite();
+    test_pmoe_mix_coalesce();
     std::puts("cpu_x3: ok");
     return 0;
 } catch (const std::exception & e) {

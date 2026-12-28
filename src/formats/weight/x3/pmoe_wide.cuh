@@ -15,6 +15,7 @@
 //   - `FUSED_OUT = false` (`kparts > 1`): writes per-kpart FP32 partials to `P` for `xw_pmoe_out`.
 #include "x3_dispatch_internal.cuh"
 #include "gemv_window.cuh"
+#include "codec_mul1.cuh"
 
 namespace tqllm {
 namespace x3 {
@@ -39,6 +40,155 @@ constexpr int xw_pmoe_reg_min_blocks() {
     return Codec::u32words <= 32 ? 2 : 1;
 }
 
+template <class Codec, bool Mixed = Codec::is_mixed>
+struct XwWideLoadTraits {
+    static constexpr bool packed = Codec::packed_wnt(1);
+    static constexpr int raw_loads = Codec::loads(1);
+    static constexpr int loads = (raw_loads > 0) ? raw_loads : 1;
+    static constexpr int ld_lanes = (raw_loads > 0) ? Codec::ld_lanes_wnt(1) : Codec::u32words;
+    static constexpr int lstride = (raw_loads > 0) ? Codec::ld_stride_wnt(1) : Codec::u32words;
+};
+
+template <class Codec>
+struct XwWideLoadTraits<Codec, true> {
+    static constexpr bool packed = false;
+    static constexpr int loads = 1;
+    static constexpr int ld_lanes = 32;
+    static constexpr int lstride = 32;
+};
+
+template <class Codec, int BN, int K_TILE, bool FUSED_OUT>
+__device__ __forceinline__ void xw_pmoe_reg_kloop(const XwPart& P, int group, int kp, int cols, uint32_t* s_a,
+                                                  float2 (&acc)[BN / 8][2]) {
+    constexpr bool MIXED = Codec::is_mixed;
+    if constexpr (MIXED) {
+        if (P.out_off < 16 || P.out_off > 64 || (P.out_off & 7) != 0) return;
+    }
+    constexpr int N_PAIRS = BN / 16;
+    constexpr int ROW_U4 = K_TILE * 2;
+    constexpr int ROW_U32 = K_TILE * 8;
+    constexpr int STAGE_U32 = BN * ROW_U32;
+    constexpr int TOT_U4 = BN * ROW_U4;
+    using WT = XwWideLoadTraits<Codec>;
+    constexpr bool PACKED = WT::packed;
+    constexpr int LOADS = WT::loads;
+    const int twords = MIXED ? (P.out_off >> 1) : Codec::u32words;
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const typename Codec::Lane codec(lane, P.out_off);
+    const half2 hzero = __half2half2(__ushort_as_half(0));
+    const int col_u4 = cols >> 3;
+    const int ntiles = P.rows >> 4;
+    const int k_slices = FUSED_OUT ? (cols >> 4) : ((cols >> 4) / P.kparts);
+    const int n_tiles_k = (k_slices + K_TILE - 1) / K_TILE;
+    const int ks0 = FUSED_OUT ? 0 : (kp * k_slices);
+    const size_t slice_stride = (size_t) ntiles * twords;
+    const uint32_t* bp = P.B + (size_t) x3_tile_offset(ks0, group * 8 + warp, ntiles) * twords + lane;
+    const int nv = P.nv;
+    const uint4* a_src_base = reinterpret_cast<const uint4*>(P.A) + (size_t) ks0 * 2;
+
+    auto ld_b = [&](int ks, int l) -> uint32_t {
+        if constexpr (MIXED) {
+            (void) l;
+            return lane < twords ? __ldcs(bp + (size_t) ks * slice_stride) : 0u;
+        } else if constexpr (WT::ld_lanes < 32)
+            return lane < WT::ld_lanes ? __ldcs(bp + (size_t) ks * slice_stride + l * WT::lstride) : 0u;
+        else
+            return __ldcs(bp + (size_t) ks * slice_stride + l * WT::lstride);
+    };
+    auto stage_a = [&](int kt, int buf_idx) {
+        uint32_t* dst = s_a + buf_idx * STAGE_U32;
+        const int ks_base = kt * K_TILE;
+        const int cur_u4 = min(K_TILE, k_slices - ks_base) * 2;
+        const uint4* src = a_src_base + (size_t) ks_base * 2;
+        #pragma unroll
+        for (int idx = threadIdx.x; idx < TOT_U4; idx += 256) {
+            const int r = idx / ROW_U4;
+            const int c4 = idx % ROW_U4;
+            const int sc4 = xw_pmoe_swiz_c4(r, c4);
+            void* dp = dst + r * ROW_U32 + sc4 * 4;
+            if (r < nv && c4 < cur_u4) tqllm_dev::cp_async_cg16(dp, src + (size_t) r * col_u4 + c4, 16);
+            else tqllm_dev::cp_async_cg16(dp, src, 0);
+        }
+        tqllm_dev::cp_async_commit();
+    };
+
+    if (n_tiles_k > 0) stage_a(0, 0);
+    uint32_t bw0[LOADS], bw1[LOADS];
+    if (k_slices > 0) {
+        #pragma unroll
+        for (int l = 0; l < LOADS; ++l) bw0[l] = ld_b(0, l);
+        if (k_slices > 1) {
+            #pragma unroll
+            for (int l = 0; l < LOADS; ++l) bw1[l] = ld_b(1, l);
+        }
+    }
+    if (n_tiles_k > 0) {
+        tqllm_dev::cp_async_wait<0>();
+        __syncthreads();
+    }
+
+    for (int kt = 0; kt < n_tiles_k; ++kt) {
+        const int cur_buf = kt & 1;
+        const int ks_base = kt * K_TILE;
+        const int cur_ks = min(K_TILE, k_slices - ks_base);
+        const uint32_t* sa_cur = s_a + cur_buf * STAGE_U32;
+
+        if (kt + 1 < n_tiles_k) stage_a(kt + 1, cur_buf ^ 1);
+
+        #pragma unroll
+        for (int p = 0; p < K_TILE; p += 2) {
+            if (p >= cur_ks) break;
+            const int ks_cur = ks_base + p;
+            const bool has_p1 = (p + 1 < cur_ks);
+            const bool has_next_pair = (ks_cur + 2 < k_slices);
+
+            FragB f0_a, f1_a, f0_b, f1_b;
+            codec.template tile<PACKED>(bw0, 0, f0_a, f1_a);
+            if (has_p1) codec.template tile<PACKED>(bw1, 0, f0_b, f1_b);
+
+            if (has_next_pair) {
+                #pragma unroll
+                for (int l = 0; l < LOADS; ++l) bw0[l] = ld_b(ks_cur + 2, l);
+                if (ks_cur + 3 < k_slices) {
+                    #pragma unroll
+                    for (int l = 0; l < LOADS; ++l) bw1[l] = ld_b(ks_cur + 3, l);
+                }
+            }
+
+            #pragma unroll
+            for (int np = 0; np < N_PAIRS; ++np) {
+                uint32_t a0[4];
+                xw_pmoe_load_a_pair<K_TILE>(sa_cur, np * 16, p, lane, a0);
+                FragCh ch0, ch1;
+                ch0[0] = ch0[1] = hzero;
+                ch1[0] = ch1[1] = hzero;
+                xw_mma(f0_a, f1_a, a0[0], a0[1], ch0);
+                xw_mma(f0_a, f1_a, a0[2], a0[3], ch1);
+                if (has_p1) {
+                    uint32_t a1[4];
+                    xw_pmoe_load_a_pair<K_TILE>(sa_cur, np * 16, p + 1, lane, a1);
+                    xw_mma(f0_b, f1_b, a1[0], a1[1], ch0);
+                    xw_mma(f0_b, f1_b, a1[2], a1[3], ch1);
+                }
+                acc[np * 2 + 0][0].x += __low2float(ch0[0]);
+                acc[np * 2 + 0][0].y += __high2float(ch0[0]);
+                acc[np * 2 + 0][1].x += __low2float(ch0[1]);
+                acc[np * 2 + 0][1].y += __high2float(ch0[1]);
+                acc[np * 2 + 1][0].x += __low2float(ch1[0]);
+                acc[np * 2 + 1][0].y += __high2float(ch1[0]);
+                acc[np * 2 + 1][1].x += __low2float(ch1[1]);
+                acc[np * 2 + 1][1].y += __high2float(ch1[1]);
+            }
+        }
+
+        if (kt + 1 < n_tiles_k) {
+            tqllm_dev::cp_async_wait<0>();
+            __syncthreads();
+        }
+    }
+}
+
 template <class Codec, int BN, int K_TILE, bool FUSED_OUT>
 __global__ void __launch_bounds__(256, xw_pmoe_reg_min_blocks<Codec, BN>())
 xw_pmoe_reg_gemv(const XwPmoeList* __restrict__ Lg, __nv_bfloat16* __restrict__ y_out) {
@@ -47,21 +197,11 @@ xw_pmoe_reg_gemv(const XwPmoeList* __restrict__ Lg, __nv_bfloat16* __restrict__ 
     static_assert((K_TILE % XwGeom::FOLD) == 0, "K_TILE must align with FOLD = 2 cadence");
     constexpr int COLS_BLK = XW_PMOE_WIDE_COLS;   // 128 output columns per CTA (8 warps x 16)
     constexpr int NB = BN / 8;                    // 8 (BN = 64) or 16 (BN = 128)
-    constexpr int N_PAIRS = BN / 16;              // 4 (BN = 64) or 8 (BN = 128)
-    constexpr int ROW_U4 = K_TILE * 2;
     constexpr int ROW_U32 = K_TILE * 8;
     constexpr int STAGE_U32 = BN * ROW_U32;       // 4096 uint32 = 16 KiB per stage
-    constexpr int TOT_U4 = BN * ROW_U4;
     constexpr int STAGES_A = 2;                   // 32 KiB static SMEM
     constexpr int O_STRIDE = 132;                 // +4 float skew -> conflict-free 32 x 128 epilogue
     static_assert(STAGES_A * STAGE_U32 >= 32 * O_STRIDE, "s_a must fit the 32-token fused epilogue staging tile");
-
-    constexpr bool PACKED = Codec::packed_wnt(1);
-    constexpr int TWORDS = Codec::u32words;
-    constexpr int RAW_LOADS = Codec::loads(1);
-    constexpr int LOADS = (RAW_LOADS > 0) ? RAW_LOADS : 1;
-    constexpr int LD_LANES = (RAW_LOADS > 0) ? Codec::ld_lanes_wnt(1) : TWORDS;
-    constexpr int LSTRIDE = (RAW_LOADS > 0) ? Codec::ld_stride_wnt(1) : TWORDS;
 
     __shared__ XwPart P;
     __shared__ int s_group, s_kp;
@@ -70,9 +210,6 @@ xw_pmoe_reg_gemv(const XwPmoeList* __restrict__ Lg, __nv_bfloat16* __restrict__ 
     const int items = Lg->items;
     const int cols = Lg->cols;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const typename Codec::Lane codec(lane);
-    const half2 hzero = __half2half2(__ushort_as_half(0));
-    const int col_u4 = cols >> 3;
 
     for (int item = blockIdx.x; item < items; item += gridDim.x) {
         if (threadIdx.x == 0) {
@@ -97,116 +234,11 @@ xw_pmoe_reg_gemv(const XwPmoeList* __restrict__ Lg, __nv_bfloat16* __restrict__ 
 
         const int group = s_group;
         const int kp = FUSED_OUT ? 0 : s_kp;
-        const int ntiles = P.rows >> 4;
-        const int k_slices = FUSED_OUT ? (cols >> 4) : ((cols >> 4) / P.kparts);
-        const int n_tiles_k = (k_slices + K_TILE - 1) / K_TILE;
-        const int ks0 = FUSED_OUT ? 0 : (kp * k_slices);
-        const size_t slice_stride = (size_t) ntiles * TWORDS;
-        const uint32_t* bp = P.B + (size_t) x3_tile_offset(ks0, group * 8 + warp, ntiles) * TWORDS + lane;
-        const int nv = P.nv;
-        const uint4* a_src_base = reinterpret_cast<const uint4*>(P.A) + (size_t) ks0 * 2;
-
-        auto ld_b = [&](int ks, int l) -> uint32_t {
-            if constexpr (LD_LANES < 32)
-                return lane < LD_LANES ? __ldcs(bp + (size_t) ks * slice_stride + l * LSTRIDE) : 0u;
-            else
-                return __ldcs(bp + (size_t) ks * slice_stride + l * LSTRIDE);
-        };
-        auto stage_a = [&](int kt, int buf_idx) {
-            uint32_t* dst = s_a + buf_idx * STAGE_U32;
-            const int ks_base = kt * K_TILE;
-            const int cur_u4 = min(K_TILE, k_slices - ks_base) * 2;
-            const uint4* src = a_src_base + (size_t) ks_base * 2;
-            #pragma unroll
-            for (int idx = threadIdx.x; idx < TOT_U4; idx += 256) {
-                const int r = idx / ROW_U4;
-                const int c4 = idx % ROW_U4;
-                const int sc4 = xw_pmoe_swiz_c4(r, c4);
-                void* dp = dst + r * ROW_U32 + sc4 * 4;
-                if (r < nv && c4 < cur_u4) tqllm_dev::cp_async_cg16(dp, src + (size_t) r * col_u4 + c4, 16);
-                else tqllm_dev::cp_async_cg16(dp, src, 0);
-            }
-            tqllm_dev::cp_async_commit();
-        };
-
         float2 acc[NB][2];
         #pragma unroll
         for (int h = 0; h < NB; ++h) acc[h][0] = acc[h][1] = make_float2(0.f, 0.f);
 
-        if (n_tiles_k > 0) stage_a(0, 0);
-        uint32_t bw0[LOADS], bw1[LOADS];
-        if (k_slices > 0) {
-            #pragma unroll
-            for (int l = 0; l < LOADS; ++l) bw0[l] = ld_b(0, l);
-            if (k_slices > 1) {
-                #pragma unroll
-                for (int l = 0; l < LOADS; ++l) bw1[l] = ld_b(1, l);
-            }
-        }
-        if (n_tiles_k > 0) {
-            tqllm_dev::cp_async_wait<0>();
-            __syncthreads();
-        }
-
-        for (int kt = 0; kt < n_tiles_k; ++kt) {
-            const int cur_buf = kt & 1;
-            const int ks_base = kt * K_TILE;
-            const int cur_ks = min(K_TILE, k_slices - ks_base);
-            const uint32_t* sa_cur = s_a + cur_buf * STAGE_U32;
-
-            if (kt + 1 < n_tiles_k) stage_a(kt + 1, cur_buf ^ 1);
-
-            #pragma unroll
-            for (int p = 0; p < K_TILE; p += 2) {
-                if (p >= cur_ks) break;
-                const int ks_cur = ks_base + p;
-                const bool has_p1 = (p + 1 < cur_ks);
-                const bool has_next_pair = (ks_cur + 2 < k_slices);
-
-                FragB f0_a, f1_a, f0_b, f1_b;
-                codec.template tile<PACKED>(bw0, 0, f0_a, f1_a);
-                if (has_p1) codec.template tile<PACKED>(bw1, 0, f0_b, f1_b);
-
-                if (has_next_pair) {
-                    #pragma unroll
-                    for (int l = 0; l < LOADS; ++l) bw0[l] = ld_b(ks_cur + 2, l);
-                    if (ks_cur + 3 < k_slices) {
-                        #pragma unroll
-                        for (int l = 0; l < LOADS; ++l) bw1[l] = ld_b(ks_cur + 3, l);
-                    }
-                }
-
-                #pragma unroll
-                for (int np = 0; np < N_PAIRS; ++np) {
-                    uint32_t a0[4];
-                    xw_pmoe_load_a_pair<K_TILE>(sa_cur, np * 16, p, lane, a0);
-                    FragCh ch0, ch1;
-                    ch0[0] = ch0[1] = hzero;
-                    ch1[0] = ch1[1] = hzero;
-                    xw_mma(f0_a, f1_a, a0[0], a0[1], ch0);
-                    xw_mma(f0_a, f1_a, a0[2], a0[3], ch1);
-                    if (has_p1) {
-                        uint32_t a1[4];
-                        xw_pmoe_load_a_pair<K_TILE>(sa_cur, np * 16, p + 1, lane, a1);
-                        xw_mma(f0_b, f1_b, a1[0], a1[1], ch0);
-                        xw_mma(f0_b, f1_b, a1[2], a1[3], ch1);
-                    }
-                    acc[np * 2 + 0][0].x += __low2float(ch0[0]);
-                    acc[np * 2 + 0][0].y += __high2float(ch0[0]);
-                    acc[np * 2 + 0][1].x += __low2float(ch0[1]);
-                    acc[np * 2 + 0][1].y += __high2float(ch0[1]);
-                    acc[np * 2 + 1][0].x += __low2float(ch1[0]);
-                    acc[np * 2 + 1][0].y += __high2float(ch1[0]);
-                    acc[np * 2 + 1][1].x += __low2float(ch1[1]);
-                    acc[np * 2 + 1][1].y += __high2float(ch1[1]);
-                }
-            }
-
-            if (kt + 1 < n_tiles_k) {
-                tqllm_dev::cp_async_wait<0>();
-                __syncthreads();
-            }
-        }
+        xw_pmoe_reg_kloop<Codec, BN, K_TILE, FUSED_OUT>(P, group, kp, cols, s_a, acc);
 
         const int g = lane >> 2, q2 = (lane & 3) * 2;
         const int ep_group = s_group, ep_rows = P.rows, ep_nv = P.nv;
