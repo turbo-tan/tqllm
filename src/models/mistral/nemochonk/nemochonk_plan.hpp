@@ -340,7 +340,9 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
     if (any_exp) {
         const uint64_t max_a = std::min(C * K, E * C);
         const uint64_t mt = (max_a + 31u) / 32u + E;
-        exp_extra = (max_a > 0u && mt > 0u) ? (16u + mt * 16u + max_a * 8u) : 0u;
+        exp_extra = (max_a > 0u && mt > 0u)
+                        ? (uint64_t(fitq::kV2GroupedCountsBytes) + mt * 16u + max_a * 8u)
+                        : 0u;
         exp_extra = std::max({exp_extra, flat_extra(F_exp, L), flat_extra(L, F_exp)});
         for (int l = 0; l < cfg.n_layer && size_t(l) < cfg.layers.size(); ++l) {
             if (!cfg.layers[size_t(l)].has_moe) continue;
