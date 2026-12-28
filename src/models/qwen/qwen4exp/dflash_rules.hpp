@@ -65,6 +65,19 @@ inline bool should_load_dflash(int nslots, bool dflash_available, bool mtp_avail
                               small_volta, has_mmproj) == nullptr;
 }
 
+// Whether --drafter auto should drop the MTP expert bank after final KV allocation and bank sizing so coupled
+// DFlash2 handles both greedy and sampled requests on full-resident Ampere+ single-slot text servers.
+// Explicit manifest mtp= keeps MTP loaded; partial-resident cards (final_slots < experts), Volta small cards,
+// --mmproj, multi-slot servers, and TQFN_KEEP_MTP_WITH_DFLASH=1 all keep MTP.
+inline bool should_drop_mtp_for_dflash(bool has_mtp_cache, bool has_dflash, bool explicit_mtp,
+                                       int nslots, int final_slots, int experts,
+                                       bool volta_small, bool has_mmproj, bool has_mma,
+                                       bool keep_mtp_flag) {
+    return has_mtp_cache && has_dflash && !explicit_mtp && nslots == 1 &&
+           experts > 0 && final_slots >= experts && !volta_small &&
+           !has_mmproj && has_mma && !keep_mtp_flag;
+}
+
 // Minimum post-bank free VRAM required to keep batched DFlash2 active (saturating on overflow).
 // On small cards (16 GB), `keep_need` already includes `kSmallCardDflashKeepBytes` and both drafter and arena
 // are allocated before bank sizing.
