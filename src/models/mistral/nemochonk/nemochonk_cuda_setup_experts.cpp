@@ -275,9 +275,19 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     }
     finalize_a8_workspaces();
 
-    bank_keep_free = keep_free;
-    bank_budget_explicit = (budget > 0);
+    int coherent = 0, unified = 0;  // unified: GPU and CPU share one memory (GB10)
+    {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) coherent = 0;
+            if (cudaDeviceGetAttribute(&unified, cudaDevAttrIntegrated, dev) != cudaSuccess) unified = 0;
+        }
+    }
     const size_t slot_total = std::accumulate(slot_bytes.begin(), slot_bytes.end(), size_t(0));
+    keep_free = nemochonk_effective_keep_free(keep_free, unified != 0, slot_total * size_t(cfg.n_expert));
+    bank_keep_free = keep_free;
+    unified_memory = nemochonk_unified_plan(unified != 0, slot_total * size_t(cfg.n_expert));
+    bank_budget_explicit = (budget > 0);
     if (!slot_total) return lazy_vram_reserve + lazy_kv_unmapped_b;
 
     // Warm MMQ runtime state before measuring free VRAM so its module allocations do not eat into keep_free.
@@ -359,15 +369,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     host_tier_model_total_b = model_total_b;
     host_tier_dropped_b = 0;
 
-    int coherent = 0;
-    {
-        int dev = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) {
-            coherent = 0;
-        }
-    }
-    const HostTierEnv ht_env = parse_host_tier_env(std::getenv("TQLLM_HOST_TIER"), "nemochonk");
+    HostTierEnv ht_env = parse_host_tier_env(std::getenv("TQLLM_HOST_TIER"), "nemochonk");
 
     // Reserve CUDA host-mapping page-table VRAM (~4 MiB/GiB of pinned host tier) + CPU-lane buffers upfront
     // so lazy bank growth and fit_host_tier() never push free VRAM below keep_free (or the process above --vram-budget).
@@ -428,6 +430,15 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     // never push device_free_bytes() - planned_exp below keep_free and trigger false --fit retries.
     constexpr size_t kPostPlanVramSlack = size_t(16) << 20;
     const int cpu_threads = HostTierCpuExec::default_threads();
+    if (unified && ht_env.mode == HostTierEnv::Auto && is_wsl()) ht_env.mode = HostTierEnv::Off;  // as on every card in WSL
+    if (unified && ht_env.mode != HostTierEnv::Off) {
+        const size_t side_b = cpu_pf_max_asg * (size_t(cfg.moe_latent_dim) * sizeof(__nv_bfloat16) + sizeof(int)) + max_slot_b +
+                              kPostPlanVramSlack +
+                              (avail_for_bank_full / 2u >> 30) * host_pinned_pt_bytes_per_gib(uint64_t(avail_for_bank_full));
+        ht_env.cap_bytes = nemochonk_unified_tier_cap(avail_for_bank_full, min_bank,
+                                                      ht_env.mode == HostTierEnv::CapGiB ? ht_env.cap_bytes : 0u, side_b);
+        ht_env.mode = ht_env.cap_bytes ? HostTierEnv::CapGiB : HostTierEnv::Off;
+    }
     HostTierCpuWidths padded_widths;  // over every padded layer: one CPU timing for the model, not one per layer
     {
         std::vector<uint8_t> up, dn;
@@ -491,7 +502,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     // MixedExpertCache::layer_down_col_major_layout applies col-major transpose to every MXFP4-down layer,
     // so only enable col-major storage when every local MXFP4-down layer is eligible.
     if (!all_mxfp4_col_down) want_col_down = false;
-    if (!coherent && tier_ok && likely_partial && slot_total >= (size_t(1) << 20) && max_slot_b > 0) {
+    size_t unified_tier_b = 0;  // the tier's bytes inside ht_plan.vram_overhead
+    if ((!coherent || unified) && tier_ok && likely_partial && slot_total >= (size_t(1) << 20) && max_slot_b > 0) {
         const size_t min_bytes = min_total_blocks * max_slot_b;
         double rank_tier_w = 0.0, total_tier_w = 0.0;
         host_tier_deficit_weights(total_all_experts_b, model_all_experts_b, in_host_bytes(avail_for_bank_full), local_ranks,
@@ -543,6 +555,11 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             ht_plan.want_bytes = 0;
             ht_plan.vram_overhead = 0;
         } else {
+            if (unified) {  // the tier comes out of the banks' pool: every later step reserves it with the overhead
+                ht_plan.vram_overhead += ht_plan.want_bytes;
+                unified_tier_b = ht_plan.want_bytes;
+                if (budget > 0) budget -= ht_plan.want_bytes;
+            }
             if (cpu_threads > 0 && cpu_pf_max_asg > 0) {
                 cpu_lane_dev_vram = cpu_pf_max_asg * (size_t(cfg.moe_latent_dim) * sizeof(__nv_bfloat16) + sizeof(int));
             }
@@ -822,8 +839,10 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         ht_plan.want_bytes = size_t(cut.chunks) * ht_plan.chunk_bytes;
     }
     if (any_partial && ht_plan.elastic_chunks >= host_tier_min_viable_chunks && ht_plan.elastic_chunks > 0) {
+        ht_plan.vram_overhead = nemochonk_unified_overhead(ht_plan.vram_overhead, unified_tier_b, ht_plan.want_bytes);
+        host_tier_vram_overhead_b = ht_plan.vram_overhead;
         planned_exp += ht_plan.vram_overhead;
-        host_tier_reserve_b = ht_plan.reserve_bytes;
+        host_tier_reserve_b = unified_memory ? std::max(ht_plan.reserve_bytes, kNemoChonkUnifiedSystemFloor) : ht_plan.reserve_bytes;
         host_tier_target_chunks = ht_plan.elastic_chunks;
 
         // On multi-GPU single-host partial-RAM splits, size HostExpertTier chunk metadata with +50%
@@ -1082,7 +1101,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             missing_b += tier_block_bytes[mi] * miss;
         }
     }
-    if (!coherent)
+    if (!coherent || unified)
         std::fprintf(stderr, "nemochonk: blocks %d..%d, %s\n", lo, hi - 1,
                      nemochonk_ram_line(host_tier ? size_t(host_tier_target_chunks) * host_tier->chunk_bytes() : 0u, missing_b).c_str());
     return planned_exp;

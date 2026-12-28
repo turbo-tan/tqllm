@@ -928,4 +928,45 @@ void FlashNextEngine::ledger(const char * at) const {
     }
 }
 
+void FlashNextEngine::drain_idle() {
+    const auto lk = ep_lock();
+    if (banks_lent()) return_device_memory();
+    if (f_.cp->run.split) return;
+    if (f_.tier) { (void) attach_idle_tier(1); return; }
+    if (!f_.cache || !f_.cache->refill_queued()) return;
+    const auto pol = select_refill_policy(false, f_.cp->run.unified_memory, false, tqllm::has_mma_m16n8(),
+                                          f_.slots, f_.cp->run.small_card);
+    if (!pol.drain_on_done) return;
+    while (f_.cache->drip_refill(SIZE_MAX / 4) == 0 && f_.cache->refill_queued()) {}
+}
+
+bool FlashNextEngine::prefill_ahead(int s, const std::vector<uint32_t> & prefix) {
+    if (!turns() || slots_.size() != 1 || s != 0 || f_.cp->run.split || f_.cp->run.experts) return false;
+    const auto lk = ep_lock();
+    auto & sl = slots_[0];
+    if (!sl.model_ || sl.serving_ || !sl.done_ || sl.snap_ <= 0 || !sl.imgs_.empty()) return false;
+    if (!tqllm::flashnext::allow_idle_prefill(tqllm::device_free_bytes())) return false;
+    std::vector<uint32_t> p = prefix; p.push_back(f_.cp->run.im_start);  // the next message's start: the state is kept there
+    const int P0 = reusable_prefix(sl.seq_, sl.snap_, p);
+    if (!P0 || int(p.size()) < P0 + 3 || p.size() + 1 + 16 > slot_context()) return false;
+    cur_ = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<int> old_seq = sl.seq_; const int old_snap = sl.snap_;
+    auto hook = std::move(first_token_hook_); first_token_hook_ = nullptr;
+    sl.stash_ = true;
+    try { spec_begin(p, 1, 0); }
+    catch (const std::exception & e) {
+        std::fprintf(stderr, "tqllm: idle prefill of the returned answer failed: %s\n", e.what());  // spec_begin cleaned up (abort_prefill)
+        sl.stash_ = false; sl.done_ = true; sl.serving_ = false; sl.model_.reset(); sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
+        first_token_hook_ = std::move(hook); ep_note_state(); return false;
+    }
+    first_token_hook_ = std::move(hook);
+    S().done_ = true; S().serving_ = false; S().last_used_ = ++use_clock_; ep_note_state();
+    if (sl.stash_ || sl.alt_state_.empty()) { sl.stash_ = false; sl.drop_alt(); }  // no new snapshot was taken
+    else { sl.alt_seq_ = old_seq; sl.alt_snap_ = old_snap; }
+    std::fprintf(stderr, "tqllm: prefilled the returned answer while idle: %zu tokens in %.2f s (kept at %d)\n", p.size() - size_t(P0),
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), sl.snap_);
+    return true;
+}
+
 }  // namespace tqllm::flashnext
