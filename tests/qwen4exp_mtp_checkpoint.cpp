@@ -903,7 +903,7 @@ void fp8_plan_lifecycle_test() {
         check(freed_hi > 0 && !cp.fp8_ && !cp.fp8_tmp_ && cp.head_fp8_ != nullptr,
               "release_fp8_if_needed drops fp8_+fp8_tmp_ while keeping head_fp8_ when free >= keep_b");
         cp.run.tune.reserve_set = true;
-        cp.run.tune.reserve_mb = 100000;  // force keep_b > free_bytes
+        cp.run.tune.reserve_mb = 1 << 24;  // 16 TiB: more than any machine has free (a 128 GB GB10 had more than 100,000 MiB)
         const size_t freed_lo = cp.release_fp8_if_needed(false);
         check(freed_lo > 0 && !cp.head_fp8_,
               "release_fp8_if_needed drops head_fp8_ when free < keep_b");
