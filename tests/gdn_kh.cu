@@ -93,13 +93,15 @@ int main() {
         cudaFree(dx); cudaFree(da); cudaFree(db); cudaFree(dn); cudaFree(dw); cudaFree(ds); cudaFree(dnext); cudaFree(dy);
     }
     }
-    {   // a residual above the largest FP16 value: the last token flips a state of 40000 (update -80000)
+    // values outside the FP16 range: the last token flips the state (update -2v); 40000: only the update overflows, 100000: the
+    // state too, 1e-9: both would round to 0
+    for (float big : {40000.f, 100000.f, 1e-9f}) {
         const int vh = 32, n = 256, channels = (2 * kh + vh) * dim; const size_t ns = size_t(vh) * dim * dim, no = size_t(n) * vh * dim;
         std::vector<float> x(size_t(n) * channels), a(size_t(n) * vh, -30.f), b(size_t(n) * vh, 30.f), neg(vh, -1.f), bias(vh), st(ns);
         for (int t = n - 2; t < n; ++t) {
             float * r = &x[size_t(t) * channels];
             for (int h = 0; h < kh; ++h) { r[h * dim] = 1.f; r[(kh + h) * dim] = t == n - 2 ? 1.f : -1.f; }
-            for (int h = 0; h < vh; ++h) r[(2 * kh + h) * dim] = 40000.f;
+            for (int h = 0; h < vh; ++h) r[(2 * kh + h) * dim] = big;
         }
         auto up = [](const std::vector<float> & v) { float * p; cudaMalloc(&p, v.size() * 4); cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice); return p; };
         float * dx = up(x), * da = up(a), * db = up(b), * dn = up(neg), * dw = up(bias), * ds = up(st), * dnext = up(st), * dy; cudaMalloc(&dy, no * 4);
@@ -109,8 +111,8 @@ int main() {
             tqllm_cuda::fn_gdn(dx, da, db, dn, dw, ds, dnext, dy, kh, vh, dim, n, eps, nullptr, false, false, fast != 0);
             cudaMemcpy(y[fast].data(), dy, no * 4, cudaMemcpyDeviceToHost); cudaMemcpy(nx[fast].data(), dnext, ns * 4, cudaMemcpyDeviceToHost);
         }
-        const float eo = rel(y[0], y[1]), en = rel(nx[0], nx[1]); ok = ok && eo < 2e-3f && en < 2e-3f && nx[0][0] < -39000.f;
-        std::printf("GDN large update: state %.0f, max rel err out %.2e, state %.2e\n", nx[1][0], eo, en);
+        const float eo = rel(y[0], y[1]), en = rel(nx[0], nx[1]); ok = ok && eo < 2e-3f && en < 2e-3f && nx[0][0] < -.97f * big;
+        std::printf("GDN value %g: state %g, max rel err out %.2e, state %.2e\n", big, nx[1][0], eo, en);
         for (float * p : {dx, da, db, dn, dw, ds, dnext, dy}) cudaFree(p);
     }
     std::printf(ok ? "GDN_KH PASS\n" : "GDN_KH FAIL\n");

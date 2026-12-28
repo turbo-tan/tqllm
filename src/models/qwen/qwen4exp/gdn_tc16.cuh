@@ -2,12 +2,15 @@
 // decay and S0 the state before it: e = T (b V - b g (K S0^T)), o = g (Q S0^T) + M e, S = g_C S0 + sum_j (g_C / g_j) e_j k_j^T.
 // T and M depend on q, k and the gates only, so gdn_tc16_coef_k makes CE = (g_C / g_t) T and CO = M T for every chunk in
 // parallel; gdn_tc16_scan_k walks the chunks with two small GEMMs each. The state stays FP32 (accumulators); its FP16 copy
-// only feeds the product with K and Q, so rounding does not add up over the prompt.
+// only feeds the product with K and Q, so rounding does not add up over the prompt. State and update rows are scaled to the
+// FP16 range row by row.
 #pragma once
 namespace gdntc {
 constexpr int C = 16, S = 128, VS = 32;
-constexpr float ER = 16.f;  // the update is packed as e / ER: a residual can be a multiple of the largest FP16 state value
-struct Coef { float ce[C][C], co[C][C], b[C], bg[C], g[C], gc, pad[3]; };  // 16-byte multiple
+// FP16 image scale of a row whose largest magnitude is m: the largest value lands on 32768, so no finite row overflows
+__device__ __forceinline__ float row_scale(float m) { return fmaxf(m, 1e-30f) * (1.f / 32768.f); }
+struct Coef { float ce[C][C], co[C][C], b[C], bg[C], g[C], gc, pad[3]; };
+static_assert(sizeof(Coef) % 16 == 0, "copied in 16-byte pieces");
 __device__ __forceinline__ void mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -106,20 +109,33 @@ __global__ void __launch_bounds__(128) gdn_tc16_scan_k(const float * __restrict_
     __shared__ __align__(16) __half KQ[2][2 * C][S], KT[2][S][C], SH[VS][S + 8], ES[VS][C];
     __shared__ __align__(16) float V[2][C][VS], PQ[VS][2 * C];
     __shared__ __align__(16) Coef cs[2];
+    __shared__ float smax[2][VS], emax[4][VS];  // largest state / update magnitude of a row, by the warps that hold parts of it
     const int head = blockIdx.x, v0 = blockIdx.y * VS, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, tg = (lane & 3) * 2;
     const int key = gdn_key_head(head, kh, vh, grouped), vr = (w & 1) * 16 + g, kb = (w >> 1) * 64;
     const int64_t channels = int64_t(2 * kh + vh) * S;
-    float st[8][4];
+    float st[8][4], ss[2];  // ss: the FP16 scales of state rows vr and vr + 8
 #pragma unroll
     for (int i = 0; i < 8; ++i)
 #pragma unroll
         for (int e = 0; e < 4; ++e)
             st[i][e] = gdn_ld(state, (int64_t(head) * S + v0 + vr + (e >> 1) * 8) * S + kb + i * 8 + tg + (e & 1), state_f16);
     auto put_state = [&] {
+        float m[2] = {};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { m[0] = fmaxf(m[0], fmaxf(fabsf(st[i][0]), fabsf(st[i][1]))); m[1] = fmaxf(m[1], fmaxf(fabsf(st[i][2]), fabsf(st[i][3]))); }
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {  // the 4 lanes of a row
+            m[k] = fmaxf(m[k], __shfl_xor_sync(0xffffffffu, m[k], 1)); m[k] = fmaxf(m[k], __shfl_xor_sync(0xffffffffu, m[k], 2));
+            if (!(lane & 3)) smax[w >> 1][vr + k * 8] = m[k];
+        }
+        __syncthreads();  // also: every thread is done reading this chunk's buffers before the next pass stages into them
+        float inv[2];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) { ss[k] = row_scale(fmaxf(smax[0][vr + k * 8], smax[1][vr + k * 8])); inv[k] = 1.f / ss[k]; }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            *reinterpret_cast<uint32_t *>(&SH[vr][kb + i * 8 + tg]) = pack(st[i][0], st[i][1]);
-            *reinterpret_cast<uint32_t *>(&SH[vr + 8][kb + i * 8 + tg]) = pack(st[i][2], st[i][3]);
+            *reinterpret_cast<uint32_t *>(&SH[vr][kb + i * 8 + tg]) = pack(st[i][0] * inv[0], st[i][1] * inv[0]);
+            *reinterpret_cast<uint32_t *>(&SH[vr + 8][kb + i * 8 + tg]) = pack(st[i][2] * inv[1], st[i][3] * inv[1]);
         }
     };
     auto stage = [&](int c) {
@@ -155,7 +171,7 @@ __global__ void __launch_bounds__(128) gdn_tc16_scan_k(const float * __restrict_
             }
 #pragma unroll
             for (int i = 0; i < 2; ++i) { const int x = (w >> 1) * 16 + i * 8 + tg;
-                *reinterpret_cast<float2 *>(&PQ[vr][x]) = make_float2(d[i][0], d[i][1]); *reinterpret_cast<float2 *>(&PQ[vr + 8][x]) = make_float2(d[i][2], d[i][3]); } }
+                *reinterpret_cast<float2 *>(&PQ[vr][x]) = make_float2(d[i][0] * ss[0], d[i][1] * ss[0]); *reinterpret_cast<float2 *>(&PQ[vr + 8][x]) = make_float2(d[i][2] * ss[1], d[i][3] * ss[1]); } }
         __syncthreads();
         {   const int v = tid & 31, tq = (tid >> 5) * 4; float e[4] = {}, o[4];
 #pragma unroll
@@ -166,20 +182,24 @@ __global__ void __launch_bounds__(128) gdn_tc16_scan_k(const float * __restrict_
 #pragma unroll
                 for (int i = 0; i < 4; ++i) { e[i] = fmaf(q.ce[tq + i][j], r, e[i]); o[i] = fmaf(q.co[tq + i][j], r, o[i]); }
             }
-            *reinterpret_cast<uint32_t *>(&ES[v][tq]) = pack(e[0] / ER, e[1] / ER); *reinterpret_cast<uint32_t *>(&ES[v][tq + 2]) = pack(e[2] / ER, e[3] / ER);
+            emax[tid >> 5][v] = fmaxf(fmaxf(fabsf(e[0]), fabsf(e[1])), fmaxf(fabsf(e[2]), fabsf(e[3])));
+            __syncthreads();
+            const float inv = 1.f / row_scale(fmaxf(fmaxf(emax[0][v], emax[1][v]), fmaxf(emax[2][v], emax[3][v])));
+            *reinterpret_cast<uint32_t *>(&ES[v][tq]) = pack(e[0] * inv, e[1] * inv); *reinterpret_cast<uint32_t *>(&ES[v][tq + 2]) = pack(e[2] * inv, e[3] * inv);
 #pragma unroll
             for (int i = 0; i < 4; ++i) if (tq + i < cn) out[((int64_t(c) * C + tq + i) * vh + head) * S + v0 + v] = o[i]; }
         __syncthreads();
-        {   uint32_t a[4]; const float gc = q.gc;
+        {   uint32_t a[4]; const float gc = q.gc; float es[2];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) { const int r = vr + k * 8; es[k] = row_scale(fmaxf(fmaxf(emax[0][r], emax[1][r]), fmaxf(emax[2][r], emax[3][r]))); }
             a[0] = *reinterpret_cast<const uint32_t *>(&ES[vr][tg]); a[1] = *reinterpret_cast<const uint32_t *>(&ES[vr + 8][tg]);
             a[2] = *reinterpret_cast<const uint32_t *>(&ES[vr][8 + tg]); a[3] = *reinterpret_cast<const uint32_t *>(&ES[vr + 8][8 + tg]);
 #pragma unroll
             for (int i = 0; i < 8; ++i) { const __half * r = &KT[b][kb + i * 8 + g][tg]; float d[4] = {};
                 mma(d, a, *reinterpret_cast<const uint32_t *>(r), *reinterpret_cast<const uint32_t *>(r + 8));
 #pragma unroll
-                for (int x = 0; x < 4; ++x) st[i][x] = fmaf(d[x], ER, st[i][x] * gc); } }
+                for (int x = 0; x < 4; ++x) st[i][x] = fmaf(d[x], es[x >> 1], st[i][x] * gc); } }
         put_state();
-        __syncthreads();  // the next pass stages into this chunk's buffers: every thread is done reading them
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i)

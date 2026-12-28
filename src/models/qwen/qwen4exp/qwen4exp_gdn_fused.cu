@@ -841,7 +841,7 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
             fn_gdn_prep_gates4_k<<<dim3(unsigned((n + 3) / 4), unsigned(kh)), dim3(32, 4), 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, n, eps);
         else
             fn_gdn_prep_gates_k<<<dim3(n, kh), 32, 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, eps);
-        if (fast && sm80 && n >= 256 && dim == 128 && vh == 2 * kh) {
+        if (fast && sm80 && n >= 256 && (n + gdntc::C - 1) / gdntc::C <= 65535 && dim == 128 && vh == 2 * kh) {
             // the key-head kernel waits on every token: a wide card (188 SMs, 128 blocks) is not faster than a small one
             const int chunks = (n + gdntc::C - 1) / gdntc::C; const size_t nk = size_t(kh) * chunks, half_k = nk * 3 * gdntc::C * gdntc::S;
             float * wb = gdn_ws_acquire(g_gdn_ws.wbuf, half_k / 2 + size_t(vh) * chunks * sizeof(gdntc::Coef) / 4, s);
