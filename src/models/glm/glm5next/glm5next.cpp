@@ -59,21 +59,7 @@ void ck(cudaError_t e) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("glm5next: ") + cudaGetErrorString(e));
 }
 
-struct Buf {
-    void * p = nullptr;
-    size_t bytes = 0;  // what the allocation holds, so a buffer can grow in place
-    Buf() = default;
-    explicit Buf(size_t n) : bytes(n) { if (bytes) ck(tqllm_cuda::dev_malloc(&p, bytes)); }
-    ~Buf() { if (p) tqllm_cuda::dev_free(p); }
-    Buf(Buf && o) noexcept : p(std::exchange(o.p, nullptr)), bytes(std::exchange(o.bytes, 0)) {}
-    Buf & operator=(Buf && o) noexcept {
-        if (this != &o) { if (p) tqllm_cuda::dev_free(p); p = std::exchange(o.p, nullptr); bytes = std::exchange(o.bytes, 0); }
-        return *this;
-    }
-    Buf(const Buf &) = delete;
-    Buf & operator=(const Buf &) = delete;
-    template <class T> T * as() const { return static_cast<T *>(p); }
-};
+using Buf = tqllm_cuda::DevBuf;  // bytes: what the allocation holds, so a buffer can grow in place
 
 // A matrix: a weight-format Mat, or FP32 rows for tensors no format loads.
 struct M {
