@@ -1500,7 +1500,7 @@ public:
         const auto * f = weight_format(type);
         return f && f->has_a8();
     }
-    // Fused gate + up + SwiGLU for two resident Q8_0 (I8H) projections (1..8 tokens).
+    // Fused gate + up + SwiGLU for two resident Q8_0 (I8H) projections (1..16 single-seq tokens, batched up to 64).
     static int batch_fp8_min() { return 65; }
     bool batch_fp8_active(int tokens) const {
         return !run.exact_strict && rt.block_seqs > 1 && batch_fp8_min() > 0 && tokens >= batch_fp8_min();
@@ -1515,7 +1515,7 @@ public:
                             float * out, __half * out_h, int cols, int rows, int tokens) const {
         if (!resident || exact_f32() || cpu_q8_projection || !decode_mma_tokens_ok(tokens) || batch_fp8_active(tokens) || cols % 64) return false;
         const bool use_mma = tqllm::flashnext::i8h_use_mma(
-            run.exact, tqllm::has_mma_m16n8(), rows > 1024 || cols > 2048, (rows >= 256 && cols >= 2048) ? tokens : 0, 8);
+            run.exact, tqllm::has_mma_m16n8(), rows > 1024 || cols > 2048, (rows >= 256 && cols >= 2048) ? tokens : 0);
         const auto & tg = file(gate_name).file().tensors.at(gate_name);
         const auto & tu = file(up_name).file().tensors.at(up_name);
         if (tg.type != GGML_Q8_0 || tu.type != GGML_Q8_0) return false;

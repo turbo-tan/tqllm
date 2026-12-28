@@ -872,8 +872,12 @@ inline bool kv_host_on(const char * env, bool vmm, bool unified) {
 // hot experts and a skipped expert is read anyway for another row, so the step time is the same for R 8-10 (2x 3090 32K:
 // 22.0-22.6 ms) and only quality moves: KLD vs exact 0.066 (R 8) / 0.043 (9) / 0.025 (10). (11-19: KLD 0.022 and decode
 // +21-30 % on one 3090 were for the old non-resident-only block rule, which was not deterministic.)
+// Never drop a routed expert when topk <= kTailSkipRank (e.g. topk = 8 has no 9th/10th tail to skip).
 constexpr int kTailSkipRank = 8, kTailSkipRankSplit = 10;
-inline int tail_skip_rank(bool exact, bool split = false) { return exact ? 0 : split ? kTailSkipRankSplit : kTailSkipRank; }
+inline int tail_skip_rank(bool exact, bool split = false, int topk = 0) {
+    const int r = split ? kTailSkipRankSplit : kTailSkipRank;
+    return (exact || (topk > 0 && (topk <= kTailSkipRank || topk < r))) ? 0 : r;
+}
 // A skipped assignment (weight 0) never becomes a CPU miss pool column: its output is multiplied by 0, and its target, the
 // token's first choice, is already the token's own column when it is missed (a second column of the same (token, expert)
 // is wasted work, and n rows x topk duplicates overflow the pool job's 64 columns). When that target goes to the CPU the
@@ -1290,11 +1294,11 @@ inline int small_card_mtp_slots(bool mma, int experts, int trunk_type) {
     if (mma || experts > 256) return 64;
     return (trunk_type == 30 || trunk_type == 1 || trunk_type == 8) ? std::min(experts, 144) : experts;
 }
-// Resident Q8_0 (I8H) gate+up/split projection kernel: the mma kernel where the caller picked it, the Volta kernel
-// below sm_80 across all batch widths (on sm_80+ small matrices it misroutes UD-IQ4_XS), else the fast split-K matvec.
+// Resident Q8_0 (I8H) gate+up/split projection kernel: keep one path across n = 1..16 (Fast for !big_shape) so
+// 16-row speculative verify blocks match n = 1 decode, and allow MMA for 17..32 (max_fast_tok = 32) when !exact.
 enum class I8hKernel { Mma, Volta, Fast };
-inline bool i8h_use_mma(bool exact, bool has_mma, bool big_shape, int tokens, int max_fast_tok = 8) {
-    return has_mma && (big_shape || (!exact && tokens >= 4 && tokens <= max_fast_tok));
+inline bool i8h_use_mma(bool exact, bool has_mma, bool big_shape, int tokens, int max_fast_tok = 32) {
+    return has_mma && (big_shape || (!exact && tokens > 16 && tokens <= max_fast_tok));
 }
 inline I8hKernel i8h_kernel(bool use_mma, bool has_mma, int tokens, int cols) {
     if (use_mma) return I8hKernel::Mma;
