@@ -505,6 +505,8 @@ function render(data) {
         button.setAttribute('aria-pressed', String(r.id === (focusedId ?? latest?.id)));
         button.addEventListener('click', () => {
           if (document.body.dataset.connection !== 'live') return;
+          // a button held over a redraw can name a request that is gone, or one of an earlier server
+          if (instance !== data.instance_id || !currentRows.some(row => row.id === r.id)) return;
           focusedId = focusedId === r.id ? null : r.id; requestLens();
           for (const b of $('requests').querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.textContent === String(focusedId ?? currentRows.at(-1)?.id)));
         });

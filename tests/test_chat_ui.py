@@ -3,6 +3,7 @@
 python tests/test_chat_ui.py --binary build-cpu/test-monitor --output /tmp/tqchat-art
 """
 import argparse
+import faulthandler
 import json
 import os
 import re
@@ -197,6 +198,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    faulthandler.dump_traceback_later(480, exit=True)  # a hang (page.evaluate has no timeout) names its line
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     results = []

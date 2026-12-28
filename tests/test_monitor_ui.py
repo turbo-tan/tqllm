@@ -5,6 +5,7 @@ Requires: pip install playwright; playwright install chromium firefox webkit
 No application API is mocked. No model or GPU job is started.
 """
 import argparse
+import faulthandler
 import json
 import os
 from pathlib import Path
@@ -85,6 +86,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    faulthandler.dump_traceback_later(480, exit=True)  # a hang (page.evaluate has no timeout) names its line
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     results = []
@@ -188,10 +190,24 @@ def main():
                 held = page.locator('#requests .request-select').nth(2)
                 held.hover()
                 page.mouse.down()
-                page.wait_for_timeout(1300)
+                page.wait_for_function('prev => lastSuccess > prev', arg=page.evaluate('lastSuccess'))
                 page.mouse.up()
                 expect(page.locator('#comparison')).to_contain_text('Different token counts')
                 expect(page.locator('#lensNote')).to_contain_text('not isolated GPU time')
+                # A button held over a redraw may name a request that is gone, or one of an earlier server: its click does nothing.
+                stale = page.evaluate("""async()=>{
+                    const live=await (await fetch('/api/monitor/v1/snapshot',{headers:{Authorization:'Bearer browser-test-key'}})).json();
+                    const held=[...document.querySelectorAll('#requests .request-select')].at(-1), id=Number(held.textContent), before=focusedId, pinned=pinnedRequest;
+                    const known=live.requests.some(r=>r.id===id);
+                    render({...live,requests:live.requests.filter(r=>r.id!==id)});
+                    held.click(); const evicted=focusedId;
+                    render({...live,instance_id:live.instance_id+'-next'});
+                    held.click(); const other=focusedId;
+                    render(live); focusedId=before; pinnedRequest=pinned; requestLens();
+                    return {id,known,before,evicted,other};
+                }""")
+                assert stale['known'] and stale['before'] not in (None, stale['id']), stale
+                assert stale['evicted'] == stale['before'] and stale['other'] is None, stale
                 page.locator('#followLatest').click()
                 expect(page.locator('#lensPhase')).to_contain_text('following latest')
                 expect(page.locator('#pinRequest')).to_be_disabled()
