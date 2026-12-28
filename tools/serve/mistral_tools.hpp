@@ -48,9 +48,10 @@ struct MistralToolParse {
 // Parse Mistral [TOOL_CALLS]<name>[ARGS]<json> tool calls from `output` (past any `think_close` token when `has_thinking`).
 // `ended`: the model ended the reply itself. A call is then finished, as is one with another call behind it; a finished call
 // always reaches the client, arguments that are not a JSON object as written: the client reports the error and the model
-// can correct itself. Only the last call of a reply that was cut is left out (truncated).
+// can correct itself. A call cut by the token limit (`!finished && !stop_hit`) does not run (`truncated = true`) and keeps
+// its raw cut segment in `prose`; a call cut by a client stop string strips the cut segment (`stop_hit = true`).
 // Always sets `has_marker = true` whenever [TOOL_CALLS] appears in the answer span so callers never fall back to
-// XML/Qwen tool parsers or leak stripped tool syntax into prose.
+// XML/Qwen tool parsers.
 inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokenizer, const std::vector<uint32_t> & output,
                                                  bool has_thinking, const std::string & think_close,
                                                  const std::vector<std::string> & stops, bool ended) {
@@ -78,6 +79,14 @@ inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokeni
         return out;
     }
 
+    auto append_cut = [&](const std::string & raw) {
+        const std::string cut_text = mistral_trim(raw);
+        if (cut_text.empty()) return;
+        prose = mistral_trim(prose);
+        if (!prose.empty()) prose += '\n';
+        prose += cut_text;
+    };
+
     auto cur = first_tc;
     while (cur != output.end()) {
         auto seg_begin = cur + 1;
@@ -88,8 +97,10 @@ inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokeni
         if (args_pos == next_tc) {  // no [ARGS]: not a call, its text stays in the answer
             const std::string seg_text = tokenizer.decode({seg_begin, next_tc});
             if (mistral_find_earliest_stop(seg_text, stops) != std::string::npos) out.stop_hit = true;
-            else if (!finished) out.truncated = true;
-            else {
+            else if (!finished) {
+                out.truncated = true;
+                append_cut(seg_text);
+            } else {
                 prose += seg_text;
                 cur = next_tc;
                 continue;
@@ -105,8 +116,10 @@ inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokeni
         if (name.empty()) {  // a call of nothing: text as well
             const std::string seg_text = tokenizer.decode({args_pos + 1, next_tc});
             if (mistral_find_earliest_stop(seg_text, stops) != std::string::npos) out.stop_hit = true;
-            else if (!finished) out.truncated = true;
-            else {
+            else if (!finished) {
+                out.truncated = true;
+                append_cut(seg_text);
+            } else {
                 prose += seg_text;
                 cur = next_tc;
                 continue;
@@ -126,6 +139,7 @@ inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokeni
             if (stop_in_seg) break;
             if (!finished) {
                 out.truncated = true;
+                append_cut(name_raw + args_raw);
                 break;
             }
             if (args.empty()) args = "{}";

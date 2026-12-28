@@ -14,9 +14,9 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
-#include <numeric>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -98,7 +98,7 @@ public:
     // Fast IEEE-754 FP16 (uint16_t) -> FP32 row conversion (uses F16C when available).
     static void f16_to_f32(const uint16_t * src, float * dst, size_t count);
 
-    HostTierCpuExec(int hidden, int ff, int threads);
+    HostTierCpuExec(int hidden, int ff, int threads, int pin_offset = 0);
     ~HostTierCpuExec() noexcept;
     HostTierCpuExec(const HostTierCpuExec &) = delete;
     HostTierCpuExec & operator=(const HostTierCpuExec &) = delete;
@@ -106,6 +106,7 @@ public:
     int hidden() const { return H_; }
     int ff() const { return F_; }
     int threads() const { return threads_; }
+    const std::vector<int> & pin_cpus() const noexcept { return pin_cpus_; }
 
     // Execute `asgs[0..n_asg-1]` synchronously on the persistent worker pool (calling thread participates as worker 0).
     // Non-reentrant: concurrent run() calls on the same instance are not supported (shared mutable scratch buffers).
@@ -456,17 +457,6 @@ inline std::vector<int> host_tier_select_prefill_cpu_experts(
     return picked;
 }
 
-// Choose Stage 1+2 X3 N-band chunk count `nc` so `b_ne * nc` is an exact multiple of `eff_threads` and
-// floor(f_blks / nc) >= 3 (returns 0 for K-slice fallback). Exact divisors of `f_blks` are picked automatically;
-// when `f_blks % nc != 0`, band sizes differ by at most one 128-row block.
-inline int host_tier_x3_nband_chunks(int f_blks, int b_ne, int eff_threads, bool hetero) noexcept {
-    if (f_blks < 3 || b_ne <= 0 || eff_threads <= 1) return 0;
-    const int g = std::gcd(b_ne, eff_threads);
-    int nc = eff_threads / g;
-    if (hetero && b_ne > 1 && b_ne == g && nc <= f_blks / 6) nc *= 2;  // 2 waves when b_ne * nc == eff_threads
-    return (nc <= f_blks / 3) ? nc : 0;
-}
-
 // Exact integer relative cost of one X3 matrix pass at `nt` tokens (matches 0.72/pass + 0.14/tok).
 inline int64_t host_tier_x3_tok_weight(int nt) noexcept {
     const int64_t n = std::max(1, nt);
@@ -497,7 +487,7 @@ struct HostTierX3KSlicePlan {
 // expert counts (e.g. ne=3,5,6,7,9,10 on 16 cores) and balances heterogeneous multi-token verify batches.
 inline HostTierX3KSlicePlan host_tier_x3_plan_kslices(
     int n_units, int min_unit, const int * mat_nts, int n_mats,
-    int eff_threads, int max_kslice = 64) {
+    int eff_threads, int max_kslice = 64, double slice_overhead = 0.045) {
     HostTierX3KSlicePlan plan;
     if (n_mats <= 0 || !mat_nts || n_units <= 0) return plan;
     const int eff_min = std::max(1, min_unit);
@@ -513,7 +503,7 @@ inline HostTierX3KSlicePlan host_tier_x3_plan_kslices(
 
     std::vector<int> best_ns(static_cast<size_t>(n_mats), 1);
     if (th > 1 && max_ns > 1) {
-        constexpr double kSliceOverhead = 0.045;
+        const double kSliceOverhead = std::max(0.0, slice_overhead);
         std::vector<int> cand_ns(static_cast<size_t>(n_mats), 1);
         std::vector<int64_t> sw;
         std::vector<int64_t> loads(static_cast<size_t>(th), 0);

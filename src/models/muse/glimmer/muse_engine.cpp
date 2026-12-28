@@ -52,15 +52,15 @@ size_t alloc_kv_plane(int bits, size_t pos_cap, size_t n_head_kv, size_t kd, Buf
     if (bits == 8) {
         plane = Buf(pos_cap * n_head_kv * 128u);
         scales = Buf(pos_cap * n_head_kv * 8u);
-        return plane.n + scales.n;
+        return plane.bytes + scales.bytes;
     }
     if (bits == 4) {
         plane = Buf(pos_cap * n_head_kv * 64u);
         scales = Buf(pos_cap * n_head_kv * 8u);
-        return plane.n + scales.n;
+        return plane.bytes + scales.bytes;
     }
     plane = Buf(pos_cap * kd * 2u);
-    return plane.n;
+    return plane.bytes;
 }
 
 }  // namespace
@@ -440,14 +440,14 @@ Buf MuseEngine::upload_norm(const GgufFile & f, const std::string & name) {
     }
     if (t.type == GGML_F32) {
         Buf b(n * sizeof(float));
-        ck(cudaMemcpyAsync(b.p, raw.data(), b.n, cudaMemcpyHostToDevice, cur().stream));
+        ck(cudaMemcpyAsync(b.p, raw.data(), b.bytes, cudaMemcpyHostToDevice, cur().stream));
         ck(cudaStreamSynchronize(cur().stream));
         return b;
     }
     std::vector<float> fl(n);
     dequantize_host(t.type, raw.data(), fl.data(), int64_t(n));
     Buf b(n * sizeof(float));
-    ck(cudaMemcpyAsync(b.p, fl.data(), b.n, cudaMemcpyHostToDevice, cur().stream));
+    ck(cudaMemcpyAsync(b.p, fl.data(), b.bytes, cudaMemcpyHostToDevice, cur().stream));
     ck(cudaStreamSynchronize(cur().stream));
     return b;
 }
@@ -1063,7 +1063,7 @@ void MuseEngine::allocate() {
             const float zero = 0.0f;
             const int wm = (D.gemm_w_elems >= 65536u && max_in >= 256u && max_out >= 256u) ? 256 : 16;
             for (int tn : {32, 31, 16, 15}) {
-                if (size_t(tn) <= R && size_t(wm) * size_t(tn) * sizeof(float) <= D.gemm_c.n) {
+                if (size_t(tn) <= R && size_t(wm) * size_t(tn) * sizeof(float) <= D.gemm_c.bytes) {
                     cb(cublasGemmEx(D.blas, CUBLAS_OP_T, CUBLAS_OP_N, wm, tn, wm, &one,
                                     D.gemm_w.p, CUDA_R_16F, wm, D.xh.p, CUDA_R_16F, wm, &zero,
                                     D.gemm_c.p, CUDA_R_32F, wm, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -1230,7 +1230,7 @@ void MuseEngine::gemm_dequant_cublas(const Mat & m, const __half * xh, bf16 * ou
         ck(cudaMemsetAsync(D.xh.as<__half>() + size_t(n) * size_t(m.cols), 0,
                            size_t(n16_fp - n) * size_t(m.cols) * sizeof(__half), D.stream));
     }
-    const size_t c_floats = D.gemm_c.n / sizeof(float);
+    const size_t c_floats = D.gemm_c.bytes / sizeof(float);
     const int c_step = std::max(1, int(c_floats / size_t(m.rows)));
     const size_t full = size_t(m.rows) * size_t(m.cols);
     if (full <= D.gemm_w_elems) {
@@ -1294,9 +1294,9 @@ void MuseEngine::load_step_kernels() {
     std::set<std::tuple<uint32_t, uint32_t, int, int>> seen;
     const auto load = [&](const Mat & m) {
         if (!m.p || !m.fmt || !seen.emplace(m.type, m.layout, m.rows, m.cols).second) return;
-        const Buf & out = size_t(m.rows) * size_t(kMaxVerifyN) * sizeof(bf16) <= D.gate_up.n ? D.gate_up : D.qkvg;
+        const Buf & out = size_t(m.rows) * size_t(kMaxVerifyN) * sizeof(bf16) <= D.gate_up.bytes ? D.gate_up : D.qkvg;
         const int most = std::min(kMaxVerifyN, std::max(m.fmt->max_matvec_cols(), m.fmt->max_exact_cols()));
-        for (int n = 1; n <= most && size_t(m.rows) * size_t(n) * sizeof(bf16) <= out.n; ++n) m.fmt->matvec(m, D.xh.as<__half>(), out.as<bf16>(), n, D.stream);
+        for (int n = 1; n <= most && size_t(m.rows) * size_t(n) * sizeof(bf16) <= out.bytes; ++n) m.fmt->matvec(m, D.xh.as<__half>(), out.as<bf16>(), n, D.stream);
     };
     for (const auto & L : layer_)
         for (const Mat * m : {&L.qkvg, &L.q, &L.k, &L.v, &L.attn_gate, &L.o, &L.gate_up, &L.ffn_gate, &L.ffn_up, &L.ffn_down}) load(*m);
@@ -1446,7 +1446,7 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
     bf16 * gu = D.gate_up.as<bf16>();
     bf16 * mlp = D.mlp.as<bf16>();
     float * part = D.part.as<float>();
-    const size_t part_n = D.part.n / sizeof(float);
+    const size_t part_n = D.part.bytes / sizeof(float);
     const int * dp = D.dpos.as<int>();
 
     if (r == 0) {

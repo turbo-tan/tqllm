@@ -341,7 +341,9 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
     if (any_exp) {
         const uint64_t max_a = std::min(C * K, E * C);
         const uint64_t mt = (max_a + 31u) / 32u + E;
-        exp_extra = (max_a > 0u && mt > 0u) ? (16u + mt * 16u + max_a * 8u) : 0u;
+        exp_extra = (max_a > 0u && mt > 0u)
+                        ? (uint64_t(fitq::kV2GroupedCountsBytes) + mt * 16u + max_a * 8u)
+                        : 0u;
         exp_extra = std::max({exp_extra, flat_extra(F_exp, L), flat_extra(L, F_exp)});
         for (int l = 0; l < cfg.n_layer && size_t(l) < cfg.layers.size(); ++l) {
             if (!cfg.layers[size_t(l)].has_moe) continue;
@@ -890,27 +892,46 @@ inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
 }
 
 inline constexpr int kNemoChonkSuperPipelineMinTokens = 16384;
+inline constexpr int kNemoChonkSuperPipelineMaxPasses = 6;
+
+// Break-even token count where splitting a warm multi-GPU super-window into 2 pipelined passes beats 1 serial pass,
+// scaled by the cluster's minimum VRAM+HostTier expert coverage percentage:
+// - 100% (full RAM, 0% NVMe spill): PCIe-only fixed sweep cost breaks even at 8K tokens.
+// - 70..99% (high-coverage partial-RAM): light NVMe spill breaks even at 10K tokens (2 passes 10K..30K, 3 passes 31K+).
+// - 50..69% (moderate/tight partial-RAM): conservative 16K break-even.
+// - <50% (deep NVMe spill): 0 (disable optional pipeline splitting).
+inline constexpr int nemochonk_super_pipeline_min_tokens(int min_cov_pct) noexcept {
+    if (min_cov_pct >= 100) return 8192;
+    if (min_cov_pct >= 70) return 10240;
+    if (min_cov_pct >= 50) return kNemoChonkSuperPipelineMinTokens;
+    return 0;
+}
 
 // Plan balanced super-window pass widths covering `total` tokens, each <= `agreed_cap`:
 // - Single-chunk (`total <= chunk`): `{total}`.
-// - Unavoidable multi-pass (`total > agreed_cap`): `ceil(n_sub / max_sub)` chunk-aligned balanced passes
+// - Unavoidable multi-pass (`total > agreed_cap`): at least `ceil(n_sub / max_sub)` chunk-aligned balanced passes
 //   executed inside one super-window allocation (eliminates lopsided tails and inter-pass barriers on 2+ GPUs).
-// - Warm multi-GPU (`world_ranks >= 2 && all_warm && total >= pipeline_min_tokens`): splits single-pass windows
-//   into 2 balanced pipelined passes so Rank 0 Pass 1 overlaps Rank 1 Pass 0 across devices.
+// - Warm multi-GPU (`world_ranks >= 2 && all_warm && pipeline_min_tokens > 0`): picks the pipeline-optimal pass count
+//   P* minimizing `((P + R - 1) / P) * total + (P - 1) * (pipeline_min_tokens / 2)`, advancing from P to P + 1 while
+//   `2 * (world_ranks - 1) * total >= P * (P + 1) * pipeline_min_tokens` (capped at `kNemoChonkSuperPipelineMaxPasses`
+//   and preserving healthy per-pass widths).
 inline std::vector<int> nemochonk_plan_super_passes(int total, int chunk, int agreed_cap,
                                                     int world_ranks, bool all_warm,
                                                     int pipeline_min_tokens = kNemoChonkSuperPipelineMinTokens) {
     if (total <= 0 || chunk <= 0 || agreed_cap <= 0) return {};
     if (total <= chunk) return (agreed_cap >= total) ? std::vector<int>{total} : std::vector<int>{};
     if (agreed_cap <= chunk) return {};
-    const int n_sub = (total + chunk - 1) / chunk;
+    const int n_sub = 1 + (total - 1) / chunk;
     const int max_sub = std::max(1, agreed_cap / chunk);
-    int n_passes = 1;
-    if (total > agreed_cap) {
-        n_passes = std::max(2, (n_sub + max_sub - 1) / max_sub);
-    } else if (world_ranks >= 2 && all_warm && pipeline_min_tokens > 0 &&
-               total >= pipeline_min_tokens && n_sub >= 2) {
-        n_passes = 2;
+    int n_passes = (total > agreed_cap) ? std::max(2, 1 + (n_sub - 1) / max_sub) : 1;
+    if (world_ranks >= 2 && all_warm && pipeline_min_tokens > 0) {
+        constexpr int kMinPassTok = 2048;
+        const int min_pass_tok = std::max(chunk, std::min(kMinPassTok, pipeline_min_tokens / 2));
+        const int max_opt = std::min({kNemoChonkSuperPipelineMaxPasses, n_sub, std::max(1, total / min_pass_tok)});
+        const int64_t lhs = 2 * int64_t(world_ranks - 1) * int64_t(total);
+        for (int p = 1; p < max_opt && lhs >= int64_t(p) * (p + 1) * int64_t(pipeline_min_tokens); ++p) {
+            n_passes = std::max(n_passes, p + 1);
+        }
     }
     if (n_passes == 1) return {total};
     std::vector<int> passes;
@@ -923,7 +944,7 @@ inline std::vector<int> nemochonk_plan_super_passes(int total, int chunk, int ag
             passes.push_back(rem_tok);
             break;
         }
-        int take_sub = std::clamp((rem_sub + left_p - 1) / left_p, 1, max_sub);
+        int take_sub = std::clamp(1 + (rem_sub - 1) / left_p, 1, max_sub);
         int take_tok = take_sub * chunk;
         if (left_p == 2 && rem_tok - take_tok < chunk && take_sub > 1 &&
             int64_t(rem_tok - (take_sub - 1) * chunk) <= int64_t(agreed_cap)) {
@@ -933,7 +954,7 @@ inline std::vector<int> nemochonk_plan_super_passes(int total, int chunk, int ag
         take_tok = std::min(take_tok, rem_tok - (left_p - 1));
         passes.push_back(take_tok);
         rem_tok -= take_tok;
-        rem_sub = (rem_tok + chunk - 1) / chunk;
+        rem_sub = 1 + (rem_tok - 1) / chunk;
     }
     return passes;
 }
@@ -1213,6 +1234,35 @@ inline int nemochonk_tier_need_chunks(const std::vector<size_t> & block_bytes, c
         if (!missing) continue;
         if (per_chunk[l] <= 0) return std::numeric_limits<int>::max();
         need = std::max(need, (missing + size_t(per_chunk[l]) - 1) / size_t(per_chunk[l]));
+    }
+    return int(std::min(need, size_t(std::numeric_limits<int>::max())));
+}
+
+// Per-expert size-class overload: estimates missing experts in each class `k` from `layer_class_counts[l][k]`
+// scaled by each layer's VRAM deficit `max(0, n_expert - vram_slots[l])`, avoiding division of all-code missing
+// totals by the smallest sub-class rate.
+inline int nemochonk_tier_need_chunks(const std::vector<int> & per_class,
+                                      const std::vector<std::vector<int>> & layer_class_counts,
+                                      const std::vector<int> & vram_slots, int n_expert) {
+    if (n_expert <= 0) return 0;
+    const size_t nc = per_class.size();
+    std::vector<size_t> missing_cls(nc, 0u);
+    const size_t nl = std::min(layer_class_counts.size(), vram_slots.size());
+    for (size_t l = 0; l < nl; ++l) {
+        const int miss_l = std::max(0, n_expert - std::clamp(vram_slots[l], 0, n_expert));
+        if (miss_l == 0) continue;
+        const auto & row = layer_class_counts[l];
+        for (size_t k = 0; k < nc && k < row.size(); ++k) {
+            if (row[k] <= 0) continue;
+            const uint64_t m = (uint64_t(row[k]) * uint64_t(miss_l) + uint64_t(n_expert) - 1u) / uint64_t(n_expert);
+            missing_cls[k] += size_t(m);
+        }
+    }
+    size_t need = 0;
+    for (size_t k = 0; k < nc; ++k) {
+        if (!missing_cls[k]) continue;
+        if (per_class[k] <= 0) return std::numeric_limits<int>::max();
+        need = std::max(need, (missing_cls[k] + size_t(per_class[k]) - 1u) / size_t(per_class[k]));
     }
     return int(std::min(need, size_t(std::numeric_limits<int>::max())));
 }
@@ -1637,6 +1687,63 @@ inline std::vector<int> nemochonk_fair_cold_quotas(const std::vector<int> & laye
         if (!any) break;
     }
     return quotas;
+}
+
+// Fair cold-expert warming quotas when layers draw from overlapping per-expert size classes:
+// groups layers into connected components of shared classes and counts each distinct class's room once.
+inline std::vector<int> nemochonk_fair_cold_quotas_shared(const std::vector<int> & layer_cold_totals,
+                                                          const std::vector<std::vector<int>> & layer_class_ids,
+                                                          const std::vector<int> & class_rooms,
+                                                          int step = 32) {
+    const size_t n = layer_cold_totals.size();
+    const size_t nc = class_rooms.size();
+    if (n == 0 || layer_class_ids.size() != n || nc == 0 || step <= 0) return std::vector<int>(n, 0);
+    std::vector<int> parent(nc);
+    std::iota(parent.begin(), parent.end(), 0);
+    auto find_root = [&](int x) {
+        while (parent[size_t(x)] != x) x = parent[size_t(x)] = parent[size_t(parent[size_t(x)])];
+        return x;
+    };
+    auto unite = [&](int a, int b) {
+        a = find_root(a); b = find_root(b);
+        if (a != b) parent[size_t(b)] = a;
+    };
+    std::vector<uint8_t> cls_used(nc, 0u);
+    for (size_t mi = 0; mi < n; ++mi) {
+        if (layer_cold_totals[mi] <= 0) continue;
+        int first = -1;
+        for (int ci : layer_class_ids[mi]) {
+            if (ci < 0 || size_t(ci) >= nc) continue;
+            cls_used[size_t(ci)] = 1u;
+            if (first < 0) first = ci;
+            else unite(first, ci);
+        }
+    }
+    std::vector<int> root_to_comp(nc, -1);
+    std::vector<int64_t> comp_rooms64;
+    for (size_t ci = 0; ci < nc; ++ci) {
+        if (!cls_used[ci]) continue;
+        const int r = find_root(int(ci));
+        if (root_to_comp[size_t(r)] < 0) {
+            root_to_comp[size_t(r)] = int(comp_rooms64.size());
+            comp_rooms64.push_back(0);
+        }
+        comp_rooms64[size_t(root_to_comp[size_t(r)])] += std::max(0, class_rooms[ci]);
+    }
+    std::vector<int> comp_rooms(comp_rooms64.size(), 0);
+    for (size_t i = 0; i < comp_rooms64.size(); ++i)
+        comp_rooms[i] = int(std::min<int64_t>(comp_rooms64[i], int64_t(std::numeric_limits<int>::max())));
+    std::vector<int> layer_comp(n, -1);
+    for (size_t mi = 0; mi < n; ++mi) {
+        if (layer_cold_totals[mi] <= 0) continue;
+        for (int ci : layer_class_ids[mi]) {
+            if (ci >= 0 && size_t(ci) < nc && cls_used[size_t(ci)]) {
+                layer_comp[mi] = root_to_comp[size_t(find_root(ci))];
+                break;
+            }
+        }
+    }
+    return nemochonk_fair_cold_quotas(layer_cold_totals, layer_comp, comp_rooms, step);
 }
 
 // Prefix-invariant prefill split boundaries for multi-turn prompt caching:

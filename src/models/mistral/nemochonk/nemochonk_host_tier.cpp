@@ -8,6 +8,7 @@
 #include "device_free_cuda.hpp"
 #include "host_expert_tier_plan.hpp"
 #include "host_pinned_chunk_cuda.hpp"
+#include "host_tier_attach.hpp"
 #include "host_tier_speeds.hpp"
 #include "prefill_observer.hpp"
 #include "tp_comm.hpp"
@@ -59,36 +60,16 @@ bool host_tier_high_cap(size_t model_experts_b, size_t model_total_b) noexcept {
 
 }  // namespace
 
-char * NemoChonkCuda::alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp,
-                                            size_t avail_hint, size_t total_hint) noexcept {
-    return host_tier_chunks.alloc(chunk_idx, bytes, host_tier_reserve_b, allow_thp, avail_hint, total_hint);
-}
-
 void NemoChonkCuda::free_host_tier_chunk(int chunk_idx, char * ptr) noexcept {
     host_tier_chunks.free(chunk_idx, ptr);
 }
 
 int NemoChonkCuda::attach_host_tier_chunks(int max_add, size_t ram_floor, size_t vram_floor, bool allow_thp) {
     if (!host_tier || max_add <= 0) return 0;
-    const size_t chunk_b = host_tier->chunk_bytes();
-    const size_t total_b = host_ram_bytes();
-    int added = 0;
-    for (int k = 0; k < host_tier->chunks() && added < max_add; ++k) {
-        if (host_tier->attached(k)) continue;
-        const size_t avail_b = host_available_ram_bytes();
-        if (avail_b < chunk_b || avail_b - chunk_b < ram_floor) break;
-        if (vram_floor > 0 && device_free_bytes() <= vram_floor) break;
-        char * m = alloc_host_tier_chunk(k, chunk_b, allow_thp, avail_b, total_b);
-        if (!m) break;
-        try {
-            host_tier->attach(k, m);
-        } catch (...) {
-            free_host_tier_chunk(k, m);
-            throw;
-        }
-        ++added;
-    }
-    return added;
+    return host_tier_attach_chunks_loop(
+               *host_tier, host_tier_chunks, host_tier->chunks(), max_add,
+               ram_floor, vram_floor, host_tier_reserve_b, allow_thp)
+        .added;
 }
 
 void NemoChonkCuda::calibrate_cpu_lane_once() {
@@ -155,23 +136,8 @@ void NemoChonkCuda::detach_host_tier_from_bank(const char * what) {
 bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     const size_t chunk_b = host_tier->chunk_bytes();
     const int min_blocks = std::max(cfg.n_expert_used * 2, 32);
-    bool class_ok = attached >= host_tier_min_viable_chunks;
-    for (const auto & lw : local) {
-        if (!lw.has_moe || lw.float_experts[0].p) continue;
-        if (!host_tier->has_layer(lw.moe_idx) || host_tier->class_active_blocks(lw.moe_idx) < min_blocks) {
-            class_ok = false;
-            break;
-        }
-    }
-    if (class_ok && mtp.loaded && mtp.layer.has_moe && !mtp.layer.float_experts[0].p) {
-        if (!host_tier->has_layer(mtp.layer.moe_idx) || host_tier->class_active_blocks(mtp.layer.moe_idx) < min_blocks) {
-            class_ok = false;
-        }
-    }
-    if (!class_ok) {
-        for (int k = host_tier->chunks() - 1; k >= 0; --k) {
-            if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
-        }
+    if (attached < host_tier_min_viable_chunks || !host_tier->layers_viable(min_blocks)) {
+        host_tier_detach_all(*host_tier, host_tier_chunks);
         host_tier_partial_ram = false;
         host_tier_scan_bypass = false;
         host_tier_copy_back = false;
@@ -184,19 +150,8 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     }
 
     const size_t attached_bytes = size_t(attached) * chunk_b;
-    // Compare attached backing bytes against total/VRAM bytes expressed in the same tier-backing unit
-    // (when size-class coalescing pads smaller layers up to their pool's max slot size, comparing raw
-    // payload bytes would overestimate coverage by up to kHostTierDefaultCoalesceRatio).
-    size_t tier_unit_total_b = 0;
-    for (int mi = 0; mi < n_local_moe; ++mi) {
-        if (host_tier->has_layer(mi)) tier_unit_total_b += host_tier->block_bytes(mi) * size_t(cfg.n_expert);
-    }
-    const size_t eff_total_b = (tier_unit_total_b > host_tier_total_experts_b) ? tier_unit_total_b : host_tier_total_experts_b;
-    const size_t eff_vram_b = (eff_total_b > host_tier_total_experts_b && host_tier_total_experts_b > 0)
-                                  ? std::min(eff_total_b,
-                                             size_t(double(host_tier_vram_bank_b) *
-                                                    (double(eff_total_b) / double(host_tier_total_experts_b))))
-                                  : host_tier_vram_bank_b;
+    const auto [eff_total_b, eff_vram_b] =
+        host_tier->effective_coverage(host_tier_total_experts_b, host_tier_vram_bank_b);
     const bool disjoint_cb = host_tier_disjoint_copy_back(attached_bytes, eff_total_b, eff_vram_b);
     const bool cb = disjoint_cb || host_tier_needs_copy_back(attached_bytes, eff_total_b, eff_vram_b);
     const bool true_partial_ram = tqllm::host_tier_partial_ram(attached_bytes, eff_total_b,
@@ -324,29 +279,24 @@ void NemoChonkCuda::fit_host_tier() {
                 }
             } bulk_guard(bulk_warming_flag.get());
 
-            std::vector<size_t> cls_sizes;
-            std::vector<int> layer_cls(size_t(n_local_moe), -1);
             std::vector<int> layer_cold(size_t(n_local_moe), 0);
-            std::vector<int> est_cls_rooms;
+            std::vector<std::vector<int>> layer_cls_ids(static_cast<size_t>(n_local_moe));
             const int want_chunks = std::min(host_tier->chunks(), target_add);
             for (int mi = 0; mi < n_local_moe; ++mi) {
                 const size_t sb = size_t(mi) < moe_slot_bytes.size() ? moe_slot_bytes[size_t(mi)] : 0u;
                 const int cap = bank->slots(mi);
                 if (!sb || cap >= cfg.n_expert || !host_tier->has_layer(mi)) continue;
-                const size_t cb = host_tier->block_bytes(mi);
-                auto it = std::find(cls_sizes.begin(), cls_sizes.end(), cb);
-                int c_idx = -1;
-                if (it == cls_sizes.end()) {
-                    c_idx = int(cls_sizes.size());
-                    cls_sizes.push_back(cb);
-                    est_cls_rooms.push_back(want_chunks * host_tier->layer_per_chunk(mi));
-                } else {
-                    c_idx = int(it - cls_sizes.begin());
-                }
-                layer_cls[size_t(mi)] = c_idx;
                 layer_cold[size_t(mi)] = cfg.n_expert - cap;
+                layer_cls_ids[size_t(mi)] = host_tier->layer_class_ids(mi);
             }
-            const auto quotas = nemochonk_fair_cold_quotas(layer_cold, layer_cls, est_cls_rooms, 32);
+            const int nc = host_tier->classes();
+            std::vector<int> cls_rooms(size_t(nc), 0);
+            for (int ci = 0; ci < nc; ++ci) {
+                cls_rooms[size_t(ci)] = int(std::min<int64_t>(
+                    int64_t(want_chunks) * int64_t(host_tier->class_per_chunk(ci)),
+                    int64_t(std::numeric_limits<int>::max())));
+            }
+            const auto quotas = nemochonk_fair_cold_quotas_shared(layer_cold, layer_cls_ids, cls_rooms, 32);
 
             int cuda_dev = owner_dev;
             if (cuda_dev < 0) (void) cudaGetDevice(&cuda_dev);

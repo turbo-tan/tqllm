@@ -730,8 +730,40 @@ int main() {
               "super_passes: empty when multi-chunk agreed_cap <= chunk");
         check(nemochonk_plan_super_passes(20000, 512, 12000, 2, true) == std::vector<int>({10240, 9760}),
               "super_passes: non-chunk-multiple agreed_cap stays <= agreed_cap");
-        check(nemochonk_plan_super_passes(30061, 512, 30061, 4, true) == std::vector<int>({15360, 14701}),
-              "super_passes: world_ranks=4 warm split produces 2 balanced passes");
+        check(nemochonk_plan_super_passes(30061, 512, 30061, 4, true) == std::vector<int>({10240, 10240, 9581}),
+              "super_passes: world_ranks=4 warm 30K split produces 3 balanced passes");
+
+        // Coverage-adaptive pipeline thresholds & multi-pass P* scaling (P = 1..6, plus unavoidable > 6).
+        check(nemochonk_super_pipeline_min_tokens(-5) == 0 && nemochonk_super_pipeline_min_tokens(49) == 0 &&
+                  nemochonk_super_pipeline_min_tokens(50) == kNemoChonkSuperPipelineMinTokens &&
+                  nemochonk_super_pipeline_min_tokens(69) == kNemoChonkSuperPipelineMinTokens &&
+                  nemochonk_super_pipeline_min_tokens(70) == 10240 && nemochonk_super_pipeline_min_tokens(99) == 10240 &&
+                  nemochonk_super_pipeline_min_tokens(100) == 8192 && nemochonk_super_pipeline_min_tokens(120) == 8192,
+              "super_pipeline_min_tokens: coverage tiers monotonic and exact");
+        auto check_plan = [](int tot, int ch, int cap, int r, bool warm, int tmin, size_t want_n, const char * msg) {
+            const auto p = nemochonk_plan_super_passes(tot, ch, cap, r, warm, tmin);
+            int64_t sum = 0;
+            for (int w : p) { check(w > 0 && w <= cap, msg); sum += w; }
+            check(p.size() == want_n && sum == tot, msg);
+        };
+        check_plan(10239, 512, 10239, 2, true, 10240, 1u, "70%+ cov: below 10240 stays 1 pass");
+        check_plan(10240, 512, 10240, 2, true, 10240, 2u, "70%+ cov: exact 10240 splits to 2 passes");
+        check(nemochonk_plan_super_passes(13298, 512, 13298, 2, true, 10240) == std::vector<int>({6656, 6642}) &&
+                  nemochonk_plan_super_passes(35773, 512, 32768, 2, true, 10240) == std::vector<int>({12288, 11776, 11709}),
+              "70%+ cov: 12K->2p and 35K->3p balanced splits");
+        check_plan(30719, 512, 32768, 2, true, 10240, 2u, "70%+ cov: 30719 stays 2 passes");
+        check_plan(30720, 512, 32768, 2, true, 10240, 3u, "70%+ cov: exact 30720 advances to 3 passes");
+        check_plan(8191, 512, 8191, 2, true, 8192, 1u, "full-RAM: 8191 stays 1 pass");
+        check_plan(8192, 512, 8192, 2, true, 8192, 2u, "full-RAM: exact 8192 splits to 2 passes");
+        check_plan(24575, 512, 24575, 2, true, 8192, 2u, "full-RAM: 24575 stays 2 passes");
+        check_plan(24576, 512, 24576, 2, true, 8192, 3u, "full-RAM: exact 24576 advances to 3 passes");
+        check_plan(131072, 512, 32768, 2, true, 8192, size_t(kNemoChonkSuperPipelineMaxPasses), "full-RAM: caps at 6");
+        check_plan(250000, 512, 32768, 2, true, 8192, 8u, "unavoidable > MaxPasses never capped");
+        check_plan(20000, 512, 20000, 2, true, 0, 1u, "T_min=0 disables optional split");
+        check_plan(48500, 512, 32768, 2, true, 0, 2u, "T_min=0 preserves unavoidable split");
+        check_plan(3072, 512, 3072, 4, true, 8192, 1u, "4-GPU 3K clamped to 1 pass by min_pass_tok");
+        check_plan(8192, 512, 8192, 4, true, 8192, 3u, "4-GPU 8K scales to 3 passes");
+        check_plan(40960, 512, 32768, 4, true, 8192, size_t(kNemoChonkSuperPipelineMaxPasses), "4-GPU 40K caps at 6");
     }
 
     // 8. Pure indexer-score sizing, shrink-keep cap, MTP continuation gate, and nemochonk_plan_vram union/conditionals.
@@ -1629,7 +1661,7 @@ int main() {
         // At small C=8 on 15360x5632, ws_8 (splits8 == 2) dominates: act_b(5632, 8)=47,872 + 8*15360*2*4=983,040 + 16 = 1,030,928.
         const uint64_t dense_c8 = nemochonk_fitq2_scratch_bytes(g2, cfg2, 8);
         check(dense_c8 == 1030928u + 47872u, "nemochonk_fitq2_scratch_bytes: 15360x5632 C=8 accounts for splits8=2");
-        // Routed down 1536x7168 (cols >= 4096 && rows <= 2048): flat_extra accounts for splits=2 (2 * 16 * K * L * 4).
+        // Routed down 1536x7168 (cols >= 4096 && rows <= 2048): flat_extra accounts for splits=4 (4 * 16 * K * L * 4).
         GgufFile g3;
         g3.tensors["blk.0.ffn_down_exps.weight"].type = GGML_FITQ2_EXPS;
         g3.tensors["blk.0.ffn_down_exps.weight"].ne = {7168, 1536, 512};
@@ -1645,9 +1677,9 @@ int main() {
         cfg3.layers[0].ff_exp = 7168;
         const uint64_t exp_c16 = nemochonk_fitq2_scratch_bytes(g3, cfg3, 16);
         check(exp_c16 == 12799488u, "nemochonk_fitq2_scratch_bytes: exact 422B expert scratch at C=16");
-        // Verify direct down-dominated flat_extra rule (rows=1536, cols=7168, a=16*22=352, splits=2).
-        check(fitq::v2_expert_flat_extra_bytes(1536, 7168, 352, 1) == 2u * 352u * 1536u * 4u,
-              "nemochonk_plan: shared fitq::v2_expert_flat_extra_bytes covers down splits=2");
+        // Verify direct down-dominated flat_extra rule (rows=1536, cols=7168, a=16*22=352, splits=4).
+        check(fitq::v2_expert_flat_extra_bytes(1536, 7168, 352, 1) == 4u * 352u * 1536u * 4u,
+              "nemochonk_plan: shared fitq::v2_expert_flat_extra_bytes covers down splits=4");
     }
 
     // Linux /proc/buddyinfo THP parser, defrag mode parser, THP policy, and HostTier attach reserve helpers.
@@ -1917,6 +1949,19 @@ int main() {
                   nemochonk_deferred_async_promote_bytes(true, false, true, slot, 2) == 2u * slot &&
                   nemochonk_deferred_async_promote_bytes(true, false, false, slot, 5) == 2u * slot,
               "deferred_async_promote_bytes: max_promotes > 0 clamps peer byte budget");
+    }
+
+    {
+        // Per-expert outlier class need_chunks & shared-class fast_cold_warm quotas (no double-counting).
+        const std::vector<int> per_cls = {1, 28};
+        const std::vector<std::vector<int>> lcc = {{2, 62}, {2, 62}, {2, 62}};
+        check(nemochonk_tier_need_chunks(per_cls, lcc, {16, 16, 64}, 64) == 4,
+              "nemochonk_tier_need_chunks(per_expert): outlier class needs 4 chunks (not 96) and skips full layer");
+        check(nemochonk_tier_need_chunks({0, 28}, lcc, {16, 64, 64}, 64) == std::numeric_limits<int>::max(),
+              "nemochonk_tier_need_chunks(per_expert): empty class with missing experts returns INT_MAX");
+        const auto q = nemochonk_fair_cold_quotas_shared({120, 120, 100}, {{0, 1, 2}, {1, 2}, {3}}, {40, 60, 60, 50}, 32);
+        check(q[0] + q[1] == 160 && q[0] == 96 && q[1] == 64 && q[2] == 50,
+              "nemochonk_fair_cold_quotas_shared: shared sub-classes counted once, disjoint class kept independent");
     }
 
     if (fails) {

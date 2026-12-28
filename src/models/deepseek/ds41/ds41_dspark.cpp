@@ -25,7 +25,171 @@
 namespace tqllm {
 namespace {
 using namespace tqllm_cuda;
+
+inline float dspark_bf16_to_f32(uint16_t b) noexcept {
+    const uint32_t u = uint32_t(b) << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline float dspark_f16_to_f32(uint16_t h) noexcept {
+    const uint32_t s = uint32_t(h & 0x8000u) << 16;
+    const uint32_t e = (h >> 10) & 0x1Fu;
+    const uint32_t m = h & 0x3FFu;
+    uint32_t f;
+    if (e == 0) {
+        if (m == 0) {
+            f = s;
+        } else {
+            int ee = -1;
+            uint32_t mm = m;
+            do { ++ee; mm <<= 1; } while (!(mm & 0x400u));
+            f = s | (uint32_t(127 - 15 - ee) << 23) | ((mm & 0x3FFu) << 13);
+        }
+    } else if (e == 31) {
+        f = s | 0x7F800000u | (m << 13);
+    } else {
+        f = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float out;
+    std::memcpy(&out, &f, sizeof(out));
+    return out;
+}
+
+inline uint16_t dspark_f32_to_f16(float v) noexcept {
+    uint32_t u;
+    std::memcpy(&u, &v, sizeof(u));
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const int exp = int((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = u & 0x7FFFFFu;
+    if (exp >= 31) return uint16_t(sign | 0x7BFFu);  // clamp finite overflow to max FP16
+    if (exp <= 0) {
+        if (exp < -10) return uint16_t(sign);
+        mant |= 0x800000u;
+        const int shift = 14 - exp;
+        const uint32_t half_bit = uint32_t(1) << (shift - 1);
+        uint32_t r = (mant + half_bit - 1u + ((mant >> shift) & 1u)) >> shift;
+        return uint16_t(sign | r);
+    }
+    const uint32_t r = mant + 0xFFFu + ((mant >> 13) & 1u);
+    if (r & 0x800000u) {
+        if (exp + 1 >= 31) return uint16_t(sign | 0x7BFFu);
+        return uint16_t(sign | (uint32_t(exp + 1) << 10));
+    }
+    return uint16_t(sign | (uint32_t(exp) << 10) | (r >> 13));
+}
+
+// Quantize one BF16/F16 expert matrix [rows, cols] (cols % 32 == 0) into GGML_Q8_0 blocks (34 bytes per 32 weights).
+void dspark_quantize_fp_to_q8_0(const uint16_t * src, bool src_bf16, int rows, int cols, uint8_t * dst) {
+    if (rows < 0 || cols < 0 || (cols % 32) != 0)
+        throw std::invalid_argument("deepseek41 dspark: Q8_0 quantization requires cols % 32 == 0");
+    const int nb = cols / 32;
+    for (int r = 0; r < rows; ++r) {
+        const uint16_t * srow = src + size_t(r) * size_t(cols);
+        uint8_t * drow = dst + size_t(r) * size_t(nb) * 34u;
+        for (int b = 0; b < nb; ++b) {
+            float vals[32];
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                const uint16_t raw = srow[b * 32 + i];
+                const float fv = src_bf16 ? dspark_bf16_to_f32(raw) : dspark_f16_to_f32(raw);
+                vals[i] = fv;
+                amax = std::max(amax, std::fabs(fv));
+            }
+            const uint16_t dh = dspark_f32_to_f16(amax / 127.0f);
+            const float d = dspark_f16_to_f32(dh);
+            const float inv = d > 0.0f ? (1.0f / d) : 0.0f;
+            uint8_t * blk = drow + size_t(b) * 34u;
+            std::memcpy(blk, &dh, 2);
+            for (int i = 0; i < 32; ++i) {
+                int q = int(std::lrintf(vals[i] * inv));
+                q = std::clamp(q, -127, 127);
+                blk[2 + i] = uint8_t(int8_t(q));
+            }
+        }
+    }
+}
+
+// Quantize one BF16/F16 expert matrix [rows, cols] (cols % 256 == 0) into GGML_Q4_K blocks (144 bytes per 256 weights).
+// Matches cpu::q4k_block / cpu::q45k_rows_mm_avx2 layout (d, dmin, 12B packed 6-bit scales/mins, 128B nibbles).
+void dspark_quantize_fp_to_q4_k(const uint16_t * src, bool src_bf16, int rows, int cols, uint8_t * dst) {
+    if (rows < 0 || cols < 0 || (cols % 256) != 0)
+        throw std::invalid_argument("deepseek41 dspark: Q4_K quantization requires cols % 256 == 0");
+    const int nb = cols / 256;
+    for (int r = 0; r < rows; ++r) {
+        const uint16_t * srow = src + size_t(r) * size_t(cols);
+        uint8_t * drow = dst + size_t(r) * size_t(nb) * 144u;
+        for (int b = 0; b < nb; ++b) {
+            float x[256];
+            float sub_scale[8], sub_min[8];
+            float max_scale = 0.0f, max_min = 0.0f;
+            for (int j = 0; j < 8; ++j) {
+                float xmin = 0.0f, xmax = 0.0f;
+                const uint16_t * sb = srow + b * 256 + j * 32;
+                float * xb = x + j * 32;
+                for (int i = 0; i < 32; ++i) {
+                    const float fv = src_bf16 ? dspark_bf16_to_f32(sb[i]) : dspark_f16_to_f32(sb[i]);
+                    xb[i] = fv;
+                    xmin = std::min(xmin, fv);
+                    xmax = std::max(xmax, fv);
+                }
+                sub_scale[j] = (xmax - xmin) / 15.0f;
+                sub_min[j] = -xmin;
+                max_scale = std::max(max_scale, sub_scale[j]);
+                max_min = std::max(max_min, sub_min[j]);
+            }
+            const uint16_t d_h = dspark_f32_to_f16(max_scale / 63.0f);
+            const uint16_t dm_h = dspark_f32_to_f16(max_min / 63.0f);
+            const float d = dspark_f16_to_f32(d_h);
+            const float dm = dspark_f16_to_f32(dm_h);
+            const float inv_d = d > 0.0f ? (1.0f / d) : 0.0f;
+            const float inv_dm = dm > 0.0f ? (1.0f / dm) : 0.0f;
+            uint8_t Ls[8], Lm[8];
+            for (int j = 0; j < 8; ++j) {
+                Ls[j] = uint8_t(std::clamp<int>(int(std::lrintf(sub_scale[j] * inv_d)), 0, 63));
+                Lm[j] = uint8_t(std::clamp<int>(int(std::lrintf(sub_min[j] * inv_dm)), 0, 63));
+            }
+            uint8_t * blk = drow + size_t(b) * 144u;
+            std::memcpy(blk, &d_h, 2);
+            std::memcpy(blk + 2, &dm_h, 2);
+            uint8_t * sc = blk + 4;
+            for (int j = 0; j < 4; ++j) {
+                sc[j] = uint8_t(Ls[j] | ((Ls[j + 4] >> 4) << 6));
+                sc[j + 4] = uint8_t(Lm[j] | ((Lm[j + 4] >> 4) << 6));
+                sc[j + 8] = uint8_t((Ls[j + 4] & 0xFu) | ((Lm[j + 4] & 0xFu) << 4));
+            }
+            uint8_t * qs = blk + 16;
+            for (int jj = 0; jj < 4; ++jj) {
+                const float s0 = d * float(Ls[2 * jj]), m0 = dm * float(Lm[2 * jj]);
+                const float s1 = d * float(Ls[2 * jj + 1]), m1 = dm * float(Lm[2 * jj + 1]);
+                const float inv0 = s0 > 0.0f ? (1.0f / s0) : 0.0f;
+                const float inv1 = s1 > 0.0f ? (1.0f / s1) : 0.0f;
+                const float * x0 = x + 64 * jj;
+                const float * x1 = x0 + 32;
+                uint8_t * qout = qs + 32 * jj;
+                for (int l = 0; l < 32; ++l) {
+                    const int q0 = std::clamp<int>(int(std::lrintf((x0[l] + m0) * inv0)), 0, 15);
+                    const int q1 = std::clamp<int>(int(std::lrintf((x1[l] + m1) * inv1)), 0, 15);
+                    qout[l] = uint8_t(q0 | (q1 << 4));
+                }
+            }
+        }
+    }
+}
 }  // namespace
+
+void Ds41Dspark::ensure_a8_ws(size_t bytes) {
+    if (bytes <= a8_ws_bytes_) return;
+    if (a8_ws_ && stream_) ds41_check(cudaStreamSynchronize(stream_), "syncing before resizing DSpark FITQ A8 workspace");
+    void * ptr = nullptr;
+    ds41_check(cudaMalloc(&ptr, bytes), "allocating DSpark FITQ A8 workspace");
+    const size_t old = a8_ws_bytes_;
+    a8_ws_alloc_.reset(ptr);
+    a8_ws_ = ptr;
+    a8_ws_bytes_ = bytes;
+    total_device_bytes_ = total_device_bytes_ - old + bytes;
+}
 
 void * Ds41Dspark::alloc(size_t bytes) {
     if (!bytes) return nullptr;
@@ -45,7 +209,7 @@ const void * Ds41Dspark::upload(const void * src, size_t bytes) {
 
 Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Config & target_cfg,
                        Ds41RowReader & embed_reader, KvMemory & kv_memory, bool reference_quant, cudaStream_t stream,
-                       bool cpu_offload_experts)
+                       bool cpu_offload_experts, const Mat * target_lm_head)
     : cfg_(std::move(dcfg)), embed_reader_(embed_reader), reference_quant_(reference_quant),
       stream_(stream) {
     ds41_validate_dspark_schema(g, cfg_);
@@ -202,14 +366,88 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
             const auto & tg = g.tensors.at(p + "ffn_gate_exps.weight");
             const auto & tu = g.tensors.at(p + "ffn_up_exps.weight");
             const auto & td = g.tensors.at(p + "ffn_down_exps.weight");
-            const auto raw_g = g.read(tg);
-            const auto raw_u = g.read(tu);
-            const auto raw_d = g.read(td);
-            cpu_pool_->set_layer_bytes(l, tg.type, tu.type, td.type,
-                                       raw_g.data(), raw_g.size(),
-                                       raw_u.data(), raw_u.size(),
-                                       raw_d.data(), raw_d.size(),
-                                       cfg_.n_experts);
+            if (tg.type == GGML_BF16 || tg.type == GGML_F16) {
+                const bool src_bf16 = (tg.type == GGML_BF16);
+                const bool use_q4k = (cfg_.hidden % 256) == 0 && (cfg_.ff_exp % 256) == 0;
+                const uint32_t q_type = use_q4k ? GGML_Q4_K : GGML_Q8_0;
+                const size_t q_gu_e = use_q4k
+                    ? (size_t(cfg_.ff_exp) * size_t(cfg_.hidden / 256) * 144u)
+                    : (size_t(cfg_.ff_exp) * size_t(cfg_.hidden / 32) * 34u);
+                const size_t q_dn_e = use_q4k
+                    ? (size_t(cfg_.hidden) * size_t(cfg_.ff_exp / 256) * 144u)
+                    : (size_t(cfg_.hidden) * size_t(cfg_.ff_exp / 32) * 34u);
+                std::vector<uint8_t> q_g(size_t(cfg_.n_experts) * q_gu_e);
+                std::vector<uint8_t> q_u(size_t(cfg_.n_experts) * q_gu_e);
+                std::vector<uint8_t> q_d(size_t(cfg_.n_experts) * q_dn_e);
+                const size_t fp_gu_e = size_t(cfg_.ff_exp) * size_t(cfg_.hidden) * 2u;
+                const size_t fp_dn_e = size_t(cfg_.hidden) * size_t(cfg_.ff_exp) * 2u;
+                const bool streamed = tg.read_slice_body && tu.read_slice_body && td.read_slice_body;
+                std::vector<char> raw_g, raw_u, raw_d;
+                if (!streamed) {
+                    raw_g = g.read(tg);
+                    raw_u = g.read(tu);
+                    raw_d = g.read(td);
+                }
+                const int n_thr = std::max(1, std::min(16, int(std::thread::hardware_concurrency())));
+                std::atomic<int> next_e{0};
+                std::mutex err_mu;
+                std::exception_ptr err;
+                auto quant_mat = [&](const uint16_t * src, int rows, int cols, uint8_t * dst) {
+                    if (use_q4k) dspark_quantize_fp_to_q4_k(src, src_bf16, rows, cols, dst);
+                    else dspark_quantize_fp_to_q8_0(src, src_bf16, rows, cols, dst);
+                };
+                auto worker = [&] {
+                    std::vector<uint16_t> tmp(streamed ? (std::max(fp_gu_e, fp_dn_e) / 2u) : 0u);
+                    for (int e; (e = next_e.fetch_add(1, std::memory_order_relaxed)) < cfg_.n_experts;) {
+                        try {
+                            if (streamed) {
+                                tg.read_slice_body(uint64_t(e), reinterpret_cast<char *>(tmp.data()), fp_gu_e, false);
+                                quant_mat(tmp.data(), cfg_.ff_exp, cfg_.hidden, q_g.data() + size_t(e) * q_gu_e);
+                                tu.read_slice_body(uint64_t(e), reinterpret_cast<char *>(tmp.data()), fp_gu_e, false);
+                                quant_mat(tmp.data(), cfg_.ff_exp, cfg_.hidden, q_u.data() + size_t(e) * q_gu_e);
+                                td.read_slice_body(uint64_t(e), reinterpret_cast<char *>(tmp.data()), fp_dn_e, false);
+                                quant_mat(tmp.data(), cfg_.hidden, cfg_.ff_exp, q_d.data() + size_t(e) * q_dn_e);
+                            } else {
+                                quant_mat(reinterpret_cast<const uint16_t *>(raw_g.data() + size_t(e) * fp_gu_e),
+                                          cfg_.ff_exp, cfg_.hidden, q_g.data() + size_t(e) * q_gu_e);
+                                quant_mat(reinterpret_cast<const uint16_t *>(raw_u.data() + size_t(e) * fp_gu_e),
+                                          cfg_.ff_exp, cfg_.hidden, q_u.data() + size_t(e) * q_gu_e);
+                                quant_mat(reinterpret_cast<const uint16_t *>(raw_d.data() + size_t(e) * fp_dn_e),
+                                          cfg_.hidden, cfg_.ff_exp, q_d.data() + size_t(e) * q_dn_e);
+                            }
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(err_mu);
+                            if (!err) err = std::current_exception();
+                        }
+                    }
+                };
+                std::vector<std::thread> threads;
+                threads.reserve(size_t(n_thr - 1));
+                try {
+                    for (int t = 1; t < n_thr; ++t) threads.emplace_back(worker);
+                } catch (...) {
+                    next_e.store(cfg_.n_experts, std::memory_order_relaxed);
+                    for (auto & t : threads) if (t.joinable()) t.join();
+                    throw;
+                }
+                worker();
+                for (auto & t : threads) t.join();
+                if (err) std::rethrow_exception(err);
+                cpu_pool_->set_layer_bytes(l, q_type, q_type, q_type,
+                                           q_g.data(), q_g.size(),
+                                           q_u.data(), q_u.size(),
+                                           q_d.data(), q_d.size(),
+                                           cfg_.n_experts);
+            } else {
+                const auto raw_g = g.read(tg);
+                const auto raw_u = g.read(tu);
+                const auto raw_d = g.read(td);
+                cpu_pool_->set_layer_bytes(l, tg.type, tu.type, td.type,
+                                           raw_g.data(), raw_g.size(),
+                                           raw_u.data(), raw_u.size(),
+                                           raw_d.data(), raw_d.size(),
+                                           cfg_.n_experts);
+            }
             cpu_pool_->set_swiglu_limit(l, cfg_.swiglu_clamp_exp[size_t(l)]);
         } else {
             w.exp_gate = load_exp_stack(p + "ffn_gate_exps.weight");
@@ -249,6 +487,33 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     });
     x_in_half_ = static_cast<__half *>(alloc(size_t(B) * size_t(H) * sizeof(__half)));
     proj_half_ = static_cast<__half *>(alloc(proj_half_elems_ * sizeof(__half)));
+    {
+        size_t need_a8 = 0;
+        auto track_a8 = [&](const Mat & m, int max_n) {
+            if (m.fmt && m.fmt->has_a8())
+                need_a8 = std::max(need_a8, m.fmt->a8_workspace_bytes(m, max_n, false));
+        };
+        track_a8(fc_.mat, std::max(kIngestTile, B));
+        track_a8(markov_w2_.mat, 1);
+        if (target_lm_head) track_a8(*target_lm_head, max_draft_slots());
+        for (const auto & w : layers_) {
+            track_a8(w.attn.fn.mat, B);
+            track_a8(w.ffn.fn.mat, B);
+            track_a8(w.qa.mat, B);
+            track_a8(w.qb.mat, B);
+            track_a8(w.kv.mat, std::max(kIngestTile, B));
+            track_a8(w.oa.mat, B);
+            for (const auto & gm : w.oa.groups) track_a8(gm, B);
+            track_a8(w.ob.mat, B);
+            track_a8(w.router.mat, B);
+            if (cfg_.n_expert_shared) {
+                track_a8(w.shared_gate.mat, B);
+                track_a8(w.shared_up.mat, B);
+                track_a8(w.shared_down.mat, B);
+            }
+        }
+        if (need_a8) ensure_a8_ws(need_a8);
+    }
 
     // Single coalesced pinned host slab for zero-stall draft() H2D/D2H transfers.
     auto align64 = [](size_t b) { return (b + 63u) & ~size_t(63u); };
@@ -389,7 +654,9 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     } else if (cpu_pool_) {
         const auto & tg0 = g.tensors.at("blk.0.ffn_gate_exps.weight");
         const auto * fmt0 = weight_format(tg0.type);
-        const std::string fmt_name = fmt0 ? fmt0->name() : ("type" + std::to_string(tg0.type));
+        std::string fmt_name = fmt0 ? fmt0->name() : ("type" + std::to_string(tg0.type));
+        if (tg0.type == GGML_BF16 || tg0.type == GGML_F16)
+            fmt_name += ((cfg_.hidden % 256) == 0 && (cfg_.ff_exp % 256) == 0) ? "->Q4_K" : "->Q8_0";
         std::fprintf(stderr,
                      "deepseek41: DSpark drafter loaded (%d layers, B=%d, %d experts K=%d, %.2f GiB VRAM, exp=%s/CPU %.2f GiB, %d threads)\n",
                      cfg_.n_layer, cfg_.block_size, cfg_.n_experts, cfg_.n_experts_used,
@@ -475,6 +742,24 @@ void Ds41Dspark::project(const Mat & w, const float * x_f32, const __half * x_h,
         common::mv_f32(static_cast<const float *>(w.p), x_f32, y_f32, w.rows, w.cols, n, stream_);
         return;
     }
+    if (w.fmt->has_a8()) {
+        if (!x_f32) throw std::logic_error("deepseek41 dspark: FITQ A8 projection requires FP32 input");
+        const size_t need = w.fmt->a8_workspace_bytes(w, n, false);
+        if (need <= a8_ws_bytes_) {
+            w.fmt->project_a8(w, x_f32, y_f32, A8OutMode::F32, n, stream_, a8_ws_);
+            return;
+        }
+        int step = n;
+        while (step > 1 && w.fmt->a8_workspace_bytes(w, step, false) > a8_ws_bytes_) step /= 2;
+        const size_t step_need = w.fmt->a8_workspace_bytes(w, step, false);
+        void * ws = tqllm::a8_ws_or_null(a8_ws_, a8_ws_bytes_, step_need, stream_, "deepseek41 dspark");
+        for (int d = 0; d < n; d += step) {
+            const int nd = std::min(step, n - d);
+            w.fmt->project_a8(w, x_f32 + size_t(d) * size_t(w.cols),
+                              y_f32 + size_t(d) * size_t(w.rows), A8OutMode::F32, nd, stream_, ws);
+        }
+        return;
+    }
     // Prefer fused GEMM for multi-row tiles when half input is already prepared.
     if (x_h && (w.cols % 64) == 0 && w.fmt->has_gemm() &&
         n > w.fmt->max_matvec_cols() && n <= w.fmt->fused_gemm_cols() &&
@@ -507,7 +792,7 @@ void Ds41Dspark::project_pair(const Mat & a, const Mat & b, const float * x_f32,
 void Ds41Dspark::mhc_prepare(const Ds41Mhc & w) {
     const int B = cfg_.block_size;
     auto project_hc_fn = [&](const Mat & fn) {
-        if (fn.fmt) {
+        if (fn.fmt && !fn.fmt->has_a8()) {
             // Guard unnormalized residual `h_` against FP16 saturation (> 65504 -> Inf -> NaN in Sinkhorn).
             ds41_dspark_f32_to_half_rowscale(h_, proj_half_, tap_scales_, B, fn.cols, stream_);
             project(fn, h_, proj_half_, mix_, B);
@@ -553,14 +838,15 @@ void Ds41Dspark::ingest_context(int pos, int n, const Ds41DsparkIngestScratch * 
     // Bulk cuBLAS FP16 GEMM fast path for long-context prefill (reuses caller's dead prefill workspace:
     // dequantizes fc_ and each layer's w.kv ONCE for all n rows instead of repeated matvec passes).
     bool use_bulk = scratch && scratch->blas && scratch->w_buf && scratch->x_buf && scratch->y_buf && scratch->scales_buf &&
-                    n > kIngestTile && fc_.mat.fmt &&
+                    n > kIngestTile && fc_.mat.fmt && !fc_.mat.fmt->has_a8() &&
                     size_t(fc_.mat.rows) * size_t(fc_.mat.cols) <= scratch->w_halfs &&
                     size_t(n) * size_t(std::max(tap_w, H)) <= scratch->x_halfs &&
                     size_t(n) * size_t(std::max(H, D)) <= scratch->y_floats &&
                     size_t(n) <= scratch->scales_floats;
     if (use_bulk) {
         for (const auto & w : layers_) {
-            if (!w.kv.mat.fmt || size_t(w.kv.mat.rows) * size_t(w.kv.mat.cols) > scratch->w_halfs) {
+            if (!w.kv.mat.fmt || w.kv.mat.fmt->has_a8() ||
+                size_t(w.kv.mat.rows) * size_t(w.kv.mat.cols) > scratch->w_halfs) {
                 use_bulk = false;
                 break;
             }
@@ -586,7 +872,7 @@ void Ds41Dspark::ingest_context(int pos, int n, const Ds41DsparkIngestScratch * 
             project(w, x_f32, x_h, out, nt);
         };
         const float * taps_tile = taps_ + size_t(off) * size_t(tap_w);
-        if (fc_.mat.fmt) {
+        if (fc_.mat.fmt && !fc_.mat.fmt->has_a8()) {
             ds41_dspark_f32_to_half_rowscale(taps_tile, x_buf, sc_buf, nt, tap_w, stream_);
             proj(fc_.mat, taps_tile, x_buf, y_fc);
             ds41_dspark_scale_rows(y_fc, sc_buf, nt, H, stream_);
@@ -701,7 +987,8 @@ void Ds41Dspark::run_trunk_ops(const int * pos_dev, bool need_conf) {
         if (cfg_.n_expert_shared) {
             const int sh_w = F * cfg_.n_expert_shared;
             project_pair(w.shared_gate.mat, w.shared_up.mat, x_, x_in_half_, sh_gate_, sh_up_, B);
-            if (w.shared_down.mat.fmt && size_t(B) * size_t(sh_w) <= proj_half_elems_) {
+            if (w.shared_down.mat.fmt && !w.shared_down.mat.fmt->has_a8() &&
+                size_t(B) * size_t(sh_w) <= proj_half_elems_) {
                 ds41_swiglu_clamp_f32_to_half(sh_gate_, sh_up_, proj_half_, B * sh_w,
                                               cfg_.swiglu_clamp_shexp[size_t(l)], stream_);
                 project(w.shared_down.mat, nullptr, proj_half_, sh_out_, B);
@@ -835,6 +1122,13 @@ std::vector<uint32_t> Ds41Dspark::draft(uint32_t anchor, int anchor_pos, int max
     }
 
     // 4. Stage B (CUDA-graphed): target LM head + sequential Markov chain with 128-CTA fused add+argmax.
+    if (lm_head.fmt && lm_head.fmt->has_a8()) {
+        const size_t need_ws = lm_head.fmt->a8_workspace_bytes(lm_head, max_slots, false);
+        if (need_ws > a8_ws_bytes_) {
+            graph_heads_.clear();
+            ensure_a8_ws(need_ws);
+        }
+    }
     const HeadGraphKey hkey{lm_head.p, lm_head.aux, lm_head.fmt, lm_head.rows, lm_head.cols, mk, need_conf};
     auto head_body = [&] { run_head_ops(lm_head, mk, need_conf); };
     graph_heads_.run(stream_, hkey, uint64_t(0), head_body, head_body, !disable_graphs_);

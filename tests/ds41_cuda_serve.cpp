@@ -37,6 +37,7 @@
 using namespace tqllm;
 
 int ds41_cuda_serve_ext_tests(const std::string &iq_path);  // ds41_cuda_serve_ext.cpp
+int ds41_cuda_fitq2_tests(const std::string &iq_path);      // ds41_cuda_fitq2.cpp
 int ds41_check_verify_parity(const tqllm::GgufFile &gx, const tqllm::Ds41Config &cfg_x, uint32_t ctx,
                              const std::vector<uint32_t> &prompt, int mt, const char *label);
 
@@ -1959,6 +1960,7 @@ int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_dspark_end_to_end_parity(iq_path);
     test_prefill_attn_chunk_and_hoist(iq_path);
     g_failures += ds41_cuda_serve_ext_tests(iq_path);
+    g_failures += ds41_cuda_fitq2_tests(iq_path);
     {
         const auto g = gguf_open(iq_path);
         const auto cfg = ds41_parse_config(g);

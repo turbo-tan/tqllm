@@ -245,7 +245,7 @@ target_include_directories(test-cpu-kquant PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/s
 add_test(NAME cpu-kquant COMMAND test-cpu-kquant)
 set_tests_properties(cpu-kquant PROPERTIES LABELS cpu)
 add_executable(test-cpu-x3 tests/cpu_x3.cpp $<TARGET_OBJECTS:tqllm-cpu-x3-host>)  # X3 mul1 experts on the CPU (EXL3)
-target_include_directories(test-cpu-x3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/x3)
+target_include_directories(test-cpu-x3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/x3 ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 add_test(NAME cpu-x3 COMMAND test-cpu-x3)
 set_tests_properties(cpu-x3 PROPERTIES LABELS cpu)
 add_executable(test-cpu-fitq2 tests/cpu_fitq2.cpp $<TARGET_OBJECTS:tqllm-host-tier-exec-host>
@@ -653,6 +653,9 @@ if(TQLLM_CUDA)
   if(TARGET test-nemochonk-tokenizer)
     target_link_libraries(test-nemochonk-tokenizer PRIVATE CUDA::cudart)
   endif()
+  if(TARGET test-tokenizer-specials)
+    target_include_directories(test-tokenizer-specials PRIVATE ${CUDAToolkit_INCLUDE_DIRS})  # CUDA builds: session.hpp -> vision.hpp -> cuda_runtime.h
+  endif()
   target_link_libraries(tqllm PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::cuda_driver CUDA::cusolver)
   file(GLOB_RECURSE TQLLM_FORMAT_SOURCES CONFIGURE_DEPENDS src/formats/*.cpp src/formats/*.cu)
   target_sources(tqllm PRIVATE ${TQLLM_FORMAT_SOURCES})
@@ -665,7 +668,7 @@ if(TQLLM_CUDA)
     src/models/qwen/qwen35/qwen35_state.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp
     src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp
     src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
-    src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp
+    src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp src/experts/mixed_expert_cache_tier.cpp
     src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp $<TARGET_OBJECTS:tqllm-cpu-x3-host>
     src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/cpu_fitq2.cpp $<TARGET_OBJECTS:tqllm-host-tier-exec-host> src/experts/host_tier_speeds.cpp
     src/experts/moe_cpu_pool.cpp
@@ -765,7 +768,7 @@ if(TQLLM_CUDA)
     target_link_libraries(test-ds41-cuda PRIVATE tqllm CUDA::cudart)
     add_test(NAME ds41-cuda COMMAND test-ds41-cuda)
     set_tests_properties(ds41-cuda PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
-    add_executable(test-ds41-cuda-parity tests/ds41_ref.cpp tests/ds41_cuda_serve.cpp tests/ds41_cuda_serve_ext.cpp tests/ds41_cuda_int8.cpp tests/ds41_cuda_yoco.cpp)
+    add_executable(test-ds41-cuda-parity tests/ds41_ref.cpp tests/ds41_cuda_serve.cpp tests/ds41_cuda_serve_ext.cpp tests/ds41_cuda_int8.cpp tests/ds41_cuda_yoco.cpp tests/ds41_cuda_fitq2.cpp)
     target_compile_definitions(test-ds41-cuda-parity PRIVATE DS41_TEST_CUDA)
     target_link_libraries(test-ds41-cuda-parity PRIVATE tqllm-ds41-host tqllm CUDA::cudart CUDA::cublas)  # calls cuBLAS itself
     add_test(NAME ds41-cuda-parity COMMAND test-ds41-cuda-parity)

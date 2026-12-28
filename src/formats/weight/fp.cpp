@@ -42,6 +42,13 @@ struct Fp final : WeightFormat {
     // verify may run 16 at once. max_matvec_cols() stays at its default 8: engines choose their path by it.
     int max_exact_cols() const override { return 16; }
     int max_batch_cols() const override { return 16; }
+    bool has_expert_matvec() const override { return id == GGML_BF16 || id == GGML_F16; }
+    void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                       const int * ids, int n, int topk, bool per_expert_input, cudaStream_t s) const override {
+        if (!has_expert_matvec())
+            throw std::logic_error("Fp::expert_matvec is only supported for BF16 and F16");
+        tqllm_cuda::fp_expert_matvec(bf16, m.p, x, y, rows, m.cols, ids, n, topk, per_expert_input, s);
+    }
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         tqllm_cuda::fp_dequant_h(bf16, m.p, out, size_t(m.rows) * m.cols, s);
     }

@@ -69,7 +69,7 @@ static void test_responses_request() {
     const auto * tools = at(c, "tools");
     CHECK(tools && tools->arr.size() == 1);  // web_search and namespace tools left out
     CHECK(at(c, "max_tokens") && at(c, "max_tokens")->num == 256);
-    CHECK(s(at(c, "reasoning_effort")) == "xhigh");
+    CHECK(s(at(c, "reasoning_effort")) == "high");
     CHECK(at(c, "stream") && at(c, "stream")->num != 0);
     CHECK(tqserve::responses_to_chat("{\"input\":\"hi\"}", err).find("\"user\"") != std::string::npos);
 }

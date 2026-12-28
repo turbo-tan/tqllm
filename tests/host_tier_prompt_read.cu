@@ -52,7 +52,7 @@ static void run_neighbours() {
         tier.attach(0, mem[1]); tier.attach(1, mem[2]); require(warm_tier(tier, {1}, experts) == experts, "neighbours: every expert is in the tier");
         std::vector<int> every, some; for (int e = 0; e < experts; ++e) { every.push_back(e); if (e % 5) some.push_back(e); }
         for (const auto & plan : {every, some}) {
-            check(cudaMemset(dev, 0, all)); size_t calls = 0;
+            check(cudaMemsetAsync(dev, 0, all, copies)); size_t calls = 0;
             for (size_t r = 0, n = 0; r < plan.size(); r += n, ++calls) {
                 n = tier.held_run(0, plan, r, plan.size()); require(n > 0, "neighbours: held");
                 check(upload_expert_run(tier.find(0, plan[r]), n, tier.block_bytes(0), piece, dev, off, r, copies));

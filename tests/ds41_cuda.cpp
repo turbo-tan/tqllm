@@ -980,8 +980,82 @@ void test_dspark_gpu_experts_supported() {
     check_case({tqllm::GGML_Q4_K, tqllm::GGML_Q6_K}, true, "mixed Q4_K+Q6_K");
     check_case({}, false, "empty");
     check_case({tqllm::GGML_NVFP4}, false, "GGML NVFP4 (type 40, CPU-only)");
-    check_case({tqllm::GGML_BF16}, false, "BF16 (no expert matvec)");
+    check_case({tqllm::GGML_BF16}, true, "BF16 (fp_expert_matvec)");
+    check_case({tqllm::GGML_F16}, true, "F16 (fp_expert_matvec)");
+    check_case({tqllm::GGML_F32}, false, "F32 (no expert format)");
     check_case({tqllm::GGML_Q4_K, tqllm::GGML_NVFP4}, false, "mixed Q4_K + NVFP4");
+}
+
+void test_fp_expert_matvec() {
+    constexpr int E = 4, R = 160, C = 256, N = 3, K = 2;
+    auto run_one = [](uint32_t ggml_type, bool bf16, bool per_asg) {
+        const auto *wf = tqllm::expert_weight_format(ggml_type);
+        if (!wf || !wf->has_expert_matvec())
+            throw std::runtime_error("test_fp_expert_matvec: missing expert_matvec support");
+        std::mt19937 rng(bf16 ? (per_asg ? 11 : 13) : (per_asg ? 17 : 19));
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        std::vector<uint16_t> h_w(size_t(E) * R * C);
+        std::vector<float> h_wf(h_w.size());
+        for (size_t i = 0; i < h_w.size(); ++i) {
+            const float v = dist(rng);
+            if (bf16) {
+                const __nv_bfloat16 b = __float2bfloat16(v);
+                std::memcpy(&h_w[i], &b, 2);
+                h_wf[i] = __bfloat162float(b);
+            } else {
+                const __half h = __float2half(v);
+                std::memcpy(&h_w[i], &h, 2);
+                h_wf[i] = __half2float(h);
+            }
+        }
+        const int x_rows = per_asg ? (N * K) : N;
+        std::vector<__half> h_x(size_t(x_rows) * C);
+        std::vector<float> h_xf(h_x.size());
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            h_x[i] = __float2half(dist(rng));
+            h_xf[i] = __half2float(h_x[i]);
+        }
+        std::vector<int> h_slots = {2, 0, -1, 3, 1, 2};
+        std::vector<__nv_bfloat16> h_y(size_t(N * K) * R, __float2bfloat16(7.5f));
+        void *d_w = nullptr;
+        __half *d_x = nullptr;
+        int *d_slots = nullptr;
+        __nv_bfloat16 *d_y = nullptr;
+        check(cudaMalloc(&d_w, h_w.size() * 2));
+        check(cudaMalloc(&d_x, h_x.size() * sizeof(__half)));
+        check(cudaMalloc(&d_slots, h_slots.size() * sizeof(int)));
+        check(cudaMalloc(&d_y, h_y.size() * sizeof(__nv_bfloat16)));
+        check(cudaMemcpy(d_w, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_slots, h_slots.data(), h_slots.size() * sizeof(int), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_y, h_y.data(), h_y.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        const tqllm::Mat m{d_w, ggml_type, R * E, C, nullptr, wf};
+        wf->expert_matvec(m, d_x, d_y, R, d_slots, N, K, per_asg, nullptr);
+        check(cudaDeviceSynchronize());
+        check(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        for (int a = 0; a < N * K; ++a) {
+            const int slot = h_slots[size_t(a)];
+            const int xr = per_asg ? a : (a / K);
+            for (int r = 0; r < R; ++r) {
+                const float got = __bfloat162float(h_y[size_t(a) * R + r]);
+                if (slot < 0) {
+                    if (got != 7.5f) throw std::runtime_error("test_fp_expert_matvec: touched skipped slot=-1 row");
+                    continue;
+                }
+                float ref = 0.f;
+                for (int c = 0; c < C; ++c)
+                    ref += h_wf[(size_t(slot) * R + r) * C + c] * h_xf[size_t(xr) * C + c];
+                const float ref_bf16 = __bfloat162float(__float2bfloat16(ref));
+                if (std::fabs(got - ref_bf16) > 2e-2f * std::max(1.f, std::fabs(ref_bf16)))
+                    throw std::runtime_error("test_fp_expert_matvec: numeric mismatch");
+            }
+        }
+        check(cudaFree(d_w)); check(cudaFree(d_x)); check(cudaFree(d_slots)); check(cudaFree(d_y));
+    };
+    run_one(tqllm::GGML_BF16, true, false);
+    run_one(tqllm::GGML_BF16, true, true);
+    run_one(tqllm::GGML_F16, false, false);
+    run_one(tqllm::GGML_F16, false, true);
 }
 
 void test_mqa_tc_h32_ckv_f16_and_fused_fp8() {
@@ -1333,6 +1407,7 @@ int main() {
         test_indexer_select();
         test_dspark_kernels();
         test_dspark_gpu_experts_supported();
+        test_fp_expert_matvec();
         test_mqa_tc_h32_ckv_f16_and_fused_fp8();
         test_pack_unpack_cand_bits();
         test_hc_pre_rmsnorm_ss_and_mixes();
