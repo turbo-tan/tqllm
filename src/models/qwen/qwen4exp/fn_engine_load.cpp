@@ -793,6 +793,16 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                         : run.small_card ? tqllm::flashnext::small_card_mtp_slots(!volta_small, c.experts,
                                                volta_small && c.layers > 0 ? int(checkpoint.expert_type(0, 0)) : int(GGML_BF16))
                         : (f.slots >= c.experts ? c.experts : 256);
+    auto fill_mtp_pack = [&](bool tiles) {  // every MTP expert into its pinned pack
+        std::vector<std::thread> pool; std::atomic<int> next{0};
+        for (int t = 0; t < 16; ++t) pool.emplace_back([&] {
+            for (int e; (e = next++) < c.experts;) {
+                const auto parts = repack_expert(checkpoint, c.layers, e, tiles); size_t off = 0;
+                for (const auto & p : parts) { std::memcpy(f.mtp_packed + size_t(e) * f.mtp_block + off, p.data(), p.size()); off += p.size(); }
+            }
+        });
+        for (auto & t : pool) t.join();
+    };
     if (mtp_loaded) {
         if (const int q = checkpoint.requant_mtp_experts_q8())
             std::fprintf(stderr, "tqllm: MTP BF16 experts -> Q8_0 (%d tensors)\n", q);
@@ -801,14 +811,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         const auto first = repack_expert(checkpoint, c.layers, 0, run.tile_experts); for (const auto & p : first) f.mtp_block += p.size();
         ck(tqllm::pin_host(reinterpret_cast<void **>(&f.mtp_packed), f.mtp_block * size_t(c.experts)));
         DecodeModel::mtp_emb_pinned(c.hidden);  // its first long prompt does not pay the pinned allocation
-        { std::vector<std::thread> pool; std::atomic<int> next{0};
-          for (int t = 0; t < 16; ++t) pool.emplace_back([&] {
-              for (int e; (e = next++) < c.experts;) {
-                  const auto parts = repack_expert(checkpoint, c.layers, e, run.tile_experts); size_t off = 0;
-                  for (const auto & p : parts) { std::memcpy(f.mtp_packed + size_t(e) * f.mtp_block + off, p.data(), p.size()); off += p.size(); }
-              }
-          });
-          for (auto & t : pool) t.join(); }
+        fill_mtp_pack(run.tile_experts);
         char * mp = f.mtp_packed; const size_t mb = f.mtp_block; const int L = c.layers;
         f.mtp_cache->set_prepacked([mp, mb, L](int layer, int id) -> const char * { return layer == L ? mp + size_t(id) * mb : nullptr; }, true);
     } else if (f.dflash.empty()) {
@@ -1267,30 +1270,17 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           if (tqllm::flashnext::tile_full_banks(tile_banks, f.packed.tiled || run.tile_experts, !f.experts.empty(),
                                                 full_layers == c.layers + (mtp_full ? 1 : 0) && (!f.mtp_cache || mtp_full))) {
               const auto t1 = pclk::now();
-              std::vector<int> all(size_t(c.experts)); for (int e = 0; e < c.experts; ++e) all[size_t(e)] = e;
-              auto banks = [&](auto && fn) {
-                  for (int l = 0; l <= c.layers; ++l) {
-                      auto * cache = l < c.layers ? f.cache.get() : f.mtp_cache.get();
-                      if (!cache) continue;
-                      (void) cache->prepare_for_compute(l, all);
-                      fn(cache->gate(), c.expert_ff, c.hidden);
-                      fn(cache->up(), c.expert_ff, c.hidden);
-                      fn(cache->down(), c.hidden, c.expert_ff);
-                  }
-              };
               // per bank: formats with a tiled layout are tiled; others (e.g. GSQ_Q2_0) keep theirs: the tiled flag is read only by
               // the grouped u4h kernels of tileable formats (quant_u4h.inc: GROUPED && tiled_bpb(FMT) && c_tiled_experts)
               int tiled = 0, kept = 0;
-              banks([&](const tqllm::Mat & m, int rows, int k) {  // m: the bank, its slots stacked (m.rows = slots x rows); data only
-                  const int bpb = tqllm::expert_tile_bpb(m.fmt);
-                  if (bpb > 0) {  // a tileable format must be tiled: the kernels read every bank of it as tiles once the flag is on
-                      require(rows % 16 == 0 && (k / 32) % 4 == 0 && m.cols == k && m.rows % rows == 0, "tileable expert bank with an unexpected layout");
-                      tqllm_cuda::tile_expert_rows_device(static_cast<char *>(const_cast<void *>(m.p)), m.rows / rows, rows, k, bpb, nullptr);
-                      ++tiled;
-                  } else ++kept;
-              });
+              for (int l = 0; l <= c.layers; ++l)
+                  if (auto * cache = l < c.layers ? f.cache.get() : f.mtp_cache.get()) {
+                      const auto [t, k] = cache->tile_resident_bank(l);
+                      tiled += t; kept += k;
+                  }
               if (tiled) {
                   ck(cudaDeviceSynchronize());
+                  if (f.mtp_cache) fill_mtp_pack(true);  // the MTP bank is reloaded from this pack
                   f.expert_banks_tiled_in_place = true;
                   f.packed.tiled = true; tqllm_cuda::set_tiled_experts(true); run.tile_experts = true;
                   std::fprintf(stderr, "tqllm: resident expert banks tiled in place: %d tiled, %d in a format without tiles, %.1f s\n",
