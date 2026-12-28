@@ -580,7 +580,7 @@ struct MixedExpertCache::State {
         tier_evs.push_back({closed, ev, det_epoch, lag});
     }
     bool async_promote_capable() const {
-        return tier && registered && miss_stream && !host_coherent();
+        return tier && registered && miss_stream;
     }
     // Non-blocking reap of a bank's `ready` event: returns true when the bank is not pending (or just completed),
     // returns false only on cudaErrorNotReady, and throws on real CUDA errors via checked().
@@ -727,7 +727,7 @@ struct MixedExpertCache::State {
         heat_pow[0] = 1.f; for (size_t k = 1; k < heat_pow.size(); ++k) heat_pow[k] = heat_pow[k - 1] * kHeatDecay;
         mark.assign(size_t(e), 0u); where.assign(size_t(e), -1);
         tier_fence = [this] {
-            if (miss_stream && !host_coherent()) {
+            if (miss_stream) {  // every copy from or to the tier runs on it, on GB10 too
                 checked(cudaStreamSynchronize(miss_stream));
                 if (drip_flying && drip) checked(cudaStreamSynchronize(drip));
             } else {

@@ -154,7 +154,8 @@ int NemoChonkCuda::choose_super_window(int total, std::vector<int> * pass_widths
                                                  uint64_t(eff_free_vram), uint64_t(avail_host),
                                                  cfg.n_expert, ring_b,
                                                  /*allow_single_chunk=*/single,
-                                                 /*single_chunk_in_vram=*/single);
+                                                 /*single_chunk_in_vram=*/single,
+                                                 shared_floor_b());
         };
         int w = try_win(nvme_ring_b, single_mode);
         if (w == 0 && nvme_min_ring_b < nvme_ring_b) w = try_win(nvme_min_ring_b, single_mode);
@@ -350,7 +351,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                 size_t(max_pass_w) * size_t(L) * (sizeof(float) + sizeof(__half)) +
                 size_t(max_pass_w) * size_t(K) * sizeof(float) +
                 size_t(std::min(chunk, max_pass_w) * K) * size_t(L) * sizeof(__half) + (size_t(16) << 20);
-            const size_t keep_pad = std::max(size_t(320) << 20,
+            const size_t keep_pad = shared_floor_b() + std::max(size_t(320) << 20,
                                              unbuilt_b + lazy_b + lazy_idx_b + ext_scr_est + dev_arena_est + (size_t(256) << 20));
             if (free_v <= keep_pad + stream_vram_b) {
                 trim_cuda_mempool();
@@ -406,13 +407,13 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
         if (!in_vram_streams && copy_s != s() && max_pass_subs >= 2) {
             const size_t alt_b = size_t(chunk) * h_stride * sizeof(float);
             const size_t free_v = device_free_bytes();
-            const size_t need_pad = unbuilt_planned_bytes() + remaining_lazy_vram_pad(sw_horizon) + (size_t(160) << 20);
+            const size_t need_pad = shared_floor_b() + unbuilt_planned_bytes() + remaining_lazy_vram_pad(sw_horizon) + (size_t(160) << 20);
             if (free_v > need_pad + alt_b) allow_streams_alt = true;
         }
         const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
         sp.allocate(max_pass_w, chunk, H, S, L, E, K, s(), copy_s, d2h_s, sw_cache, nvme_wave_slots, max_slot_b,
                     in_vram_streams, any_cpu_layer, pinned_cpu_x, max_pass_subs, allow_streams_alt, local_ranks,
-                    all_banked_moe_a8 ? sw_a8_wf : nullptr);
+                    all_banked_moe_a8 ? sw_a8_wf : nullptr, shared_floor_b());
         struct TempDequantScratchGuard {
             __half *& ptr; size_t & elems; __half * orig_ptr; size_t orig_elems;
             MixedExpertCache * cache = nullptr; bool attached_scratch = false;
@@ -430,7 +431,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
             sw_lazy_pad = (sw_lazy_pad > snap_b) ? (sw_lazy_pad - snap_b) : 0u;
         }
         const size_t borrow_pad = unbuilt_planned_bytes() + sw_lazy_pad +
-                                  nemochonk_indexer_shrink_keep(bank_keep_free, kNemoChonkMinDecodeReserve);
+                                  std::max(nemochonk_indexer_shrink_keep(bank_keep_free, kNemoChonkMinDecodeReserve), shared_floor_b());
         const bool shared_dq_scratch = sp.borrow_dequant_and_scratch(
             want_dq, dequant_half_max_elems, want_ext_scr, sw_transient_slots, max_slot_b,
             device_free_bytes(), borrow_pad,
