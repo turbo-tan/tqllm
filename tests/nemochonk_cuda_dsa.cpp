@@ -1755,9 +1755,85 @@ void test_mxfp4_expert_gemm_dynamic_and_fused_clamped_relu() {
     CHECK(cudaStreamDestroy(st) == cudaSuccess);
     std::fprintf(stderr, "nemochonk-cuda: mxfp4_expert_gemm dynamic + fused clamped_relu_sqr + vec8 OK\n");
 }
+
+void test_layer_dq_cache_unit() {
+    using Cache = NemoChonkCuda::LayerDqCache;
+    alignas(256) uint8_t buf[16384]{};
+
+    // Alignment padding, overflow guard, and reset of counters on re-init.
+    CHECK(Cache::aligned_usable_bytes(nullptr, 1024) == 0u);
+    CHECK(Cache::aligned_usable_bytes(buf + 1, 255) == 0u);
+    CHECK(Cache::aligned_usable_bytes(buf + 1, 256) == 1u);
+    CHECK(Cache::aligned_usable_bytes(reinterpret_cast<void *>(std::numeric_limits<uintptr_t>::max() - 10u), 1024) == 0u);
+
+    Cache c;
+    c.hits = 99; c.misses = 77;
+    c.init(buf + 13, sizeof(buf) - 13u, /*aliases=*/true);
+    CHECK(c.active() && c.aliases_bank_scratch && c.hits == 0 && c.misses == 0);
+    CHECK((reinterpret_cast<uintptr_t>(c.base) & 255u) == 0u);
+    CHECK(c.cap == sizeof(buf) - 256u);
+
+    const int dummy_a = 1, dummy_b = 2, dummy_m = 3;
+    const WeightFormat * fmt_a = reinterpret_cast<const WeightFormat *>(uintptr_t(0x1000));
+    const WeightFormat * fmt_b = reinterpret_cast<const WeightFormat *>(uintptr_t(0x2000));
+    Mat m0{&dummy_a, GGML_TQ3_4S, 16, 16, &dummy_b, fmt_a, &dummy_m, 7u};
+
+    // Pending RAII auto-rollback on scope exit without commit, then explicit commit.
+    {
+        auto p = c.reserve(m0, /*is_i8=*/true);
+        CHECK(bool(p) && (reinterpret_cast<uintptr_t>(p.data) & 255u) == 0u);
+        CHECK(p.sw != nullptr && (reinterpret_cast<uintptr_t>(p.sw) & 255u) == 0u);
+        CHECK(c.off == 512u);
+    }
+    CHECK(c.off == 0u && c.count == 0);
+
+    {
+        auto p = c.reserve(m0, /*is_i8=*/true);
+        CHECK(bool(p));
+        p.commit(m0);
+    }
+    CHECK(c.off == 512u && c.count == 1);
+    CHECK(c.lookup(m0, true) != nullptr && c.hits == 1u);
+
+    // Full key differentiation: is_i8, aux, fmt, meta, layout, type, rows, cols.
+    CHECK(c.lookup(m0, false) == nullptr);
+    Mat m_diff = m0; m_diff.aux = nullptr; CHECK(c.lookup(m_diff, true) == nullptr);
+    m_diff = m0; m_diff.fmt = fmt_b; CHECK(c.lookup(m_diff, true) == nullptr);
+    m_diff = m0; m_diff.meta = nullptr; CHECK(c.lookup(m_diff, true) == nullptr);
+    m_diff = m0; m_diff.layout = 8u; CHECK(c.lookup(m_diff, true) == nullptr);
+    m_diff = m0; m_diff.type = GGML_Q4_K; CHECK(c.lookup(m_diff, true) == nullptr);
+    m_diff = m0; m_diff.rows = 32; CHECK(c.lookup(m_diff, true) == nullptr);
+    CHECK(c.hits == 1u);
+
+    // read_only blocks reserve while preserving lookup; skip_i8_as_f16 resets on reset().
+    c.read_only = true;
+    c.skip_i8_as_f16 = true;
+    CHECK(!bool(c.reserve(m0, false)));
+    CHECK(c.lookup(m0, true) != nullptr && c.hits == 2u);
+    c.reset();
+    CHECK(c.off == 0u && c.count == 0 && !c.read_only && !c.skip_i8_as_f16 && c.hits == 2u);
+
+    // kMaxEntries saturation + capacity exhaustion clean rollback.
+    for (int i = 0; i < Cache::kMaxEntries; ++i) {
+        Mat mi = m0;
+        mi.layout = uint32_t(i + 1);
+        auto p = c.reserve(mi, false);
+        CHECK(bool(p));
+        p.commit(mi);
+    }
+    CHECK(c.count == Cache::kMaxEntries);
+    Mat m_over = m0; m_over.layout = 999u;
+    CHECK(!bool(c.reserve(m_over, false)));
+
+    c.reset();
+    Mat m_huge = m0; m_huge.rows = 1024; m_huge.cols = 1024;
+    CHECK(!bool(c.reserve(m_huge, false)) && c.off == 0u);
+    std::fprintf(stderr, "nemochonk-cuda: LayerDqCache unit tests OK\n");
+}
 }  // namespace
 
 void run_nemochonk_dsa_tc_tests() {
+    test_layer_dq_cache_unit();
     test_clamped_relu_sqr_grouped();
     test_mxfp4_expert_gemm_dynamic_and_fused_clamped_relu();
     test_dsa_indexer_tensor_core();

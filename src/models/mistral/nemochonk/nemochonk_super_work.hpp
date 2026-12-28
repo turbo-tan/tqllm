@@ -133,6 +133,13 @@ struct NemoChonkSuperWork {
     NemoChonkAsyncAlloc whole_a8_mem;
     A8Act whole_a8{};
 
+    // Optional per-layer dense dequant cache (Pass A & Finalize only): dequantizes each EXL3/IQ/K-quant dense
+    // weight once per layer instead of repeating per sub-chunk. Uses synchronous dedicated VRAM when surplus
+    // headroom above the full decode reserve fits the peak layer, or aliases MixedExpertCache's idle transient
+    // scratch during Pass A (0 extra VRAM, zero CUDA mempool retention).
+    NemoChonkAlloc layer_dq_mem;
+    NemoChonkCuda::LayerDqCache layer_dq{};
+
     void settle_fences() noexcept {
         if (stage) stage->settle();
         for (int b = 0; b < 2; ++b) {
@@ -564,6 +571,92 @@ struct NemoChonkSuperWork {
         if (bytes == 0 || free_v <= need_pad || (free_v - need_pad) < bytes) return;
         whole_a8_mem = try_alloc_async(bytes, stream);
         if (whole_a8_mem) whole_a8 = wf->a8_act_view(whole_a8_mem.get(), cols, tokens);
+    }
+
+    void attach_layer_dq(size_t max_layer_bytes, size_t free_v, size_t ded_pad,
+                         MixedExpertCache * bank, const void * dequant_half_ptr,
+                         size_t cap_override = std::numeric_limits<size_t>::max()) noexcept {
+        const size_t want_max = std::min(max_layer_bytes, cap_override);
+        if (want_max == 0) return;
+        const size_t headroom = (free_v > ded_pad) ? (free_v - ded_pad) : 0u;
+        void * bank_ptr = (bank && bank->transient_scratch_slots() >= 2) ? bank->transient_scratch_data() : nullptr;
+        size_t bank_b = bank_ptr ? std::min(bank->transient_scratch_bytes(), cap_override) : 0u;
+        if (bank_ptr == dequant_half_ptr) { bank_ptr = nullptr; bank_b = 0u; }
+        const size_t bank_usable = NemoChonkCuda::LayerDqCache::aligned_usable_bytes(bank_ptr, bank_b);
+
+        auto try_ded = [&](size_t bytes) noexcept -> bool {
+            if (bytes == 0) return false;
+            void * p = nullptr;
+            if (cudaMalloc(&p, bytes) != cudaSuccess || !p) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            layer_dq_mem.reset(p);
+            layer_dq.init(p, bytes, /*aliases=*/false);
+            if (layer_dq.active()) return true;
+            layer_dq_mem.reset();
+            return false;
+        };
+
+        // Prefer zero-VRAM transient-scratch aliasing when it covers the full peak layer; else use synchronous
+        // dedicated VRAM only when surplus headroom above the full decode reserve fits the peak layer; else fall
+        // back to partial transient-scratch aliasing (0 extra VRAM) or partial synchronous dedicated VRAM.
+        if (bank_usable >= want_max) {
+            layer_dq.init(bank_ptr, bank_b, /*aliases=*/true);
+            return;
+        }
+        if (headroom >= want_max && try_ded(want_max)) return;
+        if (bank_usable > 0) {
+            layer_dq.init(bank_ptr, bank_b, /*aliases=*/true);
+            return;
+        }
+        constexpr size_t kMinDedicatedLayerDq = size_t(1) << 20;
+        const size_t partial = std::min(want_max, headroom);
+        if (partial >= kMinDedicatedLayerDq || (want_max < kMinDedicatedLayerDq && headroom >= want_max)) {
+            (void)try_ded(partial);
+        }
+    }
+};
+
+struct LayerDqScope {
+    NemoChonkCuda::LayerDqCache *& slot;
+    NemoChonkCuda::LayerDqCache * cache = nullptr;
+    MixedExpertCache * bank = nullptr;
+    bool aliases = false;
+    bool released = false;
+
+    LayerDqScope(NemoChonkCuda::LayerDqCache *& slot_ref, NemoChonkCuda::LayerDqCache * c,
+                 MixedExpertCache * bank_p, bool enable)
+        : slot(slot_ref), cache(c), bank(bank_p),
+          aliases(enable && c && c->active() && c->aliases_bank_scratch) {
+        if (enable && c && c->active()) {
+            if (aliases && bank) {
+                bank->wait_transient_scratch(0);
+                bank->wait_transient_scratch(1);
+            }
+            c->reset();
+            slot = c;
+        }
+    }
+    void end() {
+        if (released) return;
+        released = true;
+        const bool wrote = slot && slot->off > 0;
+        if (slot) { slot->reset(); slot = nullptr; }
+        if (aliases && bank && wrote) {
+            bank->release_transient_scratch(0);
+            bank->release_transient_scratch(1);
+        }
+    }
+    ~LayerDqScope() noexcept {
+        if (released) return;
+        released = true;
+        const bool wrote = slot && slot->off > 0;
+        if (slot) { slot->reset(); slot = nullptr; }
+        if (aliases && bank && wrote) {
+            try { bank->release_transient_scratch(0); } catch (...) {}
+            try { bank->release_transient_scratch(1); } catch (...) {}
+        }
     }
 };
 

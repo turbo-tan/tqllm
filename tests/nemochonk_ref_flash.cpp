@@ -1737,6 +1737,102 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 check_logits_parity((std::string("[EXL3 HF 96-tok super-window] ") + pl.tag).c_str(), sw_ref, sw, 0.12, 0.998);
             }
 
+            // Bit-exact (0-ULP) parity of per-layer dense dequant cache across bank transient-scratch aliasing
+            // (warmed Pass A <-> Pass B cross-stream fences), synchronous dedicated VRAM, tiny partial-slab fallback,
+            // <64 prefix sub-chunks (skip_i8_as_f16), and prefill_int8=0 (fits_dq FP16), checking both logits and MTP.
+            if (!mixed) {
+                std::vector<uint32_t> pf220(220);
+                for (size_t i = 0; i < pf220.size(); ++i) pf220[i] = uint32_t(3 + (i * 19) % (V - 3));
+                const int H_ht = cfg_ht.hidden;
+
+                struct LdqRes {
+                    std::vector<float> lg;
+                    std::vector<float> mtp_h;
+                    uint64_t hits = 0;
+                    uint64_t scr_copies = 0;
+                    bool aliased = false;
+                    bool has_scr = false;
+                };
+                auto run_ldq = [&](size_t cap_ov, bool full_bank, int pf_i8 = -1,
+                                   size_t sys_t = 80u, size_t anc_t = 160u) -> LdqRes {
+                    auto eng_ldq = make_nemochonk_engine(gh_f, cfg_ht, 256, {0, uint32_t(cfg_ht.n_layer)}, {},
+                                                         full_bank ? size_t(128) << 20 : ht_partial_b,
+                                                         size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true,
+                                                         /*prompt_cache=*/true, /*prefill_int8=*/pf_i8);
+                    auto * nc_ldq = dynamic_cast<NemoChonkCuda *>(eng_ldq.get());
+                    CHECK(nc_ldq != nullptr && nc_ldq->bank != nullptr);
+                    nc_ldq->set_ignore_eos(true);
+                    CHECK(nc_ldq->prompt_cache_on);
+                    nc_ldq->spec_draft_limit = 2;
+                    if (!full_bank) {
+                        nemochonk_fit_host_tier(*eng_ldq);
+                        // Identical warmup populates VRAM banks + HostTier RAM so the measured pass executes
+                        // real Pass-B stage_transient_scratch on miss_stream across Pass-A <-> Pass-B fences.
+                        // Pass do_sample=true because layer 1 is the final layer (skip_final_moe otherwise).
+                        nc_ldq->layer_dq_cap_override = 0u;
+                        (void)nc_ldq->prefill_super_window(pf220.data(), 0, 96, /*do_sample=*/true, false, false, false, 96u);
+                        CHECK(nc_ldq->bank->bank_ready(0));
+                    }
+                    LdqRes r;
+                    r.has_scr = nc_ldq->bank->transient_scratch_slots() >= 2 && nc_ldq->bank->transient_scratch_data() != nullptr;
+                    const uint64_t pre_copies = nc_ldq->bank->stats().miss_copies;
+                    nc_ldq->layer_dq_cap_override = cap_ov;
+                    (void)nc_ldq->prefill_super_window(pf220.data(), 0, int(pf220.size()), /*do_sample=*/true,
+                                                       /*need_logits_on_rank0=*/true, /*client=*/true, /*ingest_mtp=*/true,
+                                                       uint32_t(pf220.size()), 0u, sys_t, anc_t);
+                    nc_ldq->layer_dq_cap_override = std::numeric_limits<size_t>::max();
+                    r.hits = nc_ldq->last_layer_dq_hits;
+                    r.scr_copies = nc_ldq->bank->stats().miss_copies - pre_copies;
+                    r.aliased = nc_ldq->last_layer_dq_aliased;
+                    r.lg.resize(static_cast<size_t>(V));
+                    r.mtp_h.resize(static_cast<size_t>(H_ht));
+                    CHECK(cudaMemcpy(r.lg.data(), nc_ldq->scores, r.lg.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                    CHECK(cudaMemcpy(r.mtp_h.data(), nc_ldq->mtp.h_prev_last, r.mtp_h.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                    return r;
+                };
+                auto check_ldq_eq = [](const LdqRes & a, const LdqRes & b) {
+                    CHECK(std::memcmp(a.lg.data(), b.lg.data(), a.lg.size() * sizeof(float)) == 0);
+                    CHECK(std::memcmp(a.mtp_h.data(), b.mtp_h.data(), a.mtp_h.size() * sizeof(float)) == 0);
+                };
+
+                // 1) Warmed partial-VRAM + HostTier: proves live Pass-B stage_transient_scratch + aliased Pass-A cache.
+                const auto r_off = run_ldq(0u, false);
+                const auto r_scr = run_ldq(std::numeric_limits<size_t>::max(), false);
+                const auto r_tiny = run_ldq(size_t(384) << 10, false);
+                CHECK(r_off.hits == 0u && !r_off.aliased && r_off.has_scr && r_off.scr_copies > 0u);
+                CHECK(r_scr.hits > 0u && r_scr.aliased && r_scr.scr_copies == r_off.scr_copies);
+                CHECK(r_tiny.hits > 0u && r_tiny.hits < r_scr.hits && r_tiny.aliased);
+                check_ldq_eq(r_scr, r_off);
+                check_ldq_eq(r_tiny, r_off);
+
+                // 2) Short <64 prefix sub-chunk {40, 90, 90}: skip_i8_as_f16 preserves INT8 hits on later sub-chunks.
+                const auto r_pre_off = run_ldq(0u, false, -1, 40u, 130u);
+                const auto r_pre_on = run_ldq(std::numeric_limits<size_t>::max(), false, -1, 40u, 130u);
+                CHECK(r_pre_on.hits > 0u && r_pre_on.aliased);
+                check_ldq_eq(r_pre_on, r_pre_off);
+
+                // 3) Full-VRAM bank: synchronous dedicated VRAM layer_dq + dedicated tiny partial-slab fallback.
+                const auto r_full_off = run_ldq(0u, true);
+                const auto r_full_ded = run_ldq(std::numeric_limits<size_t>::max(), true);
+                const auto r_full_tiny = run_ldq(size_t(384) << 10, true);
+                CHECK(r_full_off.hits == 0u && r_full_ded.hits == r_scr.hits && !r_full_ded.aliased);
+                CHECK(r_full_tiny.hits > 0u && r_full_tiny.hits < r_full_ded.hits && !r_full_tiny.aliased);
+                check_ldq_eq(r_full_ded, r_full_off);
+                check_ldq_eq(r_full_tiny, r_full_off);
+
+                // 4) prefill_int8=0 (fits_dq FP16 dequant path): 0-ULP parity on scores + MTP.
+                const auto r_f16_off = run_ldq(0u, true, /*pf_i8=*/0);
+                const auto r_f16_ded = run_ldq(std::numeric_limits<size_t>::max(), true, /*pf_i8=*/0);
+                CHECK(r_f16_off.hits == 0u && r_f16_ded.hits > 0u && !r_f16_ded.aliased);
+                check_ldq_eq(r_f16_ded, r_f16_off);
+
+                std::fprintf(stderr, "nemochonk-parity [EXL3 HF layer_dq 220t M=3]: 0-ULP BIT-EXACT "
+                             "(scr=%llu copies=%llu pre=%llu ded=%llu tiny=%llu f16=%llu)\n",
+                             (unsigned long long)r_scr.hits, (unsigned long long)r_scr.scr_copies,
+                             (unsigned long long)r_pre_on.hits, (unsigned long long)r_full_ded.hits,
+                             (unsigned long long)r_full_tiny.hits, (unsigned long long)r_f16_ded.hits);
+            }
+
             // CPU reference of the same folder against the full bank (the small model above has 256-row experts; these run
             // the 512-column prompt kernels).
             NemoChonkCpuRef cpu_ht(gh_f, cfg_ht);
