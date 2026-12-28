@@ -1294,7 +1294,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                         }
                         const int max_cpu_asgs = int(std::min<size_t>(sp.sw_cpu_cap, size_t(std::numeric_limits<int>::max())));
                         const std::vector<int> cpu_cand = host_tier_select_prefill_cpu_experts(
-                            buckets, res_mask, in_tier_mask, moe_slot_bytes[size_t(mi)], cpu_pf_threads,
+                            buckets, res_mask, in_tier_mask, mean_moe_slot_bytes(mi), cpu_pf_threads,
                             gpu_eff_pcie, disk_gbps, /*max_tok_per_expert=*/32, max_cpu_asgs, cpu_cost,
                             /*exclude_mask=*/nullptr, host_ddr_gbps);
                         if (!cpu_cand.empty()) {

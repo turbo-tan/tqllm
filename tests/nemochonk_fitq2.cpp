@@ -1777,15 +1777,26 @@ void test_mixed_code_fitq2_compact_host_tier() {
 
     NemoChonkCuda gpu_full(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
                            size_t(512) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/false, false);
+    gpu_full.preload_full_banks();
     NemoChonkCuda gpu_part(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
                            part_budget, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/false, false);
     gpu_part.fit_host_tier();
     CHK(gpu_part.host_tier != nullptr && gpu_part.host_tier->has_expert_classes());
     CHK(gpu_part.host_tier->classes() == 3);
     CHK(gpu_part.host_tier->layer_backing_bytes(0) < gpu_part.moe_slot_bytes[0] * size_t(n_exp));
-    CHK(gpu_part.moe_bank[0].sized != nullptr);
-    if (HostTierCpuExec::default_threads() > 0) {
-        CHK(gpu_part.moe_cpu_desc[0].compact_sized != nullptr);
+    CHK(gpu_part.moe_bank[0].sized != nullptr &&
+        gpu_part.mean_moe_slot_bytes(0) < gpu_part.moe_slot_bytes[0] &&
+        gpu_part.mean_moe_slot_bytes(0) == gpu_part.moe_bank[0].sized->mean_bytes());
+    if (HostTierCpuExec::default_threads() > 0) CHK(gpu_part.moe_cpu_desc[0].compact_sized != nullptr);
+
+    // Defensive contracts on prepare_shared_a8 (null array, count < 2, stray mask bits >= count).
+    {
+        A8Act dummy_a8{};
+        const Mat * one_m[1] = {&gpu_full.local[1].wq};
+        const Mat * sparse_m[2] = {&gpu_full.local[1].wq, nullptr};
+        CHK(!gpu_full.prepare_shared_a8(nullptr, 2, 0x03u, gpu_full.x_buf, 1, dummy_a8) &&
+            !gpu_full.prepare_shared_a8(one_m, 1, 0x03u, gpu_full.x_buf, 1, dummy_a8) &&
+            !gpu_full.prepare_shared_a8(sparse_m, 2, 0x03u, gpu_full.x_buf, 1, dummy_a8));
     }
 
     // Verify NemoChonkCuda::a8_ws_or_null fails loudly when undersized during active CUDA graph capture.
@@ -1819,6 +1830,51 @@ void test_mixed_code_fitq2_compact_host_tier() {
         tf = gpu_full.step(tf, pos, true, nullptr);
         tp = gpu_part.step(tp, pos, true, nullptr);
         CHK(tf == tp);
+    }
+    // Verify NemoChonk CUDA graph A8 workspace guards (dense, expert, mixed u_a8^d_a8, grouped fallback)
+    // reject undersized workspaces cleanly and fall back to eager without throwing.
+    CHK(gpu_full.decode_graph_stats().captures >= 1u && gpu_full.decode_graph_a8_ws_fits(1, true) &&
+        gpu_full.a8_exp_ws_fits(0, 1) && gpu_full.a8_exp_ws_fits(0, 2));
+    {
+        const size_t saved_d = gpu_full.a8_dense_ws_bytes, saved_act = gpu_full.a8_exp_act_ws_bytes,
+                     saved_ex = gpu_full.a8_exp_extra_ws_bytes;
+        const auto saved_fmts0 = gpu_full.moe_a8_fmts[0];
+        const uint8_t saved_is0 = gpu_full.moe_is_a8[0];
+        // Mixed A8/non-A8 expert layer (u_a8 ^ d_a8): guard n=1 active projection, reject n>1.
+        gpu_full.moe_a8_fmts[0][1] = nullptr; gpu_full.moe_is_a8[0] = 0u;
+        CHK(gpu_full.a8_exp_ws_fits(0, 1) && !gpu_full.a8_exp_ws_fits(0, 2));
+        gpu_full.a8_exp_act_ws_bytes = 16u;
+        CHK(!gpu_full.a8_exp_ws_fits(0, 1));
+        gpu_full.a8_exp_act_ws_bytes = saved_act; gpu_full.moe_a8_fmts[0] = saved_fmts0; gpu_full.moe_is_a8[0] = saved_is0;
+        // Grouped-route branch (dmap_gu == nullptr at n > 1).
+        int * saved_dmap_gu = gpu_full.dmap_gu;
+        gpu_full.dmap_gu = nullptr;
+        CHK(gpu_full.a8_exp_ws_fits(0, 2));
+        gpu_full.a8_exp_extra_ws_bytes = 16u;
+        CHK(!gpu_full.a8_exp_ws_fits(0, 2));
+        gpu_full.a8_exp_extra_ws_bytes = saved_ex; gpu_full.dmap_gu = saved_dmap_gu;
+        // Undersized expert workspace alone must skip capture and run eager cleanly.
+        gpu_full.clear_decode_graphs();
+        gpu_full.a8_exp_extra_ws_bytes = 16u;
+        CHK(!gpu_full.a8_exp_ws_fits(0, 1) && !gpu_full.decode_graph_a8_ws_fits(1, false));
+        const uint64_t cap0 = gpu_full.decode_graph_stats().captures;
+        tf = gpu_full.step(tf, uint32_t(prompt.size()) + 6u, true, nullptr);
+        tp = gpu_part.step(tp, uint32_t(prompt.size()) + 6u, true, nullptr);
+        CHK(tf == tp && gpu_full.decode_graph_stats().captures == cap0);
+        gpu_full.a8_exp_extra_ws_bytes = saved_ex;
+        // Undersized dense workspace must skip full-step, layer, and head capture and run eager cleanly.
+        gpu_full.clear_decode_graphs();
+        gpu_full.a8_dense_ws_bytes = 16u;
+        CHK(!gpu_full.layer_a8_dense_ws_fits(gpu_full.local[1], 1) && !gpu_full.decode_graph_a8_ws_fits(1, true));
+        const uint64_t cap1 = gpu_full.decode_graph_stats().captures, lcap1 = gpu_full.layer_graph_stats().captures;
+        for (int s = 7; s < 9; ++s) {
+            const uint32_t pos = uint32_t(prompt.size()) + uint32_t(s);
+            tf = gpu_full.step(tf, pos, true, nullptr);
+            tp = gpu_part.step(tp, pos, true, nullptr);
+            CHK(tf == tp);
+        }
+        CHK(gpu_full.decode_graph_stats().captures == cap1 && gpu_full.layer_graph_stats().captures == lcap1);
+        gpu_full.a8_dense_ws_bytes = saved_d;
     }
     std::printf("  mixed-code FITQ2 compact HostTier OK (classes=%d, backing=%.2f vs widest=%.2f MiB, cos=%.6f)\n",
                 gpu_part.host_tier->classes(),

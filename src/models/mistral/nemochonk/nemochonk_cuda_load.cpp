@@ -7,6 +7,7 @@
 #include "device_free_cuda.hpp"
 #include "fitq_v2.hpp"
 #include "formats/weight/nvfp4_mma_experts.cuh"
+#include "host_tier_attach.hpp"
 #include "os_file.hpp"
 #include "quant_kernels.cuh"
 #include "tp_comm.hpp"
@@ -300,9 +301,7 @@ NemoChonkCuda::~NemoChonkCuda() {
     }
     if (host_tier) {
         (void)cudaDeviceSynchronize();
-        for (int k = host_tier->chunks() - 1; k >= 0; --k) {
-            if (char * m = host_tier->release_chunk_noexcept(k)) free_host_tier_chunk(k, m);
-        }
+        host_tier_release_all_noexcept(*host_tier, host_tier_chunks);
     }
     // Destroy all CUDA resources while owner_dev is still active (member dtors run after dev_guard unwinds).
     sw_cache.release();
@@ -546,11 +545,12 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
     auto a8_share_mask = [](const std::vector<std::vector<char>> & keys) -> uint8_t {
         uint8_t best = 0u;
         int best_cnt = 1;
-        for (size_t i = 0; i < keys.size(); ++i) {
+        const size_t n = std::min<size_t>(keys.size(), 8u);
+        for (size_t i = 0; i < n; ++i) {
             if (keys[i].empty()) continue;
             uint8_t mask = uint8_t(1u << i);
             int cnt = 1;
-            for (size_t j = i + 1; j < keys.size(); ++j)
+            for (size_t j = i + 1; j < n; ++j)
                 if (keys[j] == keys[i]) { mask |= uint8_t(1u << j); ++cnt; }
             if (cnt > best_cnt) { best_cnt = cnt; best = mask; }
         }

@@ -200,12 +200,13 @@ bool Ds41Cuda::project_i8_on_the_fly(const Mat &w, const float *input_f32, const
     return project_i8_prequant(w, {i8_gemm->w8(), i8_sw}, input_f32, input_h, output, n, pre_x8, pre_sx);
 }
 
-void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized) {
+void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized,
+                                    const A8Act *shared_a8) {
     if (n <= 0) return;
     if (w.fmt && w.fmt->has_a8()) {
-        const size_t need_ws = w.fmt->a8_workspace_bytes(w, n, false);
+        const size_t need_ws = w.fmt->a8_workspace_bytes(w, n, shared_a8 != nullptr);
         w.fmt->project_a8(w, input, output, A8OutMode::F32, n, s(),
-                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need_ws, s()));
+                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need_ws, s()), shared_a8);
         return;
     }
     const float one = 1.f, zero = 0.f;
@@ -315,8 +316,8 @@ void Ds41Cuda::project_with_half_weights(const Mat &w, const __half *w_h, const 
         throw std::runtime_error("deepseek41: projection GEMM failed with status " + std::to_string(status));
 }
 
-void Ds41Cuda::project(const Mat &w, const float *input, float *output, int n) {
-    project_with_dequant(w, input, output, n, false);
+void Ds41Cuda::project(const Mat &w, const float *input, float *output, int n, const A8Act *shared_a8) {
+    project_with_dequant(w, input, output, n, false, shared_a8);
 }
 
 void Ds41Cuda::project_half(const Mat &w, const float *input_f32, const __half *input_h, float *output) {
@@ -914,12 +915,8 @@ void Ds41Cuda::decode_shared_expert(const Ds41Layer &w, int layer, const __half 
         w.shared_up.mat.fmt && w.shared_up.mat.fmt->has_a8()) {
         const Mat &desc = moe_a8_in_desc[size_t(local_layer)];
         desc.fmt->act_a8(desc, x, 1, cfg.hidden, sa, s());
-        const size_t g_ws = w.shared_gate.mat.fmt->a8_workspace_bytes(w.shared_gate.mat, 1, true);
-        const size_t u_ws = w.shared_up.mat.fmt->a8_workspace_bytes(w.shared_up.mat, 1, true);
-        w.shared_gate.mat.fmt->project_a8(w.shared_gate.mat, nullptr, gate_f, A8OutMode::F32, 1, s(),
-                                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, g_ws, s()), &sa);
-        w.shared_up.mat.fmt->project_a8(w.shared_up.mat, nullptr, up_f, A8OutMode::F32, 1, s(),
-                                        a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, u_ws, s()), &sa);
+        project(w.shared_gate.mat, nullptr, gate_f, 1, &sa);
+        project(w.shared_up.mat, nullptr, up_f, 1, &sa);
     } else {
         project_pair_half(w.shared_gate.mat, w.shared_up.mat, x, xh, gate_f, up_f);
     }
@@ -1608,12 +1605,8 @@ void Ds41Cuda::verify_shared_expert(const Ds41Layer &w, int layer, int n, const 
         w.shared_up.mat.fmt && w.shared_up.mat.fmt->has_a8()) {
         const Mat &desc = moe_a8_in_desc[size_t(local_layer)];
         desc.fmt->act_a8(desc, x, n, cfg.hidden, sa, s());
-        const size_t g_ws = w.shared_gate.mat.fmt->a8_workspace_bytes(w.shared_gate.mat, n, true);
-        const size_t u_ws = w.shared_up.mat.fmt->a8_workspace_bytes(w.shared_up.mat, n, true);
-        w.shared_gate.mat.fmt->project_a8(w.shared_gate.mat, nullptr, gate_f, A8OutMode::F32, n, s(),
-                                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, g_ws, s()), &sa);
-        w.shared_up.mat.fmt->project_a8(w.shared_up.mat, nullptr, up_f, A8OutMode::F32, n, s(),
-                                        a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, u_ws, s()), &sa);
+        project(w.shared_gate.mat, nullptr, gate_f, n, &sa);
+        project(w.shared_up.mat, nullptr, up_f, n, &sa);
     } else if (!(xh && w.shared_gate.mat.fmt && !w.shared_gate.mat.fmt->has_a8() &&
                  w.shared_gate.mat.fmt == w.shared_up.mat.fmt &&
                  w.shared_gate.mat.cols == w.shared_up.mat.cols && n <= w.shared_gate.mat.fmt->max_matvec_cols() &&
@@ -1656,7 +1649,7 @@ bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) co
     if (!a8_exp_ws_fits(1)) return false;
     auto mv_ok = [this](const Mat &m) {
         if (!m.fmt) return true;
-        if (m.fmt->has_a8()) return a8_dense_ws && m.fmt->a8_workspace_bytes(m, 1, false) <= a8_dense_ws_bytes;
+        if (m.fmt->has_a8()) return a8_dense_ws_fits(m, 1, a8_dense_ws, a8_dense_ws_bytes);
         return 1 <= m.fmt->max_matvec_cols();
     };
     if ((w.attn.fn.mat.fmt && w.attn.fn.mat.fmt->has_a8() && !mv_ok(w.attn.fn.mat)) ||
@@ -1714,7 +1707,7 @@ bool Ds41Cuda::can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, in
     if (!a8_exp_ws_fits(n)) return false;
     auto mv_ok = [this, n](const Mat &m) {
         if (!m.fmt) return true;
-        if (m.fmt->has_a8()) return a8_dense_ws && m.fmt->a8_workspace_bytes(m, n, false) <= a8_dense_ws_bytes;
+        if (m.fmt->has_a8()) return a8_dense_ws_fits(m, n, a8_dense_ws, a8_dense_ws_bytes);
         return n <= m.fmt->max_matvec_cols();
     };
     if ((w.attn.fn.mat.fmt && w.attn.fn.mat.fmt->has_a8() && !mv_ok(w.attn.fn.mat)) ||

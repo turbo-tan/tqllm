@@ -808,8 +808,6 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;
     HostPinnedChunkTable host_tier_chunks;
-    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp = true,
-                                 size_t avail_hint = 0, size_t total_hint = 0) noexcept;
     void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept;
     int attach_host_tier_chunks(int max_add, size_t ram_floor, size_t vram_floor = 0, bool allow_thp = true);
     std::unique_ptr<MixedExpertCache> bank;
@@ -825,6 +823,12 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t moe_bank_bytes(int mi, int slots) const {
         if (mi < 0 || size_t(mi) >= moe_slot_bytes.size() || !moe_slot_bytes[size_t(mi)]) return 0;
         return moe_bank[size_t(mi)].at(slots);
+    }
+    size_t mean_moe_slot_bytes(int mi) const noexcept {
+        if (mi < 0) return 0u;
+        if (size_t(mi) < moe_bank.size() && moe_bank[size_t(mi)].banked())
+            return moe_bank[size_t(mi)].mean(cfg.n_expert);
+        return size_t(mi) < moe_slot_bytes.size() ? moe_slot_bytes[size_t(mi)] : 0u;
     }
     size_t max_moe_slot_bytes = 0;
     size_t cpu_pf_max_asg = 0;
@@ -978,6 +982,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     bool copy_index_on() const noexcept { return spec_draft_limit > 0 && (!mtp_enabled || model_fitq2_or_x3_experts); }
     bool prefill_lot_scan() const noexcept { return fitq2_or_x3_experts() ? host_tier_scan_bypass : host_tier_partial_ram; }
     std::vector<uint8_t> moe_is_a8;           // [n_local_moe] 1 when both routed up and down use has_expert_a8()
+    std::vector<std::array<const WeightFormat *, 2>> moe_a8_fmts;  // [n_local_moe] {up, down} A8 formats (null if non-A8)
     void * a8_exp_act_ws = nullptr;           // non-owning slice of a8_dense_ws for expert A8Act ws
     size_t a8_exp_act_ws_bytes = 0;
     void * a8_exp_extra_ws = nullptr;         // non-owning slice of a8_dense_ws for expert A8 partials/tiles ws
@@ -1117,6 +1122,9 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     static void * a8_ws_or_null(void * base, size_t cap, size_t need, cudaStream_t stream) {
         return tqllm::a8_ws_or_null(base, cap, need, stream, "nemochonk");
     }
+    bool a8_exp_ws_fits(int mi, int n) const;
+    bool layer_a8_dense_ws_fits(const NemoChonkLayer & w, int n) const;
+    bool decode_graph_a8_ws_fits(int n, bool include_head) const;
     bool mat_wants_half(const Mat & m, int n) const;
     bool dsa_wants_half(const NemoChonkLayer & w, int n) const;
     bool prepare_shared_a8(const Mat & anchor, const float * x_f32, int n, A8Act & out);
@@ -1139,7 +1147,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     void run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify,
                    const int * d_pos = nullptr, const NemoChonkDsaGraphPlan * dsa_plan = nullptr);
     void run_2mat_ffn(const Mat & up, const Mat & down, float * out, int n, const __half * x_h);
-    void finalize_a8_workspaces(const std::vector<const WeightFormat *> & exp_fmts);
+    void finalize_a8_workspaces();
     void project_2mat_experts_a8(int mi, const Mat & u, const Mat & d, const float * lat_p,
                                  const A8ExpertRoutes & routes, int act_rows, __nv_bfloat16 * out_b,
                                  const A8Act * pre_shared = nullptr, const int * host_counts = nullptr);

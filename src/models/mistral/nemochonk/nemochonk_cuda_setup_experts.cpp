@@ -85,7 +85,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             fit_hint->tier_fit_ctx = bound;
             fit_hint->no_tier_fit_ctx = bound;
         }
-        finalize_a8_workspaces({});
+        finalize_a8_workspaces();
         return lazy_vram_reserve + lazy_kv_unmapped_b;
     }
 
@@ -110,6 +110,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     moe_ff.assign(size_t(n_local_moe), cfg.ff_exp_default);
     moe_a8_in_desc.assign(size_t(n_local_moe), Mat{});
     moe_is_a8.assign(size_t(n_local_moe), 0);
+    moe_a8_fmts.assign(size_t(n_local_moe), {nullptr, nullptr});
     fitq2_experts = false;
     x3_experts = false;
     moe_res_first_eligible.assign(size_t(n_local_moe), 0);
@@ -229,6 +230,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         const bool d_a8 = wfd && wfd->has_expert_a8();
         if (u_a8 || d_a8) {
             any_a8_experts = true;
+            moe_a8_fmts[size_t(mi)] = {u_a8 ? wfu : nullptr, d_a8 ? wfd : nullptr};
             if (u_a8 && d_a8) moe_is_a8[size_t(mi)] = 1;
             const size_t dot = up_name.rfind("ffn_up_exps.weight");
             if (dot != std::string::npos && u_a8) {
@@ -271,17 +273,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         expert_act_f = alloc<float>(C * K * F);
         routed_lat_f = alloc<float>(C * K * L);
     }
-    {
-        std::vector<const WeightFormat *> fmts(size_t(n_local_moe), nullptr);
-        if (any_a8_experts) {
-            for (int mi = 0; mi < n_local_moe; ++mi) {
-                const WeightFormat * u_wf = (*projs)[size_t(mi)][1].wf;
-                const WeightFormat * d_wf = (*projs)[size_t(mi)][2].wf;
-                fmts[size_t(mi)] = (u_wf && u_wf->has_expert_a8()) ? u_wf : ((d_wf && d_wf->has_expert_a8()) ? d_wf : nullptr);
-            }
-        }
-        finalize_a8_workspaces(fmts);
-    }
+    finalize_a8_workspaces();
 
     bank_keep_free = keep_free;
     bank_budget_explicit = (budget > 0);

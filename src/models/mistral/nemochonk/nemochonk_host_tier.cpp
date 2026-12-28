@@ -60,11 +60,6 @@ bool host_tier_high_cap(size_t model_experts_b, size_t model_total_b) noexcept {
 
 }  // namespace
 
-char * NemoChonkCuda::alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp,
-                                            size_t avail_hint, size_t total_hint) noexcept {
-    return host_tier_chunks.alloc(chunk_idx, bytes, host_tier_reserve_b, allow_thp, avail_hint, total_hint);
-}
-
 void NemoChonkCuda::free_host_tier_chunk(int chunk_idx, char * ptr) noexcept {
     host_tier_chunks.free(chunk_idx, ptr);
 }
@@ -141,23 +136,8 @@ void NemoChonkCuda::detach_host_tier_from_bank(const char * what) {
 bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     const size_t chunk_b = host_tier->chunk_bytes();
     const int min_blocks = std::max(cfg.n_expert_used * 2, 32);
-    bool class_ok = attached >= host_tier_min_viable_chunks;
-    for (const auto & lw : local) {
-        if (!lw.has_moe || lw.float_experts[0].p) continue;
-        if (!host_tier->has_layer(lw.moe_idx) || host_tier->class_active_blocks(lw.moe_idx) < min_blocks) {
-            class_ok = false;
-            break;
-        }
-    }
-    if (class_ok && mtp.loaded && mtp.layer.has_moe && !mtp.layer.float_experts[0].p) {
-        if (!host_tier->has_layer(mtp.layer.moe_idx) || host_tier->class_active_blocks(mtp.layer.moe_idx) < min_blocks) {
-            class_ok = false;
-        }
-    }
-    if (!class_ok) {
-        for (int k = host_tier->chunks() - 1; k >= 0; --k) {
-            if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
-        }
+    if (attached < host_tier_min_viable_chunks || !host_tier->layers_viable(min_blocks)) {
+        host_tier_detach_all(*host_tier, host_tier_chunks);
         host_tier_partial_ram = false;
         host_tier_scan_bypass = false;
         host_tier_copy_back = false;
@@ -170,19 +150,8 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     }
 
     const size_t attached_bytes = size_t(attached) * chunk_b;
-    // Compare attached backing bytes against total/VRAM bytes expressed in the same tier-backing unit
-    // (when size-class coalescing pads smaller layers up to their pool's max slot size, comparing raw
-    // payload bytes would overestimate coverage by up to kHostTierDefaultCoalesceRatio).
-    size_t tier_unit_total_b = 0;
-    for (int mi = 0; mi < n_local_moe; ++mi) {
-        if (host_tier->has_layer(mi)) tier_unit_total_b += host_tier->layer_backing_bytes(mi);
-    }
-    const size_t eff_total_b = (tier_unit_total_b > host_tier_total_experts_b) ? tier_unit_total_b : host_tier_total_experts_b;
-    const size_t eff_vram_b = (eff_total_b > host_tier_total_experts_b && host_tier_total_experts_b > 0)
-                                  ? std::min(eff_total_b,
-                                             size_t(double(host_tier_vram_bank_b) *
-                                                    (double(eff_total_b) / double(host_tier_total_experts_b))))
-                                  : host_tier_vram_bank_b;
+    const auto [eff_total_b, eff_vram_b] =
+        host_tier->effective_coverage(host_tier_total_experts_b, host_tier_vram_bank_b);
     const bool disjoint_cb = host_tier_disjoint_copy_back(attached_bytes, eff_total_b, eff_vram_b);
     const bool cb = disjoint_cb || host_tier_needs_copy_back(attached_bytes, eff_total_b, eff_vram_b);
     const bool true_partial_ram = tqllm::host_tier_partial_ram(attached_bytes, eff_total_b,

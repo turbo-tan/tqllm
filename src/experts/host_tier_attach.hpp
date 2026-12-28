@@ -59,4 +59,18 @@ inline HostTierAttachOutcome host_tier_attach_chunks_loop(
     return out;
 }
 
+// Detaches every currently attached chunk from `tier` and frees its backing pinned host buffer.
+inline void host_tier_detach_all(HostExpertTier & tier, HostPinnedChunkTable & chunks) {
+    for (int k = tier.chunks() - 1; k >= 0; --k) {
+        if (tier.attached(k)) chunks.free(k, tier.detach(k));
+    }
+}
+
+// Noexcept teardown helper for engine destructors after device synchronization.
+inline void host_tier_release_all_noexcept(HostExpertTier & tier, HostPinnedChunkTable & chunks) noexcept {
+    for (int k = tier.chunks() - 1; k >= 0; --k) {
+        if (char * m = tier.release_chunk_noexcept(k)) chunks.free(k, m);
+    }
+}
+
 }  // namespace tqllm

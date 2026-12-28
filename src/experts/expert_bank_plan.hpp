@@ -35,7 +35,7 @@ struct LayerBankBytes {
     std::shared_ptr<const SizedSlots> sized;  // null: uniform
     bool banked() const { return slot != 0; }
     size_t at(int slots) const { return !slot || slots <= 0 ? 0 : sized ? sized->bytes(slots) : slot * size_t(slots); }
-    size_t mean(int experts) const { return sized ? std::max<size_t>(1, sized->bytes(experts) / size_t(experts)) : slot; }
+    size_t mean(int = 0) const noexcept { return sized ? sized->mean_bytes() : slot; }
     // The next larger bank worth building. Just below every expert the raised slots of a sized bank can cost more than
     // the slots they save; then the step goes straight to the full bank.
     int next(int slots, int experts) const {
