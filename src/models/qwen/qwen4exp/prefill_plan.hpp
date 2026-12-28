@@ -6,6 +6,7 @@
 // The byte-to-slot arithmetic and the ledger that owns the borrow are shared with every engine that keeps expert banks and
 // live in src/experts/expert_bank_plan.hpp; this file keeps what is Flash-Next's own buffer layout. CUDA-free, so
 // tests/prefill_plan.cpp can check it on any machine.
+#include "core/env_flags.hpp"
 #include "expert_bank_plan.hpp"
 
 #include <algorithm>
@@ -21,6 +22,18 @@
 #include <vector>
 
 namespace tqllm {
+
+// Parse TQFN_PREFILL_INT8 (0 = off, 1 = per-32 scales, 2 = per-token scales; 3 / 4 = the same with the v3 expert GEMM).
+inline int parse_prefill_int8_mode(const char * raw) noexcept {
+    return int(parse_env_int(raw, 0, 0, 4));
+}
+inline int prefill_int8_mode() {
+    static const int mode = env_flags_detail::with_env_value("TQFN_PREFILL_INT8", 0, parse_prefill_int8_mode);
+    return mode;
+}
+inline bool volta_direct_prefill_ok(bool has_mma_m16n8, int prefill_int8, int expert_ff, int hidden) noexcept {
+    return !has_mma_m16n8 && prefill_int8 == 0 && expert_ff % 8 == 0 && hidden % 8 == 0;
+}
 
 struct PrefillShape {
     int hidden = 0, hc = 0, expert_ff = 0, topk = 0, experts = 0, layers = 0;

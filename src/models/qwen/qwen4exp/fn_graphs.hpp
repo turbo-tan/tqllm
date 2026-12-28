@@ -6,6 +6,7 @@
 // stayed (G2). Layers of one kind share an exec (every step updates all kernel parameters, weights included): one exec
 // per layer and variant (~11 x 49) held ~1.3 GB the expert banks had taken. A shape keeps a few execs, one per launch in
 // flight.
+#include "debug.hpp"
 #include "decode_rules.hpp"
 #include <cuda_runtime.h>
 #include <cstdio>
@@ -141,7 +142,7 @@ public:
         cudaGraphDestroy(cg);
         cg = nullptr;
         // TQLLM_DEBUG=graphs: launches and instantiations (an exec that cannot be updated in place is built again)
-        static const bool log = std::getenv("TQLLM_DEBUG") && std::strstr(std::getenv("TQLLM_DEBUG"), "graphs");
+        static const bool log = tqllm::debug_on("graphs");
         if (log && ++launched_ % 4096 == 0)
             std::fprintf(stderr, "tqllm: decode graphs: %zu launches, %zu instantiated, %zu execs\n", launched_, instantiated_, execs());
         if (const cudaError_t le = cudaGraphLaunch(slot->exec, stream); le != cudaSuccess) {

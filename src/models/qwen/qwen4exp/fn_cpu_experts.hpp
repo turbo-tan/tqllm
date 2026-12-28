@@ -877,9 +877,10 @@ private:
     int chunks_[2] = {20, 32};
     // the GGUF bytes of row r of matrix m: rebuilt from the pinned packed copy when available, else the GGUF mapping
     const char * row_src(const Job & j, int m, int r, int cols) {
+        static const bool log_gguf = tqllm::debug_on("cpu_check") || tqllm::debug_on("mem");
         const char * gguf = j.w[m] + size_t(r) * j.row_bytes[m];
         if (!j.dev[m]) {
-            if (gguf_rows_.fetch_add(1, std::memory_order_relaxed) == 0 && std::getenv("TQLLM_DEBUG"))
+            if (gguf_rows_.fetch_add(1, std::memory_order_relaxed) == 0 && log_gguf)
                 std::printf("CPU_MISS first GGUF-mapping row: matrix %d has no packed copy (gguf type %u)\n", m, j.type[m]);
             return gguf;
         }
@@ -887,7 +888,7 @@ private:
         thread_local std::vector<char> rb[3]; rb[m].resize(j.row_bytes[m]);
         const char * q = cpu_gguf_row(j.fmt[m], j.dev[m], j.aux[m], r, cols, j.tiled, rb[m].data());
         if (!q) {
-            if (gguf_rows_.fetch_add(1, std::memory_order_relaxed) == 0 && std::getenv("TQLLM_DEBUG"))
+            if (gguf_rows_.fetch_add(1, std::memory_order_relaxed) == 0 && log_gguf)
                 std::printf("CPU_MISS first GGUF-mapping row: matrix %d fmt %d gguf type %u\n", m, j.fmt[m], j.type[m]);
             return gguf;
         }

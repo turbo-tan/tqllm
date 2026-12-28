@@ -1,6 +1,7 @@
 #pragma once
 // Flash-Next weights: the GGUF checkpoint, resident tensors and the dense projection dispatch; stage fixtures.
 #include "debug.hpp"
+#include "core/env_flags.hpp"
 #include "decode_rules.hpp"
 #include "memory_plan.hpp"
 #include "prefill_plan.hpp"
@@ -1170,9 +1171,10 @@ public:
         if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || !tqllm::has_mma_m16n8()) return;
         if (config.hidden % 256) return;
         const auto & f = file("output.weight"); const auto & t = f.file().tensors.at("output.weight");
-        const char * env = std::getenv("TQFN_VERIFY_HEAD");
-        if (head_choice_off_ || (env && std::string_view(env) == "0")) return;
-        const bool use_k3 = !env || std::string_view(env) != "u4h";
+        const auto head_mode = tqllm::env_flags_detail::with_env_value(
+            "TQFN_VERIFY_HEAD", tqllm::flashnext::VerifyHeadMode::K3, tqllm::flashnext::parse_verify_head_mode);
+        if (head_choice_off_ || head_mode == tqllm::flashnext::VerifyHeadMode::Off) return;
+        const bool use_k3 = head_mode != tqllm::flashnext::VerifyHeadMode::U4h;
         if (t.type != GGML_Q6_K && !(t.type == GGML_Q5_K && q5_head_fits(tqllm::verify_head_copy(true, run.exact, use_k3), keep_free))) return;
         const int V = int(t.ne[1]), H = config.hidden;
         if (V <= 0 || int(t.ne[0]) != H) return;
@@ -1327,9 +1329,9 @@ public:
     // argmax reads K rows instead of the full vocabulary. Verification keeps the full head, so output is unchanged.
     const std::vector<int> * draft_vocab() const {
         if (!draft_vocab_tried_) {
-            if (const char * path = std::getenv("TQFN_DRAFT_VOCAB"); path && *path) {
+            if (const std::string path = tqllm::env_string("TQFN_DRAFT_VOCAB"); !path.empty()) {
                 std::ifstream in(path); std::string magic; size_t V = 0, K = 0; in >> magic >> V >> K;
-                require(magic == "llama-mtp-vocab-v1" && K > 0, std::string("bad draft vocabulary file ") + path);
+                require(magic == "llama-mtp-vocab-v1" && K > 0, "bad draft vocabulary file " + path);
                 std::vector<int> ids(K); for (auto & v : ids) in >> v;
                 require(bool(in), "draft vocabulary file truncated");
                 draft_vocab_ids_ = std::move(ids);
@@ -1648,7 +1650,7 @@ public:
             return false;
         return fp8_->prepare_prequant_x(tokens, cols, out_x8, out_sx);
     }
-    static int dense_int8_mode() { static const int v = std::getenv("TQFN_DENSE_INT8") ? std::atoi(std::getenv("TQFN_DENSE_INT8")) : 0; return v; }
+    static int dense_int8_mode() { static const int v = int(tqllm::env_int("TQFN_DENSE_INT8", 0, 0, 2)); return v; }
     void project_a8_dense(const std::string & name, const float * input, float * output, __half * output_h,
                           int cols, int rows, int tokens, bool prequant_x) const;
     // output_h: FP16 output instead of `output` (null then). The dense FP16 GEMM rounds its fp32 sums to FP16 once; every

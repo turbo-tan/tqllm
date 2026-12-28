@@ -5,6 +5,7 @@
 namespace tqllm { class ExpertParallel; }
 namespace tqllm { class TpComm; }
 #include "debug.hpp"
+#include "core/env_flags.hpp"
 #include "cuda_recover.hpp"
 #include "graph_capture.hpp"
 #include "dev_alloc.cuh"
@@ -59,7 +60,7 @@ namespace tqllm { class TpComm; }
 inline void apply_layer_slots(tqllm::MixedExpertCache & cache, const std::string & experts_path, int slots,
                               const std::string & manifest_slots = "", int min_slots = 0) {
     std::string text, from;
-    if (const char * v = std::getenv("TQFN_LAYER_SLOTS"); v && *v) { text = v; from = "TQFN_LAYER_SLOTS"; }
+    if (const std::string v = tqllm::env_string("TQFN_LAYER_SLOTS"); !v.empty()) { text = v; from = "TQFN_LAYER_SLOTS"; }
     else if (!manifest_slots.empty()) { text = manifest_slots; from = "manifest layer_slots"; }
     else if (!experts_path.empty()) {
         std::ifstream f(experts_path + ".slots");

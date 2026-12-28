@@ -2,11 +2,13 @@
 #include <cmath>
 // Flash-Next decode decisions that change exactness or memory, as pure functions (no CUDA) so tests/decode_rules.cpp can
 // check them on any machine.
+#include "env_flags.hpp"
 #include "image_cache_key.hpp"
 #include "gguf.hpp"
 #include "turn_chunks.hpp"
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -15,8 +17,6 @@
 #include <map>
 #include <stdexcept>
 #include <tuple>
-#include <cstdlib>
-#include <cstring>
 #include <cstddef>
 #include <vector>
 #include <string>
@@ -92,10 +92,10 @@ inline size_t kv_page_bytes(size_t n, size_t granule) {
 constexpr int kKvHostKeepDefault = 32768;
 constexpr int kKvHostKeepSmallCard = 16384;
 inline int default_kv_host_keep(bool small_card, const char * env = nullptr, size_t kv_pos_bytes = 0) {
-    if (env && *env) return std::atoi(env);
-    if (small_card) return kKvHostKeepSmallCard;
-    if (kv_pos_bytes > 0 && kv_pos_bytes <= 1088) return 2 * kKvHostKeepDefault;
-    return kKvHostKeepDefault;
+    const int fallback = small_card
+        ? kKvHostKeepSmallCard
+        : (kv_pos_bytes > 0 && kv_pos_bytes <= 1088 ? 2 * kKvHostKeepDefault : kKvHostKeepDefault);
+    return int(tqllm::parse_env_int(env, fallback, 0, INT_MAX));
 }
 // Small-VRAM discrete card (< 16 GiB free or <= 17000 MiB total): applies to both slots=auto and explicit partial
 // slots=N manifests so 16 GB cards keep the compact dense cache, staging slices, 64 MTP slots and host-KV defaults.
@@ -772,7 +772,7 @@ inline size_t reply_grow_rows(size_t position, size_t ahead, size_t remaining, s
 inline size_t reply_tokens_left(size_t position, size_t ahead, size_t capacity) {
     return position + ahead + 8 < capacity ? capacity - position - ahead - 8 : 0;
 }
-inline bool kv_grow_reply_on() { static const bool on = [] { const char * e = std::getenv("TQFN_KV_GROW_REPLY"); return e && *e && *e != '0'; }(); return on; }
+inline bool kv_grow_reply_on() { static const bool on = tqllm::env_bool("TQFN_KV_GROW_REPLY", false); return on; }
 // the K/V rows the kept sequence has for the next request: kept_rows when it holds it, else it grows (its rows copied, or
 // more pages mapped) to the request plus room for the next turn, by a quarter at least so a long chat does not grow every
 // turn, never past the slot context; 0: the slot does not hold the request. Reading the whole prompt again instead cost a
@@ -860,11 +860,8 @@ inline bool pin_residual_at_start(size_t bytes, size_t host_ram, size_t availabl
 // 256K: 52-56 -> 65-71 tok/s; contexts up to 2 x 32K move nothing), off on unified memory (GB10: host and device memory are
 // the same). env (TQFN_KV_HOST) "0" / "1" forces it either way; unset, empty or "auto" (the documented default) keeps the
 // GPU's default (#224: atoi("auto") == 0 turned it off on a 16 GB 5080 and decode ran out of memory at 75K).
-inline bool kv_host_forced(const char * env) { return env && *env && std::strcmp(env, "auto") != 0; }
-inline bool kv_host_on(const char * env, bool vmm, bool unified) {
-    if (kv_host_forced(env)) return std::atoi(env) != 0 && vmm;
-    return vmm && !unified;
-}
+inline bool kv_host_forced(const char * env) { return tqllm::parse_env_bool(env, true) == tqllm::parse_env_bool(env, false); }
+inline bool kv_host_on(const char * env, bool vmm, bool unified) { return tqllm::parse_env_bool(env, !unified) && vmm; }
 
 // Tail skip runs in --exact off (idea: Strata's route-tail-skip; --exact on never skips): each token's ranks R and lower of
 // the top-k (tail_skip_targets, per token). One card: R = 8, the skip saves expert copies (3090, 1.9.0 hash prompts: decode
@@ -1263,7 +1260,8 @@ inline bool runs_on_cpu(int layer, int expert, bool resident, bool pool_serves_c
 // memory beside the expert cache's copy-engine DMA faulted the GPU on a 12 GB 3090 (Xid 31 / 32; reproduced without tqLLM:
 // docs ISSUE-12gb-np4-g2), and the pool did not pay at np 4 there. One request keeps it.
 // TQFN_CPU_MISS as cpu_miss_threads' env_threads: its value, -1 when unset
-inline int cpu_miss_env() { const char * v = std::getenv("TQFN_CPU_MISS"); return v ? std::atoi(v) : -1; }
+inline int parse_cpu_miss_env(const char * raw) noexcept { return int(tqllm::parse_env_int(raw, -1, -1, INT_MAX)); }
+inline int cpu_miss_env() { return tqllm::env_flags_detail::with_env_value("TQFN_CPU_MISS", -1, parse_cpu_miss_env); }
 // The pool's kernels are AVX2 (fn_cpu_experts.hpp): elsewhere (GB10 / DGX Spark, arm64) --exact off runs none; only an
 // explicit TQFN_CPU_MISS asks for it there, and the pool then refuses to start (11-18: --exact off on a GB10 failed every
 // request with "TQFN_CPU_MISS needs an x86 CPU with AVX2")

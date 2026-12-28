@@ -1,5 +1,6 @@
 // Flash-Next decode: speculative MTP steps per slot and token selection.
 #include "fn_engine.hpp"
+#include "core/env_flags.hpp"
 #include "core/pinned_host_cuda.hpp"
 #include "fn_phases.hpp"
 #include "token_sampling.hpp"
@@ -10,7 +11,7 @@ namespace tqllm::flashnext {
 
 namespace {
 int presence_lastn_cfg() {
-    static const int lastn = [] { const char * e = std::getenv("TQFN_PRESENCE_LASTN"); return e ? std::max(0, std::atoi(e)) : 64; }();
+    static const int lastn = int(tqllm::env_int("TQFN_PRESENCE_LASTN", 64, 0, INT_MAX));
     return lastn;
 }
 }  // namespace
@@ -346,10 +347,7 @@ bool FlashNextEngine::spec_advance() try {
     // copy drafts: a continuation of an earlier occurrence of the last 3 tokens (this request or the last few) that starts
     // with the MTP's own first draft replaces the MTP chain (exact either way: the verify keeps what the model emits)
     if (S().ctx_.size() < S().plen_ + S().out_.size()) S().ctx_.insert(S().ctx_.end(), S().out_.begin() + long(S().ctx_.size() - S().plen_), S().out_.end());
-    static const bool dfl_tree_cfg = [] {
-        const char * s = std::getenv("TQFN_DFL_TREE");
-        return !s || std::atoi(s) != 0;
-    }();
+    static const bool dfl_tree_cfg = tqllm::env_bool("TQFN_DFL_TREE", true);
     const int dflash_want = dfl && head
         ? std::min(S().req_drafts_ > 0 ? S().req_drafts_ : (drafts > 0 ? drafts : f_.drafter->block() - 1), f_.drafter->block() - 1)
         : 0;
@@ -367,15 +365,9 @@ bool FlashNextEngine::spec_advance() try {
         if (run.split) DecodeModel::split_min(*run.split, &fewest);
         return tqllm::flashnext::solo_drafts_held(offered, f_.drafts, checkpoint.config.topk, fewest, checkpoint.config.experts);
     };
-    static const int copy_min = [] {
-        const char * s = std::getenv("TQFN_COPY_MIN");
-        return s ? std::atoi(s) : 6;
-    }();
+    static const int copy_min = int(tqllm::env_int("TQFN_COPY_MIN", 6, 0, INT_MAX));
     if (use_tree) {
-        static const int tree_budget_cfg = [] {
-            const char * s = std::getenv("TQFN_DFL_TREE_BUDGET");
-            return s ? std::atoi(s) : 7;
-        }();
+        static const int tree_budget_cfg = int(tqllm::env_int("TQFN_DFL_TREE_BUDGET", 7, 1, DecodeModel::FullStepGraphs::kMaxN - 1));
         const int tree_budget = std::max(1, held(tqllm::flashnext::dflash_tree_budget(
             tree_budget_cfg, S().req_drafts_, DecodeModel::FullStepGraphs::kMaxN - 1)));
         std::vector<int> tree_toks, tree_par, tree_dep;

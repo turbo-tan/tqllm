@@ -481,6 +481,27 @@ inline int fp8_prefill_env_override(const char * env) noexcept {
     const long long v = tqllm::parse_env_int(env, -1);
     return v >= 0 ? (v != 0 ? 1 : 0) : -1;
 }
+// TQFN_ARENA_MB override in MiB (<= 0, empty, or invalid returns 0 so the default rule stands).
+inline int parse_arena_mb_override(const char * env) noexcept {
+    constexpr long long kMaxArenaMb = 1048576;
+    return int(tqllm::parse_env_int(env, 0, 0, kMaxArenaMb));
+}
+// TQFN_MTP_SLOTS override clamped to [1, max(1, experts)] with fallback when empty/invalid.
+inline int parse_mtp_slots(const char * env, int default_slots, int experts) noexcept {
+    return int(tqllm::parse_env_int(env, default_slots, 1, std::max(1, experts)));
+}
+// TQFN_VERIFY_HEAD override (0/off/false/no disables; u4h selects U4h; k3 or default selects K3).
+enum class VerifyHeadMode { Off, K3, U4h };
+inline VerifyHeadMode parse_verify_head_mode(const char * env) noexcept {
+    if (!tqllm::parse_env_bool(env, true)) return VerifyHeadMode::Off;
+    if (env) {
+        const char * b = nullptr;
+        const char * e = nullptr;
+        tqllm::env_flags_detail::trim_ascii(env, b, e);
+        if (tqllm::env_flags_detail::eq_ascii_ci(b, e, "u4h")) return VerifyHeadMode::U4h;
+    }
+    return VerifyHeadMode::K3;
+}
 // Pure host mirror of Fp8Gemm::mxfp8_scale_bytes(rows, k).
 inline size_t fp8_mxfp8_scale_bytes(int rows, int k) noexcept {
     if (rows <= 0 || k <= 0) return 0;

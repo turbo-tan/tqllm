@@ -4,6 +4,7 @@
 #include <charconv>
 #include <climits>
 #include <cstdlib>
+#include <string>
 #include <system_error>
 
 namespace tqllm {
@@ -143,6 +144,13 @@ inline long long parse_env_int(const char * raw, long long def, long long lo = L
 inline long long env_int(const char * name, long long def, long long lo = LLONG_MIN, long long hi = LLONG_MAX) {
     return env_flags_detail::with_env_value(name, def, [def, lo, hi](const char * raw) {
         return parse_env_int(raw, def, lo, hi);
+    });
+}
+
+inline std::string env_string(const char * name, const char * def = "") {
+    const std::string fallback(def ? def : "");
+    return env_flags_detail::with_env_value(name, fallback, [&fallback](const char * raw) {
+        return (raw && *raw) ? std::string(raw) : fallback;
     });
 }
 

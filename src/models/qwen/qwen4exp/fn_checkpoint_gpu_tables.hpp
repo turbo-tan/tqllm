@@ -4,8 +4,7 @@
 // `keep_host`: host RAM that must stay available beside the table (host_keep_for_requests, memory_plan.hpp)
 inline void Checkpoint::prepare_gpu_ple(size_t keep_host) const {
     if (ple_dev_ || !resident || exact_f32() || !has_tensor("per_layer_token_embd.weight")) return;
-    const char * env = std::getenv("TQFN_GPU_PLE");
-    if (env && *env && std::atoi(env) == 0) return;
+    if (!tqllm::env_bool("TQFN_GPU_PLE", true)) return;
     const auto & f = file("per_layer_token_embd.weight");
     if (f.folder()) return;
     const auto & t = f.file().tensors.at("per_layer_token_embd.weight");

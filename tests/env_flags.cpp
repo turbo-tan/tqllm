@@ -1,5 +1,6 @@
-// Environment flag parsing tests (no CUDA): bool tokens, base-10 ints, clamping, and live env lookup.
+// Environment flag parsing tests (no CUDA): bool tokens, base-10 ints, clamping, live env lookup, and qwen4exp env rules.
 #include "env_flags.hpp"
+#include "models/qwen/qwen4exp/memory_plan.hpp"
 
 #include <cerrno>
 #include <climits>
@@ -9,8 +10,19 @@
 
 using tqllm::env_bool;
 using tqllm::env_int;
+using tqllm::env_string;
 using tqllm::parse_env_bool;
 using tqllm::parse_env_int;
+using tqllm::parse_prefill_int8_mode;
+using tqllm::volta_direct_prefill_ok;
+using tqllm::flashnext::VerifyHeadMode;
+using tqllm::flashnext::default_kv_host_keep;
+using tqllm::flashnext::kv_host_forced;
+using tqllm::flashnext::kv_host_on;
+using tqllm::flashnext::parse_arena_mb_override;
+using tqllm::flashnext::parse_cpu_miss_env;
+using tqllm::flashnext::parse_mtp_slots;
+using tqllm::flashnext::parse_verify_head_mode;
 
 static const char * kTestVar = "ENV_FLAGS_TEST_VAR";
 static int g_case_failures = 0;
@@ -281,6 +293,94 @@ static void live_env_int() {
     check(env_int("", 7) == 7, "empty int name returns def");
 }
 
+// Live env_string preserves exact non-empty strings and falls back on unset, empty, or invalid names.
+static void live_env_string() {
+    EnvGuard guard;
+    check(set_test_env(nullptr), "unset str var");
+    check(env_string(kTestVar).empty(), "unset str empty");
+    check(env_string(kTestVar, "auto") == "auto", "unset str fallback");
+
+#ifndef _WIN32
+    check(set_test_env(""), "set empty str");
+    check(env_string(kTestVar).empty(), "empty str returns empty");
+    check(env_string(kTestVar, "auto") == "auto", "empty str returns fallback");
+#endif
+
+    check(set_test_env("qsa-q8"), "set str");
+    check(env_string(kTestVar, "bf16") == "qsa-q8", "live str value");
+    check(env_string(nullptr, "def") == "def", "null str name returns def");
+    check(env_string("", "def") == "def", "empty str name returns def");
+}
+
+// Fixed qwen4exp env flag parsing behaviors: TQFN_PREFILL_INT8=0, TQFN_ARENA_MB="", KV host/keep, MTP, verify head, CPU miss.
+static void qwen4exp_env_rules() {
+    // TQFN_PREFILL_INT8=0 (and empty/invalid) must NOT disable volta_direct on non-MMA cards.
+    check(parse_prefill_int8_mode(nullptr) == 0, "prefill_int8 unset -> 0");
+    check(parse_prefill_int8_mode("") == 0, "prefill_int8 empty -> 0");
+    check(parse_prefill_int8_mode("0") == 0, "prefill_int8=0 -> 0");
+    check(parse_prefill_int8_mode("bad") == 0, "prefill_int8 invalid -> 0");
+    check(parse_prefill_int8_mode("1") == 1, "prefill_int8=1 -> 1");
+    check(parse_prefill_int8_mode("2") == 2, "prefill_int8=2 -> 2");
+    check(parse_prefill_int8_mode("3") == 3 && parse_prefill_int8_mode("4") == 4, "prefill_int8=3 / 4 keep the v3 GEMM");
+    check(parse_prefill_int8_mode("9") == 4, "prefill_int8=9 clamped to 4");
+    check(volta_direct_prefill_ok(false, parse_prefill_int8_mode("0"), 2048, 2048),
+          "TQFN_PREFILL_INT8=0 preserves volta_direct");
+    check(volta_direct_prefill_ok(false, parse_prefill_int8_mode(""), 2048, 2048),
+          "TQFN_PREFILL_INT8='' preserves volta_direct");
+    check(!volta_direct_prefill_ok(false, parse_prefill_int8_mode("1"), 2048, 2048),
+          "TQFN_PREFILL_INT8=1 disables volta_direct");
+    check(!volta_direct_prefill_ok(true, parse_prefill_int8_mode("0"), 2048, 2048),
+          "MMA cards disable volta_direct");
+
+    // TQFN_ARENA_MB="" / 0 / negative / invalid returns 0 so the default arena rule stands.
+    check(parse_arena_mb_override(nullptr) == 0, "arena_mb unset -> 0");
+    check(parse_arena_mb_override("") == 0, "arena_mb empty -> 0");
+    check(parse_arena_mb_override("  ") == 0, "arena_mb whitespace -> 0");
+    check(parse_arena_mb_override("bad") == 0, "arena_mb invalid -> 0");
+    check(parse_arena_mb_override("0") == 0, "arena_mb=0 -> 0");
+    check(parse_arena_mb_override("-64") == 0, "arena_mb=-64 -> 0");
+    check(parse_arena_mb_override(" 512 ") == 512, "arena_mb=512 -> 512");
+
+    // TQFN_MTP_SLOTS falls back on empty/invalid and clamps to [1, experts].
+    check(parse_mtp_slots(nullptr, 256, 512) == 256, "mtp_slots unset -> default");
+    check(parse_mtp_slots("", 256, 512) == 256, "mtp_slots empty -> default");
+    check(parse_mtp_slots("bad", 64, 512) == 64, "mtp_slots invalid -> default");
+    check(parse_mtp_slots("0", 256, 512) == 1, "mtp_slots=0 clamped to 1");
+    check(parse_mtp_slots("128", 256, 512) == 128, "mtp_slots=128");
+    check(parse_mtp_slots("9999", 256, 512) == 512, "mtp_slots clamped to experts");
+
+    // TQFN_KV_HOST & TQFN_KV_HOST_KEEP preserve auto/defaults on empty/invalid and accept bool/int overrides.
+    check(!kv_host_forced(nullptr) && !kv_host_forced("") && !kv_host_forced("auto") && !kv_host_forced("AUTO") &&
+          !kv_host_forced("bogus"), "kv_host_forced ignores unset/empty/auto/invalid");
+    check(kv_host_forced("0") && kv_host_forced("1") && kv_host_forced("off") && kv_host_forced("true"),
+          "kv_host_forced accepts bool tokens");
+    check(kv_host_on("auto", true, false) && !kv_host_on("auto", true, true), "kv_host_on auto");
+    check(!kv_host_on("off", true, false) && kv_host_on("on", true, true), "kv_host_on off/on");
+    check(kv_host_on("bogus", true, false) && !kv_host_on("bogus", true, true), "kv_host_on invalid preserves default");
+    check(default_kv_host_keep(true, "") == 16384 && default_kv_host_keep(false, "") == 32768,
+          "kv_host_keep empty preserves default");
+    check(default_kv_host_keep(false, "bad", 1088) == 65536, "kv_host_keep invalid preserves compact-kv default");
+    check(default_kv_host_keep(true, "-10") == 0 && default_kv_host_keep(true, "8192") == 8192,
+          "kv_host_keep clamps negative and accepts valid int");
+
+    // TQFN_VERIFY_HEAD handles 0/off/false, u4h, k3, and empty/default.
+    check(parse_verify_head_mode(nullptr) == VerifyHeadMode::K3, "verify_head unset -> K3");
+    check(parse_verify_head_mode("") == VerifyHeadMode::K3, "verify_head empty -> K3");
+    check(parse_verify_head_mode("k3") == VerifyHeadMode::K3, "verify_head=k3 -> K3");
+    check(parse_verify_head_mode(" u4h ") == VerifyHeadMode::U4h, "verify_head=u4h -> U4h");
+    check(parse_verify_head_mode("U4H") == VerifyHeadMode::U4h, "verify_head=U4H -> U4h");
+    check(parse_verify_head_mode("0") == VerifyHeadMode::Off, "verify_head=0 -> Off");
+    check(parse_verify_head_mode("off") == VerifyHeadMode::Off, "verify_head=off -> Off");
+
+    // TQFN_CPU_MISS returns -1 when unset, empty, or invalid; >= 0 when explicitly set.
+    check(parse_cpu_miss_env(nullptr) == -1, "TQFN_CPU_MISS unset -> -1");
+    check(parse_cpu_miss_env("") == -1, "TQFN_CPU_MISS empty -> -1");
+    check(parse_cpu_miss_env("bad") == -1, "TQFN_CPU_MISS invalid -> -1");
+    check(parse_cpu_miss_env("-5") == -1, "TQFN_CPU_MISS -5 clamped to -1");
+    check(parse_cpu_miss_env("0") == 0, "TQFN_CPU_MISS=0 -> 0");
+    check(parse_cpu_miss_env("6") == 6, "TQFN_CPU_MISS=6 -> 6");
+}
+
 int main() {
     const struct {
         const char * name;
@@ -295,6 +395,8 @@ int main() {
         {"int_preserves_errno", int_preserves_errno},
         {"live_env_bool", live_env_bool},
         {"live_env_int", live_env_int},
+        {"live_env_string", live_env_string},
+        {"qwen4exp_env_rules", qwen4exp_env_rules},
     };
     int failed = 0;
     for (const auto & c : cases) {

@@ -1,6 +1,7 @@
 #include "layer_split.hpp"
 #include "tqllm/options.hpp"
 
+#include "env_flags.hpp"
 #include "flags_gen.hpp"
 
 #include <cmath>
@@ -45,8 +46,12 @@ std::vector<std::string> exact_conflicts(const EngineOptions & o, bool flashnext
     if (o.turn_fast) out.push_back("--turn-chunks fast: resumed turns can differ in their last bits from cold reads");
     if (o.draft_history == 1) out.push_back("--draft-history on: drafts copied from earlier requests can vary the output across runs");
     if (flashnext) {
-        for (const char * v : {"TQFN_PREFILL_INT8", "TQFN_PREFILL_MXFP8", "TQFN_DENSE_INT8", "TQFN_CPU_MISS"})
-            if (const char * s = env(v); s && std::atoi(s) != 0) out.push_back(std::string(v) + " set: an approximation");
+        // the engine's own parsing: an invalid or negative value leaves the approximation off; only MXFP8 also takes on / true / yes
+        for (const char * v : {"TQFN_PREFILL_INT8", "TQFN_PREFILL_MXFP8", "TQFN_DENSE_INT8", "TQFN_CPU_MISS"}) {
+            const char * raw = env(v);
+            if (parse_env_int(raw, 0) > 0 || (std::strcmp(v, "TQFN_PREFILL_MXFP8") == 0 && parse_env_bool(raw, false)))
+                out.push_back(std::string(v) + " set: an approximation");
+        }
         if (const char * s = env("TQFN_KV"); s && *s && std::strcmp(s, "bf16") != 0 && std::strcmp(s, "f16") != 0)
             out.push_back(std::string("TQFN_KV=") + s + ": a lossy KV cache");
     }
