@@ -154,7 +154,8 @@ int NemoChonkCuda::choose_super_window(int total, std::vector<int> * pass_widths
                                                  uint64_t(eff_free_vram), uint64_t(avail_host),
                                                  cfg.n_expert, ring_b,
                                                  /*allow_single_chunk=*/single,
-                                                 /*single_chunk_in_vram=*/single);
+                                                 /*single_chunk_in_vram=*/single,
+                                                 unified_memory ? kNemoChonkUnifiedSystemFloor : 0u);
         };
         int w = try_win(nvme_ring_b, single_mode);
         if (w == 0 && nvme_min_ring_b < nvme_ring_b) w = try_win(nvme_min_ring_b, single_mode);

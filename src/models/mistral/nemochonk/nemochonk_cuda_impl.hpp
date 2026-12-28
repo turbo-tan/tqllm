@@ -730,6 +730,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t gdp_state_bytes_total = 0;
     size_t kv_bytes_total = 0;
     size_t bank_keep_free = 0;
+    bool unified_memory = false;  // GPU and CPU share one memory (GB10), and the model is large
     size_t host_tier_vram_overhead_b = 0;
     int kv_bank_floor_slots = 1;
     bool bank_budget_explicit = false;

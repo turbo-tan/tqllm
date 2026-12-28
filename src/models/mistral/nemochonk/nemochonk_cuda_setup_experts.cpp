@@ -275,9 +275,19 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     }
     finalize_a8_workspaces();
 
-    bank_keep_free = keep_free;
-    bank_budget_explicit = (budget > 0);
+    int coherent = 0, unified = 0;  // unified: GPU and CPU share one memory (GB10)
+    {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) coherent = 0;
+            if (cudaDeviceGetAttribute(&unified, cudaDevAttrIntegrated, dev) != cudaSuccess) unified = 0;
+        }
+    }
     const size_t slot_total = std::accumulate(slot_bytes.begin(), slot_bytes.end(), size_t(0));
+    keep_free = nemochonk_effective_keep_free(keep_free, unified != 0, slot_total * size_t(cfg.n_expert));
+    bank_keep_free = keep_free;
+    unified_memory = unified && slot_total * size_t(cfg.n_expert) > (size_t(1) << 30);
+    bank_budget_explicit = (budget > 0);
     if (!slot_total) return lazy_vram_reserve + lazy_kv_unmapped_b;
 
     // Warm MMQ runtime state before measuring free VRAM so its module allocations do not eat into keep_free.
@@ -359,15 +369,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     host_tier_model_total_b = model_total_b;
     host_tier_dropped_b = 0;
 
-    int coherent = 0;
-    {
-        int dev = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) {
-            coherent = 0;
-        }
-    }
-    const HostTierEnv ht_env = parse_host_tier_env(std::getenv("TQLLM_HOST_TIER"), "nemochonk");
+    HostTierEnv ht_env = parse_host_tier_env(std::getenv("TQLLM_HOST_TIER"), "nemochonk");
 
     // Reserve CUDA host-mapping page-table VRAM (~4 MiB/GiB of pinned host tier) + CPU-lane buffers upfront
     // so lazy bank growth and fit_host_tier() never push free VRAM below keep_free (or the process above --vram-budget).
@@ -377,6 +379,11 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                    : (free_vram > keep_free + padding + lazy_kv_unmapped_b
                           ? free_vram - keep_free - padding - lazy_kv_unmapped_b
                           : 0);
+    if (unified && ht_env.mode != HostTierEnv::Off) {
+        ht_env.cap_bytes = nemochonk_unified_tier_cap(avail_for_bank_full, min_bank,
+                                                      ht_env.mode == HostTierEnv::CapGiB ? ht_env.cap_bytes : 0u);
+        ht_env.mode = ht_env.cap_bytes ? HostTierEnv::CapGiB : HostTierEnv::Off;
+    }
     const bool likely_partial = avail_for_bank_full < bank_all_experts_b;
     size_t tier_chunk_b = std::min(kNemoChonkHostTierChunk,
                                    std::max(size_t(16) << 20, total_all_experts_b));
@@ -491,7 +498,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     // MixedExpertCache::layer_down_col_major_layout applies col-major transpose to every MXFP4-down layer,
     // so only enable col-major storage when every local MXFP4-down layer is eligible.
     if (!all_mxfp4_col_down) want_col_down = false;
-    if (!coherent && tier_ok && likely_partial && slot_total >= (size_t(1) << 20) && max_slot_b > 0) {
+    if ((!coherent || unified) && tier_ok && likely_partial && slot_total >= (size_t(1) << 20) && max_slot_b > 0) {
         const size_t min_bytes = min_total_blocks * max_slot_b;
         double rank_tier_w = 0.0, total_tier_w = 0.0;
         host_tier_deficit_weights(total_all_experts_b, model_all_experts_b, in_host_bytes(avail_for_bank_full), local_ranks,
@@ -543,6 +550,10 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             ht_plan.want_bytes = 0;
             ht_plan.vram_overhead = 0;
         } else {
+            if (unified) {  // the tier comes out of the banks' pool: every later step reserves it with the overhead
+                ht_plan.vram_overhead += ht_plan.want_bytes;
+                if (budget > 0) budget -= ht_plan.want_bytes;
+            }
             if (cpu_threads > 0 && cpu_pf_max_asg > 0) {
                 cpu_lane_dev_vram = cpu_pf_max_asg * (size_t(cfg.moe_latent_dim) * sizeof(__nv_bfloat16) + sizeof(int));
             }

@@ -856,33 +856,39 @@ inline uint64_t nemochonk_super_prefill_host_bytes(int tokens, int hidden, int h
 // [kNemoChonkSuperMinSingleChunk .. chunk] so incremental prefills reuse the 3-stage async NVMe pipeline
 // while staying resident in GPU `streams_buf` (`single_chunk_in_vram = true`).
 // For 2-chunk prompts (chunk < total < 2 * chunk), only the full `total` window avoids a second pass.
+// `shared_floor` > 0: GPU and CPU share one memory (GB10), so both parts must fit in it together, above that floor.
 // Returns 0 if chunked prefill should be used instead.
 inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
                                          int hidden, int hc_mult, int latent_dim, int top_k,
                                          uint64_t free_vram, uint64_t avail_host_ram,
                                          int n_expert = 512, uint64_t nvme_stage_bytes = 0,
                                          bool allow_single_chunk = false,
-                                         bool single_chunk_in_vram = true) {
+                                         bool single_chunk_in_vram = true, uint64_t shared_floor = 0) {
     if (chunk <= 0 || total <= 0 || max_win <= 0) return 0;
     constexpr uint64_t kVramSpare = uint64_t(256) << 20;
     constexpr uint64_t kHostSpare = uint64_t(512) << 20;
     if (free_vram <= kVramSpare || avail_host_ram <= kHostSpare) return 0;
     const uint64_t v_lim = free_vram - kVramSpare;
     const uint64_t h_lim = avail_host_ram - kHostSpare;
+    const uint64_t one_pool = std::min(free_vram, avail_host_ram);
+    const uint64_t both_lim = one_pool > shared_floor ? one_pool - shared_floor : 0;
+    const auto room = [&](uint64_t dev, uint64_t host) {
+        return dev <= v_lim && host <= h_lim && (!shared_floor || (dev <= both_lim && host <= both_lim - dev));
+    };
     if (total <= chunk) {
         if (!allow_single_chunk || total < kNemoChonkSuperMinSingleChunkNvme || total > max_win) return 0;
         const int batch_cap = total * std::max(1, top_k);
-        if (nemochonk_super_prefill_dev_bytes(total, latent_dim, top_k, batch_cap, n_expert, total) > v_lim) return 0;
+        const uint64_t dev_need = nemochonk_super_prefill_dev_bytes(total, latent_dim, top_k, batch_cap, n_expert, total);
         const uint64_t host_need = nemochonk_super_prefill_host_bytes(
             total, hidden, hc_mult, top_k, total, nvme_stage_bytes, single_chunk_in_vram);
-        return host_need <= h_lim ? total : 0;
+        return room(dev_need, host_need) ? total : 0;
     }
     if (max_win <= chunk) return 0;
     const int capped = std::min(total, max_win);
     const int batch_cap = chunk * std::max(1, top_k);
     auto fits = [&](int w) {
-        return nemochonk_super_prefill_dev_bytes(w, latent_dim, top_k, batch_cap, n_expert, chunk) <= v_lim &&
-               nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k, chunk, nvme_stage_bytes) <= h_lim;
+        return room(nemochonk_super_prefill_dev_bytes(w, latent_dim, top_k, batch_cap, n_expert, chunk),
+                    nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k, chunk, nvme_stage_bytes));
     };
     const auto w = largest_prefill_window(capped, chunk, [&](int n) { return fits(n) ? std::optional(n) : std::nullopt; });
     return w ? *w : 0;
@@ -1217,6 +1223,23 @@ inline size_t nemochonk_cold_host_tier_target_bytes(size_t total_experts_bytes, 
     return (cold_def <= total_experts_bytes - std::min(total_experts_bytes, slack))
                ? (cold_def + slack)
                : total_experts_bytes;
+}
+
+// Memory kept outside the expert banks. Where the GPU and the CPU share it (GB10), a large model leaves the system at least
+// 8 GiB and has 8 GiB for the work buffers of long prompts: without that the default plan takes all memory and the
+// machine stops answering.
+inline constexpr size_t kNemoChonkUnifiedSystemFloor = size_t(8) << 30;
+inline constexpr size_t kNemoChonkUnifiedReserve = kNemoChonkUnifiedSystemFloor + (size_t(8) << 30);
+inline constexpr size_t nemochonk_effective_keep_free(size_t keep_free, bool unified, size_t experts_bytes) noexcept {
+    return unified && experts_bytes > (size_t(1) << 30) ? std::max(keep_free, kNemoChonkUnifiedReserve) : keep_free;
+}
+
+// A GPU that shares its memory with the CPU (GB10) has one pool for the expert banks and the RAM tier: the tier may take
+// half of the pool and never cuts the banks below `min_bank`. The tier adds no memory there; it brings the direct disk
+// reads and the CPU lane that a model larger than memory needs. `asked`: TQLLM_HOST_TIER in bytes, 0 for auto.
+inline constexpr size_t nemochonk_unified_tier_cap(size_t pool_bytes, size_t min_bank, size_t asked = 0) noexcept {
+    const size_t half = std::min(pool_bytes / 2u, pool_bytes > min_bank ? pool_bytes - min_bank : size_t(0));
+    return asked ? std::min(asked, half) : half;
 }
 
 // Chunks of the RAM tier that hold every expert without a VRAM slot, each expert size in its own blocks. `block_bytes`: one
