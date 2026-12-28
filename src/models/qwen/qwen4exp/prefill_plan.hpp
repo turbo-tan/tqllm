@@ -242,9 +242,9 @@ inline PrefillChunkBytes prefill_chunk_bytes(const PrefillShape & s, const Prefi
     // pf_inject f32 [n hc], pf_weights f32 [A], pf_sw f32 [n], pf_xr half [n h], pf_sd f32 [n h], pf_routed int [A],
     // pf_idx int (pass tables: 8 A, or E * (1 + rows) for a piece routed on the GPU), q8_1 tiles of the gate/up input
     // (144 bytes per 128 values). A chunk past the GPU pass's limit still leaves a tail that takes it; where a cut can
-    // fall inside a chunk (may_cut) any piece up to the limit can, so the limit itself is counted.
+    // fall inside a chunk (may_cut) any piece up to the limit can, also in a prompt of one chunk: the limit is counted.
     const size_t gpu_idx_n = prefill_gpu_pass_ok(int(n), s.experts) ? n
-        : prompt_tokens > int(n) && s.experts > 0
+        : (t.policy.may_cut || prompt_tokens > int(n)) && s.experts > 0
             ? std::min<size_t>(size_t(prompt_tokens) - (t.policy.may_cut ? 1 : n), s.experts <= 512 ? 16384 : 8192) : size_t(0);
     const size_t pf_idx_bytes = std::max(8 * A * 4, gpu_idx_n ? size_t(s.experts) * (1 + gpu_idx_n) * 4 : size_t(0));
     b.activations = n * size_t(s.hc) * 4 + A * 4 + n * 4 + n * h * 2 + n * h * 4 + A * 4 + pf_idx_bytes + n * ((h + 127) / 128) * 144;

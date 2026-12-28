@@ -706,9 +706,15 @@ int main() {
         // a kept state cuts a 16385 chunk at 16384, which is routed on the GPU: its table is counted, not the 63-row tail's
         const PrefillShape e256{2048, 4, 512, 8, 256, 40, 0};
         PrefillTuning cut_t = tuning(16385); cut_t.policy.may_cut = true;
-        const auto cut_16k = prefill_chunk_bytes(e256, cut_t, 16448), whole_16k = prefill_chunk_bytes(e256, cut_t, 16385);
+        const auto cut_16k = prefill_chunk_bytes(e256, cut_t, 16448), whole_16k = prefill_chunk_bytes(e256, tuning(16385), 16385);
         expect(cut_16k.activations == whole_16k.activations + size_t(256) * 16385 * 4 - 8 * size_t(16385) * 8 * 4,
                "a 16385 chunk cut at 16384 by a kept state counts the 16384-row pass table");
+        for (int n = 16385; n <= 16448; ++n) {   // the same cut in a prompt that fits in one chunk
+            PrefillTuning one = tuning(n); one.policy.may_cut = true;
+            expect(prefill_chunk_bytes(e256, one, n).activations ==
+                       prefill_chunk_bytes(e256, tuning(n), n).activations + size_t(256) * 16385 * 4 - 8 * size_t(n) * 8 * 4,
+                   "a one-chunk prompt cut at 16384 counts the 16384-row pass table");
+        }
         // resident_no_borrow_min_chunk(tokens, exact, exact_turn, has_snap, min_chunk)
         expect(resident_no_borrow_min_chunk(1024, false, false, false, 1024) == 0 &&
                resident_no_borrow_min_chunk(8192, true, true, true, 1024) == 1024 &&
