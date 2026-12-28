@@ -15,6 +15,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -914,10 +915,19 @@ void test_radix_topk() {
         auto got11_over = d_out.get();
         require(got11_over[0] == 0 && got11_over[1] == 1 && got11_over[2] == 2 && got11_over[3] == -7,
                 "radix_topk_threshold_11_11_10_256 k > n guard mismatch");
-        radix_threshold_4x8_test_k<<<1, 256>>>(d_vals.p, 0, 1, d_out.p, 8);
-        radix_threshold_11_11_10_test_k<<<1, 256>>>(d_vals.p, 0, 1, d_out.p, 8);
-        ck(cudaGetLastError());
-        ck(cudaDeviceSynchronize());
+        // {n, k}: nothing to select, so the output stays untouched
+        const std::vector<int> untouched(8, -7);
+        for (const auto & nk : std::vector<std::pair<int, int>>{{3, 0}, {3, -1}, {0, 1}, {0, 0}}) {
+            d_out.put(untouched);
+            radix_threshold_4x8_test_k<<<1, 256>>>(d_vals.p, nk.first, nk.second, d_out.p, 8);
+            ck(cudaGetLastError());
+            ck(cudaDeviceSynchronize());
+            require(d_out.get() == untouched, "radix_topk_threshold_4x8_256 empty selection wrote output");
+            radix_threshold_11_11_10_test_k<<<1, 256>>>(d_vals.p, nk.first, nk.second, d_out.p, 8);
+            ck(cudaGetLastError());
+            ck(cudaDeviceSynchronize());
+            require(d_out.get() == untouched, "radix_topk_threshold_11_11_10_256 empty selection wrote output");
+        }
     }
     // Case 3: Sub-pass radix_topk_pass_256 (pre-settled top-12 prefix, 12+4+0 bit passes like DS41 k_idx_topk).
     {
@@ -925,7 +935,7 @@ void test_radix_topk() {
         constexpr uint32_t kUpperMask = 0xFFF00000u;
         std::vector<uint32_t> keys(300);
         for (int i = 0; i < 300; ++i) {
-            keys[size_t(i)] = kUpperPref | uint32_t(((i * 73) % 251) << 12) | uint32_t((i % 13) << 4) | uint32_t(i & 3);
+            keys[size_t(i)] = kUpperPref | uint32_t((i * 7) % 16);  // equal above bit 4: all three passes run, with ties at the cutoff
         }
         const int k_sub = 77;
         std::vector<int> expected_sub(keys.size());

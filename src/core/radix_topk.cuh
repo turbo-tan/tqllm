@@ -228,8 +228,8 @@ __device__ __forceinline__ void radix_topk_threshold_4x8_256(int n, int k,
                                                              int & s_rem, int & s_gt, int & s_done,
                                                              uint32_t & thresh_out, int & eq_take_out,
                                                              KeyFn key_fn) {
-    if (n <= 0 || k <= 0) {
-        thresh_out = 0u;
+    if (n <= 0 || k <= 0) {  // (UINT32_MAX, 0) selects nothing in radix_compact_threshold_256
+        thresh_out = UINT32_MAX;
         eq_take_out = 0;
         return;
     }
@@ -257,8 +257,8 @@ __device__ __forceinline__ void radix_topk_threshold_11_11_10_256(int n, int top
                                                                   uint32_t & s_pref, uint32_t & s_rem,
                                                                   KeyFn key_fn) {
     if (int(threadIdx.x) == 0) {
-        s_pref = 0u;
-        s_rem = uint32_t(top_k);
+        s_pref = top_k > 0 ? 0u : UINT32_MAX;  // (UINT32_MAX, 0) selects nothing in radix_compact_threshold_256
+        s_rem = top_k > 0 ? uint32_t(top_k) : 0u;
     }
     __syncthreads();
     if (n <= 0 || top_k <= 0) return;
