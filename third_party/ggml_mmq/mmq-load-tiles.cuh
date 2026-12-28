@@ -820,6 +820,32 @@ static __device__ __forceinline__ int unpack_scales_q45_K(const int * scales, co
            ((scales[ksc/2]              >> (2 * (ksc % 2)))       & 0x30303030);  // upper 2 bits
 }
 
+// Q4_K banks the same way: one thread per (row, 32-weight group), codes and scales in one round. Bit-identical to the ggml loader below.
+template <int I, int NT, bool fallback>
+static __device__ __forceinline__ void tq_load_tiles_q4_K(const char * __restrict__ x, int * __restrict__ x_qs, half2 * __restrict__ x_dm, int sram_stride, int kbx0, int i_max) {
+    constexpr int N = I * 8 / NT; static_assert(I * 8 % NT == 0, "whole rounds");
+    const int t = threadIdx.y * 32 + threadIdx.x, r0 = kbx0 / tq_u4h.nbq, sb = kbx0 - r0 * tq_u4h.nbq;
+    uint4 v[N], rec[N];
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        const int e = t + n * NT, b = e & 7; int i = e >> 3; if (fallback) i = min(i, i_max);
+        const uint8_t * p = reinterpret_cast<const uint8_t *>(x) + tq_u4h_block_off(r0 + i, 8 * sb + b, 16);
+        const uint8_t * rp = tq_u4h.rec + (int64_t(r0 + i) * tq_u4h.nbq + sb) * 16;  // d, dmin, scales[12]
+        if (((reinterpret_cast<uintptr_t>(p) | reinterpret_cast<uintptr_t>(rp)) & 15) == 0) { v[n] = __ldg(reinterpret_cast<const uint4 *>(p)); rec[n] = __ldg(reinterpret_cast<const uint4 *>(rp)); }
+        else { const uint32_t * a = reinterpret_cast<const uint32_t *>(p), * c = reinterpret_cast<const uint32_t *>(rp); v[n] = make_uint4(a[0], a[1], a[2], a[3]); rec[n] = make_uint4(c[0], c[1], c[2], c[3]); }
+    }
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        const int e = t + n * NT, b = e & 7, i = e >> 3; const uint4 w = v[n]; constexpr uint32_t F = 0x0F0F0F0Fu;
+        uint4 * o = reinterpret_cast<uint4 *>(x_qs + i * sram_stride + 8 * b);
+        o[0] = make_uint4(w.x & F, (w.x >> 4) & F, w.y & F, (w.y >> 4) & F); o[1] = make_uint4(w.z & F, (w.z >> 4) & F, w.w & F, (w.w >> 4) & F);
+        const int sc[3] = {int(rec[n].y), int(rec[n].z), int(rec[n].w)};
+        const uint32_t s8 = uint32_t(unpack_scales_q45_K(sc, b >> 2)) >> (8 * (b & 3)), m8 = uint32_t(unpack_scales_q45_K(sc, (b >> 2) + 2)) >> (8 * (b & 3));
+        half2 dm; memcpy(&dm, &rec[n].x, 4);
+        x_dm[i * sram_stride + b] = dm * make_half2(1.0f, -1.0f) * make_half2(uint8_t(s8), uint8_t(m8));
+    }
+}
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q4_K(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
@@ -837,6 +863,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     int   * x_sc = (int   *) (x_dm + txs.dm);
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
+#if defined(TURING_MMA_AVAILABLE)
+    if constexpr (TQ_ON) { tq_load_tiles_q4_K<I, nwarps * warp_size, fallback>(x, x_qs, x_dm, sram_stride, kbx0, i_max); return; }
+#endif
     constexpr int threads_per_row = MMQ_ITER_K / (4 * QR4_K);
     constexpr int nrows = warp_size / threads_per_row;
     const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
@@ -1699,6 +1728,45 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+// tqLLM: 4 IQ4 codes (one nibble each in the low 16 bits of s) -> 4 int8 table values. prmt picks a table byte per nibble and, with
+// the nibble's bit 3 set, fills with that byte's sign instead: both half tables are stored non-negative, so the half that does not
+// apply gives 0. The negative half (codes 0 to 7) is stored + 128, that is without its sign bit, which the third prmt restores.
+static __device__ __forceinline__ uint32_t tq_prmt(uint32_t a, uint32_t b, uint32_t s) { uint32_t r; asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s)); return r; }
+static __device__ __forceinline__ uint32_t tq_iq4_lut4(uint32_t s) {
+    const uint32_t lo = tq_prmt(0x3F2D1801u, 0x766A5D4Fu, s), hi = tq_prmt(0x26190D01u, 0x71594535u, s ^ 0x8888u);  // kv + 128 | kv
+    return lo | hi | (~(tq_prmt(0x80808080u, 0x80808080u, s) << 1) & 0x80808080u);
+}
+// One thread per (row, 32-weight group): the 16 B of codes and the group's scale. Bit-identical to the ggml loader below.
+template <int I, int NT, bool fallback>
+static __device__ __forceinline__ void tq_load_tiles_iq4_xs(const char * __restrict__ x, int * __restrict__ x_qs, float * __restrict__ x_df, int sram_stride, int kbx0, int i_max) {
+    constexpr int N = I * 8 / NT; static_assert(I * 8 % NT == 0, "whole rounds");
+    const int t = threadIdx.y * 32 + threadIdx.x, r0 = kbx0 / tq_u4h.nbq, sb = kbx0 - r0 * tq_u4h.nbq;
+    uint4 v[N]; uint2 rec[N];
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        const int e = t + n * NT, b = e & 7; int i = e >> 3; if (fallback) i = min(i, i_max);
+        const bool up = tq_u4h.pair_rows > 0 && i >= tq_u4h.pair_rows; const int r = r0 + (up ? i - tq_u4h.pair_rows : i);
+        const uint8_t * p = reinterpret_cast<const uint8_t *>(up ? tq_u4h.up_x : x) + tq_u4h_block_off(r, 8 * sb + b, 16);
+        if ((reinterpret_cast<uintptr_t>(p) & 15) == 0) v[n] = __ldg(reinterpret_cast<const uint4 *>(p));
+        else { const unsigned short * h = reinterpret_cast<const unsigned short *>(p);
+               v[n] = make_uint4(h[0] | uint32_t(h[1]) << 16, h[2] | uint32_t(h[3]) << 16, h[4] | uint32_t(h[5]) << 16, h[6] | uint32_t(h[7]) << 16); }
+        const uint8_t * rp = (up ? tq_u4h.up_rec : tq_u4h.rec) + (int64_t(r) * tq_u4h.nbq + sb) * 8;  // d, scales_h, scales_l[4]
+        if ((reinterpret_cast<uintptr_t>(rp) & 7) == 0) rec[n] = __ldg(reinterpret_cast<const uint2 *>(rp));
+        else { const unsigned short * h = reinterpret_cast<const unsigned short *>(rp); rec[n] = make_uint2(h[0] | uint32_t(h[1]) << 16, h[2] | uint32_t(h[3]) << 16); }
+    }
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        const int e = t + n * NT, b = e & 7, i = e >> 3; const uint32_t w[4] = {v[n].x, v[n].y, v[n].z, v[n].w}; uint32_t lo[4], hi[4];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) lo[m] = tq_iq4_lut4(w[m] & 0xFFFFu), hi[m] = tq_iq4_lut4(w[m] >> 16);  // the bank keeps the codes in weight order
+        uint4 * o = reinterpret_cast<uint4 *>(x_qs + i * sram_stride + 8 * b);
+        o[0] = make_uint4(lo[0], hi[0], lo[1], hi[1]); o[1] = make_uint4(lo[2], hi[2], lo[3], hi[3]);
+        const int ls = ((rec[n].y >> (4 * b)) & 0xF) | (((rec[n].x >> (16 + 2 * b)) & 3) << 4);
+        const uint16_t dh = uint16_t(rec[n].x); __half d; memcpy(&d, &dh, 2);
+        x_df[i * sram_stride + b] = __half2float(d) * (ls - 32);
+    }
+}
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq4_xs(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
@@ -1715,6 +1783,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     float * x_df = (float *) (x_qs + txs.qs);
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
+#if defined(TURING_MMA_AVAILABLE)
+    if constexpr (TQ_ON) { tq_load_tiles_iq4_xs<I, nwarps * warp_size, fallback>(x, x_qs, x_df, sram_stride, kbx0, i_max); return; }
+#endif
     constexpr int threads_per_row = MMQ_ITER_K / (4 * QR4_XS);
     constexpr int nrows = warp_size / threads_per_row;
     const int kqsx = threadIdx.x % threads_per_row;

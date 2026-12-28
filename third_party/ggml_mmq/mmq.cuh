@@ -1,4 +1,7 @@
 #pragma once
+#ifndef KO
+#define KO 0
+#endif
 
 #include "common.cuh"
 
@@ -523,6 +526,39 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
 
     const int i0 = (threadIdx.y / ntx) * (ntx*tile_C::I);
 
+#if !defined(AMD_MFMA_AVAILABLE) && !defined(AMD_WMMA_AVAILABLE)
+    if constexpr (TQ_ON && !fallback) {  // whole row tiles: gather the tile in shared memory, then every thread writes 8 neighbouring rows at once
+        constexpr int I = ggml_cuda_mmq_get_I(type, J, fallback), NT = ggml_cuda_mmq_get_nthreads(type, J, fallback);
+        extern __shared__ int data_mul_mat_q[]; __nv_bfloat16 * sm = reinterpret_cast<__nv_bfloat16 *>(data_mul_mat_q + 2 * J);
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J)
+#pragma unroll
+            for (int n = 0; n < ntx; ++n)
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l)
+                    sm[(j0 + (threadIdx.y % ntx) * tile_C::J + tile_C::get_j(l)) * I + i0 + n*tile_C::I + tile_C::get_i(l)] = __float2bfloat16_rn(sum[(j0/tile_C::J + n)*tile_C::ne + l]);
+        __syncthreads();
+        const bool pair = tq_grp.pair_up; const int per = (pair ? I / 2 : I) / 8;  // 8-row groups per column
+        const int64_t shift = reinterpret_cast<const __nv_bfloat16 *>(dst) - tq_grp.y_base;
+        for (int c = threadIdx.y * 32 + threadIdx.x; c < J * per; c += NT) {
+            const int j = c / per, r = (c - j * per) * 8; if (j > j_max) break;
+            const int64_t at = int64_t(ids_dst[j]) * stride + r; union { uint4 v; unsigned short h[8]; } o;
+            const __nv_bfloat16 * m = sm + j * I + r; unsigned short * d;
+            if (pair || tq_grp.act) {  // same arithmetic as tq_store
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    float g = __bfloat162float(pair ? m[k] : tq_grp.gate[shift + at + k]), u = __bfloat162float(pair ? m[I / 2 + k] : m[k]);
+                    if (tq_grp.clamp > 1e-6f) { g = fminf(g, tq_grp.clamp); u = fminf(fmaxf(u, -tq_grp.clamp), tq_grp.clamp); }
+                    const __half q = __float2half_rn(__fmul_rn(__fdiv_rn(g, __fadd_rn(1.f, __nv_expf(-g))), u)); memcpy(&o.h[k], &q, 2);
+                }
+                d = reinterpret_cast<unsigned short *>(tq_grp.act + shift + at);
+            } else { o.v = *reinterpret_cast<const uint4 *>(m); d = reinterpret_cast<unsigned short *>(dst) + at; }
+            if ((reinterpret_cast<uintptr_t>(d) & 15) == 0) *reinterpret_cast<uint4 *>(d) = o.v;
+            else for (int k = 0; k < 8; ++k) d[k] = o.h[k];
+        }
+        return;
+    }
+#endif
     if constexpr (TQ_ON) {
 #if !defined(AMD_MFMA_AVAILABLE) && !defined(AMD_WMMA_AVAILABLE)
         if (tq_grp.pair_up && rows_per_warp == 32 && ggml_cuda_mmq_get_I(type, J, fallback) == 128) {
