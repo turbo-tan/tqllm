@@ -70,7 +70,11 @@ enum GgmlType : uint32_t {
     GGML_FNT4G512 = 334, GGML_FNT5G512 = 335, GGML_FNT6G512 = 336, GGML_FNT7G512 = 337, GGML_FNT8G512 = 342,
     // k = 2 and 3 (1.0 and 1.5 bits per weight): the same code, window, basis and tag, 512- and 640-weight groups
     GGML_FNT2G512 = 343, GGML_FNT3G512 = 344, GGML_FNT2 = 345, GGML_FNT3 = 346,
-    GGML_FNT_SLOTS = 1023,  // engine-internal, never in a file: expert slots that carry their own rate (fnt_slots.hpp)
+    // k = 2 .. 5 with 768-weight groups (NemoChonk's up matrices have rows of 768): FP16 scale + 6 x k * 8 stream bytes per
+    // 768 weights, the same code, basis and tag; no group-mixed variant
+    GGML_FNT2G768 = 380, GGML_FNT3G768 = 381, GGML_FNT4G768 = 382, GGML_FNT5G768 = 383,
+    // engine-internal, never in a file: expert slots that carry their own rate (fnt_slots.hpp), 512- and 768-weight groups
+    GGML_FNT_SLOTS = 1023, GGML_FNT_SLOTS768 = 1024,
     // FITQ 1.0 weight formats (350 for expert banks, 351-358 for dense matrices, 359-360 for row tables).
     GGML_FITQ_EXPS = 350,
     GGML_FITQ_T2 = 351, GGML_FITQ_T2P5 = 352, GGML_FITQ_T3 = 353, GGML_FITQ_T3P5 = 354,
@@ -91,13 +95,15 @@ inline bool gguf_is_fitq2_dense(uint32_t t) { return t >= GGML_FITQ2_FQ3P5 && t 
 inline bool gguf_is_fitq_internal(uint32_t t) { return t >= GGML_FITQ_EXPS && t <= GGML_FITQ2_FQ5P5; }
 inline bool gguf_fnt_mix(uint32_t t) { return t >= GGML_FNT4X && t <= GGML_FNT7X; }
 inline bool gguf_fnt_g512(uint32_t t) { return (t >= GGML_FNT4G512 && t <= GGML_FNT7G512) || (t >= GGML_FNT8G512 && t <= GGML_FNT3G512); }
-inline bool gguf_is_fnt(uint32_t t) { return t >= GGML_FNT4 && t <= GGML_FNT3; }  // 330 .. 346, no gaps
+inline bool gguf_fnt_g768(uint32_t t) { return t >= GGML_FNT2G768 && t <= GGML_FNT5G768; }
+inline bool gguf_is_fnt(uint32_t t) { return (t >= GGML_FNT4 && t <= GGML_FNT3) || gguf_fnt_g768(t); }  // 330 .. 346, 380 .. 383
 inline int gguf_fnt_kb(uint32_t t) {  // stream bits per weight pair
     if (t == GGML_FNT8G512) return 8;
+    if (gguf_fnt_g768(t)) return 2 + int(t - GGML_FNT2G768);
     if (t >= GGML_FNT2G512) return 2 + int(t - GGML_FNT2G512) % 2;
     return 4 + int(t - GGML_FNT4) % 4;  // 330-333, 334-337, 338-341
 }
-inline int gguf_fnt_group(uint32_t t) { return gguf_fnt_g512(t) ? 512 : 640; }  // weights per FP16 scale
+inline int gguf_fnt_group(uint32_t t) { return gguf_fnt_g768(t) ? 768 : gguf_fnt_g512(t) ? 512 : 640; }  // weights per FP16 scale
 // trellis-coded types (FNT, TQT, TQT2, TQT3): no fast CPU decoder (the CPU expert pool leaves them on the GPU)
 inline bool gguf_is_trellis(uint32_t t) { return gguf_is_fnt(t) || t == GGML_TQT || t == GGML_TQT2 || t == GGML_TQT3; }
 

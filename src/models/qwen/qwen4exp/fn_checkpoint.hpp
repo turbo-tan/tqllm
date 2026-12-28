@@ -3,6 +3,7 @@
 #include "debug.hpp"
 #include "core/env_flags.hpp"
 #include "decode_rules.hpp"
+#include "experts/moe_dump.hpp"
 #include "memory_plan.hpp"
 #include "prefill_plan.hpp"
 #include "device_caps.hpp"
@@ -192,6 +193,7 @@ public:
         return total;
     }
     void unpark_heads() const { unpark("output.weight"); unpark("draft_head"); }
+    mutable tqllm::MoeDump moe_dump{tqllm::moe_dump_spec()};
     mutable std::map<std::string, std::unique_ptr<Device<float>>> dense_dev_;
     mutable std::unique_ptr<Device<uint32_t>> draft_vocab_dev_;
     mutable std::vector<int> draft_vocab_ids_;
@@ -579,7 +581,7 @@ public:
     uint32_t expert_type(int layer, int proj) const {
         const auto name = "blk." + std::to_string(layer) + "." + expert_suffixes[proj];
         const auto & t = file(name).file().tensors.at(name);
-        return t.rate_groups ? uint32_t(GGML_FNT_SLOTS) : uint32_t(t.type);
+        return t.rate_groups ? fnt_slots_type(t.type) : uint32_t(t.type);
     }
     // A dense matrix in the plain basis this engine projects in: a rotated format's plain view (its kernels rotate the inputs).
     static const WeightFormat * dense_format(uint32_t type) {

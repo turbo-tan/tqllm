@@ -1,8 +1,8 @@
 #pragma once
-// Trellis expert kernels shared by FNT (640- and 512-weight scale groups, fnt.cu / fnt_g512.cu) and the TQT expert view
+// Trellis expert kernels shared by FNT (640-, 512- and 768-weight scale groups, fnt.cu / fnt_g512.cu / fnt_g768.cu) and the TQT expert view
 // (tqt_experts.cu). Format text: fnt.cu's header and docs/reference/formats.md "FNT" / "TQT".
 //
-// A code C fixes KB (stream bits per weight pair: FNT 4..7, TQT 8), NB (128-blocks per FP16 scale: 5 or 4 for FNT, 1 for
+// A code C fixes KB (stream bits per weight pair: FNT 4..7, TQT 8), NB (128-blocks per FP16 scale: 5, 4 or 6 for FNT, 1 for
 // TQT) and the window decoder (FNT: c2 on a 16-bit window; TQT: c2 on an 18-bit window, tqt_decode.cuh pair_win). Pair p of
 // a block reads its window at bit p * KB of the block's cyclic KB * 64-bit stream. Device layout: streams [rows][cols / 128]
 // [KB * 8 B], scales [rows][cols / (128 NB)] FP16. Inputs and outputs are in the plain basis: every kernel rotates its
@@ -47,9 +47,11 @@ struct TrellisCall {
 void trellis_run_g640(const TrellisCall &);      // fnt.cu
 void trellis_run_g640_mix(const TrellisCall &);  // fnt_mix.cu
 void trellis_run_g512(const TrellisCall &);      // fnt_g512.cu
+void trellis_run_g768(const TrellisCall &);      // fnt_g768.cu
 void trellis_run_tqt(const TrellisCall &);       // tqt_experts.cu
 void trellis_run_slots(const TrellisCall &);     // fnt_slots.cu
 void trellis_run_slots_grouped(const TrellisCall &);  // fnt_slots_gemm.cu
+void trellis_run_slots768(const TrellisCall &);  // fnt_slots_g768.cu
 
 namespace fntk {
 using namespace tqllm_dev;
@@ -165,7 +167,7 @@ __device__ __forceinline__ void bank_pass(const BankOf<C> & bank, int e, int row
         const int64_t words = int64_t(C::NB * 2) * s->k;
         const uint32_t * w = reinterpret_cast<const uint32_t *>(s + 1);
         const RowPair p = row_pair({w, reinterpret_cast<const __half *>(w + size_t(rows) * ng * words)}, row0, words);
-        if (with_rate(s->k, [&](auto code) { mma_pass<decltype(code), NC1, PRE_ROT>(p, xs, cols, nc, red, out, valid); })) return;
+        if (with_rate<C::NB>(s->k, [&](auto code) { mma_pass<decltype(code), NC1, PRE_ROT>(p, xs, cols, nc, red, out, valid); })) return;
         valid = warp % KG == 0;
 #pragma unroll
         for (int i = 0; i < 4; ++i) out[i] = nanf("");
@@ -393,6 +395,7 @@ __global__ void __launch_bounds__(256, C::KB % 2 ? 2 : 3) k_mma2(BankOf<C> bank_
 // token the exact bit-for-bit numbers of k_mma: same block MMAs per group, product s * tmp per group, each k-part's
 // groups summed in order, then the parts.
 constexpr int kGemmTok = 32;
+constexpr size_t kGemmLists = 2 * kGemmTok * sizeof(int);  // in_rows / out_rows, static shared memory beside gemm_smem
 // a slot without a valid rate (or gate and up of different rates): this block's rows of its tokens are NaN
 template <class T> __device__ __forceinline__ void gemm_nan(T * y, int rows, const int * tokens, int n) {
     for (int i = threadIdx.x; i < 128 * n; i += 256)
@@ -632,7 +635,7 @@ __global__ void __launch_bounds__(256, 2) k_gemm(BankOf<C> bank, const __half * 
         const int c0 = blockIdx.y * kGemmTok, count = counts[e];
         if (c0 >= count) return;
         const tqllm::FntSlot * s = bank.slot(e);
-        if (with_rate(s->k, [&](auto code) {
+        if (with_rate<C::NB>(s->k, [&](auto code) {
                 using K = decltype(code);
                 const StackBank b = slot_planes<K>(s, rows, cols);
                 gemm_body<K, MIX, PRE_ROT>(b.w, b.sc, 0, x, y, rows, cols, counts, groups, capacity, topk, per_expert, in_rows, out_rows);
@@ -889,7 +892,7 @@ __global__ void __launch_bounds__(256, 2) k_gemm_gateup(BankOf<C> bank_g, BankOf
         const int c0 = blockIdx.y * TOK, count = counts[e];
         if (c0 >= count) return;
         const tqllm::FntSlot * g = bank_g.slot(e), * u = bank_u.slot(e);
-        if (g->k == u->k && with_rate(g->k, [&](auto code) {
+        if (g->k == u->k && with_rate<C::NB>(g->k, [&](auto code) {
                 using K = decltype(code);
                 const StackBank bg = slot_planes<K>(g, rows, cols), bu = slot_planes<K>(u, rows, cols);
                 gemm_gateup_body<K, PART_IN_CHUNK>(bg.w, bg.sc, bu.w, bu.sc, 0, x, y, rows, cols, counts, groups, capacity, topk, in_rows, out_rows);
@@ -1006,6 +1009,12 @@ template <class C, int MODE, bool MIX> void launch_mma2(const TrellisCall & k) {
                                    static_cast<__nv_bfloat16 *>(k.y), static_cast<__nv_bfloat16 *>(k.yb), k.rows, k.cols, k.experts,
                                    k.ids, k.topk, k.dmap, k.ngroups);
 }
+// Lets a prompt kernel use `smem` bytes a block. The blocks' own token lists count too: 6 blocks of 32 staged tokens are 48 KB
+// without them.
+template <class C, int WHICH, class K> void opt_in_grouped(K kern, size_t smem) {  // one record per kernel: C and WHICH name it
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] { tqllm_dev::set_dyn_smem(kern, smem + kGemmLists, "FNT Tensor-Core GEMM"); });
+}
 template <class C, bool MIX> void launch_grouped(const TrellisCall & k) {
     if (!tqllm::has_mma_m16n8()) {
         if (k.pre_rotated && !MIX) {
@@ -1020,15 +1029,15 @@ template <class C, bool MIX> void launch_grouped(const TrellisCall & k) {
         if (k.pre_rotated) {
             constexpr size_t smem = gemm_smem<C, true>();
             auto kern = k_gemm<C, false, true>;
-            if constexpr (smem > 48 * 1024) {
-                static tqllm_dev::PerDevice opt_in;
-                opt_in.once([&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core GEMM"); });
-            }
+            if constexpr (smem + kGemmLists > 48 * 1024) opt_in_grouped<C, 1>(kern, smem);
             prefer_l1(reinterpret_cast<const void *>(kern), 256, smem);
             kern<<<grid, 256, smem, k.s>>>(bank_of<C>(k), k.x,
                 static_cast<__nv_bfloat16 *>(k.y), k.rows, k.cols, k.counts, k.groups, k.capacity, k.topk, k.per_expert);
         } else {
-            k_gemm<C, false, false><<<grid, 256, gemm_smem<C, false>(), k.s>>>(bank_of<C>(k), k.x,
+            constexpr size_t smem = gemm_smem<C, false>();
+            auto kern = k_gemm<C, false, false>;
+            if constexpr (smem + kGemmLists > 48 * 1024) opt_in_grouped<C, 0>(kern, smem);
+            kern<<<grid, 256, smem, k.s>>>(bank_of<C>(k), k.x,
                 static_cast<__nv_bfloat16 *>(k.y), k.rows, k.cols, k.counts, k.groups, k.capacity, k.topk, k.per_expert);
         }
     } else {
@@ -1047,10 +1056,7 @@ template <class C, bool MIX> void launch_grouped_gateup(const TrellisCall & k) {
             const dim3 grid(unsigned((k.rows + 127) / 128), ty, unsigned(k.experts));
             constexpr size_t smem = gemm_smem<C, true>();
             auto kern = k_gemm_gateup<C, true>;
-            if constexpr (smem > 48 * 1024) {
-                static tqllm_dev::PerDevice opt_in;
-                opt_in.once([&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core GEMM"); });
-            }
+            if constexpr (smem + kGemmLists > 48 * 1024) opt_in_grouped<C, 2>(kern, smem);
             prefer_l1(reinterpret_cast<const void *>(kern), 256, smem);
             kern<<<grid, 256, smem, k.s>>>(bank_of<C>(k), bank_of<C>(k, true), k.x, static_cast<__half *>(k.y),
                 k.rows, k.cols, k.counts, k.groups, k.capacity, k.topk);
@@ -1103,6 +1109,25 @@ template <class C, bool MIX> void run_code(const TrellisCall & k) {
             break;
         }
     }
+}
+// a bank of slots of NB blocks a scale: every call but the grouped ones
+template <int NB> void run_slots(const TrellisCall & k) {
+    using C = FntAnyRate<NB>;
+    switch (k.op) {
+        case TrellisOp::MatvecBf16: launch_mma<C, 0, __nv_bfloat16, false>(k); break;
+        case TrellisOp::MatvecBf16Pair: launch_mma2<C, 0, false>(k); break;
+        case TrellisOp::Dedup: launch_mma<C, 1, __nv_bfloat16, false>(k); break;
+        case TrellisOp::DedupPair: launch_mma2<C, 1, false>(k); break;
+        case TrellisOp::MatvecBf16PairSwiglu:
+            if (tqllm::has_mma_m16n8()) throw std::runtime_error("trellis: MatvecBf16PairSwiglu is Volta-only");
+            volta_trellis::launch_mv2_swiglu<C, false>(bank_of<C>(k), bank_of<C>(k, true), k.x, static_cast<__half *>(k.y),
+                                                         k.rows, k.cols, k.experts, k.ids, int(k.gy) / k.topk, k.topk, k.s); break;
+        default: throw std::invalid_argument("FNT expert slots: no kernel for this call");
+    }
+}
+template <int NB> void run_slots_grouped(const TrellisCall & k) {
+    if (k.op == TrellisOp::GroupedGateUp) launch_grouped_gateup<FntAnyRate<NB>, false>(k);
+    else launch_grouped<FntAnyRate<NB>, false>(k);
 }
 }  // namespace fntk
 }  // namespace tqllm_cuda

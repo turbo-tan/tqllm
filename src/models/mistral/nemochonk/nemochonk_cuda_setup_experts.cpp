@@ -176,7 +176,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                             ? ("nemochonk: expert " + std::to_string(e) + " of " + tname +
                                " has unsupported FITQ2 layout " + std::to_string(unsigned((*t.slice_layouts)[e])))
                             : ("nemochonk: expert " + std::to_string(e) + " of " + tname + " is stored at " +
-                               std::to_string((*t.slice_layouts)[e] * 0.5).substr(0, 4) +
+                               std::to_string((*t.slice_layouts)[e] * (t.type == GGML_X3 ? 0.5 : 1.0)).substr(0, 4) +
                                " bits per weight, a width this build has no expert kernels for"));
                 padded_expert_fmt = wf;
             }
@@ -250,7 +250,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             any_mmq_experts = true;
         }
         moe_res_first_eligible[size_t(mi)] =
-            (expert_gemm_eligible(tu.type, rfu) && expert_gemm_eligible(td.type, rfd)) ? 1 : 0;
+            (expert_gemm_eligible(rfu) && expert_gemm_eligible(rfd)) ? 1 : 0;
     };
 
     for (int blk = lo; blk < hi; ++blk) {
