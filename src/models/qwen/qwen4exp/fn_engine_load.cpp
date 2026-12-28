@@ -419,16 +419,6 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     const size_t device_free = tqllm::device_free_bytes(&device_total);
     const bool small_eligible = (!f.experts.empty() || pack_in_memory || on_demand) && f.hot_map_path.empty();
     run.small_card = tqllm::flashnext::is_small_card(device_free, device_total, small_eligible, f.slots_auto, f.slots, c.experts);
-    // Propagate the small-card KV host-keep default (16384) when the user did not explicitly set TQFN_KV_HOST_KEEP,
-    // so DecodeModel::kv_to_host and prefill regrow share the exact same threshold as memory_plan.hpp.
-    if (run.small_card && tqllm::env_int("TQFN_KV_HOST_KEEP", -1, 0, INT_MAX) < 0) {
-        const std::string keep_s = std::to_string(tqllm::flashnext::arch_defaults(tqllm::device_caps().cc, true, integrated).kv_host_keep);
-#ifndef _WIN32
-        setenv("TQFN_KV_HOST_KEEP", keep_s.c_str(), 1);
-#else
-        _putenv_s("TQFN_KV_HOST_KEEP", keep_s.c_str());
-#endif
-    }
     run.parallel = slots_.size() > 1;
     // Check whether at least one owned trunk layer has expert projections supported by CpuMissPool, and whether
     // auto-enable (TQFN_CPU_MISS unset) applies (GGML_TQT is opt-in via explicit TQFN_CPU_MISS=N).

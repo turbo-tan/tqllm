@@ -104,6 +104,17 @@ int main() {
            tqllm::exact_conflicts(parse({}), true, false, mxfp8_off).empty() &&
            tqllm::exact_conflicts(parse({}), false, false, mxfp8_on).empty(),
            "TQFN_PREFILL_MXFP8=1 conflicts on Flash-Next, =0 or other engines do not");
+    // the same parsing as the engine: "1x" switches nothing on there, 4294967296 (0 as a 32-bit int) switches INT8 on
+    static const char * raw = nullptr;
+    static const char * (*approx)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_KV") ? raw : nullptr; };
+    for (const char * off : {"", "0", "1x", "-1", "bad"}) {
+        raw = off;
+        expect(tqllm::exact_conflicts(parse({}), true, false, approx).empty(), "unset, zero or invalid TQFN_* integers do not conflict");
+    }
+    for (const char * on : {"1", " 2 ", "+4", "4294967296"}) {
+        raw = on;
+        expect(tqllm::exact_conflicts(parse({}), true, false, approx).size() == 4, "every positive TQFN_* integer conflicts");
+    }
     expect(tqllm::exact_conflicts(parse({}), true, false, fn_kv_q8).size() == 1 &&
            tqllm::exact_conflicts(parse({}), true, false, fn_kv_bf16).empty() &&
            tqllm::exact_conflicts(parse({}), false, false, fn_kv_q8).empty(),

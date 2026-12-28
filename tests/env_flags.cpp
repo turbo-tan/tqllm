@@ -321,7 +321,8 @@ static void qwen4exp_env_rules() {
     check(parse_prefill_int8_mode("bad") == 0, "prefill_int8 invalid -> 0");
     check(parse_prefill_int8_mode("1") == 1, "prefill_int8=1 -> 1");
     check(parse_prefill_int8_mode("2") == 2, "prefill_int8=2 -> 2");
-    check(parse_prefill_int8_mode("9") == 2, "prefill_int8=9 clamped to 2");
+    check(parse_prefill_int8_mode("3") == 3 && parse_prefill_int8_mode("4") == 4, "prefill_int8=3 / 4 keep the v3 GEMM");
+    check(parse_prefill_int8_mode("9") == 4, "prefill_int8=9 clamped to 4");
     check(volta_direct_prefill_ok(false, parse_prefill_int8_mode("0"), 2048, 2048),
           "TQFN_PREFILL_INT8=0 preserves volta_direct");
     check(volta_direct_prefill_ok(false, parse_prefill_int8_mode(""), 2048, 2048),

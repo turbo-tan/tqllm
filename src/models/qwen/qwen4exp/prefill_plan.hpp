@@ -23,9 +23,9 @@
 
 namespace tqllm {
 
-// Parse TQFN_PREFILL_INT8 (0 = off, 1 = per-32 scales, 2 = per-token scales).
+// Parse TQFN_PREFILL_INT8 (0 = off, 1 = per-32 scales, 2 = per-token scales; 3 / 4 = the same with the v3 expert GEMM).
 inline int parse_prefill_int8_mode(const char * raw) noexcept {
-    return int(parse_env_int(raw, 0, 0, 2));
+    return int(parse_env_int(raw, 0, 0, 4));
 }
 inline int prefill_int8_mode() {
     static const int mode = env_flags_detail::with_env_value("TQFN_PREFILL_INT8", 0, parse_prefill_int8_mode);

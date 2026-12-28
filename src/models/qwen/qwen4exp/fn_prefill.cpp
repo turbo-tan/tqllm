@@ -347,7 +347,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     grow(pf_routed, size_t(A));
     if (tqllm::has_mma_m16n8()) { grow(pf_eg, size_t(A) * ff); grow(pf_eu, size_t(A) * ff); grow(pf_ax, size_t(A) * ff); }
     grow(pf_ed, size_t(A) * h); grow(pf_sd, size_t(n) * h);
-    const int pf_int8 = tqllm::prefill_int8_mode();  // 1 per-32 scales, 2 per token
+    const int pf_int8 = tqllm::prefill_int8_mode();  // 1 / 3 per-32 scales, 2 / 4 per token
     if (pf_int8) { grow(pf_xq, size_t(n) * h); grow(pf_xs, size_t(n) * (h / 32)); grow(pf_xsum, size_t(n) * (h / 32) * 2);
                    grow(pf_axq, size_t(A) * ff); grow(pf_axs, size_t(A) * (ff / 32)); grow(pf_axsum, size_t(A) * (ff / 32) * 2); }
     // a layer's streamed experts are queued before its routing is known (borrowed layers too: no bank, every expert

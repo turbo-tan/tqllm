@@ -2,7 +2,7 @@
 #include <cmath>
 // Flash-Next decode decisions that change exactness or memory, as pure functions (no CUDA) so tests/decode_rules.cpp can
 // check them on any machine.
-#include "core/env_flags.hpp"
+#include "env_flags.hpp"
 #include "image_cache_key.hpp"
 #include "gguf.hpp"
 #include "turn_chunks.hpp"
