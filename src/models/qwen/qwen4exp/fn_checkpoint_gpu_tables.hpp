@@ -206,7 +206,7 @@ inline size_t Checkpoint::release_fp8_if_needed(bool keep_buffers) const {
 
 inline tqllm::flashnext::Fp8PrefillConfig Checkpoint::fp8_prefill_config(int tokens, int sub, bool batch_mode, bool mtp_inline) const {
     const bool has_eh = !batch_mode && has_mtp && mtp_inline;
-    return {tqllm_cuda::Fp8Gemm::mxfp8_supported(), run.exact_strict,
+    return {tqllm_cuda::Fp8Gemm::mxfp8_supported(), run.exact,
             dense_int8_mode() || f32_q6_projection || exact_f32() || cpu_q8_projection, run.prefill_mxfp8_override,
             tokens, batch_mode ? 1 : run.tune.dense_min, sub, config.hidden, max_dense_x_cols, max_dense_w_elems,
             batch_mode ? 0 : fp8_prefill_device_bytes(), batch_mode ? 0 : fp8_resident_bytes(),
@@ -275,7 +275,7 @@ inline bool Checkpoint::ensure_head_fp8(int rows, int k, int max_count, const vo
     const size_t keep = tqllm::flashnext::fp8_unplanned_keep_bytes(run.tune.reserve_set, run.tune.reserve_mb, tqllm::has_mma_m16n8());
     if (head_fp8_) {
         const size_t rem = head_fp8_->res_budget() > head_fp8_->resident_used() ? head_fp8_->res_budget() - head_fp8_->resident_used() : 0;
-        return tqllm::flashnext::head_fp8_reuse_fits(run.exact_strict, tqllm::device_free_bytes(), rows, k, max_count, keep,
+        return tqllm::flashnext::head_fp8_reuse_fits(run.exact, tqllm::device_free_bytes(), rows, k, max_count, keep,
             key && head_fp8_->cached(key), fp8_tmp_ ? fp8_tmp_->count * sizeof(__half) : 0, head_fp8_->w8_cap(),
             head_fp8_->mx_sw_cap(), head_fp8_->x8_cap(), head_fp8_->mx_sx_cap(), rem,
             dfl_head_logits_ ? dfl_head_logits_->count * sizeof(float) : 0, alloc_logits);
@@ -283,7 +283,7 @@ inline bool Checkpoint::ensure_head_fp8(int rows, int k, int max_count, const vo
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return false;
     const size_t ws = tqllm_cuda::Fp8Gemm::kDefaultWsBytes;
-    if (!tqllm::flashnext::head_fp8_fits(run.exact_strict, tqllm::device_free_bytes(), rows, k, ws, keep, max_count)) return false;
+    if (!tqllm::flashnext::head_fp8_fits(run.exact, tqllm::device_free_bytes(), rows, k, ws, keep, max_count)) return false;
     const size_t need = size_t(rows) * size_t(k) + tqllm_cuda::Fp8Gemm::mxfp8_scale_bytes(rows, k) + ws;
     PersistentAlloc keep_alloc;
     auto g = std::make_unique<tqllm_cuda::Fp8Gemm>();

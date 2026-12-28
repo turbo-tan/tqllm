@@ -230,7 +230,7 @@ struct FnTune { int chunk = 16384, sub = 2048, stage = 192, dense_min = 256, bor
 struct FnConfig {
     FnTune tune;
     bool exact = false;  // --exact on: no CPU miss pool (CPU-served experts make greedy text vary run to run)
-    bool exact_strict = false;  // --exact strict: keep BF16 KV and disable default-on SM12x MXFP8 prefill/head GEMMs
+    bool exact_strict = false;  // --exact strict: keep BF16 KV (MXFP8 prefill/head GEMMs already need --exact off, #517)
     int prefill_mxfp8_override = -1;  // TQFN_PREFILL_MXFP8: -1 auto/plan, 0 off, 1 force on
     bool tree = true;    // --no-tree: chain verify instead of tree verify with DFlash2
     bool gdn_state_f16 = false;  // --gdn-state f16: opt-in FP16 GDN recurrent state storage

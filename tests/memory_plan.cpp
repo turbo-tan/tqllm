@@ -69,8 +69,13 @@ int main() {
               fp8_prefill_env_override("0") == 0 && fp8_prefill_env_override("off") == 0 &&
               fp8_prefill_env_override("1") == 1 && fp8_prefill_env_override("on") == 1,
               "fp8_prefill_env_override preserves auto (-1) / off (0) / on (1) semantics");
-        elig.exact_strict = true; elig.env_override = 1;
-        check(!fp8_prefill_eligible(elig), "--exact strict disables default-on SM12x MXFP8 prefill");
+        elig.exact = true; elig.env_override = 1;
+        check(!fp8_prefill_eligible(elig), "#517: --exact on (and strict) reads prompts in FP16, even with TQFN_PREFILL_MXFP8=1");
+        elig.exact = false;
+        check(fp8_prefill_eligible(elig), "#517: --exact off keeps MXFP8 prompt reading");
+        check(!head_fp8_fits(true, size_t(64) << 30, 4096, 2048, 64 * kMiB, 0) &&
+              head_fp8_fits(false, size_t(64) << 30, 4096, 2048, 64 * kMiB, 0),
+              "#517: the MXFP8 LM head follows the same rule (FP16 with --exact on)");
 
         // Qwen4-35B-A3B geometry (hidden=2048, widest dense quantized matrix ssm_out=4096, max weights=12 MiB elems):
         Fp8PrefillConfig cfg;
@@ -101,16 +106,16 @@ int main() {
               "#260: 50 MiB headroom disables MXFP8 buffers cleanly");
 
         // Overrides: TQFN_PREFILL_MXFP8=0 disables even with huge headroom; =1 forces Compact even when tight;
-        // --exact strict always disables even with TQFN_PREFILL_MXFP8=1; tokens < dense_min disables.
+        // --exact on/strict always disables even with TQFN_PREFILL_MXFP8=1 (#517); tokens < dense_min disables.
         Fp8PrefillConfig cfg_off = cfg; cfg_off.env_override = 0;
         Fp8PrefillConfig cfg_on = cfg; cfg_on.env_override = 1;
-        Fp8PrefillConfig cfg_strict = cfg_on; cfg_strict.exact_strict = true;
+        Fp8PrefillConfig cfg_strict = cfg_on; cfg_strict.exact = true;
         Fp8PrefillConfig cfg_short = cfg; cfg_short.tokens = 128;
         check(select_fp8_prefill_plan(cfg_off, mb(20000)).mode == Fp8PrefillMode::Off &&
               select_fp8_prefill_plan(cfg_on, mb(50)).mode == Fp8PrefillMode::Compact &&
               select_fp8_prefill_plan(cfg_strict, mb(20000)).mode == Fp8PrefillMode::Off &&
               select_fp8_prefill_plan(cfg_short, mb(20000)).mode == Fp8PrefillMode::Off,
-              "#260: honors TQFN_PREFILL_MXFP8=0/1, --exact strict, and dense_min");
+              "#260: honors TQFN_PREFILL_MXFP8=0/1, --exact on/strict (#517), and dense_min");
 
         // Huge headroom (>= 12 GiB, e.g. GB10 / 48-96 GB cards) enables persistent weight caching; already-resident
         // fp8_now deducts existing allocation from add_bytes.

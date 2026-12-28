@@ -532,7 +532,7 @@ inline size_t fp8_gemm_peak_bytes(size_t max_w, size_t init_x, int max_rows, int
 enum class Fp8PrefillMode : uint8_t { Off = 0, Compact = 1, Full = 2 };
 struct Fp8PrefillConfig {
     bool supported = false;
-    bool exact_strict = false;
+    bool exact = false;         // --exact on or strict: MXFP8 is a lossy mode, only with --exact off (#517)
     bool blocked = false;       // dense_int8 / f32_q6 / exact_f32 / cpu_q8_projection
     int env_override = -1;      // -1: auto (plan decides), 0: off, 1: force on
     int tokens = 0;             // max tokens in a chunk / step
@@ -561,7 +561,7 @@ struct Fp8PrefillPlan {
     size_t add_bytes = 0;       // additional bytes beyond fp8_now
 };
 inline bool fp8_prefill_eligible(const Fp8PrefillConfig & cfg) noexcept {
-    return cfg.supported && !cfg.exact_strict && !cfg.blocked && cfg.env_override != 0 &&
+    return cfg.supported && !cfg.exact && !cfg.blocked && cfg.env_override != 0 &&
            cfg.dense_min > 0 && cfg.tokens >= cfg.dense_min;
 }
 inline Fp8PrefillPlan size_fp8_prefill_mode(const Fp8PrefillConfig & cfg, Fp8PrefillMode mode, size_t headroom_bytes = 0) noexcept {
@@ -630,9 +630,9 @@ inline size_t fp8_unplanned_keep_bytes(bool reserve_set, long reserve_mb, bool m
     return std::max(bank_tier_keep_bytes(true, false), select_prefill_reserve_bytes(reserve_set, reserve_mb, true, mma_m16n8));
 }
 // Whether LM-head MXFP8 (output.weight) + its init buffers + FP16 dequant temporary + head logits chunk fit beside `keep_bytes`.
-inline bool head_fp8_fits(bool exact_strict, size_t free_bytes, int rows, int k,
+inline bool head_fp8_fits(bool exact, size_t free_bytes, int rows, int k,
                           size_t ws_bytes, size_t keep_bytes, int max_count = 256) noexcept {
-    if (exact_strict || rows <= 0 || k <= 0) return false;
+    if (exact || rows <= 0 || k <= 0) return false;
     const size_t w8 = tqllm::prefill_mul_sat(size_t(rows), size_t(k));
     const size_t init_w = std::min(w8, ws_bytes / 4);
     const size_t init_x = tqllm::prefill_mul_sat(size_t(k), size_t(256));
@@ -648,11 +648,11 @@ inline bool head_fp8_fits(bool exact_strict, size_t free_bytes, int rows, int k,
     return free_bytes >= need && free_bytes - need >= keep_bytes;
 }
 // Additional device bytes needed to run head MXFP8 on an already-initialized head_fp8_ instance.
-inline bool head_fp8_reuse_fits(bool exact_strict, size_t free_bytes, int rows, int k, int max_count,
+inline bool head_fp8_reuse_fits(bool exact, size_t free_bytes, int rows, int k, int max_count,
                                 size_t keep_bytes, bool is_cached, size_t cur_tmp_bytes, size_t cur_w8_cap,
                                 size_t cur_mx_sw_cap, size_t cur_x8_cap, size_t cur_mx_sx_cap,
                                 size_t res_budget_rem, size_t cur_logits_bytes, bool alloc_logits = true) noexcept {
-    if (exact_strict || rows <= 0 || k <= 0) return false;
+    if (exact || rows <= 0 || k <= 0) return false;
     const size_t w8 = tqllm::prefill_mul_sat(size_t(rows), size_t(k));
     const size_t scales = fp8_mxfp8_scale_bytes(rows, k);
     const size_t tmp = tqllm::prefill_mul_sat(w8, size_t(2));

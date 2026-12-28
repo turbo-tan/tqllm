@@ -244,7 +244,7 @@ public:
     size_t max_dense_w_elems = 0;
     int max_dense_x_cols = 0;
     bool prefill_mxfp8_on() const {
-        return !run.exact_strict && run.prefill_mxfp8_override != 0 && rt.fp8_allow_alloc &&
+        return !run.exact && run.prefill_mxfp8_override != 0 && rt.fp8_allow_alloc &&
                (!rt.fp8_planned || rt.fp8_plan.mode != tqllm::flashnext::Fp8PrefillMode::Off);
     }
     bool has_fp8() const { return bool(fp8_); }
@@ -1490,7 +1490,7 @@ public:
     // Fused gate + up + SwiGLU for two resident Q8_0 (I8H) projections (1..8 tokens).
     static int batch_fp8_min() { return 65; }
     bool batch_fp8_active(int tokens) const {
-        return !run.exact_strict && rt.block_seqs > 1 && batch_fp8_min() > 0 && tokens >= batch_fp8_min();
+        return !run.exact && rt.block_seqs > 1 && batch_fp8_min() > 0 && tokens >= batch_fp8_min();
     }
     bool decode_mma_tokens_ok(int tokens) const {
         if (tokens < 1) return false;
