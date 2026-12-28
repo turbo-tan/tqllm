@@ -184,7 +184,12 @@ def main():
                 expect(focused).to_be_focused()
                 page.locator('#pinRequest').click()
                 expect(page.locator('#comparison')).to_contain_text('Token counts match')
-                page.locator('#requests .request-select').nth(2).click()
+                # A press that lasts over several redraws of the table still counts as a click.
+                held = page.locator('#requests .request-select').nth(2)
+                held.hover()
+                page.mouse.down()
+                page.wait_for_timeout(1300)
+                page.mouse.up()
                 expect(page.locator('#comparison')).to_contain_text('Different token counts')
                 expect(page.locator('#lensNote')).to_contain_text('not isolated GPU time')
                 page.locator('#followLatest').click()

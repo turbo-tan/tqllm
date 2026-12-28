@@ -286,6 +286,10 @@ const number = (v, d = 0) => typeof v === 'number' && Number.isFinite(v) ? v.toL
 const terminal = p => ['complete', 'failed', 'cancelled'].includes(p);
 const text = (id, value) => { if ($(id).textContent !== String(value)) $(id).textContent = value; };
 let focusedId = null, pinnedRequest = null, currentRows = [];
+// A pressed button must live until its click: the request table is not redrawn while the pointer is down in it.
+let tablePressed = false;
+$('requests').addEventListener('pointerdown', () => { tablePressed = true; });
+for (const type of ['pointerup', 'pointercancel', 'blur']) window.addEventListener(type, () => { tablePressed = false; });
 const COLUMNS = ['id', 'phase', 'in / out', 'first out', 'tok/s', 'elapsed'];
 let key = '', timer = null, instance = null, samples = [], previous = null, lastSuccess = null, generation = 0;
 
@@ -489,7 +493,7 @@ function render(data) {
   text('acceptance', drafted ? number(accepted / drafted * 100, 1) + '% of ' + number(drafted) : '--');
   text('requestCount', rows.length ? rows.length + ' retained' : 'none yet');
   const requestFocus = $('requests').contains(document.activeElement) ? document.activeElement.getAttribute('aria-label') : null;
-  $('requests').replaceChildren(...rows.slice(-14).reverse().map(r => {
+  if (!tablePressed) $('requests').replaceChildren(...rows.slice(-14).reverse().map(r => {
     const tr = document.createElement('tr');
     const cells = [r.id, r.phase, number(r.prompt_tokens) + ' / ' + number(r.output_tokens), typeof r.first_output_ms === 'number' ? number(r.first_output_ms) + ' ms' : '--',
       typeof (r.phase === 'prefill' ? r.prefill_tokens_per_second : r.decode_tokens_per_second) === 'number' ? number(r.phase === 'prefill' ? r.prefill_tokens_per_second : r.decode_tokens_per_second, 1) : '--', number(r.elapsed_ms / 1000, 1) + ' s'];
