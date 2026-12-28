@@ -337,8 +337,8 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
                 drafted.push_back(d0);
                 mtp.last_draft_probs.push_back(cum_prob);
                 // Steps d = 1 .. count - 1: autoregressive MTP rollout (speculative KV positions overwritten next step).
-                // Under NVMe spill, gate on depth-escalating cumulative joint probability BEFORE rolling out or pushing `dk`
-                // so low-confidence trailing drafts never trigger wasted trunk CPU/NVMe expert loads.
+                // For tiers 1..3, gate rollout on depth-escalating cum_prob, then keep the draft if cum_prob still
+                // clears the tier's d=0 trunk-only break-even.
                 for (int d = 1; d < count; ++d) {
                     if (!nemochonk_mtp_should_continue_tier(d, cum_prob, prob, adaptive_tau, spill_tier)) break;
                     const uint32_t prev_tok = drafted.back();
@@ -350,7 +350,7 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
                                   mtp.h_cur, /*compute_logits=*/true, -1, greedy_op_for(want_p));
                     const uint32_t dk = pick_draft(position + 1u + uint32_t(d), drafted, want_p, prob);
                     if (want_p) cum_prob *= prob;
-                    if (!nemochonk_mtp_keep_after_rollout_tier(d, cum_prob, adaptive_tau, spill_tier)) break;
+                    if (!nemochonk_mtp_keep_after_rollout_tier(cum_prob, adaptive_tau, spill_tier)) break;
                     drafted.push_back(dk);
                     mtp.last_draft_probs.push_back(cum_prob);
                 }

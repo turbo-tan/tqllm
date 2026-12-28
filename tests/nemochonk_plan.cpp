@@ -793,15 +793,15 @@ int main() {
         check(!nemochonk_mtp_should_continue(3, 0.90f, 0.64f, true, false) &&
               nemochonk_mtp_should_continue(3, 0.10f, 0.65f, true, false),
               "mtp_should_continue: full-RAM d=3 gates on step_prob >= 0.65");
-        check(!nemochonk_mtp_should_continue(0, 0.61f, 0.99f, true, true) &&
-              nemochonk_mtp_should_continue(0, 0.62f, 0.62f, true, true),
-              "mtp_should_continue: NVMe-spill d=0 gates on cum_prob >= 0.62");
-        check(!nemochonk_mtp_should_continue(2, 0.67f, 0.99f, true, true) &&
-              nemochonk_mtp_should_continue(2, 0.68f, 0.68f, true, true),
-              "mtp_should_continue: NVMe-spill d=2 gates on cum_prob >= 0.68");
-        check(!nemochonk_mtp_should_continue(4, 0.71f, 0.99f, true, true) &&
-              nemochonk_mtp_should_continue(4, 0.72f, 0.72f, true, true),
-              "mtp_should_continue: NVMe-spill d=4 gates on cum_prob >= 0.72");
+        check(!nemochonk_mtp_should_continue(0, 0.74f, 0.99f, true, true) &&
+              nemochonk_mtp_should_continue(0, 0.75f, 0.75f, true, true),
+              "mtp_should_continue: NVMe-spill d=0 gates on cum_prob >= 0.75");
+        check(!nemochonk_mtp_should_continue(2, 0.81f, 0.99f, true, true) &&
+              nemochonk_mtp_should_continue(2, 0.82f, 0.82f, true, true),
+              "mtp_should_continue: NVMe-spill d=2 gates on cum_prob >= 0.82");
+        check(!nemochonk_mtp_should_continue(4, 0.85f, 0.99f, true, true) &&
+              nemochonk_mtp_should_continue(4, 0.86f, 0.86f, true, true),
+              "mtp_should_continue: NVMe-spill d=4 gates on cum_prob >= 0.86");
 
         // nemochonk_plan_vram: mixer union (max not sum), conditional input_bf16, and conditional max_dq_b.
         NemoChonkConfig cfg{};
@@ -900,40 +900,39 @@ int main() {
     check(nemochonk_nvme_spill_tier(true, 0, 0) == 3, "spill_tier: unknown total -> safe deep tier 3");
     for (int d = 0; d <= 4; ++d) {
         check(nemochonk_mtp_draft_tau_tier(d, 1) <= nemochonk_mtp_draft_tau_tier(d, 2) &&
-              nemochonk_mtp_draft_tau_tier(d, 2) < nemochonk_mtp_draft_tau_tier(d, 3),
-              "mtp_tau: monotonic nondecreasing across tiers 1 <= 2 < 3 at every depth");
+              nemochonk_mtp_draft_tau_tier(d, 2) < nemochonk_mtp_draft_tau_tier(d, 3) &&
+              (d == 0 || (nemochonk_mtp_draft_tau_tier(d - 1, 2) < nemochonk_mtp_draft_tau_tier(d, 2) &&
+                          nemochonk_mtp_draft_tau_tier(d - 1, 3) < nemochonk_mtp_draft_tau_tier(d, 3))),
+              "mtp_tau: monotonic across tiers 1 <= 2 < 3 and strictly increasing in depth for tiers 2/3");
     }
-    check(nemochonk_mtp_draft_tau_tier(0, 1) < nemochonk_mtp_draft_tau_tier(0, 2),
-          "mtp_tau: full-RAM CPU-lane d=0 softer than light NVMe spill");
+    check(nemochonk_mtp_draft_tau_tier(0, 1) < nemochonk_mtp_draft_tau_tier(0, 2) &&
+          nemochonk_mtp_draft_tau_tier(5, 2) == nemochonk_mtp_draft_tau_tier(4, 2) &&
+          nemochonk_mtp_draft_tau_tier(5, 3) == nemochonk_mtp_draft_tau_tier(4, 3),
+          "mtp_tau: tier 1 d=0 softer than tier 2 and tiers 2/3 saturate at d=5");
     check(nemochonk_mtp_draft_tau_tier(2, -5) == nemochonk_mtp_draft_tau_tier(2, 0) &&
           nemochonk_mtp_draft_tau_tier(2, 99) == nemochonk_mtp_draft_tau_tier(2, 3),
           "mtp_tau: clamps out-of-range tier indices");
-    check(nemochonk_mtp_should_continue_tier(0, 0.45f, 0.45f, true, 1),
-          "mtp_continue: cum=0.45 captures sunk d=0 in full-RAM CPU-lane tier 1");
-    check(!nemochonk_mtp_should_continue_tier(0, 0.35f, 0.35f, true, 1),
-          "mtp_continue: cum=0.35 (<0.40) stops d=0 in tier 1");
-    check(nemochonk_mtp_keep_after_rollout_tier(1, 0.50f, true, 1) &&
-          !nemochonk_mtp_keep_after_rollout_tier(1, 0.35f, true, 1),
-          "mtp_keep: tier 1 keeps sunk rollout above d=0 trunk break-even");
-    check(!nemochonk_mtp_keep_after_rollout_tier(1, 0.50f, true, 2) &&
-          nemochonk_mtp_keep_after_rollout_tier(1, 0.61f, true, 2),
-          "mtp_keep: tier 2 enforces depth tau after rollout");
-    check(!nemochonk_mtp_keep_after_rollout_tier(1, 0.61f, true, 3) &&
-          nemochonk_mtp_keep_after_rollout_tier(1, 0.67f, true, 3),
-          "mtp_keep: tier 3 enforces deep-NVMe depth tau after rollout");
-    check(nemochonk_mtp_keep_after_rollout_tier(2, 0.10f, true, 0) &&
-          nemochonk_mtp_keep_after_rollout_tier(2, 0.10f, false, 1) &&
-          nemochonk_mtp_keep_after_rollout_tier(2, 0.10f, false, 3),
-          "mtp_keep: tier 0 and non-adaptive always keep after rollout");
+    check(nemochonk_mtp_should_continue_tier(0, 0.45f, 0.45f, true, 1) &&
+          !nemochonk_mtp_should_continue_tier(0, 0.35f, 0.35f, true, 1),
+          "mtp_continue: tier 1 d=0 gates on cum_prob >= 0.40");
+    check(nemochonk_mtp_keep_after_rollout_tier(0.50f, true, 1) && !nemochonk_mtp_keep_after_rollout_tier(0.35f, true, 1) &&
+          !nemochonk_mtp_keep_after_rollout_tier(0.71f, true, 2) && nemochonk_mtp_keep_after_rollout_tier(0.72f, true, 2) &&
+          !nemochonk_mtp_keep_after_rollout_tier(0.74f, true, 3) && nemochonk_mtp_keep_after_rollout_tier(0.75f, true, 3),
+          "mtp_keep: tiers 1..3 keep sunk rollout above their d=0 trunk break-even (0.40/0.72/0.75)");
+    const float mtp_qnan = std::numeric_limits<float>::quiet_NaN();
+    check(nemochonk_mtp_keep_after_rollout_tier(0.10f, true, 0) && nemochonk_mtp_keep_after_rollout_tier(mtp_qnan, true, 0) &&
+          nemochonk_mtp_keep_after_rollout_tier(mtp_qnan, false, 2) && !nemochonk_mtp_keep_after_rollout_tier(mtp_qnan, true, 2) &&
+          !nemochonk_mtp_keep_after_rollout_tier(mtp_qnan, true, 3),
+          "mtp_keep: tier 0 / non-adaptive accept NaN; adaptive spill tiers reject NaN");
     check(nemochonk_nvme_spill_tier(true, 80 * kGiB, 100 * kGiB, 10 * kGiB, true) == 2 &&
           nemochonk_nvme_spill_tier(true, 50 * kGiB, 100 * kGiB, 10 * kGiB, true) == 3,
           "spill_tier: scan_bypass tiers 2/3 supersede full-RAM tier 1");
-    check(nemochonk_mtp_should_continue_tier(1, 0.61f, 0.70f, true, 2),
-          "mtp_continue: cum=0.61 continues in light tier 2");
-    check(!nemochonk_mtp_should_continue_tier(1, 0.61f, 0.70f, true, 3),
-          "mtp_continue: cum=0.61 stops in deep tier 3");
-    check(!nemochonk_mtp_should_continue_tier(0, 0.45f, 0.45f, true, 2),
-          "mtp_continue: cum=0.45 (<0.55) stops even in light tier 2");
+    check(nemochonk_mtp_should_continue_tier(1, 0.78f, 0.85f, true, 2) &&
+          !nemochonk_mtp_should_continue_tier(1, 0.78f, 0.85f, true, 3) &&
+          !nemochonk_mtp_should_continue_tier(0, 0.71f, 0.71f, true, 2) &&
+          nemochonk_mtp_keep_after_rollout_tier(0.79f, true, 2) &&
+          !nemochonk_mtp_should_continue_tier(2, 0.79f, 0.95f, true, 2),
+          "mtp_continue/keep: tier 2/3 boundaries and 0.79 kept post-rollout yet stops d=2 rollout");
     check(nemochonk_mtp_vram_spread(false) == 1.6 && nemochonk_mtp_vram_spread(true) == 3.75,
           "mtp_vram_spread: 1.6x full-RAM, 3.75x under NVMe spill");
     check(nemochonk_mtp_vram_spread(true, /*fitq2_experts=*/false) == 3.4 && nemochonk_mtp_vram_spread(false, false) == 1.6,

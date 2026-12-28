@@ -742,8 +742,8 @@ inline constexpr float nemochonk_mtp_draft_tau_tier(int d, int spill_tier) noexc
     constexpr float kTau[4][5] = {
         {0.00f, 0.35f, 0.50f, 0.65f, 0.65f},
         {0.40f, 0.58f, 0.64f, 0.68f, 0.70f},
-        {0.55f, 0.60f, 0.64f, 0.68f, 0.71f},
-        {0.62f, 0.66f, 0.68f, 0.70f, 0.72f},
+        {0.72f, 0.78f, 0.80f, 0.82f, 0.84f},
+        {0.75f, 0.80f, 0.82f, 0.84f, 0.86f},
     };
     const int tier = (spill_tier <= 0) ? 0 : (spill_tier >= 3 ? 3 : spill_tier);
     const int idx = (d <= 0) ? 0 : (d >= 4 ? 4 : d);
@@ -763,12 +763,11 @@ inline constexpr bool nemochonk_mtp_should_continue_tier(int d, float cum_prob, 
 
 // Post-rollout keep gate for d >= 1 after run_mtp_layer + lm_head already ran:
 //   - Tier 0 / non-adaptive: always keep.
-//   - Tier 1 (full-RAM CPU-lane): MTP rollout cost is sunk, so keep if cum_prob beats trunk-only d=0 break-even.
-//   - Tier 2/3 (NVMe spill): keep only if cum_prob meets the depth tau (avoids expensive NVMe trunk misses).
-inline constexpr bool nemochonk_mtp_keep_after_rollout_tier(int d, float cum_prob,
+//   - Tier 1..3 (CPU-lane / NVMe spill): rollout cost is sunk, so keep if cum_prob clears trunk-only d=0 break-even.
+inline constexpr bool nemochonk_mtp_keep_after_rollout_tier(float cum_prob,
                                                             bool adaptive_tau, int spill_tier) noexcept {
     if (!adaptive_tau || spill_tier <= 0) return true;
-    return cum_prob >= nemochonk_mtp_draft_tau_tier(spill_tier == 1 ? 0 : d, spill_tier);
+    return cum_prob >= nemochonk_mtp_draft_tau_tier(0, spill_tier);
 }
 
 inline constexpr bool nemochonk_mtp_should_continue(int d, float cum_prob, float step_prob,
