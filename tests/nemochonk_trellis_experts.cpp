@@ -270,6 +270,8 @@ struct ScopedHostTierEnv {
         if (had) setenv("TQLLM_HOST_TIER", prev.c_str(), 1);
         else unsetenv("TQLLM_HOST_TIER");
     }
+    ScopedHostTierEnv(const ScopedHostTierEnv &) = delete;
+    ScopedHostTierEnv & operator=(const ScopedHostTierEnv &) = delete;
 };
 
 // RAM-tier parity on a fixture meeting the >= 1 MiB slot and >= 64 block minima:
@@ -319,9 +321,16 @@ void check_rate_groups_ram_parity(const std::filesystem::path & dir) {
     const auto full_small = logits_of(*full, small), full_large = logits_of(*full, large);
     full.reset();
 
+    int dev = 0, integrated = 0, coherent = 0;
+    const bool ram_eligible =
+        !is_wsl() &&
+        cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess &&
+        !integrated &&
+        (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess || !coherent);
     for (const bool ram : {false, true}) {
-        std::unique_ptr<ScopedHostTierEnv> env_guard;
-        if (!ram) env_guard = std::make_unique<ScopedHostTierEnv>("off");
+        if (ram && !ram_eligible) continue;
+        ScopedHostTierEnv env_guard(ram ? "auto" : "off");
         auto part = engine(size_t(vram.max_expert_slot_bytes) * 3);
         const int cap = nemochonk_bank_capacity(*part, block);
         CHECK(cap >= MiniDims::k_used && cap < n_exp);

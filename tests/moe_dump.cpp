@@ -84,19 +84,22 @@ int main() {
         tqllm::MoeDump d0(shared_spec), d1(shared_spec), d2(shared_spec);
         // Warm layer 0 on d0 before concurrent writes begin.
         d0.write(0, 2, 3, 2, x.data(), ids.data(), w.data(), shared.data());
-        auto run_rank = [&](tqllm::MoeDump & writer, int l_a, int l_b) {
+        std::vector<const tqllm::MoeDumpSpec *> specs(3, nullptr);
+        auto run_rank = [&](size_t idx, tqllm::MoeDump & writer, int l_a, int l_b) {
+            specs[idx] = &tqllm::moe_dump_spec();
             for (int iter = 0; iter < 8; ++iter) {
                 writer.write(l_a, 1, 3, 2, x2.data(), ids2.data(), w2.data(), nullptr);
                 writer.write(l_b, 2, 3, 2, x.data(), ids.data(), w.data(), shared.data());
             }
-            CHECK(tqllm::moe_dump_spec().first < 0);
         };
-        std::thread t0(run_rank, std::ref(d0), 0, 1);
-        std::thread t1(run_rank, std::ref(d1), 2, 3);
-        std::thread t2(run_rank, std::ref(d2), 4, 5);
+        std::thread t0(run_rank, 0, std::ref(d0), 0, 1);
+        std::thread t1(run_rank, 1, std::ref(d1), 2, 3);
+        std::thread t2(run_rank, 2, std::ref(d2), 4, 5);
         t0.join();
         t1.join();
         t2.join();
+        const tqllm::MoeDumpSpec * expected_spec = &tqllm::moe_dump_spec();
+        for (const tqllm::MoeDumpSpec * sp : specs) CHECK(sp == expected_spec);
         CHECK(read(tdir / "L0.x16").size() == 2 * 3 * 2 + 8 * 1 * 3 * 2);
         CHECK(read(tdir / "L1.x16").size() == 8 * 2 * 3 * 2);
         CHECK(read(tdir / "L2.x16").size() == 8 * 1 * 3 * 2);
