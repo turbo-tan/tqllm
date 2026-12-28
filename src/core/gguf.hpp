@@ -65,8 +65,8 @@ enum GgmlType : uint32_t {
     // transform after the 128-block Hadamard; docs/reference/formats.md "FNT"), same code tag
     GGML_FNT4X = 338, GGML_FNT5X = 339, GGML_FNT6X = 340, GGML_FNT7X = 341,
     // FNT-k with 512-weight groups (Qwen4 MoE rows of 2048 / 512): FP16 scale + 4 x k * 8 stream bytes per 512 weights,
-    // the same code, basis and tag; no group-mixed variant. k = 8 (4 bits per weight, 64-byte streams) exists only with
-    // 512-weight groups: type 342 (334-337 were taken by k = 4..7 in 2.0.0, 338-341 by FNT-kX)
+    // the same code, basis and tag; no group-mixed variant. k = 8 (4 bits per weight, 64-byte streams) has no
+    // 640-weight type; here it is type 342 (334-337 were taken by k = 4..7 in 2.0.0, 338-341 by FNT-kX)
     GGML_FNT4G512 = 334, GGML_FNT5G512 = 335, GGML_FNT6G512 = 336, GGML_FNT7G512 = 337, GGML_FNT8G512 = 342,
     // k = 2 and 3 (1.0 and 1.5 bits per weight): the same code, window, basis and tag, 512- and 640-weight groups
     GGML_FNT2G512 = 343, GGML_FNT3G512 = 344, GGML_FNT2 = 345, GGML_FNT3 = 346,

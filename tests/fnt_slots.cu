@@ -185,9 +185,14 @@ void run(int ff, int hidden, int experts, int n, int topk, bool own_size, unsign
 }
 }  // namespace
 
-// usage: test-fnt-slots [highest k of the 768-weight groups = 8]
+// usage: test-fnt-slots [highest k of the 768-weight groups, 2 .. 8 = 8]; 5 repeats the run of the older rates, same bits
 int main(int argc, char ** argv) {
-    if (argc > 1) top_768 = std::atoi(argv[1]);
+    if (argc > 1) {
+        char * end = nullptr;
+        const long k = std::strtol(argv[1], &end, 10);
+        if (argc > 2 || end == argv[1] || *end || k < 2 || k > kFntSlotMaxK) { std::fprintf(stderr, "usage: test-fnt-slots [highest k of the 768-weight groups, 2 .. %d]\n", int(kFntSlotMaxK)); return 2; }
+        top_768 = int(k);
+    }
     for (const bool own : {false, true}) {
         run(512, 2048, 12, 1, 8, own, 11);
         run(512, 2048, 12, 5, 8, own, 12);
@@ -195,7 +200,7 @@ int main(int argc, char ** argv) {
         run(1024, 1536, 8, 3, 4, own, 14);
         run(4096, 768, 8, 1, 4, own, 15, 768);
         run(512, 768, 8, 5, 4, own, 16, 768);
-        run(512, 1536, 7, 40, 4, own, 17, 768);
+        run(512, 1536, top_768 > 5 ? 7 : 6, 40, 4, own, 17, 768);
     }
     for (int n = 1; n <= 16; ++n) run(512, 2048, 9, n, 4, true, unsigned(20 + n));  // every block size a verify step can have
     std::printf("FNT_SLOTS %s (%d failures), bits %016llx\n", fails ? "FAIL" : "PASS", fails, static_cast<unsigned long long>(bits));
