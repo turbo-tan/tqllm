@@ -265,8 +265,8 @@ void normalize_deepseek41_dspark(GgufFile & g) {
             if (l == 0 && rest == "main_proj.weight") dst = "fc.weight";
             else if (l == 0 && rest == "main_norm.weight") dst = "enc.output_norm.weight";
             else if (last && rest == "norm.weight") dst = "output_norm.weight";
-            else if (last && rest == "markov_head.markov_w1.weight") dst = "markov_w1.weight";
-            else if (last && rest == "markov_head.markov_w2.weight") dst = "markov_w2.weight";
+            else if (last && (rest == "markov_head.markov_w1.weight" || rest == "markov_head.embed.weight")) dst = "markov_w1.weight";
+            else if (last && (rest == "markov_head.markov_w2.weight" || rest == "markov_head.head.weight")) dst = "markov_w2.weight";
             else if (last && rest == "confidence_head.proj.weight") dst = "conf_proj.weight";
             else if (last && rest == "confidence_head.proj.bias") dst = "conf_proj.bias";
             else dst = "blk." + std::to_string(l) + "." + std::string(rest);
@@ -422,6 +422,12 @@ bool ds41_dspark_cpu_offload_supported(const GgufFile & g) {
         const auto & tg = ig->second;
         const auto & tu = iu->second;
         const auto & td = id->second;
+        if ((tg.type == GGML_BF16 || tg.type == GGML_F16) && tg.type == tu.type && tu.type == td.type) {
+            const uint64_t exp_gu = uint64_t(hidden) * uint64_t(ff_exp) * 2u * uint64_t(n_experts);
+            const uint64_t exp_dn = uint64_t(ff_exp) * uint64_t(hidden) * 2u * uint64_t(n_experts);
+            if (tg.bytes != exp_gu || tu.bytes != exp_gu || td.bytes != exp_dn) return false;
+            continue;
+        }
         if (!cpu::kq_gguf_supported(tg.type) || !cpu::kq_gguf_supported(tu.type) || !cpu::kq_gguf_supported(td.type))
             return false;
         const int64_t rg = cpu::kq_gguf_row_bytes(tg.type, hidden);

@@ -23,7 +23,7 @@ inline std::vector<T> copy_to_host(const T * d, size_t n) {
 
 inline void run_i8h_wide_checks(int & failures) {
     {
-        const int lr = 256, st = 4, rows = lr + st, cols = 8192, nc = 16;
+        const int lr = 256, st = 4, rows = lr + st, cols = 8192, nc = 17;
         std::vector<int8_t> hw(size_t(rows) * cols); std::vector<__half> hsc(size_t(rows) * (cols / 16)), hx(size_t(nc) * cols);
         std::mt19937 g(99);
         for (size_t i = 0; i < hw.size(); ++i) hw[i] = int8_t((g() % 11) - 5);
@@ -65,23 +65,53 @@ inline void run_i8h_wide_checks(int & failures) {
                         (max_l <= 5e-3f && max_i <= 5e-3f && !failures) ? "OK" : "FAIL");
         }
         {
-            // Real-row exactness check: same 3 rows inside a 3-row vs 4-row down_inject step must be bit-identical.
-            auto run_split_rule = [&](int toks, __half * dl, float * di) {
-                const bool mma = tqllm::flashnext::i8h_use_mma(true, true, (lr + st) > 512, toks, 32);
+            // Real-row exactness and --exact off verify-width parity: same rows across n = 1..16 must be bit-identical.
+            auto run_split_rule = [&](bool exact, int toks, const __half * xp, __half * dl, float * di) {
+                const bool mma = tqllm::flashnext::i8h_use_mma(exact, true, (lr + st) > 512, toks, 32);
                 const auto k = tqllm::flashnext::i8h_kernel(mma, true, toks, cols);
                 if (k == tqllm::flashnext::I8hKernel::Mma)
-                    tqllm_cuda::i8h_mma_split_k4(dw, dsc, dx, dl, di, lr, st, cols, toks, nullptr);
+                    tqllm_cuda::i8h_mma_split_k4(dw, dsc, xp, dl, di, lr, st, cols, toks, nullptr);
                 else
-                    tqllm_cuda::i8h_matvec_fast_split(dw, dsc, dx, dl, di, lr, st, cols, toks, nullptr);
+                    tqllm_cuda::i8h_matvec_fast_split(dw, dsc, xp, dl, di, lr, st, cols, toks, nullptr);
             };
-            run_split_rule(3, dl0, di0);
-            run_split_rule(4, dl1, di1);
+            run_split_rule(true, 3, dx, dl0, di0);
+            run_split_rule(true, 4, dx, dl1, di1);
             auto l3 = copy_to_host(dl0, size_t(3) * lr), l4 = copy_to_host(dl1, size_t(4) * lr);
             auto i3 = copy_to_host(di0, size_t(3) * st), i4 = copy_to_host(di1, size_t(4) * st);
             const bool eq = std::memcmp(l3.data(), l4.data(), size_t(3) * lr * sizeof(__half)) == 0 &&
                             std::memcmp(i3.data(), i4.data(), size_t(3) * st * sizeof(float)) == 0;
             if (!eq) ++failures;
             std::printf("i8h down_inject exact 3-vs-4 row parity: %s\n", eq ? "OK" : "FAIL");
+            for (int toks : {1, 4, 8, 16}) {
+                run_split_rule(false, toks, dx, dl1, di1);
+                auto lk = copy_to_host(dl1, size_t(toks) * lr);
+                auto ik = copy_to_host(di1, size_t(toks) * st);
+                bool veq = true;
+                for (int c = 0; c < toks; ++c) {
+                    run_split_rule(false, 1, dx + size_t(c) * cols, dl0, di0);
+                    auto l1 = copy_to_host(dl0, lr);
+                    auto i1 = copy_to_host(di0, st);
+                    veq &= std::memcmp(l1.data(), lk.data() + size_t(c) * lr, size_t(lr) * sizeof(__half)) == 0 &&
+                           std::memcmp(i1.data(), ik.data() + size_t(c) * st, size_t(st) * sizeof(float)) == 0;
+                }
+                if (!veq) ++failures;
+                std::printf("i8h down_inject non-exact 1-vs-%d verify parity: %s\n", toks, veq ? "OK" : "FAIL");
+            }
+            const bool split_exact_guard = !tqllm::flashnext::i8h_use_mma(true, true, (lr + st) > 512, 17, 32) &&
+                                           tqllm::flashnext::i8h_use_mma(false, true, (lr + st) > 512, 17, 32);
+            run_split_rule(true, 17, dx, dl1, di1);
+            auto l17e = copy_to_host(dl1, size_t(17) * lr);
+            auto i17e = copy_to_host(di1, size_t(17) * st);
+            bool e17_ok = split_exact_guard;
+            for (int c = 0; c < 17; ++c) {
+                run_split_rule(true, 1, dx + size_t(c) * cols, dl0, di0);
+                auto l1 = copy_to_host(dl0, lr);
+                auto i1 = copy_to_host(di0, st);
+                e17_ok &= std::memcmp(l1.data(), l17e.data() + size_t(c) * lr, size_t(lr) * sizeof(__half)) == 0 &&
+                          std::memcmp(i1.data(), i17e.data() + size_t(c) * st, size_t(st) * sizeof(float)) == 0;
+            }
+            if (!e17_ok) ++failures;
+            std::printf("i8h down_inject exact-vs-nonexact guard at 17: %s\n", e17_ok ? "OK" : "FAIL");
         }
         cudaFree(dw); cudaFree(dsc); cudaFree(dx); cudaFree(dl0); cudaFree(dl1); cudaFree(di0); cudaFree(di1);
     }
@@ -138,24 +168,36 @@ inline void run_i8h_wide_checks(int & failures) {
             std::printf("i8h_mma_swiglu + pair nc=%d check: max_y=%.2e %s\n", mma_nc, max_y, (max_y <= 5e-3f && !failures) ? "OK" : "FAIL");
         }
         {
-            // Real-row exactness check: same 3 rows inside a 3-row vs 4-row shared-expert step must be bit-identical.
-            auto run_shexp_rule = [&](int toks, float * dy, __half * dh) {
-                const bool mma = tqllm::flashnext::i8h_use_mma(true, true, rows > 1024 || cols > 2048,
-                                                               (rows >= 256 && cols >= 2048) ? toks : 0, 8);
+            // Real-row exactness and --exact off 1..16 parity on shared_expert (default max_fast_tok=32).
+            auto run_shexp_rule = [&](bool exact, int toks, const __half * xp, float * dy, __half * dh) {
+                const bool mma = tqllm::flashnext::i8h_use_mma(exact, true, rows > 1024 || cols > 2048,
+                                                               (rows >= 256 && cols >= 2048) ? toks : 0);
                 const auto k = tqllm::flashnext::i8h_kernel(mma, true, toks, cols);
                 if (k == tqllm::flashnext::I8hKernel::Mma)
-                    tqllm_cuda::i8h_mma_swiglu(dwg, dsg, dwu, dsu, dx, dy, dh, rows, cols, toks, nullptr);
+                    tqllm_cuda::i8h_mma_swiglu(dwg, dsg, dwu, dsu, xp, dy, dh, rows, cols, toks, nullptr);
                 else
-                    tqllm_cuda::i8h_gate_up_swiglu(dwg, dsg, dwu, dsu, dx, dy, dh, rows, cols, toks, nullptr);
+                    tqllm_cuda::i8h_gate_up_swiglu(dwg, dsg, dwu, dsu, xp, dy, dh, rows, cols, toks, nullptr);
             };
-            run_shexp_rule(3, dy0, dh0);
-            run_shexp_rule(4, dy1, dh1);
+            run_shexp_rule(true, 3, dx, dy0, dh0);
+            run_shexp_rule(true, 4, dx, dy1, dh1);
             auto y3 = copy_to_host(dy0, size_t(3) * rows), y4 = copy_to_host(dy1, size_t(4) * rows);
             auto h3 = copy_to_host(dh0, size_t(3) * rows), h4 = copy_to_host(dh1, size_t(4) * rows);
             const bool eq = std::memcmp(y3.data(), y4.data(), size_t(3) * rows * sizeof(float)) == 0 &&
                             std::memcmp(h3.data(), h4.data(), size_t(3) * rows * sizeof(__half)) == 0;
             if (!eq) ++failures;
             std::printf("i8h shared_expert exact 3-vs-4 row parity: %s\n", eq ? "OK" : "FAIL");
+            run_shexp_rule(false, 16, dx, dy1, dh1);
+            auto y16 = copy_to_host(dy1, size_t(16) * rows); auto h16 = copy_to_host(dh1, size_t(16) * rows);
+            bool veq16 = !tqllm::flashnext::i8h_use_mma(true, true, rows > 1024 || cols > 2048, 17) &&
+                         tqllm::flashnext::i8h_use_mma(false, true, rows > 1024 || cols > 2048, 17);
+            for (int c = 0; c < 16; ++c) {
+                run_shexp_rule(false, 1, dx + size_t(c) * cols, dy0, dh0);
+                auto y1 = copy_to_host(dy0, rows); auto h1 = copy_to_host(dh0, rows);
+                veq16 &= std::memcmp(y1.data(), y16.data() + size_t(c) * rows, size_t(rows) * sizeof(float)) == 0 &&
+                         std::memcmp(h1.data(), h16.data() + size_t(c) * rows, size_t(rows) * sizeof(__half)) == 0;
+            }
+            if (!veq16) ++failures;
+            std::printf("i8h shared_expert non-exact 1-vs-16 parity + 17 guard: %s\n", veq16 ? "OK" : "FAIL");
         }
         if (tqllm::weight_format(8) != nullptr) {
             const auto * raw_g = reinterpret_cast<const uint8_t *>(dwg);

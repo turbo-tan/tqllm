@@ -63,6 +63,10 @@ public:
     }
     // bytes of a bank of n slots: the sum over table(n)
     size_t bytes(int n) const { return bytes_.at(size_t(n)); }
+    // mean stored payload bytes per expert across all experts in this layer
+    size_t mean_bytes() const noexcept {
+        return size_.empty() ? 0u : std::max<size_t>(1u, bytes_.back() / size_.size());
+    }
     // the slots of a bank of n, largest first
     std::vector<Size> table(int n) const {
         if (n < 0 || n > experts_count()) throw std::invalid_argument("sized slots: slot count out of range");
@@ -177,5 +181,20 @@ private:
     int block_ = 0;              // experts that fit together in some arrangement; 0: at_once_
     std::vector<size_t> bytes_;  // per slot count
 };
+
+// Byte offset and payload size of projection `p` (0=gate, 1=up, 2=down) inside a compact HostExpertTier
+// block (or uniform default offset/stride when `sz == nullptr`).
+inline void sized_slot_compact_plane(const SizedSlots * sz, int expert, int p,
+                                     size_t default_off, size_t default_bytes,
+                                     size_t & out_off, size_t & out_bytes) noexcept {
+    if (sz) {
+        const auto & es = sz->of(expert);
+        out_off = (p > 0 ? size_t(es[0]) : 0u) + (p > 1 ? size_t(es[1]) : 0u);
+        out_bytes = size_t(es[size_t(p)]);
+    } else {
+        out_off = default_off;
+        out_bytes = default_bytes;
+    }
+}
 
 }  // namespace tqllm

@@ -19,6 +19,37 @@ struct ScopedInputHalf {
     ~ScopedInputHalf() { ptr = saved_ptr; elems = saved_elems; }
 };
 
+struct ScopedPfView {
+    Ds41PrefillWork &pf;
+    float *saved_h;
+    float *saved_pre;
+    int *saved_tk_counts;
+    int *saved_tk_ids;
+    uint8_t *saved_cand;
+    ScopedPfView(Ds41PrefillWork &w, int off, int hc, int H, int idx_topk, bool shift_idx)
+        : pf(w), saved_h(w.h), saved_pre(w.pre), saved_tk_counts(w.topk_counts),
+          saved_tk_ids(w.topk_ids), saved_cand(w.cand) {
+        if (off > 0) {
+            pf.h += size_t(off) * size_t(hc) * size_t(H);
+            pf.pre += size_t(off) * size_t(hc);
+            if (shift_idx) {
+                if (pf.topk_counts) pf.topk_counts += size_t(off);
+                if (pf.topk_ids) pf.topk_ids += size_t(off) * size_t(idx_topk);
+                if (pf.cand) pf.cand += size_t(off) * size_t(pf.cand_stride);
+            }
+        }
+    }
+    ~ScopedPfView() {
+        pf.h = saved_h;
+        pf.pre = saved_pre;
+        pf.topk_counts = saved_tk_counts;
+        pf.topk_ids = saved_tk_ids;
+        pf.cand = saved_cand;
+    }
+    ScopedPfView(const ScopedPfView &) = delete;
+    ScopedPfView &operator=(const ScopedPfView &) = delete;
+};
+
 struct Ds41SuperSubProf {
     double super_h2d_ms = 0.0;
     double engram_ms = 0.0;
@@ -100,17 +131,22 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
                                int attn_chunk, Ds41PrefillWork &pf, Ds41SuperSubProf *sub_prof = nullptr,
                                Ds41CkvF16Cache *ckv_f16 = nullptr,
                                const Ds41AttnLayerCache *layer_cache = nullptr);
+void run_prefill_attn_kv_only(Ds41Cuda &e, const Ds41Layer &w, int l, int local_layer, int wpos, int n,
+                              int attn_chunk, Ds41PrefillWork &pf, int write_swa_from, bool write_compress,
+                              Ds41SuperSubProf *sub_prof = nullptr,
+                              const Ds41AttnLayerCache *layer_cache = nullptr);
 void run_prefill_float_moe_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int wpos, int n, Ds41PrefillWork &pf);
 void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int n, int attn_chunk,
-                                        Ds41PrefillWork &pf);
+                                        Ds41PrefillWork &pf, const A8Act *shared_a8 = nullptr);
 void run_prefill_shared_expert_whole(Ds41Cuda &e, const Ds41Layer &w, int l, int total,
-                                     const __half *whole_xh, float *whole_y, Ds41PrefillWork &pf);
+                                     const __half *whole_xh, float *whole_y, Ds41PrefillWork &pf,
+                                     const A8Act *shared_a8 = nullptr);
 bool ds41_want_prefill_cpu_lane(const Ds41Cuda &e, int local_layer, int n_tokens, bool allow_cpu_lane,
                                 bool layer_borrowed);
 void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, int n_tokens, uint32_t cached,
                                  bool allow_cpu_lane, const int *routed_ids, const __half *src_xh,
                                  __nv_bfloat16 *down_b_dst, float *y_dst, const float *weights_dst,
                                  Ds41PrefillWork &pf, Ds41PrefillBorrow &borrow, Ds41CancelGate &gate,
-                                 bool &xh_d2h_pending);
+                                 bool &xh_d2h_pending, const A8Act *shared_a8 = nullptr);
 
 }  // namespace tqllm

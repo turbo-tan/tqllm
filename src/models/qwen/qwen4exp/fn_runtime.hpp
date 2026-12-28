@@ -14,6 +14,7 @@ namespace tqllm { class TpComm; }
 #include "kv_store.hpp"
 #include "kv_format.hpp"
 #include "decode_rules.hpp"
+#include "memory_plan.hpp"
 #include "layer_split.hpp"
 #include "qwen4exp.hpp"
 #include "dequant.hpp"
@@ -87,11 +88,6 @@ inline void ck(cudaError_t rc, const char * file = __builtin_FILE(), int line = 
 }
 inline void require(bool ok, const std::string & why) { if (!ok) throw std::runtime_error(why); }
 inline bool exact_f32() { return false; }  // the fp32 reference path is for tests only
-inline void f32_to_half_host(const float * src, __half * dst, size_t count) {
-    std::vector<float> v(count); ck(cudaMemcpy(v.data(), src, count * sizeof(float), cudaMemcpyDeviceToHost));
-    std::vector<__half> h(count); for (size_t i = 0; i < count; ++i) h[i] = __float2half_rn(v[i]);
-    ck(cudaMemcpy(dst, h.data(), count * sizeof(__half), cudaMemcpyHostToDevice));
-}
 inline bool bf16_act() { return false; }  // FP16 activations
 inline void round_bf16_device(float * p, size_t count) {
     std::vector<float> v(count); ck(cudaMemcpy(v.data(), p, count * sizeof(float), cudaMemcpyDeviceToHost));
@@ -143,16 +139,22 @@ struct PersistentAlloc { PersistentAlloc() { ++g_persistent; } ~PersistentAlloc(
 // memory the shared expert's scratch had held was overwritten by its float output -> slot ~1e9 -> illegal address).
 inline thread_local std::vector<void *> * tl_branch_frees = nullptr;
 struct SideBranch {
-    cudaStream_t s = nullptr; cudaEvent_t fork_e = nullptr, join_e = nullptr; bool open = false;
+    cudaStream_t s = nullptr; cudaEvent_t fork_e = nullptr, join_e = nullptr, mark_e = nullptr, alloc_e = nullptr; bool open = false;
     std::vector<void *> frees;  // pool buffers freed while open: released after the join
     static SideBranch & instance() noexcept {
         thread_local SideBranch b;
         return b;
     }
+    // TQLLM_DEBUG=side_delay:MS: the branch's work starts MS later, before and after its mark, so that a missing wait shows as other output
+    void hold_back() {
+        static int ms = tqllm::debug_int("side_delay");
+        if (ms > 0) ck(cudaLaunchHostFunc(s, [](void * t) { std::this_thread::sleep_for(std::chrono::milliseconds(*static_cast<int *>(t))); }, &ms));
+    }
     static SideBranch & get() {
         SideBranch & b = instance();
         if (!b.s) { ck(cudaStreamCreateWithFlags(&b.s, cudaStreamNonBlocking));
-                    ck(cudaEventCreateWithFlags(&b.fork_e, cudaEventDisableTiming)); ck(cudaEventCreateWithFlags(&b.join_e, cudaEventDisableTiming)); }
+                    ck(cudaEventCreateWithFlags(&b.fork_e, cudaEventDisableTiming)); ck(cudaEventCreateWithFlags(&b.join_e, cudaEventDisableTiming));
+                    ck(cudaEventCreateWithFlags(&b.mark_e, cudaEventDisableTiming)); ck(cudaEventCreateWithFlags(&b.alloc_e, cudaEventDisableTiming)); }
         return b;
     }
     // End an unjoined forked capture on the calling thread's branch stream and reset open state.
@@ -168,7 +170,25 @@ struct SideBranch {
         for (void * q : b.frees) (void) cudaFreeAsync(q, cudaStreamPerThread);
         b.frees.clear();
     }
-    cudaStream_t fork() { ck(cudaEventRecord(fork_e, cudaStreamPerThread)); ck(cudaStreamWaitEvent(s, fork_e, 0)); open = true; tl_branch_frees = &frees; return s; }
+    // An eager error between fork() and join(): waits for the branch's work and closes it. A capture is ended by abort_capture instead.
+    static void drain() noexcept {
+        SideBranch & b = instance();
+        if (!b.open) return;
+        for (cudaStream_t q : {cudaStreamPerThread, b.s}) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(q, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) return;
+        }
+        (void) cudaStreamSynchronize(b.s);
+        b.open = false; tl_branch_frees = nullptr;
+        release_aborted_frees();
+    }
+    // The calling stream took memory from the pool while the branch is open: that memory is valid behind this point of the calling
+    // stream only (it may still be written by work queued there), so the branch waits for the point.
+    void after_alloc() { ck(cudaEventRecord(alloc_e, cudaStreamPerThread)); ck(cudaStreamWaitEvent(s, alloc_e, 0)); }
+    cudaStream_t fork() { ck(cudaEventRecord(fork_e, cudaStreamPerThread)); ck(cudaStreamWaitEvent(s, fork_e, 0)); open = true; tl_branch_frees = &frees; hold_back(); return s; }
+    // a point of the branch the calling stream waits for before the join (work forked first, read before the rest is done)
+    void mark() { ck(cudaEventRecord(mark_e, s)); hold_back(); }
+    void wait_mark() { ck(cudaStreamWaitEvent(cudaStreamPerThread, mark_e, 0)); }
     void join() {
         if (!open) return;
         ck(cudaEventRecord(join_e, s)); ck(cudaStreamWaitEvent(cudaStreamPerThread, join_e, 0)); open = false; tl_branch_frees = nullptr;
@@ -180,6 +200,8 @@ struct SideBranchAbortGuard {
     bool ok = false;
     ~SideBranchAbortGuard() noexcept { if (!ok) SideBranch::abort_capture(); }
 };
+// In every function that forks, before its buffers: a throw between fork() and join() leaves no open branch behind.
+struct SideBranchScope { ~SideBranchScope() { SideBranch::drain(); } };
 inline thread_local bool tl_side = false;
 // --dense-cache-mb: one layer's fp16 dense weight images, dequantised once and reused by every
 // 256-token sub-chunk of that layer (the pool is a prefill borrow: counted in the bank eviction, freed with the prefill buffers)
@@ -203,6 +225,8 @@ struct FnTune { int chunk = 16384, sub = 2048, stage = 192, dense_min = 256, bor
 struct FnConfig {
     FnTune tune;
     bool exact = false;  // --exact on: no CPU miss pool (CPU-served experts make greedy text vary run to run)
+    bool exact_strict = false;  // --exact strict: keep BF16 KV (MXFP8 prefill/head GEMMs already need --exact off, #517)
+    int prefill_mxfp8_override = -1;  // TQFN_PREFILL_MXFP8: -1 auto/plan, 0 off, 1 force on
     bool tree = true;    // --no-tree: chain verify instead of tree verify with DFlash2
     bool gdn_state_f16 = false;  // --gdn-state f16: opt-in FP16 GDN recurrent state storage
     // slots=auto on a card with < 16 GB free after the dense weights (12 / 16 GB cards): CPU expert pool, small MTP bank and
@@ -293,6 +317,9 @@ struct FnRuntime {
     // it); the trim costs 60-100 ms of idle GPU, so a request whose refill fits without it skips it
     size_t trim_below = SIZE_MAX;
     DenseHalfCache dhc;
+    bool fp8_allow_alloc = true;  // disabled during start-up warm-up so slots=auto keeps clean start-up VRAM
+    bool fp8_planned = false;
+    tqllm::flashnext::Fp8PrefillPlan fp8_plan{};
     // pilot hot / cold split (hot_map=) and TQLLM_DEBUG=keep_map (expert pruning: per trunk layer [experts] device mask,
     // 0 kept, -inf pruned); null when off
     const std::vector<int32_t> * hot_map = nullptr;
@@ -352,6 +379,7 @@ template<class T> struct Device {
                 e = cudaMallocAsync(reinterpret_cast<void **>(&p), bytes, nullptr);
             }
         }
+        if (e == cudaSuccess && tl_branch_frees) SideBranch::instance().after_alloc();
         if (e == cudaSuccess && g_arena && !g_persistent) {
             overflow = bytes; g_arena_overflow.add(bytes);
         }
@@ -385,6 +413,19 @@ template<class T> struct Device {
         std::vector<T> values(count); ck(cudaMemcpy(values.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost)); return values;
     }
 };
+// y[tokens][rows] = W x[tokens] in as few launches as the format allows. TQT's expert view reads the weights once per row of x in
+// matvec_f32; on inputs rotated here once it reads them once per 8 rows (the same bits, tests/tqt_format.cu).
+inline void matvec_f32_rows(const Mat & m, const __half * x, float * y, int tokens, cudaStream_t s) {
+    if (tokens > 1 && m.fmt->has_matvec_f32_rot()) {
+        Device<__half> xr(size_t(m.cols) * tokens);
+        m.fmt->rot128_rows(x, xr.p, tokens, m.cols, s);
+        m.fmt->matvec_f32_rot(m, xr.p, y, tokens, s);
+        return;
+    }
+    const int step = std::min(tokens, m.fmt->max_exact_cols()); require(step > 0, "invalid native matvec width");
+    for (int base = 0; base < tokens; base += step)
+        m.fmt->matvec_f32(m, x + size_t(base) * m.cols, y + size_t(base) * m.rows, std::min(step, tokens - base), s);
+}
 // a device copy of v, handed over only once uploaded: a put inside a graph capture throws and leaves nothing behind for a
 // cache to keep (Checkpoint::dense_device; tests/graph_capture_alloc.cpp)
 template<class T> std::unique_ptr<Device<T>> device_copy(const std::vector<T> & v) {

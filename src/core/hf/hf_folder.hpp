@@ -26,10 +26,21 @@ namespace fitq {
 class File;
 struct V2Manifest;
 struct V2Packed;
+struct V2Plain8;
+struct V2Int8Row;
+struct V2PackedRow;
+struct V2TableParts;
 }
 
 // blocks of `block` rows (or columns) after `offset` in a new order: block j of the result is the stored block order[j]
 struct HfBlockOrder { std::vector<uint32_t> order; uint64_t block = 0, offset = 0; };
+
+// A size, count or index of a config file as an integer; anything but a whole number from `least` to 2^24 is refused.
+int hf_whole(double v, const std::string & key, int least = 0);
+// The value of a config key that must be a JSON number: a string, null, true or a list is refused, not read as 0 or 1.
+double hf_number(const Json & v, const std::string & key);
+// Dimension i of a stored tensor; a tensor with fewer dimensions is refused.
+uint64_t hf_dim(const SafeTensor & t, size_t i);
 
 class HfFolder {
 public:
@@ -41,10 +52,15 @@ public:
     const Json & root() const { return root_; }
     const Json & config() const { return *cfg_; }  // text_config of a multimodal checkpoint, else the root
     std::string architecture() const;              // architectures[0]
-    double num(const char * key) const;            // a number of config(); throws when missing
+    double num(const char * key) const;            // a number of config(); throws when missing or another kind
+    int count(const char * key, int least = 0) const { return hf_whole(num(key), key, least); }  // a size or count of config()
     const Json * section(const char * key) const;  // an object of config(), or nullptr
     bool has(const std::string & tensor) const { return index_.count(tensor) != 0; }
     bool has_fitq2_packed(const std::string & module) const;
+    bool has_fitq2_plain8(const std::string & module) const;
+    bool has_fitq2_int8row(const std::string & module) const;
+    bool has_fitq2_packedrow(const std::string & module) const;
+    fitq::V2TableParts fitq2_packedrow_parts(const std::string & module) const;
     const SafeTensor & at(const std::string & tensor) const;
 
     // A matrix of `module` (the tensor names without .weight / .trellis), in the encoding it is stored in.
@@ -57,8 +73,21 @@ public:
     // pad_mixed: experts that differ in trellis width are read into padded slots of one size (GgufTensor::slot_bytes).
     GgufTensor stack(const std::vector<std::string> & modules, bool require_uniform = false, bool pad_mixed = false) const;
     // FITQ 2.0 routed experts: uniform 64-byte aligned FitqMat slots [cols, rows, experts] with direct read_slice_body.
+    // Supports mixed per-expert FITQ 2.0 codes (padded to the widest slot in the bank) and optional 128-aligned row
+    // slicing [row_start, row_start + row_count) out of fused gate_up experts.
     // When every expert shares the same sign_in, writes the FitqSlot + in_signs descriptor into shared_in_out (if non-null).
-    GgufTensor fitq2_stack(const std::vector<std::string> & modules, std::vector<char> * shared_in_out = nullptr) const;
+    GgufTensor fitq2_stack(const std::vector<std::string> & modules, std::vector<char> * shared_in_out = nullptr,
+                           uint32_t row_start = 0, uint32_t row_count = 0) const;
+    // Fused FITQ 2.0 gate+up expert pair sliced from [2*row_count, cols] gate_up modules:
+    // populates both gate_out [0, row_count) and up_out [row_count, 2*row_count) and attaches
+    // gate_out.read_pair_slice_part so O_DIRECT readers scan gate_up.streams once instead of twice.
+    void fitq2_gate_up_pair(const std::vector<std::string> & modules, uint32_t row_count,
+                            GgufTensor & gate_out, GgufTensor & up_out,
+                            std::vector<char> * shared_in_out = nullptr) const;
+    // FITQ 2.0 int8row embedding table (`module` / `module.weight`) gathered lazily by row into F32.
+    GgufTensor fitq2_int8row(const std::string & module) const;
+    // Plain BF16 / F16 / F32 per-expert matrices (`module`.weight [rows, cols]) stacked lazily into [cols, rows, experts].
+    GgufTensor plain_stack(const std::vector<std::string> & modules) const;
     // A 1-D weight as F32; plus_one stores 1 + w (the engine's norms are plain x * w).
     GgufTensor norm(const std::string & tensor, bool plus_one) const;
     // A tensor stored as is (BF16 / F16 / F32), the engine type from its dtype.
@@ -96,6 +125,11 @@ private:
     struct ShardMaps;
     std::shared_ptr<ShardMaps> shard_maps() const;
     const std::pair<const std::string, fitq::V2Packed> * find_fitq2(const std::string & module) const;
+    const std::pair<const std::string, fitq::V2Plain8> * find_fitq2_plain8(const std::string & module) const;
+    const std::pair<const std::string, fitq::V2Int8Row> * find_fitq2_int8row(const std::string & module) const;
+    const std::pair<const std::string, fitq::V2PackedRow> * find_fitq2_packedrow(const std::string & module) const;
+    GgufTensor fitq2_stack_impl(const std::vector<std::string> & modules, std::vector<char> * shared_in_out,
+                                uint32_t row_start, uint32_t row_count, GgufTensor * pair_up_out) const;
     std::filesystem::path dir_;
     std::string config_text_;
     Json root_;

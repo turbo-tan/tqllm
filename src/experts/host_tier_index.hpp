@@ -296,7 +296,9 @@ public:
         }
         const uint16_t cand_f = freq_[k];
         const uint16_t vic_f = freq_[size_t(blocks_[size_t(vic)].key)];
-        if (cand_f < 2 || (vic_f >= 2 && cand_f < vic_f)) {
+        // Bypass 1-shot cold misses against any live resident (vic_f >= 1), but let freshly accessed
+        // misses (cand_f >= 1) reclaim completely decayed corpses (vic_f == 0).
+        if (!main_admits(cand_f, vic_f)) {
             ++stats_.bypassed;
             return -1;
         }
@@ -342,8 +344,8 @@ public:
     // - When `!freq_mode_`, delegates to `take()` (full-RAM / copy-back behavior unchanged).
     // - When `freq_mode_`, raises `freq_[k]` to at least `hint_freq` (reflecting L1 VRAM warmth not
     //   observed by HostTier), always reclaims a safe free or released VRAM-duplicate block with zero
-    //   live eviction, and otherwise evicts a safe victim ONLY if `cand_f >= 2 && cand_f >= vic_f`
-    //   (never stalling on a CUDA fence or evicting a strictly hotter HostTier resident for a cold victim).
+    //   live eviction, and otherwise evicts a safe victim ONLY when `main_admits(cand_f, vic_f)` holds
+    //   (`cand_f >= 2 && cand_f >= vic_f`, or `cand_f >= 1 && vic_f == 0` to reclaim decayed corpses).
     int try_take_demote(int layer, int expert, const std::function<void()> & fence, uint16_t hint_freq = 0) {
         if (!freq_mode_) return take(layer, expert, fence);
         const size_t k = key(layer, expert);
@@ -360,7 +362,7 @@ public:
         }
         const uint16_t cand_f = freq_[k];
         const uint16_t vic_f = freq_[size_t(blocks_[size_t(vic)].key)];
-        if (cand_f < 2 || cand_f < vic_f) {
+        if (!main_admits(cand_f, vic_f)) {
             ++stats_.bypassed;
             return -1;
         }
@@ -402,6 +404,8 @@ public:
         unlink(b); where_[size_t(x.key)] = -1; x.key = -1; --resident_;
         free_push_front({b, 0});
     }
+    // pinned, or touched in the open epoch: a copy of it may still wait on the host, where a device sync does not see it
+    bool in_use(int b) const { const auto & x = blocks_.at(size_t(b)); return !x.off && (x.is_pinned() || x.used >= epoch_); }
     // blocks whose memory is handed back (the elastic part of the tier, given to a long prompt's host buffers): their
     // experts dropped, never taken until restored. The caller has drained every copy (device sync) and holds no pins.
     void retire(const std::vector<int> & bs) {
@@ -427,9 +431,10 @@ public:
     void restore(const std::vector<int> & bs) {
         for (int b : bs) { auto & x = blocks_.at(size_t(b)); if (!x.off) continue; x.off = false; x.used = 0; --off_; free_push_front({b, 0}); }
     }
-    // Non-allocating range restore for transactional chunk attachment (no heap allocations, never throws).
+    // Non-allocating range restore for transactional chunk attachment (no heap allocations, never throws). The first block is
+    // taken first: experts read one after the other then lie one after the other (HostExpertTier::held_run).
     void restore_range(int begin, int end) noexcept {
-        for (int b = begin; b < end; ++b) {
+        for (int b = end - 1; b >= begin; --b) {
             if (b < 0 || size_t(b) >= blocks_.size()) continue;
             auto & x = blocks_[size_t(b)];
             if (!x.off) continue;
@@ -464,6 +469,9 @@ private:
     static constexpr int kMaxVictimSample = 1024;
     static constexpr int kWinMinActive = 20;
     static constexpr int kWinDivisor = 10;
+    static bool main_admits(uint16_t cand_f, uint16_t vic_f) noexcept {
+        return cand_f >= 2 ? (cand_f >= vic_f) : (cand_f >= 1 && vic_f == 0);
+    }
     struct Block {
         int64_t key = -1;
         uint64_t used = 0;

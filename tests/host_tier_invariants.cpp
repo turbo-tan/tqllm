@@ -6,6 +6,7 @@
 #include "host_expert_tier.hpp"
 #include "core/device_free.hpp"
 #include "models/qwen/qwen4exp/decode_rules.hpp"
+#include "models/qwen/qwen4exp/memory_plan.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -177,10 +178,15 @@ int main() {
             for (int step = 0; step < 12; ++step) {
                 others = rng() % (ram + 1);
                 const uint64_t need = rng() % (uint64_t(8) << 30);
-                const int n = tqllm::fit_tier_chunks(t.t, need, available, alloc, release);
+                const int most = rng() % 3 ? 9 : int(rng() % 10), n0 = t.t.attached_chunks();
+                const uint64_t have = available(), taken0 = taken;
+                const bool settled = tqllm::tier_chunks_settled(t.t, need, have, most);
+                const int n = tqllm::fit_tier_chunks(t.t, need, available, alloc, release, true, most);
+                check(!settled || (n == n0 && taken == taken0), t.what + ": settled, and the fit changed the chunks");
+                check(settled || have < need || n != n0, t.what + ": not settled, and the fit changed nothing");
                 check(n == t.t.attached_chunks() && uint64_t(n) * chunk == taken, t.what + ": attached chunks are the memory taken");
                 check(n == 0 || available() >= need, t.what + ": the RAM a prompt needs is not left available");
-                check(n == 9 || available() < need + chunk, t.what + ": a chunk that fits was not used");
+                check(n == 9 || n == most || available() < need + chunk || t.t.missing_bytes() < chunk, t.what + ": a chunk that fits was not used");
                 const int l = int(rng() % 40);
                 check(t.layer_call(l, int(rng() % uint64_t(s.experts))), t.what + ": a layer finds its blocks with chunks coming and going");
             }
@@ -220,6 +226,264 @@ int main() {
             std::printf("%s%zu rows, %d chunks (%zu before), %llu MB left (%llu before)\n", what.c_str(), rows, n, r.chunks,
                         static_cast<unsigned long long>(left / M), static_cast<unsigned long long>(old_left / M));
         }
+    }
+    {   // Measured, RTX 5060 Ti, 32 GB RAM, --np 2: a 91,374-token prompt beside a running reply, five starts in which it was
+        // refused. MB available before it, the chunks in RAM, and the attention layers (of 11) whose keys fitted. The count
+        // here lets up to 4 more in: other buffers take RAM too. No chunk was given back, because another request ran:
+        // "out of memory: QSA host_raw_ needs 47 MB" with 8 GB free on the card.
+        using namespace tqllm::flashnext;
+        struct Run { size_t before; int chunks, layers; };
+        const uint64_t M = uint64_t(1) << 20, chunk = kHostTierChunk, G = uint64_t(1) << 30;
+        const uint64_t kv_row = 11 * 2048, index_row = 11 * 512, rows_per_token = 2048 * 5 * 4;
+        const size_t prompt = 91374, count = 160, rows = multi_sequence_rows(true, prompt, count, 131072);
+        Shape s; s.experts = 256; s.name = "Qwen4-35B, long prompt beside a reply";
+        s.layer_bytes.assign(40, 1702912);
+        const size_t least = HostExpertTier::least_bytes(s.layer_bytes, s.experts);
+        for (const Run & r : {Run{4119, 16, 9}, Run{4218, 16, 7}, Run{3971, 14, 5}, Run{3989, 17, 6}, Run{4056, 13, 8}}) {
+            const std::string what = "91K beside a reply, " + std::to_string(r.before) + " MB: ";
+            const uint64_t layer = rows * (kv_row + index_row) / 11, mirror = rows * index_row / 11;
+            // the attention layers that fit: each asks for 2 GiB left over after its keys
+            const auto fitting = [&](uint64_t available) {
+                int n = 0;
+                while (n < 11 && tqllm::host_ram_fits(mirror, available)) { available -= std::min(available, layer); ++n; }
+                return n;
+            };
+            check(fitting(r.before * M) >= r.layers && fitting(r.before * M) < 11, what + "the count stops before the last layer, as the run did");
+            Tier t(s, least, chunk, 17);
+            uint64_t taken = 0; int frees = 0, allocs = 0;
+            for (int k = 0; k < r.chunks; ++k) { t.t.attach(k, fake_memory(kChunks + size_t(k) * chunk)); taken += chunk; }
+            const uint64_t all = r.before * M + taken;
+            const RequestHostRam ram = request_host_ram(prompt, count, rows, true, rows_per_token, kv_row, 32768, kv_row, index_row, 0);
+            const auto available = [&] { return all - taken; };
+            const auto alloc = [&](size_t b) -> char * { ++allocs; taken += b; return fake_memory(kChunks + 17 * chunk); };
+            const auto release = [&](char *) { ++frees; taken -= chunk; };
+            check(!ram.fits(available()) && ram.fits(all), what + "refused with the chunks in RAM, admitted without them");
+            (void) tqllm::fit_tier_chunks(t.t, ram.keep, available, alloc, release, false);
+            check(ram.fits(available()) && fitting(available()) == 11, what + "every layer's keys fit once chunks are given back");
+            check(frees > 0 && allocs == 0, what + "chunks are given back, none is added");
+            // much RAM free: beside a running reply still nothing is added, so its step waits for no fill
+            const int kept = t.t.attached_chunks(); taken = 0;
+            check(tqllm::fit_tier_chunks(t.t, G, available, alloc, release, false) == kept && allocs == 0, what + "no chunk is added beside a reply");
+        }
+        // Which layers count: Qwen4-35B has 10 attention layers in the trunk, and the MTP layer when it drafts. Its rows are
+        // BF16 (2,048 bytes) when the trunk's are smaller too. With --split layer each rank counts its own.
+        {
+            const auto one = request_host_rows(10, 2048, true, 2048, 512), off = request_host_rows(10, 2048, false, 2048, 512);
+            const auto q8 = request_host_rows(10, 1088, true, 2048, 512);
+            const auto rank0 = request_host_rows(4, 2048, false, 2048, 512), rank1 = request_host_rows(6, 2048, true, 2048, 512);
+            check(one.kv == kv_row && one.index == index_row, "the MTP layer's rows count when it drafts");
+            check(off.kv == 10 * 2048 && off.index == 10 * 512, "and not when it does not");
+            check(q8.kv == 10 * 1088 + 2048 && q8.index == index_row, "the MTP layer keeps BF16 rows beside a smaller trunk format");
+            check(rank0.kv == 4 * 2048 && rank0.index == 4 * 512 && rank0.kv + rank1.kv == one.kv && rank0.index + rank1.index == one.index,
+                  "each rank counts its own layers");
+            // just enough for the ten layers of the trunk: the 11th is refused after ten were read
+            const auto ram = request_host_ram(prompt, count, rows, true, rows_per_token, kv_row, 32768, one.kv, one.index, 0);
+            check(!ram.fits(uint64_t(rows) * 10 * 2560 + tqllm::kHostRamKeep), "a prompt without room for the MTP layer is not admitted");
+        }
+        // Buffers of finished requests wait in a pool for reuse and are not "available". They go before a prompt is refused,
+        // and only then.
+        for (const uint64_t pooled : {uint64_t(0), G / 2, 2 * G}) {
+            const RequestHostRam ram = request_host_ram(prompt, count, rows, true, rows_per_token, kv_row, 32768, kv_row, index_row, 0);
+            const uint64_t need = ram.start + tqllm::kHostRamKeep, chunks = 2 * chunk;
+            for (const uint64_t before : {need - chunks - G, need - chunks}) {
+                uint64_t have = before; int reclaims = 0;
+                const uint64_t most = most_host_ram(ram, chunks, [&] { return have; }, [&] { ++reclaims; have += pooled; });
+                const bool fits = before + chunks >= need;
+                check(reclaims == (fits ? 0 : 1), "the pool is asked for its buffers only when the prompt does not fit");
+                check(ram.fits(most) == (fits || pooled >= G), "a prompt that fits once the pool is empty is not refused");
+            }
+        }
+        // whatever is available and however long the reply: what fits() admits holds every layer, what it refuses does not
+        std::mt19937_64 rng(11);
+        for (int i = 0; i < 20000; ++i) {
+            const size_t n = 1 + rng() % 130000, out = 1 + rng() % 32768, seq = multi_sequence_rows(true, n, out, 262144);
+            const uint64_t have = 1 + rng() % (uint64_t(12) << 30);
+            const RequestHostRam q = request_host_ram(n, out, seq, true, rows_per_token, kv_row, 32768, kv_row, index_row, 0);
+            uint64_t left = have; bool ok = true;
+            for (int l = 0; l < 11; ++l) {
+                ok = ok && left > uint64_t(seq) * 2560 && tqllm::host_ram_fits(uint64_t(seq) * 512, left - uint64_t(seq) * 2048);
+                left -= std::min(left, uint64_t(seq) * 2560);
+            }
+            check(q.fits(have) == ok, "admitted means every layer fits: " + std::to_string(seq) + " rows, " + std::to_string(have / M) + " MB");
+            check(q.keep >= q.start + tqllm::kHostRamKeep, "what the tier leaves available is enough to be admitted");
+        }
+        const RequestHostRam kept = request_host_ram(prompt, count, rows, false, rows_per_token, kv_row, 32768, kv_row, index_row, 0);
+        check(kept.start == 0 && kept.fits(1), "a request that keeps its state takes no RAM at its start");
+    }
+    {   // a short chat after another: with a tier too, the memory stays as it is unless its chunks have to change
+        using tqllm::flashnext::start_keeps_memory;
+        std::vector<char> base(5400), more(1000);
+        tqllm::HostExpertTier tier(1, 64, {100}, base.data(), base.size(), [](int, int, char *) {}, 1, 1000, 1);
+        const auto keeps = [&](uint64_t need, uint64_t available) {
+            return start_keeps_memory(false, false, false, [&] { return tqllm::tier_chunks_settled(tier, need, available); });
+        };
+        check(!keeps(500, 1500), "default settled: a chunk that fits is not yet attached");
+        check(keeps(500, 1400), "no RAM for one more chunk: nothing to do");
+        check(start_keeps_memory(false, false, false, [&] { return tqllm::tier_chunks_settled(tier, 500, 1500, 99, false); }),
+              "request path (attach=false): keeps memory even when an elastic chunk could attach while idle");
+        check(!start_keeps_memory(false, false, false, [&] { return tqllm::tier_chunks_settled(tier, 500, 400, 99, false); }),
+              "request path (attach=false): detaches when available < need");
+        tier.attach(0, more.data());
+        check(keeps(500, 1500), "the chunk is there: nothing to do");
+        check(!keeps(500, 400), "a request that needs the chunk's RAM gets it back");
+        check(!tqllm::tier_chunks_settled(tier, 500, 1500, 0, false), "request path (attach=false): detaches when attached > most");
+        int asked = 0; const auto settled = [&] { ++asked; return true; };
+        check(!start_keeps_memory(true, false, false, settled) && !start_keeps_memory(false, true, false, settled) &&
+              !start_keeps_memory(false, false, true, settled) && asked == 0, "banks, gathers or copies to change: the long way, the tier not asked");
+    }
+    {   // Partial tier pre-read (>= 50%), incremental warm_tier after elastic attach, and partial GPU bank preload rule.
+        using namespace tqllm::flashnext;
+        check(warm_host_tier(7313, 10240) && warm_host_tier(8606, 10240) && warm_host_tier(5120, 10240) &&
+              !warm_host_tier(5119, 10240) && !warm_host_tier(8441, 24576) && !warm_host_tier(0, 0),
+              "warm_host_tier warms partial tiers >= 50% (WSL 2 tight RAM) and skips 34% SATA tiers");
+        check(preload_partial_banks(false, false, 0, false) && preload_partial_banks(false, true, 7313, false) &&
+              !preload_partial_banks(false, true, 0, false) && !preload_partial_banks(true, false, 0, false) &&
+              !preload_partial_banks(false, true, 10240, true),
+              "preload_partial_banks enables partial banks for packed and warmed-tier discrete cards only");
+        std::vector<char> base(64 * 100), c0(32 * 100), c1(32 * 100);
+        int loads = 0;
+        HostExpertTier t(1, 128, {100}, base.data(), base.size(), [&](int, int, char *) { ++loads; }, 1, c0.size(), 2);
+        const int r1 = tqllm::warm_tier(t, {1}, 128, 32);
+        for (int e = 0; e < 32; ++e) t.release(0, e);  // VRAM duplicates stay resident in tier
+        t.attach(0, c0.data());
+        const int r2 = tqllm::warm_tier(t, {1}, 128, 32);
+        t.attach(1, c1.data());
+        const int r3 = tqllm::warm_tier(t, {1}, 128, 32);
+        check(r1 == 64 && r2 == 32 && r3 == 32 && t.resident() == 128 && loads == 128,
+              "incremental warm_tier skips already-resident and released experts, filling only new free blocks");
+    }
+    {   // Qwen4-35B TQX_M 2-class shape: base floor lift + 25 x 512 MiB chunks wastes 0 blocks and reaches 100% with full_base_bytes.
+        std::vector<size_t> lb(40, 1454080);
+        for (int l : {0, 1, 2, 3, 4, 5, 6, 36, 37, 38, 39}) lb[size_t(l)] = 1323008;
+        const size_t chunk = size_t(512) << 20;
+        const size_t exact = 11ull * 256 * 1323008 + 29ull * 256 * 1454080;
+        const size_t base_exact = exact - 25 * chunk;
+        std::vector<char> owned(40, 1);
+        {
+            HostExpertTier t(40, 256, lb, fake_memory(kBase), base_exact, [](int, int, char *) {}, 1, chunk, 25, 0, {}, 1.0, 25);
+            for (int k = 0; k < 25; ++k) t.attach(k, fake_memory(kChunks + size_t(k) * chunk));
+            const int warmed = tqllm::warm_tier(t, owned, 256);
+            check(warmed == t.blocks() && warmed == 10228, "Qwen4 2-class remaining-need chunk packing wastes 0 blocks");
+        }
+        {
+            const size_t full_base = HostExpertTier::full_base_bytes(lb, base_exact, base_exact + chunk, chunk, 25, 256);
+            check(full_base > base_exact && full_base <= base_exact + (size_t(64) << 20),
+                  "full_base_bytes absorbs 2-class chunk slack with < 64 MiB extra base");
+            HostExpertTier t(40, 256, lb, fake_memory(kBase), full_base, [](int, int, char *) {}, 1, chunk, 25, 0, {}, 1.0, 25);
+            for (int k = 0; k < 25; ++k) t.attach(k, fake_memory(kChunks + size_t(k) * chunk));
+            const int warmed = tqllm::warm_tier(t, owned, 256);
+            check(warmed == 10240 && t.missing_bytes() == 0, "Qwen4 2-class holds all 10,240 experts with 0 missing_bytes");
+        }
+        {   // Single-layer minority class already 100% covered in base: per_chunk == 0 must never divide by zero.
+            std::vector<size_t> one_small(40, 1454080);
+            one_small[0] = 1323008;
+            const size_t base_b = HostExpertTier::least_bytes(one_small, 256);
+            HostExpertTier t(40, 256, one_small, fake_memory(kBase), base_b, [](int, int, char *) {}, 1, chunk, 4, 0, {}, 1.0, 4);
+            check(t.layer_per_chunk(0) == 0 && t.layer_per_chunk(1) > 0, "fully-covered minority class gets 0 chunk blocks");
+            t.attach(0, fake_memory(kChunks));
+            std::vector<int> all_e(256);
+            for (int e = 0; e < 256; ++e) all_e[size_t(e)] = e;
+            t.ensure(0, all_e, [] {});
+            check(t.held_run(0, all_e, 0, 256) == 256, "per_chunk == 0 class serves held_run cleanly from base");
+            t.unpin_all(); t.mark();
+            check(t.detach(0) == fake_memory(kChunks), "per_chunk == 0 class detaches cleanly");
+        }
+    }
+    {   // Idle attachment: 1 chunk per slice, hysteresis margin prevents attach/detach ping-pong, and overflow-safe bounds.
+        const size_t chunk = size_t(512) << 20;
+        const size_t exp_b = size_t(1) << 20;
+        HostExpertTier t(8, 256, std::vector<size_t>(8, exp_b), fake_memory(kBase), 256 * exp_b,
+                         [](int, int, char *) {}, 1, chunk, 3);
+        const uint64_t need = uint64_t(3) << 30;
+        uint64_t avail = need + chunk + chunk / 2;  // below need + 2 * chunk hysteresis
+        check(!tqllm::tier_can_attach_chunk(t, need, avail, 3, chunk), "hysteresis blocks idle attach without margin");
+        avail = need + 2 * chunk;
+        check(tqllm::tier_can_attach_chunk(t, need, avail, 3, chunk), "idle attach allowed once need + 2 * chunk is available");
+        check(!tqllm::tier_can_attach_chunk(t, std::numeric_limits<uint64_t>::max() - chunk / 2,
+                                            std::numeric_limits<uint64_t>::max(), 3, chunk),
+              "tier_can_attach_chunk handles uint64_t overflow safely");
+        int allocs = 0, frees = 0;
+        const auto get_avail = [&] { return avail; };
+        const auto alloc = [&](size_t b) -> char * { avail -= b; ++allocs; return fake_memory(kChunks + size_t(allocs) * chunk); };
+        const auto rel = [&](char *) { avail += chunk; ++frees; };
+        // One idle slice attaches at most 1 chunk even when RAM allows more.
+        avail = need + 4 * chunk;
+        check(tqllm::fit_tier_chunks(t, need, get_avail, alloc, rel, true, 3, 0, 1, chunk) == 1 && allocs == 1,
+              "idle slice attaches at most 1 chunk");
+        // Small RAM dip (< margin) on the next request does NOT detach the chunk (no ping-pong).
+        avail = need + chunk / 2;
+        check(tqllm::tier_chunks_settled(t, need, avail, 3, false), "request settled after small RAM dip");
+        check(tqllm::fit_tier_chunks(t, need, get_avail, alloc, rel, false, 3, 0) == 1 && frees == 0,
+              "request path does not detach after small dip");
+        // Real RAM drop below need detaches cleanly.
+        avail = need - chunk / 4;
+        check(!tqllm::tier_chunks_settled(t, need, avail, 3, false), "request not settled when available < need");
+        check(tqllm::fit_tier_chunks(t, need, get_avail, alloc, rel, false, 3, 0) == 0 && frees == 1,
+              "request path detaches when available < need");
+    }
+    {   // host_tier_full_base_bytes: clamp add > cap without unsigned underflow, and return base_bytes on size_t overflow.
+        const size_t max_sz = std::numeric_limits<size_t>::max();
+        const size_t b_clamped = tqllm::host_tier_full_base_bytes(1000, 1100, 500, 2, {400, 600}, {1, 1}, 4);
+        check(b_clamped >= 1000 && b_clamped <= 1100,
+              "host_tier_full_base_bytes clamps add > cap to max_base_bytes without underflow");
+        check(tqllm::host_tier_full_base_bytes(100, 200, 100, 2, {1, 2}, {max_sz / 2, 1}, 4) == 100,
+              "host_tier_full_base_bytes returns base_bytes on counts[k] * experts overflow");
+        check(tqllm::host_tier_full_base_bytes(100, 200, 100, 2, {1, max_sz / 2}, {1, 2}, 2) == 100,
+              "host_tier_full_base_bytes returns base_bytes on (total - have) * sizes[k] overflow");
+        check(tqllm::host_tier_full_base_bytes(100, 200, 100, 2, {max_sz / 3, max_sz / 3 + 100}, {1, 1}, 2) == 100,
+              "host_tier_full_base_bytes returns base_bytes on miss addition overflow");
+    }
+    {   // Qwen4-35B exact chunk pack: 369 * 1454080 = 536555520 < 512 MiB still fills one chunk; 368 leaves a sub-chunk gap.
+        const size_t chunk = size_t(512) << 20;
+        const size_t slot = 1454080;
+        const int total = 512;
+        const int held_fill = total - 369;
+        HostExpertTier t_fill(2, 256, {slot, slot}, fake_memory(kBase), size_t(held_fill) * slot,
+                              [](int, int, char *) {}, 1, chunk, 1);
+        check(t_fill.missing_bytes() < chunk && tqllm::tier_can_attach_chunk(t_fill, 0, uint64_t(4) << 30),
+              "tier_can_attach_chunk allows attaching when 369 * 1454080 fills a 512 MiB chunk");
+        size_t allocs = 0;
+        const int n_fill = tqllm::fit_tier_chunks(
+            t_fill, 0, [] { return uint64_t(4) << 30; },
+            [&](size_t) { ++allocs; return fake_memory(kChunks); }, [](char *) {});
+        check(n_fill == 1 && allocs == 1, "fit_tier_chunks attaches when 369 * 1454080 fills a 512 MiB chunk");
+        HostExpertTier t_short(2, 256, {slot, slot}, fake_memory(kBase), size_t(held_fill + 1) * slot,
+                               [](int, int, char *) {}, 1, chunk, 1);
+        check(!tqllm::tier_can_attach_chunk(t_short, 0, uint64_t(4) << 30),
+              "tier_can_attach_chunk skips sub-chunk remainder (368 * 1454080)");
+    }
+    {   // warm_tier() RAII unpin on throw (no leaked pins blocking detach) and bounded max_reads per idle slice.
+        const std::vector<size_t> s1{100};
+        std::vector<char> b(1600), c0(1600);
+        HostExpertTier tf(1, 64, s1, b.data(), b.size(),
+                          [](int, int e, char * d) {
+                              if (e == 5) throw std::runtime_error("simulated disk read error");
+                              std::memset(d, 1 + e, 100);
+                          }, 1, 1600, 1);
+        tf.attach(0, c0.data());
+        bool threw = false;
+        try { (void) tqllm::warm_tier(tf, {1}, 64, 16); } catch (const std::runtime_error &) { threw = true; }
+        check(threw, "warm_tier propagates read error");
+        check(tf.detach(0) == c0.data(), "detach succeeds after warm_tier throw (no leaked pins)");
+        int reads = 0;
+        HostExpertTier tb(1, 64, s1, b.data(), b.size(),
+                          [&](int, int e, char * d) { ++reads; std::memset(d, 1 + e, 100); }, 1, 1600, 1);
+        tb.attach(0, c0.data());
+        check(tqllm::warm_tier(tb, {1}, 64, 16, 10) == 10 && reads == 10 && tb.resident() == 10,
+              "warm_tier max_reads=10 warms exactly 10 experts");
+        check(tqllm::warm_tier(tb, {1}, 64, 16, 10) == 10 && reads == 20 && tb.resident() == 20,
+              "warm_tier follow-up bounded call warms next 10 distinct experts");
+        check(tqllm::warm_tier(tb, {1}, 64, 16, 0) == 12 && reads == 32 && tb.resident() == 32,
+              "warm_tier max_reads=0 finishes remaining free blocks");
+        check(tb.chunk_block_count() == 16, "chunk_block_count reports per-chunk block capacity");
+    }
+    {   // contiguous_ptr_run coalesces adjacent cold ring blocks and stops at gaps or nulls.
+        char buf[6 * 64];
+        const char * ptrs[6] = {buf, buf + 64, buf + 128, buf + 256, buf + 320, nullptr};
+        check(tqllm::contiguous_ptr_run(ptrs, 6, 64) == 3, "contiguous_ptr_run coalesces 3 adjacent blocks");
+        check(tqllm::contiguous_ptr_run(ptrs + 3, 3, 64) == 2, "contiguous_ptr_run coalesces second run of 2");
+        check(tqllm::contiguous_ptr_run(ptrs + 5, 1, 64) == 0, "contiguous_ptr_run returns 0 on null");
+        check(tqllm::contiguous_ptr_run(ptrs, 0, 64) == 0, "contiguous_ptr_run returns 0 on empty");
     }
     std::printf("host tier: %d tiers of %zu file shapes checked, %d failures\n", tiers, all.size(), fails);
     return fails ? 1 : 0;

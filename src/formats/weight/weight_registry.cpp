@@ -229,6 +229,16 @@ bool WeightFormat::gemm_i8_f32(const Mat & m, const int8_t * xq, const float * x
     if (id < 0 || m.cols % 64) return false;
     return tqllm_cuda::u4h_family_gemm_i8_f32(id, static_cast<const uint8_t *>(m.p), m.aux, xq, xs, xsum, y, m.rows, m.cols, n, s, m.rows, mode);
 }
+Mat WeightFormat::row_range(const Mat & m, int row0, int rows) const {
+    const size_t rb = row_bytes(m.cols), ab = aux_row_bytes(m.cols);
+    if (!rb || (m.aux && !ab) || row0 < 0 || rows <= 0 || row0 > m.rows - rows)
+        throw std::invalid_argument(std::string("row range of a ") + name() + " matrix");
+    Mat r = m;
+    r.p = static_cast<const uint8_t *>(m.p) + size_t(row0) * rb;
+    if (m.aux) r.aux = static_cast<const uint8_t *>(m.aux) + size_t(row0) * ab;
+    r.rows = rows;
+    return r;
+}
 bool ContiguousRowsWeightFormat::dequant_rows_strided(const WeightFormat & wf, const WeightFormat & stride_src,
                                                       const Mat & m, __half * out, int row0, int nrows,
                                                       int row_align, int min_col_align, cudaStream_t s) {

@@ -83,6 +83,9 @@ pip install tqllm
 tqllm serve                                      # downloads Qwen3.8-27B on the first run
 ```
 
+Not in the wheel or the Docker image: GTX 16 / RTX 20 / T4, A100 and Tesla V100. V100 runs with a
+[source build](docs/guides/quickstart.md#native-build); the others are not tested.
+
 </details>
 
 <details name="quick-start-platform">

@@ -22,25 +22,31 @@ using namespace tqllm_cuda;
 
 namespace {
 
-// 16 experts/wave * 3 EXL3 projections = 48 ReadPool jobs (4 jobs/thread on 12 readers), balancing
-// NVMe queue depth against ~426 MiB double-buffered pinned host staging per rank.
+// 16 experts/wave = 192 ReadPool jobs (16 jobs/thread on 12 readers) for 4-way striped EXL3 projections
+// (48 jobs for 3-part GGUF), balancing NVMe queue depth against ~426 MiB double-buffered pinned host staging per rank.
 constexpr int kDs41PfNvmeWaveCap = 16;
 
 struct ExtPinGuard {
     MixedExpertCache *cache = nullptr;
     int layer = -1;
     std::vector<int> ext_blocks;
+    size_t unpinned = 0;
+    std::vector<int> tmp;
 
     ~ExtPinGuard() {
-        if (cache && !ext_blocks.empty()) {
-            try { cache->unpin_host_tier_ext(layer, ext_blocks); } catch (...) {}
-        }
+        try { unpin_now(); } catch (...) {}
+    }
+    void unpin_up_to(size_t pos) {
+        const size_t hi = std::min(pos, ext_blocks.size());
+        if (!cache || hi <= unpinned) return;
+        tmp.assign(ext_blocks.begin() + ptrdiff_t(unpinned), ext_blocks.begin() + ptrdiff_t(hi));
+        cache->unpin_host_tier_ext(layer, tmp);
+        unpinned = hi;
     }
     void unpin_now() {
-        if (cache && !ext_blocks.empty()) {
-            cache->unpin_host_tier_ext(layer, ext_blocks);
-            ext_blocks.clear();
-        }
+        unpin_up_to(ext_blocks.size());
+        ext_blocks.clear();
+        unpinned = 0;
     }
 };
 
@@ -62,6 +68,15 @@ struct DeferredMissGuard {
         }
     }
     void disarm() noexcept { cache = nullptr; }
+};
+
+struct SlotPlanGuard {
+    MixedExpertCache *cache = nullptr;
+    int layer = -1;
+
+    ~SlotPlanGuard() noexcept {
+        if (cache && !cache->bank_ready(layer)) cache->unplan_slots(layer);
+    }
 };
 
 struct PrefillCpuLane {
@@ -201,13 +216,18 @@ void exec_prefill_loaded_lot(Ds41Cuda &e, int local_layer, float limit, const __
                              Ds41PrefillWork &pf, const std::vector<std::vector<int>> &buckets,
                              size_t &slice_seq, const Mat &g, const Mat &u, const Mat &dm,
                              const std::vector<int> &lot, const std::vector<int> &phys, int cur_slots_bank,
-                             WaitFn &&wait_before_first, bool transient_scratch = false) {
+                             WaitFn &&wait_before_first, bool transient_scratch = false,
+                             bool meta_on_compute = false, const A8Act *shared_a8 = nullptr) {
     if (lot.empty()) return;
     const int H = e.cfg.hidden, F = e.cfg.ff_exp, K = e.cfg.n_experts_used;
-    const bool allow_cublas = e.dequant_half != nullptr && tqllm::has_mma_m16n8();
+    const bool is_a8 = g.fmt && u.fmt && dm.fmt &&
+                       g.fmt->has_expert_a8() && u.fmt->has_expert_a8() && dm.fmt->has_expert_a8();
+    const bool use_shared_a8 = is_a8 && shared_a8 && shared_a8->q != nullptr;
+    const bool allow_cublas = !is_a8 && e.dequant_half != nullptr && tqllm::has_mma_m16n8();
     const auto lay = allow_cublas ? e.bank->bank_layout(local_layer) : MixedExpertCache::BankLayout{};
     auto cublas_min_toks = [&](const Mat &m, int piece_idx, int rows, int cols) -> int {
-        if (!allow_cublas || H < 1024 || F < 1024 || !m.fmt || m.fmt->basis() != Basis::Plain ||
+        if (!allow_cublas || H < 1024 || F < 1024 || !m.fmt || m.fmt->has_expert_a8() ||
+            m.fmt->basis() != Basis::Plain ||
             m.slot_layouts != nullptr || lay.piece[2 * piece_idx] == 0)
             return INT_MAX;
         // Keep MXFP4 down on its native grouped kernel when streamed through transient scratch.
@@ -215,7 +235,8 @@ void exec_prefill_loaded_lot(Ds41Cuda &e, int local_layer, float limit, const __
         const int fid = m.fmt->gemm_f32_id();
         if (e.tiled_experts && tiled_block_bytes(fid) > 0) return INT_MAX;
         if (size_t(rows) * size_t(cols) > e.dequant_half_elems) return INT_MAX;
-        return mmq_supports(fid, cols) ? 512 : 256;
+        const bool native_gemm = m.fmt->has_native_expert_gemm(m, rows);
+        return ds41_expert_cublas_min_tokens(mmq_supports(fid, cols), native_gemm);
     };
     const int gu_min = std::max(cublas_min_toks(g, 0, F, H), cublas_min_toks(u, 1, F, H));
     const int dn_min = cublas_min_toks(dm, 2, H, F);
@@ -276,9 +297,10 @@ void exec_prefill_loaded_lot(Ds41Cuda &e, int local_layer, float limit, const __
             }
         }
 
-        // On transient scratch waves, bank_miss_stream carries Wave N+1's H2D copy; upload tiny slice
-        // metadata on e.s() so Wave N's GPU compute does not serialize behind Wave N+1's weight copy.
-        cudaStream_t m_s = (!transient_scratch && e.bank_miss_stream) ? e.bank_miss_stream : e.s();
+        // On transient scratch waves (and resident chunks interleaved inside StagedWaves), bank_miss_stream
+        // carries Wave N+1's H2D copy; upload tiny slice metadata on e.s() so GPU compute does not serialize
+        // behind Wave N+1's weight copy.
+        cudaStream_t m_s = (!transient_scratch && !meta_on_compute && e.bank_miss_stream) ? e.bank_miss_stream : e.s();
         if (need_grouped) {
             const int *init_counts = has_gu_rem ? h_counts_gu : h_counts_dn;
             ds41_check(cudaMemcpyAsync(pf.d_counts[buf], init_counts, size_t(cur_slots_bank) * sizeof(int),
@@ -298,8 +320,42 @@ void exec_prefill_loaded_lot(Ds41Cuda &e, int local_layer, float limit, const __
             wait_before_first();
             first_slice = false;
         }
-        ds41_gather_rows_h(src_xh, pf.d_tok_of[buf], pf.batch_xh, a_batch, H, e.s());
+        if (!use_shared_a8) ds41_gather_rows_h(src_xh, pf.d_tok_of[buf], pf.batch_xh, a_batch, H, e.s());
         e.lap(Ds41Prof::load);
+
+        if (is_a8) {
+            A8ExpertRoutes r_gu{nullptr, pf.d_counts[buf], pf.d_groups[buf], a_batch, 1, cur_slots_bank, cap,
+                                nullptr, 0, h_counts_gu, use_shared_a8 ? pf.d_tok_of[buf] : nullptr};
+            const size_t gu_ex_b = g.fmt->expert_a8_extra_bytes(F, H, r_gu, use_shared_a8);
+            void *gu_ex_ws = Ds41Cuda::a8_ws_or_null(pf.a8_pf_extra_ws, pf.a8_pf_extra_ws_bytes, gu_ex_b, e.s());
+            if (use_shared_a8) {
+                g.fmt->expert_gateup_a8(g, u, F, nullptr, r_gu, {pf.batch_gate_b}, {pf.batch_up_b},
+                                        /*bf16=*/true, e.s(), nullptr, *shared_a8, gu_ex_ws);
+            } else {
+                const size_t gu_act_b = g.fmt->a8_act_bytes(H, a_batch);
+                void *gu_act_ws = Ds41Cuda::a8_ws_or_null(pf.a8_pf_act_ws, pf.a8_pf_act_ws_bytes, gu_act_b, e.s());
+                g.fmt->expert_down_a8(g, F, pf.batch_xh, r_gu, {pf.batch_gate_b}, /*bf16=*/true, e.s(),
+                                      gu_act_ws, gu_ex_ws);
+                u.fmt->expert_down_a8(u, F, pf.batch_xh, r_gu, {pf.batch_up_b}, /*bf16=*/true, e.s(),
+                                      gu_act_ws, gu_ex_ws);
+            }
+            moe_common::swiglu_clamp_bf16(pf.batch_gate_b, pf.batch_up_b, pf.batch_act, a_batch * F, limit, e.s());
+            A8ExpertRoutes r_dn{nullptr, pf.d_counts[buf], pf.d_groups[buf], a_batch, 1, cur_slots_bank, cap,
+                                nullptr, 0, h_counts_dn, nullptr};
+            const size_t dn_act_b = dm.fmt->a8_act_bytes(F, a_batch);
+            const size_t dn_ex_b = dm.fmt->expert_a8_extra_bytes(H, F, r_dn, false);
+            dm.fmt->expert_down_a8(dm, H, pf.batch_act, r_dn, {pf.batch_down_b}, /*bf16=*/true, e.s(),
+                                   Ds41Cuda::a8_ws_or_null(pf.a8_pf_act_ws, pf.a8_pf_act_ws_bytes, dn_act_b, e.s()),
+                                   Ds41Cuda::a8_ws_or_null(pf.a8_pf_extra_ws, pf.a8_pf_extra_ws_bytes, dn_ex_b, e.s()));
+            if (down_b_dst)
+                ds41_scatter_rows_bf16(pf.batch_down_b, pf.d_asg_of[buf], down_b_dst, a_batch, H, e.s());
+            else
+                ds41_weighted_scatter_add_bf16_f32(pf.batch_down_b, pf.d_asg_of[buf], weights_dst, y_dst,
+                                                   a_batch, H, K, e.s());
+            pf.meta[buf].copied.record(e.s(), "deepseek41: prefill metadata");
+            e.lap(Ds41Prof::expert);
+            return;
+        }
 
         auto dequant_slot = [&](const Mat &m, int piece_idx, int rows, int cols, int z, __half *dst) {
             Mat slot_m = m;
@@ -459,8 +515,9 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
                                const std::vector<std::vector<int>> &buckets, const std::vector<int> &tail_cnt,
                                const std::vector<float> &proj, const std::vector<uint8_t> &res_mask,
                                const std::vector<int> &cpu_cold_ids, int pf_cpu_th,
-                               bool layer_borrowed, bool ready, bool incremental_warm,
-                               int planned_slots, int max_miss_lot, int scr_slots) {
+                               bool layer_borrowed, bool ready, bool short_followup,
+                               int planned_slots, int max_miss_lot, int scr_slots,
+                               const A8Act *shared_a8) {
     const int K = e.cfg.n_experts_used, E = e.cfg.n_experts;
     const int scr_half = scr_slots / 2;
     const auto *ht = e.bank->host_tier();
@@ -495,20 +552,38 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
     std::sort(cold_uniq.begin(), cold_uniq.end(),
               [&](int a, int b) { return buckets[size_t(a)].size() > buckets[size_t(b)].size(); });
 
-    // 2) Cold first-turn VRAM fill: split the hottest `planned_slots` experts into balanced <=20-expert
-    //    chunks so each chunk stays <=2 slices (no `pf.meta` host stall), overlaps chunk k+1's NVMe read
-    //    with chunk k's H2D+GPU, and defers the last chunk's compute until after `launch_nvme_wave(0)`.
+    // 2) Cold first-turn VRAM fill: load up to `actual_cap` hottest experts into VRAM in balanced
+    //    <=20-expert chunks without executing GPU compute inside the seed loop; chunk 0 runs right
+    //    after `launch_nvme_wave(0)`, remaining chunks fill NVMe wait bubbles inside `StagedWaves`,
+    //    and any leftover chunks drain after `StagedWaves`.
     //    When HostTier holds free/released blocks (normal cold start), `hot_stream_cap = 1` keeps `s.staging`
     //    unallocated; on a 100%-live warm HostTier (e.g. bank rebuild after drop), stream 8-expert chunks
     //    through staging so seeding never evicts warm live HostTier residents of other layers.
     bool layer_ready = ready || layer_borrowed;
-    size_t seed_waves = 0;
-    std::vector<int> deferred_vram_ids, deferred_vram_slots;
+    struct SeedChunk { std::vector<int> ids, slots; };
+    std::vector<SeedChunk> deferred_seed;
+    Ds41Cuda::Ds41EngramPrefetcher::PauseGuard seed_engram_pause;
     DeferredMissGuard deferred_miss;
     if (!layer_borrowed && !layer_ready && !cold_uniq.empty() && planned_slots > 0) {
-        auto vram_lot = pick_hot_cands(cold_uniq, size_t(planned_slots), /*require_hot=*/false,
-                                       buckets, tail_cnt, proj, E);
+        gate.check();
+        const int actual_cap = e.bank->plan_slots(local_layer);
+        SlotPlanGuard slot_plan{e.bank.get(), local_layer};
+        auto vram_lot = actual_cap > 0
+                            ? e.bank->fit_subset(local_layer,
+                                                 pick_hot_cands(cold_uniq, size_t(actual_cap), /*require_hot=*/false,
+                                                                buckets, tail_cnt, proj, E))
+                            : std::vector<int>{};
         if (!vram_lot.empty()) {
+            bool seed_has_disk_miss = !ht;
+            if (ht) {
+                for (int exp_id : vram_lot) {
+                    if (ht->peek(local_layer, exp_id) < 0) {
+                        seed_has_disk_miss = true;
+                        break;
+                    }
+                }
+            }
+            if (seed_has_disk_miss) seed_engram_pause.pause(e.engram_prefetch.get());
             std::vector<uint8_t> in_vram_lot(size_t(E), 0u);
             for (int exp_id : vram_lot) in_vram_lot[size_t(exp_id)] = 1u;
             cold_uniq.erase(std::remove_if(cold_uniq.begin(), cold_uniq.end(),
@@ -521,28 +596,21 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
             const size_t seed_cap = max_miss_lot > 0 ? std::min<size_t>(size_t(max_miss_lot), max_chunk) : max_chunk;
             const size_t hot_cap = tier_all_live ? max_chunk : 1u;
             const size_t n_seed = (vram_lot.size() + seed_cap - 1u) / seed_cap;
-            seed_waves = n_seed;
             const size_t q = vram_lot.size() / n_seed;
             const size_t r = vram_lot.size() % n_seed;
+            deferred_seed.reserve(n_seed);
             size_t off = 0;
             for (size_t ci = 0; ci < n_seed; ++ci) {
-                gate.check();
+                if (ci > 0) gate.check();
                 const size_t cnt = q + (ci < r ? 1u : 0u);
                 std::vector<int> sub(vram_lot.begin() + ptrdiff_t(off),
                                      vram_lot.begin() + ptrdiff_t(off + cnt));
                 off += cnt;
                 auto sub_slots = e.bank->prepare_prefill_lot(local_layer, sub, 0, /*protect_scan=*/false, hot_cap);
-                if (ci + 1u == n_seed) {
-                    deferred_vram_ids = std::move(sub);
-                    deferred_vram_slots = std::move(sub_slots);
-                    deferred_miss.cache = e.bank.get();
-                } else {
-                    exec_prefill_loaded_lot(e, local_layer, limit, src_xh, down_b_dst, y_dst, weights_dst, pf,
-                                            buckets, slice_seq, e.bank->gate(), e.bank->up(), e.bank->down(),
-                                            sub, sub_slots, e.bank->slots(local_layer),
-                                            [&]() { e.bank->wait_misses(); });
-                }
+                deferred_miss.cache = e.bank.get();
+                deferred_seed.push_back({std::move(sub), std::move(sub_slots)});
             }
+            if (deferred_seed.empty()) seed_engram_pause.resume();
         }
         layer_ready = e.bank->bank_ready(local_layer);
     }
@@ -575,6 +643,7 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
                 }
             }
             for (size_t i = n_try; i < cold_uniq.size(); ++i) nvme_cold_ids.push_back(cold_uniq[i]);
+            if (!scr_cold_ids.empty()) ram_pin_guard.tmp.reserve(size_t(scr_half));
         } else {
             nvme_cold_ids = std::move(cold_uniq);
         }
@@ -606,33 +675,58 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
         std::sort(nvme_cold_ids.begin(), nvme_cold_ids.end());
     }
 
-    // 4) HostTier admission mask: protect active experts and adapt cold slots on topic shifts (matching
-    //    MixedExpertCache::populate_prefill_admit_mask budgets) while keeping incremental turns bounded.
-    std::vector<uint8_t> admit_mask(size_t(E), HostExpertTier::kAdmitInactive);
+    // 4) HostTier admission mask: protect active experts (plus prior-window tail/saved residents on borrowed
+    //    layers) while pending in scr_cold, and adapt cold RAM slots on topic shifts / borrowed-layer refill.
+    //    As each scr_cold wave stages to GPU scratch, non-tail completed RAM blocks are unpinned and unprotected
+    //    so concurrent NVMe waves can admit hotter prompt/tail experts into HostTier RAM with zero extra reads.
+    std::vector<uint8_t> keep_ram;
+    std::vector<uint8_t> admit_mask;
     int cold_evict_budget = 0;
     if (ht && ht->frequency_admission() && !nvme_cold_ids.empty()) {
+        admit_mask.assign(size_t(E), HostExpertTier::kAdmitInactive);
         for (int exp_id = 0; exp_id < E; ++exp_id)
             if (!buckets[size_t(exp_id)].empty()) admit_mask[size_t(exp_id)] = HostExpertTier::kAdmitProtected;
+        if (layer_borrowed && borrow.hot) {
+            keep_ram.assign(size_t(E), 0u);
+            auto mark_keep = [&](const std::map<int, std::vector<int>> &m) {
+                const auto it = m.find(local_layer);
+                if (it == m.end()) return;
+                for (int exp_id : it->second) {
+                    if (exp_id >= 0 && size_t(exp_id) < size_t(E)) {
+                        keep_ram[size_t(exp_id)] = 1u;
+                        admit_mask[size_t(exp_id)] = HostExpertTier::kAdmitProtected;
+                    }
+                }
+            };
+            mark_keep(borrow.hot->tail);
+            mark_keep(borrow.hot->saved);
+        }
         const int layer_share = std::max(1, ht->layer_blocks_share(local_layer));
-        const size_t max_ev = incremental_warm
+        const size_t base_ev = std::clamp<size_t>(size_t(layer_share / 4), 8u, 48u);
+        const bool borrow_refill = layer_borrowed && !short_followup;
+        const size_t max_ev = short_followup
                                   ? (n_tokens >= 1024 ? 8u : 4u)
-                                  : std::clamp<size_t>(size_t(layer_share / 4), 8u, 48u);
-        const auto ev_ids = pick_hot_cands(nvme_cold_ids, max_ev * 2u, /*require_hot=*/true,
+                                  : (borrow_refill ? std::max(base_ev, size_t(std::max(0, planned_slots))) : base_ev);
+        const size_t ev_cap = borrow_refill ? max_ev : (max_ev * 2u);
+        const auto ev_ids = pick_hot_cands(nvme_cold_ids, ev_cap, /*require_hot=*/!borrow_refill,
                                            buckets, tail_cnt, proj, E);
-        for (int exp_id : ev_ids) admit_mask[size_t(exp_id)] = HostExpertTier::kAdmitHotEvict;
+        for (int exp_id : ev_ids) {
+            admit_mask[size_t(exp_id)] = HostExpertTier::kAdmitHotEvict;
+            if (borrow_refill) e.host_tier->credit(local_layer, exp_id, 4);
+        }
         cold_evict_budget = int(std::min(max_ev, ev_ids.size()));
     }
 
     // 5) 3-stage pipeline: async NVMe (pf_nvme_ring) || PCIe transient scratch (StagedWaves) || GPU || CPU lane.
     // Guard declaration order ensures unwind drops waves -> unpins ready_nvme -> aborts ReadPool -> unpins RAM -> waits CPU.
     const size_t nvme_batch = size_t(e.pf_nvme_ring.wave_cap);
-    const size_t prime_n =
-        (scr_cold_ids.empty() && res_uniq.empty() && deferred_vram_ids.empty()) ? size_t(scr_half) : 0u;
+    const size_t prime_n = (scr_cold_ids.empty() && res_uniq.empty() && deferred_seed.empty()) ? size_t(scr_half) : 0u;
     // Reserve a smaller final wave (~half-wave, 1..2 scratch halves) so post-NVMe GPU tail stays bounded.
     const size_t tail_n = (nvme_batch > size_t(scr_half))
                               ? std::clamp<size_t>(nvme_batch / 2u, size_t(scr_half), size_t(scr_half) * 2u)
                               : 0u;
     const auto nvme_waves = plan_balanced_nvme_waves(nvme_cold_ids.size(), nvme_batch, prime_n, tail_n);
+    Ds41Cuda::Ds41EngramPrefetcher::PauseGuard nvme_engram_pause;
     ReadIntoGuard read_guard{e.bank.get(), {}};
     struct ReadyNvmeBuf {
         int slot = -1;
@@ -659,19 +753,42 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
         rb.copied.wait("deepseek41: waiting for prior NVMe staging H2D");
         std::vector<int> we(nvme_cold_ids.begin() + ptrdiff_t(ws.begin),
                             nvme_cold_ids.begin() + ptrdiff_t(ws.begin + ws.count));
+        nvme_engram_pause.pause(e.engram_prefetch.get());
         e.bank->begin_host_tier_read_into(local_layer, we, rb.host.data(), e.pf_nvme_ring.slot_stride,
                                           /*admit_free=*/true, read_guard.job,
                                           &cold_evict_budget, &admit_mask);
+        if (!read_guard.job.async_active) nvme_engram_pause.resume();
     };
 
-    if (!nvme_waves.empty()) launch_nvme_wave(0);
-    if (!deferred_vram_ids.empty()) {
-        exec_prefill_loaded_lot(e, local_layer, limit, src_xh, down_b_dst, y_dst, weights_dst, pf,
-                                buckets, slice_seq, e.bank->gate(), e.bank->up(), e.bank->down(),
-                                deferred_vram_ids, deferred_vram_slots, cur_bank_slots, [&]() {
-                                    deferred_miss.disarm();
-                                    e.bank->wait_misses();
-                                });
+    bool seed_tier_retired = deferred_seed.empty();
+    if (!nvme_waves.empty()) {
+        // Reclaim deferred_seed's released HostTier duplicates before Wave 0 when Wave 0 cannot fit
+        // within currently free share (including single-wave cold layers); keep Wave 0 overlap otherwise.
+        if (!seed_tier_retired && ht &&
+            ht->layer_blocks_share(local_layer) - ht->layer_resident(local_layer) < int(nvme_waves[0].count)) {
+            e.bank->sync_host_tier_epochs();
+            seed_tier_retired = true;
+        }
+        launch_nvme_wave(0);
+    }
+    size_t seed_ci = 0;
+    auto run_one_seed_chunk = [&](bool meta_on_comp) {
+        const auto &sc = deferred_seed[seed_ci++];
+        exec_prefill_loaded_lot(
+            e, local_layer, limit, src_xh, down_b_dst, y_dst, weights_dst, pf, buckets, slice_seq,
+            e.bank->gate(), e.bank->up(), e.bank->down(), sc.ids, sc.slots, cur_bank_slots,
+            [&]() {
+                if (deferred_miss.cache) {
+                    deferred_miss.disarm();
+                    e.bank->wait_misses();
+                    seed_engram_pause.resume();
+                }
+            },
+            /*transient_scratch=*/false, /*meta_on_compute=*/meta_on_comp, shared_a8);
+    };
+    if (!deferred_seed.empty()) {
+        run_one_seed_chunk(/*meta_on_comp=*/false);
+        seed_engram_pause.resume();
         (void)cudaStreamQuery(e.s());
     }
     if (!res_uniq.empty()) {
@@ -679,17 +796,25 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
         const auto res_slots = e.bank->prepare_prefill_lot(local_layer, res_uniq, 0, /*protect_scan=*/false);
         exec_prefill_loaded_lot(e, local_layer, limit, src_xh, down_b_dst, y_dst, weights_dst, pf,
                                 buckets, slice_seq, e.bank->gate(), e.bank->up(), e.bank->down(),
-                                res_uniq, res_slots, cur_bank_slots, [&]() { e.bank->wait_misses(); });
+                                res_uniq, res_slots, cur_bank_slots, [&]() { e.bank->wait_misses(); },
+                                /*transient_scratch=*/false, /*meta_on_compute=*/false, shared_a8);
         (void)cudaStreamQuery(e.s());
     }
     cpu_lane.start(e, local_layer, n_tokens, pf_cpu_th, pf, xh_d2h_pending);
 
     // At most one ReadIntoJob flies at a time, always for wave `nvme_wi`.
-    size_t scr_at = 0, nvme_wi = 0;
+    const size_t n_scr_waves = scr_half > 0 ? (scr_cold_ids.size() + size_t(scr_half) - 1u) / size_t(scr_half) : 0u;
+    const std::vector<uint8_t> wave_plan = ds41_plan_pipe_waves(nvme_waves.size(), n_scr_waves);
+    size_t scr_at = 0, nvme_wi = 0, plan_i = 0;
     auto maybe_launch_next_nvme = [&]() {
         if (read_guard.job.active || nvme_wi >= nvme_waves.size()) return;
         if (ready_nvme.active() && ready_nvme.slot == nvme_waves[nvme_wi].slot) return;
         launch_nvme_wave(nvme_wi);
+    };
+    auto stage_ready = [&]() -> bool {
+        if (ready_nvme.active()) return true;
+        if (plan_i >= wave_plan.size()) return true;
+        return wave_plan[plan_i] == 0u;
     };
 
     using PipeWave = ExpertWave<MixedExpertCache>;
@@ -712,16 +837,18 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
         return out;
     };
 
-    uint64_t pipe_waves = uint64_t(seed_waves) + (res_uniq.empty() ? 0u : 1u) +
+    uint64_t pipe_waves = uint64_t(deferred_seed.size()) + (res_uniq.empty() ? 0u : 1u) +
                           (cpu_lane.total_out > 0 ? 1u : 0u);
     StagedWaves<MixedExpertCache, PipeWave> waves(*e.bank, [&](int grp) -> std::optional<PipeWave> {
         if (ready_nvme.active()) return drain_ready_nvme_slice(grp);
         maybe_launch_next_nvme();
-        if (scr_at >= scr_cold_ids.size() && nvme_wi >= nvme_waves.size()) return std::nullopt;
-        const bool nvme_ready = nvme_wi < nvme_waves.size() && read_guard.job.active &&
-                                e.bank->host_tier_read_into_done(read_guard.job);
-        if (nvme_wi < nvme_waves.size() && (scr_at >= scr_cold_ids.size() || nvme_ready)) {
+        if (plan_i >= wave_plan.size()) return std::nullopt;
+        const bool take_nvme = (wave_plan[plan_i++] != 0u);
+        if (take_nvme) {
             const auto &ws = nvme_waves[nvme_wi++];
+            if (!read_guard.job.async_active && !read_guard.job.miss_pos.empty()) {
+                nvme_engram_pause.pause(e.engram_prefetch.get());
+            }
             e.bank->finish_host_tier_read_into(read_guard.job);
             ready_nvme.slot = ws.slot;
             ready_nvme.next_off = 0;
@@ -732,23 +859,60 @@ void run_prefill_moe_nvme_pipe(Ds41Cuda &e, int local_layer, int n_tokens, float
                                   nvme_cold_ids.begin() + ptrdiff_t(ws.begin + ws.count));
             ready_nvme.ptrs = std::move(read_guard.job.ptrs);
             ready_nvme.row_major = std::move(read_guard.job.ptr_row_major);
+            // Retire deferred_seed's H2D tier epochs once after wave 0's NVMe read (keeping wave 0
+            // overlapped with seed H2D) and before wave 1+ reserves blocks, so released VRAM duplicates
+            // are reclaimed deterministically within the same layer without advancing det_epoch
+            // (drains s.tier_evs in FIFO order; s.drip_flying / drip_epoch / bank.ready_epoch stay unchanged).
+            if (!seed_tier_retired) {
+                if (nvme_wi < nvme_waves.size()) e.bank->sync_host_tier_epochs();
+                seed_tier_retired = true;
+            }
             maybe_launch_next_nvme();
+            if (!read_guard.job.async_active) nvme_engram_pause.resume();
             return drain_ready_nvme_slice(grp);
         }
+        const size_t prev_scr_at = scr_at;
         PipeWave w;
         if (!stage_expert_wave(*e.bank, local_layer, scr_cold_ids, scr_cold_ptrs, scr_half, grp, scr_at, w))
             return std::nullopt;
+        // stage_transient_scratch() already called touch_for_dma() + tier_epoch() on these RAM blocks,
+        // so release their ext_pins and clear protection on colder non-tail experts immediately so
+        // concurrent NVMe waves can admit hotter prompt experts into HostTier RAM once DMA lands.
+        ram_pin_guard.unpin_up_to(scr_at);
+        if (cold_evict_budget > 0) {
+            for (size_t i = prev_scr_at; i < scr_at; ++i) {
+                const int exp_id = scr_cold_ids[i];
+                const bool keep = layer_borrowed ? (!keep_ram.empty() && keep_ram[size_t(exp_id)] != 0u)
+                                                 : (tail_cnt[size_t(exp_id)] > 0);
+                if (!keep) admit_mask[size_t(exp_id)] = HostExpertTier::kAdmitInactive;
+            }
+        }
         return w;
     });
+
     waves.run(
         [&](const PipeWave &w, int grp) {
             ++pipe_waves;
             exec_prefill_loaded_lot(e, local_layer, limit, src_xh, down_b_dst, y_dst, weights_dst, pf,
                                     buckets, slice_seq, w.batch.gate, w.batch.up, w.batch.down, w.ids, w.slots,
                                     scr_slots, [&]() { e.bank->wait_transient_scratch(grp); },
-                                    /*transient_scratch=*/true);
+                                    /*transient_scratch=*/true, /*meta_on_compute=*/false, shared_a8);
         },
-        [&]() { gate.check(); });
+        [&]() {
+            gate.check();
+            // No non-blocking stage left (NVMe still in flight): run one deferred cold-seed VRAM chunk
+            // on GPU while ReadPool reads.
+            if (seed_ci < deferred_seed.size() && !stage_ready()) {
+                run_one_seed_chunk(/*meta_on_comp=*/true);
+                (void)cudaStreamQuery(e.s());
+            }
+        },
+        stage_ready);
+
+    while (seed_ci < deferred_seed.size()) {
+        gate.check();
+        run_one_seed_chunk(/*meta_on_comp=*/false);
+    }
 
     if (e.prof.on) {
         uint64_t uniq = 0;
@@ -771,7 +935,8 @@ void run_prefill_moe_legacy_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                                  const std::vector<uint8_t> &res_mask, const std::vector<uint8_t> &in_tier_mask,
                                  const std::vector<int> &cpu_cold_ids, int pf_cpu_th,
                                  bool layer_borrowed, bool incremental_warm,
-                                 int planned_slots, int tail_start, int max_miss_lot) {
+                                 int planned_slots, int tail_start, int max_miss_lot,
+                                 const A8Act *shared_a8) {
     const int K = e.cfg.n_experts_used, E = e.cfg.n_experts;
     const size_t total_asg = size_t(n_tokens) * K;
     const auto *ht = e.bank->host_tier();
@@ -845,20 +1010,39 @@ void run_prefill_moe_legacy_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
 
     const auto before = e.route_trace.prefill ? e.cache_stats() : ExpertCacheStats{};
     auto run_gpu_lot = [&](const std::vector<int> &planned_lot, bool protect_scan) {
+        const int lot_cap_slots = layer_borrowed ? temp_slots : 0;
         size_t lot_cursor = 0;
         while (lot_cursor < planned_lot.size()) {
             gate.check();
+            const size_t fit_n = std::max<size_t>(
+                1u, e.bank->fit_prefix(local_layer, planned_lot, lot_cursor, planned_lot.size() - lot_cursor, lot_cap_slots));
             std::vector<int> live_sub;
-            const bool whole_lot = lot_cursor == 0 &&
+            const bool whole_lot = lot_cursor == 0 && fit_n == planned_lot.size() &&
                 (active_miss_lot <= 0 || int(planned_lot.size()) <= active_miss_lot);
             const std::vector<int> &lot = whole_lot
                 ? ((lot_cursor = planned_lot.size()), planned_lot)
                 : (live_sub = ds41_take_live_sublot(planned_lot, lot_cursor, active_miss_lot,
-                                                    [&](int exp_id) { return e.bank->resident(local_layer, exp_id); }));
+                                                    [&](int exp_id) { return e.bank->resident(local_layer, exp_id); },
+                                                    lot_cursor + fit_n));
+            bool lot_has_disk_miss = false;
+            if (e.engram_prefetch) {
+                for (int exp_id : lot) {
+                    if (!e.bank->resident(local_layer, exp_id) &&
+                        (!ht || ht->peek(local_layer, exp_id) < 0)) {
+                        lot_has_disk_miss = true;
+                        break;
+                    }
+                }
+            }
+            Ds41Cuda::Ds41EngramPrefetcher::PauseGuard lot_engram_pause(lot_has_disk_miss ? e.engram_prefetch.get() : nullptr);
             const auto phys = e.bank->prepare_prefill_lot(local_layer, lot, layer_borrowed ? temp_slots : 0, protect_scan);
             exec_prefill_loaded_lot(e, local_layer, limit, src_xh, down_b_dst, y_dst, weights_dst, pf,
                                     buckets, slice_seq, e.bank->gate(), e.bank->up(), e.bank->down(),
-                                    lot, phys, slots_bank, [&]() { e.bank->wait_misses(); });
+                                    lot, phys, slots_bank, [&]() {
+                                        e.bank->wait_misses();
+                                        lot_engram_pause.resume();
+                                    }, /*transient_scratch=*/false, /*meta_on_compute=*/false, shared_a8);
+            lot_engram_pause.resume();
         }
     };
 
@@ -908,8 +1092,11 @@ void run_prefill_moe_legacy_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
 
 bool ds41_want_prefill_cpu_lane(const Ds41Cuda &e, int local_layer, int n_tokens, bool allow_cpu_lane,
                                 bool layer_borrowed) {
-    if (!allow_cpu_lane || n_tokens > kDs41PlanPrefillMax || !e.cpu_lane_active(local_layer) || e.route_trace.on ||
-        !e.bank || !e.cpu_out_dev_b || !e.cpu_asg_dev_ids)
+    // run_prefill_routed_moe_lots() excludes the final 8 prompt tokens (`final_asg_start = max(0, n_tokens - 8) * K`)
+    // from ds41_select_prefill_cpu_experts(), so n_tokens <= 8 never schedules CPU experts; gating here skips the
+    // dead pf.xh D2H copy (for both YOCO pruned tail layers and normal short follow-ups).
+    if (!allow_cpu_lane || n_tokens <= 8 || n_tokens > kDs41PlanPrefillMax || !e.cpu_lane_active(local_layer) ||
+        e.route_trace.on || !e.bank || !e.cpu_out_dev_b || !e.cpu_asg_dev_ids)
         return false;
     const bool ready_for_cpu = layer_borrowed ? e.bank->has_layout(local_layer) : e.bank->bank_ready(local_layer);
     const auto *ht = e.bank->host_tier();
@@ -956,7 +1143,7 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                                  bool allow_cpu_lane, const int *routed_ids, const __half *src_xh,
                                  __nv_bfloat16 *down_b_dst, float *y_dst, const float *weights_dst,
                                  Ds41PrefillWork &pf, Ds41PrefillBorrow &borrow, Ds41CancelGate &gate,
-                                 bool &xh_d2h_pending) {
+                                 bool &xh_d2h_pending, const A8Act *shared_a8) {
     const int H = e.cfg.hidden, K = e.cfg.n_experts_used, E = e.cfg.n_experts;
     const float limit = e.cfg.swiglu_clamp_exp[l];
     const size_t total_asg = size_t(n_tokens) * K;
@@ -964,6 +1151,7 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
     const bool want_cpu_pf_xh = ds41_want_prefill_cpu_lane(e, local_layer, n_tokens, allow_cpu_lane, layer_borrowed);
 
     ds41_check(cudaEventSynchronize(e.route_ev.get()), "waiting for layer-major routed experts");
+    if (e.bank) e.bank->det_tick();
     e.lap(Ds41Prof::route);
 
     const int tail_start = route_tail_start(n_tokens, K);
@@ -984,8 +1172,9 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
     }
     // Preserve prior-turn VRAM residents on short incremental turns (`<= 1024` tokens or shorter than
     // cached prefix); on legacy non-incremental turns, adapt VRAM to the new prompt's hot tail.
-    const bool incremental_warm =
-        (cached > 0) && (n_tokens <= 1024 || (n_tokens > 0 && uint32_t(n_tokens) < cached)) && ready && !layer_borrowed;
+    const bool short_followup =
+        (cached > 0) && (n_tokens <= 1024 || (n_tokens > 0 && uint32_t(n_tokens) < cached));
+    const bool incremental_warm = short_followup && ready && !layer_borrowed;
     const auto proj = e.bank->begin_prefill_window(local_layer, tail_cnt, total_cnt, planned_slots,
                                                    layer_borrowed, incremental_warm);
     const int max_miss_lot = e.host_tier_layer_max_miss(local_layer);
@@ -1018,7 +1207,7 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
     int pf_cpu_th = base_cpu_th;
     std::vector<int> cpu_cold_ids;
     if (want_cpu_pf_xh && !in_tier_mask.empty()) {
-        const size_t slot_b = layer_slot_b;
+        const size_t slot_b = e.mean_layer_slot_bytes(size_t(local_layer));
         const double pcie_gbps = e.pcie_h2d_gbps > 0.0 ? e.pcie_h2d_gbps : 13.0;
         size_t est_disk_exp = 0;
         for (int exp_id = 0; exp_id < E; ++exp_id)
@@ -1055,9 +1244,10 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
         const int final_asg_start = std::max(0, n_tokens - 8) * K;
         for (size_t a = size_t(final_asg_start); a < total_asg; ++a)
             vram_target_mask[size_t(routed_ids[a])] = 1;
+        const int pf_cpu_max_asgs = n_tokens >= 1024 ? 8192 : 4096;
         cpu_cold_ids = ds41_select_prefill_cpu_experts(
             buckets, res_mask, in_tier_mask, slot_b, pf_cpu_th, pcie_gbps,
-            e.disk_gbps, /*max_tok_per_expert=*/16, /*max_total_asgs=*/4096, cpu_cost,
+            e.disk_gbps, /*max_tok_per_expert=*/HostTierCpuExec::kMaxTokens, pf_cpu_max_asgs, cpu_cost,
             &vram_target_mask, e.host_ddr_gbps);
         if (!cpu_cold_ids.empty() && e.host_tier_enabled_in_bank && e.host_tier) {
             const int cls_active = e.host_tier->class_active_blocks(local_layer);
@@ -1070,13 +1260,13 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
     if (use_nvme_pipe) {
         run_prefill_moe_nvme_pipe(e, local_layer, n_tokens, limit, src_xh, down_b_dst, y_dst, weights_dst, pf,
                                   borrow, gate, xh_d2h_pending, buckets, tail_cnt, proj, res_mask, cpu_cold_ids,
-                                  pf_cpu_th, layer_borrowed, ready, incremental_warm, planned_slots, max_miss_lot,
-                                  scr_slots);
+                                  pf_cpu_th, layer_borrowed, ready, short_followup, planned_slots, max_miss_lot,
+                                  scr_slots, shared_a8);
     } else {
         run_prefill_moe_legacy_lots(e, l, local_layer, wpos, n_tokens, limit, routed_ids, src_xh, down_b_dst, y_dst,
                                     weights_dst, pf, borrow, gate, xh_d2h_pending, buckets, tail_cnt, total_cnt, proj,
                                     res_mask, in_tier_mask, cpu_cold_ids, pf_cpu_th, layer_borrowed, incremental_warm,
-                                    planned_slots, tail_start, max_miss_lot);
+                                    planned_slots, tail_start, max_miss_lot, shared_a8);
     }
 
     if (down_b_dst)

@@ -24,7 +24,7 @@ inline void require_fitq_s8(const char * what) {
 __device__ __forceinline__ void fitq_mma_s8(
     int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800) || TQLLM_SM70_PATH
     const int t = int(threadIdx.x) & 3;
     const int c_lo = t * 2;
     const int c_hi = c_lo + 1;

@@ -115,11 +115,21 @@ struct PluginPatch final : WeightFormat {
         return !d.gpu_matvec && base->matvec_ld(m, x, y, n, ldy, s);
     }
     bool has_matvec_ld() const override { return !d.gpu_matvec && base->has_matvec_ld(); }
+    bool has_native_expert_gemm(const Mat & m, int rows) const override {
+        return base->has_native_expert_gemm(m, rows);
+    }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int a, const int * b, const int * c, int e, int f, int g, bool h,
                      cudaStream_t s) const override { return base->expert_gemm(m, x, y, a, b, c, e, f, g, h, s); }
     bool expert_gemm_with_host_counts(const Mat & m, const __half * x, __nv_bfloat16 * y, int a, const int * b, const int * hb,
                                       const int * c, int e, int f, int g, bool h, cudaStream_t s) const override {
         return base->expert_gemm_with_host_counts(m, x, y, a, b, hb, c, e, f, g, h, s);
+    }
+    bool expert_gemm_clamped_relu_sqr_h(const Mat & m, const __half * x, __half * y, int rows, float clamp_scale,
+                                        const int * counts, const int * host_counts, const int * groups,
+                                        int capacity, int experts, int topk, bool per_slot_input,
+                                        cudaStream_t s) const override {
+        return base->expert_gemm_clamped_relu_sqr_h(unwrap(m), x, y, rows, clamp_scale, counts, host_counts, groups,
+                                                    capacity, experts, topk, per_slot_input, s);
     }
     bool expert_gemm_i8(const Mat & m, const int8_t * xq, const float * xs, const int16_t * xsum, __nv_bfloat16 * y, int a, const int * b,
                         const int * c, int e, int f, int g, bool h, cudaStream_t s, int mode) const override {

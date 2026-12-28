@@ -1,14 +1,10 @@
 #include <climits>
 #include <stdexcept>
+#include "common_kernels.cuh"
 #include "nanbeige_kernels.cuh"
 
 namespace {
 using tqllm_nanbeige::bf16;
-
-__global__ void gather_k(const bf16 * w, const uint32_t * tok, bf16 * y, int hidden) {
-    const int r = blockIdx.y;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < hidden; i += gridDim.x * blockDim.x) y[size_t(r) * hidden + i] = w[size_t(tok[r]) * hidden + i];
-}
 
 // one block (256 threads) per row; x += res first when res is given (stored rounded to BF16, as a separate residual would), then
 // y = w * rmsnorm(x). y may alias x: every value is held in registers until the whole row has been read.
@@ -69,27 +65,9 @@ __global__ void cache_k(const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, in
     }
 }
 
-__global__ void residual_k(bf16 * x, const bf16 * y, size_t n) {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = __float2bfloat16_rn(__bfloat162float(x[i]) + __bfloat162float(y[i]));
-}
-
 __global__ void swiglu_k(const bf16 * g, const bf16 * u, bf16 * y, size_t n) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) { const float a = __bfloat162float(g[i]); y[i] = __float2bfloat16_rn(a / (1.f + expf(-a)) * __bfloat162float(u[i])); }
-}
-
-__global__ void to_f32_k(const bf16 * x, float * y, size_t n) {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __bfloat162float(x[i]);
-}
-__global__ void to_f16_k(const bf16 * x, __half * y, size_t n) {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __float2half_rn(__bfloat162float(x[i]));
-}
-__global__ void from_f16_k(const __half * x, bf16 * y, size_t n) {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __float2bfloat16_rn(__half2float(x[i]));
 }
 
 // TQ4 input rotation of the 128 values a warp holds (lane l: elements 4l .. 4l+3 of the chunk): sign flip, 128-point Hadamard, / sqrt(128).
@@ -200,33 +178,6 @@ __global__ void rope_cache_k(bf16 * q, const bf16 * k, const bf16 * v, bf16 * kc
     const float c = cosf(ang), sn = sinf(ang);
     out[d] = __float2bfloat16_rn(a * c - b * sn);
     out[d + half] = __float2bfloat16_rn(b * c + a * sn);
-}
-
-// index of the largest value, the lowest index among equals (std::max_element); one block of 1024
-__global__ void __launch_bounds__(1024) argmax_k(const float * x, int n, uint32_t * out) {
-    __shared__ float sv[32];
-    __shared__ int si[32];
-    float bv = -INFINITY;
-    int bi = INT_MAX;
-    for (int i = threadIdx.x; i < n; i += 1024) if (x[i] > bv) { bv = x[i]; bi = i; }
-#pragma unroll
-    for (int o = 16; o; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-        if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
-    }
-    if (threadIdx.x % 32 == 0) sv[threadIdx.x / 32] = bv, si[threadIdx.x / 32] = bi;
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        bv = sv[threadIdx.x], bi = si[threadIdx.x];
-#pragma unroll
-        for (int o = 16; o; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
-        }
-        if (threadIdx.x == 0) *out = uint32_t(bi);
-    }
 }
 
 // One-token attention (head_dim 128, <= 8 query heads per KV head), partials in the layout of tqllm_attn_gen (per head and split:
@@ -391,9 +342,9 @@ __global__ void attn_dec_merge_rot_k(const float * part, __half * xh, int nsplit
 }  // namespace
 
 namespace tqllm_nanbeige {
-void bf16_to_f16(const bf16 * x, __half * y, size_t n, cudaStream_t s) { to_f16_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(x, y, n); }
-void f16_to_bf16(const __half * x, bf16 * y, size_t n, cudaStream_t s) { from_f16_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(x, y, n); }
-void gather(const bf16 * t, const uint32_t * tok, bf16 * y, int rows, int hidden, cudaStream_t s) { gather_k<<<dim3((hidden + 255) / 256, rows), 256, 0, s>>>(t, tok, y, hidden); }
+void bf16_to_f16(const bf16 * x, __half * y, size_t n, cudaStream_t s) { tqllm_cuda::common::bf16_to_f16(x, y, int64_t(n), s); }
+void f16_to_bf16(const __half * x, bf16 * y, size_t n, cudaStream_t s) { tqllm_cuda::common::f16_to_bf16(x, y, int64_t(n), s); }
+void gather(const bf16 * t, const uint32_t * tok, bf16 * y, int rows, int hidden, cudaStream_t s) { tqllm_cuda::common::gather_bf16(t, tok, y, rows, hidden, s); }
 void res_rms(bf16 * x, const bf16 * res, const bf16 * w, bf16 * y, int rows, int n, float eps, cudaStream_t s) {
     if (n <= 256 * 16) res_rms_k<16><<<rows, 256, 0, s>>>(x, res, w, y, n, eps);
     else res_rms_k<48><<<rows, 256, 0, s>>>(x, res, w, y, n, eps);
@@ -401,9 +352,9 @@ void res_rms(bf16 * x, const bf16 * res, const bf16 * w, bf16 * y, int rows, int
 void rms(const bf16 * x, const bf16 * w, bf16 * y, int rows, int n, float eps, cudaStream_t s) { res_rms(const_cast<bf16 *>(x), nullptr, w, y, rows, n, eps, s); }
 void rope(bf16 * x, int rows, int heads, int dim, const int * dpos, float theta, cudaStream_t s) { rope_k<<<dim3((heads * (dim / 2) + 255) / 256, rows), 256, 0, s>>>(x, heads, dim, dpos, theta); }
 void cache_write(const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, int rows, int kvd, const int * dpos, cudaStream_t s) { cache_k<<<dim3((kvd + 255) / 256, rows), 256, 0, s>>>(k, v, kc, vc, kvd, dpos); }
-void residual(bf16 * x, const bf16 * y, size_t n, cudaStream_t s) { residual_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(x, y, n); }
+void residual(bf16 * x, const bf16 * y, size_t n, cudaStream_t s) { tqllm_cuda::common::residual_add_bf16(x, y, int64_t(n), s); }
 void swiglu(const bf16 * g, const bf16 * u, bf16 * y, size_t n, cudaStream_t s) { swiglu_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(g, u, y, n); }
-void bf16_to_f32(const bf16 * x, float * y, size_t n, cudaStream_t s) { to_f32_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(x, y, n); }
+void bf16_to_f32(const bf16 * x, float * y, size_t n, cudaStream_t s) { tqllm_cuda::common::bf16_to_f32(x, y, int64_t(n), s); }
 void attention_decode(const bf16 * q, const bf16 * kc, const bf16 * vc, bf16 * y, float * part, const int * dpos, int max_seq, int heads, int kvheads, float scale, cudaStream_t s) {
     const int nsplit = (max_seq + AKEYS - 1) / AKEYS;
     attn_dec_k<<<dim3(kvheads, nsplit), 128, 0, s>>>(q, kc, vc, part, dpos, heads, kvheads, scale, nsplit);
@@ -421,7 +372,7 @@ void rope_cache(bf16 * q, const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, 
     const int total = heads * (dim / 2) + kvheads * (dim / 2) + kvheads * dim;
     rope_cache_k<<<dim3((total + 255) / 256, rows), 256, 0, s>>>(q, k, v, kc, vc, heads, kvheads, dim, dpos, theta);
 }
-void argmax(const float * x, int n, uint32_t * out, cudaStream_t s) { argmax_k<<<1, 1024, 0, s>>>(x, n, out); }
+void argmax(const float * x, int n, uint32_t * out, cudaStream_t s) { tqllm_cuda::common::argmax_gt_neginf_u32(x, n, out, uint32_t(INT_MAX), s); }
 void attention_decode_rot(const bf16 * q, const bf16 * kc, const bf16 * vc, __half * xh, float * part, const int * dpos, int max_seq, int heads, int kvheads, float scale, cudaStream_t s) {
     const int nsplit = (max_seq + AKEYS - 1) / AKEYS;
     attn_dec_k<<<dim3(kvheads, nsplit), 128, 0, s>>>(q, kc, vc, part, dpos, heads, kvheads, scale, nsplit);

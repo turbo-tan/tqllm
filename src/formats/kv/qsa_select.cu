@@ -1173,7 +1173,8 @@ QsaBatchScratch::QsaBatchScratch(int max_queries_, int max_cells, int ratio, int
         if (lean) {
             ck(cudaMalloc(&keys, items * sizeof(uint32_t)));
             ck(cudaMalloc(&sorted, size_t(max_queries) * topk_stride * sizeof(uint64_t)));
-            if (max_queries <= 32) ck(cudaMalloc(&topk_part, size_t(max_queries) * kTopkSplits * topk_stride * sizeof(uint64_t)));
+            // the split top-k runs for up to 16 rows (launch_topk_bits), also on a chat turn's 64-row scratch
+            if (max_queries <= 64) ck(cudaMalloc(&topk_part, size_t(std::min(max_queries, 16)) * kTopkSplits * topk_stride * sizeof(uint64_t)));
         } else {
             ck(cudaMalloc(&keys, items * sizeof(uint64_t)));
             ck(cudaMalloc(&sorted, items * sizeof(uint64_t)));

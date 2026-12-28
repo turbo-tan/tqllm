@@ -62,11 +62,23 @@ struct X3Codec {
     // n = XW_MAX_N reading x through each pass's assignment ids, writing y [assignment][rows]; nullptr: none.
     void (*pmoe)(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
                  cudaStream_t stream);
-    // Wide K-tiled prompt-chunk routed experts (x3_pmoe_wide.cu): n = XW_PMOE_WIDE_N (64) per pass for heavy
-    // prefill experts (4x fewer trellis reads/decodes, exact FOLD=2 fp32 parity with pmoe); nullptr: none.
+    // Wide K-tiled prompt-chunk routed experts (x3_pmoe_wide.cu): n = XW_PMOE_WIDE_N (64) per pass for medium
+    // prefill experts (4x fewer trellis reads/decodes, fused H128 epilogue when kparts == 1, exact FOLD=2 parity).
     void (*pmoe_wide)(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
                       cudaStream_t stream);
+    // Extra-wide K-tiled prompt-chunk routed experts (x3_pmoe_wide128.cu): n = XW_PMOE_WIDE128_N (128) per pass
+    // (8x fewer trellis reads/decodes, fused H128 epilogue when kparts == 1, exact FOLD=2 parity); nullptr: none.
+    void (*pmoe_wide128)(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x,
+                         __nv_bfloat16* y, cudaStream_t stream);
 };
+
+// Mixed-codec prompt-chunk routed experts (Mul1 KH = 2..8 in one list, dispatched per part via out_off).
+void x3_mul1_mix_pmoe(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x,
+                      __nv_bfloat16* y, cudaStream_t stream);
+void x3_mul1_mix_pmoe_wide(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x,
+                           __nv_bfloat16* y, cudaStream_t stream);
+void x3_mul1_mix_pmoe_wide128(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x,
+                              __nv_bfloat16* y, cudaStream_t stream);
 
 // Verify blocks: one part per distinct expert packed to its active columns `nv`; aindex holds packed output rows
 // (`[0..sum(nv))`) and input rows (`[slots..slots+sum(nv))`) so had_in / out read x and write y directly with no staging.

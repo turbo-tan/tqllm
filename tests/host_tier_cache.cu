@@ -4,6 +4,7 @@
 // Expected: bytes equal on every call; an evicted expert needed again comes from the tier (no second drive read) while it
 // fits; a tier with room keeps the experts it sent to the card, so nothing is copied back.
 #include "tq3_expert_cache.hpp"
+#include "host_tier_cache_det_tests.hpp"
 #include "host_expert_tier.hpp"
 #include "packed_experts.hpp"
 #include "cpu_kquant.hpp"
@@ -1463,6 +1464,70 @@ static void run_promote_async_batch() {
         check(cudaStreamDestroy(ms));
     }
 
+    // 5) keep_homeless victim preference: under partial-RAM demotion + adaptive heat, prefer evicting a
+    //    RAM-backed VRAM slot (zero D2H / zero HostTier eviction) over a homeless VRAM-only slot of comparable heat,
+    //    while still evicting a cold homeless slot when every RAM-backed slot is strictly hotter.
+    {
+        char * kh_mem = nullptr;
+        check(cudaMallocHost(reinterpret_cast<void **>(&kh_mem), 4u * block));
+        cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+        {
+            HostExpertTier kh_tier(1, experts, {block}, kh_mem, 4u * block,
+                                   [&](int l, int e, char * dst) {
+                                       std::memcpy(dst, packed[size_t(l * experts + e)].data(), block);
+                                   },
+                                   2);
+            MixedExpertCache kh(1, experts, hidden, ff, /*slots=*/4, size_t(128) << 20, payload, nullptr);
+            kh.set_host_tier(&kh_tier, /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true, /*decode_exclusive=*/true);
+            kh.set_adaptive_heat(true);
+            kh.set_miss_stream(ms);
+            // Load {0, 1, 2, 3} into VRAM, then drop {0, 2, 3} from kh_tier so only 1 stays RAM-backed
+            // and 0 is strictly homeless before seeding promotion candidates {8, 9} into kh_tier.
+            (void) kh.prepare(0, {0, 1, 2, 3});
+            kh.wait_misses();
+            check(cudaDeviceSynchronize());
+            kh_tier.complete(kh_tier.mark() + 1);
+            for (int e : {0, 2, 3}) kh_tier.discard(0, e);
+            for (int e : {1, 8, 9}) {
+                HostExpertTier::CpuLaneFetch fk{};
+                kh.begin_cpu_lane_fetch(0, {e}, fk);
+                kh.finish_cpu_lane_fetch(fk);
+                kh.release_host_tier_pins();
+            }
+            require(kh_tier.peek(0, 0) < 0 && kh_tier.peek(0, 1) >= 0 && kh_tier.peek(0, 8) >= 0 && kh_tier.peek(0, 9) >= 0,
+                    "keep_homeless: expert 0 homeless while 1, 8, 9 are RAM-backed");
+            // Keep 0 and 1 comparable (10 vs 11 accesses -> ~1.10x <= 1.15x), then access {2, 3} last so
+            // 2 & 3 are very hot and neither 0 nor 1 is marked in_use by the latest prepare().
+            for (int i = 0; i < 10; ++i) (void) kh.prepare(0, {0, 1});
+            (void) kh.prepare(0, {1});
+            for (int i = 0; i < 20; ++i) (void) kh.prepare(0, {2, 3});
+            check(cudaDeviceSynchronize());
+            kh_tier.complete(kh_tier.mark() + 1);
+            const uint64_t demotes_before = kh_tier.stats().demotes;
+            const uint64_t demote_hits_before = kh_tier.stats().demote_hits;
+            require(kh.promote_async_batch({{0, 8, false}}, 0) == 1, "keep_homeless: promoted 8");
+            require(kh.quiesce_drip_noexcept(), "keep_homeless: quiesce after promoting 8");
+            require(kh.resident(0, 0) && !kh.resident(0, 1) && kh.resident(0, 8),
+                    "keep_homeless: evicted RAM-backed 1 instead of homeless 0 at comparable heat");
+            require(kh_tier.stats().demotes == demotes_before && kh_tier.stats().demote_hits > demote_hits_before,
+                    "keep_homeless: evicting RAM-backed slot avoided D2H demote");
+
+            // Now warm RAM-backed 8 (and 2, 3) far above homeless 0, then clear 8 from in_use via {2, 3} so
+            // keep_homeless genuinely evaluates vj <= max_ram_sc and rejects 8 in favor of cold homeless 0.
+            for (int i = 0; i < 20; ++i) (void) kh.prepare(0, {2, 3, 8});
+            (void) kh.prepare(0, {2, 3});
+            check(cudaDeviceSynchronize());
+            kh_tier.complete(kh_tier.mark() + 1);
+            require(kh.promote_async_batch({{0, 9, false}}, 0) == 1, "keep_homeless: promoted 9");
+            require(kh.quiesce_drip_noexcept(), "keep_homeless: quiesce after promoting 9");
+            require(!kh.resident(0, 0) && kh.resident(0, 8) && kh.resident(0, 9),
+                    "keep_homeless: cold homeless 0 is evicted when all RAM-backed slots are strictly hotter");
+            kh.set_miss_stream(nullptr);
+        }
+        check(cudaStreamDestroy(ms));
+        check(cudaFreeHost(kh_mem));
+    }
+
     check(cudaFree(dids)); check(cudaFree(dy_got)); check(cudaFree(dy_ref)); check(cudaFree(dx));
     check(cudaFreeHost(c0));
     check(cudaFreeHost(c1));
@@ -1825,88 +1890,8 @@ static void run_mxfp4_down_col_major() {
     check(cudaFree(dids)); check(cudaFree(dy)); check(cudaFree(dx));
 }
 
-// Deterministic mode (det_tick once per call, as NemoChonk does per routed-MoE layer): tier copy events count as landed
-// only a fixed number of epochs after their record (one per layer, i.e. one decode step), never when a poll happens to
-// see the DMA done. The same request sequence must then give the same slots and the same tier decisions (hits,
-// evictions, fences, copy-backs) whether the host races ahead of the copies or sleeps until they have all finished.
-struct DetTrace { std::vector<int> slots; uint64_t hits = 0, misses = 0, evictions = 0, fences = 0, demotes = 0; int reads = 0; };
-static DetTrace run_det_tier_lag(int host_sleep_us) {
-    const int layers = 2, experts = 12, hidden = 2048, ff = 768, slots = 4, tier_blocks = 8, rounds = 60;
-    const uint32_t type = 21;  // IQ3_S
-    uint64_t qk = 0, qb = 0; require(gguf_block_layout(type, qk, qb), "IQ3_S layout");
-    std::mt19937 rng(23);
-    std::vector<std::array<std::vector<char>, 3>> raw(size_t(layers) * experts);
-    for (auto & r : raw) for (int p = 0; p < 3; ++p) {
-        r[size_t(p)].resize(size_t(hidden) * ff / qk * qb);
-        for (auto & b : r[size_t(p)]) b = char(rng() & 255);
-        for (size_t o = 0; o < r[size_t(p)].size(); o += qb) { const auto sc = __float2half_rn(0.01f); std::memcpy(r[size_t(p)].data() + o, &sc, 2); }
-    }
-    auto payload = [&](int l, int e) {
-        std::array<ExpertPayload, 3> pl;
-        for (int p = 0; p < 3; ++p) pl[size_t(p)] = {type, {raw[size_t(l * experts + e)][size_t(p)].data(), raw[size_t(l * experts + e)][size_t(p)].size()}};
-        return pl;
-    };
-    std::vector<std::vector<char>> packed(raw.size());
-    for (int l = 0; l < layers; ++l) for (int e = 0; e < experts; ++e)
-        for (const auto & part : repack_expert(payload(l, e), hidden, ff, false)) packed[size_t(l * experts + e)].insert(packed[size_t(l * experts + e)].end(), part.begin(), part.end());
-    const size_t block = packed[0].size();
-    char * mem = nullptr; check(cudaMallocHost(reinterpret_cast<void **>(&mem), size_t(tier_blocks) * block));
-    std::atomic<int> reads{0};
-    DetTrace out;
-    {
-        HostExpertTier tier(layers, experts, std::vector<size_t>(size_t(layers), block), mem, size_t(tier_blocks) * block,
-                            [&](int l, int e, char * dst) { ++reads; std::memcpy(dst, packed[size_t(l * experts + e)].data(), block); }, 3);
-        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(256) << 20, payload, nullptr);
-        cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
-        cache.set_host_tier(&tier, /*prefetch=*/false);
-        cache.set_miss_stream(ms);
-        std::mt19937 req(5);
-        std::vector<char> got(block);
-        for (int r = 0; r < rounds; ++r) for (int l = 0; l < layers; ++l) {
-            std::vector<int> ids; for (int k = 0; k < 3; ++k) ids.push_back(int(req() % experts));
-            cache.det_tick();
-            const auto slot = cache.prepare(l, ids); cache.wait_misses();
-            out.slots.insert(out.slots.end(), slot.begin(), slot.end());
-            if (host_sleep_us > 0) { check(cudaDeviceSynchronize()); std::this_thread::sleep_for(std::chrono::microseconds(host_sleep_us)); }
-            if (r % 8 != 7) continue;
-            check(cudaDeviceSynchronize());
-            const auto lay = cache.bank_layout(l);
-            for (size_t a = 0; a < ids.size(); ++a) {
-                size_t off = 0;
-                for (int k = 0; k < 6; ++k) if (lay.piece[k]) {
-                    check(cudaMemcpy(got.data() + off, lay.dst[k] + size_t(slot[a]) * lay.piece[k], lay.piece[k], cudaMemcpyDeviceToHost));
-                    off += lay.piece[k];
-                }
-                require(off == block && std::memcmp(got.data(), packed[size_t(l * experts + ids[a])].data(), block) == 0,
-                        "det round " + std::to_string(r) + " layer " + std::to_string(l) + ": slot bytes differ");
-            }
-        }
-        check(cudaDeviceSynchronize());
-        cache.set_miss_stream(nullptr);
-        check(cudaStreamDestroy(ms));
-        const auto ix = tier.index_stats();
-        out.hits = ix.hits; out.misses = ix.misses; out.evictions = ix.evictions; out.fences = ix.fences; out.demotes = tier.stats().demotes;
-    }
-    out.reads = reads.load();
-    check(cudaFreeHost(mem));
-    return out;
-}
-static void run_det_tier_lag_pair() {
-    const DetTrace fast = run_det_tier_lag(0), slow = run_det_tier_lag(2000);
-    std::printf("host_tier_cache: det tier lag: %llu hits, %llu evictions, %llu fences, %llu demoted, %d reads (fast) vs "
-                "%llu / %llu / %llu / %llu / %d (host sleeps until copies land)\n",
-                (unsigned long long) fast.hits, (unsigned long long) fast.evictions, (unsigned long long) fast.fences,
-                (unsigned long long) fast.demotes, fast.reads, (unsigned long long) slow.hits, (unsigned long long) slow.evictions,
-                (unsigned long long) slow.fences, (unsigned long long) slow.demotes, slow.reads);
-    require(fast.evictions + fast.fences > 0, "det: the small tier reuses blocks (the lag rule is exercised)");
-    require(fast.slots == slow.slots, "det: slots depend only on the request sequence, not on DMA timing");
-    require(fast.hits == slow.hits && fast.misses == slow.misses && fast.evictions == slow.evictions &&
-            fast.fences == slow.fences && fast.demotes == slow.demotes && fast.reads == slow.reads,
-            "det: tier decisions depend only on the request sequence, not on DMA timing");
-}
-
 int main() {
-    try { run(48, 40, false); run(8, 60, true); run(8, 60, true, false); run_scan_bypass(false, true); run_scan_bypass(true, true); run_scan_bypass(false, true, true); run_scan_bypass(false, false); run_cpu_lane_api(); run_transient_scratch(); run_promote_async(); run_promote_async_batch(); run_mxfp4_down_col_major(); run_det_tier_lag_pair(); }
+    try { run(48, 40, false); run(8, 60, true); run(8, 60, true, false); run_scan_bypass(false, true); run_scan_bypass(true, true); run_scan_bypass(false, true, true); run_scan_bypass(false, false); run_cpu_lane_api(); run_transient_scratch(); run_promote_async(); run_promote_async_batch(); run_mxfp4_down_col_major(); host_tier_det_tests::run_det_tier_lag_pair(); host_tier_det_tests::run_det_tier_lag_controls(); }
     catch (const std::exception & e) { std::fprintf(stderr, "host_tier_cache: FAIL %s\n", e.what()); return 1; }
     std::printf("host_tier_cache: ok\n");
     return 0;

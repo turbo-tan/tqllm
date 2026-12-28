@@ -6,6 +6,7 @@
 #include <third_party/nlohmann/json.hpp>
 #include <src/core/debug.hpp>
 #include "json_out.hpp"
+#include "inkling_tools.hpp"
 #include "logprobs_readouts.hpp"
 #include "mistral_tools.hpp"
 #include "muse_channels.hpp"
@@ -15,6 +16,7 @@
 #include "reply_text.hpp"
 #include "vision_expand.hpp"
 #include "prompt_cache_encode.hpp"
+#include "startup_effort.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -36,35 +38,6 @@
 
 namespace tqserve {
 
-// tools_effort_low (requests with tools think at effort low) applies only when the operator named neither --reasoning nor
-// --reasoning-effort: a CLI effort is the operator's choice for every request (#235 review, @fdematos)
-inline bool tools_effort_low_by_default(bool reasoning_set, bool effort_set) { return !reasoning_set && !effort_set; }
-
-struct ServeOptions {
-    // thinking is on only by the template's default (no --reasoning): requests with tools think at effort low unless they
-    // name enable_thinking or a reasoning_effort; agent loops spent their turn budget thinking (12-15)
-    bool tools_effort_low = false;
-    int draft_max = 0;            // --draft-max N: drafts per step (1..15); 0: the drafter's default (DFlash2 7, DSpark 3)
-    uint32_t repeat_limit = 256;  // --repeat-limit N: one token N times in a row ends the request (0 = off)
-    // the model's thinking tags (single special tokens): Qwen <think> / </think>, MiniMax-M3 <mm:think> / </mm:think>;
-    // think_off: what a Jinja-rendered prompt still needs when thinking is off (the MiniMax template has no
-    // enable_thinking: its answer starts right after the end tag; the Qwen template closes the block itself)
-    std::string think_open = "<think>", think_close = "</think>", think_off;
-    bool think_off_without_tools = false;  // think_off only for requests without tools (Inkling-2: a call may open the turn)
-    // think_off opens the answer message, so think_close (one token) ends the reply (Inkling-2: after the answer's
-    // <|end_message|> the model can open a thinking message and a second answer; the detokenizer joined all three)
-    bool think_off_ends_at_close = false;
-    bool keep_high = false;  // Inkling-2: template-native effort levels + Inkling-2 bare-name tool-call extraction
-    bool verbatim_effort = false;  // template has its own reasoning_effort levels (e.g. DeepSeek-V4.1 low/medium/high/max/1..100, no xhigh): pass verbatim without changing tool-call parsing
-    bool mistral_tools = false;   // Mistral Tekken v15: [TOOL_CALLS]<name>[ARGS]<json> special-token tool calls
-    bool mistral_effort = false;  // Mistral NemoChonk: low/high/max effort mapping + validation
-    bool effort_no_off = false;   // Jinja template handles off via enable_thinking=false and rejects reasoning_effort="off"
-    bool muse_channels = false;   // Muse-Glimmer-1.5: <|start|>role to=channel<|message|>...<|eom|>/<|eot|>
-};
-inline ServeOptions & serve_options() {  // set by tqserve's main before the first request
-    static ServeOptions o;
-    return o;
-}
 inline int draft_length(bool native_mtp = false, bool adaptive = false) {
     const int d = serve_options().draft_max;
     if (d) return d;
@@ -270,6 +243,7 @@ struct ChatRequest {
     std::vector<std::string> images;  // image_url parts in prompt order (data: URIs)
     bool return_token_ids = false;  // add the generated token ids to the response (choices[0].token_ids)
     int continuation = 0;  // server-owned: thinking budget phase (1 / 2, Engine::set_continuation), never parsed
+    std::shared_ptr<const int> budget_hold;  // server-owned: the same in both phases of one chat (Scheduler::BudgetScope)
     bool ok = false;
     std::string error;
 };
@@ -502,6 +476,9 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 // llama.cpp names first (reasoning_budget_tokens; thinking_budget_tokens is its Anthropic-style name), then ours
                 for (const char * key : {"reasoning_budget_tokens", "thinking_budget_tokens", "thinking_budget", "reasoning_budget"})
                     if (const auto * b = src->get(key); b && b->kind == tqllm::Json::Number && b->num >= -1) {
+                        if (b->num > std::numeric_limits<int32_t>::max()) {
+                            req.error = std::string("\"") + key + "\" must be at most 2147483647"; return req;
+                        }
                         req.thinking_budget = static_cast<int32_t>(b->num);
                         req.budget_set = true;
                         break;
@@ -548,7 +525,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
             } else if (!verbatim) {  // the native Qwen levels; verbatim: the template's own levels, passed unchanged
                 if (effort == "minimal") effort = "low";
                 if (effort == "none") effort = "off";
-                if (effort == "high" || effort == "max") effort = "xhigh";
+                if ((effort == "high" && !serve_options().effort_has_high) || effort == "max") effort = "xhigh";
             }
             req.reasoning_effort = effort;
             std::string effort_text;
@@ -560,8 +537,10 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 else if (effort == "low")
                     effort_text = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to "
                                   "the conclusion without unnecessary elaboration.";
-                else if (effort != "medium") {
-                    req.error = "reasoning_effort must be low, medium or xhigh";
+                else if (effort != "medium" && !(effort == "high" && serve_options().effort_has_high)) {
+                    req.error = serve_options().effort_has_high
+                        ? "reasoning_effort must be low, high or xhigh"
+                        : "reasoning_effort must be low, medium or xhigh";
                     return req;
                 }
             }
@@ -611,6 +590,15 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 th.kind = tqllm::Json::Bool;
                 th.num = req.thinking ? 1 : 0;
                 put("enable_thinking", th);
+                // Muse picks the recipient itself when it has tools, so think_off cannot close its reasoning. Its template knows
+                // no enable_thinking and falls back to the highest level: ask for the lowest one.
+                if (serve_options().muse_channels && serve_options().think_off_without_tools && !req.thinking && tools &&
+                    tools->kind == tqllm::Json::Array && !tools->arr.empty()) {
+                    tqllm::Json low;
+                    low.kind = tqllm::Json::String;
+                    low.str = "low";
+                    put("reasoning_effort", low);
+                }
                 tqllm::Json msgs = *messages;
                 if (!system.empty() && !(msgs.arr.front().kind == tqllm::Json::Object && msgs.arr.front().get("role") &&
                                          msgs.arr.front().get("role")->str == "system")) {
@@ -861,6 +849,7 @@ struct DecodeResult {
     std::string text;
     std::string reasoning;  // thinking text (before </think>) when the request thinks
     bool think_opened = false, think_closed = false;
+    bool at_stop_text = false;  // the client's `stop` text cut the reply, not the model
     std::vector<ToolCall> tool_calls;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -1016,13 +1005,19 @@ struct AnswerEnd {  // spec loops: the answer message ended (answer_open), so de
         return std::find(from, ids.end(), uint32_t(id)) != ids.end();
     }
 };
+// Inkling-2 templates do not pre-open <|content_thinking|>; a reply thinks only when the prompt opened it or the output
+// starts with think_open.
+inline bool prompt_opened_thinking(const ChatRequest & req) {
+    if (!req.thinking) return false;
+    return !serve_options().keep_high || !close_open_thinking(req.prompt_text).empty();
+}
 inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, const std::vector<uint32_t> & output,
                             DecodeResult & result) {
     if (serve_options().muse_channels) {
         split_muse_channels_impl(tokenizer, req, output, result);
         return;
     }
-    if (!req.thinking && (req.continuation == 2 || !opens_thinking(tokenizer, output))) return;
+    if (!prompt_opened_thinking(req) && (req.continuation == 2 || !opens_thinking(tokenizer, output))) return;
     result.think_opened = true;
     const auto think_end = tokenizer.encode(serve_options().think_close);
     const auto at = think_end.size() == 1 ? std::find(output.begin(), output.end(), think_end[0]) : output.end();
@@ -1030,11 +1025,11 @@ inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatReques
     result.reasoning = trim(tokenizer.decode({output.begin(), at}));
     result.text = at == output.end() ? std::string() : tokenizer.decode({at + 1, output.end()});
     if (const size_t p = mistral_find_earliest_stop(result.text, req.stop); p != std::string::npos)
-        result.text.resize(p), result.finish_reason = "stop";
+        result.text.resize(p), result.finish_reason = "stop", result.at_stop_text = true;
     result.text = trim(result.text);
 }
 inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, const std::vector<uint32_t> & gen,
-                   DecodeResult & result, uint32_t budget_cut_at = 0) {
+                   DecodeResult & result, uint32_t budget_cut_at = 0, bool engine_cut = false) {
     {
         const size_t lim = (budget_cut_at > 0 && size_t(budget_cut_at) < gen.size()) ? size_t(budget_cut_at) : gen.size();
         std::vector<uint32_t> output;
@@ -1055,8 +1050,9 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
             output.push_back(tok);
         }
         // engines that stop at end-of-sequence do not hand the EOS token back: a reply shorter than max_tokens without
-        // one stopped there too, unless the repeat guard or thinking-budget guard cut it (GB10 27B 11-18)
-        if (!budget_cut_at && result.finish_reason == "length" &&
+        // one stopped there too, unless the repeat guard, the thinking-budget guard or the engine (engine_cut: out of K / V
+        // pages) cut it (GB10 27B 11-18)
+        if (!budget_cut_at && !engine_cut && result.finish_reason == "length" &&
             stopped_without_eos(gen, req.max_tokens, req.ignore_eos, repeat_limit()))
             result.finish_reason = "stop";
         if (req.return_token_ids) result.token_ids = output;
@@ -1066,14 +1062,14 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
         split_reasoning(tokenizer, req, output, result);
         if (!result.think_opened)
             if (const size_t at = mistral_find_earliest_stop(result.text, req.stop); at != std::string::npos)
-                result.text.resize(at), result.finish_reason = "stop";
+                result.text.resize(at), result.finish_reason = "stop", result.at_stop_text = true;
         const bool in_stream_budget = serve_options().muse_channels && req.thinking_budget > 0 &&
                                       static_cast<uint32_t>(req.thinking_budget) < req.max_tokens;
         const bool defer_tool = (req.continuation == 1 && pre_stop_finish == "length" &&
                                  (!in_stream_budget || budget_cut_at > 0));
         if (req.tools && (serve_options().mistral_tools || !defer_tool)) {
             if (serve_options().mistral_tools)
-                (void)apply_mistral_tool_calls(tokenizer, output, serve_options().think_close, req.stop, pre_stop_finish, defer_tool, result);
+                (void)apply_mistral_tool_calls(tokenizer, output, serve_options().think_close, req.stop, pre_stop_finish, defer_tool, result, pre_stop_finish == "stop");
             else extract_tool_calls(result, &req.string_params, &req.no_py_bool_params);
             result.text = trim(result.text);
         }
@@ -1122,6 +1118,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
             attach_and_release_prompt_images(model, images);
             slot_started = true;
             model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
+            result.cached_tokens = std::min<uint32_t>(model.prompt_reused(result.cached_tokens), result.prompt_tokens);
         } catch (const tqllm::PrefillCancelled &) {
             finish_cancelled(&model, req, result, true);
             return result;
@@ -1198,13 +1195,14 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         if (guard.check(output) || check_thinking_budget(budget_guard, tokenizer, req, serve_options(), result.raw_token_ids)) break;
         result.text = tokenizer.decode(output);
         if (!req.stop.empty()) {
-            const bool th = req.thinking || (req.continuation != 2 && opens_thinking(tokenizer, output));
+            const bool th = prompt_opened_thinking(req) || (req.continuation != 2 && opens_thinking(tokenizer, output));
             auto from = output.begin();
             if (th) { const auto te = tokenizer.encode(serve_options().think_close); const auto at = te.size() == 1 ? std::find(output.begin(), output.end(), te[0]) : output.end(); from = at == output.end() ? output.end() : (at + 1); }
             const std::string ans = from == output.begin() ? result.text : tokenizer.decode({from, output.end()});
             if (const size_t at = mistral_find_earliest_stop(ans, req.stop); at != std::string::npos) {
                 if (from == output.begin()) result.text.resize(at);
                 result.finish_reason = "stop";
+                result.at_stop_text = true;
                 break;
             }
         }
@@ -1213,6 +1211,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     }
     if (req.return_token_ids) result.token_ids = output;
     const std::string pre_stop_finish = result.finish_reason;
+    const bool ended = pre_stop_finish == "stop" && !result.at_stop_text;  // by the model
     split_reasoning(tokenizer, req, output, result);
     const bool in_stream_budget = serve_options().muse_channels && req.thinking_budget > 0 &&
                                   static_cast<uint32_t>(req.thinking_budget) < req.max_tokens;
@@ -1220,7 +1219,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
                              (!in_stream_budget || budget_guard.tripped));
     if (req.tools && (serve_options().mistral_tools || !defer_tool)) {
         if (serve_options().mistral_tools)
-            (void)apply_mistral_tool_calls(tokenizer, output, serve_options().think_close, req.stop, pre_stop_finish, defer_tool, result);
+            (void)apply_mistral_tool_calls(tokenizer, output, serve_options().think_close, req.stop, pre_stop_finish, defer_tool, result, ended);
         else extract_tool_calls(result, &req.string_params, &req.no_py_bool_params);
         result.text = trim(result.text);
     }
@@ -1229,54 +1228,6 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
 
 // [<tool_call>]\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>...</function>\n</tool_call>: values that parse as
 // JSON (numbers, booleans, objects, arrays) are kept as JSON, anything else becomes a string.
-// Inkling-2: each call is <|message_model|>NAME<|content_invoke_tool_json|>{"name":NAME,"args":{...}}<|end_message|>; the
-// detokenizer drops the special tokens, so the text holds NAME{"name":"NAME","args":{...}} per call
-inline size_t json_object_end(const std::string & t, size_t open) {  // index after the '}' matching t[open], or npos
-    int depth = 0;
-    bool str = false;
-    for (size_t i = open; i < t.size(); ++i) {
-        const char c = t[i];
-        if (str) { if (c == '\\') ++i; else if (c == '"') str = false; continue; }
-        if (c == '"') str = true;
-        else if (c == '{') ++depth;
-        else if (c == '}' && --depth == 0) return i + 1;
-    }
-    return std::string::npos;
-}
-inline void extract_inkling_tool_calls(DecodeResult & r) {
-    // a reply that starts with a call (no thinking message, e.g. right after a tool result) ends its first message at
-    // <|end_message|> like a thinking block would: the split then put the call in reasoning; move it back
-    if (r.text.find("{\"name\":") == std::string::npos && r.reasoning.find("{\"name\":") != std::string::npos) {
-        r.text = r.reasoning + r.text;
-        r.reasoning.clear();
-    }
-    static const std::string key = "{\"name\":";
-    size_t first = std::string::npos, at = 0;
-    while ((at = r.text.find(key, at)) != std::string::npos) {
-        const size_t end = json_object_end(r.text, at);
-        if (end == std::string::npos) break;
-        tqllm::Json j;
-        try { j = tqllm::parse_json(r.text.substr(at, end - at)); } catch (const std::exception &) { at = end; continue; }
-        const auto * name = j.get("name");
-        const auto * args = j.get("args");
-        if (!name || name->kind != tqllm::Json::String || !args || args->kind != tqllm::Json::Object) { at = end; continue; }
-        size_t start = at;
-        if (start >= name->str.size() && r.text.compare(start - name->str.size(), name->str.size(), name->str) == 0) start -= name->str.size();
-        if (first == std::string::npos) first = start;
-        ToolCall call;
-        call.name = name->str;
-        call.arguments = r.text.substr(at, end - at);
-        const auto ap = call.arguments.find("\"args\":");
-        call.arguments = call.arguments.substr(ap + 7, call.arguments.size() - ap - 8);
-        r.tool_calls.push_back(std::move(call));
-        at = end;
-    }
-    if (!r.tool_calls.empty()) {
-        r.text = trim(r.text.substr(0, first));
-        r.finish_reason = "tool_calls";
-    }
-}
-
 // The tokenizer normally drops the special DSML marker (token 128825), leaving
 // `< calls>`, `< invoke name="...">`, `< parameter name="..." string="...">`, `</ parameter>`, `</ invoke>`, `</ calls>`.
 inline bool dsml_attr(std::string_view tag, std::string_view attr, std::string & out) {
@@ -1316,17 +1267,19 @@ inline void extract_dsml_tool_calls(DecodeResult & r, ToolOpener opener) {
     static constexpr std::string_view kParClose0 = "</ parameter>";
     static constexpr std::string_view kParClose1 = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>";
 
-    const std::string_view env(r.text);
-    std::vector<ToolCall> calls;
-    size_t at = opener.invocation;
+    const std::string text = r.text;
+    const std::string_view env(text);
+    const bool cut = r.finish_reason == "length", ended = !cut && !r.at_stop_text;
+    size_t at = opener.invocation, call_at = at;
+    bool open = true;  // until the closing </ calls>, or the end of a reply that the model ended
+    bool closed = false;
     while ((at = env.find_first_not_of(" \t\r\n", at)) != std::string_view::npos) {
-        if (dsml_tag_size(env, at, kCallsClose0, kCallsClose1)) {
-            if (!calls.empty()) {
-                r.tool_calls = std::move(calls);
-                r.finish_reason = "tool_calls";
-            }
+        if (const size_t close_len = dsml_tag_size(env, at, kCallsClose0, kCallsClose1)) {
+            open = false, closed = true;
+            at += close_len;
             break;
         }
+        call_at = at;
         const size_t inv_len = dsml_tag_size(env, at, kDsmlInvoke0, kDsmlInvoke1);
         if (!inv_len) break;
         at += inv_len;
@@ -1360,12 +1313,42 @@ inline void extract_dsml_tool_calls(DecodeResult & r, ToolOpener opener) {
             if (!force_string && valid_json_text(value)) args += value;
             else jstr(args, value);
         }
-        if (!inv_close) break;
+        // Every parameter is closed and the model ended the reply: only the closing tag is missing.
+        if (!inv_close && (!ended || at != std::string_view::npos)) break;
         call.arguments = args + "}";
-        calls.push_back(std::move(call));
-        at += inv_close;
+        r.tool_calls.push_back(std::move(call));
+        if (inv_close) at += inv_close;
+        if (at == std::string_view::npos || env.find_first_not_of(" \t\r\n", at) == std::string_view::npos) {
+            open = false;  // the last call is complete
+            break;
+        }
     }
-    r.text = trim(r.text.substr(0, opener.at));
+    if ((cut || r.at_stop_text) && closed) {
+        if (const size_t p = dsml_cut_opener(env, at); p != std::string_view::npos) {
+            call_at = p;
+            open = true;
+        }
+    }
+    if (cut && !closed) r.tool_calls.clear(), open = true;  // the token limit cut the block: all of its calls or none
+    end_tool_calls(r, opener.at, open ? text.substr(call_at) : std::string(), open);
+}
+
+// The </function> that ends the call at `at` (npos: none), and whether its last parameter has no end. A </function> inside
+// a parameter's value is text: the parameter's own closing tag comes behind it, before the next call.
+inline std::pair<size_t, bool> qwen_call_end(const std::string & t, size_t at) {
+    static constexpr std::string_view kEnd = "</function>", kPar = "<parameter=", kParEnd = "</parameter>";
+    for (size_t p = at, end = t.find(kEnd, at);;) {
+        p = t.find(kPar, p);
+        if (p == std::string::npos || p > end) return {end, false};
+        const size_t close = t.find(kParEnd, p);
+        if (close == std::string::npos) return {end, true};
+        if (close > end) {
+            const size_t next = t.find("<function=", end);
+            if (next < close) return {end, true};
+            end = t.find(kEnd, close);
+        }
+        p = close + kParEnd.size();
+    }
 }
 
 inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std::set<std::string>> * string_params,
@@ -1381,14 +1364,31 @@ inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std
         return;
     }
     size_t at = first_fn;
-    while ((at = r.text.find("<function=", at)) != std::string::npos) {
-        const auto end = r.text.find("</function>", at);
+    const bool cut = r.finish_reason == "length" || r.at_stop_text;
+    std::string left;
+    bool open = false;
+    while (at < r.text.size()) {
+        const size_t next = r.text.find("<function=", at);
+        if (next == std::string::npos) break;
+        at = next;
+        const auto [end, unclosed] = qwen_call_end(r.text, at);
+        // half a call: a parameter that nothing ends, or cut by the token limit or the client's stop text
+        // (then the last </function> may be text as well)
+        const bool last = end == std::string::npos || r.text.find("<function=", end) == std::string::npos;
+        if ((cut && last && (unclosed || end == std::string::npos)) || (unclosed && end == std::string::npos)) {
+            left += r.text.substr(at);
+            open = true;
+            break;
+        }
         const std::string block = r.text.substr(at, end == std::string::npos ? std::string::npos : end - at);
         at = end == std::string::npos ? r.text.size() : end + 11;
         const auto fe = block.find('>');
-        if (fe == std::string::npos) continue;
         ToolCall call;
-        call.name = trim(block.substr(10, fe - 10));
+        if (fe != std::string::npos) call.name = trim(block.substr(10, fe - 10));
+        if (call.name.empty()) {
+            left += block + (end == std::string::npos ? "" : "</function>");
+            continue;
+        }
         std::string args = "{";
         size_t p = fe;
         while ((p = block.find("<parameter=", p)) != std::string::npos) {
@@ -1409,10 +1409,13 @@ inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std
         call.arguments = args + "}";
         r.tool_calls.push_back(std::move(call));
     }
-    if (!r.tool_calls.empty()) {
-        r.text = trim(r.text.substr(0, opener.at));
-        r.finish_reason = "tool_calls";
+    if (cut && !open && !r.tool_calls.empty() && at < r.text.size()) {
+        if (const size_t p = qwen_cut_opener(r.text, at); p != std::string::npos) {
+            left += r.text.substr(p);
+            open = true;
+        }
     }
+    end_tool_calls(r, opener.at, left, open);
 }
 
 inline void usage_timings(std::string & out, const DecodeResult & result);
@@ -1536,7 +1539,7 @@ public:
         plain_.return_token_ids = true;  // the reference detects thinking after finish() filters ignored EOS tokens
         for (const auto & st : req.stop) hold_ = std::max(hold_, st.empty() ? size_t(0) : st.size() - 1);
         end_id_ = answer_end_id(tok_, req);
-        thinking_ = req.thinking;
+        thinking_ = prompt_opened_thinking(req);
         muse_channels_ = serve_options().muse_channels;
         if (muse_channels_) {
             mc_start_id_ = tok_.special_id("<|start|>");
@@ -1582,7 +1585,7 @@ public:
             if (req_.tools && tool_calls_id_ >= 0) {
                 std::vector<uint32_t> vis; vis.reserve(prefix.size());
                 for (uint32_t id : prefix) { if (!tok_.is_eog(id)) vis.push_back(id); else if (!plain_.ignore_eos) break; }
-                strip_mistral_tool_prefix(vis, tool_calls_id_, think_id_, plain_.thinking || (plain_.continuation != 2 && opens_thinking(tok_, vis)));
+                strip_mistral_tool_prefix(vis, tool_calls_id_, think_id_, prompt_opened_thinking(plain_) || (plain_.continuation != 2 && opens_thinking(tok_, vis)));
                 prefix = std::move(vis);
             }
             finish(tok_, plain_, prefix, r);
@@ -1895,6 +1898,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
         attach_and_release_prompt_images(model, images);
         slot_started = true;
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
+        result.cached_tokens = std::min<uint32_t>(model.prompt_reused(result.cached_tokens), result.prompt_tokens);
     } catch (const tqllm::PrefillCancelled &) {
         finish_cancelled(&model, req, result, true);
         return result;

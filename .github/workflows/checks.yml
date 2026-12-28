@@ -38,7 +38,7 @@ jobs:
       - name: tools/lint.sh
         run: tools/lint.sh
       - name: The checkers catch what they claim to
-        run: python3 -m unittest tests/test_check_tree.py tests/test_check_build_budget.py -v
+        run: python3 -m unittest tests/test_check_tree.py tests/test_check_build_budget.py tests/test_kernel_diff.py tests/test_kernel_tests.py -v
 
   cpu:
     name: cpu build and tests

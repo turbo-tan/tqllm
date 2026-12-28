@@ -1,4 +1,5 @@
 #include "vision_kernels.cuh"
+#include "common_kernels.cuh"
 
 #include "common.cuh"
 #include "device_caps.hpp"
@@ -165,17 +166,6 @@ __global__ void swiglu_k(const float * gate, const float * up, float * out, int6
     if (i >= n) return;
     const float g = gate[i];
     out[i] = (g / (1.f + expf(-g))) * up[i];
-}
-
-__global__ void add_k(float * y, const float * x, int64_t n) {
-    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) y[i] += x[i];
-}
-
-template <class T>
-__global__ void f32_to_16_k(const float * x, T * y, int64_t n) {
-    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = vis_from_f32<T>(x[i]);
 }
 
 template <class T>
@@ -670,14 +660,12 @@ void vis_swiglu(const float * gate, const float * up, float * out, int64_t n, cu
     if (n <= 0) return;
     swiglu_k<<<blocks(n), 256, 0, s>>>(gate, up, out, n);
 }
-void vis_add(float * y, const float * x, int64_t n, cudaStream_t s) { add_k<<<blocks(n), 256, 0, s>>>(y, x, n); }
+void vis_add(float * y, const float * x, int64_t n, cudaStream_t s) { tqllm_cuda::common::add(y, x, n, s); }
 void vis_f32_to_h(const float * x, __half * y, int64_t n, cudaStream_t s) {
-    if (n <= 0) return;
-    f32_to_16_k<<<blocks(n), 256, 0, s>>>(x, y, n);
+    tqllm_cuda::common::f32_to_half(x, y, n, s);
 }
 void vis_f32_to_bf16(const float * x, __nv_bfloat16 * y, int64_t n, cudaStream_t s) {
-    if (n <= 0) return;
-    f32_to_16_k<<<blocks(n), 256, 0, s>>>(x, y, n);
+    tqllm_cuda::common::f32_to_bf16(x, y, n, s);
 }
 void vis_rope(float * qkv, const int * pos, int n, int heads, int hd, int ld, float base, cudaStream_t s) {
     rope_k<<<n, 256, 0, s>>>(qkv, pos, heads, hd, ld, base);

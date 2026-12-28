@@ -1,7 +1,7 @@
 #pragma once
 // QSA (sparse attention with a trained indexer) for Muse Glimmer's 13 global layers, on the shared component in
-// src/formats/kv: qsa_select.cuh selects, qsa_gather_rows copies the picked K/V rows, and Muse's own decode attention
-// (muse_kernels.cuh) reads the compact copy, in whatever K/V format the cache has. Opt-in: --qsa-from N.
+// src/formats/kv: qsa_select.cuh selects the picked KV positions, and Muse's own decode attention (muse_kernels.cuh)
+// reads the picked positions directly from the KV cache in whatever format the cache has (no K/V gather copy). Opt-in: --qsa-from N.
 // The prompt is read with dense attention; decode and verify rows that see at least N keys (and more than the budget)
 // attend to the indexer's picks. Approximate: the text can differ from dense attention.
 // Draft trees: a node's candidates are the committed keys and its own ancestors, and its keys join the indexer only when it
@@ -33,14 +33,14 @@ struct MuseQsaRule {
 };
 
 // VRAM of the indexers beside the model file, for the memory plan: per global layer the normalized block keys of the whole
-// context and the raw-key ring; once the RoPE table, the picked K/V rows of a verify block and the selection scratch.
-// row_bytes: bytes per position of the K and V planes of a layer. The projection weights count with the model file.
-inline uint64_t muse_qsa_plan_bytes(uint32_t global_layers, uint64_t context, uint64_t row_bytes, int verify_rows, int width) {
+// context and the raw-key ring; once the RoPE table and the selection scratch (no gathered K/V copy). The projection weights
+// count with the model file.
+inline uint64_t muse_qsa_plan_bytes(uint32_t global_layers, uint64_t context, int verify_rows, int width) {
     constexpr uint64_t kKey = 128 * sizeof(float), kRing = 4096 + 512 + 64;
     const uint64_t blocks = context / MuseQsaRule::kRatio;
     const uint64_t per_layer = blocks * kKey + kRing * kKey * 5 / 4;
     const uint64_t rope = (context + 1024) * 32 * 2 * sizeof(float);
-    return global_layers * per_layer + rope + uint64_t(verify_rows) * (uint64_t(width) * row_bytes + blocks * 4) + (16ull << 20);
+    return global_layers * per_layer + rope + uint64_t(verify_rows) * (blocks * 4 + uint64_t(width) * 5) + (16ull << 20);
 }
 
 // Tests: from >= 0 replaces the engine's rule from the next step on.

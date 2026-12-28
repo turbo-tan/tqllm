@@ -69,10 +69,15 @@ Long forms of short options: `-ctk` / `--cache-type-k`, `-ctv` / `--cache-type-v
 
 Environment variables (`TQLLM_*`, `TQFN_*`) are listed with their defaults and status in [FLAGS.md](../FLAGS.md).
 
-### Exact and speed (`--exact on|off`)
+### Exact and speed (`--exact on|off|strict`)
 
-`--exact on` (default) runs every step at the reference precision: FP16 / BF16 activations and KV, no int8 / FP8 GEMMs,
-no CPU-served experts. Greedy output is then the same from build to build. `--exact off` lets each engine use its
+`--exact on` (default) runs every step at the reference precision: FP16 / BF16 activations and KV (FITQ files use int8
+activations by format design), no int8 / FP8 prefill GEMMs,
+no CPU-served experts. Greedy output is then the same from build to build. `--exact strict` enforces the same reference
+precision as `--exact on`, but refuses instead of warning whenever an engine has no exact path, a conflicting
+approximate option or environment variable is passed, or the memory fit would force a lossy KV codec, prefill split or
+shorter context (on Metal, where KV format is planned per request, a memory-forced non-BF16 KV is refused per request
+rather than at load; on Flash-Next / Qwen4 SM12x, default-on MXFP8 prefill/head GEMMs are turned off automatically). `--exact off` lets each engine use its
 measured approximations (the middle column below): faster, with a small, measured change in the output. Published speed
 numbers say which one they ran. With the prompt cache (on by default for Flash-Next where memory fits) a chat prompt's
 prefill is split at every message start from position 1024 (turn chunks), on a cold read too, so a long multi-message
@@ -101,16 +106,21 @@ greedy tokens on the BF16 head; 4 also takes them from the 4-bit head (the preci
 faster decode, larger KLD. Each published number names the setting.
 
 If memory forces a smaller KV cache with `--exact on`, the server says so on stderr and in `/health`
-("exact on: ..."). An approximation asked for explicitly with `--exact on` (the last column) is a conflict: the server
-prints one `WARN --exact on with ...` line per option, runs the asked option, and `/health` shows
-"exact on, overridden by: ...".
+("exact on: ..."). An approximation asked for explicitly with `--exact on` (the last column, plus `--kv-compact`,
+`--qsa-from N` on non-native-QSA models, `--turn-chunks fast`, `--draft-history on`, `--gdn-state f16`, `--dense-quant`,
+and inexact `--plugin` patches) is a conflict: under `--exact on` the server prints one `WARN --exact on with ...` line
+per option, runs the asked option, and `/health` shows "exact on, overridden by: ...". Under `--exact strict`, any of
+these conflicts or memory-forced lossy fit changes aborts startup with an error listing every conflict (on Metal,
+memory-forced non-BF16 KV is refused per request, while `qwen35-mlx` QSA is refused at load from its effective threshold
+unless `--qsa-from off` is passed).
 
-| Engine | What `--exact off` changes | `--exact on`, and its conflicts |
+| Engine | What `--exact off` changes | `--exact on` / `--exact strict` conflicts |
 |---|---|---|
-| Qwen3.8 27B, CUDA | int8 prefill GEMMs on RTX 30 / 40 / 50, FP8 on GB10 | FP16 prefill; conflicts: `--prefill-int8 on`, `--prefill-fp8 on`, a lossy `-ctk` / `-ctv` / `--kv` |
-| Flash-Next (.tqfn), CUDA | the CPU miss pool (`TQFN_CPU_MISS`) and route-tail skip: each token's experts of rank 8 and lower (one card) or rank 10 (`--split layer`) get weight 0 in decode / verify blocks (per token, resident or not: the text is deterministic and independent of the draft count), and prefill blocks of 256+ rows accumulate the dense FP16 GEMMs in fp16 | no CPU miss pool, no tail skip; conflicts: `TQFN_CPU_MISS`, `TQFN_PREFILL_INT8`, `TQFN_DENSE_INT8` |
-| Qwen3.8 27B, Metal | int8 KV from 32K keys, int8-query verify attention (KL 0.003-0.010 vs `--exact on` at 32K-128K) | BF16 KV while it fits; when memory forces int8 KV (one `WARN`), the int8-query attention, whose rows equal their single-row calls bit for bit, so greedy spec output still equals plain decoding |
-| MiniMax, GLM | (their only path) | no exact path yet: they run their approximate path with a WARN |
+| Qwen3.8 27B, CUDA | int8 prefill GEMMs on RTX 30 / 40 / 50, FP8 on GB10 | FP16 prefill; conflicts: `--prefill-int8 on`, `--prefill-fp8 on`, a lossy `-ctk` / `-ctv` / `--kv`, `--kv-compact`, `--qsa-from N`, `--gdn-state f16` |
+| Flash-Next (`.tqfn` / `qwen4exp`), CUDA | the CPU miss pool (`TQFN_CPU_MISS`) and route-tail skip: each token's experts of rank 8 and lower (one card) or rank 10 (`--split layer`) get weight 0 in decode / verify blocks (per token, resident or not: the text is deterministic and independent of the draft count), and prefill blocks of 256+ rows accumulate the dense FP16 GEMMs in fp16 | no CPU miss pool, no tail skip; `--exact strict` keeps BF16 KV and turns SM12x MXFP8 prefill/head GEMMs off (FITQ files still use their format's native int8 activations); `--qsa-from N` is denser than Qwen4's native 2,048-key threshold so it is not a conflict; conflicts: `TQFN_CPU_MISS`, `TQFN_PREFILL_INT8`, `TQFN_PREFILL_MXFP8`, `TQFN_DENSE_INT8`, lossy `TQFN_KV`, `--turn-chunks fast`, `--draft-history on`, a lossy KV format |
+| Qwen3.8 27B / Qwen4, Metal | int8 KV from 32K keys, int8-query verify attention (KL 0.003-0.010 vs `--exact on` at 32K-128K) | BF16 KV while it fits; when memory forces int8 KV for a request, `--exact on` logs one `WARN` while `--exact strict` refuses that request (`TQLLM_DEBUG=q4_kv_int8` is refused at load). On `qwen35-mlx` with QSA indexers, `--exact strict` refuses at load when `context >=` the effective QSA threshold unless `--qsa-from off` is passed; on `qwen4-mlx` QSA is native so `--qsa-from N` is not a conflict |
+| Muse-Glimmer-1.5, CUDA | `Int8Gemm` prefill (`n >= 17` on `sm_80/86/89/120`), `Fp8Gemm` MXFP8 prefill (`n >= 256`, `NVF4` W4A16 on `sm_120+`), `NVF4` W4A16 dynamic E2M1 activation quantization (`n >= 256`), fused `m.fmt->gemm()` (`mma_f16acc_k16r` / `mma_f16h` on `TQT`/`TQT3`/`TQ4`/`TQV`/`TQ3_4S`), lossy TP=2 sysmem BFP10/BFP15x8 allreduce staging (`FQ4`), and silent auto Q4-g32 global KV downgrade when per-GPU VRAM < 48 GiB or lacks VMM and per-GPU global KV > 4 GiB | disables those four prefill paths (uses `dequant_h` + `cublasGemmEx` `CUBLAS_COMPUTE_32F` with `CUDA_R_32F` output converted directly to BF16, keeping checkpoint-native `FQ4` W4A8 and MMA-supported `NVF4` `layout==1` W4A4 kernels) and disables lossy TP=2 sysmem BFP10/BFP15x8 staging (uses lossless-for-BF16 staging after rounding each rank's partial `o`/`ffn_down` output FP32 -> BF16); `--prefill-int8` and `--prefill-fp8` (`on`/`off`, omitted = auto) override those two paths directly; `--exact on` warns if memory forces auto Q4-g32 global KV, `--exact strict` refuses it; conflicts: `--prefill-int8 on`, `--prefill-fp8 on`, lossy `-ctk` / `-ctv` / `--kv`, `--qsa-from N`. Residual: FP16 `dequant_h` / `prep_input` inputs to `cublasGemmEx`, FP32->BF16 partial-output rounding before cross-rank summation on non-P2P TP=2 `FQ4`, `__expf` / BF16 `P` rounding in FlashAttention, `rsqrtf` in RMSNorm, and `muse_tp.cpp` not forwarding `all_rows` as `exact_verify` |
+| MiniMax, GLM, DeepSeek-V4.1, NemoChonk, Muse (Metal), Vulkan engines | (no exact path yet) | `--exact on` runs the engine's path with a WARN; `--exact strict` refuses to load |
 
 QSA sparse attention, Qwen4-35B-A3B (its own indexers, part of the model): on CUDA a step attends the indexer's picks
 past 2,048 keys unless `--qsa-from N` raises that point (for example `--qsa-from 49152`; an N above the context keeps
@@ -250,6 +260,8 @@ readout). Only the first generated token carries logprobs (a `max_tokens: 1` sco
 | `--dense-quant off\|q8_0\|fp8\|nvfp4\|auto` | off | NemoChonk CUDA: opt-in load-time quantization of non-sensitive BF16/F16 dense projections (`Q8E`, `MXFP8`, `NVF4`/`NVF4T`) while keeping router gates (`ffn_gate_inp`) and DeltaNet/indexer gates (`ssm_alpha`, `ssm_beta`, `idx_attn_k`, `idx_proj`) unquantized; `auto` selects `q8_0` on Ampere, `fp8` on Blackwell when resident, and `nvfp4` on tight-VRAM Blackwell |
 | `--prefill-fp8 on\|off` | off | FP8 prefill GEMMs (sm_89+): about +40 % prefill on GB10 but KLD ~0.01 vs FP16 prefill, so opt-in; slower on 16 GB cards |
 | `--prefill-int8 on\|off` | on for RTX 30 / 40 / 50 | int8 prefill GEMMs (RTX 50: +11-13 % prefill on a 5060 Ti; RTX 40 by analogy). IQ4_XS GGUF weights go straight to int8; plain-basis weights (llama.cpp GGUFs) get SmoothQuant column scales, which keep the KLD at the FP16 prefill's (RTX 3090, Qwen3.8-27B IQ4_XS: prefill +20-25 % over FP16, +5-7 % over int8 before) |
+| `--nemochonk-chunk N` | 0 (auto) | NemoChonk prefill chunk / activation scratch rows (`0`: engine default `512` when `hidden > 4096`, `1024` otherwise; override `32..8192`, clamped so `chunk * top_k <= 65535`) |
+| `--nemochonk-super-max N` | 0 (auto) | NemoChonk layer-outer super-window cap in tokens (`0`: engine default `32768`; override `64..131072`; CPU-lane Pass-B offload stays capped at `32768`) |
 
 ### Memory fit: what it does and how to override it
 

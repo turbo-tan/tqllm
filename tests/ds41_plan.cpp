@@ -1662,7 +1662,96 @@ void test_coexec_partitioners() {
               "f32_mv_splits: insufficient partial_cap (<2*rows) falls back to unsplit");
         check(tqllm::ds41_f32_mv_splits(24, 1024, 1, 82, 24u * 5u) == 5,
               "f32_mv_splits: clamps split count to partial_cap / out_rows");
+
+        // 13) HostExpertTier reader & multi-part O_DIRECT striping policy (ds41_host_tier_part_plan).
+        {
+            const auto p_nvme = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/32, /*local_ranks=*/2, true, true);
+            check(p_nvme.readers == 12 && p_nvme.per_proj_parts == 4 && p_nvme.n_parts == 12,
+                  "host_tier_part_plan: O_DIRECT + read_slice_part enables 12 readers and 4x3=12 parts");
+            const auto p_8c2g = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/8, /*local_ranks=*/2, true, true);
+            check(p_8c2g.readers == 8 && p_8c2g.per_proj_parts == 4 && p_8c2g.n_parts == 12,
+                  "host_tier_part_plan: striped O_DIRECT bounds readers by hw_conc rather than hw_conc / local_ranks");
+            const auto p_4c = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/4, /*local_ranks=*/2, true, true);
+            check(p_4c.readers == 4 && p_4c.per_proj_parts == 4 && p_4c.n_parts == 12,
+                  "host_tier_part_plan: 4-thread striped O_DIRECT host still stripes 4 parts per projection");
+            const auto p_3c = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/3, /*local_ranks=*/1, true, true);
+            check(p_3c.readers == 3 && p_3c.per_proj_parts == 1 && p_3c.n_parts == 3,
+                  "host_tier_part_plan: <=3 readers keep 1 part per projection (3 parts total)");
+            const auto p_gguf = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/16, /*local_ranks=*/2, true, false);
+            check(p_gguf.readers == 8 && p_gguf.per_proj_parts == 1 && p_gguf.n_parts == 3,
+                  "host_tier_part_plan: without read_slice_part divides readers by local_ranks and keeps 3 parts");
+            const auto p_gguf_cap = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/32, /*local_ranks=*/2, true, false);
+            check(p_gguf_cap.readers == 12 && p_gguf_cap.per_proj_parts == 1 && p_gguf_cap.n_parts == 3,
+                  "host_tier_part_plan: without read_slice_part clamps hw_conc / local_ranks to 12");
+            const auto p_nodirect = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/16, /*local_ranks=*/2, false, true);
+            check(p_nodirect.readers == 8 && p_nodirect.per_proj_parts == 1 && p_nodirect.n_parts == 3,
+                  "host_tier_part_plan: non-O_DIRECT divides readers by local_ranks and keeps 3 parts");
+            const auto p_nodirect_hi = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/32, /*local_ranks=*/2, false, false);
+            check(p_nodirect_hi.readers == 12 && p_nodirect_hi.per_proj_parts == 1 && p_nodirect_hi.n_parts == 3,
+                  "host_tier_part_plan: non-O_DIRECT clamps hw_conc / local_ranks to 12");
+            const auto p_nodirect_lo = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/1, /*local_ranks=*/2, false, false);
+            check(p_nodirect_lo.readers == 1 && p_nodirect_lo.per_proj_parts == 1 && p_nodirect_lo.n_parts == 3,
+                  "host_tier_part_plan: non-O_DIRECT floors hw_conc / local_ranks == 0 to 1 reader");
+            const auto p_zero_off = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/0, /*local_ranks=*/0, false, true);
+            check(p_zero_off.readers == 1 && p_zero_off.per_proj_parts == 1 && p_zero_off.n_parts == 3,
+                  "host_tier_part_plan: non-positive hw_conc/local_ranks clamp safely to 1 reader (!direct_io)");
+            const auto p_zero_on = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/-4, /*local_ranks=*/-2, true, true);
+            check(p_zero_on.readers == 1 && p_zero_on.per_proj_parts == 1 && p_zero_on.n_parts == 3,
+                  "host_tier_part_plan: non-positive hw_conc/local_ranks clamp safely to 1 reader (direct_io)");
+        }
     }
+}
+
+void test_determinism_planners() {
+    using tqllm::ds41_plan_pipe_waves;
+    using tqllm::ds41_plan_super_admit_cap;
+    using tqllm::ds41_super_admit_rem_gpu_ms;
+    using tqllm::ds41_super_admit_trigger_wi;
+
+    check(ds41_plan_pipe_waves(0, 0).empty(), "pipe_waves: empty");
+    check(ds41_plan_pipe_waves(0, 3) == std::vector<uint8_t>({0, 0, 0}), "pipe_waves: ram only");
+    check(ds41_plan_pipe_waves(2, 0) == std::vector<uint8_t>({1, 1}), "pipe_waves: nvme only");
+    check(ds41_plan_pipe_waves(4, 4) == std::vector<uint8_t>({0, 1, 0, 1, 0, 1, 0, 1}), "pipe_waves: 1:1");
+    check(ds41_plan_pipe_waves(4, 2) == std::vector<uint8_t>({0, 1, 0, 1, 1, 1}), "pipe_waves: fewer ram than nvme");
+    check(ds41_plan_pipe_waves(4, 13) ==
+              std::vector<uint8_t>({0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1}),
+          "pipe_waves: spreads extra ram evenly ahead of nvme waves");
+
+    for (size_t n_nvme = 0; n_nvme <= 8; ++n_nvme) {
+        for (size_t n_scr = 0; n_scr <= 20; ++n_scr) {
+            const auto plan = ds41_plan_pipe_waves(n_nvme, n_scr);
+            const auto repeat = ds41_plan_pipe_waves(n_nvme, n_scr);
+            size_t cnt_nvme = 0, cnt_scr = 0;
+            for (uint8_t v : plan) {
+                if (v == 1u) ++cnt_nvme;
+                else if (v == 0u) ++cnt_scr;
+            }
+            check(plan == repeat && plan.size() == n_nvme + n_scr && cnt_nvme == n_nvme && cnt_scr == n_scr,
+                  "pipe_waves: exact counts and deterministic repeat");
+        }
+    }
+
+    const double ms_shared = ds41_super_admit_rem_gpu_ms(8192, 4096, true);
+    const double ms_nosh = ds41_super_admit_rem_gpu_ms(8192, 4096, false);
+    check(std::fabs(ms_shared - (0.008 * 4096.0 + 0.0007 * 8192.0)) < 1e-12,
+          "super_admit_rem_gpu_ms: fixed structural estimate with shared expert");
+    check(std::fabs(ms_nosh - (0.008 * 4096.0)) < 1e-12,
+          "super_admit_rem_gpu_ms: fixed structural estimate without shared expert");
+    check(ds41_super_admit_rem_gpu_ms(100, 200, false) == 0.0 &&
+              ds41_super_admit_rem_gpu_ms(0, 0, true) == 0.0 &&
+              ds41_super_admit_rem_gpu_ms(-5, -1, true) == 0.0 &&
+              ds41_super_admit_rem_gpu_ms(std::numeric_limits<int>::min(), std::numeric_limits<int>::max(), false) ==
+                  0.0,
+          "super_admit_rem_gpu_ms: clamps non-positive remainders without signed underflow");
+    check(ds41_plan_super_admit_cap(200, ms_shared, 3.5, size_t(20) * 1000 * 1000, 1) == 5u,
+          "super_admit_rem_gpu_ms: composes cleanly with ds41_plan_super_admit_cap");
+
+    check(ds41_super_admit_trigger_wi(0, 2) == 1 && ds41_super_admit_trigger_wi(0, 6) == 1 &&
+              ds41_super_admit_trigger_wi(2, 4) == 3 && ds41_super_admit_trigger_wi(1, 2) == -1 &&
+              ds41_super_admit_trigger_wi(-1, 4) == -1 && ds41_super_admit_trigger_wi(0, 1) == -1 &&
+              ds41_super_admit_trigger_wi(std::numeric_limits<int>::max(), 4) == -1 &&
+              ds41_super_admit_trigger_wi(0, std::numeric_limits<int>::min()) == -1,
+          "super_admit_trigger_wi: deterministic sub-window trigger without signed overflow");
 }
 
 }  // namespace
@@ -1678,6 +1767,7 @@ int main() {
     test_slot_weights();
     test_adaptive_heat_policy();
     test_coexec_partitioners();
+    test_determinism_planners();
     if (failures) return 1;
     std::puts("ds41_plan: ok");
     return 0;

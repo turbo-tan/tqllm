@@ -1,4 +1,6 @@
 #include "kv_store.hpp"
+#include "device_free.hpp"
+#include "pinned_host.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -73,7 +75,7 @@ void KvPool::stage_alloc() {
             }
             void * h = n > d ? mem_.host_alloc(size_t(n - d) * gr) : nullptr;
             st_.host.push_back(h);
-            if (n > d && !h) throw std::runtime_error("out of memory (KV host copy)");
+            if (n > d && !h) throw std::runtime_error(pin_refused_text(size_t(n - d) * gr, is_wsl()));
             dev_.host_bytes += size_t(n - d) * gr;
         }
     for (int p = 0; p < 2; ++p)
@@ -205,7 +207,7 @@ void KvPool::alloc(Arena & a, KvTier t, int64_t pages) {
             }
             if (!a.split) {
                 void * p = t == KvTier::host ? mem_.host_alloc(pb * size_t(pages)) : mem_.device_alloc(pb * size_t(pages));
-                if (!p) throw std::runtime_error("out of memory");
+                if (!p) throw std::runtime_error(t == KvTier::host ? pin_refused_text(pb * size_t(pages), is_wsl()) : "out of memory");
                 a.base.push_back(p);
                 a.stride.push_back(pb);
                 (t == KvTier::host ? a.host_bytes : a.dev_bytes) += pb * size_t(pages);

@@ -61,35 +61,7 @@ inline void cb(cublasStatus_t e) {
     }
 }
 
-struct Buf {
-    void * p = nullptr;
-    size_t n = 0;
-    Buf() = default;
-    explicit Buf(size_t bytes) : n(bytes) {
-        if (bytes) {
-            ck(tqllm_cuda::dev_malloc(&p, bytes));
-        }
-    }
-    ~Buf() {
-        if (p) {
-            tqllm_cuda::dev_free(p);
-        }
-    }
-    Buf(Buf && o) noexcept : p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)) {}
-    Buf & operator=(Buf && o) noexcept {
-        if (this != &o) {
-            if (p) {
-                tqllm_cuda::dev_free(p);
-            }
-            p = std::exchange(o.p, nullptr);
-            n = std::exchange(o.n, 0);
-        }
-        return *this;
-    }
-    Buf(const Buf &) = delete;
-    Buf & operator=(const Buf &) = delete;
-    template <class T> T * as() const { return static_cast<T *>(p); }
-};
+using Buf = tqllm_cuda::DevBuf;
 
 struct LayerWeights {
     Mat qkvg;
@@ -199,6 +171,11 @@ struct MuseEngine final : Engine, MemoryLoans {
     std::string kv_format_opt_;
     int k_bits_ = 16;
     int v_bits_ = 16;
+    bool exact_ = true;
+    bool exact_strict_ = false;
+    int prefill_int8_ = -1;
+    int prefill_fp8_ = -1;
+    MuseExactPolicy exact_policy_{};
     size_t kv_total_bytes_ = 0;
     size_t kv_planned_bytes_ = 0;
 
@@ -253,6 +230,7 @@ struct MuseEngine final : Engine, MemoryLoans {
     uint32_t * h_tp_dfl_i1_ = nullptr;
     bool host_stage_busy_ = false;
     std::string kernels_tag_;
+    int64_t reused_ = -1;  // prompt_reused()
     int continuation_ = 0;
     bool prompt_cache_ = false;
     struct Gen {
@@ -345,7 +323,6 @@ struct MuseEngine final : Engine, MemoryLoans {
     uint32_t qsa_sparse_ = 0;  // the sparse rows of the step being run, a bit each
     void qsa_open(const GgufFile & f, int from);
     void qsa_buffers(int budget);
-    std::pair<size_t, size_t> qsa_row_bytes(int bits) const;
     uint32_t qsa_begin(uint32_t pos, int n);
     void qsa_end(uint32_t pos, int n);
     void qsa_accept(const int * path, int m);
@@ -367,12 +344,16 @@ struct MuseEngine final : Engine, MemoryLoans {
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
-               int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0);
+               int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0,
+               bool exact = true, bool exact_strict = false,
+               int prefill_int8 = -1, int prefill_fp8 = -1);
     MuseEngine(const GgufFile & f, const std::string & tokpath, uint32_t ctx,
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
-               int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0);
+               int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0,
+               bool exact = true, bool exact_strict = false,
+               int prefill_int8 = -1, int prefill_fp8 = -1);
     ~MuseEngine() override;
 
     void init_from_gguf(const GgufFile & f, const std::string & draft = {});
@@ -459,7 +440,6 @@ struct MuseEngine final : Engine, MemoryLoans {
     int slots() const override { return slots_; }
     bool has_drafter() const override { return drafter_ != nullptr; }
     bool incremental() const override { return true; }
-    bool has_chunked_prefill() const override { return slots_ == 1; }
     void select_slot(int s) override;
     void set_ignore_eos(bool on) override { sl().ignore_eos = on; }
     void set_tree(bool on);
@@ -473,6 +453,7 @@ struct MuseEngine final : Engine, MemoryLoans {
     void set_sampling(float t, float top_p, int top_k, uint64_t seed, float presence) override;
     void set_penalties(float repeat, float frequency) override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p) const override;
+    int64_t prompt_reused() const override { return reused_; }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) const override;
     using Engine::share_kept;
     bool share_kept(const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) override;
@@ -509,6 +490,8 @@ std::unique_ptr<muse_detail::MuseEngine> make_muse_engine_gguf(const GgufFile & 
                                               const std::string & draft = {}, const std::string & kv_format = {},
                                               bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                                               const std::vector<int> & device_override = {}, bool split_tp = false,
-                                              int slots = 1, int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0);
+                                              int slots = 1, int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0,
+                                              bool exact = true, bool exact_strict = false,
+                                              int prefill_int8 = -1, int prefill_fp8 = -1);
 
 }  // namespace tqllm

@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -50,6 +52,7 @@ struct PrefillSizingPolicy {
 struct PrefillTuning {
     int chunk = 8192, sub = 2048, stage = 192;
     size_t arena_bytes = 0, dense_cache_bytes = 0;  // --prefill-arena-mb, --dense-cache-mb
+    size_t fp8_gemm_bytes = 0;                      // admitted MXFP8 prefill GEMM buffers
     size_t workspace_bytes = size_t(1024) << 20;    // attention / GDN / QSA scratch the kernels allocate on first use
     size_t mtp_bank_bytes = 0;                      // the MTP layer's expert bank, built in the catch-up after the trunk
     size_t context_bytes = 0;                       // prefill_context_bytes(): the attention state the request allocates at first use
@@ -59,8 +62,8 @@ struct PrefillTuning {
 
 // Device bytes of one prefill chunk of n tokens (the per-chunk buffers of DecodeModel::prefill_layer and its staging).
 struct PrefillChunkBytes {
-    size_t tokens = 0, activations = 0, expert_io = 0, staging = 0, residual = 0, arena = 0, dense_cache = 0, workspace = 0;
-    size_t total() const { return activations + expert_io + staging + residual + arena + dense_cache + workspace; }
+    size_t tokens = 0, activations = 0, expert_io = 0, staging = 0, residual = 0, arena = 0, dense_cache = 0, fp8_gemm = 0, workspace = 0;
+    size_t total() const { return activations + expert_io + staging + residual + arena + dense_cache + fp8_gemm + workspace; }
 };
 
 inline size_t align256(size_t b) { return (b + 255) / 256 * 256; }
@@ -110,6 +113,56 @@ inline bool hc_row_scales_only(int tokens, bool down_bf16, bool inject_bf16) { r
 inline bool hc_row_scales_h(int tokens, bool mixers_have_fp16_copies, bool gpu_projections) {
     return tokens > 64 && mixers_have_fp16_copies && gpu_projections;
 }
+// Fast copies of the output head are extra memory: only when they and their build scratch fit beside what the plan keeps free for the
+// context, the caches and the drafter. keep 0: no plan was made, no copies. A request may keep more free than the load did: the larger counts.
+inline size_t head_copy_keep(size_t load_keep, size_t request_keep) { return std::max(load_keep, request_keep); }
+inline bool head_copies_fit(size_t free, size_t keep, size_t copies, size_t scratch) {
+    return keep > 0 && free > keep && free - keep >= copies + scratch;
+}
+// Their build works on kHeadBuildRows rows at a time (a multiple of 16, the tiled layout's row group). Temporary beside the copies: a
+// block's quantised rows (q_row bytes each), its int8 codes and scales, and the tiling's second copy of the block (at most 4 bits a weight).
+constexpr int kHeadBuildRows = 32768;
+inline size_t head_build_scratch(size_t rows, size_t hidden, size_t q_row) {
+    return std::min(rows, size_t(kHeadBuildRows)) * (q_row + hidden + hidden / 8 + hidden / 2);
+}
+// Whether the greedy token may come from 16 candidates of a 3 or 4 bit copy, scored again on the file's own weights. The right token can
+// stand outside the 16, so with --exact on a Q5_K head always runs whole. (Q6_K heads use the copy in both modes, as before.)
+inline bool head_shortlist_ok(bool q5, bool exact) { return !(q5 && exact); }
+// Which copies of the head to build. choose: the 3-bit one the greedy token is picked from. whole / shortlist: 4-bit, for the DFlash2 drafts,
+// which are checked and so cannot change the text: only the one they read (the shortlist's when there is a draft vocabulary).
+struct HeadCopies { bool choose, whole, shortlist; };
+inline HeadCopies head_copies(bool q5, bool exact, bool drafts, bool draft_vocab) {
+    return {head_shortlist_ok(q5, exact), drafts && !draft_vocab, drafts && draft_vocab};
+}
+// The copy the greedy token is picked from without a drafter: the 3-bit one, or the 4-bit one (TQFN_VERIFY_HEAD=u4h, about three times as large).
+inline HeadCopies verify_head_copy(bool q5, bool exact, bool k3) {
+    const bool pick = head_shortlist_ok(q5, exact);
+    return {pick && k3, pick && !k3, false};
+}
+// least / most: the smallest and the largest of the ranks' copies (0 none, 1 the 4-bit one, 2 the 3-bit one)
+inline bool head_choice_agreed(int least, int most) { return least == most; }
+// A head copy that finds no room is left out (the head then runs from the file's own weights); any other error stays an error.
+// clear: takes back the device's pending error, so that the next check does not trip over it.
+template<class F, class C> auto head_copy_or_none(F build, C clear) -> decltype(build()) {
+    try { return build(); }
+    catch (const std::runtime_error & e) {
+        if (!std::strstr(e.what(), "out of memory")) throw;
+        clear();
+        std::fprintf(stderr, "tqllm: no room for a fast copy of the output head: %s\n", e.what());
+        return nullptr;
+    }
+}
+// Whether down and inject rows of two tensors may run as one matrix with the bits of the two launches: decode blocks below --dense-min
+// (from there on a dense GEMM takes them, and its sums may depend on the matrix's shape). one_row_apart: this card picks another
+// kernel for one row of this format by the row count.
+inline bool mixer_rows_join(int tokens, int dense_min, bool one_row_apart) {
+    return tokens >= 1 && tokens <= 64 && (dense_min <= 0 || tokens < dense_min) && (tokens > 1 || !one_row_apart);
+}
+// Whether a mixer takes the merged row-scale launches (mix_device_qdi: a norm and sums of another order than the separate launches):
+// one whose file stores quantised down / inject rows merged, at every width up to 64, so a row's result does not depend on its block
+// (9 to 64 rows took the separate launches before). Rows the engine stacked from two tensors never do: mix_device joins them with
+// the bits of the separate launches.
+inline bool hc_merged_rows(int tokens, int block_seqs, bool in_file) { return in_file && (tokens <= 64 || block_seqs > 1); }
 // The layer-major expert passes' assignment lists: pass p holds W slots (slot_of[e] = the slot of expert e, -1 when the
 // expert is not in that pass); at out + at[p]: W counts, then W lists of up to cap assignment indices, each ascending.
 // One sweep over the A routed ids for all passes (an expert sits in at most one pass).
@@ -180,6 +233,7 @@ inline PrefillChunkBytes prefill_chunk_bytes(const PrefillShape & s, const Prefi
     const size_t full_arena = std::max(t.arena_bytes, prefill_arena_bytes(arena_toks));
     b.arena = full_arena > t.policy.arena_now ? full_arena - t.policy.arena_now : 0;
     b.dense_cache = (t.policy.one_pass_max > 0 && int(n) <= t.policy.one_pass_max) ? 0 : t.dense_cache_bytes;
+    b.fp8_gemm = t.fp8_gemm_bytes;
     b.workspace = t.workspace_bytes;
     return b;
 }
@@ -203,7 +257,8 @@ inline PlanRoom plan_room(size_t budget, size_t free_now, size_t banks, size_t s
 
 // The scratch arena a chunk and its selection block need: the measured per-token rule (prefill_arena_bytes) plus one
 // block's QSA score scratch (only when QSA runs for the chunk) and headroom.
-inline size_t prefill_arena_req(size_t arena_prefill, int chunk, int block, int attention_heads, size_t headroom = size_t(64) << 20,
+constexpr size_t kPrefillArenaHeadroom = size_t(64) << 20;
+inline size_t prefill_arena_req(size_t arena_prefill, int chunk, int block, int attention_heads, size_t headroom = kPrefillArenaHeadroom,
                                 bool qsa_active = true, size_t score_elem_bytes = 8) {
     const size_t qsa = qsa_active ? size_t(std::max(0, block)) * size_t(std::max(0, attention_heads)) * 2052 * score_elem_bytes : 0;
     return std::min<size_t>(arena_prefill, prefill_arena_bytes(chunk)) + qsa + headroom;
@@ -220,6 +275,9 @@ struct PrefillPlan {
     size_t host_copies = 0;  // expert bytes streamed from host over the whole prompt (all experts once per layer-chunk)
 };
 
+inline size_t prefill_add_sat(size_t a, size_t b) noexcept { return b > SIZE_MAX - a ? SIZE_MAX : a + b; }
+inline size_t prefill_mul_sat(size_t a, size_t b) noexcept { return a && b > SIZE_MAX / a ? SIZE_MAX : a * b; }
+
 inline PrefillPlan prefill_plan(const PrefillShape & s, const PrefillTuning & t, int prompt_tokens, size_t free_bytes) {
     if (prompt_tokens <= 0) throw std::invalid_argument("prefill_plan: no tokens");
     PrefillPlan p;
@@ -234,12 +292,12 @@ inline PrefillPlan prefill_plan(const PrefillShape & s, const PrefillTuning & t,
               stg + p.chunk.arena + t.workspace_bytes;
         return std::pair<size_t, size_t>{tp, cp};
     };
-    const size_t ctx_total = t.context_bytes + size_t(prompt_tokens) * t.context_bytes_per_token;
+    const size_t ctx_total = prefill_add_sat(t.context_bytes, prefill_mul_sat(size_t(prompt_tokens), t.context_bytes_per_token));
     bool skip_staging = false;
     std::pair<size_t, size_t> peaks{0, 0};
     if (t.policy.all_experts_resident && free_bytes > 0) {
         const auto p0 = calc_peaks(0, t.policy.mtp_bank_resident);
-        if (std::max(p0.first, p0.second) + ctx_total <= free_bytes) {
+        if (prefill_add_sat(std::max(p0.first, p0.second), ctx_total) <= free_bytes) {
             p.chunk.staging = 0;
             skip_staging = true;
             peaks = p0;
@@ -248,7 +306,7 @@ inline PrefillPlan prefill_plan(const PrefillShape & s, const PrefillTuning & t,
     if (!skip_staging) peaks = calc_peaks(p.chunk.staging, false);
     p.trunk_peak = peaks.first;
     p.catchup_peak = peaks.second;
-    p.need = std::max(p.trunk_peak, p.catchup_peak) + ctx_total;
+    p.need = prefill_add_sat(std::max(p.trunk_peak, p.catchup_peak), ctx_total);
     p.release = p.need > free_bytes ? p.need - free_bytes : 0;
     p.host_copies = skip_staging ? 0 : size_t(p.chunks) * size_t(s.layers) * size_t(s.experts) * s.expert_block_bytes;
     return p;
@@ -304,6 +362,19 @@ inline PrefillChoice prefill_choice(const PrefillShape & s, const PrefillTuningF
     return c;
 }
 
+// The turn grid sets a chat prompt's selection block, and it can be larger than the one its chunk was fitted with (#542: chunk
+// 8192 fitted with block 512, planned with 2048: 5607 MB of the 5550 there were). The largest chunk from `chunk` down
+// that fits `room` with that block; 0: none does. A prompt that one chunk holds keeps it: its plan is sized to its own rows
+// later (7,014 tokens: 2703 MB, in chunks of 6144 it takes 4970 MB and every bank, first token 3.7 s instead of 2.6 s).
+inline int chunk_for_block(const PrefillShape & s, const PrefillTuningFn & tune_for, int prompt_tokens, size_t room, size_t mtp_bytes,
+                           int chunk, int block, int min_chunk) {
+    if (prompt_tokens <= chunk) return chunk;
+    for (;; chunk = std::max(min_chunk, int(size_t(chunk) * 7 / 8 / 1024 * 1024))) {
+        if (prefill_plan(s, tune_for(chunk, block), prompt_tokens, 0).need <= room + mtp_bytes) return chunk;
+        if (chunk <= min_chunk) return 0;
+    }
+}
+
 struct ResidentNoBorrowChoice { int chunk = 0; PrefillPlan plan{}; };
 inline ResidentNoBorrowChoice pick_resident_no_borrow_chunk(
     const PrefillShape & s, int prompt_tokens, size_t free_bytes, int current_chunk, int min_chunk,
@@ -354,6 +425,56 @@ inline void count_short_chunk_scratch(PrefillPlan & p, size_t & arena, const Pre
     arena += extra; p.chunk.arena += extra; p.trunk_peak += extra; p.catchup_peak += extra; p.need += extra;
     p.release = std::max(p.release, p.need > free_bytes ? p.need - free_bytes : 0);
 }
+// Layer-outer prefill runs one span at a time through prefill_layer while holding a group's wide/PLE rows beside it:
+// when every span is shorter than the planned chunk (e.g. --turn-chunks exact over many short messages), per-chunk
+// buffers and arena only need max_span rows instead of the whole chunk. context_bytes and dense_cache_bytes stay intact.
+inline PrefillTuning layer_outer_tuning(const PrefillShape & s, const PrefillTuning & base, int stage_k, int max_span,
+                                        int block, size_t arena_prefill, int attention_heads, bool qsa_active,
+                                        size_t score_elem_bytes) {
+    PrefillTuning t = base;
+    t.stage = stage_k;
+    if (max_span > 0 && max_span < base.chunk) {
+        t.policy.piece_tokens = max_span;
+        const int arena_toks = std::max(256, max_span);
+        const int score_q = qsa_active ? std::min(block, max_span) : 0;
+        t.arena_bytes = std::max(
+            prefill_arena_req(arena_prefill, arena_toks, score_q, attention_heads, kPrefillArenaHeadroom, qsa_active, score_elem_bytes),
+            prefill_scratch_bytes(s, max_span));
+    }
+    return t;
+}
+// Add a layer-outer group's wide/PLE row buffers to the trunk peak while preserving need - max(trunk_peak, catchup_peak),
+// so resident_kv_in_plan() keeps capping resident K/V + indexer credit at the plan's context term.
+inline void apply_layer_outer_group(PrefillPlan & plan, size_t group_bytes, size_t free_bytes) {
+    const size_t peak0 = std::max(plan.trunk_peak, plan.catchup_peak);
+    const size_t ctx_bytes = plan.need > peak0 ? plan.need - peak0 : 0;
+    plan.trunk_peak = prefill_add_sat(plan.trunk_peak, group_bytes);
+    plan.need = prefill_add_sat(std::max(plan.trunk_peak, plan.catchup_peak), ctx_bytes);
+    plan.release = plan.need > free_bytes ? plan.need - free_bytes : 0;
+}
+// Add admitted MXFP8 prefill buffer bytes to the trunk peak while preserving need - max(trunk_peak, catchup_peak).
+inline void apply_fp8_gemm_plan(PrefillPlan & plan, size_t fp8_add_bytes, size_t free_bytes) {
+    if (!fp8_add_bytes) return;
+    const size_t peak0 = std::max(plan.trunk_peak, plan.catchup_peak);
+    const size_t ctx_bytes = plan.need > peak0 ? plan.need - peak0 : 0;
+    plan.chunk.fp8_gemm = prefill_add_sat(plan.chunk.fp8_gemm, fp8_add_bytes);
+    plan.trunk_peak = prefill_add_sat(plan.trunk_peak, fp8_add_bytes);
+    plan.need = prefill_add_sat(std::max(plan.trunk_peak, plan.catchup_peak), ctx_bytes);
+    plan.release = plan.need > free_bytes ? plan.need - free_bytes : 0;
+}
+// Restore staging bytes when an all_experts_resident plan (staging == 0) must borrow banks.
+inline void apply_staging_restore(PrefillPlan & plan, size_t staging_bytes, size_t free_bytes,
+                                  bool kv_inline_single_chunk = false) {
+    if (!staging_bytes) return;
+    const size_t peak0 = std::max(plan.trunk_peak, plan.catchup_peak);
+    const size_t ctx_bytes = plan.need > peak0 ? plan.need - peak0 : 0;
+    plan.chunk.staging = prefill_add_sat(plan.chunk.staging, staging_bytes);
+    plan.trunk_peak = prefill_add_sat(plan.trunk_peak, staging_bytes);
+    if (!(plan.chunks == 1 && kv_inline_single_chunk))
+        plan.catchup_peak = prefill_add_sat(plan.catchup_peak, staging_bytes);
+    plan.need = prefill_add_sat(std::max(plan.trunk_peak, plan.catchup_peak), ctx_bytes);
+    plan.release = plan.need > free_bytes ? plan.need - free_bytes : 0;
+}
 // The room of a prompt whose plan on the fixed room did not fit (PlanShort: another program took GPU memory since the
 // start). `free_bytes`: what was free with the banks released, the MTP bank (`mtp_bank`) included; of it `mtp` counts for
 // this plan (plan_room). Less the scratch every chunk needs whatever its length (count_short_chunk_scratch adds scratch to
@@ -362,6 +483,11 @@ inline PlanRoom room_in_hand(const PrefillShape & s, size_t free_bytes, size_t m
     const size_t apart = mtp_bank + prefill_scratch_bytes(s, 0);
     PlanRoom r; r.have = r.room = (free_bytes > apart ? free_bytes - apart : 0) + mtp;
     return r;
+}
+// A short plan is made again on the memory in hand when nothing else runs, however many slots the server has. Beside running
+// requests it is not: tqserve puts the request back in its queue (tools/serve/admission.hpp), and they give memory back.
+inline bool plan_again_in_hand(int others_running, bool split, bool expert_helper) {
+    return others_running == 0 && !split && !expert_helper;
 }
 // What the user reads when even that plan does not fit. `start`: the bytes a plan could use when the server started.
 inline std::string plan_short_message(size_t need, size_t free_bytes, size_t start) {
@@ -387,6 +513,23 @@ inline int banks_to_borrow(const PrefillPlan & p, const std::vector<size_t> & ba
 inline std::vector<int> borrow_banks(BankLedger & ledger, const PrefillPlan & p, BorrowMode mode, int count = 0,
                                      const std::vector<int> & bankless = {}, size_t spare_bytes = 0) {
     return ledger.borrow(p.release, mode, count, p.need, bankless, spare_bytes);
+}
+
+// Grow both pinned prefill stream ring halves to at least `need` bytes. Because reallocating invalidates every
+// previously cached ring slot and any read-ahead targeting the old allocation, `wait_pre()` must complete before
+// `grow(need)` and all ring/read-ahead layer metadata must be cleared on growth.
+template <class WaitPre, class Grow>
+inline bool grow_prefill_ring(size_t have_bytes, size_t need, int & ring_layer, int & pre_layer,
+                              std::vector<char> & pre_read, std::vector<char> & ring_have,
+                              WaitPre wait_pre, Grow grow) {
+    if (have_bytes >= need) return false;
+    wait_pre();
+    grow(need);
+    ring_layer = -1;
+    pre_layer = -1;
+    pre_read.clear();
+    ring_have.clear();
+    return true;
 }
 
 }  // namespace tqllm

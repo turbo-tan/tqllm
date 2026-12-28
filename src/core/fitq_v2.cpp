@@ -39,15 +39,50 @@ std::string slurp_manifest(const fs::path & p) {
     return buf;
 }
 
-bool is_v2_code(uint8_t code) {
-    return code == 3 || code == 5 || code == kFitqCodeFq6;
-}
+struct V2CodeEntry {
+    const char * name;  // nullptr for plain8 (a record kind, not a packed code name)
+    uint8_t code;
+    uint32_t gguf_type;
+};
+
+constexpr V2CodeEntry kV2CodeTable[] = {
+    {"fq0p5",  kFitqCodeFq0p5,  GGML_FITQ2_FQ0P5},
+    {"fq0p75", kFitqCodeFq0p75, GGML_FITQ2_FQ0P75},
+    {"fq1",    kFitqCodeFq1,    GGML_FITQ2_FQ1},
+    {"fq1p25", kFitqCodeFq1p25, GGML_FITQ2_FQ1P25},
+    {"fq1p5",  kFitqCodeFq1p5,  GGML_FITQ2_FQ1P5},
+    {"fq1p75", kFitqCodeFq1p75, GGML_FITQ2_FQ1P75},
+    {"fq2",    kFitqCodeFq2,    GGML_FITQ2_FQ2},
+    {"fq2p5",  kFitqCodeFq2p5,  GGML_FITQ2_FQ2P5},
+    {"fq3",    kFitqCodeFq3,    GGML_FITQ2_FQ3},
+    {"fq3p5",  kFitqCodeFq3p5,  GGML_FITQ2_FQ3P5},
+    {"fq4",    kFitqCodeFq4,    GGML_FITQ2_FQ4},
+    {"fq4p5",  kFitqCodeFq4p5,  GGML_FITQ2_FQ4P5},
+    {"fq5",    kFitqCodeFq5,    GGML_FITQ2_FQ5},
+    {"fq5p5",  kFitqCodeFq5p5,  GGML_FITQ2_FQ5P5},
+    {"fq6",    kFitqCodeFq6,    GGML_FITQ2_FQ6},
+    {nullptr,  kFitqCodePlain8, GGML_FITQ2_PLAIN8},
+};
 
 uint8_t parse_v2_code(std::string_view s, std::string_view where) {
-    if (s == "fq3p5") return 3;
-    if (s == "fq5") return 5;
-    if (s == "fq6") return kFitqCodeFq6;
+    for (const auto & e : kV2CodeTable) {
+        if (e.name && s == e.name) return e.code;
+    }
     fail(where, "unsupported FITQ 2.0 code '" + std::string(s) + "'");
+}
+
+bool valid_2d_u32_shape(const uint64_t (&shape)[2], size_t shape_len) noexcept {
+    return shape_len == 2 && shape[0] > 0 && shape[1] > 0 &&
+           shape[0] <= std::numeric_limits<uint32_t>::max() &&
+           shape[1] <= std::numeric_limits<uint32_t>::max();
+}
+
+bool exact_pow2_log2(uint64_t v, uint8_t & log2_out) noexcept {
+    if (v == 0u || (v & (v - 1u)) != 0u) return false;
+    uint8_t lg = 0u;
+    while (v > 1u) { v >>= 1; ++lg; }
+    log2_out = lg;
+    return true;
 }
 
 double parse_double_ascii(std::string_view tok, std::string_view where) {
@@ -88,14 +123,14 @@ public:
         if (i_ >= s_.size()) fail("manifest", "unexpected end of JSON");
         return s_[i_];
     }
-    void expect(char c) {
-        if (peek() != c) fail("manifest", std::string("expected '") + c + "'");
+    void expect(char c, std::string_view where = "manifest") {
+        if (peek() != c) fail(where, std::string("expected '") + c + "'");
         ++i_;
     }
 
     template <class Fn>
     void for_list(char open, char close, std::string_view where, Fn && elem) {
-        expect(open);
+        expect(open, where);
         if (peek() != close) {
             for (;;) {
                 elem();
@@ -105,7 +140,7 @@ public:
                 fail(where, std::string("expected ',' or '") + close + "'");
             }
         }
-        expect(close);
+        expect(close, where);
     }
 
     template <class Fn>
@@ -324,14 +359,18 @@ void parse_tensor_record(StreamJson & js, std::string && name, V2Manifest & out,
         kRotIn = 1u << 4, kRotOut = 1u << 5, kN = 1u << 6, kBlock = 1u << 7,
         kUnit = 1u << 8, kShape = 1u << 9, kParts = 1u << 10,
     };
-    uint32_t seen = 0;
+    enum PartBit : uint32_t {
+        kPartStreams = 1u << 0, kPartSRow = 1u << 1, kPartOutSigns = 1u << 2,
+        kPartBits = 1u << 3, kPartU8 = 1u << 4, kPartScale = 1u << 5,
+    };
+    uint32_t seen = 0, p_seen = 0;
     auto mark = [&](uint32_t bit, const char * field) {
         if (seen & bit) fail_field(name, field, "duplicate key");
         seen |= bit;
     };
 
     std::string kind, code_str, sign_in, tile_order;
-    std::string part_streams, part_s_row, part_out_signs, part_bits;
+    std::string part_streams, part_s_row, part_out_signs, part_bits, part_u8, part_scale;
     std::string key_buf, val_buf;
     uint64_t shape[2] = {};
     size_t shape_len = 0;
@@ -377,7 +416,6 @@ void parse_tensor_record(StreamJson & js, std::string && name, V2Manifest & out,
             });
         } else if (key == "parts") {
             mark(kParts, "parts");
-            uint32_t p_seen = 0;
             auto pmark = [&](uint32_t bit, const char * pf) {
                 if (p_seen & bit) fail_field(name, pf, "duplicate part key");
                 p_seen |= bit;
@@ -386,17 +424,23 @@ void parse_tensor_record(StreamJson & js, std::string && name, V2Manifest & out,
                 const std::string_view pk = js.read_string_into(val_buf);
                 js.expect(':');
                 if (pk == "streams") {
-                    pmark(1u << 0, "parts.streams");
+                    pmark(kPartStreams, "parts.streams");
                     if (!js.try_read_null()) part_streams = js.read_string();
                 } else if (pk == "s_row") {
-                    pmark(1u << 1, "parts.s_row");
+                    pmark(kPartSRow, "parts.s_row");
                     if (!js.try_read_null()) part_s_row = js.read_string();
                 } else if (pk == "out_signs") {
-                    pmark(1u << 2, "parts.out_signs");
+                    pmark(kPartOutSigns, "parts.out_signs");
                     if (!js.try_read_null()) part_out_signs = js.read_string();
                 } else if (pk == "bits") {
-                    pmark(1u << 3, "parts.bits");
+                    pmark(kPartBits, "parts.bits");
                     if (!js.try_read_null()) part_bits = js.read_string();
+                } else if (pk == "u8") {
+                    pmark(kPartU8, "parts.u8");
+                    if (!js.try_read_null()) part_u8 = js.read_string();
+                } else if (pk == "scale") {
+                    pmark(kPartScale, "parts.scale");
+                    if (!js.try_read_null()) part_scale = js.read_string();
                 } else {
                     js.skip_value();
                 }
@@ -406,7 +450,8 @@ void parse_tensor_record(StreamJson & js, std::string && name, V2Manifest & out,
         }
     });
 
-    if (out.packed.contains(name) || out.signs.contains(name) || seen_exact.contains(name))
+    if (out.packed.contains(name) || out.plain8.contains(name) || out.int8row.contains(name) ||
+        out.packedrow.contains(name) || out.signs.contains(name) || seen_exact.contains(name))
         fail(name, "duplicate tensor record");
 
     if (kind == "exact") {
@@ -415,39 +460,46 @@ void parse_tensor_record(StreamJson & js, std::string && name, V2Manifest & out,
     }
     if (kind == "signs") {
         const uint64_t n = (seen & kN) ? n_val : (shape_len == 1 ? shape[0] : 0);
-        if (n == 0 || (n % 128u) != 0 || n > std::numeric_limits<uint32_t>::max())
+        uint8_t blk_lg = 0;
+        if (!exact_pow2_log2(block_val, blk_lg) || block_val < 2u || block_val > std::numeric_limits<uint32_t>::max())
+            fail(name, "signs block must be a power of 2 >= 2");
+        if (n == 0 || (n % block_val) != 0 || n > std::numeric_limits<uint32_t>::max())
             fail(name, "invalid signs length");
         if (shape_len != 0 && (shape_len != 1 || shape[0] != n))
             fail(name, "signs shape does not match n");
-        if (block_val != 128u) fail(name, "signs block must be 128");
         if (part_bits.empty()) fail(name, "missing signs bits part");
         V2Sign s;
         s.n = uint32_t(n);
+        s.block = uint32_t(block_val);
         s.part_bits = std::move(part_bits);
         out.signs.emplace(std::move(name), std::move(s));
         return;
     }
+    auto check_rot_pair = [&](uint8_t & ri_lg, uint8_t & ro_lg) {
+        if (!exact_pow2_log2(rot_in, ri_lg) || (shape[1] % rot_in) != 0u)
+            fail(name, "invalid rot_in for shape");
+        if (!exact_pow2_log2(rot_out, ro_lg) || (shape[0] % rot_out) != 0u)
+            fail(name, "invalid rot_out for shape");
+        if (rot_in > 1u && sign_in.empty()) fail(name, "missing sign_in");
+        if (rot_in == 1u && !sign_in.empty()) fail(name, "unexpected sign_in with rot_in=1");
+        if (rot_out > 1u && part_out_signs.empty()) fail(name, "missing out_signs part");
+        if (rot_out == 1u && !part_out_signs.empty()) fail(name, "unexpected out_signs with rot_out=1");
+    };
     if (kind == "packed") {
         if (!tile_order.empty() && tile_order != "input_major")
             fail(name, "unsupported tile_order '" + tile_order + "'");
-        if (shape_len != 2 || shape[0] == 0 || shape[1] == 0 ||
-            (shape[0] % 128u) != 0 || (shape[1] % 128u) != 0 ||
-            shape[0] > std::numeric_limits<uint32_t>::max() ||
-            shape[1] > std::numeric_limits<uint32_t>::max())
-            fail(name, "packed shape must be 2-D multiples of 128");
-        if (rot_in != 128u) fail(name, "packed rot_in must be 128");
-        if (rot_out != 1u && rot_out != 128u) fail(name, "packed rot_out must be 1 or 128");
+        if (!valid_2d_u32_shape(shape, shape_len) || (shape[0] % 16u) != 0 || (shape[1] % 16u) != 0)
+            fail(name, "packed shape must be 2-D multiples of 16");
+        uint8_t ri_lg = 0, ro_lg = 0;
+        check_rot_pair(ri_lg, ro_lg);
         const float unit_f = float(unit_val);
         if (!std::isfinite(unit_val) || !std::isfinite(unit_f) || unit_f <= 0.0f)
             fail(name, "invalid unit");
-        if (sign_in.empty()) fail(name, "missing sign_in");
         if (part_streams.empty() || part_s_row.empty()) fail(name, "missing streams or s_row part");
-        if (rot_out > 1u && part_out_signs.empty()) fail(name, "missing out_signs part");
-        if (rot_out == 1u && !part_out_signs.empty()) fail(name, "unexpected out_signs with rot_out=1");
         V2Packed p;
         p.code = parse_v2_code(code_str, name);
-        p.rot_in_log2 = 7;
-        p.rot_out_log2 = rot_out == 128u ? 7 : 0;
+        p.rot_in_log2 = ri_lg;
+        p.rot_out_log2 = ro_lg;
         p.rows = uint32_t(shape[0]);
         p.cols = uint32_t(shape[1]);
         p.unit = unit_f;
@@ -456,6 +508,63 @@ void parse_tensor_record(StreamJson & js, std::string && name, V2Manifest & out,
         p.part_s_row = std::move(part_s_row);
         p.part_out_signs = std::move(part_out_signs);
         out.packed.emplace(std::move(name), std::move(p));
+        return;
+    }
+    if (kind == "plain8") {
+        if (!code_str.empty()) fail(name, "unexpected code on plain8 record");
+        if (!tile_order.empty()) fail(name, "unexpected tile_order on plain8 record");
+        if (!valid_2d_u32_shape(shape, shape_len) || (shape[0] % 16u) != 0 || (shape[1] % 16u) != 0)
+            fail(name, "plain8 shape must be 2-D multiples of 16");
+        uint8_t ri_lg = 0, ro_lg = 0;
+        check_rot_pair(ri_lg, ro_lg);
+        if (part_u8.empty() || part_s_row.empty()) fail(name, "missing u8 or s_row part");
+        V2Plain8 p;
+        p.rot_in_log2 = ri_lg;
+        p.rot_out_log2 = ro_lg;
+        p.rows = uint32_t(shape[0]);
+        p.cols = uint32_t(shape[1]);
+        p.sign_in = std::move(sign_in);
+        p.part_u8 = std::move(part_u8);
+        p.part_s_row = std::move(part_s_row);
+        p.part_out_signs = std::move(part_out_signs);
+        out.plain8.emplace(std::move(name), std::move(p));
+        return;
+    }
+    if (kind == "int8row") {
+        if (!code_str.empty()) fail(name, "unexpected code on int8row record");
+        if ((seen & (kRotIn | kRotOut | kSignIn | kTileOrder)) || (p_seen & (kPartOutSigns | kPartBits)))
+            fail(name, "unexpected rotation or sign metadata on int8row record");
+        if (!valid_2d_u32_shape(shape, shape_len))
+            fail(name, "int8row shape must be 2-D [rows, cols]");
+        if (part_scale.empty() || part_u8.empty()) fail(name, "missing scale or u8 part");
+        V2Int8Row t;
+        t.rows = uint32_t(shape[0]);
+        t.cols = uint32_t(shape[1]);
+        t.part_scale = std::move(part_scale);
+        t.part_u8 = std::move(part_u8);
+        out.int8row.emplace(std::move(name), std::move(t));
+        return;
+    }
+    if (kind == "packedrow") {
+        if ((seen & (kRotIn | kRotOut | kSignIn | kTileOrder)) || (p_seen & (kPartOutSigns | kPartBits)))
+            fail(name, "unexpected rotation or sign metadata on packedrow record");
+        if (!valid_2d_u32_shape(shape, shape_len))
+            fail(name, "packedrow shape must be 2-D [rows, cols]");
+        const uint8_t code = parse_v2_code(code_str, name);
+        if (fitq2_row_words(code, uint32_t(shape[1])) == 0u)
+            fail(name, "invalid packedrow width for code '" + code_str + "'");
+        const float unit_f = float(unit_val);
+        if (!std::isfinite(unit_val) || !std::isfinite(unit_f) || unit_f <= 0.0f)
+            fail(name, "invalid unit");
+        if (part_scale.empty() || part_streams.empty()) fail(name, "missing scale or streams part");
+        V2PackedRow t;
+        t.code = code;
+        t.rows = uint32_t(shape[0]);
+        t.cols = uint32_t(shape[1]);
+        t.unit = unit_f;
+        t.part_scale = std::move(part_scale);
+        t.part_streams = std::move(part_streams);
+        out.packedrow.emplace(std::move(name), std::move(t));
         return;
     }
     fail(name, "unsupported record kind '" + kind + "'");
@@ -500,6 +609,21 @@ const V2Packed * V2Manifest::find_packed(const std::string & name) const {
     return it == packed.end() ? nullptr : &it->second;
 }
 
+const V2Plain8 * V2Manifest::find_plain8(const std::string & name) const {
+    const auto it = plain8.find(name);
+    return it == plain8.end() ? nullptr : &it->second;
+}
+
+const V2Int8Row * V2Manifest::find_int8row(const std::string & name) const {
+    const auto it = int8row.find(name);
+    return it == int8row.end() ? nullptr : &it->second;
+}
+
+const V2PackedRow * V2Manifest::find_packedrow(const std::string & name) const {
+    const auto it = packedrow.find(name);
+    return it == packedrow.end() ? nullptr : &it->second;
+}
+
 const V2Sign * V2Manifest::find_sign(const std::string & name) const {
     const auto it = signs.find(name);
     return it == signs.end() ? nullptr : &it->second;
@@ -536,6 +660,62 @@ V2Manifest parse_fitq2_manifest(const fs::path & dir) {
         } else if (key == "tile_order") {
             mark_root(1u << 2, "tile_order");
             tile_order = js.read_string();
+        } else if (key == "meta") {
+            mark_root(1u << 4, "meta");
+            uint32_t meta_seen = 0;
+            auto mark_meta = [&](uint32_t bit, const char * field) {
+                if (meta_seen & bit) fail(field, "duplicate meta key");
+                meta_seen |= bit;
+            };
+            std::string mkey, nkey;
+            js.for_list('{', '}', "meta", [&] {
+                const std::string_view mk = js.read_string_into(mkey);
+                js.expect(':');
+                if (mk == "names") {
+                    mark_meta(1u << 0, "meta.names");
+                    uint32_t names_seen = 0;
+                    js.for_list('{', '}', "meta.names", [&] {
+                        const std::string_view nk = js.read_string_into(nkey);
+                        js.expect(':');
+                        uint32_t bit = 0;
+                        if (nk == "embedding") bit = 1u << 0;
+                        else if (nk == "experts") bit = 1u << 1;
+                        else if (nk == "head") bit = 1u << 2;
+                        else if (nk == "layers") bit = 1u << 3;
+                        else fail("meta.names", "unexpected key '" + nkey + "'");
+                        if (names_seen & bit) fail("meta.names", "duplicate key '" + nkey + "'");
+                        names_seen |= bit;
+                        if (js.read_string().empty()) fail("meta.names", "empty string for '" + nkey + "'");
+                    });
+                    if (names_seen != 0x0fu)
+                        fail("meta.names", "must specify embedding, experts, head, and layers");
+                } else if (mk == "partial") {
+                    mark_meta(1u << 1, "meta.partial");
+                    if (!js.try_read_null())
+                        fail("meta.partial", "partial checkpoints are not supported");
+                } else if (mk == "trim") {
+                    mark_meta(1u << 2, "meta.trim");
+                    if (!js.try_read_null())
+                        fail("meta.trim", "trimmed checkpoints are not supported");
+                } else if (mk == "a8_block_size") {
+                    mark_meta(1u << 3, "meta.a8_block_size");
+                    if (js.try_read_null())
+                        fail("meta.a8_block_size", "whole-token A8 (null) is not supported; expected 128");
+                    const uint64_t bs = js.read_u64("meta", "a8_block_size");
+                    if (bs != 128u)
+                        fail("meta.a8_block_size", "unsupported A8 block size " + std::to_string(bs) + " (expected 128)");
+                } else if (mk == "required_features") {
+                    mark_meta(1u << 4, "meta.required_features");
+                    js.for_list('[', ']', "meta.required_features", [&] {
+                        const std::string feat = js.read_string();
+                        fail("meta.required_features", "unsupported required feature '" + feat + "'");
+                    });
+                } else {
+                    js.skip_value();
+                }
+            });
+            if (!(meta_seen & (1u << 0))) fail("meta.names", "missing required meta.names");
+            if (!(meta_seen & (1u << 1))) fail("meta.partial", "missing required meta.partial");
         } else if (key == "tensors") {
             mark_root(1u << 3, "tensors");
             js.for_object("tensors", [&](std::string && tname) {
@@ -549,22 +729,48 @@ V2Manifest parse_fitq2_manifest(const fs::path & dir) {
     if (format != "FITQ") fail("format", "expected 'FITQ'");
     if (version != 2u) fail("version", "expected 2");
     if (tile_order != "input_major") fail("tile_order", "expected 'input_major'");
-    if (out.packed.empty()) fail("tensors", "missing packed tensors");
+    if (!(root_seen & (1u << 4))) fail("meta", "missing required meta object");
+    if (out.packed.empty() && out.plain8.empty() && out.int8row.empty() && out.packedrow.empty())
+        fail("tensors", "missing FITQ 2.0 tensors");
 
-    for (const auto & [name, rec] : out.packed) {
-        const V2Sign * s = out.find_sign(rec.sign_in);
-        if (!s) fail(name, "missing sign_in record '" + rec.sign_in + "'");
-        if (s->n != rec.cols) fail(name, "sign_in length does not match cols");
-    }
+    auto check_sign_ref = [&](const std::string & name, uint8_t rot_in_log2, uint32_t cols, const std::string & sign_in) {
+        if (rot_in_log2 == 0u) return;
+        const V2Sign * s = out.find_sign(sign_in);
+        if (!s) fail(name, "missing sign_in record '" + sign_in + "'");
+        if (s->n != cols) fail(name, "sign_in length does not match cols");
+        if (s->block != (uint32_t(1) << rot_in_log2)) fail(name, "sign_in block does not match rot_in");
+    };
+    for (const auto & [name, rec] : out.packed) check_sign_ref(name, rec.rot_in_log2, rec.cols, rec.sign_in);
+    for (const auto & [name, rec] : out.plain8) check_sign_ref(name, rec.rot_in_log2, rec.cols, rec.sign_in);
     return out;
 }
 
 uint32_t fitq2_dense_gguf_type(uint8_t code) {
-    switch (code) {
-        case 3: return GGML_FITQ2_FQ3P5;
-        case 5: return GGML_FITQ2_FQ5;
-        case kFitqCodeFq6: return GGML_FITQ2_FQ6;
-        default: fail("code", "unsupported FITQ 2.0 dense code " + std::to_string(code));
+    for (const auto & e : kV2CodeTable) {
+        if (e.code == code) return e.gguf_type;
+    }
+    fail("code", "unsupported FITQ 2.0 dense code " + std::to_string(code));
+}
+
+bool try_validate_fitq2_f32_scales(const char * raw, size_t size, const FitqMat & hdr) noexcept {
+    if (!raw) return false;
+    const size_t sr_off = sizeof(FitqMat) + size_t(hdr.sign_bytes);
+    if (sr_off > size || size_t(hdr.row_scale_bytes) > size - sr_off ||
+        uint64_t(hdr.row_scale_bytes) != uint64_t(hdr.rows) * 4u) {
+        return false;
+    }
+    const char * base = raw + sr_off;
+    for (uint32_t r = 0; r < hdr.rows; ++r) {
+        uint32_t bits = 0u;
+        std::memcpy(&bits, base + size_t(r) * 4u, 4u);
+        if (!fitq2_valid_f32_scale_bits(bits)) return false;
+    }
+    return true;
+}
+
+void validate_fitq2_f32_scales(std::span<const char> raw, const FitqMat & hdr, const char * prefix) {
+    if (!try_validate_fitq2_f32_scales(raw.data(), raw.size(), hdr)) {
+        throw std::runtime_error(std::string(prefix) + ": invalid F32 row scale");
     }
 }
 
@@ -574,68 +780,155 @@ uint32_t fitq2_slot_bytes(const FitqMat & hdr) {
     return checked_u32(aligned, "fitq2", "slot_bytes");
 }
 
-V2MatParts resolve_fitq2_parts(const V2Manifest & manifest,
-                               const std::string & name,
-                               const V2Packed & rec,
-                               const std::map<std::string, SafeTensor> & st_index) {
-    if (!is_v2_code(rec.code)) fail(name, "invalid FITQ 2.0 code");
-    if (rec.rows == 0 || (rec.rows % 128u) != 0 || rec.cols == 0 || (rec.cols % 128u) != 0)
+namespace {
+
+V2MatParts resolve_v2_matrix_parts(const V2Manifest & manifest,
+                                   const std::string & name,
+                                   uint8_t code,
+                                   uint32_t rows,
+                                   uint32_t cols,
+                                   uint8_t rot_in_log2,
+                                   uint8_t rot_out_log2,
+                                   float unit,
+                                   const std::string & sign_in,
+                                   const std::string & part_s_row,
+                                   const std::string & part_out_signs,
+                                   const std::string & part_data,
+                                   const std::map<std::string, SafeTensor> & st_index) {
+    const bool plain8 = (code == kFitqCodePlain8);
+    if (!plain8 && !fitq_is_v2_packed_code(code)) fail(name, "invalid FITQ 2.0 code");
+    if (rows == 0 || (rows % 128u) != 0 || cols == 0 || (cols % 128u) != 0)
         fail(name, "rows/cols must be positive multiples of 128");
-    if (rec.rot_in_log2 != 7 || (rec.rot_out_log2 != 0 && rec.rot_out_log2 != 7))
+    const bool rot_in_ok = plain8 ? (rot_in_log2 == 0u || rot_in_log2 == 7u) : (rot_in_log2 == 7u);
+    if (!rot_in_ok || (rot_out_log2 != 0u && rot_out_log2 != 7u))
         fail(name, "invalid FITQ 2.0 rotation block");
-    if (!std::isfinite(rec.unit) || rec.unit <= 0.0f) fail(name, "invalid unit");
+    if (!std::isfinite(unit) || unit <= 0.0f) fail(name, "invalid unit");
 
-    const V2Sign * sign = manifest.find_sign(rec.sign_in);
-    if (!sign || sign->n != rec.cols) fail(name, "invalid sign_in reference");
-    const SafeTensor & in_s = need_st(st_index, sign->part_bits, name);
-    const SafeTensor & sr = need_st(st_index, rec.part_s_row, name);
-    const SafeTensor & st = need_st(st_index, rec.part_streams, name);
+    const bool has_in = rot_in_log2 > 0u;
+    const bool has_out = rot_out_log2 > 0u;
+    SafeTensor in_s{};
+    if (has_in) {
+        const V2Sign * sign = manifest.find_sign(sign_in);
+        if (!sign || sign->n != cols || sign->block != 128u) fail(name, "invalid sign_in reference");
+        in_s = need_st(st_index, sign->part_bits, name);
+    }
+    const SafeTensor & sr = need_st(st_index, part_s_row, name);
+    const SafeTensor & data_st = need_st(st_index, part_data, name);
     SafeTensor out_s{};
-    const bool has_out = rec.rot_out_log2 > 0;
-    if (has_out) out_s = need_st(st_index, rec.part_out_signs, name);
+    if (has_out) out_s = need_st(st_index, part_out_signs, name);
 
-    const uint64_t expect_in_bytes = uint64_t(rec.cols) / 8u;
-    const uint64_t expect_sr_bytes = uint64_t(rec.rows) * 4u;
-    const uint64_t expect_out_bytes = has_out ? uint64_t(rec.rows) / 8u : 0u;
-    const uint32_t tile_b = fitq_tile_bytes(rec.code);
-    const uint64_t kt = uint64_t(rec.cols) / 16u;
-    const uint64_t nt = uint64_t(rec.rows) / 16u;
-    const uint64_t tw = uint64_t(tile_b) / 4u;
-    const uint64_t expect_st_bytes = kt * nt * uint64_t(tile_b);
-
-    if (in_s.dtype != "U32" || in_s.bytes != expect_in_bytes)
-        fail(name, "in_signs dtype/size mismatch");
-    if (sr.dtype != "F32" || sr.bytes != expect_sr_bytes)
-        fail(name, "s_row dtype/size mismatch (expected F32)");
-    if (has_out && (out_s.dtype != "U32" || out_s.bytes != expect_out_bytes))
-        fail(name, "out_signs dtype/size mismatch");
-    if (st.dtype != "U32" || st.bytes != expect_st_bytes ||
-        st.shape.size() != 3 || st.shape[0] != kt || st.shape[1] != nt || st.shape[2] != tw)
-        fail(name, "streams dtype/shape/size mismatch (expected U32 [cols/16, rows/16, W])");
+    const uint64_t expect_in_bytes = has_in ? uint64_t(cols) / 8u : 0u;
+    const uint64_t expect_sr_bytes = uint64_t(rows) * 4u;
+    const uint64_t expect_out_bytes = has_out ? uint64_t(rows) / 8u : 0u;
+    if (has_in && (in_s.dtype != "U32" || in_s.bytes != expect_in_bytes ||
+                   in_s.shape.size() != 1u || in_s.shape[0] != uint64_t(cols) / 32u))
+        fail(name, "in_signs dtype/shape/size mismatch (expected U32 [cols/32])");
+    if (sr.dtype != "F32" || sr.bytes != expect_sr_bytes || sr.shape.size() != 1u || sr.shape[0] != rows)
+        fail(name, "s_row dtype/shape/size mismatch (expected F32 [rows])");
+    if (has_out && (out_s.dtype != "U32" || out_s.bytes != expect_out_bytes ||
+                    out_s.shape.size() != 1u || out_s.shape[0] != uint64_t(rows) / 32u))
+        fail(name, "out_signs dtype/shape/size mismatch (expected U32 [rows/32])");
+    if (plain8) {
+        const uint64_t expect_u8_bytes = uint64_t(rows) * uint64_t(cols);
+        if (data_st.dtype != "U8" || data_st.bytes != expect_u8_bytes ||
+            data_st.shape.size() != 2 || data_st.shape[0] != rows || data_st.shape[1] != cols)
+            fail(name, "u8 dtype/shape/size mismatch (expected U8 [rows, cols])");
+    } else {
+        const uint32_t tile_b = fitq_tile_bytes(code);
+        const uint64_t kt = uint64_t(cols) / 16u;
+        const uint64_t nt = uint64_t(rows) / 16u;
+        const uint64_t tw = uint64_t(tile_b) / 4u;
+        const uint64_t expect_st_bytes = kt * nt * uint64_t(tile_b);
+        if (data_st.dtype != "U32" || data_st.bytes != expect_st_bytes ||
+            data_st.shape.size() != 3 || data_st.shape[0] != kt || data_st.shape[1] != nt || data_st.shape[2] != tw)
+            fail(name, "streams dtype/shape/size mismatch (expected U32 [cols/16, rows/16, W])");
+    }
 
     FitqMat hdr{};
-    hdr.code = rec.code;
-    hdr.rot_in_log2 = rec.rot_in_log2;
-    hdr.rot_out_log2 = rec.rot_out_log2;
-    hdr.flags = uint8_t(kFitqV2Flags | kFitqFlagInSign | (has_out ? kFitqFlagOutSign : 0u));
-    hdr.rows = rec.rows;
-    hdr.cols = rec.cols;
+    hdr.code = code;
+    hdr.rot_in_log2 = rot_in_log2;
+    hdr.rot_out_log2 = rot_out_log2;
+    hdr.flags = uint8_t((plain8 ? kFitqV2Plain8Flags : kFitqV2Flags) |
+                        (has_in ? kFitqFlagInSign : 0u) | (has_out ? kFitqFlagOutSign : 0u));
+    hdr.rows = rows;
+    hdr.cols = cols;
     hdr.sign_bytes = checked_u32(in_s.bytes, name, "in_signs");
     hdr.row_scale_bytes = checked_u32(sr.bytes, name, "s_row");
     hdr.out_sign_bytes = checked_u32(out_s.bytes, name, "out_signs");
-    hdr.stream_bytes = checked_u32(st.bytes, name, "streams");
+    hdr.stream_bytes = checked_u32(data_st.bytes, name, plain8 ? "u8" : "streams");
     hdr.slot_bytes = 0;
-    hdr.unit = rec.unit;
-    hdr.centre = fitq_code_centre(rec.code);
+    hdr.unit = unit;
+    hdr.centre = fitq_code_centre(code);
 
     V2MatParts parts;
     parts.hdr = hdr;
     parts.in_signs = in_s;
     parts.s_row = sr;
     parts.out_signs = out_s;
-    parts.streams = st;
+    parts.streams = data_st;
     parts.payload_bytes = fitq_stream_offset(hdr, false) + uint64_t(hdr.stream_bytes);
     return parts;
+}
+
+const SafeTensor & check_f16_row_scale(const std::string & name, const std::string & key, uint32_t rows,
+                                       const std::map<std::string, SafeTensor> & st_index, const char * kind) {
+    const SafeTensor & sc = need_st(st_index, key, name);
+    const uint64_t expect_sc_bytes = uint64_t(rows) * 2u;
+    if (sc.dtype != "F16" || sc.bytes != expect_sc_bytes || sc.shape.size() != 1u || sc.shape[0] != rows)
+        fail(name, std::string(kind) + " scale dtype/shape/size mismatch (expected F16 [rows])");
+    return sc;
+}
+
+}  // namespace
+
+V2MatParts resolve_fitq2_parts(const V2Manifest & manifest,
+                               const std::string & name,
+                               const V2Packed & rec,
+                               const std::map<std::string, SafeTensor> & st_index) {
+    return resolve_v2_matrix_parts(manifest, name, rec.code, rec.rows, rec.cols,
+                                   rec.rot_in_log2, rec.rot_out_log2, rec.unit,
+                                   rec.sign_in, rec.part_s_row, rec.part_out_signs,
+                                   rec.part_streams, st_index);
+}
+
+V2MatParts resolve_fitq2_plain8_parts(const V2Manifest & manifest,
+                                      const std::string & name,
+                                      const V2Plain8 & rec,
+                                      const std::map<std::string, SafeTensor> & st_index) {
+    return resolve_v2_matrix_parts(manifest, name, kFitqCodePlain8, rec.rows, rec.cols,
+                                   rec.rot_in_log2, rec.rot_out_log2, 1.0f,
+                                   rec.sign_in, rec.part_s_row, rec.part_out_signs,
+                                   rec.part_u8, st_index);
+}
+
+V2TableParts resolve_fitq2_int8row_parts(const std::string & name,
+                                         const V2Int8Row & rec,
+                                         const std::map<std::string, SafeTensor> & st_index) {
+    if (rec.rows == 0 || rec.cols == 0) fail(name, "int8row rows/cols must be positive");
+    const SafeTensor & sc = check_f16_row_scale(name, rec.part_scale, rec.rows, st_index, "int8row");
+    const SafeTensor & u8 = need_st(st_index, rec.part_u8, name);
+    const uint64_t expect_u8_bytes = uint64_t(rec.rows) * uint64_t(rec.cols);
+    if (u8.dtype != "U8" || u8.bytes != expect_u8_bytes ||
+        u8.shape.size() != 2 || u8.shape[0] != rec.rows || u8.shape[1] != rec.cols)
+        fail(name, "int8row u8 dtype/shape/size mismatch (expected U8 [rows, cols])");
+    return {kFitqCodePlain8, rec.rows, rec.cols, 1.0f, sc, u8};
+}
+
+V2TableParts resolve_fitq2_packedrow_parts(const std::string & name,
+                                           const V2PackedRow & rec,
+                                           const std::map<std::string, SafeTensor> & st_index) {
+    if (!fitq_is_v2_packed_code(rec.code)) fail(name, "invalid packedrow code");
+    if (rec.rows == 0 || rec.cols == 0) fail(name, "packedrow rows/cols must be positive");
+    if (!std::isfinite(rec.unit) || rec.unit <= 0.0f) fail(name, "invalid packedrow unit");
+    const uint32_t rw = fitq2_row_words(rec.code, rec.cols);
+    if (rw == 0u) fail(name, "invalid packedrow width");
+    const SafeTensor & sc = check_f16_row_scale(name, rec.part_scale, rec.rows, st_index, "packedrow");
+    const SafeTensor & st = need_st(st_index, rec.part_streams, name);
+    const uint64_t expect_st_bytes = uint64_t(rec.rows) * uint64_t(rw) * 4u;
+    if (st.dtype != "U32" || st.bytes != expect_st_bytes ||
+        st.shape.size() != 2 || st.shape[0] != rec.rows || st.shape[1] != rw)
+        fail(name, "packedrow streams dtype/shape/size mismatch (expected U32 [rows, row_words])");
+    return {rec.code, rec.rows, rec.cols, rec.unit, sc, st};
 }
 
 bool try_validate_fitq2_header(const char * data, size_t size,
@@ -650,29 +943,37 @@ bool try_validate_fitq2_header(const char * data, size_t size,
     FitqMat hdr{};
     std::memcpy(&hdr, data, sizeof hdr);
     if (hdr.magic != FitqMat{}.magic) return bad("magic");
-    if (!is_v2_code(hdr.code)) return bad("code");
+    if (!fitq_is_v2_code(hdr.code)) return bad("code");
     if (expected_code >= 0 && hdr.code != uint8_t(expected_code)) return bad("type/code");
+    const bool plain8 = hdr.code == kFitqCodePlain8;
+    if (plain8 && require_expert == 1) return bad("code");
     if (hdr.rows == 0 || (hdr.rows % 128u) != 0) return bad("rows");
     if (expected_rows > 0 && hdr.rows != uint64_t(expected_rows)) return bad("rows");
     if (hdr.cols == 0 || (hdr.cols % 128u) != 0) return bad("cols");
     if (expected_cols > 0 && hdr.cols != uint64_t(expected_cols)) return bad("cols");
-    if (hdr.rot_in_log2 != 7) return bad("rot_in_log2");
+    if (plain8) {
+        if (hdr.rot_in_log2 != 0 && hdr.rot_in_log2 != 7) return bad("rot_in_log2");
+    } else {
+        if (hdr.rot_in_log2 != 7) return bad("rot_in_log2");
+    }
     if (hdr.rot_out_log2 != 0 && hdr.rot_out_log2 != 7) return bad("rot_out_log2");
     for (uint32_t r : hdr.reserved) if (r != 0) return bad("reserved");
+    const bool has_in = hdr.rot_in_log2 != 0;
     const bool has_out = hdr.rot_out_log2 != 0;
-    const uint8_t want_flags = uint8_t(kFitqV2Flags | kFitqFlagInSign | (has_out ? kFitqFlagOutSign : 0u));
+    const uint8_t base_flags = plain8 ? kFitqV2Plain8Flags : kFitqV2Flags;
+    const uint8_t want_flags = uint8_t(base_flags | (has_in ? kFitqFlagInSign : 0u) | (has_out ? kFitqFlagOutSign : 0u));
     if (hdr.flags != want_flags) return bad("flags");
-    if (hdr.sign_bytes != hdr.cols / 8u) return bad("sign_bytes");
+    if (hdr.sign_bytes != (has_in ? hdr.cols / 8u : 0u)) return bad("sign_bytes");
     if (hdr.row_scale_bytes != uint64_t(hdr.rows) * 4u) return bad("row_scale_bytes");
     if (hdr.out_sign_bytes != (has_out ? hdr.rows / 8u : 0u)) return bad("out_sign_bytes");
-    const uint64_t tile_b = fitq_tile_bytes(hdr.code);
-    const uint64_t tiles = (uint64_t(hdr.rows) / 16u) * (uint64_t(hdr.cols) / 16u);
-    if (tile_b == 0 || hdr.stream_bytes != tiles * tile_b) return bad("stream_bytes");
-    if (!std::isfinite(hdr.unit) || hdr.unit <= 0.0f) return bad("unit");
+    const uint64_t expect_streams =
+        (uint64_t(hdr.rows) / 16u) * (uint64_t(hdr.cols) / 16u) * uint64_t(fitq_tile_bytes(hdr.code));
+    if (expect_streams == 0u || uint64_t(hdr.stream_bytes) != expect_streams) return bad("stream_bytes");
+    if (!std::isfinite(hdr.unit) || hdr.unit <= 0.0f || (plain8 && hdr.unit != 1.0f)) return bad("unit");
     if (!std::isfinite(hdr.centre) || hdr.centre != fitq_code_centre(hdr.code)) return bad("centre");
-    if (require_expert == 0 && hdr.slot_bytes != 0) return bad("slot_bytes");
+    if ((require_expert == 0 || plain8) && hdr.slot_bytes != 0) return bad("slot_bytes");
     if (require_expert == 1 && hdr.slot_bytes == 0) return bad("slot_bytes");
-    const uint64_t st_off = fitq_stream_offset(hdr, false);
+    const uint64_t st_off = fitq_stream_offset(hdr, hdr.slot_bytes != 0);
     if (hdr.slot_bytes != 0) {
         if ((hdr.slot_bytes % 64u) != 0 || hdr.slot_bytes != size ||
             st_off > size || hdr.stream_bytes > size - st_off) {
@@ -702,10 +1003,7 @@ std::vector<char> reorder_fitq2_payload(std::span<const char> raw,
                                         const std::vector<uint32_t> & row_order, uint64_t row_block, uint64_t row_offset,
                                         const std::vector<uint32_t> & col_order, uint64_t col_block, uint64_t col_offset) {
     const FitqMat hdr = validate_fitq2_header(raw, 0, 0, -1, -1, "fitq_v2: reorder");
-    const uint32_t tile_b = fitq_tile_bytes(hdr.code);
-    const uint64_t kt = uint64_t(hdr.cols) / 16u;
-    const uint64_t nt = uint64_t(hdr.rows) / 16u;
-    const uint64_t st_off = fitq_stream_offset(hdr, false);
+    const uint64_t st_off = fitq_stream_offset(hdr, hdr.slot_bytes != 0);
     validate_order(row_order, row_block, row_offset, hdr.rows, "row_order");
     validate_order(col_order, col_block, col_offset, hdr.cols, "col_order");
     if (row_order.empty() && col_order.empty()) return std::vector<char>(raw.begin(), raw.end());
@@ -727,7 +1025,7 @@ std::vector<char> reorder_fitq2_payload(std::span<const char> raw,
                         raw.data() + sec_off + off_b + uint64_t(order[j]) * block_b, size_t(block_b));
         }
     };
-    if (!col_order.empty()) permute_blocks(in_off, col_order, col_block / 8u, col_offset / 8u);
+    if (!col_order.empty() && hdr.sign_bytes > 0) permute_blocks(in_off, col_order, col_block / 8u, col_offset / 8u);
     if (!row_order.empty()) {
         permute_blocks(sr_off, row_order, row_block * 4u, row_offset * 4u);
         if (hdr.out_sign_bytes > 0) permute_blocks(out_off, row_order, row_block / 8u, row_offset / 8u);
@@ -735,11 +1033,81 @@ std::vector<char> reorder_fitq2_payload(std::span<const char> raw,
 
     const char * src_st = raw.data() + st_off;
     char * dst_st = out.data() + st_off;
-    for (uint64_t k = 0; k < kt; ++k) {
-        const uint64_t ks = map_block_index(col_order, col_block, col_offset, k * 16u) / 16u;
-        for (uint64_t n = 0; n < nt; ++n) {
-            const uint64_t ns = map_block_index(row_order, row_block, row_offset, n * 16u) / 16u;
-            std::memcpy(dst_st + (k * nt + n) * tile_b, src_st + (ks * nt + ns) * tile_b, tile_b);
+    if (hdr.code == kFitqCodePlain8) {
+        for (uint64_t r = 0; r < hdr.rows; ++r) {
+            const uint64_t rs = map_block_index(row_order, row_block, row_offset, r);
+            if (col_order.empty()) {
+                std::memcpy(dst_st + r * hdr.cols, src_st + rs * hdr.cols, hdr.cols);
+            } else {
+                for (uint64_t c = 0; c < hdr.cols; c += 128u) {
+                    const uint64_t cs = map_block_index(col_order, col_block, col_offset, c);
+                    std::memcpy(dst_st + r * hdr.cols + c, src_st + rs * hdr.cols + cs, 128u);
+                }
+            }
+        }
+    } else {
+        const uint32_t tile_b = fitq_tile_bytes(hdr.code);
+        const uint64_t kt = uint64_t(hdr.cols) / 16u;
+        const uint64_t nt = uint64_t(hdr.rows) / 16u;
+        for (uint64_t k = 0; k < kt; ++k) {
+            const uint64_t ks = map_block_index(col_order, col_block, col_offset, k * 16u) / 16u;
+            for (uint64_t n = 0; n < nt; ++n) {
+                const uint64_t ns = map_block_index(row_order, row_block, row_offset, n * 16u) / 16u;
+                std::memcpy(dst_st + (k * nt + n) * tile_b, src_st + (ks * nt + ns) * tile_b, tile_b);
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<char> slice_fitq2_dense_rows(std::span<const char> raw, uint32_t row_start, uint32_t row_count) {
+    const FitqMat hdr = validate_fitq2_header(raw, 0, 0, -1, /*require_expert=*/0, "fitq_v2: slice_rows");
+    if (row_count == 0u || (row_start % 128u) != 0u || (row_count % 128u) != 0u ||
+        uint64_t(row_start) + uint64_t(row_count) > uint64_t(hdr.rows)) {
+        fail("slice_rows", "row range must be non-empty 128-aligned slice within tensor rows");
+    }
+    const bool plain8 = hdr.code == kFitqCodePlain8;
+    const bool has_out = hdr.rot_out_log2 != 0;
+    const uint64_t sub_sr_b = uint64_t(row_count) * 4u;
+    const uint64_t sub_out_b = has_out ? (uint64_t(row_count) / 8u) : 0u;
+    const uint64_t sub_st_b =
+        (uint64_t(row_count) / 16u) * (uint64_t(hdr.cols) / 16u) * uint64_t(fitq_tile_bytes(hdr.code));
+
+    FitqMat sub = hdr;
+    sub.rows = row_count;
+    sub.row_scale_bytes = uint32_t(sub_sr_b);
+    sub.out_sign_bytes = uint32_t(sub_out_b);
+    sub.stream_bytes = uint32_t(sub_st_b);
+    sub.slot_bytes = 0;
+
+    const uint64_t in_st_off = fitq_stream_offset(hdr, false);
+    const uint64_t out_st_off = fitq_stream_offset(sub, false);
+    std::vector<char> out(size_t(out_st_off + sub_st_b));
+    std::memcpy(out.data(), &sub, sizeof sub);
+    if (hdr.sign_bytes > 0) std::memcpy(out.data() + sizeof sub, raw.data() + sizeof hdr, hdr.sign_bytes);
+
+    const uint64_t sr_src = sizeof(FitqMat) + uint64_t(hdr.sign_bytes);
+    const uint64_t sr_dst = sizeof(FitqMat) + uint64_t(sub.sign_bytes);
+    std::memcpy(out.data() + sr_dst, raw.data() + sr_src + uint64_t(row_start) * 4u, size_t(sub_sr_b));
+    if (has_out) {
+        std::memcpy(out.data() + sr_dst + sub_sr_b,
+                    raw.data() + sr_src + hdr.row_scale_bytes + uint64_t(row_start) / 8u,
+                    size_t(sub_out_b));
+    }
+
+    const char * src_st = raw.data() + in_st_off;
+    char * dst_st = out.data() + out_st_off;
+    if (plain8) {
+        std::memcpy(dst_st, src_st + uint64_t(row_start) * uint64_t(hdr.cols), size_t(sub_st_b));
+    } else {
+        const uint32_t tile_b = fitq_tile_bytes(hdr.code);
+        const uint64_t kt = uint64_t(hdr.cols) / 16u;
+        const uint64_t nt = uint64_t(hdr.rows) / 16u;
+        const uint64_t nt0 = uint64_t(row_start) / 16u;
+        const uint64_t nt_sub = uint64_t(row_count) / 16u;
+        const uint64_t sub_col_b = nt_sub * uint64_t(tile_b);
+        for (uint64_t k = 0; k < kt; ++k) {
+            std::memcpy(dst_st + k * sub_col_b, src_st + (k * nt + nt0) * uint64_t(tile_b), size_t(sub_col_b));
         }
     }
     return out;
@@ -756,7 +1124,8 @@ bool try_concat_fitq2_dense_payloads(std::span<const std::span<const char>> part
         out.clear();
         return false;
     }
-    const uint32_t tile_b = fitq_tile_bytes(base.code);
+    const bool plain8 = base.code == kFitqCodePlain8;
+    const uint64_t chunks = plain8 ? 1u : (uint64_t(base.cols) / 16u);
     const char * base_in_signs = parts[0].data() + sizeof(FitqMat);
 
     struct PartInfo {
@@ -765,34 +1134,33 @@ bool try_concat_fitq2_dense_payloads(std::span<const std::span<const char>> part
         uint64_t chunk_bytes = 0;
     };
     std::vector<PartInfo> info(parts.size());
-    info[0] = {base, parts[0].data() + fitq_stream_offset(base, false), (uint64_t(base.rows) / 16u) * uint64_t(tile_b)};
+    info[0] = {base, parts[0].data() + fitq_stream_offset(base, false), uint64_t(base.stream_bytes) / chunks};
     uint64_t total_rows = base.rows;
+    uint64_t stream_b = base.stream_bytes;
     for (size_t i = 1; i < parts.size(); ++i) {
         FitqMat h{};
         if (!try_validate_fitq2_header(parts[i].data(), parts[i].size(), 0, int64_t(base.cols),
                                        int(base.code), /*require_expert=*/0, h) ||
-            h.rot_out_log2 != base.rot_out_log2 || h.unit != base.unit ||
-            std::memcmp(parts[i].data() + sizeof(FitqMat), base_in_signs, base.sign_bytes) != 0 ||
-            total_rows > uint64_t(std::numeric_limits<uint32_t>::max()) - uint64_t(h.rows)) {
+            h.rot_in_log2 != base.rot_in_log2 || h.rot_out_log2 != base.rot_out_log2 || h.unit != base.unit ||
+            (base.sign_bytes > 0 && std::memcmp(parts[i].data() + sizeof(FitqMat), base_in_signs, base.sign_bytes) != 0) ||
+            total_rows > uint64_t(std::numeric_limits<uint32_t>::max()) - uint64_t(h.rows) ||
+            stream_b > uint64_t(std::numeric_limits<uint32_t>::max()) - uint64_t(h.stream_bytes)) {
             out.clear();
             return false;
         }
         total_rows += h.rows;
-        info[i] = {h, parts[i].data() + fitq_stream_offset(h, false), (uint64_t(h.rows) / 16u) * uint64_t(tile_b)};
+        stream_b += h.stream_bytes;
+        info[i] = {h, parts[i].data() + fitq_stream_offset(h, false), uint64_t(h.stream_bytes) / chunks};
     }
 
     const bool has_out = base.rot_out_log2 != 0;
     const uint64_t row_scale_b = total_rows * 4u;
     const uint64_t out_sign_b = has_out ? (total_rows / 8u) : 0u;
-    const uint64_t kt = uint64_t(base.cols) / 16u;
-    const uint64_t total_nt = total_rows / 16u;
     if (row_scale_b > std::numeric_limits<uint32_t>::max() ||
-        out_sign_b > std::numeric_limits<uint32_t>::max() ||
-        kt > (uint64_t(std::numeric_limits<uint32_t>::max()) / uint64_t(tile_b)) / total_nt) {
+        out_sign_b > std::numeric_limits<uint32_t>::max()) {
         out.clear();
         return false;
     }
-    const uint64_t stream_b = kt * total_nt * uint64_t(tile_b);
 
     FitqMat merged = base;
     merged.rows = uint32_t(total_rows);
@@ -809,7 +1177,7 @@ bool try_concat_fitq2_dense_payloads(std::span<const std::span<const char>> part
     // Build into a fresh buffer so callers may safely pass spans aliasing `out`.
     std::vector<char> tmp(size_t(st_off + stream_b));
     std::memcpy(tmp.data(), &merged, sizeof(merged));
-    std::memcpy(tmp.data() + sizeof(FitqMat), base_in_signs, merged.sign_bytes);
+    if (merged.sign_bytes > 0) std::memcpy(tmp.data() + sizeof(FitqMat), base_in_signs, merged.sign_bytes);
 
     const uint64_t sr_dst_base = sizeof(FitqMat) + uint64_t(merged.sign_bytes);
     const uint64_t out_dst_base = sr_dst_base + row_scale_b;
@@ -827,7 +1195,7 @@ bool try_concat_fitq2_dense_payloads(std::span<const std::span<const char>> part
     }
 
     char * dst = tmp.data() + st_off;
-    for (uint64_t k = 0; k < kt; ++k) {
+    for (uint64_t k = 0; k < chunks; ++k) {
         for (size_t i = 0; i < parts.size(); ++i) {
             const uint64_t cb = info[i].chunk_bytes;
             std::memcpy(dst, info[i].stream + k * cb, size_t(cb));

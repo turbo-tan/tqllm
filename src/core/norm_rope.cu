@@ -7,6 +7,7 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 
 namespace tqllm_cuda {
@@ -85,7 +86,8 @@ void fn_rope_table_mrope(float2 * table, int64_t positions, const int * mpos, in
         positions * (rot / 2) > std::numeric_limits<int>::max() * int64_t(256))
         throw std::invalid_argument("Flash-Next M-RoPE table: invalid shape or pointer");
     fn_rope_table_mrope_k<<<unsigned((positions * (rot / 2) + 255) / 256), 256, 0, s>>>(table, positions, mpos, npos, rdelta, rot, theta, sec_h, sec_w);
-    if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("M-RoPE table: launch failed");
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("M-RoPE table: launch failed: ") + cudaGetErrorString(e));
 }
 namespace { struct RopeOverride { const float2 * tab = nullptr; int64_t positions = 0; int rot = 0; float theta = 0.f; } g_rope_override; }
 void fn_set_rope_override(const float2 * table, int64_t positions, int rot, float theta) {
@@ -121,7 +123,10 @@ const float2 * fn_rope_positions(int64_t last, int rot, float theta, cudaStream_
     float2 * p = nullptr;
     if (cudaMalloc(&p, size_t(want) * half * sizeof(float2)) != cudaSuccess) { cudaGetLastError(); return nullptr; }
     fn_rope_table_k<<<unsigned((want * half + 255) / 256), 256, 0, s>>>(p, int(want), 0, rot, theta);
-    if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("RoPE position table: launch failed");
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        (void) cudaFree(p);
+        throw std::runtime_error(std::string("RoPE position table: launch failed: ") + cudaGetErrorString(e));
+    }
     if (t.p) { cudaDeviceSynchronize(); cudaFree(t.p); }
     t.p = p; t.positions = want;
     return p;

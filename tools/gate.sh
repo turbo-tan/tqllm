@@ -66,7 +66,7 @@ for l in open(os.path.join(tools, "gate.env.example")):
         known.add(m[2])
         if not m[1]: needed.add(m[2])
     elif l.startswith("# setting:"): known |= set(l.split()[2:])
-READS = re.compile(r"(?:getenv\(|environ(?:\.get\(|\.pop\(|\[))([^;)\]\n]*)")
+READS = re.compile(r"\b(?:(?:getenv|env_(?:bool|int))\(|environ(?:\.get\(|\.pop\(|\[))([^;)\]\n]*)")
 def reads(path):
     return {v for a in READS.findall(open(path, errors="replace").read()) for v in re.findall(r"[\"']([A-Za-z_]\w*)[\"']", a)}
 

@@ -59,10 +59,11 @@ float x3_pack_block128(const float * x128, const uint16_t * suh128, float * xh12
 // Contiguous K-sliced matmul streaming over trellis[kt0..kt1-1][nt_lo..nt_hi-1] in linear memory order
 // (nt_hi < 0 defaults to rows / 16). `xh_slice[t]` points to `(kt1 - kt0) * 16` Hadamard-transformed floats
 // for token `t` (`0 <= t < m`). Writes (or accumulates when `accumulate` is true) unscaled natural-order
-// partial sums `[(nt_hi - nt_lo) * 16]` to `acc_ptrs[t]`.
+// partial sums `[(nt_hi - nt_lo) * 16]` to `acc_ptrs[t]`. Set `stream_once = false` when the caller reuses
+// the same `[kt0, kt1)` weight tiles across multiple token chunks in L2 cache (prefetches with T0 instead of NTA).
 void x3_matmul_kslice(const X3BodyView & w, const float * const * xh_slice, int m,
                       int kt0, int kt1, float * const * acc_ptrs, bool accumulate = false,
-                      int nt_lo = 0, int nt_hi = -1);
+                      int nt_lo = 0, int nt_hi = -1, bool stream_once = true);
 
 // Reduces `n_slices` partial K-slice buffers for 128-row output band `blk128`, applies mul1 scale/bias,
 // H128, and `svh`, writing 128 floats into `y_blk`. `acc_blk` (< 0 defaults to `blk128`) selects the

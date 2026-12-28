@@ -1,5 +1,6 @@
 // Flash-Next multi-sequence batched step and static CUDA graph cache.
 #include "fn_model.hpp"
+#include "core/pinned_host_cuda.hpp"
 #include "debug.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -53,7 +54,7 @@ struct FullMultiGraphs {
     int * h_toks_ptr() const { return h_in + kMaxSeqs * (1 + tqllm_cuda::kPleMetaInts); }
     void ensure_in() {
         if (!d_in) d_in = std::make_unique<Device<int>>(kInInts);
-        if (!h_in) ck(cudaHostAlloc(&h_in, size_t(kInInts) * sizeof(int), cudaHostAllocDefault));
+        if (!h_in) ck(tqllm::pin_host(reinterpret_cast<void **>(&h_in), size_t(kInInts) * sizeof(int)));
     }
     void clear() {
         if (!execs.empty()) cudaDeviceSynchronize();
@@ -144,7 +145,7 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
     for (auto * m : ms) m->join_accept();
     if (g_arena) g_arena->used = 0;
     ms[0]->last_multi_head_done = false;
-    const bool use_gpu_ple = cp.run.owns_ple(c) && cp.gpu_ple_iq4nl() != nullptr;
+    const bool use_gpu_ple = cp.run.owns_ple(c) && cp.gpu_ple() != nullptr;
     std::vector<Seg> segs; std::vector<uint64_t> rows, ple_rows; int n = 0;
     std::vector<std::vector<int>> ple_metas;
     if (use_gpu_ple) ple_metas.resize(ms.size(), std::vector<int>(tqllm_cuda::kPleMetaInts, 0));
@@ -180,7 +181,7 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
         max_kv_cap = std::max(max_kv_cap, m.kv_capacity);
     }
     static std::map<std::pair<const Checkpoint *, uint64_t>, int> multi_warmed;
-    const bool use_gpu_embd = (cp.gpu_embd_q5k() != nullptr);
+    const bool use_gpu_embd = (cp.gpu_embd() != nullptr);
     const int emb_tag = (use_gpu_embd ? 0 : 1) | (use_gpu_ple ? 2 : 0);
     std::vector<float> embedding;
     auto gather_host_embedding = [&] {
@@ -192,6 +193,13 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
         gm.release_buffers();
         gm.cp_ptr = &cp;
         gm.fail = false;
+        gm.kv_epoch = UINT64_MAX;
+    }
+    if (gm.kv_epoch != cp.rt.kv_epoch) {
+        // Re-warm eagerly (!d_pos) after kv_epoch changes so gather caches reset before capture.
+        gm.clear();
+        gm.kv_epoch = cp.rt.kv_epoch;
+        multi_warmed[std::make_pair(&cp, cp.rt.bank_epoch)] = 0;
     }
     const bool warmed_ok = eligible && !gm.fail && (++multi_warmed[std::make_pair(&cp, cp.rt.bank_epoch)] >= 2);
     if (warmed_ok) {
@@ -387,11 +395,11 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
                     if (!gm.pp[p] || gm.pp[p]->count < size_t(FullMultiGraphs::kMaxN) * width)
                         gm.pp[p] = std::make_unique<Device<float>>(size_t(FullMultiGraphs::kMaxN) * width);
                 gm.ensure_in();
-                if (!use_gpu_embd && !gm.h_de) ck(cudaHostAlloc(&gm.h_de, size_t(FullMultiGraphs::kMaxN) * size_t(h) * sizeof(float), cudaHostAllocDefault));
+                if (!use_gpu_embd && !gm.h_de) ck(tqllm::pin_host(reinterpret_cast<void **>(&gm.h_de), size_t(FullMultiGraphs::kMaxN) * size_t(h) * sizeof(float)));
                 if (greedy_head) {
                     if (!gm.head_in || gm.head_in->count < size_t(FullMultiGraphs::kMaxN) * h) gm.head_in = std::make_unique<Device<__half>>(size_t(FullMultiGraphs::kMaxN) * h);
                     if (!gm.d_verify_ids) gm.d_verify_ids = std::make_unique<Device<uint32_t>>(FullMultiGraphs::kMaxN);
-                    if (!gm.h_verify_ids) ck(cudaHostAlloc(&gm.h_verify_ids, size_t(FullMultiGraphs::kMaxN) * sizeof(uint32_t), cudaHostAllocDefault));
+                    if (!gm.h_verify_ids) ck(tqllm::pin_host(reinterpret_cast<void **>(&gm.h_verify_ids), size_t(FullMultiGraphs::kMaxN) * sizeof(uint32_t)));
                     if (cp.head_argmax_uses_topk16()) {
                         const size_t scr_f = (tqllm_cuda::u4h_topk16_scratch_bytes(FullMultiGraphs::kMaxN) + 3) / 4;
                         if (!gm.head_scr || gm.head_scr->count < scr_f) gm.head_scr = std::make_unique<Device<float>>(scr_f);
@@ -450,13 +458,13 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
                 {
                 auto residual = std::make_unique<Device<float>>(Device<float>::View{}, gm.res0->p, size_t(width) * n);
                 if (use_gpu_embd)
-                    tqllm_cuda::fn_gather_q5k_rows_f32(cp.gpu_embd_q5k(), gm.d_toks_ptr(), gm.de->p, h, n, cp.gpu_embd_vocab(), nullptr);
+                    tqllm_cuda::fn_gather_embd_rows_f32(cp.gpu_embd_type(), cp.gpu_embd(), gm.d_toks_ptr(), gm.de->p, h, n, cp.gpu_embd_vocab(), nullptr);
                 tqllm_cuda::hc_init(gm.de->p, residual->p, h, c.hc, n, nullptr);
                 const float * dp_ptr = nullptr;
                 if (use_gpu_ple) {
                     for (size_t i = 0; i < segs.size(); ++i)
-                        tqllm_cuda::fn_gather_ple_iq4nl(cp.gpu_ple_iq4nl(), gm.d_ple_meta_ptr(int(i)),
-                                                        gm.d_toks_ptr() + segs[i].off, gm.dp->p + size_t(segs[i].off) * h, cp.gpu_ple_hash(), segs[i].n, nullptr);
+                        tqllm_cuda::fn_gather_ple(cp.gpu_ple_type(), cp.gpu_ple(), gm.d_ple_meta_ptr(int(i)),
+                                                  gm.d_toks_ptr() + segs[i].off, gm.dp->p + size_t(segs[i].off) * h, cp.gpu_ple_hash(), segs[i].n, nullptr);
                     dp_ptr = gm.dp->p;
                 } else if (cp.run.owns_ple(c)) {
                     dp_ptr = gm.dp->p;
@@ -562,7 +570,7 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
     std::unique_ptr<Device<float>> de;
     if (use_gpu_embd) {
         de = std::make_unique<Device<float>>(size_t(n) * h);
-        tqllm_cuda::fn_gather_q5k_rows_f32(cp.gpu_embd_q5k(), ensure_toks(), de->p, h, n, cp.gpu_embd_vocab(), nullptr);
+        tqllm_cuda::fn_gather_embd_rows_f32(cp.gpu_embd_type(), cp.gpu_embd(), ensure_toks(), de->p, h, n, cp.gpu_embd_vocab(), nullptr);
     } else {
         gather_host_embedding();
         de = std::make_unique<Device<float>>(embedding.size()); de->put(embedding);
@@ -580,8 +588,8 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
         d_meta.put(flat_metas);
         const int * toks_p = ensure_toks();
         for (size_t i = 0; i < segs.size(); ++i)
-            tqllm_cuda::fn_gather_ple_iq4nl(cp.gpu_ple_iq4nl(), d_meta.p + i * size_t(tqllm_cuda::kPleMetaInts),
-                                            toks_p + segs[i].off, dp_buf->p + size_t(segs[i].off) * h, cp.gpu_ple_hash(), segs[i].n, nullptr);
+            tqllm_cuda::fn_gather_ple(cp.gpu_ple_type(), cp.gpu_ple(), d_meta.p + i * size_t(tqllm_cuda::kPleMetaInts),
+                                      toks_p + segs[i].off, dp_buf->p + size_t(segs[i].off) * h, cp.gpu_ple_hash(), segs[i].n, nullptr);
         dp_ptr = dp_buf->p;
     } else if (cp.run.owns_ple(c)) {
         ple = cp.file("per_layer_token_embd.weight").gather_rows("per_layer_token_embd.weight", ple_rows);

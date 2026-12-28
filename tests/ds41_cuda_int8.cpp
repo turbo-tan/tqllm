@@ -183,9 +183,9 @@ void test_exl3_direct_and_edge_cases(const std::string &parent_dir) {
         if (ref_quant && i8_opt == 1) check(ds.i8_gemm != nullptr, "prefill_int8=1 enables Int8Gemm on EXL3 dense weights");
         if (ref_quant && i8_opt < 0 && tqllm_cuda::Int8Gemm::default_on())
             check(ds.i8_gemm != nullptr, "prefill_int8=auto enables Int8Gemm by default on EXL3 dense weights");
-        eng->spec_prefill_begin(prompt, 4, -1);
+        eng->chunked_prefill()->spec_prefill_begin(prompt, 4, -1);
         if (out_ldq && ds.super_pf_work) *out_ldq = ds.super_pf_work->layer_dq_bytes;
-        while (eng->spec_prefill_step()) {}
+        while (eng->chunked_prefill()->spec_prefill_step()) {}
         check(eng->first_logits(lg_out), "dense INT8 parity: first_logits ready");
         while (eng->spec_advance()) {}
         return eng->spec_finish(nullptr);
@@ -347,8 +347,8 @@ void test_gguf_slab_dense_int8_parity(const std::string &iq_path) {
             check(ds.i8_gemm != nullptr && ds.dense_i8_path(ds.local[0].qa.mat) == Ds41DenseI8Path::Slab,
                   "GGUF Q4_K dense weight selects Ds41DenseI8Path::Slab");
         }
-        eng->spec_prefill_begin(p, 4, -1);
-        while (eng->spec_prefill_step()) {}
+        eng->chunked_prefill()->spec_prefill_begin(p, 4, -1);
+        while (eng->chunked_prefill()->spec_prefill_step()) {}
         check(eng->first_logits(lg_out), "GGUF Slab INT8: first_logits ready");
         while (eng->spec_advance()) {}
         return eng->spec_finish(nullptr);

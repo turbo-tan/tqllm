@@ -218,6 +218,40 @@ inline void append_xml_tool_param_value(
     if (!as_json) jstr_fn(args, value);
 }
 
+// The one end of every text format's parser. `left`: what looked like a call and could not be read as one; `open`: the last
+// call has no end. A reply the model ended keeps `left` in its answer, so nothing disappears without a word. A reply cut by
+// the client's own stop text strips `left` and keeps "stop". A reply cut by the token limit or engine never emits a
+// half-written call in `tool_calls`, preserves `left` in `text`, and keeps "length".
+template <class ResT>
+inline void end_tool_calls(ResT & r, size_t prose_end, const std::string & left, bool open) {
+    const bool cut = r.finish_reason == "length" || r.at_stop_text, keep = !r.at_stop_text && !left.empty();
+    if (r.tool_calls.empty() && keep) return;
+    std::string text = atem_trim(std::string_view(r.text).substr(0, prose_end));
+    if (keep) text += (text.empty() ? "" : "\n") + atem_trim(left);
+    r.text = std::move(text);
+    if (!r.tool_calls.empty() && !(cut && open)) r.finish_reason = "tool_calls";
+}
+
+inline size_t atem_cut_opener(std::string_view t, size_t from) {
+    static constexpr std::string_view kCallsOpen = "<atem:function_calls>";
+    static constexpr std::string_view kCallsClose = "</atem:function_calls>";
+    static constexpr std::string_view kInvOpen = "<atem:invoke ";
+    for (size_t p = t.find('<', from); p != std::string_view::npos; p = t.find('<', p + 1)) {
+        const std::string_view tail = t.substr(p);
+        if (tail.starts_with(kCallsOpen)) {
+            const size_t rest = tail.find_first_not_of(" \t\r\n", kCallsOpen.size());
+            if (rest != std::string_view::npos && tail.substr(rest).starts_with(kCallsClose)) {
+                p += rest + kCallsClose.size() - 1;
+                continue;
+            }
+            return p;
+        }
+        if (tail.starts_with("<atem:invoke") || kCallsOpen.starts_with(tail) || kInvOpen.starts_with(tail))
+            return p;
+    }
+    return std::string_view::npos;
+}
+
 template <class ResT, class CallT, class JsonStrFn>
 inline bool extract_atem_tool_calls_impl(
     ResT & r,
@@ -235,20 +269,36 @@ inline bool extract_atem_tool_calls_impl(
     const size_t first_inv = r.text.find(kInvOpen);
     if (first_calls == std::string::npos && first_inv == std::string::npos) return false;
 
-    const size_t cut = std::min(first_calls, first_inv);
+    const size_t prose_end = std::min(first_calls, first_inv);
+    const bool cut = r.finish_reason == "length" || r.at_stop_text;
+    std::string left;
+    bool open = false;
     size_t at = first_inv;
+    if (at == std::string::npos) {
+        left = atem_trim(std::string_view(r.text).substr(first_calls + kCallsOpen.size()));
+        open = left.empty();
+        if (left == "</atem:function_calls>") left.clear();
+        else if (open && cut) left = r.text.substr(first_calls);
+    }
     while (at != std::string::npos) {
-        at = r.text.find(kInvOpen, at);
-        if (at == std::string::npos) break;
+        const size_t next_inv = r.text.find(kInvOpen, at);
+        if (next_inv == std::string::npos) break;
+        at = next_inv;
         const size_t tag_beg = at + kInvOpen.size();
         const size_t tag_end = r.text.find('>', tag_beg);
-        if (tag_end == std::string::npos) break;
+        if (tag_end == std::string::npos) {
+            left += r.text.substr(at);
+            open = true;
+            break;
+        }
         const bool inv_self = (tag_end > tag_beg && r.text[tag_end - 1] == '/');
         const size_t open_len = (inv_self ? tag_end - 1 : tag_end) - tag_beg;
         const std::string_view open_tag(r.text.data() + tag_beg, open_len);
         CallT call;
         if (!atem_parse_name_attr(open_tag, call.name)) {
-            at = tag_end + 1;
+            const size_t next = r.text.find(kInvOpen, tag_end + 1);
+            left += r.text.substr(at, next == std::string::npos ? next : next - at);
+            at = next;
             continue;
         }
         if (inv_self) {
@@ -261,7 +311,7 @@ inline bool extract_atem_tool_calls_impl(
         std::string args = "{";
         size_t pos = tag_end + 1;
         bool inv_complete = false;
-        while (pos < r.text.size()) {
+        for (;;) {
             const size_t par_at = r.text.find(kParOpen, pos);
             const size_t inv_end = r.text.find(kInvClose, pos);
             if (par_at != std::string::npos && (inv_end == std::string::npos || par_at < inv_end)) {
@@ -296,14 +346,31 @@ inline bool extract_atem_tool_calls_impl(
                 inv_complete = true;
                 break;
             } else {
+                // Every parameter is closed and the model ended the reply: only the closing tag is missing. Anything else
+                // behind the last parameter is the start of a further one.
+                const std::string tail = atem_trim(std::string_view(r.text).substr(pos));
+                if (!cut && (tail.empty() || tail == "</atem:function_calls>")) {
+                    call.arguments = args + "}";
+                    r.tool_calls.push_back(std::move(call));
+                    at = std::string::npos;
+                    inv_complete = true;
+                }
                 break;
             }
         }
-        if (!inv_complete) break;
+        if (!inv_complete) {
+            left += r.text.substr(at);
+            open = true;
+            break;
+        }
     }
-    // Always strip the <atem:...> prefix so truncated XML on max_tokens never leaks into content.
-    r.text = atem_trim(std::string_view(r.text).substr(0, cut));
-    if (!r.tool_calls.empty()) r.finish_reason = "tool_calls";
+    if (cut && !open && !r.tool_calls.empty() && at != std::string::npos) {
+        if (const size_t p = atem_cut_opener(r.text, at); p != std::string::npos) {
+            left += r.text.substr(p);
+            open = true;
+        }
+    }
+    end_tool_calls(r, prose_end, left, open);
     return true;
 }
 

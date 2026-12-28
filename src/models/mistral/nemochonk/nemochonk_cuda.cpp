@@ -46,7 +46,10 @@ void NemoChonkCuda::validate(const uint32_t * ids, uint32_t pos, size_t n) const
 void NemoChonkCuda::synchronize() {
     nemochonk_check(cudaGetLastError(), "launching CUDA kernels");
     nemochonk_check(cudaStreamSynchronize(s()), "synchronizing CUDA stream");
+    cpu_out_up.settle();
+    mtp_embed_up.settle();
     graph_pos_up.settle();
+    gdp_rollback_pending = false;
     check_expert_slots();
 }
 
@@ -134,6 +137,9 @@ void NemoChonkCuda::drain_idle() {
             }
         }
         if (!tp) fit_host_tier();
+        if (!dripped_any && preload_paused) {
+            maybe_retry_paused_preload_local(/*enforce_cooldown=*/true);
+        }
         if (!dripped_any && local_preload_pending) {
             preload_full_banks_step_local(/*throw_on_error=*/false);
         }
@@ -290,7 +296,7 @@ BankOwner & NemoChonkCuda::banks() {
         };
         ops.stale = [this] {
             std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
-            clear_decode_graphs();
+            clear_bank_decode_graphs();
             if (preload_initialized) {
                 refresh_preload_state_local(/*reset_cursor=*/true);
             }
@@ -374,6 +380,14 @@ void NemoChonkCuda::verify(const uint32_t * tokens, int n, uint32_t pos, uint32_
 
 void NemoChonkCuda::commit(int k) {
     commit_verify(k);
+    if (gdp_rollback_pending) {
+        try {
+            synchronize();
+        } catch (...) {
+            fail();
+            throw;
+        }
+    }
 }
 
 bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t pos) {
@@ -847,6 +861,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
                 resume = 0;
             }
         }
+        reused_ = resume;
         if (pc_snap.pos > resume) {
             pc_snap.pos = 0;
             pc_snap.mtp_valid = false;
@@ -887,10 +902,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         mtp_live_ok = false;
         mtp_pending_count = 0;
 
-        std::vector<size_t> boundaries;
-        if (prompt_cache_on) {
-            boundaries = nemochonk_turn_boundaries(ids, tok_inst, tok_inst_end, cur_imgs);
-        }
+        std::vector<size_t> boundaries = nemochonk_turn_boundaries(ids, tok_inst, tok_inst_end, cur_imgs);
         auto inside_image = [&](size_t p) {
             for (const auto & im : cur_imgs) {
                 if (uint64_t(im.at) < uint64_t(p) && uint64_t(p) < uint64_t(im.at) + uint64_t(im.count)) return true;
@@ -918,7 +930,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
                                 pc_snap.pos = 0;
                                 pc_snap.mtp_valid = false;
                             }
-                        } else if (a != sys_target && !inside_image(a)) {
+                        } else if (a > sys_target && !inside_image(a)) {
                             anchor_target = a;
                         }
                     }
@@ -1002,8 +1014,8 @@ bool NemoChonkCuda::spec_prefill_step() {
         const int pos = int(cur.at);
         std::vector<int> super_passes;
         const int super_w = pf_session.allow_super ? choose_super_window(int(cur.left()), &super_passes) : 0;
-        // a super-window keeps the states at the two targets on its way; the chunks stop there
-        const int n = super_w > 0 ? super_w : cur.next(chunk, {pf_session.sys_target, pf_session.anchor_target});
+        // a super-window keeps the states at the two targets on its way; chunked prefills stop at prefix-invariant turn boundaries
+        const int n = super_w > 0 ? super_w : cur.next(chunk, pf_session.boundaries);
         const bool is_last = cur.last(n);
 
         const uint32_t tok = (super_w > 0)
@@ -1182,7 +1194,9 @@ bool NemoChonkCuda::spec_advance() {
     first_logits_ready = false;
     try {
         uint32_t pos = position;  // forward and commit_verify move the engine's own
-        return spec_runner.advance({generated, pending_token, pos, generation_limit, capacity}, spec_count, StepOps{*this});
+        const bool more = spec_runner.advance({generated, pending_token, pos, generation_limit, capacity}, spec_count, StepOps{*this});
+        if (more && local_preload_pending) preload_during_decode_step();
+        return more;
     } catch (...) {
         fail();
         throw;
@@ -1285,6 +1299,14 @@ void NemoChonkCuda::log_host_tier_profile() const {
 }
 
 std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
+    if (gdp_rollback_pending && !unusable) {
+        try {
+            synchronize();
+        } catch (...) {
+            fail();
+            throw;
+        }
+    }
     if (stats) {
         stats[0] = spec_count.steps;
         stats[1] = spec_count.drafted;
@@ -1295,13 +1317,6 @@ std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
     log_host_tier_profile();
     maybe_retry_paused_preload();
     return generated;
-}
-
-std::vector<uint32_t> NemoChonkCuda::generate_spec(const std::vector<uint32_t> & ids, uint32_t limit,
-                                                   int drafts, uint64_t * stats) {
-    spec_begin(ids, limit, drafts);
-    while (spec_advance()) {}
-    return spec_finish(stats);
 }
 
 void NemoChonkCuda::reset_recurrent_state() {
@@ -1356,7 +1371,7 @@ void NemoChonkCuda::ensure_verify_snapshots() {
 void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
     const size_t need = size_t(n) * size_t(seq_len);
     if (need <= dsa_idx_scores_cap) return;
-    clear_decode_graphs();
+    clear_dsa_decode_graphs();
     require_usable();
     const bool lazy_kv = dsa_kv.lazy() || dsa_ik_kv.lazy();
     const size_t alloc_n = nemochonk_indexer_scores_elems(n, seq_len, capacity, chunk, kNemoChonkIdxChunk, lazy_kv);
@@ -1387,10 +1402,13 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               size_t * planned_experts, size_t host_avail,
                                               bool enable_mtp, bool prompt_cache,
                                               int prefill_int8,
-                                              NemoChonkDenseQuant dense_quant) {
+                                              NemoChonkDenseQuant dense_quant,
+                                              SplitFitHint * fit_hint,
+                                              int chunk_override, int super_max_override) {
     return std::make_unique<NemoChonkCuda>(g, std::move(cfg), context, range, std::move(comm),
                                            expert_budget, keep_free, planned_experts, host_avail,
-                                           enable_mtp, prompt_cache, prefill_int8, dense_quant);
+                                           enable_mtp, prompt_cache, prefill_int8, dense_quant, fit_hint,
+                                           chunk_override, super_max_override);
 }
 
 void nemochonk_calibrate_cpu_lane(Engine & engine) {

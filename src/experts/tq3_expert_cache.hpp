@@ -13,6 +13,7 @@
 #include <future>
 #include <memory>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 namespace tqllm {
@@ -90,7 +91,7 @@ class MixedExpertCache {
                                   bool prefill_lot, bool protect_scan, bool demand_accounting = true,
                                   int verify_tokens = 1, bool defer_heat = false,
                                   size_t hot_stream_cap = kMaxHotStream);
-    int drip_from_loader(size_t budget);
+    int drip_from_loader(size_t budget, bool ram_only);
 public:
     using Source = std::function<std::array<ExpertPayload, 3>(int layer, int expert)>;
     MixedExpertCache(int layers, int experts, int hidden, int ff, int slots, size_t budget_bytes, Source, cudaStream_t);
@@ -106,6 +107,11 @@ public:
     void set_loader_miss_pipeline(bool enabled);
     // Opt in for 16-row x 4-block lane-contiguous tiled bank layout on loader/GPU-repack paths.
     void set_tiled_experts(bool enabled);
+    // Rearranges the bank of `layer`, which has a slot for every expert, into tiles in place. From then on every load of this
+    // cache writes tiles too, so a bank that a long prompt borrowed comes back as the kernels read it. A layer with a
+    // prepacked source needs `retile_source`, which rewrites that source as tiles (called on an idle device); without it this
+    // throws. Returns the projections that were tiled and those in a format without tiles.
+    std::pair<int, int> tile_resident_bank(int layer, const std::function<void()> & retile_source = {});
     // Opt in for dual-timescale scan-resistant victim policy (ARC-Heat, expert_heat_policy.hpp).
     void set_adaptive_heat(bool enabled);
     // Padded slots (GgufTensor::slot_bytes): `layouts` names what each expert of the projection stores. The bank and
@@ -115,6 +121,11 @@ public:
     // layer's first bank. More experts at once than SizedSlots::at_once() may then not fit together although the bank has
     // the slots: a caller that prepares such a set asks fit_prefix first and splits the set.
     void set_sized_slots(int layer, std::shared_ptr<const SizedSlots> slots);
+    // Compact host blocks for sized layers: projections packed back-to-back at each expert's own SizedSlots sizes
+    // instead of the widest slot stride. When a HostExpertTier is attached, layers automatically follow
+    // `tier->layer_has_compact_blocks(layer)` unless overridden per layer.
+    void set_compact_host_blocks(bool enabled);
+    void set_compact_host_blocks(int layer, bool enabled);
     // How many of ids[first ..] (at most `count`) one prepare can hold together, whatever the bank holds now: top-k or
     // more. Uniform slots: `count`. `slots`: of a bank of that size (a temporary one) instead of the layer's.
     size_t fit_prefix(int layer, const std::vector<int> & ids, size_t first, size_t count, int slots = 0);
@@ -123,6 +134,8 @@ public:
     // without a bank gets its size planned here (plan_slots), so ask this before slots(), which knows the target only.
     bool fits_together(int layer, const std::vector<int> & ids, int slots = 0);
     int sure_slots(int layer);
+    // For a step that is still to be chosen: the experts every layer is sure to hold at once (least_bank_slots). Plans nothing.
+    int least_slots() const;
     // `ids` (most important first) without the ones that find no slot beside the earlier ones; empty_only: in the bank's
     // empty slots, nothing evicted. Uniform slots: `ids`.
     std::vector<int> fit_subset(int layer, const std::vector<int> & ids, bool empty_only = false);
@@ -155,6 +168,9 @@ public:
     // Account for decode/verify misses executed on the CPU host-tier lane and return at most `max_promote`
     // expert IDs that warrant VRAM promotion (empty slots, or strictly hotter than the coldest resident
     // with hysteresis). Returned IDs are NOT accounted here so the caller can hand them to prepare()/prepare_verify().
+    // `require_in_tier`: restrict full-bank replacements to experts currently resident in HostExpertTier RAM.
+    // `require_empty_in_tier`: also restrict empty-slot fills to RAM-resident experts (avoids NVMe stalls on
+    // partial-RAM HostTier while keeping non-RAM misses on the async CPU lane).
     // When `async_promote` is non-null and the bank is full on a split host-tier GPU, hot replacement candidates
     // are placed into `*async_promote` (and accounted here) so the caller can execute them on the CPU/scratch
     // lane immediately and call `promote_async()` after layer compute with zero stall.
@@ -162,12 +178,14 @@ public:
                                               int n_tokens, bool defer_heat, bool has_gpu_hits,
                                               int max_promote = 1, bool require_in_tier = false,
                                               std::vector<int> * async_promote = nullptr,
-                                              float * async_promote_gain = nullptr);
-    // True when `layer` can run non-blocking background VRAM promotions on the cache's low-priority drip stream.
-    // Deterministic placement (NemoChonk; the first call turns it on): async copies count as landed only after the epoch
-    // that issued them (one det_tick per routed-MoE call), then the host waits for them, so residency never depends on
-    // DMA timing.
+                                              float * async_promote_gain = nullptr,
+                                              bool require_empty_in_tier = false);
+    // Deterministic placement: async copies count as landed only after the epoch that issued them
+    // (one det_tick per routed-MoE call), then the host waits for them, so residency never depends on DMA timing.
+    // `tier_lag` overrides the foreground tier_poll epoch lag (0 = default std::max(1, layers)); s.drip keeps full-pass lag.
+    void set_deterministic(bool on, uint64_t tier_lag = 0) noexcept;
     void det_tick();
+    // True when `layer` can run non-blocking background VRAM promotions on the cache's low-priority drip stream.
     bool can_promote_async(int layer) const;
     struct AsyncPromoteItem {
         int layer = -1;
@@ -179,7 +197,7 @@ public:
     int promote_async(int layer, const std::vector<int> & expert_ids, bool defer_heat = false);
     // Queue a paced batch of background D2H+H2D VRAM promotions across one or more layers in a single drip flight
     // (bounded by `max_bytes` when non-zero; always admits at least one valid item). Records per-layer `bank.ready`
-    // events and a single `drip_done` / `tier_epoch(drip)` at completion.
+    // events and a single `drip_done` / `tier_epoch(drip, full-pass lag)` at completion.
     int promote_async_batch(const std::vector<AsyncPromoteItem> & items, size_t max_bytes = 0);
     // Non-throwing drain of the background drip/async-promotion stream (for engine error cleanup & stream drains).
     bool quiesce_drip_noexcept() noexcept;
@@ -203,10 +221,11 @@ public:
                                    HostExpertTier::ReadIntoJob & out,
                                    int * cold_evict_budget = nullptr,
                                    const std::vector<uint8_t> * admit_mask = nullptr);
-    bool host_tier_read_into_done(const HostExpertTier::ReadIntoJob & out) const noexcept;
     // On throw, `out.ext_blocks` has already been unpinned and cleared; callers must not unpin again on error.
     void finish_host_tier_read_into(HostExpertTier::ReadIntoJob & out);
     void abort_host_tier_read_into(HostExpertTier::ReadIntoJob & out) noexcept;
+    // Synchronize and retire all queued HostExpertTier epoch events in FIFO order without advancing det_epoch.
+    void sync_host_tier_epochs();
     // Shared double-buffered transient GPU scratch bank for co-executing RAM-hit misses on GPU in parallel
     // with the CPU lane without evicting or demoting hot VRAM bank residents.
     struct TransientScratchBatch {
@@ -219,6 +238,8 @@ public:
     void attach_external_transient_scratch(void * dev_ptr, size_t bytes, int num_slots);
     void detach_external_transient_scratch() noexcept;
     int transient_scratch_slots() const;
+    void * transient_scratch_data() const noexcept;
+    size_t transient_scratch_bytes() const noexcept;
     TransientScratchBatch stage_transient_scratch(int layer, const std::vector<int> & expert_ids,
                                                   const std::vector<const char *> & ptrs, int group,
                                                   const uint8_t * ptr_row_major = nullptr);
@@ -262,8 +283,10 @@ public:
     // issued. release_bank / clear drop a layer's queue. Without a pack, drip_refill drops the queue unless
     // set_loader_drip(true) (DS41): then the queue keeps the caller's order and loads through the miss path, as guesses a
     // routed expert outlives.
+    // `ram_only`: when a HostExpertTier is active, skip queued experts not currently resident in host RAM so
+    // background refill never issues storage reads or contends with active decode NVMe fetches.
     void queue_refill(int layer, const std::vector<int> & expert_ids);
-    int drip_refill(size_t budget);
+    int drip_refill(size_t budget, bool ram_only = false);
     bool refill_queued() const;
     void set_loader_drip(bool on);
     // sm_70 one card: a prepare waits for the drip batch in flight only when it reads an expert the batch writes (and

@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -233,20 +234,102 @@ __global__ void layernorm_f32_k(const float * __restrict__ x, const float * __re
 }
 
 __global__ void clamped_relu_sqr_f32_k(const float * in, float * out_f32,
-                                       __half * __restrict__ out_h, int count, float clamp_scale) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    const float v = clamped_relu_sqr_dev(in[i], clamp_scale);
-    if (out_f32) out_f32[i] = v;
-    if (out_h) out_h[i] = __float2half(v);
+                                       __half * __restrict__ out_h, size_t count, float clamp_scale) {
+    const size_t stride = size_t(gridDim.x) * size_t(blockDim.x);
+    for (size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x); i < count; i += stride) {
+        const float v = clamped_relu_sqr_dev(in[i], clamp_scale);
+        if (out_f32) out_f32[i] = v;
+        if (out_h) out_h[i] = __float2half(v);
+    }
 }
 
+__global__ void __launch_bounds__(256) clamped_relu_sqr_f32_to_half_vec4_k(
+        const float * __restrict__ in, __half * __restrict__ out, size_t count, float clamp_scale) {
+    const size_t count4 = count >> 2;
+    const size_t total_work = count4 + (count & 3u);
+    const size_t stride = size_t(gridDim.x) * 256u;
+    for (size_t idx = size_t(blockIdx.x) * 256u + size_t(threadIdx.x); idx < total_work; idx += stride) {
+        if (idx < count4) {
+            const float4 f = reinterpret_cast<const float4 *>(in)[idx];
+            const __half2 h0 = __floats2half2_rn(clamped_relu_sqr_dev(f.x, clamp_scale),
+                                                 clamped_relu_sqr_dev(f.y, clamp_scale));
+            const __half2 h1 = __floats2half2_rn(clamped_relu_sqr_dev(f.z, clamp_scale),
+                                                 clamped_relu_sqr_dev(f.w, clamp_scale));
+            uint2 out_v;
+            out_v.x = *reinterpret_cast<const uint32_t *>(&h0);
+            out_v.y = *reinterpret_cast<const uint32_t *>(&h1);
+            reinterpret_cast<uint2 *>(out)[idx] = out_v;
+        } else {
+            const size_t ti = (count4 << 2) + (idx - count4);
+            out[ti] = __float2half(clamped_relu_sqr_dev(in[ti], clamp_scale));
+        }
+    }
+}
+
+__global__ void clamped_relu_sqr_f32_to_bf16_k(const float * __restrict__ in, __nv_bfloat16 * __restrict__ out,
+                                               size_t count, float clamp_scale) {
+    const size_t stride = size_t(gridDim.x) * size_t(blockDim.x);
+    for (size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x); i < count; i += stride) {
+        out[i] = __float2bfloat16_rn(clamped_relu_sqr_dev(in[i], clamp_scale));
+    }
+}
+
+__global__ void __launch_bounds__(256) clamped_relu_sqr_f32_to_bf16_vec4_k(
+        const float * __restrict__ in, __nv_bfloat16 * __restrict__ out, size_t count, float clamp_scale) {
+    const size_t count4 = count >> 2;
+    const size_t total_work = count4 + (count & 3u);
+    const size_t stride = size_t(gridDim.x) * 256u;
+    for (size_t idx = size_t(blockIdx.x) * 256u + size_t(threadIdx.x); idx < total_work; idx += stride) {
+        if (idx < count4) {
+            const float4 f = reinterpret_cast<const float4 *>(in)[idx];
+            const __nv_bfloat162 b0 = __floats2bfloat162_rn(clamped_relu_sqr_dev(f.x, clamp_scale),
+                                                           clamped_relu_sqr_dev(f.y, clamp_scale));
+            const __nv_bfloat162 b1 = __floats2bfloat162_rn(clamped_relu_sqr_dev(f.z, clamp_scale),
+                                                           clamped_relu_sqr_dev(f.w, clamp_scale));
+            uint2 out_v;
+            out_v.x = *reinterpret_cast<const uint32_t *>(&b0);
+            out_v.y = *reinterpret_cast<const uint32_t *>(&b1);
+            reinterpret_cast<uint2 *>(out)[idx] = out_v;
+        } else {
+            const size_t ti = (count4 << 2) + (idx - count4);
+            out[ti] = __float2bfloat16_rn(clamped_relu_sqr_dev(in[ti], clamp_scale));
+        }
+    }
+}
+
+// Note: `in` and `out` may alias in-place (`expert_up_b == expert_act_h`), so omit __restrict__ and __ldg.
 __global__ void clamped_relu_sqr_bf16_to_half_k(const __nv_bfloat16 * in, __half * out,
-                                                int count, float clamp_scale) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    const float v = clamped_relu_sqr_dev(__bfloat162float(in[i]), clamp_scale);
-    out[i] = __float2half(v);
+                                                size_t count, float clamp_scale) {
+    const size_t stride = size_t(gridDim.x) * size_t(blockDim.x);
+    for (size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x); i < count; i += stride) {
+        const float v = clamped_relu_sqr_dev(__bfloat162float(in[i]), clamp_scale);
+        out[i] = __float2half(v);
+    }
+}
+
+__global__ void __launch_bounds__(256) clamped_relu_sqr_bf16_to_half_vec8_k(
+        const __nv_bfloat16 * in, __half * out, size_t count, float clamp_scale) {
+    const size_t count8 = count >> 3;
+    const size_t total_work = count8 + (count & 7u);
+    const size_t stride = size_t(gridDim.x) * 256u;
+    for (size_t idx = size_t(blockIdx.x) * 256u + size_t(threadIdx.x); idx < total_work; idx += stride) {
+        if (idx < count8) {
+            const uint4 raw = reinterpret_cast<const uint4 *>(in)[idx];
+            __nv_bfloat16 bv[8];
+            memcpy(bv, &raw, sizeof(bv));
+            __half hv[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                hv[j] = __float2half(clamped_relu_sqr_dev(__bfloat162float(bv[j]), clamp_scale));
+            }
+            uint4 out_v;
+            memcpy(&out_v, hv, sizeof(out_v));
+            reinterpret_cast<uint4 *>(out)[idx] = out_v;
+        } else {
+            const size_t tail_i = (count8 << 3) + (idx - count8);
+            out[tail_i] = __float2half(clamped_relu_sqr_dev(__bfloat162float(in[tail_i]), clamp_scale));
+        }
+    }
 }
 
 __global__ void clamped_relu_sqr_bf16_to_half_grouped_k(const __nv_bfloat16 * in, __half * out,
@@ -327,23 +410,62 @@ __global__ void weighted_scatter_add_bf16_f32_k(const __nv_bfloat16 * __restrict
     atomicAdd(&dst[size_t(tok) * size_t(width) + size_t(d)], w * v);
 }
 
-// Deterministic merge: rows sorted by assignment id (token-major), one thread per (token run, column) adds the run's
-// rows in order, so the FP32 sum never depends on atomic arrival order.
+// Deterministic merge: rows sorted by assignment id (token-major).
+// When TokenBlock is true (dense batches: count >= 2 * tokens), each block owns tokens via grid-stride and binary
+// searches [tok * top_k, (tok + 1) * top_k) once per token, avoiding wasted CTAs on non-first assignment rows.
+// When TokenBlock is false (sparse batches), blocks iterate assignment rows and only the first row of a run sums it.
+template <bool TokenBlock>
 __global__ void weighted_sorted_add_bf16_f32_k(const __nv_bfloat16 * __restrict__ src, const int * __restrict__ sorted_asg,
                                                const int * __restrict__ src_row, const float * __restrict__ weights,
-                                               float * __restrict__ dst, int count, int width, int top_k) {
-    const int i = blockIdx.y;
-    if (i >= count) return;
+                                               float * __restrict__ dst, int tokens, int count, int width, int top_k) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= width) return;
-    const int tok = sorted_asg[i] / top_k;
-    if (i > 0 && sorted_asg[i - 1] / top_k == tok) return;  // not the first row of its token run
-    float acc = dst[size_t(tok) * size_t(width) + size_t(d)];
-    for (int j = i; j < count && sorted_asg[j] / top_k == tok; ++j) {
-        const int a = sorted_asg[j];
-        acc = __fadd_rn(acc, __fmul_rn(weights[a], __bfloat162float(src[size_t(src_row[j]) * size_t(width) + size_t(d)])));
+    if constexpr (TokenBlock) {
+        __shared__ int s_begin, s_end;
+        for (int tok = blockIdx.y; tok < tokens; tok += gridDim.y) {
+            if (threadIdx.x == 0) {
+                const int64_t first_key = int64_t(tok) * int64_t(top_k);
+                const int64_t last_key = first_key + int64_t(top_k);
+                int lo = 0, hi = count;
+                while (lo < hi) {
+                    const int mid = lo + ((hi - lo) >> 1);
+                    if (int64_t(sorted_asg[mid]) < first_key) lo = mid + 1;
+                    else hi = mid;
+                }
+                s_begin = lo;
+                hi = count;
+                while (lo < hi) {
+                    const int mid = lo + ((hi - lo) >> 1);
+                    if (int64_t(sorted_asg[mid]) < last_key) lo = mid + 1;
+                    else hi = mid;
+                }
+                s_end = lo;
+            }
+            __syncthreads();
+            if (d < width && s_begin < s_end) {
+                float acc = dst[size_t(tok) * size_t(width) + size_t(d)];
+                for (int j = s_begin; j < s_end; ++j) {
+                    const int a = sorted_asg[j];
+                    acc = __fadd_rn(acc, __fmul_rn(weights[a],
+                        __bfloat162float(src[size_t(src_row[j]) * size_t(width) + size_t(d)])));
+                }
+                dst[size_t(tok) * size_t(width) + size_t(d)] = acc;
+            }
+            __syncthreads();
+        }
+    } else {
+        if (d >= width) return;
+        for (int i = blockIdx.y; i < count; i += gridDim.y) {
+            const int tok = sorted_asg[i] / top_k;
+            if (i > 0 && sorted_asg[i - 1] / top_k == tok) continue;  // not the first row of its token run
+            float acc = dst[size_t(tok) * size_t(width) + size_t(d)];
+            for (int j = i; j < count && sorted_asg[j] / top_k == tok; ++j) {
+                const int a = sorted_asg[j];
+                acc = __fadd_rn(acc, __fmul_rn(weights[a],
+                    __bfloat162float(src[size_t(src_row[j]) * size_t(width) + size_t(d)])));
+            }
+            dst[size_t(tok) * size_t(width) + size_t(d)] = acc;
+        }
     }
-    dst[size_t(tok) * size_t(width) + size_t(d)] = acc;
 }
 
 __global__ void scatter_rows_bf16_vec8_k(const uint4 * __restrict__ src, const int * __restrict__ dst_idx,
@@ -716,21 +838,59 @@ void layernorm_f32(const float * x, const float * w, const float * b,
     check_launch("layernorm_f32");
 }
 
+static inline unsigned relu_grid_blocks(size_t total_work, size_t threads) noexcept {
+    constexpr size_t kMaxGridX = 0x7FFFFFFFu;
+    const size_t b = (total_work + threads - 1u) / threads;
+    return unsigned(b < kMaxGridX ? b : kMaxGridX);
+}
+
 void clamped_relu_sqr_f32(const float * in, float * out_f32, __half * out_h,
-                          int count, float clamp_scale, cudaStream_t s) {
-    if (count <= 0) return;
-    const int threads = 256;
-    const int blocks = (count + threads - 1) / threads;
-    clamped_relu_sqr_f32_k<<<blocks, threads, 0, s>>>(in, out_f32, out_h, count, clamp_scale);
+                          size_t count, float clamp_scale, cudaStream_t s) {
+    if (count == 0) return;
+    constexpr size_t threads = 256;
+    if (!out_f32 && out_h && count >= 4u &&
+        (reinterpret_cast<uintptr_t>(in) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(out_h) & 7u) == 0u) {
+        const size_t total_work = (count >> 2) + (count & 3u);
+        clamped_relu_sqr_f32_to_half_vec4_k<<<relu_grid_blocks(total_work, threads), unsigned(threads), 0, s>>>(
+            in, out_h, count, clamp_scale);
+    } else {
+        clamped_relu_sqr_f32_k<<<relu_grid_blocks(count, threads), unsigned(threads), 0, s>>>(
+            in, out_f32, out_h, count, clamp_scale);
+    }
     check_launch("clamped_relu_sqr_f32");
 }
 
+void clamped_relu_sqr_f32_to_bf16(const float * in, __nv_bfloat16 * out,
+                                  size_t count, float clamp_scale, cudaStream_t s) {
+    if (count == 0) return;
+    constexpr size_t threads = 256;
+    if (count >= 4u &&
+        (reinterpret_cast<uintptr_t>(in) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(out) & 7u) == 0u) {
+        const size_t total_work = (count >> 2) + (count & 3u);
+        clamped_relu_sqr_f32_to_bf16_vec4_k<<<relu_grid_blocks(total_work, threads), unsigned(threads), 0, s>>>(
+            in, out, count, clamp_scale);
+    } else {
+        clamped_relu_sqr_f32_to_bf16_k<<<relu_grid_blocks(count, threads), unsigned(threads), 0, s>>>(
+            in, out, count, clamp_scale);
+    }
+    check_launch("clamped_relu_sqr_f32_to_bf16");
+}
+
 void clamped_relu_sqr_bf16_to_half(const __nv_bfloat16 * in, __half * out,
-                                   int count, float clamp_scale, cudaStream_t s) {
-    if (count <= 0) return;
-    const int threads = 256;
-    const int blocks = (count + threads - 1) / threads;
-    clamped_relu_sqr_bf16_to_half_k<<<blocks, threads, 0, s>>>(in, out, count, clamp_scale);
+                                   size_t count, float clamp_scale, cudaStream_t s) {
+    if (count == 0) return;
+    constexpr size_t threads = 256;
+    if (count >= 8u && (reinterpret_cast<uintptr_t>(in) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
+        const size_t total_work = (count >> 3) + (count & 7u);
+        clamped_relu_sqr_bf16_to_half_vec8_k<<<relu_grid_blocks(total_work, threads), unsigned(threads), 0, s>>>(
+            in, out, count, clamp_scale);
+    } else {
+        clamped_relu_sqr_bf16_to_half_k<<<relu_grid_blocks(count, threads), unsigned(threads), 0, s>>>(
+            in, out, count, clamp_scale);
+    }
     check_launch("clamped_relu_sqr_bf16_to_half");
 }
 
@@ -803,11 +963,20 @@ void weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_id
 }
 
 void weighted_sorted_add_bf16_f32(const __nv_bfloat16 * src, const int * sorted_asg, const int * src_row,
-                                  const float * weights, float * dst, int count, int width, int top_k, cudaStream_t s) {
+                                  const float * weights, float * dst, int tokens, int count, int width, int top_k,
+                                  cudaStream_t s) {
     if (count <= 0 || width <= 0 || top_k <= 0) return;
     const int threads = 256;
-    const dim3 grid((width + threads - 1) / threads, count);
-    weighted_sorted_add_bf16_f32_k<<<grid, threads, 0, s>>>(src, sorted_asg, src_row, weights, dst, count, width, top_k);
+    const int blocks_x = (width + threads - 1) / threads;
+    if (tokens > 0 && int64_t(count) >= 2 * int64_t(tokens)) {
+        const dim3 grid(blocks_x, tokens < 65535 ? tokens : 65535);
+        weighted_sorted_add_bf16_f32_k<true><<<grid, threads, 0, s>>>(
+            src, sorted_asg, src_row, weights, dst, tokens, count, width, top_k);
+    } else {
+        const dim3 grid(blocks_x, count < 65535 ? count : 65535);
+        weighted_sorted_add_bf16_f32_k<false><<<grid, threads, 0, s>>>(
+            src, sorted_asg, src_row, weights, dst, tokens, count, width, top_k);
+    }
     check_launch("weighted_sorted_add_bf16_f32");
 }
 

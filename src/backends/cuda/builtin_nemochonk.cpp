@@ -84,6 +84,8 @@ void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkCon
     }
     add_u32(uint32_t(dq_hash & 0xffffffffu));
     add_u32(uint32_t(dq_hash >> 32));
+    add_u32(uint32_t(nemochonk_resolve_chunk(o.nemo_chunk, nemochonk_default_chunk(cfg.hidden), cfg.n_expert_used)));
+    add_u32(uint32_t(nemochonk_resolve_super_max(o.nemo_super_max, kNemoChonkSuperMaxPartialRam)));
     const std::array<uint64_t, 5> mine{context, o.fit, o.fit_min_ctx, margin, layout};
     std::vector<uint64_t> ranks(mine.size() * size_t(comm.world()));
     comm.ctl_all_gather(mine.data(), ranks.data(), sizeof mine);
@@ -105,7 +107,7 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         const bool use_mtp = nemochonk_use_mtp(cfg, o);
         const bool use_i8_pf = nemochonk_use_prefill_int8(
             o.prefill_int8, tqllm_cuda::Int8Gemm::supported(), tqllm_cuda::Int8Gemm::default_on());
-        const NemoChonkVramPlan plan_off = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, NemoChonkDenseQuant::Off);
+        const NemoChonkVramPlan plan_off = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, NemoChonkDenseQuant::Off, o.nemo_chunk);
         const uint64_t eff_margin_est = std::max<uint64_t>(margin, uint64_t(384) << 20);
         const uint64_t my_fixed_est = std::max(uint64_t(1) << 30, eff_margin_est + plan_off.scratch_per_rank_bytes);
         const NemoChonkRankMemory my_mem{fr > my_fixed_est ? uint64_t(fr) - my_fixed_est : 0u,
@@ -114,7 +116,7 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         comm->ctl_all_gather(&my_mem, rank_mem.data(), sizeof my_mem);
         const NemoChonkDenseQuant dense_quant = nemochonk_resolve_split_dense_quant(
             o.dense_quant, rank_mem, plan_off.non_expert_bytes + plan_off.routed_expert_bytes + plan_off.head_bytes);
-        const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, dense_quant);
+        const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, dense_quant, o.nemo_chunk);
         const uint64_t eff_margin = std::max<uint64_t>(margin, uint64_t(384) << 20);
         const uint64_t fixed = std::max(uint64_t(1) << 30, eff_margin + plan.scratch_per_rank_bytes);
         const bool is_last = (comm->rank() == comm->world() - 1);
@@ -157,11 +159,14 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         const LayerRange range = ranges[size_t(comm->rank())];
 
         size_t expert_bytes = 0;
+        SplitFitHint fit_hint{};
         const bool reuse = nemochonk_prompt_reuse(o);
         auto load = [&](uint32_t ctx) {
             expert_bytes = 0;
+            fit_hint = {};
             return make_nemochonk_engine(g, cfg, ctx, range, comm, 0, margin, &expert_bytes, shared_host_avail,
-                                         use_mtp, reuse, o.prefill_int8, dense_quant);
+                                         use_mtp, reuse, o.prefill_int8, dense_quant, &fit_hint,
+                                         o.nemo_chunk, o.nemo_super_max);
         };
         auto finish_rank_tier = [&](Engine & e) {
             int32_t ready = 1;
@@ -189,7 +194,7 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         auto wrap = [&](std::unique_ptr<Engine> e) {
             return std::make_unique<LockstepEngine>(std::move(e), std::make_shared<TpChannel>(comm), comm->rank());
         };
-        return wrap(run_split_fit(*comm, c, margin, slots, o, load, expert_bytes, finish_rank_tier));
+        return wrap(run_split_fit(*comm, c, margin, slots, o, load, expert_bytes, finish_rank_tier, &fit_hint));
     } catch (...) {
         comm->shutdown();
         throw;
@@ -269,7 +274,7 @@ void register_nemochonk() {
                          const bool use_i8_pf = nemochonk_use_prefill_int8(
                              o.prefill_int8, tqllm_cuda::Int8Gemm::supported(), tqllm_cuda::Int8Gemm::default_on());
                          const NemoChonkVramPlan plan_off = nemochonk_plan_vram(
-                             g, cfg, c, use_mtp, use_i8_pf, eff_cap_b, NemoChonkDenseQuant::Off);
+                             g, cfg, c, use_mtp, use_i8_pf, eff_cap_b, NemoChonkDenseQuant::Off, o.nemo_chunk);
                          const uint64_t need_off = kNemoChonkCudaCtxFloorBytes + plan_off.non_expert_bytes +
                                                    plan_off.routed_expert_bytes + plan_off.head_bytes +
                                                    plan_off.scratch_per_rank_bytes;
@@ -278,25 +283,29 @@ void register_nemochonk() {
                          const NemoChonkDenseQuant dense_quant = nemochonk_resolve_dense_quant(
                              o.dense_quant, mxfp8_native, nvfp4_native, vram_constrained);
                          uint32_t start_c = c;
-                         if (o.fit && o.fit_lossy && eff_cap_b > 0 && eff_cap_b <= kNemoChonkLowVramContextThreshold) {
+                         if (o.fit && o.fit_lossy && !o.exact_strict && eff_cap_b > 0 && eff_cap_b <= kNemoChonkLowVramContextThreshold) {
                              const auto bplan = nemochonk_plan_budget(
-                                 g, cfg, c, eff_cap_b, o.fit_target_mb, use_mtp, true, o.fit_min_ctx, dense_quant);
+                                 g, cfg, c, eff_cap_b, o.fit_target_mb, use_mtp, true, o.fit_min_ctx, dense_quant, o.nemo_chunk);
                              if (bplan.chosen_context > 0 && bplan.chosen_context < start_c) {
                                  start_c = bplan.chosen_context;
                              }
                          }
                          const bool reuse = nemochonk_prompt_reuse(o);
+                         SplitFitHint fit_hint{};
                          auto eng = run_single_fit("NemoChonk", start_c, margin, o,
                                                    [&](uint32_t ctx, size_t * planned) {
+                                                       fit_hint = {};
                                                        return make_nemochonk_engine(g, cfg, ctx, {0, layers}, {}, 0, margin,
                                                                                     planned, 0, use_mtp, reuse,
-                                                                                    o.prefill_int8, dense_quant);
+                                                                                    o.prefill_int8, dense_quant, &fit_hint,
+                                                                                    o.nemo_chunk, o.nemo_super_max);
                                                    },
                                                    [](Engine & e) {
                                                        nemochonk_calibrate_cpu_lane(e);
                                                        nemochonk_fit_host_tier(e);
                                                        nemochonk_init_background_preload(e);
-                                                   });
+                                                   },
+                                                   &fit_hint);
                          if (eng) {
                              eng->load_timings.gguf_open_ms = gguf_open_ms;
                              eng->load_timings.total_load_ms = std::chrono::duration<double, std::milli>(

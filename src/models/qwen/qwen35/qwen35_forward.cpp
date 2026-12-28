@@ -1,9 +1,7 @@
 // qwen35 engine: the forward pass (decode, prefill, layers). The class is declared in qwen35_engine.hpp.
-#include <filesystem>
 #include "qwen35_engine.hpp"
 #include "calib_dump.hpp"
 #include "cuda_compat.hpp"
-#include "device_free.hpp"
 
 namespace tqllm {
 namespace qwen35_detail {
@@ -73,7 +71,7 @@ uint32_t Qwen35Engine::step(uint32_t id, uint32_t pos, bool sample, float * capt
     else if (embed.type == GGML_Q6_K) tqllm_cuda::q6k_row(embed.p, int(id), xp, H, stream);
     else if (embed.type == GGML_IQ3_S) tqllm_cuda::iq3s_row(embed.p, int(id), xp, H, stream);
     else if (embed.type == GGML_IQ4_XS) tqllm_cuda::iq4xs_row(embed.p, int(id), xp, H, stream);
-    else tqllm_cuda::gather(static_cast<const bf16 *>(embed.p), xp, int(id), H, stream);
+    else tqllm_cuda::common::gather_bf16_row(static_cast<const bf16 *>(embed.p), int(id), xp, H, stream);
     if (quantized) tqllm_cuda::sumsq(xp, part_x.as<float>(), H, stream);
     uint32_t attn_i = 0, lin_i = 0;
     for (uint32_t l = 0; l < cfg.layers; ++l) {
@@ -99,7 +97,7 @@ uint32_t Qwen35Engine::step(uint32_t id, uint32_t pos, bool sample, float * capt
             tqllm_cuda::rms_f(k, hd, L.k_norm, k, hd, hd, kvh, cfg.eps, stream);
             tqllm_cuda::rope_partial(q, nh, hd, int(cfg.rot_dim), int(pos), cfg.theta, stream);
             tqllm_cuda::rope_partial(k, kvh, hd, int(cfg.rot_dim), int(pos), cfg.theta, stream);
-            tqllm_cuda::cache_write(k, v, kc, vc, int(pos), kvh, hd, stream);
+            tqllm_cuda::common::cache_write_bf16(k, v, kc, vc, int(pos), kvh, hd, stream);
             if (!cfg.gated_attention) {
                 h_pos[0] = int(pos); h_pos[1] = int(pos) + 1;
                 ck(cudaMemcpyAsync(v_pos.p, h_pos, 2 * sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -137,7 +135,7 @@ uint32_t Qwen35Engine::step(uint32_t id, uint32_t pos, bool sample, float * capt
             ++lin_i;
         }
         if (quantized) tqllm_cuda::add_sumsq(mp, rp, part_m.as<float>(), H, stream);  // mix = residual + mixer
-        else tqllm_cuda::residual(mp, rp, H, stream);
+        else tqllm_cuda::common::residual_add_bf16(mp, rp, int64_t(H), stream);
 
         norm_prep(mp, L.post_norm, part_m.as<float>(), np, H);
         if (cfg.moe) throw std::runtime_error("qwen35moe: expert FFN forward is not implemented yet (C2 step 2)");
@@ -150,11 +148,11 @@ uint32_t Qwen35Engine::step(uint32_t id, uint32_t pos, bool sample, float * capt
             mm(L.w_gate, np, gate.as<bf16>());
             mm(L.w_up, np, up.as<bf16>());
         }
-        tqllm_cuda::swiglu(gp, upp, act.as<bf16>(), F, stream);
+        tqllm_cuda::common::swiglu_bf16(gp, upp, act.as<bf16>(), int64_t(F), stream);
         prep(act.as<bf16>(), F);
         mm(L.w_down, act.as<bf16>(), xp);
         if (quantized) tqllm_cuda::add_sumsq(xp, mp, part_x.as<float>(), H, stream);
-        else tqllm_cuda::residual(xp, mp, H, stream);
+        else tqllm_cuda::common::residual_add_bf16(xp, mp, int64_t(H), stream);
         if (capture && l + 1 < cfg.layers) to_host(xp, H, capture + size_t(l) * H);
     }
     if (!sample) {
@@ -187,42 +185,39 @@ uint32_t Qwen35Engine::step(uint32_t id, uint32_t pos, bool sample, float * capt
 }
 
 bool Qwen35Engine::cmp_pending() const {
-    if (!kv_cmp || ring_used < 64 || cmp_pos + kCmpBlock > cmp_max) return false;
+    if (!kv_cmp || ring_used < 64 || cmp.end() + kCmpBlock > cmp_max) return false;
     // staged: blocks already in host memory; device-resident: blocks older than the recent exact window
     const int64_t ev = kv_staged ? std::min(int64_t(kv_pool->staged_bytes(true) / size_t(kv_row_bytes(true))),
                                             int64_t(kv_pool->staged_bytes(false) / size_t(kv_row_bytes(false))))
                                  : int64_t(kv_end) - kCmpWindow;
-    return ev >= cmp_pos + kCmpBlock;
+    return ev >= cmp.end() + kCmpBlock;
 }
 
-bool Qwen35Engine::kv_idle_step() {
-    if (!cmp_pending()) return false;
+void Qwen35Engine::cmp_step() {
+    if (!cmp_pending()) return;
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t kr = kv_row_bytes(true), vr = kv_row_bytes(false);
     for (size_t a = 0; a < key_cache.size(); ++a) {
         const int m = kCmpBlock / cmp_r[a];
         const char * sk = kv_staged ? static_cast<const char *>(kv_pool->host_copy(int(a), true)) : static_cast<const char *>(key_cache[a].p);
         const char * sv = kv_staged ? static_cast<const char *>(kv_pool->host_copy(int(a), false)) : static_cast<const char *>(value_cache[a].p);
-        const void * hk = sk + cmp_pos * kr, * hv = sv + cmp_pos * vr;
+        const void * hk = sk + cmp.end() * kr, * hv = sv + cmp.end() * vr;
         int kcod = 0, vcod = 0;
         kvf->compact_codecs(kcod, vcod);
         tqllm_cuda::kv_compact_block(hk, hv, tqllm_cuda::KvCodec(kcod), tqllm_cuda::KvCodec(vcod), kCmpBlock, int(cfg.kvheads), int(cfg.heads), q_ring[a].as<bf16>(), ring_used,
-                                     1.f / std::sqrt(float(cfg.head_dim)), m, int(cmp_pos / cmp_r[a]), cmp_k[a].as<tqllm_cuda::KvStandIn256>(),
+                                     1.f / std::sqrt(float(cfg.head_dim)), m, int(cmp.end() / cmp_r[a]), cmp_k[a].as<tqllm_cuda::KvStandIn256>(),
                                      cmp_v[a].as<tqllm_cuda::KvStandIn256>(), cmp_b[a].as<float>(), cmp_scratch.p, blas, solver, stream, 10, 1e-3f, 0, kRing, ring_end);
     }
-    cmp_pos += kCmpBlock;
-    cmp_upload();
-    ck(cudaStreamSynchronize(stream));
+    cmp.move(cmp.end() + kCmpBlock, [&](int64_t end) { cmp_upload(end); ck(cudaStreamSynchronize(stream)); });
     std::fprintf(stderr, "tqllm: TqCache: positions below %lld compacted %dx (%dx in the middle layers), %.0f ms\n",
-                 (long long)cmp_pos, cmp_r[0], *std::min_element(cmp_r.begin(), cmp_r.end()),
+                 (long long)cmp.end(), cmp_r[0], *std::min_element(cmp_r.begin(), cmp_r.end()),
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-    return cmp_pending();
 }
 
-void Qwen35Engine::cmp_upload() {
-    std::vector<int> ci{int(cmp_pos)};
-    for (int r : cmp_r) ci.push_back(int(cmp_pos / r));
-    const int64_t off[2] = {cmp_pos * kv_row_bytes(true), cmp_pos * kv_row_bytes(false)};
+void Qwen35Engine::cmp_upload(int64_t end) {
+    std::vector<int> ci{int(end)};
+    for (int r : cmp_r) ci.push_back(int(end / r));
+    const int64_t off[2] = {end * kv_row_bytes(true), end * kv_row_bytes(false)};
     ck(cudaMemcpyAsync(d_cmp_i.p, ci.data(), ci.size() * sizeof(int), cudaMemcpyHostToDevice, stream));  // pageable: staged now
     ck(cudaMemcpyAsync(d_stage_off.p, off, sizeof(off), cudaMemcpyHostToDevice, stream));
 }
@@ -830,7 +825,7 @@ void Qwen35Engine::set_penalties(float repeat, float frequency) {
 }
 
 void Qwen35Engine::kv_stage_window(uint32_t pos, int n) {
-    if (kv_cmp && int64_t(pos) < cmp_pos) cmp_reset();  // a new request rewrites the compacted prefix
+    if (kv_cmp) cmp_before(pos);
     if (!kv_pool->stage_ensure(int64_t(pos), int64_t(pos) + n))
         throw std::runtime_error("KV host tail: the device window is smaller than a write block");
     if (kv_cmp) ring_used = std::min(kRing, ring_used + n), ring_end = int((pos + uint32_t(n)) % kRing);
@@ -845,7 +840,7 @@ void Qwen35Engine::kv_stage_window(uint32_t pos, int n) {
 void Qwen35Engine::kv_track(uint32_t pos, int n) {
     if (kv_staged) kv_stage_window(pos, n);
     else if (kv_cmp) {
-        if (int64_t(pos) < cmp_pos) cmp_reset();  // a new request rewrites the compacted prefix
+        cmp_before(pos);
         ring_used = std::min(kRing, ring_used + n), ring_end = int((pos + uint32_t(n)) % kRing);
     }
     kv_end = pos + uint32_t(n);
@@ -925,7 +920,7 @@ void Qwen35Engine::qsa_mass_report(uint32_t attn_i) {
 // the boundary are read from the staging copy) comes back
 std::array<int64_t, 4> Qwen35Engine::stage_plan() const {
     std::array<int64_t, 4> s{int64_t(kv_pool->staged_bytes(true)), int64_t(kv_pool->staged_bytes(false)), 0, 0};
-    if (kv_cmp) s[2] = cmp_pos * int64_t(kv_row_bytes(true)), s[3] = cmp_pos * int64_t(kv_row_bytes(false));
+    if (kv_cmp) s[2] = cmp.end() * int64_t(kv_row_bytes(true)), s[3] = cmp.end() * int64_t(kv_row_bytes(false));
     else if (qsa.tail_off.p && qsa.mode == 1) {
         const int64_t g = int64_t(kv_mem->granule());
         s[2] = std::max<int64_t>(0, s[0] - g), s[3] = std::max<int64_t>(0, s[1] - g);
@@ -1578,12 +1573,12 @@ void Qwen35Engine::dspark_forward(uint32_t pos) {
                                      d_pos.as<int>(), NB, int(bucket), dfl.heads, dfl.kvheads,
                                      1.f / std::sqrt(float(dfl.hd)), false, stream);
         mmx(L.wo, O, Bb, NB);
-        tqllm_cuda::residual(Bb, R, NB * H, stream);  // Bb = ffn_inp
+        tqllm_cuda::common::residual_add_bf16(Bb, R, int64_t(NB) * H, stream);  // Bb = ffn_inp
         tqllm_cuda::rms_f_multi(Bb, H, 0, L.ffn_norm, A, H, 0, H, 1, NB, cfg.eps, stream);
         mmx(L.w_gu, A, T, NB);
         tqllm_cuda::swiglu_multi(T, NB, F, ACT, stream);
         mmx(L.down, ACT, X, NB);
-        tqllm_cuda::residual(X, Bb, NB * H, stream);
+        tqllm_cuda::common::residual_add_bf16(X, Bb, int64_t(NB) * H, stream);
     }
     auto * TE = d_te.as<bf16>();
     tqllm_cuda::rms_f_multi(X, H, 0, dfl.out_norm, TE, H, 0, H, 1, NB, cfg.eps, stream);
@@ -1758,277 +1753,6 @@ int Qwen35Engine::split_min(int v) {
     ck(cudaMemcpyAsync(h.data(), all.p, h.size() * sizeof(int), cudaMemcpyDeviceToHost, stream));
     sync_ck();
     return *std::min_element(h.begin(), h.end());
-}
-
-
-void Qwen35Engine::park_init(int slots) {
-    if (!pc_on || slots < 1 || opt.prompt_park == 0) return;  // one slot too: clients taking turns keep their conversations
-    // spaces are sized for a typical kept conversation (half the slot's context; each space's buffer is allocated to
-    // fit when it is used): sized for the full context, 16 agents of 17K tokens got 13 spaces on a GB10 and 3 lost theirs
-    const uint32_t typical = std::max<uint32_t>(context_ / 2, 1);
-    size_t per = size_t(typical) * size_t(kv_row_bytes(true) + kv_row_bytes(false));  // one conversation's KV, this rank
-    per = per * size_t(std::count_if(key_cache.begin(), key_cache.end(), [](const KvRef & k) { return k.p != nullptr; }));
-    per += (conv_state.size() / NSLOT) * (conv_bytes() + rec_bytes());
-    per += 2 * dfl_park_bytes(typical) * dfl_kc.size();
-    int n = opt.prompt_park;
-    if (n < 0) {
-        const size_t host = tqllm::host_ram_bytes();  // physical RAM capped by the container limit (portable: no sysconf)
-        int dev = 0, integrated = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
-        const size_t budget = integrated ? host / 4 : std::min(host / 4, size_t(16) << 30);
-        n = int(std::min<size_t>(size_t(4) * size_t(slots), per ? budget / per : 0));
-    }
-    if (n <= 0) return;
-    park_ = make_state_store("local", StateStoreOptions{n});
-    std::fprintf(stderr, "tqllm: prompt park: %d kept conversations outside the slots (up to %.2f GB host memory)\n", n,
-                 double(per) * n / 1e9);
-}
-
-uint32_t Qwen35Engine::park_best(const std::vector<uint32_t> & prompt, const std::vector<ImageSpanKey> & cur_imgs, uint64_t * conv) const {
-    uint32_t best = 0;
-    if (conv) *conv = 0;
-    if (!park_) return 0;
-    const std::string tag = lora_layout();
-    park_->for_each([&](const StateMeta & m) {
-        if (lora_n && (m.layout.size() < tag.size() || m.layout.compare(m.layout.size() - tag.size(), tag.size(), tag) != 0))
-            return;  // built with other LoRA scales
-        const uint32_t n = pc_shared(m.tokens, m.images, false, m.positions, prompt, cur_imgs);
-        if (n > best) { best = n; if (conv) *conv = m.conv; }
-    });
-    return best;
-}
-
-size_t Qwen35Engine::kept_kv_bytes(uint32_t snap) const {
-    const size_t kr = size_t(kv_row_bytes(true)) * snap, vr = size_t(kv_row_bytes(false)) * snap;
-    size_t need = 2 * dfl_park_bytes(snap) * dfl_kc.size();
-    for (const auto & k : key_cache) need += k.p ? kr + vr : 0;
-    return need;
-}
-
-std::string Qwen35Engine::state_layout(uint32_t snap) const {
-    std::error_code ec; const auto bytes = std::filesystem::file_size(model_path_, ec);
-    const size_t attn = size_t(std::count_if(key_cache.begin(), key_cache.end(), [](const KvRef & k) { return k.p != nullptr; }));
-    const size_t nl = conv_state.size() / NSLOT;
-    return "fmt=q35state1|engine=qwen35|model=" + std::filesystem::path(model_path_).filename().string() + ":" + (ec ? std::string("?") : std::to_string(bytes)) +
-           "|rank=" + std::to_string(tp_ ? tp_->rank() : 0) + "/" + std::to_string(tp_ ? tp_->world() : 1) +
-           "|layers=" + std::to_string(lr_.lo) + ".." + std::to_string(lr_.hi) + "/" + std::to_string(cfg.layers) +
-           "|kv=" + std::to_string(attn) + "x(k " + std::to_string(kv_row_bytes(true)) + " + v " + std::to_string(kv_row_bytes(false)) + ")[" + std::to_string(snap) + "]" +
-           "|drafter=" + std::to_string(dfl_kc.size()) + "x2x" + std::to_string(dfl_park_bytes(snap)) +
-           "|recurrent=" + std::to_string(nl) + "x(" + std::to_string(conv_bytes()) + " + " + std::to_string(rec_bytes()) + ")" +
-           lora_layout();
-}
-
-// runtime LoRA: a kept state is only valid under the scales it was built with (the active slot's)
-std::string Qwen35Engine::lora_layout() const {
-    if (!lora_n) return {};
-    std::string t = "|lora=";
-    for (float v : lora_slot[size_t(active)]) t += std::to_string(v) + ",";
-    return t;
-}
-
-std::unique_ptr<StateBlob> Qwen35Engine::kept_blob(bool move_state, bool sys) {
-    const uint32_t pc_snap = sys ? this->pc_sys : this->pc_snap;  // the positions this blob keeps
-    auto & pc_host = sys ? pc_sys_host : this->pc_host;
-    if (!pc_conv || !pc_snap || !pc_host || pc_seq.size() < pc_snap) return nullptr;
-    const size_t kr = size_t(kv_row_bytes(true)) * pc_snap, vr = size_t(kv_row_bytes(false)) * pc_snap;
-    const size_t db = dfl_park_bytes(pc_snap), need = kept_kv_bytes(pc_snap);
-    // a pooled buffer of a dropped state (smallest that fits), else a new one (the pool keeps no more buffers than states)
-    auto & pool = *park_pool_;
-    size_t pick = pool.size();
-    for (size_t i = 0; i < pool.size(); ++i) if (pool[i].cap >= need && (pick == pool.size() || pool[i].cap < pool[pick].cap)) pick = i;
-    ParkBuf kb;
-    if (pick < pool.size()) { kb = std::move(pool[pick]); pool.erase(pool.begin() + long(pick)); }
-    else { if (!pool.empty()) pool.erase(pool.begin()); kb = {need, std::make_unique<HostBuf>(need)}; }
-    auto * h = static_cast<char *>(kb.buf->p);
-    for (size_t a = 0; a < key_cache.size(); ++a) {
-        if (!key_cache[a].p) continue;
-        ck(cudaMemcpyAsync(h, key_cache[a].p, kr, cudaMemcpyDeviceToHost, stream)), h += kr;
-        ck(cudaMemcpyAsync(h, value_cache[a].p, vr, cudaMemcpyDeviceToHost, stream)), h += vr;
-    }
-    for (size_t l = 0; db && l < dfl_kc.size(); ++l) {  // the drafter's cache, so a resumed conversation drafts as before
-        ck(cudaMemcpyAsync(h, dfl_kc[l].p, db, cudaMemcpyDeviceToHost, stream)), h += db;
-        ck(cudaMemcpyAsync(h, dfl_vc[l].p, db, cudaMemcpyDeviceToHost, stream)), h += db;
-    }
-    sync_ck();
-    auto b = std::make_unique<StateBlob>();
-    b->meta.conv = pc_conv; b->meta.positions = pc_snap;
-    b->meta.tokens.assign(pc_seq.begin(), pc_seq.begin() + pc_snap); b->meta.images = tqllm::clip_image_spans(pc_imgs, pc_snap);
-    b->meta.layout = state_layout(pc_snap);
-    StatePart kv; kv.kind = StatePart::Kind::KvRows; kv.bytes = need;
-    void * kp = kb.buf->p;
-    kv.data = std::shared_ptr<void>(kp, ParkOwn{kb.buf.release(), kb.cap, park_pool_});
-    StatePart st; st.kind = StatePart::Kind::Recurrent;  // the recurrent state at snap (pc_copy's layout)
-    st.bytes = (conv_state.size() / NSLOT) * (conv_bytes() + rec_bytes());
-    HostBuf * state = nullptr;
-    if (move_state) state = pc_host.release();
-    else { state = new HostBuf(st.bytes); std::memcpy(state->p, pc_host->p, st.bytes); }
-    void * sp = state->p;
-    st.data = std::shared_ptr<void>(sp, ParkOwn{state, 0, nullptr});
-    b->parts.push_back(std::move(kv)); b->parts.push_back(std::move(st));
-    return b;
-}
-
-void Qwen35Engine::restore_kept(StateBlob & b, bool take_state) {
-    const uint32_t snap = b.meta.positions;
-    const size_t kr = size_t(kv_row_bytes(true)) * snap, vr = size_t(kv_row_bytes(false)) * snap;
-    const auto * h = static_cast<const char *>(b.parts[0].data.get());
-    if (pend_k) set_pending(0);
-    qsa.plan.unkeyed(0);  // token keys are not parked: the resumed rows stay dense
-    for (size_t a = 0; a < key_cache.size(); ++a) {
-        if (!key_cache[a].p) continue;
-        ck(cudaMemcpyAsync(key_cache[a].p, h, kr, cudaMemcpyHostToDevice, stream)), h += kr;
-        ck(cudaMemcpyAsync(value_cache[a].p, h, vr, cudaMemcpyHostToDevice, stream)), h += vr;
-    }
-    const size_t db = dfl_park_bytes(snap);
-    for (size_t l = 0; db && l < dfl_kc.size(); ++l) {
-        ck(cudaMemcpyAsync(dfl_kc[l].p, h, db, cudaMemcpyHostToDevice, stream)), h += db;
-        ck(cudaMemcpyAsync(dfl_vc[l].p, h, db, cudaMemcpyHostToDevice, stream)), h += db;
-    }
-    sync_ck();
-    pc_seq = b.meta.tokens; pc_imgs = b.meta.images;
-    pc_snap = snap;
-    pc_sys = pc_anchor = 0;  // the rows past the restored ones may belong to the slot's previous conversation
-    pc_live = false;
-    auto * own = take_state ? std::get_deleter<ParkOwn>(b.parts[1].data) : nullptr;
-    if (own && own->buf) { pc_host.reset(own->buf); own->buf = nullptr; }  // the recurrent state comes back without a copy
-    else { pc_host = std::make_unique<HostBuf>(b.parts[1].bytes); std::memcpy(pc_host->p, b.parts[1].data.get(), b.parts[1].bytes); }
-}
-
-// the active slot's kept state -> the park (the slot is about to hold another conversation)
-void Qwen35Engine::park_out() {
-    if (!park_) return;
-    auto b = kept_blob(true);
-    if (!b) return;
-    const std::shared_ptr<void> state = b->parts[1].data;  // kept: a state the park cannot take stays with the slot
-    const auto put = park_->put(std::move(*b));
-    if (put == ConversationStateStore::Put::NoRoom || put == ConversationStateStore::Put::Refused) {
-        auto * own = std::get_deleter<ParkOwn>(state);
-        pc_host.reset(own->buf); own->buf = nullptr;
-        return;
-    }
-    pc_drop();
-    pc_conv = 0;
-}
-
-// before a request on the active slot: if a parked conversation shares more of the prompt than the slot's own, the slot's
-// state is parked and that one comes back (KV rows; its recurrent state at snap is restored by pc_match as usual)
-void Qwen35Engine::park_swap(const std::vector<uint32_t> & prompt, const std::vector<ImageSpanKey> & cur_imgs) {
-    if (!park_) return;
-    const uint32_t own = pc_shared(pc_seq, pc_imgs, pc_live && !opt.exact, pc_snap, pc_sys, pc_anchor, prompt, cur_imgs);
-    uint64_t conv = 0;
-    const uint32_t best = park_best(prompt, cur_imgs, &conv);
-    if (!conv || best <= own) {
-        if (!own) park_out();  // a new conversation takes this slot: keep the one it held
-        return;
-    }
-    park_->protect(conv);  // the slot's own state, parked next, must not take this one's space
-    park_out();
-    auto b = park_->take(conv, "");
-    if (!b) { park_->release(conv); shared_convs_.erase(conv); return; }
-    if (shared_convs_.count(conv)) {  // a lent state (share_kept): this slot gets a copy, the entry goes back for the next
-        restore_kept(*b, false);
-        pc_conv = ++conv_clock;
-        const auto put = park_->put(std::move(*b));
-        if (put == ConversationStateStore::Put::NoRoom || put == ConversationStateStore::Put::Refused) shared_convs_.erase(conv);
-        else park_->retire(conv);
-        return;
-    }
-    restore_kept(*b, true);
-    pc_conv = b->meta.conv;
-}
-
-// the active slot's kept state, copied into the park under its own key so every slot can resume from it (tqserve lends
-// it when requests with one long shared prefix arrive together); retired, so it is the first state dropped for room
-uint32_t Qwen35Engine::prefix_reuse(int s, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const {
-    if (!pc_on || s < 0 || s >= nslots) return 0;
-    const auto ci = make_image_span_keys(images); const auto & q = parked[size_t(s)];
-    const uint32_t own = s == active ? pc_shared(pc_seq, pc_imgs, pc_live && !opt.exact, pc_snap, pc_sys, pc_anchor, prompt, ci)
-                                     : pc_shared(q.pc_seq, q.pc_imgs, q.pc_live && !opt.exact, q.pc_snap, q.pc_sys, q.pc_anchor, prompt, ci);
-    return std::max(own, park_best(prompt, ci, nullptr));
-}
-bool Qwen35Engine::share_kept(const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) {
-    const auto ci = make_image_span_keys(images);
-    const bool sys = pc_shared(pc_seq, pc_imgs, false, pc_sys, prompt, ci) > pc_shared(pc_seq, pc_imgs, false, pc_snap, prompt, ci);
-    const uint32_t at = sys ? pc_sys : pc_snap;
-    if (!park_ || !pc_on || !at || pc_seq.size() < at) return false;
-    const std::vector<uint32_t> kept(pc_seq.begin(), pc_seq.begin() + at); const auto kept_imgs = tqllm::clip_image_spans(pc_imgs, at);
-    for (uint64_t c : shared_convs_) {
-        bool same = false;
-        park_->for_each([&](const StateMeta & m) { if (m.conv == c && m.positions == at && m.tokens == kept && m.images == kept_imgs && m.layout == state_layout(at)) same = true; });
-        if (same) return true;
-    }
-    auto b = kept_blob(false, sys);
-    if (!b) return false;
-    const uint64_t conv = ++conv_clock; b->meta.conv = conv;
-    const auto put = park_->put(std::move(*b));
-    if (put == ConversationStateStore::Put::NoRoom || put == ConversationStateStore::Put::Refused) return false;
-    shared_convs_.insert(conv); park_->retire(conv); return true;
-}
-std::unique_ptr<StateBlob> Qwen35Engine::export_state(int slot) {
-    if (!pc_on || slot < 0 || slot >= nslots) return nullptr;
-    select_slot(slot); return kept_blob(false);
-}
-
-std::string Qwen35Engine::import_state(int slot, const StateBlob & blob) {
-    if (!pc_on) return "conversation state import: needs the prompt cache (--prompt-cache on)";
-    if (slot < 0 || slot >= nslots) return "conversation state import: no slot " + std::to_string(slot);
-    const uint32_t snap = blob.meta.positions;
-    if (!snap || blob.meta.tokens.size() != snap) return "conversation state import: tokens: got " + std::to_string(blob.meta.tokens.size()) + ", want " + std::to_string(snap);
-    if (snap >= context_) return "conversation state import: positions: got " + std::to_string(snap) + ", the slot holds " + std::to_string(context_);
-    if (const auto why = layout_mismatch(blob.meta.layout, state_layout(snap)); !why.empty()) return "conversation state import: " + why;
-    const size_t rec = (conv_state.size() / NSLOT) * (conv_bytes() + rec_bytes());
-    if (blob.parts.size() != 2 || blob.parts[0].bytes != kept_kv_bytes(snap) || blob.parts[1].bytes != rec ||
-        blob.parts[0].memory != StatePart::Memory::Host || blob.parts[1].memory != StatePart::Memory::Host)
-        return "conversation state import: parts: want 2 host parts of " + std::to_string(kept_kv_bytes(snap)) + " and " + std::to_string(rec) + " bytes";
-    select_slot(slot); pc_drop();
-    StateBlob copy = blob; restore_kept(copy, false); pc_conv = ++conv_clock; return {};
-}
-std::unique_ptr<StateBlob> Qwen35Engine::export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) {
-    if (!pc_on) return nullptr;
-    uint32_t best = 0; int slot = -1;
-    static const std::vector<ImageSpanKey> none;
-    for (int s = 0; s < nslots; ++s) {
-        const uint32_t n = s == active ? pc_shared(pc_seq, pc_imgs, false, pc_snap, prompt, none)
-                                       : pc_shared(parked[size_t(s)].pc_seq, parked[size_t(s)].pc_imgs, false, parked[size_t(s)].pc_snap, prompt, none);
-        if (n > best) { best = n; slot = s; }
-    }
-    uint64_t conv = 0;
-    const uint32_t in_park = park_best(prompt, none, &conv);
-    if (in_park > best && conv) {
-        auto b = park_->take(conv, entity);
-        if (!b) return nullptr;
-        auto copy = std::make_unique<StateBlob>(*b); park_->put(std::move(*b)); return copy;
-    }
-    if (slot < 0 || !entity.empty()) return nullptr;
-    select_slot(slot); return kept_blob(false);
-}
-
-// a state fetched from another box into this box's park (a request whose prompt starts with it resumes from there)
-std::string Qwen35Engine::adopt_state(StateBlob blob) {
-    if (!pc_on || !park_) return "conversation state adopt: needs the prompt cache and the prompt park (--prompt-cache on, --np > 1)";
-    const uint32_t snap = blob.meta.positions;
-    if (!snap || blob.meta.tokens.size() != snap) return "conversation state adopt: tokens do not match the positions";
-    if (const auto why = layout_mismatch(blob.meta.layout, state_layout(snap)); !why.empty()) return "conversation state adopt: " + why;
-    const size_t rec = (conv_state.size() / NSLOT) * (conv_bytes() + rec_bytes());
-    if (blob.parts.size() != 2 || blob.parts[0].bytes != kept_kv_bytes(snap) || blob.parts[1].bytes != rec)
-        return "conversation state adopt: parts: want 2 host parts of " + std::to_string(kept_kv_bytes(snap)) + " and " + std::to_string(rec) + " bytes";
-    blob.meta.conv = ++conv_clock;  // conversation ids are per box: the owner's id stays with the owner (its ack names it)
-    const auto put = park_->put(std::move(blob));
-    return put == ConversationStateStore::Put::Stored || put == ConversationStateStore::Put::Replaced ? std::string() : "conversation state adopt: the park has no room";
-}
-
-// the fetching box confirmed the transfer: this box's copies go (the park's, and a slot's kept snapshot), so one box holds
-// the conversation and a later turn finds the newest state
-void Qwen35Engine::release_state(uint64_t conv) {
-    if (!conv) return;
-    if (park_) park_->evict(conv);
-    if (pc_conv == conv) { pc_drop(); pc_seq.clear(); pc_imgs.clear(); pc_conv = 0; }
-    for (int s = 0; s < nslots; ++s) {
-        if (s == active) continue;
-        auto & p = parked[size_t(s)];
-        if (p.pc_conv == conv) { p.pc_live = false; p.pc_snap = 0; p.pc_sys = 0; p.pc_anchor = 0; p.pc_seq.clear(); p.pc_imgs.clear(); p.pc_conv = 0; }
-    }
 }
 
 }  // namespace qwen35_detail

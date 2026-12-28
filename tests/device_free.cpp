@@ -49,6 +49,25 @@ int main() {
     const std::string pinned = "anon 2354126848\nfile 66095411200\nkernel 231079936\nsock 0\nshmem 65935290368\n";
     expect(tqllm::cgroup_available("68719476736\n", pinned), size_t(198979584), "pinned shmem counts as held (190 MB left)");
     expect(tqllm::cgroup_available("68719476736\n", stat), 68719476736ull - 10737418240ull - 1073741824ull, "64 GB scope: limit - anon - kernel");
+    // mlock'd anonymous memory appears in both anon and unevictable; cgroup_available must not double-count it.
+    expect(tqllm::cgroup_available("68719476736\n", "anon 1073741824\nunevictable 1073741824\n"),
+           68719476736ull - 1073741824ull, "cgroup_available does not double-count mlock'd anon in unevictable");
+    // File-backed pages registered via cudaHostRegister are tracked explicitly and subtracted from host_available_bytes / usable_free_bytes.
+    {
+        const std::string mi = "MemTotal:       67108864 kB\nMemAvailable:   50331648 kB\n";  // 48 GiB
+        const size_t base_host = tqllm::host_available_bytes(mi);
+        const size_t reg_b = size_t(20) * GiB;
+        tqllm::note_registered_file_bytes(reg_b);
+        expect(tqllm::host_available_bytes(mi), base_host > reg_b ? base_host - reg_b : 0,
+               "host_available_bytes subtracts registered file bytes");
+        expect(usable_free_bytes(cuda_free, total, true, gb10), avail - reg_b,
+               "usable_free_bytes subtracts registered file bytes on unified memory");
+        tqllm::note_registered_file_bytes(size_t(100) * GiB);
+        expect(tqllm::host_available_bytes(mi), 0, "host_available_bytes clamps to 0 when registered exceeds available");
+        tqllm::unnote_registered_file_bytes(size_t(100) * GiB);
+        tqllm::unnote_registered_file_bytes(reg_b);
+        expect(tqllm::host_available_bytes(mi), base_host, "host_available_bytes restored after unnote");
+    }
     expect(tqllm::cgroup_available("max\n", stat), SIZE_MAX, "no limit");
     expect(tqllm::cgroup_available("8589934592\n", stat), 0, "over the limit: nothing left");
     expect(tqllm::cgroup_available("68719476736\n", ""), 68719476736ull, "no stat: the limit");

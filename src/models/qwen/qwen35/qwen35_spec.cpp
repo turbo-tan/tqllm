@@ -263,6 +263,7 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
         P0 = pc_sys;
     }
     if (P0 > ro_lo) P0 = 0;  // a readout before the kept state: prefill from the start (position 0 resets the state)
+    reused_ = P0;
     if (pc_on && !P0) pc_conv = ++conv_clock;  // a new conversation in this slot
     if (P0 < pc_snap) pc_snap = 0;
     if (P0 < pc_anchor) pc_anchor = 0;
@@ -271,7 +272,7 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
     if (pc_on) tqllm::note_prompt_change(pc_seq, prompt, P0, tqllm::debug_on("reuse"));
     if (pc_on) { pc_seq.assign(prompt.begin(), prompt.end()); pc_imgs = cur_imgs; }
     if (P0) std::fprintf(stderr, "tqllm: prompt cache: %u of %u prompt tokens reused\n", P0, P);
-    if (kv_cmp && opt.kv_compact_turn && cmp_pos) cmp_reset();  // --kv-compact-at turn: the new tokens see exact KV
+    if (kv_cmp && opt.kv_compact_turn && cmp.end()) cmp_reset();  // --kv-compact-at turn: the new tokens see exact KV
     // Queue prefill chunks on one stream and read back only the final next token.
     uint32_t next = 0;
     uint32_t first_draft = 0;
@@ -426,7 +427,7 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
         if (kv_cmp && opt.kv_compact_turn) {  // refit the old blocks on this request's queries before decoding
             const auto tc = std::chrono::steady_clock::now();
             int nb = 0;
-            for (; cmp_pending(); ++nb) kv_idle_step();
+            for (; cmp_pending(); ++nb) cmp_step();
             if (nb) std::fprintf(stderr, "tqllm: TqCache: %d blocks compacted for this turn in %.0f ms\n", nb,
                                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count());
         }

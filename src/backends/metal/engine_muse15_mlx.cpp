@@ -180,13 +180,6 @@ public:
         return output_;
     }
 
-    std::vector<uint32_t> generate_spec(const std::vector<uint32_t>& prompt, uint32_t count,
-                                        int depth, uint64_t* stats) override {
-        spec_begin(prompt, count, depth);
-        while (spec_advance()) {}
-        return spec_finish(stats);
-    }
-
     void synchronize() override { mx::synchronize(); }
     uint32_t layers() const override { return uint32_t(model_.layer_count()); }
     uint32_t hidden() const override { return uint32_t(model_.hidden_size()); }

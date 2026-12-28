@@ -178,6 +178,52 @@ std::vector<char> make_fitq2_payload_mem(uint8_t code, uint32_t rows, uint32_t c
     return buf;
 }
 
+// Tile values of an independent decoder that was checked against the original weights of published FITQ 2.0 files: decoders
+// that agree with each other can still share a wrong code (fq6 was read as three nibbles, 3 c + 5 f).
+void test_tile_values() {
+    struct Case { uint8_t code; int row0[16]; uint32_t fnv; };  // first row of the 16x16 tile, FNV-1a of all 256 values
+    const Case cases[] = {
+        {3, {12, 23, 19, 18, 7, 23, 23, 14, 13, 11, 24, 25, 21, 21, 11, 15}, 0x71cb6d73u},
+        {5, {144, 147, 113, 159, 142, 50, 137, 64, 173, 129, 141, 111, 140, 183, 76, 110}, 0x63fb07a8u},
+        {kFitqCodeFq6, {148, 115, 150, 131, 150, 72, 115, 54, 126, 159, 138, 80, 167, 128, 103, 132}, 0x8e576968u},
+    };
+    for (const auto & tc : cases) {
+        const uint32_t tile_b = fitq_tile_bytes(tc.code);
+        FitqMat hdr{};
+        hdr.code = tc.code;
+        hdr.rot_in_log2 = 7;
+        hdr.flags = uint8_t(kFitqV2Flags | kFitqFlagInSign);
+        hdr.rows = hdr.cols = 128;
+        hdr.sign_bytes = 16;
+        hdr.row_scale_bytes = 128 * 4;
+        hdr.stream_bytes = 64 * tile_b;
+        hdr.unit = 1.0f;
+        hdr.centre = fitq_code_centre(tc.code);
+        std::vector<char> raw(size_t(fitq_stream_offset(hdr, false)) + hdr.stream_bytes, 0);
+        std::memcpy(raw.data(), &hdr, sizeof hdr);
+        const float one = 1.0f;
+        for (size_t r = 0; r < 128; ++r) std::memcpy(raw.data() + sizeof hdr + 16 + 4 * r, &one, 4);
+        uint32_t x = 12345;
+        for (uint32_t w = 0; w < tile_b / 4; ++w) {
+            x = x * 1664525u + 1013904223u;
+            std::memcpy(raw.data() + fitq_stream_offset(hdr, false) + 4 * w, &x, 4);
+        }
+        std::vector<float> weights(128 * 128);
+        fitq::decode_mat_original(tc.code, raw, 128, 128, weights.data());
+        std::vector<double> stored(weights.begin(), weights.end());  // back to the stored basis: the lattice value minus the centre
+        fitq::rotate(stored, 128, std::vector<uint8_t>(stored.size(), 0), fitq::Rotation::forward);
+        uint32_t fnv = 2166136261u;
+        bool first = true;
+        for (size_t r = 0; r < 16; ++r)
+            for (size_t c = 0; c < 16; ++c) {
+                const int q = int(std::lround(stored[r * 128 + c] + double(hdr.centre)));
+                if (r == 0 && q != tc.row0[c]) first = false;
+                fnv = (fnv ^ uint32_t(q)) * 16777619u;
+            }
+        check(first && fnv == tc.fnv, ("tile values of FITQ 2.0 code " + std::to_string(int(tc.code))).c_str());
+    }
+}
+
 void test_codec_and_a8_matvec() {
     std::printf("-- test_codec_and_a8_matvec --\n");
     struct Case { uint8_t code; uint32_t rows; uint32_t cols; bool rot_out; bool slot; };
@@ -724,7 +770,9 @@ void test_nemochonk_fitq2_folder() {
 
     // Include skipped underflowing/huge meta numbers (1e-400, 1e500) to verify scan_number never crashes.
     const std::string manifest_json =
-        "{\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\",\"meta\":{\"tiny\":1e-400,\"huge\":1e500,\"esc\":\"a\\u0041b\"},\"tensors\":{" +
+        "{\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\","
+        "\"meta\":{\"names\":{\"embedding\":\"e\",\"experts\":\"x\",\"head\":\"h\",\"layers\":\"l\"},\"partial\":null,"
+        "\"tiny\":1e-400,\"huge\":1e500,\"esc\":\"a\\u0041b\"},\"tensors\":{" +
         man_tensors + "}}";
     write_file(dir / "fitq_manifest.json", manifest_json);
 
@@ -861,26 +909,32 @@ void test_nemochonk_fitq2_folder() {
     write_file(dir / "config.json", config_json);
 
     // Negative manifest checks (version, tile_order, code, missing sign, duplicate key, unit underflow, bad escape).
-    write_file(dir / "fitq_manifest.json", R"({"format":"FITQ","version":1,"tile_order":"input_major","tensors":{}})");
+    const std::string valid_meta =
+        R"("meta":{"names":{"embedding":"e","experts":"x","head":"h","layers":"l"},"partial":null})";
+    write_file(dir / "fitq_manifest.json", R"({"format":"FITQ","version":1,"tile_order":"input_major",)" + valid_meta + R"(,"tensors":{}})");
     check_throws([&] { (void) fitq::parse_fitq2_manifest(dir); }, "manifest rejects version != 2");
 
-    write_file(dir / "fitq_manifest.json", R"({"format":"FITQ","version":2,"tile_order":"row_major","tensors":{}})");
+    write_file(dir / "fitq_manifest.json", R"({"format":"FITQ","version":2,"tile_order":"row_major",)" + valid_meta + R"(,"tensors":{}})");
     check_throws([&] { (void) fitq::parse_fitq2_manifest(dir); }, "manifest rejects non-input_major tile_order");
 
     write_file(dir / "fitq_manifest.json",
-               R"({"format":"FITQ","version":2,"tile_order":"input_major","tensors":{"a":{"kind":"packed","code":"t6","shape":[128,128],"rot_in":128,"rot_out":128,"unit":0.1,"sign_in":"s","parts":{"streams":"a.s","s_row":"a.r","out_signs":"a.o"}}}})");
+               R"({"format":"FITQ","version":2,"tile_order":"input_major",)" + valid_meta +
+                   R"(,"tensors":{"a":{"kind":"packed","code":"t6","shape":[128,128],"rot_in":128,"rot_out":128,"unit":0.1,"sign_in":"s","parts":{"streams":"a.s","s_row":"a.r","out_signs":"a.o"}}}})");
     check_throws([&] { (void) fitq::parse_fitq2_manifest(dir); }, "manifest rejects FITQ 1.0 code name t6");
 
     write_file(dir / "fitq_manifest.json",
-               R"({"format":"FITQ","version":2,"tile_order":"input_major","tensors":{"a":{"kind":"packed","code":"fq5","shape":[128,128],"rot_in":128,"rot_out":128,"unit":0.1,"sign_in":"missing","parts":{"streams":"a.s","s_row":"a.r","out_signs":"a.o"}}}})");
+               R"({"format":"FITQ","version":2,"tile_order":"input_major",)" + valid_meta +
+                   R"(,"tensors":{"a":{"kind":"packed","code":"fq5","shape":[128,128],"rot_in":128,"rot_out":128,"unit":0.1,"sign_in":"missing","parts":{"streams":"a.s","s_row":"a.r","out_signs":"a.o"}}}})");
     check_throws([&] { (void) fitq::parse_fitq2_manifest(dir); }, "manifest rejects missing sign_in reference");
 
     write_file(dir / "fitq_manifest.json",
-               R"({"format":"FITQ","version":2,"tile_order":"input_major","tensors":{"s":{"kind":"signs","block":128,"n":128,"parts":{"bits":"s.b"}},"a":{"kind":"packed","code":"fq5","shape":[128,128],"rot_in":128,"rot_out":128,"unit":1e-100,"sign_in":"s","parts":{"streams":"a.s","s_row":"a.r","out_signs":"a.o"}}}})");
+               R"({"format":"FITQ","version":2,"tile_order":"input_major",)" + valid_meta +
+                   R"(,"tensors":{"s":{"kind":"signs","block":128,"n":128,"parts":{"bits":"s.b"}},"a":{"kind":"packed","code":"fq5","shape":[128,128],"rot_in":128,"rot_out":128,"unit":1e-100,"sign_in":"s","parts":{"streams":"a.s","s_row":"a.r","out_signs":"a.o"}}}})");
     check_throws([&] { (void) fitq::parse_fitq2_manifest(dir); }, "manifest rejects FP32-underflowing unit");
 
     write_file(dir / "fitq_manifest.json",
-               R"({"format":"FITQ","version":2,"tile_order":"input_major","tensors":{"s":{"kind":"signs","block":128,"n":128,"shape":[256],"parts":{"bits":"s.b"}}}})");
+               R"({"format":"FITQ","version":2,"tile_order":"input_major",)" + valid_meta +
+                   R"(,"tensors":{"s":{"kind":"signs","block":128,"n":128,"shape":[256],"parts":{"bits":"s.b"}}}})");
     check_throws([&] { (void) fitq::parse_fitq2_manifest(dir); }, "manifest rejects contradictory signs n and shape");
 
     write_file(dir / "fitq_manifest.json",
@@ -888,17 +942,512 @@ void test_nemochonk_fitq2_folder() {
     check_throws([&] { (void) fitq::parse_fitq2_manifest(dir); }, "manifest rejects invalid JSON escape in skipped string");
 
     write_file(dir / "fitq_manifest.json",
-               R"({"format":"FITQ","version":2,"tile_order":"input_major","tensors":{"a":{"kind":"packed","code":"fq5","shape":[128],"shape":[128],"rot_in":128,"rot_out":128,"unit":0.1,"sign_in":"s","parts":{"streams":"a.s","s_row":"a.r","out_signs":"a.o"}}}})");
+               R"({"format":"FITQ","version":2,"tile_order":"input_major",)" + valid_meta +
+                   R"(,"tensors":{"a":{"kind":"packed","code":"fq5","shape":[128],"shape":[128],"rot_in":128,"rot_out":128,"unit":0.1,"sign_in":"s","parts":{"streams":"a.s","s_row":"a.r","out_signs":"a.o"}}}})");
     check_throws([&] { (void) fitq::parse_fitq2_manifest(dir); }, "manifest rejects duplicate shape key");
 
+    fs::remove_all(dir);
+}
+
+void test_v2_spec_golden_vectors() {
+    std::printf("-- test_v2_spec_golden_vectors --\n");
+    // 19 official FITQ 2.0 spec golden vectors (15 full 256-value tiles + 4 short rings),
+    // verified bit-for-bit against the C99 reference in FITQ 2.0 check_spec_20.py.
+    struct GoldenVec {
+        const char * name;
+        uint8_t code;
+        uint32_t rvals;
+        uint32_t unit_u32;
+        uint32_t fnv;
+        uint8_t q8[8];
+        uint32_t w8[8];
+        std::vector<uint32_t> words;
+    };
+    const std::vector<GoldenVec> vecs = {
+        {"fq0p5",  kFitqCodeFq0p5,  256, 0x3F40BFF2u, 0xBF289BE2u, {1, 0, 0, 1, 0, 1, 1, 0},
+         {0xBD540657u, 0xBE1F04C2u, 0xBE1F04C2u, 0xBD540657u, 0xBE1F04C2u, 0xBD540657u, 0xBD540657u, 0xBE1F04C2u},
+         {0x1B1432A9u, 0x2EDE5503u, 0x66EA80A1u, 0x7A504C3Au}},
+        {"fq0p75", kFitqCodeFq0p75, 256, 0x3FA43882u, 0xC05603ABu, {1, 1, 1, 0, 1, 0, 1, 1},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0xBE34A48Fu, 0x00000000u, 0xBE34A48Fu, 0x00000000u, 0x00000000u},
+         {0xAB38D1A7u, 0x0B3B4F51u, 0x8F151773u, 0xBEDBEF0Du, 0x187630A0u, 0xEFB1C862u}},
+        {"fq1",    kFitqCodeFq1,    256, 0x3E56958Au, 0xE85A3606u, {6, 4, 2, 6, 10, 9, 15, 2},
+         {0xBD31082Cu, 0xBDCE8989u, 0xBE22477Eu, 0xBD31082Cu, 0x3D9386CFu, 0x3D31082Cu, 0x3E5D4A36u, 0xBE22477Eu},
+         {0x027E2E6Cu, 0x26E75A3Cu, 0xABE96E26u, 0xE923253Cu, 0x498A4132u, 0x99971546u, 0x7212630Eu, 0x6CE4FD81u}},
+        {"fq1p25", kFitqCodeFq1p25, 256, 0x3E18AD25u, 0x0D19FDC6u, {8, 19, 4, 13, 8, 14, 5, 15},
+         {0xBE12F373u, 0x3DA7F1A9u, 0xBE66EC48u, 0xBD27F1A9u, 0xBE12F373u, 0xBCA7F1A9u, 0xBE51EE13u, 0x00000000u},
+         {0x60389DACu, 0xCA8933F9u, 0x1BE8D936u, 0x0B0D19D4u, 0x6518E3F2u, 0xECE8581Bu, 0xFA1F3971u, 0x3CDE0F65u,
+          0xED50B635u, 0x97FC2405u}},
+        {"fq1p5",  kFitqCodeFq1p5,  256, 0x3E19EED5u, 0x260111BFu, {10, 14, 0, 15, 22, 14, 20, 22},
+         {0xBDD3A865u, 0xBCA95384u, 0xBE9EBE4Cu, 0x00000000u, 0x3E142913u, 0xBCA95384u, 0x3DD3A865u, 0x3E142913u},
+         {0xF8C8ED8Eu, 0xDBB62DFAu, 0x426440FEu, 0x3BAE1780u, 0x0EDED01Bu, 0x8B415996u, 0xCECD8E62u, 0x2F626FB3u,
+          0x33E85925u, 0x4F4CC799u, 0x5563B451u, 0x23130B73u}},
+        {"fq1p75", kFitqCodeFq1p75, 256, 0x3E24ED9Bu, 0xAF7FEE1Bu, {15, 11, 14, 21, 12, 10, 13, 2},
+         {0x00000000u, 0xBDB56BC4u, 0xBCB56BC4u, 0x3E0810D3u, 0xBD8810D3u, 0xBDE2C6B6u, 0xBD356BC4u, 0xBE936790u},
+         {0xA57BF40Au, 0x6EBAA78Du, 0x3383AD9Eu, 0x09DACDCEu, 0x47CF96DCu, 0x54AE441Fu, 0x9F3C7428u, 0xF37C8D56u,
+          0x7C4F7BC4u, 0x27B9A13Cu, 0x496F014Eu, 0xE518CED8u, 0xCD98E09Au, 0xF10EF802u}},
+        {"fq2",    kFitqCodeFq2,    256, 0x3E004030u, 0xF535BB3Fu, {15, 27, 29, 11, 24, 26, 39, 11},
+         {0xBE044232u, 0x3D9EB5D5u, 0x3DE53F89u, 0xBE4ACBE6u, 0x3CD39D1Cu, 0x3D76E1F6u, 0x3E917C04u, 0xBE4ACBE6u},
+         {0x2177502Cu, 0xAB96E614u, 0x8D8B41BEu, 0xD8152320u, 0x8F6BE6C0u, 0x85DF4B03u, 0x57400F76u, 0x9768DD63u,
+          0x84A0E15Cu, 0x3A448C3Fu, 0x9E8F0A52u, 0x50393A8Cu, 0x88E54A96u, 0x8DFFF9BAu, 0x1E48F4DBu, 0x4C4E1B44u}},
+        {"fq2p5",  kFitqCodeFq2p5,  256, 0x3E05617Au, 0xC3B7832Bu, {9, 31, 21, 20, 2, 27, 21, 14},
+         {0xBE77968Bu, 0x3E1BE387u, 0xBCDC140Au, 0xBD376607u, 0xBEBBFBC8u, 0x3DA50F07u, 0xBCDC140Au, 0xBE1BE387u},
+         {0x72F60BA6u, 0xF193C78Du, 0x0B1C4F5Du, 0x82DCA8EBu, 0x2E3FF608u, 0x81CE925Eu, 0x5A7164DBu, 0x286615DFu,
+          0xE215A16Du, 0x93BEFBCBu, 0xFD25D053u, 0x5C9F8663u, 0xEBE890EEu, 0xD4E92393u, 0xD6931503u, 0x01AD5927u,
+          0x8DBEAFAFu, 0xA5BA9938u, 0x93C962DBu, 0x3FEB4304u}},
+        {"fq3",    kFitqCodeFq3,    256, 0x3E18A01Cu, 0xBDA44D98u, {28, 15, 19, 11, 27, 32, 24, 29},
+         {0x3E3CDFBDu, 0xBDA7E352u, 0x00000000u, 0xBE27E352u, 0x3E27E352u, 0x3E8868B3u, 0x3DD1DC27u, 0x3E51DC27u},
+         {0xC3B1B5C5u, 0x8251200Au, 0xB871A981u, 0x9A43E9A8u, 0x64DEAFFAu, 0x2A279E16u, 0x999E9193u, 0x7FA90095u,
+          0xF3030211u, 0xB06F9D84u, 0x72637AE5u, 0xC71C5C71u, 0x0E1E8399u, 0x6136F86Bu, 0xB5FB3159u, 0x95CAF77Eu,
+          0x1A7F923Bu, 0x9561D628u, 0xACCAB369u, 0xFB24ECD1u, 0xADE1BB0Fu, 0xD3379475u, 0x5050ED9Eu, 0x4239A000u}},
+        {"fq3p5",  3u,              256, 0x3E14F4B8u, 0x4CD8318Bu, {21, 23, 12, 13, 8, 19, 8, 29},
+         {0x00000000u, 0x3D23D9FEu, 0xBE38553Eu, 0xBE23D9FEu, 0xBE85211Eu, 0xBD23D9FEu, 0xBE85211Eu, 0x3E23D9FEu},
+         {0x6C3FE81Cu, 0xD51738BEu, 0x3232C1C0u, 0x5F591696u, 0x5CD48641u, 0x1F093820u, 0x59979E8Cu, 0x3C80CCA2u,
+          0xAEA5DA5Eu, 0xE8DE3EBCu, 0xF97562AFu, 0xC6F8B9E3u, 0x6CC489D7u, 0x8F2872D7u, 0x5AF160EAu, 0x80A22958u,
+          0xEE45587Fu, 0x51157B9Fu, 0x4633FC0Fu, 0xC7763B21u, 0x28B0F685u, 0xAB97B65Eu, 0x8C75DECDu, 0x6CC05C8Au,
+          0x649D67F7u, 0x5B7602CAu, 0x2866B954u, 0x6C06A89Eu}},
+        {"fq4",    4u,              256, 0x3DF62ACFu, 0x779D1BA9u, {46, 33, 11, 7, 32, 26, 37, 16},
+         {0x3E9415C1u, 0x3D9850E3u, 0xBE9415C1u, 0xBEB5EED7u, 0x3D6CEF9Bu, 0xBD293D6Eu, 0x3E0FDA9Eu, 0xBE538CCBu},
+         {0x2E052D8Eu, 0xB8A6B4BFu, 0xD2A4A1F4u, 0x79565215u, 0x62616DA6u, 0xEC55D68Au, 0xB0938F84u, 0xCD9CD328u,
+          0xAAC4FD3Cu, 0x6F262954u, 0x33C35FCEu, 0xE59907A6u, 0xB61A636Au, 0xE8DE89C9u, 0xBDA12661u, 0xF79688ADu,
+          0x683CE0DAu, 0x474F0655u, 0x879CD441u, 0x7C297262u, 0xB0762E4Fu, 0x1B736137u, 0x258A6D62u, 0xCE5443FFu,
+          0xA3672465u, 0xF82A8DDCu, 0xC3829A54u, 0x56F33F0Du, 0x76CE1138u, 0x2D97EAD0u, 0x735CAE37u, 0x7677B48Cu}},
+        {"fq4p5",  kFitqCodeFq4p5,  256, 0x3DFCE181u, 0xC6663BEAu, {42, 25, 34, 22, 25, 25, 30, 26},
+         {0x3E6AB47Fu, 0xBD7365D9u, 0x3DBF3DBDu, 0xBDE20325u, 0xBD7365D9u, 0xBD7365D9u, 0x3CD0A071u, 0xBD2DDB09u},
+         {0x4D456B73u, 0xA9663561u, 0x2C1BA75Cu, 0x6AF87C23u, 0x32E3B5AEu, 0x70C20411u, 0x151A369Eu, 0x679E85E3u,
+          0xEF04A961u, 0x0A165CD3u, 0xB5E6543Au, 0x941EA699u, 0x8413A2BCu, 0xDF2DAEE7u, 0x14D7B6F3u, 0x3EC239D4u,
+          0x6959B6EBu, 0xCF700DF2u, 0x1A971B67u, 0xFA455786u, 0x45254419u, 0x38A6E764u, 0xFEA6A23Cu, 0xC6295B10u,
+          0x91A48734u, 0xE62A1A6Fu, 0x01D00791u, 0xC9BB3ACBu, 0xBB67E0BBu, 0xB2A5738Du, 0x0155C107u, 0x3785F5FAu,
+          0xA16A1280u, 0xC9CE33CAu, 0xDB0A42E0u, 0xF5774C3Fu}},
+        {"fq5",    5u,              256, 0x3D073D59u, 0x9D32D1C4u, {140, 81, 39, 60, 117, 143, 89, 75},
+         {0x3DED178Du, 0xBE1BBCA5u, 0xBEAF7E9Cu, 0xBE7D5CEFu, 0x3C39F45Au, 0x3E047E1Au, 0xBDED178Du, 0xBE37A14Du},
+         {0xBA51CCD9u, 0xD87C0F22u, 0xE001FFE6u, 0x86DBD78Eu, 0xD32A0B09u, 0xAB79D9A4u, 0x9FD2BFCAu, 0x45EF78F2u,
+          0x29EE7A3Fu, 0xDC3CA5C2u, 0xCCFD1EE9u, 0xB2276E1Eu, 0x0386FBD6u, 0x1A71A955u, 0xB3F96425u, 0x1754A48Du,
+          0x68996B9Cu, 0x13D5B3AEu, 0x2A75CDA7u, 0x71E8902Eu, 0x4B7FDEF7u, 0x16D301C7u, 0x3A9FE499u, 0x37C65543u,
+          0x7E4C0FB0u, 0xEC86BE27u, 0x085DBDE7u, 0xAFBD42F6u, 0xFE181013u, 0x33AB7183u, 0x067A8114u, 0x3E0A1C2Cu,
+          0xAE9F5C33u, 0x04920A45u, 0xD82311FDu, 0x03FAEC60u, 0xAFE558F9u, 0x5C13CEA9u, 0xD82BA81Eu, 0xA25213D2u}},
+        {"fq5p5",  kFitqCodeFq5p5,  256, 0x3D1DDC2Bu, 0x00E102EFu, {133, 96, 97, 71, 84, 127, 93, 119},
+         {0x3E40A37Au, 0xBC023C0Au, 0xBB2DA563u, 0xBE0FCCF6u, 0xBD92838Bu, 0x3E201477u, 0xBCC35A0Fu, 0x3DE9563Du},
+         {0x95355D30u, 0x8F5595E3u, 0x2328DB75u, 0x6D4B03DBu, 0x4E709919u, 0x83DFA89Cu, 0xBB8EB6E9u, 0x65E58C0Fu,
+          0x32D34F42u, 0x6F09E159u, 0x40A94080u, 0x9A58B36Eu, 0xE20AD9C1u, 0x727DC439u, 0x43651BB7u, 0x31F5C273u,
+          0x570061ADu, 0xBDC73377u, 0x23A8ADFDu, 0xAAE70EC2u, 0x4AA76644u, 0xA14335F1u, 0xBC5AA180u, 0x8AD82EC3u,
+          0xC501AC26u, 0x2B7EB08Fu, 0x0ADF6063u, 0x873D074Bu, 0x78A650B6u, 0xCB0C6ECEu, 0xBA60C2B8u, 0x387DF38Cu,
+          0xEB889F9Au, 0xBB8A195Fu, 0xC0685CABu, 0xA6C631CFu, 0x2F5D19B5u, 0x90DE46D4u, 0x1A5497D8u, 0x93AD3E66u,
+          0x359D5E91u, 0x531444E4u, 0xD25969BDu, 0x81462A8Cu}},
+        {"fq6",    kFitqCodeFq6,    256, 0x3D116618u, 0x94181DFFu, {104, 166, 93, 65, 66, 94, 96, 141},
+         {0xBD9FF04Eu, 0x3E65E96Fu, 0xBE06F2C1u, 0xBE897283u, 0xBE86F2C1u, 0xBE01F33Fu, 0xBDEFE875u, 0x3DD1EB67u},
+         {0x06B68C29u, 0x7632C2CAu, 0x80034580u, 0x013BB516u, 0x8336849Eu, 0x02BC37FAu, 0x6CA3DC7Au, 0x83E4EC66u,
+          0x02743A6Cu, 0xA656AEF3u, 0x92868D0Eu, 0x5CE32CAFu, 0x56279862u, 0x8AB773A3u, 0x8B00F4A5u, 0xD0D8A9D2u,
+          0x92964A02u, 0x8CA37806u, 0x6EAF8F45u, 0xDB93D8F8u, 0x17588BB8u, 0x022CF00Fu, 0xD5BF1103u, 0x502104D8u,
+          0xF1E8FBA5u, 0x7590791Au, 0xD60BA7A0u, 0x1C341219u, 0xF2054292u, 0x55B4DE55u, 0xCCCB0997u, 0xF1185E5Au,
+          0xC5912D3Au, 0x3343B93Au, 0x0FEE62F7u, 0xF7D3F653u, 0x7F621621u, 0x9979C6B4u, 0x4DD6B7CBu, 0x575AD035u,
+          0x3DE17D02u, 0x48C43EC2u, 0x44F3BED4u, 0x8EEAC31Eu, 0xABE055A1u, 0x3AA32385u, 0x229BBA16u, 0x20DCF744u}},
+        {"fq0p5",  kFitqCodeFq0p5,   64, 0x3F40BFF2u, 0xEF13E9F5u, {2, 2, 3, 2, 2, 0, 2, 1},
+         {0x3D540657u, 0x3D540657u, 0x3E1F04C2u, 0x3D540657u, 0x3D540657u, 0xBE1F04C2u, 0x3D540657u, 0xBD540657u},
+         {0x5E6DF7F7u}},
+        {"fq0p75", kFitqCodeFq0p75, 192, 0x3FA43882u, 0x55CAF34Au, {2, 1, 1, 2, 1, 1, 0, 2},
+         {0x3E34A48Fu, 0x00000000u, 0x00000000u, 0x3E34A48Fu, 0x00000000u, 0x00000000u, 0xBE34A48Fu, 0x3E34A48Fu},
+         {0x51D0A09Fu, 0xA172074Du, 0x859C1D13u, 0xD6CB5B48u, 0xD7180000u}},
+        {"fq1",    kFitqCodeFq1,    160, 0x3E56958Au, 0x8C497763u, {10, 2, 4, 1, 11, 2, 14, 2},
+         {0x3D9386CFu, 0xBE22477Eu, 0xBDCE8989u, 0xBE3FC8DAu, 0x3DCE8989u, 0xBE22477Eu, 0x3E3FC8DAu, 0xBE22477Eu},
+         {0x1EE6DD25u, 0xFBE231F5u, 0xDC665A56u, 0xE17AA3A3u, 0x3B846B4Eu}},
+        {"fq5p5",  kFitqCodeFq5p5,  128, 0x3D1DDC2Bu, 0x45029C70u, {101, 112, 54, 97, 79, 112, 77, 44},
+         {0x3C97F0B7u, 0x3D9D5DE2u, 0xBE6C0CD2u, 0xBB2DA563u, 0xBDC8C73Au, 0x3D9D5DE2u, 0xBDDE7BE6u, 0xBE912841u},
+         {0x34395B42u, 0x63452B45u, 0xF0C41598u, 0x6984B875u, 0xCF1BF138u, 0x634B1873u, 0x2A537775u, 0xB93E8500u,
+          0x2500FE02u, 0x3DFA0EF3u, 0xA60B36BBu, 0x3B39162Du, 0xAFC820F4u, 0xB6B16BD1u, 0x6C7CB707u, 0x8F4A584Eu,
+          0xCBBC1F69u, 0xDF28AD68u, 0x7DC324A0u, 0xCFB9ECB0u, 0xCCB411C2u, 0xA1409F0Au}},
+    };
+
+    for (const auto & v : vecs) {
+        std::vector<uint8_t> bytes(v.words.size() * 4u);
+        std::memcpy(bytes.data(), v.words.data(), bytes.size());
+        check(fitq::detail::zero_ring_padding_v2(v.code, bytes, v.rvals),
+              ("zero_ring_padding_v2 valid for " + std::string(v.name) + "/" + std::to_string(v.rvals)).c_str());
+        std::vector<uint8_t> q(v.rvals, 0xffu);
+        fitq::decode_ring_v2(v.code, bytes, q);
+        uint32_t fnv = 2166136261u;
+        for (uint8_t x : q) fnv = (fnv ^ uint32_t(x)) * 16777619u;
+        bool q8_ok = true, w8_ok = true;
+        float unit_f = 0.0f;
+        std::memcpy(&unit_f, &v.unit_u32, 4u);
+        const float centre = fitq_code_centre(v.code);
+        for (int i = 0; i < 8; ++i) {
+            if (q[size_t(i)] != v.q8[i]) q8_ok = false;
+            const float wf = ((float(q[size_t(i)]) - centre) * unit_f) * 0.1375f;
+            uint32_t wb = 0;
+            std::memcpy(&wb, &wf, 4u);
+            if (wb != v.w8[i]) w8_ok = false;
+        }
+        check(fnv == v.fnv && q8_ok && w8_ok,
+              ("FITQ 2.0 spec golden vector " + std::string(v.name) + "/" + std::to_string(v.rvals)).c_str());
+    }
+
+    // All-zero invariant across all 15 codes.
+    const uint8_t zero_buf[48 * 4] = {};
+    for (size_t i = 0; i < 15; ++i) {
+        const auto & v = vecs[i];
+        std::vector<uint8_t> q(256, 1u);
+        fitq::decode_ring_v2(v.code, {zero_buf, v.words.size() * 4u}, q);
+        bool all_z = true;
+        for (uint8_t x : q) if (x != 0u) all_z = false;
+        check(all_z, ("all-zero ring invariant for " + std::string(v.name)).c_str());
+    }
+
+    // Planted pad-bit & V=16 non-64-multiple refusals.
+    {
+        std::vector<uint32_t> b4(4, 0);
+        check(!fitq::detail::zero_ring_padding_v2(kFitqCodeFq0p5, {reinterpret_cast<const uint8_t *>(b4.data()), 16}, 32),
+              "V=16 rejects ring_vals=32");
+        check(!fitq::detail::zero_ring_padding_v2(kFitqCodeFq0p5, {reinterpret_cast<const uint8_t *>(b4.data()), 16}, 96),
+              "V=16 rejects ring_vals=96");
+        std::vector<uint32_t> b8(8, 0);
+        b8[7] = 1u;
+        check(!fitq::detail::zero_ring_padding_v2(kFitqCodeFq2p5, {reinterpret_cast<const uint8_t *>(b8.data()), 32}, 96),
+              "fq2p5/96 rejects dirty coarse pad bit");
+        std::vector<uint32_t> b6(6, 0);
+        b6[5] = 1u;
+        check(!fitq::detail::zero_ring_padding_v2(kFitqCodeFq1p75, {reinterpret_cast<const uint8_t *>(b6.data()), 24}, 96),
+              "fq1p75/96 rejects dirty coarse pad bit");
+        // fq0p75/192: wc=5, cpad=16 (all fine-bit codes have V=4 and nvals%32==0 so ns%8==0 leaves zero fine pad bits).
+        std::vector<uint32_t> b5 = vecs[16].words;
+        b5[4] |= 1u;
+        check(!fitq::detail::zero_ring_padding_v2(kFitqCodeFq0p75, {reinterpret_cast<const uint8_t *>(b5.data()), 20}, 192),
+              "fq0p75/192 rejects dirty coarse pad bit");
+        check_throws([&] {
+            std::vector<uint8_t> out(192);
+            fitq::decode_ring_v2(kFitqCodeFq0p75, {reinterpret_cast<const uint8_t *>(b5.data()), 20}, out);
+        }, "decode_ring_v2 throws on dirty pad bit");
+    }
+
+    // Packedrow (full 256 + tail 128 -> width=384) & int8row row decoders.
+    {
+        const uint16_t sc_f16 = 0x3800u;  // 0.5 in FP16
+        const uint8_t sc_bytes[2] = {uint8_t(sc_f16 & 0xffu), uint8_t(sc_f16 >> 8)};
+        // Combine fq5p5 full (256) + fq5p5 short (128) = width 384 row!
+        std::vector<uint32_t> row_w = vecs[13].words;
+        row_w.insert(row_w.end(), vecs[18].words.begin(), vecs[18].words.end());
+        check(fitq2_row_words(kFitqCodeFq5p5, 384) == row_w.size(), "fitq2_row_words(fq5p5, 384) matches");
+        float unit_f = 0.0f;
+        std::memcpy(&unit_f, &vecs[13].unit_u32, 4u);
+        std::vector<float> out(384, 0.0f);
+        fitq::decode_packedrow_v2(kFitqCodeFq5p5, unit_f, sc_bytes,
+                                  {reinterpret_cast<const uint8_t *>(row_w.data()), row_w.size() * 4u}, out);
+        bool ok_pr = true;
+        const float centre = fitq_code_centre(kFitqCodeFq5p5);
+        for (int i = 0; i < 8; ++i) {
+            const float exp0 = (float(vecs[13].q8[i]) - centre) * unit_f * 0.5f;
+            const float exp1 = (float(vecs[18].q8[i]) - centre) * unit_f * 0.5f;
+            if (std::fabs(out[size_t(i)] - exp0) > 1e-6f || std::fabs(out[size_t(256 + i)] - exp1) > 1e-6f)
+                ok_pr = false;
+        }
+        check(ok_pr, "decode_packedrow_v2 full+tail ring matches golden vectors");
+
+        uint8_t u8_row[8] = {0, 127, 128, 129, 255, 64, 192, 100};
+        std::vector<float> i8_out(8, 0.0f);
+        fitq::decode_int8row_v2(sc_bytes, u8_row, i8_out);
+        bool ok_i8 = true;
+        for (int i = 0; i < 8; ++i) {
+            const float exp_v = (float(u8_row[i]) - 128.0f) * 0.5f;
+            if (i8_out[size_t(i)] != exp_v) ok_i8 = false;
+        }
+        check(ok_i8, "decode_int8row_v2 exact match");
+    }
+}
+
+void test_v2_plain8_slice_and_manifest_records() {
+    std::printf("-- test_v2_plain8_slice_and_manifest_records --\n");
+    auto make_plain8_mem = [](uint32_t rows, uint32_t cols, bool rot_in, bool rot_out, uint32_t seed) {
+        FitqMat hdr{};
+        hdr.code = kFitqCodePlain8;
+        hdr.rot_in_log2 = rot_in ? 7 : 0;
+        hdr.rot_out_log2 = rot_out ? 7 : 0;
+        hdr.flags = uint8_t(kFitqV2Plain8Flags | (rot_in ? kFitqFlagInSign : 0u) | (rot_out ? kFitqFlagOutSign : 0u));
+        hdr.rows = rows;
+        hdr.cols = cols;
+        hdr.sign_bytes = rot_in ? (cols / 32u) * 4u : 0u;
+        hdr.row_scale_bytes = rows * 4u;
+        hdr.out_sign_bytes = rot_out ? (rows / 32u) * 4u : 0u;
+        hdr.stream_bytes = rows * cols;
+        hdr.slot_bytes = 0u;
+        hdr.unit = 1.0f;
+        hdr.centre = 128.0f;
+        const size_t st_off = size_t(fitq_stream_offset(hdr, false));
+        std::vector<char> buf(st_off + hdr.stream_bytes, 0);
+        std::memcpy(buf.data(), &hdr, sizeof hdr);
+        size_t off = sizeof hdr;
+        uint32_t s = seed;
+        if (hdr.sign_bytes) {
+            const auto ins = make_u32_random({cols / 32u}, s += 3);
+            std::memcpy(buf.data() + off, ins.bytes.data(), hdr.sign_bytes);
+            off += hdr.sign_bytes;
+        }
+        for (uint32_t r = 0; r < rows; ++r) {
+            const float sc = 0.002f + 0.01f * float(lcg(s) & 0xffffu) / 65535.0f;
+            std::memcpy(buf.data() + off + size_t(r) * 4u, &sc, 4u);
+        }
+        off += hdr.row_scale_bytes;
+        if (hdr.out_sign_bytes) {
+            const auto outs = make_u32_random({rows / 32u}, s += 5);
+            std::memcpy(buf.data() + off, outs.bytes.data(), hdr.out_sign_bytes);
+            off += hdr.out_sign_bytes;
+        }
+        for (size_t i = 0; i < hdr.stream_bytes; ++i) buf[st_off + i] = char((lcg(s) >> 16) & 255u);
+        return buf;
+    };
+
+    // Test plain8 across all 4 (rot_in, rot_out) combinations: decode, A8 matvec, reorder, slice, concat!
+    uint32_t seed = 5500u;
+    for (bool rot_in : {false, true}) {
+        for (bool rot_out : {false, true}) {
+            const auto raw = make_plain8_mem(384, 256, rot_in, rot_out, seed += 19);
+            std::vector<float> W(384u * 256u);
+            fitq::decode_mat_original(kFitqCodePlain8, raw, 384, 256, W.data());
+            std::vector<float> x(256);
+            uint32_t xs = seed + 7;
+            for (uint32_t c = 0; c < 256; ++c) x[c] = float(int((lcg(xs) >> 16) & 1023u) - 512) / 256.0f;
+            std::vector<float> y(384);
+            fitq::fitq2_a8_block128_matvec(raw, x.data(), y.data(), 384, 256);
+            double err2 = 0.0, ref2 = 0.0;
+            for (uint32_t r = 0; r < 384; ++r) {
+                double ref = 0.0;
+                for (uint32_t c = 0; c < 256; ++c) ref += double(W[size_t(r) * 256u + c]) * double(x[c]);
+                err2 += (double(y[r]) - ref) * (double(y[r]) - ref);
+                ref2 += ref * ref;
+            }
+            check(std::sqrt(err2 / std::max(ref2, 1e-12)) < 0.015, "plain8 v2 A8 matvec matches W*x");
+
+            // slice_fitq2_dense_rows exact match on [128, 384)
+            const auto sl = fitq::slice_fitq2_dense_rows(raw, 128, 256);
+            std::vector<float> W_sl(256u * 256u);
+            fitq::decode_mat_original(kFitqCodePlain8, sl, 256, 256, W_sl.data());
+            float max_sdiff = 0.0f;
+            for (size_t i = 0; i < W_sl.size(); ++i)
+                max_sdiff = std::max(max_sdiff, std::fabs(W_sl[i] - W[128u * 256u + i]));
+            check(max_sdiff == 0.0f, "slice_fitq2_dense_rows on plain8 v2 is bit-exact");
+
+            // reorder_fitq2_payload on plain8 v2
+            const auto re = fitq::reorder_fitq2_payload(raw, {2, 0, 1}, 128, 0, {1, 0}, 128, 0);
+            std::vector<float> W_re(384u * 256u);
+            fitq::decode_mat_original(kFitqCodePlain8, re, 384, 256, W_re.data());
+            float max_rdiff = 0.0f;
+            const uint32_t ro[3] = {2, 0, 1};
+            for (size_t rb = 0; rb < 3; ++rb)
+                for (size_t r = 0; r < 128; ++r)
+                    for (size_t c = 0; c < 128; ++c) {
+                        const size_t sr = ro[rb] * 128u + r, dr = rb * 128u + r;
+                        max_rdiff = std::max(max_rdiff, std::fabs(W_re[dr * 256u + c] - W[sr * 256u + 128u + c]));
+                        max_rdiff = std::max(max_rdiff, std::fabs(W_re[dr * 256u + 128u + c] - W[sr * 256u + c]));
+                    }
+            check(max_rdiff == 0.0f, "reorder_fitq2_payload on plain8 v2 is bit-exact");
+
+            // concat two slices back into original raw payload
+            const auto sl0 = fitq::slice_fitq2_dense_rows(raw, 0, 128);
+            const std::array<std::span<const char>, 2> sp{{{sl0.data(), sl0.size()}, {sl.data(), sl.size()}}};
+            std::vector<char> cat;
+            check(fitq::try_concat_fitq2_dense_payloads(sp, cat) && cat == raw,
+                  "slice + concat round-trip on plain8 v2 is byte-exact");
+        }
+    }
+
+    // slice_fitq2_dense_rows on packed fq2 payload + negative bounds checks
+    {
+        const auto pk = make_fitq2_payload_mem(kFitqCodeFq2, 384, 256, true, 6100u, false);
+        const auto pk0 = fitq::slice_fitq2_dense_rows(pk, 0, 128);
+        const auto pk1 = fitq::slice_fitq2_dense_rows(pk, 128, 256);
+        const std::array<std::span<const char>, 2> sp{{{pk0.data(), pk0.size()}, {pk1.data(), pk1.size()}}};
+        std::vector<char> cat;
+        check(fitq::try_concat_fitq2_dense_payloads(sp, cat) && cat == pk,
+              "slice + concat round-trip on packed fq2 is byte-exact");
+        check_throws([&] { (void) fitq::slice_fitq2_dense_rows(pk, 64, 128); }, "slice rejects unaligned row_start");
+        check_throws([&] { (void) fitq::slice_fitq2_dense_rows(pk, 256, 256); }, "slice rejects OOB range");
+        check_throws([&] { (void) fitq::slice_fitq2_dense_rows(pk, 0, 0); }, "slice rejects zero row_count");
+    }
+
+    // Manifest parser & resolvers for plain8, int8row, packedrow (fq6), and normative meta/record gates.
+    const fs::path dir = fs::temp_directory_path() / ("tqllm_fitq2_kinds_" + std::to_string(os::process_id()));
+    fs::remove_all(dir);
+    std::map<std::string, StEntry> st;
+    st.emplace("s128.bits", make_u32_random({4}, 1));
+    st.emplace("p8.u8", make_u8_const({128, 128}, 130));
+    st.emplace("p8.sr", make_f32_scales(128, 2));
+    st.emplace("p8r.u8", make_u8_const({128, 128}, 125));
+    st.emplace("p8r.sr", make_f32_scales(128, 3));
+    st.emplace("p8r.os", make_u32_random({4}, 4));
+    auto make_f16_half = [](uint64_t n, uint16_t bits) {
+        StEntry e;
+        e.dtype = "F16";
+        e.shape = {n};
+        e.bytes.resize(size_t(n) * 2u);
+        for (uint64_t i = 0; i < n; ++i) std::memcpy(e.bytes.data() + size_t(i) * 2u, &bits, 2u);
+        return e;
+    };
+    st.emplace("emb.u8", make_u8_const({16, 128}, 129));
+    st.emplace("emb.sc", make_f16_half(16, 0x3800u));  // exact FP16 0.5
+    st.emplace("eng.st", make_u32_random({8, fitq2_row_words(kFitqCodeFq6, 384)}, 5));
+    st.emplace("eng.sc", make_f16_half(8, 0x3800u));
+    // Wrong-rank 2-D scale & sign tensors for resolver 1-D shape refusal checks.
+    st.emplace("bad.sr2d", make_f32_scales(128, 6));
+    st["bad.sr2d"].shape = {2, 64};
+    st.emplace("bad.os2d", make_u32_random({2, 2}, 7));
+    write_safetensors(dir / "model.safetensors", st);
+
+    const std::string man = R"JSON({
+      "format": "FITQ", "version": 2, "tile_order": "input_major",
+      "meta": {
+        "names": {"embedding": "emb", "experts": "exps", "head": "head", "layers": "layers"},
+        "required_features": [], "a8_block_size": 128, "partial": null, "trim": null
+      },
+      "tensors": {
+        "s128": {"kind": "signs", "block": 128, "n": 128, "parts": {"bits": "s128.bits"}},
+        "m_p8": {"kind": "plain8", "shape": [128, 128], "rot_in": 1, "rot_out": 1, "parts": {"u8": "p8.u8", "s_row": "p8.sr"}},
+        "m_p8r": {"kind": "plain8", "shape": [128, 128], "rot_in": 128, "rot_out": 128, "sign_in": "s128", "parts": {"u8": "p8r.u8", "s_row": "p8r.sr", "out_signs": "p8r.os"}},
+        "m_p8_badsr": {"kind": "plain8", "shape": [128, 128], "rot_in": 1, "rot_out": 1, "parts": {"u8": "p8.u8", "s_row": "bad.sr2d"}},
+        "m_p8_bados": {"kind": "plain8", "shape": [128, 128], "rot_in": 128, "rot_out": 128, "sign_in": "s128", "parts": {"u8": "p8r.u8", "s_row": "p8r.sr", "out_signs": "bad.os2d"}},
+        "emb": {"kind": "int8row", "shape": [16, 128], "parts": {"u8": "emb.u8", "scale": "emb.sc"}},
+        "eng": {"kind": "packedrow", "code": "fq6", "shape": [8, 384], "unit": 0.0354977548122406, "parts": {"streams": "eng.st", "scale": "eng.sc"}}
+      }
+    })JSON";
+    write_file(dir / "fitq_manifest.json", man);
+    const auto mf = fitq::parse_fitq2_manifest(dir);
+    check(mf.find_plain8("m_p8") && mf.find_plain8("m_p8r") && mf.find_int8row("emb") && mf.find_packedrow("eng"),
+          "manifest parses plain8, int8row, and packedrow records");
+
+    const auto st_idx = safetensors_index(dir.string());
+    const auto p8_parts = fitq::resolve_fitq2_plain8_parts(mf, "m_p8", *mf.find_plain8("m_p8"), st_idx);
+    check(p8_parts.hdr.code == kFitqCodePlain8 && p8_parts.hdr.rot_in_log2 == 0 && p8_parts.hdr.rot_out_log2 == 0 &&
+          p8_parts.hdr.flags == kFitqV2Plain8Flags && p8_parts.in_signs.bytes == 0,
+          "resolve_fitq2_plain8_parts rot_in=1 rot_out=1");
+    const auto p8r_parts = fitq::resolve_fitq2_plain8_parts(mf, "m_p8r", *mf.find_plain8("m_p8r"), st_idx);
+    check(p8r_parts.hdr.rot_in_log2 == 7 && p8r_parts.hdr.rot_out_log2 == 7 && p8r_parts.in_signs.bytes == 16 &&
+          p8r_parts.out_signs.bytes == 16,
+          "resolve_fitq2_plain8_parts rot_in=128 rot_out=128");
+    check_throws([&] { (void) fitq::resolve_fitq2_plain8_parts(mf, "m_p8_badsr", *mf.find_plain8("m_p8_badsr"), st_idx); },
+                 "resolve_fitq2_plain8_parts rejects 2-D s_row");
+    check_throws([&] { (void) fitq::resolve_fitq2_plain8_parts(mf, "m_p8_bados", *mf.find_plain8("m_p8_bados"), st_idx); },
+                 "resolve_fitq2_plain8_parts rejects 2-D out_signs");
+    const auto i8_parts = fitq::resolve_fitq2_int8row_parts("emb", *mf.find_int8row("emb"), st_idx);
+    check(i8_parts.rows == 16 && i8_parts.cols == 128 && i8_parts.scale.bytes == 32 && i8_parts.data.bytes == 16 * 128,
+          "resolve_fitq2_int8row_parts");
+    const auto pr_parts = fitq::resolve_fitq2_packedrow_parts("eng", *mf.find_packedrow("eng"), st_idx);
+    check(pr_parts.code == kFitqCodeFq6 && pr_parts.rows == 8 && pr_parts.cols == 384 &&
+          pr_parts.data.bytes == 8u * fitq2_row_words(kFitqCodeFq6, 384) * 4u,
+          "resolve_fitq2_packedrow_parts");
+
+    // F32 s_row scales must be finite normal FP32 (|s| >= 2^-126, either sign) per FORMAT.md s1.2 rule 9.
+    check(!fitq::fitq2_valid_f32_scale_bits(0x00000000u) && !fitq::fitq2_valid_f32_scale_bits(0x80000000u) &&
+          !fitq::fitq2_valid_f32_scale_bits(0x00000047u) && !fitq::fitq2_valid_f32_scale_bits(0x80000047u) &&
+          !fitq::fitq2_valid_f32_scale_bits(0x007fffffu) && !fitq::fitq2_valid_f32_scale_bits(0x807fffffu) &&
+          fitq::fitq2_valid_f32_scale_bits(0x00800000u) && fitq::fitq2_valid_f32_scale_bits(0xbf800000u) &&
+          !fitq::fitq2_valid_f32_scale_bits(0x7f800000u) && !fitq::fitq2_valid_f32_scale_bits(0xff800000u) &&
+          !fitq::fitq2_valid_f32_scale_bits(0x7fc00000u),
+          "fitq2_valid_f32_scale_bits enforces finite normal FP32 (both signs)");
+    {
+        for (uint32_t bad_bits : {0x00000000u, 0x80000000u, 0x00000047u, 0x80000047u, 0x7f800000u, 0x7fc00000u}) {
+            auto bad_p8 = make_plain8_mem(128, 128, false, false, 7777u);
+            std::memcpy(bad_p8.data() + sizeof(FitqMat) + 12u, &bad_bits, 4u);
+            check_throws([&] {
+                std::vector<float> W(128u * 128u);
+                fitq::decode_mat_original(kFitqCodePlain8, bad_p8, 128, 128, W.data());
+            }, "decode_mat_original rejects zero/subnormal/inf/nan F32 s_row");
+        }
+        // Negative normal F32 scale (-1.0f) must decode and negate the row cleanly.
+        auto pos_p8 = make_plain8_mem(128, 128, false, false, 7778u);
+        auto neg_p8 = pos_p8;
+        const uint32_t pos_one = 0x3f800000u, neg_one = 0xbf800000u;
+        std::memcpy(pos_p8.data() + sizeof(FitqMat) + 12u, &pos_one, 4u);
+        std::memcpy(neg_p8.data() + sizeof(FitqMat) + 12u, &neg_one, 4u);
+        std::vector<float> Wpos(128u * 128u), Wneg(128u * 128u);
+        fitq::decode_mat_original(kFitqCodePlain8, pos_p8, 128, 128, Wpos.data());
+        fitq::decode_mat_original(kFitqCodePlain8, neg_p8, 128, 128, Wneg.data());
+        bool row_negated = true;
+        for (size_t c = 0; c < 128; ++c) {
+            if (std::fabs(Wneg[3u * 128u + c] + Wpos[3u * 128u + c]) > 1e-6f) row_negated = false;
+        }
+        check(row_negated, "decode_mat_original accepts valid negative normal F32 s_row");
+    }
+
+    // Normative meta & record gates on valid non-empty manifests.
+    auto check_manifest_refusal = [&](const std::string & bad_man, const char * needle, const char * label) {
+        write_file(dir / "fitq_manifest.json", bad_man);
+        bool matched = false;
+        try {
+            (void) fitq::parse_fitq2_manifest(dir);
+        } catch (const std::exception & e) {
+            matched = std::string(e.what()).find(needle) != std::string::npos;
+        }
+        check(matched, label);
+    };
+    const std::string min_emb =
+        R"("tensors":{"emb":{"kind":"int8row","shape":[16,128],"parts":{"u8":"emb.u8","scale":"emb.sc"}}})";
+    const std::string names_ok = R"("names":{"embedding":"e","experts":"x","head":"h","layers":"l"})";
+    auto check_meta_refusal = [&](const std::string & meta_json, const char * needle, const char * label) {
+        check_manifest_refusal(
+            R"({"format":"FITQ","version":2,"tile_order":"input_major","meta":)" + meta_json + "," + min_emb + "}",
+            needle, label);
+    };
+    check_manifest_refusal(R"({"format":"FITQ","version":2,"tile_order":"input_major",)" + min_emb + "}",
+                           "meta", "manifest rejects missing meta object");
+    check_meta_refusal("null", "meta", "manifest rejects null meta");
+    check_meta_refusal(R"({"partial":null})", "meta.names", "manifest rejects missing meta.names");
+    check_meta_refusal(R"({"names":{"embedding":"e","experts":"x","head":"h"},"partial":null})",
+                       "meta.names", "manifest rejects incomplete meta.names");
+    check_meta_refusal(R"({"names":{"embedding":"e","experts":"x","head":"h","layers":"l","extra":"z"},"partial":null})",
+                       "meta.names", "manifest rejects unexpected key in meta.names");
+    check_meta_refusal(R"({"names":{"embedding":"","experts":"x","head":"h","layers":"l"},"partial":null})",
+                       "meta.names", "manifest rejects empty string in meta.names");
+    check_meta_refusal("{" + names_ok + "}", "meta.partial", "manifest rejects missing meta.partial");
+    check_meta_refusal("{" + names_ok + R"(,"partial":true})", "partial", "manifest rejects non-null meta.partial");
+    check_meta_refusal("{" + names_ok + R"(,"partial":null,"trim":{"layers":2}})", "trim", "manifest rejects non-null meta.trim");
+    check_meta_refusal("{" + names_ok + R"(,"partial":null,"required_features":["future_ext_v3"]})",
+                       "required_features", "manifest rejects unknown required_features with specific message");
+    check_meta_refusal("{" + names_ok + R"(,"partial":null,"required_features":null})",
+                       "required_features", "manifest rejects null required_features");
+    check_meta_refusal("{" + names_ok + R"(,"partial":null,"a8_block_size":64})",
+                       "a8_block_size", "manifest rejects a8_block_size=64");
+    check_meta_refusal("{" + names_ok + R"(,"partial":null,"a8_block_size":null})",
+                       "a8_block_size", "manifest rejects whole-token a8_block_size=null");
+    check_meta_refusal("{" + names_ok + R"(,"partial":null,"partial":null})",
+                       "duplicate", "manifest rejects duplicate meta key");
+    // plain8 non-16 shape and table records with unexpected rotation/sign metadata must be refused.
+    check_manifest_refusal(
+        R"({"format":"FITQ","version":2,"tile_order":"input_major","meta":{)" + names_ok +
+            R"(,"partial":null},"tensors":{"p":{"kind":"plain8","shape":[24,128],"rot_in":1,"rot_out":1,"parts":{"u8":"p8.u8","s_row":"p8.sr"}}}})",
+        "16", "manifest rejects plain8 shape not multiple of 16");
+    check_manifest_refusal(
+        R"({"format":"FITQ","version":2,"tile_order":"input_major","meta":{)" + names_ok +
+            R"(,"partial":null},"tensors":{"emb":{"kind":"int8row","shape":[16,128],"rot_in":128,"parts":{"u8":"emb.u8","scale":"emb.sc"}}}})",
+        "unexpected", "manifest rejects int8row with rotation metadata");
+    check_manifest_refusal(
+        R"({"format":"FITQ","version":2,"tile_order":"input_major","meta":{)" + names_ok +
+            R"(,"partial":null},"tensors":{"emb":{"kind":"int8row","shape":[16,128],"parts":{"u8":"emb.u8","scale":"emb.sc","out_signs":null}}}})",
+        "unexpected", "manifest rejects int8row with null parts.out_signs");
+    check_manifest_refusal(
+        R"({"format":"FITQ","version":2,"tile_order":"input_major","meta":{)" + names_ok +
+            R"(,"partial":null},"tensors":{"emb":{"kind":"int8row","shape":[16,128],"parts":{"u8":"emb.u8","scale":"emb.sc","bits":"s128.bits"}}}})",
+        "unexpected", "manifest rejects int8row with parts.bits");
+    check_manifest_refusal(
+        R"({"format":"FITQ","version":2,"tile_order":"input_major","meta":{)" + names_ok +
+            R"(,"partial":null},"tensors":{"eng":{"kind":"packedrow","code":"fq6","shape":[8,384],"unit":0.035,"sign_in":"s","parts":{"streams":"eng.st","scale":"eng.sc"}}}})",
+        "unexpected", "manifest rejects packedrow with sign_in metadata");
+    check_manifest_refusal(
+        R"({"format":"FITQ","version":2,"tile_order":"input_major","meta":{)" + names_ok +
+            R"(,"partial":null},"tensors":{"eng":{"kind":"packedrow","code":"fq6","shape":[8,384],"unit":0.035,"parts":{"streams":"eng.st","scale":"eng.sc","out_signs":""}}}})",
+        "unexpected", "manifest rejects packedrow with empty parts.out_signs");
+    check_manifest_refusal(
+        R"({"format":"FITQ","version":2,"tile_order":"input_major","meta":{)" + names_ok +
+            R"(,"partial":null},"tensors":{"eng":{"kind":"packedrow","code":"fq6","shape":[8,384],"unit":0.035,"parts":{"streams":"eng.st","scale":"eng.sc","bits":null}}}})",
+        "unexpected", "manifest rejects packedrow with null parts.bits");
+    // Table-only manifest (int8row/packedrow without packed/plain8) with valid meta must parse cleanly.
+    write_file(dir / "fitq_manifest.json",
+               R"({"format":"FITQ","version":2,"tile_order":"input_major","meta":{)" + names_ok +
+                   R"(,"partial":null},)" + min_emb + "}");
+    check(fitq::parse_fitq2_manifest(dir).find_int8row("emb") != nullptr, "table-only FITQ2 manifest parses");
     fs::remove_all(dir);
 }
 
 void test_physical_gguf_refuses_fitq2() {
     std::printf("-- test_physical_gguf_refuses_fitq2 --\n");
     const fs::path p = fs::temp_directory_path() / ("tqllm_fitq2_bad_" + std::to_string(os::process_id()) + ".gguf");
-    for (uint32_t bad_type : {uint32_t(GGML_FITQ2_EXPS), uint32_t(GGML_FITQ2_FQ3P5),
-                              uint32_t(GGML_FITQ2_FQ5), uint32_t(GGML_FITQ2_FQ6)}) {
+    for (uint32_t bad_type = uint32_t(GGML_FITQ2_EXPS); bad_type <= uint32_t(GGML_FITQ2_FQ5P5); ++bad_type) {
         std::vector<char> buf;
         auto put = [&](const void * src, size_t n) {
             const auto * c = static_cast<const char *>(src);
@@ -957,68 +1506,90 @@ void test_fitq2_multipart_large_stream_and_disk_order() {
     }
     write_safetensors(dir / "model.safetensors", st);
     write_file(dir / "config.json", "{\"model_type\":\"mistral_large5\",\"quantization_config\":{\"quant_method\":\"fitq\",\"version\":\"2.0\",\"tile_order\":\"input_major\",\"manifest\":\"fitq_manifest.json\"}}");
-    write_file(dir / "fitq_manifest.json", "{\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\",\"tensors\":{" + man_tensors + "}}");
+    write_file(dir / "fitq_manifest.json",
+               "{\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\","
+               "\"meta\":{\"names\":{\"embedding\":\"e\",\"experts\":\"x\",\"head\":\"h\",\"layers\":\"l\"},\"partial\":null},\"tensors\":{" +
+               man_tensors + "}}");
 
-    const HfFolder hf(dir.string());
-    // Pass modules in logical order [exp.0, exp.2, exp.10]; on disk map orders them as exp.0 < exp.10 < exp.2.
-    const GgufTensor t = hf.fitq2_stack({"exp.0", "exp.2", "exp.10"});
-    const size_t sb = size_t(t.bytes / N);
-    check(t.slice_disk_order && t.slice_disk_order->size() == N &&
-              (*t.slice_disk_order)[0] < (*t.slice_disk_order)[2] &&
-              (*t.slice_disk_order)[2] < (*t.slice_disk_order)[1],
-          "slice_disk_order reflects physical shard offset order (exp.0 < exp.10 < exp.2)");
-
-    // Invalid part_idx, n_parts, and dst_bytes must throw cleanly.
     {
-        std::vector<char> tmp(sb, 0);
-        check_throws([&] { t.read_slice_part(0, -1, 6, tmp.data(), tmp.size(), false); }, "rejects part_idx < 0");
-        check_throws([&] { t.read_slice_part(0, 6, 6, tmp.data(), tmp.size(), false); }, "rejects part_idx >= n_parts");
-        check_throws([&] { t.read_slice_part(0, 0, 0, tmp.data(), tmp.size(), false); }, "rejects n_parts <= 0");
-        check_throws([&] { t.read_slice_part(0, 0, 6, tmp.data(), tmp.size() - 64u, false); }, "rejects wrong dst_bytes");
+        const HfFolder hf(dir.string());
+        // Pass modules in logical order [exp.0, exp.2, exp.10]; on disk map orders them as exp.0 < exp.10 < exp.2.
+        const GgufTensor t = hf.fitq2_stack({"exp.0", "exp.2", "exp.10"});
+        const size_t sb = size_t(t.bytes / N);
+        check(t.slice_disk_order && t.slice_disk_order->size() == N &&
+                  (*t.slice_disk_order)[0] < (*t.slice_disk_order)[2] &&
+                  (*t.slice_disk_order)[2] < (*t.slice_disk_order)[1],
+              "slice_disk_order reflects physical shard offset order (exp.0 < exp.10 < exp.2)");
+
+        // Invalid part_idx, n_parts, and dst_bytes must throw cleanly.
+        {
+            std::vector<char> tmp(sb, 0);
+            check_throws([&] { t.read_slice_part(0, -1, 6, tmp.data(), tmp.size(), false); }, "rejects part_idx < 0");
+            check_throws([&] { t.read_slice_part(0, 6, 6, tmp.data(), tmp.size(), false); }, "rejects part_idx >= n_parts");
+            check_throws([&] { t.read_slice_part(0, 0, 0, tmp.data(), tmp.size(), false); }, "rejects n_parts <= 0");
+            check_throws([&] { t.read_slice_part(0, 0, 6, tmp.data(), tmp.size() - 64u, false); }, "rejects wrong dst_bytes");
+        }
+
+        for (uint64_t e = 0; e < N; ++e) {
+            const auto ref = t.make_slice(e);
+            // Bitwise complement of ref guarantees any byte written by a part flips from ~ref[i] to ref[i].
+            std::vector<char> comp(sb);
+            for (size_t i = 0; i < sb; ++i) comp[i] = char(~uint8_t(ref[i]));
+
+            for (int n_parts : {1, 2, 4, 6}) {
+                for (bool dp : {false, true}) {
+                    // Prove strict mutual disjointness AND complete coverage across parts 0..n_parts-1.
+                    std::vector<int> write_count(sb, 0);
+                    std::vector<char> assembled(comp);
+                    int parts_with_writes = 0;
+                    for (int pt = 0; pt < n_parts; ++pt) {
+                        std::vector<char> probe(comp);
+                        t.read_slice_part(e, pt, n_parts, probe.data(), probe.size(), dp);
+                        size_t changed = 0;
+                        for (size_t i = 0; i < sb; ++i) {
+                            if (probe[i] != comp[i]) {
+                                ++write_count[i];
+                                assembled[i] = probe[i];
+                                ++changed;
+                            }
+                        }
+                        if (changed > 0) ++parts_with_writes;
+                    }
+                    bool exact_once = (assembled == ref);
+                    for (size_t i = 0; i < sb && exact_once; ++i) {
+                        if (write_count[i] != 1) exact_once = false;
+                    }
+                    check(exact_once, "large-stream read_slice_part writes every byte exactly once and matches make_slice");
+                    check(parts_with_writes == n_parts, "every multi-part stripe actually wrote a non-empty range");
+                }
+            }
+
+            // Concurrent 6-thread multi-part O_DIRECT assembly into one shared destination buffer.
+            std::vector<char> par_got(comp);
+            std::vector<std::thread> workers;
+            for (int pt = 0; pt < 6; ++pt) {
+                workers.emplace_back([&, pt] { t.read_slice_part(e, pt, 6, par_got.data(), par_got.size(), true); });
+            }
+            for (auto & w : workers) w.join();
+            check(par_got == ref, "concurrent 6-thread read_slice_part matches make_slice byte-for-byte");
+        }
     }
 
-    for (uint64_t e = 0; e < N; ++e) {
-        const auto ref = t.make_slice(e);
-        // Bitwise complement of ref guarantees any byte written by a part flips from ~ref[i] to ref[i].
-        std::vector<char> comp(sb);
-        for (size_t i = 0; i < sb; ++i) comp[i] = char(~uint8_t(ref[i]));
-
-        for (int n_parts : {1, 2, 4, 6}) {
-            for (bool dp : {false, true}) {
-                // Prove strict mutual disjointness AND complete coverage across parts 0..n_parts-1.
-                std::vector<int> write_count(sb, 0);
-                std::vector<char> assembled(comp);
-                int parts_with_writes = 0;
-                for (int pt = 0; pt < n_parts; ++pt) {
-                    std::vector<char> probe(comp);
-                    t.read_slice_part(e, pt, n_parts, probe.data(), probe.size(), dp);
-                    size_t changed = 0;
-                    for (size_t i = 0; i < sb; ++i) {
-                        if (probe[i] != comp[i]) {
-                            ++write_count[i];
-                            assembled[i] = probe[i];
-                            ++changed;
-                        }
-                    }
-                    if (changed > 0) ++parts_with_writes;
-                }
-                bool exact_once = (assembled == ref);
-                for (size_t i = 0; i < sb && exact_once; ++i) {
-                    if (write_count[i] != 1) exact_once = false;
-                }
-                check(exact_once, "large-stream read_slice_part writes every byte exactly once and matches make_slice");
-                check(parts_with_writes == n_parts, "every multi-part stripe actually wrote a non-empty range");
-            }
+    // Direct slot staging (make_slice, read_slice_body, read_slice_part) must refuse malformed F32 s_row scales.
+    for (uint32_t bad_bits : {0x7fc00000u, 0x00000047u}) {
+        auto bad_st = st;
+        std::memcpy(bad_st.at("exp.0.s_row").bytes.data() + 16u, &bad_bits, 4u);
+        write_safetensors(dir / "model.safetensors", bad_st);
+        const HfFolder bad_hf(dir.string());
+        const GgufTensor bad_t = bad_hf.fitq2_stack({"exp.0"});
+        check_throws([&] { (void) bad_t.make_slice(0); }, "direct make_slice refuses malformed F32 s_row");
+        for (bool dp : {false, true}) {
+            std::vector<char> tmp(size_t(bad_t.bytes), 0);
+            check_throws([&] { bad_t.read_slice_body(0, tmp.data(), tmp.size(), dp); },
+                         "direct read_slice_body refuses malformed F32 s_row");
+            check_throws([&] { bad_t.read_slice_part(0, 0, 6, tmp.data(), tmp.size(), dp); },
+                         "direct read_slice_part refuses malformed F32 s_row");
         }
-
-        // Concurrent 6-thread multi-part O_DIRECT assembly into one shared destination buffer.
-        std::vector<char> par_got(comp);
-        std::vector<std::thread> workers;
-        for (int pt = 0; pt < 6; ++pt) {
-            workers.emplace_back([&, pt] { t.read_slice_part(e, pt, 6, par_got.data(), par_got.size(), true); });
-        }
-        for (auto & w : workers) w.join();
-        check(par_got == ref, "concurrent 6-thread read_slice_part matches make_slice byte-for-byte");
     }
     fs::remove_all(dir);
 }
@@ -1026,7 +1597,10 @@ void test_fitq2_multipart_large_stream_and_disk_order() {
 }  // namespace
 
 int main() {
+    test_tile_values();
+    test_v2_spec_golden_vectors();
     test_codec_and_a8_matvec();
+    test_v2_plain8_slice_and_manifest_records();
     test_nemochonk_fitq2_folder();
     test_fitq2_multipart_large_stream_and_disk_order();
     test_physical_gguf_refuses_fitq2();

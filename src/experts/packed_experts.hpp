@@ -3,11 +3,13 @@
 // cache's row layout (gate data / gate aux / up data / up aux / down data / down aux), so a MixedExpertCache miss is a
 // copy instead of a loader repack. Written from any model's expert payloads (Flash-Next, GLM-5.3-Flash); `TQFNEXPT` is the
 // same file with the code parts permuted into the grouped kernels' lane-contiguous tiles (values unchanged).
+#include "cpu_pool.hpp"
 #include "fnt_slots.hpp"
 #include "gguf.hpp"
 #include "quant_kernels.cuh"
 #include "tq3_expert_cache.hpp"
 #include "packed_span.hpp"
+#include "../core/platform/std_fds.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -73,7 +75,7 @@ inline PackedExperts open_packed(const std::string & path) {
         off += b * uint64_t(pe.experts);
     }
     packed_detail::need(pe.bytes == off, "packed file size differs from its header");
-    const int fd = ::open(path.c_str(), O_RDONLY);
+    const int fd = off_std_fds(::open(path.c_str(), O_RDONLY));
     packed_detail::need(fd >= 0, "cannot open " + path);
     void * m = ::mmap(nullptr, pe.bytes, PROT_READ, MAP_SHARED, fd, 0);
     ::close(fd);
@@ -192,6 +194,19 @@ inline std::array<std::vector<char>, 6> repack_expert(const std::array<ExpertPay
         }
     }
     return parts;
+}
+
+// Fills a prepack of one layer: `experts` blocks of `block` bytes, the six parts of repack(expert) back to back. An error in
+// a worker (a host out of memory) reaches the caller.
+inline void fill_expert_prepack(char * pack, size_t block, int experts, int threads,
+                                const std::function<std::array<std::vector<char>, 6>(int)> & repack) {
+    CpuPool(threads).run(experts, [&](int e) {
+        const auto parts = repack(e); size_t off = 0;
+        for (const auto & p : parts) {
+            packed_detail::need(off + p.size() <= block, "expert prepack: an expert is larger than its block");
+            std::memcpy(pack + size_t(e) * block + off, p.data(), p.size()); off += p.size();
+        }
+    });
 }
 
 // Writes the file: `repack(layer, expert)` returns that expert's six parts (the bytes the cache banks hold). Every expert

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <random>
 #include <vector>
@@ -91,7 +92,8 @@ int main() {
     // unscaled GEMM, scales applied by the fused BF16 conversion -> must match run() exactly
     {
         tqllm_cuda::Fp8Gemm g;
-        g.init(size_t(N) * K, size_t(M) * K, N, M, size_t(N) * K + N * 4);
+        g.init(size_t(N) * K, size_t(M) * K, N, M,
+               size_t(N) * K + std::max<size_t>(size_t(N) * 4, tqllm_cuda::Fp8Gemm::mxfp8_scale_bytes(N, K)));
         float * sw_all;
         __half * yc;
         __nv_bfloat16 * yb;
@@ -179,7 +181,8 @@ int main() {
         cudaMemcpy(dw2, w2.data(), w2.size() * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dx2, x2.data(), x2.size() * 2, cudaMemcpyHostToDevice);
         tqllm_cuda::Fp8Gemm g2;
-        g2.init(size_t(R) * KK, size_t(MAXT) * KK, R, MAXT, size_t(R) * KK + R * 4);
+        g2.init(size_t(R) * KK, size_t(MAXT) * KK, R, MAXT,
+                size_t(R) * KK + std::max<size_t>(size_t(R) * 4, tqllm_cuda::Fp8Gemm::mxfp8_scale_bytes(R, KK)));
         for (int t : {MAXT, T, 9, 12}) {
             std::string err;
             try {
@@ -232,6 +235,62 @@ int main() {
             if (exec) cudaGraphExecDestroy(exec);
             if (graph) cudaGraphDestroy(graph);
             cudaStreamDestroy(cs);
+        }
+        // #260 review: scratch_bytes() excludes res_used_, evict_res_to() frees resident weights down to budget,
+        // shrink_to() shrinks Full -> Compact cleanly, and OOM during growth never double-frees in ~Fp8Gemm().
+        {
+            tqllm_cuda::Fp8Gemm sg;
+            check(sg.scratch_bytes() == 0 && sg.device_bytes() == 0, "uninitialized Fp8Gemm reports 0 scratch/device bytes", 0);
+            const size_t w_sz = size_t(R) * KK, x_sz = size_t(512) * KK;
+            const size_t res_cap = w_sz + tqllm_cuda::Fp8Gemm::mxfp8_scale_bytes(R, KK) + R * 4 + 262144;
+            sg.init(w_sz, x_sz, R, 512, res_cap * 2, tqllm_cuda::Fp8Gemm::kDefaultWsBytes);
+            const size_t scr0 = sg.scratch_bytes();
+            check(scr0 > 0 && sg.device_bytes() == scr0 && sg.resident_used() == 0, "scratch_bytes equals device_bytes before res_", 0);
+            sg.quant_x(dx2, KK, 256, KK, nullptr);
+            sg.gemm(dw2, dw2, R, KK, 256, y2, R, sw2, nullptr);
+            cudaDeviceSynchronize();
+            const size_t res_used = sg.resident_used();
+            check(res_used > 0 && sg.scratch_bytes() == scr0 && sg.device_bytes() == scr0 + res_used,
+                  "scratch_bytes excludes res_used_ after caching weight", double(res_used));
+            const size_t evicted = sg.evict_res_to(0);
+            check(evicted == res_used && sg.resident_used() == 0 && !sg.cached(dw2) && sg.scratch_bytes() == scr0,
+                  "evict_res_to(0) frees only res_ and preserves Full scratch", double(evicted));
+            check(sg.evict_res_to(0) == 0, "evict_res_to(0) is a no-op when res_used == 0", 0);
+            const size_t shrank = sg.shrink_to(w_sz, size_t(256) * KK, R, 512, 0, tqllm_cuda::Fp8Gemm::kCompactWsBytes);
+            check(shrank > 0 && sg.scratch_bytes() < scr0 && sg.scratch_bytes() == scr0 - shrank,
+                  "shrink_to shrinks Full -> Compact scratch after evict_res_to", double(shrank));
+            check(sg.shrink_to(w_sz, size_t(256) * KK, R, 512, 0, tqllm_cuda::Fp8Gemm::kCompactWsBytes) == 0,
+                  "shrink_to is a no-op when already Compact", 0);
+            sg.quant_x(dx2, KK, 128, KK, nullptr);
+            sg.gemm(dw2, dw2, R, KK, 128, y2, R, sw2, nullptr);
+            check(cudaDeviceSynchronize() == cudaSuccess, "GEMM succeeds after shrink_to Full -> Compact", 0);
+            // Separate head_fp8 instance survives releasing transient prefill instance when free VRAM is ample.
+            {
+                auto head_g = std::make_unique<tqllm_cuda::Fp8Gemm>();
+                head_g->init(w_sz, x_sz, R, 512, res_cap * 2, tqllm_cuda::Fp8Gemm::kDefaultWsBytes);
+                head_g->quant_x(dx2, KK, 64, KK, nullptr);
+                head_g->gemm(dw2, dw2, R, KK, 64, y2, R, sw2, nullptr);
+                cudaDeviceSynchronize();
+                const size_t head_res = head_g->resident_used();
+                auto pref_g = std::make_unique<tqllm_cuda::Fp8Gemm>();
+                pref_g->init(w_sz, x_sz, R, 512, 0, tqllm_cuda::Fp8Gemm::kCompactWsBytes);
+                pref_g.reset();
+                check(head_g && head_g->cached(dw2) && head_g->resident_used() == head_res,
+                      "cached head Fp8Gemm survives releasing transient prefill Fp8Gemm", double(head_res));
+                head_g->quant_x(dx2, KK, 64, KK, nullptr);
+                head_g->gemm(dw2, nullptr, R, KK, 64, y2, R, sw2, nullptr);
+                check(cudaDeviceSynchronize() == cudaSuccess, "cached head Fp8Gemm runs without re-quantizing", 0);
+            }
+            // OOM safety: impossible growth throws without double-freeing previously freed x8_ on destruction.
+            bool threw_oom = false;
+            try {
+                uint8_t * ox8 = nullptr, * osx = nullptr;
+                (void) sg.prepare_prequant_x(1 << 28, KK, &ox8, &osx);
+            } catch (const std::exception &) {
+                threw_oom = true;
+                cudaGetLastError();
+            }
+            check(!sg.mxfp8() || threw_oom, "oversized prepare_prequant_x throws cleanly without double-free", 0);
         }
         cudaFree(dw2); cudaFree(dx2); cudaFree(y2); cudaFree(sw2);
     }

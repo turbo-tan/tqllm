@@ -31,11 +31,16 @@ struct TestScalarCodec {
     static constexpr int  u32words = words / 2;  // 64
     static constexpr int  ld_stride = 32;
     static constexpr int  ld_lanes  = 32;
+    static constexpr bool is_mixed = false;
     static constexpr bool supports_gemv_x3v = true;
     static __host__ __device__ constexpr bool packed_wnt(int) { return false; }   // already full-width loads
+    static __host__ __device__ constexpr bool packed_ceil_wnt(int) { return false; }
     static __host__ __device__ constexpr int ld_stride_wnt(int) { return ld_stride; }
     static __host__ __device__ constexpr int ld_lanes_wnt(int) { return ld_lanes; }
+    static __host__ __device__ constexpr int ld_lanes_load(int, int) { return ld_lanes; }
     static __host__ __device__ constexpr int loads(int WNT) { return WNT * u32words / ld_stride; }
+    static __host__ __device__ constexpr int loads_ceil(int WNT) { return loads(WNT); }
+    static __host__ __device__ constexpr int ld_stride_ceil(int) { return ld_stride; }
 
     // The int8 dp4a "sq" path relies on the mul1 linear codebook, so this codec does not provide it.
     static constexpr bool supports_sq = false;

@@ -4,7 +4,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cstdint>
+#include <memory>
 
 namespace tqllm_cuda {
 void k_expert_gemm(int fmt, const uint8_t *, const void *, const __half *, __nv_bfloat16 *,
@@ -58,6 +60,13 @@ size_t mmq_act_bytes(int rows, int k);
 void mmq_quantize_act(const __half * x, int rows, int k, void * yq, cudaStream_t, int layout = 0);
 void mmq_quantize_act_rows(const __half * x, int rows, int k, const int * rows_of, const int * counts, int cap, int slots, void * yq, cudaStream_t, int layout = 0);
 int mmq_max_tiles(int cap, int slots);
+// Makes `tiles` (any buffer type with a count) large enough for a pass of `slots` lists of up to `cap` rows. It replaces the
+// buffer when it grows, so no queued work may still read the old one.
+template <class Buf> void fit_tile_list(std::unique_ptr<Buf> & tiles, int cap, int slots) {
+    const size_t need = size_t(std::max(1, mmq_max_tiles(cap, slots)));
+    if (tiles && tiles->count >= need) return;
+    tiles.reset(); tiles = std::make_unique<Buf>(need);
+}
 inline int mmq_device_tiles_bound(int total_assigns, int slots, int jb) {
     return (jb > 0 && slots > 0 && total_assigns > 0) ? (total_assigns + slots * (jb - 1)) / jb : 0;
 }
@@ -108,6 +117,8 @@ bool u4h_group4_nvf4t_f32(const uint8_t * const * w, const void * const * aux, i
                           const __half * xh, int ldx, int x_stride, float * y, int ldy, int y_stride, cudaStream_t);
 int tiled_block_bytes(int fmt);  // code bytes per 32 weights of a tileable u4h format, else 0
 void tile_expert_rows(const char * src, char * dst, int rows, int k, int bpb);
+// after a caught allocation failure: the pending error of this thread, so that the next check does not report it
+inline void clear_device_error() { (void) cudaGetLastError(); }
 // the same layout in place on the device for `count` experts stored back to back (rows x k each, data only)
 void tile_expert_rows_device(char * p, int count, int rows, int k, int bpb, cudaStream_t s);
 // paired dedup launches switch to the prefetching variant from this many groups (per u4h format; both variants give the same
@@ -434,6 +445,13 @@ void k6_hc_up_mix_rs(const uint8_t * w6, const uint8_t * kr, bool tiled, const _
 void k6_mma_hc_up_mix_rs(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * lowh,
                          const float * rs_x, const float * rs, const float * rs_gamma,
                          float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t);
+// the same launch on the normalized rows, with the bits of the separate up projection followed by hc_mix (tests/mixer_rows.cu)
+void k6_mma_hc_up_mix(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * lowh, const float * normalized,
+                      float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t);
+// the same for a Q8_0 up matrix: the bits of the dense launch at 256 columns + hc_mix (rs null: x holds the normalized rows) or
+// hc_mix_rs (x the residual rows). Not for one column below sm_120, which the engine runs through i8h_fast_matvec_1col_f32
+void i8h_mma_hc_up_mix(const int8_t * w8, const __half * sc, const __half * lowh, const float * x, const float * rs, const float * gamma,
+                       float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t s);
 // FP32 [rows][k] -> int8 + FP16 scale per 16 (symmetric, max-abs / 127), the i8h_matvec format.
 void i8h_quantize(const float * x, int8_t * w8, __half * sc, int64_t n, cudaStream_t);
 // Same as i8h_matvec with BF16 output.
@@ -443,10 +461,11 @@ void i8h_matvec_bf16(const int8_t * w8, const __half * sc, const __half * xh, __
 // scratch: rows * 64 * 16 * 8 bytes.
 void topk16_big(const float * x, int len, int rows, float * vals, uint32_t * idx, void * scratch, cudaStream_t);
 void k6_rescore_argmax(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * xh,
-                       const uint32_t * cand, int k, int ncols, uint32_t * out, cudaStream_t);
-// Fused merge of chunked top-16 candidates (from u4h_topk16_chunks / k3_topk16_chunks) + exact Q6_K rescore argmax.
+                       const uint32_t * cand, int k, int ncols, uint32_t * out, cudaStream_t, int fmt = 7);
+// Fused merge of chunked top-16 candidates (from u4h_topk16_chunks / k3_topk16_chunks) + exact rescore argmax on a Q6_K head
+// (fmt 7) or a Q5_K head (fmt 6: K5 codes and headers in w6 / kr, tiled = K5T).
 void k6_merge_rescore_argmax(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * xh,
-                             const void * scratch, int ncand, int k, int ncols, uint32_t * out, cudaStream_t);
+                             const void * scratch, int ncand, int k, int ncols, uint32_t * out, cudaStream_t, int fmt = 7);
 // argmax over 16 candidate rows per column, re-scored exactly on the int8 head (w8/sc as i8h_matvec)
 void i8h_rescore_argmax(const int8_t * w8, const __half * sc, const __half * xh, const uint32_t * cand, int k,
                         int ncols, uint32_t * out, cudaStream_t, float * scores = nullptr);  // scores: [ncols][16] exact logits
@@ -489,12 +508,16 @@ void bf16_to_h(const __nv_bfloat16 * x, __half * y, int n, cudaStream_t);
 // BF16 -> FP32 copy (activation feed for q6k_matvec).
 void bf16_to_f32(const __nv_bfloat16 * x, float * y, int n, cudaStream_t);
 
-// Dense BF16 (bf16 = true) or F16 matrices [rows, k]: y (BF16, or FP32 when f32_out) = W x for 1..8 columns.
+// Dense BF16 (bf16 = true) or F16 matrices [rows, k]: y (BF16, or FP32 when f32_out) = W x for n >= 1 columns.
 void fp_matvec(bool bf16, const void * w, const __half * x, void * y, bool f32_out, int rows, int k, int n, cudaStream_t,
                int ldy = 0);  // ldy: output column stride (0 = rows)
 void fp_matvec_bf16(const void * w, const __nv_bfloat16 * x, void * y, bool f32_out, int rows, int k, int n, cudaStream_t,
                     int ldy = 0);
 void fp_dequant_h(bool bf16, const void * w, __half * out, size_t n, cudaStream_t);
+// Stacked BF16 / F16 experts [experts * rows][k]: y [n * topk][rows] BF16 for ids [n][topk] (negative ids skipped);
+// x [n][k], or [n * topk][k] with per_expert_input.
+void fp_expert_matvec(bool bf16, const void * w, const __half * x, __nv_bfloat16 * y, int rows, int k,
+                      const int * ids, int n, int topk, bool per_expert_input, cudaStream_t);
 // Load-time block-32/16 requantizer from BF16/F16 [rows, k] to Q8E (dst_fmt == 0: w8 + fp16 scales),
 // MXFP8 (dst_fmt == 1: packed row E4M3 + UE8M0), or NVF4 (dst_fmt == 2: E2M1 nibbles + E4M3/16 + row F32 global).
 void dense_requant_from_fp(bool src_bf16, int dst_fmt, const void * src_dev, uint8_t * dst_w, void * dst_aux,
@@ -531,6 +554,10 @@ void mxfp4_expert_gemm_with_host_counts(const void * w, const void * aux, const 
                                         int rows, int k, const int * counts, const int * host_counts,
                                         const int * groups, int capacity, int experts, int topk,
                                         bool per_expert_input, cudaStream_t);
+void mxfp4_expert_gemm_clamped_relu_sqr_h(const void * w, const void * aux, const __half * x, __half * y,
+                                          int rows, int k, float clamp_scale, const int * counts,
+                                          const int * host_counts, const int * groups, int capacity,
+                                          int experts, int topk, bool per_expert_input, cudaStream_t);
 // Bit-exact layout transpose between row-major split MXFP4 [rows, cols/2]+[rows, cols/32] and
 // column-major split MXFP4 [cols, rows/2]+[cols/32, rows] (rows % 32 == 0, cols % 32 == 0).
 void mxfp4_col_to_row(const void * src_w, const void * src_aux, void * dst_w, void * dst_aux,

@@ -37,6 +37,7 @@
 using namespace tqllm;
 
 int ds41_cuda_serve_ext_tests(const std::string &iq_path);  // ds41_cuda_serve_ext.cpp
+int ds41_cuda_fitq2_tests(const std::string &iq_path);      // ds41_cuda_fitq2.cpp
 int ds41_check_verify_parity(const tqllm::GgufFile &gx, const tqllm::Ds41Config &cfg_x, uint32_t ctx,
                              const std::vector<uint32_t> &prompt, int mt, const char *label);
 
@@ -56,16 +57,16 @@ void test_chunked_prefill_and_sampling(const std::string &iq_path) {
     const auto ciq = ds41_parse_config(giq);
     auto eng = make_ds41_engine(giq, ciq, 512, {0, uint32_t(ciq.n_layer)}, {}, 0, true, 0, nullptr, false);
     auto ref = make_ds41_engine(giq, ciq, 512, {0, uint32_t(ciq.n_layer)}, {}, 0, true, 0, nullptr, false);
-    check(eng->has_chunked_prefill(), "single-GPU DS41 exposes v3 chunked prefill");
+    check(eng->chunked_prefill(), "single-GPU DS41 exposes v3 chunked prefill");
     ds41_set_prefill_window(*eng, 128);
     ds41_set_prefill_window(*ref, 128);
     std::vector<uint32_t> prompt(270);
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 5 + 3) % ciq.vocab);
     eng->set_ignore_eos(true);
     ref->set_ignore_eos(true);
-    eng->spec_prefill_begin(prompt, 6, 0);
+    eng->chunked_prefill()->spec_prefill_begin(prompt, 6, 0);
     int steps = 0;
-    while (eng->spec_prefill_step()) ++steps;
+    while (eng->chunked_prefill()->spec_prefill_step()) ++steps;
     check(steps == 2, "chunked prefill splits 270 tokens into 3 windows of 128 (2 intermediate steps)");
     while (eng->spec_advance()) {}
     const auto got_chunked = eng->spec_finish(nullptr);
@@ -74,8 +75,8 @@ void test_chunked_prefill_and_sampling(const std::string &iq_path) {
     eng->drain_idle();
 
     // Mid-prefill abort cleanly resets session so next request succeeds.
-    eng->spec_prefill_begin(prompt, 4, 0);
-    check(eng->spec_prefill_step(), "first window leaves more chunks pending");
+    eng->chunked_prefill()->spec_prefill_begin(prompt, 4, 0);
+    check(eng->chunked_prefill()->spec_prefill_step(), "first window leaves more chunks pending");
     eng->spec_abort(0);
     const auto after_abort = eng->generate_spec(prompt, 6, 0, nullptr);
     check(after_abort == want_mono, "request after mid-prefill spec_abort matches reference");
@@ -529,13 +530,13 @@ int ds41_cuda_candidate_stride_test(const GgufFile &g, const Ds41Config &cfg, Mo
         const std::vector<uint32_t> prompt(ids.begin(), ids.begin() + end);
         const int stride = (end + 1) / 2;
         gpu.spec_abort(0);
-        gpu.spec_prefill_begin(prompt, 2, 0);
+        gpu.chunked_prefill()->spec_prefill_begin(prompt, 2, 0);
         if (!gpu.pf_work || gpu.pf_work->win_cap < 128) throw std::logic_error("candidate reuse missed row growth");
         if (end == 135) grown = gpu.pf_work->cand;
         if (end == 129 && grown) check(gpu.pf_work->cand == grown, "shrink reuses larger candidate storage");
-        check(gpu.spec_prefill_step(), "IQ first window leaves a tail");
+        check(gpu.chunked_prefill()->spec_prefill_step(), "IQ first window leaves a tail");
         inspect(0, 128, stride);
-        check(!gpu.spec_prefill_step(), "IQ second window completes");
+        check(!gpu.chunked_prefill()->spec_prefill_step(), "IQ second window completes");
         inspect(128, end - 128, stride);
         const auto ref = record(end, gpu.spec_tokens(0).at(0));
         check(gpu.spec_advance() == (end < 191), "IQ decode stops at full context");
@@ -584,8 +585,8 @@ void test_prefill_attn_chunk_and_hoist(const std::string &iq_path) {
 
     // the logits of the prompt's last row, then the greedy tokens
     auto run = [&](Engine &e, std::vector<float> &first) {
-        e.spec_prefill_begin(prompt, 4, -1);
-        while (e.spec_prefill_step()) {}
+        e.chunked_prefill()->spec_prefill_begin(prompt, 4, -1);
+        while (e.chunked_prefill()->spec_prefill_step()) {}
         check(e.first_logits(first) && first.size() == size_t(cfg.vocab), "960-chunk prefill first_logits ready");
         while (e.spec_advance()) {}
         return e.spec_finish(nullptr);
@@ -754,14 +755,14 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
             if (inject_fail && s == 0) {
                 check(ds.decode_graphs_disabled(), "graph capture failure disables decode graphs");
                 for (const auto &dg : ds.decode_graphs)
-                    check(!dg.pre[0] && !dg.pre[1] && !dg.shared && !dg.moe_hit,
+                    check(!dg.pre[0] && !dg.pre[1] && !dg.moe_hit,
                           "graph capture failure clears all decode graphs");
             }
         }
         if (!disable_graphs && !inject_fail) {
             const auto &dg0 = ds.decode_graphs.at(0);
-            check(dg0.pre[0] && dg0.pre[1] && dg0.shared && dg0.moe_hit,
-                  "graphed decode captured pre[0], pre[1], shared, and moe_hit graphs");
+            check(dg0.pre[0] && dg0.pre[1] && dg0.moe_hit,
+                  "graphed decode captured merged pre[0], pre[1], and moe_hit graphs");
         }
         final_logits.resize(size_t(V));
         ds41_check(cudaMemcpy(final_logits.data(), eng->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost),
@@ -802,13 +803,13 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
                 if (inject_fail && si == 0) {
                     check(ds.decode_graphs_disabled(), "verify graph capture failure disables graphs");
                     for (const auto &dg : ds.decode_graphs)
-                        for (const auto &vg : dg.verify) check(!vg.pre[0] && !vg.pre[1] && !vg.shared, "verify fail clears");
+                        for (const auto &vg : dg.verify) check(!vg.pre[0] && !vg.pre[1], "verify fail clears");
                 }
             }
             if (!disable_graphs && !inject_fail) {
                 const auto &v = ds.decode_graphs.at(0).verify;
-                check(v[0].pre[0] && v[0].pre[1] && v[0].shared && v[1].pre[0] && v[1].pre[1] && v[1].shared &&
-                      v[3].pre[0] && v[3].pre[1] && v[3].shared, "graphed verify captured pre[0/1] & shared for n=2,3,5");
+                check(v[0].pre[0] && v[0].pre[1] && v[1].pre[0] && v[1].pre[1] && v[3].pre[0] && v[3].pre[1],
+                      "graphed verify captured merged pre[0/1] for n=2,3,5");
             }
             final_logits.resize(size_t(V));
             ds41_check(cudaMemcpy(final_logits.data(), eng->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost), "verify logits");
@@ -818,6 +819,58 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
         const auto vt_e = run_verify(true, false, vl_e), vt_g = run_verify(false, false, vl_g), vt_f = run_verify(false, true, vl_f);
         check(vt_g == vt_e && std::memcmp(vl_g.data(), vl_e.data(), size_t(V) * sizeof(float)) == 0, "graphed verify matches eager bitwise");
         check(vt_f == vt_e && std::memcmp(vl_f.data(), vl_e.data(), size_t(V) * sizeof(float)) == 0, "verify fallback matches eager bitwise");
+
+        // Selective invalidation via BankOwner ops.stale (lend_device_memory / return_device_memory):
+        // clears dg.moe_hit while preserving dg.pre[0/1] and dg.verify[*].pre[0/1] live and bitwise exact.
+        {
+            auto run_stale = [&](bool disable_graphs, std::vector<float> &out_logits) {
+                auto eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+                eng->set_ignore_eos(true);
+                auto &ds = static_cast<Ds41Cuda &>(*eng);
+                ds.set_decode_graphs_disabled(disable_graphs);
+                ds.spec_begin(prompt, 1, 0);
+                uint32_t cur = ds.spec_tokens(0).at(0), pos = uint32_t(prompt.size());
+                std::vector<uint32_t> toks = {cur};
+                auto do_round = [&](uint32_t salt) {
+                    for (int s = 0; s < 2; ++s) { cur = ds.step(cur, pos++, true, nullptr); toks.push_back(cur); }
+                    for (int vi = 0; vi < 2; ++vi) {
+                        uint32_t vb[2] = {cur, uint32_t((cur + salt + uint32_t(vi)) % V)}, vn[2] = {};
+                        ds.forward_verify(vb, int(pos), 2, vn, false);
+                        ds.commit_verify(1);
+                        cur = vn[0]; ++pos; toks.push_back(cur);
+                    }
+                };
+                auto pre_live = [](const Ds41Cuda::DecodeLayerGraphs &dg, bool both) {
+                    return dg.pre[0].live() && dg.verify[0].pre[0].live() && (!both || (dg.pre[1].live() && dg.verify[0].pre[1].live()));
+                };
+                do_round(3u);
+                if (!disable_graphs) {
+                    const auto &dg0 = ds.decode_graphs.at(0), &dg1 = ds.decode_graphs.at(1);
+                    check(pre_live(dg0, true) && dg0.moe_hit.live() && pre_live(dg1, false) && dg1.moe_hit.live(),
+                          "selective stale test: pre and moe_hit live on layers 0 & 1 before lend");
+                    const int lent = ds.lend_device_memory(size_t(1) << 50);
+                    check(lent > 0 && !dg0.moe_hit && !dg1.moe_hit && pre_live(dg0, true) && pre_live(dg1, false),
+                          "selective stale: lend_device_memory clears moe_hit while preserving decode & verify pre graphs");
+                    ds.return_device_memory();
+                    check(!dg0.moe_hit && !dg1.moe_hit && pre_live(dg0, true) && pre_live(dg1, false),
+                          "selective stale: return_device_memory keeps pre graphs live");
+                }
+                do_round(5u);
+                if (!disable_graphs) {
+                    const auto &dg0 = ds.decode_graphs.at(0), &dg1 = ds.decode_graphs.at(1);
+                    check(dg0.moe_hit.live() && dg1.moe_hit.live() && pre_live(dg0, true) && pre_live(dg1, false),
+                          "selective stale: moe_hit recaptures and preserved decode/verify pre replay cleanly after return");
+                }
+                out_logits.resize(size_t(V));
+                ds41_check(cudaMemcpy(out_logits.data(), eng->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost), "stale logits");
+                return toks;
+            };
+            std::vector<float> sl_e, sl_g;
+            const auto st_e = run_stale(true, sl_e);
+            const auto st_g = run_stale(false, sl_g);
+            check(st_g == st_e && std::memcmp(sl_g.data(), sl_e.data(), size_t(V) * sizeof(float)) == 0,
+                  "selective stale invalidation matches eager bitwise after lend/return");
+        }
 
         // Verify(4) vs sequential step() exact parity across split-K, IQ1_S (mt=1 & mt=2), and Q5_K dense mixes (rq=true).
         g_failures += ds41_check_verify_parity(g, cfg, ctx, prompt, 2, "verify(4) matches sequential step() bitwise under split-K");
@@ -946,13 +999,15 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
                 toks.push_back(cur);
                 if (!disable_graphs && s == 1) {
                     const auto &dg0 = ds.decode_graphs.at(0);
-                    check(dg0.pre[0] && dg0.pre[1] && dg0.pre[0].key() == 1ull && dg0.pre[1].key() == 1ull,
+                    check(dg0.pre[0] && dg0.pre[1] && dg0.pre[0].key() == Ds41Cuda::kPreGraphKeyValid &&
+                              dg0.pre[1].key() == Ds41Cuda::kPreGraphKeyValid,
                           "short-context decode captures lightweight pre[0/1] graphs when mv <= top_k");
                 }
             }
             if (!disable_graphs) {
                 const auto &dg0 = ds.decode_graphs.at(0);
-                check(dg0.pre[0] && dg0.pre[1] && (dg0.pre[0].key() & 2ull) != 0 && (dg0.pre[1].key() & 2ull) != 0,
+                check(dg0.pre[0] && dg0.pre[1] && (dg0.pre[0].key() & Ds41Cuda::kPreGraphKeyIdxIq) != 0 &&
+                          (dg0.pre[1].key() & Ds41Cuda::kPreGraphKeyIdxIq) != 0,
                       "short-context decode recaptures full indexer pre[0/1] graphs after crossing mv > top_k");
             }
             final_logits.resize(size_t(V));
@@ -987,13 +1042,15 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
                 out.insert(out.end(), next.begin(), next.end());
                 if (!disable_graphs && si == 1) {
                     const auto &vg1 = ds.decode_graphs.at(0).verify[1];
-                    check(vg1.pre[0] && vg1.pre[1] && vg1.pre[0].key() == 1ull && vg1.pre[1].key() == 1ull,
+                    check(vg1.pre[0] && vg1.pre[1] && vg1.pre[0].key() == Ds41Cuda::kPreGraphKeyValid &&
+                              vg1.pre[1].key() == Ds41Cuda::kPreGraphKeyValid,
                           "short-context verify captures lightweight pre[0/1] graphs when mv_hi <= top_k");
                 }
             }
             if (!disable_graphs) {
                 const auto &vg1 = ds.decode_graphs.at(0).verify[1];
-                check(vg1.pre[0] && vg1.pre[1] && (vg1.pre[0].key() & 2ull) != 0 && (vg1.pre[1].key() & 2ull) != 0,
+                check(vg1.pre[0] && vg1.pre[1] && (vg1.pre[0].key() & Ds41Cuda::kPreGraphKeyIdxIq) != 0 &&
+                          (vg1.pre[1].key() & Ds41Cuda::kPreGraphKeyIdxIq) != 0,
                       "short-context verify recaptures full indexer pre[0/1] graphs across straddling mv_hi > top_k");
             }
             final_logits.resize(size_t(V));
@@ -1433,8 +1490,8 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
         eng->set_ignore_eos(true);
         auto step1_drafts = [&](int drafts) {
             eng->spec_abort(0);
-            eng->spec_prefill_begin(rep, 12, drafts);
-            while (eng->spec_prefill_step()) {}
+            eng->chunked_prefill()->spec_prefill_begin(rep, 12, drafts);
+            while (eng->chunked_prefill()->spec_prefill_step()) {}
             (void) eng->spec_advance();
             uint64_t st[5] = {};
             (void) eng->spec_finish(st);
@@ -1766,8 +1823,8 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
             // Chunked prefill + spec_abort:
             ds41_set_prefill_window(*on, 128);
             on->spec_abort(0);
-            on->spec_prefill_begin(prompt, 10, 0);
-            while (on->spec_prefill_step()) {}
+            on->chunked_prefill()->spec_prefill_begin(prompt, 10, 0);
+            while (on->chunked_prefill()->spec_prefill_step()) {}
             while (on->spec_advance()) {}
             uint64_t st_chunk[5] = {};
             const auto t_chunk = on->spec_finish(st_chunk);
@@ -1903,6 +1960,7 @@ int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_dspark_end_to_end_parity(iq_path);
     test_prefill_attn_chunk_and_hoist(iq_path);
     g_failures += ds41_cuda_serve_ext_tests(iq_path);
+    g_failures += ds41_cuda_fitq2_tests(iq_path);
     {
         const auto g = gguf_open(iq_path);
         const auto cfg = ds41_parse_config(g);
@@ -1927,4 +1985,8 @@ int ds41_cuda_serve_tests(const std::string &iq_path) {
         check(b4 < b32 && (b32 - b4) == expected_saved, "reference_quant compacts compressed KV and SWA storage");
     }
     return g_failures;
+}
+
+std::string ds41_test_write_synth_dspark(const std::string &dir, const Ds41Config &cfg) {
+    return write_synth_dspark_gguf(dir, cfg);
 }

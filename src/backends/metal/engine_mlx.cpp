@@ -4,6 +4,7 @@
 // defaults (an environment variable that is already set wins). Greedy is exact (output == the target's own greedy
 // decode); a request with temperature > 0 uses speculative sampling with the same drafter (exact distribution).
 #include "debug.hpp"
+#include "env_flags.hpp"
 #include "release_defaults.hpp"
 #include "engine_mlx.hpp"
 #include "tqllm/tokenizer.hpp"
@@ -26,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -55,8 +57,6 @@ public:
     ~MlxQwen35Engine() override;
     int slots() const override;
     uint32_t context() const override;
-    bool kv_idle_pending() const override;
-    bool kv_idle_step() override;
     bool has_drafter() const override;
     bool native_mtp() const override;
     bool incremental() const override;
@@ -99,7 +99,8 @@ struct MlxQwen35Engine::Impl {
     tqllm::mlx_backend::WidthPolicy widths;  // verify 7 or 15 drafted tokens per step (time lines kept across requests)
     uint32_t context_ = 0, eos = 0, vocab = 0, layers_ = 0, hidden_ = 0;
     int width = 15, chunk = 8192;  // block-16 drafts; prefill batches of 8192 run layer-major in 2048-row slices
-    bool exact = true;  // --exact on|off
+    bool exact = true;  // --exact on|off|strict
+    bool exact_strict = false;  // --exact strict: refuse memory-forced non-BF16 KV
     bool far = false;   // the drafter retrieves far context for the active request
     bool tail_reuse = false;  // --exact off (see the constructor)
     // thinking budget (set_continuation): phase 1 keeps its state, phase 2 prefills only its tail (the closing tag) on it;
@@ -163,7 +164,7 @@ MlxQwen35Engine::MlxQwen35Engine(const std::string& weights, const std::string& 
     if (slots != 1) throw std::invalid_argument("the MLX backend serves one request at a time (--np 1)");
     mlx_backend::apply_release_defaults();
     auto& i = *impl_;
-    if (const char* c = std::getenv("TQLLM_MLX_PREFILL_CHUNK")) i.chunk = std::max(128, std::atoi(c));
+    i.chunk = int(tqllm::env_int("TQLLM_MLX_PREFILL_CHUNK", i.chunk, 128, INT_MAX));
     mx::set_cache_limit(size_t(512) * 1024 * 1024);
     i.residency = std::make_unique<ScopedWiredLimitHolder>();
     i.engine = std::make_unique<Qwen35>(weights, int(context));
@@ -175,8 +176,18 @@ MlxQwen35Engine::MlxQwen35Engine(const std::string& weights, const std::string& 
         i.engine->enable_draft_head4();  // 4-bit proposal head, matrix-unit layout (gated j892)
     }
     i.exact = options.exact;
+    i.exact_strict = options.exact_strict;
     i.engine->set_exact(i.exact);
     i.engine->qsa_from(options.qsa_from);
+    if (i.engine->has_qsa() && i.engine->qsa_from() > 0 && int64_t(context) >= int64_t(i.engine->qsa_from())) {
+        if (i.exact_strict)
+            throw std::invalid_argument("--exact strict refused sparse QSA attention (effective threshold " +
+                                        std::to_string(i.engine->qsa_from()) + " keys <= context " + std::to_string(context) +
+                                        "; pass --qsa-from off to keep attention dense, or use --exact on / --exact off)");
+        if (i.exact && options.qsa_from < 0)
+            std::fprintf(stderr, "tqserve: WARN --exact on with a QSA file: rows past %d keys attend sparsely; --qsa-from off keeps attention dense\n",
+                         i.engine->qsa_from());
+    }
     // a prompt that extends the previous request's whole text resumes on its live decode state (not a prefill's numbers):
     // with --exact off, or with --prompt-cache on under --exact on before turn reuse. Under --exact on the cache now
     // resumes at kept prefill states instead (exact), so the live state is not kept between requests; a thinking budget's
@@ -203,8 +214,6 @@ MlxQwen35Engine::MlxQwen35Engine(const std::string& weights, const std::string& 
 MlxQwen35Engine::~MlxQwen35Engine() = default;  // Impl is complete here
 int MlxQwen35Engine::slots() const {return 1;}
 uint32_t MlxQwen35Engine::context() const {return impl_->context_;}
-bool MlxQwen35Engine::kv_idle_pending() const {return false;}
-bool MlxQwen35Engine::kv_idle_step() {return false;}
 bool MlxQwen35Engine::has_drafter() const {return impl_->drafter != nullptr;}
 bool MlxQwen35Engine::native_mtp() const {return false;}
 bool MlxQwen35Engine::first_logits(std::vector<float>& out) const {out = impl_->first; return !out.empty();}
@@ -296,6 +305,9 @@ void MlxQwen35Engine::begin_request(const std::vector<uint32_t>& prompt, uint32_
             far = plan.far && !tqllm::debug_on("no_far");
         }
         const auto tier = plan.tier;
+        if (i.exact_strict && tier != mlx_backend::KvTier::Bf16)
+            throw std::runtime_error(std::string("--exact strict refused memory-forced KV ") + mlx_backend::kv_tier_name(tier) +
+                                     " for this request (reduce prompt/context length or use --exact on / --exact off)");
         if (resume) {i.engine->restore(state->target); if (i.drafter) i.drafter->restore(state->drafter);}
         else {
             i.kept_sys = {};  // a fresh prefill writes the rows the kept system state stood on

@@ -65,7 +65,8 @@ __device__ __forceinline__ void muse_volta_load_kv4_h2(
 }
 #endif
 
-// Grid: dim3(n_splits, n_head_kv, (rows * gqa + 31) / 32), blockDim = 128 (4 warps).
+// Dense grid: dim3(n_splits, n_head_kv, (rows * gqa + 31) / 32), blockDim = 128 (4 warps).
+// Indirect QSA picks grid (`picks != nullptr`): dim3(rows * ((gqa + 31) / 32), n_splits, n_head_kv).
 // Writes the exact `part` layout expected by attention_hd128_merge_gate().
 template <int K_BITS, int V_BITS>
 __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
@@ -85,7 +86,10 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
     int window,
     int ring,
     const int * __restrict__ tree_dep = nullptr,
-    const uint16_t * __restrict__ tree_anc = nullptr
+    const uint16_t * __restrict__ tree_anc = nullptr,
+    const int32_t * __restrict__ picks = nullptr,
+    int pick_width = 0,
+    uint32_t row_mask = 0xffffffffu
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     constexpr int BM = 32;
@@ -96,11 +100,18 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
     __shared__ __half sV[BN][KSTR];
     __shared__ __half sP[WARPS][8][36];
 
-    const int split_id = int(blockIdx.x);
-    const int kv_h = int(blockIdx.y);
-    const int qb = int(blockIdx.z);
+    const int split_id = picks ? int(blockIdx.y) : int(blockIdx.x);
     const int gqa = n_head / n_head_kv;
     const int q_total = rows * gqa;
+    const int q_blocks_per_row = (gqa + BM - 1) / BM;
+    const int kv_h = picks ? int(blockIdx.z) : int(blockIdx.y);
+    const int pick_row = picks ? (int(blockIdx.x) / q_blocks_per_row) : 0;
+    if (picks) {
+        if (pick_row >= rows || (row_mask != 0xffffffffu && (pick_row >= 32 || !((row_mask >> pick_row) & 1u)))) {
+            return;
+        }
+    }
+    const int qb = picks ? (int(blockIdx.x) % q_blocks_per_row) : int(blockIdx.z);
     const int q_base = qb * BM;
 
     const int tid = int(threadIdx.x);
@@ -112,18 +123,24 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
     const int c0_off = lane & 2;
 
     const int my_q = q_base + warp * 8 + frag;
-    const bool my_q_ok = (my_q < q_total);
-    const int my_row = my_q_ok ? (my_q / gqa) : 0;
-    const int my_h = kv_h * gqa + (my_q_ok ? (my_q % gqa) : 0);
+    const bool my_q_ok = picks ? (my_q < gqa) : (my_q < q_total);
+    const int my_row = my_q_ok ? (picks ? pick_row : (my_q / gqa)) : 0;
+    const int my_h = kv_h * gqa + (my_q_ok ? (picks ? my_q : (my_q % gqa)) : 0);
 
-    const int base_pos = *dpos + row_offset;
-    const int global_base_pos = *dpos;
-    const int row_lo = min(q_base / gqa, rows - 1);
-    const int row_hi = min(min(q_base + BM - 1, q_total - 1) / gqa, rows - 1);
-    const int qp_lo = tree_dep ? base_pos : (base_pos + row_lo);
+    const int eff_window = picks ? 0 : window;
+    const int eff_ring = picks ? 0 : ring;
+    const int * eff_tdep = picks ? nullptr : tree_dep;
+    const uint16_t * eff_tanc = picks ? nullptr : tree_anc;
+    const int32_t * row_picks = picks ? (picks + size_t(pick_row) * size_t(pick_width)) : nullptr;
+
+    const int global_base_pos = picks ? (pick_width - 1) : *dpos;
+    const int base_pos = picks ? (pick_width - 1) : (global_base_pos + row_offset);
+    const int row_lo = picks ? 0 : min(q_base / gqa, rows - 1);
+    const int row_hi = picks ? 0 : min(min(q_base + BM - 1, q_total - 1) / gqa, rows - 1);
+    const int qp_lo = eff_tdep ? base_pos : (base_pos + row_lo);
     const int qp_hi = base_pos + row_hi;
-    const int k_min = (window > 0 && qp_lo + 1 > window) ? (qp_lo + 1 - window) : 0;
-    const int k_max = qp_hi + 1;
+    const int k_min = (eff_window > 0 && qp_lo + 1 > eff_window) ? (qp_lo + 1 - eff_window) : 0;
+    const int k_max = picks ? pick_width : (qp_hi + 1);
     const int t_beg = k_min / BN;
     const int t_end = (k_max + BN - 1) / BN;
     const int rem = t_beg % n_splits;
@@ -132,10 +149,12 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
 
     const int out_q0 = q_base + warp * 8 + r0_off;
     const int out_q1 = out_q0 + 2;
-    const int out_r0 = (out_q0 < q_total) ? (out_q0 / gqa) : -1;
-    const int out_h0 = (out_q0 < q_total) ? (kv_h * gqa + (out_q0 % gqa)) : 0;
-    const int out_r1 = (out_q1 < q_total) ? (out_q1 / gqa) : -1;
-    const int out_h1 = (out_q1 < q_total) ? (kv_h * gqa + (out_q1 % gqa)) : 0;
+    const bool out_ok0 = picks ? (out_q0 < gqa) : (out_q0 < q_total);
+    const bool out_ok1 = picks ? (out_q1 < gqa) : (out_q1 < q_total);
+    const int out_r0 = out_ok0 ? (picks ? pick_row : (out_q0 / gqa)) : -1;
+    const int out_h0 = out_ok0 ? (kv_h * gqa + (picks ? out_q0 : (out_q0 % gqa))) : 0;
+    const int out_r1 = out_ok1 ? (picks ? pick_row : (out_q1 / gqa)) : -1;
+    const int out_h1 = out_ok1 ? (kv_h * gqa + (picks ? out_q1 : (out_q1 % gqa))) : 0;
 
     if (t_first >= t_end) {
         if (c0_off == 0 && qp == 0) {
@@ -173,14 +192,14 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
         }
     }
 
-    const int slot_qpr0 = (out_r0 >= 0) ? (base_pos + out_r0) : -1;
-    const int slot_qpr1 = (out_r1 >= 0) ? (base_pos + out_r1) : -1;
-    const int qp_row0 = (out_r0 >= 0) ? (global_base_pos + (tree_dep ? tree_dep[row_offset + out_r0] : (row_offset + out_r0))) : -1;
-    const int qp_row1 = (out_r1 >= 0) ? (global_base_pos + (tree_dep ? tree_dep[row_offset + out_r1] : (row_offset + out_r1))) : -1;
-    const uint16_t mask_r0 = (out_r0 >= 0 && tree_anc) ? tree_anc[row_offset + out_r0] : 0xffffu;
-    const uint16_t mask_r1 = (out_r1 >= 0 && tree_anc) ? tree_anc[row_offset + out_r1] : 0xffffu;
-    const int kmin0 = (window > 0 && qp_row0 + 1 > window) ? (qp_row0 + 1 - window) : 0;
-    const int kmin1 = (window > 0 && qp_row1 + 1 > window) ? (qp_row1 + 1 - window) : 0;
+    const int slot_qpr0 = (out_r0 >= 0) ? (picks ? (pick_width - 1) : (base_pos + out_r0)) : -1;
+    const int slot_qpr1 = (out_r1 >= 0) ? (picks ? (pick_width - 1) : (base_pos + out_r1)) : -1;
+    const int qp_row0 = (out_r0 >= 0) ? (picks ? (pick_width - 1) : (global_base_pos + (eff_tdep ? eff_tdep[row_offset + out_r0] : (row_offset + out_r0)))) : -1;
+    const int qp_row1 = (out_r1 >= 0) ? (picks ? (pick_width - 1) : (global_base_pos + (eff_tdep ? eff_tdep[row_offset + out_r1] : (row_offset + out_r1)))) : -1;
+    const uint16_t mask_r0 = (out_r0 >= 0 && eff_tanc) ? eff_tanc[row_offset + out_r0] : 0xffffu;
+    const uint16_t mask_r1 = (out_r1 >= 0 && eff_tanc) ? eff_tanc[row_offset + out_r1] : 0xffffu;
+    const int kmin0 = (eff_window > 0 && qp_row0 + 1 > eff_window) ? (qp_row0 + 1 - eff_window) : 0;
+    const int kmin1 = (eff_window > 0 && qp_row1 + 1 > eff_window) ? (qp_row1 + 1 - eff_window) : 0;
 
     float m0 = -FLT_MAX, m1 = -FLT_MAX;
     float l0 = 0.0f, l1 = 0.0f;
@@ -194,7 +213,7 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
             const int d4 = idx & 31;
             if (r < tn) {
                 const int kp = t0 + r;
-                const int slot = (ring > 0) ? (kp % ring) : kp;
+                const int slot = row_picks ? __ldg(row_picks + kp) : ((eff_ring > 0) ? (kp % eff_ring) : kp);
                 const size_t h_idx = size_t(slot) * size_t(n_head_kv) + size_t(kv_h);
                 muse_volta_load_kv4_h2<K_BITS>(kc, kc_s, h_idx, d4, reinterpret_cast<__half2 *>(&sK[r][d4 * 4]));
                 muse_volta_load_kv4_h2<V_BITS>(vc, vc_s, h_idx, d4, reinterpret_cast<__half2 *>(&sV[r][d4 * 4]));
@@ -240,7 +259,7 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
                 const int qpr = is_r1 ? slot_qpr1 : slot_qpr0;
                 const int kmn = is_r1 ? kmin1 : kmin0;
                 const uint16_t msk = is_r1 ? mask_r1 : mask_r0;
-                const bool tree_ok = !tree_anc || kp < global_base_pos || ((msk >> (kp - global_base_pos)) & 1u) != 0;
+                const bool tree_ok = !eff_tanc || kp < global_base_pos || ((msk >> (kp - global_base_pos)) & 1u) != 0;
                 const bool ok = (col_local < tn) && (kp >= kmn) && (kp <= qpr) && tree_ok;
                 const float sv = ok ? s_acc[jn][e] : -FLT_MAX;
                 s_acc[jn][e] = sv;
@@ -339,5 +358,10 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
             }
         }
     }
+#else
+    (void)q; (void)kc; (void)vc; (void)kc_s; (void)vc_s; (void)part; (void)dpos;
+    (void)rows; (void)n_head; (void)n_head_kv; (void)n_splits; (void)row_offset;
+    (void)scale; (void)window; (void)ring; (void)tree_dep; (void)tree_anc;
+    (void)picks; (void)pick_width; (void)row_mask;
 #endif
 }

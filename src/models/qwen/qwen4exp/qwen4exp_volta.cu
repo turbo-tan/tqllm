@@ -1,4 +1,5 @@
 // HC row-scale norm and combine-norm kernels split from qwen4exp.cu (v4 paths uniform for float and BF16 on sm_70+)
+#include "gguf.hpp"
 #include "../../../core/mxfp8_quant.cuh"
 #include "qwen4exp_gemv.cuh"
 #include <cmath>
@@ -288,52 +289,142 @@ void hc_norm_rs_h(const float * x, const float * gamma, float * rs, __half * out
 void hc_norm_rs_h(const __nv_bfloat16 * x, const float * gamma, float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s,
                   __nv_bfloat16 * outb, uint8_t * out8, uint8_t * scale_swiz) {
     norm_rs_h_run(x, gamma, rs, outh, h, c, n, eps, s, outb, out8, scale_swiz); }
-template <typename OutT>
-__global__ void fn_gather_q5k_rows_k(const uint8_t * table, const int * ids, OutT * out, int hidden, int n, int vocab) {
-    const int blk = int(blockIdx.x), row = int(blockIdx.y);
-    const int j = int(threadIdx.x) >> 5, l = int(threadIdx.x) & 31;
+bool fn_embd_gpu_type_supported(uint32_t type) {
+    switch (type) {
+        case tqllm::GGML_F16:
+        case tqllm::GGML_Q8_0:
+        case tqllm::GGML_Q4_K:
+        case tqllm::GGML_Q5_K:
+        case tqllm::GGML_Q6_K:
+        case tqllm::GGML_BF16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool fn_ple_gpu_type_supported(uint32_t type) {
+    switch (type) {
+        case tqllm::GGML_F16:
+        case tqllm::GGML_Q4_0:
+        case tqllm::GGML_Q8_0:
+        case tqllm::GGML_IQ4_NL:
+        case tqllm::GGML_BF16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// All supported GGUF embedding/PLE block sizes and scale offsets are even; host dispatch enforces 2-byte table alignment.
+__device__ __forceinline__ uint16_t fn_ld_u16(const uint8_t * p) {
+    return *reinterpret_cast<const uint16_t *>(p);
+}
+
+template <uint32_t TYPE>
+__device__ __forceinline__ float fn_decode_embd_elem(const uint8_t * __restrict__ table, int id, int col, int hidden) {
+    if constexpr (TYPE == tqllm::GGML_Q5_K) {
+        const int blk = col >> 8, j = (col & 255) >> 5, l = col & 31;
+        const size_t row_bytes = size_t(hidden >> 8) * 176;
+        const uint8_t * b = table + size_t(id) * row_bytes + size_t(blk) * 176;
+        const float d = __half2float(__ushort_as_half(fn_ld_u16(b)));
+        const float mn = __half2float(__ushort_as_half(fn_ld_u16(b + 2)));
+        const uint8_t * sc = b + 4, * qh = b + 16, * q = b + 48;
+        uint8_t s, m;
+        if (j < 4) { s = sc[j] & 63; m = sc[j + 4] & 63; }
+        else { s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4); m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }
+        const uint8_t qb = q[32 * (j >> 1) + l];
+        const int v = ((j & 1) ? (qb >> 4) : (qb & 0xF)) + (((qh[l] >> j) & 1) << 4);
+        return __fsub_rn(__fmul_rn(__fmul_rn(d, float(s)), float(v)), __fmul_rn(mn, float(m)));
+    } else if constexpr (TYPE == tqllm::GGML_Q6_K) {
+        const int blk = col >> 8, off = col & 255, n128 = off >> 7, q32 = (off >> 5) & 3, l = off & 31;
+        const size_t row_bytes = size_t(hidden >> 8) * 210;
+        const uint8_t * b = table + size_t(id) * row_bytes + size_t(blk) * 210;
+        const uint8_t * ql = b + n128 * 64;
+        const uint8_t * qh = b + 128 + n128 * 32;
+        const int8_t * sc = reinterpret_cast<const int8_t *>(b + 192 + n128 * 8);
+        const float d = __half2float(__ushort_as_half(fn_ld_u16(b + 208)));
+        const uint8_t ql_b = ql[((q32 & 1) << 5) + l];
+        const int ql_nib = (q32 & 2) ? (ql_b >> 4) : (ql_b & 0xF);
+        const int qh_bits = (qh[l] >> (q32 << 1)) & 3;
+        const int qv = (ql_nib | (qh_bits << 4)) - 32;
+        const int8_t s = sc[(q32 << 1) + (l >> 4)];
+        return __fmul_rn(__fmul_rn(d, float(s)), float(qv));
+    } else if constexpr (TYPE == tqllm::GGML_Q4_K) {
+        const int blk = col >> 8, j = (col & 255) >> 5, l = col & 31;
+        const size_t row_bytes = size_t(hidden >> 8) * 144;
+        const uint8_t * b = table + size_t(id) * row_bytes + size_t(blk) * 144;
+        const float d = __half2float(__ushort_as_half(fn_ld_u16(b)));
+        const float mn = __half2float(__ushort_as_half(fn_ld_u16(b + 2)));
+        const uint8_t * sc = b + 4, * q = b + 16;
+        uint8_t s, m;
+        if (j < 4) { s = sc[j] & 63; m = sc[j + 4] & 63; }
+        else { s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4); m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }
+        const uint8_t qb = q[32 * (j >> 1) + l];
+        const int v = (j & 1) ? (qb >> 4) : (qb & 0xF);
+        return __fsub_rn(__fmul_rn(__fmul_rn(d, float(s)), float(v)), __fmul_rn(mn, float(m)));
+    } else if constexpr (TYPE == tqllm::GGML_Q8_0) {
+        const int blk = col >> 5, l = col & 31;
+        const size_t row_bytes = size_t(hidden >> 5) * 34;
+        const uint8_t * b = table + size_t(id) * row_bytes + size_t(blk) * 34;
+        return __fmul_rn(__half2float(__ushort_as_half(fn_ld_u16(b))), float(int8_t(b[2 + l])));
+    } else if constexpr (TYPE == tqllm::GGML_BF16) {
+        const uint8_t * p = table + (size_t(id) * size_t(hidden) + size_t(col)) * 2;
+        return __uint_as_float(uint32_t(fn_ld_u16(p)) << 16);
+    } else {
+        static_assert(TYPE == tqllm::GGML_F16, "unsupported embedding type");
+        const uint8_t * p = table + (size_t(id) * size_t(hidden) + size_t(col)) * 2;
+        return __half2float(__ushort_as_half(fn_ld_u16(p)));
+    }
+}
+
+template <uint32_t TYPE, typename OutT>
+__global__ void fn_gather_embd_rows_k(const uint8_t * __restrict__ table, const int * __restrict__ ids,
+                                      OutT * __restrict__ out, int hidden, int n, int vocab) {
+    const int row = int(blockIdx.x), blk = int(blockIdx.y);
+    const int col = blk * 256 + int(threadIdx.x);
     const int id = ids[row];
-    const size_t dst = size_t(row) * size_t(hidden) + size_t(blk) * 256 + size_t(threadIdx.x);
+    const size_t dst = size_t(row) * size_t(hidden) + size_t(col);
     if (id < 0 || id >= vocab) {
         out[dst] = OutT(0.f);
         return;
     }
-    const size_t row_bytes = size_t(hidden >> 8) * 176;
-    const uint8_t * b = table + size_t(id) * row_bytes + size_t(blk) * 176;
-    const uint32_t d_dm = *reinterpret_cast<const uint32_t *>(b);
-    const float d = __half2float(__ushort_as_half(uint16_t(d_dm & 0xFFFFu)));
-    const float mn = __half2float(__ushort_as_half(uint16_t(d_dm >> 16)));
-    const uint8_t * sc = b + 4, * qh = b + 16, * q = b + 48;
-    uint8_t s, m;
-    if (j < 4) {
-        s = sc[j] & 63;
-        m = sc[j + 4] & 63;
-    } else {
-        s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4);
-        m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
-    }
-    const uint8_t qb = q[32 * (j >> 1) + l];
-    const int v = ((j & 1) ? (qb >> 4) : (qb & 0xF)) + (((qh[l] >> j) & 1) << 4);
-    const float val = __fsub_rn(__fmul_rn(__fmul_rn(d, float(s)), float(v)), __fmul_rn(mn, float(m)));
+    const float val = fn_decode_embd_elem<TYPE>(table, id, col, hidden);
     if constexpr (std::is_same_v<OutT, __nv_bfloat16>) out[dst] = __float2bfloat16_rn(val);
     else out[dst] = val;
 }
-void fn_gather_q5k_rows_f32(const uint8_t * table, const int * ids, float * out, int hidden, int n, int vocab, cudaStream_t s) {
-    if (n <= 0 || hidden <= 0 || (hidden % 256) || !table || !ids || !out || vocab <= 0)
-        throw std::invalid_argument("Flash-Next gather Q5_K f32: invalid shape or pointer");
-    fn_gather_q5k_rows_k<float><<<dim3(hidden / 256, n), 256, 0, s>>>(table, ids, out, hidden, n, vocab);
+
+template <typename OutT>
+static void fn_gather_embd_rows_dispatch(uint32_t type, const uint8_t * table, const int * ids, OutT * out,
+                                         int hidden, int n, int vocab, cudaStream_t s) {
+    if (n <= 0 || hidden <= 0 || (hidden % 256) || (hidden / 256) > 65535 || !table || (uintptr_t(table) & 1u) ||
+        !ids || !out || vocab <= 0)
+        throw std::invalid_argument("Flash-Next gather embd: invalid shape, alignment, or pointer");
+    const dim3 grid(unsigned(n), unsigned(hidden / 256));
+    switch (type) {
+        case tqllm::GGML_Q5_K: fn_gather_embd_rows_k<tqllm::GGML_Q5_K, OutT><<<grid, 256, 0, s>>>(table, ids, out, hidden, n, vocab); return;
+        case tqllm::GGML_Q6_K: fn_gather_embd_rows_k<tqllm::GGML_Q6_K, OutT><<<grid, 256, 0, s>>>(table, ids, out, hidden, n, vocab); return;
+        case tqllm::GGML_Q4_K: fn_gather_embd_rows_k<tqllm::GGML_Q4_K, OutT><<<grid, 256, 0, s>>>(table, ids, out, hidden, n, vocab); return;
+        case tqllm::GGML_Q8_0: fn_gather_embd_rows_k<tqllm::GGML_Q8_0, OutT><<<grid, 256, 0, s>>>(table, ids, out, hidden, n, vocab); return;
+        case tqllm::GGML_BF16: fn_gather_embd_rows_k<tqllm::GGML_BF16, OutT><<<grid, 256, 0, s>>>(table, ids, out, hidden, n, vocab); return;
+        case tqllm::GGML_F16:  fn_gather_embd_rows_k<tqllm::GGML_F16,  OutT><<<grid, 256, 0, s>>>(table, ids, out, hidden, n, vocab); return;
+        default: throw std::invalid_argument("Flash-Next gather embd: unsupported dtype");
+    }
 }
-void fn_gather_q5k_rows_bf16(const uint8_t * table, const int * ids, __nv_bfloat16 * out, int hidden, int n, int vocab, cudaStream_t s) {
-    if (n <= 0 || hidden <= 0 || (hidden % 256) || !table || !ids || !out || vocab <= 0)
-        throw std::invalid_argument("Flash-Next gather Q5_K bf16: invalid shape or pointer");
-    fn_gather_q5k_rows_k<__nv_bfloat16><<<dim3(hidden / 256, n), 256, 0, s>>>(table, ids, out, hidden, n, vocab);
+
+void fn_gather_embd_rows_f32(uint32_t type, const uint8_t * table, const int * ids, float * out, int hidden, int n, int vocab, cudaStream_t s) {
+    fn_gather_embd_rows_dispatch<float>(type, table, ids, out, hidden, n, vocab, s);
+}
+void fn_gather_embd_rows_bf16(uint32_t type, const uint8_t * table, const int * ids, __nv_bfloat16 * out, int hidden, int n, int vocab, cudaStream_t s) {
+    fn_gather_embd_rows_dispatch<__nv_bfloat16>(type, table, ids, out, hidden, n, vocab, s);
 }
 
 static __constant__ int8_t c_ple_iq4nl[16] = {
 #include "../../../formats/weight/kvalues_iq4nl.inc"
 };
 
-__global__ void __launch_bounds__(256) fn_gather_ple_iq4nl_k(
+template <uint32_t TYPE>
+__global__ void __launch_bounds__(256) fn_gather_ple_k(
     const uint8_t * __restrict__ table, const int * __restrict__ meta, const int * __restrict__ toks,
     float * __restrict__ out, PleHashDevice cfg, int n, const int * __restrict__ parents) {
     const int warp_id = (int(blockIdx.x) * blockDim.x + int(threadIdx.x)) >> 5;
@@ -341,93 +432,125 @@ __global__ void __launch_bounds__(256) fn_gather_ple_iq4nl_k(
     const int num_heads = (cfg.ngram - 1) * cfg.heads_per_ngram;
     if (warp_id >= n * num_heads) return;
     const int t = warp_id / num_heads, hd = warp_id % num_heads;
-    const int hist_len = meta[0];
-    const int * hist_tail = meta + 1;
-    const int length = 2 + hd / cfg.heads_per_ngram;
-    uint64_t ctx[kMaxPleNgram];
-    for (int i = 0; i < length; ++i) ctx[i] = uint64_t(cfg.eos);
-    ctx[0] = uint64_t(toks[t]);
-    if (parents) {
-        int a = t, past = 0;
-        for (int back = 1; back < length; ++back) {
-            int32_t prior = cfg.eos;
-            if (a >= 0) {
-                a = parents[a];
-                if (a >= 0) prior = toks[a];
+    unsigned long long row_ull = 0;
+    if (lane == 0) {
+        const int hist_len = meta[0];
+        const int * hist_tail = meta + 1;
+        const int length = 2 + hd / cfg.heads_per_ngram;
+        const uint64_t eos_u = uint64_t(cfg.eos);
+        uint64_t hash = uint64_t(toks[t]) * cfg.multipliers[0];
+        bool stopped = false;
+        if (parents) {
+            int a = t, past = 0;
+            for (int back = 1; back < length; ++back) {
+                uint64_t v = eos_u;
+                if (!stopped) {
+                    int32_t prior = cfg.eos;
+                    if (a >= 0) {
+                        a = parents[a];
+                        if (a >= 0) prior = toks[a];
+                    }
+                    if (a < 0) {
+                        ++past;
+                        if (past > hist_len) stopped = true;
+                        else prior = hist_tail[past - 1];
+                    }
+                    if (!stopped) {
+                        if (prior == cfg.eos) stopped = true;
+                        else v = uint64_t(prior);
+                    }
+                }
+                hash ^= v * cfg.multipliers[back];
             }
-            if (a < 0) {
-                ++past;
-                if (past > hist_len) break;
-                prior = hist_tail[past - 1];
+        } else {
+            for (int back = 1; back < length; ++back) {
+                uint64_t v = eos_u;
+                if (!stopped) {
+                    if (back > hist_len + t) {
+                        stopped = true;
+                    } else {
+                        const int32_t prior = (t >= back) ? toks[t - back] : hist_tail[back - 1 - t];
+                        if (prior == cfg.eos) stopped = true;
+                        else v = uint64_t(prior);
+                    }
+                }
+                hash ^= v * cfg.multipliers[back];
             }
-            if (prior == cfg.eos) break;
-            ctx[back] = uint64_t(prior);
         }
-    } else {
-        for (int back = 1; back < length; ++back) {
-            if (back > hist_len + t) break;
-            const int32_t prior = (t >= back) ? toks[t - back] : hist_tail[back - 1 - t];
-            if (prior == cfg.eos) break;
-            ctx[back] = uint64_t(prior);
-        }
+        row_ull = static_cast<unsigned long long>((hash % cfg.vocab_sizes[hd]) + cfg.offsets[hd]);
     }
-    uint64_t hash = ctx[0] * cfg.multipliers[0];
-    for (int l = 2; l <= length; ++l) hash ^= ctx[l - 1] * cfg.multipliers[l - 1];
-    const uint64_t row = (hash % cfg.vocab_sizes[hd]) + cfg.offsets[hd];
+    const uint64_t row = uint64_t(__shfl_sync(0xffffffffu, row_ull, 0));
     const int nb = cfg.ple_dim >> 5;
-    const size_t stride = size_t(nb) * 18;
+    constexpr size_t kBlkBytes =
+        (TYPE == tqllm::GGML_IQ4_NL || TYPE == tqllm::GGML_Q4_0) ? 18u :
+        (TYPE == tqllm::GGML_Q8_0) ? 34u : 64u;
+    const size_t stride = size_t(nb) * kBlkBytes;
     const uint8_t * row_ptr = table + row * stride;
     float * dst = out + (int64_t(t) * num_heads + hd) * cfg.ple_dim;
     for (int b = 0; b < nb; ++b) {
-        const uint8_t * blk = row_ptr + size_t(b) * 18;
-        const uint16_t hd_bits = uint16_t(blk[0]) | (uint16_t(blk[1]) << 8);
-        const float d = __half2float(__ushort_as_half(hd_bits));
-        const uint8_t q = blk[2 + (lane & 15)];
-        const int idx = (lane < 16) ? (q & 0xf) : (q >> 4);
-        dst[b * 32 + lane] = __fmul_rn(d, float(c_ple_iq4nl[idx]));
+        const uint8_t * blk = row_ptr + size_t(b) * kBlkBytes;
+        if constexpr (TYPE == tqllm::GGML_IQ4_NL) {
+            const float d = __half2float(__ushort_as_half(fn_ld_u16(blk)));
+            const uint8_t q = blk[2 + (lane & 15)];
+            const int idx = (lane < 16) ? (q & 0xf) : (q >> 4);
+            dst[b * 32 + lane] = __fmul_rn(d, float(c_ple_iq4nl[idx]));
+        } else if constexpr (TYPE == tqllm::GGML_Q8_0) {
+            const float d = __half2float(__ushort_as_half(fn_ld_u16(blk)));
+            dst[b * 32 + lane] = __fmul_rn(d, float(int8_t(blk[2 + lane])));
+        } else if constexpr (TYPE == tqllm::GGML_Q4_0) {
+            const float d = __half2float(__ushort_as_half(fn_ld_u16(blk)));
+            const uint8_t q = blk[2 + (lane & 15)];
+            const int v = (lane < 16) ? int(q & 0xf) : int(q >> 4);
+            dst[b * 32 + lane] = __fmul_rn(float(v - 8), d);
+        } else if constexpr (TYPE == tqllm::GGML_BF16) {
+            dst[b * 32 + lane] = __uint_as_float(uint32_t(fn_ld_u16(blk + size_t(lane) * 2)) << 16);
+        } else {
+            static_assert(TYPE == tqllm::GGML_F16, "unsupported PLE dtype");
+            dst[b * 32 + lane] = __half2float(__ushort_as_half(fn_ld_u16(blk + size_t(lane) * 2)));
+        }
     }
 }
 
-void fn_gather_ple_iq4nl(const uint8_t * table, const int * meta, const int * toks, float * out,
-                         const PleHashDevice & cfg, int n, cudaStream_t s, const int * parents) {
-    if (n <= 0 || !table || !meta || !toks || !out || cfg.ngram < 2 || cfg.ngram > kMaxPleNgram ||
-        cfg.heads_per_ngram <= 0 || cfg.ple_dim <= 0 || (cfg.ple_dim & 31) ||
-        !cfg.multipliers || !cfg.offsets || !cfg.vocab_sizes)
-        throw std::invalid_argument("Flash-Next gather PLE IQ4_NL: invalid shape or pointer");
-    const int warps = n * (cfg.ngram - 1) * cfg.heads_per_ngram;
-    fn_gather_ple_iq4nl_k<<<(warps + 7) / 8, 256, 0, s>>>(table, meta, toks, out, cfg, n, parents);
+void fn_gather_ple(uint32_t type, const uint8_t * table, const int * meta, const int * toks, float * out,
+                   const PleHashDevice & cfg, int n, cudaStream_t s, const int * parents) {
+    if (n <= 0 || !table || (uintptr_t(table) & 1u) || !meta || !toks || !out ||
+        cfg.ngram < 2 || cfg.ngram > kMaxPleNgram || cfg.heads_per_ngram <= 0 ||
+        cfg.ple_dim <= 0 || (cfg.ple_dim & 31) || !cfg.multipliers || !cfg.offsets || !cfg.vocab_sizes)
+        throw std::invalid_argument("Flash-Next gather PLE: invalid shape, alignment, or pointer");
+    const int64_t warps64 = int64_t(n) * int64_t(cfg.ngram - 1) * int64_t(cfg.heads_per_ngram);
+    if (warps64 <= 0 || warps64 > int64_t(INT_MAX) - 7)
+        throw std::invalid_argument("Flash-Next gather PLE: warp count overflow");
+    const unsigned blocks = unsigned((warps64 + 7) / 8);
+    switch (type) {
+        case tqllm::GGML_IQ4_NL: fn_gather_ple_k<tqllm::GGML_IQ4_NL><<<blocks, 256, 0, s>>>(table, meta, toks, out, cfg, n, parents); return;
+        case tqllm::GGML_Q8_0:   fn_gather_ple_k<tqllm::GGML_Q8_0>  <<<blocks, 256, 0, s>>>(table, meta, toks, out, cfg, n, parents); return;
+        case tqllm::GGML_Q4_0:   fn_gather_ple_k<tqllm::GGML_Q4_0>  <<<blocks, 256, 0, s>>>(table, meta, toks, out, cfg, n, parents); return;
+        case tqllm::GGML_BF16:   fn_gather_ple_k<tqllm::GGML_BF16>  <<<blocks, 256, 0, s>>>(table, meta, toks, out, cfg, n, parents); return;
+        case tqllm::GGML_F16:    fn_gather_ple_k<tqllm::GGML_F16>   <<<blocks, 256, 0, s>>>(table, meta, toks, out, cfg, n, parents); return;
+        default: throw std::invalid_argument("Flash-Next gather PLE: unsupported dtype");
+    }
 }
 
+template <uint32_t TYPE, int MAX_K>
 __global__ void __launch_bounds__(256) fn_mtp_embed_hnorm_cat_k(
     const uint8_t * __restrict__ table, const int * __restrict__ ids, const float * __restrict__ h_rows,
     const float * __restrict__ enorm_w, const float * __restrict__ hnorm_w, float * __restrict__ cat,
     int h, int hc, int n, int vocab, float eps) {
     const int tid = int(threadIdx.x), bidx = int(blockIdx.x);
     __shared__ float partial[256];
-    float vals[16];
+    float vals[MAX_K];
     float sum = 0.f;
     if (bidx < n) {
         const int id = ids[bidx];
-        const size_t row_bytes = size_t(h >> 8) * 176;
-        for (int k = 0; k * 256 + tid < h; ++k) {
+        #pragma unroll
+        for (int k = 0; k < MAX_K; ++k) {
             const int col = k * 256 + tid;
             float val = 0.f;
-            if (id >= 0 && id < vocab) {
-                const int blk = col >> 8, j = (col & 255) >> 5, l = col & 31;
-                const uint8_t * b = table + size_t(id) * row_bytes + size_t(blk) * 176;
-                const uint32_t d_dm = *reinterpret_cast<const uint32_t *>(b);
-                const float d = __half2float(__ushort_as_half(uint16_t(d_dm & 0xFFFFu)));
-                const float mn = __half2float(__ushort_as_half(uint16_t(d_dm >> 16)));
-                const uint8_t * sc = b + 4, * qh = b + 16, * q = b + 48;
-                uint8_t s, m;
-                if (j < 4) { s = sc[j] & 63; m = sc[j + 4] & 63; }
-                else { s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4); m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }
-                const uint8_t qb = q[32 * (j >> 1) + l];
-                const int v = ((j & 1) ? (qb >> 4) : (qb & 0xF)) + (((qh[l] >> j) & 1) << 4);
-                val = __fsub_rn(__fmul_rn(__fmul_rn(d, float(s)), float(v)), __fmul_rn(mn, float(m)));
+            if (col < h) {
+                val = (id >= 0 && id < vocab) ? fn_decode_embd_elem<TYPE>(table, id, col, h) : 0.f;
+                sum += val * val;
             }
             vals[k] = val;
-            sum += val * val;
         }
         partial[tid] = sum;
         __syncthreads();
@@ -436,18 +559,26 @@ __global__ void __launch_bounds__(256) fn_mtp_embed_hnorm_cat_k(
             __syncthreads();
         }
         const float inv = rsqrtf(partial[0] / h + eps);
-        for (int k = 0; k * 256 + tid < h; ++k) {
+        #pragma unroll
+        for (int k = 0; k < MAX_K; ++k) {
             const int col = k * 256 + tid;
-            const float v = __fmul_rn(__fmul_rn(vals[k], inv), enorm_w[col]);
-            for (int s = 0; s < hc; ++s) cat[(int64_t(bidx) * hc + s) * 2 * h + col] = v;
+            if (col < h) {
+                const float v = __fmul_rn(__fmul_rn(vals[k], inv), enorm_w[col]);
+                for (int s = 0; s < hc; ++s) cat[(int64_t(bidx) * hc + s) * 2 * h + col] = v;
+            }
         }
     } else {
         const int r = bidx - n, t = r / hc, s = r % hc;
         const float * src = h_rows + int64_t(r) * h;
-        for (int k = 0; k * 256 + tid < h; ++k) {
-            const float x = src[k * 256 + tid];
+        #pragma unroll
+        for (int k = 0; k < MAX_K; ++k) {
+            const int col = k * 256 + tid;
+            float x = 0.f;
+            if (col < h) {
+                x = src[col];
+                sum += x * x;
+            }
             vals[k] = x;
-            sum += x * x;
         }
         partial[tid] = sum;
         __syncthreads();
@@ -458,20 +589,41 @@ __global__ void __launch_bounds__(256) fn_mtp_embed_hnorm_cat_k(
         const float inv = rsqrtf(partial[0] / h + eps);
         const float * gw = hnorm_w + int64_t(s) * h;
         float * dst = cat + (int64_t(t) * hc + s) * 2 * h + h;
-        for (int k = 0; k * 256 + tid < h; ++k) {
+        #pragma unroll
+        for (int k = 0; k < MAX_K; ++k) {
             const int col = k * 256 + tid;
-            dst[col] = __fmul_rn(__fmul_rn(vals[k], inv), gw[col]);
+            if (col < h) dst[col] = __fmul_rn(__fmul_rn(vals[k], inv), gw[col]);
         }
     }
 }
 
-bool fn_mtp_embed_hnorm_cat(const uint8_t * table, const int * ids, const float * h_rows,
+template <int MAX_K>
+static bool fn_mtp_embed_hnorm_cat_dispatch(uint32_t type, const uint8_t * table, const int * ids, const float * h_rows,
+                                            const float * enorm_w, const float * hnorm_w, float * cat,
+                                            int h, int hc, int n, int vocab, float eps, unsigned blocks, cudaStream_t s) {
+    switch (type) {
+        case tqllm::GGML_Q5_K: fn_mtp_embed_hnorm_cat_k<tqllm::GGML_Q5_K, MAX_K><<<blocks, 256, 0, s>>>(table, ids, h_rows, enorm_w, hnorm_w, cat, h, hc, n, vocab, eps); return true;
+        case tqllm::GGML_Q6_K: fn_mtp_embed_hnorm_cat_k<tqllm::GGML_Q6_K, MAX_K><<<blocks, 256, 0, s>>>(table, ids, h_rows, enorm_w, hnorm_w, cat, h, hc, n, vocab, eps); return true;
+        case tqllm::GGML_Q4_K: fn_mtp_embed_hnorm_cat_k<tqllm::GGML_Q4_K, MAX_K><<<blocks, 256, 0, s>>>(table, ids, h_rows, enorm_w, hnorm_w, cat, h, hc, n, vocab, eps); return true;
+        case tqllm::GGML_Q8_0: fn_mtp_embed_hnorm_cat_k<tqllm::GGML_Q8_0, MAX_K><<<blocks, 256, 0, s>>>(table, ids, h_rows, enorm_w, hnorm_w, cat, h, hc, n, vocab, eps); return true;
+        case tqllm::GGML_BF16: fn_mtp_embed_hnorm_cat_k<tqllm::GGML_BF16, MAX_K><<<blocks, 256, 0, s>>>(table, ids, h_rows, enorm_w, hnorm_w, cat, h, hc, n, vocab, eps); return true;
+        case tqllm::GGML_F16:  fn_mtp_embed_hnorm_cat_k<tqllm::GGML_F16,  MAX_K><<<blocks, 256, 0, s>>>(table, ids, h_rows, enorm_w, hnorm_w, cat, h, hc, n, vocab, eps); return true;
+        default: return false;
+    }
+}
+
+bool fn_mtp_embed_hnorm_cat(uint32_t type, const uint8_t * table, const int * ids, const float * h_rows,
                              const float * enorm_w, const float * hnorm_w, float * cat,
                              int h, int hc, int n, int vocab, float eps, cudaStream_t s) {
-    if (!table || !ids || !h_rows || !enorm_w || !hnorm_w || !cat || h <= 0 || h > 4096 || (h % 256) || hc <= 0 || n <= 0 || vocab <= 0)
+    if (!table || (uintptr_t(table) & 1u) || !ids || !h_rows || !enorm_w || !hnorm_w || !cat ||
+        h <= 0 || h > 4096 || (h % 256) || hc <= 0 || n <= 0 || vocab <= 0 ||
+        !std::isfinite(eps) || eps <= 0.f)
         return false;
-    fn_mtp_embed_hnorm_cat_k<<<n * (1 + hc), 256, 0, s>>>(table, ids, h_rows, enorm_w, hnorm_w, cat, h, hc, n, vocab, eps);
-    return true;
+    const int64_t blocks64 = int64_t(n) * (int64_t(1) + int64_t(hc));
+    if (blocks64 <= 0 || blocks64 > int64_t(INT_MAX)) return false;
+    const unsigned blocks = unsigned(blocks64);
+    if (h <= 2048) return fn_mtp_embed_hnorm_cat_dispatch<8>(type, table, ids, h_rows, enorm_w, hnorm_w, cat, h, hc, n, vocab, eps, blocks, s);
+    return fn_mtp_embed_hnorm_cat_dispatch<16>(type, table, ids, h_rows, enorm_w, hnorm_w, cat, h, hc, n, vocab, eps, blocks, s);
 }
 __global__ void h_to_f32_k(const __half * x, float * y, int64_t n) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i < n) y[i] = __half2float(x[i]);

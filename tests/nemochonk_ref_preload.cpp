@@ -86,6 +86,7 @@ int drain_all_engine(tqllm::Engine & e) {
 void run_nemochonk_preload_tests(const fs::path & dir, const fs::path & mxfp4_hf_dir) {
     using namespace tqllm;
     const fs::path exl3_dir = build_exl3_preload_fixture(dir);
+    const auto p4 = make_prompt(4, 3u);
     const auto p12 = make_prompt(12, 7u);    // exercises n in [9, 16] kernel-alignment boundary
     const auto p16 = make_prompt(16, 5u);    // exercises n == kNemoChonkCpuSmallMax
     const auto p17 = make_prompt(17, 9u);    // exercises n == kNemoChonkCpuSmallMax + 1 (GEMM boundary)
@@ -110,8 +111,11 @@ void run_nemochonk_preload_tests(const fs::path & dir, const fs::path & mxfp4_hf
     const auto ref16 = m_after.generate_spec(p16, 6, -1, nullptr);
     const auto ref17 = m_after.generate_spec(p17, 6, -1, nullptr);
     const auto ref20 = m_after.generate_spec(p20, 10, -1, nullptr);
+    const auto ref64 = m_after.generate_spec(p12, 64, -1, nullptr);
+    const auto ref4_64 = m_after.generate_spec(p4, 64, -1, nullptr);
     const auto ref512 = m_after.generate_spec(p512, 4, -1, nullptr);
-    CHECK(ref12.size() == 10u && ref20.size() == 10u && ref512.size() == 4u);
+    CHECK(ref12.size() == 10u && ref20.size() == 10u && ref64.size() == 64u &&
+          ref4_64.size() == 64u && ref512.size() == 4u);
 
     // Before preload (0%): immediate request on startup, then drain remaining slices cleanly.
     {
@@ -125,6 +129,22 @@ void run_nemochonk_preload_tests(const fs::path & dir, const fs::path & mxfp4_hf
         (void) drain_all(m_before);
         CHECK(!m_before.idle_pending());
         CHECK(m_before.generate_spec(p12, 10, -1, nullptr) == ref12);
+    }
+
+    // Longer answer (>= 16 tokens) on a cold model advances and completes background preload during decode (#421 bullet 1).
+    {
+        Model m_long_dec(exl3_dir.string(), "", 640, 1, o1);
+        m_long_dec.set_ignore_eos(true);
+        CHECK(m_long_dec.idle_pending());
+        CHECK(m_long_dec.generate_spec(p12, 64, -1, nullptr) == ref64);
+        CHECK(!m_long_dec.idle_pending());
+    }
+    {
+        Model m_mtp_long_dec(exl3_dir.string(), "", 640, 1, o1_mtp);
+        m_mtp_long_dec.set_ignore_eos(true);
+        CHECK(m_mtp_long_dec.native_mtp() && m_mtp_long_dec.idle_pending());
+        CHECK(m_mtp_long_dec.generate_spec(p12, 64, 3, nullptr) == ref64);
+        CHECK(!m_mtp_long_dec.idle_pending());
     }
 
     // Deterministic cross-thread worker preemption mid-preload (rendezvous after slice 1 -> request -> finish).
@@ -407,6 +427,30 @@ void run_nemochonk_preload_tests(const fs::path & dir, const fs::path & mxfp4_hf
             CHECK(eng_cold->generate_spec(p48, 4, -1, nullptr) == ht_ref48);
             (void) drain_all_engine(*eng_cold);
             CHECK(nemochonk_bank_full(*eng_cold, 1));
+
+            // Cold-drain regression (#608): running drain_idle() cold with an attached HostExpertTier whose
+            // class_active_blocks(0) < ht_E must cap preload batch_sz <= class_active_blocks(0) rather than
+            // exhausting HostExpertTier::ensure() and calling fail().
+            {
+                auto eng_drain = make_nemochonk_engine(gh, cfg_ht, 128, {0, uint32_t(cfg_ht.n_layer)}, {},
+                                                       mix_budget, size_t(64) << 20, nullptr, 0,
+                                                       /*enable_mtp=*/false);
+                eng_drain->set_ignore_eos(true);
+                nemochonk_fit_host_tier(*eng_drain);
+                nemochonk_init_background_preload(*eng_drain);
+                auto & ncd = dynamic_cast<NemoChonkCuda &>(*eng_drain);
+                CHECK(ncd.bank && ncd.bank->slots(0) == ht_E && ncd.bank->slots(1) < ht_E);
+                CHECK(ncd.host_tier && ncd.host_tier_enabled_in_bank);
+                CHECK(ncd.pcie_h2d_gbps > 0.0);
+                CHECK(ncd.host_tier->class_active_blocks(0) < ht_E);
+                CHECK(!ncd.bank->bank_ready(0) && ncd.idle_pending());
+                ncd.drain_idle();
+                CHECK(ncd.available() && ncd.bank->bank_ready(0));
+                (void) drain_all_engine(*eng_drain);
+                CHECK(ncd.available() && !ncd.idle_pending());
+                CHECK(nemochonk_bank_full(*eng_drain, 1));
+                CHECK(eng_drain->generate_spec(p48, 4, -1, nullptr) == ht_ref48);
+            }
             fs::remove_all(ht_dir);
         }
     }
@@ -552,6 +596,13 @@ void run_nemochonk_preload_tests(const fs::path & dir, const fs::path & mxfp4_hf
             CHECK(m2_after.generate_spec(p20, 10, -1, nullptr) == ref20);
         }
         {
+            Model m2_long_dec(exl3_dir.string(), "", 640, 1, o2_sym);
+            m2_long_dec.set_ignore_eos(true);
+            CHECK(m2_long_dec.idle_pending());
+            CHECK(m2_long_dec.generate_spec(p12, 64, -1, nullptr) == ref64);
+            CHECK(!m2_long_dec.idle_pending());
+        }
+        {
             Model m2_long(exl3_dir.string(), "", 640, 1, o2_sym);
             m2_long.set_ignore_eos(true);
             CHECK(m2_long.idle_pending());
@@ -612,7 +663,109 @@ void run_nemochonk_preload_tests(const fs::path & dir, const fs::path & mxfp4_hf
             CHECK(!m2_asym_pf.idle_pending());
             CHECK(m2_asym_pf.generate_spec(p512, 4, -1, nullptr) == ref512);
         }
-        std::fprintf(stderr, "nemochonk-parity [bg-preload #362] 1-GPU & 2-GPU (sym + asym p512 + MTP + MXFP4 + loans): EXACT\n");
+
+        // 4c. Request cancellation during background preload with --split layer (#421 bullet 3):
+        //     covers both prefill/post-begin abort (PrefillCancellation + spec_abort) and mid-decode
+        //     cancellation (spec_stop + spec_finish) on symmetric (with/without MTP) and asymmetric splits.
+        {
+            Model m2_cancel(exl3_dir.string(), "", 640, 1, o2_sym);
+            m2_cancel.set_ignore_eos(true);
+            CHECK(m2_cancel.idle_pending());
+            m2_cancel.drain_idle();
+            CHECK(m2_cancel.idle_pending());
+            {
+                PrefillCancellation cancel([] { return true; });
+                m2_cancel.spec_begin(p12, 10, -1);
+                m2_cancel.spec_abort(0);
+            }
+            CHECK(m2_cancel.available() && m2_cancel.idle_pending());
+            (void) drain_all(m2_cancel);
+            CHECK(!m2_cancel.idle_pending());
+            CHECK(m2_cancel.generate_spec(p12, 10, -1, nullptr) == ref12);
+            CHECK(m2_cancel.generate_spec(p20, 10, -1, nullptr) == ref20);
+        }
+        {
+            EngineOptions o2_mtp = o2_sym;
+            o2_mtp.no_mtp = false;
+            Model m2_cancel_mtp(exl3_dir.string(), "", 640, 1, o2_mtp);
+            m2_cancel_mtp.set_ignore_eos(true);
+            CHECK(m2_cancel_mtp.native_mtp() && m2_cancel_mtp.idle_pending());
+            m2_cancel_mtp.drain_idle();
+            CHECK(m2_cancel_mtp.idle_pending());
+            m2_cancel_mtp.spec_begin(p12, 20, 3);
+            CHECK(m2_cancel_mtp.spec_advance());
+            m2_cancel_mtp.spec_stop();
+            CHECK(!m2_cancel_mtp.spec_finish(nullptr).empty());
+            CHECK(m2_cancel_mtp.available() && m2_cancel_mtp.idle_pending());
+            (void) drain_all(m2_cancel_mtp);
+            CHECK(!m2_cancel_mtp.idle_pending());
+            CHECK(m2_cancel_mtp.generate_spec(p12, 10, 3, nullptr) == ref12);
+        }
+        {
+            Model m2_asym_cancel(exl3_dir.string(), "", 640, 1, o2_asym);
+            m2_asym_cancel.set_ignore_eos(true);
+            CHECK(m2_asym_cancel.idle_pending());
+            m2_asym_cancel.drain_idle();
+            CHECK(m2_asym_cancel.idle_pending());
+            {
+                PrefillCancellation cancel([] { return true; });
+                m2_asym_cancel.spec_begin(p12, 10, -1);
+                m2_asym_cancel.spec_abort(0);
+            }
+            CHECK(m2_asym_cancel.available() && m2_asym_cancel.idle_pending());
+            m2_asym_cancel.spec_begin(p12, 20, -1);
+            CHECK(m2_asym_cancel.spec_advance());
+            m2_asym_cancel.spec_stop();
+            CHECK(!m2_asym_cancel.spec_finish(nullptr).empty());
+            CHECK(m2_asym_cancel.available() && m2_asym_cancel.idle_pending());
+            (void) drain_all(m2_asym_cancel);
+            CHECK(!m2_asym_cancel.idle_pending());
+            CHECK(m2_asym_cancel.generate_spec(p512, 4, -1, nullptr) == ref512);
+        }
+        // Post-warm (>= 16 generated tokens) mid-decode cancellation during active decode-step preloading
+        // on both symmetric MTP (o2_mtp) and asymmetric non-MTP (o2_asym) --split layer.
+        {
+            EngineOptions o2_mtp = o2_sym;
+            o2_mtp.no_mtp = false;
+            Model m2_postwarm_mtp(exl3_dir.string(), "", 640, 1, o2_mtp);
+            m2_postwarm_mtp.set_ignore_eos(true);
+            CHECK(m2_postwarm_mtp.native_mtp() && m2_postwarm_mtp.idle_pending());
+            m2_postwarm_mtp.spec_begin(p4, 64, 3);
+            while (m2_postwarm_mtp.spec_tokens().size() < 16u && m2_postwarm_mtp.spec_advance()) {}
+            // Last spec_advance() reached generated.size() >= 16 with more == true, executing 1 decode-step preload slice
+            // on layer 0 while leaving layer 1 (MTP) pending.
+            CHECK(m2_postwarm_mtp.spec_tokens().size() >= 16u && m2_postwarm_mtp.spec_tokens().size() < 64u);
+            m2_postwarm_mtp.spec_stop();
+            const auto partial = m2_postwarm_mtp.spec_finish(nullptr);
+            CHECK(partial.size() >= 16u && partial.size() < 64u);
+            CHECK(partial == std::vector<uint32_t>(ref4_64.begin(), ref4_64.begin() + partial.size()));
+            CHECK(m2_postwarm_mtp.available() && m2_postwarm_mtp.idle_pending());
+            (void) drain_all(m2_postwarm_mtp);
+            CHECK(!m2_postwarm_mtp.idle_pending());
+            CHECK(m2_postwarm_mtp.generate_spec(p12, 10, 3, nullptr) == ref12);
+        }
+        {
+            Model m2_postwarm_asym(exl3_dir.string(), "", 640, 1, o2_asym);
+            m2_postwarm_asym.set_ignore_eos(true);
+            CHECK(m2_postwarm_asym.idle_pending());
+            m2_postwarm_asym.spec_begin(p4, 64, -1);
+            for (int step = 0; step < 15; ++step) {
+                CHECK(m2_postwarm_asym.spec_advance());
+            }
+            // Step 15 reached generated.size() == 16 with more == true, executing 1 decode-step preload slice
+            // on rank 1's first MoE layer while leaving its second MoE layer pending.
+            CHECK(m2_postwarm_asym.spec_tokens().size() == 16u);
+            m2_postwarm_asym.spec_stop();
+            const auto partial = m2_postwarm_asym.spec_finish(nullptr);
+            CHECK(partial.size() == 16u);
+            CHECK(partial == std::vector<uint32_t>(ref4_64.begin(), ref4_64.begin() + partial.size()));
+            CHECK(m2_postwarm_asym.available() && m2_postwarm_asym.idle_pending());
+            (void) drain_all(m2_postwarm_asym);
+            CHECK(!m2_postwarm_asym.idle_pending());
+            CHECK(m2_postwarm_asym.generate_spec(p12, 10, -1, nullptr) == ref12);
+            CHECK(m2_postwarm_asym.generate_spec(p512, 4, -1, nullptr) == ref512);
+        }
+        std::fprintf(stderr, "nemochonk-parity [bg-preload #362] 1-GPU & 2-GPU (sym + asym p512 + cancel + MTP + MXFP4 + loans): EXACT\n");
     } else {
         std::fprintf(stderr, "nemochonk-parity [bg-preload #362] 1-GPU (before/during/after/MTP/MXFP4/loans): EXACT\n");
     }

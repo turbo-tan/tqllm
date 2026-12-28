@@ -133,6 +133,13 @@ struct NemoChonkSuperWork {
     NemoChonkAsyncAlloc whole_a8_mem;
     A8Act whole_a8{};
 
+    // Optional per-layer dense dequant cache (Pass A & Finalize only): dequantizes each EXL3/IQ/K-quant dense
+    // weight once per layer instead of repeating per sub-chunk. Uses synchronous dedicated VRAM when surplus
+    // headroom above the full decode reserve fits the peak layer, or aliases MixedExpertCache's idle transient
+    // scratch during Pass A (0 extra VRAM, zero CUDA mempool retention).
+    NemoChonkAlloc layer_dq_mem;
+    NemoChonkCuda::LayerDqCache layer_dq{};
+
     void settle_fences() noexcept {
         if (stage) stage->settle();
         for (int b = 0; b < 2; ++b) {
@@ -155,10 +162,10 @@ struct NemoChonkSuperWork {
     CopyFence & h2d_fence(size_t slot) { return h_host_reg ? dev_h2d[slot] : stage->h_in[slot].copied; }
     CopyFence & d2h_fence(size_t slot) { return h_host_reg ? dev_d2h[slot] : stage->h_out[slot].copied; }
 
-    void finish_h_out_slot(size_t b, const char * what, const std::function<void()> & poll_fn = {}) {
+    void finish_h_out_slot(size_t b, const char * what) {
         auto & out = stage->h_out[b];
         if (!out.copied.busy()) return;
-        out.copied.wait(what, poll_fn);
+        out.copied.wait(what);
         std::memcpy(h_host + size_t(h_out_woff[b]) * stream_stride,
                     out.host.data(),
                     size_t(h_out_nw[b]) * stream_stride * sizeof(float));
@@ -170,7 +177,7 @@ struct NemoChonkSuperWork {
         for (int b = 0; b < 2; ++b) finish_h_out_slot(size_t(b), "waiting for super-window stream D2H staging");
     }
 
-    void upload_h_sub(float * dst_dev, int woff, int nw, int slot_idx, const std::function<void()> & poll_fn = {}) {
+    void upload_h_sub(float * dst_dev, int woff, int nw, int slot_idx) {
         const size_t bytes = size_t(nw) * stream_stride * sizeof(float);
         if (!h_stage_ready) {
             nemochonk_check(cudaMemcpyAsync(dst_dev, h_host + size_t(woff) * stream_stride, bytes,
@@ -179,15 +186,14 @@ struct NemoChonkSuperWork {
             return;
         }
         auto & in = stage->h_in[size_t(slot_idx & 1)];
-        in.copied.wait("nemochonk: super-window stream upload", poll_fn);
+        in.copied.wait("nemochonk: super-window stream upload");
         std::memcpy(in.host.data(), h_host + size_t(woff) * stream_stride, bytes);
         nemochonk_check(cudaMemcpyAsync(dst_dev, in.host.data(), bytes, cudaMemcpyHostToDevice, owner_stream),
                         "uploading super-window streams");
         in.copied.record(owner_stream, "nemochonk: super-window stream upload");
     }
 
-    void save_h_sub(const float * src_streams, int dst_woff, int nw, int slot_idx, int src_tok_off = 0,
-                    const std::function<void()> & poll_fn = {}) {
+    void save_h_sub(const float * src_streams, int dst_woff, int nw, int slot_idx, int src_tok_off = 0) {
         const size_t bytes = size_t(nw) * stream_stride * sizeof(float);
         const float * src_dev = src_streams + size_t(src_tok_off) * stream_stride;
         if (!h_stage_ready) {
@@ -197,7 +203,7 @@ struct NemoChonkSuperWork {
             return;
         }
         const size_t b = size_t(slot_idx & 1);
-        finish_h_out_slot(b, "waiting for prior super-window stream D2H staging", poll_fn);
+        finish_h_out_slot(b, "waiting for prior super-window stream D2H staging");
         nemochonk_check(cudaMemcpyAsync(stage->h_out[b].host.data(), src_dev, bytes,
                                         cudaMemcpyDeviceToHost, owner_stream),
                         "saving super-window streams");
@@ -207,7 +213,7 @@ struct NemoChonkSuperWork {
     }
 
     void stage_h2d(float * const async_dev_s[2], const std::vector<std::pair<int, int>> & subs,
-                   int target_wi, bool wait_d2h, const std::function<void()> & poll_fn = {}) {
+                   int target_wi, bool wait_d2h) {
         const size_t slot = size_t(target_wi & 1);
         const int woff_t = subs[size_t(target_wi)].first;
         const int nw_t = subs[size_t(target_wi)].second;
@@ -215,7 +221,7 @@ struct NemoChonkSuperWork {
         const float * src_host = h_host + size_t(woff_t) * stream_stride;
         if (!h_host_reg) {
             auto & in = stage->h_in[slot];
-            in.copied.wait("nemochonk: super-window stream upload", poll_fn);
+            in.copied.wait("nemochonk: super-window stream upload");
             std::memcpy(in.host.data(), src_host, bytes);
             src_host = in.host.data();
         }
@@ -233,13 +239,17 @@ struct NemoChonkSuperWork {
 
     ~NemoChonkSuperWork() noexcept {
         settle_fences();
-        if (h_host != nullptr || std::uncaught_exceptions() > 0) {
-            if (owner_stream) (void)cudaStreamSynchronize(owner_stream);
-            if (copy_stream && copy_stream != owner_stream) (void)cudaStreamSynchronize(copy_stream);
-            if (d2h_stream && d2h_stream != owner_stream && d2h_stream != copy_stream)
-                (void)cudaStreamSynchronize(d2h_stream);
-        } else if (async_mpre_d2h && d2h_stream && d2h_stream != owner_stream) {
+        if (copy_stream && copy_stream != owner_stream) (void)cudaStreamSynchronize(copy_stream);
+        if (d2h_stream && d2h_stream != owner_stream && d2h_stream != copy_stream)
             (void)cudaStreamSynchronize(d2h_stream);
+        // Enqueue stream-ordered cudaFreeAsync before syncing owner_stream so cudaMemPoolTrimTo / plan_slots()
+        // immediately see 0 in-use async pool blocks on exit instead of deferred frees after the sync.
+        const bool had_async = (dev_arena_mem || vram_streams_mem || whole_a8_mem);
+        whole_a8_mem.reset();
+        vram_streams_mem.reset();
+        dev_arena_mem.reset();
+        if ((had_async || h_host != nullptr || std::uncaught_exceptions() > 0) && owner_stream) {
+            (void)cudaStreamSynchronize(owner_stream);
         }
         if (h_host_reg && h_host) {
             (void)cudaHostUnregister(h_host);
@@ -248,7 +258,7 @@ struct NemoChonkSuperWork {
         }
         if (h_host) {
 #if defined(__linux__)
-            nemochonk_munmap_host_chunk(h_host, h_host_bytes);
+            host_munmap_chunk(h_host, h_host_bytes);
 #else
             std::free(h_host);
 #endif
@@ -263,7 +273,7 @@ struct NemoChonkSuperWork {
                   int scr_half, size_t max_expert_slot_bytes,
                   bool in_vram_streams, bool want_cpu_stage, __half * shared_pinned_cpu_x,
                   int n_subs, bool allow_streams_alt = false, int local_ranks = 1,
-                  const WeightFormat * all_a8_wf = nullptr) {
+                  const WeightFormat * all_a8_wf = nullptr, size_t alt_need_pad = 0, size_t shared_floor = 0) {
         const int W = tokens;
         owner_stream = stream;
         this->stage = &cache;
@@ -279,7 +289,7 @@ struct NemoChonkSuperWork {
             const size_t raw_h_bytes = size_t(W) * size_t(S) * size_t(H) * sizeof(float);
 #if defined(__linux__)
             size_t mapped_b = 0;
-            void * mp = nemochonk_mmap_host_chunk(raw_h_bytes, /*align_2m=*/false, mapped_b);
+            void * mp = host_mmap_chunk(raw_h_bytes, /*align_2m=*/false, mapped_b);
             if (!mp || mapped_b == 0) throw std::bad_alloc();
             h_host = static_cast<float *>(mp);
             h_host_bytes = mapped_b;
@@ -307,21 +317,6 @@ struct NemoChonkSuperWork {
                 if (!h_stage_ready)
                     for (int b = 0; b < 2; ++b) { cache.h_in[size_t(b)].reset(); cache.h_out[size_t(b)].reset(); }
             }
-            if ((h_host_reg || h_stage_ready) && allow_streams_alt && n_subs >= 2) {
-                void * p_alt = nullptr;
-                if (cudaMalloc(&p_alt, stage_bytes) == cudaSuccess && p_alt) {
-                    NemoChonkAlloc tmp_alt(p_alt);
-                    bool ev_ok = true;
-                    for (int b = 0; b < 2 && ev_ok; ++b)
-                        ev_ok = dev_h2d[size_t(b)].try_create() && dev_comp[size_t(b)].try_create() && dev_d2h[size_t(b)].try_create();
-                    if (ev_ok) {
-                        streams_alt_mem = std::move(tmp_alt);
-                        streams_alt = static_cast<float *>(streams_alt_mem.get());
-                    }
-                } else {
-                    (void)cudaGetLastError();
-                }
-            }
         }
 
         pinned_ids = cache.pinned_ids.reserve(size_t(W) * size_t(K), "nemochonk: allocating super-window pinned routed IDs");
@@ -342,7 +337,7 @@ struct NemoChonkSuperWork {
                 (cache.cpu_out.host.size() >= need_out) ? 0u : (std::min(size_t(W), cap_asg) * size_t(L) * sizeof(float));
             const size_t need_host = (add_b + f32_headroom) * size_t(std::max(1, local_ranks));
             constexpr size_t kSwCpuHostSpare = size_t(512) << 20;
-            const bool host_ok = (add_b == 0u) || (host_available_ram_bytes() >= need_host + kSwCpuHostSpare);
+            const bool host_ok = (add_b == 0u) || (host_available_ram_bytes() >= need_host + std::max(kSwCpuHostSpare, shared_floor));
             if (host_ok && (reuse_lat || cache.cpu_lat.try_reserve(need_lat)) &&
                 cache.cpu_out.try_take(need_out) && cache.cpu_asg.try_reserve(cap_asg)) {
                 h_lat_h = reuse_lat ? shared_pinned_cpu_x : cache.cpu_lat.data();
@@ -413,7 +408,27 @@ struct NemoChonkSuperWork {
                 d_scatter_asg[size_t(b)] = reinterpret_cast<int *>(take(sz_map));
             }
         }
-        if (int(cache.sub_done.size()) < n_subs) cache.sub_done.resize(size_t(n_subs));
+
+        // Allocate optional streams_alt only after the mandatory device arena has been reserved.
+        if (!in_vram_streams && (h_host_reg || h_stage_ready) && allow_streams_alt && n_subs >= 2) {
+            const size_t stage_bytes = size_t(chunk) * size_t(S) * size_t(H) * sizeof(float);
+            const size_t free_after_arena = device_free_bytes();
+            if (free_after_arena > alt_need_pad && free_after_arena - alt_need_pad > stage_bytes) {
+                void * p_alt = nullptr;
+                if (cudaMalloc(&p_alt, stage_bytes) == cudaSuccess && p_alt) {
+                    NemoChonkAlloc tmp_alt(p_alt);
+                    bool ev_ok = true;
+                    for (int b = 0; b < 2 && ev_ok; ++b)
+                        ev_ok = dev_h2d[size_t(b)].try_create() && dev_comp[size_t(b)].try_create() && dev_d2h[size_t(b)].try_create();
+                    if (ev_ok) {
+                        streams_alt_mem = std::move(tmp_alt);
+                        streams_alt = static_cast<float *>(streams_alt_mem.get());
+                    }
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+        }
 
         if (scr_half > 0 && max_expert_slot_bytes > 0) {
             const size_t stride = (max_expert_slot_bytes + 4095u) & ~size_t(4095u);
@@ -423,6 +438,7 @@ struct NemoChonkSuperWork {
                 if (cap == tried) continue;
                 tried = cap;
                 if (cache.nvme_holds(cap, stride)) break;
+                if (shared_floor && !nemochonk_shared_room(host_available_ram_bytes(), 2u * size_t(cap) * stride, shared_floor)) continue;
                 if (try_take_all(cache.nvme, size_t(cap) * stride)) {  // else the ring of an earlier turn stays
                     cache.nvme_stride = stride;
                     cache.nvme_cap = cap;
@@ -562,6 +578,92 @@ struct NemoChonkSuperWork {
         if (bytes == 0 || free_v <= need_pad || (free_v - need_pad) < bytes) return;
         whole_a8_mem = try_alloc_async(bytes, stream);
         if (whole_a8_mem) whole_a8 = wf->a8_act_view(whole_a8_mem.get(), cols, tokens);
+    }
+
+    void attach_layer_dq(size_t max_layer_bytes, size_t free_v, size_t ded_pad,
+                         MixedExpertCache * bank, const void * dequant_half_ptr,
+                         size_t cap_override = std::numeric_limits<size_t>::max()) noexcept {
+        const size_t want_max = std::min(max_layer_bytes, cap_override);
+        if (want_max == 0) return;
+        const size_t headroom = (free_v > ded_pad) ? (free_v - ded_pad) : 0u;
+        void * bank_ptr = (bank && bank->transient_scratch_slots() >= 2) ? bank->transient_scratch_data() : nullptr;
+        size_t bank_b = bank_ptr ? std::min(bank->transient_scratch_bytes(), cap_override) : 0u;
+        if (bank_ptr == dequant_half_ptr) { bank_ptr = nullptr; bank_b = 0u; }
+        const size_t bank_usable = NemoChonkCuda::LayerDqCache::aligned_usable_bytes(bank_ptr, bank_b);
+
+        auto try_ded = [&](size_t bytes) noexcept -> bool {
+            if (bytes == 0) return false;
+            void * p = nullptr;
+            if (cudaMalloc(&p, bytes) != cudaSuccess || !p) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            layer_dq_mem.reset(p);
+            layer_dq.init(p, bytes, /*aliases=*/false);
+            if (layer_dq.active()) return true;
+            layer_dq_mem.reset();
+            return false;
+        };
+
+        // Prefer zero-VRAM transient-scratch aliasing when it covers the full peak layer; else use synchronous
+        // dedicated VRAM only when surplus headroom above the full decode reserve fits the peak layer; else fall
+        // back to partial transient-scratch aliasing (0 extra VRAM) or partial synchronous dedicated VRAM.
+        if (bank_usable >= want_max) {
+            layer_dq.init(bank_ptr, bank_b, /*aliases=*/true);
+            return;
+        }
+        if (headroom >= want_max && try_ded(want_max)) return;
+        if (bank_usable > 0) {
+            layer_dq.init(bank_ptr, bank_b, /*aliases=*/true);
+            return;
+        }
+        constexpr size_t kMinDedicatedLayerDq = size_t(1) << 20;
+        const size_t partial = std::min(want_max, headroom);
+        if (partial >= kMinDedicatedLayerDq || (want_max < kMinDedicatedLayerDq && headroom >= want_max)) {
+            (void)try_ded(partial);
+        }
+    }
+};
+
+struct LayerDqScope {
+    NemoChonkCuda::LayerDqCache *& slot;
+    NemoChonkCuda::LayerDqCache * cache = nullptr;
+    MixedExpertCache * bank = nullptr;
+    bool aliases = false;
+    bool released = false;
+
+    LayerDqScope(NemoChonkCuda::LayerDqCache *& slot_ref, NemoChonkCuda::LayerDqCache * c,
+                 MixedExpertCache * bank_p, bool enable)
+        : slot(slot_ref), cache(c), bank(bank_p),
+          aliases(enable && c && c->active() && c->aliases_bank_scratch) {
+        if (enable && c && c->active()) {
+            if (aliases && bank) {
+                bank->wait_transient_scratch(0);
+                bank->wait_transient_scratch(1);
+            }
+            c->reset();
+            slot = c;
+        }
+    }
+    void end() {
+        if (released) return;
+        released = true;
+        const bool wrote = slot && slot->off > 0;
+        if (slot) { slot->reset(); slot = nullptr; }
+        if (aliases && bank && wrote) {
+            bank->release_transient_scratch(0);
+            bank->release_transient_scratch(1);
+        }
+    }
+    ~LayerDqScope() noexcept {
+        if (released) return;
+        released = true;
+        const bool wrote = slot && slot->off > 0;
+        if (slot) { slot->reset(); slot = nullptr; }
+        if (aliases && bank && wrote) {
+            try { bank->release_transient_scratch(0); } catch (...) {}
+            try { bank->release_transient_scratch(1); } catch (...) {}
+        }
     }
 };
 

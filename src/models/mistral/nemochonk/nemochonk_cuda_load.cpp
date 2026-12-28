@@ -7,6 +7,7 @@
 #include "device_free_cuda.hpp"
 #include "fitq_v2.hpp"
 #include "formats/weight/nvfp4_mma_experts.cuh"
+#include "host_tier_attach.hpp"
 #include "os_file.hpp"
 #include "quant_kernels.cuh"
 #include "tp_comm.hpp"
@@ -185,18 +186,57 @@ void NemoChonkCuda::synchronize_blocking(const char * what) {
     } else {
         nemochonk_check(cudaStreamSynchronize(s()), what);
     }
+    cpu_out_up.settle();
+    mtp_embed_up.settle();
     graph_pos_up.settle();
+    gdp_rollback_pending = false;
     check_expert_slots();
+}
+
+static int resolve_and_log_chunk(uint32_t ctx, int chunk_override, int hidden, int top_k) {
+    const int def_chunk = nemochonk_default_chunk(hidden);
+    bool chunk_clamped = false;
+    const int eff_chunk = nemochonk_resolve_chunk(chunk_override, def_chunk, top_k, &chunk_clamped);
+    const int final_chunk = int(std::min<uint32_t>(ctx, uint32_t(eff_chunk)));
+    if (chunk_clamped && ctx > 0) {
+        if (chunk_override > 0) {
+            if (final_chunk < eff_chunk) {
+                std::fprintf(stderr,
+                             "nemochonk: --nemochonk-chunk %d clamped to %d (gather rows = chunk x top-k %d must stay <= %d), capped at ctx -> %d\n",
+                             chunk_override, eff_chunk, std::max(1, top_k), kNemoChonkGatherGridMaxY, final_chunk);
+            } else {
+                std::fprintf(stderr,
+                             "nemochonk: --nemochonk-chunk %d clamped to %d (gather rows = chunk x top-k %d must stay <= %d)\n",
+                             chunk_override, eff_chunk, std::max(1, top_k), kNemoChonkGatherGridMaxY);
+            }
+        } else {
+            if (final_chunk < eff_chunk) {
+                std::fprintf(stderr,
+                             "nemochonk: default prefill chunk %d clamped to %d (gather rows = chunk x top-k %d must stay <= %d), capped at ctx -> %d\n",
+                             def_chunk, eff_chunk, std::max(1, top_k), kNemoChonkGatherGridMaxY, final_chunk);
+            } else {
+                std::fprintf(stderr,
+                             "nemochonk: default prefill chunk %d clamped to %d (gather rows = chunk x top-k %d must stay <= %d)\n",
+                             def_chunk, eff_chunk, std::max(1, top_k), kNemoChonkGatherGridMaxY);
+            }
+        }
+    }
+    return final_chunk;
 }
 
 NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_t ctx, LayerRange range,
                              std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                              size_t * planned_experts, size_t shared_host_avail, bool enable_mtp,
                              bool prompt_cache, int prefill_int8,
-                             NemoChonkDenseQuant dense_quant)
+                             NemoChonkDenseQuant dense_quant,
+                             SplitFitHint * fit_hint,
+                             int chunk_override, int super_max_override)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
-      tp(std::move(comm)), chunk(int(std::min<uint32_t>(ctx, uint32_t(nemochonk_default_chunk(cfg.hidden))))),
-      pf_chunk(chunk), mtp_enabled(enable_mtp), prompt_cache_on(prompt_cache),
+      tp(std::move(comm)),
+      chunk(resolve_and_log_chunk(ctx, chunk_override, cfg.hidden, cfg.n_expert_used)),
+      pf_chunk(chunk),
+      super_max_win(nemochonk_resolve_super_max(super_max_override, kNemoChonkSuperMaxPartialRam)),
+      mtp_enabled(enable_mtp), prompt_cache_on(prompt_cache),
       prefill_int8_opt(prefill_int8), dense_quant_mode(dense_quant),
       copy_idx(SuffixCopyOptions{4, enable_mtp ? 20 : 4, 64, 64}) {
     if (ctx == 0 || ctx > uint32_t(std::numeric_limits<int>::max() / 2))
@@ -242,6 +282,9 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     cudaEvent_t ev = nullptr;
     nemochonk_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "creating router CUDA event");
     route_ev.reset(ev);
+    cudaEvent_t xev = nullptr;
+    nemochonk_check(cudaEventCreateWithFlags(&xev, cudaEventDisableTiming), "creating CPU latent CUDA event");
+    cpu_x_ev.reset(xev);
     cudaEvent_t sev = nullptr;
     nemochonk_check(cudaEventCreateWithFlags(&sev, cudaEventBlockingSync | cudaEventDisableTiming),
                     "creating blocking sync CUDA event");
@@ -264,7 +307,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     const auto t_state0 = std::chrono::steady_clock::now();
     bank_keep_free = std::max(keep_free, kNemoChonkMinDecodeReserve);
     allocate_state();
-    const size_t planned_exp = setup_experts(g, expert_budget, bank_keep_free, host_avail);
+    const size_t planned_exp = setup_experts(g, expert_budget, bank_keep_free, host_avail, fit_hint);
     if (planned_experts) *planned_experts = planned_exp;
     synchronize();
     load_timings.graph_setup_ms = init_ctx_ms +
@@ -293,9 +336,7 @@ NemoChonkCuda::~NemoChonkCuda() {
     }
     if (host_tier) {
         (void)cudaDeviceSynchronize();
-        for (int k = host_tier->chunks() - 1; k >= 0; --k) {
-            if (char * m = host_tier->release_chunk_noexcept(k)) free_host_tier_chunk(k, m);
-        }
+        host_tier_release_all_noexcept(*host_tier, host_tier_chunks);
     }
     // Destroy all CUDA resources while owner_dev is still active (member dtors run after dev_guard unwinds).
     sw_cache.release();
@@ -317,6 +358,7 @@ NemoChonkCuda::~NemoChonkCuda() {
     cpu_out_up = CopyFence{};
     graph_pos_up = CopyFence{};
     sync_ev.reset();
+    cpu_x_ev.reset();
     route_ev.reset();
     d2h_stream.reset();
     miss_stream.reset();
@@ -538,11 +580,12 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
     auto a8_share_mask = [](const std::vector<std::vector<char>> & keys) -> uint8_t {
         uint8_t best = 0u;
         int best_cnt = 1;
-        for (size_t i = 0; i < keys.size(); ++i) {
+        const size_t n = std::min<size_t>(keys.size(), 8u);
+        for (size_t i = 0; i < n; ++i) {
             if (keys[i].empty()) continue;
             uint8_t mask = uint8_t(1u << i);
             int cnt = 1;
-            for (size_t j = i + 1; j < keys.size(); ++j)
+            for (size_t j = i + 1; j < n; ++j)
                 if (keys[j] == keys[i]) { mask |= uint8_t(1u << j); ++cnt; }
             if (cnt > best_cnt) { best_cnt = cnt; best = mask; }
         }

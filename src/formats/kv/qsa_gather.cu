@@ -1,6 +1,7 @@
 // QsaGather (qsa_select.cuh): selected K/V rows copied into one compact device buffer before QSA attention when part
 // of the K/V lives in host memory, the plain row gather and the indexer projection; split from qsa_select.cu (file size limit)
 #include "qsa_select.cuh"
+#include "qsa_gather_state.hpp"
 #include <cub/device/device_scan.cuh>
 #include <climits>
 #include <cstdio>
@@ -153,53 +154,38 @@ __global__ void gather_rows_list_k(const int * list, const unsigned * ctl, const
 // set keeps the old buffers until exit: a captured decode graph may still name them)
 static bool g_gather_scan = false;
 void qsa_gather_set_scan(bool on) { g_gather_scan = on; }
-struct QsaGather::Scratch {
-    int cells = 0, rows = 0; size_t row_k_bytes = 0, row_v_bytes = 0, temp_bytes = 0; bool scan = false;
-    int * flags = nullptr; int * map = nullptr; void * temp = nullptr; void * k = nullptr; void * v = nullptr; int32_t * pos = nullptr;
-    int * list = nullptr; unsigned * ctl = nullptr;  // O(selected) marking: flags hold epochs (never cleared), list / ctl the claims
-    std::vector<void *> retired; bool owned = false;
-    ~Scratch() { if (owned) { for (void * p : retired) cudaFree(p); for (void * p : {static_cast<void *>(flags), static_cast<void *>(map), temp, k, v,
-                                                    static_cast<void *>(pos), static_cast<void *>(list), static_cast<void *>(ctl)}) cudaFree(p); } }
-    void drop(void * p) { if (!p) return; if (owned) cudaFree(p); else retired.push_back(p); }
+struct QsaGather::Scratch : QsaScratchState {
+    ~Scratch() { if (owned) release_all([](void * p) { cudaFree(p); }); }
     // sizes are recorded only once every buffer exists: a failed allocation (out of memory) must not leave cells / rows
-    // claiming freed buffers (the next request failed "invalid dimensions" / illegal address)
+    // claiming freed buffers or strand partial allocations (the next request failed "invalid dimensions" / illegal address)
     void need(int max_cells, int max_rows, size_t k_rb, size_t v_rb, cudaStream_t stream) {
-        if ((row_k_bytes && k_rb != row_k_bytes) || (row_v_bytes && v_rb != row_v_bytes))
-            throw std::invalid_argument("QSA gather: shared buffers need one row size");
-        row_k_bytes = k_rb; row_v_bytes = v_rb;
-        if (max_cells > cells) {
-            if (stream) ck(cudaStreamSynchronize(stream));
-            drop(flags); drop(map); drop(temp); flags = map = nullptr; temp = nullptr; cells = 0; temp_bytes = 0;
-            size_t tb = 0;
-            ck(cudaMalloc(&flags, size_t(max_cells) * sizeof(int))); ck(cudaMalloc(&map, size_t(max_cells) * sizeof(int)));
-            if (scan) { ck(cub::DeviceScan::ExclusiveSum(nullptr, tb, flags, map, max_cells)); ck(cudaMalloc(&temp, tb)); }
-            else {
-                ck(cudaMemset(flags, 0, size_t(max_cells) * sizeof(int)));  // epoch 0: never a call's (gather_begin_k skips it)
-                if (!ctl) { ck(cudaMalloc(&ctl, 2 * sizeof(unsigned))); ck(cudaMemset(ctl, 0, 2 * sizeof(unsigned))); }
-            }
-            cells = max_cells; temp_bytes = tb;
-        }
-        if (max_rows > rows) {
-            if (stream) ck(cudaStreamSynchronize(stream));
-            drop(k); drop(v); drop(pos); drop(list); k = v = nullptr; pos = nullptr; list = nullptr; rows = 0;
-            ck(cudaMalloc(&k, size_t(max_rows) * row_k_bytes)); ck(cudaMalloc(&v, size_t(max_rows) * row_v_bytes));
-            ck(cudaMalloc(&pos, size_t(max_rows) * sizeof(int32_t)));
-            if (!scan) ck(cudaMalloc(&list, size_t(max_rows) * sizeof(int)));
-            rows = max_rows;
-        }
+        qsa_scratch_need(
+            *this, max_cells, max_rows, k_rb, v_rb,
+            [](size_t bytes) -> void * { void * p = nullptr; ck(cudaMalloc(&p, bytes)); return p; },
+            [](void * p, size_t bytes) { ck(cudaMemset(p, 0, bytes)); },
+            [](void * nf, void * nm, int n) -> size_t {
+                size_t tb = 0;
+                ck(cub::DeviceScan::ExclusiveSum(nullptr, tb, static_cast<int *>(nf), static_cast<int *>(nm), n));
+                return tb;
+            },
+            [stream] { if (stream) ck(cudaStreamSynchronize(stream)); },
+            [](void * p) { cudaFree(p); });
     }
 };
 static QsaGather::Scratch & shared_gather_scratch() { static QsaGather::Scratch g; return g; }
+int QsaGather::shared_rows() { return shared_gather_scratch().rows; }
+int QsaGather::scratch_rows() const { return sc_ ? sc_->rows : 0; }
+int QsaGather::scratch_cells() const { return sc_ ? sc_->cells : 0; }
+void QsaGather::reserve_scratch(int max_cells, int max_rows, cudaStream_t stream) {
+    if (sc_) sc_->need(max_cells, max_rows, row_k_bytes_, row_v_bytes_, stream);
+}
 size_t QsaGather::shrink_shared(int max_rows) {
     Scratch & g = shared_gather_scratch();
-    if (g.rows <= max_rows || !g.row_k_bytes) return 0;
-    const size_t freed = size_t(g.rows - max_rows) * (g.row_k_bytes + g.row_v_bytes + sizeof(int32_t) + (g.scan ? 0 : sizeof(int)));
-    ck(cudaDeviceSynchronize());  // every gather of the process reads these rows on its own stream
-    for (void * p : {g.k, g.v, static_cast<void *>(g.pos), static_cast<void *>(g.list)}) if (p) cudaFree(p);
-    for (void * p : g.retired) cudaFree(p);
-    g.retired.clear(); g.k = g.v = nullptr; g.pos = nullptr; g.list = nullptr; g.rows = 0;
-    g.need(g.cells, max_rows, g.row_k_bytes, g.row_v_bytes, nullptr);
-    return freed;
+    return qsa_scratch_shrink(
+        g, max_rows,
+        [] { ck(cudaDeviceSynchronize()); },  // every gather of the process reads these rows on its own stream
+        [](void * p) { cudaFree(p); },
+        [&g](int keep_cells, int rows, size_t k_rb, size_t v_rb) { g.need(keep_cells, rows, k_rb, v_rb, nullptr); });
 }
 
 QsaGather::QsaGather(int max_cells, size_t row_k_bytes, size_t row_v_bytes, int cache_rows, int max_rows, bool shared)
@@ -224,7 +210,7 @@ QsaGather::QsaGather(int max_cells, size_t row_k_bytes, size_t row_v_bytes, int 
 QsaGather::~QsaGather() { cudaFree(tag_); cudaFree(claim_); cudaFree(ck_); cudaFree(cv_); cudaFree(counters_); }
 const void * QsaGather::keys() const { return sc_->k; }
 const void * QsaGather::values() const { return sc_->v; }
-const int32_t * QsaGather::positions() const { return sc_->pos; }
+const int32_t * QsaGather::positions() const { return static_cast<const int32_t *>(sc_->pos); }
 void QsaGather::reset_cache(const void * keys, cudaStream_t stream) {
     if (!cache_rows_) return;
     ck(cudaMemsetAsync(tag_, 0xff, size_t(cache_rows_) * sizeof(int), stream));
@@ -248,22 +234,22 @@ void QsaGather::run(const int32_t * positions, const uint8_t * valid, int tokens
     cached_below_ = std::max(cached_below_, cached);
     if (g.scan) {
         ck(cudaMemsetAsync(g.flags, 0, size_t(cells) * sizeof(int), stream));
-        gather_mark_k<<<(items + 255) / 256, 256, 0, stream>>>(positions, valid, tokens, width, first_cells, g.flags, d_pos, d_pos_add);
-        size_t tb = g.temp_bytes; ck(cub::DeviceScan::ExclusiveSum(g.temp, tb, g.flags, g.map, cells, stream));
-        gather_rows_k<<<(int64_t(cells) * 32 + 255) / 256, 256, 0, stream>>>(g.flags, g.map, cells, static_cast<const uint4 *>(keys),
+        gather_mark_k<<<(items + 255) / 256, 256, 0, stream>>>(positions, valid, tokens, width, first_cells, static_cast<int *>(g.flags), d_pos, d_pos_add);
+        size_t tb = g.temp_bytes; ck(cub::DeviceScan::ExclusiveSum(g.temp, tb, static_cast<int *>(g.flags), static_cast<int *>(g.map), cells, stream));
+        gather_rows_k<<<(int64_t(cells) * 32 + 255) / 256, 256, 0, stream>>>(static_cast<const int *>(g.flags), static_cast<const int *>(g.map), cells, static_cast<const uint4 *>(keys),
             static_cast<const uint4 *>(values), static_cast<uint4 *>(g.k), static_cast<uint4 *>(g.v), krv, vrv, std::max(0, host_cells), cached ? cache_rows_ : 0,
             tag_, claim_, static_cast<const uint4 *>(ck_), static_cast<const uint4 *>(cv_), counters_);
     } else {
-        gather_begin_k<<<1, 1, 0, stream>>>(g.ctl);
+        gather_begin_k<<<1, 1, 0, stream>>>(static_cast<unsigned *>(g.ctl));
         gather_mark_list_k<<<(items + 255) / 256, 256, 0, stream>>>(positions, valid, tokens, width, first_cells,
-            reinterpret_cast<unsigned *>(g.flags), g.map, g.list, g.ctl, d_pos, d_pos_add);
-        gather_rows_list_k<<<(int64_t(items) * 32 + 255) / 256, 256, 0, stream>>>(g.list, g.ctl, static_cast<const uint4 *>(keys),
+            static_cast<unsigned *>(g.flags), static_cast<int *>(g.map), static_cast<int *>(g.list), static_cast<unsigned *>(g.ctl), d_pos, d_pos_add);
+        gather_rows_list_k<<<(int64_t(items) * 32 + 255) / 256, 256, 0, stream>>>(static_cast<const int *>(g.list), static_cast<const unsigned *>(g.ctl), static_cast<const uint4 *>(keys),
             static_cast<const uint4 *>(values), static_cast<uint4 *>(g.k), static_cast<uint4 *>(g.v), krv, vrv, std::max(0, host_cells), cached ? cache_rows_ : 0,
             tag_, claim_, static_cast<const uint4 *>(ck_), static_cast<const uint4 *>(cv_), counters_);
     }
-    if (cached) gather_fill_k<<<(int64_t(cache_rows_) * 32 + 255) / 256, 256, 0, stream>>>(g.map, cells, cache_rows_, tag_, claim_,
+    if (cached) gather_fill_k<<<(int64_t(cache_rows_) * 32 + 255) / 256, 256, 0, stream>>>(static_cast<const int *>(g.map), cells, cache_rows_, tag_, claim_,
         static_cast<const uint4 *>(g.k), static_cast<const uint4 *>(g.v), static_cast<uint4 *>(ck_), static_cast<uint4 *>(cv_), krv, vrv);
-    gather_remap_k<<<(items + 255) / 256, 256, 0, stream>>>(positions, valid, tokens, width, first_cells, g.map, g.pos, d_pos, d_pos_add);
+    gather_remap_k<<<(items + 255) / 256, 256, 0, stream>>>(positions, valid, tokens, width, first_cells, static_cast<const int *>(g.map), static_cast<int32_t *>(g.pos), d_pos, d_pos_add);
     ck(cudaPeekAtLastError());
 }
 QsaGather::Stats QsaGather::stats() const {

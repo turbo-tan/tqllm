@@ -1,5 +1,6 @@
 // Inkling-2-Mini small kernels (see inkling2_kernels.cuh). Correctness first: simple one-block-per-token shapes.
 #include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
+#include "common_kernels.cuh"
 #include "inkling2_kernels.cuh"
 #include "inkling2_kernels_dev.cuh"
 #include "inkling2_attention_body.cuh"
@@ -25,9 +26,11 @@ void rms_norm(const float * x, const float * w, float * y32, __nv_bfloat16 * y16
     rms_norm_k<<<n, 256, 0, s>>>(x, w, y32, y16, D, eps);
 }
 void to_bf16(const float * x, __nv_bfloat16 * y, size_t n, cudaStream_t s) {
-    if (n) to_bf16_k<<<grid_of(n), 256, 0, s>>>(x, y, n); }
+    tqllm_cuda::common::f32_to_bf16(x, y, int64_t(n), s);
+}
 void to_f32(const __nv_bfloat16 * x, float * y, size_t n, cudaStream_t s) {
-    if (n) to_f32_k<<<grid_of(n), 256, 0, s>>>(x, y, n); }
+    tqllm_cuda::common::bf16_to_f32(x, y, int64_t(n), s);
+}
 void embed(const __nv_bfloat16 * table, const int * ids, const float * w, float * y, int n, int D, float eps, cudaStream_t s) {
     if (n <= 0) return;
     embed_k<<<n, 256, 0, s>>>(table, ids, w, y, D, eps);

@@ -4,14 +4,18 @@
 
 #include "debug.hpp"
 #include "dequant.hpp"
+#include "fitq_v2.hpp"
 #include "auto_drafter.hpp"
 #include "device_caps.hpp"
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
 #include "expert_bank_plan.hpp"
+#include "host_pinned_chunk_cuda.hpp"
+#include "host_tier_attach.hpp"
 #include "host_tier_speeds.hpp"
 #include "os_file.hpp"
 #include "quant_kernels.cuh"
+#include "sized_slots_gguf.hpp"
 #include "stacked_experts.hpp"
 #include "tp_comm.hpp"
 
@@ -19,16 +23,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <thread>
 #include <tuple>
-#if defined(__linux__)
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
 
 namespace tqllm {
 namespace {
@@ -205,6 +204,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     make_stream(stream, "creating CUDA stream");
     make_stream(miss_stream, "creating expert miss CUDA stream");
     make_event(route_ev, "creating router CUDA event");
+    make_event(cpu_x_ev, "creating CPU-lane input CUDA event");
     make_event(pos_ev, "creating decode position CUDA event");
     if (tp) {
         cudaEvent_t ev = nullptr;
@@ -278,7 +278,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
                 ds41_dspark_gpu_experts_supported(sinfo), target_cpu_lane, avail_for_target);
         }
         dspark = std::make_unique<Ds41Dspark>(*dspark_file, std::move(dspark_cfg), cfg, embedding,
-                                              *kv_memory, reference_quant, s(), cpu_exp);
+                                              *kv_memory, reference_quant, s(), cpu_exp, &head.mat);
         dspark_file.reset();
     }
     setup_experts(g, expert_budget, keep_free);
@@ -290,6 +290,15 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     route_trace.open(debug_cstr("ds41_route_trace"),
                      {cfg.n_layer, cfg.n_experts, cfg.n_experts_used, lo, hi, cfg.hidden, cfg.ff_exp},
                      tp ? tp->rank() : -1);
+    cluster_route_trace_prefill = route_trace.prefill;
+    if (tp && tp->world() > 1) {
+        const int32_t mine_rt = cluster_route_trace_prefill ? 1 : 0;
+        std::vector<int32_t> all_rt(size_t(tp->world()), 0);
+        tp->ctl_all_gather(&mine_rt, all_rt.data(), sizeof mine_rt);
+        for (int32_t v : all_rt) {
+            if (v != 0) cluster_route_trace_prefill = true;
+        }
+    }
 }
 
 bool Ds41Cuda::drain_streams() noexcept {
@@ -297,11 +306,20 @@ bool Ds41Cuda::drain_streams() noexcept {
     const auto main = cudaStreamSynchronize(s());
     const auto side = mhc_stream ? cudaStreamSynchronize(mhc_stream.get()) : cudaSuccess;
     const auto miss = bank_miss_stream ? cudaStreamSynchronize(bank_miss_stream) : cudaSuccess;
+    const auto sh2d = (super_pf_work && super_pf_work->h2d_stream)
+                          ? cudaStreamSynchronize(super_pf_work->h2d_stream.get())
+                          : cudaSuccess;
+    const auto sd2h = (super_pf_work && super_pf_work->d2h_stream)
+                          ? cudaStreamSynchronize(super_pf_work->d2h_stream.get())
+                          : cudaSuccess;
     const bool drip = bank ? bank->quiesce_drip_noexcept() : true;
-    if (main == cudaSuccess && side == cudaSuccess && miss == cudaSuccess && drip) return true;
-    std::fprintf(stderr, "deepseek41: stream drain failed (main: %s, mHC: %s, miss: %s, drip: %s)\n",
+    if (main == cudaSuccess && side == cudaSuccess && miss == cudaSuccess &&
+        sh2d == cudaSuccess && sd2h == cudaSuccess && drip)
+        return true;
+    std::fprintf(stderr,
+                 "deepseek41: stream drain failed (main: %s, mHC: %s, miss: %s, super_h2d: %s, super_d2h: %s, drip: %s)\n",
                  cudaGetErrorString(main), cudaGetErrorString(side), cudaGetErrorString(miss),
-                 drip ? "ok" : "error");
+                 cudaGetErrorString(sh2d), cudaGetErrorString(sd2h), drip ? "ok" : "error");
     return false;
 }
 
@@ -327,136 +345,7 @@ Ds41Cuda::~Ds41Cuda() {
     }
     if (host_tier) {
         (void) cudaDeviceSynchronize();
-        for (int k = host_tier->chunks() - 1; k >= 0; --k) {
-            if (char *m = host_tier->release_chunk_noexcept(k)) free_host_tier_chunk(k, m);
-        }
-    }
-}
-
-namespace {
-
-void * ds41_mmap_host_chunk(size_t bytes, bool align_2m, size_t & mapped_bytes) noexcept {
-    mapped_bytes = 0;
-#if defined(__linux__)
-    constexpr size_t kThpAlign = size_t(2) << 20;
-    const long raw_ps = sysconf(_SC_PAGESIZE);
-    const size_t page_sz = (raw_ps > 0) ? size_t(raw_ps) : size_t(4096);
-    const size_t align = align_2m ? std::max(kThpAlign, page_sz) : page_sz;
-    if (bytes == 0 || bytes > std::numeric_limits<size_t>::max() - (2u * align)) return nullptr;
-    const size_t aligned_b = (bytes + align - 1u) & ~(align - 1u);
-    void * raw = mmap(nullptr, aligned_b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED) return nullptr;
-    if (!align_2m || (reinterpret_cast<uintptr_t>(raw) & (align - 1u)) == 0) {
-        mapped_bytes = aligned_b;
-        return raw;
-    }
-    (void) munmap(raw, aligned_b);
-    const size_t total = aligned_b + align;
-    raw = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED) return nullptr;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(raw);
-    const uintptr_t aligned = (base + align - 1u) & ~(align - 1u);
-    const size_t head = size_t(aligned - base);
-    const size_t tail = align - head;
-    if (head > 0) (void) munmap(raw, head);
-    if (tail > 0) (void) munmap(reinterpret_cast<void *>(aligned + aligned_b), tail);
-    mapped_bytes = aligned_b;
-    return reinterpret_cast<void *>(aligned);
-#else
-    (void) bytes;
-    (void) align_2m;
-    return nullptr;
-#endif
-}
-
-void ds41_munmap_host_chunk(void * ptr, size_t mapped_bytes) noexcept {
-#if defined(__linux__)
-    if (ptr && mapped_bytes > 0) (void) munmap(ptr, mapped_bytes);
-#else
-    (void) ptr;
-    (void) mapped_bytes;
-#endif
-}
-
-bool ds41_linux_thp_available() noexcept {
-#if defined(__linux__)
-    static const bool enabled = []() noexcept -> bool {
-        try {
-            std::ifstream f("/sys/kernel/mm/transparent_hugepage/enabled");
-            std::string s;
-            if (!f || !std::getline(f, s)) return false;
-            return s.find("[never]") == std::string::npos;
-        } catch (...) {
-            return false;
-        }
-    }();
-    return enabled;
-#else
-    return false;
-#endif
-}
-
-}  // namespace
-
-char * Ds41Cuda::alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp) noexcept {
-    if (chunk_idx < 0 || bytes == 0) return nullptr;
-    if (size_t(chunk_idx) >= host_tier_chunk_mmap_bytes.size()) {
-        try { host_tier_chunk_mmap_bytes.resize(size_t(chunk_idx) + 1u, 0u); } catch (...) { return nullptr; }
-    }
-    host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = 0u;
-#if defined(__linux__)
-    constexpr size_t kThpAlign = size_t(2) << 20;
-    bool want_thp = false;
-    if (allow_thp && ds41_linux_thp_available() && bytes >= kThpAlign && host_ram_bytes() > (size_t(32) << 30)) {
-        try {
-            const size_t min_avail = host_tier_plan.reserve_bytes + bytes + (size_t(12) << 30);
-            want_thp = host_available_ram_bytes() >= min_avail;
-        } catch (...) {
-            want_thp = false;
-        }
-    }
-    // Back Linux HostTier chunks with anonymous mmap + cudaHostRegister(cudaHostRegisterPortable) so
-    // multi-GPU processes never hit CUDA's cudaMallocHost UVA aperture limit and free_host_tier_chunk()
-    // returns physical RAM synchronously via munmap().
-    size_t mapped_b = 0;
-    if (void * p = ds41_mmap_host_chunk(bytes, want_thp, mapped_b); p && mapped_b > 0) {
-        if (want_thp) {
-            (void) madvise(p, mapped_b, MADV_HUGEPAGE);
-            auto * cp = static_cast<volatile char *>(p);
-            for (size_t off = 0; off < mapped_b; off += kThpAlign) cp[off] = 0;
-        }
-        if (cudaHostRegister(p, mapped_b, cudaHostRegisterPortable) == cudaSuccess) {
-            host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = mapped_b;
-            return static_cast<char *>(p);
-        }
-        (void) cudaGetLastError();
-        ds41_munmap_host_chunk(p, mapped_b);
-    }
-#else
-    (void) allow_thp;
-#endif
-    char * m = nullptr;
-    if (cudaMallocHost(reinterpret_cast<void **>(&m), bytes) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return nullptr;
-    }
-    return m;
-}
-
-void Ds41Cuda::free_host_tier_chunk(int chunk_idx, char * ptr) noexcept {
-    if (!ptr) return;
-    const size_t mapped_b =
-        (chunk_idx >= 0 && size_t(chunk_idx) < host_tier_chunk_mmap_bytes.size())
-            ? host_tier_chunk_mmap_bytes[size_t(chunk_idx)]
-            : 0u;
-    if (mapped_b > 0) {
-        host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = 0u;
-        (void) cudaHostUnregister(ptr);
-        (void) cudaGetLastError();
-        ds41_munmap_host_chunk(ptr, mapped_b);
-    } else {
-        (void) cudaFreeHost(ptr);
-        (void) cudaGetLastError();
+        host_tier_release_all_noexcept(*host_tier, host_tier_chunks);
     }
 }
 
@@ -498,17 +387,37 @@ const float *ds41_load_vec_f32(const GgufFile &g, const std::string &name, const
 }
 
 Ds41Matrix ds41_load_matrix(const GgufFile &g, const std::string &name, int groups, bool allow_tile_dense,
-                            const Upload &put, cudaStream_t stream, const char *err_prefix) {
+                            const Upload &put, cudaStream_t stream, const char *err_prefix,
+                            std::vector<char> *a8_key_out) {
     const auto &t = g.tensors.at(name);
     auto raw = g.read(t);
     const int cols = int(t.ne[0]);
     const int rows = int(elements(t) / size_t(cols));
     Ds41Matrix result;
+    if (a8_key_out) a8_key_out->clear();
     if (t.type == GGML_F32) {
         result.mat = {put(raw.data(), raw.size()), GGML_F32, rows, cols};
+    } else if (groups > 1 && gguf_is_fitq2_dense(t.type)) {
+        const auto *format = weight_format(t.type);
+        if (!format) throw std::runtime_error(std::string(err_prefix) + ": no CUDA weight format for " + name);
+        if ((rows % groups) != 0)
+            throw std::runtime_error(std::string(err_prefix) + ": grouped matrix rows not divisible by groups for " + name);
+        const int per_group = rows / groups;
+        if ((per_group % 128) != 0)
+            throw std::runtime_error(std::string(err_prefix) + ": FITQ2 grouped matrix slice rows must be 128-aligned for " + name);
+        result.groups.reserve(size_t(groups));
+        for (int group = 0; group < groups; ++group) {
+            auto part_raw = fitq::slice_fitq2_dense_rows(raw, uint32_t(group * per_group), uint32_t(per_group));
+            Mat part = format->load(part_raw, per_group, cols, put, stream);
+            if (!part.fmt || part.fmt->basis() != Basis::Plain)
+                throw std::runtime_error(std::string(err_prefix) + ": unsupported CUDA weight layout for " + name);
+            result.groups.push_back(part);
+        }
+        return result;
     } else {
         const auto *format = weight_format(t.type);
         if (!format) throw std::runtime_error(std::string(err_prefix) + ": no CUDA weight format for " + name);
+        if (a8_key_out && groups == 1 && format->has_a8()) *a8_key_out = format->a8_input_key(raw.data(), raw.size());
         result.mat = format->load(raw, rows, cols, put, stream);
         if (!result.mat.fmt || result.mat.fmt->basis() != Basis::Plain)
             throw std::runtime_error(std::string(err_prefix) + ": unsupported CUDA weight layout for " + name);
@@ -646,10 +555,13 @@ void Ds41Cuda::load_weights(const GgufFile &g) {
         w.router = matrix(p + "ffn_gate_inp.weight");
         w.router_bias = vector(p + "exp_probs_b.bias");
         if (cfg.n_expert_shared) {
-            w.shared_gate = matrix(p + "ffn_gate_shexp.weight");
-            w.shared_up = matrix(p + "ffn_up_shexp.weight");
+            std::vector<char> sg_key, su_key;
+            w.shared_gate = ds41_load_matrix(g, p + "ffn_gate_shexp.weight", 1, true, put, s(), "deepseek41", &sg_key);
+            w.shared_up = ds41_load_matrix(g, p + "ffn_up_shexp.weight", 1, true, put, s(), "deepseek41", &su_key);
             w.shared_down = matrix(p + "ffn_down_shexp.weight");
             ds41_warm_pair(w.shared_gate.mat, w.shared_up.mat);
+            shared_gate_a8_key.push_back(std::move(sg_key));
+            shared_up_a8_key.push_back(std::move(su_key));
         }
     }
 }
@@ -660,14 +572,22 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         std::shared_ptr<os::ReadFile> raw_file;
         std::function<std::vector<char>(uint64_t)> make_slice;
         std::function<void(uint64_t, char *, size_t, bool)> read_slice_body;
+        std::function<void(uint64_t, int, int, char *, size_t, bool)> read_slice_part;
+        std::function<void(uint64_t, int, int, char *, size_t, char *, size_t, bool)> read_pair_slice_part;
         std::string name;
         uint32_t type = 0;
         const WeightFormat *wf = nullptr;
         int rows = 0, cols = 0;
         size_t stride = 0, aux_stride = 0, raw_bytes = 0, dst_off = 0;
         int tile_bpb = 0;
+        std::shared_ptr<const std::vector<uint8_t>> slice_layouts;
+        bool direct_slice_ok(bool tiled) const noexcept { return !aux_stride && !(tiled && tile_bpb > 0); }
     };
     std::vector<size_t> slot_bytes(local.size());
+    std::vector<const WeightFormat *> exp_fmts(local.size(), nullptr);
+    moe_a8_in_desc.assign(local.size(), Mat{});
+    a8_exp_fmt = nullptr;
+    const auto put_a8 = [this](const void *data, size_t bytes) { return upload(data, bytes); };
     std::map<std::string, const MappedGguf *> shard;
     std::map<std::string, std::shared_ptr<os::ReadFile>> shard_files;
     auto projs = std::make_shared<std::vector<std::array<ExpertProj, 3>>>(local.size());
@@ -697,10 +617,32 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
                                          " (GGML type " + std::to_string(t.type) +
                                          "; routed experts require a supported quantized expert format or an all-F32 layer)");
             const int cols = int(t.ne[0]), rows = int(t.ne[1]);
+            if (p == 0 && wf->has_expert_a8()) {
+                exp_fmts[size_t(ll)] = wf;
+                if (!a8_exp_fmt) a8_exp_fmt = wf;
+                if (const auto it = g.kv.find("tqllm.a8." + prefix + "gate_input");
+                    it != g.kv.end() && !it->second.str.empty()) {
+                    const std::vector<char> desc_raw(it->second.str.begin(), it->second.str.end());
+                    moe_a8_in_desc[size_t(ll)] = wf->load_a8_input(desc_raw, cfg.hidden, put_a8, s());
+                    if (cfg.n_expert_shared && size_t(ll) < shared_gate_a8_key.size() &&
+                        !shared_gate_a8_key[size_t(ll)].empty() &&
+                        shared_gate_a8_key[size_t(ll)] == shared_up_a8_key[size_t(ll)] &&
+                        wf->a8_input_key(desc_raw.data(), desc_raw.size()) == shared_gate_a8_key[size_t(ll)])
+                        local[size_t(ll)].shared_gu_uses_moe_a8 = true;
+                }
+            }
             const auto wkey = std::make_tuple(wf, rows, cols, st);
             if (std::find(warmed.begin(), warmed.end(), wkey) == warmed.end()) {
                 wf->warm_expert_bank(rows, cols, st);
                 warmed.push_back(wkey);
+            }
+            if (t.slot_bytes) {
+                if (!t.slice_layouts || !t.read_slice_body)
+                    throw std::runtime_error("deepseek41: " + tname + " has padded expert slots without a slot reader");
+                for (size_t e = 0; e < t.slice_layouts->size(); ++e)
+                    if (!wf->expert_layout_supported((*t.slice_layouts)[e]))
+                        throw std::runtime_error("deepseek41: expert " + std::to_string(e) + " of " + tname +
+                                                 " has unsupported layout " + std::to_string(unsigned((*t.slice_layouts)[e])));
             }
             const int mmq_id = wf->gemm_f32_id() >= 0 ? wf->gemm_f32_id() : wf->expert_kernel_id();
             if (mmq_id >= 0 && tqllm_cuda::mmq_supports(mmq_id, cols)) any_mmq = true;
@@ -711,9 +653,13 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             std::shared_ptr<os::ReadFile> raw_file;
             std::function<std::vector<char>(uint64_t)> make_slice;
             std::function<void(uint64_t, char *, size_t, bool)> read_slice_body;
+            std::function<void(uint64_t, int, int, char *, size_t, bool)> read_slice_part;
+            std::function<void(uint64_t, int, int, char *, size_t, char *, size_t, bool)> read_pair_slice_part;
             if (t.make_slice) {
                 make_slice = t.make_slice;
                 read_slice_body = t.read_slice_body;
+                read_slice_part = t.read_slice_part;
+                read_pair_slice_part = t.read_pair_slice_part;
             } else {
                 const auto &path = t.file.empty() ? g.path : t.file;
                 auto &m = shard[path];
@@ -737,12 +683,44 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             const size_t dst_off = slot_bytes[size_t(ll)];
             (*projs)[size_t(ll)][size_t(p)] = {
                 mapping, std::move(raw_file), std::move(make_slice), std::move(read_slice_body),
-                tname, t.type, wf, rows, cols, st, ax, raw_b, dst_off, bpb};
+                std::move(read_slice_part), std::move(read_pair_slice_part),
+                tname, t.type, wf, rows, cols, st, ax, raw_b, dst_off, bpb, t.slice_layouts};
             slot_bytes[size_t(ll)] += st + ax;
         }
     }
+    shared_gate_a8_key.clear(); shared_gate_a8_key.shrink_to_fit();
+    shared_up_a8_key.clear(); shared_up_a8_key.shrink_to_fit();
+    finalize_a8_workspaces(exp_fmts);
     const size_t slot_total = std::accumulate(slot_bytes.begin(), slot_bytes.end(), size_t(0));
-    if (!slot_total) return;
+    const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
+    const int world_ranks = std::max(local_ranks, tp ? tp->world() : 1);
+    const bool sync_local_tier = (tp && local_ranks > 1 && local_ranks == world_ranks);
+    if (!slot_total && !sync_local_tier) return;
+    if (!slot_total) {
+        struct TierShareMsg { uint64_t deficit, extra_host; };
+        const TierShareMsg msg{0u, engram.cache_bytes() + ((dspark && dspark->cpu_experts_enabled()) ? dspark->cpu_experts_bytes() : 0u)};
+        std::vector<TierShareMsg> all(static_cast<size_t>(local_ranks));
+        tp->ctl_all_gather(&msg, all.data(), sizeof msg);
+        return;
+    }
+    layer_sized.assign(local.size(), nullptr);
+    layer_banks.assign(local.size(), {});
+    bool any_layer_sized = false;
+    for (size_t ll = 0; ll < local.size(); ++ll) {
+        if (!slot_bytes[ll]) continue;
+        const auto &pr = (*projs)[ll];
+        layer_banks[ll].slot = slot_bytes[ll];
+        if (!pr[0].aux_stride && !pr[1].aux_stride && !pr[2].aux_stride) {
+            layer_sized[ll] = build_gguf_sized_slots(
+                {&g.tensors.at(pr[0].name), &g.tensors.at(pr[1].name), &g.tensors.at(pr[2].name)},
+                {pr[0].stride, pr[1].stride, pr[2].stride},
+                cfg.n_experts, cfg.n_experts_used);
+            if (layer_sized[ll]) {
+                layer_banks[ll].sized = layer_sized[ll];
+                any_layer_sized = true;
+            }
+        }
+    }
     // Warm MMQ runtime state before measuring free VRAM so its module allocations do not eat into keep_free.
     if (any_mmq) tqllm_cuda::mmq_warm();
     // Both first builds and rebuilds charge packed bytes only; leave their physical tails outside the slot plan.
@@ -752,25 +730,33 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     // chunks attach lazily via fit_host_tier() after --fit settles (never during OOM retries), while we
     // reserve the estimated CUDA host-mapping page-table VRAM upfront in `padding` so --fit stays exact.
     if (slot_total < (size_t(1) << 20)) tier_ok = false;
-    size_t max_slot_b = 0, total_all_experts_b = 0;
-    for (size_t sb : slot_bytes) {
+    size_t max_slot_b = 0, total_all_experts_b = 0, min_bank = 0;
+    for (size_t ll = 0; ll < slot_bytes.size(); ++ll) {
+        const size_t sb = slot_bytes[ll];
         if (!sb) continue;
         max_slot_b = std::max(max_slot_b, sb);
-        total_all_experts_b += sb * size_t(cfg.n_experts);
+        total_all_experts_b += layer_banks[ll].at(cfg.n_experts);
+        min_bank += layer_banks[ll].at(cfg.n_experts_used);
     }
     size_t model_all_experts_b = 0;
     for (int l = 0; l < cfg.n_layer; ++l) {
         if (use_float_expert_layer(g, l, reference_quant)) continue;
         const std::string prefix = "blk." + std::to_string(l) + ".";
+        std::array<const GgufTensor *, 3> ts{nullptr, nullptr, nullptr};
+        std::array<uint64_t, 3> ub{0u, 0u, 0u};
         size_t lb = 0;
         for (int p = 0; p < 3; ++p) {
             const auto it = g.tensors.find(prefix + kGlmExpertProjection[p]);
             if (it == g.tensors.end()) { lb = 0; break; }
             const size_t b = bank_slot_bytes(it->second);
             if (!b) { lb = 0; break; }
+            ts[size_t(p)] = &it->second;
+            ub[size_t(p)] = uint64_t(b);
             lb += b;
         }
-        model_all_experts_b += lb * size_t(cfg.n_experts);
+        if (!lb) continue;
+        const auto sz = build_gguf_sized_slots(ts, ub, cfg.n_experts, cfg.n_experts_used);
+        model_all_experts_b += sz ? sz->bytes(cfg.n_experts) : (lb * size_t(cfg.n_experts));
     }
     int coherent = 0, integrated = 0;
     {
@@ -803,35 +789,57 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         decode_keep_free = std::max(decode_keep_free, keep_free);
     }
     // Check per-size-class blocks inside one elastic chunk so no active layer class is ever empty.
-    std::vector<int> class_per_chunk(local.size(), 0);
+    const double tier_class_ratio = any_layer_sized ? 1.05 : 1.0;
+    HostExpertTier::ChunkPack tier_pack{};
     if (tier_ok) {
-        class_per_chunk = HostExpertTier::class_blocks_for(slot_bytes, kDs41HostTierChunk);
+        tier_pack = HostExpertTier::pack_chunk(
+            slot_bytes, kDs41HostTierChunk, 0, {}, tier_class_ratio, 0, layer_sized);
         for (size_t ll = 0; ll < local.size(); ++ll) {
-            if (slot_bytes[ll] && class_per_chunk[ll] <= 0) { tier_ok = false; break; }
+            if (slot_bytes[ll] && tier_pack.per_layer[ll] <= 0) { tier_ok = false; break; }
         }
     }
     const size_t free_pre = device_free_bytes();
     const bool likely_partial = free_pre < total_all_experts_b + keep_free + padding;
-    const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
-    const int world_ranks = std::max(local_ranks, tp ? tp->world() : 1);
-    const size_t min_bank = slot_total * size_t(cfg.n_experts_used);
     host_tier_plan = Ds41HostTierPlan{};
     host_tier_min_blocks = size_t(std::max(cfg.n_experts_used * int(local.size()), 256));
     host_tier_total_experts_b = total_all_experts_b;
     host_tier_model_experts_b = model_all_experts_b;
     host_tier_model_total_b = size_t(ds41_gguf_tensor_bytes(g));
-    if (!coherent && tier_ok && likely_partial && max_slot_b > 0) {
+    const bool tier_cand = !coherent && tier_ok && likely_partial && max_slot_b > 0;
+    const size_t my_extra_host =
+        engram.cache_bytes() + ((dspark && dspark->cpu_experts_enabled()) ? dspark->cpu_experts_bytes() : 0u);
+    const auto est_vram = tier_cand ? ds41_choose_expert_budget(free_pre, keep_free, padding, min_bank, budget)
+                                    : Ds41BudgetDecision{};
+    const size_t est_vram_b = (tier_cand && est_vram.fits) ? est_vram.budget : 0u;
+    const size_t my_def_b = (tier_cand && total_all_experts_b > est_vram_b) ? (total_all_experts_b - est_vram_b) : 0u;
+    size_t sum_def_b = 0u, sum_extra_host = my_extra_host;
+    if (sync_local_tier) {
+        struct TierShareMsg { uint64_t deficit, extra_host; };
+        const TierShareMsg msg{uint64_t(my_def_b), uint64_t(my_extra_host)};
+        std::vector<TierShareMsg> all(static_cast<size_t>(local_ranks));
+        tp->ctl_all_gather(&msg, all.data(), sizeof msg);
+        sum_extra_host = 0u;
+        for (const auto & r : all) {
+            sum_def_b += size_t(r.deficit);
+            sum_extra_host += size_t(r.extra_host);
+        }
+    }
+    if (tier_cand) {
         const size_t min_bytes = host_tier_min_blocks * max_slot_b;
         const auto env = ds41_parse_host_tier_env(std::getenv("TQLLM_HOST_TIER"));
-        const size_t extra_host_reserved =
-            engram.cache_bytes() + ((dspark && dspark->cpu_experts_enabled()) ? dspark->cpu_experts_bytes() : 0);
         const bool model_exceeds_ram =
             host_ram_bytes() > 0 && std::max(model_all_experts_b, host_tier_model_total_b) > host_ram_bytes();
-        const auto est_vram = ds41_choose_expert_budget(free_pre, keep_free, padding, min_bank, budget);
-        const size_t est_vram_b = est_vram.fits ? est_vram.budget : 0;
         double rank_tier_weight = 0.0, total_tier_weight = 0.0;
-        ds41_host_tier_deficit_weights(total_all_experts_b, model_all_experts_b, est_vram_b, local_ranks,
-                                       rank_tier_weight, total_tier_weight);
+        size_t extra_host_reserved = my_extra_host;
+        if (sync_local_tier && sum_def_b > 0 && my_def_b > 0) {
+            rank_tier_weight = double(my_def_b);
+            total_tier_weight = double(sum_def_b);
+            const double share = std::clamp(rank_tier_weight / total_tier_weight, 0.0, 1.0);
+            extra_host_reserved = size_t(double(sum_extra_host) * share);
+        } else {
+            ds41_host_tier_deficit_weights(total_all_experts_b, model_all_experts_b, est_vram_b, local_ranks,
+                                           rank_tier_weight, total_tier_weight);
+        }
         host_tier_plan = ds41_plan_host_tier(
             initial_host_avail, host_ram_bytes(), total_all_experts_b, model_all_experts_b,
             local_ranks, world_ranks, min_bytes, env, is_wsl(), rank_tier_weight, total_tier_weight,
@@ -870,7 +878,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         for (int l = lo; l < hi; ++l)
             if (slot_bytes[size_t(l - lo)] > 0) spread[size_t(l - lo)] = weights[size_t(l)];
     }
-    const auto plan = expert_layer_slots(budget, slot_bytes, spread, cfg.n_experts_used, cfg.n_experts);
+    const auto plan = expert_layer_slots(budget, layer_banks, spread, cfg.n_experts_used, cfg.n_experts);
     // Only charge lazy/unallocated VRAM in expert_bytes (cpu_lane_vram_b is allocated below before returning).
     expert_bytes = plan.bytes + padding + host_tier_plan.vram_overhead;
     host_tier_vram_bank_b = plan.bytes;
@@ -894,9 +902,23 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         model_all_experts_b, host_tier_model_total_b, host_ram_bytes());
     const MixedExpertCache::Source source = [projs, bypass_loader_cache](int l, int expert) {
         std::array<ExpertPayload, 3> out{};
+        const auto &lp = (*projs)[size_t(l)];
         for (int p = 0; p < 3; ++p) {
-            const auto &src = (*projs)[size_t(l)][size_t(p)];
-            if (src.make_slice) {
+            if (p == 0 && lp[0].read_pair_slice_part && lp[0].direct_slice_ok(false) && lp[1].direct_slice_ok(false)) {
+                auto b0 = std::make_shared<std::vector<char>>(lp[0].stride);
+                auto b1 = std::make_shared<std::vector<char>>(lp[1].stride);
+                lp[0].read_pair_slice_part(uint64_t(expert), 0, 1, b0->data(), b0->size(), b1->data(), b1->size(), false);
+                out[0] = {lp[0].type, {b0->data(), b0->size()}, std::move(b0)};
+                out[1] = {lp[1].type, {b1->data(), b1->size()}, std::move(b1)};
+                ++p;
+                continue;
+            }
+            const auto &src = lp[size_t(p)];
+            if (src.slice_layouts) {
+                auto buf = std::make_shared<std::vector<char>>(src.stride);
+                src.read_slice_body(uint64_t(expert), buf->data(), buf->size(), false);
+                out[size_t(p)] = {src.type, {buf->data(), buf->size()}, std::move(buf)};
+            } else if (src.make_slice) {
                 auto buf = std::make_shared<std::vector<char>>(src.make_slice(uint64_t(expert)));
                 out[size_t(p)] = {src.type, {buf->data(), buf->size()}, std::move(buf)};
             } else {
@@ -915,33 +937,43 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         return out;
     };
     bank = std::make_unique<MixedExpertCache>(int(local.size()), cfg.n_experts, cfg.hidden, cfg.ff_exp, max_slots, budget, source, s());
+    // tier_lag = 1 recycles completed HostTier blocks on the next layer deterministically without starving
+    // safe_free_blocks() across short prefill/verify passes (default lag = layers keeps blocks pinned for a full pass).
+    bank->set_deterministic(true, /*tier_lag=*/1u);
     auto caps = plan.slots;
     for (int &cap : caps) cap = std::max(cap, 1);
     bank->set_layer_slots(caps);
+    for (size_t ll = 0; ll < local.size(); ++ll) {
+        for (int p = 0; p < 3; ++p)
+            if (const auto &lay = (*projs)[ll][size_t(p)].slice_layouts) bank->set_expert_layouts(int(ll), p, lay);
+        if (layer_sized[ll]) bank->set_sized_slots(int(ll), layer_sized[ll]);
+    }
     bank_miss_stream = bank->set_miss_stream(miss_stream.get());
     const size_t min_class_blocks = size_t(std::max(32, 4 * cfg.n_experts_used));
     bool use_deficit_class_weights = false;
+    int tier_cap_chunks = 0;
     if (tier_ok && host_tier_plan.elastic_chunks > 0) {
-        const auto weighted_per_chunk = HostExpertTier::class_blocks_for(
-            layer_slot_bytes, host_tier_plan.chunk_bytes, cfg.n_experts, plan.slots);
+        const int cap_ch = any_layer_sized ? host_tier_plan.elastic_chunks : 0;
+        const auto wp = HostExpertTier::pack_chunk(
+            layer_slot_bytes, host_tier_plan.chunk_bytes, cfg.n_experts, plan.slots,
+            tier_class_ratio, cap_ch, layer_sized);
         bool ok = true;
         for (size_t ll = 0; ll < local.size(); ++ll) {
-            if (layer_slot_bytes[ll] && weighted_per_chunk[ll] <= 0) { ok = false; break; }
+            if (layer_slot_bytes[ll] && wp.per_layer[ll] <= 0) { ok = false; break; }
         }
-        if (ok) {
-            class_per_chunk = weighted_per_chunk;
-            use_deficit_class_weights = true;
+        if (ok) { tier_pack = wp; use_deficit_class_weights = true; tier_cap_chunks = cap_ch; }
+        else if (host_tier_plan.chunk_bytes != kDs41HostTierChunk) {
+            tier_pack = HostExpertTier::pack_chunk(layer_slot_bytes, host_tier_plan.chunk_bytes, 0, {}, tier_class_ratio, 0, layer_sized);
         }
     }
-    const size_t total_blocks_per_chunk = tier_ok ? size_t(HostExpertTier::blocks_for(
-        layer_slot_bytes, host_tier_plan.chunk_bytes,
-        use_deficit_class_weights ? cfg.n_experts : 0,
-        use_deficit_class_weights ? plan.slots : std::vector<int>{})) : 0;
     host_tier_min_viable_chunks = tier_ok
-        ? ds41_host_tier_min_chunks(host_tier_min_blocks, total_blocks_per_chunk, layer_slot_bytes, class_per_chunk, min_class_blocks)
+        ? host_tier_min_chunks_for_classes(host_tier_min_blocks, size_t(tier_pack.total_blocks),
+                                           tier_pack.per_class, tier_pack.class_expert_counts, min_class_blocks)
         : std::numeric_limits<int>::max();
     const bool will_create_host_tier =
         any_partial && host_tier_plan.elastic_chunks >= host_tier_min_viable_chunks && host_tier_plan.elastic_chunks > 0;
+    if (will_create_host_tier && any_layer_sized)
+        for (size_t ll = 0; ll < local.size(); ++ll) if (layer_sized[ll]) bank->set_compact_host_blocks(int(ll), true);
     const int cpu_threads = HostTierCpuExec::default_threads();
     auto make_cpu_desc = [&](size_t ll) {
         const auto &pr = (*projs)[ll];
@@ -953,6 +985,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         d.piece[2] = pr[1].stride; d.piece[3] = pr[1].aux_stride;
         d.piece[4] = pr[2].stride; d.piece[5] = pr[2].aux_stride;
         d.swiglu_limit = cfg.swiglu_clamp_exp[size_t(lo) + ll];
+        if (will_create_host_tier && layer_sized[ll]) d.compact_sized = layer_sized[ll];
         return d;
     };
     // Keep bank rows untiled when CPU-lane supports local layers and VRAM/RAM pressure warrants co-execution
@@ -996,18 +1029,56 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     bank->set_loader_drip(true);
     bank->set_adaptive_heat(true);
     if (will_create_host_tier) {
-        // Scale reader threads up to 12 per rank (bounded by hardware threads / local_ranks) so O_DIRECT
-        // 3-projection fan-out saturates NVMe queue depth across 16-expert prefill waves.
-        const int readers = std::max(1, std::min(12, int(std::max(1u, std::thread::hardware_concurrency()) / size_t(local_ranks))));
-        auto load_part_fn = [projs, tiled = tiled_experts,
-                             discard = host_tier_discard_pages](int l, int expert, int p, char *dst) {
+        const bool direct_io_ok = ds41_os_direct_io_supported();
+        bool has_slice_part = false;
+        if (direct_io_ok) {
+            for (size_t ll = 0; ll < local.size() && !has_slice_part; ++ll) {
+                if (!layer_slot_bytes[ll]) continue;
+                for (int p = 0; p < 3; ++p) {
+                    const auto &pr = (*projs)[ll][size_t(p)];
+                    if ((pr.read_slice_part || pr.read_pair_slice_part) && pr.direct_slice_ok(tiled_experts)) {
+                        has_slice_part = true;
+                        break;
+                    }
+                }
+            }
+        }
+        const Ds41HostTierPartPlan part_plan = ds41_host_tier_part_plan(
+            int(std::thread::hardware_concurrency()), local_ranks, direct_io_ok, has_slice_part);
+        auto sized_copy = std::make_shared<std::vector<std::shared_ptr<const SizedSlots>>>(layer_sized);
+        auto load_part_fn = [projs, sized_copy, tiled = tiled_experts, per_proj_parts = part_plan.per_proj_parts,
+                             discard = host_tier_discard_pages](int l, int expert, int part_idx, char *dst) {
             thread_local std::vector<char> scratch, slice_buf;
             const bool drop_pages = discard && discard->load(std::memory_order_relaxed);
-            const auto &pr = (*projs)[size_t(l)][size_t(p)];
-            char *dst_p = dst + pr.dst_off;
-            char *dst_aux = pr.aux_stride ? (dst_p + pr.stride) : nullptr;
-            if (pr.read_slice_body && !pr.aux_stride && !(tiled && pr.tile_bpb > 0)) {
-                pr.read_slice_body(uint64_t(expert), dst_p, pr.stride, drop_pages);
+            const auto &lp = (*projs)[size_t(l)];
+            const int gu_parts = 2 * per_proj_parts;
+            if (part_idx < gu_parts && lp[0].read_pair_slice_part &&
+                lp[0].direct_slice_ok(tiled) && lp[1].direct_slice_ok(tiled)) {
+                size_t off0 = 0, b0 = 0, off1 = 0, b1 = 0;
+                const SizedSlots * sz = (*sized_copy)[size_t(l)].get();
+                sized_slot_compact_plane(sz, expert, 0, lp[0].dst_off, lp[0].stride, off0, b0);
+                sized_slot_compact_plane(sz, expert, 1, lp[1].dst_off, lp[1].stride, off1, b1);
+                lp[0].read_pair_slice_part(uint64_t(expert), part_idx, gu_parts,
+                                           dst + off0, b0, dst + off1, b1, drop_pages);
+                return;
+            }
+            const int p = part_idx / per_proj_parts;
+            const int slice_idx = part_idx % per_proj_parts;
+            const auto &pr = lp[size_t(p)];
+            size_t dst_off = 0, dst_b = 0;
+            sized_slot_compact_plane((*sized_copy)[size_t(l)].get(), expert, p,
+                                     pr.dst_off, pr.stride, dst_off, dst_b);
+            char *dst_p = dst + dst_off;
+            char *dst_aux = pr.aux_stride ? (dst_p + dst_b) : nullptr;
+            const bool direct_ok = pr.direct_slice_ok(tiled);
+            if (direct_ok && pr.read_slice_part) {
+                pr.read_slice_part(uint64_t(expert), slice_idx, per_proj_parts, dst_p, dst_b, drop_pages);
+                return;
+            }
+            // Projections without direct multi-part slicing load once on slice_idx == 0; extra stripe slots are no-ops.
+            if (slice_idx > 0) return;
+            if (direct_ok && pr.read_slice_body) {
+                pr.read_slice_body(uint64_t(expert), dst_p, dst_b, drop_pages);
                 return;
             }
             GgufBytes raw{};
@@ -1031,27 +1102,28 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             if (!raw.data) raw = pr.map->expert(pr.name, uint64_t(expert));
             Mat m{};
             if (tiled && pr.tile_bpb > 0) {
-                if (scratch.size() < pr.stride) scratch.resize(pr.stride);
-                if (!pr.wf->load_into(raw.data, raw.size, pr.rows, pr.cols, scratch.data(), pr.stride, dst_aux, pr.aux_stride, m))
+                if (scratch.size() < dst_b) scratch.resize(dst_b);
+                if (!pr.wf->load_into(raw.data, raw.size, pr.rows, pr.cols, scratch.data(), dst_b, dst_aux, pr.aux_stride, m))
                     throw std::logic_error("deepseek41: host tier load_into refused " + pr.name);
                 tqllm_cuda::tile_expert_rows(scratch.data(), dst_p, pr.rows, pr.cols, pr.tile_bpb);
             } else {
-                if (!pr.wf->load_into(raw.data, raw.size, pr.rows, pr.cols, dst_p, pr.stride, dst_aux, pr.aux_stride, m))
+                if (!pr.wf->load_into(raw.data, raw.size, pr.rows, pr.cols, dst_p, dst_b, dst_aux, pr.aux_stride, m))
                     throw std::logic_error("deepseek41: host tier load_into refused " + pr.name);
             }
             if (drop_pages && !used_direct && pr.map) (void) pr.map->discard_pages(raw);
         };
-        auto load_fn = [load_part_fn](int l, int expert, char *dst) {
-            for (int p = 0; p < 3; ++p) load_part_fn(l, expert, p, dst);
+        auto load_fn = [load_part_fn, n_parts = part_plan.n_parts](int l, int expert, char *dst) {
+            for (int pt = 0; pt < n_parts; ++pt) load_part_fn(l, expert, pt, dst);
         };
-        layer_tier_per_chunk = std::move(class_per_chunk);
+        layer_tier_per_chunk = std::move(tier_pack.per_layer);
         host_tier = std::make_unique<HostExpertTier>(
             int(local.size()), cfg.n_experts, layer_slot_bytes,
-            nullptr, 0, std::move(load_fn), readers,
+            nullptr, 0, std::move(load_fn), part_plan.readers,
             host_tier_plan.chunk_bytes, host_tier_plan.elastic_chunks,
             use_deficit_class_weights ? cfg.n_experts : 0,
-            use_deficit_class_weights ? plan.slots : std::vector<int>{});
-        host_tier->set_part_loader(3, std::move(load_part_fn));
+            use_deficit_class_weights ? plan.slots : std::vector<int>{},
+            tier_class_ratio, tier_cap_chunks, layer_sized);
+        host_tier->set_part_loader(part_plan.n_parts, std::move(load_part_fn));
         host_tier_target_chunks = host_tier->chunks();
         if (host_ram_bytes() > 0 && std::max(model_all_experts_b, host_tier_model_total_b) > host_ram_bytes()) {
             // Reclaim clean GGUF page cache populated during load_weights() across all shards before any rank
@@ -1114,6 +1186,30 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
                  lo, hi - 1, max_slots, cfg.n_experts, double(plan.bytes) / (size_t(1) << 30));
 }
 
+void Ds41Cuda::finalize_a8_workspaces(const std::vector<const WeightFormat *> &exp_fmts) {
+    const int H = cfg.hidden, F = cfg.ff_exp, K = cfg.n_experts_used;
+    const int max_n = std::max(chunk, kDs41VerifyMax);
+    const A8ExpertRoutes r_flat{nullptr, nullptr, nullptr, max_n, K};
+    for (size_t ll = 0; ll < local.size() && ll < exp_fmts.size(); ++ll) {
+        const WeightFormat *wf = exp_fmts[ll];
+        if (!wf || !wf->has_expert_a8()) continue;
+        if (ll < moe_a8_in_desc.size() && moe_a8_in_desc[ll].meta) {
+            a8_shared_act_bytes = std::max(a8_shared_act_bytes, wf->a8_act_bytes(H, max_n));
+        }
+        const auto need = a8_expert_ws_need(wf, wf, H, F, r_flat, /*paired=*/true);
+        a8_exp_act_ws_bytes = std::max(a8_exp_act_ws_bytes, need.act);
+        a8_exp_extra_ws_bytes = std::max(a8_exp_extra_ws_bytes, need.extra);
+    }
+    // Dense A8 and routed expert A8 run sequentially on stream s(): unify into one buffer
+    // [a8_exp_extra_ws | a8_exp_act_ws] aliased with a8_dense_ws.
+    const size_t exp_act_off = (a8_exp_extra_ws_bytes + 15u) & ~size_t(15u);
+    a8_dense_ws_bytes = std::max(a8_dense_ws_bytes, exp_act_off + a8_exp_act_ws_bytes);
+    if (a8_dense_ws_bytes > 0) a8_dense_ws = allocate(a8_dense_ws_bytes);
+    if (a8_exp_extra_ws_bytes > 0) a8_exp_extra_ws = a8_dense_ws;
+    if (a8_exp_act_ws_bytes > 0) a8_exp_act_ws = static_cast<char *>(a8_dense_ws) + exp_act_off;
+    if (a8_shared_act_bytes > 0) a8_shared_act_buf = allocate(a8_shared_act_bytes);
+}
+
 void Ds41Cuda::calibrate_cpu_lane_once() {
     if (cpu_lane_calibrated || !cpu_exec) return;
     cpu_lane_calibrated = true;
@@ -1126,7 +1222,7 @@ void Ds41Cuda::calibrate_cpu_lane_once() {
     host_ddr_gbps = sp.ddr_gbps;
     disk_gbps = sp.disk_gbps;
     layer_cpu_cost = sp.cost;
-    drip_bw_bpus = pcie_h2d_gbps * 1000.0;
+    if (pcie_h2d_gbps > 0.0) drip_bw_bpus = pcie_h2d_gbps * 1000.0;
     std::fprintf(stderr, "deepseek41: layers %d..%d, host-tier CPU lane calibrated (%d/%zu layers, %d threads, %.1f MiB GPU scratch, "
                  "%.1f GB/s PCIe, %.1f GB/s DDR, %.1f GB/s disk, %.1f GB/s CPU)\n",
                  lo, hi - 1, sp.eligible, local.size(), cpu_exec->threads(), double(cpu_lane_scratch_bytes) / double(size_t(1) << 20),
@@ -1157,11 +1253,11 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
     const uint64_t need = uint64_t(host_tier_plan.reserve_bytes) + extra;
     const uint64_t local_ranks = uint64_t(std::max(1, tp ? tp->local_ranks() : 1));
     auto avail_now = [] { return uint64_t(host_available_ram_bytes()); };
+    const bool first_fit = !host_tier_fitted_once;
     const int before = host_tier->attached_chunks();
     const uint64_t cur_avail = avail_now();
     // Apply per-rank headroom on initial fit (covering lazy Engram/staging/graph allocations so normal
     // first-request growth never triggers swap or a mid-run detach) and wide hysteresis on later re-attaches.
-    const bool first_fit = !host_tier_fitted_once;
     const uint64_t lazy_host_b = first_fit ? (uint64_t(engram.cache_bytes()) + pf_nvme_ring_plan_bytes()) : 0u;
     const uint64_t attach_margin = ds41_host_tier_fit_margin(chunk_b, local_ranks, lazy_host_b, first_fit);
     const uint64_t fit_need = need + attach_margin;
@@ -1185,12 +1281,16 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         throw std::runtime_error("deepseek41: CUDA stream drain failed before fitting host expert tier");
     }
     if (host_tier_enabled_in_bank) {
-        bank->set_host_tier(nullptr);
         host_tier_enabled_in_bank = false;
+        bank->set_host_tier(nullptr);
     }
     ds41_check(cudaDeviceSynchronize(), "draining CUDA before fitting host expert tier");
     host_tier->complete(host_tier->mark() + 1);
+    const bool model_exceeds_ram =
+        host_ram_bytes() > 0 && std::max(host_tier_model_experts_b, host_tier_model_total_b) > host_ram_bytes();
     int now = before;
+    bool vram_stopped = false, ram_stopped = false, alloc_failed = false;
+    size_t stop_free_vram_b = 0, vram_floor_b = 0;
     if (want_detach) {
         // Release persistent prefill NVMe staging first so ~200-430 MiB returns to the OS before evicting HostTier chunks.
         pf_nvme_ring.reset();
@@ -1199,48 +1299,59 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         if (avail_now() < need) {
             const uint64_t detach_target = need + chunk_b;
             for (int k = host_tier->chunks() - 1; k >= 0 && avail_now() < detach_target; --k)
-                if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
+                if (host_tier->attached(k)) host_tier_chunks.free(k, host_tier->detach(k));
         }
         now = host_tier->attached_chunks();
     } else {
-        const bool model_exceeds_ram =
-            host_ram_bytes() > 0 && std::max(host_tier_model_experts_b, host_tier_model_total_b) > host_ram_bytes();
         if (first_fit && model_exceeds_ram) {
             for (const auto & m : maps) {
                 if (m) (void) m->discard_pages();
             }
         }
-        int added = 0;
-        for (int k = 0; k < cap_chunks && added < target_add; ++k) {
-            if (host_tier->attached(k)) continue;
-            if (avail_now() < fit_need + chunk_b) break;
-            char *m = alloc_host_tier_chunk(k, host_tier->chunk_bytes(), /*allow_thp=*/false);
-            if (!m) break;
-            try {
-                host_tier->attach(k, m);
-            } catch (...) {
-                free_host_tier_chunk(k, m);
-                throw;
-            }
-            ++added;
+        size_t unbuilt_bank_b = 0;
+        for (size_t ll = 0; ll < local.size(); ++ll) {
+            if (!layer_slot_bytes[ll] || bank->bank_ready(int(ll))) continue;
+            unbuilt_bank_b += planned_bank_bytes_for(ll, layer_planned_slots[ll]);
         }
+        const size_t vram_floor = (unbuilt_bank_b <= std::numeric_limits<size_t>::max() - kDs41MinDecodeReserve)
+                                      ? (unbuilt_bank_b + kDs41MinDecodeReserve)
+                                      : std::numeric_limits<size_t>::max();
+        vram_floor_b = vram_floor;
+        const HostTierAttachOutcome att = host_tier_attach_chunks_loop(
+            *host_tier, host_tier_chunks, cap_chunks, target_add,
+            size_t(fit_need), vram_floor, size_t(fit_need), /*allow_thp=*/first_fit);
+        ram_stopped = att.ram_stopped;
+        vram_stopped = att.vram_stopped;
+        alloc_failed = att.alloc_failed;
+        stop_free_vram_b = att.stop_free_vram_b;
         now = host_tier->attached_chunks();
     }
-    const size_t min_class_blocks = size_t(std::max(32, 4 * cfg.n_experts_used));
-    bool class_ok = now >= host_tier_min_viable_chunks && size_t(host_tier->blocks()) >= host_tier_min_blocks;
-    for (size_t ll = 0; ll < layer_tier_per_chunk.size() && class_ok; ++ll) {
-        if (!layer_slot_bytes[ll]) continue;
-        if (size_t(now) * size_t(layer_tier_per_chunk[ll]) < min_class_blocks) class_ok = false;
-    }
-    if (!class_ok) {
-        for (int k = host_tier->chunks() - 1; k >= 0; --k)
-            if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
+    const int min_class_blocks = std::max(32, 4 * cfg.n_experts_used);
+    if (now < host_tier_min_viable_chunks || size_t(std::max(0, host_tier->blocks())) < host_tier_min_blocks ||
+        !host_tier->layers_viable(min_class_blocks)) {
+        host_tier_detach_all(*host_tier, host_tier_chunks);
         host_tier_enabled_in_bank = false;
         host_tier_copy_back = false;
         host_tier_discard_pages->store(false, std::memory_order_relaxed);
-        if (before > 0)
+        if (before > 0) {
             std::fprintf(stderr, "deepseek41: layers %d..%d, pinned host expert tier detached under RAM pressure (%.1f GiB reserve)\n",
                          lo, hi - 1, double(need) / double(size_t(1) << 30));
+        } else if (want_attach) {
+            if (vram_stopped) {
+                std::fprintf(stderr,
+                             "deepseek41: layers %d..%d, pinned host expert tier not attached (%d/%d chunks before stop; "
+                             "free VRAM %.0f MiB <= %.0f MiB floor for unbuilt banks + decode reserve)\n",
+                             lo, hi - 1, now, cap_chunks,
+                             double(stop_free_vram_b) / double(size_t(1) << 20),
+                             double(vram_floor_b) / double(size_t(1) << 20));
+            } else {
+                const char *reason = ram_stopped ? "RAM reserve"
+                                   : (alloc_failed ? "chunk allocation failure" : "below viable chunk minimum");
+                std::fprintf(stderr,
+                             "deepseek41: layers %d..%d, pinned host expert tier not attached (%d/%d chunks; stopped by %s, %.1f GiB reserve)\n",
+                             lo, hi - 1, now, cap_chunks, reason, double(need) / double(size_t(1) << 30));
+            }
+        }
         if (!tp || tp->world() <= 1) apply_dspark_conf(any_partial_experts, first_fit, false);
         return;
     }
@@ -1250,13 +1361,12 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         host_tier_target_chunks = now;
     }
     const size_t attached_bytes = size_t(now) * host_tier->chunk_bytes();
-    const Ds41HostTierMode mode = ds41_host_tier_mode(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
-    const bool model_exceeds_ram =
-        host_ram_bytes() > 0 && std::max(host_tier_model_experts_b, host_tier_model_total_b) > host_ram_bytes();
+    const auto cov = host_tier->effective_coverage(host_tier_total_experts_b, host_tier_vram_bank_b);
+    const Ds41HostTierMode mode = ds41_host_tier_mode(attached_bytes, cov.total_bytes, cov.vram_bytes);
     host_tier_copy_back = mode.copy_back;
     host_tier->set_frequency_admission(mode.scan_guard);
     host_tier_discard_pages->store(
-        ds41_host_tier_should_discard_pages(mode.partial_ram, attached_bytes, host_tier_total_experts_b,
+        ds41_host_tier_should_discard_pages(mode.partial_ram, attached_bytes, cov.total_bytes,
                                             host_tier_model_experts_b, host_ram_bytes(), model_exceeds_ram),
         std::memory_order_relaxed);
     bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/mode.copy_back,
@@ -1264,12 +1374,26 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
     host_tier_enabled_in_bank = true;
     calibrate_cpu_lane_once();
     if (!tp || tp->world() <= 1) apply_dspark_conf(any_partial_experts, first_fit, has_fast_host_tier());
-    if (now != before)
-        std::fprintf(stderr, "deepseek41: layers %d..%d, pinned host expert tier %d/%d chunks (%d blocks, %.2f GiB%s, %.1f GiB reserve)\n",
-                     lo, hi - 1, now, host_tier->chunks(), host_tier->blocks(),
-                     double(attached_bytes) / double(size_t(1) << 30),
-                     mode.copy_back ? ", copy-back" : (mode.partial_ram ? ", partial-RAM" : (mode.scan_guard ? ", scan-guard" : "")),
-                     double(need) / double(size_t(1) << 30));
+    if (now != before) {
+        const char *mode_str = mode.copy_back ? ", copy-back"
+                             : (mode.partial_ram ? ", partial-RAM" : (mode.scan_guard ? ", scan-guard" : ""));
+        if (vram_stopped) {
+            std::fprintf(stderr,
+                         "deepseek41: layers %d..%d, pinned host expert tier %d/%d chunks (%d blocks, %.2f GiB%s, "
+                         "%.1f GiB reserve; stopped at %.0f MiB free VRAM <= %.0f MiB floor)\n",
+                         lo, hi - 1, now, host_tier->chunks(), host_tier->blocks(),
+                         double(attached_bytes) / double(size_t(1) << 30), mode_str,
+                         double(need) / double(size_t(1) << 30),
+                         double(stop_free_vram_b) / double(size_t(1) << 20),
+                         double(vram_floor_b) / double(size_t(1) << 20));
+        } else {
+            std::fprintf(stderr,
+                         "deepseek41: layers %d..%d, pinned host expert tier %d/%d chunks (%d blocks, %.2f GiB%s, %.1f GiB reserve)\n",
+                         lo, hi - 1, now, host_tier->chunks(), host_tier->blocks(),
+                         double(attached_bytes) / double(size_t(1) << 30), mode_str,
+                         double(need) / double(size_t(1) << 30));
+        }
+    }
 }
 
 size_t Ds41Cuda::current_peer_drip_budget() const {
@@ -1302,7 +1426,24 @@ size_t Ds41Cuda::work_bytes_for(int w, int cand_stride) const {
     const size_t batch_cap = std::min<size_t>(size_t(kDs41BatchAssign), size_t(w) * size_t(cfg.n_experts_used));
     const size_t mq_x_b = (cfg.hidden % 128 == 0) ? tqllm_cuda::mmq_act_bytes(int(batch_cap), cfg.hidden) : 0;
     const size_t mq_a_b = (cfg.ff_exp % 128 == 0) ? tqllm_cuda::mmq_act_bytes(int(batch_cap), cfg.ff_exp) : 0;
-    return ds41_prefill_work_bytes(shape, w, mq_x_b, mq_a_b);
+    size_t a8_pf_bytes = 0;
+    if (a8_exp_fmt && w > 0) {
+        const int dummy = 0;
+        const int bc = int(batch_cap);
+        const int ms = shape.max_slots;
+        const size_t act_b = ds41_align256(std::max(a8_exp_fmt->a8_act_bytes(cfg.hidden, bc),
+                                                    a8_exp_fmt->a8_act_bytes(cfg.ff_exp, bc)));
+        const A8ExpertRoutes r_grp{nullptr, &dummy, &dummy, bc, 1, ms, bc};
+        const size_t ex_b = ms > 0
+            ? ds41_align256(std::max(a8_exp_fmt->expert_a8_extra_bytes(cfg.ff_exp, cfg.hidden, r_grp, true),
+                                     a8_exp_fmt->expert_a8_extra_bytes(cfg.hidden, cfg.ff_exp, r_grp, false)))
+            : 0u;
+        const bool any_shared = std::any_of(moe_a8_in_desc.begin(), moe_a8_in_desc.end(),
+                                            [](const Mat &m) { return m.meta != nullptr; });
+        const size_t sh_b = any_shared ? ds41_align256(a8_exp_fmt->a8_act_bytes(cfg.hidden, w)) : 0u;
+        a8_pf_bytes = act_b + ex_b + sh_b;
+    }
+    return ds41_prefill_work_bytes(shape, w, mq_x_b, mq_a_b) + a8_pf_bytes;
 }
 
 void Ds41Cuda::plan_layer_major(size_t keep_free) {
@@ -1318,9 +1459,9 @@ void Ds41Cuda::plan_layer_major(size_t keep_free) {
     size_t max_temp_bank = 0;
     for (size_t l = 0; l < local.size(); ++l) {
         if (!layer_slot_bytes[l] || !layer_planned_slots[l]) continue;
-        planned_bank_bytes[l] = layer_slot_bytes[l] * size_t(layer_planned_slots[l]);
+        planned_bank_bytes[l] = planned_bank_bytes_for(l, layer_planned_slots[l]);
         const int temp_slots = std::min(layer_planned_slots[l], temp_bank_slots());
-        max_temp_bank = std::max(max_temp_bank, layer_slot_bytes[l] * size_t(temp_slots) + kExpertBankMaxPadding);
+        max_temp_bank = std::max(max_temp_bank, planned_bank_bytes_for(l, temp_slots) + kExpertBankMaxPadding);
     }
     const size_t borrowable = ds41_borrowable_bank_bytes(planned_bank_bytes, max_temp_bank);
     const size_t avail = free_headroom + borrowable;
@@ -1340,9 +1481,12 @@ void Ds41Cuda::plan_layer_major(size_t keep_free) {
     const int split_world = tp ? tp->world() : 1;
     const bool model_exceeds_ram =
         host_ram_bytes() > 0 && std::max(host_tier_model_experts_b, host_tier_model_total_b) > host_ram_bytes();
+    const size_t eff_total_b = host_tier
+        ? host_tier->effective_coverage(host_tier_total_experts_b, 0u).total_bytes
+        : host_tier_total_experts_b;
     const bool partial_or_big =
         model_exceeds_ram ||
-        (host_tier && ds41_host_tier_partial_ram(tier_bytes, host_tier_total_experts_b, 0u));
+        (host_tier && ds41_host_tier_partial_ram(tier_bytes, eff_total_b, 0u));
     const int max_win = ds41_prefill_window_limit(
         capacity, free_headroom, chunk, work_fn, cfg.n_experts, min_slots, tier_bytes, borrow_at_max,
         split_world, partial_or_big);
@@ -1366,9 +1510,16 @@ void Ds41Cuda::allocate_state() {
     kv_memory = make_cuda_kv_memory(s());
     swa.init(*kv_memory, hi - lo, ring_rows, swa_row_bytes);
     // Allocated here, not on first use: every rank of a split must agree on which rewinds are possible.
-    if (prompt_reuse && uint32_t(ring_rows) < capacity)
+    // Also allocate when YOCO prefill can prune SWA rows even if the ring itself never wraps (`ring_rows == capacity`).
+    const int swa_pt_rows = Ds41SwaPoints::rows(cfg.sliding_window, compress_align());
+    const bool yoco_possible =
+        ds41_plan_yoco_prefill(cfg.n_layer, cfg.kv_src_of, cfg.engram_layers, cfg.sliding_window,
+                               int(std::min<uint32_t>(capacity, uint32_t(std::numeric_limits<int>::max()))),
+                               swa_pt_rows, cluster_dspark_ring_cap, /*enable=*/true)
+            .active();
+    if (prompt_reuse && (uint32_t(ring_rows) < capacity || yoco_possible))
         swa_point_rows.assign(Ds41SwaPoints::kMax, std::vector<char>(
-            size_t(Ds41SwaPoints::rows(cfg.sliding_window, compress_align())) * size_t(hi - lo) * swa_row_bytes));
+            size_t(swa_pt_rows) * size_t(hi - lo) * swa_row_bytes));
     compressed.resize(cfg.n_layer);
     pending_values.resize(cfg.n_layer);
     pending_gates.resize(cfg.n_layer);
@@ -1464,14 +1615,23 @@ void Ds41Cuda::allocate_state() {
         size_t(std::min<uint32_t>(capacity, kDs41VerifyMax)) * size_t(heads) * size_t(D));
     input_half = alloc<__half>(input_half_elems);
     size_t dequant = 0;
+    const int dense_a8_n = std::max({chunk, kDs41VerifyMax, 512});
+    auto consider_dense = [&](const Mat &m) {
+        if (!m.fmt) return;
+        if (m.fmt->has_a8()) {
+            a8_dense_ws_bytes = std::max(a8_dense_ws_bytes, m.fmt->a8_workspace_bytes(m, dense_a8_n, false));
+            return;
+        }
+        dequant = std::max(dequant, size_t(m.rows) * size_t(m.cols));
+    };
+    consider_dense(head.mat);
     for (const auto &w : local) {
         for (const Mat *m : {&w.attn.fn.mat, &w.ffn.fn.mat, &w.router.mat,
                             &w.qa.mat, &w.qb.mat, &w.kv.mat, &w.oa.mat, &w.ob.mat, &w.engram.mat,
                             &w.compressor.mat, &w.compressor_gate.mat, &w.ik.mat, &w.iq.mat, &w.iw.mat,
                             &w.shared_gate.mat, &w.shared_up.mat, &w.shared_down.mat})
-            if (m->fmt) dequant = std::max(dequant, size_t(m->rows) * m->cols);
-        for (const Mat &gm : w.oa.groups)
-            if (gm.fmt) dequant = std::max(dequant, size_t(gm.rows) * gm.cols);
+            consider_dense(*m);
+        for (const Mat &gm : w.oa.groups) consider_dense(gm);
     }
     if (cfg.n_experts > 0 && cfg.hidden >= 1024 && cfg.ff_exp >= 1024)
         dequant = std::max(dequant, size_t(cfg.hidden) * size_t(cfg.ff_exp));
@@ -1561,6 +1721,8 @@ namespace {
 struct Ds41CostBreakdown {
     std::vector<uint64_t> non_expert;
     std::vector<uint64_t> exp_slot;
+    std::vector<uint64_t> exp_mean;
+    std::vector<uint64_t> exp_full;
     uint64_t head_bytes = 0;
 };
 
@@ -1577,6 +1739,8 @@ Ds41CostBreakdown ds41_cost_breakdown(const GgufFile &g, const Ds41Config &cfg, 
     Ds41CostBreakdown out;
     out.non_expert.assign(cfg.n_layer, swa_row * swa_rows);
     out.exp_slot.assign(cfg.n_layer, 0);
+    out.exp_mean.assign(cfg.n_layer, 0);
+    out.exp_full.assign(cfg.n_layer, 0);
     for (const auto &[name, tensor] : g.tensors) {
         if (name == "output.weight") {
             out.head_bytes = tensor.bytes;
@@ -1592,9 +1756,24 @@ Ds41CostBreakdown ds41_cost_breakdown(const GgufFile &g, const Ds41Config &cfg, 
             else out.non_expert[layer] += tensor.bytes;
         }
     }
-    for (int l = 0; l < cfg.n_layer; ++l)
+    for (int l = 0; l < cfg.n_layer; ++l) {
         if (cfg.is_kv_source(l))
             out.non_expert[l] += uint64_t(context / cfg.compress_ratios[l]) * comp_row;
+        if (!out.exp_slot[l]) continue;
+        const std::string prefix = "blk." + std::to_string(l) + ".";
+        std::array<const GgufTensor *, 3> ts{nullptr, nullptr, nullptr};
+        std::array<uint64_t, 3> ub{0u, 0u, 0u};
+        bool ok = true;
+        for (int p = 0; p < 3; ++p) {
+            const auto it = g.tensors.find(prefix + kGlmExpertProjection[p]);
+            if (it == g.tensors.end()) { ok = false; break; }
+            ts[size_t(p)] = &it->second;
+            ub[size_t(p)] = uint64_t(bank_slot_bytes(it->second));
+        }
+        const auto sz = ok ? build_gguf_sized_slots(ts, ub, cfg.n_experts, cfg.n_experts_used) : nullptr;
+        out.exp_full[l] = sz ? uint64_t(sz->bytes(cfg.n_experts)) : (out.exp_slot[l] * uint64_t(cfg.n_experts));
+        out.exp_mean[l] = cfg.n_experts > 0 ? std::max<uint64_t>(1u, out.exp_full[l] / uint64_t(cfg.n_experts)) : out.exp_slot[l];
+    }
     return out;
 }
 }  // namespace
@@ -1603,10 +1782,10 @@ std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg,
                                        uint64_t total_free_budget, bool reference_quant) {
     auto bd = ds41_cost_breakdown(g, cfg, context, reference_quant);
     const uint64_t non_expert_bytes = std::accumulate(bd.non_expert.begin(), bd.non_expert.end(), uint64_t(0));
-    const uint64_t slot_bytes_sum = std::accumulate(bd.exp_slot.begin(), bd.exp_slot.end(), uint64_t(0));
+    const uint64_t mean_bytes_sum = std::accumulate(bd.exp_mean.begin(), bd.exp_mean.end(), uint64_t(0));
     const uint64_t bank_slots =
-        ds41_split_elastic_slots(total_free_budget, non_expert_bytes, slot_bytes_sum, cfg.n_experts_used, cfg.n_experts);
-    for (int l = 0; l < cfg.n_layer; ++l) bd.non_expert[l] += bd.exp_slot[l] * bank_slots;
+        ds41_split_elastic_slots(total_free_budget, non_expert_bytes, mean_bytes_sum, cfg.n_experts_used, cfg.n_experts);
+    for (int l = 0; l < cfg.n_layer; ++l) bd.non_expert[l] += bd.exp_mean[l] * bank_slots;
     return bd.non_expert;
 }
 
@@ -1615,8 +1794,7 @@ Ds41TargetVram ds41_target_vram_bytes(const GgufFile &g, const Ds41Config &cfg, 
     Ds41TargetVram out;
     out.non_expert_bytes = std::accumulate(bd.non_expert.begin(), bd.non_expert.end(), uint64_t(0));
     out.head_bytes = bd.head_bytes;
-    const uint64_t slot_bytes_sum = std::accumulate(bd.exp_slot.begin(), bd.exp_slot.end(), uint64_t(0));
-    out.routed_expert_bytes = slot_bytes_sum * uint64_t(cfg.n_experts);
+    out.routed_expert_bytes = std::accumulate(bd.exp_full.begin(), bd.exp_full.end(), uint64_t(0));
     out.max_expert_slot_bytes = bd.exp_slot.empty() ? 0 : *std::max_element(bd.exp_slot.begin(), bd.exp_slot.end());
     out.total_tensor_bytes = ds41_gguf_tensor_bytes(g);
     if (cfg.n_layer > 0) {

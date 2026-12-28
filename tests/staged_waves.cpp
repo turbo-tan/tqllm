@@ -90,6 +90,108 @@ int main() {
         int group = 0; check(run_all(bank, 9, 4, group).size() == 9, "and the scratch works afterwards");
     }
     {
+        // When stage_ready() returns false, compute + release + between run BEFORE the blocking stage_into(next).
+        MockBank bank;
+        size_t at = 0;
+        const std::vector<int> ids{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        const std::vector<const char *> blocks(ids.size(), "b");
+        std::vector<int> seen;
+        int iter = 0;
+        StagedWaves<MockBank, Wave> waves(bank, [&](int g) -> std::optional<Wave> {
+            Wave w;
+            if (!stage_expert_wave(bank, 0, ids, blocks, 4, g, at, w)) return std::nullopt;
+            return w;
+        });
+        waves.run(
+            [&](const Wave & w, int g) {
+                bank.wait_transient_scratch(g);
+                bank.note('c', g);
+                seen.insert(seen.end(), w.ids.begin(), w.ids.end());
+            },
+            [&] { bank.log += "b "; },
+            [&] { return (iter++ != 0); });  // wave 0->1 blocks; wave 1->2 prefetches normally
+        check(bank.log == "u0 w0 c0 r0 b u1 u0 w1 c1 r1 b w0 c0 r0 b " &&
+                  seen == ids && waves.next_group() == 1 && !bank.held[0] && !bank.held[1],
+              "stage_ready()==false runs compute+release+between before blocking stage_into");
+
+        // stage_ready()==false on every wave (including final wave returning nullopt), first_group=1, explicit begin().
+        bank.log.clear(); at = 0; seen.clear();
+        StagedWaves<MockBank, Wave> waves_all_false(
+            bank,
+            [&](int g) -> std::optional<Wave> {
+                Wave w;
+                if (!stage_expert_wave(bank, 0, ids, blocks, 4, g, at, w)) return std::nullopt;
+                return w;
+            },
+            /*first_group=*/1);
+        waves_all_false.begin();
+        waves_all_false.run(
+            [&](const Wave & w, int g) {
+                bank.wait_transient_scratch(g);
+                bank.note('c', g);
+                seen.insert(seen.end(), w.ids.begin(), w.ids.end());
+            },
+            [&] { bank.log += "b "; },
+            [] { return false; });
+        check(bank.log == "u1 w1 c1 r1 b u0 w0 c0 r0 b u1 w1 c1 r1 b " &&
+                  seen == ids && waves_all_false.next_group() == 0 && !bank.held[0] && !bank.held[1],
+              "stage_ready()==false on all waves preserves order, next_group, and drops cleanly");
+
+        // 0 waves and 1 wave with stage_ready()==false.
+        bank.log.clear();
+        int ready_calls = 0;
+        StagedWaves<MockBank, Wave> empty_w(bank, [](int) -> std::optional<Wave> { return std::nullopt; });
+        empty_w.run([](const Wave &, int) { check(false, "0 waves must not compute"); }, [] {},
+                    [&] { ++ready_calls; return false; });
+        check(ready_calls == 0 && bank.log.empty() && empty_w.next_group() == 0 && !bank.held[0] && !bank.held[1],
+              "0 waves never invokes stage_ready");
+
+        bank.log.clear(); at = 0; ready_calls = 0;
+        const std::vector<int> one_id{42};
+        const std::vector<const char *> one_blk(1, "b");
+        StagedWaves<MockBank, Wave> one_w(bank, [&](int g) -> std::optional<Wave> {
+            Wave w;
+            if (!stage_expert_wave(bank, 0, one_id, one_blk, 4, g, at, w)) return std::nullopt;
+            return w;
+        });
+        one_w.run([&](const Wave &, int g) { bank.wait_transient_scratch(g); bank.note('c', g); },
+                  [&] { bank.log += "b "; },
+                  [&] { ++ready_calls; return false; });
+        check(ready_calls == 1 && bank.log == "u0 w0 c0 r0 b " && one_w.next_group() == 1 && !bank.held[0] && !bank.held[1],
+              "1 wave with stage_ready()==false frees both halves and advances next_group");
+
+        // Exception unwinding across all 4 throw sites when stage_ready()==false leaves both halves free.
+        for (int site = 0; site < 4; ++site) {
+            bank.log.clear(); at = 0;
+            int stage_calls = 0;
+            bool threw = false;
+            try {
+                StagedWaves<MockBank, Wave> tw(bank, [&](int g) -> std::optional<Wave> {
+                    if (site == 3 && ++stage_calls == 2) throw std::runtime_error("deferred stage");
+                    Wave w;
+                    if (!stage_expert_wave(bank, 0, ids, blocks, 4, g, at, w)) return std::nullopt;
+                    return w;
+                });
+                tw.run(
+                    [&](const Wave &, int g) {
+                        bank.wait_transient_scratch(g);
+                        if (site == 1) throw std::runtime_error("compute");
+                    },
+                    [&] {
+                        if (site == 2) throw std::runtime_error("between");
+                    },
+                    [&] {
+                        if (site == 0) throw std::runtime_error("stage_ready");
+                        return false;
+                    });
+            } catch (const std::runtime_error &) {
+                threw = true;
+            }
+            check(threw && !bank.held[0] && !bank.held[1],
+                  "exception under stage_ready()==false releases both scratch halves");
+        }
+    }
+    {
         // nvme_stage_ring_min_avail_ram(buf_bytes, reserve_bytes):
         // reserve + 2*buf_bytes + min(buf_bytes, reserve/16) (or buf_bytes/2 when reserve == 0), overflow-safe.
         constexpr size_t MiB = size_t(1) << 20;

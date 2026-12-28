@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <string>
 #include "dflash_kernels.cuh"
+#include "common_kernels.cuh"
 #include "gumbel.hpp"
 
 #include <math_constants.h>
@@ -496,17 +497,55 @@ __global__ void gather_path_k(const tqllm_cuda::PathGather * g, const int * cols
 }  // namespace
 
 namespace {
+// A lattice row of a sampled request: val[k] = log softmax over its 16 candidates of sharp * (score / T + noise), the noise
+// of the target's own draw at output index `index`; -inf for a candidate below the cut. Returns the best candidate, or -1 if none survives.
+__device__ int coupled_row(const float * row, const uint32_t * ids, const TreeNoise & w, uint32_t index, float sharp, float * val) {
+    float mx = -CUDART_INF_F;
+    bool any_fin = false;
+    for (int k = 0; k < 16; ++k) {
+        if (isfinite(row[k])) { mx = any_fin ? fmaxf(mx, row[k]) : row[k]; any_fin = true; }
+    }
+    if (!any_fin) {
+        for (int k = 0; k < 16; ++k) val[k] = -CUDART_INF_F;
+        return -1;
+    }
+    const uint64_t key = tqllm::gumbel_key(w.seed, index);
+    int b = -1;
+    for (int k = 0; k < 16; ++k) {
+        val[k] = -CUDART_INF_F;
+        if (!isfinite(row[k])) continue;
+        const float l = (row[k] - mx) * w.inv_temp;
+        if (!isfinite(l) || l < w.log_cut) continue;
+        const float u = (float(tqllm::gumbel_bits(key, ids[k])) + 0.5f) * tqllm::kGumbelUnit;
+        val[k] = l - logf(-logf(u));
+        if (b < 0 || val[k] > val[b] || (val[k] == val[b] && ids[k] < ids[b])) b = k;
+    }
+    if (b < 0) return -1;
+    const float top = val[b];
+    const float sc = fmaxf(sharp, 0.f);
+    float z = 0.f;
+    for (int k = 0; k < 16; ++k) {
+        if (!isfinite(val[k])) { val[k] = -CUDART_INF_F; continue; }
+        val[k] = (val[k] - top) * sc;
+        z += expf(val[k]);
+    }
+    const float lz = logf(z);
+    for (int k = 0; k < 16; ++k) {
+        if (isfinite(val[k])) val[k] -= lz;
+    }
+    return b;
+}
 // Best-first token tree over the DFlash2 lattice, on the device (one thread): node = (depth d, candidate c, parent);
 // log p(c | parent's candidate) = softmax of score[d][parent cand][.] (d == 1: the anchor row 0). Writes the verify
 // block: tok[0] = anchor, then budget nodes parent-before-child, with parents and depths.
 __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const uint32_t * anchor, int B, int budget,
                               uint32_t * tok, int * par, int * dep, float inv_temp, float min_prob,
-                              float * path_prob, uint32_t * chain_tok, float * chain_prob) {
+                              float * path_prob, uint32_t * chain_tok, float * chain_prob, TreeNoise noise) {
     if (threadIdx.x || blockIdx.x) return;
     constexpr int MAXN = 16, POOL = 256;
     // Shared memory, not the stack: CUDA reserves a kernel's stack for every thread the GPU can hold, so 4 KB here took
     // hundreds of MB at the first launch, and on a full card the launch was refused.
-    __shared__ float nlp[MAXN], plp[POOL];
+    __shared__ float nlp[MAXN], plp[POOL], val[16];
     __shared__ int ncand[MAXN], ndep[MAXN], pd[POOL], pc[POOL], pp[POOL];
     int np = 0, n = 1;
     const uint32_t anc = *anchor;
@@ -520,6 +559,15 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
         const int d = ndep[node] + 1;
         if (d >= B) return;
         const float * row = score + (int64_t(d) * 16 + (d == 1 ? 0 : ncand[node])) * 16;
+        if (noise.on) {
+            if (coupled_row(row, idx + d * 16, noise, noise.base + uint32_t(d - 1), inv_temp, val) < 0) return;
+            for (int k = 0; k < 16 && np < POOL; ++k) {
+                if (!isfinite(val[k])) continue;
+                plp[np] = nlp[node] + val[k];
+                pd[np] = d, pc[np] = k, pp[np] = node, ++np;
+            }
+            return;
+        }
         float mx = row[0];
         for (int k = 1; k < 16; ++k) mx = fmaxf(mx, row[k]);
         float z = 0.f;
@@ -535,7 +583,8 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
     while (n < budget + 1 && n < MAXN && np > 0) {
         int b = -1;
         for (int i = 0; i < np; ++i)
-            if (b < 0 || plp[i] > plp[b]) b = i;
+            if (b < 0 || plp[i] > plp[b] ||
+                (noise.on && plp[i] == plp[b] && idx[pd[i] * 16 + pc[i]] < idx[pd[b] * 16 + pc[b]])) b = i;
         if (n >= 2 && plp[b] < log_min) break;
         tok[n] = idx[pd[b] * 16 + pc[b]], par[n] = pp[b], dep[n] = pd[b];
         nlp[n] = plp[b], ncand[n] = pc[b], ndep[n] = pd[b];
@@ -552,12 +601,18 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
         for (int d = 1; d <= max_c && d < MAXN; ++d) {
             const float * row = score + (int64_t(d) * 16 + pred) * 16;
             int best = 0;
-            for (int k = 1; k < 16; ++k)
-                if (row[k] > row[best]) best = k;
-            const float mx = row[best];
-            float z = 0.f;
-            for (int k = 0; k < 16; ++k) z += expf((row[k] - mx) * inv_temp);
-            cum_lp += -logf(z);
+            if (noise.on) {
+                best = coupled_row(row, idx + d * 16, noise, noise.base + uint32_t(d - 1), inv_temp, val);
+                if (best < 0) break;
+                cum_lp += val[best];
+            } else {
+                for (int k = 1; k < 16; ++k)
+                    if (row[k] > row[best]) best = k;
+                const float mx = row[best];
+                float z = 0.f;
+                for (int k = 0; k < 16; ++k) z += expf((row[k] - mx) * inv_temp);
+                cum_lp += -logf(z);
+            }
             if (chain_tok) chain_tok[d] = idx[d * 16 + best];
             if (chain_prob) chain_prob[d] = expf(cum_lp);
             pred = best;
@@ -672,9 +727,9 @@ void dflash_pack_drafts(uint32_t anchor, const uint32_t * tok, int want,
 
 void dflash_tree(const uint32_t * idx, const float * score, const uint32_t * anchor, int B, int budget, uint32_t * tok,
                  int * par, int * dep, cudaStream_t s, float inv_temp, float min_prob,
-                 float * path_prob, uint32_t * chain_tok, float * chain_prob) {
+                 float * path_prob, uint32_t * chain_tok, float * chain_prob, const TreeNoise & noise) {
     dflash_tree_k<<<1, 32, 0, s>>>(idx, score, anchor, B, budget, tok, par, dep, inv_temp, min_prob,
-                                   path_prob, chain_tok, chain_prob);
+                                   path_prob, chain_tok, chain_prob, noise);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("dflash_tree: ") + cudaGetErrorString(e));
 }
@@ -958,24 +1013,6 @@ __global__ void dfl_swiglu_k(const __nv_bfloat16 * gu, int F, __nv_bfloat16 * ac
     const float a = __bfloat162float(gu[int64_t(tkn) * 2 * F + f]), u = __bfloat162float(gu[int64_t(tkn) * 2 * F + F + f]);
     act[int64_t(tkn) * F + f] = __float2bfloat16_rn(a / (1.f + expf(-a)) * u);
 }
-__global__ void dfl_residual_v8_k(uint4 * __restrict__ x, const uint4 * __restrict__ y, int n8) {
-    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
-    if (i >= n8) return;
-    const uint4 ux = __ldg(x + i), uy = __ldg(y + i);
-    const __nv_bfloat16 * bx = reinterpret_cast<const __nv_bfloat16 *>(&ux);
-    const __nv_bfloat16 * by = reinterpret_cast<const __nv_bfloat16 *>(&uy);
-    uint4 uo{};
-    __nv_bfloat16 * bo = reinterpret_cast<__nv_bfloat16 *>(&uo);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        bo[j] = __float2bfloat16_rn(__bfloat162float(bx[j]) + __bfloat162float(by[j]));
-    }
-    x[i] = uo;
-}
-__global__ void dfl_residual_k(__nv_bfloat16 * x, const __nv_bfloat16 * y, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = __float2bfloat16_rn(__bfloat162float(x[i]) + __bfloat162float(y[i]));
-}
 __global__ void dfl_gather_multi_v8_k(const __nv_bfloat16 * const * src_ptrs, const int * doff, const int * dn,
                                       __nv_bfloat16 * dst, int width) {
     const int a = int(blockIdx.z), tkn = int(blockIdx.y);
@@ -1073,13 +1110,7 @@ void dflash_swiglu(const __nv_bfloat16 * gu, int n, int F, __nv_bfloat16 * act, 
     dfl_swiglu_k<<<dim3((F + 255) / 256, n), 256, 0, s>>>(gu, F, act);
 }
 void dflash_residual(__nv_bfloat16 * x, const __nv_bfloat16 * y, int n, cudaStream_t s) {
-    if ((n & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0 && (reinterpret_cast<uintptr_t>(y) & 15) == 0) {
-        const int n8 = n >> 3;
-        dfl_residual_v8_k<<<unsigned((n8 + 255) / 256), 256, 0, s>>>(
-            reinterpret_cast<uint4 *>(x), reinterpret_cast<const uint4 *>(y), n8);
-        return;
-    }
-    dfl_residual_k<<<(n + 255) / 256, 256, 0, s>>>(x, y, n);
+    tqllm_cuda::common::residual_add_bf16(x, y, int64_t(n), s);
 }
 void dflash_gather_multi(const __nv_bfloat16 * const * src_ptrs, const int * doff, const int * dn,
                          __nv_bfloat16 * dst, int width, int max_n, int S, cudaStream_t s) {

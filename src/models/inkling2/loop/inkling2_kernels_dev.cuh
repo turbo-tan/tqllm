@@ -79,17 +79,6 @@ __global__ void embed_k(const __nv_bfloat16 * table, const int * ids, const floa
 }
 #endif
 
-#ifndef INKLING2_TEMPLATES_ONLY
-__global__ void to_bf16_k(const float * x, __nv_bfloat16 * y, size_t n) {
-    for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) y[i] = __float2bfloat16(x[i]);
-}
-#endif
-#ifndef INKLING2_TEMPLATES_ONLY
-__global__ void to_f32_k(const __nv_bfloat16 * x, float * y, size_t n) {
-    for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) y[i] = __bfloat162float(x[i]);
-}
-#endif
-
 __device__ __forceinline__ void conv_static_body(const Blk & b, const __nv_bfloat16 * x, const float * w, float * state, float * y32,
                                                  __nv_bfloat16 * y16, int n, int C, const float * add, bool round_sum, __nv_bfloat16 * hist) {
     const int c = b.x * b.nt + b.t;

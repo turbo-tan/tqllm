@@ -11,6 +11,7 @@
 namespace tqllm {
 
 struct Engine;
+struct SplitFitHint;
 class TpComm;
 
 std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfig cfg, uint32_t context,
@@ -19,7 +20,9 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               size_t * planned_experts = nullptr, size_t host_avail = 0,
                                               bool enable_mtp = false, bool prompt_cache = true,
                                               int prefill_int8 = -1,
-                                              NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off);
+                                              NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
+                                              SplitFitHint * fit_hint = nullptr,
+                                              int chunk_override = 0, int super_max_override = 0);
 
 // Calibrate CPU-lane / DDR / PCIe speeds once before any local rank pins HostTier RAM chunks.
 void nemochonk_calibrate_cpu_lane(Engine & engine);

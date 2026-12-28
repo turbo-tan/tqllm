@@ -1,4 +1,6 @@
 #include "fitq_codec.hpp"
+
+#include "fitq_v2.hpp"
 #include "fitq_bits.hpp"
 #include "fitq_mat.hpp"
 
@@ -59,7 +61,9 @@ uint32_t split_word(const CodeType & code, uint32_t state, unsigned step, Bytes 
     const unsigned phase = step % 4;
     const uint32_t a = state * fitq_split_lo(phase);
     uint32_t coarse = (a & nibbles) + ((a >> 4) & nibbles);
-    if (code.state_bits == 32) coarse += (state * fitq_split_hi(phase)) & nibbles; // Q3, vs Q2's two nibbles
+    const uint32_t b = code.nibbles > 2 ? state * fitq_split_hi(phase) : 0u;
+    coarse += b & nibbles;
+    if (code.nibbles > 3) coarse += (b >> 4) & nibbles;
     return code.coarse_scale * coarse + code.fine_scale * fine_word(fine, step, code.fine_bits);
 }
 
@@ -73,6 +77,58 @@ void decode_steps(const CodeType & code, Bytes stream, size_t length, size_t fir
         const uint32_t state = state_window(stream, bits, (step + 1) * coarse_step, code.state_bits);
         const uint32_t word = code.fine_bits ? split_word(code, state, step, fine) : syav(state, step % 4);
         for (unsigned lane = 0; lane < 4; ++lane) values[4 * i + lane] = uint8_t(word >> (8 * lane));
+    }
+}
+
+void decode_steps_v2(uint8_t code, Bytes stream, size_t nvals, std::span<uint8_t> values) {
+    const FitqCodeParams p = fitq_code_params(code);
+    const unsigned V = p.vec_len;
+    const unsigned ks_c = unsigned(p.step_bits) - V * unsigned(p.fine_bits);
+    const unsigned ns = unsigned(nvals / V);
+    const unsigned bits = ns * ks_c;
+    const unsigned wc = (bits + 31u) / 32u;
+    const Bytes fine = stream.subspan(4u * wc);
+    const unsigned nq = V / 4u;
+    for (unsigned step = 0; step < ns; ++step) {
+        const uint32_t state = state_window(stream, bits, (step + 1u) * ks_c, p.state_bits);
+        const unsigned phase = step & 3u;
+        const uint32_t A = state * fitq_split_lo(phase);
+        const uint32_t B = (p.family == FitqCodeFamily::Q2 && nq > 1u) ||
+                           p.family == FitqCodeFamily::Q3 || p.family == FitqCodeFamily::Q4
+                           ? (state * fitq_split_hi(phase))
+                           : 0u;
+        const uint32_t fw = p.fine_bits ? fine_word(fine, step, p.fine_bits) : 0u;
+        auto nibble_sum = [](uint32_t x) -> uint32_t { return (x & 0x0f0f0f0fu) + ((x >> 4) & 0x0f0f0f0fu); };
+        for (unsigned qi = 0; qi < nq; ++qi) {
+            uint32_t cw = 0u;
+            switch (p.family) {
+                case FitqCodeFamily::V16Lin:
+                    cw = (A >> (2u * qi)) & 0x03030303u;
+                    break;
+                case FitqCodeFamily::V16Tern: {
+                    const uint32_t S = A - ((A >> 1) & 0x55555555u);
+                    cw = (S >> (2u * qi)) & 0x03030303u;
+                    break;
+                }
+                case FitqCodeFamily::U4V8:
+                    cw = (A >> (4u * qi)) & 0x0f0f0f0fu;
+                    break;
+                case FitqCodeFamily::Q2:
+                    cw = nibble_sum(qi == 0u ? A : B);
+                    break;
+                case FitqCodeFamily::Q3:
+                    cw = nibble_sum(A) + (B & 0x0f0f0f0fu);
+                    break;
+                case FitqCodeFamily::Q4:
+                    cw = nibble_sum(A) + nibble_sum(B);
+                    break;
+                default:
+                    detail::refuse("code", "invalid FITQ 2.0 code family");
+            }
+            const uint32_t word = p.fine_bits ? (uint32_t(p.coarse_scale) * cw + uint32_t(p.fine_scale) * fw) : cw;
+            const size_t base = size_t(step) * V + 4u * qi;
+            for (unsigned lane = 0; lane < 4u; ++lane) values[base + lane] = uint8_t(word >> (8u * lane));
+        }
     }
 }
 
@@ -157,7 +213,7 @@ void reconstruct_blocks(std::span<float> rows, size_t width, size_t rot_in, size
 }
 
 constexpr CodeType to_code_type(const FitqCodeSpec & s) {
-    return {s.name, s.state_bits, s.step_bits, s.fine_bits, s.coarse_scale, s.fine_scale, s.centre};
+    return {s.name, s.state_bits, s.step_bits, s.fine_bits, s.coarse_scale, s.fine_scale, s.centre, s.nibbles};
 }
 
 constexpr std::array<CodeType, 7> make_code_table() {
@@ -166,13 +222,6 @@ constexpr std::array<CodeType, 7> make_code_table() {
     return out;
 }
 constexpr auto kCodeTable = make_code_table();
-constexpr CodeType kCodeFq6 = to_code_type(fitq_code_spec("fq6", kFitqCodeFq6));
-
-const CodeType * code_type_for_id(uint8_t id) {
-    if (id < 7) return &kCodeTable[id];
-    if (id == kFitqCodeFq6) return &kCodeFq6;
-    return nullptr;
-}
 
 float round_bf16_f32(float x) {
     if (std::isnan(x)) return std::bit_cast<float>(0x7fc00000u);
@@ -206,7 +255,6 @@ void fwht128_f32(float * x) {
 
 struct ParsedFitq2Payload {
     FitqMat hdr{};
-    const CodeType * code = nullptr;
     size_t tile_bytes = 0;
     Bytes streams;
     std::vector<uint8_t> in_signs;
@@ -216,38 +264,12 @@ struct ParsedFitq2Payload {
 
 ParsedFitq2Payload parse_fitq2_payload(std::span<const char> raw, int64_t rows, int64_t cols,
                                        int expected_code, const char * prefix) {
-    const auto invalid = [prefix](const char * what) { throw std::runtime_error(std::string(prefix) + ": invalid " + what); };
-    FitqMat hdr{};
-    if (raw.size() < sizeof hdr) invalid("header size");
-    std::memcpy(&hdr, raw.data(), sizeof hdr);
-    if (hdr.magic != FitqMat{}.magic) invalid("magic");
-    if (hdr.code != 3 && hdr.code != 5 && hdr.code != kFitqCodeFq6) invalid("code");
-    if (expected_code >= 0 && hdr.code != uint8_t(expected_code)) invalid("code");
-    if (hdr.rows != uint64_t(rows) || rows <= 0 || (rows % 128) != 0) invalid("rows");
-    if (hdr.cols != uint64_t(cols) || cols <= 0 || (cols % 128) != 0) invalid("cols");
-    if (hdr.rot_in_log2 != 7 || (hdr.rot_out_log2 != 0 && hdr.rot_out_log2 != 7)) invalid("rotation block");
-    for (uint32_t r : hdr.reserved) if (r != 0) invalid("reserved");
+    if (rows <= 0 || cols <= 0) throw std::runtime_error(std::string(prefix) + ": invalid shape");
+    const FitqMat hdr = validate_fitq2_header(raw, rows, cols, expected_code, -1, prefix);
+    const bool plain8 = hdr.code == kFitqCodePlain8;
+    const size_t rot_in = size_t(1) << hdr.rot_in_log2;
     const size_t rot_out = size_t(1) << hdr.rot_out_log2;
-    const uint8_t want_flags = uint8_t(kFitqV2Flags | kFitqFlagInSign | (rot_out > 1 ? kFitqFlagOutSign : 0u));
-    if (hdr.flags != want_flags) invalid("flags");
-    if (hdr.sign_bytes != detail::sign_bytes(size_t(cols))) invalid("sign_bytes");
-    if (hdr.out_sign_bytes != (rot_out > 1 ? detail::sign_bytes(size_t(rows)) : 0u)) invalid("out_sign_bytes");
-    if (hdr.row_scale_bytes != uint64_t(rows) * 4u) invalid("row_scale_bytes");
-    if (!std::isfinite(hdr.unit) || hdr.unit <= 0.0f) invalid("unit");
-    if (!std::isfinite(hdr.centre) || hdr.centre != fitq_code_centre(hdr.code)) invalid("centre");
-    const CodeType * code = code_type_for_id(hdr.code);
-    const size_t tile_bytes = ring_bytes(*code, 256);
-    const uint64_t expected_streams = (uint64_t(rows) / 16u) * (uint64_t(cols) / 16u) * tile_bytes;
-    if (hdr.stream_bytes != expected_streams) invalid("stream_bytes");
-    const bool aligned = hdr.slot_bytes != 0;
-    const uint64_t stream_off = fitq_stream_offset(hdr, aligned);
-    if (aligned) {
-        if ((hdr.slot_bytes % 64u) != 0 || hdr.slot_bytes != raw.size() ||
-            stream_off > raw.size() || hdr.stream_bytes > raw.size() - stream_off)
-            invalid("slot size");
-    } else {
-        if (stream_off > raw.size() || hdr.stream_bytes != raw.size() - stream_off) invalid("payload size");
-    }
+    const uint64_t stream_off = fitq_stream_offset(hdr, hdr.slot_bytes != 0);
     const auto * base = reinterpret_cast<const uint8_t *>(raw.data());
     const Bytes in_bits(base + sizeof hdr, hdr.sign_bytes);
     const Bytes scales_f32(base + sizeof hdr + hdr.sign_bytes, hdr.row_scale_bytes);
@@ -255,22 +277,40 @@ ParsedFitq2Payload parse_fitq2_payload(std::span<const char> raw, int64_t rows, 
 
     ParsedFitq2Payload out;
     out.hdr = hdr;
-    out.code = code;
-    out.tile_bytes = tile_bytes;
+    out.tile_bytes = plain8 ? 0u : size_t(fitq_tile_bytes(hdr.code));
     out.streams = Bytes(base + stream_off, hdr.stream_bytes);
-    out.in_signs.resize(size_t(cols));
-    unpack_sign_bits(in_bits, out.in_signs, "in_signs");
+    if (rot_in > 1) {
+        out.in_signs.resize(size_t(cols));
+        unpack_sign_bits(in_bits, out.in_signs, "in_signs");
+    }
     if (rot_out > 1) {
         out.out_signs.resize(size_t(rows));
         unpack_sign_bits(out_bits, out.out_signs, "out_signs");
     }
     out.row_scales.resize(size_t(rows));
     for (int64_t r = 0; r < rows; ++r) {
-        const float sc = std::bit_cast<float>(detail::load_le<uint32_t>(scales_f32.data() + 4 * size_t(r)));
-        if (!std::isfinite(sc) || sc <= 0.0f) invalid("F32 row scale");
-        out.row_scales[size_t(r)] = sc;
+        const uint32_t bits = detail::load_le<uint32_t>(scales_f32.data() + 4 * size_t(r));
+        if (!fitq2_valid_f32_scale_bits(bits))
+            throw std::runtime_error(std::string(prefix) + ": invalid F32 row scale");
+        out.row_scales[size_t(r)] = std::bit_cast<float>(bits);
     }
     return out;
+}
+
+bool zero_coarse_pad_v2(uint8_t code, Bytes stream, uint32_t nvals, uint32_t wc) noexcept {
+    const FitqCodeParams p = fitq_code_params(code);
+    const uint32_t ns = nvals / uint32_t(p.vec_len);
+    const uint32_t ks_c = uint32_t(p.step_bits) - uint32_t(p.vec_len) * uint32_t(p.fine_bits);
+    const uint32_t cpad = 32u * wc - ns * ks_c;
+    if (cpad == 0u) return true;
+    const uint32_t last_c = detail::load_le<uint32_t>(stream.data() + 4u * size_t(wc - 1u));
+    return (last_c & ((1u << cpad) - 1u)) == 0u;
+}
+
+float decode_f16_scale(Bytes scale_f16, std::string_view field) {
+    const uint16_t half = detail::load_le<uint16_t>(scale_f16.data());
+    if (!detail::valid_row_scale(half)) detail::refuse(field, "non-finite or zero F16 row scale");
+    return decode_valid_half(half);
 }
 
 } // namespace
@@ -525,17 +565,27 @@ void decode_mat_original(uint8_t expected_code, std::span<const char> raw, int64
         const auto p = parse_fitq2_payload(raw, rows, cols, int(expected_code), "FITQ host dequant");
         const size_t rot_in = size_t(1) << p.hdr.rot_in_log2;
         const size_t rot_out = size_t(1) << p.hdr.rot_out_log2;
-        std::array<uint8_t, 256> tile;
-        const size_t nt = size_t(rows) / 16u;
-        for (size_t cb = 0; cb < size_t(cols); cb += 16u) {
-            for (size_t rb = 0; rb < size_t(rows); rb += 16u) {
-                const size_t idx = ((cb / 16u) * nt + (rb / 16u)) * p.tile_bytes;
-                decode_steps(*p.code, p.streams.subspan(idx, p.tile_bytes), 256, 0, tile);
-                for (size_t i = 0; i < 16u; ++i) {
-                    const float scale = p.row_scales[rb + i];
-                    float * out_row = dst + (rb + i) * size_t(cols) + cb;
-                    for (size_t j = 0; j < 16u; ++j) {
-                        out_row[j] = ((float(tile[16u * i + j]) - p.hdr.centre) * p.hdr.unit) * scale;
+        if (p.hdr.code == kFitqCodePlain8) {
+            for (int64_t r = 0; r < rows; ++r) {
+                const float scale = p.row_scales[size_t(r)];
+                const size_t row_off = size_t(r) * size_t(cols);
+                for (int64_t c = 0; c < cols; ++c) {
+                    dst[row_off + size_t(c)] = ((float(p.streams[row_off + size_t(c)]) - 128.0f) * p.hdr.unit) * scale;
+                }
+            }
+        } else {
+            std::array<uint8_t, 256> tile;
+            const size_t nt = size_t(rows) / 16u;
+            for (size_t cb = 0; cb < size_t(cols); cb += 16u) {
+                for (size_t rb = 0; rb < size_t(rows); rb += 16u) {
+                    const size_t idx = ((cb / 16u) * nt + (rb / 16u)) * p.tile_bytes;
+                    decode_steps_v2(p.hdr.code, p.streams.subspan(idx, p.tile_bytes), 256, tile);
+                    for (size_t i = 0; i < 16u; ++i) {
+                        const float scale = p.row_scales[rb + i];
+                        float * out_row = dst + (rb + i) * size_t(cols) + cb;
+                        for (size_t j = 0; j < 16u; ++j) {
+                            out_row[j] = ((float(tile[16u * i + j]) - p.hdr.centre) * p.hdr.unit) * scale;
+                        }
                     }
                 }
             }
@@ -620,13 +670,76 @@ void decode_mat_original(uint8_t expected_code, std::span<const char> raw, int64
     reconstruct_blocks({dst, size_t(rows) * size_t(cols)}, size_t(cols), rot_in, rot_out, in_signs, out_signs, 0);
 }
 
+namespace detail {
+bool zero_ring_padding_v2(uint8_t code, Bytes stream, size_t nvals) {
+    if (nvals > 256u) return false;
+    uint32_t wc = 0u, wf = 0u;
+    if (!fitq2_ring_word_counts(code, uint32_t(nvals), wc, wf)) return false;
+    if (stream.size() != 4u * size_t(wc + wf)) return false;
+    return zero_coarse_pad_v2(code, stream, uint32_t(nvals), wc);
+}
+} // namespace detail
+
+void decode_ring_v2(uint8_t code, Bytes stream, std::span<uint8_t> values) {
+    if (!fitq_is_v2_packed_code(code)) detail::refuse("code", "invalid FITQ 2.0 packed code");
+    uint32_t wc = 0u, wf = 0u;
+    if (values.size() > 256u || !fitq2_ring_word_counts(code, uint32_t(values.size()), wc, wf))
+        detail::refuse("ring length", "invalid FITQ 2.0 ring length for code");
+    if (stream.size() != 4u * size_t(wc + wf))
+        detail::refuse("stream size", "does not match FITQ 2.0 ring length");
+    if (!zero_coarse_pad_v2(code, stream, uint32_t(values.size()), wc))
+        detail::refuse("stream", "non-zero FITQ 2.0 ring pad bits");
+    decode_steps_v2(code, stream, values.size(), values);
+}
+
+void decode_packedrow_v2(uint8_t code, float unit, Bytes scale_f16, Bytes streams, std::span<float> output) {
+    if (!fitq_is_v2_packed_code(code)) detail::refuse("packedrow", "invalid FITQ 2.0 packed code");
+    if (!std::isfinite(unit) || unit <= 0.0f) detail::refuse("packedrow", "invalid unit");
+    if (scale_f16.size() != 2u || output.empty() || output.size() > std::numeric_limits<uint32_t>::max())
+        detail::refuse("packedrow", "invalid scale or output width");
+    const uint32_t rw = fitq2_row_words(code, uint32_t(output.size()));
+    if (rw == 0u || streams.size() != 4u * size_t(rw))
+        detail::refuse("packedrow", "wrong packedrow stream byte count or width");
+    const float scale = decode_f16_scale(scale_f16, "packedrow.scale");
+    const float centre = fitq_code_centre(code);
+    const size_t full_b = size_t(fitq_tile_bytes(code));
+    std::array<uint8_t, 256> qbuf;
+    size_t off = 0u;
+    for (size_t col = 0u; col < output.size(); col += 256u) {
+        const size_t cnt = std::min<size_t>(256u, output.size() - col);
+        size_t nb = full_b;
+        if (cnt < 256u) {
+            uint32_t wc = 0u, wf = 0u;
+            (void) fitq2_ring_word_counts(code, uint32_t(cnt), wc, wf);
+            nb = 4u * size_t(wc + wf);
+            if (!detail::zero_ring_padding_v2(code, streams.subspan(off, nb), uint32_t(cnt)))
+                detail::refuse("packedrow", "non-zero FITQ 2.0 ring pad bits");
+        }
+        auto qspan = std::span(qbuf).first(cnt);
+        decode_steps_v2(code, streams.subspan(off, nb), cnt, qspan);
+        for (size_t i = 0u; i < cnt; ++i) output[col + i] = ((float(qspan[i]) - centre) * unit) * scale;
+        off += nb;
+    }
+}
+
+void decode_int8row_v2(Bytes scale_f16, Bytes u8, std::span<float> output) {
+    if (scale_f16.size() != 2u || u8.size() != output.size() || output.empty())
+        detail::refuse("int8row", "wrong int8row scale, u8, or output width");
+    const float scale = decode_f16_scale(scale_f16, "int8row.scale");
+    for (size_t i = 0u; i < output.size(); ++i) output[i] = (float(u8[i]) - 128.0f) * scale;
+}
+
 void fitq2_a8_block128_matvec(std::span<const char> raw, const float * x, float * y, int64_t rows, int64_t cols) {
     if (!x || !y || rows <= 0 || cols <= 0)
         throw std::runtime_error("FITQ2 A8 matvec: invalid arguments");
     const auto p = parse_fitq2_payload(raw, rows, cols, -1, "FITQ2 A8 matvec");
     const size_t n_blocks = size_t(cols) / 128u;
+    const size_t rot_in = size_t(1) << p.hdr.rot_in_log2;
     const size_t rot_out = size_t(1) << p.hdr.rot_out_log2;
     const float gain_128 = 1.0f / std::sqrt(128.0f);
+    const bool plain8 = p.hdr.code == kFitqCodePlain8;
+    const bool xor_sign = fitq_v2_xor_sign(p.hdr.code);
+    const float centre_shift = fitq_v2_centre_shift(p.hdr.code);
 
     // Block-128 A8 activation + int32 dot accumulation into FP32 in one pass per 128-block.
     std::fill_n(y, size_t(rows), 0.0f);
@@ -634,18 +747,20 @@ void fitq2_a8_block128_matvec(std::span<const char> raw, const float * x, float 
     std::array<int8_t, 128> qx;
     std::array<uint8_t, 256> tile;
     const size_t nt = size_t(rows) / 16u;
-    const float centre_shift = p.hdr.centre - 128.0f;
 
     for (size_t b = 0; b < n_blocks; ++b) {
         const size_t c0 = b * 128u;
         for (size_t i = 0; i < 128u; ++i) {
             if (!std::isfinite(x[c0 + i]))
                 throw std::runtime_error("FITQ2 A8 matvec: non-finite input activation");
-            float v = round_bf16_f32(x[c0 + i]) * gain_128;
-            if (p.in_signs[c0 + i]) v = -v;
+            float v = round_bf16_f32(x[c0 + i]);
+            if (rot_in > 1) {
+                v *= gain_128;
+                if (p.in_signs[c0 + i]) v = -v;
+            }
             blk[i] = v;
         }
-        fwht128_f32(blk.data());
+        if (rot_in > 1) fwht128_f32(blk.data());
         float peak = 1e-8f;
         for (float v : blk) {
             if (!std::isfinite(v))
@@ -662,23 +777,33 @@ void fitq2_a8_block128_matvec(std::span<const char> raw, const float * x, float 
 
         const float step_b = peak / 127.0f;
         const float c_term = centre_shift * float(qsum);
-        const size_t kt0 = b * 8u;
-        for (size_t rt = 0; rt < nt; ++rt) {
-            std::array<int32_t, 16> dot{};
-            for (size_t kt = 0; kt < 8u; ++kt) {
-                const size_t idx = ((kt0 + kt) * nt + rt) * p.tile_bytes;
-                decode_steps(*p.code, p.streams.subspan(idx, p.tile_bytes), 256, 0, tile);
-                const int8_t * qptr = qx.data() + kt * 16u;
-                for (size_t i = 0; i < 16u; ++i) {
-                    int32_t acc = 0;
-                    const uint8_t * trow = tile.data() + i * 16u;
-                    for (size_t j = 0; j < 16u; ++j) acc += (int32_t(trow[j]) - 128) * int32_t(qptr[j]);
-                    dot[i] += acc;
-                }
+        if (plain8) {
+            for (int64_t r = 0; r < rows; ++r) {
+                const uint8_t * wrow = p.streams.data() + size_t(r) * size_t(cols) + c0;
+                int32_t acc = 0;
+                for (size_t j = 0; j < 128u; ++j) acc += (int32_t(wrow[j]) - 128) * int32_t(qx[j]);
+                y[size_t(r)] += float(acc) * step_b;
             }
-            const size_t r0 = rt * 16u;
-            for (size_t i = 0; i < 16u; ++i) {
-                y[r0 + i] += (float(dot[i]) - c_term) * step_b;
+        } else {
+            const size_t kt0 = b * 8u;
+            const int32_t q_bias = xor_sign ? 128 : 0;
+            for (size_t rt = 0; rt < nt; ++rt) {
+                std::array<int32_t, 16> dot{};
+                for (size_t kt = 0; kt < 8u; ++kt) {
+                    const size_t idx = ((kt0 + kt) * nt + rt) * p.tile_bytes;
+                    decode_steps_v2(p.hdr.code, p.streams.subspan(idx, p.tile_bytes), 256, tile);
+                    const int8_t * qptr = qx.data() + kt * 16u;
+                    for (size_t i = 0; i < 16u; ++i) {
+                        int32_t acc = 0;
+                        const uint8_t * trow = tile.data() + i * 16u;
+                        for (size_t j = 0; j < 16u; ++j) acc += (int32_t(trow[j]) - q_bias) * int32_t(qptr[j]);
+                        dot[i] += acc;
+                    }
+                }
+                const size_t r0 = rt * 16u;
+                for (size_t i = 0; i < 16u; ++i) {
+                    y[r0 + i] += (float(dot[i]) - c_term) * step_b;
+                }
             }
         }
     }

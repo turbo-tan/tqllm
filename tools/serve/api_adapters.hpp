@@ -86,14 +86,15 @@ inline void copy_if(Json & out, const Json & in, const char * from, const char *
     if (const auto * v = field(in, from)) out.obj.emplace_back(to, *v);
 }
 
-// Codex / OpenAI efforts onto the server's (low, medium, xhigh; minimal / none = no thinking)
+// Codex / OpenAI efforts onto the server's (low, medium, high, xhigh; minimal / none = no thinking)
 inline void put_effort(Json & out, const std::string & effort) {
     if (effort.empty()) return;
     if (effort == "minimal" || effort == "none") {
         out.obj.emplace_back("chat_template_kwargs", O({{"enable_thinking", B(false)}}));
         return;
     }
-    out.obj.emplace_back("reasoning_effort", S(effort == "low" ? "low" : effort == "medium" ? "medium" : "xhigh"));
+    out.obj.emplace_back("reasoning_effort",
+                         S(effort == "low" || effort == "medium" || effort == "high" ? effort : "xhigh"));
 }
 
 } // namespace adapt
@@ -509,8 +510,8 @@ inline std::string messages_to_chat(const std::string & body, std::string & erro
 
 namespace adapt {
 inline std::string stop_reason(const std::string & finish, bool tools) {
-    if (tools || finish == "tool_calls") return "tool_use";
-    return finish == "length" ? "max_tokens" : "end_turn";
+    if (finish == "length") return "max_tokens";  // also behind a complete call: the client must see that the reply was cut
+    return tools || finish == "tool_calls" ? "tool_use" : "end_turn";
 }
 inline Json anthropic_usage(const Json * u) {
     return O({{"input_tokens", N(u && field(*u, "prompt_tokens") ? field(*u, "prompt_tokens")->num : 0)},
@@ -629,7 +630,7 @@ private:
                     if (!ev("content_block_start", O({{"index", N(idx_)}, {"content_block", O({{"type", S("tool_use")},
                                 {"id", S("toolu_" + unique_call(str_of(field(tc, "id"))))}, {"name", S(fn ? str_of(field(*fn, "name")) : "")}, {"input", O({})}})}})) ||
                         !ev("content_block_delta", O({{"index", N(idx_)}, {"delta", O({{"type", S("input_json_delta")},
-                                {"partial_json", S(fn ? str_of(field(*fn, "arguments")) : "")}})}})))
+                                {"partial_json", S(dump(tool_input(fn ? str_of(field(*fn, "arguments")) : "")))}})}})))
                         return false;
                 }
         }

@@ -4,7 +4,6 @@
 
 #include "image_format.hpp"
 
-#include "dequant.hpp"
 #include "fitq_file.hpp"
 #include "gguf.hpp"
 #include "hf_folder.hpp"
@@ -64,82 +63,23 @@ bool decode_image(const void * data, size_t bytes, std::vector<uint8_t> & rgb, i
 
 namespace {
 
-void ck(cudaError_t e) {
-    if (e != cudaSuccess) throw std::runtime_error(std::string("vision: ") + cudaGetErrorString(e));
-}
-void cb(cublasStatus_t s) {
-    if (s != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("vision: cuBLAS error " + std::to_string(int(s)));
-}
+using namespace vision_detail;
 
-struct DeviceOutOfMemory : std::runtime_error {
-    size_t requested = 0;
-    size_t free_at_fail = 0;
-    DeviceOutOfMemory(const std::string & msg, size_t req, size_t free_b)
-        : std::runtime_error(msg), requested(req), free_at_fail(free_b) {}
-};
-
-struct Dev {
-    void * p = nullptr;
-    size_t n = 0;
-    Dev() = default;
-    explicit Dev(size_t bytes) : n(bytes) {
-        const auto error = cudaMalloc(&p, bytes);
-        if (error == cudaErrorMemoryAllocation) {
-            size_t free = 0, total = 0;
-            const auto info = cudaMemGetInfo(&free, &total);
-            throw DeviceOutOfMemory(std::string("vision: ") + cudaGetErrorString(error) + " allocating " +
-                                    std::to_string(bytes) + " bytes" +
-                                    (info == cudaSuccess ? " (" + std::to_string(free) + " bytes free)" : ""),
-                                    bytes, info == cudaSuccess ? free : 0u);
-        }
-        ck(error);
-    }
-    Dev(Dev && o) noexcept : p(o.p), n(o.n) { o.p = nullptr, o.n = 0; }
-    Dev & operator=(Dev && o) noexcept {
-        std::swap(p, o.p);
-        std::swap(n, o.n);
-        return *this;
-    }
-    Dev(const Dev &) = delete;
-    ~Dev() {
-        if (p) cudaFree(p);
-    }
-    template <class T> T * as() const { return static_cast<T *>(p); }
-};
-
-uint16_t f32_to_f16_bits(float f) {
-    const __half h = __float2half_rn(f);
-    uint16_t b;
-    std::memcpy(&b, &h, 2);
-    return b;
-}
-float f16_bits_to_f32(uint16_t b) {
-    __half_raw r;
-    r.x = b;
-    return __half2float(__half(r));
-}
-
-// host FP32 copy of a tensor (F32, F16, or any type with a CPU reference: Q8_0, Q5_0 / Q5_1, K-quants)
+// host FP32 copy of a tensor (F32, F16, BF16, or any type with a CPU reference: Q8_0, Q5_0 / Q5_1, K-quants)
 std::vector<float> host_f32(const GgufFile & f, const std::string & name, size_t expect) {
     const auto it = f.tensors.find(name);
     if (it == f.tensors.end()) throw std::runtime_error("mmproj: missing tensor " + name);
+    uint64_t have = 1;
+    for (const uint64_t d : it->second.ne) have *= d;
+    if (have < expect)
+        throw std::runtime_error("mmproj: tensor " + name + " has " + std::to_string(have) +
+                                 " values, expected " + std::to_string(expect));
     const auto raw = f.read(it->second);
-    std::vector<float> out(expect);
-    if (it->second.type == GGML_F32 && raw.size() == expect * 4) std::memcpy(out.data(), raw.data(), raw.size());
-    else if (it->second.type == GGML_F16 && raw.size() == expect * 2)
-        for (size_t i = 0; i < expect; ++i) {
-            uint16_t b;
-            std::memcpy(&b, raw.data() + 2 * i, 2);
-            out[i] = f16_bits_to_f32(b);
-        }
-    else {
-        try {
-            dequantize_host(it->second.type, raw.data(), out.data(), int64_t(expect));
-        } catch (const std::exception & e) {
-            throw std::runtime_error("mmproj: tensor " + name + " (type " + std::to_string(it->second.type) + "): " + e.what());
-        }
+    try {
+        return decode_f32_bytes(it->second.type, raw.data(), raw.size(), expect);
+    } catch (const std::runtime_error & e) {
+        throw std::runtime_error("mmproj: tensor " + name + " (type " + std::to_string(it->second.type) + "): " + e.what());
     }
-    return out;
 }
 
 struct Lin {  // y[n][out] = x[n][in] W^T + b; W F16 [out][in]
@@ -157,13 +97,18 @@ public:
     Qwen3VL(const GgufFile & f, cudaStream_t s) : st(s) {
         if (f.kv.count("clip.projector_type") == 0 || f.kv.at("clip.projector_type").str != "qwen3vl_merger")
             throw std::runtime_error("mmproj: only projector qwen3vl_merger is supported");
-        n_embd = int(f.num("clip.vision.embedding_length"));
-        n_ff = int(f.num("clip.vision.feed_forward_length"));
-        n_layer = int(f.num("clip.vision.block_count"));
-        n_head = int(f.num("clip.vision.attention.head_count"));
-        patch = int(f.num("clip.vision.patch_size"));
-        proj = int(f.num("clip.vision.projection_dim"));
-        merge = int(f.num("clip.vision.spatial_merge_size", 2));
+        auto size = [&](const char * k, uint64_t most, uint64_t fallback = 0) {
+            const uint64_t v = f.count(std::string("clip.vision.") + k, fallback, most);
+            if (v == 0) throw std::runtime_error(std::string("mmproj: clip.vision.") + k + " is missing or 0");
+            return int(v);
+        };
+        n_embd = size("embedding_length", 65536);
+        n_ff = size("feed_forward_length", 262144);
+        n_layer = size("block_count", 1024);
+        n_head = size("attention.head_count", 1024);
+        patch = size("patch_size", 256);
+        proj = size("projection_dim", 65536);
+        merge = size("spatial_merge_size", 256, 2);
         eps = float(f.num("clip.vision.attention.layer_norm_epsilon", 1e-6));
         if (const auto it = f.kv.find("clip.vision.is_deepstack_layers"); it != f.kv.end())
             for (double v : it->second.arr)
@@ -177,38 +122,42 @@ public:
                 stdv[c] = float(it->second.arr[c]);
         }
         set_token_limits(8, 4096);
-        cb(cublasCreate(&blas));
+        cb(cublasCreate(&blas.h));
         cb(cublasSetStream(blas, st));
 
         // patch conv: both temporal kernels see the same frame -> one kernel W0 + W1, [n_embd][3 * patch * patch]
         const size_t kk = size_t(3) * patch * patch;
         auto w0 = host_f32(f, "v.patch_embd.weight", kk * n_embd), w1 = host_f32(f, "v.patch_embd.weight.1", kk * n_embd);
         for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
-        patch_w = up(w0);
-        patch_b = up(host_f32(f, "v.patch_embd.bias", n_embd));
-        const auto & pe = f.tensors.at("v.position_embd.weight");
-        pos_side = int(std::lround(std::sqrt(double(pe.ne[1]))));
-        pos_tab = host_f32(f, "v.position_embd.weight", size_t(n_embd) * pe.ne[1]);
+        patch_w = upload_f32(w0);
+        patch_b = upload_f32(host_f32(f, "v.patch_embd.bias", n_embd));
+        // a square grid of positions, each n_embd wide: encode_impl reads up to position (pos_side - 1, pos_side - 1)
+        const auto pe = f.tensors.find("v.position_embd.weight");
+        if (pe == f.tensors.end()) throw std::runtime_error("mmproj: missing tensor v.position_embd.weight");
+        const auto & ne = pe->second.ne;
+        if (ne.size() != 2 || ne[0] != uint64_t(n_embd) || ne[1] == 0 || ne[1] > uint64_t(1) << 24)
+            throw std::runtime_error("mmproj: v.position_embd.weight must be " + std::to_string(n_embd) + " wide with one row per position");
+        pos_side = int(std::lround(std::sqrt(double(ne[1]))));
+        if (uint64_t(pos_side) * uint64_t(pos_side) != ne[1])
+            throw std::runtime_error("mmproj: v.position_embd.weight has " + std::to_string(ne[1]) + " positions, not a square grid");
+        pos_tab = host_f32(f, "v.position_embd.weight", size_t(n_embd) * size_t(ne[1]));
         blk.resize(size_t(n_layer));
         for (int l = 0; l < n_layer; ++l) {
             const std::string p = "v.blk." + std::to_string(l) + ".";
             auto & B = blk[size_t(l)];
-            B.ln1w = up(host_f32(f, p + "ln1.weight", n_embd));
-            B.ln1b = up(host_f32(f, p + "ln1.bias", n_embd));
-            B.ln2w = up(host_f32(f, p + "ln2.weight", n_embd));
-            B.ln2b = up(host_f32(f, p + "ln2.bias", n_embd));
+            B.ln1w = upload_f32(host_f32(f, p + "ln1.weight", n_embd));
+            B.ln1b = upload_f32(host_f32(f, p + "ln1.bias", n_embd));
+            B.ln2w = upload_f32(host_f32(f, p + "ln2.weight", n_embd));
+            B.ln2b = upload_f32(host_f32(f, p + "ln2.bias", n_embd));
             B.qkv = lin(f, p + "attn_qkv", n_embd, 3 * n_embd);
             B.o = lin(f, p + "attn_out", n_embd, n_embd);
             B.up = lin(f, p + "ffn_up", n_embd, n_ff);
             B.down = lin(f, p + "ffn_down", n_ff, n_embd);
         }
-        post_w = up(host_f32(f, "v.post_ln.weight", n_embd));
-        post_b = up(host_f32(f, "v.post_ln.bias", n_embd));
+        post_w = upload_f32(host_f32(f, "v.post_ln.weight", n_embd));
+        post_b = upload_f32(host_f32(f, "v.post_ln.bias", n_embd));
         mm0 = lin(f, "mm.0", 4 * n_embd, 4 * n_embd);
         mm2 = lin(f, "mm.2", 4 * n_embd, proj);
-    }
-    ~Qwen3VL() override {
-        if (blas) cublasDestroy(blas);
     }
 
     int embd() const override { return proj; }
@@ -390,7 +339,7 @@ private:
     }
 
     cudaStream_t st;
-    cublasHandle_t blas = nullptr;
+    CublasHandle blas;
     int n_embd = 0, n_ff = 0, n_layer = 0, n_head = 0, patch = 0, proj = 0, merge = 2, pos_side = 0;
     int min_tok = 8, max_tok = 4096;
     int min_px = 0, max_px = 0;
@@ -403,11 +352,6 @@ private:
     Dev d_cols, d_pos, d_x, d_t, d_qkv, d_a, d_f, d_h, d_s, d_out;
     static constexpr int QB = 1024;  // attention query block (scores QB x N FP32)
 
-    Dev up(const std::vector<float> & v) {
-        Dev d(v.size() * 4);
-        ck(cudaMemcpy(d.p, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
-        return d;
-    }
     Lin lin(const GgufFile & f, const std::string & p, int in, int out) {
         Lin L;
         L.in = in;
@@ -417,7 +361,7 @@ private:
         for (size_t i = 0; i < w.size(); ++i) h[i] = f32_to_f16_bits(w[i]);
         L.w = Dev(h.size() * 2);
         ck(cudaMemcpy(L.w.p, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
-        L.b = up(host_f32(f, p + ".bias", size_t(out)));
+        L.b = upload_f32(host_f32(f, p + ".bias", size_t(out)));
         return L;
     }
     VisionShape shape() const { return {n_embd, n_ff, patch, proj, merge, QB}; }

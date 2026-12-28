@@ -52,10 +52,27 @@ inline size_t host_ram_bytes() {
     }
     return host_ram_limit(ram, read("/sys/fs/cgroup/memory/memory.limit_in_bytes"));
 }
+// File-backed bytes pinned by this process via cudaHostRegister (read-only mmap tables such as PLE):
+// pin_user_pages keeps those pages out of reclaim without deducting them from /proc/meminfo MemAvailable or
+// cgroup non-reclaimable totals, so callers track their registered spans here and host_available_bytes() /
+// usable_free_bytes() subtract them.
+inline std::atomic<size_t> & registered_file_bytes() {
+    static std::atomic<size_t> bytes{0};
+    return bytes;
+}
+inline void note_registered_file_bytes(size_t bytes) noexcept {
+    registered_file_bytes().fetch_add(bytes, std::memory_order_relaxed);
+}
+inline void unnote_registered_file_bytes(size_t bytes) noexcept {
+    auto & cur = registered_file_bytes();
+    size_t v = cur.load(std::memory_order_relaxed);
+    while (!cur.compare_exchange_weak(v, v > bytes ? v - bytes : 0, std::memory_order_relaxed)) {}
+}
 // What a cgroup with limit `limit_text` (memory.max) and usage `stat_text` (memory.stat) can still give this process:
 // the limit less what reclaim cannot free: anon, shmem (CUDA pinned host memory is shmem: a tqserve OOM-killed in a 64 GB
-// scope held 64.4 GB of shmem-rss and 2.3 GB anon), kernel and socket memory; the rest of the file cache is reclaimable. SIZE_MAX with no limit. /proc/meminfo's MemAvailable is the whole machine's figure: a server in
-// a 64 GB scope on a 125 GB box saw 110 GB "available" and sized its pinned host buffers from that.
+// scope held 64.4 GB of shmem-rss and 2.3 GB anon), kernel, and socket memory; the rest of the file cache is reclaimable.
+// SIZE_MAX with no limit. /proc/meminfo's MemAvailable is the whole machine's figure: a server in a 64 GB scope on a
+// 125 GB box saw 110 GB "available" and sized its pinned host buffers from that.
 inline size_t cgroup_available(const std::string & limit_text, const std::string & stat_text) {
     const size_t limit = host_ram_limit(SIZE_MAX, limit_text);
     if (limit == SIZE_MAX || limit >= (size_t(1) << 62)) return SIZE_MAX;
@@ -111,7 +128,8 @@ inline size_t host_available_bytes(const std::string & meminfo_text) {
     avail = std::min(avail, cgroup_v1_available(read("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
                                                 read("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
                                                 read("/sys/fs/cgroup/memory/memory.stat")));
-    return avail;
+    const size_t reg = registered_file_bytes().load(std::memory_order_relaxed);
+    return avail > reg ? avail - reg : 0;
 }
 // Cross-platform available host RAM capped by the process RAM limit (Linux /proc/meminfo + cgroup, Windows GlobalMemoryStatusEx).
 inline size_t host_available_ram_bytes() {
@@ -125,7 +143,9 @@ inline size_t host_available_ram_bytes() {
         }
     }
     const size_t os_avail = tqllm::os::available_ram_bytes();
-    return limit ? std::min(os_avail, limit) : os_avail;
+    const size_t reg = registered_file_bytes().load(std::memory_order_relaxed);
+    const size_t avail = os_avail > reg ? os_avail - reg : 0;
+    return limit ? std::min(avail, limit) : avail;
 }
 // True under WSL / WSL2 (Linux kernel banner contains "Microsoft" / "microsoft").
 inline bool is_wsl() {
@@ -138,7 +158,10 @@ inline bool is_wsl() {
     return wsl;
 }
 inline size_t usable_free_bytes(size_t cuda_free, size_t total, bool integrated, const std::string & meminfo) {
-    return integrated ? std::min(total, std::max(cuda_free, meminfo_available(meminfo))) : cuda_free;
+    const size_t mi = meminfo_available(meminfo);
+    const size_t reg = registered_file_bytes().load(std::memory_order_relaxed);
+    const size_t mi_avail = mi > reg ? mi - reg : 0;
+    return integrated ? std::min(total, std::max(cuda_free, mi_avail)) : cuda_free;
 }
 // --vram-budget: this process's own ceiling on every device, in bytes (0: none). Everything an engine sizes from free memory
 // asks device_free_bytes() (device_free_cuda.hpp), which never says more than the ceiling leaves, so one place keeps it for
@@ -185,7 +208,8 @@ inline size_t size_under_ceiling(size_t total) {
 inline size_t room_under(size_t ceiling, size_t used) {
     return !ceiling ? std::numeric_limits<size_t>::max() : ceiling > used ? ceiling - used : 0;
 }
-inline bool host_ram_fits(size_t need_bytes, size_t available_bytes, size_t min_keep_bytes = size_t(2) << 30) {
+constexpr size_t kHostRamKeep = size_t(2) << 30;  // left available after a pinned host buffer
+inline bool host_ram_fits(size_t need_bytes, size_t available_bytes, size_t min_keep_bytes = kHostRamKeep) {
     return !available_bytes || !need_bytes || (need_bytes <= available_bytes && available_bytes - need_bytes >= min_keep_bytes);
 }
 inline std::pair<std::mutex, std::vector<std::function<void()>>> & host_reclaim_hooks() {
@@ -206,7 +230,7 @@ inline void reclaim_host_caches() {
     }
     for (auto & fn : fns) fn();
 }
-inline void require_host_ram_for(const char * what, size_t need_bytes, size_t min_keep_bytes = size_t(2) << 30) {
+inline void require_host_ram_for(const char * what, size_t need_bytes, size_t min_keep_bytes = kHostRamKeep) {
     auto read_avail = [] {
         std::ifstream mi("/proc/meminfo");
         const std::string text = mi ? std::string(std::istreambuf_iterator<char>(mi), {}) : std::string();

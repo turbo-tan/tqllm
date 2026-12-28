@@ -107,9 +107,6 @@ public:
         if(stats) {stats[0]=steps_;stats[1]=drafted_;stats[2]=accepted_;stats[3]=uint64_t(std::chrono::duration<double,std::micro>(Clock::now()-decode_start_).count());stats[4]=prefill_us_;}
         return output_;
     }
-    std::vector<uint32_t> generate_spec(const std::vector<uint32_t>& prompt,uint32_t count,int depth,uint64_t* stats) override {
-        spec_begin(prompt,count,depth);while(spec_advance()) {}return spec_finish(stats);
-    }
     void synchronize() override {mx::synchronize();}
     uint32_t layers() const override {return uint32_t(model_.layer_count());}
     uint32_t hidden() const override {return uint32_t(model_.hidden_size());}

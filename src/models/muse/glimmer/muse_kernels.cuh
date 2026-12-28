@@ -36,12 +36,16 @@ void rms_scaleless(const bf16 * x, bf16 * y, int rows, int n, float eps, cudaStr
 void rms_centered(const bf16 * x, const float * w, bf16 * y, int rows, int n, float eps, float offset, cudaStream_t s);
 
 // Fused in-place scale-free embed_norm on x [rows, n] + layer-0 attn_norm into prenorm_out.
+// When part != nullptr with sufficient capacity, sm_70 small-row calls split across multiple CTAs per row.
 void rms_scaleless_and_prenorm(bf16 * x, const float * attn_norm_w, void * prenorm_out,
-                               int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s);
+                               int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s,
+                               float * part = nullptr, size_t part_floats = 0);
 
 // Centered RMSNorm with direct basis conversion (Bf16 / F16Plain / F16Tq3Rot32 / F16Tq4Rot128).
+// When part != nullptr with sufficient capacity, sm_70 small-row calls split across multiple CTAs per row.
 void rms_centered_prep(const bf16 * x, const float * w, void * out,
-                       int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s);
+                       int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s,
+                       float * part = nullptr, size_t part_floats = 0);
 
 // Fused norm / residual / SwiGLU -> FQ4 per-token INT8 B-fragment tiles + Fq4ActGrp metadata (1 <= rows <= 16, n <= 8192 / ff <= 20480).
 void rms_scaleless_and_prenorm_fq4(bf16 * x, const float * attn_norm_w, void * x_tiles, void * act_meta,
@@ -110,12 +114,17 @@ void prep_qkv_quant(const bf16 * q_in, size_t q_in_stride,
                     float eps, const int * dpos, cudaStream_t s);
 
 // Fused causal / SWA GQA attention (HD = 128) + sigmoid output gate + basis preparation for o_proj.
+// `gate` and `gate_stride` (in bf16 elements) must satisfy 8-byte alignment (gate_stride % 4 == 0).
+// When `picks != nullptr`, reads picked KV cache positions directly (`picks[row * pick_width + k]`) for active
+// rows in `row_mask` without gathering K/V rows (bit-identical to gathering into a contiguous buffer).
 void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
                            const bf16 * gate, size_t gate_stride,
                            void * out, float * part, const int * dpos,
                            int rows, int seq_hint, int n_head, int n_head_kv,
                            float scale, int window, int ring, PrepOut mode, cudaStream_t s,
-                           const int * d_tree_dep = nullptr, const uint16_t * d_tree_anc = nullptr);
+                           const int * d_tree_dep = nullptr, const uint16_t * d_tree_anc = nullptr,
+                           const int32_t * picks = nullptr, int pick_width = 0,
+                           uint32_t row_mask = 0xffffffffu);
 
 // Same as attention_hd128_gated for Q4-g32 K/V planes (global NoPE layers, ring == 0).
 void attention_hd128_gated_q4(const bf16 * q, const uint8_t * kc_q, const uint8_t * vc_q,
@@ -133,7 +142,9 @@ void attention_hd128_gated_quant(const bf16 * q, const void * kc, const void * v
                                  void * out, float * part, const int * dpos,
                                  int rows, int seq_hint, int n_head, int n_head_kv,
                                  float scale, PrepOut mode, cudaStream_t s,
-                                 const int * d_tree_dep = nullptr, const uint16_t * d_tree_anc = nullptr);
+                                 const int * d_tree_dep = nullptr, const uint16_t * d_tree_anc = nullptr,
+                                 const int32_t * picks = nullptr, int pick_width = 0,
+                                 uint32_t row_mask = 0xffffffffu);
 
 // Per-layer KV plane compaction descriptor for speculative tree verification commit.
 struct MuseTreeKvDesc {
@@ -153,15 +164,18 @@ void compact_tree_feat(bf16 * feat, size_t feat_dim, const int * d_path, int m, 
 // Shared split-K partial merge + sigmoid output gate + basis prep for HD = 128 decode/verify.
 void attention_hd128_merge_gate(const float * part, const bf16 * gate, size_t gate_stride,
                                 void * out, int rows, int n_head, int n_splits,
-                                PrepOut mode, cudaStream_t s);
+                                PrepOut mode, cudaStream_t s,
+                                uint32_t row_mask = 0xffffffffu);
 
 // Muse attention output gate before o_proj: y[i] = attn_out[i] * sigmoid(gate[i]).
 void attn_sigmoid_gate(const bf16 * attn_out, const bf16 * gate, bf16 * y, size_t n, cudaStream_t s);
 
 // Fused post-norm on pr + residual add into x + optional next pre-norm with basis preparation.
+// When part != nullptr with sufficient capacity, sm_70 small-row calls split across multiple CTAs per row.
 void post_resid_prenorm_prep(const bf16 * pr, const float * post_w, float post_eps, float post_offset,
                              bf16 * x, const float * next_w, float next_eps, float next_offset,
-                             void * next_out, int rows, int n, PrepOut next_mode, cudaStream_t s);
+                             void * next_out, int rows, int n, PrepOut next_mode, cudaStream_t s,
+                             float * part = nullptr, size_t part_floats = 0);
 
 // Muse SwiGLU MLP activation: y[i] = silu(gate[i]) * up[i].
 void swiglu(const bf16 * gate, const bf16 * up, bf16 * y, size_t n, cudaStream_t s);

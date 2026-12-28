@@ -395,8 +395,15 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
     rows = std::min<size_t>(size_t(slot_context()), std::max<size_t>(rows ? rows : tqllm::flashnext::cached_sequence_rows(size_t(p), 0, size_t(slot_context())), size_t(p) + 16));
     {   // room: what is short comes from the banks' slots (as grow_kept), never below the verify floor
         ck(tqllm::trim_device_pool());
-        const size_t fr = tqllm::device_free_bytes();
-        if (const size_t give = tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, (rows + 1023) / 1024 * 1024, fr, f_.seq_fixed, false)) {
+        size_t fr = tqllm::device_free_bytes();
+        const size_t park_rows = (rows + 1023) / 1024 * 1024;
+        size_t give = tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, park_rows, fr, f_.seq_fixed, false);
+        if (give && f_.cp->gpu_embd_bytes() > 0) {
+            (void) release_gpu_embd_if_loaded("prompt park resume");
+            fr = tqllm::device_free_bytes();
+            give = tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, park_rows, fr, f_.seq_fixed, false);
+        }
+        if (give) {
             const int floor = std::max(int(slots_.size()) * c.topk, tqllm::flashnext::verify_slot_min(f_.drafts, c.topk));
             const int n = banks().shrink(give, floor);
             std::fprintf(stderr, "tqllm: prompt park: the resumed state needs %zu MB more: %d expert banks gave slots back\n", give >> 20, n);

@@ -1882,8 +1882,8 @@ void test_gdp_hr_order() {
 
 void test_host_chunk_mmap_returns_ram_under_mallopt() {
     size_t mapped = 123;
-    CHECK(nemochonk_mmap_host_chunk(0, true, mapped) == nullptr && mapped == 0);
-    CHECK(nemochonk_mmap_host_chunk(std::numeric_limits<size_t>::max() - 1024u, true, mapped) == nullptr && mapped == 0);
+    CHECK(host_mmap_chunk(0, true, mapped) == nullptr && mapped == 0);
+    CHECK(host_mmap_chunk(std::numeric_limits<size_t>::max() - 1024u, true, mapped) == nullptr && mapped == 0);
 
 #if defined(__linux__)
     auto read_vm_rss_bytes = []() -> size_t {
@@ -1910,14 +1910,14 @@ void test_host_chunk_mmap_returns_ram_under_mallopt() {
     constexpr size_t kChunkB = size_t(64) << 20;
     constexpr size_t kThpAlign = size_t(2) << 20;
     const size_t rss0 = read_vm_rss_bytes();
-    void * p = nemochonk_mmap_host_chunk(kChunkB, /*align_2m=*/true, mapped);
+    void * p = host_mmap_chunk(kChunkB, /*align_2m=*/true, mapped);
     CHECK(p != nullptr && mapped == kChunkB);
     CHECK((reinterpret_cast<uintptr_t>(p) & (kThpAlign - 1u)) == 0);
     std::memset(p, 0x5A, mapped);
     CHECK(cudaHostRegister(p, mapped, cudaHostRegisterPortable) == cudaSuccess);
     const size_t rss_peak = read_vm_rss_bytes();
     CHECK(cudaHostUnregister(p) == cudaSuccess);
-    nemochonk_munmap_host_chunk(p, mapped);
+    host_munmap_chunk(p, mapped);
     const size_t rss_after = read_vm_rss_bytes();
     if (rss0 > 0) {
         CHECK(rss_peak >= rss0 + (size_t(48) << 20));
@@ -1926,10 +1926,10 @@ void test_host_chunk_mmap_returns_ram_under_mallopt() {
 
     // Non-2M page-aligned chunk check
     const size_t odd_b = (size_t(5) << 20) + 123u;
-    void * p2 = nemochonk_mmap_host_chunk(odd_b, /*align_2m=*/false, mapped);
+    void * p2 = host_mmap_chunk(odd_b, /*align_2m=*/false, mapped);
     CHECK(p2 != nullptr && mapped >= odd_b && (mapped % 4096u) == 0);
     std::memset(p2, 0xA5, odd_b);
-    nemochonk_munmap_host_chunk(p2, mapped);
+    host_munmap_chunk(p2, mapped);
 
     // Super-window h_host (96 MiB) must be released back to Linux on ~NemoChonkSuperWork(),
     // even while SuperStageCache remains alive across decode/rebalance.

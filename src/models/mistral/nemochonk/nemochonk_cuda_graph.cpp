@@ -14,6 +14,19 @@
 namespace tqllm {
 using namespace tqllm_cuda;
 
+namespace {
+template <class State, class Fn>
+void for_each_layer_slot(State & dg, bool include_mtp, Fn && fn) {
+    for (auto & by_n : dg.layer_graphs) {
+        for (auto & bg : by_n) bg.for_each(fn);
+    }
+    for (auto & hg : dg.head_graphs) fn(hg);
+    if (include_mtp) {
+        for (auto & mg : dg.mtp_graphs) mg.for_each(fn);
+    }
+}
+}  // namespace
+
 bool NemoChonkCuda::graph_trace_on() noexcept {
     static const bool on = debug_on("nc_place_trace");
     return on;
@@ -21,46 +34,34 @@ bool NemoChonkCuda::graph_trace_on() noexcept {
 
 size_t NemoChonkCuda::layer_graph_live_count() const noexcept {
     size_t live = 0;
-    for (const auto & by_n : decode_graphs.layer_graphs) {
-        for (const auto & bg : by_n) live += bg.live_count();
-    }
-    for (const auto & hg : decode_graphs.head_graphs) live += size_t(hg.live());
-    for (const auto & mg : decode_graphs.mtp_graphs) live += mg.live_count();
+    for_each_layer_slot(decode_graphs, /*include_mtp=*/true,
+                        [&](const auto & sl) noexcept { live += size_t(sl.live()); });
     return live;
-}
-
-void NemoChonkCuda::clear_trunk_layer_graphs() noexcept {
-    size_t live = 0;
-    for (auto & by_n : decode_graphs.layer_graphs) {
-        for (auto & bg : by_n) {
-            live += bg.live_count();
-            bg.clear();
-        }
-    }
-    for (auto & hg : decode_graphs.head_graphs) {
-        live += size_t(hg.live());
-        hg.clear();
-    }
-    if (live > 0) ++decode_graphs.layer_invalidations;
 }
 
 void NemoChonkCuda::clear_layer_graphs() noexcept {
     size_t live = 0;
-    for (auto & by_n : decode_graphs.layer_graphs) {
-        for (auto & bg : by_n) {
-            live += bg.live_count();
-            bg.clear();
-        }
-    }
-    for (auto & hg : decode_graphs.head_graphs) {
-        live += size_t(hg.live());
-        hg.clear();
-    }
-    for (auto & mg : decode_graphs.mtp_graphs) {
-        live += mg.live_count();
-        mg.clear();
-    }
+    for_each_layer_slot(decode_graphs, /*include_mtp=*/true, [&](auto & sl) noexcept {
+        live += size_t(sl.live());
+        sl.clear();
+    });
     if (live > 0) ++decode_graphs.layer_invalidations;
+}
+
+void NemoChonkCuda::clear_selective_decode_graphs(uint32_t flag_mask) noexcept {
+    const bool runner_live = decode_graphs.runner.plan().live_count() > 0u;
+    const size_t cleared_lg = decode_graphs.layer_runner.invalidate_slots(
+        s(),
+        [&](auto && fn) {
+            for_each_layer_slot(decode_graphs, /*include_mtp=*/true, [&](auto & sl) {
+                if (sl.live() && ((uint32_t(sl.key()) & flag_mask) != 0u)) fn(sl);
+            });
+        },
+        "before selective decode graph invalidation",
+        /*force_drain=*/runner_live,
+        /*rethrow_on_fatal=*/false);
+    if (runner_live || cleared_lg > 0u) decode_graphs.runner.clear();
+    if (cleared_lg > 0u) ++decode_graphs.layer_invalidations;
 }
 
 bool NemoChonkCuda::prepare_layer_graph_pos(int pos, int n, NemoChonkDsaGraphPlan & dsa_plan) {
@@ -71,31 +72,27 @@ bool NemoChonkCuda::prepare_layer_graph_pos(int pos, int n, NemoChonkDsaGraphPla
     return layer_graphs_enabled();
 }
 
-void NemoChonkCuda::upload_layer_graph_pos(int pos, const char * what) {
+void NemoChonkCuda::upload_layer_graph_pos(int pos, int n, const char * what) {
     graph_pos_up.wait(what);
-    *decode_graphs.pinned_pos = pos;
-    nemochonk_check(cudaMemcpyAsync(decode_graphs.d_pos, decode_graphs.pinned_pos, sizeof(int),
+    decode_graphs.pinned_pos[0] = pos;
+    decode_graphs.pinned_pos[1] = pos + std::max(0, n - 1);
+    nemochonk_check(cudaMemcpyAsync(decode_graphs.d_pos, decode_graphs.pinned_pos, 2u * sizeof(int),
                                     cudaMemcpyHostToDevice, s()), what);
     graph_pos_up.record(s(), what);
 }
 
-void NemoChonkCuda::clear_stale_partial_slots(DecodeGraphState::LayerGraphTriplet & lg) {
-    if (!lg.pre.live() && !lg.post.live()) return;
-    if (!drain_streams()) {
-        unusable = true;
-        if (tp) tp->shutdown();
-    }
-    require_usable();
-    lg.pre.clear();
-    lg.post.clear();
+void NemoChonkCuda::clear_stale_partial_slot(DecodeGraphState::LayerGraphPair & lg) {
+    if (!lg.post.live()) return;
+    decode_graphs.layer_runner.invalidate_slots(
+        s(), [&](auto && fn) { lg.for_each(fn); }, "before partial-to-full graph replacement");
     ++decode_graphs.layer_invalidations;
 }
 
 void NemoChonkCuda::init_decode_graphs() {
     decode_graphs.fail_next_capture = false;
     decode_graphs.step_free_vram = std::numeric_limits<size_t>::max();
-    if (!decode_graphs.d_pos) decode_graphs.d_pos = alloc<int>(1);
-    if (!decode_graphs.pinned_pos) decode_graphs.pinned_pos = alloc_host<int>(1);
+    if (!decode_graphs.d_pos) decode_graphs.d_pos = alloc<int>(2);
+    if (!decode_graphs.pinned_pos) decode_graphs.pinned_pos = alloc_host<int>(2);
     GraphRunnerHooks hooks{};
     hooks.drain_streams = [this]() noexcept { return drain_streams(); };
     hooks.on_fatal_drain = [this]() {
@@ -131,15 +128,16 @@ void NemoChonkCuda::init_decode_graphs() {
 }
 
 void NemoChonkCuda::clear_decode_graphs(bool release_pos) noexcept {
-    if (decode_graphs.runner.plan().live_count() > 0 || layer_graph_live_count() > 0 ||
-        graph_pos_up.busy() || release_pos) {
-        if (!drain_streams()) {
-            unusable = true;
-            if (tp) tp->shutdown();
-        }
-    }
+    const bool extra_drain = decode_graphs.runner.plan().live_count() > 0u ||
+                             graph_pos_up.busy() || release_pos;
+    const size_t cleared_lg = decode_graphs.layer_runner.invalidate_slots(
+        s(),
+        [&](auto && fn) { for_each_layer_slot(decode_graphs, /*include_mtp=*/true, fn); },
+        "before decode graph teardown",
+        /*force_drain=*/extra_drain,
+        /*rethrow_on_fatal=*/false);
     decode_graphs.runner.clear();
-    clear_layer_graphs();
+    if (cleared_lg > 0u) ++decode_graphs.layer_invalidations;
     if (release_pos) {
         graph_pos_up = CopyFence{};
         decode_graphs.d_pos = nullptr;
@@ -178,20 +176,63 @@ bool NemoChonkCuda::all_local_moe_full_resident(std::vector<uint64_t> * bank_gen
     return true;
 }
 
+bool NemoChonkCuda::a8_exp_ws_fits(int mi, int n) const {
+    if (mi < 0 || size_t(mi) >= moe_a8_fmts.size()) return true;
+    const WeightFormat * u_fmt = moe_a8_fmts[size_t(mi)][0];
+    const WeightFormat * d_fmt = moe_a8_fmts[size_t(mi)][1];
+    if (!u_fmt && !d_fmt) return true;
+    // Mixed A8/non-A8 at n > 1 falls through to expert_gemm() with null scratch -> unsafe in graph capture.
+    if ((u_fmt == nullptr) != (d_fmt == nullptr) && n > 1) return false;
+    const int L = cfg.moe_latent_dim, F = moe_ff_of(mi), K = cfg.n_expert_used;
+    const A8ExpertRoutes r_flat{nullptr, nullptr, nullptr, n, K};
+    auto need = tqllm::a8_expert_ws_need(u_fmt, d_fmt, L, F, r_flat, /*paired=*/false);
+    if (n > 1 && !(dmap_gu && dmap_dn && n <= kNemoChonkCpuSmallMax && n * K <= 1024)) {
+        const int dummy = 0;
+        const A8ExpertRoutes r_grp{nullptr, &dummy, &dummy, n, K, cfg.n_expert, n};
+        const auto gn = tqllm::a8_expert_ws_need(u_fmt, d_fmt, L, F, r_grp, /*paired=*/false);
+        need.act = std::max(need.act, gn.act);
+        need.extra = std::max(need.extra, gn.extra);
+    }
+    return a8_ws_fits(a8_exp_act_ws, a8_exp_act_ws_bytes, need.act) &&
+           a8_ws_fits(a8_exp_extra_ws, a8_exp_extra_ws_bytes, need.extra);
+}
+
+bool NemoChonkCuda::layer_a8_dense_ws_fits(const NemoChonkLayer & w, int n) const {
+    for (const Mat * m : {&w.wq, &w.wk, &w.wv, &w.wo,
+                          &w.gdp_fused, &w.gdp_qkvg_fused, &w.gdp_qk_fused, &w.gdp_v_fused, &w.gdp_vg_fused,
+                          &w.gdp_ab_fused, &w.dsa_fused, &w.dsa_qkv_fused, &w.dsa_idx_fused,
+                          &w.wg, &w.w_alpha, &w.w_beta, &w.idx_wqb, &w.idx_wk, &w.idx_proj,
+                          &w.ffn_up, &w.ffn_down, &w.router, &w.latent_down, &w.latent_up,
+                          &w.moe_pre_fused, &w.shared_up, &w.shared_down}) {
+        if (!a8_dense_ws_fits(*m, n, a8_dense_ws, a8_dense_ws_bytes)) return false;
+    }
+    return true;
+}
+
+bool NemoChonkCuda::decode_graph_a8_ws_fits(int n, bool include_head) const {
+    if (include_head && !a8_dense_ws_fits(head, n, a8_dense_ws, a8_dense_ws_bytes)) return false;
+    for (const auto & w : local) {
+        if (!layer_a8_dense_ws_fits(w, n)) return false;
+        if (w.has_moe && !a8_exp_ws_fits(w.moe_idx, n)) return false;
+    }
+    return true;
+}
+
 bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, bool sample, bool save_verify,
                                          bool need_logits_on_rank0, bool client, uint32_t * next_out) {
     if (!save_verify && n != 1) return false;
     const bool eligible = nemochonk_can_graph_step(
         /*is_prefill=*/false, /*has_capture=*/moe_dump->on(), pos, n, kNemoChonkVerifyMax,
         decode_graphs_disabled(), graph_trace_on(),
-        decode_graphs.d_pos != nullptr && decode_graphs.pinned_pos != nullptr, true);
+        decode_graphs.d_pos != nullptr && decode_graphs.pinned_pos != nullptr, true) &&
+        decode_graph_a8_ws_fits(n, (hi == cfg.n_layer) && sample);
     if (!eligible && decode_graphs.runner.plan().live_count() == 0) return false;
 
     std::vector<uint64_t> cur_gens;
     const bool all_res = all_local_moe_full_resident(&cur_gens);
     if (!all_res) {
         if (decode_graphs.runner.plan().live_count() > 0) {
-            clear_decode_graphs();
+            clear_bank_decode_graphs();
             require_usable();
         }
         return false;
@@ -208,26 +249,17 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
     }
 
     if (!all_local_moe_full_resident(&cur_gens)) {
-        clear_decode_graphs();
+        clear_bank_decode_graphs();
         require_usable();
         return false;
     }
 
     // Reclaim any superseded partial-VRAM trunk/head layer graphs now that full-step capture owns the trunk.
-    {
-        size_t trunk_live = 0;
-        for (const auto & by_n : decode_graphs.layer_graphs) {
-            for (const auto & bg : by_n) trunk_live += bg.live_count();
-        }
-        for (const auto & hg : decode_graphs.head_graphs) trunk_live += size_t(hg.live());
-        if (trunk_live > 0) {
-            if (!drain_streams()) {
-                unusable = true;
-                if (tp) tp->shutdown();
-            }
-            require_usable();
-            clear_trunk_layer_graphs();
-        }
+    if (decode_graphs.layer_runner.invalidate_slots(
+            s(),
+            [&](auto && fn) { for_each_layer_slot(decode_graphs, /*include_mtp=*/false, fn); },
+            "before full-step graph capture") > 0u) {
+        ++decode_graphs.layer_invalidations;
     }
 
     const bool is_head_rank = (hi == cfg.n_layer);
@@ -246,25 +278,25 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
     key.idx_scores_ptr = reinterpret_cast<uintptr_t>(dsa_idx_scores);
 
     graph_pos_up.wait("nemochonk: decode graph position");
-    *decode_graphs.pinned_pos = pos;
+    decode_graphs.pinned_pos[0] = pos;
+    decode_graphs.pinned_pos[1] = pos + std::max(0, n - 1);
 
     const int H = cfg.hidden, S = cfg.hc_mult;
     if (lo == 0) {
         embedding.gather_f32(ids, size_t(n), pinned_embed);
     } else {
-        const auto t_wait0 = std::chrono::steady_clock::now();
+        const auto t_wait0 = debug_on("profile")
+                                 ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
         flush_deferred_async_promotes();
         relay_streams(/*send=*/false, n);
         synchronize_blocking("waiting for incoming peer relay");
-        const double dt_us = std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - t_wait0).count();
-        if (debug_on("profile")) dec_prof.relay_ms += dt_us * 1.0e-3;
-        if (dt_us > 10.0) last_relay_wait_us = last_relay_wait_us > 0.0 ? (0.75 * last_relay_wait_us + 0.25 * dt_us) : dt_us;
+        note_relay_wait(t_wait0);
     }
 
     auto emit_body = [&](const int * d_pos_ptr, const NemoChonkDsaGraphPlan * plan_ptr) {
         if (d_pos_ptr) {
-            nemochonk_check(cudaMemcpyAsync(decode_graphs.d_pos, decode_graphs.pinned_pos, sizeof(int),
+            nemochonk_check(cudaMemcpyAsync(decode_graphs.d_pos, decode_graphs.pinned_pos, 2u * sizeof(int),
                                             cudaMemcpyHostToDevice, s()), "uploading graph pos");
         }
         if (lo == 0) {

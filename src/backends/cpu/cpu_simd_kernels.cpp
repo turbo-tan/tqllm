@@ -2,12 +2,12 @@
 #include "cpu_simd_kernels.hpp"
 #include "../../core/cpu_isa.hpp"
 #include "dequant.hpp"
+#include "env_flags.hpp"
 #include "gguf.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -127,9 +127,8 @@ bool cpu_has_avx2_fma_f16c() noexcept {
 void cpu_force_baseline_for_tests(bool on) noexcept { g_force_baseline.store(on); }
 
 int default_cpu_threads() {
-    if (const char * env = std::getenv("TQLLM_THREADS")) {
-        const int n = std::atoi(env);
-        if (n > 0) return std::min(n, 256);
+    if (const long long n = tqllm::env_int("TQLLM_THREADS", 0, 0, 256); n > 0) {
+        return int(n);
     }
     const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
 #if defined(__linux__)

@@ -6,6 +6,7 @@
 #include "serve/http.hpp"
 #include "serve/server_lease.hpp"
 #include "src/models/muse/glimmer/muse_continuation.hpp"
+#include "tools/serve/api_adapters.hpp"
 #include "tools/serve/session.hpp"
 
 #include <cassert>
@@ -276,8 +277,29 @@ void test_jinja_reasoning_effort() {
     check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"reasoning_effort":"low"}})",
                      "medium") == "low",
           "jinja: chat_template_kwargs effort overrides the server default");
-    check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"high"})", "medium") == "xhigh",
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"high"})", "medium") == "xhigh",
           "jinja: high maps to xhigh for the template");
+    {   // /v1/responses -> parse_request preserves "high" when effort_has_high=true and maps to "xhigh" when false.
+        std::string adapt_err;
+        const std::string chat_body = tqserve::responses_to_chat(
+            R"({"input":"Hi","reasoning":{"effort":"high"}})", adapt_err);
+        check(adapt_err.empty(), "responses_to_chat parses high effort: " + adapt_err);
+        auto & so = tqserve::serve_options();
+        const bool saved_hh = so.effort_has_high;
+        so.effort_has_high = false;
+        const std::string seen_no_high = effort_for(chat_body, "xhigh");
+        check(seen_no_high == "xhigh",
+              "responses_to_chat -> parse_request: high maps to xhigh when effort_has_high=false (got '" + seen_no_high + "')");
+        so.effort_has_high = true;
+        const std::string seen_high = effort_for(chat_body, "high");
+        check(seen_high == "high",
+              "responses_to_chat -> parse_request: high stays high when effort_has_high=true (got '" + seen_high + "')");
+        const auto bad_req = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"bogus"})", 512, "", true, true, "high", &stub);
+        check(!bad_req.ok && bad_req.error == "reasoning_effort must be low, high or xhigh",
+              "effort_has_high validation error names low, high or xhigh (got '" + bad_req.error + "')");
+        so.effort_has_high = saved_hh;
+    }
     // a request's "medium" is the default level and is left to the template's default: Qwen4's template accepts only
     // xhigh / high / low / off and raised "Unexpected reasoning effort medium" when tqChat sent it in chat_template_kwargs
     // (the kwargs were copied to the template as they came, so the skip below never applied to them)
@@ -387,6 +409,33 @@ void test_jinja_reasoning_effort() {
               "verbatim_effort: DSML tool calls still parsed");
         so.verbatim_effort = ve;
     }
+    {  // Qwen4 effort_has_high: preserves "high" (default and explicit) while still mapping "medium" -> <unset> and
+       // "max" -> "xhigh" (and keeping verbatim=false).
+        auto & so = tqserve::serve_options();
+        const bool saved_hh = so.effort_has_high;
+        so.effort_has_high = true;
+        check(effort_for(plain, "high") == "high", "effort_has_high: default high stays high");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"high"})", "high") == "high",
+              "effort_has_high: explicit high stays high");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"reasoning_effort":"high"}})",
+                         "high") == "high",
+              "effort_has_high: kwargs high stays high");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"medium"})", "high") == "<unset>",
+              "effort_has_high: top-level medium still maps away");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"enable_thinking":true,"reasoning_effort":"medium"}})",
+                         "high") == "<unset>",
+              "effort_has_high: kwargs medium still maps away");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"xhigh"})", "high") == "xhigh",
+              "effort_has_high: xhigh stays xhigh");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"max"})", "high") == "xhigh",
+              "effort_has_high: max maps to xhigh");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"low"})", "high") == "low",
+              "effort_has_high: low stays low");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"enable_thinking":false}})",
+                         "high") == "<unset>",
+              "effort_has_high: thinking off omits reasoning_effort");
+        so.effort_has_high = saved_hh;
+    }
     {  // effort_no_off: templates that handle off via enable_thinking=false and reject reasoning_effort="off"
         auto & so = tqserve::serve_options();
         const bool saved = so.effort_no_off;
@@ -456,6 +505,216 @@ void test_tool_stream_limit() {
         tqserve::DecodeResult r; r.text = "All set.\n</parameter>"; tqserve::extract_tool_calls(r);
         check(r.text == "All set." && r.tool_calls.empty(), "tools: extract_tool_calls drops the orphan tail of plain prose");
     }
+    {  // One rule for every format: a finished call reaches the client, a cut one never does, and nothing vanishes unsaid.
+        auto & so = tqserve::serve_options();
+        const bool kh = so.keep_high;
+        struct Format { const char * name; std::string one, two_open, no_end, bad; };
+        const std::string dsml_ls = "< invoke name=\"ls\">\n< parameter name=\"dir\" string=\"true\">a</ parameter>\n</ invoke>\n";
+        const std::string muse_ls = "<atem:invoke name=\"ls\"><atem:parameter name=\"dir\">a</atem:parameter></atem:invoke>\n";
+        const std::string qwen_ls = "<function=ls>\n<parameter=dir>\na\n</parameter>\n</function>\n";
+        const std::string ink_ls = R"(ls{"name":"ls","args":{"dir":"a"}})";
+        const std::vector<Format> formats = {
+            {"muse", "<atem:function_calls>\n" + muse_ls, "<atem:invoke name=\"write\"><atem:parameter name=\"text\">half a li",
+             "<atem:invoke name=\"write\"><atem:parameter name=\"text\">all</atem:parameter>", "<atem:invoke title=\"x\"></atem:invoke>"},
+            {"deepseek", "< calls>\n" + dsml_ls, "< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">half a li",
+             "< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">all</ parameter>\n", "< invoke title=\"x\">\n</ invoke>"},
+            {"qwen", qwen_ls, "<function=write>\n<parameter=text>\nhalf a li",
+             "<function=write>\n<parameter=text>\nall\n</parameter>\n", "<function=>\n</function>"},
+            {"inkling", ink_ls, R"(write{"name":"write","args":{"text":"half a li)", "", R"(write{"name":"write","args":"x"})"}};
+        for (const auto & f : formats) {
+            const std::string n = std::string("tool calls, ") + f.name + ": ";
+            so.keep_high = std::string(f.name) == "inkling";
+            const auto parse = [](const std::string & text, const char * reason, bool at_stop_text = false) {
+                tqserve::DecodeResult r; r.text = text; r.finish_reason = reason; r.at_stop_text = at_stop_text; tqserve::extract_tool_calls(r); return r;
+            };
+            const auto one = [&](const tqserve::DecodeResult & r) {
+                return r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && tqllm::parse_json(r.tool_calls[0].arguments).get("dir")->str == "a";
+            };
+            // DeepSeek writes its calls as one block: a block that the token limit cut sends none of them
+            const bool block = std::string(f.name) == "deepseek";
+            const auto front = [&](const tqserve::DecodeResult & r) { return block ? r.tool_calls.empty() : one(r); };
+            auto r = parse("Hi. " + f.one, "stop");
+            check(one(r) && r.finish_reason == "tool_calls" && r.text == "Hi.", n + "a finished call, the block's own closing tag missing");
+            r = parse("Hi. " + f.one, "length");
+            check(front(r) && r.finish_reason == (block ? "length" : "tool_calls"), n + "a complete call at the token limit");
+            r = parse("Hi. " + f.one + f.two_open, "length");
+            const std::string cut_tail = block ? ("Hi. " + f.one + f.two_open) : ("Hi.\n" + tqserve::trim(f.two_open));
+            check(front(r) && r.finish_reason == "length" && r.text == cut_tail,
+                  n + "a second call cut by the token limit does not run, preserves raw text and length");
+            if (!f.no_end.empty()) {
+                r = parse("Hi. " + f.one + f.no_end, "stop");
+                check(r.tool_calls.size() == 2 && r.tool_calls[1].name == "write" && r.finish_reason == "tool_calls", n + "the last call only lacks its closing tag");
+                r = parse("Hi. " + f.one + f.no_end, "length");
+                const std::string no_end_text = block ? ("Hi. " + f.one + f.no_end) : ("Hi.\n" + tqserve::trim(f.no_end));
+                check(front(r) && r.finish_reason == "length" && r.text == no_end_text, n + "the same reply cut there");
+            }
+            r = parse("Hi. " + f.one + f.two_open, "stop", true);
+            check(one(r) && r.finish_reason == "stop" && r.text == "Hi.", n + "a second call cut by the client's stop text does not run, the reason stays stop");
+            const std::string half = (block ? "< calls>\n" : "") + f.two_open;
+            r = parse("Hi. " + half, "stop", true);
+            check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi.", n + "a call cut by the client's stop text leaves no markup");
+            r = parse("Hi. " + half, "length");
+            check(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Hi. " + half, n + "a call cut by the token limit preserves raw text");
+            r = parse("Hi. " + half, "stop");
+            check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi. " + half, n + "a call the model left inside a parameter does not run and stays in the answer");
+            r = parse("Hi. " + f.one + f.bad, "stop");
+            check(one(r) && r.text.rfind("Hi.\n", 0) == 0 && r.text.size() > 8, n + "an unreadable call beside a good one stays in the answer");
+            if (so.keep_high) continue;
+            const std::string envelope = f.one.substr(0, f.one.find(f.name == std::string("muse") ? muse_ls : f.name == std::string("deepseek") ? dsml_ls : qwen_ls));
+            r = parse("Hi. " + envelope + f.bad, "stop");
+            check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi. " + envelope + f.bad, n + "an unreadable call alone stays in the answer as written");
+            r = parse("Hi. " + envelope + f.two_open, "length");
+            check(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Hi. " + envelope + f.two_open,
+                  n + "a cut call alone: no call, preserves raw text, length");
+        }
+        const auto parse = [&](const std::string & text, const char * reason, bool at_stop_text = false) {
+            tqserve::DecodeResult r; r.text = text; r.finish_reason = reason; r.at_stop_text = at_stop_text; tqserve::extract_tool_calls(r); return r;
+        };
+        so.keep_high = true;
+        const std::string bad = R"(write{"name":"write","args":"x"})";
+        auto r = parse("Hi. " + bad + ink_ls, "stop");
+        check(r.tool_calls.size() == 1 && r.text == "Hi. " + bad, "tool calls, inkling: an unreadable call in front of a good one stays in the answer once");
+        for (const std::string open : {R"(write{"name":)", R"(write{"name":"wri)", R"(write{"name":"write","ar)"}) {
+            r = parse("Hi. " + open, "length");
+            check(r.tool_calls.empty() && r.text == "Hi. " + open && r.finish_reason == "length",
+                  "tool calls, inkling: a cut call preserves raw text: " + open);
+            r = parse("Hi. " + ink_ls + open, "length");
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.text == "Hi.\n" + open &&
+                  r.finish_reason == "length",
+                  "tool calls, inkling: a cut second call preserves its name prefix and length: " + open);
+        }
+        for (const std::string json : {R"(Here: {"name":"Bob","age":4)", R"(Here: {"name":"Bob","age":42} done)", R"(x{"name":"Bob","a)"}) {
+            r = parse(json, "length");
+            check(r.tool_calls.empty() && r.text == json, "tool calls, inkling: JSON of the answer is no call: " + json);
+        }
+        // Inkling-2 cut second-call partial opener before {"name": completes (length vs stop text)
+        for (const std::string tail : {std::string(R"(write{"name)"), std::string(R"(write{)"), std::string(R"(write{"name")")}) {
+            r = parse("Hi. " + ink_ls + tail, "length");
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "length" &&
+                  r.text == "Hi.\n" + tail,
+                  "tool calls, inkling: cut partial opener after complete call keeps length and raw tail: " + tail);
+            r = parse("Hi. " + ink_ls + tail, "stop", true);
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "stop" &&
+                  r.text == "Hi.",
+                  "tool calls, inkling: cut partial opener by stop text strips tail and keeps stop: " + tail);
+        }
+        // Inkling-2 dot-joined prose before cut call must match at boundary, never inside "Sure."
+        r = parse("Hi. " + ink_ls + R"(Sure.read_file{"name":"re)", "length");
+        check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "length" &&
+              r.text == std::string("Hi.\n") + R"(read_file{"name":"re)",
+              "tool calls, inkling: dot-joined prose before cut second call matches read_file cleanly");
+        r = parse(R"(Sure.read_file{"name":"re)", "stop", true);
+        check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Sure.",
+              "tool calls, inkling: dot-joined prose before stop-cut call keeps Sure. intact");
+        r = parse(R"(Sure.fs.read_file{"name":"fs.re)", "stop", true);
+        check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Sure.",
+              "tool calls, inkling: dotted tool name after dot-joined prose keeps Sure. intact");
+        // Inkling-2 truncated or genuine reasoning containing {"name": must never leak into content
+        for (const bool opened : {true, false}) {
+            tqserve::DecodeResult tr;
+            tr.think_opened = opened;
+            tr.reasoning = R"(I should call write{"name":"write","args":{)";
+            tr.finish_reason = "length";
+            tqserve::extract_tool_calls(tr);
+            check(tr.reasoning == R"(I should call write{"name":"write","args":{)" && tr.text.empty() &&
+                  tr.tool_calls.empty() && tr.finish_reason == "length",
+                  "tool calls, inkling: truncated reasoning never leaks into content");
+        }
+        {
+            tqserve::DecodeResult tr;
+            tr.think_opened = true;
+            tr.reasoning = R"(I could call write{"name":"write","args":{"text":"a"}} but no.)";
+            tr.text = "No need.";
+            tr.finish_reason = "stop";
+            tqserve::extract_tool_calls(tr);
+            check(tr.reasoning == R"(I could call write{"name":"write","args":{"text":"a"}} but no.)" &&
+                  tr.text == "No need." && tr.tool_calls.empty() && tr.finish_reason == "stop",
+                  "tool calls, inkling: genuine reasoning with complete JSON call never executes or leaks");
+        }
+        so.keep_high = false;
+        const std::string all = "<atem:invoke name=\"write\"><atem:parameter name=\"text\">all</atem:parameter>";
+        for (const std::string more : {"<atem:par", "<atem:parameter name=\"mode\">a", "</atem:inv"}) {
+            r = parse("Hi. " + all + more, "stop");
+            check(r.tool_calls.empty() && r.text == "Hi. " + all + more, "tool calls, muse: the start of a further tag means the call is not complete: " + more);
+        }
+        r = parse("Hi. <atem:function_calls>" + all + "\n</atem:function_calls>", "stop");
+        check(r.tool_calls.size() == 1 && r.text == "Hi.", "tool calls, muse: only the call's own closing tag is missing");
+        r = parse("<atem:invoke name=\"ping\">", "stop");
+        check(r.tool_calls.size() == 1 && r.tool_calls[0].arguments == "{}", "tool calls, muse: a call without parameters, closing tag missing");
+        for (const std::string cut : {all, std::string("< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">all</ parameter>\n"),
+                                     std::string("<function=write>\n<parameter=text>\nall\n</parameter>\n"),
+                                     std::string("<function=write>\n<parameter=text>\nfoo </function> bar")}) {
+            r = parse("Hi. " + cut, "stop", true);
+            check(r.tool_calls.empty() && r.text == "Hi." && r.finish_reason == "stop", "tool calls: the client's stop text inside a call: the call does not run: " + cut);
+        }
+        const std::string literal = "<function=write>\n<parameter=text>\nfoo </function> bar";
+        r = parse("Hi. " + literal, "length");
+        check(r.tool_calls.empty() && r.text == "Hi. " + literal && r.finish_reason == "length",
+              "tool calls, qwen: </function> inside a cut value does not end the call and preserves raw text");
+        r = parse("Hi. " + literal + "\n</parameter>\n</function>\n" + qwen_ls, "stop");
+        check(r.tool_calls.size() == 2 && tqllm::parse_json(r.tool_calls[0].arguments).get("text")->str == "foo </function> bar", "tool calls, qwen: </function> inside a value is text");
+        r = parse("<function=write>\n<parameter=text>\nall\n</function>\n" + qwen_ls, "stop");
+        check(r.tool_calls.size() == 2 && tqllm::parse_json(r.tool_calls[0].arguments).get("text")->str == "all", "tool calls, qwen: </function> also ends a parameter the model did not close");
+        r = parse("<function=write>\n<parameter=text>\nall\n</function>\n<function=ls>\n<parameter=dir>\na", "length");
+        check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "write" && r.finish_reason == "length" &&
+              r.text == "<function=ls>\n<parameter=dir>\na",
+              "tool calls, qwen: such a call in front of a cut one still arrives and keeps cut text");
+        r = parse("Hi. <atem:function_calls>\n", "length");
+        check(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Hi. <atem:function_calls>\n",
+              "tool calls, muse: an unclosed <atem:function_calls> cut at length preserves raw text");
+        r = parse("Hi. <atem:function_calls>\n", "stop");
+        check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi.",
+              "tool calls, muse: model-ended bare <atem:function_calls> keeps normal stop behavior");
+        r = parse("Hi. <atem:function_calls>\n", "stop", true);
+        check(r.tool_calls.empty() && r.finish_reason == "stop" && r.text == "Hi.",
+              "tool calls, muse: an unclosed <atem:function_calls> cut by stop text strips markup");
+        // Cut second-call envelopes / partial openers after a completed call (ATEM/Muse, Qwen, DeepSeek DSML)
+        for (const auto & [suffix, want] : std::vector<std::pair<std::string, std::string>>{
+                 {"<atem:function_calls>", "<atem:function_calls>"},
+                 {"<atem:invoke", "<atem:invoke"},
+                 {"<atem:inv", "<atem:inv"},
+                 {"</atem:function_calls>\n<atem:function_calls>", "<atem:function_calls>"},
+                 {"</atem:function_calls>\n<atem:inv", "<atem:inv"}}) {
+            r = parse("Hi. <atem:function_calls>\n" + muse_ls + suffix, "length");
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "length" &&
+                  r.text == "Hi.\n" + want,
+                  "tool calls, muse: cut second opener preserves raw tail and length: " + suffix);
+            r = parse("Hi. <atem:function_calls>\n" + muse_ls + suffix, "stop", true);
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "stop" &&
+                  r.text == "Hi.",
+                  "tool calls, muse: cut second opener by stop text strips tail and keeps stop: " + suffix);
+        }
+        for (const auto & [suffix, want] : std::vector<std::pair<std::string, std::string>>{
+                 {"<tool_call>\n<func", "<tool_call>\n<func"},
+                 {"<function", "<function"},
+                 {"<tool_call>", "<tool_call>"},
+                 {"</tool_call>\n<tool_call>\n<func", "<tool_call>\n<func"}}) {
+            r = parse("Hi. " + qwen_ls + suffix, "length");
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "length" &&
+                  r.text == "Hi.\n" + want,
+                  "tool calls, qwen: cut second opener preserves raw tail and length: " + suffix);
+            r = parse("Hi. " + qwen_ls + suffix, "stop", true);
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "stop" &&
+                  r.text == "Hi.",
+                  "tool calls, qwen: cut second opener by stop text strips tail and keeps stop: " + suffix);
+        }
+        for (const std::string tail : {
+                 std::string("< calls>\n< invoke name=\"write\">< parameter name=\"text\" string=\"true\">half"),
+                 std::string("< calls>"),
+                 std::string("< cal"),
+                 std::string("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C cal")}) {
+            const std::string closed_first = "Hi. < calls>\n" + dsml_ls + "</ calls>\n";
+            r = parse(closed_first + tail, "length");
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "length" &&
+                  r.text == "Hi.\n" + tail,
+                  "tool calls, deepseek: cut second block after </ calls> preserves raw tail and length: " + tail);
+            r = parse(closed_first + tail, "stop", true);
+            check(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ls" && r.finish_reason == "stop" &&
+                  r.text == "Hi.",
+                  "tool calls, deepseek: cut second block by stop text strips tail and keeps stop: " + tail);
+        }
+        so.keep_high = kh;
+    }
     // whatever streams is a prefix of the parsed answer (up to the whitespace trim): the streamed text never shows markup
     for (const std::string raw : {std::string("Checking now.\n<function=ls>\n</function>"),
                                   std::string("Sure. <tool_call>\n<function=f>\n</function>"),
@@ -511,6 +770,10 @@ void test_chat_prompt() {
     const auto b6 = tqserve::parse_request(
         R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"reasoning_budget_tokens":50,"reasoning_budget_message":" Time is up."}})", 512, "", true, true);
     check(b6.ok && b6.thinking_budget == 50 && b6.message_set && b6.budget_message == " Time is up.", "budget and message via chat_template_kwargs");
+    auto budget = [](const char * v) { return tqserve::parse_request(std::string(R"({"messages":[{"role":"user","content":"Hi"}],"thinking_budget":)") + v + "}", 512, "", true, true); };
+    for (const char * v : {"2147483648", "1e300"}) check(!budget(v).ok && budget(v).error.find("thinking_budget") != std::string::npos, "a thinking budget above the range is refused");
+    check(budget("-2").ok && !budget("-2").budget_set, "a thinking budget below -1 is ignored");
+    check(budget("1.5").ok && budget("1.5").thinking_budget == 1 && budget("2147483647").thinking_budget == 2147483647, "a fraction is cut off, the largest value is kept");
     check(tqserve::trim_incomplete_utf8(std::string("ab\xE2\x82")) == "ab", "half of a 3-byte character is dropped");
     check(tqserve::trim_incomplete_utf8(std::string("ab\xE2\x82\xAC")) == std::string("ab\xE2\x82\xAC"), "a whole character is kept");
     check(tqserve::trim_incomplete_utf8("plain") == "plain", "ascii untouched");
@@ -718,19 +981,84 @@ void test_jinja_literal_specials() {
 
         const auto glm = tqserve::detect_template_effort(
             "{% set reasoning_effort = reasoning_effort if reasoning_effort in ['low', 'high'] else 'max' %}");
-        check(glm.verbatim && glm.has_max && glm.default_effort == "max",
+        check(glm.verbatim && glm.has_max && glm.has_high && !glm.has_medium && glm.default_effort == "max",
               "detect_template_effort: GLM-5.3 else 'max' keeps default_effort='max'");
 
         const auto ds1017 = tqserve::detect_template_effort(
             "{% if reasoning_effort in ['low', 'medium', 'high'] %}{% endif %}");
-        check(ds1017.verbatim && !ds1017.has_max && ds1017.default_effort == "high",
+        check(ds1017.verbatim && !ds1017.has_max && ds1017.has_high && ds1017.has_medium && ds1017.default_effort == "high",
               "detect_template_effort: DS41-1017 keeps verbatim=true, has_max=false, default='high'");
 
         const auto ds1214 = tqserve::detect_template_effort(
             "{%- set effort_map = {'none': 0, 'minimal': 10, 'low': 30, 'medium': 60, 'high': 80, 'max': 100} -%}\n"
             "{%- set effort_val = reasoning_effort if reasoning_effort is defined else 'high' -%}");
-        check(ds1214.verbatim && ds1214.has_max && ds1214.default_effort == "high",
+        check(ds1214.verbatim && ds1214.has_max && ds1214.has_high && ds1214.has_medium && ds1214.default_effort == "high",
               "detect_template_effort: DS41-1214 effort_map detects has_max=true with default='high'");
+
+        const auto inkling = tqserve::detect_template_effort(
+            "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"xhigh\": 0.99, \"max\": 0.99} -%}\n"
+            "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}");
+        check(inkling.verbatim && inkling.has_max && inkling.has_high && inkling.has_medium && inkling.default_effort == "high",
+              "detect_template_effort: Inkling-2 keeps verbatim=true, has_max=true, default_effort='high'");
+
+        // Qwen4 supports ('xhigh', 'high', 'low', 'off') and defaults to 'high' (must NOT map to xhigh, while still
+        // keeping verbatim=false so 'medium' is normalized away).
+        const auto qwen4 = tqserve::detect_template_effort(
+            "{%- set reasoning_effort = reasoning_effort | default(none) -%}\n"
+            "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\n"
+            "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '.') -}}\n"
+            "{%- endif -%}\n"
+            "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}");
+        check(!qwen4.verbatim && !qwen4.has_max && qwen4.has_high && !qwen4.has_medium && qwen4.default_effort == "high",
+              "detect_template_effort: Qwen4 keeps verbatim=false, has_high=true, has_medium=false, default_effort='high' (got '" + qwen4.default_effort + "')");
+
+        // Qwen3.8 only supports ('xhigh', 'medium', 'low') and defaults to 'xhigh'.
+        const auto qwen38 = tqserve::detect_template_effort(
+            "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}\n"
+            "{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}{% endif %}");
+        check(!qwen38.verbatim && !qwen38.has_max && !qwen38.has_high && qwen38.has_medium && qwen38.default_effort == "xhigh",
+              "detect_template_effort: Qwen3.8 preserves has_high=false, has_medium=true, default_effort='xhigh'");
+
+        // Muse Glimmer 1.5 lists 'high' in reasoning_effort_map but defaults to 'xhigh' via default('xhigh', true).
+        const auto muse = tqserve::detect_template_effort(
+            "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}\n"
+            "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}");
+        check(!muse.verbatim && !muse.has_max && muse.has_high && muse.has_medium && muse.default_effort == "xhigh",
+              "detect_template_effort: Muse Glimmer preserves has_high=true, has_medium=true, default_effort='xhigh'");
+
+        // Qwen3.8-style template with an unrelated 'high' literal (e.g. multimodal image detail) and whitespace
+        // default( 'xhigh' ) must keep has_high=false and default_effort='xhigh'.
+        const auto qwen38_img = tqserve::detect_template_effort(
+            "{%- if item.detail == 'high' or item.detail == \"high\" -%}<|img_hi|>{%- endif -%}\n"
+            "{%- set q = item.q if item.q is defined else 'high' -%}\n"
+            "{%- set resolved_reasoning_effort = reasoning_effort | default( 'xhigh' ) -%}\n"
+            "{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') -%}{%- endif -%}");
+        check(!qwen38_img.verbatim && !qwen38_img.has_max && !qwen38_img.has_high && qwen38_img.has_medium &&
+              qwen38_img.default_effort == "xhigh",
+              "detect_template_effort: unrelated 'high' literal and whitespace default( 'xhigh' ) keep has_high=false, default='xhigh' (has_high=" +
+                  std::string(qwen38_img.has_high ? "true" : "false") + ", default='" + qwen38_img.default_effort + "')");
+
+        // Precedence check: default( 'xhigh' ) / else 'xhigh' wins over any 'high' branch (no has_else_high || inversion).
+        const auto xhigh_wins = tqserve::detect_template_effort(
+            "{%- set eff = reasoning_effort | default( 'xhigh' , true ) -%}\n"
+            "{%- set fallback = 'low' if eff == 'low' else 'high' -%}");
+        check(!xhigh_wins.verbatim && xhigh_wins.default_effort == "xhigh",
+              "detect_template_effort: default( 'xhigh' ) wins over else 'high' (got '" + xhigh_wins.default_effort + "')");
+
+        // Startup + monitor effort resolution: !has_medium + --reasoning-effort medium must normalize mon_effort
+        // into the advertised level set (Qwen4 -> 'high', GLM-5.3 -> 'max') instead of falling back to 'low'.
+        {
+            tqserve::ServeOptions opts;
+            const auto q4_se = tqserve::resolve_startup_effort(opts, qwen4, "{}", true, "medium", true, true, true);
+            check(q4_se.efforts == std::vector<std::string>({"low", "high", "xhigh"}) && q4_se.mon_effort == "high",
+                  "startup effort: Qwen4 with --reasoning-effort medium sets mon_effort='high' (got '" + q4_se.mon_effort + "')");
+        }
+        {
+            tqserve::ServeOptions opts;
+            const auto glm_se = tqserve::resolve_startup_effort(opts, glm, "{}", true, "medium", true, true, true);
+            check(glm_se.efforts == std::vector<std::string>({"low", "high", "max"}) && glm_se.mon_effort == "max",
+                  "startup effort: GLM-5.3 with --reasoning-effort medium sets mon_effort='max' (got '" + glm_se.mon_effort + "')");
+        }
     }
 }
 
@@ -790,6 +1118,86 @@ int main(int argc, char ** argv) {
         check(non_muse_8k.thinking_budget == 6144 && !non_muse_8k.auto_budget &&
               nm_p1.max_tokens == 6144 && !nm_guard.armed,
               "non-Muse max_tokens=8192 preserves reserve=2048, phase1.max_tokens=6144, unarmed ThinkingBudgetGuard");
+
+        // #613: auto answer reserve allows up to max_tokens/2 only for non-Muse tool requests with max_tokens > 2048;
+        // non-tool requests and max_tokens <= 2048 stay bit-identical to the max(256, max_tokens/4) clamp.
+        const std::string tools_json = R"("tools":[{"type":"function","function":{"name":"write_file","parameters":{"type":"object"}}}])";
+        auto req_256_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":256,)" + tools_json + "}", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(req_256_tools, -1, "\nTime is up.\n", 2048);
+        check(req_256_tools.tools && req_256_tools.max_tokens == 256 && req_256_tools.thinking_budget == -1,
+              "auto reserve: max_tokens=256 with tools keeps thinking_budget=-1");
+
+        auto req_1536_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1536,)" + tools_json + "}", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(req_1536_tools, -1, "\nTime is up.\n", 2048);
+        check(req_1536_tools.tools && req_1536_tools.max_tokens == 1536 && req_1536_tools.thinking_budget == 1152,
+              "auto reserve: max_tokens=1536 with tools caps reserve at qtr=384 (budget=1152)");
+
+        auto req_2048_plain = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":2048})", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(req_2048_plain, -1, "\nTime is up.\n", 2048);
+        check(!req_2048_plain.tools && req_2048_plain.max_tokens == 2048 && req_2048_plain.thinking_budget == 1536,
+              "auto reserve: max_tokens=2048 without tools caps reserve at qtr=512 (budget=1536)");
+
+        auto req_2048_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":2048,)" + tools_json + "}", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(req_2048_tools, -1, "\nTime is up.\n", 2048);
+        check(req_2048_tools.tools && req_2048_tools.max_tokens == 2048 && req_2048_tools.thinking_budget == 1536,
+              "auto reserve: max_tokens=2048 with tools stays capped at qtr=512 (budget=1536)");
+
+        auto req_3072_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":3072,)" + tools_json + "}", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(req_3072_tools, -1, "\nTime is up.\n", 2048);
+        check(req_3072_tools.tools && req_3072_tools.max_tokens == 3072 && req_3072_tools.thinking_budget == 1536,
+              "auto reserve: max_tokens=3072 with tools and reserve=2048 caps reserve at max_tokens/2=1536 (budget=1536)");
+
+        auto req_4096_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4096,)" + tools_json + "}", 8192, "", true, true);
+        tqserve::resolve_thinking_budget(req_4096_tools, -1, "\nTime is up.\n", 2048);
+        check(req_4096_tools.tools && req_4096_tools.max_tokens == 4096 && req_4096_tools.thinking_budget == 2048,
+              "auto reserve: max_tokens=4096 with tools and reserve=2048 reserves 2048 (budget=2048)");
+
+        auto req_4096_plain = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4096})", 8192, "", true, true);
+        tqserve::resolve_thinking_budget(req_4096_plain, -1, "\nTime is up.\n", 2048);
+        check(!req_4096_plain.tools && req_4096_plain.max_tokens == 4096 && req_4096_plain.thinking_budget == 3072,
+              "auto reserve: max_tokens=4096 without tools stays capped at qtr=1024 (budget=3072)");
+
+        auto req_2049_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":2049,)" + tools_json + "}", 8192, "", true, true);
+        tqserve::resolve_thinking_budget(req_2049_tools, -1, "\nTime is up.\n", 8192);
+        check(req_2049_tools.tools && req_2049_tools.max_tokens == 2049 && req_2049_tools.thinking_budget == 1025,
+              "auto reserve: max_tokens=2049 with tools crosses >2048 boundary (cap=1024, budget=1025)");
+
+        auto req_4096_empty_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4096,"tools":[]})", 8192, "", true, true);
+        tqserve::resolve_thinking_budget(req_4096_empty_tools, -1, "\nTime is up.\n", 8192);
+        check(!req_4096_empty_tools.tools && req_4096_empty_tools.max_tokens == 4096 &&
+              req_4096_empty_tools.thinking_budget == 3072,
+              "auto reserve: empty tools array behaves like non-tool request (budget=3072)");
+
+        auto req_8192_tools_srv = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":8192,)" + tools_json + "}", 16384, "", true, true);
+        tqserve::resolve_thinking_budget(req_8192_tools_srv, -1, "\nTime is up.\n", 8192);
+        check(req_8192_tools_srv.tools && req_8192_tools_srv.max_tokens == 8192 &&
+              req_8192_tools_srv.thinking_budget == 4096,
+              "auto reserve: max_tokens=8192 with tools and default reserve=8192 caps at half (budget=4096)");
+
+        auto req_4096_tools_small_res = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4096,)" + tools_json + "}", 8192, "", true, true);
+        tqserve::resolve_thinking_budget(req_4096_tools_small_res, -1, "\nTime is up.\n", 1024);
+        check(req_4096_tools_small_res.tools && req_4096_tools_small_res.max_tokens == 4096 &&
+              req_4096_tools_small_res.thinking_budget == 3072,
+              "auto reserve: smaller reserve=1024 is honored below max_tokens/2 cap (budget=3072)");
+
+        auto req_4096_tools_unlim = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4096,"thinking_budget":-1,)" + tools_json + "}",
+            8192, "", true, true);
+        tqserve::resolve_thinking_budget(req_4096_tools_unlim, -1, "\nTime is up.\n", 8192);
+        check(req_4096_tools_unlim.tools && req_4096_tools_unlim.max_tokens == 4096 &&
+              req_4096_tools_unlim.thinking_budget == -1,
+              "auto reserve: explicit thinking_budget=-1 with tools stays unlimited");
     }
     {   // OpenAI usage.prompt_tokens_details.cached_tokens
         tqserve::DecodeResult dr;
@@ -866,6 +1274,12 @@ int main(int argc, char ** argv) {
         tqserve::resolve_thinking_budget(p2_req, -1, "\nBudget reached; state final results in 5 brief lines.", 8192);
         check(p2_req.max_tokens == 3500 && p2_req.thinking_budget == 2988 && p2_req.auto_budget,
               "muse_channels: max_tokens=3500 caps auto answer_reserve at 512 (budget=2988)");
+        auto p2_tool_req = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"weather"}],"max_tokens":4096,"tools":[{"type":"function","function":{"name":"get_w","parameters":{"type":"object"}}}]})",
+            8192, "", true, true, "xhigh", &open_assistant);
+        tqserve::resolve_thinking_budget(p2_tool_req, -1, "\nBudget reached; state final results in 5 brief lines.", 2048);
+        check(p2_tool_req.tools && p2_tool_req.max_tokens == 4096 && p2_tool_req.thinking_budget == 3584 && p2_tool_req.auto_budget,
+              "muse_channels: max_tokens=4096 with tools still caps auto answer_reserve at min(512, qtr)=512 (budget=3584)");
         const auto p2_phase1 = tqserve::make_budget_phase1(p2_req, {1u, 2u, 3u}, true);
         check(p2_phase1.max_tokens == 3500 && p2_phase1.continuation == 1,
               "make_budget_phase1 preserves full max_tokens under muse_channels");
@@ -1001,6 +1415,32 @@ int main(int argc, char ** argv) {
             512, "", true, true, "xhigh", &open_assistant);
         check(with_tools.ok && with_tools.prompt_text.ends_with("<|start|>assistant"),
               "muse_channels + think_off_without_tools: tools leave <|start|>assistant open");
+        {  // the level the template gets: thinking off with tools is the lowest one, however the request says it
+            const bool saved_verbatim = so.verbatim_effort, saved_no_off = so.effort_no_off;
+            so.verbatim_effort = so.effort_no_off = true;
+            std::string level;
+            const tqserve::PromptRenderer see_level = [&](const tqllm::Json &, const tqllm::Json *, const tqllm::Json & kw) {
+                const auto * e = kw.get("reasoning_effort");
+                level = e && e->kind == tqllm::Json::String ? e->str : "";
+                return std::string("<|start|>assistant");
+            };
+            const auto level_of = [&](const std::string & extra, bool tools, bool thinking) {
+                const std::string body = R"({"messages":[{"role":"user","content":"hi"}])" + extra +
+                    (tools ? R"(,"tools":[{"type":"function","function":{"name":"now","parameters":{"type":"object","properties":{}}}}])" : "") + "}";
+                level = "not rendered";
+                const auto r = tqserve::parse_request(body, 512, "", true, thinking, "xhigh", &see_level);
+                return r.ok ? level : "error: " + r.error;
+            };
+            const std::string off = R"(,"chat_template_kwargs":{"enable_thinking":false})";
+            check(level_of("", true, false) == "low", "muse: --reasoning off with tools asks for the lowest level");
+            check(level_of(off, true, true) == "low", "muse: enable_thinking false with tools asks for the lowest level");
+            check(level_of(R"(,"reasoning_effort":"none")", true, true) == "low", "muse: reasoning_effort none with tools asks for the lowest level");
+            check(level_of(R"(,"reasoning_effort":"medium","chat_template_kwargs":{"reasoning_effort":"xhigh"})", true, true) == "xhigh",
+                  "muse: a named level is kept with tools");
+            check(level_of(off, false, true).empty(), "muse: without tools the prompt itself closes the reasoning");
+            so.verbatim_effort = saved_verbatim;
+            so.effort_no_off = saved_no_off;
+        }
 
         tqserve::DecodeResult r1;
         r1.text = "Reading now.<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">docs/STATUS.md</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
@@ -1057,20 +1497,22 @@ int main(int argc, char ** argv) {
         check(args6.get("content")->str == "line1\n  indented line2",
               "atem: multiline and leading spaces preserved");
 
-        // Truncated XML at max_tokens: no fabricated partial call, raw XML stripped, finish_reason preserved.
+        // Truncated XML at max_tokens: no fabricated partial call, raw XML preserved, finish_reason preserved.
         tqserve::DecodeResult r7;
         r7.finish_reason = "length";
         r7.text = "Checking.<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">docs/A";
         tqserve::extract_tool_calls(r7, nullptr);
-        check(r7.tool_calls.empty() && r7.finish_reason == "length" && r7.text == "Checking.",
-              "atem: truncated parameter keeps length finish and strips raw XML");
+        check(r7.tool_calls.empty() && r7.finish_reason == "length" &&
+              r7.text == "Checking.<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">docs/A",
+              "atem: truncated parameter keeps length finish and preserves raw XML");
 
         tqserve::DecodeResult r8;
         r8.finish_reason = "length";
         r8.text = "<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">docs/A</atem:parameter>";
         tqserve::extract_tool_calls(r8, nullptr);
-        check(r8.tool_calls.empty() && r8.finish_reason == "length" && r8.text.empty(),
-              "atem: truncated invoke keeps length finish and fabricates no call");
+        check(r8.tool_calls.empty() && r8.finish_reason == "length" &&
+              r8.text == "<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">docs/A</atem:parameter>",
+              "atem: truncated invoke keeps length finish, fabricates no call, and preserves raw XML");
 
         // Self-closing invoke and parameter followed by a normal invoke.
         tqserve::DecodeResult r9;

@@ -2,6 +2,7 @@
 // Q8_0/Q8E/I8H, IQ*, BF16, FP16, F32), native quantized token-embedding gather, fused scaleless embed_norm,
 // packed QKVG & GateUp projections, hybrid SWA (RoPE + ring-buffer KV) / global (NoPE + BF16/Q8-g32/Q4-g32 KV)
 // attention, in-process multi-GPU layer split (--split layer + auto-split), batched verify logits, and CUDA Graphs.
+#include "common_kernels.cuh"
 #include "device_free_cuda.hpp"
 #include "muse_engine.hpp"
 #include "nvfp4_dense_mma.cuh"
@@ -51,15 +52,15 @@ size_t alloc_kv_plane(int bits, size_t pos_cap, size_t n_head_kv, size_t kd, Buf
     if (bits == 8) {
         plane = Buf(pos_cap * n_head_kv * 128u);
         scales = Buf(pos_cap * n_head_kv * 8u);
-        return plane.n + scales.n;
+        return plane.bytes + scales.bytes;
     }
     if (bits == 4) {
         plane = Buf(pos_cap * n_head_kv * 64u);
         scales = Buf(pos_cap * n_head_kv * 8u);
-        return plane.n + scales.n;
+        return plane.bytes + scales.bytes;
     }
     plane = Buf(pos_cap * kd * 2u);
-    return plane.n;
+    return plane.bytes;
 }
 
 }  // namespace
@@ -68,8 +69,10 @@ MuseEngine::MuseEngine(const std::string & path, const std::string & tokpath, ui
                        const std::string & draft, const std::string & kv_format,
                        bool split_layers, const std::vector<uint32_t> & split_at,
                        const std::vector<int> & device_override, bool split_tp, int slots, int embed_host,
-                       int qsa_from, size_t image_bytes)
-    : context_(ctx), slots_(std::max(1, slots)), kv_format_opt_(kv_format),
+                       int qsa_from, size_t image_bytes, bool exact, bool exact_strict,
+                       int prefill_int8, int prefill_fp8)
+    : context_(ctx), slots_(std::max(1, slots)), kv_format_opt_(kv_format), exact_(exact), exact_strict_(exact_strict),
+      prefill_int8_(prefill_int8), prefill_fp8_(prefill_fp8),
       split_layers_(split_layers), split_tp_(split_tp), embed_host_opt_(embed_host),
       split_at_(split_at), device_override_(device_override), qsa_from_opt_(qsa_from), image_bytes_(image_bytes) {
     if (!context_) {
@@ -93,8 +96,10 @@ MuseEngine::MuseEngine(const GgufFile & f, const std::string & tokpath, uint32_t
                        const std::string & draft, const std::string & kv_format,
                        bool split_layers, const std::vector<uint32_t> & split_at,
                        const std::vector<int> & device_override, bool split_tp, int slots, int embed_host,
-                       int qsa_from, size_t image_bytes)
-    : context_(ctx), slots_(std::max(1, slots)), kv_format_opt_(kv_format),
+                       int qsa_from, size_t image_bytes, bool exact, bool exact_strict,
+                       int prefill_int8, int prefill_fp8)
+    : context_(ctx), slots_(std::max(1, slots)), kv_format_opt_(kv_format), exact_(exact), exact_strict_(exact_strict),
+      prefill_int8_(prefill_int8), prefill_fp8_(prefill_fp8),
       split_layers_(split_layers), split_tp_(split_tp), embed_host_opt_(embed_host),
       split_at_(split_at), device_override_(device_override), qsa_from_opt_(qsa_from), image_bytes_(image_bytes) {
     if (!context_) {
@@ -435,14 +440,14 @@ Buf MuseEngine::upload_norm(const GgufFile & f, const std::string & name) {
     }
     if (t.type == GGML_F32) {
         Buf b(n * sizeof(float));
-        ck(cudaMemcpyAsync(b.p, raw.data(), b.n, cudaMemcpyHostToDevice, cur().stream));
+        ck(cudaMemcpyAsync(b.p, raw.data(), b.bytes, cudaMemcpyHostToDevice, cur().stream));
         ck(cudaStreamSynchronize(cur().stream));
         return b;
     }
     std::vector<float> fl(n);
     dequantize_host(t.type, raw.data(), fl.data(), int64_t(n));
     Buf b(n * sizeof(float));
-    ck(cudaMemcpyAsync(b.p, fl.data(), b.n, cudaMemcpyHostToDevice, cur().stream));
+    ck(cudaMemcpyAsync(b.p, fl.data(), b.bytes, cudaMemcpyHostToDevice, cur().stream));
     ck(cudaStreamSynchronize(cur().stream));
     return b;
 }
@@ -695,7 +700,7 @@ void MuseEngine::load(const GgufFile & f) {
             }
             if (m.type == 1018) {
                 tile_dense(m, cur().stream);
-                if (!w4a4 && tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) {
+                if (!w4a4 && exact_policy_.allow_nvf4_dyn_a4 && tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) {
                     auto meta = tqllm_cuda::nvfp4_dense_prepare_meta(m.aux, m.rows, m.cols, 0.0f, uploader(), cur().stream);
                     m.meta = meta.get();
                     cur().lt_meta.push_back(std::move(meta));
@@ -930,10 +935,12 @@ void MuseEngine::allocate() {
         bool has_nvf4_w4a16 = false;
         auto consider_mat = [&](const Mat & m) {
             if (!m.fmt || !m.p) return;
-            if (m.type == 1018 && m.meta && tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) return;
+            if (m.type == 1018 && (exact_policy_.allow_nvf4_dyn_a4 || m.layout == 1u) && m.meta &&
+                tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) return;
             if (m.type == 1018) has_nvf4_w4a16 = true;
             const int fused_cap = std::max(128, m.fmt->fused_gemm_cols());
-            if (m.fmt->has_gemm() && rows_ <= fused_cap) return;
+            if (!exact_policy_.allow_f16acc_gemm && m.type == GGML_FQ4 && m.fmt->has_gemm()) return;
+            if (exact_policy_.allow_f16acc_gemm && m.fmt->has_gemm() && rows_ <= fused_cap) return;
             if (rows_ <= m.fmt->max_matvec_cols()) return;
             const size_t full = size_t(m.rows) * size_t(m.cols);
             const bool sliceable = m.fmt->row_bytes(m.cols) > 0;
@@ -954,8 +961,11 @@ void MuseEngine::allocate() {
         if (need_gemm_elems > 0) {
             D.gemm_w_elems = need_gemm_elems;
             D.gemm_w = Buf(D.gemm_w_elems * sizeof(__half));
-            const bool use_i8 = tqllm_cuda::Int8Gemm::default_on() && tqllm_cuda::Int8Gemm::supported() && (max_out % 4 == 0);
-            D.gemm_c = Buf(R * max_out * (use_i8 ? sizeof(int32_t) : sizeof(__half)));
+            const bool use_i8 = exact_policy_.allow_i8_prefill &&
+                                (prefill_int8_ == 1 || tqllm_cuda::Int8Gemm::default_on()) &&
+                                tqllm_cuda::Int8Gemm::supported() && (max_out % 4 == 0);
+            D.gemm_c = Buf(std::max(R * max_out * (use_i8 ? sizeof(int32_t) : sizeof(__half)),
+                                    size_t(max_out) * sizeof(float)));
             if (use_i8) {
                 D.i8_min_n = 17;
                 size_t max_rows_mat = max_out, max_k = std::max<size_t>(H, FF);  // max_k: the widest input (attn_output has q_dim columns, which can pass H and FF)
@@ -979,7 +989,7 @@ void MuseEngine::allocate() {
                     std::fprintf(stderr, "muse: INT8 Tensor-Core prefill GEMM enabled (min_n=%d, max_rows=%zu, rows=%zu)\n",
                                  D.i8_min_n, max_rows_mat, R);
                 }
-            } else if (has_nvf4_w4a16 && tqllm_cuda::Fp8Gemm::mxfp8_supported() &&
+            } else if (exact_policy_.allow_fp8_prefill && has_nvf4_w4a16 && tqllm_cuda::Fp8Gemm::mxfp8_supported() &&
                        (H % 32 == 0) && (QD % 32 == 0)) {
                 const size_t max_k = std::max<size_t>({H, QD, FF});
                 D.fp8 = std::make_unique<tqllm_cuda::Fp8Gemm>();
@@ -990,14 +1000,11 @@ void MuseEngine::allocate() {
             }
         }
 
-        if (hp.n_embd_head_k == 128) {
-            const size_t p_floats = size_t(kMaxVerifyN) * size_t(hp.n_head) *
-                                    size_t(mk::kAttnDecodeMaxSplits) * size_t(mk::kAttnDecodeSplitStride);
-            D.part = Buf(p_floats * sizeof(float));
-        } else {
-            const int p_floats = tqllm_cuda::attention_gen256_partial_floats(int(hp.n_head), int(context_), rows_);
-            D.part = Buf(size_t(p_floats) * sizeof(float));
-        }
+        const size_t p_floats = (hp.n_embd_head_k == 128)
+            ? size_t(kMaxVerifyN) * size_t(hp.n_head) * size_t(mk::kAttnDecodeMaxSplits) * size_t(mk::kAttnDecodeSplitStride)
+            : std::max<size_t>(
+                  size_t(tqllm_cuda::attention_gen256_partial_floats(int(hp.n_head), int(context_), rows_)), 8192u);
+        D.part = Buf(p_floats * sizeof(float));
     }
 
     const uint32_t ring_pos = muse_swa_ring_size(hp.n_swa, context_, uint32_t(rows_));
@@ -1056,10 +1063,10 @@ void MuseEngine::allocate() {
             const float zero = 0.0f;
             const int wm = (D.gemm_w_elems >= 65536u && max_in >= 256u && max_out >= 256u) ? 256 : 16;
             for (int tn : {32, 31, 16, 15}) {
-                if (size_t(tn) <= R) {
+                if (size_t(tn) <= R && size_t(wm) * size_t(tn) * sizeof(float) <= D.gemm_c.bytes) {
                     cb(cublasGemmEx(D.blas, CUBLAS_OP_T, CUBLAS_OP_N, wm, tn, wm, &one,
                                     D.gemm_w.p, CUDA_R_16F, wm, D.xh.p, CUDA_R_16F, wm, &zero,
-                                    D.gemm_c.p, CUDA_R_16F, wm, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                    D.gemm_c.p, CUDA_R_32F, wm, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                 }
             }
             if (D.i8 && D.range.lo < D.range.hi) {
@@ -1215,7 +1222,7 @@ void MuseEngine::gemm_dequant_cublas(const Mat & m, const __half * xh, bf16 * ou
     const float alpha = 1.0f;
     const float beta = 0.0f;
     __half * w_buf = D.gemm_w.as<__half>();
-    __half * c_buf = D.gemm_c.as<__half>();
+    float * c_buf = D.gemm_c.as<float>();
     const int n16_fp = (n + 15) & ~15;
     const bool can_pad_fp = (xh == D.xh.as<const __half>()) && (n16_fp > n) && (n16_fp <= rows_);
     const int n_gemm = can_pad_fp ? n16_fp : n;
@@ -1223,13 +1230,20 @@ void MuseEngine::gemm_dequant_cublas(const Mat & m, const __half * xh, bf16 * ou
         ck(cudaMemsetAsync(D.xh.as<__half>() + size_t(n) * size_t(m.cols), 0,
                            size_t(n16_fp - n) * size_t(m.cols) * sizeof(__half), D.stream));
     }
+    const size_t c_floats = D.gemm_c.bytes / sizeof(float);
+    const int c_step = std::max(1, int(c_floats / size_t(m.rows)));
     const size_t full = size_t(m.rows) * size_t(m.cols);
     if (full <= D.gemm_w_elems) {
         m.fmt->dequant_h(m, w_buf, D.stream);
-        cb(cublasGemmEx(D.blas, CUBLAS_OP_T, CUBLAS_OP_N, m.rows, n_gemm, m.cols, &alpha, w_buf, CUDA_R_16F, m.cols,
-                        xh, CUDA_R_16F, m.cols, &beta, c_buf, CUDA_R_16F, m.rows,
-                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-        mk::f16_to_bf16(c_buf, output, size_t(n) * size_t(m.rows), D.stream);
+        for (int c0 = 0; c0 < n; c0 += c_step) {
+            const int nc = std::min(c_step, n - c0);
+            const int nc_gemm = (c0 + nc < n) ? nc : std::min(c_step, n_gemm - c0);
+            cb(cublasGemmEx(D.blas, CUBLAS_OP_T, CUBLAS_OP_N, m.rows, nc_gemm, m.cols, &alpha, w_buf, CUDA_R_16F, m.cols,
+                            xh + size_t(c0) * size_t(m.cols), CUDA_R_16F, m.cols, &beta, c_buf, CUDA_R_32F, m.rows,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            tqllm_cuda::common::f32_to_bf16(c_buf, output + size_t(c0) * size_t(m.rows),
+                                            int64_t(nc) * int64_t(m.rows), D.stream);
+        }
         return;
     }
     const size_t rb = m.fmt->row_bytes(m.cols);
@@ -1243,20 +1257,25 @@ void MuseEngine::gemm_dequant_cublas(const Mat & m, const __half * xh, bf16 * ou
         }
         return;
     }
-    for (int r0 = 0; r0 < m.rows; r0 += step) {
-        const int nr = std::min(step, m.rows - r0);
-        Mat sub = m;
-        sub.rows = nr;
-        sub.p = static_cast<const uint8_t *>(m.p) + size_t(r0) * rb;
-        if (m.aux && arb > 0) {
-            sub.aux = static_cast<const uint8_t *>(m.aux) + size_t(r0) * arb;
+    for (int c0 = 0; c0 < n; c0 += c_step) {
+        const int nc = std::min(c_step, n - c0);
+        const int nc_gemm = (c0 + nc < n) ? nc : std::min(c_step, n_gemm - c0);
+        for (int r0 = 0; r0 < m.rows; r0 += step) {
+            const int nr = std::min(step, m.rows - r0);
+            Mat sub = m;
+            sub.rows = nr;
+            sub.p = static_cast<const uint8_t *>(m.p) + size_t(r0) * rb;
+            if (m.aux && arb > 0) {
+                sub.aux = static_cast<const uint8_t *>(m.aux) + size_t(r0) * arb;
+            }
+            m.fmt->dequant_h(sub, w_buf, D.stream);
+            cb(cublasGemmEx(D.blas, CUBLAS_OP_T, CUBLAS_OP_N, nr, nc_gemm, m.cols, &alpha, w_buf, CUDA_R_16F, m.cols,
+                            xh + size_t(c0) * size_t(m.cols), CUDA_R_16F, m.cols, &beta, c_buf + r0, CUDA_R_32F, m.rows,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         }
-        m.fmt->dequant_h(sub, w_buf, D.stream);
-        cb(cublasGemmEx(D.blas, CUBLAS_OP_T, CUBLAS_OP_N, nr, n_gemm, m.cols, &alpha, w_buf, CUDA_R_16F, m.cols,
-                        xh, CUDA_R_16F, m.cols, &beta, c_buf + r0, CUDA_R_16F, m.rows,
-                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        tqllm_cuda::common::f32_to_bf16(c_buf, output + size_t(c0) * size_t(m.rows),
+                                        int64_t(nc) * int64_t(m.rows), D.stream);
     }
-    mk::f16_to_bf16(c_buf, output, size_t(n) * size_t(m.rows), D.stream);
 }
 
 // The runtime keeps a refused launch as its last error only. Every step looks for its own after it, so one found before a step
@@ -1275,9 +1294,9 @@ void MuseEngine::load_step_kernels() {
     std::set<std::tuple<uint32_t, uint32_t, int, int>> seen;
     const auto load = [&](const Mat & m) {
         if (!m.p || !m.fmt || !seen.emplace(m.type, m.layout, m.rows, m.cols).second) return;
-        const Buf & out = size_t(m.rows) * size_t(kMaxVerifyN) * sizeof(bf16) <= D.gate_up.n ? D.gate_up : D.qkvg;
+        const Buf & out = size_t(m.rows) * size_t(kMaxVerifyN) * sizeof(bf16) <= D.gate_up.bytes ? D.gate_up : D.qkvg;
         const int most = std::min(kMaxVerifyN, std::max(m.fmt->max_matvec_cols(), m.fmt->max_exact_cols()));
-        for (int n = 1; n <= most && size_t(m.rows) * size_t(n) * sizeof(bf16) <= out.n; ++n) m.fmt->matvec(m, D.xh.as<__half>(), out.as<bf16>(), n, D.stream);
+        for (int n = 1; n <= most && size_t(m.rows) * size_t(n) * sizeof(bf16) <= out.bytes; ++n) m.fmt->matvec(m, D.xh.as<__half>(), out.as<bf16>(), n, D.stream);
     };
     for (const auto & L : layer_)
         for (const Mat * m : {&L.qkvg, &L.q, &L.k, &L.v, &L.attn_gate, &L.o, &L.gate_up, &L.ffn_gate, &L.ffn_up, &L.ffn_down}) load(*m);
@@ -1327,17 +1346,18 @@ void MuseEngine::linear_prepared(const Mat & m, const bf16 * fallback_in, bf16 *
         }
         return;
     }
-    if (n >= 256 && m.type == 1018 && m.meta && tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) {
+    if (exact_policy_.allow_nvf4_dyn_a4 && n >= 256 && m.type == 1018 && m.meta &&
+        tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) {
         tqllm_cuda::nvfp4_dense_mma(static_cast<const uint8_t *>(m.p), m.aux, m.meta,
                                     m.layout == 0u, xh, output, false, m.rows, m.cols, n, m.rows, D.stream);
         return;
     }
-    if (m.type == 1018 && m.layout == 1u && m.fmt->has_gemm() && m.fmt->gemm(m, xh, output, n, D.stream)) {
-        return;
-    }
     const int fused_cap = std::max(128, m.fmt->fused_gemm_cols());
-    if ((n <= fused_cap || !D.gemm_w.p) && (!tp_mode_ || m.type != GGML_FQ4) &&
-        m.fmt->has_gemm() && m.fmt->gemm(m, xh, output, n, D.stream)) {
+    const bool allow_gemm =
+        (m.type == GGML_FQ4)
+            ? (!tp_mode_ && (!exact_policy_.allow_f16acc_gemm || n <= fused_cap || !D.gemm_w.p))
+            : (exact_policy_.allow_f16acc_gemm && (n <= fused_cap || !D.gemm_w.p));
+    if (allow_gemm && m.fmt->has_gemm() && m.fmt->gemm(m, xh, output, n, D.stream)) {
         return;
     }
     if (n <= m.fmt->max_batch_cols() || !D.gemm_w.p) {
@@ -1425,6 +1445,8 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
     bf16 * pr = D.proj.as<bf16>();
     bf16 * gu = D.gate_up.as<bf16>();
     bf16 * mlp = D.mlp.as<bf16>();
+    float * part = D.part.as<float>();
+    const size_t part_n = D.part.bytes / sizeof(float);
     const int * dp = D.dpos.as<int>();
 
     if (r == 0) {
@@ -1497,21 +1519,21 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
                                           n, H, hp.f_norm_rms_eps, norm_offset, D.stream);
             } else {
                 mk::rms_centered_prep(x, layer_[0].attn_norm.as<float>(), pre_out,
-                                      n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream);
+                                      n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream, part, part_n);
             }
         } else if (attn_preq_fq4) {
             mk::rms_scaleless_and_prenorm_fq4(x, layer_[0].attn_norm.as<float>(), D.fq4_xt.p, D.fq4_meta.p,
                                               n, H, hp.f_norm_rms_eps, norm_offset, D.stream);
         } else {
             mk::rms_scaleless_and_prenorm(x, layer_[0].attn_norm.as<float>(), pre_out,
-                                          n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream);
+                                          n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream, part, part_n);
         }
     } else if (attn_preq_fq4) {
         mk::rms_centered_prep_fq4(x, layer_[l_beg].attn_norm.as<float>(), D.fq4_xt.p, D.fq4_meta.p,
                                   n, H, hp.f_norm_rms_eps, norm_offset, D.stream);
     } else {
         mk::rms_centered_prep(x, layer_[l_beg].attn_norm.as<float>(), pre_out,
-                              n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream);
+                              n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream, part, part_n);
     }
 
     const mk::PrepOut final_head_mode = head_prep_mode();
@@ -1615,7 +1637,7 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
             const uint16_t * tanc = tree_verify_ ? D.d_tree_anc.as<uint16_t>() : nullptr;
             const uint32_t sparse = qsa_ && !is_swa ? qsa_sparse_ : 0u;
             int dense = n;  // dense attention up to the last dense row; qsa_attend writes the sparse rows after it
-            while (dense > 0 && (sparse >> (dense - 1) & 1u)) --dense;
+            while (sparse && dense > 0 && ((sparse >> (dense - 1)) & 1u)) --dense;
             if (dense > 0 && quant_kv) {
                 mk::attention_hd128_gated_quant(q, st.kc[l].p, st.vc[l].p, kc_s, vc_s, k_bits_, v_bits_,
                                                 gate_ptr, gate_stride, o_in, D.part.as<float>(),
@@ -1647,7 +1669,7 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
             void * ffn_in = (ffn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
             mk::post_resid_prenorm_prep(pr, L.attn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                         x, L.ffn_norm.as<float>(), hp.f_norm_rms_eps, norm_offset,
-                                        ffn_in, n, H, ffn_mode, D.stream);
+                                        ffn_in, n, H, ffn_mode, D.stream, part, part_n);
         }
 
         const mk::PrepOut down_mode = prep_mode_for(L.ffn_down);
@@ -1717,7 +1739,7 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
                 void * next_in = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
                 mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                             x, layer_[l + 1u].attn_norm.as<float>(), hp.f_norm_rms_eps, norm_offset,
-                                            next_in, n, H, attn_mode, D.stream);
+                                            next_in, n, H, attn_mode, D.stream, part, part_n);
             }
         } else if (is_last_rank && head && (all_rows || n == 1)) {
             if (head_fq4_preq) {
@@ -1729,11 +1751,11 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
                 void * head_in = (final_head_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
                 mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                             x, out_norm_.as<float>(), hp.f_norm_rms_eps, 0.0f,
-                                            head_in, n, H, final_head_mode, D.stream);
+                                            head_in, n, H, final_head_mode, D.stream, part, part_n);
             }
         } else {
             mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
-                                        x, nullptr, 0.0f, 0.0f, nullptr, n, H, mk::PrepOut::Bf16, D.stream);
+                                        x, nullptr, 0.0f, 0.0f, nullptr, n, H, mk::PrepOut::Bf16, D.stream, part, part_n);
         }
         if (drafter_ && capture_feat_ && !skip_feat_tap_ && feat_slot_[l] >= 0 && !tap_done) {
             if (is_last_rank) {
@@ -1803,7 +1825,7 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
     if (n > 1) {
         void * head_in = (final_head_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
         mk::rms_centered_prep(x + size_t(n - 1) * size_t(H), out_norm_.as<float>(), head_in,
-                              1, H, hp.f_norm_rms_eps, 0.0f, final_head_mode, D.stream);
+                              1, H, hp.f_norm_rms_eps, 0.0f, final_head_mode, D.stream, part, part_n);
     }
     linear_head_prepared(nr, final_head_mode);
     mk::logit_scale_softcap_argmax(logits_.as<float>(), hp.vocab_size, hp.f_logit_scale,
@@ -1953,7 +1975,8 @@ std::unique_ptr<Engine> make_muse_engine(const std::string & path, const std::st
                                          bool split_layers, const std::vector<uint32_t> & split_at,
                                          bool split_tp, int slots, int embed_host, const MuseLoadOptions & load) {
     auto e = std::make_unique<muse_detail::MuseEngine>(path, tokenizer, context, draft, kv_format, split_layers, split_at,
-                                                       std::vector<int>{}, split_tp, slots, embed_host, load.qsa_from, load.image_bytes);
+                                                       std::vector<int>{}, split_tp, slots, embed_host, load.qsa_from, load.image_bytes,
+                                                       load.exact, load.exact_strict, load.prefill_int8, load.prefill_fp8);
     if (!load.tree) e->set_tree(false);
     e->set_prompt_cache(load.prompt_cache);
     return e;
@@ -1963,10 +1986,12 @@ std::unique_ptr<muse_detail::MuseEngine> make_muse_engine_gguf(const GgufFile & 
                                               const std::string & draft, const std::string & kv_format,
                                               bool split_layers, const std::vector<uint32_t> & split_at,
                                               const std::vector<int> & device_override, bool split_tp, int slots,
-                                              int embed_host, int qsa_from, size_t image_bytes) {
+                                              int embed_host, int qsa_from, size_t image_bytes,
+                                              bool exact, bool exact_strict,
+                                              int prefill_int8, int prefill_fp8) {
     return std::make_unique<muse_detail::MuseEngine>(f, tokenizer, context, draft, kv_format,
                                                      split_layers, split_at, device_override, split_tp, slots, embed_host, qsa_from,
-                                                     image_bytes);
+                                                     image_bytes, exact, exact_strict, prefill_int8, prefill_fp8);
 }
 
 }  // namespace tqllm

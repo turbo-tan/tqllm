@@ -1,5 +1,6 @@
 #include "host_tier_speeds.hpp"
 
+#include "gguf.hpp"
 #include "os_file.hpp"
 
 #include <algorithm>
@@ -29,14 +30,20 @@ std::string hash_name(const std::string & s) {
 std::string class_name(const HostTierCpuLayerDesc & d) {
     uint32_t clamp_bits = 0;
     std::memcpy(&clamp_bits, &d.relu_clamp, sizeof clamp_bits);
+    const bool is_fitq2 = (d.gate_type == GGML_FITQ2_EXPS || d.up_type == GGML_FITQ2_EXPS ||
+                           d.down_type == GGML_FITQ2_EXPS);
     char name[256];
-    std::snprintf(name, sizeof name, "class_%u_%u_%u_%u_%u_%08x_%zu_%zu_%zu_%zu_%zu_%zu", d.gate_type, d.up_type, d.down_type,
+    std::snprintf(name, sizeof name, "%s_%u_%u_%u_%u_%u_%08x_%zu_%zu_%zu_%zu_%zu_%zu",
+                  is_fitq2 ? "class_fq2k3" : "class", d.gate_type, d.up_type, d.down_type,
                   unsigned(d.activation), unsigned(d.down_col_major), clamp_bits, d.piece[0], d.piece[1], d.piece[2], d.piece[3],
                   d.piece[4], d.piece[5]);
     std::string s = name;
     if (d.ff > 0) s += "_f" + std::to_string(d.ff);
     if (d.widths.any())  // padded slots: the experts' widths count, not the slot size alone
         for (const auto & w : d.widths.up_down) s += '_' + std::to_string(w[0]) + '.' + std::to_string(w[1]);
+    if (d.compact_sized && d.compact_sized->experts_count() > 0) {
+        s += "_csz" + std::to_string(d.compact_sized->mean_bytes());
+    }
     return s;
 }
 std::string cpu_model_name() {
@@ -220,7 +227,11 @@ HostTierSpeeds host_tier_speeds(SpeedStore & store, HostTierCpuExec * cpu, const
             }
             auto & t = s.cost[l];
             t.pass_ms = v[0]; t.tok_ms = v[1]; t.vec_width = int(v[2]);
-            if (t.valid() && l < slot_bytes.size() && slot_bytes[l]) { sum += double(slot_bytes[l]) / (t.estimate_ms(1) * 1.0e6); ++n; }
+            size_t eff_b = l < slot_bytes.size() ? slot_bytes[l] : 0u;
+            if (layers[l].compact_sized && layers[l].compact_sized->experts_count() > 0) {
+                eff_b = layers[l].compact_sized->mean_bytes();
+            }
+            if (t.valid() && eff_b) { sum += double(eff_b) / (t.estimate_ms(1) * 1.0e6); ++n; }
         }
         s.cpu_gbps = n ? sum / n : 0.0;
         cpu->park();

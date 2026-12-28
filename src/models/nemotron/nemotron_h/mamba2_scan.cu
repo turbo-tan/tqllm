@@ -1,4 +1,5 @@
 #include "mamba2_scan.cuh"
+#include "common_kernels.cuh"
 
 #include <cfloat>
 #include <cmath>
@@ -277,47 +278,6 @@ __global__ void mamba2_scan_prefill_bf16_k(
     }
 }
 
-__global__ void argmax_f32_k(const float * __restrict__ x, int n, uint32_t * __restrict__ out) {
-    __shared__ float sv[8];
-    __shared__ uint32_t si[8];
-    float bv = -FLT_MAX;
-    uint32_t bi = 0;
-    for (int i = threadIdx.x; i < n; i += 256) {
-        const float v = x[i];
-        const uint32_t ui = static_cast<uint32_t>(i);
-        if (v > bv || (v == bv && ui < bi)) {
-            bv = v;
-            bi = ui;
-        }
-    }
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-        const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
-        if (ov > bv || (ov == bv && oi < bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    if (lane == 0) {
-        sv[warp] = bv;
-        si[warp] = bi;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float gv = sv[0];
-        uint32_t gi = si[0];
-        for (int w = 1; w < 8; ++w) {
-            if (sv[w] > gv || (sv[w] == gv && si[w] < gi)) {
-                gv = sv[w];
-                gi = si[w];
-            }
-        }
-        *out = gi;
-    }
-}
-
 __device__ __forceinline__ float block_reduce_sum_256(float val) {
     __shared__ float ws[8];
     for (int off = 16; off > 0; off >>= 1) {
@@ -399,15 +359,6 @@ __global__ void relu2_mul_k(
     y[i] = ov;
     if (y_h != nullptr) {
         y_h[i] = __float2half_rn(to_f32(ov));
-    }
-}
-
-__global__ void gather_bf16_k(const bf16 * __restrict__ w, const uint32_t * __restrict__ tok, bf16 * __restrict__ y, int hidden) {
-    const int r = blockIdx.y;
-    const size_t src = size_t(tok[r]) * hidden;
-    const size_t dst = size_t(r) * hidden;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < hidden; i += gridDim.x * blockDim.x) {
-        y[dst + i] = w[src + i];
     }
 }
 
@@ -719,33 +670,12 @@ __global__ void cache_write_bf16_k(
     }
 }
 
-__global__ void residual_add_bf16_k(bf16 * __restrict__ x, const bf16 * __restrict__ y, size_t n) {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        x[i] = __float2bfloat16_rn(__bfloat162float(x[i]) + __bfloat162float(y[i]));
-    }
-}
-
 __global__ void add_bias_bf16_k(bf16 * __restrict__ y, const float * __restrict__ bias, int cols) {
     const int r = blockIdx.y;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c < cols) {
         const size_t idx = size_t(r) * cols + c;
         y[idx] = __float2bfloat16_rn(__bfloat162float(y[idx]) + bias[c]);
-    }
-}
-
-__global__ void bf16_to_f16_k(const bf16 * __restrict__ x, f16 * __restrict__ y, size_t n) {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        y[i] = __float2half_rn(__bfloat162float(x[i]));
-    }
-}
-
-__global__ void f16_to_bf16_k(const f16 * __restrict__ x, bf16 * __restrict__ y, size_t n) {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        y[i] = __float2bfloat16_rn(__half2float(x[i]));
     }
 }
 
@@ -1282,9 +1212,7 @@ void relu2_mul_f32(const float * x, const float * mul, float * y, size_t n, floa
 }
 
 void gather_bf16(const bf16 * table, const uint32_t * tokens, bf16 * y, int rows, int hidden, cudaStream_t stream) {
-    if (rows <= 0 || hidden <= 0) return;
-    const dim3 grid{static_cast<unsigned>((hidden + 255) / 256), static_cast<unsigned>(rows)};
-    gather_bf16_k<<<grid, 256, 0, stream>>>(table, tokens, y, hidden);
+    tqllm_cuda::common::gather_bf16(table, tokens, y, rows, hidden, stream);
 }
 
 void rmsnorm_bf16(
@@ -1369,8 +1297,7 @@ void nope_gqa_decode_bf16(
 }
 
 void residual_add_bf16(bf16 * x, const bf16 * y, size_t n, cudaStream_t stream) {
-    if (n == 0) return;
-    residual_add_bf16_k<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(x, y, n);
+    tqllm_cuda::common::residual_add_bf16(x, y, int64_t(n), stream);
 }
 
 void add_bias_bf16(bf16 * y, const float * bias, int rows, int cols, cudaStream_t stream) {
@@ -1380,13 +1307,11 @@ void add_bias_bf16(bf16 * y, const float * bias, int rows, int cols, cudaStream_
 }
 
 void bf16_to_f16(const bf16 * x, f16 * y, size_t n, cudaStream_t stream) {
-    if (n == 0) return;
-    bf16_to_f16_k<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(x, y, n);
+    tqllm_cuda::common::bf16_to_f16(x, y, int64_t(n), stream);
 }
 
 void f16_to_bf16(const f16 * x, bf16 * y, size_t n, cudaStream_t stream) {
-    if (n == 0) return;
-    f16_to_bf16_k<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(x, y, n);
+    tqllm_cuda::common::f16_to_bf16(x, y, int64_t(n), stream);
 }
 
 void moe_weighted_sum_bf16(const bf16 * exp_out, const float * weights, bf16 * out, int rows, int topk, int dim, cudaStream_t stream, f16 * out_h) {
@@ -1396,8 +1321,7 @@ void moe_weighted_sum_bf16(const bf16 * exp_out, const float * weights, bf16 * o
 }
 
 void argmax_f32(const float * x, int n, uint32_t * out, cudaStream_t stream) {
-    if (n <= 0) return;
-    argmax_f32_k<<<1, 256, 0, stream>>>(x, n, out);
+    tqllm_cuda::common::argmax_u32(x, n, out, stream);
 }
 
 }  // namespace tqllm_nemotron

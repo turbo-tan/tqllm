@@ -2,6 +2,7 @@
 // Minimal GGUF v3 reader: metadata (scalars and arrays) and tensor directory.
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <string>
@@ -79,11 +80,19 @@ enum GgmlType : uint32_t {
     GGML_FITQ_T2 = 351, GGML_FITQ_T2P5 = 352, GGML_FITQ_T3 = 353, GGML_FITQ_T3P5 = 354,
     GGML_FITQ_T4 = 355, GGML_FITQ_T5 = 356, GGML_FITQ_T6 = 357, GGML_FITQ_PLAIN8 = 358,
     GGML_FITQ_INT8ROW = 359, GGML_FITQ_PACKEDROW = 360,
-    // FITQ 2.0 weight formats (361 for expert banks, 362-364 for dense matrices: input-major, F32 s_row, Block-128 A8).
+    // FITQ 2.0 weight formats (361 for expert banks, 362-377 for dense matrices: input-major packed fq0p5..fq6
+    // and row-major plain8, F32 s_row, Block-128 A8).
     GGML_FITQ2_EXPS = 361,
     GGML_FITQ2_FQ3P5 = 362, GGML_FITQ2_FQ5 = 363, GGML_FITQ2_FQ6 = 364,
+    GGML_FITQ2_PLAIN8 = 365,
+    GGML_FITQ2_FQ0P5 = 366, GGML_FITQ2_FQ0P75 = 367, GGML_FITQ2_FQ1 = 368,
+    GGML_FITQ2_FQ1P25 = 369, GGML_FITQ2_FQ1P5 = 370, GGML_FITQ2_FQ1P75 = 371,
+    GGML_FITQ2_FQ2 = 372, GGML_FITQ2_FQ2P5 = 373, GGML_FITQ2_FQ3 = 374,
+    GGML_FITQ2_FQ4 = 375, GGML_FITQ2_FQ4P5 = 376, GGML_FITQ2_FQ5P5 = 377,
 };
-inline bool gguf_is_fitq2(uint32_t t) { return t >= GGML_FITQ2_EXPS && t <= GGML_FITQ2_FQ6; }
+inline bool gguf_is_fitq2(uint32_t t) { return t >= GGML_FITQ2_EXPS && t <= GGML_FITQ2_FQ5P5; }
+inline bool gguf_is_fitq2_dense(uint32_t t) { return t >= GGML_FITQ2_FQ3P5 && t <= GGML_FITQ2_FQ5P5; }
+inline bool gguf_is_fitq_internal(uint32_t t) { return t >= GGML_FITQ_EXPS && t <= GGML_FITQ2_FQ5P5; }
 inline bool gguf_fnt_mix(uint32_t t) { return t >= GGML_FNT4X && t <= GGML_FNT7X; }
 inline bool gguf_fnt_g512(uint32_t t) { return (t >= GGML_FNT4G512 && t <= GGML_FNT7G512) || (t >= GGML_FNT8G512 && t <= GGML_FNT3G512); }
 inline bool gguf_fnt_g768(uint32_t t) { return t >= GGML_FNT2G768 && t <= GGML_FNT5G768; }
@@ -123,6 +132,12 @@ struct GgufTensor {
     // Optional multi-part parallel slice reader: writes disjoint byte range for sub-part `part` of `parts`
     // directly into the full slice buffer `dst` (e.g. FITQ 2.0 O_DIRECT stream striping across NVMe readers).
     std::function<void(uint64_t, int, int, char *, size_t, bool)> read_slice_part;
+    // Optional fused dual-projection parallel slice reader (e.g. FITQ 2.0 fused gate_up.streams):
+    // reads disjoint sub-part `part` of `parts` once from disk and scatters into `(dst0, dst0_bytes)` and `(dst1, dst1_bytes)`.
+    std::function<void(uint64_t, int, int, char *, size_t, char *, size_t, bool)> read_pair_slice_part;
+    // Optional parallel row-range slice reader: writes raw GGML bytes for rows [row0, row0 + nrows) of slice `e`
+    // into `dst` (size `dst_bytes`), optionally bypassing/dropping OS page cache (e.g. HF MXFP4 multi-part reads).
+    std::function<void(uint64_t e, uint64_t row0, uint64_t nrows, char * dst, size_t dst_bytes, bool drop_pages)> read_slice_rows;
     // Optional monotonic physical disk sort keys per expert slice (enables sequential prefill sweeps).
     std::shared_ptr<const std::vector<uint64_t>> slice_disk_order;
     bool uniform_slices = false;  // true when every slice has identical layout/codec (e.g. uniform X3 mul1 stack)
@@ -132,12 +147,18 @@ struct GgufTensor {
     uint64_t slot_bytes = 0;
     std::shared_ptr<const std::vector<uint8_t>> slice_layouts;
     std::function<void(const std::vector<uint64_t> &, float *)> gather;
+    // Optional thread-safe raw compressed row gather (packed `gather_raw_type` rows whose byte stride matches
+    // `gguf_block_layout(gather_raw_type, ...)`, e.g. GGML_MXFP8 = cols E4M3 + cols/32 E8M0) so bounded host row
+    // caches can store compact rows (~3.5-4x higher capacity) without FP32 expansion. When populated, `gather`
+    // must also be populated and `gather_raw_type != 0` (0 = unset / GGML_F32).
+    std::function<void(const std::vector<uint64_t> &, uint8_t *)> gather_raw;
+    uint32_t gather_raw_type = 0;
     std::function<size_t(int)> warm;
     std::function<void()> release;  // drop the stored ranges behind a built tensor
     // An expert stack whose experts are stored at different rates: null for every other tensor. ne[2] then counts all
     // experts, while type / offset / bytes describe group 0 only: address experts with gguf_expert_slice.
     std::shared_ptr<const GgufRateGroups> rate_groups;
-    bool built() const { return make || make_slice || gather || !parts.empty() || !header.empty(); }
+    bool built() const { return make || make_slice || gather || gather_raw || !parts.empty() || !header.empty(); }
 };
 // Rate groups of an expert stack `<name>` (docs/reference/formats.md "Rate groups"): group 0 is the tensor `<name>`,
 // group g > 0 the tensor `<name>.g`, each an ordinary stack [cols, rows, experts of the group] of one type, widest first.
@@ -194,7 +215,13 @@ struct GgufValue {
     std::vector<int64_t> iarr;   // exact signed 64-bit integer arrays (GGUF type 11)
     std::vector<uint64_t> uarr;  // exact unsigned 64-bit integer arrays (GGUF type 10)
     std::vector<std::string> strs;  // string arrays
+    bool number = true;             // false: the file holds a text or an array under the key, an empty one too
 };
+
+// The engines multiply sizes of a file as int (heads x head size, routed experts x width): refuses factors whose product
+// does not fit one. `what` names the numbers in the message.
+void check_int_product(const std::string & what, std::initializer_list<int64_t> factors);
+constexpr int kMostLayers = 65536, kMostExperts = 65536;  // of any model: tables are sized by these before a tensor is read
 
 struct GgufFile {
     std::string path;
@@ -204,6 +231,13 @@ struct GgufFile {
 
     double num(const std::string & key) const;
     double num(const std::string & key, double fallback) const;
+    uint64_t count(const std::string & key, uint64_t fallback, uint64_t most = uint64_t(1) << 53) const;  // a whole number from 0 to `most`
+    int whole(const std::string & key, int least = 0) const;     // a size or count that must be there: a whole number from `least` up to INT_MAX
+    int whole_or(const std::string & key, int fallback, int least = 0) const;  // the same, `fallback` when the key is absent
+    // a token id; -1, also as an unsigned 4294967295, is how files say that there is none, and is no token of a vocabulary
+    uint32_t token_id(const std::string & key, uint32_t fallback) const;
+    uint32_t token_in(const std::string & key, uint64_t vocab) const;  // a token id that must be there and be one of `vocab` tokens
+    double real(const std::string & key) const;  // num() that refuses a text, an array, NaN and infinity under the key
     // String KV (e.g. general.architecture). Throws when the key is absent or is not a string;
     // `has` lets a caller branch on presence instead of catching.
     std::string str(const std::string & key) const;

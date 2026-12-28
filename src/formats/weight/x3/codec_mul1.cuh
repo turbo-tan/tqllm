@@ -189,6 +189,7 @@ struct Mul1Codec {
     }
 
     // ---- register path (gemv_x3v) ----
+    static constexpr bool is_mixed = false;
     static constexpr int  bits     = mul1_bits(KH);   // 1..6 or 15/25/35
     static constexpr bool frac     = mul1_frac(KH);
     static constexpr int  ka       = mul1_ka(KH);
@@ -208,9 +209,23 @@ struct Mul1Codec {
     static __host__ __device__ constexpr bool packed_wnt(int WNT) {
         return !frac && (bits == 3 || bits >= 5) && (WNT * u32words) % 32 == 0;
     }
+    // Partial-tail packed loading: when WNT * u32words > 32 and not divisible by 32 (frac with WNT=4),
+    // fetch ceil(WNT * u32words / 32) coalesced warp loads and use pick_packed instead of WNT small loads.
+    static __host__ __device__ constexpr bool packed_ceil_wnt(int WNT) {
+        return packed_wnt(WNT) || (frac && WNT > 1 && WNT * u32words > 32);
+    }
     static __host__ __device__ constexpr int ld_stride_wnt(int WNT) { return packed_wnt(WNT) ? 32 : ld_stride; }
     static __host__ __device__ constexpr int ld_lanes_wnt(int WNT)  { return packed_wnt(WNT) ? 32 : ld_lanes; }
     static __host__ __device__ constexpr int loads(int WNT) { return WNT * u32words / ld_stride_wnt(WNT); }
+    static __host__ __device__ constexpr int ld_stride_ceil(int WNT) { return packed_ceil_wnt(WNT) ? 32 : ld_stride; }
+    static __host__ __device__ constexpr int ld_lanes_load(int WNT, int l) {
+        if (!packed_ceil_wnt(WNT)) return ld_lanes;
+        const int rem = WNT * u32words - l * 32;
+        return rem >= 32 ? 32 : rem;
+    }
+    static __host__ __device__ constexpr int loads_ceil(int WNT) {
+        return packed_ceil_wnt(WNT) ? (WNT * u32words + 31) / 32 : (WNT * u32words / ld_stride);
+    }
 
     // ---- sq path (int8 dp4a): windows x codebook magic, then dp4a against int8 activations ----
     static constexpr bool supports_sq = true;
@@ -224,42 +239,67 @@ struct Mul1Codec {
     }
 
     // Register path with the lane-constant window positions computed once per kernel instead of per
-    // tile (TRUSS ~/trellis-kernel src/kernels/trellis/codec_mul1.cuh Mul1Frac). Same windows and
-    // codebook as regs_decode; fractional K only, other K forward to regs_decode.
+    // tile (TRUSS ~/trellis-kernel src/kernels/trellis/codec_mul1.cuh Mul1Frac). For ka <= 3, g=1's
+    // low word is always g=0's low or high word (3 shuffles/tile instead of 4) and fits in 1 uint32.
     struct Lane {
-        int lane, src_a[2], src_b[2], sh[2];
-        __device__ explicit Lane(int lane_) : lane(lane_) {
+        uint32_t meta;
+        static __device__ __forceinline__ uint32_t pack_meta(int lane_) {
+            if constexpr (frac) {
+                static_assert(ka <= 3 && u32words <= 32, "frac 3-word reuse assumes ka <= 3");
+                constexpr int P = 2 * ka + 1;
+                const int e0 = lane_ * (4 * P) + 2 * P;
+                const int e1 = e0 + 2 * P;
+                const int i2_0 = (e0 - 1) >> 5;
+                const int i1_0 = i2_0 == 0 ? u32words - 1 : i2_0 - 1;
+                const int sh0 = ((i2_0 + 1) << 5) - e0;
+                const int i2_1 = (e1 - 1) >> 5;
+                const int sh1 = ((i2_1 + 1) << 5) - e1;
+                const uint32_t same = (i2_1 == i2_0) ? 1u : 0u;
+                return uint32_t(i1_0) | (uint32_t(i2_0) << 5) | (uint32_t(i2_1) << 10) |
+                       (same << 15) | (uint32_t(sh0) << 16) | (uint32_t(sh1) << 21);
+            }
+            return uint32_t(lane_);
+        }
+        __device__ explicit Lane(int lane_, int = 0) : meta(pack_meta(lane_)) {}
+        template <bool PACKED>
+        static __device__ __forceinline__ void tile_meta(const uint32_t* bw, int t, uint32_t meta, FragB& f0,
+                                                         FragB& f1) {
             if constexpr (frac) {
                 constexpr int P = 2 * ka + 1;
-                #pragma unroll
-                for (int g = 0; g < 2; ++g) {
-                    const int e = lane * (4 * P) + (g + 1) * (2 * P);
-                    const int i2 = (e - 1) >> 5;
-                    src_a[g] = i2 == 0 ? u32words - 1 : i2 - 1;
-                    src_b[g] = i2;
-                    sh[g] = ((i2 + 1) << 5) - e;
-                }
+                const int src0 = int(meta & 31u);
+                const int src1 = int((meta >> 5) & 31u);
+                const int src2 = int((meta >> 10) & 31u);
+                const bool same = ((meta >> 15) & 1u) != 0u;
+                const int sh0 = int((meta >> 16) & 31u);
+                const int sh1 = int((meta >> 21) & 31u);
+                const int base = PACKED ? (u32words * t) >> 5 : 0;
+                const int off  = PACKED ? (u32words * t) & 31 : 0;
+                auto fetch = [&](int idx) -> uint32_t {
+                    return PACKED ? pick_packed(bw, base, off, u32words, idx)
+                                  : __shfl_sync(0xffffffffu, bw[t], idx);
+                };
+                const uint32_t r0 = fetch(src0);
+                const uint32_t r1 = fetch(src1);
+                const uint32_t r2 = fetch(src2);
+                const uint32_t v0 = __funnelshift_r(r1, r0, sh0);
+                const uint32_t v1 = __funnelshift_r(r2, same ? r0 : r1, sh1);
+                uint32_t w[8];
+                w[3] = v0 & 0xffff;
+                w[2] = (v0 >> (ka + 1)) & 0xffff;
+                w[1] = (v0 >> P) & 0xffff;
+                w[0] = (v0 >> (P + ka + 1)) & 0xffff;
+                w[7] = v1 & 0xffff;
+                w[6] = (v1 >> (ka + 1)) & 0xffff;
+                w[5] = (v1 >> P) & 0xffff;
+                w[4] = (v1 >> (P + ka + 1)) & 0xffff;
+                mul1_decode8(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], f0, f1);
+            } else {
+                regs_decode<PACKED>(bw, t, int(meta), f0, f1);
             }
         }
         template <bool PACKED>
         __device__ __forceinline__ void tile(const uint32_t* bw, int t, FragB& f0, FragB& f1) const {
-            if constexpr (frac) {
-                constexpr int P = 2 * ka + 1;
-                uint32_t w[8];
-                #pragma unroll
-                for (int g = 0; g < 2; ++g) {
-                    const uint32_t awv = __shfl_sync(0xffffffffu, bw[t], src_a[g]);
-                    const uint32_t bwv = __shfl_sync(0xffffffffu, bw[t], src_b[g]);
-                    const uint32_t v = __funnelshift_r(bwv, awv, sh[g]);
-                    w[4 * g + 3] = v & 0xffff;
-                    w[4 * g + 2] = (v >> (ka + 1)) & 0xffff;
-                    w[4 * g + 1] = (v >> P) & 0xffff;
-                    w[4 * g + 0] = (v >> (P + ka + 1)) & 0xffff;
-                }
-                mul1_decode8(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], f0, f1);
-            } else {
-                regs_decode<PACKED>(bw, t, lane, f0, f1);
-            }
+            tile_meta<PACKED>(bw, t, meta, f0, f1);
         }
     };
 
@@ -303,30 +343,40 @@ struct Mul1Codec {
             BFE16_IMM(w3, b, 8); BFE16_IMM(w2, b, 10); BFE16_IMM(w1, b, 12); BFE16_IMM(w0, b, 14);
             mul1_decode8(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
         } else if constexpr (bits == 5 || bits == 6) {
-            // exl3_dq.cuh dq_dispatch: two dq4 groups. Unpacked, load 2t holds tile words 0..S-1 (lane = word),
-            // load 2t+1 the rest, so each group's two words are one shuffle each. Packed, the tile's words are at
-            // slice index u32words*t + idx, i.e. in registers base / base+1 at lane off + idx.
+            // exl3_dq.cuh dq_dispatch: two dq4 groups over a <=58-bit span (at most 3 consecutive uint32 words).
+            // Since b0(g=1) = b0(g=0) + 4*bits < b2(g=0) - 1, g=1's low word is always g=0's low or high word,
+            // saving one word fetch (two warp shuffles) per tile with identical extracted windows.
             constexpr int S = half_words;
-            constexpr int RW = 2 * S;                 // uint32 words per tile
+            constexpr int RW = 2 * S;                 // uint32 words per tile (40 or 48)
             const int base = PACKED ? RW * t / 32 : 0, off = PACKED ? RW * t % 32 : 0;
-            uint32_t w[8];
-            #pragma unroll
-            for (int g = 0; g < 2; ++g) {
-                const int t0 = (lane << 3) + (g << 2);
-                const int b0 = (t0 + 257) * bits - 16;
-                const int b2 = b0 + 3 * bits + 16;
-                const int i0 = (b0 / 32) % RW, i2 = ((b2 - 1) / 32) % RW;
-                const int s2 = ((b2 - 1) / 32 + 1) * 32 - b2;
-                const uint32_t a = PACKED ? pick_packed(bw, base, off, RW, i0)
-                                          : pick_word(bw[2 * t], bw[2 * t + 1], i0, S);
-                const uint32_t b = PACKED ? pick_packed(bw, base, off, RW, i2)
-                                          : pick_word(bw[2 * t], bw[2 * t + 1], i2, S);
-                w[4 * g + 3] = fshift(b, a, s2)            & 0xffff;
-                w[4 * g + 2] = fshift(b, a, s2 + bits)     & 0xffff;
-                w[4 * g + 1] = fshift(b, a, s2 + bits * 2) & 0xffff;
-                w[4 * g + 0] = fshift(b, a, s2 + bits * 3) & 0xffff;
-            }
-            mul1_decode8(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], f0, f1);
+            const int b0_0 = ((lane << 3) + 257) * bits - 16;
+            const int b2_0 = b0_0 + 3 * bits + 16;
+            const int b0_1 = b0_0 + 4 * bits;
+            const int b2_1 = b0_1 + 3 * bits + 16;
+            const int r0_0 = b0_0 >> 5;
+            const int r2_0 = (b2_0 - 1) >> 5;
+            const int r0_1 = b0_1 >> 5;
+            const int r2_1 = (b2_1 - 1) >> 5;
+            auto get_w = [&](int r) -> uint32_t {
+                const int idx = wrap_idx<bits>(r);
+                return PACKED ? pick_packed(bw, base, off, RW, idx)
+                              : pick_word(bw[2 * t], bw[2 * t + 1], idx, S);
+            };
+            const uint32_t v0 = get_w(r0_0);
+            const uint32_t v1 = get_w(r2_0);
+            const uint32_t v2 = get_w(r2_1);
+            const int s0 = ((r2_0 + 1) << 5) - b2_0;
+            const int s1 = ((r2_1 + 1) << 5) - b2_1;
+            const uint32_t g1a = (r0_1 == r0_0) ? v0 : v1;
+            const uint32_t w3 = fshift(v1, v0, s0)            & 0xffff;
+            const uint32_t w2 = fshift(v1, v0, s0 + bits)     & 0xffff;
+            const uint32_t w1 = fshift(v1, v0, s0 + bits * 2) & 0xffff;
+            const uint32_t w0 = fshift(v1, v0, s0 + bits * 3) & 0xffff;
+            const uint32_t w7 = fshift(v2, g1a, s1)            & 0xffff;
+            const uint32_t w6 = fshift(v2, g1a, s1 + bits)     & 0xffff;
+            const uint32_t w5 = fshift(v2, g1a, s1 + bits * 2) & 0xffff;
+            const uint32_t w4 = fshift(v2, g1a, s1 + bits * 3) & 0xffff;
+            mul1_decode8(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
         } else if constexpr (frac) {
             constexpr int P = 2 * ka + 1;
             uint32_t w[8];
@@ -362,6 +412,45 @@ struct Mul1Codec {
                          w4 & 0xffff, w5 & 0xffff, w6 & 0xffff, w7 & 0xffff, f0, f1);
         }
     }
+};
+
+// Mixed-codec tag for pmoe lists (KH = 2..8): xw_pmoe_item / xw_pmoe_reg_kloop dispatch per part via P.out_off.
+struct Mul1MixCodec {
+    static constexpr bool is_mixed = true;
+    static constexpr int  u32words = 32;  // upper bound across KH <= 8
+
+    // Single-tile (WNT = 1, PACKED = false) lane decoder for pmoe_wide.cuh: hoists frac meta once per part
+    // and switches only on tile decode so the K-loop is not duplicated 7x in SASS.
+    struct Lane {
+        uint32_t meta;
+        int words;
+        __device__ __forceinline__ Lane(int lane_, int words_) : meta(uint32_t(lane_)), words(words_) {
+            switch (words_) {
+                case 24: meta = Mul1Codec<3>::Lane::pack_meta(lane_); break;
+                case 40: meta = Mul1Codec<5>::Lane::pack_meta(lane_); break;
+                case 56: meta = Mul1Codec<7>::Lane::pack_meta(lane_); break;
+                default: break;
+            }
+        }
+        template <bool PACKED>
+        __device__ __forceinline__ void tile(const uint32_t* bw, int t, FragB& f0, FragB& f1) const {
+            static_assert(!PACKED, "Mul1MixCodec::Lane::tile expects WNT = 1 (PACKED = false)");
+            switch (words) {
+                case 16: Mul1Codec<2>::regs_decode<false>(bw, t, int(meta), f0, f1); break;
+                case 24: Mul1Codec<3>::Lane::template tile_meta<false>(bw, t, meta, f0, f1); break;
+                case 32: Mul1Codec<4>::regs_decode<false>(bw, t, int(meta), f0, f1); break;
+                case 40: Mul1Codec<5>::Lane::template tile_meta<false>(bw, t, meta, f0, f1); break;
+                case 48: Mul1Codec<6>::regs_decode<false>(bw, t, int(meta), f0, f1); break;
+                case 56: Mul1Codec<7>::Lane::template tile_meta<false>(bw, t, meta, f0, f1); break;
+                case 64: Mul1Codec<8>::regs_decode<false>(bw, t, int(meta), f0, f1); break;
+                default: {
+                    const half2 hzero = __half2half2(__ushort_as_half(0));
+                    f0[0] = f0[1] = f1[0] = f1[1] = hzero;
+                    break;
+                }
+            }
+        }
+    };
 };
 
 }  // namespace x3

@@ -1,12 +1,14 @@
 #pragma once
 // Host RAM expert-tier sizing, budget, and page-cache policy helpers shared across MoE engines
 // (DeepSeek-V4.1, NemoChonk). Pure host-side planning logic (no CUDA, no threads).
+#include "sized_slots.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -74,6 +76,27 @@ inline int host_tier_min_chunks(size_t min_total_blocks, size_t total_per_chunk,
             return std::numeric_limits<int>::max();
         const size_t pc = size_t(layer_per_chunk[ll]);
         need = std::max(need, (min_class_blocks + pc - 1) / pc);
+    }
+    return int(std::min<size_t>(need, size_t(std::numeric_limits<int>::max())));
+}
+
+// Class-aware minimum viable elastic chunks: caps each active size class's required blocks at its
+// total expert population (`class_expert_counts[k]` when > 0), so a small outlier class with fewer
+// than `min_class_blocks` experts saturates in ceil(pop / per_class[k]) chunks instead of demanding
+// blocks beyond its total population.
+inline int host_tier_min_chunks_for_classes(size_t min_total_blocks, size_t total_per_chunk,
+                                            const std::vector<int> & per_class,
+                                            const std::vector<size_t> & class_expert_counts,
+                                            size_t min_class_blocks) {
+    if (!total_per_chunk) return std::numeric_limits<int>::max();
+    size_t need = (min_total_blocks + total_per_chunk - 1u) / total_per_chunk;
+    for (size_t k = 0; k < per_class.size(); ++k) {
+        const size_t pop = (k < class_expert_counts.size()) ? class_expert_counts[k] : 0u;
+        const size_t req = (pop > 0u) ? std::min(min_class_blocks, pop) : min_class_blocks;
+        if (!req) continue;
+        if (per_class[k] <= 0) return std::numeric_limits<int>::max();
+        const size_t pc = size_t(per_class[k]);
+        need = std::max(need, (req + pc - 1u) / pc);
     }
     return int(std::min<size_t>(need, size_t(std::numeric_limits<int>::max())));
 }
@@ -389,8 +412,16 @@ inline std::vector<int> host_tier_pack_class_blocks(size_t bytes, const std::vec
 inline std::vector<int> host_tier_base_class_blocks(size_t bytes, const std::vector<size_t> & sizes,
                                                     std::vector<size_t> counts, int floor_blocks) {
     auto even = host_tier_pack_class_blocks(bytes, sizes, counts);
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    const size_t fb = size_t(std::max(0, floor_blocks));
     size_t floors = 0;
-    for (size_t k = 0; k < sizes.size() && k < counts.size(); ++k) if (counts[k]) floors += sizes[k] * size_t(std::max(0, floor_blocks));
+    for (size_t k = 0; k < sizes.size() && k < counts.size(); ++k) {
+        if (!counts[k] || !sizes[k] || !fb) continue;
+        if (sizes[k] > max_sz / fb) return even;
+        const size_t need = sizes[k] * fb;
+        if (floors > max_sz - need) return even;
+        floors += need;
+    }
     if (floors > bytes) return even;
     std::vector<int> fixed(even.size(), 0);
     for (size_t k = 0; k < even.size(); ) {  // a class raised to the floor leaves less for the others: look again from the first
@@ -400,6 +431,107 @@ inline std::vector<int> host_tier_base_class_blocks(size_t bytes, const std::vec
     }
     for (size_t k = 0; k < even.size(); ++k) even[k] += fixed[k];
     return even;
+}
+
+// Count how many pointers starting at ptrs[0] lie contiguously `stride` bytes apart (0 when n == 0 or ptrs[0] == nullptr).
+inline size_t contiguous_ptr_run(const char * const * ptrs, size_t n, size_t stride) noexcept {
+    if (!n || !ptrs || !ptrs[0]) return 0;
+    size_t run = 1;
+    while (run < n && ptrs[run] == ptrs[run - 1] + stride) ++run;
+    return run;
+}
+
+// Pack one chunk's blocks across size classes for a base+chunk tier without per-layer VRAM deficits.
+// Weights and caps follow each class's remaining uncached experts (`counts[k] * experts - base_blocks[k]`) over
+// `target_chunks`, so a small class lifted to its per-layer floor in the base cannot waste chunk blocks past its
+// total experts while leaving larger classes short.
+inline std::vector<int> host_tier_plan_chunk_blocks(size_t chunk_bytes, const std::vector<size_t> & sizes,
+                                                    const std::vector<size_t> & counts,
+                                                    const std::vector<int> & base_blocks, int experts,
+                                                    int target_chunks) {
+    if (!chunk_bytes || sizes.empty() || sizes.size() != counts.size() || sizes.size() != base_blocks.size() ||
+        experts <= 0 || target_chunks <= 0) {
+        return host_tier_pack_class_blocks(chunk_bytes, sizes, counts);
+    }
+    std::vector<size_t> rem(sizes.size(), 0);
+    std::vector<int> caps(sizes.size(), 0);
+    bool any_rem = false;
+    for (size_t k = 0; k < sizes.size(); ++k) {
+        if (!counts[k] || !sizes[k]) continue;
+        if (counts[k] > std::numeric_limits<size_t>::max() / size_t(experts)) {
+            return host_tier_pack_class_blocks(chunk_bytes, sizes, counts);
+        }
+        const size_t total = counts[k] * size_t(experts);
+        const size_t base = base_blocks[k] > 0 ? size_t(base_blocks[k]) : 0u;
+        if (total <= base) continue;
+        rem[k] = total - base;
+        any_rem = true;
+        const size_t c = 1u + (rem[k] - 1u) / size_t(target_chunks);
+        caps[k] = int(std::min<size_t>(c, size_t(std::numeric_limits<int>::max())));
+    }
+    if (!any_rem) return std::vector<int>(sizes.size(), 0);
+    return host_tier_pack_class_blocks(chunk_bytes, sizes, rem, caps);
+}
+
+// When the caller's budget intends to hold every expert across base + `target_chunks` chunks, raise `base_bytes`
+// slightly (never above `max_base_bytes`, and at most one chunk) to absorb multi-class chunk packing slack so
+// every size class reaches 100% expert coverage instead of leaving a handful of experts uncached.
+inline size_t host_tier_full_base_bytes(size_t base_bytes, size_t max_base_bytes, size_t chunk_bytes, int target_chunks,
+                                        const std::vector<size_t> & sizes, const std::vector<size_t> & counts,
+                                        int experts, int base_floor_override = -1) {
+    if (!chunk_bytes || target_chunks <= 0 || sizes.size() <= 1 || sizes.size() != counts.size() || experts <= 0 ||
+        max_base_bytes <= base_bytes) {
+        return base_bytes;
+    }
+    const int base_floor = base_floor_override >= 0 ? base_floor_override : experts;
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    const size_t cap = std::min(max_base_bytes, base_bytes <= max_sz - chunk_bytes
+                                                    ? base_bytes + chunk_bytes
+                                                    : max_base_bytes);
+    auto shortage = [&](size_t b, size_t & miss) -> bool {
+        const auto bb = host_tier_base_class_blocks(b, sizes, counts, base_floor);
+        const auto cb = host_tier_plan_chunk_blocks(chunk_bytes, sizes, counts, bb, experts, target_chunks);
+        miss = 0;
+        for (size_t k = 0; k < sizes.size(); ++k) {
+            if (!counts[k] || !sizes[k]) continue;
+            if (counts[k] > max_sz / size_t(experts)) return false;
+            const size_t total = counts[k] * size_t(experts);
+            const size_t c_bk = size_t(std::max(0, cb[k]));
+            if (c_bk > max_sz / size_t(target_chunks)) return false;
+            const size_t chunk_have = size_t(target_chunks) * c_bk;
+            const size_t b_bk = size_t(std::max(0, bb[k]));
+            if (b_bk > max_sz - chunk_have) return false;
+            const size_t have = b_bk + chunk_have;
+            if (total > have) {
+                const size_t rem_blocks = total - have;
+                if (rem_blocks > max_sz / sizes[k]) return false;
+                const size_t rem_bytes = rem_blocks * sizes[k];
+                if (miss > max_sz - rem_bytes) return false;
+                miss += rem_bytes;
+            }
+        }
+        return true;
+    };
+    size_t best_b = base_bytes;
+    size_t best_miss = 0;
+    if (!shortage(base_bytes, best_miss)) return base_bytes;
+    if (!best_miss) return best_b;
+    size_t cur = base_bytes;
+    size_t cur_miss = best_miss;
+    for (int step = 0; step < 6 && best_miss > 0 && cur < cap; ++step) {
+        const size_t add = cur_miss;
+        if (!add) break;
+        const size_t next = (add >= cap - cur) ? cap : cur + add;
+        if (next == cur) break;
+        cur = next;
+        if (!shortage(cur, cur_miss)) return base_bytes;
+        if (cur_miss < best_miss) {
+            best_miss = cur_miss;
+            best_b = cur;
+        }
+        if (cur == cap) break;
+    }
+    return best_b;
 }
 
 struct HostTierTrimResult {
@@ -434,6 +566,202 @@ inline HostTierTrimResult host_tier_trim_chunk_plan(size_t chunk_bytes, int elas
     out.want_bytes = size_t(new_elastic) * trimmed_b;
     out.trimmed = true;
     return out;
+}
+
+// Per-expert size-class plan for HostExpertTier when mixed-width/mixed-code layers carry SizedSlots.
+// Falls back to uniform-per-layer grouping when `layer_sized` is empty or has no non-null entries.
+struct HostTierExpertClasses {
+    bool per_expert = false;
+    std::vector<uint8_t> layer_compact;               // [layers] 1 iff layer l stores compact per-expert SizedSlots blocks
+    std::vector<size_t> sizes;                        // [n_classes] backing block byte size per class
+    std::vector<size_t> layer_counts;                 // [n_classes] distinct layers with experts in class k
+    std::vector<size_t> expert_counts;                // [n_classes] total (layer, expert) pairs in class k
+    std::vector<int> layer_class_of;                  // [layers] class index when !per_expert (or -1)
+    std::vector<int16_t> expert_class_of;             // [layers * experts] class index when per_expert (or -1)
+    std::vector<uint32_t> expert_bytes;               // [layers * experts] exact compact payload bytes when per_expert
+    std::vector<std::vector<int>> layer_classes;      // [layers] distinct class indices used by layer l
+    std::vector<std::vector<int>> layer_class_counts; // [layers][n_classes] expert count of layer l in class k
+};
+
+inline HostTierExpertClasses host_tier_build_expert_classes(
+    int layers, int experts, const std::vector<size_t> & layer_bytes,
+    const std::vector<std::shared_ptr<const SizedSlots>> & layer_sized = {},
+    double max_class_ratio = 1.0) {
+    HostTierExpertClasses out;
+    out.layer_compact.assign(layer_bytes.size(), 0u);
+    out.layer_class_of.assign(layer_bytes.size(), -1);
+    const bool coalesce = std::isfinite(max_class_ratio) && max_class_ratio > 1.0;
+    bool any_sized = (experts > 0 && int(layer_bytes.size()) == layers && layer_sized.size() == layer_bytes.size());
+    if (any_sized) {
+        any_sized = false;
+        for (size_t l = 0; l < layer_bytes.size(); ++l) {
+            if (layer_bytes[l] && layer_sized[l] && layer_sized[l]->experts_count() == experts) {
+                any_sized = true;
+                break;
+            }
+        }
+    }
+    if (!any_sized) {
+        const std::vector<size_t> coalesced =
+            coalesce ? host_tier_coalesce_size_classes(layer_bytes, max_class_ratio) : std::vector<size_t>{};
+        const std::vector<size_t> & eff = coalesce ? coalesced : layer_bytes;
+        for (size_t l = 0; l < eff.size(); ++l) {
+            const size_t b = eff[l];
+            if (!b) continue;
+            auto it = std::find(out.sizes.begin(), out.sizes.end(), b);
+            if (it == out.sizes.end()) {
+                out.sizes.push_back(b);
+                out.layer_counts.push_back(0);
+                out.expert_counts.push_back(0);
+                it = out.sizes.end() - 1;
+            }
+            const size_t k = size_t(it - out.sizes.begin());
+            out.layer_class_of[l] = int(k);
+            ++out.layer_counts[k];
+            out.expert_counts[k] += size_t(std::max(0, experts));
+        }
+        return out;
+    }
+
+    out.per_expert = true;
+    const size_t total_slots = size_t(layers) * size_t(experts);
+    out.expert_class_of.assign(total_slots, int16_t(-1));
+    out.expert_bytes.assign(total_slots, 0u);
+    std::vector<std::pair<size_t, size_t>> freq;  // (exact_bytes, count)
+    size_t total_active = 0;
+    for (int l = 0; l < layers; ++l) {
+        const size_t lb = layer_bytes[size_t(l)];
+        if (!lb) continue;
+        const auto & sz = layer_sized[size_t(l)];
+        const bool use_sz = sz && sz->experts_count() == experts;
+        out.layer_compact[size_t(l)] = use_sz ? 1u : 0u;
+        for (int e = 0; e < experts; ++e) {
+            const size_t b = use_sz ? SizedSlots::total(sz->of(e)) : lb;
+            if (!b || b > size_t(std::numeric_limits<uint32_t>::max()))
+                throw std::invalid_argument("host tier: invalid per-expert block byte size");
+            out.expert_bytes[size_t(l) * size_t(experts) + size_t(e)] = uint32_t(b);
+            ++total_active;
+            auto it = std::find_if(freq.begin(), freq.end(), [b](const auto & kv) { return kv.first == b; });
+            if (it == freq.end()) freq.push_back({b, 1u});
+            else ++it->second;
+        }
+    }
+    if (freq.empty()) return out;
+    std::sort(freq.begin(), freq.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+
+    struct Bucket { size_t cap = 0; size_t count = 0; };
+    std::vector<Bucket> buckets;
+    for (const auto & [sz, cnt] : freq) {
+        if (buckets.empty() || (coalesce ? (double(buckets.back().cap) > double(sz) * max_class_ratio)
+                                         : (buckets.back().cap != sz))) {
+            buckets.push_back({sz, cnt});
+        } else {
+            buckets.back().count += cnt;
+        }
+    }
+    if (coalesce && buckets.size() > 1) {
+        const size_t min_exps = total_active / 24u;
+        for (size_t k = buckets.size() - 1; k > 0; --k) {
+            if (buckets[k].count < min_exps) {
+                buckets[k - 1].count += buckets[k].count;
+                buckets.erase(buckets.begin() + ptrdiff_t(k));
+            }
+        }
+        while (buckets.size() > 1 && buckets[0].count < min_exps) {
+            buckets[0].count += buckets[1].count;
+            buckets.erase(buckets.begin() + 1);
+        }
+    }
+    constexpr size_t kMaxPerExpertClasses = 126u;  // 7-bit class tag in non-negative int block handle
+    while (buckets.size() > kMaxPerExpertClasses) {
+        size_t best = 1;
+        double best_r = double(buckets[0].cap) / double(buckets[1].cap);
+        for (size_t k = 2; k < buckets.size(); ++k) {
+            const double r = double(buckets[k - 1].cap) / double(buckets[k].cap);
+            if (r < best_r) { best = k; best_r = r; }
+        }
+        buckets[best - 1].count += buckets[best].count;
+        buckets.erase(buckets.begin() + ptrdiff_t(best));
+    }
+
+    const size_t nc = buckets.size();
+    out.sizes.resize(nc);
+    for (size_t k = 0; k < nc; ++k) out.sizes[k] = buckets[k].cap;
+    out.layer_counts.assign(nc, 0u);
+    out.expert_counts.assign(nc, 0u);
+    out.layer_classes.resize(size_t(layers));
+    out.layer_class_counts.assign(size_t(layers), std::vector<int>(nc, 0));
+
+    for (int l = 0; l < layers; ++l) {
+        if (!layer_bytes[size_t(l)]) continue;
+        for (int e = 0; e < experts; ++e) {
+            const size_t idx = size_t(l) * size_t(experts) + size_t(e);
+            const size_t b = out.expert_bytes[idx];
+            // Pick the smallest-cap bucket >= b (buckets are strictly descending by cap).
+            size_t pick = 0;
+            while (pick + 1 < nc && out.sizes[pick + 1] >= b) ++pick;
+            out.expert_class_of[idx] = int16_t(pick);
+            ++out.expert_counts[pick];
+            ++out.layer_class_counts[size_t(l)][pick];
+        }
+        for (size_t k = 0; k < nc; ++k) {
+            if (out.layer_class_counts[size_t(l)][k] > 0) {
+                out.layer_classes[size_t(l)].push_back(int(k));
+                ++out.layer_counts[k];
+            }
+        }
+        if (!out.layer_classes[size_t(l)].empty()) out.layer_class_of[size_t(l)] = out.layer_classes[size_t(l)][0];
+    }
+    return out;
+}
+
+inline std::vector<size_t> host_tier_expert_class_weights(
+    const HostTierExpertClasses & ec, const std::vector<size_t> & layer_bytes,
+    int experts_per_layer, const std::vector<int> & layer_vram_slots) {
+    const size_t nc = ec.sizes.size();
+    const bool has_deficit = (experts_per_layer > 0 && layer_vram_slots.size() == layer_bytes.size());
+    if (!ec.per_expert) {
+        if (!has_deficit) return ec.layer_counts;
+        std::vector<size_t> w(nc, 0);
+        for (size_t l = 0; l < layer_bytes.size(); ++l) {
+            if (ec.layer_class_of[l] < 0) continue;
+            const int res = std::clamp(layer_vram_slots[l], 0, experts_per_layer);
+            w[size_t(ec.layer_class_of[l])] += size_t(std::max(1, experts_per_layer - res));
+        }
+        return w;
+    }
+    if (!has_deficit) return ec.expert_counts;
+    std::vector<size_t> w(nc, 0);
+    for (size_t l = 0; l < layer_bytes.size(); ++l) {
+        if (!layer_bytes[l] || l >= ec.layer_classes.size()) continue;
+        const int res = std::clamp(layer_vram_slots[l], 0, experts_per_layer);
+        const uint64_t def = uint64_t(std::max(1, experts_per_layer - res));
+        for (int ci : ec.layer_classes[l]) {
+            const uint64_t cnt = uint64_t(ec.layer_class_counts[l][size_t(ci)]);
+            const uint64_t scaled = (cnt * def + uint64_t(experts_per_layer) / 2u) / uint64_t(experts_per_layer);
+            w[size_t(ci)] += size_t(std::max<uint64_t>(1u, scaled));
+        }
+    }
+    return w;
+}
+
+// Multi-GPU single-host elastic chunk metadata headroom (+50%, capped at full rank coverage) so
+// closed-loop cross-rank rebalancing can shift chunks between ranks without growing pinned RAM.
+inline int host_tier_elastic_meta_chunks(int elastic_chunks, int local_ranks, int world_ranks,
+                                         size_t chunk_bytes, int blocks_per_chunk,
+                                         const std::vector<size_t> & layer_bytes, int experts_per_layer) noexcept {
+    if (elastic_chunks <= 0 || local_ranks <= 1 || local_ranks != world_ranks || !chunk_bytes || experts_per_layer <= 0)
+        return elastic_chunks;
+    const size_t bpc = size_t(std::max(1, blocks_per_chunk));
+    size_t total_blocks = 0;
+    for (size_t sb : layer_bytes) {
+        if (sb) total_blocks += size_t(experts_per_layer);
+    }
+    if (!total_blocks) return elastic_chunks;
+    const size_t full_chunks = (total_blocks + bpc - 1u) / bpc;
+    const int full_i = int(std::min<size_t>(full_chunks, size_t(std::numeric_limits<int>::max())));
+    const int grown = std::min(full_i, (elastic_chunks * 3) / 2);
+    return std::max(elastic_chunks, grown);
 }
 
 }  // namespace tqllm

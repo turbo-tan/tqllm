@@ -13,6 +13,7 @@
 #include "quant_kernels.cuh"
 #include "x3.cuh"
 #include "window.hpp"
+#include "pmoe_mix_policy.hpp"
 
 static_assert(tqllm::x3::XW_DMAP_COLS == tqllm_cuda::kDedupCols &&
               tqllm::x3::XW_DMAP_STRIDE == tqllm_cuda::kDedupStride,
@@ -68,7 +69,11 @@ struct Scratch {
     x3::XwMoeList* moe_l = nullptr; size_t moe_l_cap = 0; bool moe_l_captured = false;
     x3::XwPmoeList* moe_pl = nullptr; size_t moe_pl_cap = 0;  // prompt path: 16-part batched (expert, pass) lists and
     std::vector<x3::XwPmoeList> pm_lists;
-    std::vector<int> pm_list_codec, pm_open_narrow, pm_open_wide;
+    std::vector<int> pm_list_codec;
+    std::array<std::vector<int>, 3> pm_open;  // 0: narrow (16), 1: wide (64), 2: wide128 (128)
+    struct PromptTail { int e, t0, rem, ci; };
+    std::vector<PromptTail> pm_tails;
+    std::vector<int> pm_tail_cnt, pm_w64_cnt;
     static constexpr unsigned kMoePlRing = 16;
     struct PromptSlot {
         x3::XwPmoeList* h = nullptr;
@@ -834,6 +839,14 @@ struct X3Format final : WeightFormat {
     // with tokens is reconstructed to FP16 once (dequant_rows) and multiplied by cuBLAS for all its tokens; the
     // decode step is the trellis matvec, the prompt is GEMM-bound.
     bool has_expert_gemm() const override { return true; }
+    bool has_native_expert_gemm(const Mat& m, int rows) const override {
+        if (!x3::x3_window_enabled() || rows <= 0 || (rows % x3::XW_PMOE_WIDE_COLS) != 0) return false;
+        ResolvedBank rb{};
+        if (!resolve_expert_bank(m, rows, rb)) return false;
+        for (size_t c = 0; c < rb.ncodecs; ++c)
+            if (!rb.codec_at(c) || !rb.codec_at(c)->pmoe) return false;
+        return rb.ncodecs > 0;
+    }
     bool expert_gemm(const Mat& m, const __half* x, __nv_bfloat16* y, int rows, const int* counts, const int* groups,
                      int capacity, int experts, int topk, bool per_slot_input, cudaStream_t s) const override {
         return expert_gemm_impl(m, x, y, rows, counts, nullptr, groups, capacity, experts, topk, per_slot_input, s);
@@ -849,6 +862,7 @@ private:
                           const int* host_counts, const int* groups, int capacity, int experts, int topk,
                           bool per_slot_input, cudaStream_t s) const {
         if (experts <= 0 || rows <= 0 || (!per_slot_input && topk <= 0)) return false;
+        tqllm::require_mma("X3 routed experts");
         struct BankPart {
             const x3::X3Codec* codec;
             const uint16_t* trellis;
@@ -910,6 +924,7 @@ private:
         if (can_pmoe) {
             constexpr int N = x3::XW_MAX_N;
             constexpr int WN = x3::XW_PMOE_WIDE_N;
+            constexpr int WN128 = x3::XW_PMOE_WIDE128_N;
             // 16 parts per list (XW_PMOE_MAX_PARTS): at 64 the lists' partial sums (12-25 MB) evicted the weights from
             // L2 between an expert's passes (GB10 8.1K prefill 310 vs 256 tok/s).
             constexpr int MP = x3::XW_PMOE_MAX_PARTS;
@@ -917,52 +932,76 @@ private:
             half* A = static_cast<half*>(grow(reinterpret_cast<void**>(&sc.pm_a), sc.pm_a_cap, size_t(MP) * N * m.cols * sizeof(half)));
             float* P = static_cast<float*>(grow(reinterpret_cast<void**>(&sc.pm_p), sc.pm_p_cap, size_t(MP) * kp * N * rows * sizeof(float)));
 
-            // Wide K-tiled pmoe (64 tokens/pass) for heavy prefill experts (> 2*N = 32 tokens remaining):
-            // reuses sc.moe_a/sc.moe_p (serialized by ScratchStream on the active stream and never live during
-            // prompt chunks) when they fit more 64-token parts (up to 8 on Flash), else pm_a/pm_p (>= 4 parts),
-            // adding zero extra VRAM while cutting trellis reads & decodes by 4x.
+            // Wide K-tiled pmoe (64 and 128 tokens/pass) for heavy prefill experts:
+            // reuses sc.moe_a/sc.moe_p (outside graph capture, serialized by ScratchStream on stream `s`) only when
+            // they raise the capped part limit above sc.pm_a/sc.pm_p (up to 8 parts = 1024 tokens), adding zero extra
+            // VRAM. When kp == 1, wide kernels run the fused H128 epilogue directly to `y` and never touch `P`.
             static_assert(x3::XW_PMOE_COLS % x3::XW_PMOE_WIDE_COLS == 0,
                           "wide pmoe column group must divide narrow pmoe column group");
-            bool can_wide = true;
-            for (size_t c = 0; c < ncodecs; ++c) can_wide = can_wide && rb.codec_at(c)->pmoe_wide != nullptr;
-            half* A_wide = A;
-            float* P_wide = P;
-            int mp_wide = 0;
-            if (can_wide) {
-                const size_t part_a_b = size_t(WN) * size_t(m.cols) * sizeof(half);
-                const size_t part_p_b = size_t(kp) * size_t(WN) * size_t(rows) * sizeof(float);
-                const int cap_pm = int(std::min(sc.pm_a_cap / part_a_b, sc.pm_p_cap / part_p_b));
-                const int cap_moe = (sc.moe_a && sc.moe_p)
-                                        ? int(std::min(sc.moe_a_cap / part_a_b, sc.moe_p_cap / part_p_b))
-                                        : 0;
-                if (cap_moe > cap_pm) {
-                    A_wide = sc.moe_a;
-                    P_wide = sc.moe_p;
-                }
-                mp_wide = std::min({8, std::max(cap_moe, cap_pm), x3::XW_PMOE_MAX_PARTS});
+            const int dev_sms = num_sms();
+            const int w64_min_tokens = x3::xw_pmoe_wide_min_tokens(m.cols, N, dev_sms);
+            bool can_wide = true, can_wide128 = true;
+            for (size_t c = 0; c < ncodecs; ++c) {
+                can_wide = can_wide && rb.codec_at(c)->pmoe_wide != nullptr;
+                can_wide128 = can_wide128 && rb.codec_at(c)->pmoe_wide128 != nullptr;
             }
+            struct PassTier {
+                int n, col_blk, lim;
+                half* a;
+                float* p;
+            };
+            auto plan_wide = [&](int pass_n, bool enabled) -> PassTier {
+                if (!enabled) return {pass_n, x3::XW_PMOE_WIDE_COLS, 0, A, nullptr};
+                const int max_wide_parts = x3::xw_pmoe_max_wide_parts(dev_sms, pass_n, WN, x3::XW_PMOE_MAX_PARTS);
+                const size_t part_a_b = size_t(pass_n) * size_t(m.cols) * sizeof(half);
+                const size_t part_p_b = size_t(kp) * size_t(pass_n) * size_t(rows) * sizeof(float);
+                const bool need_p = (kp > 1);
+                auto fit_parts = [&](const half* ap, size_t ac, const float* pp, size_t pc) -> int {
+                    if (!ap || (need_p && !pp)) return 0;
+                    const size_t by_a = ac / part_a_b;
+                    const size_t fit = need_p ? std::min(by_a, pc / part_p_b) : by_a;
+                    return int(std::min<size_t>(fit, size_t(max_wide_parts)));
+                };
+                const int cap_pm = fit_parts(A, sc.pm_a_cap, P, sc.pm_p_cap);
+                const int cap_moe = on_stream.captured ? 0 : fit_parts(sc.moe_a, sc.moe_a_cap, sc.moe_p, sc.moe_p_cap);
+                const bool use_moe = cap_moe > cap_pm;
+                return {pass_n, x3::XW_PMOE_WIDE_COLS, use_moe ? cap_moe : cap_pm,
+                        use_moe ? sc.moe_a : A, need_p ? (use_moe ? sc.moe_p : P) : nullptr};
+            };
+            const PassTier tiers[3] = {
+                {N, x3::XW_PMOE_COLS, MP, A, P},
+                plan_wide(WN, can_wide),
+                plan_wide(WN128, can_wide128),
+            };
+
+            std::vector<uint8_t> codec_mixable(ncodecs, 0);
+            bool any_mixable = false;
+            if (rb.bank.padded && ncodecs > 1) {
+                for (size_t c = 0; c < ncodecs; ++c) {
+                    const auto* cd = rb.codec_at(c);
+                    codec_mixable[c] = x3::xw_pmoe_is_mixable_mul1(cd->id, cd->words) ? 1 : 0;
+                    any_mixable = any_mixable || (codec_mixable[c] != 0);
+                }
+            }
+            const int mix_bucket = int(ncodecs);
 
             auto& lists = sc.pm_lists;
             auto& list_codec = sc.pm_list_codec;
-            auto& open_narrow = sc.pm_open_narrow;
-            auto& open_wide = sc.pm_open_wide;
             lists.clear();
             list_codec.clear();
-            open_narrow.assign(ncodecs, -1);
-            open_wide.assign(ncodecs, -1);
-            auto push_part = [&](const BankPart& p, int e, int t0, int nv, bool wide) {
+            for (auto& ov : sc.pm_open) ov.assign(ncodecs, -1);
+            sc.pm_tails.clear();
+            sc.pm_tail_cnt.assign(ncodecs, 0);
+            sc.pm_w64_cnt.assign(ncodecs, 0);
+            auto push_part = [&](const BankPart& p, int e, int t0, int nv, int pass_kind) {
                 const int ci = p.codec_idx;
-                auto& open = wide ? open_wide : open_narrow;
-                const int lim = wide ? mp_wide : MP;
-                const int pass_n = wide ? WN : N;
-                const int col_blk = wide ? x3::XW_PMOE_WIDE_COLS : x3::XW_PMOE_COLS;
-                half* a_base = wide ? A_wide : A;
-                float* p_base = wide ? P_wide : P;
-                if (open[size_t(ci)] < 0 || lists[size_t(open[size_t(ci)])].count == lim) {
+                const PassTier& tier = tiers[pass_kind];
+                auto& open = sc.pm_open[size_t(pass_kind)];
+                if (open[size_t(ci)] < 0 || lists[size_t(open[size_t(ci)])].count == tier.lim) {
                     open[size_t(ci)] = int(lists.size());
                     lists.emplace_back();
                     x3::XwPmoeList& L = lists.back();
-                    L.count = 0; L.cols = m.cols; L.n = pass_n; L.items = 0;
+                    L.count = 0; L.cols = m.cols; L.n = tier.n; L.items = 0;
                     list_codec.push_back(ci);
                 }
                 x3::XwPmoeList& L = lists[size_t(open[size_t(ci)])];
@@ -971,24 +1010,66 @@ private:
                 q.B = reinterpret_cast<const uint32_t*>(p.trellis); q.suh = p.suh; q.svh = p.svh;
                 q.rows = rows; q.kparts = kp; q.item0 = L.items; q.x = nullptr;
                 q.out_off = rb.bank.padded ? p.codec->words : 0;
-                q.A = a_base + size_t(u) * size_t(pass_n) * size_t(m.cols);
-                q.P = p_base + size_t(u) * size_t(kp) * size_t(pass_n) * size_t(rows);
+                q.A = tier.a + size_t(u) * size_t(tier.n) * size_t(m.cols);
+                q.P = tier.p ? (tier.p + size_t(u) * size_t(kp) * size_t(tier.n) * size_t(rows)) : nullptr;
                 q.gsrc = groups + size_t(e) * capacity + t0;
                 q.nv = nv;
                 q.sdiv = per_slot_input ? 1 : topk;
                 q.aidx = nullptr; q.xaidx = nullptr;
-                L.items += ((rows + col_blk - 1) / col_blk) * kp;
+                L.items += ((rows + tier.col_blk - 1) / tier.col_blk) * kp;
             };
             for (int e = 0; e < experts; ++e) {
                 const int c = cnt_ptr[size_t(e)];
                 if (!c) continue;
                 const BankPart p = part_of(e);
-                for (int t0 = 0; t0 < c;) {
-                    const bool wide = (mp_wide > 0 && (c - t0) >= 48);
-                    const int nv = std::min(wide ? WN : N, c - t0);
-                    push_part(p, e, t0, nv, wide);
-                    t0 += nv;
+                int t0 = 0;
+                while (t0 < c) {
+                    const int rem = c - t0;
+                    if (tiers[2].lim > 0 && rem > WN + N) {
+                        const int nv = std::min(WN128, rem);
+                        push_part(p, e, t0, nv, 2);
+                        t0 += nv;
+                    } else if (tiers[1].lim > 0 && rem >= w64_min_tokens) {
+                        const int nv = std::min(WN, rem);
+                        push_part(p, e, t0, nv, 1);
+                        ++sc.pm_w64_cnt[size_t(p.codec_idx)];
+                        t0 += nv;
+                    } else if (tiers[1].lim > 0) {
+                        sc.pm_tails.push_back({e, t0, rem, p.codec_idx});
+                        ++sc.pm_tail_cnt[size_t(p.codec_idx)];
+                        break;
+                    } else {
+                        const int nv = std::min(N, rem);
+                        push_part(p, e, t0, nv, 0);
+                        t0 += nv;
+                    }
                 }
+            }
+            if (!sc.pm_tails.empty()) {
+                const int w64_items = ((rows + x3::XW_PMOE_WIDE_COLS - 1) / x3::XW_PMOE_WIDE_COLS) * kp;
+                const int sms = num_sms();
+                for (const auto& tp : sc.pm_tails) {
+                    const int w64_rem = sc.pm_w64_cnt[size_t(tp.ci)] % tiers[1].lim;
+                    const BankPart p = part_of(tp.e);
+                    if (x3::xw_pmoe_promote_narrow_tails(sc.pm_tail_cnt[size_t(tp.ci)], w64_rem,
+                                                         tiers[1].lim, w64_items, sms)) {
+                        push_part(p, tp.e, tp.t0, tp.rem, 1);
+                    } else {
+                        for (int off = 0; off < tp.rem; off += N)
+                            push_part(p, tp.e, tp.t0 + off, std::min(N, tp.rem - off), 0);
+                    }
+                }
+            }
+            if (any_mixable) {
+                const x3::XwPmoeTierSpec tier_specs[3] = {
+                    {tiers[0].n, tiers[0].col_blk, tiers[0].lim, tiers[0].a, tiers[0].p},
+                    {tiers[1].n, tiers[1].col_blk, tiers[1].lim, tiers[1].a, tiers[1].p},
+                    {tiers[2].n, tiers[2].col_blk, tiers[2].lim, tiers[2].a, tiers[2].p},
+                };
+                x3::xw_pmoe_coalesce_mixed_lists(
+                    lists, list_codec, codec_mixable, mix_bucket, tier_specs, rows, m.cols, kp,
+                    +[](void* p) { return static_cast<half*>(p); },
+                    +[](void* p) { return static_cast<float*>(p); });
             }
             if (lists.empty()) return true;
             const size_t list_bytes = lists.size() * sizeof(x3::XwPmoeList);
@@ -1045,9 +1126,19 @@ private:
             if (rb.bank.padded && layouts_known) x3::x3_slot_check(dl, int(lists.size()), rb.bank, s);
             // the lists share the A / P scratch: launches in stream order, each list's outputs written before the next
             for (size_t i = 0; i < lists.size(); ++i) {
-                const auto* codec = rb.codec_at(size_t(list_codec[i]));
-                const auto fn = (lists[i].n == WN) ? codec->pmoe_wide : codec->pmoe;
-                fn(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
+                const int ci = list_codec[i];
+                if (ci == mix_bucket) {
+                    const auto fn = (lists[i].n == WN128) ? &x3::x3_mul1_mix_pmoe_wide128
+                                  : (lists[i].n == WN)    ? &x3::x3_mul1_mix_pmoe_wide
+                                                          : &x3::x3_mul1_mix_pmoe;
+                    fn(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
+                } else {
+                    const auto* codec = rb.codec_at(size_t(ci));
+                    const auto fn = (lists[i].n == WN128) ? codec->pmoe_wide128
+                                  : (lists[i].n == WN)    ? codec->pmoe_wide
+                                                          : codec->pmoe;
+                    fn(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
+                }
             }
             return true;
         }

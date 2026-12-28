@@ -2,12 +2,13 @@
 // Fast CPU matvec / matmul for FITQ 2.0 (GGML_FITQ2_EXPS) routed expert slots stored directly in
 // HostExpertTier pinned RAM: [FitqMat 64B][in_signs][s_row F32][out_signs][16B pad][input_major streams].
 // Matches fitq::fitq2_a8_block128_matvec and GPU Fitq2Experts (Block-128 A8 + FWHT-128 + F32 s_row)
-// for fq3p5 (code=3, pure AVX2 4-row SIMD path), fq5 (code=5), and fq6 (code=8), with portable scalar fallback.
+// across all 15 FITQ 2.0 packed codes (fq0p5..fq6) via pure AVX2 SIMD kernels, with portable scalar fallback.
 #include "fitq_mat.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <utility>
 #include <vector>
 
 namespace tqllm { namespace cpu {
@@ -33,7 +34,9 @@ struct Fitq2BandScratch {
     std::vector<float> dn_fp32;  // Reused for Stage 1 K-slice up partials, then Stage 3 K-slice down partials
     std::vector<int> uniq_toks;
     std::vector<int> tok_idx;
-    std::vector<int> fused_idx, par_idx, order, par_off;
+    std::vector<int> fused_idx, par_idx, order, par_off, par_nts;
+    std::vector<int> chunks, dn_slot_off, split_idx;
+    std::vector<std::pair<int, int>> tasks;
 };
 
 struct Fitq2ExpertGroup {
@@ -56,9 +59,9 @@ using Fitq2DispatchFn = const std::function<void(int, const std::function<void(i
 // True when this host executes FITQ 2.0 via the accelerated AVX2 SIMD kernels (not scalar fallback).
 bool fitq2_cpu_fast() noexcept;
 
-// Returns FITQ 2.0 code id (3 = fq3p5, 5 = fq5, 8 = fq6) when (rows, cols, slot_bytes) matches a valid
+// Returns FITQ 2.0 packed code id (fq0p5..fq6) when (rows, cols, slot_bytes) matches a valid
 // 64B-aligned <= 4 GiB FITQ 2.0 expert slot (rot_out = 128 or 1), else 0. Callers needing authoritative
-// rot_out must inspect FitqMat::rot_out_log2 via fitq2_slot_parse().
+// code or rot_out (including mixed-code padded slots) must inspect FitqMat via fitq2_slot_parse().
 uint8_t fitq2_slot_code(int rows, int cols, size_t slot_bytes) noexcept;
 
 inline bool fitq2_slot_size_ok(int rows, int cols, size_t slot_bytes) noexcept {
@@ -107,6 +110,12 @@ void fitq2_matmul_bands_scalar(const Fitq2SlotView & w, const Fitq2ActBlock * ac
 // predicted makespan with a contiguity penalty per extra split (pure planner helper).
 int fitq2_pick_chunks(int n_units, int ne, int eff_threads, bool hetero = false, int max_chunks = 0) noexcept;
 
+// Choose per-expert chunk counts `out_chunks[0..ne-1]` for `n_units` units across `eff_threads` cores
+// (greedy makespan minimization for heterogeneous `nts` with `ne < eff_threads`, falling back to
+// `fitq2_pick_chunks` when uniform or `ne >= eff_threads`). Returns total tasks `sum(out_chunks)`.
+int fitq2_plan_prop_chunks(const int * nts, int ne, int n_units, int eff_threads,
+                           int max_chunks, int * out_chunks) noexcept;
+
 // Pure planner helper returning how many experts (0, eff_threads, or ne) run in the 0-barrier
 // per-expert fused wave; the remaining (ne - fused) experts go to the K-sliced / band-parallel tail.
 // `wave_max_nt` is the max `nt` among the `min(ne, eff_threads)` lightest experts (equals `max_nt`
@@ -115,8 +124,9 @@ int fitq2_plan_fused_experts(int ne, int min_nt, int max_nt, int wave_max_nt, in
                              bool fast_2mat_fq3p5, int f_blks) noexcept;
 
 // Full FITQ 2.0 MoE expert-batch executor used by HostTierCpuExec (balanced fused, contiguous K-sliced,
-// and band-parallel dispatch; bit-deterministic across repeated runs at fixed `(ne, eff_threads)`, and
-// matching 1t bit-for-bit on fused/band paths or within <= 1 BF16 ULP under K-slice FP32 reassociation).
+// and band-parallel dispatch; bit-deterministic across repeated runs at fixed `(ne, eff_threads)`,
+// matching 1t bit-for-bit on fused/band/scalar paths and within FP32 K-slice reassociation error,
+// typically <= 1 BF16 ULP, under AVX2 K-slicing).
 void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat, int hidden, int ff,
                         bool has_gate, int eff_threads, const float * x_f32,
                         Fitq2Act128Fn act128, float act_param, Fitq2StoreBf16Fn store_bf16,

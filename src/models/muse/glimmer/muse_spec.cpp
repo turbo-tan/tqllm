@@ -99,7 +99,8 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
         const mk::PrepOut h_mode = head_prep_mode();
         void * h_out = (h_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
         mk::rms_centered_prep(x, out_norm_.as<float>(), h_out,
-                              total_n, H, hp.f_norm_rms_eps, 0.0f, h_mode, D.stream);
+                              total_n, H, hp.f_norm_rms_eps, 0.0f, h_mode, D.stream,
+                              D.part.as<float>(), D.part.bytes / sizeof(float));
         linear_head_verify_prepared(nr, h_mode, total_n);
         mk::logit_scale_softcap_argmax_rows(vlog_.as<float>(), total_n, hp.vocab_size, hp.f_logit_scale,
                                             hp.f_final_logit_softcapping, amax_v_.as<float>(),
@@ -110,7 +111,8 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
     mk::PrepOut attn_mode = layer_attn_prep_mode(0);
     void * pre_out = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
     mk::rms_scaleless_and_prenorm(x, layer_[0].attn_norm.as<float>(), pre_out,
-                                  total_n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream);
+                                  total_n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream,
+                                  D.part.as<float>(), D.part.bytes / sizeof(float));
 
     const mk::PrepOut final_head_mode = head_prep_mode();
 
@@ -240,7 +242,8 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
         void * ffn_in = (ffn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
         mk::post_resid_prenorm_prep(pr, L.attn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                     x, L.ffn_norm.as<float>(), hp.f_norm_rms_eps, norm_offset,
-                                    ffn_in, total_n, H, ffn_mode, D.stream);
+                                    ffn_in, total_n, H, ffn_mode, D.stream,
+                                    D.part.as<float>(), D.part.bytes / sizeof(float));
 
         const mk::PrepOut down_mode = prep_mode_for(L.ffn_down);
         void * down_in = (down_mode == mk::PrepOut::Bf16) ? static_cast<void *>(mlp) : D.xh.p;
@@ -270,12 +273,14 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
             void * next_in = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
             mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                         x, layer_[l + 1u].attn_norm.as<float>(), hp.f_norm_rms_eps, norm_offset,
-                                        next_in, total_n, H, attn_mode, D.stream);
+                                        next_in, total_n, H, attn_mode, D.stream,
+                                        D.part.as<float>(), D.part.bytes / sizeof(float));
         } else {
             void * head_in = (final_head_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
             mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                         x, out_norm_.as<float>(), hp.f_norm_rms_eps, 0.0f,
-                                        head_in, total_n, H, final_head_mode, D.stream);
+                                        head_in, total_n, H, final_head_mode, D.stream,
+                                        D.part.as<float>(), D.part.bytes / sizeof(float));
         }
 
         if (drafter_ && feat_slot_[l] >= 0) {
@@ -503,6 +508,7 @@ void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count
     const FlagGuard fast(fast_greedy_head_, greedy_head(st));
     const bool had_images = !st.mm_pending.empty();
     const uint32_t keep = prefix_reuse(cur_slot_, prompt);
+    reused_ = keep;
     const bool same_turn = muse_same_turn(continuation_, st.turn_end, keep);
     if (same_turn) keep_turn_end(cur_slot_, uint32_t(st.cached.size()), uint32_t(prompt.size()));
     if (prompt_cache_) {
@@ -626,6 +632,9 @@ struct MuseEngine::StepOps : SlotOps {
     bool width_policy = false, eligible_wide = false;
     int dep[kMaxVerifyN]{};
     uint32_t next[kMaxVerifyN]{};
+    float draft_path_prob[kMaxVerifyN]{};
+    int draft_b = 0, draft_tree_n = 0, draft_max_drafts = 0;
+    bool draft_has_prob = false;
     uint64_t graph_events = 0;
     std::chrono::steady_clock::time_point t0;
 
@@ -652,7 +661,10 @@ struct MuseEngine::StepOps : SlotOps {
         // Keep tree verify nodes inside a single BN=32 attention tile so BF16 softmax/MMA order stays bit-exact with plain decoding.
         const int tile_rem = 32 - int(g.pos & 31u);
         if (!tree_capable || tile_rem < kDflashTreeMinTileRem) return false;
-        const int draft_b = Dflash2TreePolicy::draft_budget_for(max_drafts, explicit_cap);
+        draft_b = st.tree_policy.preferred_draft_budget(max_drafts, explicit_cap);
+        draft_max_drafts = max_drafts;
+        draft_tree_n = 0;
+        draft_has_prob = false;
         graph_events = e.graph_warmup_capture_count();
         t0 = std::chrono::steady_clock::now();
         Dflash2TreeDraft d{};
@@ -670,6 +682,9 @@ struct MuseEngine::StepOps : SlotOps {
         const Dflash2TreeDecision dec = st.tree_policy.choose(d.path_prob, d.n, d.chain_prob, d.chain_n, tile_rem,
                                                               draft_b + 1, explicit_cap);
         if (dec.n < 2) return false;
+        draft_tree_n = d.n;
+        draft_has_prob = (d.n >= 8);
+        if (draft_has_prob) std::copy(d.path_prob, d.path_prob + std::min(d.n, kMaxVerifyN), draft_path_prob);
         const uint32_t * toks = dec.use_tree ? d.tok : d.chain_tok;
         b.append(toks + 1, toks + dec.n);
         if (dec.use_tree && !Dflash2TreePolicy::prefix_is_chain(d.par, d.dep, dec.n)) {
@@ -677,7 +692,7 @@ struct MuseEngine::StepOps : SlotOps {
             b.parent[0] = -1;
             std::copy(d.dep, d.dep + dec.n, dep);
         }
-        eligible_wide = (tile_rem >= kMaxVerifyN) && (max_drafts + 1 >= kMaxVerifyN);
+        eligible_wide = (tile_rem >= kMaxVerifyN) && (draft_b + 1 >= kMaxVerifyN);
         from = From::tree;
         return true;
     }
@@ -727,7 +742,13 @@ struct MuseEngine::StepOps : SlotOps {
         }
         if (from == From::tree) {
             const double ms = step_ms();
-            st.tree_policy.record(n, e.graph_warmup_capture_count() != graph_events ? 0.0 : ms, eligible_wide);
+            const bool steady = (e.graph_warmup_capture_count() == graph_events);
+            const bool trimmed = draft_b < Dflash2TreePolicy::draft_budget_for(draft_max_drafts, explicit_cap);
+            if (steady) {
+                st.tree_policy.note_draft_result(draft_b, draft_has_prob ? draft_path_prob : nullptr,
+                                                 draft_tree_n, draft_max_drafts, explicit_cap, eligible_wide);
+            }
+            st.tree_policy.record(n, (steady && !trimmed) ? ms : 0.0, eligible_wide);
         }
     }
     void commit(const spec::SpecBlock<> & b, const spec::SpecWalk<> & w) {

@@ -17,8 +17,20 @@
 namespace tqllm {
 using namespace tqllm_cuda;
 
+namespace {
+// Narrow BF16 control, DSA indexer, and MoE router projections (ssm_alpha/beta, indexer wk/proj/wq_b, router gate,
+// all <= 1024 rows up to Flash 422B) run fp_matvec across all n so reading (n > 8) and writing (n = 1) share identical
+// 10-bit FP16 activations and column-invariant FP32 accumulation instead of 7-bit BF16 cuBLAS Tensor Core rounding.
+constexpr int kNemoChonkBf16MatvecMaxRows = 1024;
+
+bool mat_uses_matvec(const Mat & m, int n) noexcept {
+    return m.fmt && !m.fmt->has_a8() &&
+           (n <= m.fmt->max_matvec_cols() || (m.type == GGML_BF16 && m.rows <= kNemoChonkBf16MatvecMaxRows));
+}
+}  // namespace
+
 bool NemoChonkCuda::mat_wants_half(const Mat & m, int n) const {
-    return m.fmt && !m.fmt->has_a8() && n <= m.fmt->max_matvec_cols() && size_t(n) * size_t(m.cols) <= input_half_elems;
+    return mat_uses_matvec(m, n) && size_t(n) * size_t(m.cols) <= input_half_elems;
 }
 
 bool NemoChonkCuda::prepare_shared_a8(const Mat & anchor, const float * x_f32, int n, A8Act & out) {
@@ -32,10 +44,20 @@ bool NemoChonkCuda::prepare_shared_a8(const Mat & anchor, const float * x_f32, i
 
 bool NemoChonkCuda::prepare_shared_a8(const Mat * const * ms, int count, uint8_t mask,
                                       const float * x_f32, int n, A8Act & out) {
-    if ((mask & (mask - 1u)) == 0u) return false;
-    for (int i = 0; i < count; ++i)
-        if (mask & (1u << i)) return prepare_shared_a8(*ms[i], x_f32, n, out);
-    return false;
+    if (!ms || count < 2) return false;
+    const int lim = std::min(count, 8);
+    const uint8_t valid = (lim == 8) ? uint8_t(0xFFu) : uint8_t((1u << lim) - 1u);
+    mask &= valid;
+    uint8_t present = 0u;
+    const Mat * anchor = nullptr;
+    for (int i = 0; i < lim; ++i) {
+        if ((mask & (1u << i)) && ms[i]) {
+            present |= uint8_t(1u << i);
+            if (!anchor) anchor = ms[i];
+        }
+    }
+    if ((present & (present - 1u)) == 0u || !anchor) return false;
+    return prepare_shared_a8(*anchor, x_f32, n, out);
 }
 
 void NemoChonkCuda::project_moe_pre(const NemoChonkLayer & w, const float * x_in, const __half * x_h, int n,
@@ -54,6 +76,7 @@ void NemoChonkCuda::project_moe_pre(const NemoChonkLayer & w, const float * x_in
         return;
     }
     const bool both_bf16 = allow_bf16_reuse && w.router.type == GGML_BF16 && w.latent_down.type == GGML_BF16 &&
+                           !mat_uses_matvec(w.router, n) && !mat_uses_matvec(w.latent_down, n) &&
                            input_bf16 && size_t(n) * size_t(cfg.hidden) <= input_half_elems;
     A8Act pre_a8{};
     const A8Act * sa = (w.moe_pre_a8_share && prepare_shared_a8(w.router, x_in, n, pre_a8)) ? &pre_a8 : nullptr;
@@ -97,7 +120,7 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
     if (w.fmt->has_a8()) {
         const size_t need_ws = w.fmt->a8_workspace_bytes(w, n, shared_a8 != nullptr);
         w.fmt->project_a8(w, input_f32, output, A8OutMode::F32, n, s(),
-                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need_ws), shared_a8);
+                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need_ws, s()), shared_a8);
         return;
     }
 
@@ -130,7 +153,7 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
         }
     };
 
-    if (n <= w.fmt->max_matvec_cols() && need <= input_half_elems) {
+    if (mat_wants_half(w, n)) {
         w.fmt->matvec_f32(w, ensure_half(), output, n, s());
         return;
     }
@@ -218,22 +241,43 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
     // slower FP16 fused GEMM kernels. ClampedReluSqr down projections pass allow_i8 == false.
     const int min_i8_n = w.fmt->has_gemm() ? 128 : 64;
     const auto i8_path = nemochonk_dense_i8_path(w.rows, w.cols, dq_align, w.fmt->has_dequant_i8());
-    if (i8_gemm && allow_i8 && n >= min_i8_n && i8_path != NemoChonkDenseI8Path::None &&
-        w_elems <= i8_max_w && w.rows <= i8_max_rows) {
+    const bool i8_shape_ok = (i8_gemm && allow_i8 && i8_path != NemoChonkDenseI8Path::None &&
+                              w_elems <= i8_max_w && w.rows <= i8_max_rows);
+    if (i8_shape_ok && n >= min_i8_n) {
+        const int8_t * w8_ptr = nullptr;
+        const float * sw_ptr = nullptr;
         bool w8_ready = false;
-        if (i8_path == NemoChonkDenseI8Path::Direct) {
-            w8_ready = w.fmt->dequant_i8(w, i8_gemm->w8(), i8_sw, s());
-        } else if (const int slab_rows = i8_dq_slab ? slab_rows_for(i8_dq_slab_elems) : 0; slab_rows > 0) {
-            w8_ready = true;
-            for (int r0 = 0; r0 < w.rows; r0 += slab_rows) {
-                const int nr = std::min(slab_rows, w.rows - r0);
-                if (!dequant_slab(i8_dq_slab, r0, nr)) {
-                    w8_ready = false;
-                    break;
+        if (active_layer_dq) {
+            if (const auto * ce = active_layer_dq->lookup(w, /*is_i8=*/true)) {
+                w8_ptr = static_cast<const int8_t *>(ce->data);
+                sw_ptr = ce->sw;
+                w8_ready = true;
+            }
+        }
+        if (!w8_ready) {
+            auto pending = active_layer_dq ? active_layer_dq->reserve(w, /*is_i8=*/true) : LayerDqCache::Pending{};
+            int8_t * const dst_w8 = pending ? static_cast<int8_t *>(pending.data) : i8_gemm->w8();
+            float * const dst_sw = pending ? pending.sw : i8_sw;
+            if (i8_path == NemoChonkDenseI8Path::Direct) {
+                w8_ready = w.fmt->dequant_i8(w, dst_w8, dst_sw, s());
+            } else if (const int slab_rows = i8_dq_slab ? slab_rows_for(i8_dq_slab_elems) : 0; slab_rows > 0) {
+                w8_ready = true;
+                for (int r0 = 0; r0 < w.rows; r0 += slab_rows) {
+                    const int nr = std::min(slab_rows, w.rows - r0);
+                    if (!dequant_slab(i8_dq_slab, r0, nr)) {
+                        w8_ready = false;
+                        break;
+                    }
+                    tqllm_cuda::int8_quant_rows(i8_dq_slab, nr, w.cols, w.cols,
+                                                dst_w8 + size_t(r0) * size_t(w.cols),
+                                                dst_sw + r0, s());
                 }
-                tqllm_cuda::int8_quant_rows(i8_dq_slab, nr, w.cols, w.cols,
-                                            i8_gemm->w8() + size_t(r0) * size_t(w.cols),
-                                            i8_sw + r0, s());
+            }
+            if (w8_ready) {
+                if (active_layer_dq) ++active_layer_dq->misses;
+                w8_ptr = dst_w8;
+                sw_ptr = dst_sw;
+                pending.commit(w);
             }
         }
         if (w8_ready) {
@@ -246,15 +290,15 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
                 if (!reuse_i8_x || n > step) {
                     i8_gemm->quant_x(slice_half(d, nd), w.cols, nd, w.cols, s());
                 }
-                i8_gemm->gemm_prequant(w.rows, w.cols, nd, reinterpret_cast<int32_t *>(out_d), w.rows, s());
+                i8_gemm->gemm_prequant_ext(w8_ptr, nullptr, w.rows, w.cols, nd, reinterpret_cast<int32_t *>(out_d), w.rows, s());
                 if (do_split) {
                     tqllm_cuda::Int8SplitDesc ds = *splits;
                     for (int k = 0; k < ds.count; ++k) ds.dst[k] += size_t(d) * size_t(ds.width[k]);
                     tqllm_cuda::int8_i32_to_f32_scaled_split(reinterpret_cast<const int32_t *>(out_d), ds,
-                                                             nd, w.rows, i8_sw, i8_gemm->sx(), s());
+                                                             nd, w.rows, sw_ptr, i8_gemm->sx(), s());
                 } else {
                     tqllm_cuda::int8_i32_to_f32_scaled(reinterpret_cast<const int32_t *>(out_d), out_d,
-                                                       nd, w.rows, i8_sw, i8_gemm->sx(), s());
+                                                       nd, w.rows, sw_ptr, i8_gemm->sx(), s());
                 }
             }
             if (do_split && split_done) *split_done = true;
@@ -282,28 +326,162 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
         }
     }
 
-    // FP16 slab path aliasing i8_gemm->w8() (0 extra VRAM): handles ClampedReluSqr down projections
-    // (allow_i8 == false), small-batch EXL3 (n < 64), and large-n K6T/Q8ET when !fits_dq.
-    if (!fits_dq && fp16_slab_rows > 0) {
-        auto * dq_h = reinterpret_cast<__half *>(i8_gemm->w8());
-        // Convert input_f32 -> input_half once before multi-slab FP16 GEMM when all n rows fit.
-        const __half * pre_xh = input_h;
-        if (!pre_xh && fp16_slab_rows < w.rows && n <= max_half_step(n)) {
-            common::f32_to_half(input_f32, input_half, n * w.cols, s());
-            pre_xh = input_half;
+    // FP16 slab path aliasing i8_gemm->w8() (0 extra VRAM) or full dequant_half: handles ClampedReluSqr
+    // down projections (allow_i8 == false), small-batch EXL3 (n < 64), and large-n K6T/Q8ET.
+    const bool use_slab = (!fits_dq && fp16_slab_rows > 0);
+    if (!use_slab && !fits_dq) throw std::runtime_error("nemochonk: quantized matrix exceeds dequant_half capacity");
+    const __half * pre_xh = input_h;
+    if (use_slab && !pre_xh && fp16_slab_rows < w.rows && n <= max_half_step(n)) {
+        common::f32_to_half(input_f32, input_half, n * w.cols, s());
+        pre_xh = input_half;
+    }
+    auto run_f16_gemm = [&](const __half * base_h) {
+        if (use_slab) {
+            for (int r0 = 0; r0 < w.rows; r0 += fp16_slab_rows) {
+                const int nr = std::min(fp16_slab_rows, w.rows - r0);
+                gemm_f16_rows(base_h + size_t(r0) * size_t(w.cols), r0, nr, pre_xh, "FP16 slab");
+            }
+        } else {
+            gemm_f16_rows(base_h, 0, w.rows, input_h, "dequant");
         }
+    };
+    const bool allow_f16_cache = active_layer_dq && !(active_layer_dq->skip_i8_as_f16 && i8_shape_ok);
+    if (allow_f16_cache) {
+        if (const auto * ce = active_layer_dq->lookup(w, /*is_i8=*/false)) {
+            run_f16_gemm(static_cast<const __half *>(ce->data));
+            return;
+        }
+        ++active_layer_dq->misses;
+        if (auto pending = active_layer_dq->reserve(w, /*is_i8=*/false)) {
+            auto * dst_h = static_cast<__half *>(pending.data);
+            if (use_slab) {
+                for (int r0 = 0; r0 < w.rows; r0 += fp16_slab_rows) {
+                    const int nr = std::min(fp16_slab_rows, w.rows - r0);
+                    if (!dequant_slab(dst_h + size_t(r0) * size_t(w.cols), r0, nr))
+                        throw std::runtime_error("nemochonk: dequant_rows_h refused FP16 slab");
+                }
+            } else {
+                w.fmt->dequant_h(w, dst_h, s());
+            }
+            pending.commit(w);
+            run_f16_gemm(dst_h);
+            return;
+        }
+    }
+    if (use_slab) {
+        auto * dq_h = reinterpret_cast<__half *>(i8_gemm->w8());
         for (int r0 = 0; r0 < w.rows; r0 += fp16_slab_rows) {
             const int nr = std::min(fp16_slab_rows, w.rows - r0);
             if (!dequant_slab(dq_h, r0, nr))
                 throw std::runtime_error("nemochonk: dequant_rows_h refused FP16 slab");
             gemm_f16_rows(dq_h, r0, nr, pre_xh, "FP16 slab");
         }
-        return;
+    } else {
+        w.fmt->dequant_h(w, dequant_half, s());
+        gemm_f16_rows(dequant_half, 0, w.rows, input_h, "dequant");
     }
+}
 
-    if (!fits_dq) throw std::runtime_error("nemochonk: quantized matrix exceeds dequant_half capacity");
-    w.fmt->dequant_h(w, dequant_half, s());
-    gemm_f16_rows(dequant_half, 0, w.rows, input_h, "dequant");
+size_t NemoChonkCuda::peak_layer_dq_bytes(bool include_mtp) const noexcept {
+    auto mat_dq_bytes = [&](const Mat & m, bool allow_i8) noexcept -> size_t {
+        if (!m.p || !m.fmt || m.rows <= 0 || m.cols <= 0 || m.fmt->has_a8() ||
+            m.type == GGML_BF16 || m.type == GGML_F16 || m.type == GGML_F32) return 0u;
+        if (m.type == GGML_MXFP8 && fp8_gemm && fp8_gemm->mxfp8() &&
+            (m.rows % 16) == 0 && (m.cols % 32) == 0) return 0u;
+        if (m.type == 1018u && nvfp4_xcodes && allow_i8 &&
+            (m.rows % 16) == 0 && (m.cols % 128) == 0) return 0u;
+        const size_t r = size_t(m.rows), c = size_t(m.cols);
+        if (r > std::numeric_limits<size_t>::max() / c) return 0u;
+        const size_t elems = r * c;
+        const int dq_align = m.fmt->dequant_rows_h_align();
+        const auto i8_path = nemochonk_dense_i8_path(m.rows, m.cols, dq_align, m.fmt->has_dequant_i8());
+        bool i8_ok = (allow_i8 && i8_gemm && i8_path != NemoChonkDenseI8Path::None &&
+                      elems <= i8_max_w && m.rows <= i8_max_rows);
+        if (i8_ok && i8_path == NemoChonkDenseI8Path::Slab) {
+            i8_ok = (i8_dq_slab != nullptr && dq_align > 0 && (m.rows % dq_align) == 0 &&
+                     (i8_dq_slab_elems / c) >= size_t(dq_align));
+        }
+        if (i8_ok) {
+            return LayerDqCache::align256(elems) + LayerDqCache::align256(r * sizeof(float));
+        }
+        if ((m.cols % 64) == 0 && m.fmt->has_gemm() && chunk <= std::max(1, m.fmt->fused_gemm_cols())) {
+            return 0u;
+        }
+        if (elems > std::numeric_limits<size_t>::max() / sizeof(__half)) return 0u;
+        return LayerDqCache::align256(elems * sizeof(__half));
+    };
+    auto add_dsa_mats = [&](const NemoChonkLayer & lw, bool kv_only) noexcept -> size_t {
+        size_t lb = 0;
+        if (lw.dsa_fused.p) {
+            lb += mat_dq_bytes(lw.dsa_fused, true);
+        } else {
+            if (lw.dsa_qkv_fused.p) lb += mat_dq_bytes(lw.dsa_qkv_fused, true);
+            else {
+                if (!kv_only) lb += mat_dq_bytes(lw.wq, true);
+                lb += mat_dq_bytes(lw.wk, true) + mat_dq_bytes(lw.wv, true);
+            }
+            if (lw.dsa_idx_fused.p) lb += mat_dq_bytes(lw.dsa_idx_fused, true);
+            else {
+                lb += mat_dq_bytes(lw.idx_wk, true);
+                if (!kv_only) lb += mat_dq_bytes(lw.idx_proj, true);
+            }
+        }
+        if (!kv_only) lb += mat_dq_bytes(lw.idx_wqb, true) + mat_dq_bytes(lw.wo, true);
+        return lb;
+    };
+    size_t peak = 0;
+    for (int blk = lo; blk < hi; ++blk) {
+        const auto & lw = local[size_t(blk - lo)];
+        size_t lb = 0;
+        if (lw.is_gdp) {
+            if (lw.gdp_fused.p) {
+                lb += mat_dq_bytes(lw.gdp_fused, true);
+            } else if (lw.gdp_qkvg_fused.p) {
+                lb += mat_dq_bytes(lw.gdp_qkvg_fused, true);
+                lb += lw.gdp_ab_fused.p
+                          ? mat_dq_bytes(lw.gdp_ab_fused, true)
+                          : (mat_dq_bytes(lw.w_alpha, true) + mat_dq_bytes(lw.w_beta, true));
+            } else {
+                lb += lw.gdp_qk_fused.p
+                          ? mat_dq_bytes(lw.gdp_qk_fused, true)
+                          : (mat_dq_bytes(lw.wq, true) + mat_dq_bytes(lw.wk, true));
+                if (lw.gdp_v_fused.p) {
+                    lb += mat_dq_bytes(lw.gdp_v_fused, true);
+                } else {
+                    lb += lw.gdp_vg_fused.p
+                              ? mat_dq_bytes(lw.gdp_vg_fused, true)
+                              : (mat_dq_bytes(lw.wv, true) + mat_dq_bytes(lw.wg, true));
+                    lb += lw.gdp_ab_fused.p
+                              ? mat_dq_bytes(lw.gdp_ab_fused, true)
+                              : (mat_dq_bytes(lw.w_alpha, true) + mat_dq_bytes(lw.w_beta, true));
+                }
+            }
+            lb += mat_dq_bytes(lw.wo, true);
+        } else {
+            lb += add_dsa_mats(lw, /*kv_only=*/false);
+        }
+        if (lw.has_dense_ffn) {
+            lb += mat_dq_bytes(lw.ffn_up, true) + mat_dq_bytes(lw.ffn_down, false);
+        } else if (lw.has_moe) {
+            lb += lw.moe_pre_fused.p
+                      ? mat_dq_bytes(lw.moe_pre_fused, true)
+                      : (mat_dq_bytes(lw.router, true) + mat_dq_bytes(lw.latent_down, true));
+            if (cfg.n_expert_shared > 0) {
+                lb += mat_dq_bytes(lw.shared_up, true) + mat_dq_bytes(lw.shared_down, false);
+            }
+        }
+        if (blk > lo && local[size_t(blk - 1 - lo)].has_moe) {
+            lb += mat_dq_bytes(local[size_t(blk - 1 - lo)].latent_up, true);
+        }
+        peak = std::max(peak, lb);
+    }
+    size_t fin_b = (hi > lo && local[size_t(hi - 1 - lo)].has_moe)
+                       ? mat_dq_bytes(local[size_t(hi - 1 - lo)].latent_up, true)
+                       : 0u;
+    if (include_mtp && mtp.loaded) {
+        fin_b += mat_dq_bytes(mtp.eh_proj, true) + add_dsa_mats(mtp.layer, /*kv_only=*/true);
+    }
+    return std::max(peak, fin_b);
 }
 
 void NemoChonkCuda::project_head_rows(const float * x_in, const __half * x_h, float * out, int n) {
@@ -322,7 +500,8 @@ void NemoChonkCuda::project_head_rows(const float * x_in, const __half * x_h, fl
         const int step = std::max(1, head.fmt->max_matvec_cols());
         for (int d = 0; d < n; d += step) {
             const int nd = std::min(step, n - d);
-            project(head, x_in + size_t(d) * size_t(cfg.hidden), nullptr, out + size_t(d) * size_t(cfg.vocab), nd);
+            const size_t off = size_t(d) * size_t(head.cols);
+            project(head, x_in + off, x_h ? x_h + off : nullptr, out + size_t(d) * size_t(cfg.vocab), nd);
         }
         return;
     }
@@ -444,7 +623,7 @@ void NemoChonkCuda::run_gdp_layer(const NemoChonkLayer & w, int n, const __half 
         } else {
             if (w.gdp_vg_fused.p) {
                 float * vg_dst = (n == 1 && w.gdp_qk_fused.p) ? (gdp_fused_out + qd + kd) : gdp_fused_out;
-                project(w.gdp_vg_fused, x_buf, x_h, vg_dst, n);
+                project(w.gdp_vg_fused, x_buf, x_h, vg_dst, n, true, /*reuse_i8_x=*/qk_used_i8);
                 if (n == 1) {
                     v_p = vg_dst;
                     g_p = v_p + vd;
@@ -589,6 +768,7 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
     const int q_off = (last_row_only && n > 1) ? (n - 1) : 0;
     const int n_q = (last_row_only && n > 1) ? 1 : n;
     const int q_pos = pos + q_off;
+    const int * d_pos_q = (d_pos && q_off > 0) ? (d_pos + 1) : d_pos;
     const float * x_q = x_buf + size_t(q_off) * size_t(cfg.hidden);
     const __half * x_qh = x_h ? (x_h + size_t(q_off) * size_t(cfg.hidden)) : nullptr;
     if (w.dsa_fused.p || w.dsa_qkv_fused.p) {
@@ -603,7 +783,7 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
     const float scale = 1.0f / std::sqrt(float(hd));
     if (!use_sparse) {
         nemochonk_cuda::dsa_dense_mqa(q_p, ac.k, ac.v, dsa_out, cfg.n_head, hd, q_pos, n_q, scale, s(),
-                                      dsa_mqa_split_scratch, d_pos);
+                                      dsa_mqa_split_scratch, d_pos_q);
     } else {
         if (!w.dsa_fused.p && !w.dsa_idx_fused.p)
             project(w.idx_proj, x_q, x_qh, dsa_iw, n_q, q_off == 0 ? dsa_sa(4) : nullptr);
@@ -623,11 +803,11 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
                                              ac.ik, dsa_idx_scores,
                                              dsa_topk_ids + size_t(t0) * size_t(cfg.idx_top_k),
                                              ih, id, q_pos + t0, step, cfg.idx_top_k, s(), dsa_topk_scratch,
-                                             d_pos, idx_stride, force_mb);
+                                             d_pos_q, idx_stride, force_mb);
         }
         nemochonk_cuda::dsa_sparse_mqa(q_p, ac.k, ac.v, dsa_topk_ids, dsa_out,
                                        cfg.n_head, hd, q_pos, n_q, cfg.idx_top_k, scale, s(),
-                                       dsa_mqa_split_scratch, d_pos);
+                                       dsa_mqa_split_scratch, d_pos_q);
     }
     project(w.wo, dsa_out, nullptr, y_buf, n_q);
 }
@@ -669,15 +849,27 @@ void NemoChonkCuda::run_2mat_ffn(const Mat & up, const Mat & down, float * out, 
     if (down.fmt && down.fmt->has_a8()) {
         const size_t need_ws = down.fmt->a8_workspace_bytes(down, n, /*has_shared_act=*/false);
         if (down.fmt->project_a8_clamped_relu_sqr(down, ffn_hid_buf, out, A8OutMode::F32, n, cfg.relu_clamp, s(),
-                                                  a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need_ws))) {
+                                                  a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need_ws, s()))) {
             return;
         }
     }
-    const bool dn_half = down.fmt && !down.fmt->has_a8() &&
-                         (mat_wants_half(down, n) ||
-                          (down.type != GGML_BF16 && size_t(n) * size_t(down.cols) <= input_half_elems));
-    nemochonk_cuda::clamped_relu_sqr_f32(ffn_hid_buf, ffn_hid_buf, dn_half ? input_half : nullptr,
-                                         n * F, cfg.relu_clamp, s());
+    const size_t dn_elems = size_t(n) * size_t(down.cols);
+    const bool dn_a8 = down.fmt && down.fmt->has_a8();
+    // project() tries mat_wants_half() before native BF16 GEMM (covers small batches and rows <= 1024),
+    // so BF16 input reuse is valid only when project() enters the native BF16 GEMM path.
+    const bool dn_bf16 = down.fmt && !dn_a8 && down.type == GGML_BF16 && input_bf16 &&
+                         !mat_wants_half(down, n) && dn_elems <= input_half_elems;
+    const bool dn_half = down.fmt && !dn_a8 && !dn_bf16 &&
+                         (mat_wants_half(down, n) || (down.type != GGML_BF16 && dn_elems <= input_half_elems));
+    if (dn_bf16) {
+        nemochonk_cuda::clamped_relu_sqr_f32_to_bf16(ffn_hid_buf, input_bf16, size_t(n) * size_t(F), cfg.relu_clamp, s());
+        project(down, ffn_hid_buf, nullptr, out, n, /*allow_i8=*/false, /*reuse_i8_x=*/false,
+                /*reuse_bf16_x=*/true);
+        return;
+    }
+    // Every dn_half dispatch consumes input_half directly; skip writing the unread FP32 activation copy.
+    nemochonk_cuda::clamped_relu_sqr_f32(ffn_hid_buf, dn_half ? nullptr : ffn_hid_buf,
+                                         dn_half ? input_half : nullptr, size_t(n) * size_t(F), cfg.relu_clamp, s());
     project(down, ffn_hid_buf, dn_half ? input_half : nullptr, out, n, /*allow_i8=*/false);
 }
 
@@ -698,16 +890,6 @@ void NemoChonkCuda::overlay_prompt_images(const std::vector<NemoChonkPendingImag
         std::memcpy(dst_host + dst_off, src_base + src_off, rows * size_t(H) * sizeof(float));
     }
 }
-
-namespace {
-void record_relay_wait(std::chrono::steady_clock::time_point t_wait0, bool profile,
-                       double & relay_ms, double & ewma_us) {
-    const double dt_us = std::chrono::duration<double, std::micro>(
-        std::chrono::steady_clock::now() - t_wait0).count();
-    if (profile) relay_ms += dt_us * 1.0e-3;
-    if (dt_us > 10.0) ewma_us = ewma_us > 0.0 ? (0.75 * ewma_us + 0.25 * dt_us) : dt_us;
-}
-}  // namespace
 
 void NemoChonkCuda::run_trunk_layers(int n, int pos, bool is_prefill, bool save_verify, float * capture,
                                      const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan,
@@ -730,8 +912,8 @@ void NemoChonkCuda::run_trunk_layers(int n, int pos, bool is_prefill, bool save_
                     nemochonk_cuda::hc_write_inplace(streams_buf, y_buf, w.hc_ffn_mix, w.hc_ffn_write, H, n, s());
                 }
             };
-            if (use_layer_graphs && layer_graphs_enabled()) {
-                auto & slot = decode_graphs.layer_graphs[size_t(li)][size_t(n - 1)].mid;
+            if (use_layer_graphs && layer_graphs_enabled() && layer_a8_dense_ws_fits(w, n)) {
+                auto & slot = decode_graphs.layer_graphs[size_t(li)][size_t(n - 1)].pre;
                 const auto key = DecodeGraphState::make_key(
                     save_verify ? DecodeGraphState::kLgSaveVerify : 0u, w.is_gdp ? nullptr : dsa_plan);
                 (void)run_layer_graph(slot, key, 0u,
@@ -774,21 +956,21 @@ void NemoChonkCuda::run_trunk(const uint32_t * ids, int pos, int n, bool is_pref
                                         cudaMemcpyHostToDevice, s()), "uploading token embeddings");
         nemochonk_cuda::hc_init_streams(x_buf, streams_buf, S, H, n, s());
     } else {
-        const auto t_wait0 = std::chrono::steady_clock::now();
+        const auto t_wait0 = (!is_prefill && debug_on("profile"))
+                                 ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
         if (!is_prefill) flush_deferred_async_promotes();
         relay_streams(/*send=*/false, n);
         // Block (0% CPU) until upstream peer relay completes so idle local ranks never spin-steal
         // physical CPU cores from the active rank's HostTierCpuExec worker pool (decode, incremental, or async prefill).
         if (cpu_exec || n <= kNemoChonkCpuSmallMax) {
             synchronize_blocking("waiting for incoming peer relay");
-            if (!is_prefill) {
-                record_relay_wait(t_wait0, debug_on("profile"), dec_prof.relay_ms, last_relay_wait_us);
-            }
+            note_relay_wait(t_wait0);
         }
     }
 
     if (use_lg && layer_graphs_enabled()) {
-        upload_layer_graph_pos(pos, "nemochonk: layer graph position");
+        upload_layer_graph_pos(pos, n, "nemochonk: layer graph position");
         d_pos_ptr = decode_graphs.d_pos;
         plan_ptr = &dsa_plan;
     }
@@ -865,7 +1047,9 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
     }
 
     if (tp) {
-        const auto t_wait0 = std::chrono::steady_clock::now();
+        const auto t_wait0 = (!is_prefill && debug_on("profile"))
+                                 ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
         const int last = tp->world() - 1;
         const bool send_logits = (n == 1 && (need_logits_on_rank0 || full_logits_));
         if (send_logits) {
@@ -889,9 +1073,7 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
         if (hi < cfg.n_layer) {
             if (send_logits && tp->rank() == 0) synchronize_blocking("waiting for peer logits");
             else check_expert_slots();  // the peer's token used this rank's streams, so its experts have run
-            if (!is_prefill) {
-                record_relay_wait(t_wait0, debug_on("profile"), dec_prof.relay_ms, last_relay_wait_us);
-            }
+            note_relay_wait(t_wait0);
             const int * src = all.data() + size_t(last) * size_t(n);
             for (int t = 0; t < n; ++t) pinned_next_tokens[t] = src[t];
         }
@@ -945,7 +1127,8 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
                     if (sample) project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
                 };
                 if (!is_prefill && !capture && !ingest_mtp && sample && n == 1 && pos > 0 &&
-                    layer_graphs_enabled() && !graph_trace_on()) {
+                    layer_graphs_enabled() && !graph_trace_on() &&
+                    a8_dense_ws_fits(head, 1, a8_dense_ws, a8_dense_ws_bytes)) {
                     const auto hkey = DecodeGraphState::make_key(mtp.loaded ? DecodeGraphState::kLgMtpHOut : 0u);
                     (void)run_layer_graph(decode_graphs.head_graphs[0], hkey, 0u, emit_head, emit_head);
                 } else {
@@ -998,7 +1181,8 @@ void NemoChonkCuda::forward_verify(const uint32_t * ids, int pos, int n, uint32_
                                                 mtp.loaded ? mtp.h_trunk_buf : nullptr);
                 project_head_rows(x_buf, head_h ? input_half : nullptr, scores, n);
             };
-            if (pos > 0 && n >= 1 && n <= kNemoChonkVerifyMax && layer_graphs_enabled() && !graph_trace_on()) {
+            if (pos > 0 && n >= 1 && n <= kNemoChonkVerifyMax && layer_graphs_enabled() && !graph_trace_on() &&
+                a8_dense_ws_fits(head, n, a8_dense_ws, a8_dense_ws_bytes)) {
                 const auto hkey = DecodeGraphState::make_key(
                     DecodeGraphState::kLgSaveVerify | (mtp.loaded ? DecodeGraphState::kLgMtpHOut : 0u));
                 (void)run_layer_graph(decode_graphs.head_graphs[size_t(n - 1)], hkey, 0u, emit_vhead, emit_vhead);
@@ -1081,7 +1265,7 @@ void NemoChonkCuda::commit_verify(int k) {
                                                           cfg.gdp_v_hr_order, cfg.gdp_beta_hr_order);
                 }
             }
-            synchronize();
+            gdp_rollback_pending = true;
         }
 
         position = verify_pending.pos + uint32_t(k);
