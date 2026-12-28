@@ -144,7 +144,8 @@ size_t fn_gdn_workspace_bytes();
 void fn_gdn_release_workspaces();
 void fn_gdn(const float * qkv, const float * alpha, const float * beta, const float * neg_a,
             const float * dt_bias, const float * state, float * next_state, float * out,
-            int kheads, int vheads, int dim, int tokens, float epsilon, cudaStream_t, bool state_f16 = false, bool grouped = false);
+            int kheads, int vheads, int dim, int tokens, float epsilon, cudaStream_t, bool state_f16 = false, bool grouped = false,
+            bool fast = false);  // fast: the tensor-core scan (gdn_tc16.cuh) for prefills, about 3e-4 from the token-by-token rule; not for --exact on
 void fn_gdn_fused(const float * qkv, const float * history, const float * conv_w, float * next_history, float * conv_out,
                   const float * alpha, const float * beta, const float * neg_a, const float * bias,
                   const float * state, float * next_state, float * out,

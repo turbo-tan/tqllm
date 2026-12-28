@@ -65,7 +65,7 @@ Mac: pass the MLX folder as `--model` ([Mac guide](../guides/mac.md)).
 | Feature | State |
 |---|---|
 | Text, reasoning, tool calls, streaming | yes |
-| Drafting | `--drafter auto` (default, one user): greedy requests use DFlash2, sampled ones the MTP head; `--no-auto-draft` turns the default drafter off |
+| Drafting | `--drafter auto` (default, one user): greedy requests use DFlash2; sampled requests use coupled DFlash2 on full-resident Ampere+ single-slot text servers (MTP dropped after sizing) or keep MTP on partial-resident, Volta, `--mmproj`, `--self-spec`, or `TQFN_KEEP_MTP_WITH_DFLASH=1` servers; `--no-auto-draft` turns the default drafter off |
 | Several users (`--np N`) | yes on NVIDIA; the context is split evenly between them, or shared with `--kv-unified`. On a Mac: not tested |
 | Images (`--mmproj`) | yes on NVIDIA; not together with a DFlash2 drafter |
 | Prompt cache between turns | yes, on NVIDIA and on a Mac; on a Mac not with MTP drafts |

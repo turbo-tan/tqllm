@@ -254,7 +254,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
                                     carry->qk_ws->p, carry->gates_ws->p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16);
         } else
             tqllm_cuda::fn_gdn(convolved.p, a.p, b.p, neg_a, bias, state_in, state_out, out.p, kh, vh, dim, n,
-                               float(checkpoint.epsilon), nullptr, state_f16, checkpoint.gdn_grouped_heads);
+                               float(checkpoint.epsilon), nullptr, state_f16, checkpoint.gdn_grouped_heads, !checkpoint.run.exact);
         if (carry) std::swap(carry->state, carry->state2);
     }
     if (branch) branch->join();
