@@ -15,27 +15,7 @@ inline void cb(cublasStatus_t e) {
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cuBLAS call failed: " + std::to_string(int(e)));
 }
 
-struct Buf {
-    void * p = nullptr;
-    Buf() = default;
-    explicit Buf(size_t bytes) {
-        if (bytes) ck(tqllm_cuda::dev_malloc(&p, bytes));
-    }
-    ~Buf() {
-        if (p) tqllm_cuda::dev_free(p);
-    }
-    Buf(Buf && o) noexcept : p(std::exchange(o.p, nullptr)) {}
-    Buf & operator=(Buf && o) noexcept {
-        if (this != &o) {
-            if (p) tqllm_cuda::dev_free(p);
-            p = std::exchange(o.p, nullptr);
-        }
-        return *this;
-    }
-    Buf(const Buf &) = delete;
-    Buf & operator=(const Buf &) = delete;
-    template <class T> T * as() const { return static_cast<T *>(p); }
-};
+using Buf = tqllm_cuda::DevBuf;
 
 struct KvRef {  // a view of one layer's KV rows in the KV store's pool (src/kv/kv_store.hpp); the store owns the memory
     void * p = nullptr;

@@ -100,7 +100,7 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
         void * h_out = (h_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
         mk::rms_centered_prep(x, out_norm_.as<float>(), h_out,
                               total_n, H, hp.f_norm_rms_eps, 0.0f, h_mode, D.stream,
-                              D.part.as<float>(), D.part.n / sizeof(float));
+                              D.part.as<float>(), D.part.bytes / sizeof(float));
         linear_head_verify_prepared(nr, h_mode, total_n);
         mk::logit_scale_softcap_argmax_rows(vlog_.as<float>(), total_n, hp.vocab_size, hp.f_logit_scale,
                                             hp.f_final_logit_softcapping, amax_v_.as<float>(),
@@ -112,7 +112,7 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
     void * pre_out = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
     mk::rms_scaleless_and_prenorm(x, layer_[0].attn_norm.as<float>(), pre_out,
                                   total_n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream,
-                                  D.part.as<float>(), D.part.n / sizeof(float));
+                                  D.part.as<float>(), D.part.bytes / sizeof(float));
 
     const mk::PrepOut final_head_mode = head_prep_mode();
 
@@ -243,7 +243,7 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
         mk::post_resid_prenorm_prep(pr, L.attn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                     x, L.ffn_norm.as<float>(), hp.f_norm_rms_eps, norm_offset,
                                     ffn_in, total_n, H, ffn_mode, D.stream,
-                                    D.part.as<float>(), D.part.n / sizeof(float));
+                                    D.part.as<float>(), D.part.bytes / sizeof(float));
 
         const mk::PrepOut down_mode = prep_mode_for(L.ffn_down);
         void * down_in = (down_mode == mk::PrepOut::Bf16) ? static_cast<void *>(mlp) : D.xh.p;
@@ -274,13 +274,13 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
             mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                         x, layer_[l + 1u].attn_norm.as<float>(), hp.f_norm_rms_eps, norm_offset,
                                         next_in, total_n, H, attn_mode, D.stream,
-                                        D.part.as<float>(), D.part.n / sizeof(float));
+                                        D.part.as<float>(), D.part.bytes / sizeof(float));
         } else {
             void * head_in = (final_head_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
             mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                         x, out_norm_.as<float>(), hp.f_norm_rms_eps, 0.0f,
                                         head_in, total_n, H, final_head_mode, D.stream,
-                                        D.part.as<float>(), D.part.n / sizeof(float));
+                                        D.part.as<float>(), D.part.bytes / sizeof(float));
         }
 
         if (drafter_ && feat_slot_[l] >= 0) {

@@ -40,15 +40,15 @@ size_t tp_alloc_kv_plane(int bits, size_t pos_cap, size_t n_head_kv, size_t kd, 
     if (bits == 8) {
         plane = Buf(pos_cap * n_head_kv * 128u);
         scales = Buf(pos_cap * n_head_kv * 8u);
-        return plane.n + scales.n;
+        return plane.bytes + scales.bytes;
     }
     if (bits == 4) {
         plane = Buf(pos_cap * n_head_kv * 64u);
         scales = Buf(pos_cap * n_head_kv * 8u);
-        return plane.n + scales.n;
+        return plane.bytes + scales.bytes;
     }
     plane = Buf(pos_cap * kd * 2u);
-    return plane.n;
+    return plane.bytes;
 }
 
 bool type_col_split_ok(uint32_t type, uint64_t cols_half) {
@@ -185,7 +185,7 @@ void MuseEngine::load_tp(const GgufFile & f) {
             cur().tp_head = load_matrix_raw(th.type, sub_h, V_loc, H, "output.weight[tp]");
             tile_dense(cur().tp_head, cur().stream);
             cur().tp_out_norm = Buf(on_f32.size() * sizeof(float));
-            ck(cudaMemcpyAsync(cur().tp_out_norm.p, on_f32.data(), cur().tp_out_norm.n,
+            ck(cudaMemcpyAsync(cur().tp_out_norm.p, on_f32.data(), cur().tp_out_norm.bytes,
                                cudaMemcpyHostToDevice, cur().stream));
             ck(cudaStreamSynchronize(cur().stream));
         }
@@ -287,7 +287,7 @@ void MuseEngine::load_tp(const GgufFile & f) {
 
             auto up_vec = [&](const std::vector<float> & v) {
                 Buf b(v.size() * sizeof(float));
-                ck(cudaMemcpyAsync(b.p, v.data(), b.n, cudaMemcpyHostToDevice, cur().stream));
+                ck(cudaMemcpyAsync(b.p, v.data(), b.bytes, cudaMemcpyHostToDevice, cur().stream));
                 return b;
             };
             L.attn_norm = up_vec(n_attn);
@@ -588,7 +588,7 @@ void MuseEngine::allocate_tp() {
             const float zero = 0.0f;
             const int wm = (D.gemm_w_elems >= 65536u && max_in >= 256u && max_out >= 256u) ? 256 : 16;
             for (int tn : {32, 31, 16, 15}) {
-                if (size_t(tn) <= R && size_t(wm) * size_t(tn) * sizeof(float) <= D.gemm_c.n) {
+                if (size_t(tn) <= R && size_t(wm) * size_t(tn) * sizeof(float) <= D.gemm_c.bytes) {
                     cb(cublasGemmEx(D.blas, CUBLAS_OP_T, CUBLAS_OP_N, wm, tn, wm, &one,
                                     D.gemm_w.p, CUDA_R_16F, wm, D.xh.p, CUDA_R_16F, wm, &zero,
                                     D.gemm_c.p, CUDA_R_32F, wm, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -952,7 +952,7 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
                     void * pre_out = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(D.norm.as<bf16>()) : D.xh.p;
                     mk::rms_centered_prep(D.x.as<bf16>(), D.tp_layers[0].attn_norm.as<float>(), pre_out,
                                           n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream,
-                                          D.part.as<float>(), D.part.n / sizeof(float));
+                                          D.part.as<float>(), D.part.bytes / sizeof(float));
                 }
             }
         } else {
@@ -967,7 +967,7 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
                     void * pre_out = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(D.norm.as<bf16>()) : D.xh.p;
                     mk::rms_scaleless_and_prenorm(D.x.as<bf16>(), D.tp_layers[0].attn_norm.as<float>(), pre_out,
                                                   n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream,
-                                                  D.part.as<float>(), D.part.n / sizeof(float));
+                                                  D.part.as<float>(), D.part.bytes / sizeof(float));
                 }
             }
         }
@@ -1377,7 +1377,7 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
                     mk::rms_centered_prep(D.x.as<bf16>() + size_t(n - 1) * size_t(H),
                                           D.tp_out_norm.as<float>(), head_in,
                                           1, H, hp.f_norm_rms_eps, 0.0f, final_head_mode, D.stream,
-                                          D.part.as<float>(), D.part.n / sizeof(float));
+                                          D.part.as<float>(), D.part.bytes / sizeof(float));
                 }
                 if (final_head_mode == mk::PrepOut::Bf16) {
                     prep_input(hm.fmt->basis(), D.norm.as<bf16>(), H, head_rows);

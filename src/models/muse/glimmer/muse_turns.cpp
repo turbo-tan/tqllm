@@ -67,7 +67,7 @@ template <class Fn> void MuseEngine::for_each_ring_plane(SlotState & st, Fn && f
             if (tp_mode_) {
                 DevCtx & D = cur();
                 for (std::vector<Buf> * v : {&D.tp_kc, &D.tp_vc, &D.tp_kc_s, &D.tp_vc_s})
-                    if (l < v->size()) fn((*v)[l].p, (*v)[l].n);
+                    if (l < v->size()) fn((*v)[l].p, (*v)[l].bytes);
             } else if (layer_rank_[l] == r) {
                 fn(st.kc[l].p, size_t(swa_ring_) * row);
                 fn(st.vc[l].p, size_t(swa_ring_) * row);
