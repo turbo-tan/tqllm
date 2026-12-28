@@ -21,8 +21,7 @@ struct FntSlot {
 };
 static_assert(sizeof(FntSlot) == 16, "the streams behind the header stay 16-byte aligned");
 
-// a slot may hold k = 2 .. fnt_slot_max_k(group), the rates the file types have for that group
-constexpr int fnt_slot_max_k(int group) { return group == 768 ? 5 : 8; }
+constexpr int kFntSlotMaxK = 8;  // a slot may hold k = 2 .. 8, the rates the file types have for both group sizes
 constexpr uint32_t fnt_slot_magic(int group) { return group == 768 ? FntSlot::kMagic768 : FntSlot::kMagic; }
 // the bank type for experts stored as `type`; 0: no slots for it
 inline uint32_t fnt_slots_type(uint32_t type) {
@@ -36,7 +35,7 @@ inline FntSlot fnt_slot_header(const char * slot, size_t bytes, int rows, int co
     FntSlot h{};
     if (!slot || bytes < sizeof h) throw std::invalid_argument("FNT slot: too short");
     std::memcpy(&h, slot, sizeof h);
-    if (h.magic != fnt_slot_magic(group) || h.k < 2 || int64_t(h.k) > fnt_slot_max_k(group) || h.rows != uint32_t(rows) || h.cols != uint32_t(cols) ||
+    if (h.magic != fnt_slot_magic(group) || h.k < 2 || h.k > uint32_t(kFntSlotMaxK) || h.rows != uint32_t(rows) || h.cols != uint32_t(cols) ||
         cols % group || fnt_slot_bytes(rows, cols, int(h.k), group) > bytes)
         throw std::invalid_argument("FNT slot: the header does not match the bank");
     return h;

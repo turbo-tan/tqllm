@@ -205,7 +205,8 @@ bool gguf_block_layout(uint32_t type, uint64_t & elems, uint64_t & bytes) {
         case GGML_FNT4G512: case GGML_FNT5G512: case GGML_FNT6G512: case GGML_FNT7G512: case GGML_FNT8G512:  // FP16 scale + 4 x k * 8 B
         case GGML_FNT2G512: case GGML_FNT3G512:
             elems = 512; bytes = 2 + 32 * uint64_t(gguf_fnt_kb(type)); return true;
-        case GGML_FNT2G768: case GGML_FNT3G768: case GGML_FNT4G768: case GGML_FNT5G768:  // FP16 scale + 6 x k * 8 B
+        case GGML_FNT2G768: case GGML_FNT3G768: case GGML_FNT4G768: case GGML_FNT5G768:
+        case GGML_FNT6G768: case GGML_FNT7G768: case GGML_FNT8G768:  // FP16 scale + 6 x k * 8 B
             elems = 768; bytes = 2 + 48 * uint64_t(gguf_fnt_kb(type)); return true;
         // Stream bytes only. FitqMat payloads carry headers, signs and scales separately.
         case GGML_FITQ_T2: case GGML_FITQ_T2P5: case GGML_FITQ_T3: case GGML_FITQ_T3P5:
@@ -544,7 +545,7 @@ GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHin
     const bool tqt3_c1 = tqt3 != f.kv.end();
     if (tqt3_c1 && tqt3->second.str != "tqt3-c1-v1")
         throw std::runtime_error("GGUF " + path + ": TQT3 code \"" + tqt3->second.str + "\" is not supported (this build has tqt3-c1-v1)");
-    // FNT files: tensor types 330-346 and 380-383 + the code tag
+    // FNT files: tensor types 330-346 and 380-386 + the code tag
     const auto fnt = f.kv.find("tqllm.fnt.code");
     const bool fnt_c2 = fnt != f.kv.end();
     if (fnt_c2 && fnt->second.str != "fnt-c2w16-v1")

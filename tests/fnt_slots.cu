@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <random>
@@ -30,7 +31,7 @@ template <class T> struct Dev {
 using bf16 = __nv_bfloat16;
 const uint32_t kType[9] = {0, 0, GGML_FNT2G512, GGML_FNT3G512, GGML_FNT4G512, GGML_FNT5G512, GGML_FNT6G512, GGML_FNT7G512, GGML_FNT8G512};
 uint32_t type_of(int k, int group) { return group == 768 ? GGML_FNT2G768 + uint32_t(k - 2) : kType[k]; }
-int fails = 0;
+int fails = 0, top_768 = kFntSlotMaxK;
 uint64_t bits = 1469598103934665603ull;  // FNV-1a of every kernel output: two builds that print the same value gave the same bits
 template <class T> void same(const std::vector<T> & a, const std::vector<T> & b, const std::string & what) {
     const auto * c = reinterpret_cast<const unsigned char *>(a.data());
@@ -70,11 +71,11 @@ struct Side {  // one projection: a bank of slots and the same experts as fixed-
     }
 };
 
-// gu_group: weights per scale of gate and up (768: NemoChonk's up matrices, rates 2 .. 5)
+// gu_group: weights per scale of gate and up (768: NemoChonk's up matrices, rates 2 .. top_768)
 void run(int ff, int hidden, int experts, int n, int topk, bool own_size, unsigned seed, int gu_group = 512) {
     std::mt19937 rng(seed);
     std::vector<int> gu(static_cast<size_t>(experts)), dn(static_cast<size_t>(experts));
-    for (int e = 0; e < experts; ++e) { const int m = fnt_slot_max_k(gu_group) - 1; gu[size_t(e)] = 2 + (e < m ? e : int(rng() % unsigned(m))); dn[size_t(e)] = 8 - (e < 7 ? e : int(rng() % 7)); }
+    for (int e = 0; e < experts; ++e) { const int m = (gu_group == 768 ? top_768 : kFntSlotMaxK) - 1; gu[size_t(e)] = 2 + (e < m ? e : int(rng() % unsigned(m))); dn[size_t(e)] = 8 - (e < 7 ? e : int(rng() % 7)); }
     Side g(ff, hidden, gu, own_size, seed + 1, gu_group), u(ff, hidden, gu, own_size, seed + 2, gu_group), d(hidden, ff, dn, own_size, seed + 3);
     const auto * f = d.bank.fmt, * fgu = g.bank.fmt;
     const std::string tag = "ff " + std::to_string(ff) + " n " + std::to_string(n) + (own_size ? " own-size" : " one-size");
@@ -184,7 +185,14 @@ void run(int ff, int hidden, int experts, int n, int topk, bool own_size, unsign
 }
 }  // namespace
 
-int main() {
+// usage: test-fnt-slots [highest k of the 768-weight groups, 2 .. 8 = 8]; 5 repeats the run of the older rates, same bits
+int main(int argc, char ** argv) {
+    if (argc > 1) {
+        char * end = nullptr;
+        const long k = std::strtol(argv[1], &end, 10);
+        if (argc > 2 || end == argv[1] || *end || k < 2 || k > kFntSlotMaxK) { std::fprintf(stderr, "usage: test-fnt-slots [highest k of the 768-weight groups, 2 .. %d]\n", int(kFntSlotMaxK)); return 2; }
+        top_768 = int(k);
+    }
     for (const bool own : {false, true}) {
         run(512, 2048, 12, 1, 8, own, 11);
         run(512, 2048, 12, 5, 8, own, 12);
@@ -192,7 +200,7 @@ int main() {
         run(1024, 1536, 8, 3, 4, own, 14);
         run(4096, 768, 8, 1, 4, own, 15, 768);
         run(512, 768, 8, 5, 4, own, 16, 768);
-        run(512, 1536, 6, 40, 4, own, 17, 768);
+        run(512, 1536, top_768 > 5 ? 7 : 6, 40, 4, own, 17, 768);
     }
     for (int n = 1; n <= 16; ++n) run(512, 2048, 9, n, 4, true, unsigned(20 + n));  // every block size a verify step can have
     std::printf("FNT_SLOTS %s (%d failures), bits %016llx\n", fails ? "FAIL" : "PASS", fails, static_cast<unsigned long long>(bits));

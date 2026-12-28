@@ -39,7 +39,7 @@ bool threw(const std::function<void()> & f) {
 
 void run_nemochonk_rate_group_tests(const std::filesystem::path & dir) {
     Rng rng{0x51ed270b7a1c3e55ull};
-    const Side up = side(rng, {GGML_FNT5G768, GGML_FNT3G768, GGML_FNT2G768}, {2, 0, 1, 2, 1, 2});
+    const Side up = side(rng, {GGML_FNT8G768, GGML_FNT5G768, GGML_FNT2G768}, {2, 0, 1, 2, 1, 2});
     const Side down = side(rng, {GGML_FNT6G512, GGML_FNT4G512, GGML_FNT2G512}, {1, 2, 2, 0, 1, 2});
     const auto path = dir / "nemochonk_rate_groups.gguf";
     const auto file = [&](const std::function<void(GgufWriter &, const std::string &)> & add) {

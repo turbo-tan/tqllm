@@ -65,14 +65,15 @@ enum GgmlType : uint32_t {
     // transform after the 128-block Hadamard; docs/reference/formats.md "FNT"), same code tag
     GGML_FNT4X = 338, GGML_FNT5X = 339, GGML_FNT6X = 340, GGML_FNT7X = 341,
     // FNT-k with 512-weight groups (Qwen4 MoE rows of 2048 / 512): FP16 scale + 4 x k * 8 stream bytes per 512 weights,
-    // the same code, basis and tag; no group-mixed variant. k = 8 (4 bits per weight, 64-byte streams) exists only with
-    // 512-weight groups: type 342 (334-337 were taken by k = 4..7 in 2.0.0, 338-341 by FNT-kX)
+    // the same code, basis and tag; no group-mixed variant. k = 8 (4 bits per weight, 64-byte streams) has no
+    // 640-weight type; here it is type 342 (334-337 were taken by k = 4..7 in 2.0.0, 338-341 by FNT-kX)
     GGML_FNT4G512 = 334, GGML_FNT5G512 = 335, GGML_FNT6G512 = 336, GGML_FNT7G512 = 337, GGML_FNT8G512 = 342,
     // k = 2 and 3 (1.0 and 1.5 bits per weight): the same code, window, basis and tag, 512- and 640-weight groups
     GGML_FNT2G512 = 343, GGML_FNT3G512 = 344, GGML_FNT2 = 345, GGML_FNT3 = 346,
-    // k = 2 .. 5 with 768-weight groups (NemoChonk's up matrices have rows of 768): FP16 scale + 6 x k * 8 stream bytes per
+    // k = 2 .. 8 with 768-weight groups (NemoChonk's up matrices have rows of 768): FP16 scale + 6 x k * 8 stream bytes per
     // 768 weights, the same code, basis and tag; no group-mixed variant
     GGML_FNT2G768 = 380, GGML_FNT3G768 = 381, GGML_FNT4G768 = 382, GGML_FNT5G768 = 383,
+    GGML_FNT6G768 = 384, GGML_FNT7G768 = 385, GGML_FNT8G768 = 386,
     // engine-internal, never in a file: expert slots that carry their own rate (fnt_slots.hpp), 512- and 768-weight groups
     GGML_FNT_SLOTS = 1023, GGML_FNT_SLOTS768 = 1024,
     // FITQ 1.0 weight formats (350 for expert banks, 351-358 for dense matrices, 359-360 for row tables).
@@ -95,8 +96,8 @@ inline bool gguf_is_fitq2_dense(uint32_t t) { return t >= GGML_FITQ2_FQ3P5 && t 
 inline bool gguf_is_fitq_internal(uint32_t t) { return t >= GGML_FITQ_EXPS && t <= GGML_FITQ2_FQ5P5; }
 inline bool gguf_fnt_mix(uint32_t t) { return t >= GGML_FNT4X && t <= GGML_FNT7X; }
 inline bool gguf_fnt_g512(uint32_t t) { return (t >= GGML_FNT4G512 && t <= GGML_FNT7G512) || (t >= GGML_FNT8G512 && t <= GGML_FNT3G512); }
-inline bool gguf_fnt_g768(uint32_t t) { return t >= GGML_FNT2G768 && t <= GGML_FNT5G768; }
-inline bool gguf_is_fnt(uint32_t t) { return (t >= GGML_FNT4 && t <= GGML_FNT3) || gguf_fnt_g768(t); }  // 330 .. 346, 380 .. 383
+inline bool gguf_fnt_g768(uint32_t t) { return t >= GGML_FNT2G768 && t <= GGML_FNT8G768; }
+inline bool gguf_is_fnt(uint32_t t) { return (t >= GGML_FNT4 && t <= GGML_FNT3) || gguf_fnt_g768(t); }  // 330 .. 346, 380 .. 386
 inline int gguf_fnt_kb(uint32_t t) {  // stream bits per weight pair
     if (t == GGML_FNT8G512) return 8;
     if (gguf_fnt_g768(t)) return 2 + int(t - GGML_FNT2G768);

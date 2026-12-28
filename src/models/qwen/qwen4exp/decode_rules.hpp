@@ -1282,7 +1282,7 @@ inline bool cpu_miss_supports_type(int type) {
     if (type < 0) return false;
     if (type == 307 || type == 308) return false;        // GGML_TQT2, GGML_TQT3
     if (type >= 330 && type <= 346) return false;        // GGML_FNT*: 640- and 512-weight groups, FNT-kX
-    if (type >= 380 && type <= 383) return false;        // GGML_FNT*G768
+    if (type >= 380 && type <= 386) return false;        // GGML_FNT*G768
     if (gguf_is_fitq_internal(uint32_t(type))) return false; // GGML_FITQ_* / GGML_FITQ2_*
     if (type == 1023 || type == 1024) return false;      // GGML_FNT_SLOTS, GGML_FNT_SLOTS768
     return true;

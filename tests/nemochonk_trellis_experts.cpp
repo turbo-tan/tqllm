@@ -195,11 +195,11 @@ void check_model(const std::filesystem::path & dir, const char * label, const Tr
     }
     CHECK(m > 0 && std::sqrt(d / m) < 1e-3);
 }
-// Up at 5 / 3 / 2 bits (groups of 768) and down at 6 / 4 / 2 (groups of 512), each with its own map, against the same weights as
+// Up at k = 8 / 6 / 3 (groups of 768) and down at 6 / 4 / 2 (groups of 512), each with its own map, against the same weights as
 // F32: with every expert on the card, with a part of them, and with the rest in RAM.
 void check_rate_groups(const std::filesystem::path & dir) {
     constexpr int context = 1200, block = MiniDims::moe_block, n_exp = MiniDims::n_exp, latent = 768, ff = 512;
-    const std::vector<uint32_t> ut{GGML_FNT5G768, GGML_FNT3G768, GGML_FNT2G768}, dt{GGML_FNT6G512, GGML_FNT4G512, GGML_FNT2G512};
+    const std::vector<uint32_t> ut{GGML_FNT8G768, GGML_FNT6G768, GGML_FNT3G768}, dt{GGML_FNT6G512, GGML_FNT4G512, GGML_FNT2G512};
     const std::vector<char> um{2, 0, 1, 2, 1, 2}, dm{1, 2, 2, 0, 1, 2};
     const auto path = [&](bool as_f32) { return dir / (as_f32 ? "nemochonk_groups_f32.gguf" : "nemochonk_groups.gguf"); };
     for (const bool as_f32 : {false, true}) {
@@ -420,7 +420,7 @@ void run_nemochonk_trellis_expert_tests(const std::filesystem::path & dir) {
     for (uint32_t bits = 4; bits <= 8; ++bits)
         check_model(dir, ("FNT" + std::to_string(bits)).c_str(), fnt(bits), fnt(bits), 512, 512);
     auto fnt768 = [](uint32_t bits) { return Trellis{GGML_FNT2G768 + bits - 2, 768, 2 + 48 * size_t(bits)}; };
-    for (uint32_t bits = 2; bits <= 5; ++bits)  // the shape of the 95B's experts: 768 columns up, a multiple of 512 down
+    for (uint32_t bits = 2; bits <= 8; ++bits)  // the shape of the 95B's experts: 768 columns up, a multiple of 512 down
         check_model(dir, ("FNT" + std::to_string(bits) + "/768 up").c_str(), fnt768(bits),
                     bits < 4 ? Trellis{bits == 2 ? uint32_t(GGML_FNT2G512) : uint32_t(GGML_FNT3G512), 512, 2 + 32 * size_t(bits)} : fnt(bits), 768, 512);
     check_model(dir, "TQT", tqt, tqt, 128, 256);
