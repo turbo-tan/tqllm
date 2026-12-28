@@ -16,12 +16,13 @@ struct MiniDims {
 
 // add_experts writes <prefix>ffn_up_exps.weight [latent, ff_exp, n_exp] and <prefix>ffn_down_exps.weight [ff_exp, latent, n_exp].
 inline GgufWriter mini_nemochonk(int latent, int ff_exp, int context,
-                                 const std::function<void(GgufWriter &, Rng &, const std::string & prefix)> & add_experts) {
+                                 const std::function<void(GgufWriter &, Rng &, const std::string & prefix)> & add_experts,
+                                 int n_exp = MiniDims::n_exp, int moe_block = MiniDims::moe_block) {
     using namespace tqllm;
     constexpr int V = MiniDims::V, D = MiniDims::D, S = MiniDims::S, nh = MiniDims::nh, nkv = MiniDims::nkv, hd = MiniDims::hd;
     constexpr int ih = MiniDims::ih, id = MiniDims::id, itk = MiniDims::itk;
     constexpr int gh = MiniDims::gh, gdk = MiniDims::gdk, gdv = MiniDims::gdv, ginner = MiniDims::ginner, gr = MiniDims::gr, gck = MiniDims::gck;
-    constexpr int ff_dense = MiniDims::ff_dense, n_exp = MiniDims::n_exp, k_used = MiniDims::k_used;
+    constexpr int ff_dense = MiniDims::ff_dense, k_used = MiniDims::k_used;
 
     GgufWriter g;
     g.kv_str("general.architecture", "nemochonk");
@@ -45,8 +46,10 @@ inline GgufWriter mini_nemochonk(int latent, int ff_exp, int context,
     g.kv_u32("nemochonk.ssm.inner_size", ginner);
     g.kv_u32("nemochonk.hyper_connection.count", S);
     g.kv_u32_arr("nemochonk.feed_forward_length", {ff_dense, 0, 0, 0});
-    g.kv_u32_arr("nemochonk.expert_feed_forward_length", {0, 0, uint32_t(ff_exp), 0});
-    g.kv_u32("nemochonk.expert_count", n_exp);
+    std::vector<uint32_t> ffe(4, 0);
+    ffe.at(size_t(moe_block)) = uint32_t(ff_exp);
+    g.kv_u32_arr("nemochonk.expert_feed_forward_length", ffe);
+    g.kv_u32("nemochonk.expert_count", uint32_t(n_exp));
     g.kv_u32("nemochonk.expert_used_count", k_used);
     g.kv_u32("nemochonk.expert_shared_count", 1);
     g.kv_u32("nemochonk.moe_latent_size", uint32_t(latent));
@@ -120,7 +123,7 @@ inline GgufWriter mini_nemochonk(int latent, int ff_exp, int context,
             add_hc(pl, "ffn");
             add_mat(pl + "ffn_up.weight", ff_dense, D);
             add_mat(pl + "ffn_down.weight", D, ff_dense);
-        } else if (b == MiniDims::moe_block) {
+        } else if (b == moe_block) {
             add_vec(pl + "ffn_norm.weight", D, 1.0f, 0.05f);
             add_hc(pl, "ffn");
             add_hc(pl, "moe");

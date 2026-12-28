@@ -9,10 +9,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 namespace tqllm {
@@ -40,11 +40,13 @@ class MoeDump {
     bool wants(int layer) const { return on() && layer >= spec_.first && layer <= spec_.last; }
     // x: FP16 [n][width]; ids and weights [n][topk]; shared [n], or null for 1 (a shared expert without a gate)
     void write(int layer, int n, int width, int topk, const void * x, const int32_t * ids, const float * weights, const float * shared) {
-        auto & [rows, routes] = files_[layer];
-        if (!rows) {
-            rows = open(layer, ".x16");
-            routes = open(layer, ".rt");
+        auto it = files_.find(layer);
+        if (it == files_.end()) {
+            File rows = open(layer, ".x16");
+            File routes = open(layer, ".rt");
+            it = files_.emplace(layer, std::make_pair(std::move(rows), std::move(routes))).first;
         }
+        auto & [rows, routes] = it->second;
         const size_t tokens = size_t(n), picks = tokens * size_t(topk);
         const int32_t count = n;
         put(rows.get(), x, 2, tokens * size_t(width));
@@ -58,7 +60,7 @@ class MoeDump {
     }
 
   private:
-    struct Close { void operator()(std::FILE * f) const { std::fclose(f); } };
+    struct Close { void operator()(std::FILE * f) const { if (f) std::fclose(f); } };
     using File = std::unique_ptr<std::FILE, Close>;
     File open(int layer, const char * suffix) const {
         const std::string path = spec_.dir + "/L" + std::to_string(layer) + suffix;
@@ -70,12 +72,12 @@ class MoeDump {
         if (std::fwrite(p, size, count, f) != count) throw std::runtime_error("moe_dump: write failed in " + spec_.dir);
     }
     MoeDumpSpec spec_;
-    std::map<int, std::pair<File, File>> files_;
+    std::unordered_map<int, std::pair<File, File>> files_;
 };
 
-// the capture TQLLM_DEBUG asks for
-inline MoeDump & moe_dump() {
-    static MoeDump dump(parse_moe_dump(debug_cstr("moe_dump") ? debug_cstr("moe_dump") : ""));
-    return dump;
+// Immutable capture spec parsed once from TQLLM_DEBUG=moe_dump; each engine/rank owns its own MoeDump writer.
+inline const MoeDumpSpec & moe_dump_spec() {
+    static const MoeDumpSpec spec = parse_moe_dump(debug_cstr("moe_dump") ? debug_cstr("moe_dump") : "");
+    return spec;
 }
 }  // namespace tqllm

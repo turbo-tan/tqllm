@@ -1127,7 +1127,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t dense_requant_count = 0;
     uint64_t dense_requant_src_bytes = 0;
     uint64_t dense_requant_dst_bytes = 0;
-    MoeDump * moe_dump = &tqllm::moe_dump();  // expert input capture (TQLLM_DEBUG=moe_dump)
+    MoeDump moe_dump_owned{tqllm::moe_dump_spec()};
+    MoeDump * moe_dump = &moe_dump_owned;  // expert input capture (TQLLM_DEBUG=moe_dump)
     // Appends n latent rows and their routes [n][top-k] when the capture wants w; trunk layers only.
     void capture_moe_inputs(const NemoChonkLayer & w, const float * lat, const int * ids, const float * weights, int n);
     void capture_mtp_moe_inputs(int n);

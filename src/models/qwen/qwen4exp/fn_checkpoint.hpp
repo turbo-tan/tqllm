@@ -2,6 +2,7 @@
 // Flash-Next weights: the GGUF checkpoint, resident tensors and the dense projection dispatch; stage fixtures.
 #include "debug.hpp"
 #include "decode_rules.hpp"
+#include "experts/moe_dump.hpp"
 #include "memory_plan.hpp"
 #include "prefill_plan.hpp"
 #include "device_caps.hpp"
@@ -191,6 +192,7 @@ public:
         return total;
     }
     void unpark_heads() const { unpark("output.weight"); unpark("draft_head"); }
+    mutable tqllm::MoeDump moe_dump{tqllm::moe_dump_spec()};
     mutable std::map<std::string, std::unique_ptr<Device<float>>> dense_dev_;
     mutable std::unique_ptr<Device<uint32_t>> draft_vocab_dev_;
     mutable std::vector<int> draft_vocab_ids_;

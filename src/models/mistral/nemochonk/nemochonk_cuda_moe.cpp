@@ -1515,10 +1515,19 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
 }
 
 void NemoChonkCuda::capture_moe_inputs(const NemoChonkLayer & w, const float * lat, const int * ids, const float * weights, int n) {
-    const ptrdiff_t at = &w - local.data();
     const bool head = &w == &mtp.layer;
-    if (!head && (at < 0 || at >= ptrdiff_t(local.size()))) return;
-    const int layer = head ? cfg.n_layer : lo + int(at);
+    int layer = -1;
+    if (head) {
+        layer = cfg.n_layer;
+    } else {
+        for (size_t i = 0; i < local.size(); ++i) {
+            if (&local[i] == &w) {
+                layer = lo + int(i);
+                break;
+            }
+        }
+        if (layer < 0) return;
+    }
     if (!moe_dump->wants(layer)) return;
     const size_t picks = size_t(n) * size_t(cfg.n_expert_used), values = size_t(n) * size_t(cfg.moe_latent_dim);
     std::vector<float> x(values), wh(picks);

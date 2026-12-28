@@ -657,7 +657,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
             const auto & w = local[size_t(blk - lo)];
             const bool is_banked_moe = w.has_moe && w.float_experts[0].p == nullptr && bank != nullptr;
             const bool skip_final_moe = is_banked_moe && (blk + 1 == hi) && (hi == cfg.n_layer) &&
-                                        !do_sample && !(mtp.loaded && ingest_mtp);
+                                        !do_sample && !(mtp.loaded && ingest_mtp) &&
+                                        !moe_dump->wants(blk);
             const bool sp_layer_a8_ready =
                 is_banked_moe && !skip_final_moe && sp.whole_a8.q != nullptr && layer_a8_fmt(w) == sw_a8_wf;
             // Snapshot CPU-lane eligibility before Pass A so Pass B never reads unstaged sp.h_lat_h if plan_slots shrinks.

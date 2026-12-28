@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -158,9 +159,11 @@ void check_model(const std::filesystem::path & dir, const char * label, const Tr
         std::unique_ptr<Engine> own;
         if (!partial) own = engine(gc, cc, size_t(64) << 20);
         Engine & e = partial ? *eng : *own;
-        static_cast<NemoChonkCuda &>(e).moe_dump = &dump;
+        auto & nc = static_cast<NemoChonkCuda &>(e);
+        MoeDump * const prev_dump = nc.moe_dump;
+        nc.moe_dump = &dump;
         const auto got = logits_of(e, large);
-        static_cast<NemoChonkCuda &>(e).moe_dump = &tqllm::moe_dump();
+        nc.moe_dump = prev_dump;
         CHECK(relative_error(got, full_large) < 1e-4);
         rows[partial] = file_bytes(out / ("L" + std::to_string(block) + ".x16"));
         CHECK(rows[partial].size() == large.size() * size_t(latent) * 2);
@@ -243,22 +246,167 @@ void check_rate_groups(const std::filesystem::path & dir) {
     const double e_small = relative_error(full_small, ref_small), e_large = relative_error(full_large, ref_large);
     std::fprintf(stderr, "nemochonk rate groups: against F32 %.5f (150 tokens) %.5f (1100 tokens)\n", e_small, e_large);
     CHECK(e_small < 1e-2 && e_large < 1e-2);
-    for (const bool ram : {false, true}) {
+    {
         auto part = engine(gc, cc, size_t(vram.max_expert_slot_bytes) * 3);
         const int cap = nemochonk_bank_capacity(*part, block);
         CHECK(cap >= MiniDims::k_used && cap < n_exp);
-        if (ram) nemochonk_fit_host_tier(*part);
-        const bool tier = static_cast<NemoChonkCuda &>(*part).bank->host_tier() != nullptr;
         const double p_small = relative_error(logits_of(*part, small), full_small), p_large = relative_error(logits_of(*part, large), full_large);
-        std::fprintf(stderr, "nemochonk rate groups: %d of %d slots%s against all %.7f %.7f\n", cap, n_exp, tier ? ", the rest in RAM" : "", p_small, p_large);
+        std::fprintf(stderr, "nemochonk rate groups: %d of %d slots against all %.7f %.7f\n", cap, n_exp, p_small, p_large);
         CHECK(p_small < 1e-4 && p_large < 1e-4);
     }
+}
+
+struct ScopedHostTierEnv {
+    bool had = false;
+    std::string prev;
+    explicit ScopedHostTierEnv(const char * val) {
+        if (const char * old = std::getenv("TQLLM_HOST_TIER")) {
+            had = true;
+            prev = old;
+        }
+        setenv("TQLLM_HOST_TIER", val, 1);
+    }
+    ~ScopedHostTierEnv() {
+        if (had) setenv("TQLLM_HOST_TIER", prev.c_str(), 1);
+        else unsetenv("TQLLM_HOST_TIER");
+    }
+};
+
+// RAM-tier parity on a fixture meeting the >= 1 MiB slot and >= 64 block minima:
+// disk case explicitly forces HostTier off (otherwise prefill_state() auto-fits), RAM case asserts HostTier placement.
+void check_rate_groups_ram_parity(const std::filesystem::path & dir) {
+    constexpr int context = 1200, block = MiniDims::moe_block, n_exp = 72, latent = 768, ff = 2048;
+    const std::vector<uint32_t> ut{GGML_FNT5G768, GGML_FNT3G768, GGML_FNT2G768}, dt{GGML_FNT6G512, GGML_FNT4G512, GGML_FNT2G512};
+    std::vector<char> um(static_cast<size_t>(n_exp)), dm(static_cast<size_t>(n_exp));
+    for (int i = 0; i < n_exp; ++i) {
+        um[size_t(i)] = char((i * 5 + 2) % 3);
+        dm[size_t(i)] = char((i * 7 + 1) % 3);
+    }
+    const auto path = dir / "nemochonk_groups_ram.gguf";
+    {
+        GgufWriter g = mini_nemochonk(latent, ff, context, [&](GgufWriter & gw, Rng &, const std::string & prefix) {
+            Rng own{0x7c15f39cc0605cedull};
+            const auto side = [&](const std::string & name, uint64_t cols, uint64_t rows,
+                                  const std::vector<uint32_t> & types, const std::vector<char> & map) {
+                std::vector<std::vector<char>> experts;
+                for (const char m : map) {
+                    const uint32_t type = types[size_t(m)];
+                    const int group = gguf_fnt_group(type);
+                    const Trellis t{type, group, 2 + size_t(group / 16) * size_t(gguf_fnt_kb(type))};
+                    experts.push_back(random_groups(own, t, size_t(cols * rows)));
+                }
+                add_rate_groups(gw, name, cols, rows, types, map, experts);
+            };
+            side(prefix + "ffn_up_exps.weight", latent, ff, ut, um);
+            side(prefix + "ffn_down_exps.weight", ff, latent, dt, dm);
+        }, n_exp, block);
+        g.kv_str("tqllm.fnt.code", "fnt-c2w16-v1");
+        g.write(path);
+    }
+    GgufFile gc = gguf_open(path.string());
+    rate_groups_as_slots(gc);
+    const NemoChonkConfig cc = nemochonk_parse_config(gc);
+    nemochonk_validate_schema(gc, cc);
+    const auto vram = nemochonk_plan_vram(gc, cc, context);
+    CHECK(vram.max_expert_slot_bytes >= (size_t(1) << 20));
+    auto engine = [&](size_t budget) {
+        return make_nemochonk_engine(gc, cc, context, {0, uint32_t(cc.n_layer)}, {}, budget, size_t(64) << 20, nullptr, 0,
+                                     /*enable_mtp=*/false, /*prompt_cache=*/false);
+    };
+    const std::vector<uint32_t> small = prompt_ids(150), large = prompt_ids(1100);
+    auto full = engine(size_t(256) << 20);
+    CHECK(nemochonk_bank_capacity(*full, block) == n_exp);
+    const auto full_small = logits_of(*full, small), full_large = logits_of(*full, large);
+    full.reset();
+
+    for (const bool ram : {false, true}) {
+        std::unique_ptr<ScopedHostTierEnv> env_guard;
+        if (!ram) env_guard = std::make_unique<ScopedHostTierEnv>("off");
+        auto part = engine(size_t(vram.max_expert_slot_bytes) * 3);
+        const int cap = nemochonk_bank_capacity(*part, block);
+        CHECK(cap >= MiniDims::k_used && cap < n_exp);
+        auto & nc = static_cast<NemoChonkCuda &>(*part);
+        if (ram) {
+            nemochonk_fit_host_tier(*part);
+            CHECK(nc.host_tier != nullptr && nc.host_tier->attached_chunks() > 0);
+            CHECK(nc.host_tier_enabled_in_bank && nc.bank->host_tier() != nullptr);
+        } else {
+            CHECK(nc.host_tier == nullptr && !nc.host_tier_enabled_in_bank && nc.bank->host_tier() == nullptr);
+        }
+        const double p_small = relative_error(logits_of(*part, small), full_small);
+        const double p_large = relative_error(logits_of(*part, large), full_large);
+        if (!ram) CHECK(nc.bank->host_tier() == nullptr && !nc.host_tier_enabled_in_bank);
+        else CHECK(nc.bank->host_tier() != nullptr && nc.host_tier_enabled_in_bank);
+        std::fprintf(stderr, "nemochonk rate groups RAM parity: %d of %d slots%s against all %.7f %.7f\n",
+                     cap, n_exp, ram ? ", HostTier attached" : ", disk (HostTier off)", p_small, p_large);
+        CHECK(p_small < 1e-4 && p_large < 1e-4);
+    }
+}
+
+// Final-layer MoE capture under prefill_state() (sampling and MTP ingestion false) with a partial bank.
+void check_final_layer_capture(const std::filesystem::path & dir) {
+    constexpr int context = 1200, final_block = 3, n_exp = MiniDims::n_exp, k = MiniDims::k_used, latent = 512, ff = 512;
+    const Trellis fnt4{GGML_FNT4G512, 512, 2 + 32 * 4};
+    const auto coded = dir / "nemochonk_final_moe.gguf";
+    {
+        GgufWriter g = mini_nemochonk(latent, ff, context, [&](GgufWriter & gw, Rng &, const std::string & prefix) {
+            Rng own{0x0f1e2d3c4b5a6978ull};
+            const size_t weights = size_t(latent) * size_t(ff) * size_t(n_exp);
+            const auto u = random_groups(own, fnt4, weights), d = random_groups(own, fnt4, weights);
+            const uint64_t l = uint64_t(latent), f = uint64_t(ff), e = uint64_t(n_exp);
+            gw.add_tensor(prefix + "ffn_up_exps.weight", fnt4.type, {l, f, e}, u);
+            gw.add_tensor(prefix + "ffn_down_exps.weight", fnt4.type, {f, l, e}, d);
+        }, n_exp, final_block);
+        g.kv_str("tqllm.fnt.code", "fnt-c2w16-v1");
+        g.write(coded);
+    }
+    const GgufFile gc = gguf_open(coded.string());
+    const NemoChonkConfig cc = nemochonk_parse_config(gc);
+    const size_t slot = nemochonk_plan_vram(gc, cc, context).max_expert_slot_bytes;
+    auto engine = [&](size_t budget) {
+        return make_nemochonk_engine(gc, cc, context, {0, uint32_t(cc.n_layer)}, {}, budget, size_t(64) << 20, nullptr, 0,
+                                     /*enable_mtp=*/false, /*prompt_cache=*/false);
+    };
+    const std::vector<uint32_t> large = prompt_ids(1100);
+    auto full = engine(size_t(64) << 20);
+    CHECK(nemochonk_bank_capacity(*full, final_block) == n_exp);
+    const auto full_large = logits_of(*full, large);
+    full.reset();
+
+    auto part = engine(slot * 3);
+    const int cap = nemochonk_bank_capacity(*part, final_block);
+    CHECK(cap >= k && cap < n_exp);
+    const auto out = dir / "capture_final_moe";
+    std::filesystem::remove_all(out);
+    std::filesystem::create_directories(out);
+    MoeDump dump(MoeDumpSpec{final_block, final_block, out.string()});
+    auto & nc = static_cast<NemoChonkCuda &>(*part);
+    MoeDump * const prev_dump = nc.moe_dump;
+    nc.moe_dump = &dump;
+    const auto got = logits_of(*part, large);
+    nc.moe_dump = prev_dump;
+    CHECK(relative_error(got, full_large) < 1e-4);
+
+    const auto rows = file_bytes(out / ("L" + std::to_string(final_block) + ".x16"));
+    CHECK(rows.size() == large.size() * size_t(latent) * 2);
+    const auto routes = file_bytes(out / ("L" + std::to_string(final_block) + ".rt"));
+    size_t at = 0, tokens = 0;
+    while (at < routes.size()) {
+        int32_t n = 0;
+        std::memcpy(&n, routes.data() + at, 4);
+        CHECK(n > 0 && at + 4 + size_t(n) * size_t(2 * k + 1) * 4 <= routes.size());
+        at += 4 + size_t(n) * size_t(2 * k + 1) * 4;
+        tokens += size_t(n);
+    }
+    CHECK(at == routes.size() && tokens == large.size());
 }
 }  // namespace
 
 void run_nemochonk_trellis_expert_tests(const std::filesystem::path & dir) {
     const Trellis tqt{GGML_TQT, 128, 66}, tqt3{GGML_TQT3, 128, 50};
     check_rate_groups(dir);
+    check_rate_groups_ram_parity(dir);
+    check_final_layer_capture(dir);
     auto fnt = [](uint32_t bits) { return Trellis{bits == 8 ? uint32_t(GGML_FNT8G512) : GGML_FNT4G512 + bits - 4, 512, 2 + 32 * size_t(bits)}; };
     for (uint32_t bits = 4; bits <= 8; ++bits)
         check_model(dir, ("FNT" + std::to_string(bits)).c_str(), fnt(bits), fnt(bits), 512, 512);
