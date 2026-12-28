@@ -992,6 +992,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             ? std::min(chunk, std::max(256, (plan_T + 255) / 256 * 256))
             : chunk;
         t.chunk = arena_chunk; t.sub = std::min(f_.cp->run.tune.sub, block);
+        t.policy.may_cut = chat || caching();
         const bool uses_qsa = P0 + plan_T > sparse_from_plan;
         const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
         const size_t gather_bytes = planned_host_gather_bytes(checkpoint, kv_host, uses_qsa, plan_cap, kv_keep, plan_grid, gather_rb);
@@ -1306,8 +1307,15 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 if (tqllm::debug_on("mem"))
                     std::fprintf(stderr, "LEDGER plan context: %.0f MB (%d attention layers to allocate, host K/V back %.0f MB, gathers %.0f MB)\n",
                                  tn.context_bytes / 1048576.0, unalloc_attn, host_kv_back / 1048576.0, gather_bytes / 1048576.0);
-                if (all_res && !f_.cp->run.tune.chunk_set && (!turn || T <= 16896 || (!gsnap && !bsnap)) &&
-                    T > 1024 && T <= 16896 && p_sized.release > 0) {
+                // An interior <256-token turn piece followed by a >=256-token piece runs while layer-major buffers are kept;
+                // trailing <256-token tails (such as <|im_start|>assistant\n) release prefill buffers before stepping below.
+                // Keep <=16K prompts resident (down to kLayerMajorChunkMin) when a smaller chunk fits without borrowing
+                // trunk banks, leaving 480 MB safety headroom for dynamic KV/dense-pool/prefill allocations so tight
+                // cards cannot OOM. Under --exact off, >16K prompts may also stay resident at >=4096 chunks instead of borrowing
+                // banks; --exact on, --turn-chunks exact and kept chat states keep the chunk borders.
+                const int no_borrow_min = tqllm::resident_no_borrow_min_chunk(
+                    T, f_.cp->run.exact, turn && !turn_fast, turn && (gsnap || bsnap), tqllm::flashnext::kLayerMajorChunkMin);
+                if (all_res && !f_.cp->run.tune.chunk_set && no_borrow_min > 0 && p_sized.release > 0) {
                     const size_t fixed_free = std::max(base_room.room, banks_total) - banks_total;
                     const size_t fixed_mtp = mtp_bank;
                     auto make_tn = [&](int c_try, bool keep_mtp) {
@@ -1327,12 +1335,12 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                         return tn_try;
                     };
                     const size_t room_p1 = fixed_free > kNoBorrowHeadroom ? fixed_free - kNoBorrowHeadroom : 0;
-                    auto picked = room_p1 > 0 ? tqllm::pick_resident_no_borrow_chunk(sh, T, room_p1, chunk, tqllm::flashnext::kLayerMajorChunkMin, [&](int c_try) { return make_tn(c_try, true); }) : tqllm::ResidentNoBorrowChoice{};
+                    auto picked = room_p1 > 0 ? tqllm::pick_resident_no_borrow_chunk(sh, T, room_p1, chunk, no_borrow_min, [&](int c_try) { return make_tn(c_try, true); }) : tqllm::ResidentNoBorrowChoice{};
                     bool drop_mtp = false;
                     if (picked.chunk == 0 && fixed_mtp > 0) {
                         const size_t room_p2 = fixed_free + fixed_mtp > kNoBorrowHeadroom ? fixed_free + fixed_mtp - kNoBorrowHeadroom : 0;
                         if (room_p2 > 0) {
-                            picked = tqllm::pick_resident_no_borrow_chunk(sh, T, room_p2, chunk, tqllm::flashnext::kLayerMajorChunkMin, [&](int c_try) { return make_tn(c_try, false); });
+                            picked = tqllm::pick_resident_no_borrow_chunk(sh, T, room_p2, chunk, no_borrow_min, [&](int c_try) { return make_tn(c_try, false); });
                             if (picked.chunk > 0 && picked.chunk < T) drop_mtp = true;
                             else picked = {};
                         }
@@ -1726,6 +1734,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     bool stepped = false;  // turn: a short chunk ran as decode steps since the last layer-major chunk
     bool tail_refilled = false;
     bool kv_moved = false;  // kv_make_room moved pages of this prompt; local: a prompt that ends with an error leaves nothing for the next one
+    bool kv_planned = false;  // the K/V rows this prompt keeps on the device are set (#241)
+    int largest_piece = 0;
+    if (host_res && kv_host) for (int b = b0, e; b < P; b = e) { e = chunk_end(b, step_rows); largest_piece = std::max(largest_piece, e - b); }
     for (int b = b0, e = 0; b < P; b = e) {
         e = chunk_end(b, step_rows);
         // decode steps build the banks of lent layers from the memory the plan had counted for its layer-major chunks
@@ -1750,9 +1761,11 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 tail_refilled = !pending_catchup;
             }
         }
-        // decode-step chunk: the MTP bank comes back before it builds the lent banks (restore_mtp_before_step_chunk)
+        // decode-step chunk: the MTP bank comes back before it builds the lent banks (restore_mtp_before_step_chunk);
+        // require an actually lent trunk bank so Pass-2 resident no-borrow prompts (release == 0, MTP dropped for 4K/8K
+        // headroom) do not prematurely upload MTP while persistent prefill buffers are still live.
         if (tqllm::flashnext::restore_mtp_before_step_chunk(e - b,
-                S().ledger_ && S().ledger_->state() == tqllm::BankLedger::State::Borrowed, true) && restore_mtp_bank())
+                tqllm::ledger_has_lent_banks(S().ledger_.get()), true) && restore_mtp_bank())
             std::fprintf(stderr, "tqllm: MTP bank restored before the %d-token decode-step piece\n", e - b);
         stepped = turn && e - b < kTurnShort ? true : e - b >= kTurnShort ? false : stepped;
         auto tl = pclk::now();
@@ -1800,14 +1813,16 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             f_.drafter->select_sequence(cur_);
             f_.drafter->inject(f_.dfl_feat->p, (e - b) - dm.cap_skip, uint32_t(b + dm.cap_skip));
         }
-        // #241: the K/V rows this prompt keeps on the device, set once its first chunk has run: every chunk buffer is at
+        // #241: the K/V rows this prompt keeps on the device, set once its largest chunk has run (kv_plan_due; as a
+        // rule the first): every chunk buffer is at
         // its peak (the pool keeps its high-water blocks) and the K/V buffers hold the decode share, so the free memory
         // beyond the kernels' own scratch (the sized plan's workspace, select_prefill_reserve_bytes: the chunk choice's
         // 2 GB admission term left 1.5 GB of it unused here) is the room more rows can take, up to the whole request. The plan's chunk terms (and so the chunk, the block and the text) are left as chosen; the plan counts
         // about 2.5 GB more than a 119K prompt's chunk allocates on a 16 GB card, which kept 54K of its rows on the host.
         const size_t kv_headroom = tqllm::flashnext::select_prefill_reserve_bytes(
             f_.cp->run.tune.reserve_set, f_.cp->run.tune.reserve_mb, P0 + T > sparse_from_plan, tqllm::has_mma_m16n8());
-        if (host_res && kv_host && b == b0 && e < P && slots_.size() == 1) {
+        if (host_res && kv_host && !kv_planned && e < P && slots_.size() == 1 && tqllm::kv_plan_due(e - b, largest_piece)) {
+            kv_planned = true;
             size_t round_bytes = 0;
             const auto held = S().model_->kv_held(round_bytes);
             const size_t cap = size_t(std::max(0, S().model_->kv_capacity)), fr = free_now();
