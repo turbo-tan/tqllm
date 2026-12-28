@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -1294,7 +1295,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                             xp[k] = xh_loc[k];
                             yp[k] = dst_base + size_t(k0 + k) * size_t(chunk_rows);
                         }
-                        cpu::x3_matmul_kslice(wv, xp, m, sub0, sub1, yp, /*accumulate=*/sub0 > 0, nt_lo, nt_hi);
+                        cpu::x3_matmul_kslice(wv, xp, m, sub0, sub1, yp, /*accumulate=*/sub0 > 0, nt_lo, nt_hi,
+                                              /*stream_once=*/nt <= kSubM);
                     }
                 }
             };
@@ -1348,7 +1350,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                             xp[k] = tl_dn_pack.data() + size_t(k0 + k) * size_t(F) + size_t(sub0) * 16u;
                             yp[k] = tl_dn.data() + size_t(k0 + k) * size_t(H_);
                         }
-                        cpu::x3_matmul_kslice(grp.x3_d, xp, m, sub0, sub1, yp, /*accumulate=*/sub0 > 0);
+                        cpu::x3_matmul_kslice(grp.x3_d, xp, m, sub0, sub1, yp, /*accumulate=*/sub0 > 0,
+                                              0, -1, /*stream_once=*/nt <= kSubM);
                     }
                 }
                 for (int k = 0; k < nt; ++k) {
@@ -1373,26 +1376,27 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         for (int p_begin = 0; p_begin < par_ne;) {
             int p_end = p_begin;
             int batch_flat = 0;
-            int min_nt = kMaxTokens + 1, max_nt = 0;
+            int batch_nts[kKsliceBatchFlat];
             while (p_end < par_ne &&
                    (batch_flat == 0 || batch_flat + groups[size_t(par_idx[size_t(p_end)])].nt <= kKsliceBatchFlat)) {
                 loc_offs[size_t(p_end)] = batch_flat;
                 const int nt = groups[size_t(par_idx[size_t(p_end)])].nt;
+                batch_nts[p_end - p_begin] = nt;
                 batch_flat += nt;
-                min_nt = std::min(min_nt, nt);
-                max_nt = std::max(max_nt, nt);
                 ++p_end;
             }
             const int b_ne = p_end - p_begin;
-            const bool hetero = (b_ne > 1 && max_nt > min_nt);
+            // `groups` is sorted descending by nt and `par_idx` preserves that order.
+            const bool hetero = (b_ne > 1 && batch_nts[0] != batch_nts[b_ne - 1]);
 
             // For tall/narrow 3-matrix SwiGLU projections (H >= F, e.g. 5120x2304), K-slice already exposes
             // 2 * b_ne full-width contiguous gate/up streams with 1x H128 input packing and avoids N-band's
             // strided row skips and redundant per-band input packing. Keep N-band for wide projections
-            // (H < F, e.g. 2-matrix 1536x7168) where F dominates and K-slice reduction traffic is large.
-            const int n_chunks = (has_gate_k && H_ >= F)
-                                     ? 0
-                                     : host_tier_x3_nband_chunks(f_blks, b_ne, eff_threads, hetero);
+            // (H < F, e.g. 2-matrix 1536x7168) where F dominates and K-slice reduction traffic is large,
+            // using uneven token-weighted LPT N-bands (min 3 blocks/band, 1.5% band overhead vs 4.5% K-slice)
+            // so odd ne and heterogeneous verify batches fill all cores cleanly without tiny-band explosion.
+            const bool use_nband = !(has_gate_k && H_ >= F) && eff_threads > 1 &&
+                                   int64_t(b_ne) * int64_t(f_blks / 3) >= int64_t(eff_threads);
 
             const size_t dn_pack_need = size_t(batch_flat) * size_t(F);  // H128(act * suh) [batch_flat][F]
             const size_t xsum_dn_need = size_t(batch_flat) * size_t(f_blks);
@@ -1400,20 +1404,18 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             if (x3_xsum_dn_.size() < xsum_dn_need) x3_xsum_dn_.resize(xsum_dn_need);
 
             const auto t_s1 = do_prof ? SClock::now() : SClock::time_point{};
-            if (n_chunks > 0) {
-                // Fused Stage 1+2 over disjoint N-band chunks (ceil chunks first for LPT tail balance):
-                // zero K-slice reduction buffer, zero Stage 2 barrier.
-                const int q_blks = f_blks / n_chunks;
-                const int rem_blks = f_blks % n_chunks;
-                dispatch_stage(b_ne * n_chunks, [&](int item) {
-                    const int pi = p_begin + item / n_chunks;
-                    const int ci = item % n_chunks;
+            if (use_nband) {
+                const auto nb_plan =
+                    host_tier_x3_plan_kslices(f_blks, 3, batch_nts, b_ne, eff_threads, kMaxKslice, /*slice_overhead=*/0.015);
+                // Fused Stage 1+2 over disjoint LPT N-band chunks: zero K-slice reduction buffer, zero Stage 2 barrier,
+                // and 0-ULP bit-identical to any N-band partition because each 128-row output band runs the full K-loop.
+                dispatch_stage(int(nb_plan.tasks.size()), [&](int item) {
+                    const auto & tk = nb_plan.tasks[size_t(item)];
+                    const int pi = p_begin + tk.mat;
                     const auto & grp = groups[size_t(par_idx[size_t(pi)])];
                     const int loc_off = loc_offs[size_t(pi)];
-                    const int b_lo = ci * q_blks + std::min(ci, rem_blks);
-                    const int b_hi = b_lo + q_blks + (ci < rem_blks ? 1 : 0);
                     run_x3_gu_band(
-                        grp, b_lo, b_hi,
+                        grp, tk.u0, tk.u1,
                         [&](int k, int b) {
                             return x3_down_pack_.data() + size_t(loc_off + k) * size_t(F) + size_t(b) * 128u;
                         },
@@ -1425,8 +1427,7 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             } else {
                 int gu_nts[2 * kKsliceBatchFlat];
                 for (int ei = 0; ei < b_ne; ++ei) {
-                    const int nt = groups[size_t(par_idx[size_t(p_begin + ei)])].nt;
-                    for (int sp = 0; sp < n_gu; ++sp) gu_nts[ei * n_gu + sp] = nt;
+                    for (int sp = 0; sp < n_gu; ++sp) gu_nts[ei * n_gu + sp] = batch_nts[ei];
                 }
                 const auto gu_plan =
                     host_tier_x3_plan_kslices(h_blks, 1, gu_nts, b_ne * n_gu, eff_threads, kMaxKslice);
@@ -1524,10 +1525,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                 for (int fb = 0; fb < f_blks; ++fb) xs += xb[fb];
                 dn_xsum[idx] = xs;
             }
-            int dn_nts[kKsliceBatchFlat];
-            for (int ei = 0; ei < b_ne; ++ei) dn_nts[ei] = groups[size_t(par_idx[size_t(p_begin + ei)])].nt;
             const auto dn_plan = host_tier_x3_plan_kslices(
-                tiles_k_dn, std::min(4, tiles_k_dn), dn_nts, b_ne, eff_threads, kMaxKslice);
+                tiles_k_dn, std::min(4, tiles_k_dn), batch_nts, b_ne, eff_threads, kMaxKslice);
             // Pad row stride by 16 floats (64 B) so H=5120 (20 KiB = 5 * 4 KiB) avoids 4 KiB L1d set conflicts.
             const size_t acc_dn_stride = size_t(H_) + 16u;
             const size_t acc_dn_need = dn_plan.total_acc_slots * acc_dn_stride;
