@@ -68,7 +68,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     const uint64_t vmm_gran = (kv_memory && kv_memory->granule() > 0) ? uint64_t(kv_memory->granule()) : 0u;
     auto kv_bytes_for = [&](uint32_t c) -> uint64_t {
         if (attn_caches.empty() || c == 0) return 0;
-        const uint64_t c_chunk = std::min<uint64_t>(c, uint64_t(nemochonk_default_chunk(cfg.hidden)));
+        const uint64_t c_chunk = std::min<uint64_t>(c, uint64_t(chunk));
         const uint64_t max_idx_rows = (c > uint32_t(cfg.idx_top_k)) ? std::min<uint64_t>(c_chunk, uint64_t(kNemoChonkIdxChunk)) : 0u;
         const uint64_t n_attn = uint64_t(attn_caches.size());
         const uint64_t kv_row_b = uint64_t(cfg.head_dim) * sizeof(__nv_bfloat16);

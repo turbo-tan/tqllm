@@ -937,7 +937,8 @@ private:
             // VRAM. When kp == 1, wide kernels run the fused H128 epilogue directly to `y` and never touch `P`.
             static_assert(x3::XW_PMOE_COLS % x3::XW_PMOE_WIDE_COLS == 0,
                           "wide pmoe column group must divide narrow pmoe column group");
-            constexpr int kMaxWideParts = std::min(8, x3::XW_PMOE_MAX_PARTS);
+            const int dev_sms = num_sms();
+            const int w64_min_tokens = x3::xw_pmoe_wide_min_tokens(m.cols, N, dev_sms);
             bool can_wide = true, can_wide128 = true;
             for (size_t c = 0; c < ncodecs; ++c) {
                 can_wide = can_wide && rb.codec_at(c)->pmoe_wide != nullptr;
@@ -950,6 +951,7 @@ private:
             };
             auto plan_wide = [&](int pass_n, bool enabled) -> PassTier {
                 if (!enabled) return {pass_n, x3::XW_PMOE_WIDE_COLS, 0, A, nullptr};
+                const int max_wide_parts = x3::xw_pmoe_max_wide_parts(dev_sms, pass_n, WN, x3::XW_PMOE_MAX_PARTS);
                 const size_t part_a_b = size_t(pass_n) * size_t(m.cols) * sizeof(half);
                 const size_t part_p_b = size_t(kp) * size_t(pass_n) * size_t(rows) * sizeof(float);
                 const bool need_p = (kp > 1);
@@ -957,7 +959,7 @@ private:
                     if (!ap || (need_p && !pp)) return 0;
                     const size_t by_a = ac / part_a_b;
                     const size_t fit = need_p ? std::min(by_a, pc / part_p_b) : by_a;
-                    return int(std::min<size_t>(fit, size_t(kMaxWideParts)));
+                    return int(std::min<size_t>(fit, size_t(max_wide_parts)));
                 };
                 const int cap_pm = fit_parts(A, sc.pm_a_cap, P, sc.pm_p_cap);
                 const int cap_moe = on_stream.captured ? 0 : fit_parts(sc.moe_a, sc.moe_a_cap, sc.moe_p, sc.moe_p_cap);
@@ -1026,7 +1028,7 @@ private:
                         const int nv = std::min(WN128, rem);
                         push_part(p, e, t0, nv, 2);
                         t0 += nv;
-                    } else if (tiers[1].lim > 0 && rem > 2 * N) {
+                    } else if (tiers[1].lim > 0 && rem >= w64_min_tokens) {
                         const int nv = std::min(WN, rem);
                         push_part(p, e, t0, nv, 1);
                         ++sc.pm_w64_cnt[size_t(p.codec_idx)];

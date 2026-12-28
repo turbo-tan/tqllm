@@ -3,6 +3,7 @@
 #include "host_tier_cpu_exec.hpp"
 #include "nemochonk_decode_rules.hpp"
 #include "nemochonk_plan.hpp"
+#include "nemochonk_plan_chunk_tests.hpp"
 #include "nemochonk_plan_preload_tests.hpp"
 
 #include <cstdio>
@@ -322,9 +323,10 @@ int main() {
         const auto p_cv2_8 = nemochonk_plan_budget(g_cv2, cfg, 32768u, kCap8GiB, -1, /*with_mtp=*/false);
         const auto p_cv2_10 = nemochonk_plan_budget(g_cv2, cfg, 32768u, kCap10GiB, -1, /*with_mtp=*/false);
         check(p_cv2_8.fits && p_cv2_8.chosen_context == 32768u && p_cv2_8.min_slots_per_layer >= 30,
-              "8 GiB plan: TQ_Compact v2 (--no-mtp) fits full 32,768 ctx + 4,352 prefill window with >= 30 slots/layer");
+              "8 GiB plan: TQ_Compact v2 (--no-mtp) fits full 32,768 ctx + 1,024 prefill chunk with >= 30 slots/layer");
         check(p_cv2_10.fits && p_cv2_10.chosen_context == 32768u && p_cv2_10.min_slots_per_layer >= 60,
-              "10 GiB plan: TQ_Compact v2 (--no-mtp) fits full 32,768 ctx + 4,352 prefill window with >= 60 slots/layer");
+              "10 GiB plan: TQ_Compact v2 (--no-mtp) fits full 32,768 ctx + 1,024 prefill chunk with >= 60 slots/layer");
+        nemochonk_plan_test::check_chunk_and_super_budget(g_cv2, cfg, check);
     }
 
     // 7. Auto speculative draft depth policy: disables unguided SuffixCopy under partial VRAM MoE residency.
