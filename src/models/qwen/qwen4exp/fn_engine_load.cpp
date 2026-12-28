@@ -794,14 +794,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                                                volta_small && c.layers > 0 ? int(checkpoint.expert_type(0, 0)) : int(GGML_BF16))
                         : (f.slots >= c.experts ? c.experts : 256);
     auto fill_mtp_pack = [&](bool tiles) {  // every MTP expert into its pinned pack
-        std::vector<std::thread> pool; std::atomic<int> next{0};
-        for (int t = 0; t < 16; ++t) pool.emplace_back([&] {
-            for (int e; (e = next++) < c.experts;) {
-                const auto parts = repack_expert(checkpoint, c.layers, e, tiles); size_t off = 0;
-                for (const auto & p : parts) { std::memcpy(f.mtp_packed + size_t(e) * f.mtp_block + off, p.data(), p.size()); off += p.size(); }
-            }
-        });
-        for (auto & t : pool) t.join();
+        tqllm::fill_expert_prepack(f.mtp_packed, f.mtp_block, c.experts, 16, [&](int e) { return repack_expert(checkpoint, c.layers, e, tiles); });
     };
     if (mtp_loaded) {
         if (const int q = checkpoint.requant_mtp_experts_q8())
@@ -1275,12 +1268,11 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               int tiled = 0, kept = 0;
               for (int l = 0; l <= c.layers; ++l)
                   if (auto * cache = l < c.layers ? f.cache.get() : f.mtp_cache.get()) {
-                      const auto [t, k] = cache->tile_resident_bank(l);
+                      const auto [t, k] = cache->tile_resident_bank(l, l < c.layers ? std::function<void()>{} : [&] { fill_mtp_pack(true); });
                       tiled += t; kept += k;
                   }
               if (tiled) {
                   ck(cudaDeviceSynchronize());
-                  if (f.mtp_cache) fill_mtp_pack(true);  // the MTP bank is reloaded from this pack
                   f.expert_banks_tiled_in_place = true;
                   f.packed.tiled = true; tqllm_cuda::set_tiled_experts(true); run.tile_experts = true;
                   std::fprintf(stderr, "tqllm: resident expert banks tiled in place: %d tiled, %d in a format without tiles, %.1f s\n",

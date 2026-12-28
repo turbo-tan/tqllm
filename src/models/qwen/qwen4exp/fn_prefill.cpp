@@ -607,6 +607,8 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         gemm(mm, x, y, rows, ps, per_expert);
     };
     auto run_pass = [&](const Mat (&m)[3], const Pass & ps) {
+        // sized above for every pass known then; a later bank pass can need more, and it starts on an idle device
+        if (need_mmq && !gpu_resident_pass && !gpu_staged_pass) tqllm_cuda::fit_tile_list(pf_tiles, ps.cap, ps.W);
         const tqllm::A8ExpertRoutes routes{nullptr, pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W,
                                            n, K, ps.W, ps.cap};
         if (fn_moe_a8(m[0], m[1], m[2], base.xr_f32, routes, ff, gate_a8.act, pf_ed->p,
@@ -743,9 +745,6 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         grow(pf_idx, total);
         ck(cudaMemcpyAsync(pf_idx->p, st.idx_host.data(), total * 4, cudaMemcpyHostToDevice, nullptr));
         const Mat m[3] = {cache.bank_mat(layer, 0), cache.bank_mat(layer, 1), cache.bank_mat(layer, 2)};
-        // the tile list was sized for the first pass; the device is idle here (synchronized above)
-        if (const size_t nt = need_mmq ? size_t(tqllm_cuda::mmq_max_tiles(passes[0].cap, passes[0].W)) : 0; pf_tiles && pf_tiles->count < nt)
-            pf_tiles = std::make_unique<Device<int2>>(nt);
         run_pass(m, passes[0]);
     }
     if (temp_bank) { ck(cudaDeviceSynchronize()); cache.release_bank(layer); }

@@ -17,6 +17,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -231,6 +233,44 @@ static bool run_staged_refill_parity_case(int E, int K, int n, int stage_k, int 
     return pass;
 }
 
+// Two bank passes that share one tile list: one row per expert, then 129. The second needs more tiles than the first has.
+static bool run_growing_pass_case(int K, int ROWS) {
+    struct Tiles { int2 * p = nullptr; size_t count; explicit Tiles(size_t n) : count(n) { check(cudaMalloc(&p, n * sizeof(int2))); } ~Tiles() { cudaFree(p); } };
+    constexpr int SLOTS = 2; std::mt19937 rng(7); std::uniform_int_distribution<int> byte(0, 255); std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<char> raw(size_t(SLOTS) * ROWS * (K / 256) * 136); for (auto & b : raw) b = char(byte(rng));
+    for (size_t b = 0; b < raw.size(); b += 136) { const __half d = __float2half(0.0005f); std::memcpy(raw.data() + b, &d, 2); }
+    std::vector<void *> keep;
+    tqllm::Upload up = [&](const void * h, size_t n) { void * q; check(cudaMalloc(&q, n)); check(cudaMemcpy(q, h, n, cudaMemcpyHostToDevice)); keep.push_back(q); return static_cast<const void *>(q); };
+    const tqllm::Mat m = tqllm::weight_format(23)->load(raw, SLOTS * ROWS, K, up, nullptr);
+    std::unique_ptr<Tiles> tiles; bool pass = true, refused = false;
+    for (const int each : {1, 129}) {
+        const int A = SLOTS * each;
+        std::vector<__half> x(size_t(A) * K); for (auto & v : x) v = __float2half(nd(rng));
+        const std::vector<int> counts(SLOTS, each); std::vector<int> groups(static_cast<size_t>(A)); for (int i = 0; i < A; ++i) groups[size_t(i)] = i;
+        __half * dx = upload(x); int * dc = upload(counts), * dg = upload(groups);
+        void * yq; check(cudaMalloc(&yq, tqllm_cuda::mmq_act_bytes(A, K))); tqllm_cuda::mmq_quantize_act(dx, A, K, yq, nullptr);
+        std::vector<uint16_t> got[2];
+        const auto gemm = [&](Tiles & t, std::vector<uint16_t> & out) {
+            __nv_bfloat16 * y; check(cudaMalloc(&y, size_t(A) * ROWS * 2));
+            bool ok = false; std::exception_ptr err;
+            try { ok = tqllm_cuda::mmq_expert_gemm(m.fmt->u4h_id(), static_cast<const uint8_t *>(m.p), m.aux, false, ROWS, K, dc, counts.data(), dg, each, SLOTS, 1, yq, A, y, t.p, int(t.count), nullptr); }
+            catch (...) { err = std::current_exception(); }
+            out.resize(size_t(A) * ROWS); check(cudaMemcpy(out.data(), y, out.size() * 2, cudaMemcpyDeviceToHost)); cudaFree(y);
+            if (err) std::rethrow_exception(err);
+            return ok;
+        };
+        if (tiles) try { (void) gemm(*tiles, got[0]); } catch (const std::runtime_error &) { refused = true; }  // the first pass's list
+        tqllm_cuda::fit_tile_list(tiles, each, SLOTS);
+        Tiles roomy(4096);
+        pass = gemm(*tiles, got[0]) && gemm(roomy, got[1]) && got[0] == got[1] && pass;
+        cudaFree(dx), cudaFree(dc), cudaFree(dg), cudaFree(yq);
+    }
+    for (void * q : keep) cudaFree(q);
+    pass = pass && refused;
+    std::printf("IQ4_XS growing pass K %d rows %d: first list refused=%d: %s\n", K, ROWS, int(refused), pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 int main() {
     tqllm::skip_test_without_mma("mmq_iq4xs_experts");
     bool pass = run_case(2560, 640, 3, 200);         // small
@@ -244,6 +284,7 @@ int main() {
     pass = run_staged_refill_parity_case(256, 10, 512, 48, 192, 3, false) && pass;
     pass = run_staged_refill_parity_case(256, 10, 512, 48, 128, 17, true) && pass;
     pass = run_staged_refill_parity_case(256, 10, 120, 48, 96, 29, false) && pass;
+    pass = run_growing_pass_case(2560, 640) && pass;
     std::printf(pass ? "MMQ_IQ4XS PASS\n" : "MMQ_IQ4XS FAIL\n");
     return pass ? 0 : 1;
 }

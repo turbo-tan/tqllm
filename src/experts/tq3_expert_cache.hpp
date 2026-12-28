@@ -108,9 +108,10 @@ public:
     // Opt in for 16-row x 4-block lane-contiguous tiled bank layout on loader/GPU-repack paths.
     void set_tiled_experts(bool enabled);
     // Rearranges the bank of `layer`, which has a slot for every expert, into tiles in place. From then on every load of this
-    // cache writes tiles too, so a bank that a long prompt borrowed comes back as the kernels read it; a prepacked source
-    // must hold tiles from then on. Returns the projections that were tiled and those in a format without tiles.
-    std::pair<int, int> tile_resident_bank(int layer);
+    // cache writes tiles too, so a bank that a long prompt borrowed comes back as the kernels read it. A layer with a
+    // prepacked source needs `retile_source`, which rewrites that source as tiles (called on an idle device); without it this
+    // throws. Returns the projections that were tiled and those in a format without tiles.
+    std::pair<int, int> tile_resident_bank(int layer, const std::function<void()> & retile_source = {});
     // Opt in for dual-timescale scan-resistant victim policy (ARC-Heat, expert_heat_policy.hpp).
     void set_adaptive_heat(bool enabled);
     // Padded slots (GgufTensor::slot_bytes): `layouts` names what each expert of the projection stores. The bank and
