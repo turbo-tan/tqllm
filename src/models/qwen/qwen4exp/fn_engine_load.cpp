@@ -1020,6 +1020,32 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           std::fprintf(stderr, "tqllm: one sequence holds %.0f MB fixed state + %.0f MB probe K/V (slot context %d)\n",
                        f.seq_fixed / 1048576.0, probe_kv / 1048576.0, kv_capacity_full);
       }
+      // Check MTP bank drop after final KV selection and bank sizing so borderline cards never drop MTP if banks spill.
+      // Explicit manifest mtp= keeps MTP loaded; TQFN_KEEP_MTP_WITH_DFLASH parses "0"/"" as false via env_bool.
+      const bool keep_mtp_with_dflash = tqllm::env_bool("TQFN_KEEP_MTP_WITH_DFLASH", false);
+      auto maybe_drop_mtp = [&] {
+          int min_final_slots = f.slots;
+          if (run.split) DecodeModel::split_min(*run.split, &min_final_slots);
+          int drop = tqllm::flashnext::should_drop_mtp_for_dflash(
+              bool(f.mtp_cache), bool(f.drafter), !f.mtp.empty(),
+              int(slots_.size()), min_final_slots, c.experts,
+              volta_small, options.has_mmproj, tqllm::has_mma_m16n8(),
+              keep_mtp_with_dflash, run.self_spec) ? 1 : 0;
+          if (run.split) DecodeModel::split_min(*run.split, &drop);
+          if (!drop) {
+              if (options.draft_keep_mtp && f.mtp_cache && f.drafter)
+                  std::fprintf(stderr, "tqllm: --drafter auto: keeping MTP head for sampled requests (DFlash2 for greedy)\n");
+              return;
+          }
+          if (warm.miss_stream && f.mtp_cache) f.mtp_cache->release_miss_stream(warm.miss_stream);
+          warm.mtp_experts = nullptr;
+          f.mtp_cache.reset();
+          if (f.mtp_packed) { ck(cudaFreeHost(f.mtp_packed)); f.mtp_packed = nullptr; }
+          ck(cudaDeviceSynchronize());
+          ck(tqllm::trim_device_pool());
+          std::fprintf(stderr, "tqllm: --drafter auto: full-resident GPU (%d/%d experts) uses coupled DFlash2 for greedy and sampled requests (MTP bank dropped)\n",
+                       min_final_slots, c.experts);
+      };
       if (f.slots_auto) {  // slots=auto: every other buffer is in place; the banks get what the context does not keep
           // --split layer: only this rank's layers hold banks, so a slot costs half as much and each layer gets about twice the slots
           std::vector<tqllm::LayerBankBytes> bank_bytes; size_t per = 0;
@@ -1082,6 +1108,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               ? tqllm::flashnext::dflash_bank_keep_bytes(need, keep_dfl_base, f.arena_decode, f.drafter->device_bytes(), run.small_card)
               : need;
           size_banks(bank_keep);
+          maybe_drop_mtp();
           if (multi_dfl) {
               const int min_slots = tqllm::flashnext::dflash_multi_verify_slots(int(slots_.size()), c.topk, f.slots >= c.experts);
               const bool np_ok = nslots <= tqllm::flashnext::np_max(false, f.slots, c.experts);
@@ -1195,6 +1222,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               f.cache->set_layer_tiers(floor, tier_keep);  // small cards: the refill's keep
               std::fprintf(stderr, "tqllm: expert slots: %d per layer (%d with a full context's state kept; a long prompt's layers share what is free)\n", f.slots, tier_a);
           }
+      } else {
+          maybe_drop_mtp();
       }
       if (f.drafter && options.has_mmproj && run.head_here())
           std::fprintf(stderr, "tqllm: image requests are refused while DFlash2 drafts; leave the drafter out to use images\n");
