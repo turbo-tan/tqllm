@@ -86,14 +86,15 @@ inline void copy_if(Json & out, const Json & in, const char * from, const char *
     if (const auto * v = field(in, from)) out.obj.emplace_back(to, *v);
 }
 
-// Codex / OpenAI efforts onto the server's (low, medium, xhigh; minimal / none = no thinking)
+// Codex / OpenAI efforts onto the server's (low, medium, high, xhigh; minimal / none = no thinking)
 inline void put_effort(Json & out, const std::string & effort) {
     if (effort.empty()) return;
     if (effort == "minimal" || effort == "none") {
         out.obj.emplace_back("chat_template_kwargs", O({{"enable_thinking", B(false)}}));
         return;
     }
-    out.obj.emplace_back("reasoning_effort", S(effort == "low" ? "low" : effort == "medium" ? "medium" : "xhigh"));
+    out.obj.emplace_back("reasoning_effort",
+                         S(effort == "low" || effort == "medium" || effort == "high" ? effort : "xhigh"));
 }
 
 } // namespace adapt

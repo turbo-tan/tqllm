@@ -203,12 +203,12 @@ int main() {
         check(join(ids) == "2 0 1 3 ", "model_chat_renderer: BOS / EOS ids in the encoded chat prompt: " + join(ids));
         std::remove(bpath.c_str());
     }
-    {   // Qwen4 default reasoning effort token-ID parity (#292): a plain request must render
-        // "Reasoning effort is set to high." (1 token: " high") instead of "xhigh" (2 tokens: " x" + "high", +1 token).
+    {   // Qwen4 default reasoning effort token-ID parity (#292): pre="qwen4" (ignore_merges=true) resolves
+        // " high" as 1 whole-piece token without BPE merges, whereas "xhigh" splits into 2 tokens (" x" + "high", +1 token).
         GgufWriter q4;
         q4.kv_str("general.architecture", "qwen35");
         q4.kv_str("tokenizer.ggml.model", "gpt2");
-        q4.kv_str("tokenizer.ggml.pre", "qwen35");
+        q4.kv_str("tokenizer.ggml.pre", "qwen4");
         const std::vector<std::string> q4_toks = {
             // 0..17: base GPT-2 byte pieces
             "R", "e", "a", "s", "o", "n", "i", "g", "f", "t", "h", "x", "H", ".", "u", "r", "y", "m",
@@ -216,7 +216,7 @@ int main() {
             "\xc4\xa0", "\xc4\x8a",
             // 20..22: control tokens
             "<|im_start|>", "<|im_end|>", "<think>",
-            // 23..68: intermediate and merged word tokens (61="U+0120+x", 64="high", 68="U+0120+high")
+            // 23..65: word pieces (61="U+0120+x", 64="high", 65="U+0120+high" with no merges for " high")
             "sy", "sys", "syst", "syste", "system",
             "us", "use", "user",
             "as", "ass", "assi", "assis", "assist", "assista", "assistan", "assistant",
@@ -227,7 +227,7 @@ int main() {
             "\xc4\xa0" "t", "\xc4\xa0" "to",
             "\xc4\xa0" "x",
             "hi", "hig", "high",
-            "\xc4\xa0" "h", "\xc4\xa0" "hi", "\xc4\xa0" "hig", "\xc4\xa0" "high"
+            "\xc4\xa0" "high"
         };
         std::vector<int32_t> q4_types(q4_toks.size(), 1);
         q4_types[20] = q4_types[21] = q4_types[22] = 3;
@@ -242,7 +242,6 @@ int main() {
             "\xc4\xa0 s", "\xc4\xa0" "s e", "\xc4\xa0" "se t",
             "\xc4\xa0 t", "\xc4\xa0" "t o",
             "\xc4\xa0 x",
-            "\xc4\xa0 h", "\xc4\xa0" "h i", "\xc4\xa0" "hi g", "\xc4\xa0" "hig h",
             "h i", "hi g", "hig h"
         };
         q4.kv_strs("tokenizer.ggml.tokens", q4_toks);

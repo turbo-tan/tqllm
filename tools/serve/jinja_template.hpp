@@ -4,6 +4,7 @@
 // like llama.cpp --jinja, and is the reference the native renderer is tested against.
 #include "nlohmann/json.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <string>
@@ -22,31 +23,202 @@ struct TemplateEffortInfo {
     std::string default_effort = "xhigh";
 };
 
+namespace detail {
+
+inline bool is_ident_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+inline bool is_ws(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+inline size_t skip_ws(std::string_view s, size_t i) {
+    while (i < s.size() && is_ws(s[i])) ++i;
+    return i;
+}
+
+inline bool contains_ident(std::string_view s, std::string_view ident) {
+    for (size_t pos = 0; (pos = s.find(ident, pos)) != std::string_view::npos; pos += ident.size()) {
+        const bool left_ok = pos == 0 || !is_ident_char(s[pos - 1]);
+        const bool right_ok = pos + ident.size() == s.size() || !is_ident_char(s[pos + ident.size()]);
+        if (left_ok && right_ok) return true;
+    }
+    return false;
+}
+
+inline bool has_quoted_literal(std::string_view s, std::string_view lit) {
+    for (char q : {'\'', '"'}) {
+        for (size_t pos = 0; (pos = s.find(lit, pos)) != std::string_view::npos; pos += lit.size()) {
+            if (pos > 0 && s[pos - 1] == q && pos + lit.size() < s.size() && s[pos + lit.size()] == q) return true;
+        }
+    }
+    return false;
+}
+
+inline bool has_filter_default(std::string_view s, std::string_view val) {
+    static constexpr std::string_view kDef = "default";
+    for (size_t pos = 0; (pos = s.find(kDef, pos)) != std::string_view::npos; pos += kDef.size()) {
+        if (pos > 0 && is_ident_char(s[pos - 1])) continue;
+        size_t i = pos + kDef.size();
+        if (i < s.size() && is_ident_char(s[i])) continue;
+        i = skip_ws(s, i);
+        if (i >= s.size() || s[i] != '(') continue;
+        i = skip_ws(s, i + 1);
+        if (i >= s.size() || (s[i] != '\'' && s[i] != '"')) continue;
+        const char q = s[i++];
+        if (i + val.size() >= s.size() || s.substr(i, val.size()) != val) continue;
+        i += val.size();
+        if (s[i++] != q) continue;
+        i = skip_ws(s, i);
+        if (i < s.size() && (s[i] == ',' || s[i] == ')')) return true;
+    }
+    return false;
+}
+
+inline bool has_else_literal(std::string_view s, std::string_view val) {
+    static constexpr std::string_view kElse = "else";
+    for (size_t pos = 0; (pos = s.find(kElse, pos)) != std::string_view::npos; pos += kElse.size()) {
+        if (pos > 0 && is_ident_char(s[pos - 1])) continue;
+        size_t i = pos + kElse.size();
+        if (i >= s.size() || is_ident_char(s[i]) || !is_ws(s[i])) continue;
+        i = skip_ws(s, i);
+        if (i >= s.size() || (s[i] != '\'' && s[i] != '"')) continue;
+        const char q = s[i++];
+        if (i + val.size() >= s.size() || s.substr(i, val.size()) != val) continue;
+        if (s[i + val.size()] == q) return true;
+    }
+    return false;
+}
+
+inline std::vector<std::string_view> extract_jinja_tags(std::string_view src) {
+    std::vector<std::string_view> tags;
+    for (size_t i = 0; i + 1 < src.size();) {
+        if (src[i] == '{' && (src[i + 1] == '%' || src[i + 1] == '{' || src[i + 1] == '#')) {
+            const char kind = src[i + 1];
+            const char close0 = kind == '{' ? '}' : kind;
+            if (kind == '#') {
+                const size_t end = src.find("#}", i + 2);
+                i = end == std::string_view::npos ? src.size() : end + 2;
+                continue;
+            }
+            size_t j = i + 2;
+            char quote = 0;
+            while (j + 1 < src.size()) {
+                const char c = src[j];
+                if (quote) {
+                    if (c == '\\' && j + 1 < src.size()) { j += 2; continue; }
+                    if (c == quote) quote = 0;
+                    ++j;
+                } else if (c == '\'' || c == '"') {
+                    quote = c;
+                    ++j;
+                } else if (c == close0 && src[j + 1] == '}') {
+                    break;
+                } else {
+                    ++j;
+                }
+            }
+            if (j + 1 < src.size()) {
+                tags.push_back(src.substr(i + 2, j - (i + 2)));
+                i = j + 2;
+            } else {
+                tags.push_back(src.substr(i + 2));
+                break;
+            }
+        } else {
+            ++i;
+        }
+    }
+    if (tags.empty() && !src.empty()) tags.push_back(src);
+    return tags;
+}
+
+inline std::string_view assigned_set_ident(std::string_view tag) {
+    size_t i = skip_ws(tag, 0);
+    if (i < tag.size() && (tag[i] == '-' || tag[i] == '+')) i = skip_ws(tag, i + 1);
+    if (tag.substr(i, 3) != "set" || i + 3 >= tag.size() || !is_ws(tag[i + 3])) return {};
+    i = skip_ws(tag, i + 3);
+    const size_t beg = i;
+    while (i < tag.size() && is_ident_char(tag[i])) ++i;
+    if (i == beg) return {};
+    const size_t eq = skip_ws(tag, i);
+    if (eq >= tag.size() || tag[eq] != '=') return {};
+    return tag.substr(beg, i - beg);
+}
+
+}  // namespace detail
+
 inline TemplateEffortInfo detect_template_effort(std::string_view src) {
     TemplateEffortInfo info;
-    info.has_effort = src.find("reasoning_effort") != std::string_view::npos;
+    const auto tags = detail::extract_jinja_tags(src);
+    for (const auto tag : tags) {
+        if (detail::contains_ident(tag, "reasoning_effort")) {
+            info.has_effort = true;
+            break;
+        }
+    }
     if (!info.has_effort) return info;
-    const bool mentions_xhigh = src.find("xhigh") != std::string_view::npos;
-    info.has_high = src.find("'high'") != std::string_view::npos || src.find("\"high\"") != std::string_view::npos;
-    info.has_medium = src.find("'medium'") != std::string_view::npos || src.find("\"medium\"") != std::string_view::npos;
+
+    std::vector<std::string_view> effort_vars = {"reasoning_effort", "effort_map", "reasoning_effort_map"};
+    std::vector<std::string_view> effort_tags;
+    for (const auto tag : tags) {
+        bool related = false;
+        for (const auto v : effort_vars) {
+            if (detail::contains_ident(tag, v)) { related = true; break; }
+        }
+        if (!related) continue;
+        effort_tags.push_back(tag);
+        if (const auto lhs = detail::assigned_set_ident(tag); !lhs.empty()) {
+            if (std::find(effort_vars.begin(), effort_vars.end(), lhs) == effort_vars.end()) {
+                effort_vars.push_back(lhs);
+            }
+        }
+    }
+
+    bool mentions_xhigh = false;
+    bool has_low = false;
+    bool has_max_lit = false;
+    bool has_effort_map_max = false;
+    bool has_else_max_raw = false;
+    bool has_default_max_raw = false;
+    bool has_else_high = false;
+    bool has_default_high = false;
+    bool has_else_xhigh = false;
+    bool has_default_xhigh = false;
+
+    for (const auto tag : effort_tags) {
+        if (detail::has_quoted_literal(tag, "xhigh")) mentions_xhigh = true;
+        if (detail::has_quoted_literal(tag, "high")) info.has_high = true;
+        if (detail::has_quoted_literal(tag, "medium")) info.has_medium = true;
+        if (detail::has_quoted_literal(tag, "low")) has_low = true;
+        if (detail::has_quoted_literal(tag, "max")) {
+            has_max_lit = true;
+            if (detail::contains_ident(tag, "effort_map") || detail::contains_ident(tag, "reasoning_effort_map")) {
+                has_effort_map_max = true;
+            }
+        }
+        if (detail::has_else_literal(tag, "max")) has_else_max_raw = true;
+        if (detail::has_filter_default(tag, "max")) has_default_max_raw = true;
+        if (detail::has_else_literal(tag, "high")) has_else_high = true;
+        if (detail::has_filter_default(tag, "high")) has_default_high = true;
+        if (detail::has_else_literal(tag, "xhigh")) has_else_xhigh = true;
+        if (detail::has_filter_default(tag, "xhigh")) has_default_xhigh = true;
+    }
+
     // Detect explicit effort-level "max" declarations (DS41-1214 effort_map or GLM-5.3 `else 'max'`)
     // without falsely matching unrelated `"max"` strings in xhigh-based templates (e.g. Qwen).
-    const bool has_effort_map_max = src.find("effort_map") != std::string_view::npos &&
-                                    (src.find("\"max\"") != std::string_view::npos || src.find("'max'") != std::string_view::npos);
-    const bool has_else_max = !mentions_xhigh &&
-                              (src.find("else 'max'") != std::string_view::npos || src.find("else \"max\"") != std::string_view::npos);
-    const bool has_list_max = !mentions_xhigh &&
-                              (src.find("'low'") != std::string_view::npos || src.find("\"low\"") != std::string_view::npos) &&
-                              info.has_high &&
-                              (src.find("'max'") != std::string_view::npos || src.find("\"max\"") != std::string_view::npos);
-    info.has_max = has_effort_map_max || has_else_max || has_list_max;
-    const bool has_else_high = src.find("else 'high'") != std::string_view::npos || src.find("else \"high\"") != std::string_view::npos;
-    const bool mentions_else_xhigh = src.find("else 'xhigh'") != std::string_view::npos || src.find("else \"xhigh\"") != std::string_view::npos;
-    const bool mentions_default_xhigh = src.find("default('xhigh'") != std::string_view::npos || src.find("default(\"xhigh\"") != std::string_view::npos;
+    const bool has_else_max = !mentions_xhigh && has_else_max_raw;
+    const bool has_default_max = !mentions_xhigh && has_default_max_raw;
+    const bool has_list_max = !mentions_xhigh && has_low && info.has_high && has_max_lit;
+    info.has_max = has_effort_map_max || has_else_max || has_default_max || has_list_max;
+
+    const bool defaults_to_xhigh = has_else_xhigh || has_default_xhigh;
+    const bool defaults_to_high = has_else_high || has_default_high;
+    const bool defaults_to_max = has_else_max || has_default_max;
+
     if (!mentions_xhigh || has_effort_map_max) {
         info.verbatim = true;
-        info.default_effort = has_else_max ? "max" : "high";
-    } else if (has_else_high || (info.has_high && !mentions_else_xhigh && !mentions_default_xhigh)) {
+        info.default_effort = defaults_to_max ? "max" : defaults_to_xhigh ? "xhigh" : "high";
+    } else if (!defaults_to_xhigh && (defaults_to_high || info.has_high)) {
         info.default_effort = "high";
     }
     return info;
