@@ -6,6 +6,7 @@
 #include "serve/http.hpp"
 #include "serve/server_lease.hpp"
 #include "src/models/muse/glimmer/muse_continuation.hpp"
+#include "tools/serve/api_adapters.hpp"
 #include "tools/serve/session.hpp"
 
 #include <cassert>
@@ -276,8 +277,29 @@ void test_jinja_reasoning_effort() {
     check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"reasoning_effort":"low"}})",
                      "medium") == "low",
           "jinja: chat_template_kwargs effort overrides the server default");
-    check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"high"})", "medium") == "xhigh",
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"high"})", "medium") == "xhigh",
           "jinja: high maps to xhigh for the template");
+    {   // /v1/responses -> parse_request preserves "high" when effort_has_high=true and maps to "xhigh" when false.
+        std::string adapt_err;
+        const std::string chat_body = tqserve::responses_to_chat(
+            R"({"input":"Hi","reasoning":{"effort":"high"}})", adapt_err);
+        check(adapt_err.empty(), "responses_to_chat parses high effort: " + adapt_err);
+        auto & so = tqserve::serve_options();
+        const bool saved_hh = so.effort_has_high;
+        so.effort_has_high = false;
+        const std::string seen_no_high = effort_for(chat_body, "xhigh");
+        check(seen_no_high == "xhigh",
+              "responses_to_chat -> parse_request: high maps to xhigh when effort_has_high=false (got '" + seen_no_high + "')");
+        so.effort_has_high = true;
+        const std::string seen_high = effort_for(chat_body, "high");
+        check(seen_high == "high",
+              "responses_to_chat -> parse_request: high stays high when effort_has_high=true (got '" + seen_high + "')");
+        const auto bad_req = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"bogus"})", 512, "", true, true, "high", &stub);
+        check(!bad_req.ok && bad_req.error == "reasoning_effort must be low, high or xhigh",
+              "effort_has_high validation error names low, high or xhigh (got '" + bad_req.error + "')");
+        so.effort_has_high = saved_hh;
+    }
     // a request's "medium" is the default level and is left to the template's default: Qwen4's template accepts only
     // xhigh / high / low / off and raised "Unexpected reasoning effort medium" when tqChat sent it in chat_template_kwargs
     // (the kwargs were copied to the template as they came, so the skip below never applied to them)
@@ -386,6 +408,33 @@ void test_jinja_reasoning_effort() {
         check(ds.tool_calls.size() == 1 && ds.tool_calls[0].name == "write",
               "verbatim_effort: DSML tool calls still parsed");
         so.verbatim_effort = ve;
+    }
+    {  // Qwen4 effort_has_high: preserves "high" (default and explicit) while still mapping "medium" -> <unset> and
+       // "max" -> "xhigh" (and keeping verbatim=false).
+        auto & so = tqserve::serve_options();
+        const bool saved_hh = so.effort_has_high;
+        so.effort_has_high = true;
+        check(effort_for(plain, "high") == "high", "effort_has_high: default high stays high");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"high"})", "high") == "high",
+              "effort_has_high: explicit high stays high");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"reasoning_effort":"high"}})",
+                         "high") == "high",
+              "effort_has_high: kwargs high stays high");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"medium"})", "high") == "<unset>",
+              "effort_has_high: top-level medium still maps away");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"enable_thinking":true,"reasoning_effort":"medium"}})",
+                         "high") == "<unset>",
+              "effort_has_high: kwargs medium still maps away");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"xhigh"})", "high") == "xhigh",
+              "effort_has_high: xhigh stays xhigh");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"max"})", "high") == "xhigh",
+              "effort_has_high: max maps to xhigh");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"low"})", "high") == "low",
+              "effort_has_high: low stays low");
+        check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"enable_thinking":false}})",
+                         "high") == "<unset>",
+              "effort_has_high: thinking off omits reasoning_effort");
+        so.effort_has_high = saved_hh;
     }
     {  // effort_no_off: templates that handle off via enable_thinking=false and reject reasoning_effort="off"
         auto & so = tqserve::serve_options();
@@ -932,19 +981,84 @@ void test_jinja_literal_specials() {
 
         const auto glm = tqserve::detect_template_effort(
             "{% set reasoning_effort = reasoning_effort if reasoning_effort in ['low', 'high'] else 'max' %}");
-        check(glm.verbatim && glm.has_max && glm.default_effort == "max",
+        check(glm.verbatim && glm.has_max && glm.has_high && !glm.has_medium && glm.default_effort == "max",
               "detect_template_effort: GLM-5.3 else 'max' keeps default_effort='max'");
 
         const auto ds1017 = tqserve::detect_template_effort(
             "{% if reasoning_effort in ['low', 'medium', 'high'] %}{% endif %}");
-        check(ds1017.verbatim && !ds1017.has_max && ds1017.default_effort == "high",
+        check(ds1017.verbatim && !ds1017.has_max && ds1017.has_high && ds1017.has_medium && ds1017.default_effort == "high",
               "detect_template_effort: DS41-1017 keeps verbatim=true, has_max=false, default='high'");
 
         const auto ds1214 = tqserve::detect_template_effort(
             "{%- set effort_map = {'none': 0, 'minimal': 10, 'low': 30, 'medium': 60, 'high': 80, 'max': 100} -%}\n"
             "{%- set effort_val = reasoning_effort if reasoning_effort is defined else 'high' -%}");
-        check(ds1214.verbatim && ds1214.has_max && ds1214.default_effort == "high",
+        check(ds1214.verbatim && ds1214.has_max && ds1214.has_high && ds1214.has_medium && ds1214.default_effort == "high",
               "detect_template_effort: DS41-1214 effort_map detects has_max=true with default='high'");
+
+        const auto inkling = tqserve::detect_template_effort(
+            "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"xhigh\": 0.99, \"max\": 0.99} -%}\n"
+            "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}");
+        check(inkling.verbatim && inkling.has_max && inkling.has_high && inkling.has_medium && inkling.default_effort == "high",
+              "detect_template_effort: Inkling-2 keeps verbatim=true, has_max=true, default_effort='high'");
+
+        // Qwen4 supports ('xhigh', 'high', 'low', 'off') and defaults to 'high' (must NOT map to xhigh, while still
+        // keeping verbatim=false so 'medium' is normalized away).
+        const auto qwen4 = tqserve::detect_template_effort(
+            "{%- set reasoning_effort = reasoning_effort | default(none) -%}\n"
+            "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\n"
+            "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '.') -}}\n"
+            "{%- endif -%}\n"
+            "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}");
+        check(!qwen4.verbatim && !qwen4.has_max && qwen4.has_high && !qwen4.has_medium && qwen4.default_effort == "high",
+              "detect_template_effort: Qwen4 keeps verbatim=false, has_high=true, has_medium=false, default_effort='high' (got '" + qwen4.default_effort + "')");
+
+        // Qwen3.8 only supports ('xhigh', 'medium', 'low') and defaults to 'xhigh'.
+        const auto qwen38 = tqserve::detect_template_effort(
+            "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}\n"
+            "{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}{% endif %}");
+        check(!qwen38.verbatim && !qwen38.has_max && !qwen38.has_high && qwen38.has_medium && qwen38.default_effort == "xhigh",
+              "detect_template_effort: Qwen3.8 preserves has_high=false, has_medium=true, default_effort='xhigh'");
+
+        // Muse Glimmer 1.5 lists 'high' in reasoning_effort_map but defaults to 'xhigh' via default('xhigh', true).
+        const auto muse = tqserve::detect_template_effort(
+            "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}\n"
+            "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}");
+        check(!muse.verbatim && !muse.has_max && muse.has_high && muse.has_medium && muse.default_effort == "xhigh",
+              "detect_template_effort: Muse Glimmer preserves has_high=true, has_medium=true, default_effort='xhigh'");
+
+        // Qwen3.8-style template with an unrelated 'high' literal (e.g. multimodal image detail) and whitespace
+        // default( 'xhigh' ) must keep has_high=false and default_effort='xhigh'.
+        const auto qwen38_img = tqserve::detect_template_effort(
+            "{%- if item.detail == 'high' or item.detail == \"high\" -%}<|img_hi|>{%- endif -%}\n"
+            "{%- set q = item.q if item.q is defined else 'high' -%}\n"
+            "{%- set resolved_reasoning_effort = reasoning_effort | default( 'xhigh' ) -%}\n"
+            "{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') -%}{%- endif -%}");
+        check(!qwen38_img.verbatim && !qwen38_img.has_max && !qwen38_img.has_high && qwen38_img.has_medium &&
+              qwen38_img.default_effort == "xhigh",
+              "detect_template_effort: unrelated 'high' literal and whitespace default( 'xhigh' ) keep has_high=false, default='xhigh' (has_high=" +
+                  std::string(qwen38_img.has_high ? "true" : "false") + ", default='" + qwen38_img.default_effort + "')");
+
+        // Precedence check: default( 'xhigh' ) / else 'xhigh' wins over any 'high' branch (no has_else_high || inversion).
+        const auto xhigh_wins = tqserve::detect_template_effort(
+            "{%- set eff = reasoning_effort | default( 'xhigh' , true ) -%}\n"
+            "{%- set fallback = 'low' if eff == 'low' else 'high' -%}");
+        check(!xhigh_wins.verbatim && xhigh_wins.default_effort == "xhigh",
+              "detect_template_effort: default( 'xhigh' ) wins over else 'high' (got '" + xhigh_wins.default_effort + "')");
+
+        // Startup + monitor effort resolution: !has_medium + --reasoning-effort medium must normalize mon_effort
+        // into the advertised level set (Qwen4 -> 'high', GLM-5.3 -> 'max') instead of falling back to 'low'.
+        {
+            tqserve::ServeOptions opts;
+            const auto q4_se = tqserve::resolve_startup_effort(opts, qwen4, "{}", true, "medium", true, true, true);
+            check(q4_se.efforts == std::vector<std::string>({"low", "high", "xhigh"}) && q4_se.mon_effort == "high",
+                  "startup effort: Qwen4 with --reasoning-effort medium sets mon_effort='high' (got '" + q4_se.mon_effort + "')");
+        }
+        {
+            tqserve::ServeOptions opts;
+            const auto glm_se = tqserve::resolve_startup_effort(opts, glm, "{}", true, "medium", true, true, true);
+            check(glm_se.efforts == std::vector<std::string>({"low", "high", "max"}) && glm_se.mon_effort == "max",
+                  "startup effort: GLM-5.3 with --reasoning-effort medium sets mon_effort='max' (got '" + glm_se.mon_effort + "')");
+        }
     }
 }
 

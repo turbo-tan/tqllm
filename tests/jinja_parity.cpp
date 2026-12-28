@@ -438,6 +438,141 @@ int main(int argc, char ** argv) {
         std::cout << "chat renderer keeps the template's bos_token: " << (ok ? "yes" : "NO (" + viaparse.prompt_text + ")") << "\n";
         bad += !ok;
     }
+    {  // Qwen4 default effort regression (#292): Qwen4 template defaults to 'high' (not 'xhigh'), preserves explicit
+       // 'high', and still maps 'medium' away so Qwen4 falls back to 'high' without raising.
+        struct ServeOptionsGuard {
+            tqserve::ServeOptions & ref;
+            tqserve::ServeOptions saved;
+            explicit ServeOptionsGuard(tqserve::ServeOptions & r) : ref(r), saved(r) {}
+            ~ServeOptionsGuard() { ref = saved; }
+        };
+        auto & so = tqserve::serve_options();
+        ServeOptionsGuard so_guard(so);
+        const auto saved_opts = so;
+
+        const std::string q4_src =
+            "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+            "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+            "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}"
+            "{%- endif -%}"
+            "{%- if enable_thinking is defined and not enable_thinking -%}"
+            "{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}"
+            "{{- raise_exception('Conflicting thinking settings') -}}"
+            "{%- endif -%}{%- set effort = 'off' -%}"
+            "{%- else -%}"
+            "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+            "{%- endif -%}"
+            "{{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}"
+            "{%- for m in messages -%}{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' -}}{%- endfor -%}"
+            "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- if effort == 'off' -%}{{- '<think>\\n\\n</think>\\n\\n' -}}{%- else -%}{{- '<think>\\n' -}}{%- endif -%}{%- endif -%}";
+        const auto te = tqserve::detect_template_effort(q4_src);
+        auto q4_tpl = std::make_shared<const tqserve::JinjaTemplate>(q4_src);
+        tqserve::PromptRenderer q4_r = tqserve::chat_parts_renderer(q4_tpl, "", "");
+        so = saved_opts;
+        so.effort_has_high = te.has_high;
+        const auto r_def = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}]})", 512, "", true, true,
+                                                  te.default_effort, &q4_r, nullptr);
+        const auto r_hi = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"high"})",
+                                                 512, "", true, true, te.default_effort, &q4_r, nullptr);
+        const auto r_med = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"medium"})",
+                                                  512, "", true, true, te.default_effort, &q4_r, nullptr);
+        const auto r_xhi = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"xhigh"})",
+                                                  512, "", true, true, te.default_effort, &q4_r, nullptr);
+        const auto r_off = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"enable_thinking":false}})",
+            512, "", true, true, te.default_effort, &q4_r, nullptr);
+        const bool q4_ok =
+            te.default_effort == "high" && te.has_high && !te.has_medium && !te.verbatim &&
+            r_def.ok && r_def.prompt_text.find("Reasoning effort is set to high.") != std::string::npos &&
+            r_hi.ok && r_hi.prompt_text.find("Reasoning effort is set to high.") != std::string::npos &&
+            r_med.ok && r_med.prompt_text.find("Reasoning effort is set to high.") != std::string::npos &&
+            r_xhi.ok && r_xhi.prompt_text.find("Reasoning effort is set to xhigh.") != std::string::npos &&
+            r_off.ok && r_off.prompt_text.find("Reasoning effort is set to off.") != std::string::npos;
+        std::cout << "Qwen4 default reasoning_effort high (not xhigh): " << (q4_ok ? "ok" : "FAIL") << "\n";
+        if (!q4_ok) {
+            std::cout << "  te.default_effort=" << te.default_effort << " def_ok=" << r_def.ok
+                      << " hi_ok=" << r_hi.ok << " def_has_high="
+                      << (r_def.prompt_text.find("Reasoning effort is set to high.") != std::string::npos)
+                      << " hi_has_high="
+                      << (r_hi.prompt_text.find("Reasoning effort is set to high.") != std::string::npos) << "\n";
+        }
+        bad += !q4_ok;
+
+        // Cross-template regression: Qwen3.8, Muse Glimmer, Inkling-2, DeepSeek-V4.1, GLM-5.3 keep their defaults.
+        so = saved_opts;
+        const std::string q38_src = slurp(tpl_path);
+        const auto q38_te = tqserve::detect_template_effort(q38_src);
+        bool q38_ok = true;
+        if (q38_te.has_effort && !q38_te.has_high && q38_te.has_medium && q38_te.default_effort == "xhigh") {
+            tqserve::PromptRenderer q38_r = tqserve::chat_parts_renderer(std::make_shared<const tqserve::JinjaTemplate>(q38_src), "", "");
+            const auto q38_def = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}]})", 512, "", true, true,
+                                                        q38_te.default_effort, &q38_r, nullptr);
+            const auto q38_hi = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"high"})",
+                                                       512, "", true, true, q38_te.default_effort, &q38_r, nullptr);
+            q38_ok = q38_def.ok && q38_def.prompt_text.find("Reasoning effort is set to xhigh.") != std::string::npos &&
+                     q38_hi.ok && q38_hi.prompt_text.find("Reasoning effort is set to xhigh.") != std::string::npos;
+        }
+
+        const std::string muse_src =
+            "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}"
+            "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+            "{{- 'Reasoning strength: ' ~ reasoning_effort_map[reasoning_effort] ~ '.' -}}";
+        const auto muse_te = tqserve::detect_template_effort(muse_src);
+        tqserve::PromptRenderer muse_r = tqserve::chat_parts_renderer(std::make_shared<const tqserve::JinjaTemplate>(muse_src), "", "");
+        so = saved_opts;
+        so.verbatim_effort = true;
+        const auto muse_def = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}]})", 512, "", true, true,
+                                                     muse_te.default_effort, &muse_r, nullptr);
+        const bool muse_ok = muse_te.has_high && muse_te.has_medium && !muse_te.verbatim && muse_te.default_effort == "xhigh" &&
+                             muse_def.ok && muse_def.prompt_text == "Reasoning strength: 512.";
+
+        const std::string ink_src =
+            "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"xhigh\": 0.99, \"max\": 0.99} -%}"
+            "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}"
+            "{{- 'Thinking effort level: ' ~ (effort_map[eff] if eff is string else eff) -}}";
+        const auto ink_te = tqserve::detect_template_effort(ink_src);
+        tqserve::PromptRenderer ink_r = tqserve::chat_parts_renderer(std::make_shared<const tqserve::JinjaTemplate>(ink_src), "", "");
+        so = saved_opts;
+        so.keep_high = true;
+        const auto ink_def = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}]})", 512, "", true, true,
+                                                    ink_te.default_effort, &ink_r, nullptr);
+        const bool ink_ok = ink_te.verbatim && ink_te.has_max && ink_te.default_effort == "high" &&
+                            ink_def.ok && ink_def.prompt_text == "Thinking effort level: 0.9";
+
+        const std::string ds_src =
+            "{%- set effort_map = {'none': 0, 'minimal': 10, 'low': 30, 'medium': 60, 'high': 80, 'max': 100} -%}"
+            "{%- set eff = reasoning_effort if reasoning_effort is defined else 'high' -%}"
+            "{{- 'Effort: ' ~ eff ~ '=' ~ effort_map[eff] -}}";
+        const auto ds_te = tqserve::detect_template_effort(ds_src);
+        tqserve::PromptRenderer ds_r = tqserve::chat_parts_renderer(std::make_shared<const tqserve::JinjaTemplate>(ds_src), "", "");
+        so = saved_opts;
+        so.verbatim_effort = ds_te.verbatim;
+        const auto ds_def = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}]})", 512, "", true, true,
+                                                   ds_te.default_effort, &ds_r, nullptr);
+        const bool ds_ok = ds_te.verbatim && ds_te.has_max && ds_te.default_effort == "high" &&
+                           ds_def.ok && ds_def.prompt_text == "Effort: high=80";
+
+        const auto slash = tpl_path.rfind('/');
+        const std::string tpl_dir = (slash == std::string::npos) ? "." : tpl_path.substr(0, slash);
+        bool glm_ok = true;
+        if (std::ifstream gf(tpl_dir + "/glm53_chat_template.jinja", std::ios::binary); gf) {
+            std::stringstream ss;
+            ss << gf.rdbuf();
+            const std::string glm_src = ss.str();
+            const auto glm_te = tqserve::detect_template_effort(glm_src);
+            tqserve::PromptRenderer glm_r = tqserve::chat_parts_renderer(std::make_shared<const tqserve::JinjaTemplate>(glm_src), "", "");
+            so = saved_opts;
+            so.verbatim_effort = glm_te.verbatim;
+            const auto glm_def = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}]})", 512, "", true, true,
+                                                        glm_te.default_effort, &glm_r, nullptr);
+            glm_ok = glm_te.verbatim && glm_te.has_max && glm_te.default_effort == "max" &&
+                     glm_def.ok && glm_def.prompt_text.find("Reasoning Effort: Max") != std::string::npos;
+        }
+
+        const bool reg_ok = q38_ok && muse_ok && ink_ok && ds_ok && glm_ok;
+        std::cout << "Effort regression (Qwen3.8/Muse/Inkling/DS41/GLM5.3): " << (reg_ok ? "ok" : "FAIL") << "\n";
+        bad += !reg_ok;
+    }
     std::cout << (bad ? "FAIL" : "PASS") << ": " << cases.obj.size() << " cases, " << bad << " differ\n";
     return bad ? 1 : 0;
 }
