@@ -326,6 +326,7 @@ one removes it here.
   header. Keep it empty: the test fails on every new violation.
 - Rule 4: only qwen35, glm5next, ds41 and nemochonk hold a `KvStore`. Rule 5: qwen4exp picks its dense projection kernels
   itself (`fn_checkpoint.hpp`). Rule 6: Inkling-2 and qwen35moe keep their experts without `MixedExpertCache`.
+- qwen35 keeps its own radix top-K selector; ds41 and nemochonk share `src/core/radix_topk.cuh`.
 - A new virtual in `src/engine/engine.hpp` also needs a decision in `LockstepEngine` (`src/engine/lockstep.hpp`);
   otherwise a layer split silently gets the default.
 
