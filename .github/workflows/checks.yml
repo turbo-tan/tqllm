@@ -59,14 +59,15 @@ jobs:
       - name: Install Python test dependencies
         run: python -m pip install numpy gguf
 
+      # the build budget reads compile times from .ninja_log, and a cache hit takes no time: changed limits start from an empty cache
       - name: ccache (restore and save)
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-cpu-ubuntu2404-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ccache-cpu-ubuntu2404-${{ hashFiles('tools/build_budget.txt') }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            ccache-cpu-ubuntu2404-${{ github.ref_name }}-
-            ccache-cpu-ubuntu2404-main-
+            ccache-cpu-ubuntu2404-${{ hashFiles('tools/build_budget.txt') }}-${{ github.ref_name }}-
+            ccache-cpu-ubuntu2404-${{ hashFiles('tools/build_budget.txt') }}-main-
 
       - name: Configure (CPU only)
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTQLLM_CUDA=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
@@ -97,28 +98,29 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-cpu-ubuntu2404-${{ github.ref_name }}-
+          key: ccache-cpu-ubuntu2404-${{ hashFiles('tools/build_budget.txt') }}-${{ github.ref_name }}-
           restore-keys: |
-            ccache-cpu-ubuntu2404-${{ github.ref_name }}-
-            ccache-cpu-ubuntu2404-main-
+            ccache-cpu-ubuntu2404-${{ hashFiles('tools/build_budget.txt') }}-${{ github.ref_name }}-
+            ccache-cpu-ubuntu2404-${{ hashFiles('tools/build_budget.txt') }}-main-
+      # the same build directory name as the cpu job: generated header paths are part of the cache lookup
       - name: Configure and build the monitor fixture (CPU only)
         env:
           CCACHE_COMPILERCHECK: content
         run: |
           ccache -z
-          cmake -S . -B build-monitor -G Ninja -DTQLLM_CUDA=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build-monitor --target test-monitor -j 4
+          cmake -S . -B build -G Ninja -DTQLLM_CUDA=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build --target test-monitor -j 4
           ccache -s
       # the browsers and their system libraries come with the Playwright image: `playwright install --with-deps` on the
       # runner stalled on its apt mirror (gstreamer1.0-plugins-bad) until the job timed out, three runs in a row
       - name: Browser regression gate (no model or GPU)
         run: |
           docker run --rm --ipc=host -v "$PWD:/w" -w /w mcr.microsoft.com/playwright/python:v1.64.0-noble bash -c \
-            "pip install -q --break-system-packages playwright==1.64.0 && python3 tests/test_monitor_ui.py --binary build-monitor/test-monitor --output build-monitor/monitor-artifacts && python3 tests/test_chat_ui.py --binary build-monitor/test-monitor --output build-monitor/monitor-artifacts"
+            "pip install -q --break-system-packages playwright==1.64.0 && python3 tests/test_monitor_ui.py --binary build/test-monitor --output build/monitor-artifacts && python3 tests/test_chat_ui.py --binary build/test-monitor --output build/monitor-artifacts"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: monitor-browser-artifacts
-          path: build-monitor/monitor-artifacts
+          path: build/monitor-artifacts
           if-no-files-found: ignore
           retention-days: 7
