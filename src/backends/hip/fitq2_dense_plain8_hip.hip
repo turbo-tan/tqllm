@@ -107,46 +107,48 @@ void launch_v2_p8_gemv(const Mat & m, A8Act act, int tokens, float * accum, void
     else fitq2_p8_gemv_k<8><<<grid, 128, 0, s>>>(m, act, tokens, accum, out, mode);
 }
 
-// Fused prefill Block-128 plain8 sudot4 + epilogue kernel (32 tokens x 128 output rows).
-__global__ void __launch_bounds__(256) fitq2_p8_prefill32_fused_k(
+// Fused prefill Block-128 plain8 WMMA INT8 + epilogue kernel (64 tokens x 128 output rows).
+__global__ void __launch_bounds__(256) fitq2_p8_prefill64_fused_k(
     Mat m, A8Act act, int tokens, void * __restrict__ out, A8OutMode mode) {
+    namespace wmma = tqllm_hip::wmma;
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
     const uint32_t warp = uint32_t(threadIdx.x) >> 5;
-    const uint32_t g = lane >> 2, t = lane & 3u;
     const int token0 = int(blockIdx.x) * kV2PrefillCols;
     const int block_row0 = int(blockIdx.y) * kV2PrefillRows;
     const int tok_count = min(kV2PrefillCols, tokens - token0);
     const int nb = m.cols >> 7;
     const int words = m.cols >> 2;
     const int rb = block_row0 + int(warp) * 16;
-    const auto * w_base = static_cast<const uint32_t *>(m.p);
-    const uint32_t * w_lo = w_base + size_t(rb + int(g)) * size_t(words) + t;
-    const uint32_t * w_hi = w_base + size_t(rb + int(g) + 8) * size_t(words) + t;
+    const int w_r = int(lane >> 1);
+    const int w_half = int(lane & 1u);
+    const size_t w_row_base = size_t(rb + w_r) * size_t(m.cols) + size_t(w_half << 4);
+    const bool w_vec16 = (reinterpret_cast<uintptr_t>(m.p) & 15u) == 0u;
     const auto * x_base = reinterpret_cast<const uint32_t *>(act.q);
     const bool q_aligned16 = (reinterpret_cast<uintptr_t>(act.q) & 15u) == 0u;
     const V2OffsetRowMap row_map{token0};
 
     __shared__ V2PrefillSmem smem;
-    float acc_lo[kV2PrefillCols / 4] = {}, acc_hi[kV2PrefillCols / 4] = {};
+    float acc[kV2PrefillColGroups][wmma::kAccRegs] = {};
     for (int b = 0; b < nb; ++b) {
-        v2_stage_prefill32_block(act, x_base, q_aligned16, words, nb, row_map, tok_count, warp, lane, b, smem.stage, false);
-        const size_t b_w = size_t(b << 5);
-        int d_lo[kV2PrefillCols] = {}, d_hi[kV2PrefillCols] = {};
+        v2_stage_prefill_block(act, x_base, q_aligned16, words, nb, row_map, tok_count, b, smem.stage, false);
+        const size_t w_blk_base = w_row_base + size_t(b << 7);
+        wmma::I32Acc d[kV2PrefillColGroups];
+#pragma unroll
+        for (int cg = 0; cg < kV2PrefillColGroups; ++cg) d[cg] = wmma::zero_i32();
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
-            const size_t sw = b_w + size_t(s << 3);
-            const uint32_t a0 = __ldg(w_lo + sw) ^ 0x80808080u;
-            const uint32_t a2 = __ldg(w_lo + sw + 4u) ^ 0x80808080u;
-            const uint32_t a1 = __ldg(w_hi + sw) ^ 0x80808080u;
-            const uint32_t a3 = __ldg(w_hi + sw + 4u) ^ 0x80808080u;
-            v2_sudot32_step(smem.stage, tok_count, t, s, a0, a1, a2, a3, d_lo, d_hi);
+            const uint4 wv = v2_load_u4(m.p, w_blk_base + size_t(s << 5), w_vec16);
+            *reinterpret_cast<uint2 *>(&smem.stage.w[warp][w_r][(w_half << 2) + 0]) =
+                make_uint2(wv.x ^ 0x80808080u, wv.y ^ 0x80808080u);
+            *reinterpret_cast<uint2 *>(&smem.stage.w[warp][w_r][(w_half << 2) + 2]) =
+                make_uint2(wv.z ^ 0x80808080u, wv.w ^ 0x80808080u);
+            v2_wmma_step(smem.stage, tok_count, warp, lane, s, d);
         }
-        v2_sudot32_fold_block<false>(smem.stage, tok_count, t, 0.f, d_lo, d_hi, acc_lo, acc_hi);
+        v2_wmma_fold_block<false>(smem.stage, tok_count, lane, 0.f, d, acc);
         __syncthreads();
     }
 
-    v2_transpose_acc32_to_smem(acc_lo, acc_hi, tok_count, warp, lane, smem);
-    v2_dense_epilogue32(m, token0, block_row0, tok_count, warp, lane, smem, out, mode);
+    v2_dense_epilogue(m, token0, block_row0, tok_count, warp, lane, acc, smem, out, mode);
 }
 
 }  // namespace
@@ -167,10 +169,12 @@ void v2_mma_plain8(const Mat & m, A8Act act, int tokens, int tile, int splits, f
             launch_v2_p8_gemv(m, act, tokens, accum, nullptr, mode, s);
         }
     } else if (tile == 32) {
+        // plan_v2_dense_mma() uses tile == 32 as the shared prefill-mode sentinel; HIP tiles 64 columns via WMMA.
         if (!out || !m.meta || !m.aux) throw std::invalid_argument("FITQ2 plain8: out/meta/aux must be non-null");
-        const dim3 grid(unsigned((uint64_t(tokens) + 31u) / 32u), unsigned(m.rows >> 7), 1u);
+        const dim3 grid(unsigned((uint64_t(tokens) + uint64_t(kV2PrefillCols - 1)) / uint64_t(kV2PrefillCols)),
+                        unsigned(m.rows >> 7), 1u);
         v2_check_grid(grid, 256u, "FITQ2 plain8 prefill");
-        fitq2_p8_prefill32_fused_k<<<grid, 256, 0, s>>>(m, act, tokens, out, mode);
+        fitq2_p8_prefill64_fused_k<<<grid, 256, 0, s>>>(m, act, tokens, out, mode);
     } else {
         throw std::invalid_argument("FITQ2 plain8: unsupported tile");
     }

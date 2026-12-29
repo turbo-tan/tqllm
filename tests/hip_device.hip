@@ -5,6 +5,7 @@
 #include "device_caps.hpp"
 #include "hip_caps_rules.hpp"
 #include "hip_device.cuh"
+#include "hip_wmma.cuh"
 #include "kv_store.hpp"
 #include "os_file.hpp"
 #include "registry.hpp"
@@ -888,6 +889,80 @@ void test_shim_ptds_and_peer(hipStream_t stream, int dev) {
     }
 }
 
+__global__ void wmma_i8_primitive_kernel(
+    const int8_t * __restrict__ a_i8, const int8_t * __restrict__ b_i8, int * __restrict__ c_i32) {
+    using namespace tqllm_hip::wmma;
+    const uint32_t lane = uint32_t(threadIdx.x) & 31u;
+    const int r = out_b_idx(lane);
+
+    // INT8 16x16x32 using 8-byte-aligned padded stride (10 uint32s = 40 B/row, 0% bank conflicts) + wave_lds_barrier
+    alignas(16) __shared__ uint32_t s_ai8[16][10];
+    alignas(16) __shared__ uint32_t s_bi8[16][10];
+    {
+        const int row = int(lane >> 1);
+        const int seg = int(lane & 1u);
+        const uint4 av = *reinterpret_cast<const uint4 *>(a_i8 + row * 32 + seg * 16);
+        const uint4 bv = *reinterpret_cast<const uint4 *>(b_i8 + row * 32 + seg * 16);
+        *reinterpret_cast<uint2 *>(&s_ai8[row][seg * 4 + 0]) = make_uint2(av.x, av.y);
+        *reinterpret_cast<uint2 *>(&s_ai8[row][seg * 4 + 2]) = make_uint2(av.z, av.w);
+        *reinterpret_cast<uint2 *>(&s_bi8[row][seg * 4 + 0]) = make_uint2(bv.x, bv.y);
+        *reinterpret_cast<uint2 *>(&s_bi8[row][seg * 4 + 2]) = make_uint2(bv.z, bv.w);
+    }
+    wave_lds_barrier();
+    I32Acc acc_i = zero_i32();
+#pragma unroll
+    for (int seg = 0; seg < 2; ++seg) {
+        const I8Frag fa = load_i8_frag_seg4(&s_ai8[r][seg * 4], lane);
+        const I8Frag fb = load_i8_frag_seg4(&s_bi8[r][seg * 4], lane);
+        acc_i = mma_i8(fa, fb, acc_i);
+    }
+#pragma unroll
+    for (int i = 0; i < kAccRegs; ++i) {
+        c_i32[out_a_idx(lane, i) * 16 + r] = acc_i[i];
+    }
+}
+
+void test_wmma_primitives(hipStream_t stream) {
+    constexpr int M = 16, N = 16, K = 32;
+    std::vector<int8_t> h_ai8(M * K), h_bi8(N * K);
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < K; ++k) {
+            const int v = ((m * 31 + k * 7 + 5) % 21) - 10;
+            h_ai8[size_t(m * K + k)] = int8_t(v * 3);
+        }
+    }
+    for (int n = 0; n < N; ++n) {
+        for (int k = 0; k < K; ++k) {
+            const int v = ((n * 19 + k * 13 + 3) % 17) - 8;
+            h_bi8[size_t(n * K + k)] = int8_t(v * 4);
+        }
+    }
+
+    tqllm_cuda::DevBuf d_ai8(M * K), d_bi8(N * K);
+    tqllm_cuda::DevBuf d_ci32(M * N * sizeof(int));
+    const bool up_ok =
+        hipMemcpyAsync(d_ai8.p, h_ai8.data(), h_ai8.size(), hipMemcpyHostToDevice, stream) == hipSuccess &&
+        hipMemcpyAsync(d_bi8.p, h_bi8.data(), h_bi8.size(), hipMemcpyHostToDevice, stream) == hipSuccess;
+    if (up_ok) {
+        wmma_i8_primitive_kernel<<<1, 32, 0, stream>>>(d_ai8.as<int8_t>(), d_bi8.as<int8_t>(), d_ci32.as<int>());
+    }
+    const hipError_t launch_e = hipGetLastError();
+    std::vector<int> got_i32(M * N, 0);
+    const bool d2h_ok = up_ok && launch_e == hipSuccess &&
+        hipMemcpyAsync(got_i32.data(), d_ci32.p, got_i32.size() * sizeof(int), hipMemcpyDeviceToHost, stream) == hipSuccess;
+    const bool sync_ok = hipStreamSynchronize(stream) == hipSuccess;
+    (void) hipGetLastError();
+    bool i8_ok = d2h_ok && sync_ok;
+    for (int m = 0; m < M && i8_ok; ++m) {
+        for (int n = 0; n < N && i8_ok; ++n) {
+            int ri = 0;
+            for (int k = 0; k < K; ++k) ri += int(h_ai8[size_t(m * K + k)]) * int(h_bi8[size_t(n * K + k)]);
+            if (got_i32[size_t(m * N + n)] != ri) i8_ok = false;
+        }
+    }
+    check(i8_ok, "wave32 WMMA INT8 16x16x16 (+ wave_lds_barrier) matches CPU reference bit-exact");
+}
+
 }  // namespace
 
 int main() {
@@ -935,6 +1010,7 @@ int main() {
         test_builtin_refusal();
         test_kv_memory_and_store(stream.s);
         test_wave32_and_sudot4(stream.s);
+        test_wmma_primitives(stream.s);
         test_hipblas_sgemm(stream.s);
         test_shim_ptds_and_peer(stream.s, chosen);
     } catch (const std::exception & ex) {
