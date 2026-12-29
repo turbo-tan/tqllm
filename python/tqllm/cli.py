@@ -354,7 +354,8 @@ def serve_args(args, ram=None, download=fetch, exists=remote_exists):
                 out[i] = local
     if has_option(out, "--model", "-m"):
         given = option(out, "--model") or option(out, "-m") or ""
-        need = [(MLX_REPO, DRAFTER)] if given.endswith(".gguf") else []  # the drafter is for Qwen3.8-27B GGUFs only
+        # the drafter is for Qwen3.8-27B GGUFs only; with another model tqserve ends
+        need = [(MLX_REPO, DRAFTER)] if given.endswith(".gguf") and draft_base(DRAFTER).lower() in Path(given).name.lower() else []
     else:
         need = plan("--qsa" in args, ram, exists)
     if has_option(out, "-md", "--model-draft"):
@@ -470,7 +471,9 @@ def pick_args(e, mac, args=()):
     if e is None:
         return []
     out = ["--model", str(e["path"])]
-    if e["drafter"] and not has_option(args, "-md", "--model-draft"):
+    # the Mac engine reads a Qwen4 drafter from a folder, not from a GGUF: the model's own MTP head drafts then
+    unread = mac and e["drafter"] and e["name"].lower().startswith("qwen4") and e["drafter"].suffix == ".gguf"
+    if e["drafter"] and not unread and not has_option(args, "-md", "--model-draft"):
         out += ["-md", str(e["drafter"])]
         vocab = models_dir() / TQ_VOCAB
         if not mac and e["drafter"] == models_dir() / TQ_DRAFTER and vocab.exists():

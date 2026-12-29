@@ -718,6 +718,9 @@ int main() {
             ep.clear();
             check(!ep.ok(0, &owner1, &k2), "host gather epoch: clear invalidates entry");
         }
+        const auto part = [](int cells, int rows, int width) { return qsa_gather_small_slice(cells, 131691, rows, width); };
+        check(part(262176, decode_rows, 2051) == kQsaGatherDecodeQueries && part(262176, 5 * 2051, 2051) == 5 && !part(262176, 2050, 2051) &&
+              !part(131072, decode_rows, 2051) && !part(262176, decode_rows, 0), "host gather: a slice that does not fit goes in parts through the existing rows");
         // Follow-up item 5: 64-query prefill refusal does not poison 16-query decode gather in the same bank_epoch.
         {
             HostGatherOom rec;
