@@ -39,7 +39,7 @@ public:
         check_cuda(cudaMallocAsync(&ptr_, bytes, stream));
         owned_ = true;
     }
-    ~Scratch() { if (owned_ && ptr_) cudaFreeAsync(ptr_, stream_); }
+    ~Scratch() { if (owned_ && ptr_) (void) cudaFreeAsync(ptr_, stream_); }
     Scratch(const Scratch &) = delete;
     Scratch & operator=(const Scratch &) = delete;
     template<class T> T * as() const { return static_cast<T *>(ptr_); }

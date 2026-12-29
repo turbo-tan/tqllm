@@ -95,7 +95,7 @@ live in the same folder. Includes point down only; `tests/test_layering.py` chec
   src/engine/                Model (opens a file, asks the registry for the engine, forwards every call), split lockstep,
                              memory fit. No CUDA / Metal. engine.hpp and registry.hpp count as core: every engine
                              implements the one and registers through the other
-  src/backends/<platform>/   cuda/, metal/, vulkan/, cpu/, android/ (a note only). builtin_<platform>.cpp lists the engines a
+  src/backends/<platform>/   cuda/, hip/, metal/, vulkan/, cpu/, android/ (a note only). builtin_<platform>.cpp lists the engines a
                              platform serves. Engine level: may use models, components and core; no model includes it
         v
   src/models/<family>/<arch>/      one folder per architecture: its engine, its plan, its own kernels

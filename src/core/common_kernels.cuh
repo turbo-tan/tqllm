@@ -16,7 +16,7 @@ inline __host__ __device__ uint16_t f32_to_bf16_rn_bits(uint32_t u) {
     return uint16_t(u >> 16);
 }
 
-#ifdef __CUDACC__  // device helpers for the shared kernels and the engines' own kernels
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)  // device helpers for the shared kernels and the engines' own kernels
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;

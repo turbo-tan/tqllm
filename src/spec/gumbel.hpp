@@ -7,6 +7,8 @@
 
 #if defined(__CUDACC__)
 #define TQLLM_HD __host__ __device__ __forceinline__
+#elif defined(TQLLM_DEVICE_CODE)
+#define TQLLM_HD __host__ __device__ inline __attribute__((always_inline))
 #else
 #define TQLLM_HD inline
 #endif

@@ -245,7 +245,9 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
         throw std::invalid_argument("nemochonk: invalid layer range");
     if (mtp_enabled && !cfg.has_mtp)
         throw std::invalid_argument("nemochonk: --mtp requested but checkpoint has no MTP head");
-    require_mma("NemoChonk (CUDA engine)");
+    require_bf16("NemoChonk");
+    if (dense_quant_mode != NemoChonkDenseQuant::Off && !has_mma_m16n8())
+        throw std::invalid_argument("NemoChonk: --dense-quant requires MMA dense requantization (use --dense-quant off)");
     if (cudaGetDevice(&owner_dev) != cudaSuccess) {
         (void)cudaGetLastError();
         owner_dev = 0;
@@ -1021,7 +1023,7 @@ void NemoChonkCuda::allocate_state() {
     // On VMM-capable GPUs with capacity > 16K, reserve full contiguous VA and map 16K initially so
     // short/medium prompts devote the spare VRAM (~5.2 GiB at 400K) to MoE expert banks.
     if (!attn_caches.empty()) {
-        kv_memory = make_cuda_kv_memory(s());
+        kv_memory = make_kv_memory(s());
         const int n_attn = int(attn_caches.size());
         const size_t kv_row_b = size_t(cfg.head_dim) * sizeof(__nv_bfloat16);
         const size_t ik_row_b = size_t(cfg.idx_head_dim) * sizeof(__nv_bfloat16);

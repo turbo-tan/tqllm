@@ -1,0 +1,180 @@
+// Native AMD ROCm/HIP wave32 dense FITQ 2.0 PLAIN8 (code 7) decode GEMV and fused prefill kernels.
+#include "fitq2_hip.cuh"
+
+#include <stdexcept>
+
+namespace tqllm::fitq {
+namespace {
+
+using namespace hip_detail;
+
+__device__ __forceinline__ uint4 v2_load_u4(const void * base, size_t byte_off, bool vec16) {
+    const auto * p = static_cast<const char *>(base) + byte_off;
+    if (vec16) return __ldg(reinterpret_cast<const uint4 *>(p));
+    const auto * w = reinterpret_cast<const uint32_t *>(p);
+    return make_uint4(__ldg(w), __ldg(w + 1), __ldg(w + 2), __ldg(w + 3));
+}
+
+// Coalesced Block-128 plain8 sudot4 GEMV for small batches (1..8 tokens per tile).
+// 1 wave32 per output row reads 512 contiguous bytes/iter (4 Block-128s); every 8 lanes reduce one block.
+// Bit-identical across tokens 1..8.
+template<int MaxTok>
+__global__ void __launch_bounds__(128) fitq2_p8_gemv_k(
+    Mat m, A8Act act, int tokens, float * __restrict__ accum, void * __restrict__ out, A8OutMode mode) {
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int row = int(blockIdx.x) * 4 + warp;
+    if (row >= m.rows) return;
+
+    const int token0 = int(blockIdx.y) * 8;
+    const int n_tok = min(8, tokens - token0);
+    const int nb = m.cols >> 7;
+    const int blk_in_iter = lane >> 3;
+    const int vec_in_blk = lane & 7;
+    const auto * w_row = static_cast<const char *>(m.p) + size_t(row) * size_t(m.cols);
+    const bool w_vec16 = (reinterpret_cast<uintptr_t>(w_row) & 15u) == 0u;
+    const bool x_vec16 = (reinterpret_cast<uintptr_t>(act.q) & 15u) == 0u;
+
+    float acc[MaxTok] = {};
+    for (int blk0 = 0; blk0 < nb; blk0 += 4) {
+        const int blk = blk0 + blk_in_iter;
+        const bool blk_ok = blk < nb;
+        int d[MaxTok] = {};
+        if (blk_ok) {
+            const size_t off = (size_t(blk) << 7) + (size_t(vec_in_blk) << 4);
+            const uint4 wv = v2_load_u4(w_row, off, w_vec16);
+            const uint32_t w0 = wv.x ^ 0x80808080u;
+            const uint32_t w1 = wv.y ^ 0x80808080u;
+            const uint32_t w2 = wv.z ^ 0x80808080u;
+            const uint32_t w3 = wv.w ^ 0x80808080u;
+#pragma unroll
+            for (int c = 0; c < MaxTok; ++c) {
+                if (MaxTok == 1 || c < n_tok) {
+                    const uint4 xv = v2_load_u4(act.q, size_t(token0 + c) * size_t(m.cols) + off, x_vec16);
+                    int s = tqllm_hip::dp4a_s8(int(w0), int(xv.x), 0);
+                    s = tqllm_hip::dp4a_s8(int(w1), int(xv.y), s);
+                    s = tqllm_hip::dp4a_s8(int(w2), int(xv.z), s);
+                    d[c] = tqllm_hip::dp4a_s8(int(w3), int(xv.w), s);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < MaxTok; ++c) {
+            if (MaxTok == 1 || c < n_tok) {
+                d[c] += tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, d[c], 1);
+                d[c] += tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, d[c], 2);
+                d[c] += tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, d[c], 4);
+                if (blk_ok && vec_in_blk == 0) {
+                    const float step = __ldg(act.amax + size_t(token0 + c) * size_t(nb) + size_t(blk));
+                    acc[c] = __fadd_rn(acc[c], __fmul_rn(float(d[c]), step));
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int c = 0; c < MaxTok; ++c) {
+        if (MaxTok == 1 || c < n_tok) {
+            acc[c] = __fadd_rn(acc[c], tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, acc[c], 8));
+            acc[c] = __fadd_rn(acc[c], tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, acc[c], 16));
+        }
+    }
+
+    if (lane == 0) {
+        if (!accum) {
+            const auto & h = *static_cast<const FitqSlot *>(m.meta);
+            const float scale = __fmul_rn(h.unit, __ldg(static_cast<const float *>(m.aux) + row));
+#pragma unroll
+            for (int c = 0; c < MaxTok; ++c) {
+                if (MaxTok == 1 || c < n_tok) {
+                    store_out(out, size_t(token0 + c) * size_t(m.rows) + size_t(row), __fmul_rn(acc[c], scale), mode);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int c = 0; c < MaxTok; ++c) {
+                if (MaxTok == 1 || c < n_tok) accum[size_t(token0 + c) * size_t(m.rows) + size_t(row)] = acc[c];
+            }
+        }
+    }
+}
+
+void launch_v2_p8_gemv(const Mat & m, A8Act act, int tokens, float * accum, void * out, A8OutMode mode, cudaStream_t s) {
+    const dim3 grid(unsigned((uint64_t(m.rows) + 3u) / 4u), unsigned((uint64_t(tokens) + 7u) / 8u), 1u);
+    v2_check_grid(grid, 128u, "FITQ2 plain8");
+    if (tokens == 1) fitq2_p8_gemv_k<1><<<grid, 128, 0, s>>>(m, act, tokens, accum, out, mode);
+    else if (tokens <= 4) fitq2_p8_gemv_k<4><<<grid, 128, 0, s>>>(m, act, tokens, accum, out, mode);
+    else fitq2_p8_gemv_k<8><<<grid, 128, 0, s>>>(m, act, tokens, accum, out, mode);
+}
+
+// Fused prefill Block-128 plain8 sudot4 + epilogue kernel (32 tokens x 128 output rows).
+__global__ void __launch_bounds__(256) fitq2_p8_prefill32_fused_k(
+    Mat m, A8Act act, int tokens, void * __restrict__ out, A8OutMode mode) {
+    const uint32_t lane = uint32_t(threadIdx.x) & 31u;
+    const uint32_t warp = uint32_t(threadIdx.x) >> 5;
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    const int token0 = int(blockIdx.x) * kV2PrefillCols;
+    const int block_row0 = int(blockIdx.y) * kV2PrefillRows;
+    const int tok_count = min(kV2PrefillCols, tokens - token0);
+    const int nb = m.cols >> 7;
+    const int words = m.cols >> 2;
+    const int rb = block_row0 + int(warp) * 16;
+    const auto * w_base = static_cast<const uint32_t *>(m.p);
+    const uint32_t * w_lo = w_base + size_t(rb + int(g)) * size_t(words) + t;
+    const uint32_t * w_hi = w_base + size_t(rb + int(g) + 8) * size_t(words) + t;
+    const auto * x_base = reinterpret_cast<const uint32_t *>(act.q);
+    const bool q_aligned16 = (reinterpret_cast<uintptr_t>(act.q) & 15u) == 0u;
+    const V2OffsetRowMap row_map{token0};
+
+    __shared__ V2PrefillSmem smem;
+    float acc_lo[kV2PrefillCols / 4] = {}, acc_hi[kV2PrefillCols / 4] = {};
+    for (int b = 0; b < nb; ++b) {
+        v2_stage_prefill32_block(act, x_base, q_aligned16, words, nb, row_map, tok_count, warp, lane, b, smem.stage, false);
+        const size_t b_w = size_t(b << 5);
+        int d_lo[kV2PrefillCols] = {}, d_hi[kV2PrefillCols] = {};
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const size_t sw = b_w + size_t(s << 3);
+            const uint32_t a0 = __ldg(w_lo + sw) ^ 0x80808080u;
+            const uint32_t a2 = __ldg(w_lo + sw + 4u) ^ 0x80808080u;
+            const uint32_t a1 = __ldg(w_hi + sw) ^ 0x80808080u;
+            const uint32_t a3 = __ldg(w_hi + sw + 4u) ^ 0x80808080u;
+            v2_sudot32_step(smem.stage, tok_count, t, s, a0, a1, a2, a3, d_lo, d_hi);
+        }
+        v2_sudot32_fold_block<false>(smem.stage, tok_count, t, 0.f, d_lo, d_hi, acc_lo, acc_hi);
+        __syncthreads();
+    }
+
+    v2_transpose_acc32_to_smem(acc_lo, acc_hi, tok_count, warp, lane, smem);
+    v2_dense_epilogue32(m, token0, block_row0, tok_count, warp, lane, smem, out, mode);
+}
+
+}  // namespace
+
+void v2_mma_plain8(const Mat & m, A8Act act, int tokens, int tile, int splits, float * accum,
+                   void * out, A8OutMode mode, cudaStream_t s) {
+    if (tokens <= 0) return;
+    if (m.rows <= 0 || (m.rows & 127) != 0 || m.cols <= 0 || (m.cols & 127) != 0)
+        throw std::invalid_argument("FITQ2 plain8: rows and cols must be positive multiples of 128");
+    if (splits != 1) throw std::invalid_argument("FITQ2 plain8: splits must be 1");
+    require_v2_s8("FITQ2 plain8");
+    if (tile == 8) {
+        if ((m.layout >> 8) == 0u && !accum) {
+            if (!out || !m.meta || !m.aux) throw std::invalid_argument("FITQ2 plain8: fused out/meta/aux must be non-null");
+            launch_v2_p8_gemv(m, act, tokens, nullptr, out, mode, s);
+        } else {
+            if (!accum) throw std::invalid_argument("FITQ2 plain8: accum must be non-null");
+            launch_v2_p8_gemv(m, act, tokens, accum, nullptr, mode, s);
+        }
+    } else if (tile == 32) {
+        if (!out || !m.meta || !m.aux) throw std::invalid_argument("FITQ2 plain8: out/meta/aux must be non-null");
+        const dim3 grid(unsigned((uint64_t(tokens) + 31u) / 32u), unsigned(m.rows >> 7), 1u);
+        v2_check_grid(grid, 256u, "FITQ2 plain8 prefill");
+        fitq2_p8_prefill32_fused_k<<<grid, 256, 0, s>>>(m, act, tokens, out, mode);
+    } else {
+        throw std::invalid_argument("FITQ2 plain8: unsupported tile");
+    }
+    tqllm_hip::check_launch("FITQ2 plain8");
+}
+
+}  // namespace tqllm::fitq

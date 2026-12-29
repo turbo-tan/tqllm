@@ -1,0 +1,262 @@
+# AMD ROCm/HIP backend (src/backends/hip): wave32 RDNA3 / RDNA4 (gfx11xx / gfx12xx).
+# Shared files stay free of HIP symbols (tests/test_layering.py); host/runtime code compiles through isolated
+# BEFORE PRIVATE spelling aliases in src/backends/hip/shim/.
+if(CMAKE_VERSION VERSION_LESS 3.24)
+  message(FATAL_ERROR "TQLLM_HIP requires CMake 3.24 or newer (found ${CMAKE_VERSION})")
+endif()
+
+# Always target AMD ROCm even on mixed CUDA+ROCm hosts where HIP_PLATFORM may be set to nvidia.
+if((DEFINED CMAKE_HIP_PLATFORM AND NOT CMAKE_HIP_PLATFORM STREQUAL "amd") OR
+   (DEFINED HIP_PLATFORM AND NOT HIP_PLATFORM STREQUAL "amd"))
+  message(FATAL_ERROR "TQLLM_HIP targets AMD ROCm only (CMAKE_HIP_PLATFORM=${CMAKE_HIP_PLATFORM}, HIP_PLATFORM=${HIP_PLATFORM})")
+endif()
+set(CMAKE_HIP_PLATFORM "amd" CACHE STRING "HIP platform" FORCE)
+set(HIP_PLATFORM "amd" CACHE STRING "HIP platform" FORCE)
+set(ENV{HIP_PLATFORM} "amd")
+
+# Locate ROCm root and clang HIP compiler before enable_language(HIP) so /opt/rocm works without manual PATH/PREFIX_PATH.
+find_program(_tq_hipconfig NAMES hipconfig HINTS "$ENV{ROCM_PATH}/bin" /opt/rocm/bin)
+set(TQLLM_ROCM_ROOT "")
+if(_tq_hipconfig)
+  execute_process(COMMAND "${_tq_hipconfig}" --rocmpath
+                  OUTPUT_VARIABLE TQLLM_ROCM_ROOT
+                  OUTPUT_STRIP_TRAILING_WHITESPACE
+                  ERROR_QUIET)
+endif()
+if(NOT TQLLM_ROCM_ROOT AND DEFINED ENV{ROCM_PATH} AND EXISTS "$ENV{ROCM_PATH}")
+  set(TQLLM_ROCM_ROOT "$ENV{ROCM_PATH}")
+elseif(NOT TQLLM_ROCM_ROOT AND EXISTS "/opt/rocm")
+  set(TQLLM_ROCM_ROOT "/opt/rocm")
+endif()
+if(TQLLM_ROCM_ROOT)
+  list(PREPEND CMAKE_PREFIX_PATH "${TQLLM_ROCM_ROOT}" "${TQLLM_ROCM_ROOT}/lib/cmake")
+endif()
+if(NOT CMAKE_HIP_COMPILER AND NOT DEFINED ENV{HIPCXX})
+  set(_tq_hip_clang_dir "")
+  if(_tq_hipconfig)
+    execute_process(COMMAND "${_tq_hipconfig}" --hipclangpath
+                    OUTPUT_VARIABLE _tq_hip_clang_dir
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET)
+  endif()
+  if(_tq_hip_clang_dir AND EXISTS "${_tq_hip_clang_dir}/clang++")
+    set(CMAKE_HIP_COMPILER "${_tq_hip_clang_dir}/clang++" CACHE FILEPATH "HIP compiler" FORCE)
+  elseif(TQLLM_ROCM_ROOT AND EXISTS "${TQLLM_ROCM_ROOT}/llvm/bin/clang++")
+    set(CMAKE_HIP_COMPILER "${TQLLM_ROCM_ROOT}/llvm/bin/clang++" CACHE FILEPATH "HIP compiler" FORCE)
+  endif()
+endif()
+
+if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR "${CMAKE_HIP_ARCHITECTURES}" STREQUAL "")
+  set(CMAKE_HIP_ARCHITECTURES "gfx1100;gfx1201" CACHE STRING
+      "AMD HIP target architectures (wave32 RDNA3/RDNA4: gfx11xx, gfx12xx)" FORCE)
+endif()
+
+# Resolve "native" and validate every target BEFORE enable_language(HIP) so wave64/unsupported GPUs fail fast.
+set(_tq_rdna34_regex "^gfx1[12][0-9a-fA-F][0-9a-fA-F](:[a-zA-Z0-9_+-]+)*$")
+set(_tq_resolved_archs "")
+foreach(_tq_hip_arch IN LISTS CMAKE_HIP_ARCHITECTURES)
+  if(_tq_hip_arch STREQUAL "native")
+    find_program(_tq_amdgpu_arch NAMES amdgpu-arch rocm_agent_enumerator
+                 HINTS "${TQLLM_ROCM_ROOT}/llvm/bin" "${TQLLM_ROCM_ROOT}/bin" /opt/rocm/llvm/bin /opt/rocm/bin)
+    if(NOT _tq_amdgpu_arch)
+      message(FATAL_ERROR "CMAKE_HIP_ARCHITECTURES=native requires amdgpu-arch or rocm_agent_enumerator; pass explicit -DCMAKE_HIP_ARCHITECTURES=gfx1100;gfx1201")
+    endif()
+    execute_process(COMMAND "${_tq_amdgpu_arch}"
+                    OUTPUT_VARIABLE _tq_native_out
+                    RESULT_VARIABLE _tq_native_rc
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET)
+    if(NOT _tq_native_rc EQUAL 0 OR NOT _tq_native_out)
+      message(FATAL_ERROR "CMAKE_HIP_ARCHITECTURES=native found no AMD GPU; pass explicit -DCMAKE_HIP_ARCHITECTURES=gfx1100;gfx1201")
+    endif()
+    string(REGEX REPLACE "[ \t\r\n]+" ";" _tq_native_list "${_tq_native_out}")
+    set(_tq_native_found FALSE)
+    set(_tq_native_skipped "")
+    foreach(_tq_det IN LISTS _tq_native_list)
+      if(_tq_det AND NOT _tq_det STREQUAL "gfx000")
+        if(_tq_det MATCHES "${_tq_rdna34_regex}")
+          list(APPEND _tq_resolved_archs "${_tq_det}")
+          set(_tq_native_found TRUE)
+        else()
+          list(APPEND _tq_native_skipped "${_tq_det}")
+        endif()
+      endif()
+    endforeach()
+    if(NOT _tq_native_found)
+      message(FATAL_ERROR
+        "CMAKE_HIP_ARCHITECTURES=native found no supported wave32 RDNA3/RDNA4 GPU (gfx11xx / gfx12xx); "
+        "detected unsupported targets: ${_tq_native_skipped}")
+    endif()
+    if(_tq_native_skipped)
+      list(REMOVE_DUPLICATES _tq_native_skipped)
+      message(STATUS "TQLLM_HIP: native ignored unsupported GPU arch(es): ${_tq_native_skipped}")
+    endif()
+  else()
+    list(APPEND _tq_resolved_archs "${_tq_hip_arch}")
+  endif()
+endforeach()
+list(REMOVE_DUPLICATES _tq_resolved_archs)
+if(NOT _tq_resolved_archs)
+  message(FATAL_ERROR "TQLLM_HIP requires at least one wave32 RDNA3/RDNA4 target (e.g. gfx1100;gfx1201)")
+endif()
+foreach(_tq_hip_arch IN LISTS _tq_resolved_archs)
+  if(NOT _tq_hip_arch MATCHES "${_tq_rdna34_regex}")
+    message(FATAL_ERROR
+      "TQLLM_HIP requires wave32 RDNA3/RDNA4 targets (gfx11xx / gfx12xx); refusing '${_tq_hip_arch}' "
+      "(wave64 CDNA/GCN and older targets are not supported)")
+  endif()
+endforeach()
+set(CMAKE_HIP_ARCHITECTURES "${_tq_resolved_archs}" CACHE STRING
+    "AMD HIP target architectures (wave32 RDNA3/RDNA4: gfx11xx, gfx12xx)" FORCE)
+
+# Match CUDA's per-thread default stream semantics (null stream capture and stream-ordered copies).
+add_compile_definitions(HIP_API_PER_THREAD_DEFAULT_STREAM=1 $<$<COMPILE_LANGUAGE:HIP>:TQLLM_DEVICE_CODE=1>)
+add_compile_options($<$<COMPILE_LANGUAGE:HIP>:-fgpu-default-stream=per-thread>)
+set(CMAKE_HIP_STANDARD 20)
+set(CMAKE_HIP_STANDARD_REQUIRED ON)
+enable_language(HIP)
+
+find_package(hip REQUIRED)
+find_package(hipblas REQUIRED)
+
+set(TQ_HIP_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/hip)
+set(TQ_HIP_SHIM ${TQ_HIP_SRC}/shim)
+
+set(TQLLM_HIP_CU_SOURCES
+  src/core/common_kernels.cu
+  src/experts/moe_common.cu
+  src/formats/weight/mxfp4_transpose.cu
+  src/spec/gumbel_gpu.cu
+  src/models/mistral/nemochonk/nemochonk_kernels.cu
+  src/models/mistral/nemochonk/nemochonk_gdp.cu
+  src/models/mistral/nemochonk/nemochonk_attn.cu
+)
+set_source_files_properties(${TQLLM_HIP_CU_SOURCES} PROPERTIES LANGUAGE HIP)
+# Preserve explicit __fadd_rn/__fmul_rn separate rounding in FITQ 2.0 kernels (matching CUDA & cpu_fitq2 -ffp-contract=off).
+set_source_files_properties(
+  ${TQ_HIP_SRC}/fitq2_act_hip.hip
+  ${TQ_HIP_SRC}/fitq2_dense_plain8_hip.hip
+  ${TQ_HIP_SRC}/fitq2_dense_lo_hip.hip
+  ${TQ_HIP_SRC}/fitq2_dense_hi_hip.hip
+  ${TQ_HIP_SRC}/fitq2_experts_hip.hip
+  PROPERTIES COMPILE_OPTIONS "-ffp-contract=off"
+)
+
+set(TQLLM_HIP_SOURCES
+  src/engine/model.cpp
+  src/engine/registry.cpp
+  src/core/tp_comm_host.cpp
+  src/core/tp_comm_inproc.cpp
+  src/backends/cuda/split_launch.cpp
+  src/backends/cuda/builtin_nemochonk.cpp
+  src/formats/weight/dequant.cpp
+  src/formats/weight/tqsense.cpp
+  src/formats/weight/weight_registry.cpp
+  src/formats/weight/fp.cpp
+  src/formats/weight/mxfp4.cpp
+  src/formats/weight/fitq/fitq2.cpp
+  src/experts/mixed_expert_cache.cpp
+  src/experts/mixed_expert_cache_ops.cpp
+  src/experts/mixed_expert_cache_tier.cpp
+  src/experts/host_tier_speeds.cpp
+  src/experts/moe_cpu_pool.cpp
+  src/spec/suffix_copy.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda_load.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda_setup_experts.cpp
+  src/models/mistral/nemochonk/nemochonk_kv.cpp
+  src/models/mistral/nemochonk/nemochonk_host_tier.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda_mtp.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda_forward.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda_graph.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda_moe.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda_prefill.cpp
+  ${TQLLM_HIP_CU_SOURCES}
+  $<TARGET_OBJECTS:tqllm-gguf-mapped-host>
+  $<TARGET_OBJECTS:tqllm-cpu-x3-host>
+  $<TARGET_OBJECTS:tqllm-cpu-experts-host>
+  $<TARGET_OBJECTS:tqllm-host-tier-exec-host>
+  ${TQ_HIP_SRC}/device_caps_hip.cpp
+  ${TQ_HIP_SRC}/kv_memory_hip.cpp
+  ${TQ_HIP_SRC}/fp_hip.hip
+  ${TQ_HIP_SRC}/mxfp4_hip.hip
+  ${TQ_HIP_SRC}/mxfp4_experts_hip.hip
+  ${TQ_HIP_SRC}/fitq2_act_hip.hip
+  ${TQ_HIP_SRC}/fitq2_dense_plain8_hip.hip
+  ${TQ_HIP_SRC}/fitq2_dense_lo_hip.hip
+  ${TQ_HIP_SRC}/fitq2_dense_hi_hip.hip
+  ${TQ_HIP_SRC}/fitq2_experts_hip.hip
+  ${TQ_HIP_SRC}/moe_hip.hip
+  ${TQ_HIP_SRC}/nemochonk_stubs_hip.cpp
+  ${TQ_HIP_SRC}/builtin_hip.cpp
+)
+target_sources(tqllm PRIVATE ${TQLLM_HIP_SOURCES})
+if(BUILD_SHARED_LIBS)
+  set_target_properties(tqllm-cpu-experts-host PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+set_source_files_properties(src/core/tp_comm_host.cpp PROPERTIES COMPILE_DEFINITIONS TQLLM_COMMIT="${TQLLM_COMMIT}")
+target_include_directories(tqllm BEFORE PRIVATE ${TQ_HIP_SHIM})
+target_include_directories(tqllm PRIVATE ${TQ_HIP_SRC} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(tqllm PUBLIC hip::host roc::hipblas Threads::Threads)
+target_compile_definitions(tqllm PUBLIC TQLLM_WITH_HIP=1 HIP_API_PER_THREAD_DEFAULT_STREAM=1)
+target_compile_options(tqllm PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-fgpu-default-stream=per-thread>)
+
+# OpenAI-compatible server over the HIP backend (CUDA-only parts in tools/tqserve.cpp stay under TQLLM_WITH_CUDA).
+add_executable(tqserve tools/tqserve.cpp)
+target_include_directories(tqserve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tools
+                           ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_link_libraries(tqserve PRIVATE tqllm tqjinja)
+target_compile_definitions(tqserve PRIVATE TQLLM_COMMIT="${TQLLM_COMMIT}")
+install(TARGETS tqserve RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+if(BUILD_TESTING)
+  # Graph capture ownership test (runs on CPU without a GPU; exercises graph_capture.hpp against the HIP shim).
+  add_executable(test-graph-ownership tests/graph_ownership.cpp)
+  target_include_directories(test-graph-ownership BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_link_libraries(test-graph-ownership PRIVATE hip::host)
+  add_test(NAME graph_ownership COMMAND test-graph-ownership)
+
+  # Device / runtime tests compiled for all configured HIP targets (run locally on RDNA3/RDNA4 hardware).
+  set_source_files_properties(tests/kv_mem_count.cu tests/graph_runner.cu PROPERTIES LANGUAGE HIP)
+
+  add_executable(test-kv-mem-count tests/kv_mem_count.cu)
+  target_include_directories(test-kv-mem-count BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_link_libraries(test-kv-mem-count PRIVATE tqllm)
+  add_test(NAME kv_mem_count COMMAND test-kv-mem-count)
+
+  add_executable(test-graph-runner tests/graph_runner.cu $<TARGET_OBJECTS:tqllm-os-host>)
+  target_include_directories(test-graph-runner BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_link_libraries(test-graph-runner PRIVATE hip::host)
+  add_test(NAME graph_runner COMMAND test-graph-runner)
+
+  add_executable(test-tp-comm-host tests/tp_comm_host.cpp)
+  target_include_directories(test-tp-comm-host BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_link_libraries(test-tp-comm-host PRIVATE tqllm)
+  add_test(NAME tp-comm-host COMMAND test-tp-comm-host)
+
+  add_executable(test-tp-comm-inproc tests/tp_comm_inproc.cpp)
+  target_include_directories(test-tp-comm-inproc BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_link_libraries(test-tp-comm-inproc PRIVATE tqllm)
+  add_test(NAME tp-comm-inproc COMMAND test-tp-comm-inproc)
+
+  add_executable(test-hip-device tests/hip_device.hip)
+  target_include_directories(test-hip-device BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_include_directories(test-hip-device PRIVATE ${TQ_HIP_SRC})
+  target_link_libraries(test-hip-device PRIVATE tqllm)
+  add_test(NAME hip-device COMMAND test-hip-device)
+
+  add_executable(test-nemochonk-hip tests/nemochonk_hip.cpp)
+  target_include_directories(test-nemochonk-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_include_directories(test-nemochonk-hip PRIVATE ${TQ_HIP_SRC})
+  target_link_libraries(test-nemochonk-hip PRIVATE tqllm-nemochonk-host tqllm)
+  add_test(NAME nemochonk-hip COMMAND test-nemochonk-hip)
+
+  add_executable(test-fitq2-hip tests/fitq2_hip.cpp)
+  target_include_directories(test-fitq2-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_include_directories(test-fitq2-hip PRIVATE ${TQ_HIP_SRC})
+  target_link_libraries(test-fitq2-hip PRIVATE tqllm-nemochonk-host tqllm)
+  add_test(NAME fitq2-hip COMMAND test-fitq2-hip)
+
+  list(APPEND TQLLM_BACKEND_GPU_TESTS kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device nemochonk-hip fitq2-hip)
+  set_tests_properties(${TQLLM_BACKEND_GPU_TESTS} PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
+endif()

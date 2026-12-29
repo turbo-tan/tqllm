@@ -23,6 +23,11 @@ bool nemochonk_prompt_reuse(const EngineOptions & o) {
     return o.prompt_cache_or(true);
 }
 
+void require_dense_quant_caps(NemoChonkDenseQuant dq) {
+    if (dq != NemoChonkDenseQuant::Off && !tqllm::has_mma_m16n8())
+        throw std::invalid_argument("NemoChonk: --dense-quant requires MMA dense requantization (use --dense-quant off)");
+}
+
 bool nemochonk_use_mtp(const NemoChonkConfig & cfg, const EngineOptions & o) {
     if (o.native_mtp && o.no_mtp)
         throw std::invalid_argument("--mtp and --no-mtp are exclusive");
@@ -111,11 +116,13 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         const uint64_t eff_margin_est = std::max<uint64_t>(margin, uint64_t(384) << 20);
         const uint64_t my_fixed_est = std::max(uint64_t(1) << 30, eff_margin_est + plan_off.scratch_per_rank_bytes);
         const NemoChonkRankMemory my_mem{fr > my_fixed_est ? uint64_t(fr) - my_fixed_est : 0u,
-                                         tqllm_cuda::Fp8Gemm::mxfp8_supported(), tqllm_cuda::nvfp4_mma_available()};
+                                         tqllm_cuda::Fp8Gemm::mxfp8_supported(), tqllm_cuda::nvfp4_mma_available(),
+                                         tqllm::has_mma_m16n8()};
         std::vector<NemoChonkRankMemory> rank_mem(size_t(comm->world()));
         comm->ctl_all_gather(&my_mem, rank_mem.data(), sizeof my_mem);
         const NemoChonkDenseQuant dense_quant = nemochonk_resolve_split_dense_quant(
             o.dense_quant, rank_mem, plan_off.non_expert_bytes + plan_off.routed_expert_bytes + plan_off.head_bytes);
+        require_dense_quant_caps(dense_quant);
         const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, dense_quant, o.nemo_chunk);
         const uint64_t eff_margin = std::max<uint64_t>(margin, uint64_t(384) << 20);
         const uint64_t fixed = std::max(uint64_t(1) << 30, eff_margin + plan.scratch_per_rank_bytes);
@@ -224,7 +231,7 @@ void register_nemochonk() {
                                 hf_folder_arch(p.string()) == "nemochonk";
                      }, [](const std::string & m, const std::string &, uint32_t c, int slots, const EngineOptions & o) {
                          one_slot(slots, "NemoChonk");
-                         tqllm::require_mma("NemoChonk (CUDA engine)");
+                         tqllm::require_bf16("NemoChonk");
                          if (o.split_experts || (o.tp_world > 1 && !o.split_layers))
                              throw std::invalid_argument("NemoChonk uses --split layer for multiple GPUs");
                          if (!o.lora.empty())
@@ -281,7 +288,8 @@ void register_nemochonk() {
                          const uint64_t avail_b = eff_cap_b > margin ? (eff_cap_b - margin) : 0u;
                          const bool vram_constrained = (avail_b > 0u) && (need_off > avail_b);
                          const NemoChonkDenseQuant dense_quant = nemochonk_resolve_dense_quant(
-                             o.dense_quant, mxfp8_native, nvfp4_native, vram_constrained);
+                             o.dense_quant, mxfp8_native, nvfp4_native, vram_constrained, tqllm::has_mma_m16n8());
+                         require_dense_quant_caps(dense_quant);
                          uint32_t start_c = c;
                          if (o.fit && o.fit_lossy && !o.exact_strict && eff_cap_b > 0 && eff_cap_b <= kNemoChonkLowVramContextThreshold) {
                              const auto bplan = nemochonk_plan_budget(

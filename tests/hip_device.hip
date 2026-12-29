@@ -1,0 +1,900 @@
+// AMD ROCm/HIP device & runtime foundation smoke test (runs on wave32 RDNA3/RDNA4 GPUs; skips with exit 77 without one).
+// Verifies: device_caps() / require_mma(), HipKvMemory + KvPool/KvStore round-trip + dev_bytes(),
+// wave32 warp-sync wrappers (including divergent half-wave and sparse-mask reduce_or) + native sudot4, and hipBLAS SGEMM.
+#include "dev_alloc.cuh"
+#include "device_caps.hpp"
+#include "hip_caps_rules.hpp"
+#include "hip_device.cuh"
+#include "kv_store.hpp"
+#include "registry.hpp"
+
+#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+int g_fails = 0;
+void check(bool ok, const char * what) {
+    std::printf("%-64s %s\n", what, ok ? "ok" : "FAIL");
+    if (!ok) ++g_fails;
+}
+
+struct ScopedStream {
+    hipStream_t s = nullptr;
+    ~ScopedStream() {
+        if (s) {
+            (void) hipStreamSynchronize(s);
+            (void) hipStreamDestroy(s);
+        }
+    }
+};
+
+struct ScopedHipBlas {
+    hipblasHandle_t h = nullptr;
+    ~ScopedHipBlas() {
+        if (h) (void) hipblasDestroy(h);
+    }
+};
+
+struct ScopedHostBuf {
+    tqllm::KvMemory & mem;
+    void * p = nullptr;
+    ~ScopedHostBuf() {
+        if (p) mem.host_free(p);
+    }
+};
+
+// Always launched as <<<1, 32>>> (one wave32).
+__global__ void k_wave32_and_dp4a(const int * a_s8, const int * b_s8, const unsigned int * a_u8,
+                                  const int * c_in, int * out_s8, int * out_u8s8,
+                                  int * out_wave_info) {
+    const int tid = int(threadIdx.x);
+    out_s8[tid] = tqllm_hip::dp4a_s8(a_s8[tid], b_s8[tid], c_in[tid]);
+    out_u8s8[tid] = tqllm_hip::dp4a_u8s8(a_u8[tid], b_s8[tid], c_in[tid]);
+
+    int sum = tid + 1;
+    for (int off = 16; off > 0; off >>= 1) sum += tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, sum, off);
+    const int down1 = tqllm_hip::shfl_down(tqllm_hip::kWave32Mask, tid, 1u);
+    const uint32_t even_mask = tqllm_hip::ballot(tqllm_hip::kWave32Mask, (tid & 1) == 0);
+    const unsigned int full_or = tqllm_hip::reduce_or(tqllm_hip::kWave32Mask, 1u << (tid & 15));
+
+    // Divergent 16-lane half-wave reduce_or: low half gets 0x0000ffff, high half gets 0xffff0000.
+    const uint32_t half_mask = (tid < 16) ? 0x0000ffffu : 0xffff0000u;
+    const unsigned int half_or = tqllm_hip::reduce_or(half_mask, 1u << tid);
+
+    // Sparse-mask reduce_or on lanes 0 and 2: 0x00000002 | 0x00000004 == 0x00000006 (catches logical || bug).
+    unsigned int sparse_or = 0u;
+    if (tid == 0 || tid == 2) {
+        sparse_or = tqllm_hip::reduce_or(0x00000005u, tid == 0 ? 0x2u : 0x4u);
+    }
+
+    if (tid == 0) {
+        out_wave_info[0] = warpSize;
+        out_wave_info[1] = sum;
+        out_wave_info[2] = down1;
+        out_wave_info[3] = static_cast<int>(even_mask);
+        out_wave_info[4] = static_cast<int>(full_or);
+        out_wave_info[5] = static_cast<int>(half_or);
+        out_wave_info[7] = static_cast<int>(sparse_or);
+    }
+    if (tid == 16) {
+        out_wave_info[6] = static_cast<int>(half_or);
+    }
+}
+
+template <class AByte>
+int ref_dp4a(uint32_t a, int b, int c) {
+    int acc = c;
+    for (int i = 0; i < 4; ++i) {
+        const AByte av = static_cast<AByte>((a >> (8 * i)) & 0xffu);
+        const int8_t bv = static_cast<int8_t>((b >> (8 * i)) & 0xff);
+        acc += int(av) * int(bv);
+    }
+    return acc;
+}
+
+int pack4_s8(int8_t x0, int8_t x1, int8_t x2, int8_t x3) {
+    return int(uint32_t(uint8_t(x0)) | (uint32_t(uint8_t(x1)) << 8) |
+               (uint32_t(uint8_t(x2)) << 16) | (uint32_t(uint8_t(x3)) << 24));
+}
+
+unsigned int pack4_u8(uint8_t x0, uint8_t x1, uint8_t x2, uint8_t x3) {
+    return uint32_t(x0) | (uint32_t(x1) << 8) | (uint32_t(x2) << 16) | (uint32_t(x3) << 24);
+}
+
+void test_device_caps() {
+    const tqllm::DeviceCaps caps = tqllm::device_caps();
+    check(caps.cc == 0 && !caps.mma_m16n8 && !caps.ldmatrix, "device_caps reports non-NVIDIA (no mma_m16n8 / ldmatrix)");
+    check(caps.dp4a && caps.sm_count > 0, "device_caps reports wave32 RDNA3/4 dp4a and positive CU count");
+    bool threw = false;
+    try {
+        tqllm::require_mma("hip_device_test");
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    check(threw, "require_mma refuses cleanly on HIP");
+}
+
+void test_kv_memory_and_store(hipStream_t stream) {
+    auto mem = tqllm::make_kv_memory(stream);
+    check(mem != nullptr && mem->granule() == 0, "make_kv_memory returns HipKvMemory with granule() == 0");
+
+    const size_t before = tqllm_cuda::dev_bytes();
+    const tqllm::KvGeometry geo{/*layers=*/2, /*key_row=*/256, /*value_row=*/256, /*page=*/16, /*device_rows=*/-1};
+    {
+        tqllm::KvPool pool(*mem, geo, /*device_pages=*/2, /*host_pages=*/1);
+        check(tqllm_cuda::dev_bytes() == before + pool.bytes(tqllm::KvTier::device),
+              "KvPool device pages are counted in dev_bytes()");
+
+        auto store = tqllm::kv_store_policy("paged")->make(pool, /*max_positions=*/32);
+        check(store->reserve(16), "paged KvStore reserves 16 positions");
+
+        const size_t row_bytes = 256;
+        std::vector<uint8_t> src(row_bytes), dst(row_bytes, 0);
+        for (size_t i = 0; i < row_bytes; ++i) src[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xffu);
+
+        ScopedHostBuf h_src{*mem, mem->host_alloc(row_bytes)};
+        ScopedHostBuf h_dst{*mem, mem->host_alloc(row_bytes)};
+        check(h_src.p != nullptr && h_dst.p != nullptr, "HipKvMemory host_alloc succeeds");
+        if (h_src.p && h_dst.p) {
+            std::memcpy(h_src.p, src.data(), row_bytes);
+            void * k_row = store->row(0, /*key=*/true, /*pos=*/3);
+            void * v_row = store->row(1, /*key=*/false, /*pos=*/7);
+            check(k_row != nullptr && v_row != nullptr, "KvStore returns valid device row pointers");
+            if (k_row && v_row) {
+                mem->copy(k_row, h_src.p, row_bytes);
+                mem->copy(v_row, k_row, row_bytes);
+                mem->copy(h_dst.p, v_row, row_bytes);
+                mem->sync();
+                const bool synced = hipGetLastError() == hipSuccess;
+                check(synced, "HipKvMemory sync succeeds");
+                if (synced) {
+                    std::memcpy(dst.data(), h_dst.p, row_bytes);
+                    check(src == dst, "HipKvMemory H2D -> D2D -> D2H copy is byte-exact");
+                }
+            }
+        }
+    }
+    check(tqllm_cuda::dev_bytes() == before, "KvPool destruction returns dev_bytes() to baseline");
+}
+
+void test_wave32_and_sudot4(hipStream_t stream) {
+    constexpr int kN = 32;
+    std::vector<int> h_a(kN), h_b(kN), h_c(kN), got_s8(kN, 0), got_u8(kN, 0);
+    std::vector<unsigned int> h_au(kN);
+    h_a[0] = pack4_s8(-128, 127, -1, 64);
+    h_b[0] = pack4_s8(-128, -128, 127, -3);
+    h_au[0] = pack4_u8(255, 128, 1, 0);
+    h_c[0] = -1000;
+    for (int i = 1; i < kN; ++i) {
+        h_a[size_t(i)] = pack4_s8(int8_t(i * 7 - 100), int8_t(-i * 3), int8_t(i * 5 - 40), int8_t(127 - i));
+        h_b[size_t(i)] = pack4_s8(int8_t(50 - i * 4), int8_t(i * 2 - 30), int8_t(-128 + i), int8_t(i - 16));
+        h_au[size_t(i)] = pack4_u8(uint8_t(i * 8), uint8_t(255 - i * 5), uint8_t(i * 3 + 1), uint8_t(128 + i));
+        h_c[size_t(i)] = (i & 1) ? i * 17 : -i * 19;
+    }
+
+    tqllm_cuda::DevBuf d_a(kN * sizeof(int)), d_b(kN * sizeof(int)), d_au(kN * sizeof(unsigned int)),
+        d_c(kN * sizeof(int)), d_out_s8(kN * sizeof(int)), d_out_u8(kN * sizeof(int)), d_info(8 * sizeof(int));
+    const bool upload_ok =
+        hipMemcpyAsync(d_a.p, h_a.data(), kN * sizeof(int), hipMemcpyHostToDevice, stream) == hipSuccess &&
+        hipMemcpyAsync(d_b.p, h_b.data(), kN * sizeof(int), hipMemcpyHostToDevice, stream) == hipSuccess &&
+        hipMemcpyAsync(d_au.p, h_au.data(), kN * sizeof(unsigned int), hipMemcpyHostToDevice, stream) == hipSuccess &&
+        hipMemcpyAsync(d_c.p, h_c.data(), kN * sizeof(int), hipMemcpyHostToDevice, stream) == hipSuccess;
+    check(upload_ok, "upload wave32/sudot4 inputs");
+
+    int info[8] = {};
+    bool run_ok = false;
+    if (upload_ok) {
+        k_wave32_and_dp4a<<<1, 32, 0, stream>>>(d_a.as<int>(), d_b.as<int>(), d_au.as<unsigned int>(),
+                                                d_c.as<int>(), d_out_s8.as<int>(), d_out_u8.as<int>(),
+                                                d_info.as<int>());
+        run_ok = hipGetLastError() == hipSuccess &&
+                 hipMemcpyAsync(got_s8.data(), d_out_s8.p, kN * sizeof(int), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                 hipMemcpyAsync(got_u8.data(), d_out_u8.p, kN * sizeof(int), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                 hipMemcpyAsync(info, d_info.p, sizeof(info), hipMemcpyDeviceToHost, stream) == hipSuccess;
+    }
+    const bool synced = hipStreamSynchronize(stream) == hipSuccess;
+    check(run_ok && synced, "wave32/sudot4 kernel launch and copyback");
+    if (!run_ok || !synced) return;
+
+    check(info[0] == 32 && info[1] == 528 && info[2] == 1 &&
+              static_cast<uint32_t>(info[3]) == 0x55555555u &&
+              static_cast<uint32_t>(info[4]) == 0x0000ffffu &&
+              static_cast<uint32_t>(info[5]) == 0x0000ffffu &&
+              static_cast<uint32_t>(info[6]) == 0xffff0000u &&
+              static_cast<uint32_t>(info[7]) == 0x00000006u,
+          "wave32 warpSize, shfl, ballot, full/half/sparse reduce_or exact");
+
+    bool s8_ok = true, u8_ok = true;
+    for (int i = 0; i < kN; ++i) {
+        if (got_s8[size_t(i)] != ref_dp4a<int8_t>(static_cast<uint32_t>(h_a[size_t(i)]), h_b[size_t(i)], h_c[size_t(i)]))
+            s8_ok = false;
+        if (got_u8[size_t(i)] != ref_dp4a<uint8_t>(h_au[size_t(i)], h_b[size_t(i)], h_c[size_t(i)]))
+            u8_ok = false;
+    }
+    check(s8_ok && u8_ok, "native sudot4 dp4a_s8 and dp4a_u8s8 match CPU reference");
+}
+
+void test_hipblas_sgemm(hipStream_t stream) {
+    constexpr int M = 4, N = 4, K = 4;
+    std::vector<float> h_a(M * K), h_b(K * N), h_c(M * N, 0.0f), ref(M * N, 0.0f);
+    for (int i = 0; i < M * K; ++i) h_a[size_t(i)] = float((i % 7) - 3) * 0.5f;
+    for (int i = 0; i < K * N; ++i) h_b[size_t(i)] = float(((i * 3) % 5) - 2) * 0.25f;
+    for (int c = 0; c < N; ++c)
+        for (int r = 0; r < M; ++r)
+            for (int k = 0; k < K; ++k)
+                ref[size_t(r + c * M)] += h_a[size_t(r + k * M)] * h_b[size_t(k + c * K)];
+
+    tqllm_cuda::DevBuf d_a(h_a.size() * sizeof(float)), d_b(h_b.size() * sizeof(float)),
+        d_c(h_c.size() * sizeof(float));
+    ScopedHipBlas blas;
+    const bool setup_ok = hipblasCreate(&blas.h) == HIPBLAS_STATUS_SUCCESS &&
+                          hipblasSetStream(blas.h, stream) == HIPBLAS_STATUS_SUCCESS &&
+                          hipMemcpyAsync(d_a.p, h_a.data(), d_a.bytes, hipMemcpyHostToDevice, stream) == hipSuccess &&
+                          hipMemcpyAsync(d_b.p, h_b.data(), d_b.bytes, hipMemcpyHostToDevice, stream) == hipSuccess;
+    const float alpha = 1.0f, beta = 0.0f;
+    const bool submitted = setup_ok &&
+                           hipblasSgemm(blas.h, HIPBLAS_OP_N, HIPBLAS_OP_N, M, N, K, &alpha,
+                                        d_a.as<float>(), M, d_b.as<float>(), K, &beta, d_c.as<float>(), M) ==
+                               HIPBLAS_STATUS_SUCCESS &&
+                           hipMemcpyAsync(h_c.data(), d_c.p, d_c.bytes, hipMemcpyDeviceToHost, stream) == hipSuccess;
+    const bool synced = hipStreamSynchronize(stream) == hipSuccess;
+
+    bool vals_ok = submitted && synced;
+    for (size_t i = 0; vals_ok && i < h_c.size(); ++i) {
+        if (!std::isfinite(h_c[i]) || std::fabs(h_c[i] - ref[i]) > 1e-5f) vals_ok = false;
+    }
+    check(vals_ok, "hipBLAS SGEMM matches CPU reference");
+}
+
+void test_builtin_refusal() {
+    const tqllm::EngineEntry * ent = tqllm::find_engine("unported_model.gguf");
+    bool refused = false;
+    if (ent && ent->make) {
+        try {
+            (void) ent->make("unported_model.gguf", "", 1024, 1, tqllm::EngineOptions{});
+        } catch (const std::invalid_argument & ex) {
+            refused = std::strstr(ex.what(), "HIP backend") != nullptr;
+        }
+    }
+    check(refused, "builtin_hip refuses unported models cleanly");
+}
+
+void test_shim_ptds_and_peer(hipStream_t stream, int dev) {
+    cudaEvent_t ev = nullptr;
+    const bool ev_ok = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess &&
+                       cudaEventRecordWithFlags(ev, nullptr, 0) == cudaSuccess &&
+                       cudaEventSynchronize(ev) == cudaSuccess;
+    if (ev) (void) cudaEventDestroy(ev);
+    check(ev_ok, "shim cudaEventRecordWithFlags works on null per-thread stream");
+
+    // Capture same-device cudaMemcpyPeerAsync in a HIP graph and replay with updated source data.
+    tqllm_cuda::DevBuf d_src(sizeof(int)), d_dst(sizeof(int));
+    int v1 = 111, v2 = 222, got1 = 0, got2 = 0;
+    cudaGraph_t gr = nullptr;
+    cudaGraphExec_t ge = nullptr;
+    bool ok = cudaMemcpyAsync(d_src.p, &v1, sizeof(int), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+              cudaStreamSynchronize(stream) == cudaSuccess &&
+              cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+    if (ok) {
+        ok = cudaMemcpyPeerAsync(d_dst.p, dev, d_src.p, dev, sizeof(int), stream) == cudaSuccess &&
+             cudaStreamEndCapture(stream, &gr) == cudaSuccess && gr != nullptr;
+    }
+    size_t nodes = 0;
+    if (ok) ok = cudaGraphGetNodes(gr, nullptr, &nodes) == cudaSuccess && nodes >= 1 &&
+                 cudaGraphInstantiate(&ge, gr, 0) == cudaSuccess && ge != nullptr;
+    if (gr) (void) cudaGraphDestroy(gr);
+    if (ok) {
+        ok = cudaGraphLaunch(ge, stream) == cudaSuccess &&
+             cudaMemcpyAsync(&got1, d_dst.p, sizeof(int), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+             cudaStreamSynchronize(stream) == cudaSuccess &&
+             cudaMemcpyAsync(d_src.p, &v2, sizeof(int), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+             cudaGraphLaunch(ge, stream) == cudaSuccess &&
+             cudaMemcpyAsync(&got2, d_dst.p, sizeof(int), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+             cudaStreamSynchronize(stream) == cudaSuccess;
+    }
+    if (ge) (void) cudaGraphExecDestroy(ge);
+    check(ok && got1 == v1 && got2 == v2, "shim cudaMemcpyPeerAsync captures same-device D2D and replays");
+
+    // Cross-device cudaMemcpyPeerAsync inside active capture must invalidate capture, set last error, and clear *out.
+    cudaGraph_t bad_gr = reinterpret_cast<cudaGraph_t>(uintptr_t(0xdeadbeefu));
+    const bool began = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+    bool cross_inv = false;
+    if (began) {
+        const cudaError_t peer_same = cudaMemcpyPeerAsync(d_dst.p, dev, d_src.p, dev, sizeof(int), stream);
+        const cudaError_t peer_cross = cudaMemcpyPeerAsync(d_dst.p, dev + 1, d_src.p, dev, sizeof(int), stream);
+        const cudaError_t last_e = cudaGetLastError();
+        const cudaError_t end_e = cudaStreamEndCapture(stream, &bad_gr);
+        (void) cudaGetLastError();
+        cross_inv = peer_same == cudaSuccess && peer_cross == hipErrorStreamCaptureUnsupported &&
+                    last_e == hipErrorStreamCaptureUnsupported &&
+                    end_e == cudaErrorStreamCaptureInvalidated && bad_gr == nullptr;
+    }
+    check(began && cross_inv, "shim captured cross-device cudaMemcpyPeerAsync invalidates capture and clears *out");
+
+    // Non-invalidated cudaStreamEndCapture error must clear *out (ROCm 7.1.1 otherwise writes stack garbage).
+    cudaGraph_t stale = reinterpret_cast<cudaGraph_t>(uintptr_t(0xdeadbeefu));
+    const cudaError_t end_idle = cudaStreamEndCapture(stream, &stale);
+    (void) cudaGetLastError();
+    check(end_idle != cudaSuccess && stale == nullptr, "shim cudaStreamEndCapture clears *out on non-invalidated error");
+
+    // Invalid same-device index must still be rejected by cudaMemcpyPeerAsync.
+    const cudaError_t bad_dev = cudaMemcpyPeerAsync(d_dst.p, -1, d_src.p, -1, sizeof(int), stream);
+    (void) cudaGetLastError();
+    check(bad_dev != cudaSuccess, "shim cudaMemcpyPeerAsync rejects invalid same-device index");
+
+    // cudaMallocAsync / cudaFreeAsync: ROCm 7.1 gfx1201 sync-interleave regression, capture invalidation,
+    // invalidated-stream status reset on cudaStreamEndCapture, and sibling-capture preservation.
+    bool interleave_ok = true;
+    for (int iter = 0; iter < 25 && interleave_ok; ++iter) {
+        void * sync_p = nullptr;
+        void * async_p = nullptr;
+        if (cudaMalloc(&sync_p, 65536) != cudaSuccess || !sync_p) { interleave_ok = false; break; }
+        if (cudaMallocAsync(&async_p, 131072, nullptr) != cudaSuccess || !async_p) {
+            (void) cudaFree(sync_p);
+            interleave_ok = false;
+            break;
+        }
+        interleave_ok = cudaMemsetAsync(async_p, iter & 255, 131072, nullptr) == cudaSuccess &&
+                        cudaFreeAsync(async_p, nullptr) == cudaSuccess &&
+                        cudaFree(sync_p) == cudaSuccess;
+    }
+    check(interleave_ok, "shim cudaMallocAsync/cudaFreeAsync survives 25 interleaved hipMalloc cycles");
+
+    // Explicit cudaStreamLegacy sentinel must not crash in hipStreamGetDevice.
+    void * leg_p = nullptr;
+    bool legacy_ok = cudaMallocAsync(&leg_p, 512, cudaStreamLegacy) == cudaSuccess && leg_p != nullptr &&
+                     cudaMemsetAsync(leg_p, 0x5A, 512, cudaStreamLegacy) == cudaSuccess &&
+                     cudaFreeAsync(leg_p, cudaStreamLegacy) == cudaSuccess;
+    check(legacy_ok, "shim cudaMallocAsync/cudaFreeAsync works on explicit cudaStreamLegacy");
+
+    auto check_capture_invalidates = [&](cudaStream_t cap_s, bool test_free) {
+        void * pre = nullptr;
+        if (test_free && (cudaMalloc(&pre, 256) != cudaSuccess || !pre)) return false;
+        bool pass = cudaStreamBeginCapture(cap_s, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+        if (pass) {
+            // Record a real node before invalidating so non-empty capture reset is verified.
+            pass = cudaMemsetAsync(d_dst.p, 1, sizeof(int), cap_s) == cudaSuccess;
+            cudaError_t e1 = cudaSuccess, e2 = cudaSuccess, l1 = cudaSuccess, l2 = cudaSuccess;
+            if (!test_free) {
+                void * p1 = reinterpret_cast<void *>(uintptr_t(0x1u));
+                e1 = cudaMallocAsync(&p1, 1024, cap_s);
+                l1 = cudaGetLastError();
+                void * p2 = reinterpret_cast<void *>(uintptr_t(0x1u));
+                e2 = cudaMallocAsync(&p2, 1024, cap_s);
+                l2 = cudaGetLastError();
+                pass = pass && (p1 == nullptr && p2 == nullptr);
+            } else {
+                e1 = cudaFreeAsync(pre, cap_s);
+                l1 = cudaGetLastError();
+                e2 = cudaFreeAsync(pre, cap_s);
+                l2 = cudaGetLastError();
+            }
+            cudaGraph_t out_g = reinterpret_cast<cudaGraph_t>(uintptr_t(0xdeadbeefu));
+            const cudaError_t ee = cudaStreamEndCapture(cap_s, &out_g);
+            const cudaError_t le = cudaGetLastError();
+            cudaStreamCaptureStatus st_after = cudaStreamCaptureStatusActive;
+            const cudaError_t qe = cudaStreamIsCapturing(cap_s, &st_after);
+            const cudaError_t em = cudaMemsetAsync(d_dst.p, 2, sizeof(int), cap_s);
+            const cudaError_t es = cudaStreamSynchronize(cap_s);
+            pass = pass && e1 == cudaErrorStreamCaptureUnsupported && l1 == cudaErrorStreamCaptureUnsupported &&
+                   e2 == cudaErrorStreamCaptureInvalidated && l2 == cudaErrorStreamCaptureInvalidated &&
+                   ee == cudaErrorStreamCaptureInvalidated && le == cudaErrorStreamCaptureInvalidated &&
+                   out_g == nullptr && qe == cudaSuccess && st_after == cudaStreamCaptureStatusNone &&
+                   em == cudaSuccess && es == cudaSuccess;
+        }
+        if (pre && cudaFree(pre) != cudaSuccess) {
+            (void) cudaGetLastError();
+            pass = false;
+        }
+        return pass;
+    };
+    check(check_capture_invalidates(stream, false), "shim cudaMallocAsync invalidates explicit capture and resets stream");
+    check(check_capture_invalidates(stream, true), "shim cudaFreeAsync invalidates explicit capture without freeing ptr");
+    check(check_capture_invalidates(nullptr, false), "shim cudaMallocAsync invalidates PTDS capture and resets stream");
+
+    // Sibling capture on `stream` must survive cudaMallocAsync/cudaFreeAsync on an independent stream.
+    cudaStream_t sibling = nullptr;
+    bool sib_ok = cudaStreamCreateWithFlags(&sibling, cudaStreamNonBlocking) == cudaSuccess;
+    if (sib_ok) {
+        sib_ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+        void * sib_p = nullptr;
+        if (sib_ok) sib_ok = cudaMallocAsync(&sib_p, 512, sibling) == cudaSuccess && sib_p != nullptr;
+        if (sib_p) sib_ok = (cudaFreeAsync(sib_p, sibling) == cudaSuccess) && sib_ok;
+        cudaGraph_t sib_g = nullptr;
+        const cudaError_t ee = cudaStreamEndCapture(stream, &sib_g);
+        sib_ok = sib_ok && ee == cudaSuccess && sib_g != nullptr;
+        if (sib_g) (void) cudaGraphDestroy(sib_g);
+        (void) cudaStreamDestroy(sibling);
+    }
+    check(sib_ok, "shim cudaMallocAsync/cudaFreeAsync on sibling stream preserves active capture");
+
+    // Forked-capture invalidation propagation (both joined and unjoined forks with captured work on child + sibling
+    // child2, while an independent capture `ind` remains alive in parallel): ending origin must return 901 with null
+    // graph and leave every forked stream reusable for both eager work and subsequent forked recapture.
+    auto check_fork_invalidates = [&](bool joined, bool test_free) {
+        cudaStream_t orig = nullptr, c1 = nullptr, c2 = nullptr, ind = nullptr;
+        cudaEvent_t fork_ev = nullptr, join1 = nullptr, join2 = nullptr;
+        void * pre = nullptr;
+        bool ok_f = cudaStreamCreateWithFlags(&orig, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaStreamCreateWithFlags(&c1, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaStreamCreateWithFlags(&c2, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaStreamCreateWithFlags(&ind, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&fork_ev, cudaEventDisableTiming) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&join1, cudaEventDisableTiming) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&join2, cudaEventDisableTiming) == cudaSuccess &&
+                    (!test_free || (cudaMalloc(&pre, 256) == cudaSuccess && pre != nullptr));
+        if (ok_f) {
+            ok_f = cudaStreamBeginCapture(ind, cudaStreamCaptureModeThreadLocal) == cudaSuccess &&
+                   cudaMemsetAsync(d_src.p, 3, sizeof(int), ind) == cudaSuccess &&
+                   cudaStreamBeginCapture(orig, cudaStreamCaptureModeThreadLocal) == cudaSuccess &&
+                   cudaEventRecord(fork_ev, orig) == cudaSuccess &&
+                   cudaStreamWaitEvent(c1, fork_ev, 0) == cudaSuccess &&
+                   cudaStreamWaitEvent(c2, fork_ev, 0) == cudaSuccess &&
+                   cudaMemsetAsync(d_dst.p, 4, sizeof(int), c1) == cudaSuccess &&
+                   cudaMemsetAsync(d_dst.p, 5, sizeof(int), c2) == cudaSuccess;
+            if (ok_f && joined) {
+                // Establish real captured join dependencies BEFORE invalidation so the already-joined fork is tested.
+                ok_f = cudaEventRecord(join1, c1) == cudaSuccess &&
+                       cudaStreamWaitEvent(orig, join1, 0) == cudaSuccess &&
+                       cudaEventRecord(join2, c2) == cudaSuccess &&
+                       cudaStreamWaitEvent(orig, join2, 0) == cudaSuccess;
+            }
+            cudaError_t e_child = cudaSuccess, l_child = cudaSuccess;
+            if (ok_f) {
+                if (!test_free) {
+                    void * p = reinterpret_cast<void *>(uintptr_t(0x1u));
+                    e_child = cudaMallocAsync(&p, 1024, c1);
+                    l_child = cudaGetLastError();
+                    ok_f = (p == nullptr);
+                } else {
+                    e_child = cudaFreeAsync(pre, c1);
+                    l_child = cudaGetLastError();
+                }
+            }
+            // Origin must now already report Invalidated on a follow-up op.
+            void * p_orig = reinterpret_cast<void *>(uintptr_t(0x1u));
+            const cudaError_t e_orig_op = cudaMallocAsync(&p_orig, 1024, orig);
+            const cudaError_t l_orig_op = cudaGetLastError();
+            cudaGraph_t g_orig = reinterpret_cast<cudaGraph_t>(uintptr_t(0xdeadbeefu));
+            const cudaError_t ee_orig = cudaStreamEndCapture(orig, &g_orig);
+            const cudaError_t le_orig = cudaGetLastError();
+            cudaGraph_t g_ind = nullptr;
+            const cudaError_t ee_ind = cudaStreamEndCapture(ind, &g_ind);
+            if (g_ind) (void) cudaGraphDestroy(g_ind);
+
+            // All three forked streams must be reset to None, execute eager work, and recapture cleanly.
+            cudaStreamCaptureStatus so = cudaStreamCaptureStatusActive;
+            cudaStreamCaptureStatus s1 = cudaStreamCaptureStatusActive;
+            cudaStreamCaptureStatus s2 = cudaStreamCaptureStatusActive;
+            const bool reset_ok =
+                cudaStreamIsCapturing(orig, &so) == cudaSuccess && so == cudaStreamCaptureStatusNone &&
+                cudaStreamIsCapturing(c1, &s1) == cudaSuccess && s1 == cudaStreamCaptureStatusNone &&
+                cudaStreamIsCapturing(c2, &s2) == cudaSuccess && s2 == cudaStreamCaptureStatusNone &&
+                cudaMemsetAsync(d_dst.p, 6, sizeof(int), orig) == cudaSuccess &&
+                cudaMemsetAsync(d_dst.p, 7, sizeof(int), c1) == cudaSuccess &&
+                cudaMemsetAsync(d_dst.p, 8, sizeof(int), c2) == cudaSuccess &&
+                cudaStreamSynchronize(orig) == cudaSuccess &&
+                cudaStreamSynchronize(c1) == cudaSuccess &&
+                cudaStreamSynchronize(c2) == cudaSuccess;
+
+            cudaGraph_t g_recap = nullptr;
+            const bool recap_ok =
+                cudaStreamBeginCapture(orig, cudaStreamCaptureModeThreadLocal) == cudaSuccess &&
+                cudaEventRecord(fork_ev, orig) == cudaSuccess &&
+                cudaStreamWaitEvent(c1, fork_ev, 0) == cudaSuccess &&
+                cudaStreamWaitEvent(c2, fork_ev, 0) == cudaSuccess &&
+                cudaMemsetAsync(d_dst.p, 9, sizeof(int), c1) == cudaSuccess &&
+                cudaMemsetAsync(d_dst.p, 10, sizeof(int), c2) == cudaSuccess &&
+                cudaEventRecord(join1, c1) == cudaSuccess &&
+                cudaEventRecord(join2, c2) == cudaSuccess &&
+                cudaStreamWaitEvent(orig, join1, 0) == cudaSuccess &&
+                cudaStreamWaitEvent(orig, join2, 0) == cudaSuccess &&
+                cudaStreamEndCapture(orig, &g_recap) == cudaSuccess && g_recap != nullptr;
+            if (g_recap) (void) cudaGraphDestroy(g_recap);
+
+            ok_f = ok_f && e_child == cudaErrorStreamCaptureUnsupported && l_child == cudaErrorStreamCaptureUnsupported &&
+                   e_orig_op == cudaErrorStreamCaptureInvalidated && l_orig_op == cudaErrorStreamCaptureInvalidated &&
+                   p_orig == nullptr && ee_orig == cudaErrorStreamCaptureInvalidated &&
+                   le_orig == cudaErrorStreamCaptureInvalidated && g_orig == nullptr &&
+                   ee_ind == cudaSuccess && g_ind != nullptr && reset_ok && recap_ok;
+        }
+        if (pre && cudaFree(pre) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok_f = false;
+        }
+        if (fork_ev) (void) cudaEventDestroy(fork_ev);
+        if (join1) (void) cudaEventDestroy(join1);
+        if (join2) (void) cudaEventDestroy(join2);
+        if (orig) (void) cudaStreamDestroy(orig);
+        if (c1) (void) cudaStreamDestroy(c1);
+        if (c2) (void) cudaStreamDestroy(c2);
+        if (ind) (void) cudaStreamDestroy(ind);
+        return ok_f;
+    };
+    check(check_fork_invalidates(true, false), "shim joined fork cudaMallocAsync invalidates origin and resets streams");
+    check(check_fork_invalidates(false, false), "shim unjoined fork cudaMallocAsync invalidates origin and resets streams");
+    check(check_fork_invalidates(false, true), "shim unjoined fork cudaFreeAsync invalidates origin without freeing ptr");
+
+    // Pre-invalidated joined child (raw cudaStreamQuery(child) before cudaMallocAsync(child)) must still propagate
+    // invalidation to origin so ending origin returns 901 with null graph.
+    {
+        cudaStream_t orig = nullptr, c1 = nullptr, c2 = nullptr;
+        cudaEvent_t ev = nullptr, j1 = nullptr, j2 = nullptr;
+        bool ok_p = cudaStreamCreateWithFlags(&orig, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaStreamCreateWithFlags(&c1, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaStreamCreateWithFlags(&c2, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&j1, cudaEventDisableTiming) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&j2, cudaEventDisableTiming) == cudaSuccess;
+        if (ok_p) {
+            ok_p = cudaStreamBeginCapture(orig, cudaStreamCaptureModeThreadLocal) == cudaSuccess &&
+                   cudaEventRecord(ev, orig) == cudaSuccess &&
+                   cudaStreamWaitEvent(c1, ev, 0) == cudaSuccess &&
+                   cudaStreamWaitEvent(c2, ev, 0) == cudaSuccess &&
+                   cudaMemsetAsync(d_dst.p, 11, sizeof(int), c1) == cudaSuccess &&
+                   cudaMemsetAsync(d_dst.p, 12, sizeof(int), c2) == cudaSuccess &&
+                   cudaEventRecord(j1, c1) == cudaSuccess &&
+                   cudaStreamWaitEvent(orig, j1, 0) == cudaSuccess &&
+                   cudaEventRecord(j2, c2) == cudaSuccess &&
+                   cudaStreamWaitEvent(orig, j2, 0) == cudaSuccess;
+            const cudaError_t eq = cudaStreamQuery(c1);
+            (void) cudaGetLastError();
+            void * p = reinterpret_cast<void *>(uintptr_t(0x1u));
+            const cudaError_t em = cudaMallocAsync(&p, 256, c1);
+            const cudaError_t lm = cudaGetLastError();
+            cudaGraph_t go = reinterpret_cast<cudaGraph_t>(uintptr_t(0xdeadbeefu));
+            const cudaError_t ee = cudaStreamEndCapture(orig, &go);
+            const cudaError_t le = cudaGetLastError();
+            cudaStreamCaptureStatus so = cudaStreamCaptureStatusActive, s1 = cudaStreamCaptureStatusActive,
+                                    s2 = cudaStreamCaptureStatusActive;
+            ok_p = ok_p && eq == cudaErrorStreamCaptureUnsupported &&
+                   em == cudaErrorStreamCaptureInvalidated && lm == cudaErrorStreamCaptureInvalidated && p == nullptr &&
+                   ee == cudaErrorStreamCaptureInvalidated && le == cudaErrorStreamCaptureInvalidated && go == nullptr &&
+                   cudaStreamIsCapturing(orig, &so) == cudaSuccess && so == cudaStreamCaptureStatusNone &&
+                   cudaStreamIsCapturing(c1, &s1) == cudaSuccess && s1 == cudaStreamCaptureStatusNone &&
+                   cudaStreamIsCapturing(c2, &s2) == cudaSuccess && s2 == cudaStreamCaptureStatusNone;
+        }
+        if (ev) (void) cudaEventDestroy(ev);
+        if (j1) (void) cudaEventDestroy(j1);
+        if (j2) (void) cudaEventDestroy(j2);
+        if (orig) (void) cudaStreamDestroy(orig);
+        if (c1) (void) cudaStreamDestroy(c1);
+        if (c2) (void) cudaStreamDestroy(c2);
+        check(ok_p, "shim already-invalidated joined child propagates invalidation to origin");
+    }
+
+    // Destroying an already-invalidated joined child must latch invalidation on the origin (not lose it),
+    // and calling cudaMallocAsync on origin or sibling after raw cudaStreamQuery(child) must return 901.
+    for (int mode = 0; mode < 2; ++mode) {
+        cudaStream_t orig = nullptr, c1 = nullptr, c2 = nullptr;
+        cudaEvent_t ev = nullptr, j1 = nullptr, j2 = nullptr;
+        bool ok_m = cudaStreamCreateWithFlags(&orig, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaStreamCreateWithFlags(&c1, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaStreamCreateWithFlags(&c2, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&j1, cudaEventDisableTiming) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&j2, cudaEventDisableTiming) == cudaSuccess;
+        if (ok_m) {
+            ok_m = cudaStreamBeginCapture(orig, cudaStreamCaptureModeThreadLocal) == cudaSuccess &&
+                   cudaEventRecord(ev, orig) == cudaSuccess &&
+                   cudaStreamWaitEvent(c1, ev, 0) == cudaSuccess &&
+                   cudaStreamWaitEvent(c2, ev, 0) == cudaSuccess &&
+                   cudaMemsetAsync(d_dst.p, 21, sizeof(int), c1) == cudaSuccess &&
+                   cudaMemsetAsync(d_dst.p, 22, sizeof(int), c2) == cudaSuccess &&
+                   cudaEventRecord(j1, c1) == cudaSuccess &&
+                   cudaStreamWaitEvent(orig, j1, 0) == cudaSuccess &&
+                   cudaEventRecord(j2, c2) == cudaSuccess &&
+                   cudaStreamWaitEvent(orig, j2, 0) == cudaSuccess;
+            const cudaError_t eq = cudaStreamQuery(c1);
+            (void) cudaGetLastError();
+            if (mode == 0) {
+                // Mode 0: destroy invalidated child c1, then end origin directly -> must return 901 + null graph.
+                const cudaError_t dc = cudaStreamDestroy(c1);
+                c1 = nullptr;
+                const cudaError_t dl = cudaGetLastError();
+                cudaGraph_t go = reinterpret_cast<cudaGraph_t>(uintptr_t(0xdeadbeefu));
+                const cudaError_t ee = cudaStreamEndCapture(orig, &go);
+                const cudaError_t le = cudaGetLastError();
+                cudaStreamCaptureStatus so = cudaStreamCaptureStatusActive, s2 = cudaStreamCaptureStatusActive;
+                ok_m = ok_m && eq == cudaErrorStreamCaptureUnsupported && dc == cudaSuccess && dl == cudaSuccess &&
+                       ee == cudaErrorStreamCaptureInvalidated && le == cudaErrorStreamCaptureInvalidated &&
+                       go == nullptr &&
+                       cudaStreamIsCapturing(orig, &so) == cudaSuccess && so == cudaStreamCaptureStatusNone &&
+                       cudaStreamIsCapturing(c2, &s2) == cudaSuccess && s2 == cudaStreamCaptureStatusNone;
+            } else {
+                // Mode 1: after raw cudaStreamQuery(c1), cudaMallocAsync on sibling c2 AND origin must return 901.
+                void * p2 = reinterpret_cast<void *>(uintptr_t(0x1u));
+                const cudaError_t e2 = cudaMallocAsync(&p2, 256, c2);
+                const cudaError_t l2 = cudaGetLastError();
+                void * po = reinterpret_cast<void *>(uintptr_t(0x1u));
+                const cudaError_t eo = cudaMallocAsync(&po, 256, orig);
+                const cudaError_t lo = cudaGetLastError();
+                cudaGraph_t go = reinterpret_cast<cudaGraph_t>(uintptr_t(0xdeadbeefu));
+                const cudaError_t ee = cudaStreamEndCapture(orig, &go);
+                const cudaError_t le = cudaGetLastError();
+                ok_m = ok_m && eq == cudaErrorStreamCaptureUnsupported &&
+                       e2 == cudaErrorStreamCaptureInvalidated && l2 == cudaErrorStreamCaptureInvalidated && p2 == nullptr &&
+                       eo == cudaErrorStreamCaptureInvalidated && lo == cudaErrorStreamCaptureInvalidated && po == nullptr &&
+                       ee == cudaErrorStreamCaptureInvalidated && le == cudaErrorStreamCaptureInvalidated && go == nullptr;
+            }
+        }
+        if (ev) (void) cudaEventDestroy(ev);
+        if (j1) (void) cudaEventDestroy(j1);
+        if (j2) (void) cudaEventDestroy(j2);
+        if (orig) (void) cudaStreamDestroy(orig);
+        if (c1) (void) cudaStreamDestroy(c1);
+        if (c2) (void) cudaStreamDestroy(c2);
+        check(ok_m, mode == 0
+                        ? "shim destroying invalidated child latches invalidation for origin end"
+                        : "shim sibling/origin alloc after raw child invalidation returns 901");
+    }
+
+    // Destroying an intermediate stream `mid` in origin -> mid -> leaf after raw cudaStreamQuery(leaf) must latch
+    // group invalidation before HIP resets `leaf`, so ending `origin` still returns 901 with null graph.
+    {
+        cudaStream_t orig = nullptr, mid = nullptr, leaf = nullptr;
+        cudaEvent_t e1 = nullptr, e2 = nullptr, j1 = nullptr, j2 = nullptr;
+        bool ok_chain = cudaStreamCreateWithFlags(&orig, cudaStreamNonBlocking) == cudaSuccess &&
+                        cudaStreamCreateWithFlags(&mid, cudaStreamNonBlocking) == cudaSuccess &&
+                        cudaStreamCreateWithFlags(&leaf, cudaStreamNonBlocking) == cudaSuccess &&
+                        cudaEventCreateWithFlags(&e1, cudaEventDisableTiming) == cudaSuccess &&
+                        cudaEventCreateWithFlags(&e2, cudaEventDisableTiming) == cudaSuccess &&
+                        cudaEventCreateWithFlags(&j1, cudaEventDisableTiming) == cudaSuccess &&
+                        cudaEventCreateWithFlags(&j2, cudaEventDisableTiming) == cudaSuccess;
+        if (ok_chain) {
+            ok_chain = cudaStreamBeginCapture(orig, cudaStreamCaptureModeThreadLocal) == cudaSuccess &&
+                       cudaEventRecord(e1, orig) == cudaSuccess &&
+                       cudaStreamWaitEvent(mid, e1, 0) == cudaSuccess &&
+                       cudaMemsetAsync(d_dst.p, 31, sizeof(int), mid) == cudaSuccess &&
+                       cudaEventRecord(e2, mid) == cudaSuccess &&
+                       cudaStreamWaitEvent(leaf, e2, 0) == cudaSuccess &&
+                       cudaMemsetAsync(d_dst.p, 32, sizeof(int), leaf) == cudaSuccess &&
+                       cudaEventRecord(j1, leaf) == cudaSuccess &&
+                       cudaStreamWaitEvent(mid, j1, 0) == cudaSuccess &&
+                       cudaEventRecord(j2, mid) == cudaSuccess &&
+                       cudaStreamWaitEvent(orig, j2, 0) == cudaSuccess;
+            const cudaError_t eq = cudaStreamQuery(leaf);
+            (void) cudaGetLastError();
+            const cudaError_t dm = cudaStreamDestroy(mid);
+            mid = nullptr;
+            const cudaError_t dl = cudaGetLastError();
+            cudaGraph_t go = reinterpret_cast<cudaGraph_t>(uintptr_t(0xdeadbeefu));
+            const cudaError_t ee = cudaStreamEndCapture(orig, &go);
+            const cudaError_t le = cudaGetLastError();
+            cudaStreamCaptureStatus so = cudaStreamCaptureStatusActive, sl = cudaStreamCaptureStatusActive;
+            ok_chain = ok_chain && eq == cudaErrorStreamCaptureUnsupported && dm == cudaSuccess && dl == cudaSuccess &&
+                       ee == cudaErrorStreamCaptureInvalidated && le == cudaErrorStreamCaptureInvalidated &&
+                       go == nullptr &&
+                       cudaStreamIsCapturing(orig, &so) == cudaSuccess && so == cudaStreamCaptureStatusNone &&
+                       cudaStreamIsCapturing(leaf, &sl) == cudaSuccess && sl == cudaStreamCaptureStatusNone;
+        }
+        if (e1) (void) cudaEventDestroy(e1);
+        if (e2) (void) cudaEventDestroy(e2);
+        if (j1) (void) cudaEventDestroy(j1);
+        if (j2) (void) cudaEventDestroy(j2);
+        if (orig) (void) cudaStreamDestroy(orig);
+        if (mid) (void) cudaStreamDestroy(mid);
+        if (leaf) (void) cudaStreamDestroy(leaf);
+        check(ok_chain, "shim destroying intermediate stream latches leaf invalidation for origin end");
+    }
+
+    // Failed cudaStreamDestroy(nullptr) must not erase a live PTDS capture origin.
+    {
+        cudaStream_t child = nullptr;
+        cudaEvent_t ev = nullptr;
+        bool ok_d = cudaStreamCreateWithFlags(&child, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
+        if (ok_d) {
+            ok_d = cudaStreamBeginCapture(nullptr, cudaStreamCaptureModeThreadLocal) == cudaSuccess &&
+                   cudaEventRecord(ev, nullptr) == cudaSuccess &&
+                   cudaStreamWaitEvent(child, ev, 0) == cudaSuccess &&
+                   cudaMemsetAsync(d_dst.p, 13, sizeof(int), child) == cudaSuccess;
+            const cudaError_t de = cudaStreamDestroy(nullptr);
+            (void) cudaGetLastError();
+            void * p = reinterpret_cast<void *>(uintptr_t(0x1u));
+            const cudaError_t em = cudaMallocAsync(&p, 256, child);
+            (void) cudaGetLastError();
+            cudaGraph_t gp = reinterpret_cast<cudaGraph_t>(uintptr_t(0xdeadbeefu));
+            const cudaError_t ee = cudaStreamEndCapture(nullptr, &gp);
+            const cudaError_t le = cudaGetLastError();
+            ok_d = ok_d && de != cudaSuccess && em == cudaErrorStreamCaptureUnsupported && p == nullptr &&
+                   ee == cudaErrorStreamCaptureInvalidated && le == cudaErrorStreamCaptureInvalidated && gp == nullptr;
+        }
+        if (ev) (void) cudaEventDestroy(ev);
+        if (child) (void) cudaStreamDestroy(child);
+        check(ok_d, "shim failed cudaStreamDestroy(nullptr) preserves live PTDS capture tracking");
+    }
+
+    // Distinct capture ID isolation: stale child re-entered as an independent Global capture must not be invalidated
+    // or reset when the earlier origin is invalidated and ended.
+    {
+        cudaStream_t orig = nullptr, mid = nullptr, leaf = nullptr;
+        cudaEvent_t e1 = nullptr, e2 = nullptr;
+        bool ok_iso = cudaStreamCreateWithFlags(&orig, cudaStreamNonBlocking) == cudaSuccess &&
+                      cudaStreamCreateWithFlags(&mid, cudaStreamNonBlocking) == cudaSuccess &&
+                      cudaStreamCreateWithFlags(&leaf, cudaStreamNonBlocking) == cudaSuccess &&
+                      cudaEventCreateWithFlags(&e1, cudaEventDisableTiming) == cudaSuccess &&
+                      cudaEventCreateWithFlags(&e2, cudaEventDisableTiming) == cudaSuccess;
+        if (ok_iso) {
+            ok_iso = cudaStreamBeginCapture(orig, cudaStreamCaptureModeThreadLocal) == cudaSuccess &&
+                     cudaEventRecord(e1, orig) == cudaSuccess &&
+                     cudaStreamWaitEvent(mid, e1, 0) == cudaSuccess &&
+                     cudaEventRecord(e2, mid) == cudaSuccess &&
+                     cudaStreamWaitEvent(leaf, e2, 0) == cudaSuccess;
+            // End/reset leaf via a fresh stream or direct Global capture if leaf became idle after mid destroy.
+            const cudaError_t dmid = cudaStreamDestroy(mid);
+            mid = nullptr;
+            (void) cudaGetLastError();
+            cudaStreamCaptureStatus st_leaf = cudaStreamCaptureStatusNone;
+            (void) cudaStreamIsCapturing(leaf, &st_leaf);
+            if (st_leaf != cudaStreamCaptureStatusNone) {
+                (void) cudaStreamQuery(leaf);
+                (void) cudaGetLastError();
+                cudaGraph_t tmp_g = nullptr;
+                (void) cudaStreamEndCapture(leaf, &tmp_g);
+                if (tmp_g) (void) cudaGraphDestroy(tmp_g);
+                (void) cudaGetLastError();
+            }
+            // Start an independent Global capture on `leaf` (new distinct capture ID).
+            ok_iso = ok_iso && dmid == cudaSuccess &&
+                     cudaStreamBeginCapture(leaf, cudaStreamCaptureModeGlobal) == cudaSuccess &&
+                     cudaMemsetAsync(d_src.p, 14, sizeof(int), leaf) == cudaSuccess;
+            // Invalidate and end `orig`; `leaf`'s distinct Global capture must remain completely untouched.
+            void * p = reinterpret_cast<void *>(uintptr_t(0x1u));
+            const cudaError_t em = cudaMallocAsync(&p, 256, orig);
+            (void) cudaGetLastError();
+            cudaGraph_t go = reinterpret_cast<cudaGraph_t>(uintptr_t(0xdeadbeefu));
+            const cudaError_t eo = cudaStreamEndCapture(orig, &go);
+            (void) cudaGetLastError();
+            cudaGraph_t gl = nullptr;
+            const cudaError_t el = cudaStreamEndCapture(leaf, &gl);
+            if (gl) (void) cudaGraphDestroy(gl);
+            ok_iso = ok_iso && em == cudaErrorStreamCaptureUnsupported && p == nullptr &&
+                     eo == cudaErrorStreamCaptureInvalidated && go == nullptr &&
+                     el == cudaSuccess && gl != nullptr;
+        }
+        if (e1) (void) cudaEventDestroy(e1);
+        if (e2) (void) cudaEventDestroy(e2);
+        if (orig) (void) cudaStreamDestroy(orig);
+        if (mid) (void) cudaStreamDestroy(mid);
+        if (leaf) (void) cudaStreamDestroy(leaf);
+        check(ok_iso, "shim distinct capture IDs remain isolated across stale child reuse");
+    }
+
+    // Overflow (>16 concurrent capture origins and >16 forked children) must never silently drop tracking.
+    {
+        constexpr int kMany = 18;
+        std::vector<cudaStream_t> origins(kMany, nullptr), children(kMany, nullptr);
+        cudaEvent_t ev = nullptr;
+        bool ok_ov = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
+        for (int i = 0; i < kMany && ok_ov; ++i) {
+            ok_ov = cudaStreamCreateWithFlags(&origins[size_t(i)], cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaStreamCreateWithFlags(&children[size_t(i)], cudaStreamNonBlocking) == cudaSuccess;
+        }
+        // A) 18 concurrent origins; invalidate child forked from the 18th origin.
+        if (ok_ov) {
+            for (int i = 0; i < kMany && ok_ov; ++i) {
+                ok_ov = cudaStreamBeginCapture(origins[size_t(i)], cudaStreamCaptureModeThreadLocal) == cudaSuccess &&
+                        cudaMemsetAsync(d_src.p, i, sizeof(int), origins[size_t(i)]) == cudaSuccess;
+            }
+            ok_ov = ok_ov && cudaEventRecord(ev, origins[kMany - 1]) == cudaSuccess &&
+                    cudaStreamWaitEvent(children[0], ev, 0) == cudaSuccess;
+            void * p = reinterpret_cast<void *>(uintptr_t(0x1u));
+            const cudaError_t em = cudaMallocAsync(&p, 256, children[0]);
+            (void) cudaGetLastError();
+            cudaGraph_t g_last = reinterpret_cast<cudaGraph_t>(uintptr_t(0xdeadbeefu));
+            const cudaError_t e_last = cudaStreamEndCapture(origins[kMany - 1], &g_last);
+            (void) cudaGetLastError();
+            ok_ov = ok_ov && em == cudaErrorStreamCaptureUnsupported && p == nullptr &&
+                    e_last == cudaErrorStreamCaptureInvalidated && g_last == nullptr;
+            for (int i = 0; i < kMany - 1; ++i) {
+                cudaGraph_t gi = nullptr;
+                const cudaError_t ei = cudaStreamEndCapture(origins[size_t(i)], &gi);
+                if (gi) (void) cudaGraphDestroy(gi);
+                ok_ov = ok_ov && ei == cudaSuccess && gi != nullptr;
+            }
+        }
+        // B) 18 forked children from one origin; invalidate child[0], assert child[17] rejects memset & all reset.
+        if (ok_ov) {
+            ok_ov = cudaStreamBeginCapture(origins[0], cudaStreamCaptureModeThreadLocal) == cudaSuccess &&
+                    cudaEventRecord(ev, origins[0]) == cudaSuccess;
+            for (int i = 0; i < kMany && ok_ov; ++i) {
+                ok_ov = cudaStreamWaitEvent(children[size_t(i)], ev, 0) == cudaSuccess;
+            }
+            void * p = reinterpret_cast<void *>(uintptr_t(0x1u));
+            const cudaError_t em = cudaMallocAsync(&p, 256, children[0]);
+            (void) cudaGetLastError();
+            const cudaError_t e17 = cudaMemsetAsync(d_dst.p, 17, sizeof(int), children[kMany - 1]);
+            (void) cudaGetLastError();
+            cudaGraph_t g0 = reinterpret_cast<cudaGraph_t>(uintptr_t(0xdeadbeefu));
+            const cudaError_t eo = cudaStreamEndCapture(origins[0], &g0);
+            (void) cudaGetLastError();
+            ok_ov = ok_ov && em == cudaErrorStreamCaptureUnsupported && p == nullptr &&
+                    e17 == cudaErrorStreamCaptureInvalidated &&
+                    eo == cudaErrorStreamCaptureInvalidated && g0 == nullptr;
+            for (int i = 0; i < kMany && ok_ov; ++i) {
+                cudaStreamCaptureStatus st = cudaStreamCaptureStatusActive;
+                ok_ov = cudaStreamIsCapturing(children[size_t(i)], &st) == cudaSuccess &&
+                        st == cudaStreamCaptureStatusNone;
+            }
+        }
+        if (ev) (void) cudaEventDestroy(ev);
+        for (int i = 0; i < kMany; ++i) {
+            if (origins[size_t(i)]) (void) cudaStreamDestroy(origins[size_t(i)]);
+            if (children[size_t(i)]) (void) cudaStreamDestroy(children[size_t(i)]);
+        }
+        check(ok_ov, "shim capture tracking handles >16 concurrent origins and >16 forked children");
+    }
+}
+
+}  // namespace
+
+int main() {
+    int count = 0;
+    const hipError_t e = hipGetDeviceCount(&count);
+    if (e == hipErrorNoDevice || (e == hipSuccess && count < 1)) {
+        (void) hipGetLastError();
+        std::puts("SKIP: no HIP device available");
+        return 77;
+    }
+    if (e != hipSuccess) {
+        std::fprintf(stderr, "FAIL: hipGetDeviceCount: %s\n", hipGetErrorString(e));
+        return 1;
+    }
+
+    int chosen = -1;
+    for (int d = 0; d < count; ++d) {
+        hipDeviceProp_t prop{};
+        const hipError_t pe = hipGetDeviceProperties(&prop, d);
+        if (pe != hipSuccess) {
+            std::fprintf(stderr, "FAIL: hipGetDeviceProperties(%d): %s\n", d, hipGetErrorString(pe));
+            return 1;
+        }
+        if (prop.warpSize == 32 && tqllm::hip_is_wave32_rdna_arch(prop.gcnArchName)) {
+            chosen = d;
+            break;
+        }
+    }
+    if (chosen < 0) {
+        std::puts("SKIP: no wave32 RDNA3/RDNA4 HIP device available");
+        return 77;
+    }
+    if (hipSetDevice(chosen) != hipSuccess) {
+        std::fprintf(stderr, "FAIL: hipSetDevice(%d)\n", chosen);
+        return 1;
+    }
+
+    try {
+        ScopedStream stream;
+        if (hipStreamCreateWithFlags(&stream.s, hipStreamNonBlocking) != hipSuccess) {
+            std::fprintf(stderr, "FAIL: hipStreamCreateWithFlags\n");
+            return 1;
+        }
+        test_device_caps();
+        test_builtin_refusal();
+        test_kv_memory_and_store(stream.s);
+        test_wave32_and_sudot4(stream.s);
+        test_hipblas_sgemm(stream.s);
+        test_shim_ptds_and_peer(stream.s, chosen);
+    } catch (const std::exception & ex) {
+        std::fprintf(stderr, "FAIL: unhandled exception: %s\n", ex.what());
+        return 1;
+    }
+
+    if (g_fails) {
+        std::fprintf(stderr, "hip_device: %d failure(s)\n", g_fails);
+        return 1;
+    }
+    std::puts("hip_device: ok");
+    return 0;
+}

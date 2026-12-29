@@ -158,4 +158,11 @@ void dsa_sparse_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_b
                     int n_head, int head_dim, int pos, int n, int top_k, float scale, cudaStream_t s,
                     float * split_scratch = nullptr, const int * d_pos = nullptr);
 
+// Tensor-Core prefill paths (sm_80+ MMA; dispatched only when has_mma_m16n8() is true).
+void dsa_mqa_16x256_tc(bool sparse, const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
+                       const int * topk_ids, float * out, int n_head, int pos, int n, int top_k, float scale,
+                       cudaStream_t s, const int * d_pos = nullptr);
+void dsa_indexer_scores_tc128(const float * iq, const float * iw, const __nv_bfloat16 * ik_cache, float * scores_buf,
+                              int idx_n_head, int pos, int n, int seq_len, cudaStream_t s);
+
 }  // namespace tqllm::nemochonk_cuda

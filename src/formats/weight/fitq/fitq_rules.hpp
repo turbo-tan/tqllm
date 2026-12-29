@@ -24,15 +24,15 @@ constexpr int split_k(int cols, int rows, int tokens) {
     return cols >= 2048 ? 2 : 1;
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr int act_stride(int cols) { return (cols + 31) / 32 * 32; }
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr int sum_stride(int cols) { return (cols + 127) / 128; }
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr bool act_in_registers(int cols, int block) {
@@ -159,7 +159,7 @@ struct V2GroupedTileSplit {
     int64_t wide_active = 0;
 };
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr V2GroupedTileSplit v2_split_slot_tiles(int64_t count, bool allow_wide128) noexcept {

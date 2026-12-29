@@ -6,7 +6,7 @@
 #include <cstdint>
 
 namespace tqllm_cuda::common {
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 
 // Order-preserving float -> uint32_t key with -0.0f canonicalized to +0.0f (0x80000000u).
 // NanToZero=true maps NaN -> 0u (below -INFINITY = 0x007fffffu); NanToZero=false maps NaN -> 0x007fffffu (-INFINITY).

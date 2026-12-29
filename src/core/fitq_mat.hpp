@@ -48,7 +48,7 @@ struct FitqMat {
 using FitqSlot = FitqMat;
 static_assert(sizeof(FitqMat) == 64);
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr uint64_t fitq_stream_offset(const FitqMat & h, bool aligned) {
@@ -75,7 +75,7 @@ struct FitqCodeParams {
     FitqCodeFamily family;
 };
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr FitqCodeParams fitq_code_params(int code) {
@@ -103,7 +103,7 @@ constexpr FitqCodeParams fitq_code_params(int code) {
     }
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr bool fitq_is_v2_packed_code(uint8_t code) {
@@ -121,7 +121,7 @@ constexpr bool fitq_v2_params_consistent() {
 }
 static_assert(fitq_v2_params_consistent(), "FITQ 2.0 tile_words * vec_len must equal 8 * step_bits");
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr bool fitq_is_v2_code(uint8_t code) {
@@ -130,7 +130,7 @@ constexpr bool fitq_is_v2_code(uint8_t code) {
 
 // Signed-int8 lowering (FORMAT.md section 2.2): only fq5 (q<=229), fq5p5 (q<=195), fq6 (q<=240), and
 // plain8 (q<=255) exceed 127 and need q ^ 0x80 with centre shifted by -128. All 12 lower codes stay in 0..57.
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr bool fitq_v2_xor_sign(uint8_t code) {
@@ -154,40 +154,40 @@ constexpr FitqCodeSpec kFitqCodes[7] = {
     fitq_code_spec("t3p5", 3), fitq_code_spec("t4", 4),   fitq_code_spec("t5", 5),
     fitq_code_spec("t6", 6),
 };
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr uint32_t fitq_mix(uint32_t phase) {
     return phase == 0 ? 0x229c08b7u : phase == 1 ? 0x1721c301u : phase == 2 ? 0x1cbe79b1u : 0xef93fdedu;
 }
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr uint32_t fitq_split_lo(uint32_t phase) {
     return phase == 0 ? 0xa4b0a0d3u : phase == 1 ? 0x56a38bfbu : phase == 2 ? 0x67bc822du : 0xed744423u;
 }
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr uint32_t fitq_split_hi(uint32_t phase) {
     return phase == 0 ? 0xca260199u : phase == 1 ? 0xe0a3bae7u : phase == 2 ? 0x30541ca5u : 0x6764aa37u;
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr uint32_t fitq_tile_bytes(uint8_t code) {
     return code == kFitqCodePlain8 ? 256u : uint32_t(fitq_code_params(code).tile_words) * 4u;
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr float fitq_code_centre(uint8_t code) {
     return fitq_code_params(code).centre;
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr float fitq_v2_centre_shift(uint8_t code) {
@@ -198,7 +198,7 @@ constexpr float fitq_v2_centre_shift(uint8_t code) {
 // (q + bias) ^ 0x80 == int8_t(q - centre) with max(q) + bias <= 248 < 256 (zero inter-byte carry),
 // making the per-block centre shift identically 0.0f in INT32 (0-ULP bit-exact vs FP32 subtraction
 // since |dot| and |centre * qsum| both stay strictly below 2^24).
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr uint8_t fitq_v2_gpu_bias(uint8_t code) {
@@ -208,14 +208,14 @@ constexpr uint8_t fitq_v2_gpu_bias(uint8_t code) {
     return (c >= 0.0f && c < 128.0f && c == float(ci)) ? uint8_t(128u - ci) : 0u;
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr bool fitq_v2_gpu_xor_sign(uint8_t code) {
     return fitq_v2_xor_sign(code) || fitq_v2_gpu_bias(code) != 0u;
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr float fitq_v2_gpu_centre_shift(uint8_t code) {
@@ -242,7 +242,7 @@ constexpr bool fitq_v2_gpu_bias_consistent() {
 }
 static_assert(fitq_v2_gpu_bias_consistent(), "FITQ 2.0 GPU bias folding must match integer centre without byte carry");
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr bool fitq2_ring_word_counts(uint8_t code, uint32_t nvals, uint32_t & wc, uint32_t & wf) {
@@ -258,7 +258,7 @@ constexpr bool fitq2_ring_word_counts(uint8_t code, uint32_t nvals, uint32_t & w
     return true;
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr uint32_t fitq2_row_words(uint8_t code, uint32_t width) {
@@ -275,28 +275,28 @@ constexpr uint32_t fitq2_row_words(uint8_t code, uint32_t width) {
     return nfull * uint32_t(p.tile_words) + tail_w;
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr uint8_t fitq2_pack_layout(uint8_t code, bool rot_out) {
     return uint8_t((code & 0x7fu) | (rot_out ? 0x80u : 0u));
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr uint8_t fitq2_layout_code(uint8_t layout) {
     return uint8_t(layout & 0x7fu);
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr bool fitq2_layout_rot_out(uint8_t layout) {
     return (layout & 0x80u) != 0u;
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr size_t fitq2_layout_slot_bytes(int rows, int cols, uint8_t layout) {
