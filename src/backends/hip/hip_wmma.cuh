@@ -1,8 +1,10 @@
 #pragma once
-// Generic wave32 16x16x16 INT8 and FP16 WMMA primitives for AMD RDNA3 (gfx11xx) and RDNA4 (gfx12xx).
+// Generic wave32 16x16x16 INT8, FP16, and BF16 WMMA primitives for AMD RDNA3 (gfx11xx) and RDNA4 (gfx12xx).
 // Encapsulates all architecture-specific fragment layouts and Clang builtins in one header so kernels
 // remain architecture-neutral with zero #ifdef __GFX11__ / __GFX12__ branching.
 #include "hip_device.cuh"
+
+#include <cuda_bf16.h>
 
 #include <cstdint>
 
@@ -18,11 +20,15 @@ using I32Acc = int __attribute__((ext_vector_type(8)));
 using F32Acc = float __attribute__((ext_vector_type(8)));
 
 #if defined(__GFX12__)
+constexpr bool kOutAContiguousHalf = true;
 using I8Frag = int __attribute__((ext_vector_type(2)));
 using F16Frag = _Float16 __attribute__((ext_vector_type(8)));
+using BF16Frag = short __attribute__((ext_vector_type(8)));
 #else
+constexpr bool kOutAContiguousHalf = false;
 using I8Frag = int __attribute__((ext_vector_type(4)));
 using F16Frag = _Float16 __attribute__((ext_vector_type(16)));
+using BF16Frag = short __attribute__((ext_vector_type(16)));
 #endif
 
 __device__ __forceinline__ I32Acc zero_i32() {
@@ -31,6 +37,11 @@ __device__ __forceinline__ I32Acc zero_i32() {
 
 __device__ __forceinline__ F32Acc zero_f32() {
     return F32Acc{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+}
+
+__device__ __forceinline__ BF16Frag zero_bf16() {
+    BF16Frag z{};
+    return z;
 }
 
 // Output matrix coordinates for C[a_row][b_row] += sum_{k=0..15} A[a_row][k] * B[b_row][k]:
@@ -71,16 +82,103 @@ __device__ __forceinline__ I8Frag load_i8_frag_seg4(const uint32_t * seg4, uint3
 #endif
 }
 
-// Load one 16x16 FP16 fragment from a 16-byte-aligned 16-half (32-byte) row for row = (lane & 15).
-__device__ __forceinline__ F16Frag load_f16_frag_row(const uint16_t * row16, uint32_t lane) {
+namespace detail {
+template <class FragT>
+__device__ __forceinline__ FragT load_16bit_frag_row(const uint16_t * row16, uint32_t lane) {
 #if defined(__GFX12__)
     const uint4 v = *reinterpret_cast<const uint4 *>(row16 + ((lane >> 4) << 3));
-    return __builtin_bit_cast(F16Frag, v);
+    return __builtin_bit_cast(FragT, v);
 #else
     (void) lane;
     const auto * p = reinterpret_cast<const uint4 *>(row16);
     struct U4x2 { uint4 a, b; };
-    return __builtin_bit_cast(F16Frag, U4x2{p[0], p[1]});
+    return __builtin_bit_cast(FragT, U4x2{p[0], p[1]});
+#endif
+}
+}  // namespace detail
+
+// Load one 16x16 FP16 fragment from a 16-byte-aligned 16-half (32-byte) row for row = (lane & 15).
+__device__ __forceinline__ F16Frag load_f16_frag_row(const uint16_t * row16, uint32_t lane) {
+    return detail::load_16bit_frag_row<F16Frag>(row16, lane);
+}
+
+// Load one 16x16 BF16 fragment from a 16-byte-aligned 16-bf16 (32-byte) row for row = (lane & 15).
+__device__ __forceinline__ BF16Frag load_bf16_frag_row(const uint16_t * row16, uint32_t lane) {
+    return detail::load_16bit_frag_row<BF16Frag>(row16, lane);
+}
+
+// Load one transposed 16x16 BF16 fragment (B^T[c][r] = base[r * kStride + c], r in [0,16), c = lane & 15)
+// from 16-byte-aligned row-major LDS with kStride >= 16 and kStride % 16 == 8 (0% bank conflicts on ds_load_b32).
+template <int kStride>
+__device__ __forceinline__ BF16Frag load_bf16_frag_col(const uint16_t * base, uint32_t lane) {
+    static_assert(kStride >= 16 && (kStride & 15) == 8,
+                  "load_bf16_frag_col requires kStride >= 16 and kStride % 16 == 8 for 0% bank conflicts");
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t c_even = lane & 14u;
+    const uint32_t odd = lane & 1u;
+    const uint32_t hi = (lane >> 4) & 1u;
+    const uint32_t rA = hi ? 12u : 0u;
+    const uint32_t rB = hi ? 8u : 4u;
+    const uint32_t p0 = *reinterpret_cast<const uint32_t *>(base + (rA + 2u * odd) * kStride + c_even);
+    const uint32_t p1 = *reinterpret_cast<const uint32_t *>(base + (rA + 1u + 2u * odd) * kStride + c_even);
+    const uint32_t p2 = *reinterpret_cast<const uint32_t *>(base + (rB + 2u * odd) * kStride + c_even);
+    const uint32_t p3 = *reinterpret_cast<const uint32_t *>(base + (rB + 1u + 2u * odd) * kStride + c_even);
+    const uint32_t q0 = tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, p0, 1);
+    const uint32_t q1 = tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, p1, 1);
+    const uint32_t q2 = tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, p2, 1);
+    const uint32_t q3 = tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, p3, 1);
+    const uint32_t sel = odd ? 0x07060302u : 0x05040100u;
+    const uint32_t uA0 = __builtin_amdgcn_perm(odd ? q1 : p1, odd ? q0 : p0, sel);
+    const uint32_t uA1 = __builtin_amdgcn_perm(odd ? p1 : q1, odd ? p0 : q0, sel);
+    const uint32_t uB0 = __builtin_amdgcn_perm(odd ? q3 : p3, odd ? q2 : p2, sel);
+    const uint32_t uB1 = __builtin_amdgcn_perm(odd ? p3 : q3, odd ? p2 : q2, sel);
+    const uint4 half8 = make_uint4(hi ? uB0 : uA0, hi ? uB1 : uA1, hi ? uA0 : uB0, hi ? uA1 : uB1);
+#if defined(__GFX12__)
+    return __builtin_bit_cast(BF16Frag, half8);
+#else
+    const uint4 other = make_uint4(
+        tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, half8.x, 16),
+        tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, half8.y, 16),
+        tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, half8.z, 16),
+        tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, half8.w, 16));
+    struct U4x2 { uint4 a, b; };
+    return __builtin_bit_cast(BF16Frag, U4x2{hi ? other : half8, hi ? half8 : other});
+#endif
+#else
+    (void) base;
+    (void) lane;
+    return zero_bf16();
+#endif
+}
+
+// Convert a 16-byte-aligned 16-float row (optionally prescaled) directly into a wave32 16x16 BF16 fragment.
+template <bool kScaled = false>
+__device__ __forceinline__ BF16Frag load_bf16_frag_from_f32(const float * row16, uint32_t lane, float scale = 1.0f) {
+    auto pack4 = [scale](float4 f) -> uint2 {
+        const float f0 = kScaled ? (f.x * scale) : f.x;
+        const float f1 = kScaled ? (f.y * scale) : f.y;
+        const float f2 = kScaled ? (f.z * scale) : f.z;
+        const float f3 = kScaled ? (f.w * scale) : f.w;
+        const uint32_t w0 = uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(f0))) |
+                            (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(f1))) << 16);
+        const uint32_t w1 = uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(f2))) |
+                            (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(f3))) << 16);
+        return make_uint2(w0, w1);
+    };
+#if defined(__GFX12__)
+    const float * p = row16 + ((lane >> 4) << 3);
+    struct U2x2 { uint2 a, b; };
+    return __builtin_bit_cast(BF16Frag, U2x2{
+        pack4(*reinterpret_cast<const float4 *>(p)),
+        pack4(*reinterpret_cast<const float4 *>(p + 4))});
+#else
+    (void) lane;
+    struct U2x4 { uint2 a, b, c, d; };
+    return __builtin_bit_cast(BF16Frag, U2x4{
+        pack4(*reinterpret_cast<const float4 *>(row16 + 0)),
+        pack4(*reinterpret_cast<const float4 *>(row16 + 4)),
+        pack4(*reinterpret_cast<const float4 *>(row16 + 8)),
+        pack4(*reinterpret_cast<const float4 *>(row16 + 12))});
 #endif
 }
 
@@ -107,6 +205,20 @@ __device__ __forceinline__ F32Acc mma_f16(F16Frag a, F16Frag b, F32Acc c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #elif defined(__HIP_DEVICE_COMPILE__)
 #error "hip_wmma.cuh: unsupported HIP device target for FP16 WMMA"
+#else
+    (void) a;
+    (void) b;
+    return c;
+#endif
+}
+
+__device__ __forceinline__ F32Acc mma_bf16(BF16Frag a, BF16Frag b, F32Acc c) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#elif defined(__HIP_DEVICE_COMPILE__)
+#error "hip_wmma.cuh: unsupported HIP device target for BF16 WMMA"
 #else
     (void) a;
     (void) b;

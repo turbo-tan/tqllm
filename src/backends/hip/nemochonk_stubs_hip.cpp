@@ -5,7 +5,6 @@
 #include "fp8_gemm.cuh"
 #include "int8_gemm.cuh"
 #include "moe_kernels.cuh"
-#include "nemochonk_kernels.cuh"
 #include "nvfp4_mma_experts.cuh"
 #include "quant_kernels.cuh"
 #include "u4h_grouped_f32.hpp"
@@ -49,18 +48,6 @@ bool u4h_grouped_matvec_f32_supported(const Mat &, int, int, const __half *, con
 bool u4h_grouped_matvec_f32(const Mat &, const __half *, float *, int, int, const int *, cudaStream_t) { return false; }
 bool u4h_grouped_matvec_f32_dedup(const Mat &, const __half *, float *, int, int, const int *, cudaStream_t) { return false; }
 }  // namespace tqllm
-
-namespace tqllm::nemochonk_cuda {
-// Gated on has_mma_m16n8() in nemochonk_attn.cu; unreachable on HIP.
-void dsa_mqa_16x256_tc(bool, const float *, const __nv_bfloat16 *, const __nv_bfloat16 *,
-                       const int *, float *, int, int, int, int, float, cudaStream_t, const int *) {
-    hip_unsupported("dsa_mqa_16x256_tc");
-}
-void dsa_indexer_scores_tc128(const float *, const float *, const __nv_bfloat16 *, float *,
-                              int, int, int, int, cudaStream_t) {
-    hip_unsupported("dsa_indexer_scores_tc128");
-}
-}  // namespace tqllm::nemochonk_cuda
 
 namespace tqllm_cuda {
 

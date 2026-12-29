@@ -1,4 +1,5 @@
 // AMD ROCm/HIP unit and end-to-end parity tests for NemoChonk (BF16 + MXFP4 on wave32 RDNA3/RDNA4).
+#include "device_caps.hpp"
 #include "engine.hpp"
 #include "fp8_gemm.cuh"
 #include "gguf.hpp"
@@ -1246,9 +1247,9 @@ void test_moe_and_gumbel_and_dsa() {
         CHECK(std::isnan(got_nan[size_t(3 * hd)]) && std::isfinite(got_nan[size_t(4 * hd)]));
     }
 
-    // 3. 20K long-context multi-block radix top-K (idx_h=8, seq=20003, top_k=2048, tie band)
-    {
-        constexpr int long_seq = 20003, ln = 3, lk = 2048, idx_d = 128;
+    // 3. 20K long-context multi-block radix top-K (idx_h=8, seq=20003, top_k=2048, tie band; n=3 decode & n=32 WMMA)
+    for (int ln : {3, 32}) {
+        constexpr int long_seq = 20003, lk = 2048, idx_d = 128;
         std::vector<float> l_ik(size_t(long_seq * idx_d));
         for (int j = 0; j < long_seq; ++j) {
             const bool tie = (j >= 2000 && j < 4500);
@@ -1267,6 +1268,329 @@ void test_moe_and_gumbel_and_dsa() {
         dsa_indexer_topk(dl_iq.p, dl_iw.p, dl_ikc.p, dl_sc.p, dl_mb.p, 8, idx_d, long_seq - ln, ln, lk, nullptr, dl_scr.p);
         CHECK(cudaDeviceSynchronize() == cudaSuccess);
         CHECK(dl_1b.download(size_t(ln * lk)) == dl_mb.download(size_t(ln * lk)));
+    }
+
+    // 3b. Native wave32 BF16 WMMA DSA Lightning Indexer prefill (n > 8: idx_h in {4,8}, n in {9,17,32}, persistent
+    //     multi-step > 4*sm_count*64 with trailing kNegInf tiles, tight padded-stride ik_cache, d_pos fallback,
+    //     negative pos, bit-exact determinism, NaN-poisoned scores, and argument/alignment refusals)
+    {
+        constexpr int idx_d = 128;
+        constexpr float kNegInf = -3.402823466e+38f;
+        auto eval_idx_score = [&](const std::vector<float> & iq_v, const std::vector<float> & iw_v,
+                                  const std::vector<float> & ik_v, int idx_h, int t, int j, float w_scale) -> float {
+            float tot = 0.0f;
+            for (int h = 0; h < idx_h; ++h) {
+                const float * qh = iq_v.data() + (size_t(t) * size_t(idx_h) + size_t(h)) * idx_d;
+                const float * kh = ik_v.data() + size_t(j) * idx_d;
+                float dot = 0.0f;
+                for (int d = 0; d < idx_d; ++d) dot += qh[d] * kh[d];
+                if (dot > 0.0f) tot += dot * (iw_v[size_t(t) * size_t(idx_h) + size_t(h)] * w_scale);
+            }
+            return tot;
+        };
+        for (int idx_h : {4, 8}) {
+            const float w_scale = 1.0f / std::sqrt(float(idx_h * idx_d));
+            for (int n_tok : {9, 17, 32}) {
+                const int seq = 197, pos = seq - n_tok, top_k = 32;
+                auto ik_all = rng.vec(size_t(seq * idx_d), 0.35f);
+                for (int j = 60; j < 72; ++j) std::fill_n(ik_all.data() + size_t(j * idx_d), idx_d, 0.0f);
+                const auto iq = rng.vec(size_t(n_tok * idx_h * idx_d), 0.35f);
+                const auto iw = rng.vec(size_t(n_tok * idx_h), 0.6f);
+                std::vector<float> ik_bf(ik_all.size()), iq_bf(iq.size());
+                for (size_t i = 0; i < ik_all.size(); ++i) ik_bf[i] = round_bf16(ik_all[i]);
+                for (size_t i = 0; i < iq.size(); ++i) iq_bf[i] = round_bf16(iq[i]);
+
+                std::vector<float> ref_sc(size_t(n_tok * seq));
+                std::vector<int> ref_topk(size_t(n_tok * top_k));
+                for (int t = 0; t < n_tok; ++t) {
+                    const int vlen = pos + t + 1;
+                    std::vector<std::pair<float, int>> scored(static_cast<size_t>(vlen));
+                    for (int j = 0; j < seq; ++j) {
+                        if (j >= vlen) { ref_sc[size_t(t * seq + j)] = kNegInf; continue; }
+                        const float tot = eval_idx_score(iq_bf, iw, ik_bf, idx_h, t, j, w_scale);
+                        ref_sc[size_t(t * seq + j)] = tot;
+                        scored[size_t(j)] = {tot, j};
+                    }
+                    std::stable_sort(scored.begin(), scored.end(), [](const auto & a, const auto & b) {
+                        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                    });
+                    int * rk = ref_topk.data() + size_t(t * top_k);
+                    for (int i = 0; i < top_k; ++i) rk[i] = scored[size_t(i)].second;
+                    std::sort(rk, rk + top_k);
+                }
+
+                DevBuf<float> d_ik{ik_all.size()}, d_iq{iq.size()}, d_iw{iw.size()}, d_sc{ref_sc.size()}, d_sc2{ref_sc.size()};
+                DevBuf<__nv_bfloat16> d_ikc{ik_all.size()};
+                DevBuf<int> d_topk{ref_topk.size()};
+                d_ik.upload(ik_all); d_iq.upload(iq); d_iw.upload(iw);
+                CHECK(cudaMemset(d_sc.p, 0xFF, ref_sc.size() * sizeof(float)) == cudaSuccess);
+                CHECK(cudaMemset(d_sc2.p, 0xFF, ref_sc.size() * sizeof(float)) == cudaSuccess);
+                dsa_kv_write(d_ik.p, d_ik.p, d_ik.p, d_ikc.p, d_ikc.p, d_ikc.p, idx_d, idx_d, 0, seq, nullptr);
+                dsa_indexer_topk(d_iq.p, d_iw.p, d_ikc.p, d_sc.p, d_topk.p, idx_h, idx_d, pos, n_tok, top_k, nullptr);
+                dsa_indexer_scores_tc128(d_iq.p, d_iw.p, d_ikc.p, d_sc2.p, idx_h, pos, n_tok, seq, nullptr);
+                CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                const auto got_sc = d_sc.download(ref_sc.size());
+                const auto got_sc2 = d_sc2.download(ref_sc.size());
+                CHECK(std::memcmp(got_sc.data(), got_sc2.data(), ref_sc.size() * sizeof(float)) == 0);
+                double max_valid_diff = 0.0;
+                for (int t = 0; t < n_tok; ++t) {
+                    const int vlen = pos + t + 1;
+                    for (int j = 0; j < seq; ++j) {
+                        const float a = got_sc[size_t(t * seq + j)], b = ref_sc[size_t(t * seq + j)];
+                        if (j >= vlen) CHECK(a == b);
+                        else update_max_finite(max_valid_diff, double(a), double(b));
+                    }
+                }
+                CHECK(max_valid_diff < 1e-5);
+                CHECK(d_topk.download(ref_topk.size()) == ref_topk);
+            }
+        }
+
+        // Persistent multi-step (> 4 * sm_count * 64 keys) + trailing full & partial kNegInf tiles (0xFF NaN poison).
+        const int p_sm = std::max(1, tqllm::device_caps().sm_count);
+        const int p_seq = 4 * p_sm * 64 + 195;
+        const int p_n = 33;
+        const int p_pos = p_seq - p_n - 128;
+        const int p_k = 32;
+        const auto p_ik = rng.vec(size_t(p_seq) * idx_d, 0.35f);
+        std::vector<float> p_ik_bf(p_ik.size());
+        for (size_t i = 0; i < p_ik.size(); ++i) p_ik_bf[i] = round_bf16(p_ik[i]);
+        DevBuf<float> dp_ik{p_ik.size()};
+        DevBuf<__nv_bfloat16> dp_ikc{p_ik.size()};
+        dp_ik.upload(p_ik);
+        dsa_kv_write(dp_ik.p, dp_ik.p, dp_ik.p, dp_ikc.p, dp_ikc.p, dp_ikc.p, idx_d, idx_d, 0, p_seq, nullptr);
+        for (int idx_h : {4, 8}) {
+            const float w_scale = 1.0f / std::sqrt(float(idx_h * idx_d));
+            const auto p_iq = rng.vec(size_t(p_n) * size_t(idx_h) * idx_d, 0.35f);
+            const auto p_iw = rng.vec(size_t(p_n) * size_t(idx_h), 0.6f);
+            std::vector<float> p_iq_bf(p_iq.size());
+            for (size_t i = 0; i < p_iq.size(); ++i) p_iq_bf[i] = round_bf16(p_iq[i]);
+            DevBuf<float> dp_iq{p_iq.size()}, dp_iw{p_iw.size()}, dp_sc{size_t(p_n) * size_t(p_seq)};
+            DevBuf<int> dp_tk{size_t(p_n) * p_k};
+            dp_iq.upload(p_iq); dp_iw.upload(p_iw);
+            CHECK(cudaMemset(dp_sc.p, 0xFF, size_t(p_n) * size_t(p_seq) * sizeof(float)) == cudaSuccess);
+            dsa_indexer_topk(dp_iq.p, dp_iw.p, dp_ikc.p, dp_sc.p, dp_tk.p, idx_h, idx_d, p_pos, p_n, p_k, nullptr,
+                             nullptr, nullptr, p_seq);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const auto got_sc = dp_sc.download(size_t(p_n) * size_t(p_seq));
+            double max_valid_diff = 0.0;
+            for (int t = 0; t < p_n; ++t) {
+                const int vlen = p_pos + t + 1;
+                const float * got_row = got_sc.data() + size_t(t) * size_t(p_seq);
+                for (int j = 0; j < p_seq; ++j) {
+                    if (j >= vlen) { CHECK(got_row[j] == kNegInf); continue; }
+                    const bool check_key = (j < 192) || (j >= 4 * p_sm * 64 - 128) || ((j & 63) == 0) || ((j & 63) == 63);
+                    if (!check_key) { CHECK(std::isfinite(got_row[j])); continue; }
+                    const float tot = eval_idx_score(p_iq_bf, p_iw, p_ik_bf, idx_h, t, j, w_scale);
+                    update_max_finite(max_valid_diff, double(got_row[j]), double(tot));
+                }
+            }
+            CHECK(max_valid_diff < 1e-5);
+        }
+
+        // Tightly-sized ik_cache with padded score stride (pos=56, n=9 -> max_j=64, ik_cache has ONLY 65 rows, stride=128)
+        // + negative pos (active_tiles==0 -> pure kNegInf fill) + n=9 with d_pos != nullptr (routes to d_pos-aware SIMT).
+        {
+            constexpr int t_n = 9, t_pos = 56, t_hist = t_pos + t_n, t_stride = 128, t_h = 4;
+            const float w_scale = 1.0f / std::sqrt(float(t_h * idx_d));
+            const auto t_ik = rng.vec(size_t(t_hist) * idx_d, 0.35f);
+            const auto t_iq = rng.vec(size_t(t_n) * t_h * idx_d, 0.35f);
+            const auto t_iw = rng.vec(size_t(t_n) * t_h, 0.6f);
+            std::vector<float> t_ik_bf(t_ik.size()), t_iq_bf(t_iq.size());
+            for (size_t i = 0; i < t_ik.size(); ++i) t_ik_bf[i] = round_bf16(t_ik[i]);
+            for (size_t i = 0; i < t_iq.size(); ++i) t_iq_bf[i] = round_bf16(t_iq[i]);
+            DevBuf<float> dt_ik{t_ik.size()}, dt_iq{t_iq.size()}, dt_iw{t_iw.size()}, dt_sc{size_t(t_n) * t_stride};
+            DevBuf<__nv_bfloat16> dt_ikc{t_ik.size()};
+            DevBuf<int> dt_tk{size_t(t_n)}, dt_dpos{1u};
+            dt_ik.upload(t_ik); dt_iq.upload(t_iq); dt_iw.upload(t_iw);
+            dsa_kv_write(dt_ik.p, dt_ik.p, dt_ik.p, dt_ikc.p, dt_ikc.p, dt_ikc.p, idx_d, idx_d, 0, t_hist, nullptr);
+
+            // 1) Padded stride with tightly allocated 65-row ik_cache
+            CHECK(cudaMemset(dt_sc.p, 0xFF, size_t(t_n) * t_stride * sizeof(float)) == cudaSuccess);
+            dsa_indexer_scores_tc128(dt_iq.p, dt_iw.p, dt_ikc.p, dt_sc.p, t_h, t_pos, t_n, t_stride, nullptr);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const auto got_pad = dt_sc.download(size_t(t_n) * t_stride);
+            double pad_diff = 0.0;
+            for (int t = 0; t < t_n; ++t) {
+                for (int j = 0; j < t_stride; ++j) {
+                    const float a = got_pad[size_t(t * t_stride + j)];
+                    if (j > t_pos + t) CHECK(a == kNegInf);
+                    else update_max_finite(pad_diff, double(a), double(eval_idx_score(t_iq_bf, t_iw, t_ik_bf, t_h, t, j, w_scale)));
+                }
+            }
+            CHECK(pad_diff < 1e-5);
+
+            // 2) Negative pos (max_j < 0 -> active_tiles == 0, trailing kNegInf loop fills all scores)
+            CHECK(cudaMemset(dt_sc.p, 0xFF, size_t(t_n) * t_stride * sizeof(float)) == cudaSuccess);
+            dsa_indexer_scores_tc128(dt_iq.p, dt_iw.p, dt_ikc.p, dt_sc.p, t_h, -20, t_n, t_stride, nullptr);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            for (float v : dt_sc.download(size_t(t_n) * t_stride)) CHECK(v == kNegInf);
+
+            // 3) n=9 with d_pos=56 (host pos=0) must use d_pos-aware SIMT path so keys 1..56 are scored, not masked
+            dt_dpos.upload(std::vector<int>{t_pos});
+            CHECK(cudaMemset(dt_sc.p, 0xFF, size_t(t_n) * t_stride * sizeof(float)) == cudaSuccess);
+            dsa_indexer_topk(dt_iq.p, dt_iw.p, dt_ikc.p, dt_sc.p, dt_tk.p, t_h, idx_d, 0, t_n, 1, nullptr,
+                             nullptr, dt_dpos.p, t_stride);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const auto got_dp = dt_sc.download(size_t(t_n) * t_stride);
+            CHECK(std::isfinite(got_dp[56]) && got_dp[56] > kNegInf && got_dp[57] == kNegInf);
+        }
+
+        // No-op on n<=0/seq_len<=0 and refusals on misaligned iq/ik_cache or invalid idx_n_head.
+        dsa_indexer_scores_tc128(nullptr, nullptr, nullptr, nullptr, 4, 0, 0, 64, nullptr);
+        dsa_indexer_scores_tc128(nullptr, nullptr, nullptr, nullptr, 4, 0, 16, 0, nullptr);
+        for (int bad = 0; bad < 3; ++bad) {
+            bool refused = false;
+            try {
+                if (bad == 0) dsa_indexer_scores_tc128(dp_ik.p + 1, dp_ik.p, dp_ikc.p, dp_ik.p, 4, 0, 16, 64, nullptr);
+                else if (bad == 1) dsa_indexer_scores_tc128(dp_ik.p, dp_ik.p, dp_ikc.p + 1, dp_ik.p, 4, 0, 16, 64, nullptr);
+                else dsa_indexer_scores_tc128(dp_ik.p, dp_ik.p, dp_ikc.p, dp_ik.p, 6, 0, 16, 64, nullptr);
+            } catch (const std::invalid_argument &) {
+                refused = true;
+            }
+            CHECK(refused);
+        }
+    }
+
+    // 3c. Native wave32 BF16 WMMA DSA MQA prefill (n=11 > 8, n_head in {16,32,48} multi-CTA, crossing top_k,
+    //     masked -1 + OOB positive topk_id, all-masked -1, positive & negative d_pos, top_k==0 with nullptr topk_ids,
+    //     multi-tile NaN head isolation, bit-exact determinism, 0xFF NaN poisoning, and argument/alignment refusals)
+    {
+        constexpr int hd = 256, n_tok = 11, top_k = 73, seq = 97, pos_cross = 68;
+        const float scale = 1.0f / std::sqrt(float(hd));
+        for (int n_head : {16, 32, 48}) {
+            for (int pos : {pos_cross, seq - n_tok}) {
+                const int cur_seq = pos + n_tok;
+                const auto k_all = rng.vec(size_t(cur_seq * hd), 0.35f);
+                const auto v_all = rng.vec(size_t(cur_seq * hd), 0.35f);
+                const auto q = rng.vec(size_t(n_tok * n_head * hd), 0.35f);
+                std::vector<float> k_bf(k_all.size()), v_bf(v_all.size()), q_bf(q.size());
+                for (size_t i = 0; i < k_all.size(); ++i) { k_bf[i] = round_bf16(k_all[i]); v_bf[i] = round_bf16(v_all[i]); }
+                for (size_t i = 0; i < q.size(); ++i) q_bf[i] = round_bf16(q[i] * scale);
+
+                std::vector<int> topk_ids(size_t(n_tok * top_k), -1);
+                for (int t = 0; t < n_tok; ++t) {
+                    const int vlen = pos + t + 1;
+                    if (vlen > top_k) {
+                        for (int i = 0; i < top_k; ++i) {
+                            const bool mask_out = (t == n_tok - 1) || ((t & 1) && (i == 5 || i == top_k - 1));
+                            // Also place an out-of-range positive index (>= vlen) at t==2, i==3 to verify fail-closed masking.
+                            topk_ids[size_t(t * top_k + i)] = (t == 2 && i == 3) ? (vlen + 7)
+                                                            : (mask_out ? -1 : ((i * 3 + t) % vlen));
+                        }
+                    }
+                }
+
+                std::vector<float> ref_s(size_t(n_tok * n_head * hd), 0.0f), ref_d(size_t(n_tok * n_head * hd), 0.0f);
+                for (int t = 0; t < n_tok; ++t) {
+                    const int vlen = pos + t + 1;
+                    const bool use_sp = (vlen > top_k);
+                    const int n_sel = use_sp ? top_k : vlen;
+                    for (int h = 0; h < n_head; ++h) {
+                        const float * qh = q_bf.data() + size_t((t * n_head + h) * hd);
+                        auto eval_ref = [&](bool sp_mode, float * dst) {
+                            const int cnt = sp_mode ? n_sel : vlen;
+                            std::vector<float> sc(static_cast<size_t>(cnt), -INFINITY);
+                            float mx = -INFINITY;
+                            for (int i = 0; i < cnt; ++i) {
+                                const int raw_j = (sp_mode && use_sp) ? topk_ids[size_t(t * top_k + i)] : i;
+                                const int j = (raw_j >= 0 && raw_j < vlen) ? raw_j : -1;
+                                if (j < 0) continue;
+                                float dot = 0.0f;
+                                for (int d = 0; d < hd; ++d) dot += qh[d] * k_bf[size_t(j * hd + d)];
+                                sc[size_t(i)] = dot;
+                                mx = std::max(mx, dot);
+                            }
+                            float sum = 0.0f;
+                            std::vector<float> pw(static_cast<size_t>(cnt), 0.0f);
+                            for (int i = 0; i < cnt; ++i) {
+                                if (sc[size_t(i)] > -INFINITY) { pw[size_t(i)] = std::exp(sc[size_t(i)] - mx); sum += pw[size_t(i)]; }
+                            }
+                            for (int i = 0; i < cnt; ++i) {
+                                const int raw_j = (sp_mode && use_sp) ? topk_ids[size_t(t * top_k + i)] : i;
+                                const int j = (raw_j >= 0 && raw_j < vlen) ? raw_j : -1;
+                                if (j < 0 || pw[size_t(i)] == 0.0f) continue;
+                                const float p_bf = round_bf16(pw[size_t(i)]);
+                                for (int d = 0; d < hd; ++d) dst[d] += p_bf * v_bf[size_t(j * hd + d)];
+                            }
+                            const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                            for (int d = 0; d < hd; ++d) dst[d] *= inv;
+                        };
+                        eval_ref(true, ref_s.data() + size_t((t * n_head + h) * hd));
+                        eval_ref(false, ref_d.data() + size_t((t * n_head + h) * hd));
+                    }
+                }
+
+                DevBuf<float> d_k{k_all.size()}, d_v{v_all.size()}, d_q{q.size()}, d_os{ref_s.size()}, d_od{ref_d.size()}, d_od2{ref_d.size()};
+                DevBuf<__nv_bfloat16> d_kc{k_all.size()}, d_vc{v_all.size()}, d_ikc{size_t(cur_seq * 128)};
+                DevBuf<int> d_topk{topk_ids.size()}, d_pos_dev{1u};
+                d_k.upload(k_all); d_v.upload(v_all); d_q.upload(q); d_topk.upload(topk_ids);
+                d_pos_dev.upload(std::vector<int>{pos});
+                CHECK(cudaMemset(d_os.p, 0xFF, ref_s.size() * sizeof(float)) == cudaSuccess);
+                CHECK(cudaMemset(d_od.p, 0xFF, ref_d.size() * sizeof(float)) == cudaSuccess);
+                CHECK(cudaMemset(d_od2.p, 0xFF, ref_d.size() * sizeof(float)) == cudaSuccess);
+                dsa_kv_write(d_k.p, d_v.p, d_k.p, d_kc.p, d_vc.p, d_ikc.p, hd, 128, 0, cur_seq, nullptr);
+                dsa_sparse_mqa(d_q.p, d_kc.p, d_vc.p, d_topk.p, d_os.p, n_head, hd, pos, n_tok, top_k, scale, nullptr);
+                dsa_dense_mqa(d_q.p, d_kc.p, d_vc.p, d_od.p, n_head, hd, pos, n_tok, scale, nullptr);
+                // Positive d_pos direct call must be bit-identical to host pos call.
+                dsa_mqa_16x256_tc(false, d_q.p, d_kc.p, d_vc.p, nullptr, d_od2.p, n_head, 0, n_tok, 0, scale, nullptr, d_pos_dev.p);
+                CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                const auto got_os = d_os.download(ref_s.size());
+                const auto got_od = d_od.download(ref_d.size());
+                const auto got_od2 = d_od2.download(ref_d.size());
+                CHECK(max_diff(ref_s, got_os) < 1e-3);
+                CHECK(max_diff(ref_d, got_od) < 1e-3);
+                CHECK(std::memcmp(got_od.data(), got_od2.data(), ref_d.size() * sizeof(float)) == 0);
+            }
+
+            // Multi-tile NaN isolation (seq=64 -> >1 tile per token, head 3 NaN vs intra-warp head 2 & head 4/19) +
+            // n_sel<=0 zeroing via d_pos=-1 + sparse top_k==0 with nullptr topk_ids + argument/alignment refusals.
+            if (n_head <= 32) {
+                constexpr int mseq = 64;
+                auto q_nan = rng.vec(size_t(n_tok * n_head * hd), 0.25f);
+                q_nan[size_t(3 * hd + 7)] = std::numeric_limits<float>::quiet_NaN();
+                const auto k_s = rng.vec(size_t(mseq * hd), 0.25f), v_s = rng.vec(size_t(mseq * hd), 0.25f);
+                DevBuf<float> d_k{k_s.size()}, d_v{v_s.size()}, d_q{q_nan.size()}, d_out{q_nan.size()};
+                DevBuf<__nv_bfloat16> d_kc{k_s.size()}, d_vc{v_s.size()}, d_ikc{size_t(mseq * 128)};
+                DevBuf<int> d_neg_pos{1u};
+                d_k.upload(k_s); d_v.upload(v_s); d_q.upload(q_nan); d_neg_pos.upload(std::vector<int>{-1});
+                dsa_kv_write(d_k.p, d_v.p, d_k.p, d_kc.p, d_vc.p, d_ikc.p, hd, 128, 0, mseq, nullptr);
+                CHECK(cudaMemset(d_out.p, 0xFF, q_nan.size() * sizeof(float)) == cudaSuccess);
+                dsa_dense_mqa(d_q.p, d_kc.p, d_vc.p, d_out.p, n_head, hd, mseq - n_tok, n_tok, scale, nullptr);
+                CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                const auto got_nan = d_out.download(q_nan.size());
+                for (int d = 0; d < hd; ++d) {
+                    CHECK(std::isnan(got_nan[size_t(3 * hd + d)]));
+                    CHECK(std::isfinite(got_nan[size_t(2 * hd + d)]));
+                    CHECK(std::isfinite(got_nan[size_t(4 * hd + d)]));
+                    if (n_head == 32) CHECK(std::isfinite(got_nan[size_t(19 * hd + d)]));
+                }
+                for (int zmode = 0; zmode < 2; ++zmode) {
+                    CHECK(cudaMemset(d_out.p, 0xFF, size_t(n_head * hd) * sizeof(float)) == cudaSuccess);
+                    if (zmode == 0) {
+                        dsa_mqa_16x256_tc(false, d_q.p, d_kc.p, d_vc.p, nullptr, d_out.p, n_head, 0, 1, 0, scale, nullptr, d_neg_pos.p);
+                    } else {
+                        dsa_mqa_16x256_tc(true, d_q.p, d_kc.p, d_vc.p, nullptr, d_out.p, n_head, 10, 1, 0, scale, nullptr, nullptr);
+                    }
+                    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                    for (float v : d_out.download(size_t(n_head * hd))) CHECK(v == 0.0f);
+                }
+                for (int bad = 0; bad < 6; ++bad) {
+                    bool refused = false;
+                    try {
+                        if (bad == 0) dsa_mqa_16x256_tc(false, d_q.p + 1, d_kc.p, d_vc.p, nullptr, d_out.p, n_head, 0, n_tok, top_k, scale, nullptr, nullptr);
+                        else if (bad == 1) dsa_mqa_16x256_tc(false, d_q.p, d_kc.p + 1, d_vc.p, nullptr, d_out.p, n_head, 0, n_tok, top_k, scale, nullptr, nullptr);
+                        else if (bad == 2) dsa_mqa_16x256_tc(false, d_q.p, d_kc.p, d_vc.p + 1, nullptr, d_out.p, n_head, 0, n_tok, top_k, scale, nullptr, nullptr);
+                        else if (bad == 3) dsa_mqa_16x256_tc(true, d_q.p, d_kc.p, d_vc.p, nullptr, d_out.p, n_head, 10, n_tok, 4, scale, nullptr, nullptr);
+                        else if (bad == 4) dsa_mqa_16x256_tc(true, d_q.p, d_kc.p, d_vc.p, nullptr, d_out.p, n_head, 10, n_tok, -1, scale, nullptr, nullptr);
+                        else dsa_mqa_16x256_tc(false, d_q.p, d_kc.p, d_vc.p, nullptr, d_out.p, n_head + 8, 0, n_tok, top_k, scale, nullptr, nullptr);
+                    } catch (const std::invalid_argument &) {
+                        refused = true;
+                    }
+                    CHECK(refused);
+                }
+            }
+        }
     }
 
     // 4. GumbelGpuSampler parity vs host gumbel.hpp
@@ -1297,7 +1621,7 @@ void test_moe_and_gumbel_and_dsa() {
         CHECK(cudaDeviceSynchronize() == cudaSuccess);
         CHECK(d_out.download(1)[0] == ref_id);
     }
-    std::fprintf(stderr, "nemochonk-hip: moe_hip + dsa (128x4/8, 20K, 16/32x256 Split-K) + gumbel OK\n");
+    std::fprintf(stderr, "nemochonk-hip: moe_hip + dsa (128x4/8, 20K, 16/32x256 Split-K + BF16 WMMA prefill) + gumbel OK\n");
 }
 
 void test_end_to_end_engine_parity() {
