@@ -758,12 +758,12 @@ static float * qsa_split_scratch(cudaStream_t stream) {
 void qsa_reserve_split_scratch() { if (qsa_split_count() > 1) qsa_split_scratch(nullptr); }
 void qsa_attention_direct(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                           const QsaDeviceSelection & selected, float * output, int tokens, int first_cells,
-                          int heads, int kv_heads, int dim, cudaStream_t stream) {
+                          int heads, int kv_heads, int dim, cudaStream_t stream, int block) {
     if (!query || !keys || !values || !selected.positions || !selected.valid || !output || tokens <= 0 || tokens > 65535 ||
         selected.width <= 0 || selected.width > 8192 || heads <= 0 || kv_heads <= 0 || heads % kv_heads || dim <= 0 || dim > 256)
         throw std::invalid_argument("QSA direct attention: invalid dimensions or pointer");
     const int splits = qsa_split_count();
-    if (splits > 1 && dim <= 256 && int64_t(tokens) * heads * splits * (dim + 2) <= kQsaSplitPart) {
+    if (splits > 1 && dim <= 256 && int64_t(std::max(tokens, block)) * heads * splits * (dim + 2) <= kQsaSplitPart) {
         float * part = qsa_split_scratch(stream);
         const int per = (selected.width + splits - 1) / splits;
         const size_t smem8 = size_t(32) * 256 * sizeof(__nv_bfloat16) + size_t(8) * per * sizeof(float) + size_t(per) * (sizeof(int) + 1);
@@ -1597,12 +1597,12 @@ __global__ void attention_split_quant_k(const float * query, const void * keys, 
 
 template <QsaKvKind KKind, QsaKvKind VKind>
 void qsa_attend_quant_impl(const float * query, const void * keys, const void * values, const QsaDeviceSelection & selected,
-                           float * output, int tokens, int first_cells, int heads, int kv_heads, int dim, cudaStream_t stream) {
+                           float * output, int tokens, int first_cells, int heads, int kv_heads, int dim, cudaStream_t stream, int block) {
     if (dim != 256 || !query || !keys || !values || !selected.positions || !selected.valid || !output || tokens <= 0 ||
         tokens > 65535 || selected.width <= 0 || selected.width > 8192 || heads <= 0 || kv_heads <= 0 || heads % kv_heads)
         throw std::invalid_argument("QSA quantized selected attention: invalid dimensions or pointer");
     const int g = heads / kv_heads;
-    if (tokens >= 32 && (g == 12 || g == 8)) {
+    if (std::max(tokens, block) >= 32 && (g == 12 || g == 8)) {
         const int tc = tqllm_dev::attn_volta() ? 2 : qsa_tc_mode();
         const bool fast = tc == 4 && !tqllm_dev::attn_volta() && tqllm_dev::smem_optin() >= qsatc::smem_fast_bytes();
         if (g == 12) {
@@ -1685,20 +1685,20 @@ void qsa_quantize_kv_multi(const __nv_bfloat16 * k_bf16, const __nv_bfloat16 * v
 void qsa_attention_selected_fmt(const float * query, const void * keys, const void * values,
                                 const QsaDeviceSelection & selected, float * scores, float * inv, float * output,
                                 int tokens, int first_cells, int heads, int kv_heads, int dim,
-                                QsaKvKind k_kind, QsaKvKind v_kind, cudaStream_t stream) {
+                                QsaKvKind k_kind, QsaKvKind v_kind, cudaStream_t stream, int block) {
     if (k_kind == QsaKvKind::Bf16 && v_kind == QsaKvKind::Bf16) {
         const auto * kb = reinterpret_cast<const __nv_bfloat16 *>(keys);
         const auto * vb = reinterpret_cast<const __nv_bfloat16 *>(values);
-        if (tokens >= 32) qsa_attention_grouped(query, kb, vb, selected, scores, inv, output, tokens, first_cells, heads, kv_heads, dim, stream);
-        else qsa_attention_direct(query, kb, vb, selected, output, tokens, first_cells, heads, kv_heads, dim, stream);
+        if (std::max(tokens, block) >= 32) qsa_attention_grouped(query, kb, vb, selected, scores, inv, output, tokens, first_cells, heads, kv_heads, dim, stream);
+        else qsa_attention_direct(query, kb, vb, selected, output, tokens, first_cells, heads, kv_heads, dim, stream, block);
         return;
     }
     if (k_kind == QsaKvKind::Q8 && v_kind == QsaKvKind::Q8) {
-        qsa_attend_quant_impl<QsaKvKind::Q8, QsaKvKind::Q8>(query, keys, values, selected, output, tokens, first_cells, heads, kv_heads, dim, stream);
+        qsa_attend_quant_impl<QsaKvKind::Q8, QsaKvKind::Q8>(query, keys, values, selected, output, tokens, first_cells, heads, kv_heads, dim, stream, block);
         return;
     }
     if (k_kind == QsaKvKind::Q8 && v_kind == QsaKvKind::Q4) {
-        qsa_attend_quant_impl<QsaKvKind::Q8, QsaKvKind::Q4>(query, keys, values, selected, output, tokens, first_cells, heads, kv_heads, dim, stream);
+        qsa_attend_quant_impl<QsaKvKind::Q8, QsaKvKind::Q4>(query, keys, values, selected, output, tokens, first_cells, heads, kv_heads, dim, stream, block);
         return;
     }
     throw std::invalid_argument("QSA selected attention: unsupported format pair");

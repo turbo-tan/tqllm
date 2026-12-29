@@ -789,8 +789,14 @@ int main(int argc, char ** argv) {
 #else
             const bool images = false;
 #endif
+#if defined(__APPLE__)
+            constexpr bool gguf_drafter = false;  // the Mac engine reads a DFlash2 folder (-md FOLDER), not the GGUF
+#else
+            constexpr bool gguf_drafter = true;
+#endif
             const auto wanted = [&](bool with_images) {
-                return tqllm::auto_drafter_wanted(arch, hidden, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np, fitq, with_images, !drafter_keep_mtp);
+                return tqllm::auto_drafter_wanted(arch, hidden, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np, fitq, with_images, !drafter_keep_mtp,
+                                                  gguf_drafter);
             };
             if (wanted(images)) {
                 const auto & f = *tqllm::auto_drafter_for(arch, hidden);
@@ -800,6 +806,8 @@ int main(int argc, char ** argv) {
                     std::cerr << "tqserve: drafting with DFlash2 " << d << (drafter_keep_mtp ? " (auto: sampled policy chosen after GPU sizing)" : "")
                               << " (--drafter auto|dflash2|mtp to change)\n";
                 }
+            } else if (!gguf_drafter && !drafter_keep_mtp && engine.draft_model.empty() && tqllm::auto_drafter_for(arch, hidden)) {
+                std::cerr << "tqserve: --drafter dflash2: on a Mac the DFlash2 drafter must be a folder, give it with -md FOLDER; serving without it\n";
             } else if (images && wanted(false)) {
                 std::cerr << "tqserve: image input is on: the model's own MTP head drafts (--drafter dflash2: faster text, but image requests are refused)\n";
             } else if (engine.draft_model.empty() && !no_auto_draft && tqllm::auto_drafter_arch_known(arch) &&

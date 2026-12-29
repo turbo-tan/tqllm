@@ -52,7 +52,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(a[a.index("--qsa-from") + 1], "off")
 
     def test_given_model_and_context_are_kept(self):
-        a = cli.serve_args(["--model", "/x.gguf", "--context", "8192"], ram=48, download=self.fake, exists=self.published)
+        a = cli.serve_args(["--model", "/Qwen_Qwen3.8-27b-Q4_K_M.gguf", "--context", "8192"], ram=48, download=self.fake, exists=self.published)
         self.assertEqual(self.asked, [(cli.MLX_REPO, cli.DRAFTER)])
         self.assertEqual(a.count("--model"), 1)
         self.assertEqual(a[a.index("--context") + 1], "8192")
@@ -64,6 +64,21 @@ class Cli(unittest.TestCase):
         self.assertNotIn("-md", a)
         a = cli.serve_args(["--model=" + self.tmp.name], ram=48, download=self.fake, exists=self.published)
         self.assertNotIn("-md", a)
+
+    def test_other_gguf_gets_no_27b_drafter(self):
+        # the Qwen3.8-27B drafter was added to every GGUF: tqserve on a Mac ended after loading Qwen4 with it
+        for m in ("/m/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "/m/Qwen3.5-9B-Q4_K_M.gguf", "/Qwen3.8-27B/other.gguf"):
+            a = cli.serve_args(["--model", m], ram=48, download=self.fake, exists=self.published)
+            self.assertEqual((self.asked, "-md" in a), ([], False), m)
+
+    def test_mac_picker_gives_qwen4_no_gguf_drafter(self):
+        d = cli.models_dir(); d.mkdir(parents=True, exist_ok=True)
+        e = {"name": "Qwen4-35B-A3B-UD-IQ4_XS.gguf", "path": d / "Qwen4-35B-A3B-UD-IQ4_XS.gguf", "size": 1,
+             "drafter": d / "Qwen4-35B-A3B-DFlash2-Q8_0.gguf"}
+        self.assertNotIn("-md", cli.pick_args(e, True))
+        self.assertIn("-md", cli.pick_args(e, False))  # Linux reads it
+        e["drafter"] = d / "Qwen4-35B-A3B-DFlash2"
+        self.assertIn("-md", cli.pick_args(e, True))  # the MLX folder
 
     def test_present_files_are_not_downloaded(self):
         d = cli.models_dir(); d.mkdir(parents=True)
