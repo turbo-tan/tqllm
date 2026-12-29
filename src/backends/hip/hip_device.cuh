@@ -4,15 +4,32 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__GFX11__) && !defined(__GFX12__)
 #error "tqLLM HIP device code requires wave32 RDNA3/RDNA4 (gfx11xx / gfx12xx)"
 #endif
-#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE__) || __AMDGCN_WAVEFRONT_SIZE__ != 32)
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-pragma"
+#endif
+#if !defined(__AMDGCN_WAVEFRONT_SIZE__) || __AMDGCN_WAVEFRONT_SIZE__ != 32
 #error "tqLLM HIP device code requires wave32 compilation"
+#endif
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 #endif
 
 namespace tqllm_hip {
+
+// Consume any launch error before throwing so caught failures (e.g. fit_try_load) never leave a sticky error.
+inline void check_launch(const char * what) {
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
+}
 
 constexpr uint32_t kWave32Mask = 0xffffffffu;
 

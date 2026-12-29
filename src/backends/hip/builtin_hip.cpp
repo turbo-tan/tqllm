@@ -22,7 +22,10 @@ std::unique_ptr<Engine> refuse_hip(const std::string & w, const std::string &, u
 
 }  // namespace
 
+void register_nemochonk();
+
 void register_builtin_engines() {
+    register_nemochonk();
     register_engine({"unported-hip", &any_model_path, &refuse_hip});
 }
 

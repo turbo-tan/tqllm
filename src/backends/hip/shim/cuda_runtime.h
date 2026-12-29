@@ -21,8 +21,10 @@ using cudaStream_t = hipStream_t;
 using cudaEvent_t = hipEvent_t;
 using cudaGraph_t = hipGraph_t;
 using cudaGraphExec_t = hipGraphExec_t;
+using cudaGraphNode_t = hipGraphNode_t;
 using cudaMemPool_t = hipMemPool_t;
 using cudaDeviceProp = hipDeviceProp_t;
+using cudaPointerAttributes = hipPointerAttribute_t;
 using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 
 // Status & error codes
@@ -31,24 +33,35 @@ using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 #define cudaErrorOperatingSystem hipErrorOperatingSystem
 #define cudaErrorInvalidValue hipErrorInvalidValue
 #define cudaErrorInvalidConfiguration hipErrorInvalidConfiguration
+#define cudaErrorNotReady hipErrorNotReady
+#define cudaErrorNotSupported hipErrorNotSupported
 #define cudaErrorUnknown hipErrorUnknown
 #define cudaErrorStreamCaptureInvalidated hipErrorStreamCaptureInvalidated
 #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
 
 // Flags, enums, and device attributes
 #define cudaStreamNonBlocking hipStreamNonBlocking
+#define cudaStreamPerThread hipStreamPerThread
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
 #define cudaStreamCaptureStatusActive hipStreamCaptureStatusActive
+#define cudaEventBlockingSync hipEventBlockingSync
 #define cudaEventDisableTiming hipEventDisableTiming
 #define cudaEventRecordExternal hipEventRecordExternal
 #define cudaHostAllocDefault hipHostMallocDefault
 #define cudaHostAllocPortable hipHostMallocPortable
+#define cudaHostAllocMapped hipHostMallocMapped
+#define cudaHostRegisterPortable hipHostRegisterPortable
+#define cudaMemoryTypeHost hipMemoryTypeHost
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
 #define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#define cudaMemcpyDefault hipMemcpyDefault
 #define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+#define cudaDevAttrMemoryPoolsSupported hipDeviceAttributeMemoryPoolsSupported
 #define cudaDevAttrPageableMemoryAccessUsesHostPageTables hipDeviceAttributePageableMemoryAccessUsesHostPageTables
+#define cudaMemPoolAttrReservedMemCurrent hipMemPoolAttrReservedMemCurrent
+#define cudaMemPoolAttrUsedMemCurrent hipMemPoolAttrUsedMemCurrent
 
 // Signature-adapted wrappers (CUDA 12.x -> ROCm/HIP 7.x)
 inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t * out, cudaGraph_t graph, unsigned long long flags = 0) {
@@ -61,6 +74,24 @@ inline cudaError_t cudaEventRecordWithFlags(cudaEvent_t ev, cudaStream_t s = nul
     if (!s) s = hipStreamPerThread;
 #endif
     return hipEventRecordWithFlags(ev, s, flags);
+}
+// hipMallocAsync / hipFreeAsync are not remapped under HIP_API_PER_THREAD_DEFAULT_STREAM in ROCm 7.1.
+inline cudaError_t cudaMallocAsync(void ** ptr, size_t bytes, cudaStream_t s) {
+#ifdef HIP_API_PER_THREAD_DEFAULT_STREAM
+    if (!s) s = hipStreamPerThread;
+#endif
+    return hipMallocAsync(ptr, bytes, s);
+}
+inline cudaError_t cudaFreeAsync(void * ptr, cudaStream_t s) {
+#ifdef HIP_API_PER_THREAD_DEFAULT_STREAM
+    if (!s) s = hipStreamPerThread;
+#endif
+    return hipFreeAsync(ptr, s);
+}
+inline cudaError_t cudaStreamGetCaptureInfo(cudaStream_t stream, cudaStreamCaptureStatus * status,
+                                            unsigned long long * id = nullptr, cudaGraph_t * graph = nullptr,
+                                            const cudaGraphNode_t ** deps = nullptr, size_t * ndeps = nullptr) {
+    return hipStreamGetCaptureInfo_v2(stream, status, id, graph, deps, ndeps);
 }
 // ROCm 7.1.1 hipStreamEndCapture writes an uninitialized Graph* into *out on non-invalidated errors;
 // always clear *out on failure so callers like abort_stream_capture() never pass garbage to hipGraphDestroy.
@@ -97,7 +128,12 @@ inline cudaError_t cudaMemcpyPeerAsync(void * dst, int dst_dev, const void * src
 #define cudaHostAlloc hipHostMalloc
 #define cudaMallocHost hipHostMalloc
 #define cudaFreeHost hipHostFree
+#define cudaHostRegister hipHostRegister
+#define cudaHostUnregister hipHostUnregister
+#define cudaHostGetDevicePointer hipHostGetDevicePointer
+#define cudaPointerGetAttributes hipPointerGetAttributes
 #define cudaMemset hipMemset
+#define cudaMemsetAsync hipMemsetAsync
 #define cudaMemGetInfo hipMemGetInfo
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyAsync hipMemcpyAsync
@@ -107,16 +143,21 @@ inline cudaError_t cudaMemcpyPeerAsync(void * dst, int dst_dev, const void * src
 #define cudaGetDeviceProperties hipGetDeviceProperties
 #define cudaDeviceGetAttribute hipDeviceGetAttribute
 #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
+#define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
 #define cudaDeviceSynchronize hipDeviceSynchronize
 #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
 #define cudaDeviceGetDefaultMemPool hipDeviceGetDefaultMemPool
+#define cudaMemPoolGetAttribute hipMemPoolGetAttribute
 #define cudaMemPoolTrimTo hipMemPoolTrimTo
 #define cudaGetLastError hipGetLastError
+#define cudaPeekAtLastError hipPeekAtLastError
 #define cudaGetErrorString hipGetErrorString
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
+#define cudaStreamCreateWithPriority hipStreamCreateWithPriority
 #define cudaStreamDestroy hipStreamDestroy
+#define cudaStreamQuery hipStreamQuery
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaStreamWaitEvent hipStreamWaitEvent
 #define cudaStreamBeginCapture hipStreamBeginCapture
@@ -133,3 +174,31 @@ inline cudaError_t cudaMemcpyPeerAsync(void * dst, int dst_dev, const void * src
 #define cudaGraphExecDestroy hipGraphExecDestroy
 #define cudaGraphGetNodes hipGraphGetNodes
 #define cudaGraphLaunch hipGraphLaunch
+
+#if defined(__HIPCC__)
+// Wave32 32-bit mask forwarding overloads for shared CUDA kernels compiled as HIP on RDNA3/RDNA4.
+// Unqualified calls preserve ADL for types whose warp-sync overloads are declared in headers included later (e.g. BF16/FP16).
+template <class T>
+__device__ __forceinline__ T __shfl_sync(unsigned int mask, T val, int src_lane, int width = 32) {
+    return __shfl_sync(static_cast<unsigned long long>(mask), val, src_lane, width);
+}
+template <class T>
+__device__ __forceinline__ T __shfl_up_sync(unsigned int mask, T val, unsigned int delta, int width = 32) {
+    return __shfl_up_sync(static_cast<unsigned long long>(mask), val, delta, width);
+}
+template <class T>
+__device__ __forceinline__ T __shfl_down_sync(unsigned int mask, T val, unsigned int delta, int width = 32) {
+    return __shfl_down_sync(static_cast<unsigned long long>(mask), val, delta, width);
+}
+template <class T>
+__device__ __forceinline__ T __shfl_xor_sync(unsigned int mask, T val, int lane_mask, int width = 32) {
+    return __shfl_xor_sync(static_cast<unsigned long long>(mask), val, lane_mask, width);
+}
+__device__ __forceinline__ unsigned int __ballot_sync(unsigned int mask, int pred) {
+    return static_cast<unsigned int>(::__ballot_sync(static_cast<unsigned long long>(mask), pred));
+}
+template <class T>
+__device__ __forceinline__ unsigned int __match_any_sync(unsigned int mask, T val) {
+    return static_cast<unsigned int>(::__match_any_sync(static_cast<unsigned long long>(mask), val));
+}
+#endif

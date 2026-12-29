@@ -12,7 +12,7 @@
 namespace tqllm {
 
 DeviceCaps device_caps(int dev) {
-    // Low 32 bits: bit 0 = cached, bit 1 = dp4a; high 32 bits: sm_count (CUs).
+    // Low 32 bits: bit 0 = cached, bit 1 = dp4a, bit 2 = bf16; high 32 bits: sm_count (CUs).
     static std::array<std::atomic<uint64_t>, 64> cache{};
     if (dev < 0 && hipGetDevice(&dev) != hipSuccess) {
         (void) hipGetLastError();
@@ -26,6 +26,7 @@ DeviceCaps device_caps(int dev) {
             DeviceCaps c{};
             c.sm_count = int(packed >> 32);
             c.dp4a = (packed & 2u) != 0;
+            c.bf16 = (packed & 4u) != 0;
             return c;
         }
     }
@@ -36,7 +37,8 @@ DeviceCaps device_caps(int dev) {
     }
     const DeviceCaps c = hip_device_caps_of(prop.gcnArchName, prop.multiProcessorCount, prop.warpSize);
     if (cacheable) {
-        const uint64_t packed = (uint64_t(uint32_t(c.sm_count)) << 32) | 1u | (c.dp4a ? 2u : 0u);
+        const uint64_t packed =
+            (uint64_t(uint32_t(c.sm_count)) << 32) | 1u | (c.dp4a ? 2u : 0u) | (c.bf16 ? 4u : 0u);
         cache[size_t(dev)].store(packed, std::memory_order_relaxed);
     }
     return c;

@@ -68,9 +68,10 @@ jobs:
             test-ctl-star test-lockstep test-kv-store test-graph-ownership \
             test-exact-strict test-scheduler-chunked-prefill \
             test-kv-mem-count test-graph-runner test-tp-comm-host \
-            test-tp-comm-inproc test-hip-device
+            test-tp-comm-inproc test-hip-device test-nemochonk-hip \
+            test-nemochonk-ref test-nemochonk-plan
       - name: Run CPU and host tests in HIP build
         run: |
           ctest --test-dir build-hip \
-            -R "^(hip-caps-rules|device-caps|tp-comm-rules|ctl-star|lockstep|kv_store|graph_ownership|engine-commit|layering|docs_map|exact_strict|scheduler-chunked-prefill)$" \
+            -R "^(hip-caps-rules|device-caps|tp-comm-rules|ctl-star|lockstep|kv_store|graph_ownership|engine-commit|layering|docs_map|exact_strict|scheduler-chunked-prefill|nemochonk-ref|nemochonk-plan)$" \
             --output-on-failure -j 4

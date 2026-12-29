@@ -110,34 +110,79 @@ set(CMAKE_HIP_ARCHITECTURES "${_tq_resolved_archs}" CACHE STRING
     "AMD HIP target architectures (wave32 RDNA3/RDNA4: gfx11xx, gfx12xx)" FORCE)
 
 # Match CUDA's per-thread default stream semantics (null stream capture and stream-ordered copies).
-add_compile_definitions(HIP_API_PER_THREAD_DEFAULT_STREAM=1)
+add_compile_definitions(HIP_API_PER_THREAD_DEFAULT_STREAM=1 $<$<COMPILE_LANGUAGE:HIP>:TQLLM_DEVICE_CODE=1>)
 add_compile_options($<$<COMPILE_LANGUAGE:HIP>:-fgpu-default-stream=per-thread>)
 set(CMAKE_HIP_STANDARD 20)
 set(CMAKE_HIP_STANDARD_REQUIRED ON)
 enable_language(HIP)
 
 find_package(hip REQUIRED)
+find_package(hipblas REQUIRED)
 
 set(TQ_HIP_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/hip)
 set(TQ_HIP_SHIM ${TQ_HIP_SRC}/shim)
+
+set(TQLLM_HIP_CU_SOURCES
+  src/core/common_kernels.cu
+  src/experts/moe_common.cu
+  src/formats/weight/mxfp4_transpose.cu
+  src/spec/gumbel_gpu.cu
+  src/models/mistral/nemochonk/nemochonk_kernels.cu
+  src/models/mistral/nemochonk/nemochonk_gdp.cu
+  src/models/mistral/nemochonk/nemochonk_attn.cu
+)
+set_source_files_properties(${TQLLM_HIP_CU_SOURCES} PROPERTIES LANGUAGE HIP)
 
 set(TQLLM_HIP_SOURCES
   src/engine/model.cpp
   src/engine/registry.cpp
   src/core/tp_comm_host.cpp
   src/core/tp_comm_inproc.cpp
+  src/backends/cuda/split_launch.cpp
+  src/backends/cuda/builtin_nemochonk.cpp
   src/formats/weight/dequant.cpp
   src/formats/weight/tqsense.cpp
+  src/formats/weight/weight_registry.cpp
+  src/formats/weight/fp.cpp
+  src/formats/weight/mxfp4.cpp
+  src/experts/mixed_expert_cache.cpp
+  src/experts/mixed_expert_cache_ops.cpp
+  src/experts/mixed_expert_cache_tier.cpp
+  src/experts/host_tier_speeds.cpp
+  src/experts/moe_cpu_pool.cpp
+  src/spec/suffix_copy.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda_load.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda_setup_experts.cpp
+  src/models/mistral/nemochonk/nemochonk_kv.cpp
+  src/models/mistral/nemochonk/nemochonk_host_tier.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda_mtp.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda_forward.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda_graph.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda_moe.cpp
+  src/models/mistral/nemochonk/nemochonk_cuda_prefill.cpp
+  ${TQLLM_HIP_CU_SOURCES}
   $<TARGET_OBJECTS:tqllm-gguf-mapped-host>
+  $<TARGET_OBJECTS:tqllm-cpu-x3-host>
+  $<TARGET_OBJECTS:tqllm-cpu-experts-host>
+  $<TARGET_OBJECTS:tqllm-host-tier-exec-host>
   ${TQ_HIP_SRC}/device_caps_hip.cpp
   ${TQ_HIP_SRC}/kv_memory_hip.cpp
+  ${TQ_HIP_SRC}/fp_hip.hip
+  ${TQ_HIP_SRC}/mxfp4_hip.hip
+  ${TQ_HIP_SRC}/mxfp4_experts_hip.hip
+  ${TQ_HIP_SRC}/moe_hip.hip
+  ${TQ_HIP_SRC}/nemochonk_stubs_hip.cpp
   ${TQ_HIP_SRC}/builtin_hip.cpp
 )
 target_sources(tqllm PRIVATE ${TQLLM_HIP_SOURCES})
+if(BUILD_SHARED_LIBS)
+  set_target_properties(tqllm-cpu-experts-host PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
 set_source_files_properties(src/core/tp_comm_host.cpp PROPERTIES COMPILE_DEFINITIONS TQLLM_COMMIT="${TQLLM_COMMIT}")
 target_include_directories(tqllm BEFORE PRIVATE ${TQ_HIP_SHIM})
-target_include_directories(tqllm PRIVATE ${TQ_HIP_SRC})
-target_link_libraries(tqllm PUBLIC hip::host Threads::Threads)
+target_include_directories(tqllm PRIVATE ${TQ_HIP_SRC} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(tqllm PUBLIC hip::host roc::hipblas Threads::Threads)
 target_compile_definitions(tqllm PUBLIC TQLLM_WITH_HIP=1 HIP_API_PER_THREAD_DEFAULT_STREAM=1)
 target_compile_options(tqllm PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-fgpu-default-stream=per-thread>)
 
@@ -150,8 +195,6 @@ target_compile_definitions(tqserve PRIVATE TQLLM_COMMIT="${TQLLM_COMMIT}")
 install(TARGETS tqserve RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 if(BUILD_TESTING)
-  find_package(hipblas REQUIRED)
-
   # Graph capture ownership test (runs on CPU without a GPU; exercises graph_capture.hpp against the HIP shim).
   add_executable(test-graph-ownership tests/graph_ownership.cpp)
   target_include_directories(test-graph-ownership BEFORE PRIVATE ${TQ_HIP_SHIM})
@@ -187,6 +230,12 @@ if(BUILD_TESTING)
   target_link_libraries(test-hip-device PRIVATE tqllm roc::hipblas)
   add_test(NAME hip-device COMMAND test-hip-device)
 
-  list(APPEND TQLLM_BACKEND_GPU_TESTS kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device)
+  add_executable(test-nemochonk-hip tests/nemochonk_hip.cpp)
+  target_include_directories(test-nemochonk-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_include_directories(test-nemochonk-hip PRIVATE ${TQ_HIP_SRC})
+  target_link_libraries(test-nemochonk-hip PRIVATE tqllm-nemochonk-host tqllm)
+  add_test(NAME nemochonk-hip COMMAND test-nemochonk-hip)
+
+  list(APPEND TQLLM_BACKEND_GPU_TESTS kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device nemochonk-hip)
   set_tests_properties(${TQLLM_BACKEND_GPU_TESTS} PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
 endif()

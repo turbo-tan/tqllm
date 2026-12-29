@@ -26,6 +26,7 @@ constexpr DeviceCaps hip_device_caps_of(std::string_view gcn_arch, int cu_count,
     DeviceCaps c{};
     c.sm_count = cu_count > 0 ? cu_count : 0;
     c.dp4a = true;
+    c.bf16 = true;
     return c;
 }
 

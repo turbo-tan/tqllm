@@ -1,0 +1,990 @@
+// AMD ROCm/HIP unit and end-to-end parity tests for NemoChonk (BF16 + MXFP4 on wave32 RDNA3/RDNA4).
+#include "engine.hpp"
+#include "fp8_gemm.cuh"
+#include "gguf.hpp"
+#include "gumbel.hpp"
+#include "gumbel_gpu.hpp"
+#include "hip_test_device.hpp"
+#include "int8_gemm.cuh"
+#include "moe_kernels.cuh"
+#include "nemochonk_config.hpp"
+#include "nemochonk_cpu_ref.hpp"
+#include "nemochonk_cuda.hpp"
+#include "nemochonk_cuda_test_util.hpp"
+#include "nemochonk_kernels.cuh"
+#include "nemochonk_mini_model.hpp"
+#include "nvfp4_mma_experts.cuh"
+#include "os_file.hpp"
+#include "quant_kernels.cuh"
+#include "tqllm/model.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+using namespace tqllm;
+using namespace tqllm::nemochonk_cuda;
+using nemochonk_cuda_test::DevBuf;
+using nemochonk_cuda_test::max_diff;
+using nemochonk_cuda_test::Rng;
+using nemochonk_cuda_test::round_bf16;
+
+namespace {
+
+inline void update_max_finite(double & acc, double got, double ref) {
+    CHECK(std::isfinite(got) && std::isfinite(ref));
+    acc = std::max(acc, std::fabs(got - ref));
+}
+
+inline double bf16_ulp(float v) {
+    const float av = std::fabs(v);
+    if (av == 0.0f) return 0.0;
+    int exp = 0;
+    (void) std::frexp(av, &exp);
+    return double(std::ldexp(1.0f, std::max(exp - 8, -133)));
+}
+
+float host_e8m0(uint8_t e) {
+    const uint32_t bits = (e >= 2) ? (uint32_t(e - 1) << 23) : (e ? 0x00400000u : 0x00200000u);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+float host_e2m1(uint32_t nib) {
+    static constexpr float kLut[16] = {
+        0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f,
+        -0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f,
+    };
+    return kLut[nib & 15u];
+}
+
+void make_split_mxfp4(Rng & rng, int rows, int cols, std::vector<uint8_t> & w, std::vector<uint8_t> & aux,
+                      std::vector<float> & ref_f32, bool extreme_scales = false) {
+    const int nb = cols >> 5;
+    w.resize(size_t(rows) * size_t(cols >> 1));
+    aux.resize(size_t(rows) * size_t(nb));
+    ref_f32.resize(size_t(rows) * size_t(cols));
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            uint8_t sc = uint8_t(122 + (rng.next() % 9));  // 2^-6 .. 2^+2
+            if (extreme_scales && r == 0 && b < 7) {
+                static constexpr uint8_t kExt[7] = {0, 1, 2, 127, 128, 130, 140};
+                sc = kExt[b];
+            }
+            aux[size_t(r) * size_t(nb) + size_t(b)] = sc;
+            const float d = host_e8m0(sc);
+            uint8_t * blk = w.data() + size_t(r) * size_t(cols >> 1) + size_t(b) * 16u;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t lo = uint8_t(rng.next() & 15u);
+                const uint8_t hi = uint8_t(rng.next() & 15u);
+                blk[j] = uint8_t(lo | (hi << 4));
+                ref_f32[size_t(r) * size_t(cols) + size_t(b * 32 + j)] = host_e2m1(lo) * d;
+                ref_f32[size_t(r) * size_t(cols) + size_t(b * 32 + 16 + j)] = host_e2m1(hi) * d;
+            }
+        }
+    }
+}
+
+void test_bf16_shim_and_stubs() {
+    auto bf_bits = [](float f) -> uint16_t { return __bfloat16_as_ushort(__float2bfloat16_rn(f)); };
+    CHECK(bf_bits(0.0f) == 0x0000u);
+    CHECK(bf_bits(-0.0f) == 0x8000u);
+    // Exact ties-to-even at 1.0 + 0.5 ULP (even LSB -> down) and 1.0 + 1.5 ULP (odd LSB -> up).
+    auto u32_to_f = [](uint32_t u) { float f = 0.0f; std::memcpy(&f, &u, 4); return f; };
+    CHECK(bf_bits(u32_to_f(0x3F808000u)) == 0x3F80u);
+    CHECK(bf_bits(u32_to_f(0x3F818000u)) == 0x3F82u);
+    CHECK(bf_bits(std::numeric_limits<float>::max()) == 0x7F80u);
+    CHECK(bf_bits(-std::numeric_limits<float>::infinity()) == 0xFF80u);
+    // All NaNs (quiet, signaling, negative) canonicalize to quiet 0x7FFF.
+    CHECK(bf_bits(u32_to_f(0x7FC00001u)) == 0x7FFFu);
+    CHECK(bf_bits(u32_to_f(0x7F800001u)) == 0x7FFFu);
+    CHECK(bf_bits(u32_to_f(0xFFC00001u)) == 0x7FFFu);
+
+    // Optional CUDA-only accelerators report unsupported and throw on direct call.
+    CHECK(!tqllm_cuda::Int8Gemm::supported());
+    CHECK(!tqllm_cuda::Fp8Gemm::supported());
+    CHECK(!tqllm_cuda::Fp8Gemm::mxfp8_supported());
+    CHECK(!tqllm_cuda::nvfp4_mma_available());
+    CHECK(!tqllm_cuda::mmq_supports(0, 128));
+    bool threw = false;
+    try {
+        tqllm_cuda::dense_requant_from_fp(true, 0, nullptr, nullptr, nullptr, 32, 64, nullptr);
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    CHECK(threw);
+    std::fprintf(stderr, "nemochonk-hip: bf16 shim + stubs refusal OK\n");
+}
+
+void test_fp_kernels() {
+    Rng rng{0x1111ull};
+    // 1. BF16 & F16 fp_matvec: scalar k%8!=0, vectorized multi-tile n=17, ldy > rows, splitk4 (rows=64, k=2048, n=17).
+    for (bool is_bf16 : {true, false}) {
+        for (auto [rows, k, n] : std::vector<std::tuple<int, int, int>>{{19, 37, 5}, {37, 136, 17}, {64, 2048, 17}}) {
+            const int ldy = rows + 5;
+            const auto wf = rng.vec(size_t(rows) * size_t(k), 0.25f);
+            const auto xf = rng.vec(size_t(n) * size_t(k), 0.25f);
+            std::vector<__half> xh(xf.size());
+            std::vector<float> xq(xf.size());
+            for (size_t i = 0; i < xf.size(); ++i) {
+                xh[i] = __float2half_rn(xf[i]);
+                xq[i] = __half2float(xh[i]);
+            }
+            std::vector<float> wq(wf.size());
+            DevBuf<__half> d_x{xh.size()};
+            d_x.upload(xh);
+            DevBuf<float> d_yf{size_t(n) * size_t(ldy)};
+            DevBuf<float> d_y1{size_t(rows)};
+            DevBuf<__nv_bfloat16> d_yb{size_t(n) * size_t(ldy)};
+            DevBuf<__half> d_dq{wf.size()};
+            DevBuf<__nv_bfloat16> d_wb{is_bf16 ? wf.size() : 1u};
+            DevBuf<__half> d_wh{is_bf16 ? 1u : wf.size()};
+            if (is_bf16) {
+                std::vector<__nv_bfloat16> wb(wf.size());
+                for (size_t i = 0; i < wf.size(); ++i) { wb[i] = __float2bfloat16_rn(wf[i]); wq[i] = __bfloat162float(wb[i]); }
+                d_wb.upload(wb);
+            } else {
+                std::vector<__half> wh(wf.size());
+                for (size_t i = 0; i < wf.size(); ++i) { wh[i] = __float2half_rn(wf[i]); wq[i] = __half2float(wh[i]); }
+                d_wh.upload(wh);
+            }
+            const void * d_wp = is_bf16 ? static_cast<const void *>(d_wb.p) : static_cast<const void *>(d_wh.p);
+            // Undersized and negative ldy must be refused before launching.
+            for (int bad_ldy : {-1, rows - 1}) {
+                bool refused = false;
+                try {
+                    tqllm_cuda::fp_matvec(is_bf16, d_wp, d_x.p, d_yf.p, true, rows, k, n, nullptr, bad_ldy);
+                } catch (const std::invalid_argument &) {
+                    refused = true;
+                }
+                CHECK(refused);
+            }
+            tqllm_cuda::fp_matvec(is_bf16, d_wp, d_x.p, d_yf.p, true, rows, k, n, nullptr, ldy);
+            tqllm_cuda::fp_matvec(is_bf16, d_wp, d_x.p, d_yb.p, false, rows, k, n, nullptr, ldy);
+            tqllm_cuda::fp_matvec(is_bf16, d_wp, d_x.p, d_y1.p, true, rows, k, 1, nullptr, rows);
+            tqllm_cuda::fp_dequant_h(is_bf16, d_wp, d_dq.p, wf.size(), nullptr);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const auto got_f = d_yf.download(size_t(n) * size_t(ldy));
+            const auto got_b = d_yb.download(size_t(n) * size_t(ldy));
+            const auto got_1 = d_y1.download(size_t(rows));
+            const auto got_dq = d_dq.download(wf.size());
+            // Column 0 of batched launch must be bit-identical to n=1.
+            for (int r = 0; r < rows; ++r) CHECK(std::memcmp(&got_f[size_t(r)], &got_1[size_t(r)], 4) == 0);
+            for (size_t i = 0; i < wf.size(); ++i) {
+                CHECK(std::isfinite(__half2float(got_dq[i])));
+                CHECK(std::fabs(__half2float(got_dq[i]) - __half2float(__float2half_rn(wq[i]))) < 1e-5f);
+            }
+            double md_f = 0.0, md_b = 0.0;
+            for (int c = 0; c < n; ++c) {
+                for (int r = 0; r < rows; ++r) {
+                    double acc = 0.0;
+                    for (int j = 0; j < k; ++j)
+                        acc += double(wq[size_t(r) * size_t(k) + size_t(j)]) * double(xq[size_t(c) * size_t(k) + size_t(j)]);
+                    update_max_finite(md_f, double(got_f[size_t(c) * size_t(ldy) + size_t(r)]), acc);
+                    update_max_finite(md_b, double(__bfloat162float(got_b[size_t(c) * size_t(ldy) + size_t(r)])),
+                                      double(round_bf16(float(acc))));
+                }
+            }
+            CHECK(md_f < 1e-3 && md_b < 2e-2);
+        }
+    }
+
+    // 2. fp_expert_matvec (BF16 & F16, non-zero sentinel untouched on e=-1, scalar k%8!=0 & vec8, per_expert=false/true)
+    for (bool is_bf16 : {true, false}) {
+        for (int k : {37, 128}) {
+            const int E = 4, rows = 32, n = 3, topk = 2;
+            const auto wf = rng.vec(size_t(E * rows * k), 0.25f);
+            std::vector<float> wq(wf.size());
+            const auto xf = rng.vec(size_t(n * topk * k), 0.25f);
+            std::vector<__half> xh(xf.size());
+            for (size_t i = 0; i < xf.size(); ++i) xh[i] = __float2half_rn(xf[i]);
+            const std::vector<int> ids = {0, 2, -1, 3, 1, 0};
+            const __nv_bfloat16 sentinel = __float2bfloat16_rn(7.5f);
+            std::vector<__nv_bfloat16> init_y(size_t(n * topk * rows), sentinel);
+            DevBuf<__nv_bfloat16> d_y{init_y.size()};
+            DevBuf<__half> d_x{xh.size()};
+            DevBuf<int> d_ids{ids.size()};
+            d_x.upload(xh); d_ids.upload(ids);
+            DevBuf<__nv_bfloat16> d_wb{is_bf16 ? wf.size() : 1u};
+            DevBuf<__half> d_wh{is_bf16 ? 1u : wf.size()};
+            if (is_bf16) {
+                std::vector<__nv_bfloat16> wb(wf.size());
+                for (size_t i = 0; i < wf.size(); ++i) { wb[i] = __float2bfloat16_rn(wf[i]); wq[i] = __bfloat162float(wb[i]); }
+                d_wb.upload(wb);
+            } else {
+                std::vector<__half> wh(wf.size());
+                for (size_t i = 0; i < wf.size(); ++i) { wh[i] = __float2half_rn(wf[i]); wq[i] = __half2float(wh[i]); }
+                d_wh.upload(wh);
+            }
+            for (bool per_exp : {false, true}) {
+                d_y.upload(init_y);
+                tqllm_cuda::fp_expert_matvec(is_bf16, is_bf16 ? static_cast<const void *>(d_wb.p) : static_cast<const void *>(d_wh.p),
+                                             d_x.p, d_y.p, rows, k, d_ids.p, n, topk, per_exp, nullptr);
+                CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                const auto got = d_y.download(init_y.size());
+                for (int a = 0; a < n * topk; ++a) {
+                    const int e = ids[size_t(a)];
+                    const int xr = per_exp ? a : (a / topk);
+                    for (int r = 0; r < rows; ++r) {
+                        const float gv = __bfloat162float(got[size_t(a * rows + r)]);
+                        if (e < 0) { CHECK(gv == __bfloat162float(sentinel)); continue; }
+                        double acc = 0.0;
+                        for (int j = 0; j < k; ++j)
+                            acc += double(wq[size_t((e * rows + r) * k + j)]) * double(__half2float(xh[size_t(xr * k + j)]));
+                        CHECK(std::isfinite(gv) && std::fabs(double(gv) - double(round_bf16(float(acc)))) < 2e-2);
+                    }
+                }
+            }
+        }
+    }
+    std::fprintf(stderr, "nemochonk-hip: fp_hip kernels OK\n");
+}
+
+void test_mxfp4_kernels() {
+    Rng rng{0x2222ull};
+    // 1. mxfp4_dequant_h (incl. extreme E8M0 scales) + mxfp4_matvec (n=1,9, ldy, bit-exact n=1 vs n=9) + alignment/ldy refusal
+    {
+        const int rows = 70, k = 256, n = 9, ldy = 75;
+        std::vector<uint8_t> w, aux;
+        std::vector<float> ref_w;
+        make_split_mxfp4(rng, rows, k, w, aux, ref_w, /*extreme_scales=*/true);
+        DevBuf<uint8_t> d_w{w.size()}, d_a{aux.size()};
+        DevBuf<__half> d_dq{size_t(rows) * size_t(k)};
+        d_w.upload(w); d_a.upload(aux);
+        tqllm_cuda::mxfp4_dequant_h(d_w.p, d_a.p, d_dq.p, rows, k, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto got_dq = d_dq.download(size_t(rows) * size_t(k));
+        for (size_t i = 0; i < ref_w.size(); ++i) {
+            CHECK(std::isfinite(__half2float(got_dq[i])));
+            CHECK(std::fabs(__half2float(got_dq[i]) - __half2float(__float2half_rn(ref_w[i]))) == 0.0f);
+        }
+
+        const auto xf = rng.vec(size_t(n) * size_t(k), 0.25f);
+        std::vector<__half> xh(xf.size());
+        for (size_t i = 0; i < xf.size(); ++i) xh[i] = __float2half_rn(xf[i]);
+        DevBuf<__half> d_x{xh.size()};
+        d_x.upload(xh);
+        DevBuf<float> d_yf{size_t(n) * size_t(ldy)}, d_y1{size_t(rows)};
+        DevBuf<__nv_bfloat16> d_yb{size_t(n) * size_t(ldy)};
+        tqllm_cuda::mxfp4_matvec(d_w.p, d_a.p, d_x.p, d_yf.p, true, rows, k, n, nullptr, ldy);
+        tqllm_cuda::mxfp4_matvec(d_w.p, d_a.p, d_x.p, d_yb.p, false, rows, k, n, nullptr, ldy);
+        tqllm_cuda::mxfp4_matvec(d_w.p, d_a.p, d_x.p, d_y1.p, true, rows, k, 1, nullptr, rows);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto gf = d_yf.download(size_t(n) * size_t(ldy));
+        const auto gb = d_yb.download(size_t(n) * size_t(ldy));
+        const auto g1 = d_y1.download(size_t(rows));
+        for (int r = 0; r < rows; ++r) CHECK(std::memcmp(&gf[size_t(r)], &g1[size_t(r)], 4) == 0);
+        for (int c = 0; c < n; ++c) {
+            for (int r = 0; r < rows; ++r) {
+                double acc = 0.0;
+                for (int j = 0; j < k; ++j)
+                    acc += double(ref_w[size_t(r) * size_t(k) + size_t(j)]) * double(__half2float(xh[size_t(c) * size_t(k) + size_t(j)]));
+                const double tol_f = std::max(1e-3, std::fabs(acc) * 1e-4);
+                const double tol_b = std::max(2e-2, std::fabs(acc) * 2e-2);
+                CHECK(std::isfinite(gf[size_t(c) * size_t(ldy) + size_t(r)]));
+                CHECK(std::fabs(double(gf[size_t(c) * size_t(ldy) + size_t(r)]) - acc) < tol_f);
+                CHECK(std::fabs(double(__bfloat162float(gb[size_t(c) * size_t(ldy) + size_t(r)])) - double(round_bf16(float(acc)))) < tol_b);
+            }
+        }
+        // Misaligned x+1 and invalid ldy (negative / undersized) must be refused explicitly.
+        bool refused_align = false;
+        try {
+            tqllm_cuda::mxfp4_matvec(d_w.p, d_a.p, d_x.p + 1, d_y1.p, true, rows, k, 1, nullptr, rows);
+        } catch (const std::invalid_argument &) {
+            refused_align = true;
+        }
+        CHECK(refused_align);
+        for (int bad_ldy : {-4, rows - 1}) {
+            bool refused_ldy = false;
+            try {
+                tqllm_cuda::mxfp4_matvec(d_w.p, d_a.p, d_x.p, d_yf.p, true, rows, k, n, nullptr, bad_ldy);
+            } catch (const std::invalid_argument &) {
+                refused_ldy = true;
+            }
+            CHECK(refused_ldy);
+        }
+
+        // High E8M0 scale (e=200 -> 2^72, above FP16 max) must stay exact in FP32 mxfp4_matvec.
+        {
+            std::vector<uint8_t> hw(16, 0x11u);  // nibbles 1.0 -> 32 weights of 1.0
+            std::vector<uint8_t> ha(1, 200u);    // 2^(200-128) = 2^72
+            std::vector<__half> hx(32, __float2half_rn(0.0625f));  // 2^-4 -> sum = 32 * 2^72 * 2^-4 = 2^73
+            DevBuf<uint8_t> d_hw{hw.size()}, d_ha{ha.size()};
+            DevBuf<__half> d_hx{hx.size()};
+            DevBuf<float> d_hy{1u};
+            d_hw.upload(hw); d_ha.upload(ha); d_hx.upload(hx);
+            tqllm_cuda::mxfp4_matvec(d_hw.p, d_ha.p, d_hx.p, d_hy.p, true, 1, 32, 1, nullptr, 1);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const float expected = 32.0f * host_e8m0(200u) * 0.0625f;
+            const float got = d_hy.download(1)[0];
+            CHECK(std::isfinite(got) && std::fabs(got - expected) <= std::fabs(expected) * 1e-6f);
+        }
+    }
+
+    // 2. mxfp4_expert_matvec / matvec2 / dedup / dedup2 (kW=8,16,32; rows=41 exercises partial wave32 smask!)
+    for (int k : {256, 1024, 3072}) {
+        const int E = 4, rows = 41, n = 5, topk = 2, total = n * topk;
+        std::vector<uint8_t> wa, aa, wb, ab;
+        std::vector<float> ref_a, ref_b;
+        make_split_mxfp4(rng, E * rows, k, wa, aa, ref_a);
+        make_split_mxfp4(rng, E * rows, k, wb, ab, ref_b);
+        const auto xf = rng.vec(size_t(total) * size_t(k), 0.15f);
+        std::vector<__half> xh(xf.size());
+        for (size_t i = 0; i < xf.size(); ++i) xh[i] = __float2half_rn(xf[i]);
+        const std::vector<int> ids = {0, 1, 0, 2, 0, -1, 1, 0, 3, 3};
+        const std::vector<int> slot_of = {0, 1, 2, 3};
+        const __nv_bfloat16 sentinel = __float2bfloat16_rn(-5.25f);
+        std::vector<__nv_bfloat16> init_y(size_t(total * rows), sentinel);
+        DevBuf<uint8_t> d_wa{wa.size()}, d_aa{aa.size()}, d_wb{wb.size()}, d_ab{ab.size()};
+        DevBuf<__half> d_x{xh.size()};
+        DevBuf<int> d_ids{ids.size()}, d_slot_of{slot_of.size()}, d_slots{size_t(total)};
+        DevBuf<int> d_dmap_gu{size_t(total) * size_t(tqllm_cuda::kDedupStride)};
+        DevBuf<int> d_dmap_dn{size_t(total) * size_t(tqllm_cuda::kDedupStride)};
+        DevBuf<__nv_bfloat16> d_ya{init_y.size()}, d_yb{init_y.size()};
+        DevBuf<__nv_bfloat16> d_ya2{init_y.size()}, d_yb2{init_y.size()};
+        DevBuf<__nv_bfloat16> d_yda{init_y.size()}, d_ydb{init_y.size()}, d_yd1{init_y.size()};
+        d_wa.upload(wa); d_aa.upload(aa); d_wb.upload(wb); d_ab.upload(ab);
+        d_x.upload(xh); d_ids.upload(ids); d_slot_of.upload(slot_of);
+        d_ya.upload(init_y); d_yb.upload(init_y); d_ya2.upload(init_y); d_yb2.upload(init_y);
+        d_yda.upload(init_y); d_ydb.upload(init_y); d_yd1.upload(init_y);
+
+        tqllm_cuda::mxfp4_expert_matvec(d_wa.p, d_aa.p, d_x.p, d_ya.p, rows, k, d_ids.p, n, topk, false, nullptr);
+        tqllm_cuda::mxfp4_expert_matvec(d_wb.p, d_ab.p, d_x.p, d_yb.p, rows, k, d_ids.p, n, topk, false, nullptr);
+        tqllm_cuda::mxfp4_expert_matvec2(d_wa.p, d_aa.p, d_wb.p, d_ab.p, d_x.p, d_ya2.p, d_yb2.p, rows, k, d_ids.p, n, topk, nullptr);
+        tqllm_cuda::moe_dedup_maps(d_ids.p, d_slot_of.p, total, topk, d_slots.p, d_dmap_gu.p, d_dmap_dn.p, total, nullptr);
+        tqllm_cuda::mxfp4_expert_matvec_dedup(d_wa.p, d_aa.p, d_x.p, d_yd1.p, rows, k, d_dmap_gu.p, total, nullptr);
+        tqllm_cuda::mxfp4_expert_matvec_dedup2(d_wa.p, d_aa.p, d_wb.p, d_ab.p, d_x.p, d_yda.p, d_ydb.p, rows, k, d_dmap_gu.p, total, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+        const auto ya = d_ya.download(init_y.size());
+        const auto yb = d_yb.download(init_y.size());
+        CHECK(std::memcmp(ya.data(), d_ya2.download(init_y.size()).data(), ya.size() * 2) == 0);
+        CHECK(std::memcmp(yb.data(), d_yb2.download(init_y.size()).data(), yb.size() * 2) == 0);
+        CHECK(std::memcmp(ya.data(), d_yd1.download(init_y.size()).data(), ya.size() * 2) == 0);
+        CHECK(std::memcmp(ya.data(), d_yda.download(init_y.size()).data(), ya.size() * 2) == 0);
+        CHECK(std::memcmp(yb.data(), d_ydb.download(init_y.size()).data(), yb.size() * 2) == 0);
+
+        // Verify against independent CPU reference AND check e=-1 kept the non-zero sentinel untouched!
+        for (int a = 0; a < total; ++a) {
+            const int e = ids[size_t(a)];
+            const int xr = a / topk;
+            for (int r = 0; r < rows; ++r) {
+                const float ga = __bfloat162float(ya[size_t(a * rows + r)]);
+                const float gb = __bfloat162float(yb[size_t(a * rows + r)]);
+                if (e < 0) {
+                    CHECK(ga == __bfloat162float(sentinel) && gb == __bfloat162float(sentinel));
+                    continue;
+                }
+                double acc_a = 0.0, acc_b = 0.0;
+                for (int j = 0; j < k; ++j) {
+                    const double xv = double(__half2float(xh[size_t(xr * k + j)]));
+                    acc_a += double(ref_a[size_t((e * rows + r) * k + j)]) * xv;
+                    acc_b += double(ref_b[size_t((e * rows + r) * k + j)]) * xv;
+                }
+                const float ra = round_bf16(float(acc_a));
+                const float rb = round_bf16(float(acc_b));
+                CHECK(std::isfinite(ga) && std::fabs(double(ga) - double(ra)) <= bf16_ulp(ra) * 1.01 + 1e-4);
+                CHECK(std::isfinite(gb) && std::fabs(double(gb) - double(rb)) <= bf16_ulp(rb) * 1.01 + 1e-4);
+            }
+        }
+    }
+
+    // 3. mxfp4_expert_gemm (device & host counts, fused clamped ReLU^2, clamp<=0, uneven counts, alignment refusal)
+    {
+        const int E = 6, rows = 70, k = 1024, topk = 2;
+        const std::vector<int> h_counts = {0, 1, 17, 32, 33, 65};
+        const int cap = 65;
+        int total_asg = 0;
+        for (int c : h_counts) total_asg += c;
+        std::vector<int> h_groups(size_t(E) * size_t(cap), -1);
+        int cur = 0;
+        for (int e = 0; e < E; ++e) {
+            for (int j = 0; j < h_counts[size_t(e)]; ++j) h_groups[size_t(e) * size_t(cap) + size_t(j)] = cur++;
+        }
+        std::vector<uint8_t> w, aux;
+        std::vector<float> ref_w;
+        make_split_mxfp4(rng, E * rows, k, w, aux, ref_w);
+        const auto xf = rng.vec(size_t(total_asg) * size_t(k), 0.12f);
+        std::vector<__half> xh(xf.size());
+        for (size_t i = 0; i < xf.size(); ++i) xh[i] = __float2half_rn(xf[i]);
+
+        DevBuf<uint8_t> d_w{w.size()}, d_a{aux.size()};
+        DevBuf<__half> d_x{xh.size()}, d_yact{size_t(total_asg) * size_t(rows)}, d_yact_dev{size_t(total_asg) * size_t(rows)};
+        DevBuf<int> d_cnt{h_counts.size()}, d_grp{h_groups.size()};
+        DevBuf<__nv_bfloat16> d_ydev{size_t(total_asg) * size_t(rows)}, d_yhost{size_t(total_asg) * size_t(rows)};
+        d_w.upload(w); d_a.upload(aux); d_x.upload(xh); d_cnt.upload(h_counts); d_grp.upload(h_groups);
+
+        // Empty capacity/experts must return cleanly even with null counts/groups (matching CUDA).
+        tqllm_cuda::mxfp4_expert_gemm(d_w.p, d_a.p, d_x.p, d_ydev.p, rows, k, nullptr, nullptr, 0, E, topk, false, nullptr);
+        // Misaligned x+1 must be refused on both device-count and host-count paths.
+        for (const int * hc : {static_cast<const int *>(nullptr), h_counts.data()}) {
+            bool refused = false;
+            try {
+                tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_w.p, d_a.p, d_x.p + 1, d_ydev.p, rows, k,
+                                                               d_cnt.p, hc, d_grp.p, cap, E, topk, false, nullptr);
+            } catch (const std::invalid_argument &) {
+                refused = true;
+            }
+            CHECK(refused);
+        }
+
+        for (bool per_exp : {false, true}) {
+            const float clamp = per_exp ? 0.0f : 16.0f;
+            tqllm_cuda::mxfp4_expert_gemm(d_w.p, d_a.p, d_x.p, d_ydev.p, rows, k, d_cnt.p, d_grp.p, cap, E, topk, per_exp, nullptr);
+            tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_w.p, d_a.p, d_x.p, d_yhost.p, rows, k, d_cnt.p, h_counts.data(),
+                                                           d_grp.p, cap, E, topk, per_exp, nullptr);
+            tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(d_w.p, d_a.p, d_x.p, d_yact.p, rows, k, clamp, d_cnt.p,
+                                                             h_counts.data(), d_grp.p, cap, E, topk, per_exp, nullptr);
+            tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(d_w.p, d_a.p, d_x.p, d_yact_dev.p, rows, k, clamp, d_cnt.p,
+                                                             nullptr, d_grp.p, cap, E, topk, per_exp, nullptr);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+            const auto ydev = d_ydev.download(size_t(total_asg) * size_t(rows));
+            const auto yhost = d_yhost.download(size_t(total_asg) * size_t(rows));
+            const auto yact = d_yact.download(size_t(total_asg) * size_t(rows));
+            const auto yact_dev = d_yact_dev.download(size_t(total_asg) * size_t(rows));
+            CHECK(std::memcmp(ydev.data(), yhost.data(), ydev.size() * 2) == 0);
+            CHECK(std::memcmp(yact.data(), yact_dev.data(), yact.size() * 2) == 0);
+
+            for (int e = 0; e < E; ++e) {
+                for (int j = 0; j < h_counts[size_t(e)]; ++j) {
+                    const int a = h_groups[size_t(e) * size_t(cap) + size_t(j)];
+                    const int xr = per_exp ? a : (a / topk);
+                    for (int r = 0; r < rows; ++r) {
+                        double acc = 0.0;
+                        for (int c = 0; c < k; ++c)
+                            acc += double(ref_w[size_t((e * rows + r) * k + c)]) * double(__half2float(xh[size_t(xr * k + c)]));
+                        const float rb = round_bf16(float(acc));
+                        const float gy = __bfloat162float(ydev[size_t(a * rows + r)]);
+                        CHECK(std::isfinite(gy) && std::fabs(double(gy) - double(rb)) <= bf16_ulp(rb) * 1.01 + 1e-4);
+                        float ract = 0.0f;
+                        if (gy > 0.0f) {
+                            const float cc = (clamp > 0.0f) ? (clamp * std::tanh(gy / clamp)) : gy;
+                            ract = cc * cc;
+                        }
+                        const float ga = __half2float(yact[size_t(a * rows + r)]);
+                        const float ref_h = __half2float(__float2half_rn(ract));
+                        CHECK(std::isfinite(ga) && std::fabs(double(ga) - double(ref_h)) <= std::max(1e-3, std::fabs(double(ref_h)) * 2e-3));
+                    }
+                }
+            }
+        }
+
+        // Multi-flush host-counts GEMM (> 768 packed tiles: 400 experts x 2 tiles = 800 tiles) matches device-counts path.
+        {
+            const int mE = 400, mRows = 64, mK = 32, mCap = 33, mTotal = mE * mCap;
+            std::vector<int> m_counts(size_t(mE), mCap);
+            std::vector<int> m_groups(static_cast<size_t>(mTotal));
+            for (int i = 0; i < mTotal; ++i) m_groups[size_t(i)] = i;
+            std::vector<uint8_t> mw(size_t(mE) * size_t(mRows) * 16u, 0x11u);
+            std::vector<uint8_t> ma(size_t(mE) * size_t(mRows), 127u);  // scale = 0.5 -> weight = 0.5
+            std::vector<__half> mx(size_t(mTotal) * size_t(mK), __float2half_rn(0.25f));  // dot = 32 * 0.5 * 0.25 = 4.0
+            DevBuf<uint8_t> dm_w{mw.size()}, dm_a{ma.size()};
+            DevBuf<__half> dm_x{mx.size()};
+            DevBuf<int> dm_cnt{m_counts.size()}, dm_grp{m_groups.size()};
+            DevBuf<__nv_bfloat16> dm_yh{size_t(mTotal) * size_t(mRows)}, dm_yd{size_t(mTotal) * size_t(mRows)};
+            dm_w.upload(mw); dm_a.upload(ma); dm_x.upload(mx); dm_cnt.upload(m_counts); dm_grp.upload(m_groups);
+            tqllm_cuda::mxfp4_expert_gemm_with_host_counts(dm_w.p, dm_a.p, dm_x.p, dm_yh.p, mRows, mK, dm_cnt.p,
+                                                           m_counts.data(), dm_grp.p, mCap, mE, 1, true, nullptr);
+            tqllm_cuda::mxfp4_expert_gemm(dm_w.p, dm_a.p, dm_x.p, dm_yd.p, mRows, mK, dm_cnt.p,
+                                          dm_grp.p, mCap, mE, 1, true, nullptr);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const auto yh = dm_yh.download(size_t(mTotal) * size_t(mRows));
+            const auto yd = dm_yd.download(size_t(mTotal) * size_t(mRows));
+            CHECK(std::memcmp(yh.data(), yd.data(), yh.size() * 2) == 0);
+            CHECK(__bfloat162float(yh.front()) == 4.0f && __bfloat162float(yh.back()) == 4.0f);
+        }
+    }
+
+    // 4. Shared mxfp4_row_to_col + mxfp4_col_to_row: verify intermediate column-major layout AND round-trip bit-exactness!
+    {
+        const int rows = 160, cols = 128;
+        std::vector<uint8_t> w, aux;
+        std::vector<float> ref_w;
+        make_split_mxfp4(rng, rows, cols, w, aux, ref_w);
+        // Host reference column-major layout: col_w[c, r/2] (low=r%32<16, high=r%32>=16), col_aux[c/32, r].
+        std::vector<uint8_t> ref_cw(w.size(), 0u), ref_ca(aux.size(), 0u);
+        const int nb = cols >> 5;
+        for (int r = 0; r < rows; ++r) {
+            for (int fb = 0; fb < nb; ++fb) {
+                ref_ca[size_t(fb) * size_t(rows) + size_t(r)] = aux[size_t(r) * size_t(nb) + size_t(fb)];
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t b = w[size_t(r) * size_t(cols >> 1) + size_t(fb * 16 + j)];
+                    const int r_blk = r >> 5, r_in = r & 31;
+                    const size_t dst_off = size_t(r_blk * 16 + (r_in & 15));
+                    const int shift = (r_in >= 16) ? 4 : 0;
+                    ref_cw[size_t(fb * 32 + j) * size_t(rows >> 1) + dst_off] |= uint8_t((b & 0x0Fu) << shift);
+                    ref_cw[size_t(fb * 32 + 16 + j) * size_t(rows >> 1) + dst_off] |= uint8_t((b >> 4) << shift);
+                }
+            }
+        }
+        DevBuf<uint8_t> d_rw{w.size()}, d_ra{aux.size()}, d_cw{w.size()}, d_ca{aux.size()}, d_rw2{w.size()}, d_ra2{aux.size()};
+        d_rw.upload(w); d_ra.upload(aux);
+        tqllm_cuda::mxfp4_row_to_col(d_rw.p, d_ra.p, d_cw.p, d_ca.p, rows, cols, nullptr);
+        tqllm_cuda::mxfp4_col_to_row(d_cw.p, d_ca.p, d_rw2.p, d_ra2.p, rows, cols, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(d_cw.download(w.size()) == ref_cw);
+        CHECK(d_ca.download(aux.size()) == ref_ca);
+        CHECK(d_rw2.download(w.size()) == w);
+        CHECK(d_ra2.download(aux.size()) == aux);
+    }
+    std::fprintf(stderr, "nemochonk-hip: mxfp4_hip + mxfp4_experts_hip + mxfp4_transpose OK\n");
+}
+
+void test_gdp_production_shape() {
+    // Production NemoChonk Nano GDP shape: H=24, dk=128, dv=64, R=3 -> tests BOTH n<16 (128x64_k) and n>=16 (smem_prefill_k).
+    Rng rng{0x4444ull};
+    constexpr int H = 24, dk = 128, dv = 64, R = 3;
+    constexpr float decay_min = -20.0f, rms_eps = 1e-5f, l2_eps = 1e-12f;
+    const auto ssm_a_raw = rng.vec(H, 0.3f);
+    std::vector<float> ssm_a(H);
+    for (int h = 0; h < H; ++h) ssm_a[size_t(h)] = -std::exp(ssm_a_raw[size_t(h)]);
+    const auto dt_bias = rng.vec(H, 0.2f);
+    auto ssm_norm = rng.vec(size_t(H * dv), 0.1f);
+    for (float & v : ssm_norm) v += 1.0f;
+
+    for (int n : {5, 20}) {
+        const auto q = rng.vec(size_t(n * H * dk), 0.3f);
+        const auto k = rng.vec(size_t(n * R * H * dk), 0.3f);
+        const auto v = rng.vec(size_t(n * R * H * dv), 0.3f);
+        const auto gate = rng.vec(size_t(n * H * dv), 0.4f);
+        const auto alpha = rng.vec(size_t(n * H), 0.4f);
+        const auto beta = rng.vec(size_t(n * R * H), 0.4f);
+        const auto state0 = rng.vec(size_t(H * dk * dv), 0.1f);
+
+        // CPU reference
+        std::vector<float> ref_st = state0;
+        std::vector<float> ref_out(size_t(n * H * dv), 0.0f);
+        const float q_scale = 1.0f / std::sqrt(float(dk));
+        for (int h = 0; h < H; ++h) {
+            float * sh = ref_st.data() + size_t(h * dk * dv);
+            for (int t = 0; t < n; ++t) {
+                const float x_a = alpha[size_t(t * H + h)] + dt_bias[size_t(h)];
+                const float sp = (x_a > 20.0f) ? x_a : std::log1p(std::exp(x_a));
+                float g = sp * ssm_a[size_t(h)];
+                g = std::min(std::max(g, decay_min), 0.0f);
+                const float dec = std::exp(g);
+                for (int idx = 0; idx < dk * dv; ++idx) sh[idx] *= dec;
+                for (int r = 0; r < R; ++r) {
+                    const size_t rh = size_t(t * R + r) * size_t(H) + size_t(h);
+                    const float * kp = k.data() + rh * dk;
+                    double kss = 0.0;
+                    for (int i = 0; i < dk; ++i) kss += double(kp[i]) * double(kp[i]);
+                    const float inv_k = float(1.0 / std::sqrt(kss + double(l2_eps)));
+                    std::vector<float> kn(dk);
+                    for (int i = 0; i < dk; ++i) kn[size_t(i)] = kp[i] * inv_k;
+                    const float bval = 1.0f / (1.0f + std::exp(-beta[rh]));
+                    const float * vp = v.data() + rh * dv;
+                    std::vector<float> delta(dv);
+                    for (int j = 0; j < dv; ++j) {
+                        double mem = 0.0;
+                        for (int i = 0; i < dk; ++i) mem += double(sh[i * dv + j]) * double(kn[size_t(i)]);
+                        delta[size_t(j)] = bval * (vp[j] - float(mem));
+                    }
+                    for (int i = 0; i < dk; ++i)
+                        for (int j = 0; j < dv; ++j) sh[i * dv + j] += kn[size_t(i)] * delta[size_t(j)];
+                }
+                const size_t th = size_t(t * H + h);
+                const float * qp = q.data() + th * dk;
+                double qss = 0.0;
+                for (int i = 0; i < dk; ++i) qss += double(qp[i]) * double(qp[i]);
+                const float inv_q = float(1.0 / std::sqrt(qss + double(l2_eps))) * q_scale;
+                double oss = 0.0;
+                std::vector<float> o(dv);
+                for (int j = 0; j < dv; ++j) {
+                    double acc = 0.0;
+                    for (int i = 0; i < dk; ++i) acc += double(sh[i * dv + j]) * double(qp[i] * inv_q);
+                    const float gv = gate[th * dv + size_t(j)];
+                    const float val = float(acc) * (gv / (1.0f + std::exp(-gv)));
+                    o[size_t(j)] = val;
+                    oss += double(val) * double(val);
+                }
+                const float inv_o = float(1.0 / std::sqrt(oss / double(dv) + double(rms_eps)));
+                for (int j = 0; j < dv; ++j)
+                    ref_out[th * dv + size_t(j)] = o[size_t(j)] * inv_o * ssm_norm[size_t(h * dv + j)];
+            }
+        }
+
+        DevBuf<float> d_q{q.size()}, d_k{k.size()}, d_v{v.size()}, d_g{gate.size()}, d_a{alpha.size()}, d_b{beta.size()};
+        DevBuf<float> d_sa{ssm_a.size()}, d_dt{dt_bias.size()}, d_sn{ssm_norm.size()}, d_st{state0.size()}, d_out{ref_out.size()};
+        d_q.upload(q); d_k.upload(k); d_v.upload(v); d_g.upload(gate); d_a.upload(alpha); d_b.upload(beta);
+        d_sa.upload(ssm_a); d_dt.upload(dt_bias); d_sn.upload(ssm_norm); d_st.upload(state0);
+        gdp_recurrence_mamba2(d_q.p, d_k.p, d_v.p, d_g.p, d_a.p, d_b.p, d_sa.p, d_dt.p, d_sn.p,
+                              d_st.p, d_out.p, H, dk, dv, R, decay_min, rms_eps, n, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(max_diff(ref_out, d_out.download(ref_out.size())) < 5e-4);
+        CHECK(max_diff(ref_st, d_st.download(ref_st.size())) < 5e-4);
+    }
+    std::fprintf(stderr, "nemochonk-hip: GDP production shape (H=24, dk=128, dv=64, R=3, n=5 & n=20) OK\n");
+}
+
+void test_moe_and_gumbel_and_dsa() {
+    Rng rng{0x3333ull};
+    // 1. scatter_copy + moe_group_slots (checks d_grp indices, cap truncation, e>=experts filtering) + moe_dedup_maps
+    {
+        const std::vector<uint8_t> src = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19};
+        DevBuf<uint8_t> d_s{src.size()}, d_d{src.size()};
+        d_s.upload(src);
+        CHECK(cudaMemset(d_d.p, 0, src.size()) == cudaSuccess);
+        tqllm_cuda::ScatterItem items[2] = {
+            {reinterpret_cast<const char *>(d_s.p), reinterpret_cast<char *>(d_d.p), 16},
+            {reinterpret_cast<const char *>(d_s.p + 16), reinterpret_cast<char *>(d_d.p + 16), 3},
+        };
+        tqllm_cuda::scatter_copy(items, 2, nullptr, 2);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(d_d.download(src.size()) == src);
+
+        // Expert 2 appears 3 times with cap=2 -> count=3, d_grp[2*2..2*2+1] gets 2 distinct valid assignments; e=99 ignored.
+        const std::vector<int> slots = {2, 0, -1, 2, 99, 1, 2};
+        DevBuf<int> d_sl{slots.size()}, d_cnt{4u}, d_grp{8u};
+        d_sl.upload(slots);
+        CHECK(cudaMemset(d_grp.p, 0xFF, 8u * sizeof(int)) == cudaSuccess);
+        tqllm_cuda::moe_group_slots(d_sl.p, int(slots.size()), 4, 2, d_cnt.p, d_grp.p, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto cnt = d_cnt.download(4);
+        const auto grp = d_grp.download(8);
+        CHECK(cnt[0] == 1 && cnt[1] == 1 && cnt[2] == 3 && cnt[3] == 0);
+        CHECK(grp[0] == 1 && grp[2] == 5 && grp[6] == -1);
+        const std::set<int> e2_set = {grp[4], grp[5]};
+        CHECK(e2_set.size() == 2 && e2_set.count(0) + e2_set.count(3) + e2_set.count(6) == 2);
+
+        // moe_dedup_maps with nc=10 > kDedupCols(8) -> splits into 2 groups (8 + 2) for gu and dn!
+        std::vector<int> ids10(10, 0);
+        const std::vector<int> slot_of = {0};
+        DevBuf<int> d_ids10{10u}, d_sof{1u}, d_sl10{10u};
+        DevBuf<int> d_gu{10u * size_t(tqllm_cuda::kDedupStride)}, d_dn{10u * size_t(tqllm_cuda::kDedupStride)};
+        d_ids10.upload(ids10); d_sof.upload(slot_of);
+        tqllm_cuda::moe_dedup_maps(d_ids10.p, d_sof.p, 10, 1, d_sl10.p, d_gu.p, d_dn.p, 10, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto gu = d_gu.download(10u * size_t(tqllm_cuda::kDedupStride));
+        CHECK(gu[0] == 0 && gu[1] == 8);
+        CHECK(gu[tqllm_cuda::kDedupStride + 0] == 0 && gu[tqllm_cuda::kDedupStride + 1] == 2);
+        CHECK(gu[2 * tqllm_cuda::kDedupStride + 0] == -1);
+    }
+
+    // 2. CPU-verified DSA Indexer (128x4 & 128x8, ties, d_pos != nullptr, 20K multi-block, exact verify == decode)
+    //    + CPU-verified DSA MQA (16x256 & 32x256 Split-K, NaN propagation, exact verify == decode)
+    for (auto [idx_h, n_head] : std::vector<std::pair<int, int>>{{4, 16}, {8, 32}}) {
+        constexpr int idx_d = 128, hd = 256, top_k = 32, seq = 197, n_tok = 4;
+        const int pos = seq - n_tok;
+        const float w_scale = 1.0f / std::sqrt(float(idx_h * idx_d));
+        const float scale = 1.0f / std::sqrt(float(hd));
+
+        auto ik = rng.vec(size_t(seq * idx_d), 0.35f);
+        for (int j = 50; j < 62; ++j) std::fill_n(ik.data() + size_t(j * idx_d), idx_d, 0.0f);  // ties!
+        const auto kv_k = rng.vec(size_t(seq * hd), 0.3f), kv_v = rng.vec(size_t(seq * hd), 0.3f);
+        const auto iq = rng.vec(size_t(n_tok * idx_h * idx_d), 0.35f);
+        const auto iw = rng.vec(size_t(n_tok * idx_h), 0.6f);
+        const auto q = rng.vec(size_t(n_tok * n_head * hd), 0.3f);
+
+        // CPU oracle (BF16-quantized caches, FP32 queries)
+        std::vector<float> ik_bf(ik.size()), k_bf(kv_k.size()), v_bf(kv_v.size());
+        for (size_t i = 0; i < ik.size(); ++i) ik_bf[i] = round_bf16(ik[i]);
+        for (size_t i = 0; i < kv_k.size(); ++i) k_bf[i] = round_bf16(kv_k[i]);
+        for (size_t i = 0; i < kv_v.size(); ++i) v_bf[i] = round_bf16(kv_v[i]);
+
+        std::vector<int> ref_topk(size_t(n_tok * top_k));
+        std::vector<float> ref_mqa(size_t(n_tok * n_head * hd), 0.0f);
+        for (int t = 0; t < n_tok; ++t) {
+            const int vlen = pos + t + 1;
+            std::vector<std::pair<float, int>> sc(static_cast<size_t>(vlen));
+            for (int j = 0; j < vlen; ++j) {
+                float tot = 0.0f;
+                for (int h = 0; h < idx_h; ++h) {
+                    double dot = 0.0;
+                    for (int d = 0; d < idx_d; ++d)
+                        dot += double(iq[size_t((t * idx_h + h) * idx_d + d)]) * double(ik_bf[size_t(j * idx_d + d)]);
+                    if (dot > 0.0) tot += float(dot) * (iw[size_t(t * idx_h + h)] * w_scale);
+                }
+                sc[size_t(j)] = {tot, j};
+            }
+            std::stable_sort(sc.begin(), sc.end(), [](const auto & a, const auto & b) {
+                return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+            });
+            int * rk = ref_topk.data() + size_t(t * top_k);
+            for (int i = 0; i < top_k; ++i) rk[i] = sc[size_t(i)].second;
+            std::sort(rk, rk + top_k);
+
+            for (int h = 0; h < n_head; ++h) {
+                std::vector<double> lgt(top_k);
+                double mx = -1e30;
+                for (int i = 0; i < top_k; ++i) {
+                    const int j = rk[i];
+                    double dot = 0.0;
+                    for (int d = 0; d < hd; ++d)
+                        dot += double(q[size_t((t * n_head + h) * hd + d)]) * double(k_bf[size_t(j * hd + d)]);
+                    lgt[size_t(i)] = dot * double(scale);
+                    mx = std::max(mx, lgt[size_t(i)]);
+                }
+                double sum = 0.0;
+                for (double & x : lgt) { x = std::exp(x - mx); sum += x; }
+                for (int i = 0; i < top_k; ++i) {
+                    const double p = lgt[size_t(i)] / sum;
+                    const int j = rk[i];
+                    for (int d = 0; d < hd; ++d)
+                        ref_mqa[size_t((t * n_head + h) * hd + d)] += float(p * double(v_bf[size_t(j * hd + d)]));
+                }
+            }
+        }
+
+        DevBuf<float> d_k{kv_k.size()}, d_v{kv_v.size()}, d_ik{ik.size()};
+        DevBuf<__nv_bfloat16> d_kc{kv_k.size()}, d_vc{kv_v.size()}, d_ikc{ik.size()};
+        DevBuf<float> d_iq{iq.size()}, d_iw{iw.size()}, d_sc{size_t(n_tok * seq)};
+        DevBuf<int> d_tk{size_t(n_tok * top_k)}, d_pos_dev{1u};
+        DevBuf<float> d_q{q.size()}, d_o{q.size()}, d_o_one{q.size()};
+        DevBuf<float> d_mscr{size_t(n_tok) * kDsaMqaMaxSplits * size_t(n_head) * kDsaMqaSplitStride};
+        d_k.upload(kv_k); d_v.upload(kv_v); d_ik.upload(ik);
+        d_iq.upload(iq); d_iw.upload(iw); d_q.upload(q);
+        d_pos_dev.upload(std::vector<int>{pos});
+
+        dsa_kv_write(d_k.p, d_v.p, d_ik.p, d_kc.p, d_vc.p, d_ikc.p, hd, idx_d, 0, seq, nullptr);
+        dsa_indexer_topk(d_iq.p, d_iw.p, d_ikc.p, d_sc.p, d_tk.p, idx_h, idx_d, 0, n_tok, top_k, nullptr,
+                         nullptr, d_pos_dev.p, seq);
+        dsa_sparse_mqa(d_q.p, d_kc.p, d_vc.p, d_tk.p, d_o.p, n_head, hd, 0, n_tok, top_k, scale, nullptr, d_mscr.p, d_pos_dev.p);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(d_tk.download(ref_topk.size()) == ref_topk);
+        CHECK(max_diff(ref_mqa, d_o.download(ref_mqa.size())) < 1e-4);
+
+        // Bit-identical batched verify vs independent n=1 decode (with Split-K active!)
+        for (int t = 0; t < n_tok; ++t) {
+            dsa_sparse_mqa(d_q.p + size_t(t * n_head * hd), d_kc.p, d_vc.p, d_tk.p + size_t(t * top_k),
+                           d_o_one.p + size_t(t * n_head * hd), n_head, hd, pos + t, 1, top_k, scale, nullptr, d_mscr.p);
+        }
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto ob = d_o.download(q.size());
+        const auto o1 = d_o_one.download(q.size());
+        CHECK(std::memcmp(ob.data(), o1.data(), ob.size() * sizeof(float)) == 0);
+
+        // Split-K NaN propagation (head 3 gets NaN; head 4 stays finite)
+        auto q_nan = q;
+        q_nan[size_t(3 * hd + 5)] = std::numeric_limits<float>::quiet_NaN();
+        d_q.upload(q_nan);
+        dsa_dense_mqa(d_q.p, d_kc.p, d_vc.p, d_o.p, n_head, hd, 64, 1, scale, nullptr, d_mscr.p);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto got_nan = d_o.download(size_t(n_head * hd));
+        CHECK(std::isnan(got_nan[size_t(3 * hd)]) && std::isfinite(got_nan[size_t(4 * hd)]));
+    }
+
+    // 3. 20K long-context multi-block radix top-K (idx_h=8, seq=20003, top_k=2048, tie band)
+    {
+        constexpr int long_seq = 20003, ln = 3, lk = 2048, idx_d = 128;
+        std::vector<float> l_ik(size_t(long_seq * idx_d));
+        for (int j = 0; j < long_seq; ++j) {
+            const bool tie = (j >= 2000 && j < 4500);
+            for (int d = 0; d < idx_d; ++d)
+                l_ik[size_t(j * idx_d + d)] = tie ? 0.0f : (0.3f * std::sin(float(j * 5 + d * 11) * 0.01f));
+        }
+        const auto l_iq = rng.vec(size_t(ln * 8 * idx_d), 0.3f);
+        const auto l_iw = rng.vec(size_t(ln * 8), 0.5f);
+        DevBuf<float> dl_ik{l_ik.size()}, dl_iq{l_iq.size()}, dl_iw{l_iw.size()}, dl_sc{size_t(ln * long_seq)};
+        DevBuf<__nv_bfloat16> dl_ikc{l_ik.size()};
+        DevBuf<int> dl_1b{size_t(ln * lk)}, dl_mb{size_t(ln * lk)};
+        DevBuf<uint32_t> dl_scr{size_t(ln * kDsaTopkScratchStride)};
+        dl_ik.upload(l_ik); dl_iq.upload(l_iq); dl_iw.upload(l_iw);
+        dsa_kv_write(dl_ik.p, dl_ik.p, dl_ik.p, dl_ikc.p, dl_ikc.p, dl_ikc.p, idx_d, idx_d, 0, long_seq, nullptr);
+        dsa_indexer_topk(dl_iq.p, dl_iw.p, dl_ikc.p, dl_sc.p, dl_1b.p, 8, idx_d, long_seq - ln, ln, lk, nullptr, nullptr);
+        dsa_indexer_topk(dl_iq.p, dl_iw.p, dl_ikc.p, dl_sc.p, dl_mb.p, 8, idx_d, long_seq - ln, ln, lk, nullptr, dl_scr.p);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(dl_1b.download(size_t(ln * lk)) == dl_mb.download(size_t(ln * lk)));
+    }
+
+    // 4. GumbelGpuSampler parity vs host gumbel.hpp
+    {
+        const int V = 1024;
+        const auto logits = rng.vec(V, 2.0f);
+        DevBuf<float> d_lg{size_t(V)};
+        DevBuf<int> d_out{1u};
+        d_lg.upload(logits);
+        GumbelGpuSampler sampler;
+        SamplingParams sp{};
+        sp.temperature = 0.8f;
+        sp.top_p = 1.0f;
+        sp.top_k = 0;
+        sp.seed = 0x5555ull;
+        const uint32_t pos = 7;
+        const uint64_t key = gumbel_key(sp.seed, pos);
+        double best = -std::numeric_limits<double>::infinity();
+        int ref_id = 0;
+        for (int i = 0; i < V; ++i) {
+            const double u = (double(gumbel_bits(key, uint32_t(i))) + 0.5) * double(kGumbelUnit);
+            const double g = -std::log(-std::log(u));
+            const double s = double(logits[size_t(i)]) + double(sp.temperature) * g;
+            if (s > best) { best = s; ref_id = i; }
+        }
+        std::vector<uint32_t> recent;
+        sampler.sample_rows(d_lg.p, V, 1, sp, &pos, recent, nullptr, d_out.p, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(d_out.download(1)[0] == ref_id);
+    }
+    std::fprintf(stderr, "nemochonk-hip: moe_hip + dsa (128x4/8, 20K, 16/32x256 Split-K) + gumbel OK\n");
+}
+
+void test_end_to_end_engine_parity() {
+    using namespace nemochonk_test;
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("tqllm_test_nemochonk_hip_" + std::to_string(tqllm::os::process_id()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+
+    constexpr int latent = 64, ff_exp = 128, ctx = 64;
+    auto add_mxfp4_experts = [](GgufWriter & g, nemochonk_test::Rng & rng, const std::string & pl) {
+        auto make_raw = [&](int rows, int cols, int n_exp) {
+            const int nb = cols / 32;
+            std::vector<char> raw(size_t(n_exp) * size_t(rows) * size_t(nb) * 17u);
+            for (int e = 0; e < n_exp; ++e) {
+                for (int r = 0; r < rows; ++r) {
+                    for (int b = 0; b < nb; ++b) {
+                        char * dst = raw.data() + ((size_t(e) * size_t(rows) + size_t(r)) * size_t(nb) + size_t(b)) * 17u;
+                        dst[0] = char(uint8_t(123));  // E8M0 scale = 2^-4 = 0.0625
+                        for (int j = 0; j < 16; ++j) dst[1 + j] = char(uint8_t(rng.next_u32() & 0xffu));
+                    }
+                }
+            }
+            return raw;
+        };
+        g.add_tensor(pl + "ffn_up_exps.weight", GGML_MXFP4, {latent, ff_exp, MiniDims::n_exp},
+                     make_raw(ff_exp, latent, MiniDims::n_exp));
+        g.add_tensor(pl + "ffn_down_exps.weight", GGML_MXFP4, {ff_exp, latent, MiniDims::n_exp},
+                     make_raw(latent, ff_exp, MiniDims::n_exp));
+    };
+
+    GgufWriter gw = mini_nemochonk(latent, ff_exp, ctx, add_mxfp4_experts);
+    const auto gguf_path = dir / "mini_mxfp4.gguf";
+    gw.write(gguf_path.string());
+
+    // Explicit unsupported --dense-quant modes must be refused up-front on HIP before loading weights.
+    for (const char * dq : {"q8_0", "fp8", "nvfp4"}) {
+        EngineOptions bad_dq;
+        bad_dq.fit = false;
+        bad_dq.fit_target_mb = 64;
+        bad_dq.dense_quant = dq;
+        bool threw = false;
+        try {
+            Model m_bad(gguf_path.string(), "", uint32_t(ctx), 1, bad_dq);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    const GgufFile g = gguf_open(gguf_path.string());
+    const NemoChonkConfig cfg = nemochonk_parse_config(g);
+    nemochonk_validate_schema(g, cfg);
+
+    // Direct C++ engine entrypoint must also refuse unsupported --dense-quant up-front on HIP.
+    {
+        bool threw = false;
+        try {
+            (void) make_nemochonk_engine(g, cfg, uint32_t(ctx), {0, uint32_t(cfg.n_layer)}, {},
+                                         size_t(8) << 20, size_t(64) << 20, nullptr, 0, false, true, -1,
+                                         NemoChonkDenseQuant::Q8_0);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    // T = 20 > kNemoChonkCpuSmallMax (16) exercises dense+sparse DSA, GDP prefill (n >= 16), AND grouped mxfp4_expert_gemm!
+    const std::vector<int32_t> ids = {3, 17, 5, 42, 9, 31, 12, 4, 22, 8, 19, 11, 7, 25, 51, 39, 14, 28, 6, 33};
+    const std::vector<uint32_t> u_ids(ids.begin(), ids.end());
+    NemoChonkCpuRef cpu_ref(g, cfg);
+    const auto ref_logits = cpu_ref.forward_sequence(ids);
+    const int V = cfg.vocab;
+
+    EngineOptions opts;
+    opts.fit = false;
+    opts.fit_target_mb = 64;
+    opts.dense_quant = "auto";  // auto must fall back cleanly to Off on non-MMA HIP devices
+    Model model(gguf_path.string(), "", uint32_t(ctx), 1, opts);
+
+    // 1. Cold batched prompt prefill across n = 1, 7, 12, 17, 20 via spec_begin vs CPU reference
+    double d_cap = 0.0;
+    for (int len : {1, 7, 12, 17, 20}) {
+        (void) model.forward(u_ids[0], 0u, false);  // clears prompt cache so every prefill runs cold
+        std::vector<uint32_t> sub(u_ids.begin(), u_ids.begin() + len);
+        std::vector<float> lg;
+        model.spec_begin(sub, 1u, 0);
+        CHECK(model.first_logits(lg));
+        const auto spec_out = model.spec_finish();
+        std::vector<float> ref_l(ref_logits.begin() + ptrdiff_t((len - 1) * size_t(V)),
+                                 ref_logits.begin() + ptrdiff_t(len * size_t(V)));
+        const double dl = max_diff(ref_l, lg);
+        const uint32_t ref_tok = uint32_t(std::max_element(ref_l.begin(), ref_l.end()) - ref_l.begin());
+        const uint32_t got_tok = uint32_t(std::max_element(lg.begin(), lg.end()) - lg.begin());
+        CHECK(ref_tok == got_tok && spec_out.size() == 1 && spec_out[0] == ref_tok);
+        d_cap = std::max(d_cap, dl);
+    }
+
+    // 2. Incremental single-token decode across 20 tokens via both Model and direct Engine (asserting HIP graph capture + replay!)
+    std::vector<uint32_t> ref_greedy(ids.size());
+    for (size_t t = 0; t < ids.size(); ++t) {
+        const auto r0 = ref_logits.begin() + ptrdiff_t(t * size_t(V));
+        ref_greedy[t] = uint32_t(std::max_element(r0, r0 + V) - r0);
+    }
+    for (size_t t = 0; t < ids.size(); ++t) {
+        CHECK(model.forward(u_ids[t], uint32_t(t), true) == ref_greedy[t]);
+    }
+    auto eng = make_nemochonk_engine(g, cfg, uint32_t(ctx), {0, uint32_t(cfg.n_layer)}, {},
+                                     size_t(8) << 20, size_t(64) << 20);
+    for (size_t t = 0; t < ids.size(); ++t) {
+        CHECK(eng->step(u_ids[t], uint32_t(t), true, nullptr) == ref_greedy[t]);
+    }
+    const auto gs = nemochonk_decode_graph_stats(*eng);
+    CHECK(gs.captures >= 1u && gs.replays > 0u);
+
+    // 3. Multi-token verify (4 tokens) at pos=6 with rollback + commit
+    std::vector<uint32_t> v_in(u_ids.begin() + 6, u_ids.begin() + 10);
+    std::vector<uint32_t> v_next;
+    for (size_t t = 0; t < 6; ++t) (void) model.forward(u_ids[t], uint32_t(t), false);
+    model.set_full_logits(true);
+    model.verify(v_in, 6u, v_next);
+    CHECK(v_next.size() == v_in.size());
+    const float * v_lg_dev = model.verify_logits();
+    CHECK(v_lg_dev != nullptr);
+    std::vector<float> v_lg(size_t(v_in.size()) * size_t(V));
+    CHECK(cudaMemcpy(v_lg.data(), v_lg_dev, v_lg.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    std::vector<float> ref_tail(ref_logits.begin() + ptrdiff_t(6 * size_t(V)),
+                                ref_logits.begin() + ptrdiff_t(10 * size_t(V)));
+    const double d_ver = max_diff(ref_tail, v_lg);
+    for (size_t i = 0; i < v_in.size(); ++i) CHECK(v_next[i] == ref_greedy[6 + i]);
+    model.commit(2);
+    CHECK(model.forward(u_ids[8], 8u, true) == ref_greedy[8]);
+    CHECK(model.forward(u_ids[9], 9u, true) == ref_greedy[9]);
+
+    std::fprintf(stderr, "nemochonk-hip: end-to-end BF16+MXFP4 engine parity OK (prefill max_diff=%.5f, verify max_diff=%.5f, graph captures=%llu replays=%llu)\n",
+                 d_cap, d_ver, static_cast<unsigned long long>(gs.captures), static_cast<unsigned long long>(gs.replays));
+    CHECK(d_cap < 0.05 && d_ver < 0.05);
+    std::filesystem::remove_all(dir);
+}
+
+}  // namespace
+
+int main() {
+    if (tqllm::hip_select_wave32_device() < 0) {
+        std::puts("SKIP: no wave32 RDNA3/RDNA4 HIP device available");
+        return 77;
+    }
+
+    test_bf16_shim_and_stubs();
+    test_fp_kernels();
+    test_mxfp4_kernels();
+    test_gdp_production_shape();
+    test_moe_and_gumbel_and_dsa();
+    test_end_to_end_engine_parity();
+    std::puts("PASS: nemochonk-hip");
+    return 0;
+}
