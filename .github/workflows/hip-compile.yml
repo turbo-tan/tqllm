@@ -29,12 +29,12 @@ jobs:
       HIP_PLATFORM: amd
       CCACHE_DIR: /github/home/.cache/ccache
     steps:
-      - name: Install build tools and hipBLAS
+      - name: Install build tools, hipBLAS and hipBLASLt
         run: |
           echo "/opt/rocm/bin" >> "$GITHUB_PATH"
           echo "/opt/rocm/llvm/bin" >> "$GITHUB_PATH"
           apt-get update
-          apt-get install -y --no-install-recommends cmake ninja-build g++ python3 git ccache hipblas-dev
+          apt-get install -y --no-install-recommends cmake ninja-build g++ python3 git ccache hipblas-dev hipblaslt-dev
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
         with:
@@ -59,6 +59,7 @@ jobs:
       - name: Configure HIP build (gfx1100;gfx1201)
         run: |
           cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_REQUIRE_FIND_PACKAGE_hipblaslt=ON \
             -DTQLLM_CUDA=OFF -DTQLLM_HIP=ON "-DCMAKE_HIP_ARCHITECTURES=gfx1100;gfx1201" \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_HIP_COMPILER_LAUNCHER=ccache
       - name: Build HIP foundation and host test targets

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <new>
@@ -212,10 +213,16 @@ struct LtState {
             (void) hipGetLastError();
             return;
         }
-        if (free_b < kMinFreeForLtInitBytes) return;
-        if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS) {
+        if (free_b < kMinFreeForLtInitBytes) {
+            std::fprintf(stderr, "tqllm HIP: less than %zu MiB free for hipBLASLt; falling back to hipBLAS\n",
+                         kMinFreeForLtInitBytes >> 20);
+            return;
+        }
+        const auto status = hipblasLtCreate(&handle);
+        if (status != HIPBLAS_STATUS_SUCCESS) {
             (void) hipGetLastError();
             handle = nullptr;
+            std::fprintf(stderr, "tqllm HIP: hipblasLtCreate failed (status %d); falling back to hipBLAS\n", int(status));
         }
     }
 
