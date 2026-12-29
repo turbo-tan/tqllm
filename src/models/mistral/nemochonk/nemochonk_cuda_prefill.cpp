@@ -65,7 +65,7 @@ bool NemoChonkCuda::scan_super_moe(bool & local_has_partial, size_t * unbuilt_ba
 }
 
 bool NemoChonkCuda::prompt_wants_super_window(int total) const {
-    if (total < kNemoChonkSuperMinSingleChunkNvme || !has_mma_m16n8()) return false;
+    if (total < kNemoChonkSuperMinSingleChunkNvme || !has_bf16()) return false;
     bool local_has_partial = false;
     const bool can_super = scan_super_moe(local_has_partial);
     const bool offload = sw_host_tier_offload();
@@ -88,7 +88,7 @@ bool NemoChonkCuda::prompt_wants_super_window(int total) const {
 
 int NemoChonkCuda::choose_super_window(int total, std::vector<int> * pass_widths) const {
     if (pass_widths) pass_widths->clear();
-    if (total < kNemoChonkSuperMinSingleChunkNvme || !has_mma_m16n8()) return 0;
+    if (total < kNemoChonkSuperMinSingleChunkNvme || !has_bf16()) return 0;
 
     bool local_has_partial = false;
     size_t unbuilt_bank_b = 0;

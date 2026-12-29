@@ -11,6 +11,7 @@ struct DeviceCaps {
     bool mma_m16n8 = false;
     bool ldmatrix = false;    // ldmatrix and mma m16n8k8: sm_75+ (no kernel uses them without the sm_80 shapes)
     bool dp4a = false;        // sm_61+
+    bool bf16 = false;        // native BF16 math: sm_80+ on CUDA; enabled by backends with native BF16 hardware
 };
 
 constexpr DeviceCaps device_caps_of(int cc, int sm_count = 0) {
@@ -20,6 +21,7 @@ constexpr DeviceCaps device_caps_of(int cc, int sm_count = 0) {
     c.mma_m16n8 = cc >= 80;
     c.ldmatrix = cc >= 75;
     c.dp4a = cc >= 61;
+    c.bf16 = cc >= 80;
     return c;
 }
 

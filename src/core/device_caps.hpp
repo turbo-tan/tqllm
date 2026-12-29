@@ -17,6 +17,20 @@ DeviceCaps device_caps(int dev = -1);
 // The current device runs the m16n8 tensor-core kernels (false on Volta: route to the SIMT kernels instead).
 inline bool has_mma_m16n8() { return device_caps().mma_m16n8; }
 
+// The current device supports native BF16 math (sm_80+ on CUDA; enabled by backends with native BF16 hardware).
+inline bool has_bf16() { return device_caps().bf16; }
+
+// For paths that need native BF16 hardware (refused on Volta sm_70 / Turing sm_75, allowed on sm_80+ and BF16 backends).
+inline void require_bf16(const char * what) {
+    if (!has_bf16()) {
+        const int cc = device_caps().cc;
+        if (cc > 0)
+            throw std::runtime_error(std::string(what) + ": needs native BF16 hardware (compute capability " +
+                                     std::to_string(cc) + ")");
+        throw std::runtime_error(std::string(what) + ": needs native BF16 hardware");
+    }
+}
+
 // For launchers that have no SIMT kernel: a host error on such a device instead of a kernel trap that kills the context.
 inline void require_mma(const char * what) {
     if (!has_mma_m16n8())

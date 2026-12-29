@@ -153,11 +153,13 @@ enum class NemoChonkDenseQuant : uint8_t { Off = 0, Q8_0 = 1, Fp8 = 2, NvFp4 = 3
 
 inline NemoChonkDenseQuant nemochonk_resolve_dense_quant(const std::string & mode, bool mxfp8_native,
                                                          bool nvfp4_native = false,
-                                                         bool vram_constrained = false) noexcept {
+                                                         bool vram_constrained = false,
+                                                         bool can_requant = true) noexcept {
     if (mode == "q8_0") return NemoChonkDenseQuant::Q8_0;
     if (mode == "fp8") return NemoChonkDenseQuant::Fp8;
     if (mode == "nvfp4") return NemoChonkDenseQuant::NvFp4;
     if (mode == "auto") {
+        if (!can_requant) return NemoChonkDenseQuant::Off;
         if (nvfp4_native && vram_constrained) return NemoChonkDenseQuant::NvFp4;
         return mxfp8_native ? NemoChonkDenseQuant::Fp8 : NemoChonkDenseQuant::Q8_0;
     }
@@ -165,20 +167,26 @@ inline NemoChonkDenseQuant nemochonk_resolve_dense_quant(const std::string & mod
 }
 
 // What one rank of a layer split brings to the choice: memory left for weights, and the formats its GPU has kernels for.
-struct NemoChonkRankMemory { uint64_t room = 0; uint32_t mxfp8_native = 0, nvfp4_native = 0; };
+struct NemoChonkRankMemory {
+    uint64_t room = 0;
+    uint32_t mxfp8_native = 0, nvfp4_native = 0;
+    uint32_t can_requant = 1;
+    uint32_t pad = 0;
+};
 
 // One format for all ranks of a split, from the same facts on every rank: "auto" on each GPU's own free memory could
 // give the layers of one model two formats. A format is native only when every GPU has it. `need`: the weights unquantized.
 inline NemoChonkDenseQuant nemochonk_resolve_split_dense_quant(const std::string & mode, const std::vector<NemoChonkRankMemory> & ranks,
                                                                uint64_t need) noexcept {
     uint64_t room = 0;
-    bool mxfp8 = !ranks.empty(), nvfp4 = !ranks.empty();
+    bool mxfp8 = !ranks.empty(), nvfp4 = !ranks.empty(), can_requant = !ranks.empty();
     for (const auto & r : ranks) {
         room += r.room;
         mxfp8 = mxfp8 && r.mxfp8_native;
         nvfp4 = nvfp4 && r.nvfp4_native;
+        can_requant = can_requant && r.can_requant;
     }
-    return nemochonk_resolve_dense_quant(mode, mxfp8, nvfp4, room < need);
+    return nemochonk_resolve_dense_quant(mode, mxfp8, nvfp4, room < need, can_requant);
 }
 
 inline bool nemochonk_role_is_dense_quant_sensitive(NemoChonkRole role) noexcept {

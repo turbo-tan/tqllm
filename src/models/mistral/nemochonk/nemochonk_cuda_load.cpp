@@ -245,7 +245,9 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
         throw std::invalid_argument("nemochonk: invalid layer range");
     if (mtp_enabled && !cfg.has_mtp)
         throw std::invalid_argument("nemochonk: --mtp requested but checkpoint has no MTP head");
-    require_mma("NemoChonk (CUDA engine)");
+    require_bf16("NemoChonk");
+    if (dense_quant_mode != NemoChonkDenseQuant::Off && !has_mma_m16n8())
+        throw std::invalid_argument("NemoChonk: --dense-quant requires MMA dense requantization (use --dense-quant off)");
     if (cudaGetDevice(&owner_dev) != cudaSuccess) {
         (void)cudaGetLastError();
         owner_dev = 0;
