@@ -20,6 +20,20 @@ __device__ __forceinline__ float e2m1(uint32_t nib) {
     return kLut[nib & 15u];
 }
 
+// Decode two E2M1 nibbles directly into packed IEEE-754 FP16x2 bits (zero FP32->FP16 conversion).
+// Low bytes of e2m1({0..7}) in FP16 are always 0x00 (byte 0 of 0x42403C00u); high bytes are {00,3C,40,42,44,46,48,4A}.
+__device__ __forceinline__ uint32_t e2m1_f16x2(uint32_t n0, uint32_t n1) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t sel = ((n0 & 7u) << 8) | ((n1 & 7u) << 24);
+    const uint32_t mag = __builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, sel);
+    return mag | ((n0 & 8u) << 12) | ((n1 & 8u) << 28);
+#else
+    (void) n0;
+    (void) n1;
+    return 0u;
+#endif
+}
+
 // Unpack one 32-weight MXFP4 block (16 bytes: low nibbles = 0..15, high nibbles = 16..31) into 32 floats.
 __device__ __forceinline__ void unpack32_f32(uint4 q, float w[32]) {
     const uint32_t qw[4] = {q.x, q.y, q.z, q.w};

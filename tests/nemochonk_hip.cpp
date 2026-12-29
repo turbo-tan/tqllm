@@ -681,17 +681,23 @@ void test_mxfp4_kernels() {
         }
     }
 
-    // 3. mxfp4_expert_gemm (device & host counts, fused clamped ReLU^2, clamp<=0, uneven counts, alignment refusal)
+    // 3. mxfp4_expert_gemm (device & host counts, fused clamped ReLU^2, clamp<=0, all 1..4 WMMA col-group counts,
+    //    active -1 sentinels, poisoned outputs, clamping counts > cap, counts==nullptr, multi-flush, extreme E8M0, NaN, grid-stride)
     {
-        const int E = 6, rows = 70, k = 1024, topk = 2;
-        const std::vector<int> h_counts = {0, 1, 17, 32, 33, 65};
-        const int cap = 65;
+        const int E = 8, rows = 135, k = 1024, topk = 2;
+        const std::vector<int> h_counts = {0, 1, 17, 32, 43, 49, 64, 130};
+        const int cap = 130;
         int total_asg = 0;
         for (int c : h_counts) total_asg += c;
+        const int out_rows = total_asg + 1;  // extra trailing canary row must remain untouched
         std::vector<int> h_groups(size_t(E) * size_t(cap), -1);
         int cur = 0;
         for (int e = 0; e < E; ++e) {
-            for (int j = 0; j < h_counts[size_t(e)]; ++j) h_groups[size_t(e) * size_t(cap) + size_t(j)] = cur++;
+            for (int j = 0; j < h_counts[size_t(e)]; ++j) {
+                // Inject interior -1 sentinels inside both narrow (e=2, cnt=17) and wide (e=5, cnt=49) active groups.
+                if ((e == 2 && j == 5) || (e == 5 && j == 33)) continue;
+                h_groups[size_t(e) * size_t(cap) + size_t(j)] = cur++;
+            }
         }
         std::vector<uint8_t> w, aux;
         std::vector<float> ref_w;
@@ -700,10 +706,11 @@ void test_mxfp4_kernels() {
         std::vector<__half> xh(xf.size());
         for (size_t i = 0; i < xf.size(); ++i) xh[i] = __float2half_rn(xf[i]);
 
+        const size_t y_elems = size_t(out_rows) * size_t(rows);
         DevBuf<uint8_t> d_w{w.size()}, d_a{aux.size()};
-        DevBuf<__half> d_x{xh.size()}, d_yact{size_t(total_asg) * size_t(rows)}, d_yact_dev{size_t(total_asg) * size_t(rows)};
+        DevBuf<__half> d_x{xh.size()}, d_yact{y_elems}, d_yact_dev{y_elems};
         DevBuf<int> d_cnt{h_counts.size()}, d_grp{h_groups.size()};
-        DevBuf<__nv_bfloat16> d_ydev{size_t(total_asg) * size_t(rows)}, d_yhost{size_t(total_asg) * size_t(rows)};
+        DevBuf<__nv_bfloat16> d_ydev{y_elems}, d_yhost{y_elems};
         d_w.upload(w); d_a.upload(aux); d_x.upload(xh); d_cnt.upload(h_counts); d_grp.upload(h_groups);
 
         // Empty capacity/experts must return cleanly even with null counts/groups (matching CUDA).
@@ -720,27 +727,38 @@ void test_mxfp4_kernels() {
             CHECK(refused);
         }
 
+        const uint16_t kCanary = 0x5A5Au;
         for (bool per_exp : {false, true}) {
             const float clamp = per_exp ? 0.0f : 16.0f;
+            CHECK(cudaMemset(d_ydev.p, 0x5A, y_elems * 2) == cudaSuccess);
+            CHECK(cudaMemset(d_yhost.p, 0x5A, y_elems * 2) == cudaSuccess);
+            CHECK(cudaMemset(d_yact.p, 0x5A, y_elems * 2) == cudaSuccess);
+            CHECK(cudaMemset(d_yact_dev.p, 0x5A, y_elems * 2) == cudaSuccess);
+
+            // Also pass counts == nullptr on host-count path for per_exp == true to verify null device counts work.
+            const int * host_dev_cnt = per_exp ? nullptr : d_cnt.p;
             tqllm_cuda::mxfp4_expert_gemm(d_w.p, d_a.p, d_x.p, d_ydev.p, rows, k, d_cnt.p, d_grp.p, cap, E, topk, per_exp, nullptr);
-            tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_w.p, d_a.p, d_x.p, d_yhost.p, rows, k, d_cnt.p, h_counts.data(),
+            tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_w.p, d_a.p, d_x.p, d_yhost.p, rows, k, host_dev_cnt, h_counts.data(),
                                                            d_grp.p, cap, E, topk, per_exp, nullptr);
-            tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(d_w.p, d_a.p, d_x.p, d_yact.p, rows, k, clamp, d_cnt.p,
+            tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(d_w.p, d_a.p, d_x.p, d_yact.p, rows, k, clamp, host_dev_cnt,
                                                              h_counts.data(), d_grp.p, cap, E, topk, per_exp, nullptr);
             tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(d_w.p, d_a.p, d_x.p, d_yact_dev.p, rows, k, clamp, d_cnt.p,
                                                              nullptr, d_grp.p, cap, E, topk, per_exp, nullptr);
             CHECK(cudaDeviceSynchronize() == cudaSuccess);
 
-            const auto ydev = d_ydev.download(size_t(total_asg) * size_t(rows));
-            const auto yhost = d_yhost.download(size_t(total_asg) * size_t(rows));
-            const auto yact = d_yact.download(size_t(total_asg) * size_t(rows));
-            const auto yact_dev = d_yact_dev.download(size_t(total_asg) * size_t(rows));
+            const auto ydev = d_ydev.download(y_elems);
+            const auto yhost = d_yhost.download(y_elems);
+            const auto yact = d_yact.download(y_elems);
+            const auto yact_dev = d_yact_dev.download(y_elems);
             CHECK(std::memcmp(ydev.data(), yhost.data(), ydev.size() * 2) == 0);
             CHECK(std::memcmp(yact.data(), yact_dev.data(), yact.size() * 2) == 0);
 
+            std::vector<uint8_t> written(size_t(out_rows), 0u);
             for (int e = 0; e < E; ++e) {
                 for (int j = 0; j < h_counts[size_t(e)]; ++j) {
                     const int a = h_groups[size_t(e) * size_t(cap) + size_t(j)];
+                    if (a < 0) continue;
+                    written[size_t(a)] = 1u;
                     const int xr = per_exp ? a : (a / topk);
                     for (int r = 0; r < rows; ++r) {
                         double acc = 0.0;
@@ -760,23 +778,71 @@ void test_mxfp4_kernels() {
                     }
                 }
             }
+            // Untouched rows (including skipped -1 slots and trailing canary row) must preserve exact 0x5A5A bits.
+            for (int a = 0; a < out_rows; ++a) {
+                if (written[size_t(a)]) continue;
+                for (int r = 0; r < rows; ++r) {
+                    uint16_t b0 = 0, b1 = 0;
+                    std::memcpy(&b0, &ydev[size_t(a * rows + r)], 2);
+                    std::memcpy(&b1, &yact[size_t(a * rows + r)], 2);
+                    CHECK(b0 == kCanary && b1 == kCanary);
+                }
+            }
         }
 
-        // Multi-flush host-counts GEMM (> 768 packed tiles: 400 experts x 2 tiles = 800 tiles) matches device-counts path.
+        // Counts > capacity clamping must match capped counts on both device-counts and host-counts paths.
         {
-            const int mE = 400, mRows = 64, mK = 32, mCap = 33, mTotal = mE * mCap;
+            std::vector<int> over_counts = h_counts;
+            over_counts[7] = cap + 37;
+            DevBuf<int> d_over{over_counts.size()};
+            d_over.upload(over_counts);
+            CHECK(cudaMemset(d_ydev.p, 0x5A, y_elems * 2) == cudaSuccess);
+            CHECK(cudaMemset(d_yhost.p, 0x5A, y_elems * 2) == cudaSuccess);
+            tqllm_cuda::mxfp4_expert_gemm(d_w.p, d_a.p, d_x.p, d_ydev.p, rows, k, d_over.p, d_grp.p, cap, E, topk, true, nullptr);
+            tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_w.p, d_a.p, d_x.p, d_yhost.p, rows, k, nullptr,
+                                                           over_counts.data(), d_grp.p, cap, E, topk, true, nullptr);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const auto ydev = d_ydev.download(y_elems);
+            const auto yhost = d_yhost.download(y_elems);
+            CHECK(std::memcmp(ydev.data(), yhost.data(), ydev.size() * 2) == 0);
+            uint16_t tail_b = 0;
+            std::memcpy(&tail_b, &ydev[size_t(total_asg * rows)], 2);
+            CHECK(tail_b == kCanary);
+        }
+
+        // Multi-flush host-counts GEMM (> 768 packed tiles: 400 experts x 2 tiles = 800 tiles) with distinct per-expert
+        // weights and per-tile inputs (catches upper e-bit or j0>>6 aliasing across the 768-tile flush boundary).
+        {
+            const int mE = 400, mRows = 64, mK = 32, mCap = 65, mTotal = mE * mCap;
             std::vector<int> m_counts(size_t(mE), mCap);
             std::vector<int> m_groups(static_cast<size_t>(mTotal));
             for (int i = 0; i < mTotal; ++i) m_groups[size_t(i)] = i;
-            std::vector<uint8_t> mw(size_t(mE) * size_t(mRows) * 16u, 0x11u);
-            std::vector<uint8_t> ma(size_t(mE) * size_t(mRows), 127u);  // scale = 0.5 -> weight = 0.5
-            std::vector<__half> mx(size_t(mTotal) * size_t(mK), __float2half_rn(0.25f));  // dot = 32 * 0.5 * 0.25 = 4.0
+            std::vector<uint8_t> mw(size_t(mE) * size_t(mRows) * 16u);
+            std::vector<uint8_t> ma(size_t(mE) * size_t(mRows));
+            for (int e = 0; e < mE; ++e) {
+                const uint8_t nib = uint8_t(1 + (e % 7));  // e2m1 in {1,2,3,4,6,8,12}
+                const uint8_t byte_v = uint8_t(nib | (nib << 4));
+                const uint8_t sc = uint8_t(126 + ((e / 7) % 4));  // 2^{-2..+1}
+                std::memset(mw.data() + size_t(e) * size_t(mRows) * 16u, byte_v, size_t(mRows) * 16u);
+                std::memset(ma.data() + size_t(e) * size_t(mRows), sc, size_t(mRows));
+            }
+            std::vector<__half> mx(size_t(mTotal) * size_t(mK));
+            for (int e = 0; e < mE; ++e) {
+                for (int j = 0; j < mCap; ++j) {
+                    const float xv = (j < 64) ? 0.125f : 0.375f;  // distinct values for tile 0 (j0=0) vs tile 1 (j0=64)
+                    const __half xhv = __float2half_rn(xv);
+                    const size_t base = size_t(e * mCap + j) * size_t(mK);
+                    for (int c = 0; c < mK; ++c) mx[base + size_t(c)] = xhv;
+                }
+            }
             DevBuf<uint8_t> dm_w{mw.size()}, dm_a{ma.size()};
             DevBuf<__half> dm_x{mx.size()};
             DevBuf<int> dm_cnt{m_counts.size()}, dm_grp{m_groups.size()};
             DevBuf<__nv_bfloat16> dm_yh{size_t(mTotal) * size_t(mRows)}, dm_yd{size_t(mTotal) * size_t(mRows)};
             dm_w.upload(mw); dm_a.upload(ma); dm_x.upload(mx); dm_cnt.upload(m_counts); dm_grp.upload(m_groups);
-            tqllm_cuda::mxfp4_expert_gemm_with_host_counts(dm_w.p, dm_a.p, dm_x.p, dm_yh.p, mRows, mK, dm_cnt.p,
+            CHECK(cudaMemset(dm_yh.p, 0x5A, size_t(mTotal) * size_t(mRows) * 2) == cudaSuccess);
+            CHECK(cudaMemset(dm_yd.p, 0x5A, size_t(mTotal) * size_t(mRows) * 2) == cudaSuccess);
+            tqllm_cuda::mxfp4_expert_gemm_with_host_counts(dm_w.p, dm_a.p, dm_x.p, dm_yh.p, mRows, mK, nullptr,
                                                            m_counts.data(), dm_grp.p, mCap, mE, 1, true, nullptr);
             tqllm_cuda::mxfp4_expert_gemm(dm_w.p, dm_a.p, dm_x.p, dm_yd.p, mRows, mK, dm_cnt.p,
                                           dm_grp.p, mCap, mE, 1, true, nullptr);
@@ -784,7 +850,130 @@ void test_mxfp4_kernels() {
             const auto yh = dm_yh.download(size_t(mTotal) * size_t(mRows));
             const auto yd = dm_yd.download(size_t(mTotal) * size_t(mRows));
             CHECK(std::memcmp(yh.data(), yd.data(), yh.size() * 2) == 0);
-            CHECK(__bfloat162float(yh.front()) == 4.0f && __bfloat162float(yh.back()) == 4.0f);
+            static constexpr float kE2m1Pos[8] = {0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f};
+            for (int e = 0; e < mE; ++e) {
+                const float wv = kE2m1Pos[1 + (e % 7)] * host_e8m0(uint8_t(126 + ((e / 7) % 4)));
+                for (int j : {0, 63, 64}) {
+                    const float xv = (j < 64) ? 0.125f : 0.375f;
+                    const float want = round_bf16(32.0f * wv * xv);
+                    const float got0 = __bfloat162float(yh[size_t((e * mCap + j) * mRows)]);
+                    const float gotL = __bfloat162float(yh[size_t((e * mCap + j) * mRows + (mRows - 1))]);
+                    CHECK(got0 == want && gotL == want);
+                }
+            }
+        }
+
+        // Extreme E8M0 scales (subnormal e=0,1; FP16-underflow e=100; FP16-overflow e=200 -> 2^72) + NaN column
+        // isolation across device-counts, host-counts, and fused clamped ReLU^2 (NaN -> +0.0h).
+        {
+            const int sRows = 16, sK = 32;
+            const std::vector<int> s_counts = {4}, s_groups = {0, 1, 2, 3};
+            static constexpr uint8_t kScales[4] = {0u, 1u, 100u, 200u};
+            std::vector<uint8_t> sw(size_t(sRows) * 16u, 0x11u);
+            std::vector<uint8_t> sa(static_cast<size_t>(sRows));
+            for (int r = 0; r < sRows; ++r) sa[size_t(r)] = kScales[r & 3];
+            std::vector<__half> sx(4u * size_t(sK), __float2half_rn(0.0625f));
+            const uint16_t h_qnan = 0x7E00u;
+            std::memcpy(&sx[size_t(1 * sK + 7)], &h_qnan, 2);  // poison column 1 with NaN
+            DevBuf<uint8_t> d_sw{sw.size()}, d_sa{sa.size()};
+            DevBuf<__half> d_sx{sx.size()}, d_syact{4u * size_t(sRows)}, d_syact_dev{4u * size_t(sRows)};
+            DevBuf<int> d_sc{s_counts.size()}, d_sg{s_groups.size()};
+            DevBuf<__nv_bfloat16> d_syh{4u * size_t(sRows)}, d_syd{4u * size_t(sRows)};
+            d_sw.upload(sw); d_sa.upload(sa); d_sx.upload(sx); d_sc.upload(s_counts); d_sg.upload(s_groups);
+            CHECK(cudaMemset(d_syh.p, 0x5A, 4u * size_t(sRows) * 2) == cudaSuccess);
+            CHECK(cudaMemset(d_syd.p, 0x5A, 4u * size_t(sRows) * 2) == cudaSuccess);
+            CHECK(cudaMemset(d_syact.p, 0x5A, 4u * size_t(sRows) * 2) == cudaSuccess);
+            CHECK(cudaMemset(d_syact_dev.p, 0x5A, 4u * size_t(sRows) * 2) == cudaSuccess);
+
+            tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_sw.p, d_sa.p, d_sx.p, d_syh.p, sRows, sK, nullptr,
+                                                           s_counts.data(), d_sg.p, 4, 1, 1, true, nullptr);
+            tqllm_cuda::mxfp4_expert_gemm(d_sw.p, d_sa.p, d_sx.p, d_syd.p, sRows, sK, d_sc.p,
+                                          d_sg.p, 4, 1, 1, true, nullptr);
+            tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(d_sw.p, d_sa.p, d_sx.p, d_syact.p, sRows, sK, 16.0f,
+                                                             nullptr, s_counts.data(), d_sg.p, 4, 1, 1, true, nullptr);
+            tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(d_sw.p, d_sa.p, d_sx.p, d_syact_dev.p, sRows, sK, 16.0f,
+                                                             d_sc.p, nullptr, d_sg.p, 4, 1, 1, true, nullptr);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+            const auto syh = d_syh.download(4u * size_t(sRows));
+            const auto syd = d_syd.download(4u * size_t(sRows));
+            const auto syact = d_syact.download(4u * size_t(sRows));
+            const auto syact_dev = d_syact_dev.download(4u * size_t(sRows));
+            CHECK(std::memcmp(syh.data(), syd.data(), syh.size() * 2) == 0);
+            CHECK(std::memcmp(syact.data(), syact_dev.data(), syact.size() * 2) == 0);
+            for (int col = 0; col < 4; ++col) {
+                for (int r = 0; r < sRows; ++r) {
+                    const size_t idx = size_t(col * sRows + r);
+                    const float got = __bfloat162float(syh[idx]);
+                    uint16_t act_bits = 0;
+                    std::memcpy(&act_bits, &syact[idx], 2);
+                    if (col == 1) {
+                        CHECK(std::isnan(got));
+                        CHECK(act_bits == 0x0000u);  // fused clamped ReLU^2 maps NaN -> +0.0h
+                    } else {
+                        const float want = round_bf16(32.0f * host_e8m0(kScales[r & 3]) * 0.0625f);
+                        CHECK(std::isfinite(got) && got == want);
+                        float ract = 0.0f;
+                        if (want > 0.0f) {
+                            const float cc = 16.0f * std::tanh(want / 16.0f);
+                            ract = cc * cc;
+                        }
+                        const float ref_h = __half2float(__float2half_rn(ract));
+                        CHECK(std::isfinite(__half2float(syact[idx])) &&
+                              std::fabs(double(__half2float(syact[idx])) - double(ref_h)) <= std::max(1e-3, std::fabs(double(ref_h)) * 2e-3));
+                    }
+                }
+            }
+        }
+
+        // Packed-batch limit refusal (counts==nullptr when experts > 16384 or capacity > 262144) + grid-stride
+        // fallback (total_y = 16385 * 5 = 81925 > 65535) with active experts on both sides of 65535.
+        {
+            const int gE = 16385, gRows = 16, gK = 32, gCap = 320;
+            std::vector<int> g_counts(size_t(gE), 0);
+            g_counts[0] = 1;
+            g_counts[13107] = 1;  // y_idx = 13107 * 5 = 65535 (first grid-stride wrap!)
+            g_counts[16384] = 1;  // y_idx = 16384 * 5 = 81920
+            std::vector<int> g_groups(size_t(gE) * size_t(gCap), -1);
+            g_groups[size_t(0) * size_t(gCap)] = 0;
+            g_groups[size_t(13107) * size_t(gCap)] = 1;
+            g_groups[size_t(16384) * size_t(gCap)] = 2;
+            std::vector<uint8_t> gw(size_t(gE) * size_t(gRows) * 16u, 0x00u);
+            std::vector<uint8_t> ga(size_t(gE) * size_t(gRows), 127u);
+            std::memset(gw.data() + size_t(0) * size_t(gRows) * 16u, 0x11u, size_t(gRows) * 16u);      // w = 0.5
+            std::memset(gw.data() + size_t(13107) * size_t(gRows) * 16u, 0x22u, size_t(gRows) * 16u);  // w = 1.0
+            std::memset(gw.data() + size_t(16384) * size_t(gRows) * 16u, 0x33u, size_t(gRows) * 16u);  // w = 1.5
+            std::vector<__half> gx(3u * size_t(gK), __float2half_rn(0.25f));
+            DevBuf<uint8_t> d_gw{gw.size()}, d_ga{ga.size()};
+            DevBuf<__half> d_gx{gx.size()};
+            DevBuf<int> d_gc{g_counts.size()}, d_gg{g_groups.size()};
+            DevBuf<__nv_bfloat16> d_gy{3u * size_t(gRows)};
+            d_gw.upload(gw); d_ga.upload(ga); d_gx.upload(gx); d_gc.upload(g_counts); d_gg.upload(g_groups);
+
+            // Refusal when counts == nullptr and experts > kMaxExperts or capacity > kMaxCapacity.
+            for (auto [bad_e, bad_cap] : std::vector<std::pair<int, int>>{{16385, 1}, {1, 262145}}) {
+                bool refused = false;
+                try {
+                    tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_gw.p, d_ga.p, d_gx.p, d_gy.p, gRows, gK, nullptr,
+                                                                   g_counts.data(), d_gg.p, bad_cap, bad_e, 1, true, nullptr);
+                } catch (const std::invalid_argument &) {
+                    refused = true;
+                }
+                CHECK(refused);
+            }
+
+            // Valid fallback to grid-stride mxfp4_expert_gemm_k (with host_counts provided and counts != nullptr).
+            CHECK(cudaMemset(d_gy.p, 0x5A, 3u * size_t(gRows) * 2) == cudaSuccess);
+            tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_gw.p, d_ga.p, d_gx.p, d_gy.p, gRows, gK, d_gc.p,
+                                                           g_counts.data(), d_gg.p, gCap, gE, 1, true, nullptr);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const auto gy = d_gy.download(3u * size_t(gRows));
+            const float wants[3] = {4.0f, 8.0f, 12.0f};
+            for (int a = 0; a < 3; ++a) {
+                for (int r = 0; r < gRows; ++r) {
+                    CHECK(__bfloat162float(gy[size_t(a * gRows + r)]) == wants[a]);
+                }
+            }
         }
     }
 
