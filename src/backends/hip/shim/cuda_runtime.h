@@ -14,6 +14,12 @@
 #include <utility>
 #include <vector>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define TQLLM_HIP_SHIM_API __attribute__((visibility("default")))
+#else
+#define TQLLM_HIP_SHIM_API
+#endif
+
 #ifndef CUDART_CB
 #define CUDART_CB
 #endif
@@ -194,7 +200,7 @@ struct CaptureTable {
     }
 };
 
-inline CaptureTable & capture_table() noexcept {
+TQLLM_HIP_SHIM_API inline CaptureTable & capture_table() noexcept {
     thread_local CaptureTable tbl;
     return tbl;
 }

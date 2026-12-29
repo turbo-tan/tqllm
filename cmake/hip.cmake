@@ -148,6 +148,7 @@ endif()
 
 find_package(hip REQUIRED)
 find_package(hipblas REQUIRED)
+find_package(hipblaslt QUIET)
 
 set(TQ_HIP_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/hip)
 set(TQ_HIP_SHIM ${TQ_HIP_SRC}/shim)
@@ -220,6 +221,7 @@ set(TQLLM_HIP_SOURCES
   $<TARGET_OBJECTS:tqllm-cpu-x3-host>
   $<TARGET_OBJECTS:tqllm-cpu-experts-host>
   $<TARGET_OBJECTS:tqllm-host-tier-exec-host>
+  ${TQ_HIP_SRC}/blas_hip.cpp
   ${TQ_HIP_SRC}/device_caps_hip.cpp
   ${TQ_HIP_SRC}/kv_memory_hip.cpp
   ${TQ_HIP_SRC}/fp_hip.hip
@@ -243,6 +245,13 @@ set_source_files_properties(src/core/tp_comm_host.cpp PROPERTIES COMPILE_DEFINIT
 target_include_directories(tqllm BEFORE PRIVATE ${TQ_HIP_SHIM})
 target_include_directories(tqllm PRIVATE ${TQ_HIP_SRC} ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(tqllm PUBLIC hip::host roc::hipblas Threads::Threads)
+if(TARGET roc::hipblaslt)
+  target_link_libraries(tqllm PRIVATE roc::hipblaslt)
+  target_compile_definitions(tqllm PRIVATE TQLLM_HIP_WITH_HIPBLASLT=1)
+  message(STATUS "TQLLM_HIP: enabled hipBLASLt fast path for FP16/BF16 GEMM")
+else()
+  message(WARNING "TQLLM_HIP: hipBLASLt not found; falling back to hipBLAS (FP16/BF16 GEMM will be slower on RDNA4)")
+endif()
 target_compile_definitions(tqllm PUBLIC TQLLM_WITH_HIP=1 HIP_API_PER_THREAD_DEFAULT_STREAM=1)
 # tqllm is declared in CMakeLists.txt before include(cmake/hip.cmake), so add_compile_options() above does not reach it.
 target_compile_options(tqllm PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-fgpu-default-stream=per-thread>)
