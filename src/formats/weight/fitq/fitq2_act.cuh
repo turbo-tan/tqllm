@@ -17,16 +17,6 @@ __device__ __forceinline__ float v2_input_float(float v) { return v; }
 __device__ __forceinline__ float v2_input_float(__half v) { return __half2float(v); }
 __device__ __forceinline__ float v2_input_float(__nv_bfloat16 v) { return __bfloat162float(v); }
 
-// Branchless per-element evaluation: preserves bitwise parity across all IEEE-754 inputs (including
-// NaN, -0.0f, -Inf, +Inf, clamp_scale <= 0, and clamp_scale == +Inf) while unlocking CSE of 1/clamp_scale,
-// 4-way MUFU ILP, and packed BF16 conversion without per-element BSSY/BSYNC divergence.
-__device__ __forceinline__ float v2_clamped_relu_sqr(float x, float clamp_scale) {
-    const bool pos = (x > 0.0f);
-    const float xp = pos ? x : 0.0f;
-    const float c = (clamp_scale > 0.0f) ? (clamp_scale * tanhf(xp / clamp_scale)) : xp;
-    return pos ? (c * c) : 0.0f;
-}
-
 // One warp owns one complete 128-element input block (4 consecutive elements per lane).
 // Zero shared memory, zero CTA barriers, supports arbitrary cols % 128 == 0.
 // Stores pre-divided block step (__fdiv_rn(peak, 127.f)) into act.amax for zero-division consumers.
@@ -62,11 +52,23 @@ __device__ __forceinline__ void v2_activate_block128(
     }
     if constexpr (PreAct != V2PreAct::None) {
         if (__any_sync(0xffffffffu, (r[0] > 0.0f) | (r[1] > 0.0f) | (r[2] > 0.0f) | (r[3] > 0.0f))) {
+            // Bit-exact clamped-ReLU^2: skip non-positive inputs before tanhf() and replace division by a
+            // normal positive power-of-two clamp_scale (bits in [2^-125 .. 2^126]) with exact reciprocal mul.
+            const uint32_t cs_bits = __float_as_uint(clamp_scale);
+            const bool cs_pow2 = ((cs_bits & 0x007FFFFFu) == 0u) &&
+                                 (cs_bits >= 0x01000000u) && (cs_bits <= 0x7E800000u);
+            const float inv_cs = cs_pow2 ? __uint_as_float(0x7F000000u - cs_bits) : 0.0f;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                float y = v2_clamped_relu_sqr(r[i], clamp_scale);
-                if constexpr (PreAct == V2PreAct::ClampedReluSqrF16) {
-                    y = __half2float(__float2half(y));
+                float y = 0.0f;
+                if (r[i] > 0.0f) {
+                    const float c = (clamp_scale > 0.0f)
+                        ? (clamp_scale * tanhf(cs_pow2 ? (r[i] * inv_cs) : (r[i] / clamp_scale)))
+                        : r[i];
+                    y = c * c;
+                    if constexpr (PreAct == V2PreAct::ClampedReluSqrF16) {
+                        y = __half2float(__float2half(y));
+                    }
                 }
                 r[i] = y;
             }
@@ -76,11 +78,13 @@ __device__ __forceinline__ void v2_activate_block128(
     }
     float v[4];
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        v[i] = __fmul_rn(__bfloat162float(__float2bfloat16_rn(r[i])), kV2Gain128);
+    for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(__float2bfloat16_rn(r[i]));
+    if (signs) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = __fmul_rn(v[i], kV2Gain128);
+        v2_apply_signs4(v, signs, c0);
+        fwht_warp_128(v[0], v[1], v[2], v[3], lane);
     }
-    v2_apply_signs4(v, signs, c0);
-    fwht_warp_128(v[0], v[1], v[2], v[3], lane);
 
     float peak = fmaxf(1e-8f, fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
     #pragma unroll
@@ -88,8 +92,12 @@ __device__ __forceinline__ void v2_activate_block128(
         peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, off));
     }
     const size_t meta_idx = size_t(act_row) * size_t(nb) + size_t(b);
-    if (lane == 0) act.amax[meta_idx] = __fdiv_rn(peak, 127.f);
-    const float inv = __fdiv_rn(127.f, peak);
+    float inv = 0.f;
+    if (lane == 0) {
+        act.amax[meta_idx] = __fdiv_rn(peak, 127.f);
+        inv = __fdiv_rn(127.f, peak);
+    }
+    inv = __shfl_sync(0xffffffffu, inv, 0);
 
     auto * q32 = reinterpret_cast<uint32_t *>(act.q + size_t(act_row) * (size_t(nb) << 7));
     int * sums = act.sum + size_t(act_row) * size_t(nb);

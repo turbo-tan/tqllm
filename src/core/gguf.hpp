@@ -65,31 +65,46 @@ enum GgmlType : uint32_t {
     // transform after the 128-block Hadamard; docs/reference/formats.md "FNT"), same code tag
     GGML_FNT4X = 338, GGML_FNT5X = 339, GGML_FNT6X = 340, GGML_FNT7X = 341,
     // FNT-k with 512-weight groups (Qwen4 MoE rows of 2048 / 512): FP16 scale + 4 x k * 8 stream bytes per 512 weights,
-    // the same code, basis and tag; no group-mixed variant. k = 8 (4 bits per weight, 64-byte streams) exists only with
-    // 512-weight groups: type 342 (334-337 were taken by k = 4..7 in 2.0.0, 338-341 by FNT-kX)
+    // the same code, basis and tag; no group-mixed variant. k = 8 (4 bits per weight, 64-byte streams) has no
+    // 640-weight type; here it is type 342 (334-337 were taken by k = 4..7 in 2.0.0, 338-341 by FNT-kX)
     GGML_FNT4G512 = 334, GGML_FNT5G512 = 335, GGML_FNT6G512 = 336, GGML_FNT7G512 = 337, GGML_FNT8G512 = 342,
     // k = 2 and 3 (1.0 and 1.5 bits per weight): the same code, window, basis and tag, 512- and 640-weight groups
     GGML_FNT2G512 = 343, GGML_FNT3G512 = 344, GGML_FNT2 = 345, GGML_FNT3 = 346,
-    GGML_FNT_SLOTS = 1023,  // engine-internal, never in a file: expert slots that carry their own rate (fnt_slots.hpp)
+    // k = 2 .. 8 with 768-weight groups (NemoChonk's up matrices have rows of 768): FP16 scale + 6 x k * 8 stream bytes per
+    // 768 weights, the same code, basis and tag; no group-mixed variant
+    GGML_FNT2G768 = 380, GGML_FNT3G768 = 381, GGML_FNT4G768 = 382, GGML_FNT5G768 = 383,
+    GGML_FNT6G768 = 384, GGML_FNT7G768 = 385, GGML_FNT8G768 = 386,
+    // engine-internal, never in a file: expert slots that carry their own rate (fnt_slots.hpp), 512- and 768-weight groups
+    GGML_FNT_SLOTS = 1023, GGML_FNT_SLOTS768 = 1024,
     // FITQ 1.0 weight formats (350 for expert banks, 351-358 for dense matrices, 359-360 for row tables).
     GGML_FITQ_EXPS = 350,
     GGML_FITQ_T2 = 351, GGML_FITQ_T2P5 = 352, GGML_FITQ_T3 = 353, GGML_FITQ_T3P5 = 354,
     GGML_FITQ_T4 = 355, GGML_FITQ_T5 = 356, GGML_FITQ_T6 = 357, GGML_FITQ_PLAIN8 = 358,
     GGML_FITQ_INT8ROW = 359, GGML_FITQ_PACKEDROW = 360,
-    // FITQ 2.0 weight formats (361 for expert banks, 362-364 for dense matrices: input-major, F32 s_row, Block-128 A8).
+    // FITQ 2.0 weight formats (361 for expert banks, 362-377 for dense matrices: input-major packed fq0p5..fq6
+    // and row-major plain8, F32 s_row, Block-128 A8).
     GGML_FITQ2_EXPS = 361,
     GGML_FITQ2_FQ3P5 = 362, GGML_FITQ2_FQ5 = 363, GGML_FITQ2_FQ6 = 364,
+    GGML_FITQ2_PLAIN8 = 365,
+    GGML_FITQ2_FQ0P5 = 366, GGML_FITQ2_FQ0P75 = 367, GGML_FITQ2_FQ1 = 368,
+    GGML_FITQ2_FQ1P25 = 369, GGML_FITQ2_FQ1P5 = 370, GGML_FITQ2_FQ1P75 = 371,
+    GGML_FITQ2_FQ2 = 372, GGML_FITQ2_FQ2P5 = 373, GGML_FITQ2_FQ3 = 374,
+    GGML_FITQ2_FQ4 = 375, GGML_FITQ2_FQ4P5 = 376, GGML_FITQ2_FQ5P5 = 377,
 };
-inline bool gguf_is_fitq2(uint32_t t) { return t >= GGML_FITQ2_EXPS && t <= GGML_FITQ2_FQ6; }
+inline bool gguf_is_fitq2(uint32_t t) { return t >= GGML_FITQ2_EXPS && t <= GGML_FITQ2_FQ5P5; }
+inline bool gguf_is_fitq2_dense(uint32_t t) { return t >= GGML_FITQ2_FQ3P5 && t <= GGML_FITQ2_FQ5P5; }
+inline bool gguf_is_fitq_internal(uint32_t t) { return t >= GGML_FITQ_EXPS && t <= GGML_FITQ2_FQ5P5; }
 inline bool gguf_fnt_mix(uint32_t t) { return t >= GGML_FNT4X && t <= GGML_FNT7X; }
 inline bool gguf_fnt_g512(uint32_t t) { return (t >= GGML_FNT4G512 && t <= GGML_FNT7G512) || (t >= GGML_FNT8G512 && t <= GGML_FNT3G512); }
-inline bool gguf_is_fnt(uint32_t t) { return t >= GGML_FNT4 && t <= GGML_FNT3; }  // 330 .. 346, no gaps
+inline bool gguf_fnt_g768(uint32_t t) { return t >= GGML_FNT2G768 && t <= GGML_FNT8G768; }
+inline bool gguf_is_fnt(uint32_t t) { return (t >= GGML_FNT4 && t <= GGML_FNT3) || gguf_fnt_g768(t); }  // 330 .. 346, 380 .. 386
 inline int gguf_fnt_kb(uint32_t t) {  // stream bits per weight pair
     if (t == GGML_FNT8G512) return 8;
+    if (gguf_fnt_g768(t)) return 2 + int(t - GGML_FNT2G768);
     if (t >= GGML_FNT2G512) return 2 + int(t - GGML_FNT2G512) % 2;
     return 4 + int(t - GGML_FNT4) % 4;  // 330-333, 334-337, 338-341
 }
-inline int gguf_fnt_group(uint32_t t) { return gguf_fnt_g512(t) ? 512 : 640; }  // weights per FP16 scale
+inline int gguf_fnt_group(uint32_t t) { return gguf_fnt_g768(t) ? 768 : gguf_fnt_g512(t) ? 512 : 640; }  // weights per FP16 scale
 // trellis-coded types (FNT, TQT, TQT2, TQT3): no fast CPU decoder (the CPU expert pool leaves them on the GPU)
 inline bool gguf_is_trellis(uint32_t t) { return gguf_is_fnt(t) || t == GGML_TQT || t == GGML_TQT2 || t == GGML_TQT3; }
 
@@ -118,6 +133,9 @@ struct GgufTensor {
     // Optional multi-part parallel slice reader: writes disjoint byte range for sub-part `part` of `parts`
     // directly into the full slice buffer `dst` (e.g. FITQ 2.0 O_DIRECT stream striping across NVMe readers).
     std::function<void(uint64_t, int, int, char *, size_t, bool)> read_slice_part;
+    // Optional fused dual-projection parallel slice reader (e.g. FITQ 2.0 fused gate_up.streams):
+    // reads disjoint sub-part `part` of `parts` once from disk and scatters into `(dst0, dst0_bytes)` and `(dst1, dst1_bytes)`.
+    std::function<void(uint64_t, int, int, char *, size_t, char *, size_t, bool)> read_pair_slice_part;
     // Optional parallel row-range slice reader: writes raw GGML bytes for rows [row0, row0 + nrows) of slice `e`
     // into `dst` (size `dst_bytes`), optionally bypassing/dropping OS page cache (e.g. HF MXFP4 multi-part reads).
     std::function<void(uint64_t e, uint64_t row0, uint64_t nrows, char * dst, size_t dst_bytes, bool drop_pages)> read_slice_rows;

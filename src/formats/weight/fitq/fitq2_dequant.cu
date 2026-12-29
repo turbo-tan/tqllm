@@ -6,14 +6,27 @@ namespace {
 
 __device__ __forceinline__ uint32_t v2_decoded4(const Mat & m, int row, int col) {
     switch (m.type) {
-        case GGML_FITQ2_FQ3P5: return weight4<3>(m, row, col);
-        case GGML_FITQ2_FQ5:   return weight4<5>(m, row, col);
-        case GGML_FITQ2_FQ6:   return weight4<kFitqCodeFq6>(m, row, col);
+        case GGML_FITQ2_PLAIN8: return weight4<kFitqCodePlain8>(m, row, col);
+        case GGML_FITQ2_FQ0P5:  return weight4<kFitqCodeFq0p5>(m, row, col);
+        case GGML_FITQ2_FQ0P75: return weight4<kFitqCodeFq0p75>(m, row, col);
+        case GGML_FITQ2_FQ1:    return weight4<kFitqCodeFq1>(m, row, col);
+        case GGML_FITQ2_FQ1P25: return weight4<kFitqCodeFq1p25>(m, row, col);
+        case GGML_FITQ2_FQ1P5:  return weight4<kFitqCodeFq1p5>(m, row, col);
+        case GGML_FITQ2_FQ1P75: return weight4<kFitqCodeFq1p75>(m, row, col);
+        case GGML_FITQ2_FQ2:    return weight4<kFitqCodeFq2>(m, row, col);
+        case GGML_FITQ2_FQ2P5:  return weight4<kFitqCodeFq2p5>(m, row, col);
+        case GGML_FITQ2_FQ3:    return weight4<kFitqCodeFq3>(m, row, col);
+        case GGML_FITQ2_FQ3P5:  return weight4<kFitqCodeFq3p5>(m, row, col);
+        case GGML_FITQ2_FQ4:    return weight4<kFitqCodeFq4>(m, row, col);
+        case GGML_FITQ2_FQ4P5:  return weight4<kFitqCodeFq4p5>(m, row, col);
+        case GGML_FITQ2_FQ5:    return weight4<kFitqCodeFq5>(m, row, col);
+        case GGML_FITQ2_FQ5P5:  return weight4<kFitqCodeFq5p5>(m, row, col);
+        case GGML_FITQ2_FQ6:    return weight4<kFitqCodeFq6>(m, row, col);
         default: asm("trap;"); return 0u;
     }
 }
 
-// One warp decodes one 128-column block of one output row, applies F32 row scale + FWHT-128 + in_signs.
+// One warp decodes one 128-column block of one output row, applies F32 row scale + optional FWHT-128 + in_signs.
 __global__ void __launch_bounds__(32) fitq2_dequant_input_k(Mat m, float * __restrict__ fp32, __half * __restrict__ half_out) {
     const int row = int(blockIdx.x);
     const int b = int(blockIdx.y);
@@ -21,16 +34,20 @@ __global__ void __launch_bounds__(32) fitq2_dequant_input_k(Mat m, float * __res
     const int col0 = (b << 7) + (lane << 2);
 
     const auto & h = *static_cast<const FitqSlot *>(m.meta);
+    const bool has_rot_in = h.rot_in_log2 != 0u;
+    const float gain = has_rot_in ? kV2Gain128 : 1.f;
     const float scale = static_cast<const float *>(m.aux)[row];
     const uint32_t q = v2_decoded4(m, row, col0);
     float v[4];
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const float norm = __fmul_rn(__fsub_rn(float((q >> (8 * j)) & 255u), h.centre), h.unit);
-        v[j] = __fmul_rn(__fmul_rn(norm, scale), kV2Gain128);
+        v[j] = __fmul_rn(__fmul_rn(norm, scale), gain);
     }
-    fwht_warp_128(v[0], v[1], v[2], v[3], lane);
-    v2_apply_signs4(v, in_signs(h), col0);
+    if (has_rot_in) {
+        fwht_warp_128(v[0], v[1], v[2], v[3], lane);
+        v2_apply_signs4(v, in_signs(h), col0);
+    }
 
     const size_t addr = size_t(row) * size_t(m.cols) + size_t(col0);
     if (half_out) {

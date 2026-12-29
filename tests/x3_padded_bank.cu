@@ -400,10 +400,8 @@ int main() try {
                     sound(c, "after promotions");
                     churn_sized(c, 2, "own-size bank between promotions differs");
                 }
-                // the background lane exists only where a copy crosses PCIe (async_promote_capable): none on GB10
-                int coherent = 0;
-                if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, 0) != cudaSuccess) coherent = 0;
-                require(coherent ? promoted == 0 : promoted > 0, "background promotions ran exactly where the lane exists");
+                // every card has the background lane, the GB10 too: with a host tier its copies take the same path
+                require(promoted > 0, "background promotions ran");
                 require(c.init_transient_scratch(6, block) > 0, "transient scratch");
                 for (int i = 0; i < 6; ++i) {
                     const int l = i % layers, g = i & 1;
@@ -437,7 +435,202 @@ int main() try {
             try { (void) c.prepare(0, {0, 1, 2}); } catch (const std::invalid_argument &) { threw = true; }
             require(threw, "sizes must match the experts' layouts");
         }
+        {   // Mixed compact (layer 0, per-expert SizedSlots) + non-compact (layer 1, widest-stride SizedSlots)
+            // HostExpertTier & stage_transient_scratch regression (#633):
+            // layer 0 packs [up(e)|down(e)] back-to-back while layer 1 keeps [up(e) @ 0 | down(e) @ up_b].
+            const size_t block = up_b + dn_b;
+            const size_t chunk_b = size_t(experts) * block;
+            char * m0 = nullptr;
+            char * m1 = nullptr;
+            check(cudaMallocHost(&m0, chunk_b));
+            check(cudaMallocHost(&m1, chunk_b));
+            auto compact_bytes_of = [&](int l, int e) {
+                const auto & sz = own[size_t(l)]->of(e);
+                std::vector<char> buf(size_t(sz[1]) + size_t(sz[2]), 0);
+                std::memcpy(buf.data(), bytes_of(l, 0, e).data(), size_t(sz[1]));
+                std::memcpy(buf.data() + size_t(sz[1]), bytes_of(l, 1, e).data(), size_t(sz[2]));
+                return buf;
+            };
+            const std::vector<std::shared_ptr<const SizedSlots>> ht_sized = {own[0], nullptr};
+            HostExpertTier tier(layers, experts, {block, block}, nullptr, 0,
+                                [&](int l, int e, char * dst) {
+                                    if (l == 0) {
+                                        const auto buf = compact_bytes_of(0, e);
+                                        std::memcpy(dst, buf.data(), buf.size());
+                                    } else {
+                                        std::memcpy(dst, bytes_of(1, 0, e).data(), up_b);
+                                        std::memcpy(dst + up_b, bytes_of(1, 1, e).data(), dn_b);
+                                    }
+                                },
+                                2, chunk_b, 2, experts, {}, 1.0, 2, ht_sized);
+            tier.attach(0, m0);
+            tier.attach(1, m1);
+            require(tier.has_expert_classes() && tier.layer_has_compact_blocks(0) && !tier.layer_has_compact_blocks(1),
+                    "mixed compact + non-compact HostExpertTier reports per-layer compact state");
+
+            MixedExpertCache c(layers, experts, hidden, ff, cap, size_t(256) << 20, src, st);
+            size_slots(c);
+            c.set_miss_stream(ms);
+            // Global set_compact_host_blocks(true) must still respect tier->layer_has_compact_blocks(layer) per layer.
+            c.set_compact_host_blocks(true);
+            c.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/true, /*scan_bypass=*/false);
+            for (int l = 0; l < layers; ++l) {
+                std::vector<int> all_e;
+                for (int e = 0; e < experts; ++e) all_e.push_back(e);
+                tier.ensure(l, all_e, [] {});
+                tier.unpin_all();
+                tier.complete(tier.mark() + 1);
+            }
+            for (int l = 0; l < layers; ++l) {
+                const std::vector<int> ids = {0, 1, 2, 3, 4, 5};
+                for (size_t off = 0; off < ids.size(); off += size_t(topk)) {
+                    const std::vector<int> sub(ids.begin() + ptrdiff_t(off), ids.begin() + ptrdiff_t(off + topk));
+                    const auto sl = c.prepare(l, sub);
+                    c.wait_misses();
+                    require(outputs(c.up(), c.down(), sl, 1) == want(l, sub, 1),
+                            "mixed compact/non-compact prepare() H2D must match reference bitwise");
+                }
+            }
+            // Tier-backed stage_transient_scratch() on both layer 0 (compact==true) and layer 1 (compact==false).
+            require(c.init_transient_scratch(6, block) > 0, "mixed compact transient scratch");
+            for (int l = 0; l < layers; ++l) {
+                const std::vector<int> ids = {1, 4, 7};
+                std::vector<const char *> ptrs;
+                for (int e : ids) ptrs.push_back(tier.peek_ptr(l, e));
+                const int g = l & 1;
+                const auto tb = c.stage_transient_scratch(l, ids, ptrs, g);
+                c.wait_transient_scratch(g);
+                std::vector<int> sl;
+                for (int k = 0; k < topk; ++k) sl.push_back(tb.slot_base + k);
+                require(outputs(tb.up, tb.down, sl, 1) == want(l, ids, 1),
+                        "mixed compact/non-compact stage_transient_scratch() must match reference bitwise");
+                c.release_transient_scratch(g);
+            }
+            // Standalone stage_transient_scratch() with explicit per-layer compact flags (no HostExpertTier).
+            c.set_host_tier(nullptr);
+            c.set_compact_host_blocks(0, true);
+            c.set_compact_host_blocks(1, false);
+            for (int l = 0; l < layers; ++l) {
+                const std::vector<int> ids = {2, 5, 9};
+                std::vector<std::vector<char>> host;
+                std::vector<const char *> ptrs;
+                for (int e : ids) {
+                    if (l == 0) {
+                        host.push_back(compact_bytes_of(0, e));
+                    } else {
+                        host.push_back(bytes_of(1, 0, e));
+                        host.back().insert(host.back().end(), bytes_of(1, 1, e).begin(), bytes_of(1, 1, e).end());
+                    }
+                    ptrs.push_back(host.back().data());
+                }
+                const int g = l & 1;
+                const auto tb = c.stage_transient_scratch(l, ids, ptrs, g);
+                c.wait_transient_scratch(g);
+                std::vector<int> sl;
+                for (int k = 0; k < topk; ++k) sl.push_back(tb.slot_base + k);
+                require(outputs(tb.up, tb.down, sl, 1) == want(l, ids, 1),
+                        "standalone per-layer compact stage_transient_scratch() must match reference bitwise");
+                c.release_transient_scratch(g);
+            }
+            c.set_miss_stream(nullptr);
+            check(cudaFreeHost(m1));
+            check(cudaFreeHost(m0));
+        }
         std::printf("own-size slots: %d sets above top-k placed, %d refused\n", crowded, refused);
+    }
+    {   // Coalesced mixed-width prompt across all Mul1MixCodec widths KH={2..8} + non-mixable KH=10:
+        // 1) Wide subcase: two mixable widths with cnt > 80 (KH=4: 85, KH=7: 90) so wide128 coalesces
+        //    and executes case 56 (KH=7) in Mul1MixCodec, alongside wide64 (KH={2,3,5,6,8}) and KH=10,
+        //    at kparts=1 (FUSED_OUT=1) and kparts=2 (FUSED_OUT=0).
+        // 2) Narrow16 subcase: 9 (> kMaxWideParts = 8) narrow experts (cnt <= 16) per codec across all
+        //    7 mixable widths KH={2..8} + KH=10 so xw_pmoe_promote_narrow_tails() returns false on any
+        //    SM count and coalesced narrow16 launches actually execute x3_mul1_mix_pmoe for KH=2..8.
+        std::uniform_real_distribution<float> rnd(-1.0f, 1.0f);
+        auto run_mixed_case = [&](const std::vector<int> & khs, const std::vector<int> & cnts, int cap,
+                                  const char * label) {
+            const int n_exp = int(khs.size());
+            std::vector<void *> ref_allocs;
+            auto up_fn = [&](const void * src, size_t nbytes) -> const void * {
+                void * dst = nullptr;
+                check(cudaMalloc(&dst, nbytes));
+                check(cudaMemcpy(dst, src, nbytes, cudaMemcpyHostToDevice));
+                ref_allocs.push_back(dst);
+                return dst;
+            };
+            for (const auto & dims : {std::array<int, 2>{512, 1024}, std::array<int, 2>{384, 3072}}) {
+                const int rows = dims[0], cols = dims[1];
+                const size_t slot_b = x3_padded_slot_bytes(rows, cols, 80);
+                std::vector<char> recs, slots(static_cast<size_t>(n_exp) * slot_b, char(0x5a));
+                std::vector<uint8_t> layouts(static_cast<size_t>(n_exp));
+                for (int e = 0; e < n_exp; ++e) {
+                    const X3Record rec =
+                        x3_record_make(uint32_t(rows), uint32_t(cols), uint32_t(8 * khs[size_t(e)]), X3_CODEC_MUL1);
+                    std::vector<uint16_t> tr(x3_trellis_bytes(rows, cols, rec.words) / 2);
+                    for (auto & w : tr) w = uint16_t(rng() >> 16);
+                    std::vector<__half> sc(size_t(rows) + size_t(cols));
+                    for (auto & h : sc) h = __float2half(0.5f + std::fabs(rnd(rng)));
+                    auto put = [&](const void * p, size_t n) {
+                        recs.insert(recs.end(), static_cast<const char *>(p), static_cast<const char *>(p) + n);
+                    };
+                    put(&rec, sizeof rec); put(tr.data(), tr.size() * 2); put(sc.data(), sc.size() * 2);
+                    char * sl = slots.data() + size_t(e) * slot_b;
+                    std::memcpy(sl, &rec, sizeof rec);
+                    std::memcpy(sl + x3_slot_trellis_offset(rows, cols), tr.data(), tr.size() * 2);
+                    std::memcpy(sl + x3_slot_suh_offset(), sc.data(), sc.size() * 2);
+                    layouts[size_t(e)] = uint8_t(khs[size_t(e)]);
+                }
+                wf->warm_expert_bank(rows, cols, slot_b);
+                const Mat ref = wf->load(recs, rows * n_exp, cols, up_fn, st);
+                Device<char> d_slots(slots.size());
+                d_slots.put(slots);
+                Mat bank{d_slots.p, GGML_X3, rows * n_exp, cols, nullptr, wf, nullptr, uint32_t(slot_b)};
+                bank.slot_layouts = layouts.data();
+                int total = 0;
+                std::vector<int> cs(static_cast<size_t>(n_exp));
+                std::vector<int> gs(static_cast<size_t>(n_exp) * static_cast<size_t>(cap), -1);
+                for (int e = 0; e < n_exp; ++e) {
+                    cs[size_t(e)] = cnts[size_t(e)];
+                    for (int i = 0; i < cnts[size_t(e)]; ++i) gs[size_t(e) * size_t(cap) + size_t(i)] = total++;
+                }
+                std::vector<__half> x(size_t(total) * cols);
+                for (auto & v : x) v = __float2half(rnd(rng));
+                Device<__half> dx(x.size()); dx.put(x);
+                Device<int> dgs(gs.size()); dgs.put(gs);
+                const size_t el = size_t(total) * rows;
+                Device<__nv_bfloat16> y0(el), y1(el);
+                check(cudaMemsetAsync(y0.p, 0xA5, el * 2, st));
+                check(cudaMemsetAsync(y1.p, 0x5A, el * 2, st));
+                require(wf->expert_gemm_with_host_counts(ref, dx.p, y0.p, rows, nullptr, cs.data(), dgs.p, cap, n_exp,
+                                                         1, true, st),
+                        label);
+                require(wf->expert_gemm_with_host_counts(bank, dx.p, y1.p, rows, nullptr, cs.data(), dgs.p, cap, n_exp,
+                                                         1, true, st),
+                        label);
+                check(cudaStreamSynchronize(st));
+                wf->check_expert_slots();
+                const auto a = y0.get(el), b = y1.get(el);
+                require(std::memcmp(a.data(), b.data(), el * 2) == 0, label);
+            }
+            for (void * p : ref_allocs) cudaFree(p);
+            ref_allocs.clear();
+        };
+
+        run_mixed_case({2, 3, 4, 5, 6, 7, 8, 10}, {10, 40, 85, 12, 50, 90, 8, 45}, 96,
+                       "mixed-width 8-codec wide64/wide128 (KH=7) coalesced gemm == descriptor bit-for-bit");
+
+        const int kh_all[8] = {2, 3, 4, 5, 6, 7, 8, 10};
+        constexpr int kPerCodec = 9;  // > kMaxWideParts (8) -> xw_pmoe_promote_narrow_tails() == false on any GPU
+        std::vector<int> nar_khs, nar_cnts;
+        nar_khs.reserve(8 * kPerCodec);
+        nar_cnts.reserve(8 * kPerCodec);
+        for (int c = 0; c < 8; ++c) {
+            for (int k = 0; k < kPerCodec; ++k) {
+                nar_khs.push_back(kh_all[c]);
+                nar_cnts.push_back(1 + ((c * kPerCodec + k) * 5) % 16);
+            }
+        }
+        run_mixed_case(nar_khs, nar_cnts, 16,
+                       "mixed-width 8-codec narrow16 (>8 experts/codec) coalesced gemm == descriptor bit-for-bit");
     }
     check(cudaStreamDestroy(ms));
     check(cudaStreamDestroy(st));

@@ -1,4 +1,6 @@
 #include "hf_arch.hpp"
+#include "hf_folder.hpp"
+#include "fitq_file.hpp"
 
 namespace tqllm {
 
@@ -23,6 +25,25 @@ const HfArch * hf_arch(const std::string & hf_name) {
     for (const HfArch & a : kArches)
         if (hf_name == a.hf) return &a;
     return nullptr;
+}
+
+GgufFile hf_open(const std::string & path) {
+    if (fitq::is_fitq_source(path)) {
+        const fitq::File source(path);
+        const HfFolder h(source.path().parent_path().string(), &source);
+        GgufFile f;
+        f.path = h.dir().string();
+        fitq_map_qwen4_exp(source, h, f);
+        return f;
+    }
+    const HfFolder h(path);
+    const HfArch * a = hf_arch(h.architecture());
+    if (!a) throw std::runtime_error("hf: no tensor map for architecture '" + h.architecture() + "' (" + path + ")");
+    GgufFile f;
+    f.path = path;
+    f.kv["general.architecture"].str = a->arch;
+    a->map(h, f);
+    return f;
 }
 
 }  // namespace tqllm

@@ -72,6 +72,14 @@ struct X3Codec {
                          __nv_bfloat16* y, cudaStream_t stream);
 };
 
+// Mixed-codec prompt-chunk routed experts (Mul1 KH = 2..8 in one list, dispatched per part via out_off).
+void x3_mul1_mix_pmoe(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x,
+                      __nv_bfloat16* y, cudaStream_t stream);
+void x3_mul1_mix_pmoe_wide(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x,
+                           __nv_bfloat16* y, cudaStream_t stream);
+void x3_mul1_mix_pmoe_wide128(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x,
+                              __nv_bfloat16* y, cudaStream_t stream);
+
 // Verify blocks: one part per distinct expert packed to its active columns `nv`; aindex holds packed output rows
 // (`[0..sum(nv))`) and input rows (`[slots..slots+sum(nv))`) so had_in / out read x and write y directly with no staging.
 void x3_moe_build_dedup(const int* ids, int n, int topk, const XwBank& bank, int rows, int cols, int kparts, int ncodec,

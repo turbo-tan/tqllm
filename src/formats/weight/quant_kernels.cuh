@@ -4,7 +4,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cstdint>
+#include <memory>
 
 namespace tqllm_cuda {
 void k_expert_gemm(int fmt, const uint8_t *, const void *, const __half *, __nv_bfloat16 *,
@@ -58,6 +60,13 @@ size_t mmq_act_bytes(int rows, int k);
 void mmq_quantize_act(const __half * x, int rows, int k, void * yq, cudaStream_t, int layout = 0);
 void mmq_quantize_act_rows(const __half * x, int rows, int k, const int * rows_of, const int * counts, int cap, int slots, void * yq, cudaStream_t, int layout = 0);
 int mmq_max_tiles(int cap, int slots);
+// Makes `tiles` (any buffer type with a count) large enough for a pass of `slots` lists of up to `cap` rows. It replaces the
+// buffer when it grows, so no queued work may still read the old one.
+template <class Buf> void fit_tile_list(std::unique_ptr<Buf> & tiles, int cap, int slots) {
+    const size_t need = size_t(std::max(1, mmq_max_tiles(cap, slots)));
+    if (tiles && tiles->count >= need) return;
+    tiles.reset(); tiles = std::make_unique<Buf>(need);
+}
 inline int mmq_device_tiles_bound(int total_assigns, int slots, int jb) {
     return (jb > 0 && slots > 0 && total_assigns > 0) ? (total_assigns + slots * (jb - 1)) / jb : 0;
 }
@@ -505,6 +514,10 @@ void fp_matvec(bool bf16, const void * w, const __half * x, void * y, bool f32_o
 void fp_matvec_bf16(const void * w, const __nv_bfloat16 * x, void * y, bool f32_out, int rows, int k, int n, cudaStream_t,
                     int ldy = 0);
 void fp_dequant_h(bool bf16, const void * w, __half * out, size_t n, cudaStream_t);
+// Stacked BF16 / F16 experts [experts * rows][k]: y [n * topk][rows] BF16 for ids [n][topk] (negative ids skipped);
+// x [n][k], or [n * topk][k] with per_expert_input.
+void fp_expert_matvec(bool bf16, const void * w, const __half * x, __nv_bfloat16 * y, int rows, int k,
+                      const int * ids, int n, int topk, bool per_expert_input, cudaStream_t);
 // Load-time block-32/16 requantizer from BF16/F16 [rows, k] to Q8E (dst_fmt == 0: w8 + fp16 scales),
 // MXFP8 (dst_fmt == 1: packed row E4M3 + UE8M0), or NVF4 (dst_fmt == 2: E2M1 nibbles + E4M3/16 + row F32 global).
 void dense_requant_from_fp(bool src_bf16, int dst_fmt, const void * src_dev, uint8_t * dst_w, void * dst_aux,

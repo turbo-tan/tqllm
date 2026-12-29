@@ -32,6 +32,11 @@ void x3_mul1_pmoe(const XwPmoeList* L, int parts, int rows, int cols, int kparts
     xw_pmoe_matvec<Mul1Codec<KH>>(L, parts, rows, cols, kparts, x, y, stream);
 }
 
+void x3_mul1_mix_pmoe(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x,
+                      __nv_bfloat16* y, cudaStream_t stream) {
+    xw_pmoe_matvec<Mul1MixCodec>(L, parts, rows, cols, kparts, x, y, stream);
+}
+
 void x3_pmoe_had_in(const XwPmoeList* L, int parts, int n, int cols, const half* x, cudaStream_t stream) {
     if (parts > 0 && n > 0 && cols > 0)
         xw_pmoe_had_in<<<ceil_div(parts * n * (cols / 128), 8), 256, 0, stream>>>(L, x);

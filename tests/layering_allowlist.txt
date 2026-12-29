@@ -1,4 +1,2 @@
 # Known layering violations (tests/test_layering.py). This list may only shrink; remove an entry in the PR that fixes it.
 # includer<TAB>included.
-src/core/gguf_mapped.cpp	src/formats/weight/dequant.hpp
-src/models/qwen/qwen35/qwen35_engine.hpp	src/models/qwen/qwen2/qwen2_kernels.cuh

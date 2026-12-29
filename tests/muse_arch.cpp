@@ -1093,6 +1093,85 @@ int main() {
             "images: --embed-host off is kept, so the drafter goes");
         req(!plan(-1, false, 0u, image, card16).drafter && !plan(-1, false, 0u, image, card16).embed_on_host,
             "images: without a drafter nothing changes");
+
+        // Muse CUDA exact-mode policy (#388).
+        const uint64_t kv_5g = 5u * GiB, kv_3g = 3u * GiB;
+        const auto on_fit = muse_resolve_exact_policy(true, false, -1, -1, true, true, true, kv_5g, 12);
+        req(!on_fit.allow_i8_prefill && !on_fit.allow_fp8_prefill && !on_fit.allow_nvf4_dyn_a4 &&
+                !on_fit.allow_f16acc_gemm && !on_fit.allow_lossy_tp_transport &&
+                !on_fit.auto_kv_q4 && !on_fit.warn_auto_kv_q4,
+            "exact on with VMM BF16 disables approx prefill GEMMs and lossy TP transport and keeps BF16 KV");
+        const auto on_i8 = muse_resolve_exact_policy(true, false, 1, 0, true, true, true, kv_5g, 12);
+        req(on_i8.allow_i8_prefill && !on_i8.allow_fp8_prefill && !on_i8.allow_nvf4_dyn_a4 &&
+                !on_i8.allow_f16acc_gemm && !on_i8.allow_lossy_tp_transport,
+            "exact on with --prefill-int8 on enables INT8 while keeping other approx paths off");
+        const auto on_fp8 = muse_resolve_exact_policy(true, false, 0, 1, true, true, true, kv_5g, 12);
+        req(!on_fp8.allow_i8_prefill && on_fp8.allow_fp8_prefill && !on_fp8.allow_nvf4_dyn_a4,
+            "exact on with --prefill-fp8 on enables FP8 while keeping INT8 and dyn-A4 off");
+        const auto on_q4 = muse_resolve_exact_policy(true, false, -1, -1, true, false, true, kv_5g, 8);
+        req(!on_q4.allow_i8_prefill && !on_q4.allow_fp8_prefill && !on_q4.allow_nvf4_dyn_a4 &&
+                !on_q4.allow_f16acc_gemm && !on_q4.allow_lossy_tp_transport &&
+                on_q4.auto_kv_q4 && on_q4.warn_auto_kv_q4,
+            "exact on warns when memory forces Q4-g32 global KV");
+        const auto on_small_kv = muse_resolve_exact_policy(true, false, -1, -1, true, false, true, kv_3g, 8);
+        req(!on_small_kv.auto_kv_q4 && !on_small_kv.warn_auto_kv_q4,
+            "exact on keeps BF16 KV when global KV <= 4 GiB");
+        const auto off_auto = muse_resolve_exact_policy(false, false, -1, -1, true, false, true, kv_5g, 8);
+        req(off_auto.allow_i8_prefill && off_auto.allow_fp8_prefill && off_auto.allow_nvf4_dyn_a4 &&
+                off_auto.allow_f16acc_gemm && off_auto.allow_lossy_tp_transport &&
+                off_auto.auto_kv_q4 && !off_auto.warn_auto_kv_q4,
+            "exact off auto enables fast prefill GEMMs, lossy TP transport, and silent auto Q4-g32 KV");
+        const auto off_q4 = muse_resolve_exact_policy(false, false, -1, 0, true, false, true, kv_5g, 8);
+        req(off_q4.allow_i8_prefill && !off_q4.allow_fp8_prefill && off_q4.allow_nvf4_dyn_a4 &&
+                off_q4.allow_f16acc_gemm && off_q4.allow_lossy_tp_transport &&
+                off_q4.auto_kv_q4 && !off_q4.warn_auto_kv_q4,
+            "exact off with --prefill-fp8 off disables FP8 while keeping INT8 and other fast paths");
+        const auto off_no_i8 = muse_resolve_exact_policy(false, false, 0, -1, true, false, true, kv_5g, 8);
+        req(!off_no_i8.allow_i8_prefill && off_no_i8.allow_fp8_prefill,
+            "exact off with --prefill-int8 off disables INT8 while keeping FP8 auto on");
+        const auto strict_fit = muse_resolve_exact_policy(true, true, -1, -1, true, true, true, kv_5g, 12);
+        req(!strict_fit.auto_kv_q4 && !strict_fit.warn_auto_kv_q4 && !strict_fit.allow_i8_prefill &&
+                !strict_fit.allow_lossy_tp_transport,
+            "exact strict loads cleanly when VMM BF16 fits");
+        const auto strict_explicit = muse_resolve_exact_policy(true, true, -1, -1, false, false, true, kv_5g, 8);
+        req(!strict_explicit.auto_kv_q4 && !strict_explicit.warn_auto_kv_q4,
+            "exact strict ignores auto-KV check when kv format is explicit");
+        const auto strict_sm70 = muse_resolve_exact_policy(true, true, -1, -1, true, false, true, kv_5g, 7);
+        req(!strict_sm70.auto_kv_q4, "exact strict keeps BF16 KV on sm_70");
+        bool threw = false;
+        try {
+            (void) muse_resolve_exact_policy(true, true, -1, -1, true, false, true, kv_5g, 8);
+        } catch (const std::invalid_argument & e) {
+            threw = std::string(e.what()).find("--exact strict") != std::string::npos;
+        }
+        req(threw, "exact strict throws when memory forces Q4-g32 global KV");
+        bool threw_bad_combo = false;
+        try {
+            (void) muse_resolve_exact_policy(false, true, -1, -1, true, true, true, kv_3g, 12);
+        } catch (const std::invalid_argument & e) {
+            threw_bad_combo = std::string(e.what()).find("exact=true") != std::string::npos;
+        }
+        req(threw_bad_combo, "exact_strict=true with exact=false throws invalid_argument");
+
+        // Per-GPU global BF16 KV sharding for multi-GPU auto Q4-g32 / --exact strict decisions.
+        const uint64_t kv_65g = (13ull * GiB) / 2ull;  // 6.5 GiB total (e.g. --np 4 --context 131072)
+        const uint64_t kv_tp_393k = (39ull * GiB) / 8ull;  // 4.875 GiB total (e.g. TP=2 --context 393216)
+        req(muse_per_gpu_global_kv_bytes(kv_65g, 1) == kv_65g, "1-GPU KV bytes unsharded");
+        req(muse_per_gpu_global_kv_bytes(kv_65g, 2) <= (4u * GiB), "2-GPU layer-split 6.5 GiB -> 3.25 GiB/GPU");
+        req(muse_per_gpu_global_kv_bytes(kv_tp_393k, 2) <= (4u * GiB), "TP=2 4.875 GiB -> 2.44 GiB/GPU");
+        req(!muse_resolve_exact_policy(true, true, -1, -1, true, false, true,
+                                       muse_per_gpu_global_kv_bytes(kv_65g, 2), 8).auto_kv_q4,
+            "exact strict allows 2x 24 GiB split when per-GPU global KV <= 4 GiB");
+        req(muse_per_gpu_global_kv_bytes(kv_65g, 2, {10u, 3u}, 13u) == 5u * GiB,
+            "asymmetric explicit split_at uses worst rank global layer count");
+        bool threw_asym = false;
+        try {
+            (void) muse_resolve_exact_policy(true, true, -1, -1, true, false, true,
+                                             muse_per_gpu_global_kv_bytes(kv_65g, 2, {10u, 3u}, 13u), 8);
+        } catch (const std::invalid_argument &) {
+            threw_asym = true;
+        }
+        req(threw_asym, "exact strict refuses asymmetric split where worst rank exceeds 4 GiB");
     }
 
     std::printf("test-muse-arch: ALL PASS\n");

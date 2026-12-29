@@ -13,6 +13,7 @@
 #include "quant_kernels.cuh"
 #include "x3.cuh"
 #include "window.hpp"
+#include "pmoe_mix_policy.hpp"
 
 static_assert(tqllm::x3::XW_DMAP_COLS == tqllm_cuda::kDedupCols &&
               tqllm::x3::XW_DMAP_STRIDE == tqllm_cuda::kDedupStride,
@@ -837,6 +838,7 @@ struct X3Format final : WeightFormat {
     // A prompt chunk, grouped by expert (counts [experts], groups [experts][capacity] of assignments): each expert
     // with tokens is reconstructed to FP16 once (dequant_rows) and multiplied by cuBLAS for all its tokens; the
     // decode step is the trellis matvec, the prompt is GEMM-bound.
+    bool has_expert_gemm() const override { return true; }
     bool has_native_expert_gemm(const Mat& m, int rows) const override {
         if (!x3::x3_window_enabled() || rows <= 0 || (rows % x3::XW_PMOE_WIDE_COLS) != 0) return false;
         ResolvedBank rb{};
@@ -936,7 +938,8 @@ private:
             // VRAM. When kp == 1, wide kernels run the fused H128 epilogue directly to `y` and never touch `P`.
             static_assert(x3::XW_PMOE_COLS % x3::XW_PMOE_WIDE_COLS == 0,
                           "wide pmoe column group must divide narrow pmoe column group");
-            constexpr int kMaxWideParts = std::min(8, x3::XW_PMOE_MAX_PARTS);
+            const int dev_sms = num_sms();
+            const int w64_min_tokens = x3::xw_pmoe_wide_min_tokens(m.cols, N, dev_sms);
             bool can_wide = true, can_wide128 = true;
             for (size_t c = 0; c < ncodecs; ++c) {
                 can_wide = can_wide && rb.codec_at(c)->pmoe_wide != nullptr;
@@ -949,6 +952,7 @@ private:
             };
             auto plan_wide = [&](int pass_n, bool enabled) -> PassTier {
                 if (!enabled) return {pass_n, x3::XW_PMOE_WIDE_COLS, 0, A, nullptr};
+                const int max_wide_parts = x3::xw_pmoe_max_wide_parts(dev_sms, pass_n, WN, x3::XW_PMOE_MAX_PARTS);
                 const size_t part_a_b = size_t(pass_n) * size_t(m.cols) * sizeof(half);
                 const size_t part_p_b = size_t(kp) * size_t(pass_n) * size_t(rows) * sizeof(float);
                 const bool need_p = (kp > 1);
@@ -956,7 +960,7 @@ private:
                     if (!ap || (need_p && !pp)) return 0;
                     const size_t by_a = ac / part_a_b;
                     const size_t fit = need_p ? std::min(by_a, pc / part_p_b) : by_a;
-                    return int(std::min<size_t>(fit, size_t(kMaxWideParts)));
+                    return int(std::min<size_t>(fit, size_t(max_wide_parts)));
                 };
                 const int cap_pm = fit_parts(A, sc.pm_a_cap, P, sc.pm_p_cap);
                 const int cap_moe = on_stream.captured ? 0 : fit_parts(sc.moe_a, sc.moe_a_cap, sc.moe_p, sc.moe_p_cap);
@@ -969,6 +973,17 @@ private:
                 plan_wide(WN, can_wide),
                 plan_wide(WN128, can_wide128),
             };
+
+            std::vector<uint8_t> codec_mixable(ncodecs, 0);
+            bool any_mixable = false;
+            if (rb.bank.padded && ncodecs > 1) {
+                for (size_t c = 0; c < ncodecs; ++c) {
+                    const auto* cd = rb.codec_at(c);
+                    codec_mixable[c] = x3::xw_pmoe_is_mixable_mul1(cd->id, cd->words) ? 1 : 0;
+                    any_mixable = any_mixable || (codec_mixable[c] != 0);
+                }
+            }
+            const int mix_bucket = int(ncodecs);
 
             auto& lists = sc.pm_lists;
             auto& list_codec = sc.pm_list_codec;
@@ -1014,7 +1029,7 @@ private:
                         const int nv = std::min(WN128, rem);
                         push_part(p, e, t0, nv, 2);
                         t0 += nv;
-                    } else if (tiers[1].lim > 0 && rem > 2 * N) {
+                    } else if (tiers[1].lim > 0 && rem >= w64_min_tokens) {
                         const int nv = std::min(WN, rem);
                         push_part(p, e, t0, nv, 1);
                         ++sc.pm_w64_cnt[size_t(p.codec_idx)];
@@ -1044,6 +1059,17 @@ private:
                             push_part(p, tp.e, tp.t0 + off, std::min(N, tp.rem - off), 0);
                     }
                 }
+            }
+            if (any_mixable) {
+                const x3::XwPmoeTierSpec tier_specs[3] = {
+                    {tiers[0].n, tiers[0].col_blk, tiers[0].lim, tiers[0].a, tiers[0].p},
+                    {tiers[1].n, tiers[1].col_blk, tiers[1].lim, tiers[1].a, tiers[1].p},
+                    {tiers[2].n, tiers[2].col_blk, tiers[2].lim, tiers[2].a, tiers[2].p},
+                };
+                x3::xw_pmoe_coalesce_mixed_lists(
+                    lists, list_codec, codec_mixable, mix_bucket, tier_specs, rows, m.cols, kp,
+                    +[](void* p) { return static_cast<half*>(p); },
+                    +[](void* p) { return static_cast<float*>(p); });
             }
             if (lists.empty()) return true;
             const size_t list_bytes = lists.size() * sizeof(x3::XwPmoeList);
@@ -1100,11 +1126,19 @@ private:
             if (rb.bank.padded && layouts_known) x3::x3_slot_check(dl, int(lists.size()), rb.bank, s);
             // the lists share the A / P scratch: launches in stream order, each list's outputs written before the next
             for (size_t i = 0; i < lists.size(); ++i) {
-                const auto* codec = rb.codec_at(size_t(list_codec[i]));
-                const auto fn = (lists[i].n == WN128) ? codec->pmoe_wide128
-                              : (lists[i].n == WN)    ? codec->pmoe_wide
-                                                      : codec->pmoe;
-                fn(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
+                const int ci = list_codec[i];
+                if (ci == mix_bucket) {
+                    const auto fn = (lists[i].n == WN128) ? &x3::x3_mul1_mix_pmoe_wide128
+                                  : (lists[i].n == WN)    ? &x3::x3_mul1_mix_pmoe_wide
+                                                          : &x3::x3_mul1_mix_pmoe;
+                    fn(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
+                } else {
+                    const auto* codec = rb.codec_at(size_t(ci));
+                    const auto fn = (lists[i].n == WN128) ? codec->pmoe_wide128
+                                  : (lists[i].n == WN)    ? codec->pmoe_wide
+                                                          : codec->pmoe;
+                    fn(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
+                }
             }
             return true;
         }

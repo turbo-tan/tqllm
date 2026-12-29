@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace tqllm::fitq {
 
@@ -100,19 +101,22 @@ constexpr int v2_split_k(int cols, int rows, int tokens) {
 }
 
 // Pure decode split-K planner for routed experts (flat & dedup).
-// Large-K short-N projections (cols >= 4096, rows <= 2048, e.g. down 1536x7168) always use splits = 2
-// so 32-row 4-K-warp dot_dedup saturates SMs without 128-row wave-tail stalls across K = 1..22+.
+// Large-K short-N projections (cols >= 4096, rows <= 2048, e.g. down 1536x7168) use splits = 4 so the
+// 128-row 4-CTA/SM dedup kernel saturates SMs across both partial-VRAM (a = 4..20) and full-VRAM verify.
 constexpr int v2_decode_splits(int rows, int cols, int assignments, int projections) noexcept {
-    if (cols >= 4096 && rows <= 2048) return 2;
+    if (cols >= 4096 && rows <= 2048) return 4;
     return (cols >= 1024 && int64_t(assignments) * ((rows + 31) / 32) * projections <= 512) ? 2 : 1;
 }
 
 // Monotonic flat/dedup decode extra-workspace upper bound over 1..assignments.
 constexpr size_t v2_expert_flat_extra_bytes(int rows, int cols, int64_t assignments, int projections) noexcept {
-    if (rows <= 0 || cols <= 0 || assignments <= 0 || projections <= 0) return 0;
+    if (rows <= 0 || cols <= 0 || assignments <= 0 || projections <= 0 ||
+        assignments > std::numeric_limits<int>::max()) return 0;
     const int64_t per = int64_t((rows + 31) / 32) * projections;
-    int64_t worst = (cols >= 4096 && rows <= 2048) ? (2 * assignments) : assignments;
-    if (cols >= 1024 && per > 0) {
+    int64_t worst = assignments;
+    if (cols >= 4096 && rows <= 2048) {
+        worst = 4 * assignments;
+    } else if (cols >= 1024 && per > 0) {
         const int64_t max_split2 = std::min<int64_t>(assignments, 512 / per);
         worst = std::max(worst, 2 * max_split2);
     }
@@ -125,13 +129,12 @@ struct V2MmaPlan {
     int splits = 1;
 };
 
-constexpr V2MmaPlan plan_v2_dense_mma(int rows, int cols, int n) {
+constexpr V2MmaPlan plan_v2_dense_mma(int rows, int cols, int n, bool plain8 = false) {
     V2MmaPlan p{};
     if (rows <= 0 || cols <= 0 || n <= 0) return p;
     p.tile = prefill_tile(n);
-    const int max_cap = n <= 8 ? 8 : kV2PrefillMaxCap;
-    p.cap = n < max_cap ? n : max_cap;
-    p.splits = v2_split_k(cols, rows, n);
+    p.cap = n < kV2PrefillMaxCap ? n : kV2PrefillMaxCap;
+    p.splits = plain8 ? 1 : v2_split_k(cols, rows, n);
     return p;
 }
 
@@ -148,6 +151,8 @@ constexpr bool v2_use_dense_wide128(int tokens, bool has_ampere_mma) noexcept {
 // Per-slot hybrid wide128/narrow32 tile split for grouped prefill (sm_80+ Ampere+):
 // full 128-col chunks and tails > 64 go to wide128 (>= 3x weight reuse), while small slots
 // or tails in [1, 64] go to 1 or 2 narrow32 tiles (4 CTAs/SM). Note: wide + narrow <= ceil(count / 32).
+constexpr size_t kV2GroupedCountsBytes = 32u;
+
 struct V2GroupedTileSplit {
     int64_t wide = 0;
     int64_t narrow = 0;
@@ -219,9 +224,9 @@ constexpr V2GroupedMode v2_plan_grouped_mode(const V2GroupedTileStats & st, int 
 }
 
 constexpr size_t v2_exact_workspace_bytes(int rows, int cols, int n, bool has_shared_act,
-                                          uint32_t layout = (7u << 8)) {
+                                          uint32_t layout = (7u << 8), bool plain8 = false) {
     if (rows <= 0 || cols <= 0 || n <= 0) return 0;
-    const auto p = plan_v2_dense_mma(rows, cols, n);
+    const auto p = plan_v2_dense_mma(rows, cols, n, plain8);
     const size_t act_b = has_shared_act ? 0 : fitq2_act_buf_bytes(cols, p.cap);
     const size_t acc_b = v2_plan_uses_fused(p, layout)
         ? 0
@@ -233,10 +238,10 @@ constexpr size_t v2_exact_workspace_bytes(int rows, int cols, int n, bool has_sh
 // Monotonic upper bound over 1..n tokens so a caller reserving once for max_tokens
 // never under-allocates when v2_split_k() jumps at tokens <= 8.
 constexpr size_t v2_dense_workspace_bytes(int rows, int cols, int n, bool has_shared_act,
-                                          uint32_t layout = (7u << 8)) {
-    const size_t own = v2_exact_workspace_bytes(rows, cols, n, has_shared_act, layout);
+                                          uint32_t layout = (7u << 8), bool plain8 = false) {
+    const size_t own = v2_exact_workspace_bytes(rows, cols, n, has_shared_act, layout, plain8);
     if (n <= 8) return own;
-    const size_t at8 = v2_exact_workspace_bytes(rows, cols, 8, has_shared_act, layout);
+    const size_t at8 = v2_exact_workspace_bytes(rows, cols, 8, has_shared_act, layout, plain8);
     return own > at8 ? own : at8;
 }
 

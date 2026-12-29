@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -476,7 +477,7 @@ void HostTierCpuExec::f16_to_f32(const uint16_t * src, float * dst, size_t count
     for (size_t i = 0; i < count; ++i) dst[i] = fp16_bits_to_f32(src[i]);
 }
 
-HostTierCpuExec::HostTierCpuExec(int hidden, int ff, int threads)
+HostTierCpuExec::HostTierCpuExec(int hidden, int ff, int threads, int pin_offset)
     : H_(hidden), F_(ff), threads_(std::clamp(threads, 1, kMaxPoolThreads)) {
     if (H_ <= 0 || F_ <= 0 || (H_ % 32) != 0 || (F_ % 32) != 0)
         throw std::invalid_argument("HostTierCpuExec: invalid hidden/ff shape");
@@ -486,6 +487,15 @@ HostTierCpuExec::HostTierCpuExec(int hidden, int ff, int threads)
         auto order = discover_cpu_pin_order(phys_count, &core_of_cpu);
         if (int(order.size()) >= threads_) {
             pin_cpus_ = std::move(order);
+            // Rotate the first `threads_` physical cores by `pin_offset` so multi-GPU local ranks
+            // running capped pipelined CPU lanes (`max_threads = threads_ / local_ranks`) occupy
+            // disjoint physical cores instead of colliding on `pin_cpus_[0..cap-1]`.
+            if (pin_offset > 0) {
+                const int shift = pin_offset % threads_;
+                if (shift > 0) {
+                    std::rotate(pin_cpus_.begin(), pin_cpus_.begin() + shift, pin_cpus_.begin() + threads_);
+                }
+            }
             if (!core_of_cpu.empty()) {
                 worker_core_cpu_.assign(core_of_cpu.size(), 0u);
                 const std::pair<int, int> caller_core =
@@ -630,9 +640,25 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
     // steady-state cold-RAM bandwidth and multi-expert parallel efficiency rather than L3-hot single-expert latency.
     const size_t min_ring = (total_b >= (size_t(1) << 20)) ? (size_t(160) << 20) : (size_t(4) * total_b);
     constexpr int kCalNe = 2;
-    // Padded slots: ring experts 2i and 2i + 1 have the widths of representative expert i, so one run measures one width pair.
-    const int n_ring = desc.widths.any() ? kCalNe * HostTierCpuWidths::kCount
-                                         : std::clamp(int((min_ring + total_b - 1) / total_b), 4, 24);
+    const bool sized_f2 = desc.compact_sized && ru.kind == ProjKind::Fitq2 && rd.kind == ProjKind::Fitq2;
+    std::array<SizedSlots::Size, HostTierCpuWidths::kCount> rep_f2{};
+    if (sized_f2) {
+        const auto & ss = *desc.compact_sized;
+        const int ne_ss = ss.experts_count();
+        std::vector<int> ord(static_cast<size_t>(ne_ss));
+        std::iota(ord.begin(), ord.end(), 0);
+        std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+            return SizedSlots::total(ss.of(a)) < SizedSlots::total(ss.of(b));
+        });
+        for (int i = 0; i < HostTierCpuWidths::kCount; ++i) {
+            const int idx = int((int64_t(2 * i + 1) * int64_t(ne_ss)) / int64_t(2 * HostTierCpuWidths::kCount));
+            rep_f2[size_t(i)] = ss.of(ord[size_t(std::clamp(idx, 0, ne_ss - 1))]);
+        }
+    }
+    const bool rep_pairs = desc.widths.any() || sized_f2;
+    // Padded slots: ring experts 2i and 2i + 1 have the widths/codes of representative expert i, so one run measures one pair.
+    const int n_ring = rep_pairs ? kCalNe * HostTierCpuWidths::kCount
+                                 : std::clamp(int((min_ring + total_b - 1) / total_b), 4, 24);
     std::vector<char> ring(size_t(n_ring) * total_b, 0);
     // Touch every 4 KiB page so OS allocates distinct physical pages instead of sharing the zero page,
     // while keeping values valid and denormal/NaN-free across all formats (MXFP4 E8M0=127 -> 0.5f normal).
@@ -648,7 +674,10 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
             const size_t ab = desc.piece[size_t(2 * p + 1)];
             if (rps[p].kind == ProjKind::Fitq2 && wb > 0) {
                 const int rows_p = (p == 2 ? H_ : F), cols_p = (p == 2 ? F : H_);
-                cpu::fitq2_seed_cal_slot(ring.data() + off, wb, rows_p, cols_p, e * 3 + p);
+                const size_t seed_b = (sized_f2 && rep_f2[size_t(e / kCalNe)][size_t(p)] > 0)
+                                          ? std::min(wb, size_t(rep_f2[size_t(e / kCalNe)][size_t(p)]))
+                                          : wb;
+                cpu::fitq2_seed_cal_slot(ring.data() + off, seed_b, rows_p, cols_p, e * 3 + p);
             } else if (rps[p].kind == ProjKind::KQuant && rps[p].type == cpu::kMxfp4Split && ab > 0) {
                 if (desc.down_col_major && desc.activation == HostTierMoeAct::ClampedReluSqr) {
                     if (p == 1) {
@@ -728,6 +757,8 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
             x[size_t(t) * size_t(H_) + size_t(i)] = (v == 0.0f) ? 0.001f : v;
         }
     }
+    HostTierCpuLayerDesc cal_desc = desc;
+    cal_desc.compact_sized = nullptr;  // ring uses uniform piece[] offsets; fitq2_seed_cal_slot wrote exact hdr.slot_bytes
     std::vector<uint16_t> y(size_t(kCalNe * m_hi) * size_t(H_), 0);
     const ScopedCallerPin pin(this);
     int cursor = 0;
@@ -740,10 +771,10 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
                 const char * blk = ring.data() + size_t(eid) * total_b;
                 for (int t = 0; t < m; ++t) asgs[row] = {t, row, eid, blk}, ++row;
             }
-            run_impl(desc, x.data(), m, asgs, row, y.data());
+            run_impl(cal_desc, x.data(), m, asgs, row, y.data());
         };
         for (int w = 0; w < 8; ++w) run_one();  // warm up CPU frequency, thread placement, and caches
-        if (desc.widths.any()) {  // the median run of every width pair, then their mean
+        if (rep_pairs) {  // the median run of every representative pair, then their mean
             constexpr int kReps = 3, kPairs = HostTierCpuWidths::kCount;
             double pair_ms[kPairs][kReps];
             cursor = 0;
@@ -1105,17 +1136,32 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                              [](const Group & a, const Group & b) { return a.nt > b.nt; });
         }
     }
+    auto proj_slice = [&](int expert_id, int p, size_t & off_out, size_t & bytes_out) {
+        const size_t def_off = (p == 0) ? off_g_w : (p == 1 ? off_u_w : off_d_w);
+        sized_slot_compact_plane(desc.compact_sized.get(), expert_id, p, def_off,
+                                 desc.piece[size_t(2 * p)], off_out, bytes_out);
+    };
     int total_flat = 0;
     for (int g = 0; g < ne; ++g) {
         auto & grp = groups[size_t(g)];
         grp.off = total_flat;
         total_flat += grp.nt;
-        if (rg.kind == ProjKind::X3 && !cpu::x3_body_parse(grp.block + off_g_w, desc.piece[0], F, H_, grp.x3_g))
-            throw std::runtime_error("HostTierCpuExec: invalid X3 gate block");
-        if (ru.kind == ProjKind::X3 && !cpu::x3_body_parse(grp.block + off_u_w, desc.piece[2], F, H_, grp.x3_u))
-            throw std::runtime_error("HostTierCpuExec: invalid X3 up block");
-        if (rd.kind == ProjKind::X3 && !cpu::x3_body_parse(grp.block + off_d_w, desc.piece[4], H_, F, grp.x3_d))
-            throw std::runtime_error("HostTierCpuExec: invalid X3 down block");
+        size_t og = 0, bg = 0, ou = 0, bu = 0, od = 0, bd = 0;
+        if (rg.kind == ProjKind::X3) {
+            proj_slice(grp.expert_id, 0, og, bg);
+            if (!cpu::x3_body_parse(grp.block + og, bg, F, H_, grp.x3_g))
+                throw std::runtime_error("HostTierCpuExec: invalid X3 gate block");
+        }
+        if (ru.kind == ProjKind::X3) {
+            proj_slice(grp.expert_id, 1, ou, bu);
+            if (!cpu::x3_body_parse(grp.block + ou, bu, F, H_, grp.x3_u))
+                throw std::runtime_error("HostTierCpuExec: invalid X3 up block");
+        }
+        if (rd.kind == ProjKind::X3) {
+            proj_slice(grp.expert_id, 2, od, bd);
+            if (!cpu::x3_body_parse(grp.block + od, bd, H_, F, grp.x3_d))
+                throw std::runtime_error("HostTierCpuExec: invalid X3 down block");
+        }
     }
 
     using SClock = std::chrono::steady_clock;
@@ -1131,9 +1177,13 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         std::vector<cpu::Fitq2ExpertGroup> f2_groups(static_cast<size_t>(ne));
         for (int g = 0; g < ne; ++g) {
             const auto & grp = groups[size_t(g)];
+            size_t og = 0, bg = 0, ou = 0, bu = 0, od = 0, bd = 0;
+            if (has_g) proj_slice(grp.expert_id, 0, og, bg);
+            proj_slice(grp.expert_id, 1, ou, bu);
+            proj_slice(grp.expert_id, 2, od, bd);
             f2_groups[size_t(g)] = {
-                has_g ? (grp.block + off_g_w) : nullptr, has_g ? desc.piece[0] : 0u,
-                grp.block + off_u_w, desc.piece[2], grp.block + off_d_w, desc.piece[4],
+                has_g ? (grp.block + og) : nullptr, has_g ? bg : 0u,
+                grp.block + ou, bu, grp.block + od, bd,
                 grp.tok, grp.out_row, grp.nt, grp.off};
         }
         const cpu::Fitq2Act128Fn act_fn = has_g
@@ -1249,7 +1299,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                             xp[k] = xh_loc[k];
                             yp[k] = dst_base + size_t(k0 + k) * size_t(chunk_rows);
                         }
-                        cpu::x3_matmul_kslice(wv, xp, m, sub0, sub1, yp, /*accumulate=*/sub0 > 0, nt_lo, nt_hi);
+                        cpu::x3_matmul_kslice(wv, xp, m, sub0, sub1, yp, /*accumulate=*/sub0 > 0, nt_lo, nt_hi,
+                                              /*stream_once=*/nt <= kSubM);
                     }
                 }
             };
@@ -1303,7 +1354,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                             xp[k] = tl_dn_pack.data() + size_t(k0 + k) * size_t(F) + size_t(sub0) * 16u;
                             yp[k] = tl_dn.data() + size_t(k0 + k) * size_t(H_);
                         }
-                        cpu::x3_matmul_kslice(grp.x3_d, xp, m, sub0, sub1, yp, /*accumulate=*/sub0 > 0);
+                        cpu::x3_matmul_kslice(grp.x3_d, xp, m, sub0, sub1, yp, /*accumulate=*/sub0 > 0,
+                                              0, -1, /*stream_once=*/nt <= kSubM);
                     }
                 }
                 for (int k = 0; k < nt; ++k) {
@@ -1328,26 +1380,27 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         for (int p_begin = 0; p_begin < par_ne;) {
             int p_end = p_begin;
             int batch_flat = 0;
-            int min_nt = kMaxTokens + 1, max_nt = 0;
+            int batch_nts[kKsliceBatchFlat];
             while (p_end < par_ne &&
                    (batch_flat == 0 || batch_flat + groups[size_t(par_idx[size_t(p_end)])].nt <= kKsliceBatchFlat)) {
                 loc_offs[size_t(p_end)] = batch_flat;
                 const int nt = groups[size_t(par_idx[size_t(p_end)])].nt;
+                batch_nts[p_end - p_begin] = nt;
                 batch_flat += nt;
-                min_nt = std::min(min_nt, nt);
-                max_nt = std::max(max_nt, nt);
                 ++p_end;
             }
             const int b_ne = p_end - p_begin;
-            const bool hetero = (b_ne > 1 && max_nt > min_nt);
+            // `groups` is sorted descending by nt and `par_idx` preserves that order.
+            const bool hetero = (b_ne > 1 && batch_nts[0] != batch_nts[b_ne - 1]);
 
             // For tall/narrow 3-matrix SwiGLU projections (H >= F, e.g. 5120x2304), K-slice already exposes
             // 2 * b_ne full-width contiguous gate/up streams with 1x H128 input packing and avoids N-band's
             // strided row skips and redundant per-band input packing. Keep N-band for wide projections
-            // (H < F, e.g. 2-matrix 1536x7168) where F dominates and K-slice reduction traffic is large.
-            const int n_chunks = (has_gate_k && H_ >= F)
-                                     ? 0
-                                     : host_tier_x3_nband_chunks(f_blks, b_ne, eff_threads, hetero);
+            // (H < F, e.g. 2-matrix 1536x7168) where F dominates and K-slice reduction traffic is large,
+            // using uneven token-weighted LPT N-bands (min 3 blocks/band, 1.5% band overhead vs 4.5% K-slice)
+            // so odd ne and heterogeneous verify batches fill all cores cleanly without tiny-band explosion.
+            const bool use_nband = !(has_gate_k && H_ >= F) && eff_threads > 1 &&
+                                   int64_t(b_ne) * int64_t(f_blks / 3) >= int64_t(eff_threads);
 
             const size_t dn_pack_need = size_t(batch_flat) * size_t(F);  // H128(act * suh) [batch_flat][F]
             const size_t xsum_dn_need = size_t(batch_flat) * size_t(f_blks);
@@ -1355,20 +1408,18 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             if (x3_xsum_dn_.size() < xsum_dn_need) x3_xsum_dn_.resize(xsum_dn_need);
 
             const auto t_s1 = do_prof ? SClock::now() : SClock::time_point{};
-            if (n_chunks > 0) {
-                // Fused Stage 1+2 over disjoint N-band chunks (ceil chunks first for LPT tail balance):
-                // zero K-slice reduction buffer, zero Stage 2 barrier.
-                const int q_blks = f_blks / n_chunks;
-                const int rem_blks = f_blks % n_chunks;
-                dispatch_stage(b_ne * n_chunks, [&](int item) {
-                    const int pi = p_begin + item / n_chunks;
-                    const int ci = item % n_chunks;
+            if (use_nband) {
+                const auto nb_plan =
+                    host_tier_x3_plan_kslices(f_blks, 3, batch_nts, b_ne, eff_threads, kMaxKslice, /*slice_overhead=*/0.015);
+                // Fused Stage 1+2 over disjoint LPT N-band chunks: zero K-slice reduction buffer, zero Stage 2 barrier,
+                // and 0-ULP bit-identical to any N-band partition because each 128-row output band runs the full K-loop.
+                dispatch_stage(int(nb_plan.tasks.size()), [&](int item) {
+                    const auto & tk = nb_plan.tasks[size_t(item)];
+                    const int pi = p_begin + tk.mat;
                     const auto & grp = groups[size_t(par_idx[size_t(pi)])];
                     const int loc_off = loc_offs[size_t(pi)];
-                    const int b_lo = ci * q_blks + std::min(ci, rem_blks);
-                    const int b_hi = b_lo + q_blks + (ci < rem_blks ? 1 : 0);
                     run_x3_gu_band(
-                        grp, b_lo, b_hi,
+                        grp, tk.u0, tk.u1,
                         [&](int k, int b) {
                             return x3_down_pack_.data() + size_t(loc_off + k) * size_t(F) + size_t(b) * 128u;
                         },
@@ -1380,8 +1431,7 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             } else {
                 int gu_nts[2 * kKsliceBatchFlat];
                 for (int ei = 0; ei < b_ne; ++ei) {
-                    const int nt = groups[size_t(par_idx[size_t(p_begin + ei)])].nt;
-                    for (int sp = 0; sp < n_gu; ++sp) gu_nts[ei * n_gu + sp] = nt;
+                    for (int sp = 0; sp < n_gu; ++sp) gu_nts[ei * n_gu + sp] = batch_nts[ei];
                 }
                 const auto gu_plan =
                     host_tier_x3_plan_kslices(h_blks, 1, gu_nts, b_ne * n_gu, eff_threads, kMaxKslice);
@@ -1479,10 +1529,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                 for (int fb = 0; fb < f_blks; ++fb) xs += xb[fb];
                 dn_xsum[idx] = xs;
             }
-            int dn_nts[kKsliceBatchFlat];
-            for (int ei = 0; ei < b_ne; ++ei) dn_nts[ei] = groups[size_t(par_idx[size_t(p_begin + ei)])].nt;
             const auto dn_plan = host_tier_x3_plan_kslices(
-                tiles_k_dn, std::min(4, tiles_k_dn), dn_nts, b_ne, eff_threads, kMaxKslice);
+                tiles_k_dn, std::min(4, tiles_k_dn), batch_nts, b_ne, eff_threads, kMaxKslice);
             // Pad row stride by 16 floats (64 B) so H=5120 (20 KiB = 5 * 4 KiB) avoids 4 KiB L1d set conflicts.
             const size_t acc_dn_stride = size_t(H_) + 16u;
             const size_t acc_dn_need = dn_plan.total_acc_slots * acc_dn_stride;

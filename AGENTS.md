@@ -190,6 +190,9 @@ the NOTICE or presents tqLLM's work as its own is declined: no merge, no listing
     switch. Every environment variable that remains is registered in `config/flags.yaml` (`kind: user`, `debug` or
     `retired`; `tools/gen_flags.py` regenerates `docs/FLAGS.md` and `src/core/flags_gen.hpp`), diagnostics go behind
     `TQLLM_DEBUG=<key>` (`config/debug_keys.yaml`), and a removed name moves to `config/flags_removed.yaml`.
+    Never use bare `std::getenv(...) != nullptr` for boolean switches (`FOO=0` must return `false`, and `FOO=""` must
+    preserve the default); use `tqllm::env_bool` / `tqllm::env_int` (`src/core/env_flags.hpp`) for environment lookups,
+    or `tqllm::parse_env_bool` / `tqllm::parse_env_int` in pure headers (rule 17) that must not call `std::getenv`.
 17. A bug gets a unit test that fails on the old code and passes on the new one, next to the closest existing test.
     Put the decision in a pure function (as `decode_rules.hpp`, `prefill_plan.hpp`) so a CPU test can reach it. A test
     that fails only sometimes is a bug, not a pass.
@@ -205,6 +208,14 @@ the NOTICE or presents tqLLM's work as its own is declined: no merge, no listing
     - A shared part has a small interface: the model passes its shapes and hooks in, and the part names no model. When it
       would need a switch per model, the models do not share it; share the smaller piece that is really equal.
     - Attention kernels stay separate per K/V layout. No part is widened for a user that does not exist yet.
+20. **Small, single-purpose pull requests.** Keep each pull request to one logical change (target <= ~400 net LOC and
+    <= ~6 production files). Split pure helper extraction or refactors from behavior changes; a new shared runtime part
+    still follows "Changing a shared part" below (move its first two users, or move one and name the second, in the same
+    or directly following PR). Keep source files under 1,950 lines (headroom below the 2,000-line lint cap in
+    `tools/check_tree.py`). Run an independent adversarial diff review before pushing.
+21. **C++ and CUDA safety invariants.** Keep zero process-global mutable static state across `Engine` instances or
+    `--np > 1` slots. Use RAII or transactional wrappers for GPU handles and scratch allocations. Never allocate device
+    memory or synchronize the host inside CUDA graph capture, and use checked or saturating arithmetic on memory plans.
 
 ### Changing a shared part
 
@@ -268,11 +279,16 @@ fails on every skip that `tools/gate_skips.txt` does not name with a reason. A n
   a record line with the counts. Copy the skipped names into the pull request.
 - **Exactness**: `tools/rc_gate.py --old OLD/tqserve --new NEW/tqserve ...` sends the same greedy prompts to both builds;
   the new text must equal the old byte for byte (compare md5 of the replies), and `--np-check N` checks that each of N
-  concurrent answers equals its `--np 1` answer. A change that is not meant to be exact says so and shows KLD and a
-  task score instead.
+  concurrent answers equals its `--np 1` answer. Pass `--exact strict` on arms whose engine has an exact path so a
+  memory-forced lossy fallback, default-on SM12x MXFP8 prefill, or stray approximation env var fails fast instead of
+  warning silently. Add `--thinking`, `--sampling`, `--tools-check`, or repeatable `--long-prompt` (each checked
+  individually against `--max-long-loss`) when touching reasoning, sampling, drafter/MTP, tool parsing, or long-context
+  paths. A change that is not meant to be exact says so and shows KLD and a task score instead.
 - **Coherence**: `tools/coherence_gate.py build/tqserve MATRIX` (rows as in `tools/coherence_matrix.example.txt`):
   known answers, an 8.6K-token needle and four questions at once, per (model file, GPU class). Required for every
-  supported pair (rule 14).
+  supported pair (rule 14). Add `--suite full` (or individual `--thinking` / `--sampling` / `--tools` / `--deep`, or a
+  4th matrix column such as `full,-sampling_seed` where repeat-seed parity is not guaranteed) before releases, for new
+  model/GPU support, and on changes touching reasoning, sampling, tool calls, QSA, or long context.
 - **Build budget**: `tools/check_build_budget.py --build-dir build` after a build; `--archs 86 70 120 --build-root DIR`
   when adding kernels (rule 12).
 - **Kernel changes**: `tools/kernel_diff.py` compares the machine code of two builds per architecture: a refactoring of
@@ -306,12 +322,11 @@ reference, a serve smoke test.
 What the code does not do yet ([details](docs/ARCHITECTURE.md#not-shared-yet)). Do not copy these; a pull request that fixes
 one removes it here.
 
-- `tests/layering_allowlist.txt` has 2 rows: `src/core/gguf_mapped.cpp` includes `dequant.hpp` (against rule 1), and the
-  Qwen3.5 engine includes `qwen2_kernels.cuh` for four small kernels (against rule 2). No component includes a model
-  header. The list may only shrink: the test fails on a new violation and on a row that no longer applies.
+- `tests/layering_allowlist.txt` is empty since 3.9: no model includes another model, no component includes a model
+  header. Keep it empty: the test fails on every new violation.
 - Rule 4: only qwen35, glm5next, ds41 and nemochonk hold a `KvStore`. Rule 5: qwen4exp picks its dense projection kernels
   itself (`fn_checkpoint.hpp`). Rule 6: Inkling-2 and qwen35moe keep their experts without `MixedExpertCache`.
-- ds41, nemochonk and qwen35 each have their own radix top-K.
+- qwen35 keeps its own radix top-K selector; ds41 and nemochonk share `src/core/radix_topk.cuh`.
 - A new virtual in `src/engine/engine.hpp` also needs a decision in `LockstepEngine` (`src/engine/lockstep.hpp`);
   otherwise a layer split silently gets the default.
 

@@ -78,14 +78,14 @@ void Ds41Cuda::finish_prefill_cancel(bool broadcast) {
 }
 
 bool Ds41Cuda::dequant_once(const Mat &w) {
-    if (!w.fmt) return false;
+    if (!w.fmt || w.fmt->has_a8()) return false;
     w.fmt->dequant_h(w, dequant_half, s());
     dequant_owner = w.p;
     return true;
 }
 
 Ds41DenseI8Path Ds41Cuda::dense_i8_path(const Mat &w) const noexcept {
-    if (!w.fmt || !w.p) return Ds41DenseI8Path::None;
+    if (!w.fmt || !w.p || w.fmt->has_a8()) return Ds41DenseI8Path::None;
     const bool is_quant = (w.type != GGML_F32 && w.type != GGML_F16 && w.type != GGML_BF16);
     return ds41_dense_i8_path(w.rows, w.cols, is_quant, w.fmt->dequant_rows_h_align(), w.fmt->has_dequant_i8());
 }
@@ -200,8 +200,15 @@ bool Ds41Cuda::project_i8_on_the_fly(const Mat &w, const float *input_f32, const
     return project_i8_prequant(w, {i8_gemm->w8(), i8_sw}, input_f32, input_h, output, n, pre_x8, pre_sx);
 }
 
-void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized) {
+void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized,
+                                    const A8Act *shared_a8) {
     if (n <= 0) return;
+    if (w.fmt && w.fmt->has_a8()) {
+        const size_t need_ws = w.fmt->a8_workspace_bytes(w, n, shared_a8 != nullptr);
+        w.fmt->project_a8(w, input, output, A8OutMode::F32, n, s(),
+                          a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need_ws, s()), shared_a8);
+        return;
+    }
     const float one = 1.f, zero = 0.f;
     cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
     if (!w.fmt) {
@@ -262,7 +269,7 @@ void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *out
 
 void Ds41Cuda::project_with_half_in(const Mat &w, const float *input_f32, const __half *input_h, float *output, int n) {
     if (n <= 0) return;
-    if (!w.fmt || !input_h) {
+    if (!w.fmt || !input_h || w.fmt->has_a8()) {
         project(w, input_f32, output, n);
         return;
     }
@@ -309,11 +316,15 @@ void Ds41Cuda::project_with_half_weights(const Mat &w, const __half *w_h, const 
         throw std::runtime_error("deepseek41: projection GEMM failed with status " + std::to_string(status));
 }
 
-void Ds41Cuda::project(const Mat &w, const float *input, float *output, int n) {
-    project_with_dequant(w, input, output, n, false);
+void Ds41Cuda::project(const Mat &w, const float *input, float *output, int n, const A8Act *shared_a8) {
+    project_with_dequant(w, input, output, n, false, shared_a8);
 }
 
 void Ds41Cuda::project_half(const Mat &w, const float *input_f32, const __half *input_h, float *output) {
+    if (w.fmt && w.fmt->has_a8()) {
+        project(w, input_f32, output, 1);
+        return;
+    }
     if (w.fmt && size_t(w.cols) > input_half_elems)
         throw std::runtime_error("deepseek41: projection width exceeds input_half buffer");
     if (w.fmt && input_h && 1 <= w.fmt->max_matvec_cols()) {
@@ -325,11 +336,12 @@ void Ds41Cuda::project_half(const Mat &w, const float *input_f32, const __half *
 
 void Ds41Cuda::project_pair_half(const Mat &a, const Mat &b, const float *input_f32, const __half *input_h,
                                  float *out_a, float *out_b) {
-    if (a.fmt && size_t(a.cols) > input_half_elems)
+    if (a.fmt && !a.fmt->has_a8() && size_t(a.cols) > input_half_elems)
         throw std::runtime_error("deepseek41: projection width exceeds input_half buffer");
-    if (b.fmt && size_t(b.cols) > input_half_elems)
+    if (b.fmt && !b.fmt->has_a8() && size_t(b.cols) > input_half_elems)
         throw std::runtime_error("deepseek41: projection width exceeds input_half buffer");
-    if (a.fmt && a.fmt == b.fmt && a.cols == b.cols && input_h && 1 <= a.fmt->max_matvec_cols() &&
+    if (a.fmt && !a.fmt->has_a8() && a.fmt == b.fmt && a.cols == b.cols && input_h &&
+        1 <= a.fmt->max_matvec_cols() &&
         a.fmt->pair_matvec_f32(a, b, input_h, out_a, out_b, 1, s())) {
         return;
     }
@@ -388,7 +400,8 @@ void Ds41Cuda::compress_into(const Ds41Layer &w, int layer, const float *freq, i
     if (ratio == 2) {
         if (n == 1 && x_in_h) {
             project_pair_half(w.compressor.mat, w.compressor_gate.mat, x_in, x_in_h, vals, gates);
-        } else if (x_in_h && w.compressor.mat.fmt && w.compressor.mat.fmt == w.compressor_gate.mat.fmt &&
+        } else if (x_in_h && w.compressor.mat.fmt && !w.compressor.mat.fmt->has_a8() &&
+                   w.compressor.mat.fmt == w.compressor_gate.mat.fmt &&
                    w.compressor.mat.cols == w.compressor_gate.mat.cols &&
                    n <= w.compressor.mat.fmt->max_matvec_cols() &&
                    w.compressor.mat.fmt->pair_matvec_f32(w.compressor.mat, w.compressor_gate.mat,
@@ -426,7 +439,8 @@ void Ds41Cuda::compress_into(const Ds41Layer &w, int layer, const float *freq, i
         else project(w.compressor.mat, x_in, lat, n);
     }
     if (!count) return;
-    const bool ik_half = count >= 1 && w.ik.mat.fmt && count <= w.ik.mat.fmt->max_matvec_cols() &&
+    const bool ik_half = count >= 1 && w.ik.mat.fmt && !w.ik.mat.fmt->has_a8() &&
+                         count <= w.ik.mat.fmt->max_matvec_cols() &&
                          size_t(count) * size_t(D) <= input_half_elems;
     common::rmsnorm(lat, w.compressor_norm, lat, ik_half ? input_half : nullptr, D, cfg.rms_eps, s(), count);
     if (ik_half) project_with_half_in(w.ik.mat, lat, input_half, ik_out, count);
@@ -558,13 +572,14 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
                             : 0;
     bool mid_is_half = false;
     bool ob_done = false;
-    bool has_quant_oa = false, all_quant_oa = (groups > 1);
+    bool has_quant_oa = false, all_quant_oa = (groups > 1), any_a8_oa = false;
     int oa_max_mv = std::numeric_limits<int>::max();
     if (groups > 1) {
         for (int group = 0; group < groups; ++group) {
             const Mat &gm = w.oa.groups[size_t(group)];
             if (gm.fmt) {
                 has_quant_oa = true;
+                if (gm.fmt->has_a8()) any_a8_oa = true;
                 oa_max_mv = std::min(oa_max_mv, gm.fmt->max_matvec_cols());
             } else {
                 all_quant_oa = false;
@@ -573,7 +588,7 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
         if (!has_quant_oa) oa_max_mv = 0;
     }
     bool did_grouped_i8 = false;
-    if (groups > 1 && n > 1 && i8_gemm && oa_i8 && all_quant_oa &&
+    if (groups > 1 && n > 1 && i8_gemm && oa_i8 && all_quant_oa && !any_a8_oa &&
         (att_is_half_fp8 || n > oa_max_mv) && (width % 16) == 0 && (rank % 4) == 0 &&
         i8_ext_sx && size_t(groups) <= i8_ext_sx_cap) {
         const size_t in_bytes = input_half_elems * sizeof(__half);
@@ -653,21 +668,21 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
         } else {
             project(w.oa.mat, att, mid, n);
         }
-    } else if (n == 1 && o_group_ids && w.oa.mat.fmt && w.oa.mat.cols == width &&
+    } else if (!any_a8_oa && n == 1 && o_group_ids && w.oa.mat.fmt && w.oa.mat.cols == width &&
                size_t(heads) * size_t(D) <= input_half_elems &&
                w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, groups, rank, input_half, mid, o_group_ids)) {
         if (reference_quant) ds41_fp8_round_to_half(att, input_half, groups, width, s());
         else common::f32_to_half(att, input_half, heads * D, s());
         if (!w.oa.mat.fmt->grouped_matvec_f32(w.oa.mat, input_half, mid, groups, rank, o_group_ids, s()))
             throw std::logic_error("deepseek41: grouped attention output projection unexpectedly unsupported");
-    } else if (n >= 2 && n <= kDs41VerifyMax && o_group_dmaps[size_t(n)] && w.oa.mat.fmt && w.oa.mat.cols == width &&
+    } else if (!any_a8_oa && n >= 2 && n <= kDs41VerifyMax && o_group_dmaps[size_t(n)] && w.oa.mat.fmt && w.oa.mat.cols == width &&
                n <= oa_max_mv && size_t(n) * size_t(heads) * size_t(D) <= input_half_elems &&
                w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, groups, rank, input_half, mid, o_group_dmaps[size_t(n)])) {
         if (reference_quant) ds41_fp8_round_to_half(att, input_half, n * groups, width, s());
         else common::f32_to_half(att, input_half, n * heads * D, s());
         if (!w.oa.mat.fmt->grouped_matvec_f32_dedup(w.oa.mat, input_half, mid, groups, rank, o_group_dmaps[size_t(n)], s()))
             throw std::logic_error("deepseek41: batched grouped attention output projection unexpectedly unsupported");
-    } else if (n == 1 && all_quant_oa && oa_max_mv >= 1 && size_t(heads) * size_t(D) <= input_half_elems) {
+    } else if (!any_a8_oa && n == 1 && all_quant_oa && oa_max_mv >= 1 && size_t(heads) * size_t(D) <= input_half_elems) {
         if (reference_quant) ds41_fp8_round_to_half(att, input_half, groups, width, s());
         else common::f32_to_half(att, input_half, heads * D, s());
         if (!w.oa.groups[0].fmt->grouped_slices_matvec_f32(w.oa.groups.data(), groups, input_half, mid, 1, s())) {
@@ -675,7 +690,7 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
                 project_half(w.oa.groups[size_t(group)], att + size_t(group) * width,
                              input_half + size_t(group) * width, mid + size_t(group) * rank);
         }
-    } else if (n > 1 && att_is_half_fp8 && oa_dq_contiguous && all_quant_oa && oa_dq && oa_dq[0]) {
+    } else if (!any_a8_oa && n > 1 && att_is_half_fp8 && oa_dq_contiguous && all_quant_oa && oa_dq && oa_dq[0]) {
         const bool mid_f16 = (ob_i8_half_ready || (ob_dq && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols())) &&
                              w.ob.mat.cols == mid_stride;
         mid_is_half = mid_f16;
@@ -699,7 +714,7 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
             throw std::runtime_error("deepseek41: strided batched OA GEMM failed with status " + std::to_string(status));
     } else if (att_is_half_fp8) {
         throw std::logic_error("deepseek41: att_is_half_fp8 without supported OA path");
-    } else if (n > 1 && oa_step >= 1 && (!has_quant_oa || n > oa_max_mv)) {
+    } else if (!any_a8_oa && n > 1 && oa_step >= 1 && (!has_quant_oa || n > oa_max_mv)) {
         // Strided direct cuBLAS GEMM on att -> mid: avoids 8x gather_cols, 8x scatter_cols, and 7x f32_to_half.
         const bool fused_fp8 = reference_quant && all_quant_oa;
         if (reference_quant && !fused_fp8) ds41_fp8_round(att, n * groups, width, s());
@@ -757,7 +772,7 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
         }
     } else {
         bool fused_slices = false;
-        if (!att_is_half_fp8 && n > 1 && all_quant_oa && n <= oa_max_mv &&
+        if (!any_a8_oa && !att_is_half_fp8 && n > 1 && all_quant_oa && n <= oa_max_mv &&
             size_t(n) * size_t(heads) * size_t(D) <= input_half_elems &&
             w.oa.groups[0].fmt->grouped_slices_matvec_f32_supported(w.oa.groups.data(), groups)) {
             if (reference_quant) ds41_fp8_round_to_half(att, input_half, n * groups, width, s());
@@ -767,12 +782,17 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
         if (!fused_slices) {
             if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
             for (int group = 0; group < groups; ++group) {
-                common::gather_cols(att, heads * D, group * width, width, n, gin, s());
-                if (oa_dq && oa_dq[size_t(group)] && w.oa.groups[group].fmt && n > w.oa.groups[group].fmt->max_matvec_cols())
-                    project_with_half_weights(w.oa.groups[group], oa_dq[size_t(group)], gin, gout, n);
-                else
-                    project(w.oa.groups[group], gin, gout, n);
-                ds41_scatter_cols(gout, rank, groups * rank, group * rank, n, mid, s());
+                if (n == 1) {
+                    project(w.oa.groups[size_t(group)], att + size_t(group) * width, mid + size_t(group) * rank, 1);
+                } else {
+                    common::gather_cols(att, heads * D, group * width, width, n, gin, s());
+                    if (oa_dq && oa_dq[size_t(group)] && w.oa.groups[group].fmt &&
+                        !w.oa.groups[group].fmt->has_a8() && n > w.oa.groups[group].fmt->max_matvec_cols())
+                        project_with_half_weights(w.oa.groups[group], oa_dq[size_t(group)], gin, gout, n);
+                    else
+                        project(w.oa.groups[group], gin, gout, n);
+                    ds41_scatter_cols(gout, rank, groups * rank, group * rank, n, mid, s());
+                }
             }
         }
     }
@@ -820,7 +840,8 @@ void Ds41Cuda::attention(const Ds41Layer &w, int layer, int pos, int n, const __
         }
         project_pair_half(w.qa.mat, w.kv.mat, x, xh, qr, kv);
         paired_kv = true;
-    } else if (xh && w.qa.mat.fmt && w.qa.mat.fmt == w.kv.mat.fmt && w.qa.mat.cols == w.kv.mat.cols &&
+    } else if (xh && w.qa.mat.fmt && !w.qa.mat.fmt->has_a8() &&
+               w.qa.mat.fmt == w.kv.mat.fmt && w.qa.mat.cols == w.kv.mat.cols &&
                n <= w.qa.mat.fmt->max_matvec_cols() &&
                w.qa.mat.fmt->pair_matvec_f32(w.qa.mat, w.kv.mat, xh, qr, kv, n, s())) {
         paired_kv = true;
@@ -829,7 +850,8 @@ void Ds41Cuda::attention(const Ds41Layer &w, int layer, int pos, int n, const __
     } else {
         project(w.qa.mat, x, qr, n);
     }
-    const bool qb_half = n >= 1 && w.qb.mat.fmt && n <= w.qb.mat.fmt->max_matvec_cols() &&
+    const bool qb_half = n >= 1 && w.qb.mat.fmt && !w.qb.mat.fmt->has_a8() &&
+                         n <= w.qb.mat.fmt->max_matvec_cols() &&
                          size_t(n) * size_t(cfg.q_lora_rank) <= input_half_elems;
     common::rmsnorm(qr, w.qa_norm, qr, qb_half ? input_half : nullptr, cfg.q_lora_rank, cfg.rms_eps, s(), n);
     if (qb_half) project_with_half_in(w.qb.mat, qr, input_half, q, n);
@@ -887,9 +909,20 @@ std::vector<int64_t> Ds41Cuda::advance_engram_hashes(const uint32_t *ids, int n,
 }
 
 void Ds41Cuda::decode_shared_expert(const Ds41Layer &w, int layer, const __half *xh) {
-    project_pair_half(w.shared_gate.mat, w.shared_up.mat, x, xh, gate_f, up_f);
+    const int local_layer = layer - lo;
+    const A8Act sa = pre_shared_moe_a8(local_layer, 1);
+    if (sa.q && w.shared_gate.mat.fmt && w.shared_gate.mat.fmt->has_a8() &&
+        w.shared_up.mat.fmt && w.shared_up.mat.fmt->has_a8()) {
+        const Mat &desc = moe_a8_in_desc[size_t(local_layer)];
+        desc.fmt->act_a8(desc, x, 1, cfg.hidden, sa, s());
+        project(w.shared_gate.mat, nullptr, gate_f, 1, &sa);
+        project(w.shared_up.mat, nullptr, up_f, 1, &sa);
+    } else {
+        project_pair_half(w.shared_gate.mat, w.shared_up.mat, x, xh, gate_f, up_f);
+    }
     const int sh_w = cfg.ff_exp * cfg.n_expert_shared;
-    if (w.shared_down.mat.fmt && 1 <= w.shared_down.mat.fmt->max_matvec_cols() && size_t(sh_w) <= input_half_elems) {
+    if (w.shared_down.mat.fmt && !w.shared_down.mat.fmt->has_a8() &&
+        1 <= w.shared_down.mat.fmt->max_matvec_cols() && size_t(sh_w) <= input_half_elems) {
         ds41_swiglu_clamp_f32_to_half(gate_f, up_f, input_half, sh_w, cfg.swiglu_clamp_shexp[layer], s());
         project_half(w.shared_down.mat, nullptr, input_half, shared);
     } else {
@@ -919,8 +952,54 @@ void Ds41Cuda::partition_decode_slots(const std::vector<int> &slots, const std::
     }
 }
 
-void Ds41Cuda::project_experts(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
-                               const int *slot_ids, int n, int topk, float limit, __nv_bfloat16 *out_b) {
+void Ds41Cuda::project_experts_a8(int local_layer, const Mat &g, const Mat &u, const Mat &d,
+                                  const float *x_f32, const A8ExpertRoutes &routes, int act_rows,
+                                  float limit, __nv_bfloat16 *out_b, const A8Act *pre_shared,
+                                  const int *host_counts) {
+    if (!x_f32 && (!pre_shared || !pre_shared->q))
+        throw std::logic_error("deepseek41: A8 routed expert projection requires FP32 input or shared A8 activation");
+    const int F = cfg.ff_exp, H = cfg.hidden;
+    const int max_a = routes.counts
+        ? std::min(routes.size(), routes.slot_count * routes.list_stride)
+        : routes.size();
+    A8Act shared{};
+    if (pre_shared && pre_shared->q) {
+        shared = *pre_shared;
+    } else if (x_f32 && a8_shared_act_buf && routes.tokens > 0 &&
+               local_layer >= 0 && size_t(local_layer) < moe_a8_in_desc.size() &&
+               moe_a8_in_desc[size_t(local_layer)].meta) {
+        const Mat &desc = moe_a8_in_desc[size_t(local_layer)];
+        const size_t sb = desc.fmt->a8_act_bytes(H, routes.tokens);
+        if (sb > 0 && sb <= a8_shared_act_bytes) {
+            shared = desc.fmt->a8_act_view(a8_shared_act_buf, H, routes.tokens);
+            desc.fmt->act_a8(desc, x_f32, routes.tokens, H, shared, s());
+        }
+    }
+    A8ExpertRoutes gu_routes = routes;
+    if (gu_routes.counts) gu_routes.host_counts = host_counts;
+    const size_t gu_act_b = shared.q ? 0u : (2u * g.fmt->a8_act_bytes(H, max_a));
+    const size_t gu_ex_b = g.fmt->expert_a8_extra_bytes(F, H, gu_routes, /*paired=*/true);
+    g.fmt->expert_gateup_a8(g, u, F, x_f32, gu_routes, {gate_b}, {up_b}, /*bf16=*/true, s(),
+                            a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, gu_act_b, s()), shared,
+                            a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, gu_ex_b, s()));
+    if (act_rows > 0) moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, act_rows * F, limit, s());
+    const size_t dn_act_b = d.fmt->a8_act_bytes(F, max_a);
+    const size_t dn_ex_b = d.fmt->expert_a8_extra_bytes(H, F, gu_routes, /*paired=*/false);
+    d.fmt->expert_down_a8(d, H, expert_act, gu_routes, {out_b}, /*bf16=*/true, s(),
+                          a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, dn_act_b, s()),
+                          a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, dn_ex_b, s()));
+}
+
+void Ds41Cuda::project_experts(int local_layer, const Mat &g, const Mat &u, const Mat &d,
+                               const float *x_f32, const __half *xh,
+                               const int *slot_ids, int n, int topk, float limit, __nv_bfloat16 *out_b,
+                               const A8Act *pre_shared) {
+    if (g.fmt && u.fmt && d.fmt &&
+        g.fmt->has_expert_a8() && u.fmt->has_expert_a8() && d.fmt->has_expert_a8()) {
+        project_experts_a8(local_layer, g, u, d, x_f32, {slot_ids, nullptr, nullptr, n, topk},
+                           n * topk, limit, out_b, pre_shared);
+        return;
+    }
     const int F = cfg.ff_exp, H = cfg.hidden;
     if (g.fmt && g.fmt->can_expert_matvec2(g, u, F)) {
         g.fmt->expert_matvec2(g, u, xh, gate_b, up_b, F, slot_ids, n, topk, s());
@@ -1023,6 +1102,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
             shared_output = shared;
         }
         ds41_check(cudaEventSynchronize(route_ev.get()), "waiting for routed experts");
+        if (bank) bank->det_tick();
         lap(Ds41Prof::route);
 
         const std::vector<int> req_ids(pinned_experts, pinned_experts + K);
@@ -1045,13 +1125,15 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
         int n_hit = 0, n_miss = 0;
         partition_decode_slots(slots, bank->last_missed(), slot_buf, asg_buf, n_hit, n_miss);
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
+        const A8Act sa = cfg.n_expert_shared ? pre_shared_moe_a8(local_layer, 1) : A8Act{};
+        const A8Act *psa = sa.q ? &sa : nullptr;
         if (n_hit > 0 && n_miss > 0) {
             ds41_check(cudaMemcpyAsync(expert_ids, slot_buf, size_t(K) * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading split expert slot IDs");
             ds41_check(cudaMemcpyAsync(decode_asg_ids, asg_buf, size_t(K) * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading split expert assignment IDs");
             auto run_split = [&](int offset, int count) {
-                project_experts(g, u, d, xh, expert_ids + offset, 1, count, limit, decode_tmp_b);
+                project_experts(local_layer, g, u, d, x, xh, expert_ids + offset, 1, count, limit, decode_tmp_b, psa);
                 ds41_scatter_rows_bf16(decode_tmp_b, decode_asg_ids + offset, down_b, count, H, s());
             };
             run_split(0, n_hit);
@@ -1065,7 +1147,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
                                       cudaMemcpyHostToDevice, s()), "uploading expert slot IDs");
             if (n_miss > 0) bank->wait_misses();
             lap(Ds41Prof::load);
-            project_experts(g, u, d, xh, expert_ids, 1, K, limit, down_b);
+            project_experts(local_layer, g, u, d, x, xh, expert_ids, 1, K, limit, down_b, psa);
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             lap(Ds41Prof::expert);
         }
@@ -1096,6 +1178,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
         return;
     }
     common::f32_to_half(x, expert_input, n * H, s());
+    if (bank) bank->det_tick();
     const int local_layer = layer - lo;
     const size_t total_asg = size_t(n) * size_t(K);
     const bool use_pinned_route = pinned_experts && size_t(n) <= size_t(std::max(chunk, kDs41VerifyMax));
@@ -1154,49 +1237,63 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
     host_slots.resize(host_experts.size());
     const auto before = route_trace.prefill ? cache_stats() : ExpertCacheStats{};
     for (const auto &wave : waves) {
-        const int first = wave.first, count = wave.tokens;
-        const size_t wave_asg = size_t(count) * size_t(K);
-        const auto begin = host_experts.begin() + first * K;
-        const auto slots = is_prefill
-            ? bank->prepare_prefill_lot(local_layer, {begin, begin + count * K}, 0, protect_warm_decode, hot_stream_cap)
-            : bank->prepare(local_layer, {begin, begin + count * K});
-        const auto &missed = bank->last_missed();
-        bool any_hit = false, any_miss = false;
-        if (missed.size() == slots.size()) {
-            for (uint8_t m : missed) {
-                any_hit |= (m == 0);
-                any_miss |= (m != 0);
+        int cur = wave.first;
+        const int wave_end = wave.first + wave.tokens;
+        while (cur < wave_end) {
+            int count = wave_end - cur;
+            while (count > 1) {
+                const std::vector<int> chk(host_experts.begin() + cur * K, host_experts.begin() + (cur + count) * K);
+                if (bank->fits_together(local_layer, chk)) break;
+                --count;
             }
-        }
-        const auto g = bank->gate(), u = bank->up(), d = bank->down();
-        if (any_hit && any_miss && pinned_dmap && verify_dmap &&
-            size_t(first + count) <= size_t(std::max(chunk, kDs41VerifyMax))) {
-            // Launch resident hit expert matvecs immediately while async direct-I/O + repack + H2D fill misses.
-            // Each wave has its own part of the maps: the upload of an earlier wave may still be waiting on the stream.
-            int *host_map = pinned_dmap + 2u * size_t(first) * size_t(K);
-            int *wave_map = verify_dmap + 2u * size_t(first) * size_t(K);
-            for (size_t a = 0; a < wave_asg; ++a) {
-                host_map[a] = missed[a] ? -1 : slots[a];
-                host_map[wave_asg + a] = missed[a] ? slots[a] : -1;
+            const int first = cur;
+            cur += count;
+            const size_t wave_asg = size_t(count) * size_t(K);
+            const auto begin = host_experts.begin() + first * K;
+            const auto slots = is_prefill
+                ? bank->prepare_prefill_lot(local_layer, {begin, begin + count * K}, 0, protect_warm_decode, hot_stream_cap)
+                : bank->prepare(local_layer, {begin, begin + count * K});
+            const auto &missed = bank->last_missed();
+            bool any_hit = false, any_miss = false;
+            if (missed.size() == slots.size()) {
+                for (uint8_t m : missed) {
+                    any_hit |= (m == 0);
+                    any_miss |= (m != 0);
+                }
             }
-            ds41_check(cudaMemcpyAsync(wave_map, host_map, 2u * wave_asg * sizeof(int),
-                                      cudaMemcpyHostToDevice, s()), "uploading split prefill wave slot IDs");
-            project_experts(g, u, d, expert_input + size_t(first) * H, wave_map, count, K, limit, down_b);
-            bank->wait_misses();
-            lap(Ds41Prof::load);
-            project_experts(g, u, d, expert_input + size_t(first) * H, wave_map + wave_asg, count, K, limit, down_b);
-        } else {
-            std::copy(slots.begin(), slots.end(), host_slots.begin() + first * K);
-            int *wave_ids = expert_ids + first * K;
-            ds41_check(cudaMemcpyAsync(wave_ids, host_slots.data() + first * K, slots.size() * sizeof(int),
-                                      cudaMemcpyHostToDevice, s()), "uploading expert slot IDs");
-            if (any_miss || missed.size() != slots.size()) bank->wait_misses();
-            lap(Ds41Prof::load);
-            project_experts(g, u, d, expert_input + size_t(first) * H, wave_ids, count, K, limit, down_b);
+            const auto g = bank->gate(), u = bank->up(), d = bank->down();
+            if (any_hit && any_miss && pinned_dmap && verify_dmap &&
+                size_t(first + count) <= size_t(std::max(chunk, kDs41VerifyMax))) {
+                // Launch resident hit expert matvecs immediately while async direct-I/O + repack + H2D fill misses.
+                // Each wave has its own part of the maps: the upload of an earlier wave may still be waiting on the stream.
+                int *host_map = pinned_dmap + 2u * size_t(first) * size_t(K);
+                int *wave_map = verify_dmap + 2u * size_t(first) * size_t(K);
+                for (size_t a = 0; a < wave_asg; ++a) {
+                    host_map[a] = missed[a] ? -1 : slots[a];
+                    host_map[wave_asg + a] = missed[a] ? slots[a] : -1;
+                }
+                ds41_check(cudaMemcpyAsync(wave_map, host_map, 2u * wave_asg * sizeof(int),
+                                          cudaMemcpyHostToDevice, s()), "uploading split prefill wave slot IDs");
+                project_experts(local_layer, g, u, d, x + size_t(first) * H, expert_input + size_t(first) * H,
+                                wave_map, count, K, limit, down_b);
+                bank->wait_misses();
+                lap(Ds41Prof::load);
+                project_experts(local_layer, g, u, d, x + size_t(first) * H, expert_input + size_t(first) * H,
+                                wave_map + wave_asg, count, K, limit, down_b);
+            } else {
+                std::copy(slots.begin(), slots.end(), host_slots.begin() + first * K);
+                int *wave_ids = expert_ids + first * K;
+                ds41_check(cudaMemcpyAsync(wave_ids, host_slots.data() + first * K, slots.size() * sizeof(int),
+                                          cudaMemcpyHostToDevice, s()), "uploading expert slot IDs");
+                if (any_miss || missed.size() != slots.size()) bank->wait_misses();
+                lap(Ds41Prof::load);
+                project_experts(local_layer, g, u, d, x + size_t(first) * H, expert_input + size_t(first) * H,
+                                wave_ids, count, K, limit, down_b);
+            }
+            moe_common::moe_sum(down_b, route_weights + first * K, shared_output ? shared_output + size_t(first) * H : nullptr,
+                                y + size_t(first) * H, K, H, s(), count);
+            lap(Ds41Prof::expert);
         }
-        moe_common::moe_sum(down_b, route_weights + first * K, shared_output ? shared_output + size_t(first) * H : nullptr,
-                            y + size_t(first) * H, K, H, s(), count);
-        lap(Ds41Prof::expert);
     }
     if (route_trace.prefill) trace_prefill_layer(layer, pos, n, host_experts, before);
 }
@@ -1460,7 +1557,8 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
         uint32_t next = 0;
         if (hi == cfg.n_layer && (sample || capture)) {
             ds41_hc_pre(h + size_t(n - 1) * hc * H, pre + size_t(n - 1) * hc, x, hc, H, 1, s());
-            const bool head_half = sample && head.mat.fmt && 1 <= head.mat.fmt->max_matvec_cols() &&
+            const bool head_half = sample && head.mat.fmt && !head.mat.fmt->has_a8() &&
+                                   1 <= head.mat.fmt->max_matvec_cols() &&
                                    size_t(H) <= input_half_elems;
             common::rmsnorm(x, final_norm, x, head_half ? input_half : nullptr, H, cfg.rms_eps, s());
             if (capture)
@@ -1501,14 +1599,24 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
 
 void Ds41Cuda::verify_shared_expert(const Ds41Layer &w, int layer, int n, const __half *xh) {
     const int F = cfg.ff_exp;
-    if (!(xh && w.shared_gate.mat.fmt && w.shared_gate.mat.fmt == w.shared_up.mat.fmt &&
-          w.shared_gate.mat.cols == w.shared_up.mat.cols && n <= w.shared_gate.mat.fmt->max_matvec_cols() &&
-          w.shared_gate.mat.fmt->pair_matvec_f32(w.shared_gate.mat, w.shared_up.mat, xh, gate_f, up_f, n, s()))) {
+    const int local_layer = layer - lo;
+    const A8Act sa = pre_shared_moe_a8(local_layer, n);
+    if (sa.q && w.shared_gate.mat.fmt && w.shared_gate.mat.fmt->has_a8() &&
+        w.shared_up.mat.fmt && w.shared_up.mat.fmt->has_a8()) {
+        const Mat &desc = moe_a8_in_desc[size_t(local_layer)];
+        desc.fmt->act_a8(desc, x, n, cfg.hidden, sa, s());
+        project(w.shared_gate.mat, nullptr, gate_f, n, &sa);
+        project(w.shared_up.mat, nullptr, up_f, n, &sa);
+    } else if (!(xh && w.shared_gate.mat.fmt && !w.shared_gate.mat.fmt->has_a8() &&
+                 w.shared_gate.mat.fmt == w.shared_up.mat.fmt &&
+                 w.shared_gate.mat.cols == w.shared_up.mat.cols && n <= w.shared_gate.mat.fmt->max_matvec_cols() &&
+                 w.shared_gate.mat.fmt->pair_matvec_f32(w.shared_gate.mat, w.shared_up.mat, xh, gate_f, up_f, n, s()))) {
         project_with_half_in(w.shared_gate.mat, x, xh, gate_f, n);
         project_with_half_in(w.shared_up.mat, x, xh, up_f, n);
     }
     const int sh_w = F * cfg.n_expert_shared;
-    if (w.shared_down.mat.fmt && n <= w.shared_down.mat.fmt->max_matvec_cols() &&
+    if (w.shared_down.mat.fmt && !w.shared_down.mat.fmt->has_a8() &&
+        n <= w.shared_down.mat.fmt->max_matvec_cols() &&
         size_t(n) * size_t(sh_w) <= input_half_elems) {
         ds41_swiglu_clamp_f32_to_half(gate_f, up_f, input_half, n * sh_w, cfg.swiglu_clamp_shexp[layer], s());
         project_with_half_in(w.shared_down.mat, nullptr, input_half, shared, n);
@@ -1538,7 +1646,15 @@ bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) co
         const int mv = (pos + 1) / cfg.compress_ratios[layer];
         if (mv <= 0) return false;
     }
-    auto mv_ok = [](const Mat &m) { return !m.fmt || 1 <= m.fmt->max_matvec_cols(); };
+    if (!a8_exp_ws_fits(1)) return false;
+    auto mv_ok = [this](const Mat &m) {
+        if (!m.fmt) return true;
+        if (m.fmt->has_a8()) return a8_dense_ws_fits(m, 1, a8_dense_ws, a8_dense_ws_bytes);
+        return 1 <= m.fmt->max_matvec_cols();
+    };
+    if ((w.attn.fn.mat.fmt && w.attn.fn.mat.fmt->has_a8() && !mv_ok(w.attn.fn.mat)) ||
+        (w.ffn.fn.mat.fmt && w.ffn.fn.mat.fmt->has_a8() && !mv_ok(w.ffn.fn.mat)))
+        return false;
     if (!mv_ok(w.qa.mat) || !mv_ok(w.qb.mat) || !mv_ok(w.kv.mat) || !mv_ok(w.ob.mat) || !mv_ok(w.router.mat))
         return false;
     if (cfg.o_groups == 1 && !mv_ok(w.oa.mat)) return false;
@@ -1588,7 +1704,15 @@ bool Ds41Cuda::can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, in
         const int mv = (pos + 1) / cfg.compress_ratios[layer];
         if (mv <= 0) return false;
     }
-    auto mv_ok = [n](const Mat &m) { return !m.fmt || n <= m.fmt->max_matvec_cols(); };
+    if (!a8_exp_ws_fits(n)) return false;
+    auto mv_ok = [this, n](const Mat &m) {
+        if (!m.fmt) return true;
+        if (m.fmt->has_a8()) return a8_dense_ws_fits(m, n, a8_dense_ws, a8_dense_ws_bytes);
+        return n <= m.fmt->max_matvec_cols();
+    };
+    if ((w.attn.fn.mat.fmt && w.attn.fn.mat.fmt->has_a8() && !mv_ok(w.attn.fn.mat)) ||
+        (w.ffn.fn.mat.fmt && w.ffn.fn.mat.fmt->has_a8() && !mv_ok(w.ffn.fn.mat)))
+        return false;
     if (!mv_ok(w.qa.mat) || !mv_ok(w.qb.mat) || !mv_ok(w.kv.mat) || !mv_ok(w.ob.mat) || !mv_ok(w.router.mat))
         return false;
     if (cfg.o_groups == 1 && !mv_ok(w.oa.mat)) return false;
@@ -1692,6 +1816,7 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
 
     const float *shared_output = cfg.n_expert_shared ? shared : nullptr;
     ds41_check(cudaEventSynchronize(route_ev.get()), "waiting for routed experts");
+    if (bank) bank->det_tick();
     const std::vector<int> req_ids(pinned_experts, pinned_experts + K);
     if (run_moe_cpu_lane(local_layer, layer, 1, expert_input, req_ids, limit, shared_output,
                          /*defer_heat=*/false, /*do_hc_post=*/true, copy_cpu_x)) {
@@ -1703,13 +1828,15 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
     int n_hit = 0, n_miss = 0;
     partition_decode_slots(slots, bank->last_missed(), slot_buf, asg_buf, n_hit, n_miss);
     const auto g = bank->gate(), u = bank->up(), d = bank->down();
+    const A8Act sa = cfg.n_expert_shared ? pre_shared_moe_a8(local_layer, 1) : A8Act{};
+    const A8Act *psa = sa.q ? &sa : nullptr;
     if (n_hit > 0 && n_miss > 0) {
         ds41_check(cudaMemcpyAsync(expert_ids, slot_buf, size_t(K) * sizeof(int),
                                   cudaMemcpyHostToDevice, s()), "uploading split expert slot IDs");
         ds41_check(cudaMemcpyAsync(decode_asg_ids, asg_buf, size_t(K) * sizeof(int),
                                   cudaMemcpyHostToDevice, s()), "uploading split expert assignment IDs");
         auto run_split = [&](int offset, int count) {
-            project_experts(g, u, d, expert_input, expert_ids + offset, 1, count, limit, decode_tmp_b);
+            project_experts(local_layer, g, u, d, x, expert_input, expert_ids + offset, 1, count, limit, decode_tmp_b, psa);
             ds41_scatter_rows_bf16(decode_tmp_b, decode_asg_ids + offset, down_b, count, H, s());
         };
         run_split(0, n_hit);
@@ -1724,7 +1851,7 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
         auto moe_body = [&] {
             ds41_check(cudaMemcpyAsync(expert_ids, slot_buf, size_t(K) * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading expert slot IDs");
-            project_experts(g, u, d, expert_input, expert_ids, 1, K, limit, down_b);
+            project_experts(local_layer, g, u, d, x, expert_input, expert_ids, 1, K, limit, down_b, psa);
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             ds41_hc_post(y, h, post, comb, h, hc, H, 1, s());
         };

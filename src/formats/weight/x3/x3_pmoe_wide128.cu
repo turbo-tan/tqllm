@@ -13,6 +13,11 @@ void x3_mul1_pmoe_wide128(const XwPmoeList* L, int parts, int rows, int cols, in
     xw_pmoe_reg_matvec<Mul1Codec<KH>, XW_PMOE_WIDE128_N, 4>(L, parts, rows, cols, kparts, x, y, stream);
 }
 
+void x3_mul1_mix_pmoe_wide128(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x,
+                              __nv_bfloat16* y, cudaStream_t stream) {
+    xw_pmoe_reg_matvec<Mul1MixCodec, XW_PMOE_WIDE128_N, 4>(L, parts, rows, cols, kparts, x, y, stream);
+}
+
 #define INST_PMOE_WIDE128(KH)                                                                                          \
     template void x3_mul1_pmoe_wide128<KH>(const XwPmoeList*, int, int, int, int, const half*, __nv_bfloat16*,         \
                                            cudaStream_t);

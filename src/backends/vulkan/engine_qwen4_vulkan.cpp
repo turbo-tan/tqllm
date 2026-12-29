@@ -12,6 +12,7 @@
 #include "engine_vulkan.hpp"
 #include "debug.hpp"
 #include "dequant.hpp"
+#include "env_flags.hpp"
 #include "gguf.hpp"
 #include "gguf_mapped.hpp"
 #include "vk_device.hpp"
@@ -23,7 +24,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -893,7 +893,7 @@ private:
         for (const auto & L : L_) per_expert += L.slot_bytes;
         const size_t left = heap > used + reserve ? heap - used - reserve : 0;
         int slots = int(std::min<size_t>(size_t(experts_), left / std::max<size_t>(per_expert, 1)));
-        if (const char * e = std::getenv("TQLLM_VK_EXPERT_SLOTS")) slots = std::min(slots, std::max(topk_, std::atoi(e)));
+        slots = int(tqllm::env_int("TQLLM_VK_EXPERT_SLOTS", slots, topk_, slots));
         if (slots < topk_)
             throw std::runtime_error("not built for this card: " + std::to_string(left >> 20) + " MiB left for experts, a layer needs " +
                                      std::to_string(topk_) + " slots of " + std::to_string(per_expert >> 10) + " KiB (all layers)");

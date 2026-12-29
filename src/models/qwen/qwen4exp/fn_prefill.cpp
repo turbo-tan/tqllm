@@ -286,6 +286,8 @@ void DecodeModel::release_prefill() {
     const bool keep = tqllm::flashnext::keep_prefill_buffers(cp.run.unified_memory, tqllm::device_free_bytes());  // decode_rules.hpp
     if (!keep) cp.rt.dhc.release();
     ck(cudaDeviceSynchronize());
+    if (cp.release_fp8_if_needed(keep) > 0) ++cp.rt.kv_epoch;
+    cp.rt.fp8_planned = false; cp.rt.fp8_plan = {};
     {   // this sequence's layer-major buffers always go (np 8 x ~1 GB at a 16K chunk if every slot kept its own)
         pf_inject.reset(); pf_weights.reset(); pf_sw.reset(); pf_sd.reset(); pf_xr.reset(); pf_ax.reset();
         pf_routed.reset(); pf_idx.reset(); pf_eg.reset(); pf_eu.reset(); pf_ed.reset(); pf_xr_f32.reset();
@@ -345,7 +347,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     grow(pf_routed, size_t(A));
     if (tqllm::has_mma_m16n8()) { grow(pf_eg, size_t(A) * ff); grow(pf_eu, size_t(A) * ff); grow(pf_ax, size_t(A) * ff); }
     grow(pf_ed, size_t(A) * h); grow(pf_sd, size_t(n) * h);
-    static const int pf_int8 = std::getenv("TQFN_PREFILL_INT8") ? std::atoi(std::getenv("TQFN_PREFILL_INT8")) : 0;  // 1 per-32 scales, 2 per token
+    const int pf_int8 = tqllm::prefill_int8_mode();  // 1 / 3 per-32 scales, 2 / 4 per token
     if (pf_int8) { grow(pf_xq, size_t(n) * h); grow(pf_xs, size_t(n) * (h / 32)); grow(pf_xsum, size_t(n) * (h / 32) * 2);
                    grow(pf_axq, size_t(A) * ff); grow(pf_axs, size_t(A) * (ff / 32)); grow(pf_axsum, size_t(A) * (ff / 32) * 2); }
     // a layer's streamed experts are queued before its routing is known (borrowed layers too: no bank, every expert
@@ -389,7 +391,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     bool temp_bank = false;
     bool gpu_resident_pass = false;
     bool gpu_staged_pass = false;
-    if (!pf_int8 && !tqllm::debug_cstr("pf_mmq_check") && n <= 8192 && tqllm::has_mma_m16n8() &&
+    if (!pf_int8 && !tqllm::debug_cstr("pf_mmq_check") && tqllm::prefill_gpu_pass_ok(n, E) && tqllm::has_mma_m16n8() &&
         (cache.bank_ready(layer) || cache.has_layout(layer))) {
         const Mat bm0 = cache.bank_mat(layer, 0), bm1 = cache.bank_mat(layer, 1), bm2 = cache.bank_mat(layer, 2);
         const bool all_a8 = a8_experts && bm0.fmt && bm1.fmt && bm2.fmt &&
@@ -558,7 +560,9 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     ArenaMark mmq_scratch; std::unique_ptr<Device<uint8_t>> pf_mq; std::unique_ptr<Device<int2>> pf_tiles;
     if (need_mmq) {
         size_t nt = 1;
-        if (gpu_resident_pass) nt = std::max<size_t>(1, size_t(tqllm_cuda::mmq_device_tiles_bound(A, E, 8)));
+        if (gpu_resident_pass || gpu_staged_pass)
+            for (const auto & ps : passes)
+                nt = std::max(nt, size_t(std::max(tqllm_cuda::mmq_device_tiles_bound(A, ps.W, 8), ps.W)));
         else for (const auto & ps : passes) nt = std::max(nt, size_t(tqllm_cuda::mmq_max_tiles(ps.cap, ps.W)));
         pf_mq = std::make_unique<Device<uint8_t>>(tqllm_cuda::mmq_act_bytes(n, h)); pf_tiles = std::make_unique<Device<int2>>(nt);
         tqllm_cuda::mmq_quantize_act(pf_xr->p, n, h, pf_mq ? pf_mq->p : nullptr, nullptr, gu_layout);
@@ -605,6 +609,8 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         gemm(mm, x, y, rows, ps, per_expert);
     };
     auto run_pass = [&](const Mat (&m)[3], const Pass & ps) {
+        // sized above for every pass known then; a later bank pass can need more, and it starts on an idle device
+        if (need_mmq && !gpu_resident_pass && !gpu_staged_pass) tqllm_cuda::fit_tile_list(pf_tiles, ps.cap, ps.W);
         const tqllm::A8ExpertRoutes routes{nullptr, pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W,
                                            n, K, ps.W, ps.cap};
         if (fn_moe_a8(m[0], m[1], m[2], base.xr_f32, routes, ff, gate_a8.act, pf_ed->p,

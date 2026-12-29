@@ -5,6 +5,7 @@
 namespace tqllm { class ExpertParallel; }
 namespace tqllm { class TpComm; }
 #include "debug.hpp"
+#include "core/env_flags.hpp"
 #include "cuda_recover.hpp"
 #include "graph_capture.hpp"
 #include "dev_alloc.cuh"
@@ -14,6 +15,7 @@ namespace tqllm { class TpComm; }
 #include "kv_store.hpp"
 #include "kv_format.hpp"
 #include "decode_rules.hpp"
+#include "memory_plan.hpp"
 #include "layer_split.hpp"
 #include "qwen4exp.hpp"
 #include "dequant.hpp"
@@ -58,7 +60,7 @@ namespace tqllm { class TpComm; }
 inline void apply_layer_slots(tqllm::MixedExpertCache & cache, const std::string & experts_path, int slots,
                               const std::string & manifest_slots = "", int min_slots = 0) {
     std::string text, from;
-    if (const char * v = std::getenv("TQFN_LAYER_SLOTS"); v && *v) { text = v; from = "TQFN_LAYER_SLOTS"; }
+    if (const std::string v = tqllm::env_string("TQFN_LAYER_SLOTS"); !v.empty()) { text = v; from = "TQFN_LAYER_SLOTS"; }
     else if (!manifest_slots.empty()) { text = manifest_slots; from = "manifest layer_slots"; }
     else if (!experts_path.empty()) {
         std::ifstream f(experts_path + ".slots");
@@ -87,11 +89,6 @@ inline void ck(cudaError_t rc, const char * file = __builtin_FILE(), int line = 
 }
 inline void require(bool ok, const std::string & why) { if (!ok) throw std::runtime_error(why); }
 inline bool exact_f32() { return false; }  // the fp32 reference path is for tests only
-inline void f32_to_half_host(const float * src, __half * dst, size_t count) {
-    std::vector<float> v(count); ck(cudaMemcpy(v.data(), src, count * sizeof(float), cudaMemcpyDeviceToHost));
-    std::vector<__half> h(count); for (size_t i = 0; i < count; ++i) h[i] = __float2half_rn(v[i]);
-    ck(cudaMemcpy(dst, h.data(), count * sizeof(__half), cudaMemcpyHostToDevice));
-}
 inline bool bf16_act() { return false; }  // FP16 activations
 inline void round_bf16_device(float * p, size_t count) {
     std::vector<float> v(count); ck(cudaMemcpy(v.data(), p, count * sizeof(float), cudaMemcpyDeviceToHost));
@@ -229,7 +226,8 @@ struct FnTune { int chunk = 16384, sub = 2048, stage = 192, dense_min = 256, bor
 struct FnConfig {
     FnTune tune;
     bool exact = false;  // --exact on: no CPU miss pool (CPU-served experts make greedy text vary run to run)
-    bool exact_strict = false;  // --exact strict: keep BF16 KV and disable default-on SM12x MXFP8 prefill/head GEMMs
+    bool exact_strict = false;  // --exact strict: keep BF16 KV (MXFP8 prefill/head GEMMs already need --exact off, #517)
+    int prefill_mxfp8_override = -1;  // TQFN_PREFILL_MXFP8: -1 auto/plan, 0 off, 1 force on
     bool tree = true;    // --no-tree: chain verify instead of tree verify with DFlash2
     bool gdn_state_f16 = false;  // --gdn-state f16: opt-in FP16 GDN recurrent state storage
     // slots=auto on a card with < 16 GB free after the dense weights (12 / 16 GB cards): CPU expert pool, small MTP bank and
@@ -320,6 +318,9 @@ struct FnRuntime {
     // it); the trim costs 60-100 ms of idle GPU, so a request whose refill fits without it skips it
     size_t trim_below = SIZE_MAX;
     DenseHalfCache dhc;
+    bool fp8_allow_alloc = true;  // disabled during start-up warm-up so slots=auto keeps clean start-up VRAM
+    bool fp8_planned = false;
+    tqllm::flashnext::Fp8PrefillPlan fp8_plan{};
     // pilot hot / cold split (hot_map=) and TQLLM_DEBUG=keep_map (expert pruning: per trunk layer [experts] device mask,
     // 0 kept, -inf pruned); null when off
     const std::vector<int32_t> * hot_map = nullptr;

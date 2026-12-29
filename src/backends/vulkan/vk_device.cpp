@@ -1,7 +1,8 @@
 #include "vk_device.hpp"
 #include "vk_shaders.hpp"
+#include "env_flags.hpp"
 #include <algorithm>
-#include <cstdlib>
+#include <climits>
 #include <cstring>
 #include <stdexcept>
 
@@ -29,7 +30,7 @@ Device::Device(int index) {
     if (!n) throw std::runtime_error("Vulkan: no physical device (is the user in the render group?)");
     std::vector<VkPhysicalDevice> devs(n);
     vkEnumeratePhysicalDevices(instance_, &n, devs.data());
-    if (const char * e = std::getenv("TQLLM_VK_DEVICE")) index = std::atoi(e);
+    index = int(tqllm::env_int("TQLLM_VK_DEVICE", index, INT_MIN, INT_MAX));
     if (index >= int(n)) throw std::runtime_error("Vulkan: device index " + std::to_string(index) + " of " + std::to_string(n));
     if (index < 0) {
         index = 0;

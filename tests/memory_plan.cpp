@@ -1,8 +1,11 @@
 // Flash-Next start-up memory plan (memory_plan.hpp, no CUDA): pinned to the numbers of real starts.
 #include "models/qwen/qwen4exp/memory_plan.hpp"
+#include "formats/kv/qsa_gather_state.hpp"
 #include "core/prefill_windows.hpp"
 #include "core/prompt_change.hpp"
+#include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -59,18 +62,380 @@ int main() {
               "#241 round 3: K/V to bring back = the written host pages (24 MB), not every host page (" + std::to_string(all >> 20) + " MB)");
         check(kv_written_host_bytes(on_host, pg, cap * row, cap, 0) == 0, "nothing written: nothing to bring back");
     }
-    {   // #241 round 3: start-up free 170 MB below 3.2.0 on a 16 GB card: the FP8 GEMM buffers (64 + 32 + 32 + 2 MB) were
-        // made on small cards since ac3b30ccd, before slots=auto sized the banks
-        check(!fp8_gemm_buffers_here(true, nullptr), "#241 round 3: a small card makes no FP8 GEMM buffers by default (3.2.0)");
-        check(fp8_gemm_buffers_here(true, "1"), "TQFN_PREFILL_MXFP8=1 still opts a small card in");
-        check(fp8_gemm_buffers_here(false, nullptr) && !fp8_gemm_buffers_here(false, "0"), "larger cards keep them unless TQFN_PREFILL_MXFP8=0");
-        check(!fp8_gemm_buffers_here(false, nullptr, /*exact_strict=*/true) &&
-              !fp8_gemm_buffers_here(true, "1", /*exact_strict=*/true),
-              "--exact strict disables FP8 GEMM buffers regardless of card size or env");
-        check(prefill_mxfp8_enabled(false, nullptr) && prefill_mxfp8_enabled(false, "1") &&
-              !prefill_mxfp8_enabled(false, "0") &&
-              !prefill_mxfp8_enabled(true, nullptr) && !prefill_mxfp8_enabled(true, "1"),
-              "--exact strict disables default-on SM12x MXFP8 prefill");
+    {   // #260: MXFP8 prefill buffers are sized and admitted by the computed memory plan (Full -> Compact -> Off),
+        // replacing the fixed card-size cutoff cliff while preserving TQFN_PREFILL_MXFP8 and --exact strict overrides.
+        Fp8PrefillConfig elig; elig.supported = true; elig.tokens = 256;
+        check(fp8_prefill_env_override(nullptr) == -1 && fp8_prefill_env_override("") == -1 &&
+              fp8_prefill_env_override("0") == 0 && fp8_prefill_env_override("off") == 0 &&
+              fp8_prefill_env_override("1") == 1 && fp8_prefill_env_override("on") == 1,
+              "fp8_prefill_env_override preserves auto (-1) / off (0) / on (1) semantics");
+        elig.exact = true; elig.env_override = 1;
+        check(!fp8_prefill_eligible(elig), "#517: --exact on (and strict) reads prompts in FP16, even with TQFN_PREFILL_MXFP8=1");
+        elig.exact = false;
+        check(fp8_prefill_eligible(elig), "#517: --exact off keeps MXFP8 prompt reading");
+        check(!head_fp8_fits(true, size_t(64) << 30, 4096, 2048, 64 * kMiB, 0) &&
+              head_fp8_fits(false, size_t(64) << 30, 4096, 2048, 64 * kMiB, 0),
+              "#517: the MXFP8 LM head follows the same rule (FP16 with --exact on)");
+
+        // Qwen4-35B-A3B geometry (hidden=2048, widest dense quantized matrix ssm_out=4096, max weights=12 MiB elems):
+        Fp8PrefillConfig cfg;
+        cfg.supported = true;
+        cfg.tokens = 16384;
+        cfg.dense_min = 256;
+        cfg.sub = 2048;
+        cfg.hidden = 2048;
+        cfg.max_x_cols = 4096;
+        cfg.max_w_elems = 12 * kMiB;
+
+        const Fp8PrefillPlan p_full = select_fp8_prefill_plan(cfg, mb(2000));
+        Fp8PrefillConfig cfg_hidden = cfg; cfg_hidden.max_x_cols = 0;
+        const Fp8PrefillPlan p_hidden = select_fp8_prefill_plan(cfg_hidden, mb(2000));
+        check(p_full.mode == Fp8PrefillMode::Full && p_full.ws_bytes == 64 * kMiB && p_full.res_budget == 0 &&
+              p_full.peak_bytes > p_hidden.peak_bytes && p_full.peak_bytes > mb(180) && p_full.peak_bytes < mb(205),
+              "#260: 2 GB prefill headroom admits Full MXFP8 buffers (~188 MiB peak at 16K x 4096)");
+
+        // Tight headroom (e.g. 150 MiB): Full (~188 MiB) does not fit, Compact (~136 MiB with 32 MiB ws) fits!
+        const Fp8PrefillPlan p_compact = select_fp8_prefill_plan(cfg, mb(150));
+        check(p_compact.mode == Fp8PrefillMode::Compact && p_compact.ws_bytes == 32 * kMiB &&
+              p_compact.peak_bytes <= mb(150) && p_compact.peak_bytes < p_full.peak_bytes,
+              "#260: tight 150 MiB headroom steps down to Compact MXFP8 buffers (32 MiB ws)");
+
+        // Very tight headroom (e.g. 50 MiB): disables cleanly without borrowing or OOM!
+        const Fp8PrefillPlan p_off = select_fp8_prefill_plan(cfg, mb(50));
+        check(p_off.mode == Fp8PrefillMode::Off && p_off.peak_bytes == 0 && p_off.add_bytes == 0,
+              "#260: 50 MiB headroom disables MXFP8 buffers cleanly");
+
+        // Overrides: TQFN_PREFILL_MXFP8=0 disables even with huge headroom; =1 forces Compact even when tight;
+        // --exact on/strict always disables even with TQFN_PREFILL_MXFP8=1 (#517); tokens < dense_min disables.
+        Fp8PrefillConfig cfg_off = cfg; cfg_off.env_override = 0;
+        Fp8PrefillConfig cfg_on = cfg; cfg_on.env_override = 1;
+        Fp8PrefillConfig cfg_strict = cfg_on; cfg_strict.exact = true;
+        Fp8PrefillConfig cfg_short = cfg; cfg_short.tokens = 128;
+        check(select_fp8_prefill_plan(cfg_off, mb(20000)).mode == Fp8PrefillMode::Off &&
+              select_fp8_prefill_plan(cfg_on, mb(50)).mode == Fp8PrefillMode::Compact &&
+              select_fp8_prefill_plan(cfg_strict, mb(20000)).mode == Fp8PrefillMode::Off &&
+              select_fp8_prefill_plan(cfg_short, mb(20000)).mode == Fp8PrefillMode::Off,
+              "#260: honors TQFN_PREFILL_MXFP8=0/1, --exact on/strict (#517), and dense_min");
+
+        // Huge headroom (>= 12 GiB, e.g. GB10 / 48-96 GB cards) enables persistent weight caching; already-resident
+        // fp8_now deducts existing allocation from add_bytes.
+        const Fp8PrefillPlan p_big = select_fp8_prefill_plan(cfg, size_t(16) << 30);
+        check(p_big.mode == Fp8PrefillMode::Full && p_big.res_budget == (size_t(4) << 30),
+              "#260: >=12 GiB headroom enables persistent MXFP8 weight cache without card-size switch");
+        Fp8PrefillConfig cfg_reuse = cfg; cfg_reuse.fp8_now = p_full.peak_bytes;
+        check(select_fp8_prefill_plan(cfg_reuse, mb(16)).mode == Fp8PrefillMode::Full &&
+              select_fp8_prefill_plan(cfg_reuse, mb(16)).add_bytes == 0,
+              "#260: already-allocated fp8_now is deducted so warm buffers need 0 additional headroom");
+
+        // End-to-end 16 GB RTX 5060 Ti prefill admission scenarios via admit_fp8_prefill:
+        // (1) 92K multi-chunk cache-off prefill borrowing all 40 banks (~11.3 GiB room, ~9.5 GiB plan): admits Full MXFP8!
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(9500); plan.catchup_peak = mb(6900); plan.need = mb(9500);
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.borrow_all = true; ain.small_card = true;
+            ain.free_now = mb(690); ain.mtp_live = mb(104); ain.banks_total = mb(10590);
+            ain.cfg = cfg; ain.cfg.tokens = 28672;
+            const size_t ctx_before = plan.need - std::max(plan.trunk_peak, plan.catchup_peak);
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Full &&
+                  plan.trunk_peak == mb(9500) + admitted.add_bytes &&
+                  plan.chunk.fp8_gemm == admitted.add_bytes &&
+                  ledger.need == mb(9500) + admitted.add_bytes &&
+                  plan.need - std::max(plan.trunk_peak, plan.catchup_peak) == ctx_before,
+                  "#260: 16 GB 92K prefill with borrowed banks admits Full MXFP8 and preserves ctx term");
+        }
+        // (2) Tight 119K prompt on 16 GB card (only ~40 MiB headroom): disables MXFP8 cleanly without exceeding room!
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(9500); plan.catchup_peak = mb(6900); plan.need = mb(11344);
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.borrow_all = true; ain.small_card = true;
+            ain.free_now = mb(690); ain.mtp_live = mb(104); ain.banks_total = mb(10590);
+            ain.cfg = cfg; ain.cfg.tokens = 28672;
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Off && plan.need == mb(11344) && ledger.need == mb(11344),
+                  "#260: tight 16 GB 119K prompt (40 MiB spare) disables MXFP8 so the prompt still fits");
+        }
+        // (3) Resident no-borrow short prompt (4K tokens, ~90 MiB free above p_sized.need, ~85 MiB compact fits!):
+        // Compact fits without borrowing (release stays 0), while Full (~154 MiB) would exceed free_now and stay off.
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(500); plan.catchup_peak = mb(200); plan.need = mb(600); plan.release = 0;
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.stay_resident = true; ain.small_card = true; ain.free_now = mb(690);
+            ain.cfg = cfg; ain.cfg.tokens = 4096;
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Compact && plan.release == 0 && ledger.release == 0,
+                  "#260: 16 GB 4K resident prompt admits Compact MXFP8 without triggering bank borrows");
+        }
+        // (4) picked_no_borrow=true with clear_mtp_for_resident (mtp_live > 0): plan_add exceeds free_now alone
+        //     but fits inside free_now + mtp_live, so neither plan nor ledger requests bank borrows.
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(500); plan.catchup_peak = mb(200); plan.need = mb(640); plan.release = 0;
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.picked_no_borrow = true; ain.stay_resident = true; ain.small_card = true;
+            ain.free_now = mb(690); ain.mtp_live = mb(104); ain.no_borrow_headroom = mb(8);
+            ain.cfg = cfg; ain.cfg.tokens = 4096;
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Compact &&
+                  ledger.need > ain.free_now && ledger.need <= ain.free_now + ain.mtp_live &&
+                  plan.release == 0 && ledger.release == 0,
+                  "#260: picked_no_borrow with mtp_live>0 keeps release==0 when plan+fp8 fits free_now + mtp_live");
+        }
+        // Release policy & head FP8 check (no card-size switch):
+        check(should_release_fp8_prefill(false, 0, mb(10000), mb(2048)) &&
+              !should_release_fp8_prefill(true, 0, mb(10000), mb(2048)) &&
+              !should_release_fp8_prefill(false, mb(500), mb(4000), mb(2048)) &&
+              should_release_fp8_prefill(false, mb(500), mb(1000), mb(2048)),
+              "#260: release policy releases transient FP8 buffers after prefill and keeps warm buffers above keep_bytes");
+        check(!head_fp8_fits(false, mb(2200), 248320, 2048, 64 * kMiB, mb(512), 256) &&
+              head_fp8_fits(false, mb(2500), 248320, 2048, 64 * kMiB, mb(512), 256) &&
+              !head_fp8_fits(true, mb(2500), 248320, 2048, 64 * kMiB, mb(512), 256),
+              "#260: head_fp8_fits checks full head + init + fp8_tmp + logits + keep without small_card switch");
+        // #260 review Finding 4: head_fp8_reuse_fits re-checks VRAM when expanding shortlist -> full head or after fp8_tmp_ was freed.
+        check(!head_fp8_reuse_fits(false, mb(800), 248320, 2048, 256, mb(512), false, 0, mb(16), mb(4), mb(1), mb(1), 0, 0, true) &&
+              head_fp8_reuse_fits(false, mb(2300), 248320, 2048, 256, mb(512), false, 0, mb(16), mb(4), mb(1), mb(1), 0, 0, true) &&
+              head_fp8_reuse_fits(false, mb(600), 248320, 2048, 256, mb(512), true, 0, mb(16), mb(4), mb(1), mb(1), 0, mb(250), true) &&
+              !head_fp8_reuse_fits(false, mb(1550), 248320, 2048, 256, mb(512), false, 0, mb(16), mb(4), mb(1), mb(1), 0, 0, false) &&
+              head_fp8_reuse_fits(false, mb(2050), 248320, 2048, 256, mb(512), false, 0, mb(16), mb(4), mb(1), mb(1), 0, 0, false),
+              "#260 review 4: head_fp8_reuse_fits enforces free VRAM for shortlist->full expansion and freed fp8_tmp_");
+
+        // Joint chunk + FP8 selection: when plain chunk 28672 leaves only ~100 MiB (92K on 16 GB),
+        // prefill_choice_with_fp8 steps down 1/8 to 24576 so Full MXFP8 fits, while staying at 16384 Off if ultra-tight.
+        tqllm::PrefillShape sh35;
+        sh35.hidden = 2048; sh35.hc = 4; sh35.expert_ff = 512; sh35.topk = 8; sh35.experts = 256; sh35.layers = 40;
+        const auto tune_mock = [&](int ch, int bl) {
+            tqllm::PrefillTuning tn;
+            tn.chunk = ch; tn.sub = std::min(2048, bl); tn.stage = 192;
+            tn.arena_bytes = size_t(ch) * 160 * 1024;
+            tn.context_bytes = mb(2000);
+            tn.workspace_bytes = mb(1024);
+            return tn;
+        };
+        const size_t need_28k = tqllm::prefill_plan(sh35, tune_mock(28672, 1024), 92253, 0).need;
+        const size_t room_28k = need_28k + mb(80) - mb(104);  // fits 28672 plain (+80 MiB spare), excludes 32768 and Full FP8
+        const auto c_plain = tqllm::prefill_choice(sh35, tune_mock, 92253, room_28k, mb(104), 0, 32768, 1024, 2048);
+        const auto c_joint = prefill_choice_with_fp8(sh35, tune_mock, cfg, 92253, room_28k, mb(104), 0, 32768, 1024, 2048);
+        const auto c_explicit = prefill_choice_with_fp8(sh35, tune_mock, cfg, 92253, room_28k, mb(104), 0, 28672, 1024, 2048, true, false);
+        const auto c_step = prefill_choice_with_fp8(sh35, tune_mock, cfg, 92253, room_28k, mb(104), 0, 28672, 1024, 2048, false, true);
+        check(c_plain.chunk == 28672 && c_joint.chunk == 24576 && c_joint.need <= room_28k + mb(104) &&
+              c_explicit.chunk == 28672 && c_step.chunk == 24576,
+              "#260: prefill_choice_with_fp8 steps 28672->24576 when chunk_set=false/step_first=true and keeps explicit chunk_set=true");
+        // Ultra-tight room: cannot fit Compact FP8 within min_chunk floor -> falls back to plain chunk cleanly.
+        const size_t min_need = tqllm::prefill_plan(sh35, tune_mock(16384, 512), 92253, 0).need;
+        const auto c_tight = prefill_choice_with_fp8(sh35, tune_mock, cfg, 92253, min_need + mb(20), 0, 0, 16384, 512, 16384);
+        check(c_tight.chunk == 16384, "#260: prefill_choice_with_fp8 falls back to plain chunk when FP8 does not fit");
+
+        // Forced TQFN_PREFILL_MXFP8=1 on a tight chunk must charge honestly (not clamp below init_bytes / add_bytes).
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(9500); plan.catchup_peak = mb(6900); plan.need = mb(11244);
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.borrow_all = true; ain.small_card = true;
+            ain.free_now = mb(690); ain.mtp_live = mb(104); ain.banks_total = mb(10590);
+            ain.cfg = cfg_on; ain.cfg.tokens = 28672;
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Compact &&
+                  ledger.need == mb(11244) + admitted.add_bytes &&
+                  admitted.add_bytes >= admitted.init_bytes,
+                  "#260 review: TQFN_PREFILL_MXFP8=1 charges full add_bytes honestly instead of clamping below init_bytes");
+        }
+        // #260 review Finding 1a: res_budget must never be sized from unborrowed banks_total when borrowing banks.
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(3500); plan.catchup_peak = mb(2000); plan.need = mb(4096);
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.free_now = mb(1024); ain.banks_total = mb(16384);
+            ain.cfg = cfg;
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Full && admitted.res_budget == 0,
+                  "#260 review 1a: borrowing banks must not grant unbudgeted res_budget out of unborrowed banks_total");
+        }
+        // #260 review Finding 1c: borrow_spare_bytes (384 MiB on non-small_card) must be included when FP8 flips release 0 -> >0.
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(4000); plan.catchup_peak = mb(2000); plan.need = mb(4950); plan.release = 0;
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.free_now = mb(5000); ain.banks_total = mb(300);  // 350 MiB raw headroom, but 0-> >0 release needs 384 MiB spare!
+            ain.cfg = cfg;
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Off && ledger.need == mb(4950) && ledger.release == 0,
+                  "#260 review 1c: 0 -> >0 release flip accounts for 384 MiB borrow spare before admitting FP8");
+        }
+        // #260 review Finding 1a (unborrowed res_budget stability): granted only from unborrowed headroom above kept banks,
+        // and fp8_res_now prevents steady-state thrashing across consecutive requests.
+        {
+            tqllm::PrefillPlan base_p, plan, ledger;
+            base_p.trunk_peak = mb(3000); base_p.catchup_peak = mb(1500); base_p.need = mb(4096); base_p.release = 0;
+            plan = base_p; ledger = base_p;
+            Fp8AdmitInput ain;
+            ain.stay_resident = true; ain.free_now = mb(20000); ain.banks_total = mb(10000);
+            ain.cfg = cfg;
+            const Fp8PrefillPlan a1 = admit_fp8_prefill(ain, plan, ledger);
+            check(a1.mode == Fp8PrefillMode::Full && a1.res_budget > mb(3000) && a1.res_budget <= (size_t(4) << 30),
+                  "#260 review 1a: unborrowed >=12 GiB headroom grants res_budget without borrowing banks");
+            // Next request has free_now reduced by retained res_now == a1.res_budget: res_budget must stay equal!
+            tqllm::PrefillPlan p2 = base_p, l2 = base_p;
+            Fp8AdmitInput ain2 = ain;
+            ain2.free_now = ain.free_now - a1.res_budget;
+            ain2.cfg.fp8_res_now = a1.res_budget;
+            const Fp8PrefillPlan a2 = admit_fp8_prefill(ain2, p2, l2);
+            check(a2.res_budget == a1.res_budget && a2.add_bytes == a1.add_bytes,
+                  "#260 review 1a+2: retained fp8_res_now neither collapses add_bytes nor thrashes res_budget");
+        }
+        // #260 review Finding 1b: split rank whose all_experts_resident omitted staging (staging == 0) must restore
+        // staging_if_borrow when borrowing banks, and stay Off if staging + FP8 + spare does not fit avail.
+        {
+            tqllm::PrefillPlan plan, ledger;
+            plan.trunk_peak = mb(3000); plan.catchup_peak = mb(1500); plan.need = mb(4000); plan.release = 0;
+            plan.chunk.staging = 0;
+            ledger = plan;
+            Fp8AdmitInput ain;
+            ain.stay_resident = false; ain.free_now = mb(4050); ain.banks_total = mb(1000);
+            ain.staging_if_borrow = mb(500);
+            ain.cfg = cfg;
+            // Raw headroom is 1000+50=1050 MiB, enough for Full (~188) + spare (384), AND + staging (500) = 1072 > 1050!
+            // Compact (~136) + staging (500) + spare (384) = 1020 <= 1050 -> admits Compact and restores 500 MiB staging!
+            const Fp8PrefillPlan admitted = admit_fp8_prefill(ain, plan, ledger);
+            check(admitted.mode == Fp8PrefillMode::Compact &&
+                  plan.chunk.staging == mb(500) &&
+                  ledger.need == mb(4000) + admitted.add_bytes + mb(500) &&
+                  ledger.release > 0,
+                  "#260 review 1b: split all_experts_resident restores staging_if_borrow when borrowing banks");
+        }
+        // #260 review Finding 1c: mtp_will_clear + mtp_live ordering helper.
+        {
+            check(!fp8_mtp_clears_before_admit(false, true, true, mb(100), true),
+                  "#260 review 1c: single-chunk prompt (T <= chunk) never clears MTP or counts mtp_live");
+            tqllm::PrefillPlan plan, ledger;
+            plan.need = mb(5000); plan.release = 0; ledger = plan; ledger.need = mb(5150); ledger.release = mb(150);
+            const auto settled = fp8_settle_mtp_clear(true, false, false, true, mb(500), mb(5000), plan, ledger);
+            check(settled.mtp_will_clear && ledger.release == 0 && plan.release == 0,
+                  "#260 review 1c: 0 -> >0 release flip on T>chunk clears MTP and settles release against mtp_live");
+        }
+        // #260 review Finding 3: output_hc_down.weight (max_x_cols=8192) and inline MTP eh_proj (m * hc x 2*h) sizing.
+        {
+            Fp8PrefillConfig cfg_hc = cfg;
+            cfg_hc.tokens = 2048; cfg_hc.sub = 2048; cfg_hc.hidden = 2048;
+            cfg_hc.max_x_cols = 8192;  // output_hc_down.weight (2048 * 4 = 8192)
+            cfg_hc.hc = 4; cfg_hc.mtp_eh_cols = 4096;  // eh_proj: 2048*4 = 8192 rows x 4096 cols = 32 MiB
+            const Fp8PrefillPlan p_with_eh = size_fp8_prefill_mode(cfg_hc, Fp8PrefillMode::Compact, 0);
+            Fp8PrefillConfig cfg_no_eh = cfg_hc; cfg_no_eh.hc = 0; cfg_no_eh.mtp_eh_cols = 0;
+            const Fp8PrefillPlan p_no_eh = size_fp8_prefill_mode(cfg_no_eh, Fp8PrefillMode::Compact, 0);
+            check(p_with_eh.peak_bytes >= p_no_eh.peak_bytes + mb(16),
+                  "#260 review 3: inline MTP eh_proj row expansion (8192x4096=32 MiB vs 2048x8192=16 MiB) is budgeted");
+            Fp8PrefillConfig cfg_4k = cfg_hc; cfg_4k.max_x_cols = 4096; cfg_4k.tokens = 16384;
+            Fp8PrefillConfig cfg_8k = cfg_4k; cfg_8k.max_x_cols = 8192;
+            check(size_fp8_prefill_mode(cfg_8k, Fp8PrefillMode::Full, 0).peak_bytes >
+                  size_fp8_prefill_mode(cfg_4k, Fp8PrefillMode::Full, 0).peak_bytes,
+                  "#260 review 3: output_hc_down max_x_cols=8192 increases Full peak over 4096");
+        }
+        // #260 follow-up Edge 1: pre-borrow never shrinks Full -> Compact scratch or trims when !fp8_;
+        // post-borrow shrink updates ledger_plan.need via fp8_shrink_need_delta so borrow_banks and kv_to_device stay exact.
+        {
+            check(fp8_pre_borrow_action(Fp8PrefillMode::Compact, false, false, false, 0, 0) == Fp8PreBorrowAction::None &&
+                  fp8_pre_borrow_action(Fp8PrefillMode::Full, false, false, false, 0, 0) == Fp8PreBorrowAction::None &&
+                  fp8_pre_borrow_action(Fp8PrefillMode::Compact, true, false, false, 0, 0) == Fp8PreBorrowAction::None &&
+                  fp8_pre_borrow_action(Fp8PrefillMode::Compact, true, false, false, mb(500), 0) == Fp8PreBorrowAction::EvictResOnly &&
+                  fp8_pre_borrow_action(Fp8PrefillMode::Off, false, false, false, 0, 0) == Fp8PreBorrowAction::None &&
+                  fp8_pre_borrow_action(Fp8PrefillMode::Off, true, false, false, 0, 0) == Fp8PreBorrowAction::ReleasePrefill &&
+                  fp8_pre_borrow_action(Fp8PrefillMode::Off, false, true, false, 0, 0) == Fp8PreBorrowAction::ReleasePrefill &&
+                  fp8_pre_borrow_action(Fp8PrefillMode::Off, true, true, true, 0, 0) == Fp8PreBorrowAction::None,
+                  "#260 follow-up 1: pre-borrow never shrinks scratch or trims when !fp8_, and keeps head_fp8_-only on Off");
+
+            Fp8PrefillConfig cfg_fc = cfg;
+            cfg_fc.tokens = 24576;
+            const Fp8PrefillPlan full_m = size_fp8_prefill_mode(cfg_fc, Fp8PrefillMode::Full, 0);
+            const Fp8PrefillPlan comp_m = size_fp8_prefill_mode(cfg_fc, Fp8PrefillMode::Compact, 0);
+            const size_t full_scr = full_m.init_bytes, comp_scr = comp_m.init_bytes;
+            const size_t freed_scr = full_scr - comp_scr;
+            check(comp_m.peak_bytes > full_scr && full_scr > comp_scr && freed_scr > mb(50),
+                  "#260 follow-up 1 setup: Full -> Compact shrinks >50 MiB while Compact peak exceeds Full scratch");
+            cfg_fc.fp8_now = full_scr;
+
+            // (a) Non-small-card borrow_banks spare check: shrinking before borrow_banks double-counts freed_scr and
+            //     borrows fewer banks, leaving post-growth free VRAM below the 384 MiB spare; post-borrow shrink keeps it.
+            auto run_borrow = [&](bool shrink_before_borrow) {
+                tqllm::PrefillPlan plan, ledger;
+                plan.trunk_peak = mb(900); plan.catchup_peak = mb(500); plan.need = mb(1000); plan.release = 0;
+                ledger = plan;
+                Fp8AdmitInput ain;
+                ain.free_now = mb(980); ain.banks_total = mb(480); ain.cfg = cfg_fc;
+                const Fp8PrefillPlan ad = admit_fp8_prefill(ain, plan, ledger);
+                check(ad.mode == Fp8PrefillMode::Compact, "#260 follow-up 1a: admits Compact with retained Full scratch");
+                size_t free_b = ain.free_now + (shrink_before_borrow ? freed_scr : 0);
+                std::set<int> res; for (int l = 0; l < 8; ++l) res.insert(l);
+                tqllm::BankLedger::Ops ops;
+                ops.lru_layers = [&] { return std::vector<int>(res.begin(), res.end()); };
+                ops.bank_bytes = [&](int) { return mb(60); };
+                ops.release = [&](int l) { res.erase(l); free_b += mb(60); };
+                ops.refill = [&](int) { return true; };
+                ops.free_bytes = [&] { return free_b; };
+                tqllm::BankLedger bl(std::move(ops));
+                const size_t spare = tqllm::borrow_spare_bytes(ledger, false);
+                tqllm::borrow_banks(bl, ledger, tqllm::BorrowMode::Auto, 0, {}, spare);
+                if (!shrink_before_borrow) {
+                    free_b += freed_scr;
+                    ledger.need = tqllm::prefill_add_sat(ledger.need, fp8_shrink_need_delta(ad.peak_bytes, full_scr, comp_scr));
+                }
+                return std::tuple<size_t, size_t, size_t, size_t>{free_b, mb(1000) + (ad.peak_bytes - comp_scr), spare, ledger.need};
+            };
+            const auto [free_bug, peak_bug, spare_bug, need_bug] = run_borrow(true);
+            const auto [free_fix, peak_fix, spare_fix, need_fix] = run_borrow(false);
+            check(free_bug < peak_bug + spare_bug && free_fix >= peak_fix + spare_fix &&
+                  need_fix == peak_fix && need_bug < peak_bug &&
+                  kv_to_device_keep_free(need_fix, mb(100), mb(256)) == peak_fix - mb(100),
+                  "#260 follow-up 1a: post-borrow shrink + fp8_shrink_need_delta prevents borrow_banks/kv_to_device double-count");
+
+            // (b) PlanShort / make_room OOM guard: when available banks cannot cover Full->Compact peak, pre-borrow shrink
+            //     double-counts freed_scr and silently skips make_room / PlanShort, while post-borrow shrink catches it.
+            auto catches_short = [&](bool shrink_before_borrow) {
+                tqllm::PrefillPlan plan, ledger;
+                plan.trunk_peak = mb(900); plan.catchup_peak = mb(500); plan.need = mb(1000); plan.release = 0;
+                ledger = plan;
+                Fp8AdmitInput ain;
+                ain.small_card = true; ain.free_now = mb(980); ain.banks_total = mb(32);
+                ain.cfg = cfg_fc; ain.cfg.env_override = 1;  // forced Compact despite short banks
+                (void) admit_fp8_prefill(ain, plan, ledger);
+                size_t free_b = ain.free_now + (shrink_before_borrow ? freed_scr : 0);
+                std::set<int> res{0};
+                tqllm::BankLedger::Ops ops;
+                ops.lru_layers = [&] { return std::vector<int>(res.begin(), res.end()); };
+                ops.bank_bytes = [&](int) { return mb(32); };
+                ops.release = [&](int l) { res.erase(l); free_b += mb(32); };
+                ops.refill = [&](int) { return true; };
+                ops.free_bytes = [&] { return free_b; };
+                tqllm::BankLedger bl(std::move(ops));
+                try { tqllm::borrow_banks(bl, ledger, tqllm::BorrowMode::Auto, 0, {}, 0); return false; }
+                catch (const tqllm::PlanShort &) { return true; }
+            };
+            check(!catches_short(true) && catches_short(false),
+                  "#260 follow-up 1b: keeping Full scratch during borrow_banks catches OOM PlanShort instead of double-counting");
+            check(fp8_shrink_need_delta(mb(180), mb(132), mb(60)) == mb(72) &&
+                  fp8_shrink_need_delta(mb(100), mb(132), mb(60)) == mb(40) &&
+                  fp8_shrink_need_delta(mb(50), mb(132), mb(60)) == 0 &&
+                  fp8_shrink_need_delta(mb(180), mb(60), mb(60)) == 0,
+                  "#260 follow-up 1: fp8_shrink_need_delta handles peak > before, before > peak > after, and no-op cases");
+        }
+        // #260 follow-up Edge 2: release_fp8_if_needed drops fp8_+fp8_tmp_ when resident_used==0 but retains cached
+        // head_fp8_ while free_bytes >= keep_b, dropping head_fp8_ only when free_bytes < keep_b (and !keep_buffers).
+        {
+            check(should_release_fp8_prefill(false, 0, mb(4000), mb(1536)) &&
+                  !should_release_head_fp8(false, mb(4000), mb(1536)) &&
+                  !should_release_head_fp8(false, mb(1536), mb(1536)) &&
+                  should_release_head_fp8(false, mb(1536) - 1, mb(1536)) &&
+                  !should_release_head_fp8(true, mb(100), mb(1536)),
+                  "#260 follow-up 2: head_fp8_ survives borrowed prefill when free >= keep_b and drops when free < keep_b");
+        }
     }
     {   // #241 follow-up (RTX 5060 Ti 16 GB, --np 1, --prompt-cache on): after Hindsight traffic a 119K prompt that starts a
         // new conversation was refused "12122 MB needed, 12085 MB free after releasing 40 banks" (37 MB short). The slot
@@ -171,15 +536,19 @@ int main() {
               !qsa_gather_shared_ready(true, false, slice64_rows, decode_rows, 64) &&
               !qsa_gather_shared_ready(false, true, slice64_rows, decode_rows, 64),
               "qsa gather shared_ready: requires shared trunk gather AND shared_rows() >= init_rows");
-        // Finding 2 & 6: nb == 32..63 -> later 64-query slice is NOT ready; nb = 95 picks max(47, 48) = 48.
+        // Finding 2 & 6: nb in [17, 31] uses max(16, nb); nb == 32..63 -> later 64-query slice is NOT ready; nb = 95 picks 48.
         const int slice48_rows = qsa_gather_rows(qsa_host_gather_max_slice(48));
         check(qsa_host_gather_max_slice(16) == kQsaGatherDecodeQueries &&
+              qsa_host_gather_max_slice(17) == 17 &&
+              qsa_host_gather_max_slice(24) == 24 &&
+              qsa_host_gather_max_slice(31) == 31 &&
               qsa_host_gather_max_slice(48) == 48 &&
               qsa_host_gather_max_slice(64) == 64 &&
               qsa_host_gather_max_slice(95) == 48 &&
               qsa_host_gather_max_slice(96) == 64 &&
+              !qsa_gather_shared_ready(true, true, decode_rows, decode_rows, qsa_host_gather_max_slice(17)) &&
               !qsa_gather_shared_ready(true, true, slice48_rows, decode_rows, qsa_host_gather_max_slice(2048)),
-              "qsa gather slice: nb 32..63 sizes accurately and is not treated as ready for a 64-query slice");
+              "qsa gather slice: nb 17..31 and 32..63 size accurately and are not treated as ready for larger slices");
         // Reproduce grow3 ballast (np1_ballast_r1): 1968 -> 1774 at layer 3 -> 1094 at layer 7.
         {
             size_t free_b = mb(1774);
@@ -220,11 +589,303 @@ int main() {
             check(made == 10 && free_b == mb(1260) - 9 * cache_bytes,
                   "qsa gather grow3 clean: all 10 trunk attention layers fit (1260 -> ~971 MiB free)");
         }
-        // Finding 3: plan gather budget reflects real peak (~580 MiB for 10 trunk layers, ~612 MiB with MTP), not 320 MiB.
+        // Finding 3: plan gather budget reflects real peak (~580 MiB for 10 shared trunk layers). qsa_gather_plan_bytes(11)
+        // models 11 shared layers (+cache_bytes); MTP actually constructs with shared = false and always BF16 (attn_kv_fmt),
+        // so its private gather costs cache + 64-query scratch + cell maps (~290 MiB), not ~32 MiB.
         const size_t plan10 = qsa_gather_plan_bytes(10, row_bytes, cache_rows, 131080, 64);
         const size_t plan11 = qsa_gather_plan_bytes(11, row_bytes, cache_rows, 131080, 64);
-        check(plan10 > mb(575) && plan10 < mb(585) && plan11 > mb(607) && plan11 < mb(617) && plan11 - plan10 == cache_bytes,
-              "qsa gather plan budget: matches ~580 MiB (10 layers) / ~612 MiB (11 layers) peak instead of 320 MiB");
+        const size_t mtp_map_bytes = size_t(131080) * 8;
+        const size_t mtp_private_bf16 = qsa_gather_alloc_bytes(row_bytes, cache_rows, decode_rows, false, 64, 131080);
+        check(plan10 > mb(575) && plan10 < mb(585) && plan11 > mb(607) && plan11 < mb(617) &&
+              plan11 - plan10 == cache_bytes &&
+              mtp_private_bf16 == cache_bytes + slice64_bytes + mtp_map_bytes && mtp_private_bf16 > mb(285) && mtp_private_bf16 < mb(295),
+              "qsa gather plan budget: 10 shared trunk layers ~580 MiB; MTP private BF16 gather (shared = false) ~290 MiB");
+        // Follow-up item 2: remaining plan bytes charge unbuilt trunk layers and shrunk-scratch regrowth (and full peak for grid).
+        const size_t plan_map_bytes = size_t(131080) * 8;
+        check(qsa_gather_remaining_bytes(10, 0, 0, row_bytes, cache_rows, 131080, 64, false) == plan10 &&
+              qsa_gather_remaining_bytes(10, 1, slice64_rows, row_bytes, cache_rows, 131080, 64, false) == 9 * cache_bytes &&
+              qsa_gather_remaining_bytes(10, 10, decode_rows, row_bytes, cache_rows, 131080, 64, false) == slice64_bytes &&
+              qsa_gather_remaining_bytes(10, 10, slice64_rows, row_bytes, cache_rows, 131080, 64, false) == 0 &&
+              qsa_gather_remaining_bytes(10, 3, decode_rows, row_bytes, cache_rows, 131080, 64, false) == 7 * cache_bytes + slice64_bytes &&
+              qsa_gather_remaining_bytes(10, 10, slice64_rows, row_bytes, cache_rows, 131080, 64, true) == plan10 &&
+              qsa_gather_remaining_bytes(10, 0, 0, SIZE_MAX / 2, cache_rows, 131080, 64, false) == SIZE_MAX &&
+              qsa_gather_remaining_bytes(10, 1, 0, row_bytes, cache_rows, 131080, 64, false) == 9 * cache_bytes + slice64_bytes &&
+              qsa_gather_remaining_bytes(0, 0, 0, row_bytes, cache_rows, 131080, 64, false) == 0 &&
+              // Trunk-only split count (5, matching planned_host_gather_bytes) charges 0 when all 5 trunk layers are ready;
+              // passing MTP-inclusive 6 instead is what previously over-charged one cache_bytes.
+              qsa_gather_remaining_bytes(plan_attention_layers(10, 5, true, false), 5, slice64_rows, row_bytes, cache_rows, 131080, 64, false) == 0 &&
+              qsa_gather_remaining_bytes(plan_attention_layers(10, 5, true, true), 5, slice64_rows, row_bytes, cache_rows, 131080, 64, false) == cache_bytes &&
+              tqllm::prefill_add_sat(1024, SIZE_MAX) == SIZE_MAX && tqllm::prefill_add_sat(1024, 2048) == 3072 &&
+              qsa_host_gather_max_cells(131000, 0) == 131072 + 2 * kFullStepMaxN &&
+              qsa_host_gather_max_cells(131072, 131072) == 131072 + 2 * kFullStepMaxN &&
+              qsa_host_gather_max_cells(0, 0) == 2 * kFullStepMaxN &&
+              qsa_host_gather_need_cells(100, 17, 16) == 132 &&
+              qsa_host_gather_need_cells(100, 1, 95) == 195 &&
+              !qsa_gather_dpos_ready(1024, 2048, decode_rows, 16, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 2048, 0, 16, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 2048, 16, 16, 2051, true) &&
+              qsa_gather_dpos_ready(2048, 2048, decode_rows, 16, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 2048, decode_rows, 16, 2051, false) &&
+              !qsa_gather_dpos_ready(2048, 2048, decode_rows, 17, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 2048, decode_rows, 0, 2051, true) &&
+              !qsa_gather_dpos_ready(2048, 0, decode_rows, 16, 2051, true) &&
+              mtp_pending_reserve_bytes(true, false, true, mb(104)) == mb(104) + tqllm::kExpertBankMaxPadding &&
+              mtp_pending_reserve_bytes(false, false, true, mb(104)) == 0 &&
+              mtp_pending_reserve_bytes(true, true, true, mb(104)) == 0 &&
+              mtp_pending_reserve_bytes(true, false, false, mb(104)) == 0 &&
+              mtp_pending_reserve_bytes(true, false, true, 0) == 0 &&
+              mtp_pending_reserve_bytes(true, false, true, SIZE_MAX) == SIZE_MAX &&
+              keep_refill_ledger(true, true, false) &&
+              keep_refill_ledger(false, true, true) &&
+              !keep_refill_ledger(false, true, false) &&
+              !keep_refill_ledger(false, false, true) &&
+              !keep_refill_ledger(true, false, true) &&
+              should_defer_refill(false, mb(104), mb(512), mb(512)) &&
+              should_defer_refill(false, mb(104), mb(512), mb(400)) &&
+              !should_defer_refill(false, mb(104), mb(512), mb(513)) &&
+              !should_defer_refill(false, mb(104), 0, mb(400)) &&
+              !should_defer_refill(false, 0, mb(512), mb(400)) &&
+              !should_defer_refill(true, mb(104), mb(512), mb(400)) &&
+              should_run_refill_rebuilds(false, 0) &&
+              should_run_refill_rebuilds(true, mb(104)) &&
+              !should_run_refill_rebuilds(false, mb(104)) &&
+              qsa_gather_growth_fits(sc_keep + size_t(2048) * 8, row_bytes, 1024, 2048, decode_rows, decode_rows, sc_keep) &&
+              !qsa_gather_growth_fits(sc_keep + size_t(2048) * 8 - 1, row_bytes, 1024, 2048, decode_rows, decode_rows, sc_keep) &&
+              qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8), row_bytes, 2048, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
+              !qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8) - 1, row_bytes, 2048, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
+              qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8) + size_t(2048) * 8, row_bytes, 1024, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
+              !qsa_gather_growth_fits(sc_keep + size_t(qsa_gather_rows(48)) * (row_bytes + 8) + size_t(2048) * 8 - 1, row_bytes, 1024, 2048, decode_rows, qsa_gather_rows(48), sc_keep) &&
+              qsa_gather_growth_fits(0, row_bytes, 2048, 2048, decode_rows, decode_rows, sc_keep) &&
+              plan10 == 10 * cache_bytes + slice64_bytes + plan_map_bytes,
+              "qsa gather remaining bytes: charges unbuilt trunk layers, shrunk-scratch regrowth, and full peak on grid");
+        // prefill_plan and apply_layer_outer_group saturate SIZE_MAX context_bytes / group terms instead of wrapping.
+        {
+            tqllm::PrefillShape ps;
+            ps.hidden = 2048; ps.hc = 4; ps.expert_ff = 512; ps.topk = 8; ps.experts = 256; ps.layers = 40;
+            ps.expert_block_bytes = 1699000; ps.wide_bf16 = true;
+            tqllm::PrefillTuning pt;
+            pt.chunk = 8192; pt.sub = 2048; pt.stage = 128; pt.arena_bytes = mb(128);
+            pt.context_bytes = SIZE_MAX; pt.policy.all_experts_resident = true;
+            const auto sat_ctx = tqllm::prefill_plan(ps, pt, 1024, size_t(16) << 30);
+            pt.context_bytes = 0; pt.context_bytes_per_token = SIZE_MAX / 2;
+            const auto sat_mul = tqllm::prefill_plan(ps, pt, 1024, size_t(16) << 30);
+            tqllm::PrefillPlan outer_sat = sat_ctx;
+            outer_sat.trunk_peak = size_t(4) << 30;
+            outer_sat.catchup_peak = size_t(2) << 30;
+            outer_sat.need = SIZE_MAX;
+            tqllm::apply_layer_outer_group(outer_sat, size_t(8) << 30, size_t(16) << 30);
+            const std::vector<std::pair<int, int>> spans = {{0, 1024}, {1024, 2048}, {2048, 3072}};
+            const size_t g_sat = tqllm::prefill_mul_sat(size_t(layer_outer_group_tokens(spans, 3, 2)), SIZE_MAX / 2);
+            check(sat_ctx.need == SIZE_MAX && sat_ctx.host_copies > 0 &&
+                  sat_mul.need == SIZE_MAX && sat_mul.host_copies > 0 &&
+                  outer_sat.need == SIZE_MAX && outer_sat.release == SIZE_MAX - (size_t(16) << 30) &&
+                  g_sat == SIZE_MAX && tqllm::prefill_add_sat(outer_sat.need, 4096) == SIZE_MAX,
+                  "prefill_plan and layer-outer saturation: SIZE_MAX context/group terms never wrap");
+        }
+        // Incremental scratch regrowth check for an existing gather (no cache or cell maps re-charged).
+        const size_t slice24_bytes = row_bytes * size_t(qsa_gather_rows(24)) + size_t(qsa_gather_rows(24)) * 8;
+        check(qsa_gather_fits(sc_keep + slice24_bytes, row_bytes, 0, decode_rows, false, sc_keep, 24, 0) &&
+              !qsa_gather_fits(sc_keep + slice24_bytes - 1, row_bytes, 0, decode_rows, false, sc_keep, 24, 0),
+              "qsa gather scratch regrowth: guards exact incremental rows for nb = 24");
+        // Follow-up item 4: MTP reclaim threshold honors spare + kExpertBankMaxPadding and can_refill_lent_bytes.
+        const size_t mtp_pad_keep = qsa_gather_mtp_keep_bytes(sc_keep, sc_keep);
+        const size_t borderline_free = mb(104) + sc_keep + tqllm::kExpertBankMaxPadding - 1;
+        check(mtp_pad_keep == sc_keep + tqllm::kExpertBankMaxPadding &&
+              qsa_gather_mtp_action(borderline_free, mb(104), sc_keep, slice64_rows, decode_rows, true) == GatherReclaim::None &&
+              qsa_gather_mtp_action(borderline_free, mb(104), mtp_pad_keep, slice64_rows, decode_rows, true) == GatherReclaim::ShrinkShared &&
+              !tqllm::can_refill_lent_bytes(borderline_free, mb(104), sc_keep) &&
+              tqllm::can_refill_lent_bytes(borderline_free + 1, mb(104), sc_keep) &&
+              !tqllm::can_refill_lent_bytes(mb(104), mb(104), sc_keep) &&
+              qsa_gather_mtp_keep_bytes(sc_keep, SIZE_MAX) == SIZE_MAX,
+              "qsa gather MTP refill: padded keep triggers shrink/release and matches can_refill_lent_bytes");
+        // Round 6: HostGatherEpoch isolates cross-instance (owner) and cross-slot (keys) cache state.
+        {
+            const int owner1 = 1, owner2 = 2, k1 = 1, k2 = 2;
+            HostGatherEpoch ep;
+            check(!ep.ok(0, &owner1, &k1), "host gather epoch: default rejects d_pos");
+            ep.mark_fresh(0, &owner1);
+            check(ep.ok(0, &owner1, &k1) && !ep.ok(0, &owner2, &k1) && !ep.ok(1, &owner1, &k1),
+                  "host gather epoch: fresh_empty allows owner1 at matching epoch, rejects owner2 and stale epoch");
+            ep.bind_keys(0, &owner1, &k1);
+            check(ep.ok(0, &owner1, &k1) && !ep.ok(0, &owner1, &k2) && !ep.ok(0, &owner2, &k1),
+                  "host gather epoch: binding slot0 keys blocks slot1 keys and owner2 even at same kv_epoch");
+            ep.bind_keys(0, &owner1, &k2);
+            check(ep.ok(0, &owner1, &k1) && !ep.ok(0, &owner1, &k2),
+                  "host gather epoch: bind_keys does not overwrite already-bound slot keys");
+            ep.mark_reset(0, &owner1, &k2);
+            check(!ep.ok(0, &owner1, &k1) && ep.ok(0, &owner1, &k2),
+                  "host gather epoch: mark_reset transfers validity to slot1 keys");
+            ep.clear();
+            check(!ep.ok(0, &owner1, &k2), "host gather epoch: clear invalidates entry");
+        }
+        const auto part = [](int cells, int rows, int width) { return qsa_gather_small_slice(cells, 131691, rows, width); };
+        check(part(262176, decode_rows, 2051) == kQsaGatherDecodeQueries && part(262176, 5 * 2051, 2051) == 5 && !part(262176, 2050, 2051) &&
+              !part(131072, decode_rows, 2051) && !part(262176, decode_rows, 0), "host gather: a slice that does not fit goes in parts through the existing rows");
+        // Follow-up item 5: 64-query prefill refusal does not poison 16-query decode gather in the same bank_epoch.
+        {
+            HostGatherOom rec;
+            check(!rec.skips(3, slice64_rows) && !rec.skips(3, decode_rows), "host gather oom: default skips nothing");
+            rec.record(3, slice64_rows);
+            check(rec.skips(3, slice64_rows) && !rec.skips(3, decode_rows) && !rec.skips(3, slice48_rows) &&
+                  !rec.skips(4, slice64_rows),
+                  "host gather oom: 64-query refusal skips 64, allows 16/48 in same epoch and 64 in next epoch");
+            rec.record(3, decode_rows);
+            check(rec.skips(3, decode_rows) && rec.skips(3, slice48_rows) && rec.skips(3, slice64_rows),
+                  "host gather oom: smaller refusal lowers threshold for epoch");
+            rec.record(4, slice64_rows);
+            check(rec.skips(4, slice64_rows) && !rec.skips(4, decode_rows),
+                  "host gather oom: new epoch replaces earlier smaller threshold");
+            std::vector<HostGatherOom> ooms(2);
+            ooms[0].record(7, slice64_rows);
+            ooms[1].record(7, decode_rows);
+            int dec_tried = 0, pf_tried = 0;
+            kv_gathers_after_prompt(ooms, false, {0, 1}, [&](size_t l) {
+                if (!ooms[l].skips(7, decode_rows)) ++dec_tried;
+                if (!ooms[l].skips(7, slice64_rows)) ++pf_tried;
+            });
+            check(dec_tried == 1 && pf_tried == 0,
+                  "kv_gathers_after_prompt(HostGatherOom): without mid-prompt move, layer 0 allows decode while skipping 64");
+            dec_tried = 0;
+            kv_gathers_after_prompt(ooms, true, {0, 1}, [&](size_t l) {
+                if (!ooms[l].skips(7, decode_rows)) ++dec_tried;
+            });
+            check(dec_tried == 2,
+                  "kv_gathers_after_prompt(HostGatherOom): mid-prompt move clears refusal records");
+        }
+        // Follow-up item 3: transactional QsaScratchState need() and shrink(0) under injected OOM faults.
+        {
+            struct FakeMem {
+                int next_id = 1, op = 0, fail_at = -1, syncs = 0;
+                std::set<void *> live;
+                void * alloc(size_t) {
+                    if (op++ == fail_at) throw std::runtime_error("out of memory");
+                    void * p = reinterpret_cast<void *>(uintptr_t(next_id++ << 4));
+                    live.insert(p);
+                    return p;
+                }
+                void zero(void *, size_t) {
+                    if (op++ == fail_at) throw std::runtime_error("out of memory");
+                }
+                size_t scan_temp(void *, void *, int n) { return size_t(n) * 4; }
+                void sync() {
+                    ++syncs;
+                    if (op++ == fail_at) throw std::runtime_error("out of memory");
+                }
+                void free_one(void * p) { live.erase(p); }
+            };
+            // Fresh shared scratch: fail at every step (flags, map, zero, ctl, ctl zero, k, v, pos, list, sync).
+            bool all_atomic = true;
+            for (int f = 0; f < 10; ++f) {
+                FakeMem mem; mem.fail_at = f;
+                tqllm_cuda::QsaScratchState g;
+                bool threw = false;
+                try {
+                    tqllm_cuda::qsa_scratch_need(
+                        g, 64, 16, 1024, 1024,
+                        [&](size_t b) { return mem.alloc(b); },
+                        [&](void * p, size_t b) { mem.zero(p, b); },
+                        [&](void * nf, void * nm, int n) { return mem.scan_temp(nf, nm, n); },
+                        [&] { mem.sync(); },
+                        [&](void * p) { mem.free_one(p); });
+                } catch (const std::runtime_error &) { threw = true; }
+                all_atomic = all_atomic && threw && mem.live.empty() && !g.has_any_buffer() &&
+                             g.cells == 0 && g.rows == 0 && g.row_k_bytes == 0 && g.row_v_bytes == 0;
+            }
+            check(all_atomic, "qsa scratch need: fresh partial OOM at every step frees locals and leaves state empty");
+            // Existing shared scratch: fail during growth (retired and old pointers must stay intact).
+            {
+                FakeMem mem;
+                tqllm_cuda::QsaScratchState g;
+                auto run = [&](int cells, int rows, int fail_at) {
+                    mem.op = 0; mem.fail_at = fail_at;
+                    tqllm_cuda::qsa_scratch_need(
+                        g, cells, rows, 1024, 1024,
+                        [&](size_t b) { return mem.alloc(b); },
+                        [&](void * p, size_t b) { mem.zero(p, b); },
+                        [&](void * nf, void * nm, int n) { return mem.scan_temp(nf, nm, n); },
+                        [&] { mem.sync(); },
+                        [&](void * p) { mem.free_one(p); });
+                };
+                run(64, 16, -1);
+                const size_t base_live = mem.live.size();
+                void * old_k = g.k; void * old_v = g.v; void * old_f = g.flags;
+                bool threw = false;
+                try { run(128, 32, 4); } catch (const std::runtime_error &) { threw = true; }
+                check(threw && mem.live.size() == base_live && g.cells == 64 && g.rows == 16 &&
+                      g.k == old_k && g.v == old_v && g.flags == old_f && g.retired.empty(),
+                      "qsa scratch need: growth partial OOM preserves live buffers and retired list");
+                run(128, 32, -1);
+                check(g.cells == 128 && g.rows == 32 && g.retired.size() == 6 && g.retired_bytes > 0,
+                      "qsa scratch need: growth retires replaced buffers with byte accounting");
+                // shrink(dec_rows) when rows == 32 frees retired + shrinks cleanly.
+                const size_t shrunk = tqllm_cuda::qsa_scratch_shrink(
+                    g, 16, [&] { mem.sync(); }, [&](void * p) { mem.free_one(p); },
+                    [&](int c, int r, size_t, size_t) { run(c, r, -1); });
+                check(shrunk > 0 && g.rows == 16 && g.retired.empty() && g.retired_bytes == 0,
+                      "qsa scratch shrink(16): frees retired buffers and shrinks rows cleanly");
+                // shrink(0) when rows == 0 but buffers/retired remain must still free everything.
+                void * stranded = mem.alloc(64);
+                g.retired.push_back(stranded); g.retired_bytes += 64;
+                g.rows = 0; g.row_k_bytes = 0; g.row_v_bytes = 0;
+                const size_t freed_zero = tqllm_cuda::qsa_scratch_shrink(
+                    g, 0, [&] { mem.sync(); }, [&](void * p) { mem.free_one(p); },
+                    [&](int, int, size_t, size_t) { check(false, "shrink(0) must not reallocate"); });
+                check(freed_zero > 0 && mem.live.empty() && !g.has_any_buffer() && g.cells == 0 && g.rows == 0,
+                      "qsa scratch shrink(0): frees non-null and retired buffers even when rows == 0");
+                const int syncs_before = mem.syncs;
+                check(tqllm_cuda::qsa_scratch_shrink(
+                          g, 0, [&] { mem.sync(); }, [&](void * p) { mem.free_one(p); },
+                          [&](int, int, size_t, size_t) {}) == 0 && mem.syncs == syncs_before,
+                      "qsa scratch shrink(0): empty scratch is a no-op without device sync");
+            }
+            // Scan mode partial OOM (temp alloc fails) + shrink(dec_rows) failure leaves state zeroed with no leaks.
+            {
+                FakeMem mem;
+                tqllm_cuda::QsaScratchState g;
+                g.scan = true; g.owned = true;
+                mem.op = 0; mem.fail_at = 2;
+                bool threw = false;
+                try {
+                    tqllm_cuda::qsa_scratch_need(
+                        g, 64, 16, 1024, 1024,
+                        [&](size_t b) { return mem.alloc(b); },
+                        [&](void * p, size_t b) { mem.zero(p, b); },
+                        [&](void * nf, void * nm, int n) { return mem.scan_temp(nf, nm, n); },
+                        [&] { mem.sync(); },
+                        [&](void * p) { mem.free_one(p); });
+                } catch (const std::runtime_error &) { threw = true; }
+                check(threw && mem.live.empty() && !g.has_any_buffer(),
+                      "qsa scratch need (scan): temp OOM frees flags/map and leaves state empty");
+                mem.op = 0; mem.fail_at = -1;
+                tqllm_cuda::qsa_scratch_need(
+                    g, 64, 32, 1024, 1024,
+                    [&](size_t b) { return mem.alloc(b); },
+                    [&](void * p, size_t b) { mem.zero(p, b); },
+                    [&](void * nf, void * nm, int n) { return mem.scan_temp(nf, nm, n); },
+                    [&] { mem.sync(); },
+                    [&](void * p) { mem.free_one(p); });
+                threw = false;
+                try {
+                    tqllm_cuda::qsa_scratch_shrink(
+                        g, 16, [&] { mem.sync(); }, [&](void * p) { mem.free_one(p); },
+                        [&](int c, int r, size_t kr, size_t vr) {
+                            mem.op = 0; mem.fail_at = 1;
+                            tqllm_cuda::qsa_scratch_need(
+                                g, c, r, kr, vr,
+                                [&](size_t b) { return mem.alloc(b); },
+                                [&](void * p, size_t b) { mem.zero(p, b); },
+                                [&](void * nf, void * nm, int n) { return mem.scan_temp(nf, nm, n); },
+                                [&] { mem.sync(); },
+                                [&](void * p) { mem.free_one(p); });
+                        });
+                } catch (const std::runtime_error &) { threw = true; }
+                check(threw && g.rows == 0 && !g.k && !g.v && !g.pos && g.row_k_bytes == 0 && g.row_v_bytes == 0 &&
+                      mem.live.size() == 3,
+                      "qsa scratch shrink(16): failed realloc leaves rows=0, row_bytes=0, and keeps cell buffers valid");
+                g.release_all([&](void * p) { mem.free_one(p); });
+                check(mem.live.empty(), "qsa scratch release_all frees remaining scan cell buffers");
+            }
+        }
         // Genuinely low VRAM / 3.3 gate post-refill decode (150-512 MiB free) must still refuse safely without OOM.
         check(!qsa_gather_fits(mb(512), row_bytes, cache_rows, decode_rows, true, sc_keep, kQsaGatherDecodeQueries, max_cells),
               "qsa gather low VRAM: 512 MiB post-refill decode refuses to protect the 512 MiB reserve");
@@ -246,7 +907,7 @@ int main() {
               qsa_gather_alloc_bytes(SIZE_MAX / 2, cache_rows, decode_rows, true, 64, max_cells) == SIZE_MAX &&
               qsa_gather_rows(-5) == 0 &&
               qsa_gather_rows(INT_MAX) == INT_MAX &&
-              select_prefill_reserve_bytes(true, LONG_MAX, true, true) == ((SIZE_MAX >> 20) << 20),
+              select_prefill_reserve_bytes(true, LONG_MAX, true, true) == (size_t(std::min<uint64_t>(uint64_t(LONG_MAX), uint64_t(SIZE_MAX >> 20))) << 20),
               "qsa gather overflow safety: guards row_bytes*rows, negative/huge queries, and LONG_MAX reserve_mb");
         check(!qsa_gather_fits(mb(100), mb(200), 1, 0, true, sc_keep, kQsaGatherDecodeQueries, max_cells),
               "qsa gather underflow: free < need refuses cleanly");
@@ -651,13 +1312,13 @@ int main() {
             std::vector<int> e; for (int b = from; b < P; b = e.back()) e.push_back(turn_piece_end({}, b, P, turn_piece_chunk({}, from, P, grid, ch))); return e; };
         check(pieces(24576, 45176, pick(11776, true, true)[0], 21504) == std::vector<int>({45176}), "#271: the resumed 45.2K turn is one chunk");
         check(pieces(24576, 45176, 28672, 21504) == std::vector<int>({28672, 45176}), "#271: on the moved grid it was two");
-        // #387: at 12032 MB block 2048 does not fit beside a 28672 chunk (the 320 MB of gathers are counted), and the grid took it with
-        // block 512, 3 MB to spare: 4.50 s a chunk. One step down in the chunk keeps the whole block: 3.41 s a chunk of 24576
+        // #387: at 12048 MB (shifted +16 MB for the +9 MB net GPU pf_idx tail table) block 2048 does not fit beside a 28672
+        // chunk (320 MB gathers counted), and the grid took block 512, ~10 MB to spare (4.50 s/chunk vs 3.41 s/chunk at 24576)
         const auto choose = [&](double room, bool built, bool step) {
             return tqllm::prefill_choice(s, tune(built, true), whole, mb(room), mtp, 0, 32768, 2048, 2048, step); };
-        const auto was = choose(12032, true, false), now = choose(12032, true, true);
+        const auto was = choose(12048, true, false), now = choose(12048, true, true);
         check(was.chunk == 28672 && was.block == 512 && now.chunk == 24576 && now.block == 2048,
-              "#387: at 12032 MB the grid is 24576 / 2048, before 28672 / 512 (got " + std::to_string(now.chunk) + " / " + std::to_string(now.block) + ")");
+              "#387: at 12048 MB the grid is 24576 / 2048, before 28672 / 512 (got " + std::to_string(now.chunk) + " / " + std::to_string(now.block) + ")");
         for (int room = 6144; room <= 16384; room += 128) {
             const auto o = choose(room, true, false), n = choose(room, true, true), first = choose(room, false, true);
             const std::string at = " (room " + std::to_string(room) + " MB)";
@@ -898,6 +1559,66 @@ int main() {
         check(keep_dfl < p_long.keep && keep_dfl + arena_dec + drafter_b <= 3243 * kMiB &&
                   3243 * kMiB > keep_dfl + 768 * kMiB,
               "3090 UD-IQ4_XS 140K keeps batched DFlash2 and draft head at 3,243 MiB free after 256 banks");
+        // Regression: on a 24 GB card with ~780 MiB held by a display server (19,268 MiB free without banks),
+        // size_banks(p_long.keep) leaves 2,628 MiB free after 256 banks, below keep_dfl + arena_dec + drafter_b
+        // (2,874 MiB), which drops batched DFlash2. dflash_bank_keep_bytes reserves the full DFlash2 floor up front.
+        const int partial_np = np_max(false, 0, q4_ud.experts);
+        const bool res_np4 = should_reserve_batched_dflash(true, false, 4, partial_np);
+        const size_t bank_keep_dfl = res_np4
+            ? dflash_bank_keep_bytes(p_long.keep, keep_dfl, arena_dec, drafter_b, false)
+            : p_long.keep;
+        const int d_slots = tqllm::auto_expert_slots(19268 * kMiB, bank_keep_dfl, slot_ud, q4_ud.experts);
+        check(res_np4 && d_slots == 252 &&
+                  batched_dflash_min_free_bytes(keep_dfl, arena_dec, drafter_b, false) == keep_dfl + arena_dec + drafter_b &&
+                  batched_dflash_min_free_bytes(864 * kMiB, arena_dec, drafter_b, true) == 864 * kMiB &&
+                  batched_dflash_min_free_bytes(SIZE_MAX - 10, arena_dec, drafter_b, false) == SIZE_MAX &&
+                  batched_dflash_min_free_bytes(1, SIZE_MAX, drafter_b, false) == SIZE_MAX &&
+                  bank_keep_dfl == keep_dfl + arena_dec + drafter_b &&
+                  batched_dflash_fits_after_banks(19268 * kMiB - size_t(d_slots) * slot_ud, keep_dfl, arena_dec, drafter_b) &&
+                  !batched_dflash_fits_after_banks(19268 * kMiB - 256 * slot_ud, keep_dfl, arena_dec, drafter_b) &&
+                  !batched_dflash_fits_after_banks(SIZE_MAX - 1, SIZE_MAX - 10, arena_dec, drafter_b, false) &&
+                  batched_dflash_fits_after_banks(SIZE_MAX, SIZE_MAX - 10, arena_dec, drafter_b, false) &&
+                  dflash_bank_keep_bytes(bank_keep_dfl + 128 * kMiB, keep_dfl, arena_dec, drafter_b, false) ==
+                      bank_keep_dfl + 128 * kMiB &&
+                  dflash_bank_keep_bytes(864 * kMiB, 864 * kMiB, arena_dec, drafter_b, true) == 864 * kMiB &&
+                  dflash_bank_keep_bytes(p_long.keep, SIZE_MAX - 10, arena_dec, drafter_b, false) == SIZE_MAX,
+              "dflash_bank_keep_bytes reserves batched DFlash2 floor (252 slots via auto_expert_slots) with saturating min-free helper");
+
+        // Regression (--np > 16): partial residency is illegal above np_max(false, 0, experts) == 16, so bank_keep
+        // must not rise above need and shed slots below 256 before the drop-DFlash2 check can recover.
+        const bool res_np16 = should_reserve_batched_dflash(true, false, 16, partial_np);
+        const bool res_np17 = should_reserve_batched_dflash(true, false, 17, partial_np);
+        const bool res_np20 = should_reserve_batched_dflash(true, false, 20, partial_np);
+        const size_t bank_keep_np20 = res_np20
+            ? dflash_bank_keep_bytes(p_long.keep, keep_dfl, arena_dec, drafter_b, false)
+            : p_long.keep;
+        check(partial_np == 16 && res_np16 && !res_np17 && !res_np20 &&
+                  bank_keep_np20 == p_long.keep &&
+                  tqllm::auto_expert_slots(19268 * kMiB, bank_keep_np20, slot_ud, q4_ud.experts) == 256,
+              "np > 16 does not raise bank_keep or shed expert slots before dropping batched DFlash2");
+
+        // Regression (dual-drafter mtp+dflash on --np > 1): spec_step() disables batched DFlash2 when mtp_cache is
+        // present and spec_advance() falls back to MTP when non-resident, so bank_keep must stay at need (256/256).
+        const bool res_dual = should_reserve_batched_dflash(true, true, 4, partial_np);
+        const size_t bank_keep_dual = res_dual
+            ? dflash_bank_keep_bytes(p_long.keep, keep_dfl, arena_dec, drafter_b, false)
+            : p_long.keep;
+        check(!res_dual && !should_reserve_batched_dflash(false, false, 4, partial_np) &&
+                  bank_keep_dual == p_long.keep &&
+                  tqllm::auto_expert_slots(19268 * kMiB, bank_keep_dual, slot_ud, q4_ud.experts) == 256,
+              "dual-drafter mtp+dflash on --np > 1 keeps full 256/256 residency instead of shedding for unused DFlash2");
+
+        // Regression (--split layer peer-triggered post-bank resize): Rank 1 with active batched DFlash2 and
+        // fr_after >= post_need must keep bank_keep (252 slots) instead of resizing back to post_need (256 slots).
+        const size_t peer_resize_keep = post_bank_resize_keep_bytes(true, true, 2628 * kMiB, p_long.keep, bank_keep_dfl);
+        check(peer_resize_keep == bank_keep_dfl &&
+                  tqllm::auto_expert_slots(19268 * kMiB, peer_resize_keep, slot_ud, q4_ud.experts) == 252 &&
+                  post_bank_resize_keep_bytes(true, true, p_long.keep - 1, p_long.keep, bank_keep_dfl) == p_long.keep &&
+                  post_bank_resize_keep_bytes(true, false, 2628 * kMiB, p_long.keep, bank_keep_dfl) == p_long.keep &&
+                  post_bank_resize_keep_bytes(false, true, 2628 * kMiB, p_long.keep, bank_keep_dfl) == p_long.keep &&
+                  post_bank_resize_keep_bytes(true, true, 4000 * kMiB, bank_keep_dfl + 128 * kMiB, bank_keep_dfl) ==
+                      bank_keep_dfl + 128 * kMiB,
+              "post_bank_resize_keep_bytes preserves batched DFlash2 floor (252 slots) on peer-triggered --split layer resize");
 
         // Regression: warm reuse of an already-allocated 129K slot (own_have=129121) only checks incremental growth,
         // so 627 MiB free does not shrink banks on warm TTFT probes.
@@ -1029,6 +1750,65 @@ int main() {
         check(!pins(tqxm, ram64, free64 - 13 * GiB, 1, 65536, true, 0, false), "64 GB RAM with 13 GB more in use by other programs");
         check(!pins(iq4, 121 * GiB, iq4 + 24 * GiB, 4, 1048576, false, 832, true), "GB10 with 24 GB left beside the table");
         check(!optional_pin_fits(100 * GiB, 50 * GiB, 0) && optional_pin_fits(50 * GiB, 50 * GiB, 0), "a table larger than what is available");
+        // #628: warning formatting uses binary MiB/GiB, avoids gate.sh's "skip" word match, handles unwarmed PLE, and keeps exact fit boundaries.
+        const auto has_gate_skip_word = [](const std::string & s) {
+            const auto is_word_or_path = [](unsigned char c) {
+                return std::isalnum(c) || c == '_' || c == '/' || c == '-';
+            };
+            std::string lo = s;
+            for (char & c : lo) c = char(std::tolower(static_cast<unsigned char>(c)));
+            for (const char * w : {"skipping", "skipped", "skips", "skip"}) {
+                const size_t len = std::strlen(w);
+                size_t pos = 0;
+                while ((pos = lo.find(w, pos)) != std::string::npos) {
+                    const bool left_ok = pos == 0 || !is_word_or_path(static_cast<unsigned char>(lo[pos - 1]));
+                    const bool right_ok = pos + len == lo.size() || !is_word_or_path(static_cast<unsigned char>(lo[pos + len]));
+                    if (left_ok && right_ok) return true;
+                    pos += len;
+                }
+            }
+            return false;
+        };
+        check(has_gate_skip_word("gpu mapping skipped") && !has_gate_skip_word("not mapped to GPU"),
+              "#628: gate.sh skip-word matcher catches 'skipped' and accepts 'not mapped to GPU'");
+        const std::string ple_warn = format_gpu_table_skip_warning(
+            "PLE", 21800000000ULL, 55000000000ULL, 38000000000ULL,
+            "using host gather (~35-40% slower decode)", "avail");
+        check(!optional_pin_fits(21800000000ULL, 55000000000ULL, 38000000000ULL) &&
+                  ple_warn == "tqllm: warning: PLE not mapped to GPU (20.3 GiB table, 51.2 GiB avail, 35.4 GiB kept); "
+                              "using host gather (~35-40% slower decode)\n" &&
+                  !has_gate_skip_word(ple_warn),
+              "#628: PLE warning formats binary GiB values, avoids 'skip', and ends with newline");
+        const std::string embd_warn = format_gpu_table_skip_warning(
+            "token_embd", 424 * kMiB, 1152 * kMiB, 1024 * kMiB, "using host lookup", "free");
+        check(embd_warn == "tqllm: warning: token_embd not mapped to GPU (424 MiB table, 1.1 GiB free, 1.0 GiB kept); "
+                           "using host lookup\n" &&
+                  !has_gate_skip_word(embd_warn),
+              "#628: token_embd warning formats binary MiB/GiB values matching release_gpu_embd_if_loaded");
+        const std::string boundary_warn = format_gpu_table_skip_warning(
+            "tbl", GiB - 1, GiB, 0ULL, "using host lookup");
+        check(boundary_warn == "tqllm: warning: tbl not mapped to GPU (1024 MiB table, 1.0 GiB avail, 0 MiB kept); "
+                               "using host lookup\n" &&
+                  !has_gate_skip_word(boundary_warn),
+              "#628: warning switches from MiB to GiB at 1 GiB and defaults mem label to avail");
+        const std::string null_warn = format_gpu_table_skip_warning(nullptr, 0ULL, 0ULL, 0ULL, "", nullptr);
+        check(null_warn == "tqllm: warning: table not mapped to GPU (0 MiB table, 0 MiB avail, 0 MiB kept); "
+                           "using host fallback\n" &&
+                  !has_gate_skip_word(null_warn),
+              "#628: warning handles null and empty strings safely");
+        const std::string unwarmed_warn = format_gpu_table_unwarmed_warning(
+            "PLE", 21800000000ULL, 30000000000ULL, "using host gather (~35-40% slower decode)");
+        check(unwarmed_warn == "tqllm: warning: PLE not mapped to GPU (20.3 GiB table not warmed in RAM, 27.9 GiB avail); "
+                               "using host gather (~35-40% slower decode)\n" &&
+                  !has_gate_skip_word(unwarmed_warn),
+              "#628: unwarmed PLE warning formats binary GiB values and avoids 'skip'");
+        const std::string unwarmed_null = format_gpu_table_unwarmed_warning(nullptr, 424 * kMiB, 0ULL, "");
+        check(unwarmed_null == "tqllm: warning: table not mapped to GPU (424 MiB table not warmed in RAM, 0 MiB avail); "
+                               "using host fallback\n" &&
+                  !has_gate_skip_word(unwarmed_null),
+              "#628: unwarmed warning handles null and empty strings safely");
+        check(!optional_pin_fits(1000ULL, 1499ULL, 500ULL) && optional_pin_fits(1000ULL, 1500ULL, 500ULL),
+              "#628: optional_pin_fits boundary is exact at avail == table + keep");
     }
 
     // #592: 16 GB RTX 5080, Qwen4-35B-A3B, --turn-chunks exact over 65 messages (87.7K and 45.1K prompts).

@@ -205,8 +205,10 @@ void usage() {
               << tqllm::engine_options_usage()
               << "  GET /admin/slots: allocated / active limit / busy / queued; POST /admin/slots {\"slots\": k}: live parallelism (np > 1)\n"
                  "  --drafter auto|dflash2|mtp: Qwen4-35B-A3B, one user (default auto): auto loads DFlash2 (next to the model or\n"
-                 "    downloaded once) and the MTP head, greedy requests draft with DFlash2, sampled ones with MTP; dflash2 = DFlash2\n"
-                 "    only; mtp = MTP head only (same as --no-auto-draft)\n"
+                 "    downloaded once) and chooses the sampled policy after GPU sizing (full-resident Ampere+ single-slot text\n"
+                 "    servers drop MTP and use coupled DFlash2 for greedy and sampled requests; partial-resident, Volta,\n"
+                 "    --mmproj, --self-spec, or TQFN_KEEP_MTP_WITH_DFLASH=1 servers keep MTP for sampled requests); dflash2 =\n"
+                 "    DFlash2 only; mtp = MTP head only (same as --no-auto-draft)\n"
                  "  --no-auto-draft: do not attach the default drafter (= --drafter mtp)\n"
                  "  --np N: serve N requests concurrently (batched verify; drafts with -md, else one token per step); --context is split evenly across them\n"
                  "  --idle-exit-seconds N: exit cleanly after N seconds with no request in flight (0 = disabled; frees VRAM in on-demand setups)\n"
@@ -825,17 +827,25 @@ int main(int argc, char ** argv) {
 #else
             const bool images = false;
 #endif
+#if defined(__APPLE__)
+            constexpr bool gguf_drafter = false;  // the Mac engine reads a DFlash2 folder (-md FOLDER), not the GGUF
+#else
+            constexpr bool gguf_drafter = true;
+#endif
             const auto wanted = [&](bool with_images) {
-                return tqllm::auto_drafter_wanted(arch, hidden, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np, fitq, with_images, !drafter_keep_mtp);
+                return tqllm::auto_drafter_wanted(arch, hidden, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np, fitq, with_images, !drafter_keep_mtp,
+                                                  gguf_drafter);
             };
             if (wanted(images)) {
                 const auto & f = *tqllm::auto_drafter_for(arch, hidden);
                 if (auto d = tqllm::auto_drafter_path(model_path, f); !d.empty()) {
                     engine.draft_model = d;
                     engine.draft_keep_mtp = drafter_keep_mtp;
-                    std::cerr << "tqserve: drafting with DFlash2 " << d << (drafter_keep_mtp ? " for greedy requests, the MTP head for sampled ones" : "")
+                    std::cerr << "tqserve: drafting with DFlash2 " << d << (drafter_keep_mtp ? " (auto: sampled policy chosen after GPU sizing)" : "")
                               << " (--drafter auto|dflash2|mtp to change)\n";
                 }
+            } else if (!gguf_drafter && !drafter_keep_mtp && engine.draft_model.empty() && tqllm::auto_drafter_for(arch, hidden)) {
+                std::cerr << "tqserve: --drafter dflash2: on a Mac the DFlash2 drafter must be a folder, give it with -md FOLDER; serving without it\n";
             } else if (images && wanted(false)) {
                 std::cerr << "tqserve: image input is on: the model's own MTP head drafts (--drafter dflash2: faster text, but image requests are refused)\n";
             } else if (engine.draft_model.empty() && !no_auto_draft && tqllm::auto_drafter_arch_known(arch) &&
@@ -1115,8 +1125,9 @@ int main(int argc, char ** argv) {
 #ifdef SIGPIPE
         std::signal(SIGPIPE, SIG_IGN);
 #endif
-    bool template_effort = false;  // the chat template reads reasoning_effort (the monitor chat then offers the levels)
-    bool template_has_max = false;
+    tqserve::TemplateEffortInfo template_te;
+    std::string template_src;
+    bool has_template = false;
     tqserve::PromptRenderer renderer;
     tqllm::Json default_kwargs;
     if (use_jinja || !template_file.empty()) {
@@ -1163,25 +1174,14 @@ int main(int argc, char ** argv) {
                 std::cerr << "tqserve: chat template: puts today's date into the prompt, so the same question can get another answer on another day; "
                              "fix the date with --chat-template-kwargs '{\"current_date\":\"YYYY-MM-DD\"}'\n";
             }
-            const auto te = tqserve::detect_template_effort(src);
-            template_effort = te.has_effort;
-            template_has_max = te.has_max;
-            if (te.verbatim && !tqserve::serve_options().keep_high) {
-                tqserve::serve_options().verbatim_effort = true;
-                if (!effort_set) effort = te.default_effort;
-                if (tqserve::serve_options().mistral_tools && te.has_max &&
-                    src.find("'medium'") == std::string::npos && src.find("\"medium\"") == std::string::npos) {
-                    tqserve::serve_options().mistral_effort = true;
-                }
-            }
-            if (te.has_effort && !tqserve::serve_options().mistral_effort &&
-                src.find("'off'") == std::string::npos && src.find("\"off\"") == std::string::npos) {
-                tqserve::serve_options().effort_no_off = true;
-            }
+            template_src = std::move(src);
+            has_template = true;
+            template_te = tqserve::detect_template_effort(template_src);
             // Match Hugging Face / vLLM / llama.cpp defaults when --reasoning is not passed explicitly: templates
             // with <think> or enable_thinking think by default unless a request disables it.
             if (!reasoning_set &&
-                (src.find("enable_thinking") != std::string::npos || src.find("<think>") != std::string::npos || template_effort)) {
+                (template_src.find("enable_thinking") != std::string::npos ||
+                 template_src.find("<think>") != std::string::npos || template_te.has_effort)) {
                 reasoning = true;
                 tqserve::serve_options().tools_effort_low =  // agent requests (tools) think briefly
                     tqserve::tools_effort_low_by_default(reasoning_set, effort_set);
@@ -1190,24 +1190,13 @@ int main(int argc, char ** argv) {
             }
         }
     }
+    const auto startup_effort = tqserve::resolve_startup_effort(
+        tqserve::serve_options(), template_te, template_src, has_template, effort, effort_set, reasoning, bool(renderer));
+    effort = startup_effort.default_effort;
     tqserve::AheadWorker<tqllm::Model> ahead_worker{model, generation_mutex, running};
 
         if (monitor) {  // levels: the template's reasoning_effort, or the native Qwen layout where the server writes the effort text
-            if (tqserve::serve_options().verbatim_effort) {
-                std::string mon_effort = effort;
-                if (tqserve::serve_options().mistral_effort) {
-                    if (!tqserve::normalize_mistral_effort(mon_effort, reasoning, effort_set).empty()) mon_effort = "high";
-                }
-                std::vector<std::string> lvls = tqserve::serve_options().mistral_effort
-                    ? std::vector<std::string>{"low", "high"}
-                    : std::vector<std::string>{"low", "medium", "high"};
-                if (template_has_max || tqserve::serve_options().mistral_effort) lvls.push_back("max");
-                monitor->reasoning(reasoning, lvls, mon_effort);
-            } else {
-                std::string def = effort == "minimal" ? "low" : (effort == "high" || effort == "max") ? "xhigh" : effort;
-                monitor->reasoning(reasoning, (template_effort || !renderer) ? std::vector<std::string>{"low", "medium", "xhigh"}
-                                                                             : std::vector<std::string>{}, def);
-            }
+            monitor->reasoning(reasoning, startup_effort.efforts, startup_effort.mon_effort);
         }
         std::cerr << "tqserve: engine turbo-tan/tqllm " TQLLM_COMMIT "\n";
         std::cerr << "tqserve: listening on " << host << ':' << port << " (model=" << name

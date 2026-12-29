@@ -69,6 +69,22 @@ int run_muse15_turn_reuse_case(const std::filesystem::path & dir, int gpu_count)
             check(e->prefix_reuse(0, second) == first.size(), mode, "cut answer: the prompt is kept");
             check(run(*e, second, 64) == want, mode, "cut answer: the reply equals the one after a short answer");
         }
+        // a chat shortened twice: rows overwritten before the first cut are gone after it too, so the second cut reads afresh.
+        // The lengths follow from the smallest ring: the first prompt laps it, the first cut fits it, the second ends in the lapped rows.
+        const auto & m = static_cast<const muse_detail::MuseEngine &>(*e);
+        const auto d = m.drafter_ring(m.sl(0)), t = m.model_ring(m.sl(0));
+        const uint32_t ring = uint32_t(d.ring > 0 && d.ring < t.ring ? d.ring : t.ring), window = uint32_t(d.ring > 0 && d.ring < t.ring ? d.window : t.window);
+        std::vector<uint32_t> text(2u * ring - window - 48u);
+        for (size_t i = 0; i < text.size(); ++i) text[i] = uint32_t(1 + (i * 11 + i / 7) % 58);
+        const std::vector<uint32_t> cut1(text.begin(), text.begin() + ring - 24), cut2(text.begin(), text.begin() + ring - window - 40);
+        e->spec_abort(0);
+        const auto fresh = run(*e, cut2, 64);
+        e->spec_abort(0);
+        run(*e, text, 1);
+        check(e->prefix_reuse(0, cut1) == cut1.size() - 1u, mode, "first cut: the prompt is kept");
+        run(*e, cut1, 1);
+        check(e->prefix_reuse(0, cut2) == 0u, mode, "second cut: overwritten rows are not reused");
+        check(run(*e, cut2, 64) == fresh, mode, "chat shortened twice: the reply equals a fresh one");
         auto off = make(false);
         run(*off, first, kLong);
         check(off->prefix_reuse(0, second) == 0u, mode, "cache off: nothing is kept");

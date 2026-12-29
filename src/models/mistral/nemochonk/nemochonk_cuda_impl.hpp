@@ -15,6 +15,7 @@
 #include "image_cache_key.hpp"
 #include "int8_gemm.cuh"
 #include "kv_store.hpp"
+#include "moe_dump.hpp"
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_plan.hpp"
 #include "os_file.hpp"
@@ -370,7 +371,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
                   size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false,
                   bool prompt_cache = true, int prefill_int8 = -1,
                   NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
-                  SplitFitHint * fit_hint = nullptr);
+                  SplitFitHint * fit_hint = nullptr,
+                  int chunk_override = 0, int super_max_override = 0);
     ~NemoChonkCuda() override;
 
     // Engine interface
@@ -440,6 +442,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     void init_background_preload(bool sync_tp = true);
     void refresh_preload_state_local(bool reset_cursor);
     void preload_full_banks_step_local(bool throw_on_error = false);
+    void preload_during_decode_step();
+    void maybe_retry_paused_preload_local(bool enforce_cooldown) noexcept;
     void maybe_retry_paused_preload() noexcept;
     void finish_preload_for_prompt(size_t new_tokens);
     void preload_full_banks();
@@ -454,6 +458,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     const std::shared_ptr<TpComm> tp;
     const int chunk;
     const int pf_chunk;
+    const int super_max_win;
     const bool mtp_enabled;
     const bool prompt_cache_on;
     int64_t reused_ = -1;  // prompt_reused()
@@ -728,6 +733,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t gdp_state_bytes_total = 0;
     size_t kv_bytes_total = 0;
     size_t bank_keep_free = 0;
+    bool unified_memory = false;  // GPU and CPU share one memory (GB10), and the model is large
+    size_t shared_floor_b() const noexcept { return unified_memory ? kNemoChonkUnifiedSystemFloor : 0u; }  // long prompts keep it free
     size_t host_tier_vram_overhead_b = 0;
     int kv_bank_floor_slots = 1;
     bool bank_budget_explicit = false;
@@ -806,8 +813,6 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;
     HostPinnedChunkTable host_tier_chunks;
-    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp = true,
-                                 size_t avail_hint = 0, size_t total_hint = 0) noexcept;
     void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept;
     int attach_host_tier_chunks(int max_add, size_t ram_floor, size_t vram_floor = 0, bool allow_thp = true);
     std::unique_ptr<MixedExpertCache> bank;
@@ -823,6 +828,12 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t moe_bank_bytes(int mi, int slots) const {
         if (mi < 0 || size_t(mi) >= moe_slot_bytes.size() || !moe_slot_bytes[size_t(mi)]) return 0;
         return moe_bank[size_t(mi)].at(slots);
+    }
+    size_t mean_moe_slot_bytes(int mi) const noexcept {
+        if (mi < 0) return 0u;
+        if (size_t(mi) < moe_bank.size() && moe_bank[size_t(mi)].banked())
+            return moe_bank[size_t(mi)].mean(cfg.n_expert);
+        return size_t(mi) < moe_slot_bytes.size() ? moe_slot_bytes[size_t(mi)] : 0u;
     }
     size_t max_moe_slot_bytes = 0;
     size_t cpu_pf_max_asg = 0;
@@ -845,6 +856,9 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     bool local_preload_pending = false;
     bool preload_paused = false;
     size_t preload_paused_free_b = 0;
+    int preload_paused_unbuilt_layer = -1;
+    bool preload_paused_needs_full_fit = false;
+    std::chrono::steady_clock::time_point preload_last_retry{};
     bool lent_retry_pending = false;
     std::atomic<bool> cluster_preload_pending{false};
     bool preload_initialized = false;
@@ -953,6 +967,138 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t i8_dq_slab_elems = 0;
     size_t i8_max_w = 0;
     int i8_max_rows = 0;
+    struct LayerDqCache {
+        struct Entry {
+            const void * weight_p = nullptr;
+            const void * aux = nullptr;
+            const WeightFormat * fmt = nullptr;
+            const void * meta = nullptr;
+            uint32_t layout = 0;
+            int rows = 0;
+            int cols = 0;
+            uint32_t type = 0;
+            bool is_i8 = false;
+            void * data = nullptr;
+            float * sw = nullptr;
+        };
+        struct Pending {
+            LayerDqCache * owner = nullptr;
+            size_t saved = 0;
+            void * data = nullptr;
+            float * sw = nullptr;
+            bool is_i8 = false;
+            Pending() = default;
+            Pending(const Pending &) = delete;
+            Pending & operator=(const Pending &) = delete;
+            Pending(Pending && o) noexcept
+                : owner(o.owner), saved(o.saved), data(o.data), sw(o.sw), is_i8(o.is_i8) {
+                o.owner = nullptr;
+                o.data = nullptr;
+                o.sw = nullptr;
+            }
+            ~Pending() noexcept { abort(); }
+            explicit operator bool() const noexcept { return owner != nullptr && data != nullptr; }
+            void commit(const Mat & w) noexcept {
+                if (!owner || !data) return;
+                if (owner->count < kMaxEntries) {
+                    owner->entries[owner->count++] = {
+                        w.p, w.aux, w.fmt, w.meta, w.layout, w.rows, w.cols, w.type, is_i8, data, sw};
+                }
+                owner = nullptr;
+            }
+            void abort() noexcept {
+                if (owner) {
+                    if (saved <= owner->off) owner->off = saved;
+                    owner = nullptr;
+                }
+                data = nullptr;
+                sw = nullptr;
+            }
+        };
+        uint8_t * base = nullptr;
+        size_t cap = 0;
+        size_t off = 0;
+        bool aliases_bank_scratch = false;
+        bool read_only = false;
+        bool skip_i8_as_f16 = false;
+        static constexpr int kMaxEntries = 24;
+        Entry entries[kMaxEntries]{};
+        int count = 0;
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+
+        static constexpr size_t align256(size_t bytes) noexcept {
+            return (bytes > 0 && bytes <= std::numeric_limits<size_t>::max() - 255u)
+                       ? ((bytes + 255u) & ~size_t(255u))
+                       : 0u;
+        }
+        static size_t aligned_usable_bytes(const void * ptr, size_t bytes) noexcept {
+            if (!ptr || bytes == 0) return 0u;
+            const uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
+            if (raw > std::numeric_limits<uintptr_t>::max() - 255u) return 0u;
+            const uintptr_t aligned = (raw + 255u) & ~uintptr_t(255u);
+            const size_t pad = size_t(aligned - raw);
+            return (pad < bytes) ? (bytes - pad) : 0u;
+        }
+        void init(void * ptr, size_t bytes, bool aliases) noexcept {
+            base = nullptr; cap = 0; off = 0; count = 0;
+            aliases_bank_scratch = false; read_only = false; skip_i8_as_f16 = false;
+            hits = 0; misses = 0;
+            const size_t usable = aligned_usable_bytes(ptr, bytes);
+            if (usable == 0) return;
+            const uintptr_t aligned = (reinterpret_cast<uintptr_t>(ptr) + 255u) & ~uintptr_t(255u);
+            base = reinterpret_cast<uint8_t *>(aligned);
+            cap = usable;
+            aliases_bank_scratch = aliases;
+        }
+        bool active() const noexcept { return base != nullptr && cap > 0; }
+        void reset() noexcept { off = 0; count = 0; read_only = false; skip_i8_as_f16 = false; }
+        const Entry * lookup(const Mat & w, bool is_i8) noexcept {
+            if (!w.p) return nullptr;
+            for (int i = 0; i < count; ++i) {
+                const auto & e = entries[i];
+                if (e.weight_p == w.p && e.aux == w.aux && e.fmt == w.fmt && e.meta == w.meta &&
+                    e.layout == w.layout && e.rows == w.rows && e.cols == w.cols &&
+                    e.type == w.type && e.is_i8 == is_i8) {
+                    ++hits;
+                    return &e;
+                }
+            }
+            return nullptr;
+        }
+        void * alloc_aligned(size_t bytes) noexcept {
+            const size_t aligned = align256(bytes);
+            if (!base || aligned == 0 || off > cap || aligned > cap - off) return nullptr;
+            void * out = base + off;
+            off += aligned;
+            return out;
+        }
+        Pending reserve(const Mat & w, bool is_i8) noexcept {
+            Pending p;
+            if (!active() || read_only || !w.p || count >= kMaxEntries || w.rows <= 0 || w.cols <= 0) return p;
+            const size_t r = size_t(w.rows), c = size_t(w.cols);
+            const size_t elem_b = is_i8 ? 1u : sizeof(__half);
+            if (r > std::numeric_limits<size_t>::max() / elem_b ||
+                (r * elem_b) > std::numeric_limits<size_t>::max() / c) return p;
+            const size_t saved = off;
+            void * data = alloc_aligned(r * c * elem_b);
+            float * sw = is_i8 ? static_cast<float *>(alloc_aligned(r * sizeof(float))) : nullptr;
+            if (!data || (is_i8 && !sw)) {
+                off = saved;
+                return p;
+            }
+            p.owner = this;
+            p.saved = saved;
+            p.data = data;
+            p.sw = sw;
+            p.is_i8 = is_i8;
+            return p;
+        }
+    };
+    LayerDqCache * active_layer_dq = nullptr;
+    size_t layer_dq_cap_override = std::numeric_limits<size_t>::max();  // test hook (0 disables, small cap tests fallback)
+    uint64_t last_layer_dq_hits = 0;
+    bool last_layer_dq_aliased = false;
     std::unique_ptr<tqllm_cuda::Fp8Gemm> fp8_gemm;
     size_t fp8_max_w = 0;
     int fp8_max_rows = 0;
@@ -973,6 +1119,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     bool copy_index_on() const noexcept { return spec_draft_limit > 0 && (!mtp_enabled || model_fitq2_or_x3_experts); }
     bool prefill_lot_scan() const noexcept { return fitq2_or_x3_experts() ? host_tier_scan_bypass : host_tier_partial_ram; }
     std::vector<uint8_t> moe_is_a8;           // [n_local_moe] 1 when both routed up and down use has_expert_a8()
+    std::vector<std::array<const WeightFormat *, 2>> moe_a8_fmts;  // [n_local_moe] {up, down} A8 formats (null if non-A8)
     void * a8_exp_act_ws = nullptr;           // non-owning slice of a8_dense_ws for expert A8Act ws
     size_t a8_exp_act_ws_bytes = 0;
     void * a8_exp_extra_ws = nullptr;         // non-owning slice of a8_dense_ws for expert A8 partials/tiles ws
@@ -980,6 +1127,11 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t dense_requant_count = 0;
     uint64_t dense_requant_src_bytes = 0;
     uint64_t dense_requant_dst_bytes = 0;
+    MoeDump moe_dump_owned{tqllm::moe_dump_spec()};
+    MoeDump * moe_dump = &moe_dump_owned;  // expert input capture (TQLLM_DEBUG=moe_dump)
+    // Appends n latent rows and their routes [n][top-k] when the capture wants w; trunk layers only.
+    void capture_moe_inputs(const NemoChonkLayer & w, const float * lat, const int * ids, const float * weights, int n);
+    void capture_mtp_moe_inputs(int n);
     __half * expert_lat_h = nullptr;      // [chunk, latent_dim]
     __nv_bfloat16 * expert_up_b = nullptr;    // [chunk * K, ff_exp]
     __half * expert_act_h = nullptr;          // [chunk * K, ff_exp]
@@ -1070,17 +1222,22 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     void restore_from_park(int park_idx, uint32_t pos);
 
     // Forward helpers
-    static bool expert_gemm_eligible(uint32_t type, const WeightFormat * fmt) noexcept {
-        return fmt && (type == GGML_MXFP4 || type == GGML_X3 || fmt->expert_kernel_id() >= 0 || fmt->has_expert_a8());
-    }
-    // In the unit of host_tier_total_experts_b, which it is compared with: every expert at the widest one's size.
+    static bool expert_gemm_eligible(const WeightFormat * fmt) noexcept { return fmt && (fmt->has_expert_gemm() || fmt->has_expert_a8()); }
+    // In the unit of host_tier_total_experts_b, which it is compared with (compact per-expert sum when compact HostTier is active).
     uint64_t current_vram_bank_bytes() const {
         if (!bank) return uint64_t(host_tier_vram_bank_b);
         uint64_t bytes = 0;
         const size_t n = std::min(moe_slot_bytes.size(), size_t(n_local_moe));
         for (size_t mi = 0; mi < n; ++mi) {
             const int sl = bank->slots(int(mi));
-            if (sl > 0 && moe_slot_bytes[mi] > 0) bytes += uint64_t(sl) * uint64_t(moe_slot_bytes[mi]);
+            if (sl <= 0 || moe_slot_bytes[mi] == 0) continue;
+            if (host_tier && host_tier->layer_has_compact_blocks(int(mi)) &&
+                mi < moe_bank.size() && moe_bank[mi].sized &&
+                moe_bank[mi].sized->experts_count() == cfg.n_expert) {
+                bytes += uint64_t(moe_bank[mi].sized->bytes(std::min(sl, cfg.n_expert)));
+            } else {
+                bytes += uint64_t(sl) * uint64_t(moe_slot_bytes[mi]);
+            }
         }
         return bytes > 0 ? bytes : uint64_t(host_tier_vram_bank_b);
     }
@@ -1097,18 +1254,41 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
                    : 0;
     }
     void trim_cuda_mempool() const noexcept {
-        (void)trim_device_pool(owner_dev >= 0 ? owner_dev : 0);
-        (void)cudaGetLastError();
+        const int dev = owner_dev >= 0 ? owner_dev : 0;
+        const bool prev_clean = (cudaPeekAtLastError() == cudaSuccess);
+        // Never touch cudaMemPoolTrimTo or sync during active CUDA graph capture, and skip stream sync entirely
+        // when the default mempool holds 0 reserved bytes (steady-state decode/preload fast path).
+        if (cudaStream_t st = s()) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+                if (prev_clean) (void)cudaGetLastError();
+                return;
+            }
+            cudaMemPool_t pool = nullptr;
+            uint64_t reserved = 0;
+            if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool &&
+                cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved) == cudaSuccess &&
+                reserved == 0) {
+                return;
+            }
+            (void)cudaStreamSynchronize(st);
+        }
+        (void)trim_device_pool(dev);
+        if (prev_clean) (void)cudaGetLastError();
     }
     void require_usable() const;
     void validate(const uint32_t * ids, uint32_t pos, size_t n) const;
-    static void * a8_ws_or_null(void * base, size_t cap, size_t need) noexcept {
-        return (base && need <= cap) ? base : nullptr;
+    static void * a8_ws_or_null(void * base, size_t cap, size_t need, cudaStream_t stream) {
+        return tqllm::a8_ws_or_null(base, cap, need, stream, "nemochonk");
     }
+    bool a8_exp_ws_fits(int mi, int n) const;
+    bool layer_a8_dense_ws_fits(const NemoChonkLayer & w, int n) const;
+    bool decode_graph_a8_ws_fits(int n, bool include_head) const;
     bool mat_wants_half(const Mat & m, int n) const;
     bool dsa_wants_half(const NemoChonkLayer & w, int n) const;
     bool prepare_shared_a8(const Mat & anchor, const float * x_f32, int n, A8Act & out);
     bool prepare_shared_a8(const Mat * const * ms, int count, uint8_t mask, const float * x_f32, int n, A8Act & out);
+    size_t peak_layer_dq_bytes(bool include_mtp) const noexcept;
     void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n,
                  bool allow_i8 = true, bool reuse_i8_x = false, bool reuse_bf16_x = false,
                  const tqllm_cuda::Int8SplitDesc * splits = nullptr, bool * split_done = nullptr,
@@ -1127,7 +1307,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     void run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify,
                    const int * d_pos = nullptr, const NemoChonkDsaGraphPlan * dsa_plan = nullptr);
     void run_2mat_ffn(const Mat & up, const Mat & down, float * out, int n, const __half * x_h);
-    void finalize_a8_workspaces(const std::vector<const WeightFormat *> & exp_fmts);
+    void finalize_a8_workspaces();
     void project_2mat_experts_a8(int mi, const Mat & u, const Mat & d, const float * lat_p,
                                  const A8ExpertRoutes & routes, int act_rows, __nv_bfloat16 * out_b,
                                  const A8Act * pre_shared = nullptr, const int * host_counts = nullptr);

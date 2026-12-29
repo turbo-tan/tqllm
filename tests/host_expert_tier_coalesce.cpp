@@ -1,4 +1,5 @@
 // HostExpertTier size-class coalescing, water-filling deficit caps, and chunk trimming tests (no GPU).
+#include "expert_bank_plan.hpp"
 #include "host_expert_tier.hpp"
 
 #include <cmath>
@@ -319,6 +320,238 @@ static void test_base_floor_per_class() {
     require(t.class_active_blocks(0) == even[0] && t.class_active_blocks(7) == even[7], "a large tier keeps its split by bytes");
 }
 
+static void test_per_expert_sized_classes() {
+    // 2 layers x 24 experts, mixed sizes: 8 large (6144 B), 8 medium (4096 B), 8 small (2048 B) on layer 0;
+    // 12 medium (4096 B) + 12 small (2048 B) on layer 1. Widest per layer = 6144 / 4096.
+    constexpr int kLayers = 2, kExp = 24;
+    std::vector<tqllm::SizedSlots::Size> s0, s1;
+    for (int e = 0; e < kExp; ++e) {
+        const uint32_t p0 = (e < 8) ? 2048u : ((e < 16) ? 1536u : 512u);
+        const uint32_t p1 = (e < 8) ? 2048u : ((e < 16) ? 1536u : 512u);
+        const uint32_t p2 = (e < 8) ? 2048u : ((e < 16) ? 1024u : 1024u);
+        s0.push_back({p0, p1, p2});  // totals: 6144, 4096, 2048
+        const uint32_t q = (e < 12) ? 1536u : 512u;
+        const uint32_t q2 = (e < 12) ? 1024u : 1024u;
+        s1.push_back({q, q, q2});    // totals: 4096, 2048
+    }
+    const std::vector<std::shared_ptr<const tqllm::SizedSlots>> layer_sized{
+        std::make_shared<const tqllm::SizedSlots>(s0, 2),
+        std::make_shared<const tqllm::SizedSlots>(s1, 2),
+    };
+    const std::vector<size_t> layer_bytes{6144u, 4096u};
+    constexpr size_t kChunk = 64u * 1024u;
+
+    const auto pk_uniform = HostExpertTier::pack_chunk(layer_bytes, kChunk);
+    const auto pk_sized = HostExpertTier::pack_chunk(layer_bytes, kChunk, 0, {}, 1.0, 0, layer_sized);
+    require(pk_sized.per_class.size() == 3 && pk_sized.total_blocks > pk_uniform.total_blocks &&
+            pk_sized.per_layer[0] > 0 && pk_sized.per_layer[1] > 0,
+            "per-expert sized classes pack strictly more blocks per chunk than widest-slot uniform classes");
+
+    // Coalescing ratio merges close sizes and upward-merges tiny outlier classes.
+    {
+        std::vector<tqllm::SizedSlots::Size> s_out;
+        for (int e = 0; e < 48; ++e) {
+            const uint32_t b = (e == 0) ? 10000u : ((e < 24) ? 5000u : 4500u);
+            s_out.push_back({b, 0u, 0u});
+        }
+        const auto ec = tqllm::host_tier_build_expert_classes(
+            1, 48, {10000u}, {std::make_shared<const tqllm::SizedSlots>(s_out, 2)}, 1.15);
+        require(ec.per_expert && ec.sizes.size() == 1 && ec.sizes[0] == 10000u && ec.expert_counts[0] == 48u,
+                "single-expert outlier merges upward cleanly when ratio coalescing is enabled");
+    }
+
+    // End-to-end HostExpertTier lifecycle with per-expert classes (3 distinct classes on layer 0, 2 on layer 1).
+    auto load_fn = [&](int l, int e, char * dst) {
+        const size_t b = tqllm::SizedSlots::total(layer_sized[size_t(l)]->of(e));
+        std::memset(dst, char((l + 1) * 32 + e), b);
+    };
+    std::vector<char> c0(kChunk, 0), c1(kChunk, 0);
+    HostExpertTier tier(kLayers, kExp, layer_bytes, nullptr, 0, load_fn, 2, kChunk, 2,
+                        kExp, {4, 4}, 1.0, 2, layer_sized);
+    tier.set_part_loader(3, [&](int l, int e, int part, char * dst) {
+        const auto & sz = layer_sized[size_t(l)]->of(e);
+        const size_t off = (part > 0 ? size_t(sz[0]) : 0u) + (part > 1 ? size_t(sz[1]) : 0u);
+        std::memset(dst + off, char((l + 1) * 32 + e), sz[size_t(part)]);
+    });
+    tier.set_track_unique_reads(true);
+    tier.attach(0, c0.data());
+    tier.attach(1, c1.data());
+    require(tier.has_expert_classes() && tier.classes() == 3 &&
+            tier.block_bytes(0, 0) == 6144u && tier.block_bytes(0, 10) == 4096u && tier.block_bytes(0, 20) == 2048u &&
+            tier.expert_payload_bytes(0, 20) == 2048u && tier.layer_bytes(0) == 6144u,
+            "per-expert tier maps each expert to its exact size class");
+
+    // 1) ensure across all 3 size classes in one call + exact load_bytes + held_run stops at class boundary.
+    tier.ensure(0, {0, 1, 10, 20}, no_fence);
+    tier.unpin_all();
+    tier.complete(tier.mark() + 1);
+    require(tier.layer_resident(0) == 4 &&
+            tier.stats().load_bytes == uint64_t(6144u + 6144u + 4096u + 2048u),
+            "ensure across mixed classes charges exact compact load_bytes");
+    require(tier.held_run(0, {0, 1, 10}, 0, 3) == 2,
+            "held_run does not merge contiguous blocks from different size classes");
+    for (int e : {0, 1, 10, 20}) {
+        const char * p = tier.peek_ptr(0, e);
+        const size_t b = tier.expert_payload_bytes(0, e);
+        require(p && p[0] == char(32 + e) && p[b - 1] == char(32 + e),
+                "ensured expert bytes match across all 3 classes");
+    }
+
+    // 2) pin_ram_hits_ext + unpin_ext_blocks across all 3 classes via tagged handles.
+    std::vector<const char *> hit_ptrs;
+    std::vector<int> ext_blks;
+    tier.pin_ram_hits_ext(0, {0, 10, 20, 21}, hit_ptrs, ext_blks);
+    require(hit_ptrs[0] && hit_ptrs[1] && hit_ptrs[2] && !hit_ptrs[3] && ext_blks.size() == 3,
+            "pin_ram_hits_ext returns tagged handles across multiple classes");
+    tier.unpin_ext_blocks(0, ext_blks);
+
+    // 3) begin/finish_cpu_lane_fetch mixing RAM hits + disk misses across classes.
+    HostExpertTier::CpuLaneFetch fetch{};
+    tier.begin_cpu_lane_fetch(0, {0, 2, 11, 21}, no_fence, fetch, /*is_decode=*/true);
+    tier.finish_cpu_lane_fetch(fetch);
+    for (size_t i = 0; i < fetch.ids.size(); ++i) {
+        const int e = fetch.ids[i];
+        const size_t b = tier.expert_payload_bytes(0, e);
+        require(fetch.ptrs[i] && fetch.ptrs[i][b - 1] == char(32 + e),
+                "cpu_lane_fetch loads and returns exact compact experts across classes");
+    }
+    tier.unpin_all();
+
+    // 4) begin/finish_read_into mixing hits + admissions across classes + unpin_ext_blocks.
+    HostExpertTier::ReadIntoJob job{};
+    std::vector<char> stage(4u * 6144u, 0);
+    tier.begin_read_into(0, {10, 3, 12, 22}, stage.data(), 6144u, /*admit_free=*/true, job);
+    tier.finish_read_into(job);
+    require(job.ext_blocks.size() == 4, "begin/finish_read_into admits and ext-pins across all 3 classes");
+    for (size_t i = 0; i < job.ids.size(); ++i) {
+        const int e = job.ids[i];
+        const size_t b = tier.expert_payload_bytes(0, e);
+        require(job.ptrs[i] && job.ptrs[i][b - 1] == char(32 + e),
+                "read_into populates exact compact bytes across classes");
+    }
+    tier.unpin_ext_blocks(0, job.ext_blocks);
+
+    // 5) demote into smallest class + exact demote_bytes + detach/attach roundtrip.
+    const uint64_t db0 = tier.stats().demote_bytes;
+    char * dp = tier.demote(0, 23, no_fence);
+    require(dp && tier.stats().demote_bytes == db0 + 2048u, "demote charges exact compact expert bytes");
+    std::memset(dp, char(0x7B), 2048u);
+    tier.unpin_all();
+    tier.complete(tier.mark() + 1);
+    const char * got23 = tier.find(0, 23);
+    require(got23 == dp && got23[2047] == char(0x7B), "demoted small-class expert is retrievable");
+
+    char * d1 = tier.detach(1);
+    require(d1 == c1.data() && tier.attached_chunks() == 1, "detach works with per-expert classes");
+    tier.attach(1, d1);
+    require(tier.attached_chunks() == 2, "re-attach works with per-expert classes");
+
+    // 6) Exact per-expert backing bytes, least_bytes / full_base_bytes with layer_sized,
+    //    sized_slot_compact_plane, host_tier_elastic_meta_chunks, and outlier-safe class_active_blocks.
+    const size_t expect_l0_b = 8u * 6144u + 8u * 4096u + 8u * 2048u;
+    const size_t expect_l1_b = 12u * 4096u + 12u * 2048u;
+    require(tier.layer_backing_bytes(0) == expect_l0_b && tier.layer_backing_bytes(1) == expect_l1_b,
+            "layer_backing_bytes returns exact sum across per-expert classes");
+    require(HostExpertTier::least_bytes(layer_bytes, kExp, layer_sized) == (8u * 6144u + 12u * 4096u + 12u * 2048u),
+            "least_bytes with layer_sized sums max per-layer class counts");
+    const size_t fbb = HostExpertTier::full_base_bytes(
+        layer_bytes, kChunk, 3u * kChunk, kChunk, 2, kExp, 1.0, layer_sized);
+    require(fbb >= kChunk && fbb <= 3u * kChunk, "full_base_bytes accepts layer_sized");
+    size_t po = 0, pb = 0;
+    tqllm::sized_slot_compact_plane(layer_sized[0].get(), 10, 2, 999u, 888u, po, pb);
+    require(po == 1536u + 1536u && pb == 1024u, "sized_slot_compact_plane computes exact compact offset/bytes");
+    tqllm::sized_slot_compact_plane(nullptr, 10, 2, 999u, 888u, po, pb);
+    require(po == 999u && pb == 888u, "sized_slot_compact_plane falls back to uniform defaults when null");
+    require(tqllm::host_tier_elastic_meta_chunks(40, 2, 2, kChunk, 10, layer_bytes, 1000) == 60 &&
+            tqllm::host_tier_elastic_meta_chunks(40, 1, 1, kChunk, 10, layer_bytes, 1000) == 40,
+            "host_tier_elastic_meta_chunks adds +50% multi-GPU headroom");
+
+    // 7) SizedSlots::mean_bytes(), LayerBankBytes::mean(), HostExpertTier::effective_coverage(), and layers_viable().
+    require(layer_sized[0]->mean_bytes() == expect_l0_b / size_t(kExp) &&
+            layer_sized[1]->mean_bytes() == expect_l1_b / size_t(kExp),
+            "SizedSlots::mean_bytes returns exact mean payload bytes across all experts");
+    {
+        const tqllm::LayerBankBytes lbb{6144u, layer_sized[0]};
+        require(lbb.mean(kExp) == layer_sized[0]->mean_bytes(),
+                "LayerBankBytes::mean delegates to SizedSlots::mean_bytes");
+        const size_t exact_total = expect_l0_b + expect_l1_b;
+        const auto cov_exact = tier.effective_coverage(exact_total, exact_total / 4u);
+        require(cov_exact.total_bytes == exact_total && cov_exact.vram_bytes == exact_total / 4u,
+                "effective_coverage preserves raw totals when tier backing equals payload sum");
+        // Simulate 10% coalescing slack: raw payload is lower than tier backing, so vram scales proportionally.
+        const size_t raw_smaller = (exact_total * 10u) / 11u;
+        const size_t raw_vram = raw_smaller / 2u;
+        const auto cov_scaled = tier.effective_coverage(raw_smaller, raw_vram);
+        require(cov_scaled.total_bytes == exact_total &&
+                cov_scaled.vram_bytes >= exact_total / 2u - 2u &&
+                cov_scaled.vram_bytes <= exact_total / 2u + 2u,
+                "effective_coverage scales VRAM bytes proportionally into tier-backing units");
+        // Edge cases: raw_vram >= raw_total clamps safely without double->size_t UB; raw_total == 0 or > backing clamps symmetrically.
+        const auto cov_clamp = tier.effective_coverage(raw_smaller, raw_smaller * 2u);
+        require(cov_clamp.total_bytes == exact_total && cov_clamp.vram_bytes == exact_total,
+                "effective_coverage clamps raw_vram >= raw_total to eff_total_b");
+        const auto cov_zero = tier.effective_coverage(0u, 1234u);
+        require(cov_zero.total_bytes == exact_total && cov_zero.vram_bytes == 1234u,
+                "effective_coverage handles raw_total == 0 without dividing by zero");
+        const auto cov_gt = tier.effective_coverage(exact_total * 2u, exact_total * 3u);
+        require(cov_gt.total_bytes == exact_total * 2u && cov_gt.vram_bytes == exact_total * 2u,
+                "effective_coverage clamps raw_vram symmetrically when raw_total > tier backing");
+        const int min_act = std::min(tier.class_active_blocks(0), tier.class_active_blocks(1));
+        require(tier.layers_viable(min_act), "layers_viable accepts attached tier at exact active-block threshold");
+        require(!tier.layers_viable(min_act + 1), "layers_viable rejects when any active layer falls below min_class_blocks");
+        // Tier with an inactive (0-byte) layer must skip layer 0 and only check active layer 1.
+        std::vector<char> sparse_buf(kChunk, 0);
+        tqllm::HostExpertTier sparse_tier(
+            2, kExp, {0u, 4096u}, nullptr, 0, [](int, int, char *) {}, 1, kChunk, 1);
+        sparse_tier.attach(0, sparse_buf.data());
+        require(sparse_tier.layers_viable(sparse_tier.class_active_blocks(1)) &&
+                !sparse_tier.layers_viable(sparse_tier.class_active_blocks(1) + 1),
+                "layers_viable skips inactive 0-byte layers and enforces active layers");
+    }
+
+    // Saturated small outlier class (cnt=2, active >= 2) must not throttle class_active_blocks(layer),
+    // while an unsaturated outlier class (active=1 < cnt=2) must still bound class_active_blocks safely.
+    {
+        constexpr int kOutE = 64;
+        std::vector<tqllm::SizedSlots::Size> so;
+        for (int e = 0; e < kOutE; ++e) {
+            const uint32_t b = (e < 2) ? 8192u : 2048u;
+            so.push_back({0u, b, 0u});
+        }
+        const std::vector<std::shared_ptr<const tqllm::SizedSlots>> osz{
+            std::make_shared<const tqllm::SizedSlots>(so, 2),
+        };
+        const size_t oc_b = 65536u;  // 1 block of 8192 + 28 blocks of 2048 per chunk
+        std::vector<char> m0(oc_b, 0), m1(oc_b, 0);
+        HostExpertTier ot(1, kOutE, {8192u}, nullptr, 0,
+                          [](int, int, char * dst) { std::memset(dst, 0, 2048u); },
+                          1, oc_b, 2, 0, {}, 1.0, 2, osz);
+        ot.attach(0, m0.data());
+        require(ot.class_active_blocks(0) == 1,
+                "unsaturated small outlier class (1/2 experts covered) still bounds class_active_blocks safely");
+        ot.attach(1, m1.data());
+        require(ot.class_active_blocks(0) == 56,
+                "saturated small outlier class (2/2 experts covered) does not throttle class_active_blocks");
+
+        // Outlier class with pop=2 < min_class_blocks=32 must saturate in 2 chunks (not 32) under
+        // host_tier_min_chunks_for_classes, and class_caps must cap it at pop=2 (all_capped=true).
+        const auto op = HostExpertTier::pack_chunk({8192u}, oc_b, kOutE, {16}, 1.0, 2, osz);
+        require(op.per_expert && op.per_class == std::vector<int>({1, 24}) &&
+                    op.class_expert_counts == std::vector<size_t>({2u, 62u}) && op.all_capped,
+                "pack_chunk exposes per_expert class counts and caps outlier class at its population");
+        require(tqllm::host_tier_min_chunks_for_classes(32u, size_t(op.total_blocks), op.per_class,
+                                                        op.class_expert_counts, 32u) == 2,
+                "host_tier_min_chunks_for_classes caps outlier class demand at pop=2 (2 chunks, not 32)");
+        require(tqllm::host_tier_min_chunks_for_classes(32u, 28u, {0, 28}, {2u, 62u}, 32u) ==
+                    std::numeric_limits<int>::max(),
+                "host_tier_min_chunks_for_classes still rejects zero-block active outlier class");
+        require(ot.layer_has_compact_blocks(0) && !ot.layer_has_compact_blocks(1) &&
+                    ot.class_per_chunk(0) == 1 && ot.class_per_chunk(1) == 28 &&
+                    ot.layer_class_ids(0) == std::vector<int>({0, 1}),
+                "HostExpertTier exposes per-layer compact flag, class_per_chunk, and layer_class_ids");
+    }
+}
+
 int main() {
     try {
         test_base_floor_per_class();
@@ -326,6 +559,7 @@ int main() {
         test_pack_class_blocks_proportional_and_caps();
         test_trim_chunk_plan_and_small_host_caps();
         test_coalesced_tier_end_to_end();
+        test_per_expert_sized_classes();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "host_expert_tier_coalesce: FAIL %s\n", e.what());
         return 1;

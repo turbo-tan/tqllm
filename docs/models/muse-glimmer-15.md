@@ -35,14 +35,14 @@ in a request.
 
 ```bash
 tqserve --model Muse-Glimmer-1.5-30B-TQX_M.gguf -md Muse-Glimmer-1.5-30B-assistant-Q4_0.gguf \
-  --context 262144 -ctk q8_0 -ctv q8_0 --qsa-from 131072 --prompt-cache on --port 8080
+  --context 262144 -ctk q8_0 -ctv q8_0 --qsa-from 131072 --port 8080
 ```
 
 16 GB card, with the smaller file:
 
 ```bash
 tqserve --model Muse-Glimmer-1.5-30B-TQX_S.gguf -md Muse-Glimmer-1.5-30B-assistant-Q4_0.gguf \
-  --context 131072 -ctk q4_0 -ctv q4_0 --qsa-from 100000 --prompt-cache on --port 8080
+  --context 131072 -ctk q4_0 -ctv q4_0 --qsa-from 100000 --port 8080
 ```
 
 ## Memory on a 16 GB card
@@ -99,3 +99,41 @@ Measured on one RTX 3090 (`sm_86`, `--context 8192 --np 1 --mmproj`). Held-out K
 - **`TQ_M` (`12.52 GB`, `3.60` file bpw, `15,248 MiB` snapshot VRAM w/ `--mmproj`):** mixed TQT3 FFN + 4-bit TQT attention/head; reduces held-out KLD by ~30% vs `TQ_XS` (`0.07286` vs `0.10554`, `92.18%` top1) at `+0.72 GB` file size.
 - **`TQ_S` (`11.97 GB`, `3.44` file bpw, `14,726 MiB` snapshot VRAM w/ `--mmproj`):** TQT3 body + 4-bit TQT head; for 16 GB cards (`155.9 tok/s` w/ `DFlash2 Q8_0` and `--mmproj` on an RTX 3090).
 - **`TQ_XS` (`11.80 GB`, `3.39` file bpw, `14,606 MiB` snapshot VRAM w/ `--mmproj`):** smallest all-TQT3 quantization for maximum KV headroom.
+
+## Exact mode (`--exact on|strict|off`, CUDA)
+
+Under `--exact on` and `--exact strict`, the CUDA engine disables `Int8Gemm` prefill (`n >= 17` on `sm_80/86/89/120`),
+`Fp8Gemm` MXFP8 prefill (`n >= 256` on `NVF4` W4A16, `sm_120+`), `NVF4` W4A16 dynamic E2M1 activation quantization
+(`n >= 256`), non-native `m.fmt->gemm()` kernels (`TQT` / `TQT3` / `TQ4` / `TQV` `mma_f16acc_k16r` and `TQ3_4S`
+`tq3_gemm_h_k<true>` `mma_f16h`), and lossy TP=2 sysmem BFP10/BFP15x8 allreduce staging for `GGML_FQ4` (falling back
+to lossless-for-BF16 sysmem staging after rounding each rank's partial `o`/`ffn_down` output from FP32 -> BF16 when
+P2P/UVA is off across two GPUs). Prefill routes through `dequant_h` + `cublasGemmEx`
+(`CUBLAS_COMPUTE_32F` with `CUDA_R_32F` output converted directly to BF16 via `f32_to_bf16`), while checkpoint-native quantized-activation formats (`FQ4` W4A8 where enabled and MMA-supported
+`NVF4` `layout==1` W4A4) keep their native kernels. `--prefill-int8 on|off` and `--prefill-fp8 on|off` (omitted = auto)
+override those two prefill paths directly (`on` conflicts with `--exact on` / `--exact strict`, and `off` keeps them
+disabled under `--exact off`). When `kv_format` is omitted, per-GPU VRAM on the selected devices is under 48 GiB (or
+lacks VMM), compute capability is `sm_80+`, and per-GPU global BF16 KV exceeds 4 GiB, `--exact on` warns about the
+automatic Q4-g32 downgrade while `--exact strict` refuses to load. `--prefill-int8 on`, `--prefill-fp8 on`, lossy
+`-ctk` / `-ctv` / `--kv`, and `--qsa-from N` remain conflicts. Residual approximations:
+FP16 weight dequant (`dequant_h`) and FP16 input conversion (`prep_input`) fed to `cublasGemmEx` (`CUBLAS_COMPUTE_32F`
+with direct `FP32 -> BF16` output; in synthetic `tqt4` `n=128` parity tests vs token-by-token `step()` on `sm_86`, this
+gives `max=0.03330` vs `0.03990` for `tqt_gemm_h_k`, both `top1=1`), FP32 -> BF16 partial-output rounding before
+cross-rank summation on non-P2P TP=2 `GGML_FQ4` (vs FP32 allreduce on P2P/same-device TP=2), `__expf` and BF16 softmax
+`P` rounding in FlashAttention, `rsqrtf` in RMSNorm, and `muse_tp.cpp` not forwarding `all_rows` as `exact_verify` into
+`linear_prepared`.
+
+Measured on one GB10 (`sm_121`, `--context 8192 --np 1`, no drafter, BF16/BF16 KV, `temperature 0`,
+`enable_thinking: false`, `ignore_eos: true`, `Prompt date: 2026-12-24` for chat prompts and `none` for raw `/v1/completions`,
+median of 3 chat runs / 5 raw runs). On `sm_121`, `Int8Gemm` is already off by default and `TQT4` / `TQT3` do not use
+`NVF4`, so `pt > 128` hits `cublasGemmEx` in both arms; `pt=31` exercises `tqt_gemm_h_k` vs `cublasGemmEx`. RTX 30 / 40 /
+50 (`sm_80/86/89/120`, where `--exact off` enables `Int8Gemm`) was not measured here.
+
+| Model | Workload (pt / ct) | Mode | Prefill (tok/s) | Decode (tok/s) | Output match |
+|---|---|---|---:|---:|---|
+| `TQT4` | chat 177 / 128 | `--exact on` / `off` | `316.1 / 316.9` | `15.90 / 15.85` | identical |
+| `TQT4` | chat 305 / 128 | `--exact on` / `off` | `497.8 / 489.7` | `15.90 / 15.82` | identical |
+| `TQT4` | chat 3,379 / 128 | `--exact on` / `off` | `1,067.1 / 1,067.5` | `15.67 / 15.64` | identical |
+| `TQT4` | raw 31 / 32 | `--exact on` / `off` | `493.0 / 493.4` | `15.88 / 15.89` | identical |
+| `TQT3` | chat 177 / 128 | `--exact on` / `off` | `301.8 / 326.4` | `15.72 / 15.72` | identical |
+| `TQT3` | chat 305 / 128 | `--exact on` / `off` | `474.7 / 498.0` | `15.71 / 15.69` | identical |
+| `TQT3` | chat 3,379 / 128 | `--exact on` / `off` | `1,088.7 / 1,071.3` | `15.52 / 15.53` | identical |

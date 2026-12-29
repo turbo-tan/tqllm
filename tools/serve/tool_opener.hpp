@@ -67,4 +67,43 @@ private:
     size_t next_ = 0, envelope_ = std::string_view::npos;
 };
 
+// Cut second-call envelope or partial opener behind a completed call (Qwen / DSML).
+inline size_t qwen_cut_opener(std::string_view t, size_t from) {
+    static constexpr std::string_view kFn = "<" "function=", kTc = "<" "tool_call>", kTcEnd = "</" "tool_call>";
+    for (size_t p = t.find('<', from); p != std::string_view::npos; p = t.find('<', p + 1)) {
+        const std::string_view tail = t.substr(p);
+        if (tail.starts_with(kTc)) {
+            const size_t rest = tail.find_first_not_of(" \t\r\n", kTc.size());
+            if (rest != std::string_view::npos && tail.substr(rest).starts_with(kTcEnd)) {
+                p += rest + kTcEnd.size() - 1;
+                continue;
+            }
+            return p;
+        }
+        if (kFn.starts_with(tail) || kTc.starts_with(tail)) return p;
+    }
+    return std::string_view::npos;
+}
+
+inline size_t dsml_cut_opener(std::string_view t, size_t from) {
+    static constexpr std::string_view kClose0 = "</ calls>";
+    static constexpr std::string_view kClose1 = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
+    for (size_t p = t.find('<', from); p != std::string_view::npos; p = t.find('<', p + 1)) {
+        const std::string_view tail = t.substr(p);
+        const size_t len = tail.starts_with(kDsmlCalls0) ? kDsmlCalls0.size()
+                         : tail.starts_with(kDsmlCalls1) ? kDsmlCalls1.size() : 0;
+        if (len) {
+            const size_t rest = tail.find_first_not_of(" \t\r\n", len);
+            if (rest != std::string_view::npos) {
+                const std::string_view after = tail.substr(rest);
+                if (after.starts_with(kClose0)) { p += rest + kClose0.size() - 1; continue; }
+                if (after.starts_with(kClose1)) { p += rest + kClose1.size() - 1; continue; }
+            }
+            return p;
+        }
+        if (kDsmlCalls0.starts_with(tail) || kDsmlCalls1.starts_with(tail)) return p;
+    }
+    return std::string_view::npos;
+}
+
 }  // namespace tqserve

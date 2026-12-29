@@ -99,7 +99,8 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
         const mk::PrepOut h_mode = head_prep_mode();
         void * h_out = (h_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
         mk::rms_centered_prep(x, out_norm_.as<float>(), h_out,
-                              total_n, H, hp.f_norm_rms_eps, 0.0f, h_mode, D.stream);
+                              total_n, H, hp.f_norm_rms_eps, 0.0f, h_mode, D.stream,
+                              D.part.as<float>(), D.part.bytes / sizeof(float));
         linear_head_verify_prepared(nr, h_mode, total_n);
         mk::logit_scale_softcap_argmax_rows(vlog_.as<float>(), total_n, hp.vocab_size, hp.f_logit_scale,
                                             hp.f_final_logit_softcapping, amax_v_.as<float>(),
@@ -110,7 +111,8 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
     mk::PrepOut attn_mode = layer_attn_prep_mode(0);
     void * pre_out = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
     mk::rms_scaleless_and_prenorm(x, layer_[0].attn_norm.as<float>(), pre_out,
-                                  total_n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream);
+                                  total_n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, D.stream,
+                                  D.part.as<float>(), D.part.bytes / sizeof(float));
 
     const mk::PrepOut final_head_mode = head_prep_mode();
 
@@ -240,7 +242,8 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
         void * ffn_in = (ffn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
         mk::post_resid_prenorm_prep(pr, L.attn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                     x, L.ffn_norm.as<float>(), hp.f_norm_rms_eps, norm_offset,
-                                    ffn_in, total_n, H, ffn_mode, D.stream);
+                                    ffn_in, total_n, H, ffn_mode, D.stream,
+                                    D.part.as<float>(), D.part.bytes / sizeof(float));
 
         const mk::PrepOut down_mode = prep_mode_for(L.ffn_down);
         void * down_in = (down_mode == mk::PrepOut::Bf16) ? static_cast<void *>(mlp) : D.xh.p;
@@ -270,12 +273,14 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
             void * next_in = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
             mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                         x, layer_[l + 1u].attn_norm.as<float>(), hp.f_norm_rms_eps, norm_offset,
-                                        next_in, total_n, H, attn_mode, D.stream);
+                                        next_in, total_n, H, attn_mode, D.stream,
+                                        D.part.as<float>(), D.part.bytes / sizeof(float));
         } else {
             void * head_in = (final_head_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : D.xh.p;
             mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
                                         x, out_norm_.as<float>(), hp.f_norm_rms_eps, 0.0f,
-                                        head_in, total_n, H, final_head_mode, D.stream);
+                                        head_in, total_n, H, final_head_mode, D.stream,
+                                        D.part.as<float>(), D.part.bytes / sizeof(float));
         }
 
         if (drafter_ && feat_slot_[l] >= 0) {
@@ -424,9 +429,7 @@ uint32_t MuseEngine::step(uint32_t id, uint32_t pos, bool sample, float *) {
     SlotState & st = sl();
     begin_turn(st, 0u);
     forward(&id, 1, pos, sample, false);
-    if (st.cached.size() > pos) {
-        st.cached.resize(pos);
-    }
+    if (st.cached.size() > pos) shorten_kept(st, pos);
     if (st.cached.size() == pos) {
         st.cached.push_back(id);
     }
@@ -445,9 +448,7 @@ bool MuseEngine::prefill_state(const std::vector<uint32_t> & tokens, uint32_t po
     }
     SlotState & st = sl();
     begin_turn(st, 0u);
-    if (st.cached.size() > pos) {
-        st.cached.resize(pos);
-    }
+    if (st.cached.size() > pos) shorten_kept(st, pos);
     run(tokens.data(), int(tokens.size()), pos, false);
     if (st.cached.size() == pos) {
         st.cached.insert(st.cached.end(), tokens.begin(), tokens.end());
@@ -506,12 +507,14 @@ void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count
     reused_ = keep;
     const bool same_turn = muse_same_turn(continuation_, st.turn_end, keep);
     if (same_turn) keep_turn_end(cur_slot_, uint32_t(st.cached.size()), uint32_t(prompt.size()));
+    MuseTurnReuse plan;
     if (prompt_cache_) {
         note_prompt_change(st.cached, prompt, keep, debug_on("reuse"));
-        const MuseTurnReuse plan = turn_reuse(st, prompt);
-        if (keep > 0u && plan.keep == keep) return_to_turn_end(cur_slot_, plan);
+        plan = turn_reuse(st, prompt);
+        if (plan.keep != keep) plan = {};
+        if (keep > 0u) return_to_turn_end(cur_slot_, plan);
     }
-    st.cached.resize(keep);
+    shorten_kept(st, keep, plan);
     shrink_slot_kv(cur_slot_, uint32_t(prompt.size()));
     if (keep == 0u) unpark_drafter(uint32_t(prompt.size()) + kMaxVerifyN);
     ensure_slot_kv(cur_slot_, step_end(prompt.size()));  // before the drafter reads along: this may take its memory
@@ -996,9 +999,7 @@ void MuseEngine::verify_dev(int n, uint32_t pos, const uint32_t * h_drafts, uint
     } else {
         read_verify_top16(n);
     }
-    if (st.cached.size() > pos) {
-        st.cached.resize(pos);
-    }
+    if (st.cached.size() > pos) shorten_kept(st, pos);
     if (st.cached.size() == pos) {
         st.cached.push_back(anchor);
         if (n > 1) {
@@ -1016,9 +1017,7 @@ void MuseEngine::verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next
     }
     SlotState & st = sl();
     forward(t, n, pos, true, true);
-    if (st.cached.size() > pos) {
-        st.cached.resize(pos);
-    }
+    if (st.cached.size() > pos) shorten_kept(st, pos);
     if (st.cached.size() == pos) {
         st.cached.insert(st.cached.end(), t, t + n);
     }

@@ -17,6 +17,9 @@ int main() {
     check(!auto_drafter_wanted("qwen4exp", 2048, false, false, false, 1, false, true), "a vision encoder: image prompts do not run with DFlash2");
     check(auto_drafter_wanted("qwen4exp", 2048, false, false, false, 1, false, true, true), "a vision encoder and --drafter dflash2: the user's choice wins");
     check(!auto_drafter_wanted("qwen4exp", 2048, false, false, false, 4, false, true, true), "--drafter dflash2 with --np 4: still the MTP head");
+    // the Mac engine reads a DFlash2 drafter from a folder only: with the GGUF drafter tqserve ended after the whole load
+    check(!auto_drafter_wanted("qwen4exp", 2048, false, false, false, 1, false, false, false, false), "an engine without GGUF drafters: none");
+    check(!auto_drafter_wanted("qwen4exp", 2048, false, false, false, 1, false, false, true, false), "the same with --drafter dflash2: none");
     check(!auto_drafter_wanted("qwen35", 2048, false, false, false, 1, false), "other architectures: none");
     // #323: Flash-Next is qwen4exp too (hidden 2560); the 35B drafter (hidden 2048) made tqserve exit after the whole load
     check(!auto_drafter_wanted("qwen4exp", 2560, false, false, false, 1, false), "Flash-Next (qwen4exp, hidden 2560): no 35B drafter");

@@ -831,11 +831,11 @@ int main() {
               "tail skip is a function of the routed ids only (no residency, no host tier)");
         // the rule: --exact off skips at rank 8, --exact on never
         check(tail_skip_rank(true) == 0 && tail_skip_rank(false) == kTailSkipRank && kTailSkipRank == 8, "--exact off: R = 8; --exact on: off");
-        check(tail_skip_rank(false, true) == 10 && tail_skip_rank(true, true) == 0 && tail_skip_rank(false, false) == 8,
-              "--exact off: R = 10 with --split layer (no copies saved there, KLD 0.025 vs 0.066), R = 8 on one card");
-        check(tail_skip_targets(std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 10, tail_skip_rank(false, true)) ==
-              std::vector<int>{-1, -1, -1, -1, -1, -1, -1, -1, -1, 1}, "--split layer: only each token's 10th expert is skipped");
+        check(tail_skip_rank(false, true) == 10 && tail_skip_rank(true, true) == 0 && tail_skip_rank(false, false) == 8, "--exact off: R = 10 with --split layer (no copies saved there, KLD 0.025 vs 0.066), R = 8 on one card");
+        check(tail_skip_targets(std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 10, tail_skip_rank(false, true)) == std::vector<int>{-1, -1, -1, -1, -1, -1, -1, -1, -1, 1}, "--split layer: only each token's 10th expert is skipped");
         check(tail_skip_targets(routed, topk, tail_skip_rank(true)) == std::vector<int>(routed.size(), -1), "--exact on: nothing skipped");
+        check(tail_skip_rank(false, false, 8) == 0 && tail_skip_rank(false, true, 8) == 0 && tail_skip_rank(false, true, 9) == 0 && tail_skip_rank(false, false, 10) == 8 && tail_skip_rank(false, true, 10) == 10, "tail_skip_rank: topk < R never skips (8, split 9 -> 0), topk = 10 keeps R = 8 / 10");
+        check(tail_skip_targets(std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8}, 8, tail_skip_rank(false, false, 8)) == std::vector<int>(8, -1), "topk = 8: all 8 routed experts kept");
         // a skipped assignment never becomes a CPU pool column, even when its target (the token's first choice) is missed; a
         // second column of the same (token, expert) is wasted CPU work and can pass the pool job's 64 columns
         check(cpu_column(false, true) && !cpu_column(true, true) && !cpu_column(true, false) && !cpu_column(false, false),
@@ -1028,11 +1028,13 @@ int main() {
               !cpu_miss_auto_type(306) && !cpu_miss_auto_type(335),
               "GGML_TQT (306) and Volta (!mma) Q8_0/IQ4_NL/IQ4_XS keep adaptive 5 drafts by default");
         check(!cpu_miss_supports_type(307) && !cpu_miss_supports_type(308) && !cpu_miss_supports_type(330) && !cpu_miss_supports_type(334) && !cpu_miss_supports_type(341) &&
-              !cpu_miss_supports_type(342) && !cpu_miss_supports_type(343) && !cpu_miss_supports_type(346) &&
+              !cpu_miss_supports_type(342) && !cpu_miss_supports_type(343) && !cpu_miss_supports_type(346) && !cpu_miss_supports_type(380) && !cpu_miss_supports_type(383) && !cpu_miss_supports_type(386) && !cpu_miss_supports_type(1023) && !cpu_miss_supports_type(1024) &&
               !cpu_miss_supports_type(350) && !cpu_miss_supports_type(358) && !cpu_miss_auto_type(350, true) &&
-              !cpu_miss_supports_type(361) && !cpu_miss_supports_type(362) && !cpu_miss_supports_type(363) && !cpu_miss_supports_type(364) &&
               !cpu_miss_auto_type(361, true) && !cpu_miss_supports_type(-1),
               "CpuMissPool excludes TQT2/TQT3/FNT/FITQ/FITQ2 types");
+        for (int t = 361; t <= 377; ++t) {
+            check(!cpu_miss_supports_type(t), "CpuMissPool excludes all internal FITQ2 types (361..377)");
+        }
         check(cpu_miss_threads(8, false, 32, false, true, false, false, false) == 0,
               "unsupported trunk format: CPU miss pool stays off even with TQFN_CPU_MISS=8");
         check(cpu_miss_threads(-1, false, 32, false, true, false, false, true, false) == 0,
@@ -1685,20 +1687,20 @@ int main() {
     }
     {   // Volta-only kernel and slot choices stay off sm_80+
         using tqllm::flashnext::I8hKernel;
-        check(i8h_kernel(true, true, 4, 2048) == I8hKernel::Mma && i8h_kernel(false, true, 4, 2048) == I8hKernel::Fast &&
-              i8h_kernel(false, true, 2, 512) == I8hKernel::Fast, "sm_80+: I8H never takes the Volta kernel");
-        check(tqllm::flashnext::i8h_use_mma(true, true, false, 3, 8) == tqllm::flashnext::i8h_use_mma(true, true, false, 4, 8) &&
-              tqllm::flashnext::i8h_use_mma(true, true, true, 3, 8) == tqllm::flashnext::i8h_use_mma(true, true, true, 4, 8),
-              "i8h_use_mma: exact mode picks by shape only (3 rows == 4 rows)");
-        check(tqllm::flashnext::i8h_use_mma(false, true, false, 8, 8) && !tqllm::flashnext::i8h_use_mma(false, true, false, 16, 8),
-              "i8h_use_mma: non-exact swiglu uses MMA up to 8 tokens only");
-        check(i8h_kernel(false, false, 2, 512) == I8hKernel::Volta && i8h_kernel(false, false, 1, 512) == I8hKernel::Volta &&
-              i8h_kernel(false, false, 4, 48) == I8hKernel::Fast, "sm_70: Volta I8H kernel for 1+ tokens and cols % 32");
-        check(small_card_mtp_slots(true, 256, 23) == 64 && small_card_mtp_slots(true, 256, 8) == 64,
-              "sm_80+ small card keeps 64 MTP slots");
-        check(small_card_mtp_slots(false, 256, 23) == 256 && small_card_mtp_slots(false, 256, 8) == 144 &&
-              small_card_mtp_slots(false, 256, 30) == 144 && small_card_mtp_slots(false, 512, 23) == 64,
-              "sm_70 small card: all experts for quantised trunks, 144 for 8/16-bit, 64 above 256 experts");
+        check(i8h_kernel(true, true, 4, 2048) == I8hKernel::Mma && i8h_kernel(false, true, 4, 2048) == I8hKernel::Fast && i8h_kernel(false, true, 2, 512) == I8hKernel::Fast, "sm_80+: I8H never takes the Volta kernel");
+        bool exact_fast = true, same_1_to_16 = true, prefill_mma = true;
+        for (int n = 1; n <= 16; ++n)
+            same_1_to_16 &= !i8h_use_mma(false, true, false, n) && !i8h_use_mma(false, true, false, n, 32) && !i8h_use_mma(false, true, false, n, 8);
+        for (int n = 17; n <= 32; ++n) {
+            exact_fast &= !i8h_use_mma(true, true, false, n, 32);
+            prefill_mma &= i8h_use_mma(false, true, false, n) && i8h_use_mma(false, true, false, n, 32);
+        }
+        check(exact_fast && i8h_use_mma(true, true, true, 3) && i8h_use_mma(true, true, true, 4), "i8h_use_mma: exact keeps Fast across 17..32 on !big_shape and MMA on big_shape");
+        check(same_1_to_16, "i8h_use_mma: non-exact 1..16 keeps Fast on !big_shape");
+        check(prefill_mma && !i8h_use_mma(false, true, false, 17, 8) && !i8h_use_mma(false, true, false, 33, 32), "i8h_use_mma: non-exact 17..32 uses MMA (default max_fast_tok=32)");
+        check(i8h_kernel(false, false, 2, 512) == I8hKernel::Volta && i8h_kernel(false, false, 1, 512) == I8hKernel::Volta && i8h_kernel(false, false, 4, 48) == I8hKernel::Fast, "sm_70: Volta I8H kernel for 1+ tokens and cols % 32");
+        check(small_card_mtp_slots(true, 256, 23) == 64 && small_card_mtp_slots(true, 256, 8) == 64, "sm_80+ small card keeps 64 MTP slots");
+        check(small_card_mtp_slots(false, 256, 23) == 256 && small_card_mtp_slots(false, 256, 8) == 144 && small_card_mtp_slots(false, 256, 30) == 144 && small_card_mtp_slots(false, 512, 23) == 64, "sm_70 small card: all experts for quantised trunks, 144 for 8/16-bit, 64 above 256 experts");
     }
     {   // CopyIndex must match linear copy_draft across short/long sequences, extensions, history, and resets
         std::vector<int> hist0(400), hist1(600);

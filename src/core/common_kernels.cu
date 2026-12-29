@@ -1,4 +1,4 @@
-// Shared kernels (common_kernels.cuh): elementwise conversions/adds, gather, RMSNorm, FP32 GEMV, argmax.
+// Shared kernels (common_kernels.cuh): elementwise conversions/adds/SwiGLU, cache write, gather, RMSNorm, FP32 GEMV, argmax.
 #include "common_kernels.cuh"
 #include <algorithm>
 #include <cfloat>
@@ -206,6 +206,26 @@ __global__ void residual_add_bf16_k(__nv_bfloat16 * __restrict__ x, const __nv_b
         x[i] = f32_to_bf16_rn_dev(__bfloat162float(x[i]) + __bfloat162float(y[i]));
 }
 
+__global__ void cache_write_bf16_k(const __nv_bfloat16 * __restrict__ k, const __nv_bfloat16 * __restrict__ v,
+                                   __nv_bfloat16 * __restrict__ kc, __nv_bfloat16 * __restrict__ vc,
+                                   int pos, int64_t width) {
+    const int64_t base = int64_t(pos) * width;
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < width; i += stride) {
+        const int64_t dst = base + i;
+        kc[dst] = k[i];
+        vc[dst] = v[i];
+    }
+}
+
+__global__ void swiglu_bf16_k(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __nv_bfloat16 * y, int64_t n) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float a = __bfloat162float(g[i]);
+        y[i] = f32_to_bf16_rn_dev(a * sigm(a) * __bfloat162float(u[i]));
+    }
+}
+
 __global__ void gather_bf16_k(const __nv_bfloat16 * __restrict__ table, const uint32_t * __restrict__ ids,
                               __nv_bfloat16 * __restrict__ out, int rows, int hidden) {
     for (int r = blockIdx.y; r < rows; r += gridDim.y) {
@@ -375,6 +395,18 @@ void residual_add_bf16(__nv_bfloat16 * x, const __nv_bfloat16 * y, int64_t n, cu
         residual_add_bf16_k<<<grid_capped(n), 256, 0, s>>>(x, y, n);
     }
     check_launch("common residual_add_bf16: ");
+}
+void cache_write_bf16(const __nv_bfloat16 * k, const __nv_bfloat16 * v, __nv_bfloat16 * kc, __nv_bfloat16 * vc,
+                      int pos, int kvheads, int dim, cudaStream_t s) {
+    if (pos < 0 || kvheads <= 0 || dim <= 0) return;
+    const int64_t width = int64_t(kvheads) * dim;
+    cache_write_bf16_k<<<grid_capped(width), 256, 0, s>>>(k, v, kc, vc, pos, width);
+    check_launch("common cache_write_bf16: ");
+}
+void swiglu_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __nv_bfloat16 * y, int64_t n, cudaStream_t s) {
+    if (n <= 0) return;
+    swiglu_bf16_k<<<grid_capped(n), 256, 0, s>>>(g, u, y, n);
+    check_launch("common swiglu_bf16: ");
 }
 void gather_bf16(const __nv_bfloat16 * table, const uint32_t * ids, __nv_bfloat16 * out, int rows, int hidden, cudaStream_t s) {
     if (rows <= 0 || hidden <= 0) return;

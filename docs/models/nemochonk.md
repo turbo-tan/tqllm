@@ -30,6 +30,9 @@ All three lossless / standard formats are wired into the engine (3-format synthe
 2. **Maya-L lossless GGUF** (`peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF`): raw Megatron tensor layout (`layers.0..71.*`), normalized automatically on load.
 3. **Standard `llama.cpp` GGUF** (`blk.0..39.*` for Nano, `blk.0..51.*` + `blk.52.nextn.*` for Flash, e.g. `lmstudio-community/NemoChonk-Flash-422B-A24B-Preview-GGUF` `MXFP4_MOE`, `ggml-org` `MXFP4` / `IQ2_M`, K-quants, IQ; including 4-D trailing-singleton expert stacks `[L, F, E, 1]` and `Q8_0` dense row-fusion): canonical block GGUF layout.
 
+tqLLM also reads its own TQX files of the Nano (NVIDIA, 3.9.0): [TQX_M](https://huggingface.co/YTan2000/NemoChonk-Nano-95B-A7B-TQX) has 28.5 GiB, with a bit rate
+for every expert. It runs on one RTX 3090, with part of the experts in system memory, or on two cards with `--split layer`.
+
 ## Running on 2x RTX 3090 (48 GiB VRAM) + 128 GiB RAM
 
 With `--split layer`, `tqllm` automatically runs **in-process across local GPUs (no NCCL or `--tp-*` flags needed; explicit `--tp-rank`/`--tp-world` still selects multi-process NCCL/TCP for multi-node)**, balances blocks across both GPUs, keeps `token_embd.weight` host-resident, maps KV lazily via CUDA VMM starting at 16K rows (growing in 16K steps when `--context > 16384`), unions GDP/DSA mixer scratch and omits permanent FP16 dequant / `input_bf16` scratch when dense mats do not need them, fills spare VRAM with hot routed-expert banks (`MixedExpertCache`), caches cold routed experts in pinned host RAM (`HostExpertTier` with deficit class weighting, 2 MiB THP + `cudaHostRegister` on Linux, and `O_DIRECT` / page-cache discard when experts exceed RAM), calibrates actual PCIe H2D / host DDR / CPU kernel bandwidth once at load, and overlaps cold-expert CPU execution (`HostTierCpuExec` with `ClampedReluSqr`) behind the mixer + shared expert via Shortcut-MoE routing:

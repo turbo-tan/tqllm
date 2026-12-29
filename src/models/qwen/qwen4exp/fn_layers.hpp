@@ -29,10 +29,6 @@ inline bool gdn_fused_enabled() {
     }();
     return on;
 }
-inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p, float * result, int n,
-                           int layer, const Fixtures * fixtures, RecurrentState * carry, const GdnPre * pre = nullptr, float * raw_out = nullptr,
-                           const __half * input_h = nullptr, const __nv_bfloat16 * input_b = nullptr,
-                           const int * d_par = nullptr, const int * d_dep = nullptr);
 // the GDN alpha and beta projections of a decode block (BF16 weights) in one segmented launch: the same bits as two project()
 // calls (tests/glue_fuse.cu); other cases: the two calls
 inline void project_alpha_beta(const Checkpoint & checkpoint, const std::string & prefix, const float * x, float * alpha, float * beta,
@@ -54,16 +50,10 @@ inline void project_alpha_beta(const Checkpoint & checkpoint, const std::string 
 inline bool decode_half_input(const Checkpoint & checkpoint, const std::string & name, int n, const Fixtures * fixtures) {
     return (n < 64 || (checkpoint.rt.block_seqs > 1 && !checkpoint.batch_fp8_active(n))) && !fixtures && !tqllm::debug_cstr("dump_gdn") && checkpoint.takes_half_input(name);
 }
-inline std::vector<float> recurrent_forward(const Checkpoint & checkpoint, const std::vector<float> & mixed,
-                                        int layer, const Fixtures * fixtures = nullptr, RecurrentState * carry = nullptr) {
-    const int n = int(mixed.size() / checkpoint.config.hidden);
-    Device<float> input(mixed.size()), out(size_t(n) * checkpoint.config.hidden); input.put(mixed);
-    recurrent_core(checkpoint, input.p, out.p, n, layer, fixtures, carry); return out.get();
-}
 inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p, float * result, int n,
-                           int layer, const Fixtures * fixtures, RecurrentState * carry, const GdnPre * pre, float * raw_out,
-                           const __half * input_h, const __nv_bfloat16 * input_b,
-                           const int * d_par, const int * d_dep) {
+                           int layer, const Fixtures * fixtures, RecurrentState * carry, const GdnPre * pre = nullptr, float * raw_out = nullptr,
+                           const __half * input_h = nullptr, const __nv_bfloat16 * input_b = nullptr,
+                           const int * d_par = nullptr, const int * d_dep = nullptr) {
     (void) d_dep;
     const SideBranchScope branch_scope;
     const auto & c = checkpoint.config;
@@ -264,7 +254,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
                                     carry->qk_ws->p, carry->gates_ws->p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16);
         } else
             tqllm_cuda::fn_gdn(convolved.p, a.p, b.p, neg_a, bias, state_in, state_out, out.p, kh, vh, dim, n,
-                               float(checkpoint.epsilon), nullptr, state_f16, checkpoint.gdn_grouped_heads);
+                               float(checkpoint.epsilon), nullptr, state_f16, checkpoint.gdn_grouped_heads, !checkpoint.run.exact);
         if (carry) std::swap(carry->state, carry->state2);
     }
     if (branch) branch->join();
@@ -325,39 +315,184 @@ inline std::unique_ptr<tqllm_cuda::QsaGather> & host_gather(int layer) {
 }
 // A gather that does not fit (its row cache is ~32 MB per layer; a 16 GB card at 64K context has ~150-500 MB free once the
 // prompt ran, 3.3 gate) stays null and attention reads in place; not retried until the banks were sized again (bank_epoch).
-inline std::vector<uint64_t> & host_gather_oom_epoch() { static std::vector<uint64_t> e; return e; }
+inline std::vector<tqllm::flashnext::HostGatherOom> & host_gather_oom() {
+    static std::vector<tqllm::flashnext::HostGatherOom> e;
+    return e;
+}
+inline std::vector<tqllm::flashnext::HostGatherEpoch> & host_gather_cache_epochs() {
+    static std::vector<tqllm::flashnext::HostGatherEpoch> e;
+    return e;
+}
+inline bool host_gather_epoch_ok(int layer, const Checkpoint & cp, const void * keys) {
+    const auto & e = host_gather_cache_epochs();
+    return layer >= 0 && size_t(layer) < e.size() && e[size_t(layer)].ok(cp.rt.kv_epoch, &cp, keys);
+}
+inline void host_gather_mark_fresh(int layer, const Checkpoint & cp) {
+    if (layer < 0) return;
+    auto & e = host_gather_cache_epochs();
+    if (size_t(layer) >= e.size()) e.resize(size_t(layer) + 1);
+    e[size_t(layer)].mark_fresh(cp.rt.kv_epoch, &cp);
+}
+inline void host_gather_bind_keys(int layer, const Checkpoint & cp, const void * keys) {
+    if (layer < 0) return;
+    auto & e = host_gather_cache_epochs();
+    if (size_t(layer) < e.size()) e[size_t(layer)].bind_keys(cp.rt.kv_epoch, &cp, keys);
+}
+inline void reset_host_gather_cache(const Checkpoint & cp, int layer, const void * keys, cudaStream_t stream) {
+    if (auto & g = host_gather(layer)) {
+        g->reset_cache(keys, stream);
+        auto & e = host_gather_cache_epochs();
+        if (layer >= 0) {
+            if (size_t(layer) >= e.size()) e.resize(size_t(layer) + 1);
+            e[size_t(layer)].mark_reset(cp.rt.kv_epoch, &cp, keys);
+        }
+    }
+}
+// Before the reply's first step and before a graph capture: a gather whose cache stamp is older than kv_epoch starts empty
+// again. A device-position step only checks the stamp, so it would read the host rows in place, and a capture keeps that.
+inline void refresh_host_gather(const Checkpoint & cp, int layer, const void * keys) {
+    if (host_gather(layer) && !host_gather_epoch_ok(layer, cp, keys)) reset_host_gather_cache(cp, layer, keys, nullptr);
+}
+template <class Cache>
+inline size_t pending_mtp_reserve(const Cache * mc, int layer, size_t mtp_bank_bytes) {
+    return tqllm::flashnext::mtp_pending_reserve_bytes(
+        mc != nullptr, mc && mc->bank_ready(layer), mc && mc->has_layout(layer), mtp_bank_bytes);
+}
 inline bool release_host_gathers() {
     bool had = false;
     ck(cudaDeviceSynchronize());
     for (auto & g : host_gathers()) { had |= bool(g); g.reset(); }
-    tqllm_cuda::QsaGather::shrink_shared(0);
+    for (auto & e : host_gather_cache_epochs()) e.clear();
+    had |= tqllm_cuda::QsaGather::shrink_shared(0) > 0;
     return had;
 }
-inline bool reclaim_host_gathers_for_mtp(const Checkpoint & cp, size_t mtp_bank_bytes) {
+inline size_t shrink_shared_host_gather(const Checkpoint & cp, int max_rows) {
+    try {
+        const size_t fr = tqllm_cuda::QsaGather::shrink_shared(max_rows);
+        if (fr) { ++cp.rt.kv_epoch; ck(tqllm::trim_device_pool()); }
+        return fr;
+    } catch (const std::runtime_error & e) {
+        if (!std::strstr(e.what(), "out of memory")) throw;
+        (void)cudaGetLastError();
+        ++cp.rt.kv_epoch;  // shrink freed old row buffers before realloc threw
+        (void)tqllm::trim_device_pool();
+        if (tqllm::debug_on("mem"))
+            std::fprintf(stderr, "tqllm: host K/V gather shrink to %d rows ran out of memory: %s\n", max_rows, e.what());
+        return 0;
+    }
+}
+inline size_t planned_host_gather_bytes(const Checkpoint & cp, bool kv_host, bool uses_qsa, int plan_cap,
+                                        size_t kv_keep, bool plan_grid, size_t gather_rb) {
+    if (!tqllm::flashnext::plan_counts_gathers(kv_host, uses_qsa, size_t(plan_cap), kv_keep, false, plan_grid)) return 0;
+    int trunk_attn = 0, built_trunk = 0;
+    const auto & gathers = host_gathers();
+    const int slots = cp.trunk_state_slots();
+    for (int sl = 0; sl < slots; ++sl) {
+        const int phys = (cp.loop_adapter && cp.loop_adapter->active())
+            ? cp.loop_adapter->phys_layer(sl, cp.config.layers) : sl;
+        if (cp.run.split && !cp.run.lr.owns(uint32_t(phys))) continue;
+        if (!cp.has_tensor("blk." + std::to_string(phys) + ".indexer.k_proj.weight")) continue;
+        ++trunk_attn;
+        if (!plan_grid && size_t(sl) < gathers.size() && gathers[size_t(sl)]) ++built_trunk;
+    }
+    return tqllm::flashnext::qsa_gather_remaining_bytes(
+        trunk_attn, built_trunk, tqllm_cuda::QsaGather::shared_rows(), gather_rb,
+        tqllm::flashnext::kQsaGatherCacheRows, tqllm::flashnext::qsa_host_gather_max_cells(plan_cap, 0), 64, plan_grid);
+}
+inline bool ensure_host_gather_scratch(const Checkpoint & checkpoint, int layer, tqllm_cuda::QsaGather & gather,
+                                       int need_cells, int slice_queries) {
+    const int decode_rows = tqllm::flashnext::qsa_gather_rows(tqllm::flashnext::kQsaGatherDecodeQueries);
+    const int need_rows = std::max(decode_rows, tqllm::flashnext::qsa_gather_rows(slice_queries));
+    const int cur_cells = gather.scratch_cells(), cur_rows = gather.scratch_rows();
+    if (cur_cells >= need_cells && cur_rows >= need_rows) return true;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(cudaStreamPerThread, &cs);
+    if (cs != cudaStreamCaptureStatusNone) return false;
+    const bool grow_rows = cur_rows < need_rows;
+    auto & oom = host_gather_oom();
+    if (size_t(layer) >= oom.size()) oom.resize(size_t(layer) + 1);
+    if (grow_rows && oom[size_t(layer)].skips(checkpoint.rt.bank_epoch, need_rows)) return false;
+    const auto & kvf = attn_kv_fmt(checkpoint, layer);
+    const size_t row_bytes = kvf.key_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim) +
+                             kvf.value_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
+    const size_t keep_bytes = tqllm::flashnext::qsa_gather_keep_bytes(
+        checkpoint.run.small_card, checkpoint.run.tune.reserve_set, checkpoint.run.tune.reserve_mb,
+        tqllm::has_mma_m16n8(), checkpoint.run.unified_memory);
+    if (!tqllm::flashnext::qsa_gather_growth_fits(tqllm::device_free_bytes(), row_bytes, cur_cells, need_cells,
+                                                  cur_rows, need_rows, keep_bytes)) {
+        if (grow_rows) oom[size_t(layer)].record(checkpoint.rt.bank_epoch, need_rows);
+        if (tqllm::debug_on("mem"))
+            std::fprintf(stderr, "tqllm: layer %d host K/V gather scratch growth (%d -> %d cells, %d -> %d rows) does not fit; attention reads in place\n",
+                         layer, cur_cells, need_cells, cur_rows, need_rows);
+        return false;
+    }
+    PersistentAlloc keep;
+    try {
+        gather.reserve_scratch(need_cells, need_rows, nullptr);
+        return true;
+    } catch (const std::runtime_error & e) {
+        if (!std::strstr(e.what(), "out of memory")) throw;
+        (void)cudaGetLastError();
+        (void)tqllm::trim_device_pool();
+        if (grow_rows) oom[size_t(layer)].record(checkpoint.rt.bank_epoch, need_rows);
+        if (tqllm::debug_on("mem"))
+            std::fprintf(stderr, "tqllm: layer %d host K/V gather scratch growth (%d -> %d cells, %d -> %d rows) ran out of memory; attention reads in place\n",
+                         layer, cur_cells, need_cells, cur_rows, need_rows);
+        return false;
+    }
+}
+inline bool reclaim_host_gathers_for_mtp(const Checkpoint & cp, size_t mtp_bank_bytes, size_t spare) {
     const int dec_rows = tqllm::flashnext::qsa_gather_rows(tqllm::flashnext::kQsaGatherDecodeQueries);
     const size_t keep = tqllm::flashnext::qsa_gather_keep_bytes(cp.run.small_card, cp.run.tune.reserve_set,
         cp.run.tune.reserve_mb, tqllm::has_mma_m16n8(), cp.run.unified_memory);
+    const size_t action_keep = tqllm::flashnext::qsa_gather_mtp_keep_bytes(keep, spare);
     const auto has_any = [] {
         return std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
     };
-    auto act = tqllm::flashnext::qsa_gather_mtp_action(tqllm::device_free_bytes(), mtp_bank_bytes, keep,
+    auto act = tqllm::flashnext::qsa_gather_mtp_action(tqllm::device_free_bytes(), mtp_bank_bytes, action_keep,
         tqllm_cuda::QsaGather::shared_rows(), dec_rows, has_any());
     if (act == tqllm::flashnext::GatherReclaim::ShrinkShared) {
-        if (tqllm_cuda::QsaGather::shrink_shared(dec_rows)) { ++cp.rt.kv_epoch; ck(tqllm::trim_device_pool()); }
-        act = tqllm::flashnext::qsa_gather_mtp_action(tqllm::device_free_bytes(), mtp_bank_bytes, keep,
+        (void)shrink_shared_host_gather(cp, dec_rows);
+        act = tqllm::flashnext::qsa_gather_mtp_action(tqllm::device_free_bytes(), mtp_bank_bytes, action_keep,
             tqllm_cuda::QsaGather::shared_rows(), dec_rows, has_any());
     }
     if (act == tqllm::flashnext::GatherReclaim::ReleaseAll && release_host_gathers()) {
         ++cp.rt.bank_epoch; ++cp.rt.kv_epoch; ck(tqllm::trim_device_pool());
     }
-    return tqllm::device_free_bytes() >= mtp_bank_bytes;
+    return tqllm::can_refill_lent_bytes(tqllm::device_free_bytes(), mtp_bank_bytes, spare);
+}
+template <class Cache>
+inline bool restore_mtp_bank_checked(const Checkpoint & cp, Cache & mc, int layer, size_t mtp_bank_bytes, size_t spare) {
+    if (mc.bank_ready(layer) || !mc.has_layout(layer)) return false;
+    if (!reclaim_host_gathers_for_mtp(cp, mtp_bank_bytes, spare)) return false;
+    try {
+        std::vector<int> ids(size_t(std::min(mc.plan_slots(layer), mc.experts())));
+        for (size_t e = 0; e < ids.size(); ++e) ids[e] = int(e);
+        (void) mc.prepare(layer, ids);
+        mc.wait_misses();
+        ck(cudaDeviceSynchronize());
+        ++cp.rt.bank_epoch;
+        return true;
+    } catch (const std::exception & e) {
+        mc.rollback_refill(layer);
+        if (!std::strstr(e.what(), "out of memory")) throw;
+        (void)cudaGetLastError();
+        std::fprintf(stderr, "tqllm: MTP bank restore skipped: %s\n", e.what());
+        return false;
+    } catch (...) {
+        mc.rollback_refill(layer);
+        throw;
+    }
 }
 inline void make_host_gather(const Checkpoint & checkpoint, int layer,
-                             int slice_queries = tqllm::flashnext::kQsaGatherDecodeQueries) {
+                             int slice_queries = tqllm::flashnext::kQsaGatherDecodeQueries,
+                             int min_cells = 0) {
     auto & gather = host_gather(layer); if (gather) return;
-    auto & oom = host_gather_oom_epoch();
-    if (size_t(layer) >= oom.size()) oom.resize(size_t(layer) + 1, UINT64_MAX);
-    if (oom[size_t(layer)] == checkpoint.rt.bank_epoch) return;
+    const int decode_rows = tqllm::flashnext::qsa_gather_rows(tqllm::flashnext::kQsaGatherDecodeQueries);
+    const int init_rows = std::max(decode_rows, tqllm::flashnext::qsa_gather_rows(slice_queries));
+    auto & oom = host_gather_oom();
+    if (size_t(layer) >= oom.size()) oom.resize(size_t(layer) + 1);
+    if (oom[size_t(layer)].skips(checkpoint.rt.bank_epoch, init_rows)) return;
     const auto & kvf = attn_kv_fmt(checkpoint, layer);
     const size_t k_row = kvf.key_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
     const size_t v_row = kvf.value_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
@@ -370,9 +505,9 @@ inline void make_host_gather(const Checkpoint & checkpoint, int layer,
         gathers.begin(), gathers.begin() + std::min(size_t(std::max(0, trunk_slots)), gathers.size()),
         [](const auto & g) { return bool(g); });
     const int cache_rows = tqllm::flashnext::kQsaGatherCacheRows;
-    const int max_cells = std::max(checkpoint.rt.kv_capacity, checkpoint.rt.kv_capacity_full) + 8;
-    const int decode_rows = tqllm::flashnext::qsa_gather_rows(tqllm::flashnext::kQsaGatherDecodeQueries);
-    const int init_rows = std::max(decode_rows, tqllm::flashnext::qsa_gather_rows(slice_queries));
+    const int max_cells = std::max(
+        tqllm::flashnext::qsa_host_gather_max_cells(checkpoint.rt.kv_capacity, checkpoint.rt.kv_capacity_full),
+        min_cells);
     const bool shared_ready = tqllm::flashnext::qsa_gather_shared_ready(
         shared, has_trunk, shared ? tqllm_cuda::QsaGather::shared_rows() : 0, decode_rows, slice_queries);
     const size_t keep_bytes = tqllm::flashnext::qsa_gather_keep_bytes(
@@ -380,16 +515,17 @@ inline void make_host_gather(const Checkpoint & checkpoint, int layer,
         tqllm::has_mma_m16n8(), checkpoint.run.unified_memory);
     if (!tqllm::flashnext::qsa_gather_fits(tqllm::device_free_bytes(), k_row + v_row, cache_rows, decode_rows,
                                            shared_ready, keep_bytes, slice_queries, max_cells)) {
-        oom[size_t(layer)] = checkpoint.rt.bank_epoch; return;
+        oom[size_t(layer)].record(checkpoint.rt.bank_epoch, init_rows); return;
     }
     PersistentAlloc keep;
     try {
         gather = std::make_unique<tqllm_cuda::QsaGather>(max_cells, k_row, v_row, cache_rows,
                                                          shared_ready ? decode_rows : init_rows, shared);  // the MTP layer's keeps its own
+        host_gather_mark_fresh(layer, checkpoint);  // ctor clears tag_ to empty (-1)
     } catch (const std::runtime_error & e) {
         if (!std::strstr(e.what(), "out of memory")) throw;
         (void)cudaGetLastError();
-        gather.reset(); oom[size_t(layer)] = checkpoint.rt.bank_epoch;
+        gather.reset(); oom[size_t(layer)].record(checkpoint.rt.bank_epoch, init_rows);
         if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: layer %d host K/V gather does not fit; attention reads in place\n", layer);
     }
 }
@@ -424,19 +560,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                            const __half * input_h = nullptr, const __nv_bfloat16 * input_b = nullptr,
                            const int * d_pos = nullptr, int d_pos_max = 0,
                            tqllm_cuda::QsaBatchScratch * qsa_batch_in = nullptr,
-                           const int * d_par = nullptr, const int * d_dep = nullptr, int state_slot = -1);
-inline std::vector<float> attention_forward(const Checkpoint & checkpoint, const std::vector<float> & mixed,
-                                        int layer, const Fixtures * fixtures = nullptr, AttentionState * carry = nullptr) {
-    const int n = int(mixed.size() / checkpoint.config.hidden);
-    Device<float> input(mixed.size()), out(size_t(n) * checkpoint.config.hidden); input.put(mixed);
-    attention_core(checkpoint, input.p, out.p, n, layer, fixtures, carry); return out.get();
-}
-inline void attention_core(const Checkpoint & checkpoint, const float * input_p, float * result, int n,
-                           int layer, const Fixtures * fixtures, AttentionState * carry, const AttnPre * pre, float * raw_out,
-                           const __half * input_h, const __nv_bfloat16 * input_b,
-                           const int * d_pos, int d_pos_max,
-                           tqllm_cuda::QsaBatchScratch * qsa_batch_in,
-                           const int * d_par, const int * d_dep, int state_slot) {
+                           const int * d_par = nullptr, const int * d_dep = nullptr, int state_slot = -1) {
     const SideBranchScope branch_scope;
     const auto & c = checkpoint.config;
     const int sl = state_slot >= 0 ? state_slot : layer;
@@ -622,6 +746,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
             const int qb = std::min(n, checkpoint.rt.qsa_block);
             tqllm_cuda::QsaBatchScratch * batch_ptr = qsa_batch_in;
             if (!batch_ptr) batch_ptr = shared_qsa_scratch(checkpoint, qb, ratio, top_k);
+            bool gathered = false;  // the row cache already dropped the rows this block rewrote
             for (int q0 = 0; q0 < n; q0 += qb) {
                 const int nb = std::min(qb, n - q0);
                 require(!d_par || (q0 == 0 && nb == n), "QSA tree verify requires single batch");
@@ -661,23 +786,40 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                 // segfault on TrueTok agentic, 3090, UD-IQ4_XS + DFlash2); a capture makes its gathers first (fn_step).
                 // No gather (no memory for its row cache, or inside a capture): attention reads in place, per query, which
                 // gives the same bits (kv_reads_per_query) - only slower when picked rows really sit on the host
+                const int max_slice = tqllm::flashnext::qsa_host_gather_max_slice(nb);
+                const int need_cells = tqllm::flashnext::qsa_host_gather_need_cells(
+                    d_pos ? d_pos_max : pos, d_par ? n : (q0 + 1), nb);
                 if (want_gather && !host_gather(sl)) {
                     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
                     cudaStreamIsCapturing(cudaStreamPerThread, &cs);
                     if (cs == cudaStreamCaptureStatusNone)
-                        make_host_gather(checkpoint, sl, tqllm::flashnext::qsa_host_gather_max_slice(nb));
+                        make_host_gather(checkpoint, sl, max_slice, need_cells);
                 }
-                if (want_gather && host_gather(sl)) {
-                    static std::vector<uint64_t> epochs;
-                    if (size_t(sl) >= epochs.size()) epochs.resize(size_t(sl) + 1, 0);
-                    auto & gather = host_gather(sl);
-                    const int written_from = epochs[size_t(sl)] == checkpoint.rt.kv_epoch ? pos : 0;  // a new request: the cache starts empty
-                    if (!d_pos && epochs[size_t(sl)] != checkpoint.rt.kv_epoch) gather->reset_cache(carry->k->p, nullptr);
-                    epochs[size_t(sl)] = checkpoint.rt.kv_epoch;
+                auto & gather_ref = host_gather(sl);
+                bool epoch_ok = want_gather && gather_ref && host_gather_epoch_ok(sl, checkpoint, carry->k->p);
+                if (!d_pos && want_gather && gather_ref && !epoch_ok) {
+                    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                    cudaStreamIsCapturing(cudaStreamPerThread, &cs);
+                    if (cs == cudaStreamCaptureStatusNone) {
+                        reset_host_gather_cache(checkpoint, sl, carry->k->p, nullptr);
+                        epoch_ok = true;
+                    }
+                }
+                int written_from = tqllm::flashnext::qsa_gather_written_from(epoch_ok, gathered, pos, n);
+                int small_slice = 0;  // > 0: the rows for max_slice do not fit, the slices take this many queries
+                if (want_gather && gather_ref &&
+                    (d_pos ? tqllm::flashnext::qsa_gather_dpos_ready(gather_ref->scratch_cells(), need_cells,
+                                                                     gather_ref->scratch_rows(), nb, sel.width, epoch_ok)
+                           : ensure_host_gather_scratch(checkpoint, sl, *gather_ref, need_cells, max_slice) ||
+                             (small_slice = d_par ? 0 : tqllm::flashnext::qsa_gather_small_slice(
+                                  gather_ref->scratch_cells(), need_cells, gather_ref->scratch_rows(), sel.width)) > 0)) {
+                    host_gather_bind_keys(sl, checkpoint, carry->k->p);
+                    auto & gather = gather_ref;
                     const int host_cells = std::max(carry->k->host_rows(k_row_bytes), carry->v->host_rows(v_row_bytes));
-                    if (nb < 32) {
+                    if (nb < 32 && !small_slice) {
                         gather->run(sel.positions, sel.valid, nb, sel.width, (d_pos ? d_pos_max : pos) + (d_par ? n : (q0 + 1)),
                                     carry->k->p, carry->v->p, nullptr, host_cells, written_from, d_pos, d_par ? n : 1);
+                        gathered = true;
                         att.keys = gather->keys(); att.values = gather->values(); att.positions = gather->positions();
                         att.first_cells = nb * sel.width + 1;  // renumbered cells all lie below this; the causal cut is already applied
                         att.any_host = false;
@@ -685,9 +827,11 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                         continue;
                     }
                     for (int s0 = 0; s0 < nb;) {
-                        const int sn = tqllm::flashnext::qsa_host_gather_slice(nb - s0);
+                        const int sn = small_slice ? std::min(small_slice, nb - s0) : tqllm::flashnext::qsa_host_gather_slice(nb - s0);
                         gather->run(sel.positions + size_t(s0) * sel.width, sel.valid + size_t(s0) * sel.width, sn, sel.width,
                                     pos + q0 + s0 + 1, carry->k->p, carry->v->p, nullptr, host_cells, written_from, nullptr, 1);
+                        gathered = true;
+                        written_from = tqllm::flashnext::qsa_gather_written_from(epoch_ok, gathered, pos, n);
                         tqllm::KvSelected sub = att;
                         sub.keys = gather->keys();
                         sub.values = gather->values();
@@ -695,7 +839,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                         sub.output = op + size_t(s0) * heads * dim;
                         sub.positions = gather->positions();
                         sub.valid = sel.valid + size_t(s0) * sel.width;
-                        sub.tokens = sn;
+                        sub.tokens = sn; sub.block = nb;  // the whole block's kernel: free memory must not change a bit
                         sub.first_cells = sn * sel.width + 1;
                         sub.any_host = att.any_host;  // the per-query kernel, as in place
                         if (sc) sub.scores = sc->p + size_t(s0) * heads * sel.width;
@@ -906,7 +1050,6 @@ inline bool attention_multi(const Checkpoint & checkpoint, const float * input_p
     for (const auto & sg : segs) sg.carry->len += sg.n;
     return true;
 }
-struct MixerResult { std::vector<float> mixed, inject; };
 // Device GR Read for decode: mixed [n][h] and inject [n][streams] stay on the device.
 // normalized_bf16: the BF16 image of `normalized`, made by hc_norm_bf16; the down / inject projections read it and
 // the low-rank activation is written with its image too, so no projection converts its input
@@ -1043,31 +1186,4 @@ inline void mix_device_qdi(const Checkpoint & checkpoint, const std::string & pr
           checkpoint.project(prefix + "up.weight", low_key, logits.p, lr, width, n); }
         tqllm_cuda::hc_mix_rs(rs_x, rs, rs_gamma, logits.p, mixed, h, streams, n, nullptr, mixed_h);
     }
-}
-inline MixerResult replay_mix(const Fixtures & fixtures, const Checkpoint & checkpoint, const std::string & suffix,
-                              size_t occurrence, const Device<float> & normalized, bool head = false, bool screen = true) {
-    const auto & c = checkpoint.config;
-    const int h = c.hidden, streams = c.hc, width = h * streams, n = int(normalized.count / width);
-    const std::string prefix = head ? "output_hc_" : "blk." + suffix.substr(1) + (occurrence ? ".hc_ffn_" : ".hc_attn_");
-    Device<float> low(size_t(n) * c.hc_low_rank), logits(normalized.count), mixed(size_t(n) * h);
-    checkpoint.project(prefix + "down.weight", normalized.p, low.p, width, c.hc_low_rank, n);
-    tqllm_cuda::hc_low_silu(low.p, int(low.count), streams, nullptr);
-    checkpoint.project(prefix + "up.weight", low.p, logits.p, c.hc_low_rank, width, n);
-    auto gates = logits.get();
-    for (auto & value : gates) value = 1.f / (1.f + std::exp(-value));
-    const std::string tag = head ? "head" : suffix + "/" + std::to_string(occurrence);
-    // A 2 percent stage screen covers the reference's Q8 activation rounding, not full-model KLD.
-    if (screen) compare("hc_projected_gate" + tag, gates, fixtures.values("hc_gate" + suffix, occurrence), .02);
-    tqllm_cuda::hc_mix(normalized.p, logits.p, mixed.p, h, streams, n, nullptr);
-    MixerResult result{mixed.get(), {}};
-    if (head && fixtures.has("result_norm")) {
-        if (screen) compare("hc_head_collapse", result.mixed, fixtures.values("result_norm"), .02);
-    } else if (!head) {
-        if (screen) compare("hc_projected_mix" + tag, result.mixed, fixtures.values("hc_mixed" + suffix, occurrence), .02);
-        Device<float> inject(size_t(n) * streams);
-        checkpoint.project(prefix + "inject.weight", normalized.p, inject.p, width, streams, n);
-        result.inject = inject.get();
-        if (screen) compare("hc_projected_inject" + tag, result.inject, fixtures.values("hc_inject" + suffix, occurrence), .02);
-    }
-    return result;
 }

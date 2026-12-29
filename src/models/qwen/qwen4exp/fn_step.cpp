@@ -316,7 +316,10 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
             for (int ql : qsa_layers)
                 if (ql >= fg_lo && ql < fg_hi && att[size_t(ql)].qsa->size() > position) att[size_t(ql)].qsa->truncate(position);
             for (int ql : qsa_layers)
-                if (ql >= fg_lo && ql < fg_hi && att[size_t(ql)].k && att[size_t(ql)].v && (att[size_t(ql)].k->any_host() || att[size_t(ql)].v->any_host())) make_host_gather(cp, ql);
+                if (ql >= fg_lo && ql < fg_hi && att[size_t(ql)].k && att[size_t(ql)].v && (att[size_t(ql)].k->any_host() || att[size_t(ql)].v->any_host())) {
+                    make_host_gather(cp, ql);
+                    refresh_host_gather(cp, ql, att[size_t(ql)].k->p);
+                }
             // Keep sparse vs dense topology split cleanly at sparse_from
             const int mode_tag = (position + n > sparse_from ? 1 : 0) | ((tree_mode ? 1 : 0) << 1) |
                                  (((fg_has_head && greedy_head) ? 1 : 0) << 2) | ((spec ? 1 : 0) << 3) |

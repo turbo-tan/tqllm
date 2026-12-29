@@ -205,6 +205,9 @@ bool gguf_block_layout(uint32_t type, uint64_t & elems, uint64_t & bytes) {
         case GGML_FNT4G512: case GGML_FNT5G512: case GGML_FNT6G512: case GGML_FNT7G512: case GGML_FNT8G512:  // FP16 scale + 4 x k * 8 B
         case GGML_FNT2G512: case GGML_FNT3G512:
             elems = 512; bytes = 2 + 32 * uint64_t(gguf_fnt_kb(type)); return true;
+        case GGML_FNT2G768: case GGML_FNT3G768: case GGML_FNT4G768: case GGML_FNT5G768:
+        case GGML_FNT6G768: case GGML_FNT7G768: case GGML_FNT8G768:  // FP16 scale + 6 x k * 8 B
+            elems = 768; bytes = 2 + 48 * uint64_t(gguf_fnt_kb(type)); return true;
         // Stream bytes only. FitqMat payloads carry headers, signs and scales separately.
         case GGML_FITQ_T2: case GGML_FITQ_T2P5: case GGML_FITQ_T3: case GGML_FITQ_T3P5:
         case GGML_FITQ_T4: case GGML_FITQ_T5: case GGML_FITQ_T6: case GGML_FITQ_PLAIN8:
@@ -461,7 +464,8 @@ void attach_rate_groups(GgufFile & f) {
         const std::string name = map_name.substr(0, map_name.size() - 6);
         const auto bad = [&](const std::string & why) { throw std::runtime_error("GGUF rate groups of " + name + ": " + why); };
         // the other engines take the stack's type for every expert
-        if (f.has("general.architecture") && f.str("general.architecture") != "qwen4exp") bad("only qwen4exp models can have them");
+        const std::string arch = f.has("general.architecture") ? f.str("general.architecture") : "qwen4exp";
+        if (arch != "qwen4exp" && arch != "nemochonk") bad("only qwen4exp and nemochonk models can have them");
         const auto base = f.tensors.find(name);
         if (base == f.tensors.end()) bad("the stack itself is not in this shard");
         if (map.type != GGML_I8 || map.ne.size() != 1) bad("the group map is not a 1-D I8 tensor");
@@ -541,7 +545,7 @@ GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHin
     const bool tqt3_c1 = tqt3 != f.kv.end();
     if (tqt3_c1 && tqt3->second.str != "tqt3-c1-v1")
         throw std::runtime_error("GGUF " + path + ": TQT3 code \"" + tqt3->second.str + "\" is not supported (this build has tqt3-c1-v1)");
-    // FNT files: tensor types 330-346 + the code tag
+    // FNT files: tensor types 330-346 and 380-386 + the code tag
     const auto fnt = f.kv.find("tqllm.fnt.code");
     const bool fnt_c2 = fnt != f.kv.end();
     if (fnt_c2 && fnt->second.str != "fnt-c2w16-v1")
@@ -573,7 +577,7 @@ GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHin
         if (t.type == GGML_TQT2 && !tqt2_c1) throw std::runtime_error("GGUF TQT2 tensor " + name + " without tqllm.tqt2.code");
         if (t.type == GGML_TQT3 && !tqt3_c1) throw std::runtime_error("GGUF TQT3 tensor " + name + " without tqllm.tqt3.code");
         if (gguf_is_fnt(t.type) && !fnt_c2) throw std::runtime_error("GGUF FNT tensor " + name + " without tqllm.fnt.code");
-        if (t.type >= GGML_FITQ_EXPS && t.type <= GGML_FITQ2_FQ6)
+        if (gguf_is_fitq_internal(t.type))
             throw std::runtime_error("GGUF tensor " + name + ": internal FITQ type " + std::to_string(t.type) +
                                      " is not valid in physical GGUF files");
         t.offset = r.get<uint64_t>();

@@ -45,6 +45,28 @@ static int bf16_ulp(uint16_t a, uint16_t b) {
     return std::abs(ord(a) - ord(b));
 }
 
+static uint8_t fitq2_type_to_code(uint32_t type) {
+    switch (type) {
+        case tqllm::GGML_FITQ2_FQ0P5:  return tqllm::kFitqCodeFq0p5;
+        case tqllm::GGML_FITQ2_FQ0P75: return tqllm::kFitqCodeFq0p75;
+        case tqllm::GGML_FITQ2_FQ1:    return tqllm::kFitqCodeFq1;
+        case tqllm::GGML_FITQ2_FQ1P25: return tqllm::kFitqCodeFq1p25;
+        case tqllm::GGML_FITQ2_FQ1P5:  return tqllm::kFitqCodeFq1p5;
+        case tqllm::GGML_FITQ2_FQ1P75: return tqllm::kFitqCodeFq1p75;
+        case tqllm::GGML_FITQ2_FQ2:    return tqllm::kFitqCodeFq2;
+        case tqllm::GGML_FITQ2_FQ2P5:  return tqllm::kFitqCodeFq2p5;
+        case tqllm::GGML_FITQ2_FQ3:    return tqllm::kFitqCodeFq3;
+        case tqllm::GGML_FITQ2_FQ3P5:  return tqllm::kFitqCodeFq3p5;
+        case tqllm::GGML_FITQ2_FQ4:    return tqllm::kFitqCodeFq4;
+        case tqllm::GGML_FITQ2_FQ4P5:  return tqllm::kFitqCodeFq4p5;
+        case tqllm::GGML_FITQ2_FQ5:    return tqllm::kFitqCodeFq5;
+        case tqllm::GGML_FITQ2_FQ5P5:  return tqllm::kFitqCodeFq5p5;
+        case tqllm::GGML_FITQ2_FQ6:    return tqllm::kFitqCodeFq6;
+        case tqllm::GGML_FITQ2_PLAIN8: return tqllm::kFitqCodePlain8;
+        default: throw std::invalid_argument("unknown FITQ 2.0 GGUF type");
+    }
+}
+
 static std::vector<char> make_raw_matrix(uint32_t type, int rows, int cols, std::mt19937 & rng) {
     if (type == tqllm::GGML_BF16 || type == tqllm::GGML_F16) {
         std::normal_distribution<float> nd(0.f, 0.05f);
@@ -101,22 +123,21 @@ static std::vector<char> make_raw_matrix(uint32_t type, int rows, int cols, std:
     if (type == 1020) {
         return make_raw_matrix(tqllm::GGML_Q8_0, rows, cols, rng);
     }
-    if (type >= tqllm::GGML_FITQ2_FQ3P5 && type <= tqllm::GGML_FITQ2_FQ6) {
-        const uint8_t code = (type == tqllm::GGML_FITQ2_FQ3P5) ? 3u
-                           : (type == tqllm::GGML_FITQ2_FQ5)   ? 5u
-                                                                : tqllm::kFitqCodeFq6;
+    if (tqllm::gguf_is_fitq2_dense(type)) {
+        const uint8_t code = fitq2_type_to_code(type);
+        const bool plain8 = (code == tqllm::kFitqCodePlain8);
         tqllm::FitqMat hdr{};
         hdr.code = code;
         hdr.rows = uint32_t(rows);
         hdr.cols = uint32_t(cols);
         hdr.rot_in_log2 = 7;
         hdr.rot_out_log2 = (rows % 128 == 0) ? 7 : 0;
-        hdr.flags = uint8_t(tqllm::kFitqV2Flags | tqllm::kFitqFlagInSign |
+        hdr.flags = uint8_t((plain8 ? tqllm::kFitqV2Plain8Flags : tqllm::kFitqV2Flags) | tqllm::kFitqFlagInSign |
                             (hdr.rot_out_log2 ? tqllm::kFitqFlagOutSign : 0u));
         hdr.sign_bytes = uint32_t(cols / 8);
         hdr.row_scale_bytes = uint32_t(rows) * 4u;
         hdr.out_sign_bytes = hdr.rot_out_log2 ? uint32_t(rows / 8) : 0u;
-        hdr.unit = code == 3 ? 0.14546478f : (code == 5 ? 0.03301749f : 0.03549775f);
+        hdr.unit = plain8 ? 1.0f : (code == tqllm::kFitqCodeFq3p5 ? 0.14546478f : (code == tqllm::kFitqCodeFq5 ? 0.03301749f : 0.125f));
         hdr.centre = tqllm::fitq_code_centre(code);
         hdr.stream_bytes = uint32_t(size_t(rows / 16) * size_t(cols / 16) * tqllm::fitq_tile_bytes(code));
         hdr.slot_bytes = 0;
@@ -125,7 +146,7 @@ static std::vector<char> make_raw_matrix(uint32_t type, int rows, int cols, std:
         std::memcpy(raw.data(), &hdr, sizeof hdr);
         std::uniform_int_distribution<int> byte_dist(0, 255);
         for (size_t i = sizeof hdr; i < total; ++i) raw[i] = char(byte_dist(rng));
-        std::uniform_real_distribution<float> sc(0.05f, 0.35f);
+        std::uniform_real_distribution<float> sc(plain8 ? 0.002f : 0.05f, plain8 ? 0.015f : 0.35f);
         const size_t scale_off = sizeof hdr + hdr.sign_bytes;
         for (int r = 0; r < rows; ++r) {
             const float v = sc(rng);
@@ -1150,8 +1171,21 @@ int main(int argc, char ** argv) {
         {"FITQ_T5", tqllm::GGML_FITQ_T5},
         {"FITQ_T6", tqllm::GGML_FITQ_T6},
         {"FITQ_PLAIN8", tqllm::GGML_FITQ_PLAIN8},
+        {"FITQ2_PLAIN8", tqllm::GGML_FITQ2_PLAIN8},
+        {"FITQ2_FQ0P5", tqllm::GGML_FITQ2_FQ0P5},
+        {"FITQ2_FQ0P75", tqllm::GGML_FITQ2_FQ0P75},
+        {"FITQ2_FQ1", tqllm::GGML_FITQ2_FQ1},
+        {"FITQ2_FQ1P25", tqllm::GGML_FITQ2_FQ1P25},
+        {"FITQ2_FQ1P5", tqllm::GGML_FITQ2_FQ1P5},
+        {"FITQ2_FQ1P75", tqllm::GGML_FITQ2_FQ1P75},
+        {"FITQ2_FQ2", tqllm::GGML_FITQ2_FQ2},
+        {"FITQ2_FQ2P5", tqllm::GGML_FITQ2_FQ2P5},
+        {"FITQ2_FQ3", tqllm::GGML_FITQ2_FQ3},
         {"FITQ2_FQ3P5", tqllm::GGML_FITQ2_FQ3P5},
+        {"FITQ2_FQ4", tqllm::GGML_FITQ2_FQ4},
+        {"FITQ2_FQ4P5", tqllm::GGML_FITQ2_FQ4P5},
         {"FITQ2_FQ5", tqllm::GGML_FITQ2_FQ5},
+        {"FITQ2_FQ5P5", tqllm::GGML_FITQ2_FQ5P5},
         {"FITQ2_FQ6", tqllm::GGML_FITQ2_FQ6},
     };
 
@@ -1179,7 +1213,7 @@ int main(int argc, char ** argv) {
     std::mt19937 fitq_rng(4201);
     for (const auto & fc : cases) {
         const bool is_fitq = (fc.type >= tqllm::GGML_FITQ_T2 && fc.type <= tqllm::GGML_FITQ_PLAIN8) ||
-                             (fc.type >= tqllm::GGML_FITQ2_FQ3P5 && fc.type <= tqllm::GGML_FITQ2_FQ6);
+                             tqllm::gguf_is_fitq2_dense(fc.type);
         std::mt19937 & case_rng = is_fitq ? fitq_rng : rng;
         LoadedMatrix lm;
         std::string err;

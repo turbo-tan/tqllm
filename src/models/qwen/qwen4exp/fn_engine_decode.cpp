@@ -1,5 +1,6 @@
 // Flash-Next decode: speculative MTP steps per slot and token selection.
 #include "fn_engine.hpp"
+#include "core/env_flags.hpp"
 #include "core/pinned_host_cuda.hpp"
 #include "fn_phases.hpp"
 #include "token_sampling.hpp"
@@ -10,7 +11,7 @@ namespace tqllm::flashnext {
 
 namespace {
 int presence_lastn_cfg() {
-    static const int lastn = [] { const char * e = std::getenv("TQFN_PRESENCE_LASTN"); return e ? std::max(0, std::atoi(e)) : 64; }();
+    static const int lastn = int(tqllm::env_int("TQFN_PRESENCE_LASTN", 64, 0, INT_MAX));
     return lastn;
 }
 }  // namespace
@@ -320,14 +321,17 @@ bool FlashNextEngine::spec_advance() try {
                                                f_.slots, f_.cp->run.small_card);
     auto & ph = tqllm::flashnext::Phases::get(); ph.step(); ph.mark("start");
     auto & checkpoint = *f_.cp;
+    auto & run = checkpoint.run;
     const bool resident = f_.slots >= checkpoint.config.experts;
-    const int drafts = S().req_drafts_ > 0 ? S().req_drafts_ : S().live_drafts_.window(f_.drafts, resident);
+    const int drafts = tqllm::flashnext::agree_split_drafts(
+        bool(run.split), run.head_only, S().req_drafts_, f_.drafts, S().live_drafts_, resident,
+        [&](int & v) { DecodeModel::split_min(*run.split, &v); });
     const uint64_t step_misses0 = f_.cache ? f_.cache->stats().misses : 0;
     const int y = S().out_.back();
     const bool dfl_on = tqllm::flashnext::request_uses_dflash(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_);
     const bool mtp_on = tqllm::flashnext::request_uses_mtp(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_);
     // head_only: drafting, the head and the MTP layer run on the last rank; it sends the block and the picked tokens
-    auto & run = f_.cp->run; const bool head = run.head_here();
+    const bool head = run.head_here();
     int which = 1;
     if (dfl_on && head) {
         const auto choice = tqllm::flashnext::select_drafter_by_residency(dfl_on, bool(f_.mtp_cache), resident);
@@ -343,17 +347,16 @@ bool FlashNextEngine::spec_advance() try {
     // copy drafts: a continuation of an earlier occurrence of the last 3 tokens (this request or the last few) that starts
     // with the MTP's own first draft replaces the MTP chain (exact either way: the verify keeps what the model emits)
     if (S().ctx_.size() < S().plen_ + S().out_.size()) S().ctx_.insert(S().ctx_.end(), S().out_.begin() + long(S().ctx_.size() - S().plen_), S().out_.end());
-    static const bool dfl_tree_cfg = [] {
-        const char * s = std::getenv("TQFN_DFL_TREE");
-        return !s || std::atoi(s) != 0;
-    }();
+    static const bool dfl_tree_cfg = tqllm::env_bool("TQFN_DFL_TREE", true);
     const int dflash_want = dfl && head
         ? std::min(S().req_drafts_ > 0 ? S().req_drafts_ : (drafts > 0 ? drafts : f_.drafter->block() - 1), f_.drafter->block() - 1)
         : 0;
     const bool greedy_head = head && S().temp_ <= 0.f &&
         tqllm::flashnext::split_greedy_head_ok(bool(run.split), run.head_only, run.split ? run.split->world() : 1);
-    const bool use_tree = dfl_on && dfl && head && !run.split && run.tree && dfl_tree_cfg &&
-                          !dflash_use_dcut(f_.slots >= f_.cp->config.experts) && dflash_want > 1;
+    const bool self_spec_active = run.self_spec && S().model_->loop_on() && drafts > 0;
+    const bool use_tree = tqllm::flashnext::should_use_dflash_tree(
+        dfl_on, dfl, head, bool(run.split), run.tree, dfl_tree_cfg,
+        dflash_use_dcut(f_.slots >= f_.cp->config.experts), dflash_want, self_spec_active);
     // several slots: another request's prompt may have made the banks smaller than this step's rows need (solo_drafts_held).
     // Every rank asks with the same count, so all take part in split_min
     const auto held = [&](int offered) {
@@ -362,16 +365,11 @@ bool FlashNextEngine::spec_advance() try {
         if (run.split) DecodeModel::split_min(*run.split, &fewest);
         return tqllm::flashnext::solo_drafts_held(offered, f_.drafts, checkpoint.config.topk, fewest, checkpoint.config.experts);
     };
-    static const int copy_min = [] {
-        const char * s = std::getenv("TQFN_COPY_MIN");
-        return s ? std::atoi(s) : 6;
-    }();
+    static const int copy_min = int(tqllm::env_int("TQFN_COPY_MIN", 6, 0, INT_MAX));
     if (use_tree) {
-        static const int tree_budget_cfg = [] {
-            const char * s = std::getenv("TQFN_DFL_TREE_BUDGET");
-            return s ? std::atoi(s) : 7;
-        }();
-        const int tree_budget = std::max(1, held(std::clamp(tree_budget_cfg, 1, DecodeModel::FullStepGraphs::kMaxN - 1)));
+        static const int tree_budget_cfg = int(tqllm::env_int("TQFN_DFL_TREE_BUDGET", 7, 1, DecodeModel::FullStepGraphs::kMaxN - 1));
+        const int tree_budget = std::max(1, held(tqllm::flashnext::dflash_tree_budget(
+            tree_budget_cfg, S().req_drafts_, DecodeModel::FullStepGraphs::kMaxN - 1)));
         std::vector<int> tree_toks, tree_par, tree_dep;
         // Softmax sharpness for Gumbel-coupled sampled trees: 0.5 balances depth vs sibling breadth
         // (RTX 3090 Qwen4-35B-A3B-GSQ-RCO-IQ3_S, 6 prompts x 256 tok, T=1.0 top_p=0.95 top_k=20:
@@ -770,7 +768,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
 // The banks lend that room the way grow_kept lends the kept K/V's growth, and come back right after the encode.
 int FlashNextEngine::lend_device_memory(size_t bytes) {
     const auto lk = ep_lock();
-    if (!f_.cache || f_.expert_banks_tiled_in_place) return 0;  // banks tiled in place at load have no tiled source to reload from
+    if (!f_.cache || f_.expert_banks_tiled_in_place) return 0;  // banks tiled in place at load stay on the card
     if (const auto & split = f_.cp->run.split) {
         if (split->rank() != 0 || vision_mode_error() || vision_model_error()) return 0;
     }
@@ -923,6 +921,47 @@ void FlashNextEngine::ledger(const char * at) const {
                              i, snap, s.snap_, alt, grid, s.grid_snap_, block, s.block_snap_);
         }
     }
+}
+
+void FlashNextEngine::drain_idle() {
+    const auto lk = ep_lock();
+    if (banks_lent()) return_device_memory();
+    if (f_.cp->run.split) return;
+    if (f_.tier) { (void) attach_idle_tier(1); return; }
+    if (!f_.cache || !f_.cache->refill_queued()) return;
+    const auto pol = select_refill_policy(false, f_.cp->run.unified_memory, false, tqllm::has_mma_m16n8(),
+                                          f_.slots, f_.cp->run.small_card);
+    if (!pol.drain_on_done) return;
+    while (f_.cache->drip_refill(SIZE_MAX / 4) == 0 && f_.cache->refill_queued()) {}
+}
+
+bool FlashNextEngine::prefill_ahead(int s, const std::vector<uint32_t> & prefix) {
+    if (!turns() || slots_.size() != 1 || s != 0 || f_.cp->run.split || f_.cp->run.experts) return false;
+    const auto lk = ep_lock();
+    auto & sl = slots_[0];
+    if (!sl.model_ || sl.serving_ || !sl.done_ || sl.snap_ <= 0 || !sl.imgs_.empty() || sl.mk_guard_.active()) return false;
+    if (!tqllm::flashnext::allow_idle_prefill(tqllm::device_free_bytes())) return false;
+    std::vector<uint32_t> p = prefix; p.push_back(f_.cp->run.im_start);  // the next message's start: the state is kept there
+    const int P0 = reusable_prefix(sl.seq_, sl.snap_, p);
+    if (!P0 || int(p.size()) < P0 + 3 || p.size() + 1 + 16 > slot_context()) return false;
+    cur_ = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<int> old_seq = sl.seq_; const int old_snap = sl.snap_;
+    auto hook = std::move(first_token_hook_); first_token_hook_ = nullptr;
+    sl.stash_ = true;
+    try { spec_begin(p, 1, 0); }
+    catch (const std::exception & e) {
+        std::fprintf(stderr, "tqllm: idle prefill of the returned answer failed: %s\n", e.what());  // spec_begin cleaned up (abort_prefill)
+        sl.stash_ = false; sl.done_ = true; sl.serving_ = false; sl.model_.reset(); sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
+        first_token_hook_ = std::move(hook); ep_note_state(); return false;
+    }
+    first_token_hook_ = std::move(hook);
+    S().done_ = true; S().serving_ = false; S().last_used_ = ++use_clock_; ep_note_state();
+    if (sl.stash_ || sl.alt_state_.empty()) { sl.stash_ = false; sl.drop_alt(); }  // no new snapshot was taken
+    else { sl.alt_seq_ = old_seq; sl.alt_snap_ = old_snap; }
+    std::fprintf(stderr, "tqllm: prefilled the returned answer while idle: %zu tokens in %.2f s (kept at %d)\n", p.size() - size_t(P0),
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), sl.snap_);
+    return true;
 }
 
 }  // namespace tqllm::flashnext

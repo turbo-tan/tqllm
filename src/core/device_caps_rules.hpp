@@ -1,0 +1,26 @@
+#pragma once
+// Pure device capability model (no CUDA headers): testable on the CPU and reused by device_caps.hpp.
+
+namespace tqllm {
+
+struct DeviceCaps {
+    int cc = 0;               // major * 10 + minor (0: no device)
+    int sm_count = 0;         // streaming multiprocessors (0: unknown / no device)
+    // mma.sync m16n8k16 FP16 / BF16 and m16n8k32 INT8, cp.async, BF16 math: sm_80+. The matvec / GEMM / attention kernels
+    // use these together, so this one flag routes a device to the native MMA kernels or to the SIMT (dp4a / HFMA2) ones.
+    bool mma_m16n8 = false;
+    bool ldmatrix = false;    // ldmatrix and mma m16n8k8: sm_75+ (no kernel uses them without the sm_80 shapes)
+    bool dp4a = false;        // sm_61+
+};
+
+constexpr DeviceCaps device_caps_of(int cc, int sm_count = 0) {
+    DeviceCaps c{};
+    c.cc = cc;
+    c.sm_count = sm_count;
+    c.mma_m16n8 = cc >= 80;
+    c.ldmatrix = cc >= 75;
+    c.dp4a = cc >= 61;
+    return c;
+}
+
+}  // namespace tqllm

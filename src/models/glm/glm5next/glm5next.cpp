@@ -59,21 +59,7 @@ void ck(cudaError_t e) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("glm5next: ") + cudaGetErrorString(e));
 }
 
-struct Buf {
-    void * p = nullptr;
-    size_t bytes = 0;  // what the allocation holds, so a buffer can grow in place
-    Buf() = default;
-    explicit Buf(size_t n) : bytes(n) { if (bytes) ck(tqllm_cuda::dev_malloc(&p, bytes)); }
-    ~Buf() { if (p) tqllm_cuda::dev_free(p); }
-    Buf(Buf && o) noexcept : p(std::exchange(o.p, nullptr)), bytes(std::exchange(o.bytes, 0)) {}
-    Buf & operator=(Buf && o) noexcept {
-        if (this != &o) { if (p) tqllm_cuda::dev_free(p); p = std::exchange(o.p, nullptr); bytes = std::exchange(o.bytes, 0); }
-        return *this;
-    }
-    Buf(const Buf &) = delete;
-    Buf & operator=(const Buf &) = delete;
-    template <class T> T * as() const { return static_cast<T *>(p); }
-};
+using Buf = tqllm_cuda::DevBuf;  // bytes: what the allocation holds, so a buffer can grow in place
 
 // A matrix: a weight-format Mat, or FP32 rows for tensors no format loads.
 struct M {
@@ -690,14 +676,14 @@ private:
             L_[size_t(l)].clamp_exp = float(ce[size_t(l)]);
             L_[size_t(l)].clamp_sh = float(cs[size_t(l)]);
         }
-        // TQLLM_GLM_EXPERT_SLOTS: keep only this many experts of every MoE layer resident (0: the whole stack).
-        if (const char * v = std::getenv("TQLLM_GLM_EXPERT_SLOTS")) slots_ = std::atoi(v);
-        if (slots_ < 0 || slots_ > experts_) throw std::runtime_error("glm5next: TQLLM_GLM_EXPERT_SLOTS out of range");
-        if (slots_ > 0 && slots_ < topk_)
-            throw std::runtime_error("glm5next: TQLLM_GLM_EXPERT_SLOTS " + std::to_string(slots_) +
-                                     " is below expert_used_count " + std::to_string(topk_) + ": one token's experts must fit");
-        // TQLLM_GLM_EXPERT_BUDGET_MB without a slot count: the shared plan turns the device budget into per-layer slots.
-        bank_mode_ = slots_ > 0 || std::getenv("TQLLM_GLM_EXPERT_BUDGET_MB") != nullptr;
+        // TQLLM_GLM_EXPERT_SLOTS / TQLLM_GLM_EXPERT_BUDGET_MB: keep part of every MoE layer resident in MixedExpertCache.
+        const char * slots_env = std::getenv("TQLLM_GLM_EXPERT_SLOTS");
+        const std::string slots_raw = slots_env ? slots_env : "";
+        const GlmExpertBankEnv bank_env =
+            parse_glm_expert_bank_env(slots_raw.c_str(), std::getenv("TQLLM_GLM_EXPERT_BUDGET_MB"), experts_, topk_);
+        slots_ = bank_env.slots;
+        budget_ = size_t(bank_env.budget_mb) << 20;
+        bank_mode_ = bank_env.bank_mode;
     }
 
     void open_maps() {
@@ -879,8 +865,7 @@ private:
         return caps;
     }
     void open_bank() {
-        const char * budget_env = std::getenv("TQLLM_GLM_EXPERT_BUDGET_MB");
-        budget_ = budget_env ? size_t(std::atoll(budget_env)) << 20 : bank_bytes_ + bank_bytes_ / 4;
+        if (!budget_) budget_ = bank_bytes_ + bank_bytes_ / 4;
         const auto caps = plan_caps();
         int cap = 1;
         for (int c : caps) cap = std::max(cap, c);

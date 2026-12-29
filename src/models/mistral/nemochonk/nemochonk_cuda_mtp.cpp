@@ -44,6 +44,7 @@ void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int
     // when neither hidden output nor logits are requested, skip MQA, indexer top-K, shared expert, and all routed experts!
     if (!h_out && !compute_logits) {
         emit_eh();
+        if (is_prefill && moe_dump->wants(cfg.n_layer)) capture_mtp_moe_inputs(n);
         const bool attn_h = dsa_wants_half(mw, n);
         common::rmsnorm(mtp.x_buf, mw.attn_norm, x_buf, attn_h ? input_half : nullptr, H, cfg.rms_eps, s(), n);
         run_dsa_layer(mw, kv_pos, n, attn_h ? input_half : nullptr, /*kv_only=*/true);
@@ -57,13 +58,19 @@ void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int
     const bool overlap_ready = !unbanked && bank != nullptr;
     const bool mtp_shortcut = (mw.ffn_pre_exp_norm != nullptr);
     const bool known_h_ptrs = ((h_in == mtp.h_in) || (n == 1 && h_in == mtp.h_cur)) && (!h_out || h_out == mtp.h_cur);
+    const bool mtp_a8_dense_ok =
+        a8_dense_ws_fits(mtp.eh_proj, n, a8_dense_ws, a8_dense_ws_bytes) &&
+        layer_a8_dense_ws_fits(mw, n) &&
+        (!compute_logits || a8_dense_ws_fits(head, 1, a8_dense_ws, a8_dense_ws_bytes));
     NemoChonkDsaGraphPlan dsa_plan{};
     bool do_mtp_lg = (n >= 1 && n <= kNemoChonkVerifyMax) && !is_prefill && kv_pos > 0 &&
-                     overlap_ready && known_h_ptrs && layer_graphs_enabled() && !graph_trace_on();
+                     overlap_ready && known_h_ptrs && layer_graphs_enabled() && !graph_trace_on() &&
+                     mtp_a8_dense_ok;
     if (do_mtp_lg) {
         do_mtp_lg = prepare_layer_graph_pos(kv_pos + n - 1, 1, dsa_plan);
     }
     const bool full_gpu = overlap_ready && try_activate_full_bank(mw.moe_idx);
+    if (do_mtp_lg && full_gpu && !a8_exp_ws_fits(mw.moe_idx, 1)) do_mtp_lg = false;
     const bool use_cpu = overlap_ready && !full_gpu && cpu_lane_active(mw.moe_idx) && bank->bank_ready(mw.moe_idx);
     const bool sc_h = mw.moe_pre_fused.p ? mat_wants_half(mw.moe_pre_fused, 1)
                                          : (mat_wants_half(mw.router, 1) || mat_wants_half(mw.latent_down, 1));
@@ -193,6 +200,24 @@ void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int
                            /*skip_det_tick=*/false, /*defer_combine_post=*/false,
                            /*pre_shared_ready=*/false, /*cpu_x_staged=*/copy_cpu_x);
     emit_post(false);
+}
+
+// Expert inputs of the draft head for every prompt token (TQLLM_DEBUG=moe_dump, block number n_layer): the head reads them
+// before its attention, so the fused prompt rows in mtp.x_buf are enough. A prompt of n tokens gives n - 1 rows.
+void NemoChonkCuda::capture_mtp_moe_inputs(int n) {
+    const auto & mw = mtp.layer;
+    if (!mw.ffn_pre_exp_norm) throw std::invalid_argument("moe_dump: this draft head reads its experts after the attention");
+    const int H = cfg.hidden, E = cfg.n_expert;
+    const bool half = mw.moe_pre_fused.p ? mat_wants_half(mw.moe_pre_fused, n)
+                                         : (mat_wants_half(mw.router, n) || mat_wants_half(mw.latent_down, n));
+    __half * in = half ? input_half : nullptr;
+    common::rmsnorm(mtp.x_buf, mw.ffn_pre_exp_norm, shortcut_buf, in, H, cfg.rms_eps, s(), n);
+    const float * rl_p = nullptr;
+    const float * lat_p = nullptr;
+    project_moe_pre(mw, shortcut_buf, in, n, rl_p, lat_p);
+    moe_common::route_sigmoid_topk(rl_p, mw.router_bias, expert_ids, route_weights, E, cfg.n_expert_used,
+                                   cfg.expert_weights_norm, cfg.routed_scale, cfg.router_bias_on_logits, n, s());
+    capture_moe_inputs(mw, lat_p, expert_ids, route_weights, n);
 }
 
 void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, bool client, bool * stopped_at_eos) {

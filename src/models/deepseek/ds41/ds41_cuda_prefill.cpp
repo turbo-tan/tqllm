@@ -163,7 +163,7 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
                       (pf.dq_slab ? pf.dq_slab_halfs : pf.batch_slab_halfs) * sizeof(__half), 0};
     const __half *ob_dq = (layer_cache && layer_cache->ob_dq) ? layer_cache->ob_dq : nullptr;
     Ds41I8Mat ob_i8 = layer_cache ? layer_cache->ob_i8 : Ds41I8Mat{};
-    if (!ob_i8 && !ob_dq && multi_attn && w.ob.mat.fmt) {
+    if (!ob_i8 && !ob_dq && multi_attn && w.ob.mat.fmt && !w.ob.mat.fmt->has_a8()) {
         if (e.dense_i8_ready(w.ob.mat, n)) ob_i8 = slab.try_dequant_i8(e, w.ob.mat);
         if (!ob_i8) {
             if (__half *ob_dq_mut = slab.alloc_half(size_t(w.ob.mat.rows) * size_t(w.ob.mat.cols))) {
@@ -181,7 +181,7 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
         oa_dq_contiguous = layer_cache->oa_dq_contiguous;
     } else if (!oa_i8) {
         if (e.cfg.o_groups == 1) {
-            if (multi_oa && w.oa.mat.fmt) {
+            if (multi_oa && w.oa.mat.fmt && !w.oa.mat.fmt->has_a8()) {
                 if (e.dense_i8_ready(w.oa.mat, n)) oa_i8 = slab.try_dequant_i8(e, w.oa.mat);
                 if (!oa_i8) {
                     if (__half *p = slab.alloc_half(size_t(w.oa.mat.rows) * size_t(w.oa.mat.cols))) {
@@ -201,7 +201,7 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
                 bool all_uniform_quant = true;
                 for (int g = 0; g < e.cfg.o_groups; ++g) {
                     const Mat &gm = w.oa.groups[g];
-                    if (!gm.fmt || gm.rows != g_rank || gm.cols != g_width) {
+                    if (!gm.fmt || gm.fmt->has_a8() || gm.rows != g_rank || gm.cols != g_width) {
                         all_uniform_quant = false;
                         break;
                     }
@@ -219,7 +219,7 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
                 } else {
                     for (int g = 0; g < e.cfg.o_groups; ++g) {
                         const Mat &gm = w.oa.groups[g];
-                        if (!gm.fmt) continue;
+                        if (!gm.fmt || gm.fmt->has_a8()) continue;
                         if (__half *p = slab.alloc_half(size_t(gm.rows) * size_t(gm.cols))) {
                             gm.fmt->dequant_h(gm, p, e.s());
                             oa_dq[size_t(g)] = p;
@@ -236,7 +236,8 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
     if (!qb_i8 && !qb_dq && multi_attn && qb_want_i8) {
         qb_i8 = slab.try_dequant_i8(e, w.qb.mat);
     }
-    const bool pre_qb = !qb_i8 && !qb_dq && multi_attn && w.qb.mat.fmt && !qb_want_i8 && e.dequant_once(w.qb.mat);
+    const bool pre_qb = !qb_i8 && !qb_dq && multi_attn && w.qb.mat.fmt && !w.qb.mat.fmt->has_a8() &&
+                        !qb_want_i8 && e.dequant_once(w.qb.mat);
     if (sub_prof) sub_lap(t_sub, sub_prof->attn_dq_ms);
     void *ring = e.swa.row_raw(local_layer, true, 0);
     const void *comp = source < 0 ? nullptr : e.compressed[source].row_raw(0, true, 0);
@@ -400,7 +401,7 @@ void run_prefill_float_moe_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int 
 }
 
 void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int n, int attn_chunk,
-                                        Ds41PrefillWork &pf) {
+                                        Ds41PrefillWork &pf, const A8Act *shared_a8) {
     if (!e.cfg.n_expert_shared) return;
     const int H = e.cfg.hidden, F = e.cfg.ff_exp, D = e.cfg.head_dim, heads = e.cfg.n_heads;
     const int sh_w = F * e.cfg.n_expert_shared;
@@ -411,7 +412,7 @@ void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, 
     // single-scale INT8 adds ~15% KLD for <1% wall-time gain, matching NemoChonk's FP16 FFN-down policy).
     if (use_q && e.i8_gemm && e.i8_ext_sx && pf.xh &&
         e.dense_i8_ready(w.shared_gate.mat, n) && e.dense_i8_ready(w.shared_up.mat, n) &&
-        w.shared_down.mat.fmt &&
+        w.shared_down.mat.fmt && !w.shared_down.mat.fmt->has_a8() &&
         w.shared_gate.mat.rows == sh_w && w.shared_up.mat.rows == sh_w &&
         w.shared_gate.mat.cols == H && w.shared_up.mat.cols == H &&
         w.shared_down.mat.rows == H && w.shared_down.mat.cols == sh_w) {
@@ -455,6 +456,7 @@ void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, 
         const int nd = std::min(step, n - d);
         const bool fast_sh_f16 =
             use_q && w.shared_gate.mat.fmt && w.shared_up.mat.fmt && w.shared_down.mat.fmt &&
+            !w.shared_gate.mat.fmt->has_a8() && !w.shared_up.mat.fmt->has_a8() && !w.shared_down.mat.fmt->has_a8() &&
             tqllm::has_mma_m16n8() && e.reference_quant && H >= 1024 &&
             e.dequant_half != nullptr && size_t(sh_w) * size_t(H) <= e.dequant_half_elems &&
             size_t(nd) * size_t(sh_w) <= e.input_half_elems &&
@@ -482,9 +484,20 @@ void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, 
             moe_common::swiglu_clamp_f16(g_h, u_h, e.input_half, nd * sh_w, e.cfg.swiglu_clamp_shexp[l], e.s());
             e.project_with_half_in(w.shared_down.mat, nullptr, e.input_half, pf.y + size_t(d) * H, nd);
         } else {
-            e.project_with_half_in(w.shared_gate.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, g_buf, nd);
-            e.project_with_half_in(w.shared_up.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, u_buf, nd);
-            if (w.shared_down.mat.fmt && size_t(nd) * size_t(sh_w) <= e.input_half_elems) {
+            const bool reuse_a8 =
+                w.shared_gu_uses_moe_a8 && shared_a8 && shared_a8->q &&
+                w.shared_gate.mat.fmt && w.shared_gate.mat.fmt->has_a8() &&
+                w.shared_up.mat.fmt && w.shared_up.mat.fmt->has_a8();
+            if (reuse_a8) {
+                const A8Act sub_a8 = w.shared_gate.mat.fmt->a8_act_slice(*shared_a8, H, d);
+                e.project(w.shared_gate.mat, nullptr, g_buf, nd, &sub_a8);
+                e.project(w.shared_up.mat, nullptr, u_buf, nd, &sub_a8);
+            } else {
+                e.project_with_half_in(w.shared_gate.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, g_buf, nd);
+                e.project_with_half_in(w.shared_up.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, u_buf, nd);
+            }
+            if (w.shared_down.mat.fmt && !w.shared_down.mat.fmt->has_a8() &&
+                size_t(nd) * size_t(sh_w) <= e.input_half_elems) {
                 swiglu_clamp_rows_half(g_buf, u_buf, e.input_half, nd, sh_w, e.cfg.swiglu_clamp_shexp[l], e.s());
                 e.project_with_half_in(w.shared_down.mat, nullptr, e.input_half, pf.y + size_t(d) * H, nd);
             } else {
@@ -496,13 +509,32 @@ void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, 
 }
 
 void run_prefill_shared_expert_whole(Ds41Cuda &e, const Ds41Layer &w, int l, int total,
-                                     const __half *whole_xh, float *whole_y, Ds41PrefillWork &pf) {
+                                     const __half *whole_xh, float *whole_y, Ds41PrefillWork &pf,
+                                     const A8Act *shared_a8) {
     if (!e.cfg.n_expert_shared || total <= 0) return;
     const int H = e.cfg.hidden, F = e.cfg.ff_exp, D = e.cfg.head_dim, heads = e.cfg.n_heads;
     const int sh_w = F * e.cfg.n_expert_shared;
+    if (w.shared_gu_uses_moe_a8 && shared_a8 && shared_a8->q && pf.q && pf.attended &&
+        w.shared_gate.mat.fmt && w.shared_gate.mat.fmt->has_a8() &&
+        w.shared_up.mat.fmt && w.shared_up.mat.fmt->has_a8() &&
+        w.shared_down.mat.fmt && w.shared_down.mat.fmt->has_a8()) {
+        const size_t q_floats = size_t(pf.attn_chunk) * size_t(heads) * size_t(D);
+        const int a8_step = sh_w > 0 ? int(std::min<size_t>(size_t(total), q_floats / size_t(sh_w))) : 0;
+        if (a8_step >= 1) {
+            for (int d = 0; d < total; d += a8_step) {
+                const int nd = std::min(a8_step, total - d);
+                const A8Act sub_a8 = w.shared_gate.mat.fmt->a8_act_slice(*shared_a8, H, d);
+                e.project(w.shared_gate.mat, nullptr, pf.q, nd, &sub_a8);
+                e.project(w.shared_up.mat, nullptr, pf.attended, nd, &sub_a8);
+                swiglu_clamp_rows(pf.q, pf.attended, pf.q, nd, sh_w, e.cfg.swiglu_clamp_shexp[l], e.s());
+                e.project(w.shared_down.mat, pf.q, whole_y + size_t(d) * size_t(H), nd);
+            }
+            return;
+        }
+    }
     if (e.i8_gemm && e.i8_ext_sx && pf.dq_slab && pf.q && pf.attended && pf.batch_xh &&
         e.dense_i8_ready(w.shared_gate.mat, total) && e.dense_i8_ready(w.shared_up.mat, total) &&
-        w.shared_down.mat.fmt &&
+        w.shared_down.mat.fmt && !w.shared_down.mat.fmt->has_a8() &&
         w.shared_gate.mat.rows == sh_w && w.shared_up.mat.rows == sh_w &&
         w.shared_gate.mat.cols == H && w.shared_up.mat.cols == H &&
         w.shared_down.mat.rows == H && w.shared_down.mat.cols == sh_w) {
@@ -551,6 +583,7 @@ void run_prefill_shared_expert_whole(Ds41Cuda &e, const Ds41Layer &w, int l, int
     const size_t sh_step_sz = sh_w > 0 ? std::min<size_t>({size_t(total), q_halfs / size_t(sh_w), act_halfs / size_t(sh_w)}) : 0u;
     const bool fast_whole =
         w.shared_gate.mat.fmt && w.shared_up.mat.fmt && w.shared_down.mat.fmt &&
+        !w.shared_gate.mat.fmt->has_a8() && !w.shared_up.mat.fmt->has_a8() && !w.shared_down.mat.fmt->has_a8() &&
         tqllm::has_mma_m16n8() && e.reference_quant && H >= 1024 && pf.dq_slab &&
         (g_elems + u_elems + d_elems <= pf.dq_slab_halfs) && pf.q && pf.attended && pf.batch_xh &&
         sh_step_sz > 0 &&
@@ -597,7 +630,8 @@ void run_prefill_shared_expert_whole(Ds41Cuda &e, const Ds41Layer &w, int l, int
         ds41_check(cudaMemcpyAsync(pf.xh, whole_xh + size_t(d) * H, size_t(nd) * H * sizeof(__half),
                                    cudaMemcpyDeviceToDevice, e.s()),
                    "staging shared expert activations");
-        if (!w.shared_gate.mat.fmt || !w.shared_up.mat.fmt) {
+        if (!w.shared_gate.mat.fmt || !w.shared_up.mat.fmt ||
+            w.shared_gate.mat.fmt->has_a8() || w.shared_up.mat.fmt->has_a8()) {
             common::half_to_f32(pf.xh, pf.y, nd * H, e.s());
         }
         run_prefill_shared_expert_sublayer(e, w, l, nd, pf.attn_chunk, pf);
@@ -695,6 +729,22 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
         w->mq_a_halfs = mq_a_bytes / sizeof(__half);
         dq_cur += mq_a_bytes;
     }
+    if (a8_exp_fmt) {
+        const int dummy = 0;
+        const size_t act_b = align256(std::max(a8_exp_fmt->a8_act_bytes(H, w->batch_cap),
+                                               a8_exp_fmt->a8_act_bytes(F, w->batch_cap)));
+        const A8ExpertRoutes r_grp{nullptr, &dummy, &dummy, w->batch_cap, 1, max_slots, w->batch_cap};
+        const size_t ex_b = max_slots > 0
+            ? align256(std::max(a8_exp_fmt->expert_a8_extra_bytes(F, H, r_grp, true),
+                                a8_exp_fmt->expert_a8_extra_bytes(H, F, r_grp, false)))
+            : 0u;
+        const bool any_shared = std::any_of(moe_a8_in_desc.begin(), moe_a8_in_desc.end(),
+                                            [](const Mat &m) { return m.meta != nullptr; });
+        const size_t sh_b = any_shared ? align256(a8_exp_fmt->a8_act_bytes(H, win_cap)) : 0u;
+        if (act_b) { w->a8_pf_act_ws = w->alloc<uint8_t>(act_b); w->a8_pf_act_ws_bytes = act_b; }
+        if (ex_b) { w->a8_pf_extra_ws = w->alloc<uint8_t>(ex_b); w->a8_pf_extra_ws_bytes = ex_b; }
+        if (sh_b) { w->a8_pf_shared_buf = w->alloc<uint8_t>(sh_b); w->a8_pf_shared_bytes = sh_b; }
+    }
     (void)w->all_ids.reserve(size_t(win_cap) * K, "deepseek41: allocating pinned routed IDs");
     pf_work = std::move(w);
     return *pf_work;
@@ -721,7 +771,7 @@ Ds41PrefillBorrow Ds41Cuda::acquire_prefill_work(int win_cap, int cand_stride, s
     size_t unbuilt_bytes = 0, max_temp_bank = 0;
     for (size_t l = 0; l < local.size(); ++l) {
         if (!layer_slot_bytes[l] || !layer_planned_slots[l]) continue;
-        planned_bytes[l] = layer_slot_bytes[l] * size_t(layer_planned_slots[l]) + kExpertBankMaxPadding;
+        planned_bytes[l] = planned_bank_bytes_for(l, layer_planned_slots[l]) + kExpertBankMaxPadding;
         built[l] = bank->bank_ready(int(l)) ? 1 : 0;
         if (!built[l]) unbuilt_bytes += planned_bytes[l];
         const bool layer_can_scratch =
@@ -731,7 +781,7 @@ Ds41PrefillBorrow Ds41Cuda::acquire_prefill_work(int win_cap, int cand_stride, s
             bank->has_layout(int(l));
         if (!layer_can_scratch) {
             const int temp_slots = std::min(layer_planned_slots[l], temp_bank_slots());
-            max_temp_bank = std::max(max_temp_bank, layer_slot_bytes[l] * size_t(temp_slots) + kExpertBankMaxPadding);
+            max_temp_bank = std::max(max_temp_bank, planned_bank_bytes_for(l, temp_slots) + kExpertBankMaxPadding);
         }
     }
     const size_t free_now = device_free_bytes();
@@ -828,63 +878,9 @@ void Ds41Cuda::fail_prefill_setup(Ds41PrefillBorrow &borrow) {
 // Refill of lent banks while this rank waits: a failure (out of memory, an unreadable shard) drops the rest of the queue
 // and leaves those experts to their misses; it never fails the token or the split.
 int Ds41Cuda::drip_refill_quietly(size_t budget) {
-    if (!bank) return 0;
-    if (drip_timing_pending && drip_t0 && drip_t1) {
-        const cudaError_t q = cudaEventQuery(drip_t1.get());
-        if (q == cudaSuccess) {
-            float ms = 0.f;
-            if (cudaEventElapsedTime(&ms, drip_t0.get(), drip_t1.get()) == cudaSuccess && ms > 0.01f && drip_pending_bytes > 0) {
-                const double rate = double(drip_pending_bytes) / (double(ms) * 1000.0);
-                drip_bw_bpus = drip_bw_bpus > 0.0 ? (0.75 * drip_bw_bpus + 0.25 * rate) : rate;
-            }
-            drip_timing_pending = false;
-            drip_pending_bytes = 0;
-        } else if (q != cudaErrorNotReady) {
-            (void)cudaGetLastError();
-            drip_timing_pending = false;
-            drip_pending_bytes = 0;
-        }
-    }
-    if (!bank->refill_queued() || !budget) return 0;
+    if (!bank || !bank->refill_queued() || !budget) return 0;
     try {
-        const uint64_t bytes_before = bank->stats().pf_copy_bytes;
-        bool started_gpu_timer = false;
-        if (host_tier_enabled_in_bank && bank_miss_stream && !drip_timing_pending) {
-            if (!drip_t0) {
-                cudaEvent_t ev = nullptr;
-                if (cudaEventCreate(&ev) == cudaSuccess) drip_t0.reset(ev);
-                else (void)cudaGetLastError();
-            }
-            if (!drip_t1) {
-                cudaEvent_t ev = nullptr;
-                if (cudaEventCreate(&ev) == cudaSuccess) drip_t1.reset(ev);
-                else (void)cudaGetLastError();
-            }
-            if (drip_t0 && drip_t1) {
-                if (cudaEventRecord(drip_t0.get(), bank_miss_stream) == cudaSuccess) started_gpu_timer = true;
-                else (void)cudaGetLastError();
-            }
-        }
-        const auto t0 = std::chrono::steady_clock::now();
-        const int n = bank->drip_refill(budget, /*ram_only=*/host_tier_ram_only_refill());
-        const uint64_t moved = bank->stats().pf_copy_bytes - bytes_before;
-        if (n > 0 && moved > 0) {
-            if (started_gpu_timer) {
-                if (cudaEventRecord(drip_t1.get(), bank_miss_stream) == cudaSuccess) {
-                    drip_pending_bytes = moved;
-                    drip_timing_pending = true;
-                } else {
-                    (void)cudaGetLastError();
-                }
-            } else if (!host_tier_enabled_in_bank) {
-                const double dt_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                if (dt_us > 10.0) {
-                    const double rate = double(moved) / dt_us;
-                    drip_bw_bpus = drip_bw_bpus > 0.0 ? (0.75 * drip_bw_bpus + 0.25 * rate) : rate;
-                }
-            }
-        }
-        return n;
+        return bank->drip_refill(budget, /*ram_only=*/host_tier_ram_only_refill());
     } catch (const std::exception &e) {
         (void)cudaGetLastError();
         std::fprintf(stderr, "deepseek41: bank refill stopped: %s\n", e.what());
@@ -914,6 +910,7 @@ void Ds41Cuda::seed_refill(int l, const std::vector<int> &experts) {
             if (ram_first.size() >= slots) break;
             if (host_tier->peek(l, id) >= 0) ram_first.push_back(id);
         }
+        ram_first = bank->fit_subset(l, ram_first);
         if (!ram_first.empty()) {
             load_bank(*bank, l, ram_first, size_t(kDs41RefillSeedSlots), slots);
             return;
@@ -923,7 +920,8 @@ void Ds41Cuda::seed_refill(int l, const std::vector<int> &experts) {
         load_bank(*bank, l, experts, size_t(1), size_t(1));
         return;
     }
-    load_bank(*bank, l, experts, size_t(kDs41RefillSeedSlots), slots);
+    const auto fitted = bank->fit_subset(l, experts);
+    load_bank(*bank, l, fitted.empty() ? experts : fitted, size_t(kDs41RefillSeedSlots), slots);
 }
 
 uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int n, int widx, bool do_sample,
@@ -1159,9 +1157,19 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 const bool want_cpu_pf_xh =
                     ds41_want_prefill_cpu_lane(*this, local_layer, n_out, allow_window_cpu_lane, layer_borrowed);
                 bool xh_d2h_pending = false;
+                A8Act win_shared_a8{};
                 {
                 ScopedInputHalf big_in(input_half, input_half_elems, pf.batch_xh, big_in_elems);
                 prepare_into(w.ffn, pf.h, pf.pre, pf.y, pf.mix, pf.post, pf.comb, n_out, false, pf.xh, pf.h_ss);
+                if (pf.a8_pf_shared_buf && size_t(local_layer) < moe_a8_in_desc.size() &&
+                    moe_a8_in_desc[size_t(local_layer)].meta) {
+                    const Mat &desc = moe_a8_in_desc[size_t(local_layer)];
+                    const size_t sb = desc.fmt->a8_act_bytes(H, n_out);
+                    if (sb > 0 && sb <= pf.a8_pf_shared_bytes) {
+                        win_shared_a8 = desc.fmt->a8_act_view(pf.a8_pf_shared_buf, H, n_out);
+                        desc.fmt->act_a8(desc, pf.y, n_out, H, win_shared_a8, s());
+                    }
+                }
                 project_with_half_in(w.router.mat, pf.y, pf.xh, pf.route_scores, n_out);
                 moe_common::route_sqrt_softplus(pf.route_scores, w.router_bias, pf.ids, pf.weights, E, K,
                                                 cfg.expert_weights_norm, cfg.expert_weights_scale, s(), n_out);
@@ -1182,7 +1190,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     pf.cpu_xh.copied.record(d2h_s, "deepseek41: reading activations for the CPU lane");
                     xh_d2h_pending = true;
                 }
-                run_prefill_shared_expert_sublayer(*this, w, l, n_out, out_attn_chunk, pf);
+                run_prefill_shared_expert_sublayer(*this, w, l, n_out, out_attn_chunk, pf,
+                                                   win_shared_a8.q ? &win_shared_a8 : nullptr);
                 }
 
                 // v3 full-bank fast path: 100% GPU resident routing + MMQ device tiles (zero D2H sync, zero CPU bucketing).
@@ -1238,6 +1247,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                              pf.down_b, pf.d_tiles, pf.tiles_cap, s(), nullptr, nullptr, int(total_asg)))
                             throw std::runtime_error("deepseek41: full-bank MMQ down GEMM failed");
                         if (auto *ht = bank->host_tier()) ht->mark_layer_seen(local_layer);
+                        bank->det_tick();
                         used_gpu_resident = true;
                     }
                 }
@@ -1251,7 +1261,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 } else {
                     run_prefill_routed_moe_lots(*this, l, local_layer, wpos_out, n_out, cached,
                                                 /*allow_cpu_lane=*/allow_window_cpu_lane, pf.all_ids.data(),
-                                                pf.xh, pf.down_b, pf.y, pf.weights, pf, borrow, gate, xh_d2h_pending);
+                                                pf.xh, pf.down_b, pf.y, pf.weights, pf, borrow, gate, xh_d2h_pending,
+                                                win_shared_a8.q ? &win_shared_a8 : nullptr);
                 }
                 hc_post_window(pf.y, pf.h, pf.post, pf.comb, n_out);
             }
@@ -1271,7 +1282,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
 
         if (hi == cfg.n_layer && do_sample) {
             ds41_hc_pre(pf.h + size_t(n - 1) * hc * H, pf.pre + size_t(n - 1) * hc, x, hc, H, 1, s());
-            const bool head_half = head.mat.fmt && 1 <= head.mat.fmt->max_matvec_cols() &&
+            const bool head_half = head.mat.fmt && !head.mat.fmt->has_a8() &&
+                                   1 <= head.mat.fmt->max_matvec_cols() &&
                                    size_t(H) <= input_half_elems;
             common::rmsnorm(x, final_norm, x, head_half ? input_half : nullptr, H, cfg.rms_eps, s());
             if (head_half) project_half(head.mat, x, input_half, scores);

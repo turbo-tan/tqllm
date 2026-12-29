@@ -1,15 +1,20 @@
 #pragma once
 // Pure CUDA-free VRAM / host-RAM budget planner and multi-GPU layer split planner for NemoChonk.
+#include "nemochonk_unified_rules.hpp"
 #include "cpu_iq.hpp"
 #include "cpu_kquant.hpp"
 #include "expert_bank_plan.hpp"
 #include "fitq_rules.hpp"
+#include "fnt_slots.hpp"
 #include "graph_plan.hpp"
 #include "host_expert_tier_plan.hpp"
 #include "host_pinned_chunk.hpp"
 #include "image_cache_key.hpp"
 #include "nemochonk_config.hpp"
+#include "nemochonk_prefill_rules.hpp"
+#include "nemochonk_preload_rules.hpp"
 #include "prefill_windows.hpp"
+#include "sized_slots_gguf.hpp"
 #include "x3_record.hpp"
 
 #include <algorithm>
@@ -81,17 +86,7 @@ struct NemoChonkVramPlan {
 // up_slot / down_slot: the slot of a projection that is uniform in this layer. The planner and setup_experts both call this.
 inline std::shared_ptr<const SizedSlots> nemochonk_sized_slots(const GgufTensor & up, const GgufTensor & down, uint64_t up_slot,
                                                               uint64_t down_slot, int n_expert, int n_expert_used) {
-    const bool up_mixed = up.slot_bytes && up.slice_layouts, down_mixed = down.slot_bytes && down.slice_layouts;
-    if ((!up_mixed && !down_mixed) || n_expert <= 0) return nullptr;
-    const auto bytes = [n_expert](const GgufTensor & t, bool mixed, uint64_t slot, size_t e) {
-        if (!mixed) return uint32_t(slot);
-        if (int(t.slice_layouts->size()) != n_expert) throw std::invalid_argument("nemochonk: expert layouts per expert expected");
-        return uint32_t(x3_padded_slot_bytes(int(t.ne[1]), int(t.ne[0]), uint32_t((*t.slice_layouts)[e]) * 8));
-    };
-    std::vector<SizedSlots::Size> size;
-    for (size_t e = 0; e < size_t(n_expert); ++e)
-        size.push_back({0, bytes(up, up_mixed, up_slot, e), bytes(down, down_mixed, down_slot, e)});
-    return std::make_shared<const SizedSlots>(std::move(size), std::clamp(n_expert_used, 1, n_expert));
+    return build_gguf_sized_slots({nullptr, &up, &down}, {0u, up_slot, down_slot}, n_expert, n_expert_used);
 }
 
 // Bank bytes in the RAM tier's unit. The tier's sums count every expert at the widest size, so what VRAM holds has to be
@@ -348,7 +343,9 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
     if (any_exp) {
         const uint64_t max_a = std::min(C * K, E * C);
         const uint64_t mt = (max_a + 31u) / 32u + E;
-        exp_extra = (max_a > 0u && mt > 0u) ? (16u + mt * 16u + max_a * 8u) : 0u;
+        exp_extra = (max_a > 0u && mt > 0u)
+                        ? (uint64_t(fitq::kV2GroupedCountsBytes) + mt * 16u + max_a * 8u)
+                        : 0u;
         exp_extra = std::max({exp_extra, flat_extra(F_exp, L), flat_extra(L, F_exp)});
         for (int l = 0; l < cfg.n_layer && size_t(l) < cfg.layers.size(); ++l) {
             if (!cfg.layers[size_t(l)].has_moe) continue;
@@ -371,7 +368,8 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
 inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context,
                                              bool with_mtp = false, bool use_prefill_int8 = false,
                                              uint64_t vram_budget_bytes = 0,
-                                             NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off) {
+                                             NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
+                                             int chunk_override = 0) {
     NemoChonkVramPlan plan;
     plan.embed_on_host = (vram_budget_bytes == 0 || vram_budget_bytes <= kNemoChonkHostEmbdVramThreshold || true);
     plan.layer_non_expert_bytes.assign(size_t(cfg.n_layer), 0);
@@ -479,7 +477,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         plan.layer_non_expert_bytes[size_t(i)] = dense;
         plan.non_expert_bytes += dense;
     }
-    const uint64_t C = std::min<uint64_t>(context, uint64_t(nemochonk_default_chunk(cfg.hidden)));
+    const uint64_t C = std::min<uint64_t>(
+        context, uint64_t(nemochonk_resolve_chunk(chunk_override, nemochonk_default_chunk(cfg.hidden), cfg.n_expert_used)));
     if (with_mtp && cfg.has_mtp && cfg.n_layer > 0) {
         const size_t last = size_t(cfg.n_layer - 1);
         uint64_t mtp_dense = kv_per_attn;
@@ -826,14 +825,14 @@ inline constexpr int nemochonk_super_min_single_chunk(bool fitq2_experts, bool n
 
 // Transient GPU VRAM required for a layer-outer super-window of `tokens` tokens with sub-batch `batch_cap`:
 // whole_lat_h [tokens, L] FP16 + whole_lat_acc [tokens, L] FP32 + whole_weights [tokens, K] FP32 +
-// d_batch_xh [batch_cap, L] FP16 + double-buffered metadata (counts[E], groups[E * chunk], gather/scatter[2 * batch_cap]).
+// d_batch_xh [batch_cap, L] FP16 + quad-buffered metadata (counts[E], groups[E * chunk], gather/scatter[2 * batch_cap]).
 inline uint64_t nemochonk_super_prefill_dev_bytes(int tokens, int latent_dim, int top_k, int batch_cap,
                                                   int n_expert = 512, int chunk = 512) {
     if (tokens <= 0 || latent_dim <= 0 || top_k <= 0 || batch_cap <= 0) return 0;
     const uint64_t t = uint64_t(tokens), L = uint64_t(latent_dim), K = uint64_t(top_k), B = uint64_t(batch_cap);
     const uint64_t E = uint64_t(std::max(0, n_expert));
     const uint64_t C = uint64_t(std::max(0, chunk));
-    const uint64_t meta_b = 2u * (E + E * C + 2u * B) * 4u;
+    const uint64_t meta_b = 4u * (E + E * C + 2u * B) * 4u;
     return t * (L * 6u + K * 4u) + B * L * 2u + meta_b + (uint64_t(4) << 20);
 }
 
@@ -862,60 +861,85 @@ inline uint64_t nemochonk_super_prefill_host_bytes(int tokens, int hidden, int h
 // [kNemoChonkSuperMinSingleChunk .. chunk] so incremental prefills reuse the 3-stage async NVMe pipeline
 // while staying resident in GPU `streams_buf` (`single_chunk_in_vram = true`).
 // For 2-chunk prompts (chunk < total < 2 * chunk), only the full `total` window avoids a second pass.
+// `shared_floor` > 0: GPU and CPU share one memory (GB10), so both parts must fit in it together, above that floor.
 // Returns 0 if chunked prefill should be used instead.
 inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
                                          int hidden, int hc_mult, int latent_dim, int top_k,
                                          uint64_t free_vram, uint64_t avail_host_ram,
                                          int n_expert = 512, uint64_t nvme_stage_bytes = 0,
                                          bool allow_single_chunk = false,
-                                         bool single_chunk_in_vram = true) {
+                                         bool single_chunk_in_vram = true, uint64_t shared_floor = 0) {
     if (chunk <= 0 || total <= 0 || max_win <= 0) return 0;
     constexpr uint64_t kVramSpare = uint64_t(256) << 20;
     constexpr uint64_t kHostSpare = uint64_t(512) << 20;
     if (free_vram <= kVramSpare || avail_host_ram <= kHostSpare) return 0;
     const uint64_t v_lim = free_vram - kVramSpare;
     const uint64_t h_lim = avail_host_ram - kHostSpare;
+    const uint64_t one_pool = std::min(free_vram, avail_host_ram);
+    const uint64_t both_lim = one_pool > shared_floor ? one_pool - shared_floor : 0;
+    const auto room = [&](uint64_t dev, uint64_t host) {
+        return dev <= v_lim && host <= h_lim && (!shared_floor || (dev <= both_lim && host <= both_lim - dev));
+    };
     if (total <= chunk) {
         if (!allow_single_chunk || total < kNemoChonkSuperMinSingleChunkNvme || total > max_win) return 0;
         const int batch_cap = total * std::max(1, top_k);
-        if (nemochonk_super_prefill_dev_bytes(total, latent_dim, top_k, batch_cap, n_expert, total) > v_lim) return 0;
+        const uint64_t dev_need = nemochonk_super_prefill_dev_bytes(total, latent_dim, top_k, batch_cap, n_expert, total);
         const uint64_t host_need = nemochonk_super_prefill_host_bytes(
             total, hidden, hc_mult, top_k, total, nvme_stage_bytes, single_chunk_in_vram);
-        return host_need <= h_lim ? total : 0;
+        return room(dev_need, host_need) ? total : 0;
     }
     if (max_win <= chunk) return 0;
     const int capped = std::min(total, max_win);
     const int batch_cap = chunk * std::max(1, top_k);
     auto fits = [&](int w) {
-        return nemochonk_super_prefill_dev_bytes(w, latent_dim, top_k, batch_cap, n_expert, chunk) <= v_lim &&
-               nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k, chunk, nvme_stage_bytes) <= h_lim;
+        return room(nemochonk_super_prefill_dev_bytes(w, latent_dim, top_k, batch_cap, n_expert, chunk),
+                    nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k, chunk, nvme_stage_bytes));
     };
     const auto w = largest_prefill_window(capped, chunk, [&](int n) { return fits(n) ? std::optional(n) : std::nullopt; });
     return w ? *w : 0;
 }
 
 inline constexpr int kNemoChonkSuperPipelineMinTokens = 16384;
+inline constexpr int kNemoChonkSuperPipelineMaxPasses = 6;
+
+// Break-even token count where splitting a warm multi-GPU super-window into 2 pipelined passes beats 1 serial pass,
+// scaled by the cluster's minimum VRAM+HostTier expert coverage percentage:
+// - 100% (full RAM, 0% NVMe spill): PCIe-only fixed sweep cost breaks even at 8K tokens.
+// - 70..99% (high-coverage partial-RAM): light NVMe spill breaks even at 10K tokens (2 passes 10K..30K, 3 passes 31K+).
+// - 50..69% (moderate/tight partial-RAM): conservative 16K break-even.
+// - <50% (deep NVMe spill): 0 (disable optional pipeline splitting).
+inline constexpr int nemochonk_super_pipeline_min_tokens(int min_cov_pct) noexcept {
+    if (min_cov_pct >= 100) return 8192;
+    if (min_cov_pct >= 70) return 10240;
+    if (min_cov_pct >= 50) return kNemoChonkSuperPipelineMinTokens;
+    return 0;
+}
 
 // Plan balanced super-window pass widths covering `total` tokens, each <= `agreed_cap`:
 // - Single-chunk (`total <= chunk`): `{total}`.
-// - Unavoidable multi-pass (`total > agreed_cap`): `ceil(n_sub / max_sub)` chunk-aligned balanced passes
+// - Unavoidable multi-pass (`total > agreed_cap`): at least `ceil(n_sub / max_sub)` chunk-aligned balanced passes
 //   executed inside one super-window allocation (eliminates lopsided tails and inter-pass barriers on 2+ GPUs).
-// - Warm multi-GPU (`world_ranks >= 2 && all_warm && total >= pipeline_min_tokens`): splits single-pass windows
-//   into 2 balanced pipelined passes so Rank 0 Pass 1 overlaps Rank 1 Pass 0 across devices.
+// - Warm multi-GPU (`world_ranks >= 2 && all_warm && pipeline_min_tokens > 0`): picks the pipeline-optimal pass count
+//   P* minimizing `((P + R - 1) / P) * total + (P - 1) * (pipeline_min_tokens / 2)`, advancing from P to P + 1 while
+//   `2 * (world_ranks - 1) * total >= P * (P + 1) * pipeline_min_tokens` (capped at `kNemoChonkSuperPipelineMaxPasses`
+//   and preserving healthy per-pass widths).
 inline std::vector<int> nemochonk_plan_super_passes(int total, int chunk, int agreed_cap,
                                                     int world_ranks, bool all_warm,
                                                     int pipeline_min_tokens = kNemoChonkSuperPipelineMinTokens) {
     if (total <= 0 || chunk <= 0 || agreed_cap <= 0) return {};
     if (total <= chunk) return (agreed_cap >= total) ? std::vector<int>{total} : std::vector<int>{};
     if (agreed_cap <= chunk) return {};
-    const int n_sub = (total + chunk - 1) / chunk;
+    const int n_sub = 1 + (total - 1) / chunk;
     const int max_sub = std::max(1, agreed_cap / chunk);
-    int n_passes = 1;
-    if (total > agreed_cap) {
-        n_passes = std::max(2, (n_sub + max_sub - 1) / max_sub);
-    } else if (world_ranks >= 2 && all_warm && pipeline_min_tokens > 0 &&
-               total >= pipeline_min_tokens && n_sub >= 2) {
-        n_passes = 2;
+    int n_passes = (total > agreed_cap) ? std::max(2, 1 + (n_sub - 1) / max_sub) : 1;
+    if (world_ranks >= 2 && all_warm && pipeline_min_tokens > 0) {
+        constexpr int kMinPassTok = 2048;
+        const int min_pass_tok = std::max(chunk, std::min(kMinPassTok, pipeline_min_tokens / 2));
+        const int max_opt = std::min({kNemoChonkSuperPipelineMaxPasses, n_sub, std::max(1, total / min_pass_tok)});
+        const int64_t lhs = 2 * int64_t(world_ranks - 1) * int64_t(total);
+        for (int p = 1; p < max_opt && lhs >= int64_t(p) * (p + 1) * int64_t(pipeline_min_tokens); ++p) {
+            n_passes = std::max(n_passes, p + 1);
+        }
     }
     if (n_passes == 1) return {total};
     std::vector<int> passes;
@@ -928,7 +952,7 @@ inline std::vector<int> nemochonk_plan_super_passes(int total, int chunk, int ag
             passes.push_back(rem_tok);
             break;
         }
-        int take_sub = std::clamp((rem_sub + left_p - 1) / left_p, 1, max_sub);
+        int take_sub = std::clamp(1 + (rem_sub - 1) / left_p, 1, max_sub);
         int take_tok = take_sub * chunk;
         if (left_p == 2 && rem_tok - take_tok < chunk && take_sub > 1 &&
             int64_t(rem_tok - (take_sub - 1) * chunk) <= int64_t(agreed_cap)) {
@@ -938,7 +962,7 @@ inline std::vector<int> nemochonk_plan_super_passes(int total, int chunk, int ag
         take_tok = std::min(take_tok, rem_tok - (left_p - 1));
         passes.push_back(take_tok);
         rem_tok -= take_tok;
-        rem_sub = (rem_tok + chunk - 1) / chunk;
+        rem_sub = 1 + (rem_tok - 1) / chunk;
     }
     return passes;
 }
@@ -1222,6 +1246,35 @@ inline int nemochonk_tier_need_chunks(const std::vector<size_t> & block_bytes, c
     return int(std::min(need, size_t(std::numeric_limits<int>::max())));
 }
 
+// Per-expert size-class overload: estimates missing experts in each class `k` from `layer_class_counts[l][k]`
+// scaled by each layer's VRAM deficit `max(0, n_expert - vram_slots[l])`, avoiding division of all-code missing
+// totals by the smallest sub-class rate.
+inline int nemochonk_tier_need_chunks(const std::vector<int> & per_class,
+                                      const std::vector<std::vector<int>> & layer_class_counts,
+                                      const std::vector<int> & vram_slots, int n_expert) {
+    if (n_expert <= 0) return 0;
+    const size_t nc = per_class.size();
+    std::vector<size_t> missing_cls(nc, 0u);
+    const size_t nl = std::min(layer_class_counts.size(), vram_slots.size());
+    for (size_t l = 0; l < nl; ++l) {
+        const int miss_l = std::max(0, n_expert - std::clamp(vram_slots[l], 0, n_expert));
+        if (miss_l == 0) continue;
+        const auto & row = layer_class_counts[l];
+        for (size_t k = 0; k < nc && k < row.size(); ++k) {
+            if (row[k] <= 0) continue;
+            const uint64_t m = (uint64_t(row[k]) * uint64_t(miss_l) + uint64_t(n_expert) - 1u) / uint64_t(n_expert);
+            missing_cls[k] += size_t(m);
+        }
+    }
+    size_t need = 0;
+    for (size_t k = 0; k < nc; ++k) {
+        if (!missing_cls[k]) continue;
+        if (per_class[k] <= 0) return std::numeric_limits<int>::max();
+        need = std::max(need, (missing_cls[k] + size_t(per_class[k]) - 1u) / size_t(per_class[k]));
+    }
+    return int(std::min(need, size_t(std::numeric_limits<int>::max())));
+}
+
 // The RAM tier of one GPU for a file whose experts need more than 60 % of the RAM (#382). It was planned for all of the
 // experts, so those in VRAM were pinned again. It is cut to the chunks the missing experts need plus one, and at least the
 // tier's minimum. `splits`: ways to split a chunk between the expert sizes, first the one in use; the one that needs the
@@ -1320,7 +1373,8 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
                                                  uint32_t requested_ctx, uint64_t vram_cap_bytes,
                                                  long fit_target_mb = -1, bool with_mtp = true,
                                                  bool allow_ctx_shrink = true, uint32_t min_ctx = 4096,
-                                                 NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off) {
+                                                 NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
+                                                 int chunk_override = 0) {
     NemoChonkBudgetPlan out;
     out.vram_cap_bytes = vram_cap_bytes;
     out.keep_free_bytes = nemochonk_keep_free_for_cap(vram_cap_bytes, fit_target_mb);
@@ -1374,12 +1428,13 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
     auto eval_at = [&](uint32_t ctx) -> NemoChonkBudgetPlan {
         NemoChonkBudgetPlan p = out;
         p.chosen_context = ctx;
-        const NemoChonkVramPlan vp = nemochonk_plan_vram(g, cfg, ctx, use_mtp, /*use_prefill_int8=*/false, vram_cap_bytes, dense_quant);
+        const NemoChonkVramPlan vp = nemochonk_plan_vram(g, cfg, ctx, use_mtp, /*use_prefill_int8=*/false, vram_cap_bytes, dense_quant, chunk_override);
         p.embed_on_host = vp.embed_on_host;
         p.tok_embd_bytes = vp.tok_embd_bytes;
 
-        const uint64_t C = std::min<uint64_t>(ctx, uint64_t(kNemoChonkChunk));
-        const uint64_t W = std::min<uint64_t>(ctx, uint64_t(kNemoChonkPrefillWindow));
+        const uint64_t C = std::min<uint64_t>(
+            ctx, uint64_t(nemochonk_resolve_chunk(chunk_override, nemochonk_default_chunk(cfg.hidden), cfg.n_expert_used)));
+        const uint64_t W = C;
         const uint64_t H = uint64_t(cfg.hidden);
         const uint64_t L = uint64_t(cfg.moe_latent_dim);
         const uint64_t K = uint64_t(cfg.n_expert_used);
@@ -1421,8 +1476,8 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
         // GDP and DSA layers execute sequentially on stream s() and share one unioned mixer scratch region.
         scratch += std::max(gdp_mixer_b, dsa_mixer_b);
         if (!vp.moe_slot_bytes.empty()) {
-            // routed_out_buf aliases shortcut_buf; W-sized layer-major prefill buffers hold expert_lat_h,
-            // route_weights, expert_ids/decode_asg_ids/full_dev_slots, and expert_down_b across up to W=4352 tokens.
+            // routed_out_buf aliases shortcut_buf; W-sized (= C) runtime MoE buffers hold
+            // route_weights, expert_ids/decode_asg_ids/full_dev_slots, expert_lat_h, and expert_down_b.
             scratch += C * (2u * H + 2u * L + E) * 4u + E * C * 4u +
                        W * 4u * K * 4u + W * L * 2u + W * K * L * 2u;
             scratch += uint64_t(vp.moe_slot_bytes.size()) * uint64_t(kExpertBankMaxPadding) + (uint64_t(16) << 20);
@@ -1642,6 +1697,63 @@ inline std::vector<int> nemochonk_fair_cold_quotas(const std::vector<int> & laye
     return quotas;
 }
 
+// Fair cold-expert warming quotas when layers draw from overlapping per-expert size classes:
+// groups layers into connected components of shared classes and counts each distinct class's room once.
+inline std::vector<int> nemochonk_fair_cold_quotas_shared(const std::vector<int> & layer_cold_totals,
+                                                          const std::vector<std::vector<int>> & layer_class_ids,
+                                                          const std::vector<int> & class_rooms,
+                                                          int step = 32) {
+    const size_t n = layer_cold_totals.size();
+    const size_t nc = class_rooms.size();
+    if (n == 0 || layer_class_ids.size() != n || nc == 0 || step <= 0) return std::vector<int>(n, 0);
+    std::vector<int> parent(nc);
+    std::iota(parent.begin(), parent.end(), 0);
+    auto find_root = [&](int x) {
+        while (parent[size_t(x)] != x) x = parent[size_t(x)] = parent[size_t(parent[size_t(x)])];
+        return x;
+    };
+    auto unite = [&](int a, int b) {
+        a = find_root(a); b = find_root(b);
+        if (a != b) parent[size_t(b)] = a;
+    };
+    std::vector<uint8_t> cls_used(nc, 0u);
+    for (size_t mi = 0; mi < n; ++mi) {
+        if (layer_cold_totals[mi] <= 0) continue;
+        int first = -1;
+        for (int ci : layer_class_ids[mi]) {
+            if (ci < 0 || size_t(ci) >= nc) continue;
+            cls_used[size_t(ci)] = 1u;
+            if (first < 0) first = ci;
+            else unite(first, ci);
+        }
+    }
+    std::vector<int> root_to_comp(nc, -1);
+    std::vector<int64_t> comp_rooms64;
+    for (size_t ci = 0; ci < nc; ++ci) {
+        if (!cls_used[ci]) continue;
+        const int r = find_root(int(ci));
+        if (root_to_comp[size_t(r)] < 0) {
+            root_to_comp[size_t(r)] = int(comp_rooms64.size());
+            comp_rooms64.push_back(0);
+        }
+        comp_rooms64[size_t(root_to_comp[size_t(r)])] += std::max(0, class_rooms[ci]);
+    }
+    std::vector<int> comp_rooms(comp_rooms64.size(), 0);
+    for (size_t i = 0; i < comp_rooms64.size(); ++i)
+        comp_rooms[i] = int(std::min<int64_t>(comp_rooms64[i], int64_t(std::numeric_limits<int>::max())));
+    std::vector<int> layer_comp(n, -1);
+    for (size_t mi = 0; mi < n; ++mi) {
+        if (layer_cold_totals[mi] <= 0) continue;
+        for (int ci : layer_class_ids[mi]) {
+            if (ci >= 0 && size_t(ci) < nc && cls_used[size_t(ci)]) {
+                layer_comp[mi] = root_to_comp[size_t(find_root(ci))];
+                break;
+            }
+        }
+    }
+    return nemochonk_fair_cold_quotas(layer_cold_totals, layer_comp, comp_rooms, step);
+}
+
 // Prefix-invariant prefill split boundaries for multi-turn prompt caching:
 // includes the initial system boundary (first [INST] >= 256) and turn-end positions (right after [/INST]),
 // excluding positions inside image spans. Splitting prefill at these prefix-determined positions makes
@@ -1667,26 +1779,14 @@ inline std::vector<size_t> nemochonk_turn_boundaries(const std::vector<uint32_t>
         }
     }
     if (tok_inst_end != ~0u) {
-        std::vector<size_t> ends;
+        const size_t sys_b = out.empty() ? 0u : out.back();
         for (size_t i = 0; i < ids.size(); ++i) {
             if (ids[i] == tok_inst_end) {
                 const size_t a = i + 1;
-                if (a > 0 && a <= ids.size() && !inside_img(a)) ends.push_back(a);
+                if (a > 0 && a <= ids.size() && a != sys_b && !inside_img(a)) out.push_back(a);
             }
         }
-        // Keep every turn boundary for normal <= 16-turn conversations; coalesce very short older turns
-        // (>= 128 tokens spacing) only when a conversation exceeds 16 turns, while always keeping the last 4.
-        const bool coalesce = ends.size() > 16u;
-        size_t prev = out.empty() ? 0u : out.back();
-        for (size_t k = 0; k < ends.size(); ++k) {
-            const size_t a = ends[k];
-            if (!out.empty() && a <= out.back()) continue;
-            const bool keep_tail = (k + 4u >= ends.size());
-            if (!coalesce || keep_tail || (a - prev) >= 128u) {
-                out.push_back(a);
-                prev = a;
-            }
-        }
+        std::sort(out.begin(), out.end());
     }
     return out;
 }
@@ -1781,71 +1881,6 @@ struct NemoChonkDecodeGraphKey {
     uintptr_t idx_scores_ptr = 0;
     bool operator==(const NemoChonkDecodeGraphKey &) const = default;
 };
-
-inline constexpr int kNemoChonkPreloadBatch = 32;  // bounds prepare() staging; 128/512 load no faster (#360)
-
-// Incremental cursor for background full-bank expert preloading (#362): walks full-capacity MoE layers
-// in slices of up to `batch_size` non-resident experts, skipping partial layers and experts already loaded
-// on demand by an early request.
-struct NemoChonkPreloadCursor {
-    int layer = 0;
-    int next_expert = 0;
-
-    void reset() noexcept {
-        layer = 0;
-        next_expert = 0;
-    }
-
-    template <class HoldsAllFn, class IsResidentFn>
-    bool has_remaining(int n_layers, int n_experts, HoldsAllFn && holds_all, IsResidentFn && is_resident) {
-        if (n_layers <= 0 || n_experts <= 0) {
-            layer = std::max(0, n_layers);
-            next_expert = 0;
-            return false;
-        }
-        while (layer < n_layers) {
-            if (!holds_all(layer)) {
-                ++layer;
-                next_expert = 0;
-                continue;
-            }
-            while (next_expert < n_experts && is_resident(layer, next_expert)) {
-                ++next_expert;
-            }
-            if (next_expert < n_experts) return true;
-            ++layer;
-            next_expert = 0;
-        }
-        return false;
-    }
-
-    template <class HoldsAllFn, class IsResidentFn>
-    int next_batch(int n_layers, int n_experts, int batch_size, HoldsAllFn && holds_all,
-                   IsResidentFn && is_resident, std::vector<int> & out_ids) {
-        out_ids.clear();
-        if (batch_size <= 0 || !has_remaining(n_layers, n_experts, holds_all, is_resident)) return -1;
-        const int picked_layer = layer;
-        const size_t cap = size_t(std::min(batch_size, n_experts));
-        out_ids.reserve(cap);
-        while (next_expert < n_experts && out_ids.size() < cap) {
-            const int e = next_expert++;
-            if (!is_resident(picked_layer, e)) out_ids.push_back(e);
-        }
-        if (next_expert >= n_experts) {
-            ++layer;
-            next_expert = 0;
-        }
-        return picked_layer;
-    }
-};
-
-// Finish remaining full-bank preload in parallel across all ranks before chunk 0 when an early long prompt
-// would otherwise touch nearly every expert per layer serially across --split layer ranks.
-inline constexpr bool nemochonk_finish_preload_for_prompt(size_t new_tokens, int n_expert,
-                                                          int n_expert_used) noexcept {
-    if (new_tokens < 512u || n_expert <= 0 || n_expert_used <= 0) return false;
-    return uint64_t(new_tokens) * uint64_t(n_expert_used) >= uint64_t(n_expert) * 4u;
-}
 
 // Cap unbuilt MoE layer slot counts to fit inside `avail_bytes` after lazy KV growth.
 // When any unbuilt layer is planned full (`cur_caps[l] >= experts`), keep as many planned-full layers full

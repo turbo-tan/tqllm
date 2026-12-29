@@ -61,35 +61,7 @@ inline void cb(cublasStatus_t e) {
     }
 }
 
-struct Buf {
-    void * p = nullptr;
-    size_t n = 0;
-    Buf() = default;
-    explicit Buf(size_t bytes) : n(bytes) {
-        if (bytes) {
-            ck(tqllm_cuda::dev_malloc(&p, bytes));
-        }
-    }
-    ~Buf() {
-        if (p) {
-            tqllm_cuda::dev_free(p);
-        }
-    }
-    Buf(Buf && o) noexcept : p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)) {}
-    Buf & operator=(Buf && o) noexcept {
-        if (this != &o) {
-            if (p) {
-                tqllm_cuda::dev_free(p);
-            }
-            p = std::exchange(o.p, nullptr);
-            n = std::exchange(o.n, 0);
-        }
-        return *this;
-    }
-    Buf(const Buf &) = delete;
-    Buf & operator=(const Buf &) = delete;
-    template <class T> T * as() const { return static_cast<T *>(p); }
-};
+using Buf = tqllm_cuda::DevBuf;
 
 struct LayerWeights {
     Mat qkvg;
@@ -108,9 +80,10 @@ struct HostWindow {
     char * p = nullptr;
     size_t n = 0;
     uint32_t saved_at = 0;
+    uint32_t floor = 0, saved_floor = 0;  // lowest position the live ring and the copy hold (MuseRingState)
     HostWindow() = default;
     ~HostWindow();
-    HostWindow(HostWindow && o) noexcept : p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)), saved_at(o.saved_at) {}
+    HostWindow(HostWindow && o) noexcept : p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)), saved_at(o.saved_at), floor(o.floor), saved_floor(o.saved_floor) {}
     HostWindow & operator=(HostWindow &&) = delete;
     bool reserve(size_t bytes);
 };
@@ -199,6 +172,11 @@ struct MuseEngine final : Engine, MemoryLoans {
     std::string kv_format_opt_;
     int k_bits_ = 16;
     int v_bits_ = 16;
+    bool exact_ = true;
+    bool exact_strict_ = false;
+    int prefill_int8_ = -1;
+    int prefill_fp8_ = -1;
+    MuseExactPolicy exact_policy_{};
     size_t kv_total_bytes_ = 0;
     size_t kv_planned_bytes_ = 0;
 
@@ -367,12 +345,16 @@ struct MuseEngine final : Engine, MemoryLoans {
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
-               int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0);
+               int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0,
+               bool exact = true, bool exact_strict = false,
+               int prefill_int8 = -1, int prefill_fp8 = -1);
     MuseEngine(const GgufFile & f, const std::string & tokpath, uint32_t ctx,
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
-               int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0);
+               int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0,
+               bool exact = true, bool exact_strict = false,
+               int prefill_int8 = -1, int prefill_fp8 = -1);
     ~MuseEngine() override;
 
     void init_from_gguf(const GgufFile & f, const std::string & draft = {});
@@ -411,6 +393,7 @@ struct MuseEngine final : Engine, MemoryLoans {
     MuseRingState drafter_ring(const SlotState & st) const;
     MuseTurnReuse turn_reuse(const SlotState & st, const std::vector<uint32_t> & prompt) const;
     void begin_turn(SlotState & st, uint32_t prompt_len);
+    void shorten_kept(SlotState & st, uint32_t keep, const MuseTurnReuse & plan = {});  // cuts `cached`, records what the rings still hold
     void keep_turn_end(int slot, uint32_t written, uint32_t next);  // before a step to `next`: copy a ring it could take the prompt's end from
     void return_to_turn_end(int slot, const MuseTurnReuse & plan);
     void copy_model_window(SlotState & st, bool to_host);
@@ -509,6 +492,8 @@ std::unique_ptr<muse_detail::MuseEngine> make_muse_engine_gguf(const GgufFile & 
                                               const std::string & draft = {}, const std::string & kv_format = {},
                                               bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                                               const std::vector<int> & device_override = {}, bool split_tp = false,
-                                              int slots = 1, int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0);
+                                              int slots = 1, int embed_host = -1, int qsa_from = 0, size_t image_bytes = 0,
+                                              bool exact = true, bool exact_strict = false,
+                                              int prefill_int8 = -1, int prefill_fp8 = -1);
 
 }  // namespace tqllm

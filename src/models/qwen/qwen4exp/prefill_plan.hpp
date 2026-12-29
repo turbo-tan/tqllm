@@ -6,6 +6,7 @@
 // The byte-to-slot arithmetic and the ledger that owns the borrow are shared with every engine that keeps expert banks and
 // live in src/experts/expert_bank_plan.hpp; this file keeps what is Flash-Next's own buffer layout. CUDA-free, so
 // tests/prefill_plan.cpp can check it on any machine.
+#include "core/env_flags.hpp"
 #include "expert_bank_plan.hpp"
 
 #include <algorithm>
@@ -21,6 +22,18 @@
 #include <vector>
 
 namespace tqllm {
+
+// Parse TQFN_PREFILL_INT8 (0 = off, 1 = per-32 scales, 2 = per-token scales; 3 / 4 = the same with the v3 expert GEMM).
+inline int parse_prefill_int8_mode(const char * raw) noexcept {
+    return int(parse_env_int(raw, 0, 0, 4));
+}
+inline int prefill_int8_mode() {
+    static const int mode = env_flags_detail::with_env_value("TQFN_PREFILL_INT8", 0, parse_prefill_int8_mode);
+    return mode;
+}
+inline bool volta_direct_prefill_ok(bool has_mma_m16n8, int prefill_int8, int expert_ff, int hidden) noexcept {
+    return !has_mma_m16n8 && prefill_int8 == 0 && expert_ff % 8 == 0 && hidden % 8 == 0;
+}
 
 struct PrefillShape {
     int hidden = 0, hc = 0, expert_ff = 0, topk = 0, experts = 0, layers = 0;
@@ -45,6 +58,7 @@ struct PrefillSizingPolicy {
     bool all_experts_resident = false;  // every layer holds all experts: staging needed only when banks must be lent
     bool mtp_bank_resident = false;     // 1-chunk prompt whose MTP bank is already resident in VRAM
     bool kv_inline_single_chunk = false;// 1-chunk kv_inline: MTP K/V runs per chunk inside arena, no post-trunk staging peak
+    bool may_cut = false;               // a chat message or a kept state can end a piece inside a chunk
     size_t arena_now = 0;               // already-allocated arena bytes deducted from additional device bytes needed
     size_t staging_now = 0;             // already-allocated staging bytes deducted from staging
 };
@@ -52,6 +66,7 @@ struct PrefillSizingPolicy {
 struct PrefillTuning {
     int chunk = 8192, sub = 2048, stage = 192;
     size_t arena_bytes = 0, dense_cache_bytes = 0;  // --prefill-arena-mb, --dense-cache-mb
+    size_t fp8_gemm_bytes = 0;                      // admitted MXFP8 prefill GEMM buffers
     size_t workspace_bytes = size_t(1024) << 20;    // attention / GDN / QSA scratch the kernels allocate on first use
     size_t mtp_bank_bytes = 0;                      // the MTP layer's expert bank, built in the catch-up after the trunk
     size_t context_bytes = 0;                       // prefill_context_bytes(): the attention state the request allocates at first use
@@ -61,8 +76,8 @@ struct PrefillTuning {
 
 // Device bytes of one prefill chunk of n tokens (the per-chunk buffers of DecodeModel::prefill_layer and its staging).
 struct PrefillChunkBytes {
-    size_t tokens = 0, activations = 0, expert_io = 0, staging = 0, residual = 0, arena = 0, dense_cache = 0, workspace = 0;
-    size_t total() const { return activations + expert_io + staging + residual + arena + dense_cache + workspace; }
+    size_t tokens = 0, activations = 0, expert_io = 0, staging = 0, residual = 0, arena = 0, dense_cache = 0, fp8_gemm = 0, workspace = 0;
+    size_t total() const { return activations + expert_io + staging + residual + arena + dense_cache + fp8_gemm + workspace; }
 };
 
 inline size_t align256(size_t b) { return (b + 255) / 256 * 256; }
@@ -212,6 +227,11 @@ inline size_t prefill_context_bytes(int context, int sub, int attention_layers, 
     return size_t(std::max(0, attention_layers)) * per_layer + scratch;
 }
 
+// GPU-resident / GPU-staged MMQ prefill routing pass (no host routing readback): up to 16K tokens when experts <= 512 (else 8K).
+inline bool prefill_gpu_pass_ok(int n, int experts) noexcept {
+    return n > 0 && experts > 0 && (n <= 8192 || (n <= 16384 && experts <= 512));
+}
+
 inline PrefillChunkBytes prefill_chunk_bytes(const PrefillShape & s, const PrefillTuning & t, int prompt_tokens) {
     if (s.hidden <= 0 || s.hc <= 0 || s.expert_ff <= 0 || s.topk <= 0 || t.chunk < 256 || t.stage < 1)
         throw std::invalid_argument("prefill_chunk_bytes: invalid shape or tuning");
@@ -220,8 +240,14 @@ inline PrefillChunkBytes prefill_chunk_bytes(const PrefillShape & s, const Prefi
     const size_t n = size_t(std::min(row_toks, t.chunk)), A = n * size_t(s.topk), h = size_t(s.hidden), ff = size_t(s.expert_ff);
     b.tokens = n;
     // pf_inject f32 [n hc], pf_weights f32 [A], pf_sw f32 [n], pf_xr half [n h], pf_sd f32 [n h], pf_routed int [A],
-    // pf_idx int (pass tables, bounded by 8 A), q8_1 tiles of the gate/up input (144 bytes per 128 values)
-    b.activations = n * size_t(s.hc) * 4 + A * 4 + n * 4 + n * h * 2 + n * h * 4 + A * 4 + 8 * A * 4 + n * ((h + 127) / 128) * 144;
+    // pf_idx int (pass tables: 8 A, or E * (1 + rows) for a piece routed on the GPU), q8_1 tiles of the gate/up input
+    // (144 bytes per 128 values). A chunk past the GPU pass's limit still leaves a tail that takes it; where a cut can
+    // fall inside a chunk (may_cut) any piece up to the limit can, also in a prompt of one chunk: the limit is counted.
+    const size_t gpu_idx_n = prefill_gpu_pass_ok(int(n), s.experts) ? n
+        : (t.policy.may_cut || prompt_tokens > int(n)) && s.experts > 0
+            ? std::min<size_t>(size_t(prompt_tokens) - (t.policy.may_cut ? 1 : n), s.experts <= 512 ? 16384 : 8192) : size_t(0);
+    const size_t pf_idx_bytes = std::max(8 * A * 4, gpu_idx_n ? size_t(s.experts) * (1 + gpu_idx_n) * 4 : size_t(0));
+    b.activations = n * size_t(s.hc) * 4 + A * 4 + n * 4 + n * h * 2 + n * h * 4 + A * 4 + pf_idx_bytes + n * ((h + 127) / 128) * 144;
     if (s.fitq_input_f32) b.activations += n * h * sizeof(float);  // pf_xr_f32
     // pf_eg, pf_eu bf16 [A ff], pf_ax half [A ff] (skipped on DirectOut), pf_ed bf16 [A h]
     b.expert_io = (t.policy.expert_io == PrefillExpertIo::DirectOut ? 0 : 3 * A * ff * 2) + A * h * 2;
@@ -232,6 +258,7 @@ inline PrefillChunkBytes prefill_chunk_bytes(const PrefillShape & s, const Prefi
     const size_t full_arena = std::max(t.arena_bytes, prefill_arena_bytes(arena_toks));
     b.arena = full_arena > t.policy.arena_now ? full_arena - t.policy.arena_now : 0;
     b.dense_cache = (t.policy.one_pass_max > 0 && int(n) <= t.policy.one_pass_max) ? 0 : t.dense_cache_bytes;
+    b.fp8_gemm = t.fp8_gemm_bytes;
     b.workspace = t.workspace_bytes;
     return b;
 }
@@ -273,6 +300,9 @@ struct PrefillPlan {
     size_t host_copies = 0;  // expert bytes streamed from host over the whole prompt (all experts once per layer-chunk)
 };
 
+inline size_t prefill_add_sat(size_t a, size_t b) noexcept { return b > SIZE_MAX - a ? SIZE_MAX : a + b; }
+inline size_t prefill_mul_sat(size_t a, size_t b) noexcept { return a && b > SIZE_MAX / a ? SIZE_MAX : a * b; }
+
 inline PrefillPlan prefill_plan(const PrefillShape & s, const PrefillTuning & t, int prompt_tokens, size_t free_bytes) {
     if (prompt_tokens <= 0) throw std::invalid_argument("prefill_plan: no tokens");
     PrefillPlan p;
@@ -287,12 +317,12 @@ inline PrefillPlan prefill_plan(const PrefillShape & s, const PrefillTuning & t,
               stg + p.chunk.arena + t.workspace_bytes;
         return std::pair<size_t, size_t>{tp, cp};
     };
-    const size_t ctx_total = t.context_bytes + size_t(prompt_tokens) * t.context_bytes_per_token;
+    const size_t ctx_total = prefill_add_sat(t.context_bytes, prefill_mul_sat(size_t(prompt_tokens), t.context_bytes_per_token));
     bool skip_staging = false;
     std::pair<size_t, size_t> peaks{0, 0};
     if (t.policy.all_experts_resident && free_bytes > 0) {
         const auto p0 = calc_peaks(0, t.policy.mtp_bank_resident);
-        if (std::max(p0.first, p0.second) + ctx_total <= free_bytes) {
+        if (prefill_add_sat(std::max(p0.first, p0.second), ctx_total) <= free_bytes) {
             p.chunk.staging = 0;
             skip_staging = true;
             peaks = p0;
@@ -301,7 +331,7 @@ inline PrefillPlan prefill_plan(const PrefillShape & s, const PrefillTuning & t,
     if (!skip_staging) peaks = calc_peaks(p.chunk.staging, false);
     p.trunk_peak = peaks.first;
     p.catchup_peak = peaks.second;
-    p.need = std::max(p.trunk_peak, p.catchup_peak) + ctx_total;
+    p.need = prefill_add_sat(std::max(p.trunk_peak, p.catchup_peak), ctx_total);
     p.release = p.need > free_bytes ? p.need - free_bytes : 0;
     p.host_copies = skip_staging ? 0 : size_t(p.chunks) * size_t(s.layers) * size_t(s.experts) * s.expert_block_bytes;
     return p;
@@ -368,6 +398,22 @@ inline int chunk_for_block(const PrefillShape & s, const PrefillTuningFn & tune_
         if (prefill_plan(s, tune_for(chunk, block), prompt_tokens, 0).need <= room + mtp_bytes) return chunk;
         if (chunk <= min_chunk) return 0;
     }
+}
+
+// Whether the free memory after a piece of `ran` rows may go to the K/V: the piece buffers and the kernels' scratch are at
+// their peak only once the prompt's largest piece has run. A message border can make the first piece short:
+// on an RTX 3090 a 183K prompt cut at 1204 gave its K/V the memory its first 8192-row piece needed.
+inline bool kv_plan_due(int ran, int largest) noexcept { return ran >= largest; }
+
+// Minimum chunk size for the resident no-borrow path (0: disabled for this prompt).
+// Prompts <= 16896 tokens may shrink down to min_chunk to avoid borrowing trunk banks.
+// Longer prompts keep their chunk borders where a border can change the text: with --exact on, with --turn-chunks exact
+// (`exact_turn`: a cold read must cut a message where the resumed read did), and with kept chat states.
+inline int resident_no_borrow_min_chunk(int prompt_tokens, bool exact, bool exact_turn, bool has_snap, int min_chunk) noexcept {
+    if (prompt_tokens <= 1024) return 0;
+    if (prompt_tokens <= 16896) return min_chunk;
+    if (exact || exact_turn || has_snap) return 0;
+    return std::max(min_chunk, 4096);
 }
 
 struct ResidentNoBorrowChoice { int chunk = 0; PrefillPlan plan{}; };
@@ -443,8 +489,31 @@ inline PrefillTuning layer_outer_tuning(const PrefillShape & s, const PrefillTun
 inline void apply_layer_outer_group(PrefillPlan & plan, size_t group_bytes, size_t free_bytes) {
     const size_t peak0 = std::max(plan.trunk_peak, plan.catchup_peak);
     const size_t ctx_bytes = plan.need > peak0 ? plan.need - peak0 : 0;
-    plan.trunk_peak += group_bytes;
-    plan.need = std::max(plan.trunk_peak, plan.catchup_peak) + ctx_bytes;
+    plan.trunk_peak = prefill_add_sat(plan.trunk_peak, group_bytes);
+    plan.need = prefill_add_sat(std::max(plan.trunk_peak, plan.catchup_peak), ctx_bytes);
+    plan.release = plan.need > free_bytes ? plan.need - free_bytes : 0;
+}
+// Add admitted MXFP8 prefill buffer bytes to the trunk peak while preserving need - max(trunk_peak, catchup_peak).
+inline void apply_fp8_gemm_plan(PrefillPlan & plan, size_t fp8_add_bytes, size_t free_bytes) {
+    if (!fp8_add_bytes) return;
+    const size_t peak0 = std::max(plan.trunk_peak, plan.catchup_peak);
+    const size_t ctx_bytes = plan.need > peak0 ? plan.need - peak0 : 0;
+    plan.chunk.fp8_gemm = prefill_add_sat(plan.chunk.fp8_gemm, fp8_add_bytes);
+    plan.trunk_peak = prefill_add_sat(plan.trunk_peak, fp8_add_bytes);
+    plan.need = prefill_add_sat(std::max(plan.trunk_peak, plan.catchup_peak), ctx_bytes);
+    plan.release = plan.need > free_bytes ? plan.need - free_bytes : 0;
+}
+// Restore staging bytes when an all_experts_resident plan (staging == 0) must borrow banks.
+inline void apply_staging_restore(PrefillPlan & plan, size_t staging_bytes, size_t free_bytes,
+                                  bool kv_inline_single_chunk = false) {
+    if (!staging_bytes) return;
+    const size_t peak0 = std::max(plan.trunk_peak, plan.catchup_peak);
+    const size_t ctx_bytes = plan.need > peak0 ? plan.need - peak0 : 0;
+    plan.chunk.staging = prefill_add_sat(plan.chunk.staging, staging_bytes);
+    plan.trunk_peak = prefill_add_sat(plan.trunk_peak, staging_bytes);
+    if (!(plan.chunks == 1 && kv_inline_single_chunk))
+        plan.catchup_peak = prefill_add_sat(plan.catchup_peak, staging_bytes);
+    plan.need = prefill_add_sat(std::max(plan.trunk_peak, plan.catchup_peak), ctx_bytes);
     plan.release = plan.need > free_bytes ? plan.need - free_bytes : 0;
 }
 // The room of a prompt whose plan on the fixed room did not fit (PlanShort: another program took GPU memory since the
@@ -485,6 +554,11 @@ inline int banks_to_borrow(const PrefillPlan & p, const std::vector<size_t> & ba
 inline std::vector<int> borrow_banks(BankLedger & ledger, const PrefillPlan & p, BorrowMode mode, int count = 0,
                                      const std::vector<int> & bankless = {}, size_t spare_bytes = 0) {
     return ledger.borrow(p.release, mode, count, p.need, bankless, spare_bytes);
+}
+// Whether the ledger actually lent at least one trunk bank (borrow() with release == 0 still enters State::Borrowed,
+// e.g. Pass-2 resident no-borrow prompts that dropped MTP so 4K/8K buffers fit without borrowing trunk banks).
+inline bool ledger_has_lent_banks(const BankLedger * ledger) noexcept {
+    return ledger && ledger->state() == BankLedger::State::Borrowed && !ledger->borrowed_layers().empty();
 }
 
 // Grow both pinned prefill stream ring halves to at least `need` bytes. Because reallocating invalidates every

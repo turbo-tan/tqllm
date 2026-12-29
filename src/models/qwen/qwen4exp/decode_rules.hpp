@@ -2,11 +2,13 @@
 #include <cmath>
 // Flash-Next decode decisions that change exactness or memory, as pure functions (no CUDA) so tests/decode_rules.cpp can
 // check them on any machine.
+#include "env_flags.hpp"
 #include "image_cache_key.hpp"
 #include "gguf.hpp"
 #include "turn_chunks.hpp"
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -15,8 +17,6 @@
 #include <map>
 #include <stdexcept>
 #include <tuple>
-#include <cstdlib>
-#include <cstring>
 #include <cstddef>
 #include <vector>
 #include <string>
@@ -92,10 +92,10 @@ inline size_t kv_page_bytes(size_t n, size_t granule) {
 constexpr int kKvHostKeepDefault = 32768;
 constexpr int kKvHostKeepSmallCard = 16384;
 inline int default_kv_host_keep(bool small_card, const char * env = nullptr, size_t kv_pos_bytes = 0) {
-    if (env && *env) return std::atoi(env);
-    if (small_card) return kKvHostKeepSmallCard;
-    if (kv_pos_bytes > 0 && kv_pos_bytes <= 1088) return 2 * kKvHostKeepDefault;
-    return kKvHostKeepDefault;
+    const int fallback = small_card
+        ? kKvHostKeepSmallCard
+        : (kv_pos_bytes > 0 && kv_pos_bytes <= 1088 ? 2 * kKvHostKeepDefault : kKvHostKeepDefault);
+    return int(tqllm::parse_env_int(env, fallback, 0, INT_MAX));
 }
 // Small-VRAM discrete card (< 16 GiB free or <= 17000 MiB total): applies to both slots=auto and explicit partial
 // slots=N manifests so 16 GB cards keep the compact dense cache, staging slices, 64 MTP slots and host-KV defaults.
@@ -772,7 +772,7 @@ inline size_t reply_grow_rows(size_t position, size_t ahead, size_t remaining, s
 inline size_t reply_tokens_left(size_t position, size_t ahead, size_t capacity) {
     return position + ahead + 8 < capacity ? capacity - position - ahead - 8 : 0;
 }
-inline bool kv_grow_reply_on() { static const bool on = [] { const char * e = std::getenv("TQFN_KV_GROW_REPLY"); return e && *e && *e != '0'; }(); return on; }
+inline bool kv_grow_reply_on() { static const bool on = tqllm::env_bool("TQFN_KV_GROW_REPLY", false); return on; }
 // the K/V rows the kept sequence has for the next request: kept_rows when it holds it, else it grows (its rows copied, or
 // more pages mapped) to the request plus room for the next turn, by a quarter at least so a long chat does not grow every
 // turn, never past the slot context; 0: the slot does not hold the request. Reading the whole prompt again instead cost a
@@ -860,11 +860,8 @@ inline bool pin_residual_at_start(size_t bytes, size_t host_ram, size_t availabl
 // 256K: 52-56 -> 65-71 tok/s; contexts up to 2 x 32K move nothing), off on unified memory (GB10: host and device memory are
 // the same). env (TQFN_KV_HOST) "0" / "1" forces it either way; unset, empty or "auto" (the documented default) keeps the
 // GPU's default (#224: atoi("auto") == 0 turned it off on a 16 GB 5080 and decode ran out of memory at 75K).
-inline bool kv_host_forced(const char * env) { return env && *env && std::strcmp(env, "auto") != 0; }
-inline bool kv_host_on(const char * env, bool vmm, bool unified) {
-    if (kv_host_forced(env)) return std::atoi(env) != 0 && vmm;
-    return vmm && !unified;
-}
+inline bool kv_host_forced(const char * env) { return tqllm::parse_env_bool(env, true) == tqllm::parse_env_bool(env, false); }
+inline bool kv_host_on(const char * env, bool vmm, bool unified) { return tqllm::parse_env_bool(env, !unified) && vmm; }
 
 // Tail skip runs in --exact off (idea: Strata's route-tail-skip; --exact on never skips): each token's ranks R and lower of
 // the top-k (tail_skip_targets, per token). One card: R = 8, the skip saves expert copies (3090, 1.9.0 hash prompts: decode
@@ -872,8 +869,12 @@ inline bool kv_host_on(const char * env, bool vmm, bool unified) {
 // hot experts and a skipped expert is read anyway for another row, so the step time is the same for R 8-10 (2x 3090 32K:
 // 22.0-22.6 ms) and only quality moves: KLD vs exact 0.066 (R 8) / 0.043 (9) / 0.025 (10). (11-19: KLD 0.022 and decode
 // +21-30 % on one 3090 were for the old non-resident-only block rule, which was not deterministic.)
+// Never drop a routed expert when topk <= kTailSkipRank (e.g. topk = 8 has no 9th/10th tail to skip).
 constexpr int kTailSkipRank = 8, kTailSkipRankSplit = 10;
-inline int tail_skip_rank(bool exact, bool split = false) { return exact ? 0 : split ? kTailSkipRankSplit : kTailSkipRank; }
+inline int tail_skip_rank(bool exact, bool split = false, int topk = 0) {
+    const int r = split ? kTailSkipRankSplit : kTailSkipRank;
+    return (exact || (topk > 0 && (topk <= kTailSkipRank || topk < r))) ? 0 : r;
+}
 // A skipped assignment (weight 0) never becomes a CPU miss pool column: its output is multiplied by 0, and its target, the
 // token's first choice, is already the token's own column when it is missed (a second column of the same (token, expert)
 // is wasted work, and n rows x topk duplicates overflow the pool job's 64 columns). When that target goes to the CPU the
@@ -1259,7 +1260,8 @@ inline bool runs_on_cpu(int layer, int expert, bool resident, bool pool_serves_c
 // memory beside the expert cache's copy-engine DMA faulted the GPU on a 12 GB 3090 (Xid 31 / 32; reproduced without tqLLM:
 // docs ISSUE-12gb-np4-g2), and the pool did not pay at np 4 there. One request keeps it.
 // TQFN_CPU_MISS as cpu_miss_threads' env_threads: its value, -1 when unset
-inline int cpu_miss_env() { const char * v = std::getenv("TQFN_CPU_MISS"); return v ? std::atoi(v) : -1; }
+inline int parse_cpu_miss_env(const char * raw) noexcept { return int(tqllm::parse_env_int(raw, -1, -1, INT_MAX)); }
+inline int cpu_miss_env() { return tqllm::env_flags_detail::with_env_value("TQFN_CPU_MISS", -1, parse_cpu_miss_env); }
 // The pool's kernels are AVX2 (fn_cpu_experts.hpp): elsewhere (GB10 / DGX Spark, arm64) --exact off runs none; only an
 // explicit TQFN_CPU_MISS asks for it there, and the pool then refuses to start (11-18: --exact off on a GB10 failed every
 // request with "TQFN_CPU_MISS needs an x86 CPU with AVX2")
@@ -1275,13 +1277,14 @@ constexpr bool kCpuMissPoolBuilt = false;
 // skip 8 with the pool ran 75-118 tok/s, without it 77-119 (11-20, 2 rounds each), and on .188 the pool beside the copy
 // engine's DMA is the platform fault's trigger (20261120_skip3). Small cards keep it (their CPU-owned experts, F26).
 // Whether CpuMissPool can compute an expert projection of GGUF tensor type `type`: supports all non-trellis GGUF
-// formats plus GGML_TQT (306), excluding trellis formats without a fast CPU decoder (TQT2=307, TQT3=308, FNT=330..346).
+// formats plus GGML_TQT (306), excluding trellis formats without a fast CPU decoder (TQT2=307, TQT3=308, FNT=330..346, 380..383).
 inline bool cpu_miss_supports_type(int type) {
     if (type < 0) return false;
     if (type == 307 || type == 308) return false;        // GGML_TQT2, GGML_TQT3
     if (type >= 330 && type <= 346) return false;        // GGML_FNT*: 640- and 512-weight groups, FNT-kX
-    if (type >= 350 && type <= 364) return false;        // GGML_FITQ_* / GGML_FITQ2_*
-    if (type == 1023) return false;                      // GGML_FNT_SLOTS
+    if (type >= 380 && type <= 386) return false;        // GGML_FNT*G768
+    if (gguf_is_fitq_internal(uint32_t(type))) return false; // GGML_FITQ_* / GGML_FITQ2_*
+    if (type == 1023 || type == 1024) return false;      // GGML_FNT_SLOTS, GGML_FNT_SLOTS768
     return true;
 }
 // MTP expert slots on a small card: 64 on sm_80+; below sm_80 every expert of a <= 256-expert quantised trunk
@@ -1290,11 +1293,11 @@ inline int small_card_mtp_slots(bool mma, int experts, int trunk_type) {
     if (mma || experts > 256) return 64;
     return (trunk_type == 30 || trunk_type == 1 || trunk_type == 8) ? std::min(experts, 144) : experts;
 }
-// Resident Q8_0 (I8H) gate+up/split projection kernel: the mma kernel where the caller picked it, the Volta kernel
-// below sm_80 across all batch widths (on sm_80+ small matrices it misroutes UD-IQ4_XS), else the fast split-K matvec.
+// Resident Q8_0 (I8H) gate+up/split projection kernel: keep one path across n = 1..16 (Fast for !big_shape) so
+// 16-row speculative verify blocks match n = 1 decode, and allow MMA for 17..32 (max_fast_tok = 32) when !exact.
 enum class I8hKernel { Mma, Volta, Fast };
-inline bool i8h_use_mma(bool exact, bool has_mma, bool big_shape, int tokens, int max_fast_tok = 8) {
-    return has_mma && (big_shape || (!exact && tokens >= 4 && tokens <= max_fast_tok));
+inline bool i8h_use_mma(bool exact, bool has_mma, bool big_shape, int tokens, int max_fast_tok = 32) {
+    return has_mma && (big_shape || (!exact && tokens > 16 && tokens <= max_fast_tok));
 }
 inline I8hKernel i8h_kernel(bool use_mma, bool has_mma, int tokens, int cols) {
     if (use_mma) return I8hKernel::Mma;
@@ -1834,6 +1837,16 @@ struct LiveDraftWindow {
         return live_draft_window(base_drafts, ema_misses, every_expert_resident, min_drafts);
     }
 };
+
+// Coordinate spec_advance()'s draft window across --split layer ranks that all draft (!head_only).
+// Every rank enters min_all under the same (split && !head_only) guard; never guard it by residency.
+template<class MinAll>
+inline int agree_split_drafts(bool split, bool head_only, int req_drafts, int base_drafts,
+                              const LiveDraftWindow & live, bool every_expert_resident, const MinAll & min_all) {
+    int drafts = req_drafts > 0 ? req_drafts : live.window(base_drafts, every_expert_resident);
+    if (split && !head_only) min_all(drafts);
+    return drafts;
+}
 
 // DrafterChoice, select_drafter_by_residency, should_load_dflash: dflash_rules.hpp, included at the top.
 // MTP step graphs are local to the last rank under --split layer --np 1 (head_only), so only other split modes block them.

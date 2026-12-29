@@ -153,8 +153,20 @@ struct MixedExpertCache::State {
     }
     std::vector<std::shared_ptr<const SizedSlots>> sized_slots;  // per layer; null: every slot has the same size
     std::vector<std::pair<int, std::vector<int>>> sized_room;    // per layer: SizedSlots::room of a bank of `first` slots
+    bool compact_host_blocks = false;
+    std::vector<int8_t> compact_host_layers;  // -1: unset (inherit tier/global), 0: non-compact, 1: compact
     std::shared_ptr<const SizedSlots> sized(int layer) const {
         return size_t(layer) < sized_slots.size() ? sized_slots[size_t(layer)] : nullptr;
+    }
+    bool compact_host_block(int layer) const noexcept {
+        if (layer < 0 || sized(layer) == nullptr) return false;
+        if (size_t(layer) < compact_host_layers.size() && compact_host_layers[size_t(layer)] >= 0)
+            return compact_host_layers[size_t(layer)] != 0;
+        if (tier && tier->has_layer(layer)) return tier->layer_has_compact_blocks(layer);
+        return compact_host_blocks;
+    }
+    bool compact_host_block(const Bank & bank) const noexcept {
+        return bank.sized != nullptr && compact_host_block(bank.layer);
     }
     LayerBankBytes bank_cost(int layer) const { return {slot_bytes(layer), sized(layer)}; }
     // bytes of one of the six pieces (saved_piece) in a bank of `cap` slots
@@ -345,12 +357,12 @@ struct MixedExpertCache::State {
     // det (turned on by det_tick): an async copy (bank ready, drip flight, tier epoch) counts as landed only once the logical epoch
     // that issued it has ended (det_tick, one per routed-MoE call), and then the host waits for it. Without this the
     // residency the next placement reads depends on whether a DMA happened to finish, i.e. on wall-clock timing.
-    bool det = false; uint64_t det_epoch = 1;
+    bool det = false; uint64_t det_epoch = 1; uint64_t det_tier_lag = 0;
     // true when the copy recorded on `ev` in epoch `rec_epoch` counts as complete now (blocks in det mode once `lag`
     // epochs have ended since the record; a larger lag gives the copy stream time to pass it, so the wait is free)
     bool copy_landed(cudaEvent_t ev, uint64_t rec_epoch, uint64_t lag = 1) const {
         if (det) {
-            if (rec_epoch + lag > det_epoch) return false;
+            if (det_epoch < rec_epoch || det_epoch - rec_epoch < lag) return false;
             checked(cudaEventSynchronize(ev));
             return true;
         }
@@ -392,7 +404,7 @@ struct MixedExpertCache::State {
     }
     // experts read from the GGUF on demand: the host RAM tier is the prepacked source (host_expert_tier.hpp). Its blocks
     // are reused once the copy stream has passed the epoch that last read/wrote them (tier_evs), or after a fence.
-    struct TierEpochEv { uint64_t mark; cudaEvent_t ev; uint64_t epoch; };
+    struct TierEpochEv { uint64_t mark; cudaEvent_t ev; uint64_t epoch; uint64_t lag; };
     HostExpertTier * tier = nullptr;
     std::deque<TierEpochEv> tier_evs;
     std::vector<cudaEvent_t> tier_spare_evs;
@@ -524,13 +536,13 @@ struct MixedExpertCache::State {
                                      const std::vector<float> & proj, int cap, bool borrowed, bool incremental,
                                      const std::vector<uint8_t> * skip_mask);
     std::function<void()> tier_fence;
+    uint64_t default_tier_lag() const noexcept { return det_tier_lag > 0 ? det_tier_lag : uint64_t(std::max(1, layers)); }
     void tier_poll() {
         if (!tier) return;
         while (!tier_evs.empty()) {
-            // Tier epochs only gate host-block reuse (completion is conservative), so in det mode they land one decode
-            // step (one epoch per routed-MoE layer) after their record: by then the copy stream is long past them and
-            // the host never stalls on a DMA that the previous layer queued behind GPU work.
-            if (!copy_landed(tier_evs.front().ev, tier_evs.front().epoch, uint64_t(std::max(1, layers)))) break;
+            // Tier epochs only gate host-block reuse (completion is conservative). In det mode each entry stores its
+            // own epoch lag (default_tier_lag() for foreground miss_stream work; full-pass std::max(1, layers) for s.drip).
+            if (!copy_landed(tier_evs.front().ev, tier_evs.front().epoch, tier_evs.front().lag)) break;
             tier->complete(tier_evs.front().mark + 1);
             tier_spare_evs.push_back(tier_evs.front().ev);
             tier_evs.pop_front();
@@ -542,17 +554,21 @@ struct MixedExpertCache::State {
             tier_evs.pop_front();
         }
     }
-    // every cache call opens an epoch and tracks completion on its copy stream with a bounded event ring;
-    // never drops cross-stream events (syncs and retires the oldest event if the ring saturates at 128).
-    void tier_epoch(cudaStream_t copy_stream = nullptr) {
+    void tier_sync_evs(size_t keep = 0) {
         if (!tier) return;
-        tier_poll();
-        while (tier_evs.size() >= 128) {
+        while (tier_evs.size() > keep) {
             checked(cudaEventSynchronize(tier_evs.front().ev));
             tier->complete(tier_evs.front().mark + 1);
             tier_spare_evs.push_back(tier_evs.front().ev);
             tier_evs.pop_front();
         }
+    }
+    // every cache call opens an epoch and tracks completion on its copy stream with a bounded event ring;
+    // never drops cross-stream events (syncs and retires the oldest event if the ring saturates at 128).
+    void tier_epoch(cudaStream_t copy_stream = nullptr, uint64_t lag_override = 0) {
+        if (!tier) return;
+        tier_poll();
+        tier_sync_evs(127);
         const uint64_t closed = tier->mark();
         cudaEvent_t ev = nullptr;
         if (!tier_spare_evs.empty()) { ev = tier_spare_evs.back(); tier_spare_evs.pop_back(); }
@@ -560,10 +576,11 @@ struct MixedExpertCache::State {
         cudaStream_t rec_s = copy_stream ? copy_stream : (miss_stream ? miss_stream : stream);
         const cudaError_t rec = cudaEventRecord(ev, rec_s);
         if (rec != cudaSuccess) { tier_spare_evs.push_back(ev); checked(rec); }
-        tier_evs.push_back({closed, ev, det_epoch});
+        const uint64_t lag = lag_override > 0 ? lag_override : default_tier_lag();
+        tier_evs.push_back({closed, ev, det_epoch, lag});
     }
     bool async_promote_capable() const {
-        return tier && registered && miss_stream && !host_coherent();
+        return tier && registered && miss_stream;
     }
     // Non-blocking reap of a bank's `ready` event: returns true when the bank is not pending (or just completed),
     // returns false only on cudaErrorNotReady, and throws on real CUDA errors via checked().
@@ -710,7 +727,7 @@ struct MixedExpertCache::State {
         heat_pow[0] = 1.f; for (size_t k = 1; k < heat_pow.size(); ++k) heat_pow[k] = heat_pow[k - 1] * kHeatDecay;
         mark.assign(size_t(e), 0u); where.assign(size_t(e), -1);
         tier_fence = [this] {
-            if (miss_stream && !host_coherent()) {
+            if (miss_stream) {  // every copy from or to the tier runs on it, on GB10 too
                 checked(cudaStreamSynchronize(miss_stream));
                 if (drip_flying && drip) checked(cudaStreamSynchronize(drip));
             } else {
@@ -1018,26 +1035,42 @@ struct MixedExpertCache::State {
     }
     // The first bank of a layer with slots of their own size: its layout comes from the format, one slot of the widest
     // expert, and the table must agree with what the experts store (set_expert_layouts).
-    void describe_sized(int layer, const std::array<ExpertPayload, 3> & sample) {
+    bool describe_sized_types(int layer, const std::array<uint32_t, 3> & types,
+                              const std::array<size_t, 3> & raw_bytes, bool throw_on_err) {
         const auto own = sized(layer);
-        const auto bad = [] { throw std::invalid_argument("mixed cache: slot sizes differ from the experts' layouts"); };
+        if (!own) return false;
+        if (const auto c = saved_cap.find(layer); c != saved_cap.end() && c->second > 0) return true;
+        auto fail = [&]() -> bool {
+            if (throw_on_err) throw std::invalid_argument("mixed cache: slot sizes differ from the experts' layouts");
+            return false;
+        };
         std::array<Mat, 3> mat{}; std::array<size_t, 6> piece{}; std::array<uint32_t, 3> type{};
         const int f = ff_of(layer);
         for (int p = 0; p < 3; ++p) {
             const size_t widest = own->widest()[size_t(p)];
-            if (!sample[p].bytes.data) { if (widest) bad(); continue; }
+            if (!raw_bytes[size_t(p)]) { if (widest) return fail(); continue; }
             const int cols = p == 2 ? f : hidden, rows = p == 2 ? hidden : f;
-            const auto * format = expert_weight_format(sample[p].type); const auto * of = layouts_of(layer, p);
+            const auto * format = expert_weight_format(types[size_t(p)]); const auto * of = layouts_of(layer, p);
             size_t slot = 0;
-            if (!format->expert_slot_layout(sample[p].type, rows, cols, sample[p].bytes.size, slot) || slot != widest || slot > UINT32_MAX) bad();
+            if (!format || !format->expert_slot_layout(types[size_t(p)], rows, cols, raw_bytes[size_t(p)], slot) ||
+                slot != widest || slot > UINT32_MAX) return fail();
             for (int e = 0; e < experts; ++e)
-                if (own->of(e)[size_t(p)] != (of ? format->expert_layout_bytes(rows, cols, (*of)[size_t(e)]) : slot)) bad();
+                if (own->of(e)[size_t(p)] != (of ? format->expert_layout_bytes(rows, cols, (*of)[size_t(e)]) : slot)) return fail();
             format->check_expert_support();
             format->warm_expert_bank(rows, cols, slot);
-            type[size_t(p)] = sample[p].type; piece[size_t(2 * p)] = slot;
-            mat[size_t(p)] = {nullptr, sample[p].type, rows, cols, nullptr, format, nullptr, uint32_t(slot)};
+            type[size_t(p)] = types[size_t(p)]; piece[size_t(2 * p)] = slot;
+            mat[size_t(p)] = {nullptr, types[size_t(p)], rows, cols, nullptr, format, nullptr, uint32_t(slot)};
         }
         saved_mat[layer] = mat; saved_piece[layer] = piece; saved_type[layer] = type; saved_cap[layer] = 1;
+        return true;
+    }
+    void describe_sized(int layer, const std::array<ExpertPayload, 3> & sample) {
+        std::array<uint32_t, 3> types{}; std::array<size_t, 3> raw_bytes{};
+        for (int p = 0; p < 3; ++p) {
+            types[size_t(p)] = sample[p].type;
+            raw_bytes[size_t(p)] = sample[p].bytes.data ? sample[p].bytes.size : 0u;
+        }
+        (void) describe_sized_types(layer, types, raw_bytes, /*throw_on_err=*/true);
     }
     std::unique_ptr<Bank> create(int layer, const std::array<ExpertPayload, 3> & sample, int capacity) {
         auto bank = std::make_unique<Bank>(*this, layer, capacity);
@@ -1196,18 +1229,23 @@ template <class B> inline double slot_value(const B & bank, int j, uint64_t freq
 template <class Bank, class F>
 inline size_t for_each_bank_plane(const Bank & bank, int slot, int id, F && fn, bool skip_down = false) {
     if (!bank.fits(slot, id)) throw std::logic_error("mixed cache: expert " + std::to_string(id) + " does not fit slot " + std::to_string(slot));
-    size_t off = 0, unused = 0;  // off: in the host block, whose pieces have the widest expert's size
+    const bool compact = bank.owner.compact_host_block(bank);
+    size_t off = 0, unused = 0;  // off: in the host block (compact back-to-back or widest-stride)
     for (int p = 0; p < 3; ++p) {
         if (!bank.stride[p]) continue;
         if (skip_down && p == 2) {
-            off += bank.stride[p] + bank.aux_stride[p];
+            off += (compact ? bank.held_bytes(p, id) : bank.stride[p]) + bank.aux_stride[p];
             continue;
         }
         const auto & d = bank.matrices[p];
         const size_t bytes = bank.held_bytes(p, id);
         fn(static_cast<char *>(const_cast<void *>(d.p)) + bank.at(p, slot), off, bytes);
-        unused += bank.stride[p] - bytes;
-        off += bank.stride[p];
+        if (compact) {
+            off += bytes;
+        } else {
+            unused += bank.stride[p] - bytes;
+            off += bank.stride[p];
+        }
         if (bank.aux_stride[p]) {
             fn(static_cast<char *>(const_cast<void *>(d.aux)) + size_t(slot) * bank.aux_stride[p], off, bank.aux_stride[p]);
             off += bank.aux_stride[p];

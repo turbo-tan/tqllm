@@ -91,6 +91,7 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
         ColdExpertStore::Stats cold_store_at_decode_{};
         ColdFetchQueue::Stats cold_fetch_at_decode_{};
         size_t plan_catchup_bytes_ = 0;             // the plan's catch-up peak: what an overlapped refill must leave free
+        size_t refill_wait_free_ = 0;               // free bytes when refill stalled on pending MTP (retry once free grows)
         bool refilled_ = false;                     // this request's prefill borrowed banks and the refill brought them back
         uint64_t last_step_misses_ = 0;             // expert misses on the previous decode step (gates single-card overlap drip)
         tqllm::flashnext::DrafterPick pick_{};                      // one sequence with a DFlash2 drafter: which drafter drafts (decode_rules)
@@ -290,6 +291,7 @@ private:
     // Guarded single-layer bank refill shared by return_device_memory() and BankLedger ops.refill.
     bool refill_layer_bank(int l, const std::vector<int> & top, size_t tail_count, bool split,
                            bool full_res_needs_model_slots, bool log_slow = false);
+    void move_kv_to_host_and_regrow(bool make_gathers);
     uint64_t idle_tier_need() const;
     bool tier_can_attach_idle() const;
     bool attach_idle_tier(int max_attach);

@@ -151,5 +151,104 @@ class RealUsageChecks(unittest.TestCase):
             self.assertIn("coherence gate: PASS (1/1 rows)", p2.stdout)
 
 
+class SlotContextBudget(unittest.TestCase):
+    def test_deep_target_clamps_to_slot_context(self):
+        self.assertEqual(
+            cg.compute_deep_target_tokens(["--context", "32768", "--qsa-from", "4096", "--np", "4"],
+                                          {"context": 8192}, "auto"),
+            6144,
+        )
+        t_4k = cg.compute_deep_target_tokens([], {"context": 4096}, "auto")
+        self.assertEqual(t_4k, 3456)
+        self.assertLess(t_4k + 128, 4096)
+        self.assertGreaterEqual(t_4k, 90 * 33)
+        with self.assertRaisesRegex(ValueError, "3000"):
+            cg.compute_deep_target_tokens([], {"context": 3000}, "auto")
+        self.assertEqual(
+            cg.compute_deep_target_tokens(["--context", "32768", "--np", "4"], {}, "auto"),
+            6144,
+        )
+        self.assertEqual(
+            cg.compute_deep_target_tokens(["--context", "32768", "--np", "4", "--kv-unified"], {}, "auto"),
+            24576,
+        )
+        self.assertEqual(cg.compute_deep_target_tokens([], {}, "auto"), 10240)
+        self.assertEqual(cg.compute_deep_target_tokens(["--qsa-from", "24576"], {"context": 32768}, "auto"), 26624)
+        self.assertEqual(cg.compute_deep_target_tokens(["--qsa-from", "4096"], {"context": 32768}, "auto"), 24576)
+        self.assertEqual(cg.compute_deep_target_tokens([], {"context": 16384}, "auto"), 14336)
+        self.assertEqual(cg.compute_deep_target_tokens([], {"context": 12288}, "auto"), 10240)
+        self.assertEqual(cg.compute_deep_target_tokens([], {"context": 5000}, "auto"), 4096)
+
+    def test_explicit_deep_tokens_exceeding_slot_raises(self):
+        with self.assertRaisesRegex(ValueError, "8192"):
+            cg.compute_deep_target_tokens([], {"context": 8192}, "10240")
+        with self.assertRaisesRegex(ValueError, "8192"):
+            cg.compute_deep_target_tokens([], {"context": 8192}, "8000")
+        with self.assertRaisesRegex(ValueError, "4096"):
+            cg.compute_deep_target_tokens([], {"context": 4096}, "4096")
+        self.assertEqual(cg.compute_deep_target_tokens([], {"context": 4096}, "3456"), 3456)
+        self.assertEqual(cg.compute_deep_target_tokens([], {"context": 4096}, "2000"), 2970)
+        self.assertEqual(cg.compute_deep_target_tokens([], {"context": 8192}, "6000"), 6000)
+        self.assertEqual(cg.compute_deep_target_tokens([], {}, "10240"), 10240)
+
+    def test_slot_context_kvu_and_repeated_flags_last_wins(self):
+        self.assertEqual(cg.slot_context(["--context", "32768", "--np", "4", "-kvu"], {}), 32768)
+        self.assertEqual(
+            cg.compute_deep_target_tokens(["--context", "32768", "--np", "4", "-kvu"], {}, "auto"),
+            24576,
+        )
+        self.assertEqual(
+            cg.slot_context(["--context", "16384", "--context", "32768", "--np", "4", "--np", "2"], {}),
+            16384,
+        )
+        self.assertEqual(cg.parse_flag_int(["--context", "16384", "--context", "32768"], "--context"), 32768)
+        self.assertEqual(cg.parse_flag_int(["--np", "4", "--np", "2"], "--np"), 2)
+        self.assertEqual(cg.parse_flag_int(["--qsa-from", "24576", "--qsa-from", "off"], "--qsa-from"), 0)
+        self.assertEqual(cg.parse_flag_int(["--context", "16384", "--context=32768"], "--context"), 32768)
+        self.assertEqual(cg.parse_flag_int(["--np=2", "--np", "4"], "--np"), 4)
+        self.assertEqual(cg.parse_flag_int(["--context", "bad", "--context", "16384"], "--context"), 16384)
+        self.assertEqual(cg.parse_flag_int(["--context", "16384", "--context"], "--context"), 0)
+        self.assertEqual(cg.parse_flag_int(["--context", "16384", "--context="], "--context"), 0)
+
+    def test_run_row_8192_slot_reports_longdoc_error_and_clamps_deep(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = cg.run_row(FAKE, "m", "FAKE_MODE=good FAKE_CONTEXT=8192",
+                           "--model x.gguf --context 32768 --qsa-from 4096 --np 4",
+                           free_port(), d, checks=("deep",))
+            r["pass"] = cg.row_passed(r, ("deep",))
+            self.assertFalse(r["pass"], r)
+            self.assertFalse(r["checks"]["longdoc"]["ok"], r["checks"]["longdoc"])
+            self.assertIn("slot context 8192", r["checks"]["longdoc"]["answer"])
+            self.assertIn("prompt", r["checks"]["longdoc"]["answer"])
+            for k in ("deep_start", "deep_mid", "deep_end"):
+                self.assertTrue(r["checks"][k]["ok"], (k, r["checks"][k]))
+            self.assertIn("target~6144tok", r["checks"]["deep_start"]["answer"])
+
+    def test_run_row_oversized_explicit_deep_tokens_reports_slot_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = cg.run_row(FAKE, "m", "FAKE_MODE=good FAKE_CONTEXT=8192",
+                           "--model x.gguf --context 32768 --np 4",
+                           free_port(), d, checks=("deep",), deep_tokens="10240")
+            r["pass"] = cg.row_passed(r, ("deep",))
+            self.assertFalse(r["pass"], r)
+            for k in ("deep_start", "deep_mid", "deep_end"):
+                self.assertFalse(r["checks"][k]["ok"], (k, r["checks"][k]))
+                self.assertIn("8192", r["checks"][k]["answer"])
+
+    def test_matrix_example_full_row_fits_slot_context(self):
+        rows = cg.parse_matrix_rows(REPO / "tools/coherence_matrix.example.txt")
+        self.assertTrue(rows)
+        longdoc_q = next(q for qn, q, _ in cg.QS if qn == "longdoc")
+        for name, _, args, _ in rows:
+            slot_ctx = cg.slot_context(cg.expand_args(args), {})
+            self.assertGreater(slot_ctx, 0, name)
+            self.assertIsNone(cg.longdoc_context_error(longdoc_q, slot_ctx), f"{name}: {slot_ctx}")
+        full_rows = [r for r in rows if "deep" in cg.parse_checks_spec(r[3], ())]
+        self.assertTrue(full_rows)
+        for name, _, args, _ in full_rows:
+            slot_ctx = cg.slot_context(cg.expand_args(args), {})
+            self.assertGreaterEqual(slot_ctx, 16384, f"{name}: slot context {slot_ctx} < 16384")
+
+
 if __name__ == "__main__":
     unittest.main()

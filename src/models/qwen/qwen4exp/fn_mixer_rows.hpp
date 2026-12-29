@@ -50,17 +50,15 @@ inline bool Checkpoint::project_i8h_split(const std::string & name, const __half
     if (t.type != GGML_Q8_0 || t.ne != std::vector<uint64_t>{uint64_t(cols), uint64_t(lr + streams)}) return false;
     auto & r = resident_[name]; if (!r) r = std::make_unique<Resident>();
     load_native(*r, name, lr + streams, cols);
-    if (batch_fp8_active(tokens) && !stream_ && !f32_q6_projection && (cols % 32) == 0 &&
+    if (batch_fp8_active(tokens) && !stream_ && !f32_q6_projection && (cols % 32) == 0 && prefill_mxfp8_on() &&
         tqllm_cuda::Fp8Gemm::mxfp8_supported() && ensure_fp8()) {
         const int rows = lr + streams, ld = (rows + 15) & ~15;
         const void * key = tqllm::device_free_bytes() > (size_t(1024) << 20) ? static_cast<const char *>(r->m.p) + 1 : nullptr;  // project_stacked_h's key (same rows)
         const __half * whp = nullptr;
         if (!key || !fp8_->cached(key)) {
-            const size_t need = size_t(ld) * cols;
-            if (!fp8_tmp_ || fp8_tmp_->count < need) { PersistentAlloc keep; fp8_tmp_ = std::make_unique<Device<__half>>(need); }
+            whp = ensure_fp8_tmp(size_t(ld) * cols);
             r->m.fmt->dequant_h(r->m, fp8_tmp_->p, nullptr);
             if (ld > rows) ck(cudaMemsetAsync(fp8_tmp_->p + size_t(rows) * cols, 0, size_t(ld - rows) * cols * sizeof(__half), nullptr));
-            whp = fp8_tmp_->p;
         }
         if (!(half_src_ && fp8_x_ptr_ == xp && fp8_x_tok_ == tokens && fp8_x_k_ == cols)) {
             fp8_->quant_x(xp, cols, tokens, cols, nullptr);

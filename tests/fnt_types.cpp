@@ -1,4 +1,4 @@
-// FNT trellis formats on the CPU (docs/reference/formats.md "FNT"): every type id 330-346 has the right rate, scale group and
+// FNT trellis formats on the CPU (docs/reference/formats.md "FNT"): every type id 330-346 and 380-386 has the right rate, scale group and
 // block size, and dequantize_host gives the bits of an independent decoder written from the format text (single
 // bits at a time). No GPU.
 #include "dequant.hpp"
@@ -16,7 +16,9 @@ struct Type { uint32_t id; int kb, group; bool mix; };
 const Type kTypes[] = {{330, 4, 640, false}, {331, 5, 640, false}, {332, 6, 640, false}, {333, 7, 640, false},
                        {334, 4, 512, false}, {335, 5, 512, false}, {336, 6, 512, false}, {337, 7, 512, false},
                        {338, 4, 640, true},  {339, 5, 640, true},  {340, 6, 640, true},  {341, 7, 640, true},
-                       {342, 8, 512, false}, {343, 2, 512, false}, {344, 3, 512, false}, {345, 2, 640, false}, {346, 3, 640, false}};
+                       {342, 8, 512, false}, {343, 2, 512, false}, {344, 3, 512, false}, {345, 2, 640, false}, {346, 3, 640, false},
+                       {380, 2, 768, false}, {381, 3, 768, false}, {382, 4, 768, false}, {383, 5, 768, false},
+                       {384, 6, 768, false}, {385, 7, 768, false}, {386, 8, 768, false}};
 const uint32_t kSigns[4] = {0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u};
 
 float code_value(uint32_t w, int e) {
@@ -43,7 +45,7 @@ void decode_block(const uint8_t * s, int kb, float scale, float * v) {
 int main() {
     int fails = 0;
     auto check = [&](bool ok, uint32_t t, const char * what) { if (!ok) { ++fails; std::printf("type %u: %s\n", t, what); } };
-    for (uint32_t t : {306u, 307u, 308u, 329u, 347u, 350u}) check(!gguf_is_fnt(t), t, "taken for an FNT type");
+    for (uint32_t t : {306u, 307u, 308u, 329u, 347u, 350u, 379u, 387u}) check(!gguf_is_fnt(t), t, "taken for an FNT type");
     for (const Type & T : kTypes) {
         check(gguf_is_fnt(T.id) && gguf_is_trellis(T.id), T.id, "not an FNT type");
         check(gguf_fnt_kb(T.id) == T.kb && gguf_fnt_group(T.id) == T.group && gguf_fnt_mix(T.id) == T.mix, T.id, "rate, group or basis");

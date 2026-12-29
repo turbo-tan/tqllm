@@ -1,7 +1,7 @@
 #pragma once
-// Trellis expert kernels (FNT: fnt.cu / fnt_g512.cu; the TQT expert view: tqt_experts.cu; templates in fnt_kernels.cuh).
+// Trellis expert kernels (FNT: fnt.cu / fnt_g512.cu / fnt_g768.cu; the TQT expert view: tqt_experts.cu; templates in fnt_kernels.cuh).
 // A matrix: w = streams [rows][cols / 128][kb * 8 B], sc = FP16 scales [rows][cols / group]; inputs and outputs in the plain
-// basis (the kernels rotate the inputs themselves). Codes: FNT-k (kb 4..7, group 640 or 512), FNT-kX (mix: the 5 blocks of
+// basis (the kernels rotate the inputs themselves). Codes: FNT-k (kb 2..7, group 640; kb 2..8, group 512 or 768), FNT-kX (mix: the 5 blocks of
 // each 640-group also mixed, fnt_kernels.cuh mix5; group 640 only), TQT (kb 8, group 128: tqt-c2-v1, 18-bit window).
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -15,7 +15,7 @@ struct Trellis {
     int kb = 4;
     int group = 640;
     bool mix = false;
-    // Expert slots that carry their own rate (fnt_slots.hpp): kb 0, group 512; w / wb are the banks (no scale pointers),
+    // Expert slots that carry their own rate (fnt_slots.hpp): kb 0, group 512 or 768; w / wb are the banks (no scale pointers),
     // `stride` the bytes per slot and at / at_b the slots' byte offsets on the device (null: slot * stride).
     size_t stride = 0;
     const uint64_t * at = nullptr, * at_b = nullptr;

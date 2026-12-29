@@ -1,7 +1,9 @@
 #pragma once
 // Flash-Next weights: the GGUF checkpoint, resident tensors and the dense projection dispatch; stage fixtures.
 #include "debug.hpp"
+#include "core/env_flags.hpp"
 #include "decode_rules.hpp"
+#include "experts/moe_dump.hpp"
 #include "memory_plan.hpp"
 #include "prefill_plan.hpp"
 #include "device_caps.hpp"
@@ -176,6 +178,7 @@ public:
     size_t park_heads() const {
         head_in_.reset(); head_out_.reset();
         head_ids_.reset(); head_scr_.reset(); head_pack_.reset();
+        if (head_fp8_) { ck(cudaDeviceSynchronize()); head_fp8_.reset(); ++rt.kv_epoch; }
         return park("output.weight") + park("draft_head");
     }
     // the device bytes park_heads() would hand back, without moving anything (a plan decides with it whether parking can
@@ -190,6 +193,7 @@ public:
         return total;
     }
     void unpark_heads() const { unpark("output.weight"); unpark("draft_head"); }
+    mutable tqllm::MoeDump moe_dump{tqllm::moe_dump_spec()};
     mutable std::map<std::string, std::unique_ptr<Device<float>>> dense_dev_;
     mutable std::unique_ptr<Device<uint32_t>> draft_vocab_dev_;
     mutable std::vector<int> draft_vocab_ids_;
@@ -224,6 +228,7 @@ public:
     mutable std::unique_ptr<Device<uint8_t>> gpu_embd_;
     mutable int gpu_embd_vocab_ = 0;
     mutable uint32_t gpu_embd_type_ = 0;
+    mutable bool gpu_embd_skip_warned_ = false;
     mutable void * ple_host_reg_ = nullptr;
     mutable size_t ple_host_reg_bytes_ = 0;
     mutable tqllm::os::MappedFile::SharedPages ple_host_pages_;  // what ple_host_reg_ pins
@@ -239,42 +244,47 @@ public:
     mutable std::unique_ptr<Device<__half>> fp8_tmp_;
     mutable const __half * fp8_x_ptr_ = nullptr;
     mutable int fp8_x_tok_ = 0, fp8_x_k_ = 0;
+    size_t max_dense_w_elems = 0;
+    int max_dense_x_cols = 0;
     bool prefill_mxfp8_on() const {
-        static const bool env_on = tqllm::flashnext::prefill_mxfp8_enabled(false, std::getenv("TQFN_PREFILL_MXFP8"));
-        return !run.exact_strict && env_on;
+        return !run.exact && run.prefill_mxfp8_override != 0 && rt.fp8_allow_alloc &&
+               (!rt.fp8_planned || rt.fp8_plan.mode != tqllm::flashnext::Fp8PrefillMode::Off);
     }
-    bool ensure_fp8() const {
-        if (fp8_) return true;
-        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return false;
-        if (!tqllm::flashnext::fp8_gemm_buffers_here(run.small_card, std::getenv("TQFN_PREFILL_MXFP8"), run.exact_strict)) return false;
-        const size_t fr = tqllm::device_free_bytes();
-        // ~100 MB workspace enables MXFP8 matmul on 16-32 GB Blackwell GPUs; only cache persistent weights with ample headroom
-        if (fr < (size_t(512) << 20)) return false;
-        PersistentAlloc keep;
-        auto g = std::make_unique<tqllm_cuda::Fp8Gemm>();
-        const size_t res_budget = (!run.small_card && fr >= (size_t(12) << 30))
-            ? std::min<size_t>(size_t(4) << 30, (fr - (size_t(8) << 30)) / 2)
-            : 0;
-        g->init(size_t(32) << 20, size_t(32) << 20, 16384, 8192, res_budget);
-        fp8_ = std::move(g);
-        return true;
+    bool has_fp8() const { return bool(fp8_); }
+    bool has_fp8_tmp() const { return bool(fp8_tmp_); }
+    // Prefill FP8 GEMM retained scratch capacity (excludes res_used_ and head_fp8_-only fp8_tmp_).
+    size_t fp8_prefill_device_bytes() const {
+        return fp8_ ? (fp8_->scratch_bytes() + (fp8_tmp_ ? fp8_tmp_->count * sizeof(__half) : 0)) : 0;
     }
+    size_t fp8_device_bytes() const {
+        return (fp8_ ? fp8_->device_bytes() : 0) + (head_fp8_ ? head_fp8_->device_bytes() : 0) +
+               (fp8_tmp_ ? fp8_tmp_->count * sizeof(__half) : 0);
+    }
+    size_t fp8_resident_bytes() const { return fp8_ ? fp8_->resident_used() : 0; }
+    __half * ensure_fp8_tmp(size_t need) const {
+        if (!fp8_tmp_ || fp8_tmp_->count < need) { fp8_tmp_.reset(); PersistentAlloc keep; fp8_tmp_ = std::make_unique<Device<__half>>(need); }
+        return fp8_tmp_->p;
+    }
+    size_t release_fp8_prefill() const {
+        const size_t before = fp8_device_bytes();
+        fp8_.reset(); fp8_tmp_.reset(); fp8_x_ptr_ = nullptr; fp8_x_tok_ = fp8_x_k_ = 0;
+        const size_t after = fp8_device_bytes();
+        return before > after ? before - after : 0;
+    }
+    size_t release_fp8_all() const {
+        const size_t freed = fp8_device_bytes();
+        fp8_.reset(); head_fp8_.reset(); fp8_tmp_.reset(); fp8_x_ptr_ = nullptr; fp8_x_tok_ = fp8_x_k_ = 0;
+        return freed;
+    }
+    size_t release_fp8_if_needed(bool keep_buffers) const;
+    tqllm::flashnext::Fp8PrefillConfig fp8_prefill_config(int tokens, int sub, bool batch_mode = false, bool mtp_inline = true) const;
+    bool evict_fp8_res_to_plan() const;
+    bool shrink_fp8_to_plan() const;
+    bool sync_fp8_to_plan() const;
+    bool ensure_fp8() const;
     // a long prompt's FP8 activation rows back to the init size (#241: 224 MB kept after a 44.8K prompt on a 16 GB card)
     size_t shrink_fp8_x() const { return (fp8_ ? fp8_->shrink_x() : 0) + (head_fp8_ ? head_fp8_->shrink_x() : 0); }
-    bool ensure_head_fp8(int rows, int k) const {
-        if (head_fp8_) return true;
-        if (run.small_card || run.exact_strict) return false;
-        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return false;
-        const size_t need = size_t(rows) * size_t(k) + tqllm_cuda::Fp8Gemm::mxfp8_scale_bytes(rows, k) + (size_t(64) << 20);
-        if (tqllm::device_free_bytes() < need + (size_t(128) << 20)) return false;
-        PersistentAlloc keep;
-        auto g = std::make_unique<tqllm_cuda::Fp8Gemm>();
-        g->init(size_t(16) << 20, size_t(k) * 256, rows, 256, need);
-        head_fp8_ = std::move(g);
-        return true;
-    }
+    bool ensure_head_fp8(int rows, int k, int max_count = 256, const void * key = nullptr, bool alloc_logits = true) const;
     // Projections that share one input convert it to FP16 once inside a SharedInput scope (same values as per call).
     mutable const float * half_src_ = nullptr; mutable size_t half_count_ = 0; mutable const __half * half_ = nullptr;
     // a BF16 image of `bf16_src_` made by its producer; BF16 projections of that input use it instead of converting
@@ -407,6 +417,7 @@ public:
             for (const auto & half : {m->a, m->b}) bf16_view_parent_.emplace(half, m->merged);
         }
         find_mixer_rows();
+        update_dense_bounds();
         if (!files_.empty()) {
             const auto it = files_[0]->file().kv.find("tokenizer.ggml.tokens");
             if (it != files_[0]->file().kv.end()) {
@@ -443,20 +454,10 @@ public:
         f.replace_tensor(name, GGML_Q8_0, std::move(q));
         return true;
     }
+    void update_dense_bounds();
     // --exact off: the BF16 hyper-connection mixers' down / up (1.26 of ~4.9 GB a decode step reads) requantised to Q8_0 in
     // memory; they then take the quantised mixer path. Returns the tensors replaced.
-    int requant_hc_mixers_q8() {
-        int count = 0;
-        for (const auto & [name, idx] : owners_) {
-            const bool mixer = name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0 &&
-                               (name.find("hc_attn_down") != std::string::npos || name.find("hc_attn_up") != std::string::npos ||
-                                name.find("hc_ffn_down") != std::string::npos || name.find("hc_ffn_up") != std::string::npos ||
-                                name.rfind("output_hc_down", 0) == 0 || name.rfind("output_hc_up", 0) == 0);
-            if (!mixer) continue;
-            if (requant_bf16_tensor_q8(*files_[idx], name)) ++count;
-        }
-        return count;
-    }
+    int requant_hc_mixers_q8();
     // Routed experts in BF16 or F16 have no grouped kernel in the shared expert banks; convert them in memory
     // to Q8_0 (Q8E at run time) for layers [lo, hi).
     int requant_bf16_experts_q8(int lo, int hi) {
@@ -580,7 +581,7 @@ public:
     uint32_t expert_type(int layer, int proj) const {
         const auto name = "blk." + std::to_string(layer) + "." + expert_suffixes[proj];
         const auto & t = file(name).file().tensors.at(name);
-        return t.rate_groups ? uint32_t(GGML_FNT_SLOTS) : uint32_t(t.type);
+        return t.rate_groups ? fnt_slots_type(t.type) : uint32_t(t.type);
     }
     // A dense matrix in the plain basis this engine projects in: a rotated format's plain view (its kernels rotate the inputs).
     static const WeightFormat * dense_format(uint32_t type) {
@@ -858,19 +859,14 @@ public:
         const size_t V = r->m.rows, H = config.hidden;
         const DraftHeadU4h * vh = choosing_copy(*r);
         if (!r->m.fmt->has_a8() && count >= 64 && !exact_f32() && !cpu_q8_projection && !f32_q6_projection &&
-            (H % 32) == 0 && (V % 16) == 0 && tqllm_cuda::Fp8Gemm::mxfp8_supported() && ensure_head_fp8(int(V), int(H))) {
+            (H % 32) == 0 && (V % 16) == 0 && tqllm_cuda::Fp8Gemm::mxfp8_supported() && ensure_head_fp8(int(V), int(H), count, r->m.p, true)) {
             const void * key = r->m.p;
             const __half * whp = nullptr;
-            if (!head_fp8_->cached(key)) {
-                const size_t need = size_t(V) * H;
-                if (!fp8_tmp_ || fp8_tmp_->count < need) { PersistentAlloc keep; fp8_tmp_ = std::make_unique<Device<__half>>(need); }
-                r->m.fmt->dequant_h(r->m, fp8_tmp_->p, nullptr);
-                whp = fp8_tmp_->p;
-            }
+            if (!head_fp8_->cached(key)) { whp = ensure_fp8_tmp(size_t(V) * H); r->m.fmt->dequant_h(r->m, fp8_tmp_->p, nullptr); }
             const int chunk = 256;
             const size_t need_out = size_t(std::min<int>(chunk, count)) * V;
             const size_t need_scr = size_t(std::min<int>(chunk, count)) * 128 * 2;
-            if (!dfl_head_logits_ || dfl_head_logits_->count < need_out) { PersistentAlloc keep; dfl_head_logits_ = std::make_unique<Device<float>>(need_out); }
+            if (!dfl_head_logits_ || dfl_head_logits_->count < need_out) { dfl_head_logits_.reset(); PersistentAlloc keep; dfl_head_logits_ = std::make_unique<Device<float>>(need_out); }
             if (!dfl_verify_ids_ || dfl_verify_ids_->count < size_t(count)) { PersistentAlloc keep; dfl_verify_ids_ = std::make_unique<Device<uint32_t>>(count); }
             if (!head_arg_scr_ || head_arg_scr_->count < need_scr) { PersistentAlloc keep; head_arg_scr_ = std::make_unique<Device<uint32_t>>(need_scr); }
             reserve_dfl_head_in(count);
@@ -1177,9 +1173,10 @@ public:
         if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || !tqllm::has_mma_m16n8()) return;
         if (config.hidden % 256) return;
         const auto & f = file("output.weight"); const auto & t = f.file().tensors.at("output.weight");
-        const char * env = std::getenv("TQFN_VERIFY_HEAD");
-        if (head_choice_off_ || (env && std::string_view(env) == "0")) return;
-        const bool use_k3 = !env || std::string_view(env) != "u4h";
+        const auto head_mode = tqllm::env_flags_detail::with_env_value(
+            "TQFN_VERIFY_HEAD", tqllm::flashnext::VerifyHeadMode::K3, tqllm::flashnext::parse_verify_head_mode);
+        if (head_choice_off_ || head_mode == tqllm::flashnext::VerifyHeadMode::Off) return;
+        const bool use_k3 = head_mode != tqllm::flashnext::VerifyHeadMode::U4h;
         if (t.type != GGML_Q6_K && !(t.type == GGML_Q5_K && q5_head_fits(tqllm::verify_head_copy(true, run.exact, use_k3), keep_free))) return;
         const int V = int(t.ne[1]), H = config.hidden;
         if (V <= 0 || int(t.ne[0]) != H) return;
@@ -1282,15 +1279,10 @@ public:
         reserve_dfl_head_in(count);
         tqllm_cuda::bf16_to_h(rows, dfl_head_in_->p, int(size_t(count) * H), s);
         if (count >= 64 && !exact_f32() && !cpu_q8_projection && !f32_q6_projection &&
-            (H % 32) == 0 && (V % 16) == 0 && tqllm_cuda::Fp8Gemm::mxfp8_supported() && ensure_head_fp8(int(V), int(H))) {
+            (H % 32) == 0 && (V % 16) == 0 && tqllm_cuda::Fp8Gemm::mxfp8_supported() && ensure_head_fp8(int(V), int(H), count, r.m.p, false)) {
             const void * key = r.m.p;
             const __half * whp = nullptr;
-            if (!head_fp8_->cached(key)) {
-                const size_t need = size_t(V) * H;
-                if (!fp8_tmp_ || fp8_tmp_->count < need) { PersistentAlloc keep; fp8_tmp_ = std::make_unique<Device<__half>>(need); }
-                r.m.fmt->dequant_h(r.m, fp8_tmp_->p, s);
-                whp = fp8_tmp_->p;
-            }
+            if (!head_fp8_->cached(key)) { whp = ensure_fp8_tmp(size_t(V) * H); r.m.fmt->dequant_h(r.m, fp8_tmp_->p, s); }
             const int chunk = 256;
             for (int b = 0; b < count; b += chunk) {
                 const int cur = std::min(chunk, count - b);
@@ -1339,9 +1331,9 @@ public:
     // argmax reads K rows instead of the full vocabulary. Verification keeps the full head, so output is unchanged.
     const std::vector<int> * draft_vocab() const {
         if (!draft_vocab_tried_) {
-            if (const char * path = std::getenv("TQFN_DRAFT_VOCAB"); path && *path) {
+            if (const std::string path = tqllm::env_string("TQFN_DRAFT_VOCAB"); !path.empty()) {
                 std::ifstream in(path); std::string magic; size_t V = 0, K = 0; in >> magic >> V >> K;
-                require(magic == "llama-mtp-vocab-v1" && K > 0, std::string("bad draft vocabulary file ") + path);
+                require(magic == "llama-mtp-vocab-v1" && K > 0, "bad draft vocabulary file " + path);
                 std::vector<int> ids(K); for (auto & v : ids) in >> v;
                 require(bool(in), "draft vocabulary file truncated");
                 draft_vocab_ids_ = std::move(ids);
@@ -1499,10 +1491,10 @@ public:
         const auto * f = weight_format(type);
         return f && f->has_a8();
     }
-    // Fused gate + up + SwiGLU for two resident Q8_0 (I8H) projections (1..8 tokens).
+    // Fused gate + up + SwiGLU for two resident Q8_0 (I8H) projections (1..16 single-seq tokens, batched up to 64).
     static int batch_fp8_min() { return 65; }
     bool batch_fp8_active(int tokens) const {
-        return !run.exact_strict && rt.block_seqs > 1 && batch_fp8_min() > 0 && tokens >= batch_fp8_min();
+        return !run.exact && rt.block_seqs > 1 && batch_fp8_min() > 0 && tokens >= batch_fp8_min();
     }
     bool decode_mma_tokens_ok(int tokens) const {
         if (tokens < 1) return false;
@@ -1514,7 +1506,7 @@ public:
                             float * out, __half * out_h, int cols, int rows, int tokens) const {
         if (!resident || exact_f32() || cpu_q8_projection || !decode_mma_tokens_ok(tokens) || batch_fp8_active(tokens) || cols % 64) return false;
         const bool use_mma = tqllm::flashnext::i8h_use_mma(
-            run.exact, tqllm::has_mma_m16n8(), rows > 1024 || cols > 2048, (rows >= 256 && cols >= 2048) ? tokens : 0, 8);
+            run.exact, tqllm::has_mma_m16n8(), rows > 1024 || cols > 2048, (rows >= 256 && cols >= 2048) ? tokens : 0);
         const auto & tg = file(gate_name).file().tensors.at(gate_name);
         const auto & tu = file(up_name).file().tensors.at(up_name);
         if (tg.type != GGML_Q8_0 || tu.type != GGML_Q8_0) return false;
@@ -1660,7 +1652,7 @@ public:
             return false;
         return fp8_->prepare_prequant_x(tokens, cols, out_x8, out_sx);
     }
-    static int dense_int8_mode() { static const int v = std::getenv("TQFN_DENSE_INT8") ? std::atoi(std::getenv("TQFN_DENSE_INT8")) : 0; return v; }
+    static int dense_int8_mode() { static const int v = int(tqllm::env_int("TQFN_DENSE_INT8", 0, 0, 2)); return v; }
     void project_a8_dense(const std::string & name, const float * input, float * output, __half * output_h,
                           int cols, int rows, int tokens, bool prequant_x) const;
     // output_h: FP16 output instead of `output` (null then). The dense FP16 GEMM rounds its fp32 sums to FP16 once; every
@@ -1748,13 +1740,8 @@ public:
                 const void * key = (name != "output.weight" && name != "draft_head") ? matrix.p : nullptr;
                 const __half * whp = nullptr;
                 if (!key || !fp8_->cached(key)) {
-                    const size_t need = size_t(rows) * cols;
-                    if (!fp8_tmp_ || fp8_tmp_->count < need) {
-                        PersistentAlloc keep;
-                        fp8_tmp_ = std::make_unique<Device<__half>>(need);
-                    }
+                    whp = ensure_fp8_tmp(size_t(rows) * cols);
                     matrix.fmt->dequant_h(matrix, fp8_tmp_->p, nullptr);
-                    whp = fp8_tmp_->p;
                 }
                 if (!prequant_x && !(shared && fp8_x_ptr_ == xp && fp8_x_tok_ == tokens && fp8_x_k_ == cols)) {
                     fp8_->quant_x(xp, cols, tokens, cols, nullptr);

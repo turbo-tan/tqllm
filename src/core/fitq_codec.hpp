@@ -54,13 +54,18 @@ std::vector<char> slice_plain8_rows(std::span<const char> raw, std::span<const u
 // payload consumed by WeightFormat::load() and decode_mat_original().
 std::vector<char> pack_matrix_payload(const File & file, const Record & record);
 
-// Decode a dense FitqMat host payload (FITQ 1.0 codes 0..7 or FITQ 2.0 codes 3/5/8)
+// Decode a dense FitqMat host payload (FITQ 1.0 codes 0..7 or FITQ 2.0 codes fq0p5..fq6 / plain8)
 // to original-basis FP32 rows [rows][cols] on the CPU (FORMAT.md section 7.4).
 void decode_mat_original(uint8_t expected_code, std::span<const char> raw, int64_t rows, int64_t cols, float * dst);
 
-// Normative FITQ 2.0 Block-128 A8 matrix-vector product y = W * x on the CPU:
-// rounds x to BF16, applies in_signs + FWHT-128, quantizes each 128-block to symmetric
-// int8 (amax/127), accumulates exact int32 tile dots with centre correction into FP32,
+// FITQ 2.0 ring & table-row decoders (fq0p5..fq6, packedrow, int8row; FORMAT.md sections 2-3).
+void decode_ring_v2(uint8_t code, Bytes stream, std::span<uint8_t> values);
+void decode_packedrow_v2(uint8_t code, float unit, Bytes scale_f16, Bytes streams, std::span<float> output);
+void decode_int8row_v2(Bytes scale_f16, Bytes u8, std::span<float> output);
+
+// Normative FITQ 2.0 Block-128 A8 matrix-vector product y = W * x on the CPU (all 15 fq codes + plain8):
+// rounds x to BF16, applies optional in_signs + FWHT-128 (when rot_in == 128), quantizes each 128-block
+// to symmetric int8 (amax/127), accumulates exact int32 tile dots with factored centre correction into FP32,
 // scales by unit * s_row_f32, and applies FWHT-128 + out_signs when rot_out == 128.
 void fitq2_a8_block128_matvec(std::span<const char> raw, const float * x, float * y, int64_t rows, int64_t cols);
 
@@ -70,6 +75,7 @@ size_t sign_bytes(size_t count);
 bool zero_sign_padding(Bytes bits, size_t count);
 bool valid_row_scale(uint16_t half);
 bool zero_ring_padding(const CodeType & code, Bytes stream, size_t values);
+bool zero_ring_padding_v2(uint8_t code, Bytes stream, size_t values);
 } // namespace detail
 
 } // namespace tqllm::fitq
