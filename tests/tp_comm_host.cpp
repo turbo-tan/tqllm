@@ -1,14 +1,18 @@
-// TpComm without NCCL (src/core/tp_comm_host.cpp): two ranks as two processes (one process per rank, as tqserve runs them)
-// on one GPU. Checks send / recv (one small, one larger than the staging), broadcast, all_gather and all_reduce_sum
-// against values computed on the host, eagerly and replayed from a captured CUDA graph.
+// Multi-process host-TCP TpComm test (src/core/tp_comm_host.cpp): two ranks as two processes (one process per rank, as
+// tqserve runs them) on one GPU. With `--peer-bin PATH`, pairs this binary with PATH in both rank orders to exercise
+// automatic NCCL / host-TCP fallback across mixed builds. Checks send / recv (small and larger than staging), broadcast,
+// all_gather and all_reduce_sum against host values, eagerly and replayed from a captured CUDA graph.
 #include "../src/core/tp_comm.hpp"
+#include "test_port.hpp"
 
 #include <cuda_runtime.h>
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -122,22 +126,57 @@ static int rank_main(int rank, int port) {
     return failures ? 1 : 0;
 }
 
-int main(int argc, char ** argv) {
-    int dev = 0;
-    if (cudaGetDeviceCount(&dev) != cudaSuccess || dev < 1) { std::printf("no CUDA device: skipped\n"); return 0; }
-    if (argc == 3) return rank_main(std::atoi(argv[1]), std::atoi(argv[2]));
-    const int port = 20000 + int(std::chrono::steady_clock::now().time_since_epoch().count() % 20000);
-    auto cmd = [&](int r) {
-        std::string c = std::string("\"") + argv[0] + "\" " + std::to_string(r) + " " + std::to_string(port);
+static std::string quote_cmd_bin(const char * bin) {
+#ifdef _WIN32
+    return std::string("\"") + bin + "\"";
+#else
+    std::string out = "'";
+    for (const char * p = bin; *p; ++p) {
+        if (*p == '\'') out += "'\\''";
+        else out += *p;
+    }
+    out += "'";
+    return out;
+#endif
+}
+
+static int run_pair(const char * bin0, const char * bin1, int port) {
+    auto cmd = [&](const char * bin, int r) {
+        std::string c = quote_cmd_bin(bin) + " " + std::to_string(r) + " " + std::to_string(port);
 #ifdef _WIN32
         c = "\"" + c + "\"";  // cmd /c drops one outer pair of quotes
 #endif
         return c;
     };
     int rc[2] = {-1, -1};
-    std::thread r1([&] { rc[1] = std::system(cmd(1).c_str()); });
-    rc[0] = std::system(cmd(0).c_str());
+    std::thread r1([&] { rc[1] = std::system(cmd(bin1, 1).c_str()); });
+    rc[0] = std::system(cmd(bin0, 0).c_str());
     r1.join();
-    std::printf("tp_comm_host: rank 0 %s, rank 1 %s\n", rc[0] ? "FAIL" : "ok", rc[1] ? "FAIL" : "ok");
+    std::printf("tp_comm_host (port %d): rank 0 %s, rank 1 %s\n", port, rc[0] ? "FAIL" : "ok", rc[1] ? "FAIL" : "ok");
     return rc[0] || rc[1] ? 1 : 0;
+}
+
+int main(int argc, char ** argv) {
+    int dev = 0;
+    if (cudaGetDeviceCount(&dev) != cudaSuccess || dev < 1) { std::printf("no CUDA device: skipped\n"); return 77; }
+    const bool mixed = argc == 3 && std::string_view(argv[1]) == "--peer-bin";
+    if (argc == 3 && !mixed) return rank_main(std::atoi(argv[1]), std::atoi(argv[2]));
+    if (argc != 1 && !mixed) {
+        std::fprintf(stderr, "usage: %s [--peer-bin PATH | RANK PORT]\n", argv[0]);
+        return 2;
+    }
+    const int base_port = 20000 + int(std::chrono::steady_clock::now().time_since_epoch().count() % 11000);
+    if (mixed) {
+        if (!std::filesystem::exists(argv[2])) {
+            std::fprintf(stderr, "FAIL: peer binary not found: %s\n", argv[2]);
+            return 1;
+        }
+        // Test mixed-build negotiation in both rank orders (argv[0] as rank 0, then peer as rank 0).
+        const int p0 = tqllm::test_port_from(base_port);
+        const int r_ab = run_pair(argv[0], argv[2], p0);
+        const int p1 = tqllm::test_port_from(p0 + 1);
+        const int r_ba = run_pair(argv[2], argv[0], p1);
+        return r_ab || r_ba ? 1 : 0;
+    }
+    return run_pair(argv[0], argv[0], tqllm::test_port_from(base_port));
 }

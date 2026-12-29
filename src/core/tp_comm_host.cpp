@@ -1,14 +1,17 @@
 #include "tp_comm_internal.hpp"
+#include "tp_comm_rules.hpp"
 #include "ctl_star.hpp"
 #include "platform/sock.hpp"
 
-// TpComm without NCCL (Windows; Linux without libnccl): the ranks pass device data through pinned host memory over TCP.
+// Multi-process TpComm entry point and host-TCP transport: ranks negotiate over CtlStar and use NCCL when all ranks share
+// one NCCL version, else pass device data through pinned host memory over TCP.
 // Each op stays ordered on its CUDA stream and can be captured in a graph: a send copies device -> pinned staging, then a
 // host callback writes the bytes to the peer's data link; a recv's host callback takes the next bytes the link delivered
 // into staging, then a copy moves them to the device. A reader thread per link drains the socket into a queue, so a
 // rank's writes never wait for the other rank to post its recv (group_begin / group_end need no pairing).
 // Layer split moves one hidden state per step (a few KB per column); a prefill chunk tens of MB.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -107,12 +110,8 @@ struct Op {
 
 class HostTransport final : public TpComm::Transport {
 public:
-    HostTransport(int rank, int world, const std::string & peer, int port, const std::string & protocol)
-        : rank_(rank), world_(world) {
-        std::vector<char> blob;
-        std::string tag = std::string(TQLLM_COMMIT) + "/host";
-        if (!protocol.empty()) tag += "/" + protocol;
-        ctl = std::make_unique<CtlStar>(rank, world, peer, port, blob, tag);
+    HostTransport(int rank, int world, const std::string & peer, std::unique_ptr<CtlStar> ctl_in)
+        : rank_(rank), world_(world), ctl(std::move(ctl_in)) {
         // Every rank opens a listener after agreeing on the protocol, then exchanges addresses on the control star.
         struct DataListener {
             sock::fd_t fd = sock::tcp();
@@ -349,6 +348,20 @@ TpComm::TpComm(int rank, int world, const std::string & peer, int port, const st
     if (world < 2 || world > kMaxRanks || rank < 0 || rank >= world)
         throw std::invalid_argument("tp: rank " + std::to_string(rank) + " of " + std::to_string(world) +
                                     " (2 .. " + std::to_string(kMaxRanks) + " ranks)");
-    tr_ = std::make_unique<HostTransport>(rank, world, peer, port, protocol);
+    std::vector<char> blob;
+    std::string tag = std::string(TQLLM_COMMIT) + "/tp";
+    if (!protocol.empty()) tag += "/" + protocol;
+    auto ctl = std::make_unique<CtlStar>(rank, world, peer, port, blob, tag);
+    const int32_t my_nccl = nccl_transport_version();
+    std::vector<int32_t> all_nccl(static_cast<size_t>(world), 0);
+    ctl->all_gather(&my_nccl, all_nccl.data(), sizeof my_nccl);
+    if (choose_tp_transport(all_nccl) == TpTransportChoice::Nccl) {
+        tr_ = make_nccl_transport(rank, world, std::move(ctl));
+        return;
+    }
+    const bool any_nccl = std::any_of(all_nccl.begin(), all_nccl.end(), [](int32_t v) { return v > 0; });
+    if (rank == 0 && any_nccl)
+        std::fprintf(stderr, "tp: using host-TCP transport (ranks do not share one NCCL version)\n");
+    tr_ = std::make_unique<HostTransport>(rank, world, peer, std::move(ctl));
 }
 }  // namespace tqllm
