@@ -23,35 +23,11 @@ The CUDA engine list is `src/backends/cuda/builtin_cuda.cpp`, with `builtin_ds41
 `builtin_qwen35.cpp` beside it. A build for fewer models (`-DTQLLM_MODELS=muse`) leaves the other engines out and says so
 when it is asked for one. In CUDA builds on Linux all tests share one copy of the engine library (`libtqllm-tests.so`).
 
-## Backends and what they share
-
-```mermaid
-flowchart TD
-    M["Model and Engine interface, registry (src/engine)"]
-    M --> CU["CUDA engines (src/models, src/backends/cuda)"]
-    M -.-> AMD["AMD ROCm (src/backends/hip): planned, #688"]
-    M --> OT["Metal, Vulkan and CPU engines (src/backends)"]
-    CU --> KC["CUDA kernels (.cu files beside each part)"]
-    AMD -.-> KA["AMD kernels (src/backends/hip)"]
-    OT --> KO["own shaders and CPU code (src/backends)"]
-    CU --> KV["K/V store, record layouts, sparse-attention rules (src/kv, src/formats/kv)"]
-    AMD -.-> KV
-    CU --> EX["expert plan, caches, RAM tier (src/experts)"]
-    AMD -.-> EX
-    CU --> CO["file readers, weight decoding, drafting and sampling rules (src/core, src/formats/weight, src/spec)"]
-    AMD -.-> CO
-    OT --> CO
-```
-
-Solid lines are main today, dashed lines are planned. A build serves one GPU maker, and CMake picks the files. Which
-CUDA engine uses which part is listed [below](#shared-runtime-parts); some still have [their own K/V
-buffers](#not-shared-yet). The Metal, Vulkan and CPU engines share the file readers, weight decoding and parts of the
-drafting and sampling rules, and keep their own K/V buffers.
-
 ## Kernels
 
 The [kernel map](reference/kernels.html) (open it in a browser) shows where the CUDA kernels live: one overview, and a
-chart with the source files for each part. `tests/test_kernel_map.py` fails when the map names a file that is gone or
+chart with the source files for each part. Its Platforms part shows what CUDA, Metal, Vulkan and the CPU share, and where
+an AMD backend would fit. `tests/test_kernel_map.py` fails when the map names a file that is gone or
 misses a folder with kernels.
 
 ```
