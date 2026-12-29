@@ -16,7 +16,7 @@ namespace tqllm {
 
 enum class KvTier : uint8_t { none, device, host };
 
-// Device and host allocations and copies: CUDA in the engine (make_cuda_kv_memory), a byte budget in tests.
+// Device and host allocations and copies: backend memory in the engine (make_kv_memory), a byte budget in tests.
 // A remap of K/V memory that failed and could not be undone leaves an unmapped hole in an address range every attention
 // kernel reads: the process cannot serve on (the next read faults the GPU, Xid 31), so it stops with the reason.
 [[noreturn]] void kv_lost_mapping(const char * what);
@@ -176,6 +176,6 @@ struct KvStorePolicy {
 const KvStorePolicy * kv_store_policy(const std::string & name);  // throws on unknown names
 std::vector<std::string> kv_store_names();
 void register_kv_store_policy(std::unique_ptr<KvStorePolicy> p);
-std::unique_ptr<KvMemory> make_cuda_kv_memory(void * stream);  // kv_store_cuda.cpp (CUDA builds only)
+std::unique_ptr<KvMemory> make_kv_memory(void * stream);  // GPU backend implementation (CUDA: kv_store_cuda.cpp)
 
 }  // namespace tqllm

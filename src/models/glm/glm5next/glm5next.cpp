@@ -1092,7 +1092,7 @@ private:
         ck(cudaHostAlloc(&h_embed_, size_t(N) * 4 * H_ * sizeof(float), cudaHostAllocDefault));
         int nlat = 0;
         for (auto & Y : L_) if (!Y.recurrent) Y.lat = nlat++;
-        kvmem_ = make_cuda_kv_memory(stream_);
+        kvmem_ = make_kv_memory(stream_);
         const int ns = int(slot_.size());
         lat_pool_ = std::make_unique<KvPool>(*kvmem_, KvGeometry{nlat, size_t(kv_lora_) * sizeof(__half), 0, int64_t(context_)}, ns, 0);
         for (auto & sl : slot_) {

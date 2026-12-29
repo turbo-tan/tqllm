@@ -1021,7 +1021,7 @@ void NemoChonkCuda::allocate_state() {
     // On VMM-capable GPUs with capacity > 16K, reserve full contiguous VA and map 16K initially so
     // short/medium prompts devote the spare VRAM (~5.2 GiB at 400K) to MoE expert banks.
     if (!attn_caches.empty()) {
-        kv_memory = make_cuda_kv_memory(s());
+        kv_memory = make_kv_memory(s());
         const int n_attn = int(attn_caches.size());
         const size_t kv_row_b = size_t(cfg.head_dim) * sizeof(__nv_bfloat16);
         const size_t ik_row_b = size_t(cfg.idx_head_dim) * sizeof(__nv_bfloat16);

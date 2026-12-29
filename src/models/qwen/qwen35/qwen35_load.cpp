@@ -544,7 +544,7 @@ void Qwen35Engine::alloc_seq_state() {
             throw std::runtime_error(std::string("--kv-store ") + kvs->name() + ": the attention kernels read flat KV only so far");
         int attn_layers = 0;  // --split layer: only this rank's attention layers get pool pages
         for (uint32_t l = lr_.lo; l < lr_.hi; ++l) attn_layers += cfg.full[l] ? 1 : 0;
-        kv_mem = make_cuda_kv_memory(stream);
+        kv_mem = make_kv_memory(stream);
         const int64_t host = std::min<int64_t>(std::max(0L, opt.kv_host), context_);
         // staged: the newest positions stay in a device window (>= 2048: a prefill chunk plus a verify block always
         // fit), old ones move to host and are copied back per layer; the single-token step path reads uncompressed

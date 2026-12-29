@@ -166,7 +166,7 @@ struct CudaKvMemory : KvMemory {
 };
 }  // namespace
 
-std::unique_ptr<KvMemory> make_cuda_kv_memory(void * stream) {
+std::unique_ptr<KvMemory> make_kv_memory(void * stream) {
     return std::make_unique<CudaKvMemory>(static_cast<cudaStream_t>(stream));
 }
 

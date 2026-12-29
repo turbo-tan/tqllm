@@ -675,7 +675,7 @@ if(TQLLM_CUDA)
   target_sources(tqllm PRIVATE ${TQLLM_FORMAT_SOURCES})
   target_include_directories(tqllm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/x3)
   target_sources(tqllm PRIVATE
-    src/kv/kv_store_cuda.cpp src/engine/model.cpp src/engine/registry.cpp src/backends/cuda/split_launch.cpp
+    src/core/device_caps_cuda.cpp src/kv/kv_store_cuda.cpp src/engine/model.cpp src/engine/registry.cpp src/backends/cuda/split_launch.cpp
     src/backends/cuda/builtin_cuda.cpp src/backends/cuda/builtin_qwen35.cpp src/backends/cuda/qwen2_engine.cpp
     src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp
     src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp
@@ -1014,7 +1014,7 @@ if(TQLLM_CUDA)
   target_link_libraries(test-gemma4-first-logits PRIVATE tqllm CUDA::cudart)
   add_test(NAME gemma4-first-logits COMMAND test-gemma4-first-logits)
   set_tests_properties(gemma4-first-logits PROPERTIES SKIP_RETURN_CODE 77)
-  add_executable(test-minimax tests/minimax.cu src/models/minimax/m3/minimax.cu src/core/common_kernels.cu src/experts/moe_common.cu)
+  add_executable(test-minimax tests/minimax.cu src/models/minimax/m3/minimax.cu src/core/common_kernels.cu src/core/device_caps_cuda.cpp src/experts/moe_common.cu)
   target_include_directories(test-minimax PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3)
   target_link_libraries(test-minimax PRIVATE CUDA::cudart)
   add_test(NAME minimax COMMAND test-minimax)
@@ -1931,7 +1931,7 @@ if(TQLLM_CUDA)
   target_link_libraries(test-dspine-cuda PRIVATE tqllm CUDA::cudart CUDA::cublas)
   add_test(NAME dspine-cuda COMMAND test-dspine-cuda)
   set_tests_properties(dspine-cuda PROPERTIES SKIP_RETURN_CODE 77)
-  add_executable(test-inkling2-attention tests/inkling2_attention.cu src/models/inkling2/loop/inkling2_attention.cu src/models/inkling2/loop/inkling2_prompt_attn.cu)  # Inkling-2-Mini attention vs a CPU reference
+  add_executable(test-inkling2-attention tests/inkling2_attention.cu src/models/inkling2/loop/inkling2_attention.cu src/models/inkling2/loop/inkling2_prompt_attn.cu src/core/device_caps_cuda.cpp)  # Inkling-2-Mini attention vs a CPU reference
   target_include_directories(test-inkling2-attention PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/inkling2/loop)
   target_compile_options(test-inkling2-attention PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)  # same inputs on every host
   target_link_libraries(test-inkling2-attention PRIVATE CUDA::cudart)
@@ -1944,7 +1944,7 @@ if(TQLLM_CUDA)
     src/models/inkling2/loop/inkling2_attention.cu src/models/inkling2/loop/inkling2_dflash2.cu
     src/core/common_kernels.cu)
   target_include_directories(tqllm-inkling2-test-kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/inkling2/loop ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
-  add_executable(test-inkling2-kernels tests/inkling2_kernels.cu $<TARGET_OBJECTS:tqllm-inkling2-test-kernels>)  # Inkling-2-Mini few-token kernels vs CPU references
+  add_executable(test-inkling2-kernels tests/inkling2_kernels.cu $<TARGET_OBJECTS:tqllm-inkling2-test-kernels> src/core/device_caps_cuda.cpp)  # Inkling-2-Mini few-token kernels vs CPU references
   target_include_directories(test-inkling2-kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/inkling2/loop)
   target_link_libraries(test-inkling2-kernels PRIVATE CUDA::cudart CUDA::cublas)
   add_test(NAME inkling2-kernels COMMAND test-inkling2-kernels)

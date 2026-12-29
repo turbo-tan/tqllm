@@ -31,7 +31,7 @@ int main() {
     st = cudaStreamPerThread;
     int sms = 0;
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
-    auto mem = make_cuda_kv_memory(st);
+    auto mem = make_kv_memory(st);
     if (!mem->granule()) {
         std::printf("kv_host: SKIP (no virtual memory management on this device)\n");
         return 0;
@@ -167,7 +167,7 @@ int main() {
     {  // teardown order of an engine: its stream is destroyed before the pool unmaps (regression: WSL lost the context)
         cudaStream_t s2;
         CK(cudaStreamCreate(&s2));
-        auto m2 = make_cuda_kv_memory(s2);
+        auto m2 = make_kv_memory(s2);
         KvGeometry geo{2, 448, 448, ctx, dev_rows};
         auto pool = std::make_unique<KvPool>(*m2, geo, 1, 0);
         auto st2 = kv_store_policy("flat")->make(*pool, ctx);

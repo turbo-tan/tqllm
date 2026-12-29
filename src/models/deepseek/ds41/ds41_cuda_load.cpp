@@ -1507,7 +1507,7 @@ void Ds41Cuda::allocate_state() {
     const int H = cfg.hidden, hc = cfg.hc_mult, D = cfg.head_dim, heads = cfg.n_heads;
     const int index_d = cfg.indexer_head_dim, index_h = cfg.indexer_heads;
     const int F = cfg.ff_exp, Fsh = F * cfg.n_expert_shared, assign = chunk * cfg.n_experts_used;
-    kv_memory = make_cuda_kv_memory(s());
+    kv_memory = make_kv_memory(s());
     swa.init(*kv_memory, hi - lo, ring_rows, swa_row_bytes);
     // Allocated here, not on first use: every rank of a split must agree on which rewinds are possible.
     // Also allocate when YOCO prefill can prune SWA rows even if the ring itself never wraps (`ring_rows == capacity`).

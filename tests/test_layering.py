@@ -94,6 +94,20 @@ class Layering(unittest.TestCase):
         self.assertFalse(stale, "allowlist entries that no longer apply (delete them from tests/layering_allowlist.txt):\n" +
                          "\n".join("  %s -> %s" % p for p in stale))
 
+    def test_no_amd_code_in_shared_folders(self):
+        """AMD HIP code lives in src/backends/hip/ only: a shared file never asks which GPU maker it is built for."""
+        amd = re.compile(
+            r"\b(?:hip[A-Z_]\w*|hipblas\w*|rocblas\w*|hiprtc\w*|rccl\w*|__HIP\w*|__AMDGCN__|__builtin_amdgcn_\w+|"
+            r"TQLLM_(?:WITH_|HAS_)?HIP\w*|HIP_\w+|ROCM_\w+|ROCBLAS_\w+)|(?<![/\w])hip[/\\]\w+"
+        )
+        hits = [
+            f for f in repo_files(REPO)
+            if f.startswith(("src/", "include/")) and not f.startswith("src/backends/hip/") and (
+                f.endswith(".hip") or (f.endswith(SRC_EXT) and amd.search((REPO / f).read_text(errors="replace")))
+            )
+        ]
+        self.assertEqual(hits, [], "HIP symbols or files outside src/backends/hip/:\n  " + "\n  ".join(hits))
+
 
 class UniqueHeaders(unittest.TestCase):
     def test_header_names_unique(self):
