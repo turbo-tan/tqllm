@@ -6,6 +6,7 @@
 #include "hip_caps_rules.hpp"
 #include "hip_device.cuh"
 #include "kv_store.hpp"
+#include "os_file.hpp"
 #include "registry.hpp"
 
 #include <cuda_runtime.h>
@@ -17,7 +18,10 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -256,17 +260,64 @@ void test_hipblas_sgemm(hipStream_t stream) {
     check(vals_ok, "hipBLAS SGEMM matches CPU reference");
 }
 
+void write_minimal_arch_gguf(const std::filesystem::path & path, const std::string & arch) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    const char magic[4] = {'G', 'G', 'U', 'F'};
+    const uint32_t ver = 3u;
+    const uint64_t n_tensors = 0ull, n_kv = 1ull;
+    const std::string key = "general.architecture";
+    const uint64_t klen = key.size(), vlen = arch.size();
+    const uint32_t ktype = 8u;  // GGUF_TYPE_STRING
+    f.write(magic, 4);
+    f.write(reinterpret_cast<const char *>(&ver), sizeof ver);
+    f.write(reinterpret_cast<const char *>(&n_tensors), sizeof n_tensors);
+    f.write(reinterpret_cast<const char *>(&n_kv), sizeof n_kv);
+    f.write(reinterpret_cast<const char *>(&klen), sizeof klen);
+    f.write(key.data(), std::streamsize(key.size()));
+    f.write(reinterpret_cast<const char *>(&ktype), sizeof ktype);
+    f.write(reinterpret_cast<const char *>(&vlen), sizeof vlen);
+    f.write(arch.data(), std::streamsize(arch.size()));
+}
+
 void test_builtin_refusal() {
-    const tqllm::EngineEntry * ent = tqllm::find_engine("unported_model.gguf");
-    bool refused = false;
-    if (ent && ent->make) {
+    auto refuses_hip = [](const std::string & path) {
+        const tqllm::EngineEntry * ent = tqllm::find_engine(path);
+        if (!ent || !ent->make || ent->name != "unported-hip") return false;
         try {
-            (void) ent->make("unported_model.gguf", "", 1024, 1, tqllm::EngineOptions{});
+            (void) ent->make(path, "", 1024, 1, tqllm::EngineOptions{});
         } catch (const std::invalid_argument & ex) {
-            refused = std::strstr(ex.what(), "HIP backend") != nullptr;
+            return std::strstr(ex.what(), "HIP backend") != nullptr;
         }
+        return false;
+    };
+    check(refuses_hip("unported_model.tqfn"), "builtin_hip refuses unported .tqfn models cleanly");
+
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("tqllm_hip_dev_reg_" + std::to_string(tqllm::os::process_id()));
+    struct DirCleanup {
+        std::filesystem::path p;
+        ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+    } cleanup{dir};
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+
+    const auto qwen_gguf = dir / "unported_qwen3.gguf";
+    write_minimal_arch_gguf(qwen_gguf, "qwen3");
+    check(refuses_hip(qwen_gguf.string()), "builtin_hip refuses unported .gguf models cleanly");
+
+    const auto ds41_gguf = dir / "synth_ds41.gguf";
+    write_minimal_arch_gguf(ds41_gguf, "deepseek41");
+    const tqllm::EngineEntry * ds_ent = tqllm::find_engine(ds41_gguf.string());
+    check(ds_ent && ds_ent->name == "deepseek41",
+          "builtin_hip matches deepseek41 .gguf in engine registry");
+
+    bool missing_threw = false;
+    try {
+        (void) tqllm::find_engine((dir / "does_not_exist.gguf").string());
+    } catch (const std::runtime_error &) {
+        missing_threw = true;
     }
-    check(refused, "builtin_hip refuses unported models cleanly");
+    check(missing_threw, "find_engine reports missing .gguf cleanly");
 }
 
 void test_shim_ptds_and_peer(hipStream_t stream, int dev) {

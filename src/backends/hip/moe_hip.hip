@@ -1,5 +1,6 @@
-// Native AMD ROCm/HIP wave32 MoE routing & scatter-copy kernels for MixedExpertCache + NemoChonk.
+// Native AMD ROCm/HIP wave32 MoE routing, scatter-copy, and CPU-pool mailbox kernels.
 #include "hip_device.cuh"
+#include "moe_cpu_link.hpp"
 #include "moe_kernels.cuh"
 #include "quant_kernels.cuh"
 
@@ -111,6 +112,116 @@ __global__ void moe_group_slots_k(const int * __restrict__ slots, int count, int
     if (pos < cap) groups[int64_t(e) * int64_t(cap) + pos] = int(a);
 }
 
+__global__ void cpu_post_k(const int * ids, int n, int k, int kv, const int * cpu_slot, int layer, const __half * x, int h,
+                           tqllm::MoeCpuReq * req, __half * xmap, unsigned * job, unsigned * want, int * asg, int * cnt,
+                           tqllm_cuda::MoeResLink res) {
+    __shared__ int c;
+    if (threadIdx.x == 0) {
+        int m = 0, r = 0;
+        for (int a = 0; a < n * k; ++a) {
+            const int e = ids[a];
+            if (res.log) res.log[a] = e;
+            int s = e >= 0 ? cpu_slot[e] : -1;
+            if (s >= 0 && res.remap && res.remap[res.cold_slot[e]] >= 0) { s = -1; ++r; }
+            if (s < 0 || m >= tqllm::MoeCpuReq::kMaxAssign) continue;
+            const int t = a / k, o = t * kv + (a % k);
+            req->asg[m] = o;
+            req->expert[m] = s;
+            req->token[m] = t;
+            asg[m] = o;
+            ++m;
+        }
+        if (res.stats) {
+            res.stats[0] += 1ull;
+            res.stats[1] += static_cast<unsigned long long>(m);
+            res.stats[2] += static_cast<unsigned long long>(r);
+            res.stats[3] += static_cast<unsigned long long>(n * k);
+        }
+        c = m;
+        *cnt = m;
+        if (m) {
+            req->n = n;
+            req->count = m;
+            req->layer = layer;
+        }
+    }
+    __syncthreads();
+    if (c == 0) {
+        if (threadIdx.x == 0) *want = 0u;
+        return;
+    }
+    const uint4 * src = reinterpret_cast<const uint4 *>(x);
+    uint4 * dst = reinterpret_cast<uint4 *>(xmap);
+    const int64_t n16 = int64_t(n) * int64_t(h) / 8;
+    for (int64_t i = int64_t(threadIdx.x); i < n16; i += int64_t(blockDim.x)) dst[i] = src[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned s = *job + 1u;
+        if (s == 0u) s = 1u;  // avoid colliding with want == 0 ("no job") sentinel after wraparound
+        *job = s;
+        *want = s;
+        __hip_atomic_store(const_cast<uint32_t *>(&req->seq), s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+__global__ void cpu_wait_k(const unsigned * want, const unsigned * done, const __nv_bfloat16 * rows, const int * asg,
+                           const int * cnt, __nv_bfloat16 * out, int h, uint64_t timeout_ticks) {
+    const unsigned w = *want;
+    if (!w) return;
+    if (threadIdx.x == 0) {
+        const uint64_t t0 = static_cast<uint64_t>(wall_clock64());
+        while (int(__hip_atomic_load(const_cast<unsigned *>(done), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - w) < 0) {
+            __builtin_amdgcn_s_sleep(2);
+            if (static_cast<uint64_t>(wall_clock64()) - t0 > timeout_ticks) __builtin_trap();
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    const int c = *cnt;
+    const int64_t n8 = int64_t(h) / 4;  // 64-bit system-scoped loads bypass GPU caches for CPU-written mapped host rows
+    for (int r = int(blockIdx.x); r < c; r += int(gridDim.x)) {
+        const size_t row_off = size_t(asg[r]) * size_t(h);
+        const uint64_t * s = reinterpret_cast<const uint64_t *>(rows + row_off);
+        uint64_t * d = reinterpret_cast<uint64_t *>(out + row_off);
+        for (int64_t i = int64_t(threadIdx.x); i < n8; i += int64_t(blockDim.x)) {
+            d[i] = __hip_atomic_load(const_cast<uint64_t *>(s + i), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+uint64_t cpu_wait_timeout_ticks(cudaStream_t stream) {
+    constexpr uint64_t kDefaultTicks = 2000000000ull;  // 20 s at 100 MHz default RDNA3/RDNA4 wall clock
+    // Surface any pending runtime error before issuing queries that could overwrite ROCm's saved error.
+    tqllm_hip::check_launch("moe_cpu_wait");
+    int dev = -1;
+    if (stream && stream != hipStreamPerThread && stream != hipStreamLegacy) {
+        hipDevice_t sdev = -1;
+        const hipError_t de = hipStreamGetDevice(stream, &sdev);
+        if (de != hipSuccess) {
+            (void) hipGetLastError();
+            throw std::runtime_error(std::string("moe_cpu_wait: hipStreamGetDevice: ") + hipGetErrorString(de));
+        }
+        dev = static_cast<int>(sdev);
+    } else {
+        const hipError_t de = hipGetDevice(&dev);
+        if (de != hipSuccess) {
+            (void) hipGetLastError();
+            throw std::runtime_error(std::string("moe_cpu_wait: hipGetDevice: ") + hipGetErrorString(de));
+        }
+    }
+    int khz = 0;
+    const hipError_t ae = hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev);
+    if (ae == hipSuccess && khz > 0) return static_cast<uint64_t>(khz) * 20000ull;  // 20 s wall-clock timeout
+    if (ae == hipSuccess) return kDefaultTicks;
+    if (ae == hipErrorInvalidValue || ae == hipErrorNotSupported) {
+        (void) hipGetLastError();
+        return kDefaultTicks;
+    }
+    (void) hipGetLastError();
+    throw std::runtime_error(std::string("moe_cpu_wait: hipDeviceGetAttribute: ") + hipGetErrorString(ae));
+}
+
 }  // namespace
 
 namespace tqllm_cuda {
@@ -160,6 +271,32 @@ void moe_group_slots(const int * slots, int count, int experts, int cap, int * c
     const unsigned grid = unsigned((int64_t(count) + 255) / 256);
     moe_group_slots_k<<<grid, 256, 0, stream>>>(slots, count, experts, cap, counts, groups);
     tqllm_hip::check_launch("moe_group_slots");
+}
+
+void moe_cpu_post(const int * ids, int n, int k, int kv, const int * cpu_slot, int layer, const __half * x, int hidden,
+                  MoeCpuLink link, cudaStream_t stream, MoeResLink res) {
+    if (!ids || !cpu_slot || !x || !link.req || !link.x || !link.job || !link.want || !link.asg || !link.count ||
+        n <= 0 || n > tqllm::MoeCpuReq::kMaxTokens || k <= 0 || kv < k || hidden <= 0 || (hidden % 8) != 0 ||
+        int64_t(n - 1) * int64_t(kv) + int64_t(k) > tqllm::MoeCpuReq::kMaxAssign)
+        throw std::invalid_argument("moe_cpu_post: invalid shape or pointer");
+    if (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(link.x)) & 15u) != 0u)
+        throw std::invalid_argument("moe_cpu_post: x and link.x must be 16-byte aligned");
+    if (res.remap && !res.cold_slot)
+        throw std::invalid_argument("moe_cpu_post: a resident table needs the cold slots");
+    cpu_post_k<<<1, 256, 0, stream>>>(ids, n, k, kv, cpu_slot, layer, x, hidden,
+                                      static_cast<tqllm::MoeCpuReq *>(link.req), link.x,
+                                      link.job, link.want, link.asg, link.count, res);
+    tqllm_hip::check_launch("moe_cpu_post");
+}
+
+void moe_cpu_wait(MoeCpuLink link, __nv_bfloat16 * out, int hidden, cudaStream_t stream) {
+    if (!link.out || !link.done || !link.want || !link.asg || !link.count || !out || hidden <= 0 || (hidden % 8) != 0)
+        throw std::invalid_argument("moe_cpu_wait: invalid pointer or shape");
+    if (((reinterpret_cast<uintptr_t>(link.out) | reinterpret_cast<uintptr_t>(out)) & 7u) != 0u)
+        throw std::invalid_argument("moe_cpu_wait: link.out and out must be 8-byte aligned");
+    const uint64_t timeout_ticks = cpu_wait_timeout_ticks(stream);
+    cpu_wait_k<<<8, 256, 0, stream>>>(link.want, link.done, link.out, link.asg, link.count, out, hidden, timeout_ticks);
+    tqllm_hip::check_launch("moe_cpu_wait");
 }
 
 }  // namespace tqllm_cuda

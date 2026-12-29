@@ -116,6 +116,36 @@ set(CMAKE_HIP_STANDARD 20)
 set(CMAKE_HIP_STANDARD_REQUIRED ON)
 enable_language(HIP)
 
+# Guard against an LLVM 21 AMDGPUAttributorPass (AAPotentialValues) miscompilation that can fold single-store
+# workgroup-shared (addrspace(3)) scalar loads across __syncthreads() to the thread-local register (observed in
+# ds41_attn.cu::k_idx_topk on both gfx1100 and gfx1201; also protects moe_hip.hip::cpu_post_k and future kernels).
+# Pass -nogpuinc -nogpulib so the probe does not depend on default ROCm install paths, and fail closed on Clang >= 21.
+list(GET CMAKE_HIP_ARCHITECTURES 0 _tq_hip_probe_arch)
+set(_tq_hip_probe_src "${CMAKE_CURRENT_BINARY_DIR}/tqllm_hip_flag_probe.hip")
+set(_tq_hip_probe_out "${CMAKE_CURRENT_BINARY_DIR}/tqllm_hip_flag_probe.ll")
+file(WRITE "${_tq_hip_probe_src}" "__attribute__((global)) void _tq_probe_noop() {}\n")
+execute_process(
+  COMMAND "${CMAKE_HIP_COMPILER}" -x hip --cuda-device-only "--offload-arch=${_tq_hip_probe_arch}"
+          -nogpuinc -nogpulib -O3 -mllvm -attributor-max-potential-values-iterations=0
+          -S -emit-llvm "${_tq_hip_probe_src}" -o "${_tq_hip_probe_out}"
+  RESULT_VARIABLE _tq_hip_attr_flag_rc
+  OUTPUT_VARIABLE _tq_hip_attr_flag_out
+  ERROR_VARIABLE _tq_hip_attr_flag_err
+)
+file(REMOVE "${_tq_hip_probe_src}" "${_tq_hip_probe_out}")
+if(_tq_hip_attr_flag_rc EQUAL 0)
+  add_compile_options("$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -attributor-max-potential-values-iterations=0>")
+  message(STATUS "TQLLM_HIP: enabled -mllvm -attributor-max-potential-values-iterations=0 (AMDGPUAttributorPass LDS guard)")
+elseif(CMAKE_HIP_COMPILER_ID STREQUAL "Clang" AND CMAKE_HIP_COMPILER_VERSION VERSION_GREATER_EQUAL "21.0")
+  message(FATAL_ERROR
+    "TQLLM_HIP: ${CMAKE_HIP_COMPILER_ID} ${CMAKE_HIP_COMPILER_VERSION} requires "
+    "-mllvm -attributor-max-potential-values-iterations=0 to avoid LLVM 21 AMDGPUAttributorPass LDS miscompilation, "
+    "but the compiler probe failed (rc=${_tq_hip_attr_flag_rc}):\n${_tq_hip_attr_flag_err}${_tq_hip_attr_flag_out}")
+else()
+  message(STATUS "TQLLM_HIP: -mllvm -attributor-max-potential-values-iterations=0 not supported by "
+                 "${CMAKE_HIP_COMPILER_ID} ${CMAKE_HIP_COMPILER_VERSION}; skipping LLVM 21 attributor guard")
+endif()
+
 find_package(hip REQUIRED)
 find_package(hipblas REQUIRED)
 
@@ -130,6 +160,11 @@ set(TQLLM_HIP_CU_SOURCES
   src/models/mistral/nemochonk/nemochonk_kernels.cu
   src/models/mistral/nemochonk/nemochonk_gdp.cu
   src/models/mistral/nemochonk/nemochonk_attn.cu
+  src/models/deepseek/ds41/ds41_kernels.cu
+  src/models/deepseek/ds41/ds41_attn.cu
+  src/models/deepseek/ds41/ds41_attn_mqa.cu
+  src/models/deepseek/ds41/ds41_dspark_attn.cu
+  src/models/deepseek/ds41/ds41_dspark_kernels.cu
 )
 set_source_files_properties(${TQLLM_HIP_CU_SOURCES} PROPERTIES LANGUAGE HIP)
 # Preserve explicit __fadd_rn/__fmul_rn separate rounding in FITQ 2.0 kernels (matching CUDA & cpu_fitq2 -ffp-contract=off).
@@ -148,6 +183,7 @@ set(TQLLM_HIP_SOURCES
   src/core/tp_comm_host.cpp
   src/core/tp_comm_inproc.cpp
   src/backends/cuda/split_launch.cpp
+  src/backends/cuda/builtin_ds41.cpp
   src/backends/cuda/builtin_nemochonk.cpp
   src/formats/weight/dequant.cpp
   src/formats/weight/tqsense.cpp
@@ -171,6 +207,14 @@ set(TQLLM_HIP_SOURCES
   src/models/mistral/nemochonk/nemochonk_cuda_graph.cpp
   src/models/mistral/nemochonk/nemochonk_cuda_moe.cpp
   src/models/mistral/nemochonk/nemochonk_cuda_prefill.cpp
+  src/models/deepseek/ds41/ds41_route_trace.cpp
+  src/models/deepseek/ds41/ds41_cuda.cpp
+  src/models/deepseek/ds41/ds41_cuda_load.cpp
+  src/models/deepseek/ds41/ds41_cuda_forward.cpp
+  src/models/deepseek/ds41/ds41_cuda_prefill.cpp
+  src/models/deepseek/ds41/ds41_cuda_prefill_moe.cpp
+  src/models/deepseek/ds41/ds41_cuda_super_prefill.cpp
+  src/models/deepseek/ds41/ds41_dspark.cpp
   ${TQLLM_HIP_CU_SOURCES}
   $<TARGET_OBJECTS:tqllm-gguf-mapped-host>
   $<TARGET_OBJECTS:tqllm-cpu-x3-host>
@@ -187,6 +231,7 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/fitq2_dense_hi_hip.hip
   ${TQ_HIP_SRC}/fitq2_experts_hip.hip
   ${TQ_HIP_SRC}/moe_hip.hip
+  ${TQ_HIP_SRC}/ds41_stubs_hip.cpp
   ${TQ_HIP_SRC}/nemochonk_stubs_hip.cpp
   ${TQ_HIP_SRC}/builtin_hip.cpp
 )
@@ -199,7 +244,11 @@ target_include_directories(tqllm BEFORE PRIVATE ${TQ_HIP_SHIM})
 target_include_directories(tqllm PRIVATE ${TQ_HIP_SRC} ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(tqllm PUBLIC hip::host roc::hipblas Threads::Threads)
 target_compile_definitions(tqllm PUBLIC TQLLM_WITH_HIP=1 HIP_API_PER_THREAD_DEFAULT_STREAM=1)
+# tqllm is declared in CMakeLists.txt before include(cmake/hip.cmake), so add_compile_options() above does not reach it.
 target_compile_options(tqllm PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-fgpu-default-stream=per-thread>)
+if(_tq_hip_attr_flag_rc EQUAL 0)
+  target_compile_options(tqllm PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -attributor-max-potential-values-iterations=0>")
+endif()
 
 # OpenAI-compatible server over the HIP backend (CUDA-only parts in tools/tqserve.cpp stay under TQLLM_WITH_CUDA).
 add_executable(tqserve tools/tqserve.cpp)
@@ -257,6 +306,12 @@ if(BUILD_TESTING)
   target_link_libraries(test-fitq2-hip PRIVATE tqllm-nemochonk-host tqllm)
   add_test(NAME fitq2-hip COMMAND test-fitq2-hip)
 
-  list(APPEND TQLLM_BACKEND_GPU_TESTS kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device nemochonk-hip fitq2-hip)
+  add_executable(test-ds41-hip tests/ds41_hip.cpp)
+  target_include_directories(test-ds41-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_include_directories(test-ds41-hip PRIVATE ${TQ_HIP_SRC})
+  target_link_libraries(test-ds41-hip PRIVATE tqllm-ds41-host tqllm)
+  add_test(NAME ds41-hip COMMAND test-ds41-hip)
+
+  list(APPEND TQLLM_BACKEND_GPU_TESTS kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device nemochonk-hip fitq2-hip ds41-hip)
   set_tests_properties(${TQLLM_BACKEND_GPU_TESTS} PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
 endif()

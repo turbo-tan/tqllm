@@ -70,16 +70,32 @@ bool Int8Gemm::default_on() { return false; }
 Int8Gemm::~Int8Gemm() = default;
 void Int8Gemm::init(size_t, size_t, int, int, int8_t *, void *, size_t) { hip_unsupported("Int8Gemm::init"); }
 void Int8Gemm::quant_x(const __half *, int, int, int, cudaStream_t, const float *) { hip_unsupported("Int8Gemm::quant_x"); }
+void Int8Gemm::quant_x_f32(const float *, int, int, int, cudaStream_t) { hip_unsupported("Int8Gemm::quant_x_f32"); }
 void Int8Gemm::gemm_prequant_ext(const int8_t *, const int8_t *, int, int, int, int32_t *, int, cudaStream_t) {
     hip_unsupported("Int8Gemm::gemm_prequant_ext");
 }
+void Int8Gemm::gemm_prequant_batched(const int8_t *, int64_t, const int8_t *, int64_t,
+                                     int, int, int, int32_t *, int, int64_t, int, cudaStream_t) {
+    hip_unsupported("Int8Gemm::gemm_prequant_batched");
+}
 void int8_quant_rows(const __half *, int, int, int, int8_t *, float *, cudaStream_t) { hip_unsupported("int8_quant_rows"); }
+void int8_quant_grouped_rows(const __half *, int, int, int, int8_t *, float *, cudaStream_t) {
+    hip_unsupported("int8_quant_grouped_rows");
+}
 void int8_i32_to_f32_scaled(const int32_t *, float *, int, int, const float *, const float *, cudaStream_t) {
     hip_unsupported("int8_i32_to_f32_scaled");
 }
 void int8_i32_to_f32_scaled_split(const int32_t *, const Int8SplitDesc &, int, int, const float *, const float *,
                                   cudaStream_t) {
     hip_unsupported("int8_i32_to_f32_scaled_split");
+}
+void int8_i32_grouped_to_f32_scaled(const int32_t *, float *, int, int, int,
+                                    const float *, const float *, cudaStream_t) {
+    hip_unsupported("int8_i32_grouped_to_f32_scaled");
+}
+void int8_i32_grouped_to_i8_scaled(const int32_t *, int8_t *, float *, int, int, int,
+                                   const float *, const float *, cudaStream_t) {
+    hip_unsupported("int8_i32_grouped_to_i8_scaled");
 }
 
 bool Fp8Gemm::supported() { return false; }
@@ -113,6 +129,13 @@ bool mmq_expert_gemm(int, const uint8_t *, const void *, bool, int, int, const i
                      const __nv_bfloat16 *, __half *, int, float) {
     return false;
 }
+void mmq_build_resident_pass(const int *, int, const int *, int, int, int *, int *, cudaStream_t) {
+    hip_unsupported("mmq_build_resident_pass");
+}
+void acquire_tiled_experts(bool) {}
+void release_tiled_experts(bool) noexcept {}
+void acquire_expert_mt(int, int) {}
+void release_expert_mt(int, int) noexcept {}
 
 int dense_tiled_block_bytes(int) { return 0; }
 int tiled_block_bytes(int) { return 0; }
