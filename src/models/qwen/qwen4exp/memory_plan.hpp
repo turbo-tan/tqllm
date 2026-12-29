@@ -940,10 +940,12 @@ inline int effective_kv_host_keep(const MemRun & r) {
 // 4096 tokens failed "out of memory" with ~90 MB free), 256 MB for several (their keep already holds a measured state per
 // extra sequence; 11-03 np 2 chat decode kept 1.05-1.15 GB free; np 8 at 8K per slot keeps 145 slots / layer).
 inline ContextKeep context_keep(const MemShape & s, const MemRun & r) {
-    const int keep = effective_kv_host_keep(r);
+    const size_t keep = size_t(std::max(0, effective_kv_host_keep(r)));
     const size_t kv_row = s.kv_pos_bytes ? s.kv_pos_bytes : size_t(2) * size_t(s.kv_heads) * size_t(s.head_dim) * 2;  // K + V per position
-    const size_t moved = r.kv_host && r.context > 2 * keep
-        ? size_t(s.attention_layers) * size_t(r.context - 2 * keep) * kv_row : 0;
+    const size_t twice_keep = tqllm::prefill_mul_sat(size_t(2), keep);
+    const size_t ctx = size_t(std::max(0, r.context));
+    const size_t moved = r.kv_host && ctx > twice_keep
+        ? tqllm::prefill_mul_sat(size_t(std::max(0, s.attention_layers)) * (ctx - twice_keep), kv_row) : 0;
     const size_t full = tqllm::prefill_context_bytes(r.context, 16, s.attention_layers, s.kv_heads, s.head_dim, s.index_dim, 4, 2048, s.kv_pos_bytes);
     const size_t multi_reserve = r.kv_unified ? size_t(256) : (r.context > 65536 ? size_t(2048) : size_t(256));
     return {full > moved ? full - moved : 0, (r.sequences > 1 ? multi_reserve : size_t(1024)) * kMiB};
@@ -1146,6 +1148,84 @@ inline size_t auto_plan_keep_bytes(const MemRun & r, size_t state_estimate, size
     size_t keep = auto_keep_bytes(r.sequences, measured_keep_state, reserve);
     if (r.kv_unified && r.sequences > 1) keep += state_estimate;
     return keep + r.pool_headroom + extra;
+}
+
+// Compute per-slot kv_host_keep from the post-bank memory plan when every trunk expert bank fits on the device.
+// Partial-bank loads (slots < s.experts) keep the baseline window so expert slots keep all surplus VRAM.
+// Full-bank loads size the peak resident device K/V window (kv_device_rows: 2 * keep * world + kPrefillChunkMax per
+// slot) from free VRAM left after the memory plan's runtime reserve, per-slot fixed non-KV state, QSA indexer/scratch
+// state, shared host-KV gather buffers, pending MTP bank bytes, and one VMM page of rounding per K/V plane.
+// Explicit MemRun::kv_host_keep >= 0 or TQFN_KV_HOST_KEEP env override always wins.
+inline int plan_kv_host_keep(const MemShape & s, const MemRun & r, size_t free_after_banks, int slots,
+                             size_t seq_fixed = 0, int mtp_attn_layers = 0, size_t mtp_unbuilt_bytes = 0,
+                             int kv_cards = 1, const char * env = nullptr) {
+    const int base_default = r.kv_host_keep >= 0
+        ? r.kv_host_keep
+        : default_kv_host_keep(r.small_card, nullptr, s.kv_pos_bytes);
+    int planned = base_default;
+    if (r.kv_host_keep < 0 && r.kv_host && r.context > 0 && s.attention_layers > 0 &&
+        s.experts > 0 && slots >= s.experts) {
+        const size_t nseq = std::max<size_t>(1, r.sequences);
+        const size_t world = size_t(std::max(1, kv_cards));
+        const size_t bf16_row = size_t(2) * size_t(std::max(0, s.kv_heads)) * size_t(std::max(0, s.head_dim)) * 2;
+        const size_t trunk_row = s.kv_pos_bytes ? s.kv_pos_bytes : bf16_row;
+        const size_t mtp_layers = size_t(std::max(0, mtp_attn_layers));
+        const size_t row_all = tqllm::prefill_add_sat(
+            tqllm::prefill_mul_sat(size_t(s.attention_layers), trunk_row),
+            tqllm::prefill_mul_sat(mtp_layers, bf16_row));
+        if (row_all > 0) {
+            const size_t ck_reserve = context_keep(s, r).reserve;
+            const size_t auto_floor = auto_plan_keep_bytes(r, 0, 0, ck_reserve);
+            const size_t reserve_bytes = std::max(ck_reserve, auto_floor);
+            const size_t seq_fixed_total = tqllm::prefill_mul_sat(nseq, seq_fixed);
+
+            const auto non_kv_for = [&](int ctx_tokens) {
+                const size_t full = tqllm::prefill_context_bytes(
+                    ctx_tokens, 16, s.attention_layers, s.kv_heads, s.head_dim, s.index_dim, 4, 2048, s.kv_pos_bytes);
+                const size_t kv = tqllm::prefill_mul_sat(
+                    tqllm::prefill_mul_sat(size_t(s.attention_layers), size_t(std::max(0, ctx_tokens))), trunk_row);
+                const size_t trunk_idx = full > kv ? full - kv : 0;
+                const size_t mtp_idx = tqllm::prefill_mul_sat(
+                    mtp_layers, tqllm::prefill_index_bytes(ctx_tokens, s.index_dim, 4, 0, 1));
+                return tqllm::prefill_add_sat(trunk_idx, mtp_idx);
+            };
+            const size_t non_kv_one = non_kv_for(r.context);
+            const int split_ctx = std::max(1, int(size_t(r.context) / nseq));
+            const size_t non_kv_attn = r.kv_unified
+                ? std::max(non_kv_one, tqllm::prefill_mul_sat(nseq, non_kv_for(split_ctx)))
+                : tqllm::prefill_mul_sat(nseq, non_kv_one);
+
+            const int max_cells = qsa_host_gather_max_cells(r.context, r.context);
+            const int dec_rows = qsa_gather_rows(kQsaGatherDecodeQueries);
+            size_t gather_bytes = qsa_gather_plan_bytes(
+                s.attention_layers, trunk_row, kQsaGatherCacheRows, max_cells, kQsaGatherDecodeQueries);
+            if (mtp_layers > 0 && bf16_row > 0) {
+                const size_t mtp_gather = qsa_gather_alloc_bytes(
+                    bf16_row, kQsaGatherCacheRows, dec_rows, false, kQsaGatherDecodeQueries, max_cells);
+                gather_bytes = tqllm::prefill_add_sat(gather_bytes, mtp_gather);
+            }
+
+            const size_t kv_planes = tqllm::prefill_mul_sat(nseq, 2 * (size_t(s.attention_layers) + mtp_layers));
+            const size_t vmm_round_bytes = tqllm::prefill_mul_sat(kv_planes, kKvPageBytes);
+
+            size_t overhead = tqllm::prefill_add_sat(reserve_bytes, seq_fixed_total);
+            overhead = tqllm::prefill_add_sat(overhead, non_kv_attn);
+            overhead = tqllm::prefill_add_sat(overhead, gather_bytes);
+            overhead = tqllm::prefill_add_sat(overhead, vmm_round_bytes);
+            overhead = tqllm::prefill_add_sat(overhead, mtp_unbuilt_bytes);
+
+            if (free_after_banks > overhead) {
+                const size_t surplus = free_after_banks - overhead;
+                const size_t per_slot_rows = (surplus / nseq) / row_all;
+                const size_t decode_rows = per_slot_rows > size_t(kPrefillChunkMax)
+                    ? per_slot_rows - size_t(kPrefillChunkMax) : 0;
+                const size_t cand = decode_rows / (2 * world);
+                const size_t capped = std::min<size_t>(cand, size_t(INT_MAX / 4));
+                if (capped > size_t(planned)) planned = int(capped);
+            }
+        }
+    }
+    return int(tqllm::parse_env_int(env, planned, 0, INT_MAX));
 }
 
 // The fewest slots a bank may shrink to with `sequences` running: the experts of the largest verify step batch_drafts allows

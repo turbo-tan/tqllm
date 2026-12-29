@@ -1839,7 +1839,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         // and then only the pages that chunk needs (#538): a request the device holds keeps every row there and reads none
         // over PCIe (#241, 54.9 -> 44 s at 119K on a 16 GB card). Without a measured share (several sequences): the plan's rows.
         const int next_end = e < P ? chunk_end(e, step_rows) : P;
-        if (host_res && kv_host && e > int(2 * kv_keep) && e < P &&
+        if (host_res && kv_host && size_t(e) > 2 * kv_keep && e < P &&
             size_t(next_end) > kv_init_device_rows(*f_.cp, size_t(S().model_->kv_capacity), kv_keep)) {
             const bool had_any_host = std::any_of(S().model_->att.begin(), S().model_->att.end(),
                 [](const auto & a) { return a.k && a.k->vmm && (a.k->any_host() || a.v->any_host()); });

@@ -306,7 +306,10 @@ inline int fn_kv_host_keep(const Checkpoint & cp) {
     const auto & kf = kv_fmt(&cp);
     const size_t kv_pos = kf.key_bytes(1, cp.attention_kvheads, cp.attention_dim) +
                           kf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
-    return tqllm::flashnext::default_kv_host_keep(cp.run.small_card, tqllm::env_string("TQFN_KV_HOST_KEEP").c_str(), kv_pos);
+    const int base = cp.run.kv_host_keep >= 0
+        ? cp.run.kv_host_keep
+        : tqllm::flashnext::default_kv_host_keep(cp.run.small_card, nullptr, kv_pos);
+    return int(tqllm::parse_env_int(tqllm::env_string("TQFN_KV_HOST_KEEP").c_str(), base, 0, INT_MAX));
 }
 // The device rows of a K/V buffer of `cap` rows: the running prompt's planned rows (rt.kv_plan_rows) when set, never
 // below the decode share kv_device_rows; at most the buffer. Every KvBuf site (attention_core, the batched attention,

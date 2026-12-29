@@ -222,7 +222,8 @@ blocks plus the recent keys (`src/formats/kv/`: block scores and radix top-k in 
 model code: a model gives it a shape and its indexer weights; selected attention in `kv_qsa.cu`, the grouped prefill path
 in `kv_qsa_grp.cu`). The K/V format is BF16 or the quantized `qsa-q8` / `qsa-q8q4`, which the loader picks
 by itself for long contexts (`pick_auto_kv`); the MTP block keeps BF16 K/V. Old K/V pages move to host memory after a
-long prompt (`kv_host_keep`: 16384 positions kept on small cards, 32768 otherwise). On Metal the QSA kernels are
+long prompt (`kv_host_keep`: sized from post-bank free memory when every expert fits, else 16384 positions on small
+cards, 32768 / 65536 otherwise). On Metal the QSA kernels are
 `src/backends/metal/attention_qsa.hpp` (decode / verify) and `attention_qsa_pf.hpp` (prefill).
 
 ### Speculation: MTP and DFlash2

@@ -947,6 +947,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     checkpoint.preload_a8_mats();
     checkpoint.rt.fp8_allow_alloc = false;  // warm-up must not allocate prefill MXFP8 buffers before slots=auto sizes banks
     const int stage_full = run.tune.stage; run.tune.stage = std::min(run.tune.stage, 32);
+    size_t warm_free_before_exit = 0, warm_kv_bytes = 0;
     { const auto w0 = std::chrono::steady_clock::now();
       DecodeModel warm(checkpoint, *f.fixtures, *f.cache, 640 + 3 * 64);  // 64 + 512 tokens, then up to three slots=auto rebuilds of 64
       if (warm.miss_stream) f.cache->set_miss_stream(warm.miss_stream);
@@ -1362,6 +1363,11 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
             f.arena_decode = std::max(f.arena_decode, std::min(f.arena_prefill, size_t(512) << 20)); }
       if (f.arena.size != f.arena_decode) {  // start the first request as every later one: decode-sized arena, more room to borrow
           ck(cudaFree(f.arena.base)); ck(cudaMalloc(&f.arena.base, f.arena_decode)); f.arena.size = f.arena_decode; f.arena.used = 0; }
+      if (slots_.size() == 1) {
+          ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
+          warm_free_before_exit = tqllm::device_free_bytes();
+          warm_kv_bytes = warm.kv_device_bytes();
+      }
       size_t fr = 0, tot = 0; ck(cudaMemGetInfo(&fr, &tot));
       std::fprintf(stderr, "tqllm: Flash-Next warm-up %.1f s: expert banks %.0f MB, %.0f MB free\n",
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count(), f.cache->stats().device_bytes / 1048576.0, fr / 1048576.0); }
@@ -1399,6 +1405,31 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         f.mtp_bank_bytes = f.mtp_cache ? f.mtp_cache->peak_device_bytes() : 0;
         std::fprintf(stderr, "tqllm: prefill plan room: %.0f MB fixed (pool trimmed, 256 MB steps), MTP bank %.0f MB\n",
                      f.plan_budget / 1048576.0, f.mtp_bank_bytes / 1048576.0);
+        const size_t post_free = tqllm::device_free_bytes();
+        if (slots_.size() == 1 && post_free > warm_free_before_exit)
+            f.seq_fixed = tqllm::flashnext::extra_sequence_fixed_bytes(post_free - warm_free_before_exit, warm_kv_bytes);
+        auto shape_here = mem_shape();
+        shape_here.attention_layers = checkpoint.count_attention_slots(true);
+        auto run_base = mem_run();
+        run_base.kv_host_keep = -1;
+        run_base.pool_headroom = tqllm::flashnext::multi_slot_pool_headroom(
+            run_base.small_card, run.unified_memory, run_base.sequences, f.drafter != nullptr, f.seq_fixed);
+        const bool mtp_here = f.mtp_cache && f.drafts > 0 && !run.self_spec &&
+                              (!run.split || slots_.size() > 1 || run.split->rank() == run.split->world() - 1);
+        const size_t mtp_live = f.mtp_cache ? f.mtp_cache->stats().device_bytes : 0;
+        const size_t mtp_unbuilt = f.mtp_bank_bytes > mtp_live ? f.mtp_bank_bytes - mtp_live : 0;
+        const int kv_cards = tqllm::flashnext::kv_world(bool(run.split), run.small_card, run.ranges.size());
+        const int base_keep = fn_kv_host_keep(checkpoint);
+        int min_slots = f.slots;
+        if (run.split) DecodeModel::split_min(*run.split, &min_slots);
+        int planned_keep = tqllm::flashnext::plan_kv_host_keep(
+            shape_here, run_base, post_free, min_slots, f.seq_fixed, mtp_here ? 1 : 0, mtp_unbuilt, kv_cards,
+            tqllm::env_string("TQFN_KV_HOST_KEEP").c_str());
+        if (run.split) DecodeModel::split_min(*run.split, &planned_keep);
+        checkpoint.run.kv_host_keep = planned_keep;
+        if (planned_keep != base_keep)
+            std::fprintf(stderr, "tqllm: memory plan: kv_host_keep %d -> %d rows/slot (%.0f MB free after full banks)\n",
+                         base_keep, planned_keep, post_free / 1048576.0);
     }
     {   // a long prompt allocates the attention state for the whole context next to the banks: refuse a slot count that
         // cannot hold it (it would prefill for minutes and then fail in decode)

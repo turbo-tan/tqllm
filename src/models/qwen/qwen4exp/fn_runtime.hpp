@@ -233,6 +233,7 @@ struct FnConfig {
     // slots=auto on a card with < 16 GB free after the dense weights (12 / 16 GB cards): CPU expert pool, small MTP bank and
     // banks sized up to a 512 MB keep (fn_engine_load); TQFN_* variables still override each part
     bool small_card = false;
+    int kv_host_keep = -1;       // < 0: baseline default_kv_host_keep; >= 0: memory-plan device K/V window
     bool parallel = false;  // --np > 1: several requests share the card (a small card then runs no CPU expert pool)
     bool trunk_cpu_fmt = true;   // owned trunk layers have expert formats supported by CpuMissPool
     bool trunk_cpu_auto = true;  // owned trunk layers auto-enable CpuMissPool when TQFN_CPU_MISS is unset
