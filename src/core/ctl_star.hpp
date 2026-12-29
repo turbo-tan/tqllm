@@ -1,7 +1,7 @@
 #pragma once
 // The host control network of a multi-GPU run (one process per GPU, TpComm): rank 0 listens on a TCP port and every
 // other rank connects to it (a star). The start-up handshake checks that all ranks agree on the world size and build,
-// hands rank 0's bootstrap bytes (the NCCL unique id) to everyone and tells each rank how many ranks share its host.
+// hands rank 0's optional bootstrap bytes to everyone and tells each rank how many ranks share its host.
 // Then: point-to-point bytes between rank 0 and a rank, rank 0 to every rank, and an all-gather through rank 0.
 // No CUDA / NCCL: tests/ctl_star.cpp runs three ranks in threads over loopback.
 #include <cstddef>

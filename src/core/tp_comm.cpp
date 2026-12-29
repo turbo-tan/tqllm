@@ -7,14 +7,9 @@
 
 #include <atomic>
 #include <cstdio>
-#include <cstring>
 #include <stdexcept>
 #include <thread>
 #include <vector>
-
-#ifndef TQLLM_COMMIT
-#define TQLLM_COMMIT "dev"
-#endif
 
 namespace tqllm {
 namespace {
@@ -24,20 +19,19 @@ void nck(ncclResult_t r, const char * what) {
 
 class NcclTransport final : public TpComm::Transport {
 public:
-    NcclTransport(int rank, int world, const std::string & peer, int port, const std::string & protocol)
-        : rank_(rank), world_(world) {
+    NcclTransport(int rank, int world, std::unique_ptr<CtlStar> ctl_in)
+        : rank_(rank), world_(world), ctl(std::move(ctl_in)) {
         ncclUniqueId id{};
-        std::vector<char> blob;
         if (rank == 0) {
             nck(ncclGetUniqueId(&id), "unique id");
-            blob.assign(reinterpret_cast<const char *>(&id), reinterpret_cast<const char *>(&id) + sizeof id);
+            ctl->fan_out(&id, sizeof id);
+        } else {
+            ctl->recv(0, &id, sizeof id);
         }
-        int nv = 0; ncclGetVersion(&nv);
-        std::string tag = std::string(TQLLM_COMMIT) + "/nccl" + std::to_string(nv);
-        if (!protocol.empty()) tag += "/" + protocol;
-        ctl = std::make_unique<CtlStar>(rank, world, peer, port, blob, tag);
-        if (blob.size() != sizeof id) throw std::runtime_error("tp: bad bootstrap id from rank 0");
-        std::memcpy(&id, blob.data(), sizeof id);
+        // Barrier across all ranks before entering blocking ncclCommInitRank so a peer drop during ID fan-out wakes everyone.
+        const uint8_t ack = 1;
+        std::vector<uint8_t> all_ack(static_cast<size_t>(world), 0);
+        ctl->all_gather(&ack, all_ack.data(), sizeof ack);
         nck(ncclCommInitRank(&comm, world, id, rank), "comm init");
         watchdog = std::thread([this] {
             const std::vector<std::intptr_t> fds = ctl->fds();
@@ -112,11 +106,12 @@ private:
 };
 }  // namespace
 
-TpComm::TpComm(int rank, int world, const std::string & peer, int port, const std::string & protocol)
-    : rank_(rank), world_(world) {
-    if (world < 2 || world > kMaxRanks || rank < 0 || rank >= world)
-        throw std::invalid_argument("tp: rank " + std::to_string(rank) + " of " + std::to_string(world) +
-                                    " (2 .. " + std::to_string(kMaxRanks) + " ranks)");
-    tr_ = std::make_unique<NcclTransport>(rank, world, peer, port, protocol);
+int32_t nccl_transport_version() noexcept {
+    int nv = 0;
+    return (ncclGetVersion(&nv) == ncclSuccess && nv > 0) ? int32_t(nv) : 0;
+}
+
+std::unique_ptr<TpComm::Transport> make_nccl_transport(int rank, int world, std::unique_ptr<CtlStar> ctl) {
+    return std::make_unique<NcclTransport>(rank, world, std::move(ctl));
 }
 }  // namespace tqllm
