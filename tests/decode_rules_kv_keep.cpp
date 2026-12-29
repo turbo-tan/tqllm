@@ -17,11 +17,13 @@ int test_decode_rules_kv_keep() {
         }
     };
 
-    {   // full_step_warm_tag must distinguish sampled_head from plain temp==0 and greedy so head_matvec_into warms before capture.
+    {   // full_step_warm_tag must distinguish sampled_head and host_kv transitions so warmup runs before capture.
         const int tp = full_step_warm_tag(8, false, 3, true, false, false, 1, true);
         const int ts = full_step_warm_tag(8, false, 3, true, false, true, 1, true);
         const int tg = full_step_warm_tag(8, false, 3, true, true, false, 1, true);
-        check(tp != ts && ts != tg && tp != tg, "full_step_warm_tag: sampled_head distinct from plain and greedy");
+        const int th = full_step_warm_tag(8, true, 3, true, false, false, 1, true, true);
+        const int td = full_step_warm_tag(8, true, 3, true, false, false, 1, true, false);
+        check(tp != ts && ts != tg && tp != tg && th != td, "full_step_warm_tag: sampled_head and host_kv distinct");
     }
     {   // sample_head_topk_budget: int64 arithmetic prevents signed int overflow when top_k == INT_MAX with presence > 0.
         check(sample_head_topk_budget(0.8f, 20, 0.f, 64, 128) == 20 && sample_head_topk_budget(0.8f, 20, 0.5f, 64, 128) == 84 &&
@@ -163,6 +165,31 @@ int test_decode_rules_kv_keep() {
               kv_host_moves(57000, kKeptKvKeepRows, 1) &&
               kv_host_front(57000, kKeptKvKeepRows, kKvPageBytes / 544) > 0,
               "parked 57K conversation stays on card while solo, then demotes past 8192 rows when second user needs room");
+    }
+
+    // 5. Device-resident VMM buffer skips QsaGather in decode while [0, reach) is on device, and enables it once spilled;
+    //    2-GPU --split layer with explicit manifest slots=256 caps per-rank keep so fit_max_slots never falsely throws.
+    {
+        check(!qsa_use_host_gather(/*host_in_reach=*/false, 16, true, true, false, 1) &&
+              qsa_use_host_gather(/*host_in_reach=*/true, 16, true, true, false, 1),
+              "decode skips QsaGather when all reachable VMM rows are on device and enables it once host pages enter reach");
+
+        MemShape q4_half = q4;
+        q4_half.attention_layers = 5;  // 2-GPU --split layer: 5 of 10 QSA layers per rank
+        MemRun rs{};
+        rs.context = 262144;
+        rs.kv_host = true;
+        rs.small_card = false;
+        rs.sequences = 1;
+        const size_t free_per_rank = 6400 * kMiB;
+        int rank_keep = plan_kv_host_keep(q4_half, rs, free_per_rank, 256, 180 * kMiB, 1, 0, /*kv_cards=*/2);
+        rank_keep = bound_split_explicit_kv_keep(rank_keep, q4, rs, free_per_rank, 256, /*split=*/true, /*slots_auto=*/false);
+        MemRun rs_eff = rs;
+        rs_eff.kv_host_keep = rank_keep;
+        const ContextKeep ck = context_keep(q4, rs_eff);
+        check(rank_keep > kKvHostKeepDefault && fit_max_slots(ck, free_per_rank, false, false, 256, 12000 * kMiB) == -1,
+              "2-GPU --split layer explicit slots=256 expands kv_host_keep while satisfying fit_max_slots (keep=" +
+              std::to_string(rank_keep) + ")");
     }
 
     return failures;

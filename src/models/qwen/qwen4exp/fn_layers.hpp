@@ -535,15 +535,18 @@ struct AttnPre { const float * qg, * k, * v; };
 // Decode rows [pos, end) about to be written past the device tail (past the plan share, or into pages grow_kept appended
 // on the host): their pages to the device first, the oldest device page to the host, so a write never lands on a host page
 // after a device one (kv_host_is_prefix). Outside graph capture only: a captured step's tail is on the device (fn_step).
-inline void kv_decode_tail_to_device(AttentionState & a, size_t k_rb, size_t v_rb, int pos, int end) {
+inline void kv_decode_tail_to_device(AttentionState & a, size_t k_rb, size_t v_rb, int pos, int end, uint64_t * kv_epoch = nullptr) {
     if (!a.k || !a.k->vmm || (a.k->range_on_device(k_rb, pos, end) && a.v->range_on_device(v_rb, pos, end))) return;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(cudaStreamPerThread, &cs);
     if (cs != cudaStreamCaptureStatusNone) return;
+    const bool all_dev_before = a.k->range_on_device(k_rb, 0, pos) && a.v->range_on_device(v_rb, 0, pos);
     // decode keeps the pool's cached blocks (its next step's scratch): a page the free memory does not hold takes the
     // oldest device page's place, or stays on the host
     a.k->ensure_range_on_device(k_rb, pos, end, a.len, false);
     a.v->ensure_range_on_device(v_rb, pos, end, a.len, false);
+    if (kv_epoch && all_dev_before && !(a.k->range_on_device(k_rb, 0, end) && a.v->range_on_device(v_rb, 0, end)))
+        ++*kv_epoch;
 }
 // the QSA selection scratch every layer shares, for a step of `rows` queries (qsa_scratch_rows)
 inline tqllm_cuda::QsaBatchScratch * shared_qsa_scratch(const Checkpoint & cp, int rows, int ratio, int top_k) {
@@ -779,7 +782,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                 const bool host_in_reach = any_host_kv && !(carry->k->range_on_device(k_row_bytes, 0, reach) &&
                                                             carry->v->range_on_device(v_row_bytes, 0, reach));
                 const bool want_gather = tqllm::flashnext::qsa_use_host_gather(
-                    any_host_kv, nb, d_pos != nullptr, d_par != nullptr,
+                    host_in_reach, nb, d_pos != nullptr, d_par != nullptr,
                     tqllm::flashnext::prefill_gathers(host_in_reach), checkpoint.rt.block_seqs);
                 // made whenever missing, outside graph capture: a VMM buffer's unwritten tail starts on the host, so a
                 // device-position step (DFlash2 tree verify) can reach here before kv_to_host made one (null gather:

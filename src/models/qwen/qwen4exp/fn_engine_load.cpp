@@ -1371,6 +1371,12 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
       size_t fr = 0, tot = 0; ck(cudaMemGetInfo(&fr, &tot));
       std::fprintf(stderr, "tqllm: Flash-Next warm-up %.1f s: expert banks %.0f MB, %.0f MB free\n",
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count(), f.cache->stats().device_bytes / 1048576.0, fr / 1048576.0); }
+    if (slots_.size() == 1) {
+        ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
+        const size_t warm_free_after = tqllm::device_free_bytes();
+        if (warm_free_after > warm_free_before_exit)
+            f.seq_fixed = tqllm::flashnext::extra_sequence_fixed_bytes(warm_free_after - warm_free_before_exit, warm_kv_bytes);
+    }
     if (any_fitq) {
         note = "FITQ, context " + std::to_string(context) + ", " + std::to_string(f.slots) +
                " expert slots/layer, " + std::to_string(f.cache->stats().device_bytes >> 20) + " MiB expert banks" +
@@ -1406,8 +1412,6 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         std::fprintf(stderr, "tqllm: prefill plan room: %.0f MB fixed (pool trimmed, 256 MB steps), MTP bank %.0f MB\n",
                      f.plan_budget / 1048576.0, f.mtp_bank_bytes / 1048576.0);
         const size_t post_free = tqllm::device_free_bytes();
-        if (slots_.size() == 1 && post_free > warm_free_before_exit)
-            f.seq_fixed = tqllm::flashnext::extra_sequence_fixed_bytes(post_free - warm_free_before_exit, warm_kv_bytes);
         auto shape_here = mem_shape();
         shape_here.attention_layers = checkpoint.count_attention_slots(true);
         auto run_base = mem_run();
@@ -1422,12 +1426,15 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         const int base_keep = fn_kv_host_keep(checkpoint);
         int min_slots = f.slots;
         if (run.split) DecodeModel::split_min(*run.split, &min_slots);
+        const std::string keep_env = tqllm::env_string("TQFN_KV_HOST_KEEP");
         int planned_keep = tqllm::flashnext::plan_kv_host_keep(
             shape_here, run_base, post_free, min_slots, f.seq_fixed, mtp_here ? 1 : 0, mtp_unbuilt, kv_cards,
-            tqllm::env_string("TQFN_KV_HOST_KEEP").c_str());
+            keep_env.c_str());
+        planned_keep = tqllm::flashnext::bound_split_explicit_kv_keep(
+            planned_keep, mem_shape(), run_base, post_free, min_slots, bool(run.split), f.slots_auto, keep_env.c_str());
         if (run.split) DecodeModel::split_min(*run.split, &planned_keep);
         checkpoint.run.kv_host_keep = planned_keep;
-        if (planned_keep != base_keep)
+        if (run_base.kv_host && planned_keep != base_keep)
             std::fprintf(stderr, "tqllm: memory plan: kv_host_keep %d -> %d rows/slot (%.0f MB free after full banks)\n",
                          base_keep, planned_keep, post_free / 1048576.0);
     }

@@ -45,13 +45,13 @@ inline void tree_ancestor_path(const int * block, const int * parents, int row, 
     for (int a = row; a >= 0; a = a ? parents[a] : -1) path.insert(path.begin(), block[a]);
 }
 
-// Full-step CUDA graph warm-up tag: includes sampled_head (bit 11) so a prior non-greedy temp==0 step cannot skip
-// head_matvec_into warmup before the first sampled graph capture.
+// Full-step CUDA graph warm-up tag: includes sampled_head (bit 11) and host_kv (bit 12) so sampled head_matvec_into
+// and QsaGather transitions warm before capture.
 inline int full_step_warm_tag(int n, bool sparse, int emb_tag, bool tree_mode, bool greedy_head, bool sampled_head,
-                              int loop_tag, bool spec) noexcept {
+                              int loop_tag, bool spec, bool host_kv = false) noexcept {
     return (n > 1 ? 2 : 1) | ((sparse ? 1 : 0) << 2) | (emb_tag << 3) | ((tree_mode ? 1 : 0) << 5) |
            ((greedy_head ? 1 : 0) << 6) | ((loop_tag & 7) << 7) | ((spec ? 1 : 0) << 10) |
-           ((sampled_head ? 1 : 0) << 11);
+           ((sampled_head ? 1 : 0) << 11) | ((host_kv ? 1 : 0) << 12);
 }
 
 // GPU top-K budget for the in-graph sampled LM head (0 = fall back to packed filter / host top-K).

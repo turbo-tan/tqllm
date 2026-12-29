@@ -945,7 +945,7 @@ inline ContextKeep context_keep(const MemShape & s, const MemRun & r) {
     const size_t twice_keep = tqllm::prefill_mul_sat(size_t(2), keep);
     const size_t ctx = size_t(std::max(0, r.context));
     const size_t moved = r.kv_host && ctx > twice_keep
-        ? tqllm::prefill_mul_sat(size_t(std::max(0, s.attention_layers)) * (ctx - twice_keep), kv_row) : 0;
+        ? tqllm::prefill_mul_sat(tqllm::prefill_mul_sat(size_t(std::max(0, s.attention_layers)), ctx - twice_keep), kv_row) : 0;
     const size_t full = tqllm::prefill_context_bytes(r.context, 16, s.attention_layers, s.kv_heads, s.head_dim, s.index_dim, 4, 2048, s.kv_pos_bytes);
     const size_t multi_reserve = r.kv_unified ? size_t(256) : (r.context > 65536 ? size_t(2048) : size_t(256));
     return {full > moved ? full - moved : 0, (r.sequences > 1 ? multi_reserve : size_t(1024)) * kMiB};
@@ -1226,6 +1226,16 @@ inline int plan_kv_host_keep(const MemShape & s, const MemRun & r, size_t free_a
         }
     }
     return int(tqllm::parse_env_int(env, planned, 0, INT_MAX));
+}
+
+// Under --split layer with an explicit manifest slot count (!slots_auto && !small_card), fit_max_slots checks
+// context_keep(full_shape, run) against each rank's free VRAM; cap per-rank keep so auto-expansion never trips it.
+inline int bound_split_explicit_kv_keep(int planned_keep, const MemShape & full_shape, const MemRun & r_base,
+                                        size_t free_after_banks, int slots, bool split, bool slots_auto,
+                                        const char * env = nullptr) {
+    if (!split || slots_auto || r_base.small_card || r_base.kv_host_keep >= 0 || tqllm::parse_env_int(env, -1) >= 0)
+        return planned_keep;
+    return std::min(planned_keep, plan_kv_host_keep(full_shape, r_base, free_after_banks, slots));
 }
 
 // The fewest slots a bank may shrink to with `sequences` running: the experts of the largest verify step batch_drafts allows

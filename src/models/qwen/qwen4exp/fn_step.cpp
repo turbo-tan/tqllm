@@ -221,14 +221,28 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
     const int emb_tag = (prep.embedding.empty() ? 1 : 0) | (use_gpu_ple ? 2 : 0);
     const int loop_tag = do_loop ? target_passes : 1;
     const bool sampled_head = fg_has_head && !greedy_head && sample_temp > 0.f;
-    const int warm_tag = tqllm::flashnext::full_step_warm_tag(
-        n, position + n > sparse_from, emb_tag, tree_mode, greedy_head, sampled_head, loop_tag, spec);
+    const bool sparse_step = position + n > sparse_from;
     if (!tqllm::flashnext::eager_graph_debug() && !full_graphs.disabled() && n >= 1 && n <= DecodeModel::FullStepGraphs::kMaxN && g_arena && !g_persistent && !cp.rt.hot_map &&
         (!cp.run.split || split_full_graph) && !keep_embeddings && !dumping &&
         position > 0 && position + n <= kv_capacity) {
         if (fg_has_head && (!res_keep || res_keep->count < size_t(DecodeModel::FullStepGraphs::kMaxN) * width)) {
             PersistentAlloc keep;
             res_keep = std::make_unique<Device<float>>(size_t(DecodeModel::FullStepGraphs::kMaxN) * width);
+        }
+        bool host_kv_step = false;
+        for (int sl = fg_lo; sl < fg_hi; ++sl) {
+            const int phys = self.phys_layer(sl);
+            if (!c.compress_ratios[size_t(phys)]) continue;
+            auto & a = att[size_t(sl)];
+            const int acap = kv_cap(a, kv_capacity);
+            const int tail_end = tqllm::flashnext::kv_step_rows_end(position, n, acap);
+            const size_t k_rb = a.k && acap > 0 ? a.k->bytes / size_t(acap) : 0;
+            const size_t v_rb = a.v && acap > 0 ? a.v->bytes / size_t(acap) : 0;
+            if (a.k && a.v && a.len == position)
+                kv_decode_tail_to_device(a, k_rb, v_rb, position, tail_end, &cp.rt.kv_epoch);
+            if (sparse_step && a.k && a.v && a.k->vmm &&
+                !(a.k->range_on_device(k_rb, 0, tail_end) && a.v->range_on_device(v_rb, 0, tail_end)))
+                host_kv_step = true;
         }
         if (full_graphs.kv_epoch != cp.rt.kv_epoch) {
             ++full_graphs.kv_epoch_gen;
@@ -254,6 +268,8 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
         full_graphs.arena_base = g_arena->base;
         full_graphs.warmed_epoch = cur_epoch;
         full_graphs.has_warmed_epoch = true;
+        const int warm_tag = tqllm::flashnext::full_step_warm_tag(
+            n, sparse_step, emb_tag, tree_mode, greedy_head, sampled_head, loop_tag, spec, host_kv_step);
         const bool warmed = std::find(full_graphs.warmed_tags.begin(), full_graphs.warmed_tags.end(), warm_tag) !=
                             full_graphs.warmed_tags.end();
         if (!warmed) full_graphs.warmed_tags.push_back(warm_tag);
@@ -291,21 +307,17 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
         bool ok = std::get<0>(sit->second);
         int rec0 = std::get<1>(sit->second);
         const bool qsa_tc_supported = std::get<2>(sit->second);
-        if (ok && position + n > sparse_from && (!qsa_tc_supported || kv_capacity / 4 < 1024)) ok = false;
-        const int pos_bucket = tqllm::flashnext::decode_pos_bucket(position + n, kv_capacity, position + n > sparse_from);
+        if (ok && sparse_step && (!qsa_tc_supported || kv_capacity / 4 < 1024)) ok = false;
+        const int pos_bucket = tqllm::flashnext::decode_pos_bucket(position + n, kv_capacity, sparse_step);
         for (int sl = fg_lo; sl < fg_hi && ok; ++sl) {
             const int phys = self.phys_layer(sl);
             if (!c.compress_ratios[size_t(phys)]) {
                 if (!rec[size_t(sl)].state || !rec[size_t(sl)].state2 || !rec[size_t(sl)].history || !rec[size_t(sl)].history2) ok = false;
             } else {
-                // the rows this step writes on the device (a replay writes only them): an unwritten page is mapped when
-                // a step first writes it (kv_step_rows; #241 round 3), not the bucket's rows up front
                 const int acap = kv_cap(att[size_t(sl)], kv_capacity);
                 const int tail_end = tqllm::flashnext::kv_step_rows_end(position, n, acap);
-                const size_t k_rb = att[size_t(sl)].k ? att[size_t(sl)].k->bytes / size_t(acap) : 0;
-                const size_t v_rb = att[size_t(sl)].v ? att[size_t(sl)].v->bytes / size_t(acap) : 0;
-                if (att[size_t(sl)].k && att[size_t(sl)].v && att[size_t(sl)].len == position)
-                    kv_decode_tail_to_device(att[size_t(sl)], k_rb, v_rb, position, tail_end);
+                const size_t k_rb = att[size_t(sl)].k && acap > 0 ? att[size_t(sl)].k->bytes / size_t(acap) : 0;
+                const size_t v_rb = att[size_t(sl)].v && acap > 0 ? att[size_t(sl)].v->bytes / size_t(acap) : 0;
                 if (!att[size_t(sl)].k || !att[size_t(sl)].v || !att[size_t(sl)].k->range_on_device(k_rb, position, tail_end) ||
                     !att[size_t(sl)].v->range_on_device(v_rb, position, tail_end) || att[size_t(sl)].len != position) ok = false;
             }
@@ -315,15 +327,17 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
         if (ok) {
             for (int ql : qsa_layers)
                 if (ql >= fg_lo && ql < fg_hi && att[size_t(ql)].qsa->size() > position) att[size_t(ql)].qsa->truncate(position);
-            for (int ql : qsa_layers)
-                if (ql >= fg_lo && ql < fg_hi && att[size_t(ql)].k && att[size_t(ql)].v && (att[size_t(ql)].k->any_host() || att[size_t(ql)].v->any_host())) {
-                    make_host_gather(cp, ql);
-                    refresh_host_gather(cp, ql, att[size_t(ql)].k->p);
-                }
-            // Keep sparse vs dense topology split cleanly at sparse_from
-            const int mode_tag = (position + n > sparse_from ? 1 : 0) | ((tree_mode ? 1 : 0) << 1) |
+            if (host_kv_step) {
+                for (int ql : qsa_layers)
+                    if (ql >= fg_lo && ql < fg_hi && att[size_t(ql)].k && att[size_t(ql)].v && (att[size_t(ql)].k->any_host() || att[size_t(ql)].v->any_host())) {
+                        make_host_gather(cp, ql);
+                        refresh_host_gather(cp, ql, att[size_t(ql)].k->p);
+                    }
+            }
+            // Keep sparse vs dense and device-direct vs host-gather topologies split cleanly.
+            const int mode_tag = (sparse_step ? 1 : 0) | ((tree_mode ? 1 : 0) << 1) |
                                  (((fg_has_head && greedy_head) ? 1 : 0) << 2) | ((spec ? 1 : 0) << 3) |
-                                 ((sampled_head ? 1 : 0) << 4);
+                                 ((sampled_head ? 1 : 0) << 4) | ((host_kv_step ? 1 : 0) << 5);
             // every recurrent layer's current state / history buffer (their swaps need not be in step across a prefill: a graph
             // kept from an earlier request must match each layer's parity, not only the first layer's)
             uintptr_t rec_sig = 0;
@@ -333,7 +347,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                     rec_sig = rec_sig * 1000003u ^ (uintptr_t(rec[size_t(sl)].state->p) + 0x9e3779b97f4a7c15ULL * uintptr_t(rec[size_t(sl)].history->p));
             }
             const DecodeModel::FullStepGraphs::Key gkey{
-                n, (pos_bucket << 11) | ((loop_tag & 15) << 7) | (emb_tag << 5) | (mode_tag & 31),
+                n, (uint64_t(uint32_t(pos_bucket)) << 12) | (uint64_t(loop_tag & 15) << 8) | (uint64_t(emb_tag & 3) << 6) | uint64_t(mode_tag & 63),
                 rec0 >= 0 ? uintptr_t(rec[rec0].state->p) : uintptr_t(0), rec_sig};
             auto stage_step_inputs = [&] {
                 *full_graphs.h_pos_ptr() = position;
