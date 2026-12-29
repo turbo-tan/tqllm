@@ -125,7 +125,8 @@ set_source_files_properties(src/core/tp_comm_host.cpp PROPERTIES COMPILE_DEFINIT
 target_include_directories(tqllm BEFORE PRIVATE ${TQ_HIP_SHIM})
 target_include_directories(tqllm PRIVATE ${TQ_HIP_SRC})
 target_link_libraries(tqllm PUBLIC hip::host Threads::Threads)
-target_compile_definitions(tqllm PUBLIC TQLLM_WITH_HIP=1)
+target_compile_definitions(tqllm PUBLIC TQLLM_WITH_HIP=1 HIP_API_PER_THREAD_DEFAULT_STREAM=1)
+target_compile_options(tqllm PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-fgpu-default-stream=per-thread>)
 
 # OpenAI-compatible server over the HIP backend (CUDA-only parts in tools/tqserve.cpp stay under TQLLM_WITH_CUDA).
 add_executable(tqserve tools/tqserve.cpp)
