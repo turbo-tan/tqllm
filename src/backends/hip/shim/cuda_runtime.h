@@ -176,6 +176,21 @@ inline cudaError_t cudaMemcpyPeerAsync(void * dst, int dst_dev, const void * src
 #define cudaGraphLaunch hipGraphLaunch
 
 #if defined(__HIPCC__)
+#if defined(__HIP_DEVICE_COMPILE__)
+#if !defined(__GFX11__) && !defined(__GFX12__)
+#error "tqLLM HIP device code requires wave32 RDNA3/RDNA4 (gfx11xx / gfx12xx)"
+#endif
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-pragma"
+#endif
+#if !defined(__AMDGCN_WAVEFRONT_SIZE__) || __AMDGCN_WAVEFRONT_SIZE__ != 32
+#error "tqLLM HIP device code requires wave32 compilation"
+#endif
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+#endif
 // Wave32 32-bit mask forwarding overloads for shared CUDA kernels compiled as HIP on RDNA3/RDNA4.
 // Unqualified calls preserve ADL for types whose warp-sync overloads are declared in headers included later (e.g. BF16/FP16).
 template <class T>

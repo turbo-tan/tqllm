@@ -227,7 +227,7 @@ if(BUILD_TESTING)
   add_executable(test-hip-device tests/hip_device.hip)
   target_include_directories(test-hip-device BEFORE PRIVATE ${TQ_HIP_SHIM})
   target_include_directories(test-hip-device PRIVATE ${TQ_HIP_SRC})
-  target_link_libraries(test-hip-device PRIVATE tqllm roc::hipblas)
+  target_link_libraries(test-hip-device PRIVATE tqllm)
   add_test(NAME hip-device COMMAND test-hip-device)
 
   add_executable(test-nemochonk-hip tests/nemochonk_hip.cpp)

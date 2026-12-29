@@ -23,10 +23,24 @@ using cublasStatus_t = hipblasStatus_t;
 #define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
 
-#define cublasCreate hipblasCreate
 #define cublasDestroy hipblasDestroy
 #define cublasSgemm hipblasSgemm
 #define cublasGemmEx hipblasGemmEx
+
+// Bind newly created handles to hipStreamPerThread under PTDS so default-stream callers never fall back to the legacy null stream.
+inline cublasStatus_t cublasCreate(cublasHandle_t * handle) {
+    cublasStatus_t st = hipblasCreate(handle);
+#ifdef HIP_API_PER_THREAD_DEFAULT_STREAM
+    if (st == HIPBLAS_STATUS_SUCCESS && handle && *handle) {
+        st = hipblasSetStream(*handle, hipStreamPerThread);
+        if (st != HIPBLAS_STATUS_SUCCESS) {
+            (void) hipblasDestroy(*handle);
+            *handle = nullptr;
+        }
+    }
+#endif
+    return st;
+}
 
 // Match per-thread default stream semantics when callers pass a null stream.
 inline cublasStatus_t cublasSetStream(cublasHandle_t handle, cudaStream_t s) {

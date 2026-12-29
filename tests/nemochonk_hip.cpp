@@ -18,6 +18,7 @@
 #include "quant_kernels.cuh"
 #include "tqllm/model.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -127,7 +128,32 @@ void test_bf16_shim_and_stubs() {
         threw = true;
     }
     CHECK(threw);
-    std::fprintf(stderr, "nemochonk-hip: bf16 shim + stubs refusal OK\n");
+
+    // cublasCreate() must bind newly created handles to the per-thread default stream (no cublasSetStream needed).
+    {
+        cublasHandle_t h = nullptr;
+        CHECK(cublasCreate(&h) == CUBLAS_STATUS_SUCCESS && h != nullptr);
+        DevBuf<float> d_a{4u}, d_b{4u}, d_c{4u};
+        d_a.upload({1.f, 0.f, 0.f, 1.f});
+        d_b.upload({2.f, 3.f, 4.f, 5.f});
+        CHECK(cudaMemset(d_c.p, 0, 4u * sizeof(float)) == cudaSuccess);
+        const float alpha = 1.f, beta = 0.f;
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t gx = nullptr;
+        CHECK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+        CHECK(cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 2, &alpha, d_a.p, 2, d_b.p, 2, &beta, d_c.p, 2) ==
+              CUBLAS_STATUS_SUCCESS);
+        CHECK(cudaStreamEndCapture(cudaStreamPerThread, &gr) == cudaSuccess && gr != nullptr);
+        CHECK(cudaGraphInstantiate(&gx, gr, 0) == cudaSuccess && gx != nullptr);
+        CHECK(cudaGraphLaunch(gx, cudaStreamPerThread) == cudaSuccess);
+        CHECK(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);
+        CHECK(cudaGraphExecDestroy(gx) == cudaSuccess);
+        CHECK(cudaGraphDestroy(gr) == cudaSuccess);
+        CHECK(cublasDestroy(h) == CUBLAS_STATUS_SUCCESS);
+        const auto got = d_c.download(4);
+        CHECK(got[0] == 2.f && got[1] == 3.f && got[2] == 4.f && got[3] == 5.f);
+    }
+    std::fprintf(stderr, "nemochonk-hip: bf16 shim + stubs refusal + cublasCreate PTDS capture OK\n");
 }
 
 void test_fp_kernels() {
