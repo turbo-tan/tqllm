@@ -600,7 +600,7 @@ int main(int argc, char ** argv) {
             else if (arg == "--api-key-file") {
                 std::ifstream key_file(value());
                 if (!key_file) throw std::runtime_error("cannot read API key file");
-                std::getline(key_file, api_key);
+                api_key = tqserve::read_api_key(key_file);
                 if (api_key.empty()) throw std::runtime_error("API key file is empty");
             } else { usage(); return 2; }
         }
@@ -1050,7 +1050,7 @@ int main(int argc, char ** argv) {
         auto fetch_if_cheaper = [&](const tqserve::ChatRequest & req, const tqserve::Peer & owner, double held) {
             if (!scheduler || held <= 0) return;
             // the request carries this box's API key: only to a listener named with --state-peer, whoever suggested the address
-            if (std::none_of(state_peers.begin(), state_peers.end(), [&](const tqserve::Peer & p) { return p.host == owner.host && p.port == owner.port; })) {
+            if (!tqserve::is_state_peer(state_peers, owner)) {
                 std::fprintf(stderr, "tqserve: state owner %s:%u is not a --state-peer: ignored\n", owner.host.c_str(), unsigned(owner.port));
                 return;
             }
@@ -1408,6 +1408,10 @@ int main(int argc, char ** argv) {
                         const size_t hkey = tqserve::HolderMemory::key(parsed.prompt_text);
                         holders.note(boxes, hkey, now_s);
                         holders.apply(boxes, hkey, now_s);
+                        for (size_t i = 1; i < boxes.size(); ++i) {
+                            tqserve::Peer at;
+                            boxes[i].front_fetches = tqserve::parse_peer(boxes[i].state, at) && tqserve::is_state_peer(state_peers, at);
+                        }
                         rp = tqserve::pick_box_fetch(boxes, prompt, gen, link_rate.get());
                         pick = rp.box;
                         if (monitor) route_id = monitor->route(boxes, answered, rp, link_rate.measured());

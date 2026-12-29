@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <istream>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -65,6 +66,19 @@ inline std::string tokens_json(const std::vector<uint32_t> & t, const std::strin
 // Why this box may not lend or fetch states ("" = fine). Without a key any program that reaches the port could read chats.
 inline std::string state_key_problem(const std::string & api_key) {
     return api_key.empty() ? "--state-listen and --state-peer need --api-key or --api-key-file, the same key on every box: a kept state holds the chat's text" : "";
+}
+
+// The key in a --api-key-file: its first line, without the \r of a file written on Windows (a header value loses it too).
+inline std::string read_api_key(std::istream & file) {
+    std::string key;
+    std::getline(file, key);
+    if (!key.empty() && key.back() == '\r') key.pop_back();
+    return key;
+}
+
+// Whether this box may fetch from `owner`: only from a listener named with --state-peer, for the request carries the key.
+inline bool is_state_peer(const std::vector<Peer> & state_peers, const Peer & owner) {
+    return std::any_of(state_peers.begin(), state_peers.end(), [&](const Peer & p) { return p.host == owner.host && p.port == owner.port; });
 }
 
 inline bool state_request_allowed(const Request & r, const std::string & api_key) {

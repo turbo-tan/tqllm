@@ -13,6 +13,7 @@
 #include <new>
 #include <random>
 #include <stdexcept>
+#include <sstream>
 #include <string>
 
 using namespace tqllm;
@@ -220,6 +221,12 @@ int main() {
         check(bare.ok() && !tqserve::state_request_allowed(bare, "secret"), "a request without a key is refused");
         check(!tqserve::state_request_allowed(bare, "") && !tqserve::state_request_allowed(received(tqserve::state_request(owner, "/v1/state/fetch", "{}", "")), ""),
               "a box without a key answers nobody");
+        for (const char * text : {"secret", "secret\n", "secret\r\n", "secret\r\nnotes\r\n"}) {  // a key file of any system, both ways
+            std::istringstream file(text);
+            const std::string key = tqserve::read_api_key(file);
+            check(key == "secret" && tqserve::state_request_allowed(received(tqserve::state_request(owner, "/v1/state/fetch", "{}", key)), key), "the key of a file with any line end");
+        }
+        { std::istringstream file("\r\n"); check(tqserve::read_api_key(file).empty(), "a key file with an empty line has no key"); }
         check(!tqserve::state_key_problem("").empty() && tqserve::state_key_problem("secret").empty(), "the server does not start without a key");
     }
     try { make_state_store("nope", {1}); check(false, "unknown backend throws"); } catch (const std::invalid_argument &) {}
