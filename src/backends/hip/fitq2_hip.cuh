@@ -1,8 +1,9 @@
 #pragma once
-// Shared native AMD ROCm/HIP wave32 helpers and sudot4 (dp4a_s8) kernels for FITQ 2.0 (RDNA3 / RDNA4).
-// Reuses src/formats/weight/fitq/fitq_codes.cuh directly for all 16 codecs (zero duplicated codec math,
-// zero software mma.sync emulation).
+// Shared native AMD ROCm/HIP wave32 helpers, sudot4 decode, and WMMA INT8 prefill kernels for FITQ 2.0
+// (RDNA3 / RDNA4). Reuses src/formats/weight/fitq/fitq_codes.cuh directly for all 16 codecs (zero duplicated
+// codec math, zero software mma.sync emulation).
 #include "hip_device.cuh"
+#include "hip_wmma.cuh"
 #include "fitq2.hpp"
 #include "fitq_codes.cuh"
 
@@ -249,31 +250,27 @@ __device__ __forceinline__ void v2_store_dense_out4(void * out, size_t dst, cons
     }
 }
 
-// 4-lane parallel sum butterfly: across lanes t in {0, 1, 2, 3} of a row, reduces 4 token dot products
-// (v0, v1, v2, v3) simultaneously in 3 shuffles so lane t receives sum_{k=0..3} v_t(lane k).
-__device__ __forceinline__ int reduce4_4way(int v0, int v1, int v2, int v3, uint32_t t) {
-    const int p0 = (t & 1u) ? v0 : v1;
-    const int q0 = ((t & 1u) ? v1 : v0) + tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, p0, 1);
-    const int p2 = (t & 1u) ? v2 : v3;
-    const int q2 = ((t & 1u) ? v3 : v2) + tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, p2, 1);
-    const int r = (t & 2u) ? q0 : q2;
-    return ((t & 2u) ? q2 : q0) + tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, r, 2);
-}
-
-// Shared 32-column x 128-row prefill LDS layout (16.5 KiB static LDS, 0 bank conflicts).
-constexpr int kV2PrefillCols = 32;
+// Shared 64-column x 128-row WMMA INT8 prefill LDS union (16.5 KiB for V2PrefillSmem; grouped experts add
+// 512 B for tile assignment/input maps = 17.0 KiB total). Padding to 34 uint32s/token (136 B) and
+// 10 uint32s/weight-row (40 B) keeps all rows 8-byte aligned with 0% LDS bank conflicts on wave32 WMMA loads.
+constexpr int kV2PrefillCols = 64;
+constexpr int kV2PrefillColGroups = kV2PrefillCols / 16;   // 4 x 16-col WMMA tiles
 constexpr int kV2PrefillRows = 128;
-constexpr int kV2PrefillSmemStride = kV2PrefillRows + 4;  // 132 floats: 16B-aligned
+constexpr int kV2PrefillSmemStride = kV2PrefillRows + 4;   // 132 floats: 16B-aligned
+constexpr int kV2WmmaActStride = 34;                       // 32 uint32s + 2 pad (8B aligned, 0% bank conflicts)
+constexpr int kV2WmmaWStride = 10;                         // 8 uint32s + 2 pad (8B aligned, 0% bank conflicts)
 
-struct V2PrefillActStage {
-    alignas(16) uint32_t q[kV2PrefillCols][36];  // 4,608 B (stride 144 B -> 16B-aligned, 0 bank conflicts)
-    alignas(16) float step[kV2PrefillCols];      // 128 B
-    alignas(16) int qsum[kV2PrefillCols];        // 128 B
+struct V2PrefillWmmaStage {
+    alignas(16) uint32_t x[kV2PrefillCols][kV2WmmaActStride];
+    alignas(16) uint32_t w[8][16][kV2WmmaWStride];  // warp-private 16x32 int8 tile (no cross-warp barrier)
+    alignas(16) float step[kV2PrefillCols];
+    alignas(16) int qsum[kV2PrefillCols];
 };
 
 union V2PrefillSmem {
-    V2PrefillActStage stage;                                         // 4,864 B
-    alignas(16) float dots[kV2PrefillCols * kV2PrefillSmemStride];   // 16,896 B
+    V2PrefillWmmaStage stage;
+    // Epilogue transpose buffer processes 32 columns per pass (16,896 B = 16.5 KiB).
+    alignas(16) float dots[32 * kV2PrefillSmemStride];
 };
 
 struct V2OffsetRowMap {
@@ -287,22 +284,33 @@ struct V2ArrayRowMap {
 };
 
 template<class RowMap>
-__device__ __forceinline__ void v2_stage_prefill32_block(
+__device__ __forceinline__ void v2_stage_prefill_block(
     const A8Act & act, const uint32_t * __restrict__ x_base, bool q_aligned16,
     int words, int nb, const RowMap & row_map, int count,
-    uint32_t warp, uint32_t lane, int b, V2PrefillActStage & st, bool stage_qsum) {
+    int b, V2PrefillWmmaStage & st, bool stage_qsum) {
     const uint32_t * x_blk = x_base + size_t(b << 5);
-    const int c_vec = int(threadIdx.x) >> 3;
-    const int v4 = int(threadIdx.x) & 7;
-    if (q_aligned16) {
-        if (c_vec < count) {
-            *reinterpret_cast<uint4 *>(&st.q[c_vec][v4 << 2]) =
-                __ldg(reinterpret_cast<const uint4 *>(x_blk + size_t(row_map(c_vec)) * size_t(words) + (v4 << 2)));
+    const int active_cols = (count + 15) & ~15;
+    const int c_vec = int(threadIdx.x) >> 2;
+    const int seg = int(threadIdx.x) & 3;
+    const int w_off = seg << 3;
+    if (c_vec < count) {
+        const uint32_t * src = x_blk + size_t(row_map(c_vec)) * size_t(words) + w_off;
+        if (q_aligned16) {
+            const uint4 v0 = __ldg(reinterpret_cast<const uint4 *>(src));
+            const uint4 v1 = __ldg(reinterpret_cast<const uint4 *>(src + 4));
+            *reinterpret_cast<uint2 *>(&st.x[c_vec][w_off + 0]) = make_uint2(v0.x, v0.y);
+            *reinterpret_cast<uint2 *>(&st.x[c_vec][w_off + 2]) = make_uint2(v0.z, v0.w);
+            *reinterpret_cast<uint2 *>(&st.x[c_vec][w_off + 4]) = make_uint2(v1.x, v1.y);
+            *reinterpret_cast<uint2 *>(&st.x[c_vec][w_off + 6]) = make_uint2(v1.z, v1.w);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) st.x[c_vec][w_off + i] = __ldg(src + i);
         }
-    } else {
-        for (int c = int(warp); c < count; c += 8) {
-            st.q[c][lane] = __ldg(x_blk + size_t(row_map(c)) * size_t(words) + lane);
-        }
+    } else if (c_vec < active_cols) {
+        *reinterpret_cast<uint2 *>(&st.x[c_vec][w_off + 0]) = make_uint2(0u, 0u);
+        *reinterpret_cast<uint2 *>(&st.x[c_vec][w_off + 2]) = make_uint2(0u, 0u);
+        *reinterpret_cast<uint2 *>(&st.x[c_vec][w_off + 4]) = make_uint2(0u, 0u);
+        *reinterpret_cast<uint2 *>(&st.x[c_vec][w_off + 6]) = make_uint2(0u, 0u);
     }
     if (int(threadIdx.x) < kV2PrefillCols) {
         const int c = int(threadIdx.x);
@@ -318,99 +326,159 @@ __device__ __forceinline__ void v2_stage_prefill32_block(
     __syncthreads();
 }
 
-// Native wave32 sudot4 (dp4a_s8) step over up to 32 staged tokens in LDS, chunked by 4 for wave-uniform early exit.
-__device__ __forceinline__ void v2_sudot32_step(
-    const V2PrefillActStage & cur, int count, uint32_t t, int s,
-    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    int (&d_lo)[kV2PrefillCols], int (&d_hi)[kV2PrefillCols]) {
-    const uint32_t s_off = uint32_t(s << 3) + t;
+// Unified compile-time (FixedCode >= 0) vs runtime (FixedCode < 0) tile decoder adapter for FITQ 2.0 kernels.
+template<int FixedCode>
+struct V2TileDecoder {
+    static constexpr uint32_t kTw = uint32_t(fitq_tile_words(FixedCode));
+    static constexpr float kCentreShift = fitq_v2_gpu_centre_shift(uint8_t(FixedCode));
+    static constexpr bool kHasCentre = kCentreShift != 0.f;
+    static constexpr bool kXor = fitq_v2_gpu_xor_sign(uint8_t(FixedCode));
+    static constexpr uint8_t kBias = fitq_v2_gpu_bias(uint8_t(FixedCode));
+
+    WarpTileDecoder<FixedCode> dec;
+
+    __device__ __forceinline__ V2TileDecoder(uint8_t /*rt_code*/, uint32_t lane) : dec(lane) {}
+    __device__ __forceinline__ constexpr uint32_t tile_words() const { return kTw; }
+    __device__ __forceinline__ constexpr bool has_centre() const { return kHasCentre; }
+    __device__ __forceinline__ void decode_pair(
+        const uint32_t * t0, const uint32_t * t1, uint32_t lane,
+        uint32_t & a0, uint32_t & a1, uint32_t & a2, uint32_t & a3) const {
+        dec.template decode_tile_pair<kXor, kBias>(t0, t1, lane, a0, a1, a2, a3);
+    }
+    __device__ __forceinline__ void fold_pair(
+        float & acc_lo, float & acc_hi, int d_lo, int d_hi, const A8Act & act, size_t idx) const {
+        v2_fold_block128_pair<kHasCentre>(
+            acc_lo, acc_hi, d_lo, d_hi, kCentreShift, __ldg(act.amax + idx), kHasCentre ? __ldg(act.sum + idx) : 0);
+    }
+    __device__ __forceinline__ void fold_wmma(
+        const V2PrefillWmmaStage & st, int count, uint32_t lane,
+        const tqllm_hip::wmma::I32Acc (&d)[kV2PrefillColGroups],
+        float (&acc)[kV2PrefillColGroups][tqllm_hip::wmma::kAccRegs]) const;
+};
+
+template<>
+struct V2TileDecoder<-1> {
+    V2RuntimeTileDecoder dec;
+    float cshift;
+
+    __device__ __forceinline__ V2TileDecoder(uint8_t rt_code, uint32_t lane)
+        : dec(rt_code, lane), cshift(fitq_v2_gpu_centre_shift(rt_code)) {}
+    __device__ __forceinline__ uint32_t tile_words() const { return dec.tile_words(); }
+    __device__ __forceinline__ bool has_centre() const { return cshift != 0.f; }
+    __device__ __forceinline__ void decode_pair(
+        const uint32_t * t0, const uint32_t * t1, uint32_t lane,
+        uint32_t & a0, uint32_t & a1, uint32_t & a2, uint32_t & a3) const {
+        dec.decode_tile_pair(t0, t1, lane, a0, a1, a2, a3);
+    }
+    __device__ __forceinline__ void fold_pair(
+        float & acc_lo, float & acc_hi, int d_lo, int d_hi, const A8Act & act, size_t idx) const {
+        if (cshift != 0.f) {
+            v2_fold_block128_pair<true>(acc_lo, acc_hi, d_lo, d_hi, cshift, __ldg(act.amax + idx), __ldg(act.sum + idx));
+        } else {
+            v2_fold_block128_pair<false>(acc_lo, acc_hi, d_lo, d_hi, 0.f, __ldg(act.amax + idx), 0);
+        }
+    }
+    __device__ __forceinline__ void fold_wmma(
+        const V2PrefillWmmaStage & st, int count, uint32_t lane,
+        const tqllm_hip::wmma::I32Acc (&d)[kV2PrefillColGroups],
+        float (&acc)[kV2PrefillColGroups][tqllm_hip::wmma::kAccRegs]) const;
+};
+
+// Single source of truth for hot routed-expert codes specialized at compile time.
+constexpr uint8_t kV2HotCodes[5] = {
+    kFitqCodeFq3p5,
+    kFitqCodeFq3,
+    kFitqCodeFq2p5,
+    kFitqCodeFq4,
+    kFitqCodeFq2,
+};
+
+template<class Fn>
+__host__ __device__ __forceinline__ bool v2_dispatch_hot_code(uint8_t code, Fn && fn) {
+    static_assert(sizeof(kV2HotCodes) == 5u);
+    switch (code) {
+        case kFitqCodeFq3p5: fn.template operator()<kFitqCodeFq3p5>(); return true;
+        case kFitqCodeFq3:   fn.template operator()<kFitqCodeFq3>();   return true;
+        case kFitqCodeFq2p5: fn.template operator()<kFitqCodeFq2p5>(); return true;
+        case kFitqCodeFq4:   fn.template operator()<kFitqCodeFq4>();   return true;
+        case kFitqCodeFq2:   fn.template operator()<kFitqCodeFq2>();   return true;
+        default: return false;
+    }
+}
+
+// One 32-element K-step (2 x 16x16x16 INT8 WMMAs per active 16-column group) over warp-private st.w[warp] and st.x.
+// Enforces wavefront-local LDS ordering before reading st.w[warp] and before the next step overwrites it.
+__device__ __forceinline__ void v2_wmma_step(
+    const V2PrefillWmmaStage & st, int count, uint32_t warp, uint32_t lane, int s,
+    tqllm_hip::wmma::I32Acc (&d)[kV2PrefillColGroups]) {
+    namespace wmma = tqllm_hip::wmma;
+    wmma::wave_lds_barrier();
+    const int r = wmma::out_b_idx(lane);
 #pragma unroll
-    for (int cg = 0; cg < kV2PrefillCols / 4; ++cg) {
-        const int base = cg << 2;
-        if (base >= count) break;
+    for (int half = 0; half < 2; ++half) {
+        const wmma::I8Frag fa = wmma::load_i8_frag_seg4(&st.w[warp][r][half << 2], lane);
+        const int x_col = (s << 3) + (half << 2);
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int c = base + k;
-            if (c < count) {
-                const uint32_t x0 = cur.q[c][s_off];
-                const uint32_t x1 = cur.q[c][s_off + 4u];
-                d_lo[c] = tqllm_hip::dp4a_s8(int(a0), int(x0), d_lo[c]);
-                d_lo[c] = tqllm_hip::dp4a_s8(int(a2), int(x1), d_lo[c]);
-                d_hi[c] = tqllm_hip::dp4a_s8(int(a1), int(x0), d_hi[c]);
-                d_hi[c] = tqllm_hip::dp4a_s8(int(a3), int(x1), d_hi[c]);
+        for (int cg = 0; cg < kV2PrefillColGroups; ++cg) {
+            if (cg * 16 >= count) break;
+            const wmma::I8Frag fb = wmma::load_i8_frag_seg4(&st.x[cg * 16 + r][x_col], lane);
+            d[cg] = wmma::mma_i8(fa, fb, d[cg]);
+        }
+    }
+    if (s < 3) wmma::wave_lds_barrier();
+}
+
+template<bool HasCentre>
+__device__ __forceinline__ void v2_wmma_fold_block(
+    const V2PrefillWmmaStage & st, int count, uint32_t lane, float centre_shift,
+    const tqllm_hip::wmma::I32Acc (&d)[kV2PrefillColGroups],
+    float (&acc)[kV2PrefillColGroups][tqllm_hip::wmma::kAccRegs]) {
+    namespace wmma = tqllm_hip::wmma;
+    const int b_idx = wmma::out_b_idx(lane);
+#pragma unroll
+    for (int cg = 0; cg < kV2PrefillColGroups; ++cg) {
+        if (cg * 16 >= count) break;
+        const int c = cg * 16 + b_idx;
+        if (c < count) {
+            const float step = st.step[c];
+            const float ct = HasCentre ? __fmul_rn(centre_shift, float(st.qsum[c])) : 0.f;
+#pragma unroll
+            for (int i = 0; i < wmma::kAccRegs; ++i) {
+                const float dot = HasCentre ? __fsub_rn(float(d[cg][i]), ct) : float(d[cg][i]);
+                acc[cg][i] = __fadd_rn(acc[cg][i], __fmul_rn(dot, step));
             }
         }
     }
 }
 
-template<bool HasCentre>
-__device__ __forceinline__ void v2_sudot32_fold_block(
-    const V2PrefillActStage & cur, int count, uint32_t t, float centre_shift,
-    const int (&d_lo)[kV2PrefillCols], const int (&d_hi)[kV2PrefillCols],
-    float (&acc_lo)[kV2PrefillCols / 4], float (&acc_hi)[kV2PrefillCols / 4]) {
-#pragma unroll
-    for (int cg = 0; cg < kV2PrefillCols / 4; ++cg) {
-        const int base = cg << 2;
-        if (base >= count) break;
-        const int s_lo = reduce4_4way(d_lo[base + 0], d_lo[base + 1], d_lo[base + 2], d_lo[base + 3], t);
-        const int s_hi = reduce4_4way(d_hi[base + 0], d_hi[base + 1], d_hi[base + 2], d_hi[base + 3], t);
-        const int c = base + int(t);
-        if (c < count) {
-            v2_fold_block128_pair<HasCentre>(acc_lo[cg], acc_hi[cg], s_lo, s_hi, centre_shift,
-                                             cur.step[c], HasCentre ? cur.qsum[c] : 0);
-        }
-    }
+template<int FixedCode>
+__device__ __forceinline__ void V2TileDecoder<FixedCode>::fold_wmma(
+    const V2PrefillWmmaStage & st, int count, uint32_t lane,
+    const tqllm_hip::wmma::I32Acc (&d)[kV2PrefillColGroups],
+    float (&acc)[kV2PrefillColGroups][tqllm_hip::wmma::kAccRegs]) const {
+    v2_wmma_fold_block<kHasCentre>(st, count, lane, kCentreShift, d, acc);
 }
 
-// Compile-time specialized 32-column x 128-row prefill K-loop using native wave32 sudot4.
-template<int Code, class RowMap>
-__device__ __forceinline__ void v2_prefill32_loop(
-    const Mat & m, const A8Act & act, const RowMap & row_map, int count,
-    int rb, uint32_t warp, uint32_t lane, V2PrefillSmem & smem,
-    float (&acc_lo)[kV2PrefillCols / 4], float (&acc_hi)[kV2PrefillCols / 4]) {
-    constexpr uint32_t tw = uint32_t(fitq_tile_words(Code));
-    constexpr float kCentreShift = fitq_v2_gpu_centre_shift(uint8_t(Code));
-    constexpr bool kHasCentre = kCentreShift != 0.f;
-    constexpr bool kXor = fitq_v2_gpu_xor_sign(uint8_t(Code));
-    constexpr uint8_t kBias = fitq_v2_gpu_bias(uint8_t(Code));
-    const uint32_t t = lane & 3u;
-    const int nb = m.cols >> 7;
-    const int words = m.cols >> 2;
-    const uint32_t nt = uint32_t(m.rows) >> 4;
-    const uint32_t row_tile = uint32_t(rb) >> 4;
-    const size_t k_tile_stride = size_t(nt) * tw;
-    const uint32_t * w_base = static_cast<const uint32_t *>(m.p);
-    const auto * x_base = reinterpret_cast<const uint32_t *>(act.q);
-    const bool q_aligned16 = (reinterpret_cast<uintptr_t>(act.q) & 15u) == 0u;
-    const WarpTileDecoder<Code> dec(lane);
-
-    for (int b = 0; b < nb; ++b) {
-        v2_stage_prefill32_block(act, x_base, q_aligned16, words, nb, row_map, count, warp, lane, b, smem.stage, kHasCentre);
-        const uint32_t * tile0 = w_base + (size_t(uint32_t(b) << 3) * nt + row_tile) * tw;
-        int d_lo[kV2PrefillCols] = {}, d_hi[kV2PrefillCols] = {};
-#pragma unroll 1
-        for (int s = 0; s < 4; ++s) {
-            uint32_t a0, a1, a2, a3;
-            dec.template decode_tile_pair<kXor, kBias>(tile0, tile0 + k_tile_stride, lane, a0, a1, a2, a3);
-            tile0 += 2u * k_tile_stride;
-            v2_sudot32_step(smem.stage, count, t, s, a0, a1, a2, a3, d_lo, d_hi);
-        }
-        v2_sudot32_fold_block<kHasCentre>(smem.stage, count, t, kCentreShift, d_lo, d_hi, acc_lo, acc_hi);
-        __syncthreads();
-    }
+__device__ __forceinline__ void V2TileDecoder<-1>::fold_wmma(
+    const V2PrefillWmmaStage & st, int count, uint32_t lane,
+    const tqllm_hip::wmma::I32Acc (&d)[kV2PrefillColGroups],
+    float (&acc)[kV2PrefillColGroups][tqllm_hip::wmma::kAccRegs]) const {
+    if (cshift != 0.f) v2_wmma_fold_block<true>(st, count, lane, cshift, d, acc);
+    else v2_wmma_fold_block<false>(st, count, lane, 0.f, d, acc);
 }
 
-// Runtime-code 32-column x 128-row prefill K-loop for mixed-code FITQ 2.0 expert banks.
-template<class RowMap>
-__device__ __forceinline__ void v2_prefill32_loop_rt(
-    uint8_t code, const Mat & m, const A8Act & act, const RowMap & row_map, int count,
+// 64-column x 128-row prefill K-loop using native wave32 INT8 WMMA.
+// FixedCode >= 0 specializes WarpTileDecoder<FixedCode> at compile time; FixedCode < 0 uses V2RuntimeTileDecoder.
+template<int FixedCode, class RowMap>
+__device__ __forceinline__ void v2_prefill_loop(
+    uint8_t rt_code, const Mat & m, const A8Act & act, const RowMap & row_map, int count,
     int rb, uint32_t warp, uint32_t lane, V2PrefillSmem & smem,
-    float (&acc_lo)[kV2PrefillCols / 4], float (&acc_hi)[kV2PrefillCols / 4]) {
-    const V2RuntimeTileDecoder dec(code, lane);
+    float (&acc)[kV2PrefillColGroups][tqllm_hip::wmma::kAccRegs]) {
+    namespace wmma = tqllm_hip::wmma;
+    const V2TileDecoder<FixedCode> dec(rt_code, lane);
     const uint32_t tw = dec.tile_words();
-    const float cshift = fitq_v2_gpu_centre_shift(code);
-    const bool has_centre = (cshift != 0.f);
-    const uint32_t t = lane & 3u;
+    const bool has_centre = dec.has_centre();
+    const uint32_t g = lane >> 2, t = lane & 3u;
     const int nb = m.cols >> 7;
     const int words = m.cols >> 2;
     const uint32_t nt = uint32_t(m.rows) >> 4;
@@ -420,56 +488,89 @@ __device__ __forceinline__ void v2_prefill32_loop_rt(
     const bool q_aligned16 = (reinterpret_cast<uintptr_t>(act.q) & 15u) == 0u;
 
     for (int b = 0; b < nb; ++b) {
-        v2_stage_prefill32_block(act, x_base, q_aligned16, words, nb, row_map, count, warp, lane, b, smem.stage, has_centre);
-        int d_lo[kV2PrefillCols] = {}, d_hi[kV2PrefillCols] = {};
+        v2_stage_prefill_block(act, x_base, q_aligned16, words, nb, row_map, count, b, smem.stage, has_centre);
+        wmma::I32Acc d[kV2PrefillColGroups];
+#pragma unroll
+        for (int cg = 0; cg < kV2PrefillColGroups; ++cg) d[cg] = wmma::zero_i32();
 #pragma unroll 1
         for (int s = 0; s < 4; ++s) {
             uint32_t a0, a1, a2, a3;
-            dec.decode_tile_pair(tile0, tile0 + k_tile_stride, lane, a0, a1, a2, a3);
+            dec.decode_pair(tile0, tile0 + k_tile_stride, lane, a0, a1, a2, a3);
             tile0 += 2u * k_tile_stride;
-            v2_sudot32_step(smem.stage, count, t, s, a0, a1, a2, a3, d_lo, d_hi);
+            smem.stage.w[warp][g][t] = a0;
+            smem.stage.w[warp][g + 8u][t] = a1;
+            smem.stage.w[warp][g][4u + t] = a2;
+            smem.stage.w[warp][g + 8u][4u + t] = a3;
+            v2_wmma_step(smem.stage, count, warp, lane, s, d);
         }
-        if (has_centre) v2_sudot32_fold_block<true>(smem.stage, count, t, cshift, d_lo, d_hi, acc_lo, acc_hi);
-        else v2_sudot32_fold_block<false>(smem.stage, count, t, 0.f, d_lo, d_hi, acc_lo, acc_hi);
+        dec.fold_wmma(smem.stage, count, lane, d, acc);
         __syncthreads();
     }
 }
 
-__device__ __forceinline__ void v2_transpose_acc32_to_smem(
-    const float (&acc_lo)[kV2PrefillCols / 4], const float (&acc_hi)[kV2PrefillCols / 4],
-    int count, uint32_t warp, uint32_t lane, V2PrefillSmem & smem) {
-    const int local_r = int(warp) * 16 + int(lane >> 2);
-    const uint32_t t = lane & 3u;
+// Transpose one 32-column pass (2 WMMA column groups: cg = pass*2 + {0, 1}) into smem.dots[32][132].
+__device__ __forceinline__ void v2_transpose_wmma_acc_to_smem(
+    const float (&acc)[kV2PrefillColGroups][tqllm_hip::wmma::kAccRegs],
+    int pass, int pass_cnt, uint32_t warp, uint32_t lane, V2PrefillSmem & smem) {
+    namespace wmma = tqllm_hip::wmma;
+    const int b_idx = wmma::out_b_idx(lane);
+    const int warp_r0 = int(warp) * 16;
 #pragma unroll
-    for (int cg = 0; cg < kV2PrefillCols / 4; ++cg) {
-        const int c = (cg << 2) + int(t);
-        if (c < count) {
-            float * dest = smem.dots + c * kV2PrefillSmemStride + local_r;
-            dest[0] = acc_lo[cg];
-            dest[8] = acc_hi[cg];
+    for (int j = 0; j < 2; ++j) {
+        const int cg = pass * 2 + j;
+        const int local_c = j * 16 + b_idx;
+        if (local_c < pass_cnt) {
+            float * dst = smem.dots + local_c * kV2PrefillSmemStride + warp_r0;
+#pragma unroll
+            for (int i = 0; i < wmma::kAccRegs; ++i) {
+                dst[wmma::out_a_idx(lane, i)] = acc[cg][i];
+            }
         }
     }
     __syncthreads();
 }
 
-__device__ __forceinline__ void v2_dense_epilogue32(
-    const Mat & m, int token0, int block_row0, int tok_count, uint32_t warp, uint32_t lane,
-    const V2PrefillSmem & smem, void * out, A8OutMode mode) {
-    const auto & h = *static_cast<const FitqSlot *>(m.meta);
+// Shared 2-pass 32-column WMMA epilogue (transpose -> optional output FWHT-128 + signs -> store4).
+template<class OutRowMap, class StoreFn>
+__device__ __forceinline__ void v2_prefill_epilogue(
+    const FitqSlot & h, const float * sc_base, int block_row0, int count, uint32_t warp, uint32_t lane,
+    const float (&acc)[kV2PrefillColGroups][tqllm_hip::wmma::kAccRegs],
+    V2PrefillSmem & smem, const OutRowMap & out_row_map, StoreFn && store4) {
     const bool has_rot_out = h.rot_out_log2 != 0u;
     const float gain = has_rot_out ? kV2Gain128 : 1.f;
     const int r0 = block_row0 + (int(lane) << 2);
-    const float4 sc = *reinterpret_cast<const float4 *>(static_cast<const float *>(m.aux) + r0);
+    const float4 sc = *reinterpret_cast<const float4 *>(sc_base + r0);
 
-    const int c_iters = (tok_count + 7) >> 3;
-    for (int it = 0; it < c_iters; ++it) {
-        const int c = (it << 3) + int(warp);
-        if (c >= tok_count) break;
-        const float4 d4 = *reinterpret_cast<const float4 *>(smem.dots + c * kV2PrefillSmemStride + (int(lane) << 2));
-        float v[4];
-        v2_finish_block128(h, d4, sc, has_rot_out, gain, r0, int(lane), v);
-        v2_store_dense_out4(out, size_t(token0 + c) * size_t(m.rows) + size_t(r0), v, mode);
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int c_off = pass * 32;
+        if (c_off >= count) break;
+        const int pass_cnt = min(32, count - c_off);
+        v2_transpose_wmma_acc_to_smem(acc, pass, pass_cnt, warp, lane, smem);
+        const int c_iters = (pass_cnt + 7) >> 3;
+        for (int it = 0; it < c_iters; ++it) {
+            const int c = (it << 3) + int(warp);
+            if (c >= pass_cnt) break;
+            const float4 d4 = *reinterpret_cast<const float4 *>(smem.dots + c * kV2PrefillSmemStride + (int(lane) << 2));
+            float v[4];
+            v2_finish_block128(h, d4, sc, has_rot_out, gain, r0, int(lane), v);
+            store4(out_row_map(c_off + c), r0, v);
+        }
+        if (pass == 0 && count > 32) __syncthreads();
     }
+}
+
+__device__ __forceinline__ void v2_dense_epilogue(
+    const Mat & m, int token0, int block_row0, int tok_count, uint32_t warp, uint32_t lane,
+    const float (&acc)[kV2PrefillColGroups][tqllm_hip::wmma::kAccRegs],
+    V2PrefillSmem & smem, void * out, A8OutMode mode) {
+    const auto & h = *static_cast<const FitqSlot *>(m.meta);
+    v2_prefill_epilogue(
+        h, static_cast<const float *>(m.aux), block_row0, tok_count, warp, lane, acc, smem,
+        V2OffsetRowMap{token0},
+        [&](int tok, int r0, const float (&v)[4]) {
+            v2_store_dense_out4(out, size_t(tok) * size_t(m.rows) + size_t(r0), v, mode);
+        });
 }
 
 // ---- Dense packed-code kernels (instantiated across fitq2_dense_lo_hip.hip & fitq2_dense_hi_hip.hip) ----
@@ -580,7 +681,7 @@ __global__ void __launch_bounds__(128) fitq2_decode_k(
 }
 
 template<int Code>
-__global__ void __launch_bounds__(256) fitq2_prefill32_fused_k(
+__global__ void __launch_bounds__(256) fitq2_prefill64_fused_k(
     Mat m, A8Act act, int tokens, void * __restrict__ out, A8OutMode mode) {
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
     const uint32_t warp = uint32_t(threadIdx.x) >> 5;
@@ -589,11 +690,10 @@ __global__ void __launch_bounds__(256) fitq2_prefill32_fused_k(
     const int tok_count = min(kV2PrefillCols, tokens - token0);
 
     __shared__ V2PrefillSmem smem;
-    float acc_lo[kV2PrefillCols / 4] = {}, acc_hi[kV2PrefillCols / 4] = {};
-    v2_prefill32_loop<Code>(m, act, V2OffsetRowMap{token0}, tok_count,
-                            block_row0 + int(warp) * 16, warp, lane, smem, acc_lo, acc_hi);
-    v2_transpose_acc32_to_smem(acc_lo, acc_hi, tok_count, warp, lane, smem);
-    v2_dense_epilogue32(m, token0, block_row0, tok_count, warp, lane, smem, out, mode);
+    float acc[kV2PrefillColGroups][tqllm_hip::wmma::kAccRegs] = {};
+    v2_prefill_loop<Code>(
+        uint8_t(Code), m, act, V2OffsetRowMap{token0}, tok_count, block_row0 + int(warp) * 16, warp, lane, smem, acc);
+    v2_dense_epilogue(m, token0, block_row0, tok_count, warp, lane, acc, smem, out, mode);
 }
 
 template<int Code>
@@ -628,10 +728,12 @@ void launch_v2_dense_hip(const Mat & m, A8Act act, int tokens, int tile, int spl
             launch_v2_decode_code<Code>(m, act, tokens, grid, accum, nullptr, mode, s);
         }
     } else if (tile == 32 && splits == 1) {
+        // plan_v2_dense_mma() uses tile == 32 as the shared prefill-mode sentinel; HIP tiles 64 columns via WMMA.
         if (!out || !m.meta || !m.aux) throw std::invalid_argument("FITQ2 prefill: out/meta/aux must be non-null");
-        const dim3 grid(unsigned((uint64_t(tokens) + 31u) / 32u), unsigned(m.rows >> 7), 1u);
+        const dim3 grid(unsigned((uint64_t(tokens) + uint64_t(kV2PrefillCols - 1)) / uint64_t(kV2PrefillCols)),
+                        unsigned(m.rows >> 7), 1u);
         v2_check_grid(grid, 256u, "FITQ2 prefill");
-        fitq2_prefill32_fused_k<Code><<<grid, 256, 0, s>>>(m, act, tokens, out, mode);
+        fitq2_prefill64_fused_k<Code><<<grid, 256, 0, s>>>(m, act, tokens, out, mode);
     } else {
         throw std::invalid_argument("FITQ2 hip: unsupported tile/splits combination");
     }

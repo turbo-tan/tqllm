@@ -208,8 +208,8 @@ void test_dense_all_16_codes() {
             }
             CHK(worst_dq <= 2e-3);
 
-            // 2. Dense project_a8 across n = 1, 4, 8 (decode) and n = 13, 35 (prefill <=16 & >16)
-            const int max_n = 35;
+            // 2. Dense project_a8 across n = 1, 4, 8 (decode) and n = 13, 35, 70 (WMMA <=16, 2-pass <=64, multi-CTA >64)
+            const int max_n = 70;
             const auto x_all = make_inputs(cols, max_n, seed++);
             DevBuf<float> d_x{x_all.size()};
             d_x.put(x_all);
@@ -221,7 +221,7 @@ void test_dense_all_16_codes() {
             }
 
             std::vector<float> y1_col0;
-            for (int n : {1, 4, 8, 13, 35}) {
+            for (int n : {1, 4, 8, 13, 35, 70}) {
                 DevBuf<float> d_y{size_t(n) * size_t(rows)};
                 const size_t ws_bytes = fmt->a8_workspace_bytes(m, n, false);
                 DevBuf<char> d_ws{ws_bytes};
@@ -507,6 +507,11 @@ void test_routed_experts_mixed_codes() {
         ck(cudaMemset(d_yu_nosh.p, 0, size_t(total) * size_t(rows) * sizeof(float)));
         ck(cudaMemset(d_ex.p, 0xFF, ex_bytes));
         fmt->expert_gateup_a8(mg, mu, rows, d_x.p, r_ded, {d_yg_nosh.p}, {d_yu_nosh.p}, false, nullptr, nullptr, {}, d_ex.p);
+        // Also verify fused splits==1 flat decode with bf16=true and extra_workspace=nullptr matches F32 rounded to BF16
+        DevBuf<__nv_bfloat16> d_yg_bf16{size_t(total) * size_t(rows)}, d_yu_bf16{size_t(total) * size_t(rows)};
+        ck(cudaMemset(d_yg_bf16.p, 0, size_t(total) * size_t(rows) * sizeof(__nv_bfloat16)));
+        ck(cudaMemset(d_yu_bf16.p, 0, size_t(total) * size_t(rows) * sizeof(__nv_bfloat16)));
+        fmt->expert_gateup_a8(mg, mu, rows, nullptr, r_flat, {d_yg_bf16.p}, {d_yu_bf16.p}, true, nullptr, nullptr, shared, nullptr);
         ck(cudaDeviceSynchronize());
 
         const auto yg_f = d_yg_flat.get(size_t(total) * size_t(rows));
@@ -515,10 +520,16 @@ void test_routed_experts_mixed_codes() {
         const auto yu_d = d_yu_ded.get(size_t(total) * size_t(rows));
         const auto yg_ns = d_yg_nosh.get(size_t(total) * size_t(rows));
         const auto yu_ns = d_yu_nosh.get(size_t(total) * size_t(rows));
+        const auto yg_b = d_yg_bf16.get(size_t(total) * size_t(rows));
+        const auto yu_b = d_yu_bf16.get(size_t(total) * size_t(rows));
         CHK(std::memcmp(yg_f.data(), yg_d.data(), yg_f.size() * sizeof(float)) == 0);
         CHK(std::memcmp(yu_f.data(), yu_d.data(), yu_f.size() * sizeof(float)) == 0);
         CHK(std::memcmp(yg_f.data(), yg_ns.data(), yg_f.size() * sizeof(float)) == 0);
         CHK(std::memcmp(yu_f.data(), yu_ns.data(), yu_f.size() * sizeof(float)) == 0);
+        for (size_t i = 0; i < yg_f.size(); ++i) {
+            CHK(__bfloat162float(yg_b[i]) == __bfloat162float(__float2bfloat16_rn(yg_f[i])));
+            CHK(__bfloat162float(yu_b[i]) == __bfloat162float(__float2bfloat16_rn(yu_f[i])));
+        }
 
         for (int a = 0; a < total; ++a) {
             const int sl = slots[size_t(a)];
@@ -534,11 +545,11 @@ void test_routed_experts_mixed_codes() {
         }
     }
 
-    // 2. Grouped prefill across all 15 packed codes (slots 0..14 all nonzero incl. fq1=3, fq3p5=35 [>32!],
-    //    asymmetric slot 1 [fq3p5/fq6], and slot 15 count=0 for empty-slot handling + shared_row_map + null host_counts)
+    // 2. Grouped prefill across all 15 packed codes: covers >64 multi-tile (70), 33..64 2-pass epilogue (35),
+    //    17..32 single-pass multi-group (19), <=16 (1..8, incl. fq1=3), and zero-count (slot 15) + shared_row_map + null host_counts
     {
-        const std::vector<int> h_counts = {35, 19, 8, 15, 3, 1, 4, 3, 2, 5, 6, 7, 2, 3, 4, 0};
-        const int cap = 35;
+        const std::vector<int> h_counts = {70, 35, 19, 8, 3, 1, 4, 3, 2, 5, 6, 7, 2, 3, 4, 0};
+        const int cap = 70;
         int total_a = 0;
         for (int c : h_counts) total_a += c;
         const int n_tok = (total_a + topk - 1) / topk;
