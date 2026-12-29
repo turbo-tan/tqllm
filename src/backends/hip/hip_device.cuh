@@ -36,6 +36,11 @@ constexpr uint32_t kWave32Mask = 0xffffffffu;
 // Wave32 wrappers over ROCm 7.x 64-bit warp-sync builtins (keeps native warp-sync enabled globally).
 // Cast to unsigned long long (not uint64_t / unsigned long) so non-template overloads like __hip_bfloat162 match on LP64.
 template <class T>
+__device__ __forceinline__ T shfl(uint32_t mask, T val, int src_lane, int width = 32) {
+    return __shfl_sync(static_cast<unsigned long long>(mask), val, src_lane, width);
+}
+
+template <class T>
 __device__ __forceinline__ T shfl_xor(uint32_t mask, T val, int lane_mask, int width = 32) {
     return __shfl_xor_sync(static_cast<unsigned long long>(mask), val, lane_mask, width);
 }
