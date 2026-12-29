@@ -31,7 +31,7 @@ int32_t nccl_transport_version() noexcept;
 std::unique_ptr<TpComm::Transport> make_nccl_transport(int rank, int world, std::unique_ptr<CtlStar> ctl);
 #else
 inline int32_t nccl_transport_version() noexcept { return 0; }
-inline std::unique_ptr<TpComm::Transport> make_nccl_transport(int, int, std::unique_ptr<CtlStar>) {
+inline std::unique_ptr<TpComm::Transport> make_nccl_transport(int, int, std::unique_ptr<CtlStar> &&) {
     throw std::logic_error("tp: negotiated NCCL without NCCL support compiled in");
 }
 #endif
