@@ -486,7 +486,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // TQFN_KV_GROW_REPLY: the reply's rows past the first kReplyRows are mapped while it is written (grow_reply)
     const size_t reserve = tqllm::flashnext::reply_reserve_rows(count, tqllm::flashnext::kv_grow_reply_on() && cur_imgs.empty());
     const bool kv_host = kv_host_enabled(f_.cp.get());
-    const size_t kv_keep = size_t(fn_kv_host_keep(*f_.cp));
+    const size_t kv_keep = size_t(fn_kv_host_keep(*f_.cp)); const int kv_cards = tqllm::flashnext::kv_world(bool(f_.cp->run.split), f_.cp->run.small_card, f_.cp->run.ranges.size());
     const bool need_mtp = f_.mtp_cache != nullptr && f_.drafts > 0 && !f_.cp->run.self_spec;
     auto host_ram = [&](size_t rows, bool new_state) {  // this request's, on `rows` rows of state
         const uint64_t ring_left = 2 * (f_.tier_ring_half - std::min<uint64_t>(f_.tier_ring_half, DecodeModel::stage().ring_half_bytes()));
@@ -994,7 +994,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         t.chunk = arena_chunk; t.sub = std::min(f_.cp->run.tune.sub, block);
         t.policy.may_cut = chat || caching();
         const bool uses_qsa = P0 + plan_T > sparse_from_plan;
-        const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
+        const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_plan_buffer_rows(kv_keep, kv_cards, chunk) : 0;
         const size_t gather_bytes = planned_host_gather_bytes(checkpoint, kv_host, uses_qsa, plan_cap, kv_keep, plan_grid, gather_rb);
         t.context_bytes = tqllm::prefill_add_sat(tqllm::prefill_context_bytes(plan_cap, block, attn, checkpoint.attention_kvheads, checkpoint.attention_dim,
                                                                               c.index_dim, 4, 2048, f_.mem_shape.kv_pos_bytes, uses_qsa, kv_dev_rows), gather_bytes);
@@ -1279,7 +1279,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                                              size_t(64) << 20, qsa_active, score_elem ? score_elem : 4);
                 tn.arena_bytes = score_elem == 0 ? tqllm::prefill_arena_req(f_.arena_prefill, std::max(256, n), 0, checkpoint.attention_heads,
                                                                             size_t(64) << 20, false) : areq;
-                const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
+                const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_plan_buffer_rows(kv_keep, kv_cards, chunk) : 0;
                 const size_t gather_bytes = planned_host_gather_bytes(checkpoint, kv_host, qsa_active, plan_cap, kv_keep, false, gather_rb);
                 const size_t ctx_b = tqllm::prefill_add_sat(tqllm::prefill_context_bytes(plan_cap, block, unalloc_attn, checkpoint.attention_kvheads,
                                                                 checkpoint.attention_dim, c.index_dim, 4, 2048,
@@ -1426,7 +1426,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             for (size_t l = 0; l <= S().model_->att.size(); ++l)
                 if ((l < S().model_->att.size() ? S().model_->att[l] : S().model_->mtp_att).qsa) ++idx_layers;
         const size_t idx_resident = size_t(idx_layers) * tqllm::prefill_index_bytes(plan_cap, c.index_dim, 4, f_.mem_shape.kv_pos_bytes,
-            kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0);
+            kv_host ? tqllm::flashnext::kv_plan_buffer_rows(kv_keep, kv_cards, chunk) : 0);
         const size_t kv_resident = tqllm::flashnext::ledger_resident_credit(
             plan_sized_context, S().model_ ? S().model_->kv_device_bytes() : 0, idx_resident, plan.need, std::max(plan.trunk_peak, plan.catchup_peak));
         if (tqllm::debug_on("mem")) std::fprintf(stderr, "LEDGER plan credit: %.0f MB of the need already allocated (K/V %.0f MB, indexer keys %.0f MB)\n",
@@ -1843,11 +1843,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             size_t(next_end) > kv_init_device_rows(*f_.cp, size_t(S().model_->kv_capacity), kv_keep)) {
             const bool had_any_host = std::any_of(S().model_->att.begin(), S().model_->att.end(),
                 [](const auto & a) { return a.k && a.k->vmm && (a.k->any_host() || a.v->any_host()); });
-            const int cards = S().model_->kv_cards();
             const size_t share = kv_init_device_rows(*f_.cp, size_t(S().model_->kv_capacity), kv_keep);
-            const size_t most = f_.cp->rt.kv_plan_rows ? share
-                : tqllm::flashnext::kv_device_rows(tqllm::flashnext::kv_host_keep(kv_keep, cards), std::max(chunk, 16384));
-            const bool moved = tqllm::flashnext::kv_chunk_moves(size_t(e), size_t(next_end), share, kv_keep, cards) &&
+            const size_t most = f_.cp->rt.kv_plan_rows ? share : tqllm::flashnext::kv_plan_buffer_rows(kv_keep, kv_cards, chunk);
+            const bool moved = tqllm::flashnext::kv_chunk_moves(size_t(e), size_t(next_end), share, kv_keep, kv_cards) &&
                                S().model_->kv_make_room(size_t(next_end), most, free_now(), kv_headroom) > 0;
             kv_moved = kv_moved || moved;
             if (moved && !had_any_host) ++f_.cp->rt.kv_epoch;

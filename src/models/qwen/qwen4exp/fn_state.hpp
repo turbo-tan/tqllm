@@ -316,7 +316,7 @@ inline int fn_kv_host_keep(const Checkpoint & cp) {
 // mtp_kv_prefill, state import) and DecodeModel::apply_kv_plan_rows use it.
 inline size_t kv_init_device_rows(const Checkpoint & cp, size_t cap, size_t kv_keep) {
     const int world = tqllm::flashnext::kv_world(bool(cp.run.split), cp.run.small_card, cp.run.ranges.size());
-    return std::min(cap, std::max(tqllm::flashnext::kv_device_rows(tqllm::flashnext::kv_host_keep(kv_keep, world)), cp.rt.kv_plan_rows));
+    return tqllm::flashnext::kv_alloc_buffer_rows(cap, kv_keep, world, cp.rt.kv_plan_rows);
 }
 struct AttentionState { std::unique_ptr<KvBuf> k, v;
                         std::unique_ptr<Device<__nv_bfloat16>> dense_k, dense_v; int dense_read_cap = 0, dense_alloc_cap = 0;

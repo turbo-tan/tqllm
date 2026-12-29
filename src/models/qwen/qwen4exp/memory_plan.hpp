@@ -346,6 +346,14 @@ inline size_t kv_chunk_device_rows(size_t most, const std::vector<KvHeld> & bufs
 }
 // The cards that share the K/V of one sequence (kv_host_keep's `world`): --split layer on cards that are not small.
 inline int kv_world(bool split, bool small_card, size_t ranks) { return split && !small_card ? int(ranks) : 1; }
+// Device rows of one K/V buffer under this plan (`world` cards share a sequence's K/V): shared by buffer allocation
+// (kv_alloc_buffer_rows) and prefill planning (context_bytes, chunk retune, indexer credit, and kv_make_room).
+inline size_t kv_plan_buffer_rows(size_t kv_keep, int world, int chunk = kPrefillChunkMax) {
+    return kv_device_rows(kv_host_keep(kv_keep, world), std::max(chunk, 16384));
+}
+inline size_t kv_alloc_buffer_rows(size_t cap, size_t kv_keep, int world, size_t kv_plan_rows = 0) {
+    return std::min(cap, std::max(kv_plan_buffer_rows(kv_keep, world, kPrefillChunkMax), kv_plan_rows));
+}
 // Whether old pages may go to host memory between two chunks: past the same length as after the prompt (kv_host_moves, `world`
 // cards keep `world` times the rows), and only when the next chunk ends past the rows the device holds.
 inline bool kv_chunk_moves(size_t written_rows, size_t rows_end, size_t device_rows, size_t keep, int world) {

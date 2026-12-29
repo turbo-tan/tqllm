@@ -229,6 +229,8 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
             PersistentAlloc keep;
             res_keep = std::make_unique<Device<float>>(size_t(DecodeModel::FullStepGraphs::kMaxN) * width);
         }
+        // the rows this step writes on the device (a replay writes only them): an unwritten page is mapped when
+        // a step first writes it (kv_step_rows; #241 round 3), not the bucket's rows up front
         bool host_kv_step = false;
         for (int sl = fg_lo; sl < fg_hi; ++sl) {
             const int phys = self.phys_layer(sl);
