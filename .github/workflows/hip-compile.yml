@@ -68,7 +68,7 @@ jobs:
             test-ctl-star test-lockstep test-kv-store test-graph-ownership \
             test-exact-strict test-scheduler-chunked-prefill \
             test-kv-mem-count test-graph-runner test-tp-comm-host \
-            test-tp-comm-inproc test-hip-device test-nemochonk-hip \
+            test-tp-comm-inproc test-hip-device test-nemochonk-hip test-fitq2-hip \
             test-nemochonk-ref test-nemochonk-plan
       - name: Run CPU and host tests in HIP build
         run: |

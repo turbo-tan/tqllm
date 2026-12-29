@@ -37,7 +37,6 @@ void register_mxfp8() {}
 void register_fp8t() {}
 void register_fq4() {}
 void register_fitq() {}
-void register_fitq2() {}
 }  // namespace tqllm::formats
 
 namespace tqllm {

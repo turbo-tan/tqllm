@@ -132,6 +132,15 @@ set(TQLLM_HIP_CU_SOURCES
   src/models/mistral/nemochonk/nemochonk_attn.cu
 )
 set_source_files_properties(${TQLLM_HIP_CU_SOURCES} PROPERTIES LANGUAGE HIP)
+# Preserve explicit __fadd_rn/__fmul_rn separate rounding in FITQ 2.0 kernels (matching CUDA & cpu_fitq2 -ffp-contract=off).
+set_source_files_properties(
+  ${TQ_HIP_SRC}/fitq2_act_hip.hip
+  ${TQ_HIP_SRC}/fitq2_dense_plain8_hip.hip
+  ${TQ_HIP_SRC}/fitq2_dense_lo_hip.hip
+  ${TQ_HIP_SRC}/fitq2_dense_hi_hip.hip
+  ${TQ_HIP_SRC}/fitq2_experts_hip.hip
+  PROPERTIES COMPILE_OPTIONS "-ffp-contract=off"
+)
 
 set(TQLLM_HIP_SOURCES
   src/engine/model.cpp
@@ -145,6 +154,7 @@ set(TQLLM_HIP_SOURCES
   src/formats/weight/weight_registry.cpp
   src/formats/weight/fp.cpp
   src/formats/weight/mxfp4.cpp
+  src/formats/weight/fitq/fitq2.cpp
   src/experts/mixed_expert_cache.cpp
   src/experts/mixed_expert_cache_ops.cpp
   src/experts/mixed_expert_cache_tier.cpp
@@ -171,6 +181,11 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/fp_hip.hip
   ${TQ_HIP_SRC}/mxfp4_hip.hip
   ${TQ_HIP_SRC}/mxfp4_experts_hip.hip
+  ${TQ_HIP_SRC}/fitq2_act_hip.hip
+  ${TQ_HIP_SRC}/fitq2_dense_plain8_hip.hip
+  ${TQ_HIP_SRC}/fitq2_dense_lo_hip.hip
+  ${TQ_HIP_SRC}/fitq2_dense_hi_hip.hip
+  ${TQ_HIP_SRC}/fitq2_experts_hip.hip
   ${TQ_HIP_SRC}/moe_hip.hip
   ${TQ_HIP_SRC}/nemochonk_stubs_hip.cpp
   ${TQ_HIP_SRC}/builtin_hip.cpp
@@ -236,6 +251,12 @@ if(BUILD_TESTING)
   target_link_libraries(test-nemochonk-hip PRIVATE tqllm-nemochonk-host tqllm)
   add_test(NAME nemochonk-hip COMMAND test-nemochonk-hip)
 
-  list(APPEND TQLLM_BACKEND_GPU_TESTS kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device nemochonk-hip)
+  add_executable(test-fitq2-hip tests/fitq2_hip.cpp)
+  target_include_directories(test-fitq2-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_include_directories(test-fitq2-hip PRIVATE ${TQ_HIP_SRC})
+  target_link_libraries(test-fitq2-hip PRIVATE tqllm-nemochonk-host tqllm)
+  add_test(NAME fitq2-hip COMMAND test-fitq2-hip)
+
+  list(APPEND TQLLM_BACKEND_GPU_TESTS kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device nemochonk-hip fitq2-hip)
   set_tests_properties(${TQLLM_BACKEND_GPU_TESTS} PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
 endif()
