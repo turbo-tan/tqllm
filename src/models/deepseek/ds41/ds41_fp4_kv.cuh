@@ -5,13 +5,13 @@
 // For dim multiple of 32, both sections and the row stride are 16-byte aligned.
 #include <cstddef>
 #include <cstdint>
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 #include <cuda_runtime.h>
 #endif
 
 namespace tqllm_cuda {
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 #define DS41_FP4_HD __host__ __device__ __forceinline__
 #else
 #define DS41_FP4_HD inline
@@ -27,7 +27,7 @@ DS41_FP4_HD constexpr size_t ds41_fp4_row_bytes(int dim, int blk) {
 
 #undef DS41_FP4_HD
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 
 // Exact branchless E2M1 decode for all 16 4-bit codes, preserving -0.0f for code 8.
 __device__ __forceinline__ float ds41_decode_e2m1_f32(uint32_t c) {

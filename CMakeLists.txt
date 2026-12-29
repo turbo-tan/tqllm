@@ -765,6 +765,7 @@ if(TQLLM_CUDA)
     src/models/deepseek/ds41/ds41_cuda_prefill_moe.cpp
     src/models/deepseek/ds41/ds41_cuda_super_prefill.cpp src/models/deepseek/ds41/ds41_kernels.cu
     src/models/deepseek/ds41/ds41_attn.cu src/models/deepseek/ds41/ds41_attn_mqa.cu
+    src/models/deepseek/ds41/ds41_attn_mqa_pack4.cu
     src/models/deepseek/ds41/ds41_attn_mqa_tc.cu src/models/deepseek/ds41/ds41_idx_tc.cu
     src/models/deepseek/ds41/ds41_dspark.cpp src/models/deepseek/ds41/ds41_dspark_attn.cu
     src/models/deepseek/ds41/ds41_dspark_kernels.cu)

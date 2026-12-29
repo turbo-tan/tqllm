@@ -3,7 +3,6 @@
 //   - ds41_dspark_gather_row / add_argmax / conf_dot: device-side Markov + confidence head step
 //   - ds41_dspark_f32_to_half_rowscale / scale_rows: power-of-two FP16 overflow guard for fc(taps_)
 #include "ds41_kernels.cuh"
-#include "common.cuh"
 #include "common_kernels.cuh"
 
 #include <cuda_bf16.h>

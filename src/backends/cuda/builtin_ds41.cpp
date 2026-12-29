@@ -259,7 +259,7 @@ void register_ds41() {
                                 hf_folder_arch(p.string()) == "deepseek41";
                      }, [](const std::string &m, const std::string &, uint32_t c, int slots, const EngineOptions &o) {
                          one_slot(slots, "DeepSeek-V4.1");
-                         tqllm::require_mma("DeepSeek-V4.1 (CUDA engine)");
+                         tqllm::require_bf16("DeepSeek-V4.1");
                          if (o.native_mtp || !o.lora.empty())
                              throw std::invalid_argument("DeepSeek-V4.1 does not support --mtp or LoRA (pass a DSpark drafter via -md)");
                          if (o.split_experts || (o.tp_world > 1 && !o.split_layers))

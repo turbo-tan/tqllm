@@ -1848,7 +1848,7 @@ std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint
                                         size_t keep_free, size_t *planned_experts, bool prompt_reuse,
                                         size_t host_avail, const std::string &draft_model, bool dspark_cpu_experts,
                                         int prefill_int8) {
-    require_mma("DeepSeek-V4.1 (CUDA engine)");
+    require_bf16("DeepSeek-V4.1");
     ds41_validate_schema(g, cfg);
     const double limit = g.num("deepseek41.context_length", 1048576);
     if (!context || context > limit || context > 1048576 || range.lo >= range.hi || range.hi > uint32_t(cfg.n_layer))
