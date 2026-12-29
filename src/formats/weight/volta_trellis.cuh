@@ -944,8 +944,10 @@ void launch_mv(fntk::BankOf<C> wa, fntk::BankOf<C> wb, bool has_b, const __half 
     }
     const int max_nc = MODE == 0 ? (ids ? 1 : std::min(n, 8)) : kDedupCols;
     const size_t smem = size_t(max_nc) * size_t(cols) * sizeof(__half);
-    // Pre-rotate x once for NC1/Dedup calls (zero smem -> high SM occupancy) or huge cols > 48 KB smem
-    if (((nc1 || MODE == 1) && xr_bytes <= (size_t(2) << 20)) || smem > size_t(48) * 1024) {
+    // ex_simt_mv_k's cin / cout share the 48 KB with x: 8 columns of 3072 fill it alone, and that launch was refused
+    constexpr size_t kOwnSmem = 2 * kDedupCols * sizeof(int);
+    // Pre-rotate x once for NC1/Dedup calls (zero smem -> high SM occupancy) or when x does not fit beside them
+    if (((nc1 || MODE == 1) && xr_bytes <= (size_t(2) << 20)) || smem + kOwnSmem > size_t(48) * 1024) {
         bool temp_alloc = false;
         __half * xr = get_xr_scratch(xr_bytes, s, temp_alloc);
         const int blocks = MIX ? cols / 640 : cols / 128;
