@@ -194,10 +194,16 @@ int test_decode_rules_kv_keep() {
         // Prefill plan (kv_plan_buffer_rows) and KvBuf share allocation (kv_alloc_buffer_rows) must count the same
         // world-scaled device rows under --split layer (world = 2), including partial-bank loads at baseline keep=65536.
         for (size_t keep_rows : {size_t(65536), size_t(rank_keep)}) {
+            const size_t raw_plan = kv_plan_buffer_rows(keep_rows, /*world=*/2, kPrefillChunkMax);
+            check(raw_plan == kv_device_rows(kv_host_keep(keep_rows, 2), kPrefillChunkMax) &&
+                  raw_plan - kv_plan_buffer_rows(keep_rows, /*world=*/1, kPrefillChunkMax) == 2 * keep_rows,
+                  "2-GPU --split layer kv_plan_buffer_rows scales keep by world=2 (raw_plan=" + std::to_string(raw_plan) + ")");
             for (size_t cap_rows : {size_t(262144), size_t(524288)}) {
-                const size_t planned_cap = std::min(cap_rows, kv_plan_buffer_rows(keep_rows, /*world=*/2, kPrefillChunkMax));
+                const size_t planned_cap = std::min(cap_rows, raw_plan);
                 const size_t alloc_share = kv_alloc_buffer_rows(cap_rows, keep_rows, /*world=*/2);
-                check(planned_cap == alloc_share,
+                const size_t alloc_plan = kv_alloc_buffer_rows(cap_rows, keep_rows, /*world=*/2, 320000);
+                check(planned_cap == alloc_share &&
+                      alloc_plan == std::min(cap_rows, std::max<size_t>(raw_plan, 320000)),
                       "2-GPU --split layer planned K/V rows match allocated buffer share (keep=" +
                       std::to_string(keep_rows) + ", cap=" + std::to_string(cap_rows) + ", planned=" +
                       std::to_string(planned_cap) + ", alloc=" + std::to_string(alloc_share) + ")");
