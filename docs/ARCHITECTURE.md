@@ -26,7 +26,8 @@ when it is asked for one. In CUDA builds on Linux all tests share one copy of th
 ## Kernels
 
 The [kernel map](reference/kernels.html) (open it in a browser) shows where the CUDA kernels live: one overview, and a
-chart with the source files for each part. `tests/test_kernel_map.py` fails when the map names a file that is gone or
+chart with the source files for each part. Its Platforms part shows what CUDA, Metal, Vulkan and the CPU share, and where
+an AMD backend would fit. `tests/test_kernel_map.py` fails when the map names a file that is gone or
 misses a folder with kernels.
 
 ```
