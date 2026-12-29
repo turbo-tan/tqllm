@@ -62,18 +62,33 @@ inline cudaError_t cudaEventRecordWithFlags(cudaEvent_t ev, cudaStream_t s = nul
 #endif
     return hipEventRecordWithFlags(ev, s, flags);
 }
+// ROCm 7.1.1 hipStreamEndCapture writes an uninitialized Graph* into *out on non-invalidated errors;
+// always clear *out on failure so callers like abort_stream_capture() never pass garbage to hipGraphDestroy.
+inline cudaError_t cudaStreamEndCapture(cudaStream_t s, cudaGraph_t * out) {
+    cudaGraph_t g = nullptr;
+    const cudaError_t e = hipStreamEndCapture(s, out ? &g : nullptr);
+    if (out) *out = (e == hipSuccess) ? g : nullptr;
+    return e;
+}
 // hipMemcpyPeerAsync is neither PTDS-remapped nor graph-captured in ROCm 7.1.1: route null stream explicitly, use
-// capture-aware D2D hipMemcpyAsync on same-device copies, and refuse cross-device peer copies during active capture.
+// capture-aware D2D hipMemcpyAsync on valid same-device copies, and invalidate capture + set last error on cross-device
+// peer copies inside active capture.
 inline cudaError_t cudaMemcpyPeerAsync(void * dst, int dst_dev, const void * src, int src_dev, size_t bytes,
                                        cudaStream_t s = nullptr) {
 #ifdef HIP_API_PER_THREAD_DEFAULT_STREAM
     if (!s) s = hipStreamPerThread;
 #endif
-    if (dst_dev == src_dev) return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, s);
     hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
-    if (hipStreamIsCapturing(s, &st) == hipSuccess && st != hipStreamCaptureStatusNone)
-        return hipErrorStreamCaptureUnsupported;
-    return hipMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, s);
+    if (const cudaError_t qe = hipStreamIsCapturing(s, &st); qe != hipSuccess) return qe;
+    if (dst_dev != src_dev) {
+        if (st == hipStreamCaptureStatusActive) return hipStreamQuery(s);  // invalidates s + sets hipGetLastError()
+        if (st != hipStreamCaptureStatusNone) return hipMemcpyAsync(nullptr, nullptr, 0, hipMemcpyDeviceToDevice, s);
+        return hipMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, s);
+    }
+    int count = 0;
+    if (const cudaError_t ce = hipGetDeviceCount(&count); ce != hipSuccess) return ce;
+    if (dst_dev < 0 || dst_dev >= count) return hipMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, s);
+    return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, s);
 }
 
 // 1:1 runtime API aliases (hipMalloc / hipHostMalloc provide C++ T** overloads and default flags = 0)
@@ -105,7 +120,6 @@ inline cudaError_t cudaMemcpyPeerAsync(void * dst, int dst_dev, const void * src
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaStreamWaitEvent hipStreamWaitEvent
 #define cudaStreamBeginCapture hipStreamBeginCapture
-#define cudaStreamEndCapture hipStreamEndCapture
 #define cudaStreamIsCapturing hipStreamIsCapturing
 #define cudaLaunchHostFunc hipLaunchHostFunc
 #define cudaEventCreate hipEventCreate

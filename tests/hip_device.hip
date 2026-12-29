@@ -154,8 +154,9 @@ void test_kv_memory_and_store(hipStream_t stream) {
                 mem->copy(k_row, h_src.p, row_bytes);
                 mem->copy(v_row, k_row, row_bytes);
                 mem->copy(h_dst.p, v_row, row_bytes);
-                const bool synced = hipStreamSynchronize(stream) == hipSuccess;
-                check(synced, "HipKvMemory stream sync succeeds");
+                mem->sync();
+                const bool synced = hipGetLastError() == hipSuccess;
+                check(synced, "HipKvMemory sync succeeds");
                 if (synced) {
                     std::memcpy(dst.data(), h_dst.p, row_bytes);
                     check(src == dst, "HipKvMemory H2D -> D2D -> D2H copy is byte-exact");
@@ -284,13 +285,9 @@ void test_shim_ptds_and_peer(hipStream_t stream, int dev) {
     bool ok = cudaMemcpyAsync(d_src.p, &v1, sizeof(int), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
               cudaStreamSynchronize(stream) == cudaSuccess &&
               cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
-    bool cross_rejected = false;
     if (ok) {
-        const cudaError_t peer_same = cudaMemcpyPeerAsync(d_dst.p, dev, d_src.p, dev, sizeof(int), stream);
-        // Cross-device peer copy inside active capture must be explicitly refused rather than silently dropped.
-        cross_rejected =
-            cudaMemcpyPeerAsync(d_dst.p, dev + 1, d_src.p, dev, sizeof(int), stream) == hipErrorStreamCaptureUnsupported;
-        ok = peer_same == cudaSuccess && cudaStreamEndCapture(stream, &gr) == cudaSuccess && gr != nullptr;
+        ok = cudaMemcpyPeerAsync(d_dst.p, dev, d_src.p, dev, sizeof(int), stream) == cudaSuccess &&
+             cudaStreamEndCapture(stream, &gr) == cudaSuccess && gr != nullptr;
     }
     size_t nodes = 0;
     if (ok) ok = cudaGraphGetNodes(gr, nullptr, &nodes) == cudaSuccess && nodes >= 1 &&
@@ -306,8 +303,34 @@ void test_shim_ptds_and_peer(hipStream_t stream, int dev) {
              cudaStreamSynchronize(stream) == cudaSuccess;
     }
     if (ge) (void) cudaGraphExecDestroy(ge);
-    check(ok && got1 == v1 && got2 == v2 && cross_rejected,
-          "shim cudaMemcpyPeerAsync captures same-device D2D and rejects captured cross-device");
+    check(ok && got1 == v1 && got2 == v2, "shim cudaMemcpyPeerAsync captures same-device D2D and replays");
+
+    // Cross-device cudaMemcpyPeerAsync inside active capture must invalidate capture, set last error, and clear *out.
+    cudaGraph_t bad_gr = reinterpret_cast<cudaGraph_t>(uintptr_t(0xdeadbeefu));
+    const bool began = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+    bool cross_inv = false;
+    if (began) {
+        const cudaError_t peer_same = cudaMemcpyPeerAsync(d_dst.p, dev, d_src.p, dev, sizeof(int), stream);
+        const cudaError_t peer_cross = cudaMemcpyPeerAsync(d_dst.p, dev + 1, d_src.p, dev, sizeof(int), stream);
+        const cudaError_t last_e = cudaGetLastError();
+        const cudaError_t end_e = cudaStreamEndCapture(stream, &bad_gr);
+        (void) cudaGetLastError();
+        cross_inv = peer_same == cudaSuccess && peer_cross == hipErrorStreamCaptureUnsupported &&
+                    last_e == hipErrorStreamCaptureUnsupported &&
+                    end_e == cudaErrorStreamCaptureInvalidated && bad_gr == nullptr;
+    }
+    check(began && cross_inv, "shim captured cross-device cudaMemcpyPeerAsync invalidates capture and clears *out");
+
+    // Non-invalidated cudaStreamEndCapture error must clear *out (ROCm 7.1.1 otherwise writes stack garbage).
+    cudaGraph_t stale = reinterpret_cast<cudaGraph_t>(uintptr_t(0xdeadbeefu));
+    const cudaError_t end_idle = cudaStreamEndCapture(stream, &stale);
+    (void) cudaGetLastError();
+    check(end_idle != cudaSuccess && stale == nullptr, "shim cudaStreamEndCapture clears *out on non-invalidated error");
+
+    // Invalid same-device index must still be rejected by cudaMemcpyPeerAsync.
+    const cudaError_t bad_dev = cudaMemcpyPeerAsync(d_dst.p, -1, d_src.p, -1, sizeof(int), stream);
+    (void) cudaGetLastError();
+    check(bad_dev != cudaSuccess, "shim cudaMemcpyPeerAsync rejects invalid same-device index");
 }
 
 }  // namespace

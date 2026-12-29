@@ -52,6 +52,7 @@ if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR "${CMAKE_HIP_ARCHITECTURES}" STREQUAL 
 endif()
 
 # Resolve "native" and validate every target BEFORE enable_language(HIP) so wave64/unsupported GPUs fail fast.
+set(_tq_rdna34_regex "^gfx1[12][0-9a-fA-F][0-9a-fA-F](:[a-zA-Z0-9_+-]+)*$")
 set(_tq_resolved_archs "")
 foreach(_tq_hip_arch IN LISTS CMAKE_HIP_ARCHITECTURES)
   if(_tq_hip_arch STREQUAL "native")
@@ -70,14 +71,25 @@ foreach(_tq_hip_arch IN LISTS CMAKE_HIP_ARCHITECTURES)
     endif()
     string(REGEX REPLACE "[ \t\r\n]+" ";" _tq_native_list "${_tq_native_out}")
     set(_tq_native_found FALSE)
+    set(_tq_native_skipped "")
     foreach(_tq_det IN LISTS _tq_native_list)
       if(_tq_det AND NOT _tq_det STREQUAL "gfx000")
-        list(APPEND _tq_resolved_archs "${_tq_det}")
-        set(_tq_native_found TRUE)
+        if(_tq_det MATCHES "${_tq_rdna34_regex}")
+          list(APPEND _tq_resolved_archs "${_tq_det}")
+          set(_tq_native_found TRUE)
+        else()
+          list(APPEND _tq_native_skipped "${_tq_det}")
+        endif()
       endif()
     endforeach()
     if(NOT _tq_native_found)
-      message(FATAL_ERROR "CMAKE_HIP_ARCHITECTURES=native detected no AMD GPU; pass explicit -DCMAKE_HIP_ARCHITECTURES=gfx1100;gfx1201")
+      message(FATAL_ERROR
+        "CMAKE_HIP_ARCHITECTURES=native found no supported wave32 RDNA3/RDNA4 GPU (gfx11xx / gfx12xx); "
+        "detected unsupported targets: ${_tq_native_skipped}")
+    endif()
+    if(_tq_native_skipped)
+      list(REMOVE_DUPLICATES _tq_native_skipped)
+      message(STATUS "TQLLM_HIP: native ignored unsupported GPU arch(es): ${_tq_native_skipped}")
     endif()
   else()
     list(APPEND _tq_resolved_archs "${_tq_hip_arch}")
@@ -88,7 +100,7 @@ if(NOT _tq_resolved_archs)
   message(FATAL_ERROR "TQLLM_HIP requires at least one wave32 RDNA3/RDNA4 target (e.g. gfx1100;gfx1201)")
 endif()
 foreach(_tq_hip_arch IN LISTS _tq_resolved_archs)
-  if(NOT _tq_hip_arch MATCHES "^gfx1[12][0-9a-fA-F][0-9a-fA-F](:[a-zA-Z0-9_+-]+)*$")
+  if(NOT _tq_hip_arch MATCHES "${_tq_rdna34_regex}")
     message(FATAL_ERROR
       "TQLLM_HIP requires wave32 RDNA3/RDNA4 targets (gfx11xx / gfx12xx); refusing '${_tq_hip_arch}' "
       "(wave64 CDNA/GCN and older targets are not supported)")
@@ -116,6 +128,7 @@ set(TQLLM_HIP_SOURCES
   src/core/tp_comm_inproc.cpp
   src/formats/weight/dequant.cpp
   src/formats/weight/tqsense.cpp
+  $<TARGET_OBJECTS:tqllm-gguf-mapped-host>
   ${TQ_HIP_SRC}/device_caps_hip.cpp
   ${TQ_HIP_SRC}/kv_memory_hip.cpp
   ${TQ_HIP_SRC}/builtin_hip.cpp

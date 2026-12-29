@@ -35,6 +35,7 @@ struct HipKvMemory final : KvMemory {
         if (hipMemcpyAsync(dst, src, n, hipMemcpyDefault, stream) != hipSuccess)
             throw std::runtime_error("KV store: page copy failed");
     }
+    void sync() override { (void) hipStreamSynchronize(stream); }
 };
 
 }  // namespace
