@@ -449,6 +449,45 @@ void test_fnt_volta_prefill_invariant() {
     check(sok, "FNT Volta prefill pass handles cap < 16 cleanly", sok ? 0.0 : 1.0);
     cublasDestroy(handle);
 }
+// Dense TQT matvec on Volta at the edge of the 48 KB of shared memory: the kernel keeps the inputs of up to 8 columns there
+// beside its own small arrays, so 8 x 3072 FP16 values (49,152 bytes) did not launch and the next check reported it
+// ("common f32_to_half: invalid argument", TQX files on a V100). Every column must equal the same column alone.
+void test_fnt_matvec_smem_edge() {
+    const Fmt kTqt{306, "TQT", 66, 128, 0};
+    const tqllm_cuda::Trellis tr{8, 128, false};
+    const int rows = 48;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (int cols : {2048, 2944, 3072, 3200}) {
+        const auto raw = raw_blocks(kTqt, int64_t(rows) * (cols / kTqt.bw));
+        const tqllm::Mat m = tqllm::expert_weight_format(kTqt.type)->load(raw, rows, cols, [](const void * p, size_t s) { return upload(p, s); }, nullptr);
+        const int most = 17;
+        std::vector<__half> x(size_t(most) * cols);
+        for (auto & v : x) v = __float2half(nd(rng));
+        const __half * dx = dev(x);
+        auto * y = static_cast<float *>(dmalloc(size_t(most) * rows * sizeof(float)));
+        auto run = [&](const __half * in, int n, cudaError_t & e) {
+            cudaMemset(y, 0xff, size_t(n) * rows * sizeof(float));  // NaN: a launch that did not run shows
+            (void)cudaGetLastError();
+            tqllm_cuda::fnt_matvec_f32(tr, m.p, static_cast<const __half *>(m.aux), in, y, rows, cols, n, nullptr);
+            e = cudaGetLastError();
+            std::vector<float> out(size_t(n) * rows);
+            cudaMemcpy(out.data(), y, out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            return out;
+        };
+        std::vector<float> alone;
+        cudaError_t e = cudaSuccess;
+        for (int c = 0; c < most; ++c) {
+            const auto one = run(dx + size_t(c) * cols, 1, e);
+            alone.insert(alone.end(), one.begin(), one.end());
+        }
+        for (int n : {7, 8, 9, 16, 17}) {
+            const auto all = run(dx, n, e);
+            const std::string nm = "TQT dense matvec, " + std::to_string(cols) + " columns, " + std::to_string(n) + " tokens";
+            check(e == cudaSuccess, nm + " launches", double(e));
+            check(std::memcmp(all.data(), alone.data(), all.size() * sizeof(float)) == 0, nm + " == one token at a time, bits", 0);
+        }
+    }
+}
 }  // namespace
 
 int main() {
@@ -461,6 +500,7 @@ int main() {
     test_volta_tc_prefill();
     test_volta_tc_prefill_invariant();
     test_fnt_volta_prefill_invariant();
+    test_fnt_matvec_smem_edge();
     // the expert prefill offers MMQ only where its kernels have device code (sm_80+); a V100 that took it got layers whose
     // expert output was never written (Qwen4-35B-A3B UD-IQ4_XS: garbage text from layer 0 on)
     for (int fmt : {1, 4, 5, 6, 13, 14})
