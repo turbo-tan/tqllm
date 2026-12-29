@@ -792,27 +792,24 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                 const int max_slice = tqllm::flashnext::qsa_host_gather_max_slice(nb);
                 const int need_cells = tqllm::flashnext::qsa_host_gather_need_cells(
                     d_pos ? d_pos_max : pos, d_par ? n : (q0 + 1), nb);
-                if (want_gather && !host_gather(sl)) {
-                    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-                    cudaStreamIsCapturing(cudaStreamPerThread, &cs);
-                    if (cs == cudaStreamCaptureStatusNone)
-                        make_host_gather(checkpoint, sl, max_slice, need_cells);
-                }
+                cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                const bool capturing = cudaStreamIsCapturing(cudaStreamPerThread, &cs) != cudaSuccess ||
+                                       cs != cudaStreamCaptureStatusNone;
+                if (want_gather && !host_gather(sl) && !capturing)
+                    make_host_gather(checkpoint, sl, max_slice, need_cells);
                 auto & gather_ref = host_gather(sl);
                 bool epoch_ok = want_gather && gather_ref && host_gather_epoch_ok(sl, checkpoint, carry->k->p);
-                if (!d_pos && want_gather && gather_ref && !epoch_ok) {
-                    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-                    cudaStreamIsCapturing(cudaStreamPerThread, &cs);
-                    if (cs == cudaStreamCaptureStatusNone) {
-                        reset_host_gather_cache(checkpoint, sl, carry->k->p, nullptr);
-                        epoch_ok = true;
-                    }
+                if (tqllm::flashnext::qsa_gather_should_eager_reset(want_gather, bool(gather_ref), epoch_ok, capturing)) {
+                    reset_host_gather_cache(checkpoint, sl, carry->k->p, nullptr);
+                    epoch_ok = true;
                 }
                 int written_from = tqllm::flashnext::qsa_gather_written_from(epoch_ok, gathered, pos, n);
                 int small_slice = 0;  // > 0: the rows for max_slice do not fit, the slices take this many queries
                 if (want_gather && gather_ref &&
-                    (d_pos ? tqllm::flashnext::qsa_gather_dpos_ready(gather_ref->scratch_cells(), need_cells,
-                                                                     gather_ref->scratch_rows(), nb, sel.width, epoch_ok)
+                    (d_pos ? ((!capturing && !ensure_host_gather_scratch(checkpoint, sl, *gather_ref, need_cells, max_slice))
+                                  ? false
+                                  : tqllm::flashnext::qsa_gather_dpos_ready(gather_ref->scratch_cells(), need_cells,
+                                                                            gather_ref->scratch_rows(), nb, sel.width, epoch_ok))
                            : ensure_host_gather_scratch(checkpoint, sl, *gather_ref, need_cells, max_slice) ||
                              (small_slice = d_par ? 0 : tqllm::flashnext::qsa_gather_small_slice(
                                   gather_ref->scratch_cells(), need_cells, gather_ref->scratch_rows(), sel.width)) > 0)) {

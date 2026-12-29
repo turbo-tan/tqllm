@@ -159,6 +159,11 @@ inline bool qsa_gather_dpos_ready(int scratch_cells, int need_cells, int scratch
     return epoch_ok && nb > 0 && width > 0 && need_cells > 0 && scratch_cells >= need_cells &&
            int64_t(scratch_rows) >= int64_t(nb) * int64_t(width);
 }
+// Whether attention_core resets a stale HostGatherEpoch before running QsaGather: allowed on any non-capturing call
+// (including eager DFlash2 tree steps where d_pos != nullptr), forbidden inside CUDA graph capture.
+inline bool qsa_gather_should_eager_reset(bool want_gather, bool has_gather, bool epoch_ok, bool capturing) noexcept {
+    return want_gather && has_gather && !epoch_ok && !capturing;
+}
 // Headroom reserved for an enabled MTP bank that has not yet been restored so trunk refills and short-piece bank builds
 // do not claim its VRAM first (#538). Returns 0 when MTP is absent, already ready, or has no layout.
 inline size_t mtp_pending_reserve_bytes(bool enabled, bool ready, bool has_layout, size_t mtp_bank_bytes) noexcept {
