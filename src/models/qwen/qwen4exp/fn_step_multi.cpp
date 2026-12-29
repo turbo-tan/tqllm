@@ -250,8 +250,9 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
                     const int tail_end = tqllm::flashnext::kv_step_rows_end(m.position, nn, acap);
                     const size_t k_rb = a.k ? a.k->bytes / size_t(acap) : 0;
                     const size_t v_rb = a.v ? a.v->bytes / size_t(acap) : 0;
-                    if (a.k && a.v && a.len == m.position) kv_decode_tail_to_device(a, k_rb, v_rb, m.position, tail_end);
-                    if (!a.k || !a.v || !a.k->range_on_device(k_rb, m.position, tail_end) ||
+                    if (a.k && a.v && a.len == m.position)
+                        kv_decode_tail_to_device(a, k_rb, v_rb, m.position, tail_end, &cp.rt.kv_epoch);
+                    if (gm.kv_epoch != cp.rt.kv_epoch || !a.k || !a.v || !a.k->range_on_device(k_rb, m.position, tail_end) ||
                         !a.v->range_on_device(v_rb, m.position, tail_end) || a.len != m.position) ok = false;
                 }
             }

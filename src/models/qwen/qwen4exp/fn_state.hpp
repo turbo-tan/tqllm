@@ -306,13 +306,17 @@ inline int fn_kv_host_keep(const Checkpoint & cp) {
     const auto & kf = kv_fmt(&cp);
     const size_t kv_pos = kf.key_bytes(1, cp.attention_kvheads, cp.attention_dim) +
                           kf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
-    return tqllm::flashnext::default_kv_host_keep(cp.run.small_card, tqllm::env_string("TQFN_KV_HOST_KEEP").c_str(), kv_pos);
+    const int base = cp.run.kv_host_keep >= 0
+        ? cp.run.kv_host_keep
+        : tqllm::flashnext::default_kv_host_keep(cp.run.small_card, nullptr, kv_pos);
+    return int(tqllm::parse_env_int(tqllm::env_string("TQFN_KV_HOST_KEEP").c_str(), base, 0, INT_MAX));
 }
 // The device rows of a K/V buffer of `cap` rows: the running prompt's planned rows (rt.kv_plan_rows) when set, never
 // below the decode share kv_device_rows; at most the buffer. Every KvBuf site (attention_core, the batched attention,
 // mtp_kv_prefill, state import) and DecodeModel::apply_kv_plan_rows use it.
 inline size_t kv_init_device_rows(const Checkpoint & cp, size_t cap, size_t kv_keep) {
-    return std::min(cap, std::max(tqllm::flashnext::kv_device_rows(kv_keep), cp.rt.kv_plan_rows));
+    const int world = tqllm::flashnext::kv_world(bool(cp.run.split), cp.run.small_card, cp.run.ranges.size());
+    return tqllm::flashnext::kv_alloc_buffer_rows(cap, kv_keep, world, cp.rt.kv_plan_rows);
 }
 struct AttentionState { std::unique_ptr<KvBuf> k, v;
                         std::unique_ptr<Device<__nv_bfloat16>> dense_k, dense_v; int dense_read_cap = 0, dense_alloc_cap = 0;

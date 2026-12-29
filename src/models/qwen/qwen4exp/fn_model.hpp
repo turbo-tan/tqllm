@@ -288,7 +288,7 @@ struct DecodeModel {
     struct FullStepGraphs {
         static constexpr int kMaxN = tqllm::flashnext::kFullStepMaxN;
         static constexpr int kStepInInts = 1 + tqllm_cuda::kPleMetaInts + kMaxN;
-        using Key = std::tuple<int, int, uintptr_t, uintptr_t>;
+        using Key = std::tuple<int, uint64_t, uintptr_t, uintptr_t>;
         struct Epoch {
             int bank_epoch = -1;
             uint64_t kv_epoch_gen = 0;

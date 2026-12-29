@@ -18,6 +18,7 @@
 using namespace tqllm::flashnext;
 static int failures = 0;
 static void check(bool ok, const std::string & what) { if (!ok) { std::printf("FAIL %s\n", what.c_str()); ++failures; } }
+int test_decode_rules_kv_keep();
 
 int main() {
     {   // the tiled expert layout only where its kernels exist: a V100 (no mma m16n8) keeps plain rows
@@ -1983,18 +1984,7 @@ int main() {
               presence_window_has(win, path.data(), int(path.size()) - 1, 64, 30),
               "pick() presence penalty: child of sibB penalizes ancestor 30 and not uncle 20");
     }
-    {   // full_step_warm_tag must distinguish sampled_head from plain temp==0 and greedy so head_matvec_into warms before capture.
-        const int tp = full_step_warm_tag(8, false, 3, true, false, false, 1, true);
-        const int ts = full_step_warm_tag(8, false, 3, true, false, true, 1, true);
-        const int tg = full_step_warm_tag(8, false, 3, true, true, false, 1, true);
-        check(tp != ts && ts != tg && tp != tg, "full_step_warm_tag: sampled_head distinct from plain and greedy");
-    }
-    {   // sample_head_topk_budget: int64 arithmetic prevents signed int overflow when top_k == INT_MAX with presence > 0.
-        check(sample_head_topk_budget(0.8f, 20, 0.f, 64, 128) == 20 && sample_head_topk_budget(0.8f, 20, 0.5f, 64, 128) == 84 &&
-              sample_head_topk_budget(0.8f, 100, 0.5f, 64, 128) == 0 && sample_head_topk_budget(0.8f, 2147483647, 0.5f, 64, 128) == 0 &&
-              sample_head_topk_budget(0.8f, 20, 0.5f, 0, 128) == 0 && sample_head_topk_budget(0.f, 20, 0.f, 64, 128) == 0,
-              "sample_head_topk_budget: exact cap and INT_MAX + presence overflow guard");
-    }
+    failures += test_decode_rules_kv_keep();
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

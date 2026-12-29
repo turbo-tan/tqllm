@@ -934,6 +934,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         r.dflash = f.drafter != nullptr;
         r.kv_unified = run.kv_unified;
         r.pool_rows = cpu_pool_rows_now();
+        r.qsa_from = run.qsa_from;
+        r.mma_m16n8 = tqllm::has_mma_m16n8();
         return r;
     };
     auto context_keep = [&] {
@@ -947,6 +949,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     checkpoint.preload_a8_mats();
     checkpoint.rt.fp8_allow_alloc = false;  // warm-up must not allocate prefill MXFP8 buffers before slots=auto sizes banks
     const int stage_full = run.tune.stage; run.tune.stage = std::min(run.tune.stage, 32);
+    size_t warm_free_before_exit = 0, warm_kv_bytes = 0;
     { const auto w0 = std::chrono::steady_clock::now();
       DecodeModel warm(checkpoint, *f.fixtures, *f.cache, 640 + 3 * 64);  // 64 + 512 tokens, then up to three slots=auto rebuilds of 64
       if (warm.miss_stream) f.cache->set_miss_stream(warm.miss_stream);
@@ -1362,9 +1365,20 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
             f.arena_decode = std::max(f.arena_decode, std::min(f.arena_prefill, size_t(512) << 20)); }
       if (f.arena.size != f.arena_decode) {  // start the first request as every later one: decode-sized arena, more room to borrow
           ck(cudaFree(f.arena.base)); ck(cudaMalloc(&f.arena.base, f.arena_decode)); f.arena.size = f.arena_decode; f.arena.used = 0; }
+      if (slots_.size() == 1) {
+          ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
+          warm_free_before_exit = tqllm::device_free_bytes();
+          warm_kv_bytes = warm.kv_device_bytes();
+      }
       size_t fr = 0, tot = 0; ck(cudaMemGetInfo(&fr, &tot));
       std::fprintf(stderr, "tqllm: Flash-Next warm-up %.1f s: expert banks %.0f MB, %.0f MB free\n",
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count(), f.cache->stats().device_bytes / 1048576.0, fr / 1048576.0); }
+    if (slots_.size() == 1) {
+        ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
+        const size_t warm_free_after = tqllm::device_free_bytes();
+        if (warm_free_after > warm_free_before_exit)
+            f.seq_fixed = tqllm::flashnext::extra_sequence_fixed_bytes(warm_free_after - warm_free_before_exit, warm_kv_bytes);
+    }
     if (any_fitq) {
         note = "FITQ, context " + std::to_string(context) + ", " + std::to_string(f.slots) +
                " expert slots/layer, " + std::to_string(f.cache->stats().device_bytes >> 20) + " MiB expert banks" +
@@ -1399,6 +1413,38 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         f.mtp_bank_bytes = f.mtp_cache ? f.mtp_cache->peak_device_bytes() : 0;
         std::fprintf(stderr, "tqllm: prefill plan room: %.0f MB fixed (pool trimmed, 256 MB steps), MTP bank %.0f MB\n",
                      f.plan_budget / 1048576.0, f.mtp_bank_bytes / 1048576.0);
+        const size_t post_free = tqllm::device_free_bytes();
+        auto shape_here = mem_shape();
+        shape_here.attention_layers = checkpoint.count_attention_slots(true);
+        auto run_base = mem_run();
+        run_base.kv_host_keep = -1;
+        run_base.pool_headroom = tqllm::flashnext::multi_slot_pool_headroom(
+            run_base.small_card, run.unified_memory, run_base.sequences, f.drafter != nullptr, f.seq_fixed);
+        const bool mtp_here = f.mtp_cache && f.drafts > 0 && !run.self_spec &&
+                              (!run.split || slots_.size() > 1 || run.split->rank() == run.split->world() - 1);
+        const size_t mtp_live = f.mtp_cache ? f.mtp_cache->stats().device_bytes : 0;
+        const size_t mtp_unbuilt = f.mtp_bank_bytes > mtp_live ? f.mtp_bank_bytes - mtp_live : 0;
+        const int kv_cards = tqllm::flashnext::kv_world(bool(run.split), run.small_card, run.ranges.size());
+        const int base_keep = fn_kv_host_keep(checkpoint);
+        std::vector<int> slot_tmp;
+        const bool own_banks_full = f.cache && tqllm::flashnext::own_layers_resident(
+            c.layers,
+            [&](int l) { return !run.split || run.lr.owns(uint32_t(l)); },
+            [&](int l) { return f.cache->full_bank(l, slot_tmp); });
+        const int effective_slots = own_banks_full ? c.experts : 0;
+        const std::string keep_env = tqllm::env_string("TQFN_KV_HOST_KEEP");
+        int planned_keep = tqllm::flashnext::plan_kv_host_keep(
+            shape_here, run_base, post_free, effective_slots, f.seq_fixed, mtp_here ? 1 : 0, mtp_unbuilt, kv_cards,
+            keep_env.c_str());
+        planned_keep = tqllm::flashnext::bound_split_explicit_kv_keep(
+            planned_keep, mem_shape(), run_base, post_free, effective_slots, bool(run.split), f.slots_auto, keep_env.c_str());
+        const int resolved_keep = tqllm::flashnext::resolve_rank_kv_host_keep(
+            {own_banks_full, base_keep, planned_keep}, bool(run.split), keep_env.c_str(),
+            [&](int & v) { if (run.split) DecodeModel::split_min(*run.split, &v); });
+        checkpoint.run.kv_host_keep = resolved_keep;
+        if (run_base.kv_host && resolved_keep != base_keep)
+            std::fprintf(stderr, "tqllm: memory plan: kv_host_keep %d -> %d rows/slot (%.0f MB free after full banks)\n",
+                         base_keep, resolved_keep, post_free / 1048576.0);
     }
     {   // a long prompt allocates the attention state for the whole context next to the banks: refuse a slot count that
         // cannot hold it (it would prefill for minutes and then fail in decode)
