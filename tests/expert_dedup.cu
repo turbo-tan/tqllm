@@ -180,7 +180,7 @@ static void fast_vs_old(uint32_t type, int rows, int cols, const std::vector<int
     int groups = 0; auto map = dedup_map(slots, 4, false, groups);
     map.resize(map.size() + size_t(200) * tqllm_cuda::kDedupStride, -1);
     Device<int> dm(map.size()); dm.put(map);
-    const int bpb = tqllm_cuda::tiled_block_bytes(fmt);
+    const int bpb = (cols / 32) % 4 ? 0 : tqllm_cuda::tiled_block_bytes(fmt);
     const size_t tb = size_t(experts) * rows * (cols / 32) * bpb;
     std::vector<char> h(tb), tiled(tb);
     check(cudaMemcpy(h.data(), m.p, tb, cudaMemcpyDeviceToHost));
@@ -227,6 +227,7 @@ int main() {
             run(GGML_IQ3_XXS, 40, 512, pe);
             run(GGML_IQ2_S, 24, 256, pe);
             run(GGML_IQ4_NL, 17, 640, pe);
+            run(GGML_IQ4_NL, 32, 1856, pe);
             run(GGML_Q8_0, 40, 640, pe);   // loads as I8H (MTP experts), 640-column down projection
             run(GGML_Q8_0, 24, 2560, pe);
             run(GGML_Q4_1, 40, 2560, pe);  // loads as u4h (an MLX affine 4-bit checkpoint's routed experts): gate / up

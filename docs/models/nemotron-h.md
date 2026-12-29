@@ -13,13 +13,16 @@ A GGUF with architecture `nemotron_h` or `nemotron_h_moe`. Hugging Face folders 
 |---|---|---|
 | [unsloth/Nemotron-3-Nano-30B-A3B-GGUF](https://huggingface.co/unsloth/Nemotron-3-Nano-30B-A3B-GGUF), `Q4_K_M` | 24.6 GB | `Q4_K_M` is the tested format |
 | the same repo, `IQ4_XS` | 18.2 GB | not tested |
+| [bartowski/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF](https://huggingface.co/bartowski/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF), `IQ4_XS` | 18.0 GiB | tested on an RTX 3090: loads, passes the full quality check |
+| [mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-GGUF](https://huggingface.co/mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-GGUF), `IQ4_XS` | 18.0 GiB | loads on an RTX 3090; one thinking check of the quality check fails (answer cut off after the thinking) |
 | the dense Nemotron-H models and the 120B MoE | | the engine reads their settings; not tested |
 
 ## Hardware
 
 - **DGX Spark / GB10:** tested.
 - **24 GB NVIDIA cards:** the whole model has to fit on the card. `Q4_K_M` takes 22.9 GiB for the weights alone, which
-  leaves about 1 GiB for everything else, so I suggest a smaller file. There is no published measurement on such a card.
+  leaves about 1 GiB for everything else, so I suggest an `IQ4_XS` file: Nemotron 3.5 Lightning `IQ4_XS` runs on an RTX 3090 with
+  16K context in 19.0 GiB of card memory.
 - The engine accepts compute capability 7.0 and newer. Native Windows: not tested. Mac, AMD (Vulkan) and CPU only: not
   supported.
 
@@ -32,11 +35,11 @@ hf download unsloth/Nemotron-3-Nano-30B-A3B-GGUF Nemotron-3-Nano-30B-A3B-Q4_K_M.
 tqserve --model models/Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf --context 32768 --reasoning on --port 8086
 ```
 
-24 GB NVIDIA card (not tested):
+24 GB NVIDIA card (tested with Nemotron 3.5 Lightning on an RTX 3090):
 
 ```sh
-hf download unsloth/Nemotron-3-Nano-30B-A3B-GGUF Nemotron-3-Nano-30B-A3B-IQ4_XS.gguf --local-dir models
-tqserve --model models/Nemotron-3-Nano-30B-A3B-IQ4_XS.gguf --context 16384 --reasoning on --port 8086
+hf download bartowski/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF NVIDIA-Nemotron-3.5-Lightning-30B-A3B-IQ4_XS.gguf --local-dir models
+tqserve --model models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-IQ4_XS.gguf --context 16384 --reasoning on --port 8086
 ```
 
 ## What works

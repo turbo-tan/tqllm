@@ -82,7 +82,7 @@ static void run(uint32_t type, int rows, int cols, bool per_expert) {
     // reference: the dedup matvec, or the per-assignment expert matvec for formats without one (IQ1_S, IQ2_XXS)
     const bool dedup = m.fmt->has_expert_dedup();
     require(dedup || m.fmt->has_expert_matvec(), std::string(m.fmt->name()) + ": no expert matvec kernel");
-    const int bpb = tqllm::expert_tile_bpb(m.fmt);  // what the engines tile (Flash-Next pack, resident banks)
+    const int bpb = (cols / 32) % 4 ? 0 : tqllm::expert_tile_bpb(m.fmt);  // what the engines tile (Flash-Next pack, resident banks); 64-column rows never are
 
     // skewed routing: expert 0 gets more than 64 tokens (two column tiles), expert 5 a few
     std::vector<int> slots(A);
@@ -182,6 +182,7 @@ int main() {
         for (bool pe : {false, true}) {
             run(GGML_IQ4_NL, 64, 640, pe);   // Flash-Next down projection (IQ4L, 640 columns)
             run(GGML_IQ4_NL, 80, 256, pe);
+            run(GGML_IQ4_NL, 32, 1856, pe);  // Nemotron 30B down projection: 29 x 64 columns, stays untiled
             run(GGML_IQ3_XXS, 64, 512, pe);
             run(GGML_IQ3_S, 64, 512, pe);
             run(GGML_IQ2_S, 48, 256, pe);
