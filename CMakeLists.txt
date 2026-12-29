@@ -776,7 +776,8 @@ if(TQLLM_CUDA)
     src/models/mistral/nemochonk/nemochonk_cuda_forward.cpp src/models/mistral/nemochonk/nemochonk_cuda_graph.cpp src/models/mistral/nemochonk/nemochonk_cuda_moe.cpp
     src/models/mistral/nemochonk/nemochonk_cuda_prefill.cpp
     src/models/mistral/nemochonk/nemochonk_kernels.cu
-    src/models/mistral/nemochonk/nemochonk_gdp.cu src/models/mistral/nemochonk/nemochonk_attn.cu)
+    src/models/mistral/nemochonk/nemochonk_gdp.cu src/models/mistral/nemochonk/nemochonk_attn.cu
+    src/models/mistral/nemochonk/nemochonk_attn_tc.cu)
   endif()
   if(BUILD_TESTING)
     add_executable(test-nemochonk-cuda tests/nemochonk_cuda.cpp tests/nemochonk_cuda_dsa.cpp)
