@@ -933,6 +933,8 @@ struct MemRun {
     bool dflash = false;         // DFlash2 drafter loaded: reserve lazy verify / head buffer room on small cards
     bool kv_unified = false;     // --kv-unified: slots share one context budget; reserve stays 256 MiB and keep_state uses measured state
     size_t pool_headroom = 0;    // extra CUDA driver pool / multi-slot graph headroom beyond warm-up free VRAM
+    int qsa_from = 2048;         // --qsa-from: dense BF16 side-buffer threshold when trunk K/V is quantized
+    bool mma_m16n8 = true;       // sm_80+ tensor-core MMA capability (false on sm_70 Volta, where kv_vmm_pages depends on keep)
 };
 
 struct ContextKeep { size_t state = 0, reserve = 0; };
@@ -1203,6 +1205,24 @@ inline int plan_kv_host_keep(const MemShape & s, const MemRun & r, size_t free_a
                 ? std::max(non_kv_one, tqllm::prefill_mul_sat(nseq, non_kv_for(split_ctx)))
                 : tqllm::prefill_mul_sat(nseq, non_kv_one);
 
+            // Quantized trunk K/V holds BF16 dense_k/dense_v side buffers up to dense_kv_caps(cap, sparse_from);
+            // warm-up / multi-slot probes only measured dense_kv_caps(1024, sparse_from) inside seq_fixed.
+            const auto dense_bytes_for = [&](int ctx_tokens) -> size_t {
+                if (s.kv_pos_bytes == 0 || s.kv_pos_bytes == bf16_row || bf16_row == 0) return 0;
+                const int sparse_from = std::max(2048, r.qsa_from);
+                const size_t rounded = (size_t(std::max(1, ctx_tokens)) + 1023) / 1024 * 1024;
+                const int full_cap = int(std::min<size_t>(rounded, size_t(INT_MAX)));
+                const int full_dense = dense_kv_caps(full_cap, sparse_from).alloc_rows;
+                const int warm_dense = seq_fixed ? dense_kv_caps(1024, sparse_from).alloc_rows : 0;
+                const size_t extra_dense = full_dense > warm_dense ? size_t(full_dense - warm_dense) : 0;
+                return tqllm::prefill_mul_sat(
+                    tqllm::prefill_mul_sat(size_t(s.attention_layers), extra_dense), bf16_row);
+            };
+            const size_t dense_one = dense_bytes_for(r.context);
+            const size_t dense_grow_bytes = r.kv_unified
+                ? std::max(dense_one, tqllm::prefill_mul_sat(nseq, dense_bytes_for(split_ctx)))
+                : tqllm::prefill_mul_sat(nseq, dense_one);
+
             const int max_cells = qsa_host_gather_max_cells(r.context, r.context);
             const int dec_rows = qsa_gather_rows(kQsaGatherDecodeQueries);
             size_t gather_bytes = qsa_gather_plan_bytes(
@@ -1218,6 +1238,7 @@ inline int plan_kv_host_keep(const MemShape & s, const MemRun & r, size_t free_a
 
             size_t overhead = tqllm::prefill_add_sat(reserve_bytes, seq_fixed_total);
             overhead = tqllm::prefill_add_sat(overhead, non_kv_attn);
+            overhead = tqllm::prefill_add_sat(overhead, dense_grow_bytes);
             overhead = tqllm::prefill_add_sat(overhead, gather_bytes);
             overhead = tqllm::prefill_add_sat(overhead, vmm_round_bytes);
             overhead = tqllm::prefill_add_sat(overhead, mtp_unbuilt_bytes);
@@ -1228,7 +1249,14 @@ inline int plan_kv_host_keep(const MemShape & s, const MemRun & r, size_t free_a
                 const size_t decode_rows = per_slot_rows > size_t(kPrefillChunkMax)
                     ? per_slot_rows - size_t(kPrefillChunkMax) : 0;
                 const size_t cand = decode_rows / (2 * world);
-                const size_t capped = std::min<size_t>(cand, size_t(INT_MAX / 4));
+                size_t capped = std::min<size_t>(cand, size_t(INT_MAX / 4));
+                const size_t vmm_rows = size_t(r.context);
+                const bool keeps_others = nseq > 1 && r.caching;
+                if (!r.mma_m16n8 &&
+                    kv_vmm_pages(false, vmm_rows, size_t(std::max(0, base_default)), int(world), keeps_others) &&
+                    !kv_vmm_pages(false, vmm_rows, capped, int(world), keeps_others)) {
+                    capped = std::min(capped, (vmm_rows - 1) / (2 * world));
+                }
                 if (capped > size_t(planned)) planned = int(capped);
             }
         }
@@ -1237,13 +1265,55 @@ inline int plan_kv_host_keep(const MemShape & s, const MemRun & r, size_t free_a
 }
 
 // Under --split layer with an explicit manifest slot count (!slots_auto && !small_card), fit_max_slots checks
-// context_keep(full_shape, run) against each rank's free VRAM; cap per-rank keep so auto-expansion never trips it.
+// context_keep(full_shape, run) against each rank's free VRAM. Retain planned_keep whenever admission passes,
+// and only step it down to the largest admissible window when context_keep would exceed free_after_banks.
 inline int bound_split_explicit_kv_keep(int planned_keep, const MemShape & full_shape, const MemRun & r_base,
                                         size_t free_after_banks, int slots, bool split, bool slots_auto,
                                         const char * env = nullptr) {
     if (!split || slots_auto || r_base.small_card || r_base.kv_host_keep >= 0 || tqllm::parse_env_int(env, -1) >= 0)
         return planned_keep;
-    return std::min(planned_keep, plan_kv_host_keep(full_shape, r_base, free_after_banks, slots));
+    auto fits = [&](int cand) {
+        MemRun rc = r_base;
+        rc.kv_host_keep = cand;
+        const ContextKeep ck = context_keep(full_shape, rc);
+        return free_after_banks >= tqllm::prefill_add_sat(ck.state, ck.reserve);
+    };
+    (void) slots;
+    if (fits(planned_keep)) return planned_keep;
+    const int base_default = default_kv_host_keep(r_base.small_card, nullptr, full_shape.kv_pos_bytes);
+    if (planned_keep <= base_default || !fits(base_default)) return std::min(planned_keep, base_default);
+    int lo = base_default, hi = planned_keep;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (fits(mid)) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+struct RankKvKeepVote {
+    bool own_banks_full = false;
+    int base_keep = 0;
+    int planned_keep = 0;
+};
+
+// Agree on kv_host_keep across --split layer ranks without lowering any rank's local baseline when expansion is
+// ineligible: expand only when every rank holds 100% of its owned banks resident and the agreed window is at least
+// every rank's local default; otherwise each rank keeps its own baseline.
+template <class MinAll>
+inline int resolve_rank_kv_host_keep(const RankKvKeepVote & local, bool split, const char * env, MinAll && min_all) {
+    const bool env_set = tqllm::parse_env_int(env, -1) >= 0;
+    int eligible = (!env_set && local.own_banks_full && local.planned_keep > local.base_keep) ? 1 : 0;
+    int agreed = local.planned_keep;
+    if (split) {
+        min_all(eligible);
+        min_all(agreed);
+        int no_regression = (eligible && agreed >= local.base_keep) ? 1 : 0;
+        min_all(no_regression);
+        eligible = no_regression;
+    }
+    if (env_set) return local.planned_keep;
+    return eligible ? agreed : local.base_keep;
 }
 
 // The fewest slots a bank may shrink to with `sequences` running: the experts of the largest verify step batch_drafts allows

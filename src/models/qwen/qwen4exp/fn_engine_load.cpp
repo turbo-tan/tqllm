@@ -934,6 +934,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         r.dflash = f.drafter != nullptr;
         r.kv_unified = run.kv_unified;
         r.pool_rows = cpu_pool_rows_now();
+        r.qsa_from = run.qsa_from;
+        r.mma_m16n8 = tqllm::has_mma_m16n8();
         return r;
     };
     auto context_keep = [&] {
@@ -1424,19 +1426,25 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         const size_t mtp_unbuilt = f.mtp_bank_bytes > mtp_live ? f.mtp_bank_bytes - mtp_live : 0;
         const int kv_cards = tqllm::flashnext::kv_world(bool(run.split), run.small_card, run.ranges.size());
         const int base_keep = fn_kv_host_keep(checkpoint);
-        int min_slots = f.slots;
-        if (run.split) DecodeModel::split_min(*run.split, &min_slots);
+        std::vector<int> slot_tmp;
+        const bool own_banks_full = f.cache && tqllm::flashnext::own_layers_resident(
+            c.layers,
+            [&](int l) { return !run.split || run.lr.owns(uint32_t(l)); },
+            [&](int l) { return f.cache->full_bank(l, slot_tmp); });
+        const int effective_slots = own_banks_full ? c.experts : 0;
         const std::string keep_env = tqllm::env_string("TQFN_KV_HOST_KEEP");
         int planned_keep = tqllm::flashnext::plan_kv_host_keep(
-            shape_here, run_base, post_free, min_slots, f.seq_fixed, mtp_here ? 1 : 0, mtp_unbuilt, kv_cards,
+            shape_here, run_base, post_free, effective_slots, f.seq_fixed, mtp_here ? 1 : 0, mtp_unbuilt, kv_cards,
             keep_env.c_str());
         planned_keep = tqllm::flashnext::bound_split_explicit_kv_keep(
-            planned_keep, mem_shape(), run_base, post_free, min_slots, bool(run.split), f.slots_auto, keep_env.c_str());
-        if (run.split) DecodeModel::split_min(*run.split, &planned_keep);
-        checkpoint.run.kv_host_keep = planned_keep;
-        if (run_base.kv_host && planned_keep != base_keep)
+            planned_keep, mem_shape(), run_base, post_free, effective_slots, bool(run.split), f.slots_auto, keep_env.c_str());
+        const int resolved_keep = tqllm::flashnext::resolve_rank_kv_host_keep(
+            {own_banks_full, base_keep, planned_keep}, bool(run.split), keep_env.c_str(),
+            [&](int & v) { if (run.split) DecodeModel::split_min(*run.split, &v); });
+        checkpoint.run.kv_host_keep = resolved_keep;
+        if (run_base.kv_host && resolved_keep != base_keep)
             std::fprintf(stderr, "tqllm: memory plan: kv_host_keep %d -> %d rows/slot (%.0f MB free after full banks)\n",
-                         base_keep, planned_keep, post_free / 1048576.0);
+                         base_keep, resolved_keep, post_free / 1048576.0);
     }
     {   // a long prompt allocates the attention state for the whole context next to the banks: refuse a slot count that
         // cannot hold it (it would prefill for minutes and then fail in decode)

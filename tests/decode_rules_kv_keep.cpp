@@ -211,5 +211,148 @@ int test_decode_rules_kv_keep() {
         }
     }
 
+    // 6. Volta (sm_70, mma_m16n8 = false) lazy VMM preservation and dense_kv_caps() BF16 growth beyond warm-up:
+    //    --kv qsa-q8 (1088 B/pos), --context 262144, --qsa-from 262144 adds 5,100 MiB of dense BF16 growth beyond the
+    //    1,024-row warm-up, leaving no surplus above 6,400 MiB free; and at default --qsa-from 2048 on Volta, keep
+    //    never expands to a value that switches kv_vmm_pages(false, ...) off.
+    {
+        MemShape q4_q8 = q4;
+        q4_q8.kv_pos_bytes = 1088;  // qsa-q8: 544 B key + 544 B value per position
+        MemRun rv{};
+        rv.context = 262144;
+        rv.kv_host = true;
+        rv.small_card = false;
+        rv.caching = true;
+        rv.sequences = 1;
+        rv.qsa_from = 262144;
+        rv.mma_m16n8 = false;
+
+        const int keep_qsa_full = plan_kv_host_keep(q4_q8, rv, 6400 * kMiB, 256, 192 * kMiB);
+        MemRun rv_sm80 = rv;
+        rv_sm80.mma_m16n8 = true;
+        const int keep_qsa_full_sm80 = plan_kv_host_keep(q4_q8, rv_sm80, 6400 * kMiB, 256, 192 * kMiB);
+
+        MemRun rv_def = rv;
+        rv_def.qsa_from = 2048;
+        const int keep_volta_def = plan_kv_host_keep(q4_q8, rv_def, 6400 * kMiB, 256, 192 * kMiB);
+
+        check(keep_qsa_full == 65536 && keep_qsa_full_sm80 == 65536 &&
+              kv_vmm_pages(false, 262144, size_t(keep_qsa_full), 1, false) &&
+              keep_volta_def > 65536 &&
+              kv_vmm_pages(false, 262144, size_t(keep_volta_def), 1, false),
+              "Volta and dense_kv_caps(): --qsa-from 262144 charges 5100 MiB BF16 growth (keep=" +
+              std::to_string(keep_qsa_full) + ") and Volta default preserves lazy VMM (keep=" +
+              std::to_string(keep_volta_def) + ")");
+    }
+
+    // 7. Uneven --split layer cards (16/24 GiB) with partial banks or budget_gb eviction:
+    //    only actual 100% resident owned banks qualify, and when any rank is ineligible every rank preserves its own
+    //    local baseline (32,768 on 24 GiB rank, 16,384 on 16 GiB rank) instead of lowering 32,768 -> 16,384 via split_min.
+    {
+        MemShape q4_bf16 = q4;
+        q4_bf16.kv_pos_bytes = 0;
+        MemShape q4_bf16_half = q4_bf16;
+        q4_bf16_half.attention_layers = 5;
+
+        MemRun r16{};
+        r16.context = 262144;
+        r16.kv_host = true;
+        r16.small_card = true;
+        MemRun r24{};
+        r24.context = 262144;
+        r24.kv_host = true;
+        r24.small_card = false;
+
+        const int base16 = default_kv_host_keep(true, nullptr, 0);
+        const int base24 = default_kv_host_keep(false, nullptr, 0);
+
+        auto resolve_pair = [](RankKvKeepVote v0, RankKvKeepVote v1, const char * env = nullptr) {
+            // Simulate lockstep split_min collectives round-by-round so dependent collectives see prior reductions.
+            std::vector<int> mins;
+            int out0 = 0, out1 = 0;
+            for (size_t round = 0;; ++round) {
+                int c0 = 0, c1 = 0, next0 = 0, next1 = 0;
+                bool more0 = false, more1 = false;
+                out0 = resolve_rank_kv_host_keep(v0, true, env, [&](int & x) {
+                    if (size_t(c0) < mins.size()) x = mins[size_t(c0)];
+                    else if (size_t(c0) == mins.size()) { next0 = x; more0 = true; }
+                    ++c0;
+                });
+                out1 = resolve_rank_kv_host_keep(v1, true, env, [&](int & x) {
+                    if (size_t(c1) < mins.size()) x = mins[size_t(c1)];
+                    else if (size_t(c1) == mins.size()) { next1 = x; more1 = true; }
+                    ++c1;
+                });
+                if (!more0 && !more1) break;
+                mins.push_back(std::min(next0, next1));
+            }
+            return std::pair<int, int>{out0, out1};
+        };
+
+        // Case 7a: slots=128 on simulated 16/24 GiB ranks (neither rank holds full banks), asymmetric partial/full,
+        // full banks where smaller rank's candidate (< 32,768) would lower larger rank, and valid joint expansion.
+        const int p16_partial = plan_kv_host_keep(q4_bf16_half, r16, 2048 * kMiB, 128, 180 * kMiB, 0, 0, 1);
+        const int p24_partial = plan_kv_host_keep(q4_bf16_half, r24, 6144 * kMiB, 128, 180 * kMiB, 0, 0, 2);
+        const int p24_full = plan_kv_host_keep(q4_bf16_half, r24, 6144 * kMiB, 256, 180 * kMiB, 0, 0, 2);
+        const auto [k16_both_p, k24_both_p] = resolve_pair({false, base16, p16_partial}, {false, base24, p24_partial});
+        const auto [k16_one_p, k24_one_p] = resolve_pair({false, base16, p16_partial}, {true, base24, p24_full});
+        const auto [k16_low, k24_low] = resolve_pair({true, base16, 24000}, {true, base24, 60000});
+        const auto [k16_up, k24_up] = resolve_pair({true, base16, 48000}, {true, base24, 60000});
+
+        // Case 7b: slots=256 configured, but budget_gb evicted 1 of 4 owned banks (3/4 full banks resident).
+        const bool own_after_evict = own_layers_resident(4, [](int) { return true; }, [](int l) { return l < 3; });
+        const int eff_slots_evicted = own_after_evict ? 256 : 0;
+        const int p24_evicted = plan_kv_host_keep(q4_bf16, r24, 6144 * kMiB, eff_slots_evicted, 180 * kMiB);
+        const int p24_configured256 = plan_kv_host_keep(q4_bf16, r24, 6144 * kMiB, 256, 180 * kMiB);
+        const int k24_evicted = resolve_rank_kv_host_keep(
+            {own_after_evict, base24, p24_configured256}, false, nullptr, [](int &) {});
+
+        check(k16_both_p == 16384 && k24_both_p == 32768 &&
+              k16_one_p == 16384 && k24_one_p == 32768 &&
+              k16_low == 16384 && k24_low == 32768 &&
+              k16_up == 48000 && k24_up == 48000 &&
+              !kv_host_moves(81920, size_t(k24_both_p), 2) &&
+              !own_after_evict && p24_evicted == 32768 && p24_configured256 > 32768 && k24_evicted == 32768,
+              "partial or budget-evicted banks preserve each rank's local baseline (got 16G=" +
+              std::to_string(k16_both_p) + ", 24G=" + std::to_string(k24_both_p) +
+              ", one_partial_24G=" + std::to_string(k24_one_p) + ", evicted=" + std::to_string(k24_evicted) + ")");
+    }
+
+    // 8. BF16 --split layer with explicit slots=256 retains candidate keep (62,655) when fit_max_slots admission passes
+    //    (4,758 MiB <= 5,120 MiB), instead of cutting to 38,031 via a full-model 10-layer replan.
+    {
+        MemShape q4_bf16 = q4;
+        q4_bf16.kv_pos_bytes = 0;
+        MemShape q4_bf16_half = q4_bf16;
+        q4_bf16_half.attention_layers = 5;
+        MemRun rs{};
+        rs.context = 262144;
+        rs.kv_host = true;
+        rs.small_card = false;
+        rs.sequences = 1;
+
+        const size_t free_per_rank = 5120 * kMiB;
+        const int cand = plan_kv_host_keep(q4_bf16_half, rs, free_per_rank, 256, 180 * kMiB, 0, 0, /*kv_cards=*/2);
+        const int kept = bound_split_explicit_kv_keep(cand, q4_bf16, rs, free_per_rank, 256, /*split=*/true, /*slots_auto=*/false);
+        MemRun rs_eff = rs;
+        rs_eff.kv_host_keep = kept;
+        const ContextKeep ck = context_keep(q4_bf16, rs_eff);
+
+        // Tighter admission check: if a synthetic candidate (90,000) would exceed fit_max_slots at 5,120 MiB,
+        // bound_split_explicit_kv_keep steps it down to the largest admissible value (> 62,655) without failing admission.
+        const int capped_hi = bound_split_explicit_kv_keep(90000, q4_bf16, rs, free_per_rank, 256, true, false);
+        MemRun rs_hi = rs;
+        rs_hi.kv_host_keep = capped_hi;
+        const ContextKeep ck_hi = context_keep(q4_bf16, rs_hi);
+
+        check(cand == 62655 && kept == 62655 &&
+              fit_max_slots(ck, free_per_rank, false, false, 256, 12000 * kMiB) == -1 &&
+              !kv_host_moves(196608, size_t(kept), 2) &&
+              capped_hi > 62655 && capped_hi < 90000 &&
+              fit_max_slots(ck_hi, free_per_rank, false, false, 256, 12000 * kMiB) == -1,
+              "BF16 --split layer explicit slots=256 retains candidate when fit_max_slots passes (cand=" +
+              std::to_string(cand) + ", kept=" + std::to_string(kept) + ", capped_hi=" + std::to_string(capped_hi) + ")");
+    }
+
     return failures;
 }
