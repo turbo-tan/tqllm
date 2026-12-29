@@ -113,8 +113,8 @@ struct MoeCpuLink {
     unsigned * job = nullptr; unsigned * want = nullptr; int * asg = nullptr; int * count = nullptr;
 };
 // Adaptive residency (qwen35_rules.hpp res_*): remap[cold_slot[e]] >= 0 is the host expert's resident VRAM pool slot (the
-// GPU computes it); log [n * k] receives this layer's routed ids (counted at commit, moe_res_count); stats [3] += layer
-// steps, CPU assignments, resident assignments. All optional.
+// GPU computes it); log [n * k] receives this layer's routed ids (counted at commit, moe_res_count); stats [4] += layer
+// steps, CPU assignments, resident assignments, total routed assignments. All optional.
 struct MoeResLink { const int * cold_slot = nullptr; const int * remap = nullptr; int * log = nullptr; unsigned long long * stats = nullptr; };
 // post: the assignments of ids [n][k] whose expert has cpu_slot[e] >= 0 and is not resident (output row t * kv + j), the
 // n input rows x [n][hidden] (fp16), then the job number; no job (want = 0) when the step routes nothing to the CPU
