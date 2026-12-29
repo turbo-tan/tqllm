@@ -179,6 +179,12 @@ inline bool should_defer_refill(bool before_catchup, size_t mtp_pending, size_t 
 inline bool should_run_refill_rebuilds(bool before_catchup, size_t mtp_pending) noexcept {
     return before_catchup || mtp_pending == 0;
 }
+// Queries per slice through the gather rows that exist, when the rows for a full slice do not fit (0: none, read in place).
+// The slices keep the per-query kernel, so the result does not depend on their size.
+inline int qsa_gather_small_slice(int scratch_cells, int need_cells, int scratch_rows, int rows_per_query) noexcept {
+    if (rows_per_query <= 0 || scratch_cells < need_cells) return 0;
+    return std::min(scratch_rows / rows_per_query, kQsaGatherDecodeQueries);
+}
 // Per-layer cache validation record for shared host_gathers() (#538): tracks kv_epoch, owning Checkpoint pointer,
 // K-plane pointer, and whether a newly constructed gather still has empty tags (-1). Prevents another Engine instance
 // (both starting at kv_epoch == 0) or another --np slot from reading stale cached rows on a d_pos step.
