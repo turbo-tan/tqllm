@@ -66,6 +66,42 @@ inline cudaGraphExec_t instantiate_graph(cudaGraph_t g) {
     }, [](cudaGraph_t graph) { return cudaGraphDestroy(graph); });
 }
 
+namespace detail {
+// Joins an actively capturing auxiliary stream back into `origin` so cudaStreamEndCapture(origin) cleanly resets every
+// forked stream before discarding the orphan graph (required by runtimes that reject unjoined child streams on end).
+inline void join_capturing_aux(cudaStream_t origin, int origin_dev, const GraphAuxStream & a) noexcept {
+    if (a.stream == origin && (a.device < 0 || origin_dev < 0 || a.device == origin_dev)) return;
+    int prev_dev = -1;
+    const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    int cur_dev = have_prev ? prev_dev : -1;
+    const int ev_dev = (a.device >= 0) ? a.device : cur_dev;
+    const int tgt_dev = (origin_dev >= 0) ? origin_dev : cur_dev;
+    auto set_dev = [&](int d) noexcept {
+        if (d < 0 || d == cur_dev) return true;
+        if (cudaSetDevice(d) != cudaSuccess) return false;
+        cur_dev = d;
+        return true;
+    };
+    struct DevGuard {
+        int prev;
+        int & cur;
+        ~DevGuard() noexcept {
+            if (prev >= 0 && cur != prev) (void) cudaSetDevice(prev);
+        }
+    } dev_guard{have_prev ? prev_dev : -1, cur_dev};
+
+    if (!set_dev(ev_dev)) return;
+    cudaStreamCaptureStatus st_a = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(a.stream, &st_a) != cudaSuccess || st_a != cudaStreamCaptureStatusActive) return;
+    cudaEvent_t join_ev = nullptr;
+    if (cudaEventCreateWithFlags(&join_ev, cudaEventDisableTiming) != cudaSuccess) return;
+    if (cudaEventRecord(join_ev, a.stream) == cudaSuccess && set_dev(tgt_dev))
+        (void) cudaStreamWaitEvent(origin, join_ev, 0);
+    (void) set_dev(ev_dev);
+    (void) cudaEventDestroy(join_ev);
+}
+}  // namespace detail
+
 // Records fn() into a CUDA graph on stream s. If fn throws or leaves an unchecked launch error, capture is ended on s
 // and every forked aux[i] and its orphan graph discarded before propagating: a stream left capturing fails every
 // later call ("operation not permitted when stream is capturing"), turning one failed request into a dead server.
@@ -76,6 +112,13 @@ cudaGraph_t capture_graph(cudaStream_t s, F && fn, const GraphAuxStream * aux = 
     const bool have_orig = (cudaGetDevice(&orig_dev) == cudaSuccess);
     const int s_dev = have_orig ? orig_dev : -1;
     auto abort_all = [&]() noexcept {
+        if (aux && n_aux > 0) {
+            if (s_dev >= 0) (void) cudaSetDevice(s_dev);
+            cudaStreamCaptureStatus st_s = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(s, &st_s) == cudaSuccess && st_s == cudaStreamCaptureStatusActive) {
+                for (size_t i = 0; i < n_aux; ++i) detail::join_capturing_aux(s, s_dev, aux[i]);
+            }
+        }
         abort_stream_capture(s, s_dev);
         if (aux) {
             for (size_t i = 0; i < n_aux; ++i) abort_stream_capture(aux[i].stream, aux[i].device);
