@@ -1,5 +1,5 @@
 #pragma once
-// Isolated BEFORE PRIVATE cuBLAS -> hipBLAS v2 spelling aliases for AMD ROCm/HIP targets.
+// Isolated BEFORE PRIVATE cuBLAS -> hipBLAS / hipBLASLt v2 spelling aliases for AMD ROCm/HIP targets.
 #ifndef __HIP_PLATFORM_AMD__
 #define __HIP_PLATFORM_AMD__ 1
 #endif
@@ -7,7 +7,46 @@
 #include <cuda_runtime.h>
 #include <hipblas/hipblas.h>
 
-using cublasHandle_t = hipblasHandle_t;
+#include <cstddef>
+#include <cstdint>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define TQLLM_HIP_BLAS_API __attribute__((visibility("default")))
+#else
+#define TQLLM_HIP_BLAS_API
+#endif
+
+namespace tqllm_hip_blas {
+
+struct Handle;
+
+TQLLM_HIP_BLAS_API hipblasStatus_t create(Handle ** out);
+TQLLM_HIP_BLAS_API hipblasStatus_t destroy(Handle * h);
+TQLLM_HIP_BLAS_API hipblasStatus_t set_stream(Handle * h, cudaStream_t s);
+TQLLM_HIP_BLAS_API hipblasStatus_t set_workspace(Handle * h, void * workspace, size_t bytes);
+TQLLM_HIP_BLAS_API hipblasStatus_t sgemm(Handle * h, hipblasOperation_t transa, hipblasOperation_t transb,
+                                         int m, int n, int k, const float * alpha,
+                                         const float * A, int lda, const float * B, int ldb,
+                                         const float * beta, float * C, int ldc);
+TQLLM_HIP_BLAS_API hipblasStatus_t gemm_ex(Handle * h, hipblasOperation_t transa, hipblasOperation_t transb,
+                                           int m, int n, int k, const void * alpha,
+                                           const void * A, hipDataType Atype, int lda,
+                                           const void * B, hipDataType Btype, int ldb,
+                                           const void * beta, void * C, hipDataType Ctype, int ldc,
+                                           hipblasComputeType_t computeType, hipblasGemmAlgo_t algo);
+TQLLM_HIP_BLAS_API hipblasStatus_t gemm_strided_batched_ex(
+    Handle * h, hipblasOperation_t transa, hipblasOperation_t transb,
+    int m, int n, int k, const void * alpha,
+    const void * A, hipDataType Atype, int lda, long long strideA,
+    const void * B, hipDataType Btype, int ldb, long long strideB,
+    const void * beta, void * C, hipDataType Ctype, int ldc, long long strideC,
+    int batchCount, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo);
+TQLLM_HIP_BLAS_API bool lt_active(const Handle * h) noexcept;
+TQLLM_HIP_BLAS_API uint64_t lt_hits(const Handle * h) noexcept;
+
+}  // namespace tqllm_hip_blas
+
+using cublasHandle_t = tqllm_hip_blas::Handle *;
 using cublasStatus_t = hipblasStatus_t;
 
 #define CUBLAS_STATUS_SUCCESS HIPBLAS_STATUS_SUCCESS
@@ -25,31 +64,48 @@ using cublasStatus_t = hipblasStatus_t;
 #define CUBLAS_COMPUTE_32F_FAST_TF32 HIPBLAS_COMPUTE_32F
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
 
-#define cublasDestroy hipblasDestroy
-#define cublasSetWorkspace hipblasSetWorkspace
-#define cublasSgemm hipblasSgemm
-#define cublasGemmEx hipblasGemmEx
-#define cublasGemmStridedBatchedEx hipblasGemmStridedBatchedEx
-
-// Bind newly created handles to hipStreamPerThread under PTDS so default-stream callers never fall back to the legacy null stream.
 inline cublasStatus_t cublasCreate(cublasHandle_t * handle) {
-    cublasStatus_t st = hipblasCreate(handle);
-#ifdef HIP_API_PER_THREAD_DEFAULT_STREAM
-    if (st == HIPBLAS_STATUS_SUCCESS && handle && *handle) {
-        st = hipblasSetStream(*handle, hipStreamPerThread);
-        if (st != HIPBLAS_STATUS_SUCCESS) {
-            (void) hipblasDestroy(*handle);
-            *handle = nullptr;
-        }
-    }
-#endif
-    return st;
+    return tqllm_hip_blas::create(handle);
 }
 
-// Match per-thread default stream semantics when callers pass a null stream.
+inline cublasStatus_t cublasDestroy(cublasHandle_t handle) {
+    return tqllm_hip_blas::destroy(handle);
+}
+
 inline cublasStatus_t cublasSetStream(cublasHandle_t handle, cudaStream_t s) {
-#ifdef HIP_API_PER_THREAD_DEFAULT_STREAM
-    if (!s) s = hipStreamPerThread;
-#endif
-    return hipblasSetStream(handle, s);
+    return tqllm_hip_blas::set_stream(handle, s);
+}
+
+inline cublasStatus_t cublasSetWorkspace(cublasHandle_t handle, void * workspace, size_t bytes) {
+    return tqllm_hip_blas::set_workspace(handle, workspace, bytes);
+}
+
+inline cublasStatus_t cublasSgemm(cublasHandle_t handle, hipblasOperation_t transa, hipblasOperation_t transb,
+                                  int m, int n, int k, const float * alpha,
+                                  const float * A, int lda, const float * B, int ldb,
+                                  const float * beta, float * C, int ldc) {
+    return tqllm_hip_blas::sgemm(handle, transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
+}
+
+inline cublasStatus_t cublasGemmEx(cublasHandle_t handle, hipblasOperation_t transa, hipblasOperation_t transb,
+                                   int m, int n, int k, const void * alpha,
+                                   const void * A, hipDataType Atype, int lda,
+                                   const void * B, hipDataType Btype, int ldb,
+                                   const void * beta, void * C, hipDataType Ctype, int ldc,
+                                   hipblasComputeType_t computeType, hipblasGemmAlgo_t algo) {
+    return tqllm_hip_blas::gemm_ex(handle, transa, transb, m, n, k, alpha,
+                                   A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc, computeType, algo);
+}
+
+inline cublasStatus_t cublasGemmStridedBatchedEx(
+    cublasHandle_t handle, hipblasOperation_t transa, hipblasOperation_t transb,
+    int m, int n, int k, const void * alpha,
+    const void * A, hipDataType Atype, int lda, long long strideA,
+    const void * B, hipDataType Btype, int ldb, long long strideB,
+    const void * beta, void * C, hipDataType Ctype, int ldc, long long strideC,
+    int batchCount, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo) {
+    return tqllm_hip_blas::gemm_strided_batched_ex(
+        handle, transa, transb, m, n, k, alpha,
+        A, Atype, lda, strideA, B, Btype, ldb, strideB,
+        beta, C, Ctype, ldc, strideC, batchCount, computeType, algo);
 }

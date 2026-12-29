@@ -153,7 +153,259 @@ void test_bf16_shim_and_stubs() {
         const auto got = d_c.download(4);
         CHECK(got[0] == 2.f && got[1] == 3.f && got[2] == 4.f && got[3] == 5.f);
     }
+
     std::fprintf(stderr, "nemochonk-hip: bf16 shim + stubs refusal + cublasCreate PTDS capture OK\n");
+}
+
+void test_cublas_gemm_shim() {
+    Rng rng{0xBEEFull};
+    const int M = 64, N = 32, K = 128;
+    const auto af = rng.vec(size_t(M) * K, 0.25f);
+    const auto bf = rng.vec(size_t(N) * K, 0.25f);
+    const auto cf = rng.vec(size_t(M) * N, 0.25f);
+    std::vector<__nv_bfloat16> ab(af.size()), bb(bf.size());
+    std::vector<__half> ah(af.size()), bh(bf.size());
+    for (size_t i = 0; i < af.size(); ++i) { ab[i] = __float2bfloat16_rn(af[i]); ah[i] = __float2half_rn(af[i]); }
+    for (size_t i = 0; i < bf.size(); ++i) { bb[i] = __float2bfloat16_rn(bf[i]); bh[i] = __float2half_rn(bf[i]); }
+    DevBuf<__nv_bfloat16> d_ab{ab.size()}, d_bb{bb.size()};
+    DevBuf<__half> d_ah{ah.size()}, d_bh{bh.size()};
+    DevBuf<float> d_cf{cf.size()};
+    d_ab.upload(ab); d_bb.upload(bb); d_ah.upload(ah); d_bh.upload(bh);
+
+    auto ref_gemm = [&](bool is_bf16, float alpha, float beta) {
+        std::vector<float> out(size_t(M) * N, 0.f);
+        for (int n = 0; n < N; ++n) {
+            for (int m = 0; m < M; ++m) {
+                float s = 0.f;
+                for (int k = 0; k < K; ++k) {
+                    const float av = is_bf16 ? __bfloat162float(ab[size_t(m) * K + k]) : __half2float(ah[size_t(m) * K + k]);
+                    const float bv = is_bf16 ? __bfloat162float(bb[size_t(n) * K + k]) : __half2float(bh[size_t(n) * K + k]);
+                    s += av * bv;
+                }
+                out[size_t(n) * M + m] = alpha * s + beta * cf[size_t(n) * M + m];
+            }
+        }
+        return out;
+    };
+
+    cublasHandle_t h = nullptr;
+    CHECK(cublasCreate(&h) == CUBLAS_STATUS_SUCCESS && h != nullptr);
+    const bool has_lt = tqllm_hip_blas::lt_active(h);
+    const float alpha = 1.25f, beta = 0.5f, one = 1.f, zero = 0.f;
+
+    // 1. BF16 -> F32 with beta != 0 (primes own_ws and plan cache on PTDS); verify cache-hit monotonicity when Lt runs
+    d_cf.upload(cf);
+    CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &alpha,
+                       d_ab.p, CUDA_R_16BF, K, d_bb.p, CUDA_R_16BF, K, &beta,
+                       d_cf.p, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);
+    const auto ref_bf = ref_gemm(true, alpha, beta);
+    CHECK(max_diff(d_cf.download(size_t(M) * N), ref_bf) < 5e-3f);
+    const uint64_t hits_after_1 = tqllm_hip_blas::lt_hits(h);
+    if (!has_lt) CHECK(hits_after_1 == 0u);
+    if (hits_after_1 > 0u) {
+        d_cf.upload(cf);
+        CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &alpha,
+                           d_ab.p, CUDA_R_16BF, K, d_bb.p, CUDA_R_16BF, K, &beta,
+                           d_cf.p, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);
+        CHECK(max_diff(d_cf.download(size_t(M) * N), ref_bf) < 5e-3f);
+        CHECK(tqllm_hip_blas::lt_hits(h) > hits_after_1);
+    }
+
+    // 2. Warm HIP Graph capture (ws=0 when using handle-owned scratch, so replaying on another stream never aliases)
+    {
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t gx = nullptr;
+        CHECK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+        CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &alpha,
+                           d_ab.p, CUDA_R_16BF, K, d_bb.p, CUDA_R_16BF, K, &beta,
+                           d_cf.p, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cudaStreamEndCapture(cudaStreamPerThread, &gr) == cudaSuccess && gr != nullptr);
+        CHECK(cudaGraphInstantiate(&gx, gr, 0) == cudaSuccess && gx != nullptr);
+        cudaStream_t replay_s = nullptr;
+        CHECK(cudaStreamCreateWithFlags(&replay_s, cudaStreamNonBlocking) == cudaSuccess);
+        d_cf.upload(cf);
+        CHECK(cudaGraphLaunch(gx, replay_s) == cudaSuccess);
+        CHECK(cudaStreamSynchronize(replay_s) == cudaSuccess);
+        CHECK(max_diff(d_cf.download(size_t(M) * N), ref_bf) < 5e-3f);
+        CHECK(cudaStreamDestroy(replay_s) == cudaSuccess);
+        CHECK(cudaGraphExecDestroy(gx) == cudaSuccess);
+        CHECK(cudaGraphDestroy(gr) == cudaSuccess);
+    }
+
+    // 3. F16 -> F32 with padded ldc > M + Strided Batched F16 GEMM with interleaved strides & cublasSetWorkspace
+    {
+        const int ldc = M + 16;
+        std::vector<float> padded_init(size_t(ldc) * N, -7.25f);
+        DevBuf<float> d_pad{padded_init.size()};
+        d_pad.upload(padded_init);
+        CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &one,
+                           d_ah.p, CUDA_R_16F, K, d_bh.p, CUDA_R_16F, K, &zero,
+                           d_pad.p, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);
+        const auto ref_h = ref_gemm(false, 1.f, 0.f);
+        const auto got_pad = d_pad.download(padded_init.size());
+        for (int n = 0; n < N; ++n) {
+            for (int m = 0; m < M; ++m) {
+                CHECK(std::fabs(got_pad[size_t(n) * ldc + m] - ref_h[size_t(n) * M + m]) < 5e-3f);
+            }
+            for (int m = M; m < ldc; ++m) CHECK(got_pad[size_t(n) * ldc + m] == -7.25f);
+        }
+
+        // Interleaved strided batch matching DS4.1 OA layout (strideB < ldb, strideC < ldc) + external workspace.
+        const int G = 4, R = 32, W = 64, B = 8;
+        const int att_stride = G * W, mid_stride = G * R;
+        const auto oaf = rng.vec(size_t(G) * R * W, 0.2f);
+        const auto attf = rng.vec(size_t(B) * att_stride, 0.2f);
+        std::vector<__half> oah(oaf.size()), atth(attf.size());
+        for (size_t i = 0; i < oah.size(); ++i) oah[i] = __float2half_rn(oaf[i]);
+        for (size_t i = 0; i < atth.size(); ++i) atth[i] = __float2half_rn(attf[i]);
+        DevBuf<__half> d_oa{oah.size()}, d_att{atth.size()};
+        DevBuf<float> d_mid{size_t(B) * mid_stride};
+        DevBuf<uint8_t> d_ext_ws{4u << 20};
+        d_oa.upload(oah); d_att.upload(atth);
+        // Unaligned workspace pointer must be rejected (cuBLAS 256-byte alignment contract).
+        CHECK(cublasSetWorkspace(h, d_ext_ws.p + 16, (4u << 20) - 16u) != CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasSetWorkspace(h, d_ext_ws.p, 4u << 20) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasGemmStridedBatchedEx(
+                  h, CUBLAS_OP_T, CUBLAS_OP_N, R, B, W, &one,
+                  d_oa.p, CUDA_R_16F, W, static_cast<long long>(R) * W,
+                  d_att.p, CUDA_R_16F, att_stride, static_cast<long long>(W),
+                  &zero, d_mid.p, CUDA_R_32F, mid_stride, static_cast<long long>(R),
+                  G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);
+        const auto got_mid = d_mid.download(size_t(B) * mid_stride);
+        for (int g = 0; g < G; ++g) {
+            for (int b = 0; b < B; ++b) {
+                for (int r = 0; r < R; ++r) {
+                    float s = 0.f;
+                    for (int w = 0; w < W; ++w) {
+                        s += __half2float(oah[(size_t(g) * R + r) * W + w]) *
+                             __half2float(atth[size_t(b) * att_stride + size_t(g) * W + w]);
+                    }
+                    CHECK(std::fabs(got_mid[size_t(b) * mid_stride + size_t(g) * R + r] - s) < 5e-3f);
+                }
+            }
+        }
+        // Rebinding stream must reset external workspace before d_ext_ws is freed (cuBLAS contract).
+        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+    }
+    // Verify subsequent GEMM succeeds cleanly after d_ext_ws went out of scope and was freed.
+    d_cf.upload(cf);
+    CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &alpha,
+                       d_ab.p, CUDA_R_16BF, K, d_bb.p, CUDA_R_16BF, K, &beta,
+                       d_cf.p, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);
+    CHECK(max_diff(d_cf.download(size_t(M) * N), ref_bf) < 5e-3f);
+
+    // 4. Invalid leading dimensions must be rejected cleanly (never silently passed to hipBLASLt)
+    CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &one,
+                       d_ab.p, CUDA_R_16BF, K - 1, d_bb.p, CUDA_R_16BF, K, &zero,
+                       d_cf.p, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS);
+    CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &one,
+                       d_ab.p, CUDA_R_16BF, K, d_bb.p, CUDA_R_16BF, K, &zero,
+                       d_cf.p, CUDA_R_32F, M - 1, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS);
+    (void) cudaGetLastError();
+
+    // 5. Cold HIP Graph capture on a fresh handle & fresh shape (ws=0 path, never previously warmed)
+    {
+        const int CM = 96, CN = 48, CK = 128;
+        const auto caf = rng.vec(size_t(CM) * CK, 0.2f), cbf = rng.vec(size_t(CN) * CK, 0.2f);
+        std::vector<__half> cah(caf.size()), cbh(cbf.size());
+        for (size_t i = 0; i < cah.size(); ++i) cah[i] = __float2half_rn(caf[i]);
+        for (size_t i = 0; i < cbh.size(); ++i) cbh[i] = __float2half_rn(cbf[i]);
+        DevBuf<__half> d_cah{cah.size()}, d_cbh{cbh.size()}, d_cch{size_t(CM) * CN};
+        d_cah.upload(cah); d_cbh.upload(cbh);
+
+        cublasHandle_t h_cold = nullptr;
+        CHECK(cublasCreate(&h_cold) == CUBLAS_STATUS_SUCCESS && h_cold != nullptr);
+        cudaStream_t cap_s = nullptr, sib_s = nullptr;
+        CHECK(cudaStreamCreateWithFlags(&cap_s, cudaStreamNonBlocking) == cudaSuccess);
+        CHECK(cudaStreamCreateWithFlags(&sib_s, cudaStreamNonBlocking) == cudaSuccess);
+
+        CHECK(cublasSetStream(h_cold, cap_s) == CUBLAS_STATUS_SUCCESS);
+        cudaGraph_t gr_cold = nullptr;
+        cudaGraphExec_t gx_cold = nullptr;
+        CHECK(cudaStreamBeginCapture(cap_s, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+        CHECK(cublasGemmEx(h_cold, CUBLAS_OP_T, CUBLAS_OP_N, CM, CN, CK, &one,
+                           d_cah.p, CUDA_R_16F, CK, d_cbh.p, CUDA_R_16F, CK, &zero,
+                           d_cch.p, CUDA_R_16F, CM, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cudaStreamEndCapture(cap_s, &gr_cold) == cudaSuccess && gr_cold != nullptr);
+        CHECK(cudaGraphInstantiate(&gx_cold, gr_cold, 0) == cudaSuccess && gx_cold != nullptr);
+        CHECK(cudaMemsetAsync(d_cch.p, 0, size_t(CM) * CN * sizeof(__half), cap_s) == cudaSuccess);
+        CHECK(cudaGraphLaunch(gx_cold, cap_s) == cudaSuccess);
+        CHECK(cudaStreamSynchronize(cap_s) == cudaSuccess);
+        const auto got_cold = d_cch.download(size_t(CM) * CN);
+        for (int n = 0; n < CN; ++n) {
+            for (int m = 0; m < CM; ++m) {
+                float s = 0.f;
+                for (int k = 0; k < CK; ++k) {
+                    s += __half2float(cah[size_t(m) * CK + k]) * __half2float(cbh[size_t(n) * CK + k]);
+                }
+                CHECK(std::fabs(__half2float(got_cold[size_t(n) * CM + m]) - s) < 2e-2f);
+            }
+        }
+        CHECK(cudaGraphExecDestroy(gx_cold) == cudaSuccess);
+        CHECK(cudaGraphDestroy(gr_cold) == cudaSuccess);
+
+        // 6. Sibling capture preservation: eager GEMM (allocating own_ws) + destroying a pre-warmed handle
+        //    (active hipBLASLt + own_ws) succeed while cap_s captures; cublasCreate inside capture is rejected
+        //    cleanly without entering rocBLAS/hipBLASLt or invalidating cap_s.
+        cublasHandle_t h_pre = nullptr;
+        CHECK(cublasCreate(&h_pre) == CUBLAS_STATUS_SUCCESS && h_pre != nullptr);
+        CHECK(cublasSetStream(h_pre, sib_s) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasGemmEx(h_pre, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &one,
+                           d_ab.p, CUDA_R_16BF, K, d_bb.p, CUDA_R_16BF, K, &zero,
+                           d_cf.p, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cudaStreamSynchronize(sib_s) == cudaSuccess);
+
+        CHECK(cublasSetStream(h_cold, sib_s) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cudaMemsetAsync(d_cf.p, 0, size_t(M) * N * sizeof(float), sib_s) == cudaSuccess);
+        CHECK(cudaStreamBeginCapture(cap_s, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+        CHECK(cublasGemmEx(h_cold, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &one,
+                           d_ab.p, CUDA_R_16BF, K, d_bb.p, CUDA_R_16BF, K, &zero,
+                           d_cf.p, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
+        cublasHandle_t h_tmp = reinterpret_cast<cublasHandle_t>(uintptr_t(0x1u));
+        CHECK(cublasCreate(&h_tmp) != CUBLAS_STATUS_SUCCESS && h_tmp == nullptr);
+        CHECK(cublasDestroy(h_pre) == CUBLAS_STATUS_SUCCESS);
+        cudaGraph_t gr_sib = nullptr;
+        CHECK(cudaStreamEndCapture(cap_s, &gr_sib) == cudaSuccess && gr_sib != nullptr);
+        CHECK(cudaGraphDestroy(gr_sib) == cudaSuccess);
+        CHECK(cudaStreamSynchronize(sib_s) == cudaSuccess);
+        const auto ref_bf1 = ref_gemm(true, 1.f, 0.f);
+        CHECK(max_diff(d_cf.download(size_t(M) * N), ref_bf1) < 5e-3f);
+
+        // 7. Rebinding to another stream after own_ws was bound to sib_s + odd 2-byte offset (poison d_cf first!)
+        CHECK(cublasSetStream(h_cold, cap_s) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cudaMemsetAsync(d_cf.p, 0, size_t(M) * N * sizeof(float), cap_s) == cudaSuccess);
+        DevBuf<__nv_bfloat16> d_ab_off{ab.size() + 1u}, d_bb_off{bb.size() + 1u};
+        CHECK(cudaMemcpy(d_ab_off.p + 1, ab.data(), ab.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(cudaMemcpy(d_bb_off.p + 1, bb.data(), bb.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(cublasGemmEx(h_cold, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &one,
+                           d_ab_off.p + 1, CUDA_R_16BF, K, d_bb_off.p + 1, CUDA_R_16BF, K, &zero,
+                           d_cf.p, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cudaStreamSynchronize(cap_s) == cudaSuccess);
+        CHECK(max_diff(d_cf.download(size_t(M) * N), ref_bf1) < 5e-3f);
+
+        // 8. Pre-existing sticky HIP error must be surfaced and NOT consumed by hipBLASLt
+        void * oom_ptr = nullptr;
+        CHECK(cudaMalloc(&oom_ptr, size_t(1) << 62) == cudaErrorMemoryAllocation);
+        CHECK(cublasGemmEx(h_cold, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &one,
+                           d_ab.p, CUDA_R_16BF, K, d_bb.p, CUDA_R_16BF, K, &zero,
+                           d_cf.p, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS);
+        CHECK(cudaGetLastError() == cudaErrorMemoryAllocation);
+
+        // 9. Destroy handle AFTER destroying its bound stream (must never touch destroyed stream)
+        CHECK(cudaStreamDestroy(sib_s) == cudaSuccess);
+        CHECK(cudaStreamDestroy(cap_s) == cudaSuccess);
+        CHECK(cublasDestroy(h_cold) == CUBLAS_STATUS_SUCCESS);
+    }
+
+    const uint64_t hits = tqllm_hip_blas::lt_hits(h);
+    CHECK(cublasDestroy(h) == CUBLAS_STATUS_SUCCESS);
+    std::fprintf(stderr, "nemochonk-hip: cublasGemmEx shim OK (lt_active=%d, lt_hits=%llu)\n",
+                 int(has_lt), static_cast<unsigned long long>(hits));
 }
 
 void test_fp_kernels() {
@@ -1006,6 +1258,7 @@ int main() {
     }
 
     test_bf16_shim_and_stubs();
+    test_cublas_gemm_shim();
     test_fp_kernels();
     test_mxfp4_kernels();
     test_gdp_production_shape();
