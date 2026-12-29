@@ -23,6 +23,7 @@ struct BoxStatus {
     double hold_s = 0;         // mean wall time of a request on this box (0: unknown)
     bool helped = false;       // the front door with --split experts: its lone requests get the other box's experts
     std::string state;         // tqserve --state-listen address (host:port): this box serves and fetches conversation states
+    bool front_fetches = true;  // the front door (box 0) may fetch from this box: named with its --state-peer
 };
 
 // Decode slows with the sequences a box batches: per-sequence rate r1 / (1 + k (n - 1)). GB10 Flash-Next IQ3_S,
@@ -132,7 +133,7 @@ inline RoutePick pick_box_fetch(const std::vector<BoxStatus> & raw, double promp
     const double held = raw[size_t(owner)].reuse, fetch = state_fetch_s(held, link_bps);
     for (int i = 0; i < int(boxes.size()); ++i) {
         auto & b = boxes[size_t(i)];
-        if (i == owner || !b.ok || b.state.empty() || b.reuse >= held) continue;
+        if (i == owner || !b.ok || b.state.empty() || b.reuse >= held || (i == 0 && !raw[size_t(owner)].front_fetches)) continue;
         const double prefill = rated[size_t(i)].prefill_tps > 0 ? rated[size_t(i)].prefill_tps : 1500.0;
         const double eff = held - fetch * prefill;  // the fetch, as the prefill tokens it costs
         if (eff > b.reuse) { b.reuse = eff; fetches[size_t(i)] = 1; }

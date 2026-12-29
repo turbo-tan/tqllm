@@ -4,7 +4,8 @@
 // (tqserve --state-listen LINK_IP:PORT, never the API port): POST /v1/state/fetch {"tokens": [...], "entity": "...",
 // "max_bytes": N} -> 200 + the blob (src/kv/conversation_state.hpp encoding) with X-Tqllm-State-Positions / -Conv, or
 // 404; POST /v1/state/ack {"conv": C} after the fetcher stored it (the owner then drops its parked copy: two-phase, a
-// failed fetch leaves the owner's state alone). A fetch that prices above the prefill it saves, times out, exceeds the
+// failed fetch leaves the owner's state alone). A kept state is the text of somebody's chat: both sides need the boxes'
+// shared API key, and the owner answers nothing without it. A fetch that prices above the prefill it saves, times out, exceeds the
 // ceiling or loses the owner falls back to prefilling here; every decision is logged with its numbers.
 #include "peer.hpp"
 #include "kv/conversation_state.hpp"
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <istream>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -61,6 +63,33 @@ inline std::string tokens_json(const std::vector<uint32_t> & t, const std::strin
     return s + "]}";
 }
 
+// Why this box may not lend or fetch states ("" = fine). Without a key any program that reaches the port could read chats.
+inline std::string state_key_problem(const std::string & api_key) {
+    return api_key.empty() ? "--state-listen and --state-peer need --api-key or --api-key-file, the same key on every box: a kept state holds the chat's text" : "";
+}
+
+// The key in a --api-key-file: its first line, without the \r of a file written on Windows (a header value loses it too).
+inline std::string read_api_key(std::istream & file) {
+    std::string key;
+    std::getline(file, key);
+    if (!key.empty() && key.back() == '\r') key.pop_back();
+    return key;
+}
+
+// Whether this box may fetch from `owner`: only from a listener named with --state-peer, for the request carries the key.
+inline bool is_state_peer(const std::vector<Peer> & state_peers, const Peer & owner) {
+    return std::any_of(state_peers.begin(), state_peers.end(), [&](const Peer & p) { return p.host == owner.host && p.port == owner.port; });
+}
+
+inline bool state_request_allowed(const Request & r, const std::string & api_key) {
+    return !api_key.empty() && r.authorization == "Bearer " + api_key;
+}
+
+inline std::string state_request(const Peer & owner, const std::string & path, const std::string & body, const std::string & api_key) {
+    return "POST " + path + " HTTP/1.1\r\nHost: " + owner.host + "\r\nConnection: close\r\nAuthorization: Bearer " + api_key +
+           "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+}
+
 struct StateFetch {
     bool ok = false;
     std::string why;            // why not (logged by the caller)
@@ -86,17 +115,14 @@ inline std::string read_state_head(const std::string & head, StateFetch & r) {
 
 // Fetches the owner's best kept state for `tokens`. decide(positions, bytes) runs once the owner has named both and may
 // refuse the transfer (prefill is cheaper); adopt(blob) stores it here ("" = stored). Acks the owner after a stored one.
-inline StateFetch fetch_state(const Peer & owner, const std::vector<uint32_t> & tokens, const std::string & entity, LinkRate & rate,
+inline StateFetch fetch_state(const Peer & owner, const std::vector<uint32_t> & tokens, const std::string & entity, const std::string & api_key, LinkRate & rate,
                               const std::function<bool(uint32_t, size_t)> & decide, const std::function<std::string(tqllm::StateBlob)> & adopt) {
     StateFetch r;
     const auto t0 = std::chrono::steady_clock::now();
     const int fd = peer_connect(owner, 1000);
     if (fd < 0) { r.why = "owner unreachable"; return r; }
     struct Close { int fd; ~Close() { tqnet::close(fd); } } close_fd{fd};
-    const std::string body = tokens_json(tokens, entity, kStateFetchMax);
-    const std::string req = "POST /v1/state/fetch HTTP/1.1\r\nHost: " + owner.host + "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
-                            std::to_string(body.size()) + "\r\n\r\n" + body;
-    if (!peer_send(fd, req)) { r.why = "owner closed the request"; return r; }
+    if (!peer_send(fd, state_request(owner, "/v1/state/fetch", tokens_json(tokens, entity, kStateFetchMax), api_key))) { r.why = "owner closed the request"; return r; }
     // headers, then the body through a bounded reader: every recv waits at most 2 s, the whole body at most 5 s + 1 s per 200 MB
     std::string buf; size_t at = 0;
     auto fill = [&](int wait_ms) {
@@ -139,11 +165,9 @@ inline StateFetch fetch_state(const Peer & owner, const std::vector<uint32_t> & 
     if (const std::string why = adopt(std::move(blob)); !why.empty()) { r.why = why; return r; }
     r.ok = true;
     if (r.owner_conv) {  // the owner drops its parked copy now; a lost ack only leaves it parked (an eviction takes it later)
-        const std::string ab = "{\"conv\":" + std::to_string(r.owner_conv) + "}";
         const int afd = peer_connect(owner, 500);
         if (afd >= 0) {
-            peer_send(afd, "POST /v1/state/ack HTTP/1.1\r\nHost: " + owner.host + "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
-                               std::to_string(ab.size()) + "\r\n\r\n" + ab);
+            peer_send(afd, state_request(owner, "/v1/state/ack", "{\"conv\":" + std::to_string(r.owner_conv) + "}", api_key));
             char tmp[256]; auto pf = tqnet::poll_entry(afd, POLLIN); if (tqnet::poll(&pf, 1, 500) == 1) (void) tqnet::recv(afd, tmp, sizeof tmp, 0);
             tqnet::close(afd);
         }

@@ -600,7 +600,7 @@ int main(int argc, char ** argv) {
             else if (arg == "--api-key-file") {
                 std::ifstream key_file(value());
                 if (!key_file) throw std::runtime_error("cannot read API key file");
-                std::getline(key_file, api_key);
+                api_key = tqserve::read_api_key(key_file);
                 if (api_key.empty()) throw std::runtime_error("API key file is empty");
             } else { usage(); return 2; }
         }
@@ -612,6 +612,9 @@ int main(int argc, char ** argv) {
         if (model_path.empty() || tokenizer_path.empty() || port == 0 || port > 65535 || context == 0 || max_tokens == 0 || name.empty() || np == 0 || np > 128) {
             usage();
             return 2;
+        }
+        if (state_port || !state_peers.empty()) {
+            if (const std::string why = tqserve::state_key_problem(api_key); !why.empty()) throw std::invalid_argument(why);
         }
         if (state_port && (np < 2 || !engine.prompt_cache)) throw std::invalid_argument("--state-listen needs --np N (N > 1) and --prompt-cache on");
         if (state_port && state_port == port && (state_host == host || state_host == "0.0.0.0" || host == "0.0.0.0"))
@@ -1003,14 +1006,15 @@ int main(int argc, char ** argv) {
             const int sfd = bind_socket(state_host, state_port);
             if (sfd < 0) throw std::runtime_error("--state-listen: cannot bind " + state_addr);
             std::cerr << "tqserve: conversation states on " << state_addr << " (internal: fetch / ack only)\n";
-            std::thread([sfd, &scheduler] {
+            std::thread([sfd, &scheduler, &api_key] {
                 for (;;) {
                     const int c = tqnet::accept(sfd);
                     if (c < 0) { if (!running.load(std::memory_order_relaxed)) return; continue; }
-                    std::thread([c, &scheduler] {
+                    std::thread([c, &scheduler, &api_key] {
                         tqnet::set_recv_timeout(c, 10);
                         tqserve::Request rq; std::string err; int st = 400;
                         if (!receive_request(c, rq, err, st)) { send_all(c, response(st, tqserve::json_error(err))); tqnet::close(c); return; }
+                        if (!tqserve::state_request_allowed(rq, api_key)) { send_all(c, response(401, tqserve::json_error("invalid API key"))); tqnet::close(c); return; }
                         try {
                             const auto j = tqllm::parse_json(std::string(rq.body.begin(), rq.body.end()));
                             if (rq.method == "POST" && rq.path == "/v1/state/fetch") {
@@ -1045,6 +1049,11 @@ int main(int argc, char ** argv) {
         // into this box's park when that is cheaper than prefilling those positions here; logged either way
         auto fetch_if_cheaper = [&](const tqserve::ChatRequest & req, const tqserve::Peer & owner, double held) {
             if (!scheduler || held <= 0) return;
+            // the request carries this box's API key: only to a listener named with --state-peer, whoever suggested the address
+            if (!tqserve::is_state_peer(state_peers, owner)) {
+                std::fprintf(stderr, "tqserve: state owner %s:%u is not a --state-peer: ignored\n", owner.host.c_str(), unsigned(owner.port));
+                return;
+            }
             tqserve::DecodeResult tmp; uint32_t count = 0;
             const auto tokens = tqserve::prepare(tokenizer, req, slot_context, tmp, count);
             if (!tmp.error.empty()) return;
@@ -1060,7 +1069,7 @@ int main(int argc, char ** argv) {
                 return go;
             };
             auto adopt = [&](tqllm::StateBlob b) { return scheduler->on_engine([&](tqllm::Model & m) { return m.adopt_state(std::move(b)); }); };
-            const auto r = tqserve::fetch_state(owner, tokens, "", link_rate, decide, adopt);
+            const auto r = tqserve::fetch_state(owner, tokens, "", api_key, link_rate, decide, adopt);
             if (r.ok) std::fprintf(stderr, "tqserve: state fetched from %s: %u positions, %.1f MB in %.0f ms (%.2f GB/s)\n", who.c_str(), r.positions,
                                    double(r.bytes) / 1048576.0, r.seconds * 1e3, r.seconds > 0 ? double(r.bytes) / r.seconds / 1e9 : 0.0);
             else if (r.why != "prefill is cheaper") std::fprintf(stderr, "tqserve: state fetch from %s failed: %s; prefilling here\n", who.c_str(), r.why.c_str());
@@ -1399,6 +1408,10 @@ int main(int argc, char ** argv) {
                         const size_t hkey = tqserve::HolderMemory::key(parsed.prompt_text);
                         holders.note(boxes, hkey, now_s);
                         holders.apply(boxes, hkey, now_s);
+                        for (size_t i = 1; i < boxes.size(); ++i) {
+                            tqserve::Peer at;
+                            boxes[i].front_fetches = tqserve::parse_peer(boxes[i].state, at) && tqserve::is_state_peer(state_peers, at);
+                        }
                         rp = tqserve::pick_box_fetch(boxes, prompt, gen, link_rate.get());
                         pick = rp.box;
                         if (monitor) route_id = monitor->route(boxes, answered, rp, link_rate.measured());
@@ -1437,13 +1450,9 @@ int main(int argc, char ** argv) {
                     }
                     local_routed = &inflight[0];
                 } else if (parsed.ok && adapt_error.empty() && scheduler && request.routed && !request.state_owner.empty()) {
-                    // routed here with a state to fetch: only from a listener this box was told about (--state-peer)
+                    // routed here with a state to fetch
                     tqserve::Peer o; double held = 0;
-                    if (tqserve::parse_state_owner(request.state_owner, o, held)) {
-                        const bool known = std::any_of(state_peers.begin(), state_peers.end(), [&](const tqserve::Peer & p) { return p.host == o.host && p.port == o.port; });
-                        if (known) fetch_if_cheaper(parsed, o, held);
-                        else std::fprintf(stderr, "tqserve: state owner %s:%u is not a --state-peer: ignored\n", o.host.c_str(), unsigned(o.port));
-                    }
+                    if (tqserve::parse_state_owner(request.state_owner, o, held)) fetch_if_cheaper(parsed, o, held);
                 }
                 if (monitor && parsed.ok) parsed.observation = monitor->begin();
                 if (!adapt_error.empty()) { parsed.ok = false; parsed.error = adapt_error; }
