@@ -64,6 +64,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   folders with another row order no longer give garbage (#553); the text no longer depends on the prompt cache setting at turn boundaries (#609).
 - **Qwen4-35B:** the default thinking effort is `high`, as in the model (#653); empty or mistyped settings keep their defaults (#677);
   drafts have the same length on all cards with `--split layer` (#616).
+- **Mac:** a Qwen4 GGUF starts again without extra options (#695). 3.8.0 ended with `bad safetensors header` after loading the model.
 - **`--fit`** keeps the experts in system memory at a shorter context instead of reading from the drive (#597).
 - **`cached_tokens` in usage** is what was really reused (#564).
 - **Damaged model, tokenizer, state and drafter files** are refused with a message (#556, #562).
