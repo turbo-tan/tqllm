@@ -57,7 +57,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   token limit, a `stop` text or full K/V memory is never sent as a call; when the token limit cut it, its text stays in the answer (#648).
   With DeepSeek, a cut block of calls gives none of them, also not the finished ones.
   `/v1/messages` gives `stop_reason: "max_tokens"` when the token limit cut the reply. Behaviour change: with Qwen, `stop: ["</function>"]` gives no call any more.
-- **Tool calls above 2,048 tokens** get up to half of the token limit for the answer (#638, not with Muse).
+- **Requests with tools and `max_tokens` above 2,048** keep up to half of the limit for the answer and its calls (#638, not with Muse).
 - **`--kv-compact`:** a chat that comes back no longer reads another chat's compacted blocks (#539).
 - **`--exact on` with a DFlash2 drafter** could copy more drafts at once than it allows (#566).
 - **`--exact off`: writing with a drafter agrees with plain writing** for Flash-Next (#660), and MXFP8 prompt reading gives the same result
@@ -66,13 +66,15 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   prompt (#567), long prompts are answered on a nearly full card (#552), and DFlash2 is no longer dropped when a desktop uses the card (#612).
 - **NemoChonk:** FITQ 2.0 `fq6` matrices, such as the output head of Flash 422B, were read with a wrong rule (#569); the DGX Spark agrees with
   the other cards (#547); a separate MTP file works again on one GPU (#550); less RAM is pinned when most experts are in VRAM (#551); EXL3
-  folders with another row order no longer give garbage (#553); the text no longer depends on the prompt cache setting at turn boundaries (#609);
+  folders with another row order no longer give garbage (#553); in prompts read in chunks, the text no longer depends on the
+  prompt cache setting at turn boundaries (#609);
   experts read from the drive are placed the same way every time (#594, by @fdematos).
-- **MXFP8 and the small IQ formats:** MXFP8 gives the same result for any number of rows, and very small IQ scales are no longer rounded off
-  (#579, by @fdematos).
+- **MXFP8 and the small IQ formats:** MXFP8 gives bit-identical results for batch widths 1 to 16, and very small IQ scales no longer bias
+  the decoded weights (#579, by @fdematos).
 - **Qwen4-35B:** the default thinking effort is `high`, as in the model (#653); empty or mistyped settings keep their defaults (#677);
   drafts have the same length on all cards with `--split layer` (#616).
-- **Mac:** a Qwen4 GGUF starts again without extra options (#695). 3.8.0 ended with `bad safetensors header` after loading the model.
+- **Mac:** a Qwen4 GGUF starts again without extra options, with `tqserve` (#695) and with `tqllm serve` (#696, found by @fdematos). 3.8.0
+  ended with `bad safetensors header` after loading the model.
 - **`--fit`** keeps the experts in system memory at a shorter context instead of reading from the drive (#597).
 - **`cached_tokens` in usage** is what was really reused (#564).
 - **Damaged model, tokenizer, state and drafter files** are refused with a message (#556, #562).
