@@ -971,7 +971,7 @@ template <class C, int MODE, class T, bool MIX> void launch_mma(const TrellisCal
     const size_t smem = mma_smem(k.cols, XCOLS);
     auto kern = k_mma<C, MODE, T, MIX, false>;
     static tqllm_dev::PerDevice opt_in;
-    if (smem > 48 * 1024) opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core matvec"); });
+    opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core matvec"); });
     kern<<<grid, 256, smem, k.s>>>(bank_of<C>(k), k.x, static_cast<T *>(k.y), k.rows, k.cols, k.experts,
                                    k.ids, k.topk, k.per_expert, k.dmap, k.ngroups, k.counts, k.groups, k.capacity);
 }
@@ -1004,16 +1004,16 @@ template <class C, int MODE, bool MIX> void launch_mma2(const TrellisCall & k) {
     const size_t smem = mma_smem(k.cols, XCOLS);
     auto kern = k_mma2<C, MODE, MIX, false>;
     static tqllm_dev::PerDevice opt_in;
-    if (smem > 48 * 1024) opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core matvec"); });
+    opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core matvec"); });
     kern<<<grid, 256, smem, k.s>>>(bank_of<C>(k), bank_of<C>(k, true), k.x,
                                    static_cast<__nv_bfloat16 *>(k.y), static_cast<__nv_bfloat16 *>(k.yb), k.rows, k.cols, k.experts,
                                    k.ids, k.topk, k.dmap, k.ngroups);
 }
-// Lets a prompt kernel use `smem` bytes a block. The blocks' own token lists count too: 6 blocks of 32 staged tokens are 48 KB
-// without them.
+// Lets a prompt kernel use `smem` bytes a block; set_dyn_smem adds the kernel's own token lists (kGemmLists), and the callers'
+// checks count them: 6 blocks of 32 staged tokens are 48 KB without them.
 template <class C, int WHICH, class K> void opt_in_grouped(K kern, size_t smem) {  // one record per kernel: C and WHICH name it
     static tqllm_dev::PerDevice opt_in;
-    opt_in.once([&] { tqllm_dev::set_dyn_smem(kern, smem + kGemmLists, "FNT Tensor-Core GEMM"); });
+    opt_in.once([&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core GEMM"); });
 }
 template <class C, bool MIX> void launch_grouped(const TrellisCall & k) {
     if (!tqllm::has_mma_m16n8()) {

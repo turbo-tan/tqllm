@@ -70,13 +70,26 @@ inline size_t smem_optin() {
     const size_t o = smem_optin_override();
     return o ? std::min(o, size_t(optin)) : size_t(optin);
 }
+// A kernel's own __shared__ arrays (bytes per block) count toward the same limit as the dynamic part.
+template <class K> inline size_t own_smem(K kern) {
+    cudaFuncAttributes fa{};
+    const cudaError_t e = cudaFuncGetAttributes(&fa, reinterpret_cast<const void *>(kern));
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        throw std::runtime_error(std::string("kernel attributes: ") + cudaGetErrorString(e));
+    }
+    return fa.sharedSizeBytes;
+}
+// Whether `bytes` of dynamic shared memory fit beside the kernel's own arrays without an opt-in.
+template <class K> inline bool fits_default_smem(K kern, size_t bytes) { return bytes + own_smem(kern) <= 48 * 1024; }
 template <class K> inline void set_dyn_smem(K kern, size_t bytes, const char * name) {
-    if (bytes <= 48 * 1024) return;
+    const size_t own = own_smem(kern);
+    if (bytes + own <= 48 * 1024) return;
     const size_t optin = smem_optin();
-    if (bytes > optin ||
+    if (bytes + own > optin ||
         cudaFuncSetAttribute(reinterpret_cast<const void *>(kern), cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)) != cudaSuccess) {
         (void)cudaGetLastError();
-        throw std::runtime_error(std::string(name) + ": needs " + std::to_string(bytes / 1024) + " KB of shared memory per block, this GPU allows " +
+        throw std::runtime_error(std::string(name) + ": needs " + std::to_string((bytes + own + 1023) / 1024) + " KB of shared memory per block, this GPU allows " +
                                  std::to_string(optin / 1024) + " KB");
     }
 }

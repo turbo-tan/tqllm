@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -234,6 +235,23 @@ void test_mla() {
     compare("mla: absorbed query", host(dqa, qa.size()), qa, 1e-4f);
     compare("mla: attention over the latent cache", host(dkv, kv.size()), kv, 1e-4f);
     compare("mla: value up-projection", host(dout, out.size()), out, 1e-4f);
+}
+
+// R + n floats of shared memory beside the kernel's own 128 bytes: 12256 fill the 48 KB, one more must be named here and
+// not refused by the launch
+void test_mla_smem_edge() {
+    const int R = 512;
+    auto qa = rnd(size_t(R)), lat = rnd(size_t(12288) * R);
+    float * dqa = dev(qa), * dlat = dev(lat), * dkv = dev0<float>(size_t(R));
+    for (int floats : {12255, 12256, 12257, 12288, 12289}) {
+        std::string got = "ran";
+        try { tqllm_cuda::glm_mla_attn(dqa, dlat, dkv, 1, R, floats - R, 1.f / 16.f, nullptr); }
+        catch (const std::invalid_argument &) { got = "named"; }
+        catch (const std::exception & e) { got = e.what(); }
+        (void)cudaGetLastError();
+        const std::string want = floats <= 12256 ? "ran" : "named";
+        if (got != want) { ++failures; std::printf("FAIL mla: %d floats of shared memory: %s, expected %s\n", floats, got.c_str(), want.c_str()); }
+    }
 }
 
 void test_route() {
@@ -537,6 +555,7 @@ int main() {
     test_rms_mv();
     test_kda();
     test_mla();
+    test_mla_smem_edge();
     test_route();
     test_ffn_bits();
     test_chunks();

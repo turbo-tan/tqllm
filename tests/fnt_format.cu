@@ -8,6 +8,7 @@
 //  - the same for 512-weight groups (types 334-337, 342 for k = 8, 343 / 344 for k = 2 / 3: a scale per 4 blocks; Qwen4 MoE rows of 2048 and 512);
 //  - the same for 768-weight groups (types 380-386: a scale per 6 blocks; NemoChonk's up matrices, 4096 rows of 768).
 // Each run prints an FNV-1a hash of every kernel output, so the 640-group bits can be compared across builds.
+#include "common.cuh"
 #include "weight_format.hpp"
 #include "device_caps.hpp"
 #include "gguf.hpp"
@@ -381,8 +382,45 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
                 rows, cols, n, int(per_expert), worst, worst_plain, (unsigned long long)hash);
 }
 
+// The prompt kernels of 768-weight groups on a GPU whose limit is exactly what they need: the staged inputs (48 KB rotated,
+// 48.5 KB plain) plus their own 256 bytes of token lists. One byte less is refused by name. Runs before any other launch of
+// these kernels: the opt-in is kept per kernel.
+static void smem_edge_768() {
+    if (!tqllm::has_mma_m16n8()) return;
+    const uint32_t type = GGML_FNT2G768 + 2;
+    const auto * fmt = expert_weight_format(type);
+    const int rows = 128, cols = 768;
+    std::vector<const void *> owned;
+    auto up = [&](const void * h, size_t bytes) -> const void * {
+        void * d = nullptr; check(cudaMalloc(&d, bytes)); check(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice)); owned.push_back(d); return d;
+    };
+    const Mat m = fmt->load(std::vector<char>(size_t(rows) * (2 + 6 * 8 * 4), 0), rows, cols, up, nullptr);
+    Dev<__half> x(cols), ax(rows); x.put(std::vector<__half>(cols, __float2half_rn(1.f)));
+    Dev<__nv_bfloat16> y(rows);
+    Dev<int> counts(1), groups(1); counts.put({1}); groups.put({0});
+    struct Limit { size_t & v = tqllm_dev::smem_optin_override(); ~Limit() { v = 0; } } limit;
+    auto edge = [&](const char * name, size_t need, auto && launch) {
+        for (size_t bytes : {need - 1, need}) {
+            limit.v = bytes;
+            bool named = false;
+            try { launch(); } catch (const std::runtime_error &) { named = true; }
+            const cudaError_t e = cudaGetLastError();
+            check(cudaDeviceSynchronize());
+            if (named != (bytes < need) || e != cudaSuccess)
+                throw std::runtime_error(std::string(name) + " with a limit of " + std::to_string(bytes) + " bytes: " +
+                                         (named ? "refused" : cudaGetErrorString(e)));
+        }
+    };
+    edge("768 rotated GEMM", 49408, [&] { fmt->expert_gemm_rot(m, x.p, y.p, rows, counts.p, groups.p, 1, 1, 1, false, nullptr); });
+    edge("768 gate+up GEMM", 49408, [&] { fmt->expert_gemm_gateup_rot(m, m, x.p, ax.p, rows, counts.p, groups.p, 1, 1, 1, nullptr); });
+    edge("768 plain GEMM", 49920, [&] { fmt->expert_gemm(m, x.p, y.p, rows, counts.p, groups.p, 1, 1, 1, false, nullptr); });
+    for (auto * p : owned) cudaFree(const_cast<void *>(p));
+    std::printf("768-weight groups at the shared memory limit: ok\n");
+}
+
 int main() {
     try {
+        smem_edge_768();
         for (int kb = 2; kb <= 7; ++kb) {
             run(kb, 70, 2560, 3, false);
             run(kb, 130, 640, 2, true);
