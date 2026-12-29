@@ -18,6 +18,7 @@ NOT_FORWARDED = {
     "conversation_states": "conversation states live on one GPU",
     "readouts": "readouts are refused on a split engine",
     "weight_views": "a rank holds only its own layers",
+    "mongrel_kv_injector": "MongrelKV page injection runs on single-GPU engines only; split engines fail closed",
 }
 
 

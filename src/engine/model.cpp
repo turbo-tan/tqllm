@@ -149,6 +149,33 @@ std::string Model::adopt_state(StateBlob blob) {
 void Model::release_state(uint64_t conv) {
     if (auto * s = impl_->e->conversation_states()) s->release_state(conv);
 }
+bool Model::supports_mongrel_kv() const {
+    return impl_->e->mongrel_kv_injector() != nullptr;
+}
+Model::MongrelKvCaps Model::mongrel_kv_capabilities() const {
+    Model::MongrelKvCaps out;
+    auto * inj = impl_->e->mongrel_kv_injector();
+    if (!inj) return out;
+    const auto caps = inj->mongrel_kv_capabilities();
+    out.supported = caps.supports_mongrel_kv;
+    out.hybrid = caps.supports_hybrid;
+    out.format = caps.format;
+    out.attn_layers = caps.attn_layers;
+    out.recr_layers = caps.recr_layers;
+    return out;
+}
+std::string Model::inject_mongrel_kv(int slot, const MongrelKvVerifiedPage & page) {
+    auto * inj = impl_->e->mongrel_kv_injector();
+    if (!inj) {
+        return "MongrelKV unsupported architecture: this engine does not support MongrelKV injection";
+    }
+    return inj->inject_mongrel_kv(slot, page);
+}
+void Model::clear_mongrel_kv(int slot) {
+    if (auto * inj = impl_->e->mongrel_kv_injector()) {
+        inj->clear_mongrel_kv(slot);
+    }
+}
 bool Model::idle_pending() const { return impl_->e->idle_pending(); }
 void Model::drain_idle() { impl_->e->drain_idle(); }
 bool Model::prefill_ahead(int slot, const std::vector<uint32_t> & prefix) { return impl_->e->prefill_ahead(slot, prefix); }

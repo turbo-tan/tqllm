@@ -88,7 +88,8 @@ inline constexpr Flag ALL[] = {
     {"TQFN_PREFILL_MXFP8", Kind::Debug, "1", "1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens", ""},
     {"TQFN_PRESENCE_LASTN", Kind::User, "64", "N: Flash-Next presence_penalty window, the last N output tokens (0 = the whole output, as OpenAI / vLLM)", ""},
     {"TQFN_TAIL_SKIP", Kind::Retired, "-", "removed", "--exact off (tail skip at rank 8)"},
-    {"TQFN_VERIFY_HEAD", Kind::Debug, "k3", "k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables)", ""}
+    {"TQFN_VERIFY_HEAD", Kind::Debug, "k3", "k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables)", ""},
+    {"TQLLM_MONGREL_KV_HMAC_KEY", Kind::User, "-", "HMAC-SHA256 shared secret for verifying MongrelKV page manifests (mutually exclusive with --mongrel-kv-hmac-key-file; requires --enable-mongrel-kv-dir or --allow-mongrel-kv-inline)", ""}
 };
 inline const Flag * find(const char * name) {
     for (const auto & f : ALL)

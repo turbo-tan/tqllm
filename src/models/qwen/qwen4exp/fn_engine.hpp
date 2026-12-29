@@ -76,7 +76,7 @@ struct FnServe {
     bool tier_settled(uint64_t need);  // fit_tier(need, false) would change nothing; `need` is then the running request's
     uint64_t fit_tier(uint64_t need, bool attach = false);  // the tier's elastic chunks to the RAM available (host_expert_tier.hpp fit_tier_chunks); returns what is available then
 };
-class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationStates, public tqllm::MemoryLoans {
+class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationStates, public tqllm::MemoryLoans, public tqllm::MongrelKvInjector {
     FnServe f_; uint32_t context_;
     const char * vision_mode_error() const;
     const char * vision_model_error() const;
@@ -155,6 +155,8 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
         struct PendingImages { std::vector<tqllm::ImageSpanKey> spans; std::vector<float> emb; };
         PendingImages img_pending_;
         int req_drafts_ = 0;
+        tqllm::MongrelKvSpecGuard mk_guard_;
+        std::vector<uint32_t> mk_tok_hist_;
     };
     // prompts that are not chat prompts keep their state kTail before the end. Such a reused prompt is not byte-identical
     // to an uncached one at any tail (10de944a: 256, both chunks layer-major, still differed): the prefill kernels are not
@@ -220,6 +222,12 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
     void park_note(const char * what, tqllm::ConversationStateStore::Put put) const;
 public:
     tqllm::ConversationStates * conversation_states() override { return this; }
+    tqllm::MongrelKvInjector * mongrel_kv_injector() override;
+    tqllm::MongrelKvCapabilities mongrel_kv_capabilities() const override;
+    std::string inject_mongrel_kv(int slot, const tqllm::MongrelKvVerifiedPage & page) override;
+    void clear_mongrel_kv(int slot) override;
+    int prepare_mk_begin(bool has_imgs);
+    void assign_mk_ids(const std::vector<uint32_t> & prompt, std::vector<int> & ids) const;
     std::unique_ptr<StateBlob> export_state(int slot) override;
     std::string import_state(int slot, const StateBlob & blob) override;
     std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) override;
@@ -321,6 +329,7 @@ public:
         }
         sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
         sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear(); sl.held_seq_.clear(); sl.held_ = 0;
+        sl.mk_guard_.disarm(); sl.mk_tok_hist_.clear();
     }
     // without the prompt cache a finished request's model goes, unless it is small enough to keep for the next one
     bool keep_uncached_model(const SlotState & sl) const {
@@ -402,7 +411,15 @@ public:
             S().held_ = S().model_->position + 1 == int(S().held_seq_.size()) ? S().model_->position : 0;
         }
         if (!S().held_) S().held_seq_.clear();
-        if (!caching()) {
+        if (S().mk_guard_.active()) {
+            S().live_ = S().snap_ = 0;
+            S().seq_.clear();
+            S().imgs_.clear();
+            S().drop_snapshot(); S().drop_alt(); S().drop_grid(); S().drop_block();
+            S().model_.reset();
+            S().mk_guard_.disarm();
+            S().mk_tok_hist_.clear();
+        } else if (!caching()) {
             S().live_ = S().snap_ = 0;
             S().seq_.clear();
             S().imgs_.clear();
@@ -435,7 +452,7 @@ public:
         return prefix_reuse(s, prompt, {});
     }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const override {
-        if (!caching() || s < 0 || s >= int(slots_.size())) return 0;
+        if (!caching() || s < 0 || s >= int(slots_.size()) || slots_[size_t(s)].mk_guard_.active()) return 0;
         const auto cur_imgs = tqllm::make_image_span_keys(images);
         return uint32_t(std::max(reuse(slots_[size_t(s)], prompt, cur_imgs), park_best(prompt, cur_imgs, nullptr)));  // a parked state resumes in any slot
     }

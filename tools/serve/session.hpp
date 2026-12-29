@@ -2,6 +2,8 @@
 #include "monitor.hpp"
 #include "tqllm/model.hpp"
 #include "tqllm/tokenizer.hpp"
+#include "mongrelkv.hpp"
+#include "mongrelkv_serve.hpp"
 #include "jinja_template.hpp"
 #include <third_party/nlohmann/json.hpp>
 #include <src/core/debug.hpp>
@@ -28,6 +30,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <mutex>
 #include <random>
@@ -61,6 +64,8 @@ struct ServeOptions {
     bool mistral_effort = false;  // Mistral NemoChonk: low/high/max effort mapping + validation
     bool effort_no_off = false;   // Jinja template handles off via enable_thinking=false and rejects reasoning_effort="off"
     bool muse_channels = false;   // Muse-Glimmer-1.5: <|start|>role to=channel<|message|>...<|eom|>/<|eot|>
+    // Fail-closed MongrelKV configuration (disabled by default: zero overhead on standard requests).
+    tqllm::MongrelKvConfig mongrel_kv;
 };
 inline ServeOptions & serve_options() {  // set by tqserve's main before the first request
     static ServeOptions o;
@@ -272,6 +277,9 @@ struct ChatRequest {
     bool return_token_ids = false;  // add the generated token ids to the response (choices[0].token_ids)
     int continuation = 0;  // server-owned: thinking budget phase (1 / 2, Engine::set_continuation), never parsed
     std::shared_ptr<const int> budget_hold;  // server-owned: the same in both phases of one chat (Scheduler::BudgetScope)
+    // Normative sec. 5 cache-salt isolation (standard "mongrelkv:*" spoof escaped; MongrelKV pinned to "mongrelkv:<sha256>").
+    std::string cache_salt;
+    std::optional<tqllm::MongrelKvVerifiedPage> mongrel_kv;
     bool ok = false;
     std::string error;
 };
@@ -359,7 +367,8 @@ using PromptRenderer = std::function<RenderedPrompt(const tqllm::Json & messages
 
 inline ChatRequest parse_request(const std::string & body, uint32_t default_max_tokens, const std::string & system,
                                 bool chat_endpoint, bool reasoning = false, const std::string & default_effort = "xhigh",
-                                const PromptRenderer * renderer = nullptr, const tqllm::Json * default_kwargs = nullptr) {
+                                const PromptRenderer * renderer = nullptr, const tqllm::Json * default_kwargs = nullptr,
+                                const std::string & header_tenant_id = {}) {
     ChatRequest req;
     req.chat = chat_endpoint;
     try {
@@ -478,6 +487,17 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
             }
         }
 
+        const auto * mk_top = root.get("mongrel_kv");
+        const auto * mk_top_handle = root.get("mongrel_kv_page_handle");
+        const bool has_mongrel_kv =
+            (mk_top && mk_top->kind != tqllm::Json::Null) ||
+            (mk_top_handle && mk_top_handle->kind != tqllm::Json::Null);
+        const bool mk_explicit_thinking = has_mongrel_kv && mongrelkv_json_explicitly_enables_thinking(root);
+        auto finalize_cache_and_mongrel_kv = [&]() -> bool {
+            return mongrelkv_finalize_request(
+                root, serve_options().mongrel_kv, system, chat_endpoint, mk_explicit_thinking, req, header_tenant_id);
+        };
+
         if (chat_endpoint) {
             const auto * messages = root.get("messages");
             if (!messages || messages->kind != tqllm::Json::Array || messages->arr.empty()) {
@@ -554,6 +574,15 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 if (effort == "minimal") effort = "low";
                 if (effort == "none") effort = "off";
                 if (effort == "high" || effort == "max") effort = "xhigh";
+            }
+            if (has_mongrel_kv && !mk_explicit_thinking && req.thinking_budget <= 0 && !req.auto_budget) {
+                // Force thinking explicitly disabled on thinking-by-default servers when MongrelKV
+                // is attached without an explicit caller thinking request.
+                req.thinking = false;
+                req.thinking_budget = 0;
+                req.auto_budget = false;
+                effort = "off";
+                effort_named = false;
             }
             req.reasoning_effort = effort;
             std::string effort_text;
@@ -674,6 +703,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 }
                 if (serve_options().mistral_tools && close_open_thinking(req.prompt_text).empty())
                     req.mistral_may_think = req.thinking || mistral_keep_thinking, req.thinking = false;
+                if (!finalize_cache_and_mongrel_kv()) return req;
                 req.ok = true;
                 return req;
             }
@@ -845,6 +875,8 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
             if (req.stream) { req.error = "readouts are returned without \"stream\" only"; return req; }
             if (!parse_readouts(*ro, req.prompt_ids.size(), req.readouts, req.error)) return req;
         }
+
+        if (!finalize_cache_and_mongrel_kv()) return req;
         req.ok = true;
     } catch (const std::exception & e) {
         req.error = e.what();
@@ -1125,6 +1157,9 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     // verify path (quantized qwen35 GGUF): chunked prefill, then DFlash2 drafts or one verified token per step.
     // The forward() loop below prefills token by token (one full weight pass per prompt token).
     if (incremental) {
+        MongrelKvSingleSlotGuard<tqllm::Model> mk_guard{model, false};
+        bool salt_matches = false;
+        if (!mongrelkv_prepare_single_slot(model, req, mk_guard, salt_matches, result.error)) return result;
         model.set_sampling(req.temperature, req.top_p, req.top_k, req.seed, req.presence_penalty);
         if (!req.lora.empty()) model.set_lora(req.lora);
         model.set_penalties(req.repeat_penalty, req.frequency_penalty);
@@ -1134,7 +1169,9 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         try {
             tqllm::PrefillObservation progress(observe_prefill(req.observation));
             tqllm::PrefillCancellation cancel(req.is_cancelled);
-            result.cached_tokens = std::min<uint32_t>(model.prefix_reuse(0, prompt, images.spans), result.prompt_tokens);
+            result.cached_tokens = !salt_matches
+                ? 0u
+                : std::min<uint32_t>(model.prefix_reuse(0, prompt, images.spans), result.prompt_tokens);
             attach_and_release_prompt_images(model, images);
             slot_started = true;
             model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
@@ -1168,6 +1205,10 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         finish(tokenizer, req, model.spec_finish(st), result, budget_guard.tripped ? budget_guard.cut_at : 0u);
         if (cancelled_mid) { if (req.observation) req.observation->finish("cancelled"); result.finish_reason = "cancelled"; }
         set_timings(result, st);
+        return result;
+    }
+    if (req.mongrel_kv.has_value()) {
+        result.error = "mongrel_kv_unsupported_architecture: MongrelKV requires an incremental engine path";
         return result;
     }
     if (req.top_logprobs >= 0) throw std::runtime_error("logprobs need the verify path (a quantized GGUF model)");
@@ -1877,6 +1918,9 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     if (!result.error.empty()) return result;
     if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(nullptr, req, result, false); return result; }
     if (req.observation) req.observation->prefill(result.prompt_tokens);
+    MongrelKvSingleSlotGuard<tqllm::Model> mk_guard{model, false};
+    bool salt_matches = false;
+    if (!mongrelkv_prepare_single_slot(model, req, mk_guard, salt_matches, result.error)) return result;
     slot_started = images.spans.empty();
     model.set_sampling(req.temperature, req.top_p, req.top_k, req.seed, req.presence_penalty);
     if (!req.lora.empty()) model.set_lora(req.lora);
@@ -1898,7 +1942,9 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
         model.set_first_token_hook(send_first);
         tqllm::PrefillObservation progress(observe_prefill(req.observation));
         tqllm::PrefillCancellation cancel(req.is_cancelled);
-        result.cached_tokens = std::min<uint32_t>(model.prefix_reuse(0, prompt, images.spans), result.prompt_tokens);
+        result.cached_tokens = !salt_matches
+            ? 0u
+            : std::min<uint32_t>(model.prefix_reuse(0, prompt, images.spans), result.prompt_tokens);
         attach_and_release_prompt_images(model, images);
         slot_started = true;
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));

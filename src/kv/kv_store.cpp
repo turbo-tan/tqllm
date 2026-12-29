@@ -272,7 +272,10 @@ void KvPool::move(KvTier from, int32_t pf, KvTier to, int32_t pt) {
 // ---- store ----
 
 KvStore::KvStore(KvPool & pool, int64_t context) : pool_(pool), context_(context) {}
-KvStore::~KvStore() { truncate(0); }
+KvStore::~KvStore() {
+    clear_protected_prefix();
+    truncate(0);
+}
 
 int64_t KvStore::reserved() const { return std::min(context_, pages() * page()); }
 
@@ -308,7 +311,8 @@ int64_t KvStore::evict_candidate(int64_t keep) const {
 }
 
 void KvStore::truncate(int64_t end) {
-    const int64_t keep = std::max<int64_t>(0, (end + page() - 1) / page());
+    const int64_t effective_end = std::max(end, protected_prefix_);
+    const int64_t keep = std::max<int64_t>(0, (effective_end + page() - 1) / page());
     while (pages() > keep) {
         if (tier_.back() != KvTier::none) pool_.give(tier_.back(), id_.back());
         tier_.pop_back();
@@ -347,9 +351,17 @@ bool KvStore::restore(int64_t lp) {
 }
 
 void KvStore::pin(int64_t positions) {
-    pinned_pages_ = (positions + page() - 1) / page();
+    const int64_t floor_pos = std::max(positions, protected_prefix_);
+    pinned_pages_ = (floor_pos + page() - 1) / page();
     for (int64_t lp = 0; lp < std::min(pinned_pages_, pages()); ++lp)
         if (tier_[size_t(lp)] == KvTier::host) restore(lp);
+}
+
+void KvStore::set_protected_prefix(int64_t positions) {
+    protected_prefix_ = std::max<int64_t>(0, std::min(positions, context_));
+    if (protected_prefix_ > 0) {
+        pin(protected_prefix_);
+    }
 }
 
 void * KvStore::row(int layer, bool key, int64_t pos) const {

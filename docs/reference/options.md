@@ -238,6 +238,19 @@ readout). Only the first generated token carries logprobs (a `max_tokens: 1` sco
 | `--kv-store flat` | flat | KV storage policy (only flat is served today) |
 | `--rope-scaling none\|linear\|yarn --rope-scale F [--yarn-orig-ctx N]` | none | context past the trained length (llama.cpp names) |
 
+### MongrelKV binary memory-page injection
+
+Opt-in fail-closed hydration of Mindfall MongrelKV pages (`MKKV` v1/v2 on Gemma 4 with `pos_offset=0` and `CHSP` v1/v2 on Nemotron-H; unsupported architectures fail closed). Disabled by default with zero overhead on standard requests.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--enable-mongrel-kv-dir DIR` | off | allow confined disk loading of `.mkkv`/`.mhsp`/`.chsp` pages and sidecars under `DIR` (`openat(O_NOFOLLOW \| O_DIRECTORY \| O_CLOEXEC)`); repeatable |
+| `--allow-mongrel-kv-inline` | off | opt-in support for inline base64 `page_base64` payloads on HTTP requests (unsigned client `manifest_json` still rejected without an HMAC key) |
+| `--mongrel-kv-hmac-key-file FILE` | | read the manifest HMAC-SHA256 key from a `0600`/`0400` regular file opened with `O_NOFOLLOW` (mutually exclusive with `TQLLM_MONGREL_KV_HMAC_KEY`) |
+| `--mongrel-kv-base-fingerprint PATH` | | pin `vo_basis_sha256` and `is_oscar_rv_folded` from `mindfall_base_fingerprint.json` |
+| `--mongrel-kv-system-prompt-sha256 HEX` | | pin the expected lowercase 64-hex SHA-256 of the effective system prompt |
+| `--mongrel-kv-require-manifest` | off | require a verified `.manifest.json` and `.raw` sidecar checksum on every MongrelKV request |
+
 ### Memory fit and prefill
 
 | Option | Default | What it does |

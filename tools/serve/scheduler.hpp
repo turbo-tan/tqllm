@@ -29,7 +29,7 @@ public:
     Scheduler(const tqllm::Tokenizer & tokenizer, tqllm::Model & model, uint32_t slot_context)
         : tokenizer_(tokenizer), model_(model), context_(slot_context), active_(size_t(model.slots())),
           phase_(size_t(model.slots()), SlotPhase::Idle), held_(size_t(model.slots())), used_(size_t(model.slots()), 0), limit_(model.slots()) {
-        slot_text_.resize(active_.size()); slot_tokens_.resize(active_.size());
+        slot_text_.resize(active_.size()); slot_tokens_.resize(active_.size()); slot_salt_.resize(active_.size());
         thread_ = std::thread([this] { run(); });
     }
     void shutdown() {
@@ -351,8 +351,14 @@ private:
         {  // what the router reads: this slot now holds the conversation; measured rates for the cost model
             std::lock_guard<std::mutex> lock(mutex_);
             const auto & r = job->result;
-            slot_text_[size_t(s)] = job->req.prompt_text + r.reasoning + r.text;
-            slot_tokens_[size_t(s)] = job->prompt;
+            if (job->req.mongrel_kv.has_value()) {
+                // MongrelKV requests are strictly isolated: never publish slot text/tokens to standard prefix reuse.
+                slot_text_[size_t(s)].clear();
+                slot_tokens_[size_t(s)].clear();
+            } else {
+                slot_text_[size_t(s)] = job->req.prompt_text + r.reasoning + r.text;
+                slot_tokens_[size_t(s)] = job->prompt;
+            }
             if (r.prompt_tokens > 0 && !job->req.prompt_text.empty()) cpt_.add(double(job->req.prompt_text.size()) / r.prompt_tokens);
             // the rate of the tokens this prefill computed: reused ones cost nothing (counting them read a box ~2.5x faster
             // than it is, and the router then priced a state fetch above a re-prefill, GB10 11-15)
@@ -363,6 +369,10 @@ private:
             if (r.completion_tokens >= 32 && r.decode_ms > 0)  // back to one sequence alone (router.hpp kBatchSlowdown)
                 decode_tps_.add(r.completion_tokens * 1000.0 / r.decode_ms * (1.0 + kBatchSlowdown * (running - 1)));
             hold_s_.add(std::chrono::duration<double>(std::chrono::steady_clock::now() - job->start).count());
+        }
+        if (job->req.mongrel_kv.has_value()) {
+            model_.clear_mongrel_kv(s);
+            slot_salt_[size_t(s)].clear();
         }
         phase_[size_t(s)] = SlotPhase::Idle;
         // the thinking ended at its budget: the answer follows in this slot
@@ -421,6 +431,7 @@ private:
     // the engine forgets a failed request's slot (Engine::spec_abort): otherwise it still counts it as running, refuses
     // the next request for memory while the scheduler sees nothing to wait for, and that refusal becomes another 500
     void abort_slot(int s) {
+        try { model_.clear_mongrel_kv(s); } catch (...) {}
         try { model_.spec_abort(s); }
         catch (const std::exception & e) { std::fprintf(stderr, "tqserve: spec_abort(slot %d) failed: %s\n", s, e.what()); }
         catch (...) { std::fprintf(stderr, "tqserve: spec_abort(slot %d) failed\n", s); }
@@ -442,7 +453,11 @@ private:
             } catch (const std::exception & e) {  // the request is lost, not the server: this runs on the engine thread
                 job->result.error = std::string("generation failed: ") + e.what();
                 abort_slot(s);
-                phase_[size_t(s)] = SlotPhase::Idle;
+                if (job->req.mongrel_kv.has_value()) {
+            model_.clear_mongrel_kv(s);
+            slot_salt_[size_t(s)].clear();
+        }
+        phase_[size_t(s)] = SlotPhase::Idle;
                 complete(job);
                 if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
             }
@@ -451,6 +466,10 @@ private:
         job->result.finish_reason = "cancelled";
         if (phase_[size_t(s)] == SlotPhase::Prefilling) abort_slot(s);
         release_job_images(*job);
+        if (job->req.mongrel_kv.has_value()) {
+            model_.clear_mongrel_kv(s);
+            slot_salt_[size_t(s)].clear();
+        }
         phase_[size_t(s)] = SlotPhase::Idle;
         complete(job);
     }
@@ -462,13 +481,32 @@ private:
             job->in_queue_timing = false;
         }
         const auto admitted_at = std::chrono::steady_clock::now();
-        job->reused = reuse_after_share(int(active_.size()), s, job->prompt.size(),
-            [&](int o) { return model_.prefix_reuse(o, job->prompt, job->images.spans); },
-            [&](int from) {
-                const bool lent = model_.share_kept(from, job->prompt, job->images.spans);
-                if (lent && tqllm::debug_on("park")) std::fprintf(stderr, "tqserve: slot %d lends its kept state to slot %d's request\n", from, s);
-                return lent;
-            });  // not the larger of this and the admission's: a request started in between can have taken the kept state
+        const std::string & req_salt = job->req.cache_salt;
+        const bool same_slot_salt = !job->req.mongrel_kv.has_value() && (slot_salt_[size_t(s)] == req_salt);
+        if (!same_slot_salt) {
+            if (model_.supports_mongrel_kv()) {
+                model_.clear_mongrel_kv(s);
+            } else if (model_.prompt_cache_enabled()) {
+                throw std::runtime_error("cache_salt isolation requires prompt-cache reset support or --prompt-cache off");
+            }
+            slot_salt_[size_t(s)] = req_salt;
+        }
+        if (job->req.mongrel_kv.has_value()) {
+            // Isolated MongrelKV request: never share or reuse standard prefix-cache slots.
+            job->reused = 0;
+        } else {
+            job->reused = reuse_after_share(int(active_.size()), s, job->prompt.size(),
+                [&](int o) -> uint32_t {
+                    if (slot_salt_[size_t(o)] != req_salt) return 0u;
+                    return model_.prefix_reuse(o, job->prompt, job->images.spans);
+                },
+                [&](int from) -> bool {
+                    if (slot_salt_[size_t(from)] != req_salt) return false;
+                    const bool lent = model_.share_kept(from, job->prompt, job->images.spans);
+                    if (lent && tqllm::debug_on("park")) std::fprintf(stderr, "tqserve: slot %d lends its kept state to slot %d's request\n", from, s);
+                    return lent;
+                });  // not the larger of this and the admission's: a request started in between can have taken the kept state
+        }
         static const bool req_log = tqllm::debug_cstr("profile_req") != nullptr;  // the engine's "req +" lines follow
         if (req_log) {
             const auto ms = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
@@ -477,6 +515,12 @@ private:
                          ms(admitted_at, std::chrono::steady_clock::now()));
         }
         model_.select_slot(s);
+        if (job->req.mongrel_kv.has_value()) {
+            const std::string inj_err = model_.inject_mongrel_kv(s, *job->req.mongrel_kv);
+            if (!inj_err.empty()) {
+                throw std::runtime_error(inj_err);
+            }
+        }
         model_.set_sampling(job->req.temperature, job->req.top_p, job->req.top_k, job->req.seed, job->req.presence_penalty);
         if (!job->req.lora.empty()) model_.set_lora(job->req.lora);
         model_.set_penalties(job->req.repeat_penalty, job->req.frequency_penalty);
@@ -528,7 +572,11 @@ private:
             std::fprintf(stderr, "tqserve: not enough memory for a %zu-token prompt beside %d running: queued until one finishes (%s)\n",
                          job->prompt.size(), before.count, e.what());
             abort_slot(s);  // the retry starts on a clean slot, not on this prefill's leftovers
-            phase_[size_t(s)] = SlotPhase::Idle;
+            if (job->req.mongrel_kv.has_value()) {
+            model_.clear_mongrel_kv(s);
+            slot_salt_[size_t(s)].clear();
+        }
+        phase_[size_t(s)] = SlotPhase::Idle;
             std::lock_guard<std::mutex> lock(mutex_);
             wait_until_ = before.finished + 1;  // passed already when a held slot was given up since
             job->refused = true;
@@ -541,6 +589,10 @@ private:
         job->result.error = std::string("generation failed: ") + e.what();  // tqserve kFailed: HTTP 500
         abort_slot(s);
         release_job_images(*job);
+        if (job->req.mongrel_kv.has_value()) {
+            model_.clear_mongrel_kv(s);
+            slot_salt_[size_t(s)].clear();
+        }
         phase_[size_t(s)] = SlotPhase::Idle;
         complete(job);
         if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
@@ -757,7 +809,8 @@ private:
                     int best = -1; uint32_t reuse = 0;
                     for (size_t s = 0; s < active_.size(); ++s) {
                         if (own >= 0 ? int(s) != own : active_[s] != nullptr) continue;
-                        const uint32_t r = model_.prefix_reuse(int(s), job->prompt, job->images.spans);
+                        const bool salt_ok = !job->req.mongrel_kv.has_value() && (slot_salt_[s] == job->req.cache_salt);
+                        const uint32_t r = salt_ok ? model_.prefix_reuse(int(s), job->prompt, job->images.spans) : 0u;
                         if (best < 0 || r > reuse || (r == reuse && used_[s] < used_[size_t(best)])) { best = int(s); reuse = r; }
                     }
                     if (best < 0) break;
@@ -852,6 +905,7 @@ private:
     std::deque<std::shared_ptr<Job>> queue_;
     std::vector<std::string> slot_text_;  // per slot: the conversation its K/V holds (rendered prompt + answer), for routing
     std::vector<std::vector<uint32_t>> slot_tokens_;  // per slot: the prompt tokens its kept state starts with (forget_held)
+    std::vector<std::string> slot_salt_;  // per slot: active cache_salt (empty, escaped standard, or "mongrelkv:<sha256>")
     std::deque<std::pair<std::string, std::vector<uint32_t>>> parked_text_;  // conversations slots handed to the park, newest first
     std::deque<std::function<void()>> tasks_;  // on_engine work
     Ema cpt_, prefill_tps_, decode_tps_, hold_s_;  // chars per token, prompt tok/s, one-sequence decode tok/s, request seconds

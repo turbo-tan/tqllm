@@ -128,10 +128,15 @@ public:
     // Backs positions [0, end) with device pages. false (pages taken so far are kept) when the pool cannot hold them
     // or end is past the context.
     virtual bool reserve(int64_t end);
-    void truncate(int64_t end);  // returns pages that start at or past end (speculative rollback keeps the rest)
+    void truncate(int64_t end);  // returns pages that start at or past max(end, protected_prefix_) (speculative rollback keeps injected pages)
     virtual bool offload(int64_t lpage);  // device -> host; false when pinned, not on the device or no host page
     virtual bool restore(int64_t lpage);  // host -> device; false when no device page can be freed
     void pin(int64_t positions);          // pages holding [0, positions) never leave the device
+    // Protect injected prefix positions [0, positions) (e.g. MongrelKV pages): pins them on device AND prevents
+    // speculative rollback truncate(end) from discarding or corrupting any page below this boundary.
+    void set_protected_prefix(int64_t positions);
+    void clear_protected_prefix() noexcept { protected_prefix_ = 0; }
+    int64_t protected_prefix() const noexcept { return protected_prefix_; }
 
     int64_t context() const { return context_; }
     int64_t page() const { return pool_.geometry().page; }
@@ -149,6 +154,7 @@ protected:
     KvPool & pool_;
     int64_t context_;
     int64_t pinned_pages_ = 0;
+    int64_t protected_prefix_ = 0;  // speculative rollback floor: truncate() never drops below this position
     bool evicts_ = false;           // tiered: take_device may offload
     std::vector<KvTier> tier_;      // per logical page
     std::vector<int32_t> id_;       // page id in that tier
