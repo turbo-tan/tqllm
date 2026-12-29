@@ -1420,6 +1420,25 @@ inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std
 
 inline void usage_timings(std::string & out, const DecodeResult & result);
 
+// "tool_calls":[...] of an answer. Clients pair a result with its call by id over the whole chat (some drop a call whose id
+// came before), so an id never repeats from one answer to the next.
+inline void tool_calls_json(std::string & out, const std::vector<ToolCall> & calls, bool stream) {
+    out += "\"tool_calls\":[";
+    for (size_t i = 0; i < calls.size(); ++i) {
+        if (i) out.push_back(',');
+        out.push_back('{');
+        if (stream) out += "\"index\":" + std::to_string(i) + ",";
+        out += "\"id\":";
+        jstr(out, new_id("call"));
+        out += ",\"type\":\"function\",\"function\":{\"name\":";
+        jstr(out, calls[i].name);
+        out += ",\"arguments\":";
+        jstr(out, calls[i].arguments);
+        out += "}}";
+    }
+    out.push_back(']');
+}
+
 inline void choice_json(std::string & out, const DecodeResult & result, bool chat, size_t index) {
     out += "{\"index\":" + std::to_string(index) + ",";
     if (chat) {
@@ -1431,18 +1450,8 @@ inline void choice_json(std::string & out, const DecodeResult & result, bool cha
             jstr(out, result.reasoning);
         }
         if (!result.tool_calls.empty()) {
-            out += ",\"tool_calls\":[";
-            for (size_t i = 0; i < result.tool_calls.size(); ++i) {
-                if (i) out.push_back(',');
-                out += "{\"id\":";
-                jstr(out, "call_" + std::to_string(i));
-                out += ",\"type\":\"function\",\"function\":{\"name\":";
-                jstr(out, result.tool_calls[i].name);
-                out += ",\"arguments\":";
-                jstr(out, result.tool_calls[i].arguments);
-                out += "}}";
-            }
-            out.push_back(']');
+            out.push_back(',');
+            tool_calls_json(out, result.tool_calls, false);
         }
         out += "},";
     } else {
@@ -1603,18 +1612,7 @@ public:
         if (req_.chat) {
             out += "\"delta\":{";
             if (!result.tool_calls.empty()) {
-                out += "\"tool_calls\":[";
-                for (size_t i = 0; i < result.tool_calls.size(); ++i) {
-                    if (i) out.push_back(',');
-                    out += "{\"index\":" + std::to_string(i) + ",\"id\":";
-                    jstr(out, "call_" + std::to_string(i));
-                    out += ",\"type\":\"function\",\"function\":{\"name\":";
-                    jstr(out, result.tool_calls[i].name);
-                    out += ",\"arguments\":";
-                    jstr(out, result.tool_calls[i].arguments);
-                    out += "}}";
-                }
-                out.push_back(']');
+                tool_calls_json(out, result.tool_calls, true);
             }
             out += "},";
         } else {

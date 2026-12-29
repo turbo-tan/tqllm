@@ -2,12 +2,22 @@
 // JSON text writers shared by the server's response builders (no CUDA, no engine).
 #include <third_party/nlohmann/json.hpp>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <string>
 #include <string_view>
 
 namespace tqserve {
+
+// an id no other answer of this server has: the time and a counter
+inline std::string new_id(const char * prefix) {
+    static std::atomic<unsigned long long> n{0};
+    char b[64];
+    std::snprintf(b, sizeof b, "%s_%llx%06llx", prefix, static_cast<unsigned long long>(std::time(nullptr)), ++n);
+    return b;
+}
 
 inline bool take_json_utf8(std::string_view value, size_t & i) {
     const size_t start = i;

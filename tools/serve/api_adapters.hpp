@@ -5,8 +5,6 @@
 // No engine and no CUDA here, so the unit test runs in the CPU build.
 #include "json_out.hpp"
 
-#include <atomic>
-#include <ctime>
 #include <functional>
 #include <map>
 #include <string>
@@ -174,13 +172,8 @@ inline std::string responses_to_chat(const std::string & body, std::string & err
 // ---- chat completions -> OpenAI Responses --------------------------------------------------------------------------
 
 namespace adapt {
-inline std::string new_id(const char * prefix) {
-    static std::atomic<unsigned long long> n{0};
-    char b[64];
-    std::snprintf(b, sizeof b, "%s_%llx%06llx", prefix, static_cast<unsigned long long>(std::time(nullptr)), ++n);
-    return b;
-}
-// chat answers number tool calls call_0, call_1 per answer; agent clients need ids unique across the conversation
+using tqserve::new_id;
+// a peer may still number the calls of each answer call_0, call_1; agent clients need ids unique across the conversation
 inline std::string unique_call(const std::string & chat_id) { return new_id("call") + "_" + chat_id; }
 inline Json resp_usage(const Json * u) {
     const double in = u && field(*u, "prompt_tokens") ? field(*u, "prompt_tokens")->num : 0;
