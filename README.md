@@ -27,6 +27,9 @@
 
 ## 🔥 News
 
+- **3.9.0** (2026-12-29): faster long chats for Qwen4-35B, most of all TQX_mini and 16 GB cards, NemoChonk Nano TQX files with a bit rate for
+  every expert, `--exact strict`, and many fixes for tool calls, WSL 2 and several users.
+  [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.9.0)
 - **3.8.0** (2026-12-25): sparse attention for very long Muse-Glimmer-1.5 chats, new TQX files for Qwen4-35B and Muse on 16 GB cards, faster
   Qwen4-35B prompts, the DFlash2 drafter for several Qwen4-35B users on 16 GB cards, faster decoding on a Mac, and many memory fixes.
   [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.8.0)
@@ -194,7 +197,7 @@ covered are in [Supported models](docs/SUPPORTED.md).
 </tr>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/mistral.svg" width="20" height="20" alt="">&nbsp;<strong>NemoChonk Nano 95B-A7B</strong></td>
-  <td>official HF folder, llama.cpp <code>nemochonk</code> GGUF + vision (<a href="docs/models/nemochonk.md">notes</a>)</td>
+  <td><a href="https://huggingface.co/YTan2000/NemoChonk-Nano-95B-A7B-TQX">TQX_M</a>, official HF folder, llama.cpp <code>nemochonk</code> GGUF + vision (<a href="docs/models/nemochonk.md">notes</a>)</td>
   <td align="center">✓</td><td></td><td></td><td></td><td></td><td></td>
 </tr>
 <tr>
@@ -363,7 +366,7 @@ on GB10.
 | `TQ_L` | 15.12 GB (4.34) | 0.03788 / 0.00353 | 95.20 % | 98.0 % (196/200) | 45.5 tok/s (273.9 text with DFlash2) | 2,436.9 tok/s | 17,744 MiB |
 
 <p align="center">
-  <img src="https://tqllm.com/assets/tqllm-3.8.0.png" alt="tqLLM 3.8.0" width="760">
+  <img src="https://tqllm.com/assets/tqllm-3.9.0.png" alt="tqLLM 3.9.0" width="760">
 </p>
 
 </details>
