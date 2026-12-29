@@ -37,17 +37,23 @@ inline bool mongrelkv_effort_is_disabled(const std::string & s) {
 inline bool mongrelkv_json_explicitly_enables_thinking(const tqllm::Json & root) {
     auto check_obj = [&](const tqllm::Json * obj) -> bool {
         if (!obj || obj->kind != tqllm::Json::Object) return false;
-        for (const char * k : {"enable_thinking", "thinking"}) {
+        for (const char * k : {"enable_thinking", "preserve_thinking", "thinking"}) {
             if (const auto * v = obj->get(k); v && v->kind != tqllm::Json::Null) {
                 if (v->kind == tqllm::Json::Bool) {
                     if (v->num != 0) return true;
                 } else if (v->kind == tqllm::Json::Object) {
                     const auto * ty = v->get("type");
-                    const auto * bt = v->get("budget_tokens");
-                    const bool dis = ty && ty->kind == tqllm::Json::String &&
-                                     mongrelkv_lower_ascii(ty->str) == "disabled" &&
-                                     (!bt || bt->kind == tqllm::Json::Null);
-                    if (!dis) return true;
+                    if (!ty || ty->kind != tqllm::Json::String ||
+                        mongrelkv_lower_ascii(ty->str) != "disabled") {
+                        return true;
+                    }
+                    for (const auto & [tk, tv] : v->obj) {
+                        if (tk == "type") continue;
+                        if (tv.kind != tqllm::Json::Null &&
+                            !(tv.kind == tqllm::Json::Bool && tv.num == 0)) {
+                            return true;
+                        }
+                    }
                 } else {
                     return true;
                 }
@@ -58,25 +64,25 @@ inline bool mongrelkv_json_explicitly_enables_thinking(const tqllm::Json & root)
             const std::string s = mongrelkv_lower_ascii(tm->str);
             if (s != "chat" && s != "disabled" && s != "off" && s != "none") return true;
         }
-        for (const char * k : {"reasoning_effort", "effort"}) {
+        for (const char * k : {"reasoning_effort", "effort", "effort_name"}) {
             if (const auto * ef = obj->get(k); ef && ef->kind != tqllm::Json::Null) {
                 if (ef->kind != tqllm::Json::String) return true;
                 if (!mongrelkv_effort_is_disabled(ef->str)) return true;
             }
         }
         for (const char * k : {"thinking_budget", "thinking_budget_tokens",
-                               "reasoning_budget", "reasoning_budget_tokens",
+                               "thinking_token_budget", "reasoning_budget",
+                               "reasoning_budget_tokens", "reasoning_max_tokens",
                                "max_thinking_tokens"}) {
             if (const auto * b = obj->get(k); b && b->kind != tqllm::Json::Null) {
                 return true;
             }
         }
         if (const auto * oc = obj->get("output_config"); oc && oc->kind != tqllm::Json::Null) {
-            if (oc->kind == tqllm::Json::Object) {
-                if (const auto * ef = oc->get("effort"); ef && ef->kind != tqllm::Json::Null) {
-                    if (ef->kind != tqllm::Json::String || !mongrelkv_effort_is_disabled(ef->str)) {
-                        return true;
-                    }
+            if (oc->kind != tqllm::Json::Object) return true;
+            if (const auto * ef = oc->get("effort"); ef && ef->kind != tqllm::Json::Null) {
+                if (ef->kind != tqllm::Json::String || !mongrelkv_effort_is_disabled(ef->str)) {
+                    return true;
                 }
             }
         }
@@ -102,6 +108,49 @@ inline bool mongrelkv_json_explicitly_enables_thinking(const tqllm::Json & root)
         return false;
     };
     return check_obj(&root) || check_obj(root.get("chat_template_kwargs"));
+}
+
+// Fail-closed scan for any multimodal media attachment (image, audio, video, document, file)
+// across OpenAI chat messages or Responses input items, including untyped media dicts.
+inline bool mongrelkv_json_has_multimodal(const tqllm::Json & root) {
+    auto obj_has_media = [](const tqllm::Json & obj) -> bool {
+        if (obj.kind != tqllm::Json::Object) return false;
+        if (const auto * ty = obj.get("type"); ty && ty->kind == tqllm::Json::String) {
+            const std::string t = mongrelkv_lower_ascii(ty->str);
+            if (t != "text" && t != "input_text" && t != "output_text" &&
+                t != "message" && t != "function_call" && t != "function_call_output") {
+                return true;
+            }
+        }
+        for (const char * mk : {"image_url", "input_image", "image",
+                                "video_url", "input_video", "video",
+                                "audio_url", "input_audio", "audio",
+                                "document", "file", "input_file", "media", "source"}) {
+            if (const auto * mv = obj.get(mk); mv && mv->kind != tqllm::Json::Null) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto check_list = [&](const tqllm::Json * list) -> bool {
+        if (!list || list->kind != tqllm::Json::Array) return false;
+        for (const auto & item : list->arr) {
+            if (item.kind != tqllm::Json::Object) continue;
+            if (obj_has_media(item)) return true;
+            for (const char * fld : {"content", "output"}) {
+                const auto * sub = item.get(fld);
+                if (!sub) continue;
+                if (sub->kind == tqllm::Json::Object && obj_has_media(*sub)) return true;
+                if (sub->kind == tqllm::Json::Array) {
+                    for (const auto & part : sub->arr) {
+                        if (obj_has_media(part)) return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+    return check_list(root.get("messages")) || check_list(root.get("input"));
 }
 
 // Shared single-slot active cache_salt state (protected on the single-slot serve path).
@@ -398,7 +447,7 @@ inline bool mongrelkv_finalize_request(
     mk_req.is_completions_endpoint = !chat_endpoint;
     mk_req.enable_thinking =
         mk_explicit_thinking || req.thinking || req.thinking_budget > 0 || req.auto_budget;
-    mk_req.has_multimodal = !req.images.empty();
+    mk_req.has_multimodal = !req.images.empty() || mongrelkv_json_has_multimodal(root);
 
     auto read_opt_str = [&](const char * field, std::string & out) -> bool {
         if (!mk || mk->kind != tqllm::Json::Object) return true;

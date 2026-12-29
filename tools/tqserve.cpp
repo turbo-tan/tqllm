@@ -1299,7 +1299,9 @@ int main(int argc, char ** argv) {
             } else if (request.method == "GET" && request.path == "/props") {
                 body = tqserve::mongrelkv_props_json(model, tqserve::serve_options().mongrel_kv);
             } else if (request.method == "POST" && request.path == "/v1/mongrelkv/pages") {
-                try {
+                if (!tqserve::serve_options().mongrel_kv.allow_inline_pages) {
+                    status = 400; body = tqserve::json_error("mongrel_kv_disabled: /v1/mongrelkv/pages requires --allow-mongrel-kv-inline");
+                } else try {
                     const auto root = tqllm::parse_json(std::string(request.body.begin(), request.body.end()));
                     if (root.kind != tqllm::Json::Object) {
                         status = 400; body = tqserve::json_error("request body must be a JSON object");

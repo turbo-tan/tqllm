@@ -162,10 +162,10 @@ struct MongrelKvVerifiedPage {
     MongrelKvError verify_pinned_integrity() const;
 };
 
-// Normative §5 standard cache-salt escape ("mongrelkv:..." -> "standard:mongrelkv:...").
+// Normative sec. 5 standard cache-salt escape ("mongrelkv:..." -> "standard:mongrelkv:...").
 std::string mongrelkv_escape_standard_cache_salt(const std::string & raw_salt);
 
-// Normative §5 binary transcript isolation salt ("mongrelkv:<64-hex>").
+// Normative sec. 5 binary transcript isolation salt ("mongrelkv:<64-hex>").
 MongrelKvError mongrelkv_derive_cache_salt(
     const std::string & tenant_id,
     uint32_t pos_offset,
@@ -299,7 +299,7 @@ struct MhspTargetContract {
     uint32_t ple_conv_k = 0;
     uint32_t ple_ngram = 0;
     uint32_t ple_dim = 0;
-    // Per-layer mapping: 0 = GDN, 1 = QSA, 2 = MTP (empty => accept wire layer_types directly).
+    // Per-layer mapping: 1 = GDN, 2 = QSA, 3 = MTP (empty => accept wire layer_types directly).
     std::vector<uint8_t> layer_types;
     std::vector<uint32_t> slot_indices;  // gdn_idx or qsa_idx per layer_id (optional)
 };

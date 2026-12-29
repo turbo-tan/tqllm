@@ -1244,6 +1244,67 @@ void test_hybrid_audit_fixes_and_page_store(const fs::path & cdir) {
             32, "", true, false, "none", nullptr, nullptr, "tenant-a");
         CHECK(r_ok.ok && r_ok.mongrel_kv.has_value(), "owning tenant page_handle lookup must succeed");
 
+        // Responses & Messages adapters MUST forward mongrel_kv_page_handle AND reject thinking/reasoning/output_config!
+        std::string aerr;
+        const std::string resp_ok_body = tqserve::responses_to_chat(
+            R"({"input":"hi","mongrel_kv_page_handle":"h1"})", aerr);
+        CHECK(aerr.empty(), "responses_to_chat with mongrel_kv_page_handle failed");
+        const auto r_resp_ok = tqserve::parse_request(resp_ok_body, 32, "", true, false, "none", nullptr, nullptr, "tenant-a");
+        CHECK(r_resp_ok.ok && r_resp_ok.mongrel_kv.has_value(), "Responses mongrel_kv_page_handle must pass through");
+
+        const std::string resp_bad_body = tqserve::responses_to_chat(
+            R"({"input":"hi","mongrel_kv_page_handle":"h1","reasoning":{"effort":"high"}})", aerr);
+        const auto r_resp_bad = tqserve::parse_request(resp_bad_body, 32, "", true, false, "none", nullptr, nullptr, "tenant-a");
+        CHECK(!r_resp_bad.ok, "Responses mongrel_kv_page_handle + reasoning effort must fail closed");
+
+        const std::string msg_ok_body = tqserve::messages_to_chat(
+            R"({"max_tokens":16,"messages":[{"role":"user","content":"hi"}],"mongrel_kv_page_handle":"h1"})", aerr);
+        CHECK(aerr.empty(), "messages_to_chat with mongrel_kv_page_handle failed");
+        const auto r_msg_ok = tqserve::parse_request(msg_ok_body, 32, "", true, false, "none", nullptr, nullptr, "tenant-a");
+        CHECK(r_msg_ok.ok && r_msg_ok.mongrel_kv.has_value(), "Messages mongrel_kv_page_handle must pass through");
+
+        const std::string msg_bad_oc = tqserve::messages_to_chat(
+            R"({"max_tokens":16,"messages":[{"role":"user","content":"hi"}],"mongrel_kv_page_handle":"h1","output_config":{"effort":"high"}})", aerr);
+        const auto r_msg_bad = tqserve::parse_request(msg_bad_oc, 32, "", true, false, "none", nullptr, nullptr, "tenant-a");
+        CHECK(!r_msg_bad.ok, "Messages mongrel_kv_page_handle + output_config.effort must fail closed");
+
+        // Extra thinking controls + non-image multimodal attachments MUST fail closed!
+        for (const char * bad_json : {
+                 R"({"messages":[{"role":"user","content":"hi"}],"mongrel_kv_page_handle":"h1","effort_name":"xhigh"})",
+                 R"({"messages":[{"role":"user","content":"hi"}],"mongrel_kv_page_handle":"h1","preserve_thinking":true})",
+                 R"({"messages":[{"role":"user","content":"hi"}],"mongrel_kv_page_handle":"h1","thinking_token_budget":64})",
+                 R"({"messages":[{"role":"user","content":"hi"}],"mongrel_kv_page_handle":"h1","reasoning_max_tokens":64})",
+                 R"({"messages":[{"role":"user","content":"hi"}],"mongrel_kv_page_handle":"h1","output_config":"high"})",
+                 R"({"messages":[{"role":"user","content":"hi"}],"mongrel_kv_page_handle":"h1","thinking":{"type":"disabled","extra":true}})",
+                 R"({"messages":[{"role":"user","content":[{"type":"audio_url","audio_url":{"url":"http://x"}}]}],"mongrel_kv_page_handle":"h1"})",
+                 R"({"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64"}}]}],"mongrel_kv_page_handle":"h1"})",
+                 R"({"messages":[{"role":"user","content":[{"file":{"file_data":"AA=="}}]}],"mongrel_kv_page_handle":"h1"})",
+             }) {
+            const auto r_bad = tqserve::parse_request(bad_json, 32, "", true, false, "none", nullptr, nullptr, "tenant-a");
+            CHECK(!r_bad.ok, "expected fail-closed rejection for: %s", bad_json);
+        }
+
+        // Server default_kwargs reasoning_effort MUST NOT leak into Jinja template kwargs when MongrelKV is active!
+        {
+            const auto def_kw = tqllm::parse_json(R"({"reasoning_effort":"high"})");
+            std::string captured_eff;
+            bool captured_think = true;
+            tqserve::PromptRenderer probe_renderer = [&](const tqllm::Json &, const tqllm::Json *, const tqllm::Json & kw) {
+                if (const auto * ef = kw.get("reasoning_effort"); ef && ef->kind == tqllm::Json::String) {
+                    captured_eff = ef->str;
+                }
+                if (const auto * et = kw.get("enable_thinking"); et && et->kind == tqllm::Json::Bool) {
+                    captured_think = (et->num != 0);
+                }
+                return tqserve::RenderedPrompt{"ok", {}};
+            };
+            const auto r_jinja = tqserve::parse_request(
+                R"({"messages":[{"role":"user","content":"hi"}],"mongrel_kv_page_handle":"h1"})",
+                32, "", true, true, "xhigh", &probe_renderer, &def_kw, "tenant-a");
+            CHECK(r_jinja.ok && !captured_think && (captured_eff.empty() || captured_eff == "off"),
+                  "default_kwargs reasoning_effort must not leak into Jinja kwargs under MongrelKV");
+        }
+
         CHECK(!tqserve::mongrelkv_page_store().remove("tenant-b", "h1"), "cross-tenant delete must fail");
         CHECK(tqserve::mongrelkv_page_store().remove("tenant-a", "h1"), "owning tenant delete must succeed");
 
