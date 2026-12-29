@@ -207,6 +207,21 @@ int main() {
         check(tqserve::parse_state_owner("127.0.0.1:80;positions=12", p, held) && held == 12, "an owner with its positions");
         for (const char * bad : {"0.5", "12x", "-1", ""}) check(!tqserve::parse_state_owner(std::string("127.0.0.1:80;positions=") + bad, p, held), std::string("positions=") + bad + " is refused");
     }
+    {   // a kept state is the chat's text: no lending or fetching without the shared key
+        const tqserve::Peer owner{"127.0.0.1", 9000};
+        const auto received = [](const std::string & text) { return tqserve::split_request(std::vector<uint8_t>(text.begin(), text.end()), 1 << 20); };
+        for (const char * path : {"/v1/state/fetch", "/v1/state/ack"}) {
+            const auto r = received(tqserve::state_request(owner, path, "{\"conv\":7}", "secret"));
+            check(r.ok() && r.method == "POST" && r.path == path && std::string(r.body.begin(), r.body.end()) == "{\"conv\":7}", std::string(path) + " arrives whole");
+            check(tqserve::state_request_allowed(r, "secret"), std::string(path) + " with the shared key is answered");
+            check(!tqserve::state_request_allowed(r, "secret2") && !tqserve::state_request_allowed(r, "secre"), std::string(path) + " with another key is refused");
+        }
+        const auto bare = received("POST /v1/state/fetch HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}");
+        check(bare.ok() && !tqserve::state_request_allowed(bare, "secret"), "a request without a key is refused");
+        check(!tqserve::state_request_allowed(bare, "") && !tqserve::state_request_allowed(received(tqserve::state_request(owner, "/v1/state/fetch", "{}", "")), ""),
+              "a box without a key answers nobody");
+        check(!tqserve::state_key_problem("").empty() && tqserve::state_key_problem("secret").empty(), "the server does not start without a key");
+    }
     try { make_state_store("nope", {1}); check(false, "unknown backend throws"); } catch (const std::invalid_argument &) {}
     try { make_state_store("local", {0}); check(false, "no spaces throws"); } catch (const std::invalid_argument &) {}
     {   // consume_slot export failure after layer N must sync, discard partial buffers, drop the entire slot, log, and return false
