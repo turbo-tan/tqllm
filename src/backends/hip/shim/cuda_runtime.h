@@ -324,9 +324,11 @@ inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t * out, cudaGraph_t graph
 inline cudaError_t cudaEventRecordWithFlags(cudaEvent_t ev, cudaStream_t s = nullptr, unsigned int flags = 0) {
     return hipEventRecordWithFlags(ev, tqllm_hip_shim::normalize_stream(s), flags);
 }
-// ROCm 7.1's default memory pool (hipMallocAsync/hipFreeAsync with default release threshold 0) hits
-// HSA_STATUS_ERROR_MEMORY_FAULT on gfx1201 when pool VAs are trimmed and reused alongside hipMalloc/hipFree,
-// and ihipMallocAsync already refuses active capture with hipErrorStreamCaptureUnsupported.
+// On ROCm 7.1.1 (gfx1201), the default pool (release threshold 0) hits HSA_STATUS_ERROR_MEMORY_FAULT
+// when hipMallocAsync/hipFreeAsync reuse trimmed addresses alongside hipMalloc/hipFree.
+// To retest on a newer runtime, use native hipMallocAsync/hipFreeAsync in the 25-cycle interleave loop
+// in tests/hip_device.hip, rebuild test-hip-device and run ctest -R '^hip-device$' on gfx1201.
+// Keep the capture checks separate: ihipMallocAsync rejects active capture with hipErrorStreamCaptureUnsupported.
 // Route through capture-checked, stream-device-affine hipMalloc + stream-synchronized hipFree outside capture.
 // Ownership contract for cudaFreeAsync: returns cudaSuccess iff ptr was freed; if synchronization fails, returns
 // that error without calling hipFree so fallback deleters (e.g. NemoChonkAsyncFree) never double-free.
