@@ -360,8 +360,11 @@ TpComm::TpComm(int rank, int world, const std::string & peer, int port, const st
         return;
     }
     const bool any_nccl = std::any_of(all_nccl.begin(), all_nccl.end(), [](int32_t v) { return v > 0; });
-    if (rank == 0 && any_nccl)
-        std::fprintf(stderr, "tp: using host-TCP transport (ranks do not share one NCCL version)\n");
+    if (rank == 0 && any_nccl) {
+        std::string v;
+        for (int32_t n : all_nccl) v += (v.empty() ? "" : ", ") + (n > 0 ? std::to_string(n) : std::string("none"));
+        std::fprintf(stderr, "tp: using host-TCP transport, slower than NCCL (NCCL version per rank: %s)\n", v.c_str());
+    }
     tr_ = std::make_unique<HostTransport>(rank, world, peer, std::move(ctl));
 }
 }  // namespace tqllm
