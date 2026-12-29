@@ -971,7 +971,7 @@ template <class C, int MODE, class T, bool MIX> void launch_mma(const TrellisCal
     const size_t smem = mma_smem(k.cols, XCOLS);
     auto kern = k_mma<C, MODE, T, MIX, false>;
     static tqllm_dev::PerDevice opt_in;
-    if (smem > 48 * 1024) opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core matvec"); });
+    opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core matvec"); });
     kern<<<grid, 256, smem, k.s>>>(bank_of<C>(k), k.x, static_cast<T *>(k.y), k.rows, k.cols, k.experts,
                                    k.ids, k.topk, k.per_expert, k.dmap, k.ngroups, k.counts, k.groups, k.capacity);
 }
@@ -1004,7 +1004,7 @@ template <class C, int MODE, bool MIX> void launch_mma2(const TrellisCall & k) {
     const size_t smem = mma_smem(k.cols, XCOLS);
     auto kern = k_mma2<C, MODE, MIX, false>;
     static tqllm_dev::PerDevice opt_in;
-    if (smem > 48 * 1024) opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core matvec"); });
+    opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core matvec"); });
     kern<<<grid, 256, smem, k.s>>>(bank_of<C>(k), bank_of<C>(k, true), k.x,
                                    static_cast<__nv_bfloat16 *>(k.y), static_cast<__nv_bfloat16 *>(k.yb), k.rows, k.cols, k.experts,
                                    k.ids, k.topk, k.dmap, k.ngroups);

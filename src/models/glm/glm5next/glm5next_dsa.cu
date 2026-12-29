@@ -288,7 +288,7 @@ void mla_sparse(const float * qabs, const LT * lat, float * kv, int heads, int R
         }
     }
     const size_t sh = size_t(R + stride) * sizeof(float);
-    if (sh > 48 * 1024) throw std::invalid_argument("glm_mla_attn_sparse: cell list beyond shared memory");
+    if (!tqllm_dev::fits_default_smem(mla_sparse_k<LT>, sh)) throw std::invalid_argument("glm_mla_attn_sparse: cell list beyond shared memory");
     mla_sparse_k<LT><<<dim3(unsigned(heads), unsigned(tokens)), 256, sh, s>>>(qabs, lat, kv, R, cells, count, stride, scale);
     check_launch();
 }
