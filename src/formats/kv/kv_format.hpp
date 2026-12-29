@@ -49,6 +49,8 @@ struct KvSelected {
     float * inv = nullptr;        // [tokens][heads]
     cudaStream_t stream = nullptr;
     bool any_host = false;        // true when K or V maps VMM host pages (disables cp.async kernels on sm_80+)
+    int block = 0;                // a slice: queries of the whole block, which pick the kernel (0: tokens is the block)
+    int kernel_tokens() const { return block > tokens ? block : tokens; }
 };
 
 // Who made the format and what was borrowed; printed by `tqserve --list-kv` and logged when a format loads (TQLLM_DEBUG=memlog).

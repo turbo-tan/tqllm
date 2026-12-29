@@ -746,6 +746,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
             const int qb = std::min(n, checkpoint.rt.qsa_block);
             tqllm_cuda::QsaBatchScratch * batch_ptr = qsa_batch_in;
             if (!batch_ptr) batch_ptr = shared_qsa_scratch(checkpoint, qb, ratio, top_k);
+            bool gathered = false;  // the row cache already dropped the rows this block rewrote
             for (int q0 = 0; q0 < n; q0 += qb) {
                 const int nb = std::min(qb, n - q0);
                 require(!d_par || (q0 == 0 && nb == n), "QSA tree verify requires single batch");
@@ -796,7 +797,6 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                 }
                 auto & gather_ref = host_gather(sl);
                 bool epoch_ok = want_gather && gather_ref && host_gather_epoch_ok(sl, checkpoint, carry->k->p);
-                const int written_from = epoch_ok ? pos : 0;  // a new request: the cache starts empty
                 if (!d_pos && want_gather && gather_ref && !epoch_ok) {
                     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
                     cudaStreamIsCapturing(cudaStreamPerThread, &cs);
@@ -805,6 +805,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                         epoch_ok = true;
                     }
                 }
+                int written_from = tqllm::flashnext::qsa_gather_written_from(epoch_ok, gathered, pos, n);
                 int small_slice = 0;  // > 0: the rows for max_slice do not fit, the slices take this many queries
                 if (want_gather && gather_ref &&
                     (d_pos ? tqllm::flashnext::qsa_gather_dpos_ready(gather_ref->scratch_cells(), need_cells,
@@ -818,6 +819,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                     if (nb < 32 && !small_slice) {
                         gather->run(sel.positions, sel.valid, nb, sel.width, (d_pos ? d_pos_max : pos) + (d_par ? n : (q0 + 1)),
                                     carry->k->p, carry->v->p, nullptr, host_cells, written_from, d_pos, d_par ? n : 1);
+                        gathered = true;
                         att.keys = gather->keys(); att.values = gather->values(); att.positions = gather->positions();
                         att.first_cells = nb * sel.width + 1;  // renumbered cells all lie below this; the causal cut is already applied
                         att.any_host = false;
@@ -828,6 +830,8 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                         const int sn = small_slice ? std::min(small_slice, nb - s0) : tqllm::flashnext::qsa_host_gather_slice(nb - s0);
                         gather->run(sel.positions + size_t(s0) * sel.width, sel.valid + size_t(s0) * sel.width, sn, sel.width,
                                     pos + q0 + s0 + 1, carry->k->p, carry->v->p, nullptr, host_cells, written_from, nullptr, 1);
+                        gathered = true;
+                        written_from = tqllm::flashnext::qsa_gather_written_from(epoch_ok, gathered, pos, n);
                         tqllm::KvSelected sub = att;
                         sub.keys = gather->keys();
                         sub.values = gather->values();
@@ -835,7 +839,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                         sub.output = op + size_t(s0) * heads * dim;
                         sub.positions = gather->positions();
                         sub.valid = sel.valid + size_t(s0) * sel.width;
-                        sub.tokens = sn;
+                        sub.tokens = sn; sub.block = nb;  // the whole block's kernel: free memory must not change a bit
                         sub.first_cells = sn * sel.width + 1;
                         sub.any_host = att.any_host;  // the per-query kernel, as in place
                         if (sc) sub.scores = sc->p + size_t(s0) * heads * sel.width;
