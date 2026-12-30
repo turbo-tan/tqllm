@@ -10,6 +10,7 @@
 #include "tqllm/model.hpp"
 #include "graph_plan.hpp"
 #include "../core/state_blob.hpp"
+#include "../core/mongrelkv.hpp"
 
 namespace tqllm {
 
@@ -102,6 +103,27 @@ struct MemoryLoans {
 
 protected:
     ~MemoryLoans() = default;
+};
+
+// Optional fail-closed MongrelKV (MKKV v1/v2, MHSP v1/v2, CHSP v1/v2) hydration into an idle slot.
+struct MongrelKvInjector {
+    // Two-phase atomic hydration: returns "" on success, else a fail-closed reason without mutating live KV/recurrent state.
+    virtual std::string inject_mongrel_kv(int slot, const MongrelKvVerifiedPage & page) = 0;
+    // Prefill `tokens` and export a canonical MongrelKV binary page into `out_bytes`: "" on success, else error.
+    virtual std::string export_mongrel_kv(int slot, const std::vector<uint32_t> & tokens,
+                                          const MongrelKvExportOptions & opts, std::vector<uint8_t> & out_bytes) {
+        (void) slot; (void) tokens; (void) opts; (void) out_bytes;
+        return "mongrel_kv_unsupported_architecture: page export is not implemented for this engine";
+    }
+    // Release any injected prefix boundary / sparse-SWA mask and scrub slot isolation after request completion or abort.
+    virtual void clear_mongrel_kv(int slot) noexcept = 0;
+    // Record the active tenant/cache isolation salt for `slot` (used by prompt-park isolation).
+    virtual void set_cache_salt(int slot, const std::string & salt) { (void) slot; (void) salt; }
+    // Dynamically discovered capabilities (format + attention/recurrent layer indices) for /props.
+    virtual MongrelKvCapabilities mongrel_kv_capabilities() const { return {}; }
+
+protected:
+    ~MongrelKvInjector() = default;
 };
 
 struct Engine {
@@ -237,6 +259,7 @@ struct Engine {
     // Chunked prefill of tokens at positions [pos, pos + n) with no LM head (KV and recurrent state only); false: unsupported.
     virtual bool prefill_state(const std::vector<uint32_t> &, uint32_t) { return false; }
     virtual ConversationStates * conversation_states() { return nullptr; }  // nullptr: not supported
+    virtual MongrelKvInjector * mongrel_kv_injector() { return nullptr; }   // nullptr: unsupported architecture
     virtual const float * logits() const { return nullptr; }  // device, [vocab] FP32, valid after a sampling step
     virtual const float * verify_logits() const { return nullptr; }  // device, [n][vocab] FP32 of the last verify
     virtual void set_full_logits(bool) {}  // verify computes every logit (int8 head) instead of the two-stage top-16

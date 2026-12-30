@@ -319,6 +319,7 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s, bool cons
         blob->meta.tokens.assign(s.seq_.begin(), s.seq_.begin() + p + 1);
         blob->meta.images = tqllm::clip_image_spans(s.imgs_, uint32_t(p));
         blob->meta.layout = state_layout(p);
+        blob->meta.entity = s.cache_salt_;
     };
     auto sync_cleanup = [&] {
         (void) cudaStreamSynchronize(st);
@@ -486,6 +487,304 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
     return {};
 }
 
+tqllm::MongrelKvInjector * FlashNextEngine::mongrel_kv_injector() {
+#if !TQLLM_ENABLE_MONGRELKV
+    return nullptr;
+#else
+    if (!f_.cp || f_.cp->run.split) return nullptr;
+    if (f_.cp->loop_adapter && f_.cp->loop_adapter->active()) return nullptr;
+    return this;
+#endif
+}
+
+tqllm::MongrelKvCapabilities FlashNextEngine::mongrel_kv_capabilities() const {
+    tqllm::MongrelKvCapabilities caps;
+#if TQLLM_ENABLE_MONGRELKV
+    if (!f_.cp || f_.cp->run.split || (f_.cp->loop_adapter && f_.cp->loop_adapter->active())) {
+        return caps;
+    }
+    const auto & cp = *f_.cp;
+    const auto & kvf = kv_fmt(&cp);
+    if (fn_kv_kind(kvf, true) != tqllm_cuda::QsaKvKind::Bf16 ||
+        fn_kv_kind(kvf, false) != tqllm_cuda::QsaKvKind::Bf16) {
+        return caps;
+    }
+    caps.supports_mongrel_kv = true;
+    caps.supports_hybrid = true;
+    caps.format = "mhsp";
+    for (int l = 0; l < cp.config.layers; ++l) {
+        if (cp.has_tensor("blk." + std::to_string(l) + ".indexer.k_proj.weight") ||
+            cp.has_tensor("blk." + std::to_string(l) + ".attn_q.weight")) {
+            caps.attn_layers.push_back(uint32_t(l));
+        } else {
+            caps.recr_layers.push_back(uint32_t(l));
+        }
+    }
+#endif
+    return caps;
+}
+
+std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvVerifiedPage & page) {
+#if !TQLLM_ENABLE_MONGRELKV
+    (void) slot; (void) page;
+    return "mongrel_kv_disabled: built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)";
+#else
+    const auto lk = ep_lock();
+    if (!f_.cp || f_.cp->run.split) {
+        return "mongrel_kv_unsupported_architecture: Flash-Next layer-split mode does not support MongrelKV";
+    }
+    if (f_.cp->loop_adapter && f_.cp->loop_adapter->active()) {
+        return "mongrel_kv_unsupported_architecture: Flash-Next looped execution does not support MHSP injection";
+    }
+    if (slot < 0 || slot >= int(slots_.size())) {
+        return "mongrel_kv_invalid: Flash-Next slot out of range";
+    }
+    SlotState & s = slots_[size_t(slot)];
+    if (s.serving_) {
+        return "mongrel_kv_invalid: Flash-Next slot is currently serving a request";
+    }
+    if (page.format != tqllm::MongrelKvFormat::Mhsp) {
+        return "mongrel_kv_unsupported_architecture: Qwen4 Flash-Next supports MHSP v1/v2 hybrid state pages only";
+    }
+
+    auto & cp = *f_.cp;
+    const auto & c = cp.config;
+    const auto & kvf = kv_fmt(&cp);
+    if (fn_kv_kind(kvf, true) != tqllm_cuda::QsaKvKind::Bf16 ||
+        fn_kv_kind(kvf, false) != tqllm_cuda::QsaKvKind::Bf16) {
+        return "mongrel_kv_unsupported_architecture: Qwen4 Flash-Next MHSP injection requires BF16 KV cache";
+    }
+
+    // Phase 1: dynamically build target contract from loaded checkpoint and stage on host (zero GPU mutation on error).
+    tqllm::MhspTargetContract contract;
+    contract.supports_mhsp = true;
+    contract.context_length = slot_context();
+    contract.vocab_size = uint32_t(cp.head_resident().m.rows);
+    contract.n_layers = uint32_t(c.layers);
+    contract.qsa_kv_heads = uint32_t(cp.attention_kvheads);
+    contract.qsa_head_dim = uint32_t(cp.attention_dim);
+    contract.gdn_conv_dim = uint32_t((2 * cp.key_heads + cp.value_heads) * cp.state_dim);
+    contract.gdn_conv_kernel = uint32_t(cp.conv_kernel);
+    contract.gdn_n_heads = uint32_t(cp.value_heads);
+    contract.gdn_head_dim = uint32_t(cp.state_dim);
+    contract.idx_head_dim = uint32_t(c.index_dim);
+    contract.idx_pool_stride = uint32_t(kQsaRatio);
+    contract.ple_conv_k = uint32_t(c.ple_kernel);
+    contract.ple_ngram = uint32_t(c.ple.ngram);
+    contract.ple_dim = uint32_t(c.hidden * c.hc);
+    contract.layer_types.resize(size_t(c.layers), 0u);
+    contract.slot_indices.resize(size_t(c.layers), 0u);
+    for (int l = 0; l < c.layers; ++l) {
+        const bool is_qsa = cp.has_tensor("blk." + std::to_string(l) + ".indexer.k_proj.weight") ||
+                            cp.has_tensor("blk." + std::to_string(l) + ".attn_q.weight");
+        if (is_qsa) {
+            contract.layer_types[size_t(l)] = 2u;  // MK_MHSP_LAYER_TYPE_QSA
+            contract.slot_indices[size_t(l)] = uint32_t(l);
+            ++contract.n_qsa;
+        } else {
+            contract.layer_types[size_t(l)] = 1u;  // MK_MHSP_LAYER_TYPE_GDN
+            contract.slot_indices[size_t(l)] = uint32_t(l);
+            ++contract.n_gdn;
+        }
+    }
+
+    tqllm::MhspHydrationPlan plan;
+    if (const auto err = tqllm::plan_mhsp_hydration(page, contract, plan); !err.ok()) {
+        return err.code + ": " + err.message;
+    }
+    const int p = int(plan.n_pos);
+    if (p <= 0 || p + 16 > int(slot_context())) {
+        return "mongrel_kv_invalid: MHSP n_pos out of slot context bounds";
+    }
+    if (!c.ple_layers.empty()) {
+        if (!plan.has_ple || int(plan.ple_index) != c.ple_layers[0]) {
+            return "mongrel_kv_invalid: MHSP PLE layer index mismatches loaded Qwen4 checkpoint";
+        }
+    }
+    if (plan.tok_hist.size() != size_t(p)) {
+        return "mongrel_kv_invalid: MHSP tok_hist length mismatches n_pos";
+    }
+
+    // Prepare host GDN state (HF->GGUF V-head permutation when !cp.gdn_grouped_heads, plus FP16 packing if gdn_state_f16)
+    // and GDN conv_state (HF->GGUF V-channel permutation when !cp.gdn_grouped_heads) BEFORE touching GPU state!
+    struct StagedGdnHost {
+        uint32_t layer_id = 0;
+        std::vector<float> state_f32;
+        std::vector<uint16_t> state_f16;
+        std::vector<float> conv_f32;
+    };
+    std::vector<StagedGdnHost> gdn_host;
+    gdn_host.reserve(contract.n_gdn);
+    const bool permute_gguf = !cp.gdn_grouped_heads && cp.value_heads > cp.key_heads;
+    for (const auto & sl : plan.layers) {
+        if (sl.layer_type != 1u) continue;  // GDN
+        StagedGdnHost h;
+        h.layer_id = sl.layer_id;
+        if (permute_gguf) {
+            const auto es = tqllm::permute_gdn_state_v_heads(
+                sl.gdn_state, uint32_t(cp.key_heads), uint32_t(cp.value_heads),
+                uint32_t(cp.state_dim * cp.state_dim), true, h.state_f32);
+            if (!es.ok()) return es.code + ": " + es.message;
+            const auto ec = tqllm::permute_gdn_conv_v_channels(
+                sl.conv_state, uint32_t(cp.conv_kernel - 1), uint32_t(cp.key_heads),
+                uint32_t(cp.value_heads), uint32_t(cp.state_dim), uint32_t(cp.state_dim),
+                true, h.conv_f32);
+            if (!ec.ok()) return ec.code + ": " + ec.message;
+        } else {
+            h.state_f32 = sl.gdn_state;
+            h.conv_f32 = sl.conv_state;
+        }
+        if (cp.run.gdn_state_f16) {
+            h.state_f16.resize(h.state_f32.size());
+            for (size_t i = 0; i < h.state_f32.size(); ++i) {
+                const float v = h.state_f32[i];
+                if (!std::isfinite(v) || std::fabs(v) > 65504.0f) {
+                    return "mongrel_kv_invalid: MHSP GDN state overflows FP16 gdn_state_f16 range";
+                }
+                const __half hv = __float2half_rn(v);
+                std::memcpy(&h.state_f16[i], &hv, sizeof(uint16_t));
+            }
+        }
+        gdn_host.push_back(std::move(h));
+    }
+
+    // Phase 2: atomic device allocation & upload into fresh DecodeModel.
+    ck(cudaDeviceSynchronize());
+    s.model_.reset();
+    s.drop_snapshot(); s.drop_alt(); s.drop_grid(); s.drop_block(); s.stash_ = false;
+    s.seq_.clear(); s.imgs_.clear(); s.snap_ = s.live_ = 0; s.conv_ = 0;
+    s.mk_no_spec_ = false;
+    s.mk_guard_.disarm(); s.mk_tok_hist_.clear();
+    tqllm::reclaim_host_caches();
+
+    const size_t rows = std::min<size_t>(
+        size_t(slot_context()),
+        std::max<size_t>(tqllm::flashnext::cached_sequence_rows(size_t(p), 0, size_t(slot_context())),
+                         size_t(p) + 256u));
+    try {
+        s.model_ = std::make_unique<DecodeModel>(cp, *f_.fixtures, *f_.cache, rows);
+        s.model_->mtp_experts = f_.mtp_cache.get();
+        DecodeModel & m = *s.model_;
+        const cudaStream_t st = copy_stream();
+        PersistentAlloc keep;
+
+        const size_t row_bf16 = size_t(cp.attention_kvheads) * size_t(cp.attention_dim) * sizeof(__nv_bfloat16);
+        for (const auto & sl : plan.layers) {
+            if (sl.layer_type != 2u) continue;  // QSA
+            AttentionState & a = m.att[sl.layer_id];
+            const int capn = kv_cap(a, cp.rt.kv_capacity);
+            if (capn < p) {
+                throw std::runtime_error("MHSP QSA attention capacity is below n_pos");
+            }
+            const size_t max_rows = std::max(size_t(capn), size_t(cp.rt.kv_capacity_full));
+            a.k = std::make_unique<KvBuf>(size_t(capn) * row_bf16, max_rows * row_bf16, false, size_t(capn) * row_bf16);
+            a.v = std::make_unique<KvBuf>(size_t(capn) * row_bf16, max_rows * row_bf16, false, size_t(capn) * row_bf16);
+            ck(cudaMemcpyAsync(a.k->p, sl.k_bf16.data(), sl.k_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st));
+            ck(cudaMemcpyAsync(a.v->p, sl.v_bf16.data(), sl.v_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st));
+            a.len = p;
+
+            if (sl.has_indexer && cp.has_tensor("blk." + std::to_string(sl.layer_id) + ".indexer.k_proj.weight")) {
+                std::vector<float> raw_host(size_t(p) * size_t(kQsaDim), 0.0f);
+                const uint32_t take = std::min<uint32_t>(sl.idx_ring_len, uint32_t(p));
+                const size_t start_row = size_t(p) - size_t(take);
+                if (take > 0 && sl.idx_ring_linearized.size() >= size_t(take) * size_t(kQsaDim)) {
+                    std::memcpy(raw_host.data() + start_row * size_t(kQsaDim),
+                                sl.idx_ring_linearized.data(),
+                                size_t(take) * size_t(kQsaDim) * sizeof(float));
+                }
+                const float * pooled_ptr = sl.idx_pooled.empty() ? nullptr : sl.idx_pooled.data();
+                a.qsa = std::make_unique<tqllm_cuda::QsaIndexer>(
+                    capn, kQsaRatio, kQsaTop, kQsaHeads, kQsaDim,
+                    std::min(cp.rotary, kQsaDim), cp.theta, float(cp.epsilon));
+                a.qsa->keys().import_cells(p, 0, raw_host.data(), pooled_ptr, nullptr, st);
+            }
+        }
+
+        for (const auto & gh : gdn_host) {
+            auto & rs = m.rec[gh.layer_id];
+            if (cp.run.gdn_state_f16) {
+                const size_t f32_words = (gh.state_f16.size() * sizeof(uint16_t) + sizeof(float) - 1u) / sizeof(float);
+                rs.state = std::make_unique<Device<float>>(f32_words);
+                ck(cudaMemcpyAsync(rs.state->p, gh.state_f16.data(), gh.state_f16.size() * sizeof(uint16_t),
+                                   cudaMemcpyHostToDevice, st));
+            } else {
+                rs.state = std::make_unique<Device<float>>(gh.state_f32.size());
+                ck(cudaMemcpyAsync(rs.state->p, gh.state_f32.data(), gh.state_f32.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, st));
+            }
+            rs.history = std::make_unique<Device<float>>(gh.conv_f32.size());
+            ck(cudaMemcpyAsync(rs.history->p, gh.conv_f32.data(), gh.conv_f32.size() * sizeof(float),
+                               cudaMemcpyHostToDevice, st));
+        }
+
+        if (plan.has_ple && !plan.ple_conv.empty()) {
+            auto & ple_dst = m.ple_past[plan.ple_index];
+            ple_dst = std::make_unique<Device<float>>(plan.ple_conv.size());
+            ck(cudaMemcpyAsync(ple_dst->p, plan.ple_conv.data(), plan.ple_conv.size() * sizeof(float),
+                               cudaMemcpyHostToDevice, st));
+        }
+
+        std::vector<int32_t> tok_i32(plan.tok_hist.size());
+        for (size_t i = 0; i < plan.tok_hist.size(); ++i) tok_i32[i] = int32_t(plan.tok_hist[i]);
+        m.history.assign(std::move(tok_i32));
+        m.position = p;
+        ck(cudaStreamSynchronize(st));
+
+        s.mk_guard_.arm(uint32_t(p), page.pinned_sha256);
+        s.mk_no_spec_ = true;
+        s.cache_salt_ = page.isolation_salt;
+        s.mk_tok_hist_ = std::move(plan.tok_hist);
+    } catch (const std::exception & e) {
+        (void) cudaDeviceSynchronize();
+        (void) cudaGetLastError();
+        s.model_.reset();
+        s.mk_no_spec_ = false;
+        s.mk_guard_.disarm();
+        s.mk_tok_hist_.clear();
+        return std::string("mongrel_kv_invalid: Flash-Next MHSP upload failed: ") + e.what();
+    }
+    return {};
+#endif
+}
+
+void FlashNextEngine::clear_mongrel_kv(int slot) noexcept {
+#if !TQLLM_ENABLE_MONGRELKV
+    (void) slot;
+#else
+    try {
+        const auto lk = ep_lock();
+        if (slot < 0 || slot >= int(slots_.size())) return;
+        SlotState & s = slots_[size_t(slot)];
+        const bool was_mk = s.mk_guard_.active();
+        const uint64_t conv = s.conv_;
+        (void) cudaDeviceSynchronize();
+        (void) cudaGetLastError();
+        s.model_.reset();
+        s.drop_snapshot(); s.drop_alt(); s.drop_grid(); s.drop_block(); s.stash_ = false;
+        s.seq_.clear(); s.imgs_.clear(); s.snap_ = s.live_ = 0; s.conv_ = 0;
+        s.mk_no_spec_ = false;
+        s.mk_guard_.disarm();
+        s.mk_tok_hist_.clear();
+        if (was_mk) {
+            if (park_ && conv) park_->evict(conv);
+            s.cache_salt_.clear();
+        }
+    } catch (...) {
+        (void) cudaGetLastError();
+    }
+#endif
+}
+
+void FlashNextEngine::set_cache_salt(int slot, const std::string & salt) {
+#if !TQLLM_ENABLE_MONGRELKV
+    (void) slot; (void) salt;
+#else
+    const auto lk = ep_lock();
+    if (slot < 0 || slot >= int(slots_.size())) return;
+    slots_[size_t(slot)].cache_salt_ = salt;
+#endif
+}
+
 }  // namespace tqllm::flashnext
 
 namespace tqllm::flashnext {
@@ -505,11 +804,12 @@ void FlashNextEngine::park_init() {
     }
 }
 
-int FlashNextEngine::park_best(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint64_t * conv) const {
+int FlashNextEngine::park_best(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, const std::string & entity, uint64_t * conv) const {
     int best = 0;
     if (conv) *conv = 0;
     if (!park_) return 0;
     park_->for_each([&](const StateMeta & m) {
+        if (m.entity != entity) return;
         const int n = reusable_prefix(m.tokens, m.images, int(m.positions), prompt, cur_imgs);
         if (n > best) { best = n; if (conv) *conv = m.conv; }
     });
@@ -546,6 +846,7 @@ size_t FlashNextEngine::park_budget(size_t reclaim_bytes) const {
 // before a request on the active slot: if a parked conversation shares more of the prompt than the slot's own kept state,
 // the slot's state is parked and that one is imported into it; a new conversation parks the slot's old one
 bool FlashNextEngine::park_out(SlotState & sl, bool consume_slot) {
+    if (sl.mk_guard_.active()) return false;
     if (!park_) { static bool tried = false; if (tried) return false; tried = true; park_init(); if (!park_) return false; }
     if (!sl.model_ || sl.snap_ <= 0) return false;
     const size_t need = export_bytes(sl);
@@ -628,7 +929,7 @@ void FlashNextEngine::park_swap(const std::vector<uint32_t> & prompt, const std:
     if (!park_) { static bool tried = false; if (tried) return; tried = true; park_init(); if (!park_) return; }
     const int own = reuse(S(), prompt, cur_imgs);
     uint64_t conv = 0;
-    const int best = park_best(prompt, cur_imgs, &conv);
+    const int best = park_best(prompt, cur_imgs, S().cache_salt_, &conv);
     static const bool trace = tqllm::debug_on("park");
     if (trace) std::fprintf(stderr, "tqllm: park: slot %d (conv %llu, snap %d) own %d parked best %d (conv %llu)\n", cur_, (unsigned long long) S().conv_, S().snap_, own, best, (unsigned long long) conv);
     if (!conv || best <= own) {
@@ -641,7 +942,7 @@ void FlashNextEngine::park_swap(const std::vector<uint32_t> & prompt, const std:
     }
     park_->protect(conv);  // the slot's own state, parked next, must not take this one's space
     park_out(true);
-    auto b = park_->take(conv, "");
+    auto b = park_->take(conv, S().cache_salt_);
     if (!b) { park_->release(conv); return; }
     const auto t0 = std::chrono::steady_clock::now();
     const size_t rows = tqllm::flashnext::cached_sequence_rows(prompt.size(), count, size_t(slot_context()));
@@ -659,9 +960,12 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_state_for(const std::vector<u
     if (!sharing()) return nullptr;
     int best = 0, slot = -1;
     for (size_t s = 0; s < slots_.size(); ++s)
-        if (!slots_[s].serving_) { const int n = reuse(slots_[s], prompt); if (n > best) { best = n; slot = int(s); } }
+        if (!slots_[s].serving_ && !slots_[s].mk_guard_.active() && slots_[s].cache_salt_ == entity) {
+            const int n = reuse(slots_[s], prompt);
+            if (n > best) { best = n; slot = int(s); }
+        }
     uint64_t conv = 0;
-    const int parked = park_best(prompt, {}, &conv);
+    const int parked = park_best(prompt, {}, entity, &conv);
     if (parked > best && conv) {  // a copy of the parked state (the parts are shared, read only); the park keeps it
         auto b = park_->take(conv, entity);
         if (!b) return nullptr;  // another entity's state
@@ -669,7 +973,7 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_state_for(const std::vector<u
         park_note("lent", park_->put(std::move(*b)));
         return copy;
     }
-    if (slot < 0 || !entity.empty()) return nullptr;  // a slot's state has no entity tag: only an untagged request gets it
+    if (slot < 0) return nullptr;
     auto b = export_from(slots_[size_t(slot)]);
     if (b && !b->meta.conv) b->meta.conv = slots_[size_t(slot)].conv_;
     return b;
@@ -699,6 +1003,28 @@ void FlashNextEngine::release_state(uint64_t conv) {
     for (size_t i = 0; i < slots_.size(); ++i) {
         auto & s = slots_[i];
         if (!s.serving_ && s.conv_ == conv) { if (trace) std::fprintf(stderr, "tqllm: park: released conv %llu from slot %zu\n", (unsigned long long) conv, i); s.snap_ = s.live_ = 0; s.seq_.clear(); s.imgs_.clear(); s.model_.reset(); s.conv_ = 0; }
+    }
+}
+
+int FlashNextEngine::prepare_mk_begin(bool has_imgs) {
+    if (!S().mk_guard_.active()) return 0;
+    const int mk_pos = int(S().mk_guard_.injected_prefix_end());
+    require(!has_imgs, "mongrel_kv_security_error: multimodal images cannot be combined with MHSP injection");
+    require(S().model_ != nullptr && S().model_->position == mk_pos, "mongrel_kv_invalid: missing hydrated MHSP model state");
+    S().mk_no_spec_ = true;  // Disable all speculative drafting/rollback (DFlash2/MTP/batched) below injected MHSP boundary.
+    S().req_drafts_ = 0;
+    return mk_pos;
+}
+
+void FlashNextEngine::assign_mk_ids(const std::vector<uint32_t> & prompt, std::vector<int> & ids) const {
+    const auto & sl = slots_[size_t(cur_)];
+    if (sl.mk_guard_.active()) {
+        ids.clear();
+        ids.reserve(sl.mk_tok_hist_.size() + prompt.size());
+        for (uint32_t t : sl.mk_tok_hist_) ids.push_back(int(t));
+        for (uint32_t t : prompt) ids.push_back(int(t));
+    } else {
+        ids.assign(prompt.begin(), prompt.end());
     }
 }
 

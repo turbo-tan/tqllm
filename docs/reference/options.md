@@ -239,6 +239,21 @@ readout). Only the first generated token carries logprobs (a `max_tokens: 1` sco
 | `--kv-store flat` | flat | KV storage policy (only flat is served today) |
 | `--rope-scaling none\|linear\|yarn --rope-scale F [--yarn-orig-ctx N]` | none | context past the trained length (llama.cpp names) |
 
+### MongrelKV binary memory-page injection
+
+Opt-in fail-closed hydration and export of Mindfall MongrelKV pages (`MKKV` v1/v2 on Gemma 4 with `pos_offset=0`, `MHSP` v1/v2 on Qwen4, and `CHSP` v1/v2 on Nemotron-H; unsupported architectures fail closed). Off at build time by default (`-DTQLLM_MONGRELKV=OFF`); enable with `-DTQLLM_MONGRELKV=ON`. Even when compiled in, there is zero behavior change unless enabled at runtime (`/props`, `/v1/mongrelkv/*`, and `cache_salt` remain untouched).
+
+| Option | Default | What it does |
+|---|---|---|
+| `--enable-mongrel-kv-dir DIR` | off | allow confined disk loading of `.mkkv`/`.mhsp`/`.chsp` pages and sidecars under `DIR` (`openat(O_NOFOLLOW \| O_DIRECTORY \| O_CLOEXEC)`); repeatable |
+| `--allow-mongrel-kv-inline` | off | opt-in support for inline base64 `page_base64` payloads and `/v1/mongrelkv/pages` handles (unsigned client `manifest_json` still rejected without an HMAC key) |
+| `--allow-mongrel-kv-export` | off | opt-in support for `POST /v1/mongrelkv/export` writing confined page files into the first `--enable-mongrel-kv-dir` |
+| `--mongrel-kv-max-page-bytes N` | `2147483648` (2 GiB on 64-bit) | maximum byte ceiling for disk pages loaded from `--enable-mongrel-kv-dir` (allows long documents up to 64K global-only tokens on Gemma 4 E4B) |
+| `--mongrel-kv-hmac-key-file FILE` | | read the manifest HMAC-SHA256 key from a `0600`/`0400` regular file opened with `O_NOFOLLOW` (mutually exclusive with `TQLLM_MONGREL_KV_HMAC_KEY`) |
+| `--mongrel-kv-base-fingerprint PATH` | | pin `vo_basis_sha256` and `is_oscar_rv_folded` from `mindfall_base_fingerprint.json` |
+| `--mongrel-kv-system-prompt-sha256 HEX` | | pin the expected lowercase 64-hex SHA-256 of the effective system prompt |
+| `--mongrel-kv-require-manifest` | off | require a verified `.manifest.json` and `.raw` sidecar checksum on every MongrelKV request |
+
 ### Memory fit and prefill
 
 | Option | Default | What it does |

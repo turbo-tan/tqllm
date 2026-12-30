@@ -95,7 +95,7 @@ struct LayerWeights {
     Mat sh_up, sh_down;
 };
 
-struct NemotronHEngine final : OneTokenEngine {
+struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
     static constexpr int kDecodeGraphBuckets = 5;
 
     NemotronHHparams hp;
@@ -120,6 +120,7 @@ struct NemotronHEngine final : OneTokenEngine {
     std::vector<Buf> conv_state_;  // FP32 [d_conv_ch, d_conv - 1]
     std::vector<Buf> ssm_state_;   // FP32 [ssm_n_head, ssm_head_dim, ssm_d_state]
     std::vector<Buf> kc_, vc_;     // BF16 [context_, kv_dim]
+    MongrelKvSpecGuard mk_guard_;
 
     // Activation & matmul scratch buffers
     Buf x_, norm_, norm_h_, norm_q8_, norm_ds_, act_q8_, act_ds_, proj_, logits_, vlog_, head_bf16_, amax_, dpos_, tokens_;
@@ -1137,15 +1138,115 @@ struct NemotronHEngine final : OneTokenEngine {
     // Mamba-2 recurrent state is not rewindable without state snapshots; prefill cleanly from pos 0.
     uint32_t prefix_reuse(int, const std::vector<uint32_t> &) const override { return 0; }
 
+    uint32_t prompt_base_pos() const override { return mk_guard_.injected_prefix_end(); }
+
     void check_prompt(const std::vector<uint32_t> & prompt) const override {
         if (prompt.empty()) {
             throw std::runtime_error("nemotron_h: empty prompt");
         }
-        if (prompt.size() + 1 >= context_) {
+        if (static_cast<uint64_t>(prompt_base_pos()) + prompt.size() + 1 >= context_) {
             throw std::runtime_error("nemotron_h: prompt fills context");
         }
     }
+    MongrelKvInjector * mongrel_kv_injector() override {
+#if TQLLM_ENABLE_MONGRELKV
+        return this;
+#else
+        return nullptr;
+#endif
+    }
+
+    MongrelKvCapabilities mongrel_kv_capabilities() const override {
+        MongrelKvCapabilities caps;
+#if TQLLM_ENABLE_MONGRELKV
+        caps.supports_mongrel_kv = true;
+        caps.supports_hybrid = true;
+        caps.format = "chsp";
+        for (uint32_t i = 0; i < hp.n_layer_trunk; ++i) {
+            if (hp.layer_types[i] == NemotronHLayerType::Attention) {
+                caps.attn_layers.push_back(i);
+            } else if (hp.layer_types[i] == NemotronHLayerType::Mamba2) {
+                caps.recr_layers.push_back(i);
+            }
+        }
+#endif
+        return caps;
+    }
+
+    std::string inject_mongrel_kv(int slot, const MongrelKvVerifiedPage & page) override {
+#if !TQLLM_ENABLE_MONGRELKV
+        (void) slot; (void) page;
+        return "mongrel_kv_disabled: built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)";
+#else
+        if (slot != 0) return "nemotron_h: invalid slot for MongrelKV injection";
+        if (page.format != MongrelKvFormat::Chsp) {
+            return "mongrel_kv_unsupported_architecture: Nemotron-H supports CHSP hybrid state pages only";
+        }
+        const ChspTargetContract contract = nemotron_h_build_chsp_contract(hp, context_);
+        // Phase 1: full host decode, pure-NoPE & geometry validation (zero GPU mutation on error).
+        ChspHydrationPlan plan;
+        const auto err = plan_chsp_hydration(page, contract, plan);
+        if (!err.ok()) return err.code + ": " + err.message;
+
+        // Phase 2: transpose CHSP conv_state from tap-major [d_conv - 1, d_conv_ch] to
+        // channel-major [d_conv_ch, d_conv - 1] matching mamba2_conv1d_step_k, then upload
+        // atomically alongside Mamba-2 SSM states and pure-NoPE GQA KV rows.
+        const uint32_t conv_hist = hp.ssm_d_conv > 0 ? (hp.ssm_d_conv - 1u) : 0u;
+        const uint32_t conv_ch = hp.ssm_conv_channels();
+        std::vector<std::vector<float>> transposed_convs(plan.mamba_layers.size());
+        for (size_t m = 0; m < plan.mamba_layers.size(); ++m) {
+            const auto & ml = plan.mamba_layers[m];
+            if (!ml.conv_state.empty()) {
+                const auto terr = transpose_chsp_conv_to_channel_major(
+                    ml.conv_state, conv_hist, conv_ch, transposed_convs[m]);
+                if (!terr.ok()) return terr.code + ": " + terr.message;
+            }
+        }
+        for (size_t m = 0; m < plan.mamba_layers.size(); ++m) {
+            const auto & ml = plan.mamba_layers[m];
+            if (!transposed_convs[m].empty()) {
+                ck(cudaMemcpyAsync(conv_state_[m].p, transposed_convs[m].data(),
+                                   transposed_convs[m].size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+            }
+            if (!ml.ssm_state.empty()) {
+                ck(cudaMemcpyAsync(ssm_state_[m].p, ml.ssm_state.data(),
+                                   ml.ssm_state.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+            }
+        }
+        for (size_t a = 0; a < plan.attn_layers.size(); ++a) {
+            const auto & al = plan.attn_layers[a];
+            const size_t copy_bytes = al.k_bf16.size() * sizeof(uint16_t);
+            ck(cudaMemcpyAsync(kc_[a].p, al.k_bf16.data(), copy_bytes, cudaMemcpyHostToDevice, stream));
+            ck(cudaMemcpyAsync(vc_[a].p, al.v_bf16.data(), copy_bytes, cudaMemcpyHostToDevice, stream));
+        }
+        ck(cudaStreamSynchronize(stream));
+        mk_guard_.arm(plan.n_pos, page.pinned_sha256);
+        graph_runner_.clear();
+        return {};
+#endif
+    }
+
+    void clear_mongrel_kv(int) noexcept override {
+        (void) cudaStreamSynchronize(stream);
+        (void) cudaGetLastError();
+        mk_guard_.disarm();
+        try {
+            reset_mamba_states();
+            graph_runner_.clear();
+        } catch (...) {
+            (void) cudaGetLastError();
+        }
+    }
+
     void read_prompt(const std::vector<uint32_t> & prompt) override {
+        if (mk_guard_.active()) {
+            const uint32_t base_pos = mk_guard_.injected_prefix_end();
+            if (static_cast<uint64_t>(base_pos) + prompt.size() + 1 >= context_) {
+                throw std::runtime_error("nemotron_h: injected CHSP prefix + prompt exceeds context capacity");
+            }
+            run(prompt.data(), static_cast<int>(prompt.size()), base_pos, true);
+            return;
+        }
         run(prompt.data(), static_cast<int>(prompt.size()), 0, true);
     }
     void run_token(uint32_t token, uint32_t pos) override { forward(&token, 1, pos, true); }
@@ -1156,6 +1257,9 @@ struct NemotronHEngine final : OneTokenEngine {
     }
 
     void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override {
+        if (mk_guard_.active() && !mk_guard_.can_verify_at(pos)) {
+            throw std::invalid_argument("nemotron_h verify: position falls inside protected CHSP prefix");
+        }
         if (n < 0 || n > 8) {
             throw std::invalid_argument("nemotron_h verify: expected 0..8 tokens");
         }

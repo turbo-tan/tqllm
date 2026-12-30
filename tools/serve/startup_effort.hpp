@@ -2,6 +2,7 @@
 // Server-wide effort flags (ServeOptions) and startup/monitor reasoning_effort resolution.
 #include "jinja_template.hpp"
 #include "mistral_tools.hpp"
+#include "mongrelkv.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -42,6 +43,8 @@ struct ServeOptions {
     bool mistral_effort = false;  // Mistral NemoChonk: low/high/max effort mapping + validation
     bool effort_no_off = false;   // Jinja template handles off via enable_thinking=false and rejects reasoning_effort="off"
     bool muse_channels = false;   // Muse-Glimmer-1.5: <|start|>role to=channel<|message|>...<|eom|>/<|eot|>
+    // Fail-closed MongrelKV configuration (disabled by default: zero overhead on standard requests).
+    tqllm::MongrelKvConfig mongrel_kv;
 };
 inline ServeOptions & serve_options() {  // set by tqserve's main before the first request
     static ServeOptions o;

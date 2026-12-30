@@ -354,3 +354,7 @@ flags:
     kind: debug
     default: "k3"
     doc: "k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables)"
+  - name: TQLLM_MONGREL_KV_HMAC_KEY
+    kind: user
+    default: "-"
+    doc: "HMAC-SHA256 shared secret for verifying MongrelKV page manifests (mutually exclusive with --mongrel-kv-hmac-key-file; requires --enable-mongrel-kv-dir or --allow-mongrel-kv-inline)"

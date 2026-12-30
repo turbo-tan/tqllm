@@ -108,7 +108,7 @@ struct LayerWeights {
     WeightMat ple_proj;
 };
 
-struct Gemma4Engine final : OneTokenEngine {
+struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
     std::unique_ptr<MappedGguf> mapped_;
     Gemma4TensorInventory inv_;
     Gemma4Hparams hp_;
@@ -141,6 +141,12 @@ struct Gemma4Engine final : OneTokenEngine {
     std::vector<uint32_t> kv_cap_;
     uint32_t min_swa_cap_ = 0;
     bool first_ok_ = false;  // logits_ holds the last spec_begin's final prompt position (first_logits)
+    // MongrelKV sparse global-only injection & speculative rollback boundary state.
+    MongrelKvSpecGuard mk_guard_;
+    uint32_t swa_skip_lo_ = 0;
+    uint32_t swa_skip_hi_ = 0;
+    std::vector<uint8_t> swa_skip_layer_;
+    bool graphs_disabled_by_mk_ = false;
 
     // Workspace buffers
     uint32_t max_qd_ = 0;
@@ -663,7 +669,7 @@ struct Gemma4Engine final : OneTokenEngine {
         }
     }
 
-    void forward_body(int n, int seq_hint, bool head) {
+    void forward_body(int n, int seq_hint, uint32_t pos, bool head) {
         const int H = static_cast<int>(hp_.n_embd);
         const int NH = static_cast<int>(hp_.n_head);
         const float eps = hp_.f_norm_rms_eps;
@@ -749,9 +755,19 @@ struct Gemma4Engine final : OneTokenEngine {
 
             const uint32_t donor = L.kv_source;
             const int swa_win = L.is_swa ? static_cast<int>(hp_.n_swa) : 0;
+#if TQLLM_ENABLE_MONGRELKV
+            // Sparse MongrelKV empty-SWA compaction: clamp k_min_pos to swa_skip_hi_ by donor
+            // (`L.kv_source`) so both chunked prefill (`rows > 1`) and decode (`rows == 1`)
+            // attend strictly to `[max(swa_start, swa_skip_hi_), q_pos]` with zero stale KV reads.
+            const int k_min_pos = gemma4_effective_swa_min_pos(
+                L.is_swa, donor, swa_skip_layer_, swa_skip_lo_, swa_skip_hi_, pos);
+#else
+            (void) pos;
+            constexpr int k_min_pos = 0;
+#endif
             gk::attention_swa(q, kc_[donor].as<bf16>(), vc_[donor].as<bf16>(), at, n, NH, NKV, HD, dp,
                               static_cast<int>(kv_cap_[donor]), swa_win, hp_.f_attention_scale,
-                              (n == 1) ? part_.as<float>() : nullptr, kMaxAttnSplits, seq_hint, stream_);
+                              (n == 1) ? part_.as<float>() : nullptr, kMaxAttnSplits, seq_hint, stream_, k_min_pos);
 
             linear(L.wo, H, QD, at, pr, n);
             gk::post_norm_residual_add(x, pr, L.attn_post_norm.as<float>(), n, H, eps, 1.0f, stream_);
@@ -845,11 +861,11 @@ struct Gemma4Engine final : OneTokenEngine {
                                         (static_cast<int>(pos) / kGraphBucketStep + 1) * kGraphBucketStep);
             graph_runner_.run(
                 stream_, bucket, uint64_t(0),
-                [&] { forward_body(1, bucket, true); },
-                [&] { forward_body(1, static_cast<int>(pos) + 1, true); });
+                [&] { forward_body(1, bucket, pos, true); },
+                [&] { forward_body(1, static_cast<int>(pos) + 1, pos, true); });
             return;
         }
-        forward_body(n, static_cast<int>(pos) + n, head);
+        forward_body(n, static_cast<int>(pos) + n, pos, head);
     }
 
     void run_chunks(const uint32_t * ids, int n, uint32_t pos, bool head) {
@@ -931,6 +947,9 @@ struct Gemma4Engine final : OneTokenEngine {
     }
 
     void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override {
+        if (mk_guard_.active() && !mk_guard_.can_verify_at(pos)) {
+            throw std::invalid_argument("gemma4 verify: position falls inside protected MongrelKV prefix");
+        }
         if (n < 1 || n > 8) {
             throw std::invalid_argument("gemma4 verify: requires 1..8 tokens");
         }
@@ -959,7 +978,209 @@ struct Gemma4Engine final : OneTokenEngine {
     const float * logits() const override { return logits_.as<float>(); }
     const float * verify_logits() const override { return vlog_.p ? vlog_.as<float>() : nullptr; }
 
+    MongrelKvInjector * mongrel_kv_injector() override {
+#if TQLLM_ENABLE_MONGRELKV
+        return this;
+#else
+        return nullptr;
+#endif
+    }
+
+    MongrelKvCapabilities mongrel_kv_capabilities() const override {
+        MongrelKvCapabilities caps;
+#if TQLLM_ENABLE_MONGRELKV
+        caps.supports_mongrel_kv = true;
+        caps.supports_hybrid = false;
+        caps.format = "mkkv";
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            if (il < layers_.size() && layers_[il].has_kv) {
+                caps.attn_layers.push_back(il);
+            }
+        }
+#endif
+        return caps;
+    }
+
+    std::string inject_mongrel_kv(int slot, const MongrelKvVerifiedPage & page) override {
+#if !TQLLM_ENABLE_MONGRELKV
+        (void) slot; (void) page;
+        return "mongrel_kv_disabled: built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)";
+#else
+        if (slot != 0) return "gemma4: invalid slot for MongrelKV injection";
+        if (page.format != MongrelKvFormat::Mkkv) {
+            return "mongrel_kv_unsupported_architecture: Gemma 4 supports MKKV sparse KV pages only";
+        }
+        // Phase 1: build exact layer contract & stage/rebase on host (zero GPU mutation on error).
+        if (page.pos_offset != 0) {
+            return "mongrel_kv_invalid: Gemma4Engine requires pos_offset=0 (non-zero pos_offset without warmed [0..pos_offset) prefix prefill is rejected fail-closed)";
+        }
+        MkkvTargetContract contract;
+        contract.context_length = context_;
+        contract.is_recurrent_model = false;
+        contract.layers.reserve(hp_.n_layer);
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            const auto & L = layers_[il];
+            MkkvTargetLayerContract tc;
+            tc.layer_id = static_cast<uint16_t>(il);
+            tc.is_global = !L.is_swa;
+            tc.has_kv = L.has_kv;
+            tc.n_kv_heads = L.n_head_kv;
+            tc.head_dim = L.head_dim;
+            tc.rope_style = L.is_swa ? MongrelKvRopeStyle::NeoX : MongrelKvRopeStyle::Gemma4Proportional;
+            tc.rope_dim = L.is_swa ? L.head_dim : (L.head_dim / 4u);
+            tc.rope_base = static_cast<double>(hp_.layer_rope_base(il));
+            tc.freq_scale = 1.0;
+            tc.has_k_norm_after_rope = false;
+            tc.ext_factor = 0.0;
+            contract.layers.push_back(std::move(tc));
+        }
+        MkkvHydrationPlan plan;
+        const auto err = plan_mkkv_hydration(page, contract, plan);
+        if (!err.ok()) return err.code + ": " + err.message;
+        for (const auto & sl : plan.layers) {
+            if (sl.layer_id >= kv_cap_.size() || kv_cap_[sl.layer_id] == 0) {
+                return "mongrel_kv_invalid: target layer has no allocated KV slab";
+            }
+            if (plan.new_position > kv_cap_[sl.layer_id]) {
+                return "mongrel_kv_invalid: MKKV layer " + std::to_string(sl.layer_id) +
+                       " end_pos (" + std::to_string(plan.new_position) +
+                       ") exceeds allocated KV ring capacity (" + std::to_string(kv_cap_[sl.layer_id]) + ")";
+            }
+        }
+
+        // Phase 2: atomic device upload into allocated KV slabs.
+        for (const auto & sl : plan.layers) {
+            const size_t row_elems = static_cast<size_t>(sl.n_kv_heads) * static_cast<size_t>(sl.head_dim);
+            const size_t offset_elems = static_cast<size_t>(plan.pos_offset) * row_elems;
+            const size_t copy_bytes = sl.k_bf16.size() * sizeof(uint16_t);
+            ck(cudaMemcpyAsync(kc_[sl.layer_id].as<uint16_t>() + offset_elems,
+                               sl.k_bf16.data(), copy_bytes, cudaMemcpyHostToDevice, stream_));
+            ck(cudaMemcpyAsync(vc_[sl.layer_id].as<uint16_t>() + offset_elems,
+                               sl.v_bf16.data(), copy_bytes, cudaMemcpyHostToDevice, stream_));
+        }
+        ck(cudaStreamSynchronize(stream_));
+
+        cached_.clear();
+        first_ok_ = false;
+        swa_skip_lo_ = plan.swa_skip_lo;
+        swa_skip_hi_ = plan.swa_skip_hi;
+        swa_skip_layer_.assign(hp_.n_layer, 0u);
+        for (uint16_t skipped_id : plan.skipped_swa_layers) {
+            if (skipped_id < swa_skip_layer_.size()) {
+                swa_skip_layer_[skipped_id] = 1u;
+            }
+        }
+        mk_guard_.arm(plan.new_position, page.pinned_sha256);
+        graph_runner_.clear();
+        if (!graph_runner_.disabled()) {
+            graph_runner_.set_disabled(true);
+            graphs_disabled_by_mk_ = true;
+        }
+        return {};
+#endif
+    }
+
+    std::string export_mongrel_kv(int slot, const std::vector<uint32_t> & tokens,
+                                  const MongrelKvExportOptions & opts, std::vector<uint8_t> & out_bytes) override {
+#if !TQLLM_ENABLE_MONGRELKV
+        (void) slot; (void) tokens; (void) opts; (void) out_bytes;
+        return "mongrel_kv_disabled: built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)";
+#else
+        out_bytes.clear();
+        if (slot != 0) return "gemma4: invalid slot for MongrelKV export";
+        if (tokens.empty()) return "mongrel_kv_invalid: export requires at least one token";
+        if (tokens.size() + 1 >= context_) return "mongrel_kv_invalid: export prompt exceeds model context";
+        struct ScrubGuard {
+            Gemma4Engine * self;
+            ~ScrubGuard() noexcept { self->clear_mongrel_kv(0); }
+        } scrub{this};
+
+        clear_mongrel_kv(0);
+        const uint32_t n_tokens = static_cast<uint32_t>(tokens.size());
+        uint16_t common_n_kv_heads = 0;
+        std::vector<uint32_t> selected_layers;
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            const auto & L = layers_[il];
+            if (!L.has_kv) continue;
+            if (opts.global_only && L.is_swa) continue;
+            if (n_tokens > kv_cap_[il]) {
+                return "mongrel_kv_invalid: export length exceeds KV capacity of layer " + std::to_string(il) +
+                       " (use scope=global_only for documents longer than the SWA window)";
+            }
+            if (common_n_kv_heads == 0) common_n_kv_heads = static_cast<uint16_t>(L.n_head_kv);
+            else if (common_n_kv_heads != static_cast<uint16_t>(L.n_head_kv)) {
+                return "mongrel_kv_invalid: non-uniform n_kv_heads across exported layers";
+            }
+            selected_layers.push_back(il);
+        }
+        if (selected_layers.empty()) return "mongrel_kv_invalid: no matching KV layers to export";
+
+        run_chunks(tokens.data(), static_cast<int>(n_tokens), 0u, false);
+        ck(cudaStreamSynchronize(stream_));
+
+        auto bf16_to_f32 = [](uint16_t bits) -> float {
+            const uint32_t u = static_cast<uint32_t>(bits) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &u, sizeof(f));
+            return f;
+        };
+
+        std::vector<MkkvExportLayer> export_layers;
+        export_layers.reserve(selected_layers.size());
+        std::vector<uint16_t> h_k, h_v;
+        for (uint32_t il : selected_layers) {
+            const auto & L = layers_[il];
+            const size_t n_elems = static_cast<size_t>(n_tokens) * L.n_head_kv * L.head_dim;
+            h_k.resize(n_elems);
+            h_v.resize(n_elems);
+            ck(cudaMemcpyAsync(h_k.data(), kc_[il].as<uint16_t>(), n_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_));
+            ck(cudaMemcpyAsync(h_v.data(), vc_[il].as<uint16_t>(), n_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_));
+            ck(cudaStreamSynchronize(stream_));
+
+            MkkvExportLayer el;
+            el.layer_id = static_cast<uint16_t>(il);
+            el.is_global = !L.is_swa;
+            el.head_dim = L.head_dim;
+            el.quant = opts.quant;
+            el.k_f32.resize(n_elems);
+            el.v_f32.resize(n_elems);
+            for (size_t i = 0; i < n_elems; ++i) {
+                el.k_f32[i] = bf16_to_f32(h_k[i]);
+                el.v_f32[i] = bf16_to_f32(h_v[i]);
+            }
+            export_layers.push_back(std::move(el));
+        }
+        const uint8_t scope_id = opts.global_only ? 4u : 0u;
+        const auto enc_err = encode_mkkv_page(
+            scope_id, /*version2_mixed=*/false, opts.quant, n_tokens, common_n_kv_heads,
+            export_layers, /*strict_bolt_geometry=*/false, out_bytes);
+        if (!enc_err.ok()) return enc_err.code + ": " + enc_err.message;
+        return {};
+#endif
+    }
+
+    void clear_mongrel_kv(int) noexcept override {
+        (void) cudaStreamSynchronize(stream_);
+        (void) cudaGetLastError();
+        mk_guard_.disarm();
+        swa_skip_lo_ = 0;
+        swa_skip_hi_ = 0;
+        swa_skip_layer_.clear();
+        cached_.clear();
+        first_ok_ = false;
+        try {
+            graph_runner_.clear();
+            if (graphs_disabled_by_mk_) {
+                graph_runner_.set_disabled(false);
+                graphs_disabled_by_mk_ = false;
+            }
+        } catch (...) {
+            graphs_disabled_by_mk_ = false;
+        }
+    }
+
     uint32_t prefix_reuse(int, const std::vector<uint32_t> & p) const override {
+        if (mk_guard_.active()) return 0;
         size_t i = 0;
         while (i < cached_.size() && i + 1 < p.size() && cached_[i] == p[i]) {
             ++i;
@@ -975,15 +1196,28 @@ struct Gemma4Engine final : OneTokenEngine {
         return static_cast<uint32_t>(i);
     }
 
+    uint32_t prompt_base_pos() const override { return mk_guard_.injected_prefix_end(); }
+
     void check_prompt(const std::vector<uint32_t> & prompt) const override {
         if (prompt.empty()) {
             throw std::runtime_error("gemma4: empty prompt");
         }
-        if (prompt.size() + 1 >= context_) {
+        if (static_cast<uint64_t>(prompt_base_pos()) + prompt.size() + 1 >= context_) {
             throw std::runtime_error("gemma4: prompt exceeds context capacity");
         }
     }
     void read_prompt(const std::vector<uint32_t> & prompt) override {
+#if TQLLM_ENABLE_MONGRELKV
+        if (mk_guard_.active()) {
+            const uint32_t base_pos = mk_guard_.injected_prefix_end();
+            cached_.clear();
+            // Chunked suffix prefill: skipped SWA donors enforce k_min_pos = swa_skip_hi_ inside
+            // attention_swa so every suffix token attends strictly to [max(swa_start, swa_skip_hi_), q_pos].
+            run_chunks(prompt.data(), static_cast<int>(prompt.size()), base_pos, true);
+            first_ok_ = true;
+            return;
+        }
+#endif
         const uint32_t keep = prefix_reuse(0, prompt);
         cached_.resize(keep);
         run_chunks(prompt.data() + keep, static_cast<int>(prompt.size() - keep), keep, true);
@@ -999,7 +1233,12 @@ struct Gemma4Engine final : OneTokenEngine {
         out = graph_runner_.stats();
         return true;
     }
-    bool set_step_graphs(bool on) override { graph_runner_.set_disabled(!on); return true; }
+    bool set_step_graphs(bool on) override {
+        ck(cudaStreamSynchronize(stream_));
+        graphs_disabled_by_mk_ = false;
+        graph_runner_.set_disabled(!on);
+        return true;
+    }
     void synchronize() override { ck(cudaStreamSynchronize(stream_)); }
     uint32_t layers() const override { return hp_.n_layer; }
     uint32_t hidden() const override { return hp_.n_embd; }

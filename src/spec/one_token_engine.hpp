@@ -27,7 +27,7 @@ struct OneTokenEngine : Engine {
         const auto t0 = Clock::now();
         read_prompt(prompt);
         Gen g;
-        g.count = count; g.pos = uint32_t(prompt.size());
+        g.count = count; g.pos = prompt_base_pos() + uint32_t(prompt.size());
         g.tok = checked_pick({});
         g.done = count == 0;
         g.t1 = Clock::now();
@@ -64,6 +64,7 @@ struct OneTokenEngine : Engine {
     const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
 
 protected:
+    virtual uint32_t prompt_base_pos() const { return 0; }
     virtual void check_prompt(const std::vector<uint32_t> & prompt) const = 0;  // throws when the engine cannot take it
     virtual void read_prompt(const std::vector<uint32_t> & prompt) = 0;  // afterwards the logits are those of its last token
     virtual void run_token(uint32_t token, uint32_t pos) = 0;            // and here those of this token

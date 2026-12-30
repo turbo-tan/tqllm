@@ -36,6 +36,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQFN_MTP_SLOTS` | 256 | MTP expert slots (every expert when the trunk keeps every expert; 64 on small cards) |  |
 | `TQFN_PREFILL_INT8` | 0 | 1 / 2: int8 activations for the layer-major expert GEMMs (per-32 / per-token scales) |  |
 | `TQFN_PRESENCE_LASTN` | 64 | N: Flash-Next presence_penalty window, the last N output tokens (0 = the whole output, as OpenAI / vLLM) |  |
+| `TQLLM_MONGREL_KV_HMAC_KEY` | - | HMAC-SHA256 shared secret for verifying MongrelKV page manifests (mutually exclusive with --mongrel-kv-hmac-key-file; requires --enable-mongrel-kv-dir or --allow-mongrel-kv-inline) |  |
 
 ## Debug
 
