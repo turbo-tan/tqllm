@@ -276,7 +276,17 @@ __device__ __forceinline__ void v2_expert_dot_warp(
         v2_expert_dot_warp_impl<FixedCode, MaxCols>(
             code, w_base, rows, cols_dim, act, x_tok, row0, b0, b1, lane, acc_lo, acc_hi);
     };
-    if (!v2_dispatch_hot_code(code, run)) run.template operator()<-1>();
+    if (v2_dispatch_hot_code(code, run)) return;
+    // Also specialize low-bit routed-expert codes outside the K-loop without duplicating
+    // grouped-prefill kernels.
+    switch (code) {
+        case kFitqCodeFq1p75: run.template operator()<kFitqCodeFq1p75>(); return;
+        case kFitqCodeFq1p5:  run.template operator()<kFitqCodeFq1p5>();  return;
+        case kFitqCodeFq1p25: run.template operator()<kFitqCodeFq1p25>(); return;
+        case kFitqCodeFq1:    run.template operator()<kFitqCodeFq1>();    return;
+        case kFitqCodeFq0p75: run.template operator()<kFitqCodeFq0p75>(); return;
+        default:              run.template operator()<-1>();              return;
+    }
 }
 
 __device__ __forceinline__ void v2_store_expert_decode_vec4(
