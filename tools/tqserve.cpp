@@ -1666,8 +1666,8 @@ int main(int argc, char ** argv) {
                                                                               effort, renderer ? &renderer : nullptr, &default_kwargs);
                         return prefix.text.empty()
                                    ? std::vector<uint32_t>{}
-                                   : tokenizer.encode(prefix.text, tqllm::Tokenizer::Specials::all, nullptr,
-                                                      prefix.literal_ranges.empty() ? nullptr : &prefix.literal_ranges);
+                                   : tqserve::encode_prompt_cached(tokenizer, prefix.text,
+                                                                   prefix.literal_ranges.empty() ? nullptr : &prefix.literal_ranges);
                     });
                     return true;
                 };
