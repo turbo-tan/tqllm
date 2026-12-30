@@ -669,6 +669,8 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
         PersistentAlloc keep;
 
         const size_t row_bf16 = size_t(cp.attention_kvheads) * size_t(cp.attention_dim) * sizeof(__nv_bfloat16);
+        std::vector<std::vector<float>> idx_raw_keep;
+        idx_raw_keep.reserve(contract.n_qsa);
         for (const auto & sl : plan.layers) {
             if (sl.layer_type != 2u) continue;  // QSA
             AttentionState & a = m.att[sl.layer_id];
@@ -684,7 +686,8 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
             a.len = p;
 
             if (sl.has_indexer && cp.has_tensor("blk." + std::to_string(sl.layer_id) + ".indexer.k_proj.weight")) {
-                std::vector<float> raw_host(size_t(p) * size_t(kQsaDim), 0.0f);
+                idx_raw_keep.emplace_back(size_t(p) * size_t(kQsaDim), 0.0f);
+                auto & raw_host = idx_raw_keep.back();
                 const uint32_t take = std::min<uint32_t>(sl.idx_ring_len, uint32_t(p));
                 const size_t start_row = size_t(p) - size_t(take);
                 if (take > 0 && sl.idx_ring_linearized.size() >= size_t(take) * size_t(kQsaDim)) {
@@ -693,10 +696,15 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
                                 size_t(take) * size_t(kQsaDim) * sizeof(float));
                 }
                 const float * pooled_ptr = sl.idx_pooled.empty() ? nullptr : sl.idx_pooled.data();
+                const auto qsa_args = tqllm::mhsp_qsa_import_args(
+                    pooled_ptr != nullptr, sl.idx_n_pooled, p, kQsaRatio);
                 a.qsa = std::make_unique<tqllm_cuda::QsaIndexer>(
                     capn, kQsaRatio, kQsaTop, kQsaHeads, kQsaDim,
                     std::min(cp.rotary, kQsaDim), cp.theta, float(cp.epsilon));
-                a.qsa->keys().import_cells(p, 0, raw_host.data(), pooled_ptr, nullptr, st);
+                a.qsa->keys().import_cells(
+                    p, qsa_args.normalized_blocks, raw_host.data(),
+                    qsa_args.pass_pooled ? pooled_ptr : nullptr,
+                    qsa_args.pass_normalized ? pooled_ptr : nullptr, st);
             }
         }
 

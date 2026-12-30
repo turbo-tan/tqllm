@@ -494,7 +494,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     const size_t reserve = tqllm::flashnext::reply_reserve_rows(count, tqllm::flashnext::kv_grow_reply_on() && cur_imgs.empty());
     const bool kv_host = kv_host_enabled(f_.cp.get());
     const size_t kv_keep = size_t(fn_kv_host_keep(*f_.cp)); const int kv_cards = tqllm::flashnext::kv_world(bool(f_.cp->run.split), f_.cp->run.small_card, f_.cp->run.ranges.size());
-    const bool need_mtp = f_.mtp_cache != nullptr && f_.drafts > 0 && !f_.cp->run.self_spec;
+    const bool need_mtp = tqllm::mhsp_prefill_uses_mtp(mk_active, f_.mtp_cache != nullptr, f_.drafts, f_.cp->run.self_spec);
     auto host_ram = [&](size_t rows, bool new_state) {  // this request's, on `rows` rows of state
         const uint64_t ring_left = 2 * (f_.tier_ring_half - std::min<uint64_t>(f_.tier_ring_half, DecodeModel::stage().ring_half_bytes()));
         const bool host_pages = kv_host && tqllm::flashnext::kv_vmm_pages(
@@ -1657,7 +1657,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             S().d1_ = S().model_->mtp_batch(toks, res + size_t(q - b) * W, q + 1);
         }
     };
-    const bool dfl = tqllm::flashnext::request_uses_dflash(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_);
+    const bool dfl = tqllm::mhsp_prefill_uses_dflash(mk_active, tqllm::flashnext::request_uses_dflash(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_));
     // hold the first streamed token until post-prompt KV moves and bank refills finish so decode does not stall at token 1
     const bool hold_first = host_res || (!run.split && S().ledger_ && S().ledger_->borrowed_total() > 0);
     const bool late_first = split_first_token_late(run.head_only, host_res);

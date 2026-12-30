@@ -1655,6 +1655,92 @@ void test_pr_review_regressions() {
         CHECK(!dis_err.empty() && dis_err.find("mongrel_kv_disabled") != std::string::npos,
               "disk export without --allow-mongrel-kv-export must fail closed");
     }
+
+    // 8l. Qwen4 MHSP QSA indexer import mapping, prefill drafter gating, and sample fixture verification.
+    {
+        // Post-RMSNorm/post-RoPE MHSP pooled keys must map to normalized_, never pre-norm pooled_.
+        const auto qsa_ok = mhsp_qsa_import_args(true, 128u, 512, 4);
+        CHECK(qsa_ok.normalized_blocks == 128 && !qsa_ok.pass_pooled && qsa_ok.pass_normalized,
+              "MHSP QSA import must place pooled keys in normalized_ with normalized_blocks=128");
+        const auto qsa_empty = mhsp_qsa_import_args(false, 128u, 512, 4);
+        CHECK(qsa_empty.normalized_blocks == 0 && !qsa_empty.pass_pooled && !qsa_empty.pass_normalized,
+              "missing MHSP pooled keys must keep normalized_blocks=0");
+        const auto qsa_clamp = mhsp_qsa_import_args(true, 200u, 512, 4);
+        CHECK(qsa_clamp.normalized_blocks == 128 && !qsa_clamp.pass_pooled && qsa_clamp.pass_normalized,
+              "MHSP QSA import must clamp normalized_blocks to n_pos / pool_stride");
+
+        // MHSP suffix prefill must disable both MTP catch-up and DFlash2 capture/inject.
+        CHECK(!mhsp_prefill_uses_mtp(true, true, 4, false), "mk_active must disable MTP prefill catch-up");
+        CHECK(mhsp_prefill_uses_mtp(false, true, 4, false), "non-MHSP prefill must preserve MTP catch-up");
+        CHECK(!mhsp_prefill_uses_mtp(false, true, 4, true), "self_spec must keep MTP prefill disabled");
+        CHECK(!mhsp_prefill_uses_dflash(true, true), "mk_active must disable DFlash2 prefill capture/inject");
+        CHECK(mhsp_prefill_uses_dflash(false, true), "non-MHSP prefill must preserve DFlash2 capture/inject");
+        CHECK(!mhsp_prefill_uses_dflash(false, false), "non-MHSP non-DFlash request must stay false");
+
+        // Verify tracked Qwen4 sample prompt and manifest stay in sync.
+        const fs::path sample_dir = fs::path(__FILE__).parent_path().parent_path() / "tools" / "mongrelkv";
+        const fs::path manifest_path = sample_dir / "qwen4_sample.json";
+        const fs::path prompt_path = sample_dir / "qwen4_sample_prompt.txt";
+        if (fs::exists(manifest_path) && fs::exists(prompt_path)) {
+            const Json mf = parse_json(read_text(manifest_path));
+            const auto pbytes = read_bytes(prompt_path);
+            const auto * pnode = mf.get("prompt");
+            CHECK(pnode && pnode->kind == Json::Object, "qwen4_sample.json missing prompt object");
+            if (pnode && pnode->kind == Json::Object) {
+                const auto * psha = pnode->get("sha256");
+                const auto * psize = pnode->get("bytes");
+                CHECK(psha && psha->kind == Json::String &&
+                          psha->str == mongrelkv_sha256_hex(pbytes.data(), pbytes.size()),
+                      "qwen4_sample_prompt.txt sha256 mismatch with qwen4_sample.json");
+                CHECK(psize && psize->kind == Json::Number &&
+                          static_cast<size_t>(psize->num) == pbytes.size(),
+                      "qwen4_sample_prompt.txt byte length mismatch with qwen4_sample.json");
+            }
+            // Optional end-to-end host parser/planner check when a real Qwen4 .mhsp file is supplied.
+            if (const char * mhsp_env = std::getenv("TQLLM_QWEN4_SAMPLE_MHSP"); mhsp_env && *mhsp_env) {
+                const fs::path mhsp_path = fs::canonical(mhsp_env);
+                MongrelKvConfig cfg = MongrelKvConfig::disabled();
+                cfg.allowed_page_dirs.push_back(mhsp_path.parent_path().string());
+                MongrelKvLoadRequest lreq;
+                lreq.page_path = mhsp_path.filename().string();
+                MongrelKvVerifiedPage vp;
+                const auto lerr = load_and_verify_mongrel_kv(cfg, lreq, vp);
+                CHECK(lerr.ok() && vp.format == MongrelKvFormat::Mhsp && vp.n_tokens == 512u,
+                      "real Qwen4 sample MHSP load failed: %s", lerr.message.c_str());
+                if (lerr.ok()) {
+                    MhspTargetContract c;
+                    c.supports_mhsp = true;
+                    c.context_length = 8192u;
+                    c.vocab_size = 248320u;
+                    c.n_layers = 40u;
+                    c.n_qsa = 10u;
+                    c.n_gdn = 30u;
+                    c.qsa_kv_heads = 2u;
+                    c.qsa_head_dim = 256u;
+                    c.gdn_conv_dim = 8192u;
+                    c.gdn_conv_kernel = 4u;
+                    c.gdn_n_heads = 32u;
+                    c.gdn_head_dim = 128u;
+                    c.idx_head_dim = 128u;
+                    c.idx_pool_stride = 4u;
+                    c.ple_conv_k = 4u;
+                    c.ple_ngram = 3u;
+                    c.ple_dim = 8192u;
+                    c.layer_types.assign(40u, 1u);
+                    c.slot_indices.resize(40u);
+                    for (uint32_t l = 0; l < 40u; ++l) {
+                        c.slot_indices[l] = l;
+                        if ((l % 4u) == 3u) c.layer_types[l] = 2u;
+                    }
+                    MhspHydrationPlan plan;
+                    const auto perr = plan_mhsp_hydration(vp, c, plan);
+                    CHECK(perr.ok() && plan.n_pos == 512u && plan.layers.size() == 40u &&
+                              plan.has_ple && plan.ple_index == 1u && plan.tok_hist.size() == 512u,
+                          "real Qwen4 sample MHSP hydration plan failed: %s", perr.message.c_str());
+                }
+            }
+        }
+    }
 }
 
 }  // namespace

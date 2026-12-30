@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "description": "Public 512-token MHSP v2 sample page exported from stock Qwen/Qwen4-35B-A3B for verifying tqLLM Qwen4 MongrelKV hydration.",
+  "model": {
+    "name": "Qwen/Qwen4-35B-A3B",
+    "weights": "stock base weights (no LoRA adapter)",
+    "source_quant": "Q4_K_M",
+    "architecture": "qwen4exp",
+    "n_layers": 40,
+    "n_qsa": 10,
+    "n_gdn": 30,
+    "hidden_size": 2048,
+    "hc_mult": 4,
+    "qsa_kv_heads": 2,
+    "qsa_head_dim": 256,
+    "idx_head_dim": 128,
+    "idx_pool_stride": 4,
+    "gdn_nk": 16,
+    "gdn_nv": 32,
+    "gdn_dk": 128,
+    "gdn_dv": 128,
+    "gdn_dconv": 4,
+    "ple_index": 1,
+    "ple_conv_k": 4,
+    "ple_ngram": 3,
+    "vocab_size": 248320,
+    "add_bos_token": false
+  },
+  "prompt": {
+    "file": "qwen4_sample_prompt.txt",
+    "bytes": 2374,
+    "sha256": "dcd5f85d51279abab39c9066df9e2629eac3b173505c4c165e8efa5f68c4bad2",
+    "n_tokens": 512,
+    "prefix_token_le32_sha256": "29f620d23d26a46683290fc0ee0b598352fd11be6559130509d1b64d2a933ba7",
+    "chat_framing": "qwen4 native template, reasoning_effort=off (enable_thinking=false)"
+  },
+  "page": {
+    "filename": "qwen4_35b_a3b_sample_v2_int8.mhsp",
+    "format": "mhsp",
+    "version": 2,
+    "quant_preset": "mhsp_v2_int8",
+    "kv_type": "Q8_0",
+    "rec_quant": "Int8Group32",
+    "has_mtp": false,
+    "expected_bytes_approx": 26537000,
+    "download_url": "https://github.com/visorcraft/MongrelKV/releases/download/v1.0.0/qwen4_35b_a3b_sample_v2_int8.mhsp",
+    "bytes": 26544996,
+    "sha256": "4742fe0d55746ffb327b7be4c23fa73197d19510f69a6784610eb9e0eb62d2bb"
+  },
+  "checks": [
+    {
+      "id": "needle_codename",
+      "location": "section_1_early",
+      "user_message": "What is the internal release codename of the Helios Archive Service? Reply with the codename only.",
+      "completions_suffix": "<|im_start|>user\nWhat is the internal release codename of the Helios Archive Service? Reply with the codename only.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+      "expected_substring": "KESTREL-742"
+    },
+    {
+      "id": "needle_tcp_port",
+      "location": "section_3_middle",
+      "user_message": "Which TCP port does the Helios Archive Service replication control plane listen on? Reply with the port number only.",
+      "completions_suffix": "<|im_start|>user\nWhich TCP port does the Helios Archive Service replication control plane listen on? Reply with the port number only.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+      "expected_substring": "41927"
+    },
+    {
+      "id": "needle_checksum_seed",
+      "location": "section_5_late",
+      "user_message": "What hexadecimal checksum seed does the Helios Archive Service use for cold-tier verification? Reply with the hex value only.",
+      "completions_suffix": "<|im_start|>user\nWhat hexadecimal checksum seed does the Helios Archive Service use for cold-tier verification? Reply with the hex value only.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+      "expected_substring": "0x9D4E2B17"
+    }
+  ]
+}
