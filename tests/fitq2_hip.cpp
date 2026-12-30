@@ -152,6 +152,19 @@ std::vector<char> make_v2_payload(uint8_t code, int rows, int cols, bool rot_out
     return raw;
 }
 
+std::vector<char> pack_padded_bank(const std::vector<std::vector<char>> & raws, size_t slot_bytes) {
+    std::vector<char> buf(raws.size() * slot_bytes, 0);
+    for (size_t e = 0; e < raws.size(); ++e) {
+        char * dst = buf.data() + e * slot_bytes;
+        std::memcpy(dst, raws[e].data(), raws[e].size());
+        FitqMat h{};
+        std::memcpy(&h, dst, sizeof h);
+        h.slot_bytes = uint32_t(slot_bytes);
+        std::memcpy(dst, &h, sizeof h);
+    }
+    return buf;
+}
+
 std::vector<float> make_inputs(int cols, int tokens, uint32_t seed) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
@@ -528,20 +541,8 @@ void test_routed_experts_mixed_codes() {
         layouts_u[e] = fitq2_pack_layout(kUpCodes[e], ro);
         max_sb = std::max(max_sb, std::max(raws_g[e].size(), raws_u[e].size()));
     }
-    auto pack_bank = [&](const std::vector<std::vector<char>> & raws) {
-        std::vector<char> buf(size_t(E) * max_sb, 0);
-        for (int e = 0; e < E; ++e) {
-            char * dst = buf.data() + size_t(e) * max_sb;
-            std::memcpy(dst, raws[e].data(), raws[e].size());
-            FitqMat h{};
-            std::memcpy(&h, dst, sizeof h);
-            h.slot_bytes = uint32_t(max_sb);
-            std::memcpy(dst, &h, sizeof h);
-        }
-        return buf;
-    };
-    const auto bank_g_host = pack_bank(raws_g);
-    const auto bank_u_host = pack_bank(raws_u);
+    const auto bank_g_host = pack_padded_bank(raws_g, max_sb);
+    const auto bank_u_host = pack_padded_bank(raws_u, max_sb);
     DevBuf<char> d_bg{bank_g_host.size()}, d_bu{bank_u_host.size()};
     d_bg.put(bank_g_host); d_bu.put(bank_u_host);
     Mat mg{d_bg.p, GGML_FITQ2_EXPS, E * rows, cols, nullptr, fmt, nullptr, uint32_t(max_sb), layouts_g.data()};
@@ -569,12 +570,14 @@ void test_routed_experts_mixed_codes() {
         A8Act shared = fmt->a8_act_view(d_act_buf.p, cols, n_tok);
         fmt->act_a8(m_in, d_x.p, n_tok, cols, shared, nullptr);
 
-        DevBuf<float> d_yg_flat{size_t(total) * size_t(rows)}, d_yu_flat{size_t(total) * size_t(rows)};
-        DevBuf<float> d_yg_ded{size_t(total) * size_t(rows)}, d_yu_ded{size_t(total) * size_t(rows)};
-        ck(cudaMemset(d_yg_flat.p, 0, size_t(total) * size_t(rows) * sizeof(float)));
-        ck(cudaMemset(d_yu_flat.p, 0, size_t(total) * size_t(rows) * sizeof(float)));
-        ck(cudaMemset(d_yg_ded.p, 0, size_t(total) * size_t(rows) * sizeof(float)));
-        ck(cudaMemset(d_yu_ded.p, 0, size_t(total) * size_t(rows) * sizeof(float)));
+        constexpr float kSentinelF = -13.75f;
+        const __nv_bfloat16 kSentinelB = __float2bfloat16_rn(kSentinelF);
+        const std::vector<float> init_f(size_t(total) * size_t(rows), kSentinelF);
+        const std::vector<__nv_bfloat16> init_b(size_t(total) * size_t(rows), kSentinelB);
+        DevBuf<float> d_yg_flat{init_f.size()}, d_yu_flat{init_f.size()};
+        DevBuf<float> d_yg_ded{init_f.size()}, d_yu_ded{init_f.size()};
+        d_yg_flat.put(init_f); d_yu_flat.put(init_f);
+        d_yg_ded.put(init_f);  d_yu_ded.put(init_f);
 
         A8ExpertRoutes r_flat{};
         r_flat.slots = d_slots.p; r_flat.tokens = n_tok; r_flat.topk = topk;
@@ -582,30 +585,29 @@ void test_routed_experts_mixed_codes() {
         r_ded.dedup = d_dmap.p; r_ded.dedup_groups = total;
         const size_t ex_bytes = fmt->expert_a8_extra_bytes(rows, cols, r_flat, true);
         DevBuf<char> d_ex{ex_bytes};
+        if (ex_bytes) ck(cudaMemset(d_ex.p, 0xFF, ex_bytes));
         fmt->expert_gateup_a8(mg, mu, rows, nullptr, r_flat, {d_yg_flat.p}, {d_yu_flat.p}, false, nullptr, nullptr, shared, d_ex.p);
-        ck(cudaMemset(d_ex.p, 0xFF, ex_bytes));
+        if (ex_bytes) ck(cudaMemset(d_ex.p, 0xFF, ex_bytes));
         fmt->expert_gateup_a8(mg, mu, rows, nullptr, r_ded,  {d_yg_ded.p},  {d_yu_ded.p},  false, nullptr, nullptr, shared, d_ex.p);
         // Also test non-shared dedup (!shared -> idx_off = 2 + kDedupCols)
-        DevBuf<float> d_yg_nosh{size_t(total) * size_t(rows)}, d_yu_nosh{size_t(total) * size_t(rows)};
-        ck(cudaMemset(d_yg_nosh.p, 0, size_t(total) * size_t(rows) * sizeof(float)));
-        ck(cudaMemset(d_yu_nosh.p, 0, size_t(total) * size_t(rows) * sizeof(float)));
-        ck(cudaMemset(d_ex.p, 0xFF, ex_bytes));
+        DevBuf<float> d_yg_nosh{init_f.size()}, d_yu_nosh{init_f.size()};
+        d_yg_nosh.put(init_f); d_yu_nosh.put(init_f);
+        if (ex_bytes) ck(cudaMemset(d_ex.p, 0xFF, ex_bytes));
         fmt->expert_gateup_a8(mg, mu, rows, d_x.p, r_ded, {d_yg_nosh.p}, {d_yu_nosh.p}, false, nullptr, nullptr, {}, d_ex.p);
         // Also verify fused splits==1 flat decode with bf16=true and extra_workspace=nullptr matches F32 rounded to BF16
-        DevBuf<__nv_bfloat16> d_yg_bf16{size_t(total) * size_t(rows)}, d_yu_bf16{size_t(total) * size_t(rows)};
-        ck(cudaMemset(d_yg_bf16.p, 0, size_t(total) * size_t(rows) * sizeof(__nv_bfloat16)));
-        ck(cudaMemset(d_yu_bf16.p, 0, size_t(total) * size_t(rows) * sizeof(__nv_bfloat16)));
+        DevBuf<__nv_bfloat16> d_yg_bf16{init_b.size()}, d_yu_bf16{init_b.size()};
+        d_yg_bf16.put(init_b); d_yu_bf16.put(init_b);
         fmt->expert_gateup_a8(mg, mu, rows, nullptr, r_flat, {d_yg_bf16.p}, {d_yu_bf16.p}, true, nullptr, nullptr, shared, nullptr);
         ck(cudaDeviceSynchronize());
 
-        const auto yg_f = d_yg_flat.get(size_t(total) * size_t(rows));
-        const auto yu_f = d_yu_flat.get(size_t(total) * size_t(rows));
-        const auto yg_d = d_yg_ded.get(size_t(total) * size_t(rows));
-        const auto yu_d = d_yu_ded.get(size_t(total) * size_t(rows));
-        const auto yg_ns = d_yg_nosh.get(size_t(total) * size_t(rows));
-        const auto yu_ns = d_yu_nosh.get(size_t(total) * size_t(rows));
-        const auto yg_b = d_yg_bf16.get(size_t(total) * size_t(rows));
-        const auto yu_b = d_yu_bf16.get(size_t(total) * size_t(rows));
+        const auto yg_f = d_yg_flat.get(init_f.size());
+        const auto yu_f = d_yu_flat.get(init_f.size());
+        const auto yg_d = d_yg_ded.get(init_f.size());
+        const auto yu_d = d_yu_ded.get(init_f.size());
+        const auto yg_ns = d_yg_nosh.get(init_f.size());
+        const auto yu_ns = d_yu_nosh.get(init_f.size());
+        const auto yg_b = d_yg_bf16.get(init_b.size());
+        const auto yu_b = d_yu_bf16.get(init_b.size());
         CHK(std::memcmp(yg_f.data(), yg_d.data(), yg_f.size() * sizeof(float)) == 0);
         CHK(std::memcmp(yu_f.data(), yu_d.data(), yu_f.size() * sizeof(float)) == 0);
         CHK(std::memcmp(yg_f.data(), yg_ns.data(), yg_f.size() * sizeof(float)) == 0);
@@ -617,7 +619,16 @@ void test_routed_experts_mixed_codes() {
 
         for (int a = 0; a < total; ++a) {
             const int sl = slots[size_t(a)];
-            if (sl < 0) continue;
+            if (sl < 0) {
+                for (int r = 0; r < rows; ++r) {
+                    const size_t idx = size_t(a * rows + r);
+                    CHK(std::memcmp(&yg_f[idx], &kSentinelF, 4) == 0);
+                    CHK(std::memcmp(&yu_f[idx], &kSentinelF, 4) == 0);
+                    CHK(std::memcmp(&yg_b[idx], &kSentinelB, 2) == 0);
+                    CHK(std::memcmp(&yu_b[idx], &kSentinelB, 2) == 0);
+                }
+                continue;
+            }
             std::vector<float> ref_g(rows), ref_u(rows);
             const float * xp = x.data() + size_t(a / topk) * size_t(cols);
             fitq2_a8_block128_matvec(raws_g[size_t(sl)], xp, ref_g.data(), rows, cols);
@@ -847,26 +858,30 @@ void test_async_alloc_interleave_and_capture() {
 }
 
 void test_splits_and_half_interfaces() {
-    // Exercise uneven splits=2 (cols=1408, nb=11) & splits=4 (cols=4096) on routed experts (flat == dedup with
-    // poisoned extra_ws!), expert_matvec, expert_gemm (both per_assignment modes), and dense F16 matvec/matvec_f32.
+    // Exercise uneven splits=2 (cols=1408, nb=11) & splits=4 (cols=4096) across hot + low-bit specialized
+    // routed-expert codes (fq3p5, fq1p75, fq1p5, fq1p25, fq1, fq0p75): flat == dedup with poisoned extra_ws
+    // and sentinel-poisoned outputs (slot == -1 untouched), expert_matvec, expert_gemm, and dense F16 matvec.
     const WeightFormat * efmt = weight_format(GGML_FITQ2_EXPS);
     const WeightFormat * dfmt = weight_format(GGML_FITQ2_FQ3P5);
     CHK(efmt != nullptr && dfmt != nullptr);
 
     OwnedPool pool;
+    static constexpr uint8_t kSplitCodes[6] = {
+        kFitqCodeFq3p5, kFitqCodeFq1p75, kFitqCodeFq1p5, kFitqCodeFq1p25, kFitqCodeFq1, kFitqCodeFq0p75,
+    };
+    const __nv_bfloat16 kSentinel = __float2bfloat16_rn(-13.75f);
     for (int cols : {1408, 4096}) {
-        const int E = 3, rows = 256, topk = 2, n_tok = 4, total = n_tok * topk;
+        const int E = 6, rows = 256, topk = 2, n_tok = 7, total = n_tok * topk;
         const int expect_splits = (cols == 4096) ? 4 : 2;
         CHK(v2_decode_splits(rows, cols, total, 1) == expect_splits);
         std::vector<uint8_t> signs(size_t(cols / 8), 0x5Au);
         std::vector<std::vector<char>> raws(E);
         size_t sb = 0;
         for (int e = 0; e < E; ++e) {
-            raws[e] = make_v2_payload(kFitqCodeFq3p5, rows, cols, true, true, 15000u + uint32_t(cols + e), &signs);
+            raws[e] = make_v2_payload(kSplitCodes[e], rows, cols, (e % 2) == 0, true, 15000u + uint32_t(cols + e), &signs);
             sb = std::max(sb, raws[e].size());
         }
-        std::vector<char> bank(size_t(E) * sb, 0);
-        for (int e = 0; e < E; ++e) std::memcpy(bank.data() + size_t(e) * sb, raws[e].data(), raws[e].size());
+        const auto bank = pack_padded_bank(raws, sb);
         DevBuf<char> d_bank{bank.size()};
         d_bank.put(bank);
         Mat mb{d_bank.p, GGML_FITQ2_EXPS, E * rows, cols, nullptr, efmt, nullptr, uint32_t(sb)};
@@ -875,16 +890,18 @@ void test_splits_and_half_interfaces() {
         std::vector<__half> xh(xf.size());
         std::vector<float> xhq(xf.size());
         for (size_t i = 0; i < xf.size(); ++i) { xh[i] = __float2half_rn(xf[i]); xhq[i] = __half2float(xh[i]); }
-        const std::vector<int> slots = {0, 1, 0, 2, 1, 0, 2, 1};
-        const std::vector<int> sof = {0, 1, 2};
+        // Exercise cols >= 2 dedup across all 5 low-bit codes (incl. a 3-col group on slot 4 / fq1) + negative sentinel.
+        const std::vector<int> slots = {0, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 4, 0, -1};
+        const std::vector<int> sof = {0, 1, 2, 3, 4, 5};
         DevBuf<__half> d_xh{xh.size()};
         DevBuf<int> d_sl{slots.size()}, d_sof{sof.size()}, d_slo{slots.size()};
         DevBuf<int> d_dmap{size_t(total) * size_t(tqllm_cuda::kDedupStride)};
         d_xh.put(xh); d_sl.put(slots); d_sof.put(sof);
         tqllm_cuda::moe_dedup_maps(d_sl.p, d_sof.p, total, topk, d_slo.p, d_dmap.p, nullptr, total, nullptr);
 
-        DevBuf<__nv_bfloat16> d_y_flat{size_t(total) * size_t(rows)}, d_y_ded{size_t(total) * size_t(rows)};
-        DevBuf<__nv_bfloat16> d_y_mv{size_t(total) * size_t(rows)};
+        const std::vector<__nv_bfloat16> init_y(size_t(total) * size_t(rows), kSentinel);
+        DevBuf<__nv_bfloat16> d_y_flat{init_y.size()}, d_y_ded{init_y.size()}, d_y_mv{init_y.size()};
+        d_y_flat.put(init_y); d_y_ded.put(init_y); d_y_mv.put(init_y);
         DevBuf<float> d_xf{xf.size()};
         d_xf.put(xf);
         const Mat m_in = efmt->load_a8_input(raws[0], cols, pool.uploader(), nullptr);
@@ -896,6 +913,7 @@ void test_splits_and_half_interfaces() {
         A8ExpertRoutes rd = rf; rd.dedup = d_dmap.p; rd.dedup_groups = total;
         const size_t ex_bytes = efmt->expert_a8_extra_bytes(rows, cols, rf, false);
         DevBuf<char> d_ex{ex_bytes};
+        ck(cudaMemset(d_ex.p, 0xFF, ex_bytes));
         efmt->expert_gateup_a8(mb, {}, rows, nullptr, rf, {d_y_flat.p}, {}, true, nullptr, nullptr, shared, d_ex.p);
         // Poison extra_ws between calls so dedup cannot pass by reading stale flat accumulators.
         ck(cudaMemset(d_ex.p, 0xFF, ex_bytes));
@@ -903,14 +921,24 @@ void test_splits_and_half_interfaces() {
         efmt->expert_matvec(mb, d_xh.p, d_y_mv.p, rows, d_sl.p, n_tok, topk, false, nullptr);
         ck(cudaDeviceSynchronize());
 
-        const auto yf = d_y_flat.get(size_t(total) * size_t(rows));
-        const auto yd = d_y_ded.get(size_t(total) * size_t(rows));
-        const auto ymv = d_y_mv.get(size_t(total) * size_t(rows));
+        const auto yf = d_y_flat.get(init_y.size());
+        const auto yd = d_y_ded.get(init_y.size());
+        const auto ymv = d_y_mv.get(init_y.size());
         CHK(std::memcmp(yf.data(), yd.data(), yf.size() * 2) == 0);
         for (int a = 0; a < total; ++a) {
+            const int sl = slots[size_t(a)];
+            if (sl < 0) {
+                for (int r = 0; r < rows; ++r) {
+                    const size_t idx = size_t(a * rows + r);
+                    CHK(std::memcmp(&yf[idx], &kSentinel, 2) == 0);
+                    CHK(std::memcmp(&yd[idx], &kSentinel, 2) == 0);
+                    CHK(std::memcmp(&ymv[idx], &kSentinel, 2) == 0);
+                }
+                continue;
+            }
             std::vector<float> ref_f(rows), ref_h(rows);
-            fitq2_a8_block128_matvec(raws[size_t(slots[size_t(a)])], xf.data() + size_t(a / topk) * size_t(cols), ref_f.data(), rows, cols);
-            fitq2_a8_block128_matvec(raws[size_t(slots[size_t(a)])], xhq.data() + size_t(a / topk) * size_t(cols), ref_h.data(), rows, cols);
+            fitq2_a8_block128_matvec(raws[size_t(sl)], xf.data() + size_t(a / topk) * size_t(cols), ref_f.data(), rows, cols);
+            fitq2_a8_block128_matvec(raws[size_t(sl)], xhq.data() + size_t(a / topk) * size_t(cols), ref_h.data(), rows, cols);
             for (int r = 0; r < rows; ++r) {
                 const float gd = __bfloat162float(yd[size_t(a * rows + r)]);
                 const float rfd = __bfloat162float(__float2bfloat16_rn(ref_f[size_t(r)]));
@@ -923,9 +951,9 @@ void test_splits_and_half_interfaces() {
 
         // Exercise WeightFormat::expert_gemm (both per_assignment=false and per_assignment=true with topk > 1)
         if (cols == 1408) {
-            const std::vector<int> h_cnt = {3, 3, 2};
+            const std::vector<int> h_cnt = {2, 2, 2, 2, 3, 2};
             const int cap = 3;
-            const std::vector<int> h_asg = {0, 2, 5, 1, 4, 7, 3, 6, -1};
+            const std::vector<int> h_asg = {0, 12, -1, 1, 6, -1, 2, 7, -1, 3, 8, -1, 4, 9, 11, 5, 10, -1};
             DevBuf<int> d_cnt{h_cnt.size()}, d_asg{h_asg.size()};
             d_cnt.put(h_cnt); d_asg.put(h_asg);
             for (bool per_assign : {false, true}) {
@@ -936,6 +964,7 @@ void test_splits_and_half_interfaces() {
                 DevBuf<__half> d_xgh{xgh.size()};
                 d_xgh.put(xgh);
                 DevBuf<__nv_bfloat16> d_yg{size_t(total) * size_t(rows)};
+                d_yg.put(init_y);
                 CHK(efmt->expert_gemm(mb, d_xgh.p, d_yg.p, rows, d_cnt.p, d_asg.p, cap, E, topk, per_assign, nullptr));
                 ck(cudaDeviceSynchronize());
                 const auto yg = d_yg.get(size_t(total) * size_t(rows));
@@ -950,6 +979,11 @@ void test_splits_and_half_interfaces() {
                             const float rfv = __bfloat162float(__float2bfloat16_rn(ref[size_t(r)]));
                             CHK(std::isfinite(g) && std::fabs(g - rfv) <= std::max(1e-2f, std::fabs(rfv) * 2e-2f));
                         }
+                    }
+                }
+                for (int a = 0; a < total; ++a) {
+                    if (slots[size_t(a)] < 0) {
+                        CHK(std::memcmp(&yg[size_t(a * rows)], init_y.data(), size_t(rows) * sizeof(kSentinel)) == 0);
                     }
                 }
             }
