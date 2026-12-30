@@ -175,6 +175,12 @@ struct NemoChonkRankMemory {
     uint32_t pad = 0;
 };
 
+// The `mma` of a split's shared plan: one card without the tensor-core kernels stores its 64-column IQ4_NL rows at twice the size,
+// so the plan counts the larger size unless every card has them (can_requant is has_mma_m16n8 of the rank).
+inline bool nemochonk_split_mma(const std::vector<NemoChonkRankMemory> & ranks) noexcept {
+    return !ranks.empty() && std::all_of(ranks.begin(), ranks.end(), [](const auto & r) { return r.can_requant != 0; });
+}
+
 // One format for all ranks of a split, from the same facts on every rank: "auto" on each GPU's own free memory could
 // give the layers of one model two formats. A format is native only when every GPU has it. `need`: the weights unquantized.
 inline NemoChonkDenseQuant nemochonk_resolve_split_dense_quant(const std::string & mode, const std::vector<NemoChonkRankMemory> & ranks,

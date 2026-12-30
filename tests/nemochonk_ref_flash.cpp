@@ -837,6 +837,10 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
         };
         CHECK(iq4_bytes(8256u, 256u, true) == 1188864u);
         CHECK(iq4_bytes(8256u, 256u, false) == 2u * 1188864u);
+        // A split over cards of both kinds counts the larger size on every rank.
+        CHECK(nemochonk_split_mma({{0, 0, 0, 1}, {0, 0, 0, 1}}));
+        CHECK(!nemochonk_split_mma({{0, 0, 0, 1}, {0, 0, 0, 0}}));
+        CHECK(!nemochonk_split_mma({}));
         CHECK(iq4_bytes(8224u, 256u, true) == 256u * 257u * 36u);  // 32 more than a multiple of 64: 8-bit rows on every card
 
         std::vector<int32_t> m_ids;
