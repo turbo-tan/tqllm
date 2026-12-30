@@ -29,8 +29,11 @@ inline void run_dense_quant_plan_tests(CheckFn && check) {
     {
         // 60 GB of weights on GPUs with 40 and 24 GB free. Each GPU alone saw 2 x 40 (fits) or 2 x 24 (tight): two formats.
         constexpr uint64_t GB = 1000000000u;
-        const NemoChonkRankMemory big{40 * GB, 1, 1, 1, 1}, small{24 * GB, 1, 1, 1, 1},
-            old{24 * GB, 0, 0, 1, 1}, no_rq{24 * GB, 0, 0, 0, 0}, q8_nomma{30 * GB, 0, 0, 1, 0};
+        const NemoChonkRankMemory big{40 * GB, 1, 1, 1, 1, 1}, small{24 * GB, 1, 1, 1, 1, 1},
+            old{24 * GB, 0, 0, 1, 1, 1}, no_rq{24 * GB, 0, 0, 0, 0, 0},
+            q8_nomma{30 * GB, 0, 0, 1, 0, 0}, fp8_nomma{30 * GB, 1, 0, 1, 0, 1},
+            fp8_soft{30 * GB, 0, 0, 1, 0, 1}, fp8_bad{30 * GB, 1, 0, 1, 0, 0};
+        check(NemoChonkRankMemory{}.can_fp8 == 1u, "NemoChonkRankMemory: can_fp8 defaults to 1 like can_requant/has_mma");
         check(nemochonk_resolve_split_dense_quant("auto", {big, big}, 60 * GB) !=
                   nemochonk_resolve_split_dense_quant("auto", {small, small}, 60 * GB),
               "split dense quant: the two GPUs' own views differ");
@@ -65,8 +68,19 @@ inline void run_dense_quant_plan_tests(CheckFn && check) {
               !nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::Fp8, {big, q8_nomma}) &&
               !nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::NvFp4, {big, q8_nomma}) &&
               nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::Fp8, {big, old}) &&
+              nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::Fp8, {fp8_nomma, fp8_nomma}) &&
+              nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::Fp8, {old, fp8_nomma}) &&
+              nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::Fp8, {fp8_soft, fp8_nomma}) &&
+              !nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::Fp8, {big, fp8_bad}) &&
+              !nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::NvFp4, {fp8_nomma, fp8_nomma}) &&
               nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::NvFp4, {big, old}),
               "split_dense_quant_supported: hybrid rank capabilities fail closed identically on every rank");
+        check(nemochonk_resolve_split_dense_quant("auto", {fp8_nomma, fp8_nomma}, 90 * GB) == NemoChonkDenseQuant::Fp8 &&
+              nemochonk_resolve_split_dense_quant("auto", {old, fp8_nomma}, 90 * GB) == NemoChonkDenseQuant::Q8_0 &&
+              nemochonk_resolve_split_dense_quant("auto", {fp8_soft, fp8_nomma}, 90 * GB) == NemoChonkDenseQuant::Q8_0 &&
+              nemochonk_resolve_split_dense_quant("auto", {big, fp8_bad}, 90 * GB) == NemoChonkDenseQuant::Q8_0 &&
+              nemochonk_resolve_split_dense_quant("auto", {big, fp8_nomma}, 90 * GB) == NemoChonkDenseQuant::Fp8,
+              "split dense quant: non-MMA native MXFP8 ranks resolve auto to Fp8 when all ranks are MXFP8-native");
     }
     check(nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::FfnGateInp) &&
           nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::SsmAlpha) &&
@@ -141,6 +155,53 @@ inline void run_dense_quant_plan_tests(CheckFn && check) {
           p_q8_nomma.scratch_per_rank_bytes - p_q8_mma.scratch_per_rank_bytes == expected_q8_dq,
           "plan_vram: requantized Q8_0 budgets permanent dequant_half on non-MMA cards and omits it on MMA cards");
 
+    // Native MXFP8 on non-MMA cards omits permanent dequant_half and reserves only the activation FP8 scratch,
+    // while Blackwell (mma + mxfp8_native) adds exact cuBLASLt unpack/scale/workspace scratch and non-native
+    // non-MMA FP8 (no INT8 prefill) reserves permanent dequant_half.
+    const auto p_fp8_nomma = nemochonk_plan_vram(gd, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Fp8, 0, /*mma=*/false, /*mxfp8_native=*/false);
+    const auto p_fp8_nat_nomma = nemochonk_plan_vram(gd, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Fp8, 0, /*mma=*/false, /*mxfp8_native=*/true);
+    const auto p_fp8_nat_mma = nemochonk_plan_vram(gd, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Fp8, 0, /*mma=*/true, /*mxfp8_native=*/true);
+    const uint64_t exp_fp8_x = 1024u * 512u + (1024u * 512u) / 32u;
+    const uint64_t exp_fp8_mma_extra = 512u * 256u + (512u * 256u) / 32u + 8u * (512u + 1024u) + 524288u + (uint64_t(64) << 20);
+    check(p_fp8_nomma.scratch_per_rank_bytes - p_off.scratch_per_rank_bytes == expected_q8_dq &&
+          p_fp8_nat_nomma.scratch_per_rank_bytes - p_off.scratch_per_rank_bytes == exp_fp8_x &&
+          p_fp8_nat_mma.scratch_per_rank_bytes - p_fp8_nat_nomma.scratch_per_rank_bytes == exp_fp8_mma_extra,
+          "plan_vram: MXFP8 scratch omits dequant_half when mxfp8_native and matches exact CUDA/HIP scratch formulas");
+
+    // Stored GGML_MXFP8 dense weights behave identically across Blackwell, Ampere (i8 on/off), RDNA4, and RDNA3,
+    // and rows % 16 != 0 falls back to permanent dequant_half even when mxfp8_native is true.
+    GgufFile gd_mx = gd;
+    for (const char * nm : {"output.weight", "blk.0.attn_q.weight", "blk.0.ffn_up.weight",
+                            "blk.0.ffn_down.weight", "blk.1.attn_q.weight", "blk.1.ffn_latent_down.weight"}) {
+        auto & t = gd_mx.tensors.at(nm);
+        t.type = GGML_MXFP8;
+        t.bytes = t.ne[1] * (t.ne[0] + t.ne[0] / 32u);
+    }
+    const auto p_mx_st_rdna4 = nemochonk_plan_vram(gd_mx, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Off, 0, /*mma=*/false, /*mxfp8_native=*/true);
+    const auto p_mx_st_rdna3 = nemochonk_plan_vram(gd_mx, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Off, 0, /*mma=*/false, /*mxfp8_native=*/false);
+    const auto p_mx_st_bw = nemochonk_plan_vram(gd_mx, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Off, 0, /*mma=*/true, /*mxfp8_native=*/true);
+    const auto p_mx_st_amp_i8 = nemochonk_plan_vram(gd_mx, dcfg, 4096, false, true, 0, NemoChonkDenseQuant::Off, 0, /*mma=*/true, /*mxfp8_native=*/false);
+    const auto p_mx_st_amp_no = nemochonk_plan_vram(gd_mx, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Off, 0, /*mma=*/true, /*mxfp8_native=*/false);
+    check(p_mx_st_rdna4.non_expert_bytes == p_fp8_nat_nomma.non_expert_bytes &&
+          p_mx_st_rdna4.scratch_per_rank_bytes == p_fp8_nat_nomma.scratch_per_rank_bytes &&
+          p_mx_st_rdna3.scratch_per_rank_bytes == p_fp8_nomma.scratch_per_rank_bytes &&
+          p_mx_st_bw.scratch_per_rank_bytes == p_fp8_nat_mma.scratch_per_rank_bytes &&
+          p_mx_st_amp_no.scratch_per_rank_bytes - p_off.scratch_per_rank_bytes == expected_q8_dq &&
+          p_mx_st_amp_i8.scratch_per_rank_bytes > p_off.scratch_per_rank_bytes + (uint64_t(32) << 20),
+          "plan_vram: stored GGML_MXFP8 matches requantized Fp8 across RDNA4/RDNA3/Blackwell/Ampere");
+    {
+        GgufFile gd_mx_odd = gd_mx;
+        auto & t = gd_mx_odd.tensors.at("blk.0.attn_q.weight");
+        t.ne = {256u, 200u};  // rows % 16 != 0 -> not eligible for native FP8 WMMA/MMA
+        t.bytes = 200u * (256u + 8u);
+        uint64_t dq_b = 0, fp8_b = 0, fp8_r = 0;
+        (void) nemochonk_dense_vram_bytes(gd_mx_odd, "blk.0.attn_q.weight", &dq_b, nullptr, nullptr, nullptr,
+                                          false, NemoChonkDenseQuant::Off, false, /*mma=*/false, /*mxfp8_native=*/true,
+                                          &fp8_b, &fp8_r);
+        check(dq_b == 200u * 256u * 2u && fp8_b == 0u && fp8_r == 0u,
+              "dense_vram_bytes: GGML_MXFP8 with rows % 16 != 0 falls back to permanent dequant_half");
+    }
+
     // Stored GGML_Q8_0 dense weights behave identically: dequant_half reserved when !mma (or cols % 64 != 0).
     GgufFile gd_q8 = gd;
     for (const char * nm : {"output.weight", "blk.0.attn_q.weight", "blk.0.ffn_up.weight",
@@ -189,6 +250,40 @@ inline void run_dense_quant_plan_tests(CheckFn && check) {
     check(b_off.fixed_device_bytes - b_stored.fixed_device_bytes ==
               (p_off.non_expert_bytes + p_off.head_bytes) - (p_stored.non_expert_bytes + p_stored.head_bytes),
           "plan_budget: stored GGML_NVFP4G keeps no dequant buffer");
+
+    // Budget planner threads mxfp8_native cleanly for both stored GGML_MXFP8 (Off) and BF16 (--dense-quant fp8).
+    const auto b_mx_rdna4 = nemochonk_plan_budget(gd_mx, dcfg, 4096, kCap, -1, false, true, 4096,
+                                                  NemoChonkDenseQuant::Off, 0, /*mma=*/false, /*mxfp8_native=*/true);
+    const auto b_fp8_rdna4 = nemochonk_plan_budget(gd, dcfg, 4096, kCap, -1, false, true, 4096,
+                                                   NemoChonkDenseQuant::Fp8, 0, /*mma=*/false, /*mxfp8_native=*/true);
+    const auto b_fp8_rdna3 = nemochonk_plan_budget(gd, dcfg, 4096, kCap, -1, false, true, 4096,
+                                                   NemoChonkDenseQuant::Fp8, 0, /*mma=*/false, /*mxfp8_native=*/false);
+    const auto b_fp8_bw = nemochonk_plan_budget(gd, dcfg, 4096, kCap, -1, false, true, 4096,
+                                                NemoChonkDenseQuant::Fp8, 0, /*mma=*/true, /*mxfp8_native=*/true);
+    check(b_mx_rdna4.fixed_device_bytes == b_fp8_rdna4.fixed_device_bytes &&
+          b_fp8_rdna4.fixed_device_bytes - b_fp8_rdna3.fixed_device_bytes == exp_fp8_x - expected_q8_dq &&
+          b_fp8_bw.fixed_device_bytes - b_fp8_rdna4.fixed_device_bytes == exp_fp8_mma_extra,
+          "plan_budget: native MXFP8 (stored & requantized) excludes dequant_half and budgets FP8 scratch");
+    // Context-selection boundary: choosing a tight cap where RDNA4 fits 32K while staged-ws Blackwell
+    // (+64 MiB cuBLASLt workspace) must shrink context to fit.
+    {
+        NemoChonkConfig bcfg = dcfg;
+        bcfg.layers[1].has_moe = false;
+        bcfg.layers[1].has_dense_ffn = true;
+        bcfg.layers[1].ff_dense = 512;
+        bcfg.n_kv_head = 16;
+        bcfg.head_dim = 256;  // ~32 MiB KV per 16K context so 32K vs 4K spans Blackwell's 64 MiB workspace
+        const auto b_r4_32k = nemochonk_plan_budget(gd, bcfg, 32768, kCap, -1, false, false, 4096,
+                                                    NemoChonkDenseQuant::Fp8, 0, /*mma=*/false, /*mxfp8_native=*/true);
+        const uint64_t tight_cap = b_r4_32k.fixed_device_bytes + b_r4_32k.keep_free_bytes + (uint64_t(4) << 20);
+        const auto b_r4_tight = nemochonk_plan_budget(gd, bcfg, 32768, tight_cap, -1, false, true, 4096,
+                                                      NemoChonkDenseQuant::Fp8, 0, /*mma=*/false, /*mxfp8_native=*/true);
+        const auto b_bw_tight = nemochonk_plan_budget(gd, bcfg, 32768, tight_cap, -1, false, true, 4096,
+                                                      NemoChonkDenseQuant::Fp8, 0, /*mma=*/true, /*mxfp8_native=*/true);
+        check(b_r4_tight.fits && b_r4_tight.chosen_context == 32768u &&
+              b_bw_tight.fits && b_bw_tight.chosen_context < 32768u,
+              "plan_budget: native FP8 scratch boundary preserves RDNA4 32K context while shrinking staged-ws Blackwell");
+    }
 }
 
 }  // namespace nemochonk_plan_tests
