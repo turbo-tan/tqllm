@@ -938,8 +938,8 @@ inline RenderedPrompt next_prompt_prefix_parts(const std::string & body, const D
         messages->arr.push_back(answer);
         messages->arr.push_back(object({{"role", text("user")}, {"content", text(probe)}}));
         const auto next = parse_request(dump(root), default_max_tokens, system, true, reasoning, default_effort, renderer, default_kwargs);
-        const auto at = next.ok ? next.prompt_text.find(probe) : std::string::npos;
-        const auto start = at == std::string::npos ? at : next.prompt_text.rfind("<|im_start|>", at);
+        const auto at = next.ok ? next.prompt_text.rfind(probe) : std::string::npos;
+        const auto start = at == std::string::npos ? at : find_turn_opener_before(next.prompt_text, at, next.literal_ranges.empty() ? nullptr : &next.literal_ranges);
         if (start == std::string::npos) return {};
         RenderedPrompt out;
         out.text = next.prompt_text.substr(0, start);

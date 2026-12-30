@@ -144,15 +144,17 @@ int main() {
         std::remove(spm_path.c_str());
     }
 
-    // Overlapping special tokens: longest-match tie-breaking must match across encode(text), offsets, and literal_ranges.
+    // Overlapping special tokens + single-byte special + literal boundary clipping + user_only overlap + reload.
     {
         GgufWriter wo;
         wo.kv_str("general.architecture", "qwen2");
         wo.kv_str("tokenizer.ggml.model", "gpt2");
         wo.kv_str("tokenizer.ggml.pre", "qwen2");
-        //            0    1    2    3    4    5        6            7
-        wo.kv_strs("tokenizer.ggml.tokens", {"a", "b", "<", "|", ">", "<|x|>", "<|x|>extra", "!"});
-        wo.kv_i32s("tokenizer.ggml.token_type", {1, 1, 1, 1, 1, 3, 3, 1});
+        //                                    0    1    2    3    4    5        6            7    8    9    10   11   12   13   14   15
+        wo.kv_strs("tokenizer.ggml.tokens", {"a", "b", "<", "|", ">", "<|x|>", "<|x|>extra", "!", "x", "e", "t", "r", "2", "<|x|>extra2", "!", "y"});
+        // 5 (<|x|>) is user-defined (4); 6 (<|x|>extra) and 13 (<|x|>extra2) are control (3); 7 (!) is single-byte control (3)
+        // Note: 14 ("!") duplicates 7 as normal piece so special_to_id_ keeps 7 and Specials::none encodes "!" via 14.
+        wo.kv_i32s("tokenizer.ggml.token_type", {1, 1, 1, 1, 1, 4, 3, 3, 1, 1, 1, 1, 1, 3, 1, 1});
         wo.kv_strs("tokenizer.ggml.merges", {});
         wo.kv_u32("tokenizer.ggml.eos_token_id", 5);
         const std::string ov_path = dir + "/mock_overlap.gguf";
@@ -166,8 +168,55 @@ int main() {
         const std::vector<std::pair<size_t, size_t>> unrel_lit = {{ov_text.size() - 1, ov_text.size()}};
         const auto ids_lit = to.encode(ov_text, tqllm::Tokenizer::Specials::all, nullptr, &unrel_lit);
         const std::vector<uint32_t> exp = {0u, 6u, 7u, 1u};
-        check(ids_plain == exp && ids_off == exp && ids_lit == exp,
-              "overlapping specials: longest-match tie-breaking consistent across plain/offsets/literal_ranges");
+        const std::vector<std::pair<uint32_t, uint32_t>> exp_off = {{0, 1}, {1, 11}, {11, 12}, {12, 13}};
+        check(ids_plain == exp && ids_off == exp && ids_lit == exp && ov_off == exp_off,
+              "overlapping specials + single-byte special: consistent across plain/offsets/literal_ranges");
+
+        // Single-byte special at start, end, and inside literal_ranges.
+        check(to.encode("!a!") == std::vector<uint32_t>{7u, 0u, 7u},
+              "single-byte special: matches at start and end of string");
+        const std::vector<std::pair<size_t, size_t>> lit_bang = {{0, 1}};
+        check(to.encode("!a!", tqllm::Tokenizer::Specials::all, nullptr, &lit_bang) == std::vector<uint32_t>{14u, 0u, 7u},
+              "single-byte special: suppressed inside literal_ranges, matched outside");
+
+        // Literal range clipping a longer special ("<|x|>extra2" at [1, 12)) falls back to the shorter prefix "<|x|>" ([1, 6))!
+        const std::string ov2 = "a<|x|>extra2";
+        const std::vector<std::pair<size_t, size_t>> clip_extra = {{7, 12}};
+        const auto ids_clip = to.encode(ov2, tqllm::Tokenizer::Specials::all, nullptr, &clip_extra);
+        check(ids_clip == std::vector<uint32_t>{0u, 5u, 9u, 8u, 10u, 11u, 0u, 12u},
+              "overlapping specials: literal range clipping longer match falls back to shorter prefix");
+
+        // Specials::user_only matches user-defined "<|x|>" (5) even when control "<|x|>extra" (6) would win under ::all.
+        const auto ids_uo = to.encode(ov_text, tqllm::Tokenizer::Specials::user_only);
+        check(ids_uo == std::vector<uint32_t>{0u, 5u, 9u, 8u, 10u, 11u, 0u, 14u, 1u},
+              "Specials::user_only: matches user-defined prefix instead of longer control special");
+
+        // Copy and move semantics preserve SpecialTrie matching.
+        const tqllm::Tokenizer to_copy = to;
+        check(to_copy.encode(ov_text) == exp && to_copy.encode(ov_text, tqllm::Tokenizer::Specials::user_only) == ids_uo,
+              "Tokenizer copy preserves SpecialTrie matching");
+        tqllm::Tokenizer to_moved = std::move(to);
+        check(to_moved.encode(ov_text) == exp && to_moved.encode(ov_text, tqllm::Tokenizer::Specials::user_only) == ids_uo,
+              "Tokenizer move preserves SpecialTrie matching");
+
+        // Reloading the same Tokenizer instance clears old special tries completely (both non-empty and empty specials).
+        to_moved.load(path);
+        check(to_moved.encode(text) == std::vector<uint32_t>{7u, 0u, 6u, 1u, 8u},
+              "Tokenizer::load() reload: rebuilds special tries without stale entries");
+        GgufWriter we;
+        we.kv_str("general.architecture", "qwen2");
+        we.kv_str("tokenizer.ggml.model", "gpt2");
+        we.kv_str("tokenizer.ggml.pre", "qwen2");
+        we.kv_strs("tokenizer.ggml.tokens", {"a", "b", "!"});
+        we.kv_i32s("tokenizer.ggml.token_type", {1, 1, 1});
+        we.kv_strs("tokenizer.ggml.merges", {});
+        we.kv_u32("tokenizer.ggml.eos_token_id", 0);
+        const std::string empty_sp_path = dir + "/mock_no_specials.gguf";
+        we.write(empty_sp_path);
+        to_moved.load(empty_sp_path);
+        check(to_moved.encode("a!b") == std::vector<uint32_t>{0u, 2u, 1u},
+              "Tokenizer::load() reload to empty specials clears trie cleanly");
+        std::remove(empty_sp_path.c_str());
         std::remove(ov_path.c_str());
     }
 
