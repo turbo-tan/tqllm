@@ -62,6 +62,18 @@ set(MONGRELKV_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../mongrelkv/c" CACHE PAT
 find_path(TQLLM_MONGRELKV_INCLUDE_DIR NAMES mongrelkv.h
           HINTS "${MONGRELKV_INCLUDE_DIR}" NO_DEFAULT_PATH)
 if(NOT TQLLM_MONGRELKV_INCLUDE_DIR)
+  include(FetchContent)
+  FetchContent_Declare(
+    mongrelkv
+    GIT_REPOSITORY https://github.com/visorcraft/MongrelKV.git
+    GIT_TAG v1.0.0
+    GIT_SHALLOW TRUE
+  )
+  FetchContent_MakeAvailable(mongrelkv)
+  find_path(TQLLM_MONGRELKV_INCLUDE_DIR NAMES mongrelkv.h
+            HINTS "${mongrelkv_SOURCE_DIR}/c" NO_DEFAULT_PATH)
+endif()
+if(NOT TQLLM_MONGRELKV_INCLUDE_DIR)
   message(FATAL_ERROR "Cannot find canonical mongrelkv.h in MONGRELKV_INCLUDE_DIR='${MONGRELKV_INCLUDE_DIR}'")
 endif()
 # Source layout (AGENTS.md): one folder per component and per model architecture, host and device code together.
