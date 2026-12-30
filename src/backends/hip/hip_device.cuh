@@ -1,27 +1,14 @@
 #pragma once
 // Native AMD ROCm/HIP wave32 device primitives for RDNA3 / RDNA4 (gfx11xx / gfx12xx).
 // Route, never emulate: no software emulation of NVIDIA mma.sync m16n8 or ldmatrix.
-#include <hip/hip_runtime.h>
+#include <cuda_runtime.h>
+#ifndef TQLLM_HIP_SHIM_API
+#error "hip_device.cuh requires src/backends/hip/shim ahead of system CUDA headers"
+#endif
 
 #include <cstdint>
 #include <stdexcept>
 #include <string>
-
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__GFX11__) && !defined(__GFX12__)
-#error "tqLLM HIP device code requires wave32 RDNA3/RDNA4 (gfx11xx / gfx12xx)"
-#endif
-#if defined(__HIP_DEVICE_COMPILE__)
-#if defined(__clang__)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-pragma"
-#endif
-#if !defined(__AMDGCN_WAVEFRONT_SIZE__) || __AMDGCN_WAVEFRONT_SIZE__ != 32
-#error "tqLLM HIP device code requires wave32 compilation"
-#endif
-#if defined(__clang__)
-#pragma clang diagnostic pop
-#endif
-#endif
 
 namespace tqllm_hip {
 
@@ -33,50 +20,50 @@ inline void check_launch(const char * what) {
 
 constexpr uint32_t kWave32Mask = 0xffffffffu;
 
-// Wave32 wrappers over ROCm 7.x 64-bit warp-sync builtins (keeps native warp-sync enabled globally).
-// Cast to unsigned long long (not uint64_t / unsigned long) so non-template overloads like __hip_bfloat162 match on LP64.
+// Wave32 warp-shuffle & vote primitives on RDNA3/RDNA4 (gfx11xx / gfx12xx).
+// Delegates to the single wave32 implementation in shim/cuda_runtime.h (no ROCm __hip_check_mask
+// waterfall loop; native DPP / ds_swizzle / permlanex16 / readlane fast paths for compile-time constants).
 template <class T>
 __device__ __forceinline__ T shfl(uint32_t mask, T val, int src_lane, int width = 32) {
-    return __shfl_sync(static_cast<unsigned long long>(mask), val, src_lane, width);
+    return ::__shfl_sync(mask, val, src_lane, width);
 }
 
 template <class T>
 __device__ __forceinline__ T shfl_xor(uint32_t mask, T val, int lane_mask, int width = 32) {
-    return __shfl_xor_sync(static_cast<unsigned long long>(mask), val, lane_mask, width);
+    return ::__shfl_xor_sync(mask, val, lane_mask, width);
 }
 
 template <class T>
 __device__ __forceinline__ T shfl_down(uint32_t mask, T val, unsigned int delta, int width = 32) {
-    return __shfl_down_sync(static_cast<unsigned long long>(mask), val, delta, width);
+    return ::__shfl_down_sync(mask, val, delta, width);
 }
 
 __device__ __forceinline__ uint32_t ballot(uint32_t mask, int pred) {
-    return static_cast<uint32_t>(::__ballot_sync(static_cast<unsigned long long>(mask), pred));
+    return ::__ballot_sync(mask, pred);
 }
 
 // Bitwise OR across the lanes in `mask` (avoids ROCm 7.1's __reduce_or_sync fallback which uses logical ||).
 __device__ __forceinline__ unsigned int reduce_or(uint32_t mask, unsigned int val) {
-    const unsigned long long m64 = static_cast<unsigned long long>(mask);
     if (mask == kWave32Mask) {
-        val |= ::__shfl_xor_sync(m64, val, 16, 32);
-        val |= ::__shfl_xor_sync(m64, val, 8, 32);
-        val |= ::__shfl_xor_sync(m64, val, 4, 32);
-        val |= ::__shfl_xor_sync(m64, val, 2, 32);
-        val |= ::__shfl_xor_sync(m64, val, 1, 32);
+        val |= shfl_xor(mask, val, 16, 32);
+        val |= shfl_xor(mask, val, 8, 32);
+        val |= shfl_xor(mask, val, 4, 32);
+        val |= shfl_xor(mask, val, 2, 32);
+        val |= shfl_xor(mask, val, 1, 32);
         return val;
     }
     if (mask == 0x0000ffffu || mask == 0xffff0000u) {
-        val |= ::__shfl_xor_sync(m64, val, 8, 16);
-        val |= ::__shfl_xor_sync(m64, val, 4, 16);
-        val |= ::__shfl_xor_sync(m64, val, 2, 16);
-        val |= ::__shfl_xor_sync(m64, val, 1, 16);
+        val |= shfl_xor(mask, val, 8, 16);
+        val |= shfl_xor(mask, val, 4, 16);
+        val |= shfl_xor(mask, val, 2, 16);
+        val |= shfl_xor(mask, val, 1, 16);
         return val;
     }
     unsigned int rem = mask;
     unsigned int acc = 0u;
     while (rem) {
         const int src = __ffs(static_cast<int>(rem)) - 1;
-        acc |= ::__shfl_sync(m64, val, src, 32);
+        acc |= shfl(mask, val, src, 32);
         rem &= rem - 1u;
     }
     return acc;

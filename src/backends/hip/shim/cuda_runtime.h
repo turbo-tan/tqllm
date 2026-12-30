@@ -11,6 +11,8 @@
 #include <hip/hip_runtime_api.h>
 #endif
 
+#include <cstdint>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -536,32 +538,152 @@ inline cudaError_t cudaMemcpyPeerAsync(void * dst, int dst_dev, const void * src
 #pragma clang diagnostic pop
 #endif
 #endif
-// Wave32 32-bit mask forwarding overloads for shared CUDA kernels compiled as HIP on RDNA3/RDNA4.
-// Unqualified calls preserve ADL for types whose warp-sync overloads are declared in headers included later (e.g. BF16/FP16).
+// Wave32 32-bit mask warp-sync primitives for shared CUDA kernels compiled as HIP on RDNA3/RDNA4.
+// ROCm 7.x's __shfl*_sync / __ballot_sync / __any_sync / __match_any_sync invoke __hip_check_mask(mask),
+// which emits an un-eliminated while(__any(!done)) loop before every shuffle even in Release (-DNDEBUG).
+// On wave32 RDNA3/RDNA4 wavefronts, calling __shfl* / __ballot / __match_any directly (plus native DPP /
+// ds_swizzle / permlanex16 / readlane fast paths for compile-time constants) eliminates all mask-check loops.
+namespace tqllm_hip_shim {
+
+struct I32Pair {
+    int lo;
+    int hi;
+};
+
+__device__ __forceinline__ int wave32_shfl_i32(int bits, int src_lane, int width) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if (__builtin_constant_p(src_lane) && __builtin_constant_p(width) && width == 32) {
+        return __builtin_amdgcn_readlane(bits, src_lane & 31);
+    }
+#endif
+    return __shfl(bits, src_lane, width);
+}
+
+__device__ __forceinline__ int wave32_shfl_xor_i32(int bits, int lane_mask, int width) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if (__builtin_constant_p(lane_mask) && __builtin_constant_p(width) &&
+        width >= 2 && width <= 32 && (width & (width - 1)) == 0 && lane_mask > 0 && lane_mask < width) {
+        if (lane_mask == 1 || lane_mask == 2) {
+#if defined(__GFX12__)
+            // LLVM 21 GCNDPPCombine can fold a wave-uniform SGPR into V_*3_e64_dpp src0 (requiring VGPR_32) on gfx12.
+            asm("" : "+v"(bits));
+#endif
+            if (lane_mask == 1) return __builtin_amdgcn_mov_dpp(bits, 0xB1, 0xf, 0xf, true);
+            return __builtin_amdgcn_mov_dpp(bits, 0x4E, 0xf, 0xf, true);
+        }
+        if (lane_mask == 4) return __builtin_amdgcn_ds_swizzle(bits, 0x101F);
+        if (lane_mask == 8) return __builtin_amdgcn_ds_swizzle(bits, 0x201F);
+        if (lane_mask == 16) {
+            return __builtin_amdgcn_permlanex16(
+                bits, bits, static_cast<int>(0x76543210u), static_cast<int>(0xfedcba98u), false, true);
+        }
+    }
+#endif
+    return __shfl_xor(bits, lane_mask, width);
+}
+
+template <class T>
+struct ShflBits {
+    static constexpr bool kSupported =
+        std::is_trivially_copyable_v<T> && (sizeof(T) == 2 || sizeof(T) == 4);
+    __device__ __forceinline__ static int to_i32(T val) {
+        static_assert(kSupported, "ShflBits requires a 2- or 4-byte trivially-copyable type");
+        using Bits = std::conditional_t<sizeof(T) == 4, int, uint16_t>;
+        return static_cast<int>(__builtin_bit_cast(Bits, val));
+    }
+    __device__ __forceinline__ static T from_i32(int bits) {
+        static_assert(kSupported, "ShflBits requires a 2- or 4-byte trivially-copyable type");
+        using Bits = std::conditional_t<sizeof(T) == 4, int, uint16_t>;
+        return __builtin_bit_cast(T, static_cast<Bits>(bits));
+    }
+};
+
+}  // namespace tqllm_hip_shim
+
 template <class T>
 __device__ __forceinline__ T __shfl_sync(unsigned int mask, T val, int src_lane, int width = 32) {
-    return __shfl_sync(static_cast<unsigned long long>(mask), val, src_lane, width);
+    (void) mask;
+    if constexpr (tqllm_hip_shim::ShflBits<T>::kSupported) {
+        return tqllm_hip_shim::ShflBits<T>::from_i32(
+            tqllm_hip_shim::wave32_shfl_i32(tqllm_hip_shim::ShflBits<T>::to_i32(val), src_lane, width));
+    } else if constexpr (std::is_trivially_copyable_v<T> && sizeof(T) == 8) {
+        const auto p = __builtin_bit_cast(tqllm_hip_shim::I32Pair, val);
+        return __builtin_bit_cast(
+            T, tqllm_hip_shim::I32Pair{tqllm_hip_shim::wave32_shfl_i32(p.lo, src_lane, width),
+                                       tqllm_hip_shim::wave32_shfl_i32(p.hi, src_lane, width)});
+    } else {
+        return __shfl(val, src_lane, width);
+    }
+}
+template <class T>
+__device__ __forceinline__ T __shfl_sync(int mask, T val, int src_lane, int width = 32) {
+    return ::__shfl_sync(static_cast<unsigned int>(mask), val, src_lane, width);
 }
 template <class T>
 __device__ __forceinline__ T __shfl_up_sync(unsigned int mask, T val, unsigned int delta, int width = 32) {
-    return __shfl_up_sync(static_cast<unsigned long long>(mask), val, delta, width);
+    (void) mask;
+    if constexpr (tqllm_hip_shim::ShflBits<T>::kSupported) {
+        return tqllm_hip_shim::ShflBits<T>::from_i32(
+            __shfl_up(tqllm_hip_shim::ShflBits<T>::to_i32(val), delta, width));
+    } else {
+        return __shfl_up(val, delta, width);
+    }
+}
+template <class T>
+__device__ __forceinline__ T __shfl_up_sync(int mask, T val, unsigned int delta, int width = 32) {
+    return ::__shfl_up_sync(static_cast<unsigned int>(mask), val, delta, width);
 }
 template <class T>
 __device__ __forceinline__ T __shfl_down_sync(unsigned int mask, T val, unsigned int delta, int width = 32) {
-    return __shfl_down_sync(static_cast<unsigned long long>(mask), val, delta, width);
+    (void) mask;
+    if constexpr (tqllm_hip_shim::ShflBits<T>::kSupported) {
+        return tqllm_hip_shim::ShflBits<T>::from_i32(
+            __shfl_down(tqllm_hip_shim::ShflBits<T>::to_i32(val), delta, width));
+    } else {
+        return __shfl_down(val, delta, width);
+    }
+}
+template <class T>
+__device__ __forceinline__ T __shfl_down_sync(int mask, T val, unsigned int delta, int width = 32) {
+    return ::__shfl_down_sync(static_cast<unsigned int>(mask), val, delta, width);
 }
 template <class T>
 __device__ __forceinline__ T __shfl_xor_sync(unsigned int mask, T val, int lane_mask, int width = 32) {
-    return __shfl_xor_sync(static_cast<unsigned long long>(mask), val, lane_mask, width);
+    (void) mask;
+    if constexpr (tqllm_hip_shim::ShflBits<T>::kSupported) {
+        return tqllm_hip_shim::ShflBits<T>::from_i32(
+            tqllm_hip_shim::wave32_shfl_xor_i32(tqllm_hip_shim::ShflBits<T>::to_i32(val), lane_mask, width));
+    } else if constexpr (std::is_trivially_copyable_v<T> && sizeof(T) == 8) {
+        const auto p = __builtin_bit_cast(tqllm_hip_shim::I32Pair, val);
+        return __builtin_bit_cast(
+            T, tqllm_hip_shim::I32Pair{tqllm_hip_shim::wave32_shfl_xor_i32(p.lo, lane_mask, width),
+                                       tqllm_hip_shim::wave32_shfl_xor_i32(p.hi, lane_mask, width)});
+    } else {
+        return __shfl_xor(val, lane_mask, width);
+    }
+}
+template <class T>
+__device__ __forceinline__ T __shfl_xor_sync(int mask, T val, int lane_mask, int width = 32) {
+    return ::__shfl_xor_sync(static_cast<unsigned int>(mask), val, lane_mask, width);
 }
 __device__ __forceinline__ unsigned int __ballot_sync(unsigned int mask, int pred) {
-    return static_cast<unsigned int>(::__ballot_sync(static_cast<unsigned long long>(mask), pred));
+    return static_cast<unsigned int>(__ballot(pred)) & mask;
+}
+__device__ __forceinline__ unsigned int __ballot_sync(int mask, int pred) {
+    return ::__ballot_sync(static_cast<unsigned int>(mask), pred);
 }
 __device__ __forceinline__ int __any_sync(unsigned int mask, int pred) {
-    return ::__any_sync(static_cast<unsigned long long>(mask), pred);
+    return ::__ballot_sync(mask, pred) != 0u;
+}
+__device__ __forceinline__ int __any_sync(int mask, int pred) {
+    return ::__any_sync(static_cast<unsigned int>(mask), pred);
 }
 template <class T>
 __device__ __forceinline__ unsigned int __match_any_sync(unsigned int mask, T val) {
-    return static_cast<unsigned int>(::__match_any_sync(static_cast<unsigned long long>(mask), val));
+    return static_cast<unsigned int>(__match_any(val)) & mask;
+}
+template <class T>
+__device__ __forceinline__ unsigned int __match_any_sync(int mask, T val) {
+    return ::__match_any_sync(static_cast<unsigned int>(mask), val);
 }
 #endif

@@ -11,6 +11,7 @@
 #include "os_file.hpp"
 #include "registry.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <hip/hip_runtime.h>
@@ -96,6 +97,123 @@ __global__ void k_wave32_and_dp4a(const int * a_s8, const int * b_s8, const unsi
     if (tid == 16) {
         out_wave_info[6] = static_cast<int>(half_or);
     }
+}
+
+// Comprehensive probe of shim/cuda_runtime.h + hip_device.cuh wave32 fast paths:
+//   - shfl_xor: constant {1,2,4,8,16} (mov_dpp / ds_swizzle / permlanex16), non-pow2 (3), runtime mask,
+//               sub-wave widths {2,4,8,16}, PTX/ROCm out-of-width behavior, divergent EXEC masks (half-wave
+//               and sparse cross-half {0,16}), signed int masks, and wave-uniform SGPR -> mov_dpp -> V_OR3_B32.
+//   - shfl: constant {0,7,-1} (readlane), sub-wave width=8, runtime divergent src, divergent-EXEC readlane,
+//           and direct tqllm_hip::shfl delegation.
+//   - shfl_up / shfl_down: full-wave (width=32) & sub-wave (width=8) clamping.
+//   - ballot_sync / any_sync / match_any_sync: full & divergent-EXEC masks (including signed int masks).
+//   - value types: int, int16_t (negative), float, uint64_t, double (full 64-bit lo+hi), __half, __half2,
+//                  __nv_bfloat16, __nv_bfloat162.
+constexpr int kWarpProbeCols = 36;
+__global__ void __launch_bounds__(32) k_warp_sync_probe(int rt_mask, int uniform_sgpr, int * __restrict__ out) {
+    const int tid = int(threadIdx.x);
+    const int v = 100 + tid;
+    int * row = out + tid * kWarpProbeCols;
+
+    // 0..4: constant pow2 xor at width=32 (DPP 0xB1, DPP 0x4E, swizzle 0x101F, swizzle 0x201F, permlanex16)
+    row[0] = __shfl_xor_sync(0xffffffffu, v, 1, 32);
+    row[1] = __shfl_xor_sync(0xffffffffu, v, 2, 32);
+    row[2] = __shfl_xor_sync(0xffffffffu, v, 4, 32);
+    row[3] = __shfl_xor_sync(0xffffffffu, v, 8, 32);
+    row[4] = __shfl_xor_sync(0xffffffffu, v, 16, 32);
+    // 5..6: non-pow2 constant (3) and runtime lane_mask (fallback to __shfl_xor)
+    row[5] = __shfl_xor_sync(0xffffffffu, v, 3, 32);
+    row[6] = __shfl_xor_sync(0xffffffffu, v, rt_mask, 32);
+    // 7..10: sub-wave widths {2, 4, 8} + out-of-width lane_mask=8 at width=8 (clamps >= seg+8, reads earlier group)
+    row[7] = __shfl_xor_sync(0xffffffffu, v, 1, 2);
+    row[8] = __shfl_xor_sync(0xffffffffu, v, 2, 4);
+    row[9] = __shfl_xor_sync(0xffffffffu, v, 4, 8);
+    row[10] = __shfl_xor_sync(0xffffffffu, v, 8, 8);
+    // 11: divergent half-wave EXEC with signed int mask (0x0000ffff) / unsigned (0xffff0000u), xor={8,4,2,1} + readlane
+    int div_xor = -1;
+    if (tid < 16) {
+        int a = __shfl_xor_sync(0x0000ffff, v, 8, 16);
+        a = __shfl_xor_sync(0x0000ffff, a, 4, 16);
+        a = __shfl_xor_sync(0x0000ffff, a, 2, 16);
+        a = __shfl_xor_sync(0x0000ffff, a, 1, 16);
+        div_xor = a + __shfl_sync(0x0000ffff, v, 3, 32);
+    } else {
+        int a = __shfl_xor_sync(0xffff0000u, v, 8, 16);
+        a = __shfl_xor_sync(0xffff0000u, a, 4, 16);
+        a = __shfl_xor_sync(0xffff0000u, a, 2, 16);
+        a = __shfl_xor_sync(0xffff0000u, a, 1, 16);
+        div_xor = a + __shfl_sync(0xffff0000u, v, 19, 32);
+    }
+    row[11] = div_xor;
+    // 12: sparse cross-half EXEC ({0, 16}) with permlanex16 (xor 16) + SGPR->mov_dpp->V_OR3_B32 gfx12 regression
+    int cross_or = 0;
+    if ((tid & 15) == 0) {
+        cross_or = __shfl_xor_sync(0x00010001, v, 16, 32);
+    }
+    const int sgpr_from_rl = __shfl_sync(0xffffffffu, v, 7, 32);
+    const int dpp_sgpr = __shfl_xor_sync(0xffffffffu, uniform_sgpr, 1, 32) |
+                         __shfl_xor_sync(0xffffffffu, sgpr_from_rl, 2, 32) | v;
+    row[12] = cross_or + dpp_sgpr;
+    // 13..17: shfl constant readlane {0, 7, -1}, sub-wave width=8 src=3, runtime divergent src, direct tqllm_hip::shfl
+    row[13] = tqllm_hip::shfl(0xffffffffu, v, 0, 32);
+    row[14] = __shfl_sync(0xffffffffu, v, 7, 32);
+    row[15] = __shfl_sync(0xffffffffu, v, -1, 32);
+    row[16] = __shfl_sync(0xffffffffu, v, 3, 8);
+    row[17] = __shfl_sync(0xffffffffu, v, (tid * 7 + 3) & 31, 32);
+    // 18..21: shfl_up & shfl_down full-wave (width=32, delta=5) & sub-wave (width=8, delta=3) clamping
+    row[18] = __shfl_up_sync(0xffffffffu, v, 5u, 32);
+    row[19] = __shfl_down_sync(0xffffffffu, v, 5u, 32);
+    row[20] = __shfl_up_sync(0xffffffffu, v, 3u, 8);
+    row[21] = __shfl_down_sync(0xffffffffu, v, 3u, 8);
+    // 22..25: ballot_sync, any_sync (full + divergent EXEC where inactive lanes would be true), match_any_sync
+    int div_bal = 0, div_any = 0, div_match = 0;
+    if (tid < 16) {
+        div_bal = static_cast<int>(__ballot_sync(0x0000ffff, (tid % 3) == 0));
+        div_any = __any_sync(0x0000ffff, tid == 20);
+        div_match = static_cast<int>(__match_any_sync(0x0000ffff, tid & 3));
+    } else {
+        div_bal = static_cast<int>(__ballot_sync(0xffff0000u, (tid % 3) == 0));
+        div_any = __any_sync(0xffff0000u, tid == 20);
+        div_match = static_cast<int>(__match_any_sync(0xffff0000u, tid & 3));
+    }
+    row[22] = div_bal;
+    row[23] = (div_any << 1) | __any_sync(0xffffffffu, tid == 31);
+    row[24] = static_cast<int>(__match_any_sync(0xffffffffu, tid & 7));
+    row[25] = div_match;
+    // 26..35: float, negative int16_t, __half, __half2, __nv_bfloat16, __nv_bfloat162, double (lo+hi), uint64_t (lo+hi)
+    const float fv = float(tid) * 0.375f - 4.25f;
+    const int16_t i16v = static_cast<int16_t>(-300 - tid * 7);
+    const __half hv = __float2half_rn(float(tid) + 0.5f);
+    const __half2 h2v = __halves2half2(hv, __float2half_rn(-float(tid) - 1.25f));
+    const __nv_bfloat16 bv = __float2bfloat16_rn(float(tid) - 10.0f);
+    const __nv_bfloat162 b2v = __halves2bfloat162(bv, __float2bfloat16_rn(float(tid) + 1.0f));
+    const uint64_t u64v = (uint64_t(0x13572468u + uint32_t(tid) * 0x10203u) << 32) |
+                          uint64_t(0x9abcdef0u ^ (uint32_t(tid) * 0x01010101u));
+    const double dv = __longlong_as_double(
+        static_cast<long long>((uint64_t(0x3ff00000u + uint32_t(tid) * 0x100u) << 32) |
+                               uint64_t(0x12345678u + uint32_t(tid) * 0x9e3779b1u)));
+    const float fv_x = __shfl_xor_sync(0xffffffffu, fv, 1, 32);
+    const int16_t i16_x = __shfl_xor_sync(
+        0xffffffffu, __shfl_down_sync(0xffffffffu, __shfl_up_sync(0xffffffffu, i16v, 2u, 32), 1u, 32), 16, 32);
+    const __half hv_x = __shfl_xor_sync(0xffffffffu, hv, 16, 32);
+    const __half2 h2_x = __shfl_xor_sync(0xffffffffu, h2v, 4, 32);
+    const __nv_bfloat16 bv_s = __shfl_sync(0xffffffffu, bv, 5, 32);
+    const __nv_bfloat162 b2_x = __shfl_xor_sync(0xffffffffu, b2v, 2, 32);
+    const double dv_x = __shfl_xor_sync(0xffffffffu, dv, 4, 32);
+    const uint64_t u64_s = __shfl_sync(0xffffffffu, u64v, 9, 32);
+    const uint64_t dv_bits = static_cast<uint64_t>(__double_as_longlong(dv_x));
+    row[26] = __float_as_int(fv_x);
+    row[27] = static_cast<int>(i16_x);
+    row[28] = static_cast<int>(__half_as_ushort(hv_x));
+    row[29] = static_cast<int>(uint32_t(__half_as_ushort(__low2half(h2_x))) |
+                               (uint32_t(__half_as_ushort(__high2half(h2_x))) << 16));
+    row[30] = static_cast<int>(__bfloat16_as_ushort(bv_s));
+    row[31] = static_cast<int>(uint32_t(__bfloat16_as_ushort(b2_x.x)) |
+                               (uint32_t(__bfloat16_as_ushort(b2_x.y)) << 16));
+    row[32] = static_cast<int>(static_cast<uint32_t>(dv_bits & 0xffffffffull));
+    row[33] = static_cast<int>(static_cast<uint32_t>(dv_bits >> 32));
+    row[34] = static_cast<int>(static_cast<uint32_t>(u64_s & 0xffffffffull));
+    row[35] = static_cast<int>(static_cast<uint32_t>(u64_s >> 32));
 }
 
 template <class AByte>
@@ -229,6 +347,107 @@ void test_wave32_and_sudot4(hipStream_t stream) {
             u8_ok = false;
     }
     check(s8_ok && u8_ok, "native sudot4 dp4a_s8 and dp4a_u8s8 match CPU reference");
+
+    // Exhaustive wave32 warp-sync fast-path probe (poisoned output buffer)
+    tqllm_cuda::DevBuf d_probe(size_t(32 * kWarpProbeCols) * sizeof(int));
+    std::vector<int> got_p(size_t(32 * kWarpProbeCols), 0);
+    constexpr int kUniformSgpr = 0x13572468;
+    const bool p_ok =
+        hipMemsetAsync(d_probe.p, 0xa5, d_probe.bytes, stream) == hipSuccess;
+    if (p_ok) {
+        k_warp_sync_probe<<<1, 32, 0, stream>>>(5, kUniformSgpr, d_probe.as<int>());
+    }
+    const bool p_run = p_ok && hipGetLastError() == hipSuccess &&
+        hipMemcpyAsync(got_p.data(), d_probe.p, d_probe.bytes, hipMemcpyDeviceToHost, stream) == hipSuccess &&
+        hipStreamSynchronize(stream) == hipSuccess;
+    bool probe_exact = p_run;
+    uint32_t expected_mod3 = 0u;
+    for (int l = 0; l < 32; ++l) {
+        if ((l % 3) == 0) expected_mod3 |= (1u << l);
+    }
+    for (int tid = 0; tid < 32 && probe_exact; ++tid) {
+        const int * r = got_p.data() + tid * kWarpProbeCols;
+        const auto exp_v = [](int lane) { return 100 + lane; };
+        const int seg8 = tid & ~7;
+        const uint32_t dmask = (tid < 16) ? 0x0000ffffu : 0xffff0000u;
+        const int exp_div_rl = (tid < 16) ? exp_v(3) : exp_v(19);
+        const int exp_cross = ((tid & 15) == 0) ? exp_v(tid ^ 16) : 0;
+        const int exp_dpp_sgpr = kUniformSgpr | exp_v(7) | exp_v(tid);
+        uint32_t exp_match_full = 0u, exp_match_div = 0u;
+        for (int l = 0; l < 32; ++l) {
+            if ((l & 7) == (tid & 7)) exp_match_full |= (1u << l);
+            if ((l & 3) == (tid & 3) && ((l < 16) == (tid < 16))) exp_match_div |= (1u << l);
+        }
+        const float exp_f = float(tid ^ 1) * 0.375f - 4.25f;
+        int exp_f_bits = 0;
+        std::memcpy(&exp_f_bits, &exp_f, sizeof exp_f_bits);
+        const int i16_s1 = (tid ^ 16);
+        const int i16_s2 = (i16_s1 + 1 >= 32) ? i16_s1 : (i16_s1 + 1);
+        const int i16_s3 = (i16_s2 - 2 < 0) ? i16_s2 : (i16_s2 - 2);
+        const int16_t exp_i16 = static_cast<int16_t>(-300 - i16_s3 * 7);
+        const __half exp_h = __float2half_rn(float(tid ^ 16) + 0.5f);
+        const __half exp_h2_lo = __float2half_rn(float(tid ^ 4) + 0.5f);
+        const __half exp_h2_hi = __float2half_rn(-float(tid ^ 4) - 1.25f);
+        const int exp_h2_bits = static_cast<int>(uint32_t(__half_as_ushort(exp_h2_lo)) |
+                                                 (uint32_t(__half_as_ushort(exp_h2_hi)) << 16));
+        const __nv_bfloat16 exp_b = __float2bfloat16_rn(5.0f - 10.0f);
+        const __nv_bfloat16 exp_b2_lo = __float2bfloat16_rn(float(tid ^ 2) - 10.0f);
+        const __nv_bfloat16 exp_b2_hi = __float2bfloat16_rn(float(tid ^ 2) + 1.0f);
+        const int exp_b2_bits = static_cast<int>(uint32_t(__bfloat16_as_ushort(exp_b2_lo)) |
+                                                 (uint32_t(__bfloat16_as_ushort(exp_b2_hi)) << 16));
+        const uint32_t d_src = static_cast<uint32_t>(tid ^ 4);
+        const uint64_t exp_d_bits = (uint64_t(0x3ff00000u + d_src * 0x100u) << 32) |
+                                    uint64_t(0x12345678u + d_src * 0x9e3779b1u);
+        const uint64_t exp_u64 = (uint64_t(0x13572468u + 9u * 0x10203u) << 32) |
+                                 uint64_t(0x9abcdef0u ^ (9u * 0x01010101u));
+        const int expected[kWarpProbeCols] = {
+            exp_v(tid ^ 1),
+            exp_v(tid ^ 2),
+            exp_v(tid ^ 4),
+            exp_v(tid ^ 8),
+            exp_v(tid ^ 16),
+            exp_v(tid ^ 3),
+            exp_v(tid ^ 5),
+            exp_v(tid ^ 1),
+            exp_v(tid ^ 2),
+            exp_v(tid ^ 4),
+            exp_v(((tid ^ 8) >= seg8 + 8) ? tid : (tid ^ 8)),
+            exp_v(tid ^ 15) + exp_div_rl,
+            exp_cross + exp_dpp_sgpr,
+            exp_v(0),
+            exp_v(7),
+            exp_v(31),
+            exp_v(seg8 + 3),
+            exp_v((tid * 7 + 3) & 31),
+            exp_v((tid - 5 < 0) ? tid : (tid - 5)),
+            exp_v((tid + 5 >= 32) ? tid : (tid + 5)),
+            exp_v((tid - 3 < seg8) ? tid : (tid - 3)),
+            exp_v((tid + 3 >= seg8 + 8) ? tid : (tid + 3)),
+            static_cast<int>(expected_mod3 & dmask),
+            (((tid >= 16) ? 1 : 0) << 1) | 1,
+            static_cast<int>(exp_match_full),
+            static_cast<int>(exp_match_div),
+            exp_f_bits,
+            static_cast<int>(exp_i16),
+            static_cast<int>(__half_as_ushort(exp_h)),
+            exp_h2_bits,
+            static_cast<int>(__bfloat16_as_ushort(exp_b)),
+            exp_b2_bits,
+            static_cast<int>(static_cast<uint32_t>(exp_d_bits & 0xffffffffull)),
+            static_cast<int>(static_cast<uint32_t>(exp_d_bits >> 32)),
+            static_cast<int>(static_cast<uint32_t>(exp_u64 & 0xffffffffull)),
+            static_cast<int>(static_cast<uint32_t>(exp_u64 >> 32)),
+        };
+        for (int c = 0; c < kWarpProbeCols; ++c) {
+            if (r[c] != expected[c]) {
+                std::fprintf(stderr, "FAIL: k_warp_sync_probe mismatch tid=%d col=%d got=0x%08x expected=0x%08x\n",
+                             tid, c, static_cast<uint32_t>(r[c]), static_cast<uint32_t>(expected[c]));
+                probe_exact = false;
+                break;
+            }
+        }
+    }
+    check(probe_exact, "wave32 warp-sync DPP/swizzle/permlanex16/readlane/match_any/types exact");
 }
 
 void test_hipblas_sgemm(hipStream_t stream) {

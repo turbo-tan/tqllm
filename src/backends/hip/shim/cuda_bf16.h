@@ -18,6 +18,26 @@
 using __nv_bfloat16 = __hip_bfloat16;
 using __nv_bfloat162 = __hip_bfloat162;
 using __nv_bfloat16_raw = __hip_bfloat16_raw;
+
+// ROCm 7.x's __hip_bfloat162 has a user-declared copy constructor (not trivially copyable); convert via its
+// trivially-copyable __hip_bfloat162_raw representation so wave32 shuffles in shim/cuda_runtime.h stay UB-free.
+namespace tqllm_hip_shim {
+template <class T>
+struct ShflBits;
+
+template <>
+struct ShflBits<__hip_bfloat162> {
+    static constexpr bool kSupported = true;
+    __device__ __forceinline__ static int to_i32(__hip_bfloat162 val) {
+        const __hip_bfloat162_raw raw = static_cast<__hip_bfloat162_raw>(val);
+        static_assert(sizeof(raw) == 4 && std::is_trivially_copyable_v<__hip_bfloat162_raw>);
+        return __builtin_bit_cast(int, raw);
+    }
+    __device__ __forceinline__ static __hip_bfloat162 from_i32(int bits) {
+        return __hip_bfloat162(__builtin_bit_cast(__hip_bfloat162_raw, bits));
+    }
+};
+}  // namespace tqllm_hip_shim
 #endif
 
 namespace tqllm_hip_bf16_detail {
