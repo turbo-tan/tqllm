@@ -20,6 +20,7 @@ constexpr int kAccRegs = 8;
 
 using I32Acc = int __attribute__((ext_vector_type(8)));
 using F32Acc = float __attribute__((ext_vector_type(8)));
+using Fp8Frag = int __attribute__((ext_vector_type(2)));
 
 #if defined(__GFX12__)
 constexpr bool kOutAContiguousHalf = true;
@@ -313,6 +314,18 @@ __device__ __forceinline__ F32Acc mma_bf16(BF16Frag a, BF16Frag b, F32Acc c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 #elif defined(__HIP_DEVICE_COMPILE__)
 #error "hip_wmma.cuh: unsupported HIP device target for BF16 WMMA"
+#else
+    (void) a;
+    (void) b;
+    return c;
+#endif
+}
+
+// Native RDNA4 (gfx12xx) wave32 16x16x16 OCP FP8 E4M3 x FP8 E4M3 -> FP32 WMMA.
+// Callers must gate launches on hip_mxfp8_wmma_supported() so gfx11xx never executes this path.
+__device__ __forceinline__ F32Acc mma_fp8(Fp8Frag a, Fp8Frag b, F32Acc c) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
 #else
     (void) a;
     (void) b;

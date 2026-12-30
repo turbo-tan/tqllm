@@ -119,12 +119,11 @@ void test_bf16_shim_and_stubs() {
     // Optional CUDA-only accelerators report unsupported and throw on direct call.
     CHECK(!tqllm_cuda::Int8Gemm::supported());
     CHECK(!tqllm_cuda::Fp8Gemm::supported());
-    CHECK(!tqllm_cuda::Fp8Gemm::mxfp8_supported());
     CHECK(!tqllm_cuda::nvfp4_mma_available());
     CHECK(!tqllm_cuda::mmq_supports(0, 128));
     bool threw = false;
     try {
-        tqllm_cuda::dense_requant_from_fp(true, 1, nullptr, nullptr, nullptr, 32, 64, nullptr);
+        tqllm_cuda::dense_requant_from_fp(true, 2, nullptr, nullptr, nullptr, 32, 64, nullptr);
     } catch (const std::runtime_error &) {
         threw = true;
     }
@@ -1720,12 +1719,12 @@ void test_end_to_end_engine_parity() {
     const auto gguf_path = dir / "mini_mxfp4.gguf";
     gw.write(gguf_path.string());
 
-    // Explicit unsupported --dense-quant modes (fp8, nvfp4) must be refused up-front on HIP before loading weights.
-    for (const char * dq : {"fp8", "nvfp4"}) {
+    // Explicit unsupported --dense-quant mode (nvfp4) must be refused up-front on HIP before loading weights.
+    {
         EngineOptions bad_dq;
         bad_dq.fit = false;
         bad_dq.fit_target_mb = 64;
-        bad_dq.dense_quant = dq;
+        bad_dq.dense_quant = "nvfp4";
         bool threw = false;
         try {
             Model m_bad(gguf_path.string(), "", uint32_t(ctx), 1, bad_dq);
@@ -1739,13 +1738,13 @@ void test_end_to_end_engine_parity() {
     const NemoChonkConfig cfg = nemochonk_parse_config(g);
     nemochonk_validate_schema(g, cfg);
 
-    // Direct C++ engine entrypoint must also refuse unsupported --dense-quant (fp8/nvfp4) up-front on HIP.
-    for (NemoChonkDenseQuant bad_q : {NemoChonkDenseQuant::Fp8, NemoChonkDenseQuant::NvFp4}) {
+    // Direct C++ engine entrypoint must also refuse unsupported --dense-quant (nvfp4) up-front on HIP.
+    {
         bool threw = false;
         try {
             (void) make_nemochonk_engine(g, cfg, uint32_t(ctx), {0, uint32_t(cfg.n_layer)}, {},
                                          size_t(8) << 20, size_t(64) << 20, nullptr, 0, false, true, -1,
-                                         bad_q);
+                                         NemoChonkDenseQuant::NvFp4);
         } catch (const std::invalid_argument &) {
             threw = true;
         }

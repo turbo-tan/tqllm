@@ -3,7 +3,6 @@
 // Every unported format stays unregistered (refuses cleanly at load); every unported accelerator reports
 // supported() == false (or returns false for optional fast paths) and throws if invoked directly.
 #include "ds41_kernels.cuh"
-#include "fp8_gemm.cuh"
 #include "int8_gemm.cuh"
 #include "nvfp4_mma_experts.cuh"
 #include "quant_kernels.cuh"
@@ -31,7 +30,6 @@ void register_fnt() {}
 void register_tq3() {}
 void register_gsq_q2() {}
 void register_x3() {}
-void register_mxfp8() {}
 void register_fp8t() {}
 void register_fq4() {}
 void register_fitq() {}
@@ -50,7 +48,7 @@ bool u4h_grouped_matvec_f32_dedup(const Mat &, const __half *, float *, int, int
 
 namespace tqllm_cuda {
 
-// ---- Optional INT8 / FP8 cuBLASLt prefill accelerators (dense BF16/F16 uses hipBLAS GemmEx) ----
+// ---- Optional INT8 cuBLASLt prefill accelerator (dense BF16/F16 uses hipBLASLt; MXFP8 uses fp8_gemm_hip.hip) ----
 bool Int8Gemm::supported() { return false; }
 bool Int8Gemm::default_on() { return false; }
 Int8Gemm::~Int8Gemm() = default;
@@ -84,16 +82,7 @@ void int8_i32_grouped_to_i8_scaled(const int32_t *, int8_t *, float *, int, int,
     hip_unsupported("int8_i32_grouped_to_i8_scaled");
 }
 
-bool Fp8Gemm::supported() { return false; }
-bool Fp8Gemm::mxfp8_supported() { return false; }
-Fp8Gemm::~Fp8Gemm() = default;
-void Fp8Gemm::init(size_t, size_t, int, int, size_t, size_t) { hip_unsupported("Fp8Gemm::init"); }
-void Fp8Gemm::quant_x(const __half *, int, int, int, cudaStream_t) { hip_unsupported("Fp8Gemm::quant_x"); }
-void Fp8Gemm::gemm_mxfp8_packed_f32(const uint8_t *, int, int, int, float *, int, cudaStream_t) {
-    hip_unsupported("Fp8Gemm::gemm_mxfp8_packed_f32");
-}
-
-// ---- Optional NVFP4 / MMQ / U4H / UDQ CUDA-only paths (Q8E dense_requant_from_fp lives in q8_hip.hip) ----
+// ---- Optional NVFP4 / MMQ / U4H / UDQ CUDA-only paths (Q8E/MXFP8 dense_requant_from_fp live in q8_hip/mxfp8_hip) ----
 bool nvfp4_mma_available() { return false; }
 void nvfp4_quantize_act_h(const __half *, int, int, uint8_t *, uint8_t *, float *, cudaStream_t) {
     hip_unsupported("nvfp4_quantize_act_h");

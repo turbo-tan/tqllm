@@ -1,15 +1,16 @@
 // AMD ROCm/HIP unit, graph-capture, and end-to-end NemoChonk parity tests for Q8_0 / Q8E dense weights.
 #include "device_caps.hpp"
 #include "engine.hpp"
+#include "fp8_gemm.cuh"
 #include "gguf.hpp"
 #include "graph_capture.hpp"
+#include "hip_dense_test_util.hpp"
 #include "hip_test_device.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_cpu_ref.hpp"
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_cuda_test_util.hpp"
 #include "nemochonk_mini_model.hpp"
-#include "os_file.hpp"
 #include "quant_kernels.cuh"
 #include "tqllm/model.hpp"
 #include "weight_format.hpp"
@@ -31,6 +32,13 @@
 #include <vector>
 
 using namespace tqllm;
+using hip_dense_test::cosine;
+using hip_dense_test::expect_throw;
+using hip_dense_test::hbits;
+using hip_dense_test::OwnedPool;
+using hip_dense_test::ref_matvec;
+using hip_dense_test::ScopedStream;
+using hip_dense_test::ScopedTempDir;
 using nemochonk_cuda_test::DevBuf;
 using nemochonk_cuda_test::max_diff;
 using nemochonk_cuda_test::Rng;
@@ -40,61 +48,6 @@ namespace {
 constexpr uint32_t kIdI8h = 1000u;
 constexpr uint32_t kIdQ8e = 1020u;
 constexpr float kMaxQ8Finite = 127.0f * 515.5f;
-
-struct OwnedPool {
-    std::vector<void *> ptrs;
-    OwnedPool() = default;
-    OwnedPool(const OwnedPool &) = delete;
-    OwnedPool & operator=(const OwnedPool &) = delete;
-    ~OwnedPool() {
-        for (void * p : ptrs) {
-            if (p) (void) cudaFree(p);
-        }
-    }
-    void * alloc(size_t bytes) {
-        ptrs.reserve(ptrs.size() + 1u);
-        void * p = nullptr;
-        CHECK(cudaMalloc(&p, std::max<size_t>(1u, bytes)) == cudaSuccess);
-        ptrs.push_back(p);
-        return p;
-    }
-    Upload uploader() {
-        return [this](const void * data, size_t bytes) -> const void * {
-            void * p = alloc(bytes);
-            if (bytes && data) CHECK(cudaMemcpy(p, data, bytes, cudaMemcpyHostToDevice) == cudaSuccess);
-            return p;
-        };
-    }
-};
-
-struct ScopedStream {
-    cudaStream_t s = nullptr;
-    ScopedStream() { CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess); }
-    ScopedStream(const ScopedStream &) = delete;
-    ScopedStream & operator=(const ScopedStream &) = delete;
-    ~ScopedStream() { if (s) (void) cudaStreamDestroy(s); }
-};
-
-struct ScopedTempDir {
-    std::filesystem::path dir;
-    explicit ScopedTempDir(const std::string & tag)
-        : dir(std::filesystem::temp_directory_path() / (tag + std::to_string(tqllm::os::process_id()))) {
-        std::filesystem::remove_all(dir);
-        std::filesystem::create_directories(dir);
-    }
-    ScopedTempDir(const ScopedTempDir &) = delete;
-    ScopedTempDir & operator=(const ScopedTempDir &) = delete;
-    ~ScopedTempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-    }
-};
-
-uint16_t hbits(__half h) {
-    uint16_t u = 0;
-    std::memcpy(&u, &h, 2u);
-    return u;
-}
 
 float host_f16_to_f32(uint16_t bits) {
     __half h{};
@@ -131,21 +84,6 @@ std::vector<char> make_q8_0_raw(Rng & rng, int rows, int cols, std::vector<float
     return raw;
 }
 
-std::vector<float> ref_matvec(const std::vector<float> & w, const std::vector<__half> & xh, int rows, int cols, int n) {
-    std::vector<float> out(size_t(n) * size_t(rows), 0.0f);
-    for (int c = 0; c < n; ++c) {
-        for (int r = 0; r < rows; ++r) {
-            double acc = 0.0;
-            for (int k = 0; k < cols; ++k) {
-                acc += double(w[size_t(r) * size_t(cols) + size_t(k)]) *
-                       double(__half2float(xh[size_t(c) * size_t(cols) + size_t(k)]));
-            }
-            out[size_t(c) * size_t(rows) + size_t(r)] = float(acc);
-        }
-    }
-    return out;
-}
-
 void test_registry_and_caps() {
     const WeightFormat * f_q8 = weight_format(GGML_Q8_0);
     const WeightFormat * f_q8e = weight_format(kIdQ8e);
@@ -172,14 +110,15 @@ void test_registry_and_caps() {
         CHECK(threw);
     }
 
-    // NemoChonk dense-quant capability checks on HIP: Off & Q8_0 allowed, Fp8 & NvFp4 refused.
+    // NemoChonk dense-quant capability checks on HIP: Off, Q8_0 & Fp8 allowed, NvFp4 refused.
     CHECK(nemochonk_can_dense_requant());
     nemochonk_require_dense_quant_caps(NemoChonkDenseQuant::Off);
     nemochonk_require_dense_quant_caps(NemoChonkDenseQuant::Q8_0);
-    for (NemoChonkDenseQuant bad : {NemoChonkDenseQuant::Fp8, NemoChonkDenseQuant::NvFp4}) {
+    nemochonk_require_dense_quant_caps(NemoChonkDenseQuant::Fp8);
+    {
         bool threw = false;
         try {
-            nemochonk_require_dense_quant_caps(bad);
+            nemochonk_require_dense_quant_caps(NemoChonkDenseQuant::NvFp4);
         } catch (const std::invalid_argument &) {
             threw = true;
         }
@@ -327,26 +266,22 @@ void test_dense_requant_from_fp() {
         }
     }
 
-    // Refusal paths on dense_requant_from_fp: MXFP8/NVF4 throw runtime_error, bad args throw invalid_argument.
-    for (int unsupported_fmt : {1, 2}) {
-        bool threw = false;
-        try {
-            tqllm_cuda::dense_requant_from_fp(true, unsupported_fmt, nullptr, nullptr, nullptr, 32, 64, nullptr);
-        } catch (const std::runtime_error &) {
-            threw = true;
-        }
-        CHECK(threw);
-    }
-    for (auto && bad : std::vector<std::pair<int, int>>{{3, 64}, {0, 32}}) {
-        bool threw = false;
-        try {
-            DevBuf<uint8_t> dummy{64};
+    // Refusal paths on dense_requant_from_fp: NVF4 throws runtime_error, bad args throw invalid_argument.
+    expect_throw<std::runtime_error>([&] {
+        tqllm_cuda::dense_requant_from_fp(true, 2, nullptr, nullptr, nullptr, 32, 64, nullptr);
+    });
+    DevBuf<uint8_t> dummy{64};
+    for (auto && bad : std::vector<std::pair<int, int>>{{3, 64}, {0, 32}, {1, 16}}) {
+        expect_throw<std::invalid_argument>([&] {
             tqllm_cuda::dense_requant_from_fp(true, bad.first, dummy.p, dummy.p, dummy.p, 1, bad.second, nullptr);
-        } catch (const std::invalid_argument &) {
-            threw = true;
-        }
-        CHECK(threw);
+        });
     }
+    expect_throw<std::invalid_argument>([&] {
+        tqllm_cuda::dense_requant_from_fp(true, 1, dummy.p, dummy.p, nullptr, 0, 32, nullptr);
+    });
+    expect_throw<std::invalid_argument>([&] {
+        tqllm_cuda::dense_requant_from_fp(true, 1, nullptr, dummy.p, nullptr, 1, 32, nullptr);
+    });
     std::fprintf(stderr, "q8-hip: dense_requant_from_fp (exact RNE/ties/subnormal/overflow/rows>65535 + refusals) OK\n");
 }
 
@@ -613,18 +548,7 @@ void test_nemochonk_dense_quant_q8_e2e() {
     const auto ref_logits = cpu_ref.forward_sequence(ids);
     const int V = cfg.vocab;
 
-    auto cosine = [](const std::vector<float> & a, const std::vector<float> & b) {
-        double dot = 0.0, na = 0.0, nb = 0.0;
-        for (size_t i = 0; i < a.size(); ++i) {
-            CHECK(std::isfinite(a[i]) && std::isfinite(b[i]));
-            dot += double(a[i]) * double(b[i]);
-            na += double(a[i]) * double(a[i]);
-            nb += double(b[i]) * double(b[i]);
-        }
-        return (na > 0.0 && nb > 0.0) ? dot / std::sqrt(na * nb) : 0.0;
-    };
-
-    // 1. Compare --dense-quant off vs q8_0 vs auto (auto == q8_0 bit-for-bit, and q8_0 != off proves requant ran).
+    // 1. Compare --dense-quant off vs q8_0 vs auto (on non-gfx12 auto == q8_0 bit-for-bit; on gfx12 auto == fp8).
     EngineOptions opts_off;
     opts_off.fit = false;
     opts_off.fit_target_mb = 64;
@@ -652,10 +576,14 @@ void test_nemochonk_dense_quant_q8_e2e() {
     CHECK(m_auto.first_logits(lg_auto));
     const auto spec_auto = m_auto.spec_finish();
 
-    CHECK(spec_q8.size() == 1u && spec_q8 == spec_auto);
+    CHECK(spec_q8.size() == 1u && spec_auto.size() == 1u);
     CHECK(lg_q8.size() == size_t(V) && lg_auto.size() == size_t(V) && lg_off.size() == size_t(V));
-    CHECK(std::memcmp(lg_q8.data(), lg_auto.data(), lg_q8.size() * sizeof(float)) == 0);
     CHECK(std::memcmp(lg_q8.data(), lg_off.data(), lg_q8.size() * sizeof(float)) != 0);
+    CHECK(std::memcmp(lg_auto.data(), lg_off.data(), lg_auto.size() * sizeof(float)) != 0);
+    if (!tqllm_cuda::Fp8Gemm::mxfp8_supported()) {
+        CHECK(spec_q8 == spec_auto);
+        CHECK(std::memcmp(lg_q8.data(), lg_auto.data(), lg_q8.size() * sizeof(float)) == 0);
+    }
 
     std::vector<float> ref_last(ref_logits.end() - ptrdiff_t(V), ref_logits.end());
     const double cos_pf = cosine(ref_last, lg_q8);
@@ -742,8 +670,9 @@ void test_nemochonk_dense_quant_q8_e2e() {
     }
 
     std::fprintf(stderr,
-                 "q8-hip: NemoChonk --dense-quant q8_0 == auto != off + stored Q8_0 + Q8_0 expert refusal OK "
+                 "q8-hip: NemoChonk --dense-quant q8_0 != off (auto=%s) + stored Q8_0 + Q8_0 expert refusal OK "
                  "(cos_pf=%.6f cos_dec=%.6f pf_vs_dec=%.5f graph=%llu/%llu)\n",
+                 tqllm_cuda::Fp8Gemm::mxfp8_supported() ? "fp8" : "q8_0",
                  cos_pf, cos_dec, pf_vs_dec,
                  static_cast<unsigned long long>(gs.captures), static_cast<unsigned long long>(gs.replays));
 }
