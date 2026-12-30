@@ -23,11 +23,6 @@ bool nemochonk_prompt_reuse(const EngineOptions & o) {
     return o.prompt_cache_or(true);
 }
 
-void require_dense_quant_caps(NemoChonkDenseQuant dq) {
-    if (dq != NemoChonkDenseQuant::Off && !tqllm::has_mma_m16n8())
-        throw std::invalid_argument("NemoChonk: --dense-quant requires MMA dense requantization (use --dense-quant off)");
-}
-
 bool nemochonk_use_mtp(const NemoChonkConfig & cfg, const EngineOptions & o) {
     if (o.native_mtp && o.no_mtp)
         throw std::invalid_argument("--mtp and --no-mtp are exclusive");
@@ -120,7 +115,7 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
             plan_with(NemoChonkDenseQuant::Off, tqllm::has_mma_m16n8()).scratch_per_rank_bytes);
         const NemoChonkRankMemory my_mem{fr > my_fixed_est ? uint64_t(fr) - my_fixed_est : 0u,
                                          tqllm_cuda::Fp8Gemm::mxfp8_supported(), tqllm_cuda::nvfp4_mma_available(),
-                                         tqllm::has_mma_m16n8()};
+                                         nemochonk_can_dense_requant(), tqllm::has_mma_m16n8()};
         std::vector<NemoChonkRankMemory> rank_mem(size_t(comm->world()));
         comm->ctl_all_gather(&my_mem, rank_mem.data(), sizeof my_mem);
         // Every rank must plan the same layer costs, and a layer can land on any of the cards.
@@ -128,7 +123,13 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         const NemoChonkVramPlan plan_off = plan_with(NemoChonkDenseQuant::Off, all_mma);
         const NemoChonkDenseQuant dense_quant = nemochonk_resolve_split_dense_quant(
             o.dense_quant, rank_mem, plan_off.non_expert_bytes + plan_off.routed_expert_bytes + plan_off.head_bytes);
-        require_dense_quant_caps(dense_quant);
+        if (!nemochonk_split_dense_quant_supported(dense_quant, rank_mem)) {
+            throw std::invalid_argument(
+                dense_quant == NemoChonkDenseQuant::Q8_0
+                    ? "NemoChonk: --dense-quant q8_0 requires Q8E dense requantization on every rank (use --dense-quant off)"
+                    : "NemoChonk: --dense-quant fp8/nvfp4 requires MMA dense requantization on every rank (use --dense-quant off or q8_0)");
+        }
+        nemochonk_require_dense_quant_caps(dense_quant);
         const NemoChonkVramPlan plan = plan_with(dense_quant, all_mma);
         const uint64_t eff_margin = std::max<uint64_t>(margin, uint64_t(384) << 20);
         const uint64_t fixed = std::max(uint64_t(1) << 30, eff_margin + plan.scratch_per_rank_bytes);
@@ -137,16 +138,18 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0u;
         const uint64_t my_host_avail = uint64_t(host_available_ram_bytes());
 
-        struct SplitInit { uint64_t vram_budget, host_avail; };
-        const SplitInit mine{my_budget, my_host_avail};
+        struct SplitInit { uint64_t vram_budget, host_avail, fixed; };
+        const SplitInit mine{my_budget, my_host_avail, fixed};
         std::vector<SplitInit> all_init(size_t(comm->world()));
         comm->ctl_all_gather(&mine, all_init.data(), sizeof mine);
 
         uint64_t total_budget = 0;
         uint64_t min_host_avail = my_host_avail;
+        uint64_t split_fixed = fixed;
         for (const auto & r : all_init) {
             total_budget += r.vram_budget;
             if (r.host_avail && (!min_host_avail || r.host_avail < min_host_avail)) min_host_avail = r.host_avail;
+            split_fixed = std::max(split_fixed, r.fixed);
         }
         const size_t shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
 
@@ -168,7 +171,7 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         std::vector<uint64_t> cost =
             nemochonk_split_costs(plan, total_budget, nemochonk_mtp_vram_spread(expect_nvme_spill, fitq2_experts));
         if (!cost.empty()) cost.back() += plan.head_bytes;
-        const auto ranges = agree_split(*comm, cost, fixed, fr, o.split_at);
+        const auto ranges = agree_split(*comm, cost, split_fixed, fr, o.split_at);
         const LayerRange range = ranges[size_t(comm->rank())];
 
         size_t expert_bytes = 0;
@@ -294,8 +297,8 @@ void register_nemochonk() {
                          const uint64_t avail_b = eff_cap_b > margin ? (eff_cap_b - margin) : 0u;
                          const bool vram_constrained = (avail_b > 0u) && (need_off > avail_b);
                          const NemoChonkDenseQuant dense_quant = nemochonk_resolve_dense_quant(
-                             o.dense_quant, mxfp8_native, nvfp4_native, vram_constrained, tqllm::has_mma_m16n8());
-                         require_dense_quant_caps(dense_quant);
+                             o.dense_quant, mxfp8_native, nvfp4_native, vram_constrained, nemochonk_can_dense_requant());
+                         nemochonk_require_dense_quant_caps(dense_quant);
                          uint32_t start_c = c;
                          if (o.fit && o.fit_lossy && !o.exact_strict && eff_cap_b > 0 && eff_cap_b <= kNemoChonkLowVramContextThreshold) {
                              const auto bplan = nemochonk_plan_budget(

@@ -4,6 +4,7 @@
 #include "nemochonk_decode_rules.hpp"
 #include "nemochonk_plan.hpp"
 #include "nemochonk_plan_chunk_tests.hpp"
+#include "nemochonk_plan_dense_quant_tests.hpp"
 #include "nemochonk_plan_preload_tests.hpp"
 
 #include <cstdio>
@@ -846,12 +847,12 @@ int main() {
         GgufFile g_q8;
         g_q8.tensors[nemochonk_tensor_name(cfg, 0, NemoChonkRole::AttnQ)] =
             make_tensor(GGML_Q8_0, 512, 512, (512u * 512u / 32u) * 34u);
-        const auto p_q8 = nemochonk_plan_vram(g_q8, cfg, 2048, false);
+        const auto p_q8 = nemochonk_plan_vram(g_q8, cfg, 2048, false, false, 0, NemoChonkDenseQuant::Off, 0, /*mma=*/true);
 
         GgufFile g_bf16 = g_q8;
         g_bf16.tensors[nemochonk_tensor_name(cfg, 0, NemoChonkRole::AttnK)] =
             make_tensor(GGML_BF16, 512, 512, 512u * 512u * 2u);
-        const auto p_bf16 = nemochonk_plan_vram(g_bf16, cfg, 2048, false);
+        const auto p_bf16 = nemochonk_plan_vram(g_bf16, cfg, 2048, false, false, 0, NemoChonkDenseQuant::Off, 0, /*mma=*/true);
         const uint64_t C = uint64_t(nemochonk_default_chunk(cfg.hidden));
         const uint64_t expect_bf16_delta = C * std::max<uint64_t>(2u * 512u, 1024u) * 2u;
         check(p_bf16.scratch_per_rank_bytes - p_q8.scratch_per_rank_bytes == expect_bf16_delta,
@@ -860,20 +861,21 @@ int main() {
         GgufFile g_q6k = g_q8;
         g_q6k.tensors[nemochonk_tensor_name(cfg, 0, NemoChonkRole::FfnUp)] =
             make_tensor(GGML_Q6_K, 512, 1024, (512u * 1024u / 256u) * 210u);
-        const auto p_q6k = nemochonk_plan_vram(g_q6k, cfg, 2048, false);
+        const auto p_q6k = nemochonk_plan_vram(g_q6k, cfg, 2048, false, false, 0, NemoChonkDenseQuant::Off, 0, /*mma=*/true);
         check(p_q6k.scratch_per_rank_bytes == p_q8.scratch_per_rank_bytes,
               "plan_vram: max_dq_b omitted for native-GEMM Q6_K dense mat");
 
         GgufFile g_mxfp4 = g_q8;
         g_mxfp4.tensors[nemochonk_tensor_name(cfg, 0, NemoChonkRole::FfnUp)] =
             make_tensor(GGML_MXFP4, 512, 1024, (512u * 1024u / 32u) * 17u);
-        const auto p_mxfp4 = nemochonk_plan_vram(g_mxfp4, cfg, 2048, false);
+        const auto p_mxfp4 = nemochonk_plan_vram(g_mxfp4, cfg, 2048, false, false, 0, NemoChonkDenseQuant::Off, 0, /*mma=*/true);
         check(p_mxfp4.scratch_per_rank_bytes - p_q8.scratch_per_rank_bytes == 512u * 1024u * 2u,
               "plan_vram: max_dq_b added for non-native MXFP4 dense mat, omitted for native Q8_0/Q6_K");
 
         // use_prefill_int8=true budgets permanent Int8Gemm (w8 + x8 + 32 MiB ws + slab for Q6_K),
         // while replacing EXL3's 2x FP16 dequant_half with 1x w8 + 32 MiB ws + x8.
-        const auto p_q6k_i8 = nemochonk_plan_vram(g_q6k, cfg, 2048, false, /*use_prefill_int8=*/true);
+        const auto p_q6k_i8 = nemochonk_plan_vram(g_q6k, cfg, 2048, false, /*use_prefill_int8=*/true, 0,
+                                                  NemoChonkDenseQuant::Off, 0, /*mma=*/true);
         const uint64_t expected_i8_delta =
             512u * 1024u + C * std::max<uint64_t>(2u * 512u, 1024u) + (uint64_t(32) << 20) + (512u * 1024u) * 2u;
         check(p_q6k_i8.scratch_per_rank_bytes - p_q6k.scratch_per_rank_bytes == expected_i8_delta,
@@ -1392,125 +1394,8 @@ int main() {
         check(mix.stats().captures == 12u, "mix_thrash: zero recaptures after regime switch");
     }
 
-    // 16. Step 1c load-time dense quantization planner (Q8_0 / FP8 / NVFP4 + sensitive role exclusions).
-    {
-        check(nemochonk_resolve_dense_quant("off", true, true, true) == NemoChonkDenseQuant::Off &&
-              nemochonk_resolve_dense_quant("q8_0", true, true, true) == NemoChonkDenseQuant::Q8_0 &&
-              nemochonk_resolve_dense_quant("fp8", false, false, false) == NemoChonkDenseQuant::Fp8 &&
-              nemochonk_resolve_dense_quant("nvfp4", false, false, false) == NemoChonkDenseQuant::NvFp4,
-              "resolve_dense_quant: explicit modes resolve directly");
-        check(nemochonk_resolve_dense_quant("auto", false, false, false) == NemoChonkDenseQuant::Q8_0 &&
-              nemochonk_resolve_dense_quant("auto", true, true, false) == NemoChonkDenseQuant::Fp8 &&
-              nemochonk_resolve_dense_quant("auto", true, true, true) == NemoChonkDenseQuant::NvFp4 &&
-              nemochonk_resolve_dense_quant("auto", false, false, true, false) == NemoChonkDenseQuant::Off &&
-              nemochonk_resolve_dense_quant("q8_0", false, false, false, false) == NemoChonkDenseQuant::Q8_0,
-              "resolve_dense_quant: auto chooses Q8_0/Fp8/NvFp4, falls back to Off without requant, explicit q8_0 stays");
-        {
-            // 60 GB of weights on GPUs with 40 and 24 GB free. Each GPU alone saw 2 x 40 (fits) or 2 x 24 (tight): two formats.
-            constexpr uint64_t GB = 1000000000u;
-            const NemoChonkRankMemory big{40 * GB, 1, 1}, small{24 * GB, 1, 1}, old{24 * GB, 0, 0}, no_rq{24 * GB, 0, 0, 0};
-            check(nemochonk_resolve_split_dense_quant("auto", {big, big}, 60 * GB) != nemochonk_resolve_split_dense_quant("auto", {small, small}, 60 * GB),
-                  "split dense quant: the two GPUs' own views differ");
-            check(nemochonk_resolve_split_dense_quant("auto", {big, small}, 60 * GB) == NemoChonkDenseQuant::Fp8 &&
-                  nemochonk_resolve_split_dense_quant("auto", {small, big}, 60 * GB) == NemoChonkDenseQuant::Fp8 &&
-                  nemochonk_resolve_split_dense_quant("auto", {big, small}, 64 * GB + 1) == NemoChonkDenseQuant::NvFp4,
-                  "split dense quant: decided from the memory of all GPUs");
-            check(nemochonk_resolve_split_dense_quant("auto", {big, old}, 60 * GB) == NemoChonkDenseQuant::Q8_0 &&
-                  nemochonk_resolve_split_dense_quant("auto", {big, old}, 90 * GB) == NemoChonkDenseQuant::Q8_0 &&
-                  nemochonk_resolve_split_dense_quant("auto", {big, no_rq}, 60 * GB) == NemoChonkDenseQuant::Off &&
-                  nemochonk_resolve_split_dense_quant("q8_0", {big, no_rq}, 60 * GB) == NemoChonkDenseQuant::Q8_0 &&
-                  nemochonk_resolve_split_dense_quant("nvfp4", {big, old}, 60 * GB) == NemoChonkDenseQuant::NvFp4,
-                  "split dense quant: only formats every GPU has; a format that was asked for stays");
-        }
-        check(nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::FfnGateInp) &&
-              nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::SsmAlpha) &&
-              nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::SsmBeta) &&
-              nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::IdxAttnK) &&
-              nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::IdxProj) &&
-              !nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::FfnUp),
-              "role_is_dense_quant_sensitive: router/decay/beta/indexer protected");
-        check(nemochonk_name_is_dense_quant_sensitive("blk.1.ffn_gate_inp.weight") &&
-              nemochonk_name_is_dense_quant_sensitive("model.layers.1.mlp.gate.weight") &&
-              nemochonk_name_is_dense_quant_sensitive("blk.0.ssm_alpha.weight") &&
-              nemochonk_name_is_dense_quant_sensitive("blk.0.w_decay.weight") &&
-              nemochonk_name_is_dense_quant_sensitive("blk.0.ssm_beta.weight") &&
-              nemochonk_name_is_dense_quant_sensitive("blk.0.indexer.attn_k.weight") &&
-              nemochonk_name_is_dense_quant_sensitive("blk.0.indexer.proj.weight") &&
-              !nemochonk_name_is_dense_quant_sensitive("blk.0.ffn_up.weight"),
-              "name_is_dense_quant_sensitive: tensor-name exclusion guard");
-        check(!nemochonk_should_quantize_dense_mat(GGML_BF16, 128, 256, NemoChonkDenseQuant::NvFp4, true) &&
-              !nemochonk_should_quantize_dense_mat(GGML_BF16, 32, 256, NemoChonkDenseQuant::Q8_0, false) &&
-              !nemochonk_should_quantize_dense_mat(GGML_BF16, 80, 96, NemoChonkDenseQuant::NvFp4, false) &&
-              nemochonk_should_quantize_dense_mat(GGML_BF16, 80, 128, NemoChonkDenseQuant::NvFp4, false) &&
-              nemochonk_should_quantize_dense_mat(GGML_F16, 64, 96, NemoChonkDenseQuant::Fp8, false),
-              "should_quantize_dense_mat: alignment and sensitive-role guards");
-        check(nemochonk_dense_quant_bytes(64, 128, NemoChonkDenseQuant::Q8_0) == 64u * 4u * 34u &&
-              nemochonk_dense_quant_bytes(64, 128, NemoChonkDenseQuant::Fp8) == 64u * 132u &&
-              nemochonk_dense_quant_bytes(64, 128, NemoChonkDenseQuant::NvFp4) == 64u * (64u + 8u + 4u),
-              "dense_quant_bytes: exact byte formulas");
-
-        NemoChonkConfig dcfg;
-        dcfg.n_layer = 2; dcfg.hidden = 256; dcfg.vocab = 512;
-        dcfg.n_head = 4; dcfg.n_kv_head = 1; dcfg.head_dim = 64;
-        dcfg.idx_n_head = 2; dcfg.idx_head_dim = 64; dcfg.idx_top_k = 128;
-        dcfg.gdp_n_head = 4; dcfg.gdp_dk = 64; dcfg.gdp_dv = 64; dcfg.gdp_inner = 256; dcfg.gdp_conv_k = 4; dcfg.gdp_r = 2;
-        dcfg.hc_mult = 2; dcfg.n_expert = 4; dcfg.n_expert_used = 2; dcfg.n_expert_shared = 1;
-        dcfg.moe_latent_dim = 128; dcfg.ff_dense_default = 512; dcfg.ff_exp_default = 256;
-        dcfg.layers.resize(2);
-        dcfg.layers[0].is_gdp = true; dcfg.layers[0].has_dense_ffn = true; dcfg.layers[0].ff_dense = 512;
-        dcfg.layers[1].is_gdp = false; dcfg.layers[1].n_kv_heads = 1; dcfg.layers[1].has_moe = true; dcfg.layers[1].ff_exp = 256;
-        GgufFile gd;
-        auto put_t = [&](const std::string & nm, uint32_t ty, uint64_t ne0, uint64_t ne1 = 0) {
-            GgufTensor t;
-            t.type = ty;
-            t.ne = ne1 ? std::vector<uint64_t>{ne0, ne1} : std::vector<uint64_t>{ne0};
-            t.bytes = (ty == GGML_BF16 ? 2u : 4u) * ne0 * (ne1 ? ne1 : 1u);
-            gd.tensors[nm] = std::move(t);
-        };
-        put_t("output.weight", GGML_BF16, 256, 512);
-        put_t("blk.0.attn_q.weight", GGML_BF16, 256, 256);
-        put_t("blk.0.ffn_up.weight", GGML_BF16, 256, 512);
-        put_t("blk.0.ffn_down.weight", GGML_BF16, 512, 256);
-        put_t("blk.0.ssm_alpha.weight", GGML_BF16, 256, 64);
-        put_t("blk.1.attn_q.weight", GGML_BF16, 256, 256);
-        put_t("blk.1.ffn_gate_inp.weight", GGML_BF16, 256, 64);
-        put_t("blk.1.ffn_latent_down.weight", GGML_BF16, 256, 128);
-        const auto p_off = nemochonk_plan_vram(gd, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Off);
-        const auto p_q8 = nemochonk_plan_vram(gd, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Q8_0);
-        const auto p_fp8 = nemochonk_plan_vram(gd, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Fp8);
-        const auto p_fp4 = nemochonk_plan_vram(gd, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::NvFp4);
-        check(p_fp4.non_expert_bytes < p_fp8.non_expert_bytes &&
-              p_fp8.non_expert_bytes < p_q8.non_expert_bytes &&
-              p_q8.non_expert_bytes < p_off.non_expert_bytes &&
-              p_fp4.head_bytes < p_fp8.head_bytes &&
-              p_fp8.head_bytes < p_q8.head_bytes &&
-              p_q8.head_bytes < p_off.head_bytes,
-              "plan_vram: dense quant reduces non_expert_bytes & head_bytes (NvFp4 < Fp8 < Q8_0 < Off)");
-
-        // Stored GGML_NVFP4G dense weights planned with Off must match BF16 planned with NvFp4
-        // (same runtime weight bytes and zero permanent dequant_half reservation).
-        GgufFile gd_stored = gd;
-        for (const char * nm : {"output.weight", "blk.0.attn_q.weight", "blk.0.ffn_up.weight",
-                                "blk.0.ffn_down.weight", "blk.1.attn_q.weight", "blk.1.ffn_latent_down.weight"}) {
-            auto & t = gd_stored.tensors.at(nm);
-            const uint64_t cols = t.ne[0];
-            const uint64_t rows = t.ne[1];
-            t.type = GGML_NVFP4G;
-            t.bytes = rows * (cols / 128u) * 76u;
-        }
-        const auto p_stored = nemochonk_plan_vram(gd_stored, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Off);
-        check(p_stored.non_expert_bytes == p_fp4.non_expert_bytes &&
-              p_stored.head_bytes == p_fp4.head_bytes &&
-              p_stored.scratch_per_rank_bytes == p_fp4.scratch_per_rank_bytes,
-              "plan_vram: stored GGML_NVFP4G dense matches NvFp4 bytes and scratch");
-        // BF16 planned with Off keeps no dequant buffer, so what is left differs by the smaller weights only.
-        constexpr uint64_t kCap = uint64_t(8) << 30;
-        const auto b_off = nemochonk_plan_budget(gd, dcfg, 4096, kCap, -1, false);
-        const auto b_stored = nemochonk_plan_budget(gd_stored, dcfg, 4096, kCap, -1, false);
-        check(b_off.fixed_device_bytes - b_stored.fixed_device_bytes ==
-                  (p_off.non_expert_bytes + p_off.head_bytes) - (p_stored.non_expert_bytes + p_stored.head_bytes),
-              "plan_budget: stored GGML_NVFP4G keeps no dequant buffer");
-    }
+    // 16. Step 1c load-time dense quantization planner (extracted to tests/nemochonk_plan_dense_quant_tests.hpp).
+    nemochonk_plan_tests::run_dense_quant_plan_tests(check);
 
     // 16. Background full-bank preload rules & tests (extracted to tests/nemochonk_plan_preload_tests.hpp).
     {

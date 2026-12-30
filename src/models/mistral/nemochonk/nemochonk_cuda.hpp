@@ -14,6 +14,10 @@ struct Engine;
 struct SplitFitHint;
 class TpComm;
 
+// Runtime capability checks for load-time --dense-quant (shared by builtin_nemochonk.cpp and NemoChonkCuda).
+bool nemochonk_can_dense_requant();
+void nemochonk_require_dense_quant_caps(NemoChonkDenseQuant dq);
+
 std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfig cfg, uint32_t context,
                                               LayerRange range, std::shared_ptr<TpComm> comm = {},
                                               size_t expert_budget = 0, size_t keep_free = 0,

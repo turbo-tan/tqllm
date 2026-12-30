@@ -31,6 +31,26 @@ size_t elements(const GgufTensor & t) {
 
 }  // namespace
 
+bool nemochonk_can_dense_requant() {
+    return has_bf16() && weight_format(1020u) != nullptr;
+}
+
+void nemochonk_require_dense_quant_caps(NemoChonkDenseQuant dq) {
+    const bool has_q8e = nemochonk_can_dense_requant();
+    const bool has_fp8 = has_mma_m16n8() && weight_format(GGML_MXFP8) != nullptr;
+    const bool has_nvfp4 = has_mma_m16n8() && weight_format(1018u) != nullptr;
+    if (!nemochonk_dense_quant_supported(dq, has_q8e, has_fp8, has_nvfp4)) {
+        if (dq == NemoChonkDenseQuant::Q8_0) {
+            throw std::invalid_argument(
+                "NemoChonk: --dense-quant q8_0 requires Q8E dense requantization (use --dense-quant off)");
+        }
+        throw std::invalid_argument(
+            has_q8e
+                ? "NemoChonk: --dense-quant fp8/nvfp4 requires sm_80+ MMA dense requantization (use --dense-quant off or q8_0)"
+                : "NemoChonk: --dense-quant requires MMA dense requantization (use --dense-quant off)");
+    }
+}
+
 void nemochonk_check(cudaError_t status, const char * what) {
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("nemochonk: ") + what + ": " + cudaGetErrorString(status));
@@ -246,8 +266,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     if (mtp_enabled && !cfg.has_mtp)
         throw std::invalid_argument("nemochonk: --mtp requested but checkpoint has no MTP head");
     require_bf16("NemoChonk");
-    if (dense_quant_mode != NemoChonkDenseQuant::Off && !has_mma_m16n8())
-        throw std::invalid_argument("NemoChonk: --dense-quant requires MMA dense requantization (use --dense-quant off)");
+    nemochonk_require_dense_quant_caps(dense_quant_mode);
     if (cudaGetDevice(&owner_dev) != cudaSuccess) {
         (void)cudaGetLastError();
         owner_dev = 0;
