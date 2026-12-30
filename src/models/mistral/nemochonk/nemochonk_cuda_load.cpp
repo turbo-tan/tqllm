@@ -39,10 +39,14 @@ bool nemochonk_can_fp8_requant() {
     return has_bf16() && weight_format(GGML_MXFP8) != nullptr;
 }
 
+bool nemochonk_can_nvfp4_requant() {
+    return has_bf16() && weight_format(1018u) != nullptr;
+}
+
 void nemochonk_require_dense_quant_caps(NemoChonkDenseQuant dq) {
     const bool has_q8e = nemochonk_can_dense_requant();
     const bool has_fp8 = nemochonk_can_fp8_requant();
-    const bool has_nvfp4 = has_mma_m16n8() && weight_format(1018u) != nullptr;
+    const bool has_nvfp4 = nemochonk_can_nvfp4_requant();
     if (!nemochonk_dense_quant_supported(dq, has_q8e, has_fp8, has_nvfp4)) {
         if (dq == NemoChonkDenseQuant::Q8_0) {
             throw std::invalid_argument(
@@ -56,8 +60,8 @@ void nemochonk_require_dense_quant_caps(NemoChonkDenseQuant dq) {
         }
         throw std::invalid_argument(
             has_q8e
-                ? "NemoChonk: --dense-quant nvfp4 requires sm_80+ MMA dense requantization (use --dense-quant off or q8_0)"
-                : "NemoChonk: --dense-quant requires MMA dense requantization (use --dense-quant off)");
+                ? "NemoChonk: --dense-quant nvfp4 requires NVF4 dense requantization (use --dense-quant off or q8_0)"
+                : "NemoChonk: --dense-quant nvfp4 requires NVF4 dense requantization (use --dense-quant off)");
     }
 }
 

@@ -43,7 +43,8 @@ struct NemoChonkRankMemory {
     uint32_t mxfp8_native = 0, nvfp4_native = 0;
     uint32_t can_requant = 1;
     uint16_t has_mma = 1;
-    uint16_t can_fp8 = 1;
+    uint8_t can_fp8 = 1;
+    uint8_t can_nvfp4 = 1;
 };
 
 // The `mma` of a split's shared plan: one card without the tensor-core kernels stores its 64-column IQ4_NL rows at twice the size
@@ -57,10 +58,9 @@ inline bool nemochonk_split_dense_quant_supported(NemoChonkDenseQuant dq,
                                                   const std::vector<NemoChonkRankMemory> & ranks) noexcept {
     if (dq == NemoChonkDenseQuant::Off) return true;
     if (ranks.empty()) return false;
-    const bool all_q8e = std::all_of(ranks.begin(), ranks.end(), [](const auto & r) { return r.can_requant != 0; });
-    const bool all_fp8 = std::all_of(ranks.begin(), ranks.end(), [](const auto & r) { return r.can_fp8 != 0; });
-    const bool all_nvfp4 = all_q8e && nemochonk_split_mma(ranks);
-    return nemochonk_dense_quant_supported(dq, all_q8e, all_fp8, all_nvfp4);
+    return std::all_of(ranks.begin(), ranks.end(), [&](const auto & r) {
+        return nemochonk_dense_quant_supported(dq, r.can_requant != 0, r.can_fp8 != 0, r.can_nvfp4 != 0);
+    });
 }
 
 // One format for all ranks of a split, from the same facts on every rank: "auto" on each GPU's own free memory could
@@ -73,7 +73,7 @@ inline NemoChonkDenseQuant nemochonk_resolve_split_dense_quant(const std::string
     for (const auto & r : ranks) {
         room += r.room;
         mxfp8 = mxfp8 && r.mxfp8_native && r.can_fp8;
-        nvfp4 = nvfp4 && r.nvfp4_native;
+        nvfp4 = nvfp4 && r.nvfp4_native && r.can_nvfp4;
         can_requant = can_requant && r.can_requant;
     }
     return nemochonk_resolve_dense_quant(mode, mxfp8, nvfp4, room < need, can_requant);
@@ -100,6 +100,12 @@ inline bool nemochonk_should_quantize_dense_mat(uint32_t src_type, int rows, int
     if (mode == NemoChonkDenseQuant::NvFp4) return rows >= 64 && (rows % 16) == 0 && cols >= 64 && (cols % 64) == 0;
     const int align = (mode == NemoChonkDenseQuant::Q8_0) ? 64 : 32;
     return rows >= 64 && cols >= align && (cols % align) == 0;
+}
+
+inline bool nemochonk_dense_has_fused_gemm(uint32_t eff_type, uint64_t cols, bool mma) noexcept {
+    return mma && (cols % 64u) == 0u &&
+           (eff_type == GGML_Q8_0 || eff_type == GGML_IQ4_NL || eff_type == GGML_Q6_K ||
+            eff_type == GGML_NVFP4G || eff_type == 1018u);
 }
 
 inline uint64_t nemochonk_dense_quant_bytes(int rows, int cols, NemoChonkDenseQuant mode) noexcept {

@@ -29,11 +29,13 @@ inline void run_dense_quant_plan_tests(CheckFn && check) {
     {
         // 60 GB of weights on GPUs with 40 and 24 GB free. Each GPU alone saw 2 x 40 (fits) or 2 x 24 (tight): two formats.
         constexpr uint64_t GB = 1000000000u;
-        const NemoChonkRankMemory big{40 * GB, 1, 1, 1, 1, 1}, small{24 * GB, 1, 1, 1, 1, 1},
-            old{24 * GB, 0, 0, 1, 1, 1}, no_rq{24 * GB, 0, 0, 0, 0, 0},
-            q8_nomma{30 * GB, 0, 0, 1, 0, 0}, fp8_nomma{30 * GB, 1, 0, 1, 0, 1},
-            fp8_soft{30 * GB, 0, 0, 1, 0, 1}, fp8_bad{30 * GB, 1, 0, 1, 0, 0};
-        check(NemoChonkRankMemory{}.can_fp8 == 1u, "NemoChonkRankMemory: can_fp8 defaults to 1 like can_requant/has_mma");
+        const NemoChonkRankMemory big{40 * GB, 1, 1, 1, 1, 1, 1}, small{24 * GB, 1, 1, 1, 1, 1, 1},
+            old{24 * GB, 0, 0, 1, 1, 1, 1}, no_rq{24 * GB, 0, 0, 0, 0, 0, 0},
+            q8_nomma{30 * GB, 0, 0, 1, 0, 0, 0}, fp8_nomma{30 * GB, 1, 0, 1, 0, 1, 0},
+            fp8_soft{30 * GB, 0, 0, 1, 0, 1, 0}, fp8_bad{30 * GB, 1, 0, 1, 0, 0, 0},
+            nvf4_nomma{30 * GB, 1, 0, 1, 0, 1, 1}, nvf4_bad{30 * GB, 1, 1, 1, 0, 1, 0};
+        check(NemoChonkRankMemory{}.can_fp8 == 1u && NemoChonkRankMemory{}.can_nvfp4 == 1u,
+              "NemoChonkRankMemory: can_fp8 and can_nvfp4 default to 1 like can_requant/has_mma");
         check(nemochonk_resolve_split_dense_quant("auto", {big, big}, 60 * GB) !=
                   nemochonk_resolve_split_dense_quant("auto", {small, small}, 60 * GB),
               "split dense quant: the two GPUs' own views differ");
@@ -61,7 +63,7 @@ inline void run_dense_quant_plan_tests(CheckFn && check) {
               nemochonk_dense_quant_supported(NemoChonkDenseQuant::Fp8, true, true, false) &&
               nemochonk_dense_quant_supported(NemoChonkDenseQuant::NvFp4, true, true, true) &&
               !nemochonk_dense_quant_supported(static_cast<NemoChonkDenseQuant>(99), true, true, true),
-              "dense_quant_supported: Q8_0 decoupled from MMA Fp8/NvFp4 and unknown enum fails closed");
+              "dense_quant_supported: Q8_0/Fp8/NvFp4 capabilities and fail-closed unknown enum");
         check(nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::Off, {}) &&
               nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::Q8_0, {big, q8_nomma}) &&
               !nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::Q8_0, {big, no_rq}) &&
@@ -73,9 +75,14 @@ inline void run_dense_quant_plan_tests(CheckFn && check) {
               nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::Fp8, {fp8_soft, fp8_nomma}) &&
               !nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::Fp8, {big, fp8_bad}) &&
               !nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::NvFp4, {fp8_nomma, fp8_nomma}) &&
+              !nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::NvFp4, {big, nvf4_bad}) &&
+              nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::NvFp4, {nvf4_nomma, nvf4_nomma}) &&
+              nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::NvFp4, {big, nvf4_nomma}) &&
               nemochonk_split_dense_quant_supported(NemoChonkDenseQuant::NvFp4, {big, old}),
               "split_dense_quant_supported: hybrid rank capabilities fail closed identically on every rank");
         check(nemochonk_resolve_split_dense_quant("auto", {fp8_nomma, fp8_nomma}, 90 * GB) == NemoChonkDenseQuant::Fp8 &&
+              nemochonk_resolve_split_dense_quant("auto", {nvf4_nomma, nvf4_nomma}, 90 * GB) == NemoChonkDenseQuant::Fp8 &&
+              nemochonk_resolve_split_dense_quant("auto", {big, nvf4_bad}, 90 * GB) == NemoChonkDenseQuant::Fp8 &&
               nemochonk_resolve_split_dense_quant("auto", {old, fp8_nomma}, 90 * GB) == NemoChonkDenseQuant::Q8_0 &&
               nemochonk_resolve_split_dense_quant("auto", {fp8_soft, fp8_nomma}, 90 * GB) == NemoChonkDenseQuant::Q8_0 &&
               nemochonk_resolve_split_dense_quant("auto", {big, fp8_bad}, 90 * GB) == NemoChonkDenseQuant::Q8_0 &&
@@ -239,17 +246,32 @@ inline void run_dense_quant_plan_tests(CheckFn && check) {
         t.bytes = rows * (cols / 128u) * 76u;
     }
     const auto p_stored = nemochonk_plan_vram(gd_stored, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Off, 0, /*mma=*/true);
+    const auto p_stored_nomma = nemochonk_plan_vram(gd_stored, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Off, 0, /*mma=*/false);
+    const auto p_fp4_nomma = nemochonk_plan_vram(gd, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::NvFp4, 0, /*mma=*/false);
     check(p_stored.non_expert_bytes == p_fp4.non_expert_bytes &&
           p_stored.head_bytes == p_fp4.head_bytes &&
-          p_stored.scratch_per_rank_bytes == p_fp4.scratch_per_rank_bytes,
-          "plan_vram: stored GGML_NVFP4G dense matches NvFp4 bytes and scratch");
-    // BF16 planned with Off keeps no dequant buffer, so what is left differs by the smaller weights only.
+          p_stored.scratch_per_rank_bytes == p_fp4.scratch_per_rank_bytes &&
+          p_stored_nomma.scratch_per_rank_bytes == p_fp4_nomma.scratch_per_rank_bytes &&
+          p_fp4_nomma.scratch_per_rank_bytes - p_fp4.scratch_per_rank_bytes == expected_q8_dq,
+          "plan_vram: stored GGML_NVFP4G matches NvFp4 bytes and scratch on MMA (no dequant_half) and non-MMA (dequant_half)");
+    // BF16 planned with Off keeps no dequant buffer; on MMA cards stored GGML_NVFP4G keeps no dequant buffer either,
+    // while non-MMA cards budget permanent dequant_half (sized to gdp_fused for stored Off when GDP layers exist,
+    // and to the largest non-head projection for load-time NvFp4 where sensitive alpha/beta stay BF16).
     constexpr uint64_t kCap = uint64_t(8) << 30;
-    const auto b_off = nemochonk_plan_budget(gd, dcfg, 4096, kCap, -1, false);
-    const auto b_stored = nemochonk_plan_budget(gd_stored, dcfg, 4096, kCap, -1, false);
-    check(b_off.fixed_device_bytes - b_stored.fixed_device_bytes ==
-              (p_off.non_expert_bytes + p_off.head_bytes) - (p_stored.non_expert_bytes + p_stored.head_bytes),
-          "plan_budget: stored GGML_NVFP4G keeps no dequant buffer");
+    const uint64_t expected_gdp_dq =
+        (uint64_t(dcfg.gdp_n_head) * uint64_t(dcfg.gdp_dk) * uint64_t(1 + dcfg.gdp_r) +
+         uint64_t(dcfg.gdp_inner) * uint64_t(1 + dcfg.gdp_r) +
+         uint64_t(dcfg.gdp_n_head) * uint64_t(1 + dcfg.gdp_r)) *
+        uint64_t(dcfg.hidden) * 2u;
+    const auto b_off = nemochonk_plan_budget(gd, dcfg, 4096, kCap, -1, false, true, 4096, NemoChonkDenseQuant::Off, 0, /*mma=*/true);
+    const auto b_stored_mma = nemochonk_plan_budget(gd_stored, dcfg, 4096, kCap, -1, false, true, 4096, NemoChonkDenseQuant::Off, 0, /*mma=*/true);
+    const auto b_stored_nomma = nemochonk_plan_budget(gd_stored, dcfg, 4096, kCap, -1, false, true, 4096, NemoChonkDenseQuant::Off, 0, /*mma=*/false);
+    const auto b_fp4_nomma = nemochonk_plan_budget(gd, dcfg, 4096, kCap, -1, false, true, 4096, NemoChonkDenseQuant::NvFp4, 0, /*mma=*/false);
+    check(b_off.fixed_device_bytes - b_stored_mma.fixed_device_bytes ==
+              (p_off.non_expert_bytes + p_off.head_bytes) - (p_stored.non_expert_bytes + p_stored.head_bytes) &&
+          b_fp4_nomma.fixed_device_bytes - b_stored_mma.fixed_device_bytes == expected_q8_dq &&
+          b_stored_nomma.fixed_device_bytes - b_stored_mma.fixed_device_bytes == expected_gdp_dq,
+          "plan_budget: stored GGML_NVFP4G and requantized NvFp4 omit dequant_half on MMA and reserve it on non-MMA");
 
     // Budget planner threads mxfp8_native cleanly for both stored GGML_MXFP8 (Off) and BF16 (--dense-quant fp8).
     const auto b_mx_rdna4 = nemochonk_plan_budget(gd_mx, dcfg, 4096, kCap, -1, false, true, 4096,
