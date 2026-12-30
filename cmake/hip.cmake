@@ -235,6 +235,7 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/moe_hip.hip
   ${TQ_HIP_SRC}/nemochonk_attn_hip.hip
   ${TQ_HIP_SRC}/ds41_idx_hip.hip
+  ${TQ_HIP_SRC}/ds41_attn_mqa_hip.hip
   ${TQ_HIP_SRC}/ds41_stubs_hip.cpp
   ${TQ_HIP_SRC}/nemochonk_stubs_hip.cpp
   ${TQ_HIP_SRC}/builtin_hip.cpp
