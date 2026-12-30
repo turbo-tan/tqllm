@@ -36,7 +36,6 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
-#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -99,6 +98,17 @@ uint32_t fbits(float x) {
     return u;
 }
 
+uint16_t hbits(__half h) {
+    uint16_t u = 0;
+    std::memcpy(&u, &h, sizeof u);
+    return u;
+}
+
+void update_max_finite(double & acc, double got, double ref) {
+    CHK(std::isfinite(got) && std::isfinite(ref));
+    acc = std::max(acc, std::fabs(got - ref));
+}
+
 float decode_e2m1_host(uint32_t c) {
     const uint32_t m = c & 7u;
     const uint32_t mag = m <= 1u ? (m ? 0x3f000000u : 0u) : (0x3f000000u + (m << 22));
@@ -130,7 +140,7 @@ void test_ds41_stubs_and_caps() {
     const auto caps = tqllm::device_caps();
     CHK(caps.bf16 && !caps.mma_m16n8 && caps.dp4a);
 
-    // Optional sm_80+ TC / cp.async stubs must return false so host code falls back cleanly.
+    // Null-pointer calls on implemented indexer entrypoints and unavailable MQA stubs must return false cleanly.
     CHK(!tqllm_cuda::ds41_dequant_ik_fp4_to_f16(nullptr, nullptr, 1, 128, nullptr));
     CHK(!tqllm_cuda::ds41_idx_score_tc_fp4(nullptr, nullptr, nullptr, nullptr, nullptr,
                                            32, 128, 8, false, 2, 0, 1, 1, 1, 1, nullptr));
@@ -900,6 +910,210 @@ void test_indexer_and_mqa_and_dspark() {
     std::fprintf(stderr, "ds41-hip: indexer radix top-k + MQA (FP32/FP4/FP16/Split-K D=512&96) + DSpark + strided-batched GEMM OK\n");
 }
 
+void test_ds41_wmma_idx() {
+    constexpr int H = 32, ID = 128, B = 8;
+    const size_t ik_rb = tqllm_cuda::ds41_fp4_row_bytes(ID, 32);
+
+    // 1. ds41_dequant_ik_fp4_to_f16: normal E8M0 (103..140) + underflow/subnormal (0, 102) + overflow/Inf saturation
+    //    (141, 200, 253, 254, 255 matching CUDA idx_clamp_h16) + trailing guard + invalid-arg refusals.
+    {
+        const int n_rows = 77;
+        std::vector<uint8_t> raw(size_t(n_rows) * ik_rb, 0u);
+        std::vector<uint16_t> want_h(size_t(n_rows) * ID, 0u);
+        static constexpr uint8_t kExps[11] = {0u, 102u, 103u, 113u, 127u, 140u, 141u, 200u, 253u, 254u, 255u};
+        for (int r = 0; r < n_rows; ++r) {
+            uint8_t * rp = raw.data() + size_t(r) * ik_rb;
+            for (int blk = 0; blk < 4; ++blk) {
+                const uint8_t eb = kExps[(r + blk) % 11];
+                rp[64 + blk] = eb;
+                const float sc = decode_e8m0_host(eb);
+                for (int j = 0; j < 16; ++j) {
+                    const uint32_t c0 = uint32_t((r * 7 + blk * 3 + j) & 15);
+                    const uint32_t c1 = uint32_t((r * 5 + blk * 11 + j + 8) & 15);
+                    rp[blk * 16 + j] = uint8_t(c0 | (c1 << 4));
+                    auto ref_h = [&](uint32_t c) -> uint16_t {
+                        const float v = decode_e2m1_host(c) * sc;
+                        // Matches CUDA ds41_idx_tc.cu::idx_clamp_h16 = fminf(fmaxf(v, -65504.f), 65504.f).
+                        const float cl = std::fmin(std::fmax(v, -65504.f), 65504.f);
+                        return hbits(__float2half_rn(cl));
+                    };
+                    want_h[size_t(r) * ID + size_t(blk * 32 + 2 * j + 0)] = ref_h(c0);
+                    want_h[size_t(r) * ID + size_t(blk * 32 + 2 * j + 1)] = ref_h(c1);
+                }
+            }
+        }
+        DevBuf<uint8_t> d_ik(raw.size() + 16);
+        DevBuf<__half> d_f16(size_t(n_rows) * ID + 8);
+        d_ik.put(raw);
+        ck(cudaMemset(d_f16.p, 0xff, (size_t(n_rows) * ID + 8) * sizeof(__half)));
+        CHK(!tqllm_cuda::ds41_dequant_ik_fp4_to_f16(d_ik.p + 1, d_f16.p, n_rows, ID, nullptr));
+        CHK(!tqllm_cuda::ds41_dequant_ik_fp4_to_f16(d_ik.p, d_f16.p + 1, n_rows, ID, nullptr));
+        CHK(!tqllm_cuda::ds41_dequant_ik_fp4_to_f16(d_ik.p, d_f16.p, n_rows, 64, nullptr));
+        CHK(!tqllm_cuda::ds41_dequant_ik_fp4_to_f16(d_ik.p, d_f16.p, 0, ID, nullptr));
+        CHK(tqllm_cuda::ds41_dequant_ik_fp4_to_f16(d_ik.p, d_f16.p, n_rows, ID, nullptr));
+        ck(cudaDeviceSynchronize());
+        const auto got = d_f16.get(size_t(n_rows) * ID + 8);
+        for (size_t i = 0; i < size_t(n_rows) * ID; ++i) {
+            CHK(hbits(got[i]) == want_h[i]);
+        }
+        for (size_t i = size_t(n_rows) * ID; i < got.size(); ++i) {
+            CHK(hbits(got[i]) == 0xffffu);
+        }
+    }
+
+    // 2. ds41_idx_score_tc_fp4: unmasked ik_f16 (T=7), masked ik_f16 across >256 blocks (skip_masked_writes=false/true),
+    //    on-the-fly FP4 (T=1 unmasked + T=5 masked skip_w=false/true with d_pos & max_valid_cap > valid_len), + refusals.
+    {
+        const int T = 9, ratio = 2, pos0 = 4200, rows = (pos0 + T) / ratio;  // 2104 rows -> 263 blocks (> 256)
+        const int stride = rows + 24;
+        const int max_blk = (rows + B - 1) / B;
+        std::vector<float> hq(size_t(T) * H * ID), hw(size_t(T) * H), hk_src(size_t(rows) * ID);
+        for (size_t i = 0; i < hq.size(); ++i) hq[i] = 0.25f * std::sin(float(i * 13 + 1) * 0.017f);
+        for (size_t i = 0; i < hw.size(); ++i) hw[i] = (std::cos(float(i * 7 + 3)) - 0.1f) / 64.f;
+        for (size_t i = 0; i < hk_src.size(); ++i) hk_src[i] = 0.35f * std::cos(float(i * 11 + 5) * 0.013f);
+
+        DevBuf<float> d_q(hq.size()), d_w(hw.size()), d_k_f32(hk_src.size());
+        DevBuf<uint8_t> d_k_fp4(size_t(rows) * ik_rb);
+        DevBuf<__half> d_k_f16(size_t(rows) * ID);
+        d_q.put(hq); d_w.put(hw); d_k_f32.put(hk_src);
+        tqllm_cuda::ds41_fp4_round(d_q.p, T * H, ID, 32, false, nullptr);
+        tqllm_cuda::ds41_ckv_write_fp4(nullptr, d_k_f32.p, nullptr, d_k_fp4.p, 0, ID, 0, rows, nullptr);
+        tqllm_cuda::ds41_fp4_round(d_k_f32.p, rows, ID, 32, false, nullptr);
+        CHK(tqllm_cuda::ds41_dequant_ik_fp4_to_f16(d_k_fp4.p, d_k_f16.p, rows, ID, nullptr));
+        ck(cudaDeviceSynchronize());
+        const auto rq = d_q.get(hq.size());
+        const auto rk = d_k_f32.get(hk_src.size());
+
+        auto ref_score = [&](int t, int k) -> double {
+            double s = 0.0;
+            for (int h = 0; h < H; ++h) {
+                double dot = 0.0;
+                const float * qp = rq.data() + (size_t(t) * H + h) * ID;
+                const float * kp = rk.data() + size_t(k) * ID;
+                for (int d = 0; d < ID; ++d) dot += double(qp[d]) * double(kp[d]);
+                if (dot > 0.0) s += dot * double(hw[size_t(t) * H + h]);
+            }
+            return s;
+        };
+
+        DevBuf<float> d_sc(size_t(T) * stride);
+        // 2a. Unmasked ik_f16 (T=7 exercises partial last 4-token CTA + padded stride + 0xFF sentinel)
+        ck(cudaMemset(d_sc.p, 0xff, size_t(T) * stride * sizeof(float)));
+        CHK(tqllm_cuda::ds41_idx_score_tc_fp4(d_q.p, d_w.p, d_k_fp4.p, nullptr, d_sc.p,
+                                              H, ID, B, false, ratio, pos0, (pos0 + 7) / ratio,
+                                              stride, max_blk, 7, nullptr, nullptr, d_k_f16.p, false));
+        ck(cudaDeviceSynchronize());
+        {
+            const auto got = d_sc.get(size_t(7) * stride);
+            double md = 0.0;
+            for (int t = 0; t < 7; ++t) {
+                const int vl = (pos0 + t + 1) / ratio;
+                for (int k = 0; k < vl; ++k) CHK(std::isfinite(got[size_t(t) * stride + k]));
+                for (int k : {0, 1, 15, 16, 31, 32, 47, 48, 63, 64, 511, vl - 2, vl - 1}) {
+                    update_max_finite(md, double(got[size_t(t) * stride + k]), ref_score(t, k));
+                }
+                for (int k = vl; k < stride; ++k) CHK(fbits(got[size_t(t) * stride + k]) == 0xffffffffu);
+            }
+            CHK(md < 1e-4);
+        }
+
+        // 2b. Masked ik_f16 (T=9, 3 windows: window 0 sparse, window 1 completely empty, window 2 sparse;
+        //     multi-128-block-window CTA coverage + full causal tail sentinel check)
+        std::vector<uint8_t> h_mask(size_t(T) * max_blk, 0u);
+        for (int t = 0; t < T; ++t) {
+            for (int b = 0; b < max_blk; ++b) {
+                if (b >= 128 && b < 256) continue;  // empty middle window
+                if (((b * 5 + t * 3) % 19) == 0 || b == max_blk - 1) h_mask[size_t(t) * max_blk + b] = 1u;
+            }
+        }
+        DevBuf<uint8_t> d_mask(h_mask.size());
+        d_mask.put(h_mask);
+        for (bool skip_w : {false, true}) {
+            ck(cudaMemset(d_sc.p, 0xff, size_t(T) * stride * sizeof(float)));
+            CHK(tqllm_cuda::ds41_idx_score_tc_fp4(d_q.p, d_w.p, d_k_fp4.p, d_mask.p, d_sc.p,
+                                                  H, ID, B, true, ratio, pos0, rows,
+                                                  stride, max_blk, T, nullptr, nullptr, d_k_f16.p, skip_w));
+            ck(cudaDeviceSynchronize());
+            const auto got = d_sc.get(size_t(T) * stride);
+            double md = 0.0;
+            for (int t = 0; t < T; ++t) {
+                const int vl = (pos0 + t + 1) / ratio;
+                for (int b = 0; b < max_blk; ++b) {
+                    const bool act = h_mask[size_t(t) * max_blk + b] != 0u;
+                    const int k0 = b * B;
+                    const int k1 = std::min(vl, k0 + B);
+                    for (int k = k0; k < k1; ++k) {
+                        const float v = got[size_t(t) * stride + k];
+                        if (act) {
+                            update_max_finite(md, double(v), ref_score(t, k));
+                        } else if (skip_w) {
+                            CHK(fbits(v) == 0xffffffffu);
+                        } else {
+                            CHK(std::isinf(v) && v < 0.f);
+                        }
+                    }
+                }
+                for (int k = vl; k < stride; ++k) CHK(fbits(got[size_t(t) * stride + k]) == 0xffffffffu);
+            }
+            CHK(md < 1e-4);
+        }
+
+        // 2c. On-the-fly FP4 path (ik_f16 == nullptr): T=1 unmasked + T=5 masked (skip_w=false/true) with d_pos & max_valid > vl
+        {
+            const int dpos_val = 200;  // actual valid_len = 100..102, much smaller than max_valid = rows (2104)
+            DevBuf<int> d_pos(1);
+            d_pos.put({dpos_val});
+            ck(cudaMemset(d_sc.p, 0xff, size_t(1) * stride * sizeof(float)));
+            CHK(tqllm_cuda::ds41_idx_score_tc_fp4(d_q.p, d_w.p, d_k_fp4.p, nullptr, d_sc.p,
+                                                  H, ID, B, false, ratio, 0, rows,
+                                                  stride, max_blk, 1, nullptr, d_pos.p, nullptr, false));
+            ck(cudaDeviceSynchronize());
+            {
+                const auto got1 = d_sc.get(size_t(stride));
+                const int vl = (dpos_val + 1) / ratio;
+                double md = 0.0;
+                for (int k = 0; k < vl; ++k) update_max_finite(md, double(got1[size_t(k)]), ref_score(0, k));
+                for (int k = vl; k < stride; ++k) CHK(fbits(got1[size_t(k)]) == 0xffffffffu);
+                CHK(md < 1e-4);
+            }
+            for (bool skip_w : {false, true}) {
+                ck(cudaMemset(d_sc.p, 0xff, size_t(5) * stride * sizeof(float)));
+                CHK(tqllm_cuda::ds41_idx_score_tc_fp4(d_q.p, d_w.p, d_k_fp4.p, d_mask.p, d_sc.p,
+                                                      H, ID, B, true, ratio, 0, rows,
+                                                      stride, max_blk, 5, nullptr, d_pos.p, nullptr, skip_w));
+                ck(cudaDeviceSynchronize());
+                const auto got = d_sc.get(size_t(5) * stride);
+                double md = 0.0;
+                for (int t = 0; t < 5; ++t) {
+                    const int vl = (dpos_val + t + 1) / ratio;
+                    for (int k = 0; k < vl; ++k) {
+                        const bool act = h_mask[size_t(t) * max_blk + (k / B)] != 0u;
+                        const float v = got[size_t(t) * stride + k];
+                        if (act) update_max_finite(md, double(v), ref_score(t, k));
+                        else if (skip_w) CHK(fbits(v) == 0xffffffffu);
+                        else CHK(std::isinf(v) && v < 0.f);
+                    }
+                    for (int k = vl; k < stride; ++k) CHK(fbits(got[size_t(t) * stride + k]) == 0xffffffffu);
+                }
+                CHK(md < 1e-4);
+            }
+        }
+
+        // 2d. Refusals
+        CHK(!tqllm_cuda::ds41_idx_score_tc_fp4(d_q.p, d_w.p, d_k_fp4.p, nullptr, d_sc.p,
+                                               16, ID, B, false, ratio, pos0, rows, stride, max_blk, 4, nullptr));
+        CHK(!tqllm_cuda::ds41_idx_score_tc_fp4(d_q.p, d_w.p, d_k_fp4.p, nullptr, d_sc.p,
+                                               H, 64, B, false, ratio, pos0, rows, stride, max_blk, 4, nullptr));
+        CHK(!tqllm_cuda::ds41_idx_score_tc_fp4(d_q.p, d_w.p, d_k_fp4.p, nullptr, d_sc.p,
+                                               H, ID, B, true, ratio, pos0, rows, stride, max_blk, 4, nullptr));
+        CHK(!tqllm_cuda::ds41_idx_score_tc_fp4(d_q.p, d_w.p, d_k_fp4.p, nullptr, d_sc.p,
+                                               H, ID, B, false, 0, pos0, rows, stride, max_blk, 4, nullptr));
+        CHK(!tqllm_cuda::ds41_idx_score_tc_fp4(d_q.p + 1, d_w.p, d_k_fp4.p, nullptr, d_sc.p,
+                                               H, ID, B, false, ratio, pos0, rows, stride, max_blk, 4, nullptr));
+    }
+    std::fprintf(stderr, "ds41-hip: WMMA FP16 indexer (dequant IK + unmasked/masked/FP4 + refusals) OK\n");
+}
+
 void test_f32_cpu_ref_parity() {
     using namespace tqllm;
     using ST = tqllm_test::SafetensorEntry;
@@ -1226,6 +1440,7 @@ int main() {
         test_moe_cpu_mailbox();
         test_hc_and_basic_kernels();
         test_indexer_and_mqa_and_dspark();
+        test_ds41_wmma_idx();
         test_f32_cpu_ref_parity();
         test_fitq2_end_to_end_parity();
     } catch (const std::exception & ex) {

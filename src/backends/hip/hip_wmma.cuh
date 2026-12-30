@@ -5,7 +5,9 @@
 #include "hip_device.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
+#include <cmath>
 #include <cstdint>
 
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__GFX11__) && !defined(__GFX12__)
@@ -151,10 +153,45 @@ __device__ __forceinline__ BF16Frag load_bf16_frag_col(const uint16_t * base, ui
 #endif
 }
 
+// Unconditionally saturate to [-65504, 65504] (matching CUDA idx_clamp_h16 for E8M0 overflow saturation).
+__device__ __forceinline__ float clamp_f16_sat(float x) {
+    return fminf(fmaxf(x, -65504.0f), 65504.0f);
+}
+
+namespace detail {
+template <class FragT, class Pack4Fn>
+__device__ __forceinline__ FragT load_16bit_frag_from_f32(const float * row16, uint32_t lane, Pack4Fn && pack4) {
+#if defined(__GFX12__)
+    const float * p = row16 + ((lane >> 4) << 3);
+    struct U2x2 { uint2 a, b; };
+    return __builtin_bit_cast(FragT, U2x2{
+        pack4(*reinterpret_cast<const float4 *>(p)),
+        pack4(*reinterpret_cast<const float4 *>(p + 4))});
+#else
+    (void) lane;
+    struct U2x4 { uint2 a, b, c, d; };
+    return __builtin_bit_cast(FragT, U2x4{
+        pack4(*reinterpret_cast<const float4 *>(row16 + 0)),
+        pack4(*reinterpret_cast<const float4 *>(row16 + 4)),
+        pack4(*reinterpret_cast<const float4 *>(row16 + 8)),
+        pack4(*reinterpret_cast<const float4 *>(row16 + 12))});
+#endif
+}
+}  // namespace detail
+
+// Convert a 16-byte-aligned 16-float row directly into a wave32 16x16 FP16 fragment, saturating +/-Inf to +/-65504.
+__device__ __forceinline__ F16Frag load_f16_frag_from_f32_sat(const float * row16, uint32_t lane) {
+    return detail::load_16bit_frag_from_f32<F16Frag>(row16, lane, [](float4 f) -> uint2 {
+        const __half2 h0 = __floats2half2_rn(clamp_f16_sat(f.x), clamp_f16_sat(f.y));
+        const __half2 h1 = __floats2half2_rn(clamp_f16_sat(f.z), clamp_f16_sat(f.w));
+        return make_uint2(*reinterpret_cast<const uint32_t *>(&h0), *reinterpret_cast<const uint32_t *>(&h1));
+    });
+}
+
 // Convert a 16-byte-aligned 16-float row (optionally prescaled) directly into a wave32 16x16 BF16 fragment.
 template <bool kScaled = false>
 __device__ __forceinline__ BF16Frag load_bf16_frag_from_f32(const float * row16, uint32_t lane, float scale = 1.0f) {
-    auto pack4 = [scale](float4 f) -> uint2 {
+    return detail::load_16bit_frag_from_f32<BF16Frag>(row16, lane, [scale](float4 f) -> uint2 {
         const float f0 = kScaled ? (f.x * scale) : f.x;
         const float f1 = kScaled ? (f.y * scale) : f.y;
         const float f2 = kScaled ? (f.z * scale) : f.z;
@@ -164,22 +201,7 @@ __device__ __forceinline__ BF16Frag load_bf16_frag_from_f32(const float * row16,
         const uint32_t w1 = uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(f2))) |
                             (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(f3))) << 16);
         return make_uint2(w0, w1);
-    };
-#if defined(__GFX12__)
-    const float * p = row16 + ((lane >> 4) << 3);
-    struct U2x2 { uint2 a, b; };
-    return __builtin_bit_cast(BF16Frag, U2x2{
-        pack4(*reinterpret_cast<const float4 *>(p)),
-        pack4(*reinterpret_cast<const float4 *>(p + 4))});
-#else
-    (void) lane;
-    struct U2x4 { uint2 a, b, c, d; };
-    return __builtin_bit_cast(BF16Frag, U2x4{
-        pack4(*reinterpret_cast<const float4 *>(row16 + 0)),
-        pack4(*reinterpret_cast<const float4 *>(row16 + 4)),
-        pack4(*reinterpret_cast<const float4 *>(row16 + 8)),
-        pack4(*reinterpret_cast<const float4 *>(row16 + 12))});
-#endif
+    });
 }
 
 // Compute C[a][b] += sum_{k=0..15} A[a][k] * B[b][k] across wave32.
