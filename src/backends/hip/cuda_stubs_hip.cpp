@@ -33,7 +33,7 @@ void register_fp8t() {}
 void register_fq4() {}
 void register_fitq() {}
 
-// Unported CUDA KV formats remain unregistered on HIP (bf16, qsa-q8, qsa-q8q4 are registered by kv_dense.cpp).
+// Unported CUDA KV formats remain unregistered on HIP (bf16, qsa-q8, qsa-q8q4 are registered by kv_qsa_hip.hip).
 void register_kv_turbo() {}
 void register_kv_tq3() {}
 void register_kv_tq3k_tq2v() {}
