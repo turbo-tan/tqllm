@@ -274,6 +274,8 @@ inline void format_binary_bytes(char * dst, size_t n, size_t bytes) {
     else
         std::snprintf(dst, n, "%.0f MiB", double(bytes) / double(kMiB));
 }
+inline constexpr const char * kPleHostGatherFallback = "using host gather";
+
 // Unconditional warning text when an optional GPU table (PLE, token_embd) is not mapped due to headroom.
 // Avoids the word "skip" so tools/gate.sh does not treat deliberate refusal test output as a skipped test.
 inline std::string format_gpu_table_skip_warning(const char * label, size_t table_bytes, size_t avail_bytes,

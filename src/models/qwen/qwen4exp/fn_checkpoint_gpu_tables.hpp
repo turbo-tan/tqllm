@@ -32,7 +32,7 @@ inline void Checkpoint::prepare_gpu_ple(size_t keep_host) const {
     const size_t avail = tqllm::host_available_bytes(mem_text);
     if (!f.is_warmed("per_layer_token_embd.weight")) {
         const std::string msg = tqllm::flashnext::format_gpu_table_unwarmed_warning(
-            "PLE", size_t(t.bytes), avail, "using host gather (~35-40% slower decode)");
+            "PLE", size_t(t.bytes), avail, tqllm::flashnext::kPleHostGatherFallback);
         std::fputs(msg.c_str(), stderr);
         return;
     }
@@ -41,7 +41,7 @@ inline void Checkpoint::prepare_gpu_ple(size_t keep_host) const {
     if (!v.data || (uintptr_t(v.data) & 1u) != 0u || v.size / row_b < t.ne[1]) return;
     if (!tqllm::flashnext::optional_pin_fits(v.size, avail, keep_host)) {
         const std::string msg = tqllm::flashnext::format_gpu_table_skip_warning(
-            "PLE", v.size, avail, keep_host, "using host gather (~35-40% slower decode)", "avail");
+            "PLE", v.size, avail, keep_host, tqllm::flashnext::kPleHostGatherFallback, "avail");
         std::fputs(msg.c_str(), stderr);
         return;
     }

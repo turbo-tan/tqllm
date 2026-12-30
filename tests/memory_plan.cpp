@@ -1772,11 +1772,10 @@ int main() {
         check(has_gate_skip_word("gpu mapping skipped") && !has_gate_skip_word("not mapped to GPU"),
               "#628: gate.sh skip-word matcher catches 'skipped' and accepts 'not mapped to GPU'");
         const std::string ple_warn = format_gpu_table_skip_warning(
-            "PLE", 21800000000ULL, 55000000000ULL, 38000000000ULL,
-            "using host gather (~35-40% slower decode)", "avail");
+            "PLE", 21800000000ULL, 55000000000ULL, 38000000000ULL, kPleHostGatherFallback, "avail");
         check(!optional_pin_fits(21800000000ULL, 55000000000ULL, 38000000000ULL) &&
                   ple_warn == "tqllm: warning: PLE not mapped to GPU (20.3 GiB table, 51.2 GiB avail, 35.4 GiB kept); "
-                              "using host gather (~35-40% slower decode)\n" &&
+                              "using host gather\n" && ple_warn.find("35-40") == std::string::npos &&
                   !has_gate_skip_word(ple_warn),
               "#628: PLE warning formats binary GiB values, avoids 'skip', and ends with newline");
         const std::string embd_warn = format_gpu_table_skip_warning(
@@ -1797,9 +1796,9 @@ int main() {
                   !has_gate_skip_word(null_warn),
               "#628: warning handles null and empty strings safely");
         const std::string unwarmed_warn = format_gpu_table_unwarmed_warning(
-            "PLE", 21800000000ULL, 30000000000ULL, "using host gather (~35-40% slower decode)");
+            "PLE", 21800000000ULL, 30000000000ULL, kPleHostGatherFallback);
         check(unwarmed_warn == "tqllm: warning: PLE not mapped to GPU (20.3 GiB table not warmed in RAM, 27.9 GiB avail); "
-                               "using host gather (~35-40% slower decode)\n" &&
+                               "using host gather\n" && unwarmed_warn.find("35-40") == std::string::npos &&
                   !has_gate_skip_word(unwarmed_warn),
               "#628: unwarmed PLE warning formats binary GiB values and avoids 'skip'");
         const std::string unwarmed_null = format_gpu_table_unwarmed_warning(nullptr, 424 * kMiB, 0ULL, "");
