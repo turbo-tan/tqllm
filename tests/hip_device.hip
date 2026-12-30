@@ -1252,6 +1252,40 @@ __global__ void __launch_bounds__(32) e2m1_f16x2_probe_kernel(uint32_t * __restr
     }
 }
 
+__global__ void __launch_bounds__(32)
+wmma_bf16_acc_helpers_probe_kernel(const uint16_t * __restrict__ k_bf16,
+                                   const uint16_t * __restrict__ q_bf16,
+                                   const uint16_t * __restrict__ v_rm,
+                                   __nv_bfloat16 * __restrict__ out_s,
+                                   __nv_bfloat16 * __restrict__ out_o,
+                                   float scale) {
+    using namespace tqllm_hip::wmma;
+    const uint32_t lane = uint32_t(threadIdx.x) & 31u;
+    const int r = out_b_idx(lane);
+
+    alignas(16) __shared__ uint16_t s_v[16 * 24];
+    for (int idx = int(lane); idx < 16 * 2; idx += 32) {
+        const int row = idx >> 1;
+        const int q = idx & 1;
+        uint4 v;
+        __builtin_memcpy(&v, v_rm + row * 16 + (q << 3), sizeof(v));
+        __builtin_memcpy(s_v + row * 24 + (q << 3), &v, sizeof(v));
+    }
+    wave_lds_barrier();
+
+    // S_acc holds S[q = lane & 15][k = out_a_idx(lane, i)] = sum_d Q[q][d] * K[k][d]
+    const BF16Frag fk = load_bf16_frag_row(k_bf16 + r * 16, lane);
+    const BF16Frag fq = load_bf16_frag_row(q_bf16 + r * 16, lane);
+    const F32Acc s_acc = mma_bf16(fk, fq, zero_f32());
+    store_f32_acc_row_bf16(out_s + r * 16, s_acc, scale, lane);
+
+    // Convert S_acc in registers via f32_acc_to_bf16_frag, multiply O = P @ V, and exercise nullptr OOB rows (r >= 11).
+    const BF16Frag fp = f32_acc_to_bf16_frag(s_acc, lane);
+    const BF16Frag fv = load_bf16_frag_col<24>(s_v, lane);
+    const F32Acc o_acc = mma_bf16(fv, fp, zero_f32());
+    store_f32_acc_row_bf16((r < 11) ? (out_o + r * 16) : nullptr, o_acc, scale, lane);
+}
+
 void test_wmma_primitives(hipStream_t stream) {
     constexpr int M = 16, N = 16, K = 32;
     std::vector<int8_t> h_ai8(M * K), h_bi8(N * K);
@@ -1400,6 +1434,60 @@ void test_wmma_primitives(hipStream_t stream) {
     check(edge_ok, "wave32 WMMA FP16 f32 loaders clamp finite >65504 and preserve/saturate +/-Inf");
     check(e2m1_ok, "v_perm_b32 MXFP4 e2m1_f16x2 matches IEEE FP16 bits across all 256 nibble pairs");
     check(ds41_e2m1_ok, "v_perm_b32 DS4.1 e2m1_f16x2 matches IEEE FP16 bits across all 256 nibble pairs");
+
+    // 5. Probe f32_acc_to_bf16_frag + store_f32_acc_row_bf16 (including nullptr OOB lane guard).
+    std::vector<uint16_t> h_k16(16 * 16), h_q16(16 * 16), h_v16(16 * 16);
+    for (int r = 0; r < 16; ++r) {
+        for (int c = 0; c < 16; ++c) {
+            h_k16[size_t(r * 16 + c)] = __bfloat16_as_ushort(__float2bfloat16_rn(float(((r * 5 + c * 3) % 11) - 5) * 0.25f));
+            h_q16[size_t(r * 16 + c)] = __bfloat16_as_ushort(__float2bfloat16_rn(float(((r * 7 + c * 11) % 13) - 6) * 0.25f));
+            h_v16[size_t(r * 16 + c)] = __bfloat16_as_ushort(__float2bfloat16_rn(float(((r * 3 + c * 5) % 9) - 4) * 0.5f));
+        }
+    }
+    constexpr float kProbeScale = 0.5f;
+    std::vector<uint16_t> ref_s(16 * 16), ref_o(16 * 16, uint16_t(0xBEEFu));
+    std::vector<float> ref_p(16 * 16, 0.0f);
+    for (int q = 0; q < 16; ++q) {
+        for (int k = 0; k < 16; ++k) {
+            float s = 0.0f;
+            for (int d = 0; d < 16; ++d) {
+                s += __bfloat162float(__ushort_as_bfloat16(h_q16[size_t(q * 16 + d)])) *
+                     __bfloat162float(__ushort_as_bfloat16(h_k16[size_t(k * 16 + d)]));
+            }
+            ref_s[size_t(q * 16 + k)] = __bfloat16_as_ushort(__float2bfloat16_rn(s * kProbeScale));
+            ref_p[size_t(q * 16 + k)] = __bfloat162float(__float2bfloat16_rn(s));
+        }
+    }
+    for (int q = 0; q < 11; ++q) {
+        for (int d = 0; d < 16; ++d) {
+            float o = 0.0f;
+            for (int k = 0; k < 16; ++k) {
+                o += ref_p[size_t(q * 16 + k)] *
+                     __bfloat162float(__ushort_as_bfloat16(h_v16[size_t(k * 16 + d)]));
+            }
+            ref_o[size_t(q * 16 + d)] = __bfloat16_as_ushort(__float2bfloat16_rn(o * kProbeScale));
+        }
+    }
+    tqllm_cuda::DevBuf d_k16(16 * 16 * 2), d_q16(16 * 16 * 2), d_v16(16 * 16 * 2);
+    tqllm_cuda::DevBuf d_out_s(16 * 16 * 2), d_out_o(16 * 16 * 2);
+    std::vector<uint16_t> init_o(16 * 16, uint16_t(0xBEEFu));
+    std::vector<uint16_t> got_s(16 * 16, 0u), got_o(16 * 16, 0u);
+    const bool bf_up =
+        hipMemcpyAsync(d_k16.p, h_k16.data(), 16 * 16 * 2, hipMemcpyHostToDevice, stream) == hipSuccess &&
+        hipMemcpyAsync(d_q16.p, h_q16.data(), 16 * 16 * 2, hipMemcpyHostToDevice, stream) == hipSuccess &&
+        hipMemcpyAsync(d_v16.p, h_v16.data(), 16 * 16 * 2, hipMemcpyHostToDevice, stream) == hipSuccess &&
+        hipMemcpyAsync(d_out_o.p, init_o.data(), 16 * 16 * 2, hipMemcpyHostToDevice, stream) == hipSuccess;
+    if (bf_up) {
+        wmma_bf16_acc_helpers_probe_kernel<<<1, 32, 0, stream>>>(
+            d_k16.as<uint16_t>(), d_q16.as<uint16_t>(), d_v16.as<uint16_t>(),
+            d_out_s.as<__nv_bfloat16>(), d_out_o.as<__nv_bfloat16>(), kProbeScale);
+    }
+    const bool bf_ok = bf_up && hipGetLastError() == hipSuccess &&
+        hipMemcpyAsync(got_s.data(), d_out_s.p, 16 * 16 * 2, hipMemcpyDeviceToHost, stream) == hipSuccess &&
+        hipMemcpyAsync(got_o.data(), d_out_o.p, 16 * 16 * 2, hipMemcpyDeviceToHost, stream) == hipSuccess &&
+        hipStreamSynchronize(stream) == hipSuccess &&
+        got_s == ref_s && got_o == ref_o;
+    check(bf_ok, "wave32 WMMA f32_acc_to_bf16_frag + store_f32_acc_row_bf16 (incl. nullptr OOB) bit-exact");
 }
 
 }  // namespace

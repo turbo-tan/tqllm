@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__GFX11__) && !defined(__GFX12__)
 #error "hip_wmma.cuh requires wave32 RDNA3/RDNA4 (__GFX11__ or __GFX12__)"
@@ -261,6 +262,13 @@ __device__ __forceinline__ F16Frag load_f16_frag_from_f32_sat(const float * row1
     });
 }
 
+namespace detail {
+__device__ __forceinline__ uint32_t pack2_f32_to_bf16(float a, float b) {
+    return uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(a))) |
+           (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(b))) << 16);
+}
+}  // namespace detail
+
 // Convert a 16-byte-aligned 16-float row (optionally prescaled) directly into a wave32 16x16 BF16 fragment.
 template <bool kScaled = false>
 __device__ __forceinline__ BF16Frag load_bf16_frag_from_f32(const float * row16, uint32_t lane, float scale = 1.0f) {
@@ -269,12 +277,74 @@ __device__ __forceinline__ BF16Frag load_bf16_frag_from_f32(const float * row16,
         const float f1 = kScaled ? (f.y * scale) : f.y;
         const float f2 = kScaled ? (f.z * scale) : f.z;
         const float f3 = kScaled ? (f.w * scale) : f.w;
-        const uint32_t w0 = uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(f0))) |
-                            (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(f1))) << 16);
-        const uint32_t w1 = uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(f2))) |
-                            (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(f3))) << 16);
-        return make_uint2(w0, w1);
+        return make_uint2(detail::pack2_f32_to_bf16(f0, f1), detail::pack2_f32_to_bf16(f2, f3));
     });
+}
+
+// Convert a wave32 WMMA F32Acc holding M[b_row = lane & 15][a_row = out_a_idx(lane, i)] in registers directly
+// into a wave32 BF16Frag representing M[row = lane & 15][k = 0..15] with zero LDS staging (all 32 lanes must enter).
+__device__ __forceinline__ BF16Frag f32_acc_to_bf16_frag(F32Acc acc, uint32_t lane) {
+    uint32_t u[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        u[j] = detail::pack2_f32_to_bf16(acc[2 * j + 0], acc[2 * j + 1]);
+    }
+#if defined(__GFX12__)
+    (void) lane;
+    return __builtin_bit_cast(BF16Frag, make_uint4(u[0], u[1], u[2], u[3]));
+#elif defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t hi = lane >> 4;
+    struct U4x2 { uint4 a, b; };
+    uint32_t w[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t partner = tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, u[j], 16);
+        const uint32_t ev = hi ? partner : u[j];
+        const uint32_t od = hi ? u[j] : partner;
+        w[2 * j + 0] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+        w[2 * j + 1] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+    }
+    return __builtin_bit_cast(BF16Frag, U4x2{make_uint4(w[0], w[1], w[2], w[3]),
+                                             make_uint4(w[4], w[5], w[6], w[7])});
+#else
+    (void) lane;
+    BF16Frag z{};
+    return z;
+#endif
+}
+
+// Scale a wave32 WMMA F32Acc holding O[b_row = lane & 15][a_row = out_a_idx(lane, i)], round to BF16,
+// and write 16 contiguous BF16 values to 16-byte-aligned dst16 when non-null (all 32 lanes must enter).
+__device__ __forceinline__ void store_f32_acc_row_bf16(__nv_bfloat16 * dst16, F32Acc acc, float scale, uint32_t lane) {
+    uint32_t u[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        u[j] = detail::pack2_f32_to_bf16(acc[2 * j + 0] * scale, acc[2 * j + 1] * scale);
+    }
+    const uint32_t hi = lane >> 4;
+#if defined(__GFX12__)
+    // LLVM 21 omits convergent on gfx12 WMMA intrinsics; anchor packed outputs before the divergent
+    // `if (dst16)` branch so a single-tile WMMA producer cannot be sunk under a partial EXEC mask.
+    asm volatile("" : "+v"(u[0]), "+v"(u[1]), "+v"(u[2]), "+v"(u[3]));
+    const uint4 vec = make_uint4(u[0], u[1], u[2], u[3]);
+#elif defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t p0 = tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, hi ? u[0] : u[2], 16);
+    const uint32_t p1 = tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, hi ? u[1] : u[3], 16);
+    const uint32_t e0 = hi ? p0 : u[0];
+    const uint32_t o0 = hi ? u[2] : p0;
+    const uint32_t e1 = hi ? p1 : u[1];
+    const uint32_t o1 = hi ? u[3] : p1;
+    const uint4 vec = make_uint4(
+        __builtin_amdgcn_perm(o0, e0, 0x05040100u),
+        __builtin_amdgcn_perm(o0, e0, 0x07060302u),
+        __builtin_amdgcn_perm(o1, e1, 0x05040100u),
+        __builtin_amdgcn_perm(o1, e1, 0x07060302u));
+#else
+    const uint4 vec = make_uint4(0u, 0u, 0u, 0u);
+#endif
+    if (dst16) {
+        __builtin_memcpy(__builtin_assume_aligned(dst16 + (hi << 3), 16), &vec, sizeof(vec));
+    }
 }
 
 // Compute C[a][b] += sum_{k=0..15} A[a][k] * B[b][k] across wave32.

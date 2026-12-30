@@ -158,6 +158,7 @@ set(TQLLM_HIP_CU_SOURCES
   src/experts/moe_common.cu
   src/formats/weight/mxfp4_transpose.cu
   src/spec/gumbel_gpu.cu
+  src/vision/vision.cu
   src/models/mistral/nemochonk/nemochonk_kernels.cu
   src/models/mistral/nemochonk/nemochonk_gdp.cu
   src/models/mistral/nemochonk/nemochonk_attn.cu
@@ -198,6 +199,10 @@ set(TQLLM_HIP_SOURCES
   src/experts/host_tier_speeds.cpp
   src/experts/moe_cpu_pool.cpp
   src/spec/suffix_copy.cpp
+  src/vision/vision.cpp
+  src/vision/vision_ds41.cpp
+  src/vision/vision_nemochonk.cpp
+  src/vision/vision_muse.cpp
   src/models/mistral/nemochonk/nemochonk_cuda.cpp
   src/models/mistral/nemochonk/nemochonk_cuda_load.cpp
   src/models/mistral/nemochonk/nemochonk_cuda_setup_experts.cpp
@@ -241,6 +246,7 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/nemochonk_attn_hip.hip
   ${TQ_HIP_SRC}/ds41_idx_hip.hip
   ${TQ_HIP_SRC}/ds41_attn_mqa_hip.hip
+  ${TQ_HIP_SRC}/vision_hip.hip
   ${TQ_HIP_SRC}/cuda_stubs_hip.cpp
   ${TQ_HIP_SRC}/builtin_hip.cpp
 )
@@ -268,11 +274,16 @@ endif()
 
 # OpenAI-compatible server over the HIP backend (CUDA-only parts in tools/tqserve.cpp stay under TQLLM_WITH_CUDA).
 add_executable(tqserve tools/tqserve.cpp)
+target_include_directories(tqserve BEFORE PRIVATE ${TQ_HIP_SHIM})
 target_include_directories(tqserve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tools
                            ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_compile_definitions(tqserve PRIVATE TQLLM_WITH_VISION=1 TQLLM_WITH_CUDA_HEALTH=1 TQLLM_COMMIT="${TQLLM_COMMIT}")
 target_link_libraries(tqserve PRIVATE tqllm tqjinja)
-target_compile_definitions(tqserve PRIVATE TQLLM_COMMIT="${TQLLM_COMMIT}")
 install(TARGETS tqserve RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+add_executable(tqvision tools/tqvision.cpp)
+target_include_directories(tqvision BEFORE PRIVATE ${TQ_HIP_SHIM})
+target_link_libraries(tqvision PRIVATE tqllm)
 
 if(BUILD_TESTING)
   # Graph capture ownership test (runs on CPU without a GPU; exercises graph_capture.hpp against the HIP shim).
@@ -346,6 +357,37 @@ if(BUILD_TESTING)
   target_link_libraries(test-ds41-hip PRIVATE tqllm-ds41-host tqllm)
   add_test(NAME ds41-hip COMMAND test-ds41-hip)
 
-  list(APPEND TQLLM_BACKEND_GPU_TESTS kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device nemochonk-hip q8-hip mxfp8-hip nvfp4-hip fitq2-hip ds41-hip)
+  foreach(_vis IN ITEMS workspace ds41 nemochonk muse hip)
+    add_executable(test-vision-${_vis} tests/vision_${_vis}.cpp)
+    target_include_directories(test-vision-${_vis} BEFORE PRIVATE ${TQ_HIP_SHIM})
+    target_link_libraries(test-vision-${_vis} PRIVATE tqllm)
+    add_test(NAME vision-${_vis} COMMAND test-vision-${_vis})
+    list(APPEND TQLLM_BACKEND_GPU_TESTS vision-${_vis})
+  endforeach()
+  target_include_directories(test-vision-muse PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
+  target_compile_definitions(test-vision-muse PRIVATE TQLLM_WITH_VISION=1)
+
+  add_executable(test-scheduler-vision tests/scheduler_vision.cpp)
+  target_include_directories(test-scheduler-vision BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_include_directories(test-scheduler-vision PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(test-scheduler-vision PRIVATE TQLLM_WITH_VISION=1 TQLLM_WITH_CUDA_HEALTH=1)
+  target_link_libraries(test-scheduler-vision PRIVATE tqllm)
+  add_test(NAME scheduler-vision-encode-failure COMMAND test-scheduler-vision encode)
+  add_test(NAME scheduler-vision-embeddings-failure COMMAND test-scheduler-vision embeddings)
+  add_test(NAME direct-vision-encode-failure COMMAND test-scheduler-vision direct)
+  add_test(NAME direct-stream-vision-encode-failure COMMAND test-scheduler-vision direct-stream)
+  add_test(NAME direct-vision-attachment-failure COMMAND test-scheduler-vision attach)
+  add_test(NAME direct-stream-vision-attachment-failure COMMAND test-scheduler-vision attach-stream)
+  add_test(NAME scheduler-vision-cache COMMAND test-scheduler-vision cache)
+  add_test(NAME scheduler-vision-release COMMAND test-scheduler-vision release)
+
+  list(APPEND TQLLM_BACKEND_GPU_TESTS
+    kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device nemochonk-hip q8-hip mxfp8-hip nvfp4-hip
+    fitq2-hip ds41-hip
+    scheduler-vision-encode-failure scheduler-vision-embeddings-failure direct-vision-encode-failure
+    direct-stream-vision-encode-failure direct-vision-attachment-failure direct-stream-vision-attachment-failure
+    scheduler-vision-cache scheduler-vision-release)
   set_tests_properties(${TQLLM_BACKEND_GPU_TESTS} PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
 endif()

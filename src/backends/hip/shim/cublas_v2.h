@@ -48,6 +48,7 @@ TQLLM_HIP_BLAS_API uint64_t lt_hits(const Handle * h) noexcept;
 
 using cublasHandle_t = tqllm_hip_blas::Handle *;
 using cublasStatus_t = hipblasStatus_t;
+using cudaDataType_t = hipDataType;
 
 #define CUBLAS_STATUS_SUCCESS HIPBLAS_STATUS_SUCCESS
 #define CUBLAS_STATUS_ALLOC_FAILED HIPBLAS_STATUS_ALLOC_FAILED
