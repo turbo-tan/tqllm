@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -119,11 +121,11 @@ __global__ void __launch_bounds__(128) fp_expert_matvec_k(
     const T * __restrict__ w, const __half * __restrict__ x, __nv_bfloat16 * __restrict__ y,
     int rows, int k, const int * __restrict__ ids, int64_t assign0, int topk, bool per_expert_input
 ) {
+    const int row = int(blockIdx.x) * (int(blockDim.x) >> 5) + (int(threadIdx.x) >> 5);
+    if (row >= rows) return;
     const int64_t assign = assign0 + int64_t(blockIdx.y);
     const int e = ids[assign];
     if (e < 0) return;
-    const int row = int(blockIdx.x) * (int(blockDim.x) >> 5) + (int(threadIdx.x) >> 5);
-    if (row >= rows) return;
     const int lane = int(threadIdx.x) & 31;
     const int64_t x_row = per_expert_input ? assign : (assign / topk);
     const T * wr = w + (size_t(e) * size_t(rows) + size_t(row)) * size_t(k);
@@ -155,13 +157,36 @@ void * out_col(void * y, int col, int ldy) {
     return static_cast<__nv_bfloat16 *>(y) + off;
 }
 
+// Avoid an RDNA4 (gfx1201, 4 SEs) hardware dispatch cliff when ceil(grid.x / 4) is a non-zero
+// multiple of 128 (grid.x in [512*m - 3, 512*m] for m >= 1). Padding by 8 empty early-return
+// CTAs (every kernel checks row >= rows before any memory access or barrier) restores full
+// bandwidth with bit-identical math.
+constexpr uint64_t kMaxFpGridX = uint64_t(std::numeric_limits<uint32_t>::max()) / 128u;
+
+constexpr uint64_t pad_grid_x_value(uint64_t gx) noexcept {
+    if (gx >= 509u && (((gx + 3u) >> 2) & 127u) == 0u && gx <= kMaxFpGridX - 8u) return gx + 8u;
+    return gx;
+}
+static_assert(pad_grid_x_value(0u) == 0u && pad_grid_x_value(508u) == 508u);
+static_assert(pad_grid_x_value(509u) == 517u && pad_grid_x_value(512u) == 520u);
+static_assert(pad_grid_x_value(513u) == 513u && pad_grid_x_value(1020u) == 1020u);
+static_assert(pad_grid_x_value(1021u) == 1029u && pad_grid_x_value(1024u) == 1032u);
+static_assert(pad_grid_x_value(kMaxFpGridX) == kMaxFpGridX);
+
+unsigned pad_grid_x(uint64_t raw_gx, const char * name) {
+    if (raw_gx > kMaxFpGridX) {
+        throw std::invalid_argument(std::string(name) + ": launch grid.x * block.x overflows uint32");
+    }
+    return static_cast<unsigned>(pad_grid_x_value(raw_gx));
+}
+
 template <typename T, bool F32, int N>
-void launch_tile_n(bool splitk4, const T * w, const __half * x, void * y, int rows, int k,
+void launch_tile_n(bool splitk4, unsigned gx, const T * w, const __half * x, void * y, int rows, int k,
                    unsigned gy, cudaStream_t s, int ldy) {
     if (splitk4) {
-        fp_matvec_splitk4_k<T, N, F32><<<dim3{unsigned(rows), gy, 1u}, 128, 0, s>>>(w, x, y, rows, k, ldy);
+        fp_matvec_splitk4_k<T, N, F32><<<dim3{gx, gy, 1u}, 128, 0, s>>>(w, x, y, rows, k, ldy);
     } else {
-        fp_matvec_k<T, N, F32><<<dim3{unsigned((int64_t(rows) + 3) / 4), gy, 1u}, 128, 0, s>>>(w, x, y, rows, k, ldy);
+        fp_matvec_k<T, N, F32><<<dim3{gx, gy, 1u}, 128, 0, s>>>(w, x, y, rows, k, ldy);
     }
     tqllm_hip::check_launch("fp_matvec");
 }
@@ -171,23 +196,24 @@ void launch_tile(const T * w, const __half * x, void * y, int rows, int k, int n
                  cudaStream_t s, int ldy) {
     const bool aligned16 = ((reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(x)) & 15u) == 0u;
     const bool splitk4 = aligned16 && rows <= 2048 && k >= 2048 && (k % 8) == 0;
+    const unsigned gx = pad_grid_x(splitk4 ? uint64_t(rows) : (uint64_t(rows) + 3u) / 4u, "fp_matvec");
     switch (n) {
-        case 1: launch_tile_n<T, F32, 1>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 2: launch_tile_n<T, F32, 2>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 3: launch_tile_n<T, F32, 3>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 4: launch_tile_n<T, F32, 4>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 5: launch_tile_n<T, F32, 5>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 6: launch_tile_n<T, F32, 6>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 7: launch_tile_n<T, F32, 7>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 8: launch_tile_n<T, F32, 8>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 9: launch_tile_n<T, F32, 9>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 10: launch_tile_n<T, F32, 10>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 11: launch_tile_n<T, F32, 11>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 12: launch_tile_n<T, F32, 12>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 13: launch_tile_n<T, F32, 13>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 14: launch_tile_n<T, F32, 14>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 15: launch_tile_n<T, F32, 15>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
-        case 16: launch_tile_n<T, F32, 16>(splitk4, w, x, y, rows, k, gy, s, ldy); return;
+        case 1: launch_tile_n<T, F32, 1>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 2: launch_tile_n<T, F32, 2>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 3: launch_tile_n<T, F32, 3>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 4: launch_tile_n<T, F32, 4>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 5: launch_tile_n<T, F32, 5>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 6: launch_tile_n<T, F32, 6>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 7: launch_tile_n<T, F32, 7>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 8: launch_tile_n<T, F32, 8>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 9: launch_tile_n<T, F32, 9>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 10: launch_tile_n<T, F32, 10>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 11: launch_tile_n<T, F32, 11>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 12: launch_tile_n<T, F32, 12>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 13: launch_tile_n<T, F32, 13>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 14: launch_tile_n<T, F32, 14>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 15: launch_tile_n<T, F32, 15>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
+        case 16: launch_tile_n<T, F32, 16>(splitk4, gx, w, x, y, rows, k, gy, s, ldy); return;
         default: throw std::invalid_argument("fp_matvec: invalid column tile");
     }
 }
@@ -244,7 +270,7 @@ void fp_expert_matvec(bool bf16, const void * w, const __half * x, __nv_bfloat16
     if (rows <= 0 || k <= 0 || n <= 0 || topk <= 0) return;
     if (!w || !x || !y || !ids) throw std::invalid_argument("fp_expert_matvec: null pointer");
     const int64_t total = int64_t(n) * int64_t(topk);
-    const unsigned gx = unsigned((int64_t(rows) + 3) / 4);
+    const unsigned gx = pad_grid_x((uint64_t(rows) + 3u) / 4u, "fp_expert_matvec");
     for (int64_t a0 = 0; a0 < total; a0 += 65535) {
         const unsigned gy = unsigned(std::min<int64_t>(65535, total - a0));
         const dim3 grid{gx, gy, 1u}, block{128u, 1u, 1u};
