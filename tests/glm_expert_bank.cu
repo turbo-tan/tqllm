@@ -361,6 +361,32 @@ void run() {
         std::remove(path.c_str());
     }
 
+    {  // A pack written by another version or without a GPU can hold 8-bit rows where this card keeps 4-bit ones (IQ4_NL with 1856
+        // columns, #716): the bank read their scales from the codes, every output NaN. It must be refused, a matching one taken.
+        const int h = 512, ff = 1856;
+        const std::vector<char> up(size_t(ff) * h / 32 * 18), down4(size_t(h) * ff / 32 * 18), down8(size_t(h) * ff / 32 * 34);
+        const auto parts = [&](uint32_t down_type) {
+            const auto & d = down_type == GGML_IQ4_NL ? down4 : down8;
+            std::array<ExpertPayload, 3> p;
+            for (int k = 0; k < 2; ++k) p[size_t(k)].type = GGML_IQ4_NL, p[size_t(k)].bytes = {up.data(), up.size()};
+            p[2].type = down_type, p[2].bytes = {d.data(), d.size()};
+            return repack_expert(p, h, ff, false);
+        };
+        std::array<size_t, 6> want{};
+        const auto here = parts(GGML_IQ4_NL);
+        for (size_t k = 0; k < 6; ++k) want[k] = here[k].size();
+        for (const bool other : {false, true}) {
+            const std::string path = "tqllm-glm-expert-layout.tqfnexp";
+            write_packed_experts(path, 1, 1, false, [&](int, int) { return parts(other ? GGML_Q8_0 : GGML_IQ4_NL); });
+            const PackedExperts pk = open_packed(path);
+            bool refused = false;
+            try { check_packed_layout(pk, 0, want); } catch (const std::runtime_error &) { refused = true; }
+            ok(refused == other, other ? "a pack with 8-bit rows for a 4-bit bank is refused" : "a pack with this card's layout is taken");
+            ::munmap(const_cast<char *>(pk.map), pk.bytes);
+            std::remove(path.c_str());
+        }
+    }
+
     {  // the byte budget, not a slot count, sizes the banks (src/experts/expert_bank_plan.hpp): the routing spread the
         // engine measures per layer, each layer's bytes per slot (its loaded row layout) and the device budget give the
         // per-layer slots - a layer whose routing spreads further gets more - and the bank still matches the whole stack.

@@ -25,4 +25,8 @@ constexpr DeviceCaps device_caps_of(int cc, int sm_count = 0) {
     return c;
 }
 
+// Row width IQ4_NL matrices need to stay 4-bit (IQ4L): the tensor-core kernels step 64 columns, the others 128. Other widths load
+// as 8-bit rows. The loader and the memory plans both ask here.
+constexpr int iq4nl_col_align(bool mma_m16n8) { return mma_m16n8 ? 64 : 128; }
+
 }  // namespace tqllm

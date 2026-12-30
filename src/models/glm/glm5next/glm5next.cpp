@@ -596,6 +596,7 @@ private:
     size_t budget_ = 0;         // device bytes the banks plus loader staging may hold
     size_t bank_bytes_ = 0;     // what a full set of banks costs: the default budget
     std::vector<size_t> slot_bytes_;  // per layer: one slot's bytes in the bank row layout (0: no bank there)
+    std::vector<std::array<size_t, 6>> part_bytes_;  // per layer: the six pieces of one slot
     std::vector<double> spread_;      // per layer: experts its routing reached (0: not measured yet)
     std::unique_ptr<MixedExpertCache> bank_;
     std::unique_ptr<PackedExperts> packed_;
@@ -885,6 +886,8 @@ private:
         if (packed_->layers != int(L_.size()) || packed_->experts != experts_)
             throw std::runtime_error("glm5next: the packed expert file is for another model");
         if (packed_->tiled) throw std::runtime_error("glm5next: tiled packed experts (TQFNEXPT) are not supported here");
+        for (int l = 0; l < packed_->layers; ++l)
+            if (packed_->block[size_t(l)]) check_packed_layout(*packed_, l, part_bytes_[size_t(l)]);
         // page-lock the mapping: a demand miss is then a DMA (or a kernel read) of the packed block, and the next token's
         // experts can be prefetched on a copy stream while this layer runs its attention. Only while the file is small
         // enough to pin beside the model: a 100 GB packed file on a 128 GB box would take the host down instead.
@@ -940,6 +943,7 @@ private:
 
     void load() {
         slot_bytes_.assign(L_.size(), 0);
+        part_bytes_.assign(L_.size(), {});
         spread_.assign(L_.size(), 0.0);
         seen_.assign(L_.size(), std::vector<uint8_t>(size_t(experts_), 0));
         pf_hist_.assign(L_.size(), {});
@@ -993,9 +997,10 @@ private:
                                                      " has no grouped-expert row layout for a bank");
                         chunk_ = std::min(chunk_, fmt[pr].max_matvec_cols);
                     }
-                    for (const auto & part : parts) {
-                        slot_bytes_[l] += part.size();
-                        bank_bytes_ += size_t(slots_) * part.size();  // the default budget of the fixed-slot path
+                    for (size_t k = 0; k < parts.size(); ++k) {
+                        part_bytes_[l][k] = parts[k].size();
+                        slot_bytes_[l] += parts[k].size();
+                        bank_bytes_ += size_t(slots_) * parts[k].size();  // the default budget of the fixed-slot path
                     }
                 } else {
                     // tensor parallel: half of every expert's ff (gate / up rows, down columns), as the shared experts

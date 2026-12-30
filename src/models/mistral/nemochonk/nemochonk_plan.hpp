@@ -3,6 +3,7 @@
 #include "nemochonk_unified_rules.hpp"
 #include "cpu_iq.hpp"
 #include "cpu_kquant.hpp"
+#include "device_caps_rules.hpp"
 #include "expert_bank_plan.hpp"
 #include "fitq_rules.hpp"
 #include "fnt_slots.hpp"
@@ -222,7 +223,8 @@ inline uint64_t nemochonk_dense_quant_bytes(int rows, int cols, NemoChonkDenseQu
 
 // Runtime GPU bytes of a dense matrix:
 // - Q8_0 loads as compact Q8E (34 B/32) when cols % 64 == 0, else expands 34->36 B/32 as I8H.
-// - IQ4_NL loads as native IQ4L (18 B/32) when cols % 128 == 0, else expands 18->36 B/32 via Q8_0/I8H.
+// - IQ4_NL loads as native IQ4L (18 B/32) when cols % iq4nl_col_align(mma) == 0, else expands 18->36 B/32 via Q8_0/I8H.
+//   `mma`: the card has the m16n8 tensor-core kernels; false counts the larger size.
 // - Q6_K repacks 210 B/256 into 192 B codes + 20 B padded aux = 212 B/256 (K6 / K6T).
 inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string & name,
                                            uint64_t * max_dequant_half_bytes = nullptr,
@@ -231,7 +233,7 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
                                            bool * need_i8_slab = nullptr,
                                            bool force_f32_vec = false,
                                            NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
-                                           bool is_router = false) {
+                                           bool is_router = false, bool mma = false) {
     const auto it = g.tensors.find(name);
     if (it == g.tensors.end()) return 0u;
     const auto & t = it->second;
@@ -256,7 +258,7 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
     }
     if (eff_type == GGML_Q8_0 && (t.ne.empty() || (t.ne[0] % 64u) != 0u)) {
         b = (b / 34u) * 36u + (b % 34u);
-    } else if (eff_type == GGML_IQ4_NL && (t.ne.empty() || (t.ne[0] % 128u) != 0u)) {
+    } else if (eff_type == GGML_IQ4_NL && (t.ne.empty() || (t.ne[0] % uint64_t(iq4nl_col_align(mma))) != 0u)) {
         b = (b / 18u) * 36u + (b % 18u);
     } else if (eff_type == GGML_Q6_K) {
         b = (b / 210u) * 212u + (b % 210u);
@@ -377,7 +379,7 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
                                              bool with_mtp = false, bool use_prefill_int8 = false,
                                              uint64_t vram_budget_bytes = 0,
                                              NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
-                                             int chunk_override = 0) {
+                                             int chunk_override = 0, bool mma = false) {
     NemoChonkVramPlan plan;
     plan.embed_on_host = (vram_budget_bytes == 0 || vram_budget_bytes <= kNemoChonkHostEmbdVramThreshold || true);
     plan.layer_non_expert_bytes.assign(size_t(cfg.n_layer), 0);
@@ -385,7 +387,7 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
     plan.tok_embd_bytes = nemochonk_tensor_bytes_safe(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::TokenEmbd));
     bool any_bf16_dense = false;
     plan.head_bytes = nemochonk_dense_vram_bytes(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output),
-                                                 nullptr, &any_bf16_dense, nullptr, nullptr, false, dense_quant, false);
+                                                 nullptr, &any_bf16_dense, nullptr, nullptr, false, dense_quant, false, mma);
     uint64_t max_dq_b = 0;
     uint64_t max_i8_w_b = 0;
     bool need_i8_slab = false;
@@ -404,7 +406,7 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         auto add_m = [&](NemoChonkRole r) {
             dense += nemochonk_dense_vram_bytes(g, nemochonk_tensor_name(cfg, i, r),
                                                 &max_dq_b, &any_bf16_dense, i8_w_ptr, i8_slab_ptr, false,
-                                                dense_quant, nemochonk_role_is_dense_quant_sensitive(r));
+                                                dense_quant, nemochonk_role_is_dense_quant_sensitive(r), mma);
         };
         auto add_v = [&](NemoChonkRole r) {
             dense += nemochonk_dense_vram_bytes(g, nemochonk_tensor_name(cfg, i, r),
@@ -493,7 +495,7 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         auto add_mm = [&](NemoChonkRole r) {
             mtp_dense += nemochonk_dense_vram_bytes(g, nemochonk_mtp_tensor_name(cfg, r),
                                                     &max_dq_b, &any_bf16_dense, i8_w_ptr, i8_slab_ptr, false,
-                                                    dense_quant, nemochonk_role_is_dense_quant_sensitive(r));
+                                                    dense_quant, nemochonk_role_is_dense_quant_sensitive(r), mma);
         };
         auto add_mv = [&](NemoChonkRole r) {
             mtp_dense += nemochonk_dense_vram_bytes(g, nemochonk_mtp_tensor_name(cfg, r),
@@ -1382,7 +1384,7 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
                                                  long fit_target_mb = -1, bool with_mtp = true,
                                                  bool allow_ctx_shrink = true, uint32_t min_ctx = 4096,
                                                  NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
-                                                 int chunk_override = 0) {
+                                                 int chunk_override = 0, bool mma = false) {
     NemoChonkBudgetPlan out;
     out.vram_cap_bytes = vram_cap_bytes;
     out.keep_free_bytes = nemochonk_keep_free_for_cap(vram_cap_bytes, fit_target_mb);
@@ -1436,7 +1438,7 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
     auto eval_at = [&](uint32_t ctx) -> NemoChonkBudgetPlan {
         NemoChonkBudgetPlan p = out;
         p.chosen_context = ctx;
-        const NemoChonkVramPlan vp = nemochonk_plan_vram(g, cfg, ctx, use_mtp, /*use_prefill_int8=*/false, vram_cap_bytes, dense_quant, chunk_override);
+        const NemoChonkVramPlan vp = nemochonk_plan_vram(g, cfg, ctx, use_mtp, /*use_prefill_int8=*/false, vram_cap_bytes, dense_quant, chunk_override, mma);
         p.embed_on_host = vp.embed_on_host;
         p.tok_embd_bytes = vp.tok_embd_bytes;
 
