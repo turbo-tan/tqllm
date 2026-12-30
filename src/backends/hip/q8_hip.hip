@@ -5,6 +5,7 @@
 // keeps its own accumulator, lane walk, and reduction tree so output bits are independent of batch width.
 #include "hip_device.cuh"
 #include "mxfp8_hip.cuh"
+#include "nvfp4_hip.cuh"
 #include "device_caps.hpp"
 #include "gguf.hpp"
 #include "parallel_blocks.hpp"
@@ -254,8 +255,10 @@ void dense_requant_from_fp(bool src_bf16, int dst_fmt, const void * src_dev, uin
         tqllm_hip::dense_requant_mxfp8_from_fp(src_bf16, src_dev, dst_w, rows, k, s);
         return;
     }
-    if (dst_fmt != 0)
-        throw std::runtime_error("dense_requant_from_fp: NVF4 not supported on the HIP backend yet");
+    if (dst_fmt == 2) {
+        tqllm_hip::dense_requant_nvfp4_from_fp(src_bf16, src_dev, dst_w, dst_aux, rows, k, s);
+        return;
+    }
     tqllm::require_bf16("dense_requant_from_fp");
     if (!src_dev || !dst_w || !dst_aux || rows <= 0 || k <= 0 || (k % 64) != 0)
         throw std::invalid_argument("dense_requant_from_fp: invalid shape or pointer for Q8E");

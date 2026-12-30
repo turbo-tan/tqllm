@@ -22,7 +22,6 @@ namespace {
 namespace tqllm::formats {
 // Unported CUDA weight formats remain unregistered on HIP so weight_format(type) returns nullptr and load refuses cleanly.
 void register_tq3_4s() {}
-void register_q4() {}
 void register_tq4() {}
 void register_tqv12() {}
 void register_tqt() {}
@@ -82,7 +81,7 @@ void int8_i32_grouped_to_i8_scaled(const int32_t *, int8_t *, float *, int, int,
     hip_unsupported("int8_i32_grouped_to_i8_scaled");
 }
 
-// ---- Optional NVFP4 / MMQ / U4H / UDQ CUDA-only paths (Q8E/MXFP8 dense_requant_from_fp live in q8_hip/mxfp8_hip) ----
+// ---- Optional NVFP4 MMA / MMQ / U4H / UDQ CUDA-only paths (Q8E/MXFP8/NVF4 dense live in *_hip.hip) ----
 bool nvfp4_mma_available() { return false; }
 void nvfp4_quantize_act_h(const __half *, int, int, uint8_t *, uint8_t *, float *, cudaStream_t) {
     hip_unsupported("nvfp4_quantize_act_h");
