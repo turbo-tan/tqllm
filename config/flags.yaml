@@ -316,11 +316,11 @@ flags:
   - name: TQFN_PACK_PIN
     kind: user
     default: "1"
-    doc: "0: never pin the experts' pack in RAM; experts are read from the GGUF on demand and the page cache keeps them (for a box that needs its RAM; when the banks hold every expert, only refills after a borrowing prefill read the file)"
+    doc: "0: disable the pinned RAM experts pack (GGUF / non-experts= paths only; ignored with manifest experts=). Also defaults the host expert tier to 0 (no HostExpertTier and no POSIX_FADV_DONTNEED) unless TQFN_HOST_TIER_MB is set; when the banks hold every expert, only refills after a borrowing prefill read the file"
   - name: TQFN_HOST_TIER_MB
     kind: user
     default: "-"
-    doc: "N: at most N MiB of pinned host expert tier when experts are read on demand (0 = none), and no elastic tier chunks"
+    doc: "N: cap the pinned host expert tier budget (base + fixed chunks, including full_base_bytes) at N MiB when experts are read on demand (0 = disable tier and page eviction), and disable elastic tier chunks. Unset with TQFN_PACK_PIN=0 defaults to 0"
   - name: TQFN_KV
     kind: user
     default: "-"

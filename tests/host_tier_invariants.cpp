@@ -485,6 +485,107 @@ int main() {
         check(tqllm::contiguous_ptr_run(ptrs + 5, 1, 64) == 0, "contiguous_ptr_run returns 0 on null");
         check(tqllm::contiguous_ptr_run(ptrs, 0, 64) == 0, "contiguous_ptr_run returns 0 on empty");
     }
+    {   // PR #665 review invariants: TQFN_PACK_PIN / TQFN_HOST_TIER_MB coupling, budget_bytes cap on full_base_bytes,
+        // elastic chunks disabled under explicit or implied cap, and auto long-context KV without f.packed.layers.
+        using namespace tqllm::flashnext;
+        const uint64_t GiB = uint64_t(1) << 30;
+        const size_t chunk = size_t(kHostTierChunk);
+        // 14 layers (2 per size class, ~4.85 GiB > 4 GiB) so base + fixed chunks leave multi-class packing slack;
+        // without capping budget_bytes, full_base_bytes() grows past 4 GiB.
+        const std::vector<size_t> layer_bytes{
+            1323008, 1454080, 1100000, 1228000, 1356000, 1700000, 2000000,
+            1323008, 1454080, 1100000, 1228000, 1356000, 1700000, 2000000};
+        const int experts = 256;
+        uint64_t total_expert_bytes = 0;
+        for (size_t b : layer_bytes) total_expert_bytes += uint64_t(b) * uint64_t(experts);
+        const size_t min_tier = HostExpertTier::least_bytes(layer_bytes, experts);
+        const size_t max_blk = *std::max_element(layer_bytes.begin(), layer_bytes.end());
+        const size_t least = std::max(size_t(2 * experts) * max_blk, min_tier);
+        const uint64_t owned = uint64_t(layer_bytes.size()) * uint64_t(experts);
+        const uint64_t mean = total_expert_bytes / owned;
+        const uint64_t raw_budget = 40 * GiB;
+        const int default_elastic = 12;
+
+        // (a) TQFN_HOST_TIER_MB=4096 caps budget_bytes so full_base_bytes() with want == owned_experts never exceeds 4 GiB.
+        const HostTierCap cap4g = resolve_host_tier_cap(true, 4096);
+        const HostTierSizing sz4g = plan_host_tier_sizing(
+            cap4g, raw_budget, total_expert_bytes, owned, mean, int(owned), min_tier, least, chunk, default_elastic);
+        const size_t fixed4g = size_t(sz4g.fixed_chunks) * chunk;
+        const size_t max_base4g = sz4g.budget_bytes > fixed4g ? size_t(sz4g.budget_bytes - fixed4g) : sz4g.base_bytes;
+        const size_t grown4g = (sz4g.base_bytes && sz4g.fixed_chunks > 0)
+            ? HostExpertTier::full_base_bytes(layer_bytes, sz4g.base_bytes, max_base4g, chunk, sz4g.fixed_chunks, experts)
+            : sz4g.base_bytes;
+        const size_t uncapped4g = (sz4g.base_bytes && sz4g.fixed_chunks > 0)
+            ? HostExpertTier::full_base_bytes(layer_bytes, sz4g.base_bytes, size_t(raw_budget - fixed4g), chunk, sz4g.fixed_chunks, experts)
+            : sz4g.base_bytes;
+        check(cap4g.capped && cap4g.cap_mb == 4096 && cap4g.cap_bytes == 4 * GiB,
+              "TQFN_HOST_TIER_MB=4096 sets 4 GiB cap");
+        check(sz4g.budget_bytes <= 4 * GiB,
+              "TQFN_HOST_TIER_MB=4096 caps budget_bytes at 4 GiB");
+        check(sz4g.elastic_chunks == 0,
+              "TQFN_HOST_TIER_MB=4096 disables elastic chunks");
+        check(uint64_t(fixed4g) + uint64_t(grown4g) <= 4 * GiB,
+              "TQFN_HOST_TIER_MB=4096 keeps fixed_chunks + full_base_bytes <= 4 GiB");
+        check(uint64_t(fixed4g) + uint64_t(uncapped4g) > 4 * GiB,
+              "test fixture confirms uncapped budget_bytes lets full_base_bytes exceed 4 GiB");
+
+        // (a2) Tighter cap (3 GiB) also stays within cap and disables elastic chunks.
+        const HostTierCap cap3g = resolve_host_tier_cap(true, 3072);
+        const HostTierSizing sz3g = plan_host_tier_sizing(
+            cap3g, raw_budget, total_expert_bytes, owned, mean, int(owned), min_tier, least, chunk, default_elastic);
+        const size_t fixed3g = size_t(sz3g.fixed_chunks) * chunk;
+        const size_t max_base3g = sz3g.budget_bytes > fixed3g ? size_t(sz3g.budget_bytes - fixed3g) : sz3g.base_bytes;
+        const size_t grown3g = (sz3g.base_bytes && sz3g.fixed_chunks > 0)
+            ? HostExpertTier::full_base_bytes(layer_bytes, sz3g.base_bytes, max_base3g, chunk, sz3g.fixed_chunks, experts)
+            : sz3g.base_bytes;
+        check(sz3g.budget_bytes == 3 * GiB && sz3g.elastic_chunks == 0 &&
+              uint64_t(fixed3g) + uint64_t(grown3g) <= 3 * GiB,
+              "TQFN_HOST_TIER_MB=3072 caps budget_bytes, full_base_bytes, and elastic chunks");
+
+        // (b) TQFN_PACK_PIN=0 with TQFN_HOST_TIER_MB unset (-1) -> effective tier cap 0 and chunks == 0.
+        const HostTierCap cap_unpinned = resolve_host_tier_cap(false, -1);
+        const HostTierSizing sz_unpinned = plan_host_tier_sizing(
+            cap_unpinned, raw_budget, total_expert_bytes, owned, mean, int(owned), min_tier, least, chunk, default_elastic);
+        check(cap_unpinned.capped && cap_unpinned.cap_mb == 0 && cap_unpinned.cap_bytes == 0,
+              "TQFN_PACK_PIN=0 with TQFN_HOST_TIER_MB unset implies cap 0");
+        check(sz_unpinned.budget_bytes == 0 && sz_unpinned.base_bytes == 0 &&
+              sz_unpinned.fixed_chunks == 0 && sz_unpinned.elastic_chunks == 0,
+              "TQFN_PACK_PIN=0 with TQFN_HOST_TIER_MB unset allocates no tier and 0 elastic chunks");
+
+        // (c) TQFN_PACK_PIN=0 + TQFN_HOST_TIER_MB=4096 -> 4 GiB cap and chunks == 0.
+        const HostTierCap cap_both = resolve_host_tier_cap(false, 4096);
+        const HostTierSizing sz_both = plan_host_tier_sizing(
+            cap_both, raw_budget, total_expert_bytes, owned, mean, int(owned), min_tier, least, chunk, default_elastic);
+        check(cap_both.capped && cap_both.cap_mb == 4096 && cap_both.cap_bytes == 4 * GiB &&
+              sz_both.budget_bytes <= 4 * GiB && sz_both.elastic_chunks == 0,
+              "TQFN_PACK_PIN=0 + TQFN_HOST_TIER_MB=4096 uses 4 GiB cap and 0 elastic chunks");
+
+        // (d) Defaults unchanged when TQFN_PACK_PIN=1 and TQFN_HOST_TIER_MB=-1.
+        const HostTierCap cap_def = resolve_host_tier_cap(true, -1);
+        const HostTierSizing sz_def = plan_host_tier_sizing(
+            cap_def, raw_budget, total_expert_bytes, owned, mean, int(owned), min_tier, least, chunk, default_elastic);
+        check(!cap_def.capped && cap_def.cap_mb == -1 && sz_def.budget_bytes == raw_budget &&
+              sz_def.elastic_chunks == default_elastic && sz_def.base_bytes > 0,
+              "TQFN_PACK_PIN=1 and TQFN_HOST_TIER_MB=-1 preserve uncapped budget and elastic chunks");
+
+        // (e) Auto long-context KV rule (> 48K): keep main behavior when no switches and no pack (pack_pin=true, packed=0);
+        // only allow the bank-size estimate without packed layers when the user explicitly set TQFN_PACK_PIN=0.
+        check(auto_kv_long_eligible(false, false, 1, 65536, true, true, true, true),
+              "auto_kv_long_eligible allows > 48K context when packed layers are present");
+        check(auto_kv_long_eligible(false, false, 1, 65536, true, false, false, true),
+              "auto_kv_long_eligible allows > 48K context with TQFN_PACK_PIN=0 and bank-size estimate");
+        check(!auto_kv_long_eligible(false, false, 1, 65536, true, false, true, true),
+              "auto_kv_long_eligible stays off with no switches and no pack (matches main)");
+        check(!auto_kv_long_eligible(false, false, 1, 65536, true, false, false, false),
+              "auto_kv_long_eligible refuses when no bank-size estimate exists");
+        check(!auto_kv_long_eligible(false, false, 1, 49152, true, false, false, true),
+              "auto_kv_long_eligible refuses at <= 48K context");
+        check(!auto_kv_long_eligible(true, false, 1, 65536, true, false, false, true) &&
+              !auto_kv_long_eligible(false, true, 1, 65536, true, false, false, true) &&
+              !auto_kv_long_eligible(false, false, 2, 65536, true, false, false, true) &&
+              !auto_kv_long_eligible(false, false, 1, 65536, false, false, false, true),
+              "auto_kv_long_eligible preserves unified, exact_strict, multi-slot, and slots_auto guards");
+    }
     std::printf("host tier: %d tiers of %zu file shapes checked, %d failures\n", tiers, all.size(), fails);
     return fails ? 1 : 0;
 }
