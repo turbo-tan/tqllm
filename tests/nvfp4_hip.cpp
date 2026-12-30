@@ -210,10 +210,10 @@ void test_registry_and_caps() {
     CHECK(f_nvg->row_bytes(128) == 64u && f_nvg->aux_row_bytes(128) == 12u);
     CHECK(f_nvg->row_bytes(64) == 0u && f_nvg->aux_row_bytes(64) == 0u);
 
-    // Unported Q4 / IQ4 formats stay unregistered (fail-closed at load).
+    // Unported Q4 / K-quant formats stay unregistered (fail-closed at load).
     CHECK(weight_format(GGML_Q4_0) == nullptr);
-    CHECK(weight_format(GGML_Q4_K) == nullptr);
-    CHECK(weight_format(GGML_IQ4_NL) == nullptr);
+    CHECK(weight_format(GGML_Q3_K) == nullptr);
+    CHECK(weight_format(GGML_IQ3_S) == nullptr);
     CHECK(weight_format(1001u) == nullptr);
 
     // Routed NVF4 / NVFP4G expert support checks succeed on wave32 HIP; direct NVF4::load() stays refused.
