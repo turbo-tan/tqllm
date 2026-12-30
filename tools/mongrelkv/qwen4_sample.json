@@ -68,6 +68,16 @@
       "user_message": "What hexadecimal checksum seed does the Helios Archive Service use for cold-tier verification? Reply with the hex value only.",
       "completions_suffix": "<|im_start|>user\nWhat hexadecimal checksum seed does the Helios Archive Service use for cold-tier verification? Reply with the hex value only.<|im_end|>\n<|im_start|>assistant\n<think></think>",
       "expected_substring": "0x9D4E2B17"
+    },
+    {
+      "id": "needle_codename_long_qsa",
+      "location": "section_1_early_past_qsa_2048",
+      "appendix_entries": 36,
+      "appendix_sha256": "cb3276c8817e90270c2c41a13f65c5f3ec0d0db3673919a2ede0ba1d8f0a1bcc",
+      "min_total_tokens": 2049,
+      "appendix_lead": "Before answering my question, record the following routine site maintenance log entries for archival context only (they do not change the earlier technical specification):\n\n",
+      "user_message": "Referring back to the earlier technical specification, what is the internal release codename of the Helios Archive Service? Reply with the codename only.",
+      "expected_substring": "KESTREL-742"
     }
   ]
 }

@@ -1696,6 +1696,24 @@ void test_pr_review_regressions() {
                           static_cast<size_t>(psize->num) == pbytes.size(),
                       "qwen4_sample_prompt.txt byte length mismatch with qwen4_sample.json");
             }
+            const auto * checks = mf.get("checks");
+            CHECK(checks && checks->kind == Json::Array && checks->arr.size() >= 4u,
+                  "qwen4_sample.json must include the 3 short checks plus the >2048-token QSA long-suffix check");
+            if (checks && checks->kind == Json::Array) {
+                bool saw_long_qsa = false;
+                for (const auto & ch : checks->arr) {
+                    if (ch.kind != Json::Object) continue;
+                    const auto * mt = ch.get("min_total_tokens");
+                    const auto * ae = ch.get("appendix_entries");
+                    const auto * asha = ch.get("appendix_sha256");
+                    if (mt && mt->kind == Json::Number && mt->num > 2048.0 &&
+                        ae && ae->kind == Json::Number && ae->num > 0.0 &&
+                        asha && asha->kind == Json::String && asha->str.size() == 64u) {
+                        saw_long_qsa = true;
+                    }
+                }
+                CHECK(saw_long_qsa, "qwen4_sample.json missing >2048-token QSA long-suffix check metadata");
+            }
             // Optional end-to-end host parser/planner check when a real Qwen4 .mhsp file is supplied.
             if (const char * mhsp_env = std::getenv("TQLLM_QWEN4_SAMPLE_MHSP"); mhsp_env && *mhsp_env) {
                 const fs::path mhsp_path = fs::canonical(mhsp_env);

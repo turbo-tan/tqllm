@@ -661,6 +661,8 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
         size_t(slot_context()),
         std::max<size_t>(tqllm::flashnext::cached_sequence_rows(size_t(p), 0, size_t(slot_context())),
                          size_t(p) + 256u));
+    // Keep async H2D indexer raw-key staging buffers outside try so they outlive catch's cudaDeviceSynchronize().
+    std::vector<std::vector<float>> idx_raw_keep;
     try {
         s.model_ = std::make_unique<DecodeModel>(cp, *f_.fixtures, *f_.cache, rows);
         s.model_->mtp_experts = f_.mtp_cache.get();
@@ -669,7 +671,6 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
         PersistentAlloc keep;
 
         const size_t row_bf16 = size_t(cp.attention_kvheads) * size_t(cp.attention_dim) * sizeof(__nv_bfloat16);
-        std::vector<std::vector<float>> idx_raw_keep;
         idx_raw_keep.reserve(contract.n_qsa);
         for (const auto & sl : plan.layers) {
             if (sl.layer_type != 2u) continue;  // QSA

@@ -37,6 +37,72 @@ MHSP_FLAG_RECURRENT_MASK = 0x000E
 MHSP_FLAG_RECURRENT_INT8_G32 = 0x0002
 MHSP_FLAG_RECURRENT_BF16 = 0x0004
 
+# Deterministic neutral distractor tables for the > 2,048-token QSA sparse-attention check.
+APPENDIX_SITES = (
+    "north-bay-1", "south-ridge-2", "east-basin-3", "west-mesa-4",
+    "central-yard-5", "harbor-annex-6", "upland-hall-7",
+)
+APPENDIX_SUBSYSTEMS = (
+    "top-of-rack switch", "power distribution unit", "chilled-water manifold",
+    "backup tape library", "out-of-band console", "optical transceiver trunk",
+    "thermal sensor array", "uninterruptible battery bank", "chassis fan tray",
+    "time-sync oscillator", "ingress firewall blade",
+)
+APPENDIX_ACTIONS = (
+    "completed scheduled firmware inspection", "verified redundant failover path",
+    "rotated diagnostic log archive", "calibrated voltage telemetry rails",
+    "balanced airflow pressure dampers", "validated fiber attenuation margins",
+    "audited breaker load distribution", "tested cold-spare cutover timing",
+    "flushed stale routing table entries",
+)
+APPENDIX_OUTCOMES = (
+    "within nominal operating band; next review deferred to standard window",
+    "passed automated self-test with zero hardware faults recorded",
+    "matched baseline calibration profile after single verification pass",
+    "cleared advisory threshold without requiring manual intervention",
+    "confirmed stable thermal and link metrics across all channels",
+)
+
+
+def build_operations_appendix(n_entries: int) -> str:
+    lines = ["# Routine Infrastructure Maintenance Appendix"]
+    for i in range(n_entries):
+        site = APPENDIX_SITES[i % len(APPENDIX_SITES)]
+        rack = f"R{((i * 3) % 24) + 1:02d}"
+        ticket = f"OPS-{3101 + i * 7}"
+        sub = APPENDIX_SUBSYSTEMS[i % len(APPENDIX_SUBSYSTEMS)]
+        act = APPENDIX_ACTIONS[i % len(APPENDIX_ACTIONS)]
+        out = APPENDIX_OUTCOMES[i % len(APPENDIX_OUTCOMES)]
+        temp = 19.5 + (i % 9) * 0.4
+        load = 28 + (i * 5) % 45
+        lat = 0.85 + (i % 13) * 0.07
+        lines.append(
+            f"- Log {i + 1:03d} (site {site}, rack {rack}, ticket {ticket}): "
+            f"{sub} {act} (ambient {temp:.1f} C, load {load}%, latency {lat:.2f} ms); {out}."
+        )
+    return "\n".join(lines)
+
+
+def resolve_check_prompts(chk: dict, forbidden_needles: tuple = ()) -> tuple:
+    n_entries = int(chk.get("appendix_entries", 0))
+    if n_entries <= 0:
+        return chk["completions_suffix"], chk["user_message"]
+    appendix = build_operations_appendix(n_entries)
+    actual_sha = hashlib.sha256(appendix.encode("utf-8")).hexdigest()
+    expected_sha = chk.get("appendix_sha256", "")
+    if expected_sha and actual_sha != expected_sha:
+        raise SystemExit(
+            f"appendix sha256 mismatch for check {chk['id']}: got {actual_sha}, expected {expected_sha}"
+        )
+    low = appendix.lower()
+    for tok in ("helios", "kestrel") + tuple(n.lower() for n in forbidden_needles):
+        if tok and tok in low:
+            raise SystemExit(f"distractor appendix for check {chk['id']} leaked forbidden token {tok!r}")
+    lead = chk.get("appendix_lead", "")
+    user_msg = f"{lead}{appendix}\n\n{chk['user_message']}"
+    suffix = f"<|im_start|>user\n{user_msg}<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    return suffix, user_msg
+
 
 def sha256_file(path: pathlib.Path) -> str:
     h = hashlib.sha256()
@@ -63,10 +129,13 @@ def load_manifest():
         raise SystemExit(
             f"prompt size mismatch for {prompt_path}: got {len(prompt_bytes)}, expected {manifest['prompt']['bytes']}"
         )
+    needles = tuple(c["expected_substring"] for c in manifest["checks"])
+    for chk in manifest["checks"]:
+        resolve_check_prompts(chk, needles)
     return manifest, prompt_bytes.decode("utf-8")
 
 
-def verify_mhsp_file(page_path: pathlib.Path, manifest: dict) -> None:
+def verify_mhsp_file(page_path: pathlib.Path, manifest: dict, display_path: pathlib.Path = None) -> None:
     if not page_path.is_file():
         raise SystemExit(f"MHSP page file not found: {page_path}")
     size = page_path.stat().st_size
@@ -168,8 +237,9 @@ def verify_mhsp_file(page_path: pathlib.Path, manifest: dict) -> None:
     for name, got, want in checks:
         if got != want:
             raise SystemExit(f"MHSP header mismatch for {name}: got {got!r}, expected {want!r}")
+    shown = display_path if display_path is not None else page_path
     print(
-        f"MHSP verified: {page_path} ({size:,} bytes, v{version}, kv_type={kv_type}, "
+        f"MHSP verified: {shown} ({size:,} bytes, v{version}, kv_type={kv_type}, "
         f"rec_quant={rec_quant}, n_pos={n_pos}, tmax={tmax}, sha256={actual_sha[:16]}...)"
     )
 
@@ -196,12 +266,11 @@ def download_page(page_dir: pathlib.Path, manifest: dict) -> pathlib.Path:
                 if not buf:
                     break
                 out.write(buf)
-    except Exception:
-        if tmp.exists():
-            tmp.unlink()
+        verify_mhsp_file(tmp, manifest, display_path=dst)
+        tmp.replace(dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
         raise
-    tmp.replace(dst)
-    verify_mhsp_file(dst, manifest)
     return dst
 
 
@@ -253,24 +322,27 @@ def run_live_check(base_url: str, page_filename: str, manifest: dict, prompt_tex
     mk_hits = 0
     exact_matches = 0
     exp_sha = manifest["page"]["sha256"]
+    prefix_n_tokens = int(manifest["prompt"]["n_tokens"])
+    needles = tuple(c["expected_substring"] for c in manifest["checks"])
 
     for chk in manifest["checks"]:
         cid = chk["id"]
-        suffix = chk["completions_suffix"]
+        suffix, _ = resolve_check_prompts(chk, needles)
         needle = chk["expected_substring"]
+        min_total = int(chk.get("min_total_tokens", 0))
 
-        # 1. Baseline without page or document (expected 0/3).
+        # 1. Baseline without page or document (expected 0/N).
         base_prompt = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" + suffix
         ans_none, ptok_none, _ = ask_completions(base_prompt, None)
         hit_none = needle in ans_none
         no_page_hits += int(hit_none)
 
-        # 2. Cold full-prompt reference (prefix + suffix, expected 3/3).
+        # 2. Cold full-prompt reference (prefix + suffix, expected N/N).
         ans_cold, ptok_cold, ms_cold = ask_completions(prompt_text + suffix, None)
         hit_cold = needle in ans_cold
         cold_hits += int(hit_cold)
 
-        # 3. Hydrated MHSP v2 page (suffix only + mongrel_kv, expected 3/3).
+        # 3. Hydrated MHSP v2 page (suffix only + mongrel_kv, expected N/N).
         mk_obj = {"page_path": page_filename}
         if exp_sha:
             mk_obj["expected_sha256"] = exp_sha
@@ -280,22 +352,31 @@ def run_live_check(base_url: str, page_filename: str, manifest: dict, prompt_tex
         if ans_mk == ans_cold:
             exact_matches += 1
 
+        mk_total = prefix_n_tokens + ptok_mk
+        qsa_note = f", total={mk_total} (>2048 QSA)" if min_total > 2048 else ""
         print(
             f"[{cid}] expected={needle!r}\n"
-            f"  no_page  (ptok={ptok_none:3d}): {ans_none!r} (hit={hit_none})\n"
-            f"  cold_txt (ptok={ptok_cold:3d}, {ms_cold:6.1f} ms): {ans_cold!r} (hit={hit_cold})\n"
-            f"  mhsp_v2  (ptok={ptok_mk:3d}, {ms_mk:6.1f} ms): {ans_mk!r} (hit={hit_mk}, exact_match={ans_mk == ans_cold})"
+            f"  no_page  (ptok={ptok_none:4d}): {ans_none!r} (hit={hit_none})\n"
+            f"  cold_txt (ptok={ptok_cold:4d}, {ms_cold:6.1f} ms): {ans_cold!r} (hit={hit_cold})\n"
+            f"  mhsp_v2  (ptok={ptok_mk:4d}{qsa_note}, {ms_mk:6.1f} ms): "
+            f"{ans_mk!r} (hit={hit_mk}, exact_match={ans_mk == ans_cold})"
         )
+        if min_total > 0 and (ptok_cold < min_total or mk_total < min_total):
+            raise SystemExit(
+                f"Check {cid} did not reach min_total_tokens={min_total}: "
+                f"cold_ptok={ptok_cold}, mhsp_total={mk_total} ({prefix_n_tokens} + {ptok_mk})"
+            )
 
+    chat_hits = 0
     if also_chat:
-        chat_hits = 0
         for chk in manifest["checks"]:
+            _, user_msg = resolve_check_prompts(chk, needles)
             mk_obj = {"page_path": page_filename}
             if exp_sha:
                 mk_obj["expected_sha256"] = exp_sha
             body = {
                 "model": "tqllm",
-                "messages": [{"role": "user", "content": chk["user_message"]}],
+                "messages": [{"role": "user", "content": user_msg}],
                 "temperature": 0.0,
                 "max_tokens": 32,
                 "mongrel_kv": mk_obj,
@@ -312,7 +393,7 @@ def run_live_check(base_url: str, page_filename: str, manifest: dict, prompt_tex
         f"Summary (/v1/completions): no_page={no_page_hits}/{n}, cold_full={cold_hits}/{n}, "
         f"mhsp_hydrated={mk_hits}/{n}, exact_greedy_match={exact_matches}/{n}"
     )
-    if no_page_hits != 0 or cold_hits != n or mk_hits != n:
+    if no_page_hits != 0 or cold_hits != n or mk_hits != n or (also_chat and chat_hits != n):
         raise SystemExit("Live Qwen4 MHSP verification failed.")
 
 
@@ -335,9 +416,14 @@ def main() -> int:
         return 0
 
     page_path = args.page_file
+    already_verified = False
     if page_path is None and args.page_dir is not None:
-        page_path = download_page(args.page_dir, manifest) if args.download else (args.page_dir / manifest["page"]["filename"])
-    if page_path is not None:
+        if args.download:
+            page_path = download_page(args.page_dir, manifest)
+            already_verified = True
+        else:
+            page_path = args.page_dir / manifest["page"]["filename"]
+    if page_path is not None and not already_verified:
         verify_mhsp_file(page_path, manifest)
 
     if args.url:

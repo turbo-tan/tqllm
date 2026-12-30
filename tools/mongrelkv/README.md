@@ -24,8 +24,11 @@ The `.mhsp` binary is pinned by exact byte size, SHA-256, and `prefix_token_le32
 - `qwen4_sample_prompt.txt`: 512-token synthetic specification ("Helios Archive Service") framed
   with Qwen4's native non-thinking chat template (`reasoning_effort=off`, `enable_thinking=false`)
   containing three unambiguous needles (`KESTREL-742`, `41927`, `0x9D4E2B17`).
-- `qwen4_sample.json`: model geometry contract, prompt and page digests, and three greedy checks
-  (0/3 without the page, 3/3 with the full prompt, 3/3 with the hydrated MHSP v2 page).
+- `qwen4_sample.json`: model geometry contract, prompt and page digests, and four greedy checks
+  (three short checks plus one long-suffix check adding ~2,600 neutral maintenance-log tokens
+  after the 512-token page so total context exceeds Qwen4's 2,048-token QSA sparse-attention
+  threshold and exercises `normalized_` block selection from the hydrated page: 0/4 without the
+  page, 4/4 with the full prompt, 4/4 with the hydrated MHSP v2 page).
 - `check_qwen4_sample.py`: downloads/verifies the `.mhsp` binary and runs the live 3-way check
   against `tqserve`.
 
@@ -36,7 +39,7 @@ The `.mhsp` binary is pinned by exact byte size, SHA-256, and `prefix_token_le32
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native \
   -DTQLLM_MONGRELKV=ON
-cmake --build build --target tqserve -j
+cmake --build build --target tqserve test-mongrelkv -j
 ```
 
 2. Download and verify the SHA-256-pinned `.mhsp` page:
