@@ -556,6 +556,53 @@ void container_memory_is_read_from_kernel_text() {
         check(cgroup_v1_available(max, "0\n", stat) == (rss + shmem < limit ? limit - rss - shmem : 0), "version 1: not the limit less what is held", i);
     }
 }
+
+void eager_dpos_host_gather_survives_epoch_and_slot_switches() {
+    part = "eager d_pos host gather epoch";
+    Rng r(11);
+    const int owner_a = 1, owner_b = 2, slot0_k = 10, slot1_k = 20;
+    const int dec_rows = qsa_gather_rows(kQsaGatherDecodeQueries);
+    HostGatherEpoch ep;
+    uint64_t kv_epoch = 0;
+    const void * cached_owner = nullptr;
+    const void * cached_keys = nullptr;
+    uint64_t cached_epoch = UINT64_MAX;
+    ep.mark_fresh(kv_epoch, &owner_a);
+    cached_owner = &owner_a;
+    cached_epoch = kv_epoch;
+
+    for (long step = 0; step < 5000; ++step) {
+        if (r.one_in(5)) ++kv_epoch;  // mid-decode VMM spill or reply growth bumps kv_epoch
+        const void * cur_owner = r.one_in(9) ? static_cast<const void *>(&owner_b) : static_cast<const void *>(&owner_a);
+        const void * cur_keys = r.one_in(2) ? static_cast<const void *>(&slot0_k) : static_cast<const void *>(&slot1_k);
+        const bool d_pos_set = r.one_in(2);      // includes eager DFlash2 tree steps where d_pos != nullptr
+        const bool capturing = d_pos_set && r.one_in(4);
+        if (capturing && r.one_in(2)) {          // FullStepGraph pre-capture refresh outside capture
+            ep.mark_reset(kv_epoch, cur_owner, cur_keys);
+            cached_owner = cur_owner; cached_keys = cur_keys; cached_epoch = kv_epoch;
+        }
+        bool epoch_ok = ep.ok(kv_epoch, cur_owner, cur_keys);
+        const bool did_reset = qsa_gather_should_eager_reset(true, true, epoch_ok, capturing);
+        check(!(capturing && did_reset), "reset issued inside CUDA graph capture", step);
+        if (did_reset) {
+            ep.mark_reset(kv_epoch, cur_owner, cur_keys);
+            cached_owner = cur_owner; cached_keys = cur_keys; cached_epoch = kv_epoch;
+            epoch_ok = true;
+        }
+        const bool runs_gather = d_pos_set
+            ? qsa_gather_dpos_ready(4096, 2048, dec_rows, 8, 2051, epoch_ok)
+            : true;
+        if (!capturing) {
+            check(runs_gather, "eager step (including d_pos tree verify) dropped out of QsaGather", step);
+        }
+        if (runs_gather) {
+            ep.bind_keys(kv_epoch, cur_owner, cur_keys);
+            if (!cached_keys) cached_keys = cur_keys;
+            check(cached_epoch == kv_epoch && cached_owner == cur_owner && cached_keys == cur_keys,
+                  "QsaGather ran against un-reset cache of another epoch, engine or slot", step);
+        }
+    }
+}
 }  // namespace
 
 int main() {
@@ -570,6 +617,7 @@ int main() {
     steps_fit_the_banks_they_find();
     next_chunk_gets_its_room();
     container_memory_is_read_from_kernel_text();
+    eager_dpos_host_gather_survives_epoch_and_slot_switches();
     std::printf(fails ? "MEMORY_INVARIANTS FAIL (%d)\n" : "MEMORY_INVARIANTS PASS\n", fails);
     return fails ? 1 : 0;
 }

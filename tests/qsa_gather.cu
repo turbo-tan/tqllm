@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -367,6 +368,84 @@ static void runs_inside_graph_capture_dpos() {
     cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(st);
 }
 
+// R7: a kept graph fills the cache on replay without run() on the host. After a reset, a replay and a rewrite of a row it
+// cached, an eager call (with or without d_pos) must not serve the old row (found in review by @fdematos).
+static void rewrite_after_replay_is_not_stale() {
+    Rows r(512, 512);
+    Device<__nv_bfloat16> k(r.keys.size()), v(r.values.size()); k.put(r.keys); v.put(r.values);
+    Device<int> d_pos(1); d_pos.put({255});
+    tqllm_cuda::QsaGather g(512, r.row_bytes(), 1024, 2048);
+    g.reset_cache(k.p, nullptr);
+    Selection s(1, 1, 256); s.positions[0] = 17; s.valid[0] = 1;
+    Device<int32_t> dp(1); Device<uint8_t> dm(1); dp.put(s.positions); dm.put(s.valid);
+    cudaStream_t st; ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
+    ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    g.run(dp.p, dm.p, 1, 1, 256, k.p, v.p, st, 64, 255, d_pos.p, 1);
+    ck(cudaStreamEndCapture(st, &graph)); ck(cudaGraphInstantiate(&exec, graph, 0));
+    for (const bool eager_dpos : {false, true}) {
+        g.reset_cache(k.p, st);
+        ck(cudaGraphLaunch(exec, st)); ck(cudaStreamSynchronize(st));  // row 17 is cached now
+        const float val = eager_dpos ? 11.f : 7.f;
+        for (size_t i = 17 * r.row; i < 18 * r.row; ++i) { r.keys[i] = __float2bfloat16(val); r.values[i] = __float2bfloat16(-val); }
+        k.put(r.keys); v.put(r.values);
+        g.run(dp.p, dm.p, 1, 1, 256, k.p, v.p, st, 64, 17, eager_dpos ? d_pos.p : nullptr, 1);
+        ck(cudaStreamSynchronize(st));
+        verify_gather(g, s, r);
+    }
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(st);
+}
+
+// Same replay-after-reset transition when a d_pos graph was captured at first_cells < host_cells and later replayed at
+// a higher *d_pos: replay_below_ must track host_cells, not just capture-time min(host_cells, cells).
+static void rewrite_after_dpos_advance_replay_is_not_stale() {
+    Rows r(512, 512);
+    Device<__nv_bfloat16> k(r.keys.size()), v(r.values.size()); k.put(r.keys); v.put(r.values);
+    Device<int> d_pos(1); d_pos.put({10});
+    tqllm_cuda::QsaGather g(512, r.row_bytes(), 1024, 2048);
+    g.reset_cache(k.p, nullptr);
+    Selection s(1, 1, 256); s.positions[0] = 17; s.valid[0] = 1;
+    Device<int32_t> dp(1); Device<uint8_t> dm(1); dp.put(s.positions); dm.put(s.valid);
+    cudaStream_t st; ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
+    ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    g.run(dp.p, dm.p, 1, 1, 11, k.p, v.p, st, 64, 10, d_pos.p, 1);
+    ck(cudaStreamEndCapture(st, &graph)); ck(cudaGraphInstantiate(&exec, graph, 0));
+    g.reset_cache(k.p, st);
+    d_pos.put({255});
+    ck(cudaGraphLaunch(exec, st)); ck(cudaStreamSynchronize(st));
+    for (size_t i = 17 * r.row; i < 18 * r.row; ++i) { r.keys[i] = __float2bfloat16(-9.f); r.values[i] = __float2bfloat16(9.f); }
+    k.put(r.keys); v.put(r.values);
+    g.run(dp.p, dm.p, 1, 1, 256, k.p, v.p, st, 64, 17, d_pos.p, 1);
+    ck(cudaStreamSynchronize(st));
+    verify_gather(g, s, r);
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(st);
+}
+
+// The same without a reset between the capture and the replay: run() itself must count what the graph can cache.
+static void rewrite_after_dpos_advance_without_reset_is_not_stale() {
+    Rows r(512, 512);
+    Device<__nv_bfloat16> k(r.keys.size()), v(r.values.size()); k.put(r.keys); v.put(r.values);
+    Device<int> d_pos(1); d_pos.put({10});
+    tqllm_cuda::QsaGather g(512, r.row_bytes(), 1024, 2048);
+    g.reset_cache(k.p, nullptr);
+    Selection s(1, 1, 256); s.positions[0] = 17; s.valid[0] = 1;
+    Device<int32_t> dp(1); Device<uint8_t> dm(1); dp.put(s.positions); dm.put(s.valid);
+    cudaStream_t st; ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
+    ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    g.run(dp.p, dm.p, 1, 1, 11, k.p, v.p, st, 64, 10, d_pos.p, 1);
+    ck(cudaStreamEndCapture(st, &graph)); ck(cudaGraphInstantiate(&exec, graph, 0));
+    d_pos.put({255});
+    ck(cudaGraphLaunch(exec, st)); ck(cudaStreamSynchronize(st));
+    for (size_t i = 17 * r.row; i < 18 * r.row; ++i) { r.keys[i] = __float2bfloat16(-9.f); r.values[i] = __float2bfloat16(9.f); }
+    k.put(r.keys); v.put(r.values);
+    g.run(dp.p, dm.p, 1, 1, 256, k.p, v.p, st, 64, 17, d_pos.p, 1);
+    ck(cudaStreamSynchronize(st));
+    verify_gather(g, s, r);
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(st);
+}
+
 // A gather whose row cache does not fit throws "out of memory" and frees what it had allocated (no destructor runs on a
 // throwing constructor): the caller then attends in place (3.3 gate, 16 GB card). The K cache takes ~60 % of free memory
 // so the V cache fails; the old code kept the K cache.
@@ -455,6 +534,171 @@ static void scan_mode_matches() {  // the first version (pass over every cell) s
     tqllm_cuda::qsa_gather_set_scan(false);
 }
 
+// Failing-first 1: four 4-token QSA blocks separated by stride 16384 (16 cells total in a 16384-row cache, host_cells=115000).
+// Direct-mapped c % 16384 + atomicMin ping-pong evicted 12 of the 16 rows on every single step (25% hit rate forever).
+// 4-way hashed set-associative LRU keeps all 16 rows resident with 100% cache hits from step 2 onward.
+static void aliased_blocks_do_not_ping_pong() {
+    const Rows r(80000, 256);
+    HostRows h(r);
+    tqllm_cuda::QsaGather g(80000, r.row_bytes(), 16384, 16);
+    Selection s(1, 16, 79000);
+    const int bases[4] = {40, 40 + 16384, 40 + 32768, 40 + 49152};
+    for (int b = 0; b < 4; ++b)
+        for (int j = 0; j < 4; ++j) {
+            s.positions[size_t(4 * b + j)] = bases[b] + j;
+            s.valid[size_t(4 * b + j)] = 1;
+        }
+    expect_gather(g, s, r, h.dk, h.dv, nullptr, 75000);
+    for (int step = 2; step <= 4; ++step) {
+        s.first = 79000 + step;
+        const auto before = g.stats();
+        expect_gather(g, s, r, h.dk, h.dv, nullptr, 75000);
+        const auto after = g.stats();
+        const uint64_t hr = after.host_rows - before.host_rows, hits = after.cache_hits - before.cache_hits;
+        require(hr == 16 && hits == 16,
+                "aliased stride-16384 blocks ping-ponged: " + std::to_string(hits) + " of " + std::to_string(hr) + " hits");
+    }
+}
+
+// Failing-first 2: 131K host-KV decode working set (1024 active 4-token blocks = 4096 host rows, 25% of a 16384-row cache,
+// drawn across 115000 host cells, matching real 131K decode's 3753-5565 host rows/layer/step). Direct-mapped c % 16384
+// suffered ~22% eternal ping-pong misses even with zero block churn; 4-way hashed LRU retains >= 99% in list and scan modes.
+static void working_set_131k_retains_hits() {
+    const int total_cells = 120000, host_cells = 115000, active_blocks = 1024;
+    const Rows r(total_cells, 128);  // 256 B/row so 120K pinned host rows stay ~61 MiB
+    HostRows h(r);
+    Selection s(2, active_blocks * 4 / 2, 118000);
+    std::vector<uint8_t> used_b(size_t(host_cells / 4), 0);
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<int> dist(0, host_cells / 4 - 1);
+    int placed = 0;
+    while (placed < active_blocks) {
+        const int b = dist(rng);
+        if (used_b[size_t(b)]) continue;
+        used_b[size_t(b)] = 1;
+        for (int j = 0; j < 4; ++j) {
+            s.positions[size_t(placed * 4 + j)] = 4 * b + j;
+            s.valid[size_t(placed * 4 + j)] = 1;
+        }
+        ++placed;
+    }
+    for (bool scan : {false, true}) {
+        tqllm_cuda::qsa_gather_set_scan(scan);
+        try {
+            tqllm_cuda::QsaGather g(total_cells, r.row_bytes(), 16384, s.tokens * s.width);
+            expect_gather(g, s, r, h.dk, h.dv, nullptr, host_cells);
+            const auto s1 = g.stats();
+            Selection s_next = s;
+            s_next.first += 4;
+            expect_gather(g, s_next, r, h.dk, h.dv, nullptr, host_cells);
+            const auto s2 = g.stats();
+            const uint64_t hr = s2.host_rows - s1.host_rows, hits = s2.cache_hits - s1.cache_hits;
+            const double hit_pct = hr ? (100.0 * double(hits) / double(hr)) : 0.0;
+            require(hr == uint64_t(active_blocks * 4) && hit_pct >= 99.0,
+                    std::string(scan ? "scan" : "list") + " 131K working set hit rate " + std::to_string(hit_pct) + "% < 99%");
+        } catch (...) {
+            tqllm_cuda::qsa_gather_set_scan(false);
+            throw;
+        }
+    }
+    tqllm_cuda::qsa_gather_set_scan(false);
+}
+
+// Failing-first 3: single 4-way set (cache_rows = 4) evicts the true Least Recently Used way rather than the highest cell id.
+static void lru_evicts_least_recently_used_way() {
+    const Rows r(2000, 128);
+    HostRows h(r);
+    tqllm_cuda::QsaGather g(2000, r.row_bytes(), 4, 8);
+    auto run_cells = [&](std::initializer_list<int> cs) {
+        Selection s(1, int(cs.size()), 1900);
+        int idx = 0;
+        for (int c : cs) { s.positions[size_t(idx)] = c; s.valid[size_t(idx)] = 1; ++idx; }
+        const auto a = g.stats();
+        expect_gather(g, s, r, h.dk, h.dv, nullptr, 1800);
+        const auto b = g.stats();
+        return std::pair<uint64_t, uint64_t>{b.host_rows - a.host_rows, b.cache_hits - a.cache_hits};
+    };
+    // Fill all 4 ways in one call, verify 4/4 hit on repeat.
+    run_cells({400, 300, 200, 100});
+    auto rep4 = run_cells({400, 300, 200, 100});
+    require(rep4.first == 4 && rep4.second == 4, "4 ways filled in one call: got " + std::to_string(rep4.second) + "/4 hits");
+    // Touch 400, 200, 100 in order across calls so 300 becomes the oldest (LRU) way.
+    run_cells({400});
+    run_cells({200});
+    run_cells({100});
+    // Insert 500 -> must evict 300 (oldest), keeping {400, 200, 100, 500}.
+    run_cells({500});
+    auto kept = run_cells({400, 200, 100, 500});
+    require(kept.first == 4 && kept.second == 4,
+            "LRU should keep {400,200,100,500} after evicting 300: got " + std::to_string(kept.second) + "/4 hits");
+}
+
+// Boundary test (SDLC step 7: below / at / above 4-way set sizes + asymmetric qsa-q8q4 544/288 B rows + eager d_pos reset).
+static void boundary_cache_sizes_and_q8q4_rows() {
+    for (int cache_rows : {0, 1, 3, 4, 5, 16, 65}) {
+        const size_t k_bytes = 544, v_bytes = 288;  // real qsa-q8q4 row bytes (both 16-byte aligned)
+        const int cells = 600;
+        std::vector<uint8_t> kh(size_t(cells) * k_bytes), vh(size_t(cells) * v_bytes);
+        for (size_t i = 0; i < kh.size(); ++i) kh[i] = uint8_t((i * 37 + 11) & 0xff);
+        for (size_t i = 0; i < vh.size(); ++i) vh[i] = uint8_t((i * 53 + 7) & 0xff);
+        void * pk = nullptr, * pv = nullptr, * dk = nullptr, * dv = nullptr;
+        ck(cudaHostAlloc(&pk, kh.size(), cudaHostAllocMapped));
+        ck(cudaHostAlloc(&pv, vh.size(), cudaHostAllocMapped));
+        std::memcpy(pk, kh.data(), kh.size());
+        std::memcpy(pv, vh.data(), vh.size());
+        ck(cudaHostGetDevicePointer(&dk, pk, 0));
+        ck(cudaHostGetDevicePointer(&dv, pv, 0));
+        try {
+            tqllm_cuda::QsaGather g(cells, k_bytes, v_bytes, cache_rows, 2 * 32);
+            Selection s(2, 32, 550);
+            for (int t = 0; t < 2; ++t)
+                for (int w = 0; w < 32; ++w) {
+                    s.positions[size_t(t * 32 + w)] = (w * 17 + t * 5) % 500;
+                    s.valid[size_t(t * 32 + w)] = (w % 7) != 0;
+                }
+            Device<int32_t> dp(s.positions.size());
+            Device<uint8_t> dm(s.valid.size());
+            dp.put(s.positions); dm.put(s.valid);
+            Device<int> d_pos(1); d_pos.put({549});
+            for (int rep = 0; rep < 3; ++rep) {
+                g.run(dp.p, dm.p, s.tokens, s.width, 550, dk, dv, nullptr, 450, 550, d_pos.p, 1);
+                ck(cudaDeviceSynchronize());
+                const Model m = reference(s);
+                std::vector<int32_t> got(s.positions.size());
+                ck(cudaMemcpy(got.data(), g.positions(), got.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                std::vector<uint8_t> gk(size_t(m.rows) * k_bytes), gv(size_t(m.rows) * v_bytes);
+                if (m.rows) {
+                    ck(cudaMemcpy(gk.data(), g.keys(), gk.size(), cudaMemcpyDeviceToHost));
+                    ck(cudaMemcpy(gv.data(), g.values(), gv.size(), cudaMemcpyDeviceToHost));
+                }
+                for (size_t i = 0; i < got.size(); ++i) {
+                    require((got[i] >= 0) == (m.positions[i] >= 0) && got[i] < m.rows, "q8q4 pos");
+                    if (got[i] < 0) continue;
+                    const int c = s.positions[i];
+                    require(!std::memcmp(&gk[size_t(got[i]) * k_bytes], &kh[size_t(c) * k_bytes], k_bytes), "q8q4 k");
+                    require(!std::memcmp(&gv[size_t(got[i]) * v_bytes], &vh[size_t(c) * v_bytes], v_bytes), "q8q4 v");
+                }
+            }
+            // Verify eager d_pos call with rewritten row invalidates cache rather than serving stale cached row.
+            kh[size_t(17) * k_bytes] ^= 0xff;
+            std::memcpy(pk, kh.data(), kh.size());
+            g.run(dp.p, dm.p, s.tokens, s.width, 550, dk, dv, nullptr, 450, 17, d_pos.p, 1);
+            ck(cudaDeviceSynchronize());
+            std::vector<int32_t> got(s.positions.size());
+            ck(cudaMemcpy(got.data(), g.positions(), got.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            const int32_t row17 = got[1];  // t=0, w=1 -> pos=17, valid=1
+            require(row17 >= 0, "cell 17 mapped");
+            uint8_t byte0 = 0;
+            ck(cudaMemcpy(&byte0, static_cast<const uint8_t *>(g.keys()) + size_t(row17) * k_bytes, 1, cudaMemcpyDeviceToHost));
+            require(byte0 == kh[size_t(17) * k_bytes], "eager d_pos rewrite served stale cache row");
+        } catch (...) {
+            cudaFreeHost(pk); cudaFreeHost(pv);
+            throw;
+        }
+        ck(cudaFreeHost(pk)); ck(cudaFreeHost(pv));
+    }
+}
+
 int main(int argc, char ** argv) {
     if (argc > 1 && std::string(argv[1]) == "bench") { for (int c : {32768, 65536, 122880}) bench(c); return 0; }
     const struct { const char * name; void (*run)(); } cases[] = {
@@ -476,6 +720,13 @@ int main(int argc, char ** argv) {
         {"rewrite_invalidates_cache", rewrite_invalidates_cache},
         {"runs_inside_graph_capture", runs_inside_graph_capture},
         {"runs_inside_graph_capture_dpos", runs_inside_graph_capture_dpos},
+        {"rewrite_after_replay_is_not_stale", rewrite_after_replay_is_not_stale},
+        {"rewrite_after_dpos_advance_replay_is_not_stale", rewrite_after_dpos_advance_replay_is_not_stale},
+        {"rewrite_after_dpos_advance_without_reset_is_not_stale", rewrite_after_dpos_advance_without_reset_is_not_stale},
+        {"aliased_blocks_do_not_ping_pong", aliased_blocks_do_not_ping_pong},
+        {"working_set_131k_retains_hits", working_set_131k_retains_hits},
+        {"lru_evicts_least_recently_used_way", lru_evicts_least_recently_used_way},
+        {"boundary_cache_sizes_and_q8q4_rows", boundary_cache_sizes_and_q8q4_rows},
         {"failed_growth_keeps_working", failed_growth_keeps_working},
         {"oom_frees_partial", oom_frees_partial},
     };
