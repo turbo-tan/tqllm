@@ -1,8 +1,8 @@
-// Native AMD ROCm/HIP wave32 NVF4 (engine id 1018) and GGML_NVFP4G (type 323) dense weight kernels and load-time
-// BF16/F16 -> NVF4 requantizer (RDNA3 / RDNA4: gfx11xx / gfx12xx).
+// Native AMD ROCm/HIP wave32 NVF4 (engine id 1018) and GGML_NVFP4G (type 323) dense and routed-expert weight format
+// registration, dequant/matvec kernels, and load-time BF16/F16 -> NVF4 requantizer (RDNA3 / RDNA4: gfx11xx / gfx12xx).
 // Layout matches CUDA q4.cpp (Nvf4 / NVFP4G) and fp.cu (dense_requant_from_fp dst_fmt == 2):
 //   - m.p:   [rows, cols / 2] packed OCP E2M1 nibbles (low nibble = even weight, high nibble = odd weight).
-//   - m.aux: [rows, cols / 16 + 4] cols / 16 positive OCP E4M3fn group scales followed by 1 FP32 global row scale.
+//   - m.aux: [rows, cols / 16 + 4] cols / 16 OCP E4M3fn group scales followed by 1 FP32 global row scale.
 // Matvec decodes E2M1 pairs directly to IEEE FP16x2 via v_perm_b32, accumulates via v_dot2_f32_f16 / v_dot2acc_f32_f16,
 // decodes E4M3 group scales via native v_cvt_pk_f32_fp8 on gfx12xx (or a 1 KiB LDS float LUT on gfx11xx), uses splitk4
 // for low-row wide-K projections, RDNA4 512-multiple grid.x cliff padding, and column-independent reduction order.
@@ -26,75 +26,16 @@
 
 namespace {
 
+using namespace tqllm_hip::nvfp4;
 constexpr uint32_t kIdNvf4 = 1018u;
 // Max finite magnitude guaranteeing finite FP16 dequantization: 6 * 256 * 40 = 61440 < 65504.
 constexpr float kMaxNvfp4Finite = 6.0f * 256.0f * 40.0f;
 
 using tqllm_hip::dispatch_matvec_tiles;
-using tqllm_hip::dot16_h2_scalar;
-using tqllm_hip::dot16_h2_vec;
-using tqllm_hip::e4m3_to_f32_sw;
 using tqllm_hip::f16x2;
 using tqllm_hip::f32_to_e4m3_sat;
 using tqllm_hip::pad_grid_x;
 using tqllm_hip::to_f;
-
-// Decode two OCP E2M1 nibbles ({0, 0.5, 1, 1.5, 2, 3, 4, 6} with sign bit 3) directly into packed IEEE FP16x2 bits.
-// Low bytes of FP16({0..6}) are all 0x00 (byte 0 of 0x3E3C3800u); high bytes are {00,38,3C,3E,40,42,44,46}.
-__device__ __forceinline__ uint32_t nvfp4_e2m1_f16x2(uint32_t n0, uint32_t n1) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    const uint32_t sel = ((n0 & 7u) << 8) | ((n1 & 7u) << 24);
-    const uint32_t mag = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, sel);
-    return mag | ((n0 & 8u) << 12) | ((n1 & 8u) << 28);
-#else
-    static constexpr uint16_t kE2M1F16[8] = {0x0000u, 0x3800u, 0x3C00u, 0x3E00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u};
-    const uint32_t h0 = uint32_t(kE2M1F16[n0 & 7u]) | ((n0 & 8u) << 12);
-    const uint32_t h1 = uint32_t(kE2M1F16[n1 & 7u]) | ((n1 & 8u) << 12);
-    return h0 | (h1 << 16);
-#endif
-}
-
-__device__ __forceinline__ void decode_nvfp4_16_h2(uint32_t w0, uint32_t w1, f16x2 (&wh)[8]) {
-    const uint32_t u[8] = {
-        nvfp4_e2m1_f16x2(w0 & 15u, (w0 >> 4) & 15u),
-        nvfp4_e2m1_f16x2((w0 >> 8) & 15u, (w0 >> 12) & 15u),
-        nvfp4_e2m1_f16x2((w0 >> 16) & 15u, (w0 >> 20) & 15u),
-        nvfp4_e2m1_f16x2((w0 >> 24) & 15u, w0 >> 28),
-        nvfp4_e2m1_f16x2(w1 & 15u, (w1 >> 4) & 15u),
-        nvfp4_e2m1_f16x2((w1 >> 8) & 15u, (w1 >> 12) & 15u),
-        nvfp4_e2m1_f16x2((w1 >> 16) & 15u, (w1 >> 20) & 15u),
-        nvfp4_e2m1_f16x2((w1 >> 24) & 15u, w1 >> 28),
-    };
-    std::memcpy(wh, u, sizeof(wh));
-}
-
-__device__ __forceinline__ float decode_e4m3_scalar(uint8_t b) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
-    return __builtin_amdgcn_cvt_pk_f32_fp8(uint32_t(b), false)[0];
-#else
-    return e4m3_to_f32_sw(b);
-#endif
-}
-
-#if !defined(__GFX12__)
-__device__ __forceinline__ void init_e4m3_f32_lut(float (&lut)[256]) {
-    const int tid = int(threadIdx.x);
-    lut[tid] = e4m3_to_f32_sw(uint8_t(tid));
-    lut[tid + 128] = e4m3_to_f32_sw(uint8_t(tid + 128));
-}
-#endif
-
-__device__ __forceinline__ void decode_e4m3_pair(uint16_t sc2, const float * __restrict__ lut, float & s0, float & s1) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
-    (void) lut;
-    const auto p = __builtin_amdgcn_cvt_pk_f32_fp8(uint32_t(sc2), false);
-    s0 = p[0];
-    s1 = p[1];
-#else
-    s0 = lut[sc2 & 0xFFu];
-    s1 = lut[sc2 >> 8];
-#endif
-}
 
 // Exact OCP E2M1 midpoint quantizer matching CUDA fp.cu::nvf4_quant_elem_fp (branchless for zero SGPR spill on gfx11).
 __device__ __forceinline__ uint8_t nvf4_quant_elem_fp(float v) {
@@ -187,7 +128,7 @@ __global__ void __launch_bounds__(256) nvfp4_dequant_h_k(
 ) {
 #if !defined(__GFX12__)
     __shared__ float lut[256];
-    lut[threadIdx.x] = e4m3_to_f32_sw(uint8_t(threadIdx.x));
+    init_e4m3_f32_lut_256(lut);
     __syncthreads();
 #endif
     const int r = r0 + int(blockIdx.x);
@@ -238,17 +179,12 @@ __device__ __forceinline__ void accum_nvfp4_32(
     uint4 wv, uint16_t sc2, const float * __restrict__ lut, const __half * __restrict__ x,
     int k, size_t col, float (&acc)[N]
 ) {
-    float s0, s1;
-    decode_e4m3_pair(sc2, lut, s0, s1);
     f16x2 wh0[8], wh1[8];
-    decode_nvfp4_16_h2(wv.x, wv.y, wh0);
-    decode_nvfp4_16_h2(wv.z, wv.w, wh1);
+    float s0, s1;
+    decode_nvfp4_32(wv, sc2, lut, wh0, wh1, s0, s1);
 #pragma unroll
     for (int c = 0; c < N; ++c) {
-        const __half * xc = x + size_t(c) * size_t(k) + col;
-        const float d0 = Vec ? dot16_h2_vec(wh0, xc) : dot16_h2_scalar(wh0, xc);
-        const float d1 = Vec ? dot16_h2_vec(wh1, xc + 16) : dot16_h2_scalar(wh1, xc + 16);
-        acc[c] = fmaf(d0, s0, fmaf(d1, s1, acc[c]));
+        acc[c] = dot32_unpacked_acc<Vec>(wh0, wh1, s0, s1, x + size_t(c) * size_t(k) + col, acc[c]);
     }
 }
 
@@ -260,7 +196,7 @@ __global__ void __launch_bounds__(128) nvfp4_matvec_k(
 ) {
 #if !defined(__GFX12__)
     __shared__ float lut[256];
-    init_e4m3_f32_lut(lut);
+    init_e4m3_f32_lut_128(lut);
     __syncthreads();
     const float * lut_p = lut;
 #else
@@ -280,17 +216,13 @@ __global__ void __launch_bounds__(128) nvfp4_matvec_k(
     if (vec16) {
         const uint4 * wr4 = reinterpret_cast<const uint4 *>(wr);
         for (int b = lane; b < n_blk32; b += 32) {
-            uint16_t sc2 = 0u;
-            std::memcpy(&sc2, ar + size_t(b) * 2u, sizeof(sc2));
-            accum_nvfp4_32<N, true>(wr4[b], sc2, lut_p, x, k, size_t(b) << 5, acc);
+            accum_nvfp4_32<N, true>(wr4[b], load_sc2(ar, b), lut_p, x, k, size_t(b) << 5, acc);
         }
     } else {
         for (int b = lane; b < n_blk32; b += 32) {
             uint4 wv;
             std::memcpy(&wv, wr + size_t(b) * 16u, sizeof(wv));
-            uint16_t sc2 = 0u;
-            std::memcpy(&sc2, ar + size_t(b) * 2u, sizeof(sc2));
-            accum_nvfp4_32<N, false>(wv, sc2, lut_p, x, k, size_t(b) << 5, acc);
+            accum_nvfp4_32<N, false>(wv, load_sc2(ar, b), lut_p, x, k, size_t(b) << 5, acc);
         }
     }
     float gl = 0.0f;
@@ -318,7 +250,7 @@ __global__ void __launch_bounds__(128) nvfp4_matvec_splitk4_k(
     __shared__ float sm[4][N];
 #if !defined(__GFX12__)
     __shared__ float lut[256];
-    init_e4m3_f32_lut(lut);
+    init_e4m3_f32_lut_128(lut);
     __syncthreads();
     const float * lut_p = lut;
 #else
@@ -336,9 +268,7 @@ __global__ void __launch_bounds__(128) nvfp4_matvec_splitk4_k(
     const uint8_t * ar = aux + size_t(row) * (size_t(ng) + 4u);
     float acc[N] = {};
     for (int b = warp * 32 + lane; b < n_blk32; b += 128) {
-        uint16_t sc2 = 0u;
-        std::memcpy(&sc2, ar + size_t(b) * 2u, sizeof(sc2));
-        accum_nvfp4_32<N, true>(wr4[b], sc2, lut_p, x, k, size_t(b) << 5, acc);
+        accum_nvfp4_32<N, true>(wr4[b], load_sc2(ar, b), lut_p, x, k, size_t(b) << 5, acc);
     }
 #pragma unroll
     for (int c = 0; c < N; ++c) {
@@ -424,16 +354,19 @@ void dense_requant_nvfp4_from_fp(bool src_bf16, const void * src_dev, uint8_t * 
 namespace tqllm::formats {
 namespace {
 
-// Dense NVF4 (engine id 1018) on AMD ROCm/HIP: rows of cols/2 E2M1 nibble bytes + cols/16 E4M3 scales + F32 global.
-// Routed NVF4 experts stay unregistered (has_expert_matvec() == false -> fail-closed via check_expert_support()).
+// Dense and routed-expert NVF4 (engine id 1018) on AMD ROCm/HIP:
+// rows of cols/2 E2M1 nibble bytes + cols/16 E4M3 scales + F32 global scale.
 struct Nvf4Hip final : ContiguousRowsWeightFormat {
     const char * name() const override { return "NVF4"; }
     Basis basis() const override { return Basis::Plain; }
-    // Dense-only on HIP: return nullptr from expert_format() so routed-expert banks fail closed immediately.
-    const WeightFormat * expert_format() const override { return nullptr; }
+    void check_expert_support() const override { tqllm::require_bf16("NVF4 weights"); }
     int max_exact_cols() const override { return 16; }
     int max_batch_cols() const override { return 16; }
     bool has_matvec_ld() const override { return true; }
+    bool has_expert_matvec() const override { return true; }
+    bool has_expert_matvec2() const override { return true; }
+    bool has_expert_dedup() const override { return true; }
+    bool has_expert_gemm() const override { return true; }
     size_t row_bytes(int cols) const override {
         return (cols > 0 && (cols % 32) == 0) ? (size_t(cols) / 2u) : 0u;
     }
@@ -460,18 +393,89 @@ struct Nvf4Hip final : ContiguousRowsWeightFormat {
         launch_nvfp4_dequant(static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux),
                              out, m.rows, m.cols, s);
     }
+    static void check_expert_bank(const char * op, const Mat & m, int rows, int experts, int capacity) {
+        if (experts < 0 || capacity < 0)
+            throw std::invalid_argument(std::string("NVF4: ") + op + " negative experts or capacity");
+        if (experts > 0 && capacity > 0 && (rows <= 0 || int64_t(experts) * int64_t(rows) > int64_t(m.rows)))
+            throw std::invalid_argument(std::string("NVF4: ") + op + " rows exceed matrix bank");
+    }
+    static int check_matvec_bank(const char * op, const Mat & m, int rows) {
+        if (rows <= 0 || m.rows < rows)
+            throw std::invalid_argument(std::string("NVF4: ") + op + " rows exceed matrix bank");
+        return m.rows / rows;
+    }
+    int check_paired_matvec_banks(const char * op, const Mat & a, const Mat & b, int rows) const {
+        if (a.fmt != this || b.fmt != this)
+            throw std::invalid_argument(std::string("NVF4: ") + op + " requires NVF4 paired matrices");
+        if (a.cols != b.cols)
+            throw std::runtime_error(std::string("NVF4: ") + op + " paired experts need equal columns");
+        if (a.rows != b.rows || rows <= 0 || a.rows < rows)
+            throw std::invalid_argument(std::string("NVF4: ") + op + " paired bank rows mismatch or undersized");
+        return a.rows / rows;
+    }
+    bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                     const int * counts, const int * groups, int capacity, int experts,
+                     int topk, bool per_slot_input, cudaStream_t s) const override {
+        check_expert_bank("expert_gemm", m, rows, experts, capacity);
+        tqllm_hip::nvfp4::expert_gemm(m.p, m.aux, x, y, rows, m.cols, counts, groups, capacity, experts, topk,
+                                      per_slot_input, s);
+        return true;
+    }
+    bool expert_gemm_with_host_counts(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                                      const int * counts, const int * host_counts, const int * groups,
+                                      int capacity, int experts, int topk, bool per_slot_input,
+                                      cudaStream_t s) const override {
+        check_expert_bank("expert_gemm_with_host_counts", m, rows, experts, capacity);
+        tqllm_hip::nvfp4::expert_gemm_with_host_counts(m.p, m.aux, x, y, rows, m.cols, counts, host_counts, groups,
+                                                       capacity, experts, topk, per_slot_input, s);
+        return true;
+    }
+    bool expert_gemm_clamped_relu_sqr_h(const Mat & m, const __half * x, __half * y, int rows, float clamp_scale,
+                                        const int * counts, const int * host_counts, const int * groups,
+                                        int capacity, int experts, int topk, bool per_slot_input,
+                                        cudaStream_t s) const override {
+        check_expert_bank("expert_gemm_clamped_relu_sqr_h", m, rows, experts, capacity);
+        tqllm_hip::nvfp4::expert_gemm_clamped_relu_sqr_h(m.p, m.aux, x, y, rows, m.cols, clamp_scale, counts,
+                                                         host_counts, groups, capacity, experts, topk,
+                                                         per_slot_input, s);
+        return true;
+    }
+    void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                       const int * ids, int n, int topk, bool per_expert_input, cudaStream_t s) const override {
+        const int max_experts = check_matvec_bank("expert_matvec", m, rows);
+        tqllm_hip::nvfp4::expert_matvec(m.p, m.aux, x, y, rows, m.cols, max_experts, ids, n, topk,
+                                        per_expert_input, s);
+    }
+    void expert_matvec2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
+                        int rows, const int * ids, int n, int topk, cudaStream_t s) const override {
+        const int max_experts = check_paired_matvec_banks("expert_matvec2", a, b, rows);
+        tqllm_hip::nvfp4::expert_matvec2(a.p, a.aux, b.p, b.aux, x, ya, yb, rows, a.cols, max_experts,
+                                         ids, n, topk, s);
+    }
+    void expert_matvec_dedup(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                             const int * dmap, int groups, cudaStream_t s) const override {
+        const int max_experts = check_matvec_bank("expert_matvec_dedup", m, rows);
+        tqllm_hip::nvfp4::expert_matvec_dedup(m.p, m.aux, x, y, rows, m.cols, max_experts, dmap, groups, s);
+    }
+    void expert_matvec_dedup2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
+                              int rows, const int * dmap, int groups, cudaStream_t s) const override {
+        const int max_experts = check_paired_matvec_banks("expert_matvec_dedup2", a, b, rows);
+        tqllm_hip::nvfp4::expert_matvec_dedup2(a.p, a.aux, b.p, b.aux, x, ya, yb, rows, a.cols, max_experts,
+                                               dmap, groups, s);
+    }
 };
 
 // GGUF NVFP4G (type 323) loader -> NVF4 (1018): per-128-weight blocks (4B F32 global, 8B E4M3 scales, 64B E2M1 codes).
-// Dense-only on HIP: expert_format() returns nullptr so expert_proj_layout / MixedExpertCache fail closed immediately
-// (matching Fitq2Format; revert to default `this` only if routed NVFP4 expert kernels are ported).
+// Supports both dense load() and routed-expert load_into() / row-split load_into() for MixedExpertCache.
 struct Nvfp4gHip final : WeightFormat {
     const WeightFormat * nvf4 = nullptr;
     explicit Nvfp4gHip(const WeightFormat * f) : nvf4(f) {}
     const char * name() const override { return "NVFP4G"; }
     Basis basis() const override { return Basis::Plain; }
-    const WeightFormat * expert_format() const override { return nullptr; }
     const WeightFormat * runtime_expert_format() const override { return nvf4; }
+    void check_expert_support() const override { nvf4->check_expert_support(); }
+    bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
     size_t row_bytes(int cols) const override {
         return (cols > 0 && (cols % 128) == 0) ? nvf4->row_bytes(cols) : 0u;
     }
@@ -494,6 +498,32 @@ struct Nvfp4gHip final : WeightFormat {
         }
         std::memcpy(ar + size_t(cols) / 16u, row, 4u);
         return RowErr::Ok;
+    }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
+                   void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                   Mat & out) const override {
+        if (!raw || !dst_p || !dst_aux || rows <= 0 || cols <= 0 || (cols % 128) != 0) return false;
+        const uint64_t nb = uint64_t(cols / 128);
+        const uint64_t row_in = nb * 76u;
+        const size_t w_rb = size_t(cols) / 2u;
+        const size_t a_rb = size_t(cols) / 16u + 4u;
+        if (uint64_t(rows) > std::numeric_limits<size_t>::max() / row_in ||
+            raw_bytes != size_t(uint64_t(rows) * row_in) ||
+            dst_bytes != size_t(rows) * w_rb ||
+            aux_bytes != size_t(rows) * a_rb) {
+            return false;
+        }
+        const auto * src = reinterpret_cast<const uint8_t *>(raw);
+        auto * w = static_cast<uint8_t *>(dst_p);
+        auto * a = static_cast<uint8_t *>(dst_aux);
+        for (int r = 0; r < rows; ++r) {
+            if (repack_row(src + size_t(r) * size_t(row_in), int(nb), cols,
+                           w + size_t(r) * w_rb, a + size_t(r) * a_rb) != RowErr::Ok) {
+                return false;
+            }
+        }
+        out = {dst_p, kIdNvf4, rows, cols, dst_aux, nvf4};
+        return true;
     }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
         if (rows <= 0 || cols <= 0 || (cols % 128) != 0)
@@ -534,7 +564,7 @@ struct Nvfp4gHip final : WeightFormat {
 
 }  // namespace
 
-// Registers NVF4 (1018) and GGML_NVFP4G (323) dense weight formats on HIP; other CUDA Q4/IQ4 formats stay unregistered.
+// Registers NVF4 (1018) and GGML_NVFP4G (323) dense + routed-expert formats on HIP; other Q4/IQ4 formats stay unregistered.
 void register_q4() {
     auto nvf4 = std::make_unique<Nvf4Hip>();
     const WeightFormat * nvf4_ptr = nvf4.get();
