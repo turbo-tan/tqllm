@@ -8,7 +8,9 @@
 #error "hip_device.cuh requires src/backends/hip/shim ahead of system CUDA headers"
 #endif
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -109,6 +111,77 @@ inline void * out_col(void * y, int col, int ldy) noexcept {
     const size_t off = size_t(col) * size_t(ldy);
     if constexpr (F32) return static_cast<float *>(y) + off;
     return static_cast<__nv_bfloat16 *>(y) + off;
+}
+
+using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float fdot2_h2(f16x2 a, f16x2 b, float acc) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_fdot2(a, b, acc, false);
+#else
+    return acc + float(a[0]) * float(b[0]) + float(a[1]) * float(b[1]);
+#endif
+}
+
+__device__ __forceinline__ float dot16_h2_vec(const f16x2 (&wh)[8], const __half * __restrict__ x16) {
+    const uint4 xv0 = *reinterpret_cast<const uint4 *>(x16);
+    const uint4 xv1 = *reinterpret_cast<const uint4 *>(x16 + 8);
+    f16x2 xh0[4], xh1[4];
+    std::memcpy(xh0, &xv0, sizeof(xh0));
+    std::memcpy(xh1, &xv1, sizeof(xh1));
+    float dot = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) dot = fdot2_h2(wh[j], xh0[j], dot);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) dot = fdot2_h2(wh[4 + j], xh1[j], dot);
+    return dot;
+}
+
+__device__ __forceinline__ float dot16_h2_scalar(const f16x2 (&wh)[8], const __half * __restrict__ x16) {
+    float dot = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        f16x2 xh;
+        std::memcpy(&xh, x16 + 2 * j, sizeof(xh));
+        dot = fdot2_h2(wh[j], xh, dot);
+    }
+    return dot;
+}
+
+// Dispatch column tiles of up to 16 columns (up to 65535 tiles per grid.y launch) + 1..15 tail tile.
+template <bool F32, class LaunchN>
+inline void dispatch_matvec_tiles(int n, int k, int ldy, const __half * x, void * y,
+                                  const char * tag, LaunchN && launch_n) {
+    auto run_tile = [&](int col_n, unsigned gy, const __half * xt, void * yt) {
+        switch (col_n) {
+            case 1:  launch_n.template operator()<1>(xt, yt, gy); return;
+            case 2:  launch_n.template operator()<2>(xt, yt, gy); return;
+            case 3:  launch_n.template operator()<3>(xt, yt, gy); return;
+            case 4:  launch_n.template operator()<4>(xt, yt, gy); return;
+            case 5:  launch_n.template operator()<5>(xt, yt, gy); return;
+            case 6:  launch_n.template operator()<6>(xt, yt, gy); return;
+            case 7:  launch_n.template operator()<7>(xt, yt, gy); return;
+            case 8:  launch_n.template operator()<8>(xt, yt, gy); return;
+            case 9:  launch_n.template operator()<9>(xt, yt, gy); return;
+            case 10: launch_n.template operator()<10>(xt, yt, gy); return;
+            case 11: launch_n.template operator()<11>(xt, yt, gy); return;
+            case 12: launch_n.template operator()<12>(xt, yt, gy); return;
+            case 13: launch_n.template operator()<13>(xt, yt, gy); return;
+            case 14: launch_n.template operator()<14>(xt, yt, gy); return;
+            case 15: launch_n.template operator()<15>(xt, yt, gy); return;
+            case 16: launch_n.template operator()<16>(xt, yt, gy); return;
+            default: throw std::invalid_argument(std::string(tag) + ": invalid column tile");
+        }
+    };
+    int c0 = 0;
+    while (n - c0 >= 16) {
+        const int tiles = std::min((n - c0) / 16, 65535);
+        run_tile(16, unsigned(tiles), x + size_t(c0) * size_t(k), out_col<F32>(y, c0, ldy));
+        c0 += tiles * 16;
+    }
+    if (c0 < n) {
+        run_tile(n - c0, 1u, x + size_t(c0) * size_t(k), out_col<F32>(y, c0, ldy));
+    }
 }
 
 // Avoid an RDNA4 (gfx1201, 4 SEs) hardware dispatch cliff when ceil(grid.x / 4) is a non-zero

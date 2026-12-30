@@ -17,6 +17,16 @@ constexpr bool hip_is_wave32_rdna_arch(std::string_view arch) noexcept {
     return is_hex(base[5]) && is_hex(base[6]);
 }
 
+// True for RDNA4 GCN architecture names (`gfx12xx`, optional `:target-id` suffix) with native FP8 WMMA.
+constexpr bool hip_is_gfx12_arch(std::string_view arch) noexcept {
+    return hip_is_wave32_rdna_arch(arch) && arch.starts_with("gfx12");
+}
+
+// True when the device supports native wave32 RDNA4 FP8 WMMA (v_wmma_f32_16x16x16_fp8_fp8_w32_gfx12).
+constexpr bool hip_mxfp8_wmma_supported(std::string_view gcn_arch, int warp_size) noexcept {
+    return warp_size == 32 && hip_is_gfx12_arch(gcn_arch);
+}
+
 // Capability model for an AMD ROCm/HIP device:
 // - cc stays 0 (not an NVIDIA compute capability; CUDA-specific SM heuristics never fire).
 // - mma_m16n8 / ldmatrix stay false (NVIDIA PTX MMA paths are refused, never emulated).

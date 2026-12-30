@@ -4,6 +4,7 @@
 // v_dot2_f32_f16 / v_dot2acc_f32_f16 with FP32 accumulation, and RDNA4 512-multiple grid.x cliff padding. Each column
 // keeps its own accumulator, lane walk, and reduction tree so output bits are independent of batch width.
 #include "hip_device.cuh"
+#include "mxfp8_hip.cuh"
 #include "device_caps.hpp"
 #include "gguf.hpp"
 #include "parallel_blocks.hpp"
@@ -24,49 +25,18 @@ namespace {
 
 constexpr uint32_t kIdQ8e = 1020u;
 
-using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
-using tqllm_hip::out_col;
+using tqllm_hip::dispatch_matvec_tiles;
+using tqllm_hip::dot16_h2_scalar;
+using tqllm_hip::dot16_h2_vec;
+using tqllm_hip::f16x2;
 using tqllm_hip::pad_grid_x;
 using tqllm_hip::to_f;
-
-__device__ __forceinline__ float fdot2_h2(f16x2 a, f16x2 b, float acc) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    return __builtin_amdgcn_fdot2(a, b, acc, false);
-#else
-    return acc + float(a[0]) * float(b[0]) + float(a[1]) * float(b[1]);
-#endif
-}
 
 __device__ __forceinline__ void unpack_i8_16_to_f16x2(const int8_t (&qb)[16], f16x2 (&wh)[8]) {
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         wh[j] = f16x2{static_cast<_Float16>(qb[2 * j]), static_cast<_Float16>(qb[2 * j + 1])};
     }
-}
-
-__device__ __forceinline__ float dot16_vec(const f16x2 (&wh)[8], const __half * __restrict__ x16) {
-    const uint4 xv0 = *reinterpret_cast<const uint4 *>(x16);
-    const uint4 xv1 = *reinterpret_cast<const uint4 *>(x16 + 8);
-    f16x2 xh0[4], xh1[4];
-    std::memcpy(xh0, &xv0, sizeof(xh0));
-    std::memcpy(xh1, &xv1, sizeof(xh1));
-    float dot = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) dot = fdot2_h2(wh[j], xh0[j], dot);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) dot = fdot2_h2(wh[4 + j], xh1[j], dot);
-    return dot;
-}
-
-__device__ __forceinline__ float dot16_scalar(const f16x2 (&wh)[8], const __half * __restrict__ x16) {
-    float dot = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        f16x2 xh;
-        std::memcpy(&xh, x16 + 2 * j, sizeof(xh));
-        dot = fdot2_h2(wh[j], xh, dot);
-    }
-    return dot;
 }
 
 // Max FP16 scale d = 515.5 ensures 127 * d = 65468.5 < 65520 so every dequantized FP16 weight is finite
@@ -158,7 +128,7 @@ __global__ void __launch_bounds__(128) q8e_matvec_k(
             const size_t col = size_t(hb) << 4;
 #pragma unroll
             for (int c = 0; c < N; ++c) {
-                const float dot = dot16_vec(wh, x + size_t(c) * size_t(k) + col);
+                const float dot = dot16_h2_vec(wh, x + size_t(c) * size_t(k) + col);
                 acc[c] = fmaf(dot, s, acc[c]);
             }
         }
@@ -173,7 +143,7 @@ __global__ void __launch_bounds__(128) q8e_matvec_k(
             const float s = __half2float(sr[hb >> 1]);
 #pragma unroll
             for (int c = 0; c < N; ++c) {
-                const float dot = dot16_scalar(wh, x + size_t(c) * size_t(k) + col);
+                const float dot = dot16_h2_scalar(wh, x + size_t(c) * size_t(k) + col);
                 acc[c] = fmaf(dot, s, acc[c]);
             }
         }
@@ -217,7 +187,7 @@ __global__ void __launch_bounds__(128) q8e_matvec_splitk4_k(
         const size_t col = size_t(hb) << 4;
 #pragma unroll
         for (int c = 0; c < N; ++c) {
-            const float dot = dot16_vec(wh, x + size_t(c) * size_t(k) + col);
+            const float dot = dot16_h2_vec(wh, x + size_t(c) * size_t(k) + col);
             acc[c] = fmaf(dot, s, acc[c]);
         }
     }
@@ -237,44 +207,6 @@ __global__ void __launch_bounds__(128) q8e_matvec_splitk4_k(
     }
 }
 
-template <bool F32, int N>
-void launch_tile_n(bool splitk4, unsigned gx, const int8_t * w, const __half * sc, const __half * x,
-                   void * y, int rows, int k, unsigned gy, cudaStream_t s, int ldy) {
-    if (splitk4) {
-        q8e_matvec_splitk4_k<N, F32><<<dim3{gx, gy, 1u}, 128, 0, s>>>(w, sc, x, y, rows, k, ldy);
-    } else {
-        q8e_matvec_k<N, F32><<<dim3{gx, gy, 1u}, 128, 0, s>>>(w, sc, x, y, rows, k, ldy);
-    }
-    tqllm_hip::check_launch("q8e_matvec");
-}
-
-template <bool F32>
-void launch_tile(const int8_t * w, const __half * sc, const __half * x, void * y,
-                 int rows, int k, int n, unsigned gy, cudaStream_t s, int ldy) {
-    const bool aligned16 = ((reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(x)) & 15u) == 0u;
-    const bool splitk4 = aligned16 && rows <= 2048 && k >= 2048;
-    const unsigned gx = pad_grid_x(splitk4 ? uint64_t(rows) : (uint64_t(rows) + 3u) / 4u, "q8e_matvec");
-    switch (n) {
-        case 1:  launch_tile_n<F32, 1>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 2:  launch_tile_n<F32, 2>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 3:  launch_tile_n<F32, 3>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 4:  launch_tile_n<F32, 4>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 5:  launch_tile_n<F32, 5>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 6:  launch_tile_n<F32, 6>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 7:  launch_tile_n<F32, 7>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 8:  launch_tile_n<F32, 8>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 9:  launch_tile_n<F32, 9>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 10: launch_tile_n<F32, 10>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 11: launch_tile_n<F32, 11>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 12: launch_tile_n<F32, 12>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 13: launch_tile_n<F32, 13>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 14: launch_tile_n<F32, 14>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 15: launch_tile_n<F32, 15>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        case 16: launch_tile_n<F32, 16>(splitk4, gx, w, sc, x, y, rows, k, gy, s, ldy); return;
-        default: throw std::invalid_argument("q8e_matvec: invalid column tile");
-    }
-}
-
 template <bool F32>
 void launch_q8e_matvec(const int8_t * w, const __half * sc, const __half * x, void * y,
                        int rows, int k, int n, cudaStream_t s, int ldy = 0) {
@@ -285,17 +217,18 @@ void launch_q8e_matvec(const int8_t * w, const __half * sc, const __half * x, vo
     if (!w || !sc || !x || !y) throw std::invalid_argument("q8e_matvec: null pointer");
     if (ldy < 0 || (ldy > 0 && ldy < rows)) throw std::invalid_argument("q8e_matvec: invalid ldy");
     if (!ldy) ldy = rows;
-    int c0 = 0;
-    while (n - c0 >= 16) {
-        const int tiles = std::min((n - c0) / 16, 65535);
-        launch_tile<F32>(w, sc, x + size_t(c0) * size_t(k), out_col<F32>(y, c0, ldy),
-                         rows, k, 16, unsigned(tiles), s, ldy);
-        c0 += tiles * 16;
-    }
-    if (c0 < n) {
-        launch_tile<F32>(w, sc, x + size_t(c0) * size_t(k), out_col<F32>(y, c0, ldy),
-                         rows, k, n - c0, 1u, s, ldy);
-    }
+    dispatch_matvec_tiles<F32>(n, k, ldy, x, y, "q8e_matvec",
+                               [&]<int N>(const __half * xt, void * yt, unsigned gy) {
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(xt)) & 15u) == 0u;
+        const bool splitk4 = aligned16 && rows <= 2048 && k >= 2048;
+        const unsigned gx = pad_grid_x(splitk4 ? uint64_t(rows) : (uint64_t(rows) + 3u) / 4u, "q8e_matvec");
+        if (splitk4) {
+            q8e_matvec_splitk4_k<N, F32><<<dim3{gx, gy, 1u}, 128, 0, s>>>(w, sc, xt, yt, rows, k, ldy);
+        } else {
+            q8e_matvec_k<N, F32><<<dim3{gx, gy, 1u}, 128, 0, s>>>(w, sc, xt, yt, rows, k, ldy);
+        }
+        tqllm_hip::check_launch("q8e_matvec");
+    });
 }
 
 void launch_q8e_dequant(const int8_t * w8, const __half * sc, __half * out, int rows, int k, cudaStream_t s) {
@@ -317,8 +250,12 @@ void dense_requant_from_fp(bool src_bf16, int dst_fmt, const void * src_dev, uin
                            int rows, int k, cudaStream_t s) {
     if (dst_fmt < 0 || dst_fmt > 2)
         throw std::invalid_argument("dense_requant_from_fp: dst_fmt must be 0 (Q8E), 1 (MXFP8), or 2 (NVF4)");
+    if (dst_fmt == 1) {
+        tqllm_hip::dense_requant_mxfp8_from_fp(src_bf16, src_dev, dst_w, rows, k, s);
+        return;
+    }
     if (dst_fmt != 0)
-        throw std::runtime_error("dense_requant_from_fp: MXFP8/NVF4 not supported on the HIP backend yet");
+        throw std::runtime_error("dense_requant_from_fp: NVF4 not supported on the HIP backend yet");
     tqllm::require_bf16("dense_requant_from_fp");
     if (!src_dev || !dst_w || !dst_aux || rows <= 0 || k <= 0 || (k % 64) != 0)
         throw std::invalid_argument("dense_requant_from_fp: invalid shape or pointer for Q8E");

@@ -6,7 +6,9 @@
 int main() {
     using tqllm::DeviceCaps;
     using tqllm::hip_device_caps_of;
+    using tqllm::hip_is_gfx12_arch;
     using tqllm::hip_is_wave32_rdna_arch;
+    using tqllm::hip_mxfp8_wmma_supported;
 
     static_assert(hip_is_wave32_rdna_arch("gfx1100"));
     static_assert(hip_is_wave32_rdna_arch("gfx1201"));
@@ -14,6 +16,20 @@ int main() {
     static_assert(!hip_is_wave32_rdna_arch("gfx90a"));
     static_assert(!hip_is_wave32_rdna_arch("gfx942"));
     static_assert(!hip_is_wave32_rdna_arch("gfx1030"));
+    static_assert(!hip_is_gfx12_arch("gfx1100"));
+    static_assert(hip_is_gfx12_arch("gfx1200"));
+    static_assert(hip_is_gfx12_arch("gfx1201"));
+    static_assert(hip_is_gfx12_arch("gfx1201:sramecc-:xnack-"));
+    static_assert(hip_is_gfx12_arch("gfx1201:"));
+    static_assert(!hip_is_gfx12_arch(""));
+    static_assert(!hip_is_gfx12_arch("gfx120"));
+    static_assert(!hip_is_gfx12_arch("gfx12010"));
+    static_assert(!hip_is_gfx12_arch("gfx942"));
+    static_assert(!hip_is_gfx12_arch("gfx12zz"));
+    static_assert(hip_mxfp8_wmma_supported("gfx1201", 32));
+    static_assert(hip_mxfp8_wmma_supported("gfx1201:sramecc-:xnack-", 32));
+    static_assert(!hip_mxfp8_wmma_supported("gfx1201", 64));
+    static_assert(!hip_mxfp8_wmma_supported("gfx1100", 32));
 
     int fails = 0;
     auto check = [&](bool ok, const char * name) {
