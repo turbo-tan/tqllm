@@ -1003,7 +1003,7 @@ void test_serving_api_and_cache_isolation(const fs::path & cdir, const Json & ve
         CHECK(kcfg.load_hmac_key_file(kfile.string()).ok() && kcfg.hmac_key.size() == 15u,
               "0600 HMAC key file must succeed");
         const fs::path klink = ktmp / "hmac_link.key";
-        ::symlink(kfile.c_str(), klink.c_str());
+        fs::create_symlink(kfile, klink);
         CHECK(!kcfg.load_hmac_key_file(klink.string()).ok(), "symlink HMAC key file must fail closed");
         fs::remove_all(ktmp);
 #endif
