@@ -21,10 +21,12 @@
 #include "flags_gen.hpp"
 #if TQLLM_WITH_CUDA
 #include "device_code.hpp"
-#include "device_free_cuda.hpp"
 #include "kv_format.hpp"
 #include "models/qwen/qwen35/pplx_embed.hpp"
 #include "plugin_format.hpp"
+#endif
+#if TQLLM_WITH_CUDA || TQLLM_WITH_DEVICE_TELEMETRY
+#include "device_free_cuda.hpp"
 #endif
 #include "kv_store.hpp"
 #include "load_guard.hpp"
@@ -33,7 +35,7 @@
 #include "vision_plan.hpp"
 #include "mmproj_compat.hpp"
 
-#if TQLLM_WITH_CUDA || TQLLM_WITH_VISION || TQLLM_WITH_CUDA_HEALTH
+#if TQLLM_WITH_CUDA || TQLLM_WITH_VISION || TQLLM_WITH_CUDA_HEALTH || TQLLM_WITH_DEVICE_TELEMETRY
 #include <cuda_runtime.h>
 #endif
 
@@ -457,8 +459,8 @@ int main(int argc, char ** argv) {
     if (argc == 2 && std::string(argv[1]) == "--version") { std::printf("tqserve %s\n", TQLLM_COMMIT); return 0; }  // the engine commit (/health "engine")
     tqllm::hold_std_fds();
     tqllm::check_env_flags("tqserve");
-#if TQLLM_WITH_CUDA
-    tqserve::free_mb_probe() = [] {  // CUDA only: Metal has no free-memory query, and a fake "0 MB" misled (issue #24)
+#if TQLLM_WITH_CUDA || TQLLM_WITH_DEVICE_TELEMETRY
+    tqserve::free_mb_probe() = [] {  // device runtime only: Metal has no free-memory query, and a fake "0 MB" misled (issue #24)
         return tqllm::driver_free_bytes() >> 20;
     };
 #endif
@@ -997,12 +999,21 @@ int main(int argc, char ** argv) {
         std::unique_ptr<tqserve::Monitor> monitor;
         std::unique_ptr<tqserve::MonitorServer> monitor_server;
         {
-            char hostname[256]{}, pci[32]{}; ::gethostname(hostname, sizeof(hostname) - 1);
+            char hostname[256]{}; ::gethostname(hostname, sizeof(hostname) - 1);
+            std::string pci, dev_name;
+#if TQLLM_WITH_CUDA || TQLLM_WITH_DEVICE_TELEMETRY
+            auto probe_dev = [](int dev, std::string & bus, std::string & dname) {
+                auto bounded = [](const char * s, size_t cap) { return std::string(s, size_t(std::find(s, s + cap, '\0') - s)); };
+                char buf[32]{};
+                if (cudaDeviceGetPCIBusId(buf, sizeof(buf), dev) == cudaSuccess) bus = bounded(buf, sizeof(buf));
+                else (void) cudaGetLastError();
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) dname = bounded(prop.name, sizeof(prop.name));
+                else (void) cudaGetLastError();
+            };
             int device = 0;
-#if TQLLM_WITH_CUDA
-            if (cudaGetDevice(&device) == cudaSuccess) cudaDeviceGetPCIBusId(pci, sizeof(pci), device);
-#else
-            (void)device;
+            if (cudaGetDevice(&device) == cudaSuccess) probe_dev(device, pci, dev_name);
+            else (void) cudaGetLastError();
 #endif
             monitor = std::make_unique<tqserve::Monitor>(tqserve::Monitor::Info{name, TQLLM_COMMIT, hostname, pci, slot_context, np});
             std::vector<std::string> peer_labels;
@@ -1011,37 +1022,32 @@ int main(int argc, char ** argv) {
             if (engine.split_layers) {
                 int world = engine.tp_world;
                 bool inproc = false;
-#if TQLLM_WITH_CUDA
+#if TQLLM_WITH_CUDA || TQLLM_WITH_DEVICE_TELEMETRY
                 if (!engine.tp_explicit && world < 2) {
                     int visible = 0;
                     if (cudaGetDeviceCount(&visible) == cudaSuccess && visible >= 2) {
                         world = tqllm::inproc_split_world(visible, engine.split_at.size());
                         inproc = true;
-                    } else {
-                        (void) cudaGetLastError();
-                    }
+                    } else (void) cudaGetLastError();
                 }
 #endif
                 for (int rank = 0; rank < world; ++rank) {
-                    std::string dev_pci = rank == engine.tp_rank ? pci : "";
-#if TQLLM_WITH_CUDA
-                    if (inproc) {
-                        char rpci[32]{};
-                        if (cudaDeviceGetPCIBusId(rpci, sizeof(rpci), rank) == cudaSuccess) dev_pci = rpci;
-                        else (void) cudaGetLastError();
-                    }
+                    tqserve::Monitor::ClusterDevice entry{};
+                    entry.rank = rank;
+                    if (rank == engine.tp_rank) { entry.bus = pci; entry.name = dev_name; }
+#if TQLLM_WITH_CUDA || TQLLM_WITH_DEVICE_TELEMETRY
+                    if (inproc) probe_dev(rank, entry.bus, entry.name);
 #endif
-                    tqserve::Monitor::ClusterDevice entry{rank, std::move(dev_pci)};
                     if (rank == 0) entry.layer_start = 0;
                     else if (size_t(rank - 1) < engine.split_at.size()) entry.layer_start = engine.split_at[size_t(rank - 1)];
                     if (size_t(rank) < engine.split_at.size()) entry.layer_end = engine.split_at[size_t(rank)];
                     devices.push_back(std::move(entry));
                 }
-            } else if (*pci) {
+            } else if (!pci.empty()) {
                 devices.push_back({engine.tp_rank, pci});
             }
             monitor->cluster(std::move(peer_labels), std::move(devices));
-            monitor_server = std::make_unique<tqserve::MonitorServer>(*monitor, host, uint16_t(monitor_port), api_key, pci, uint16_t(port), monitor_port && monitor_port != port);
+            monitor_server = std::make_unique<tqserve::MonitorServer>(*monitor, host, uint16_t(monitor_port), api_key, pci, uint16_t(port), monitor_port && monitor_port != port, dev_name);
             std::cerr << "tqserve: tqChat  http://" << host << ':' << port << "/\n";
             std::cerr << "tqserve: monitor http://" << host << ':' << (monitor_port ? monitor_port : port) << "/monitor (read-only)\n";
         }
