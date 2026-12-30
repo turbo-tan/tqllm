@@ -404,10 +404,13 @@ int main() {
             {tqllm::GGML_IQ4_NL, {down.data(), down.size()}},
         }};
         const auto want = tqllm::packed_layer_parts(p, h, ff);
-        const size_t codes = size_t(h) * ff, scales = codes / 32 * 2;
+        const size_t codes = size_t(h) * ff;
         const bool four = want[4] == codes / 2;
+        // IQ4L keeps 1 FP16 scale per 32-weight block; the Q8_0 (I8H) fallback keeps 2 FP16 scales per 32-weight block.
+        const size_t scales = codes / 32 * (four ? 2 : 4);
         check(want[4] == (four ? codes / 2 : codes) && want[5] == scales && four == tqllm::has_mma_m16n8(),
-              "packed_layer_parts matches IQ4_NL 1856-col capability");
+              "packed_layer_parts matches IQ4_NL 1856-col capability (data=" + std::to_string(want[4]) +
+                  ", aux=" + std::to_string(want[5]) + ", mma=" + std::to_string(tqllm::has_mma_m16n8()) + ")");
         tqllm::PackedExperts pk;
         pk.layers = 1;
         pk.experts = 1;
