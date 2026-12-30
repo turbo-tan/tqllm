@@ -1784,7 +1784,7 @@ public:
             return;
         }
         const auto raw = f.tensor(name); Device<char> weights(resident && t.type != GGML_TQ3_4S ? 1 : raw.size);
-        if (t.type == GGML_TQ3_4S || (t.type == GGML_F32 && !resident)) ck(cudaMemcpy(weights.p, raw.data, raw.size, cudaMemcpyHostToDevice));
+        if (t.type == GGML_TQ3_4S || (t.type == GGML_F32 && !resident)) ::upload(weights.p, raw.data, raw.size);
         if (t.type != GGML_TQ3_4S) {
             if (resident && t.type == GGML_BF16 && !exact_f32() && !bf16_act()) {
                 // BF16 weights stay BF16; activations round to BF16 (llama.cpp's BF16 matmul does the same), F32 accumulate.
