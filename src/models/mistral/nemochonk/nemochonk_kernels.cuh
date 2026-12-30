@@ -158,7 +158,7 @@ void dsa_sparse_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_b
                     int n_head, int head_dim, int pos, int n, int top_k, float scale, cudaStream_t s,
                     float * split_scratch = nullptr, const int * d_pos = nullptr);
 
-// Tensor-Core prefill paths (sm_80+ MMA; dispatched only when has_mma_m16n8() is true).
+// Tensor-Core / WMMA BF16 prefill paths (dispatched when has_bf16() is true).
 void dsa_mqa_16x256_tc(bool sparse, const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
                        const int * topk_ids, float * out, int n_head, int pos, int n, int top_k, float scale,
                        cudaStream_t s, const int * d_pos = nullptr);

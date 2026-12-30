@@ -693,7 +693,7 @@ void launch_dsa_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_b
             check_attn_launch("dsa_mqa_16x256_merge");
             return;
         }
-        if (n > kDsaMqaMaxSplitTokens && tqllm::has_mma_m16n8()) {
+        if (n > kDsaMqaMaxSplitTokens && tqllm::has_bf16()) {
             dsa_mqa_16x256_tc(kSparse, q, k_cache, v_cache, topk_ids, out, n_head, pos, n, top_k, scale, s, d_pos);
             check_attn_launch(tag);
             return;
@@ -737,10 +737,10 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
     if (n <= 0 || top_k <= 0) return;
     const int seq_len = (seq_stride > 0) ? seq_stride : (pos + n);
     if (seq_len <= 0) return;
-    // Keep decode & speculative verify (n <= kDsaMqaMaxSplitTokens = 8) on FP32 query scoring so verify
-    // selects bit-identical top-K keys to single-token decode; use BF16 Tensor Cores for prefill (n > 8).
-    const bool use_tc = (n > kDsaMqaMaxSplitTokens) &&
-                        (idx_dim == 128) && (idx_n_head == 4 || idx_n_head == 8) && tqllm::has_mma_m16n8();
+    // Keep decode & speculative verify (n <= kDsaMqaMaxSplitTokens = 8) or dynamic d_pos on FP32 query scoring so
+    // verify selects bit-identical top-K keys to single-token decode; use BF16 TC/WMMA for prefill (n > 8, !d_pos).
+    const bool use_tc = (n > kDsaMqaMaxSplitTokens) && !d_pos &&
+                        (idx_dim == 128) && (idx_n_head == 4 || idx_n_head == 8) && tqllm::has_bf16();
     if (use_tc) {
         dsa_indexer_scores_tc128(iq, iw, ik_cache, scores_buf, idx_n_head, pos, n, seq_len, s);
         check_attn_launch("dsa_indexer_scores_tc128");
