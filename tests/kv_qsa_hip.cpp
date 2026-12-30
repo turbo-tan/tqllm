@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +29,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -515,6 +517,54 @@ void test_qsa_quant_and_attention() {
         ck(cudaStreamSynchronize(sB.s), "dual syncB");
         require(eq_bits(gotA.download(), hrA) && eq_bits(gotB.download(), hrB),
                 "concurrent dual-stream attention scratch clobber detected");
+
+        // Regression: two host threads using the per-thread default stream (nullptr) must get distinct scratch.
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::string errA, errB;
+        auto worker = [&](DevBuf<float> & q, DevBuf<int32_t> & p, DevBuf<uint8_t> & v, DevBuf<float> & out,
+                          std::string & err) {
+            try {
+                ready.fetch_add(1);
+                while (!go.load()) std::this_thread::yield();
+                for (int iter = 0; iter < 8; ++iter) {
+                    tqllm_cuda::qsa_attention_direct(q.p, dk.p, dv.p, {p.p, v.p, width}, out.p,
+                                                     tokens, cells - tokens, heads, kvh, dim, nullptr);
+                }
+                ck(cudaDeviceSynchronize(), "per-thread default stream sync");
+            } catch (const std::exception & e) {
+                err = e.what();
+            }
+        };
+        std::thread tA(worker, std::ref(dqA), std::ref(dpA), std::ref(dvA), std::ref(gotA), std::ref(errA));
+        std::thread tB(worker, std::ref(dqB), std::ref(dpB), std::ref(dvB), std::ref(gotB), std::ref(errB));
+        while (ready.load() < 2) std::this_thread::yield();
+        go.store(true);
+        tA.join();
+        tB.join();
+        require(errA.empty() && errB.empty(), "per-thread default stream attention failed: " + (errA.empty() ? errB : errA));
+        require(eq_bits(gotA.download(), hrA) && eq_bits(gotB.download(), hrB),
+                "concurrent per-thread default stream attention scratch clobber detected");
+
+        // Stream scratch pool stays bounded: cycling through more streams than the per-device cap stays correct.
+        std::vector<cudaStream_t> streams(10, nullptr);
+        DevBuf<float> pool_out(hqA.size() * streams.size());
+        for (size_t i = 0; i < streams.size(); ++i) {
+            ck(cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking), "pool test stream create");
+            tqllm_cuda::qsa_attention_direct(dqA.p, dk.p, dv.p, {dpA.p, dvA.p, width},
+                                             pool_out.p + i * hqA.size(), tokens, cells - tokens, heads, kvh, dim,
+                                             streams[i]);
+        }
+        for (cudaStream_t s : streams) {
+            ck(cudaStreamSynchronize(s), "pool test sync");
+            ck(cudaStreamDestroy(s), "pool test stream destroy");
+        }
+        const auto pool_h = pool_out.download();
+        for (size_t i = 0; i < streams.size(); ++i) {
+            const std::vector<float> slice(pool_h.begin() + i * hqA.size(),
+                                           pool_h.begin() + (i + 1) * hqA.size());
+            require(eq_bits(slice, hrA), "stream scratch pool reuse/eviction corrupted attention output");
+        }
     }
 
     // All-invalid selection -> exact 0.0f output (no NaN)

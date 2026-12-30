@@ -18,6 +18,8 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 namespace tqllm_cuda {
@@ -912,83 +914,98 @@ constexpr int64_t kQsaSplitPart = int64_t(16) * 32 * 16 * (256 + 2);
 int qsa_split_count() { return g_qsa_split >= 0 ? g_qsa_split : 16; }
 
 struct SplitScratchPool {
+    static constexpr size_t kMaxBoundPerDevice = 8;
     struct Key {
         int dev;
         cudaStream_t stream;
+        std::thread::id owner;  // only for the per-thread default stream, which differs per host thread
         bool operator<(const Key & o) const noexcept {
-            return dev != o.dev ? dev < o.dev : stream < o.stream;
+            return std::tie(dev, stream, owner) < std::tie(o.dev, o.stream, o.owner);
         }
     };
+    struct Entry {
+        float * ptr = nullptr;
+        uint64_t last_use = 0;
+    };
     std::mutex mu;
-    std::map<Key, float *> bound;
+    std::map<Key, Entry> bound;
+    uint64_t tick = 0;
     std::map<int, std::vector<float *>> reserved;
 
-    ~SplitScratchPool() {
-        int ndev = 0;
-        if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) return;
-        for (const auto & kv : bound) {
-            if (cudaSetDevice(kv.first.dev) == cudaSuccess) (void) cudaFree(kv.second);
-        }
-        for (const auto & kv : reserved) {
-            if (cudaSetDevice(kv.first) == cudaSuccess) {
-                for (float * p : kv.second) (void) cudaFree(p);
+    static Key key_of(int dev, cudaStream_t stream) {
+        stream = tqllm_hip_shim::normalize_stream(stream);
+        return {dev, stream, stream == hipStreamPerThread ? std::this_thread::get_id() : std::thread::id{}};
+    }
+
+    void evict_locked(int dev) {
+        for (;;) {
+            size_t count = 0;
+            auto victim = bound.end();
+            for (auto it = bound.begin(); it != bound.end(); ++it) {
+                if (it->first.dev != dev) continue;
+                ++count;
+                if (victim == bound.end() || it->second.last_use < victim->second.last_use) victim = it;
             }
+            if (count < kMaxBoundPerDevice || victim == bound.end()) return;
+            const Key key = victim->first;
+            float * p = victim->second.ptr;
+            bound.erase(victim);
+            tqllm_hip_shim::ScopedRelaxedCapture relaxed;
+            if (key.stream == hipStreamPerThread || cudaStreamSynchronize(key.stream) != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaDeviceSynchronize();  // per-thread/destroyed stream: sync the device before freeing
+            }
+            (void) cudaFree(p);
         }
     }
 
-    float * get(cudaStream_t stream) {
+    template <class Fn>
+    void with_scratch(cudaStream_t stream, Fn && fn) {
         int dev = 0;
         check_hip(cudaGetDevice(&dev), "qsa_split_scratch(getDevice)");
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            const Key key{dev, stream};
-            if (auto it = bound.find(key); it != bound.end()) return it->second;
-            auto rit = reserved.find(dev);
-            if (rit != reserved.end() && !rit->second.empty()) {
-                float * p = rit->second.back();
-                rit->second.pop_back();
-                bound.emplace(key, p);
-                return p;
-            }
+        std::lock_guard<std::mutex> lk(mu);
+        const Key key = key_of(dev, stream);
+        if (auto it = bound.find(key); it != bound.end()) {
+            it->second.last_use = ++tick;
+            fn(it->second.ptr);
+            return;
         }
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
-            throw std::runtime_error("QSA split: scratch must be allocated outside capture");
-        }
+        const bool capturing =
+            cudaStreamIsCapturing(key.stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone;
         float * p = nullptr;
-        check_hip(cudaMalloc(&p, size_t(kQsaSplitPart) * sizeof(float)), "qsa_split_scratch(malloc)");
-        std::lock_guard<std::mutex> lk(mu);
-        const Key key{dev, stream};
-        auto [it, inserted] = bound.emplace(key, p);
-        if (!inserted) {
-            (void) cudaFree(p);
-            return it->second;
+        auto rit = reserved.find(dev);
+        if (rit != reserved.end() && !rit->second.empty()) {
+            p = rit->second.back();
+            rit->second.pop_back();
         }
-        return p;
+        if (!capturing) evict_locked(dev);
+        if (!p) {
+            if (capturing) throw std::runtime_error("QSA split: scratch must be allocated outside capture");
+            tqllm_hip_shim::ScopedRelaxedCapture relaxed;
+            check_hip(cudaMalloc(&p, size_t(kQsaSplitPart) * sizeof(float)), "qsa_split_scratch(malloc)");
+        }
+        bound.emplace(key, Entry{p, ++tick});
+        fn(p);
     }
 
     void reserve() {
         int dev = 0;
         check_hip(cudaGetDevice(&dev), "qsa_reserve_split_scratch(getDevice)");
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            auto rit = reserved.find(dev);
-            if (rit != reserved.end() && !rit->second.empty()) return;
-        }
+        std::lock_guard<std::mutex> lk(mu);
+        auto rit = reserved.find(dev);
+        if (rit != reserved.end() && !rit->second.empty()) return;
+        tqllm_hip_shim::ScopedRelaxedCapture relaxed;
         float * p = nullptr;
         check_hip(cudaMalloc(&p, size_t(kQsaSplitPart) * sizeof(float)), "qsa_reserve_split_scratch(malloc)");
-        std::lock_guard<std::mutex> lk(mu);
-        if (!reserved[dev].empty()) {
-            (void) cudaFree(p);
-            return;
-        }
         reserved[dev].push_back(p);
     }
 };
 
 SplitScratchPool & split_scratch_pool() {
-    static SplitScratchPool pool;
-    return pool;
+    // Intentionally leaked: freeing HIP allocations in a static destructor can run after the runtime is gone.
+    static SplitScratchPool * pool = new SplitScratchPool;
+    return *pool;
 }
 
 template <class Fn>
@@ -1020,40 +1037,41 @@ template <QsaKvKind KKind, QsaKvKind VKind>
 void launch_split_decode(const float * query, const void * keys, const void * values,
                          const QsaDeviceSelection & selected, float * output, int tokens, int first_cells,
                          int heads, int kv_heads, int dim, int splits, cudaStream_t stream) {
-    float * part = split_scratch_pool().get(stream);
-    const int per = (selected.width + splits - 1) / splits;
-    const int g = heads / kv_heads;
-    const size_t smem8 = size_t(kRows8) * 256 * sizeof(uint16_t) + size_t(8) * size_t(per) * sizeof(float) +
-                         size_t(per) * (sizeof(int) + 1);
-    const size_t smem4 = size_t(kGrpRows) * 256 * sizeof(uint16_t) + size_t(4) * size_t(per) * sizeof(float) +
-                         size_t(per) * (sizeof(int) + 1);
-    const size_t smem_s = size_t(per) * sizeof(float);
-    const char * tag = nullptr;
-    if (g_qsa_split_grouped && dim == 256 && (g % 8) == 0 && smem8 <= (size_t(48) << 10)) {
-        attention_split_grouped_8h_k<KKind, VKind><<<dim3(unsigned(heads / 8), unsigned(tokens), unsigned(splits)),
-                                                     256, smem8, stream>>>(
-            query, keys, values, selected.positions, selected.valid, part, selected.width, first_cells,
-            heads, kv_heads, splits);
-        tag = "qsa_split_grouped_8h";
-    } else if (g_qsa_split_grouped && dim == 256 && (g % 4) == 0 && smem4 <= (size_t(60) << 10)) {
-        attention_split_grouped_4h_k<KKind, VKind><<<dim3(unsigned(heads / 4), unsigned(tokens), unsigned(splits)),
-                                                     512, smem4, stream>>>(
-            query, keys, values, selected.positions, selected.valid, part, selected.width, first_cells,
-            heads, kv_heads, splits);
-        tag = "qsa_split_grouped_4h";
-    } else if (smem_s <= (size_t(60) << 10)) {
-        attention_split_k<KKind, VKind><<<dim3(unsigned(heads), unsigned(tokens), unsigned(splits)),
-                                          128, smem_s, stream>>>(
-            query, keys, values, selected.positions, selected.valid, part, selected.width, first_cells,
-            heads, kv_heads, dim, splits);
-        tag = "qsa_split";
-    } else {
-        throw std::invalid_argument("QSA split attention: per-split width exceeds LDS limit");
-    }
-    check_launch(tag);
-    attention_merge_k<<<dim3(unsigned(heads), unsigned(tokens)), 128, 0, stream>>>(
-        part, output, heads, dim, splits);
-    check_launch("qsa_split_merge");
+    split_scratch_pool().with_scratch(stream, [&](float * part) {
+        const int per = (selected.width + splits - 1) / splits;
+        const int g = heads / kv_heads;
+        const size_t smem8 = size_t(kRows8) * 256 * sizeof(uint16_t) + size_t(8) * size_t(per) * sizeof(float) +
+                             size_t(per) * (sizeof(int) + 1);
+        const size_t smem4 = size_t(kGrpRows) * 256 * sizeof(uint16_t) + size_t(4) * size_t(per) * sizeof(float) +
+                             size_t(per) * (sizeof(int) + 1);
+        const size_t smem_s = size_t(per) * sizeof(float);
+        const char * tag = nullptr;
+        if (g_qsa_split_grouped && dim == 256 && (g % 8) == 0 && smem8 <= (size_t(48) << 10)) {
+            attention_split_grouped_8h_k<KKind, VKind><<<dim3(unsigned(heads / 8), unsigned(tokens), unsigned(splits)),
+                                                         256, smem8, stream>>>(
+                query, keys, values, selected.positions, selected.valid, part, selected.width, first_cells,
+                heads, kv_heads, splits);
+            tag = "qsa_split_grouped_8h";
+        } else if (g_qsa_split_grouped && dim == 256 && (g % 4) == 0 && smem4 <= (size_t(60) << 10)) {
+            attention_split_grouped_4h_k<KKind, VKind><<<dim3(unsigned(heads / 4), unsigned(tokens), unsigned(splits)),
+                                                         512, smem4, stream>>>(
+                query, keys, values, selected.positions, selected.valid, part, selected.width, first_cells,
+                heads, kv_heads, splits);
+            tag = "qsa_split_grouped_4h";
+        } else if (smem_s <= (size_t(60) << 10)) {
+            attention_split_k<KKind, VKind><<<dim3(unsigned(heads), unsigned(tokens), unsigned(splits)),
+                                              128, smem_s, stream>>>(
+                query, keys, values, selected.positions, selected.valid, part, selected.width, first_cells,
+                heads, kv_heads, dim, splits);
+            tag = "qsa_split";
+        } else {
+            throw std::invalid_argument("QSA split attention: per-split width exceeds LDS limit");
+        }
+        check_launch(tag);
+        attention_merge_k<<<dim3(unsigned(heads), unsigned(tokens)), 128, 0, stream>>>(
+            part, output, heads, dim, splits);
+        check_launch("qsa_split_merge");
+    });
 }
 
 template <QsaKvKind KKind, QsaKvKind VKind>

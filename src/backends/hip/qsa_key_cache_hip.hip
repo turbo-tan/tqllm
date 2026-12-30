@@ -512,8 +512,6 @@ void QsaRawKeyCache::append_deferred(const float * keys, int tokens,
         pools.ring[j] = ring_;
         pools.pring[j] = pooled_ring_;
     }
-    size_ = end;
-    raw_tracker().advance(this, end, ring_);
 }
 
 void QsaRawKeyCache::normalize_deferred(QsaBlockJobs & norms) {
@@ -544,6 +542,9 @@ void QsaRawKeyCache::append_multi(const std::vector<QsaRawKeyCache *> & caches, 
             tokens[i] <= 0 || tokens[i] > c->max_cells_ - c->size_) {
             throw std::invalid_argument("QSA raw-key cache (multi): invalid cache or mixed shapes");
         }
+        for (size_t j = 0; j < i; ++j) {
+            if (caches[j] == c) throw std::invalid_argument("QSA raw-key cache (multi): duplicate cache");
+        }
     }
     for (size_t i = 0; i < caches.size(); ++i) {
         auto * c = caches[i];
@@ -551,6 +552,8 @@ void QsaRawKeyCache::append_multi(const std::vector<QsaRawKeyCache *> & caches, 
         const int end = c->size_ + tokens[i];
         if (end / ratio > c->size_ / ratio) c->reserve_pooled(end / ratio - c->normalized_blocks_, stream);
     }
+    std::vector<int> new_sizes(caches.size());
+    for (size_t i = 0; i < caches.size(); ++i) new_sizes[i] = caches[i]->size_ + tokens[i];
     std::vector<std::pair<const float *, float *>> runs;
     std::vector<size_t> bytes;
     QsaBlockJobs pools, norms;
@@ -570,7 +573,17 @@ void QsaRawKeyCache::append_multi(const std::vector<QsaRawKeyCache *> & caches, 
         pool_raw_keys_multi<<<dim3(unsigned(most), unsigned(pools.count)), 128, 0, stream>>>(pools, ratio, dim);
         check_launch("pool_raw_keys_multi");
     }
-    for (auto * c : caches) c->normalize_deferred(norms);
+    for (size_t i = 0; i < caches.size(); ++i) {
+        auto * c = caches[i];
+        const int count = new_sizes[i] / ratio - c->normalized_blocks_;
+        if (count <= 0) continue;
+        const int j = norms.count++;
+        norms.in[j] = c->pooled_;
+        norms.out[j] = c->normalized_;
+        norms.first[j] = c->normalized_blocks_;
+        norms.blocks[j] = count;
+        norms.pring[j] = c->pooled_ring_;
+    }
     most = 0;
     for (int j = 0; j < norms.count; ++j) most = std::max(most, norms.blocks[j]);
     if (norms.count) {
@@ -582,6 +595,13 @@ void QsaRawKeyCache::append_multi(const std::vector<QsaRawKeyCache *> & caches, 
         norm_rope_blocks_multi<<<dim3(unsigned(most), unsigned(norms.count)), 32, 0, stream>>>(
             norms, weight, ratio, dim, rotary, theta, epsilon, tab);
         check_launch("norm_rope_blocks_multi");
+    }
+    // Commit logical sizes only after all copies and launches have succeeded.
+    for (size_t i = 0; i < caches.size(); ++i) {
+        auto * c = caches[i];
+        c->size_ = new_sizes[i];
+        c->normalized_blocks_ = new_sizes[i] / ratio;
+        raw_tracker().advance(c, c->size_, c->ring_);
     }
 }
 
