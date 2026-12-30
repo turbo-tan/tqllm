@@ -1246,6 +1246,64 @@ void test_hip_graph_capture_and_replay() {
         ck(cudaStreamSynchronize(st_cold.s), "cold splits=1 sync");
     }
 
+    // Captured split-scratch pinning against LRU eviction (both cold-captured and warm-then-captured streams):
+    // capture decode graphs on two streams, churn 9 other streams past kMaxBoundPerDevice, allocate and poison
+    // same-sized buffers to detect any freed-buffer reuse, then replay both graphs and verify bit-exact parity.
+    {
+        SplitModeGuard sm(4, true);
+        DevBuf<int32_t> dp_p(32);
+        DevBuf<uint8_t> dv_p(32);
+        std::vector<int32_t> hp(32);
+        std::iota(hp.begin(), hp.end(), 0);
+        dp_p.upload(hp);
+        dv_p.upload(std::vector<uint8_t>(32, 1));
+
+        DevBuf<float> dout_ref(hq_attn.size()), dout_c1(hq_attn.size()), dout_c2(hq_attn.size());
+        StreamGuard st_warm, st_cold;
+        // Stream 1: warm eagerly first (bound with captured=false), then capture (must flip captured=true).
+        tqllm_cuda::qsa_attention_direct(dq_attn.p, dk_kv.p, dv_kv.p, {dp_p.p, dv_p.p, 32}, dout_ref.p,
+                                         1, 128, attn_heads, kvh, attn_dim, st_warm.s);
+        ck(cudaStreamSynchronize(st_warm.s), "pin warm eager");
+        const auto ref = dout_ref.download();
+
+        tqllm::GraphExec exec_warm(tqllm::instantiate_graph(tqllm::capture_graph(st_warm.s, [&] {
+            tqllm_cuda::qsa_attention_direct(dq_attn.p, dk_kv.p, dv_kv.p, {dp_p.p, dv_p.p, 32}, dout_c1.p,
+                                             1, 128, attn_heads, kvh, attn_dim, st_warm.s);
+        })));
+
+        // Stream 2: capture cold (newly bound with captured=true via qsa_reserve_split_scratch).
+        tqllm_cuda::qsa_reserve_split_scratch();
+        tqllm::GraphExec exec_cold(tqllm::instantiate_graph(tqllm::capture_graph(st_cold.s, [&] {
+            tqllm_cuda::qsa_attention_direct(dq_attn.p, dk_kv.p, dv_kv.p, {dp_p.p, dv_p.p, 32}, dout_c2.p,
+                                             1, 128, attn_heads, kvh, attn_dim, st_cold.s);
+        })));
+
+        // Run split attention on 9 other streams to drive pool eviction past kMaxBoundPerDevice (8).
+        DevBuf<float> dout_churn(hq_attn.size());
+        for (int i = 0; i < 9; ++i) {
+            StreamGuard st_other;
+            tqllm_cuda::qsa_attention_direct(dq_attn.p, dk_kv.p, dv_kv.p, {dp_p.p, dv_p.p, 32}, dout_churn.p,
+                                             1, 128, attn_heads, kvh, attn_dim, st_other.s);
+            ck(cudaStreamSynchronize(st_other.s), "pin churn stream");
+        }
+
+        // Allocate and poison same-sized buffers (kQsaSplitPart floats) so any wrongly freed scratch is overwritten.
+        constexpr size_t kSplitPartFloats = size_t(16) * 32 * 16 * (256 + 2);
+        DevBuf<float> poison1(kSplitPartFloats), poison2(kSplitPartFloats);
+        ck(cudaMemset(poison1.p, 0xFF, kSplitPartFloats * sizeof(float)), "poison1 memset");
+        ck(cudaMemset(poison2.p, 0xFF, kSplitPartFloats * sizeof(float)), "poison2 memset");
+        ck(cudaMemset(dout_c1.p, 0, hq_attn.size() * sizeof(float)), "clear dout_c1");
+        ck(cudaMemset(dout_c2.p, 0, hq_attn.size() * sizeof(float)), "clear dout_c2");
+        ck(cudaDeviceSynchronize(), "pin poison sync");
+
+        ck(cudaGraphLaunch(exec_warm.get(), st_warm.s), "pin warm replay");
+        ck(cudaGraphLaunch(exec_cold.get(), st_cold.s), "pin cold replay");
+        ck(cudaStreamSynchronize(st_warm.s), "pin warm replay sync");
+        ck(cudaStreamSynchronize(st_cold.s), "pin cold replay sync");
+        require(eq_bits(dout_c1.download(), ref), "warm-then-captured graph scratch was evicted before replay");
+        require(eq_bits(dout_c2.download(), ref), "cold-captured graph scratch was evicted before replay");
+    }
+
     // Rewrite-after-replay cache invalidation
     std::vector<__nv_bfloat16> hkv_k2 = hkv_k;
     for (size_t i = size_t(17) * kvh * attn_dim; i < size_t(18) * kvh * attn_dim; ++i) {
