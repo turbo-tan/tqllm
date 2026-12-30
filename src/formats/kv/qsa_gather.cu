@@ -357,7 +357,7 @@ void QsaGather::run(const int32_t * positions, const uint8_t * valid, int tokens
         if ((keys != cached_keys_ || written_from < cached_below_) && (!d_pos || !capturing)) reset_cache(keys, stream);
         if (capturing) replay_below_ = std::max(replay_below_, d_pos ? std::max(0, host_cells) : cached);
     }
-    cached_below_ = std::max(cached_below_, cached);
+    cached_below_ = std::max({cached_below_, cached, replay_below_});  // a graph can cache more on replay than it did at capture
     uint32_t * const cache_ctl = cached > 0 ? reinterpret_cast<uint32_t *>(counters_ + 2) : nullptr;
     int32_t * const miss_cells = static_cast<int32_t *>(g.pos);
     if (g.scan) {
