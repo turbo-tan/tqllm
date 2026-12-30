@@ -754,7 +754,7 @@ if(TQLLM_CUDA)
     src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu
     src/models/qwen/qwen35/readout_lse.cu src/spec/dflash.cu src/spec/dflash2_drafter.cpp src/spec/dspine.cu
     src/spec/suffix_copy.cpp src/vision/vision.cpp src/vision/vision_ds41.cpp src/vision/vision_nemochonk.cpp
-    src/vision/vision_muse.cpp src/vision/vision.cu src/core/fp8_gemm.cu src/core/int8_gemm.cu
+    src/vision/vision_muse.cpp src/vision/vision.cu src/vision/vision_attn_tc.cu src/core/fp8_gemm.cu src/core/int8_gemm.cu
     src/experts/mmq_experts.cu src/experts/mmq_experts_iq3.cu src/experts/mmq_experts_iq2.cu
     src/experts/mmq_experts_iq2xs.cu src/experts/mmq_experts_iq4.cu src/experts/mmq_experts_k2.cu
     src/experts/mmq_experts_k3.cu src/experts/mmq_experts_k4.cu src/experts/mmq_experts_k6.cu

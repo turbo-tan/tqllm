@@ -33,7 +33,7 @@
 #include "vision_plan.hpp"
 #include "mmproj_compat.hpp"
 
-#if TQLLM_WITH_CUDA
+#if TQLLM_WITH_CUDA || TQLLM_WITH_VISION || TQLLM_WITH_CUDA_HEALTH
 #include <cuda_runtime.h>
 #endif
 
@@ -735,9 +735,17 @@ int main(int argc, char ** argv) {
 #endif
         ListenerGuard listener;  // declared before vis/model/embedders so the port stays bound until GPU/RAM teardown finishes
         tqserve::Vision vis;
-#if !TQLLM_WITH_CUDA
-        if (!mmproj.empty()) throw std::runtime_error("--mmproj (image input) needs a CUDA build");
+#if !(TQLLM_WITH_CUDA || TQLLM_WITH_VISION)
+        if (!mmproj.empty()) throw std::runtime_error("--mmproj (image input) is not enabled in this build");
 #else
+        struct VisionGuard {
+            tqserve::Vision & v;
+            ~VisionGuard() noexcept {
+                if (tqserve::vision() == &v) tqserve::vision() = nullptr;
+                v.enc.reset();
+                if (v.stream) { (void)cudaStreamDestroy(v.stream); v.stream = nullptr; }
+            }
+        } vis_guard{vis};
         bool vision_optional = false;  // found inside a text model's folder, not asked for: a fault there must not stop the server
         if (mmproj.empty() && (!engine.split_layers || engine.tp_rank == 0)) {
             if (tqllm::has_nemochonk_embedded_vision(model_path)) {
@@ -829,7 +837,7 @@ int main(int argc, char ** argv) {
             const std::string hkey = arch + ".embedding_length";
             const uint32_t hidden = hdr.has(hkey) ? uint32_t(hdr.num(hkey)) : 0;
             const bool fitq = tqllm::fitq::is_fitq_source(model_path);
-#if TQLLM_WITH_CUDA
+#if TQLLM_WITH_CUDA || TQLLM_WITH_VISION
             const bool images = bool(vis.enc);
 #else
             const bool images = false;
@@ -915,7 +923,7 @@ int main(int argc, char ** argv) {
         const uint32_t per_slot_context = engine.kv_unified ? context : context / np;
         engine.kv_compact_idle = peers.empty();
         const auto model_ptr = std::make_unique<tqllm::Model>(model_path, tokenizer_path, per_slot_context, int(np), engine);
-#if TQLLM_WITH_CUDA
+#if TQLLM_WITH_CUDA || TQLLM_WITH_VISION
         if (vis.enc && uint32_t(vis.enc->embd()) != model_ptr->hidden_size())
             throw std::runtime_error("--mmproj output width " + std::to_string(vis.enc->embd()) +
                                      " does not match model hidden width " + std::to_string(model_ptr->hidden_size()));
@@ -923,7 +931,7 @@ int main(int argc, char ** argv) {
 #if defined(__GLIBC__)
         malloc_trim(0);
 #endif
-#if TQLLM_WITH_CUDA
+#if TQLLM_WITH_CUDA || TQLLM_WITH_VISION
         if (vis.enc) {
             vis.max_cache_bytes = tqllm::vision_cache_budget_bytes(
                 tqllm::host_available_ram_bytes(), tqllm::host_ram_bytes(), vision_cache_mb);

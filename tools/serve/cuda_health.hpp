@@ -9,7 +9,7 @@
 #include <cstdlib>
 #include <string>
 #include <thread>
-#if TQLLM_WITH_CUDA
+#if TQLLM_WITH_CUDA || TQLLM_WITH_CUDA_HEALTH
 #include "cuda_recover.hpp"
 #endif
 
@@ -35,7 +35,7 @@ inline void exit_after_context_lost(const std::string & why, int grace_ms = 2000
 // Before a request and after a failed one, on the thread that runs the engine: clears a pending non-sticky error; a lost
 // context schedules the exit and returns its error text ("" when the context is usable).
 inline std::string check_cuda_context() {
-#if TQLLM_WITH_CUDA
+#if TQLLM_WITH_CUDA || TQLLM_WITH_CUDA_HEALTH
     if (const cudaError_t e = tqllm::clear_stale_cuda_error(); e != cudaSuccess) {
         const std::string why = cudaGetErrorString(e);
         exit_after_context_lost(why);

@@ -232,7 +232,7 @@ void muse_smart_resize(int height, int width, int unit, int max_tokens, int & ou
 
 class MuseVision final : public VisionEncoder {
 public:
-    explicit MuseVision(cudaStream_t s) : st(s), use_bf16(has_mma_m16n8()) {
+    explicit MuseVision(cudaStream_t s) : st(s), use_bf16(has_bf16()) {
         cb(cublasCreate(&blas.h));
         cb(cublasSetStream(blas, st));
     }

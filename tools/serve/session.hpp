@@ -276,7 +276,7 @@ inline bool read_content(const tqllm::Json & content, std::string & out, std::ve
         if (type && type->kind == tqllm::Json::String && type->str == "text" && text && text->kind == tqllm::Json::String)
             out += text->str;
         auto image_placeholder = []() -> std::string {
-#if TQLLM_WITH_CUDA
+#if TQLLM_WITH_CUDA || TQLLM_WITH_VISION
             if (auto * v = vision(); v && v->enc) {
                 const char * pad = v->enc->pad_token();
                 if (std::strcmp(pad, "<|image_pad|>") != 0) {
