@@ -49,6 +49,8 @@ TQLLM_HIP_BLAS_API uint64_t lt_hits(const Handle * h) noexcept;
 using cublasHandle_t = tqllm_hip_blas::Handle *;
 using cublasStatus_t = hipblasStatus_t;
 using cudaDataType_t = hipDataType;
+using cudaDataType = hipDataType;
+using cublasMath_t = int;
 
 #define CUBLAS_STATUS_SUCCESS HIPBLAS_STATUS_SUCCESS
 #define CUBLAS_STATUS_ALLOC_FAILED HIPBLAS_STATUS_ALLOC_FAILED
@@ -60,10 +62,12 @@ using cudaDataType_t = hipDataType;
 #define CUDA_R_16BF HIP_R_16BF
 #define CUDA_R_32F HIP_R_32F
 
+#define CUBLAS_COMPUTE_16F HIPBLAS_COMPUTE_16F
 #define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
 // Compile-only spelling alias (all TF32 callers are gated on has_mma_m16n8() == false on HIP).
 #define CUBLAS_COMPUTE_32F_FAST_TF32 HIPBLAS_COMPUTE_32F
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
+#define CUBLAS_PEDANTIC_MATH 1
 
 inline cublasStatus_t cublasCreate(cublasHandle_t * handle) {
     return tqllm_hip_blas::create(handle);
@@ -79,6 +83,11 @@ inline cublasStatus_t cublasSetStream(cublasHandle_t handle, cudaStream_t s) {
 
 inline cublasStatus_t cublasSetWorkspace(cublasHandle_t handle, void * workspace, size_t bytes) {
     return tqllm_hip_blas::set_workspace(handle, workspace, bytes);
+}
+
+inline cublasStatus_t cublasSetMathMode(cublasHandle_t handle, cublasMath_t mode) {
+    (void) mode;
+    return handle ? CUBLAS_STATUS_SUCCESS : HIPBLAS_STATUS_NOT_INITIALIZED;
 }
 
 inline cublasStatus_t cublasSgemm(cublasHandle_t handle, hipblasOperation_t transa, hipblasOperation_t transb,

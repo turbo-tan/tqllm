@@ -11,6 +11,7 @@
 #include "gguf.hpp"
 #include "parallel_blocks.hpp"
 #include "quant_kernels.cuh"
+#include "formats/weight/volta_gemv.hpp"
 #include "weight_format.hpp"
 
 #include <algorithm>
@@ -27,6 +28,7 @@ namespace {
 
 constexpr uint32_t kIdQ8e = 1020u;
 
+using tqllm_hip::dispatch_col_tiles;
 using tqllm_hip::dispatch_matvec_tiles;
 using tqllm_hip::dot16_h2_scalar;
 using tqllm_hip::dot16_h2_vec;
@@ -98,7 +100,7 @@ __global__ void __launch_bounds__(256) q8e_dequant_h_k(
 }
 
 template <int N, bool F32>
-__global__ void __launch_bounds__(128) q8e_matvec_k(
+__device__ __forceinline__ void q8e_matvec_body(
     const int8_t * __restrict__ w, const __half * __restrict__ sc, const __half * __restrict__ x,
     void * __restrict__ y, int rows, int k, int ldy
 ) {
@@ -155,7 +157,7 @@ __global__ void __launch_bounds__(128) q8e_matvec_k(
 }
 
 template <int N, bool F32>
-__global__ void __launch_bounds__(128) q8e_matvec_splitk4_k(
+__device__ __forceinline__ void q8e_matvec_splitk4_body(
     const int8_t * __restrict__ w, const __half * __restrict__ sc, const __half * __restrict__ x,
     void * __restrict__ y, int rows, int k, int ldy
 ) {
@@ -197,6 +199,22 @@ __global__ void __launch_bounds__(128) q8e_matvec_splitk4_k(
     }
 }
 
+template <int N, bool F32>
+__global__ void __launch_bounds__(128) q8e_matvec_k(
+    const int8_t * __restrict__ w, const __half * __restrict__ sc, const __half * __restrict__ x,
+    void * __restrict__ y, int rows, int k, int ldy
+) {
+    q8e_matvec_body<N, F32>(w, sc, x, y, rows, k, ldy);
+}
+
+template <int N, bool F32>
+__global__ void __launch_bounds__(128) q8e_matvec_splitk4_k(
+    const int8_t * __restrict__ w, const __half * __restrict__ sc, const __half * __restrict__ x,
+    void * __restrict__ y, int rows, int k, int ldy
+) {
+    q8e_matvec_splitk4_body<N, F32>(w, sc, x, y, rows, k, ldy);
+}
+
 template <bool F32>
 void launch_q8e_matvec(const int8_t * w, const __half * sc, const __half * x, void * y,
                        int rows, int k, int n, cudaStream_t s, int ldy = 0) {
@@ -232,6 +250,292 @@ void launch_q8e_dequant(const int8_t * w8, const __half * sc, __half * out, int 
     tqllm_hip::check_launch("q8e_dequant_h");
 }
 
+template <int N>
+__global__ void __launch_bounds__(128) q8e_gate_up_swiglu_k(
+    const int8_t * __restrict__ wg, const __half * __restrict__ sg,
+    const int8_t * __restrict__ wu, const __half * __restrict__ su,
+    const __half * __restrict__ x, float * __restrict__ y, __half * __restrict__ yh,
+    int rows, int k
+) {
+    const int row = int(blockIdx.x) * (int(blockDim.x) >> 5) + (int(threadIdx.x) >> 5);
+    const int lane = int(threadIdx.x) & 31;
+    if (row >= rows) return;
+    const size_t col0 = size_t(blockIdx.y) * 16u;
+    x += col0 * size_t(k);
+    const int n_half = k >> 4;
+    const int8_t * wrg = wg + size_t(row) * size_t(k);
+    const int8_t * wru = wu + size_t(row) * size_t(k);
+    const __half * srg = sg + size_t(row) * size_t(k >> 5);
+    const __half * sru = su + size_t(row) * size_t(k >> 5);
+    float ag[N] = {};
+    float au[N] = {};
+    const bool vec16 = ((reinterpret_cast<uintptr_t>(wrg) | reinterpret_cast<uintptr_t>(wru) |
+                         reinterpret_cast<uintptr_t>(x)) & 15u) == 0u;
+    if (vec16) {
+        const uint4 * wrg4 = reinterpret_cast<const uint4 *>(wrg);
+        const uint4 * wru4 = reinterpret_cast<const uint4 *>(wru);
+        for (int hb = lane; hb < n_half; hb += 32) {
+            f16x2 whg[8], whu[8];
+            unpack_i8_16_to_f16x2(wrg4[hb], whg);
+            unpack_i8_16_to_f16x2(wru4[hb], whu);
+            const float dg = __half2float(srg[hb >> 1]);
+            const float du = __half2float(sru[hb >> 1]);
+            const size_t col = size_t(hb) << 4;
+#pragma unroll
+            for (int c = 0; c < N; ++c) {
+                const __half * xc = x + size_t(c) * size_t(k) + col;
+                ag[c] = fmaf(dot16_h2_vec(whg, xc), dg, ag[c]);
+                au[c] = fmaf(dot16_h2_vec(whu, xc), du, au[c]);
+            }
+        }
+    } else {
+        for (int hb = lane; hb < n_half; hb += 32) {
+            const size_t col = size_t(hb) << 4;
+            int8_t qg[16], qu[16];
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+                qg[e] = wrg[col + size_t(e)];
+                qu[e] = wru[col + size_t(e)];
+            }
+            f16x2 whg[8], whu[8];
+            unpack_i8_16_to_f16x2(qg, whg);
+            unpack_i8_16_to_f16x2(qu, whu);
+            const float dg = __half2float(srg[hb >> 1]);
+            const float du = __half2float(sru[hb >> 1]);
+#pragma unroll
+            for (int c = 0; c < N; ++c) {
+                const __half * xc = x + size_t(c) * size_t(k) + col;
+                ag[c] = fmaf(dot16_h2_scalar(whg, xc), dg, ag[c]);
+                au[c] = fmaf(dot16_h2_scalar(whu, xc), du, au[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < N; ++c) {
+        float vg = ag[c], vu = au[c];
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            vg += tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, vg, o);
+            vu += tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, vu, o);
+        }
+        if (lane == 0) {
+            const float v = (vg / (1.0f + expf(-vg))) * vu;
+            const size_t idx = (col0 + size_t(c)) * size_t(rows) + size_t(row);
+            y[idx] = v;
+            if (yh) yh[idx] = __float2half_rn(v);
+        }
+    }
+}
+
+template <int N>
+__global__ void __launch_bounds__(128) q8e_gate_up_swiglu_splitk4_k(
+    const int8_t * __restrict__ wg, const __half * __restrict__ sg,
+    const int8_t * __restrict__ wu, const __half * __restrict__ su,
+    const __half * __restrict__ x, float * __restrict__ y, __half * __restrict__ yh,
+    int rows, int k
+) {
+    __shared__ float smg[4][N];
+    __shared__ float smu[4][N];
+    const int row = int(blockIdx.x);
+    if (row >= rows) return;
+    const size_t col0 = size_t(blockIdx.y) * 16u;
+    x += col0 * size_t(k);
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int n_half = k >> 4;
+    const uint4 * wrg4 = reinterpret_cast<const uint4 *>(wg + size_t(row) * size_t(k));
+    const uint4 * wru4 = reinterpret_cast<const uint4 *>(wu + size_t(row) * size_t(k));
+    const __half * srg = sg + size_t(row) * size_t(k >> 5);
+    const __half * sru = su + size_t(row) * size_t(k >> 5);
+    float ag[N] = {};
+    float au[N] = {};
+    for (int hb = warp * 32 + lane; hb < n_half; hb += 128) {
+        f16x2 whg[8], whu[8];
+        unpack_i8_16_to_f16x2(wrg4[hb], whg);
+        unpack_i8_16_to_f16x2(wru4[hb], whu);
+        const float dg = __half2float(srg[hb >> 1]);
+        const float du = __half2float(sru[hb >> 1]);
+        const size_t col = size_t(hb) << 4;
+#pragma unroll
+        for (int c = 0; c < N; ++c) {
+            const __half * xc = x + size_t(c) * size_t(k) + col;
+            ag[c] = fmaf(dot16_h2_vec(whg, xc), dg, ag[c]);
+            au[c] = fmaf(dot16_h2_vec(whu, xc), du, au[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < N; ++c) {
+        float vg = ag[c], vu = au[c];
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            vg += tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, vg, o);
+            vu += tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, vu, o);
+        }
+        if (lane == 0) {
+            smg[warp][c] = vg;
+            smu[warp][c] = vu;
+        }
+    }
+    __syncthreads();
+    if (warp == 0 && lane < N) {
+        const float vg = smg[0][lane] + smg[1][lane] + smg[2][lane] + smg[3][lane];
+        const float vu = smu[0][lane] + smu[1][lane] + smu[2][lane] + smu[3][lane];
+        const float v = (vg / (1.0f + expf(-vg))) * vu;
+        const size_t idx = (col0 + size_t(lane)) * size_t(rows) + size_t(row);
+        y[idx] = v;
+        if (yh) yh[idx] = __float2half_rn(v);
+    }
+}
+
+template <int N>
+__global__ void __launch_bounds__(128) q8e_split_k(
+    const int8_t * __restrict__ w, const __half * __restrict__ sc, const __half * __restrict__ x,
+    __half * __restrict__ lowh, float * __restrict__ inject, int lr, int streams, int k
+) {
+    __shared__ float sm[4][N];
+    const int row = int(blockIdx.x);
+    const int rows = lr + streams;
+    if (row >= rows) return;
+    const size_t col0 = size_t(blockIdx.y) * 16u;
+    x += col0 * size_t(k);
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int n_half = k >> 4;
+    const int8_t * wr = w + size_t(row) * size_t(k);
+    const __half * sr = sc + size_t(row) * size_t(k >> 5);
+    float acc[N] = {};
+    const bool vec16 = ((reinterpret_cast<uintptr_t>(wr) | reinterpret_cast<uintptr_t>(x)) & 15u) == 0u;
+    if (vec16) {
+        const uint4 * wr4 = reinterpret_cast<const uint4 *>(wr);
+        for (int hb = warp * 32 + lane; hb < n_half; hb += 128) {
+            f16x2 wh[8];
+            unpack_i8_16_to_f16x2(wr4[hb], wh);
+            const float s = __half2float(sr[hb >> 1]);
+            const size_t col = size_t(hb) << 4;
+#pragma unroll
+            for (int c = 0; c < N; ++c) {
+                acc[c] = fmaf(dot16_h2_vec(wh, x + size_t(c) * size_t(k) + col), s, acc[c]);
+            }
+        }
+    } else {
+        for (int hb = warp * 32 + lane; hb < n_half; hb += 128) {
+            const size_t col = size_t(hb) << 4;
+            int8_t qb[16];
+#pragma unroll
+            for (int e = 0; e < 16; ++e) qb[e] = wr[col + size_t(e)];
+            f16x2 wh[8];
+            unpack_i8_16_to_f16x2(qb, wh);
+            const float s = __half2float(sr[hb >> 1]);
+#pragma unroll
+            for (int c = 0; c < N; ++c) {
+                acc[c] = fmaf(dot16_h2_scalar(wh, x + size_t(c) * size_t(k) + col), s, acc[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < N; ++c) {
+        float v = acc[c];
+#pragma unroll
+        for (int o = 16; o; o >>= 1) v += tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, v, o);
+        if (lane == 0) sm[warp][c] = v;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < N) {
+        const float v = sm[0][lane] + sm[1][lane] + sm[2][lane] + sm[3][lane];
+        const size_t col = col0 + size_t(lane);
+        if (row < lr) {
+            const float xv = v / float(streams);
+            lowh[col * size_t(lr) + size_t(row)] = __float2half_rn(xv / (1.0f + expf(-xv)));
+        } else {
+            inject[col * size_t(streams) + size_t(row - lr)] = v;
+        }
+    }
+}
+
+template <int N>
+__global__ void __launch_bounds__(128) q8e_pair_k(
+    const int8_t * __restrict__ wa, const __half * __restrict__ sa,
+    const int8_t * __restrict__ wb, const __half * __restrict__ sb,
+    const __half * __restrict__ x, float * __restrict__ ya, float * __restrict__ yb,
+    int rows, int k
+) {
+    q8e_matvec_body<N, true>(blockIdx.z ? wb : wa, blockIdx.z ? sb : sa, x, blockIdx.z ? yb : ya, rows, k, rows);
+}
+
+template <int N>
+__global__ void __launch_bounds__(128) q8e_pair_splitk4_k(
+    const int8_t * __restrict__ wa, const __half * __restrict__ sa,
+    const int8_t * __restrict__ wb, const __half * __restrict__ sb,
+    const __half * __restrict__ x, float * __restrict__ ya, float * __restrict__ yb,
+    int rows, int k
+) {
+    q8e_matvec_splitk4_body<N, true>(blockIdx.z ? wb : wa, blockIdx.z ? sb : sa, x, blockIdx.z ? yb : ya, rows, k, rows);
+}
+
+void launch_q8e_gate_up_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu, const __half * su,
+                               const __half * xh, float * y, __half * yh, int rows, int k, int ncols, cudaStream_t s) {
+    tqllm::require_bf16("q8e_gate_up_swiglu");
+    if (ncols < 1) throw std::invalid_argument("q8e_gate_up_swiglu: ncols must be >= 1");
+    if (rows <= 0 || k <= 0) return;
+    if ((k & 31) != 0) throw std::invalid_argument("q8e_gate_up_swiglu: k must be a multiple of 32");
+    if (!wg || !sg || !wu || !su || !xh || !y) throw std::invalid_argument("q8e_gate_up_swiglu: null pointer");
+    dispatch_col_tiles(ncols, "q8e_gate_up_swiglu", [&]<int N>(int c0, unsigned gy) {
+        const __half * xt = xh + size_t(c0) * size_t(k);
+        float * yt = y + size_t(c0) * size_t(rows);
+        __half * yht = yh ? yh + size_t(c0) * size_t(rows) : nullptr;
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(wg) | reinterpret_cast<uintptr_t>(wu) |
+                                 reinterpret_cast<uintptr_t>(xt)) & 15u) == 0u;
+        const bool splitk4 = aligned16 && rows <= 2048 && k >= 2048;
+        const unsigned gx = pad_grid_x(splitk4 ? uint64_t(rows) : (uint64_t(rows) + 3u) / 4u, "q8e_gate_up_swiglu");
+        if (splitk4) {
+            q8e_gate_up_swiglu_splitk4_k<N><<<dim3{gx, gy, 1u}, 128, 0, s>>>(wg, sg, wu, su, xt, yt, yht, rows, k);
+        } else {
+            q8e_gate_up_swiglu_k<N><<<dim3{gx, gy, 1u}, 128, 0, s>>>(wg, sg, wu, su, xt, yt, yht, rows, k);
+        }
+        tqllm_hip::check_launch("q8e_gate_up_swiglu");
+    });
+}
+
+void launch_q8e_split(const int8_t * w8, const __half * sc, const __half * xh, __half * lowh, float * inject,
+                      int lr, int streams, int k, int ncols, cudaStream_t s) {
+    tqllm::require_bf16("q8e_split");
+    if (ncols < 1) throw std::invalid_argument("q8e_split: ncols must be >= 1");
+    if (lr <= 0 || streams <= 0 || k <= 0) throw std::invalid_argument("q8e_split: invalid shape");
+    if ((k & 31) != 0) throw std::invalid_argument("q8e_split: k must be a multiple of 32");
+    if (!w8 || !sc || !xh || !lowh || !inject) throw std::invalid_argument("q8e_split: null pointer");
+    const unsigned gx = pad_grid_x(uint64_t(lr + streams), "q8e_split");
+    dispatch_col_tiles(ncols, "q8e_split", [&]<int N>(int c0, unsigned gy) {
+        q8e_split_k<N><<<dim3{gx, gy, 1u}, 128, 0, s>>>(
+            w8, sc, xh + size_t(c0) * size_t(k), lowh + size_t(c0) * size_t(lr),
+            inject + size_t(c0) * size_t(streams), lr, streams, k);
+        tqllm_hip::check_launch("q8e_split");
+    });
+}
+
+void launch_q8e_pair(const int8_t * wa, const __half * sa, const int8_t * wb, const __half * sb,
+                     const __half * xh, float * ya, float * yb, int rows, int k, int ncols, cudaStream_t s) {
+    tqllm::require_bf16("q8e_pair");
+    if (ncols < 1) throw std::invalid_argument("q8e_pair: ncols must be >= 1");
+    if (rows <= 0 || k <= 0) return;
+    if ((k & 31) != 0) throw std::invalid_argument("q8e_pair: k must be a multiple of 32");
+    if (!wa || !sa || !wb || !sb || !xh || !ya || !yb) throw std::invalid_argument("q8e_pair: null pointer");
+    dispatch_col_tiles(ncols, "q8e_pair", [&]<int N>(int c0, unsigned gy) {
+        const __half * xt = xh + size_t(c0) * size_t(k);
+        float * yat = ya + size_t(c0) * size_t(rows);
+        float * ybt = yb + size_t(c0) * size_t(rows);
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(wa) | reinterpret_cast<uintptr_t>(wb) |
+                                 reinterpret_cast<uintptr_t>(xt)) & 15u) == 0u;
+        const bool splitk4 = aligned16 && rows <= 2048 && k >= 2048;
+        const unsigned gx = pad_grid_x(splitk4 ? uint64_t(rows) : (uint64_t(rows) + 3u) / 4u, "q8e_pair");
+        if (splitk4) {
+            q8e_pair_splitk4_k<N><<<dim3{gx, gy, 2u}, 128, 0, s>>>(wa, sa, wb, sb, xt, yat, ybt, rows, k);
+        } else {
+            q8e_pair_k<N><<<dim3{gx, gy, 2u}, 128, 0, s>>>(wa, sa, wb, sb, xt, yat, ybt, rows, k);
+        }
+        tqllm_hip::check_launch("q8e_pair");
+    });
+}
+
 }  // namespace
 
 namespace tqllm_cuda {
@@ -265,6 +569,43 @@ void dense_requant_from_fp(bool src_bf16, int dst_fmt, const void * src_dev, uin
         r0 += nr;
     }
 }
+
+// On HIP, GGML_Q8_0 dense weights load directly as compact Q8E (1 FP16 scale per 32 weights),
+// so these i8h_* / volta::kq_i8h_* FlashNext entry points bind to Q8E's k/32 scale layout.
+void i8h_gate_up_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu, const __half * su, const __half * xh,
+                        float * y, __half * yh, int rows, int k, int ncols, cudaStream_t s) {
+    launch_q8e_gate_up_swiglu(wg, sg, wu, su, xh, y, yh, rows, k, ncols, s);
+}
+
+void i8h_matvec_fast_split(const int8_t * w8, const __half * sc, const __half * xh, __half * lowh, float * inject,
+                           int lr, int streams, int k, int ncols, cudaStream_t s) {
+    launch_q8e_split(w8, sc, xh, lowh, inject, lr, streams, k, ncols, s);
+}
+
+void i8h_matvec_fast_pair(const int8_t * wa, const __half * sa, const int8_t * wb, const __half * sb,
+                          const __half * xh, float * ya, float * yb, int rows, int k, int ncols, cudaStream_t s) {
+    launch_q8e_pair(wa, sa, wb, sb, xh, ya, yb, rows, k, ncols, s);
+}
+
+namespace volta {
+
+bool kq_i8h_split(const int8_t * w8, const __half * sc, const __half * xh, __half * lowh, float * inject,
+                  int lr, int streams, int k, int ncols, cudaStream_t s) {
+    if (!w8 || !sc || !xh || !lowh || !inject || lr <= 0 || streams <= 0 || k <= 0 || (k & 31) != 0 || ncols < 1)
+        return false;
+    launch_q8e_split(w8, sc, xh, lowh, inject, lr, streams, k, ncols, s);
+    return true;
+}
+
+bool kq_i8h_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu, const __half * su, const __half * xh,
+                   float * out, __half * out_h, int rows, int k, int ncols, cudaStream_t s) {
+    if (!wg || !sg || !wu || !su || !xh || !out || rows <= 0 || k <= 0 || (k & 31) != 0 || ncols < 1)
+        return false;
+    launch_q8e_gate_up_swiglu(wg, sg, wu, su, xh, out, out_h, rows, k, ncols, s);
+    return true;
+}
+
+}  // namespace volta
 
 }  // namespace tqllm_cuda
 

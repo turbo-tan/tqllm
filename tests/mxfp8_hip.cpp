@@ -151,13 +151,13 @@ void test_registry_and_caps() {
     {
         tqllm_cuda::Fp8Gemm uninit;
         CHECK(uninit.evict_res_to(0u) == 0u && !uninit.needs_shrink(0u, 32u, 1, 1, 0u));
+        CHECK(uninit.shrink_to(0u, 32u, 1, 1, 0u, 0u) == 0u);
         expect_throw<std::logic_error>([&] { uninit.quant_x(nullptr, 32, 1, 32, nullptr); });
         expect_throw<std::logic_error>([&] { uninit.gemm_mxfp8_packed_f32(nullptr, 16, 32, 1, nullptr, 16, nullptr); });
-        expect_throw<std::runtime_error>([&] { uninit.run(nullptr, 16, 32, nullptr, 32, 1, nullptr, 16, nullptr); });
-        expect_throw<std::runtime_error>([&] { uninit.gemm(nullptr, nullptr, 16, 32, 1, nullptr, 16, nullptr, nullptr); });
-        expect_throw<std::runtime_error>([&] { uninit.gemm_bf16(nullptr, nullptr, 16, 32, 1, nullptr, 16, nullptr); });
-        expect_throw<std::runtime_error>([&] { uninit.gemm_f32(nullptr, nullptr, 16, 32, 1, nullptr, 16, nullptr); });
-        expect_throw<std::runtime_error>([&] { (void) uninit.shrink_to(0u, 32u, 1, 1, 0u, 0u); });
+        expect_throw<std::logic_error>([&] { uninit.run(nullptr, 16, 32, nullptr, 32, 1, nullptr, 16, nullptr); });
+        expect_throw<std::logic_error>([&] { uninit.gemm(nullptr, nullptr, 16, 32, 1, nullptr, 16, nullptr, nullptr); });
+        expect_throw<std::logic_error>([&] { uninit.gemm_bf16(nullptr, nullptr, 16, 32, 1, nullptr, 16, nullptr); });
+        expect_throw<std::logic_error>([&] { uninit.gemm_f32(nullptr, nullptr, 16, 32, 1, nullptr, 16, nullptr); });
     }
 
     int dev = 0;

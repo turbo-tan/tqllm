@@ -11,7 +11,9 @@
 #include <hip/hip_runtime_api.h>
 #endif
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -37,6 +39,13 @@ using cudaMemPool_t = hipMemPool_t;
 using cudaDeviceProp = hipDeviceProp_t;
 using cudaPointerAttributes = hipPointerAttribute_t;
 using cudaStreamCaptureStatus = hipStreamCaptureStatus;
+using cudaStreamCaptureMode = hipStreamCaptureMode;
+
+struct cudaGraphExecUpdateResultInfo {
+    hipGraphExecUpdateResult result = hipGraphExecUpdateSuccess;
+    hipGraphNode_t errorNode = nullptr;
+    hipGraphNode_t errorFromNode = nullptr;
+};
 
 // Status & error codes
 #define cudaSuccess hipSuccess
@@ -50,6 +59,7 @@ using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 #define cudaErrorStreamCaptureInvalidated hipErrorStreamCaptureInvalidated
 #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
 #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
+#define cudaErrorGraphExecUpdateFailure hipErrorGraphExecUpdateFailure
 
 // Flags, enums, and device attributes
 #define cudaStreamNonBlocking hipStreamNonBlocking
@@ -67,7 +77,12 @@ using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 #define cudaHostAllocPortable hipHostMallocPortable
 #define cudaHostAllocMapped hipHostMallocMapped
 #define cudaHostRegisterPortable hipHostRegisterPortable
+#define cudaHostRegisterMapped hipHostRegisterMapped
+#define cudaHostRegisterReadOnly hipHostRegisterReadOnly
 #define cudaMemoryTypeHost hipMemoryTypeHost
+#define cudaMemoryTypeDevice hipMemoryTypeDevice
+#define cudaMemoryTypeManaged hipMemoryTypeManaged
+#define cudaGraphExecUpdateSuccess hipGraphExecUpdateSuccess
 #define cudaMemcpyHostToHost hipMemcpyHostToHost
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
@@ -76,8 +91,11 @@ using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 #define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
 #define cudaDevAttrMemoryPoolsSupported hipDeviceAttributeMemoryPoolsSupported
 #define cudaDevAttrPageableMemoryAccessUsesHostPageTables hipDeviceAttributePageableMemoryAccessUsesHostPageTables
+#define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
+#define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
 #define cudaMemPoolAttrReservedMemCurrent hipMemPoolAttrReservedMemCurrent
 #define cudaMemPoolAttrUsedMemCurrent hipMemPoolAttrUsedMemCurrent
+#define cudaMemPoolAttrReleaseThreshold hipMemPoolAttrReleaseThreshold
 
 namespace tqllm_hip_shim {
 
@@ -322,12 +340,105 @@ struct ScopedStreamDevice {
     ScopedStreamDevice & operator=(const ScopedStreamDevice &) = delete;
 };
 
+// Monotonic per-thread generation ID (immune to OS TID / pthread_t reuse after a worker thread exits).
+TQLLM_HIP_SHIM_API inline uint64_t current_thread_epoch() noexcept {
+    static std::atomic<uint64_t> next_epoch{1};
+    thread_local const uint64_t epoch = next_epoch.fetch_add(1, std::memory_order_relaxed);
+    return epoch;
+}
+
+// Tracks the thread epoch that instantiated each live cudaGraphExec_t.
+// Heap-allocated singleton avoids static-destruction-order hazards when global graph caches tear down at exit.
+struct GraphExecTable {
+    std::mutex mu;
+    std::vector<std::pair<cudaGraphExec_t, uint64_t>> entries;
+
+    bool record(cudaGraphExec_t exec) noexcept {
+        const uint64_t epoch = current_thread_epoch();
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto & kv : entries) {
+            if (kv.first == exec) {
+                kv.second = epoch;
+                return true;
+            }
+        }
+        try {
+            entries.emplace_back(exec, epoch);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void erase(cudaGraphExec_t exec) noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].first == exec) {
+                entries[i] = entries.back();
+                entries.pop_back();
+                return;
+            }
+        }
+    }
+
+    bool same_thread_or_unknown(cudaGraphExec_t exec) noexcept {
+        const uint64_t epoch = current_thread_epoch();
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto & kv : entries) {
+            if (kv.first == exec) return kv.second == epoch;
+        }
+        return true;
+    }
+};
+
+TQLLM_HIP_SHIM_API inline GraphExecTable & graph_exec_table() noexcept {
+    static auto * tbl = new GraphExecTable();
+    return *tbl;
+}
+
 }  // namespace tqllm_hip_shim
 
 // Signature-adapted wrappers (CUDA 12.x -> ROCm/HIP 7.x)
 inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t * out, cudaGraph_t graph, unsigned long long flags = 0) {
-    (void) flags;
-    return hipGraphInstantiate(out, graph, nullptr, nullptr, 0);
+    const hipError_t e = flags ? hipGraphInstantiateWithFlags(out, graph, flags)
+                               : hipGraphInstantiate(out, graph, nullptr, nullptr, 0);
+    if (e == hipSuccess && out && *out) {
+        if (!tqllm_hip_shim::graph_exec_table().record(*out)) {
+            (void) hipGraphExecDestroy(*out);
+            *out = nullptr;
+            return hipErrorMemoryAllocation;
+        }
+    }
+    return e;
+}
+inline cudaError_t cudaGraphExecDestroy(cudaGraphExec_t exec) {
+    if (exec) tqllm_hip_shim::graph_exec_table().erase(exec);
+    return hipGraphExecDestroy(exec);
+}
+inline cudaError_t cudaGraphExecUpdate(cudaGraphExec_t hGraphExec, cudaGraph_t hGraph,
+                                       cudaGraphExecUpdateResultInfo * resultInfo) {
+    // ROCm 7.1.1 hipGraphExecUpdate can report hipSuccess when updating an exec instantiated on a
+    // different (or exited) thread, leaving stale per-thread stream state inside the exec that crashes
+    // on the next hipGraphLaunch_spt (SIGSEGV / std::bad_variant_access). Reject cross-thread updates
+    // so callers (e.g. DecodeGraphs::try_launch) destroy and re-instantiate once on the active thread.
+    if (hGraphExec && hGraph && !tqllm_hip_shim::graph_exec_table().same_thread_or_unknown(hGraphExec)) {
+        if (resultInfo) {
+            resultInfo->result = hipGraphExecUpdateErrorTopologyChanged;
+            resultInfo->errorNode = nullptr;
+            resultInfo->errorFromNode = nullptr;
+        }
+        return hipErrorGraphExecUpdateFailure;
+    }
+    hipGraphNode_t err_node = nullptr;
+    hipGraphExecUpdateResult res = hipGraphExecUpdateSuccess;
+    const hipError_t e = hipGraphExecUpdate(hGraphExec, hGraph, &err_node, &res);
+    if (resultInfo) {
+        resultInfo->result = res;
+        resultInfo->errorNode = err_node;
+        resultInfo->errorFromNode = nullptr;
+    }
+    if (e != hipSuccess) return e;
+    return (res == hipGraphExecUpdateSuccess) ? hipSuccess : hipErrorGraphExecUpdateFailure;
 }
 // hipEventRecordWithFlags is not remapped under HIP_API_PER_THREAD_DEFAULT_STREAM, so route null stream explicitly.
 inline cudaError_t cudaEventRecordWithFlags(cudaEvent_t ev, cudaStream_t s = nullptr, unsigned int flags = 0) {
@@ -488,6 +599,7 @@ inline cudaError_t cudaMemcpyPeerAsync(void * dst, int dst_dev, const void * src
 #define cudaMemGetInfo hipMemGetInfo
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpy2DAsync hipMemcpy2DAsync
 #define cudaGetDevice hipGetDevice
 #define cudaSetDevice hipSetDevice
 #define cudaGetDeviceCount hipGetDeviceCount
@@ -500,7 +612,9 @@ inline cudaError_t cudaMemcpyPeerAsync(void * dst, int dst_dev, const void * src
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
 #define cudaDeviceGetDefaultMemPool hipDeviceGetDefaultMemPool
 #define cudaMemPoolGetAttribute hipMemPoolGetAttribute
+#define cudaMemPoolSetAttribute hipMemPoolSetAttribute
 #define cudaMemPoolTrimTo hipMemPoolTrimTo
+#define cudaThreadExchangeStreamCaptureMode hipThreadExchangeStreamCaptureMode
 #define cudaGetLastError hipGetLastError
 #define cudaPeekAtLastError hipPeekAtLastError
 #define cudaGetErrorString hipGetErrorString
@@ -519,7 +633,6 @@ inline cudaError_t cudaMemcpyPeerAsync(void * dst, int dst_dev, const void * src
 #define cudaEventSynchronize hipEventSynchronize
 #define cudaEventElapsedTime hipEventElapsedTime
 #define cudaGraphDestroy hipGraphDestroy
-#define cudaGraphExecDestroy hipGraphExecDestroy
 #define cudaGraphGetNodes hipGraphGetNodes
 #define cudaGraphLaunch hipGraphLaunch
 

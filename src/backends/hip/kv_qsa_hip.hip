@@ -5,6 +5,7 @@
 //     for G in {8, 12}, D = 256 across BF16, Q8, and Q4, plus general scalar grouped fallback.
 //   - KV quantizers: qsa_quantize_kv and qsa_quantize_kv_multi (Q8KV256 & Q4KV256 + optional BF16 dense mirror).
 #include "kv_qsa.cuh"
+#include "core/attn_volta.cuh"
 #include "kv_format.hpp"
 #include "kv_records.hpp"
 #include "hip_device.cuh"
@@ -713,6 +714,172 @@ __global__ void __launch_bounds__(256) qsa_prefill_wmma_k(
     }
 }
 
+// ---- Native wave32 BF16 WMMA dense prefill attention for volta_prefill (DIM = 256, arbitrary G >= 1) ----
+// Packs 16 consecutive (query, head_in_group) rows per CTA for one KV head -> 100% WMMA M-tile utilization across
+// any G (including G = 8, 12, 4, 16, 1) with 34.5 KiB static LDS and zero host sync (reads *dseq0 on device).
+template <bool CAUSAL>
+__global__ void __launch_bounds__(256) volta_prefill_bf16_wmma_k(
+    const __nv_bfloat16 * __restrict__ q, const __nv_bfloat16 * __restrict__ kc, const __nv_bfloat16 * __restrict__ vc,
+    __nv_bfloat16 * __restrict__ y, const int * __restrict__ dseq0, int nq, int heads, int kv_heads, float scale
+) {
+    constexpr int kD = 256, kTk = 32, kLd = kD + 8, kPLd = kTk + 8;
+    alignas(16) __shared__ uint16_t sQ[16][kLd];
+    alignas(16) __shared__ uint16_t sKV[kTk][kLd];
+    alignas(16) __shared__ uint16_t sP[16][kPLd];
+    alignas(16) __shared__ float sS[4][16][kTk];
+    __shared__ float mrow[16];
+    __shared__ float lrow[16];
+    __shared__ float arow[16];
+    __shared__ int lim[16];
+
+    const int kv_head = int(blockIdx.y);
+    const int g = heads / kv_heads;
+    const int total_rows = nq * g;
+    const int r0 = int(blockIdx.x) * 16;
+    if (r0 >= total_rows) return;
+
+    const int tid = int(threadIdx.x);
+    const uint32_t warp = uint32_t(tid) >> 5;
+    const uint32_t lane = uint32_t(tid) & 31u;
+    const int r_lane = wmma::out_b_idx(lane);
+    const int seq0 = *dseq0;
+    const int last_rr = (r0 + 15 < total_rows) ? (r0 + 15) : (total_rows - 1);
+    const int key_end = max(0, CAUSAL ? (seq0 + last_rr / g) : (seq0 + nq - 1));
+
+    // Load scaled BF16 queries into sQ[16][kLd] (rows >= total_rows zeroed).
+    for (int i = tid; i < 16 * (kD / 8); i += 256) {
+        const int r = i >> 5;
+        const int c8 = (i & 31) << 3;
+        const int rr = r0 + r;
+        uint4 qv = make_uint4(0u, 0u, 0u, 0u);
+        if (rr < total_rows) {
+            const int qi = rr / g;
+            const int hi = rr - qi * g;
+            const uint4 raw = *reinterpret_cast<const uint4 *>(q + (int64_t(qi) * heads + kv_head * g + hi) * kD + c8);
+            const float2 f0 = unpack2_bf16_u32(raw.x);
+            const float2 f1 = unpack2_bf16_u32(raw.y);
+            const float2 f2 = unpack2_bf16_u32(raw.z);
+            const float2 f3 = unpack2_bf16_u32(raw.w);
+            qv = make_uint4(wmma::pack2_f32_to_bf16(f0.x * scale, f0.y * scale),
+                            wmma::pack2_f32_to_bf16(f1.x * scale, f1.y * scale),
+                            wmma::pack2_f32_to_bf16(f2.x * scale, f2.y * scale),
+                            wmma::pack2_f32_to_bf16(f3.x * scale, f3.y * scale));
+        }
+        *reinterpret_cast<uint4 *>(&sQ[r][c8]) = qv;
+    }
+    for (int i = tid; i < 16 * kPLd; i += 256) sP[i / kPLd][i % kPLd] = 0u;
+    if (tid < 16) {
+        const int rr = r0 + tid;
+        lim[tid] = (rr < total_rows) ? max(0, CAUSAL ? (seq0 + rr / g) : (seq0 + nq - 1)) : 0;
+        mrow[tid] = -INFINITY;
+        lrow[tid] = 0.0f;
+        arow[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    wmma::F32Acc acc[2];
+    acc[0] = wmma::zero_f32();
+    acc[1] = wmma::zero_f32();
+
+    const int k_split = int(warp >> 1);
+    const int n_tile = int(warp & 1u);
+    const int k0_base = k_split * 64;
+    const int d_warp = int(warp) * 32;
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+
+    for (int base = 0; base < key_end; base += kTk) {
+        for (int i = tid; i < kTk * (kD / 8); i += 256) {
+            const int r = i >> 5;
+            const int c8 = (i & 31) << 3;
+            const int pos = base + r;
+            const uint4 v = (pos < key_end)
+                                ? *reinterpret_cast<const uint4 *>(kc + (int64_t(pos) * kv_heads + kv_head) * kD + c8)
+                                : zero4;
+            *reinterpret_cast<uint4 *>(&sKV[r][c8]) = v;
+        }
+        __syncthreads();
+
+        wmma::F32Acc s_acc = wmma::zero_f32();
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const wmma::BF16Frag fq = wmma::load_bf16_frag_row(&sQ[r_lane][k0_base + ks * 16], lane);
+            const wmma::BF16Frag fk = wmma::load_bf16_frag_row(&sKV[n_tile * 16 + r_lane][k0_base + ks * 16], lane);
+            s_acc = wmma::mma_bf16(fq, fk, s_acc);
+        }
+#pragma unroll
+        for (int i = 0; i < wmma::kAccRegs; ++i) {
+            sS[k_split][wmma::out_a_idx(lane, i)][n_tile * 16 + r_lane] = s_acc[i];
+        }
+        __syncthreads();
+
+        auto do_soft = [&](int r) {
+            const int kpos = base + int(lane);
+            const float sum_s = (sS[0][r][lane] + sS[1][r][lane]) + (sS[2][r][lane] + sS[3][r][lane]);
+            const float sv = (kpos < lim[r]) ? sum_s : -INFINITY;
+            float mx = sv;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) mx = fmaxf(mx, shfl_xor(kWave32Mask, mx, o));
+            const float m_old = mrow[r];
+            const float m_new = fmaxf(m_old, mx);
+            const float p = (m_new == -INFINITY) ? 0.0f : expf(sv - m_new);
+            float psum = p;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) psum += shfl_xor(kWave32Mask, psum, o);
+            sP[r][lane] = __bfloat16_as_ushort(__float2bfloat16_rn(p));
+            if (lane == 0u) {
+                const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+                arow[r] = alpha;
+                lrow[r] = lrow[r] * alpha + psum;
+                mrow[r] = m_new;
+            }
+        };
+        do_soft(int(warp));
+        do_soft(int(warp) + 8);
+
+        for (int i = tid; i < kTk * (kD / 8); i += 256) {
+            const int r = i >> 5;
+            const int c8 = (i & 31) << 3;
+            const int pos = base + r;
+            const uint4 v = (pos < key_end)
+                                ? *reinterpret_cast<const uint4 *>(vc + (int64_t(pos) * kv_heads + kv_head) * kD + c8)
+                                : zero4;
+            *reinterpret_cast<uint4 *>(&sKV[r][c8]) = v;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int i = 0; i < wmma::kAccRegs; ++i) {
+            const float al = arow[wmma::out_a_idx(lane, i)];
+            acc[0][i] *= al;
+            acc[1][i] *= al;
+        }
+#pragma unroll
+        for (int kk = 0; kk < kTk; kk += 16) {
+            const wmma::BF16Frag fp = wmma::load_bf16_frag_row(&sP[r_lane][kk], lane);
+            const wmma::BF16Frag fv0 = wmma::load_bf16_frag_col<kLd>(&sKV[kk][d_warp + 0], lane);
+            const wmma::BF16Frag fv1 = wmma::load_bf16_frag_col<kLd>(&sKV[kk][d_warp + 16], lane);
+            acc[0] = wmma::mma_bf16(fp, fv0, acc[0]);
+            acc[1] = wmma::mma_bf16(fp, fv1, acc[1]);
+        }
+        if (base + kTk < key_end) __syncthreads();
+    }
+
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < wmma::kAccRegs; ++i) {
+        const int q_row = wmma::out_a_idx(lane, i);
+        const int rr = r0 + q_row;
+        if (rr < total_rows) {
+            const float il = (lrow[q_row] > 0.0f) ? (1.0f / lrow[q_row]) : 0.0f;
+            const int qi = rr / g;
+            const int hi = rr - qi * g;
+            __nv_bfloat16 * o_row = y + (int64_t(qi) * heads + kv_head * g + hi) * kD + d_warp;
+            o_row[0 + r_lane] = __float2bfloat16_rn(acc[0][i] * il);
+            o_row[16 + r_lane] = __float2bfloat16_rn(acc[1][i] * il);
+        }
+    }
+}
+
 // ---- Scalar grouped selected attention fallback (general G <= 16, dim <= 256, or qsa_set_tc(0)) ----
 constexpr int kQsaMaxGroup = 16;
 
@@ -1255,6 +1422,28 @@ bool qsa_attention_dense_tc_fmt(const float * query, const void * keys, const vo
                                     width, first_cells, kv_heads, tokens, stream);
     });
     return true;
+}
+
+void volta_prefill(const __nv_bfloat16 * q, const void * kc, const void * vc, __nv_bfloat16 * y, const int * dseq0, int nq,
+                   int heads, int kvheads, float scale, bool causal, VoltaKv kv, cudaStream_t s) {
+    if (!q || !kc || !vc || !y || !dseq0 || heads <= 0 || kvheads <= 0 || (heads % kvheads) != 0 || nq <= 0 ||
+        kv != VoltaKv::bf16) {
+        throw std::invalid_argument("volta_prefill: invalid shape, pointer, or unsupported KV kind");
+    }
+    const int64_t total_rows = int64_t(nq) * int64_t(heads / kvheads);
+    const int64_t tiles = (total_rows + 15) / 16;
+    if (total_rows <= 0 || total_rows > int64_t(INT32_MAX) || tiles > int64_t(UINT32_MAX / 256u) || kvheads > 65535) {
+        throw std::invalid_argument("volta_prefill: grid dimensions exceed HIP launch limits");
+    }
+    const auto * kcb = static_cast<const __nv_bfloat16 *>(kc);
+    const auto * vcb = static_cast<const __nv_bfloat16 *>(vc);
+    const dim3 grid(unsigned(tiles), unsigned(kvheads), 1u);
+    if (causal) {
+        volta_prefill_bf16_wmma_k<true><<<grid, 256, 0, s>>>(q, kcb, vcb, y, dseq0, nq, heads, kvheads, scale);
+    } else {
+        volta_prefill_bf16_wmma_k<false><<<grid, 256, 0, s>>>(q, kcb, vcb, y, dseq0, nq, heads, kvheads, scale);
+    }
+    check_launch("volta_prefill");
 }
 
 }  // namespace tqllm_cuda
