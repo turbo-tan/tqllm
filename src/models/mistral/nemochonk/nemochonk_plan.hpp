@@ -12,6 +12,7 @@
 #include "host_pinned_chunk.hpp"
 #include "image_cache_key.hpp"
 #include "nemochonk_config.hpp"
+#include "nemochonk_dense_quant_rules.hpp"
 #include "nemochonk_prefill_rules.hpp"
 #include "nemochonk_preload_rules.hpp"
 #include "prefill_windows.hpp"
@@ -150,83 +151,6 @@ inline uint64_t nemochonk_tensor_bytes_safe(const GgufFile & g, const std::strin
     return it == g.tensors.end() ? 0u : it->second.bytes;
 }
 
-enum class NemoChonkDenseQuant : uint8_t { Off = 0, Q8_0 = 1, Fp8 = 2, NvFp4 = 3 };
-
-inline NemoChonkDenseQuant nemochonk_resolve_dense_quant(const std::string & mode, bool mxfp8_native,
-                                                         bool nvfp4_native = false,
-                                                         bool vram_constrained = false,
-                                                         bool can_requant = true) noexcept {
-    if (mode == "q8_0") return NemoChonkDenseQuant::Q8_0;
-    if (mode == "fp8") return NemoChonkDenseQuant::Fp8;
-    if (mode == "nvfp4") return NemoChonkDenseQuant::NvFp4;
-    if (mode == "auto") {
-        if (!can_requant) return NemoChonkDenseQuant::Off;
-        if (nvfp4_native && vram_constrained) return NemoChonkDenseQuant::NvFp4;
-        return mxfp8_native ? NemoChonkDenseQuant::Fp8 : NemoChonkDenseQuant::Q8_0;
-    }
-    return NemoChonkDenseQuant::Off;
-}
-
-// What one rank of a layer split brings to the choice: memory left for weights, and the formats its GPU has kernels for.
-struct NemoChonkRankMemory {
-    uint64_t room = 0;
-    uint32_t mxfp8_native = 0, nvfp4_native = 0;
-    uint32_t can_requant = 1;
-    uint32_t pad = 0;
-};
-
-// The `mma` of a split's shared plan: one card without the tensor-core kernels stores its 64-column IQ4_NL rows at twice the size,
-// so the plan counts the larger size unless every card has them (can_requant is has_mma_m16n8 of the rank).
-inline bool nemochonk_split_mma(const std::vector<NemoChonkRankMemory> & ranks) noexcept {
-    return !ranks.empty() && std::all_of(ranks.begin(), ranks.end(), [](const auto & r) { return r.can_requant != 0; });
-}
-
-// One format for all ranks of a split, from the same facts on every rank: "auto" on each GPU's own free memory could
-// give the layers of one model two formats. A format is native only when every GPU has it. `need`: the weights unquantized.
-inline NemoChonkDenseQuant nemochonk_resolve_split_dense_quant(const std::string & mode, const std::vector<NemoChonkRankMemory> & ranks,
-                                                               uint64_t need) noexcept {
-    uint64_t room = 0;
-    bool mxfp8 = !ranks.empty(), nvfp4 = !ranks.empty(), can_requant = !ranks.empty();
-    for (const auto & r : ranks) {
-        room += r.room;
-        mxfp8 = mxfp8 && r.mxfp8_native;
-        nvfp4 = nvfp4 && r.nvfp4_native;
-        can_requant = can_requant && r.can_requant;
-    }
-    return nemochonk_resolve_dense_quant(mode, mxfp8, nvfp4, room < need, can_requant);
-}
-
-inline bool nemochonk_role_is_dense_quant_sensitive(NemoChonkRole role) noexcept {
-    return role == NemoChonkRole::FfnGateInp || role == NemoChonkRole::SsmAlpha ||
-           role == NemoChonkRole::SsmBeta || role == NemoChonkRole::IdxAttnK ||
-           role == NemoChonkRole::IdxProj;
-}
-
-inline bool nemochonk_name_is_dense_quant_sensitive(const std::string & name) noexcept {
-    return name.find("gate_inp") != std::string::npos || name.find(".gate.weight") != std::string::npos ||
-           name.find("ssm_alpha") != std::string::npos || name.find("w_decay") != std::string::npos ||
-           name.find("ssm_beta") != std::string::npos || name.find("w_beta") != std::string::npos ||
-           name.find("indexer.attn_k") != std::string::npos || name.find("indexer.wk") != std::string::npos ||
-           name.find("indexer.proj") != std::string::npos || name.find("indexer.weights_proj") != std::string::npos;
-}
-
-inline bool nemochonk_should_quantize_dense_mat(uint32_t src_type, int rows, int cols,
-                                                NemoChonkDenseQuant mode, bool is_sensitive = false) noexcept {
-    if (mode == NemoChonkDenseQuant::Off || is_sensitive) return false;
-    if (src_type != GGML_BF16 && src_type != GGML_F16) return false;
-    if (mode == NemoChonkDenseQuant::NvFp4) return rows >= 64 && (rows % 16) == 0 && cols >= 64 && (cols % 64) == 0;
-    const int align = (mode == NemoChonkDenseQuant::Q8_0) ? 64 : 32;
-    return rows >= 64 && cols >= align && (cols % align) == 0;
-}
-
-inline uint64_t nemochonk_dense_quant_bytes(int rows, int cols, NemoChonkDenseQuant mode) noexcept {
-    if (rows <= 0 || cols <= 0) return 0u;
-    if (mode == NemoChonkDenseQuant::Q8_0) return uint64_t(rows) * uint64_t(cols / 32) * 34u;
-    if (mode == NemoChonkDenseQuant::Fp8) return uint64_t(rows) * uint64_t(cols + cols / 32);
-    if (mode == NemoChonkDenseQuant::NvFp4) return uint64_t(rows) * (uint64_t(cols / 2) + uint64_t(cols / 16) + 4u);
-    return uint64_t(rows) * uint64_t(cols) * 2u;
-}
-
 // Runtime GPU bytes of a dense matrix:
 // - Q8_0 loads as compact Q8E (34 B/32) when cols % 64 == 0, else expands 34->36 B/32 as I8H.
 // - IQ4_NL loads as native IQ4L (18 B/32) when cols % iq4nl_col_align(mma) == 0, else expands 18->36 B/32 via Q8_0/I8H.
@@ -288,11 +212,15 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
             *max_i8_w_bytes = std::max(*max_i8_w_bytes, elems);
             if (need_i8_slab && !direct_i8) *need_i8_slab = true;
         }
-        // Permanent dequant_half is omitted when dense projections have native fused GEMM (Q8_0/IQ4_NL/Q6_K/NVF4)
-        // or run via INT8/slab prefill (MXFP8 & EXL3 use slabbed dequant_rows_h / direct dequant_i8).
+        // Permanent dequant_half is omitted when dense projections have native fused GEMM
+        // (Q8_0/IQ4_NL/Q6_K/NVF4 on mma cards with cols % 64 == 0) or run via INT8/slab prefill
+        // (MXFP8 & EXL3 use slabbed dequant_rows_h / direct dequant_i8).
+        const bool has_fused_gemm =
+            mma && (t.ne[0] % 64u) == 0u &&
+            (eff_type == GGML_Q8_0 || eff_type == GGML_IQ4_NL || eff_type == GGML_Q6_K ||
+             eff_type == GGML_NVFP4G || eff_type == 1018u);
         const bool needs_perm_dq =
-            (eff_type != GGML_Q8_0 && eff_type != GGML_IQ4_NL && eff_type != GGML_Q6_K &&
-             eff_type != GGML_NVFP4G && eff_type != 1018u) &&
+            !has_fused_gemm &&
             !(max_i8_w_bytes && (eff_type == GGML_X3 || eff_type == GGML_MXFP8));
         if (max_dequant_half_bytes && needs_perm_dq) {
             *max_dequant_half_bytes = std::max(*max_dequant_half_bytes, elems * 2u);
