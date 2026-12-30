@@ -689,7 +689,7 @@ struct IQ4_NL final : WeightFormat {
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         // The tensor-core kernels step 64 columns; the others need 128-column rows and get the same values as Q8_0 (block scale x
         // int8 table value), 1.9 times the size.
-        if (cols % 64 || (cols % 128 && !tqllm::has_mma_m16n8())) {
+        if (cols % tqllm::iq4nl_col_align(tqllm::has_mma_m16n8())) {
             if (cols % 32) throw std::runtime_error("IQ4_NL needs a multiple of 32 columns");
             static const int8_t kv[16] = {
 #include "kvalues_iq4nl.inc"

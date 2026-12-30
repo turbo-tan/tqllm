@@ -827,6 +827,21 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
         g_iq4_narrow.tensors["narrow_iq4"].ne = {64u, 16u};
         g_iq4_narrow.tensors["narrow_iq4"].bytes = 16u * 2u * 18u;
         CHECK(nemochonk_dense_vram_bytes(g_iq4_narrow, "narrow_iq4") == 16u * 2u * 36u);
+        // With tensor-core kernels 64-column multiples stay IQ4L: 256 x 8256 is 1,188,864 bytes on the card, not twice that (#716).
+        const auto iq4_bytes = [&](uint64_t cols, uint64_t rows, bool mma) {
+            auto & t = g_iq4_narrow.tensors["narrow_iq4"];
+            t.ne = {cols, rows};
+            t.bytes = rows * (cols / 32u) * 18u;
+            return nemochonk_dense_vram_bytes(g_iq4_narrow, "narrow_iq4", nullptr, nullptr, nullptr, nullptr, false,
+                                              NemoChonkDenseQuant::Off, false, mma);
+        };
+        CHECK(iq4_bytes(8256u, 256u, true) == 1188864u);
+        CHECK(iq4_bytes(8256u, 256u, false) == 2u * 1188864u);
+        // A split over cards of both kinds counts the larger size on every rank.
+        CHECK(nemochonk_split_mma({{0, 0, 0, 1}, {0, 0, 0, 1}}));
+        CHECK(!nemochonk_split_mma({{0, 0, 0, 1}, {0, 0, 0, 0}}));
+        CHECK(!nemochonk_split_mma({}));
+        CHECK(iq4_bytes(8224u, 256u, true) == 256u * 257u * 36u);  // 32 more than a multiple of 64: 8-bit rows on every card
 
         std::vector<int32_t> m_ids;
         m_ids.reserve(ids.size());

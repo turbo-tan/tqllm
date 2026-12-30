@@ -84,6 +84,16 @@ inline PackedExperts open_packed(const std::string & path) {
     return pe;
 }
 
+// A packed layer must hold the row layout this device's loader makes (`parts`: the piece sizes of one repack_expert). The layout
+// can depend on the card and the version that wrote the file, and a bank would read another one as wrong numbers without an error.
+inline void check_packed_layout(const PackedExperts & pe, int layer, const std::array<size_t, 6> & parts) {
+    const auto & have = pe.sizes.at(size_t(layer));
+    for (size_t k = 0; k < parts.size(); ++k)
+        packed_detail::need(have[k] == parts[k], "layer " + std::to_string(layer) + " was written for another card or version (piece " +
+                                                     std::to_string(k) + ": " + std::to_string(have[k]) + " bytes, this card needs " +
+                                                     std::to_string(parts[k]) + "); write the file again on this machine");
+}
+
 // Each projection's device format (what the grouped kernels see), from one expert's payload
 inline std::array<const WeightFormat *, 3> expert_device_formats(const std::array<ExpertPayload, 3> & payload, int hidden, int ff) {
     std::array<const WeightFormat *, 3> f{};
