@@ -17,6 +17,7 @@ class TpComm;
 // Runtime capability checks for load-time --dense-quant (shared by builtin_nemochonk.cpp and NemoChonkCuda).
 bool nemochonk_can_dense_requant();
 bool nemochonk_can_fp8_requant();
+bool nemochonk_can_nvfp4_requant();
 void nemochonk_require_dense_quant_caps(NemoChonkDenseQuant dq);
 
 std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfig cfg, uint32_t context,

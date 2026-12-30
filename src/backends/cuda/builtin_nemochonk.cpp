@@ -118,7 +118,8 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
                                          uint32_t(mxfp8_native), uint32_t(tqllm_cuda::nvfp4_mma_available()),
                                          uint32_t(nemochonk_can_dense_requant()),
                                          uint16_t(tqllm::has_mma_m16n8()),
-                                         uint16_t(nemochonk_can_fp8_requant())};
+                                         uint8_t(nemochonk_can_fp8_requant()),
+                                         uint8_t(nemochonk_can_nvfp4_requant())};
         std::vector<NemoChonkRankMemory> rank_mem(size_t(comm->world()));
         comm->ctl_all_gather(&my_mem, rank_mem.data(), sizeof my_mem);
         // Every rank must plan the same layer costs, and a layer can land on any of the cards.
@@ -132,7 +133,7 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
                     ? "NemoChonk: --dense-quant q8_0 requires Q8E dense requantization on every rank (use --dense-quant off)"
                     : dense_quant == NemoChonkDenseQuant::Fp8
                         ? "NemoChonk: --dense-quant fp8 requires MXFP8 dense requantization on every rank (use --dense-quant off or q8_0)"
-                        : "NemoChonk: --dense-quant nvfp4 requires MMA dense requantization on every rank (use --dense-quant off or q8_0)");
+                        : "NemoChonk: --dense-quant nvfp4 requires NVF4 dense requantization on every rank (use --dense-quant off or q8_0)");
         }
         nemochonk_require_dense_quant_caps(dense_quant);
         const NemoChonkVramPlan plan = plan_with(dense_quant, all_mma);
@@ -305,7 +306,9 @@ void register_nemochonk() {
                          const uint64_t avail_b = eff_cap_b > margin ? (eff_cap_b - margin) : 0u;
                          const bool vram_constrained = (avail_b > 0u) && (need_off > avail_b);
                          const NemoChonkDenseQuant dense_quant = nemochonk_resolve_dense_quant(
-                             o.dense_quant, mxfp8_native, nvfp4_native, vram_constrained, nemochonk_can_dense_requant());
+                             o.dense_quant, mxfp8_native && nemochonk_can_fp8_requant(),
+                             nvfp4_native && nemochonk_can_nvfp4_requant(), vram_constrained,
+                             nemochonk_can_dense_requant());
                          nemochonk_require_dense_quant_caps(dense_quant);
                          uint32_t start_c = c;
                          if (o.fit && o.fit_lossy && !o.exact_strict && eff_cap_b > 0 && eff_cap_b <= kNemoChonkLowVramContextThreshold) {

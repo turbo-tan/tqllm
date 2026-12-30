@@ -237,10 +237,7 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
         // Permanent dequant_half is omitted when dense projections have native fused GEMM
         // (Q8_0/IQ4_NL/Q6_K/NVF4 on mma cards with cols % 64 == 0) or run via INT8/slab prefill
         // (MXFP8 & EXL3 use slabbed dequant_rows_h / direct dequant_i8).
-        const bool has_fused_gemm =
-            mma && (cols % 64u) == 0u &&
-            (eff_type == GGML_Q8_0 || eff_type == GGML_IQ4_NL || eff_type == GGML_Q6_K ||
-             eff_type == GGML_NVFP4G || eff_type == 1018u);
+        const bool has_fused_gemm = nemochonk_dense_has_fused_gemm(eff_type, cols, mma);
         const bool needs_perm_dq =
             !has_fused_gemm &&
             !(max_i8_w_bytes && (eff_type == GGML_X3 || eff_type == GGML_MXFP8));
@@ -1386,7 +1383,7 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
             t.ne.size() != 2) {
             continue;
         }
-        if (t.type == GGML_NVFP4G || gguf_is_fitq2(t.type)) continue;  // native kernels, no dequant_half (as in nemochonk_dense_vram_bytes)
+        if (gguf_is_fitq2(t.type)) continue;  // native A8 kernels, no dequant_half (as in nemochonk_dense_vram_bytes)
         const uint64_t cols = t.ne[0], rows = t.ne[1];
         const uint64_t elems = cols * rows;
         uint32_t eff_type = t.type;
@@ -1403,10 +1400,7 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
             max_fp8_rows = std::max(max_fp8_rows, rows);
             continue;
         }
-        if (mma && (cols % 64u) == 0u &&
-            (eff_type == GGML_Q8_0 || eff_type == GGML_IQ4_NL || eff_type == GGML_Q6_K || eff_type == 1018u)) {
-            continue;
-        }
+        if (nemochonk_dense_has_fused_gemm(eff_type, cols, mma)) continue;
         any_quant_dense = true;
         max_dq_elems = std::max(max_dq_elems, elems);
     }
