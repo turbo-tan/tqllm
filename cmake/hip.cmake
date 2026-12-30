@@ -157,6 +157,7 @@ set(TQLLM_HIP_CU_SOURCES
   src/core/common_kernels.cu
   src/core/norm_rope.cu
   src/experts/moe_common.cu
+  src/formats/weight/gsq_activation.cu
   src/formats/weight/mxfp4_transpose.cu
   src/spec/gumbel_gpu.cu
   src/vision/vision.cu
@@ -169,14 +170,17 @@ set(TQLLM_HIP_CU_SOURCES
   src/models/deepseek/ds41/ds41_dspark_attn.cu
   src/models/deepseek/ds41/ds41_dspark_kernels.cu
 )
-set_source_files_properties(${TQLLM_HIP_CU_SOURCES} PROPERTIES LANGUAGE HIP)
-# Preserve explicit __fadd_rn/__fmul_rn separate rounding in FITQ 2.0 kernels (matching CUDA & cpu_fitq2 -ffp-contract=off).
+set_source_files_properties(${TQLLM_HIP_CU_SOURCES} src/models/qwen/qwen4exp/fn_loop_cuda.cu PROPERTIES LANGUAGE HIP)
+# Preserve explicit __fadd_rn/__fmul_rn separate rounding (matching CUDA & CPU dequant -ffp-contract=off).
 set_source_files_properties(
   ${TQ_HIP_SRC}/fitq2_act_hip.hip
   ${TQ_HIP_SRC}/fitq2_dense_plain8_hip.hip
   ${TQ_HIP_SRC}/fitq2_dense_lo_hip.hip
   ${TQ_HIP_SRC}/fitq2_dense_hi_hip.hip
   ${TQ_HIP_SRC}/fitq2_experts_hip.hip
+  ${TQ_HIP_SRC}/qwen4exp_hip.hip
+  ${TQ_HIP_SRC}/qwen4exp_embd_hip.hip
+  ${TQ_HIP_SRC}/dflash_hip.hip
   PROPERTIES COMPILE_OPTIONS "-ffp-contract=off"
 )
 
@@ -200,6 +204,10 @@ set(TQLLM_HIP_SOURCES
   src/experts/mixed_expert_cache_tier.cpp
   src/experts/host_tier_speeds.cpp
   src/experts/moe_cpu_pool.cpp
+  src/experts/expert_parallel.cpp
+  src/experts/expert_parallel_rules.cpp
+  src/spec/dflash2_drafter.cpp
+  src/spec/draft_tree.cpp
   src/spec/suffix_copy.cpp
   src/vision/vision.cpp
   src/vision/vision_ds41.cpp
@@ -255,6 +263,13 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/fitq2_dense_hi_hip.hip
   ${TQ_HIP_SRC}/fitq2_experts_hip.hip
   ${TQ_HIP_SRC}/moe_hip.hip
+  ${TQ_HIP_SRC}/attention_gen_hip.hip
+  ${TQ_HIP_SRC}/dflash_hip.hip
+  ${TQ_HIP_SRC}/qwen4exp_hip.hip
+  ${TQ_HIP_SRC}/qwen4exp_embd_hip.hip
+  ${TQ_HIP_SRC}/qwen4exp_attn_hip.hip
+  ${TQ_HIP_SRC}/qwen4exp_gemv_hip.hip
+  ${TQ_HIP_SRC}/qwen4exp_gdn_hip.hip
   ${TQ_HIP_SRC}/nemochonk_attn_hip.hip
   ${TQ_HIP_SRC}/ds41_idx_hip.hip
   ${TQ_HIP_SRC}/ds41_attn_mqa_hip.hip
@@ -284,8 +299,31 @@ if(_tq_hip_attr_flag_rc EQUAL 0)
   target_compile_options(tqllm PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -attributor-max-potential-values-iterations=0>")
 endif()
 
+# Flash-Next / Qwen4 engine objects (compiled once, linked directly into tqserve and FlashNext tests so
+# tqserve_flashnext.cpp static engine registration runs before builtin_hip.cpp's fallback).
+add_library(tqllm-flashnext OBJECT
+  src/models/qwen/qwen4exp/fn_layer_forward.cpp
+  src/models/qwen/qwen4exp/fn_prefill.cpp
+  src/models/qwen/qwen4exp/fn_step.cpp
+  src/models/qwen/qwen4exp/fn_step_multi.cpp
+  src/models/qwen/qwen4exp/fn_mtp.cpp
+  src/models/qwen/qwen4exp/fn_loop.cpp
+  src/models/qwen/qwen4exp/fn_loop_cuda.cu
+  src/models/qwen/qwen4exp/fn_engine_load.cpp
+  src/models/qwen/qwen4exp/fn_engine_prefill.cpp
+  src/models/qwen/qwen4exp/fn_engine_decode.cpp
+  src/models/qwen/qwen4exp/fn_state_io.cpp
+  src/models/qwen/qwen4exp/tqserve_flashnext.cpp
+)
+set_target_properties(tqllm-flashnext PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(tqllm-flashnext BEFORE PRIVATE ${TQ_HIP_SHIM})
+target_include_directories(tqllm-flashnext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(tqllm-flashnext PRIVATE -Wall -Wextra)
+target_link_libraries(tqllm-flashnext PRIVATE tqllm)
+set(TQLLM_FLASHNEXT_SERVE $<TARGET_OBJECTS:tqllm-flashnext>)
+
 # OpenAI-compatible server over the HIP backend (CUDA-only parts in tools/tqserve.cpp stay under TQLLM_WITH_CUDA).
-add_executable(tqserve tools/tqserve.cpp)
+add_executable(tqserve tools/tqserve.cpp ${TQLLM_FLASHNEXT_SERVE})
 target_include_directories(tqserve BEFORE PRIVATE ${TQ_HIP_SHIM})
 target_include_directories(tqserve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tools
                            ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -381,6 +419,12 @@ if(BUILD_TESTING)
   target_link_libraries(test-kv-qsa-hip PRIVATE tqllm)
   add_test(NAME kv-qsa-hip COMMAND test-kv-qsa-hip)
 
+  add_executable(test-flashnext-hip tests/flashnext_hip.cpp ${TQLLM_FLASHNEXT_SERVE})
+  target_include_directories(test-flashnext-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_include_directories(test-flashnext-hip PRIVATE ${TQ_HIP_SRC} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test-flashnext-hip PRIVATE tqllm)
+  add_test(NAME flashnext-hip COMMAND test-flashnext-hip)
+
   foreach(_vis IN ITEMS workspace ds41 nemochonk muse hip)
     add_executable(test-vision-${_vis} tests/vision_${_vis}.cpp)
     target_include_directories(test-vision-${_vis} BEFORE PRIVATE ${TQ_HIP_SHIM})
@@ -409,7 +453,7 @@ if(BUILD_TESTING)
 
   list(APPEND TQLLM_BACKEND_GPU_TESTS
     kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device nemochonk-hip q8-hip mxfp8-hip nvfp4-hip
-    kquant-hip fitq2-hip ds41-hip kv-qsa-hip
+    kquant-hip fitq2-hip ds41-hip kv-qsa-hip flashnext-hip
     scheduler-vision-encode-failure scheduler-vision-embeddings-failure direct-vision-encode-failure
     direct-stream-vision-encode-failure direct-vision-attachment-failure direct-stream-vision-attachment-failure
     scheduler-vision-cache scheduler-vision-release)

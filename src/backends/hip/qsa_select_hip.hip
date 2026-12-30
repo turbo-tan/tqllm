@@ -362,7 +362,7 @@ __global__ void __launch_bounds__(256) qsa_query_norm_rope_dpos_k(
 
 __global__ void __launch_bounds__(256) expand_selection_batch(
     const uint64_t * sorted, int32_t * positions, uint8_t * valid,
-    int width, int sorted_stride, QsaPosSrc pos_src, int ratio,
+    int width, int sorted_stride, int max_blocks, QsaPosSrc pos_src, int ratio,
     const int * d_dep = nullptr, const int * d_par = nullptr
 ) {
     const int i = int(blockIdx.x * blockDim.x + threadIdx.x), t = int(blockIdx.y);
@@ -376,13 +376,17 @@ __global__ void __launch_bounds__(256) expand_selection_batch(
     if (i >= width) return;
     const int pos0 = pos_src.get();
     const int query_position = pos0 + (d_dep ? d_dep[t] : t);
-    const int complete = (query_position + 1) / ratio, tail = (query_position + 1) % ratio;
+    const int qlen = max(0, query_position + 1);
+    const int full_complete = qlen / ratio;
+    const int tail = qlen % ratio;
+    const int max_sorted = sorted_stride > 0 ? min(max_blocks, sorted_stride) : max_blocks;
+    const int complete = min(full_complete, max(0, max_sorted));
     auto map_pos = [&](int lp) { return (!d_par || lp < pos0) ? lp : (pos0 + path[lp - pos0]); };
     sorted += int64_t(t) * sorted_stride;
     positions += int64_t(t) * width;
     valid += int64_t(t) * width;
     if (i < tail) {
-        positions[i] = map_pos(complete * ratio + i);
+        positions[i] = map_pos(full_complete * ratio + i);
         valid[i] = 1;
         return;
     }
@@ -1108,7 +1112,7 @@ int QsaSelector::select(const float * block_scores, int cells, int query_positio
         radix_sort_u64_desc(keys_, sorted_, 1, complete, temp_, temp_bytes_, stream);
     }
     expand_selection_batch<<<dim3(unsigned((width + 255) / 256), 1u), 256, 0, stream>>>(
-        sorted_, positions, valid, width, 0, QsaPosSrc{query_position, nullptr}, ratio_);
+        sorted_, positions, valid, width, 0, complete, QsaPosSrc{query_position, nullptr}, ratio_);
     check_launch("expand_selection");
     return width;
 }
@@ -1309,30 +1313,33 @@ QsaDeviceSelection QsaIndexer::select_batch(const float * raw_queries, const flo
         radix_sort_u64_desc(scratch.keys, scratch.sorted, tokens, blocks, scratch.temp, scratch.temp_bytes, stream);
     }
     expand_selection_batch<<<dim3(unsigned((width + 255) / 256), unsigned(tokens)), 256, 0, stream>>>(
-        scratch.sorted, scratch.positions, scratch.valid, width, stride, QsaPosSrc{first_position, nullptr}, ratio_);
+        scratch.sorted, scratch.positions, scratch.valid, width, stride, blocks, QsaPosSrc{first_position, nullptr}, ratio_);
     check_launch("expand_selection_batch");
     return {scratch.positions, scratch.valid, width};
 }
 
 namespace {
 QsaDeviceSelection select_batch_dpos_impl(
-    const QsaRawKeyCache & keys, int ratio, int heads, int dim, int rotary, float theta, float epsilon,
+    const QsaRawKeyCache & keys, int max_cells, int ratio, int heads, int dim, int rotary, float theta, float epsilon,
     const float * raw_queries, const float * query_norm, const float * raw_keys_saved,
     const int * d_pos, const int * d_dep, const int * d_par, const float * key_norm,
     int max_pos, int tokens, QsaBatchScratch & scratch, cudaStream_t stream
 ) {
     const bool tree = d_par != nullptr;
-    const int64_t max_blocks64 = (max_pos >= 0 && tokens > 0) ? ((int64_t(max_pos) + tokens) / ratio) : -1;
+    const int64_t want_blocks64 = (max_pos >= 0 && tokens > 0) ? ((int64_t(max_pos) + tokens) / ratio) : -1;
+    const int64_t key_blocks64 = (max_cells > 0 && ratio > 0) ? (int64_t(max_cells) / ratio) : 0;
+    const int blocks = (want_blocks64 > 0 && scratch.max_blocks > 0 && key_blocks64 > 0)
+                           ? int(std::min<int64_t>({int64_t(scratch.max_blocks), key_blocks64, want_blocks64}))
+                           : 0;
     const int width = scratch.width_cap;
     const int need_cap = (width - 1) / ratio + 1;
     if (!raw_queries || !query_norm || !d_pos || max_pos < 0 || tokens <= 0 || tokens > scratch.max_queries ||
         (tree && (!raw_keys_saved || !d_dep || !key_norm || tokens > 16)) ||
-        !scratch.lean || heads != 4 || dim != 128 || max_blocks64 <= 0 ||
-        max_blocks64 > scratch.max_blocks || need_cap > scratch.topk_stride || need_cap > kTopkWide) {
+        !scratch.lean || heads != 4 || dim != 128 || blocks <= 0 ||
+        need_cap > scratch.topk_stride || need_cap > kTopkWide) {
         throw std::invalid_argument(tree ? "QSA indexer tree dpos: invalid query batch"
                                          : "QSA indexer dpos: invalid query batch");
     }
-    const int blocks = int(max_blocks64);
     const float2 * tab = fn_rope_positions(int64_t(max_pos) + tokens, rotary, theta, stream);
     if (!tab) {
         throw std::runtime_error(tree ? "QSA indexer tree dpos: RoPE table unavailable inside capture"
@@ -1360,7 +1367,7 @@ QsaDeviceSelection select_batch_dpos_impl(
     launch_topk_bits(bits, scratch.sorted, blocks, tokens, QsaPosSrc{0, d_pos}, ratio, need_cap, stream,
                      d_dep, scratch.topk_part);
     expand_selection_batch<<<dim3(unsigned((width + 255) / 256), unsigned(tokens)), 256, 0, stream>>>(
-        scratch.sorted, scratch.positions, scratch.valid, width, scratch.topk_stride, QsaPosSrc{0, d_pos},
+        scratch.sorted, scratch.positions, scratch.valid, width, scratch.topk_stride, blocks, QsaPosSrc{0, d_pos},
         ratio, d_dep, d_par);
     check_launch("expand_selection_batch");
     return {scratch.positions, scratch.valid, width};
@@ -1369,7 +1376,7 @@ QsaDeviceSelection select_batch_dpos_impl(
 
 QsaDeviceSelection QsaIndexer::select_batch_dpos(const float * raw_queries, const float * query_norm, const int * d_pos,
                                                  int max_pos, int tokens, QsaBatchScratch & scratch, cudaStream_t stream) {
-    return select_batch_dpos_impl(keys_, ratio_, heads_, dim_, rotary_, theta_, epsilon_,
+    return select_batch_dpos_impl(keys_, max_cells_, ratio_, heads_, dim_, rotary_, theta_, epsilon_,
                                   raw_queries, query_norm, nullptr, d_pos, nullptr, nullptr, nullptr,
                                   max_pos, tokens, scratch, stream);
 }
@@ -1380,7 +1387,7 @@ QsaDeviceSelection QsaIndexer::select_batch_tree_dpos(const float * raw_queries,
                                                       int max_pos, int tokens, QsaBatchScratch & scratch,
                                                       cudaStream_t stream) {
     if (!d_par) throw std::invalid_argument("QSA indexer tree dpos: missing d_par");
-    return select_batch_dpos_impl(keys_, ratio_, heads_, dim_, rotary_, theta_, epsilon_,
+    return select_batch_dpos_impl(keys_, max_cells_, ratio_, heads_, dim_, rotary_, theta_, epsilon_,
                                   raw_queries, query_norm, raw_keys_saved, d_pos, d_dep, d_par, key_norm,
                                   max_pos, tokens, scratch, stream);
 }
