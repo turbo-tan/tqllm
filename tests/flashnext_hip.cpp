@@ -17,11 +17,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <random>
 #include <thread>
 #include <vector>
@@ -706,8 +708,112 @@ void test_gdn() {
     std::vector<float> ref_n4(path_o.begin() + 2 * VH * D, path_o.begin() + 3 * VH * D);
     check(max_abs_diff(got_n4, ref_n4) < 1e-4f, "fn_gdn_tree branch parity");
 
+    // Multi-thread fn_gdn_release_workspaces() isolation: thread 1 releasing its prefill workspace
+    // must free only its own caller slot and leave thread 2's prefill buffer live and intact.
+    {
+        const int chunks = (N + 15) / 16;
+        const size_t per = size_t(VH) * size_t(chunks);
+        const size_t wbuf_floats = per * 16u * size_t(D) * 2u + per * 256u + per * 16u;
+        const size_t wbuf_bytes = wbuf_floats * sizeof(float);
+
+        int dev = 0;
+        ck(cudaGetDevice(&dev), "gdn release-iso getDevice");
+        auto qkv2 = rand_vec(N * qkv_c, 531, 0.4f);
+        auto alpha2 = rand_vec(N * VH, 532, 0.5f);
+        auto beta2 = rand_vec(N * VH, 533, 0.5f);
+        auto state2 = rand_vec(VH * D * D, 534, 0.1f);
+        std::vector<float> ref_out2, ref_next2;
+        cpu_gdn(qkv2, alpha2, beta2, neg_a, bias, state2, N, true, ref_out2, ref_next2);
+        DevBuf<float> d_qkv2(qkv2.size()), d_a2(alpha2.size()), d_b2(beta2.size()), d_st2(state2.size());
+        DevBuf<float> d_nx2(state2.size()), d_out2(ref_out2.size());
+        d_qkv2.upload(qkv2); d_a2.upload(alpha2); d_b2.upload(beta2); d_st2.upload(state2);
+
+        tqllm_cuda::fn_gdn_set_kh(0);  // force WY path so both threads allocate prefill wbuf
+        tqllm_cuda::fn_gdn(d_qkv.p, d_a.p, d_b.p, d_na.p, d_bi.p, d_st.p, d_nx.p, d_out.p,
+                           KH, VH, D, N, 1e-6f, nullptr, false, true);
+        ck(cudaStreamSynchronize(cudaStreamPerThread), "gdn t1 wy prep sync");
+        const size_t bytes_t1 = tqllm_cuda::fn_gdn_workspace_bytes();
+
+        std::mutex iso_mu;
+        std::condition_variable iso_cv;
+        bool t2_launched = false;
+        bool t1_released = false;
+        bool t2_ok = false;
+        size_t bytes_after_t2_second = 0;
+
+        std::thread t2([&]() {
+            bool launched_ok = false;
+            try {
+                if (cudaSetDevice(dev) == cudaSuccess) {
+                    tqllm_cuda::fn_gdn(d_qkv2.p, d_a2.p, d_b2.p, d_na.p, d_bi.p, d_st2.p, d_nx2.p, d_out2.p,
+                                       KH, VH, D, N, 1e-6f, nullptr, false, true);
+                    launched_ok = true;
+                }
+            } catch (...) {
+                launched_ok = false;
+            }
+            {
+                std::lock_guard<std::mutex> lk(iso_mu);
+                t2_launched = true;
+            }
+            iso_cv.notify_one();
+            {
+                std::unique_lock<std::mutex> lk(iso_mu);
+                iso_cv.wait(lk, [&]() { return t1_released; });
+            }
+            if (!launched_ok) return;
+            try {
+                if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) return;
+                if (max_abs_diff(d_out2.download(), ref_out2) >= 3e-4f ||
+                    max_abs_diff(d_nx2.download(), ref_next2) >= 3e-4f) return;
+                if (cudaMemsetAsync(d_out2.p, 0, d_out2.n * sizeof(float), cudaStreamPerThread) != cudaSuccess ||
+                    cudaMemsetAsync(d_nx2.p, 0, d_nx2.n * sizeof(float), cudaStreamPerThread) != cudaSuccess) return;
+                tqllm_cuda::fn_gdn(d_qkv2.p, d_a2.p, d_b2.p, d_na.p, d_bi.p, d_st2.p, d_nx2.p, d_out2.p,
+                                   KH, VH, D, N, 1e-6f, nullptr, false, true);
+                if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) return;
+                bytes_after_t2_second = tqllm_cuda::fn_gdn_workspace_bytes();
+                if (max_abs_diff(d_out2.download(), ref_out2) >= 3e-4f ||
+                    max_abs_diff(d_nx2.download(), ref_next2) >= 3e-4f) return;
+                tqllm_cuda::fn_gdn_release_workspaces();
+                t2_ok = true;
+            } catch (...) {
+                t2_ok = false;
+            }
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(iso_mu);
+            iso_cv.wait(lk, [&]() { return t2_launched; });
+        }
+        const size_t bytes_both = tqllm_cuda::fn_gdn_workspace_bytes();
+
+        // Thread 1 releases only its own caller slot; thread 2's buffer must remain live.
+        tqllm_cuda::fn_gdn_release_workspaces();
+        const size_t bytes_after_t1 = tqllm_cuda::fn_gdn_workspace_bytes();
+
+        // Poison an equal-sized allocation on thread 1 to catch any premature free of thread 2's wbuf.
+        DevBuf<float> d_poison(wbuf_floats);
+        ck(cudaMemsetAsync(d_poison.p, 0x7F, wbuf_bytes, cudaStreamPerThread), "gdn poison memset");
+        ck(cudaStreamSynchronize(cudaStreamPerThread), "gdn poison sync");
+
+        {
+            std::lock_guard<std::mutex> lk(iso_mu);
+            t1_released = true;
+        }
+        iso_cv.notify_one();
+        t2.join();
+        tqllm_cuda::fn_gdn_set_kh(1);
+
+        check(bytes_both >= bytes_t1 + wbuf_bytes, "gdn t2 allocated its own prefill wbuf");
+        check(bytes_after_t1 + wbuf_bytes == bytes_both, "gdn t1 release frees only t1 wbuf");
+        check(t2_ok, "gdn t2 WY launches stayed valid across t1 release");
+        check(bytes_after_t2_second == bytes_after_t1, "gdn t2 reused its still-live wbuf without reallocation");
+        const size_t bytes_after_t2 = tqllm_cuda::fn_gdn_workspace_bytes();
+        check(bytes_after_t2 + wbuf_bytes == bytes_after_t1, "gdn t2 release frees t2 wbuf");
+    }
+
     tqllm_cuda::fn_gdn_release_workspaces();
-    std::printf("ok: gdn (N=%d kh_err=%.4g, wy_err=%.4g, multi_bitexact=ok, fused=ok, streams=ok, tree=ok)\n",
+    std::printf("ok: gdn (N=%d kh_err=%.4g, wy_err=%.4g, multi_bitexact=ok, fused=ok, streams=ok, tree=ok, release_iso=ok)\n",
                 N, kh_oerr, wy_oerr);
 }
 

@@ -819,18 +819,54 @@ struct GdnWsPool {
         return floats * sizeof(float);
     }
 
-    void release_prefill() {
-        std::lock_guard<std::mutex> lk(mu);
-        (void) cudaDeviceSynchronize();
-        for (auto & [k, sl] : slots) {
-            for (GdnBuf * b : {&sl.work, &sl.wbuf}) {
-                if (!b->p) continue;
-                if (b->captured) pinned.push_back({b->p, b->cap});
-                else (void) cudaFree(b->p);
-                b->p = nullptr;
-                b->cap = 0;
-                b->captured = false;
+    void release_prefill(int dev) {
+        if (is_capturing(nullptr)) return;
+        const Key caller = key_of(dev, nullptr);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            const auto it = slots.find(caller);
+            if (it == slots.end()) return;
+            const bool need_sync = (it->second.work.p && !it->second.work.captured) ||
+                                   (it->second.wbuf.p && !it->second.wbuf.captured);
+            if (!need_sync) {
+                for (GdnBuf * b : {&it->second.work, &it->second.wbuf}) {
+                    if (!b->p) continue;
+                    pinned.push_back({b->p, b->cap});
+                    b->p = nullptr;
+                    b->cap = 0;
+                    b->captured = false;
+                }
+                if (!it->second.decode_work.p && !it->second.work.p && !it->second.wbuf.p) slots.erase(it);
+                return;
             }
+        }
+        {
+            tqllm_hip_shim::ScopedRelaxedCapture relaxed;
+            if (cudaStreamSynchronize(caller.stream) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return;
+            }
+        }
+        float * to_free[2] = {nullptr, nullptr};
+        int n_free = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            const auto it = slots.find(caller);
+            if (it != slots.end()) {
+                for (GdnBuf * b : {&it->second.work, &it->second.wbuf}) {
+                    if (!b->p) continue;
+                    if (b->captured) pinned.push_back({b->p, b->cap});
+                    else to_free[n_free++] = b->p;
+                    b->p = nullptr;
+                    b->cap = 0;
+                    b->captured = false;
+                }
+                if (!it->second.decode_work.p && !it->second.work.p && !it->second.wbuf.p) slots.erase(it);
+            }
+        }
+        if (n_free > 0) {
+            tqllm_hip_shim::ScopedRelaxedCapture relaxed;
+            for (int i = 0; i < n_free; ++i) (void) cudaFree(to_free[i]);
         }
     }
 };
@@ -868,7 +904,14 @@ bool gdn_device_integrated(int dev) {
 
 size_t fn_gdn_workspace_bytes() { return gdn_ws_pool().total_bytes(); }
 
-void fn_gdn_release_workspaces() { gdn_ws_pool().release_prefill(); }
+void fn_gdn_release_workspaces() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    gdn_ws_pool().release_prefill(dev);
+}
 
 void fn_gdn_set_kh(int on) { g_gdn_kh.store(on, std::memory_order_relaxed); }
 
