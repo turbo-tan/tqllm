@@ -445,9 +445,9 @@ void dequantize_host(uint32_t type, const void * src, float * dst, int64_t n) {
             for (int64_t b = 0; b < n / 128; ++b) {
                 const uint8_t * blk = s + b * 76; float g; std::memcpy(&g, blk, 4);
                 for (int grp = 0; grp < 8; ++grp) {
-                    const float d = e4m3_to_float(blk[4 + grp]) * g;
+                    const float sc = e4m3_to_float(blk[4 + grp]);
                     for (int i = 0; i < 8; ++i) { const uint8_t q = blk[12 + grp * 8 + i]; float * o = dst + b * 128 + grp * 16 + 2 * i;
-                                                  o[0] = e2m1[q & 15] * d; o[1] = e2m1[q >> 4] * d; }
+                                                  o[0] = (e2m1[q & 15] * sc) * g; o[1] = (e2m1[q >> 4] * sc) * g; }
                 }
             }
             return;

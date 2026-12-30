@@ -134,6 +134,27 @@ inline void dot16_nib_scalar(const uint8_t * wb, const int8_t * lut, const float
     }
 }
 
+// Full-precision fallback for NVFP4G rows whose unscaled FP32 dot overflows or risks subnormal loss.
+float nvfp4g_dot_f64(const uint8_t * rw, const uint8_t * ra, int cols, const float * x, float gscale) {
+    const int ng = cols / 16;
+    double acc = 0.0;
+    for (int g = 0; g < ng; ++g) {
+        const uint8_t * wb = rw + int64_t(g) * 8;
+        double sub = 0.0;
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t v = wb[j];
+            sub += double(kNvfp4Codes2x[v & 0x0Fu]) * double(x[g * 16 + 2 * j]);
+            sub += double(kNvfp4Codes2x[v >> 4]) * double(x[g * 16 + 2 * j + 1]);
+        }
+        acc += double(kE4M3HalfLut[ra[g]]) * sub;
+    }
+    return float(acc * double(gscale));
+}
+
+inline bool nvfp4g_needs_f64(float raw_acc, float gscale) {
+    return !std::isfinite(raw_acc) || (std::fabs(raw_acc) < 1e-34f && std::fabs(gscale) > 1.0f);
+}
+
 // Process rows [r0, r1) for chunk of m_chunk tokens (stack-sized accumulators).
 constexpr int kScalarChunk = 8;
 
@@ -406,10 +427,16 @@ void scalar_chunk(uint32_t type, const uint8_t * W, const uint8_t * aux, int col
                 const int ng = cols / 16;
                 const float gscale = rd_f32(ra + ng);
                 for (int g = 0; g < ng; ++g) {
-                    const float d = gscale * kE4M3HalfLut[ra[g]];
+                    const float d = kE4M3HalfLut[ra[g]];
                     float sub[kScalarChunk] = {};
                     dot16_nib_scalar(rw + int64_t(g) * 8, kNvfp4Codes2x, x, m, g * 16, sub);
                     for (int t = 0; t < m; ++t) acc[t] += d * sub[t];
+                }
+                for (int t = 0; t < m; ++t) {
+                    if (nvfp4g_needs_f64(acc[t], gscale)) [[unlikely]]
+                        acc[t] = nvfp4g_dot_f64(rw, ra, cols, x[t], gscale);
+                    else
+                        acc[t] *= gscale;
                 }
                 break;
             }
@@ -464,12 +491,18 @@ void nvfp4g_avx2(const uint8_t * W, const uint8_t * aux, int cols,
             __m256 sub[N];
             for (int t = 0; t < N; ++t) sub[t] = _mm256_setzero_ps();
             dot16_i8vec_avx2<N>(w0, x, g * 16, sub);
-            flush_sub<N>(acc, sub, gscale * kE4M3HalfLut[ra[g]]);
+            flush_sub<N>(acc, sub, kE4M3HalfLut[ra[g]]);
             for (int t = 0; t < N; ++t) sub[t] = _mm256_setzero_ps();
             dot16_i8vec_avx2<N>(w1, x, (g + 1) * 16, sub);
-            flush_sub<N>(acc, sub, gscale * kE4M3HalfLut[ra[g + 1]]);
+            flush_sub<N>(acc, sub, kE4M3HalfLut[ra[g + 1]]);
         }
-        for (int t = 0; t < N; ++t) y[t][r - r0] = hsum256_ps(acc[t]);
+        for (int t = 0; t < N; ++t) {
+            const float raw = hsum256_ps(acc[t]);
+            if (nvfp4g_needs_f64(raw, gscale)) [[unlikely]]
+                y[t][r - r0] = nvfp4g_dot_f64(rw, ra, cols, x[t], gscale);
+            else
+                y[t][r - r0] = raw * gscale;
+        }
     }
 }
 #endif

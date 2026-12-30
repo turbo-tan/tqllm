@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -220,30 +221,6 @@ void make_raw_and_bank(uint32_t ty, int rows, int cols, std::mt19937 & rng,
     }
 }
 
-void dequant_nvfp4g_row(const uint8_t * raw_row, int cols, float * out) {
-    static const float kE2M1[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
-                                    0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
-    auto e4m3 = [](uint8_t b) {
-        const int sg = b >> 7, e = (b >> 3) & 15, m = b & 7;
-        const float v = e == 0 ? (float(m) / 8.f) * std::ldexp(1.f, -6) : (1.f + float(m) / 8.f) * std::ldexp(1.f, e - 7);
-        return sg ? -v : v;
-    };
-    const int nb = cols / 128;
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t * blk = raw_row + size_t(b) * 76u;
-        float gs = 0.f;
-        std::memcpy(&gs, blk, 4);
-        for (int g = 0; g < 8; ++g) {
-            const float d = gs * e4m3(blk[4 + g]);
-            const uint8_t * wb = blk + 12 + g * 8;
-            for (int j = 0; j < 8; ++j) {
-                out[b * 128 + g * 16 + 2 * j] = d * kE2M1[wb[j] & 0xFu];
-                out[b * 128 + g * 16 + 2 * j + 1] = d * kE2M1[wb[j] >> 4];
-            }
-        }
-    }
-}
-
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -280,15 +257,12 @@ int main(int argc, char ** argv) {
         for (int t = 0; t < kMaxM; ++t)
             for (float & v : xs[size_t(t)]) v = nd(rng);
 
-        // Reference FP32 dot product via dequantize_host / dequant_nvfp4g_row.
+        // Reference FP32 dot product via dequantize_host.
         std::vector<std::vector<double>> exact(kMaxM, std::vector<double>(size_t(r1 - r0), 0.0));
         std::vector<float> wrow(static_cast<size_t>(cols), 0.f);
         const size_t raw_row_b = raw.size() / size_t(rows);
         for (int r = r0; r < r1; ++r) {
-            if (ty == tqllm::GGML_NVFP4G)
-                dequant_nvfp4g_row(raw.data() + size_t(r) * raw_row_b, cols, wrow.data());
-            else
-                tqllm::dequantize_host(ty, raw.data() + size_t(r) * raw_row_b, wrow.data(), cols);
+            tqllm::dequantize_host(ty, raw.data() + size_t(r) * raw_row_b, wrow.data(), cols);
             for (int t = 0; t < kMaxM; ++t) {
                 double s = 0.0;
                 for (int c = 0; c < cols; ++c) s += double(wrow[size_t(c)]) * double(xs[size_t(t)][size_t(c)]);
@@ -466,6 +440,153 @@ int main(int argc, char ** argv) {
             threw = true;
         }
         check(threw, "null aux throws invalid_argument");
+    }
+
+    // Extreme NVFP4G global-scale regression (late gscale + FP64 exponent-risk fallback avoids 0 * Inf = NaN,
+    // intermediate overflow/underflow, and preserves real NaNs across scalar, AVX2 m=1/3/6, and dequantize_host).
+    {
+        constexpr int kCols = 128;
+        constexpr int kRows = 7;
+        const int64_t rb = tqllm::cpu::iq_bank_row_bytes(tqllm::GGML_NVFP4G, kCols);
+        const int64_t ab = tqllm::cpu::iq_bank_aux_row_bytes(tqllm::GGML_NVFP4G, kCols);
+        std::vector<uint8_t> W(size_t(kRows * rb), 0u), aux(size_t(kRows * ab), 0u);
+        const float huge_g = std::ldexp(1.0f, 127);
+        const float tiny_g = std::ldexp(1.0f, -142);
+        const float small_g = std::ldexp(1.0f, -100);
+        const float zero_g = 0.0f;
+
+        // Row 0: huge gscale * E4M3(0x48 = 4.0) overflows FP32 if premultiplied, all weights 0.
+        std::memset(aux.data() + 0 * ab, 0x48, 8u);
+        std::memcpy(aux.data() + 0 * ab + 8, &huge_g, 4u);
+
+        // Row 1: huge gscale * E4M3(0x48 = 4.0), col 0 = 0.5 (nibble 1), rest 0.
+        std::memset(aux.data() + 1 * ab, 0x48, 8u);
+        std::memcpy(aux.data() + 1 * ab + 8, &huge_g, 4u);
+        W[size_t(1 * rb)] = 0x01u;
+
+        // Row 2: tiny gscale * E4M3(0x01 = 2^-9) in odd group 1, high nibble at col 17 = 2.0 (nibble 4).
+        aux[size_t(2 * ab + 1)] = 0x01u;
+        std::memcpy(aux.data() + 2 * ab + 8, &tiny_g, 4u);
+        W[size_t(2 * rb + 8)] = 0x40u;
+
+        // Row 3: multi-group cancellation (+0.5 in group 0, -0.5 in group 1) with huge gscale.
+        aux[size_t(3 * ab + 0)] = 0x48u;
+        aux[size_t(3 * ab + 1)] = 0x48u;
+        std::memcpy(aux.data() + 3 * ab + 8, &huge_g, 4u);
+        W[size_t(3 * rb + 0)] = 0x01u;  // col 0 = +0.5
+        W[size_t(3 * rb + 8)] = 0x09u;  // col 16 = -0.5
+
+        // Row 4: small gscale = 2^-100, E4M3(0x48 = 4.0), col 0 = 1.0 (nibble 2); huge x = 2^126 -> 2^28 (not Inf).
+        aux[size_t(4 * ab)] = 0x48u;
+        std::memcpy(aux.data() + 4 * ab + 8, &small_g, 4u);
+        W[size_t(4 * rb)] = 0x02u;
+
+        // Row 5: zero gscale = 0.0, E4M3(0x48 = 4.0), col 0 = 1.0; huge x = 2^126 -> 0 (not NaN), NaN x -> NaN.
+        aux[size_t(5 * ab)] = 0x48u;
+        std::memcpy(aux.data() + 5 * ab + 8, &zero_g, 4u);
+        W[size_t(5 * rb)] = 0x02u;
+
+        // Row 6: huge gscale = 2^127, E4M3(0x01 = 2^-9), col 0 = 1.0; tiny x = 2^-142 -> 2^-24 (not 0).
+        aux[size_t(6 * ab)] = 0x01u;
+        std::memcpy(aux.data() + 6 * ab + 8, &huge_g, 4u);
+        W[size_t(6 * rb)] = 0x02u;
+
+        std::vector<float> x_zero(kCols, 0.0f);
+        std::vector<float> x_small(kCols, 0.0f);
+        x_small[0] = std::ldexp(1.0f, -10);
+        x_small[16] = std::ldexp(1.0f, -10);
+        std::vector<float> x_large(kCols, 0.0f);
+        x_large[17] = std::ldexp(1.0f, 100);
+        std::vector<float> x_huge(kCols, 0.0f);
+        x_huge[0] = std::ldexp(1.0f, 126);
+        std::vector<float> x_tiny(kCols, 0.0f);
+        x_tiny[0] = std::ldexp(1.0f, -142);
+        std::vector<float> x_nan(kCols, 0.0f);
+        x_nan[0] = std::numeric_limits<float>::quiet_NaN();
+        const float * xp[6] = {x_zero.data(), x_small.data(), x_large.data(), x_huge.data(), x_tiny.data(), x_nan.data()};
+
+        auto check_tok = [&](int tok, const float * y) {
+            if (tok == 0) {
+                check(std::isfinite(y[0]) && y[0] == 0.0f, "NVFP4G huge gscale zero weights + zero x -> 0");
+                check(std::isfinite(y[1]) && y[1] == 0.0f, "NVFP4G huge gscale nonzero weight + zero x -> 0 (not NaN)");
+                check(std::isfinite(y[2]) && y[2] == 0.0f, "NVFP4G tiny gscale zero x -> 0");
+            } else if (tok == 1) {
+                check(std::isfinite(y[0]) && y[0] == 0.0f, "NVFP4G huge gscale zero weights + nonzero x -> 0 (not NaN)");
+                check(std::isfinite(y[1]) && y[1] == std::ldexp(1.0f, 118),
+                      "NVFP4G huge gscale * small x avoids intermediate +Inf overflow");
+                check(std::isfinite(y[3]) && y[3] == 0.0f, "NVFP4G huge gscale cancelling groups -> exact 0");
+            } else if (tok == 2) {
+                check(std::isfinite(y[2]) && y[2] == std::ldexp(1.0f, -50),
+                      "NVFP4G tiny gscale odd group high nibble avoids premature underflow");
+            } else if (tok == 3) {
+                check(std::isfinite(y[4]) && y[4] == std::ldexp(1.0f, 28),
+                      "NVFP4G small gscale * huge x avoids unscaled FP32 overflow");
+                check(std::isfinite(y[5]) && y[5] == 0.0f,
+                      "NVFP4G zero gscale * huge x -> 0 (not Inf * 0 = NaN)");
+            } else if (tok == 4) {
+                check(std::isfinite(y[6]) && y[6] == std::ldexp(1.0f, -24),
+                      "NVFP4G huge gscale * tiny x avoids unscaled FP32 underflow");
+            } else if (tok == 5) {
+                check(std::isnan(y[5]), "NVFP4G zero gscale preserves real NaN activation");
+            }
+        };
+
+        auto verify_extreme = [&](auto matmul_fn) {
+            // m = 1 across every extreme token vector.
+            for (int t = 0; t < 6; ++t) {
+                std::vector<float> y(kRows, std::numeric_limits<float>::quiet_NaN());
+                float * yp1[1] = {y.data()};
+                matmul_fn(tqllm::GGML_NVFP4G, W.data(), aux.data(), kCols, &xp[t], 1, 0, kRows, yp1);
+                check_tok(t, y.data());
+            }
+            // m = 3 and m = 6 batched dispatches (with fresh NaN sentinels before each call).
+            for (int m : {3, 6}) {
+                std::vector<std::vector<float>> ys(size_t(m), std::vector<float>(kRows, std::numeric_limits<float>::quiet_NaN()));
+                std::vector<float *> yp(size_t(m), nullptr);
+                for (int t = 0; t < m; ++t) yp[size_t(t)] = ys[size_t(t)].data();
+                matmul_fn(tqllm::GGML_NVFP4G, W.data(), aux.data(), kCols, xp, m, 0, kRows, yp.data());
+                for (int t = 0; t < m; ++t) check_tok(t, ys[size_t(t)].data());
+            }
+        };
+        verify_extreme(tqllm::cpu::iq_bank_matmul_scalar);
+        verify_extreme(tqllm::cpu::iq_bank_matmul);
+
+        // dequantize_host(GGML_NVFP4G): both low and high nibbles avoid 0 * Inf = NaN, premature overflow/underflow,
+        // and match single-rounding (e2m1 * sc) * g.
+        std::vector<uint8_t> blk(76u, 0u);
+        std::vector<float> dq(kCols, -1.0f);
+        std::memcpy(blk.data(), &huge_g, 4u);
+        blk[4] = 0x48u;       // 4.0f (4.0 * 2^127 overflows FP32)
+        blk[5] = 0x40u;       // 2.0f (2.0 * 2^127 overflows FP32, but 0.5 * 2.0 * 2^127 = 2^127 is finite)
+        blk[12 + 0] = 0x00u;  // group 0 weights = 0 (lo & hi)
+        blk[12 + 8] = 0x11u;  // group 1 weights 0 & 1 = 0.5 (lo & hi)
+        tqllm::dequantize_host(tqllm::GGML_NVFP4G, blk.data(), dq.data(), kCols);
+        check(std::isfinite(dq[0]) && dq[0] == 0.0f && std::isfinite(dq[1]) && dq[1] == 0.0f,
+              "dequantize_host NVFP4G huge gscale zero weights (lo/hi) -> 0 (not NaN)");
+        check(std::isfinite(dq[16]) && dq[16] == huge_g && std::isfinite(dq[17]) && dq[17] == huge_g,
+              "dequantize_host NVFP4G 0.5 * 2.0 * 2^127 (lo/hi) stays finite");
+
+        std::fill(blk.begin(), blk.end(), uint8_t(0u));
+        std::memcpy(blk.data(), &tiny_g, 4u);
+        blk[4] = 0x01u;       // 2^-9 (2^-9 * 2^-142 flushes to 0 if premultiplied)
+        blk[12 + 0] = 0x66u;  // lo & hi = 4.0 -> (4.0 * 2^-9) * 2^-142 = 2^-149
+        tqllm::dequantize_host(tqllm::GGML_NVFP4G, blk.data(), dq.data(), kCols);
+        check(std::isfinite(dq[0]) && dq[0] == std::ldexp(1.0f, -149) &&
+              std::isfinite(dq[1]) && dq[1] == std::ldexp(1.0f, -149),
+              "dequantize_host NVFP4G tiny gscale (lo/hi) avoids premature underflow");
+
+        // Exact single-rounding (e2m1 * sc) * g check on both nibbles.
+        std::fill(blk.begin(), blk.end(), uint8_t(0u));
+        const uint32_t g_bits = 0x3aeae18cu;
+        std::memcpy(blk.data(), &g_bits, 4u);
+        blk[4] = 0x35u;
+        blk[12 + 0] = 0x77u;  // lo & hi = 6.0
+        tqllm::dequantize_host(tqllm::GGML_NVFP4G, blk.data(), dq.data(), kCols);
+        uint32_t b0 = 0, b1 = 0;
+        std::memcpy(&b0, &dq[0], 4u);
+        std::memcpy(&b1, &dq[1], 4u);
+        check(b0 == 0x3c0f2171u && b1 == 0x3c0f2171u,
+              "dequantize_host NVFP4G matches single-rounding (e2m1 * sc) * g on lo/hi nibbles");
     }
 
     // Optional single-thread throughput sweep on DS41-shaped gate/up matrices (2304 x 5120); pass `--bench`.
