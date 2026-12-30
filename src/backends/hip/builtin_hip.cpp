@@ -1,5 +1,6 @@
 // AMD ROCm/HIP backend engine registration (src/backends/hip).
 // Engines are added one by one as their native HIP kernels and parity gates land; every unported model refuses cleanly.
+#include "device_free_cuda.hpp"
 #include "registry.hpp"
 
 #include <filesystem>
@@ -26,6 +27,7 @@ void register_ds41();
 void register_nemochonk();
 
 void register_builtin_engines() {
+    on_vram_ceiling() = &detail::VramStart::before_first_allocation;
     register_ds41();
     register_nemochonk();
     register_engine({"unported-hip", &any_model_path, &refuse_hip});

@@ -277,7 +277,7 @@ add_executable(tqserve tools/tqserve.cpp)
 target_include_directories(tqserve BEFORE PRIVATE ${TQ_HIP_SHIM})
 target_include_directories(tqserve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tools
                            ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_compile_definitions(tqserve PRIVATE TQLLM_WITH_VISION=1 TQLLM_WITH_CUDA_HEALTH=1 TQLLM_COMMIT="${TQLLM_COMMIT}")
+target_compile_definitions(tqserve PRIVATE TQLLM_WITH_VISION=1 TQLLM_WITH_CUDA_HEALTH=1 TQLLM_WITH_DEVICE_TELEMETRY=1 TQLLM_COMMIT="${TQLLM_COMMIT}")
 target_link_libraries(tqserve PRIVATE tqllm tqjinja)
 install(TARGETS tqserve RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 

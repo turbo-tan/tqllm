@@ -6,6 +6,10 @@
 #include <fstream>
 #include <thread>
 #include <cmath>
+#if defined(__linux__)
+#include <filesystem>
+#include <unistd.h>
+#endif
 
 using tqserve::Monitor;
 void check(bool value, const char * message) { if (!value) throw std::runtime_error(message); }
@@ -225,6 +229,11 @@ int main(int argc, char ** argv) {
         std::shared_ptr<Monitor::Request> orphan;
         { Monitor temporary({}); orphan = temporary.begin(); }
         orphan.reset();
+        {
+            // Cross-platform MonitorHost fallback device_name works without a PCI device or NVML.
+            tqserve::MonitorHost host("", "Cross-Platform GPU");
+            check(host.sample().device_name == "Cross-Platform GPU", "MonitorHost fallback device_name");
+        }
 #if defined(__linux__)
         {
             tqserve::MonitorServer same_port(m,"127.0.0.1",0,"test-key","",0,false);
@@ -289,6 +298,114 @@ int main(int argc, char ** argv) {
             fixture.apply("cluster-shift", 2);
             const auto reqs = snapshot(fm).get("requests")->arr;
             check(reqs.size() == 1 && reqs[0].get("phase")->str == "complete", "empty fixture mode spawned ghost request");
+        }
+        {
+            // Linux PCI/DRM sysfs fallback in MonitorHost::sample_sysfs (4/8-digit PCI domains, hwmon temp/power,
+            // fallbacks, malformed/out-of-range rejection, and genuine path-traversal rejection).
+            namespace fs = std::filesystem;
+            const fs::path root = fs::temp_directory_path() / ("tqllm-monitor-sysfs-" + std::to_string(::getpid()));
+            struct DirCleanup {
+                fs::path p;
+                ~DirCleanup() { std::error_code ec; fs::remove_all(p, ec); }
+            } cleanup{root};
+            std::error_code ec;
+            fs::remove_all(root, ec);
+            auto write_file = [](const fs::path & p, const std::string & content) {
+                fs::create_directories(p.parent_path());
+                std::ofstream out(p);
+                out << content;
+            };
+
+            const fs::path dev1 = root / "0000:0e:00.0";
+            write_file(dev1 / "gpu_busy_percent", "87\n");
+            write_file(dev1 / "mem_info_vram_used", "32000000000\n");
+            write_file(dev1 / "mem_info_vram_total", "34208743424\n");
+            write_file(dev1 / "hwmon" / "hwmon5" / "temp1_input", "63500\n");
+            write_file(dev1 / "hwmon" / "hwmon5" / "power1_average", "231500000\n");
+            {
+                Monitor::Hardware h;
+                check(tqserve::MonitorHost::sample_sysfs(root, " 00000000:0E:00.0 ", h), "sysfs 8-digit PCI lookup");
+                check(h.device_name.empty(), "missing product_name leaves device_name empty for fallback");
+                check(h.gpu_percent && std::fabs(*h.gpu_percent - 87.0) < 1e-6, "sysfs gpu_busy_percent");
+                check(h.gpu_used_bytes && std::fabs(*h.gpu_used_bytes - 32000000000.0) < 1.0, "sysfs vram used");
+                check(h.gpu_total_bytes && std::fabs(*h.gpu_total_bytes - 34208743424.0) < 1.0, "sysfs vram total");
+                check(h.gpu_celsius && std::fabs(*h.gpu_celsius - 63.5) < 1e-6, "sysfs hwmon temp1_input");
+                check(h.gpu_watts && std::fabs(*h.gpu_watts - 231.5) < 1e-6, "sysfs hwmon power1_average");
+            }
+
+            // 32-bit PCI domain > 0xFFFF (formatted as 5 hex digits in Linux sysfs).
+            const fs::path dev_dom = root / "10000:0e:00.0";
+            write_file(dev_dom / "gpu_busy_percent", "42\n");
+            for (const char * id : {"00010000:0E:00.0", "10000:0E:00.0"}) {
+                Monitor::Hardware h;
+                check(tqserve::MonitorHost::sample_sysfs(root, id, h) &&
+                      h.gpu_percent && std::fabs(*h.gpu_percent - 42.0) < 1e-6, "sysfs 32-bit PCI domain");
+            }
+
+            // product_name, invalid temp1 -> valid temp2 fallback, power1_input fallback, numeric hwmon2 < hwmon10,
+            // and non-hwmon directory ignored.
+            const fs::path dev2 = root / "0000:0a:00.0";
+            write_file(dev2 / "product_name", "  Sysfs Product Name  \n");
+            write_file(dev2 / "hwmon" / "other" / "temp1_input", "99000\n");
+            write_file(dev2 / "hwmon" / "hwmon10" / "temp1_input", "88000\n");
+            write_file(dev2 / "hwmon" / "hwmon2" / "temp1_input", "400000\n");  // out-of-range -> fall back to temp2
+            write_file(dev2 / "hwmon" / "hwmon2" / "temp2_input", "-10000\n"); // valid negative temp (-10 C)
+            write_file(dev2 / "hwmon" / "hwmon2" / "power1_input", "145000000\n");
+            {
+                Monitor::Hardware h;
+                check(tqserve::MonitorHost::sample_sysfs(root, "0000:0A:00.0", h), "sysfs 4-digit PCI lookup");
+                check(h.device_name == "Sysfs Product Name", "sysfs product_name trimmed");
+                check(h.gpu_celsius && std::fabs(*h.gpu_celsius - (-10.0)) < 1e-6, "sysfs numeric hwmon + temp2 fallback");
+                check(h.gpu_watts && std::fabs(*h.gpu_watts - 145.0) < 1e-6, "sysfs power1_input fallback");
+                check(!h.gpu_percent && !h.gpu_used_bytes && !h.gpu_total_bytes, "missing sysfs metrics stay null");
+            }
+
+            // Malformed / out-of-range / overflow / excess-used rejection.
+            const fs::path dev3 = root / "0000:0b:00.0";
+            write_file(dev3 / "gpu_busy_percent", "150\n");
+            write_file(dev3 / "mem_info_vram_used", "100\n");
+            write_file(dev3 / "mem_info_vram_total", "50\n");
+            write_file(dev3 / "hwmon" / "hwmon1" / "temp1_input", "-200000\n");
+            write_file(dev3 / "hwmon" / "hwmon1" / "power1_average", "10000000001\n");
+            {
+                Monitor::Hardware h;
+                check(tqserve::MonitorHost::sample_sysfs(root, "0000:0b:00.0", h), "sysfs dev3 lookup");
+                check(!h.gpu_percent && !h.gpu_used_bytes && !h.gpu_total_bytes && !h.gpu_celsius && !h.gpu_watts,
+                      "out-of-range and used > total sysfs values rejected");
+            }
+            const fs::path dev4 = root / "0000:0c:00.0";
+            write_file(dev4 / "gpu_busy_percent", "+87\n");
+            write_file(dev4 / "mem_info_vram_used", "87abc\n");
+            write_file(dev4 / "mem_info_vram_total", "99999999999999999999999\n");
+            write_file(dev4 / "hwmon" / "hwmon1" / "temp1_input", "notanumber\n");
+            write_file(dev4 / "hwmon" / "hwmon1" / "power1_average", "-500\n");
+            {
+                Monitor::Hardware h;
+                check(tqserve::MonitorHost::sample_sysfs(root, "0000:0c:00.0", h), "sysfs dev4 lookup");
+                check(!h.gpu_percent && !h.gpu_used_bytes && !h.gpu_total_bytes && !h.gpu_celsius && !h.gpu_watts,
+                      "malformed, signed, trailing-garbage, and overflowing sysfs values rejected");
+            }
+
+            // Genuine path-traversal rejection: (root / "sub") / "../0000:0e:00.0" resolves to populated dev1!
+            const fs::path sub = root / "sub";
+            fs::create_directories(sub);
+            {
+                Monitor::Hardware h;
+                check(!tqserve::MonitorHost::sample_sysfs(sub, "../0000:0e:00.0", h) && !h.gpu_percent,
+                      "path traversal PCI id genuinely rejected");
+            }
+
+            // MonitorServer forwards fallback device_name without opening a TCP listener.
+            {
+                Monitor dm({"Fallback name test", "fixture", "Test host", "", 2048, 1});
+                tqserve::MonitorServer ds(dm, "127.0.0.1", 0, "k", "", 0, false, "Explicit Device Name");
+                bool seen_name = false;
+                for (int i = 0; i < 200 && !seen_name; ++i) {
+                    seen_name = snapshot(dm).get("hardware")->get("device_name")->str == "Explicit Device Name";
+                    if (!seen_name) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                check(seen_name, "MonitorServer forwards fallback device_name to MonitorHost");
+            }
         }
         {
             // tqnet::peer_closed: idle -> false, pipelined byte -> false (not consumed), closed -> true
