@@ -184,7 +184,7 @@ struct SideBranch {
         release_aborted_frees();
     }
     // The calling stream took memory from the pool while the branch is open: that memory is valid behind this point of the calling
-    // stream only (it may still be written by work queued there), so the branch waits for the point.
+    // stream only (it may still be written by work queued there), so the branch waits for the point. upload() needs the same.
     void after_alloc() { ck(cudaEventRecord(alloc_e, cudaStreamPerThread)); ck(cudaStreamWaitEvent(s, alloc_e, 0)); }
     cudaStream_t fork() { ck(cudaEventRecord(fork_e, cudaStreamPerThread)); ck(cudaStreamWaitEvent(s, fork_e, 0)); open = true; tl_branch_frees = &frees; hold_back(); return s; }
     // a point of the branch the calling stream waits for before the join (work forked first, read before the rest is done)
@@ -197,6 +197,22 @@ struct SideBranch {
         frees.clear();
     }
 };
+// Host bytes to the device on the calling thread's stream. The call may return before a small copy has landed: the calling stream
+// is ordered behind it, an open side branch is not, and a weight uploaded on its first use there was read before it arrived (NaN
+// from the shared expert in ~3 % of the first steps on a GB10). So the branch waits for this point of the calling stream.
+// With TQLLM_DEBUG=side_delay:MS the bytes land late while a branch is open, so that a missing wait shows every time.
+inline void upload(void * dst, const void * src, size_t bytes) {
+    SideBranch * const b = tl_branch_frees ? &SideBranch::instance() : nullptr;
+    static int late = 4 * tqllm::debug_int("side_delay");
+    if (b && late > 0 && bytes) {
+        void * tmp = nullptr; ck(cudaMallocAsync(&tmp, bytes, cudaStreamPerThread));
+        ck(cudaMemcpy(tmp, src, bytes, cudaMemcpyHostToDevice)); ck(cudaMemsetAsync(dst, 0, bytes, cudaStreamPerThread));
+        ck(cudaStreamSynchronize(cudaStreamPerThread));
+        ck(cudaLaunchHostFunc(cudaStreamPerThread, [](void * t) { std::this_thread::sleep_for(std::chrono::milliseconds(*static_cast<int *>(t))); }, &late));
+        ck(cudaMemcpyAsync(dst, tmp, bytes, cudaMemcpyDeviceToDevice, cudaStreamPerThread)); ck(cudaFreeAsync(tmp, cudaStreamPerThread));
+    } else ck(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+    if (b) b->after_alloc();
+}
 struct SideBranchAbortGuard {
     bool ok = false;
     ~SideBranchAbortGuard() noexcept { if (!ok) SideBranch::abort_capture(); }
@@ -409,7 +425,7 @@ template<class T> struct Device {
     }
     void put(const std::vector<T> & v) {
         require(v.size() == count, "device upload size differs");
-        ck(cudaMemcpy(p, v.data(), count * sizeof(T), cudaMemcpyHostToDevice));
+        upload(p, v.data(), count * sizeof(T));
     }
     std::vector<T> get() const {
         std::vector<T> values(count); ck(cudaMemcpy(values.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost)); return values;

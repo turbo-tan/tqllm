@@ -1,5 +1,6 @@
 // The recurrent layer's side stream: alpha and beta (before its mark) and the gate (behind it) run beside qkv and the convolution. Here the
 // stream is held back (TQLLM_DEBUG=side_delay), so a read without its wait takes the values of the block before, which had other input.
+// Weights uploaded on their first use behind the fork land late as well (upload()): without its wait the first block reads zeros.
 #include "models/qwen/qwen4exp/fn_layers.hpp"
 #include <chrono>
 #include <cmath>
@@ -103,6 +104,16 @@ int main(int, char ** argv) {
             const bool ok = std::isfinite(e) && s > 0 && d > .01 * s && e < 1e-8 * s;
             std::printf("%s, %d rows: side stream against one stream %.2e, another input %.2e%s\n", f32 ? "F32" : "BF16", n, std::sqrt(e / s), std::sqrt(d / s), ok ? "" : "  FAIL"); bad += !ok;
             if (!stays_on_stream(cp, x, n)) { std::printf("%s, %d rows: a projection left the side stream  FAIL\n", f32 ? "F32" : "BF16", n); ++bad; }
+        }
+        for (int n : {1, 4}) {  // a new checkpoint each: its alpha, beta and gate weights are first used on the side stream
+            std::string q = path; char * again[] = {program, unused, q.data()};
+            Checkpoint fresh(3, again); fresh.resident = true;
+            std::vector<float> x(size_t(n) * H); for (float & v : x) v = nd(g);
+            RecurrentState plain, forked;
+            const auto first = block(fresh, forked, x, n, true), want = block(cp, plain, x, n, false);
+            double e = 0, s = 0; for (size_t i = 0; i < want.size(); ++i) { e += std::pow(first[i] - want[i], 2); s += std::pow(double(want[i]), 2); }
+            const bool ok = std::isfinite(e) && s > 0 && e < 1e-8 * s;
+            std::printf("%s, %d rows: first use of the weights behind the fork %.2e%s\n", f32 ? "F32" : "BF16", n, std::sqrt(e / s), ok ? "" : "  FAIL"); bad += !ok;
         }
         std::vector<float> x(4 * H, 1.f);
         if (!closes_after_error(cp, x, 4)) { std::printf("%s: an error left the side stream open  FAIL\n", f32 ? "F32" : "BF16"); ++bad; }
