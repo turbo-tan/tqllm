@@ -237,6 +237,7 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/qsa_gather_hip.hip
   ${TQ_HIP_SRC}/fp_hip.hip
   ${TQ_HIP_SRC}/q8_hip.hip
+  ${TQ_HIP_SRC}/q8_experts_hip.hip
   ${TQ_HIP_SRC}/mxfp8_hip.hip
   ${TQ_HIP_SRC}/nvfp4_hip.hip
   ${TQ_HIP_SRC}/nvfp4_experts_hip.hip
