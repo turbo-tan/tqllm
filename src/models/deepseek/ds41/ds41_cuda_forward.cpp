@@ -1628,7 +1628,7 @@ void Ds41Cuda::verify_shared_expert(const Ds41Layer &w, int layer, int n, const 
 
 bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) const {
     if (decode_graphs_disabled() || !compact_ckv || !reference_quant || w.float_experts[0].p ||
-        prof.on || route_trace.on || !has_mma_m16n8() || !bank || !d_pos || !pinned_pos)
+        prof.on || route_trace.on || !has_bf16() || !bank || !d_pos || !pinned_pos)
         return false;
     if (!attn_split_buf || attn_splits < 2 || attn_splits > 32 || cfg.head_dim != 512 || cfg.n_heads < 16 ||
         cfg.sliding_window <= 0 || ring_rows < cfg.sliding_window || ring_rows > INT_MAX / 2)
@@ -1683,7 +1683,7 @@ bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) co
 bool Ds41Cuda::can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, int n) const {
     if (n < 2 || n > kDs41VerifyMax || n > chunk || n > index_group) return false;
     if (decode_graphs_disabled() || !compact_ckv || !reference_quant || w.float_experts[0].p ||
-        prof.on || route_trace.on || !has_mma_m16n8() || !bank || !d_pos || !pinned_pos)
+        prof.on || route_trace.on || !has_bf16() || !bank || !d_pos || !pinned_pos)
         return false;
     const int v_splits = (attn_splits > 0 && size_t(n) * size_t(attn_splits) <= size_t(attn_split_cap))
                              ? attn_splits

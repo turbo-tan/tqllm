@@ -98,15 +98,16 @@ uint32_t fbits(float x) {
     return u;
 }
 
-uint16_t hbits(__half h) {
+uint16_t hbits(__half x) {
     uint16_t u = 0;
-    std::memcpy(&u, &h, sizeof u);
+    std::memcpy(&u, &x, sizeof u);
     return u;
 }
 
-void update_max_finite(double & acc, double got, double ref) {
-    CHK(std::isfinite(got) && std::isfinite(ref));
-    acc = std::max(acc, std::fabs(got - ref));
+void update_max_finite(double & acc, double a, double b) {
+    CHK(std::isfinite(a) && std::isfinite(b));
+    const double d = std::abs(a - b);
+    if (d > acc) acc = d;
 }
 
 float decode_e2m1_host(uint32_t c) {
@@ -140,7 +141,7 @@ void test_ds41_stubs_and_caps() {
     const auto caps = tqllm::device_caps();
     CHK(caps.bf16 && !caps.mma_m16n8 && caps.dp4a);
 
-    // Null-pointer calls on implemented indexer entrypoints and unavailable MQA stubs must return false cleanly.
+    // Six WMMA launchers must return false on null inputs, and the unported pack4 stub must return false.
     CHK(!tqllm_cuda::ds41_dequant_ik_fp4_to_f16(nullptr, nullptr, 1, 128, nullptr));
     CHK(!tqllm_cuda::ds41_idx_score_tc_fp4(nullptr, nullptr, nullptr, nullptr, nullptr,
                                            32, 128, 8, false, 2, 0, 1, 1, 1, 1, nullptr));
@@ -684,7 +685,7 @@ void test_indexer_and_mqa_and_dspark() {
     check_indexer_case<1, 1100, 2, 600, 80, 512>(IdxCase::Ties);
     check_indexer_case<1, 1100, 2, 600, 80, 512>(IdxCase::NegInfTies);
 
-    // MQA sparse attention: wrapped ring + compressed KV (FP32 & FP4 CKV, FP32 & FP16 SWA) + prefill==single bitwise + Split-K.
+    // MQA sparse attention: wrapped ring + compressed KV (FP32 & FP4 CKV, FP32 & FP16 SWA; SIMT prefill==single bitwise + WMMA parity) + Split-K.
     auto run_mqa = [](int nh, int D, int win, int pos0, int ckv_rows, int max_topk, bool has_ckv,
                       bool ckv_fp4, bool swa_fp16, const std::vector<int> & counts) {
         const int T = int(counts.size());
@@ -737,7 +738,13 @@ void test_indexer_and_mqa_and_dspark() {
         }
         ck(cudaDeviceSynchronize());
         const auto got = d_out.get(n), single = d_single.get(n);
-        CHK(std::memcmp(got.data(), single.data(), n * sizeof(float)) == 0);
+        if (ckv_fp4 && D == 512 && nh >= 16 && T > 1) {
+            double max_gs = 0.0;
+            for (size_t i = 0; i < n; ++i) update_max_finite(max_gs, double(got[i]), double(single[i]));
+            CHK(max_gs < 1e-5);
+        } else {
+            CHK(std::memcmp(got.data(), single.data(), n * sizeof(float)) == 0);
+        }
         double max_err = 0.0;
         for (int t = 0; t < T; ++t) {
             const int pos = pos0 + t;
@@ -779,7 +786,8 @@ void test_indexer_and_mqa_and_dspark() {
         CHK(max_err < 1e-5);
     };
     run_mqa(13, 512, 11, 23, 19, 13, true, false, false, {0, 9, 11, 13, 8});
-    run_mqa(16, 512, 11, 23, 19, 13, true, true, true, {0, 7, 13, 5});
+    run_mqa(12, 512, 11, 23, 19, 13, true, true, true, {0, 7, 13, 5});  // nh<16 stays SIMT -> bitwise prefill==single
+    run_mqa(16, 512, 11, 23, 19, 13, true, true, true, {0, 7, 13, 5});  // nh>=16 exercises dual-FP16 WMMA
     run_mqa(11, 96, 11, 2, 8, 8, false, false, false, {0, 0, 0, 0});
 
     // Split-K FlashDecoding (T=1, D=512 & D=96, S=16, -inf & NaN sink).
@@ -1114,6 +1122,293 @@ void test_ds41_wmma_idx() {
     std::fprintf(stderr, "ds41-hip: WMMA FP16 indexer (dequant IK + unmasked/masked/FP4 + refusals) OK\n");
 }
 
+void test_ds41_wmma_mqa() {
+    constexpr int D = 512, RD = 64;
+    const size_t ckv_rb = tqllm_cuda::ds41_fp4_row_bytes(D, 16);
+
+    // 3. ds41_dequant_ckv_fp4_to_f16 (row0 > 0 incremental offset + E4M3FN subnormals/127)
+    {
+        const int row0 = 5, n_rows = 19, tot = row0 + n_rows;
+        std::vector<uint8_t> raw(size_t(tot) * ckv_rb, 0u);
+        for (int r = row0; r < tot; ++r) {
+            uint8_t * rp = raw.data() + size_t(r) * ckv_rb;
+            for (int b = 0; b < 32; ++b) {
+                const uint8_t sc = (r == tot - 1 && b == 31) ? 127u : uint8_t((r * 7 + b * 3) % 127);
+                rp[256 + b] = sc;
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t c0 = uint32_t((r + b + j) & 15);
+                    const uint32_t c1 = uint32_t((r + b + j + 5) & 15);
+                    rp[b * 8 + j] = uint8_t(c0 | (c1 << 4));
+                }
+            }
+        }
+        DevBuf<uint8_t> d_c(raw.size() + 16);
+        DevBuf<__half> d_f16(size_t(tot) * D + 8);
+        d_c.put(raw);
+        ck(cudaMemset(d_f16.p, 0x5a, (size_t(tot) * D + 8) * sizeof(__half)));
+        CHK(!tqllm_cuda::ds41_dequant_ckv_fp4_to_f16(d_c.p + 1, d_f16.p, row0, n_rows, D, nullptr));
+        CHK(!tqllm_cuda::ds41_dequant_ckv_fp4_to_f16(d_c.p, d_f16.p + 1, row0, n_rows, D, nullptr));
+        CHK(!tqllm_cuda::ds41_dequant_ckv_fp4_to_f16(d_c.p, d_f16.p, -1, n_rows, D, nullptr));
+        CHK(!tqllm_cuda::ds41_dequant_ckv_fp4_to_f16(d_c.p, d_f16.p, row0, n_rows, 256, nullptr));
+        CHK(tqllm_cuda::ds41_dequant_ckv_fp4_to_f16(d_c.p, d_f16.p, row0, n_rows, D, nullptr));
+        ck(cudaDeviceSynchronize());
+        const auto got = d_f16.get(size_t(tot) * D + 8);
+        for (size_t i = 0; i < size_t(row0) * D; ++i) CHK(hbits(got[i]) == 0x5a5au);
+        for (size_t i = size_t(tot) * D; i < got.size(); ++i) CHK(hbits(got[i]) == 0x5a5au);
+        for (int r = row0; r < tot; ++r) {
+            const uint8_t * rp = raw.data() + size_t(r) * ckv_rb;
+            for (int d = 0; d < D; ++d) {
+                const uint32_t nib = (uint32_t(rp[d >> 1]) >> ((d & 1) << 2)) & 0xfu;
+                const float exp = decode_e2m1_host(nib) * decode_e4m3_host(rp[256 + (d >> 4)]);
+                const float gv = __half2float(got[size_t(r) * D + d]);
+                if (std::isnan(exp)) CHK(std::isnan(gv));
+                else if (std::isinf(exp)) CHK(std::isinf(gv) && std::signbit(gv) == std::signbit(exp));
+                else CHK(gv == __half2float(__float2half_rn(exp)));
+            }
+        }
+    }
+
+    // 4. ds41_sparse_attn_mqa_tc (16-head dual-FP16 nh=20 + 32-head fast_fp16 nh=64 with/without ckv_f16),
+    //    ds41_sparse_attn_mqa_tc_f16_fp8 (parity vs unfused + rope_tail + fp8_round_to_half),
+    //    and ds41_sparse_attn_mqa_tc_split (T=1 & T=4 with d_pos, empty splits, and -Inf/NaN sink).
+    {
+        const int nh = 64, T = 5, win = 24, ring_cap = 36, pos0 = 40, ckv_rows = 45, max_topk = 29;
+        const float scale = 1.f / std::sqrt(float(D));
+        const std::vector<int> counts = {0, 17, 29, 9, 21};
+        std::vector<float> hq(size_t(T) * nh * D), hs(nh), hr(size_t(ring_cap) * D), hc(size_t(ckv_rows) * D), hfr(RD / 2);
+        std::vector<int> hids(size_t(T) * max_topk);
+        for (int h = 0; h < nh; ++h) hs[size_t(h)] = (h == 0) ? -INFINITY : (-0.25f + 0.03f * float(h));
+        for (size_t i = 0; i < hq.size(); ++i) hq[i] = 0.2f * std::sin(float(i * 7 + 3) * 0.019f);
+        for (size_t i = 0; i < hr.size(); ++i) hr[i] = 0.25f * std::cos(float(i * 5 + 1) * 0.017f);
+        for (size_t i = 0; i < hc.size(); ++i) hc[i] = 0.25f * std::sin(float(i * 11 + 2) * 0.013f);
+        for (int i = 0; i < RD / 2; ++i) hfr[size_t(i)] = std::pow(10000.f, -2.f * float(i) / float(RD));
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < max_topk; ++i) hids[size_t(t) * max_topk + i] = (i * 7 + t * 5) % ckv_rows;
+
+        DevBuf<float> d_q(hq.size()), d_s(nh), d_r32(hr.size()), d_c32(hc.size()), d_fr(hfr.size());
+        DevBuf<__half> d_r16(hr.size()), d_cf16(size_t(ckv_rows) * D);
+        DevBuf<uint8_t> d_cfp4(size_t(ckv_rows) * ckv_rb);
+        DevBuf<int> d_ids(hids.size()), d_cnt(counts.size());
+        d_q.put(hq); d_s.put(hs); d_r32.put(hr); d_c32.put(hc); d_fr.put(hfr); d_ids.put(hids); d_cnt.put(counts);
+        std::vector<__half> hr16(hr.size());
+        for (size_t i = 0; i < hr.size(); ++i) hr16[i] = __float2half_rn(hr[i]);
+        d_r16.put(hr16);
+        tqllm_cuda::ds41_ckv_write_fp4(d_c32.p, nullptr, d_cfp4.p, nullptr, D, 0, 0, ckv_rows, nullptr);
+        CHK(tqllm_cuda::ds41_dequant_ckv_fp4_to_f16(d_cfp4.p, d_cf16.p, 0, ckv_rows, D, nullptr));
+
+        // Independent FP32/FP4 CPU reference oracle for MQA verification
+        std::vector<float> ref_r16(hr.size());
+        for (size_t i = 0; i < hr.size(); ++i) ref_r16[i] = __half2float(hr16[i]);
+        tqllm_cuda::ds41_fp4_round(d_c32.p, ckv_rows, D, 16, true, nullptr);
+        ck(cudaDeviceSynchronize());
+        const auto ref_c = d_c32.get(hc.size());
+        auto cpu_mqa_ref = [&](int r_nh, const std::vector<float> & r_swa) {
+            std::vector<float> out(size_t(T) * size_t(r_nh) * D, 0.f);
+            for (int t = 0; t < T; ++t) {
+                const int pos = pos0 + t;
+                const int n_swa = std::min(pos + 1, win);
+                const int p_start = pos + 1 - n_swa;
+                const int n_comp = std::clamp(counts[size_t(t)], 0, max_topk);
+                for (int h = 0; h < r_nh; ++h) {
+                    const float * qh = hq.data() + (size_t(t) * r_nh + h) * D;
+                    double m = std::max(double(hs[size_t(h)]), -1e30);
+                    std::vector<double> scores;
+                    scores.reserve(size_t(n_swa + n_comp));
+                    for (int i = 0; i < n_swa; ++i) {
+                        const float * kv = r_swa.data() + size_t((p_start + i) % ring_cap) * D;
+                        double dot = 0.0;
+                        for (int d = 0; d < D; ++d) dot += double(qh[d]) * kv[d];
+                        scores.push_back(dot * scale);
+                        m = std::max(m, scores.back());
+                    }
+                    for (int i = 0; i < n_comp; ++i) {
+                        const float * kv = ref_c.data() + size_t(hids[size_t(t) * max_topk + i]) * D;
+                        double dot = 0.0;
+                        for (int d = 0; d < D; ++d) dot += double(qh[d]) * kv[d];
+                        scores.push_back(dot * scale);
+                        m = std::max(m, scores.back());
+                    }
+                    double den = std::exp(double(hs[size_t(h)]) - m);
+                    std::vector<double> w(scores.size());
+                    for (size_t i = 0; i < scores.size(); ++i) den += (w[i] = std::exp(scores[i] - m));
+                    for (int d = 0; d < D; ++d) {
+                        double acc = 0.0;
+                        for (int i = 0; i < n_swa; ++i) acc += w[size_t(i)] * r_swa[size_t((p_start + i) % ring_cap) * D + d];
+                        for (int i = 0; i < n_comp; ++i) acc += w[size_t(n_swa + i)] * ref_c[size_t(hids[size_t(t) * max_topk + i]) * D + d];
+                        out[(size_t(t) * r_nh + h) * D + d] = float(acc / den);
+                    }
+                }
+            }
+            return out;
+        };
+
+        DevBuf<float> d_out_h16(hq.size()), d_out_h32_fp4(hq.size()), d_out_h32_f16(hq.size());
+        DevBuf<float> d_out_dual64(hq.size()), d_unfused(hq.size());
+        DevBuf<__half> d_fused_fp4(hq.size()), d_fused_f16(hq.size()), d_ref_half(hq.size());
+
+        // 4a. 16-head dual-FP16 on partial head count nh=20 (BOTH SWA F32 & SWA F16) vs CPU FP64 oracle + trailing sentinel
+        for (bool swa16 : {false, true}) {
+            ck(cudaMemset(d_out_h16.p, 0xff, hq.size() * sizeof(float)));
+            const void * rp = swa16 ? static_cast<const void *>(d_r16.p) : static_cast<const void *>(d_r32.p);
+            CHK(tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q.p, d_s.p, rp, d_cfp4.p, d_ids.p, d_cnt.p, d_out_h16.p,
+                                                    20, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, true, swa16, false));
+            ck(cudaDeviceSynchronize());
+            const auto o_h16 = d_out_h16.get(hq.size());
+            const auto ref20 = cpu_mqa_ref(20, swa16 ? ref_r16 : hr);
+            double max_h16_err = 0.0;
+            const size_t used20 = size_t(T) * 20u * D;
+            for (size_t i = 0; i < used20; ++i) update_max_finite(max_h16_err, double(o_h16[i]), double(ref20[i]));
+            CHK(max_h16_err < 1e-4);
+            for (size_t i = used20; i < hq.size(); ++i) CHK(fbits(o_h16[i]) == 0xffffffffu);
+        }
+
+        // 4b. 32-head fast_fp16 (nh=64) on-the-fly FP4 vs pre-dequantized ckv_f16 AND vs independent dual-FP16 oracle
+        ck(cudaMemset(d_out_dual64.p, 0xff, hq.size() * sizeof(float)));
+        ck(cudaMemset(d_out_h32_fp4.p, 0xff, hq.size() * sizeof(float)));
+        ck(cudaMemset(d_out_h32_f16.p, 0xff, hq.size() * sizeof(float)));
+        ck(cudaMemset(d_fused_fp4.p, 0xff, hq.size() * sizeof(__half)));
+        ck(cudaMemset(d_fused_f16.p, 0xff, hq.size() * sizeof(__half)));
+        CHK(tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q.p, d_s.p, d_r16.p, d_cfp4.p, d_ids.p, d_cnt.p, d_out_dual64.p,
+                                                nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, true, true, false));
+        CHK(tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q.p, d_s.p, d_r16.p, d_cfp4.p, d_ids.p, d_cnt.p, d_out_h32_fp4.p,
+                                                nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, true, true, true, nullptr));
+        CHK(tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q.p, d_s.p, d_r16.p, d_cfp4.p, d_ids.p, d_cnt.p, d_out_h32_f16.p,
+                                                nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, true, true, true, d_cf16.p));
+        // Fused Inv-RoPE + Block-32 E4M3FN -> __half (both with and without ckv_f16)
+        CHK(tqllm_cuda::ds41_sparse_attn_mqa_tc_f16_fp8(d_q.p, d_s.p, d_r16.p, d_cfp4.p, nullptr, d_ids.p, d_cnt.p,
+                                                        d_fused_fp4.p, d_fr.p, nh, D, RD, win, ring_cap, pos0, max_topk,
+                                                        scale, true, T, nullptr, true, true));
+        CHK(tqllm_cuda::ds41_sparse_attn_mqa_tc_f16_fp8(d_q.p, d_s.p, d_r16.p, d_cfp4.p, d_cf16.p, d_ids.p, d_cnt.p,
+                                                        d_fused_f16.p, d_fr.p, nh, D, RD, win, ring_cap, pos0, max_topk,
+                                                        scale, true, T, nullptr, true, true));
+        // Unfused reference: copy d_out_h32_f16 -> d_unfused, run ds41_rope_tail(inverse=true), then ds41_fp8_round_to_half
+        ck(cudaMemcpy(d_unfused.p, d_out_h32_f16.p, hq.size() * sizeof(float), cudaMemcpyDeviceToDevice));
+        tqllm_cuda::ds41_rope_tail(d_unfused.p, nh, D, RD, d_fr.p, pos0, 1, true, T, nullptr);
+        tqllm_cuda::ds41_fp8_round_to_half(d_unfused.p, d_ref_half.p, T * nh, D, nullptr);
+        ck(cudaDeviceSynchronize());
+
+        const auto o_dual64 = d_out_dual64.get(hq.size());
+        const auto o_h32_fp4 = d_out_h32_fp4.get(hq.size());
+        const auto o_h32_f16 = d_out_h32_f16.get(hq.size());
+        const auto f_fp4 = d_fused_fp4.get(hq.size());
+        const auto f_f16 = d_fused_f16.get(hq.size());
+        const auto ref_h = d_ref_half.get(hq.size());
+        CHK(std::memcmp(o_h32_fp4.data(), o_h32_f16.data(), o_h32_fp4.size() * sizeof(float)) == 0);
+        CHK(std::memcmp(f_fp4.data(), f_f16.data(), f_fp4.size() * sizeof(__half)) == 0);
+        double max_h32_vs_dual = 0.0;
+        for (size_t i = 0; i < o_dual64.size(); ++i) update_max_finite(max_h32_vs_dual, double(o_h32_f16[i]), double(o_dual64[i]));
+        CHK(max_h32_vs_dual < 5e-3);
+        double max_fused_diff = 0.0;
+        for (size_t i = 0; i < ref_h.size(); ++i) {
+            update_max_finite(max_fused_diff, double(__half2float(f_f16[i])), double(__half2float(ref_h[i])));
+        }
+        CHK(max_fused_diff < 1e-4);
+
+        // 4c. Split-K FlashDecoding (T=4 SWA F16 & F32, T=8 with d_pos) vs dual-FP16 MQA oracle
+        const int sp_win = 140, sp_rcap = 160, sp_pos0 = 150, splits = 8;
+        std::vector<float> hr_big32(size_t(sp_rcap) * D);
+        std::vector<__half> hr_big16(size_t(sp_rcap) * D);
+        for (size_t i = 0; i < hr_big32.size(); ++i) {
+            hr_big32[i] = 0.2f * std::cos(float(i * 5 + 3) * 0.011f);
+            hr_big16[i] = __float2half_rn(hr_big32[i]);
+        }
+        DevBuf<float> d_rb32(hr_big32.size());
+        DevBuf<__half> d_rb16(hr_big16.size());
+        d_rb32.put(hr_big32);
+        d_rb16.put(hr_big16);
+        DevBuf<int> d_pos(1);
+        d_pos.put({sp_pos0});
+        // Prepare 8-token query/ids/counts so we also test the upper T=8 Split-K boundary.
+        const int sp_T8 = 8;
+        std::vector<float> hq8(size_t(sp_T8) * nh * D);
+        std::vector<int> hids8(size_t(sp_T8) * max_topk), hcnt8(sp_T8);
+        for (size_t i = 0; i < hq8.size(); ++i) hq8[i] = 0.2f * std::sin(float(i * 7 + 3) * 0.019f);
+        for (int t = 0; t < sp_T8; ++t) {
+            hcnt8[size_t(t)] = counts[size_t(t % T)];
+            for (int i = 0; i < max_topk; ++i) hids8[size_t(t) * max_topk + i] = (i * 7 + t * 5) % ckv_rows;
+        }
+        DevBuf<float> d_q8(hq8.size()), d_scr(size_t(sp_T8) * splits * nh * (D + 2));
+        DevBuf<float> d_out_sp(hq8.size()), d_out_tc(hq8.size());
+        DevBuf<int> d_ids8(hids8.size()), d_cnt8(hcnt8.size());
+        d_q8.put(hq8); d_ids8.put(hids8); d_cnt8.put(hcnt8);
+
+        for (auto [sp_T, swa16] : std::vector<std::pair<int, bool>>{{4, true}, {4, false}, {8, true}}) {
+            ck(cudaMemset(d_out_sp.p, 0xff, size_t(sp_T) * nh * D * sizeof(float)));
+            const void * rp = swa16 ? static_cast<const void *>(d_rb16.p) : static_cast<const void *>(d_rb32.p);
+            // Pass pos0=128 (distinct from *d_pos=150 so test proves d_pos overrides pos0, while max_rows>=128 selects TC Split-K).
+            tqllm_cuda::ds41_sparse_attn(d_q8.p, d_s.p, rp, d_cfp4.p, d_ids8.p, d_cnt8.p, d_out_sp.p,
+                                         nh, D, sp_win, sp_rcap, 128, max_topk, scale, true, sp_T, nullptr,
+                                         d_scr.p, splits, true, swa16, d_pos.p, false);
+            CHK(tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q8.p, d_s.p, rp, d_cfp4.p, d_ids8.p, d_cnt8.p, d_out_tc.p,
+                                                    nh, D, sp_win, sp_rcap, sp_pos0, max_topk, scale, true, sp_T, nullptr,
+                                                    true, swa16, false));
+            ck(cudaDeviceSynchronize());
+            const auto o_sp = d_out_sp.get(size_t(sp_T) * nh * D);
+            const auto o_tc = d_out_tc.get(size_t(sp_T) * nh * D);
+            double max_sp_diff = 0.0;
+            for (size_t i = 0; i < o_sp.size(); ++i) update_max_finite(max_sp_diff, double(o_sp[i]), double(o_tc[i]));
+            CHK(max_sp_diff < 1e-5);
+        }
+
+        // 4d. Empty trailing splits (total = 3 < splits = 8) + NaN sink propagation (raw partials + end-to-end reduce)
+        {
+            std::vector<float> hs_nan = hs;
+            hs_nan[nh - 1] = NAN;
+            DevBuf<float> d_sn(nh), d_pacc(size_t(splits) * nh * D), d_pmd(size_t(splits) * nh * 2), d_e2e(size_t(nh) * D);
+            d_sn.put(hs_nan);
+            ck(cudaMemset(d_pacc.p, 0xff, size_t(splits) * nh * D * sizeof(float)));
+            ck(cudaMemset(d_pmd.p, 0xff, size_t(splits) * nh * 2 * sizeof(float)));
+            d_pos.put({2});  // n_swa = 3, has_ckv = false -> total = 3 < splits = 8 -> splits 3..7 empty
+            CHK(tqllm_cuda::ds41_sparse_attn_mqa_tc_split(d_q.p, d_sn.p, d_rb16.p, d_cfp4.p, d_ids.p, d_cnt.p,
+                                                          d_pacc.p, d_pmd.p, nh, D, sp_win, sp_rcap, 0, max_topk,
+                                                          scale, false, splits, nullptr, true, true, d_pos.p, 1));
+            // End-to-end reduce with d_pos=2 (empty splits) + NaN sink via ds41_sparse_attn (pos0=140 keeps max_rows>=128)
+            ck(cudaMemset(d_e2e.p, 0x5a, size_t(nh) * D * sizeof(float)));
+            tqllm_cuda::ds41_sparse_attn(d_q.p, d_sn.p, d_rb16.p, d_cfp4.p, d_ids.p, d_cnt.p, d_e2e.p,
+                                         nh, D, sp_win, sp_rcap, 140, max_topk, scale, false, 1, nullptr,
+                                         d_scr.p, splits, true, true, d_pos.p, false);
+            ck(cudaDeviceSynchronize());
+            const auto pmd = d_pmd.get(size_t(splits) * nh * 2);
+            for (int sp = 3; sp < splits; ++sp) {
+                for (int h = 0; h < nh; ++h) {
+                    CHK(pmd[(size_t(sp) * nh + size_t(h)) * 2 + 0] == -1e30f);
+                    CHK(pmd[(size_t(sp) * nh + size_t(h)) * 2 + 1] == 0.0f);
+                }
+            }
+            CHK(std::isnan(pmd[(size_t(0) * nh + (nh - 1)) * 2 + 1]));
+            const auto e2e = d_e2e.get(size_t(nh) * D);
+            for (int d = 0; d < D; ++d) {
+                CHK(std::isfinite(e2e[size_t(d)]));
+                CHK(std::isnan(e2e[size_t(nh - 1) * D + size_t(d)]));
+            }
+        }
+
+        // 4e. Refusals on all 3 MQA launchers (misaligned q+1 / out_h+1, max_topk>512, T==1, split_k==1, Split-K overflow)
+        CHK(!tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q.p + 1, d_s.p, d_r16.p, d_cfp4.p, d_ids.p, d_cnt.p, d_out_h32_fp4.p,
+                                                 nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, true, true, true));
+        CHK(!tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q.p, d_s.p, d_r16.p, d_cfp4.p, d_ids.p, d_cnt.p, d_out_h32_fp4.p,
+                                                 nh, D, win, ring_cap, pos0, 513, scale, true, T, nullptr, true, true, false));
+        CHK(!tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q.p, d_s.p, d_r16.p, d_cfp4.p, d_ids.p, d_cnt.p, d_out_h32_fp4.p,
+                                                 nh, D, win, ring_cap, pos0, max_topk, scale, true, 1, nullptr, true, true, false));
+        CHK(!tqllm_cuda::ds41_sparse_attn_mqa_tc_f16_fp8(d_q.p + 1, d_s.p, d_r16.p, d_cfp4.p, d_cf16.p, d_ids.p, d_cnt.p,
+                                                         d_fused_f16.p, d_fr.p, nh, D, RD, win, ring_cap, pos0, max_topk,
+                                                         scale, true, T, nullptr, true, true));
+        CHK(!tqllm_cuda::ds41_sparse_attn_mqa_tc_f16_fp8(d_q.p, d_s.p, d_r16.p, d_cfp4.p, d_cf16.p, d_ids.p, d_cnt.p,
+                                                         d_fused_f16.p + 1, d_fr.p, nh, D, RD, win, ring_cap, pos0, max_topk,
+                                                         scale, true, T, nullptr, true, true));
+        CHK(!tqllm_cuda::ds41_sparse_attn_mqa_tc_split(d_q.p + 1, d_s.p, d_rb16.p, d_cfp4.p, d_ids.p, d_cnt.p,
+                                                       d_scr.p, d_scr.p, nh, D, sp_win, sp_rcap, 0, max_topk,
+                                                       scale, true, splits, nullptr, true, true, d_pos.p, 1));
+        CHK(!tqllm_cuda::ds41_sparse_attn_mqa_tc_split(d_q.p, d_s.p, d_rb16.p, d_cfp4.p, d_ids.p, d_cnt.p,
+                                                       d_scr.p, d_scr.p, nh, D, sp_win, sp_rcap, 0, max_topk,
+                                                       scale, true, 1, nullptr, true, true, d_pos.p, 1));
+        CHK(!tqllm_cuda::ds41_sparse_attn_mqa_tc_split(d_q.p, d_s.p, d_rb16.p, d_cfp4.p, d_ids.p, d_cnt.p,
+                                                       d_scr.p, d_scr.p, nh, D, sp_win, sp_rcap, 0, INT_MAX,
+                                                       scale, true, splits, nullptr, true, true, d_pos.p, 1));
+    }
+    std::fprintf(stderr, "ds41-hip: WMMA FP16 indexer (ik_f16 unmasked/masked/skip + FP4/d_pos) & MQA (dual-FP16/h32/fused-RoPE-FP8/Split-K) OK\n");
+}
+
 void test_f32_cpu_ref_parity() {
     using namespace tqllm;
     using ST = tqllm_test::SafetensorEntry;
@@ -1393,8 +1688,8 @@ void test_fitq2_end_to_end_parity() {
         CHK(st[0] > 0u && st[1] > 0u && tok_ds == tok_short);
     }
 
-    // 5. Production-shape FITQ 2.0 model (D=512, nh=16, ih=32, idim=128, swa_w=128): exercises kIdxPack=4 indexer,
-    //    FP4 CKV D=512, Split-K MQA, clean !has_mma_m16n8() decode-graph refusal, and prefill/step/verify parity.
+    // 5. Production-shape FITQ 2.0 model (D=512, nh=16, ih=32, idim=128, swa_w=128): exercises WMMA FP16 indexer,
+    //    FP4 CKV D=512, WMMA Split-K MQA, HIP per-layer decode/verify graph capture & replay, and prefill/step/verify parity.
     {
         const std::string gdir = tqllm_test::write_synth_fitq2_target_folder(
             dir.string(), /*graph_eligible=*/true, /*experts_override=*/8, "fitq2-prod", /*with_dspark=*/false);
@@ -1406,13 +1701,31 @@ void test_fitq2_end_to_end_parity() {
         auto eng = make_ds41_engine(gg, gcfg, ctx, gfull, {}, 0, true, 0, nullptr, false);
         eng->set_ignore_eos(true);
         auto & ds = static_cast<Ds41Cuda &>(*eng);
-        CHK(!ds.can_graph_decode_layer(ds.local[0], 0, int(long_p.size())));
+        CHK(ds.can_graph_decode_layer(ds.local[0], 0, int(long_p.size())));
+        CHK(ds.can_graph_verify_layer(ds.local[0], 0, int(long_p.size()), 4));
         ds.spec_begin(long_p, 1, 0);
         uint32_t cur = ds.spec_tokens(0).at(0);
         std::vector<uint32_t> seq_toks = {cur};
-        for (int s = 0; s < 4; ++s) {
+        for (int s = 0; s < 6; ++s) {
             cur = ds.step(cur, uint32_t(long_p.size()) + uint32_t(s), true, nullptr);
             seq_toks.push_back(cur);
+        }
+        const auto & dg0 = ds.decode_graphs.at(0);
+        CHK(bool(dg0.pre[0]) && bool(dg0.pre[1]) && bool(dg0.moe_hit));
+
+        // Graphed decode must match eager (graphs disabled) decode identically.
+        {
+            auto eng_e = make_ds41_engine(gg, gcfg, ctx, gfull, {}, 0, true, 0, nullptr, false);
+            eng_e->set_ignore_eos(true);
+            auto & dse = static_cast<Ds41Cuda &>(*eng_e);
+            dse.set_decode_graphs_disabled(true);
+            dse.spec_begin(long_p, 1, 0);
+            uint32_t ecur = dse.spec_tokens(0).at(0);
+            CHK(ecur == seq_toks[0]);
+            for (int s = 0; s < 6; ++s) {
+                ecur = dse.step(ecur, uint32_t(long_p.size()) + uint32_t(s), true, nullptr);
+                CHK(ecur == seq_toks[size_t(s + 1)]);
+            }
         }
 
         auto eng_v = make_ds41_engine(gg, gcfg, ctx, gfull, {}, 0, true, 0, nullptr, false);
@@ -1422,7 +1735,15 @@ void test_fitq2_end_to_end_parity() {
         eng_v->verify(seq_toks.data(), 4, uint32_t(long_p.size()), v_out);
         for (int i = 0; i < 4; ++i) CHK(v_out[i] == seq_toks[size_t(i + 1)]);
         eng_v->commit(2);
-        CHK(eng_v->step(seq_toks[2], uint32_t(long_p.size()) + 2u, true, nullptr) == seq_toks[3]);
+        // Second verify(4) at long_p.size()+2 exercises cached verify HIP graph replay with updated d_pos.
+        uint32_t v_out2[4] = {};
+        eng_v->verify(seq_toks.data() + 2, 4, uint32_t(long_p.size()) + 2u, v_out2);
+        for (int i = 0; i < 4; ++i) CHK(v_out2[i] == seq_toks[size_t(i + 3)]);
+        eng_v->commit(2);
+        CHK(eng_v->step(seq_toks[4], uint32_t(long_p.size()) + 4u, true, nullptr) == seq_toks[5]);
+        const auto & dg0_v = static_cast<Ds41Cuda &>(*eng_v).decode_graphs.at(0);
+        CHK(bool(dg0_v.verify[2].pre[0]) || bool(dg0_v.verify[2].pre[1]));
+        std::fprintf(stderr, "ds41-hip: HIP layer graphs OK (decode pre[0]/pre[1]/moe_hit + verify[4] capture+replay exact vs eager)\n");
     }
 
     std::fprintf(stderr, "ds41-hip: end-to-end FITQ2+Engram+DSpark(GPU+CPU)+prod-shape(D=512,nh=16) parity OK (chunk-vs-lm=%.5f)\n", diff_cl);
@@ -1441,6 +1762,7 @@ int main() {
         test_hc_and_basic_kernels();
         test_indexer_and_mqa_and_dspark();
         test_ds41_wmma_idx();
+        test_ds41_wmma_mqa();
         test_f32_cpu_ref_parity();
         test_fitq2_end_to_end_parity();
     } catch (const std::exception & ex) {

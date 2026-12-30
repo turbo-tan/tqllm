@@ -41,6 +41,11 @@ __device__ __forceinline__ F32Acc zero_f32() {
     return F32Acc{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 }
 
+__device__ __forceinline__ F16Frag zero_f16() {
+    F16Frag z{};
+    return z;
+}
+
 __device__ __forceinline__ BF16Frag zero_bf16() {
     BF16Frag z{};
     return z;
@@ -97,24 +102,10 @@ __device__ __forceinline__ FragT load_16bit_frag_row(const uint16_t * row16, uin
     return __builtin_bit_cast(FragT, U4x2{p[0], p[1]});
 #endif
 }
-}  // namespace detail
-
-// Load one 16x16 FP16 fragment from a 16-byte-aligned 16-half (32-byte) row for row = (lane & 15).
-__device__ __forceinline__ F16Frag load_f16_frag_row(const uint16_t * row16, uint32_t lane) {
-    return detail::load_16bit_frag_row<F16Frag>(row16, lane);
-}
-
-// Load one 16x16 BF16 fragment from a 16-byte-aligned 16-bf16 (32-byte) row for row = (lane & 15).
-__device__ __forceinline__ BF16Frag load_bf16_frag_row(const uint16_t * row16, uint32_t lane) {
-    return detail::load_16bit_frag_row<BF16Frag>(row16, lane);
-}
-
-// Load one transposed 16x16 BF16 fragment (B^T[c][r] = base[r * kStride + c], r in [0,16), c = lane & 15)
-// from 16-byte-aligned row-major LDS with kStride >= 16 and kStride % 16 == 8 (0% bank conflicts on ds_load_b32).
-template <int kStride>
-__device__ __forceinline__ BF16Frag load_bf16_frag_col(const uint16_t * base, uint32_t lane) {
+template <int kStride, class FragT>
+__device__ __forceinline__ FragT load_16bit_frag_col(const uint16_t * base, uint32_t lane) {
     static_assert(kStride >= 16 && (kStride & 15) == 8,
-                  "load_bf16_frag_col requires kStride >= 16 and kStride % 16 == 8 for 0% bank conflicts");
+                  "load_16bit_frag_col requires kStride >= 16 and kStride % 16 == 8 for 0% bank conflicts");
 #if defined(__HIP_DEVICE_COMPILE__)
     const uint32_t c_even = lane & 14u;
     const uint32_t odd = lane & 1u;
@@ -136,7 +127,7 @@ __device__ __forceinline__ BF16Frag load_bf16_frag_col(const uint16_t * base, ui
     const uint32_t uB1 = __builtin_amdgcn_perm(odd ? p3 : q3, odd ? p2 : q2, sel);
     const uint4 half8 = make_uint4(hi ? uB0 : uA0, hi ? uB1 : uA1, hi ? uA0 : uB0, hi ? uA1 : uB1);
 #if defined(__GFX12__)
-    return __builtin_bit_cast(BF16Frag, half8);
+    return __builtin_bit_cast(FragT, half8);
 #else
     const uint4 other = make_uint4(
         tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, half8.x, 16),
@@ -144,13 +135,50 @@ __device__ __forceinline__ BF16Frag load_bf16_frag_col(const uint16_t * base, ui
         tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, half8.z, 16),
         tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, half8.w, 16));
     struct U4x2 { uint4 a, b; };
-    return __builtin_bit_cast(BF16Frag, U4x2{hi ? other : half8, hi ? half8 : other});
+    return __builtin_bit_cast(FragT, U4x2{hi ? other : half8, hi ? half8 : other});
 #endif
 #else
     (void) base;
     (void) lane;
-    return zero_bf16();
+    FragT z{};
+    return z;
 #endif
+}
+}  // namespace detail
+
+// Load one 16x16 FP16 fragment from a 16-byte-aligned 16-half (32-byte) row for row = (lane & 15).
+__device__ __forceinline__ F16Frag load_f16_frag_row(const uint16_t * row16, uint32_t lane) {
+    return detail::load_16bit_frag_row<F16Frag>(row16, lane);
+}
+
+// Load one 16x16 BF16 fragment from a 16-byte-aligned 16-bf16 (32-byte) row for row = (lane & 15).
+__device__ __forceinline__ BF16Frag load_bf16_frag_row(const uint16_t * row16, uint32_t lane) {
+    return detail::load_16bit_frag_row<BF16Frag>(row16, lane);
+}
+
+// Load one transposed 16x16 FP16 fragment (B^T[c][r] = base[r * kStride + c], r in [0,16), c = lane & 15)
+// from 16-byte-aligned row-major LDS with kStride >= 16 and kStride % 16 == 8 (0% bank conflicts on ds_load_b32).
+template <int kStride>
+__device__ __forceinline__ F16Frag load_f16_frag_col(const uint16_t * base, uint32_t lane) {
+    return detail::load_16bit_frag_col<kStride, F16Frag>(base, lane);
+}
+
+// Load one transposed 16x16 BF16 fragment (B^T[c][r] = base[r * kStride + c], r in [0,16), c = lane & 15)
+// from 16-byte-aligned row-major LDS with kStride >= 16 and kStride % 16 == 8 (0% bank conflicts on ds_load_b32).
+template <int kStride>
+__device__ __forceinline__ BF16Frag load_bf16_frag_col(const uint16_t * base, uint32_t lane) {
+    return detail::load_16bit_frag_col<kStride, BF16Frag>(base, lane);
+}
+
+// Clamp finite values to the FP16 representable range while preserving non-finite sentinels (+/-Inf, NaN).
+__device__ __forceinline__ float clamp_f16_finite(float x) {
+    return isfinite(x) ? fminf(fmaxf(x, -65504.0f), 65504.0f) : x;
+}
+
+__device__ __forceinline__ uint2 pack4_f32_to_f16_finite(float4 f) {
+    const __half2 h0 = __floats2half2_rn(clamp_f16_finite(f.x), clamp_f16_finite(f.y));
+    const __half2 h1 = __floats2half2_rn(clamp_f16_finite(f.z), clamp_f16_finite(f.w));
+    return make_uint2(*reinterpret_cast<const uint32_t *>(&h0), *reinterpret_cast<const uint32_t *>(&h1));
 }
 
 // Unconditionally saturate to [-65504, 65504] (matching CUDA idx_clamp_h16 for E8M0 overflow saturation).
@@ -177,7 +205,51 @@ __device__ __forceinline__ FragT load_16bit_frag_from_f32(const float * row16, u
         pack4(*reinterpret_cast<const float4 *>(row16 + 12))});
 #endif
 }
+
+__device__ __forceinline__ void split4_f32_to_f16_pair(float4 f, uint2 & hi, uint2 & lo) {
+    const __half2 h0 = __floats2half2_rn(clamp_f16_finite(f.x), clamp_f16_finite(f.y));
+    const __half2 h1 = __floats2half2_rn(clamp_f16_finite(f.z), clamp_f16_finite(f.w));
+    const float2 hf0 = __half22float2(h0);
+    const float2 hf1 = __half22float2(h1);
+    const float r0 = (isfinite(f.x) && isfinite(hf0.x)) ? clamp_f16_finite(f.x - hf0.x) : 0.0f;
+    const float r1 = (isfinite(f.y) && isfinite(hf0.y)) ? clamp_f16_finite(f.y - hf0.y) : 0.0f;
+    const float r2 = (isfinite(f.z) && isfinite(hf1.x)) ? clamp_f16_finite(f.z - hf1.x) : 0.0f;
+    const float r3 = (isfinite(f.w) && isfinite(hf1.y)) ? clamp_f16_finite(f.w - hf1.y) : 0.0f;
+    const __half2 l0 = __floats2half2_rn(r0, r1);
+    const __half2 l1 = __floats2half2_rn(r2, r3);
+    hi = make_uint2(*reinterpret_cast<const uint32_t *>(&h0), *reinterpret_cast<const uint32_t *>(&h1));
+    lo = make_uint2(*reinterpret_cast<const uint32_t *>(&l0), *reinterpret_cast<const uint32_t *>(&l1));
+}
 }  // namespace detail
+
+// Convert a 16-byte-aligned 16-float row directly into a wave32 16x16 FP16 fragment, preserving non-finite sentinels.
+__device__ __forceinline__ F16Frag load_f16_frag_from_f32_finite(const float * row16, uint32_t lane) {
+    return detail::load_16bit_frag_from_f32<F16Frag>(row16, lane, pack4_f32_to_f16_finite);
+}
+
+// Convert a 16-byte-aligned 16-float row into residual-split hi + lo FP16 fragments (~22-bit precision) in one load.
+__device__ __forceinline__ void load_f16_frag_pair_from_f32(const float * row16, uint32_t lane,
+                                                            F16Frag & hi, F16Frag & lo) {
+#if defined(__GFX12__)
+    const float * p = row16 + ((lane >> 4) << 3);
+    struct U2x2 { uint2 a, b; };
+    U2x2 h{}, l{};
+    detail::split4_f32_to_f16_pair(*reinterpret_cast<const float4 *>(p), h.a, l.a);
+    detail::split4_f32_to_f16_pair(*reinterpret_cast<const float4 *>(p + 4), h.b, l.b);
+    hi = __builtin_bit_cast(F16Frag, h);
+    lo = __builtin_bit_cast(F16Frag, l);
+#else
+    (void) lane;
+    struct U2x4 { uint2 a, b, c, d; };
+    U2x4 h{}, l{};
+    detail::split4_f32_to_f16_pair(*reinterpret_cast<const float4 *>(row16 + 0), h.a, l.a);
+    detail::split4_f32_to_f16_pair(*reinterpret_cast<const float4 *>(row16 + 4), h.b, l.b);
+    detail::split4_f32_to_f16_pair(*reinterpret_cast<const float4 *>(row16 + 8), h.c, l.c);
+    detail::split4_f32_to_f16_pair(*reinterpret_cast<const float4 *>(row16 + 12), h.d, l.d);
+    hi = __builtin_bit_cast(F16Frag, h);
+    lo = __builtin_bit_cast(F16Frag, l);
+#endif
+}
 
 // Convert a 16-byte-aligned 16-float row directly into a wave32 16x16 FP16 fragment, saturating +/-Inf to +/-65504.
 __device__ __forceinline__ F16Frag load_f16_frag_from_f32_sat(const float * row16, uint32_t lane) {
