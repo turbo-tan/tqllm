@@ -918,43 +918,13 @@ struct MixedExpertCache::State {
     // When `allow_slot_layout` is true, also accepts uniform-slot formats (e.g. X3) via `expert_slot_layout()`.
     bool probe_one_projection(int layer, int p, uint32_t type, size_t raw_bytes, bool allow_slot_layout,
                               Mat & out_mat, size_t & out_stride, size_t & out_aux_stride) const {
-        const int f = ff_of(layer);
-        const int cols = p == 2 ? f : hidden;
-        const int rows = p == 2 ? hidden : f;
-        const auto * format = expert_weight_format(type);
-        if (!format || format->basis() != Basis::Plain || rows <= 0 || cols <= 0 || raw_bytes == 0)
+        const int f = ff_of(layer), cols = p == 2 ? f : hidden, rows = p == 2 ? hidden : f;
+        bool is_slot = false;
+        if (!probe_expert_bank_projection(type, rows, cols, raw_bytes, allow_slot_layout, /*allow_full_load=*/false,
+                                          out_mat, out_stride, out_aux_stride, &is_slot))
             return false;
-        size_t slot = 0;
-        if (format->expert_slot_layout(type, rows, cols, raw_bytes, slot)) {
-            if (!allow_slot_layout || !slot || slot > UINT32_MAX) return false;
-            format->check_expert_support();
-            format->warm_expert_bank(rows, cols, slot);
-            out_mat = {nullptr, type, rows, cols, nullptr, format, nullptr, uint32_t(slot)};
-            out_stride = slot;
-            out_aux_stride = 0;
-            return true;
-        }
-        if (!format->has_load_into() || (raw_bytes % size_t(rows)) != 0) return false;
-        const size_t w_rb = format->row_bytes(cols);
-        const size_t a_rb = format->aux_row_bytes(cols);
-        if (!w_rb) return false;
-        std::vector<char> one_raw(raw_bytes / size_t(rows), 0);
-        std::vector<char> one_w(w_rb, 0);
-        std::vector<char> one_a(a_rb, 0);
-        Mat pm{};
-        if (!format->load_into(one_raw.data(), one_raw.size(), 1, cols,
-                               one_w.data(), w_rb, a_rb ? one_a.data() : nullptr, a_rb, pm) ||
-            !pm.fmt || pm.fmt->basis() != Basis::Plain ||
-            pm.fmt->row_bytes(cols) != w_rb || pm.fmt->aux_row_bytes(cols) != a_rb)
-            return false;
-        pm.fmt->check_expert_support();
-        pm.p = nullptr;
-        pm.aux = nullptr;
-        pm.rows = rows;
-        pm.cols = cols;
-        out_mat = pm;
-        out_stride = w_rb * size_t(rows);
-        out_aux_stride = a_rb * size_t(rows);
+        out_mat.fmt->check_expert_support();
+        if (is_slot) out_mat.fmt->warm_expert_bank(rows, cols, out_stride);
         return true;
     }
     // The layer's bank rebuilt at cap_of(layer) slots, the experts `keep` (resident in it; ascending id into slots 0.., the

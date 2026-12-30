@@ -405,4 +405,68 @@ public:
 // what it applied; a no-op when neither exists.
 void apply_layer_slots(MixedExpertCache & cache, const std::string & experts_path, int slots,
                        const char * env = "TQFN_LAYER_SLOTS");
+
+// Single source of truth for a projection's per-slot byte layout in MixedExpertCache (slot formats, 1-zero-row
+// load_into probe, and optional host-only zero-matrix load() probe matching MixedExpertCache::create()).
+// Returns true and sets out_mat/out_stride/out_aux_stride (with device pointers cleared); does not allocate GPU memory.
+inline bool probe_expert_bank_projection(uint32_t type, int rows, int cols, size_t raw_bytes,
+                                         bool allow_slot_layout, bool allow_full_load,
+                                         Mat & out_mat, size_t & out_stride, size_t & out_aux_stride,
+                                         bool * out_is_slot = nullptr) {
+    if (out_is_slot) *out_is_slot = false;
+    const auto * format = expert_weight_format(type);
+    if (!format || format->basis() != Basis::Plain || rows <= 0 || cols <= 0 || raw_bytes == 0) return false;
+    size_t slot = 0;
+    if (format->expert_slot_layout(type, rows, cols, raw_bytes, slot)) {
+        if (!allow_slot_layout || !slot || slot > UINT32_MAX) return false;
+        out_mat = {nullptr, type, rows, cols, nullptr, format, nullptr, uint32_t(slot)};
+        out_stride = slot;
+        out_aux_stride = 0;
+        if (out_is_slot) *out_is_slot = true;
+        return true;
+    }
+    if (format->has_load_into() && (raw_bytes % size_t(rows)) == 0) {
+        const size_t w_rb = format->row_bytes(cols), a_rb = format->aux_row_bytes(cols);
+        if (w_rb) {
+            std::vector<char> one_raw(raw_bytes / size_t(rows), 0), one_w(w_rb, 0), one_a(a_rb, 0);
+            Mat pm{};
+            if (format->load_into(one_raw.data(), one_raw.size(), 1, cols,
+                                  one_w.data(), w_rb, a_rb ? one_a.data() : nullptr, a_rb, pm) &&
+                pm.fmt && pm.fmt->basis() == Basis::Plain &&
+                pm.fmt->row_bytes(cols) == w_rb && pm.fmt->aux_row_bytes(cols) == a_rb) {
+                pm.p = nullptr; pm.aux = nullptr; pm.rows = rows; pm.cols = cols;
+                out_mat = pm;
+                out_stride = w_rb * size_t(rows);
+                out_aux_stride = a_rb * size_t(rows);
+                return true;
+            }
+        }
+    }
+    if (!allow_full_load) return false;
+    std::vector<char> zeros(raw_bytes, 0);
+    std::vector<std::vector<char>> held;
+    std::vector<std::pair<const void *, size_t>> allocs;
+    held.reserve(4);
+    Upload keep = [&](const void * data, size_t bytes) -> const void * {
+        if (!bytes) { held.emplace_back(); allocs.emplace_back(nullptr, 0); return nullptr; }
+        if (!data) return nullptr;
+        const auto * src = static_cast<const char *>(data);
+        held.emplace_back(src, src + bytes);
+        allocs.emplace_back(held.back().data(), bytes);
+        return held.back().data();
+    };
+    Mat m = format->load(zeros, rows, cols, keep, nullptr);
+    if (!m.fmt || m.fmt->basis() != Basis::Plain || !m.fmt->row_bytes(cols)) return false;
+    const size_t stride = m.fmt->row_bytes(cols) * size_t(rows);
+    const size_t aux_stride = m.fmt->aux_row_bytes(cols) * size_t(rows);
+    auto matches = [&](const void * ptr, size_t bytes) {
+        return ptr && std::any_of(allocs.begin(), allocs.end(), [&](const auto & a) { return a.first == ptr && a.second == bytes; });
+    };
+    if (!stride || !matches(m.p, stride) || (aux_stride && !matches(m.aux, aux_stride))) return false;
+    m.p = nullptr; m.aux = nullptr;
+    out_mat = m;
+    out_stride = stride;
+    out_aux_stride = aux_stride;
+    return true;
+}
 } // namespace tqllm

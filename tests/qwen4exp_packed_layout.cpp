@@ -487,6 +487,98 @@ int main() {
               "check_packed_layouts refuses shifted mixed Q4_K + FNT_SLOTS layout");
     }
 
+    // 8. Unit check: content-dependent load() formats compared against a real MixedExpertCache bank's stride/aux_stride.
+    {
+        auto check_bank_format = [&](const char * label, uint32_t type, const std::vector<char> & raw, bool expect_repack_accept) {
+            constexpr int h = 256, ff = 256;
+            const std::array<tqllm::ExpertPayload, 3> p{{
+                {type, {raw.data(), raw.size()}},
+                {type, {raw.data(), raw.size()}},
+                {type, {raw.data(), raw.size()}},
+            }};
+            auto src = [&](int, int) { return p; };
+            size_t blk = 0;
+            std::vector<char> dummy(1 << 20, 0);
+            tqllm::MixedExpertCache cache(1, 1, h, ff, 1, size_t(64) << 20, src, nullptr);
+            cache.set_prepacked([&](int, int e) { return dummy.data() + size_t(e) * blk; }, false);
+            (void) cache.prepare(0, {0});
+            for (int k = 0; k < 3; ++k) {
+                const auto m = cache.bank_mat(0, k);
+                blk += (m.fmt->row_bytes(ff) + m.fmt->aux_row_bytes(ff)) * size_t(h);
+            }
+            const auto bl = cache.bank_layout(0);
+            std::array<size_t, 6> bank{};
+            for (size_t k = 0; k < 6; ++k) bank[k] = bl.piece[k];
+            const auto want = tqllm::packed_layer_parts(p, h, ff);
+            check(want == bank,
+                  std::string(label) + ": packed_layer_parts matches bank stride/aux (got " +
+                      std::to_string(want[0]) + "+" + std::to_string(want[1]) + ", bank " +
+                      std::to_string(bank[0]) + "+" + std::to_string(bank[1]) + ")");
+            const auto repacked = repack_expert(p, h, ff, false);
+            tqllm::PackedExperts pk;
+            pk.layers = 1;
+            pk.experts = 1;
+            pk.sizes.resize(1);
+            for (size_t k = 0; k < 6; ++k) pk.sizes[0][k] = repacked[k].size();
+            std::string err;
+            try { tqllm::check_packed_layouts(pk, h, ff, src); } catch (const std::runtime_error & e) { err = e.what(); }
+            if (expect_repack_accept) {
+                check(err.empty(), std::string(label) + ": check_packed_layouts accepts matching repack_expert pack" +
+                                       (err.empty() ? "" : " (got: " + err + ")"));
+                pk.sizes[0][1] += 64;
+                std::string bad_err;
+                try { tqllm::check_packed_layouts(pk, h, ff, src); } catch (const std::runtime_error & e) { bad_err = e.what(); }
+                check(bad_err.find("was written for another card or version") != std::string::npos,
+                      std::string(label) + ": check_packed_layouts refuses shifted aux size");
+            } else {
+                check(err.find("was written for another card or version") != std::string::npos,
+                      std::string(label) + ": check_packed_layouts refuses mismatched repack_expert pack (got: " +
+                          (err.empty() ? "accepted" : err) + ")");
+            }
+        };
+
+        // Q4_0 256x256 with differing block scales (repack_expert produces U4H 32768+8192; zero-probed bank uses W4S 32768+1024).
+        {
+            const size_t nb = size_t(256) * 256 / 32;
+            std::vector<char> raw(nb * 18, 0);
+            for (size_t b = 0; b < nb; ++b) {
+                const uint16_t d = uint16_t(0x3000 + (b % 256));
+                std::memcpy(raw.data() + b * 18, &d, 2);
+            }
+            check_bank_format("Q4_0 differing scales", tqllm::GGML_Q4_0, raw, false);
+        }
+        // Q4_0 256x256 with uniform non-zero scales per 128-group (both bank and repack_expert use W4S 32768+1024).
+        {
+            const size_t nb = size_t(256) * 256 / 32;
+            std::vector<char> raw(nb * 18, 0);
+            for (size_t b = 0; b < nb; ++b) {
+                const uint16_t d = uint16_t(0x3000 + (b / 4) % 256);
+                std::memcpy(raw.data() + b * 18, &d, 2);
+            }
+            check_bank_format("Q4_0 uniform scales", tqllm::GGML_Q4_0, raw, true);
+        }
+        // FP8T 256x256 (memcmp checks per-row scale consistency only; layout is 65536+1024).
+        {
+            const size_t nb = size_t(256) * (256 / 128);
+            std::vector<char> raw(nb * 132, 0);
+            for (size_t r = 0; r < 256; ++r) {
+                const float sc = 0.01f * float(r + 1);
+                for (size_t b = 0; b < 2; ++b) std::memcpy(raw.data() + (r * 2 + b) * 132, &sc, 4);
+            }
+            check_bank_format("FP8T uniform row scales", tqllm::GGML_FP8T, raw, true);
+        }
+        // NVFP4G 256x256 (memcmp checks per-row global scale consistency only; layout is 32768+5120).
+        {
+            const size_t nb = size_t(256) * (256 / 128);
+            std::vector<char> raw(nb * 76, 0);
+            for (size_t r = 0; r < 256; ++r) {
+                const float sc = 0.02f * float(r + 1);
+                for (size_t b = 0; b < 2; ++b) std::memcpy(raw.data() + (r * 2 + b) * 76, &sc, 4);
+            }
+            check_bank_format("NVFP4G uniform row scales", tqllm::GGML_NVFP4G, raw, true);
+        }
+    }
+
     std::printf("%d failure(s)\n", g_failures);
     return g_failures ? 1 : 0;
 }

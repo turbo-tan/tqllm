@@ -373,8 +373,9 @@ void run() {
         const auto here = repack_expert(p, h, ff, false);
         std::array<size_t, 6> want{};
         for (size_t k = 0; k < 6; ++k) want[k] = here[k].size();
-        const size_t codes = size_t(h) * ff, scales = codes / 32 * 2;
+        const size_t codes = size_t(h) * ff;
         const bool four = want[4] == codes / 2;
+        const size_t scales = codes / 32 * (four ? 2 : 4);
         ok(want[4] == (four ? codes / 2 : codes) && want[5] == scales && four == tqllm::has_mma_m16n8(), "1856-column rows are 4-bit on a tensor-core card, 8-bit on others");
         auto there = here;
         there[4].assign(four ? codes : codes / 2, 0);
