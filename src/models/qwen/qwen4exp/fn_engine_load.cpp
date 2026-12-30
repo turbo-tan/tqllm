@@ -627,6 +627,10 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     require(external.layers == c.layers && external.experts == (keep_map.empty() ? c.experts : keep_k), "packed experts do not match the model");
     // --split layer: only this rank's layers are copied into pinned memory (map + base[l] stays valid for them)
     if (run.split) { external.lo = int(run.lr.lo); external.hi = int(run.lr.hi); }
+    require(!external.tiled || tile_banks, "this expert pack is stored tiled (sm_80+ layout); below sm_80 use the GGUF, not the pack");
+    check_packed_layouts(external, c.hidden, c.expert_ff, [&](int l, int e) {
+        return checkpoint.expert_payload(l, e);
+    });
     const auto span = packed_span(external.base, external.block, external.experts, std::max(0, external.lo), std::min(external.layers, external.hi));
     const size_t held = size_t(span.second - span.first);
     // TQFN_PACK_SHARE=1: instead of one pinned copy per process, map this rank's slice of the pack file read-only and pin the

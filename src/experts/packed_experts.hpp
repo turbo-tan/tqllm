@@ -94,6 +94,52 @@ inline void check_packed_layout(const PackedExperts & pe, int layer, const std::
                                                      std::to_string(parts[k]) + "); write the file again on this machine");
 }
 
+// Piece byte sizes (gate/up/down data and aux) expected for one layer on this device. Slot formats report their exact
+// slot size through expert_slot_layout without invoking load(), avoiding GPU scratch allocations for formats like X3.
+inline std::array<size_t, 6> packed_layer_parts(const std::array<ExpertPayload, 3> & payload, int hidden, int ff) {
+    std::array<size_t, 6> parts{};
+    for (int p = 0; p < 3; ++p) {
+        const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+        const auto & ep = payload[size_t(p)];
+        const WeightFormat * fmt = expert_weight_format(ep.type);
+        packed_detail::need(fmt != nullptr, "missing expert format");
+        size_t slot = 0;
+        if (fmt->expert_slot_layout(ep.type, rows, cols, ep.bytes.size, slot)) {
+            parts[size_t(2 * p)] = slot;
+            parts[size_t(2 * p + 1)] = 0;
+            continue;
+        }
+        packed_detail::need(ep.bytes.data != nullptr || ep.bytes.size == 0, "null expert payload");
+        std::vector<std::vector<char>> pieces;
+        std::vector<const void *> where;
+        pieces.reserve(4);
+        Upload keep = [&](const void * data, size_t bytes) {
+            if (!bytes) {
+                pieces.emplace_back();
+            } else {
+                packed_detail::need(data != nullptr, "null upload buffer");
+                const auto * src = static_cast<const char *>(data);
+                pieces.emplace_back(src, src + bytes);
+            }
+            where.push_back(pieces.back().data());
+            return pieces.back().data();
+        };
+        const auto m = fmt->load(std::vector<char>(ep.bytes.data, ep.bytes.data + ep.bytes.size), rows, cols, keep, nullptr);
+        for (size_t k = 0; k < pieces.size(); ++k) {
+            if (m.p && where[k] == m.p) parts[size_t(2 * p)] = pieces[k].size();
+            else if (m.aux && where[k] == m.aux) parts[size_t(2 * p + 1)] = pieces[k].size();
+        }
+        packed_detail::need(parts[size_t(2 * p)] > 0, std::string(fmt->name()) + ": loader produced no row data");
+    }
+    return parts;
+}
+
+inline void check_packed_layouts(const PackedExperts & pe, int hidden, int ff, const MixedExpertCache::Source & source) {
+    packed_detail::need(pe.layers >= 0 && pe.sizes.size() >= size_t(pe.layers), "invalid pack metadata");
+    for (int l = std::max(0, pe.lo); l < std::min(pe.hi, pe.layers); ++l)
+        check_packed_layout(pe, l, packed_layer_parts(source(l, 0), hidden, ff));
+}
+
 // Each projection's device format (what the grouped kernels see), from one expert's payload
 inline std::array<const WeightFormat *, 3> expert_device_formats(const std::array<ExpertPayload, 3> & payload, int hidden, int ff) {
     std::array<const WeightFormat *, 3> f{};
