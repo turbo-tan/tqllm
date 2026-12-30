@@ -2,11 +2,14 @@
 // Native AMD ROCm/HIP wave32 device primitives for RDNA3 / RDNA4 (gfx11xx / gfx12xx).
 // Route, never emulate: no software emulation of NVIDIA mma.sync m16n8 or ldmatrix.
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #ifndef TQLLM_HIP_SHIM_API
 #error "hip_device.cuh requires src/backends/hip/shim ahead of system CUDA headers"
 #endif
 
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -88,6 +91,47 @@ __device__ __forceinline__ int dp4a_u8s8(unsigned int a, int b, int c) {
     (void) b;
     return c;
 #endif
+}
+
+template <typename T>
+__device__ __forceinline__ float to_f(T v);
+template <>
+__device__ __forceinline__ float to_f<__half>(__half v) {
+    return __half2float(v);
+}
+template <>
+__device__ __forceinline__ float to_f<__nv_bfloat16>(__nv_bfloat16 v) {
+    return __bfloat162float(v);
+}
+
+template <bool F32>
+inline void * out_col(void * y, int col, int ldy) noexcept {
+    const size_t off = size_t(col) * size_t(ldy);
+    if constexpr (F32) return static_cast<float *>(y) + off;
+    return static_cast<__nv_bfloat16 *>(y) + off;
+}
+
+// Avoid an RDNA4 (gfx1201, 4 SEs) hardware dispatch cliff when ceil(grid.x / 4) is a non-zero
+// multiple of 128 (grid.x in [512*m - 3, 512*m] for m >= 1). Padding by 8 empty early-return
+// CTAs (every kernel checks row >= rows before any memory access or barrier) restores full
+// bandwidth with bit-identical math.
+constexpr uint64_t kMaxWave4GridX = uint64_t(std::numeric_limits<uint32_t>::max()) / 128u;
+
+constexpr uint64_t pad_grid_x_value(uint64_t gx) noexcept {
+    if (gx >= 509u && (((gx + 3u) >> 2) & 127u) == 0u && gx <= kMaxWave4GridX - 8u) return gx + 8u;
+    return gx;
+}
+static_assert(pad_grid_x_value(0u) == 0u && pad_grid_x_value(508u) == 508u);
+static_assert(pad_grid_x_value(509u) == 517u && pad_grid_x_value(512u) == 520u);
+static_assert(pad_grid_x_value(513u) == 513u && pad_grid_x_value(1020u) == 1020u);
+static_assert(pad_grid_x_value(1021u) == 1029u && pad_grid_x_value(1024u) == 1032u);
+static_assert(pad_grid_x_value(kMaxWave4GridX) == kMaxWave4GridX);
+
+inline unsigned pad_grid_x(uint64_t raw_gx, const char * name) {
+    if (raw_gx > kMaxWave4GridX) {
+        throw std::invalid_argument(std::string(name) + ": launch grid.x * block.x overflows uint32");
+    }
+    return static_cast<unsigned>(pad_grid_x_value(raw_gx));
 }
 
 }  // namespace tqllm_hip

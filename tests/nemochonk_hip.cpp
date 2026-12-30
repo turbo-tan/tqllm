@@ -124,7 +124,7 @@ void test_bf16_shim_and_stubs() {
     CHECK(!tqllm_cuda::mmq_supports(0, 128));
     bool threw = false;
     try {
-        tqllm_cuda::dense_requant_from_fp(true, 0, nullptr, nullptr, nullptr, 32, 64, nullptr);
+        tqllm_cuda::dense_requant_from_fp(true, 1, nullptr, nullptr, nullptr, 32, 64, nullptr);
     } catch (const std::runtime_error &) {
         threw = true;
     }
@@ -1714,33 +1714,14 @@ void test_end_to_end_engine_parity() {
     std::filesystem::create_directories(dir);
 
     constexpr int latent = 64, ff_exp = 128, ctx = 64;
-    auto add_mxfp4_experts = [](GgufWriter & g, nemochonk_test::Rng & rng, const std::string & pl) {
-        auto make_raw = [&](int rows, int cols, int n_exp) {
-            const int nb = cols / 32;
-            std::vector<char> raw(size_t(n_exp) * size_t(rows) * size_t(nb) * 17u);
-            for (int e = 0; e < n_exp; ++e) {
-                for (int r = 0; r < rows; ++r) {
-                    for (int b = 0; b < nb; ++b) {
-                        char * dst = raw.data() + ((size_t(e) * size_t(rows) + size_t(r)) * size_t(nb) + size_t(b)) * 17u;
-                        dst[0] = char(uint8_t(123));  // E8M0 scale = 2^-4 = 0.0625
-                        for (int j = 0; j < 16; ++j) dst[1 + j] = char(uint8_t(rng.next_u32() & 0xffu));
-                    }
-                }
-            }
-            return raw;
-        };
-        g.add_tensor(pl + "ffn_up_exps.weight", GGML_MXFP4, {latent, ff_exp, MiniDims::n_exp},
-                     make_raw(ff_exp, latent, MiniDims::n_exp));
-        g.add_tensor(pl + "ffn_down_exps.weight", GGML_MXFP4, {ff_exp, latent, MiniDims::n_exp},
-                     make_raw(latent, ff_exp, MiniDims::n_exp));
-    };
-
-    GgufWriter gw = mini_nemochonk(latent, ff_exp, ctx, add_mxfp4_experts);
+    GgufWriter gw = mini_nemochonk(latent, ff_exp, ctx, [](GgufWriter & g, nemochonk_test::Rng & rng, const std::string & pl) {
+        add_mxfp4_experts(g, rng, pl, latent, ff_exp);
+    });
     const auto gguf_path = dir / "mini_mxfp4.gguf";
     gw.write(gguf_path.string());
 
-    // Explicit unsupported --dense-quant modes must be refused up-front on HIP before loading weights.
-    for (const char * dq : {"q8_0", "fp8", "nvfp4"}) {
+    // Explicit unsupported --dense-quant modes (fp8, nvfp4) must be refused up-front on HIP before loading weights.
+    for (const char * dq : {"fp8", "nvfp4"}) {
         EngineOptions bad_dq;
         bad_dq.fit = false;
         bad_dq.fit_target_mb = 64;
@@ -1758,13 +1739,13 @@ void test_end_to_end_engine_parity() {
     const NemoChonkConfig cfg = nemochonk_parse_config(g);
     nemochonk_validate_schema(g, cfg);
 
-    // Direct C++ engine entrypoint must also refuse unsupported --dense-quant up-front on HIP.
-    {
+    // Direct C++ engine entrypoint must also refuse unsupported --dense-quant (fp8/nvfp4) up-front on HIP.
+    for (NemoChonkDenseQuant bad_q : {NemoChonkDenseQuant::Fp8, NemoChonkDenseQuant::NvFp4}) {
         bool threw = false;
         try {
             (void) make_nemochonk_engine(g, cfg, uint32_t(ctx), {0, uint32_t(cfg.n_layer)}, {},
                                          size_t(8) << 20, size_t(64) << 20, nullptr, 0, false, true, -1,
-                                         NemoChonkDenseQuant::Q8_0);
+                                         bad_q);
         } catch (const std::invalid_argument &) {
             threw = true;
         }
@@ -1781,7 +1762,7 @@ void test_end_to_end_engine_parity() {
     EngineOptions opts;
     opts.fit = false;
     opts.fit_target_mb = 64;
-    opts.dense_quant = "auto";  // auto must fall back cleanly to Off on non-MMA HIP devices
+    opts.dense_quant = "off";  // exact BF16 parity; Q8_0 / auto dense-quant parity is covered in tests/q8_hip.cpp
     Model model(gguf_path.string(), "", uint32_t(ctx), 1, opts);
 
     // 1. Cold batched prompt prefill across n = 1, 7, 12, 17, 20 via spec_begin vs CPU reference

@@ -225,6 +225,7 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/device_caps_hip.cpp
   ${TQ_HIP_SRC}/kv_memory_hip.cpp
   ${TQ_HIP_SRC}/fp_hip.hip
+  ${TQ_HIP_SRC}/q8_hip.hip
   ${TQ_HIP_SRC}/mxfp4_hip.hip
   ${TQ_HIP_SRC}/mxfp4_experts_hip.hip
   ${TQ_HIP_SRC}/fitq2_act_hip.hip
@@ -311,6 +312,12 @@ if(BUILD_TESTING)
   target_link_libraries(test-nemochonk-hip PRIVATE tqllm-nemochonk-host tqllm)
   add_test(NAME nemochonk-hip COMMAND test-nemochonk-hip)
 
+  add_executable(test-q8-hip tests/q8_hip.cpp)
+  target_include_directories(test-q8-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_include_directories(test-q8-hip PRIVATE ${TQ_HIP_SRC})
+  target_link_libraries(test-q8-hip PRIVATE tqllm-nemochonk-host tqllm)
+  add_test(NAME q8-hip COMMAND test-q8-hip)
+
   add_executable(test-fitq2-hip tests/fitq2_hip.cpp)
   target_include_directories(test-fitq2-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
   target_include_directories(test-fitq2-hip PRIVATE ${TQ_HIP_SRC})
@@ -323,6 +330,6 @@ if(BUILD_TESTING)
   target_link_libraries(test-ds41-hip PRIVATE tqllm-ds41-host tqllm)
   add_test(NAME ds41-hip COMMAND test-ds41-hip)
 
-  list(APPEND TQLLM_BACKEND_GPU_TESTS kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device nemochonk-hip fitq2-hip ds41-hip)
+  list(APPEND TQLLM_BACKEND_GPU_TESTS kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device nemochonk-hip q8-hip fitq2-hip ds41-hip)
   set_tests_properties(${TQLLM_BACKEND_GPU_TESTS} PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
 endif()

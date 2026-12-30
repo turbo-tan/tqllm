@@ -29,7 +29,6 @@ void register_tqv12() {}
 void register_tqt() {}
 void register_fnt() {}
 void register_tq3() {}
-void register_i8h() {}
 void register_gsq_q2() {}
 void register_x3() {}
 void register_mxfp8() {}
@@ -94,10 +93,7 @@ void Fp8Gemm::gemm_mxfp8_packed_f32(const uint8_t *, int, int, int, float *, int
     hip_unsupported("Fp8Gemm::gemm_mxfp8_packed_f32");
 }
 
-// ---- Optional dense requant / NVFP4 / MMQ / U4H / UDQ CUDA-only paths ----
-void dense_requant_from_fp(bool, int, const void *, uint8_t *, void *, int, int, cudaStream_t) {
-    hip_unsupported("dense_requant_from_fp");
-}
+// ---- Optional NVFP4 / MMQ / U4H / UDQ CUDA-only paths (Q8E dense_requant_from_fp lives in q8_hip.hip) ----
 bool nvfp4_mma_available() { return false; }
 void nvfp4_quantize_act_h(const __half *, int, int, uint8_t *, uint8_t *, float *, cudaStream_t) {
     hip_unsupported("nvfp4_quantize_act_h");

@@ -154,4 +154,27 @@ inline void add_rate_groups(GgufWriter & g, const std::string & name, uint64_t c
     g.add_tensor(name + ".group", tqllm::GGML_I8, {uint64_t(group.size())}, group);
 }
 
+// Writes synthetic GGML_MXFP4 routed expert stacks for mini_nemochonk().
+inline void add_mxfp4_experts(GgufWriter & g, Rng & rng, const std::string & pl,
+                              int latent, int ff_exp, int n_exp = MiniDims::n_exp) {
+    auto make_raw = [&](int rows, int cols) {
+        const int nb = cols / 32;
+        std::vector<char> raw(size_t(n_exp) * size_t(rows) * size_t(nb) * 17u);
+        for (int e = 0; e < n_exp; ++e) {
+            for (int r = 0; r < rows; ++r) {
+                for (int b = 0; b < nb; ++b) {
+                    char * dst = raw.data() + ((size_t(e) * size_t(rows) + size_t(r)) * size_t(nb) + size_t(b)) * 17u;
+                    dst[0] = char(uint8_t(123));  // E8M0 scale = 2^-4 = 0.0625
+                    for (int j = 0; j < 16; ++j) dst[1 + j] = char(uint8_t(rng.next_u32() & 0xffu));
+                }
+            }
+        }
+        return raw;
+    };
+    g.add_tensor(pl + "ffn_up_exps.weight", tqllm::GGML_MXFP4, {uint64_t(latent), uint64_t(ff_exp), uint64_t(n_exp)},
+                 make_raw(ff_exp, latent));
+    g.add_tensor(pl + "ffn_down_exps.weight", tqllm::GGML_MXFP4, {uint64_t(ff_exp), uint64_t(latent), uint64_t(n_exp)},
+                 make_raw(latent, ff_exp));
+}
+
 }  // namespace nemochonk_test
