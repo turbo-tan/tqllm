@@ -337,7 +337,7 @@ void QsaGather::reset_cache(const void * keys, cudaStream_t stream) {
     ck(cudaMemsetAsync(stamp_, 0, size_t(cache_rows_) * sizeof(uint32_t), stream), "reset_cache(stamp)");
     ck(cudaMemsetAsync(counters_ + 2, 0, sizeof(unsigned long long), stream), "reset_cache(epoch)");
     cached_keys_ = keys;
-    cached_below_ = 0;
+    cached_below_ = replay_below_;  // a kept graph can fill these cells again without a run() here
 }
 void QsaGather::run(const int32_t * positions, const uint8_t * valid, int tokens, int width, int first_cells,
                     const void * keys, const void * values, cudaStream_t stream, int host_cells, int written_from,
@@ -351,10 +351,11 @@ void QsaGather::run(const int32_t * positions, const uint8_t * valid, int tokens
     // other K/V, or rows rewritten at or below a cell the cache may hold: start empty, never serve a stale row.
     // Outside graph capture (including eager DFlash2 tree steps where d_pos != nullptr), reset immediately; inside capture,
     // the caller refreshed outside capture before epoch/key switches.
-    if (cache_rows_ && (keys != cached_keys_ || written_from < cached_below_)) {
+    if (cache_rows_) {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        if (!d_pos || (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone))
-            reset_cache(keys, stream);
+        const bool capturing = cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone;
+        if ((keys != cached_keys_ || written_from < cached_below_) && (!d_pos || !capturing)) reset_cache(keys, stream);
+        if (capturing) replay_below_ = std::max(replay_below_, cached);
     }
     cached_below_ = std::max(cached_below_, cached);
     uint32_t * const cache_ctl = cached > 0 ? reinterpret_cast<uint32_t *>(counters_ + 2) : nullptr;

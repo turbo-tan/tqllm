@@ -270,6 +270,7 @@ private:
     int cache_rows_ = 0; int * tag_ = nullptr; uint32_t * stamp_ = nullptr; void * ck_ = nullptr; void * cv_ = nullptr;
     unsigned long long * counters_ = nullptr;  // [0..1] host rows / cache hits; [2] packed cache_epoch + miss_count
     const void * cached_keys_ = nullptr; int cached_below_ = 0;  // the K/V the cache holds rows of, cells it may hold
+    int replay_below_ = 0;  // cells a captured graph may cache when it is replayed; survives reset_cache()
 };
 
 }  // namespace tqllm_cuda

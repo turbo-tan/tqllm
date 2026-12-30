@@ -368,6 +368,31 @@ static void runs_inside_graph_capture_dpos() {
     cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(st);
 }
 
+// R7: a kept graph fills the cache on replay without run() on the host. After a reset, a replay and a rewrite of a row it
+// cached, an eager call must not serve the old row (found in review by @fdematos).
+static void rewrite_after_replay_is_not_stale() {
+    Rows r(512, 512);
+    Device<__nv_bfloat16> k(r.keys.size()), v(r.values.size()); k.put(r.keys); v.put(r.values);
+    Device<int> d_pos(1); d_pos.put({255});
+    tqllm_cuda::QsaGather g(512, r.row_bytes(), 1024, 2048);
+    g.reset_cache(k.p, nullptr);
+    Selection s(1, 1, 256); s.positions[0] = 17; s.valid[0] = 1;
+    Device<int32_t> dp(1); Device<uint8_t> dm(1); dp.put(s.positions); dm.put(s.valid);
+    cudaStream_t st; ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
+    ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    g.run(dp.p, dm.p, 1, 1, 256, k.p, v.p, st, 64, 255, d_pos.p, 1);
+    ck(cudaStreamEndCapture(st, &graph)); ck(cudaGraphInstantiate(&exec, graph, 0));
+    g.reset_cache(k.p, st);
+    ck(cudaGraphLaunch(exec, st)); ck(cudaStreamSynchronize(st));  // row 17 is cached now
+    for (size_t i = 17 * r.row; i < 18 * r.row; ++i) { r.keys[i] = __float2bfloat16(7.f); r.values[i] = __float2bfloat16(-7.f); }
+    k.put(r.keys); v.put(r.values);
+    g.run(dp.p, dm.p, 1, 1, 256, k.p, v.p, st, 64, 17, d_pos.p, 1);
+    ck(cudaStreamSynchronize(st));
+    verify_gather(g, s, r);
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(st);
+}
+
 // A gather whose row cache does not fit throws "out of memory" and frees what it had allocated (no destructor runs on a
 // throwing constructor): the caller then attends in place (3.3 gate, 16 GB card). The K cache takes ~60 % of free memory
 // so the V cache fails; the old code kept the K cache.
@@ -642,6 +667,7 @@ int main(int argc, char ** argv) {
         {"rewrite_invalidates_cache", rewrite_invalidates_cache},
         {"runs_inside_graph_capture", runs_inside_graph_capture},
         {"runs_inside_graph_capture_dpos", runs_inside_graph_capture_dpos},
+        {"rewrite_after_replay_is_not_stale", rewrite_after_replay_is_not_stale},
         {"aliased_blocks_do_not_ping_pong", aliased_blocks_do_not_ping_pong},
         {"working_set_131k_retains_hits", working_set_131k_retains_hits},
         {"lru_evicts_least_recently_used_way", lru_evicts_least_recently_used_way},
