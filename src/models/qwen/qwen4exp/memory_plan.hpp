@@ -274,6 +274,7 @@ inline void format_binary_bytes(char * dst, size_t n, size_t bytes) {
     else
         std::snprintf(dst, n, "%.0f MiB", double(bytes) / double(kMiB));
 }
+// No percentage here: the cost differs between cards.
 inline constexpr const char * kPleHostGatherFallback = "using host gather";
 
 // Unconditional warning text when an optional GPU table (PLE, token_embd) is not mapped due to headroom.
