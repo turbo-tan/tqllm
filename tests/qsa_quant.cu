@@ -83,8 +83,16 @@ static bool test_g8_shapes(const tqllm::KvFormat * f8, const tqllm::KvFormat * f
         for (auto & x : q) x = 0.25f * nd(rng);
         std::vector<int32_t> pos(size_t(tokens) * width);
         std::vector<uint8_t> val(pos.size());
-        std::uniform_int_distribution<int> pp(0, cells - 1), vv(0, 9);
-        for (size_t i = 0; i < pos.size(); ++i) { pos[i] = pp(rng); val[i] = vv(rng) != 0; }
+        std::uniform_int_distribution<int> vv(0, 9);
+        std::vector<int32_t> pool(cells);
+        for (int c = 0; c < cells; ++c) pool[c] = c;
+        for (int t = 0; t < tokens; ++t) {
+            std::shuffle(pool.begin(), pool.end(), rng);
+            for (int r = 0; r < width; ++r) {
+                pos[size_t(t) * width + r] = pool[r];
+                val[size_t(t) * width + r] = vv(rng) != 0;
+            }
+        }
 
         __nv_bfloat16 * dk = nullptr, * dv = nullptr;
         void * dk_q8 = nullptr, * dv_q8 = nullptr, * dv_q4 = nullptr;
@@ -372,8 +380,16 @@ int main() {
         for (auto & x : q) x = 0.25f * nd(rng);
         std::vector<int32_t> pos(size_t(tokens) * width);
         std::vector<uint8_t> val(pos.size());
-        std::uniform_int_distribution<int> pp(0, cells - 1), vv(0, 9);
-        for (size_t i = 0; i < pos.size(); ++i) { pos[i] = pp(rng); val[i] = vv(rng) != 0; }
+        std::uniform_int_distribution<int> vv(0, 9);
+        std::vector<int32_t> pool(cells);
+        for (int c = 0; c < cells; ++c) pool[c] = c;
+        for (int t = 0; t < tokens; ++t) {
+            std::shuffle(pool.begin(), pool.end(), rng);
+            for (int r = 0; r < width; ++r) {
+                pos[size_t(t) * width + r] = pool[r];
+                val[size_t(t) * width + r] = vv(rng) != 0;
+            }
+        }
 
         __nv_bfloat16 * dk = nullptr, * dv = nullptr, * dk_den = nullptr, * dv_den = nullptr;
         void * dk_q8 = nullptr, * dv_q8 = nullptr, * dv_q4 = nullptr;
