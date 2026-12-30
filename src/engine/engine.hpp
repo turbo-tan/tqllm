@@ -110,7 +110,9 @@ struct MongrelKvInjector {
     // Two-phase atomic hydration: returns "" on success, else a fail-closed reason without mutating live KV/recurrent state.
     virtual std::string inject_mongrel_kv(int slot, const MongrelKvVerifiedPage & page) = 0;
     // Release any injected prefix boundary / sparse-SWA mask and scrub slot isolation after request completion or abort.
-    virtual void clear_mongrel_kv(int slot) = 0;
+    virtual void clear_mongrel_kv(int slot) noexcept = 0;
+    // Record the active tenant/cache isolation salt for `slot` (used by prompt-park isolation).
+    virtual void set_cache_salt(int slot, const std::string & salt) { (void) slot; (void) salt; }
     // Dynamically discovered capabilities (format + attention/recurrent layer indices) for /props.
     virtual MongrelKvCapabilities mongrel_kv_capabilities() const { return {}; }
 

@@ -56,25 +56,35 @@ if(NOT "all" IN_LIST TQLLM_MODELS AND BUILD_TESTING)
   set(BUILD_TESTING OFF)
 endif()
 include(GNUInstallDirs)
-# Canonical MongrelKV C11 single-header library (zero duplicated wire codec code).
-set(MONGRELKV_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../mongrelkv/c" CACHE PATH
-    "Directory containing canonical mongrelkv.h")
+# Canonical MongrelKV C11 single-header library (vendored v1.0.0 in third_party/mongrelkv;
+# overridable via -DMONGRELKV_INCLUDE_DIR=... or a sibling ../mongrelkv/c checkout, with zero network access).
+set(MONGRELKV_INCLUDE_DIR "" CACHE PATH "Optional override directory containing canonical mongrelkv.h")
+set(MONGRELKV_CONFORMANCE_DIR "" CACHE PATH "Optional directory containing MongrelKV conformance vectors.json")
+option(TQLLM_FETCH_MONGRELKV_CONFORMANCE "Fetch pinned MongrelKV v1.0.0 conformance vectors via FetchContent when local vectors are absent" OFF)
 find_path(TQLLM_MONGRELKV_INCLUDE_DIR NAMES mongrelkv.h
-          HINTS "${MONGRELKV_INCLUDE_DIR}" NO_DEFAULT_PATH)
+          HINTS "${MONGRELKV_INCLUDE_DIR}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mongrelkv"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../mongrelkv/c"
+          NO_DEFAULT_PATH)
 if(NOT TQLLM_MONGRELKV_INCLUDE_DIR)
+  message(FATAL_ERROR "Cannot find canonical mongrelkv.h (checked MONGRELKV_INCLUDE_DIR='${MONGRELKV_INCLUDE_DIR}' and third_party/mongrelkv)")
+endif()
+find_path(TQLLM_MONGRELKV_CONFORMANCE_DIR NAMES vectors.json
+          HINTS "${MONGRELKV_CONFORMANCE_DIR}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mongrelkv/conformance"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../mongrelkv/conformance"
+          NO_DEFAULT_PATH)
+if(NOT TQLLM_MONGRELKV_CONFORMANCE_DIR AND BUILD_TESTING AND TQLLM_FETCH_MONGRELKV_CONFORMANCE)
   include(FetchContent)
   FetchContent_Declare(
-    mongrelkv
+    mongrelkv_conformance
     GIT_REPOSITORY https://github.com/visorcraft/MongrelKV.git
-    GIT_TAG v1.0.0
+    GIT_TAG 32055651dee1cbd1549d876656e5ef5a449c1d42
     GIT_SHALLOW TRUE
   )
-  FetchContent_MakeAvailable(mongrelkv)
-  find_path(TQLLM_MONGRELKV_INCLUDE_DIR NAMES mongrelkv.h
-            HINTS "${mongrelkv_SOURCE_DIR}/c" NO_DEFAULT_PATH)
-endif()
-if(NOT TQLLM_MONGRELKV_INCLUDE_DIR)
-  message(FATAL_ERROR "Cannot find canonical mongrelkv.h in MONGRELKV_INCLUDE_DIR='${MONGRELKV_INCLUDE_DIR}'")
+  FetchContent_MakeAvailable(mongrelkv_conformance)
+  find_path(TQLLM_MONGRELKV_CONFORMANCE_DIR NAMES vectors.json
+            HINTS "${mongrelkv_conformance_SOURCE_DIR}/conformance" NO_DEFAULT_PATH)
 endif()
 # Source layout (AGENTS.md): one folder per component and per model architecture, host and device code together.
 # Includes name the file only; these folders are the search path.
@@ -2053,6 +2063,9 @@ if(BUILD_TESTING)
   add_executable(test-mongrelkv tests/mongrelkv.cpp)
   target_include_directories(test-mongrelkv PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/tools/serve)
   target_link_libraries(test-mongrelkv PRIVATE tqllm Threads::Threads)
+  if(TQLLM_MONGRELKV_CONFORMANCE_DIR)
+    target_compile_definitions(test-mongrelkv PRIVATE TQLLM_MONGRELKV_CONFORMANCE_DIR="${TQLLM_MONGRELKV_CONFORMANCE_DIR}")
+  endif()
   if(TQLLM_CUDA)
     target_link_libraries(test-mongrelkv PRIVATE CUDA::cudart)
   endif()
@@ -2061,6 +2074,9 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME mongrelkv COMMAND test-mongrelkv)
   set_tests_properties(mongrelkv PROPERTIES LABELS cpu)
+  if(TQLLM_MONGRELKV_CONFORMANCE_DIR)
+    set_tests_properties(mongrelkv PROPERTIES ENVIRONMENT "MONGRELKV_CONFORMANCE_DIR=${TQLLM_MONGRELKV_CONFORMANCE_DIR}")
+  endif()
   add_executable(test-monitor tests/monitor.cpp)
   target_include_directories(test-monitor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tools ${CMAKE_CURRENT_BINARY_DIR}/generated)
   target_link_libraries(test-monitor PRIVATE Threads::Threads ${CMAKE_DL_LIBS})

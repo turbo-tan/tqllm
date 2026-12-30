@@ -1170,31 +1170,7 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
         if (page.format != MongrelKvFormat::Chsp) {
             return "mongrel_kv_unsupported_architecture: Nemotron-H supports CHSP hybrid state pages only";
         }
-        ChspTargetContract contract;
-        contract.supports_chsp = true;
-        contract.context_length = context_;
-        contract.n_mamba = hp.n_mamba_layers;
-        contract.n_attn = hp.n_attn_layers;
-        contract.ssm_conv_channels = hp.ssm_conv_channels();
-        contract.ssm_conv_kernel = hp.ssm_d_conv;
-        contract.ssm_n_heads = hp.ssm_n_head;
-        contract.ssm_head_dim = hp.ssm_head_dim;
-        contract.ssm_d_state = hp.ssm_d_state;
-        contract.rope_dim = 0;  // pure NoPE
-        contract.expected_layer_pattern.reserve(hp.n_layer_trunk);
-        for (uint32_t i = 0; i < hp.n_layer_trunk; ++i) {
-            switch (hp.layer_types[i]) {
-                case NemotronHLayerType::Mamba2:    contract.expected_layer_pattern.push_back('M'); break;
-                case NemotronHLayerType::Attention: contract.expected_layer_pattern.push_back('*'); break;
-                case NemotronHLayerType::DenseMlp:  contract.expected_layer_pattern.push_back('-'); break;
-                case NemotronHLayerType::MoE:       contract.expected_layer_pattern.push_back('E'); break;
-                case NemotronHLayerType::MtpFolded: contract.expected_layer_pattern.push_back('P'); break;
-            }
-            if (hp.layer_types[i] == NemotronHLayerType::Attention && contract.attn_kv_heads == 0) {
-                contract.attn_kv_heads = hp.n_head_kv[i];
-                contract.attn_head_dim = hp.n_embd_head_k;
-            }
-        }
+        const ChspTargetContract contract = nemotron_h_build_chsp_contract(hp, context_);
         // Phase 1: full host decode, pure-NoPE & geometry validation (zero GPU mutation on error).
         ChspHydrationPlan plan;
         const auto err = plan_chsp_hydration(page, contract, plan);
@@ -1237,11 +1213,16 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
         return {};
     }
 
-    void clear_mongrel_kv(int) override {
-        ck(cudaStreamSynchronize(stream));
+    void clear_mongrel_kv(int) noexcept override {
+        (void) cudaStreamSynchronize(stream);
+        (void) cudaGetLastError();
         mk_guard_.disarm();
-        reset_mamba_states();
-        graph_runner_.clear();
+        try {
+            reset_mamba_states();
+            graph_runner_.clear();
+        } catch (...) {
+            (void) cudaGetLastError();
+        }
     }
 
     void read_prompt(const std::vector<uint32_t> & prompt) override {

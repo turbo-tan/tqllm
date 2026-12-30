@@ -319,6 +319,7 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s, bool cons
         blob->meta.tokens.assign(s.seq_.begin(), s.seq_.begin() + p + 1);
         blob->meta.images = tqllm::clip_image_spans(s.imgs_, uint32_t(p));
         blob->meta.layout = state_layout(p);
+        blob->meta.entity = s.cache_salt_;
     };
     auto sync_cleanup = [&] {
         (void) cudaStreamSynchronize(st);
@@ -642,6 +643,7 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
     s.model_.reset();
     s.drop_snapshot(); s.drop_alt(); s.drop_grid(); s.drop_block(); s.stash_ = false;
     s.seq_.clear(); s.imgs_.clear(); s.snap_ = s.live_ = 0; s.conv_ = 0;
+    s.mk_no_spec_ = false;
     s.mk_guard_.disarm(); s.mk_tok_hist_.clear();
     tqllm::reclaim_host_caches();
 
@@ -719,11 +721,14 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
         ck(cudaStreamSynchronize(st));
 
         s.mk_guard_.arm(uint32_t(p), page.pinned_sha256);
+        s.mk_no_spec_ = true;
+        s.cache_salt_ = page.isolation_salt;
         s.mk_tok_hist_ = std::move(plan.tok_hist);
     } catch (const std::exception & e) {
         (void) cudaDeviceSynchronize();
         (void) cudaGetLastError();
         s.model_.reset();
+        s.mk_no_spec_ = false;
         s.mk_guard_.disarm();
         s.mk_tok_hist_.clear();
         return std::string("mongrel_kv_invalid: Flash-Next MHSP upload failed: ") + e.what();
@@ -731,16 +736,34 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
     return {};
 }
 
-void FlashNextEngine::clear_mongrel_kv(int slot) {
+void FlashNextEngine::clear_mongrel_kv(int slot) noexcept {
+    try {
+        const auto lk = ep_lock();
+        if (slot < 0 || slot >= int(slots_.size())) return;
+        SlotState & s = slots_[size_t(slot)];
+        const bool was_mk = s.mk_guard_.active();
+        const uint64_t conv = s.conv_;
+        (void) cudaDeviceSynchronize();
+        (void) cudaGetLastError();
+        s.model_.reset();
+        s.drop_snapshot(); s.drop_alt(); s.drop_grid(); s.drop_block(); s.stash_ = false;
+        s.seq_.clear(); s.imgs_.clear(); s.snap_ = s.live_ = 0; s.conv_ = 0;
+        s.mk_no_spec_ = false;
+        s.mk_guard_.disarm();
+        s.mk_tok_hist_.clear();
+        if (was_mk) {
+            if (park_ && conv) park_->evict(conv);
+            s.cache_salt_.clear();
+        }
+    } catch (...) {
+        (void) cudaGetLastError();
+    }
+}
+
+void FlashNextEngine::set_cache_salt(int slot, const std::string & salt) {
     const auto lk = ep_lock();
     if (slot < 0 || slot >= int(slots_.size())) return;
-    SlotState & s = slots_[size_t(slot)];
-    (void) cudaDeviceSynchronize();
-    s.model_.reset();
-    s.drop_snapshot(); s.drop_alt(); s.drop_grid(); s.drop_block(); s.stash_ = false;
-    s.seq_.clear(); s.imgs_.clear(); s.snap_ = s.live_ = 0; s.conv_ = 0;
-    s.mk_guard_.disarm();
-    s.mk_tok_hist_.clear();
+    slots_[size_t(slot)].cache_salt_ = salt;
 }
 
 }  // namespace tqllm::flashnext
@@ -762,11 +785,12 @@ void FlashNextEngine::park_init() {
     }
 }
 
-int FlashNextEngine::park_best(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint64_t * conv) const {
+int FlashNextEngine::park_best(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, const std::string & entity, uint64_t * conv) const {
     int best = 0;
     if (conv) *conv = 0;
     if (!park_) return 0;
     park_->for_each([&](const StateMeta & m) {
+        if (m.entity != entity) return;
         const int n = reusable_prefix(m.tokens, m.images, int(m.positions), prompt, cur_imgs);
         if (n > best) { best = n; if (conv) *conv = m.conv; }
     });
@@ -803,6 +827,7 @@ size_t FlashNextEngine::park_budget(size_t reclaim_bytes) const {
 // before a request on the active slot: if a parked conversation shares more of the prompt than the slot's own kept state,
 // the slot's state is parked and that one is imported into it; a new conversation parks the slot's old one
 bool FlashNextEngine::park_out(SlotState & sl, bool consume_slot) {
+    if (sl.mk_guard_.active()) return false;
     if (!park_) { static bool tried = false; if (tried) return false; tried = true; park_init(); if (!park_) return false; }
     if (!sl.model_ || sl.snap_ <= 0) return false;
     const size_t need = export_bytes(sl);
@@ -885,7 +910,7 @@ void FlashNextEngine::park_swap(const std::vector<uint32_t> & prompt, const std:
     if (!park_) { static bool tried = false; if (tried) return; tried = true; park_init(); if (!park_) return; }
     const int own = reuse(S(), prompt, cur_imgs);
     uint64_t conv = 0;
-    const int best = park_best(prompt, cur_imgs, &conv);
+    const int best = park_best(prompt, cur_imgs, S().cache_salt_, &conv);
     static const bool trace = tqllm::debug_on("park");
     if (trace) std::fprintf(stderr, "tqllm: park: slot %d (conv %llu, snap %d) own %d parked best %d (conv %llu)\n", cur_, (unsigned long long) S().conv_, S().snap_, own, best, (unsigned long long) conv);
     if (!conv || best <= own) {
@@ -898,7 +923,7 @@ void FlashNextEngine::park_swap(const std::vector<uint32_t> & prompt, const std:
     }
     park_->protect(conv);  // the slot's own state, parked next, must not take this one's space
     park_out(true);
-    auto b = park_->take(conv, "");
+    auto b = park_->take(conv, S().cache_salt_);
     if (!b) { park_->release(conv); return; }
     const auto t0 = std::chrono::steady_clock::now();
     const size_t rows = tqllm::flashnext::cached_sequence_rows(prompt.size(), count, size_t(slot_context()));
@@ -916,9 +941,12 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_state_for(const std::vector<u
     if (!sharing()) return nullptr;
     int best = 0, slot = -1;
     for (size_t s = 0; s < slots_.size(); ++s)
-        if (!slots_[s].serving_) { const int n = reuse(slots_[s], prompt); if (n > best) { best = n; slot = int(s); } }
+        if (!slots_[s].serving_ && !slots_[s].mk_guard_.active() && slots_[s].cache_salt_ == entity) {
+            const int n = reuse(slots_[s], prompt);
+            if (n > best) { best = n; slot = int(s); }
+        }
     uint64_t conv = 0;
-    const int parked = park_best(prompt, {}, &conv);
+    const int parked = park_best(prompt, {}, entity, &conv);
     if (parked > best && conv) {  // a copy of the parked state (the parts are shared, read only); the park keeps it
         auto b = park_->take(conv, entity);
         if (!b) return nullptr;  // another entity's state
@@ -926,7 +954,7 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_state_for(const std::vector<u
         park_note("lent", park_->put(std::move(*b)));
         return copy;
     }
-    if (slot < 0 || !entity.empty()) return nullptr;  // a slot's state has no entity tag: only an untagged request gets it
+    if (slot < 0) return nullptr;
     auto b = export_from(slots_[size_t(slot)]);
     if (b && !b->meta.conv) b->meta.conv = slots_[size_t(slot)].conv_;
     return b;
@@ -964,7 +992,8 @@ int FlashNextEngine::prepare_mk_begin(bool has_imgs) {
     const int mk_pos = int(S().mk_guard_.injected_prefix_end());
     require(!has_imgs, "mongrel_kv_security_error: multimodal images cannot be combined with MHSP injection");
     require(S().model_ != nullptr && S().model_->position == mk_pos, "mongrel_kv_invalid: missing hydrated MHSP model state");
-    S().req_drafts_ = 0;  // Disable speculative rollback below injected MHSP boundary.
+    S().mk_no_spec_ = true;  // Disable all speculative drafting/rollback (DFlash2/MTP/batched) below injected MHSP boundary.
+    S().req_drafts_ = 0;
     return mk_pos;
 }
 

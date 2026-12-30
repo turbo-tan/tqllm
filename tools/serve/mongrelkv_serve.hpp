@@ -164,9 +164,9 @@ template <typename ModelT>
 struct MongrelKvSingleSlotGuard {
     ModelT & model;
     bool active = false;
-    ~MongrelKvSingleSlotGuard() {
+    ~MongrelKvSingleSlotGuard() noexcept {
         if (active) {
-            model.clear_mongrel_kv(0);
+            try { model.clear_mongrel_kv(0); } catch (...) {}
             single_slot_active_salt().clear();
         }
     }
@@ -191,6 +191,9 @@ inline bool mongrelkv_prepare_single_slot(
             return false;
         }
         single_slot_active_salt() = req.cache_salt;
+    }
+    if (model.supports_mongrel_kv()) {
+        model.set_cache_salt(0, req.cache_salt);
     }
     if (req.mongrel_kv.has_value()) {
         const std::string inj_err = model.inject_mongrel_kv(0, *req.mongrel_kv);
@@ -281,8 +284,10 @@ public:
             if (!valid_handle(handle)) return "mongrel_kv_invalid: invalid page handle";
         } else {
             char hbuf[48];
-            std::snprintf(hbuf, sizeof hbuf, "mkp_%016llx", static_cast<unsigned long long>(++next_id_));
-            handle = hbuf;
+            do {
+                std::snprintf(hbuf, sizeof hbuf, "mkp_%016llx", static_cast<unsigned long long>(++next_id_));
+                handle = hbuf;
+            } while (entries_.find(std::make_pair(tenant_id, handle)) != entries_.end());
         }
         const auto key = std::make_pair(tenant_id, handle);
         const auto it = entries_.find(key);

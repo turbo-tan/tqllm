@@ -1408,7 +1408,7 @@ MongrelKvError plan_chsp_hydration(
                 ? std::string(reinterpret_cast<const char *>(chsp.page.header.layer_pattern),
                               static_cast<size_t>(chsp.page.header.layer_pattern_len))
                 : std::string{};
-        if (wire_pat != target.expected_layer_pattern) {
+        if (!chsp_layer_pattern_matches(wire_pat, target.expected_layer_pattern)) {
             return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
                                         "CHSP layer_pattern mismatch with loaded Nemotron-H checkpoint");
         }
@@ -1462,6 +1462,48 @@ MongrelKvError plan_chsp_hydration(
 
     out_plan = std::move(plan);
     return MongrelKvError::success();
+}
+
+bool chsp_layer_pattern_matches(const std::string & wire_pat, const std::string & expected_pat) {
+    if (wire_pat.empty() || expected_pat.empty()) return false;
+    std::string norm_wire;
+    std::string wire_stateful;
+    bool wire_has_stateless = false;
+    norm_wire.reserve(wire_pat.size());
+    wire_stateful.reserve(wire_pat.size());
+    for (char ch : wire_pat) {
+        if (ch == 'M') {
+            norm_wire.push_back('M');
+            wire_stateful.push_back('M');
+        } else if (ch == 'A' || ch == '*') {
+            norm_wire.push_back('A');
+            wire_stateful.push_back('A');
+        } else if (ch == '-' || ch == 'E') {
+            norm_wire.push_back(ch);
+            wire_has_stateless = true;
+        } else {
+            return false;
+        }
+    }
+    std::string norm_exp;
+    std::string exp_stateful;
+    norm_exp.reserve(expected_pat.size());
+    exp_stateful.reserve(expected_pat.size());
+    for (char ch : expected_pat) {
+        if (ch == 'M') {
+            norm_exp.push_back('M');
+            exp_stateful.push_back('M');
+        } else if (ch == 'A' || ch == '*') {
+            norm_exp.push_back('A');
+            exp_stateful.push_back('A');
+        } else if (ch == '-' || ch == 'E') {
+            norm_exp.push_back(ch);
+        } else {
+            return false;
+        }
+    }
+    if (wire_has_stateless) return norm_wire == norm_exp;
+    return wire_stateful == exp_stateful;
 }
 
 MongrelKvError transpose_chsp_conv_to_channel_major(

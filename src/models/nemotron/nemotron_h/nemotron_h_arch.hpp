@@ -163,6 +163,11 @@ NemotronHTierPlan nemotron_h_plan_tier(
     uint64_t vram_budget_bytes,
     uint64_t margin_bytes);
 
+struct ChspTargetContract;
+
+// Build the canonical CHSP hydration contract for a loaded Nemotron-H checkpoint.
+ChspTargetContract nemotron_h_build_chsp_contract(const NemotronHHparams & hp, uint32_t context_len);
+
 // Standard tier matrix: 16 GB, 24 GB, GB10 128 GB, Mac 64 GB, Mac 128 GB.
 std::vector<NemotronHTierPlan> nemotron_h_default_tier_plans(
     const NemotronHHparams & hp,

@@ -414,13 +414,6 @@ public:
         return verify_pos >= injected_prefix_end_;
     }
 
-    // Clamp a speculative rollback position so injected KV positions [0, injected_prefix_end_)
-    // can NEVER be truncated or overwritten after rejected draft tokens.
-    int64_t clamp_rollback_pos(int64_t requested_end) const noexcept {
-        const int64_t floor_pos = static_cast<int64_t>(injected_prefix_end_);
-        return requested_end < floor_pos ? floor_pos : requested_end;
-    }
-
     // Verify a host/staged copy of the injected prefix bytes matches the pinned SHA-256.
     bool verify_prefix_bytes(const uint8_t * data, size_t len) const {
         if (prefix_sha256_.empty()) return true;
@@ -433,6 +426,35 @@ private:
     uint32_t injected_prefix_end_ = 0;
     std::string prefix_sha256_;
 };
+
+// Effective Gemma 4 SWA window under sparse MongrelKV compaction: indexes `swa_skip_layer`
+// by `kv_source_donor` so consumer layers with `has_kv == false` sharing an uncovered SWA donor
+// apply the same empty-SWA mask as their donor instead of attending to stale donor KV rows.
+inline int gemma4_effective_swa_window(
+    bool is_swa,
+    uint32_t n_swa,
+    uint32_t kv_source_donor,
+    const std::vector<uint8_t> & swa_skip_layer,
+    uint32_t swa_skip_lo,
+    uint32_t swa_skip_hi,
+    uint32_t pos) noexcept {
+    int swa_win = is_swa ? static_cast<int>(n_swa) : 0;
+    const bool donor_skipped =
+        kv_source_donor < swa_skip_layer.size() && swa_skip_layer[kv_source_donor] != 0u;
+    if (is_swa && donor_skipped && swa_skip_hi > swa_skip_lo && pos >= swa_skip_hi) {
+        const uint32_t valid_post = pos - swa_skip_hi + 1u;
+        if (valid_post < static_cast<uint32_t>(swa_win)) {
+            swa_win = static_cast<int>(valid_post);
+        }
+    }
+    return swa_win;
+}
+
+// Compare a CHSP wire layer_pattern against the loaded Nemotron-H expected pattern.
+// Accepts canonical CHSP markers ('M' Mamba-2, 'A' or '*' Attention, '-' DenseMlp, 'E' MoE),
+// normalizing 'A' and '*' identically and allowing compact stateful-only wire patterns
+// (e.g. "MMA" / "MM*") to match full-trunk expected patterns (e.g. "M-M*-E").
+bool chsp_layer_pattern_matches(const std::string & wire_pat, const std::string & expected_pat);
 
 // Transpose canonical CHSP Mamba-2 conv_state from tap-major [hist, d_conv_ch]
 // into Nemotron-H CUDA kernel channel-major layout [d_conv_ch, hist]

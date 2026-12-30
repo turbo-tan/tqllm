@@ -1842,8 +1842,9 @@ struct LiveDraftWindow {
 // Every rank enters min_all under the same (split && !head_only) guard; never guard it by residency.
 template<class MinAll>
 inline int agree_split_drafts(bool split, bool head_only, int req_drafts, int base_drafts,
-                              const LiveDraftWindow & live, bool every_expert_resident, const MinAll & min_all) {
-    int drafts = req_drafts > 0 ? req_drafts : live.window(base_drafts, every_expert_resident);
+                              const LiveDraftWindow & live, bool every_expert_resident, const MinAll & min_all,
+                              bool disable_spec = false) {
+    int drafts = disable_spec ? 0 : (req_drafts > 0 ? req_drafts : live.window(base_drafts, every_expert_resident));
     if (split && !head_only) min_all(drafts);
     return drafts;
 }

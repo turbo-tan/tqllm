@@ -423,6 +423,8 @@ bool FlashNextEngine::abort_prefill(tqllm::TpComm * agreed_split) {
 void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int drafts) {
     refused_ = false;
     S().req_drafts_ = drafts;
+    const bool had_mk = S().mk_guard_.active();
+    if (!had_mk) S().mk_no_spec_ = false;
     auto * two_rank_single_slot = split_prefill_setup_peer(f_.cp->run.split.get(), slots_.size());
     bool agreed_failure = false;
     in_hand_ = 0;
@@ -434,6 +436,11 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
     try {
         try { spec_begin_impl(prompt, count, two_rank_single_slot, agreed_failure); }
         catch (const tqllm::PlanShort & e) {
+            // Never fall back to a cold suffix-only retry when an MHSP page was injected:
+            // spec_abort() would discard the hydrated prefix state and silently prefill only the suffix.
+            if (had_mk) {
+                throw std::runtime_error(tqllm::plan_short_message(e.need_bytes, e.free_bytes, slots_.size() == 1 ? f_.plan_budget + f_.mtp_bank_bytes : 0));
+            }
             if (!again || refused_ || !abort_prefill(nullptr)) throw;
             spec_abort(cur_);  // cold: the prompt is read from its start
             std::fprintf(stderr, "tqllm: %s: planned again on what is free\n", e.what());

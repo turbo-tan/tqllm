@@ -370,14 +370,18 @@ private:
                 decode_tps_.add(r.completion_tokens * 1000.0 / r.decode_ms * (1.0 + kBatchSlowdown * (running - 1)));
             hold_s_.add(std::chrono::duration<double>(std::chrono::steady_clock::now() - job->start).count());
         }
-        if (job->req.mongrel_kv.has_value()) {
-            model_.clear_mongrel_kv(s);
-            slot_salt_[size_t(s)].clear();
-        }
+        clear_mongrel_kv_if_active(s, *job);
         phase_[size_t(s)] = SlotPhase::Idle;
         // the thinking ended at its budget: the answer follows in this slot
         const bool hold = job->req.budget_hold && job->req.continuation == 1 && job->result.error.empty() && job->result.finish_reason == "length";
         complete(job, hold ? s : -1);
+    }
+
+    void clear_mongrel_kv_if_active(int s, const Job & job) noexcept {
+        if (job.req.mongrel_kv.has_value()) {
+            model_.clear_mongrel_kv(s);
+            slot_salt_[size_t(s)].clear();
+        }
     }
 
     // a slot that runs a request, or waits for the answer of the chat whose thinking it just ended
@@ -431,7 +435,7 @@ private:
     // the engine forgets a failed request's slot (Engine::spec_abort): otherwise it still counts it as running, refuses
     // the next request for memory while the scheduler sees nothing to wait for, and that refusal becomes another 500
     void abort_slot(int s) {
-        try { model_.clear_mongrel_kv(s); } catch (...) {}
+        model_.clear_mongrel_kv(s);
         try { model_.spec_abort(s); }
         catch (const std::exception & e) { std::fprintf(stderr, "tqserve: spec_abort(slot %d) failed: %s\n", s, e.what()); }
         catch (...) { std::fprintf(stderr, "tqserve: spec_abort(slot %d) failed\n", s); }
@@ -453,11 +457,8 @@ private:
             } catch (const std::exception & e) {  // the request is lost, not the server: this runs on the engine thread
                 job->result.error = std::string("generation failed: ") + e.what();
                 abort_slot(s);
-                if (job->req.mongrel_kv.has_value()) {
-            model_.clear_mongrel_kv(s);
-            slot_salt_[size_t(s)].clear();
-        }
-        phase_[size_t(s)] = SlotPhase::Idle;
+                clear_mongrel_kv_if_active(s, *job);
+                phase_[size_t(s)] = SlotPhase::Idle;
                 complete(job);
                 if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
             }
@@ -466,10 +467,7 @@ private:
         job->result.finish_reason = "cancelled";
         if (phase_[size_t(s)] == SlotPhase::Prefilling) abort_slot(s);
         release_job_images(*job);
-        if (job->req.mongrel_kv.has_value()) {
-            model_.clear_mongrel_kv(s);
-            slot_salt_[size_t(s)].clear();
-        }
+        clear_mongrel_kv_if_active(s, *job);
         phase_[size_t(s)] = SlotPhase::Idle;
         complete(job);
     }
@@ -490,6 +488,9 @@ private:
                 throw std::runtime_error("cache_salt isolation requires prompt-cache reset support or --prompt-cache off");
             }
             slot_salt_[size_t(s)] = req_salt;
+        }
+        if (model_.supports_mongrel_kv()) {
+            model_.set_cache_salt(s, req_salt);
         }
         if (job->req.mongrel_kv.has_value()) {
             // Isolated MongrelKV request: never share or reuse standard prefix-cache slots.
@@ -572,11 +573,8 @@ private:
             std::fprintf(stderr, "tqserve: not enough memory for a %zu-token prompt beside %d running: queued until one finishes (%s)\n",
                          job->prompt.size(), before.count, e.what());
             abort_slot(s);  // the retry starts on a clean slot, not on this prefill's leftovers
-            if (job->req.mongrel_kv.has_value()) {
-            model_.clear_mongrel_kv(s);
-            slot_salt_[size_t(s)].clear();
-        }
-        phase_[size_t(s)] = SlotPhase::Idle;
+            clear_mongrel_kv_if_active(s, *job);
+            phase_[size_t(s)] = SlotPhase::Idle;
             std::lock_guard<std::mutex> lock(mutex_);
             wait_until_ = before.finished + 1;  // passed already when a held slot was given up since
             job->refused = true;
@@ -589,10 +587,7 @@ private:
         job->result.error = std::string("generation failed: ") + e.what();  // tqserve kFailed: HTTP 500
         abort_slot(s);
         release_job_images(*job);
-        if (job->req.mongrel_kv.has_value()) {
-            model_.clear_mongrel_kv(s);
-            slot_salt_[size_t(s)].clear();
-        }
+        clear_mongrel_kv_if_active(s, *job);
         phase_[size_t(s)] = SlotPhase::Idle;
         complete(job);
         if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);

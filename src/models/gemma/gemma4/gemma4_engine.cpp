@@ -754,15 +754,11 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
             }
 
             const uint32_t donor = L.kv_source;
-            int swa_win = L.is_swa ? static_cast<int>(hp_.n_swa) : 0;
-            // Sparse MongrelKV empty-SWA compaction: mask ONLY uncovered SWA layers (`swa_skip_layer_[il] != 0`)
-            // so `fa_plus_22` / `fa_plus_top17` never mask injected local SWA layers.
-            const bool layer_skipped =
-                il < swa_skip_layer_.size() && swa_skip_layer_[il] != 0u;
-            if (L.is_swa && layer_skipped && swa_skip_hi_ > swa_skip_lo_ && pos >= swa_skip_hi_) {
-                const uint32_t valid_post = pos - swa_skip_hi_ + 1u;
-                swa_win = std::min<int>(swa_win, static_cast<int>(valid_post));
-            }
+            // Sparse MongrelKV empty-SWA compaction: index `swa_skip_layer_` by `donor` (`L.kv_source`)
+            // so shared-KV consumer layers (`has_kv == false`) inherit their SWA donor's skip mask and
+            // never attend to stale donor KV rows from prior prefills.
+            const int swa_win = gemma4_effective_swa_window(
+                L.is_swa, hp_.n_swa, donor, swa_skip_layer_, swa_skip_lo_, swa_skip_hi_, pos);
             gk::attention_swa(q, kc_[donor].as<bf16>(), vc_[donor].as<bf16>(), at, n, NH, NKV, HD, dp,
                               static_cast<int>(kv_cap_[donor]), swa_win, hp_.f_attention_scale,
                               (n == 1) ? part_.as<float>() : nullptr, kMaxAttnSplits, seq_hint, stream_);
@@ -1065,17 +1061,22 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
         return {};
     }
 
-    void clear_mongrel_kv(int) override {
-        ck(cudaStreamSynchronize(stream_));
+    void clear_mongrel_kv(int) noexcept override {
+        (void) cudaStreamSynchronize(stream_);
+        (void) cudaGetLastError();
         mk_guard_.disarm();
         swa_skip_lo_ = 0;
         swa_skip_hi_ = 0;
         swa_skip_layer_.clear();
         cached_.clear();
         first_ok_ = false;
-        graph_runner_.clear();
-        if (graphs_disabled_by_mk_) {
-            graph_runner_.set_disabled(false);
+        try {
+            graph_runner_.clear();
+            if (graphs_disabled_by_mk_) {
+                graph_runner_.set_disabled(false);
+                graphs_disabled_by_mk_ = false;
+            }
+        } catch (...) {
             graphs_disabled_by_mk_ = false;
         }
     }

@@ -156,6 +156,8 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
         struct PendingImages { std::vector<tqllm::ImageSpanKey> spans; std::vector<float> emb; };
         PendingImages img_pending_;
         int req_drafts_ = 0;
+        bool mk_no_spec_ = false;
+        std::string cache_salt_;
         tqllm::MongrelKvSpecGuard mk_guard_;
         std::vector<uint32_t> mk_tok_hist_;
     };
@@ -214,7 +216,7 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
     std::unique_ptr<tqllm::ConversationStateStore> park_; uint64_t conv_clock_ = 0; uint64_t use_clock_ = 0;
     void park_init();
     size_t park_budget(size_t reclaim_bytes = 0) const;
-    int park_best(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint64_t * conv) const;
+    int park_best(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, const std::string & entity, uint64_t * conv) const;
     void park_swap(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint32_t count);  // spec_begin, before the slot's own reuse is decided
     bool park_out(SlotState & sl, bool consume_slot = false);  // a slot's kept state into the park (true if saved), optionally releasing host state
     bool park_out(bool consume_slot = false) { return park_out(S(), consume_slot); }
@@ -226,7 +228,8 @@ public:
     tqllm::MongrelKvInjector * mongrel_kv_injector() override;
     tqllm::MongrelKvCapabilities mongrel_kv_capabilities() const override;
     std::string inject_mongrel_kv(int slot, const tqllm::MongrelKvVerifiedPage & page) override;
-    void clear_mongrel_kv(int slot) override;
+    void clear_mongrel_kv(int slot) noexcept override;
+    void set_cache_salt(int slot, const std::string & salt) override;
     int prepare_mk_begin(bool has_imgs);
     void assign_mk_ids(const std::vector<uint32_t> & prompt, std::vector<int> & ids) const;
     std::unique_ptr<StateBlob> export_state(int slot) override;
@@ -331,6 +334,7 @@ public:
         }
         sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
         sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear(); sl.held_seq_.clear(); sl.held_ = 0;
+        sl.mk_no_spec_ = false;
         sl.mk_guard_.disarm(); sl.mk_tok_hist_.clear();
     }
     // without the prompt cache a finished request's model goes, unless it is small enough to keep for the next one
@@ -456,7 +460,7 @@ public:
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const override {
         if (!caching() || s < 0 || s >= int(slots_.size()) || slots_[size_t(s)].mk_guard_.active()) return 0;
         const auto cur_imgs = tqllm::make_image_span_keys(images);
-        return uint32_t(std::max(reuse(slots_[size_t(s)], prompt, cur_imgs), park_best(prompt, cur_imgs, nullptr)));  // a parked state resumes in any slot
+        return uint32_t(std::max(reuse(slots_[size_t(s)], prompt, cur_imgs), park_best(prompt, cur_imgs, slots_[size_t(s)].cache_salt_, nullptr)));  // a parked state resumes only under matching salt
     }
     int64_t prompt_reused() const override { return reused_; }
     void select_slot(int s) override { require(s >= 0 && s < int(slots_.size()), "Flash-Next slot out of range"); cur_ = s; }

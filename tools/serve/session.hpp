@@ -1016,11 +1016,15 @@ inline std::vector<uint32_t> prepare(const tqllm::Tokenizer & tokenizer, const C
     }
     result.prompt_tokens = static_cast<uint32_t>(prompt.size());
     if (prompt.empty()) result.error = "prompt tokenized to an empty sequence";
-    // max_tokens is clamped to the room left, minus what a speculative step may write past the last token
+    // max_tokens is clamped to the room left, minus any hydrated MongrelKV prefix and speculative headroom
+    const uint64_t mk_prefix = req.mongrel_kv.has_value()
+        ? (static_cast<uint64_t>(req.mongrel_kv->pos_offset) + static_cast<uint64_t>(req.mongrel_kv->n_tokens))
+        : 0u;
+    const uint64_t total_prompt = mk_prefix + static_cast<uint64_t>(prompt.size());
     constexpr uint32_t reserve = 64;
     if (!result.error.empty()) return prompt;
-    if (prompt.size() + reserve >= context) result.error = "prompt leaves no room for generation in the configured context";
-    else count = std::min<uint32_t>(req.max_tokens, context - reserve - static_cast<uint32_t>(prompt.size()));
+    if (total_prompt + reserve >= context) result.error = "prompt leaves no room for generation in the configured context";
+    else count = std::min<uint32_t>(req.max_tokens, static_cast<uint32_t>(context - reserve - total_prompt));
     return prompt;
 }
 

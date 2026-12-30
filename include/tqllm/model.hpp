@@ -133,7 +133,8 @@ public:
     bool supports_mongrel_kv() const;
     MongrelKvCaps mongrel_kv_capabilities() const;
     std::string inject_mongrel_kv(int slot, const MongrelKvVerifiedPage & page);
-    void clear_mongrel_kv(int slot);
+    void clear_mongrel_kv(int slot) noexcept;
+    void set_cache_salt(int slot, const std::string & salt);
     // while idle: true when background engine work (expert preload / refills, --kv-compact) is waiting
     bool idle_pending() const;
     // while idle: run one bounded slice of background work (called when idle so request latency stays bounded)

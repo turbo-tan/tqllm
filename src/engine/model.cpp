@@ -171,9 +171,14 @@ std::string Model::inject_mongrel_kv(int slot, const MongrelKvVerifiedPage & pag
     }
     return inj->inject_mongrel_kv(slot, page);
 }
-void Model::clear_mongrel_kv(int slot) {
+void Model::clear_mongrel_kv(int slot) noexcept {
     if (auto * inj = impl_->e->mongrel_kv_injector()) {
         inj->clear_mongrel_kv(slot);
+    }
+}
+void Model::set_cache_salt(int slot, const std::string & salt) {
+    if (auto * inj = impl_->e->mongrel_kv_injector()) {
+        inj->set_cache_salt(slot, salt);
     }
 }
 bool Model::idle_pending() const { return impl_->e->idle_pending(); }

@@ -323,13 +323,14 @@ bool FlashNextEngine::spec_advance() try {
     auto & checkpoint = *f_.cp;
     auto & run = checkpoint.run;
     const bool resident = f_.slots >= checkpoint.config.experts;
+    const bool mk_no_spec = S().mk_no_spec_;
     const int drafts = tqllm::flashnext::agree_split_drafts(
         bool(run.split), run.head_only, S().req_drafts_, f_.drafts, S().live_drafts_, resident,
-        [&](int & v) { DecodeModel::split_min(*run.split, &v); });
+        [&](int & v) { DecodeModel::split_min(*run.split, &v); }, mk_no_spec);
     const uint64_t step_misses0 = f_.cache ? f_.cache->stats().misses : 0;
     const int y = S().out_.back();
-    const bool dfl_on = tqllm::flashnext::request_uses_dflash(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_);
-    const bool mtp_on = tqllm::flashnext::request_uses_mtp(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_);
+    const bool dfl_on = !mk_no_spec && tqllm::flashnext::request_uses_dflash(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_);
+    const bool mtp_on = !mk_no_spec && tqllm::flashnext::request_uses_mtp(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_);
     // head_only: drafting, the head and the MTP layer run on the last rank; it sends the block and the picked tokens
     const bool head = run.head_here();
     int which = 1;
@@ -641,13 +642,17 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     if (f_.cp->run.split) { DecodeModel::split_min(*f_.cp->run.split, &fewest); per_rank.push_back(fewest); }
     const bool use_dfl = f_.drafter && !f_.mtp_cache;
     int batch_cap = use_dfl ? (f_.drafter->block() - 1) : f_.drafts;
-    for (int i : act) if (slots_[size_t(ids[i])].req_drafts_ > 0) batch_cap = std::min(batch_cap, slots_[size_t(ids[i])].req_drafts_);
+    bool any_mk_no_spec = false;
+    for (int i : act) {
+        if (slots_[size_t(ids[i])].mk_no_spec_) any_mk_no_spec = true;
+        else if (slots_[size_t(ids[i])].req_drafts_ > 0) batch_cap = std::min(batch_cap, slots_[size_t(ids[i])].req_drafts_);
+    }
     const int drafts = split_batch_drafts(int(act.size()), batch_cap, topk, per_rank, f_.cp->config.experts);
     // a sequence with images has its own RoPE table (M-RoPE): it steps alone
     bool images = false;
     for (int i : act) images = images || (slots_[size_t(ids[i])].model_ && slots_[size_t(ids[i])].model_->rope_mm);
     const bool spec_loaded = bool(f_.mtp_cache) || bool(f_.drafter);
-    if (!tqllm::flashnext::batched_spec_step(int(act.size()), drafts, images, spec_loaded) || f_.cp->run.self_spec) {
+    if (any_mk_no_spec || !tqllm::flashnext::batched_spec_step(int(act.size()), drafts, images, spec_loaded) || f_.cp->run.self_spec) {
         serial_steps_ += act.size() > 1;
         for (int i : act) { select_slot(ids[i]); done[i] = !spec_advance(); }
         return;
