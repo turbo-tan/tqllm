@@ -567,6 +567,13 @@ void test_mxfp4_kernels() {
         const auto gb = d_yb.download(size_t(n) * size_t(ldy));
         const auto g1 = d_y1.download(size_t(rows));
         for (int r = 0; r < rows; ++r) CHECK(std::memcmp(&gf[size_t(r)], &g1[size_t(r)], 4) == 0);
+        for (int nc : {2, 3, 5, 7}) {
+            DevBuf<float> d_ync{size_t(nc) * size_t(ldy)};
+            tqllm_cuda::mxfp4_matvec(d_w.p, d_a.p, d_x.p, d_ync.p, true, rows, k, nc, nullptr, ldy);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const auto gnc = d_ync.download(size_t(nc) * size_t(ldy));
+            for (int r = 0; r < rows; ++r) CHECK(std::memcmp(&gnc[size_t(r)], &g1[size_t(r)], 4) == 0);
+        }
         for (int c = 0; c < n; ++c) {
             for (int r = 0; r < rows; ++r) {
                 double acc = 0.0;
@@ -612,11 +619,34 @@ void test_mxfp4_kernels() {
             const float got = d_hy.download(1)[0];
             CHECK(std::isfinite(got) && std::fabs(got - expected) <= std::fabs(expected) * 1e-6f);
         }
+
+        // Exact sequential nested-FMA cancellation at E8M0=254 (d=2^126): must stay finite 0.0f (no +/-Inf -> NaN).
+        {
+            std::vector<uint8_t> cw(32, 0x11u);  // k=64 -> 2 blocks of 32 weights = 1.0
+            std::vector<uint8_t> ca(2, 254u);    // d = 2^126
+            std::vector<__half> cx(64, __float2half_rn(0.0f));
+            const float v_small = std::ldexp(1.0f, -12);
+            const float v_neg = -(v_small + std::ldexp(1.0f, -22));
+            const float blk0[10] = {2.0f, -2.0f, 2.0f, 0.0f, 2.0f, 0.0f, v_small, 0.0f, v_neg, 0.0f};
+            for (int i = 0; i < 10; ++i) {
+                cx[size_t(i)] = __float2half_rn(blk0[i]);
+                cx[size_t(32 + i)] = __float2half_rn(-blk0[i]);
+            }
+            DevBuf<uint8_t> d_cw{cw.size()}, d_ca{ca.size()};
+            DevBuf<__half> d_cx{cx.size()};
+            DevBuf<float> d_cy{1u};
+            d_cw.upload(cw); d_ca.upload(ca); d_cx.upload(cx);
+            tqllm_cuda::mxfp4_matvec(d_cw.p, d_ca.p, d_cx.p, d_cy.p, true, 1, 64, 1, nullptr, 1);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const float got = d_cy.download(1)[0];
+            CHECK(std::isfinite(got) && got == 0.0f);
+        }
     }
 
-    // 2. mxfp4_expert_matvec / matvec2 / dedup / dedup2 (kW=8,16,32; rows=41 exercises partial wave32 smask!)
-    for (int k : {256, 1024, 3072}) {
-        const int E = 4, rows = 41, n = 5, topk = 2, total = n * topk;
+    // 2. mxfp4_expert_matvec / matvec2 / dedup / dedup2 (kW=8,16,32; rows=41 & rows=1 exercise partial CTA + wave32 smask!)
+    static constexpr std::pair<int, int> kExpCases[] = {{256, 41}, {1024, 41}, {3072, 41}, {256, 1}};
+    for (const auto [k, rows] : kExpCases) {
+        const int E = 4, n = 5, topk = 2, total = n * topk;
         std::vector<uint8_t> wa, aa, wb, ab;
         std::vector<float> ref_a, ref_b;
         make_split_mxfp4(rng, E * rows, k, wa, aa, ref_a);
