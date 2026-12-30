@@ -934,10 +934,33 @@ mk_status_t run_parallel_ranges(
 }
 
 #if !defined(_WIN32)
+struct ScopedFd {
+    int fd = -1;
+    ScopedFd() noexcept = default;
+    explicit ScopedFd(int f) noexcept : fd(f) {}
+    ScopedFd(const ScopedFd &) = delete;
+    ScopedFd & operator=(const ScopedFd &) = delete;
+    ScopedFd(ScopedFd && other) noexcept : fd(other.fd) { other.fd = -1; }
+    ScopedFd & operator=(ScopedFd && other) noexcept {
+        if (this != &other) {
+            reset(other.fd);
+            other.fd = -1;
+        }
+        return *this;
+    }
+    ~ScopedFd() noexcept { reset(); }
+    int get() const noexcept { return fd; }
+    explicit operator bool() const noexcept { return fd >= 0; }
+    void reset(int new_fd = -1) noexcept {
+        if (fd >= 0) ::close(fd);
+        fd = new_fd;
+    }
+};
+
 mk_status_t open_confined_parent_dirfd(
     const char * allowed_dir, const char * req_path,
-    int & out_dir_fd, char out_leaf[256]) noexcept {
-    out_dir_fd = -1;
+    ScopedFd & out_dir_fd, char out_leaf[256]) noexcept {
+    out_dir_fd.reset();
     if (!allowed_dir || !req_path || allowed_dir[0] == '\0' || req_path[0] == '\0') {
         return MK_ERR_INVALID_ARG;
     }
@@ -950,13 +973,12 @@ mk_status_t open_confined_parent_dirfd(
 #ifdef O_CLOEXEC
     dir_flags |= O_CLOEXEC;
 #endif
-    int dir_fd = ::open(allowed_dir, dir_flags);
-    if (dir_fd < 0) {
+    ScopedFd dir_fd(::open(allowed_dir, dir_flags));
+    if (!dir_fd) {
         return (errno == ENOTDIR || errno == EACCES || errno == ELOOP) ? MK_ERR_SECURITY : MK_ERR_IO;
     }
     struct stat st_buf{};
-    if (::fstat(dir_fd, &st_buf) != 0 || !S_ISDIR(st_buf.st_mode)) {
-        ::close(dir_fd);
+    if (::fstat(dir_fd.get(), &st_buf) != 0 || !S_ISDIR(st_buf.st_mode)) {
         return MK_ERR_SECURITY;
     }
 
@@ -985,7 +1007,6 @@ mk_status_t open_confined_parent_dirfd(
             }
         }
         if (rel == nullptr || rel[0] == '\0') {
-            ::close(dir_fd);
             return MK_ERR_SECURITY;
         }
     } else {
@@ -999,51 +1020,45 @@ mk_status_t open_confined_parent_dirfd(
         char comp[256];
         const bool is_last = (slash == nullptr);
         if (comp_len == 0u || comp_len >= sizeof(comp)) {
-            ::close(dir_fd);
             return MK_ERR_SECURITY;
         }
         if ((comp_len == 1u && p[0] == '.') || (comp_len == 2u && p[0] == '.' && p[1] == '.')) {
-            ::close(dir_fd);
             return MK_ERR_SECURITY;
         }
         std::memcpy(comp, p, comp_len);
         comp[comp_len] = '\0';
         if (!is_last) {
-            const int next_fd = ::openat(dir_fd, comp, dir_flags | O_NOFOLLOW);
-            if (next_fd < 0) {
-                const mk_status_t st = (errno == ELOOP || errno == ENOTDIR || errno == EACCES)
-                                           ? MK_ERR_SECURITY
-                                           : MK_ERR_IO;
-                ::close(dir_fd);
-                return st;
+            ScopedFd next_fd(::openat(dir_fd.get(), comp, dir_flags | O_NOFOLLOW));
+            if (!next_fd) {
+                return (errno == ELOOP || errno == ENOTDIR || errno == EACCES) ? MK_ERR_SECURITY : MK_ERR_IO;
             }
-            ::close(dir_fd);
-            dir_fd = next_fd;
+            dir_fd = std::move(next_fd);
             p = slash + 1u;
             if (*p == '\0') {
-                ::close(dir_fd);
                 return MK_ERR_SECURITY;
             }
         } else {
             std::memcpy(out_leaf, comp, comp_len + 1u);
-            out_dir_fd = dir_fd;
+            out_dir_fd = std::move(dir_fd);
             return MK_OK;
         }
     }
-    ::close(dir_fd);
     return MK_ERR_SECURITY;
 }
 
 mk_status_t read_confined_leaf_direct(
     int dir_fd, const char * leaf_name, size_t max_bytes, bool optional,
     std::vector<uint8_t> & out_data, bool & out_found,
-    bool compute_digests, uint32_t & out_crc32, uint8_t out_sha256[MK_SHA256_BYTES]) {
-    out_data.clear();
-    out_found = false;
-    if (compute_digests) {
-        out_crc32 = 0u;
-        std::memset(out_sha256, 0, MK_SHA256_BYTES);
-    }
+    bool compute_digests, uint32_t & out_crc32, uint8_t out_sha256[MK_SHA256_BYTES]) noexcept {
+    auto reset_outputs = [&]() noexcept {
+        out_data.clear();
+        out_found = false;
+        if (compute_digests) {
+            out_crc32 = 0u;
+            std::memset(out_sha256, 0, MK_SHA256_BYTES);
+        }
+    };
+    reset_outputs();
     if (dir_fd < 0 || !leaf_name || leaf_name[0] == '\0' || max_bytes == 0u || max_bytes > MK_MAX_PAGE_BYTES) {
         return MK_ERR_INVALID_ARG;
     }
@@ -1055,86 +1070,83 @@ mk_status_t read_confined_leaf_direct(
 #ifdef O_NONBLOCK
     leaf_flags |= O_NONBLOCK;
 #endif
-    const int leaf_fd = ::openat(dir_fd, leaf_name, leaf_flags);
-    if (leaf_fd < 0) {
+    ScopedFd leaf_fd(::openat(dir_fd, leaf_name, leaf_flags));
+    if (!leaf_fd) {
         if (optional && errno == ENOENT) return MK_OK;
         return (errno == ELOOP || errno == EACCES || errno == EISDIR) ? MK_ERR_SECURITY : MK_ERR_IO;
     }
 
     struct stat st_buf{};
-    if (::fstat(leaf_fd, &st_buf) != 0) {
-        ::close(leaf_fd);
-        return MK_ERR_IO;
-    }
-    if (!S_ISREG(st_buf.st_mode)) {
-        ::close(leaf_fd);
-        return MK_ERR_SECURITY;
-    }
+    if (::fstat(leaf_fd.get(), &st_buf) != 0) return MK_ERR_IO;
+    if (!S_ISREG(st_buf.st_mode)) return MK_ERR_SECURITY;
     if (st_buf.st_size < 0 || static_cast<uint64_t>(st_buf.st_size) > static_cast<uint64_t>(max_bytes)) {
-        ::close(leaf_fd);
         return MK_ERR_SIZE_LIMIT;
     }
 
-    const size_t initial_size = static_cast<size_t>(st_buf.st_size);
-    static constexpr size_t kReadChunk = 4u * 1024u * 1024u;  // L3-resident chunk for fused read + hash
-    out_data.resize(initial_size);
+    try {
+        const size_t initial_size = static_cast<size_t>(st_buf.st_size);
+        static constexpr size_t kReadChunk = 4u * 1024u * 1024u;  // L3-resident chunk for fused read + hash
+        out_data.resize(initial_size);
 
-    uint32_t crc = 0u;
-    Sha256 sha;
-    size_t total = 0u;
+        uint32_t crc = 0u;
+        Sha256 sha;
+        size_t total = 0u;
 
-    for (;;) {
-        if (total == out_data.size()) {
-            // Probe for EOF or file growth past fstat st_size (still bounded by max_bytes).
-            uint8_t extra[4096];
-            const ssize_t n = ::read(leaf_fd, extra, sizeof(extra));
+        for (;;) {
+            if (total == out_data.size()) {
+                // Probe for EOF or file growth past fstat st_size (still bounded by max_bytes).
+                uint8_t extra[4096];
+                const ssize_t n = ::read(leaf_fd.get(), extra, sizeof(extra));
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    reset_outputs();
+                    return MK_ERR_IO;
+                }
+                if (n == 0) break;
+                if (static_cast<size_t>(n) > max_bytes - total) {
+                    reset_outputs();
+                    return MK_ERR_SIZE_LIMIT;
+                }
+                const size_t grown = (out_data.size() <= max_bytes / 2u) ? (out_data.size() * 2u) : max_bytes;
+                const size_t next_cap = std::min(max_bytes, std::max(total + static_cast<size_t>(n), grown + 65536u));
+                out_data.resize(next_cap);
+                std::memcpy(out_data.data() + total, extra, static_cast<size_t>(n));
+                if (compute_digests) {
+                    crc = crc32_update(crc, out_data.data() + total, static_cast<size_t>(n));
+                    sha.update(out_data.data() + total, static_cast<size_t>(n));
+                }
+                total += static_cast<size_t>(n);
+                continue;
+            }
+            const size_t want = std::min(kReadChunk, out_data.size() - total);
+            const ssize_t n = ::read(leaf_fd.get(), out_data.data() + total, want);
             if (n < 0) {
                 if (errno == EINTR) continue;
-                ::close(leaf_fd);
-                out_data.clear();
+                reset_outputs();
                 return MK_ERR_IO;
             }
             if (n == 0) break;
-            if (static_cast<size_t>(n) > max_bytes - total) {
-                ::close(leaf_fd);
-                out_data.clear();
-                return MK_ERR_SIZE_LIMIT;
-            }
-            const size_t grown = (out_data.size() <= max_bytes / 2u) ? (out_data.size() * 2u) : max_bytes;
-            const size_t next_cap = std::min(max_bytes, std::max(total + static_cast<size_t>(n), grown + 65536u));
-            out_data.resize(next_cap);
-            std::memcpy(out_data.data() + total, extra, static_cast<size_t>(n));
             if (compute_digests) {
                 crc = crc32_update(crc, out_data.data() + total, static_cast<size_t>(n));
                 sha.update(out_data.data() + total, static_cast<size_t>(n));
             }
             total += static_cast<size_t>(n);
-            continue;
         }
-        const size_t want = std::min(kReadChunk, out_data.size() - total);
-        const ssize_t n = ::read(leaf_fd, out_data.data() + total, want);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ::close(leaf_fd);
-            out_data.clear();
-            return MK_ERR_IO;
-        }
-        if (n == 0) break;
-        if (compute_digests) {
-            crc = crc32_update(crc, out_data.data() + total, static_cast<size_t>(n));
-            sha.update(out_data.data() + total, static_cast<size_t>(n));
-        }
-        total += static_cast<size_t>(n);
-    }
 
-    ::close(leaf_fd);
-    out_data.resize(total);
-    if (compute_digests) {
-        out_crc32 = crc;
-        sha.final(out_sha256);
+        out_data.resize(total);
+        if (compute_digests) {
+            out_crc32 = crc;
+            sha.final(out_sha256);
+        }
+        out_found = true;
+        return MK_OK;
+    } catch (const std::bad_alloc &) {
+        reset_outputs();
+        return MK_ERR_ALLOC;
+    } catch (...) {
+        reset_outputs();
+        return MK_ERR_ALLOC;
     }
-    out_found = true;
-    return MK_OK;
 }
 #endif
 
@@ -1334,13 +1346,16 @@ mk_status_t read_confined_bundle_streaming(
     std::vector<uint8_t> & out_manifest,
     bool & out_has_raw,
     std::vector<uint8_t> & out_raw) {
-    out_page.clear();
-    out_page_crc32 = 0u;
-    std::memset(out_page_sha256, 0, MK_SHA256_BYTES);
-    out_has_manifest = false;
-    out_manifest.clear();
-    out_has_raw = false;
-    out_raw.clear();
+    auto clear_outputs = [&]() noexcept {
+        out_page.clear();
+        out_page_crc32 = 0u;
+        std::memset(out_page_sha256, 0, MK_SHA256_BYTES);
+        out_has_manifest = false;
+        out_manifest.clear();
+        out_has_raw = false;
+        out_raw.clear();
+    };
+    clear_outputs();
 
 #if defined(_WIN32)
     (void) allowed_dir; (void) req_path; (void) max_page_bytes;
@@ -1349,50 +1364,72 @@ mk_status_t read_confined_bundle_streaming(
     if (!mk_has_confined_posix_loader()) return MK_ERR_UNSUPPORTED;
     if (max_page_bytes == 0u || max_page_bytes > MK_MAX_PAGE_BYTES) return MK_ERR_INVALID_ARG;
 
-    int dir_fd = -1;
-    char leaf[256];
-    mk_status_t st = open_confined_parent_dirfd(allowed_dir, req_path, dir_fd, leaf);
-    if (st != MK_OK) return st;
+    try {
+        ScopedFd dir_fd;
+        char leaf[256];
+        mk_status_t st = open_confined_parent_dirfd(allowed_dir, req_path, dir_fd, leaf);
+        if (st != MK_OK) return st;
 
-    bool page_found = false;
-    st = read_confined_leaf_direct(
-        dir_fd, leaf, max_page_bytes, /*optional=*/false,
-        out_page, page_found, /*compute_digests=*/true, out_page_crc32, out_page_sha256);
-    if (st != MK_OK) {
-        ::close(dir_fd);
+        bool page_found = false;
+        st = read_confined_leaf_direct(
+            dir_fd.get(), leaf, max_page_bytes, /*optional=*/false,
+            out_page, page_found, /*compute_digests=*/true, out_page_crc32, out_page_sha256);
+        if (st != MK_OK) {
+            clear_outputs();
+            return st;
+        }
+
+        const size_t leaf_len = std::strlen(leaf);
+        const char * dot = std::strrchr(leaf, '.');
+        const size_t stem_len = (dot != nullptr && dot > leaf) ? static_cast<size_t>(dot - leaf) : leaf_len;
+        uint32_t ignored_crc = 0u;
+        uint8_t ignored_sha[MK_SHA256_BYTES];
+        auto try_sidecar = [&](size_t prefix_len, const char * suffix, size_t max_b,
+                               std::vector<uint8_t> & dst, bool & found) noexcept -> mk_status_t {
+            const size_t suf_len = std::strlen(suffix);
+            char sidecar[300];
+            if (prefix_len + suf_len >= sizeof(sidecar)) return MK_OK;
+            std::memcpy(sidecar, leaf, prefix_len);
+            std::memcpy(sidecar + prefix_len, suffix, suf_len + 1u);
+            return read_confined_leaf_direct(dir_fd.get(), sidecar, max_b, /*optional=*/true,
+                                             dst, found, /*compute_digests=*/false, ignored_crc, ignored_sha);
+        };
+
+        bool raw_found = false;
+        st = try_sidecar(stem_len, ".raw", max_page_bytes, out_raw, raw_found);
+        if (st == MK_OK) {
+            // Match canonical mongrelkv.cpp semantics: only report sidecars with >0 bytes.
+            if (raw_found && !out_raw.empty()) {
+                out_has_raw = true;
+            } else {
+                out_has_raw = false;
+                out_raw.clear();
+            }
+        }
+        bool manifest_found = false;
+        if (st == MK_OK) st = try_sidecar(stem_len, ".manifest.json", MK_MAX_MANIFEST_BYTES, out_manifest, manifest_found);
+        if (st == MK_OK && !manifest_found) {
+            st = try_sidecar(leaf_len, ".manifest.json", MK_MAX_MANIFEST_BYTES, out_manifest, manifest_found);
+        }
+        if (st == MK_OK) {
+            if (manifest_found && !out_manifest.empty()) {
+                out_has_manifest = true;
+            } else {
+                out_has_manifest = false;
+                out_manifest.clear();
+            }
+        }
+        if (st != MK_OK) {
+            clear_outputs();
+        }
         return st;
+    } catch (const std::bad_alloc &) {
+        clear_outputs();
+        return MK_ERR_ALLOC;
+    } catch (...) {
+        clear_outputs();
+        return MK_ERR_ALLOC;
     }
-
-    const size_t leaf_len = std::strlen(leaf);
-    const char * dot = std::strrchr(leaf, '.');
-    const size_t stem_len = (dot != nullptr && dot > leaf) ? static_cast<size_t>(dot - leaf) : leaf_len;
-    uint32_t ignored_crc = 0u;
-    uint8_t ignored_sha[MK_SHA256_BYTES];
-    auto try_sidecar = [&](size_t prefix_len, const char * suffix, size_t max_b,
-                           std::vector<uint8_t> & dst, bool & found) -> mk_status_t {
-        const size_t suf_len = std::strlen(suffix);
-        char sidecar[300];
-        if (prefix_len + suf_len >= sizeof(sidecar)) return MK_OK;
-        std::memcpy(sidecar, leaf, prefix_len);
-        std::memcpy(sidecar + prefix_len, suffix, suf_len + 1u);
-        return read_confined_leaf_direct(dir_fd, sidecar, max_b, /*optional=*/true,
-                                         dst, found, /*compute_digests=*/false, ignored_crc, ignored_sha);
-    };
-
-    st = try_sidecar(stem_len, ".raw", max_page_bytes, out_raw, out_has_raw);
-    if (st == MK_OK) st = try_sidecar(stem_len, ".manifest.json", MK_MAX_MANIFEST_BYTES, out_manifest, out_has_manifest);
-    if (st == MK_OK && !out_has_manifest) {
-        st = try_sidecar(leaf_len, ".manifest.json", MK_MAX_MANIFEST_BYTES, out_manifest, out_has_manifest);
-    }
-    ::close(dir_fd);
-    if (st != MK_OK) {
-        out_page.clear();
-        out_raw.clear();
-        out_has_raw = false;
-        out_manifest.clear();
-        out_has_manifest = false;
-    }
-    return st;
 #endif
 }
 

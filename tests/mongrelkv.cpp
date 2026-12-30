@@ -1669,32 +1669,20 @@ void test_fast_load_parity_and_rejection() {
             const uint8_t * ptr = buf.data() + (len % 16u);
             const size_t split = len / 3u;
             const uint32_t ref_crc = mk_crc32(ptr, len);
-            CHECK(mk_fast::crc32(ptr, len) == ref_crc && mk_fast::crc32_scalar_update(0u, ptr, len) == ref_crc,
-                  "CRC32 mismatch at len=%zu", len);
-            CHECK(mk_fast::crc32_update(mk_fast::crc32_update(0x12345678u, ptr, split), ptr + split, len - split) ==
-                      mk_crc32_update(0x12345678u, ptr, len),
-                  "streaming CRC32 mismatch at len=%zu", len);
+            CHECK(mk_fast::crc32(ptr, len) == ref_crc && mk_fast::crc32_scalar_update(0u, ptr, len) == ref_crc &&
+                  mk_fast::crc32_update(mk_fast::crc32_update(0x12345678u, ptr, split), ptr + split, len - split) ==
+                      mk_crc32_update(0x12345678u, ptr, len), "CRC32 mismatch at len=%zu", len);
             uint8_t r_sha[MK_SHA256_BYTES], f_sha[MK_SHA256_BYTES], sc_sha[MK_SHA256_BYTES], st_sha[MK_SHA256_BYTES];
-            mk_sha256(ptr, len, r_sha);
-            mk_fast::sha256(ptr, len, f_sha);
-            mk_fast::sha256_scalar(ptr, len, sc_sha);
-            mk_fast::Sha256 sctx;
-            sctx.update(ptr, split);
-            sctx.update(ptr + split, len - split);
-            sctx.final(st_sha);
-            CHECK(std::memcmp(f_sha, r_sha, MK_SHA256_BYTES) == 0 &&
-                  std::memcmp(sc_sha, r_sha, MK_SHA256_BYTES) == 0 &&
-                  std::memcmp(st_sha, r_sha, MK_SHA256_BYTES) == 0,
-                  "SHA-256 mismatch at len=%zu", len);
+            mk_sha256(ptr, len, r_sha); mk_fast::sha256(ptr, len, f_sha); mk_fast::sha256_scalar(ptr, len, sc_sha);
+            mk_fast::Sha256 sctx; sctx.update(ptr, split); sctx.update(ptr + split, len - split); sctx.final(st_sha);
+            CHECK(std::memcmp(f_sha, r_sha, MK_SHA256_BYTES) == 0 && std::memcmp(sc_sha, r_sha, MK_SHA256_BYTES) == 0 &&
+                  std::memcmp(st_sha, r_sha, MK_SHA256_BYTES) == 0, "SHA-256 mismatch at len=%zu", len);
         }
         std::vector<uint8_t> big(3u * 1024u * 1024u + 19u);
         for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xFFu);
-        uint32_t got_crc = 0u;
-        uint8_t got_sha[MK_SHA256_BYTES], ref_sha[MK_SHA256_BYTES];
-        mk_fast::crc32_and_sha256(big.data(), big.size(), got_crc, got_sha);
-        mk_sha256(big.data(), big.size(), ref_sha);
-        CHECK(got_crc == mk_crc32(big.data(), big.size()) && std::memcmp(got_sha, ref_sha, MK_SHA256_BYTES) == 0,
-              "3 MiB parallel CRC32/SHA-256 mismatch");
+        uint32_t got_crc = 0u; uint8_t got_sha[MK_SHA256_BYTES], ref_sha[MK_SHA256_BYTES];
+        mk_fast::crc32_and_sha256(big.data(), big.size(), got_crc, got_sha); mk_sha256(big.data(), big.size(), ref_sha);
+        CHECK(got_crc == mk_crc32(big.data(), big.size()) && std::memcmp(got_sha, ref_sha, MK_SHA256_BYTES) == 0, "3 MiB CRC32/SHA-256");
     }
 
     // 9b. Exhaustive F16 scale bit-pattern parity (all 65,536 uint16 values) SIMD vs scalar INT4->BF16.
@@ -1928,18 +1916,42 @@ void test_fast_load_parity_and_rejection() {
         check_parse_parity(big.data(), big.size(), 0, "big_valid");
         check_parse_parity(big.data(), big.size() - 1u, 0, "big_trunc");
         std::vector<uint8_t> big_mut = big;
-        big_mut.push_back(0u); check_parse_parity(big_mut.data(), big_mut.size(), 0, "big_trailing");
-        big_mut.pop_back();
+        big_mut.push_back(0u); check_parse_parity(big_mut.data(), big_mut.size(), 0, "big_trailing"); big_mut.pop_back();
         big_mut[big_mut.size() - 1u] = 0x7Eu; check_parse_parity(big_mut.data(), big_mut.size(), 0, "big_last_scale_nan");
         MkkvTargetContract bc; bc.context_length = 4096u;
         for (uint16_t lid : kGlayers) bc.layers.push_back({lid, true, true, 2u, 256u, MongrelKvRopeStyle::Gemma4Proportional, 64u, 1000000.0, 1.0, false, 0.0, {}});
         MongrelKvVerifiedPage bad_vp; bad_vp.format = MongrelKvFormat::Mkkv; bad_vp.page_bytes = big_mut;
-        bad_vp.pinned_crc32 = mk_fast::crc32(big_mut.data(), big_mut.size());
-        bad_vp.pinned_sha256 = mk_fast::sha256_hex(big_mut.data(), big_mut.size());
+        bad_vp.pinned_crc32 = mk_fast::crc32(big_mut.data(), big_mut.size()); bad_vp.pinned_sha256 = mk_fast::sha256_hex(big_mut.data(), big_mut.size());
         MkkvHydrationPlan bad_plan;
         CHECK(!plan_mkkv_hydration(bad_vp, bc, bad_plan, MongrelKvStageMode::Bf16Direct).ok(), "parallel Bf16Direct must fail on NaN scale");
-        big_mut[big_mut.size() - 1u] = big.back();
-        big_mut[big_mut.size() - 64u] = 0x80u; check_parse_parity(big_mut.data(), big_mut.size(), 0, "big_last_payload");
+        big_mut[big_mut.size() - 1u] = big.back(); big_mut[big_mut.size() - 64u] = 0x80u;
+        check_parse_parity(big_mut.data(), big_mut.size(), 0, "big_last_payload");
+    }
+
+    // 9g. Empty 0-byte .raw sidecar parity: canonical loader and fast streaming loader both report has_raw == false.
+    if (mk_has_confined_posix_loader()) {
+        const std::vector<uint8_t> wire = build_mkkv(2u, 1u, 64u, false, MongrelKvQuant::Bf16, false);
+        const fs::path tmp = fs::temp_directory_path() / "tqllm_mk_empty_raw_sidecar_test";
+        const std::string tmp_dir = tmp.string();
+        std::error_code ec; fs::remove_all(tmp, ec); fs::create_directories(tmp, ec);
+        CHECK(tqserve::mongrelkv_write_confined_page(tmp_dir, "page.mkkv", wire).empty(), "write page.mkkv");
+        { std::ofstream empty_raw(tmp / "page.raw", std::ios::binary | std::ios::trunc); CHECK(empty_raw.good(), "0-byte .raw"); }
+        mk_confined_bundle_t canon{};
+        CHECK(mk_read_confined_bundle(tmp_dir.c_str(), "page.mkkv", MK_MAX_PAGE_BYTES, &canon) == MK_OK, "canonical bundle read");
+        const bool canon_has_raw = (canon.has_raw && canon.raw_bytes && canon.raw_len > 0u);
+        mk_confined_bundle_free(&canon);
+        std::vector<uint8_t> f_page, f_man, f_raw; uint32_t f_crc = 0u; uint8_t f_sha[MK_SHA256_BYTES]{};
+        bool f_has_man = true, f_has_raw = true;
+        CHECK(mk_fast::read_confined_bundle_streaming(
+                  tmp_dir.c_str(), "page.mkkv", MK_MAX_PAGE_BYTES,
+                  f_page, f_crc, f_sha, f_has_man, f_man, f_has_raw, f_raw) == MK_OK &&
+              !canon_has_raw && !f_has_raw && f_raw.empty() && !f_has_man && f_man.empty() &&
+              f_page == wire && f_crc == mk_crc32(wire.data(), wire.size()),
+              "0-byte .raw sidecar must report has_raw == false");
+        MongrelKvConfig cfg = MongrelKvConfig::disabled(); cfg.allowed_page_dirs.push_back(tmp_dir);
+        MongrelKvLoadRequest lr; lr.page_path = "page.mkkv"; MongrelKvVerifiedPage vp;
+        CHECK(load_and_verify_mongrel_kv(cfg, lr, vp).ok() && vp.n_tokens == 2u, "load_and_verify with 0-byte .raw");
+        fs::remove_all(tmp, ec);
     }
 }
 
