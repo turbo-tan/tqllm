@@ -530,7 +530,7 @@ struct X3Format final : WeightFormat {
             const bool dense_like = !d->bank || d->parts.size() <= kMaxDenseFusedParts;
             if (dense_like) {
                 if (window_ok(*d) || window_f32_ok(*d)) window_scratch(sc, *d);
-                if (!window_ok(*d)) {
+                if (!window_ok(*d) || !window_f32_ok(*d)) {  // either output can take the gemv path
                     size_t lb = 0;
                     for (const X3Part& p : d->parts) lb = std::max(lb, p.codec->ws_bytes(p.cols, p.rows));
                     const int nb = max_matvec_cols();
