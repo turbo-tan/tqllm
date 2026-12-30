@@ -123,7 +123,7 @@ void test_bf16_shim_and_stubs() {
     CHECK(!tqllm_cuda::mmq_supports(0, 128));
     bool threw = false;
     try {
-        tqllm_cuda::dense_requant_from_fp(true, 2, nullptr, nullptr, nullptr, 32, 64, nullptr);
+        tqllm_cuda::nvfp4_quantize_act_h(nullptr, 1, 64, nullptr, nullptr, nullptr, nullptr);
     } catch (const std::runtime_error &) {
         threw = true;
     }
@@ -1719,37 +1719,9 @@ void test_end_to_end_engine_parity() {
     const auto gguf_path = dir / "mini_mxfp4.gguf";
     gw.write(gguf_path.string());
 
-    // Explicit unsupported --dense-quant mode (nvfp4) must be refused up-front on HIP before loading weights.
-    {
-        EngineOptions bad_dq;
-        bad_dq.fit = false;
-        bad_dq.fit_target_mb = 64;
-        bad_dq.dense_quant = "nvfp4";
-        bool threw = false;
-        try {
-            Model m_bad(gguf_path.string(), "", uint32_t(ctx), 1, bad_dq);
-        } catch (const std::invalid_argument &) {
-            threw = true;
-        }
-        CHECK(threw);
-    }
-
     const GgufFile g = gguf_open(gguf_path.string());
     const NemoChonkConfig cfg = nemochonk_parse_config(g);
     nemochonk_validate_schema(g, cfg);
-
-    // Direct C++ engine entrypoint must also refuse unsupported --dense-quant (nvfp4) up-front on HIP.
-    {
-        bool threw = false;
-        try {
-            (void) make_nemochonk_engine(g, cfg, uint32_t(ctx), {0, uint32_t(cfg.n_layer)}, {},
-                                         size_t(8) << 20, size_t(64) << 20, nullptr, 0, false, true, -1,
-                                         NemoChonkDenseQuant::NvFp4);
-        } catch (const std::invalid_argument &) {
-            threw = true;
-        }
-        CHECK(threw);
-    }
 
     // T = 20 > kNemoChonkCpuSmallMax (16) exercises dense+sparse DSA, GDP prefill (n >= 16), AND grouped mxfp4_expert_gemm!
     const std::vector<int32_t> ids = {3, 17, 5, 42, 9, 31, 12, 4, 22, 8, 19, 11, 7, 25, 51, 39, 14, 28, 6, 33};
@@ -1761,7 +1733,7 @@ void test_end_to_end_engine_parity() {
     EngineOptions opts;
     opts.fit = false;
     opts.fit_target_mb = 64;
-    opts.dense_quant = "off";  // exact BF16 parity; Q8_0 / auto dense-quant parity is covered in tests/q8_hip.cpp
+    opts.dense_quant = "off";  // exact BF16 parity; Q8_0 / FP8 / NVFP4 dense-quant parity is covered in tests/{q8,mxfp8,nvfp4}_hip.cpp
     Model model(gguf_path.string(), "", uint32_t(ctx), 1, opts);
 
     // 1. Cold batched prompt prefill across n = 1, 7, 12, 17, 20 via spec_begin vs CPU reference

@@ -33,9 +33,12 @@
 #include <vector>
 
 using namespace tqllm;
+using hip_dense_test::check_f16_equal_zero_tolerant;
 using hip_dense_test::cosine;
 using hip_dense_test::expect_throw;
 using hip_dense_test::hbits;
+using hip_dense_test::host_e4m3_to_f32;
+using hip_dense_test::host_f32_to_e4m3_sat;
 using hip_dense_test::OwnedPool;
 using hip_dense_test::ref_matvec;
 using hip_dense_test::ScopedStream;
@@ -48,46 +51,6 @@ namespace {
 
 constexpr float kMxfp8Max = 448.0f;
 constexpr float kMaxMxfp8Finite = 240.0f * 256.0f;
-
-float host_e4m3_to_f32(uint8_t b) {
-    const uint32_t s = uint32_t(b & 0x80u) << 24;
-    const uint32_t e = (b >> 3) & 0x0Fu;
-    const uint32_t m = b & 0x07u;
-    if (e == 15u && m == 7u) return std::numeric_limits<float>::quiet_NaN();
-    if (e == 0u) {
-        const float v = float(m) * (1.0f / 512.0f);
-        uint32_t u = 0;
-        std::memcpy(&u, &v, 4u);
-        u |= s;
-        float out = 0.0f;
-        std::memcpy(&out, &u, 4u);
-        return out;
-    }
-    const uint32_t u = s | ((e + 120u) << 23) | (m << 20);
-    float out = 0.0f;
-    std::memcpy(&out, &u, 4u);
-    return out;
-}
-
-uint8_t host_f32_to_e4m3_sat(float x) {
-    if (std::isnan(x)) return 0u;
-    uint32_t xb = 0;
-    std::memcpy(&xb, &x, 4u);
-    const uint8_t sign = uint8_t((xb >> 24) & 0x80u);
-    const float ax = std::fabs(x);
-    if (ax >= kMxfp8Max) return uint8_t(sign | 0x7Eu);
-    if (ax < 0.015625f) {
-        const int q = int(std::nearbyint(ax * 512.0f));
-        return uint8_t(sign | uint8_t(q));
-    }
-    const uint32_t ab = xb & 0x7FFFFFFFu;
-    const uint32_t f_exp = (ab >> 23) & 0xFFu;
-    const uint32_t f_man = ab & 0x7FFFFFu;
-    const uint32_t round_bias = 0x7FFFFu + ((f_man >> 20) & 1u);
-    const uint32_t rounded = ((f_exp - 120u) << 3) + ((f_man + round_bias) >> 20);
-    const uint32_t clamped = std::min<uint32_t>(rounded, 0x7Eu);
-    return uint8_t(sign | uint8_t(clamped));
-}
 
 float host_e8m0_to_f32(uint8_t s) {
     return std::ldexp(1.0f, int(s) - 127);
@@ -333,10 +296,7 @@ void test_dequant_matvec_and_graph() {
         CHECK(cudaDeviceSynchronize() == cudaSuccess);
         const auto dq = d_dq.download(size_t(rows) * size_t(cols));
         for (size_t i = 0; i < ref_w.size(); ++i) {
-            const uint16_t got_b = hbits(dq[i]);
-            const uint16_t ref_b = hbits(__float2half_rn(ref_w[i]));
-            const bool both_zero = ((got_b & 0x7FFFu) == 0u) && ((ref_b & 0x7FFFu) == 0u);
-            CHECK(got_b == ref_b || both_zero);
+            check_f16_equal_zero_tolerant(hbits(dq[i]), hbits(__float2half_rn(ref_w[i])));
         }
 
         const int r0 = 13, nr = 29;

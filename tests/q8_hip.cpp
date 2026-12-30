@@ -110,20 +110,12 @@ void test_registry_and_caps() {
         CHECK(threw);
     }
 
-    // NemoChonk dense-quant capability checks on HIP: Off, Q8_0 & Fp8 allowed, NvFp4 refused.
+    // NemoChonk dense-quant capability checks on HIP: Off, Q8_0, Fp8 & NvFp4 are all supported.
     CHECK(nemochonk_can_dense_requant());
     nemochonk_require_dense_quant_caps(NemoChonkDenseQuant::Off);
     nemochonk_require_dense_quant_caps(NemoChonkDenseQuant::Q8_0);
     nemochonk_require_dense_quant_caps(NemoChonkDenseQuant::Fp8);
-    {
-        bool threw = false;
-        try {
-            nemochonk_require_dense_quant_caps(NemoChonkDenseQuant::NvFp4);
-        } catch (const std::invalid_argument &) {
-            threw = true;
-        }
-        CHECK(threw);
-    }
+    nemochonk_require_dense_quant_caps(NemoChonkDenseQuant::NvFp4);
     std::fprintf(stderr, "q8-hip: registry + fail-closed caps OK\n");
 }
 
@@ -266,10 +258,7 @@ void test_dense_requant_from_fp() {
         }
     }
 
-    // Refusal paths on dense_requant_from_fp: NVF4 throws runtime_error, bad args throw invalid_argument.
-    expect_throw<std::runtime_error>([&] {
-        tqllm_cuda::dense_requant_from_fp(true, 2, nullptr, nullptr, nullptr, 32, 64, nullptr);
-    });
+    // Refusal paths on dense_requant_from_fp: bad dst_fmt, alignment, or null pointers throw invalid_argument.
     DevBuf<uint8_t> dummy{64};
     for (auto && bad : std::vector<std::pair<int, int>>{{3, 64}, {0, 32}, {1, 16}}) {
         expect_throw<std::invalid_argument>([&] {
