@@ -997,20 +997,18 @@ MongrelKvError plan_mkkv_hydration(
 
     const uint8_t * wire_data = verified.page_data();
     const size_t wire_len = verified.page_size();
-    const bool async_verify = (wire_len >= (1u << 20));
     std::future<MongrelKvError> verify_fut;
-    if (async_verify) {
-        verify_fut = std::async(std::launch::async, [&verified]() { return verified.verify_pinned_integrity(); });
+    if (wire_len >= (1u << 20)) {
+        try {
+            verify_fut = std::async(std::launch::async, [&verified]() { return verified.verify_pinned_integrity(); });
+        } catch (...) {
+            if (auto err = verified.verify_pinned_integrity(); !err.ok()) return err;
+        }
     } else if (auto err = verified.verify_pinned_integrity(); !err.ok()) {
         return err;
     }
-    auto finish_verify = [&]() -> MongrelKvError {
-        return async_verify && verify_fut.valid() ? verify_fut.get() : MongrelKvError::success();
-    };
-    auto fail_with = [&](MongrelKvError local_err) -> MongrelKvError {
-        if (auto verr = finish_verify(); !verr.ok()) return verr;
-        return local_err;
-    };
+    auto finish_verify = [&]() -> MongrelKvError { return verify_fut.valid() ? verify_fut.get() : MongrelKvError::success(); };
+    auto fail_with = [&](MongrelKvError local_err) -> MongrelKvError { auto verr = finish_verify(); return verr.ok() ? local_err : verr; };
 
     mk_fast::MkkvParsedPage parsed;
     const mk_status_t st = mk_fast::mkkv_parse_headers(wire_data, wire_len, /*strict_bolt_geometry=*/0, parsed);

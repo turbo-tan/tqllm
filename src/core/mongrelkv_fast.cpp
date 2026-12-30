@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <thread>
 
 #if !defined(_WIN32)
@@ -826,32 +827,110 @@ mk_status_t f32_to_bf16_checked_avx2(const float * src, size_t n_elems, uint16_t
 }
 #endif
 
+struct JoinAll {
+    std::vector<std::thread> & threads;
+    ~JoinAll() noexcept {
+        for (auto & t : threads) {
+            if (t.joinable()) t.join();
+        }
+    }
+};
+
 template <typename Fn>
-mk_status_t run_parallel_ranges(size_t total_items, size_t min_parallel_items, bool allow_parallel, Fn && fn) {
-    if (total_items == 0u) return MK_OK;
-    const unsigned n_threads = (allow_parallel && total_items >= min_parallel_items)
-                                   ? worker_count(total_items / std::max<size_t>(1u, min_parallel_items / 4u), 8u)
-                                   : 1u;
+mk_status_t run_parallel_indexed(
+    size_t n_jobs, unsigned max_threads, Fn && job_fn, size_t * out_failed_idx = nullptr) noexcept {
+    if (out_failed_idx) *out_failed_idx = 0u;
+    if (n_jobs == 0u) return MK_OK;
+
+    auto run_one = [&](size_t idx) noexcept -> mk_status_t {
+        try {
+            return job_fn(idx);
+        } catch (const std::bad_alloc &) {
+            return MK_ERR_ALLOC;
+        } catch (...) {
+            return MK_ERR_ALLOC;
+        }
+    };
+
+    const unsigned n_threads = (max_threads > 1u) ? worker_count(n_jobs, max_threads) : 1u;
     if (n_threads <= 1u) {
-        return fn(0u, total_items);
+        for (size_t i = 0; i < n_jobs; ++i) {
+            const mk_status_t st = run_one(i);
+            if (st != MK_OK) {
+                if (out_failed_idx) *out_failed_idx = i;
+                return st;
+            }
+        }
+        return MK_OK;
     }
-    std::vector<mk_status_t> results(n_threads, MK_OK);
-    std::vector<std::thread> workers;
-    workers.reserve(n_threads - 1u);
-    const size_t chunk = (total_items + n_threads - 1u) / n_threads;
-    for (unsigned t = 1u; t < n_threads; ++t) {
-        const size_t beg = std::min(total_items, static_cast<size_t>(t) * chunk);
-        const size_t end = std::min(total_items, beg + chunk);
-        workers.emplace_back([&, t, beg, end]() {
-            if (beg < end) results[t] = fn(beg, end);
-        });
+
+    std::vector<mk_status_t> statuses;
+    try {
+        statuses.assign(n_jobs, MK_OK);
+    } catch (...) {
+        return MK_ERR_ALLOC;
     }
-    results[0] = fn(0u, std::min(total_items, chunk));
-    for (auto & w : workers) w.join();
-    for (mk_status_t st : results) {
-        if (st != MK_OK) return st;
+
+    auto run_lane = [&](unsigned lane, unsigned stride) noexcept {
+        for (size_t i = lane; i < n_jobs; i += stride) {
+            statuses[i] = run_one(i);
+        }
+    };
+
+    {
+        std::vector<std::thread> workers;
+        JoinAll joiner{workers};
+        try {
+            workers.reserve(n_threads - 1u);
+        } catch (...) {
+            // Fall through: emplace_back either grows or falls back inline below.
+        }
+        unsigned first_inline_lane = n_threads;
+        for (unsigned t = 1u; t < n_threads; ++t) {
+            try {
+                workers.emplace_back([&, t, n_threads]() noexcept { run_lane(t, n_threads); });
+            } catch (...) {
+                first_inline_lane = t;
+                break;
+            }
+        }
+        run_lane(0u, n_threads);
+        for (unsigned t = first_inline_lane; t < n_threads; ++t) {
+            run_lane(t, n_threads);
+        }
+    }
+
+    for (size_t i = 0; i < n_jobs; ++i) {
+        if (statuses[i] != MK_OK) {
+            if (out_failed_idx) *out_failed_idx = i;
+            return statuses[i];
+        }
     }
     return MK_OK;
+}
+
+template <typename Fn>
+mk_status_t run_parallel_ranges(
+    size_t total_items, size_t min_parallel_items, bool allow_parallel, Fn && fn) noexcept {
+    if (total_items == 0u) return MK_OK;
+    const unsigned n_chunks = (allow_parallel && total_items >= min_parallel_items)
+                                  ? worker_count(total_items / std::max<size_t>(1u, min_parallel_items / 4u), 8u)
+                                  : 1u;
+    if (n_chunks <= 1u) {
+        try {
+            return fn(0u, total_items);
+        } catch (const std::bad_alloc &) {
+            return MK_ERR_ALLOC;
+        } catch (...) {
+            return MK_ERR_ALLOC;
+        }
+    }
+    const size_t chunk = (total_items + n_chunks - 1u) / n_chunks;
+    return run_parallel_indexed(n_chunks, n_chunks, [&](size_t t) -> mk_status_t {
+        const size_t beg = std::min(total_items, t * chunk);
+        const size_t end = std::min(total_items, beg + chunk);
+        return (beg < end) ? fn(beg, end) : MK_OK;
+    });
 }
 
 #if !defined(_WIN32)
@@ -1219,10 +1298,25 @@ void crc32_and_sha256(
     uint8_t out_sha256[MK_SHA256_BYTES]) {
     if (len >= (2u << 20)) {
         uint32_t crc_val = 0u;
-        std::thread crc_thread([&]() { crc_val = crc32(data, len); });
+        std::thread crc_thread;
+        struct JoinOne {
+            std::thread & t;
+            ~JoinOne() noexcept { if (t.joinable()) t.join(); }
+        } joiner{crc_thread};
+        bool spawned = false;
+        try {
+            crc_thread = std::thread([&]() noexcept { crc_val = crc32(data, len); });
+            spawned = true;
+        } catch (...) {
+            spawned = false;
+        }
         sha256(data, len, out_sha256);
-        crc_thread.join();
-        out_crc32 = crc_val;
+        if (spawned) {
+            crc_thread.join();
+            out_crc32 = crc_val;
+        } else {
+            out_crc32 = crc32(data, len);
+        }
         return;
     }
     out_crc32 = crc32(data, len);
@@ -1347,7 +1441,12 @@ mk_status_t mkkv_parse_headers(
         return MK_ERR_UNSUPPORTED_VERSION;
     }
 
-    std::vector<MkkvParsedLayer> layers(exp_count);
+    std::vector<MkkvParsedLayer> layers;
+    try {
+        layers.resize(exp_count);
+    } catch (...) {
+        return MK_ERR_ALLOC;
+    }
     size_t pos = MK_MKKV_HEADER_BYTES;
     uint64_t expanded_fp32_bytes = 0u;
     const size_t desc_bytes = (version == MK_MKKV_VERSION_V1)
@@ -1494,42 +1593,20 @@ mk_status_t mkkv_parse_and_validate(
 
     // Parallelize across K/V planes when total payload >= 2 MiB; preserve deterministic layer/plane order on error.
     const bool par_planes = (len >= (2u << 20)) && (n_planes >= 2u);
-    if (!par_planes) {
-        for (const auto & lv : out.layers) {
-            st = mkkv_validate_finite_tensor(lv.k_data, lv.k_data_len, lv.k_scales_f16, lv.k_scales_len, lv.quant, true);
-            if (st != MK_OK) { out = MkkvParsedPage{}; return st; }
-            st = mkkv_validate_finite_tensor(lv.v_data, lv.v_data_len, lv.v_scales_f16, lv.v_scales_len, lv.quant, true);
-            if (st != MK_OK) { out = MkkvParsedPage{}; return st; }
-        }
-        return MK_OK;
-    }
-
-    const unsigned n_threads = worker_count(n_planes, 8u);
-    std::vector<mk_status_t> statuses(n_planes, MK_OK);
-    std::vector<std::thread> workers;
-    workers.reserve(n_threads - 1u);
-    auto run_plane = [&](size_t p) {
-        const auto & lv = out.layers[p / 2u];
-        if ((p & 1u) == 0u) {
-            statuses[p] = mkkv_validate_finite_tensor(
-                lv.k_data, lv.k_data_len, lv.k_scales_f16, lv.k_scales_len, lv.quant, /*allow_parallel=*/false);
-        } else {
-            statuses[p] = mkkv_validate_finite_tensor(
-                lv.v_data, lv.v_data_len, lv.v_scales_f16, lv.v_scales_len, lv.quant, /*allow_parallel=*/false);
-        }
-    };
-    for (unsigned t = 1u; t < n_threads; ++t) {
-        workers.emplace_back([&, t, n_threads, n_planes]() {
-            for (size_t p = t; p < n_planes; p += n_threads) run_plane(p);
+    st = run_parallel_indexed(
+        n_planes, par_planes ? 8u : 1u,
+        [&](size_t p) -> mk_status_t {
+            const auto & lv = out.layers[p / 2u];
+            if ((p & 1u) == 0u) {
+                return mkkv_validate_finite_tensor(
+                    lv.k_data, lv.k_data_len, lv.k_scales_f16, lv.k_scales_len, lv.quant, !par_planes);
+            }
+            return mkkv_validate_finite_tensor(
+                lv.v_data, lv.v_data_len, lv.v_scales_f16, lv.v_scales_len, lv.quant, !par_planes);
         });
-    }
-    for (size_t p = 0u; p < n_planes; p += n_threads) run_plane(p);
-    for (auto & w : workers) w.join();
-    for (mk_status_t pst : statuses) {
-        if (pst != MK_OK) {
-            out = MkkvParsedPage{};
-            return pst;
-        }
+    if (st != MK_OK) {
+        out = MkkvParsedPage{};
+        return st;
     }
     return MK_OK;
 }
@@ -1714,21 +1791,27 @@ mk_status_t mkkv_rebase_chunked_to_bf16(
     const mk_rope_params_t & rope_params,
     uint16_t * out_bf16) {
     if (!out_bf16) return MK_ERR_INVALID_ARG;
-    constexpr size_t kChunkVecs = 256u;
-    std::vector<float> tmp(std::min(n_vecs, kChunkVecs) * static_cast<size_t>(lv.head_dim));
-    for (size_t v0 = 0; v0 < n_vecs; v0 += kChunkVecs) {
-        const size_t chunk_vecs = std::min(kChunkVecs, n_vecs - v0);
-        const size_t elem_off = v0 * static_cast<size_t>(lv.head_dim);
-        const size_t chunk_el = chunk_vecs * static_cast<size_t>(lv.head_dim);
-        mk_status_t st = mkkv_dequant_slice_to_f32(
-            lv.k_data, lv.k_data_len, lv.k_scales_f16, lv.k_scales_len, lv.quant, elem_off, chunk_el, tmp.data());
-        if (st != MK_OK) return st;
-        st = mk_rope_rebase_keys_f32_checked(tmp.data(), chunk_el, chunk_vecs, delta_pos, &rope_params);
-        if (st != MK_OK) return st;
-        st = f32_to_bf16_checked(tmp.data(), chunk_el, out_bf16 + elem_off);
-        if (st != MK_OK) return st;
+    try {
+        constexpr size_t kChunkVecs = 256u;
+        std::vector<float> tmp(std::min(n_vecs, kChunkVecs) * static_cast<size_t>(lv.head_dim));
+        for (size_t v0 = 0; v0 < n_vecs; v0 += kChunkVecs) {
+            const size_t chunk_vecs = std::min(kChunkVecs, n_vecs - v0);
+            const size_t elem_off = v0 * static_cast<size_t>(lv.head_dim);
+            const size_t chunk_el = chunk_vecs * static_cast<size_t>(lv.head_dim);
+            mk_status_t st = mkkv_dequant_slice_to_f32(
+                lv.k_data, lv.k_data_len, lv.k_scales_f16, lv.k_scales_len, lv.quant, elem_off, chunk_el, tmp.data());
+            if (st != MK_OK) return st;
+            st = mk_rope_rebase_keys_f32_checked(tmp.data(), chunk_el, chunk_vecs, delta_pos, &rope_params);
+            if (st != MK_OK) return st;
+            st = f32_to_bf16_checked(tmp.data(), chunk_el, out_bf16 + elem_off);
+            if (st != MK_OK) return st;
+        }
+        return MK_OK;
+    } catch (const std::bad_alloc &) {
+        return MK_ERR_ALLOC;
+    } catch (...) {
+        return MK_ERR_ALLOC;
     }
-    return MK_OK;
 }
 
 mk_status_t mkkv_stage_planes_bf16_direct(
@@ -1741,55 +1824,34 @@ mk_status_t mkkv_stage_planes_bf16_direct(
     const size_t n_planes = targets.size();
     if (n_planes == 0u) return MK_OK;
     const bool par_planes = (wire_len >= (1u << 20)) && (n_planes >= 2u);
-    const unsigned n_threads = par_planes ? worker_count(n_planes, 8u) : 1u;
-    std::vector<mk_status_t> statuses(n_planes, MK_OK);
+    return run_parallel_indexed(
+        n_planes, par_planes ? 8u : 1u,
+        [&](size_t p) -> mk_status_t {
+            const auto & tgt = targets[p];
+            const auto & lv = *tgt.layer;
+            const uint8_t * raw_data = tgt.is_k ? lv.k_data : lv.v_data;
+            const size_t raw_dlen = tgt.is_k ? lv.k_data_len : lv.v_data_len;
+            const uint8_t * raw_scales = tgt.is_k ? lv.k_scales_f16 : lv.v_scales_f16;
+            const size_t raw_slen = tgt.is_k ? lv.k_scales_len : lv.v_scales_len;
 
-    auto run_plane = [&](size_t p) {
-        const auto & tgt = targets[p];
-        const auto & lv = *tgt.layer;
-        const uint8_t * raw_data = tgt.is_k ? lv.k_data : lv.v_data;
-        const size_t raw_dlen = tgt.is_k ? lv.k_data_len : lv.v_data_len;
-        const uint8_t * raw_scales = tgt.is_k ? lv.k_scales_f16 : lv.v_scales_f16;
-        const size_t raw_slen = tgt.is_k ? lv.k_scales_len : lv.v_scales_len;
-
-        if (tgt.is_k && delta_pos != 0 && tgt.rope_params) {
-            tgt.dst_vec->resize(lv.n_elems);
-            statuses[p] = mkkv_rebase_chunked_to_bf16(lv, n_vecs, delta_pos, *tgt.rope_params, tgt.dst_vec->data());
-            return;
-        }
-        if (lv.quant == MK_MKKV_QUANT_BF16 && std::endian::native == std::endian::little) {
-            statuses[p] = mkkv_validate_finite_tensor(raw_data, raw_dlen, raw_scales, raw_slen, lv.quant, !par_planes);
-            if (statuses[p] == MK_OK) {
-                *tgt.dst_view = raw_data;
-                *tgt.dst_view_elems = lv.n_elems;
+            if (tgt.is_k && delta_pos != 0 && tgt.rope_params) {
+                tgt.dst_vec->resize(lv.n_elems);
+                return mkkv_rebase_chunked_to_bf16(lv, n_vecs, delta_pos, *tgt.rope_params, tgt.dst_vec->data());
             }
-            return;
-        }
-        tgt.dst_vec->resize(lv.n_elems);
-        statuses[p] = mkkv_dequant_to_bf16(
-            raw_data, raw_dlen, raw_scales, raw_slen, lv.quant, lv.n_elems, tgt.dst_vec->data(), !par_planes);
-    };
-
-    if (n_threads <= 1u) {
-        for (size_t p = 0; p < n_planes; ++p) run_plane(p);
-    } else {
-        std::vector<std::thread> workers;
-        workers.reserve(n_threads - 1u);
-        for (unsigned t = 1u; t < n_threads; ++t) {
-            workers.emplace_back([&, t, n_threads, n_planes]() {
-                for (size_t p = t; p < n_planes; p += n_threads) run_plane(p);
-            });
-        }
-        for (size_t p = 0u; p < n_planes; p += n_threads) run_plane(p);
-        for (auto & w : workers) w.join();
-    }
-    for (size_t p = 0; p < n_planes; ++p) {
-        if (statuses[p] != MK_OK) {
-            out_failed_idx = p;
-            return statuses[p];
-        }
-    }
-    return MK_OK;
+            if (lv.quant == MK_MKKV_QUANT_BF16 && std::endian::native == std::endian::little) {
+                const mk_status_t st = mkkv_validate_finite_tensor(
+                    raw_data, raw_dlen, raw_scales, raw_slen, lv.quant, !par_planes);
+                if (st == MK_OK) {
+                    *tgt.dst_view = raw_data;
+                    *tgt.dst_view_elems = lv.n_elems;
+                }
+                return st;
+            }
+            tgt.dst_vec->resize(lv.n_elems);
+            return mkkv_dequant_to_bf16(
+                raw_data, raw_dlen, raw_scales, raw_slen, lv.quant, lv.n_elems, tgt.dst_vec->data(), !par_planes);
+        },
+        &out_failed_idx);
 }
 
 mk_status_t hybrid_kv_dequant_to_bf16(

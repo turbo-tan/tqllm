@@ -1712,65 +1712,76 @@ void test_fast_load_parity_and_rejection() {
         }
     }
 
-    // 9c. Bit-exact Bf16Direct vs FullHostF32AndBf16 parity (BF16, INT8, INT4, v2 mixed; delta_pos=0 & 64; >2 MiB parallel + tamper).
+    const uint16_t kGlayers[4] = {5u, 11u, 17u, 23u};
+    auto build_mkkv = [&](uint32_t n_tok, uint16_t n_heads, uint32_t hdim, bool v2_mix, MongrelKvQuant q, bool half_zero) {
+        const size_t n_el = static_cast<size_t>(n_tok) * n_heads * hdim;
+        std::vector<MkkvExportLayer> ex(4);
+        for (size_t li = 0; li < 4u; ++li) {
+            ex[li].layer_id = kGlayers[li]; ex[li].is_global = true; ex[li].head_dim = hdim;
+            ex[li].quant = v2_mix ? (li == 3u ? MongrelKvQuant::Int8Group32 : (li == 0u ? MongrelKvQuant::Bf16 : MongrelKvQuant::Int4Group32)) : q;
+            ex[li].k_f32.assign(n_el, 0.0f); ex[li].v_f32.assign(n_el, 0.0f);
+            const size_t lim = half_zero ? (n_el / 2u) : n_el;
+            for (size_t i = 0; i < lim; ++i) {
+                const float v = std::sin(static_cast<float>(i + li * 31u) * 0.013f) * 3.5f;
+                ex[li].k_f32[i] = v; ex[li].v_f32[i] = -v * 0.5f;
+            }
+        }
+        std::vector<uint8_t> wire;
+        CHECK(encode_mkkv_page(4u, v2_mix, q, n_tok, n_heads, ex, false, wire).ok(), "encode_mkkv_page failed");
+        return wire;
+    };
+
+    // 9c. Bit-exact Bf16Direct parity vs vendored <mongrelkv.h> oracle + FullHostF32AndBf16 (BF16, INT8, INT4, v2 mixed).
     {
-        constexpr uint16_t kHeads = 2u;
-        constexpr uint32_t kDim = 256u;
-        const uint16_t glayers[4] = {5u, 11u, 17u, 23u};
-        MkkvTargetContract contract;
-        contract.context_length = 4096u;
-        for (uint16_t lid : glayers) {
+        constexpr uint16_t kHeads = 2u; constexpr uint32_t kDim = 256u;
+        MkkvTargetContract contract; contract.context_length = 4096u;
+        for (uint16_t lid : kGlayers) {
             contract.layers.push_back({lid, true, true, kHeads, kDim, MongrelKvRopeStyle::Gemma4Proportional, 64u, 1000000.0, 1.0, false, 0.0, {}});
         }
         auto check_mode = [&](uint32_t n_tokens, bool v2_mixed, MongrelKvQuant q, uint32_t pos_offset) {
             const size_t n_el = static_cast<size_t>(n_tokens) * kHeads * kDim;
-            std::vector<MkkvExportLayer> ex(4);
-            for (size_t li = 0; li < 4u; ++li) {
-                ex[li].layer_id = glayers[li]; ex[li].is_global = true; ex[li].head_dim = kDim;
-                ex[li].quant = v2_mixed ? (li == 3u ? MongrelKvQuant::Int8Group32 : (li == 0u ? MongrelKvQuant::Bf16 : MongrelKvQuant::Int4Group32)) : q;
-                ex[li].k_f32.resize(n_el); ex[li].v_f32.resize(n_el);
-                for (size_t i = 0; i < n_el; ++i) {
-                    const float v = std::sin(static_cast<float>(i + li * 31u) * 0.013f) * 3.5f;
-                    ex[li].k_f32[i] = v; ex[li].v_f32[i] = -v * 0.5f;
-                }
-            }
-            std::vector<uint8_t> wire;
-            CHECK(encode_mkkv_page(4u, v2_mixed, q, n_tokens, kHeads, ex, false, wire).ok(), "encode_mkkv_page failed");
+            const std::vector<uint8_t> wire = build_mkkv(n_tokens, kHeads, kDim, v2_mixed, q, false);
             MongrelKvConfig cfg = MongrelKvConfig::disabled(); cfg.allow_inline_pages = true;
             MongrelKvLoadRequest lr; lr.has_inline_page = true; lr.inline_page_bytes = wire; lr.pos_offset = pos_offset;
             MongrelKvVerifiedPage vp;
             CHECK(load_and_verify_mongrel_kv(cfg, lr, vp).ok(), "load_and_verify failed");
             MkkvHydrationPlan ref_p, fast_p;
-            CHECK(plan_mkkv_hydration(vp, contract, ref_p, MongrelKvStageMode::FullHostF32AndBf16).ok(), "ref plan failed");
-            CHECK(plan_mkkv_hydration(vp, contract, fast_p, MongrelKvStageMode::Bf16Direct).ok(), "fast plan failed");
-            CHECK(fast_p.layers.size() == ref_p.layers.size(), "layer count mismatch");
+            CHECK(plan_mkkv_hydration(vp, contract, ref_p, MongrelKvStageMode::FullHostF32AndBf16).ok() &&
+                  plan_mkkv_hydration(vp, contract, fast_p, MongrelKvStageMode::Bf16Direct).ok() &&
+                  fast_p.layers.size() == ref_p.layers.size(), "plan hydration failed");
+            // Independent oracle via vendored <mongrelkv.h>: mk_mkkv_parse + mk_mkkv_dequantize_layer + mk_f32_to_bf16_finite.
+            mk_mkkv_page_t orig{};
+            CHECK(mk_mkkv_parse(wire.data(), wire.size(), 0, &orig) == MK_OK && orig.n_layers == fast_p.layers.size(), "mk_mkkv_parse failed");
+            mk_rope_params_t rp{}; rp.style = MK_ROPE_PROPORTIONAL; rp.head_dim = kDim; rp.rope_dim = 64u; rp.rope_base = 1000000.0; rp.freq_scale = 1.0;
+            std::vector<float> ok(n_el), ov(n_el); std::vector<uint16_t> ok_bf(n_el), ov_bf(n_el);
             for (size_t li = 0; li < ref_p.layers.size(); ++li) {
                 const auto & r = ref_p.layers[li]; const auto & f = fast_p.layers[li];
-                CHECK(f.k_f32.empty() && f.v_f32.empty(), "Bf16Direct must omit host FP32");
-                CHECK(f.k_bf16_bytes() == r.k_bf16.size() * 2u && f.v_bf16_bytes() == r.v_bf16.size() * 2u, "byte size mismatch");
-                CHECK(std::memcmp(f.k_bf16_raw(), r.k_bf16.data(), f.k_bf16_bytes()) == 0 &&
-                      std::memcmp(f.v_bf16_raw(), r.v_bf16.data(), f.v_bf16_bytes()) == 0,
+                CHECK(mk_mkkv_dequantize_layer(&orig, li, ok.data(), ov.data(), n_el) == MK_OK, "oracle dequant failed");
+                if (pos_offset > 0u) CHECK(mk_rope_rebase_keys_f32_checked(ok.data(), n_el, static_cast<size_t>(n_tokens) * kHeads, pos_offset, &rp) == MK_OK, "oracle rope");
+                for (size_t i = 0; i < n_el; ++i) CHECK(mk_f32_to_bf16_finite(ok[i], &ok_bf[i]) == MK_OK && mk_f32_to_bf16_finite(ov[i], &ov_bf[i]) == MK_OK, "oracle bf16");
+                CHECK(f.k_f32.empty() && f.v_f32.empty() && f.k_bf16_bytes() == n_el * 2u && f.v_bf16_bytes() == n_el * 2u, "Bf16Direct metadata");
+                CHECK(std::memcmp(f.k_bf16_raw(), r.k_bf16.data(), n_el * 2u) == 0 && std::memcmp(f.v_bf16_raw(), r.v_bf16.data(), n_el * 2u) == 0 &&
+                      std::memcmp(f.k_bf16_raw(), ok_bf.data(), n_el * 2u) == 0 && std::memcmp(f.v_bf16_raw(), ov_bf.data(), n_el * 2u) == 0,
                       "Bf16Direct bit-exact mismatch layer=%zu pos_off=%u", li, pos_offset);
-                const bool is_bf16_layer = (!v2_mixed && q == MongrelKvQuant::Bf16) || (v2_mixed && li == 0u);
-                if (is_bf16_layer && pos_offset == 0u) CHECK(f.k_bf16.empty() && f.v_bf16.empty() && f.k_bf16_view && f.v_bf16_view, "BF16 zero-copy");
-                if (is_bf16_layer && pos_offset > 0u) CHECK(f.v_bf16.empty() && f.v_bf16_view, "BF16 pos>0 V zero-copy");
+                const bool is_bf16 = (!v2_mixed && q == MongrelKvQuant::Bf16) || (v2_mixed && li == 0u);
+                if (is_bf16 && pos_offset == 0u) CHECK(f.k_bf16.empty() && f.v_bf16.empty() && f.k_bf16_view && f.v_bf16_view, "BF16 zero-copy");
+                if (is_bf16 && pos_offset > 0u) CHECK(f.v_bf16.empty() && f.v_bf16_view, "BF16 pos>0 V zero-copy");
             }
+            mk_mkkv_page_free(&orig);
             if (vp.page_size() >= (1u << 20)) {
-                MongrelKvVerifiedPage bad = vp;
-                bad.page_bytes[bad.page_bytes.size() / 2u] ^= 0x80u;
+                MongrelKvVerifiedPage bad = vp; bad.page_bytes[bad.page_bytes.size() / 2u] ^= 0x80u;
                 MkkvHydrationPlan bad_plan;
                 const auto berr = plan_mkkv_hydration(bad, contract, bad_plan, MongrelKvStageMode::Bf16Direct);
                 CHECK(!berr.ok() && berr.kind == MongrelKvErrorKind::Security, "tampered >1 MiB page must fail closed Security");
             }
         };
         for (uint32_t off : {0u, 64u}) {
-            check_mode(16u, false, MongrelKvQuant::Bf16, off);
-            check_mode(16u, false, MongrelKvQuant::Int8Group32, off);
-            check_mode(16u, false, MongrelKvQuant::Int4Group32, off);
-            check_mode(16u, true, MongrelKvQuant::Int4Group32, off);
+            check_mode(16u, false, MongrelKvQuant::Bf16, off); check_mode(16u, false, MongrelKvQuant::Int8Group32, off);
+            check_mode(16u, false, MongrelKvQuant::Int4Group32, off); check_mode(16u, true, MongrelKvQuant::Int4Group32, off);
         }
         check_mode(300u, false, MongrelKvQuant::Bf16, 0u);
         check_mode(1024u, false, MongrelKvQuant::Int4Group32, 0u);
+        check_mode(512u, true, MongrelKvQuant::Int4Group32, 0u);
     }
 
     // 9d. Non-finite / invalid-quant rejection parity & hybrid F16/Q8_0 Bf16Direct parity.
@@ -1847,6 +1858,88 @@ void test_fast_load_parity_and_rejection() {
         CHECK(!req_bad_crc.ok, "wrong expected_crc32 on preverified handle must fail closed");
         tqserve::mongrelkv_page_store().clear();
         opts.mongrel_kv = saved_mk;
+    }
+
+    // 9f. Independent-oracle damaged-page parse parity: mk_mkkv_parse vs mkkv_parse_and_validate.
+    {
+        auto check_parse_parity = [](const uint8_t * buf, size_t n, int strict_bolt, const char * tag) {
+            mk_mkkv_page_t orig{};
+            const mk_status_t st_orig = mk_mkkv_parse(buf, n, strict_bolt, &orig);
+            mk_mkkv_page_free(&orig);
+            mk_fast::MkkvParsedPage fast;
+            const mk_status_t st_fast = mk_fast::mkkv_parse_and_validate(buf, n, strict_bolt, fast);
+            CHECK((st_orig == MK_OK) == (st_fast == MK_OK),
+                  "parse oracle mismatch (%s, n=%zu, strict=%d): orig=%d fast=%d",
+                  tag, n, strict_bolt, static_cast<int>(st_orig), static_cast<int>(st_fast));
+        };
+        const std::pair<bool, MongrelKvQuant> specs[4] = {
+            {false, MongrelKvQuant::Bf16}, {false, MongrelKvQuant::Int8Group32},
+            {false, MongrelKvQuant::Int4Group32}, {true, MongrelKvQuant::Int4Group32}};
+        const uint8_t probe_vals[7] = {0x00u, 0x01u, 0x7Cu, 0x7Eu, 0x7Fu, 0x80u, 0xFFu};
+        for (const auto & [v2_mix, q] : specs) {
+            const std::vector<uint8_t> base = build_mkkv(2u, 1u, 64u, v2_mix, q, true);
+            const size_t L = base.size();
+            check_parse_parity(base.data(), L, 0, "valid");
+            check_parse_parity(base.data(), L, 1, "strict_bolt");
+            mk_fast::MkkvParsedPage layout;
+            CHECK(mk_fast::mkkv_parse_headers(base.data(), L, 0, layout) == MK_OK, "layout headers");
+            for (size_t tlen = 0; tlen <= std::min<size_t>(L, 48u); ++tlen) check_parse_parity(base.data(), tlen, 0, "trunc_head");
+            for (const auto & lv : layout.layers) {
+                const size_t k_off = static_cast<size_t>(lv.k_data - base.data()), v_off = static_cast<size_t>(lv.v_data - base.data());
+                for (size_t tlen : {k_off - 1u, k_off, v_off, v_off + lv.v_data_len}) check_parse_parity(base.data(), tlen, 0, "trunc_layer");
+            }
+            for (size_t tlen : {L / 2u, L - 2u, L - 1u}) check_parse_parity(base.data(), tlen, 0, "trunc_tail");
+            std::vector<uint8_t> mut = base;
+            const size_t desc_bytes = v2_mix ? MK_MKKV_V2_LAYER_DESC_BYTES : MK_MKKV_V1_LAYER_DESC_BYTES;
+            auto should_mutate = [&](size_t off) -> bool {
+                if (off < 20u || (off % 11u) == 0u || off + 4u >= L) return true;
+                for (const auto & lv : layout.layers) {
+                    const size_t k_off = static_cast<size_t>(lv.k_data - base.data());
+                    if (off + desc_bytes >= k_off && off < k_off) return true;
+                    if (lv.k_scales_f16 && off >= static_cast<size_t>(lv.k_scales_f16 - base.data()) &&
+                        off < static_cast<size_t>(lv.k_scales_f16 - base.data()) + lv.k_scales_len) return true;
+                    if (lv.v_scales_f16 && off >= static_cast<size_t>(lv.v_scales_f16 - base.data()) &&
+                        off < static_cast<size_t>(lv.v_scales_f16 - base.data()) + lv.v_scales_len) return true;
+                }
+                return false;
+            };
+            for (size_t off = 0; off < L; ++off) {
+                if (!should_mutate(off)) continue;
+                const uint8_t orig_b = base[off];
+                for (uint8_t val : {static_cast<uint8_t>(orig_b ^ 0x01u), static_cast<uint8_t>(orig_b ^ 0x80u)}) {
+                    mut[off] = val; check_parse_parity(mut.data(), L, 0, "mut_xor");
+                }
+                for (uint8_t val : probe_vals) {
+                    if (val == orig_b) continue;
+                    mut[off] = val; check_parse_parity(mut.data(), L, 0, "mut_val");
+                    if (off < 20u) check_parse_parity(mut.data(), L, 1, "mut_hdr_strict");
+                }
+                mut[off] = orig_b;
+            }
+            for (size_t extra : {size_t(1u), size_t(4u), size_t(64u)}) {
+                std::vector<uint8_t> padded = base; padded.insert(padded.end(), extra, 0xA5u);
+                check_parse_parity(padded.data(), padded.size(), 0, "trailing");
+                padded[L - 1u] = 0xFFu; check_parse_parity(padded.data(), padded.size(), 0, "dual_fault");
+            }
+        }
+        // >2 MiB mixed-v2 damaged page exercising parallel mkkv_parse_and_validate & parallel Bf16Direct error return.
+        const std::vector<uint8_t> big = build_mkkv(512u, 2u, 256u, true, MongrelKvQuant::Int4Group32, true);
+        CHECK(big.size() >= (2u << 20), "expected >2 MiB mixed-v2 page");
+        check_parse_parity(big.data(), big.size(), 0, "big_valid");
+        check_parse_parity(big.data(), big.size() - 1u, 0, "big_trunc");
+        std::vector<uint8_t> big_mut = big;
+        big_mut.push_back(0u); check_parse_parity(big_mut.data(), big_mut.size(), 0, "big_trailing");
+        big_mut.pop_back();
+        big_mut[big_mut.size() - 1u] = 0x7Eu; check_parse_parity(big_mut.data(), big_mut.size(), 0, "big_last_scale_nan");
+        MkkvTargetContract bc; bc.context_length = 4096u;
+        for (uint16_t lid : kGlayers) bc.layers.push_back({lid, true, true, 2u, 256u, MongrelKvRopeStyle::Gemma4Proportional, 64u, 1000000.0, 1.0, false, 0.0, {}});
+        MongrelKvVerifiedPage bad_vp; bad_vp.format = MongrelKvFormat::Mkkv; bad_vp.page_bytes = big_mut;
+        bad_vp.pinned_crc32 = mk_fast::crc32(big_mut.data(), big_mut.size());
+        bad_vp.pinned_sha256 = mk_fast::sha256_hex(big_mut.data(), big_mut.size());
+        MkkvHydrationPlan bad_plan;
+        CHECK(!plan_mkkv_hydration(bad_vp, bc, bad_plan, MongrelKvStageMode::Bf16Direct).ok(), "parallel Bf16Direct must fail on NaN scale");
+        big_mut[big_mut.size() - 1u] = big.back();
+        big_mut[big_mut.size() - 64u] = 0x80u; check_parse_parity(big_mut.data(), big_mut.size(), 0, "big_last_payload");
     }
 }
 
