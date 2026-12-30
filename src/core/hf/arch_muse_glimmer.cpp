@@ -229,13 +229,16 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
         : h.plain(P + "embed_tokens.weight");
     // Final norm is unfolded MuseGlimmerRMSNorm (w, NOT 1 + w).
     T["output_norm.weight"] = h.norm(P + "norm.weight", false);
-    if (h.has("lm_head.weight") || h.has("lm_head.weight_packed")) {
-        T["output.weight"] = h.matrix("lm_head");
-    } else if (h.has(P + "lm_head.weight") || h.has(P + "lm_head.weight_packed")) {
-        T["output.weight"] = h.matrix(P + "lm_head");
-    } else {
-        T["output.weight"] = h.matrix(P + "embed_tokens");
-    }
+    std::string head = P + "embed_tokens";  // tied, unless the folder stores a head
+    for (const std::string & m : {std::string("lm_head"), P + "lm_head"})
+        if (h.has(m + ".weight") || h.has(m + ".weight_packed") || h.has(m + ".trellis")) {
+            head = m;
+            break;
+        }
+    T["output.weight"] = h.matrix(head);
+    // An EXL3 head stores the vocabulary rounded up to its 128-row tile; the extra rows are not tokens.
+    if (auto & o = T["output.weight"]; o.type == GGML_X3 && o.ne[1] > vocab && o.ne[1] == (uint64_t(vocab) + 127u) / 128u * 128u)
+        o.ne[1] = vocab;
 
     const GgufTensor q_norm_synth = make_const_f32(head_dim, float(qk_scale));
     const GgufTensor k_norm_synth = make_const_f32(head_dim, 1.0f);

@@ -452,7 +452,8 @@ void test_row(const x3::X3Codec* c, int rows, int cols) {
 }
 
 // A dense two-part X3 tensor (unequal parts: not an expert bank) built in memory and loaded through the registry.
-Mat dense_x3(const WeightFormat* wf, const int* part_rows, int nparts, int cols) {
+// tensor_rows: the tensor's own row count when the record stores more (0: the same).
+Mat dense_x3(const WeightFormat* wf, const int* part_rows, int nparts, int cols, int tensor_rows = 0, std::vector<char>* keep = nullptr) {
     std::vector<char> raw;
     auto put = [&](const void* p, size_t n) { const char* b = static_cast<const char*>(p); raw.insert(raw.end(), b, b + n); };
     for (int p = 0; p < nparts; ++p) {
@@ -469,7 +470,83 @@ Mat dense_x3(const WeightFormat* wf, const int* part_rows, int nparts, int cols)
     };
     int rows = 0;
     for (int p = 0; p < nparts; ++p) rows += part_rows[p];
-    return wf->load(raw, rows, cols, up, 0);
+    if (keep) *keep = raw;
+    return wf->load(raw, tensor_rows ? tensor_rows : rows, cols, up, 0);
+}
+
+// A head stored with its rows rounded up to 128 (Muse: 202,048 tokens in 202,112 rows): every output holds the first rows of
+// the full matrix, bit for bit, and nothing is written past them.
+void format_padded_rows() {
+    const WeightFormat* wf = weight_format(GGML_X3);
+    if (!wf) return;
+    const int cols = 256, stored = 384, rows = 320, guard = 128;
+    std::vector<char> raw;
+    const Mat full = dense_x3(wf, &stored, 1, cols, 0, &raw);
+    Upload up = [](const void* h, size_t bytes) -> const void* {
+        void* d = nullptr;
+        if (cudaMalloc(&d, bytes) != cudaSuccess) return nullptr;
+        cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice);
+        return d;
+    };
+    Mat m;
+    try { m = wf->load(raw, rows, cols, up, 0); } catch (const std::runtime_error& e) {
+        check(false, std::string("x3 loads a matrix stored with extra rows (") + e.what() + ")");
+        return;
+    }
+    check(m.rows == rows, "x3 padded matrix keeps the tensor's row count");
+    for (const int bad : {256, 384 + 64}) {
+        bool threw = false;
+        try { wf->load(raw, bad, cols, up, 0); } catch (const std::runtime_error&) { threw = true; }
+        check(threw, "x3 refuses " + std::to_string(bad) + " rows for a record of 384");
+    }
+    for (int n : {1, 3, wf->max_matvec_cols()}) {
+        std::vector<half> x(size_t(n) * cols);
+        for (auto& v : x) v = __float2half(rnd());
+        half* d_x = dev_up(x);
+        const auto run = [&](const Mat& w, bool f32) {
+            const size_t e = f32 ? 4 : 2, total = size_t(n) * w.rows + guard;
+            char* y = nullptr;
+            cudaMalloc(&y, total * e);
+            cudaMemset(y, 0x5c, total * e);
+            if (f32) wf->matvec_f32(w, d_x, reinterpret_cast<float*>(y), n, 0);
+            else wf->matvec(w, d_x, reinterpret_cast<__nv_bfloat16*>(y), n, 0);
+            std::vector<char> h = down(y, total * e);
+            cudaFree(y);
+            return h;
+        };
+        for (const bool f32 : {false, true}) {
+            const size_t e = f32 ? 4 : 2;
+            const std::vector<char> a = run(full, f32), b = run(m, f32);
+            bool eq = true, clean = true;
+            for (int j = 0; j < n; ++j) eq &= std::memcmp(&a[size_t(j) * stored * e], &b[size_t(j) * rows * e], rows * e) == 0;
+            for (size_t i = size_t(n) * rows * e; i < b.size(); ++i) clean &= b[i] == 0x5c;
+            check(eq, std::string("x3 padded ") + (f32 ? "matvec_f32" : "matvec") + " == the full matrix's first rows, n=" + std::to_string(n));
+            check(clean, std::string("x3 padded ") + (f32 ? "matvec_f32" : "matvec") + " writes nothing past the last row, n=" + std::to_string(n));
+        }
+        cudaFree(d_x);
+    }
+    const auto weights = [&](const Mat& w, int row0, int nrows, bool range) {
+        const size_t bytes = size_t(nrows + guard) * cols * 2;
+        half* o = nullptr;
+        cudaMalloc(&o, bytes);
+        cudaMemset(o, 0x5c, bytes);
+        if (range) check(wf->dequant_rows_h(w, o, row0, nrows, 0), "x3 dequant_rows_h takes rows " + std::to_string(row0) + "+" + std::to_string(nrows));
+        else wf->dequant_h(w, o, 0);
+        std::vector<char> h = down(reinterpret_cast<char*>(o), bytes);
+        cudaFree(o);
+        return h;
+    };
+    const std::vector<char> W = weights(full, 0, stored, false);
+    const size_t rb = size_t(cols) * 2;
+    const auto same = [&](const std::vector<char>& got, int row0, int nrows) {
+        bool ok = std::memcmp(got.data(), &W[size_t(row0) * rb], size_t(nrows) * rb) == 0;
+        for (size_t i = size_t(nrows) * rb; i < got.size(); ++i) ok &= got[i] == 0x5c;
+        return ok;
+    };
+    check(same(weights(m, 0, rows, false), 0, rows), "x3 padded dequant_h == the full matrix's first rows, nothing past them");
+    check(same(weights(m, 128, 128, true), 128, 128), "x3 padded dequant_rows_h, a whole tile");
+    check(same(weights(m, 128, 192, true), 128, 192), "x3 padded dequant_rows_h, up to the last row");
+    check(same(weights(m, 256, 64, true), 256, 64), "x3 padded dequant_rows_h, only the last rows");
 }
 
 // The format seam the engine calls: a dense X3 matrix loaded through the weight-format registry must answer
@@ -579,6 +656,7 @@ int main() {
     }
     format_matvec_f32();
     format_dequant_rows_h();
+    format_padded_rows();
     if (g_ok) std::printf("x3_format: OK\n");
     return g_ok ? 0 : 1;
 }
