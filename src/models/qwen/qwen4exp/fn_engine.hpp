@@ -169,7 +169,7 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
         // presence penalty (OpenAI presence_penalty, sampling only): subtracted from the logit of every token in the
         // penalty window of the output (TQFN_PRESENCE_LASTN, default 64; 0 = the whole output, as vLLM / OpenAI);
         // pen_seen_ marks the tokens of out_[0, pen_upto_) for the whole-output window
-        float presence_ = 0.f; std::vector<uint8_t> pen_seen_; size_t pen_upto_ = 0; uint64_t loop_breaks_ = 0;  // TQFN_LOOP_BREAK interventions (this request)
+        float presence_ = 0.f; std::vector<uint8_t> pen_seen_; size_t pen_upto_ = 0; uint64_t loop_breaks_ = 0; bool loop_breaks_reported_ = false;  // TQFN_LOOP_BREAK interventions (this request)
         // sampled requests: Gumbel noise keyed by (seed_, output index) for the target's draw and the coupled draft pick;
         // loose_draws_ numbers the draws made without an output index (their own keys, above every output index)
         uint64_t seed_ = 0x9e3779b97f4a7c15ull; uint32_t loose_draws_ = 0;
@@ -359,7 +359,14 @@ private:
     // parents / depths: the block is a draft tree. Row i then draws output index pos0 + depths[i], as it would without a
     // drafter, and only the rows on the drawn path are filled (the others stay -1)
     std::vector<int> pick(const float * rows, int n, const int * block = nullptr, int64_t pos0 = -1, const std::vector<int> * drafts = nullptr,
-                          const int * parents = nullptr, const int * depths = nullptr);
+                          const int * parents = nullptr, const int * depths = nullptr, std::vector<uint8_t> * loop_broke = nullptr);
+    void report_loop_breaks(SlotState & sl) {
+        if (sl.loop_breaks_ && !sl.loop_breaks_reported_) {
+            sl.loop_breaks_reported_ = true;
+            std::fprintf(stderr, "tqllm: loop guard (TQFN_LOOP_BREAK): %llu tokens steered out of a repeated block\n",
+                         (unsigned long long) sl.loop_breaks_);
+        }
+    }
     // sampled request: the next draft launch for output index `pos` picks by the target's noise (DecodeModel::set_draft_noise)
     void draft_noise(uint32_t pos) {
         S().model_->set_draft_noise(S().temp_ > 0.f, S().seed_, pos, S().temp_, tqllm::flashnext::coupled_draft_log_cut(S().top_k_, S().top_p_));
@@ -440,6 +447,7 @@ public:
         struct Done { FlashNextEngine & e; SlotState & sl; ~Done() { sl.serving_ = false; sl.last_used_ = ++e.use_clock_; e.ep_note_state(); } } done{*this, S()};
         bind();
         while (spec_advance()) {}
+        report_loop_breaks(S());
         if (S().model_ && S().model_->mtp_pending) S().d1_ = S().model_->mtp_batch_end();
         // steps, drafted, accepted drafts, decode us, prefill us (tqserve timings)
         if (stats) reply_timings(stats, S());
