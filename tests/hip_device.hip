@@ -3,6 +3,7 @@
 // wave32 warp-sync wrappers (including divergent half-wave and sparse-mask reduce_or) + native sudot4, and hipBLAS SGEMM.
 #include "dev_alloc.cuh"
 #include "device_caps.hpp"
+#include "ds41_fp4_hip.cuh"
 #include "hip_caps_rules.hpp"
 #include "hip_device.cuh"
 #include "hip_wmma.cuh"
@@ -1188,12 +1189,33 @@ __global__ void wmma_primitives_kernel(
     }
 }
 
-__global__ void __launch_bounds__(32) e2m1_f16x2_probe_kernel(uint32_t * __restrict__ out) {
+__global__ void __launch_bounds__(32) e2m1_f16x2_probe_kernel(uint32_t * __restrict__ out_mxfp4,
+                                                              uint32_t * __restrict__ out_ds41,
+                                                              const float * __restrict__ edge_f32,
+                                                              float * __restrict__ edge_out) {
+    using namespace tqllm_hip::wmma;
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
 #pragma unroll
     for (uint32_t pass = 0; pass < 8u; ++pass) {
         const uint32_t idx = pass * 32u + lane;
-        out[idx] = tqllm_hip::mxfp4::e2m1_f16x2(idx & 15u, idx >> 4);
+        out_mxfp4[idx] = tqllm_hip::mxfp4::e2m1_f16x2(idx & 15u, idx >> 4);
+        out_ds41[idx] = tqllm_hip::ds41::e2m1_f16x2(idx & 15u, idx >> 4);
+    }
+    // Probe load_f16_frag_from_f32_sat against identity B on clamping / +/-Inf edge rows.
+    alignas(16) __shared__ uint16_t s_id[16][24];
+    for (int idx = int(lane); idx < 16 * 16; idx += 32) {
+        const int r = idx >> 4, c = idx & 15;
+        s_id[r][c] = (r == c) ? uint16_t(0x3C00u) : uint16_t(0u);
+    }
+    wave_lds_barrier();
+    const int r = out_b_idx(lane);
+    const F16Frag fid = load_f16_frag_row(&s_id[r][0], lane);
+    const F16Frag f_sat = load_f16_frag_from_f32_sat(edge_f32 + r * 16, lane);
+    const F32Acc c_sat = mma_f16(f_sat, fid, zero_f32());
+#pragma unroll
+    for (int i = 0; i < kAccRegs; ++i) {
+        const int a = out_a_idx(lane, i);
+        if (a == r) edge_out[r] = c_sat[i];
     }
 }
 
@@ -1220,46 +1242,64 @@ void test_wmma_primitives(hipStream_t stream) {
         }
     }
 
+    std::vector<float> h_edge_f32(16 * 16, 0.0f);
+    h_edge_f32[0 * 16 + 0] = 100000.0f;
+    h_edge_f32[1 * 16 + 1] = -100000.0f;
+    h_edge_f32[2 * 16 + 2] = 1e30f;
+    h_edge_f32[3 * 16 + 3] = -1e30f;
+    h_edge_f32[4 * 16 + 4] = INFINITY;
+    h_edge_f32[5 * 16 + 5] = -INFINITY;
+    h_edge_f32[6 * 16 + 6] = 1.25f;
+
     tqllm_cuda::DevBuf d_ai8(M * K), d_bi8(N * K);
     tqllm_cuda::DevBuf d_ci32(M * N * sizeof(int));
     tqllm_cuda::DevBuf d_af16(M * K * sizeof(uint16_t)), d_bf16(N * K * sizeof(uint16_t));
     tqllm_cuda::DevBuf d_cf16(M * N * sizeof(float));
     tqllm_cuda::DevBuf d_abf(M * K * sizeof(float)), d_bbf(K * N * sizeof(uint16_t)), d_cbf(M * N * sizeof(float));
-    tqllm_cuda::DevBuf d_e2m1(256 * sizeof(uint32_t));
+    tqllm_cuda::DevBuf d_e2m1(256 * sizeof(uint32_t)), d_ds41_e2m1(256 * sizeof(uint32_t));
+    tqllm_cuda::DevBuf d_edge_in(h_edge_f32.size() * sizeof(float)), d_edge_out(16 * sizeof(float));
     const bool up_ok =
         hipMemsetAsync(d_ci32.p, 0xff, M * N * sizeof(int), stream) == hipSuccess &&
         hipMemsetAsync(d_cf16.p, 0xff, M * N * sizeof(float), stream) == hipSuccess &&
         hipMemsetAsync(d_cbf.p, 0xff, M * N * sizeof(float), stream) == hipSuccess &&
         hipMemsetAsync(d_e2m1.p, 0x5a, 256 * sizeof(uint32_t), stream) == hipSuccess &&
+        hipMemsetAsync(d_ds41_e2m1.p, 0x5a, 256 * sizeof(uint32_t), stream) == hipSuccess &&
+        hipMemsetAsync(d_edge_out.p, 0x5a, 16 * sizeof(float), stream) == hipSuccess &&
         hipMemcpyAsync(d_ai8.p, h_ai8.data(), h_ai8.size(), hipMemcpyHostToDevice, stream) == hipSuccess &&
         hipMemcpyAsync(d_bi8.p, h_bi8.data(), h_bi8.size(), hipMemcpyHostToDevice, stream) == hipSuccess &&
         hipMemcpyAsync(d_af16.p, h_af16.data(), h_af16.size() * 2, hipMemcpyHostToDevice, stream) == hipSuccess &&
         hipMemcpyAsync(d_bf16.p, h_bf16.data(), h_bf16.size() * 2, hipMemcpyHostToDevice, stream) == hipSuccess &&
         hipMemcpyAsync(d_abf.p, h_abf_f32.data(), h_abf_f32.size() * 4, hipMemcpyHostToDevice, stream) == hipSuccess &&
-        hipMemcpyAsync(d_bbf.p, h_bbf_rm.data(), h_bbf_rm.size() * 2, hipMemcpyHostToDevice, stream) == hipSuccess;
+        hipMemcpyAsync(d_bbf.p, h_bbf_rm.data(), h_bbf_rm.size() * 2, hipMemcpyHostToDevice, stream) == hipSuccess &&
+        hipMemcpyAsync(d_edge_in.p, h_edge_f32.data(), h_edge_f32.size() * 4, hipMemcpyHostToDevice, stream) == hipSuccess;
     if (up_ok) {
         wmma_primitives_kernel<<<1, 32, 0, stream>>>(
             d_ai8.as<int8_t>(), d_bi8.as<int8_t>(), d_ci32.as<int>(),
             d_af16.as<uint16_t>(), d_bf16.as<uint16_t>(), d_cf16.as<float>(),
             d_abf.as<float>(), d_bbf.as<uint16_t>(), d_cbf.as<float>());
-        e2m1_f16x2_probe_kernel<<<1, 32, 0, stream>>>(d_e2m1.as<uint32_t>());
+        e2m1_f16x2_probe_kernel<<<1, 32, 0, stream>>>(
+            d_e2m1.as<uint32_t>(), d_ds41_e2m1.as<uint32_t>(), d_edge_in.as<float>(), d_edge_out.as<float>());
     }
     const hipError_t launch_e = hipGetLastError();
     std::vector<int> got_i32(M * N, 0);
     std::vector<float> got_f16(M * N, 0.f);
     std::vector<float> got_bf16(M * N, 0.f);
-    std::vector<uint32_t> got_e2m1(256, 0u);
+    std::vector<uint32_t> got_e2m1(256, 0u), got_ds41_e2m1(256, 0u);
+    std::vector<float> got_edge(16, 0.f);
     const bool d2h_ok = up_ok && launch_e == hipSuccess &&
         hipMemcpyAsync(got_i32.data(), d_ci32.p, got_i32.size() * sizeof(int), hipMemcpyDeviceToHost, stream) == hipSuccess &&
         hipMemcpyAsync(got_f16.data(), d_cf16.p, got_f16.size() * sizeof(float), hipMemcpyDeviceToHost, stream) == hipSuccess &&
         hipMemcpyAsync(got_bf16.data(), d_cbf.p, got_bf16.size() * sizeof(float), hipMemcpyDeviceToHost, stream) == hipSuccess &&
-        hipMemcpyAsync(got_e2m1.data(), d_e2m1.p, got_e2m1.size() * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) == hipSuccess;
+        hipMemcpyAsync(got_e2m1.data(), d_e2m1.p, got_e2m1.size() * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+        hipMemcpyAsync(got_ds41_e2m1.data(), d_ds41_e2m1.p, got_ds41_e2m1.size() * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+        hipMemcpyAsync(got_edge.data(), d_edge_out.p, got_edge.size() * sizeof(float), hipMemcpyDeviceToHost, stream) == hipSuccess;
     const bool sync_ok = hipStreamSynchronize(stream) == hipSuccess;
     (void) hipGetLastError();
     bool i8_ok = d2h_ok && sync_ok;
     bool f16_ok = d2h_ok && sync_ok;
     bool bf16_ok = d2h_ok && sync_ok;
     bool e2m1_ok = d2h_ok && sync_ok;
+    bool ds41_e2m1_ok = d2h_ok && sync_ok;
     for (int m = 0; m < M; ++m) {
         for (int n = 0; n < N; ++n) {
             int ri = 0;
@@ -1281,14 +1321,27 @@ void test_wmma_primitives(hipStream_t stream) {
         0x0000u, 0x3C00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u, 0x4800u, 0x4A00u,
         0x8000u, 0xBC00u, 0xC000u, 0xC200u, 0xC400u, 0xC600u, 0xC800u, 0xCA00u,
     };
+    static constexpr uint16_t kExpectedDs41E2m1[16] = {
+        0x0000u, 0x3800u, 0x3C00u, 0x3E00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u,
+        0x8000u, 0xB800u, 0xBC00u, 0xBE00u, 0xC000u, 0xC200u, 0xC400u, 0xC600u,
+    };
     for (uint32_t idx = 0; idx < 256u; ++idx) {
         const uint32_t want = uint32_t(kExpectedE2m1[idx & 15u]) | (uint32_t(kExpectedE2m1[idx >> 4]) << 16);
+        const uint32_t want_ds = uint32_t(kExpectedDs41E2m1[idx & 15u]) | (uint32_t(kExpectedDs41E2m1[idx >> 4]) << 16);
         if (got_e2m1[idx] != want) e2m1_ok = false;
+        if (got_ds41_e2m1[idx] != want_ds) ds41_e2m1_ok = false;
     }
+    const bool edge_ok = d2h_ok && sync_ok &&
+        got_edge[0] == 65504.0f && got_edge[1] == -65504.0f &&
+        got_edge[2] == 65504.0f && got_edge[3] == -65504.0f &&
+        got_edge[4] == 65504.0f && got_edge[5] == -65504.0f &&
+        got_edge[6] == 1.25f;
     check(i8_ok, "wave32 WMMA INT8 16x16x16 (+ wave_lds_barrier) matches CPU reference bit-exact");
     check(f16_ok, "wave32 WMMA FP16 16x16x16 (+ padded stride) matches CPU reference bit-exact");
     check(bf16_ok, "wave32 WMMA BF16 16x16x16 (from_f32 + transposed frag_col) matches CPU reference bit-exact");
     check(e2m1_ok, "v_perm_b32 e2m1_f16x2 matches IEEE FP16 bits across all 256 nibble pairs");
+    check(ds41_e2m1_ok, "v_perm_b32 ds41 e2m1_f16x2 matches IEEE FP16 bits across all 256 nibble pairs");
+    check(edge_ok, "load_f16_frag_from_f32_sat clamping and +/-Inf saturation exact");
 }
 
 }  // namespace
