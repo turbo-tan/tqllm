@@ -323,6 +323,90 @@ void test_dense_all_16_codes() {
         CHK(std::memcmp(gf.data(), gg.data(), gf.size() * sizeof(float)) == 0);
     }
 
+    // 3b. Exercise exact KW=2 (nb <= 10 * splits) vs KW=4 (nb > 10 * splits) boundary across fused/non-fused,
+    //     uneven split-K (unrotated & rotated), half-integer centre (fq4), partial tails n={1,3,4,5,8},
+    //     poisoned d_y + d_ws, and bitwise column parity including token 7 (2nd KW=2 reduction iteration).
+    {
+        static constexpr struct {
+            uint8_t code; int rows; int cols; bool rot_out; int expect_splits;
+        } kDecodeCases[] = {
+            {kFitqCodeFq3p5, 256, 1280, false, 1},  // nb=10, splits=1 -> KW=2 fused
+            {kFitqCodeFq3p5, 256, 1280, true,  1},  // nb=10, splits=1 -> KW=2 non-fused
+            {kFitqCodeFq3p5, 256, 1408, false, 1},  // nb=11, splits=1 -> KW=4 fused (boundary +1)
+            {kFitqCodeFq4,   256, 1408, false, 1},  // nb=11, splits=1 -> KW=4 fused + kHasCentre (act.sum) + BF16
+            {kFitqCodeFq3p5, 256, 1408, true,  1},  // nb=11, splits=1 -> KW=4 non-fused
+            {kFitqCodeFq3p5, 256, 2560, false, 2},  // nb=20, splits=2 (nb/sp=10) -> KW=2 split-K unrotated
+            {kFitqCodeFq3p5, 256, 2432, true,  2},  // nb=19, splits=2 (uneven)   -> KW=2 split-K rotated
+            {kFitqCodeFq3p5, 256, 2688, false, 2},  // nb=21, splits=2 (boundary +1, uneven) -> KW=4 split-K unrotated
+            {kFitqCodeFq4,   256, 2688, true,  2},  // nb=21, splits=2 (kHasCentre, uneven)  -> KW=4 split-K rotated
+        };
+        uint32_t kseed = 9100u;
+        for (const auto & tc : kDecodeCases) {
+            const WeightFormat * fmt = weight_format(fitq2_dense_gguf_type(tc.code));
+            CHK(fmt != nullptr);
+            const auto raw = make_v2_payload(tc.code, tc.rows, tc.cols, tc.rot_out, false, kseed++);
+            OwnedPool pool;
+            const Mat m = fmt->load(raw, tc.rows, tc.cols, pool.uploader(), nullptr);
+            const auto x_all = make_inputs(tc.cols, 8, kseed++);
+            DevBuf<float> d_x{x_all.size()};
+            d_x.put(x_all);
+
+            std::vector<float> ref_y(8u * size_t(tc.rows));
+            for (int t = 0; t < 8; ++t) {
+                fitq2_a8_block128_matvec(raw, x_all.data() + size_t(t) * size_t(tc.cols),
+                                         ref_y.data() + size_t(t) * size_t(tc.rows), tc.rows, tc.cols);
+            }
+            auto run_f32 = [&](const float * x_ptr, int n) {
+                CHK(v2_split_k(tc.cols, tc.rows, n) == tc.expect_splits);
+                const size_t y_elems = size_t(n) * size_t(tc.rows);
+                DevBuf<float> d_y{y_elems};
+                ck(cudaMemset(d_y.p, 0xff, y_elems * sizeof(float)));
+                const size_t ws_bytes = fmt->a8_workspace_bytes(m, n, false);
+                DevBuf<char> d_ws{ws_bytes};
+                if (ws_bytes) ck(cudaMemset(d_ws.p, 0xff, ws_bytes));
+                fmt->project_a8(m, x_ptr, d_y.p, A8OutMode::F32, n, nullptr, ws_bytes ? d_ws.p : nullptr, nullptr);
+                ck(cudaDeviceSynchronize());
+                return d_y.get(y_elems);
+            };
+
+            const auto y1_col0 = run_f32(d_x.p, 1);
+            const auto y1_col7 = run_f32(d_x.p + 7u * size_t(tc.cols), 1);
+            std::vector<float> prev_y = y1_col0;
+            int prev_n = 1;
+            for (int n : {1, 3, 4, 5, 8}) {
+                const auto got = (n == 1) ? y1_col0 : run_f32(d_x.p, n);
+                std::vector<float> ref_sub(ref_y.begin(), ref_y.begin() + ptrdiff_t(size_t(n) * size_t(tc.rows)));
+                CHK(max_abs_finite(got, ref_sub) < 1e-2);
+                if (n > 1) {
+                    // Every preceding column must match bit-identically across MaxTok transitions (1->3->4->5->8).
+                    CHK(std::memcmp(prev_y.data(), got.data(), size_t(prev_n) * size_t(tc.rows) * sizeof(float)) == 0);
+                }
+                if (n == 8) {
+                    // Column 7 exercises the 2nd KW=2 reduction iteration (tid += 64) bitwise vs standalone n=1.
+                    CHK(std::memcmp(y1_col7.data(), got.data() + 7u * size_t(tc.rows),
+                                    size_t(tc.rows) * sizeof(float)) == 0);
+                }
+                prev_y = got;
+                prev_n = n;
+            }
+            if (tc.code == kFitqCodeFq4 && !tc.rot_out && tc.expect_splits == 1) {
+                const size_t y_elems = 5u * size_t(tc.rows);
+                DevBuf<__nv_bfloat16> d_yb{y_elems};
+                ck(cudaMemset(d_yb.p, 0xff, y_elems * sizeof(__nv_bfloat16)));
+                const size_t ws_bytes = fmt->a8_workspace_bytes(m, 5, false);
+                DevBuf<char> d_ws{ws_bytes};
+                if (ws_bytes) ck(cudaMemset(d_ws.p, 0xff, ws_bytes));
+                fmt->project_a8(m, d_x.p, d_yb.p, A8OutMode::BF16, 5, nullptr, ws_bytes ? d_ws.p : nullptr, nullptr);
+                ck(cudaDeviceSynchronize());
+                const auto yb = d_yb.get(y_elems);
+                for (size_t i = 0; i < y_elems; ++i) {
+                    const __nv_bfloat16 exp = __float2bfloat16_rn(prev_y[i]);
+                    CHK(std::memcmp(&yb[i], &exp, sizeof exp) == 0);
+                }
+            }
+        }
+    }
+
     // 4. Exact non-contracted FP32 accumulation regression (PLAIN8 128x640, [1,128,128,128,255], x=128 -> exact 0.0)
     //    Would produce ~-0.00775 if Clang/HIP contracted __fadd_rn(__fmul_rn(...)) into v_fmac_f32!
     {
