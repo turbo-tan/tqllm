@@ -126,6 +126,7 @@ struct HipKvMemory final : KvMemory {
         size_t bytes = 0;
         std::vector<hipMemGenericAllocationHandle_t> owned_handles;  // non-empty iff owned by map()
         bool pending = false;
+        size_t mapped_chunks = 0;  // live mapped prefix [0, mapped_chunks) after partial unmap failures
     };
     struct Phys {
         std::vector<hipMemGenericAllocationHandle_t> handles;
@@ -329,6 +330,7 @@ struct HipKvMemory final : KvMemory {
         const uintptr_t a = reinterpret_cast<uintptr_t>(at);
         uintptr_t range_base = 0;
         std::vector<hipMemGenericAllocationHandle_t> hs;
+        size_t mapped_chunks = 0;
         {
             std::lock_guard<std::mutex> lock(mu);
             Range * r = find_range_locked(a, n, &range_base);
@@ -338,6 +340,7 @@ struct HipKvMemory final : KvMemory {
                 if (m.at == a && m.bytes == n && !m.pending) {
                     m.pending = true;
                     hs = std::move(m.owned_handles);
+                    mapped_chunks = m.mapped_chunks;
                     ++r->in_flight;
                     found = true;
                     break;
@@ -348,7 +351,7 @@ struct HipKvMemory final : KvMemory {
 
         const hipError_t prior = hipPeekAtLastError();
         const ScopedDevice dev_guard(dev);
-        const bool unmapped_ok = dev_guard.ok && unmap_chunks(at, n / gran, prior);
+        const bool unmapped_ok = dev_guard.ok && unmap_chunks(at, mapped_chunks, prior);
         size_t released = 0;
         if (unmapped_ok && !hs.empty()) {
             released = release_handles(hs, prior);
@@ -367,8 +370,10 @@ struct HipKvMemory final : KvMemory {
                             v[i] = std::move(v.back());
                             v.pop_back();
                         } else {
-                            // Unmap failed: keep guard entry and handles so overlaps_any() blocks remapping.
+                            // Unmap failed partway: keep the guard entry, handles, and the still-mapped prefix
+                            // so a later unmap()/unreserve() retries only the chunks that remain mapped.
                             v[i].owned_handles = std::move(hs);
+                            v[i].mapped_chunks = mapped_chunks;
                             v[i].pending = false;
                         }
                         break;
@@ -457,17 +462,20 @@ private:
         return false;
     }
 
-    bool unmap_chunks(void * at, size_t count, hipError_t prior) const noexcept {
+    // Unmap from the highest chunk down and leave `mapped_chunks` equal to the still-mapped prefix on failure,
+    // so a retry (unmap() or unreserve()) only touches chunks that remain mapped.
+    bool unmap_chunks(void * at, size_t & mapped_chunks, hipError_t prior) const noexcept {
         const ScopedRelaxedCapture relaxed;
         auto * base = static_cast<char *>(at);
-        bool all_ok = true;
-        for (size_t i = count; i-- > 0;) {
+        while (mapped_chunks > 0u) {
+            const size_t i = mapped_chunks - 1u;
             if (hipMemUnmap(base + i * gran, gran) != hipSuccess) {
-                all_ok = false;
                 clear_if_clean(prior);
+                return false;
             }
+            --mapped_chunks;
         }
-        return all_ok;
+        return true;
     }
 
     size_t release_handles(const std::vector<hipMemGenericAllocationHandle_t> & hs, hipError_t prior,
@@ -575,15 +583,26 @@ private:
             }
         }
         if (ok && !vm_sync_barrier(prior)) ok = false;
-        mapped_out = mapped;
-        if (ok) return MapResult::Ok;
+        if (ok) {
+            mapped_out = mapped;
+            return MapResult::Ok;
+        }
         clear_if_clean(prior);
-        if (mapped == 0) return MapResult::RolledBack;
+        if (mapped == 0) {
+            mapped_out = 0;
+            return MapResult::RolledBack;
+        }
         if (hipSetDevice(dev) != hipSuccess) {
             clear_if_clean(prior);
+            mapped_out = mapped;
             return MapResult::Stuck;
         }
-        return unmap_chunks(at, mapped, prior) ? MapResult::RolledBack : MapResult::Stuck;
+        if (unmap_chunks(at, mapped, prior)) {
+            mapped_out = 0;
+            return MapResult::RolledBack;
+        }
+        mapped_out = mapped;
+        return MapResult::Stuck;
     }
 
     bool map_impl(void * at, size_t n, const std::vector<hipMemGenericAllocationHandle_t> * borrowed) {
@@ -652,12 +671,15 @@ private:
                     if (v[i].at == a && v[i].bytes == n && v[i].pending) {
                         if (res == MapResult::Ok) {
                             v[i].owned_handles = std::move(owned_handles);
+                            v[i].mapped_chunks = mapped;
                             v[i].pending = false;
                             if (!borrowed) tqllm_cuda::dev_bytes_counter() += n;
                         } else if (res == MapResult::Stuck) {
-                            // Rollback unmap failed: retain mapped prefix guard so overlaps_any() blocks remapping.
+                            // Rollback unmap failed: retain the still-mapped prefix guard so overlaps_any()
+                            // blocks remapping, and record its live chunk count for later retries.
                             v[i].bytes = mapped * gran;
                             v[i].owned_handles = std::move(owned_handles);
+                            v[i].mapped_chunks = mapped;
                             v[i].pending = false;
                             if (!borrowed) tqllm_cuda::dev_bytes_counter() += mapped * gran + leaked_bytes;
                         } else {
@@ -694,7 +716,7 @@ private:
         }
         for (size_t i = range.maps.size(); i-- > 0;) {
             auto & m = range.maps[i];
-            if (unmap_chunks(reinterpret_cast<void *>(m.at), m.bytes / gran, prior)) {
+            if (unmap_chunks(reinterpret_cast<void *>(m.at), m.mapped_chunks, prior)) {
                 if (!m.owned_handles.empty()) {
                     const size_t released = release_handles(m.owned_handles, prior);
                     tqllm_cuda::dev_bytes_counter() -= released * gran;
