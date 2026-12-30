@@ -355,7 +355,7 @@ void QsaGather::run(const int32_t * positions, const uint8_t * valid, int tokens
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         const bool capturing = cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone;
         if ((keys != cached_keys_ || written_from < cached_below_) && (!d_pos || !capturing)) reset_cache(keys, stream);
-        if (capturing) replay_below_ = std::max(replay_below_, cached);
+        if (capturing) replay_below_ = std::max(replay_below_, d_pos ? std::max(0, host_cells) : cached);
     }
     cached_below_ = std::max(cached_below_, cached);
     uint32_t * const cache_ctl = cached > 0 ? reinterpret_cast<uint32_t *>(counters_ + 2) : nullptr;
