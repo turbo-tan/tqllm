@@ -33,10 +33,13 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_k(
     int rows, int k, const int * __restrict__ ids, int topk, bool per_expert
 ) {
     const int a = int(blockIdx.y);
+    const int e = ids[a];
+    if (e < 0) return;
+    __shared__ float s_lut[16];
+    init_e2m1_lds(s_lut);
     const int row = int(blockIdx.x) * (128 / kW) + (int(threadIdx.x) / kW);
     const int lane = int(threadIdx.x) & (kW - 1);
-    const int e = ids[a];
-    if (row >= rows || e < 0) return;
+    if (row >= rows) return;
     const bool second = blockIdx.z != 0;
     const uint8_t * w = second ? wb : wa;
     const uint8_t * aux = second ? auxb : auxa;
@@ -48,7 +51,7 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_k(
     const __half * xr = x + size_t(per_expert ? a : a / topk) * size_t(k);
     float acc = 0.0f;
     for (int b = lane; b < nb; b += kW) {
-        acc += dot32(wr[b], e8m0(sr[b]), xr + (b << 5));
+        acc = dot32_acc(wr[b], e8m0(sr[b]), xr + (b << 5), s_lut, acc);
     }
     acc = subwave_sum<kW>(acc);
     if (lane == 0) y[size_t(a) * size_t(rows) + size_t(row)] = __float2bfloat16_rn(acc);
@@ -64,7 +67,9 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_dedup_k(
     __nv_bfloat16 * __restrict__ ya, __nv_bfloat16 * __restrict__ yb,
     int rows, int k, const int * __restrict__ dmap, int groups
 ) {
+    __shared__ float s_lut[16];
     __shared__ float s_acc[tqllm_cuda::kDedupCols][128];
+    init_e2m1_lds(s_lut);
     const int row = int(blockIdx.x) * (128 / kW) + (int(threadIdx.x) / kW);
     const int lane = int(threadIdx.x) & (kW - 1);
     if (row >= rows) return;
@@ -85,7 +90,7 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_dedup_k(
         if (nc == 1) {
             const __half * xr = x + size_t(rec[2]) * size_t(k);
             float acc0 = 0.0f;
-            for (int b = lane; b < nb; b += kW) acc0 += dot32(wr[b], e8m0(sr[b]), xr + (b << 5));
+            for (int b = lane; b < nb; b += kW) acc0 = dot32_acc(wr[b], e8m0(sr[b]), xr + (b << 5), s_lut, acc0);
             acc0 = subwave_sum<kW>(acc0);
             if (lane == 0) {
                 y[size_t(rec[2 + tqllm_cuda::kDedupCols]) * size_t(rows) + size_t(row)] = __float2bfloat16_rn(acc0);
@@ -99,10 +104,10 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_dedup_k(
             for (int b = lane; b < nb; b += kW) {
                 const float d = e8m0(sr[b]);
                 float wu[32];
-                unpack32_f32(wr[b], wu);
+                unpack32_f32(wr[b], s_lut, wu);
                 const int col = b << 5;
-                acc0 += dot32_unpacked(wu, d, x0 + col);
-                acc1 += dot32_unpacked(wu, d, x1 + col);
+                acc0 = dot32_unpacked_acc(wu, d, x0 + col, acc0);
+                acc1 = dot32_unpacked_acc(wu, d, x1 + col, acc1);
             }
             acc0 = subwave_sum<kW>(acc0);
             acc1 = subwave_sum<kW>(acc1);
@@ -117,11 +122,12 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_dedup_k(
         for (int b = lane; b < nb; b += kW) {
             const float d = e8m0(sr[b]);
             float wu[32];
-            unpack32_f32(wr[b], wu);
+            unpack32_f32(wr[b], s_lut, wu);
             const int col = b << 5;
 #pragma unroll 1
             for (int c = 0; c < nc; ++c) {
-                s_acc[c][threadIdx.x] += dot32_unpacked(wu, d, x + size_t(rec[2 + c]) * size_t(k) + col);
+                s_acc[c][threadIdx.x] = dot32_unpacked_acc(wu, d, x + size_t(rec[2 + c]) * size_t(k) + col,
+                                                           s_acc[c][threadIdx.x]);
             }
         }
 #pragma unroll 1
@@ -135,14 +141,19 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_dedup_k(
 }
 
 template <class LaunchFn>
-void dispatch_subwave(int rows, int k, unsigned gy, unsigned gz, LaunchFn && fn) {
+void dispatch_subwave(const char * name, int rows, int k, unsigned gy, unsigned gz, LaunchFn && fn) {
     const int nb = k >> 5;
+    auto check_gx = [&](uint64_t gx) {
+        if (gx * 128u > uint64_t(std::numeric_limits<uint32_t>::max()))
+            throw std::invalid_argument(std::string(name) + ": launch grid.x * block.x overflows uint32");
+        return unsigned(gx);
+    };
     if (nb <= 24) {
-        fn.template operator()<8>(dim3(unsigned((int64_t(rows) + 15) / 16), gy, gz));
+        fn.template operator()<8>(dim3(check_gx((uint64_t(rows) + 15u) / 16u), gy, gz));
     } else if (nb <= 64) {
-        fn.template operator()<16>(dim3(unsigned((int64_t(rows) + 7) / 8), gy, gz));
+        fn.template operator()<16>(dim3(check_gx((uint64_t(rows) + 7u) / 8u), gy, gz));
     } else {
-        fn.template operator()<32>(dim3(unsigned((int64_t(rows) + 3) / 4), gy, gz));
+        fn.template operator()<32>(dim3(check_gx((uint64_t(rows) + 3u) / 4u), gy, gz));
     }
 }
 
@@ -163,7 +174,7 @@ void launch_expert_matvec(const char * name, const void * wa, const void * auxa,
         throw std::invalid_argument(std::string(name) + ": w and x must be 16-byte aligned");
     if (int64_t(n) * topk > 65535)
         throw std::invalid_argument(std::string(name) + ": n * topk exceeds the grid limit");
-    dispatch_subwave(rows, k, unsigned(n * topk), gz, [&]<int kW>(dim3 grid) {
+    dispatch_subwave(name, rows, k, unsigned(n * topk), gz, [&]<int kW>(dim3 grid) {
         mxfp4_expert_matvec_k<kW><<<grid, 128, 0, s>>>(
             static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),
             static_cast<const uint8_t *>(wb), static_cast<const uint8_t *>(auxb),
@@ -187,7 +198,7 @@ void launch_expert_matvec_dedup(const char * name, const void * wa, const void *
     if ((align_mask & 15u) != 0u)
         throw std::invalid_argument(std::string(name) + ": w and x must be 16-byte aligned");
     const unsigned gy = unsigned(groups < tqllm_cuda::kDedupGridGroups ? groups : tqllm_cuda::kDedupGridGroups);
-    dispatch_subwave(rows, k, gy, gz, [&]<int kW>(dim3 grid) {
+    dispatch_subwave(name, rows, k, gy, gz, [&]<int kW>(dim3 grid) {
         mxfp4_expert_matvec_dedup_k<kW><<<grid, 128, 0, s>>>(
             static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),
             static_cast<const uint8_t *>(wb), static_cast<const uint8_t *>(auxb),

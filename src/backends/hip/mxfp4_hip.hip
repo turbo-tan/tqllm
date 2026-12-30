@@ -3,6 +3,7 @@
 #include "device_caps.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -30,7 +31,9 @@ __global__ void __launch_bounds__(128) mxfp4_matvec_k(
     const uint8_t * __restrict__ w, const uint8_t * __restrict__ aux,
     const __half * __restrict__ x, void * __restrict__ y, int rows, int k, int ldy
 ) {
-    const int row = int(blockIdx.x) * (int(blockDim.x) >> 5) + (int(threadIdx.x) >> 5);
+    __shared__ float s_lut[16];
+    init_e2m1_lds(s_lut);
+    const int row = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
     const int lane = int(threadIdx.x) & 31;
     if (row >= rows) return;
     const int nb = k >> 5;
@@ -40,10 +43,10 @@ __global__ void __launch_bounds__(128) mxfp4_matvec_k(
     for (int b = lane; b < nb; b += 32) {
         const float d = e8m0(sr[b]);
         float wu[32];
-        unpack32_f32(wr[b], wu);
+        unpack32_f32(wr[b], s_lut, wu);
         const int col = b << 5;
 #pragma unroll
-        for (int c = 0; c < N; ++c) acc[c] += dot32_unpacked(wu, d, x + size_t(c) * size_t(k) + col);
+        for (int c = 0; c < N; ++c) acc[c] = dot32_unpacked_acc(wu, d, x + size_t(c) * size_t(k) + col, acc[c]);
     }
 #pragma unroll
     for (int c = 0; c < N; ++c) {
@@ -61,7 +64,10 @@ __global__ void __launch_bounds__(128) mxfp4_matvec_k(
 template <bool F32>
 void launch_matvec(const uint8_t * w, const uint8_t * aux, const __half * x, void * y,
                    int rows, int k, int n, cudaStream_t s, int ldy) {
-    const dim3 grid(unsigned((int64_t(rows) + 3) / 4)), block(128);
+    const uint64_t gx = (uint64_t(rows) + 3u) / 4u;
+    if (gx * 128u > uint64_t(std::numeric_limits<uint32_t>::max()))
+        throw std::invalid_argument("mxfp4_matvec: launch grid.x * block.x overflows uint32");
+    const dim3 grid{static_cast<unsigned>(gx)}, block{128u};
     switch (n) {
         case 1: mxfp4_matvec_k<1, F32><<<grid, block, 0, s>>>(w, aux, x, y, rows, k, ldy); break;
         case 2: mxfp4_matvec_k<2, F32><<<grid, block, 0, s>>>(w, aux, x, y, rows, k, ldy); break;
