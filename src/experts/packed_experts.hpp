@@ -90,7 +90,7 @@ inline void check_packed_layout(const PackedExperts & pe, int layer, const std::
     const auto & have = pe.sizes.at(size_t(layer));
     for (size_t k = 0; k < parts.size(); ++k)
         packed_detail::need(have[k] == parts[k], "layer " + std::to_string(layer) + " was written for another card or version (piece " +
-                                                     std::to_string(k) + ": " + std::to_string(have[k]) + " bytes, this card needs " +
+                                                     std::to_string(k) + ": " + std::to_string(have[k]) + " bytes, this card's bank needs " +
                                                      std::to_string(parts[k]) + "); write the file again on this machine");
 }
 
@@ -134,24 +134,21 @@ inline ProjectionParts load_projection_parts(const ExpertPayload & ep, int rows,
 
 }  // namespace packed_detail
 
-// Piece byte sizes (gate/up/down data and aux) expected for one layer on this device. Slot formats report their exact
-// slot size through expert_slot_layout without invoking load(), avoiding GPU scratch allocations for formats like X3.
+// Piece byte sizes (gate/up/down data and aux) expected by MixedExpertCache's bank layout probe on this device.
 inline std::array<size_t, 6> packed_layer_parts(const std::array<ExpertPayload, 3> & payload, int hidden, int ff) {
     std::array<size_t, 6> parts{};
     for (int p = 0; p < 3; ++p) {
-        const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
         const auto & ep = payload[size_t(p)];
-        const WeightFormat * fmt = expert_weight_format(ep.type);
-        packed_detail::need(fmt != nullptr, "missing expert format");
-        size_t slot = 0;
-        if (fmt->expert_slot_layout(ep.type, rows, cols, ep.bytes.size, slot)) {
-            parts[size_t(2 * p)] = slot;
-            parts[size_t(2 * p + 1)] = 0;
-            continue;
-        }
-        const auto part = packed_detail::load_projection_parts(ep, rows, cols);
-        parts[size_t(2 * p)] = part.data.size();
-        parts[size_t(2 * p + 1)] = part.aux.size();
+        if (p == 0 && !ep.bytes.data && ep.bytes.size == 0) continue;  // optional empty gate (2-matrix MoE)
+        const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+        Mat pm{};
+        size_t stride = 0, aux_stride = 0;
+        packed_detail::need(probe_expert_bank_projection(ep.type, rows, cols, ep.bytes.size,
+                                                         /*allow_slot_layout=*/true, /*allow_full_load=*/true,
+                                                         pm, stride, aux_stride),
+                            "expert bank layout unavailable for projection " + std::to_string(p));
+        parts[size_t(2 * p)] = stride;
+        parts[size_t(2 * p + 1)] = aux_stride;
     }
     return parts;
 }
