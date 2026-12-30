@@ -337,9 +337,11 @@ medians of 3 cold launches; prefill and chat decode are separate tests.
 <details open>
 <summary><h3><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/qwen.svg" width="24" height="24" alt=""> Qwen4-35B-A3B</h3></summary>
 
-- Qwen4-35B-A3B (Unsloth UD-IQ4_XS) on one RTX 3090, exact mode, MTP drafting: short prompts decode at **420 tok/s**
-  on code and **300 tok/s** on prose, and a **261K-token** prompt gets its first token in **48 s**
-  ([method and every length](docs/BENCHMARKS.md)).
+- Qwen4-35B-A3B (Unsloth UD-IQ4_XS) on one RTX 3090, exact mode, default drafter (3.9.0): code at **503 tok/s** in a short
+  chat, **438** with 32K tokens in the chat, **397** with 128K; prose at 295, 244 and 222 tok/s
+  ([every length](docs/BENCHMARKS.md#writing-speed-in-long-chats-390)).
+- Same file and card with MTP drafting (3.0.0): short prompts decode at 420 tok/s on code and 300 tok/s on prose, and a
+  **261K-token** prompt gets its first token in **48 s** ([method and every length](docs/BENCHMARKS.md)).
 - `--drafter auto` (3.3.0), one RTX 3090, UD-IQ4_XS: HumanEval+ coding decode 638 tok/s (pass 93.3 %), greedy
   312 tok/s, sampled (temp 1.0) 238 tok/s.
 - RTX 5060 Ti 16 GB, UD-IQ4_XS, 1,024-token greedy story (3.4.0): 128.1 tok/s.
