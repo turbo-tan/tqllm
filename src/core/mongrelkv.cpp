@@ -518,11 +518,22 @@ MongrelKvError MongrelKvConfig::validate_startup_policy() const {
     const bool has_policy = !hmac_key.empty() || !expected_vo_basis_sha256.empty() ||
                             !expected_system_prompt_sha256.empty() || check_is_oscar_rv_folded ||
                             require_manifest || require_checksum ||
-                            require_system_prompt_sha256 || require_base_fingerprint;
+                            require_system_prompt_sha256 || require_base_fingerprint ||
+                            allow_export || max_page_bytes != kMongrelKvMaxPageBytes;
     if (has_policy && !is_enabled()) {
         return MongrelKvError::make(
             MongrelKvErrorKind::Disabled, "mongrel_kv_disabled",
-            "MongrelKV policy flags (--mongrel-kv-*) require --enable-mongrel-kv-dir or --allow-mongrel-kv-inline");
+            "MongrelKV policy flags (--mongrel-kv-*, --allow-mongrel-kv-export) require --enable-mongrel-kv-dir or --allow-mongrel-kv-inline");
+    }
+    if (allow_export && allowed_page_dirs.empty()) {
+        return MongrelKvError::make(
+            MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+            "--allow-mongrel-kv-export requires at least one --enable-mongrel-kv-dir");
+    }
+    if (max_page_bytes == 0 || max_page_bytes > kMongrelKvMaxPageBytes) {
+        return MongrelKvError::make(
+            MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+            "--mongrel-kv-max-page-bytes must be between 1 and " + std::to_string(kMongrelKvMaxPageBytes));
     }
     return MongrelKvError::success();
 }
@@ -596,8 +607,13 @@ MongrelKvError load_and_verify_mongrel_kv(
         }
         // Single pinned parent dirfd (`mk_read_confined_bundle`) loads page + sibling sidecars
         // without re-walking the path between page and sidecar reads.
+        const size_t disk_limit = std::min(config.max_page_bytes, kMongrelKvMaxPageBytes);
+        if (disk_limit == 0) {
+            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                        "max_page_bytes must be positive");
+        }
         auto err = read_confined_bundle_across_dirs(
-            config.allowed_page_dirs, req.page_path, kMongrelKvMaxPageBytes,
+            config.allowed_page_dirs, req.page_path, disk_limit,
             page_bytes, has_manifest, manifest_bytes, has_raw, raw_bytes);
         if (!err.ok()) return err;
 
@@ -612,7 +628,7 @@ MongrelKvError load_and_verify_mongrel_kv(
         if (!req.raw_path.empty()) {
             std::string ignored_dir;
             err = read_confined_across_dirs(
-                config.allowed_page_dirs, req.raw_path, kMongrelKvMaxPageBytes,
+                config.allowed_page_dirs, req.raw_path, disk_limit,
                 raw_bytes, ignored_dir);
             if (!err.ok()) return err;
             has_raw = true;
@@ -647,9 +663,9 @@ MongrelKvError load_and_verify_mongrel_kv(
             manifest_bytes.assign(req.inline_manifest_json.begin(), req.inline_manifest_json.end());
         }
         if (req.has_inline_raw) {
-            if (req.inline_raw_bytes.size() > kMongrelKvMaxPageBytes) {
+            if (req.inline_raw_bytes.size() > limit) {
                 return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
-                                            "inline raw sidecar exceeds 256 MiB ceiling");
+                                            "inline raw sidecar exceeds inline byte ceiling");
             }
             has_raw = true;
             raw_bytes = req.inline_raw_bytes;

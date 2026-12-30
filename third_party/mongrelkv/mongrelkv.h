@@ -87,7 +87,13 @@ extern "C" {
  * Constants
  * ========================================================================== */
 
+#ifndef MK_MAX_PAGE_BYTES
+#if defined(SIZE_MAX) && SIZE_MAX > 0xFFFFFFFFu
+#define MK_MAX_PAGE_BYTES           ((size_t)2147483648ULL)
+#else
 #define MK_MAX_PAGE_BYTES           ((size_t)(256u * 1024u * 1024u))
+#endif
+#endif
 #define MK_MAX_MANIFEST_BYTES       ((size_t)(4u * 1024u * 1024u))
 #define MK_FINGERPRINT_BYTES        ((size_t)32u)
 #define MK_SHA256_BYTES             ((size_t)32u)

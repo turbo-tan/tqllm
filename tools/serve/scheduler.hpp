@@ -29,7 +29,8 @@ public:
     Scheduler(const tqllm::Tokenizer & tokenizer, tqllm::Model & model, uint32_t slot_context)
         : tokenizer_(tokenizer), model_(model), context_(slot_context), active_(size_t(model.slots())),
           phase_(size_t(model.slots()), SlotPhase::Idle), held_(size_t(model.slots())), used_(size_t(model.slots()), 0), limit_(model.slots()) {
-        slot_text_.resize(active_.size()); slot_tokens_.resize(active_.size()); slot_salt_.resize(active_.size());
+        slot_text_.resize(active_.size()); slot_tokens_.resize(active_.size());
+        slot_salt_.resize(active_.size()); slot_mk_active_.assign(active_.size(), 0u);
         thread_ = std::thread([this] { run(); });
     }
     void shutdown() {
@@ -378,9 +379,10 @@ private:
     }
 
     void clear_mongrel_kv_if_active(int s, const Job & job) noexcept {
-        if (job.req.mongrel_kv.has_value()) {
+        if (job.req.mongrel_kv.has_value() || slot_mk_active_[size_t(s)] != 0u) {
             model_.clear_mongrel_kv(s);
             slot_salt_[size_t(s)].clear();
+            slot_mk_active_[size_t(s)] = 0u;
         }
     }
 
@@ -435,7 +437,11 @@ private:
     // the engine forgets a failed request's slot (Engine::spec_abort): otherwise it still counts it as running, refuses
     // the next request for memory while the scheduler sees nothing to wait for, and that refusal becomes another 500
     void abort_slot(int s) {
-        model_.clear_mongrel_kv(s);
+        if (slot_mk_active_[size_t(s)] != 0u) {
+            model_.clear_mongrel_kv(s);
+            slot_mk_active_[size_t(s)] = 0u;
+            slot_salt_[size_t(s)].clear();
+        }
         try { model_.spec_abort(s); }
         catch (const std::exception & e) { std::fprintf(stderr, "tqserve: spec_abort(slot %d) failed: %s\n", s, e.what()); }
         catch (...) { std::fprintf(stderr, "tqserve: spec_abort(slot %d) failed\n", s); }
@@ -480,17 +486,22 @@ private:
         }
         const auto admitted_at = std::chrono::steady_clock::now();
         const std::string & req_salt = job->req.cache_salt;
-        const bool same_slot_salt = !job->req.mongrel_kv.has_value() && (slot_salt_[size_t(s)] == req_salt);
-        if (!same_slot_salt) {
-            if (model_.supports_mongrel_kv()) {
-                model_.clear_mongrel_kv(s);
-            } else if (model_.prompt_cache_enabled()) {
-                throw std::runtime_error("cache_salt isolation requires prompt-cache reset support or --prompt-cache off");
+        const bool mk_or_salt = job->req.mongrel_kv.has_value() || !req_salt.empty() ||
+                                !slot_salt_[size_t(s)].empty() || slot_mk_active_[size_t(s)] != 0u;
+        if (mk_or_salt) {
+            const bool same_slot_salt = !job->req.mongrel_kv.has_value() && (slot_salt_[size_t(s)] == req_salt);
+            if (!same_slot_salt) {
+                if (model_.supports_mongrel_kv()) {
+                    model_.clear_mongrel_kv(s);
+                } else if (model_.prompt_cache_enabled()) {
+                    throw std::runtime_error("cache_salt isolation requires prompt-cache reset support or --prompt-cache off");
+                }
+                slot_salt_[size_t(s)] = req_salt;
+                slot_mk_active_[size_t(s)] = 0u;
             }
-            slot_salt_[size_t(s)] = req_salt;
-        }
-        if (model_.supports_mongrel_kv()) {
-            model_.set_cache_salt(s, req_salt);
+            if (model_.supports_mongrel_kv()) {
+                model_.set_cache_salt(s, req_salt);
+            }
         }
         if (job->req.mongrel_kv.has_value()) {
             // Isolated MongrelKV request: never share or reuse standard prefix-cache slots.
@@ -521,6 +532,7 @@ private:
             if (!inj_err.empty()) {
                 throw std::runtime_error(inj_err);
             }
+            slot_mk_active_[size_t(s)] = 1u;
         }
         model_.set_sampling(job->req.temperature, job->req.top_p, job->req.top_k, job->req.seed, job->req.presence_penalty);
         if (!job->req.lora.empty()) model_.set_lora(job->req.lora);
@@ -901,6 +913,7 @@ private:
     std::vector<std::string> slot_text_;  // per slot: the conversation its K/V holds (rendered prompt + answer), for routing
     std::vector<std::vector<uint32_t>> slot_tokens_;  // per slot: the prompt tokens its kept state starts with (forget_held)
     std::vector<std::string> slot_salt_;  // per slot: active cache_salt (empty, escaped standard, or "mongrelkv:<sha256>")
+    std::vector<uint8_t> slot_mk_active_;  // per slot: 1 when MongrelKV page state is resident and must be scrubbed on abort/finish
     std::deque<std::pair<std::string, std::vector<uint32_t>>> parked_text_;  // conversations slots handed to the park, newest first
     std::deque<std::function<void()>> tasks_;  // on_engine work
     Ema cpt_, prefill_tps_, decode_tps_, hold_s_;  // chars per token, prompt tok/s, one-sequence decode tok/s, request seconds

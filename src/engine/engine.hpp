@@ -109,6 +109,12 @@ protected:
 struct MongrelKvInjector {
     // Two-phase atomic hydration: returns "" on success, else a fail-closed reason without mutating live KV/recurrent state.
     virtual std::string inject_mongrel_kv(int slot, const MongrelKvVerifiedPage & page) = 0;
+    // Prefill `tokens` and export a canonical MongrelKV binary page into `out_bytes`: "" on success, else error.
+    virtual std::string export_mongrel_kv(int slot, const std::vector<uint32_t> & tokens,
+                                          const MongrelKvExportOptions & opts, std::vector<uint8_t> & out_bytes) {
+        (void) slot; (void) tokens; (void) opts; (void) out_bytes;
+        return "mongrel_kv_unsupported_architecture: page export is not implemented for this engine";
+    }
     // Release any injected prefix boundary / sparse-SWA mask and scrub slot isolation after request completion or abort.
     virtual void clear_mongrel_kv(int slot) noexcept = 0;
     // Record the active tenant/cache isolation salt for `slot` (used by prompt-park isolation).

@@ -488,13 +488,18 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
 }
 
 tqllm::MongrelKvInjector * FlashNextEngine::mongrel_kv_injector() {
+#if !TQLLM_ENABLE_MONGRELKV
+    return nullptr;
+#else
     if (!f_.cp || f_.cp->run.split) return nullptr;
     if (f_.cp->loop_adapter && f_.cp->loop_adapter->active()) return nullptr;
     return this;
+#endif
 }
 
 tqllm::MongrelKvCapabilities FlashNextEngine::mongrel_kv_capabilities() const {
     tqllm::MongrelKvCapabilities caps;
+#if TQLLM_ENABLE_MONGRELKV
     if (!f_.cp || f_.cp->run.split || (f_.cp->loop_adapter && f_.cp->loop_adapter->active())) {
         return caps;
     }
@@ -515,10 +520,15 @@ tqllm::MongrelKvCapabilities FlashNextEngine::mongrel_kv_capabilities() const {
             caps.recr_layers.push_back(uint32_t(l));
         }
     }
+#endif
     return caps;
 }
 
 std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvVerifiedPage & page) {
+#if !TQLLM_ENABLE_MONGRELKV
+    (void) slot; (void) page;
+    return "mongrel_kv_disabled: built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)";
+#else
     const auto lk = ep_lock();
     if (!f_.cp || f_.cp->run.split) {
         return "mongrel_kv_unsupported_architecture: Flash-Next layer-split mode does not support MongrelKV";
@@ -734,9 +744,13 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
         return std::string("mongrel_kv_invalid: Flash-Next MHSP upload failed: ") + e.what();
     }
     return {};
+#endif
 }
 
 void FlashNextEngine::clear_mongrel_kv(int slot) noexcept {
+#if !TQLLM_ENABLE_MONGRELKV
+    (void) slot;
+#else
     try {
         const auto lk = ep_lock();
         if (slot < 0 || slot >= int(slots_.size())) return;
@@ -758,12 +772,17 @@ void FlashNextEngine::clear_mongrel_kv(int slot) noexcept {
     } catch (...) {
         (void) cudaGetLastError();
     }
+#endif
 }
 
 void FlashNextEngine::set_cache_salt(int slot, const std::string & salt) {
+#if !TQLLM_ENABLE_MONGRELKV
+    (void) slot; (void) salt;
+#else
     const auto lk = ep_lock();
     if (slot < 0 || slot >= int(slots_.size())) return;
     slots_[size_t(slot)].cache_salt_ = salt;
+#endif
 }
 
 }  // namespace tqllm::flashnext

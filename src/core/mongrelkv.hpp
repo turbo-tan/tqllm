@@ -15,9 +15,18 @@
 #include <string>
 #include <vector>
 
+#ifndef TQLLM_ENABLE_MONGRELKV
+#define TQLLM_ENABLE_MONGRELKV 0
+#endif
+
 namespace tqllm {
 
+#if SIZE_MAX > 0xFFFFFFFFu
+inline constexpr size_t kMongrelKvMaxPageBytes = static_cast<size_t>(2048ULL * 1024ULL * 1024ULL);
+#else
 inline constexpr size_t kMongrelKvMaxPageBytes = 256u * 1024u * 1024u;
+#endif
+inline constexpr size_t kMongrelKvDefaultInlineBytes = 256u * 1024u * 1024u;
 inline constexpr size_t kMongrelKvMaxManifestBytes = 4u * 1024u * 1024u;
 
 enum class MongrelKvFormat : uint8_t {
@@ -61,7 +70,19 @@ struct MongrelKvError {
 };
 
 // Volatile zero-wipe helper for HMAC key buffers.
+#if TQLLM_ENABLE_MONGRELKV
 void mongrelkv_secure_wipe(void * ptr, size_t len) noexcept;
+#else
+inline void mongrelkv_secure_wipe(void * ptr, size_t len) noexcept {
+    volatile uint8_t * p = static_cast<volatile uint8_t *>(ptr);
+    for (size_t i = 0; i < len; ++i) p[i] = 0;
+}
+#endif
+
+struct MongrelKvExportOptions {
+    MongrelKvQuant quant = MongrelKvQuant::Int4Group32;
+    bool global_only = true;
+};
 
 // Process-level fail-closed MongrelKV configuration.
 // Disabled by default (allowed_page_dirs empty and allow_inline_pages == false),
@@ -69,7 +90,9 @@ void mongrelkv_secure_wipe(void * ptr, size_t len) noexcept;
 struct MongrelKvConfig {
     std::vector<std::string> allowed_page_dirs;
     bool allow_inline_pages = false;
-    size_t max_inline_bytes = kMongrelKvMaxPageBytes;
+    bool allow_export = false;
+    size_t max_page_bytes = kMongrelKvMaxPageBytes;
+    size_t max_inline_bytes = kMongrelKvDefaultInlineBytes;
 
     std::vector<uint8_t> hmac_key;
     bool require_manifest = false;
@@ -100,7 +123,13 @@ struct MongrelKvConfig {
     MongrelKvConfig & operator=(MongrelKvConfig &&) noexcept = default;
 
     static MongrelKvConfig disabled() { return {}; }
-    bool is_enabled() const noexcept { return !allowed_page_dirs.empty() || allow_inline_pages; }
+    bool is_enabled() const noexcept {
+#if TQLLM_ENABLE_MONGRELKV
+        return !allowed_page_dirs.empty() || allow_inline_pages;
+#else
+        return false;
+#endif
+    }
 
     // Load a trusted operator-configured mindfall_base_fingerprint.json (or directory
     // containing it) and pin vo_basis_sha256 + strict boolean is_oscar_rv_folded.
@@ -114,6 +143,20 @@ struct MongrelKvConfig {
     // without enabling either --enable-mongrel-kv-dir or --allow-mongrel-kv-inline.
     MongrelKvError validate_startup_policy() const;
 };
+
+#if !TQLLM_ENABLE_MONGRELKV
+inline MongrelKvError MongrelKvConfig::load_base_fingerprint_file(const std::string &) {
+    return MongrelKvError::make(MongrelKvErrorKind::Disabled, "mongrel_kv_disabled",
+                                "built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)");
+}
+inline MongrelKvError MongrelKvConfig::load_hmac_key_file(const std::string &) {
+    return MongrelKvError::make(MongrelKvErrorKind::Disabled, "mongrel_kv_disabled",
+                                "built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)");
+}
+inline MongrelKvError MongrelKvConfig::validate_startup_policy() const {
+    return MongrelKvError::success();
+}
+#endif
 
 // Per-request untrusted MongrelKV submission inputs.
 struct MongrelKvLoadRequest {
@@ -416,16 +459,39 @@ public:
 
     // Verify a host/staged copy of the injected prefix bytes matches the pinned SHA-256.
     bool verify_prefix_bytes(const uint8_t * data, size_t len) const {
+#if TQLLM_ENABLE_MONGRELKV
         if (prefix_sha256_.empty()) return true;
         const std::string actual = mongrelkv_sha256_hex(data, len);
         return actual.size() == prefix_sha256_.size() &&
                mongrelkv_ct_eq(actual.data(), prefix_sha256_.data(), actual.size());
+#else
+        (void) data; (void) len;
+        return true;
+#endif
     }
 
 private:
     uint32_t injected_prefix_end_ = 0;
     std::string prefix_sha256_;
 };
+
+// Lower bound on attended KV positions for Gemma 4 SWA layers after sparse global-only hydration:
+// returns `swa_skip_hi` when `donor_layer` was skipped so both chunked prefill (`rows > 1`) and
+// single-token decode (`rows == 1`) attend strictly to `[max(swa_start, swa_skip_hi), q_pos]`.
+inline int gemma4_effective_swa_min_pos(
+    bool is_swa,
+    uint32_t kv_source_donor,
+    const std::vector<uint8_t> & swa_skip_layer,
+    uint32_t swa_skip_lo,
+    uint32_t swa_skip_hi,
+    uint32_t pos) noexcept {
+    const bool donor_skipped =
+        kv_source_donor < swa_skip_layer.size() && swa_skip_layer[kv_source_donor] != 0u;
+    if (is_swa && donor_skipped && swa_skip_hi > swa_skip_lo && pos >= swa_skip_hi) {
+        return static_cast<int>(swa_skip_hi);
+    }
+    return 0;
+}
 
 // Effective Gemma 4 SWA window under sparse MongrelKV compaction: indexes `swa_skip_layer`
 // by `kv_source_donor` so consumer layers with `has_kv == false` sharing an uncovered SWA donor

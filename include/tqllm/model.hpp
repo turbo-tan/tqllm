@@ -11,6 +11,7 @@
 namespace tqllm {
 struct StateBlob;  // src/kv/conversation_state.hpp
 struct MongrelKvVerifiedPage;  // src/core/mongrelkv.hpp
+struct MongrelKvExportOptions;  // src/core/mongrelkv.hpp
 struct WeightInfo { std::string name; uint8_t dtype; std::vector<uint64_t> shape; uint64_t offset; uint64_t bytes; };
 struct LoadTimings {
     bool populated = false;
@@ -133,6 +134,8 @@ public:
     bool supports_mongrel_kv() const;
     MongrelKvCaps mongrel_kv_capabilities() const;
     std::string inject_mongrel_kv(int slot, const MongrelKvVerifiedPage & page);
+    std::string export_mongrel_kv(int slot, const std::vector<uint32_t> & tokens,
+                                  const MongrelKvExportOptions & opts, std::vector<uint8_t> & out_bytes);
     void clear_mongrel_kv(int slot) noexcept;
     void set_cache_salt(int slot, const std::string & salt);
     // while idle: true when background engine work (expert preload / refills, --kv-compact) is waiting

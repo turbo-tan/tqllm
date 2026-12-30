@@ -771,17 +771,20 @@ void test_serving_api_and_cache_isolation(const fs::path & cdir, const Json & ve
         ~OptsRestore() { tqserve::serve_options() = orig; }
     } restore{saved_opts};
 
-    // 6a. Disabled by default: standard request succeeds & escapes spoofed "mongrelkv:" cache_salt;
-    //     MongrelKV request fails closed (HTTP 400 -> req.ok == false).
+    // 6a. Disabled by default: zero behavior change on standard requests (including empty/non-text
+    //     cache_salt); explicit MongrelKV request fails closed (HTTP 400 -> req.ok == false).
     tqserve::serve_options().mongrel_kv = MongrelKvConfig::disabled();
     {
-        const auto std_req = tqserve::parse_request(
-            R"({"model":"m","messages":[{"role":"user","content":"hi"}],"cache_salt":"mongrelkv:forged"})",
-            64, "", true);
-        CHECK(std_req.ok, "standard request failed: %s", std_req.error.c_str());
-        CHECK(!std_req.mongrel_kv.has_value(), "standard request must not attach mongrel_kv");
-        CHECK(std_req.cache_salt == "standard:mongrelkv:forged",
-              "spoofed cache_salt not escaped: %s", std_req.cache_salt.c_str());
+        for (const char * body : {
+                 R"({"model":"m","messages":[{"role":"user","content":"hi"}],"cache_salt":"mongrelkv:forged"})",
+                 R"({"model":"m","messages":[{"role":"user","content":"hi"}],"cache_salt":""})",
+                 R"({"model":"m","messages":[{"role":"user","content":"hi"}],"cache_salt":123})",
+             }) {
+            const auto std_req = tqserve::parse_request(body, 64, "", true);
+            CHECK(std_req.ok, "disabled-mode standard request must not fail: %s", std_req.error.c_str());
+            CHECK(!std_req.mongrel_kv.has_value(), "standard request must not attach mongrel_kv");
+            CHECK(std_req.cache_salt.empty(), "disabled-mode must leave cache_salt untouched");
+        }
 
         const auto dis_req = tqserve::parse_request(
             std::string(R"({"model":"m","messages":[{"role":"user","content":"hi"}],"mongrel_kv":{"page_path":")") +
@@ -791,10 +794,17 @@ void test_serving_api_and_cache_isolation(const fs::path & cdir, const Json & ve
               "disabled mongrel_kv must return HTTP 400 error, got ok=%d err=%s", int(dis_req.ok), dis_req.error.c_str());
     }
 
-    // 6b. Enabled allowlist: valid disk page succeeds, attaches normative mongrelkv:<sha256> salt.
+    // 6b. Enabled allowlist: spoofed standard cache_salt is escaped; valid disk page attaches mongrelkv:<sha256> salt.
     tqserve::serve_options().mongrel_kv = MongrelKvConfig::disabled();
     tqserve::serve_options().mongrel_kv.allowed_page_dirs.push_back(cdir.string());
     {
+        const auto std_req = tqserve::parse_request(
+            R"({"model":"m","messages":[{"role":"user","content":"hi"}],"cache_salt":"mongrelkv:forged"})",
+            64, "", true);
+        CHECK(std_req.ok, "enabled-mode standard request failed: %s", std_req.error.c_str());
+        CHECK(std_req.cache_salt == "standard:mongrelkv:forged",
+              "spoofed cache_salt not escaped when enabled: %s", std_req.cache_salt.c_str());
+
         const auto ok_req = tqserve::parse_request(
             R"({"model":"m","messages":[{"role":"user","content":"hi"}],"mongrel_kv":{"page_path":"positive/mkkv_v2_mixed_l23q8_restq4.mkkv","tenant_id":"t1"}})",
             64, "", true);
@@ -1532,6 +1542,118 @@ void test_pr_review_regressions() {
               "explicit mkp_0000000000000001 was overwritten by auto-generated handle");
         CHECK(store.lookup("t1", e_auto.handle, e_check) && e_check.sha256 == e_auto.sha256,
               "auto-generated handle lookup failed");
+    }
+
+    // 8h. Gemma 4 chunked suffix prefill k_min_pos helper (gemma4_effective_swa_min_pos).
+    {
+        std::vector<uint8_t> skip(24, 0u);
+        skip[13] = 1u;  // skipped SWA donor shared by layer 15
+        CHECK(gemma4_effective_swa_min_pos(true, 13u, skip, 0u, 7368u, 7368u) == 7368,
+              "skipped SWA donor/consumer must clamp k_min_pos to swa_skip_hi during chunked prefill");
+        CHECK(gemma4_effective_swa_min_pos(true, 13u, skip, 0u, 7368u, 7752u) == 7368,
+              "skipped SWA donor/consumer must preserve k_min_pos across decode");
+        CHECK(gemma4_effective_swa_min_pos(false, 23u, skip, 0u, 7368u, 7368u) == 0,
+              "global layer must never clamp k_min_pos");
+        CHECK(gemma4_effective_swa_min_pos(true, 12u, skip, 0u, 7368u, 7368u) == 0,
+              "unskipped SWA donor must return k_min_pos=0");
+    }
+
+    // 8i. Zero behavior change when MongrelKV is off: empty/non-text cache_salt ignored and zero engine calls.
+    {
+        const auto saved_opts = tqserve::serve_options();
+        struct OptsRestore { tqserve::ServeOptions orig; ~OptsRestore() { tqserve::serve_options() = orig; } } restore{saved_opts};
+        tqserve::serve_options().mongrel_kv = MongrelKvConfig::disabled();
+        const auto empty_cs = tqserve::parse_request(
+            R"({"model":"m","messages":[{"role":"user","content":"hi"}],"cache_salt":""})", 64, "", true);
+        CHECK(empty_cs.ok && empty_cs.cache_salt.empty(), "empty cache_salt must be ignored when feature is off");
+        const auto int_cs = tqserve::parse_request(
+            R"({"model":"m","messages":[{"role":"user","content":"hi"}],"cache_salt":42})", 64, "", true);
+        CHECK(int_cs.ok && int_cs.cache_salt.empty(), "non-text cache_salt must be ignored when feature is off");
+
+        struct CountingModel {
+            int clears = 0, salts = 0;
+            bool supports_mongrel_kv() const { return true; }
+            bool prompt_cache_enabled() const { return true; }
+            void clear_mongrel_kv(int) noexcept { ++clears; }
+            void set_cache_salt(int, const std::string &) { ++salts; }
+            std::string inject_mongrel_kv(int, const MongrelKvVerifiedPage &) { return {}; }
+        } cm;
+        tqserve::single_slot_active_salt().clear();
+        tqserve::MongrelKvSingleSlotGuard<CountingModel> guard{cm, false};
+        bool matches = false;
+        std::string err;
+        CHECK(tqserve::mongrelkv_prepare_single_slot(cm, empty_cs, guard, matches, err),
+              "fast-path single-slot prepare failed: %s", err.c_str());
+        CHECK(matches && !guard.active && cm.clears == 0 && cm.salts == 0,
+              "standard request must not invoke clear_mongrel_kv or set_cache_salt (clears=%d salts=%d)", cm.clears, cm.salts);
+    }
+
+    // 8j. Long-document support (> 256 MiB expanded FP32): 13,521-token Gemma 4 E4B-shaped 4-global-layer INT4 page.
+    if constexpr (sizeof(size_t) > 4u) {
+        constexpr uint32_t kLongTokens = 13521u;
+        constexpr uint16_t kKvHeads = 2u;
+        constexpr uint32_t kHeadDim = 512u;
+        const size_t n_el = static_cast<size_t>(kLongTokens) * kKvHeads * kHeadDim;
+        const uint16_t global_ids[4] = {5u, 11u, 17u, 23u};
+        std::vector<MkkvExportLayer> layers;
+        layers.reserve(4);
+        for (uint16_t lid : global_ids) {
+            MkkvExportLayer el;
+            el.layer_id = lid;
+            el.is_global = true;
+            el.head_dim = kHeadDim;
+            el.quant = MongrelKvQuant::Int4Group32;
+            el.k_f32.assign(n_el, 0.25f);
+            el.v_f32.assign(n_el, -0.25f);
+            layers.push_back(std::move(el));
+        }
+        std::vector<uint8_t> wire;
+        const auto enc_err = encode_mkkv_page(
+            4u, /*version2_mixed=*/false, MongrelKvQuant::Int4Group32,
+            kLongTokens, kKvHeads, layers, /*strict_bolt_geometry=*/false, wire);
+        CHECK(enc_err.ok(), "13521-tok INT4 MKKV encode must exceed old 256 MiB expanded-FP32 limit: %s", enc_err.message.c_str());
+
+        const fs::path tmp = fs::temp_directory_path() / "tqllm_mk_long_doc_test";
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp, ec);
+        CHECK(tqserve::mongrelkv_write_confined_page(tmp.string(), "long_13521.mkkv", wire).empty(),
+              "confined export write failed for 13521-tok page");
+
+        MongrelKvConfig cfg = MongrelKvConfig::disabled();
+        cfg.allowed_page_dirs.push_back(tmp.string());
+        MongrelKvLoadRequest lreq;
+        lreq.page_path = "long_13521.mkkv";
+        MongrelKvVerifiedPage vp;
+        const auto lerr = load_and_verify_mongrel_kv(cfg, lreq, vp);
+        CHECK(lerr.ok() && vp.n_tokens == kLongTokens,
+              "13521-tok INT4 MKKV disk load failed: %s", lerr.message.c_str());
+        fs::remove_all(tmp, ec);
+    }
+
+    // 8k. Page exporter request parsing and confined filename validation.
+    {
+        tqllm::Tokenizer tok;
+        MongrelKvConfig cfg = MongrelKvConfig::disabled();
+        cfg.allowed_page_dirs.push_back("/tmp");
+        cfg.allow_export = true;
+        tqserve::MongrelKvExportSpec spec;
+        auto noop_render = [](const tqllm::Json &, std::string & e) -> std::vector<uint32_t> { e = "unused"; return {}; };
+        const std::string ok_err = tqserve::mongrelkv_parse_export_request(
+            R"({"prompt_ids":[1,2,3,4],"quant":"int4","scope":"global_only","output_path":"doc1.mkkv"})",
+            cfg, "", tok, noop_render, spec);
+        CHECK(ok_err.empty() && spec.tokens.size() == 4u && spec.opts.global_only &&
+              spec.opts.quant == MongrelKvQuant::Int4Group32 && spec.output_path == "doc1.mkkv",
+              "valid export request failed: %s", ok_err.c_str());
+        for (const char * bad_name : {"../escape.mkkv", "sub/file.mkkv", ".hidden.mkkv", ""}) {
+            CHECK(!tqserve::mongrelkv_valid_export_filename(bad_name),
+                  "unsafe export filename should be rejected: %s", bad_name);
+        }
+        cfg.allow_export = false;
+        const std::string dis_err = tqserve::mongrelkv_parse_export_request(
+            R"({"prompt_ids":[1,2],"output_path":"doc1.mkkv"})", cfg, "", tok, noop_render, spec);
+        CHECK(!dis_err.empty() && dis_err.find("mongrel_kv_disabled") != std::string::npos,
+              "disk export without --allow-mongrel-kv-export must fail closed");
     }
 }
 

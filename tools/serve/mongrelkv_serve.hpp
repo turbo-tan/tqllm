@@ -7,9 +7,12 @@
 #include "mongrelkv.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -17,6 +20,13 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace tqserve {
 
@@ -182,6 +192,16 @@ inline bool mongrelkv_prepare_single_slot(
     MongrelKvSingleSlotGuard<ModelT> & guard,
     bool & out_salt_matches,
     std::string & out_error) {
+#if !TQLLM_ENABLE_MONGRELKV
+    (void) model; (void) req; (void) guard; (void) out_error;
+    out_salt_matches = true;
+    return true;
+#else
+    // Fast path: zero engine calls or overhead when MongrelKV and cache_salt are unused.
+    if (!req.mongrel_kv.has_value() && req.cache_salt.empty() && single_slot_active_salt().empty()) {
+        out_salt_matches = true;
+        return true;
+    }
     out_salt_matches = !req.mongrel_kv.has_value() && (single_slot_active_salt() == req.cache_salt);
     if (!out_salt_matches) {
         if (model.supports_mongrel_kv()) {
@@ -205,13 +225,14 @@ inline bool mongrelkv_prepare_single_slot(
         single_slot_active_salt() = req.cache_salt;
     }
     return true;
+#endif
 }
 
 // Bounded, tenant-isolated in-memory resident page cache for /v1/mongrelkv/pages.
 class MongrelKvPageStore {
 public:
     static constexpr size_t kMaxPages = 64u;
-    static constexpr size_t kMaxTotalBytes = tqllm::kMongrelKvMaxPageBytes;
+    static constexpr size_t kMaxTotalBytes = tqllm::kMongrelKvDefaultInlineBytes;
 
     struct Entry {
         std::string handle;
@@ -242,6 +263,11 @@ public:
         const std::string & requested_handle,
         std::vector<uint8_t> wire_bytes,
         Entry & out_entry) {
+#if !TQLLM_ENABLE_MONGRELKV
+        (void) cfg; (void) supported_format; (void) tenant_id;
+        (void) requested_handle; (void) wire_bytes; (void) out_entry;
+        return "mongrel_kv_disabled: built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)";
+#else
         if (!cfg.allow_inline_pages) {
             return "mongrel_kv_disabled: /v1/mongrelkv/pages requires --allow-mongrel-kv-inline";
         }
@@ -310,6 +336,7 @@ public:
         entries_[key] = e;
         out_entry = std::move(e);
         return {};
+#endif
     }
 
     bool lookup(const std::string & tenant_id, const std::string & handle, Entry & out_entry) const {
@@ -357,6 +384,8 @@ inline std::string mongrelkv_props_json(const ModelT & model, const tqllm::Mongr
     out += ",\"supports_mongrel_kv_hybrid\":"; out += (active && caps.hybrid) ? "true" : "false";
     out += ",\"mongrel_kv_enabled\":"; out += enabled ? "true" : "false";
     out += ",\"mongrel_kv_page_cache\":"; out += (active && cfg.allow_inline_pages) ? "true" : "false";
+    out += ",\"mongrel_kv_export\":"; out += (active && cfg.allow_export) ? "true" : "false";
+    out += ",\"mongrel_kv_max_page_bytes\":" + std::to_string(std::min(cfg.max_page_bytes, tqllm::kMongrelKvMaxPageBytes));
     out += ",\"mongrel_kv_format\":\""; out += active ? caps.format : ""; out += "\"";
     out += ",\"mongrel_kv_attn_layers\":[";
     if (active) {
@@ -388,7 +417,28 @@ inline bool mongrelkv_finalize_request(
     bool mk_explicit_thinking,
     ReqT & req,
     const std::string & header_tenant_id = {}) {
-    // Standard cache_salt handling: escape any standard caller attempting to spoof "mongrelkv:".
+    const auto * top_handle = root.get("mongrel_kv_page_handle");
+    const bool has_top_handle = top_handle && top_handle->kind != tqllm::Json::Null;
+    const auto * mk = root.get("mongrel_kv");
+    const bool has_mk_field = (mk && mk->kind != tqllm::Json::Null) || has_top_handle;
+
+    // Zero behavior change when MongrelKV is off (compile-time or runtime): ignore cache_salt
+    // completely and reject only requests that explicitly attach a mongrel_kv payload.
+    if (!mk_cfg.is_enabled()) {
+        if (!has_mk_field) return true;
+#if TQLLM_ENABLE_MONGRELKV
+        req.error = "mongrel_kv_disabled: MongrelKV is disabled; start tqserve with --enable-mongrel-kv-dir or --allow-mongrel-kv-inline";
+#else
+        req.error = "mongrel_kv_disabled: built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)";
+#endif
+        return false;
+    }
+
+#if !TQLLM_ENABLE_MONGRELKV
+    (void) server_system; (void) chat_endpoint; (void) mk_explicit_thinking; (void) header_tenant_id;
+    return true;
+#else
+    // Standard cache_salt handling (active only when MongrelKV is enabled): escape "mongrelkv:" spoofs.
     if (const auto * cs = root.get("cache_salt"); cs && cs->kind != tqllm::Json::Null) {
         if (cs->kind != tqllm::Json::String || cs->str.empty() || cs->str.size() > 1024u) {
             req.error = "cache_salt must be a non-empty string up to 1024 bytes";
@@ -397,11 +447,8 @@ inline bool mongrelkv_finalize_request(
         req.cache_salt = tqllm::mongrelkv_escape_standard_cache_salt(cs->str);
     }
 
-    const auto * top_handle = root.get("mongrel_kv_page_handle");
-    const bool has_top_handle = top_handle && top_handle->kind != tqllm::Json::Null;
     // Fast path: zero overhead when both "mongrel_kv" and "mongrel_kv_page_handle" are absent or null.
-    const auto * mk = root.get("mongrel_kv");
-    if ((!mk || mk->kind == tqllm::Json::Null) && !has_top_handle) return true;
+    if (!has_mk_field) return true;
 
     if (mk && mk->kind != tqllm::Json::Null && mk->kind != tqllm::Json::Object) {
         req.error = "mongrel_kv_invalid: mongrel_kv must be a JSON object";
@@ -626,6 +673,195 @@ inline bool mongrelkv_finalize_request(
     req.cache_salt = verified.isolation_salt;
     req.mongrel_kv = std::move(verified);
     return true;
+#endif
 }
+
+#if TQLLM_ENABLE_MONGRELKV
+// Validate a single relative filename (no directory separators, traversal, or control characters).
+inline bool mongrelkv_valid_export_filename(const std::string & name) {
+    if (name.empty() || name.size() > 128u || name == "." || name == "..") return false;
+    if (name.front() == '.') return false;
+    for (unsigned char c : name) {
+        if (!(std::isalnum(c) || c == '_' || c == '-' || c == '.')) return false;
+    }
+    return true;
+}
+
+// Atomically write an exported MongrelKV page directly inside an allowlisted directory (no symlinks).
+inline std::string mongrelkv_write_confined_page(
+    const std::string & allowed_dir,
+    const std::string & filename,
+    const std::vector<uint8_t> & bytes) {
+    if (!mongrelkv_valid_export_filename(filename)) {
+        return "mongrel_kv_invalid: output_path must be a simple filename (alphanumeric, '_', '-', '.')";
+    }
+    if (bytes.empty()) return "mongrel_kv_invalid: exported page is empty";
+#if !defined(_WIN32)
+    struct stat st_root{};
+    if (::lstat(allowed_dir.c_str(), &st_root) != 0 || !S_ISDIR(st_root.st_mode)) {
+        return "mongrel_kv_security_error: allowlisted export directory is unavailable or a symlink";
+    }
+    const int dirfd = ::open(allowed_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirfd < 0) return "mongrel_kv_security_error: cannot open allowlisted export directory";
+    static std::atomic<uint64_t> seq{0};
+    const std::string tmp_name = ".mk_export_" + std::to_string(static_cast<unsigned long long>(::getpid())) +
+                                 "_" + std::to_string(static_cast<unsigned long long>(++seq)) + ".tmp";
+    const int fd = ::openat(dirfd, tmp_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        ::close(dirfd);
+        return "mongrel_kv_security_error: cannot create temporary export file";
+    }
+    size_t written = 0;
+    while (written < bytes.size()) {
+        const ssize_t n = ::write(fd, bytes.data() + written, bytes.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            ::unlinkat(dirfd, tmp_name.c_str(), 0);
+            ::close(dirfd);
+            return "mongrel_kv_io_error: write failed while exporting page";
+        }
+        written += static_cast<size_t>(n);
+    }
+    const int fsync_rc = ::fsync(fd);
+    ::close(fd);
+    if (fsync_rc != 0 || ::renameat(dirfd, tmp_name.c_str(), dirfd, filename.c_str()) != 0) {
+        ::unlinkat(dirfd, tmp_name.c_str(), 0);
+        ::close(dirfd);
+        return "mongrel_kv_io_error: atomic publish failed while exporting page";
+    }
+    ::close(dirfd);
+    return {};
+#else
+    const std::filesystem::path root(allowed_dir);
+    std::error_code ec;
+    if (std::filesystem::is_symlink(root, ec) || !std::filesystem::is_directory(root, ec)) {
+        return "mongrel_kv_security_error: allowlisted export directory is unavailable or a symlink";
+    }
+    const std::filesystem::path dst = root / filename;
+    if (std::filesystem::is_symlink(dst, ec)) {
+        return "mongrel_kv_security_error: refusing to overwrite symlink";
+    }
+    std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+    if (!out) return "mongrel_kv_io_error: cannot open export output file";
+    out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (!out.good()) return "mongrel_kv_io_error: write failed while exporting page";
+    return {};
+#endif
+}
+
+struct MongrelKvExportSpec {
+    std::vector<uint32_t> tokens;
+    tqllm::MongrelKvExportOptions opts;
+    std::string quant_name = "int4";
+    std::string scope_name = "global_only";
+    std::string output_path;
+    std::string handle;
+    std::string tenant_id;
+};
+
+// Parse POST /v1/mongrelkv/export JSON request body (pure parsing/tokenization, no GPU work).
+template <typename TokenizerT, typename RenderFn>
+inline std::string mongrelkv_parse_export_request(
+    const std::string & body,
+    const tqllm::MongrelKvConfig & mk_cfg,
+    const std::string & header_tenant_id,
+    const TokenizerT & tokenizer,
+    RenderFn && render_messages,
+    MongrelKvExportSpec & out) {
+    out = MongrelKvExportSpec{};
+    const auto root = tqllm::parse_json(body);
+    if (root.kind != tqllm::Json::Object) return "request body must be a JSON object";
+
+    const auto * q_fld = root.get("quant");
+    if (q_fld && q_fld->kind != tqllm::Json::Null) {
+        if (q_fld->kind != tqllm::Json::String) return "mongrel_kv_invalid: quant must be a string";
+        const std::string q = mongrelkv_lower_ascii(q_fld->str);
+        if (q == "bf16") { out.opts.quant = tqllm::MongrelKvQuant::Bf16; out.quant_name = "bf16"; }
+        else if (q == "int8" || q == "int8_g32") { out.opts.quant = tqllm::MongrelKvQuant::Int8Group32; out.quant_name = "int8"; }
+        else if (q == "int4" || q == "int4_g32") { out.opts.quant = tqllm::MongrelKvQuant::Int4Group32; out.quant_name = "int4"; }
+        else return "mongrel_kv_invalid: quant must be bf16, int8, or int4";
+    }
+    const auto * sc_fld = root.get("scope");
+    if (sc_fld && sc_fld->kind != tqllm::Json::Null) {
+        if (sc_fld->kind != tqllm::Json::String) return "mongrel_kv_invalid: scope must be a string";
+        const std::string sc = mongrelkv_lower_ascii(sc_fld->str);
+        if (sc == "global_only") { out.opts.global_only = true; out.scope_name = "global_only"; }
+        else if (sc == "full") { out.opts.global_only = false; out.scope_name = "full"; }
+        else return "mongrel_kv_invalid: scope must be global_only or full";
+    }
+    if (const auto * op = root.get("output_path"); op && op->kind != tqllm::Json::Null) {
+        if (op->kind != tqllm::Json::String) return "mongrel_kv_invalid: output_path must be a string";
+        out.output_path = op->str;
+    }
+    if (const auto * h = root.get("handle"); h && h->kind != tqllm::Json::Null) {
+        if (h->kind != tqllm::Json::String) return "mongrel_kv_invalid: handle must be a string";
+        out.handle = h->str;
+    }
+    if (const auto * t = root.get("tenant_id"); t && t->kind != tqllm::Json::Null) {
+        if (t->kind != tqllm::Json::String) return "mongrel_kv_invalid: tenant_id must be a string";
+        out.tenant_id = t->str;
+    }
+    if (!header_tenant_id.empty()) {
+        if (!out.tenant_id.empty() && out.tenant_id != header_tenant_id) {
+            return "mongrel_kv_security_error: X-Tenant-Id header conflicts with tenant_id";
+        }
+        out.tenant_id = header_tenant_id;
+    }
+    const bool to_disk = !out.output_path.empty();
+    const bool to_store = !out.handle.empty();
+    if (to_disk == to_store) {
+        return "mongrel_kv_invalid: specify exactly one of output_path or handle";
+    }
+    if (to_disk) {
+        if (!mk_cfg.allow_export || mk_cfg.allowed_page_dirs.empty()) {
+            return "mongrel_kv_disabled: disk export requires --enable-mongrel-kv-dir and --allow-mongrel-kv-export";
+        }
+        if (!mongrelkv_valid_export_filename(out.output_path)) {
+            return "mongrel_kv_invalid: output_path must be a simple filename inside --enable-mongrel-kv-dir";
+        }
+    } else if (!mk_cfg.allow_inline_pages) {
+        return "mongrel_kv_disabled: handle export requires --allow-mongrel-kv-inline";
+    }
+
+    const auto * pids = root.get("prompt_ids");
+    const auto * ptxt = root.get("prompt");
+    const auto * msgs = root.get("messages");
+    const int n_inputs = (pids && pids->kind != tqllm::Json::Null ? 1 : 0) +
+                         (ptxt && ptxt->kind != tqllm::Json::Null ? 1 : 0) +
+                         (msgs && msgs->kind != tqllm::Json::Null ? 1 : 0);
+    if (n_inputs != 1) {
+        return "mongrel_kv_invalid: specify exactly one of prompt, messages, or prompt_ids";
+    }
+    if (pids && pids->kind != tqllm::Json::Null) {
+        if (pids->kind != tqllm::Json::Array || pids->arr.empty()) {
+            return "mongrel_kv_invalid: prompt_ids must be a non-empty uint32 array";
+        }
+        out.tokens.reserve(pids->arr.size());
+        for (const auto & v : pids->arr) {
+            if (v.kind != tqllm::Json::Number || !std::isfinite(v.num) || v.num < 0.0 ||
+                v.num > 4294967295.0 || std::floor(v.num) != v.num) {
+                return "mongrel_kv_invalid: prompt_ids entries must be uint32 integers";
+            }
+            out.tokens.push_back(static_cast<uint32_t>(v.num));
+        }
+    } else if (ptxt && ptxt->kind != tqllm::Json::Null) {
+        if (ptxt->kind != tqllm::Json::String || ptxt->str.empty()) {
+            return "mongrel_kv_invalid: prompt must be a non-empty string";
+        }
+        out.tokens = tokenizer.encode(ptxt->str);
+        if (tokenizer.add_bos() && tokenizer.bos_id() != ~0u &&
+            (out.tokens.empty() || out.tokens.front() != tokenizer.bos_id())) {
+            out.tokens.insert(out.tokens.begin(), tokenizer.bos_id());
+        }
+    } else {
+        std::string rerr;
+        out.tokens = render_messages(*msgs, rerr);
+        if (!rerr.empty()) return rerr;
+    }
+    if (out.tokens.empty()) return "mongrel_kv_invalid: input tokenized to an empty sequence";
+    return {};
+}
+#endif
 
 }  // namespace tqserve

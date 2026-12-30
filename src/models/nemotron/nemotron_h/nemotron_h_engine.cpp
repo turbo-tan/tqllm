@@ -1148,10 +1148,17 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
             throw std::runtime_error("nemotron_h: prompt fills context");
         }
     }
-    MongrelKvInjector * mongrel_kv_injector() override { return this; }
+    MongrelKvInjector * mongrel_kv_injector() override {
+#if TQLLM_ENABLE_MONGRELKV
+        return this;
+#else
+        return nullptr;
+#endif
+    }
 
     MongrelKvCapabilities mongrel_kv_capabilities() const override {
         MongrelKvCapabilities caps;
+#if TQLLM_ENABLE_MONGRELKV
         caps.supports_mongrel_kv = true;
         caps.supports_hybrid = true;
         caps.format = "chsp";
@@ -1162,10 +1169,15 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
                 caps.recr_layers.push_back(i);
             }
         }
+#endif
         return caps;
     }
 
     std::string inject_mongrel_kv(int slot, const MongrelKvVerifiedPage & page) override {
+#if !TQLLM_ENABLE_MONGRELKV
+        (void) slot; (void) page;
+        return "mongrel_kv_disabled: built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)";
+#else
         if (slot != 0) return "nemotron_h: invalid slot for MongrelKV injection";
         if (page.format != MongrelKvFormat::Chsp) {
             return "mongrel_kv_unsupported_architecture: Nemotron-H supports CHSP hybrid state pages only";
@@ -1211,6 +1223,7 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
         mk_guard_.arm(plan.n_pos, page.pinned_sha256);
         graph_runner_.clear();
         return {};
+#endif
     }
 
     void clear_mongrel_kv(int) noexcept override {

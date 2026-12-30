@@ -603,34 +603,36 @@ int main(int argc, char ** argv) {
                 std::getline(key_file, api_key);
                 if (api_key.empty()) throw std::runtime_error("API key file is empty");
             }
-            else if (arg == "--enable-mongrel-kv-dir") {
-                tqserve::serve_options().mongrel_kv.allowed_page_dirs.push_back(value());
-            }
-            else if (arg == "--allow-mongrel-kv-inline") {
-                tqserve::serve_options().mongrel_kv.allow_inline_pages = true;
-            }
-            else if (arg == "--mongrel-kv-hmac-key-file") {
-                if (!tqserve::serve_options().mongrel_kv.hmac_key.empty()) {
-                    throw std::invalid_argument("--mongrel-kv-hmac-key-file specified more than once");
+            else if (arg == "--enable-mongrel-kv-dir" || arg == "--allow-mongrel-kv-inline" ||
+                     arg == "--allow-mongrel-kv-export" || arg == "--mongrel-kv-max-page-bytes" ||
+                     arg == "--mongrel-kv-hmac-key-file" || arg == "--mongrel-kv-base-fingerprint" ||
+                     arg == "--mongrel-kv-system-prompt-sha256" || arg == "--mongrel-kv-require-manifest") {
+#if !TQLLM_ENABLE_MONGRELKV
+                throw std::invalid_argument(arg + ": built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)");
+#else
+                auto & mk = tqserve::serve_options().mongrel_kv;
+                if (arg == "--enable-mongrel-kv-dir") mk.allowed_page_dirs.push_back(value());
+                else if (arg == "--allow-mongrel-kv-inline") mk.allow_inline_pages = true;
+                else if (arg == "--allow-mongrel-kv-export") mk.allow_export = true;
+                else if (arg == "--mongrel-kv-max-page-bytes") mk.max_page_bytes = std::stoull(value());
+                else if (arg == "--mongrel-kv-hmac-key-file") {
+                    if (!mk.hmac_key.empty()) throw std::invalid_argument("--mongrel-kv-hmac-key-file specified more than once");
+                    const auto err = mk.load_hmac_key_file(value());
+                    if (!err.ok()) throw std::invalid_argument("--mongrel-kv-hmac-key-file: " + err.message);
+                } else if (arg == "--mongrel-kv-base-fingerprint") {
+                    const auto err = mk.load_base_fingerprint_file(value());
+                    if (!err.ok()) throw std::invalid_argument("--mongrel-kv-base-fingerprint: " + err.message);
+                } else if (arg == "--mongrel-kv-system-prompt-sha256") {
+                    mk.expected_system_prompt_sha256 = value();
+                    mk.require_system_prompt_sha256 = true;
+                } else if (arg == "--mongrel-kv-require-manifest") {
+                    mk.require_manifest = true;
+                    mk.require_checksum = true;
                 }
-                const auto err = tqserve::serve_options().mongrel_kv.load_hmac_key_file(value());
-                if (!err.ok()) throw std::invalid_argument("--mongrel-kv-hmac-key-file: " + err.message);
-            }
-            else if (arg == "--mongrel-kv-base-fingerprint") {
-                const auto err = tqserve::serve_options().mongrel_kv.load_base_fingerprint_file(value());
-                if (!err.ok()) throw std::invalid_argument("--mongrel-kv-base-fingerprint: " + err.message);
-            }
-            else if (arg == "--mongrel-kv-system-prompt-sha256") {
-                auto & mk = tqserve::serve_options().mongrel_kv;
-                mk.expected_system_prompt_sha256 = value();
-                mk.require_system_prompt_sha256 = true;
-            }
-            else if (arg == "--mongrel-kv-require-manifest") {
-                auto & mk = tqserve::serve_options().mongrel_kv;
-                mk.require_manifest = true;
-                mk.require_checksum = true;
+#endif
             } else { usage(); return 2; }
         }
+#if TQLLM_ENABLE_MONGRELKV
         if (const char * env_key = std::getenv("TQLLM_MONGREL_KV_HMAC_KEY"); env_key && *env_key) {
             auto & mk = tqserve::serve_options().mongrel_kv;
             if (!mk.hmac_key.empty()) {
@@ -642,6 +644,7 @@ int main(int argc, char ** argv) {
         if (const auto mk_err = tqserve::serve_options().mongrel_kv.validate_startup_policy(); !mk_err.ok()) {
             throw std::invalid_argument(mk_err.message);
         }
+#endif
         if (!model_dir.empty()) {
             if (model_path.empty()) model_path = model_dir + "/weights.tqbin";
             if (tokenizer_path.empty()) tokenizer_path = model_dir + "/tokenizer.tqtok";
@@ -1258,10 +1261,10 @@ int main(int argc, char ** argv) {
             // --np 1 (no scheduler): one generation at a time, but /health and /v1/models answer while it runs; every
             // connection has its own thread, so a long generation no longer blocks the accept loop
             static std::mutex single_slot;
-            const bool status_path = (request.method == "GET" && (request.path == "/health" || request.path == "/props" || request.path == "/v1/models" || request.path == "/v1/models/" + name)) ||
+            const bool mk_enabled = tqserve::serve_options().mongrel_kv.is_enabled();
+            const bool status_path = (request.method == "GET" && (request.path == "/health" || (mk_enabled && request.path == "/props") || request.path == "/v1/models" || request.path == "/v1/models/" + name)) ||
                                      request.path == "/lora-adapters" ||
-                                     request.path == "/v1/mongrelkv/pages" ||
-                                     request.path.rfind("/v1/mongrelkv/pages/", 0) == 0 ||
+                                     (mk_enabled && (request.path == "/v1/mongrelkv/pages" || request.path.rfind("/v1/mongrelkv/pages/", 0) == 0)) ||
                                      (request.method == "POST" && request.path == "/v1/messages/count_tokens");  // never waits for the GPU
             const auto t_single_q0 = std::chrono::steady_clock::now();
             decltype(ahead_worker)::RequestGuard req_guard{ahead_worker, !scheduler && !status_path};
@@ -1296,9 +1299,66 @@ int main(int argc, char ** argv) {
                 body = "{\"status\":\"ok\",\"engine\":\"" TQLLM_COMMIT "\",\"context\":" + std::to_string(model.context()) +
                        ",\"fit\":\"" + fit + "\"" + (model.kernels().empty() ? std::string() : ",\"kernels\":\"" + model.kernels() + "\"") +
                        (plugins_json.empty() ? std::string() : ",\"plugins\":[" + plugins_json + "]") + lt_json + "}";
-            } else if (request.method == "GET" && request.path == "/props") {
+            } else if (mk_enabled && request.method == "GET" && request.path == "/props") {
                 body = tqserve::mongrelkv_props_json(model, tqserve::serve_options().mongrel_kv);
-            } else if (request.method == "POST" && request.path == "/v1/mongrelkv/pages") {
+#if TQLLM_ENABLE_MONGRELKV
+            } else if (mk_enabled && request.method == "POST" && request.path == "/v1/mongrelkv/export") {
+                try {
+                    const auto & mk_cfg = tqserve::serve_options().mongrel_kv;
+                    tqserve::MongrelKvExportSpec spec;
+                    auto render_msgs = [&](const tqllm::Json & msgs_j, std::string & rerr) -> std::vector<uint32_t> {
+                        if (msgs_j.kind != tqllm::Json::Array || msgs_j.arr.empty()) { rerr = "mongrel_kv_invalid: messages must be a non-empty array"; return {}; }
+                        std::string fake = "{\"messages\":" + tqserve::dump(msgs_j) + ",\"enable_thinking\":false}";
+                        auto pr = tqserve::parse_request(fake, 1, system, true, false, "off", renderer ? &renderer : nullptr, &default_kwargs);
+                        if (!pr.ok) { rerr = pr.error; return {}; }
+                        return tokenizer.encode(pr.prompt_text);
+                    };
+                    const std::string perr = tqserve::mongrelkv_parse_export_request(
+                        std::string(request.body.begin(), request.body.end()), mk_cfg, request.tenant_id, tokenizer, render_msgs, spec);
+                    if (!perr.empty()) {
+                        status = 400; body = tqserve::json_error(perr);
+                    } else {
+                        std::vector<uint8_t> wire;
+                        const std::string eerr = scheduler
+                            ? scheduler->on_engine([&](tqllm::Model & m) { return m.export_mongrel_kv(0, spec.tokens, spec.opts, wire); })
+                            : model.export_mongrel_kv(0, spec.tokens, spec.opts, wire);
+                        if (!eerr.empty()) {
+                            status = 400; body = tqserve::json_error(eerr);
+                        } else if (!spec.output_path.empty()) {
+                            const std::string werr = tqserve::mongrelkv_write_confined_page(mk_cfg.allowed_page_dirs.front(), spec.output_path, wire);
+                            if (!werr.empty()) { status = 400; body = tqserve::json_error(werr); }
+                            else {
+                                const std::string sha = tqllm::mongrelkv_sha256_hex(wire.data(), wire.size());
+                                char crc_buf[16];
+                                std::snprintf(crc_buf, sizeof crc_buf, "%08x", tqllm::mongrelkv_crc32(wire.data(), wire.size()));
+                                const auto caps = model.mongrel_kv_capabilities();
+                                body = "{\"format\":"; tqserve::jstr(body, caps.format);
+                                body += ",\"page_path\":"; tqserve::jstr(body, spec.output_path);
+                                body += ",\"n_tokens\":" + std::to_string(spec.tokens.size()) + ",\"quant\":\"" + spec.quant_name +
+                                        "\",\"scope\":\"" + spec.scope_name + "\",\"sha256\":\"" + sha +
+                                        "\",\"crc32\":\"" + crc_buf + "\",\"bytes\":" + std::to_string(wire.size()) + "}";
+                            }
+                        } else {
+                            const auto caps = model.mongrel_kv_capabilities();
+                            tqserve::MongrelKvPageStore::Entry entry;
+                            const std::string rerr = tqserve::mongrelkv_page_store().register_page(
+                                mk_cfg, caps.supported ? caps.format : std::string{}, spec.tenant_id, spec.handle, std::move(wire), entry);
+                            if (!rerr.empty()) { status = 400; body = tqserve::json_error(rerr); }
+                            else {
+                                char crc_buf[16];
+                                std::snprintf(crc_buf, sizeof crc_buf, "%08x", entry.crc32);
+                                body = "{\"format\":"; tqserve::jstr(body, entry.format);
+                                body += ",\"handle\":"; tqserve::jstr(body, entry.handle);
+                                body += ",\"n_tokens\":" + std::to_string(spec.tokens.size()) + ",\"quant\":\"" + spec.quant_name +
+                                        "\",\"scope\":\"" + spec.scope_name + "\",\"sha256\":\"" + entry.sha256 +
+                                        "\",\"crc32\":\"" + crc_buf + "\",\"bytes\":" + std::to_string(entry.wire_bytes.size()) + "}";
+                            }
+                        }
+                    }
+                } catch (const std::exception & e) {
+                    status = 400; body = tqserve::json_error(e.what());
+                }
+            } else if (mk_enabled && request.method == "POST" && request.path == "/v1/mongrelkv/pages") {
                 if (!tqserve::serve_options().mongrel_kv.allow_inline_pages) {
                     status = 400; body = tqserve::json_error("mongrel_kv_disabled: /v1/mongrelkv/pages requires --allow-mongrel-kv-inline");
                 } else try {
@@ -1353,7 +1413,7 @@ int main(int argc, char ** argv) {
                 } catch (const std::exception & e) {
                     status = 400; body = tqserve::json_error(e.what());
                 }
-            } else if (request.method == "DELETE" && request.path.rfind("/v1/mongrelkv/pages/", 0) == 0) {
+            } else if (mk_enabled && request.method == "DELETE" && request.path.rfind("/v1/mongrelkv/pages/", 0) == 0) {
                 const std::string handle = request.path.substr(sizeof("/v1/mongrelkv/pages/") - 1u);
                 if (!tqserve::serve_options().mongrel_kv.allow_inline_pages) {
                     status = 400; body = tqserve::json_error("mongrel_kv_disabled: /v1/mongrelkv/pages requires --allow-mongrel-kv-inline");
@@ -1362,6 +1422,7 @@ int main(int argc, char ** argv) {
                 } else {
                     body = "{\"deleted\":true,\"handle\":"; tqserve::jstr(body, handle); body += "}";
                 }
+#endif
             } else if (request.path == "/admin/slots" && (request.method == "GET" || request.method == "POST")) {
                 // live parallelism: POST {"slots": k} admits at most k requests at once (1 .. --np), no reload
                 if (!scheduler) {
@@ -1808,8 +1869,8 @@ int main(int argc, char ** argv) {
                 }
                 return;
             } else {
-                const bool known_path = request.path == "/health" || request.path == "/props" || request.path == "/v1/models" || request.path == "/admin/slots" || request.path == "/admin/route" || request.path == "/lora-adapters" ||
-                    request.path == "/v1/mongrelkv/pages" || request.path.rfind("/v1/mongrelkv/pages/", 0) == 0 ||
+                const bool known_path = request.path == "/health" || (mk_enabled && request.path == "/props") || request.path == "/v1/models" || request.path == "/admin/slots" || request.path == "/admin/route" || request.path == "/lora-adapters" ||
+                    (mk_enabled && (request.path == "/v1/mongrelkv/pages" || request.path == "/v1/mongrelkv/export" || request.path.rfind("/v1/mongrelkv/pages/", 0) == 0)) ||
                     request.path == "/v1/models/" + name || tqserve::api_for_path(request.path) != tqserve::Api::None;
                 status = known_path ? 405 : 404;
                 body = tqserve::json_error(known_path ? "method not allowed" : "not found");

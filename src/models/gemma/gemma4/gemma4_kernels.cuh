@@ -216,6 +216,7 @@ size_t attention_swa_split_floats(int n_head, int head_dim, int max_splits);
 //   scale:      attention logit scale (1.0f for Gemma 4).
 //   split_part: optional FP32 scratch buffer for rows == 1 split-K decode (size >= attention_swa_split_floats).
 //   seq_hint:   upper bound on attended keys for choosing split count (e.g. bucket size inside a CUDA graph).
+//   k_min_pos:  optional lower bound on attended key positions (>=0, default 0; used by sparse global-only KV hydration).
 void attention_swa(
     const bf16 * q,
     const bf16 * kc,
@@ -232,7 +233,8 @@ void attention_swa(
     float * split_part,
     int max_splits,
     int seq_hint,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int k_min_pos = 0
 );
 
 // Type conversions and deterministic FP32 argmax (lowest index on ties).
