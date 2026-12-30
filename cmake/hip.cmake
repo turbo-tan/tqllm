@@ -155,6 +155,7 @@ set(TQ_HIP_SHIM ${TQ_HIP_SRC}/shim)
 
 set(TQLLM_HIP_CU_SOURCES
   src/core/common_kernels.cu
+  src/core/norm_rope.cu
   src/experts/moe_common.cu
   src/formats/weight/mxfp4_transpose.cu
   src/spec/gumbel_gpu.cu
@@ -187,6 +188,7 @@ set(TQLLM_HIP_SOURCES
   src/backends/cuda/split_launch.cpp
   src/backends/cuda/builtin_ds41.cpp
   src/backends/cuda/builtin_nemochonk.cpp
+  src/formats/kv/kv_registry.cpp
   src/formats/weight/dequant.cpp
   src/formats/weight/tqsense.cpp
   src/formats/weight/weight_registry.cpp
@@ -229,6 +231,10 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/blas_hip.cpp
   ${TQ_HIP_SRC}/device_caps_hip.cpp
   ${TQ_HIP_SRC}/kv_memory_hip.cpp
+  ${TQ_HIP_SRC}/kv_qsa_hip.hip
+  ${TQ_HIP_SRC}/qsa_key_cache_hip.hip
+  ${TQ_HIP_SRC}/qsa_select_hip.hip
+  ${TQ_HIP_SRC}/qsa_gather_hip.hip
   ${TQ_HIP_SRC}/fp_hip.hip
   ${TQ_HIP_SRC}/q8_hip.hip
   ${TQ_HIP_SRC}/mxfp8_hip.hip
@@ -357,6 +363,12 @@ if(BUILD_TESTING)
   target_link_libraries(test-ds41-hip PRIVATE tqllm-ds41-host tqllm)
   add_test(NAME ds41-hip COMMAND test-ds41-hip)
 
+  add_executable(test-kv-qsa-hip tests/kv_qsa_hip.cpp)
+  target_include_directories(test-kv-qsa-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_include_directories(test-kv-qsa-hip PRIVATE ${TQ_HIP_SRC})
+  target_link_libraries(test-kv-qsa-hip PRIVATE tqllm)
+  add_test(NAME kv-qsa-hip COMMAND test-kv-qsa-hip)
+
   foreach(_vis IN ITEMS workspace ds41 nemochonk muse hip)
     add_executable(test-vision-${_vis} tests/vision_${_vis}.cpp)
     target_include_directories(test-vision-${_vis} BEFORE PRIVATE ${TQ_HIP_SHIM})
@@ -385,7 +397,7 @@ if(BUILD_TESTING)
 
   list(APPEND TQLLM_BACKEND_GPU_TESTS
     kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device nemochonk-hip q8-hip mxfp8-hip nvfp4-hip
-    fitq2-hip ds41-hip
+    fitq2-hip ds41-hip kv-qsa-hip
     scheduler-vision-encode-failure scheduler-vision-embeddings-failure direct-vision-encode-failure
     direct-stream-vision-encode-failure direct-vision-attachment-failure direct-stream-vision-attachment-failure
     scheduler-vision-cache scheduler-vision-release)
