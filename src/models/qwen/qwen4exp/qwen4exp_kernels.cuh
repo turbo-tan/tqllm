@@ -13,7 +13,7 @@
 #include <vector>
 
 namespace tqllm_cuda {
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __device__ __forceinline__ float gdn_ld(const float * p, int64_t i, bool f16) {
     return f16 ? __half2float(__ldg(reinterpret_cast<const __half *>(p) + i)) : __ldg(p + i);
 }
@@ -134,7 +134,7 @@ void ple_apply(const float * hidden, const float * gated, const float * conv, fl
 // Packed Q/K/V [tokens][2*kheads*dim + vheads*dim]; state [vheads][value][key].
 // Inputs and state stay F32. GGUF tiles value heads; FITQ keeps the source
 // checkpoint's adjacent groups of value heads per key head.
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr int gdn_key_head(int head, int kh, int vh, bool grouped) {
@@ -217,7 +217,8 @@ void fn_dense_attention_dpos(const float * query, const __nv_bfloat16 * keys, co
                              float * out, int heads, int kvheads, int dim, int tokens, const int * d_pos, int max_pos,
                              cudaStream_t, float * workspace = nullptr);
 void fn_attention_split_gqa(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
-                            int heads, int kvheads, int dim, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s);
+                            int heads, int kvheads, int dim, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s,
+                            int tok_off = 0);
 // Tree-verify equivalents (d_par[0]=-1, d_par[i]<i, d_dep[i]=depth of node i); qwen4exp_tree.cu
 void ple_conv_tree(const float * x, const float * history, const float * kernel, const int * d_par, float * out,
                    int channels, int tokens, int taps, int dilation, cudaStream_t);
@@ -255,7 +256,8 @@ bool fn_attention_prep_multi_dpos(const float * qg, const float * k, const float
                                   int heads, int kvheads, int dim, int rotary, float theta, float eps, cudaStream_t s,
                                   bool cache_linear = false);
 void fn_attention_split_gqa8(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
-                             int heads, int kvheads, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s);
+                             int heads, int kvheads, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s,
+                             int tok_off = 0);
 bool fn_attention_split_gqa8_multi(const float * q, const AttnSeqs & seqs, float * part, int heads, int kvheads,
                                    int dim, int n, int chunk, int splits, cudaStream_t s);
 // the RoPE cosine / sine of every row (rows x rotary / 2), shared by the query and key norm / RoPE of the batch

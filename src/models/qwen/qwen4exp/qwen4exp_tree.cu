@@ -154,15 +154,15 @@ __global__ void fn_attention_prep_tree_k(const float * qg, const float * k, cons
 template <int GQ>
 __global__ void fn_attention_split_tree_k(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
                                           int heads, int kvheads, int dim, int n, const int * d_pos, const int * d_par,
-                                          int chunk, int splits) {
+                                          int chunk, int splits, int tok_off = 0) {
     const int gqa = heads / kvheads, groups = gqa / GQ;
     const int kh = int(blockIdx.x) / groups, h0 = kh * gqa + (int(blockIdx.x) % groups) * GQ;
-    const int token = int(blockIdx.y), split = int(blockIdx.z);
+    const int lt = int(blockIdx.y), token = tok_off + lt, split = int(blockIdx.z);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int pos = *d_pos, begin = split * chunk;
     if (begin >= pos + n) {
         if (tid < GQ) {
-            float * o = part + ((int64_t(token) * heads + h0 + tid) * splits + split) * (dim + 2);
+            float * o = part + ((int64_t(lt) * heads + h0 + tid) * splits + split) * (dim + 2);
             o[dim] = -INFINITY; o[dim + 1] = 0.f;
         }
         return;
@@ -181,7 +181,7 @@ __global__ void fn_attention_split_tree_k(const float * q, const __nv_bfloat16 *
     const int plen = plen_s, count = pos + plen, end = min(count, begin + chunk);
     if (begin >= end) {
         if (tid < GQ) {
-            float * o = part + ((int64_t(token) * heads + h0 + tid) * splits + split) * (dim + 2);
+            float * o = part + ((int64_t(lt) * heads + h0 + tid) * splits + split) * (dim + 2);
             o[dim] = -INFINITY; o[dim + 1] = 0.f;
         }
         return;
@@ -190,7 +190,7 @@ __global__ void fn_attention_split_tree_k(const float * q, const __nv_bfloat16 *
     float qreg[GQ][8];
     #pragma unroll
     for (int gq = 0; gq < GQ; ++gq) {
-        const float * qp = q + (int64_t(token) * heads + h0 + gq) * dim;
+        const float * qp = q + (int64_t(lt) * heads + h0 + gq) * dim;
         for (int j = 0; j < per; ++j) qreg[gq][j] = __ldg(&qp[lane + 32 * j]);
     }
     const float scale = 1.f / sqrtf(float(dim));
@@ -253,7 +253,7 @@ __global__ void fn_attention_split_tree_k(const float * q, const __nv_bfloat16 *
         if (gq) __syncthreads();
         for (int j = 0; j < per; ++j) acc[warp * dim + lane + 32 * j] = a[gq][j];
         __syncthreads();
-        float * out = part + ((int64_t(token) * heads + h0 + gq) * splits + split) * (dim + 2);
+        float * out = part + ((int64_t(lt) * heads + h0 + gq) * splits + split) * (dim + 2);
         for (int d = tid; d < dim; d += blockDim.x) {
             float t = 0.f; for (int w = 0; w < 8; ++w) t += acc[w * dim + d]; out[d] = t;
         }
@@ -278,11 +278,12 @@ __global__ void fn_attention_merge_tree_k(const float * part, float * out, int h
 template <bool DPOS, int GQA_MAX = 4, int BN = 2>
 __global__ void fn_attention_split_gqa_k(const float * __restrict__ q, const __nv_bfloat16 * __restrict__ k,
                                          const __nv_bfloat16 * __restrict__ v, float * __restrict__ part,
-                                         int heads, int kvheads, int dim, int n, int pos, const int * d_pos, int chunk, int splits) {
+                                         int heads, int kvheads, int dim, int n, int pos, const int * d_pos, int chunk, int splits,
+                                         int tok_off = 0) {
     const int kh = int(blockIdx.x), t0 = int(blockIdx.y) * BN, split = int(blockIdx.z);
     const int gqa = heads / kvheads, nt = min(BN, n - t0);
     const int tid = int(threadIdx.x), lane = tid & 31, warp = tid >> 5;
-    const int count_base = DPOS ? (*d_pos) : pos;
+    const int count_base = (DPOS ? (*d_pos) : pos) + tok_off;
     const int begin = split * chunk;
     const int end_max = min(count_base + t0 + nt, begin + chunk);
     if (begin >= end_max) {
@@ -404,10 +405,10 @@ template <int MODE>
 __global__ void __launch_bounds__(256, 4) fn_attention_split_gqa8_k(
     const float * __restrict__ q, const __nv_bfloat16 * __restrict__ k, const __nv_bfloat16 * __restrict__ v,
     const AttnSeqs seqs, float * __restrict__ part, int heads, int kvheads, int n, int pos,
-    const int * d_pos, const int * d_par, int chunk, int splits) {
+    const int * d_pos, const int * d_par, int chunk, int splits, int tok_off = 0) {
     const int gqa = heads / kvheads, groups = gqa >> 3;
     const int kh = int(blockIdx.x) / groups, head = kh * gqa + (int(blockIdx.x) % groups) * 8;
-    const int tok = int(blockIdx.y), split = int(blockIdx.z);
+    const int lt = int(blockIdx.y), tok = tok_off + lt, split = int(blockIdx.z);
     const int tid = int(threadIdx.x), lane = tid & 31, warp = tid >> 5;
     const int my_head = head + warp;
     __shared__ int path[kTreeMaxN], plen_s;
@@ -442,12 +443,12 @@ __global__ void __launch_bounds__(256, 4) fn_attention_split_gqa8_k(
     }
     const int begin = split * chunk;
     const int end = min(count, begin + chunk);
-    float * out_p = part + ((int64_t(tok) * heads + my_head) * splits + split) * (256 + 2);
+    float * out_p = part + ((int64_t(lt) * heads + my_head) * splits + split) * (256 + 2);
     if (begin >= end) {
         if (lane == 0) { out_p[256] = -INFINITY; out_p[257] = 0.f; }
         return;
     }
-    const float4 * q4 = reinterpret_cast<const float4 *>(q + (int64_t(tok) * heads + my_head) * 256);
+    const float4 * q4 = reinterpret_cast<const float4 *>(q + (int64_t(lt) * heads + my_head) * 256);
     const float4 qa = __ldg(q4 + lane * 2), qb = __ldg(q4 + lane * 2 + 1);
     const float qr[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
     __shared__ __align__(16) __nv_bfloat16 sk[8][256], sv[8][256];
@@ -616,18 +617,21 @@ bool fn_attention_prep_multi_dpos(const float * qg, const float * k, const float
 }
 
 void fn_attention_split_gqa8(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
-                             int heads, int kvheads, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s) {
+                             int heads, int kvheads, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s,
+                             int tok_off) {
+    if (((uintptr_t(q) | uintptr_t(k) | uintptr_t(v)) & 15) != 0)
+        throw std::invalid_argument("fn_attention_split_gqa8: q, k, v must be 16-byte aligned");
     const int gx = kvheads * ((heads / kvheads) >> 3);
     const AttnSeqs empty{};
     if (d_pos)
-        fn_attention_split_gqa8_k<1><<<dim3(gx, n, splits), 256, 0, s>>>(q, k, v, empty, part, heads, kvheads, n, 0, d_pos, nullptr, chunk, splits);
+        fn_attention_split_gqa8_k<1><<<dim3(gx, n, splits), 256, 0, s>>>(q, k, v, empty, part, heads, kvheads, n, 0, d_pos, nullptr, chunk, splits, tok_off);
     else
-        fn_attention_split_gqa8_k<0><<<dim3(gx, n, splits), 256, 0, s>>>(q, k, v, empty, part, heads, kvheads, n, pos, nullptr, nullptr, chunk, splits);
+        fn_attention_split_gqa8_k<0><<<dim3(gx, n, splits), 256, 0, s>>>(q, k, v, empty, part, heads, kvheads, n, pos, nullptr, nullptr, chunk, splits, tok_off);
 }
 
 bool fn_attention_split_gqa8_multi(const float * q, const AttnSeqs & seqs, float * part, int heads, int kvheads,
                                    int dim, int n, int chunk, int splits, cudaStream_t s) {
-    if (dim != 256 || ((heads / kvheads) % 8) != 0) return false;
+    if (dim != 256 || ((heads / kvheads) % 8) != 0 || (uintptr_t(q) & 15) != 0) return false;
     for (int i = 0; i < seqs.count; ++i)
         if (((uintptr_t(seqs.k[i]) | uintptr_t(seqs.v[i])) & 15) != 0) return false;
     const int gx = kvheads * ((heads / kvheads) >> 3);
@@ -716,31 +720,40 @@ void fn_dense_attention_tree(const float * q, const __nv_bfloat16 * k, const __n
         n <= 0 || n > kTreeMaxN || !d_pos || !d_par || max_pos < 0 || !q || !k || !v || !out || out == q || !workspace)
         throw std::invalid_argument("Flash-Next dense attention tree: invalid shape or workspace");
     const int chunk = 128, splits = (max_pos + n + chunk - 1) / chunk, gqa = heads / kvheads;
-    if (dim == 256 && (gqa % 8) == 0 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0) {
-        const AttnSeqs empty{};
-        fn_attention_split_gqa8_k<2><<<dim3(kvheads * (gqa / 8), n, splits), 256, 0, s>>>(
-            q, k, v, empty, workspace, heads, kvheads, n, 0, d_pos, d_par, chunk, splits);
-    } else if ((gqa % 4) == 0) {
-        fn_attention_split_tree_k<4><<<dim3(kvheads * (gqa / 4), n, splits), 256, (4 * chunk + 8 * dim) * sizeof(float), s>>>(
-            q, k, v, workspace, heads, kvheads, dim, n, d_pos, d_par, chunk, splits);
-    } else if ((gqa % 2) == 0) {
-        fn_attention_split_tree_k<2><<<dim3(kvheads * (gqa / 2), n, splits), 256, (2 * chunk + 8 * dim) * sizeof(float), s>>>(
-            q, k, v, workspace, heads, kvheads, dim, n, d_pos, d_par, chunk, splits);
-    } else {
-        fn_attention_split_tree_k<1><<<dim3(heads, n, splits), 256, (chunk + 8 * dim) * sizeof(float), s>>>(
-            q, k, v, workspace, heads, kvheads, dim, n, d_pos, d_par, chunk, splits);
+    const size_t per_query = size_t(heads) * size_t(splits) * size_t(dim + 2);
+    const int block = int(std::max<size_t>(1u, fn_dense_attention_workspace(heads, dim, n, max_pos) / per_query));
+    const bool gqa8_ok = dim == 256 && (gqa % 8) == 0 && ((uintptr_t(q) | uintptr_t(k) | uintptr_t(v)) & 15) == 0;
+    for (int b = 0; b < n; b += block) {
+        const int nb = std::min(block, n - b);
+        const float * qb = q + int64_t(b) * heads * dim;
+        float * ob = out + int64_t(b) * heads * dim;
+        if (gqa8_ok) {
+            const AttnSeqs empty{};
+            fn_attention_split_gqa8_k<2><<<dim3(kvheads * (gqa / 8), nb, splits), 256, 0, s>>>(
+                qb, k, v, empty, workspace, heads, kvheads, n, 0, d_pos, d_par, chunk, splits, b);
+        } else if ((gqa % 4) == 0) {
+            fn_attention_split_tree_k<4><<<dim3(kvheads * (gqa / 4), nb, splits), 256, (4 * chunk + 8 * dim) * sizeof(float), s>>>(
+                qb, k, v, workspace, heads, kvheads, dim, n, d_pos, d_par, chunk, splits, b);
+        } else if ((gqa % 2) == 0) {
+            fn_attention_split_tree_k<2><<<dim3(kvheads * (gqa / 2), nb, splits), 256, (2 * chunk + 8 * dim) * sizeof(float), s>>>(
+                qb, k, v, workspace, heads, kvheads, dim, n, d_pos, d_par, chunk, splits, b);
+        } else {
+            fn_attention_split_tree_k<1><<<dim3(heads, nb, splits), 256, (chunk + 8 * dim) * sizeof(float), s>>>(
+                qb, k, v, workspace, heads, kvheads, dim, n, d_pos, d_par, chunk, splits, b);
+        }
+        fn_attention_merge_tree_k<<<dim3(heads, nb), 128, 0, s>>>(workspace, ob, heads, dim, splits, d_pos, n, chunk);
     }
-    fn_attention_merge_tree_k<<<dim3(heads, n), 128, 0, s>>>(workspace, out, heads, dim, splits, d_pos, n, chunk);
 }
 
 void fn_attention_split_gqa(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
-                            int heads, int kvheads, int dim, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s) {
+                            int heads, int kvheads, int dim, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s,
+                            int tok_off) {
     if (d_pos) {
-        if (n == 1) fn_attention_split_gqa_k<true, 4, 1><<<dim3(kvheads, 1, splits), 256, 0, s>>>(q, k, v, part, heads, kvheads, dim, 1, 0, d_pos, chunk, splits);
-        else fn_attention_split_gqa_k<true, 4, 2><<<dim3(kvheads, (n + 1) / 2, splits), 256, 0, s>>>(q, k, v, part, heads, kvheads, dim, n, 0, d_pos, chunk, splits);
+        if (n == 1) fn_attention_split_gqa_k<true, 4, 1><<<dim3(kvheads, 1, splits), 256, 0, s>>>(q, k, v, part, heads, kvheads, dim, 1, 0, d_pos, chunk, splits, tok_off);
+        else fn_attention_split_gqa_k<true, 4, 2><<<dim3(kvheads, (n + 1) / 2, splits), 256, 0, s>>>(q, k, v, part, heads, kvheads, dim, n, 0, d_pos, chunk, splits, tok_off);
     } else {
-        if (n == 1) fn_attention_split_gqa_k<false, 4, 1><<<dim3(kvheads, 1, splits), 256, 0, s>>>(q, k, v, part, heads, kvheads, dim, 1, pos, nullptr, chunk, splits);
-        else fn_attention_split_gqa_k<false, 4, 2><<<dim3(kvheads, (n + 1) / 2, splits), 256, 0, s>>>(q, k, v, part, heads, kvheads, dim, n, pos, nullptr, chunk, splits);
+        if (n == 1) fn_attention_split_gqa_k<false, 4, 1><<<dim3(kvheads, 1, splits), 256, 0, s>>>(q, k, v, part, heads, kvheads, dim, 1, pos, nullptr, chunk, splits, tok_off);
+        else fn_attention_split_gqa_k<false, 4, 2><<<dim3(kvheads, (n + 1) / 2, splits), 256, 0, s>>>(q, k, v, part, heads, kvheads, dim, n, pos, nullptr, chunk, splits, tok_off);
     }
 }
 

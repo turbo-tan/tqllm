@@ -22,21 +22,39 @@ __device__ __forceinline__ void mma_f16(float * c, uint32_t a0, uint32_t a1, uin
 }
 
 __device__ __forceinline__ uint32_t hmul2u(uint32_t a, uint32_t b) {
+#if defined(TQLLM_DEVICE_CODE) && !defined(__CUDACC__)
+    (void) a; (void) b;
+    sm70::no_tensor_mma();
+    return 0u;
+#else
     uint32_t r;
     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(a), "r"(b));
     return r;
+#endif
 }
 
 __device__ __forceinline__ uint32_t hadd2u(uint32_t a, uint32_t b) {
+#if defined(TQLLM_DEVICE_CODE) && !defined(__CUDACC__)
+    (void) a; (void) b;
+    sm70::no_tensor_mma();
+    return 0u;
+#else
     uint32_t r;
     asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(a), "r"(b));
     return r;
+#endif
 }
 
 __device__ __forceinline__ uint32_t hfma2u(uint32_t a, uint32_t b, uint32_t c) {
+#if defined(TQLLM_DEVICE_CODE) && !defined(__CUDACC__)
+    (void) a; (void) b; (void) c;
+    sm70::no_tensor_mma();
+    return 0u;
+#else
     uint32_t r;
     asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(a), "r"(b), "r"(c));
     return r;
+#endif
 }
 
 __device__ __forceinline__ void mma_f16acc(uint32_t (&c)[2], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -173,6 +191,14 @@ template <class T> __device__ __forceinline__ void mma_s8_k16r(T & d0, T & d1, T
 template <int N, bool TRANS, class T> __device__ __forceinline__ void ldsm_r(T & r0, T & r1, T & r2, T & r3, const void * p) {
     uint32_t r[4]; ldsm<N, TRANS>(r, p); r0 = T(r[0]); r1 = T(r[1]); if constexpr (N == 4) { r2 = T(r[2]); r3 = T(r[3]); }
 }
-__device__ __forceinline__ const void * shared_ptr(uint32_t a) { return __cvta_shared_to_generic(a); }
+__device__ __forceinline__ const void * shared_ptr(uint32_t a) {
+#if defined(TQLLM_DEVICE_CODE) && !defined(__CUDACC__)
+    (void) a;
+    sm70::no_tensor_mma();
+    return nullptr;
+#else
+    return __cvta_shared_to_generic(a);
+#endif
+}
 
 }  // namespace tqllm_dev

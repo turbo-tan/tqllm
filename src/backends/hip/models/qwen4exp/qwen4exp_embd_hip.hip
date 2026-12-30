@@ -5,7 +5,6 @@
 #include "gguf.hpp"
 #include "models/qwen/qwen4exp/qwen4exp_kernels.cuh"
 
-#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -18,8 +17,6 @@ namespace {
 using tqllm_hip::bf16_u16_to_f32;
 using tqllm_hip::kWave32Mask;
 using tqllm_hip::load_f16_4;
-
-constexpr int kTreeMaxN = 16;
 
 inline void hc_shape(int hidden, int streams, int tokens) {
     if (hidden <= 0 || streams <= 0 || tokens <= 0 ||
@@ -412,48 +409,6 @@ __global__ void ple_conv_hist_k(const T * x, const float * history, const float 
                               : ldf(x[int64_t(position - hist) * channels + channel]);
 }
 
-template <int BT>
-__global__ void __launch_bounds__(64) ple_conv_multi_v4_t4_k(
-    const float * __restrict__ x, const PleConvSeqs seqs, const float * __restrict__ kernel,
-    float * __restrict__ out, int channels
-) {
-    const int sq = int(blockIdx.z), n = seqs.n[sq], nb = (n + BT - 1) / BT;
-    if (int(blockIdx.y) > nb) return;
-    ple_conv_v4_t4_body<float, BT>(
-        x + int64_t(seqs.off[sq]) * channels, seqs.hist[sq], kernel,
-        out + int64_t(seqs.off[sq]) * channels, seqs.next[sq], channels, n, nb);
-}
-
-template <class T>
-__global__ void ple_conv_tree_k(const T * x, const float * history, const float * kernel, const int * d_par,
-                                float * out, int channels, int n, int taps, int dilation) {
-    __shared__ int spar[kTreeMaxN];
-    if (int(threadIdx.x) < n) spar[threadIdx.x] = d_par[threadIdx.x];
-    __syncthreads();
-    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
-    if (i >= channels * n) return;
-    const int token = i / channels, channel = i % channels;
-    float vals[8];
-    vals[taps - 1] = ldf(x[int64_t(token) * channels + channel]);
-    int cur = token, dist = 0, tap = taps - 2, next_back = dilation;
-    while (tap >= 0 && cur >= 0) {
-        cur = spar[cur];
-        ++dist;
-        if (cur < 0) break;
-        if (dist == next_back) {
-            vals[tap--] = ldf(x[int64_t(cur) * channels + channel]);
-            next_back += dilation;
-        }
-    }
-    if (cur < 0) {
-        const int D = dist - 1;
-        for (; tap >= 0; --tap) vals[tap] = history[int64_t(D + tap * dilation) * channels + channel];
-    }
-    float sum = 0.f;
-    for (int t = 0; t < taps; ++t) sum = __fadd_rn(sum, __fmul_rn(vals[t], kernel[int64_t(channel) * taps + t]));
-    out[i] = sum / (1.f + expf(-sum));
-}
-
 __global__ void ple_apply_k(const float * hidden, const float * gated, const float * conv, float * out, int count) {
     const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
     if (i < count) out[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], conv[i]));
@@ -519,21 +474,6 @@ void ple_conv_run(const T * x, const float * history, const float * kernel, floa
     }
     ple_conv_hist_k<<<unsigned((int64_t(channels) * (n + hist) + 255) / 256), 256, 0, s>>>(
         x, history, kernel, out, next, channels, n, taps, dilation, hist);
-    tqllm_hip::check_launch(tag);
-}
-
-template <class T>
-void ple_conv_tree_run(const T * x, const float * history, const float * kernel, const int * d_par, float * out,
-                       int channels, int tokens, int taps, int dilation, cudaStream_t s, const char * tag) {
-    const int64_t hist64 = (int64_t(taps) - 1) * dilation;
-    if (channels <= 0 || tokens <= 0 || tokens > kTreeMaxN || taps < 2 || taps > 8 || dilation <= 0 ||
-        hist64 > std::numeric_limits<int>::max() || hist64 * channels > std::numeric_limits<int>::max() ||
-        int64_t(channels) * tokens > std::numeric_limits<int>::max() || int64_t(channels) * taps > std::numeric_limits<int>::max() ||
-        !x || !history || !kernel || !d_par || !out) {
-        throw std::invalid_argument("PLE tree conv: invalid shape or pointer");
-    }
-    ple_conv_tree_k<<<unsigned((int64_t(channels) * tokens + 255) / 256), 256, 0, s>>>(
-        x, history, kernel, d_par, out, channels, tokens, taps, dilation);
     tqllm_hip::check_launch(tag);
 }
 
@@ -657,39 +597,6 @@ void ple_conv(const float * x, const float * history, const float * kernel, floa
 void ple_conv(const __half * x, const float * history, const float * kernel, float * out, float * next,
               int channels, int n, int taps, int dilation, cudaStream_t s) {
     ple_conv_run(x, history, kernel, out, next, channels, n, taps, dilation, s, "ple_conv(half)");
-}
-
-void ple_conv_multi(const float * x, const PleConvSeqs & seqs, const float * kernel, float * out,
-                    int channels, int taps, int dilation, cudaStream_t s) {
-    if (seqs.count <= 0 || seqs.count > PleConvSeqs::kMax || channels <= 0 || (channels & 3) != 0 ||
-        taps != 4 || dilation != 1 || !x || !kernel || !out ||
-        (reinterpret_cast<uintptr_t>(x) & 15u) != 0u || (reinterpret_cast<uintptr_t>(kernel) & 15u) != 0u ||
-        (reinterpret_cast<uintptr_t>(out) & 15u) != 0u) {
-        throw std::invalid_argument("PLE multi conv: invalid shape or alignment");
-    }
-    int max_nb = 0;
-    for (int i = 0; i < seqs.count; ++i) {
-        if (seqs.n[i] <= 0 || seqs.off[i] < 0 || !seqs.hist[i] || !seqs.next[i] || seqs.hist[i] == seqs.next[i] ||
-            (reinterpret_cast<uintptr_t>(seqs.hist[i]) & 15u) != 0u ||
-            (reinterpret_cast<uintptr_t>(seqs.next[i]) & 15u) != 0u) {
-            throw std::invalid_argument("PLE multi conv: invalid sequence descriptor");
-        }
-        max_nb = std::max(max_nb, (seqs.n[i] + 15) / 16);
-    }
-    if (max_nb + 1 > 65535) throw std::invalid_argument("PLE multi conv: too many blocks");
-    ple_conv_multi_v4_t4_k<16><<<dim3(unsigned((channels / 4 + 63) / 64), unsigned(max_nb + 1), unsigned(seqs.count)), 64, 0, s>>>(
-        x, seqs, kernel, out, channels);
-    tqllm_hip::check_launch("ple_conv_multi");
-}
-
-void ple_conv_tree(const float * x, const float * history, const float * kernel, const int * d_par, float * out,
-                   int channels, int tokens, int taps, int dilation, cudaStream_t s) {
-    ple_conv_tree_run(x, history, kernel, d_par, out, channels, tokens, taps, dilation, s, "ple_conv_tree");
-}
-
-void ple_conv_tree(const __half * x, const float * history, const float * kernel, const int * d_par, float * out,
-                   int channels, int tokens, int taps, int dilation, cudaStream_t s) {
-    ple_conv_tree_run(x, history, kernel, d_par, out, channels, tokens, taps, dilation, s, "ple_conv_tree(half)");
 }
 
 void ple_apply(const float * hidden, const float * gated, const float * conv, float * out, int count, cudaStream_t s) {
