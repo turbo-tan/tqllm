@@ -13,16 +13,9 @@
 
 namespace {
 
-template <typename T>
-__device__ __forceinline__ float to_f(T v);
-template <>
-__device__ __forceinline__ float to_f<__half>(__half v) {
-    return __half2float(v);
-}
-template <>
-__device__ __forceinline__ float to_f<__nv_bfloat16>(__nv_bfloat16 v) {
-    return __bfloat162float(v);
-}
+using tqllm_hip::out_col;
+using tqllm_hip::pad_grid_x;
+using tqllm_hip::to_f;
 
 template <typename T, int N, bool F32>
 __global__ void __launch_bounds__(128) fp_matvec_k(
@@ -148,36 +141,6 @@ __global__ void __launch_bounds__(128) fp_expert_matvec_k(
 #pragma unroll
     for (int o = 16; o; o >>= 1) acc += tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, acc, o);
     if (lane == 0) y[size_t(assign) * size_t(rows) + size_t(row)] = __float2bfloat16_rn(acc);
-}
-
-template <bool F32>
-void * out_col(void * y, int col, int ldy) {
-    const size_t off = size_t(col) * size_t(ldy);
-    if constexpr (F32) return static_cast<float *>(y) + off;
-    return static_cast<__nv_bfloat16 *>(y) + off;
-}
-
-// Avoid an RDNA4 (gfx1201, 4 SEs) hardware dispatch cliff when ceil(grid.x / 4) is a non-zero
-// multiple of 128 (grid.x in [512*m - 3, 512*m] for m >= 1). Padding by 8 empty early-return
-// CTAs (every kernel checks row >= rows before any memory access or barrier) restores full
-// bandwidth with bit-identical math.
-constexpr uint64_t kMaxFpGridX = uint64_t(std::numeric_limits<uint32_t>::max()) / 128u;
-
-constexpr uint64_t pad_grid_x_value(uint64_t gx) noexcept {
-    if (gx >= 509u && (((gx + 3u) >> 2) & 127u) == 0u && gx <= kMaxFpGridX - 8u) return gx + 8u;
-    return gx;
-}
-static_assert(pad_grid_x_value(0u) == 0u && pad_grid_x_value(508u) == 508u);
-static_assert(pad_grid_x_value(509u) == 517u && pad_grid_x_value(512u) == 520u);
-static_assert(pad_grid_x_value(513u) == 513u && pad_grid_x_value(1020u) == 1020u);
-static_assert(pad_grid_x_value(1021u) == 1029u && pad_grid_x_value(1024u) == 1032u);
-static_assert(pad_grid_x_value(kMaxFpGridX) == kMaxFpGridX);
-
-unsigned pad_grid_x(uint64_t raw_gx, const char * name) {
-    if (raw_gx > kMaxFpGridX) {
-        throw std::invalid_argument(std::string(name) + ": launch grid.x * block.x overflows uint32");
-    }
-    return static_cast<unsigned>(pad_grid_x_value(raw_gx));
 }
 
 template <typename T, bool F32, int N>
