@@ -147,6 +147,41 @@ public:
         try { return result.get(); }
         catch (const std::future_error &) { throw std::runtime_error("server shutting down"); }
     }
+    // Runs fn on the engine thread ONLY when every slot is idle (neither active nor held for
+    // a thinking-budget continuation); returns false without invoking fn when any slot is busy.
+    // Because the idle check and fn(model_) execute back-to-back on the engine thread with no
+    // intervening admission, there is zero TOCTOU race with active prefill/decode steps.
+    template <class F> bool try_on_engine_idle(F fn) {
+        auto task = std::make_shared<std::packaged_task<bool()>>([this, fn = std::move(fn)]() mutable {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (size_t s = 0; s < active_.size(); ++s) {
+                    if (taken(s)) return false;
+                }
+            }
+            struct ScrubSlot0 {
+                Scheduler * self;
+                ~ScrubSlot0() noexcept {
+                    std::lock_guard<std::mutex> lock(self->mutex_);
+                    if (!self->slot_text_.empty()) self->slot_text_[0].clear();
+                    if (!self->slot_tokens_.empty()) self->slot_tokens_[0].clear();
+                    if (!self->slot_salt_.empty()) self->slot_salt_[0].clear();
+                    if (!self->slot_mk_active_.empty()) self->slot_mk_active_[0] = 0u;
+                }
+            } scrub{this};
+            fn(model_);
+            return true;
+        });
+        auto result = task->get_future();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stop_) throw std::runtime_error("server shutting down");
+            tasks_.push_back([task = std::move(task)] { (*task)(); });
+        }
+        wake_.notify_all();
+        try { return result.get(); }
+        catch (const std::future_error &) { throw std::runtime_error("server shutting down"); }
+    }
     double prefill_tps() { std::lock_guard<std::mutex> lock(mutex_); return prefill_tps_.v; }
     // a kept conversation this box lent to another (state fetch): the routing estimate no longer counts it here
     // matched by tokens (the lent state's tokens are a prefix of the conversation's prompt): a decoded text does not

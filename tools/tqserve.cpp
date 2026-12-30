@@ -142,7 +142,8 @@ bool send_all(int fd, const std::string & data) {
 
 std::string response(int status, const std::string & body) {
     const char * reason = status == 200 ? "OK" : status == 400 ? "Bad Request" : status == 401 ? "Unauthorized" :
-        status == 404 ? "Not Found" : status == 405 ? "Method Not Allowed" : status == 413 ? "Payload Too Large" :
+        status == 404 ? "Not Found" : status == 405 ? "Method Not Allowed" : status == 409 ? "Conflict" :
+        status == 413 ? "Payload Too Large" :
         status == 431 ? "Request Header Fields Too Large" : "Internal Server Error";
     return "HTTP/1.1 " + std::to_string(status) + " " + reason +
            "\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + std::to_string(body.size()) +
@@ -1319,10 +1320,20 @@ int main(int argc, char ** argv) {
                         status = 400; body = tqserve::json_error(perr);
                     } else {
                         std::vector<uint8_t> wire;
-                        const std::string eerr = scheduler
-                            ? scheduler->on_engine([&](tqllm::Model & m) { return m.export_mongrel_kv(0, spec.tokens, spec.opts, wire); })
-                            : model.export_mongrel_kv(0, spec.tokens, spec.opts, wire);
-                        if (!eerr.empty()) {
+                        std::string eerr;
+                        bool ran = true;
+                        if (scheduler) {
+                            ran = scheduler->try_on_engine_idle([&](tqllm::Model & m) {
+                                eerr = m.export_mongrel_kv(0, spec.tokens, spec.opts, wire);
+                            });
+                        } else {
+                            eerr = model.export_mongrel_kv(0, spec.tokens, spec.opts, wire);
+                            tqserve::single_slot_active_salt().clear();
+                        }
+                        if (!ran) {
+                            status = 409;
+                            body = tqserve::json_error("mongrel_kv_busy: cannot export while requests are active", "conflict");
+                        } else if (!eerr.empty()) {
                             status = 400; body = tqserve::json_error(eerr);
                         } else if (!spec.output_path.empty()) {
                             const std::string werr = tqserve::mongrelkv_write_confined_page(mk_cfg.allowed_page_dirs.front(), spec.output_path, wire);
