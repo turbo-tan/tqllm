@@ -107,15 +107,18 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         const bool use_mtp = nemochonk_use_mtp(cfg, o);
         const bool use_i8_pf = nemochonk_use_prefill_int8(
             o.prefill_int8, tqllm_cuda::Int8Gemm::supported(), tqllm_cuda::Int8Gemm::default_on());
+        const bool mxfp8_native = tqllm_cuda::Fp8Gemm::mxfp8_supported();
         const auto plan_with = [&](NemoChonkDenseQuant q, bool mma) {
-            return nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, q, o.nemo_chunk, mma);
+            return nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, q, o.nemo_chunk, mma, mxfp8_native);
         };
         const uint64_t eff_margin_est = std::max<uint64_t>(margin, uint64_t(384) << 20);
         const uint64_t my_fixed_est = std::max(uint64_t(1) << 30, eff_margin_est +
             plan_with(NemoChonkDenseQuant::Off, tqllm::has_mma_m16n8()).scratch_per_rank_bytes);
         const NemoChonkRankMemory my_mem{fr > my_fixed_est ? uint64_t(fr) - my_fixed_est : 0u,
-                                         tqllm_cuda::Fp8Gemm::mxfp8_supported(), tqllm_cuda::nvfp4_mma_available(),
-                                         nemochonk_can_dense_requant(), tqllm::has_mma_m16n8()};
+                                         uint32_t(mxfp8_native), uint32_t(tqllm_cuda::nvfp4_mma_available()),
+                                         uint32_t(nemochonk_can_dense_requant()),
+                                         uint16_t(tqllm::has_mma_m16n8()),
+                                         uint16_t(nemochonk_can_fp8_requant())};
         std::vector<NemoChonkRankMemory> rank_mem(size_t(comm->world()));
         comm->ctl_all_gather(&my_mem, rank_mem.data(), sizeof my_mem);
         // Every rank must plan the same layer costs, and a layer can land on any of the cards.
@@ -127,12 +130,16 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
             throw std::invalid_argument(
                 dense_quant == NemoChonkDenseQuant::Q8_0
                     ? "NemoChonk: --dense-quant q8_0 requires Q8E dense requantization on every rank (use --dense-quant off)"
-                    : "NemoChonk: --dense-quant fp8/nvfp4 requires MMA dense requantization on every rank (use --dense-quant off or q8_0)");
+                    : dense_quant == NemoChonkDenseQuant::Fp8
+                        ? "NemoChonk: --dense-quant fp8 requires MXFP8 dense requantization on every rank (use --dense-quant off or q8_0)"
+                        : "NemoChonk: --dense-quant nvfp4 requires MMA dense requantization on every rank (use --dense-quant off or q8_0)");
         }
         nemochonk_require_dense_quant_caps(dense_quant);
         const NemoChonkVramPlan plan = plan_with(dense_quant, all_mma);
+        // Rank-local scratch reflects this card's own MMA/workspace policy even in hybrid splits (e.g. Blackwell + RDNA4).
+        const uint64_t my_scratch = plan_with(dense_quant, tqllm::has_mma_m16n8()).scratch_per_rank_bytes;
         const uint64_t eff_margin = std::max<uint64_t>(margin, uint64_t(384) << 20);
-        const uint64_t fixed = std::max(uint64_t(1) << 30, eff_margin + plan.scratch_per_rank_bytes);
+        const uint64_t fixed = std::max(uint64_t(1) << 30, eff_margin + my_scratch);
         const bool is_last = (comm->rank() == comm->world() - 1);
         const uint64_t my_fixed = fixed + (is_last ? plan.head_bytes : 0u);
         const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0u;
@@ -290,7 +297,8 @@ void register_nemochonk() {
                          const bool use_i8_pf = nemochonk_use_prefill_int8(
                              o.prefill_int8, tqllm_cuda::Int8Gemm::supported(), tqllm_cuda::Int8Gemm::default_on());
                          const NemoChonkVramPlan plan_off = nemochonk_plan_vram(
-                             g, cfg, c, use_mtp, use_i8_pf, eff_cap_b, NemoChonkDenseQuant::Off, o.nemo_chunk, tqllm::has_mma_m16n8());
+                             g, cfg, c, use_mtp, use_i8_pf, eff_cap_b, NemoChonkDenseQuant::Off, o.nemo_chunk,
+                             tqllm::has_mma_m16n8(), mxfp8_native);
                          const uint64_t need_off = kNemoChonkCudaCtxFloorBytes + plan_off.non_expert_bytes +
                                                    plan_off.routed_expert_bytes + plan_off.head_bytes +
                                                    plan_off.scratch_per_rank_bytes;
@@ -303,7 +311,7 @@ void register_nemochonk() {
                          if (o.fit && o.fit_lossy && !o.exact_strict && eff_cap_b > 0 && eff_cap_b <= kNemoChonkLowVramContextThreshold) {
                              const auto bplan = nemochonk_plan_budget(
                                  g, cfg, c, eff_cap_b, o.fit_target_mb, use_mtp, true, o.fit_min_ctx, dense_quant, o.nemo_chunk,
-                                 tqllm::has_mma_m16n8());
+                                 tqllm::has_mma_m16n8(), mxfp8_native);
                              if (bplan.chosen_context > 0 && bplan.chosen_context < start_c) {
                                  start_c = bplan.chosen_context;
                              }

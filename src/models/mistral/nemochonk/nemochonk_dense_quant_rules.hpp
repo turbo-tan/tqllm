@@ -42,7 +42,8 @@ struct NemoChonkRankMemory {
     uint64_t room = 0;
     uint32_t mxfp8_native = 0, nvfp4_native = 0;
     uint32_t can_requant = 1;
-    uint32_t has_mma = 1;
+    uint16_t has_mma = 1;
+    uint16_t can_fp8 = 1;
 };
 
 // The `mma` of a split's shared plan: one card without the tensor-core kernels stores its 64-column IQ4_NL rows at twice the size
@@ -57,8 +58,9 @@ inline bool nemochonk_split_dense_quant_supported(NemoChonkDenseQuant dq,
     if (dq == NemoChonkDenseQuant::Off) return true;
     if (ranks.empty()) return false;
     const bool all_q8e = std::all_of(ranks.begin(), ranks.end(), [](const auto & r) { return r.can_requant != 0; });
-    const bool all_mma = all_q8e && nemochonk_split_mma(ranks);
-    return nemochonk_dense_quant_supported(dq, all_q8e, all_mma, all_mma);
+    const bool all_fp8 = std::all_of(ranks.begin(), ranks.end(), [](const auto & r) { return r.can_fp8 != 0; });
+    const bool all_nvfp4 = all_q8e && nemochonk_split_mma(ranks);
+    return nemochonk_dense_quant_supported(dq, all_q8e, all_fp8, all_nvfp4);
 }
 
 // One format for all ranks of a split, from the same facts on every rank: "auto" on each GPU's own free memory could
@@ -70,7 +72,7 @@ inline NemoChonkDenseQuant nemochonk_resolve_split_dense_quant(const std::string
     bool mxfp8 = !ranks.empty(), nvfp4 = !ranks.empty(), can_requant = !ranks.empty();
     for (const auto & r : ranks) {
         room += r.room;
-        mxfp8 = mxfp8 && r.mxfp8_native;
+        mxfp8 = mxfp8 && r.mxfp8_native && r.can_fp8;
         nvfp4 = nvfp4 && r.nvfp4_native;
         can_requant = can_requant && r.can_requant;
     }

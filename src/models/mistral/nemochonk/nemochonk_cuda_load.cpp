@@ -35,18 +35,28 @@ bool nemochonk_can_dense_requant() {
     return has_bf16() && weight_format(1020u) != nullptr;
 }
 
+bool nemochonk_can_fp8_requant() {
+    return has_bf16() && weight_format(GGML_MXFP8) != nullptr;
+}
+
 void nemochonk_require_dense_quant_caps(NemoChonkDenseQuant dq) {
     const bool has_q8e = nemochonk_can_dense_requant();
-    const bool has_fp8 = has_mma_m16n8() && weight_format(GGML_MXFP8) != nullptr;
+    const bool has_fp8 = nemochonk_can_fp8_requant();
     const bool has_nvfp4 = has_mma_m16n8() && weight_format(1018u) != nullptr;
     if (!nemochonk_dense_quant_supported(dq, has_q8e, has_fp8, has_nvfp4)) {
         if (dq == NemoChonkDenseQuant::Q8_0) {
             throw std::invalid_argument(
                 "NemoChonk: --dense-quant q8_0 requires Q8E dense requantization (use --dense-quant off)");
         }
+        if (dq == NemoChonkDenseQuant::Fp8) {
+            throw std::invalid_argument(
+                has_q8e
+                    ? "NemoChonk: --dense-quant fp8 requires MXFP8 dense requantization (use --dense-quant off or q8_0)"
+                    : "NemoChonk: --dense-quant fp8 requires MXFP8 dense requantization (use --dense-quant off)");
+        }
         throw std::invalid_argument(
             has_q8e
-                ? "NemoChonk: --dense-quant fp8/nvfp4 requires sm_80+ MMA dense requantization (use --dense-quant off or q8_0)"
+                ? "NemoChonk: --dense-quant nvfp4 requires sm_80+ MMA dense requantization (use --dense-quant off or q8_0)"
                 : "NemoChonk: --dense-quant requires MMA dense requantization (use --dense-quant off)");
     }
 }
@@ -372,6 +382,7 @@ NemoChonkCuda::~NemoChonkCuda() {
     dsa_ik_kv.reset();
     kv_memory.reset();
     i8_gemm.reset();
+    fp8_gemm.reset();
     blas.reset();
     for (auto & f : x3_dedup_up) f = CopyFence{};
     for (auto & f : lot_slots_up) f = CopyFence{};

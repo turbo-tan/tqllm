@@ -152,6 +152,17 @@ inline uint64_t nemochonk_tensor_bytes_safe(const GgufFile & g, const std::strin
 }
 
 // Runtime GPU bytes of a dense matrix:
+inline uint64_t nemochonk_fp8_scratch_bytes(uint64_t max_fp8_w_b, uint64_t max_fp8_rows, uint64_t C,
+                                            uint64_t max_in_cols, bool staged_cu_ws) noexcept {
+    if (max_fp8_w_b == 0u) return 0u;
+    const uint64_t fp8_x_b = C * max_in_cols + (C * max_in_cols) / 32u;
+    if (!staged_cu_ws) return fp8_x_b;
+    // Matches CUDA Blackwell Fp8Gemm::init() (w8 + x8 + sw/sx + mx_sw/mx_sx + 64 MiB cuBLASLt workspace).
+    return max_fp8_w_b + max_fp8_w_b / 32u + fp8_x_b +
+           8u * (max_fp8_rows + C) + 524288u + (uint64_t(64) << 20);
+}
+
+// Per-tensor VRAM bytes for one dense NemoChonk tensor (repacked size, matching nemochonk_cuda.cpp).
 // - Q8_0 loads as compact Q8E (34 B/32) when cols % 64 == 0, else expands 34->36 B/32 as I8H.
 // - IQ4_NL loads as native IQ4L (18 B/32) when cols % iq4nl_col_align(mma) == 0, else expands 18->36 B/32 via Q8_0/I8H.
 //   `mma`: the card has the m16n8 tensor-core kernels; false counts the larger size.
@@ -163,7 +174,10 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
                                            bool * need_i8_slab = nullptr,
                                            bool force_f32_vec = false,
                                            NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
-                                           bool is_router = false, bool mma = false) {
+                                           bool is_router = false, bool mma = false,
+                                           bool mxfp8_native = false,
+                                           uint64_t * max_fp8_w_bytes = nullptr,
+                                           uint64_t * max_fp8_rows = nullptr) {
     const auto it = g.tensors.find(name);
     if (it == g.tensors.end()) return 0u;
     const auto & t = it->second;
@@ -207,6 +221,14 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
     if (!is_float && !gguf_is_fitq2(eff_type) && t.ne.size() >= 2 && t.ne[0] > 0) {
         uint64_t elems = 1;
         for (uint64_t d : t.ne) elems *= d;
+        const uint64_t cols = t.ne[0];
+        const uint64_t rows = elems / cols;
+        const bool native_mxfp8 = mxfp8_native && eff_type == GGML_MXFP8 && (rows % 16u) == 0u && (cols % 32u) == 0u;
+        if (native_mxfp8) {
+            if (max_fp8_w_bytes) *max_fp8_w_bytes = std::max(*max_fp8_w_bytes, elems);
+            if (max_fp8_rows) *max_fp8_rows = std::max(*max_fp8_rows, rows);
+            return b;
+        }
         const bool direct_i8 = (eff_type == GGML_X3 || eff_type == GGML_IQ4_XS);
         if (max_i8_w_bytes) {
             *max_i8_w_bytes = std::max(*max_i8_w_bytes, elems);
@@ -216,7 +238,7 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
         // (Q8_0/IQ4_NL/Q6_K/NVF4 on mma cards with cols % 64 == 0) or run via INT8/slab prefill
         // (MXFP8 & EXL3 use slabbed dequant_rows_h / direct dequant_i8).
         const bool has_fused_gemm =
-            mma && (t.ne[0] % 64u) == 0u &&
+            mma && (cols % 64u) == 0u &&
             (eff_type == GGML_Q8_0 || eff_type == GGML_IQ4_NL || eff_type == GGML_Q6_K ||
              eff_type == GGML_NVFP4G || eff_type == 1018u);
         const bool needs_perm_dq =
@@ -313,7 +335,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
                                              bool with_mtp = false, bool use_prefill_int8 = false,
                                              uint64_t vram_budget_bytes = 0,
                                              NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
-                                             int chunk_override = 0, bool mma = false) {
+                                             int chunk_override = 0, bool mma = false,
+                                             bool mxfp8_native = false) {
     NemoChonkVramPlan plan;
     plan.embed_on_host = (vram_budget_bytes == 0 || vram_budget_bytes <= kNemoChonkHostEmbdVramThreshold || true);
     plan.layer_non_expert_bytes.assign(size_t(cfg.n_layer), 0);
@@ -324,6 +347,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
                                                  nullptr, &any_bf16_dense, nullptr, nullptr, false, dense_quant, false, mma);
     uint64_t max_dq_b = 0;
     uint64_t max_i8_w_b = 0;
+    uint64_t max_fp8_w_b = 0;
+    uint64_t max_fp8_rows = 0;
     bool need_i8_slab = false;
     uint64_t * i8_w_ptr = use_prefill_int8 ? &max_i8_w_b : nullptr;
     bool * i8_slab_ptr = use_prefill_int8 ? &need_i8_slab : nullptr;
@@ -340,7 +365,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         auto add_m = [&](NemoChonkRole r) {
             dense += nemochonk_dense_vram_bytes(g, nemochonk_tensor_name(cfg, i, r),
                                                 &max_dq_b, &any_bf16_dense, i8_w_ptr, i8_slab_ptr, false,
-                                                dense_quant, nemochonk_role_is_dense_quant_sensitive(r), mma);
+                                                dense_quant, nemochonk_role_is_dense_quant_sensitive(r), mma,
+                                                mxfp8_native, &max_fp8_w_b, &max_fp8_rows);
         };
         auto add_v = [&](NemoChonkRole r) {
             dense += nemochonk_dense_vram_bytes(g, nemochonk_tensor_name(cfg, i, r),
@@ -429,7 +455,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         auto add_mm = [&](NemoChonkRole r) {
             mtp_dense += nemochonk_dense_vram_bytes(g, nemochonk_mtp_tensor_name(cfg, r),
                                                     &max_dq_b, &any_bf16_dense, i8_w_ptr, i8_slab_ptr, false,
-                                                    dense_quant, nemochonk_role_is_dense_quant_sensitive(r), mma);
+                                                    dense_quant, nemochonk_role_is_dense_quant_sensitive(r), mma,
+                                                    mxfp8_native, &max_fp8_w_b, &max_fp8_rows);
         };
         auto add_mv = [&](NemoChonkRole r) {
             mtp_dense += nemochonk_dense_vram_bytes(g, nemochonk_mtp_tensor_name(cfg, r),
@@ -513,8 +540,14 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
                                     : 0u;
         i8_scr = max_i8_w_b + C * max_in_cols + (uint64_t(32) << 20) + slab_b;
     }
+    // `mma` distinguishes CUDA cuBLASLt (unpacks packed weights into w8/mx_sw + 64 MiB workspace) from
+    // non-MMA native MXFP8 backends that read packed weights directly and only allocate activation scratch.
+    const uint64_t fp8_scr = mxfp8_native
+        ? nemochonk_fp8_scratch_bytes(max_fp8_w_b, max_fp8_rows, C, max_in_cols, mma)
+        : 0u;
     const uint64_t fitq2_scr = nemochonk_fitq2_scratch_bytes(g, cfg, C);
-    plan.scratch_per_rank_bytes = core_scr + std::max(gdp_scr, dsa_scr) + idx_scr + layer_union + max_dq_b + i8_scr + fitq2_scr;
+    plan.scratch_per_rank_bytes =
+        core_scr + std::max(gdp_scr, dsa_scr) + idx_scr + layer_union + max_dq_b + i8_scr + fp8_scr + fitq2_scr;
     return plan;
 }
 
@@ -1318,7 +1351,8 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
                                                  long fit_target_mb = -1, bool with_mtp = true,
                                                  bool allow_ctx_shrink = true, uint32_t min_ctx = 4096,
                                                  NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
-                                                 int chunk_override = 0, bool mma = false) {
+                                                 int chunk_override = 0, bool mma = false,
+                                                 bool mxfp8_native = false) {
     NemoChonkBudgetPlan out;
     out.vram_cap_bytes = vram_cap_bytes;
     out.keep_free_bytes = nemochonk_keep_free_for_cap(vram_cap_bytes, fit_target_mb);
@@ -1343,6 +1377,8 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
 
     bool any_quant_dense = false;
     uint64_t max_dq_elems = 0;
+    uint64_t max_fp8_w_b = 0;
+    uint64_t max_fp8_rows = 0;
     for (const auto & kv : g.tensors) {
         const auto & t = kv.second;
         if (kv.first == nemochonk_tensor_name(cfg, -1, NemoChonkRole::TokenEmbd) ||
@@ -1351,16 +1387,28 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
             continue;
         }
         if (t.type == GGML_NVFP4G || gguf_is_fitq2(t.type)) continue;  // native kernels, no dequant_half (as in nemochonk_dense_vram_bytes)
-        if (t.type != GGML_BF16 && t.type != GGML_F16 && t.type != GGML_F32) {
-            any_quant_dense = true;
-            max_dq_elems = std::max(max_dq_elems, t.ne[0] * t.ne[1]);
-        } else if (t.ne[0] > 0 && nemochonk_should_quantize_dense_mat(
-                                      t.type, int(t.ne[1]),
-                                      int(t.ne[0]), dense_quant,
-                                      nemochonk_name_is_dense_quant_sensitive(kv.first))) {
-            any_quant_dense = true;
-            max_dq_elems = std::max(max_dq_elems, t.ne[0] * t.ne[1]);
+        const uint64_t cols = t.ne[0], rows = t.ne[1];
+        const uint64_t elems = cols * rows;
+        uint32_t eff_type = t.type;
+        if ((t.type == GGML_BF16 || t.type == GGML_F16) && cols > 0 &&
+            nemochonk_should_quantize_dense_mat(t.type, int(rows), int(cols), dense_quant,
+                                                nemochonk_name_is_dense_quant_sensitive(kv.first))) {
+            eff_type = (dense_quant == NemoChonkDenseQuant::Q8_0) ? GGML_Q8_0
+                     : (dense_quant == NemoChonkDenseQuant::Fp8)  ? GGML_MXFP8
+                                                                  : 1018u;
         }
+        if (eff_type == GGML_BF16 || eff_type == GGML_F16 || eff_type == GGML_F32) continue;
+        if (mxfp8_native && eff_type == GGML_MXFP8 && (rows % 16u) == 0u && (cols % 32u) == 0u) {
+            max_fp8_w_b = std::max(max_fp8_w_b, elems);
+            max_fp8_rows = std::max(max_fp8_rows, rows);
+            continue;
+        }
+        if (mma && (cols % 64u) == 0u &&
+            (eff_type == GGML_Q8_0 || eff_type == GGML_IQ4_NL || eff_type == GGML_Q6_K || eff_type == 1018u)) {
+            continue;
+        }
+        any_quant_dense = true;
+        max_dq_elems = std::max(max_dq_elems, elems);
     }
     if (any_quant_dense && cfg.n_gdp_layers() > 0 && dense_quant == NemoChonkDenseQuant::Off) {
         const uint64_t gdp_fused_rows = uint64_t(cfg.gdp_n_head) * uint64_t(cfg.gdp_dk) * uint64_t(1 + cfg.gdp_r) +
@@ -1372,7 +1420,8 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
     auto eval_at = [&](uint32_t ctx) -> NemoChonkBudgetPlan {
         NemoChonkBudgetPlan p = out;
         p.chosen_context = ctx;
-        const NemoChonkVramPlan vp = nemochonk_plan_vram(g, cfg, ctx, use_mtp, /*use_prefill_int8=*/false, vram_cap_bytes, dense_quant, chunk_override, mma);
+        const NemoChonkVramPlan vp = nemochonk_plan_vram(g, cfg, ctx, use_mtp, /*use_prefill_int8=*/false, vram_cap_bytes,
+                                                         dense_quant, chunk_override, mma, mxfp8_native);
         p.embed_on_host = vp.embed_on_host;
         p.tok_embd_bytes = vp.tok_embd_bytes;
 
@@ -1385,11 +1434,15 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
         const uint64_t E = uint64_t(cfg.n_expert);
         const uint64_t F_exp_max = uint64_t(std::max(1, cfg.max_ff_exp()));
         const uint64_t F_max = uint64_t(cfg.max_ff());
+        const uint64_t max_in_cols = std::max(2u * H, F_max);
 
         uint64_t scratch = (W * uint64_t(cfg.hc_mult) + 2u * C) * H * 4u + 8u * uint64_t(cfg.vocab) * 4u;
         scratch += C * std::max({F_max, uint64_t(cfg.n_head * cfg.head_dim), 2u * H}) * 4u;  // input_half + input_bf16
         scratch += std::max(C * F_max * 4u, C * K * F_exp_max * 2u);  // layer_scratch
         if (any_quant_dense) scratch += max_dq_elems * 2u;
+        if (mxfp8_native && max_fp8_w_b > 0u) {
+            scratch += nemochonk_fp8_scratch_bytes(max_fp8_w_b, max_fp8_rows, C, max_in_cols, mma);
+        }
         scratch += nemochonk_fitq2_scratch_bytes(g, cfg, C);
 
         uint64_t gdp_mixer_b = 0;
