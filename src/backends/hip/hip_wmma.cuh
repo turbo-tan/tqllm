@@ -219,10 +219,12 @@ __device__ __forceinline__ void split4_f32_to_f16_pair(float4 f, uint2 & hi, uin
     const float r3 = (isfinite(f.w) && isfinite(hf1.y)) ? clamp_f16_finite(f.w - hf1.y) : 0.0f;
     const __half2 l0 = __floats2half2_rn(r0, r1);
     const __half2 l1 = __floats2half2_rn(r2, r3);
-    hi = make_uint2(*reinterpret_cast<const uint32_t *>(&h0), *reinterpret_cast<const uint32_t *>(&h1));
-    lo = make_uint2(*reinterpret_cast<const uint32_t *>(&l0), *reinterpret_cast<const uint32_t *>(&l1));
+    hi = make_uint2(__builtin_bit_cast(uint32_t, h0), __builtin_bit_cast(uint32_t, h1));
+    lo = make_uint2(__builtin_bit_cast(uint32_t, l0), __builtin_bit_cast(uint32_t, l1));
 }
 }  // namespace detail
+
+using detail::split4_f32_to_f16_pair;
 
 // Convert a 16-byte-aligned 16-float row directly into a wave32 16x16 FP16 fragment, preserving non-finite sentinels.
 __device__ __forceinline__ F16Frag load_f16_frag_from_f32_finite(const float * row16, uint32_t lane) {
@@ -268,6 +270,8 @@ __device__ __forceinline__ uint32_t pack2_f32_to_bf16(float a, float b) {
            (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(b))) << 16);
 }
 }  // namespace detail
+
+using detail::pack2_f32_to_bf16;
 
 // Convert a 16-byte-aligned 16-float row (optionally prescaled) directly into a wave32 16x16 BF16 fragment.
 template <bool kScaled = false>

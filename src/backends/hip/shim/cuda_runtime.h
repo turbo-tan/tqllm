@@ -68,6 +68,7 @@ using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 #define cudaHostAllocMapped hipHostMallocMapped
 #define cudaHostRegisterPortable hipHostRegisterPortable
 #define cudaMemoryTypeHost hipMemoryTypeHost
+#define cudaMemcpyHostToHost hipMemcpyHostToHost
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
 #define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
