@@ -926,6 +926,7 @@ struct SplitScratchPool {
     struct Entry {
         float * ptr = nullptr;
         uint64_t last_use = 0;
+        bool captured = false;  // a graph holds this address: never evict
     };
     std::mutex mu;
     std::map<Key, Entry> bound;
@@ -944,17 +945,16 @@ struct SplitScratchPool {
             for (auto it = bound.begin(); it != bound.end(); ++it) {
                 if (it->first.dev != dev) continue;
                 ++count;
-                if (victim == bound.end() || it->second.last_use < victim->second.last_use) victim = it;
+                if (!it->second.captured &&
+                    (victim == bound.end() || it->second.last_use < victim->second.last_use)) {
+                    victim = it;
+                }
             }
             if (count < kMaxBoundPerDevice || victim == bound.end()) return;
-            const Key key = victim->first;
             float * p = victim->second.ptr;
             bound.erase(victim);
             tqllm_hip_shim::ScopedRelaxedCapture relaxed;
-            if (key.stream == hipStreamPerThread || cudaStreamSynchronize(key.stream) != cudaSuccess) {
-                (void) cudaGetLastError();
-                (void) cudaDeviceSynchronize();  // per-thread/destroyed stream: sync the device before freeing
-            }
+            (void) cudaDeviceSynchronize();  // victim stream may already be destroyed; never dereference its handle
             (void) cudaFree(p);
         }
     }
@@ -965,14 +965,15 @@ struct SplitScratchPool {
         check_hip(cudaGetDevice(&dev), "qsa_split_scratch(getDevice)");
         std::lock_guard<std::mutex> lk(mu);
         const Key key = key_of(dev, stream);
-        if (auto it = bound.find(key); it != bound.end()) {
-            it->second.last_use = ++tick;
-            fn(it->second.ptr);
-            return;
-        }
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         const bool capturing =
             cudaStreamIsCapturing(key.stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone;
+        if (auto it = bound.find(key); it != bound.end()) {
+            it->second.last_use = ++tick;
+            if (capturing) it->second.captured = true;
+            fn(it->second.ptr);
+            return;
+        }
         float * p = nullptr;
         auto rit = reserved.find(dev);
         if (rit != reserved.end() && !rit->second.empty()) {
@@ -985,7 +986,7 @@ struct SplitScratchPool {
             tqllm_hip_shim::ScopedRelaxedCapture relaxed;
             check_hip(cudaMalloc(&p, size_t(kQsaSplitPart) * sizeof(float)), "qsa_split_scratch(malloc)");
         }
-        bound.emplace(key, Entry{p, ++tick});
+        bound.emplace(key, Entry{p, ++tick, capturing});
         fn(p);
     }
 
