@@ -41,7 +41,18 @@ int main() {
             CHECK(f->value_bytes(c, 4, 256) == size_t(c) * v1, "%s: value bytes at %lld not c * row", n.c_str(), (long long)c);
         }
         CHECK(k1 % 16 == 0 && v1 % 16 == 0, "%s: rows must stay 16-byte aligned", n.c_str());
+        const size_t k_head = f->key_bytes(1, 1, 256), v_head = f->value_bytes(1, 1, 256);
+        CHECK(k_head % 4 == 0 && v_head % 4 == 0, "%s: single-head rows must stay 4-byte aligned (%zu, %zu)", n.c_str(), k_head, v_head);
+        CHECK(f->codecs().known(), "%s: codecs() must report known ids and bases", n.c_str());
     }
+    CHECK(kv_format("tcq3/tcq2")->key_bytes(1, 1, 256) == 104 && kv_format("tcq3/tcq2")->value_bytes(1, 1, 256) == 72,
+          "tcq3/tcq2: single-head rows are 104 B K and 72 B V (8-byte aligned)");
+    CHECK(kv_format("bf16")->codecs().is_bf16(), "bf16: codecs().is_bf16()");
+    CHECK(kv_format("qsa-q8")->codecs() != kv_format("q8/q8")->codecs(),
+          "qsa-q8 (raw) and q8/q8 (rotated) share 272 B rows but must have distinct codecs/bases");
+    CHECK(kv_format("qsa-q8")->codecs().k.basis == KvBasis::Raw &&
+          kv_format("q8/q8")->codecs().k.basis == KvBasis::Wht32,
+          "qsa-q8 must be Raw and q8/q8 must be Wht32");
     // the conservative default must stay on for formats not validated without the context-sized scratch
     for (const char * keep : {"bf16", "q8k-turbo3v", "t4k-turbo3v", "t4kv"})
         CHECK(kv_format(keep)->needs_context_scratch(), "%s must keep the conservative scratch", keep);

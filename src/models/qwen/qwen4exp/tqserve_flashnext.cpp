@@ -10,15 +10,10 @@
 
 namespace {
 using tqllm::flashnext::FlashNextEngine;
-// --kv wins; otherwise -ctk / -ctv (llama.cpp names) count: q8_0/q8_0 -> qsa-q8, q8_0/q4_0 -> qsa-q8q4. A pair without a
-// Flash-Next selected-position path (tq3, turbo3, ...) keeps the auto choice and says so instead of being dropped silently.
+// --kv wins; otherwise -ctk / -ctv (llama.cpp names) go through the same Flash-Next codec validation as --kv, so
+// unsupported or unknown pairs are refused instead of being dropped or falling back to BF16.
 std::string flashnext_kv_option(const tqllm::EngineOptions & o) {
-    if (!o.kv.empty() || (o.cache_k.empty() && o.cache_v.empty())) return o.kv;
-    const std::string name = tqllm::flashnext::resolve_fn_kv_name(o.kv_format().c_str());
-    bool ok = false;
-    try { ok = tqllm::kv_format(name)->selected_ok(); } catch (const std::exception &) {}
-    if (!ok) std::fprintf(stderr, "tqllm: -ctk/-ctv %s has no Flash-Next attention path; the KV format is chosen automatically\n", o.kv_format().c_str());
-    return ok ? name : std::string();
+    return tqllm::flashnext::fn_resolve_kv_option(o.kv, o.cache_k, o.cache_v, o.kv_format());
 }
 struct TpChannel final : tqllm::ByteChannel {  // the lockstep calls go over the link's host control socket
     explicit TpChannel(std::shared_ptr<tqllm::TpComm> t) : tp(std::move(t)) {}

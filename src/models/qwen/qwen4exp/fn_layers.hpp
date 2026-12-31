@@ -610,8 +610,9 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     const size_t row = size_t(kvheads) * dim;
     const int cap = carry ? kv_cap(*carry, checkpoint.rt.kv_capacity) : 0;
     const auto & kvf = attn_kv_fmt(checkpoint, sl);
-    const auto k_kind = fn_kv_kind(kvf, true), v_kind = fn_kv_kind(kvf, false);
-    const bool quant_kv = k_kind != tqllm_cuda::QsaKvKind::Bf16 || v_kind != tqllm_cuda::QsaKvKind::Bf16;
+    const auto kv_kinds = tqllm::flashnext::fn_require_kv_kinds(kvf);
+    const auto k_kind = kv_kinds.k, v_kind = kv_kinds.v;
+    const bool quant_kv = kv_kinds.quant;
     const size_t k_row_bytes = kvf.key_bytes(1, kvheads, dim), v_row_bytes = kvf.value_bytes(1, kvheads, dim);
     const int sparse_from_approx = std::max(2048, checkpoint.run.qsa_from);
     if (carry) {
@@ -931,11 +932,11 @@ inline bool attention_multi(const Checkpoint & checkpoint, const float * input_p
     const int top_k = 2048, ratio = 4, iheads = 4, idim = 128;  // attention_core's QSA shape
     const bool has_indexer = checkpoint.has_tensor(prefix + "indexer.k_proj.weight");
     const auto & kvf = sl >= 0 ? attn_kv_fmt(checkpoint, sl) : kv_fmt(&checkpoint);
-    const auto k_kind = fn_kv_kind(kvf, true), v_kind = fn_kv_kind(kvf, false);
-    const bool quant_kv = k_kind != tqllm_cuda::QsaKvKind::Bf16 || v_kind != tqllm_cuda::QsaKvKind::Bf16;
+    const auto kv_kinds = tqllm::flashnext::fn_require_kv_kinds(kvf);
+    const auto k_kind = kv_kinds.k, v_kind = kv_kinds.v;
+    const bool quant_kv = kv_kinds.quant;
     if (segs.size() < 2 || segs.size() > size_t(tqllm_cuda::AttnSeqs::kMax) || dim % 32 || dim > 256) return false;
-    if (quant_kv && (!(k_kind == tqllm_cuda::QsaKvKind::Q8 && (v_kind == tqllm_cuda::QsaKvKind::Q8 || v_kind == tqllm_cuda::QsaKvKind::Q4)) ||
-                     dim != 256 || !d_pos)) return false;
+    if (quant_kv && (dim != 256 || !d_pos)) return false;
     const size_t row = size_t(kvheads) * dim;
     const size_t k_row_bytes = kvf.key_bytes(1, kvheads, dim), v_row_bytes = kvf.value_bytes(1, kvheads, dim);
     const int sparse_from_approx = std::max(2048, checkpoint.run.qsa_from);

@@ -7,6 +7,7 @@ namespace tqllm::formats {
 namespace {
 struct KvTq3kTq2v final : KvFormat {
     const char * name() const override { return "tq3k-tq2v"; }
+    KvCodecs codecs() const override { return {{KvCodecId::Tq3, KvBasis::Wht32}, {KvCodecId::Tq2s, KvBasis::Wht32}}; }
     bool needs_context_scratch() const override { return false; }
     KvProvenance provenance() const override {
         return {"TQ3_0 K and four-level 2-bit V: 112 B K + 80 B V per 256-dim head",

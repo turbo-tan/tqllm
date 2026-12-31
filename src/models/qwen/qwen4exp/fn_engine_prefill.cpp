@@ -521,7 +521,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (P0 && S().model_) {  // quantized K/V: a prefix below the indexer budget needs its BF16 rows (kept_prefix_lacks_dense)
             const int dense_until = std::max(2048, f_.cp->run.qsa_from) + 64;
             const auto & kvf = attn_kv_fmt(*f_.cp, 0);
-            const bool quant = fn_kv_kind(kvf, true) != tqllm_cuda::QsaKvKind::Bf16 || fn_kv_kind(kvf, false) != tqllm_cuda::QsaKvKind::Bf16;
+            const bool quant = tqllm::flashnext::fn_require_kv_kinds(kvf).quant;
             bool has_dense = true;
             for (int sl = 0; sl < S().model_->state_slots(); ++sl) {
                 const auto & a = S().model_->att[size_t(sl)];

@@ -17,6 +17,7 @@ int ctv_chunk(int heads, int kvheads) { return std::clamp(48 / std::max(1, heads
 // int8 K (FP16 scale per 32) + Turbo3 V (3-bit, 128-value blocks). Fails the free-running quality gate.
 struct KvQ8Turbo3V final : KvFormat {
     const char * name() const override { return "q8k-turbo3v"; }
+    KvCodecs codecs() const override { return {{KvCodecId::PlainQ8, KvBasis::Raw}, {KvCodecId::Turbo3, KvBasis::Turbo}}; }
     KvProvenance provenance() const override {
         return {"int8 K (fp16 scale per 32) + Turbo3 V (3-bit, 128-value blocks); fails the free-running quality gate", "TQLLM",
                 "TurboQuant+ record layouts (TheTom/turboquant_plus, Apache-2.0)", "Apache-2.0", "see NOTICE"};
@@ -49,6 +50,7 @@ struct KvQ8Turbo3V final : KvFormat {
 // Turbo4 K + Turbo3 V.
 struct KvT4kTurbo3V final : KvFormat {
     const char * name() const override { return "t4k-turbo3v"; }
+    KvCodecs codecs() const override { return {{KvCodecId::Turbo4, KvBasis::Turbo}, {KvCodecId::Turbo3, KvBasis::Turbo}}; }
     KvProvenance provenance() const override {
         return {"Turbo4 K + Turbo3 V (the 16 GB turbo3-V setting)", "TQLLM",
                 "TurboQuant+ record layouts (TheTom/turboquant_plus, Apache-2.0)", "Apache-2.0", "see NOTICE"};
@@ -80,6 +82,7 @@ struct KvT4kTurbo3V final : KvFormat {
 // Turbo4 K + Turbo4 V.
 struct KvT4kv final : KvFormat {
     const char * name() const override { return "t4kv"; }
+    KvCodecs codecs() const override { return {{KvCodecId::Turbo4, KvBasis::Turbo}, {KvCodecId::Turbo4, KvBasis::Turbo}}; }
     KvProvenance provenance() const override {
         return {"Turbo4 K + Turbo4 V (4-bit K and V)", "TQLLM",
                 "TurboQuant+ record layouts (TheTom/turboquant_plus, Apache-2.0)", "Apache-2.0", "see NOTICE"};

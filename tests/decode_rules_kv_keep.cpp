@@ -1,6 +1,7 @@
 // Memory-plan kv_host_keep and sampled-head decode rules (linked into test-decode-rules).
 #include "models/qwen/qwen4exp/reply_step.hpp"
 #include "models/qwen/qwen4exp/decode_rules.hpp"
+#include "models/qwen/qwen4exp/fn_kv_rules.hpp"
 #include "models/qwen/qwen4exp/memory_plan.hpp"
 #include "models/qwen/qwen4exp/prefill_plan.hpp"
 #include <cstdio>
@@ -352,6 +353,47 @@ int test_decode_rules_kv_keep() {
               fit_max_slots(ck_hi, free_per_rank, false, false, 256, 12000 * kMiB) == -1,
               "BF16 --split layer explicit slots=256 retains candidate when fit_max_slots passes (cand=" +
               std::to_string(cand) + ", kept=" + std::to_string(kept) + ", capped_hi=" + std::to_string(capped_hi) + ")");
+    }
+
+    {
+        using tqllm::KvBasis;
+        using tqllm::KvCodecId;
+        using tqllm::KvCodecs;
+        const KvCodecs bf16{{KvCodecId::Bf16, KvBasis::Raw}, {KvCodecId::Bf16, KvBasis::Raw}};
+        const KvCodecs raw_q8{{KvCodecId::RawQ8, KvBasis::Raw}, {KvCodecId::RawQ8, KvBasis::Raw}};
+        const KvCodecs raw_q8q4{{KvCodecId::RawQ8, KvBasis::Raw}, {KvCodecId::RawQ4, KvBasis::Raw}};
+        const KvCodecs rot_q8{{KvCodecId::RotQ8, KvBasis::Wht32}, {KvCodecId::RotQ8, KvBasis::Wht32}};
+        const KvCodecs raw_q4{{KvCodecId::RawQ4, KvBasis::Raw}, {KvCodecId::RawQ4, KvBasis::Raw}};
+        const KvCodecs tq3{{KvCodecId::Tq3, KvBasis::Wht32}, {KvCodecId::Tq3, KvBasis::Wht32}};
+        const KvCodecs unknown{};
+        check(fn_kv_codecs_supported(bf16) && fn_kv_codecs_supported(raw_q8) && fn_kv_codecs_supported(raw_q8q4),
+              "fn_kv_rules: bf16, raw q8/q8, and raw q8/q4 are supported");
+        check(!fn_kv_codecs_supported(rot_q8) && !fn_kv_codecs_supported(raw_q4) &&
+              !fn_kv_codecs_supported(tq3) && !fn_kv_codecs_supported(unknown),
+              "fn_kv_rules: rotated q8, raw q4, tq3, and unknown codecs are refused");
+        check(fn_kv_mongrel_ok(bf16) && !fn_kv_mongrel_ok(raw_q8) && !fn_kv_mongrel_ok(raw_q8q4) &&
+              !fn_kv_mongrel_ok(rot_q8) && !fn_kv_mongrel_ok(unknown),
+              "fn_kv_rules: MongrelKV accepts BF16 only");
+        check(fn_kv_state_io_ok(bf16) && fn_kv_state_io_ok(raw_q8) && fn_kv_state_io_ok(raw_q8q4) &&
+              !fn_kv_state_io_ok(rot_q8) && !fn_kv_state_io_ok(tq3) && !fn_kv_state_io_ok(unknown),
+              "fn_kv_rules: state IO matches supported codecs");
+        check(fn_kv_reject_reason("bf16", true, bf16).empty() &&
+              fn_kv_reject_reason("qsa-q8", true, raw_q8).empty() &&
+              fn_kv_reject_reason("qsa-q8q4", true, raw_q8q4).empty(),
+              "fn_kv_rules: supported formats return empty reject reason");
+        check(fn_kv_reject_reason("toy-nosel", false, bf16).find("toy-nosel") != std::string::npos &&
+              fn_kv_reject_reason("toy-small", true, unknown).find("toy-small") != std::string::npos &&
+              fn_kv_reject_reason("toy-rot-q8", true, rot_q8).find("rot-q8/wht32") != std::string::npos,
+              "fn_kv_rules: reject reason names the format and codec/basis");
+        check(fn_kv_state_layout_tag("bf16", bf16) == "bf16" &&
+              fn_kv_state_layout_tag("qsa-q8", raw_q8) == "qsa-q8:raw-q8/raw+raw-q8/raw" &&
+              fn_kv_state_layout_tag("qsa-q8q4", raw_q8q4) == "qsa-q8q4:raw-q8/raw+raw-q4/raw" &&
+              fn_kv_state_layout_tag("q8/q8", rot_q8) != fn_kv_state_layout_tag("qsa-q8", raw_q8),
+              "fn_kv_rules: state layout tags keep bf16 compatible and distinguish raw vs rotated");
+        check(fn_kv_option_name("", "", "", "bf16").empty() &&
+              fn_kv_option_name("tq3", "q8_0", "q8_0", "q8/q8") == "tq3" &&
+              fn_kv_option_name("", "q8_0", "q4_0", "q8/q4") == "q8/q4",
+              "fn_kv_rules: option name selection gives --kv priority and passes -ctk/-ctv through");
     }
 
     return failures;
