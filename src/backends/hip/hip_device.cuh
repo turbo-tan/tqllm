@@ -23,6 +23,13 @@ inline void check_launch(const char * what) {
     if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
 }
 
+inline void check_hip(cudaError_t e, const char * what, int line = __builtin_LINE()) {
+    if (e != cudaSuccess) {
+        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e) +
+                                 " (line " + std::to_string(line) + ")");
+    }
+}
+
 constexpr uint32_t kWave32Mask = 0xffffffffu;
 
 // Wave32 warp-shuffle & vote primitives on RDNA3/RDNA4 (gfx11xx / gfx12xx).
@@ -41,6 +48,32 @@ __device__ __forceinline__ T shfl_xor(uint32_t mask, T val, int lane_mask, int w
 template <class T>
 __device__ __forceinline__ T shfl_down(uint32_t mask, T val, unsigned int delta, int width = 32) {
     return ::__shfl_down_sync(mask, val, delta, width);
+}
+
+template <class T>
+__device__ __forceinline__ T shfl_up(uint32_t mask, T val, unsigned int delta, int width = 32) {
+    return ::__shfl_up_sync(mask, val, delta, width);
+}
+
+// Wave32 block reductions for 128-thread (4-wave) blocks using 16 B of static LDS.
+__device__ __forceinline__ float block128_max(float v, float (&wbuf)[4], int warp, int lane) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, shfl_xor(kWave32Mask, v, o));
+    if (lane == 0) wbuf[warp] = v;
+    __syncthreads();
+    const float m = fmaxf(fmaxf(wbuf[0], wbuf[1]), fmaxf(wbuf[2], wbuf[3]));
+    __syncthreads();
+    return m;
+}
+
+__device__ __forceinline__ float block128_sum(float v, float (&wbuf)[4], int warp, int lane) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += shfl_xor(kWave32Mask, v, o);
+    if (lane == 0) wbuf[warp] = v;
+    __syncthreads();
+    const float s = (wbuf[0] + wbuf[1]) + (wbuf[2] + wbuf[3]);
+    __syncthreads();
+    return s;
 }
 
 __device__ __forceinline__ uint32_t ballot(uint32_t mask, int pred) {
