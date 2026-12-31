@@ -1116,6 +1116,8 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
         const uint32_t n_tokens = static_cast<uint32_t>(tokens.size());
         uint16_t common_n_kv_heads = 0;
         std::vector<uint32_t> selected_layers;
+        std::vector<uint16_t> selected_ids;
+        std::vector<uint8_t> selected_is_global;
         for (uint32_t il = 0; il < hp_.n_layer; ++il) {
             const auto & L = layers_[il];
             if (!L.has_kv) continue;
@@ -1129,8 +1131,15 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
                 return "mongrel_kv_invalid: non-uniform n_kv_heads across exported layers";
             }
             selected_layers.push_back(il);
+            selected_ids.push_back(static_cast<uint16_t>(il));
+            selected_is_global.push_back(L.is_swa ? 0u : 1u);
         }
         if (selected_layers.empty()) return "mongrel_kv_invalid: no matching KV layers to export";
+        const auto scope_id_opt = select_mkkv_export_scope(selected_ids, selected_is_global);
+        if (!scope_id_opt.has_value()) {
+            return "mongrel_kv_invalid: unsupported export layer scope for this Gemma 4 geometry "
+                   "(use scope=global_only for 30L/60L/E2B/non-Bolt checkpoints)";
+        }
 
         run_chunks(tokens.data(), static_cast<int>(n_tokens), 0u, false);
         ck(cudaStreamSynchronize(stream_));
@@ -1167,9 +1176,8 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
             }
             export_layers.push_back(std::move(el));
         }
-        const uint8_t scope_id = opts.global_only ? 4u : 0u;
         const auto enc_err = encode_mkkv_page(
-            scope_id, /*version2_mixed=*/false, opts.quant, n_tokens, common_n_kv_heads,
+            *scope_id_opt, /*version2_mixed=*/false, opts.quant, n_tokens, common_n_kv_heads,
             export_layers, /*strict_bolt_geometry=*/false, out_bytes);
         if (!enc_err.ok()) return enc_err.code + ": " + enc_err.message;
         return {};

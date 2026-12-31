@@ -1451,19 +1451,29 @@ mk_status_t mkkv_parse_headers(
     const uint16_t flags = read_u16_le(data + 18u);
 
     if (flags != 0u) return MK_ERR_BAD_FLAGS;
-    if (scope_byte > static_cast<uint8_t>(MK_SCOPE_TOP_11_23)) return MK_ERR_BAD_HEADER;
+    if (scope_byte > static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL)) return MK_ERR_BAD_HEADER;
 
     const auto scope = static_cast<mk_mkkv_scope_t>(scope_byte);
+    const bool is_generic = (scope == MK_SCOPE_GENERIC_GLOBAL);
     const uint16_t * exp_layers = nullptr;
     size_t exp_count = 0u;
-    mk_status_t st = mk_mkkv_scope_layers(scope, &exp_layers, &exp_count);
-    if (st != MK_OK) return st;
-
-    if (n_tokens == 0u || n_kv_heads == 0u || static_cast<size_t>(n_layers) != exp_count) {
-        return MK_ERR_BAD_HEADER;
-    }
-    if (strict_bolt_geometry && n_kv_heads != MK_BOLT_N_KV_HEADS) {
-        return MK_ERR_BAD_HEADER;
+    mk_status_t st = MK_OK;
+    if (is_generic) {
+        if (strict_bolt_geometry) return MK_ERR_BAD_HEADER;
+        if (n_tokens == 0u || n_kv_heads == 0u ||
+            n_layers == 0u || static_cast<size_t>(n_layers) > MK_MKKV_MAX_GENERIC_LAYERS) {
+            return MK_ERR_BAD_HEADER;
+        }
+        exp_count = static_cast<size_t>(n_layers);
+    } else {
+        st = mk_mkkv_scope_layers(scope, &exp_layers, &exp_count);
+        if (st != MK_OK) return st;
+        if (n_tokens == 0u || n_kv_heads == 0u || static_cast<size_t>(n_layers) != exp_count) {
+            return MK_ERR_BAD_HEADER;
+        }
+        if (strict_bolt_geometry && n_kv_heads != MK_BOLT_N_KV_HEADS) {
+            return MK_ERR_BAD_HEADER;
+        }
     }
 
     mk_mkkv_quant_t page_quant = MK_MKKV_QUANT_BF16;
@@ -1490,6 +1500,7 @@ mk_status_t mkkv_parse_headers(
                                   ? MK_MKKV_V1_LAYER_DESC_BYTES
                                   : MK_MKKV_V2_LAYER_DESC_BYTES;
 
+    uint16_t prev_lid = 0u;
     for (size_t i = 0; i < exp_count; ++i) {
         size_t desc_end = 0u;
         if (!add_size(pos, desc_bytes, desc_end) || desc_end > len) return MK_ERR_TRUNCATED;
@@ -1498,7 +1509,12 @@ mk_status_t mkkv_parse_headers(
 
         const uint16_t lid = read_u16_le(d + 0u);
         const uint16_t head_dim = read_u16_le(d + 2u);
-        if (lid != exp_layers[i]) return MK_ERR_BAD_HEADER;
+        if (is_generic) {
+            if (i > 0u && lid <= prev_lid) return MK_ERR_BAD_HEADER;
+            prev_lid = lid;
+        } else if (lid != exp_layers[i]) {
+            return MK_ERR_BAD_HEADER;
+        }
 
         uint8_t is_global = 0u;
         mk_mkkv_quant_t lq = page_quant;
@@ -1516,14 +1532,14 @@ mk_status_t mkkv_parse_headers(
             if (st != MK_OK) return st;
             if (static_cast<uint16_t>(d[5u]) != mkkv_quant_group_size(lq)) return MK_ERR_BAD_HEADER;
             if (d[6u] != 0u || d[7u] != 0u) return MK_ERR_BAD_FLAGS;
-            is_global = static_cast<uint8_t>(mk_mkkv_is_global_layer(lid));
+            is_global = is_generic ? 1u : static_cast<uint8_t>(mk_mkkv_is_global_layer(lid));
             k_len = read_u32_le(d + 8u);
             v_len = read_u32_le(d + 12u);
             ks_len = read_u32_le(d + 16u);
             vs_len = read_u32_le(d + 20u);
         }
 
-        if (static_cast<int>(is_global) != mk_mkkv_is_global_layer(lid)) return MK_ERR_BAD_HEADER;
+        if (static_cast<int>(is_global) != (is_generic ? 1 : mk_mkkv_is_global_layer(lid))) return MK_ERR_BAD_HEADER;
         if (strict_bolt_geometry) {
             const uint16_t exp_hd = is_global ? MK_BOLT_GLOBAL_HEAD_DIM : MK_BOLT_LOCAL_HEAD_DIM;
             if (head_dim != exp_hd) return MK_ERR_BAD_HEADER;

@@ -16,3 +16,4 @@ extern int g_failures;
     } while (0)
 
 void test_fast_load_parity_and_rejection();
+int test_mongrelkv_generic_global_gemma4();
