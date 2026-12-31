@@ -88,6 +88,9 @@ std::shared_ptr<char> alloc_host_part(size_t bytes) {
 
 std::string FlashNextEngine::state_layout(int p) const {
     const auto & cp = *f_.cp; const auto & c = cp.config;
+    const auto & kvf = kv_fmt(&cp);
+    if (const std::string err = fn_state_io_kv_error(kvf); !err.empty())
+        throw std::runtime_error("conversation state layout: " + err);
     std::string model;
     auto file = [&](const std::string & path) {
         std::error_code ec; const auto n = std::filesystem::file_size(path, ec);
@@ -103,7 +106,7 @@ std::string FlashNextEngine::state_layout(int p) const {
            "|gdn_state=" + std::string(cp.run.gdn_state_f16 ? "f16[" : "f32[") + std::to_string(cp.value_heads) + "][" + std::to_string(cp.state_dim) + "][" + std::to_string(cp.state_dim) + "]" +
            "|gdn_conv=f32[" + std::to_string(cp.conv_kernel - 1) + "][" + std::to_string(channels) + "]" +
            "|ple=f32[" + std::to_string(hist) + "][" + std::to_string(c.hidden * c.hc) + "]" +
-           "|kv=bf16[" + std::to_string(p) + "][" + std::to_string(cp.attention_kvheads) + "][" + std::to_string(cp.attention_dim) + "]" +
+           "|kv=" + tqllm::flashnext::fn_kv_state_layout_tag(kvf.name(), kvf.codecs()) + "[" + std::to_string(p) + "][" + std::to_string(cp.attention_kvheads) + "][" + std::to_string(cp.attention_dim) + "]" +
            "|qsa=f32[cells " + std::to_string(p) + "][" + std::to_string(kQsaDim) + "]/" + std::to_string(kQsaRatio) +
            "|history=i32[" + std::to_string(p) + "]";
 }
@@ -119,6 +122,7 @@ size_t FlashNextEngine::export_bytes(const SlotState & s) const {
     if (!image_snapshot_matches(s.imgs_, s.imgs_, uint32_t(s.snap_))) return 0;
     const auto & cp = *f_.cp; const DecodeModel & m = *s.model_; const int p = s.snap_, L = cp.config.layers;
     const auto & kvf = kv_fmt(&cp);
+    if (!fn_state_io_kv_error(kvf).empty()) return 0;
     const size_t row_bf16 = size_t(cp.attention_kvheads) * cp.attention_dim * sizeof(__nv_bfloat16);
     const size_t row_k = kvf.key_bytes(1, cp.attention_kvheads, cp.attention_dim);
     const size_t row_v = kvf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
@@ -148,6 +152,10 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s, bool cons
     if (!image_snapshot_matches(s.imgs_, s.imgs_, uint32_t(s.snap_))) return nullptr;
     const auto & cp = *f_.cp; DecodeModel & m = *s.model_; const int p = s.snap_, L = cp.config.layers;
     const auto & kvf = kv_fmt(&cp);
+    if (const std::string err = fn_state_io_kv_error(kvf); !err.empty()) {
+        std::fprintf(stderr, "tqllm: conversation state export refused: %s\n", err.c_str());
+        return nullptr;
+    }
     const size_t row_bf16 = size_t(cp.attention_kvheads) * cp.attention_dim * sizeof(__nv_bfloat16);
     const size_t row_k = kvf.key_bytes(1, cp.attention_kvheads, cp.attention_dim);
     const size_t row_v = kvf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
@@ -354,6 +362,8 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
     const int p = int(b.meta.positions);
     if (p <= 0 || b.meta.tokens.size() != size_t(p) + 1) return "conversation state import: tokens: got " + std::to_string(b.meta.tokens.size()) + ", want " + std::to_string(p + 1);
     if (p + 1 > int(slot_context())) return "conversation state import: positions: got " + std::to_string(p) + ", the slot holds " + std::to_string(slot_context());
+    if (!f_.cp) return "conversation state import: engine not initialized";
+    if (const std::string err = fn_state_io_kv_error(kv_fmt(f_.cp.get())); !err.empty()) return "conversation state import: " + err;
     if (const auto why = layout_mismatch(b.meta.layout, state_layout(p)); !why.empty()) return "conversation state import: " + why;
     auto & cp = *f_.cp; const auto & c = cp.config; const int L = c.layers;
     if (b.parts.size() != size_t(6 * L + 4)) return "conversation state import: parts: got " + std::to_string(b.parts.size()) + ", want " + std::to_string(6 * L + 4);
@@ -505,8 +515,7 @@ tqllm::MongrelKvCapabilities FlashNextEngine::mongrel_kv_capabilities() const {
     }
     const auto & cp = *f_.cp;
     const auto & kvf = kv_fmt(&cp);
-    if (fn_kv_kind(kvf, true) != tqllm_cuda::QsaKvKind::Bf16 ||
-        fn_kv_kind(kvf, false) != tqllm_cuda::QsaKvKind::Bf16) {
+    if (!fn_mongrel_kv_error(kvf).empty()) {
         return caps;
     }
     caps.supports_mongrel_kv = true;
@@ -550,9 +559,8 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
     auto & cp = *f_.cp;
     const auto & c = cp.config;
     const auto & kvf = kv_fmt(&cp);
-    if (fn_kv_kind(kvf, true) != tqllm_cuda::QsaKvKind::Bf16 ||
-        fn_kv_kind(kvf, false) != tqllm_cuda::QsaKvKind::Bf16) {
-        return "mongrel_kv_unsupported_architecture: Qwen4 Flash-Next MHSP injection requires BF16 KV cache";
+    if (const std::string err = fn_mongrel_kv_error(kvf); !err.empty()) {
+        return err;
     }
 
     // Phase 1: dynamically build target contract from loaded checkpoint and stage on host (zero GPU mutation on error).
@@ -994,6 +1002,8 @@ std::string FlashNextEngine::adopt_state(StateBlob blob) {
     if (!park_) { park_init(); if (!park_) return "conversation state adopt: the prompt park is off (--prompt-park 0)"; }
     const int p = int(blob.meta.positions);
     if (p <= 0 || blob.meta.tokens.size() != size_t(p) + 1) return "conversation state adopt: tokens do not match the positions";
+    if (!f_.cp) return "conversation state adopt: engine not initialized";
+    if (const std::string err = fn_state_io_kv_error(kv_fmt(f_.cp.get())); !err.empty()) return "conversation state adopt: " + err;
     if (const auto why = layout_mismatch(blob.meta.layout, state_layout(p)); !why.empty()) return "conversation state adopt: " + why;
     blob.meta.conv = ++conv_clock_;  // conversation ids are per box: the owner's id stays with the owner (its ack names it)
     park_->set_byte_budget(std::max<size_t>(park_budget(), 1));  // a fetched state counts against the same budget

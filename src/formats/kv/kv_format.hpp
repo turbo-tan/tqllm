@@ -5,6 +5,8 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include "kv_codecs.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -93,6 +95,8 @@ struct KvFormat {
     // that attend sparsely.
     virtual bool selected_ok() const { return false; }
     virtual void attend_selected(const KvSelected &) const;
+    // K and V codec ids with their transform basis. Unknown (default) is refused by engines that inspect row layouts.
+    virtual KvCodecs codecs() const { return {}; }
 };
 
 const KvFormat * kv_format(const std::string & name);  // throws on unknown names

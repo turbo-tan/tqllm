@@ -8,6 +8,7 @@ namespace {
 // llama.cpp-tq3 TQ3_0 K + V (8 x 32-value blocks per 256-dim row, fp16 RMS each; 112 B per head per token).
 struct KvTq3 final : KvFormat {
     const char * name() const override { return "tq3"; }
+    KvCodecs codecs() const override { return {{KvCodecId::Tq3, KvBasis::Wht32}, {KvCodecId::Tq3, KvBasis::Wht32}}; }
     bool needs_context_scratch() const override { return false; }  // attention_tq3kv uses only the multi-query partials
     KvProvenance provenance() const override {
         return {"TQ3_0 K and V: 8 x 32-value blocks per 256-dim row, fp16 RMS each, 3-bit rotated codebook (112 B per head per token)",

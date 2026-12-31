@@ -869,12 +869,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         const std::string kvn = !options.kv.empty() ? options.kv : tqllm::env_string("TQFN_KV");
         const bool kv_host_is_forced = tqllm::flashnext::kv_host_forced(tqllm::env_string("TQFN_KV_HOST").c_str());
         if (!kvn.empty()) {
-            const std::string resolved = tqllm::flashnext::resolve_fn_kv_name(kvn.c_str());
-            const auto * kf = tqllm::kv_format(resolved);
-            if (!kf->selected_ok())
-                throw std::runtime_error("Flash-Next: KV format " + kvn + " has no selected-position attention");
+            const auto * kf = tqllm::flashnext::fn_resolve_kv_format(kvn);
             rt.kv_fmt = kf;
-            if (!run.small_card && context <= 262144 && std::string(kf->name()) != "bf16" && !kv_host_is_forced) rt.kv_host_mode = 0;
+            if (!run.small_card && context <= 262144 && !kf->codecs().is_bf16() && !kv_host_is_forced) rt.kv_host_mode = 0;
         } else if (!run.unified_memory && !options.exact_strict && slots_.size() == 1 && context > 49152 && f.slots_auto && f.packed.layers) {
             size_t banks_full = 0;
             for (int l = 0; l < c.layers; ++l)
@@ -927,7 +924,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         m.kv_heads = checkpoint.attention_kvheads; m.head_dim = checkpoint.attention_dim; m.index_dim = c.index_dim;
         m.experts = c.experts; m.topk = c.topk;
         const auto & kf = kv_fmt(&checkpoint);
-        if (std::string(kf.name()) != "bf16")
+        if (!kf.codecs().is_bf16())
             m.kv_pos_bytes = kf.key_bytes(1, m.kv_heads, m.head_dim) + kf.value_bytes(1, m.kv_heads, m.head_dim);
         return m;
     };

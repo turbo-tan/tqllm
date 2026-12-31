@@ -1,6 +1,7 @@
 #pragma once
 // Flash-Next per-sequence state: GDN recurrent state, attention K/V buffers and QSA indexer keys.
 #include "fn_checkpoint.hpp"
+#include "fn_kv_format.hpp"
 #include "core/pinned_host.hpp"
 #include "decode_rules.hpp"
 #include "memory_plan.hpp"
@@ -269,10 +270,7 @@ inline bool kv_host_enabled(const Checkpoint * cp) {
 inline const tqllm::KvFormat & kv_fmt(const Checkpoint * cp = nullptr) {
     if (cp && cp->rt.kv_fmt) return *cp->rt.kv_fmt;
     static const tqllm::KvFormat * f = [] {
-        const std::string resolved = tqllm::flashnext::resolve_fn_kv_name(tqllm::env_string("TQFN_KV").c_str());
-        const tqllm::KvFormat * x = tqllm::kv_format(resolved);
-        if (!x->selected_ok()) throw std::runtime_error(std::string("Flash-Next: KV format ") + x->name() + " has no selected-position attention");
-        return x;
+        return tqllm::flashnext::fn_resolve_kv_format(tqllm::env_string("TQFN_KV"));
     }();
     return *f;
 }
@@ -295,12 +293,6 @@ inline int Checkpoint::count_attention_slots(bool here) const {
 inline const tqllm::KvFormat & attn_kv_fmt(const Checkpoint & cp, int layer) {
     static const tqllm::KvFormat * bf16 = tqllm::kv_format("bf16");
     return layer >= cp.trunk_state_slots() ? *bf16 : kv_fmt(&cp);
-}
-inline tqllm_cuda::QsaKvKind fn_kv_kind(const tqllm::KvFormat & f, bool is_key) {
-    const char * n = f.name();
-    if (std::string(n) == "qsa-q8") return tqllm_cuda::QsaKvKind::Q8;
-    if (std::string(n) == "qsa-q8q4") return is_key ? tqllm_cuda::QsaKvKind::Q8 : tqllm_cuda::QsaKvKind::Q4;
-    return tqllm_cuda::QsaKvKind::Bf16;
 }
 inline int fn_kv_host_keep(const Checkpoint & cp) {
     const auto & kf = kv_fmt(&cp);
