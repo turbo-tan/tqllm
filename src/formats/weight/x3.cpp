@@ -543,8 +543,8 @@ struct X3Format final : WeightFormat {
         }
 
         // dense matrices take the int8 prefill path: their row scales at load, as before (built on the first prefill they
-        // cost the first request 27 %); expert banks never take it and skip them
-        if (!d->bank) ensure_scales(*d, stream);
+        // cost the first request 27 %); expert banks and a head stored with extra rows never take it and skip them
+        if (!d->bank && !d->padded()) ensure_scales(*d, stream);
         Mat m;
         m.p = reinterpret_cast<const char*>(d->parts.front().trellis);  // first part's base (informational)
         m.type = GGML_X3;

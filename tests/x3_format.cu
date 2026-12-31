@@ -7,6 +7,7 @@
 // (the engine's matvec_f32) returns exactly those bf16 values widened, at the codec seam and through the registry.
 // No llama-paw needed here (that bit-match lives in the porting notes).
 #include "int8_gemm.cuh"
+#include "debug.hpp"
 #include "device_caps.hpp"
 #include "window.hpp"
 #include "x3.cuh"
@@ -584,7 +585,10 @@ void format_matvec_f32() {
             const std::vector<__nv_bfloat16> y = down(d_y, size_t(n) * rows);
             const std::vector<float> yf = down(d_yf, size_t(n) * rows);
             bool eq = true;
-            for (size_t i = 0; i < y.size() && eq; ++i) eq = yf[i] == __bfloat162float(y[i]);
+            // the window kernel stores the BF16 value as FP32; the x3v path keeps the FP32 sum the BF16 one is rounded from
+            const bool rounded = !tqllm::debug_on("x3v");
+            for (size_t i = 0; i < y.size() && eq; ++i)
+                eq = rounded ? yf[i] == __bfloat162float(y[i]) : __bfloat162float(__float2bfloat16(yf[i])) == __bfloat162float(y[i]);
             check(eq, "x3 matvec_f32 == f32(matvec) bit for bit, n=" + std::to_string(n));
         }
         cudaFree(d_x); cudaFree(d_y); cudaFree(d_yf);
