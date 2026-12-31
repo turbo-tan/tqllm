@@ -489,11 +489,44 @@ static int rank_main(int rank, int port) {
                 cudaGraphExecDestroy(ge_red);
                 cudaGraphDestroy(gr_red);
                 cudaFree(d1); cudaFree(d2); cudaFree(d3);
+                tp_red.mark_clean_stop();
+            }
+            // Clean-stop barrier: rank 0 sends its final message, marks clean stop, and exits scope immediately;
+            // rank 1 sleeps past the watchdog poll interval before receiving, so ~HostTransport() must wait for rank 1.
+            {
+                const int p_clean = open_pair_port(port + 2);
+                const size_t n_clean = 1024;
+                float * dc = nullptr;
+                cudaMalloc(&dc, n_clean * sizeof(float));
+                {
+                    TpComm tp_clean(rank, 2, "127.0.0.1", p_clean);
+                    if (rank == 0) {
+                        up(dc, pattern(n_clean, 70));
+                        tp_clean.send(dc, n_clean * sizeof(float), 1, s);
+                        cudaStreamSynchronize(s);
+                        tp_clean.mark_clean_stop();
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+                        bool ok = true;
+                        std::vector<float> got(n_clean);
+                        try {
+                            tp_clean.recv(dc, n_clean * sizeof(float), 0, s);
+                            cudaStreamSynchronize(s);
+                            cudaMemcpy(got.data(), dc, n_clean * sizeof(float), cudaMemcpyDeviceToHost);
+                        } catch (const std::exception &) {
+                            ok = false;
+                        }
+                        check(ok && tp_clean.alive() && same(got, pattern(n_clean, 70), "clean-stop staggered recv"),
+                              "clean-stop HostTransport holds link open for lagging peer");
+                        tp_clean.mark_clean_stop();
+                    }
+                }
+                cudaFree(dc);
             }
             // Case A: peer queued grouped recv (both slices) before rank 0 triggers partial-submission abort;
             // rank 0 keeps tp2 alive until rank 1 acknowledges observing !tp2.alive() over the independent tp channel.
             {
-                const int p2 = open_pair_port(port + 2);
+                const int p2 = open_pair_port(port + 3);
                 TpComm tp2(rank, 2, "127.0.0.1", p2);
                 int sync_byte = 1;
                 if (rank == 0) {
@@ -525,7 +558,7 @@ static int rank_main(int rank, int port) {
             // Case B: peer receives the committed prefix and then blocks in ctl_recv(); rank 0 holds tp3 alive
             // until rank 1 confirms ctl_recv() threw, so normal ~CtlStar() destruction cannot mask a missing shutdown.
             {
-                const int p3 = open_pair_port(port + 3);
+                const int p3 = open_pair_port(port + 4);
                 TpComm tp3(rank, 2, "127.0.0.1", p3);
                 int sync_byte = 1;
                 if (rank == 0) {
