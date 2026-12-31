@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-from tqllm import cli  # noqa: E402
+from tqllm import cli, settings  # noqa: E402
 
 
 class Cli(unittest.TestCase):
@@ -373,7 +373,7 @@ class Cli(unittest.TestCase):
     def test_linux_model_flag_ignores_a_broken_settings_file(self):
         # --model wins: settings.yaml is not read at all, so a file it names that is gone cannot stop the start
         (cli.models_dir()).mkdir(parents=True, exist_ok=True)
-        (cli.models_dir() / "settings.yaml").write_text("model: /does/not/exist.gguf\n")
+        settings.path().write_text("model: /does/not/exist.gguf\n")
         c = cli.linux_command(["--model", "/models/x.gguf"], vram=24, download=self.fake)
         self.assertEqual(self.asked, [])
         self.assertEqual(c[c.index("--model") + 1], "/models/x.gguf")
@@ -486,6 +486,20 @@ class Cli(unittest.TestCase):
     def test_tq_l_qsa_preferred_once_published(self):
         cli.serve_args([], ram=48, download=self.fake, exists=lambda r, f: True)
         self.assertEqual(self.asked[0], (cli.TQ_REPO, cli.TQ_L_QSA))
+
+    def test_mac_own_drafter_is_the_only_one(self):
+        for args in (["-md", "/mine.gguf"], ["--model-draft", "/mine.gguf"],
+                    ["--model", "/m/Qwen3.8-27B-X.gguf", "-md", "/mine.gguf"]):
+            got = []
+            a = cli.serve_args(list(args), ram=48, download=got.extend, exists=lambda r, f: True)
+            self.assertEqual(sum(x in ("-md", "--model-draft") for x in a), 1, args)
+            self.assertIn("/mine.gguf", a, args)
+            self.assertNotIn(cli.DRAFTER, [f for _, f in got], args)
+
+    def test_mac_model_option_does_not_read_a_broken_settings_file(self):
+        settings.path().write_text("model: [\n")
+        a = cli.serve_args(["--model", "/x.gguf"], ram=48, download=lambda f: None, exists=lambda r, f: True)
+        self.assertEqual(a[a.index("--context") + 1], "65536")
 
     def test_downloaded_file_wins_without_network(self):
         d = cli.models_dir(); d.mkdir(parents=True, exist_ok=True); (d / cli.TQ_L).write_bytes(b"x")
