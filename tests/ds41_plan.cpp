@@ -1699,6 +1699,125 @@ void test_coexec_partitioners() {
             check(p_zero_on.readers == 1 && p_zero_on.per_proj_parts == 1 && p_zero_on.n_parts == 3,
                   "host_tier_part_plan: non-positive hw_conc/local_ranks clamp safely to 1 reader (direct_io)");
         }
+
+        // 14) Empty-slot synchronous promotion pacing (ds41_plan_empty_sync_cap).
+        {
+            using tqllm::ds41_plan_empty_sync_cap;
+            const size_t slot_b = 12u * 1000u * 1000u;
+            std::vector<int> burst;
+            for (int e = 0; e < 24; ++e) burst.push_back(e);
+            const auto all_ram = [](int) { return true; };
+            const auto no_ram = [](int) { return false; };
+            const int cap_x4 = ds41_plan_empty_sync_cap(burst, all_ram, true, slot_b, 16, 6.6, 0.0, nullptr, 55.0, true);
+            const int cap_x8 = ds41_plan_empty_sync_cap(burst, all_ram, true, slot_b, 16, 13.4, 0.0, nullptr, 55.0, true);
+            check(cap_x4 > 0 && cap_x4 < cap_x8 && cap_x8 < 24,
+                  "empty_sync_cap: scales with PCIe link speed and caps cold burst below full miss set");
+            const int cap_none_ram = ds41_plan_empty_sync_cap(burst, no_ram, true, slot_b, 16, 13.4, 0.0, nullptr, 55.0, false);
+            check(cap_none_ram == 0, "empty_sync_cap: zero promotable RAM misses returns 0 even when !allow_zero");
+            const int cap_1_x4_zero = ds41_plan_empty_sync_cap({7}, all_ram, true, slot_b, 16, 6.6, 0.0, nullptr, 55.0, true);
+            const int cap_1_x4_floor = ds41_plan_empty_sync_cap({7}, all_ram, true, slot_b, 16, 6.6, 0.0, nullptr, 55.0, false);
+            check(cap_1_x4_zero == 0 && cap_1_x4_floor == 1,
+                  "empty_sync_cap: single miss on x4 defers to async when allow_zero, floors to 1 when !allow_zero");
+            // Repeated miss IDs (multi-token reuse) raise GPU promotion preference above single-token misses on x4.
+            const int cap_single_pair = ds41_plan_empty_sync_cap({3, 5}, all_ram, true, slot_b, 16, 6.6, 0.0, nullptr, 55.0, true);
+            const std::vector<int> dup_ram = {3, 3, 3, 3, 3, 3, 5, 5, 5, 5, 5, 5};
+            const int cap_dup = ds41_plan_empty_sync_cap(dup_ram, all_ram, true, slot_b, 16, 6.6, 0.0, nullptr, 55.0, true);
+            check(cap_single_pair == 0 && cap_dup == 1,
+                  "empty_sync_cap: repeated multi-token miss IDs promote synchronously on x4 where single-token pair stays async");
+            // Mixed RAM + disk misses: 3 four-token disk misses credit ~1.74 ms overlap (enough to promote RAM miss 1 on x4;
+            // flat 1-token fallback would only credit ~0.93 ms and stay 0), and uncalibrated HostTierCpuTiming matches nullptr.
+            const std::vector<int> mixed = {1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4};
+            const auto only_1_ram = [](int id) { return id == 1; };
+            const tqllm::HostTierCpuTiming invalid_cost{};
+            const int cap_mixed_null = ds41_plan_empty_sync_cap(mixed, only_1_ram, true, slot_b, 16, 6.6, 0.0, nullptr, 55.0, true);
+            const int cap_mixed_inv = ds41_plan_empty_sync_cap(mixed, only_1_ram, true, slot_b, 16, 6.6, 0.0, &invalid_cost, 55.0, true);
+            check(cap_mixed_null == 1 && cap_mixed_inv == cap_mixed_null,
+                  "empty_sync_cap: mixed RAM+disk misses credit multi-token disk CPU overlap and ignore invalid cpu_cost");
+            // require_empty_ram=false treats every unique miss as promotable regardless of in_ram().
+            const int cap_no_req = ds41_plan_empty_sync_cap(burst, no_ram, /*require_empty_ram=*/false, slot_b, 16, 13.4, 0.0, nullptr, 55.0, true);
+            check(cap_no_req == cap_x8, "empty_sync_cap: require_empty_ram=false ignores in_ram predicate");
+        }
+
+        // 15) Deferred verify async promotion queue/sort/commit (verify(1) and multi-token verify(n)).
+        {
+            using tqllm::Ds41PendingAsyncPromote;
+            using tqllm::ds41_filter_committed_async_promotes;
+            using tqllm::ds41_queue_async_promotes;
+            using tqllm::ds41_take_ready_async_promotes;
+            std::vector<Ds41PendingAsyncPromote> v1_pend;
+            // Production verify(1) enqueue: defer_heat=false, verify_recording=true -> must hold until commit.
+            ds41_queue_async_promotes(v1_pend, 0, {10}, 0.0f, /*defer_heat=*/false, /*verify_recording=*/true, /*empty_only=*/true);
+            ds41_queue_async_promotes(v1_pend, 0, {11}, 250.0f, /*defer_heat=*/false, /*verify_recording=*/false, /*empty_only=*/false);
+            // Mid-verify flush must NOT release expert 10 before commit_verify(), while expert 11 is ready.
+            auto pre_commit = v1_pend;
+            const auto ready_mid = ds41_take_ready_async_promotes(pre_commit);
+            check(ready_mid.size() == 1 && ready_mid[0].expert_id == 11 && pre_commit.size() == 1 && pre_commit[0].expert_id == 10,
+                  "queue_async_promotes: verify_recording=true holds verify(1) promotion until commit");
+            const std::vector<std::vector<int>> empty_routes(1);
+            const auto v1_rej = ds41_filter_committed_async_promotes(v1_pend, empty_routes, /*verify_n=*/1, /*k=*/0, 6);
+            check(v1_rej.size() == 1 && v1_rej[0].expert_id == 11 && !v1_rej[0].defer_heat,
+                  "filter_committed_async: verify(1)->commit(0) drops speculative empty_only and keeps committed item");
+            auto v1_acc = ds41_filter_committed_async_promotes(v1_pend, empty_routes, /*verify_n=*/1, /*k=*/1, 6);
+            check(v1_acc.size() == 2 && v1_acc[0].expert_id == 10 && !v1_acc[0].defer_heat && v1_acc[0].empty_only,
+                  "filter_committed_async: verify(1)->commit(1) accepts speculative empty_only and clears defer_heat");
+            // Explicit empty_only priority beats even a >100 full-bank replacement ratio (250.0f).
+            const auto sorted = ds41_take_ready_async_promotes(v1_acc);
+            check(sorted.size() == 2 && sorted[0].expert_id == 10 && sorted[0].empty_only &&
+                      sorted[1].expert_id == 11 && !sorted[1].empty_only,
+                  "take_ready_async_promotes: empty_only ranks strictly ahead of replacement gain > 100");
+
+            std::vector<Ds41PendingAsyncPromote> v4_pend;
+            ds41_queue_async_promotes(v4_pend, 0, {8, 22}, 0.0f, true, true, true);
+            ds41_queue_async_promotes(v4_pend, 0, {35}, 3.0f, true, true, false);
+            const std::vector<std::vector<int>> v4_routes = {
+                {1, 2, 3, 4, 5, 6,    // tok 0 (accepted)
+                 7, 8, 9, 10, 11, 12, // tok 1 (accepted)
+                 20, 21, 22, 23, 24, 25,  // tok 2 (rejected)
+                 30, 31, 32, 33, 34, 35}  // tok 3 (rejected)
+            };
+            const auto v4_k2 = ds41_filter_committed_async_promotes(v4_pend, v4_routes, /*verify_n=*/4, /*k=*/2, 6);
+            check(v4_k2.size() == 1 && v4_k2[0].expert_id == 8 && !v4_k2[0].defer_heat && v4_k2[0].empty_only,
+                  "filter_committed_async: verify(4)->commit(2) keeps only accepted-prefix experts and clears defer_heat");
+            const auto v4_k0 = ds41_filter_committed_async_promotes(v4_pend, v4_routes, /*verify_n=*/4, /*k=*/0, 6);
+            check(v4_k0.empty(), "filter_committed_async: verify(4)->commit(0) drops all speculative items");
+        }
+
+        // 16) ExpertHeatPolicy::decode_long_decay exact burst-decay pre-compensation.
+        {
+            using tqllm::ExpertHeatPolicy;
+            check(ExpertHeatPolicy::decode_long_decay(1, 3, 2) == ExpertHeatPolicy::kLongBurstDecay &&
+                      ExpertHeatPolicy::decode_long_decay(1, 6, 2) == ExpertHeatPolicy::kLongDecay &&
+                      ExpertHeatPolicy::decode_long_decay(1, 6, 3) == ExpertHeatPolicy::kLongBurstDecay &&
+                      ExpertHeatPolicy::decode_long_decay(4, 24, 16) == ExpertHeatPolicy::kLongDecay,
+                  "decode_long_decay: matches prepare_decode burst vs normal threshold");
+            // Simulate 3 single-token burst steps (top_k=3, missing={4,6} -> n_missing=2 >= burst=2 -> kLongBurstDecay=0.985):
+            // resident 3 credited on steps 0,1 (GPU prepare), CPU miss 5 credited via split pre-compensation on steps 0,1,2.
+            // Exact compensation gives long_h[5]/long_h[3] = 2.955225 / 1.955225 = 1.5115 > 1.50;
+            // uncompensated kLongDecay (0.998) drops long_h[5] to 2.91673 -> ratio 1.4918 < 1.50!
+            ExpertHeatPolicy pol_exact, pol_bug;
+            pol_exact.init(1, 8);
+            pol_bug.init(1, 8);
+            const std::vector<int> slot_ids = {0, 1, 2, 3};
+            const std::vector<uint64_t> slot_ages = {1, 2, 3, 4};
+            const std::vector<int> burst_missing = {4, 6};
+            std::vector<uint8_t> prot;
+            bool prob_lru = false;
+            for (int step = 0; step < 3; ++step) {
+                const float dl_ex = ExpertHeatPolicy::decode_long_decay(1, 3, burst_missing.size());
+                pol_exact.credit_decode_split(0, {5}, 1.0f / ExpertHeatPolicy::kShortDecay, 1.0f / dl_ex);
+                pol_bug.credit_decode_split(0, {5}, 1.0f / ExpertHeatPolicy::kShortDecay, 1.0f / ExpertHeatPolicy::kLongDecay);
+                pol_exact.prepare_decode(0, 4, slot_ids, slot_ages, burst_missing, prot, prob_lru, /*top_k=*/3, /*n_tokens=*/1);
+                pol_bug.prepare_decode(0, 4, slot_ids, slot_ages, burst_missing, prot, prob_lru, /*top_k=*/3, /*n_tokens=*/1);
+                const std::vector<int> gpu_e = (step < 2) ? std::vector<int>{3, 4, 6} : std::vector<int>{0, 4, 6};
+                pol_exact.credit_decode(0, gpu_e, 1.0f);
+                pol_bug.credit_decode(0, gpu_e, 1.0f);
+            }
+            const float r_exact = pol_exact.long_h[5] / pol_exact.long_h[3];
+            const float r_bug = pol_bug.long_h[5] / pol_bug.long_h[3];
+            check(std::fabs(pol_exact.long_h[5] - (0.985f * 0.985f + 0.985f + 1.0f)) < 1e-4f &&
+                      r_exact > 1.50f && r_bug < 1.50f,
+                  "decode_long_decay: burst-decay pre-compensation keeps exact long_h across 1.50x promotion threshold");
+        }
     }
 }
 

@@ -455,13 +455,14 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         std::vector<HostTierCpuAssignment> ram_asgs, miss_asgs;
     } cpu_lane_scratch;
     double drip_bw_bpus = 0.0;        // Fixed calibrated/fallback refill bandwidth (bytes/us)
-    struct PendingAsyncPromote {
-        int local_layer = -1;
-        int expert_id = -1;
-        float gain = 0.0f;
-        bool defer_heat = false;
-    };
+    using PendingAsyncPromote = Ds41PendingAsyncPromote;
     std::vector<PendingAsyncPromote> pending_async_promotes;
+    void drop_unresolved_async_promotes() noexcept {
+        pending_async_promotes.erase(
+            std::remove_if(pending_async_promotes.begin(), pending_async_promotes.end(),
+                           [](const PendingAsyncPromote &c) { return c.defer_heat; }),
+            pending_async_promotes.end());
+    }
     bool force_borrow = false;  // tests (ds41_force_prefill_borrow)
     std::function<void()> first_token_hook;  // set_first_token_hook: streams the first token before the bank refill
     std::exception_ptr deferred_hook_error;  // generate_spec: raised once every rank has run the whole generation

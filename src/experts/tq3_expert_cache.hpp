@@ -165,21 +165,30 @@ public:
     void commit_verify_heat(int layer, const std::vector<int> & committed_ids, int n_committed) {
         commit_verify_heat(layer, committed_ids.data(), committed_ids.size(), n_committed);
     }
-    // Account for decode/verify misses executed on the CPU host-tier lane and return at most `max_promote`
-    // expert IDs that warrant VRAM promotion (empty slots, or strictly hotter than the coldest resident
-    // with hysteresis). Returned IDs are NOT accounted here so the caller can hand them to prepare()/prepare_verify().
+    // Account for decode/verify misses executed on the CPU host-tier lane and return expert IDs that warrant
+    // synchronous VRAM promotion: empty-slot fills (up to available empty slots, or `max_empty_sync` when >= 0),
+    // or on a full bank at most `max_promote` candidates strictly hotter than the coldest resident with hysteresis.
+    // Returned IDs are NOT accounted here so the caller can hand them to prepare()/prepare_verify().
+    // `gpu_hit_count`: number of unique GPU-resident experts this step will prepare alongside returned promotions
+    // (0 means no GPU prepare() runs unless promotions are returned).
     // `require_in_tier`: restrict full-bank replacements to experts currently resident in HostExpertTier RAM.
     // `require_empty_in_tier`: also restrict empty-slot fills to RAM-resident experts (avoids NVMe stalls on
     // partial-RAM HostTier while keeping non-RAM misses on the async CPU lane).
     // When `async_promote` is non-null and the bank is full on a split host-tier GPU, hot replacement candidates
     // are placed into `*async_promote` (and accounted here) so the caller can execute them on the CPU/scratch
-    // lane immediately and call `promote_async()` after layer compute with zero stall.
+    // lane immediately and call `promote_async()` / `promote_async_batch()` at the step boundary.
+    // When `max_empty_sync >= 0`, caps synchronous empty-slot promotions per call (prioritizing highest-reuse
+    // misses in `cpu_miss_ids`) and routes surplus RAM-resident empty-slot fills into `*async_promote` when
+    // `max_promote > 0` and async promotion is available (setting `*async_promote_empty_only = true` so execution
+    // skips rather than evicting if slots fill before flush), pacing cold-start PCIe bursts alongside the CPU lane.
     std::vector<int> plan_cpu_lane_promotions(int layer, const std::vector<int> & cpu_miss_ids,
-                                              int n_tokens, bool defer_heat, bool has_gpu_hits,
+                                              int n_tokens, bool defer_heat, int gpu_hit_count,
                                               int max_promote = 1, bool require_in_tier = false,
                                               std::vector<int> * async_promote = nullptr,
                                               float * async_promote_gain = nullptr,
-                                              bool require_empty_in_tier = false);
+                                              bool require_empty_in_tier = false,
+                                              int max_empty_sync = -1,
+                                              bool * async_promote_empty_only = nullptr);
     // Deterministic placement: async copies count as landed only after the epoch that issued them
     // (one det_tick per routed-MoE call), then the host waits for them, so residency never depends on DMA timing.
     // `tier_lag` overrides the foreground tier_poll epoch lag (0 = default std::max(1, layers)); s.drip keeps full-pass lag.
@@ -191,6 +200,7 @@ public:
         int layer = -1;
         int expert_id = -1;
         bool defer_heat = false;
+        bool empty_only = false;  // fill an empty fitting slot only; skip instead of evicting residents
     };
     // Queue non-blocking background D2H+H2D VRAM promotions for RAM-resident `expert_ids` on `layer` after
     // compute on `stream` finishes. Keeps at most one async promotion in flight across the cache; returns count issued.
@@ -387,6 +397,7 @@ public:
     void reset_usage();                  // forgets the expert frequencies (victim policy), keeps the banks
     void reserve_staging(int min_cap = 0);  // staging for a whole bank (at least min_cap experts), so no prepare grows it mid-request
     bool resident(int layer, int expert) const;  // in the layer's bank now (no side effects)
+    bool has_empty_slots(int layer) const;       // bank exists and has at least one unoccupied slot (no side effects)
     std::vector<int> resident_experts(int layer) const;
     std::vector<int> hot_resident_experts(int layer) const;  // resident experts ordered hottest first
     // every expert of the layer sits in its bank with no copy pending: slot_of[expert] = its slot (no side effects)

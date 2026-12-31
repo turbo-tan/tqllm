@@ -507,7 +507,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const float * lat_p, cons
     std::vector<int> async_prom;
     float async_gain = 0.0f;
     const auto sync_prom = bank->plan_cpu_lane_promotions(
-        mi, raw_miss_ids, n, /*defer_heat=*/save_verify, /*has_gpu_hits=*/n_uniq_hits > 0, max_prom,
+        mi, raw_miss_ids, n, /*defer_heat=*/save_verify, /*gpu_hit_count=*/n_uniq_hits, max_prom,
         /*require_in_tier=*/bank->host_tier() != nullptr, &async_prom, &async_gain);
     auto is_prom = [&](int id) {
         return std::find(sync_prom.begin(), sync_prom.end(), id) != sync_prom.end();

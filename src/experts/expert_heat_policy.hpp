@@ -276,6 +276,11 @@ struct ExpertHeatPolicy {
         else protected_slots.assign(slot_ids.size(), 0);
     }
 
+    static constexpr float decode_long_decay(int n_tokens, int top_k, size_t n_missing) noexcept {
+        const size_t burst = size_t(top_k / 2 > 2 ? top_k / 2 : 2);
+        return (n_tokens <= 1 && n_missing >= burst) ? kLongBurstDecay : kLongDecay;
+    }
+
     void prepare_decode(int layer, int cap, const std::vector<int> & slot_ids,
                         const std::vector<uint64_t> & slot_ages, const std::vector<int> & missing,
                         std::vector<uint8_t> & protected_slots, bool & use_prob_lru, int top_k = 6,
@@ -285,8 +290,7 @@ struct ExpertHeatPolicy {
         const int nt = std::max(1, n_tokens);
         if (!missing.empty()) {
             adapt_w_long(layer, cap, (observed && !observed->empty()) ? *observed : missing, nt);
-            const size_t burst = size_t(std::max(2, top_k / 2));
-            const float long_dec = (nt == 1 && missing.size() >= burst) ? kLongBurstDecay : kLongDecay;
+            const float long_dec = decode_long_decay(nt, top_k, missing.size());
             if (do_decay) decay_layer(layer, kShortDecay, long_dec);
             const int eff_prob = probation_slots_for(cap);
             if (eff_prob > 0) mark_top_slots(layer, slot_ids, slot_ages, cap - eff_prob, protected_slots);
