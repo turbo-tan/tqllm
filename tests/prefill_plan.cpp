@@ -9,6 +9,7 @@
 #include <memory>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <vector>
 using namespace tqllm;
 
@@ -60,6 +61,8 @@ int main() {
     expect(p8.chunks == 4 && p32.chunks == 1, "4 chunks at 8K, 1 at 32K");
     expect(p32.host_copies * 4 == p8.host_copies, "one chunk streams a quarter of the expert bytes");
     expect(p8.host_copies > 170 * 1000 * MB && p8.host_copies < 200 * 1000 * MB, "8K chunks: ~174-192 GB streamed at 32K");
+    expect(std::string(prefill_expert_stream_label()) == "GB of experts to stream (plan estimate)",
+           "prefill labels expert traffic as a plan estimate");
     expect(p8.release == p8.need - free0 && p32.release > p8.release, "release covers the shortfall, more for 32K");
     // Flash-Next attention state: 12 attention layers, 2 kv heads x 256, indexer dim 128, sub-chunk 2048
     const size_t ctx32 = prefill_context_bytes(33024, 2048, 12, 2, 256, 128), ctx128 = prefill_context_bytes(126976, 2048, 12, 2, 256, 128);
