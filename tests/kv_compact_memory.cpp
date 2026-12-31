@@ -20,6 +20,7 @@ double free_after_load(const std::string & path, int ratio, bool between_request
     o.kv = "tq3";
     o.kv_compact = ratio;
     o.kv_compact_idle = between_requests;
+    o.ubatch = 2048;  // the default is 8192 with much free memory (DGX Spark): the prompt below would fit one chunk and keep no state
     tqllm::Model m(path, path, 40960, 1, o);
     size_t left = 0, total = 0;
     cudaMemGetInfo(&left, &total);
@@ -43,6 +44,7 @@ int main() {
         return 77;
     }
     bool c0 = false, c_on = false, c_never = false;
+    free_after_load(path, 0, true, &c0);  // not counted: the first load of a process keeps 150 to 225 MiB for good (DGX Spark)
     const double without = free_after_load(path, 0, true, &c0), on = free_after_load(path, 4, true, &c_on), never = free_after_load(path, 4, false, &c_never);
     std::printf("free card memory after the load: %.0f MiB without --kv-compact, %.0f with it, %.0f where it never runs\n", without, on, never);
     expect(without - on > 256, "compaction takes memory where it runs");
