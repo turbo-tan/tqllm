@@ -1086,6 +1086,7 @@ int main() {
         check(!side_branches(false, false, false, false), "host maps (a card that streams experts): none");
         check(!side_branches(true, true, false, false) && !side_branches(true, false, true, false) && !side_branches(true, false, false, true),
               "several sequences, a prefill sink or --split experts: none");
+        check(!side_branches(true, false, false, false, true), "weights whose kernels share one scratch: none");
         // the MTP catch-up after a step only when something drafts
         check(!mtp_after_step(0, false), "drafts=0 without DFlash2: no MTP catch-up per step");
         check(mtp_after_step(1, false) && mtp_after_step(3, false) && mtp_after_step(0, true), "drafting servers keep it");

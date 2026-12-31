@@ -339,9 +339,10 @@ inline bool device_maps(int n, int topk, int bank_slots, int experts, bool spec,
 // A one-sequence decode / verify layer whose maps are built on the device (every expert resident, no host wait in the layer)
 // runs the work that only reads the layer's inputs on a parallel branch (fn_runtime.hpp SideBranch): the shared expert beside
 // the router and the routed experts, and in GDN layers the gate / alpha / beta projections beside the qkv projection and the
-// conv. Same kernels on the same inputs. Not with several sequences, a prefill sink or --split experts (their own orders).
-inline bool side_branches(bool device_maps_on, bool several_seqs, bool prefill_sink, bool expert_exchange) {
-    return device_maps_on && !several_seqs && !prefill_sink && !expert_exchange;
+// conv. Same kernels on the same inputs. Not with several sequences, a prefill sink or --split experts (their own orders), nor
+// with EXL3 weights: their kernels share one scratch, which one graph can only use on one stream.
+inline bool side_branches(bool device_maps_on, bool several_seqs, bool prefill_sink, bool expert_exchange, bool one_stream = false) {
+    return device_maps_on && !several_seqs && !prefill_sink && !expert_exchange && !one_stream;
 }
 // The MTP layer's catch-up after each decode step feeds only the next step's drafts: a server that never drafts (drafts=0
 // and no DFlash2 drafter) skips it (the plain step then runs the trunk and the head only).

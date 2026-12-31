@@ -242,6 +242,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     { int dev = 0, um = 0; cudaGetDevice(&dev);
       f.cp->run.unified_memory = cudaDeviceGetAttribute(&um, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) == cudaSuccess && um; }
     const auto & c = f.cp->config; auto & checkpoint = *f.cp; FnConfig & run = checkpoint.run; FnRuntime & rt = checkpoint.rt;
+    run.one_stream = is_folder;
     // a 16 GB card without m16n8 MMA (V100) drafts with the checkpoint's MTP head even when a dflash= line is given:
     // DFlash2 costs it expert slots and speed there (should_load_dflash small_volta, measured 12-16)
     const bool volta_16g = !tqllm::has_mma_m16n8() && tot_dev && tot_dev <= (size_t(17) << 30);
