@@ -441,6 +441,12 @@ if(BUILD_TESTING)
   target_link_libraries(test-kv-qsa-hip PRIVATE tqllm)
   add_test(NAME kv-qsa-hip COMMAND test-kv-qsa-hip)
 
+  add_executable(test-fn-kv-builtin tests/fn_kv_builtin.cpp)  # needs no card: the built-in KV formats pass the Flash-Next check
+  target_include_directories(test-fn-kv-builtin BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_include_directories(test-fn-kv-builtin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp)
+  target_link_libraries(test-fn-kv-builtin PRIVATE tqllm)
+  add_test(NAME fn-kv-builtin COMMAND test-fn-kv-builtin)
+
   add_executable(test-flashnext-hip tests/flashnext_hip.cpp ${TQLLM_FLASHNEXT_SERVE})
   target_include_directories(test-flashnext-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
   target_include_directories(test-flashnext-hip PRIVATE ${TQ_HIP_SRC} ${CMAKE_CURRENT_SOURCE_DIR}/src)
