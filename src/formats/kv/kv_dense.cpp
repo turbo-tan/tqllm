@@ -14,6 +14,9 @@ namespace {
 struct KvBf16 final : KvFormat {
     const char * name() const override { return "bf16"; }
     KvCodecs codecs() const override { return {{KvCodecId::Bf16, KvBasis::Raw}, {KvCodecId::Bf16, KvBasis::Raw}}; }
+    KvFormatInfo info() const override {
+        return {"bf16", codecs(), KvLossKind::Lossless, {true}, {{KvModelFamily::Qwen4, true, 0}}};
+    }
     bool selected_ok() const override { return true; }
     void attend_selected(const KvSelected & a) const override {
         const auto * k = static_cast<const __nv_bfloat16 *>(a.keys);
@@ -82,6 +85,15 @@ public:
             return {};
         };
         return {side(k_kind_), side(v_kind_)};
+    }
+    KvFormatInfo info() const override {
+        KvFormatInfo out{name_, codecs(), KvLossKind::Measured, {true}, {}};
+        if (name_ == "qsa-q8") {
+            out.quality = {{KvModelFamily::Qwen4, true, 1}};
+        } else if (name_ == "qsa-q8q4") {
+            out.quality = {{KvModelFamily::Qwen4, true, 2}};
+        }
+        return out;
     }
     KvProvenance provenance() const override { return {summary_.c_str(), "TQLLM", "tqllm", "Apache-2.0", "own"}; }
     size_t key_bytes(int64_t context, int kvheads, int head_dim) const override {

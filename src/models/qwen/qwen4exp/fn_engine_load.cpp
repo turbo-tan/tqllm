@@ -890,20 +890,16 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                     return tqllm::prefill_context_bytes(int(context), 16, attn_cnt, checkpoint.attention_kvheads, checkpoint.attention_dim,
                                                         c.index_dim, 4, 2048, kv_pos);
                 };
-                const tqllm::KvFormat * f_bf16 = tqllm::kv_format("bf16");
-                const tqllm::KvFormat * f_q8 = tqllm::kv_format("qsa-q8");
-                const tqllm::KvFormat * f_q8q4 = tqllm::kv_format("qsa-q8q4");
-                const size_t q8_need = kv_state_of(f_q8), q8q4_need = kv_state_of(f_q8q4);
                 const size_t warm_pad = (size_t(1024) << 20) + (f.mtp_cache ? (f.mtp_bank_bytes ? f.mtp_bank_bytes : (size_t(528) << 20)) : 0);
                 const size_t host_cut = headroom > warm_pad ? headroom - warm_pad : 0;
                 const bool banks_fit_working = fr_now > banks_full + warm_pad;
-                switch (tqllm::flashnext::pick_auto_kv_long(headroom, kv_state_of(f_bf16), q8_need, q8q4_need,
-                                                            run.small_card, int(context), all_experts_fit, banks_fit_working, run.exact, host_cut)) {
-                    case tqllm::flashnext::AutoKv::Bf16: case tqllm::flashnext::AutoKv::Bf16Host: rt.kv_fmt = f_bf16; break;
-                    case tqllm::flashnext::AutoKv::Q8: rt.kv_fmt = f_q8; if (!run.small_card && !kv_host_is_forced && q8_need <= host_cut) rt.kv_host_mode = 0; break;
-                    case tqllm::flashnext::AutoKv::Q8Borrow: rt.kv_fmt = f_q8; if (!kv_host_is_forced) rt.kv_host_mode = 0; break;
-                    case tqllm::flashnext::AutoKv::Q8Q4: rt.kv_fmt = f_q8q4; if (!run.small_card && !kv_host_is_forced && q8q4_need <= host_cut) rt.kv_host_mode = 0; break;
-                }
+                const tqllm::flashnext::FnAutoKvRequest kv_req{
+                    headroom, host_cut, run.small_card, int(context), all_experts_fit,
+                    banks_fit_working, run.exact, options.exact_strict, tqllm::KvModelFamily::Qwen4};
+                const auto pick = tqllm::flashnext::fn_select_auto_kv_from_registry(kv_req, kv_state_of);
+                if (!pick.format) throw std::runtime_error("Flash-Next: no eligible auto KV format registered");
+                rt.kv_fmt = pick.format;
+                if (pick.disable_host_kv && !kv_host_is_forced) rt.kv_host_mode = 0;
             } else {
                 rt.kv_fmt = tqllm::kv_format("bf16");
             }
