@@ -68,12 +68,12 @@ jobs:
             tqserve test-hip-caps-rules test-device-caps test-tp-comm-rules \
             test-ctl-star test-lockstep test-kv-store test-graph-ownership \
             test-exact-strict test-scheduler-chunked-prefill \
-            test-kv-mem-count test-graph-runner test-tp-comm-host \
+            test-kv-mem-count test-fn-kv-builtin test-graph-runner test-tp-comm-host \
             test-tp-comm-inproc test-hip-device test-nemochonk-hip test-fitq2-hip test-ds41-hip \
             test-nemochonk-ref test-nemochonk-plan test-ds41-ref test-ds41-plan test-ds41-prefill-plan \
             test-ds41-dspark-schema test-ds41-engram-cache test-ds41-route-trace
       - name: Run CPU and host tests in HIP build
         run: |
           ctest --test-dir build-hip \
-            -R "^(hip-caps-rules|device-caps|tp-comm-rules|ctl-star|lockstep|kv_store|graph_ownership|engine-commit|layering|docs_map|exact_strict|scheduler-chunked-prefill|nemochonk-ref|nemochonk-plan|ds41-ref|ds41-plan|ds41-prefill-plan|ds41-dspark-schema|ds41-engram-cache|ds41-route-replay)$" \
+            -R "^(hip-caps-rules|device-caps|tp-comm-rules|ctl-star|lockstep|kv_store|fn-kv-builtin|graph_ownership|engine-commit|layering|docs_map|exact_strict|scheduler-chunked-prefill|nemochonk-ref|nemochonk-plan|ds41-ref|ds41-plan|ds41-prefill-plan|ds41-dspark-schema|ds41-engram-cache|ds41-route-replay)$" \
             --output-on-failure -j 4
