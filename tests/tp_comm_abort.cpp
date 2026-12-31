@@ -255,6 +255,31 @@ void case_hung_collective_wakes_on_abort() {
     check(st.double_free_or_abort.load() == 0, "case 6: no double abort/destroy");
 }
 
+void case_sequential_destroy_same_thread() {
+    for (int first : {0, 1}) {
+        const int second = 1 - first;
+        tqllm_fake_nccl::state().reset();
+        auto & st = tqllm_fake_nccl::state();
+        const int port = tqllm::test_port();
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool finished = run_with_watchdog(std::chrono::milliseconds(3000), [&] {
+            auto p = make_pair(port);
+            p.t[0]->mark_clean_stop();
+            p.t[1]->mark_clean_stop();
+            p.t[first].reset();
+            p.t[second].reset();
+        });
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        const std::string label = "case 7 (sequential destroy " + std::to_string(first) + " then " + std::to_string(second) + ")";
+        check(finished, label + ": finished before watchdog timeout");
+        check(ms < 3000, label + ": took " + std::to_string(ms) + " ms (< 3000 ms)");
+        check(st.destroy_timed_out.load() == 0, label + ": no ncclCommDestroy deadlock");
+        check(st.destroy_calls.load() == 0, label + ": destroy_calls == 0 (got " + std::to_string(st.destroy_calls.load()) + ")");
+        check(st.abort_calls.load() == 2, label + ": abort_calls == 2 (got " + std::to_string(st.abort_calls.load()) + ")");
+        check(st.double_free_or_abort.load() == 0, label + ": no double abort/destroy");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -264,6 +289,7 @@ int main() {
     case_clean_stop_uses_destroy();
     case_clean_rank_and_dead_peer();
     case_hung_collective_wakes_on_abort();
+    case_sequential_destroy_same_thread();
     std::puts(g_failures ? "tp_comm_abort: FAIL" : "tp_comm_abort: OK");
     return g_failures ? 1 : 0;
 }

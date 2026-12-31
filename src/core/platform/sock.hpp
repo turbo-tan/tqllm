@@ -111,6 +111,23 @@ inline bool connect(fd_t fd, const std::string & ip, int port) {
     return ::connect(native(fd), reinterpret_cast<sockaddr *>(&a), sizeof a) == 0;
 }
 inline bool valid_ip(const std::string & ip) { in_addr x{}; return inet_pton(AF_INET, ip.c_str(), &x) == 1; }
+// wait up to ms for fd to become readable: 1 = readable, 0 = timeout, -1 = error or hangup
+inline int wait_readable(fd_t fd, int ms) {
+#ifdef _WIN32
+    WSAPOLLFD p{};
+    p.fd = SOCKET(fd);
+    p.events = POLLIN;
+    const int r = WSAPoll(&p, 1, ms);
+#else
+    pollfd p{int(fd), POLLIN, 0};
+    const int r = ::poll(&p, 1, ms);
+#endif
+    if (r == 0) return 0;
+    if (r < 0) return -1;
+    if (p.revents & (POLLERR | POLLNVAL)) return -1;
+    if (p.revents & POLLIN) return 1;  // check POLLIN before POLLHUP so a final byte is still read
+    return -1;
+}
 // true once the peer hung up or the link failed (waits up to ms)
 inline bool hung_up(const fd_t * fds, size_t n, int ms) {
 #ifdef _WIN32

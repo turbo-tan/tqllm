@@ -61,21 +61,9 @@ public:
             if (in_flight_ > 0 || abort_sent_) action = TpTeardownAction::Abort;
         }
         if (action == TpTeardownAction::Destroy) {
-            // Confirm every peer also entered a clean stop and did not die or choose abort.
-            // If a peer drops or aborts, ctl->all_gather fails (or the watchdog shuts ctl down) and we abort.
-            try {
-                const uint8_t ready = 1;
-                std::vector<uint8_t> all_ready(static_cast<size_t>(world_), 0);
-                ctl->all_gather(&ready, all_ready.data(), sizeof ready);
-                for (uint8_t v : all_ready) {
-                    if (v != 1) {
-                        action = TpTeardownAction::Abort;
-                        break;
-                    }
-                }
-            } catch (...) {
-                action = TpTeardownAction::Abort;
-            }
+            // Confirm every peer also entered a clean stop within 1 s.
+            // Sequential same-process destruction, peer crashes, or aborts time out or fail and fall back to Abort.
+            if (!ctl->try_clean_barrier(1, 1000)) action = TpTeardownAction::Abort;
         }
         const std::vector<std::intptr_t> fds = ctl->fds();
         if (action == TpTeardownAction::Abort || aborted.load() || sock::hung_up(fds.data(), fds.size(), 0)) {

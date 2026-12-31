@@ -27,6 +27,14 @@ void full_io(sock::fd_t fd, void * p, size_t n, bool send) {
 }
 void put(char (&dst)[64], const std::string & s) { std::memset(dst, 0, sizeof dst); std::strncpy(dst, s.c_str(), sizeof dst - 1); }
 std::string str(const char * s, size_t n) { size_t k = 0; while (k < n && s[k]) ++k; return std::string(s, k); }
+bool recv_byte_by(sock::fd_t fd, std::chrono::steady_clock::time_point deadline, uint8_t & out) {
+    if (fd == sock::kBad) return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return false;
+    const int ms = int(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    if (sock::wait_readable(fd, ms > 0 ? ms : 1) != 1) return false;
+    return sock::recv_some(fd, &out, 1) == 1;
+}
 }  // namespace
 
 CtlStar::CtlStar(int rank, int world, const std::string & peer, int port, std::vector<char> & blob, const std::string & tag,
@@ -141,6 +149,22 @@ void CtlStar::all_gather(const void * mine, void * all, size_t bytes) {
         send(0, mine, bytes);
         recv(0, out, size_t(world_) * bytes);
     }
+}
+bool CtlStar::try_clean_barrier(uint8_t byte, int timeout_ms) {
+    if (timeout_ms <= 0 || world_ < 2) return false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    uint8_t b = 0;
+    if (rank_ == 0) {
+        for (int r = 1; r < world_; ++r) {
+            if (!recv_byte_by(fd_[size_t(r)], deadline, b) || b != byte) return false;
+        }
+        for (int r = 1; r < world_; ++r) {
+            if (fd_[size_t(r)] == sock::kBad || sock::send_some(fd_[size_t(r)], &byte, 1) != 1) return false;
+        }
+        return true;
+    }
+    if (fd_[0] == sock::kBad || sock::send_some(fd_[0], &byte, 1) != 1) return false;
+    return recv_byte_by(fd_[0], deadline, b) && b == byte;
 }
 std::vector<sock::fd_t> CtlStar::fds() const {
     std::vector<sock::fd_t> v;
