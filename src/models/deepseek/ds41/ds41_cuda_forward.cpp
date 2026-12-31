@@ -1463,7 +1463,8 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                              build_window_image_mask(pf_session.images, pos, n, img_mask);
         if (pos == 0) history.clear();
         if (lo == 0) {
-            pending_async_promotes.clear();
+            if (decode) drop_unresolved_async_promotes();
+            else pending_async_promotes.clear();
             gate.check();
             if (has_img) {
                 std::vector<int64_t> rows(static_cast<size_t>(n));
