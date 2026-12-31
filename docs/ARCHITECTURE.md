@@ -71,6 +71,7 @@ is [AGENTS.md](../AGENTS.md#rules) rule 19 and the section after it.
 | `src/core/radix_topk.cuh` | exact top-K for a sparse-attention indexer: threshold passes, then the kept indices in ascending order. The model keeps its scores and its NaN rule | ds41, nemochonk; qwen35 (prefix scan only); qwen4exp and muse (histogram updates via `qsa_select.cu`) | `common-kernels-contract`, `qsa_topk_rank`, `qwen4exp_qsa`, `muse-gpu` |
 | `src/formats/kv/qsa_select.cuh`, `kv_qsa.cuh` | attention with a trained indexer: block scores, top-k, gather, selected attention. The model gives a shape and indexer weights | qwen4exp; muse (selection and row gather) | `qsa_rules`, `qsa_*`, `qwen4exp_qsa`, `muse-gpu` |
 | `src/core/kv_names.hpp` | pure C++ KV side and pair canonicalization (`canonical_kv_side`, `canonical_kv_pair`, `canonical_kv_is_bf16`); each engine keeps its own format-mapping rules | core options, qwen4exp, muse, Metal qwen4 | `kv-names`, `engine_options`, `decode-rules` |
+| `src/formats/kv/kv_codecs.hpp`, `src/formats/kv/kv_info.hpp` | pure C++ KV codec/basis identity (`KvCodecs`) and minimal format descriptor (`KvFormatInfo`) for table-driven auto-KV | formats/kv, qwen4exp | `kv-policy`, `kv_registry`, `fn_kv_codecs` |
 | `src/kv/kv_store.hpp` | K/V of a new engine: device and host tiers, paged pool | ds41, glm5next, nemochonk, qwen35; qwen4exp uses its `KvMemory` | `kv_store`, `kv_host`, `kv_compact` |
 | `src/spec/token_sampling.hpp`, `gumbel_gpu.hpp` | sampling from the head's top 16; `gumbel_gpu` draws from the whole vocabulary on the GPU | most engines; `gumbel_gpu`: ds41, nemochonk | `sampling`, `gumbel_gpu` |
 | `src/spec/spec_runner.hpp` | a decode step drafts and verifies: stop rules, draft budget, the walk along the accepted drafts, output, position, statistics. The engine gives a `SpecRule` and hooks (draft, verify, commit); a batched step uses the parts per slot | ds41, inkling2, minimax, muse, nemochonk, qwen4exp (accept walk) | `spec-runner` |
@@ -223,7 +224,7 @@ Qwen4-35B-A3B carries QSA indexers: past 2,048 keys (CUDA; `--qsa-from N` raises
 blocks plus the recent keys (`src/formats/kv/`: block scores and radix top-k in `qsa_select.cu`, a component without
 model code: a model gives it a shape and its indexer weights; selected attention in `kv_qsa.cu`, the grouped prefill path
 in `kv_qsa_grp.cu`). The K/V format is BF16 or the quantized `qsa-q8` / `qsa-q8q4`, which the loader picks
-by itself for long contexts (`pick_auto_kv`); the MTP block keeps BF16 K/V. Old K/V pages move to host memory after a
+by itself for long contexts (`fn_select_auto_kv`, backed by `kv_formats()` descriptors); the MTP block keeps BF16 K/V. Old K/V pages move to host memory after a
 long prompt (`kv_host_keep`: sized from post-bank free memory when every expert fits, else 16384 positions on small
 cards, 32768 / 65536 otherwise). On Metal the QSA kernels are
 `src/backends/metal/attention_qsa.hpp` (decode / verify) and `attention_qsa_pf.hpp` (prefill).
