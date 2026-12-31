@@ -1866,7 +1866,7 @@ if(TQLLM_CUDA)
   add_test(NAME kv-compact-memory COMMAND test-kv-compact-memory)
   set_tests_properties(kv-compact-memory PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
   add_executable(test-kv-host-two-talks tests/kv_host_two_talks.cpp)  # --kv-host, one slot, two conversations taking turns
-  target_link_libraries(test-kv-host-two-talks PRIVATE tqllm)
+  target_link_libraries(test-kv-host-two-talks PRIVATE tqllm CUDA::cudart)
   add_test(NAME kv-host-two-talks COMMAND test-kv-host-two-talks)
   set_tests_properties(kv-host-two-talks PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
   endif()
