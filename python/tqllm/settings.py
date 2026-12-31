@@ -5,17 +5,30 @@ from pathlib import Path
 
 KEYS = ("model", "drafter", "draft_vocab", "context")
 
-TEMPLATE = """# tqLLM settings. Remove the # in front of a line to use it.
+# (model, drafter) shown in the file: what this kind of computer can load. Metal reads the MLX files, not the TQX one.
+EXAMPLES = {
+    "darwin": ("YTan2000/Qwen3.8-27B-MLX-tqLLM/Qwen3.8-27B-MLX-4bit.gguf",
+               "YTan2000/Qwen3.8-27B-MLX-tqLLM/Qwen3.8-27B-DFlash2-MLX-4bit.gguf"),
+    "linux": ("YTan2000/Muse-Glimmer-1.5-30B-TQX/Muse-Glimmer-1.5-30B-TQX_M.gguf",
+              "YTan2000/Muse-Glimmer-1.5-30B-TQ/Muse-Glimmer-1.5-30B-assistant-Q4_0.gguf"),
+}
+
+_TEXT = """# tqLLM settings. Remove the # in front of a line to use it.
 # Options on the command line come first, then this file, then the choice for your computer.
 # The model to start, owner/repo/folder/file.gguf on Hugging Face or the full path of a file on this computer.
-# model: YTan2000/Muse-Glimmer-1.5-30B-TQX/Muse-Glimmer-1.5-30B-TQX_M.gguf
+# model: {model}
 # The drafter that goes with it, owner/repo/folder/file.gguf or the full path of a file here; needs model.
-# drafter: YTan2000/Muse-Glimmer-1.5-30B-TQ/Muse-Glimmer-1.5-30B-assistant-Q4_0.gguf
+# drafter: {drafter}
 # The drafter's vocabulary, owner/repo/folder/file.txt or the full path of a file here; needs model.
 # draft_vocab: /home/me/models/atx_65536.txt
 # The context to serve, a whole number of tokens, 1024 or more.
 # context: 65536
 """
+
+
+def template(platform=sys.platform):
+    model, drafter = EXAMPLES.get(platform, EXAMPLES["linux"])
+    return _TEXT.format(model=model, drafter=drafter)
 
 
 def path():
@@ -80,5 +93,5 @@ def create():
     file = path()
     if not file.exists():
         file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(TEMPLATE)
+        file.write_text(template())
     return file

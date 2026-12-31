@@ -319,8 +319,11 @@ class Cli(unittest.TestCase):
         self.assertEqual(c[c.index("--model") + 1], "/models/" + cli.TQ_S)
         self.assertEqual(c[c.index("-md") + 1], "/models/" + cli.TQ_DRAFTER)
         # the Linux default file picked: linux_plan's own arguments, unchanged
-        out = io.StringIO()
-        self.assertEqual(cli.choose_model([], False, ask=lambda p: "2", out=out, tty=True, default=cli.TQ_S), [])
+        (d / cli.MUSE_XS).write_bytes(b"x")
+        default = cli.linux_plan(16)[1][1]
+        names = [e["name"] for e in cli.cached_models()]
+        pick = str(names.index(default) + 1)
+        self.assertEqual(cli.choose_model([], False, ask=lambda p: pick, out=io.StringIO(), tty=True, default=default), [])
 
     # Linux / NVIDIA (11-06): the model by the card's memory, Flash-Next on request, Docker or a native server
     def test_linux_24gb_gets_muse_and_its_drafter(self):
@@ -334,8 +337,15 @@ class Cli(unittest.TestCase):
         self.assertEqual(c[c.index("--context") + 1], "65536")
 
     def test_linux_16gb_gets_the_small_muse(self):
-        cli.linux_command([], vram=16, download=self.fake)
+        c = cli.linux_command([], vram=16, download=self.fake)
         self.assertEqual(self.asked, [(cli.MUSE_REPO, cli.MUSE_XS), (cli.MUSE_REPO, cli.MUSE_DRAFTER)])
+        self.assertEqual(c[c.index("--model") + 1], "/models/" + cli.MUSE_XS)
+        self.assertEqual(c[c.index("-md") + 1], "/models/" + cli.MUSE_DRAFTER)
+        self.assertNotIn("--draft-vocab", c)
+
+    def test_linux_the_large_muse_starts_at_20gb(self):
+        for vram, model in ((19, cli.MUSE_XS), (20, cli.MUSE_M)):
+            self.assertEqual(cli.linux_plan(vram)[1], ["--model", model, "-md", cli.MUSE_DRAFTER], vram)
 
     def test_linux_flash_next_downloads_its_files_and_serves_the_manifest(self):
         c = cli.linux_command(["--flash-next"], vram=24, download=self.fake)

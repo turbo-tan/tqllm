@@ -87,20 +87,21 @@ class Settings(unittest.TestCase):
             self.assertEqual(str(caught.exception), f"tqllm: {settings.path()} key 'context' is not a whole number of 1024 or more.")
 
     def test_template_active(self):
-        text = settings.TEMPLATE
-        for line in text.splitlines():
-            if line.startswith("# ") and ": " in line:
-                text = text.replace(line, line[2:], 1)
-        self.write(text)
-        out = settings.read()
-        self.assertEqual(out["model"], f"{cli.MUSE_X_REPO}/{cli.MUSE_M}")
-        self.assertEqual(out["drafter"], f"{cli.MUSE_REPO}/{cli.MUSE_DRAFTER}")
-        self.assertEqual(out["draft_vocab"], "/home/me/models/atx_65536.txt")
-        self.assertEqual(out["context"], 65536)
+        for platform, model, drafter in (
+                ("linux", f"{cli.MUSE_X_REPO}/{cli.MUSE_M}", f"{cli.MUSE_REPO}/{cli.MUSE_DRAFTER}"),
+                ("darwin", f"{cli.MLX_REPO}/{cli.MODEL}", f"{cli.MLX_REPO}/{cli.DRAFTER}")):  # Metal cannot load the TQX file
+            with self.subTest(platform):
+                text = settings.template(platform)
+                for line in text.splitlines():
+                    if line.startswith("# ") and ": " in line:
+                        text = text.replace(line, line[2:], 1)
+                self.write(text)
+                self.assertEqual(settings.read(), {"model": model, "drafter": drafter, "context": 65536,
+                                                   "draft_vocab": "/home/me/models/atx_65536.txt"})
 
     def test_template_explains_without_looking_like_a_setting(self):
         # a reader who removes every # must get each key once: the explaining lines carry no "key: value"
-        lines = [l for l in settings.TEMPLATE.splitlines() if l.startswith("# ") and ": " in l]
+        lines = [l for l in settings.template().splitlines() if l.startswith("# ") and ": " in l]
         self.assertEqual([l.split(":", 1)[0][2:].strip() for l in lines], list(settings.KEYS))
         for key in settings.KEYS:
             self.assertEqual(sum(1 for l in lines if l.startswith(f"# {key}:")), 1, key)
@@ -130,7 +131,7 @@ class Settings(unittest.TestCase):
     def test_create(self):
         file = settings.create()
         self.assertTrue(file.is_file())
-        self.assertEqual(file.read_text(), settings.TEMPLATE)
+        self.assertEqual(file.read_text(), settings.template())
         self.write("model: a/b/c.gguf\n")
         self.assertEqual(settings.create(), settings.path())
         self.assertEqual(settings.read(), {"model": "a/b/c.gguf"})
