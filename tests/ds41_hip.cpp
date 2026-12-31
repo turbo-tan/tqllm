@@ -1892,6 +1892,76 @@ void test_cublas_sgemm_tn() {
     std::fprintf(stderr, "ds41-hip: tall-skinny FP32 TN SGEMM fast path (4x4_w8 + 4x8_w4 + capture) OK\n");
 }
 
+void test_common_mv_f32() {
+    ScopedStream st;
+    std::mt19937 rng(4109);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    auto make_rnd = [&](size_t n) {
+        std::vector<float> v(n);
+        for (float & x : v) x = dist(rng);
+        return v;
+    };
+    struct Case { int rows, cols, sp; std::vector<int> ncs; std::vector<std::pair<int, int>> offs; };
+    const std::vector<Case> cases = {
+        {29,  300,  0, {1, 2, 3, 4, 5, 6, 7, 8, 9, 20}, {{0, 0}, {1, 0}, {0, 1}, {1, 1}}},
+        {37,  777,  0, {1, 2, 6, 8, 64, 70},            {{0, 0}}},
+        {72,  300,  0, {1, 6, 8, 9},                    {{1, 0}, {0, 1}}},
+        {72,  301,  0, {1, 2, 6, 8, 13},                {{0, 0}}},
+        { 1,    3,  0, {1, 6, 9},                       {{0, 0}}},
+        {24, 4096, 16, {1, 2, 3, 4, 5, 6, 7, 8, 9, 20}, {{0, 0}, {1, 0}, {0, 1}}},
+        {24, 4097, 16, {1, 2, 6, 8, 9},                 {{0, 0}}},
+        { 1,    4,  8, {1, 6, 9},                       {{0, 0}, {0, 1}}},
+    };
+    for (const auto & tc : cases) {
+        const int max_nc = *std::max_element(tc.ncs.begin(), tc.ncs.end());
+        const auto hW = make_rnd(size_t(tc.rows) * size_t(tc.cols) + 1);
+        const auto hX = make_rnd(size_t(max_nc) * size_t(tc.cols) + 1);
+        DevBuf<float> dW{hW.size()}, dX{hX.size()};
+        DevBuf<float> dY{size_t(max_nc) * size_t(tc.rows)}, dY1{size_t(tc.rows)};
+        DevBuf<float> dPart{tc.sp ? size_t(max_nc) * size_t(tc.rows) * size_t(tc.sp) : 1u};
+        dW.put(hW); dX.put(hX);
+        auto run = [&](const float * wptr, const float * xptr, float * yptr, int n) {
+            if (tc.sp) tqllm_cuda::common::mv_f32_splitk(wptr, xptr, yptr, dPart.p, tc.rows, tc.cols, n, tc.sp, st.s);
+            else tqllm_cuda::common::mv_f32(wptr, xptr, yptr, tc.rows, tc.cols, n, st.s);
+        };
+        for (auto [wo, xo] : tc.offs) {
+            for (int nc : tc.ncs) {
+                if ((wo || xo) && nc != 6 && nc != 9) continue;
+                ck(cudaMemsetAsync(dY.p, 0, size_t(nc) * size_t(tc.rows) * sizeof(float), st.s), "zero dY");
+                run(dW.p + wo, dX.p + xo, dY.p, nc);
+                ck(cudaStreamSynchronize(st.s), "sync mv_f32");
+                const auto got = dY.get(size_t(nc) * size_t(tc.rows));
+                if (wo == 0 && xo == 0 && (nc == 1 || nc == 6)) {
+                    for (int t = 0; t < nc; ++t) {
+                        for (int r = 0; r < tc.rows; ++r) {
+                            double ref = 0.0;
+                            for (int c = 0; c < tc.cols; ++c)
+                                ref += double(hW[size_t(r) * size_t(tc.cols) + size_t(c)]) *
+                                       double(hX[size_t(t) * size_t(tc.cols) + size_t(c)]);
+                            const float g = got[size_t(t) * size_t(tc.rows) + size_t(r)];
+                            CHK(std::isfinite(g));
+                            CHK(std::abs(double(g) - ref) <= 1e-4 * std::max(1.0, std::abs(ref)));
+                        }
+                    }
+                }
+                if (nc > 1) {
+                    for (int t = 0; t < nc; ++t) {
+                        ck(cudaMemsetAsync(dY1.p, 0, size_t(tc.rows) * sizeof(float), st.s), "zero dY1");
+                        run(dW.p + wo, dX.p + xo + size_t(t) * size_t(tc.cols), dY1.p, 1);
+                        ck(cudaStreamSynchronize(st.s), "sync mv_f32 step");
+                        const auto step = dY1.get(size_t(tc.rows));
+                        for (int r = 0; r < tc.rows; ++r) {
+                            const float g = got[size_t(t) * size_t(tc.rows) + size_t(r)];
+                            CHK(std::isfinite(g) && fbits(g) == fbits(step[size_t(r)]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::fprintf(stderr, "ds41-hip: common mv_f32 & mv_f32_splitk (vec4/scalar/misaligned/0-ULP wave32) OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1901,6 +1971,7 @@ int main() {
     }
     try {
         test_ds41_stubs_and_caps();
+        test_common_mv_f32();
         test_cublas_sgemm_tn();
         test_moe_cpu_mailbox();
         test_hc_and_basic_kernels();

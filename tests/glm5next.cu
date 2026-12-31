@@ -8,10 +8,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -43,11 +46,25 @@ template <class T> std::vector<T> host(const T * p, size_t n) {
 }
 void compare(const char * what, const std::vector<float> & got, const std::vector<float> & want, float tol) {
     float worst = 0;
-    for (size_t i = 0; i < want.size(); ++i)
-        worst = std::max(worst, std::fabs(got[i] - want[i]) / std::max(1.f, std::fabs(want[i])));
-    const bool ok = worst <= tol && got.size() == want.size();
+    bool finite_ok = got.size() == want.size();
+    for (size_t i = 0; i < want.size() && finite_ok; ++i) {
+        if (!std::isfinite(got[i]) || !std::isfinite(want[i])) finite_ok = false;
+        else worst = std::max(worst, std::fabs(got[i] - want[i]) / std::max(1.f, std::fabs(want[i])));
+    }
+    const bool ok = finite_ok && worst <= tol;
     if (!ok) ++failures;
     std::printf("%s %s (max rel err %.2e)\n", ok ? "PASS" : "FAIL", what, double(worst));
+}
+void compare_bits(const char * what, const std::vector<float> & got, const std::vector<float> & want) {
+    bool ok = got.size() == want.size();
+    for (size_t i = 0; i < want.size() && ok; ++i) {
+        uint32_t a = 0, b = 0;
+        std::memcpy(&a, &got[i], sizeof a);
+        std::memcpy(&b, &want[i], sizeof b);
+        if (!std::isfinite(got[i]) || !std::isfinite(want[i]) || a != b) ok = false;
+    }
+    if (!ok) ++failures;
+    std::printf("%s %s (bitwise)\n", ok ? "PASS" : "FAIL", what);
 }
 float sigm(float x) { return 1.f / (1.f + std::exp(-x)); }
 float silu(float x) { return x / (1.f + std::exp(-x)); }
@@ -118,15 +135,22 @@ void test_rms_mv() {
         std::vector<float> hf(hh.size()); for (size_t i = 0; i < hh.size(); ++i) hf[i] = __half2float(hh[i]);
         compare("rmsnorm short rows fp16", hf, ref, 2e-2f);
     }
-    const int rows = 37, cols = 777;
-    auto W = rnd(size_t(rows) * cols), v = rnd(size_t(cols));
-    std::vector<float> y(static_cast<size_t>(rows));
-    for (int r = 0; r < rows; ++r) { double a = 0; for (int c = 0; c < cols; ++c) a += double(W[size_t(r) * cols + c]) * v[size_t(c)]; y[size_t(r)] = float(a); }
-    float * dW = dev(W), * dv = dev(v), * dyy = dev0<float>(size_t(rows));
-    tqllm_cuda::common::mv_f32(dW, dv, dyy, rows, cols, 1, nullptr);
-    compare("mv_f32", host(dyy, size_t(rows)), y, 1e-5f);
-    {  // split-K for few rows: hc_fn shape (24 x 16384), 3 tokens
-        const int r2 = 24, c2 = 16384, n2 = 3, sp = 32;
+    for (int cols : {777, 776}) {
+        const int rows = 37, nt = (cols == 776) ? 6 : 1;
+        auto W = rnd(size_t(rows) * cols), v = rnd(size_t(nt) * cols);
+        std::vector<float> y(size_t(nt) * rows);
+        for (int t = 0; t < nt; ++t) for (int r = 0; r < rows; ++r) {
+            double a = 0;
+            for (int c = 0; c < cols; ++c) a += double(W[size_t(r) * cols + c]) * v[size_t(t) * cols + c];
+            y[size_t(t) * rows + r] = float(a);
+        }
+        float * dW = dev(W), * dv = dev(v), * dyy = dev0<float>(y.size());
+        tqllm_cuda::common::mv_f32(dW, dv, dyy, rows, cols, nt, nullptr);
+        compare(("mv_f32 cols=" + std::to_string(cols) + " n=" + std::to_string(nt)).c_str(), host(dyy, y.size()), y, 1e-5f);
+        cudaFree(dW); cudaFree(dv); cudaFree(dyy);
+    }
+    for (int c2 : {16384, 16385}) {  // split-K for few rows: vec4 and scalar paths against CPU double ref
+        const int r2 = 24, n2 = 3, sp = 32;
         auto W2 = rnd(size_t(r2) * c2), x2 = rnd(size_t(n2) * c2);
         std::vector<float> y2(size_t(n2) * r2);
         for (int t = 0; t < n2; ++t) for (int r = 0; r < r2; ++r) {
@@ -136,10 +160,11 @@ void test_rms_mv() {
         }
         float * dW2 = dev(W2), * dx2 = dev(x2), * dy2 = dev0<float>(y2.size()), * part = dev0<float>(size_t(n2) * r2 * sp);
         tqllm_cuda::common::mv_f32_splitk(dW2, dx2, dy2, part, r2, c2, n2, sp, nullptr);
-        compare("mv_f32 split-K (24 x 16384, 3 tokens)", host(dy2, y2.size()), y2, 1e-4f);
+        compare(("mv_f32 split-K (24 x " + std::to_string(c2) + ", 3 tokens)").c_str(), host(dy2, y2.size()), y2, 1e-4f);
         const auto first = host(dy2, y2.size());
         tqllm_cuda::common::mv_f32_splitk(dW2, dx2, dy2, part, r2, c2, n2, sp, nullptr);
-        compare("mv_f32 split-K is deterministic", host(dy2, y2.size()), first, 0.f);
+        compare_bits(("mv_f32 split-K deterministic cols=" + std::to_string(c2)).c_str(), host(dy2, y2.size()), first);
+        cudaFree(dW2); cudaFree(dx2); cudaFree(dy2); cudaFree(part);
     }
 }
 
@@ -389,32 +414,92 @@ void test_chunks() {
     }
     compare("chunk == steps: mla absorbed query", qa_c, qa_s, 0.f);
     compare("chunk == steps: mla causal attention + value", out_c, out_s, 0.f);
-    // FP32 matvec over n columns
-    const int rows = 29, cols = 300;
-    auto W = rnd(size_t(rows) * cols), x = rnd(size_t(n) * cols);
-    float * dW = dev(W), * dx = dev(x), * y = dev0<float>(size_t(n) * rows), * y1v = dev0<float>(size_t(rows));
-    tqllm_cuda::common::mv_f32(dW, dx, y, rows, cols, n, nullptr);
-    std::vector<float> ys;
-    for (int t = 0; t < n; ++t) {
-        tqllm_cuda::common::mv_f32(dW, dx + size_t(t) * cols, y1v, rows, cols, 1, nullptr);
-        const auto r = host(y1v, size_t(rows));
-        ys.insert(ys.end(), r.begin(), r.end());
-    }
-    compare("chunk == steps: mv_f32", host(y, size_t(n) * rows), ys, 0.f);
-    // split-K FP32 matvec (mHC mixes, router): a verify block's columns at once == one column at a time
-    for (int nc : {2, n, 8, 9, 20, 70}) {
-        const int r2 = 24, c2 = 16384, sp = 32;
-        auto W2 = rnd(size_t(r2) * c2), x2 = rnd(size_t(nc) * c2);
-        float * dW2 = dev(W2), * dx2 = dev(x2), * dy2 = dev0<float>(size_t(nc) * r2), * dy1 = dev0<float>(size_t(r2)),
-              * part = dev0<float>(size_t(nc) * r2 * sp);
-        tqllm_cuda::common::mv_f32_splitk(dW2, dx2, dy2, part, r2, c2, nc, sp, nullptr);
-        std::vector<float> s1;
-        for (int t = 0; t < nc; ++t) {
-            tqllm_cuda::common::mv_f32_splitk(dW2, dx2 + size_t(t) * c2, dy1, part, r2, c2, 1, sp, nullptr);
-            const auto r = host(dy1, size_t(r2));
-            s1.insert(s1.end(), r.begin(), r.end());
+    // FP32 matvec & split-K: bitwise chunk == steps parity across aligned, asymmetric-misaligned, non-mult-4,
+    // short widths, splits > c4, and the kMaxChunk (8 * 65535) boundary.
+    auto check_mv = [&](const char * tag, int rows, int cols, int sp, const std::vector<int> & ncs,
+                        const std::vector<std::tuple<int, int, int>> & misalign) {
+        int max_nc = 1;
+        for (int nc : ncs) max_nc = std::max(max_nc, nc);
+        for (auto [nc, wo, xo] : misalign) { (void)wo; (void)xo; max_nc = std::max(max_nc, nc); }
+        auto W = rnd(size_t(rows) * size_t(cols) + 1), x = rnd(size_t(max_nc) * size_t(cols) + 1);
+        float * dW = dev(W), * dx = dev(x);
+        float * dy = dev0<float>(size_t(max_nc) * size_t(rows)), * dy1 = dev0<float>(size_t(rows));
+        float * part = sp ? dev0<float>(size_t(max_nc) * size_t(rows) * size_t(sp)) : nullptr;
+        auto run = [&](const float * wptr, const float * xptr, float * yptr, int count) {
+            if (sp) tqllm_cuda::common::mv_f32_splitk(wptr, xptr, yptr, part, rows, cols, count, sp, nullptr);
+            else tqllm_cuda::common::mv_f32(wptr, xptr, yptr, rows, cols, count, nullptr);
+        };
+        auto check_one = [&](int nc, int wo, int xo) {
+            cudaMemset(dy, 0, size_t(nc) * size_t(rows) * sizeof(float));
+            run(dW + wo, dx + xo, dy, nc);
+            std::vector<float> seq;
+            seq.reserve(size_t(nc) * size_t(rows));
+            for (int t = 0; t < nc; ++t) {
+                cudaMemset(dy1, 0, size_t(rows) * sizeof(float));
+                run(dW + wo, dx + xo + size_t(t) * size_t(cols), dy1, 1);
+                const auto r = host(dy1, size_t(rows));
+                seq.insert(seq.end(), r.begin(), r.end());
+            }
+            compare_bits(("chunk == steps: " + std::string(tag) + " r=" + std::to_string(rows) +
+                          " c=" + std::to_string(cols) + " off=(" + std::to_string(wo) + "," + std::to_string(xo) +
+                          ") n=" + std::to_string(nc)).c_str(), host(dy, seq.size()), seq);
+        };
+        for (int nc : ncs) check_one(nc, 0, 0);
+        for (auto [nc, wo, xo] : misalign) check_one(nc, wo, xo);
+        cudaFree(dW); cudaFree(dx); cudaFree(dy); cudaFree(dy1);
+        if (part) cudaFree(part);
+    };
+    const std::vector<std::tuple<int, int, int>> off_cases = {{6, 1, 1}, {6, 1, 0}, {6, 0, 1}, {9, 1, 0}, {9, 0, 1}};
+    check_mv("mv_f32",         29,   300,  0, {2, 3, 4, 5, 6, 7, 8, 9, 20},     off_cases);
+    // Crosses spread_scalar (<=64 rows, <=1 MiB, <=64 tok -> NT=1) vs grouped scalar NT=8 (>64 tok / >64 rows / >1 MiB).
+    check_mv("mv_f32",         37,   777,  0, {2, 6, 8, 64, 70},                {});
+    check_mv("mv_f32",         72,   300,  0, {6, 8},                           {{6, 1, 0}, {8, 0, 1}, {9, 0, 1}});
+    check_mv("mv_f32",         72,   301,  0, {2, 6, 8, 13},                    {});
+    check_mv("mv_f32",         64,  4097,  0, {2, 6, 8, 9},                     {});
+    check_mv("mv_f32",          1,     3,  0, {2, 6, 9},                        {});
+    check_mv("mv_f32",          1,     4,  0, {2, 6, 9},                        {{6, 1, 0}});
+    check_mv("mv_f32 split-K", 24, 16384, 32, {2, 3, 4, 5, 6, 7, 8, 9, 20, 70}, off_cases);
+    check_mv("mv_f32 split-K", 24, 16385, 32, {2, 6, 8, 9},                     {});
+    check_mv("mv_f32 split-K",  1,     4,  8, {2, 6, 9},                        {{6, 0, 1}});
+    {   // Clamped scalar tail (t >= n -> token 0): NaN/Inf in token 0 must not taint valid tokens 1..n-1.
+        const int r = 72, c = 301, nc = 6;
+        auto W = rnd(size_t(r) * size_t(c)), x = rnd(size_t(nc) * size_t(c));
+        x[0] = std::numeric_limits<float>::quiet_NaN();
+        x[1] = std::numeric_limits<float>::infinity();
+        float * dW = dev(W), * dx = dev(x), * dy = dev0<float>(size_t(nc) * size_t(r)), * dy1 = dev0<float>(size_t(r));
+        tqllm_cuda::common::mv_f32(dW, dx, dy, r, c, nc, nullptr);
+        const auto got = host(dy, size_t(nc) * size_t(r));
+        std::vector<float> tail_got(got.begin() + r, got.end()), tail_seq;
+        for (int t = 1; t < nc; ++t) {
+            tqllm_cuda::common::mv_f32(dW, dx + size_t(t) * size_t(c), dy1, r, c, 1, nullptr);
+            const auto row = host(dy1, size_t(r));
+            tail_seq.insert(tail_seq.end(), row.begin(), row.end());
         }
-        compare(("chunk == steps: mv_f32 split-K, " + std::to_string(nc) + " columns").c_str(), host(dy2, s1.size()), s1, 0.f);
+        compare_bits("mv_f32 scalar tail ignores NaN/Inf in token 0", tail_got, tail_seq);
+        cudaFree(dW); cudaFree(dx); cudaFree(dy); cudaFree(dy1);
+    }
+    {   // Boundary crossing kMaxChunk = 8 * 65535 for both mv_f32 and mv_f32_splitk
+        const int rows = 1, cols = 4, sp = 2, big_n = 8 * 65535 + 3;
+        auto W = rnd(size_t(rows) * cols), x = rnd(size_t(big_n) * cols);
+        float * dW = dev(W), * dx = dev(x), * dy = dev0<float>(size_t(big_n)), * dy1 = dev0<float>(1);
+        float * part = dev0<float>(size_t(big_n) * size_t(sp));
+        auto check_boundary = [&](const char * name, bool use_sk) {
+            cudaMemset(dy, 0, size_t(big_n) * sizeof(float));
+            if (use_sk) tqllm_cuda::common::mv_f32_splitk(dW, dx, dy, part, rows, cols, big_n, sp, nullptr);
+            else tqllm_cuda::common::mv_f32(dW, dx, dy, rows, cols, big_n, nullptr);
+            const auto all = host(dy, size_t(big_n));
+            std::vector<float> got_sub, want_sub;
+            for (int idx : {0, 1, 7, 8 * 65535 - 1, 8 * 65535, 8 * 65535 + 1, big_n - 1}) {
+                if (use_sk) tqllm_cuda::common::mv_f32_splitk(dW, dx + size_t(idx) * cols, dy1, part, rows, cols, 1, sp, nullptr);
+                else tqllm_cuda::common::mv_f32(dW, dx + size_t(idx) * cols, dy1, rows, cols, 1, nullptr);
+                got_sub.push_back(all[size_t(idx)]);
+                want_sub.push_back(host(dy1, 1)[0]);
+            }
+            compare_bits(name, got_sub, want_sub);
+        };
+        check_boundary("chunk == steps: mv_f32 > kMaxChunk", false);
+        check_boundary("chunk == steps: mv_f32 split-K > kMaxChunk", true);
+        cudaFree(dW); cudaFree(dx); cudaFree(dy); cudaFree(dy1); cudaFree(part);
     }
     {   // a prompt chunk's MLA absorbed query / value in groups of 8 tokens (20 tokens: two full groups and a partial one)
         const int nt = 20;

@@ -16,62 +16,167 @@ int blocks(int n, int t) { return (n + t - 1) / t; }
 unsigned grid_capped(int64_t n, int t = 256) { return unsigned(std::min<int64_t>((n + t - 1) / t, 65535)); }
 bool aligned_ptr(const void * p, uintptr_t mask) { return (reinterpret_cast<uintptr_t>(p) & mask) == 0; }
 
-// one warp per row
-__global__ void mv_f32_k(const float * w, const float * x, float * y, int rows, int cols) {
-    const int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31, t = blockIdx.y;
-    if (r >= rows) return;
-    const float * row = w + size_t(r) * cols, * xt = x + size_t(t) * cols;
-    float acc = 0.f;
-    for (int c = lane; c < cols; c += 32) acc += row[c] * xt[c];
-    acc = warp_sum(acc);
-    if (lane == 0) y[size_t(t) * rows + r] = acc;
-}
-
-// grid (rows, splits, n): block sums its column slice of one row
-__global__ void mv_splitk_k(const float * w, const float * x, float * partial, int rows, int cols, int splits) {
-    __shared__ float red[32];
-    const int r = blockIdx.x, sp = blockIdx.y, t = blockIdx.z;
-    const int per = (cols + splits - 1) / splits, c0 = sp * per, c1 = min(cols, c0 + per);
-    const float * row = w + size_t(r) * cols, * xt = x + size_t(t) * cols;
-    float acc = 0.f;
-    for (int c = c0 + threadIdx.x; c < c1; c += blockDim.x) acc += row[c] * xt[c];
-    acc = block_sum(acc, red);
-    if (threadIdx.x == 0) partial[(size_t(t) * rows + r) * splits + sp] = acc;
-}
-
-// grid (rows, splits, input groups of NT): the same column slices and block sums as mv_splitk_k for NT inputs at once
-// (each weight read once per group instead of once per input; per input the same products in the same order, so the
-// same bits). A prompt chunk of 512 rows re-read the FP32 mHC / router / gate matrices 512 times (GB10 1.5K prompt: 2.5 s
-// of 14 s GPU time).
-template <int NT>
-__global__ void mv_splitk_n_k(const float * w, const float * x, float * partial, int rows, int cols, int splits, int n_all) {
-    __shared__ float red[32];
-    const int r = blockIdx.x, sp = blockIdx.y, t0 = blockIdx.z * NT, n = min(NT, n_all - t0);
-    x += size_t(t0) * cols;
-    partial += size_t(t0) * rows * splits;
-    const int per = (cols + splits - 1) / splits, c0 = sp * per, c1 = min(cols, c0 + per);
-    const float * row = w + size_t(r) * cols;
-    float acc[NT];
+// Accumulate NT tokens per thread group across [c0, c1) with stride Step.
+// Dispatch invariant (enforced by dispatch_mv): only NT == 8 may receive a partial token group (n < NT).
+template <int NT, bool Full, int Step>
+__device__ __forceinline__ void mv_acc_vec4(const float4 * __restrict__ row4, const float4 * __restrict__ x4,
+                                            int c4, int c0, int c1, int tid, int n, float (&acc)[NT]) {
+    if constexpr (Full) (void) n;
+    for (int c = c0 + tid; c < c1; c += Step) {
+        const float4 wv = row4[c];
 #pragma unroll
-    for (int t = 0; t < NT; ++t) acc[t] = 0.f;
-    for (int c = c0 + threadIdx.x; c < c1; c += blockDim.x) {
-        const float wv = row[c];
-#pragma unroll
-        for (int t = 0; t < NT; ++t)
-            if (t < n) acc[t] += wv * x[size_t(t) * cols + c];
-    }
-    for (int t = 0; t < n; ++t) {
-        const float v = block_sum(acc[t], red);
-        if (threadIdx.x == 0) partial[(size_t(t) * rows + r) * splits + sp] = v;
+        for (int t = 0; t < NT; ++t) {
+            if constexpr (!Full) {
+                if (t >= n) continue;
+            }
+            const float4 xv = x4[size_t(t) * size_t(c4) + size_t(c)];
+            acc[t] += wv.x * xv.x;
+            acc[t] += wv.y * xv.y;
+            acc[t] += wv.z * xv.z;
+            acc[t] += wv.w * xv.w;
+        }
     }
 }
 
-__global__ void splitk_sum_k(const float * partial, float * y, int count, int splits) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    float v = 0.f;
-    for (int sp = 0; sp < splits; ++sp) v += partial[size_t(i) * splits + sp];
-    y[i] = v;
+template <int NT, bool Full, int Step>
+__device__ __forceinline__ void mv_acc_scalar(const float * __restrict__ row, const float * __restrict__ x,
+                                              int cols, int c0, int c1, int tid, int n, float (&acc)[NT]) {
+    if constexpr (Full) {
+        (void) n;
+        for (int c = c0 + tid; c < c1; c += Step) {
+            const float wv = row[c];
+#pragma unroll
+            for (int t = 0; t < NT; ++t) acc[t] += wv * x[size_t(t) * size_t(cols) + size_t(c)];
+        }
+    } else {
+        // Callers guard n >= 1; clamping unused tail tokens to token 0 avoids per-load branching on !vec4 tails.
+        const float * xp[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) xp[t] = x + size_t(t < n ? t : 0) * size_t(cols);
+        for (int c = c0 + tid; c < c1; c += Step) {
+            const float wv = row[c];
+#pragma unroll
+            for (int t = 0; t < NT; ++t) acc[t] += wv * xp[t][c];
+        }
+    }
+}
+
+template <int NT, bool Vec4, bool Full, int Step>
+__device__ __forceinline__ void mv_acc_impl(const float * __restrict__ row, const float * __restrict__ x,
+                                            int ne, int c0, int c1, int tid, int n, float (&acc)[NT]) {
+    if constexpr (Vec4)
+        mv_acc_vec4<NT, Full, Step>(reinterpret_cast<const float4 *>(row), reinterpret_cast<const float4 *>(x),
+                                    ne, c0, c1, tid, n, acc);
+    else
+        mv_acc_scalar<NT, Full, Step>(row, x, ne, c0, c1, tid, n, acc);
+}
+
+template <int NT, bool Vec4, int Step>
+__device__ __forceinline__ void mv_acc(const float * __restrict__ row, const float * __restrict__ x,
+                                       int ne, int c0, int c1, int tid, int n, float (&acc)[NT]) {
+    if constexpr (NT < 8) mv_acc_impl<NT, Vec4, true, Step>(row, x, ne, c0, c1, tid, n, acc);
+    else if (n == NT) mv_acc_impl<NT, Vec4, true, Step>(row, x, ne, c0, c1, tid, n, acc);
+    else mv_acc_impl<NT, Vec4, false, Step>(row, x, ne, c0, c1, tid, n, acc);
+}
+
+// One warp per row, 4 warps/CTA, NT tokens per CTA so W is read once per token group (0-ULP identical to n=1).
+template <int NT, bool Vec4>
+__global__ void __launch_bounds__(128) mv_f32_n_k(const float * __restrict__ w, const float * __restrict__ x,
+                                                  float * __restrict__ y, int rows, int cols, int n_all) {
+    const int r = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5), lane = int(threadIdx.x) & 31;
+    const int t0 = int(blockIdx.y) * NT, n = (NT < 8) ? NT : min(NT, n_all - t0);
+    if (r >= rows || n <= 0) return;
+    const float * row = w + size_t(r) * size_t(cols);
+    x += size_t(t0) * size_t(cols);
+    y += size_t(t0) * size_t(rows);
+    float acc[NT] = {};
+    const int ne = Vec4 ? (cols >> 2) : cols;
+    mv_acc<NT, Vec4, 32>(row, x, ne, 0, ne, lane, n, acc);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (NT < 8 || t < n) {
+            const float v = warp_sum(acc[t]);
+            if (lane == 0) y[size_t(t) * size_t(rows) + size_t(r)] = v;
+        }
+    }
+}
+
+// Grid (rows, splits, input groups of NT): column slices summed per block with a single barrier across NT tokens
+// (each weight read once per group; per input the same products and reduction tree as NT=1, so bit-identical).
+template <int NT, bool Vec4>
+__global__ void __launch_bounds__(256) mv_splitk_n_k(const float * __restrict__ w, const float * __restrict__ x,
+                                                     float * __restrict__ partial, int rows, int cols, int splits,
+                                                     int n_all) {
+    static_assert(NT >= 1 && NT <= 8, "mv_splitk_n_k requires NT <= 8 (one warp per token)");
+    __shared__ float red[NT][8];
+    const int r = int(blockIdx.x), sp = int(blockIdx.y), t0 = int(blockIdx.z) * NT;
+    const int n = (NT < 8) ? NT : min(NT, n_all - t0);
+    if (n <= 0) return;
+    x += size_t(t0) * size_t(cols);
+    partial += size_t(t0) * size_t(rows) * size_t(splits);
+    const float * row = w + size_t(r) * size_t(cols);
+    float acc[NT] = {};
+    const int ne = Vec4 ? (cols >> 2) : cols;
+    const int per = int((int64_t(ne) + int64_t(splits) - 1) / int64_t(splits));
+    const int64_t c0_64 = int64_t(sp) * int64_t(per);
+    const int c0 = c0_64 < int64_t(ne) ? int(c0_64) : ne;
+    const int c1 = (c0_64 + int64_t(per)) < int64_t(ne) ? int(c0_64 + int64_t(per)) : ne;
+    mv_acc<NT, Vec4, 256>(row, x, ne, c0, c1, int(threadIdx.x), n, acc);
+    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (NT < 8 || t < n) {
+            const float v = warp_sum(acc[t]);
+            if (lane == 0) red[t][warp] = v;
+        }
+    }
+    __syncthreads();
+    if (warp < n) {
+        const float v = warp_sum(lane < 8 ? red[warp][lane] : 0.f);
+        if (lane == 0) partial[(size_t(warp) * size_t(rows) + size_t(r)) * size_t(splits) + size_t(sp)] = v;
+    }
+}
+
+__global__ void splitk_sum_k(const float * partial, float * y, int64_t count, int splits) {
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
+        float v = 0.f;
+        for (int sp = 0; sp < splits; ++sp) v += partial[size_t(i) * size_t(splits) + size_t(sp)];
+        y[i] = v;
+    }
+}
+
+template <int NT, bool Vec4> struct MvCfg {
+    static constexpr int nt = NT;
+    static constexpr bool vec4 = Vec4;
+};
+
+template <class Launch>
+void dispatch_mv(const float * w, const float * x, int cols, int n, bool spread_scalar, Launch && launch) {
+    const bool vec4 = ((cols & 3) == 0) && aligned_ptr(w, 15) && aligned_ptr(x, 15);
+    constexpr int kMaxChunk = 8 * 65535;
+    for (int t0 = 0; t0 < n;) {
+        const int cn = std::min(kMaxChunk, n - t0);
+        const unsigned gt = unsigned((cn + 7) / 8);
+        if (vec4) {
+            switch (cn) {
+                case 1: launch(MvCfg<1, true>{}, t0, cn, 1u); break;
+                case 2: launch(MvCfg<2, true>{}, t0, cn, 1u); break;
+                case 3: launch(MvCfg<3, true>{}, t0, cn, 1u); break;
+                case 4: launch(MvCfg<4, true>{}, t0, cn, 1u); break;
+                case 5: launch(MvCfg<5, true>{}, t0, cn, 1u); break;
+                case 6: launch(MvCfg<6, true>{}, t0, cn, 1u); break;
+                case 7: launch(MvCfg<7, true>{}, t0, cn, 1u); break;
+                default: launch(MvCfg<8, true>{}, t0, cn, gt); break;
+            }
+        } else if (cn == 1 || (spread_scalar && cn <= 65535)) {
+            launch(MvCfg<1, false>{}, t0, cn, unsigned(cn));
+        } else {
+            launch(MvCfg<8, false>{}, t0, cn, gt);
+        }
+        check_launch("common kernel: ");
+        t0 += cn;
+    }
 }
 
 __global__ void gather_cols_k(const float * in, int stride, int off, int width, int count, float * out) {
@@ -318,17 +423,29 @@ __global__ void argmax_k(const float * x, int n, IdxT * out, IdxT empty_marker) 
 
 void mv_f32(const float * w, const float * x, float * y, int rows, int cols, int n, cudaStream_t s) {
     if (rows <= 0 || cols <= 0 || n <= 0) return;
-    mv_f32_k<<<dim3(blocks(rows, 8), n), 256, 0, s>>>(w, x, y, rows, cols);
-    check_launch("common kernel: ");
+    const unsigned gx = unsigned((int64_t(rows) + 3) / 4);
+    // Small L2-resident scalar matrices (<= 1 MiB, <= 64 rows, <= 64 tokens) underfill SMs at NT=8;
+    // spreading tokens across grid.y with NT=1 increases available parallelism with 0-ULP parity to n=1.
+    constexpr int64_t kSmallMatFloats = (1LL << 20) / int64_t(sizeof(float));
+    const bool spread_scalar = (rows <= 64 && int64_t(rows) * int64_t(cols) <= kSmallMatFloats && n <= 64);
+    dispatch_mv(w, x, cols, n, spread_scalar, [&](auto cfg, int t0, int cn, unsigned gt) {
+        using C = decltype(cfg);
+        mv_f32_n_k<C::nt, C::vec4><<<dim3(gx, gt), 128, 0, s>>>(
+            w, x + size_t(t0) * size_t(cols), y + size_t(t0) * size_t(rows), rows, cols, cn);
+    });
 }
 void mv_f32_splitk(const float * w, const float * x, float * y, float * partial, int rows, int cols, int n, int splits,
                        cudaStream_t s) {
     if (rows <= 0 || cols <= 0 || n <= 0 || splits <= 0) return;
-    // groups of 8 inputs (16 / 32 spill: GB10 2,800 x 288 x 4096 takes 16 / 22 / 41 ms at 8 / 16 / 32)
-    if (n > 1) mv_splitk_n_k<8><<<dim3(rows, splits, (n + 7) / 8), 256, 0, s>>>(w, x, partial, rows, cols, splits, n);
-    else mv_splitk_k<<<dim3(rows, splits, n), 256, 0, s>>>(w, x, partial, rows, cols, splits);
-    check_launch("common kernel: ");
-    splitk_sum_k<<<blocks(rows * n, 256), 256, 0, s>>>(partial, y, rows * n, splits);
+    // groups of up to 8 inputs (16 / 32 spill: GB10 2,800 x 288 x 4096 takes 16 / 22 / 41 ms at 8 / 16 / 32)
+    dispatch_mv(w, x, cols, n, /*spread_scalar=*/false, [&](auto cfg, int t0, int cn, unsigned gt) {
+        using C = decltype(cfg);
+        mv_splitk_n_k<C::nt, C::vec4><<<dim3(unsigned(rows), unsigned(splits), gt), 256, 0, s>>>(
+            w, x + size_t(t0) * size_t(cols), partial + size_t(t0) * size_t(rows) * size_t(splits),
+            rows, cols, splits, cn);
+    });
+    const int64_t total_out = int64_t(rows) * int64_t(n);
+    splitk_sum_k<<<grid_capped(total_out, 256), 256, 0, s>>>(partial, y, total_out, splits);
     check_launch("common kernel: ");
 }
 void gather_cols(const float * in, int stride, int off, int width, int n, float * out, cudaStream_t s) {
