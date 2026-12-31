@@ -728,14 +728,42 @@ inline MhspQsaImportArgs mhsp_qsa_import_args(
     return {nb, false, true};
 }
 
-// Qwen4 MHSP suffix prefill disables MTP and DFlash2 drafting/injection because MHSP pages
-// carry trunk state only (has_mtp == 0) and decode speculation is disabled below mk_pos.
-inline bool mhsp_prefill_uses_mtp(bool mk_active, bool has_mtp_cache, int drafts, bool self_spec) noexcept {
-    return !mk_active && has_mtp_cache && drafts > 0 && !self_spec;
+// Qwen4 MHSP suffix prefill allows opt-in native MTP speculative decoding when single-slot,
+// non-split, non-self-spec, MTP expert cache is loaded, and drafts > 0 (MTP KV starts empty at 0
+// and records suffix-scoped pairs [mk_pos .. mk_pos + suffix_len) with zero prefix leakage).
+// Multi-slot, layer-split, self-spec, DFlash2-only, or drafts <= 0 fail closed to false.
+inline bool mhsp_prefill_uses_mtp(
+    bool mk_active, bool has_mtp_cache, int drafts, bool self_spec,
+    bool split = false, size_t nslots = 1) noexcept {
+    if (!has_mtp_cache || drafts <= 0 || self_spec) return false;
+    if (mk_active && (split || nslots != 1)) return false;
+    return true;
 }
 
+// DFlash2 remains disabled on MHSP requests because MHSP pages do not carry prefix hidden states.
 inline bool mhsp_prefill_uses_dflash(bool mk_active, bool request_uses_dflash) noexcept {
     return !mk_active && request_uses_dflash;
+}
+
+// Verify suffix-scoped MTP KV alignment with trunk position under active MHSP:
+//   trunk_pos == mk_pos + mtp_len, mtp_len >= mtp_floor >= 1.
+inline bool mhsp_mtp_offset_invariant_ok(
+    uint32_t mk_pos, int trunk_pos, int mtp_len, int mtp_floor) noexcept {
+    if (mk_pos == 0u || mtp_floor < 1 || mtp_len < mtp_floor) return false;
+    return static_cast<int64_t>(trunk_pos) ==
+           static_cast<int64_t>(mk_pos) + static_cast<int64_t>(mtp_len);
+}
+
+// Verify speculative verify/rollback never crosses below the injected MHSP prefix boundary
+// or the suffix-scoped MTP floor: spec_pos0 >= mk_pos + mtp_floor, accepted_m >= 1,
+// and mtp_len >= mtp_floor.
+inline bool mhsp_rollback_floor_ok(
+    uint32_t mk_pos, int spec_pos0, int accepted_m, int mtp_len, int mtp_floor) noexcept {
+    if (mk_pos == 0u || accepted_m < 1 || mtp_floor < 1 || mtp_len < mtp_floor) return false;
+    const int64_t suffix_end = static_cast<int64_t>(mk_pos) + static_cast<int64_t>(mtp_floor);
+    if (static_cast<int64_t>(spec_pos0) < suffix_end) return false;
+    const int64_t committed_pos = static_cast<int64_t>(spec_pos0) + static_cast<int64_t>(accepted_m);
+    return committed_pos > static_cast<int64_t>(mk_pos) && committed_pos >= suffix_end + 1;
 }
 
 }  // namespace tqllm

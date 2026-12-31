@@ -420,7 +420,7 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
     refused_ = false;
     S().req_drafts_ = drafts;
     const bool had_mk = S().mk_guard_.active();
-    if (!had_mk) S().mk_no_spec_ = false;
+    if (!had_mk) { S().mk_no_spec_ = false; S().mk_mtp_floor_ = 0; }
     auto * two_rank_single_slot = split_prefill_setup_peer(f_.cp->run.split.get(), slots_.size());
     bool agreed_failure = false;
     in_hand_ = 0;
@@ -490,7 +490,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     const size_t reserve = tqllm::flashnext::reply_reserve_rows(count, tqllm::flashnext::kv_grow_reply_on() && cur_imgs.empty());
     const bool kv_host = kv_host_enabled(f_.cp.get());
     const size_t kv_keep = size_t(fn_kv_host_keep(*f_.cp)); const int kv_cards = tqllm::flashnext::kv_world(bool(f_.cp->run.split), f_.cp->run.small_card, f_.cp->run.ranges.size());
-    const bool need_mtp = tqllm::mhsp_prefill_uses_mtp(mk_active, f_.mtp_cache != nullptr, f_.drafts, f_.cp->run.self_spec);
+    const int mtp_drafts = mk_active ? (S().mk_no_spec_ ? 0 : S().req_drafts_) : f_.drafts;
+    const bool need_mtp = tqllm::mhsp_prefill_uses_mtp(
+        mk_active, f_.mtp_cache != nullptr, mtp_drafts, f_.cp->run.self_spec,
+        bool(f_.cp->run.split), slots_.size());
     auto host_ram = [&](size_t rows, bool new_state) {  // this request's, on `rows` rows of state
         const uint64_t ring_left = 2 * (f_.tier_ring_half - std::min<uint64_t>(f_.tier_ring_half, DecodeModel::stage().ring_half_bytes()));
         const bool host_pages = kv_host && tqllm::flashnext::kv_vmm_pages(
@@ -1587,11 +1590,11 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             if (S().ledger_ && !S().ledger_->borrowed_layers().empty() && f_.mtp_cache) {
                 f_.mtp_cache->clear(); ++f_.cp->rt.bank_epoch;
             }
-            if (need_mtp && tqllm::flashnext::prefill_residuals_on_host(head, chunk) && f_.res_host_cap < size_t(P) * W) {
+            if (need_mtp && tqllm::flashnext::prefill_residuals_on_host(head, chunk) && f_.res_host_cap < size_t(T) * W) {
                 if (f_.res_host) ck(cudaFreeHost(f_.res_host));
                 f_.res_host = nullptr; f_.res_host_cap = 0;
-                ck(tqllm::pin_host(reinterpret_cast<void **>(&f_.res_host), size_t(P) * W * sizeof(float)));
-                f_.res_host_cap = size_t(P) * W;
+                ck(tqllm::pin_host(reinterpret_cast<void **>(&f_.res_host), size_t(T) * W * sizeof(float)));
+                f_.res_host_cap = size_t(T) * W;
             }
         }
         mem_note("residual host buffer ready"); stamp("KV + residual host buffer ready");
@@ -1706,7 +1709,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             lap(mtp_ms, tl);
         }
         stamp("first token picked");
-        if (host_res && need_mtp && head && !kv_inline && f_.mtp_cache) ck(cudaMemcpyAsync(f_.res_host + size_t(b) * W, S().model_->res_keep->p, size_t(e - b) * W * sizeof(float), cudaMemcpyDeviceToHost, nullptr));
+        if (host_res && need_mtp && head && !kv_inline && f_.mtp_cache) ck(cudaMemcpyAsync(f_.res_host + size_t(b - P0) * W, S().model_->res_keep->p, size_t(e - b) * W * sizeof(float), cudaMemcpyDeviceToHost, nullptr));
         if (host_res) mem_note("chunk done");
         else if (need_mtp && head && !kv_inline && f_.mtp_cache) { catch_up(b, e, S().model_->res_keep->p); lap(mtp_ms, tl); }
         for (int w = 0; w < 2; ++w) if (kept[w] && e == kept[w]) { take_kept(S(), w, -1); taken[w] = 1; }
@@ -1867,7 +1870,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             for (int b = P0; b < P; b += chunk)
                 for (int q = b, e = std::min(P, b + chunk); q < e; q += rb) {
                     const int qe = std::min(e, q + rb);
-                    ck(cudaMemcpyAsync(res->p, f_.res_host + size_t(q) * W, size_t(qe - q) * W * sizeof(float), cudaMemcpyHostToDevice, nullptr));
+                    ck(cudaMemcpyAsync(res->p, f_.res_host + size_t(q - P0) * W, size_t(qe - q) * W * sizeof(float), cudaMemcpyHostToDevice, nullptr));
                     catch_up(q, qe, res->p);
                 }
         }
@@ -1882,6 +1885,12 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     if (!host_res && kv_inline) {  // a turn prompt in one chunk: the whole MTP layer for its last position
         if (g_arena) g_arena->used = 0;
         draft_noise(1); S().d1_ = S().model_->mtp_batch({S().out_[0]}, last_res->p); last_res.reset();
+    }
+    if (mk_active && need_mtp) {
+        require(tqllm::mhsp_mtp_offset_invariant_ok(
+                    S().mk_guard_.injected_prefix_end(), S().model_->position, S().model_->mtp_att.len, T),
+                "mongrel_kv_invalid: MHSP suffix MTP offset invariant violated after prefill");
+        S().mk_mtp_floor_ = S().model_->mtp_att.len;
     }
     if (!tail_refilled && !host_res && (turn ? turn_lm : T >= 256) && chunk >= 256) S().model_->release_prefill();
     else if (tail_refilled && f_.cp->fp8_device_bytes() > 0) {

@@ -1661,13 +1661,76 @@ void test_pr_review_regressions() {
         CHECK(qsa_clamp.normalized_blocks == 128 && !qsa_clamp.pass_pooled && qsa_clamp.pass_normalized,
               "MHSP QSA import must clamp normalized_blocks to n_pos / pool_stride");
 
-        // MHSP suffix prefill must disable both MTP catch-up and DFlash2 capture/inject.
-        CHECK(!mhsp_prefill_uses_mtp(true, true, 4, false), "mk_active must disable MTP prefill catch-up");
+        // MHSP suffix prefill allows opt-in native MTP on single-slot non-split non-self-spec requests
+        // when MTP cache is loaded and drafts > 0; DFlash2, multi-slot, split, self_spec, and drafts <= 0 fail closed.
+        CHECK(mhsp_prefill_uses_mtp(true, true, 4, false),
+              "mk_active with MTP cache, drafts>0, single-slot must allow native MTP");
+        CHECK(mhsp_prefill_uses_mtp(true, true, 4, false, false, 1),
+              "mk_active explicit single-slot non-split must allow native MTP");
+        CHECK(!mhsp_prefill_uses_mtp(true, false, 4, false, false, 1),
+              "mk_active without MTP cache (DFlash2-only/plain) must fail closed");
+        CHECK(!mhsp_prefill_uses_mtp(true, true, 0, false, false, 1),
+              "mk_active with drafts==0 must fail closed");
+        CHECK(!mhsp_prefill_uses_mtp(true, true, -1, false, false, 1),
+              "mk_active with negative drafts must fail closed");
+        CHECK(!mhsp_prefill_uses_mtp(true, true, 4, true, false, 1),
+              "mk_active with self_spec must fail closed");
+        CHECK(!mhsp_prefill_uses_mtp(true, true, 4, false, true, 1),
+              "mk_active with layer split must fail closed");
+        CHECK(!mhsp_prefill_uses_mtp(true, true, 4, false, false, 2),
+              "mk_active with multi-slot (nslots > 1) must fail closed");
+        CHECK(!mhsp_prefill_uses_mtp(true, true, 4, false, false, 0),
+              "mk_active with nslots == 0 must fail closed");
         CHECK(mhsp_prefill_uses_mtp(false, true, 4, false), "non-MHSP prefill must preserve MTP catch-up");
+        CHECK(mhsp_prefill_uses_mtp(false, true, 4, false, true, 4),
+              "non-MHSP split/multi-slot prefill must preserve MTP catch-up");
         CHECK(!mhsp_prefill_uses_mtp(false, true, 4, true), "self_spec must keep MTP prefill disabled");
-        CHECK(!mhsp_prefill_uses_dflash(true, true), "mk_active must disable DFlash2 prefill capture/inject");
+        CHECK(!mhsp_prefill_uses_mtp(false, true, 0, false), "drafts==0 must keep MTP prefill disabled");
+        CHECK(!mhsp_prefill_uses_dflash(true, true), "mk_active must keep DFlash2 prefill capture/inject disabled");
         CHECK(mhsp_prefill_uses_dflash(false, true), "non-MHSP prefill must preserve DFlash2 capture/inject");
         CHECK(!mhsp_prefill_uses_dflash(false, false), "non-MHSP non-DFlash request must stay false");
+
+        // Suffix-scoped MTP KV offset invariants (0 -> suffix_len -> suffix_len + gen) and rollback floor guards.
+        {
+            constexpr uint32_t kMkPos = 512u;
+            // Edge case: 1-token suffix (T == 1) after MHSP hydration.
+            CHECK(mhsp_mtp_offset_invariant_ok(kMkPos, 513, 1, 1),
+                  "1-token suffix must satisfy trunk_pos == mk_pos + mtp_len");
+            CHECK(mhsp_rollback_floor_ok(kMkPos, 513, 1, 1, 1),
+                  "1-token suffix decode step accepting m=1 must pass rollback floor guard");
+
+            // Multi-token suffix + multi-step speculative progression.
+            constexpr int kSuffixLen = 37;
+            int trunk_pos = static_cast<int>(kMkPos) + kSuffixLen;
+            int mtp_len = kSuffixLen;
+            CHECK(mhsp_mtp_offset_invariant_ok(kMkPos, trunk_pos, mtp_len, kSuffixLen),
+                  "post-prefill suffix offset invariant must hold");
+            for (int accepted_m : {1, 3, 2, 4, 1}) {
+                const int spec_pos0 = trunk_pos;
+                CHECK(mhsp_rollback_floor_ok(kMkPos, spec_pos0, accepted_m, mtp_len, kSuffixLen),
+                      "valid speculative accept m=%d at pos0=%d must pass rollback floor", accepted_m, spec_pos0);
+                trunk_pos = spec_pos0 + accepted_m;
+                mtp_len += accepted_m;
+                CHECK(mhsp_mtp_offset_invariant_ok(kMkPos, trunk_pos, mtp_len, kSuffixLen),
+                      "post-step MTP offset invariant must preserve trunk_pos - mtp_len == mk_pos");
+            }
+
+            // Fail-closed guard rejections.
+            CHECK(!mhsp_mtp_offset_invariant_ok(kMkPos, 549, 549, kSuffixLen),
+                  "mtp_len aliasing trunk_pos instead of suffix-scoped offset must fail");
+            CHECK(!mhsp_mtp_offset_invariant_ok(kMkPos, 549, 36, kSuffixLen),
+                  "mtp_len below suffix floor must fail");
+            CHECK(!mhsp_mtp_offset_invariant_ok(0u, 37, 37, kSuffixLen),
+                  "zero mk_pos must fail offset invariant");
+            CHECK(!mhsp_rollback_floor_ok(kMkPos, static_cast<int>(kMkPos), 1, kSuffixLen, kSuffixLen),
+                  "spec_pos0 at mk_pos (below suffix boundary) must fail rollback floor");
+            CHECK(!mhsp_rollback_floor_ok(kMkPos, static_cast<int>(kMkPos) - 1, 2, kSuffixLen, kSuffixLen),
+                  "spec_pos0 below mk_pos must fail rollback floor");
+            CHECK(!mhsp_rollback_floor_ok(kMkPos, static_cast<int>(kMkPos) + kSuffixLen, 0, kSuffixLen, kSuffixLen),
+                  "accepted_m == 0 must fail rollback floor");
+            CHECK(!mhsp_rollback_floor_ok(kMkPos, static_cast<int>(kMkPos) + kSuffixLen, 1, kSuffixLen - 1, kSuffixLen),
+                  "mtp_len below mtp_floor must fail rollback floor");
+        }
 
         // Verify tracked Qwen4 sample prompt and manifest stay in sync.
         const fs::path sample_dir = fs::path(__FILE__).parent_path().parent_path() / "tools" / "mongrelkv";

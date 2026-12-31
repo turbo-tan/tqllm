@@ -221,6 +221,7 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
         PendingImages img_pending_;
         int req_drafts_ = 0;
         bool mk_no_spec_ = false;
+        int mk_mtp_floor_ = 0;
         std::string cache_salt_;
         tqllm::MongrelKvSpecGuard mk_guard_;
         std::vector<uint32_t> mk_tok_hist_;
@@ -407,7 +408,9 @@ public:
         }
         sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
         sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear(); sl.held_seq_.clear(); sl.held_ = 0;
+        sl.ctx_.clear(); sl.ctx_index_.reset();
         sl.mk_no_spec_ = false;
+        sl.mk_mtp_floor_ = 0;
         sl.mk_guard_.disarm(); sl.mk_tok_hist_.clear();
     }
     // without the prompt cache a finished request's model goes, unless it is small enough to keep for the next one
@@ -494,8 +497,13 @@ public:
             S().live_ = S().snap_ = 0;
             S().seq_.clear();
             S().imgs_.clear();
+            S().ctx_.clear();
+            S().ctx_index_.reset();
             S().drop_snapshot(); S().drop_alt(); S().drop_grid(); S().drop_block();
+            (void) cudaDeviceSynchronize();
             S().model_.reset();
+            S().mk_no_spec_ = false;
+            S().mk_mtp_floor_ = 0;
             S().mk_guard_.disarm();
             S().mk_tok_hist_.clear();
         } else if (!caching()) {
@@ -544,7 +552,12 @@ public:
     bool has_drafter() const override { return f_.cp->has_mtp || f_.drafter != nullptr; }
     // MTP drafts this request (--drafter auto: a sampled one); set_sampling runs first, so tqserve's MTP depth applies
     bool native_mtp() const override {
-        return f_.cp->has_mtp && (!f_.drafter || tqllm::flashnext::request_uses_mtp(true, bool(f_.mtp_cache), slots_[size_t(cur_)].temp_));
+        const auto & sl = slots_[size_t(cur_)];
+        if (sl.mk_guard_.active()) {
+            return f_.cp->has_mtp && f_.mtp_cache != nullptr && f_.drafts > 0 &&
+                   !f_.cp->run.self_spec && !f_.cp->run.split && slots_.size() == 1;
+        }
+        return f_.cp->has_mtp && (!f_.drafter || tqllm::flashnext::request_uses_mtp(true, bool(f_.mtp_cache), sl.temp_));
     }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) override {
         S().presence_ = presence > 0.f ? presence : 0.f;

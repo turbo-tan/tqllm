@@ -19,6 +19,8 @@
 #include "mongrelkv.hpp"
 #include "mongrelkv_fast.hpp"
 #include "mongrelkv_serve.hpp"
+#include "src/models/qwen/qwen4exp/decode_rules.hpp"
+#include "src/models/qwen/qwen4exp/dflash_rules.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1274,5 +1276,79 @@ void test_mongrelkv_perf_hardening() {
               "GPU cache key must separate context lengths");
         CHECK(!(k1 == MongrelKvGpuCacheKey::from_verified(p, 8192u, 0xBEEFu, 1u)),
               "GPU cache key must separate model geometries");
+    }
+
+    // 6. MHSP pages carrying has_mtp != 0 must stay fail-closed in plan_mhsp_hydration()
+    //    until explicit MTP layer hydration is implemented.
+    {
+        const auto base_wire = make_test_mhsp_wire(/*kv_type=*/0u, /*rec_quant=*/0u, 8u);
+        mk_mhsp_page_t page{};
+        const mk_status_t dec_st = mk_mhsp_decode(base_wire.data(), base_wire.size(), &page);
+        CHECK(dec_st == MK_OK, "decode base test MHSP wire failed: %d", int(dec_st));
+        if (dec_st == MK_OK) {
+            // Append one valid MTP layer row (layer_id = n_layers, layer_type = MK_MHSP_LAYER_TYPE_MTP, KV only).
+            const size_t n_old = page.n_layer_rows;
+            std::vector<mk_mhsp_layer_t> layers(n_old + 1u);
+            for (size_t i = 0; i < n_old; ++i) layers[i] = page.layers[i];
+            mk_mhsp_layer_t mtp_row{};
+            mtp_row.row.layer_id = static_cast<uint16_t>(page.header.n_layers);
+            mtp_row.row.layer_type = MK_MHSP_LAYER_TYPE_MTP;
+            mtp_row.row.presence = MK_MHSP_PRESENCE_KV;
+            mtp_row.row.pool_stride = page.layers[1].row.pool_stride;
+            mtp_row.row.n_pool = page.layers[1].row.n_pool;
+            mtp_row.k_bytes = page.layers[1].k_bytes;
+            mtp_row.v_bytes = page.layers[1].v_bytes;
+            mtp_row.kv_bytes_len = page.layers[1].kv_bytes_len;
+            layers[n_old] = mtp_row;
+
+            mk_mhsp_page_t with_mtp = page;
+            with_mtp.header.has_mtp = 1u;
+            with_mtp.layers = layers.data();
+            with_mtp.n_layer_rows = layers.size();
+
+            uint8_t * raw = nullptr;
+            size_t raw_len = 0u;
+            const mk_status_t enc_st = mk_mhsp_encode(&with_mtp, MK_RECURRENT_FP32, &raw, &raw_len);
+            CHECK(enc_st == MK_OK && raw != nullptr && raw_len > 0u,
+                  "mk_mhsp_encode with has_mtp=1 failed: %d", int(enc_st));
+            if (enc_st == MK_OK && raw != nullptr) {
+                std::vector<uint8_t> mtp_wire(raw, raw + raw_len);
+                mk_free(raw);
+
+                MongrelKvConfig cfg = MongrelKvConfig::disabled();
+                cfg.allow_inline_pages = true;
+                MongrelKvLoadRequest lr;
+                lr.has_inline_page = true;
+                lr.inline_page_bytes = mtp_wire;
+                MongrelKvVerifiedPage vp;
+                const auto verr = load_and_verify_mongrel_kv(cfg, lr, vp);
+                CHECK(verr.ok(), "load_and_verify_mongrel_kv for has_mtp=1 wire failed: %s", verr.message.c_str());
+                if (verr.ok()) {
+                    MhspTargetContract contract;
+                    contract.supports_mhsp = true;
+                    contract.context_length = 4096u;
+                    MhspHydrationPlan plan;
+                    const auto perr = plan_mhsp_hydration(vp, contract, plan);
+                    CHECK(!perr.ok() && perr.kind == MongrelKvErrorKind::UnsupportedArchitecture,
+                          "MHSP page with has_mtp=1 must fail closed as UnsupportedArchitecture (got ok=%d code=%s)",
+                          perr.ok() ? 1 : 0, perr.code.c_str());
+                }
+            }
+            mk_mhsp_page_free(&page);
+        }
+    }
+
+    // 7. Qwen4 Flash-Next MTP + MHSP policy rules (moved from decode_rules.cpp to respect 2000-line tree hygiene)
+    {
+        using namespace tqllm::flashnext;
+        CHECK(!request_uses_dflash(false, true, 0.f) && request_uses_mtp(false, true, 0.f) &&
+                  !request_uses_dflash(false, true, 1.f) && request_uses_mtp(false, true, 1.f),
+              "MHSP with DFlash2 suppressed: MTP must handle both greedy and sampled");
+        LiveDraftWindow ldw;
+        int dummy_calls = 0;
+        CHECK(agree_split_drafts(false, false, 4, 3, ldw, false, [&](int &) { ++dummy_calls; }, false) == 4 &&
+                  agree_split_drafts(false, false, 4, 3, ldw, false, [&](int &) { ++dummy_calls; }, true) == 0 &&
+                  dummy_calls == 0,
+              "agree_split_drafts must honor explicit req_drafts when spec enabled and zero when mk_no_spec");
     }
 }
