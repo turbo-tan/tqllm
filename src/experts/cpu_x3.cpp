@@ -1138,7 +1138,7 @@ void x3_matmul_kslice(const X3BodyView & w, const float * const * xh_slice, int 
                       int nt_lo, int nt_hi, bool stream_once) {
     const int tiles_n = w.rows / 16;
     if (nt_hi < 0) nt_hi = tiles_n;
-    if (!w.trellis || w.kh < 2 || w.kh > 12 || !xh_slice || !acc_ptrs || m <= 0 ||
+    if (!w.trellis || !x3_mul1_words_ok(size_t(w.kh) * 8u) || !xh_slice || !acc_ptrs || m <= 0 ||
         kt0 < 0 || kt1 <= kt0 || kt1 > w.cols / 16 || nt_lo < 0 || nt_hi <= nt_lo || nt_hi > tiles_n)
         throw std::invalid_argument("cpu_x3: invalid x3_matmul_kslice arguments");
 #ifdef TQ_X3_X86
@@ -1188,7 +1188,7 @@ void x3_finalize_band(const X3BodyView & w, int blk128, const float * const * sl
 }
 
 void x3_matmul_block_scalar(const X3BodyView & w, const X3PackedInput & xp, int blk128, float * const * y_blk_ptrs) {
-    if (!w.trellis || !w.svh || !y_blk_ptrs || w.kh < 2 || w.kh > 12 || w.cols != xp.cols || blk128 < 0 || blk128 >= w.rows / 128)
+    if (!w.trellis || !w.svh || !y_blk_ptrs || !x3_mul1_words_ok(size_t(w.kh) * 8u) || w.cols != xp.cols || blk128 < 0 || blk128 >= w.rows / 128)
         throw std::invalid_argument("cpu_x3: invalid x3_matmul_block_scalar arguments");
     const int words = 8 * w.kh;
     const int tiles_k = w.cols / 16;
@@ -1234,7 +1234,7 @@ void x3_matmul_block_scalar(const X3BodyView & w, const X3PackedInput & xp, int 
 }
 
 void x3_matmul_block(const X3BodyView & w, const X3PackedInput & xp, int blk128, float * const * y_blk_ptrs) {
-    if (!w.trellis || !w.svh || !y_blk_ptrs || w.kh < 2 || w.kh > 12 || w.cols != xp.cols || blk128 < 0 || blk128 >= w.rows / 128)
+    if (!w.trellis || !w.svh || !y_blk_ptrs || !x3_mul1_words_ok(size_t(w.kh) * 8u) || w.cols != xp.cols || blk128 < 0 || blk128 >= w.rows / 128)
         throw std::invalid_argument("cpu_x3: invalid x3_matmul_block arguments");
     if (xp.m <= 0) return;
 #ifdef TQ_X3_X86
@@ -1256,7 +1256,7 @@ void x3_matmul_block(const X3BodyView & w, const X3PackedInput & xp, int blk128,
 }
 
 void x3_dequant_f32(const X3BodyView & w, float * out_row_major) {
-    if (!w.trellis || !w.suh || !w.svh || !out_row_major || w.kh < 2 || w.kh > 12 ||
+    if (!w.trellis || !w.suh || !w.svh || !out_row_major || !x3_mul1_words_ok(size_t(w.kh) * 8u) ||
         w.rows <= 0 || w.cols <= 0 || (w.rows & 127) != 0 || (w.cols & 127) != 0) {
         throw std::invalid_argument("cpu_x3: invalid x3_dequant_f32 arguments");
     }

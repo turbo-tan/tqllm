@@ -1194,7 +1194,7 @@ GgufTensor HfFolder::stack(const std::vector<std::string> & modules, bool requir
             if (x3_padded_slot_words(rows, cols, t.slot_bytes) != most || (*slices)[e].rec.words % 8 || (*slices)[e].rec.words < 16)
                 throw std::runtime_error("hf: expert " + modules[e] + " has no padded slot (" + std::to_string(rows) + " x " +
                                          std::to_string(cols) + ", " + std::to_string((*slices)[e].rec.words) +
-                                         " trellis words; needs 128-aligned dims and 1.0 to 6.0 bpw)");
+                                         " trellis words; needs 128-aligned dims and 1.0 to 6.0 or 8.0 bpw)");
         t.slice_layouts = std::move(layouts);
     }
     ShardMaps::ShardTable st(shard_maps());
