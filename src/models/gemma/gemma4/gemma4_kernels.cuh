@@ -208,6 +208,23 @@ void logit_softcap(float * logits, int n, float softcap, cudaStream_t stream);
 // Required FP32 scratch elements for attention_swa split-K decode path.
 size_t attention_swa_split_floats(int n_head, int head_dim, int max_splits);
 
+// Computes the span hint used to pick split-K vs direct decode in attention_swa.
+// Host k_min_pos acts as a sizing hint even when d_k_min_pos != nullptr (pass 0 during CUDA
+// graph capture so launch topology stays invariant across normal and sparse MKKV requests).
+inline int attention_swa_effective_seq(int seq_hint, int sliding_window, int k_min_pos) {
+    int effective_seq = seq_hint;
+    if (sliding_window > 0 && (effective_seq <= 0 || effective_seq > sliding_window)) {
+        effective_seq = sliding_window;
+    }
+    if (k_min_pos > 0 && seq_hint > k_min_pos) {
+        const int span = seq_hint - k_min_pos;
+        if (effective_seq <= 0 || span < effective_seq) {
+            effective_seq = span;
+        }
+    }
+    return effective_seq;
+}
+
 // SWA + KV-sharing GQA attention (supports head_dim up to 512, arbitrary sliding_window, ring-buffered kv_cap).
 //   q:          [rows][n_head][head_dim] BF16
 //   kc, vc:     [kv_cap][n_head_kv][head_dim] BF16 (from own layer or donor layer when kv_shared)
@@ -217,7 +234,8 @@ size_t attention_swa_split_floats(int n_head, int head_dim, int max_splits);
 //   split_part: optional FP32 scratch buffer for rows == 1 split-K decode (size >= attention_swa_split_floats).
 //   seq_hint:   upper bound on attended keys for choosing split count (e.g. bucket size inside a CUDA graph).
 //   k_min_pos:  optional lower bound on attended key positions (>=0, default 0; used by sparse global-only KV hydration).
-//   d_k_min_pos: optional device-memory pointer to a per-layer int32 lower bound (CUDA-graph-safe alternative to k_min_pos).
+//               When d_k_min_pos != nullptr, k_min_pos only guides effective_seq sizing (pass 0 in CUDA graph capture).
+//   d_k_min_pos: optional device-memory pointer to a per-layer int32 lower bound (authoritative mask bound when non-null).
 void attention_swa(
     const bf16 * q,
     const bf16 * kc,

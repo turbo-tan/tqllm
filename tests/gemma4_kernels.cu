@@ -617,6 +617,161 @@ void test_attention_swa_and_splitk(std::mt19937 & rng, cudaStream_t stream) {
     }
 }
 
+void test_attention_swa_d_k_min_pos(std::mt19937 & rng, cudaStream_t stream) {
+    // Pure sizing helper checks: host k_min_pos reduces span in eager mode, 0 keeps graph bucket intact.
+    if (tqllm_gemma4::attention_swa_effective_seq(200, 256, 0) != 200 ||
+        tqllm_gemma4::attention_swa_effective_seq(200, 256, 190) != 10 ||
+        tqllm_gemma4::attention_swa_effective_seq(600, 512, 0) != 512 ||
+        tqllm_gemma4::attention_swa_effective_seq(600, 512, 580) != 20 ||
+        tqllm_gemma4::attention_swa_effective_seq(100, 256, 100) != 100 ||
+        tqllm_gemma4::attention_swa_effective_seq(100, 256, 150) != 100) {
+        std::fprintf(stderr, "FAIL attention_swa_effective_seq helper check\n");
+        std::exit(1);
+    }
+    std::printf("PASS %-32s\n", "attention_swa_effective_seq");
+
+    auto run_case = [&](const char * name, int rows, int n_head, int n_head_kv, int head_dim, int kv_cap,
+                        int swa, int pos0, int max_splits, int host_k_min, int dev_k_min,
+                        bool poison_prefix, bool expect_split_untouched, bool check_split_written) {
+        const float scale = 1.0f;
+        const size_t q_elems = static_cast<size_t>(rows) * n_head * head_dim;
+        const size_t kv_elems = static_cast<size_t>(kv_cap) * n_head_kv * head_dim;
+        const auto hq = rand_bf16(q_elems, rng, -0.25f, 0.25f);
+        auto hkc = rand_bf16(kv_elems, rng, -0.25f, 0.25f);
+        auto hvc = rand_bf16(kv_elems, rng, -0.5f, 0.5f);
+        const auto hkc_clean = hkc;
+        const auto hvc_clean = hvc;
+
+        if (poison_prefix && dev_k_min > 0) {
+            bf16 qnan;
+            const uint16_t qnan_bits = 0x7fc0u;
+            std::memcpy(&qnan, &qnan_bits, sizeof(qnan));
+            for (int kp = 0; kp < dev_k_min && kp < kv_cap; ++kp) {
+                const size_t off = static_cast<size_t>(kp) * n_head_kv * head_dim;
+                for (int i = 0; i < n_head_kv * head_dim; ++i) {
+                    hkc[off + i] = qnan;
+                    hvc[off + i] = qnan;
+                }
+            }
+        }
+
+        bf16 * dq = dalloc<bf16>(q_elems);
+        bf16 * dkc = dalloc<bf16>(kv_elems);
+        bf16 * dvc = dalloc<bf16>(kv_elems);
+        bf16 * dout = dalloc<bf16>(q_elems);
+        int * dpos = dalloc<int>(1);
+        int * dmin = dalloc<int>(1);
+        const size_t split_elems =
+            (max_splits > 0) ? tqllm_gemma4::attention_swa_split_floats(n_head, head_dim, max_splits) : 0u;
+        float * dpart = (split_elems > 0) ? dalloc<float>(split_elems) : nullptr;
+        constexpr float kSentinel = 12345.0f;
+        std::vector<float> hpart_init(split_elems, kSentinel);
+
+        CK(cudaMemcpy(dq, hq.data(), q_elems * sizeof(bf16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dkc, hkc.data(), kv_elems * sizeof(bf16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dvc, hvc.data(), kv_elems * sizeof(bf16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dpos, &pos0, sizeof(int), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dmin, &dev_k_min, sizeof(int), cudaMemcpyHostToDevice));
+        if (dpart) CK(cudaMemcpy(dpart, hpart_init.data(), split_elems * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaStreamSynchronize(cudaStreamPerThread));
+
+        tqllm_gemma4::attention_swa(dq, dkc, dvc, dout, rows, n_head, n_head_kv, head_dim, dpos, kv_cap, swa,
+                                    scale, dpart, max_splits, pos0 + rows, stream, host_k_min, dmin);
+        CK(cudaStreamSynchronize(stream));
+
+        std::vector<bf16> hout(q_elems);
+        CK(cudaMemcpy(hout.data(), dout, q_elems * sizeof(bf16), cudaMemcpyDeviceToHost));
+        if (dpart && (expect_split_untouched || check_split_written)) {
+            std::vector<float> hpart(split_elems);
+            CK(cudaMemcpy(hpart.data(), dpart, split_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            bool any_changed = false;
+            for (float v : hpart) {
+                if (v != kSentinel) {
+                    any_changed = true;
+                    break;
+                }
+            }
+            if (expect_split_untouched && any_changed) {
+                std::fprintf(stderr, "FAIL %s: expected direct path (split_part untouched), but split_p1 ran\n", name);
+                std::exit(1);
+            }
+            if (check_split_written && !any_changed) {
+                std::fprintf(stderr, "FAIL %s: expected split-K path (split_part written), but stayed untouched\n",
+                             name);
+                std::exit(1);
+            }
+        }
+
+        std::vector<float> got(q_elems);
+        std::vector<double> ref(q_elems, 0.0);
+        for (int r = 0; r < rows; ++r) {
+            const int q_pos = pos0 + r;
+            int k_start = (swa > 0 && q_pos + 1 > swa) ? (q_pos + 1 - swa) : 0;
+            const int eff_min = (dev_k_min > 0 && q_pos >= dev_k_min) ? dev_k_min : 0;
+            if (eff_min > k_start) k_start = eff_min;
+            for (int h = 0; h < n_head; ++h) {
+                const int kv_h = (h * n_head_kv) / n_head;
+                const size_t q_off = (static_cast<size_t>(r) * n_head + h) * head_dim;
+                std::vector<double> scores;
+                double m = -1e300;
+                for (int kp = k_start; kp <= q_pos; ++kp) {
+                    const int slot = kp % kv_cap;
+                    const size_t k_off = (static_cast<size_t>(slot) * n_head_kv + kv_h) * head_dim;
+                    double dot = 0.0;
+                    for (int d = 0; d < head_dim; ++d) {
+                        dot += static_cast<double>(bf16_to_f32(hq[q_off + d])) * bf16_to_f32(hkc_clean[k_off + d]);
+                    }
+                    scores.push_back(dot * scale);
+                    m = std::max(m, dot * scale);
+                }
+                double l = 0.0;
+                for (double & s : scores) {
+                    s = std::exp(s - m);
+                    l += s;
+                }
+                for (int d = 0; d < head_dim; ++d) {
+                    double acc = 0.0;
+                    for (int kp = k_start; kp <= q_pos; ++kp) {
+                        const int slot = kp % kv_cap;
+                        const size_t v_off = (static_cast<size_t>(slot) * n_head_kv + kv_h) * head_dim;
+                        acc += scores[static_cast<size_t>(kp - k_start)] * bf16_to_f32(hvc_clean[v_off + d]);
+                    }
+                    ref[q_off + d] = acc / l;
+                    got[q_off + d] = bf16_to_f32(hout[q_off + d]);
+                }
+            }
+        }
+        check_close(name, got, ref, 1.5e-2);
+
+        CK(cudaFree(dq));
+        CK(cudaFree(dkc));
+        CK(cudaFree(dvc));
+        CK(cudaFree(dout));
+        CK(cudaFree(dpos));
+        CK(cudaFree(dmin));
+        if (dpart) CK(cudaFree(dpart));
+    };
+
+    // Fast GQA decode direct (HD=256 and HD=512, effective_seq <= 64) with qNaN-poisoned prefix < d_k_min_pos.
+    run_case("swa_dmin_dec_gqa_direct_256", 1, 8, 2, 256, 128, 64, 80, 16, 0, 68, true, true, false);
+    run_case("swa_dmin_dec_gqa_direct_512", 1, 8, 2, 512, 128, 64, 80, 16, 0, 70, true, true, false);
+    // Fast GQA decode split-K (HD=256 and HD=512, effective_seq > 64) with qNaN-poisoned prefix < d_k_min_pos.
+    run_case("swa_dmin_dec_gqa_split_256", 1, 8, 2, 256, 256, 256, 199, 16, 0, 96, true, false, true);
+    run_case("swa_dmin_dec_gqa_split_512", 1, 8, 2, 512, 256, 0, 199, 16, 0, 80, true, false, true);
+    // Generic split-K decode (HD=64, effective_seq > 128 -> attention_swa_split_p1_k) with qNaN prefix.
+    run_case("swa_dmin_dec_split_p1_64", 1, 8, 2, 64, 256, 256, 199, 16, 0, 100, true, false, true);
+    // Generic split-K decode with short suffix (n_keys < n_splits -> empty-split early return in split_p1_k).
+    run_case("swa_dmin_dec_split_p1_empty_64", 1, 8, 2, 64, 256, 256, 199, 16, 0, 198, true, false, true);
+    // Fast GQA prefill (HD=256 and HD=512) with qNaN prefix < d_k_min_pos, plus block-straddling non-poisoned case.
+    run_case("swa_dmin_prefill_gqa_256", 6, 8, 2, 256, 192, 128, 120, 0, 0, 120, true, false, false);
+    run_case("swa_dmin_prefill_gqa_straddle", 5, 8, 2, 256, 192, 128, 119, 0, 0, 120, false, false, false);
+    run_case("swa_dmin_prefill_gqa_512", 4, 8, 2, 512, 128, 0, 70, 0, 0, 64, true, false, false);
+    // Eager sizing hint vs graph mode: same d_k_min_pos=190, host hint=190 keeps direct path (split_part untouched),
+    // host hint=0 preserves split-K topology (split_part written) while still masking qNaN prefix < 190.
+    run_case("swa_dmin_eager_hint_direct_256", 1, 8, 2, 256, 256, 256, 199, 16, 190, 190, true, true, false);
+    run_case("swa_dmin_graph_zero_split_256", 1, 8, 2, 256, 256, 256, 199, 16, 0, 190, true, false, true);
+}
+
 void test_argmax(cudaStream_t stream) {
     const int n = 262144;
     std::vector<float> h(n, -10.0f);
@@ -652,6 +807,7 @@ int main() {
     test_proportional_rope_and_kv_prep(rng, stream);
     test_ple_and_softcap(rng, stream);
     test_attention_swa_and_splitk(rng, stream);
+    test_attention_swa_d_k_min_pos(rng, stream);
     test_argmax(stream);
 
     CK(cudaStreamDestroy(stream));

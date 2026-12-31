@@ -1610,16 +1610,7 @@ void attention_swa(
         throw std::invalid_argument("gemma4 attention_swa: n_head must be divisible by n_head_kv");
     }
 
-    int effective_seq = seq_hint;
-    if (sliding_window > 0 && (effective_seq <= 0 || effective_seq > sliding_window)) {
-        effective_seq = sliding_window;
-    }
-    if (d_k_min_pos == nullptr && k_min_pos > 0 && seq_hint > k_min_pos) {
-        const int span = seq_hint - k_min_pos;
-        if (effective_seq <= 0 || span < effective_seq) {
-            effective_seq = span;
-        }
-    }
+    const int effective_seq = attention_swa_effective_seq(seq_hint, sliding_window, k_min_pos);
     const int gqa = n_head / n_head_kv;
     const bool aligned16 = ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(kc) |
                              reinterpret_cast<uintptr_t>(vc) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0;

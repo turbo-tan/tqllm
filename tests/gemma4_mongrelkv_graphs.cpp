@@ -355,6 +355,12 @@ void run_test(const fs::path & tmp) {
               std::to_string(gs1.warmups) + "/" + std::to_string(gs1.captures) + "/" +
               std::to_string(gs1.replays) + "/" + std::to_string(gs1.invalidations));
 
+    // Capture a clean pre-injection baseline for Phase 3 (14 prompt + 6 decode -> q_pos up to 19 >= swa_skip_hi=12)
+    // so Phase 3 catches a dropped d_swa_min_pos_ zeroing even though `eng` and `ref` share the same code.
+    const std::vector<uint32_t> p_norm3 = {2u, 8u, 14u, 20u, 26u, 32u, 38u, 44u, 50u, 56u, 6u, 12u, 18u, 24u};
+    const auto out3_base = run_greedy(*ref, p_norm3, 6u);
+    const auto lg3_base = read_logits(*ref);
+
     // Pollute `ref`'s SWA KV rows [0..11] with a completely different prompt so Phase 2 proves
     // `d_swa_min_pos_` dynamically masks stale SWA rows [0..11] inside the captured graph.
     const std::vector<uint32_t> p_pollute_ref = {50u, 51u, 52u, 53u, 54u, 55u, 56u, 57u, 58u, 59u, 60u, 61u};
@@ -380,16 +386,24 @@ void run_test(const fs::path & tmp) {
               std::to_string(gs1.replays + 5u) + ", got " + std::to_string(gs2.captures) + "/" +
               std::to_string(gs2.invalidations) + "/" + std::to_string(gs2.replays) + ")");
 
-    // Phase 3: clear_mongrel_kv -> normal request (restores d_swa_min_pos_ = 0 while preserving graph).
+    // Phase 3: clear_mongrel_kv -> normal request crossing q_pos >= swa_skip_hi (12) in both prefill
+    // and decode, proving d_swa_min_pos_ was reset to 0 while preserving the captured graph.
     eng_mk->clear_mongrel_kv(0);
     ref_mk->clear_mongrel_kv(0);
 
-    const std::vector<uint32_t> p_norm3 = {2u, 8u, 14u, 20u, 26u, 32u};
     const auto out3_eng = run_greedy(*eng, p_norm3, 6u);
     const auto lg3_eng = read_logits(*eng);
     const auto out3_ref = run_greedy(*ref, p_norm3, 6u);
     const auto lg3_ref = read_logits(*ref);
+    const float diff3_base = max_abs_diff(lg3_eng, lg3_base);
+    const float diff3_ref_base = max_abs_diff(lg3_ref, lg3_base);
     const float diff3 = max_abs_diff(lg3_eng, lg3_ref);
+    check(out3_eng == out3_base && diff3_base == 0.0f,
+          "Phase 3 post-clear normal request graph vs pre-injection baseline mismatch (diff=" +
+              std::to_string(diff3_base) + ")");
+    check(out3_ref == out3_base && diff3_ref_base == 0.0f,
+          "Phase 3 post-clear normal request eager vs pre-injection baseline mismatch (diff=" +
+              std::to_string(diff3_ref_base) + ")");
     check(out3_eng == out3_ref && diff3 == 0.0f,
           "Phase 3 post-clear normal request graph vs eager mismatch (diff=" + std::to_string(diff3) + ")");
 
