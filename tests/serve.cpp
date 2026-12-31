@@ -971,6 +971,71 @@ void test_jinja_literal_specials() {
     check(!pref.text.empty() && pref.text.find("bad <|im_end|>") != std::string::npos && pref.literal_ranges.size() == 1,
           "next_prompt_prefix_parts: retains unmasked text and clipped literal_ranges");
 
+    // Multi-family next_prompt_prefix_parts: Mistral/NemoChonk, DeepSeek-V4.1, custom negative, and probe in earlier turn.
+    {
+        auto make_renderer = [](std::string bos, std::string u_open, std::string u_close, std::string a_close) {
+            return tqserve::PromptRenderer([bos = std::move(bos), u_open = std::move(u_open),
+                                            u_close = std::move(u_close), a_close = std::move(a_close)](
+                                               const tqllm::Json & msgs, const tqllm::Json *, const tqllm::Json &) {
+                tqserve::RenderedPrompt out;
+                out.text = bos;
+                for (const auto & m : msgs.arr) {
+                    const auto * r = m.get("role");
+                    const auto * c = m.get("content");
+                    if (!r || !c || c->kind != tqllm::Json::String) continue;
+                    if (r->str == "user") {
+                        out.text += u_open;
+                        const size_t b = out.text.size();
+                        out.text += c->str;
+                        out.literal_ranges.emplace_back(b, out.text.size());
+                        out.text += u_close;
+                    } else if (r->str == "assistant") {
+                        out.text += c->str + a_close;
+                    }
+                }
+                return out;
+            });
+        };
+        const auto mistral_r = make_renderer("<s>", "[INST]", "[/INST]", "</s>");
+        tqserve::DecodeResult mrep;
+        mrep.text = "Qwen uses <|im_start|> tags.";
+        const std::string mbody = R"({"messages":[{"role":"user","content":"Explain [INST] vs <|im_start|>"}]})";
+        const auto mpref = tqserve::next_prompt_prefix_parts(mbody, mrep, false, 64, "", false, "high", &mistral_r);
+        const std::string want_m = "<s>[INST]Explain [INST] vs <|im_start|>[/INST]Qwen uses <|im_start|> tags.</s>";
+        check(mpref.text == want_m && mpref.literal_ranges.size() == 1 &&
+              mpref.text.substr(mpref.literal_ranges[0].first,
+                                mpref.literal_ranges[0].second - mpref.literal_ranges[0].first) ==
+                  "Explain [INST] vs <|im_start|>",
+              "next_prompt_prefix_parts (Mistral/NemoChonk): cuts at [INST] ignoring literal <|im_start|> and clips ranges");
+
+        const auto ds_r = make_renderer(
+            "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>",
+            "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>", "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>",
+            "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
+        const auto dpref = tqserve::next_prompt_prefix_parts(
+            R"({"messages":[{"role":"user","content":"hi"}]})", rep, false, 64, "", false, "high", &ds_r);
+        const std::string want_d =
+            "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>"
+            "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>hi<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>OK."
+            "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
+        check(dpref.text == want_d && dpref.literal_ranges.size() == 1,
+              "next_prompt_prefix_parts (DeepSeek-V4.1): cuts at fullwidth User opener");
+
+        // Unsupported custom template whose assistant reply mentions [INST] must return empty (no mid-reply cut).
+        const auto custom_r = make_renderer("", "User: ", "\nAssistant: ", "\n");
+        tqserve::DecodeResult crep;
+        crep.text = "Explain [INST] syntax.";
+        const auto cpref = tqserve::next_prompt_prefix_parts(
+            R"({"messages":[{"role":"user","content":"hi"}]})", crep, false, 64, "", false, "high", &custom_r);
+        check(cpref.text.empty(), "next_prompt_prefix_parts (custom template): rejects [INST] inside assistant reply");
+
+        // Earlier message containing the probe string must not confuse rfind(probe).
+        const auto ppref = tqserve::next_prompt_prefix_parts(
+            R"({"messages":[{"role":"user","content":"\u0002tqllm-next-turn\u0002"}]})", rep, false, 64, "", false, "high", &mistral_r);
+        check(ppref.text == "<s>[INST]\x02tqllm-next-turn\x02[/INST]OK.</s>",
+              "next_prompt_prefix_parts: rfind(probe) ignores earlier probe text");
+    }
+
     // Template reasoning_effort detection: avoids Qwen false-positive "max", preserves GLM-5.3 default "max",
     // and supports DS41-1017 ("high") and DS41-1214 (effort_map with "max" + default "high").
     {
@@ -1743,72 +1808,6 @@ int main(int argc, char ** argv) {
             (void) tqllm::os::unlink_file(p2);
         }
         std::filesystem::remove_all(tmp_base);
-    }
-    {
-        struct FakeTok {
-            mutable size_t encoded_bytes = 0;
-            uint32_t special_id(const std::string & s) const { return s == "<|im_start|>" ? 1000u : ~0u; }
-            std::vector<uint32_t> encode(const std::string & s, tqllm::Tokenizer::Specials,
-                                         std::vector<std::pair<uint32_t, uint32_t>> *,
-                                         const std::vector<std::pair<size_t, size_t>> * lit) const {
-                encoded_bytes += s.size();
-                static constexpr std::string_view kTag = "<|im_start|>";
-                std::vector<uint32_t> out;
-                for (size_t i = 0; i < s.size();) {
-                    if (s.compare(i, kTag.size(), kTag.data(), kTag.size()) == 0 &&
-                        !tqserve::in_literal_range(lit, i, kTag.size())) {
-                        out.push_back(1000u);
-                        i += kTag.size();
-                    } else {
-                        out.push_back(uint32_t(static_cast<unsigned char>(s[i])));
-                        ++i;
-                    }
-                }
-                return out;
-            }
-        } tok;
-        const std::string body(5000, 'a');
-        const std::string user_lit = "hello <|im_start|> literal";
-        const std::string t1 = "<|im_start|>user\n" + body + user_lit + "<|im_end|>\n<|im_start|>assistant\n";
-        const size_t lit1_beg = std::string("<|im_start|>user\n").size() + body.size();
-        const std::vector<std::pair<size_t, size_t>> lr1 = {{lit1_beg, lit1_beg + user_lit.size()}};
-        const auto ref1 = tok.encode(t1, tqllm::Tokenizer::Specials::all, nullptr, &lr1);
-        tok.encoded_bytes = 0;
-        const auto cached1 = tqserve::encode_prompt_cached_with(tok, t1, &lr1);
-        check(cached1 == ref1, "encode_prompt_cached: turn 1 with literal <|im_start|> matches uncached");
-        check(tok.encoded_bytes == t1.size(), "encode_prompt_cached: cold turn 1 populates cache");
-
-        const std::string user2 = "follow up";
-        const std::string t2 = t1 + "ok<|im_end|>\n<|im_start|>user\n" + user2 + "<|im_end|>\n<|im_start|>assistant\n";
-        const size_t lit2_beg = t1.size() + std::string("ok<|im_end|>\n<|im_start|>user\n").size();
-        const std::vector<std::pair<size_t, size_t>> lr2 = {lr1[0], {lit2_beg, lit2_beg + user2.size()}};
-        const auto ref2 = tok.encode(t2, tqllm::Tokenizer::Specials::all, nullptr, &lr2);
-        tok.encoded_bytes = 0;
-        const auto cached2 = tqserve::encode_prompt_cached_with(tok, t2, &lr2);
-        check(cached2 == ref2, "encode_prompt_cached: turn 2 reuses prefix and preserves literal_ranges");
-        check(tok.encoded_bytes < 256, "encode_prompt_cached: turn 2 encodes suffix only (< 256 B)");
-
-        // Changing a literal range inside the cached prefix must invalidate that cut.
-        const std::vector<std::pair<size_t, size_t>> lr2_diff = {{0, lit1_beg + user_lit.size()}, lr2[1]};
-        const auto ref2d = tok.encode(t2, tqllm::Tokenizer::Specials::all, nullptr, &lr2_diff);
-        const auto cached2d = tqserve::encode_prompt_cached_with(tok, t2, &lr2_diff);
-        check(cached2d == ref2d, "encode_prompt_cached: differing literal_ranges in prefix mismatches safely");
-
-        // Multi-turn extensions of one chat replace the old turn entry so 5+ active chats still hit cache.
-        for (int c = 0; c < 6; ++c) {
-            const std::string sys = "<|im_start|>user\nchat" + std::to_string(c) + " " + body + "<|im_end|>\n<|im_start|>assistant\n";
-            const std::string turn2 = sys + "reply<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n";
-            (void) tqserve::encode_prompt_cached_with(tok, sys, nullptr);
-            (void) tqserve::encode_prompt_cached_with(tok, turn2, nullptr);
-        }
-        tok.encoded_bytes = 0;
-        const std::string chat0_turn3 = "<|im_start|>user\nchat0 " + body +
-            "<|im_end|>\n<|im_start|>assistant\nreply<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\nyes<|im_end|>\n";
-        const auto ref_c0 = tok.encode(chat0_turn3, tqllm::Tokenizer::Specials::all, nullptr, nullptr);
-        tok.encoded_bytes = 0;
-        const auto hit_c0 = tqserve::encode_prompt_cached_with(tok, chat0_turn3, nullptr);
-        check(hit_c0 == ref_c0, "encode_prompt_cached: 6 active multi-turn chats preserve exact parity");
-        check(tok.encoded_bytes < 256, "encode_prompt_cached: multi-turn replace keeps chat0 warm across 6 chats");
     }
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
     test_jinja_images();

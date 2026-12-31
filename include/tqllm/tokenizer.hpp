@@ -50,11 +50,19 @@ public:
         const auto it = special_to_id_.find(text);
         return it == special_to_id_.end() ? ~0u : it->second;
     }
+    // true iff `text` is a special token whose id is unique (not shared with another special or ordinary piece)
+    // and does not occur as a substring of any longer special token (safe incremental-encoding cut boundary)
+    bool is_safe_cut_special(const std::string & text) const;
+    // unique per-load vocabulary identity (refreshed on every load(), shared by copies of an immutable tokenizer)
+    uint64_t generation() const { return generation_; }
 private:
     std::vector<std::string> id_to_piece_;
     std::unordered_map<std::string, uint32_t> piece_to_id_;
     std::unordered_map<std::string, uint32_t> special_to_id_;
-    std::vector<std::string> user_specials_;  // GGUF token_type 4: still atomic under Specials::user_only
+    struct SpecialTrie;
+    std::shared_ptr<const SpecialTrie> special_trie_;
+    static uint64_t next_generation();
+    uint64_t generation_ = next_generation();
     std::vector<std::pair<std::string, std::string>> merges_;
     std::unordered_map<std::string, uint32_t> merge_rank_;
     std::vector<std::tuple<uint32_t, uint32_t, uint8_t>> unicode_ranges_;

@@ -160,7 +160,7 @@ public:
         { PersistentAlloc keep;
           for (size_t i = 0; i < pk.host.size(); ++i) {
               auto buf = std::make_unique<Device<char>>(pk.bytes[i]);
-              ck(cudaMemcpy(buf->p, pk.host[i], pk.bytes[i], cudaMemcpyHostToDevice));
+              ::upload(buf->p, pk.host[i], pk.bytes[i]);
               fresh.push_back(buf->p); r.mem.push_back(std::move(buf));
           } }
         auto repoint = [&](const void * q) -> const void * {
@@ -622,7 +622,7 @@ public:
         std::vector<std::unique_ptr<Device<char>>> allocations;
         Upload upload = [&](const void * data, size_t bytes) {
             auto buffer = std::make_unique<Device<char>>(bytes);
-            ck(cudaMemcpy(buffer->p, data, bytes, cudaMemcpyHostToDevice));
+            ::upload(buffer->p, data, bytes);
             const void * result = buffer->p; allocations.push_back(std::move(buffer)); return result;
         };
         const auto matrix = format->load(std::vector<char>(raw.data, raw.data + raw.size), int(t.ne[1]), config.hidden, upload, nullptr);
@@ -668,7 +668,7 @@ public:
         PersistentAlloc keep_resident;
         Upload upload = [&](const void * data, size_t bytes) {
             auto buffer = std::make_unique<Device<char>>(bytes);
-            ck(cudaMemcpy(buffer->p, data, bytes, cudaMemcpyHostToDevice));
+            ::upload(buffer->p, data, bytes);
             const void * ptr = buffer->p; slot.mem.push_back(std::move(buffer)); return ptr;
         };
         const auto raw = f.read(name);
@@ -831,7 +831,7 @@ public:
         auto & r = resident_[owner]; if (!r) r = std::make_unique<Resident>();
         if (r->mem.empty()) {
             PersistentAlloc keep; const auto raw = f.tensor(owner); auto buffer = std::make_unique<Device<char>>(raw.size);
-            ck(cudaMemcpy(buffer->p, raw.data, raw.size, cudaMemcpyHostToDevice)); r->mem.push_back(std::move(buffer));
+            ::upload(buffer->p, raw.data, raw.size); r->mem.push_back(std::move(buffer));
         }
         return reinterpret_cast<const __nv_bfloat16 *>(r->mem[0]->p + offset);
     }
@@ -1383,7 +1383,7 @@ public:
             }
             Upload upload = [&](const void * data, size_t bytes) {
                 auto buffer = std::make_unique<Device<char>>(bytes);
-                ck(cudaMemcpy(buffer->p, data, bytes, cudaMemcpyHostToDevice));
+                ::upload(buffer->p, data, bytes);
                 const void * ptr = buffer->p; r->mem.push_back(std::move(buffer)); return ptr;
             };
             r->m = weight_format(type)->load(sub, int(ids->size()), config.hidden, upload, nullptr);
@@ -1445,7 +1445,7 @@ public:
             require(format && format->basis() == Basis::Plain, "decode needs a native plain-basis head format");
             Upload upload = [&](const void * data, size_t bytes) {
                 auto buffer = std::make_unique<Device<char>>(bytes);
-                ck(cudaMemcpy(buffer->p, data, bytes, cudaMemcpyHostToDevice));
+                ::upload(buffer->p, data, bytes);
                 const void * ptr = buffer->p; r->mem.push_back(std::move(buffer)); return ptr;
             };
             const auto raw = f.tensor("output.weight");
@@ -1464,7 +1464,7 @@ public:
         std::vector<std::unique_ptr<Device<char>>> allocations;
         Upload upload = [&](const void * data, size_t bytes) {
             auto buffer = std::make_unique<Device<char>>(bytes);
-            ck(cudaMemcpy(buffer->p, data, bytes, cudaMemcpyHostToDevice));
+            ::upload(buffer->p, data, bytes);
             const void * result = buffer->p; allocations.push_back(std::move(buffer)); return result;
         };
         const auto matrix = format->load(std::vector<char>(raw.data, raw.data + raw.size), int(t.ne[1]), config.hidden, upload, nullptr);
@@ -1784,7 +1784,7 @@ public:
             return;
         }
         const auto raw = f.tensor(name); Device<char> weights(resident && t.type != GGML_TQ3_4S ? 1 : raw.size);
-        if (t.type == GGML_TQ3_4S || (t.type == GGML_F32 && !resident)) ck(cudaMemcpy(weights.p, raw.data, raw.size, cudaMemcpyHostToDevice));
+        if (t.type == GGML_TQ3_4S || (t.type == GGML_F32 && !resident)) ::upload(weights.p, raw.data, raw.size);
         if (t.type != GGML_TQ3_4S) {
             if (resident && t.type == GGML_BF16 && !exact_f32() && !bf16_act()) {
                 // BF16 weights stay BF16; activations round to BF16 (llama.cpp's BF16 matmul does the same), F32 accumulate.
