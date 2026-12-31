@@ -3,6 +3,7 @@
 #include "device_code.hpp"
 #include "device_free_cuda.hpp"
 #include "env_flags.hpp"
+#include "kv_names.hpp"
 #include "muse_engine.hpp"
 
 #include <algorithm>
@@ -21,10 +22,11 @@ namespace tqllm {
 namespace muse_detail {
 namespace {
 
-int parse_single_kv_token(const std::string & tok, const std::string & full) {
-    if (tok == "bf16" || tok == "f16") return 16;
-    if (tok == "q8" || tok == "q8_0") return 8;
-    if (tok == "q4" || tok == "q4_0") return 4;
+int parse_single_kv_token(std::string_view tok, const std::string & full) {
+    const std::string c = canonical_kv_side(tok);
+    if (c == "bf16") return 16;
+    if (c == "q8") return 8;
+    if (c == "q4") return 4;
     throw std::runtime_error("muse: unsupported KV format '" + full +
                              "' (supported via -ctk/-ctv/--kv: bf16, q8 / q8_0, q4 / q4_0, and mixed e.g. q8/q4)");
 }
