@@ -12,6 +12,7 @@ static void check(bool ok, const char * what) { if (!ok) { std::fprintf(stderr, 
 struct Pipe : tqllm::ByteChannel {
     std::deque<char> q;
     bool closed = false;
+    bool clean_stop = false;
     void send(const void * p, size_t n) override { const auto * c = static_cast<const char *>(p); q.insert(q.end(), c, c + n); }
     void recv(void * p, size_t n) override {
         if (q.size() < n) throw std::runtime_error("pipe empty");
@@ -20,6 +21,7 @@ struct Pipe : tqllm::ByteChannel {
     }
     bool alive() const noexcept override { return !closed; }
     void shutdown() noexcept override { closed = true; }
+    void mark_clean_stop() noexcept override { clean_stop = true; }
 };
 
 struct Log : tqllm::Engine, tqllm::MemoryLoans, tqllm::LoraAdapters, tqllm::ChunkedPrefill {  // writes each call and its arguments as one line
@@ -347,6 +349,29 @@ int main() {
         check(s0->o.str() == s1->o.str(), "split cancel: rank 1 replayed exact calls in lockstep");
         check(s1->o.str().find("drain_idle\nbegin 20 3 10 11 12\nabort 0\nbegin 20 3 20 21\nadvance\nstop\nfinish\ndrain_idle\ndrain_idle\n") != std::string::npos,
               "split cancel: follower trace shows partial drain -> abort -> mid-decode stop -> finish drain");
+    }
+
+    // Teardown: clean stop marks clean_stop on both ranks; exception unwind shuts down without mark_clean_stop.
+    {
+        auto p_clean = std::make_shared<Pipe>();
+        auto * c0 = new Log;
+        auto * c1 = new Log;
+        {
+            tqllm::LockstepEngine r0(std::unique_ptr<tqllm::Engine>(c0), p_clean, 0);
+            tqllm::LockstepEngine r1(std::unique_ptr<tqllm::Engine>(c1), p_clean, 1);
+            r0.stop_followers();
+            check(p_clean->clean_stop && !p_clean->closed, "clean stop marks channel clean without closing");
+            p_clean->clean_stop = false;
+            r1.follow();
+            check(p_clean->clean_stop && !p_clean->closed, "follower clean exit marks channel clean without closing");
+        }
+        auto p_err = std::make_shared<Pipe>();
+        try {
+            tqllm::LockstepEngine r0(std::unique_ptr<tqllm::Engine>(new Log), p_err, 0);
+            throw std::runtime_error("load failed");
+        } catch (const std::exception &) {}
+        check(p_err->closed && !p_err->clean_stop && p_err->q.empty(),
+              "exception unwind shuts down channel without clean stop or Op::stop frame");
     }
 
     if (failures) { std::fprintf(stderr, "rank 0:\n%s\nrank 1:\n%s", l0->o.str().c_str(), l1->o.str().c_str()); return 1; }

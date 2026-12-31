@@ -40,6 +40,30 @@ int main() {
             return 1;
         }
     }
+
+    using tqllm::TpTeardownAction;
+    using tqllm::choose_nccl_teardown;
+    static_assert(choose_nccl_teardown(false, true, 0, 0) == TpTeardownAction::Destroy);
+    static_assert(choose_nccl_teardown(false, false, 0, 0) == TpTeardownAction::Abort);
+    static_assert(choose_nccl_teardown(true, true, 0, 0) == TpTeardownAction::Abort);
+    static_assert(choose_nccl_teardown(false, true, 1, 0) == TpTeardownAction::Abort);
+    static_assert(choose_nccl_teardown(false, true, 1, 1) == TpTeardownAction::Destroy);
+
+    const std::string oom_mem = tqllm::format_card_oom_error(size_t(512) << 20, size_t(24576) << 20, "fn_engine_load.cpp:201");
+    if (oom_mem.find("out of memory") == std::string::npos ||
+        oom_mem.find("too little free memory") == std::string::npos ||
+        oom_mem.find("512 MiB free of 24576 MiB") == std::string::npos ||
+        oom_mem.find("fn_engine_load.cpp:201") == std::string::npos) {
+        std::fprintf(stderr, "FAIL: format_card_oom_error with totals: %s\n", oom_mem.c_str());
+        return 1;
+    }
+    const std::string oom_min = tqllm::format_card_oom_error(0, 0);
+    if (oom_min.find("out of memory") == std::string::npos ||
+        oom_min.find("too little free memory") == std::string::npos ||
+        oom_min.find("MiB") != std::string::npos) {
+        std::fprintf(stderr, "FAIL: format_card_oom_error without totals: %s\n", oom_min.c_str());
+        return 1;
+    }
     std::puts("PASS: tp_comm_rules");
     return 0;
 }

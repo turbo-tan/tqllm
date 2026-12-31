@@ -133,5 +133,6 @@ int main(int argc, char ** argv) try {
                     t[0][0], t[0][1], t[1][0], t[1][1], t[0][2], t[1][2], t[1][0] - t[0][0], t[1][1] - t[0][1], t[1][2] - t[0][2]);
         std::fflush(stdout);
     }
+    tp.mark_clean_stop();
     return 0;
 } catch (const std::exception & e) { std::fprintf(stderr, "ep2-xbench: %s\n", e.what()); return 1; }

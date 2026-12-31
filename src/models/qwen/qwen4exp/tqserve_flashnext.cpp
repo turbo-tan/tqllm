@@ -21,6 +21,7 @@ struct TpChannel final : tqllm::ByteChannel {  // the lockstep calls go over the
     void recv(void * p, size_t n) override { tp->ctl_recv(p, n); }
     bool alive() const noexcept override { return tp->alive(); }
     void shutdown() noexcept override { tp->shutdown(); }
+    void mark_clean_stop() noexcept override { tp->mark_clean_stop(); }
     std::shared_ptr<tqllm::TpComm> tp;
 };
 std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, const std::string & tokenizer, uint32_t context, int slots,
@@ -67,11 +68,22 @@ std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, cons
         cfg.split = std::make_shared<tqllm::TpComm>(o.tp_rank, o.tp_world, o.tp_peer.empty() ? "127.0.0.1" : o.tp_peer, o.tp_port);
         cfg.split_at = o.split_at;
         auto comm = cfg.split;
-        auto e = std::make_unique<FlashNextEngine>(manifest, context, slots, cfg);
-        e->lockstep_channel = std::make_shared<TpChannel>(comm); e->lockstep_rank = o.tp_rank;  // Model wraps it
-        return e;
+        try {
+            auto e = std::make_unique<FlashNextEngine>(manifest, context, slots, cfg);
+            e->lockstep_channel = std::make_shared<TpChannel>(comm); e->lockstep_rank = o.tp_rank;  // Model wraps it
+            return e;
+        } catch (...) {
+            if (cfg.split) cfg.split->shutdown();
+            if (cfg.ep) cfg.ep->shutdown();
+            throw;
+        }
     }
-    return std::make_unique<FlashNextEngine>(manifest, context, slots, cfg);
+    try {
+        return std::make_unique<FlashNextEngine>(manifest, context, slots, cfg);
+    } catch (...) {
+        if (cfg.ep) cfg.ep->shutdown();
+        throw;
+    }
 }
 // a model path ending in .tqfn or a qwen4exp GGUF selects Flash-Next; this object file is linked
 // into tqserve directly (not through the static library), so its registration runs

@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <list>
 #include <mutex>
 #include <stdexcept>
@@ -171,8 +172,8 @@ public:
             }
         watchdog = std::thread([this] {
             const std::vector<std::intptr_t> fds = ctl->fds();
-            while (!stop) {
-                if (!sock::hung_up(fds.data(), fds.size(), 1000) || stop) continue;
+            while (!stop.load()) {
+                if (!sock::hung_up(fds.data(), fds.size(), 100) || stop.load()) continue;
                 std::fprintf(stderr, "tp: a rank went away\n");
                 aborted = true;
                 ctl->shutdown_all();
@@ -183,7 +184,13 @@ public:
     }
 
     ~HostTransport() override {
+        const TpTeardownAction action = choose_nccl_teardown(
+            aborted.load(), clean_stop_.load(), std::uncaught_exceptions(), uncaught_at_ctor_);
         stop = true;
+        if (action == TpTeardownAction::Abort) {
+            aborted = true;
+            ctl->shutdown_all();
+        }
         if (watchdog.joinable()) watchdog.join();
         for (auto & l : link)
             if (l) {
@@ -315,6 +322,7 @@ public:
         aborted = true;
         ctl->shutdown_all();
     }
+    void mark_clean_stop() noexcept override { clean_stop_.store(true); }
     void group_begin() override {}
     void group_end() override {}
     void ctl_send(const void * buf, size_t bytes) override {
@@ -333,7 +341,8 @@ private:
     int rank_ = 0, world_ = 1;
     std::unique_ptr<CtlStar> ctl;
     std::vector<std::unique_ptr<Link>> link;  // by rank (null: self)
-    std::atomic<bool> stop{false}, aborted{false};
+    int uncaught_at_ctor_ = std::uncaught_exceptions();
+    std::atomic<bool> stop{false}, aborted{false}, clean_stop_{false};
     std::thread watchdog;
     std::mutex ops_m;
     std::list<std::unique_ptr<Op>> kept;  // ops captured into graphs

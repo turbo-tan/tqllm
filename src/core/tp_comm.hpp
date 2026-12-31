@@ -29,6 +29,7 @@ public:
     void group_begin();
     bool alive() const noexcept;  // false once the communicator is no longer usable
     void shutdown() noexcept;  // control link loss wakes both ranks and aborts their device communication
+    void mark_clean_stop() noexcept;  // allow collective ncclCommDestroy on normal teardown; default is abort
     void group_end();
     // host control channel: rank 0's ctl_send goes to every other rank (layer split: each engine call,
     // src/engine/lockstep.hpp), another rank's to rank 0; ctl_recv is the reverse (rank 0 receives this way only with two ranks)

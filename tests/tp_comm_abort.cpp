@@ -1,0 +1,210 @@
+// CPU-only NCCL teardown test using real src/core/tp_comm.cpp + src/core/ctl_star.cpp over loopback sockets
+// and tests/fake_nccl/nccl.h (where ncclCommDestroy blocks until all ranks enter it, while ncclCommAbort returns
+// immediately).
+#include "ctl_star.hpp"
+#include "test_port.hpp"
+#include "tp_comm_internal.hpp"
+
+#include <nccl.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool ok, const std::string & what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+        ++g_failures;
+    }
+}
+
+struct Pair {
+    std::unique_ptr<tqllm::TpComm::Transport> t[2];
+};
+
+Pair make_pair(int port) {
+    std::unique_ptr<tqllm::CtlStar> ctl[2];
+    std::thread th0([&] {
+        std::vector<char> blob;
+        ctl[0] = std::make_unique<tqllm::CtlStar>(0, 2, "127.0.0.1", port, blob, "test/tp");
+    });
+    std::thread th1([&] {
+        std::vector<char> blob;
+        ctl[1] = std::make_unique<tqllm::CtlStar>(1, 2, "127.0.0.1", port, blob, "test/tp");
+    });
+    th0.join();
+    th1.join();
+    Pair p;
+    std::thread nt0([&] { p.t[0] = tqllm::make_nccl_transport(0, 2, std::move(ctl[0])); });
+    std::thread nt1([&] { p.t[1] = tqllm::make_nccl_transport(1, 2, std::move(ctl[1])); });
+    nt0.join();
+    nt1.join();
+    return p;
+}
+
+template <class Fn>
+bool run_with_watchdog(std::chrono::milliseconds limit, Fn && fn) {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool timed_out = false;
+    std::thread watcher([&] {
+        std::unique_lock<std::mutex> lk(mu);
+        if (!cv.wait_for(lk, limit, [&] { return done; })) {
+            timed_out = true;
+            tqllm_fake_nccl::state().cancel_all();
+        }
+    });
+    fn();
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        done = true;
+    }
+    cv.notify_all();
+    watcher.join();
+    return !timed_out;
+}
+
+void case_throw_while_peer_waits() {
+    tqllm_fake_nccl::state().reset();
+    auto & st = tqllm_fake_nccl::state();
+    const int port = tqllm::test_port();
+    std::atomic<bool> r1_threw{false};
+    std::atomic<bool> r0_caught{false};
+    const bool finished = run_with_watchdog(std::chrono::milliseconds(3000), [&] {
+        auto p = make_pair(port);
+        std::thread r1([&] {
+            try {
+                uint32_t mine = 1;
+                uint32_t all[2] = {};
+                p.t[1]->ctl_all_gather(&mine, all, sizeof mine);
+            } catch (...) {
+                r1_threw = true;
+            }
+            p.t[1].reset();
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        try {
+            auto hold = std::move(p.t[0]);
+            (void)hold;
+            throw std::runtime_error("out of memory: GPU card has too little free memory");
+        } catch (const std::exception &) {
+            r0_caught = true;
+        }
+        r1.join();
+    });
+    check(finished, "case 1 (rank 0 throws OOM while rank 1 waits): finished before watchdog timeout");
+    check(r0_caught.load(), "case 1: rank 0 caught OOM exception");
+    check(r1_threw.load(), "case 1: rank 1 woke from ctl_all_gather with an exception");
+    check(st.destroy_timed_out.load() == 0, "case 1: no ncclCommDestroy deadlock");
+    check(st.destroy_calls.load() == 0, "case 1: destroy_calls == 0 (got " + std::to_string(st.destroy_calls.load()) + ")");
+    check(st.abort_calls.load() == 2, "case 1: abort_calls == 2 (got " + std::to_string(st.abort_calls.load()) + ")");
+    check(st.double_free_or_abort.load() == 0, "case 1: no double abort/destroy");
+}
+
+void case_drop_without_clean_stop() {
+    tqllm_fake_nccl::state().reset();
+    auto & st = tqllm_fake_nccl::state();
+    const int port = tqllm::test_port();
+    std::atomic<bool> r1_threw{false};
+    const bool finished = run_with_watchdog(std::chrono::milliseconds(3000), [&] {
+        auto p = make_pair(port);
+        std::thread r1([&] {
+            try {
+                uint32_t x = 0;
+                p.t[1]->ctl_recv(&x, sizeof x);
+            } catch (...) {
+                r1_threw = true;
+            }
+            p.t[1].reset();
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // Exit scope normally (uncaught_exceptions == 0) without calling mark_clean_stop().
+        p.t[0].reset();
+        r1.join();
+    });
+    check(finished, "case 2 (rank 0 drops without mark_clean_stop): finished before watchdog timeout");
+    check(r1_threw.load(), "case 2: rank 1 woke from ctl_recv with an exception");
+    check(st.destroy_calls.load() == 0, "case 2: destroy_calls == 0 (got " + std::to_string(st.destroy_calls.load()) + ")");
+    check(st.abort_calls.load() == 2, "case 2: abort_calls == 2 (got " + std::to_string(st.abort_calls.load()) + ")");
+    check(st.double_free_or_abort.load() == 0, "case 2: no double abort/destroy");
+}
+
+void case_explicit_shutdown_once() {
+    tqllm_fake_nccl::state().reset();
+    auto & st = tqllm_fake_nccl::state();
+    const int port = tqllm::test_port();
+    std::atomic<bool> r1_threw{false};
+    const bool finished = run_with_watchdog(std::chrono::milliseconds(3000), [&] {
+        auto p = make_pair(port);
+        std::thread r1([&] {
+            try {
+                uint32_t x = 0;
+                p.t[1]->ctl_recv(&x, sizeof x);
+            } catch (...) {
+                r1_threw = true;
+            }
+            p.t[1]->shutdown();
+            p.t[1].reset();
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        p.t[0]->shutdown();
+        p.t[0]->shutdown();
+        p.t[0].reset();
+        r1.join();
+    });
+    check(finished, "case 3 (explicit shutdown): finished before watchdog timeout");
+    check(r1_threw.load(), "case 3: rank 1 woke from ctl_recv");
+    check(st.destroy_calls.load() == 0, "case 3: destroy_calls == 0");
+    check(st.abort_calls.load() == 2, "case 3: abort_calls == 2 (at most once per rank, got " +
+                                            std::to_string(st.abort_calls.load()) + ")");
+    check(st.double_free_or_abort.load() == 0, "case 3: no double abort/destroy");
+}
+
+void case_clean_stop_uses_destroy() {
+    tqllm_fake_nccl::state().reset();
+    auto & st = tqllm_fake_nccl::state();
+    const int port = tqllm::test_port();
+    const bool finished = run_with_watchdog(std::chrono::milliseconds(3000), [&] {
+        auto p = make_pair(port);
+        uint32_t all[2] = {};
+        std::thread r1([&] {
+            uint32_t mine = 1;
+            p.t[1]->ctl_all_gather(&mine, all, sizeof mine);
+            p.t[1]->mark_clean_stop();
+            p.t[1].reset();
+        });
+        uint32_t mine = 0;
+        uint32_t all0[2] = {};
+        p.t[0]->ctl_all_gather(&mine, all0, sizeof mine);
+        p.t[0]->mark_clean_stop();
+        p.t[0].reset();
+        r1.join();
+    });
+    check(finished, "case 4 (clean stop): both ranks entered ncclCommDestroy cleanly");
+    check(st.destroy_timed_out.load() == 0, "case 4: no destroy timeout");
+    check(st.destroy_calls.load() == 2, "case 4: destroy_calls == 2 (got " + std::to_string(st.destroy_calls.load()) + ")");
+    check(st.abort_calls.load() == 0, "case 4: abort_calls == 0 (got " + std::to_string(st.abort_calls.load()) + ")");
+    check(st.double_free_or_abort.load() == 0, "case 4: no double abort/destroy");
+}
+
+}  // namespace
+
+int main() {
+    case_throw_while_peer_waits();
+    case_drop_without_clean_stop();
+    case_explicit_shutdown_once();
+    case_clean_stop_uses_destroy();
+    std::puts(g_failures ? "tp_comm_abort: FAIL" : "tp_comm_abort: OK");
+    return g_failures ? 1 : 0;
+}

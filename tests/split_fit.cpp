@@ -502,8 +502,10 @@ int main() {
         check(s_es.kind == tqllm::SplitFitStep::fail, "rev3: refused");
         const std::string msg_strict = f_es.failure(65536, true);
         check(msg_strict.find("--exact strict") != std::string::npos && msg_strict.find("-fitl off") == std::string::npos &&
-                  msg_strict.find("use --exact on / --exact off") != std::string::npos,
-              "rev3: exact_strict failure names --exact strict: " + msg_strict);
+                  msg_strict.find("use --exact on / --exact off") != std::string::npos &&
+                  msg_strict.find("too little free memory") != std::string::npos &&
+                  msg_strict.find("out of memory") != std::string::npos,
+              "rev3: exact_strict failure names --exact strict and low free memory: " + msg_strict);
     }
     std::puts(failures ? "split fit: FAILED" : "split fit: OK");
     return failures ? 1 : 0;
