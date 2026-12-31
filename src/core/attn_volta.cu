@@ -23,22 +23,32 @@ using namespace v70c;
 // Tiles interleave over the splits (tile i -> split i % nsplit), so a key's split and the order of its row's sums depend
 // only on its position: a query's result is the same for any verify width.
 namespace v70 {
-constexpr int DIM = 256, TILE = 32, MAXR = 48, QS = DIM + 8, KS = DIM + 8, SCS = TILE + 4, PS = TILE + 8, OS = DIM + 4;
+// Two shapes: V70 (Volta, 96 KB/block: up to 48 query rows) and V75 (Turing, 64 KB/block: up to 32).
+constexpr int DIM = 256, TILE = 32, QS = DIM + 8, KS = DIM + 8, SCS = TILE + 4, PS = TILE + 8, OS = DIM + 4;
 constexpr int SEL_KEYS = 2048;  // QSA: 512 selected blocks of 4 keys
-constexpr size_t OFF_K = size_t(MAXR) * QS * 2, OFF_V = OFF_K + size_t(TILE) * KS * 2, OFF_SC = OFF_V + size_t(TILE) * KS * 2;
-constexpr size_t OFF_P = OFF_SC + size_t(MAXR) * SCS * 4, OFF_ST = OFF_P + size_t(MAXR) * PS * 2;
-constexpr size_t OFF_RID = OFF_ST + 4 * size_t(MAXR) * 4, SMEM = OFF_RID + 16 * 16 * 4;
-static_assert(size_t(MAXR) * OS * 4 <= OFF_SC, "output staging fits in the Q / K / V tiles");
-static_assert(OFF_K % 32 == 0 && OFF_V % 32 == 0 && OFF_SC % 32 == 0 && OFF_P % 32 == 0 && OFF_RID % 32 == 0, "WMMA alignment");
+template <int MAXR_>
+struct Shape {
+    static constexpr int MAXR = MAXR_, MT = (MAXR + 15) / 16;
+    static constexpr size_t OFF_K = size_t(MAXR) * QS * 2, OFF_V = OFF_K + size_t(TILE) * KS * 2, OFF_SC = OFF_V + size_t(TILE) * KS * 2;
+    static constexpr size_t OFF_P = OFF_SC + size_t(MAXR) * SCS * 4, OFF_ST = OFF_P + size_t(MAXR) * PS * 2;
+    static constexpr size_t OFF_RID = OFF_ST + 4 * size_t(MAXR) * 4, SMEM = OFF_RID + 16 * 16 * 4;
+    static_assert(SMEM <= 96 * 1024, "V100: 96 KB of shared memory per block");
+    static_assert(size_t(MAXR) * OS * 4 <= OFF_SC, "output staging fits in the Q / K / V tiles");
+    static_assert(OFF_K % 32 == 0 && OFF_V % 32 == 0 && OFF_SC % 32 == 0 && OFF_P % 32 == 0 && OFF_RID % 32 == 0, "WMMA alignment");
+};
+using V70 = Shape<48>;  // 70 KB
+using V75 = Shape<32>;  // 58 KB
 }  // namespace v70
 
-template <int KV, bool SEL>
+template <class S, int KV, bool SEL>
 __global__ void __launch_bounds__(256) attn_mq_v70_k(const __nv_bfloat16 * q, const void * kc_, const void * vc_,
                                                      const __half * ksc, const __half * vsc, float * part,
                                                      const int * dseq0, int nq, int heads, int kvheads, float scale,
                                                      int nsplit, int query_offset, int pstride, int blk,
                                                      const int * dep, const int32_t * sel, int from) {
     using namespace v70;
+    constexpr int MAXR = S::MAXR, MT = S::MT;
+    constexpr size_t OFF_K = S::OFF_K, OFF_V = S::OFF_V, OFF_SC = S::OFF_SC, OFF_P = S::OFF_P, OFF_ST = S::OFF_ST, OFF_RID = S::OFF_RID;
     if constexpr (SEL) {
         const int z = blockIdx.z;
         if (tqllm_dev::tq_split_point(*dseq0 - 1 + (dep ? dep[z] : z)) < from) return;
@@ -147,9 +157,9 @@ __global__ void __launch_bounds__(256) attn_mq_v70_k(const __nv_bfloat16 * q, co
         }
     };
 
-    FragC o[3][2];
+    FragC o[MT][2];
 #pragma unroll
-    for (int m = 0; m < 3; ++m)
+    for (int m = 0; m < MT; ++m)
 #pragma unroll
         for (int j = 0; j < 2; ++j) wm::fill_fragment(o[m][j], 0.f);
     __syncthreads();
@@ -212,7 +222,7 @@ __global__ void __launch_bounds__(256) attn_mq_v70_k(const __nv_bfloat16 * q, co
         }
         __syncthreads();
 #pragma unroll
-        for (int m = 0; m < 3; ++m) {
+        for (int m = 0; m < MT; ++m) {
             if (m >= mt) break;
 #pragma unroll
             for (int j = 0; j < 2; ++j)
@@ -225,7 +235,7 @@ __global__ void __launch_bounds__(256) attn_mq_v70_k(const __nv_bfloat16 * q, co
 #pragma unroll
             for (int j = 0; j < 2; ++j) wm::load_matrix_sync(b[j], vt + kk * 16 * KS + (warp * 2 + j) * 16, KS);
 #pragma unroll
-            for (int m = 0; m < 3; ++m) {
+            for (int m = 0; m < MT; ++m) {
                 if (m >= mt) break;
                 FragA a;
                 wm::load_matrix_sync(a, ph + m * 16 * PS + kk * 16, PS);
@@ -237,7 +247,7 @@ __global__ void __launch_bounds__(256) attn_mq_v70_k(const __nv_bfloat16 * q, co
     }
     // partial layout (attn_gen_merge_k / attn_blk_k): [z][head][pstride][DIM + 2], natural-log max
 #pragma unroll
-    for (int m = 0; m < 3; ++m) {
+    for (int m = 0; m < MT; ++m) {
         if (m >= mt) break;
 #pragma unroll
         for (int j = 0; j < 2; ++j) wm::store_matrix_sync(obuf + m * 16 * OS + (warp * 2 + j) * 16, o[m][j], OS, wm::mem_row_major);
@@ -257,14 +267,29 @@ template <class K> void opt_in(K kern, size_t bytes, const char * name) {
 
 }  // namespace
 
+inline bool mq_shape_v70() { return tqllm_dev::smem_optin() >= v70::V70::SMEM; }
+
+template <class S, int KV, bool SEL>
+static void mq_go_shape(const dim3 & grid, cudaStream_t s, const __nv_bfloat16 * q, const void * kc, const void * vc,
+                        const __half * ksc, const __half * vsc, float * part, const int * dseq0, int nq, int heads,
+                        int kvheads, float scale, int nsplit, int query_offset, int pstride, int blk, const int * dep,
+                        const int32_t * sel, int from) {
+    static tqllm_dev::PerDevice smem_set;
+    smem_set.once([&] { opt_in(attn_mq_v70_k<S, KV, SEL>, S::SMEM, "attn_mq_v70_k"); });
+    attn_mq_v70_k<S, KV, SEL><<<grid, 256, S::SMEM, s>>>(q, kc, vc, ksc, vsc, part, dseq0, nq, heads, kvheads, scale, nsplit,
+                                                          query_offset, pstride, blk, dep, sel, from);
+}
+
 template <int KV, bool SEL>
 static void mq_go(const dim3 & grid, cudaStream_t s, const __nv_bfloat16 * q, const void * kc, const void * vc, const __half * ksc,
                   const __half * vsc, float * part, const int * dseq0, int nq, int heads, int kvheads, float scale, int nsplit,
                   int query_offset, int pstride, int blk, const int * dep, const int32_t * sel, int from) {
-    static tqllm_dev::PerDevice smem_set;
-    smem_set.once([&] { opt_in(attn_mq_v70_k<KV, SEL>, v70::SMEM, "attn_mq_v70_k"); });
-    attn_mq_v70_k<KV, SEL><<<grid, 256, v70::SMEM, s>>>(q, kc, vc, ksc, vsc, part, dseq0, nq, heads, kvheads, scale, nsplit,
-                                                        query_offset, pstride, blk, dep, sel, from);
+    if (mq_shape_v70())
+        mq_go_shape<v70::V70, KV, SEL>(grid, s, q, kc, vc, ksc, vsc, part, dseq0, nq, heads, kvheads, scale, nsplit, query_offset,
+                                       pstride, blk, dep, sel, from);
+    else
+        mq_go_shape<v70::V75, KV, SEL>(grid, s, q, kc, vc, ksc, vsc, part, dseq0, nq, heads, kvheads, scale, nsplit, query_offset,
+                                       pstride, blk, dep, sel, from);
 }
 
 void volta_mq_part(const __nv_bfloat16 * q, const void * kc, const void * vc, const __half * ksc, const __half * vsc,
@@ -272,7 +297,8 @@ void volta_mq_part(const __nv_bfloat16 * q, const void * kc, const void * vc, co
                    int query_offset, int pstride, int blk, const int * dep, const int32_t * sel, int from, int gridz,
                    cudaStream_t s) {
     if (heads <= 0 || kvheads <= 0 || heads % kvheads || nq <= 0 || nsplit <= 0 || gridz <= 0 ||
-        (heads / kvheads) * (sel ? 1 : nq) > v70::MAXR || (kv == VoltaKv::q8 && (sel || blk)))
+        (heads / kvheads) * (sel ? 1 : nq) > (mq_shape_v70() ? v70::V70::MAXR : v70::V75::MAXR) ||
+        (kv == VoltaKv::q8 && (sel || blk)))
         throw std::invalid_argument("volta_mq_part: invalid shape");
     const dim3 grid(kvheads, nsplit, gridz);
 #define TQ_V70_MQ(KVK, SELV) mq_go<KVK, SELV>(grid, s, q, kc, vc, ksc, vsc, part, dseq0, nq, heads, kvheads, scale, nsplit, \
