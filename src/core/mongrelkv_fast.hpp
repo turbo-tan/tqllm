@@ -4,6 +4,8 @@
 
 #include <mongrelkv.h>
 
+#include "mongrelkv_cache.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -55,6 +57,48 @@ mk_status_t read_confined_bundle_streaming(
     std::vector<uint8_t> & out_manifest,
     bool & out_has_raw,
     std::vector<uint8_t> & out_raw);
+
+// Confined bundle read capturing descriptor-pinned (fstat on open fds) bundle identity and
+// in-place read stability directly from the files actually read (zero before/after ABA race).
+mk_status_t read_confined_bundle_streaming_with_id(
+    const char * allowed_dir,
+    size_t dir_index,
+    const char * req_path,
+    size_t max_page_bytes,
+    std::vector<uint8_t> & out_page,
+    uint32_t & out_page_crc32,
+    uint8_t out_page_sha256[MK_SHA256_BYTES],
+    bool & out_has_manifest,
+    std::vector<uint8_t> & out_manifest,
+    bool & out_has_raw,
+    std::vector<uint8_t> & out_raw,
+    MongrelKvBundleFileIdentity * out_id,
+    bool * out_id_stable);
+
+// Confined single-file read capturing descriptor-pinned file identity and read stability.
+mk_status_t read_confined_file_with_id(
+    const char * allowed_dir,
+    const char * req_path,
+    size_t max_bytes,
+    std::vector<uint8_t> & out_bytes,
+    MongrelKvFileIdentity * out_id,
+    bool * out_id_stable);
+
+// Zero-dequant MHSP v1/v2 framing, bounds, decompression-bomb, tok_hist SHA-256, and
+// in-place wire finiteness validator (zero FP32 state/KV allocation).
+mk_status_t mhsp_validate_metadata_only(
+    const uint8_t * data,
+    size_t len,
+    mk_hybrid_envelope_t & out_env,
+    uint32_t & out_n_pos);
+
+// Zero-dequant CHSP v1/v2 framing, bounds, decompression-bomb, position/pattern metadata,
+// and in-place wire finiteness validator (zero FP32 Mamba/KV allocation).
+mk_status_t chsp_validate_metadata_only(
+    const uint8_t * data,
+    size_t len,
+    mk_hybrid_envelope_t & out_env,
+    uint32_t & out_n_pos);
 
 // Lightweight MKKV framing view (identical bounds/header/version/scope/quant/decompression-bomb
 // checks to canonical mk_mkkv_parse, with optional element finiteness validation).

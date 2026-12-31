@@ -465,7 +465,8 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
         const bool mk_explicit_thinking = has_mongrel_kv && mongrelkv_json_explicitly_enables_thinking(root);
         auto finalize_cache_and_mongrel_kv = [&]() -> bool {
             return mongrelkv_finalize_request(
-                root, serve_options().mongrel_kv, system, chat_endpoint, mk_explicit_thinking, req, header_tenant_id);
+                root, serve_options().mongrel_kv, system, chat_endpoint, mk_explicit_thinking, req,
+                header_tenant_id, serve_options().mongrel_kv_cache);
         };
 
         if (chat_endpoint) {

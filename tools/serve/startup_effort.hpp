@@ -45,6 +45,8 @@ struct ServeOptions {
     bool muse_channels = false;   // Muse-Glimmer-1.5: <|start|>role to=channel<|message|>...<|eom|>/<|eot|>
     // Fail-closed MongrelKV configuration (disabled by default: zero overhead on standard requests).
     tqllm::MongrelKvConfig mongrel_kv;
+    // Non-owning pointer to the server-owned MongrelKvHostCache instance (null when unused).
+    tqllm::MongrelKvHostCache * mongrel_kv_cache = nullptr;
 };
 inline ServeOptions & serve_options() {  // set by tqserve's main before the first request
     static ServeOptions o;
