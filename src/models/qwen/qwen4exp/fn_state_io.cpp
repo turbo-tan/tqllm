@@ -563,31 +563,10 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
         return err;
     }
 
-    auto sync_slot_streams = [&](bool ignore_errors) {
-        auto sync_one = [&](cudaStream_t st) {
-            if (!st) return;
-            if (ignore_errors) {
-                (void) cudaStreamSynchronize(st);
-            } else {
-                ck(cudaStreamSynchronize(st));
-            }
-        };
-        if (s.model_) {
-            sync_one(s.model_->copy_stream);
-            sync_one(s.model_->miss_stream);
-            sync_one(s.model_->accept_stream);
-        }
-        sync_one(copy_stream());
-        if (ignore_errors) {
-            (void) cudaStreamSynchronize(cudaStreamPerThread);
-            (void) cudaGetLastError();
-        } else {
-            ck(cudaStreamSynchronize(cudaStreamPerThread));
-        }
-    };
-
+    // Device-wide sync before tearing down `s.model_` so no failed decode on another thread's
+    // per-thread stream can still reference freed model memory.
     auto reset_slot_for_mk = [&]() {
-        sync_slot_streams(/*ignore_errors=*/false);
+        ck(cudaDeviceSynchronize());
         s.model_.reset();
         s.drop_snapshot(); s.drop_alt(); s.drop_grid(); s.drop_block(); s.stash_ = false;
         s.seq_.clear(); s.imgs_.clear(); s.snap_ = s.live_ = 0; s.conv_ = 0;
@@ -601,7 +580,7 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
                                (static_cast<uint64_t>(cp.value_heads) << 16u) ^
                                (static_cast<uint64_t>(cp.state_dim) << 4u) ^
                                (cp.run.gdn_state_f16 ? 1ull : 0ull);
-    const uint64_t cur_gen = tqllm::mongrelkv_cache_generation();
+    const uint64_t cur_gen = page.cache_generation;
     for (auto it = f_.mk_gpu_cache_.begin(); it != f_.mk_gpu_cache_.end(); ) {
         if (it->key.cache_generation != cur_gen) {
             f_.mk_gpu_cache_bytes_ -= it->total_device_bytes;
@@ -682,12 +661,21 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
             s.mk_tok_hist_ = hit.tok_hist;
             return {};
         } catch (const std::exception & e) {
-            sync_slot_streams(/*ignore_errors=*/true);
+            (void) cudaDeviceSynchronize();
+            (void) cudaGetLastError();
             s.model_.reset();
             s.mk_no_spec_ = false;
             s.mk_guard_.disarm();
             s.mk_tok_hist_.clear();
             return std::string("mongrel_kv_invalid: Flash-Next MHSP GPU cache hydrate failed: ") + e.what();
+        } catch (...) {
+            (void) cudaDeviceSynchronize();
+            (void) cudaGetLastError();
+            s.model_.reset();
+            s.mk_no_spec_ = false;
+            s.mk_guard_.disarm();
+            s.mk_tok_hist_.clear();
+            return "mongrel_kv_invalid: Flash-Next MHSP GPU cache hydrate failed";
         }
     }
 
@@ -923,8 +911,6 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
                     qs.v_bytes = sl.v_bf16_bytes();
                     qs.k = std::make_unique<Device<uint16_t>>(qs.k_bytes / sizeof(uint16_t));
                     qs.v = std::make_unique<Device<uint16_t>>(qs.v_bytes / sizeof(uint16_t));
-                    ck(cudaMemcpyAsync(qs.k->p, a.k->p, qs.k_bytes, cudaMemcpyDeviceToDevice, st));
-                    ck(cudaMemcpyAsync(qs.v->p, a.v->p, qs.v_bytes, cudaMemcpyDeviceToDevice, st));
                     for (const auto & [lid, raw_slot] : qsa_idx_map) {
                         if (lid != sl.layer_id) continue;
                         qs.has_indexer = true;
@@ -938,6 +924,9 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
                         break;
                     }
                     ce.qsa.push_back(std::move(qs));
+                    auto & dst = ce.qsa.back();
+                    ck(cudaMemcpyAsync(dst.k->p, a.k->p, dst.k_bytes, cudaMemcpyDeviceToDevice, st));
+                    ck(cudaMemcpyAsync(dst.v->p, a.v->p, dst.v_bytes, cudaMemcpyDeviceToDevice, st));
                 }
                 ce.gdn.reserve(gdn_host.size());
                 for (const auto & gh : gdn_host) {
@@ -950,9 +939,10 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
                     gs.conv_bytes = gh.conv_f32.size() * sizeof(float);
                     gs.state = std::make_unique<Device<float>>(rs.state->count);
                     gs.conv = std::make_unique<Device<float>>(rs.history->count);
-                    ck(cudaMemcpyAsync(gs.state->p, rs.state->p, gs.state_bytes, cudaMemcpyDeviceToDevice, st));
-                    ck(cudaMemcpyAsync(gs.conv->p, rs.history->p, gs.conv_bytes, cudaMemcpyDeviceToDevice, st));
                     ce.gdn.push_back(std::move(gs));
+                    auto & dst = ce.gdn.back();
+                    ck(cudaMemcpyAsync(dst.state->p, rs.state->p, dst.state_bytes, cudaMemcpyDeviceToDevice, st));
+                    ck(cudaMemcpyAsync(dst.conv->p, rs.history->p, dst.conv_bytes, cudaMemcpyDeviceToDevice, st));
                 }
                 if (plan.has_ple && !plan.ple_conv.empty()) {
                     const auto & ple_src = m.ple_past[plan.ple_index];
@@ -976,12 +966,21 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
         s.cache_salt_ = page.isolation_salt;
         s.mk_tok_hist_ = std::move(plan.tok_hist);
     } catch (const std::exception & e) {
-        sync_slot_streams(/*ignore_errors=*/true);
+        (void) cudaDeviceSynchronize();
+        (void) cudaGetLastError();
         s.model_.reset();
         s.mk_no_spec_ = false;
         s.mk_guard_.disarm();
         s.mk_tok_hist_.clear();
         return std::string("mongrel_kv_invalid: Flash-Next MHSP upload failed: ") + e.what();
+    } catch (...) {
+        (void) cudaDeviceSynchronize();
+        (void) cudaGetLastError();
+        s.model_.reset();
+        s.mk_no_spec_ = false;
+        s.mk_guard_.disarm();
+        s.mk_tok_hist_.clear();
+        return "mongrel_kv_invalid: Flash-Next MHSP upload failed";
     }
     return {};
 #endif
@@ -997,13 +996,7 @@ void FlashNextEngine::clear_mongrel_kv(int slot) noexcept {
         SlotState & s = slots_[size_t(slot)];
         const bool was_mk = s.mk_guard_.active();
         const uint64_t conv = s.conv_;
-        if (s.model_) {
-            (void) cudaStreamSynchronize(s.model_->copy_stream);
-            (void) cudaStreamSynchronize(s.model_->miss_stream);
-            (void) cudaStreamSynchronize(s.model_->accept_stream);
-        }
-        (void) cudaStreamSynchronize(copy_stream());
-        (void) cudaStreamSynchronize(cudaStreamPerThread);
+        (void) cudaDeviceSynchronize();
         (void) cudaGetLastError();
         s.model_.reset();
         s.drop_snapshot(); s.drop_alt(); s.drop_grid(); s.drop_block(); s.stash_ = false;

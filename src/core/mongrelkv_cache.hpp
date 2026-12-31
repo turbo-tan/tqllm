@@ -1,7 +1,8 @@
 #pragma once
 // Fast hybrid MHSP/CHSP metadata-only wire validation, TOCTOU-safe digest-keyed
-// verification cache, opt-in immutable path cache, and shared GPU cache key helpers
-// for MongrelKV (compiled only when TQLLM_MONGRELKV=ON). Strictly ASCII.
+// verification cache, opt-in immutable path cache with filesystem identity validation,
+// and shared GPU cache key helpers for MongrelKV (compiled only when TQLLM_MONGRELKV=ON).
+// Strictly ASCII; zero process-global mutable state and zero model-specific helpers.
 
 #include "mongrelkv.hpp"
 
@@ -24,6 +25,37 @@ inline constexpr size_t kMongrelKvDigestMetaCacheMaxEntries = 128u;
 inline constexpr size_t kMongrelKvGpuCacheMaxEntries = 8u;
 inline constexpr size_t kMongrelKvGpuCacheMaxBytes = 512u * 1024u * 1024u;
 inline constexpr size_t kMongrelKvGpuCacheMinFreeBytes = 1024u * 1024u * 1024u;
+
+// Platform filesystem identity snapshot for a single confined file
+// (POSIX: st_dev, st_ino, st_size, st_mtim; Windows: volume serial, file index, size, mtime).
+struct MongrelKvFileIdentity {
+    bool present = false;
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    uint64_t size = 0;
+    int64_t mtime_sec = 0;
+    int64_t mtime_nsec = 0;
+
+    bool operator==(const MongrelKvFileIdentity & o) const noexcept {
+        if (!present && !o.present) return true;
+        return present == o.present &&
+               dev == o.dev &&
+               ino == o.ino &&
+               size == o.size &&
+               mtime_sec == o.mtime_sec &&
+               mtime_nsec == o.mtime_nsec;
+    }
+};
+
+struct MongrelKvBundleFileIdentity {
+    MongrelKvFileIdentity page;
+    MongrelKvFileIdentity manifest;
+    MongrelKvFileIdentity raw;
+
+    bool operator==(const MongrelKvBundleFileIdentity & o) const noexcept {
+        return page == o.page && manifest == o.manifest && raw == o.raw;
+    }
+};
 
 #ifdef MK_SHA256_BYTES
 struct MongrelKvVerifiedMetaEntry {
@@ -65,12 +97,12 @@ struct MongrelKvImmutablePathEntry {
     std::array<uint8_t, MK_SHA256_BYTES> pinned_sha256_bytes{};
     std::string pinned_sha256_hex;
     MongrelKvVerifiedMetaEntry meta;
+    MongrelKvBundleFileIdentity file_id;
     uint64_t generation = 0;
 };
 #endif  // MK_SHA256_BYTES
 
-// Tenant-isolated, policy-bound GPU hydrated source cache key shared by Gemma 4,
-// Nemotron-H, and Qwen4 Flash-Next engines.
+// Tenant-isolated, policy-bound GPU hydrated source cache key shared across engines.
 struct MongrelKvGpuCacheKey {
     std::string isolation_salt;
     std::string pinned_sha256;
@@ -124,50 +156,55 @@ struct MongrelKvCacheStats {
     uint64_t generation = 0;
 };
 
-// Monotonic invalidation generation shared across host and GPU hydrated caches.
-uint64_t mongrelkv_cache_generation() noexcept;
+// Owned, thread-safe MongrelKV host verification & immutable-path cache instance
+// (instantiated and owned by the server or caller; zero process-global mutable state).
+class MongrelKvHostCache {
+public:
+    MongrelKvHostCache();
+    ~MongrelKvHostCache();
+    MongrelKvHostCache(const MongrelKvHostCache &) = delete;
+    MongrelKvHostCache & operator=(const MongrelKvHostCache &) = delete;
+    MongrelKvHostCache(MongrelKvHostCache &&) noexcept;
+    MongrelKvHostCache & operator=(MongrelKvHostCache &&) noexcept;
 
-// Invalidate all process-wide verified metadata, immutable path, and GPU caches
-// (called on disk export publish, page deletion, or explicit cache reset).
-void mongrelkv_invalidate_caches();
+    uint64_t generation() const noexcept;
+    void invalidate();
+    MongrelKvCacheStats stats() const;
 
-MongrelKvCacheStats mongrelkv_cache_stats();
+#ifdef MK_SHA256_BYTES
+    bool lookup_digest(const MongrelKvDigestCacheKey & key, MongrelKvVerifiedMetaEntry & out);
+    void insert_digest(const MongrelKvDigestCacheKey & key, const MongrelKvVerifiedMetaEntry & entry);
+
+    bool lookup_immutable_path(
+        const MongrelKvImmutablePathKey & key,
+        const MongrelKvBundleFileIdentity & current_id,
+        MongrelKvImmutablePathEntry & out);
+    void insert_immutable_path(
+        const MongrelKvImmutablePathKey & key,
+        const MongrelKvImmutablePathEntry & entry,
+        uint64_t expected_generation);
+    void evict_immutable_path(const MongrelKvImmutablePathKey & key);
+#endif  // MK_SHA256_BYTES
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Probe confined filesystem identity (page + sidecar/explicit manifest & raw) without following symlinks.
+// Returns true when the confined page exists as a regular file and all present sidecars are regular files.
+bool mongrelkv_stat_confined_bundle_identity(
+    const std::vector<std::string> & allowed_dirs,
+    const std::string & page_path,
+    const std::string & manifest_path,
+    const std::string & raw_path,
+    MongrelKvBundleFileIdentity & out_id);
 
 #ifdef MK_SHA256_BYTES
 // Compute canonical SHA-256 digests of MongrelKvConfig security policy and allowlist dirs.
 std::array<uint8_t, MK_SHA256_BYTES> mongrelkv_policy_digest(const MongrelKvConfig & cfg);
 std::array<uint8_t, MK_SHA256_BYTES> mongrelkv_allowed_dirs_digest(const std::vector<std::string> & dirs);
 
-bool mongrelkv_digest_cache_lookup(const MongrelKvDigestCacheKey & key, MongrelKvVerifiedMetaEntry & out);
-void mongrelkv_digest_cache_insert(const MongrelKvDigestCacheKey & key, const MongrelKvVerifiedMetaEntry & entry);
-
-bool mongrelkv_immutable_path_cache_lookup(
-    const MongrelKvImmutablePathKey & key, MongrelKvImmutablePathEntry & out);
-void mongrelkv_immutable_path_cache_insert(
-    const MongrelKvImmutablePathKey & key,
-    const MongrelKvImmutablePathEntry & entry,
-    uint64_t expected_generation);
-#endif  // MK_SHA256_BYTES
-
-// Build donor-indexed per-layer SWA k_min_pos table uploaded once to GPU `d_swa_min_pos_`
-// so Gemma 4 decode CUDA/HIP graphs stay active across sparse MongrelKV requests.
-inline std::vector<int32_t> gemma4_build_swa_min_pos_table(
-    uint32_t n_layers,
-    const std::vector<uint16_t> & skipped_swa_layers,
-    uint32_t swa_skip_lo,
-    uint32_t swa_skip_hi) {
-    std::vector<int32_t> table(n_layers, 0);
-    if (swa_skip_hi <= swa_skip_lo) return table;
-    const int32_t bound = static_cast<int32_t>(swa_skip_hi);
-    for (uint16_t lid : skipped_swa_layers) {
-        if (static_cast<uint32_t>(lid) < n_layers) {
-            table[lid] = bound;
-        }
-    }
-    return table;
-}
-
-#ifdef MK_SHA256_BYTES
 namespace mk_fast {
 
 // Zero-dequant MHSP v1/v2 framing, bounds, decompression-bomb, tok_hist SHA-256, and

@@ -216,7 +216,8 @@ void usage() {
                  "  --np N: serve N requests concurrently (batched verify; drafts with -md, else one token per step); --context is split evenly across them\n"
                  "  --idle-exit-seconds N: exit cleanly after N seconds with no request in flight (0 = disabled; frees VRAM in on-demand setups)\n"
                  "  --peer URL (repeatable): other tqserve boxes with the same model; each chat request goes to the box expected to\n"
-                 "    answer first (free slots, decoding load, the K/V a slot already holds for the prompt); POST /admin/route reports a box's status\n";
+                 "    answer first (free slots, decoding load, the K/V a slot already holds for the prompt); POST /admin/route reports a box's status\n"
+                 "  --mongrel-kv-immutable-path-cache: opt-in bounded path-keyed cache for immutable pages under --enable-mongrel-kv-dir (verifies file identity on hit; requires -DTQLLM_MONGRELKV=ON)\n";
 }
 // A generation that throws (e.g. a kernel launch that fails on a nearly full device) fails its own request only: `on_fail`
 // drops what the request half-wrote (the engine's prompt cache for its slot) and a pending CUDA error is cleared, so the
@@ -1223,6 +1224,17 @@ int main(int argc, char ** argv) {
         tqserve::serve_options(), template_te, template_src, has_template, effort, effort_set, reasoning, bool(renderer));
     effort = startup_effort.default_effort;
     tqserve::AheadWorker<tqllm::Model> ahead_worker{model, generation_mutex, running};
+#if TQLLM_ENABLE_MONGRELKV
+    tqllm::MongrelKvHostCache mk_host_cache;
+    struct MkHostCacheScope {
+        tqllm::MongrelKvHostCache * prev = nullptr;
+        explicit MkHostCacheScope(tqllm::MongrelKvHostCache * c) {
+            prev = tqserve::serve_options().mongrel_kv_cache;
+            tqserve::serve_options().mongrel_kv_cache = c;
+        }
+        ~MkHostCacheScope() { tqserve::serve_options().mongrel_kv_cache = prev; }
+    } mk_host_cache_scope(&mk_host_cache);
+#endif
 
         if (monitor) {  // levels: the template's reasoning_effort, or the native Qwen layout where the server writes the effort text
             monitor->reasoning(reasoning, startup_effort.efforts, startup_effort.mon_effort);
@@ -1361,7 +1373,8 @@ int main(int argc, char ** argv) {
                         } else if (!eerr.empty()) {
                             status = 400; body = tqserve::json_error(eerr);
                         } else if (!spec.output_path.empty()) {
-                            const std::string werr = tqserve::mongrelkv_write_confined_page(mk_cfg.allowed_page_dirs.front(), spec.output_path, wire);
+                            const std::string werr = tqserve::mongrelkv_write_confined_page(
+                                mk_cfg.allowed_page_dirs.front(), spec.output_path, wire, &mk_host_cache);
                             if (!werr.empty()) { status = 400; body = tqserve::json_error(werr); }
                             else {
                                 const std::string sha = tqllm::mongrelkv_sha256_hex(wire.data(), wire.size());
@@ -1378,7 +1391,8 @@ int main(int argc, char ** argv) {
                             const auto caps = model.mongrel_kv_capabilities();
                             tqserve::MongrelKvPageStore::Entry entry;
                             const std::string rerr = tqserve::mongrelkv_page_store().register_page(
-                                mk_cfg, caps.supported ? caps.format : std::string{}, spec.tenant_id, spec.handle, std::move(wire), entry);
+                                mk_cfg, caps.supported ? caps.format : std::string{}, spec.tenant_id, spec.handle,
+                                std::move(wire), entry, &mk_host_cache);
                             if (!rerr.empty()) { status = 400; body = tqserve::json_error(rerr); }
                             else {
                                 char crc_buf[16];
@@ -1430,7 +1444,8 @@ int main(int argc, char ** argv) {
                                     const auto caps = model.mongrel_kv_capabilities();
                                     tqserve::MongrelKvPageStore::Entry entry;
                                     const std::string rerr = tqserve::mongrelkv_page_store().register_page(
-                                        mk_cfg, caps.supported ? caps.format : std::string{}, req_tenant, req_handle, std::move(raw_page), entry);
+                                        mk_cfg, caps.supported ? caps.format : std::string{}, req_tenant, req_handle,
+                                        std::move(raw_page), entry, &mk_host_cache);
                                     if (!rerr.empty()) {
                                         status = 400; body = tqserve::json_error(rerr);
                                     } else {
@@ -1453,7 +1468,7 @@ int main(int argc, char ** argv) {
                 const std::string handle = request.path.substr(sizeof("/v1/mongrelkv/pages/") - 1u);
                 if (!tqserve::serve_options().mongrel_kv.allow_inline_pages) {
                     status = 400; body = tqserve::json_error("mongrel_kv_disabled: /v1/mongrelkv/pages requires --allow-mongrel-kv-inline");
-                } else if (!tqserve::mongrelkv_page_store().remove(request.tenant_id, handle)) {
+                } else if (!tqserve::mongrelkv_page_store().remove(request.tenant_id, handle, &mk_host_cache)) {
                     status = 404; body = tqserve::json_error("page handle not found");
                 } else {
                     body = "{\"deleted\":true,\"handle\":"; tqserve::jstr(body, handle); body += "}";

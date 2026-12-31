@@ -1211,7 +1211,7 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
                                    (static_cast<uint64_t>(hp.n_mamba_layers) << 28u) ^
                                    (static_cast<uint64_t>(hp.n_attn_layers) << 16u) ^
                                    (static_cast<uint64_t>(hp.n_embd) ^ (static_cast<uint64_t>(hp.ssm_d_state) << 8u));
-        const uint64_t cur_gen = mongrelkv_cache_generation();
+        const uint64_t cur_gen = page.cache_generation;
         for (auto it = mk_gpu_cache_.begin(); it != mk_gpu_cache_.end(); ) {
             if (it->key.cache_generation != cur_gen) {
                 mk_gpu_cache_bytes_ -= it->total_bytes;
@@ -1369,8 +1369,10 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
         }
 
         // Best-effort populate bounded GPU hydrated source cache via D2D copy when VRAM headroom permits.
+        // Keep `ce` declared outside try so any in-flight D2D copies on `stream` drain before destruction on throw.
         if (total_upload_bytes > 0u && total_upload_bytes <= kMongrelKvGpuCacheMaxBytes &&
             tqllm::driver_free_bytes() > total_upload_bytes + kMongrelKvGpuCacheMinFreeBytes) {
+            MkGpuCacheEntry ce;
             try {
                 while (!mk_gpu_cache_.empty() &&
                        (mk_gpu_cache_.size() >= kMongrelKvGpuCacheMaxEntries ||
@@ -1378,7 +1380,6 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
                     mk_gpu_cache_bytes_ -= mk_gpu_cache_.back().total_bytes;
                     mk_gpu_cache_.pop_back();
                 }
-                MkGpuCacheEntry ce;
                 ce.key = cache_key;
                 ce.n_pos = plan.n_pos;
                 ce.total_bytes = total_upload_bytes;
@@ -1387,29 +1388,26 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
                 for (size_t m = 0; m < plan.mamba_layers.size(); ++m) {
                     const size_t cb = transposed_convs[m].size() * sizeof(float);
                     const size_t sb = plan.mamba_layers[m].ssm_state.size() * sizeof(float);
-                    Buf cbuf(cb);
-                    Buf sbuf(sb);
-                    if (cb > 0u) ck(cudaMemcpyAsync(cbuf.p, conv_state_[m].p, cb, cudaMemcpyDeviceToDevice, stream));
-                    if (sb > 0u) ck(cudaMemcpyAsync(sbuf.p, ssm_state_[m].p, sb, cudaMemcpyDeviceToDevice, stream));
-                    ce.conv_state.push_back(std::move(cbuf));
-                    ce.ssm_state.push_back(std::move(sbuf));
+                    ce.conv_state.emplace_back(cb);
+                    ce.ssm_state.emplace_back(sb);
+                    if (cb > 0u) ck(cudaMemcpyAsync(ce.conv_state.back().p, conv_state_[m].p, cb, cudaMemcpyDeviceToDevice, stream));
+                    if (sb > 0u) ck(cudaMemcpyAsync(ce.ssm_state.back().p, ssm_state_[m].p, sb, cudaMemcpyDeviceToDevice, stream));
                 }
                 ce.kc.reserve(plan.attn_layers.size());
                 ce.vc.reserve(plan.attn_layers.size());
                 for (size_t a = 0; a < plan.attn_layers.size(); ++a) {
                     const size_t kb = plan.attn_layers[a].k_bf16_bytes();
                     const size_t vb = plan.attn_layers[a].v_bf16_bytes();
-                    Buf kbuf(kb);
-                    Buf vbuf(vb);
-                    if (kb > 0u) ck(cudaMemcpyAsync(kbuf.p, kc_[a].p, kb, cudaMemcpyDeviceToDevice, stream));
-                    if (vb > 0u) ck(cudaMemcpyAsync(vbuf.p, vc_[a].p, vb, cudaMemcpyDeviceToDevice, stream));
-                    ce.kc.push_back(std::move(kbuf));
-                    ce.vc.push_back(std::move(vbuf));
+                    ce.kc.emplace_back(kb);
+                    ce.vc.emplace_back(vb);
+                    if (kb > 0u) ck(cudaMemcpyAsync(ce.kc.back().p, kc_[a].p, kb, cudaMemcpyDeviceToDevice, stream));
+                    if (vb > 0u) ck(cudaMemcpyAsync(ce.vc.back().p, vc_[a].p, vb, cudaMemcpyDeviceToDevice, stream));
                 }
                 ck(cudaStreamSynchronize(stream));
                 mk_gpu_cache_.push_front(std::move(ce));
                 mk_gpu_cache_bytes_ += mk_gpu_cache_.front().total_bytes;
             } catch (...) {
+                (void) cudaStreamSynchronize(stream);
                 (void) cudaGetLastError();
             }
         }

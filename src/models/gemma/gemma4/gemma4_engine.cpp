@@ -1044,7 +1044,7 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
                                    (static_cast<uint64_t>(hp_.n_embd) << 24u) ^
                                    (static_cast<uint64_t>(hp_.n_head) << 12u) ^
                                    static_cast<uint64_t>(hp_.n_swa);
-        const uint64_t cur_gen = mongrelkv_cache_generation();
+        const uint64_t cur_gen = page.cache_generation;
         // Drop stale GPU cache entries if host caches were invalidated (export/delete).
         for (auto it = mk_gpu_cache_.begin(); it != mk_gpu_cache_.end(); ) {
             if (it->key.cache_generation != cur_gen) {
@@ -1200,8 +1200,10 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
         }
 
         // Best-effort populate bounded GPU hydrated source cache via D2D copy when VRAM headroom permits.
+        // Keep `ce` declared outside try so any in-flight D2D copies on `stream_` drain before destruction on throw.
         if (total_upload_bytes > 0u && total_upload_bytes <= kMongrelKvGpuCacheMaxBytes &&
             tqllm::driver_free_bytes() > total_upload_bytes + kMongrelKvGpuCacheMinFreeBytes) {
+            MkGpuCacheEntry ce;
             try {
                 while (!mk_gpu_cache_.empty() &&
                        (mk_gpu_cache_.size() >= kMongrelKvGpuCacheMaxEntries ||
@@ -1209,7 +1211,6 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
                     mk_gpu_cache_bytes_ -= mk_gpu_cache_.back().total_bytes;
                     mk_gpu_cache_.pop_back();
                 }
-                MkGpuCacheEntry ce;
                 ce.key = cache_key;
                 ce.new_position = plan.new_position;
                 ce.swa_skip_lo = plan.swa_skip_lo;
@@ -1227,16 +1228,18 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
                     slab.v_bytes = sl.v_bf16_bytes();
                     slab.k = DevBuf(slab.k_bytes);
                     slab.v = DevBuf(slab.v_bytes);
-                    ck(cudaMemcpyAsync(slab.k.p, kc_[sl.layer_id].as<uint16_t>() + offset_elems,
-                                       slab.k_bytes, cudaMemcpyDeviceToDevice, stream_));
-                    ck(cudaMemcpyAsync(slab.v.p, vc_[sl.layer_id].as<uint16_t>() + offset_elems,
-                                       slab.v_bytes, cudaMemcpyDeviceToDevice, stream_));
                     ce.layers.push_back(std::move(slab));
+                    auto & dst = ce.layers.back();
+                    ck(cudaMemcpyAsync(dst.k.p, kc_[sl.layer_id].as<uint16_t>() + offset_elems,
+                                       dst.k_bytes, cudaMemcpyDeviceToDevice, stream_));
+                    ck(cudaMemcpyAsync(dst.v.p, vc_[sl.layer_id].as<uint16_t>() + offset_elems,
+                                       dst.v_bytes, cudaMemcpyDeviceToDevice, stream_));
                 }
                 ck(cudaStreamSynchronize(stream_));
                 mk_gpu_cache_.push_front(std::move(ce));
                 mk_gpu_cache_bytes_ += mk_gpu_cache_.front().total_bytes;
             } catch (...) {
+                (void) cudaStreamSynchronize(stream_);
                 (void) cudaGetLastError();
             }
         }

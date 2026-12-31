@@ -544,7 +544,8 @@ MongrelKvError MongrelKvVerifiedPage::verify_pinned_integrity() const {
 MongrelKvError load_and_verify_mongrel_kv(
     const MongrelKvConfig & config,
     const MongrelKvLoadRequest & req,
-    MongrelKvVerifiedPage & out_page) {
+    MongrelKvVerifiedPage & out_page,
+    MongrelKvHostCache * host_cache) {
     out_page = MongrelKvVerifiedPage{};
 
     if (!config.is_enabled()) {
@@ -598,7 +599,10 @@ MongrelKvError load_and_verify_mongrel_kv(
     MongrelKvVerifiedMetaEntry cached_meta{};
     const auto policy_sha = mongrelkv_policy_digest(config);
     MongrelKvImmutablePathKey path_cache_key{};
-    uint64_t disk_read_generation = 0u;
+    MongrelKvBundleFileIdentity disk_file_id{};
+    bool disk_file_id_stable = false;
+    uint64_t disk_read_generation = host_cache ? host_cache->generation() : 0u;
+    uint64_t out_cache_generation = disk_read_generation;
 
     if (has_disk) {
         if (req.has_inline_manifest || req.has_inline_raw) {
@@ -610,26 +614,39 @@ MongrelKvError load_and_verify_mongrel_kv(
             return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
                                         "max_page_bytes must be positive");
         }
-        if (config.immutable_path_cache) {
+        if (config.immutable_path_cache && host_cache != nullptr) {
             path_cache_key.allowed_dirs_sha256 = mongrelkv_allowed_dirs_digest(config.allowed_page_dirs);
             path_cache_key.page_path = req.page_path;
             path_cache_key.manifest_path = req.manifest_path;
             path_cache_key.raw_path = req.raw_path;
             path_cache_key.policy_sha256 = policy_sha;
-            MongrelKvImmutablePathEntry hit;
-            if (mongrelkv_immutable_path_cache_lookup(path_cache_key, hit) && hit.shared_page) {
-                shared_page = std::move(hit.shared_page);
-                pinned_crc = hit.pinned_crc32;
-                std::memcpy(pinned_sha_bytes, hit.pinned_sha256_bytes.data(), MK_SHA256_BYTES);
-                pinned_sha = std::move(hit.pinned_sha256_hex);
-                cached_meta = std::move(hit.meta);
-                have_digests = true;
-                immutable_verified = true;
-                from_path_cache = true;
+            MongrelKvBundleFileIdentity current_id{};
+            if (mongrelkv_stat_confined_bundle_identity(
+                    config.allowed_page_dirs, req.page_path, req.manifest_path, req.raw_path, current_id)) {
+                MongrelKvImmutablePathEntry hit;
+                if (host_cache->lookup_immutable_path(path_cache_key, current_id, hit) && hit.shared_page) {
+                    shared_page = std::move(hit.shared_page);
+                    pinned_crc = hit.pinned_crc32;
+                    std::memcpy(pinned_sha_bytes, hit.pinned_sha256_bytes.data(), MK_SHA256_BYTES);
+                    pinned_sha = std::move(hit.pinned_sha256_hex);
+                    cached_meta = std::move(hit.meta);
+                    out_cache_generation = hit.generation;
+                    have_digests = true;
+                    immutable_verified = true;
+                    from_path_cache = true;
+                }
+            } else {
+                host_cache->evict_immutable_path(path_cache_key);
             }
         }
         if (!from_path_cache) {
-            disk_read_generation = mongrelkv_cache_generation();
+            disk_read_generation = host_cache ? host_cache->generation() : 0u;
+            out_cache_generation = disk_read_generation;
+            MongrelKvBundleFileIdentity before_id{};
+            const bool have_before_id =
+                (config.immutable_path_cache && host_cache != nullptr) &&
+                mongrelkv_stat_confined_bundle_identity(
+                    config.allowed_page_dirs, req.page_path, req.manifest_path, req.raw_path, before_id);
             auto err = read_confined_bundle_across_dirs(
                 config.allowed_page_dirs, req.page_path, disk_limit,
                 page_bytes, pinned_crc, pinned_sha_bytes,
@@ -652,6 +669,15 @@ MongrelKvError load_and_verify_mongrel_kv(
                     raw_bytes, ignored_dir);
                 if (!err.ok()) return err;
                 has_raw = true;
+            }
+            if (have_before_id) {
+                MongrelKvBundleFileIdentity after_id{};
+                if (mongrelkv_stat_confined_bundle_identity(
+                        config.allowed_page_dirs, req.page_path, req.manifest_path, req.raw_path, after_id) &&
+                    before_id == after_id) {
+                    disk_file_id = after_id;
+                    disk_file_id_stable = true;
+                }
             }
         }
     } else {
@@ -677,7 +703,8 @@ MongrelKvError load_and_verify_mongrel_kv(
                 pinned_sha = mk_fast::bytes_to_hex(pinned_sha_bytes, MK_SHA256_BYTES);
                 have_digests = true;
                 use_preverified = true;
-                immutable_verified = true;
+                // Do NOT set immutable_verified here: this call did not hash raw bytes itself,
+                // so verify_pinned_integrity() must still verify the raw bytes before mutation.
             }
         } else {
             if (req.inline_page_bytes.empty() || req.inline_page_bytes.size() > limit) {
@@ -770,7 +797,7 @@ MongrelKvError load_and_verify_mongrel_kv(
         }
         dkey.policy_sha256 = policy_sha;
 
-        if (!use_preverified && mongrelkv_digest_cache_lookup(dkey, cached_meta)) {
+        if (!use_preverified && host_cache != nullptr && host_cache->lookup_digest(dkey, cached_meta)) {
             cpp_fmt = cached_meta.format;
             n_tokens = cached_meta.n_tokens;
             is_hybrid = cached_meta.is_hybrid;
@@ -782,7 +809,7 @@ MongrelKvError load_and_verify_mongrel_kv(
                 return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
                                             "hybrid MHSP/CHSP pages require pos_offset=0");
             }
-            if (has_disk && config.immutable_path_cache) {
+            if (has_disk && config.immutable_path_cache && disk_file_id_stable) {
                 shared_page = std::make_shared<const std::vector<uint8_t>>(std::move(page_bytes));
                 page_bytes.clear();
                 immutable_verified = true;
@@ -792,7 +819,8 @@ MongrelKvError load_and_verify_mongrel_kv(
                 std::memcpy(pentry.pinned_sha256_bytes.data(), pinned_sha_bytes, MK_SHA256_BYTES);
                 pentry.pinned_sha256_hex = pinned_sha;
                 pentry.meta = cached_meta;
-                mongrelkv_immutable_path_cache_insert(path_cache_key, pentry, disk_read_generation);
+                pentry.file_id = disk_file_id;
+                host_cache->insert_immutable_path(path_cache_key, pentry, disk_read_generation);
             }
         } else {
             if (use_preverified) {
@@ -953,10 +981,10 @@ MongrelKvError load_and_verify_mongrel_kv(
             meta_to_cache.manifest_sys = manifest_sys;
             meta_to_cache.manifest_vo = manifest_vo;
             meta_to_cache.manifest_origin = manifest_origin;
-            if (!use_preverified) {
-                mongrelkv_digest_cache_insert(dkey, meta_to_cache);
+            if (!use_preverified && host_cache != nullptr) {
+                host_cache->insert_digest(dkey, meta_to_cache);
             }
-            if (has_disk && config.immutable_path_cache) {
+            if (has_disk && config.immutable_path_cache && host_cache != nullptr && disk_file_id_stable) {
                 shared_page = std::make_shared<const std::vector<uint8_t>>(std::move(page_bytes));
                 page_bytes.clear();
                 immutable_verified = true;
@@ -966,7 +994,8 @@ MongrelKvError load_and_verify_mongrel_kv(
                 std::memcpy(pentry.pinned_sha256_bytes.data(), pinned_sha_bytes, MK_SHA256_BYTES);
                 pentry.pinned_sha256_hex = pinned_sha;
                 pentry.meta = std::move(meta_to_cache);
-                mongrelkv_immutable_path_cache_insert(path_cache_key, pentry, disk_read_generation);
+                pentry.file_id = disk_file_id;
+                host_cache->insert_immutable_path(path_cache_key, pentry, disk_read_generation);
             }
         }
     }
@@ -1052,6 +1081,7 @@ MongrelKvError load_and_verify_mongrel_kv(
     out_page.effective_system_prompt_sha256 = eff_sys;
     out_page.effective_base_fingerprint = eff_bfp;
     out_page.immutable_verified = immutable_verified && out_page.page_bytes.empty() && out_page.shared_page_bytes != nullptr;
+    out_page.cache_generation = out_cache_generation;
     return MongrelKvError::success();
 }
 

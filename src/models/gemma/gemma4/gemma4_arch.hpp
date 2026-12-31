@@ -76,4 +76,22 @@ std::vector<std::string> gemma4_required_tensors(const Gemma4Hparams & hp);
 // Validates both metadata hparams and presence of required tensors in gguf.
 void gemma4_validate_gguf(const GgufFile & gguf);
 
+// Build donor-indexed per-layer SWA k_min_pos table uploaded once to GPU `d_swa_min_pos_`
+// so Gemma 4 decode CUDA graphs stay active across sparse global-only KV hydration.
+inline std::vector<int32_t> gemma4_build_swa_min_pos_table(
+    uint32_t n_layers,
+    const std::vector<uint16_t> & skipped_swa_layers,
+    uint32_t swa_skip_lo,
+    uint32_t swa_skip_hi) {
+    std::vector<int32_t> table(n_layers, 0);
+    if (swa_skip_hi <= swa_skip_lo) return table;
+    const int32_t bound = static_cast<int32_t>(swa_skip_hi);
+    for (uint16_t lid : skipped_swa_layers) {
+        if (static_cast<uint32_t>(lid) < n_layers) {
+            table[lid] = bound;
+        }
+    }
+    return table;
+}
+
 }  // namespace tqllm

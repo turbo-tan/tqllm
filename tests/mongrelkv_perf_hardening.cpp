@@ -9,8 +9,10 @@
 #include <mongrelkv.h>
 
 #include "mongrelkv_test.hpp"
+#include "gemma4_arch.hpp"
 #include "mongrelkv.hpp"
 #include "mongrelkv_cache.hpp"
+#include "mongrelkv_serve.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -253,7 +255,49 @@ void test_mongrelkv_perf_hardening() {
         }
     }
 
-    // 3. Digest-keyed cache (TOCTOU-safe default) vs opt-in immutable path cache + generation invalidation.
+    // 3. Owned MongrelKvHostCache: digest-keyed cache (TOCTOU-safe default), opt-in immutable path cache
+    //    with filesystem identity check (renameat race protection), preverified_page_meta hardening, and
+    //    independent cache-instance isolation.
+    {
+        // 3.0. preverified_page_meta MUST NEVER set immutable_verified=true; verify_pinned_integrity() must hash bytes.
+        const auto wire_inline = make_test_mhsp_wire(/*kv_type=*/1u, /*rec_quant=*/1u, 8u);
+        auto shared_inline = std::make_shared<const std::vector<uint8_t>>(wire_inline);
+        const uint32_t real_crc = mongrelkv_crc32(wire_inline.data(), wire_inline.size());
+        const std::string real_sha = mongrelkv_sha256_hex(wire_inline.data(), wire_inline.size());
+
+        MongrelKvConfig icfg = MongrelKvConfig::disabled();
+        icfg.allow_inline_pages = true;
+
+        MongrelKvLoadRequest ireq;
+        ireq.has_inline_page = true;
+        ireq.shared_inline_page_bytes = shared_inline;
+        ireq.tenant_id = "tenant-pre";
+        ireq.preverified_page_meta = MongrelKvLoadRequest::PreverifiedPageMeta{
+            MongrelKvFormat::Mhsp, 8u, real_crc, real_sha};
+
+        MongrelKvVerifiedPage ivp_ok;
+        CHECK(load_and_verify_mongrel_kv(icfg, ireq, ivp_ok).ok(), "preverified_page_meta load failed");
+        CHECK(!ivp_ok.immutable_verified,
+              "preverified_page_meta must NOT set immutable_verified when bytes were not hashed in load_and_verify");
+        CHECK(ivp_ok.verify_pinned_integrity().ok(), "valid preverified_page_meta must pass byte-hashing verify");
+
+        // Mismatched preverified_page_meta (forged CRC32 or SHA-256) MUST fail verify_pinned_integrity() closed!
+        MongrelKvLoadRequest ireq_bad_crc = ireq;
+        ireq_bad_crc.preverified_page_meta->crc32 = real_crc ^ 0x1u;
+        MongrelKvVerifiedPage ivp_bad_crc;
+        CHECK(load_and_verify_mongrel_kv(icfg, ireq_bad_crc, ivp_bad_crc).ok(), "bad-crc preverified load");
+        CHECK(!ivp_bad_crc.immutable_verified, "bad-crc preverified must not set immutable_verified");
+        CHECK(!ivp_bad_crc.verify_pinned_integrity().ok(),
+              "mismatched preverified_page_meta CRC32 must fail verify_pinned_integrity closed");
+
+        MongrelKvLoadRequest ireq_bad_sha = ireq;
+        ireq_bad_sha.preverified_page_meta->sha256 = std::string(64u, 'f');
+        MongrelKvVerifiedPage ivp_bad_sha;
+        CHECK(load_and_verify_mongrel_kv(icfg, ireq_bad_sha, ivp_bad_sha).ok(), "bad-sha preverified load");
+        CHECK(!ivp_bad_sha.verify_pinned_integrity().ok(),
+              "mismatched preverified_page_meta SHA-256 must fail verify_pinned_integrity closed");
+    }
+
     if (mk_has_confined_posix_loader()) {
         std::error_code dir_ec;
         const fs::path tmpdir = fs::temp_directory_path(dir_ec) /
@@ -269,12 +313,21 @@ void test_mongrelkv_perf_hardening() {
         if (!dir_ec) {
             const fs::path page_file = tmpdir / "sample.mhsp";
             const auto wire1 = make_test_mhsp_wire(/*kv_type=*/1u, /*rec_quant=*/1u, 8u);
+            auto wire1_same_size = make_test_mhsp_wire(/*kv_type=*/1u, /*rec_quant=*/1u, 8u);
+            // Mutate a finite FP32 float inside last_h_nextn (keeps wire valid & identical byte length, changes digest).
+            CHECK(wire1_same_size.size() == wire1.size() && wire1_same_size.size() > 16u, "same-size wire");
+            {
+                const float alt = 0.75f;
+                std::memcpy(wire1_same_size.data() + wire1_same_size.size() - 4u, &alt, sizeof(alt));
+            }
             const auto wire2 = make_test_mhsp_wire(/*kv_type=*/1u, /*rec_quant=*/1u, 12u);
             write_bytes_file(page_file, wire1);
 
-            mongrelkv_invalidate_caches();
-            const uint64_t gen0 = mongrelkv_cache_generation();
-            const auto s0 = mongrelkv_cache_stats();
+            MongrelKvHostCache host_cache;
+            MongrelKvHostCache other_cache;
+            const uint64_t gen0 = host_cache.generation();
+            const uint64_t other_gen0 = other_cache.generation();
+            const auto s0 = host_cache.stats();
 
             // 3a. Default mode (immutable_path_cache = false): first load misses digest cache, second hits digest cache.
             MongrelKvConfig cfg = MongrelKvConfig::disabled();
@@ -286,15 +339,16 @@ void test_mongrelkv_perf_hardening() {
             lr.tenant_id = "tenant-a";
 
             MongrelKvVerifiedPage vp1, vp2;
-            const auto e1 = load_and_verify_mongrel_kv(cfg, lr, vp1);
+            const auto e1 = load_and_verify_mongrel_kv(cfg, lr, vp1, &host_cache);
             CHECK(e1.ok(), "default load #1 failed: %s", e1.message.c_str());
             CHECK(!vp1.immutable_verified, "default mutable load must not set immutable_verified");
-            const auto s1 = mongrelkv_cache_stats();
+            CHECK(vp1.cache_generation == gen0, "verified page must record owning host cache generation");
+            const auto s1 = host_cache.stats();
             CHECK(s1.digest_misses == s0.digest_misses + 1u, "expected 1 digest miss on cold load");
 
-            const auto e2 = load_and_verify_mongrel_kv(cfg, lr, vp2);
+            const auto e2 = load_and_verify_mongrel_kv(cfg, lr, vp2, &host_cache);
             CHECK(e2.ok(), "default load #2 failed: %s", e2.message.c_str());
-            const auto s2 = mongrelkv_cache_stats();
+            const auto s2 = host_cache.stats();
             CHECK(s2.digest_hits == s1.digest_hits + 1u, "expected 1 digest hit on warm load");
             CHECK(vp2.n_tokens == 8u && vp2.pinned_sha256 == vp1.pinned_sha256, "warm digest hit metadata");
 
@@ -309,27 +363,66 @@ void test_mongrelkv_perf_hardening() {
             // On-disk replacement in default mode MUST be observed immediately (zero TOCTOU staleness).
             write_bytes_file(page_file, wire2);
             MongrelKvVerifiedPage vp3;
-            CHECK(load_and_verify_mongrel_kv(cfg, lr, vp3).ok(), "replaced-file load failed");
+            CHECK(load_and_verify_mongrel_kv(cfg, lr, vp3, &host_cache).ok(), "replaced-file load failed");
             CHECK(vp3.n_tokens == 12u && vp3.pinned_sha256 != vp1.pinned_sha256,
                   "default mode must detect on-disk page replacement immediately");
 
             // 3b. Opt-in immutable_path_cache = true: caches immutable const shared_page_bytes & sets immutable_verified.
             cfg.immutable_path_cache = true;
             MongrelKvVerifiedPage ivp1, ivp2;
-            CHECK(load_and_verify_mongrel_kv(cfg, lr, ivp1).ok(), "immutable cache load #1 failed");
+            CHECK(load_and_verify_mongrel_kv(cfg, lr, ivp1, &host_cache).ok(), "immutable cache load #1 failed");
             CHECK(ivp1.immutable_verified && ivp1.page_bytes.empty() && ivp1.shared_page_bytes != nullptr,
                   "immutable cache hit must back page with shared const buffer and immutable_verified=true");
             CHECK(ivp1.verify_pinned_integrity().ok(), "immutable_verified page integrity check");
-            const auto s3 = mongrelkv_cache_stats();
-            CHECK(load_and_verify_mongrel_kv(cfg, lr, ivp2).ok(), "immutable cache load #2 failed");
-            const auto s4 = mongrelkv_cache_stats();
+            const auto s3 = host_cache.stats();
+            CHECK(load_and_verify_mongrel_kv(cfg, lr, ivp2, &host_cache).ok(), "immutable cache load #2 failed");
+            const auto s4 = host_cache.stats();
             CHECK(s4.immutable_path_hits == s3.immutable_path_hits + 1u, "expected immutable path cache hit");
+
+            // 3c. Race between atomic rename and invalidation: replace page on disk via rename WITHOUT invalidating
+            //     `host_cache` (using same-size replacement wire1 vs wire1_same_size). File identity check MUST miss!
+            {
+                const fs::path tmp_swap1 = tmpdir / ".swap1.tmp";
+                write_bytes_file(tmp_swap1, wire1);
+                fs::rename(tmp_swap1, page_file, dir_ec);
+                CHECK(!dir_ec, "rename swap1 failed");
+                MongrelKvVerifiedPage swapped1;
+                CHECK(load_and_verify_mongrel_kv(cfg, lr, swapped1, &host_cache).ok(), "post-rename load #1 failed");
+                CHECK(swapped1.n_tokens == 8u && swapped1.pinned_sha256 == vp1.pinned_sha256,
+                      "file identity check must detect rename without invalidation");
+
+                // Warm hit on wire1, then atomic rename to IDENTICAL-SIZE wire1_same_size (same length, new inode).
+                MongrelKvVerifiedPage swapped1_hit;
+                const auto sh0 = host_cache.stats();
+                CHECK(load_and_verify_mongrel_kv(cfg, lr, swapped1_hit, &host_cache).ok(), "warm load wire1 failed");
+                CHECK(host_cache.stats().immutable_path_hits == sh0.immutable_path_hits + 1u,
+                      "expected warm immutable hit before same-size rename");
+
+                const fs::path tmp_swap2 = tmpdir / ".swap2.tmp";
+                write_bytes_file(tmp_swap2, wire1_same_size);
+                fs::rename(tmp_swap2, page_file, dir_ec);
+                CHECK(!dir_ec, "rename swap2 failed");
+                MongrelKvVerifiedPage swapped2;
+                CHECK(load_and_verify_mongrel_kv(cfg, lr, swapped2, &host_cache).ok(), "same-size rename load failed");
+                CHECK(swapped2.pinned_sha256 != swapped1.pinned_sha256 &&
+                      swapped2.pinned_sha256 == mongrelkv_sha256_hex(wire1_same_size.data(), wire1_same_size.size()),
+                      "file identity (st_ino/st_mtim) must catch same-size atomic rename before invalidation");
+
+                // Planting a sidecar manifest without calling invalidate() MUST also miss the path cache!
+                const fs::path bogus_manifest = tmpdir / "sample.manifest.json";
+                const std::string bad_man = "{not valid json";
+                write_bytes_file(bogus_manifest, std::vector<uint8_t>(bad_man.begin(), bad_man.end()));
+                MongrelKvVerifiedPage sidecar_probe;
+                CHECK(!load_and_verify_mongrel_kv(cfg, lr, sidecar_probe, &host_cache).ok(),
+                      "newly planted sidecar manifest must invalidate immutable path hit via file identity");
+                fs::remove(bogus_manifest, dir_ec);
+            }
 
             // Tenant isolation MUST still derive distinct isolation_salt on immutable cache hits!
             MongrelKvLoadRequest lr_b = lr;
             lr_b.tenant_id = "tenant-b";
             MongrelKvVerifiedPage ivp_b;
-            CHECK(load_and_verify_mongrel_kv(cfg, lr_b, ivp_b).ok(), "immutable cache load tenant-b failed");
+            CHECK(load_and_verify_mongrel_kv(cfg, lr_b, ivp_b, &host_cache).ok(), "immutable cache load tenant-b failed");
             CHECK(ivp_b.isolation_salt != ivp2.isolation_salt,
                   "immutable path cache hit must still enforce per-tenant isolation_salt");
 
@@ -337,13 +430,15 @@ void test_mongrelkv_perf_hardening() {
             MongrelKvLoadRequest lr_bad = lr;
             lr_bad.expected_sha256 = std::string(64u, '0');
             MongrelKvVerifiedPage ivp_bad;
-            CHECK(!load_and_verify_mongrel_kv(cfg, lr_bad, ivp_bad).ok(),
+            CHECK(!load_and_verify_mongrel_kv(cfg, lr_bad, ivp_bad, &host_cache).ok(),
                   "expected_sha256 mismatch must fail closed on immutable cache hit");
 
-            // Global invalidation must bump generation and clear both caches so disk updates are re-read.
-            mongrelkv_invalidate_caches();
-            const uint64_t gen1 = mongrelkv_cache_generation();
-            CHECK(gen1 > gen0, "mongrelkv_invalidate_caches must advance generation");
+            // Owned cache invalidation must bump only THIS cache's generation (zero global state across instances).
+            host_cache.invalidate();
+            const uint64_t gen1 = host_cache.generation();
+            CHECK(gen1 > gen0, "host_cache.invalidate() must advance generation");
+            CHECK(other_cache.generation() == other_gen0 && other_cache.stats().digest_entries == 0u,
+                  "invalidating one MongrelKvHostCache must not affect an independent cache instance");
 
             // Stale-generation insert (simulating an in-flight reader racing with invalidation) MUST be dropped!
             {
@@ -351,18 +446,30 @@ void test_mongrelkv_perf_hardening() {
                 stale_k.allowed_dirs_sha256 = mongrelkv_allowed_dirs_digest(cfg.allowed_page_dirs);
                 stale_k.page_path = page_file.string();
                 stale_k.policy_sha256 = mongrelkv_policy_digest(cfg);
+                MongrelKvBundleFileIdentity cur_id{};
+                CHECK(mongrelkv_stat_confined_bundle_identity(
+                          cfg.allowed_page_dirs, page_file.string(), {}, {}, cur_id),
+                      "stat_confined_bundle_identity failed");
                 MongrelKvImmutablePathEntry stale_e{};
                 stale_e.shared_page = std::make_shared<const std::vector<uint8_t>>(wire2);
-                mongrelkv_immutable_path_cache_insert(stale_k, stale_e, gen0);
+                stale_e.file_id = cur_id;
+                host_cache.insert_immutable_path(stale_k, stale_e, gen0);
                 MongrelKvImmutablePathEntry probe{};
-                CHECK(!mongrelkv_immutable_path_cache_lookup(stale_k, probe),
+                CHECK(!host_cache.lookup_immutable_path(stale_k, cur_id, probe),
                       "stale-generation immutable path cache insert must be rejected");
             }
 
-            write_bytes_file(page_file, wire1);
+            // Export write must close/verify file BEFORE invalidating the owning host cache.
+            const std::string werr = tqserve::mongrelkv_write_confined_page(
+                tmpdir.string(), "sample.mhsp", wire1, &host_cache);
+            CHECK(werr.empty(), "mongrelkv_write_confined_page failed: %s", werr.c_str());
+            CHECK(host_cache.generation() > gen1,
+                  "mongrelkv_write_confined_page must invalidate owning host cache after publish");
             MongrelKvVerifiedPage ivp_after;
-            CHECK(load_and_verify_mongrel_kv(cfg, lr, ivp_after).ok(), "post-invalidation load failed");
-            CHECK(ivp_after.n_tokens == 8u, "post-invalidation load must observe updated file");
+            CHECK(load_and_verify_mongrel_kv(cfg, lr, ivp_after, &host_cache).ok(), "post-export load failed");
+            CHECK(ivp_after.n_tokens == 8u && ivp_after.pinned_sha256 == vp1.pinned_sha256 &&
+                  ivp_after.cache_generation == host_cache.generation(),
+                  "post-export load must observe exported file and updated generation");
 
             std::error_code ec;
             fs::remove_all(tmpdir, ec);

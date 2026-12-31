@@ -22,6 +22,8 @@
 
 namespace tqllm {
 
+class MongrelKvHostCache;
+
 #if SIZE_MAX > 0xFFFFFFFFu
 inline constexpr size_t kMongrelKvMaxPageBytes = static_cast<size_t>(2048ULL * 1024ULL * 1024ULL);
 #else
@@ -217,8 +219,10 @@ struct MongrelKvVerifiedPage {
     std::string isolation_salt;  // normative "mongrelkv:<64-hex>"
     std::string effective_system_prompt_sha256;
     std::string effective_base_fingerprint;
-    // True only when backed by an immutable const shared_page_bytes already verified in-process.
+    // True only when load_and_verify_mongrel_kv() itself hashed these immutable bytes in-process.
     bool immutable_verified = false;
+    // Owning host cache invalidation generation (0 when loaded without a host cache).
+    uint64_t cache_generation = 0;
 
     const uint8_t * page_data() const noexcept {
         return !page_bytes.empty() ? page_bytes.data()
@@ -255,10 +259,12 @@ MongrelKvError mongrelkv_base64_decode_bounded(
     std::vector<uint8_t> & out);
 
 // Load, decode, cryptographically verify, and pin an MKKV / MHSP / CHSP page.
+// When `host_cache` is non-null, reuses bounded digest/immutable-path caches owned by the caller.
 MongrelKvError load_and_verify_mongrel_kv(
     const MongrelKvConfig & config,
     const MongrelKvLoadRequest & req,
-    MongrelKvVerifiedPage & out_page);
+    MongrelKvVerifiedPage & out_page,
+    MongrelKvHostCache * host_cache = nullptr);
 
 // ---- Two-Phase Atomic Hydration Planners ----
 
