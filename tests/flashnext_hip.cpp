@@ -1016,8 +1016,9 @@ void test_gdn() {
 
 // 5b. Dense attention dpos/tree clamped-workspace sentinel + fn_gemv_bf16_tokens pin==3 regression
 void test_attn_dpos_tree_and_gemv() {
-    // Workspace cap overrun regression: heads=16, kvheads=2, dim=256, n=16, max_pos=32768 -> block=15 < n=16.
-    const int H = 16, KVH = 2, D = 256, N = 16, MAX_POS = 32768, ACTUAL_POS = 192;
+    // Workspace cap overrun regression: heads=16, kvheads in {2 (GQA-8), 4 (GQA-4)}, dim=256, n=7, max_pos=131072 -> block=3 < n=7
+    // (3 batches [0..3), [3..6), [6..7), exercising both BN=2 at tok_off=3 and BN=1 at tok_off=6).
+    const int H = 16, D = 256, N = 7, MAX_POS = 131072, ACTUAL_POS = 192;
     const int splits = (MAX_POS + N + 127) / 128;
     const size_t full_floats = size_t(N) * size_t(H) * size_t(splits) * size_t(D + 2);
     const size_t ws_floats = tqllm_cuda::fn_dense_attention_workspace(H, D, N, MAX_POS);
@@ -1031,59 +1032,64 @@ void test_attn_dpos_tree_and_gemv() {
 
     const int kv_len = ACTUAL_POS + N;
     auto qf = rand_vec(size_t(N) * H * D, 551, 0.35f);
-    auto kf = rand_vec(size_t(kv_len) * KVH * D, 552, 0.35f);
-    auto vf = rand_vec(size_t(kv_len) * KVH * D, 553, 0.35f);
-    std::vector<__nv_bfloat16> kb(kf.size()), vb(vf.size());
-    for (size_t i = 0; i < kf.size(); ++i) kb[i] = f_to_bf16(kf[i]);
-    for (size_t i = 0; i < vf.size(); ++i) vb[i] = f_to_bf16(vf[i]);
-
     DevBuf<float> d_q(qf.size()), d_out(qf.size());
-    DevBuf<__nv_bfloat16> d_k(kb.size()), d_v(vb.size());
     DevBuf<int> d_pos(1), d_par(N);
     std::vector<int> par(N);
     par[0] = -1;
     for (int i = 1; i < N; ++i) par[i] = i - 1;
-    d_q.upload(qf); d_k.upload(kb); d_v.upload(vb); d_pos.upload({ACTUAL_POS}); d_par.upload(par);
+    d_q.upload(qf); d_pos.upload({ACTUAL_POS}); d_par.upload(par);
 
     const float scale = 1.0f / std::sqrt(float(D));
-    auto check_last_tok = [&](const std::vector<float> & got, const char * tag) {
-        const int t = N - 1;  // Token 15 lives in the 2nd workspace batch (b = 15)!
-        const int lim = ACTUAL_POS + t + 1;
-        float err = 0.0f;
-        for (int h = 0; h < H; ++h) {
-            const int kh = h / (H / KVH);
-            std::vector<float> sc(lim);
-            float mx = -INFINITY;
-            for (int p = 0; p < lim; ++p) {
-                float dot = 0.0f;
-                for (int d = 0; d < D; ++d)
-                    dot += qf[(size_t(t) * H + h) * D + d] * bf16_val(kb[(size_t(p) * KVH + kh) * D + d]);
-                sc[p] = dot * scale;
-                mx = std::max(mx, sc[p]);
-            }
-            float wsum = 0.0f;
-            for (int p = 0; p < lim; ++p) { sc[p] = std::exp(sc[p] - mx); wsum += sc[p]; }
-            for (int d = 0; d < D; ++d) {
-                float acc = 0.0f;
-                for (int p = 0; p < lim; ++p) acc += sc[p] * bf16_val(vb[(size_t(p) * KVH + kh) * D + d]);
-                accum_err(err, got[(size_t(t) * H + h) * D + d], acc / wsum, tag);
-            }
-        }
-        check(err < 1e-2f, tag);
-    };
+    for (int KVH : {2, 4}) {
+        auto kf = rand_vec(size_t(kv_len) * KVH * D, 552 + KVH, 0.35f);
+        auto vf = rand_vec(size_t(kv_len) * KVH * D, 553 + KVH, 0.35f);
+        std::vector<__nv_bfloat16> kb(kf.size()), vb(vf.size());
+        for (size_t i = 0; i < kf.size(); ++i) kb[i] = f_to_bf16(kf[i]);
+        for (size_t i = 0; i < vf.size(); ++i) vb[i] = f_to_bf16(vf[i]);
+        DevBuf<__nv_bfloat16> d_k(kb.size()), d_v(vb.size());
+        d_k.upload(kb); d_v.upload(vb);
 
-    tqllm_cuda::fn_dense_attention_dpos(d_q.p, d_k.p, d_v.p, d_out.p, H, KVH, D, N, d_pos.p, MAX_POS, nullptr, d_ws.p);
-    ck(cudaDeviceSynchronize(), "dpos clamped sync");
-    check_last_tok(d_out.download(), "fn_dense_attention_dpos clamped batch 2");
-    std::vector<float> guard_after(kGuard);
-    ck(cudaMemcpy(guard_after.data(), d_ws.p + ws_floats, kGuard * sizeof(float), cudaMemcpyDeviceToHost), "ws guard D2H dpos");
-    for (float g : guard_after) check(g == kSentinel, "fn_dense_attention_dpos overran clamped workspace");
+        auto check_last_tok = [&](const std::vector<float> & got, const char * tag) {
+            const int t = N - 1;  // Final token lives in batch 3 (b = 6), past batch 2 (b = 3)!
+            const int lim = ACTUAL_POS + t + 1;
+            float err = 0.0f;
+            for (int h = 0; h < H; ++h) {
+                const int kh = h / (H / KVH);
+                std::vector<float> sc(lim);
+                float mx = -INFINITY;
+                for (int p = 0; p < lim; ++p) {
+                    float dot = 0.0f;
+                    for (int d = 0; d < D; ++d)
+                        dot += qf[(size_t(t) * H + h) * D + d] * bf16_val(kb[(size_t(p) * KVH + kh) * D + d]);
+                    sc[p] = dot * scale;
+                    mx = std::max(mx, sc[p]);
+                }
+                float wsum = 0.0f;
+                for (int p = 0; p < lim; ++p) { sc[p] = std::exp(sc[p] - mx); wsum += sc[p]; }
+                for (int d = 0; d < D; ++d) {
+                    float acc = 0.0f;
+                    for (int p = 0; p < lim; ++p) acc += sc[p] * bf16_val(vb[(size_t(p) * KVH + kh) * D + d]);
+                    accum_err(err, got[(size_t(t) * H + h) * D + d], acc / wsum, tag);
+                }
+            }
+            check(err < 1e-2f, tag);
+        };
 
-    tqllm_cuda::fn_dense_attention_tree(d_q.p, d_k.p, d_v.p, d_out.p, H, KVH, D, N, d_pos.p, d_par.p, MAX_POS, nullptr, d_ws.p);
-    ck(cudaDeviceSynchronize(), "tree clamped sync");
-    check_last_tok(d_out.download(), "fn_dense_attention_tree clamped batch 2");
-    ck(cudaMemcpy(guard_after.data(), d_ws.p + ws_floats, kGuard * sizeof(float), cudaMemcpyDeviceToHost), "ws guard D2H tree");
-    for (float g : guard_after) check(g == kSentinel, "fn_dense_attention_tree overran clamped workspace");
+        ck(cudaMemset(d_out.p, 0, qf.size() * sizeof(float)), "clear d_out before dpos");
+        tqllm_cuda::fn_dense_attention_dpos(d_q.p, d_k.p, d_v.p, d_out.p, H, KVH, D, N, d_pos.p, MAX_POS, nullptr, d_ws.p);
+        ck(cudaDeviceSynchronize(), "dpos clamped sync");
+        check_last_tok(d_out.download(), "fn_dense_attention_dpos clamped batch 2");
+        std::vector<float> guard_after(kGuard);
+        ck(cudaMemcpy(guard_after.data(), d_ws.p + ws_floats, kGuard * sizeof(float), cudaMemcpyDeviceToHost), "ws guard D2H dpos");
+        for (float g : guard_after) check(g == kSentinel, "fn_dense_attention_dpos overran clamped workspace");
+
+        ck(cudaMemset(d_out.p, 0, qf.size() * sizeof(float)), "clear d_out before tree");
+        tqllm_cuda::fn_dense_attention_tree(d_q.p, d_k.p, d_v.p, d_out.p, H, KVH, D, N, d_pos.p, d_par.p, MAX_POS, nullptr, d_ws.p);
+        ck(cudaDeviceSynchronize(), "tree clamped sync");
+        check_last_tok(d_out.download(), "fn_dense_attention_tree clamped batch 2");
+        ck(cudaMemcpy(guard_after.data(), d_ws.p + ws_floats, kGuard * sizeof(float), cudaMemcpyDeviceToHost), "ws guard D2H tree");
+        for (float g : guard_after) check(g == kSentinel, "fn_dense_attention_tree overran clamped workspace");
+    }
 
     // fn_gemv_bf16_tokens with rows_per_block=3 (pin==3) and rows=64, tokens=9 must drop 0 rows.
     const int GR = 64, GC = 1024, GT = 9;
@@ -1388,11 +1394,21 @@ void test_dflash_and_attn_gen() {
         DevBuf<uint32_t> d_cidx(cidx.size()), d_ctok(WANT);
         DevBuf<float> d_csc(nan_sc.size());
         d_cidx.upload(cidx); d_csc.upload(nan_sc);
+        d_ctok.upload(std::vector<uint32_t>(WANT, 0xffffffffu));
         tqllm_cuda::dflash_chain_coupled(d_cidx.p, d_csc.p, WANT, d_ctok.p, 42ull, 0u, 1.0f, -10.0f, nullptr);
         ck(cudaDeviceSynchronize(), "dflash_chain_coupled NaN sync");
         auto got_tok = d_ctok.download();
         for (int i = 0; i < WANT; ++i) {
             check(got_tok[i] == cidx[(i + 1) * 16], "dflash_chain_coupled all-NaN fallback picks valid cand 0");
+        }
+        std::vector<float> fin_sc((WANT + 1) * 256, 0.0f);
+        d_csc.upload(fin_sc);
+        d_ctok.upload(std::vector<uint32_t>(WANT, 0xffffffffu));
+        tqllm_cuda::dflash_chain_coupled(d_cidx.p, d_csc.p, WANT, d_ctok.p, 42ull, 0u, 1.0f, +1.0f, nullptr);
+        ck(cudaDeviceSynchronize(), "dflash_chain_coupled all-cut sync");
+        got_tok = d_ctok.download();
+        for (int i = 0; i < WANT; ++i) {
+            check(got_tok[i] == cidx[(i + 1) * 16], "dflash_chain_coupled all-cut fallback picks valid cand 0");
         }
     }
 

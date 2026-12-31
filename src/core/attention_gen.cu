@@ -9,23 +9,10 @@
 #include "attention_gen.cuh"
 #include "attention_gen_kernels.cuh"
 #include "common.cuh"
+#include "device_caps.hpp"
 using namespace tqllm_attn_gen;
 
 namespace {
-
-inline bool attn_gen_has_tc_sm80() {
-    static int8_t cache[16] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    int8_t c = cache[dev];
-    if (c == 0) {
-        int maj = 0;
-        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-        c = (maj >= 8) ? 1 : -1;
-        cache[dev] = c;
-    }
-    return c > 0;
-}
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void ag_cp_async16_cg(void * smem_ptr, const void * gmem_ptr, bool pred) {
@@ -353,7 +340,7 @@ void attention_gen128(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const _
     if (ring && (window <= 0 || ring % CH || ring < window + nq + CH))
         throw std::invalid_argument("attention_gen128: ring needs a window, ring % 64 == 0, ring >= window + nq + 64");
     const int nsplit = ring ? (window + nq + CH - 1) / CH + 1 : (max_seq + CH - 1) / CH;
-    if (!causal && nq >= 2 && attn_gen_has_tc_sm80()) {
+    if (!causal && nq >= 2 && tqllm::has_mma_m16n8()) {
         const int total_q = nq * (h / kh);
         const int q_blocks = (total_q + 63) / 64;
         const int base_tiles = (kh * q_blocks > 0) ? (kh * q_blocks) : 1;
@@ -401,7 +388,7 @@ void attention_gen128_multi(const __nv_bfloat16 * q, const __nv_bfloat16 * const
     if (ring && (window <= 0 || ring % CH || ring < window + nq + CH))
         throw std::invalid_argument("attention_gen128_multi: ring needs a window, ring % 64 == 0, ring >= window + nq + 64");
     const int nsplit = ring ? (window + nq + CH - 1) / CH + 1 : (max_seq + CH - 1) / CH;
-    if (!causal && nq >= 2 && attn_gen_has_tc_sm80()) {
+    if (!causal && nq >= 2 && tqllm::has_mma_m16n8()) {
         const int total_q = nq * (h / kh);
         const int q_blocks = (total_q + 63) / 64;
         const int base_tiles = (kh * q_blocks > 0) ? (kh * q_blocks) : 1;

@@ -68,6 +68,8 @@ static __host__ __device__ __forceinline__ __nv_bfloat16 __float2bfloat16_rn(flo
 static __host__ __device__ __forceinline__ __nv_bfloat162 __floats2bfloat162_rn(float a, float b) {
     return __nv_bfloat162(__float2bfloat16_rn(a), __float2bfloat16_rn(b));
 }
+
+__device__ __forceinline__ __nv_bfloat16 __ldg(const __nv_bfloat16 * ptr) { return *ptr; }
 #else
 static inline float bf16_bits_to_f32(unsigned short bits) noexcept {
     const uint32_t u = uint32_t(bits) << 16;

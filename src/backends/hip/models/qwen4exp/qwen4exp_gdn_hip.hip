@@ -1,6 +1,6 @@
 // Native AMD ROCm/HIP wave32 Gated Delta Net (GDN) kernels for FlashNext / Qwen4
 // (RDNA3 / RDNA4: gfx11xx / gfx12xx).
-// Covers decode/verify (fused conv+GDN, single/multi-seq, tree), key-head double-buffered prefill
+// Covers decode/verify (fused conv+GDN, single/multi-seq/tree), key-head double-buffered prefill
 // (plain LDS staging, zero cp.async), and WY chunked prefill sized strictly within 64 KiB RDNA LDS.
 #include "hip_device.cuh"
 #include "core/device_caps.hpp"
@@ -27,8 +27,6 @@ using tqllm_hip::load_f16_4;
 using tqllm_hip::shfl_up;
 using tqllm_hip::shfl_xor;
 using tqllm_hip::store_f16_4;
-
-constexpr int kTreeMaxN = 16;
 
 __device__ __forceinline__ int gdn_key_head_dev(int head, int kh, int vh, bool grouped) {
     return grouped ? head / (vh / kh) : head % kh;
@@ -318,7 +316,7 @@ __global__ void fn_gdn_prep_gates_k(const float * qkv, float * qk, const float *
 
 template <int VPW>
 __device__ __forceinline__ void gdn_step_tok(
-    int t, bool write_out, float (&column)[VPW][8],
+    int t, float (&column)[VPW][8],
     const float * qkv, const float * qk, const float * gates, float * out,
     int head, int key_head, int value0, int kh, int vh, int dim, int pieces, int lane
 ) {
@@ -350,7 +348,7 @@ __device__ __forceinline__ void gdn_step_tok(
     for (int delta = 16; delta; delta >>= 1) {
         for (int v = 0; v < VPW; ++v) result[v] += shfl_xor(kWave32Mask, result[v], delta);
     }
-    if (write_out && !lane) {
+    if (!lane) {
         for (int v = 0; v < VPW; ++v) out[(int64_t(t) * vh + head) * dim + value0 + v] = result[v];
     }
 }
@@ -369,7 +367,7 @@ __device__ __forceinline__ void gdn_main_body(const float * qkv, const float * q
         for (int r = 0; r < pieces; ++r) column[v][r] = gdn_ld_dev(state, base + r * 32 + lane, state_f16);
     }
     for (int t = 0; t < n; ++t) {
-        gdn_step_tok<VPW>(t, true, column, qkv, qk, gates, out, head, key_head, value0, kh, vh, dim, pieces, lane);
+        gdn_step_tok<VPW>(t, column, qkv, qk, gates, out, head, key_head, value0, kh, vh, dim, pieces, lane);
     }
     for (int v = 0; v < VPW; ++v) {
         const int64_t base = (int64_t(head) * dim + value0 + v) * dim;
@@ -390,44 +388,6 @@ __global__ void fn_gdn_main_multi_k(const float * qkv, const float * qk, const f
     gdn_main_body<VPW, P>(qkv + int64_t(off) * channels, qk + int64_t(off) * 2 * kh * dim,
                           gates + int64_t(off) * 2 * vh, seqs.state[q], seqs.next[q],
                           out + int64_t(off) * vh * dim, kh, vh, dim, seqs.n[q], seqs.f16, grouped);
-}
-
-template <int VPW, int P = 0>
-__global__ void fn_gdn_tree_main_k(const float * qkv, const float * qk, const float * gates, const float * state,
-                                   float * out, const int * d_par, int kh, int vh, int dim, int n, bool state_f16) {
-    const int head = int(blockIdx.x), value0 = (int(blockIdx.y) * 4 + int(threadIdx.y)) * VPW, lane = int(threadIdx.x);
-    const int key_head = head % kh;
-    const int pieces = P > 0 ? P : dim / 32;
-    __shared__ int spar[kTreeMaxN];
-    __shared__ float S0[4][VPW][P > 0 ? P : 8][32];
-    const int tid = int(threadIdx.y) * 32 + lane;
-    if (tid < n) spar[tid] = d_par[tid];
-    float column[VPW][8];
-    for (int v = 0; v < VPW; ++v) {
-        const int64_t base = (int64_t(head) * dim + value0 + v) * dim;
-        for (int r = 0; r < pieces; ++r) column[v][r] = gdn_ld_dev(state, base + r * 32 + lane, state_f16);
-    }
-    __syncthreads();
-
-    gdn_step_tok<VPW>(0, true, column, qkv, qk, gates, out, head, key_head, value0, kh, vh, dim, pieces, lane);
-    for (int v = 0; v < VPW; ++v)
-        for (int r = 0; r < pieces; ++r) S0[threadIdx.y][v][r][lane] = column[v][r];
-    __syncthreads();
-    int prev = 0;
-    for (int nd = 1; nd < n; ++nd) {
-        const int p = spar[nd];
-        if (p != prev) {
-            for (int v = 0; v < VPW; ++v)
-                for (int r = 0; r < pieces; ++r) column[v][r] = S0[threadIdx.y][v][r][lane];
-            int path[kTreeMaxN], plen = 0;
-            for (int a = p; a > 0; a = spar[a]) path[plen++] = a;
-            for (int qi = plen - 1; qi >= 0; --qi) {
-                gdn_step_tok<VPW>(path[qi], false, column, qkv, qk, gates, out, head, key_head, value0, kh, vh, dim, pieces, lane);
-            }
-        }
-        gdn_step_tok<VPW>(nd, true, column, qkv, qk, gates, out, head, key_head, value0, kh, vh, dim, pieces, lane);
-        prev = nd;
-    }
 }
 
 // Native wave32 key-head GDN prefill kernel (1 head/block, 32 cols x 4 row-groups, 8-token tile, 18.4 KiB static LDS).
@@ -1111,23 +1071,6 @@ void fn_gdn_multi(const float * qkv, const float * alpha, const float * beta, co
     if (dim == 128) go(std::integral_constant<int, 4>{});
     else go(std::integral_constant<int, 0>{});
     tqllm_hip::check_launch("fn_gdn_multi");
-}
-
-void fn_gdn_tree(const float * qkv, const float * alpha, const float * beta, const float * neg_a, const float * bias,
-                 const float * state, float * out, const int * d_par, float * qk_ws, float * gates_ws,
-                 int kh, int vh, int dim, int n, float eps, cudaStream_t s, bool state_f16) {
-    if (kh <= 0 || vh <= 0 || (vh % kh) != 0 || dim < 32 || dim > 256 || (dim % 32) != 0 || n <= 0 || n > kTreeMaxN ||
-        !qkv || !alpha || !beta || !neg_a || !bias || !state || !out || !d_par || !qk_ws || !gates_ws ||
-        !std::isfinite(eps) || eps <= 0.f) {
-        throw std::invalid_argument("Flash-Next GDN tree: invalid shape, pointer or epsilon");
-    }
-    fn_gdn_prep_gates(qkv, alpha, beta, neg_a, bias, qk_ws, gates_ws, kh, vh, dim, n, eps, s);
-    if (dim == 128) {
-        fn_gdn_tree_main_k<4, 4><<<dim3(unsigned(vh), unsigned(dim / 16)), dim3(32, 4), 0, s>>>(qkv, qk_ws, gates_ws, state, out, d_par, kh, vh, dim, n, state_f16);
-    } else {
-        fn_gdn_tree_main_k<4, 0><<<dim3(unsigned(vh), unsigned(dim / 16)), dim3(32, 4), 0, s>>>(qkv, qk_ws, gates_ws, state, out, d_par, kh, vh, dim, n, state_f16);
-    }
-    tqllm_hip::check_launch("fn_gdn_tree");
 }
 
 }  // namespace tqllm_cuda

@@ -154,11 +154,13 @@ set(TQ_HIP_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/hip)
 set(TQ_HIP_SHIM ${TQ_HIP_SRC}/shim)
 
 set(TQLLM_HIP_CU_SOURCES
+  src/core/attention_gen.cu
   src/core/common_kernels.cu
   src/core/norm_rope.cu
   src/experts/moe_common.cu
   src/formats/weight/gsq_activation.cu
   src/formats/weight/mxfp4_transpose.cu
+  src/spec/dflash.cu
   src/spec/gumbel_gpu.cu
   src/vision/vision.cu
   src/models/mistral/nemochonk/nemochonk_kernels.cu
@@ -169,6 +171,10 @@ set(TQLLM_HIP_CU_SOURCES
   src/models/deepseek/ds41/ds41_attn_mqa.cu
   src/models/deepseek/ds41/ds41_dspark_attn.cu
   src/models/deepseek/ds41/ds41_dspark_kernels.cu
+  src/models/qwen/qwen4exp/qwen4exp_tree.cu
+  src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu
+  src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu
+  src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu
 )
 set_source_files_properties(${TQLLM_HIP_CU_SOURCES} src/models/qwen/qwen4exp/fn_loop_cuda.cu PROPERTIES LANGUAGE HIP)
 # Preserve explicit __fadd_rn/__fmul_rn separate rounding (matching CUDA & CPU dequant -ffp-contract=off).
@@ -180,8 +186,16 @@ set_source_files_properties(
   ${TQ_HIP_SRC}/fitq2_experts_hip.hip
   ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_hip.hip
   ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_embd_hip.hip
-  ${TQ_HIP_SRC}/dflash_hip.hip
+  src/spec/dflash.cu
   PROPERTIES COMPILE_OPTIONS "-ffp-contract=off"
+)
+# Shared TUs mixing FMA dot-product loops with explicit __fadd_rn/__fmul_rn separate-rounding calls:
+# -ffp-contract=on preserves single-expression FMA contraction (matching peer GEMV/GDN/attention TUs)
+# while keeping cross-call __fadd_rn(..., __fmul_rn(...)) uncontracted.
+set_source_files_properties(
+  src/models/qwen/qwen4exp/qwen4exp_tree.cu
+  src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu
+  PROPERTIES COMPILE_OPTIONS "-ffp-contract=on"
 )
 
 set(TQLLM_HIP_SOURCES
@@ -263,8 +277,6 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/fitq2_dense_hi_hip.hip
   ${TQ_HIP_SRC}/fitq2_experts_hip.hip
   ${TQ_HIP_SRC}/moe_hip.hip
-  ${TQ_HIP_SRC}/attention_gen_hip.hip
-  ${TQ_HIP_SRC}/dflash_hip.hip
   ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_hip.hip
   ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_embd_hip.hip
   ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_attn_hip.hip

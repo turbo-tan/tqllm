@@ -1,8 +1,8 @@
-// Native AMD ROCm/HIP wave32 FlashNext BF16 / F32 GEMV and fused decode HC GEMV kernels
-// (RDNA3 / RDNA4: gfx11xx / gfx12xx).
-// Every (row, token) sum keeps fixed lane/warp accumulation order independent of row-blocking factor R.
+// AMD ROCm/HIP FlashNext BF16 / F32 GEMV dispatchers and warp/short/F32 kernels for RDNA3 / RDNA4.
+// Row-block BF16 tiles, segmented tiles, bf16-input tiles, hc_down_inject, hc_up_mix_bf16, and
+// fn_gemv_bf16_chunk_bx compile directly from shared qwen4exp_gemv.cuh and qwen4exp_gemv_{r2,r4few,r4seg}.cu.
 #include "hip_device.cuh"
-#include "models/qwen/qwen4exp/qwen4exp_kernels.cuh"
+#include "models/qwen/qwen4exp/qwen4exp_gemv.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -10,27 +10,33 @@
 #include <stdexcept>
 
 namespace tqllm_cuda {
+
+TQ_GEMV_ALL_T_(extern, TQ_GEMV_FEW_T, 2);
+TQ_GEMV_ALL_T_(extern, TQ_GEMV_FEW_T, 4);
+TQ_GEMV_ALL_T_(extern, TQ_GEMV_SEG_T, 2);
+TQ_GEMV_ALL_T_(extern, TQ_GEMV_SEG_T, 4);
+extern TQ_GEMV_BX(1);
+extern TQ_GEMV_BX(2);
+extern TQ_GEMV_INJ(1);
+extern TQ_GEMV_INJ(2);
+
 namespace {
 
 using tqllm_hip::kWave32Mask;
 using tqllm_hip::load_bf16_8;
 using tqllm_hip::shfl_xor;
 
-__device__ __forceinline__ float f32_round_bf16(float f) {
-    return __bfloat162float(__float2bfloat16_rn(f));
-}
-
 __device__ __forceinline__ void load_f32_round_bf16_8(const float * ptr, float (&out)[8]) {
     const float4 a = reinterpret_cast<const float4 *>(ptr)[0];
     const float4 b = reinterpret_cast<const float4 *>(ptr)[1];
-    out[0] = f32_round_bf16(a.x);
-    out[1] = f32_round_bf16(a.y);
-    out[2] = f32_round_bf16(a.z);
-    out[3] = f32_round_bf16(a.w);
-    out[4] = f32_round_bf16(b.x);
-    out[5] = f32_round_bf16(b.y);
-    out[6] = f32_round_bf16(b.z);
-    out[7] = f32_round_bf16(b.w);
+    out[0] = f32_round_bf16_fast(a.x);
+    out[1] = f32_round_bf16_fast(a.y);
+    out[2] = f32_round_bf16_fast(a.z);
+    out[3] = f32_round_bf16_fast(a.w);
+    out[4] = f32_round_bf16_fast(b.x);
+    out[5] = f32_round_bf16_fast(b.y);
+    out[6] = f32_round_bf16_fast(b.z);
+    out[7] = f32_round_bf16_fast(b.w);
 }
 
 template <int T>
@@ -86,263 +92,6 @@ __global__ void fn_gemv_bf16_short_k(const __nv_bfloat16 * w, const float * x, f
         for (int d = 4; d; d >>= 1) sum[t] += shfl_xor(kWave32Mask, sum[t], d);
         if (live && !sub && t0 + t < tokens) y[int64_t(t) * rows + row] = sum[t];
     }
-}
-
-// Block-per-R-rows BF16 GEMV (R in {1, 2, 4}, T in {1..8}; InBf16 selects FP32 vs pre-rounded BF16 input).
-template <int R, int T, bool InBf16, bool TF = false>
-__global__ void __launch_bounds__(256) fn_gemv_bf16_tiles_k(
-    const __nv_bfloat16 * __restrict__ w, const void * __restrict__ x_raw, float * __restrict__ y,
-    int rows, int cols, int tokens, int64_t ldy
-) {
-    const int row0 = int(TF ? blockIdx.y : blockIdx.x) * R;
-    const int t0 = int(TF ? blockIdx.x : blockIdx.y) * T;
-    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
-    const int nv = cols >> 3;
-    float sum[R][T];
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-#pragma unroll
-        for (int t = 0; t < T; ++t) sum[r][t] = 0.f;
-    for (int v = int(threadIdx.x); v < nv; v += int(blockDim.x)) {
-        float xs[T][8];
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const int tt = min(t0 + t, tokens - 1);
-            if constexpr (InBf16) {
-                load_bf16_8(static_cast<const __nv_bfloat16 *>(x_raw) + int64_t(tt) * cols + int64_t(v) * 8, xs[t]);
-            } else {
-                load_f32_round_bf16_8(static_cast<const float *>(x_raw) + int64_t(tt) * cols + int64_t(v) * 8, xs[t]);
-            }
-        }
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            float wv[8];
-            load_bf16_8(w + int64_t(min(row0 + r, rows - 1)) * cols + int64_t(v) * 8, wv);
-#pragma unroll
-            for (int t = 0; t < T; ++t)
-#pragma unroll
-                for (int k = 0; k < 8; ++k) sum[r][t] = fmaf(wv[k], xs[t][k], sum[r][t]);
-        }
-    }
-    __shared__ float part[R * T][8];
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            float s = sum[r][t];
-            for (int d = 16; d; d >>= 1) s += shfl_xor(kWave32Mask, s, d);
-            if (!lane) part[r * T + t][warp] = s;
-        }
-    }
-    __syncthreads();
-    const int nwarps = int(blockDim.x) >> 5;
-    for (int i = int(threadIdx.x); i < R * T; i += int(blockDim.x)) {
-        const int r = i / T, t = i % T;
-        if (row0 + r >= rows || t0 + t >= tokens) continue;
-        float s = 0.f;
-        for (int k = 0; k < nwarps; ++k) s += part[i][k];
-        y[int64_t(t0 + t) * ldy + row0 + r] = s;
-    }
-}
-
-struct SegPick {
-    const __nv_bfloat16 * w;
-    float * y;
-    int64_t ld;
-    int rows;
-    int base_block;
-};
-
-template <int R>
-__device__ __forceinline__ SegPick seg_pick(const GemvSegs & g) {
-    SegPick p{g.w[0], g.y[0], g.ld[0], g.start[1] - g.start[0], 0};
-    int base = (g.start[1] - g.start[0] + R - 1) / R;
-#pragma unroll
-    for (int s = 1; s < kGemvSegs; ++s) {
-        if (s < g.n && int(blockIdx.x) >= base) {
-            p = SegPick{g.w[s], g.y[s], g.ld[s], g.start[s + 1] - g.start[s], base};
-            base += (g.start[s + 1] - g.start[s] + R - 1) / R;
-        }
-    }
-    return p;
-}
-
-template <int R, int T>
-__global__ void __launch_bounds__(256) fn_gemv_bf16_seg_rows_k(GemvSegs g, const float * __restrict__ x, int cols) {
-    const SegPick sp = seg_pick<R>(g);
-    const int rows = sp.rows, row0 = (int(blockIdx.x) - sp.base_block) * R;
-    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
-    const int nv = cols >> 3;
-    float sum[R][T];
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-#pragma unroll
-        for (int t = 0; t < T; ++t) sum[r][t] = 0.f;
-    for (int v = int(threadIdx.x); v < nv; v += int(blockDim.x)) {
-        float xs[T][8];
-#pragma unroll
-        for (int t = 0; t < T; ++t) load_f32_round_bf16_8(x + int64_t(t) * cols + int64_t(v) * 8, xs[t]);
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            float wv[8];
-            load_bf16_8(sp.w + int64_t(min(row0 + r, rows - 1)) * cols + int64_t(v) * 8, wv);
-#pragma unroll
-            for (int t = 0; t < T; ++t)
-#pragma unroll
-                for (int k = 0; k < 8; ++k) sum[r][t] = fmaf(wv[k], xs[t][k], sum[r][t]);
-        }
-    }
-    __shared__ float part[R * T][8];
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            float s = sum[r][t];
-            for (int d = 16; d; d >>= 1) s += shfl_xor(kWave32Mask, s, d);
-            if (!lane) part[r * T + t][warp] = s;
-        }
-    }
-    __syncthreads();
-    const int nwarps = int(blockDim.x) >> 5;
-    for (int i = int(threadIdx.x); i < R * T; i += int(blockDim.x)) {
-        const int r = i / T, t = i % T;
-        if (row0 + r >= rows) continue;
-        float s = 0.f;
-        for (int k = 0; k < nwarps; ++k) s += part[i][k];
-        sp.y[int64_t(t) * sp.ld + row0 + r] = s;
-    }
-}
-
-template <int R, int T>
-__global__ void __launch_bounds__(256) hc_down_inject_k(
-    const __nv_bfloat16 * __restrict__ wd, const __nv_bfloat16 * __restrict__ wi,
-    const __nv_bfloat16 * __restrict__ x, float * __restrict__ low, __nv_bfloat16 * __restrict__ lowb,
-    float * __restrict__ inject, int low_rows, int streams, int cols, int c
-) {
-    const int nb0 = (low_rows + R - 1) / R, seg = int(blockIdx.x) >= nb0;
-    const int rows = seg ? streams : low_rows, row0 = (seg ? int(blockIdx.x) - nb0 : int(blockIdx.x)) * R;
-    const __nv_bfloat16 * w = seg ? wi : wd;
-    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
-    const int nv = cols >> 3;
-    float sum[R][T];
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-#pragma unroll
-        for (int t = 0; t < T; ++t) sum[r][t] = 0.f;
-    for (int v = int(threadIdx.x); v < nv; v += int(blockDim.x)) {
-        float xs[T][8];
-#pragma unroll
-        for (int t = 0; t < T; ++t) load_bf16_8(x + int64_t(t) * cols + int64_t(v) * 8, xs[t]);
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            float wv[8];
-            load_bf16_8(w + int64_t(min(row0 + r, rows - 1)) * cols + int64_t(v) * 8, wv);
-#pragma unroll
-            for (int t = 0; t < T; ++t)
-#pragma unroll
-                for (int k = 0; k < 8; ++k) sum[r][t] = fmaf(wv[k], xs[t][k], sum[r][t]);
-        }
-    }
-    __shared__ float part[R * T][8];
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            float s = sum[r][t];
-            for (int d = 16; d; d >>= 1) s += shfl_xor(kWave32Mask, s, d);
-            if (!lane) part[r * T + t][warp] = s;
-        }
-    }
-    __syncthreads();
-    const int nwarps = int(blockDim.x) >> 5;
-    for (int i = int(threadIdx.x); i < R * T; i += int(blockDim.x)) {
-        const int r = i / T, t = i % T;
-        if (row0 + r >= rows) continue;
-        float s = 0.f;
-        for (int k = 0; k < nwarps; ++k) s += part[i][k];
-        if (seg) {
-            inject[int64_t(t) * streams + row0 + r] = s;
-        } else {
-            const int64_t at = int64_t(t) * low_rows + row0 + r;
-            const float v = s / c;
-            const float yv = v / (1.f + expf(-v));
-            low[at] = yv;
-            lowb[at] = __float2bfloat16_rn(yv);
-        }
-    }
-}
-
-template <int T>
-__global__ void __launch_bounds__(256) hc_up_mix_k(const __nv_bfloat16 * w, const float * x, const float * norm,
-                                                   float * out, __half * outh, __nv_bfloat16 * outb, int h, int cols) {
-    constexpr int c = 4;
-    const int g = int(threadIdx.x) >> 3, sub = int(threadIdx.x) & 7, stream = g >> 3;
-    const int j0 = int(blockIdx.x) * 8, row = stream * h + j0 + (g & 7);
-    const int nv = cols >> 3;
-    float sum[T] = {};
-    for (int v = sub; v < nv; v += 8) {
-        float wv[8];
-        load_bf16_8(w + int64_t(row) * cols + int64_t(v) * 8, wv);
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            float xv[8];
-            load_f32_round_bf16_8(x + int64_t(t) * cols + int64_t(v) * 8, xv);
-#pragma unroll
-            for (int k = 0; k < 8; ++k) sum[t] = fmaf(wv[k], xv[k], sum[t]);
-        }
-    }
-    __shared__ float lg[T][c][8];
-#pragma unroll
-    for (int t = 0; t < T; ++t) {
-        for (int d = 4; d; d >>= 1) sum[t] += shfl_xor(kWave32Mask, sum[t], d);
-        if (!sub) lg[t][stream][g & 7] = sum[t];
-    }
-    __syncthreads();
-    if (int(threadIdx.x) >= T * 8) return;
-    const int t = int(threadIdx.x) >> 3, jj = int(threadIdx.x) & 7, j = j0 + jj;
-    float acc = 0.f;
-    for (int st = 0; st < c; ++st) {
-        const int64_t at = (int64_t(t) * c + st) * h + j;
-        const float gate = 1.f / (1.f + expf(-lg[t][st][jj]));
-        acc = __fadd_rn(acc, __fmul_rn(norm[at], gate));
-    }
-    const float v = acc / c;
-    const int64_t o = int64_t(t) * h + j;
-    out[o] = v;
-    if (outh) outh[o] = __float2half_rn(v);
-    if (outb) outb[o] = __float2bfloat16_rn(v);
-}
-
-__global__ void __launch_bounds__(128) hc_up_mix_r4_k(const __nv_bfloat16 * w, const float * x, const float * norm,
-                                                      float * out, __half * outh, __nv_bfloat16 * outb, int h, int cols) {
-    constexpr int c = 4;
-    const int g = int(threadIdx.x) >> 3, sub = int(threadIdx.x) & 7, stream = g >> 2;
-    const int j0 = int(blockIdx.x) * 4, row = stream * h + j0 + (g & 3);
-    const int nv = cols >> 3;
-    float sum = 0.f;
-    for (int v = sub; v < nv; v += 8) {
-        float wv[8], xv[8];
-        load_bf16_8(w + int64_t(row) * cols + int64_t(v) * 8, wv);
-        load_f32_round_bf16_8(x + int64_t(v) * 8, xv);
-#pragma unroll
-        for (int k = 0; k < 8; ++k) sum = fmaf(wv[k], xv[k], sum);
-    }
-    __shared__ float lg[c][4];
-    for (int d = 4; d; d >>= 1) sum += shfl_xor(kWave32Mask, sum, d);
-    if (!sub) lg[stream][g & 3] = sum;
-    __syncthreads();
-    if (int(threadIdx.x) >= 4) return;
-    const int jj = int(threadIdx.x), j = j0 + jj;
-    float acc = 0.f;
-    for (int st = 0; st < c; ++st) {
-        const int64_t at = int64_t(st) * h + j;
-        const float gate = 1.f / (1.f + expf(-lg[st][jj]));
-        acc = __fadd_rn(acc, __fmul_rn(norm[at], gate));
-    }
-    const float v = acc / c;
-    out[j] = v;
-    if (outh) outh[j] = __float2half_rn(v);
-    if (outb) outb[j] = __float2bfloat16_rn(v);
 }
 
 template <int T>
@@ -453,41 +202,13 @@ void dispatch_tok8(int k, Fn && fn) {
     }
 }
 
-template <int R, bool InBf16>
-void launch_tiles_by_t(int k, unsigned gx, unsigned gy, int thr, cudaStream_t s, const __nv_bfloat16 * w,
-                       const void * x, float * y, int rows, int cols, int tokens, int64_t ldy) {
-    const dim3 grid(gx, gy);
-    dispatch_tok8(k, [&]<int T>() {
-        fn_gemv_bf16_tiles_k<R, T, InBf16><<<grid, thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
-    });
-    tqllm_hip::check_launch("fn_gemv_bf16_tiles");
-}
-
-template <int R>
-void launch_seg_by_t(int k, int blocks, int thr, cudaStream_t s, const GemvSegs & g, const float * x, int cols) {
-    dispatch_tok8(k, [&]<int T>() {
-        fn_gemv_bf16_seg_rows_k<R, T><<<unsigned(blocks), thr, 0, s>>>(g, x, cols);
-    });
-    tqllm_hip::check_launch("fn_gemv_bf16_seg");
-}
-
-template <int R>
-void launch_down_inject_by_t(int k, unsigned g, int thr, cudaStream_t s, const __nv_bfloat16 * wd,
-                             const __nv_bfloat16 * wi, const __nv_bfloat16 * x, float * low, __nv_bfloat16 * lowb,
-                             float * inject, int lr, int st, int cols, int c) {
-    dispatch_tok8(k, [&]<int T>() {
-        hc_down_inject_k<R, T><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c);
-    });
-    tqllm_hip::check_launch("hc_down_inject_bf16x");
-}
-
 void bf16_few_launch(int k, int rows, int cols, int thr, cudaStream_t s, const __nv_bfloat16 * w, const float * x,
                      float * y, int64_t ldy, int pin) {
     const int r = gemv_rows_per_block(rows, k, pin, thr);
-    const unsigned gx = unsigned((rows + r - 1) / r);
-    if (r == 4) launch_tiles_by_t<4, false>(k, gx, 1u, thr, s, w, x, y, rows, cols, k, ldy);
-    else if (r == 2) launch_tiles_by_t<2, false>(k, gx, 1u, thr, s, w, x, y, rows, cols, k, ldy);
-    else launch_tiles_by_t<1, false>(k, unsigned(rows), 1u, thr, s, w, x, y, rows, cols, k, ldy);
+    if (r == 4) few_rows_by_tokens<4>(k, rows, thr, s, w, x, y, cols, ldy);
+    else if (r == 2) few_rows_by_tokens<2>(k, rows, thr, s, w, x, y, cols, ldy);
+    else few_rows_by_tokens<1>(k, rows, thr, s, w, x, y, cols, ldy);
+    tqllm_hip::check_launch("fn_gemv_bf16_tiles");
 }
 
 bool bf16_tiles_one_launch(bool few, bool shrt, int tokens, int rows, int cols, int thr, cudaStream_t s,
@@ -500,9 +221,9 @@ bool bf16_tiles_one_launch(bool few, bool shrt, int tokens, int rows, int cols, 
         while (pin <= 0 && r > 1 && int64_t((rows + r - 1) / r) * tiles < 24) r /= 2;
         const unsigned rb = unsigned((rows + r - 1) / r);
         if (rb > 65535u) return false;
-        if (r == 4) fn_gemv_bf16_tiles_k<4, T, false, true><<<dim3(tiles, rb), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
-        else if (r == 2) fn_gemv_bf16_tiles_k<2, T, false, true><<<dim3(tiles, rb), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
-        else fn_gemv_bf16_tiles_k<1, T, false, true><<<dim3(tiles, rb), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
+        if (r == 4) fn_gemv_bf16_tiles_k<4, T, true><<<dim3(tiles, rb), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
+        else if (r == 2) fn_gemv_bf16_tiles_k<2, T, true><<<dim3(tiles, rb), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
+        else fn_gemv_bf16_tiles_k<1, T, true><<<dim3(tiles, rb), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
         tqllm_hip::check_launch("fn_gemv_bf16_tiles_tf");
         return true;
     }
@@ -558,8 +279,9 @@ bool fn_gemv_bf16x_tokens(const __nv_bfloat16 * w, const __nv_bfloat16 * xb, flo
     const int thr = gemv_threads(cols);
     const int r = std::max(1, gemv_rows_per_block(rows, tokens, 0, thr) / 2);  // r in {1, 2}
     const unsigned g = unsigned((rows + r - 1) / r);
-    if (r == 2) launch_tiles_by_t<2, true>(tokens, g, 1u, thr, s, w, xb, y, rows, cols, tokens, int64_t(rows));
-    else launch_tiles_by_t<1, true>(tokens, g, 1u, thr, s, w, xb, y, rows, cols, tokens, int64_t(rows));
+    if (r == 2) bx_rows_by_tokens<2>(tokens, g, thr, s, w, xb, y, rows, cols);
+    else bx_rows_by_tokens<1>(tokens, g, thr, s, w, xb, y, rows, cols);
+    tqllm_hip::check_launch("fn_gemv_bf16x_tokens");
     return true;
 }
 
@@ -581,28 +303,6 @@ void fn_gemv_bf16_tokens_ld(const __nv_bfloat16 * w, const float * x, float * y,
     }
 }
 
-void fn_gemv_bf16_chunk_bx(const __nv_bfloat16 * w, const __nv_bfloat16 * x, float * y, int rows, int cols, int tokens,
-                           int64_t ldy, cudaStream_t s) {
-    if (rows <= 0 || cols <= 0 || (cols % 8) != 0 || tokens <= 0 || ldy < rows || !w || !x || !y || !aligned16_pair(w, x)) {
-        throw std::invalid_argument("Flash-Next bf16 chunk gemv: invalid shape, alignment, or pointer");
-    }
-    if (!is_few_rows(rows, cols)) {
-        throw std::invalid_argument("Flash-Next bf16 chunk gemv: rows take the warp-per-row path");
-    }
-    const int thr = gemv_threads(cols);
-    constexpr int T = 8;
-    const unsigned tiles = unsigned((tokens + T - 1) / T);
-    if (tiles > 65535u) {
-        throw std::invalid_argument("Flash-Next bf16 chunk gemv: token tiles exceed grid.y limit");
-    }
-    if (rows >= 4) {
-        fn_gemv_bf16_tiles_k<4, T, true><<<dim3(unsigned((rows + 3) / 4), tiles), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
-    } else {
-        fn_gemv_bf16_tiles_k<1, T, true><<<dim3(unsigned(rows), tiles), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
-    }
-    tqllm_hip::check_launch("fn_gemv_bf16_chunk_bx");
-}
-
 void fn_gemv_bf16_segments(const GemvSegs & g, const float * x, int cols, int tokens, cudaStream_t s, int rpb) {
     if (g.n <= 0 || g.n > kGemvSegs || cols <= 0 || (cols % 8) != 0 || tokens <= 0 || tokens > 8 || !x ||
         (reinterpret_cast<uintptr_t>(x) & 15u) != 0u || g.start[0] != 0) {
@@ -618,9 +318,10 @@ void fn_gemv_bf16_segments(const GemvSegs & g, const float * x, int cols, int to
     const int thr = gemv_threads(cols);
     const int total = g.start[g.n];
     const int r = gemv_rows_per_block(total, tokens, rpb, thr);
-    if (r == 4) launch_seg_by_t<4>(tokens, gemv_seg_blocks(g, 4), thr, s, g, x, cols);
-    else if (r == 2) launch_seg_by_t<2>(tokens, gemv_seg_blocks(g, 2), thr, s, g, x, cols);
-    else launch_seg_by_t<1>(tokens, total, thr, s, g, x, cols);
+    if (r == 4) seg_rows_by_tokens<4>(tokens, gemv_seg_blocks(g, 4), thr, s, g, x, cols);
+    else if (r == 2) seg_rows_by_tokens<2>(tokens, gemv_seg_blocks(g, 2), thr, s, g, x, cols);
+    else seg_rows_by_tokens<1>(tokens, total, thr, s, g, x, cols);
+    tqllm_hip::check_launch("fn_gemv_bf16_seg");
 }
 
 void fn_gemv_f32_tokens_ld(const float * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy,
@@ -656,27 +357,9 @@ bool hc_down_inject_bf16x(const __nv_bfloat16 * wd, const __nv_bfloat16 * wi, co
     const int thr = gemv_threads(cols);
     const int r = std::max(1, gemv_rows_per_block(low_rows, tokens, 0, thr) / 2);  // r in {1, 2}
     const unsigned g = unsigned((low_rows + r - 1) / r + (streams + r - 1) / r);
-    if (r == 2) launch_down_inject_by_t<2>(tokens, g, thr, s, wd, wi, xb, low, lowb, inject, low_rows, streams, cols, c);
-    else launch_down_inject_by_t<1>(tokens, g, thr, s, wd, wi, xb, low, lowb, inject, low_rows, streams, cols, c);
-    return true;
-}
-
-bool hc_up_mix_bf16(const __nv_bfloat16 * w, const float * low, const float * norm, float * mixed, __half * mixed_h,
-                    __nv_bfloat16 * mixed_b, int h, int c, int low_rows, int tokens, cudaStream_t s) {
-    const int rows = h * c;
-    if (!w || !low || !norm || !mixed || c != 4 || h <= 0 || (h % 8) != 0 || low_rows <= 0 || (low_rows % 8) != 0 ||
-        low_rows > 512 || rows < 2048 || tokens <= 0 || tokens > 8 || !aligned16_pair(w, low)) {
-        return false;
-    }
-    if (tokens == 1) {
-        hc_up_mix_r4_k<<<unsigned(h / 4), 128, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows);
-    } else {
-        const unsigned g = unsigned(h / 8);
-        dispatch_tok8(tokens, [&]<int T>() {
-            hc_up_mix_k<T><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows);
-        });
-    }
-    tqllm_hip::check_launch("hc_up_mix_bf16");
+    if (r == 2) down_inject_by_tokens<2>(tokens, g, thr, s, wd, wi, xb, low, lowb, inject, low_rows, streams, cols, c);
+    else down_inject_by_tokens<1>(tokens, g, thr, s, wd, wi, xb, low, lowb, inject, low_rows, streams, cols, c);
+    tqllm_hip::check_launch("hc_down_inject_bf16x");
     return true;
 }
 

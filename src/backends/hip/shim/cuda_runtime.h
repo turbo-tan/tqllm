@@ -37,6 +37,7 @@ using cudaGraphExec_t = hipGraphExec_t;
 using cudaGraphNode_t = hipGraphNode_t;
 using cudaMemPool_t = hipMemPool_t;
 using cudaDeviceProp = hipDeviceProp_t;
+using cudaFuncAttributes = hipFuncAttributes;
 using cudaPointerAttributes = hipPointerAttribute_t;
 using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 using cudaStreamCaptureMode = hipStreamCaptureMode;
@@ -93,6 +94,11 @@ struct cudaGraphExecUpdateResultInfo {
 #define cudaDevAttrPageableMemoryAccessUsesHostPageTables hipDeviceAttributePageableMemoryAccessUsesHostPageTables
 #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
+#define cudaDevAttrMaxSharedMemoryPerBlockOptin hipDeviceAttributeMaxSharedMemoryPerBlock
+#define cudaDevAttrMaxSharedMemoryPerMultiprocessor hipDeviceAttributeMaxSharedMemoryPerMultiprocessor
+#define cudaDevAttrReservedSharedMemoryPerBlock hipDeviceAttributeReservedSharedMemPerBlock
+#define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
+#define cudaFuncAttributePreferredSharedMemoryCarveout hipFuncAttributePreferredSharedMemoryCarveout
 #define cudaMemPoolAttrReservedMemCurrent hipMemPoolAttrReservedMemCurrent
 #define cudaMemPoolAttrUsedMemCurrent hipMemPoolAttrUsedMemCurrent
 #define cudaMemPoolAttrReleaseThreshold hipMemPoolAttrReleaseThreshold
@@ -884,6 +890,9 @@ inline cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t s) {
 #define cudaGetDeviceCount hipGetDeviceCount
 #define cudaGetDeviceProperties hipGetDeviceProperties
 #define cudaDeviceGetAttribute hipDeviceGetAttribute
+#define cudaFuncGetAttributes hipFuncGetAttributes
+#define cudaFuncSetAttribute hipFuncSetAttribute
+#define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
 #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
 #define cudaDeviceSynchronize hipDeviceSynchronize
@@ -1077,5 +1086,42 @@ __device__ __forceinline__ unsigned int __match_any_sync(unsigned int mask, T va
 template <class T>
 __device__ __forceinline__ unsigned int __match_any_sync(int mask, T val) {
     return ::__match_any_sync(static_cast<unsigned int>(mask), val);
+}
+__device__ __forceinline__ void __trap() { __builtin_trap(); }
+
+// System-scoped write-through store / cache-bypass load shims matching CUDA __stwt / __ldcv for shared .cu kernels.
+namespace tqllm_hip_shim {
+using u64_alias_t = uint64_t __attribute__((__may_alias__));
+static_assert(alignof(uint2) >= alignof(uint64_t) && alignof(uint4) >= alignof(uint64_t),
+              "uint2/uint4 must be at least 8-byte aligned for 64-bit system-scoped loads/stores");
+}  // namespace tqllm_hip_shim
+
+__device__ __forceinline__ void __stwt(uint16_t * p, uint16_t v) {
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ void __stwt(uint32_t * p, uint32_t v) {
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ void __stwt(uint4 * p, uint4 v) {
+    auto * q = reinterpret_cast<tqllm_hip_shim::u64_alias_t *>(p);
+    __hip_atomic_store(q + 0, uint64_t(v.x) | (uint64_t(v.y) << 32), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(q + 1, uint64_t(v.z) | (uint64_t(v.w) << 32), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ uint16_t __ldcv(const uint16_t * p) {
+    return __hip_atomic_load(const_cast<uint16_t *>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ uint32_t __ldcv(const uint32_t * p) {
+    return __hip_atomic_load(const_cast<uint32_t *>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ uint2 __ldcv(const uint2 * p) {
+    const uint64_t v = __hip_atomic_load(reinterpret_cast<tqllm_hip_shim::u64_alias_t *>(const_cast<uint2 *>(p)),
+                                         __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return make_uint2(uint32_t(v), uint32_t(v >> 32));
+}
+__device__ __forceinline__ uint4 __ldcv(const uint4 * p) {
+    auto * q = reinterpret_cast<tqllm_hip_shim::u64_alias_t *>(const_cast<uint4 *>(p));
+    const uint64_t lo = __hip_atomic_load(q + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t hi = __hip_atomic_load(q + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return make_uint4(uint32_t(lo), uint32_t(lo >> 32), uint32_t(hi), uint32_t(hi >> 32));
 }
 #endif

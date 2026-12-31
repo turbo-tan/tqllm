@@ -13,7 +13,7 @@
 #include <vector>
 
 namespace tqllm_cuda {
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __device__ __forceinline__ float gdn_ld(const float * p, int64_t i, bool f16) {
     return f16 ? __half2float(__ldg(reinterpret_cast<const __half *>(p) + i)) : __ldg(p + i);
 }
@@ -134,7 +134,7 @@ void ple_apply(const float * hidden, const float * gated, const float * conv, fl
 // Packed Q/K/V [tokens][2*kheads*dim + vheads*dim]; state [vheads][value][key].
 // Inputs and state stay F32. GGUF tiles value heads; FITQ keeps the source
 // checkpoint's adjacent groups of value heads per key head.
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr int gdn_key_head(int head, int kh, int vh, bool grouped) {
