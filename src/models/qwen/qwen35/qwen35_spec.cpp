@@ -718,10 +718,11 @@ bool Qwen35Engine::dflash_advance() {
         verify_async(nullptr, h_pos, n, pos, res.data(), true);
         tree_step = false;
         feat_none = false;
-        std::vector<int> tpar(static_cast<size_t>(n) + 0);
+        std::vector<int> tpar(static_cast<size_t>(n) + 0), tdep(static_cast<size_t>(n) + 0);
         in.resize(size_t(n));
         ck(cudaMemcpyAsync(in.data(), v_tokens.p, size_t(n) * 4, cudaMemcpyDeviceToHost, stream));
         ck(cudaMemcpyAsync(tpar.data(), d_tpar.p, size_t(n) * 4, cudaMemcpyDeviceToHost, stream));
+        ck(cudaMemcpyAsync(tdep.data(), d_tdep.p, size_t(n) * 4, cudaMemcpyDeviceToHost, stream));
         if (sampling()) queue_sample(0, n, samp.temperature);  // every node's draw: the walk below follows them
         sync_ck();
         const auto t2 = now();
@@ -759,7 +760,7 @@ bool Qwen35Engine::dflash_advance() {
                 drawn = tok[size_t(node)];
                 int next = -1;
                 for (int c = n - 1; c > node && next < 0; --c)
-                    if (tpar[size_t(c)] == node && in[size_t(c)] == drawn) next = c;
+                    if (tdep[size_t(c)] >= 0 && tpar[size_t(c)] == node && in[size_t(c)] == drawn) next = c;
                 if (next < 0) break;
                 path.push_back(next);
                 node = next;
@@ -768,7 +769,7 @@ bool Qwen35Engine::dflash_advance() {
         std::function<void(int)> walk = [&](int node) {
             bool leaf = true;
             for (int c = node + 1; c < n; ++c)
-                if (tpar[size_t(c)] == node && in[size_t(c)] == res[size_t(node)]) {
+                if (tdep[size_t(c)] >= 0 && tpar[size_t(c)] == node && in[size_t(c)] == res[size_t(node)]) {
                     leaf = false;
                     path.push_back(c);
                     walk(c);
@@ -785,7 +786,7 @@ bool Qwen35Engine::dflash_advance() {
             for (int node = 0;;) {
                 int next = -1;
                 for (int c = node + 1; c < n && next < 0; ++c)
-                    if (tpar[size_t(c)] == node && in[size_t(c)] == res[size_t(node)]) next = c;
+                    if (tdep[size_t(c)] >= 0 && tpar[size_t(c)] == node && in[size_t(c)] == res[size_t(node)]) next = c;
                 if (next < 0) break;
                 path.push_back(next);
                 node = next;

@@ -901,21 +901,25 @@ public:
             if (ok) return best;
         }
         if (head_argmax_uses_topk16() && count >= 1) {
-            reserve_dfl_head_in(count);
+            const int step = std::min(count, tqllm::flashnext::kBatchRowsMax);
+            reserve_dfl_head_in(step);
             auto ensure_f32 = [&](std::unique_ptr<Device<float>> & buf, size_t need) {
                 if (!buf || buf->count < need) { PersistentAlloc keep; buf = std::make_unique<Device<float>>(need); }
             };
             auto ensure_u32 = [&](std::unique_ptr<Device<uint32_t>> & buf, size_t need) {
                 if (!buf || buf->count < need) { PersistentAlloc keep; buf = std::make_unique<Device<uint32_t>>(need); }
             };
-            ensure_f32(dfl_verify_scr_, (tqllm_cuda::u4h_topk16_scratch_bytes(count) + 3) / 4);
-            ensure_u32(dfl_verify_ids_, size_t(count));
-            if (count > 16) ensure_topk16_scratch(count);
-            head_argmax_topk16_launch(*r, *vh, rows, count, dfl_head_in_->p, dfl_verify_scr_->p, dfl_verify_ids_->p);
-            std::vector<uint32_t> got(static_cast<size_t>(count));
-            ck(cudaMemcpy(got.data(), dfl_verify_ids_->p, size_t(count) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-            std::vector<int> best(count);
-            for (int t = 0; t < count; ++t) best[size_t(t)] = int(got[size_t(t)]);
+            ensure_f32(dfl_verify_scr_, (tqllm_cuda::u4h_topk16_scratch_bytes(step) + 3) / 4);
+            ensure_u32(dfl_verify_ids_, size_t(step));
+            if (step > 16) ensure_topk16_scratch(step);
+            std::vector<int> best(static_cast<size_t>(count));
+            std::vector<uint32_t> got(static_cast<size_t>(step));
+            for (int b = 0; b < count; b += step) {
+                const int cur = std::min(step, count - b);
+                head_argmax_topk16_launch(*r, *vh, rows + size_t(b) * H, cur, dfl_head_in_->p, dfl_verify_scr_->p, dfl_verify_ids_->p);
+                ck(cudaMemcpy(got.data(), dfl_verify_ids_->p, size_t(cur) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                for (int t = 0; t < cur; ++t) best[size_t(b + t)] = int(got[size_t(t)]);
+            }
             return best;
         }
         const bool cache = !tqllm::has_mma_m16n8() && count <= 16;
@@ -941,11 +945,11 @@ public:
         const auto * r = &head_resident();
         const DraftHeadU4h * vh = choosing_copy(*r);
         return vh && vh->rows == int(r->m.rows) && !exact_f32() && !cpu_q8_projection && !f32_q6_projection &&
-               head_rescore_fmt(r->m) != 0 && (config.hidden % 256) == 0 && tqllm::has_mma_m16n8();
+               head_rescore_fmt(r->m) != 0 && (config.hidden % 256) == 0 && tqllm::has_bf16();
     }
     void ensure_topk16_scratch(int count) const {
         if (!head_argmax_uses_topk16() || count < 1) return;
-        const size_t need = size_t(std::max(count, 64)) * 16;
+        const size_t need = size_t(std::max(count, tqllm::flashnext::kBatchRowsMax)) * 16;
         if (!dfl_verify_topv_ || dfl_verify_topv_->count < need) { PersistentAlloc keep; dfl_verify_topv_ = std::make_unique<Device<float>>(need); }
         if (!dfl_verify_topi_ || dfl_verify_topi_->count < need) { PersistentAlloc keep; dfl_verify_topi_ = std::make_unique<Device<uint32_t>>(need); }
     }
@@ -1142,7 +1146,7 @@ public:
                                          du->sm->p + size_t(r0) * (H / 32),
                                          int64_t(nr) * H, nullptr);
         }
-        if ((H % 128) == 0) {
+        if (tqllm::has_mma_m16n8() && (H % 128) == 0) {
             // by row blocks: 16 rows tile within their own bytes, so the bytes are the same and the tiling's second copy stays small
             const auto tile = [&](void * p, int bpb) {
                 for (int r0 = 0; r0 < alloc_rows; r0 += tqllm::kHeadBuildRows)
@@ -1170,7 +1174,7 @@ public:
     }
     // keep_free: what the caller keeps free now (a request's reserve); the larger of it and the load's plan counts
     void prepare_verify_head(size_t keep_free = 0) const {
-        if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || !tqllm::has_mma_m16n8()) return;
+        if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || !tqllm::has_bf16()) return;
         if (config.hidden % 256) return;
         const auto & f = file("output.weight"); const auto & t = f.file().tensors.at("output.weight");
         const auto head_mode = tqllm::env_flags_detail::with_env_value(
@@ -1207,7 +1211,7 @@ public:
         std::fprintf(stderr, "tqllm: --split layer: not every rank has room for a fast copy of the output head; the head runs whole on all of them\n");
     }
     void prepare_dfl_draft_head() const {
-        if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || !tqllm::has_mma_m16n8()) return;
+        if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || !tqllm::has_bf16()) return;
         if (config.hidden % 256) return;
         const auto & f = file("output.weight"); const auto & t = f.file().tensors.at("output.weight");
         const auto * ids = draft_vocab();

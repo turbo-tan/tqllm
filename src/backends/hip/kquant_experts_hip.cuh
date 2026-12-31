@@ -192,56 +192,78 @@ __global__ void __launch_bounds__(128) kq_expert_matvec2_swiglu_k(
     if (lane == 0) ax[size_t(a) * size_t(rows) + size_t(row)] = swiglu_bf16_to_h(acc_g, acc_u);
 }
 
-template <KqFmt Fmt>
-__device__ __forceinline__ void accum_dedup_lds_block(
+template <int kMaxC>
+__device__ __forceinline__ bool load_dedup_in_rows(
+    const int * in_rows, const int * out_rows, int nc, int (&in_r)[kMaxC]
+) {
+    bool any_ok = false;
+#pragma unroll
+    for (int c = 0; c < kMaxC; ++c) {
+        const bool ok = (c < nc) && (in_rows[c] >= 0) && (out_rows[c] >= 0);
+        any_ok = any_ok || ok;
+        in_r[c] = ok ? in_rows[c] : -1;
+    }
+    return any_ok;
+}
+
+template <KqFmt Fmt, int kMaxC>
+__device__ __forceinline__ void accum_dedup_cols(
     const uint8_t * wr, const uint8_t * ar, int b, const __half * x, int k,
-    const int * in_rows, const int * out_rows, int nc, float (&s_acc)[tqllm_cuda::kDedupCols][128]
+    const int (&in_r)[kMaxC], float (&acc)[kMaxC]
 ) {
     f16x2 wh0[8], wh1[8];
     float s0 = 0.0f, s1 = 0.0f, m0 = 0.0f;
     decode_block32<Fmt, true>(wr, ar, b, wh0, wh1, s0, s1, m0);
     const size_t col = size_t(b) << 5;
-#pragma unroll 1
-    for (int c = 0; c < nc; ++c) {
-        const int ir = in_rows[c];
-        if (ir < 0 || out_rows[c] < 0) continue;
-        s_acc[c][threadIdx.x] = dot32_unpacked_acc<Fmt, true>(
-            wh0, wh1, s0, s1, m0, x + size_t(ir) * size_t(k) + col, s_acc[c][threadIdx.x]);
+#pragma unroll
+    for (int c = 0; c < kMaxC; ++c) {
+        if (in_r[c] >= 0) {
+            acc[c] = dot32_unpacked_acc<Fmt, true>(
+                wh0, wh1, s0, s1, m0, x + size_t(in_r[c]) * size_t(k) + col, acc[c]);
+        }
     }
 }
 
-template <KqFmt Fmt, int kW, int kNC>
+template <KqFmt Fmt, int kW, int kMaxC>
 __device__ __forceinline__ void dedup_run_reg(
     const uint8_t * wr, const uint8_t * ar, const __half * x, __nv_bfloat16 * y,
-    int rows, int k, int nb, int row, int lane, const int * in_rows, const int * out_rows
+    int rows, int k, int nb, int row, int lane, const int * in_rows, const int * out_rows, int nc
 ) {
-    const __half * xp[kNC];
-    bool ok[kNC];
-    float acc[kNC];
-    bool any_ok = false;
-#pragma unroll
-    for (int c = 0; c < kNC; ++c) {
-        ok[c] = (in_rows[c] >= 0 && out_rows[c] >= 0);
-        any_ok = any_ok || ok[c];
-        xp[c] = x + (ok[c] ? size_t(in_rows[c]) * size_t(k) : 0u);
-        acc[c] = 0.0f;
-    }
-    if (!any_ok) return;
+    int in_r[kMaxC];
+    if (!load_dedup_in_rows<kMaxC>(in_rows, out_rows, nc, in_r)) return;
+    float acc[kMaxC] = {};
     for (int b = lane; b < nb; b += kW) {
-        f16x2 wh0[8], wh1[8];
-        float s0 = 0.0f, s1 = 0.0f, m0 = 0.0f;
-        decode_block32<Fmt, true>(wr, ar, b, wh0, wh1, s0, s1, m0);
-        const size_t col = size_t(b) << 5;
-#pragma unroll
-        for (int c = 0; c < kNC; ++c) {
-            if (ok[c]) acc[c] = dot32_unpacked_acc<Fmt, true>(wh0, wh1, s0, s1, m0, xp[c] + col, acc[c]);
-        }
+        accum_dedup_cols<Fmt, kMaxC>(wr, ar, b, x, k, in_r, acc);
     }
 #pragma unroll
-    for (int c = 0; c < kNC; ++c) {
-        if (!ok[c]) continue;
+    for (int c = 0; c < kMaxC; ++c) {
+        if (in_r[c] < 0) continue;
         const float v = subwave_sum<kW>(acc[c]);
         if (lane == 0) y[size_t(out_rows[c]) * size_t(rows) + size_t(row)] = __float2bfloat16_rn(v);
+    }
+}
+
+template <KqFmt Fmt, int kW, int kMaxC>
+__device__ __forceinline__ void dedup2_swiglu_run_reg(
+    const uint8_t * wrg, const uint8_t * arg,
+    const uint8_t * wru, const uint8_t * aru,
+    const __half * x, __half * ax,
+    int rows, int k, int nb, int row, int lane, const int * in_rows, const int * out_rows, int nc
+) {
+    int in_r[kMaxC];
+    if (!load_dedup_in_rows<kMaxC>(in_rows, out_rows, nc, in_r)) return;
+    float ag[kMaxC] = {};
+    float au[kMaxC] = {};
+    for (int b = lane; b < nb; b += kW) {
+        accum_dedup_cols<Fmt, kMaxC>(wrg, arg, b, x, k, in_r, ag);
+        accum_dedup_cols<Fmt, kMaxC>(wru, aru, b, x, k, in_r, au);
+    }
+#pragma unroll
+    for (int c = 0; c < kMaxC; ++c) {
+        if (in_r[c] < 0) continue;
+        const float gv = subwave_sum<kW>(ag[c]);
+        const float uv = subwave_sum<kW>(au[c]);
+        if (lane == 0) ax[size_t(out_rows[c]) * size_t(rows) + size_t(row)] = swiglu_bf16_to_h(gv, uv);
     }
 }
 
@@ -253,9 +275,9 @@ __global__ void __launch_bounds__(128) kq_expert_matvec_dedup_k(
     __nv_bfloat16 * __restrict__ ya, __nv_bfloat16 * __restrict__ yb,
     int rows, int k, int max_experts, const int * __restrict__ dmap, int groups
 ) {
+    static_assert(tqllm_cuda::kDedupCols <= 8, "kq_expert_matvec_dedup_k assumes kDedupCols <= 8");
     const int64_t row64 = int64_t(blockIdx.x) * (128 / kW) + (int(threadIdx.x) / kW);
     if (row64 >= int64_t(rows)) return;
-    __shared__ float s_acc[tqllm_cuda::kDedupCols][128];
     const int row = int(row64);
     const int lane = int(threadIdx.x) & (kW - 1);
     const bool second = blockIdx.z != 0;
@@ -277,23 +299,15 @@ __global__ void __launch_bounds__(128) kq_expert_matvec_dedup_k(
         const uint8_t * wr = w + row_idx * w_rb;
         const uint8_t * ar = aux + row_idx * a_rb;
         if (nc == 1) {
-            dedup_run_reg<Fmt, kW, 1>(wr, ar, x, y, rows, k, nb, row, lane, in_rows, out_rows);
-            continue;
-        }
-        if (nc == 2) {
-            dedup_run_reg<Fmt, kW, 2>(wr, ar, x, y, rows, k, nb, row, lane, in_rows, out_rows);
-            continue;
-        }
-#pragma unroll 1
-        for (int c = 0; c < nc; ++c) s_acc[c][threadIdx.x] = 0.0f;
-        for (int b = lane; b < nb; b += kW) {
-            accum_dedup_lds_block<Fmt>(wr, ar, b, x, k, in_rows, out_rows, nc, s_acc);
-        }
-#pragma unroll 1
-        for (int c = 0; c < nc; ++c) {
-            if (in_rows[c] < 0 || out_rows[c] < 0) continue;
-            const float v = subwave_sum<kW>(s_acc[c][threadIdx.x]);
-            if (lane == 0) y[size_t(out_rows[c]) * size_t(rows) + size_t(row)] = __float2bfloat16_rn(v);
+            if (in_rows[0] < 0 || out_rows[0] < 0) continue;
+            const float v = dot_row_subwave<Fmt, kW>(wr, ar, x + size_t(in_rows[0]) * size_t(k), nb, lane);
+            if (lane == 0) y[size_t(out_rows[0]) * size_t(rows) + size_t(row)] = __float2bfloat16_rn(v);
+        } else if (nc == 2) {
+            dedup_run_reg<Fmt, kW, 2>(wr, ar, x, y, rows, k, nb, row, lane, in_rows, out_rows, 2);
+        } else if (nc <= 4) {
+            dedup_run_reg<Fmt, kW, 4>(wr, ar, x, y, rows, k, nb, row, lane, in_rows, out_rows, nc);
+        } else {
+            dedup_run_reg<Fmt, kW, 8>(wr, ar, x, y, rows, k, nb, row, lane, in_rows, out_rows, nc);
         }
     }
 }
@@ -307,7 +321,6 @@ __global__ void __launch_bounds__(128) kq_expert_matvec_dedup2_swiglu_k(
 ) {
     const int64_t row64 = int64_t(blockIdx.x) * (128 / kW) + (int(threadIdx.x) / kW);
     if (row64 >= int64_t(rows)) return;
-    __shared__ float s_acc[2][tqllm_cuda::kDedupCols][128];
     const int row = int(row64);
     const int lane = int(threadIdx.x) & (kW - 1);
     const int nb = k >> 5;
@@ -331,53 +344,14 @@ __global__ void __launch_bounds__(128) kq_expert_matvec_dedup2_swiglu_k(
             float ag = 0.0f, au = 0.0f;
             dot_row_pair_subwave<Fmt, kW>(wrg, arg, wru, aru, x + size_t(in_rows[0]) * size_t(k), nb, lane, ag, au);
             if (lane == 0) ax[size_t(out_rows[0]) * size_t(rows) + size_t(row)] = swiglu_bf16_to_h(ag, au);
-            continue;
-        }
-        if (nc == 2) {
-            const bool ok0 = (in_rows[0] >= 0 && out_rows[0] >= 0);
-            const bool ok1 = (in_rows[1] >= 0 && out_rows[1] >= 0);
-            if (!ok0 && !ok1) continue;
-            const __half * x0 = x + (ok0 ? size_t(in_rows[0]) * size_t(k) : 0u);
-            const __half * x1 = x + (ok1 ? size_t(in_rows[1]) * size_t(k) : 0u);
-            float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
-            for (int b = lane; b < nb; b += kW) {
-                const size_t col = size_t(b) << 5;
-                f16x2 wh0[8], wh1[8];
-                float s0 = 0.0f, s1 = 0.0f, m0 = 0.0f;
-                decode_block32<Fmt, true>(wrg, arg, b, wh0, wh1, s0, s1, m0);
-                if (ok0) ag0 = dot32_unpacked_acc<Fmt, true>(wh0, wh1, s0, s1, m0, x0 + col, ag0);
-                if (ok1) ag1 = dot32_unpacked_acc<Fmt, true>(wh0, wh1, s0, s1, m0, x1 + col, ag1);
-                decode_block32<Fmt, true>(wru, aru, b, wh0, wh1, s0, s1, m0);
-                if (ok0) au0 = dot32_unpacked_acc<Fmt, true>(wh0, wh1, s0, s1, m0, x0 + col, au0);
-                if (ok1) au1 = dot32_unpacked_acc<Fmt, true>(wh0, wh1, s0, s1, m0, x1 + col, au1);
-            }
-            if (ok0) {
-                ag0 = subwave_sum<kW>(ag0);
-                au0 = subwave_sum<kW>(au0);
-                if (lane == 0) ax[size_t(out_rows[0]) * size_t(rows) + size_t(row)] = swiglu_bf16_to_h(ag0, au0);
-            }
-            if (ok1) {
-                ag1 = subwave_sum<kW>(ag1);
-                au1 = subwave_sum<kW>(au1);
-                if (lane == 0) ax[size_t(out_rows[1]) * size_t(rows) + size_t(row)] = swiglu_bf16_to_h(ag1, au1);
-            }
-            continue;
-        }
+        } else if (nc == 2) {
+            dedup2_swiglu_run_reg<Fmt, kW, 2>(wrg, arg, wru, aru, x, ax, rows, k, nb, row, lane, in_rows, out_rows, 2);
+        } else {
 #pragma unroll 1
-        for (int c = 0; c < nc; ++c) {
-            s_acc[0][c][threadIdx.x] = 0.0f;
-            s_acc[1][c][threadIdx.x] = 0.0f;
-        }
-        for (int b = lane; b < nb; b += kW) {
-            accum_dedup_lds_block<Fmt>(wrg, arg, b, x, k, in_rows, out_rows, nc, s_acc[0]);
-            accum_dedup_lds_block<Fmt>(wru, aru, b, x, k, in_rows, out_rows, nc, s_acc[1]);
-        }
-#pragma unroll 1
-        for (int c = 0; c < nc; ++c) {
-            if (in_rows[c] < 0 || out_rows[c] < 0) continue;
-            const float gv = subwave_sum<kW>(s_acc[0][c][threadIdx.x]);
-            const float uv = subwave_sum<kW>(s_acc[1][c][threadIdx.x]);
-            if (lane == 0) ax[size_t(out_rows[c]) * size_t(rows) + size_t(row)] = swiglu_bf16_to_h(gv, uv);
+            for (int c0 = 0; c0 < nc; c0 += 4) {
+                dedup2_swiglu_run_reg<Fmt, kW, 4>(wrg, arg, wru, aru, x, ax, rows, k, nb, row, lane,
+                                                  in_rows + c0, out_rows + c0, min(4, nc - c0));
+            }
         }
     }
 }

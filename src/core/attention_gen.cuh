@@ -27,4 +27,12 @@ void attention_gen256(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const _
 int attention_gen256_partial_floats(int heads, int context, int nq);
 // merge of attention_gen256-style partials (also used by the TQ3 KV verify path)
 void attention_merge256(const float * part, __nv_bfloat16 * y, int nsplit, int heads, int nq, cudaStream_t);
+// Optional backend-native non-causal BF16 tensor-core / WMMA split-K pass for head_dim 128.
+// Returns the split count written to `part` (> 0), or 0 to fall back to the scalar kernel.
+int attention_gen128_noncausal_tc(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
+                                  float * part, const int * dpos, int nq, int h, int kh, int nsplit,
+                                  float scale, int window, int ring, cudaStream_t s,
+                                  const __nv_bfloat16 * const * kc_ptrs = nullptr,
+                                  const __nv_bfloat16 * const * vc_ptrs = nullptr,
+                                  int q_seq_stride = 0, int part_seq_stride = 0, int S = 1);
 }  // namespace tqllm_cuda
