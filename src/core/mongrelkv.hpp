@@ -638,4 +638,31 @@ MongrelKvError encode_chsp_page(
     uint8_t rec_quant,
     std::vector<uint8_t> & out_bytes);
 
+// Qwen4 MHSP QSA indexer import mapping: MHSP idx_pooled stores post-RMSNorm, post-RoPE
+// pooled block keys, which map directly to QsaRawKeyCache::normalized_ (not pre-norm pooled_).
+struct MhspQsaImportArgs {
+    int normalized_blocks = 0;
+    bool pass_pooled = false;
+    bool pass_normalized = false;
+};
+
+inline MhspQsaImportArgs mhsp_qsa_import_args(
+    bool has_pooled, uint32_t idx_n_pooled, int n_pos, int pool_stride) noexcept {
+    if (!has_pooled || idx_n_pooled == 0u || n_pos <= 0 || pool_stride <= 0) return {};
+    const int max_blocks = n_pos / pool_stride;
+    const int nb = static_cast<int>(std::min<uint32_t>(idx_n_pooled, static_cast<uint32_t>(max_blocks)));
+    if (nb <= 0) return {};
+    return {nb, false, true};
+}
+
+// Qwen4 MHSP suffix prefill disables MTP and DFlash2 drafting/injection because MHSP pages
+// carry trunk state only (has_mtp == 0) and decode speculation is disabled below mk_pos.
+inline bool mhsp_prefill_uses_mtp(bool mk_active, bool has_mtp_cache, int drafts, bool self_spec) noexcept {
+    return !mk_active && has_mtp_cache && drafts > 0 && !self_spec;
+}
+
+inline bool mhsp_prefill_uses_dflash(bool mk_active, bool request_uses_dflash) noexcept {
+    return !mk_active && request_uses_dflash;
+}
+
 }  // namespace tqllm
