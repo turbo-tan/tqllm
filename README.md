@@ -87,7 +87,7 @@ More: [Mac guide](docs/guides/mac.md)
 sudo apt install python3-venv                    # once, on a fresh Ubuntu
 python3 -m venv ~/tqllm && . ~/tqllm/bin/activate
 pip install tqllm
-tqllm serve                                      # downloads Qwen3.8-27B on the first run
+tqllm serve                                      # downloads Muse-Glimmer-1.5-30B on the first run (3.9: Qwen3.8-27B)
 ```
 
 Not in the wheel or the Docker image: GTX 16 / RTX 20 / T4, A100 and Tesla V100. V100 runs with a
