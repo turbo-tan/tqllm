@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include "kv_codecs.hpp"
+#include "kv_info.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -97,10 +98,13 @@ struct KvFormat {
     virtual void attend_selected(const KvSelected &) const;
     // K and V codec ids with their transform basis. Unknown (default) is refused by engines that inspect row layouts.
     virtual KvCodecs codecs() const { return {}; }
+    // Minimal pure descriptor used by table-driven automatic KV selection.
+    virtual KvFormatInfo info() const;
 };
 
 const KvFormat * kv_format(const std::string & name);  // throws on unknown names
 void register_kv_format(const std::string & name, std::unique_ptr<KvFormat>);
+std::vector<const KvFormat *> kv_formats();  // registered formats, sorted by name
 std::vector<std::string> kv_format_names();  // registered formats, sorted
 // One block per format: name, bytes per token over `layers` attention layers (K + V), scratch need, provenance.
 std::string kv_format_listing(int layers, int kvheads, int head_dim);
