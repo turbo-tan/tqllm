@@ -38,6 +38,7 @@ struct Group {
     std::mutex mu;
     std::condition_variable cv;
     int destroyed = 0;
+    int aborted_ranks = 0;
     bool aborted = false;
     bool cancelled = false;
     bool collective_entered = false;
@@ -57,8 +58,11 @@ struct State {
     std::vector<std::unique_ptr<CommRecord>> comms;
     std::vector<std::unique_ptr<ncclComm>> handles;
     std::atomic<bool> block_all_reduce_until_abort{false};
+    std::atomic<bool> block_abort_until_cancelled{false};
+    std::atomic<bool> same_process_reclaim{false};
     std::atomic<bool> all_reduce_entered{false};
     std::atomic<int> abort_calls{0};
+    std::atomic<int> abort_exited{0};
     std::atomic<int> destroy_calls{0};
     std::atomic<int> destroy_timed_out{0};
     std::atomic<int> double_free_or_abort{0};
@@ -70,8 +74,11 @@ struct State {
         handles.clear();
         comms.clear();
         block_all_reduce_until_abort = false;
+        block_abort_until_cancelled = false;
+        same_process_reclaim = false;
         all_reduce_entered = false;
         abort_calls = 0;
+        abort_exited = 0;
         destroy_calls = 0;
         destroy_timed_out = 0;
         double_free_or_abort = 0;
@@ -152,11 +159,20 @@ inline ncclResult_t ncclCommAbort(ncclComm_t comm) {
     const int prev_a = comm->rec->aborts.fetch_add(1);
     if (prev_a > 0 || comm->rec->destroys.load() > 0) st.double_free_or_abort.fetch_add(1);
     auto g = comm->rec->group;
+    bool should_block = st.block_abort_until_cancelled.load();
     {
-        std::lock_guard<std::mutex> lk(g->mu);
+        std::unique_lock<std::mutex> lk(g->mu);
         g->aborted = true;
+        ++g->aborted_ranks;
+        if (st.same_process_reclaim.load() && g->destroyed > 0 && g->destroyed + g->aborted_ranks >= g->world) {
+            should_block = true;
+        }
+        g->cv.notify_all();
+        if (should_block) {
+            g->cv.wait(lk, [&] { return g->cancelled; });
+        }
     }
-    g->cv.notify_all();
+    st.abort_exited.fetch_add(1);
     return ncclSuccess;
 }
 
@@ -170,6 +186,18 @@ inline ncclResult_t ncclCommDestroy(ncclComm_t comm) {
     std::unique_lock<std::mutex> lk(g->mu);
     ++g->destroyed;
     g->cv.notify_all();
+    if (st.same_process_reclaim.load()) {
+        if (g->destroyed + g->aborted_ranks < g->world) {
+            return ncclSuccess;
+        }
+        if (g->aborted_ranks == 0) {
+            return ncclSuccess;
+        }
+        // Mixed Destroy + Abort in the same process simulates NCCL 2.32.7 commReclaim deadlock.
+        g->cv.wait(lk, [&] { return g->cancelled; });
+        st.destroy_timed_out.fetch_add(1);
+        return ncclInternalError;
+    }
     g->cv.wait(lk, [&] { return g->destroyed >= g->world || g->cancelled; });
     if (g->destroyed < g->world) {
         st.destroy_timed_out.fetch_add(1);

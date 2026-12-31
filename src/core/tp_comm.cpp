@@ -7,8 +7,11 @@
 #include "platform/sock.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -40,7 +43,7 @@ public:
         watchdog = std::thread([this] {
             const std::vector<std::intptr_t> fds = ctl->fds();
             for (;;) {
-                if (sock::hung_up(fds.data(), fds.size(), 100)) {
+                if (sock::hung_up(fds.data(), fds.size(), 50)) {
                     // Honor peer hangup even while stopping, up until ncclCommDestroy begins.
                     if (in_destroy_.load() || aborted.load()) return;
                     std::fprintf(stderr, "tp: a rank went away; aborting the communicator\n");
@@ -61,12 +64,15 @@ public:
             if (in_flight_ > 0 || abort_sent_) action = TpTeardownAction::Abort;
         }
         if (action == TpTeardownAction::Destroy) {
-            // Confirm every peer also entered a clean stop within 1 s.
-            // Sequential same-process destruction, peer crashes, or aborts time out or fail and fall back to Abort.
-            if (!ctl->try_clean_barrier(1, 1000)) action = TpTeardownAction::Abort;
+            // Stop and join the watchdog BEFORE the clean-stop barrier so a fast same-process peer closing its
+            // control socket after returning from ncclCommDestroy cannot race the watchdog into aborting.
+            in_destroy_.store(true);
+            stop.store(true);
+            if (watchdog.joinable()) watchdog.join();
+            // Wait until every peer agrees or hangs up / errors (no short wall-clock timeout).
+            if (aborted.load() || !ctl->wait_clean_barrier(1, &aborted)) action = TpTeardownAction::Abort;
         }
-        const std::vector<std::intptr_t> fds = ctl->fds();
-        if (action == TpTeardownAction::Abort || aborted.load() || sock::hung_up(fds.data(), fds.size(), 0)) {
+        if (action == TpTeardownAction::Abort || aborted.load()) {
             aborted.store(true);
             ctl->shutdown_all();
             stop.store(true);
@@ -74,15 +80,8 @@ public:
             abort_comm_once();
             return;
         }
-        in_destroy_.store(true);
-        stop.store(true);
-        if (watchdog.joinable()) watchdog.join();
-        if (aborted.load() || sock::hung_up(fds.data(), fds.size(), 0)) {
-            aborted.store(true);
-            ctl->shutdown_all();
-            abort_comm_once();
-            return;
-        }
+        // Every rank agreed in wait_clean_barrier; do not re-check sock::hung_up() here because a same-process
+        // peer may already have returned from ncclCommDestroy() and closed ctl.
         ncclComm_t c = nullptr;
         {
             std::lock_guard<std::mutex> lk(comm_mu_);
@@ -112,6 +111,7 @@ public:
         CommLease(const CommLease &) = delete;
         CommLease & operator=(const CommLease &) = delete;
     };
+    static constexpr int kAbortWaitMs = 2000;
     void abort_comm_once() noexcept {
         ncclComm_t c = nullptr;
         {
@@ -121,11 +121,37 @@ public:
             abort_sent_ = true;
             c = std::exchange(comm, nullptr);
         }
-        // Call ncclCommAbort outside comm_mu_ (and without waiting for in_flight_ == 0) so a blocking collective
-        // stuck waiting on a dead peer cannot deadlock the abort. Note: blocking-mode NCCL does not formally
-        // guarantee concurrency safety between ncclCommAbort and an in-flight collective; switching to
+        // Call ncclCommAbort on a helper thread with a bounded wait so a stall inside NCCL commReclaim
+        // cannot block ~NcclTransport() indefinitely. Note: blocking-mode NCCL does not formally guarantee
+        // concurrency safety between ncclCommAbort and an in-flight collective; switching to
         // ncclConfig_t{blocking=0} + ncclCommGetAsyncError is the full fix in a follow-up.
-        ncclCommAbort(c);
+        struct AbortJob {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool done = false;
+        };
+        try {
+            auto job = std::make_shared<AbortJob>();
+            std::thread th([c, job] {
+                (void)ncclCommAbort(c);
+                {
+                    std::lock_guard<std::mutex> lk(job->mu);
+                    job->done = true;
+                }
+                job->cv.notify_all();
+            });
+            std::unique_lock<std::mutex> lk(job->mu);
+            if (job->cv.wait_for(lk, std::chrono::milliseconds(kAbortWaitMs), [&] { return job->done; })) {
+                lk.unlock();
+                th.join();
+            } else {
+                std::fprintf(stderr, "tp: ncclCommAbort did not finish within %d ms; detaching so teardown does not hang\n",
+                             kAbortWaitMs);
+                th.detach();
+            }
+        } catch (...) {
+            (void)ncclCommAbort(c);
+        }
     }
     void all_reduce_sum(float * x, size_t n, cudaStream_t s) override {
         CommLease lease(*this);

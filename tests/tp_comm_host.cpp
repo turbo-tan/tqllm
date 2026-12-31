@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -611,7 +612,7 @@ static int run_pair(const char * bin0, const char * bin1, int port) {
     return rc[0] || rc[1] ? 1 : 0;
 }
 
-static int rank_abort_main(int rank, int port, bool clean_stop) {
+static int rank_abort_main(int rank, int port, bool clean_stop, int delay_ms = 0) {
     if (cudaSetDevice(rank) != cudaSuccess) {
         std::fprintf(stderr, "rank %d: cudaSetDevice(%d) failed\n", rank, rank);
         return 1;
@@ -623,6 +624,9 @@ static int rank_abort_main(int rank, int port, bool clean_stop) {
             uint32_t all[2] = {};
             tp.ctl_all_gather(&mine, all, sizeof mine);
             tp.mark_clean_stop();
+            if (rank == 1 && delay_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            }
             return 0;
         }
         if (rank == 1) {
@@ -645,9 +649,28 @@ static int rank_abort_main(int rank, int port, bool clean_stop) {
 }
 
 #ifndef _WIN32
-static int run_abort_pair(const char * bin, int port, bool clean_stop, const char * label) {
-    const std::string err0 = std::filesystem::temp_directory_path() /
-                             ("tp_comm_abort_" + std::to_string(::getpid()) + "_" + std::to_string(port) + "_r0.err");
+static std::string read_text_and_remove(const std::string & path) {
+    std::string out;
+    if (FILE * f = std::fopen(path.c_str(), "rb")) {
+        char buf[1024];
+        size_t n = 0;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+        std::fclose(f);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return out;
+}
+
+static bool has_abort_log(const std::string & s) {
+    return s.find("a rank went away") != std::string::npos || s.find("aborting") != std::string::npos;
+}
+
+static int run_abort_pair(const char * bin, int port, bool clean_stop, const char * flag, const char * label) {
+    const std::string base = (std::filesystem::temp_directory_path() /
+                              ("tp_comm_abort_" + std::to_string(::getpid()) + "_" + std::to_string(port))).string();
+    const std::string err0 = base + "_r0.err";
+    const std::string err1 = base + "_r1.err";
     auto spawn = [&](int rank, const char * err_path) -> pid_t {
         const pid_t pid = ::fork();
         if (pid == 0) {
@@ -660,7 +683,6 @@ static int run_abort_pair(const char * bin, int port, bool clean_stop, const cha
             }
             const std::string r_s = std::to_string(rank);
             const std::string p_s = std::to_string(port);
-            const char * flag = clean_stop ? "--clean-rank" : "--abort-rank";
             char * const args[] = {const_cast<char *>(bin), const_cast<char *>(flag),
                                    const_cast<char *>(r_s.c_str()), const_cast<char *>(p_s.c_str()), nullptr};
             ::execv(bin, args);
@@ -669,7 +691,7 @@ static int run_abort_pair(const char * bin, int port, bool clean_stop, const cha
         return pid;
     };
     const pid_t p0 = spawn(0, err0.c_str());
-    const pid_t p1 = spawn(1, nullptr);
+    const pid_t p1 = spawn(1, err1.c_str());
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     int st0 = -1, st1 = -1;
     bool d0 = (p0 < 0), d1 = (p1 < 0), timed_out = false;
@@ -693,24 +715,80 @@ static int run_abort_pair(const char * bin, int port, bool clean_stop, const cha
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    std::string r0_err;
-    if (FILE * f = std::fopen(err0.c_str(), "rb")) {
-        char buf[1024];
-        size_t n = 0;
-        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) r0_err.append(buf, n);
-        std::fclose(f);
-    }
-    std::error_code ec;
-    std::filesystem::remove(err0, ec);
+    const std::string r0_err = read_text_and_remove(err0);
+    const std::string r1_err = read_text_and_remove(err1);
     const bool ok0 = d0 && p0 > 0 && WIFEXITED(st0) && WEXITSTATUS(st0) == 0;
     const bool ok1 = d1 && p1 > 0 && WIFEXITED(st1) && WEXITSTATUS(st1) == 0;
-    const bool msg_ok = clean_stop ||
-                        (r0_err.find("out of memory") != std::string::npos &&
-                         r0_err.find("too little free memory") != std::string::npos);
+    const bool msg_ok = clean_stop
+                            ? (!has_abort_log(r0_err) && !has_abort_log(r1_err))
+                            : (r0_err.find("out of memory") != std::string::npos &&
+                               r0_err.find("too little free memory") != std::string::npos);
     std::printf("%s (port %d): %s (r0=%d r1=%d timeout=%d)\n", label, port,
                 (!timed_out && ok0 && ok1 && msg_ok) ? "ok" : "FAIL", ok0, ok1, timed_out);
-    if (!msg_ok) std::fprintf(stderr, "FAIL: rank 0 stderr missing OOM text: %s\n", r0_err.c_str());
+    if (!msg_ok) {
+        std::fprintf(stderr, "FAIL: %s stderr check failed (r0=%s | r1=%s)\n", label, r0_err.c_str(), r1_err.c_str());
+    }
     return (!timed_out && ok0 && ok1 && msg_ok) ? 0 : 1;
+}
+
+static int inproc_slow_clean_main(int base_port) {
+    auto run_iter = [&](int port, int delay_ms) -> int {
+        int rc0 = 1, rc1 = 1;
+        auto run_rank = [&](int rank, int & rc) {
+            rc = rank_abort_main(rank, port, true, delay_ms);
+        };
+        std::thread t0(run_rank, 0, std::ref(rc0));
+        std::thread t1(run_rank, 1, std::ref(rc1));
+        t0.join();
+        t1.join();
+        return (rc0 || rc1) ? 1 : 0;
+    };
+    int port = tqllm::test_port_from(base_port);
+    if (run_iter(port, 3000) != 0) return 1;
+    for (int i = 0; i < 5; ++i) {
+        port = tqllm::test_port_from(port + 1);
+        if (run_iter(port, 5) != 0) return 1;
+    }
+    return 0;
+}
+
+static int run_inproc_slow_clean(const char * bin, int port) {
+    const std::string err_path = (std::filesystem::temp_directory_path() /
+                                  ("tp_comm_inproc_" + std::to_string(::getpid()) + "_" + std::to_string(port) + ".err")).string();
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        const int fd = ::open(err_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        if (fd >= 0) {
+            ::dup2(fd, STDERR_FILENO);
+            ::close(fd);
+        }
+        const std::string p_s = std::to_string(port);
+        char * const args[] = {const_cast<char *>(bin), const_cast<char *>("--inproc-slow-clean"),
+                               const_cast<char *>(p_s.c_str()), nullptr};
+        ::execv(bin, args);
+        ::_exit(127);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+    int st = -1;
+    bool done = (pid < 0), timed_out = false;
+    while (!done) {
+        const pid_t w = ::waitpid(pid, &st, WNOHANG);
+        if (w == pid) { done = true; break; }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, &st, 0);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    const std::string err = read_text_and_remove(err_path);
+    const bool ok = done && pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    const bool msg_ok = !has_abort_log(err);
+    std::printf("tp_comm_nccl_inproc_slow_clean (port %d): %s (ok=%d timeout=%d)\n", port,
+                (!timed_out && ok && msg_ok) ? "ok" : "FAIL", ok, timed_out);
+    if (!msg_ok) std::fprintf(stderr, "FAIL: inproc slow clean stderr: %s\n", err.c_str());
+    return (!timed_out && ok && msg_ok) ? 0 : 1;
 }
 #endif
 
@@ -721,6 +799,12 @@ int main(int argc, char ** argv) {
         return rank_abort_main(std::atoi(argv[2]), std::atoi(argv[3]), false);
     if (argc == 4 && std::string_view(argv[1]) == "--clean-rank")
         return rank_abort_main(std::atoi(argv[2]), std::atoi(argv[3]), true);
+    if (argc == 4 && std::string_view(argv[1]) == "--slow-clean-rank")
+        return rank_abort_main(std::atoi(argv[2]), std::atoi(argv[3]), true, 3000);
+#ifndef _WIN32
+    if (argc == 3 && std::string_view(argv[1]) == "--inproc-slow-clean")
+        return inproc_slow_clean_main(std::atoi(argv[2]));
+#endif
     const bool abort_mode = argc == 2 && std::string_view(argv[1]) == "--abort-on-throw";
     if (abort_mode) {
 #ifdef _WIN32
@@ -730,10 +814,14 @@ int main(int argc, char ** argv) {
         if (dev < 2) { std::printf("abort-on-throw: fewer than 2 CUDA devices: skipped\n"); return 77; }
         const int base_port = 20000 + int(std::chrono::steady_clock::now().time_since_epoch().count() % 11000);
         const int p0 = tqllm::test_port_from(base_port);
-        const int r_abort = run_abort_pair(argv[0], p0, false, "tp_comm_nccl_abort");
+        const int r_abort = run_abort_pair(argv[0], p0, false, "--abort-rank", "tp_comm_nccl_abort");
         const int p1 = tqllm::test_port_from(p0 + 1);
-        const int r_clean = run_abort_pair(argv[0], p1, true, "tp_comm_nccl_clean");
-        return r_abort || r_clean ? 1 : 0;
+        const int r_clean = run_abort_pair(argv[0], p1, true, "--clean-rank", "tp_comm_nccl_clean");
+        const int p2 = tqllm::test_port_from(p1 + 1);
+        const int r_slow = run_abort_pair(argv[0], p2, true, "--slow-clean-rank", "tp_comm_nccl_slow_clean");
+        const int p3 = tqllm::test_port_from(p2 + 1);
+        const int r_inproc = run_inproc_slow_clean(argv[0], p3);
+        return (r_abort || r_clean || r_slow || r_inproc) ? 1 : 0;
 #endif
     }
     const bool mixed = argc == 3 && std::string_view(argv[1]) == "--peer-bin";
