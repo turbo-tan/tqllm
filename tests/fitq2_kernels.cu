@@ -122,7 +122,7 @@ void test_dense_codes_and_shapes() {
                 check(got_b[i] == got_bf_full[i + 1], "BF16 vs unaligned BF16AsF32 mismatch");
                 check(__half2float(got_h[i]) == __half2float(__float2half_rn(got_b[i])), "F16FromBf16 mismatch");
                 check(__half2float(got_h[i]) == __half2float(got_h_ua[i + 1]), "aligned vs unaligned F16FromBf16 mismatch");
-                check(std::fabs(got_b[i] - round_bf16(ref[i])) <= 0.05f, "dense BF16 diff");
+                check(got_b[i] == round_bf16(got[i]), "dense BF16 mismatch vs F32");
             }
         }
 
