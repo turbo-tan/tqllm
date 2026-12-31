@@ -3,6 +3,7 @@
 
 #include "env_flags.hpp"
 #include "flags_gen.hpp"
+#include "kv_names.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -14,22 +15,8 @@
 #include "platform/os_file.hpp"
 
 namespace tqllm {
-namespace {
-std::string codec(const std::string & t) {  // llama.cpp cache type names accepted as well
-    if (t == "q8_0") return "q8";
-    if (t == "q4_0") return "q4";
-    if (t == "tq3_0") return "tq3";
-    if (t == "f16") return "bf16";
-    return t;
-}
-}  // namespace
-
 std::string EngineOptions::kv_format() const {
-    if (!kv.empty()) return kv == "q8" ? "q8/q8" : kv;  // q8: the rotated int8 codec on K and V (QSA rows, tree verify)
-    if (cache_k.empty() && cache_v.empty()) return "bf16";
-    const std::string k = cache_k.empty() ? "tq3" : codec(cache_k);
-    const std::string v = cache_v.empty() ? k : codec(cache_v);
-    return k == "bf16" && v == "bf16" ? "bf16" : k + "/" + v;
+    return canonical_kv_pair(kv, cache_k, cache_v);
 }
 
 std::vector<std::string> exact_conflicts(const EngineOptions & o, bool flashnext, bool no_exact_path,
@@ -40,7 +27,7 @@ std::vector<std::string> exact_conflicts(const EngineOptions & o, bool flashnext
     if (o.dense_quant != "off") out.push_back("--dense-quant " + o.dense_quant + ": load-time dense weight quantization");
     if (o.gdn_state_f16) out.push_back("--gdn-state f16: FP16 Gated DeltaNet state (KLD +0.0006 vs FP32)");
     if (o.prefill_fp8 == 1) out.push_back("--prefill-fp8 on: FP8 prefill GEMMs (KLD 0.003-0.005 vs FP16 prefill)");
-    if (const std::string kv = o.kv_format(); kv != "bf16") out.push_back("KV " + kv + " (-ctk / -ctv / --kv): a lossy KV cache");
+    if (const std::string kv = o.kv_format(); !canonical_kv_is_bf16(kv)) out.push_back("KV " + kv + " (-ctk / -ctv / --kv): a lossy KV cache");
     if (o.kv_compact > 0) out.push_back("--kv-compact " + std::to_string(o.kv_compact) + ": lossy KV compaction");
     if (o.qsa_from > 0 && !native_qsa) out.push_back("--qsa-from " + std::to_string(o.qsa_from) + ": sparse QSA attention");
     if (o.turn_fast) out.push_back("--turn-chunks fast: resumed turns can differ in their last bits from cold reads");
@@ -52,7 +39,7 @@ std::vector<std::string> exact_conflicts(const EngineOptions & o, bool flashnext
             if (parse_env_int(raw, 0) > 0 || (std::strcmp(v, "TQFN_PREFILL_MXFP8") == 0 && parse_env_bool(raw, false)))
                 out.push_back(std::string(v) + " set: an approximation");
         }
-        if (const char * s = env("TQFN_KV"); s && *s && std::strcmp(s, "bf16") != 0 && std::strcmp(s, "f16") != 0)
+        if (const char * s = env("TQFN_KV"); s && *s && !canonical_kv_is_bf16(s))
             out.push_back(std::string("TQFN_KV=") + s + ": a lossy KV cache");
     }
     if (no_exact_path) out.push_back("this engine has no exact path yet: it runs its approximate path");

@@ -3,6 +3,7 @@
 // Flash-Next decode decisions that change exactness or memory, as pure functions (no CUDA) so tests/decode_rules.cpp can
 // check them on any machine.
 #include "env_flags.hpp"
+#include "kv_names.hpp"
 #include "image_cache_key.hpp"
 #include "gguf.hpp"
 #include "turn_chunks.hpp"
@@ -1712,14 +1713,14 @@ inline AutoKv pick_auto_kv_long(size_t headroom, size_t need_bf16, size_t need_q
     if (!small_card && banks_fit_working && context <= 262144) return AutoKv::Q8Borrow;
     return AutoKv::Q8;  // q8 with its K/V in host memory (half BF16's)
 }
-// Map CLI / TQFN_KV names (including llama.cpp / --list-kv aliases) onto Flash-Next's QSA-capable KV formats.
+// Map CLI / TQFN_KV names (including mixed aliases like q8/q4_0 and bf16/bf16) onto Flash-Next's QSA-capable KV formats.
 inline std::string resolve_fn_kv_name(const char * raw) {
     if (!raw || !*raw) return "bf16";
-    const std::string s(raw);
-    if (s == "q8" || s == "q8/q8" || s == "q8_0" || s == "q8_0/q8_0") return "qsa-q8";
-    if (s == "q8/q4" || s == "q8_0/q4_0") return "qsa-q8q4";
-    if (s == "f16" || s == "bf16") return "bf16";
-    return s;
+    const std::string_view s(raw); const size_t sl = s.find('/');
+    if (sl != std::string_view::npos && s.find('/', sl + 1) != std::string_view::npos) return std::string(s);
+    const std::string n = sl == std::string_view::npos ? tqllm::canonical_kv_side(s)
+        : tqllm::canonical_kv_side(s.substr(0, sl)) + "/" + tqllm::canonical_kv_side(s.substr(sl + 1));
+    return (n == "bf16" || n == "bf16/bf16") ? "bf16" : (n == "q8" || n == "q8/q8") ? "qsa-q8" : n == "q8/q4" ? "qsa-q8q4" : std::string(s);
 }
 
 // Expert kernel selection (ExpertFmtCaps, select_expert_path): expert_path_rules.hpp, included at the top.
