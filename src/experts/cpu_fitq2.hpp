@@ -35,7 +35,7 @@ struct Fitq2BandScratch {
     std::vector<int> uniq_toks;
     std::vector<int> tok_idx;
     std::vector<int> fused_idx, par_idx, order, par_off, par_nts;
-    std::vector<int> chunks, dn_slot_off, split_idx;
+    std::vector<int> chunks, slot_off, split_idx;  // slot_off reused across Stage 1 and Stage 3 K-slicing
     std::vector<std::pair<int, int>> tasks;
 };
 
@@ -106,8 +106,10 @@ inline void fitq2_matmul_stream(const Fitq2SlotView & w, const Fitq2ActBlock * a
 void fitq2_matmul_bands_scalar(const Fitq2SlotView & w, const Fitq2ActBlock * acts, int m,
                                int b_lo, int b_hi, float * const * y_ptrs);
 
+// Internal planner helpers (exposed for unit tests):
+
 // Choose contiguous chunk count per expert for `n_units` units across `eff_threads` cores, minimizing
-// predicted makespan with a contiguity penalty per extra split (pure planner helper).
+// predicted makespan with a contiguity penalty per extra split.
 int fitq2_pick_chunks(int n_units, int ne, int eff_threads, bool hetero = false, int max_chunks = 0) noexcept;
 
 // Choose per-expert chunk counts `out_chunks[0..ne-1]` for `n_units` units across `eff_threads` cores
@@ -115,6 +117,13 @@ int fitq2_pick_chunks(int n_units, int ne, int eff_threads, bool hetero = false,
 // `fitq2_pick_chunks` when uniform or `ne >= eff_threads`). Returns total tasks `sum(out_chunks)`.
 int fitq2_plan_prop_chunks(const int * nts, int ne, int n_units, int eff_threads,
                            int max_chunks, int * out_chunks) noexcept;
+
+// Choose per-expert K-slice counts `out_chunks[0..ne-1]` for split SwiGLU gate+up (2 matrices/expert,
+// `n_units` K-blocks) by simulating LPT scheduling across `eff_threads` cores with a partial-slot
+// reduction penalty over a bounded search budget (`max(3*th/2, 2*ne + th/2)` tasks, capped at 256).
+// Returns total matrix-slice tasks (`2 * sum(out_chunks)`), or 0 on invalid/overflowing arguments.
+int fitq2_plan_lpt_kslice(const int * nts, int ne, int n_units, int eff_threads,
+                          int max_chunks, int * out_chunks) noexcept;
 
 // Pure planner helper returning how many experts (0, eff_threads, or ne) run in the 0-barrier
 // per-expert fused wave; the remaining (ne - fused) experts go to the K-sliced / band-parallel tail.
