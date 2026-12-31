@@ -337,7 +337,6 @@ private:
     static constexpr int kRing = 256, kCmpBlock = 8192, kCmpWindow = 16384;  // window: newest positions kept exact (device mode)
     uint32_t kv_end = 0;  // end of the positions written so far (device-resident compaction)
     bool kv_cmp = false;
-    bool cmp_fits = false;  // compaction could run on this K/V, wanted or not
     int cmp_layer = -1, ring_used = 0, ring_end = 0;  // the ring is written at position % kRing; newest row before ring_end
     std::vector<int> cmp_r;  // per attention layer; the middle ones lose most to compaction and keep twice the rows
     tqllm::CompactedPrefix cmp;

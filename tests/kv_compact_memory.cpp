@@ -45,7 +45,7 @@ int main() {
     }
     bool c0 = false, c_on = false, c_never = false;
     free_after_load(path, 0, true, &c0);  // not counted: the first load of a process keeps 150 to 225 MiB for good (DGX Spark)
-    // memory that is really taken shows in every round, a change by another program does not
+    // up to three rounds: memory that is really taken shows again, a change by another program does not
     bool cache_ok = true;
     double without = 0, on = 0, never = 0;
     for (int round = 0; round < 3; ++round) {
