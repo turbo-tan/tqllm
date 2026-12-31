@@ -22,6 +22,21 @@ __global__ void __launch_bounds__(128) fitq2_act_k(Mat m, const T * __restrict__
                                     int(threadIdx.x) & 31, clamp_scale);
 }
 
+__global__ void __launch_bounds__(128) fitq2_act_grouped_k(
+    V2PtrTable metas, int cols, int groups, const float * __restrict__ in, A8Act act, int tokens) {
+    const int nb = cols >> 7;
+    const int b = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
+    if (b >= nb) return;
+    const int g = int(blockIdx.y);
+    const int tok = int(blockIdx.z);
+    const auto & h = *static_cast<const FitqSlot *>(metas.ptr[g]);
+    const uint8_t * signs = h.rot_in_log2 ? in_signs(h) : nullptr;
+    const size_t in_row = size_t(tok) * size_t(groups) + size_t(g);
+    const int act_row = g * tokens + tok;
+    v2_activate_block128<float, V2PreAct::None>(
+        in + in_row * size_t(cols), b, nb, signs, act, act_row, int(threadIdx.x) & 31, 0.f);
+}
+
 template<class T, V2PreAct PreAct = V2PreAct::None>
 void launch_v2_activate(const Mat & m, const T * in, int tokens, A8Act act, cudaStream_t s,
                         float clamp_scale = 0.0f) {
@@ -38,24 +53,14 @@ void launch_v2_activate(const Mat & m, const T * in, int tokens, A8Act act, cuda
     }
 }
 
-__global__ void __launch_bounds__(128) fitq2_epilogue_k(
-    Mat m, const float * __restrict__ accum, void * out, A8OutMode mode,
-    int tokens, int splits, int rot_out, float gain, int tok0) {
-    const int lane = int(threadIdx.x) & 31;
-    const int token = tok0 + int(blockIdx.y);
-    const int row0 = (int(blockIdx.x) * (int(blockDim.x) >> 5) + (int(threadIdx.x) >> 5)) * 128;
-    if (row0 >= m.rows) return;
-
-    const auto & h = *static_cast<const FitqSlot *>(m.meta);
-    const auto * scale = static_cast<const float *>(m.aux);
-    const size_t stride_z = size_t(tokens) * size_t(m.rows);
-    const size_t tok_base = size_t(token) * size_t(m.rows);
-    const int r0 = row0 + (lane << 2);
-
+__device__ __forceinline__ void v2_epilogue_block128(
+    const FitqSlot & h, const float * __restrict__ scale, const float * __restrict__ accum, void * out,
+    A8OutMode mode, size_t stride_z, size_t acc_base, size_t out_base, int r0, int splits, int rot_out,
+    float gain, int lane) {
     float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll 1
     for (int z = 0; z < splits; ++z) {
-        const float4 a4 = *reinterpret_cast<const float4 *>(accum + size_t(z) * stride_z + tok_base + size_t(r0));
+        const float4 a4 = *reinterpret_cast<const float4 *>(accum + size_t(z) * stride_z + acc_base + size_t(r0));
         acc.x = __fadd_rn(acc.x, a4.x);
         acc.y = __fadd_rn(acc.y, a4.y);
         acc.z = __fadd_rn(acc.z, a4.z);
@@ -65,7 +70,37 @@ __global__ void __launch_bounds__(128) fitq2_epilogue_k(
     const float4 sc = *reinterpret_cast<const float4 *>(scale + r0);
     float v[4];
     v2_finish_block128(h, acc, sc, rot_out > 1, gain, r0, lane, v);
-    v2_store_dense_out4(out, tok_base + size_t(r0), v, mode);
+    v2_store_dense_out4(out, out_base + size_t(r0), v, mode);
+}
+
+__global__ void __launch_bounds__(128) fitq2_epilogue_k(
+    Mat m, const float * __restrict__ accum, void * out, A8OutMode mode,
+    int tokens, int splits, int rot_out, float gain, int tok0) {
+    const int lane = int(threadIdx.x) & 31;
+    const int token = tok0 + int(blockIdx.y);
+    const int row0 = (int(blockIdx.x) * (int(blockDim.x) >> 5) + (int(threadIdx.x) >> 5)) * 128;
+    if (row0 >= m.rows) return;
+    const size_t tok_base = size_t(token) * size_t(m.rows);
+    v2_epilogue_block128(*static_cast<const FitqSlot *>(m.meta), static_cast<const float *>(m.aux),
+                         accum, out, mode, size_t(tokens) * size_t(m.rows), tok_base, tok_base,
+                         row0 + (lane << 2), splits, rot_out, gain, lane);
+}
+
+__global__ void __launch_bounds__(128) fitq2_epilogue_grouped_k(
+    V2PtrTable metas, V2PtrTable auxs, int rows, int groups, const float * __restrict__ accum, void * out,
+    A8OutMode mode, int tokens, int splits, int rot_out, float gain) {
+    const int lane = int(threadIdx.x) & 31;
+    const int g = int(blockIdx.y);
+    const int token = int(blockIdx.z);
+    const int row0 = (int(blockIdx.x) * (int(blockDim.x) >> 5) + (int(threadIdx.x) >> 5)) * 128;
+    if (row0 >= rows) return;
+    v2_epilogue_block128(*static_cast<const FitqSlot *>(metas.ptr[g]),
+                         static_cast<const float *>(auxs.ptr[g]),
+                         accum, out, mode,
+                         size_t(groups) * size_t(tokens) * size_t(rows),
+                         (size_t(g) * size_t(tokens) + size_t(token)) * size_t(rows),
+                         (size_t(token) * size_t(groups) + size_t(g)) * size_t(rows),
+                         row0 + (lane << 2), splits, rot_out, gain, lane);
 }
 
 template<int Code>
@@ -161,6 +196,21 @@ void v2_activate(const Mat & m, const float * x, int tokens, A8Act act, cudaStre
     launch_v2_activate<float, V2PreAct::None>(m, x, tokens, act, s);
 }
 
+void v2_activate_grouped(const V2DenseSlices & slices, int cols, const float * x, int tokens,
+                         A8Act act, cudaStream_t s) {
+    if (tokens <= 0) return;
+    if (cols <= 0 || (cols & 127) != 0 || slices.groups < 2 || slices.groups > kV2MaxGroupedSlices || tokens > 8)
+        throw std::invalid_argument("FITQ2 act_grouped: invalid cols, groups, or tokens");
+    for (int g = 0; g < slices.groups; ++g) {
+        if (!slices.meta.ptr[g]) throw std::invalid_argument("FITQ2 act_grouped: null slice meta");
+    }
+    const int nb = cols >> 7;
+    const dim3 grid(unsigned((uint64_t(nb) + 3u) / 4u), unsigned(slices.groups), unsigned(tokens));
+    v2_check_grid(grid, 128u, "fitq2_act_grouped");
+    fitq2_act_grouped_k<<<grid, 128, 0, s>>>(slices.meta, cols, slices.groups, x, act, tokens);
+    tqllm_hip::check_launch("fitq2_act_grouped");
+}
+
 void v2_activate_clamped_relu_sqr(const Mat & m, const float * x, float clamp_scale, int tokens, A8Act act, cudaStream_t s) {
     launch_v2_activate<float, V2PreAct::ClampedReluSqr>(m, x, tokens, act, s, clamp_scale);
 }
@@ -186,6 +236,27 @@ void v2_epilogue(const Mat & m, const float * accum, void * out, A8OutMode mode,
         tqllm_hip::check_launch("fitq2_epilogue");
         tok0 += ny;
     }
+}
+
+void v2_epilogue_grouped(const V2DenseSlices & slices, int rows, const float * accum, void * out,
+                         A8OutMode mode, int tokens, int splits, int rot_out, cudaStream_t s) {
+    if (tokens <= 0) return;
+    if (rows <= 0 || (rows & 127) != 0 || slices.groups < 2 || slices.groups > kV2MaxGroupedSlices ||
+        tokens > 8 || splits <= 0)
+        throw std::invalid_argument("FITQ2 epilogue_grouped: invalid rows, groups, tokens, or splits");
+    for (int g = 0; g < slices.groups; ++g) {
+        if (!slices.meta.ptr[g] || !slices.aux.ptr[g])
+            throw std::invalid_argument("FITQ2 epilogue_grouped: null slice ptr");
+    }
+    const float gain = rot_out > 1 ? kV2Gain128 : 1.f;
+    const int warps = (int64_t(tokens) * int64_t(slices.groups) * (rows >> 7) >= 328) ? 4 : 1;
+    const unsigned rows_per_cta = unsigned(warps) * 128u;
+    const dim3 grid(unsigned((uint64_t(rows) + rows_per_cta - 1u) / rows_per_cta),
+                    unsigned(slices.groups), unsigned(tokens));
+    v2_check_grid(grid, unsigned(warps * 32), "fitq2_epilogue_grouped");
+    fitq2_epilogue_grouped_k<<<grid, unsigned(warps * 32), 0, s>>>(
+        slices.meta, slices.aux, rows, slices.groups, accum, out, mode, tokens, splits, rot_out, gain);
+    tqllm_hip::check_launch("fitq2_epilogue_grouped");
 }
 
 void v2_dequantize(const Mat & m, __half * out, cudaStream_t s) {

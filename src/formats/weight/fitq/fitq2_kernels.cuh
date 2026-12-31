@@ -6,6 +6,19 @@
 
 namespace tqllm::fitq {
 
+// Compile-time indexed selector for small by-value V2PtrTable kernel arguments (act/epilogue) where
+// dynamic array indexing causes NVCC to spill the 128B table into local stack memory (STACK:0 with switch).
+__device__ __forceinline__ const void * v2_pick_ptr(const V2PtrTable & t, int g) {
+    static_assert(kV2MaxGroupedSlices == 16);
+    switch (g) {
+        case 0:  return t.ptr[0];  case 1:  return t.ptr[1];  case 2:  return t.ptr[2];  case 3:  return t.ptr[3];
+        case 4:  return t.ptr[4];  case 5:  return t.ptr[5];  case 6:  return t.ptr[6];  case 7:  return t.ptr[7];
+        case 8:  return t.ptr[8];  case 9:  return t.ptr[9];  case 10: return t.ptr[10]; case 11: return t.ptr[11];
+        case 12: return t.ptr[12]; case 13: return t.ptr[13]; case 14: return t.ptr[14]; case 15: return t.ptr[15];
+        default: return nullptr;
+    }
+}
+
 __device__ __forceinline__ void v2_apply_sign_nib(float (&v)[4], uint32_t nib) {
     if (nib & 1u) v[0] = -v[0];
     if (nib & 2u) v[1] = -v[1];

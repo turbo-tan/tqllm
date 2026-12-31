@@ -1240,6 +1240,207 @@ void test_fitq2_nemochonk_e2e() {
                  static_cast<unsigned long long>(gs.captures), static_cast<unsigned long long>(gs.replays));
 }
 
+void test_grouped_slices_a8() {
+    uint32_t seed = 31000u;
+    auto run_grouped_case = [&](uint8_t code, int groups, int rows, int cols, bool rot_out, bool mixed_rot_in,
+                                const std::vector<int> & ns, bool test_all_modes, bool test_graph) {
+        const WeightFormat * fmt = weight_format(fitq2_dense_gguf_type(code));
+        CHK(fmt != nullptr);
+        OwnedPool pool;
+        std::vector<Mat> slices;
+        slices.reserve(size_t(groups));
+        for (int g = 0; g < groups; ++g) {
+            const bool rot_in = mixed_rot_in ? ((g & 1) == 0) : true;
+            auto raw = make_v2_payload(code, rows, cols, rot_out, false, seed++, nullptr, rot_in);
+            slices.push_back(fmt->load(raw, rows, cols, pool.uploader(), nullptr));
+        }
+        CHK(fmt->grouped_slices_a8_supported(slices.data(), groups));
+        size_t prev_ws = 0;
+        for (int n = 1; n <= 10; ++n) {
+            const size_t ws = fmt->grouped_slices_a8_workspace_bytes(slices.data(), groups, n);
+            CHK(ws > 0 && ws >= prev_ws);
+            prev_ws = ws;
+        }
+
+        for (int n : ns) {
+            const auto x = make_inputs(groups * cols, n, seed++);
+            DevBuf<float> dx{x.size()};
+            dx.put(x);
+            const size_t exact_ws = fmt->grouped_slices_a8_workspace_bytes(slices.data(), groups, n);
+            DevBuf<char> dws{exact_ws + 2u};
+            ck(cudaMemset(dws.p, 0xA5, exact_ws + 2u));
+
+            const std::vector<A8OutMode> modes = test_all_modes
+                ? std::vector<A8OutMode>{A8OutMode::F32, A8OutMode::BF16, A8OutMode::BF16AsF32, A8OutMode::F16FromBf16}
+                : std::vector<A8OutMode>{A8OutMode::F32};
+            for (A8OutMode mode : modes) {
+                const size_t elem_b = a8_out_elem_bytes(mode);
+                const size_t out_b = size_t(n) * size_t(groups) * size_t(rows) * elem_b;
+                const size_t guard_b = 16u;
+                const size_t off = test_all_modes ? (guard_b + elem_b) : guard_b;
+                DevBuf<char> dy_grp{off + out_b + guard_b};
+                ck(cudaMemset(dy_grp.p, 0x5A, off + out_b + guard_b));
+                CHK(fmt->grouped_slices_project_a8(slices.data(), groups, dx.p, dy_grp.p + off, mode, n, nullptr,
+                                                   dws.p + 1));
+                ck(cudaDeviceSynchronize());
+                const auto ws_tail = dws.get(exact_ws + 2u);
+                CHK(uint8_t(ws_tail[0]) == 0xA5u && uint8_t(ws_tail[exact_ws + 1u]) == 0xA5u);
+
+                std::vector<char> ref_host(out_b);
+                DevBuf<float> dxg{size_t(n) * size_t(cols)};
+                DevBuf<char> dyg{size_t(n) * size_t(rows) * elem_b};
+                for (int g = 0; g < groups; ++g) {
+                    std::vector<float> hxg(size_t(n) * size_t(cols));
+                    for (int t = 0; t < n; ++t) {
+                        std::memcpy(hxg.data() + size_t(t) * size_t(cols),
+                                    x.data() + (size_t(t) * size_t(groups) + size_t(g)) * size_t(cols),
+                                    size_t(cols) * sizeof(float));
+                    }
+                    dxg.put(hxg);
+                    fmt->project_a8(slices[size_t(g)], dxg.p, dyg.p, mode, n, nullptr, nullptr, nullptr);
+                    ck(cudaDeviceSynchronize());
+                    std::vector<char> hyg(size_t(n) * size_t(rows) * elem_b);
+                    ck(cudaMemcpy(hyg.data(), dyg.p, hyg.size(), cudaMemcpyDeviceToHost));
+                    for (int t = 0; t < n; ++t) {
+                        std::memcpy(ref_host.data() + (size_t(t) * size_t(groups) + size_t(g)) * size_t(rows) * elem_b,
+                                    hyg.data() + size_t(t) * size_t(rows) * elem_b,
+                                    size_t(rows) * elem_b);
+                    }
+                }
+                std::vector<char> got_all(off + out_b + guard_b);
+                ck(cudaMemcpy(got_all.data(), dy_grp.p, got_all.size(), cudaMemcpyDeviceToHost));
+                CHK(std::memcmp(got_all.data() + off, ref_host.data(), out_b) == 0);
+                for (size_t i = 0; i < off; ++i) CHK(uint8_t(got_all[i]) == 0x5Au);
+                for (size_t i = off + out_b; i < got_all.size(); ++i) CHK(uint8_t(got_all[i]) == 0x5Au);
+            }
+        }
+
+        if (test_graph) {
+            const int gn = 6;
+            const size_t gn_elems = size_t(gn) * size_t(groups) * size_t(rows);
+            const size_t gn_ws = fmt->grouped_slices_a8_workspace_bytes(slices.data(), groups, gn);
+            DevBuf<char> dws_g{gn_ws + 2u};
+            const auto x1 = make_inputs(groups * cols, gn, seed++);
+            const auto x2 = make_inputs(groups * cols, gn, seed++);
+            DevBuf<float> dxg{x1.size()}, dyg_gr{gn_elems}, dyg_eg{gn_elems};
+            dxg.put(x1);
+            ck(cudaStreamSynchronize(nullptr));
+
+            CHK(fmt->grouped_slices_project_a8(slices.data(), groups, dxg.p, dyg_eg.p, A8OutMode::F32, gn, nullptr,
+                                               nullptr));
+            ck(cudaDeviceSynchronize());
+
+            cudaStream_t gs = nullptr;
+            ck(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t gx = nullptr;
+            ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
+            CHK(fmt->grouped_slices_project_a8(slices.data(), groups, dxg.p, dyg_gr.p, A8OutMode::F32, gn, gs,
+                                               dws_g.p + 1));
+            ck(cudaStreamEndCapture(gs, &gr));
+            ck(cudaGraphInstantiate(&gx, gr, 0));
+            ck(cudaGraphLaunch(gx, gs));
+            ck(cudaStreamSynchronize(gs));
+            const auto g1 = dyg_gr.get(gn_elems), e1 = dyg_eg.get(gn_elems);
+            CHK(std::memcmp(g1.data(), e1.data(), gn_elems * sizeof(float)) == 0);
+            ck(cudaMemcpyAsync(dxg.p, x2.data(), x2.size() * sizeof(float), cudaMemcpyHostToDevice, gs));
+            ck(cudaGraphLaunch(gx, gs));
+            ck(cudaStreamSynchronize(gs));
+            CHK(fmt->grouped_slices_project_a8(slices.data(), groups, dxg.p, dyg_eg.p, A8OutMode::F32, gn, gs,
+                                               dws_g.p));
+            ck(cudaStreamSynchronize(gs));
+            const auto g2 = dyg_gr.get(gn_elems), e2 = dyg_eg.get(gn_elems);
+            CHK(std::memcmp(g2.data(), e2.data(), gn_elems * sizeof(float)) == 0);
+
+            bool threw_cap = false;
+            ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
+            try {
+                (void) fmt->grouped_slices_project_a8(slices.data(), groups, dxg.p, dyg_gr.p, A8OutMode::F32, gn, gs,
+                                                      nullptr);
+            } catch (const std::runtime_error &) {
+                threw_cap = true;
+            }
+            cudaGraph_t tmp_g = nullptr;
+            (void) cudaStreamEndCapture(gs, &tmp_g);
+            if (tmp_g) (void) cudaGraphDestroy(tmp_g);
+            CHK(threw_cap);
+
+            ck(cudaGraphExecDestroy(gx));
+            ck(cudaGraphDestroy(gr));
+            ck(cudaStreamDestroy(gs));
+        }
+    };
+
+    // All 16 FITQ 2.0 dense formats on a compact grouped case.
+    for (uint8_t code : {kFitqCodePlain8, kFitqCodeFq0p5, kFitqCodeFq0p75, kFitqCodeFq1, kFitqCodeFq1p25,
+                         kFitqCodeFq1p5, kFitqCodeFq1p75, kFitqCodeFq2, kFitqCodeFq2p5, kFitqCodeFq3,
+                         kFitqCodeFq3p5, kFitqCodeFq4, kFitqCodeFq4p5, kFitqCodeFq5, kFitqCodeFq5p5, kFitqCodeFq6}) {
+        run_grouped_case(code, 2, 128, 128, true, false, {3}, false, false);
+    }
+    run_grouped_case(kFitqCodePlain8, 8, 256,  512,  true,  false, {1, 4, 6, 8}, true,  true);
+    run_grouped_case(kFitqCodePlain8, 4, 128,  256,  false, true,  {1, 6},       true,  false);
+    run_grouped_case(kFitqCodeFq6,    8, 256,  4096, true,  false, {1, 6},       false, true);
+    run_grouped_case(kFitqCodeFq6,    4, 128,  512,  false, false, {1, 4},       true,  false);
+    // fq5: non-zero negative centre shift + HIP KW=4 + splits=2 + rot_out=1 + 4-warp epilogue (6*8*8=384>=328)
+    run_grouped_case(kFitqCodeFq5,    8, 1024, 2688, false, false, {6},          false, false);
+    // fq4: non-zero positive centre shift + HIP KW=4 (nb=12>10) + splits=1 + rot_out=128
+    run_grouped_case(kFitqCodeFq4,    2, 256,  1536, true,  false, {2, 7},       false, false);
+    // max 16 groups + rows=384 (%512 != 0) at n=8 -> 4-warp epilogue + row0>=rows tail guard
+    run_grouped_case(kFitqCodePlain8, kV2MaxGroupedSlices, 384, 128, true, false, {8}, false, false);
+
+    // Negative / rejection contracts.
+    {
+        const WeightFormat * fp8 = weight_format(GGML_FITQ2_PLAIN8);
+        const WeightFormat * fq6 = weight_format(GGML_FITQ2_FQ6);
+        OwnedPool pool;
+        auto r0 = make_v2_payload(kFitqCodePlain8, 128, 128, true,  false, seed++);
+        auto r1 = make_v2_payload(kFitqCodePlain8, 128, 128, false, false, seed++);
+        auto r2 = make_v2_payload(kFitqCodePlain8, 256, 128, true,  false, seed++);
+        auto r3 = make_v2_payload(kFitqCodePlain8, 128, 256, true,  false, seed++);
+        auto r4 = make_v2_payload(kFitqCodeFq6,    128, 128, true,  false, seed++);
+        Mat m0 = fp8->load(r0, 128, 128, pool.uploader(), nullptr);
+        Mat m1 = fp8->load(r1, 128, 128, pool.uploader(), nullptr);
+        Mat m2 = fp8->load(r2, 256, 128, pool.uploader(), nullptr);
+        Mat m3 = fp8->load(r3, 128, 256, pool.uploader(), nullptr);
+        Mat m4 = fq6->load(r4, 128, 128, pool.uploader(), nullptr);
+        Mat m_bad_layout = m0; m_bad_layout.layout = (32u << 8) | 7u;
+        Mat m_bad_aux = m0; m_bad_aux.aux = static_cast<const char *>(m0.aux) + 4;
+        std::vector<Mat> ok2 = {m0, m0}, bad_rot = {m0, m1}, bad_r = {m0, m2}, bad_c = {m0, m3}, bad_t = {m0, m4};
+        std::vector<Mat> bad_lay = {m_bad_layout, m_bad_layout}, bad_aux = {m_bad_aux, m_bad_aux};
+        std::vector<Mat> too_many(kV2MaxGroupedSlices + 1, m0);
+        CHK(!fp8->grouped_slices_a8_supported(nullptr, 2));
+        CHK(!fp8->grouped_slices_a8_supported(ok2.data(), 1));
+        CHK(!fp8->grouped_slices_a8_supported(too_many.data(), kV2MaxGroupedSlices + 1));
+        CHK(!fp8->grouped_slices_a8_supported(bad_rot.data(), 2));
+        CHK(!fp8->grouped_slices_a8_supported(bad_r.data(), 2));
+        CHK(!fp8->grouped_slices_a8_supported(bad_c.data(), 2));
+        CHK(!fp8->grouped_slices_a8_supported(bad_t.data(), 2));
+        CHK(!fp8->grouped_slices_a8_supported(bad_lay.data(), 2));
+        CHK(!fp8->grouped_slices_a8_supported(bad_aux.data(), 2));
+        CHK(fp8->grouped_slices_a8_workspace_bytes(bad_lay.data(), 2, 1) == 0u);
+        CHK(fp8->grouped_slices_a8_workspace_bytes(ok2.data(), 2, 0) == 0u);
+
+        DevBuf<char> dx{256 * sizeof(float) + 8u}, dy{256 * sizeof(float) + 8u};
+        ck(cudaMemset(dy.p, 0x3C, 256 * sizeof(float) + 8u));
+        const auto * xf = reinterpret_cast<const float *>(dx.p);
+        CHK(!fp8->grouped_slices_project_a8(ok2.data(), 2, xf, dy.p, A8OutMode::F32, 0, nullptr));
+        CHK(!fp8->grouped_slices_project_a8(ok2.data(), 2, xf, dy.p, A8OutMode::F32, 9, nullptr));
+        CHK(!fp8->grouped_slices_project_a8(ok2.data(), 2, nullptr, dy.p, A8OutMode::F32, 1, nullptr));
+        CHK(!fp8->grouped_slices_project_a8(ok2.data(), 2, xf, nullptr, A8OutMode::F32, 1, nullptr));
+        CHK(!fp8->grouped_slices_project_a8(bad_rot.data(), 2, xf, dy.p, A8OutMode::F32, 1, nullptr));
+        CHK(!fp8->grouped_slices_project_a8(ok2.data(), 2, xf, dy.p, static_cast<A8OutMode>(99), 1, nullptr));
+        CHK(!fp8->grouped_slices_project_a8(ok2.data(), 2, reinterpret_cast<const float *>(dx.p + 1), dy.p,
+                                            A8OutMode::F32, 1, nullptr));
+        CHK(!fp8->grouped_slices_project_a8(ok2.data(), 2, xf, dy.p + 2, A8OutMode::F32, 1, nullptr));
+        CHK(!fp8->grouped_slices_project_a8(ok2.data(), 2, xf, dy.p + 1, A8OutMode::BF16, 1, nullptr));
+        std::vector<uint8_t> hb(256 * sizeof(float) + 8u);
+        ck(cudaMemcpy(hb.data(), dy.p, hb.size(), cudaMemcpyDeviceToHost));
+        for (uint8_t b : hb) CHK(b == 0x3Cu);
+    }
+
+    std::fprintf(stderr, "fitq2-hip: grouped_slices_project_a8 (all 16 codes, KW=2/4, centre_shift, 4-warp, graph, contracts) OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1249,6 +1450,7 @@ int main() {
     }
     test_async_alloc_interleave_and_capture();
     test_dense_all_16_codes();
+    test_grouped_slices_a8();
     test_routed_experts_mixed_codes();
     test_splits_and_half_interfaces();
     test_fitq2_nemochonk_e2e();

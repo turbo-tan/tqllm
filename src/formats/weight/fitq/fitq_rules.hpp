@@ -245,4 +245,24 @@ constexpr size_t v2_dense_workspace_bytes(int rows, int cols, int n, bool has_sh
     return own > at8 ? own : at8;
 }
 
+constexpr int kV2MaxGroupedSlices = 16;
+
+// Monotonic workspace bytes for grouped_slices_project_a8() over 1..tokens (decode/verify tile=8, tokens <= 8).
+constexpr size_t v2_grouped_slices_workspace_bytes(int rows, int cols, int groups, int tokens,
+                                                   uint32_t layout = (7u << 8), bool plain8 = false) {
+    const uint32_t rot_out = layout >> 8;
+    if (rows <= 0 || (rows % 128) != 0 || cols <= 0 || (cols % 128) != 0 ||
+        groups < 2 || groups > kV2MaxGroupedSlices || tokens <= 0 || (rot_out != 0u && rot_out != 7u))
+        return 0;
+    const int cap = tokens < 8 ? tokens : 8;
+    const auto p = plan_v2_dense_mma(rows, cols, cap, plain8);
+    const size_t total_toks = size_t(groups) * size_t(cap);
+    const size_t act_b = fitq2_act_buf_bytes(cols, int(total_toks));
+    const size_t acc_b = v2_plan_uses_fused(p, layout)
+        ? 0
+        : fitq_align16(total_toks * size_t(rows) * size_t(p.splits) * sizeof(float));
+    const size_t body = act_b + acc_b;
+    return body ? 16u + body : 0;
+}
+
 } // namespace tqllm::fitq

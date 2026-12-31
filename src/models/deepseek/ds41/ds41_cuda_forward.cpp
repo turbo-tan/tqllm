@@ -772,12 +772,21 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
         }
     } else {
         bool fused_slices = false;
-        if (!any_a8_oa && !att_is_half_fp8 && n > 1 && all_quant_oa && n <= oa_max_mv &&
-            size_t(n) * size_t(heads) * size_t(D) <= input_half_elems &&
-            w.oa.groups[0].fmt->grouped_slices_matvec_f32_supported(w.oa.groups.data(), groups)) {
-            if (reference_quant) ds41_fp8_round_to_half(att, input_half, n * groups, width, s());
-            else common::f32_to_half(att, input_half, n * heads * D, s());
-            fused_slices = w.oa.groups[0].fmt->grouped_slices_matvec_f32(w.oa.groups.data(), groups, input_half, mid, n, s());
+        if (all_quant_oa && n > 0 && n <= oa_max_mv) {
+            if (const WeightFormat *fmt = oa_grouped_a8_fmt(w, n)) {
+                if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
+                const size_t need = fmt->grouped_slices_a8_workspace_bytes(w.oa.groups.data(), groups, n);
+                void *ws = a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need, s());
+                fused_slices = fmt->grouped_slices_project_a8(w.oa.groups.data(), groups, att, mid,
+                                                              A8OutMode::F32, n, s(), ws);
+                if (!fused_slices)
+                    throw std::logic_error("deepseek41: grouped A8 attention output projection unexpectedly unsupported");
+            } else if (!any_a8_oa && n > 1 && size_t(n) * size_t(heads) * size_t(D) <= input_half_elems &&
+                       w.oa.groups[0].fmt->grouped_slices_matvec_f32_supported(w.oa.groups.data(), groups)) {
+                if (reference_quant) ds41_fp8_round_to_half(att, input_half, n * groups, width, s());
+                else common::f32_to_half(att, input_half, n * heads * D, s());
+                fused_slices = w.oa.groups[0].fmt->grouped_slices_matvec_f32(w.oa.groups.data(), groups, input_half, mid, n, s());
+            }
         }
         if (!fused_slices) {
             if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
@@ -1626,6 +1635,30 @@ void Ds41Cuda::verify_shared_expert(const Ds41Layer &w, int layer, int n, const 
     }
 }
 
+bool Ds41Cuda::can_graph_oa(const Ds41Layer &w, int n, const int *group_map) const {
+    auto mv_ok = [this, n](const Mat &m) {
+        if (!m.fmt) return true;
+        if (m.fmt->has_a8()) return a8_dense_ws_fits(m, n, a8_dense_ws, a8_dense_ws_bytes);
+        return n <= m.fmt->max_matvec_cols();
+    };
+    if (cfg.o_groups == 1) return mv_ok(w.oa.mat);
+    if (const WeightFormat *fmt = oa_grouped_a8_fmt(w, n)) {
+        return a8_ws_fits(a8_dense_ws, a8_dense_ws_bytes,
+                          fmt->grouped_slices_a8_workspace_bytes(w.oa.groups.data(), cfg.o_groups, n));
+    }
+    const bool grouped_ok = group_map && w.oa.mat.fmt &&
+                            w.oa.mat.cols == cfg.n_heads * cfg.head_dim / cfg.o_groups &&
+                            (n == 1 || n <= w.oa.mat.fmt->max_matvec_cols()) &&
+                            size_t(n) * size_t(cfg.n_heads) * size_t(cfg.head_dim) <= input_half_elems &&
+                            w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, cfg.o_groups, cfg.o_lora_rank,
+                                                                       input_half, o_mid, group_map);
+    if (!grouped_ok) {
+        for (int g = 0; g < cfg.o_groups; ++g)
+            if (!mv_ok(w.oa.groups[size_t(g)])) return false;
+    }
+    return true;
+}
+
 bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) const {
     if (decode_graphs_disabled() || !compact_ckv || !reference_quant || w.float_experts[0].p ||
         prof.on || route_trace.on || !has_bf16() || !bank || !d_pos || !pinned_pos)
@@ -1657,18 +1690,7 @@ bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) co
         return false;
     if (!mv_ok(w.qa.mat) || !mv_ok(w.qb.mat) || !mv_ok(w.kv.mat) || !mv_ok(w.ob.mat) || !mv_ok(w.router.mat))
         return false;
-    if (cfg.o_groups == 1 && !mv_ok(w.oa.mat)) return false;
-    if (cfg.o_groups > 1) {
-        const bool grouped_ok = o_group_ids && w.oa.mat.fmt &&
-                                w.oa.mat.cols == cfg.n_heads * cfg.head_dim / cfg.o_groups &&
-                                size_t(cfg.n_heads) * size_t(cfg.head_dim) <= input_half_elems &&
-                                w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, cfg.o_groups, cfg.o_lora_rank,
-                                                                           input_half, o_mid, o_group_ids);
-        if (!grouped_ok) {
-            for (int g = 0; g < cfg.o_groups; ++g)
-                if (!mv_ok(w.oa.groups[size_t(g)])) return false;
-        }
-    }
+    if (!can_graph_oa(w, 1, o_group_ids)) return false;
     if (cfg.is_kv_source(layer)) {
         if (!mv_ok(w.compressor.mat) || !mv_ok(w.ik.mat)) return false;
         if (cfg.compress_ratios[layer] == 2 && !mv_ok(w.compressor_gate.mat)) return false;
@@ -1715,19 +1737,7 @@ bool Ds41Cuda::can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, in
         return false;
     if (!mv_ok(w.qa.mat) || !mv_ok(w.qb.mat) || !mv_ok(w.kv.mat) || !mv_ok(w.ob.mat) || !mv_ok(w.router.mat))
         return false;
-    if (cfg.o_groups == 1 && !mv_ok(w.oa.mat)) return false;
-    if (cfg.o_groups > 1) {
-        const bool grouped_ok = o_group_dmaps[size_t(n)] && w.oa.mat.fmt &&
-                                w.oa.mat.cols == cfg.n_heads * cfg.head_dim / cfg.o_groups &&
-                                n <= w.oa.mat.fmt->max_matvec_cols() &&
-                                size_t(n) * size_t(cfg.n_heads) * size_t(cfg.head_dim) <= input_half_elems &&
-                                w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, cfg.o_groups, cfg.o_lora_rank,
-                                                                           input_half, o_mid, o_group_dmaps[size_t(n)]);
-        if (!grouped_ok) {
-            for (int g = 0; g < cfg.o_groups; ++g)
-                if (!mv_ok(w.oa.groups[size_t(g)])) return false;
-        }
-    }
+    if (!can_graph_oa(w, n, o_group_dmaps[size_t(n)])) return false;
     if (cfg.is_kv_source(layer)) {
         const int ratio = cfg.compress_ratios[layer];
         if (ratio != 1 && ratio != 2) return false;

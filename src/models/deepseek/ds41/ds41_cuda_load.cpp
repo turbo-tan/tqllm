@@ -1635,6 +1635,9 @@ void Ds41Cuda::allocate_state() {
                             &w.shared_gate.mat, &w.shared_up.mat, &w.shared_down.mat})
             consider_dense(*m);
         for (const Mat &gm : w.oa.groups) consider_dense(gm);
+        if (const WeightFormat *fmt = oa_grouped_a8_fmt(w))
+            a8_dense_ws_bytes = std::max(
+                a8_dense_ws_bytes, fmt->grouped_slices_a8_workspace_bytes(w.oa.groups.data(), cfg.o_groups, dense_a8_n));
     }
     if (cfg.n_experts > 0 && cfg.hidden >= 1024 && cfg.ff_exp >= 1024)
         dequant = std::max(dequant, size_t(cfg.hidden) * size_t(cfg.ff_exp));

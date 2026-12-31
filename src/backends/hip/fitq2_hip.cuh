@@ -582,7 +582,8 @@ __device__ __forceinline__ void v2_dense_epilogue(
 // Bit-identical across tokens 1..8 (KW depends only on cols and splits, never on tokens).
 template<int Code, int MaxTok, int KW>
 __global__ void __launch_bounds__(128) fitq2_decode_k(
-    Mat m, A8Act act, int tokens, float * __restrict__ accum, void * __restrict__ out, A8OutMode mode) {
+    V2DenseSlices slices, int rows, int cols, A8Act act, int tokens,
+    float * __restrict__ accum, void * __restrict__ out, A8OutMode mode) {
     static_assert(KW == 2 || KW == 4, "fitq2_decode_k: KW must be 2 or 4");
     constexpr int RT = 4 / KW;
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
@@ -591,12 +592,15 @@ __global__ void __launch_bounds__(128) fitq2_decode_k(
     const uint32_t kp = wid % uint32_t(KW);
     const uint32_t g = lane >> 2, t = lane & 3u;
 
+    const int groups = slices.groups;
+    const int grp = (groups > 1) ? int(blockIdx.y) : 0;
     const uint32_t row_tile = blockIdx.x * uint32_t(RT) + rt_local;
     const int row0 = int(row_tile << 4);
-    const int token0 = int(blockIdx.y * 8u);
+    const int token0 = (groups > 1) ? 0 : int(blockIdx.y * 8u);
     const int n_tok = min(8, tokens - token0);
-    const int nb = m.cols >> 7;
-    const int words = m.cols >> 2;
+    const int act_base = (groups > 1) ? (grp * tokens) : token0;
+    const int nb = cols >> 7;
+    const int words = cols >> 2;
     const bool fused = (accum == nullptr);
     const int splits = fused ? 1 : int(gridDim.z);
     const int split = fused ? 0 : int(blockIdx.z);
@@ -609,10 +613,10 @@ __global__ void __launch_bounds__(128) fitq2_decode_k(
     constexpr bool kXor = fitq_v2_gpu_xor_sign(uint8_t(Code));
     constexpr uint8_t kBias = fitq_v2_gpu_bias(uint8_t(Code));
 
-    const uint32_t nt = uint32_t(m.rows) >> 4;
+    const uint32_t nt = uint32_t(rows) >> 4;
     const size_t k_tile_stride = size_t(nt) * tw;
-    const uint32_t * w_base = static_cast<const uint32_t *>(m.p);
-    const auto * x_base = reinterpret_cast<const uint32_t *>(act.q) + size_t(token0) * size_t(words) + t;
+    const uint32_t * w_base = static_cast<const uint32_t *>(slices.p.ptr[grp]);
+    const auto * x_base = reinterpret_cast<const uint32_t *>(act.q) + size_t(act_base) * size_t(words) + t;
     const WarpTileDecoder<Code> dec(lane);
 
     float acc_lo[MaxTok] = {}, acc_hi[MaxTok] = {};
@@ -647,7 +651,7 @@ __global__ void __launch_bounds__(128) fitq2_decode_k(
                 d_hi[c] += tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, d_hi[c], 1);
                 d_hi[c] += tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, d_hi[c], 2);
                 if (t == 0u) {
-                    const size_t idx = size_t(token0 + c) * size_t(nb) + size_t(b);
+                    const size_t idx = size_t(act_base + c) * size_t(nb) + size_t(b);
                     v2_fold_block128_pair<kHasCentre>(acc_lo[c], acc_hi[c], d_lo[c], d_hi[c], kCentreShift,
                                                      __ldg(act.amax + idx), kHasCentre ? __ldg(act.sum + idx) : 0);
                 }
@@ -675,10 +679,10 @@ __global__ void __launch_bounds__(128) fitq2_decode_k(
         float sc = 0.f;
         float * dst = nullptr;
         if (fused) {
-            const auto & h = *static_cast<const FitqSlot *>(m.meta);
-            sc = __fmul_rn(h.unit, __ldg(static_cast<const float *>(m.aux) + r));
+            const auto & h = *static_cast<const FitqSlot *>(slices.meta.ptr[grp]);
+            sc = __fmul_rn(h.unit, __ldg(static_cast<const float *>(slices.aux.ptr[grp]) + r));
         } else {
-            dst = accum + size_t(split) * size_t(tokens) * size_t(m.rows);
+            dst = accum + (size_t(split) * size_t(groups) + size_t(grp)) * size_t(tokens) * size_t(rows);
         }
 #pragma unroll
         for (int tid = local_tid; tid < MaxTok * 16; tid += KW * 32) {
@@ -689,9 +693,10 @@ __global__ void __launch_bounds__(128) fitq2_decode_k(
                     sum = __fadd_rn(__fadd_rn(sum, red[rt_local][2][c][lr]), red[rt_local][3][c][lr]);
                 }
                 if (fused) {
-                    store_out(out, size_t(token0 + c) * size_t(m.rows) + size_t(r), __fmul_rn(sum, sc), mode);
+                    store_out(out, (size_t(token0 + c) * size_t(groups) + size_t(grp)) * size_t(rows) + size_t(r),
+                              __fmul_rn(sum, sc), mode);
                 } else {
-                    dst[size_t(token0 + c) * size_t(m.rows) + size_t(r)] = sum;
+                    dst[size_t(token0 + c) * size_t(rows) + size_t(r)] = sum;
                 }
             }
         }
@@ -721,41 +726,46 @@ static_assert(v2_decode_use_kw2(1280, 1) && !v2_decode_use_kw2(1408, 1));
 static_assert(v2_decode_use_kw2(2560, 2) && !v2_decode_use_kw2(2688, 2));
 
 template<int Code, int KW>
-void launch_v2_decode_code(const Mat & m, A8Act act, int tokens, unsigned gy, int splits, float * accum,
-                           void * out, A8OutMode mode, cudaStream_t s) {
+void launch_v2_decode_code(const V2DenseSlices & slices, int rows, int cols, A8Act act, int tokens,
+                           unsigned gy, int splits, float * accum, void * out, A8OutMode mode, cudaStream_t s) {
     constexpr uint64_t kRt = uint64_t(4 / KW);
-    const dim3 grid(unsigned((uint64_t(m.rows) >> 4) / kRt), gy, unsigned(splits));
+    const dim3 grid(unsigned((uint64_t(rows) >> 4) / kRt), gy, unsigned(splits));
     v2_check_grid(grid, 128u, "FITQ2 decode");
     if (tokens == 1) {
-        fitq2_decode_k<Code, 1, KW><<<grid, 128, 0, s>>>(m, act, tokens, accum, out, mode);
+        fitq2_decode_k<Code, 1, KW><<<grid, 128, 0, s>>>(slices, rows, cols, act, tokens, accum, out, mode);
     } else if (tokens <= 4) {
-        fitq2_decode_k<Code, 4, KW><<<grid, 128, 0, s>>>(m, act, tokens, accum, out, mode);
+        fitq2_decode_k<Code, 4, KW><<<grid, 128, 0, s>>>(slices, rows, cols, act, tokens, accum, out, mode);
     } else {
-        fitq2_decode_k<Code, 8, KW><<<grid, 128, 0, s>>>(m, act, tokens, accum, out, mode);
+        fitq2_decode_k<Code, 8, KW><<<grid, 128, 0, s>>>(slices, rows, cols, act, tokens, accum, out, mode);
     }
 }
 
 template<int Code>
 void launch_v2_dense_hip(const Mat & m, A8Act act, int tokens, int tile, int splits, float * accum,
-                         void * out, A8OutMode mode, cudaStream_t s) {
+                         void * out, A8OutMode mode, cudaStream_t s,
+                         const V2DenseSlices * slices = nullptr) {
     if (tokens <= 0) return;
     if (m.rows <= 0 || (m.rows & 127) != 0 || m.cols <= 0 || (m.cols & 127) != 0)
         throw std::invalid_argument("FITQ2 hip: rows and cols must be positive multiples of 128");
     if (splits <= 0) throw std::invalid_argument("FITQ2 hip: splits must be positive");
     require_v2_s8("FITQ2 hip");
     if (tile == 8) {
-        const unsigned gy = unsigned((uint64_t(tokens) + 7u) / 8u);
         const bool fused = (splits == 1 && (m.layout >> 8) == 0u && !accum);
+        const V2DenseSlices tbl = v2_resolve_dense_slices(m, slices, tile, tokens, fused, "FITQ2 decode");
+        const unsigned gy = (tbl.groups > 1) ? unsigned(tbl.groups) : unsigned((uint64_t(tokens) + 7u) / 8u);
         void * launch_out = nullptr;
         if (fused) {
-            if (!out || !m.meta || !m.aux) throw std::invalid_argument("FITQ2 decode: fused out/meta/aux must be non-null");
+            if (!out) throw std::invalid_argument("FITQ2 decode: fused out must be non-null");
             launch_out = out;
         } else {
             if (!accum) throw std::invalid_argument("FITQ2 decode: accum must be non-null");
         }
-        if (v2_decode_use_kw2(m.cols, splits)) launch_v2_decode_code<Code, 2>(m, act, tokens, gy, splits, accum, launch_out, mode, s);
-        else                                   launch_v2_decode_code<Code, 4>(m, act, tokens, gy, splits, accum, launch_out, mode, s);
+        if (v2_decode_use_kw2(m.cols, splits))
+            launch_v2_decode_code<Code, 2>(tbl, m.rows, m.cols, act, tokens, gy, splits, accum, launch_out, mode, s);
+        else
+            launch_v2_decode_code<Code, 4>(tbl, m.rows, m.cols, act, tokens, gy, splits, accum, launch_out, mode, s);
     } else if (tile == 32 && splits == 1) {
+        if (slices) throw std::invalid_argument("FITQ2 prefill: grouped slices require tile=8");
         // plan_v2_dense_mma() uses tile == 32 as the shared prefill-mode sentinel; HIP tiles 64 columns via WMMA.
         if (!out || !m.meta || !m.aux) throw std::invalid_argument("FITQ2 prefill: out/meta/aux must be non-null");
         const dim3 grid(unsigned((uint64_t(tokens) + uint64_t(kV2PrefillCols - 1)) / uint64_t(kV2PrefillCols)),

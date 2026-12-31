@@ -20,18 +20,22 @@ __device__ __forceinline__ uint4 v2_load_u4(const void * base, size_t byte_off, 
 // Bit-identical across tokens 1..8.
 template<int MaxTok>
 __global__ void __launch_bounds__(128) fitq2_p8_gemv_k(
-    Mat m, A8Act act, int tokens, float * __restrict__ accum, void * __restrict__ out, A8OutMode mode) {
+    V2DenseSlices slices, int rows, int cols, A8Act act, int tokens,
+    float * __restrict__ accum, void * __restrict__ out, A8OutMode mode) {
     const int warp = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
     const int row = int(blockIdx.x) * 4 + warp;
-    if (row >= m.rows) return;
+    if (row >= rows) return;
 
-    const int token0 = int(blockIdx.y) * 8;
+    const int groups = slices.groups;
+    const int grp = (groups > 1) ? int(blockIdx.y) : 0;
+    const int token0 = (groups > 1) ? 0 : int(blockIdx.y) * 8;
     const int n_tok = min(8, tokens - token0);
-    const int nb = m.cols >> 7;
+    const int act_base = (groups > 1) ? (grp * tokens) : token0;
+    const int nb = cols >> 7;
     const int blk_in_iter = lane >> 3;
     const int vec_in_blk = lane & 7;
-    const auto * w_row = static_cast<const char *>(m.p) + size_t(row) * size_t(m.cols);
+    const auto * w_row = static_cast<const char *>(slices.p.ptr[grp]) + size_t(row) * size_t(cols);
     const bool w_vec16 = (reinterpret_cast<uintptr_t>(w_row) & 15u) == 0u;
     const bool x_vec16 = (reinterpret_cast<uintptr_t>(act.q) & 15u) == 0u;
 
@@ -50,7 +54,7 @@ __global__ void __launch_bounds__(128) fitq2_p8_gemv_k(
 #pragma unroll
             for (int c = 0; c < MaxTok; ++c) {
                 if (MaxTok == 1 || c < n_tok) {
-                    const uint4 xv = v2_load_u4(act.q, size_t(token0 + c) * size_t(m.cols) + off, x_vec16);
+                    const uint4 xv = v2_load_u4(act.q, size_t(act_base + c) * size_t(cols) + off, x_vec16);
                     int s = tqllm_hip::dp4a_s8(int(w0), int(xv.x), 0);
                     s = tqllm_hip::dp4a_s8(int(w1), int(xv.y), s);
                     s = tqllm_hip::dp4a_s8(int(w2), int(xv.z), s);
@@ -65,7 +69,7 @@ __global__ void __launch_bounds__(128) fitq2_p8_gemv_k(
                 d[c] += tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, d[c], 2);
                 d[c] += tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, d[c], 4);
                 if (blk_ok && vec_in_blk == 0) {
-                    const float step = __ldg(act.amax + size_t(token0 + c) * size_t(nb) + size_t(blk));
+                    const float step = __ldg(act.amax + size_t(act_base + c) * size_t(nb) + size_t(blk));
                     acc[c] = __fadd_rn(acc[c], __fmul_rn(float(d[c]), step));
                 }
             }
@@ -82,29 +86,36 @@ __global__ void __launch_bounds__(128) fitq2_p8_gemv_k(
 
     if (lane == 0) {
         if (!accum) {
-            const auto & h = *static_cast<const FitqSlot *>(m.meta);
-            const float scale = __fmul_rn(h.unit, __ldg(static_cast<const float *>(m.aux) + row));
+            const auto & h = *static_cast<const FitqSlot *>(slices.meta.ptr[grp]);
+            const float scale = __fmul_rn(h.unit, __ldg(static_cast<const float *>(slices.aux.ptr[grp]) + row));
 #pragma unroll
             for (int c = 0; c < MaxTok; ++c) {
                 if (MaxTok == 1 || c < n_tok) {
-                    store_out(out, size_t(token0 + c) * size_t(m.rows) + size_t(row), __fmul_rn(acc[c], scale), mode);
+                    store_out(out, (size_t(token0 + c) * size_t(groups) + size_t(grp)) * size_t(rows) + size_t(row),
+                              __fmul_rn(acc[c], scale), mode);
                 }
             }
         } else {
+            auto * dst = accum + size_t(grp) * size_t(tokens) * size_t(rows);
 #pragma unroll
             for (int c = 0; c < MaxTok; ++c) {
-                if (MaxTok == 1 || c < n_tok) accum[size_t(token0 + c) * size_t(m.rows) + size_t(row)] = acc[c];
+                if (MaxTok == 1 || c < n_tok) dst[size_t(token0 + c) * size_t(rows) + size_t(row)] = acc[c];
             }
         }
     }
 }
 
-void launch_v2_p8_gemv(const Mat & m, A8Act act, int tokens, float * accum, void * out, A8OutMode mode, cudaStream_t s) {
-    const dim3 grid(unsigned((uint64_t(m.rows) + 3u) / 4u), unsigned((uint64_t(tokens) + 7u) / 8u), 1u);
+void launch_v2_p8_gemv(const V2DenseSlices & slices, int rows, int cols, A8Act act, int tokens,
+                       float * accum, void * out, A8OutMode mode, cudaStream_t s) {
+    const unsigned gy = (slices.groups > 1) ? unsigned(slices.groups) : unsigned((uint64_t(tokens) + 7u) / 8u);
+    const dim3 grid(unsigned((uint64_t(rows) + 3u) / 4u), gy, 1u);
     v2_check_grid(grid, 128u, "FITQ2 plain8");
-    if (tokens == 1) fitq2_p8_gemv_k<1><<<grid, 128, 0, s>>>(m, act, tokens, accum, out, mode);
-    else if (tokens <= 4) fitq2_p8_gemv_k<4><<<grid, 128, 0, s>>>(m, act, tokens, accum, out, mode);
-    else fitq2_p8_gemv_k<8><<<grid, 128, 0, s>>>(m, act, tokens, accum, out, mode);
+    if (tokens == 1)
+        fitq2_p8_gemv_k<1><<<grid, 128, 0, s>>>(slices, rows, cols, act, tokens, accum, out, mode);
+    else if (tokens <= 4)
+        fitq2_p8_gemv_k<4><<<grid, 128, 0, s>>>(slices, rows, cols, act, tokens, accum, out, mode);
+    else
+        fitq2_p8_gemv_k<8><<<grid, 128, 0, s>>>(slices, rows, cols, act, tokens, accum, out, mode);
 }
 
 // Fused prefill Block-128 plain8 WMMA INT8 + epilogue kernel (64 tokens x 128 output rows).
@@ -154,21 +165,25 @@ __global__ void __launch_bounds__(256) fitq2_p8_prefill64_fused_k(
 }  // namespace
 
 void v2_mma_plain8(const Mat & m, A8Act act, int tokens, int tile, int splits, float * accum,
-                   void * out, A8OutMode mode, cudaStream_t s) {
+                   void * out, A8OutMode mode, cudaStream_t s,
+                   const V2DenseSlices * slices) {
     if (tokens <= 0) return;
     if (m.rows <= 0 || (m.rows & 127) != 0 || m.cols <= 0 || (m.cols & 127) != 0)
         throw std::invalid_argument("FITQ2 plain8: rows and cols must be positive multiples of 128");
     if (splits != 1) throw std::invalid_argument("FITQ2 plain8: splits must be 1");
     require_v2_s8("FITQ2 plain8");
     if (tile == 8) {
-        if ((m.layout >> 8) == 0u && !accum) {
-            if (!out || !m.meta || !m.aux) throw std::invalid_argument("FITQ2 plain8: fused out/meta/aux must be non-null");
-            launch_v2_p8_gemv(m, act, tokens, nullptr, out, mode, s);
+        const bool fused = ((m.layout >> 8) == 0u && !accum);
+        const V2DenseSlices tbl = v2_resolve_dense_slices(m, slices, tile, tokens, fused, "FITQ2 plain8");
+        if (fused) {
+            if (!out) throw std::invalid_argument("FITQ2 plain8: fused out must be non-null");
+            launch_v2_p8_gemv(tbl, m.rows, m.cols, act, tokens, nullptr, out, mode, s);
         } else {
             if (!accum) throw std::invalid_argument("FITQ2 plain8: accum must be non-null");
-            launch_v2_p8_gemv(m, act, tokens, accum, nullptr, mode, s);
+            launch_v2_p8_gemv(tbl, m.rows, m.cols, act, tokens, accum, nullptr, mode, s);
         }
     } else if (tile == 32) {
+        if (slices) throw std::invalid_argument("FITQ2 plain8: grouped slices require tile=8");
         // plan_v2_dense_mma() uses tile == 32 as the shared prefill-mode sentinel; HIP tiles 64 columns via WMMA.
         if (!out || !m.meta || !m.aux) throw std::invalid_argument("FITQ2 plain8: out/meta/aux must be non-null");
         const dim3 grid(unsigned((uint64_t(tokens) + uint64_t(kV2PrefillCols - 1)) / uint64_t(kV2PrefillCols)),

@@ -177,6 +177,19 @@ struct WeightFormat {
                                              float /*clamp_scale*/, cudaStream_t, void * /*workspace*/ = nullptr) const {
         return false;
     }
+    // Grouped A8 dense projection over `groups` separate same-shape slice matrices (`slices[0..groups-1]`):
+    // input x[tokens][groups * cols], output y[tokens][groups * rows], bitwise identical to per-slice project_a8().
+    // Monotonic workspace upper bound over 1..tokens; passing workspace != nullptr of at least that size performs zero
+    // allocations (required inside CUDA graph capture). Returns false without launching when unsupported.
+    virtual bool grouped_slices_a8_supported(const Mat * /*slices*/, int /*groups*/) const { return false; }
+    virtual size_t grouped_slices_a8_workspace_bytes(const Mat * /*slices*/, int /*groups*/, int /*tokens*/) const {
+        return 0;
+    }
+    virtual bool grouped_slices_project_a8(const Mat * /*slices*/, int /*groups*/, const float * /*x*/,
+                                           void * /*y*/, A8OutMode, int /*tokens*/, cudaStream_t,
+                                           void * /*workspace*/ = nullptr) const {
+        return false;
+    }
     // Extract a subset of rows (in caller order) from a host payload before load() (e.g. a draft-vocabulary sub-head).
     virtual std::vector<char> slice_host_rows(const char * /*raw*/, size_t /*bytes*/, const uint32_t * /*ids*/, size_t /*count*/) const;
     // Output rows ldy apart (y [n][ldy], first m.rows written); false: not supported (callers copy instead).

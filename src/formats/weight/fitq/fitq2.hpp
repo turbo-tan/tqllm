@@ -52,45 +52,94 @@ inline A8Act slice_v2_act(const A8Act & a, int cols, int off) {
     };
 }
 
+struct V2PtrTable {
+    const void * ptr[kV2MaxGroupedSlices] = {};
+};
+
+struct V2DenseSlices {
+    V2PtrTable p{};
+    V2PtrTable aux{};
+    V2PtrTable meta{};
+    int groups = 1;
+};
+
+inline V2DenseSlices make_v2_dense_slices(const Mat * slices, int groups) noexcept {
+    V2DenseSlices s{};
+    const int n = std::clamp(groups, 0, kV2MaxGroupedSlices);
+    s.groups = n;
+    for (int g = 0; g < n; ++g) {
+        s.p.ptr[g] = slices[g].p;
+        s.aux.ptr[g] = slices[g].aux;
+        s.meta.ptr[g] = slices[g].meta;
+    }
+    return s;
+}
+
+inline V2DenseSlices make_v2_single_slice(const Mat & m) noexcept {
+    return make_v2_dense_slices(&m, 1);
+}
+
+inline V2DenseSlices v2_resolve_dense_slices(const Mat & m, const V2DenseSlices * slices,
+                                             int tile, int tokens, bool fused, const char * tag) {
+    if (slices) {
+        if (slices->groups < 2 || slices->groups > kV2MaxGroupedSlices)
+            throw std::invalid_argument(std::string(tag) + ": invalid grouped slice count");
+        if (tile != 8 || tokens > 8)
+            throw std::invalid_argument(std::string(tag) + ": grouped slices require tile=8 and tokens <= 8");
+        for (int g = 0; g < slices->groups; ++g) {
+            if (!slices->p.ptr[g] || (fused && (!slices->meta.ptr[g] || !slices->aux.ptr[g])))
+                throw std::invalid_argument(std::string(tag) + ": null slice pointer");
+        }
+        return *slices;
+    }
+    if (!m.p || (fused && (!m.meta || !m.aux)))
+        throw std::invalid_argument(std::string(tag) + ": null matrix pointer");
+    return make_v2_single_slice(m);
+}
+
 using V2Mma = void (*)(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                       void * out, A8OutMode mode, cudaStream_t);
+                       void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices);
 void v2_mma_plain8(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                   void * out, A8OutMode mode, cudaStream_t);
+                   void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq0p5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                  void * out, A8OutMode mode, cudaStream_t);
+                  void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq0p75(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                   void * out, A8OutMode mode, cudaStream_t);
+                   void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq1(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                void * out, A8OutMode mode, cudaStream_t);
+                void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq1p25(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                   void * out, A8OutMode mode, cudaStream_t);
+                   void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq1p5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                  void * out, A8OutMode mode, cudaStream_t);
+                  void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq1p75(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                   void * out, A8OutMode mode, cudaStream_t);
+                   void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq2(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                void * out, A8OutMode mode, cudaStream_t);
+                void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq2p5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                  void * out, A8OutMode mode, cudaStream_t);
+                  void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq3(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                void * out, A8OutMode mode, cudaStream_t);
+                void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq3p5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                  void * out, A8OutMode mode, cudaStream_t);
+                  void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq4(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                void * out, A8OutMode mode, cudaStream_t);
+                void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq4p5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                  void * out, A8OutMode mode, cudaStream_t);
+                  void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                void * out, A8OutMode mode, cudaStream_t);
+                void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq5p5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                  void * out, A8OutMode mode, cudaStream_t);
+                  void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 void v2_mma_fq6(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
-                void * out, A8OutMode mode, cudaStream_t);
+                void * out, A8OutMode mode, cudaStream_t, const V2DenseSlices * slices = nullptr);
 
 void v2_activate(const Mat &, const float * x, int tokens, A8Act act, cudaStream_t);
+// Grouped activation/epilogue contracts require tokens <= 8 (decode/verify tile=8).
+void v2_activate_grouped(const V2DenseSlices &, int cols, const float * x, int tokens, A8Act act, cudaStream_t);
 void v2_activate_clamped_relu_sqr(const Mat &, const float * x, float clamp_scale, int tokens, A8Act act, cudaStream_t);
 void v2_activate_h(const Mat &, const __half * x, int tokens, A8Act act, cudaStream_t);
 void v2_epilogue(const Mat &, const float * accum, void * out, A8OutMode mode, int tokens, int splits, cudaStream_t);
+void v2_epilogue_grouped(const V2DenseSlices &, int rows, const float * accum, void * out,
+                         A8OutMode mode, int tokens, int splits, int rot_out, cudaStream_t);
 void v2_dequantize(const Mat &, __half * out, cudaStream_t);
 
 size_t v2_expert_extra_bytes(int rows, int cols, const A8ExpertRoutes & routes, bool paired);
