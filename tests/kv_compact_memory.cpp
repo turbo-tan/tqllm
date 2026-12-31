@@ -53,12 +53,12 @@ int main() {
         on = free_after_load(path, 4, true, &c_on);
         never = free_after_load(path, 4, false, &c_never);
         std::printf("free card memory after the load: %.0f MiB without --kv-compact, %.0f with it, %.0f where it never runs\n", without, on, never);
-        cache_ok = cache_ok && c_on && c_never;
+        cache_ok = cache_ok && c0 && c_on && c_never;
         if (without - on > 256 && without - never < 64) break;
     }
     expect(without - on > 256, "compaction takes memory where it runs");
     expect(without - never < 64, "and none where it never runs");
-    expect(cache_ok, "the prompt cache stays on by default in both");
+    expect(cache_ok, "the prompt cache is on by default in all three");
     std::printf("kv_compact_memory: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }
