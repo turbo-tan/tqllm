@@ -46,7 +46,9 @@ int main() {
     for (const char * arch : supported) {
         check(hip_is_wave32_rdna_arch(arch), arch);
         const DeviceCaps c = hip_device_caps_of(arch, 64, 32);
-        check(c.cc == 0 && c.sm_count == 64 && !c.mma_m16n8 && !c.ldmatrix && c.dp4a && c.bf16, arch);
+        check(c.cc == 0 && c.sm_count == 64 && !c.mma_m16n8 && !c.ldmatrix && c.dp4a && c.bf16 &&
+                  !c.graph_side_branches,
+              arch);
     }
 
     const char * refused[] = {
@@ -56,16 +58,20 @@ int main() {
     for (const char * arch : refused) {
         check(!hip_is_wave32_rdna_arch(arch), arch);
         const DeviceCaps c = hip_device_caps_of(arch, 64, 32);
-        check(c.cc == 0 && c.sm_count == 0 && !c.mma_m16n8 && !c.ldmatrix && !c.dp4a && !c.bf16, arch);
+        check(c.cc == 0 && c.sm_count == 0 && !c.mma_m16n8 && !c.ldmatrix && !c.dp4a && !c.bf16 &&
+                  !c.graph_side_branches,
+              arch);
     }
 
     // Wave64 warp size is refused even if the arch string were valid.
     const DeviceCaps w64 = hip_device_caps_of("gfx1201", 64, 64);
-    check(w64.sm_count == 0 && !w64.dp4a && !w64.bf16 && !w64.mma_m16n8, "wave64 warp size refused");
+    check(w64.sm_count == 0 && !w64.dp4a && !w64.bf16 && !w64.mma_m16n8 && !w64.graph_side_branches,
+          "wave64 warp size refused");
 
     // Negative CU count clamps safely to 0.
     const DeviceCaps neg_cu = hip_device_caps_of("gfx1201", -4, 32);
-    check(neg_cu.sm_count == 0 && neg_cu.dp4a && neg_cu.bf16 && !neg_cu.mma_m16n8, "negative CU count clamped");
+    check(neg_cu.sm_count == 0 && neg_cu.dp4a && neg_cu.bf16 && !neg_cu.mma_m16n8 && !neg_cu.graph_side_branches,
+          "negative CU count clamped");
 
     if (fails) return 1;
     std::puts("PASS: hip_caps_rules");

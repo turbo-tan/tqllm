@@ -1399,7 +1399,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
     };
     auto sublayer = [&](const Ds41Mhc &mhc, auto compute) {
         // Only a raw FP32 matvec needs neither the main stream's format scratch nor its BLAS handle.
-        const bool overlap = decode && mhc.raw_f32();
+        const bool overlap = decode && mhc_stream && mhc.raw_f32();
         prepare_into(mhc, h, pre, x, mix, post, comb, n, overlap, n == 1 ? expert_input : nullptr);
         compute();
         if (overlap) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for mHC mixes");
