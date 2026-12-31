@@ -30,8 +30,8 @@ public:
     void fan_out(const void * p, size_t n);  // rank 0: the same bytes to every other rank
     // every rank's `bytes` from `mine`, in rank order, into `all` (world x bytes) on every rank
     void all_gather(const void * mine, void * all, size_t bytes);
-    // hangup-aware 1-byte clean-stop barrier across all ranks; waits until every peer agrees, hangs up, or cancel flips
-    bool wait_clean_barrier(uint8_t byte, const std::atomic<bool> * cancel = nullptr);
+    // bounded, hangup-aware 1-byte clean-stop barrier across all ranks; returns false on timeout, hangup, or cancel
+    bool wait_clean_barrier(uint8_t byte, int timeout_ms, const std::atomic<bool> * cancel = nullptr);
     std::vector<std::intptr_t> fds() const;  // the open control sockets (rank 0: one per other rank; others: the one to rank 0)
     void shutdown_all();           // wake every rank blocked on these sockets (a rank went away)
     std::string peer_ip(int r) const;  // rank 0: the address rank r connected from

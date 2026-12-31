@@ -331,18 +331,116 @@ void case_hung_abort_does_not_block_destructor() {
     check(st.abort_exited.load() == 2, "case 9: detached fake abort threads exited cleanly");
 }
 
+void case_sequential_destroy_same_thread() {
+    for (int first : {0, 1}) {
+        const int second = 1 - first;
+        tqllm_fake_nccl::state().reset();
+        auto & st = tqllm_fake_nccl::state();
+        const int port = tqllm::test_port();
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool finished = run_with_watchdog(std::chrono::milliseconds(8000), [&] {
+            auto p = make_pair(port);
+            p.t[0]->mark_clean_stop();
+            p.t[1]->mark_clean_stop();
+            p.t[first].reset();
+            p.t[second].reset();
+        });
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        const std::string label = "case 10 (sequential destroy " + std::to_string(first) + " then " + std::to_string(second) + ")";
+        check(finished, label + ": finished before watchdog timeout");
+        check(ms < 8000, label + ": took " + std::to_string(ms) + " ms (< 8000 ms)");
+        check(st.destroy_timed_out.load() == 0, label + ": no ncclCommDestroy deadlock");
+        check(st.destroy_calls.load() == 0, label + ": destroy_calls == 0 (got " + std::to_string(st.destroy_calls.load()) + ")");
+        check(st.abort_calls.load() == 2, label + ": abort_calls == 2 (got " + std::to_string(st.abort_calls.load()) + ")");
+        check(st.double_free_or_abort.load() == 0, label + ": no double abort/destroy");
+    }
+}
+
+void case_peer_dies_after_barrier_before_destroy() {
+    for (int surv : {0, 1}) {
+        const int dead = 1 - surv;
+        tqllm_fake_nccl::state().reset();
+        auto & st = tqllm_fake_nccl::state();
+        const int port = tqllm::test_port();
+        std::atomic<bool> peer_barrier_ok{false};
+        const bool finished = run_with_watchdog(std::chrono::milliseconds(3000), [&] {
+            std::unique_ptr<tqllm::CtlStar> ctl[2];
+            std::thread c0([&] {
+                std::vector<char> blob;
+                ctl[0] = std::make_unique<tqllm::CtlStar>(0, 2, "127.0.0.1", port, blob, "test/tp");
+            });
+            std::thread c1([&] {
+                std::vector<char> blob;
+                ctl[1] = std::make_unique<tqllm::CtlStar>(1, 2, "127.0.0.1", port, blob, "test/tp");
+            });
+            c0.join();
+            c1.join();
+
+            std::unique_ptr<tqllm::TpComm::Transport> surv_t;
+            std::thread ts([&] { surv_t = tqllm::make_nccl_transport(surv, 2, std::move(ctl[surv])); });
+            std::thread td([&] {
+                ncclUniqueId id{};
+                if (dead == 0) {
+                    ncclGetUniqueId(&id);
+                    ctl[dead]->fan_out(&id, sizeof id);
+                } else {
+                    ctl[dead]->recv(0, &id, sizeof id);
+                }
+                const uint8_t ack = 1;
+                uint8_t all_ack[2] = {};
+                ctl[dead]->all_gather(&ack, all_ack, sizeof ack);
+                ncclComm_t peer_comm = nullptr;
+                ncclCommInitRank(&peer_comm, 2, id, dead);
+                peer_barrier_ok.store(ctl[dead]->wait_clean_barrier(1, 5000));
+                const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+                while (st.destroy_calls.load() < 1 && std::chrono::steady_clock::now() < wait_deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                // Drop the peer control socket without calling ncclCommDestroy(peer_comm).
+                ctl[dead].reset();
+            });
+            ts.join();
+            surv_t->mark_clean_stop();
+            surv_t.reset();
+            td.join();
+        });
+        const std::string label = "case 11 (peer " + std::to_string(dead) + " dies after barrier, surviving " +
+                                  std::to_string(surv) + ")";
+        check(peer_barrier_ok.load(), label + ": peer completed clean-stop barrier byte 1");
+        check(finished, label + ": finished before 3 s watchdog timeout");
+        check(st.destroy_timed_out.load() == 0, label + ": no ncclCommDestroy timeout before cancel");
+        check(st.destroy_calls.load() == 1, label + ": destroy_calls == 1 (got " + std::to_string(st.destroy_calls.load()) + ")");
+        check(st.abort_calls.load() == 0, label + ": abort_calls == 0 (got " + std::to_string(st.abort_calls.load()) + ")");
+        check(st.double_free_or_abort.load() == 0, label + ": no double abort/destroy");
+        st.cancel_all();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (st.destroy_exited.load() < 1 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(st.destroy_exited.load() == 1, label + ": detached fake destroy thread exited cleanly");
+    }
+}
+
 }  // namespace
 
-int main() {
-    case_throw_while_peer_waits();
-    case_drop_without_clean_stop();
-    case_explicit_shutdown_once();
-    case_clean_stop_uses_destroy();
-    case_clean_rank_and_dead_peer();
-    case_hung_collective_wakes_on_abort();
-    case_delayed_clean_stop();
-    case_same_process_fast_destroy_no_abort_race();
-    case_hung_abort_does_not_block_destructor();
+int main(int argc, char ** argv) {
+    if (argc == 2 && std::string(argv[1]) == "sequential") {
+        case_sequential_destroy_same_thread();
+    } else if (argc == 2 && std::string(argv[1]) == "peer-dies") {
+        case_peer_dies_after_barrier_before_destroy();
+    } else {
+        case_throw_while_peer_waits();
+        case_drop_without_clean_stop();
+        case_explicit_shutdown_once();
+        case_clean_stop_uses_destroy();
+        case_clean_rank_and_dead_peer();
+        case_hung_collective_wakes_on_abort();
+        case_delayed_clean_stop();
+        case_same_process_fast_destroy_no_abort_race();
+        case_hung_abort_does_not_block_destructor();
+        case_sequential_destroy_same_thread();
+        case_peer_dies_after_barrier_before_destroy();
+    }
     std::puts(g_failures ? "tp_comm_abort: FAIL" : "tp_comm_abort: OK");
     return g_failures ? 1 : 0;
 }

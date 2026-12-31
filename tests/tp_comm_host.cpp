@@ -790,6 +790,77 @@ static int run_inproc_slow_clean(const char * bin, int port) {
     if (!msg_ok) std::fprintf(stderr, "FAIL: inproc slow clean stderr: %s\n", err.c_str());
     return (!timed_out && ok && msg_ok) ? 0 : 1;
 }
+
+static int inproc_seq_clean_main(int base_port) {
+    int port = base_port;
+    for (int first : {0, 1}) {
+        const int second = 1 - first;
+        port = tqllm::test_port_from(port + 1);
+        std::unique_ptr<tqllm::TpComm> tp[2];
+        std::string err[2];
+        auto init_rank = [&](int rank) {
+            try {
+                if (cudaSetDevice(rank) != cudaSuccess) throw std::runtime_error("cudaSetDevice failed");
+                tp[size_t(rank)] = std::make_unique<tqllm::TpComm>(rank, 2, "127.0.0.1", port);
+            } catch (const std::exception & e) {
+                err[size_t(rank)] = e.what();
+            }
+        };
+        std::thread t0(init_rank, 0);
+        std::thread t1(init_rank, 1);
+        t0.join();
+        t1.join();
+        if (!err[0].empty() || !err[1].empty()) {
+            std::fprintf(stderr, "FAIL: inproc seq clean init (%d -> %d): r0=%s r1=%s\n",
+                         first, second, err[0].c_str(), err[1].c_str());
+            return 1;
+        }
+        tp[0]->mark_clean_stop();
+        tp[1]->mark_clean_stop();
+        if (cudaSetDevice(first) != cudaSuccess) return 1;
+        tp[size_t(first)].reset();
+        if (cudaSetDevice(second) != cudaSuccess) return 1;
+        tp[size_t(second)].reset();
+    }
+    return 0;
+}
+
+static int run_inproc_seq_clean(const char * bin, int port) {
+    const std::string err_path = (std::filesystem::temp_directory_path() /
+                                  ("tp_comm_inproc_seq_" + std::to_string(::getpid()) + "_" + std::to_string(port) + ".err")).string();
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        const int fd = ::open(err_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        if (fd >= 0) {
+            ::dup2(fd, STDERR_FILENO);
+            ::close(fd);
+        }
+        const std::string p_s = std::to_string(port);
+        char * const args[] = {const_cast<char *>(bin), const_cast<char *>("--inproc-seq-clean"),
+                               const_cast<char *>(p_s.c_str()), nullptr};
+        ::execv(bin, args);
+        ::_exit(127);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    int st = -1;
+    bool done = (pid < 0), timed_out = false;
+    while (!done) {
+        const pid_t w = ::waitpid(pid, &st, WNOHANG);
+        if (w == pid) { done = true; break; }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, &st, 0);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    (void)read_text_and_remove(err_path);
+    const bool ok = done && pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    std::printf("tp_comm_nccl_inproc_seq_clean (port %d): %s (ok=%d timeout=%d)\n", port,
+                (!timed_out && ok) ? "ok" : "FAIL", ok, timed_out);
+    return (!timed_out && ok) ? 0 : 1;
+}
 #endif
 
 int main(int argc, char ** argv) {
@@ -804,6 +875,8 @@ int main(int argc, char ** argv) {
 #ifndef _WIN32
     if (argc == 3 && std::string_view(argv[1]) == "--inproc-slow-clean")
         return inproc_slow_clean_main(std::atoi(argv[2]));
+    if (argc == 3 && std::string_view(argv[1]) == "--inproc-seq-clean")
+        return inproc_seq_clean_main(std::atoi(argv[2]));
 #endif
     const bool abort_mode = argc == 2 && std::string_view(argv[1]) == "--abort-on-throw";
     if (abort_mode) {
@@ -821,7 +894,9 @@ int main(int argc, char ** argv) {
         const int r_slow = run_abort_pair(argv[0], p2, true, "--slow-clean-rank", "tp_comm_nccl_slow_clean");
         const int p3 = tqllm::test_port_from(p2 + 1);
         const int r_inproc = run_inproc_slow_clean(argv[0], p3);
-        return (r_abort || r_clean || r_slow || r_inproc) ? 1 : 0;
+        const int p4 = tqllm::test_port_from(p3 + 10);
+        const int r_inproc_seq = run_inproc_seq_clean(argv[0], p4);
+        return (r_abort || r_clean || r_slow || r_inproc || r_inproc_seq) ? 1 : 0;
 #endif
     }
     const bool mixed = argc == 3 && std::string_view(argv[1]) == "--peer-bin";

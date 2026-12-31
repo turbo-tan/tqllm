@@ -64,6 +64,7 @@ struct State {
     std::atomic<int> abort_calls{0};
     std::atomic<int> abort_exited{0};
     std::atomic<int> destroy_calls{0};
+    std::atomic<int> destroy_exited{0};
     std::atomic<int> destroy_timed_out{0};
     std::atomic<int> double_free_or_abort{0};
 
@@ -80,6 +81,7 @@ struct State {
         abort_calls = 0;
         abort_exited = 0;
         destroy_calls = 0;
+        destroy_exited = 0;
         destroy_timed_out = 0;
         double_free_or_abort = 0;
     }
@@ -188,21 +190,26 @@ inline ncclResult_t ncclCommDestroy(ncclComm_t comm) {
     g->cv.notify_all();
     if (st.same_process_reclaim.load()) {
         if (g->destroyed + g->aborted_ranks < g->world) {
+            st.destroy_exited.fetch_add(1);
             return ncclSuccess;
         }
         if (g->aborted_ranks == 0) {
+            st.destroy_exited.fetch_add(1);
             return ncclSuccess;
         }
         // Mixed Destroy + Abort in the same process simulates NCCL 2.32.7 commReclaim deadlock.
         g->cv.wait(lk, [&] { return g->cancelled; });
         st.destroy_timed_out.fetch_add(1);
+        st.destroy_exited.fetch_add(1);
         return ncclInternalError;
     }
     g->cv.wait(lk, [&] { return g->destroyed >= g->world || g->cancelled; });
     if (g->destroyed < g->world) {
         st.destroy_timed_out.fetch_add(1);
+        st.destroy_exited.fetch_add(1);
         return ncclInternalError;
     }
+    st.destroy_exited.fetch_add(1);
     return ncclSuccess;
 }
 

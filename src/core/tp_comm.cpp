@@ -56,6 +56,10 @@ public:
             }
         });
     }
+    static constexpr int kCleanBarrierTimeoutMs = 5000;
+    static constexpr int kPostDestroyBarrierMs = 5000;
+    static constexpr int kDestroyPeerGoneWaitMs = 500;
+    static constexpr int kAbortWaitMs = 2000;
     ~NcclTransport() override {
         TpTeardownAction action = choose_nccl_teardown(
             aborted.load(), clean_stop_.load(), std::uncaught_exceptions(), uncaught_at_ctor_);
@@ -63,14 +67,17 @@ public:
             std::lock_guard<std::mutex> lk(comm_mu_);
             if (in_flight_ > 0 || abort_sent_) action = TpTeardownAction::Abort;
         }
+        const std::vector<std::intptr_t> fds = ctl->fds();
         if (action == TpTeardownAction::Destroy) {
-            // Stop and join the watchdog BEFORE the clean-stop barrier so a fast same-process peer closing its
-            // control socket after returning from ncclCommDestroy cannot race the watchdog into aborting.
+            // Stop and join the watchdog BEFORE the clean-stop barrier so wait_clean_barrier owns socket polling.
             in_destroy_.store(true);
             stop.store(true);
             if (watchdog.joinable()) watchdog.join();
-            // Wait until every peer agrees or hangs up / errors (no short wall-clock timeout).
-            if (aborted.load() || !ctl->wait_clean_barrier(1, &aborted)) action = TpTeardownAction::Abort;
+            // Bounded wait (> 3 s slow-peer teardown, finite so sequential same-process destroy falls back to abort).
+            if (aborted.load() || !ctl->wait_clean_barrier(1, kCleanBarrierTimeoutMs, &aborted) ||
+                (!fds.empty() && sock::hung_up(fds.data(), fds.size(), 0))) {
+                action = TpTeardownAction::Abort;
+            }
         }
         if (action == TpTeardownAction::Abort || aborted.load()) {
             aborted.store(true);
@@ -80,8 +87,6 @@ public:
             abort_comm_once();
             return;
         }
-        // Every rank agreed in wait_clean_barrier; do not re-check sock::hung_up() here because a same-process
-        // peer may already have returned from ncclCommDestroy() and closed ctl.
         ncclComm_t c = nullptr;
         {
             std::lock_guard<std::mutex> lk(comm_mu_);
@@ -91,8 +96,79 @@ public:
                 c = std::exchange(comm, nullptr);
             }
         }
-        if (c) ncclCommDestroy(c);
-        else abort_comm_once();
+        if (!c) {
+            ctl->shutdown_all();
+            abort_comm_once();
+            return;
+        }
+        // Run ncclCommDestroy on a helper thread and monitor ctl sockets for peer hangup. Healthy peers keep ctl open
+        // through post-destroy barrier byte 2 below, so a hangup before destroy finishes means a peer actually died.
+        // Never call ncclCommAbort(c) on a handle already passed to ncclCommDestroy(c).
+        struct DestroyJob {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool done = false;
+        };
+        bool destroy_finished = false;
+        bool thread_started = false;
+        try {
+            auto job = std::make_shared<DestroyJob>();
+            std::thread th([c, job] {
+                (void)ncclCommDestroy(c);
+                {
+                    std::lock_guard<std::mutex> lk(job->mu);
+                    job->done = true;
+                }
+                job->cv.notify_all();
+            });
+            thread_started = true;
+            std::unique_lock<std::mutex> lk(job->mu);
+            bool peer_gone = false;
+            if (!job->cv.wait_for(lk, std::chrono::milliseconds(20), [&] { return job->done; })) {
+                while (!job->done) {
+                    lk.unlock();
+                    const bool hup = !fds.empty() && sock::hung_up(fds.data(), fds.size(), 50);
+                    lk.lock();
+                    if (job->done) break;
+                    if (hup) {
+                        peer_gone = true;
+                        break;
+                    }
+                    // Yield briefly so an unread barrier byte 2 cannot busy-spin on platforms without POLLRDHUP.
+                    job->cv.wait_for(lk, std::chrono::milliseconds(20), [&] { return job->done; });
+                }
+            }
+            if (job->done) {
+                lk.unlock();
+                th.join();
+                destroy_finished = true;
+            } else if (peer_gone) {
+                std::fprintf(stderr, "tp: a rank went away during clean stop; aborting teardown\n");
+                aborted.store(true);
+                lk.unlock();
+                ctl->shutdown_all();
+                lk.lock();
+                if (job->cv.wait_for(lk, std::chrono::milliseconds(kDestroyPeerGoneWaitMs), [&] { return job->done; })) {
+                    lk.unlock();
+                    th.join();
+                } else {
+                    std::fprintf(stderr,
+                                 "tp: ncclCommDestroy did not finish within %d ms after peer hangup; detaching so teardown does not hang\n",
+                                 kDestroyPeerGoneWaitMs);
+                    th.detach();
+                }
+            }
+        } catch (...) {
+            if (!thread_started) {
+                (void)ncclCommDestroy(c);
+                destroy_finished = true;
+            }
+        }
+        if (destroy_finished) {
+            // Keep ctl open until every healthy rank has also returned from ncclCommDestroy (avoids NCCL 2.32.7
+            // intraRanks == 2 false hangup -> mixed destroy/abort deadlock).
+            (void)ctl->wait_clean_barrier(2, kPostDestroyBarrierMs, &aborted);
+        }
     }
     struct CommLease {
         NcclTransport & self;
@@ -111,7 +187,6 @@ public:
         CommLease(const CommLease &) = delete;
         CommLease & operator=(const CommLease &) = delete;
     };
-    static constexpr int kAbortWaitMs = 2000;
     void abort_comm_once() noexcept {
         ncclComm_t c = nullptr;
         {
