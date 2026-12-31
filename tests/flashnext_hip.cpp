@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -193,6 +194,202 @@ void test_shims() {
         t2.join();
         check(max_abs_diff(v2, dst.download()) == 0.0f, "t2 re-instantiated graph parity");
         (void) cudaGraphExecDestroy(cross_exec);
+    }
+
+    // Cross-thread cudaGraphLaunch replay of a parallel-branch graph on cudaStreamPerThread after the
+    // creator/first-launcher thread exits (ROCm 7.1.1 caches raw hip::Stream* in parallel_streams_ and
+    // appends in UpdateStreams without clearing). Also explicitly stresses ev_in / ev_out ordering hazards,
+    // pipelined fence allocation/recycling, overlapping live workers, and unsynced thread exit.
+    {
+        int dev = 0;
+        ck(cudaGetDevice(&dev), "parallel replay getDevice");
+        cudaStream_t aux1 = nullptr, aux2 = nullptr;
+        cudaEvent_t ev_fork = nullptr, ev_j1 = nullptr, ev_j2 = nullptr;
+        ck(cudaStreamCreateWithFlags(&aux1, cudaStreamNonBlocking), "aux1");
+        ck(cudaStreamCreateWithFlags(&aux2, cudaStreamNonBlocking), "aux2");
+        ck(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming), "ev_fork");
+        ck(cudaEventCreateWithFlags(&ev_j1, cudaEventDisableTiming), "ev_j1");
+        ck(cudaEventCreateWithFlags(&ev_j2, cudaEventDisableTiming), "ev_j2");
+
+        // Large scratch buffer for a multi-millisecond aux1 compute/copy delay inside par_exec so an
+        // un-fenced PTDS copy after cudaGraphLaunch deterministically races ahead of aux1 if ev_out is broken.
+        constexpr size_t kDelayFloats = 1u << 21;  // 8 MiB
+        DevBuf<float> in(64), out0(64), out1(64), out2(64), staged(64), snap1(64), snap2(64);
+        DevBuf<float> delay_g(kDelayFloats), delay_u(kDelayFloats), delay_o(kDelayFloats);
+        const auto v_init = rand_vec(64, 121);
+        const auto v_next = rand_vec(64, 122);
+        const auto v_pipe = rand_vec(64, 123);
+        const auto v_live = rand_vec(64, 124);
+        const std::vector<float> zeros(64, 0.0f);
+        in.upload(v_init);
+        out0.upload(zeros);
+        out1.upload(zeros);
+        out2.upload(zeros);
+        staged.upload(v_pipe);
+        snap1.upload(zeros);
+        snap2.upload(zeros);
+        ck(cudaMemset(delay_g.p, 0, kDelayFloats * sizeof(float)), "delay_g zero");
+        ck(cudaMemset(delay_u.p, 0, kDelayFloats * sizeof(float)), "delay_u zero");
+
+        auto sleep_host_cb = [](void * ms_ptr) {
+            const int ms = *static_cast<const int *>(ms_ptr);
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        };
+        int sleep_ms = 12;
+
+        cudaGraphExec_t par_exec = nullptr;
+        std::thread t1([&] {
+            ck(cudaSetDevice(dev), "par t1 setDevice");
+            cudaGraph_t cg = nullptr;
+            ck(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal), "par t1 begin");
+            ck(cudaMemcpyAsync(out0.p, in.p, 64 * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread), "par main");
+            ck(cudaEventRecord(ev_fork, cudaStreamPerThread), "par fork");
+            ck(cudaStreamWaitEvent(aux1, ev_fork, 0), "par wait1");
+            // Multi-ms GPU work on aux1 before writing out1 to expose any missing ev_out fence.
+            for (int k = 0; k < 16; ++k) {
+                tqllm_cuda::fn_swiglu_f32(delay_g.p, delay_u.p, delay_o.p, int64_t(kDelayFloats), aux1);
+            }
+            ck(cudaMemcpyAsync(out1.p, out0.p, 64 * sizeof(float), cudaMemcpyDeviceToDevice, aux1), "par aux1 copy");
+            ck(cudaEventRecord(ev_j1, aux1), "par rec1");
+            ck(cudaStreamWaitEvent(aux2, ev_fork, 0), "par wait2");
+            ck(cudaMemcpyAsync(out2.p, out0.p, 64 * sizeof(float), cudaMemcpyDeviceToDevice, aux2), "par aux2 copy");
+            ck(cudaEventRecord(ev_j2, aux2), "par rec2");
+            ck(cudaStreamWaitEvent(cudaStreamPerThread, ev_j1, 0), "par join1");
+            ck(cudaStreamWaitEvent(cudaStreamPerThread, ev_j2, 0), "par join2");
+            ck(cudaStreamEndCapture(cudaStreamPerThread, &cg), "par t1 end");
+            ck(cudaGraphInstantiate(&par_exec, cg, 0), "par t1 inst");
+            (void) cudaGraphDestroy(cg);
+            ck(cudaGraphLaunch(par_exec, cudaStreamPerThread), "par t1 launch");
+            ck(cudaStreamSynchronize(cudaStreamPerThread), "par t1 sync");
+        });
+        t1.join();
+        check(max_abs_diff(v_init, out0.download()) == 0.0f, "par t1 out0");
+        check(max_abs_diff(v_init, out1.download()) == 0.0f, "par t1 out1");
+        check(max_abs_diff(v_init, out2.download()) == 0.0f, "par t1 out2");
+
+        // Churn glibc heap so any dangling hip::Stream* cached by the runtime is overwritten.
+        auto churn_heap = [] {
+            std::vector<void *> ptrs;
+            ptrs.reserve(4096);
+            for (int i = 0; i < 4096; ++i) {
+                const size_t sz = 32u + size_t((i * 73) % 2048);
+                void * p = std::malloc(sz);
+                check(p != nullptr, "heap churn malloc");
+                std::memset(p, 0x55, sz);
+                ptrs.push_back(p);
+            }
+            for (void * p : ptrs) std::free(p);
+        };
+        churn_heap();
+
+        // Thread 2 replays par_exec after t1 exited + heap churn, with deliberate cross-stream timing hazards:
+        //  - Launch 1 runs aux1 delay -> writes out1 = v_next; snap1 immediately reads out1 on PTDS (proves ev_out).
+        //  - PTDS then sleeps 12 ms via host callback before overwriting in = v_pipe; Launch 2 immediately follows
+        //    and snap2 captures out1 right after Launch 2 before any subsequent launch (proves ev_in).
+        //  - Finally, 6 pipelined launches stress the multi-fence ring without re-recording in-flight events.
+        in.upload(v_next);
+        out0.upload(zeros);
+        out1.upload(zeros);
+        out2.upload(zeros);
+        std::thread t2([&] {
+            ck(cudaSetDevice(dev), "par t2 setDevice");
+            ck(cudaGraphLaunch(par_exec, cudaStreamPerThread), "par t2 launch 1");
+            ck(cudaMemcpyAsync(snap1.p, out1.p, 64 * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread),
+               "par t2 snap1");
+            ck(cudaLaunchHostFunc(cudaStreamPerThread, sleep_host_cb, &sleep_ms), "par t2 ev_in delay");
+            ck(cudaMemcpyAsync(in.p, staged.p, 64 * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread),
+               "par t2 mid-copy");
+            ck(cudaGraphLaunch(par_exec, cudaStreamPerThread), "par t2 launch 2");
+            ck(cudaMemcpyAsync(snap2.p, out1.p, 64 * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread),
+               "par t2 snap2");
+            for (int rep = 0; rep < 6; ++rep) {
+                ck(cudaGraphLaunch(par_exec, cudaStreamPerThread), "par t2 pipelined launch");
+            }
+            ck(cudaStreamSynchronize(cudaStreamPerThread), "par t2 sync");
+        });
+        t2.join();
+        check(max_abs_diff(v_next, snap1.download()) == 0.0f, "par t2 snap1 (ev_out ordering)");
+        check(max_abs_diff(v_pipe, snap2.download()) == 0.0f, "par t2 snap2 (ev_in ordering)");
+        check(max_abs_diff(v_pipe, out0.download()) == 0.0f, "par t2 out0");
+        check(max_abs_diff(v_pipe, out1.download()) == 0.0f, "par t2 out1");
+        check(max_abs_diff(v_pipe, out2.download()) == 0.0f, "par t2 out2");
+
+        // Overlapping live workers: t_hold launches par_exec and stays alive/idle while t_peer replays the
+        // exact same par_exec on PTDS (verifies both hit the same stable device relay stream, avoiding ROCm's
+        // UpdateStreams stream mismatch), then t_nosync launches on nullptr and exits without syncing.
+        std::mutex ov_mu;
+        std::condition_variable ov_cv;
+        bool hold_done = false;
+        bool release_hold = false;
+        in.upload(v_init);
+        out0.upload(zeros);
+        out1.upload(zeros);
+        out2.upload(zeros);
+        std::thread t_hold([&] {
+            ck(cudaSetDevice(dev), "par t_hold setDevice");
+            ck(cudaGraphLaunch(par_exec, cudaStreamPerThread), "par t_hold launch");
+            ck(cudaStreamSynchronize(cudaStreamPerThread), "par t_hold sync");
+            {
+                std::lock_guard<std::mutex> lk(ov_mu);
+                hold_done = true;
+            }
+            ov_cv.notify_one();
+            std::unique_lock<std::mutex> lk(ov_mu);
+            ov_cv.wait(lk, [&] { return release_hold; });
+        });
+        {
+            std::unique_lock<std::mutex> lk(ov_mu);
+            ov_cv.wait(lk, [&] { return hold_done; });
+        }
+        check(max_abs_diff(v_init, out1.download()) == 0.0f, "par t_hold out1");
+        in.upload(v_live);
+        out0.upload(zeros);
+        out1.upload(zeros);
+        out2.upload(zeros);
+        std::thread t_peer([&] {
+            ck(cudaSetDevice(dev), "par t_peer setDevice");
+            ck(cudaGraphLaunch(par_exec, cudaStreamPerThread), "par t_peer launch");
+            ck(cudaStreamSynchronize(cudaStreamPerThread), "par t_peer sync");
+        });
+        t_peer.join();
+        check(max_abs_diff(v_live, out0.download()) == 0.0f, "par t_peer out0");
+        check(max_abs_diff(v_live, out1.download()) == 0.0f, "par t_peer out1");
+        check(max_abs_diff(v_live, out2.download()) == 0.0f, "par t_peer out2");
+        {
+            std::lock_guard<std::mutex> lk(ov_mu);
+            release_hold = true;
+        }
+        ov_cv.notify_one();
+        t_hold.join();
+
+        // Thread exits without syncing PTDS after implicit null-stream launch -> heap churn -> fresh thread
+        // replays and recycles fences via ev_out only (never querying an exited thread's ev_in).
+        in.upload(v_init);
+        out0.upload(zeros);
+        out1.upload(zeros);
+        out2.upload(zeros);
+        std::thread t_nosync([&] {
+            ck(cudaSetDevice(dev), "par t_nosync setDevice");
+            ck(cudaGraphLaunch(par_exec, nullptr), "par t_nosync launch");
+        });
+        t_nosync.join();
+        churn_heap();
+        std::thread t_after([&] {
+            ck(cudaSetDevice(dev), "par t_after setDevice");
+            ck(cudaGraphLaunch(par_exec, nullptr), "par t_after launch");
+            ck(cudaStreamSynchronize(nullptr), "par t_after sync");
+        });
+        t_after.join();
+        check(max_abs_diff(v_init, out0.download()) == 0.0f, "par t_after out0");
+        check(max_abs_diff(v_init, out1.download()) == 0.0f, "par t_after out1");
+        check(max_abs_diff(v_init, out2.download()) == 0.0f, "par t_after out2");
+
+        (void) cudaGraphExecDestroy(par_exec);
+        (void) cudaEventDestroy(ev_j2);
+        (void) cudaEventDestroy(ev_j1);
+        (void) cudaEventDestroy(ev_fork);
+        (void) cudaStreamDestroy(aux2);
+        (void) cudaStreamDestroy(aux1);
     }
 
     // CUBLAS_COMPUTE_16F with half alpha/beta
