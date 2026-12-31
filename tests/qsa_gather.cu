@@ -534,6 +534,29 @@ static void scan_mode_matches() {  // the first version (pass over every cell) s
     tqllm_cuda::qsa_gather_set_scan(false);
 }
 
+static void scan_mode_boundaries_and_growth() {
+    struct ScanGuard {
+        ScanGuard() { tqllm_cuda::qsa_gather_set_scan(true); }
+        ~ScanGuard() { tqllm_cuda::qsa_gather_set_scan(false); }
+    } guard;
+    const Rows r(65537, 256);
+    Device<__nv_bfloat16> k(r.keys.size()), v(r.values.size());
+    k.put(r.keys);
+    v.put(r.values);
+    // Exact 1-level (<=256), 2-level (257..65536), and 3-level (>=65537) recursive exclusive-sum boundaries.
+    for (int cells : {256, 257, 65536, 65537}) {
+        const Selection s = mixed(2, std::min(256, cells), cells - 1);
+        tqllm_cuda::QsaGather g(cells, r.row_bytes());
+        expect_gather(g, s, r, k.p, v.p);
+    }
+    // Single QsaGather constructed with cells <= 256 (temp == nullptr) grown through 2-level and 3-level scan sizes.
+    tqllm_cuda::QsaGather g(128, r.row_bytes());
+    for (int cells : {128, 256, 257, 65537, 128}) {
+        const Selection s = mixed(2, std::min(256, cells), cells - 1);
+        expect_gather(g, s, r, k.p, v.p);
+    }
+}
+
 // Failing-first 1: four 4-token QSA blocks separated by stride 16384 (16 cells total in a 16384-row cache, host_cells=115000).
 // Direct-mapped c % 16384 + atomicMin ping-pong evicted 12 of the 16 rows on every single step (25% hit rate forever).
 // 4-way hashed set-associative LRU keeps all 16 rows resident with 100% cache hits from step 2 onward.
@@ -703,6 +726,7 @@ int main(int argc, char ** argv) {
     if (argc > 1 && std::string(argv[1]) == "bench") { for (int c : {32768, 65536, 122880}) bench(c); return 0; }
     const struct { const char * name; void (*run)(); } cases[] = {
         {"scan_mode_matches", scan_mode_matches},
+        {"scan_mode_boundaries_and_growth", scan_mode_boundaries_and_growth},
         {"matches_reference", matches_reference},
         {"duplicates_copied_once", duplicates_copied_once},
         {"skips_invalid_negative_and_future", skips_invalid_negative_and_future},

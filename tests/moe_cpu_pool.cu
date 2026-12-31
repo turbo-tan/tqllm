@@ -411,6 +411,21 @@ int main() {
         cudaFree(d_si0); cudaFree(d_si1); cudaFree(d_si2); cudaFree(d_ss); cudaFree(d_sdev); cudaFree(d_sx);
     }
 
+    // moe_cpu_post / moe_cpu_wait argument & 16-byte alignment validation.
+    {
+        auto expect_invalid = [&](auto && fn, const char * what) {
+            bool threw = false;
+            try { fn(); } catch (const std::invalid_argument &) { threw = true; }
+            if (!threw) { std::fprintf(stderr, "FAIL %s did not throw std::invalid_argument\n", what); ++fails; }
+        };
+        expect_invalid([&] { tqllm_cuda::moe_cpu_post(d_ids, 1, 1, 1, d_slot, 0, d_x, 0, link, s); }, "hidden=0");
+        expect_invalid([&] { tqllm_cuda::moe_cpu_post(d_ids, 1, 1, 1, d_slot, 0, d_x, 12, link, s); }, "hidden%8");
+        expect_invalid([&] { tqllm_cuda::moe_cpu_post(d_ids, 64, 10, 11, d_slot, 0, d_x, H, link, s); }, "kv>kMaxAssign");
+        expect_invalid([&] { tqllm_cuda::moe_cpu_post(d_ids, 1, 1, 1, d_slot, 0, d_x + 1, H, link, s); }, "unaligned x");
+        expect_invalid([&] { tqllm_cuda::moe_cpu_wait(link, d_out, 12, s); }, "wait hidden%8");
+        expect_invalid([&] { tqllm_cuda::moe_cpu_wait(link, d_out + 1, H, s); }, "wait unaligned out");
+    }
+
     if (fails) return 1;
     std::puts("moe_cpu_pool: ok");
     return 0;

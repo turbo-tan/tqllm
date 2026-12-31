@@ -2,9 +2,10 @@
 // of the K/V lives in host memory, the plain row gather and the indexer projection; split from qsa_select.cu (file size limit)
 #include "qsa_select.cuh"
 #include "qsa_gather_state.hpp"
-#include <cub/device/device_scan.cuh>
+#include "radix_topk.cuh"
 #include <climits>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <memory>
 #include <stdexcept>
@@ -18,6 +19,57 @@ void ck(cudaError_t e, const char * where = "qsa_gather", int line = __builtin_L
                                  " (qsa_gather.cu:" + std::to_string(line) + ")");
 }
 
+// Recursive multi-level 256-thread exclusive sum over uint32_t arrays (zero CUB dependency).
+constexpr int kScanBlock = 256;
+
+size_t excl_scan_temp_bytes(int n) {
+    size_t words = 0;
+    int cur = n;
+    while (cur > kScanBlock) {
+        const int nb = (cur + kScanBlock - 1) / kScanBlock;
+        words += size_t(nb) * 2u;  // block_sums + scanned_sums
+        cur = nb;
+    }
+    return words * sizeof(uint32_t);
+}
+
+__global__ void __launch_bounds__(256) excl_scan_blocks_k(const uint32_t * __restrict__ in, uint32_t * __restrict__ out,
+                                                          uint32_t * __restrict__ block_sums, int n) {
+    __shared__ uint32_t warp_tot[8];
+    const int i = int(blockIdx.x) * kScanBlock + int(threadIdx.x);
+    const uint32_t v = i < n ? in[i] : 0u;
+    uint32_t excl = 0u;
+    const uint32_t total = common::block_excl_scan_u32<kScanBlock>(v, warp_tot, excl);
+    if (i < n) out[i] = excl;
+    if (block_sums && threadIdx.x == 0u) block_sums[blockIdx.x] = total;
+}
+
+__global__ void __launch_bounds__(256) excl_scan_add_offsets_k(uint32_t * __restrict__ out,
+                                                               const uint32_t * __restrict__ block_offsets, int n) {
+    const int i = int(blockIdx.x) * kScanBlock + int(threadIdx.x);
+    if (i < n) out[i] += block_offsets[blockIdx.x];
+}
+
+void device_exclusive_sum_u32(const uint32_t * in, uint32_t * out, int n, uint32_t * temp, size_t temp_words,
+                              cudaStream_t stream) {
+    if (n <= 0) return;
+    const int nb = (n + kScanBlock - 1) / kScanBlock;
+    if (nb == 1) {
+        excl_scan_blocks_k<<<1u, kScanBlock, 0, stream>>>(in, out, nullptr, n);
+        ck(cudaGetLastError(), "excl_scan_blocks_k");
+        return;
+    }
+    if (temp_words < size_t(nb) * 2u)
+        throw std::runtime_error("QSA gather scan: insufficient exclusive-sum temp scratch");
+    uint32_t * sums = temp;
+    uint32_t * scanned = temp + size_t(nb);
+    excl_scan_blocks_k<<<unsigned(nb), kScanBlock, 0, stream>>>(in, out, sums, n);
+    ck(cudaGetLastError(), "excl_scan_blocks_k");
+    device_exclusive_sum_u32(sums, scanned, nb, temp + size_t(nb) * 2u, temp_words - size_t(nb) * 2u, stream);
+    excl_scan_add_offsets_k<<<unsigned(nb), kScanBlock, 0, stream>>>(out, scanned, n);
+    ck(cudaGetLastError(), "excl_scan_add_offsets_k");
+}
+
 // one warp per (row, output): a lane sums its 8 columns of every 256 in order, then a fixed warp reduction
 __global__ void project_k(const __half * x, const __half * w, float * y, int r0, int rows, int hidden) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -28,7 +80,9 @@ __global__ void project_k(const __half * x, const __half * w, float * y, int r0,
     float s = 0.f;
     for (int j = 0; j < hidden / 256; ++j) {
         const uint4 xv = xr[j * 32], wv = wr[j * 32];
-        const __half * xh = reinterpret_cast<const __half *>(&xv), * wh = reinterpret_cast<const __half *>(&wv);
+        __half xh[8], wh[8];
+        memcpy(xh, &xv, sizeof(xh));
+        memcpy(wh, &wv, sizeof(wh));
 #pragma unroll
         for (int e = 0; e < 8; ++e) s = fmaf(__half2float(wh[e]), __half2float(xh[e]), s);
     }
@@ -279,11 +333,7 @@ struct QsaGather::Scratch : QsaScratchState {
             *this, max_cells, max_rows, k_rb, v_rb,
             [](size_t bytes) -> void * { void * p = nullptr; ck(cudaMalloc(&p, bytes)); return p; },
             [](void * p, size_t bytes) { ck(cudaMemset(p, 0, bytes)); },
-            [](void * nf, void * nm, int n) -> size_t {
-                size_t tb = 0;
-                ck(cub::DeviceScan::ExclusiveSum(nullptr, tb, static_cast<int *>(nf), static_cast<int *>(nm), n));
-                return tb;
-            },
+            [](void *, void *, int n) -> size_t { return excl_scan_temp_bytes(n); },
             [stream] { if (stream) ck(cudaStreamSynchronize(stream)); },
             [](void * p) { cudaFree(p); });
     }
@@ -364,8 +414,8 @@ void QsaGather::run(const int32_t * positions, const uint8_t * valid, int tokens
         ck(cudaMemsetAsync(g.flags, 0, size_t(cells) * sizeof(int), stream), "gather_scan_memset");
         gather_mark_k<<<(items + 255) / 256, 256, 0, stream>>>(positions, valid, tokens, width, first_cells, static_cast<int *>(g.flags), d_pos, d_pos_add);
         ck(cudaGetLastError(), "gather_mark_k");
-        size_t tb = g.temp_bytes;
-        ck(cub::DeviceScan::ExclusiveSum(g.temp, tb, static_cast<int *>(g.flags), static_cast<int *>(g.map), cells, stream), "gather_scan_sum");
+        device_exclusive_sum_u32(static_cast<const uint32_t *>(g.flags), static_cast<uint32_t *>(g.map), cells,
+                                 static_cast<uint32_t *>(g.temp), g.temp_bytes / sizeof(uint32_t), stream);
         if (cache_ctl) {
             gather_cache_begin_k<<<1, 256, 0, stream>>>(cache_ctl, tag_, stamp_, cache_rows_);
             ck(cudaGetLastError(), "gather_cache_begin_k");

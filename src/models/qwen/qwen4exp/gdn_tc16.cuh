@@ -15,9 +15,19 @@ __device__ __forceinline__ void mma(float (&d)[4], const uint32_t (&a)[4], uint3
 #if __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void) d;
+    (void) a;
+    (void) b0;
+    (void) b1;
 #endif
 }
-__device__ __forceinline__ uint32_t pack(float x, float y) { const __half2 h = __floats2half2_rn(x, y); return *reinterpret_cast<const uint32_t *>(&h); }
+__device__ __forceinline__ uint32_t pack(float x, float y) {
+    const __half2 h = __floats2half2_rn(x, y);
+    uint32_t u;
+    memcpy(&u, &h, sizeof(u));
+    return u;
+}
 }  // namespace gdntc
 // per (key head, chunk): K and Q rows as FP16, [2C][S] (K first), and K transposed [S][C]
 __global__ void __launch_bounds__(128) gdn_tc16_pack_k(const float * __restrict__ qk, __half * __restrict__ kq, __half * __restrict__ kt, int kh, int n) {

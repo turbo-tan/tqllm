@@ -145,6 +145,13 @@ int main() {
         cudaFree(d_l); cudaFree(d_so);
         for (int i = 0; i < 2; ++i) { cudaFree(d_w[i]); cudaFree(d_sw[i]); cudaFree(d_id[i]); cudaFree(d_sl[i]); cudaFree(d_gu[i]); cudaFree(d_dn[i]); }
     }
+    // moe_dedup_stats runtime smoke check (exercises cudaMemcpyFromSymbol + nullptr guard).
+    {
+        tqllm_cuda::moe_dedup_stats(nullptr);
+        unsigned long long stats[3] = {123ull, 456ull, 789ull};
+        tqllm_cuda::moe_dedup_stats(stats);
+        if (cudaGetLastError() != cudaSuccess) { std::puts("FAIL moe_dedup_stats CUDA error"); ok = false; }
+    }
     std::printf("%s: %d cases\n", ok ? "dedup maps OK" : "dedup maps FAILED", cases);
     return ok ? 0 : 1;
 }

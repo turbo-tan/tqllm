@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -733,10 +734,80 @@ static void skip_weights_test() {
     std::printf("skip weights: zero (others bit-identical) and renorm (sum kept)\n");
 }
 
+static void nonfinite_and_route_fallback_test() {
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    const float pinf = std::numeric_limits<float>::infinity();
+    for (int e : {64, 128}) {
+        const int k = 4, h = 64, n = 3;
+        const size_t ue = static_cast<size_t>(e), uk = static_cast<size_t>(k), uh = static_cast<size_t>(h),
+                     un = static_cast<size_t>(n), unk = static_cast<size_t>(n * k);
+        std::vector<int> slot_of(ue);
+        for (int i = 0; i < e; ++i) slot_of[size_t(i)] = (i % 3 == 0) ? -1 : i * 2;
+        // Row 0: all-NaN, row 1: all--Inf, row 2: mixed +Inf + finite
+        std::vector<float> bad(un * (ue + 1u), qnan);
+        for (int i = 0; i < e + 1; ++i) bad[(ue + 1u) + size_t(i)] = ninf;
+        for (int i = 0; i < e + 1; ++i) bad[size_t(2) * (ue + 1u) + size_t(i)] = float(i % 7) - 3.f;
+        bad[size_t(2) * (ue + 1u) + 5u] = pinf;
+        bad[size_t(2) * (ue + 1u) + 19u] = pinf;
+        Device<float> d_bad(bad.size()), d_w(unk), d_sw(un);
+        Device<int> d_so(ue), d_ids(unk), d_sl(unk);
+        d_bad.put(bad); d_so.put(slot_of);
+        auto check_safe = [&](const char *, const std::vector<int> & gi, const std::vector<float> & gw,
+                              const std::vector<int> * gsl, int cnt) {
+            for (int i = 0; i < cnt; ++i) {
+                require(gi[size_t(i)] >= 0 && gi[size_t(i)] < e, "non-finite MoE top-k id out of bounds");
+                require(std::isfinite(gw[size_t(i)]) && gw[size_t(i)] >= 0.f, "non-finite MoE top-k weight invalid");
+                if (gsl) require((*gsl)[size_t(i)] == slot_of[size_t(gi[size_t(i)])], "non-finite MoE top-k slot mismatch");
+            }
+        };
+        for (bool warp : {true, false}) {
+            tqllm_cuda::moe_topk_variant(d_bad.p, d_ids.p, d_w.p, d_sw.p, e, k, n, 1.f, warp, nullptr);
+            ck(cudaDeviceSynchronize());
+            check_safe(warp ? "moe_topk(warp)" : "moe_topk(block)", d_ids.get(unk), d_w.get(unk), nullptr, n * k);
+        }
+        tqllm_cuda::moe_topk_slots(d_bad.p, d_so.p, d_ids.p, d_sl.p, d_w.p, d_sw.p, e, k, n, 1.f, 0, false, nullptr);
+        ck(cudaDeviceSynchronize());
+        {
+            const auto gi = d_ids.get(unk), gsl = d_sl.get(unk);
+            check_safe("moe_topk_slots", gi, d_w.get(unk), &gsl, n * k);
+        }
+        // moe_route_topk_slots_f32: aligned fast path (e=128 hits warp-0 fast path), unaligned fallback, and NaN safety.
+        std::vector<float> w_gate(ue * uh), w_sh(uh), x_pad(uh + 4u, 0.f);
+        for (size_t i = 0; i < w_gate.size(); ++i) w_gate[i] = 0.05f * std::sin(float(i) * 0.37f);
+        for (int i = 0; i < h; ++i) { w_sh[size_t(i)] = 0.04f * std::cos(float(i)); x_pad[size_t(i + 1)] = 0.3f * std::sin(float(i) * 0.19f); }
+        Device<float> dw(w_gate.size()), dws(w_sh.size()), dxp(x_pad.size()), dl1(ue + 1u), dl2(ue + 1u);
+        Device<float> dw1(uk), dw2(uk), dsw1(1), dsw2(1);
+        Device<int> di1(uk), di2(uk), ds1(uk), ds2(uk);
+        dw.put(w_gate); dws.put(w_sh); dxp.put(x_pad);
+        // Unaligned x = dxp.p + 1 forces the router + topk_slots fallback; must match split router+topk_slots.
+        tqllm_cuda::moe_router_f32(dw.p, dws.p, dxp.p + 1, dl1.p, h, e, 1, nullptr);
+        tqllm_cuda::moe_topk_slots(dl1.p, d_so.p, di1.p, ds1.p, dw1.p, dsw1.p, e, k, 1, 1.f, 0, false, nullptr);
+        tqllm_cuda::moe_route_topk_slots_f32(dw.p, dws.p, dxp.p + 1, dl2.p, d_so.p, di2.p, ds2.p, dw2.p, dsw2.p,
+                                             e, h, k, 1.f, 0, false, nullptr);
+        ck(cudaDeviceSynchronize());
+        require(di1.get(uk) == di2.get(uk) && ds1.get(uk) == ds2.get(uk),
+                "moe_route_topk_slots_f32 unaligned fallback ids/slots mismatch");
+        // Aligned NaN input hits route_topk_slots_256_f32_k directly (including e=128 warp-0 fast path).
+        std::vector<float> nan_x(uh, qnan);
+        Device<float> dnx(uh);
+        dnx.put(nan_x);
+        tqllm_cuda::moe_route_topk_slots_f32(dw.p, dws.p, dnx.p, dl2.p, d_so.p, di2.p, ds2.p, dw2.p, dsw2.p,
+                                             e, h, k, 1.f, 0, false, nullptr);
+        ck(cudaDeviceSynchronize());
+        {
+            const auto gi = di2.get(uk), gsl = ds2.get(uk);
+            check_safe("moe_route_topk_slots_f32(nan)", gi, dw2.get(uk), &gsl, k);
+        }
+    }
+    std::puts("MoE non-finite logits + unaligned route_topk_slots_f32 fallback (E=64,128): PASS");
+}
+
 int main() {
     try {
         fused_shared_test();
         skip_weights_test();
+        nonfinite_and_route_fallback_test();
         route_test();
         // Decode (grouped matvec) and prefill (grouped GEMM) for every format with grouped-expert
         // support -- not just the three that were wired first.

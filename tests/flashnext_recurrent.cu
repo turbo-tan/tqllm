@@ -1,5 +1,6 @@
 #include "qwen4exp_kernels.cuh"
 #include "qwen35_kernels.cuh"
+#include "common.cuh"
 #include "device_caps.hpp"
 #include <algorithm>
 #include <cmath>
@@ -8,6 +9,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
@@ -408,6 +410,123 @@ static void graph_workspace_lifetime_test() {
     ck(cudaGraphExecDestroy(e1));
     std::puts("Flash-Next GDN captured graph workspace lifetime: PASS");
 }
+
+static void wy_c16_and_pool_test() {
+    // 1. Force C=16 WY path (<= 64 KB opt-in smem) with fn_gdn_set_kh(0) across grouped and tiled layouts.
+    {
+        struct OptinGuard {
+            size_t prev = tqllm_dev::smem_optin_override();
+            OptinGuard() { tqllm_dev::smem_optin_override() = 64u * 1024u; tqllm_cuda::fn_gdn_set_kh(0); }
+            ~OptinGuard() { tqllm_cuda::fn_gdn_set_kh(1); tqllm_dev::smem_optin_override() = prev; }
+        } guard;
+        recurrence_test(2, 4, 128, 73, .4f, false);
+        recurrence_test(2, 4, 128, 73, .4f, true);
+    }
+
+    // 2. Concurrent dual-stream fn_gdn + side-stream capture + multi-thread fn_gdn_release_workspaces isolation.
+    {
+        constexpr int kh = 2, vh = 4, dim = 128, n = 4;
+        const int ch = (2 * kh + vh) * dim, sc = vh * dim * dim;
+        std::vector<float> hx1(size_t(n) * ch), hx2(size_t(n) * ch), ha(size_t(n) * vh, 0.2f), hb(size_t(n) * vh, 0.3f),
+                           hn(vh, -0.15f), hw(vh, 0.05f), hs(sc, 0.01f);
+        for (size_t i = 0; i < hx1.size(); ++i) {
+            hx1[i] = 0.25f * std::sin(float(i) * 0.031f);
+            hx2[i] = 0.25f * std::cos(float(i) * 0.027f);
+        }
+        Device<float> dx1(hx1.size()), dx2(hx2.size()), da(ha.size()), db(hb.size()), dn(vh), dw(vh), ds(sc),
+                      dn1(sc), dn2(sc), dy1(size_t(n) * vh * dim), dy2(size_t(n) * vh * dim),
+                      ref1(size_t(n) * vh * dim), ref2(size_t(n) * vh * dim);
+        dx1.put(hx1); dx2.put(hx2); da.put(ha); db.put(hb); dn.put(hn); dw.put(hw); ds.put(hs);
+        cudaStream_t s1 = nullptr, s2 = nullptr, s3 = nullptr;
+        ck(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+        ck(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
+        ck(cudaStreamCreateWithFlags(&s3, cudaStreamNonBlocking));
+        try {
+            tqllm_cuda::fn_gdn(dx1.p, da.p, db.p, dn.p, dw.p, ds.p, dn1.p, ref1.p, kh, vh, dim, n, 1e-6f, s1, false, true);
+            tqllm_cuda::fn_gdn(dx2.p, da.p, db.p, dn.p, dw.p, ds.p, dn2.p, ref2.p, kh, vh, dim, n, 1e-6f, s2, false, true);
+            ck(cudaStreamSynchronize(s1)); ck(cudaStreamSynchronize(s2));
+            const auto r1 = ref1.get(), r2 = ref2.get();
+            for (int iter = 0; iter < 4; ++iter) {
+                tqllm_cuda::fn_gdn(dx1.p, da.p, db.p, dn.p, dw.p, ds.p, dn1.p, dy1.p, kh, vh, dim, n, 1e-6f, s1, false, true);
+                tqllm_cuda::fn_gdn(dx2.p, da.p, db.p, dn.p, dw.p, ds.p, dn2.p, dy2.p, kh, vh, dim, n, 1e-6f, s2, false, true);
+            }
+            ck(cudaStreamSynchronize(s1)); ck(cudaStreamSynchronize(s2));
+            require(dy1.get() == r1 && dy2.get() == r2, "concurrent dual-stream fn_gdn workspace race");
+
+            // Cold capture on fresh side stream s3 + cross-thread release isolation.
+            cudaGraph_t g3 = nullptr; cudaGraphExec_t e3 = nullptr;
+            ck(cudaStreamBeginCapture(s3, cudaStreamCaptureModeThreadLocal));
+            tqllm_cuda::fn_gdn(dx1.p, da.p, db.p, dn.p, dw.p, ds.p, dn1.p, dy1.p, kh, vh, dim, n, 1e-6f, s3, false, true);
+            ck(cudaStreamEndCapture(s3, &g3));
+            ck(cudaGraphInstantiate(&e3, g3, 0));
+            ck(cudaGraphDestroy(g3));
+            std::thread other([&] { tqllm_cuda::fn_gdn_release_workspaces(); });
+            other.join();
+            ck(cudaMemsetAsync(dy1.p, 0, dy1.n * sizeof(float), s3));
+            ck(cudaGraphLaunch(e3, s3));
+            ck(cudaStreamSynchronize(s3));
+            require(dy1.get() == r1, "cold side-stream capture or cross-thread release corrupted output");
+            ck(cudaGraphExecDestroy(e3));
+
+            // A worker thread's per-thread default-stream 6 MB decode slot is returned when the thread exits.
+            const size_t bytes_before_worker = tqllm_cuda::fn_gdn_workspace_bytes();
+            std::thread worker([&] {
+                tqllm_cuda::fn_gdn(dx1.p, da.p, db.p, dn.p, dw.p, ds.p, dn1.p, dy1.p, kh, vh, dim, n, 1e-6f, nullptr, false, true);
+                ck(cudaDeviceSynchronize());
+            });
+            worker.join();
+            require(tqllm_cuda::fn_gdn_workspace_bytes() == bytes_before_worker,
+                    "worker thread exit must release its default-stream GDN workspace");
+
+            // Every chat has its own accept stream: the workspace of a stream goes with it.
+            for (int iter = 0; iter < 4; ++iter) {
+                cudaStream_t own = nullptr;
+                ck(cudaStreamCreateWithFlags(&own, cudaStreamNonBlocking));
+                tqllm_cuda::fn_gdn(dx1.p, da.p, db.p, dn.p, dw.p, ds.p, dn1.p, dy1.p, kh, vh, dim, n, 1e-6f, own, false, true);
+                ck(cudaStreamSynchronize(own));
+                require(dy1.get() == r1, "fn_gdn on a fresh stream");
+                tqllm_cuda::fn_gdn_release_stream(own);
+                ck(cudaStreamDestroy(own));
+            }
+            require(tqllm_cuda::fn_gdn_workspace_bytes() == bytes_before_worker, "a finished stream must release its GDN workspace");
+        } catch (...) {
+            cudaStreamDestroy(s3); cudaStreamDestroy(s2); cudaStreamDestroy(s1);
+            throw;
+        }
+        ck(cudaStreamDestroy(s3)); ck(cudaStreamDestroy(s2)); ck(cudaStreamDestroy(s1));
+    }
+
+    // 3. seqs.count > kMax and seqs.off < 0 validation on fn_gdn_multi / fn_gdn_fused_multi.
+    {
+        Device<float> buf(16);
+        tqllm_cuda::GdnSeqs bad_s{};
+        bad_s.count = tqllm_cuda::GdnSeqs::kMax + 1;
+        bool threw = false;
+        try { tqllm_cuda::fn_gdn_multi(buf.p, buf.p, buf.p, buf.p, buf.p, bad_s, buf.p, 2, 4, 128, 1e-6f, nullptr); }
+        catch (const std::invalid_argument &) { threw = true; }
+        require(threw, "fn_gdn_multi accepted seqs.count > kMax");
+
+        tqllm_cuda::GdnFusedSeqs bad_f{};
+        bad_f.count = tqllm_cuda::GdnFusedSeqs::kMax + 1;
+        threw = false;
+        try { tqllm_cuda::fn_gdn_fused_multi(buf.p, buf.p, buf.p, buf.p, buf.p, buf.p, bad_f, buf.p, 2, 4, 128, 1e-6f, nullptr); }
+        catch (const std::invalid_argument &) { threw = true; }
+        require(threw, "fn_gdn_fused_multi accepted seqs.count > kMax");
+
+        bad_f.count = 1;
+        bad_f.off[0] = -1;
+        bad_f.n[0] = 1;
+        bad_f.history[0] = buf.p;
+        bad_f.next_history[0] = buf.p + 1;
+        bad_f.state[0] = buf.p + 2;
+        bad_f.next_state[0] = buf.p + 3;
+        threw = false;
+        try { tqllm_cuda::fn_gdn_fused_multi(buf.p, buf.p, buf.p, buf.p, buf.p, buf.p, bad_f, buf.p, 2, 4, 128, 1e-6f, nullptr); }
+        catch (const std::invalid_argument &) { threw = true; }
+        require(threw, "fn_gdn_fused_multi accepted negative seqs.off");
+    }
+    std::puts("Flash-Next GDN C=16 WY + dual-stream/capture pool + seqs validation: PASS");
+}
 int main(int argc, char ** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--shape-overflow") { shape_overflow_test(); return 0; }
@@ -416,6 +535,7 @@ int main(int argc, char ** argv) {
         gate_test(legacy); if (legacy) return 0;
         shape_overflow_test();
         graph_workspace_lifetime_test();
+        wy_c16_and_pool_test();
         for (int n : {1, 5, 17}) for (float scale : {0.f, 1e-8f, .4f}) recurrence_test(2, 6, 32, n, scale);
         recurrence_test(4, 12, 256, 5, .4f);
         recurrence_test(16, 48, 128, 5, .4f);

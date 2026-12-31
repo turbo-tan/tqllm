@@ -482,7 +482,7 @@ struct DecodeModel {
     const uint64_t graph_owner = tqllm::flashnext::next_graph_owner();
     static std::set<const void *> & finished_models() { static std::set<const void *> s; return s; }
     ~DecodeModel() { release_multi_graphs(this); clear_accept_graphs(); full_graphs.clear(); mtp_graphs.clear(); release_decode_graphs(graph_owner); if (tqllm::debug_on("graphs")) finished_models().insert(this);
-                     if (accept_stream) { cudaStreamSynchronize(accept_stream); cudaStreamDestroy(accept_stream); }
+                     if (accept_stream) { cudaStreamSynchronize(accept_stream); tqllm_cuda::fn_gdn_release_stream(accept_stream); cudaStreamDestroy(accept_stream); }
                      if (accept_fork) cudaEventDestroy(accept_fork); if (accept_done) cudaEventDestroy(accept_done);
                      if (copy_stream) { cudaStreamSynchronize(copy_stream); cudaStreamDestroy(copy_stream); }
                      if (miss_stream) { experts.release_miss_stream(miss_stream); if (mtp_experts) mtp_experts->release_miss_stream(miss_stream);
