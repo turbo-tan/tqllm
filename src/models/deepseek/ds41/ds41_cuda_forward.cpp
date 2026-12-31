@@ -990,6 +990,58 @@ void Ds41Cuda::project_experts_a8(int local_layer, const Mat &g, const Mat &u, c
                           a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, dn_ex_b, s()));
 }
 
+Ds41VerifyDedupCounts Ds41Cuda::upload_a8_verify_dedup(const int *slots, const uint8_t *missed, int n) {
+    static_assert(2u + size_t(kDs41VerifyDedupStride) <= 2u * size_t(kDs41VerifyDedupStride));
+    const int K = cfg.n_experts_used;
+    if (!pinned_dmap || !verify_dmap || n <= 0 || K <= 0 || n > chunk)
+        throw std::logic_error("deepseek41: A8 verify dedup batch exceeds verify_dmap capacity");
+    const Ds41VerifyDedupCounts dp = ds41_fill_a8_verify_dedup_maps(slots, missed, n, K, pinned_dmap);
+    if (dp.gu_ints > 0) {
+        const size_t total_asg = size_t(n) * size_t(K);
+        ds41_check(cudaMemcpyAsync(verify_dmap, pinned_dmap, (2u * total_asg + dp.gu_ints) * sizeof(int),
+                                  cudaMemcpyHostToDevice, s()), "uploading A8 verify dedup maps");
+    }
+    return dp;
+}
+
+void Ds41Cuda::project_a8_verify_phase(int local_layer, const Mat &g, const Mat &u, const Mat &d, int n,
+                                       float limit, const A8Act *pre_shared, const Ds41VerifyDedupCounts &dp,
+                                       bool miss_phase) {
+    const int groups = miss_phase ? dp.miss_groups : dp.hit_groups;
+    if (groups <= 0) return;
+    const int K = cfg.n_experts_used;
+    const int total_asg = n * K;
+    const int *d_slots = verify_dmap + (miss_phase ? size_t(total_asg) : size_t(0));
+    const int *d_dedup = verify_dmap + 2u * size_t(total_asg) +
+                         (miss_phase ? size_t(dp.hit_groups) * size_t(kDs41VerifyDedupStride) : size_t(0));
+    const A8ExpertRoutes routes{d_slots, nullptr, nullptr, n, K, 0, 0, d_dedup, groups};
+    project_experts_a8(local_layer, g, u, d, x, routes, total_asg, limit, down_b, pre_shared);
+}
+
+void Ds41Cuda::run_verify_a8_dedup(int local_layer, const Mat &g, const Mat &u, const Mat &d,
+                                   const std::vector<int> &slots, int n, float limit) {
+    const int total_asg = n * cfg.n_experts_used;
+    if (int(slots.size()) != total_asg)
+        throw std::logic_error("deepseek41: verify A8 dedup slots size mismatch");
+    const auto &missed = bank->last_missed();
+    const bool have_missed = (missed.size() == slots.size());
+    const Ds41VerifyDedupCounts dp = upload_a8_verify_dedup(slots.data(), have_missed ? missed.data() : nullptr, n);
+    if (dp.hit_asgs + dp.miss_asgs != total_asg)
+        throw std::logic_error("deepseek41: verify A8 dedup plan does not cover every assignment");
+    const A8Act ver_sa = cfg.n_expert_shared ? pre_shared_moe_a8(local_layer, n) : A8Act{};
+    const A8Act *ver_psa = ver_sa.q ? &ver_sa : nullptr;
+    if (dp.hit_groups > 0 && dp.miss_groups > 0) {
+        project_a8_verify_phase(local_layer, g, u, d, n, limit, ver_psa, dp, /*miss_phase=*/false);
+        bank->wait_misses();
+        lap(Ds41Prof::load);
+        project_a8_verify_phase(local_layer, g, u, d, n, limit, ver_psa, dp, /*miss_phase=*/true);
+    } else {
+        if (!have_missed || dp.miss_groups > 0) bank->wait_misses();
+        lap(Ds41Prof::load);
+        project_a8_verify_phase(local_layer, g, u, d, n, limit, ver_psa, dp, /*miss_phase=*/dp.hit_groups == 0);
+    }
+}
+
 void Ds41Cuda::project_experts(int local_layer, const Mat &g, const Mat &u, const Mat &d,
                                const float *x_f32, const __half *xh,
                                const int *slot_ids, int n, int topk, float limit, __nv_bfloat16 *out_b,

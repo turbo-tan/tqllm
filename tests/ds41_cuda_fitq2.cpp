@@ -378,17 +378,53 @@ void test_fitq2_target_end_to_end(const std::string &parent_dir) {
         const std::vector<uint32_t> p_v(gp.begin(), gp.begin() + 32);
         const std::vector<uint32_t> v_blk(gp.begin() + 32, gp.begin() + 37);
         const int vn = int(v_blk.size());
-        std::vector<uint32_t> ref_vnext(size_t(vn), 0u);
-        std::vector<float> ref_vlg(size_t(vn) * size_t(gV), 0.f);
-        {
-            auto ref_v = make_ds41_engine(gg, gcfg, gctx, gfull, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
-            ref_v->set_ignore_eos(true);
-            check(ref_v->prefill_state(p_v, 0), "FITQ2 verify dedup: full-bank prefill_state");
-            ref_v->verify(v_blk.data(), vn, 32u, ref_vnext.data());
-            ds41_check(cudaMemcpy(ref_vlg.data(), ref_v->verify_logits(), ref_vlg.size() * sizeof(float),
-                                  cudaMemcpyDeviceToHost), "copying FITQ2 full-bank verify logits");
-            ref_v->commit(0);
-        }
+        std::vector<uint32_t> ref_vnext, part_vnext;
+        std::vector<float> ref_vlg, part_vlg;
+        auto verify_bank = [&](size_t budget, std::vector<uint32_t> &vnext, std::vector<float> &vlg,
+                               const char *label, bool expect_split_wave) {
+            auto eng = make_ds41_engine(gg, gcfg, gctx, gfull, {}, budget, /*reference_quant=*/true, 0, nullptr, false);
+            eng->set_ignore_eos(true);
+            auto &ds = static_cast<Ds41Cuda &>(*eng);
+            check(eng->prefill_state(p_v, 0), std::string("FITQ2 verify dedup (") + label + "): prefill_state");
+            std::vector<std::vector<int>> res_before(size_t(gcfg.n_layer));
+            if (expect_split_wave) {
+                for (int l = 0; l < gcfg.n_layer; ++l) res_before[size_t(l)] = ds.bank->resident_experts(l);
+            }
+            vnext.assign(size_t(vn), 0u);
+            eng->verify(v_blk.data(), vn, 32u, vnext.data());
+            if (expect_split_wave) {
+                bool saw_split_wave = false;
+                for (int l = 0; l < gcfg.n_layer; ++l) {
+                    const auto &routes = ds.verify_pending.layer_routes[size_t(l)];
+                    std::vector<int> uniq = routes;
+                    std::sort(uniq.begin(), uniq.end());
+                    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+                    bool has_hit = false, has_miss = false;
+                    for (int e : uniq) {
+                        const bool res = std::find(res_before[size_t(l)].begin(), res_before[size_t(l)].end(), e) !=
+                                         res_before[size_t(l)].end();
+                        has_hit |= res;
+                        has_miss |= !res;
+                    }
+                    if (ds.bank->slots(l) < gcfg.n_experts && int(uniq.size()) <= ds.bank->slots(l) &&
+                        ds.bank->fits_together(l, uniq) && has_hit && has_miss)
+                        saw_split_wave = true;
+                }
+                check(saw_split_wave,
+                      "FITQ2 partial-bank verify(5) exercised single-wave split hit+miss overlap in run_verify_a8_dedup");
+            }
+            vlg.assign(size_t(vn) * size_t(gV), 0.f);
+            ds41_check(cudaMemcpy(vlg.data(), eng->verify_logits(), vlg.size() * sizeof(float),
+                                  cudaMemcpyDeviceToHost), "copying FITQ2 verify logits");
+            eng->commit(0);
+        };
+        verify_bank(0, ref_vnext, ref_vlg, "full-bank", false);
+        // Bounded partial bank (< 8 slots, no HostTier) exercises split hit+miss overlap in run_verify_a8_dedup().
+        const size_t part_budget = size_t(gcfg.n_layer) * 6u * 3u * size_t(gt.bytes / gt.ne[2]);
+        verify_bank(part_budget, part_vnext, part_vlg, "partial-bank", true);
+        check(part_vnext == ref_vnext &&
+                  std::memcmp(part_vlg.data(), ref_vlg.data(), part_vlg.size() * sizeof(float)) == 0,
+              "FITQ2 partial-bank (hit+miss overlap) verify(5) A8 dedup matches full-bank bitwise");
         for (bool compact_tier : {false, true}) {
             auto eng = make_ds41_engine(gg, gcfg, gctx, gfull, {}, cap2_budget, /*reference_quant=*/true, 0, nullptr, false);
             eng->set_ignore_eos(true);

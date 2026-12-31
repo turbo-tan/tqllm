@@ -681,7 +681,7 @@ struct Ds41VerifyDedupCounts {
     int miss_groups = 0;
     int hit_asgs = 0;
     int miss_asgs = 0;
-    size_t gu_ints = 0;  // == dn_ints == size_t(hit_groups + miss_groups) * kDs41VerifyDedupStride
+    size_t gu_ints = 0;  // size_t(hit_groups + miss_groups) * kDs41VerifyDedupStride; == dn_ints when !identity_out
 };
 
 struct Ds41VerifyDedupPlan {
@@ -694,12 +694,16 @@ struct Ds41VerifyDedupPlan {
 };
 
 // Zero-allocation hit-first dedup map builder writing straight into caller-owned `dst_gu` / `dst_dn`
-// (when `dst_dn == nullptr`, writes `dn_map` contiguously at `dst_gu + gu_ints` for a single H2D upload).
-// Caller must provide capacity >= n * K * kDs41VerifyDedupStride ints per map (2x when `dst_dn == nullptr`).
+// (when `dst_dn == nullptr` and `!identity_out`, writes `dn_map` contiguously at `dst_gu + gu_ints` for a single H2D upload).
+// When `identity_out` is true (A8 expert dedup), writes only `dst_gu` with original assignment index `a` in output slots
+// and treats `missed == nullptr` as all-hits.
+// Caller must provide capacity >= n * K * kDs41VerifyDedupStride ints per map (2x when `!identity_out && !dst_dn`).
 inline Ds41VerifyDedupCounts ds41_fill_verify_dedup_maps(const int *slots, const uint8_t *missed,
-                                                         int n, int K, int *dst_gu, int *dst_dn = nullptr) {
+                                                         int n, int K, int *dst_gu, int *dst_dn = nullptr,
+                                                         bool identity_out = false) {
     Ds41VerifyDedupCounts out{};
-    if (n <= 0 || K <= 0 || n > std::numeric_limits<int>::max() / K || !slots || !missed || !dst_gu) return out;
+    if (n <= 0 || K <= 0 || n > std::numeric_limits<int>::max() / K || !slots || (!identity_out && !missed) || !dst_gu)
+        return out;
     const int total = n * K;
     // Stack-backed intrusive bucket list avoids per-bucket heap allocations on verify (total <= 128).
     constexpr int kStackMax = 128;
@@ -724,7 +728,7 @@ inline Ds41VerifyDedupCounts ds41_fill_verify_dedup_maps(const int *slots, const
     for (int a = 0; a < total; ++a) {
         const int sl = slots[size_t(a)];
         if (sl < 0) continue;  // assignment skipped by GPU launch (e.g. executed on CPU host-tier lane)
-        const uint8_t ms = missed[size_t(a)] != 0 ? 1u : 0u;
+        const uint8_t ms = (missed && missed[size_t(a)] != 0) ? 1u : 0u;
         int bi = -1;
         for (int i = 0; i < n_buckets; ++i) {
             if (b_slot[i] == sl && b_miss[i] == ms) {
@@ -752,9 +756,9 @@ inline Ds41VerifyDedupCounts ds41_fill_verify_dedup_maps(const int *slots, const
     out.gu_ints = map_ints;
     if (map_ints == 0) return out;
     int *gu = dst_gu;
-    int *dn = dst_dn ? dst_dn : (dst_gu + map_ints);
+    int *dn = identity_out ? nullptr : (dst_dn ? dst_dn : (dst_gu + map_ints));
     std::fill_n(gu, map_ints, 0);
-    std::fill_n(dn, map_ints, 0);
+    if (dn) std::fill_n(dn, map_ints, 0);
     int compact = 0;
     size_t g_pos = 0;
     auto emit_phase = [&](uint8_t want_miss) {
@@ -768,16 +772,20 @@ inline Ds41VerifyDedupCounts ds41_fill_verify_dedup_maps(const int *slots, const
                 const size_t base = g_pos * size_t(kDs41VerifyDedupStride);
                 gu[base + 0] = b_slot[i];
                 gu[base + 1] = cnt;
-                dn[base + 0] = b_slot[i];
-                dn[base + 1] = cnt;
+                if (dn) {
+                    dn[base + 0] = b_slot[i];
+                    dn[base + 1] = cnt;
+                }
                 for (int c = 0; c < cnt; ++c) {
                     const int a = cur;
                     cur = next_asg[cur];
-                    const int idx = compact++;
+                    const int idx = identity_out ? a : compact++;
                     gu[base + 2 + size_t(c)] = a / K;
                     gu[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = idx;
-                    dn[base + 2 + size_t(c)] = idx;
-                    dn[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = a;
+                    if (dn) {
+                        dn[base + 2 + size_t(c)] = idx;
+                        dn[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = a;
+                    }
                 }
                 rem -= cnt;
                 ++g_pos;
@@ -796,6 +804,23 @@ inline Ds41VerifyDedupCounts ds41_fill_verify_dedup_maps(const int *slots, const
     emit_phase(0u);
     emit_phase(1u);
     return out;
+}
+
+// Hit-first A8 dedup map builder (FITQ / FITQ 2.0): packs [hit_slots (total), miss_slots (total),
+// hit_dedup_groups, miss_dedup_groups] contiguously into `dst` for a single H2D upload.
+// Caller must provide capacity >= total * (2 + kDs41VerifyDedupStride) ints.
+inline Ds41VerifyDedupCounts ds41_fill_a8_verify_dedup_maps(const int *slots, const uint8_t *missed,
+                                                            int n, int K, int *dst) {
+    Ds41VerifyDedupCounts out{};
+    if (n <= 0 || K <= 0 || n > std::numeric_limits<int>::max() / K || !slots || !dst) return out;
+    const int total = n * K;
+    for (int a = 0; a < total; ++a) {
+        const int sl = slots[size_t(a)];
+        const bool is_miss = missed && missed[size_t(a)] != 0;
+        dst[size_t(a)] = (sl >= 0 && !is_miss) ? sl : -1;
+        dst[size_t(total) + size_t(a)] = (sl >= 0 && is_miss) ? sl : -1;
+    }
+    return ds41_fill_verify_dedup_maps(slots, missed, n, K, dst + 2 * size_t(total), nullptr, /*identity_out=*/true);
 }
 
 inline Ds41VerifyDedupPlan ds41_build_verify_dedup_maps(const std::vector<int> &slots,

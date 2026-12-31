@@ -962,6 +962,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     const A8Act *pre_psa = pre_sa.q ? &pre_sa : nullptr;
     bool has_gpu_prom = false;
     bool can_dedup = false;
+    Ds41VerifyDedupCounts a8_dp{};
     auto & dedup_slices = sc.dedup_slices;
     dedup_slices.clear();
     int n_gpu_hit_1 = 0, n_gpu_prom_1 = 0;
@@ -1039,6 +1040,9 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                     }
                     dedup_slices.push_back(sl);
                 }
+            } else if (has_a8_experts(g, u, d)) {
+                a8_dp = upload_a8_verify_dedup(full_slots.data(), full_missed.data(), n);
+                project_a8_verify_phase(local_layer, g, u, d, n, limit, pre_psa, a8_dp, false);
             } else {
                 for (int a = 0; a < total_asg; ++a) {
                     const bool is_gpu = full_slots[size_t(a)] >= 0;
@@ -1068,6 +1072,8 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                                                limit, down_b + size_t(sl.t0) * size_t(K) * size_t(H));
                     }
                 }
+            } else if (a8_dp.gu_ints > 0) {
+                project_a8_verify_phase(local_layer, g, u, d, n, limit, pre_psa, a8_dp, true);
             } else {
                 project_experts(local_layer, g, u, d, x, xh, verify_dmap + total_asg, n, K, limit, down_b, pre_psa);
             }
@@ -1580,41 +1586,40 @@ void Ds41Cuda::run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int
                 lap(Ds41Prof::load);
                 run_phase(0, dp.hit_groups + dp.miss_groups, 0, dp.hit_asgs + dp.miss_asgs);
             }
-            moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), n);
-            if (do_hc_post) ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
-            lap(Ds41Prof::expert);
-            return;
-        }
-        const auto &missed = bank->last_missed();
-        bool any_hit = false, any_miss = false;
-        if (missed.size() == slots.size()) {
-            for (uint8_t m : missed) {
-                any_hit |= (m == 0);
-                any_miss |= (m != 0);
-            }
-        }
-        const A8Act ver_sa = cfg.n_expert_shared ? pre_shared_moe_a8(local_layer, n) : A8Act{};
-        const A8Act *ver_psa = ver_sa.q ? &ver_sa : nullptr;
-        if (any_hit && any_miss) {
-            // Overlap hit expert compute with async PCIe DMA of missing experts. Every banked WeightFormat
-            // skips id == -1 without touching other rows, so the two passes are bit-identical to one pass.
-            for (int a = 0; a < total_asg; ++a) {
-                pinned_dmap[a] = missed[size_t(a)] ? -1 : slots[size_t(a)];
-                pinned_dmap[total_asg + a] = missed[size_t(a)] ? slots[size_t(a)] : -1;
-            }
-            ds41_check(cudaMemcpyAsync(verify_dmap, pinned_dmap, 2 * size_t(total_asg) * sizeof(int),
-                                      cudaMemcpyHostToDevice, s()), "uploading verify split expert slot IDs");
-            project_experts(local_layer, g, u, d, x, xh, verify_dmap, n, K, limit, down_b, ver_psa);
-            bank->wait_misses();
-            lap(Ds41Prof::load);
-            project_experts(local_layer, g, u, d, x, xh, verify_dmap + total_asg, n, K, limit, down_b, ver_psa);
+        } else if (has_a8_experts(g, u, d)) {
+            run_verify_a8_dedup(local_layer, g, u, d, slots, n, limit);
         } else {
-            std::copy(slots.begin(), slots.end(), pinned_experts);
-            ds41_check(cudaMemcpyAsync(expert_ids, pinned_experts, slots.size() * sizeof(int),
-                                      cudaMemcpyHostToDevice, s()), "uploading verify expert slot IDs");
-            if (any_miss || missed.size() != slots.size()) bank->wait_misses();
-            lap(Ds41Prof::load);
-            project_experts(local_layer, g, u, d, x, xh, expert_ids, n, K, limit, down_b, ver_psa);
+            const auto &missed = bank->last_missed();
+            bool any_hit = false, any_miss = false;
+            if (missed.size() == slots.size()) {
+                for (uint8_t m : missed) {
+                    any_hit |= (m == 0);
+                    any_miss |= (m != 0);
+                }
+            }
+            const A8Act ver_sa = cfg.n_expert_shared ? pre_shared_moe_a8(local_layer, n) : A8Act{};
+            const A8Act *ver_psa = ver_sa.q ? &ver_sa : nullptr;
+            if (any_hit && any_miss) {
+                // Overlap hit expert compute with async PCIe DMA of missing experts. Every banked WeightFormat
+                // skips id == -1 without touching other rows, so the two passes are bit-identical to one pass.
+                for (int a = 0; a < total_asg; ++a) {
+                    pinned_dmap[a] = missed[size_t(a)] ? -1 : slots[size_t(a)];
+                    pinned_dmap[total_asg + a] = missed[size_t(a)] ? slots[size_t(a)] : -1;
+                }
+                ds41_check(cudaMemcpyAsync(verify_dmap, pinned_dmap, 2 * size_t(total_asg) * sizeof(int),
+                                          cudaMemcpyHostToDevice, s()), "uploading verify split expert slot IDs");
+                project_experts(local_layer, g, u, d, x, xh, verify_dmap, n, K, limit, down_b, ver_psa);
+                bank->wait_misses();
+                lap(Ds41Prof::load);
+                project_experts(local_layer, g, u, d, x, xh, verify_dmap + total_asg, n, K, limit, down_b, ver_psa);
+            } else {
+                std::copy(slots.begin(), slots.end(), pinned_experts);
+                ds41_check(cudaMemcpyAsync(expert_ids, pinned_experts, slots.size() * sizeof(int),
+                                          cudaMemcpyHostToDevice, s()), "uploading verify expert slot IDs");
+                if (any_miss || missed.size() != slots.size()) bank->wait_misses();
+                lap(Ds41Prof::load);
+                project_experts(local_layer, g, u, d, x, xh, expert_ids, n, K, limit, down_b, ver_psa);
+            }
         }
         moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), n);
         if (do_hc_post) ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
