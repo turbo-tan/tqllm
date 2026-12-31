@@ -255,6 +255,18 @@ void exl3_parts(const fs::path & dir) {
         }
     }
     check(exact, "the 8-bit table read by row, across shards and heads");
+    auto refused = [](auto && fn) { try { fn(); } catch (const std::exception &) { return true; } return false; };
+    check(refused([&] { t.gather({6}, got.data()); }), "a row beyond the 8-bit table is refused");
+    auto broken = [&](const std::string & name, T value) {
+        auto bad = ng; bad["n." + name] = std::move(value);
+        write_safetensors(dir / "bad.safetensors", bad);
+        return refused([&] { (void) h.ng8_table("bad.safetensors", "n."); });
+    };
+    check(broken("head_offsets", {"I64", {2}, bytes_of(std::vector<int64_t>{1, 4})}), "head offsets that do not start at 0 are refused");
+    check(broken("head_bias", {"F16", {0, 128}, {}}), "a table without heads is refused");
+    fs::copy_file(dir / "ngram.safetensors", dir / "cut.safetensors", fs::copy_options::overwrite_existing);
+    fs::resize_file(dir / "cut.safetensors", fs::file_size(dir / "cut.safetensors") - 64);
+    check(refused([&] { (void) h.ng8_table("cut.safetensors", "n."); }), "a file that ends before its data is refused");
 }
 }  // namespace
 

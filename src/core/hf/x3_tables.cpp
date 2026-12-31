@@ -121,13 +121,13 @@ GgufTensor HfFolder::ng8_table(const std::string & file, const std::string & pre
         return it->second;
     };
     const SafeTensor & hb = get("head_bias"), & ho = get("head_offsets");
-    if (hb.dtype != "F16" || hb.shape.size() != 2 || hb.shape[1] != 128 || ho.dtype != "I64" || ho.bytes != hb.shape[0] * 8)
+    if (hb.dtype != "F16" || hb.shape.size() != 2 || hb.shape[1] != 128 || !hb.shape[0] || hb.bytes != hb.shape[0] * 256 || ho.dtype != "I64" || ho.bytes != hb.shape[0] * 8)
         throw std::runtime_error("hf: " + file + " head_bias / head_offsets");
     auto shards = std::make_shared<std::vector<SafeTensor>>();
     uint64_t rows = 0;
     for (int i = 0; index.count(prefix + "shard_" + std::to_string(i) + ".trellis"); ++i) {
         const SafeTensor & s = get("shard_" + std::to_string(i) + ".trellis");
-        if (s.dtype != "I16" || s.shape.size() != 2 || s.shape[1] != 65 || (i && s.shape != shards->front().shape))
+        if (s.dtype != "I16" || s.shape.size() != 2 || s.shape[1] != 65 || !s.shape[0] || s.bytes / 130 != s.shape[0] || s.bytes % 130 || (i && s.shape != shards->front().shape))
             throw std::runtime_error("hf: " + file + " is not a K8 row table");
         shards->push_back(s); rows += s.shape[0];
     }
@@ -135,11 +135,15 @@ GgufTensor HfFolder::ng8_table(const std::string & file, const std::string & pre
     auto bias = std::make_shared<std::vector<char>>(safetensors_read(hb));
     const auto raw = safetensors_read(ho);
     auto offsets = std::make_shared<std::vector<uint64_t>>(raw.size() / 8); std::memcpy(offsets->data(), raw.data(), raw.size());
+    if (offsets->front() || !std::is_sorted(offsets->begin(), offsets->end())) throw std::runtime_error("hf: " + file + " head_offsets do not ascend from 0");
     auto map = std::make_shared<os::MappedFile>((dir_ / file).string());
+    for (const SafeTensor & s : *shards)
+        if (s.begin > map->size() || s.bytes > map->size() - s.begin) throw std::runtime_error("hf: " + file + " ends before its data");
     GgufTensor t; t.type = GGML_F16; t.ne = {128, rows}; t.bytes = rows * 130;  // the stored size
     t.gather = [=](const std::vector<uint64_t> & want, float * out) {
         const uint64_t per = shards->front().shape[0];
         for (size_t i = 0; i < want.size(); ++i) {
+            if (want[i] >= rows) throw std::runtime_error("hf: " + file + " row out of range");
             const size_t head = size_t(std::upper_bound(offsets->begin(), offsets->end(), want[i]) - offsets->begin()) - 1;
             uint16_t row[65]; std::memcpy(row, map->data() + (*shards)[want[i] / per].begin + want[i] % per * 130, 130);
             x3dec::ng8_row(row, reinterpret_cast<const uint16_t *>(bias->data()) + head * 128, out + i * 128);

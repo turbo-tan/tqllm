@@ -203,7 +203,8 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
         if (h.has(e + "ngram_heads_vocab_sizes")) arr("ple.head_vocab_sizes", ints("ngram_heads_vocab_sizes"));
     }
 
-    const uint64_t vocab = (c.get("vocab_size") ? uint64_t(h.count("vocab_size")) : hf_dim(h.at(P + "embed_tokens.weight"), 0));
+    const uint64_t vocab = (c.get("vocab_size") ? uint64_t(h.count("vocab_size")) :
+                            hf_dim(h.at(P + (h.has(P + "embed_tokens.trellis") ? "embed_tokens.trellis" : "embed_tokens.weight")), 0));
     h.tokenizer(f, qwen4_moe ? "qwen4" : "qwen35", vocab);
 
     if (h.has(LM + ".trellis")) { map_exl3(h, f, P, LM, full); return; }
