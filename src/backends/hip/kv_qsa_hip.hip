@@ -1456,6 +1456,7 @@ namespace {
 
 struct KvBf16Hip final : KvFormat {
     const char * name() const override { return "bf16"; }
+    KvCodecs codecs() const override { return {{KvCodecId::Bf16, KvBasis::Raw}, {KvCodecId::Bf16, KvBasis::Raw}}; }
     bool selected_ok() const override { return true; }
     void attend_selected(const KvSelected & a) const override {
         const auto * k = static_cast<const __nv_bfloat16 *>(a.keys);
@@ -1485,6 +1486,17 @@ public:
     KvQsaQuantHip(std::string n, std::string s, tqllm_cuda::QsaKvKind kk, tqllm_cuda::QsaKvKind vk)
         : name_(std::move(n)), summary_(std::move(s)), k_kind_(kk), v_kind_(vk) {}
     const char * name() const override { return name_.c_str(); }
+    KvCodecs codecs() const override {  // as in src/formats/kv/kv_dense.cpp: an unknown codec is refused by Flash-Next
+        auto side = [](tqllm_cuda::QsaKvKind k) -> KvSideCodec {
+            switch (k) {
+                case tqllm_cuda::QsaKvKind::Bf16: return {KvCodecId::Bf16, KvBasis::Raw};
+                case tqllm_cuda::QsaKvKind::Q8: return {KvCodecId::RawQ8, KvBasis::Raw};
+                case tqllm_cuda::QsaKvKind::Q4: return {KvCodecId::RawQ4, KvBasis::Raw};
+            }
+            return {};
+        };
+        return {side(k_kind_), side(v_kind_)};
+    }
     KvProvenance provenance() const override { return {summary_.c_str(), "TQLLM", "tqllm", "Apache-2.0", "own"}; }
     size_t key_bytes(int64_t context, int kvheads, int head_dim) const override {
         const size_t blk = size_t(std::max(1, head_dim)) / 32;
