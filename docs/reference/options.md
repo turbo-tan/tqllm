@@ -253,6 +253,7 @@ Opt-in fail-closed hydration and export of Mindfall MongrelKV pages (`MKKV` v1/v
 | `--mongrel-kv-base-fingerprint PATH` | | pin `vo_basis_sha256` and `is_oscar_rv_folded` from `mindfall_base_fingerprint.json` |
 | `--mongrel-kv-system-prompt-sha256 HEX` | | pin the expected lowercase 64-hex SHA-256 of the effective system prompt |
 | `--mongrel-kv-require-manifest` | off | require a verified `.manifest.json` and `.raw` sidecar checksum on every MongrelKV request |
+| `--mongrel-kv-immutable-path-cache` | off | opt-in bounded path-keyed validation cache for immutable content-addressed pages under `--enable-mongrel-kv-dir` (always enforces request CRC32/SHA-256 pins and invalidates on write/export) |
 
 ### Memory fit and prefill
 
