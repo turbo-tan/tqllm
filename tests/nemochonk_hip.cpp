@@ -1,4 +1,5 @@
 // AMD ROCm/HIP unit and end-to-end parity tests for NemoChonk (BF16 + MXFP4 on wave32 RDNA3/RDNA4).
+#include "dev_alloc.cuh"
 #include "device_caps.hpp"
 #include "engine.hpp"
 #include "fp8_gemm.cuh"
@@ -11,6 +12,7 @@
 #include "nemochonk_config.hpp"
 #include "nemochonk_cpu_ref.hpp"
 #include "nemochonk_cuda.hpp"
+#include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_cuda_test_util.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_mini_model.hpp"
@@ -1796,6 +1798,94 @@ void test_end_to_end_engine_parity() {
     std::filesystem::remove_all(dir);
 }
 
+void test_lazy_vmm_kv() {
+    auto mem = make_kv_memory(nullptr);
+    CHECK(mem != nullptr);
+    const size_t gran = mem->granule();
+    if (gran == 0) {
+        std::fprintf(stderr, "nemochonk-hip: lazy VMM KV skipped (device lacks VMM)\n");
+        return;
+    }
+
+    const size_t before = tqllm_cuda::dev_bytes();
+    constexpr int kLayers = 2;
+    constexpr size_t kKeyRow = 512u;
+    constexpr size_t kValRow = 512u;
+    constexpr size_t kIkRow = 256u;
+    // Choose init_rows = exactly 1 granule of K (4096 rows at 2 MiB) and max_rows = 3 granules (12288 rows).
+    const int init_rows = int(gran / kKeyRow);
+    const int max_rows = init_rows * 3;
+    CHECK(init_rows > 0 && max_rows > init_rows);
+
+    {
+        NemoChonkKv dsa_kv;
+        NemoChonkKv ik_kv;
+        dsa_kv.init(*mem, kLayers, max_rows, kKeyRow, kValRow, init_rows);
+        ik_kv.init(*mem, kLayers, max_rows, kIkRow, 0u, init_rows);
+
+        CHECK(dsa_kv.lazy() && ik_kv.lazy());
+        CHECK(dsa_kv.mapped_bytes() < dsa_kv.full_bytes());
+        CHECK(ik_kv.mapped_bytes() < ik_kv.full_bytes());
+        CHECK(tqllm_cuda::dev_bytes() == before + dsa_kv.mapped_bytes() + ik_kv.mapped_bytes());
+        CHECK(ik_kv.base(0, false) == nullptr);
+
+        void * const k0 = dsa_kv.base(0, true);
+        void * const v1 = dsa_kv.base(1, false);
+        void * const ik0 = ik_kv.base(0, true);
+        CHECK(k0 != nullptr && v1 != nullptr && ik0 != nullptr);
+
+        auto write_row = [](void * base, size_t row, size_t row_b, uint8_t pat) {
+            std::vector<uint8_t> buf(row_b, pat);
+            CHECK(cudaMemcpy(static_cast<char *>(base) + row * row_b, buf.data(), row_b,
+                             cudaMemcpyHostToDevice) == cudaSuccess);
+        };
+        auto check_row = [](const void * base, size_t row, size_t row_b, uint8_t pat) {
+            std::vector<uint8_t> exp(row_b, pat), got(row_b, 0u);
+            CHECK(cudaMemcpy(got.data(), static_cast<const char *>(base) + row * row_b, row_b,
+                             cudaMemcpyDeviceToHost) == cudaSuccess);
+            CHECK(got == exp);
+        };
+
+        // Seed granule-0 prefix sentinel before growing so survival across grow -> shrink -> regrow is proven.
+        const size_t prefix_row = size_t(init_rows - 1);
+        write_row(k0, prefix_row, kKeyRow, 0x3Cu);
+
+        // Grow to 2x init_rows: base pointers stay identical and new upper DSA granule is read/writable.
+        const size_t need_2x = dsa_kv.bytes_needed_for(init_rows * 2) + ik_kv.bytes_needed_for(init_rows * 2);
+        CHECK(need_2x > 0);
+        dsa_kv.ensure_mapped(init_rows * 2);
+        ik_kv.ensure_mapped(init_rows * 2);
+        CHECK(dsa_kv.base(0, true) == k0 && dsa_kv.base(1, false) == v1 && ik_kv.base(0, true) == ik0);
+        CHECK(tqllm_cuda::dev_bytes() == before + dsa_kv.mapped_bytes() + ik_kv.mapped_bytes());
+
+        const size_t mid_row = size_t(init_rows) + 37u;
+        write_row(k0, mid_row, kKeyRow, 0x5Au);
+        write_row(ik0, mid_row, kIkRow, 0xA5u);
+        check_row(k0, mid_row, kKeyRow, 0x5Au);
+        check_row(ik0, mid_row, kIkRow, 0xA5u);
+
+        // Shrink back to init_rows: frees upper granules, lowers dev_bytes(), and preserves granule-0 prefix.
+        CHECK(dsa_kv.can_shrink_to(init_rows));
+        CHECK(dsa_kv.shrink_to_rows(init_rows) + ik_kv.shrink_to_rows(init_rows) == need_2x);
+        CHECK(tqllm_cuda::dev_bytes() == before + dsa_kv.mapped_bytes() + ik_kv.mapped_bytes());
+        check_row(k0, prefix_row, kKeyRow, 0x3Cu);
+
+        // Re-grow to max_rows: probe top-most rows in BOTH dsa_kv (granule 2) and ik_kv (granule 1), then shrink ik_kv.
+        dsa_kv.ensure_mapped(max_rows);
+        ik_kv.ensure_mapped(max_rows);
+        CHECK(dsa_kv.mapped_bytes() == dsa_kv.full_bytes() && ik_kv.mapped_bytes() == ik_kv.full_bytes());
+        const size_t last_row = size_t(max_rows - 1);
+        write_row(v1, last_row, kValRow, 0xC3u);
+        write_row(ik0, last_row, kIkRow, 0x69u);
+        check_row(v1, last_row, kValRow, 0xC3u);
+        check_row(ik0, last_row, kIkRow, 0x69u);
+        check_row(k0, prefix_row, kKeyRow, 0x3Cu);
+        CHECK(ik_kv.can_shrink_to(init_rows) && ik_kv.shrink_to_rows(init_rows) > 0);
+    }
+    CHECK(tqllm_cuda::dev_bytes() == before);
+    std::fprintf(stderr, "nemochonk-hip: lazy VMM KV grow/shrink/reset OK (granule=%zu MiB)\n", gran >> 20);
+}
+
 }  // namespace
 
 int main() {
@@ -1810,6 +1900,7 @@ int main() {
     test_mxfp4_kernels();
     test_gdp_production_shape();
     test_moe_and_gumbel_and_dsa();
+    test_lazy_vmm_kv();
     test_end_to_end_engine_parity();
     std::puts("PASS: nemochonk-hip");
     return 0;
