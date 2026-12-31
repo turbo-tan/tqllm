@@ -261,6 +261,7 @@ public:
     void set_lora(const std::vector<float> & scales) override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override { return prefix_reuse(s, prompt, {}); }
     int64_t prompt_reused() const override { return reused_; }
+    bool prompt_cache_enabled() const override { return pc_on; }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const override;
     size_t kv_pool_layers() const { return size_t(std::count(cfg.full.begin(), cfg.full.end(), true)); }
 

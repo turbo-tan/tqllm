@@ -2,6 +2,7 @@
 // one of a server that keeps no conversation outside the slot (--prompt-park 0). Staged K/V has no flat copy on the card, so
 // a kept conversation copied the shared staging buffers and was written back into unmapped memory.
 // Real model: TQLLM_TEST_MODEL, a dense Qwen3.5 / 3.8 GGUF; else skipped. Also skipped where the card has no memory of its own.
+#include "../src/kv/conversation_state.hpp"
 #include "tqllm/model.hpp"
 
 #include <cuda_runtime.h>
@@ -47,6 +48,24 @@ std::vector<uint32_t> second_turn(const std::string & path, int park) {
     a.insert(a.end(), 200, 1234);
     return answer(m, a);
 }
+// the second turn of a conversation that kept the slot: it must take most of the prompt from the slot, answer like a cold
+// read, and the staged state must stay inside the engine (export and import are refused)
+bool follow_up_in_the_slot(const std::string & path, const std::vector<uint32_t> & cold) {
+    tqllm::EngineOptions o;
+    o.kv = "tq3";
+    o.kv_host = kHost;
+    o.ubatch = 1024;
+    tqllm::Model m(path, path, kContext, 1, o);
+    std::vector<uint32_t> a = talk(24000, 0);
+    answer(m, a);
+    const bool refused = !m.export_state(0) && !m.export_state_for(a, "") && !m.import_state(0, tqllm::StateBlob{}).empty();
+    a.insert(a.end(), 200, 1234);
+    const uint32_t kept = m.prefix_reuse(0, a);
+    const auto got = answer(m, a);
+    std::printf("same conversation: %u of %zu tokens kept, answer %s, cache reported %s, export and import %s\n", kept, a.size(),
+                got == cold ? "the same" : "NOT the same", m.prompt_cache_enabled() ? "on" : "OFF", refused ? "refused" : "NOT refused");
+    return kept > 20000 && got == cold && m.prompt_cache_enabled() && refused;
+}
 }  // namespace
 
 int main() {
@@ -62,5 +81,6 @@ int main() {
     const bool ok = !want.empty() && want == got;
     std::printf("kv_host_two_talks: %zu tokens without kept conversations, %zu by default: %s\n", want.size(), got.size(),
                 ok ? "the same, ok" : "FAILED, not the same");
-    return ok ? 0 : 1;
+    const bool in_slot = follow_up_in_the_slot(path, want);
+    return ok && in_slot ? 0 : 1;
 }

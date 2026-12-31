@@ -226,12 +226,13 @@ bool Qwen35Engine::share_kept(const std::vector<uint32_t> & prompt, const std::v
     shared_convs_.insert(conv); park_->retire(conv); return true;
 }
 std::unique_ptr<StateBlob> Qwen35Engine::export_state(int slot) {
-    if (!pc_on || slot < 0 || slot >= nslots) return nullptr;
+    if (!pc_on || kv_staged || slot < 0 || slot >= nslots) return nullptr;  // staged: no flat copy on the card, see park_init
     select_slot(slot); return kept_blob(false);
 }
 
 std::string Qwen35Engine::import_state(int slot, const StateBlob & blob) {
     if (!pc_on) return "conversation state import: needs the prompt cache (--prompt-cache on)";
+    if (kv_staged) return "conversation state import: not with old K/V in host memory (--kv-host)";
     if (slot < 0 || slot >= nslots) return "conversation state import: no slot " + std::to_string(slot);
     const uint32_t snap = blob.meta.positions;
     if (!snap || blob.meta.tokens.size() != snap) return "conversation state import: tokens: got " + std::to_string(blob.meta.tokens.size()) + ", want " + std::to_string(snap);
@@ -245,7 +246,7 @@ std::string Qwen35Engine::import_state(int slot, const StateBlob & blob) {
     StateBlob copy = blob; restore_kept(copy, false); pc_conv = ++conv_clock; return {};
 }
 std::unique_ptr<StateBlob> Qwen35Engine::export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) {
-    if (!pc_on) return nullptr;
+    if (!pc_on || kv_staged) return nullptr;
     uint32_t best = 0; int slot = -1;
     static const std::vector<ImageSpanKey> none;
     for (int s = 0; s < nslots; ++s) {
@@ -266,6 +267,7 @@ std::unique_ptr<StateBlob> Qwen35Engine::export_state_for(const std::vector<uint
 
 // a state fetched from another box into this box's park (a request whose prompt starts with it resumes from there)
 std::string Qwen35Engine::adopt_state(StateBlob blob) {
+    if (kv_staged) return "conversation state adopt: not with old K/V in host memory (--kv-host)";
     if (!pc_on || !park_) return "conversation state adopt: needs the prompt cache and the prompt park (--prompt-cache on, --np > 1)";
     const uint32_t snap = blob.meta.positions;
     if (!snap || blob.meta.tokens.size() != snap) return "conversation state adopt: tokens do not match the positions";
