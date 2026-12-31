@@ -10,6 +10,7 @@
 #include "gemma4_layout.hpp"
 #include "gguf.hpp"
 #include "mongrelkv.hpp"
+#include "mongrelkv_cache.hpp"
 
 #include <cuda_runtime.h>
 
@@ -426,6 +427,78 @@ void run_test(const fs::path & tmp) {
     check(gs4.captures == gs1.captures && gs4.invalidations == 0u && gs4.replays == gs3.replays + 5u,
           "Phase 4 cached sparse MKKV must preserve captured graph");
     eng_mk->clear_mongrel_kv(0);
+
+    // Phase 5a: Tampered page on a warm GPU cache hit must fail closed before mutating GPU state.
+    MongrelKvVerifiedPage tampered = verified;
+    if (tampered.page_bytes.empty() && tampered.shared_page_bytes) {
+        tampered.page_bytes = *tampered.shared_page_bytes;
+    }
+    tampered.shared_page_bytes.reset();
+    tampered.immutable_verified = false;
+    check(!tampered.page_bytes.empty(), "Phase 5a expected page bytes for tamper probe");
+    if (!tampered.page_bytes.empty()) {
+        tampered.page_bytes.back() ^= 0x5Au;
+        const std::string terr = eng_mk->inject_mongrel_kv(0, tampered);
+        check(!terr.empty() && terr.find("mongrel_kv_security_error") != std::string::npos,
+              "Phase 5a tampered GPU cache hit must return mongrel_kv_security_error, got: " + terr);
+        const auto out5a = run_greedy(*eng, p_norm3, 6u);
+        const auto lg5a = read_logits(*eng);
+        check(out5a == out3_base && max_abs_diff(lg5a, lg3_base) == 0.0f,
+              "Phase 5a failed tamper rejection must leave live GPU state untouched");
+    }
+
+    // Phase 5b: Host-cache generation invalidation must evict stale GPU cache entries and re-hydrate cleanly.
+    MongrelKvVerifiedPage gen_bumped = verified;
+    gen_bumped.cache_generation = verified.cache_generation + 1u;
+    const std::string inj5b = eng_mk->inject_mongrel_kv(0, gen_bumped);
+    check(inj5b.empty(), "Phase 5b generation-bumped inject failed: " + inj5b);
+    const auto out5b = run_greedy(*eng, p_suffix, 6u);
+    const auto lg5b = read_logits(*eng);
+    check(out5b == out2_ref && max_abs_diff(lg5b, lg2_ref) == 0.0f,
+          "Phase 5b generation-bumped parity mismatch");
+    eng_mk->clear_mongrel_kv(0);
+
+    // Phase 5c: Bounded LRU eviction past kMongrelKvGpuCacheMaxEntries (8) preserves exactness and CUDA health.
+    const size_t n_evict_pages = kMongrelKvGpuCacheMaxEntries + 2u;
+    std::vector<MongrelKvVerifiedPage> extra_pages;
+    extra_pages.reserve(n_evict_pages);
+    for (size_t i = 0; i < n_evict_pages; ++i) {
+        std::vector<uint32_t> doc = doc_prefix;
+        doc[0] = static_cast<uint32_t>((doc[0] + i + 1u) % 60u);
+        std::vector<uint8_t> wire;
+        const std::string xe = ref_mk->export_mongrel_kv(0, doc, eopts, wire);
+        check(xe.empty() && !wire.empty(), "Phase 5c export failed for page " + std::to_string(i));
+        MongrelKvLoadRequest xreq;
+        xreq.has_inline_page = true;
+        xreq.inline_page_bytes = wire;
+        xreq.tenant_id = "graph-evict-" + std::to_string(i);
+        MongrelKvVerifiedPage xp;
+        const auto xl = load_and_verify_mongrel_kv(cfg, xreq, xp);
+        check(xl.ok(), "Phase 5c load_and_verify failed for page " + std::to_string(i));
+        xp.cache_generation = gen_bumped.cache_generation;
+        const std::string xi = eng_mk->inject_mongrel_kv(0, xp);
+        check(xi.empty(), "Phase 5c inject failed for page " + std::to_string(i) + ": " + xi);
+        eng_mk->clear_mongrel_kv(0);
+        extra_pages.push_back(std::move(xp));
+    }
+    // Re-inject evicted oldest page (miss + re-populate) and hot newest page (cache hit), verifying parity.
+    for (size_t idx : {size_t(0u), n_evict_pages - 1u}) {
+        check(eng_mk->inject_mongrel_kv(0, extra_pages[idx]).empty(),
+              "Phase 5c re-inject eng failed for idx " + std::to_string(idx));
+        check(ref_mk->inject_mongrel_kv(0, extra_pages[idx]).empty(),
+              "Phase 5c re-inject ref failed for idx " + std::to_string(idx));
+        const auto oe = run_greedy(*eng, p_suffix, 4u);
+        const auto le = read_logits(*eng);
+        const auto orf = run_greedy(*ref, p_suffix, 4u);
+        const auto lrf = read_logits(*ref);
+        check(oe == orf && max_abs_diff(le, lrf) == 0.0f,
+              "Phase 5c post-eviction parity mismatch for idx " + std::to_string(idx));
+        eng_mk->clear_mongrel_kv(0);
+        ref_mk->clear_mongrel_kv(0);
+    }
+    const GraphStats gs5 = get_graph_stats(*eng);
+    check(gs5.captures == gs1.captures && gs5.invalidations == 0u,
+          "Phase 5 must never invalidate captured decode graphs");
 
     // Eager reference stayed strictly non-graph throughout all phases.
     const GraphStats gs_ref = get_graph_stats(*ref);

@@ -21,8 +21,13 @@
 #include "expert_read_pool.hpp"
 #include "expert_fetch_queue.hpp"
 #include "fn_host_tier.hpp"
+#include "host_staging.hpp"
+#if TQLLM_ENABLE_MONGRELKV
+#include "mongrelkv_cache.hpp"
+#endif
 #include "core/pinned_host.hpp"
 #include <atomic>
+#include <list>
 #include <thread>
 
 namespace tqllm::flashnext {
@@ -40,7 +45,51 @@ struct FnServe {
         if (dfl_d_ids) { (void) cudaFree(dfl_d_ids); dfl_d_ids = nullptr; dfl_d_ids_cap = 0; }
         if (dfl_h_ids) { (void) cudaFreeHost(dfl_h_ids); dfl_h_ids = nullptr; dfl_h_ids_cap = 0; }
     }
-    ~FnServe() { release_dfl_ids(); }
+#if TQLLM_ENABLE_MONGRELKV
+    struct MkQsaGpuSlab {
+        uint32_t layer_id = 0;
+        size_t k_bytes = 0;
+        size_t v_bytes = 0;
+        std::unique_ptr<Device<uint16_t>> k;
+        std::unique_ptr<Device<uint16_t>> v;
+        bool has_indexer = false;
+        int normalized_blocks = 0;
+        bool pass_pooled = false;
+        bool pass_normalized = false;
+        std::vector<float> idx_raw_host;
+        std::vector<float> idx_pooled_host;
+    };
+    struct MkGdnGpuSlab {
+        uint32_t layer_id = 0;
+        size_t state_bytes = 0;
+        size_t conv_bytes = 0;
+        std::unique_ptr<Device<float>> state;
+        std::unique_ptr<Device<float>> conv;
+    };
+    struct MkGpuCacheEntry {
+        tqllm::MongrelKvGpuCacheKey key;
+        int n_pos = 0;
+        std::vector<uint32_t> tok_hist;
+        std::vector<MkQsaGpuSlab> qsa;
+        std::vector<MkGdnGpuSlab> gdn;
+        bool has_ple = false;
+        uint32_t ple_index = 0;
+        size_t ple_bytes = 0;
+        std::unique_ptr<Device<float>> ple_conv;
+        size_t total_device_bytes = 0;
+    };
+    tqllm::StripedCopy mk_upload_;
+    std::list<MkGpuCacheEntry> mk_gpu_cache_;
+    size_t mk_gpu_cache_bytes_ = 0;
+#endif
+    ~FnServe() {
+#if TQLLM_ENABLE_MONGRELKV
+        mk_gpu_cache_.clear();
+        mk_gpu_cache_bytes_ = 0;
+        mk_upload_.reset();
+#endif
+        release_dfl_ids();
+    }
     std::string layer_slots;  // manifest layer_slots=: per-layer expert slots when no experts file carries a .slots plan
     std::string loop_adapter; int loop_passes = 0; float loop_cd_omega = -1.f; bool self_spec = false;
     std::unique_ptr<ColdExpertStore> cold_store;
