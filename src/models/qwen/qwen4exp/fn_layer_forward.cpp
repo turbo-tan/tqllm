@@ -205,6 +205,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     const bool ep_on = ep && ep->before_layer(layer, n, full_slots != nullptr) == tqllm::EpCall::Exchange;
     // (with --dense-min at or below 64 rows such a block runs the dense GEMMs, which stay on the calling stream)
     const bool side = n <= 64 && !tqllm::flashnext::dense_pool_for(1, cp.run.tune.dense_min, n) &&
+                      tqllm::has_graph_side_branches() &&
                       tqllm::flashnext::side_branches(full_slots != nullptr, segs != nullptr, sink != nullptr, ep_on);
     SideBranch * const branch = side ? &SideBranch::get() : nullptr;  // made before a capture starts
     bool capturing = false;

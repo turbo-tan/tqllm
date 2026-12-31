@@ -20,6 +20,9 @@ inline bool has_mma_m16n8() { return device_caps().mma_m16n8; }
 // The current device supports native BF16 math (sm_80+ on CUDA; enabled by backends with native BF16 hardware).
 inline bool has_bf16() { return device_caps().bf16; }
 
+// Whether parallel fork/join side branches inside captured decode graphs are beneficial on this backend.
+inline bool has_graph_side_branches() { return device_caps().graph_side_branches; }
+
 // For paths that need native BF16 hardware (refused on Volta sm_70 / Turing sm_75, allowed on sm_80+ and BF16 backends).
 inline void require_bf16(const char * what) {
     if (!has_bf16()) {

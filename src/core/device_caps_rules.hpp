@@ -12,6 +12,9 @@ struct DeviceCaps {
     bool ldmatrix = false;    // ldmatrix and mma m16n8k8: sm_75+ (no kernel uses them without the sm_80 shapes)
     bool dp4a = false;        // sm_61+
     bool bf16 = false;        // native BF16 math: sm_80+ on CUDA; enabled by backends with native BF16 hardware
+    // Parallel fork/join side branches inside captured decode graphs (profitable on CUDA; disabled on backends
+    // where per-branch graph fork/join signals cost more than the overlap they save).
+    bool graph_side_branches = false;
 };
 
 constexpr DeviceCaps device_caps_of(int cc, int sm_count = 0) {
@@ -22,6 +25,7 @@ constexpr DeviceCaps device_caps_of(int cc, int sm_count = 0) {
     c.ldmatrix = cc >= 75;
     c.dp4a = cc >= 61;
     c.bf16 = cc >= 80;
+    c.graph_side_branches = cc > 0;
     return c;
 }
 

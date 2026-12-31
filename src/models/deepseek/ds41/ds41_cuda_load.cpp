@@ -219,7 +219,8 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     if (cublasSetStream(blas.get(), s()) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("deepseek41: binding cuBLAS stream failed");
     load_weights(g);
-    if (std::any_of(local.begin(), local.end(), [](const Ds41Layer &w) { return w.attn.raw_f32() || w.ffn.raw_f32(); })) {
+    if (tqllm::has_graph_side_branches() &&
+        std::any_of(local.begin(), local.end(), [](const Ds41Layer &w) { return w.attn.raw_f32() || w.ffn.raw_f32(); })) {
         make_stream(mhc_stream, "creating mHC CUDA stream");
         make_event(mhc_ready, "creating mHC ready event");
         make_event(mhc_done, "creating mHC done event");
@@ -1549,8 +1550,10 @@ void Ds41Cuda::allocate_state() {
     h = alloc(size_t(chunk) * hc * H);
     pre = alloc(chunk * hc); post = alloc(chunk * hc); comb = alloc(chunk * hc * hc); mix = alloc(chunk * hc * (2 + hc));
     const int mhc_rows = hc * (2 + hc);
-    mhc_split_cap = size_t(mhc_rows) * 16u * size_t(kDs41VerifyMax);
-    mhc_split_buf = alloc(mhc_split_cap);
+    if (mhc_stream) {
+        mhc_split_cap = size_t(mhc_rows) * 16u * size_t(kDs41VerifyMax);
+        mhc_split_buf = alloc(mhc_split_cap);
+    }
     main_split_cap = size_t(std::max({cfg.n_experts, mhc_rows, cfg.indexer_heads, 64})) * 16u * size_t(kDs41VerifyMax);
     main_split_buf = alloc(main_split_cap);
     x = alloc(size_t(chunk) * H); y = alloc(size_t(chunk) * H);

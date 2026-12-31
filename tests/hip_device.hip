@@ -239,7 +239,9 @@ unsigned int pack4_u8(uint8_t x0, uint8_t x1, uint8_t x2, uint8_t x3) {
 
 void test_device_caps() {
     const tqllm::DeviceCaps caps = tqllm::device_caps();
-    check(caps.cc == 0 && !caps.mma_m16n8 && !caps.ldmatrix, "device_caps reports non-NVIDIA (no mma_m16n8 / ldmatrix)");
+    check(caps.cc == 0 && !caps.mma_m16n8 && !caps.ldmatrix && !caps.graph_side_branches &&
+              !tqllm::has_graph_side_branches(),
+          "device_caps reports non-NVIDIA (no mma_m16n8 / ldmatrix / graph_side_branches)");
     check(caps.dp4a && caps.sm_count > 0, "device_caps reports wave32 RDNA3/4 dp4a and positive CU count");
     bool threw = false;
     try {
