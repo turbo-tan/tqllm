@@ -85,16 +85,10 @@ __device__ __forceinline__ Mat v2_slot_matrix(
     return m;
 }
 
-template<int FixedCode>
-__device__ __forceinline__ int v2_dual_tile_pos(int tile_idx, int tile_limit) {
-    return (FixedCode >= 0) ? tile_idx : (tile_limit - 1 - tile_idx);
-}
-
 struct alignas(16) V2GroupedCounts {
     int active;
-    int narrow_fast;
-    int narrow_gen;
-    int narrow_total;  // Bounds combined fast + generic claims so forward/backward ends of tiles_narrow never collide.
+    int narrow_total;
+    uint32_t present_mask;  // bit c set iff a specialized tile with code c exists; bit 0 set iff a generic tile exists.
 };
 static_assert(sizeof(V2GroupedCounts) <= kV2GroupedCountsBytes && alignof(V2GroupedCounts) == 16u);
 
@@ -140,7 +134,7 @@ __device__ __forceinline__ int v2_claim_range(int * counter, int delta, int limi
 }
 
 __global__ void __launch_bounds__(128) fitq2_build_tiles_k(
-    Mat b0_mat, Mat b1_mat, int rows, uint8_t hot_code,
+    Mat b0_mat, Mat b1_mat, int rows, uint32_t hot_mask,
     A8ExpertRoutes routes, int4 * tiles_narrow, V2GroupedCounts * counts_dev,
     int2 * active_assigns, int max_narrow, int max_active) {
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
@@ -153,19 +147,21 @@ __global__ void __launch_bounds__(128) fitq2_build_tiles_k(
     const V2BankRef bank0 = v2_bank_ref(b0_mat);
     const auto & h0 = v2_slot_header(bank0, slot);
     v2_check_slot(h0, rows, bank0.cols, bank0.layout, bank0.allow_smaller);
-    bool is_hot = (hot_code != 0u) && (h0.code == hot_code);
+    uint8_t pair_code = h0.code;
     if (b1_mat.p) {
         const V2BankRef bank1 = v2_bank_ref(b1_mat);
         const auto & h1 = v2_slot_header(bank1, slot);
         v2_check_slot(h1, rows, bank1.cols, bank1.layout, bank1.allow_smaller);
-        is_hot = is_hot && (h1.code == hot_code);
+        if (h1.code != pair_code) pair_code = 0u;
     }
+    const bool is_hot = (pair_code < 32u) && ((hot_mask & (1u << pair_code)) != 0u);
+    const int tag = is_hot ? int(pair_code) : 0;
 
     const int nn = int((uint64_t(n) + uint64_t(kV2ExpertTile - 1)) / uint64_t(kV2ExpertTile));
     int base_n = 0, base_a = 0;
     if (lane == 0u) {
-        (void) v2_claim_range(&counts_dev->narrow_total, nn, max_narrow);
-        base_n = v2_claim_range(is_hot ? &counts_dev->narrow_fast : &counts_dev->narrow_gen, nn, max_narrow);
+        base_n = v2_claim_range(&counts_dev->narrow_total, nn, max_narrow);
+        atomicOr(&counts_dev->present_mask, 1u << uint32_t(tag));
         if (active_assigns) base_a = v2_claim_range(&counts_dev->active, n, max_active);
     }
     base_n = tqllm_hip::shfl(tqllm_hip::kWave32Mask, base_n, 0);
@@ -177,8 +173,7 @@ __global__ void __launch_bounds__(128) fitq2_build_tiles_k(
     }
     for (uint32_t i = lane; i < uint32_t(nn); i += 32u) {
         const int off = int(i * uint32_t(kV2ExpertTile));
-        const uint32_t pos = is_hot ? (uint32_t(base_n) + i) : (uint32_t(max_narrow - 1) - (uint32_t(base_n) + i));
-        tiles_narrow[pos] = make_int4(slot, off, base_a + off, 0);
+        tiles_narrow[uint32_t(base_n) + i] = make_int4(slot, off, base_a + off, tag);
     }
 }
 
@@ -453,12 +448,16 @@ __global__ void __launch_bounds__(128) fitq2_expert_epilogue_decode_k(
 template<int FixedCode>
 __global__ void __launch_bounds__(256) fitq2_expert_prefill_k(
     Mat b0_mat, Mat b1_mat, int rows, A8ExpertRoutes routes,
-    const int4 * __restrict__ tiles, const int * __restrict__ tile_count, int tile_limit,
+    const int4 * __restrict__ tiles, const V2GroupedCounts * __restrict__ counts_dev,
     A8Act act0, A8Act act1, A8ExpertOutput out0, A8ExpertOutput out1, bool bf16, bool shared) {
+    static_assert(FixedCode == -1 || (FixedCode > 0 && FixedCode < 32));
+    constexpr int kWantTag = (FixedCode >= 0) ? FixedCode : 0;
+    constexpr uint32_t kWantBit = 1u << uint32_t(kWantTag);
+    if ((counts_dev->present_mask & kWantBit) == 0u) return;
     const int tile_idx = int(blockIdx.x);
-    if (tile_idx >= *tile_count) return;
-    const int pos = v2_dual_tile_pos<FixedCode>(tile_idx, tile_limit);
-    const int4 tile = tiles[pos];
+    if (tile_idx >= counts_dev->narrow_total) return;
+    const int4 tile = tiles[tile_idx];
+    if (tile.w != kWantTag) return;
     const int slot = tile.x, first = tile.y, act_base = tile.z;
     const int count = min(kV2ExpertTile, min(routes.counts[slot], routes.list_stride) - first);
     if (count <= 0) return;
@@ -501,7 +500,21 @@ __global__ void __launch_bounds__(256) fitq2_expert_prefill_k(
         });
 }
 
-uint8_t v2_pick_grouped_hot_code(const Mat & b0, const Mat & b1, int rows, const A8ExpertRoutes & routes) {
+constexpr uint32_t v2_hot_code_mask() {
+    uint32_t m = 0u;
+    for (uint8_t c : kV2HotCodes) {
+        if (c == 0u || c >= 32u || !fitq_is_v2_packed_code(c) || (m & (1u << uint32_t(c))) != 0u) return 0u;
+        m |= (1u << uint32_t(c));
+    }
+    return m;
+}
+constexpr uint32_t kV2HotCodeMask = v2_hot_code_mask();
+static_assert(kV2HotCodeMask != 0u, "FITQ2 experts: kV2HotCodes must be non-empty distinct v2 packed codes in [1, 31]");
+
+// Returns a bitmask of candidate specialized codes from kV2HotCodes present in active slots (or all slots when
+// host_counts is null). Never trusted for correctness: fitq2_build_tiles_k validates each device slot header and
+// routes any unmatched or paired-mismatched code to tag 0 / FixedCode = -1.
+uint32_t v2_pick_grouped_hot_mask(const Mat & b0, const Mat & b1, int rows, const A8ExpertRoutes & routes) {
     auto match_uniform = [&](const Mat & m) -> uint8_t {
         if (m.meta || m.slot_layouts) return 0u;
         for (uint8_t c : kV2HotCodes) {
@@ -514,7 +527,7 @@ uint8_t v2_pick_grouped_hot_code(const Mat & b0, const Mat & b1, int rows, const
     const uint8_t u0 = match_uniform(b0);
     const uint8_t u1 = b1.p ? match_uniform(b1) : u0;
     if (!b0.slot_layouts && (!b1.p || !b1.slot_layouts)) {
-        return (u0 != 0u && u0 == u1) ? u0 : 0u;
+        return (u0 != 0u && u0 == u1) ? (1u << uint32_t(u0)) : 0u;
     }
     if ((!b0.slot_layouts && u0 == 0u) || (b1.p && !b1.slot_layouts && u1 == 0u)) return 0u;
     int lim = routes.slot_count;
@@ -526,27 +539,16 @@ uint8_t v2_pick_grouped_hot_code(const Mat & b0, const Mat & b1, int rows, const
         if (b1.rows <= 0 || (b1.rows % rows) != 0) return 0u;
         lim = std::min(lim, b1.rows / rows);
     }
-    int64_t score[std::size(kV2HotCodes)] = {};
-    int64_t total_cnt = 0;
+    uint32_t mask = 0u;
     for (int sl = 0; sl < lim; ++sl) {
-        const int64_t cnt = routes.host_counts
-            ? std::min<int64_t>(std::max(0, routes.host_counts[sl]), routes.list_stride)
-            : 1;
-        if (cnt <= 0) continue;
-        total_cnt += cnt;
+        if (routes.host_counts && routes.host_counts[sl] <= 0) continue;
         const uint8_t c0 = b0.slot_layouts ? fitq2_layout_code(b0.slot_layouts[sl]) : u0;
         const uint8_t c1 = b1.p ? (b1.slot_layouts ? fitq2_layout_code(b1.slot_layouts[sl]) : u1) : c0;
         if (c0 != c1) continue;
-        for (size_t k = 0; k < std::size(kV2HotCodes); ++k) {
-            if (c0 == kV2HotCodes[k]) { score[k] += cnt; break; }
-        }
+        if (c0 < 32u) mask |= (1u << uint32_t(c0)) & kV2HotCodeMask;
+        if (mask == kV2HotCodeMask) break;
     }
-    int best = -1;
-    int64_t best_cnt = 0;
-    for (size_t k = 0; k < std::size(kV2HotCodes); ++k) {
-        if (score[k] > best_cnt) { best_cnt = score[k]; best = int(k); }
-    }
-    return (best >= 0 && total_cnt > 0 && best_cnt * 4 >= total_cnt) ? kV2HotCodes[size_t(best)] : 0u;
+    return mask;
 }
 
 void check_v2_shared_a8(const A8Act & shared) {
@@ -661,11 +663,11 @@ void v2_project(const Mat & b0, const Mat & b1, int rows, const void * input, V2
             (void) hipGetLastError();
             throw std::runtime_error(std::string("FITQ2 experts: hipMemsetAsync: ") + hipGetErrorString(me));
         }
-        const uint8_t hot_code = v2_pick_grouped_hot_code(b0, b1, rows, routes);
+        const uint32_t hot_mask = v2_pick_grouped_hot_mask(b0, b1, rows, routes);
         const dim3 build_grid{unsigned((uint64_t(routes.slot_count) + 3u) / 4u), 1u, 1u};
         v2_check_grid(build_grid, 128u, "fitq2_build_tiles");
         fitq2_build_tiles_k<<<build_grid, 128, 0, s>>>(
-            b0, b1, rows, hot_code, routes, tiles_narrow, counts_dev, active_dev, bounds.narrow_tiles, bounds.active);
+            b0, b1, rows, hot_mask, routes, tiles_narrow, counts_dev, active_dev, bounds.narrow_tiles, bounds.active);
         tqllm_hip::check_launch("fitq2_build_tiles");
 
         const size_t act_bytes = shared.q ? 0 : fitq2_act_buf_bytes(cols, bounds.active);
@@ -678,19 +680,21 @@ void v2_project(const Mat & b0, const Mat & b1, int rows, const void * input, V2
         }
         const dim3 grid{unsigned(bounds.narrow_tiles), unsigned(rows / kV2RowTile), unsigned(projections)};
         v2_check_grid(grid, 256u, "fitq2_expert_prefill");
-        auto run_code = [&]<int FixedCode>(const int * tile_count) {
+        auto run_code = [&]<int FixedCode>() {
             fitq2_expert_prefill_k<FixedCode><<<grid, 256, 0, s>>>(
-                b0, b1, rows, routes, tiles_narrow, tile_count, bounds.narrow_tiles,
+                b0, b1, rows, routes, tiles_narrow, counts_dev,
                 a0, a1, o0, o1, bf16, shared.q != nullptr);
             tqllm_hip::check_launch("fitq2_expert_prefill");
         };
-        if (hot_code != 0u) {
-            auto run_hot = [&]<int FixedCode>() { run_code.template operator()<FixedCode>(&counts_dev->narrow_fast); };
-            if (!v2_dispatch_hot_code(hot_code, run_hot)) {
+        for (uint8_t c : kV2HotCodes) {
+            if ((hot_mask & (1u << uint32_t(c))) == 0u) continue;
+            if (!v2_dispatch_hot_code(c, run_code)) {
                 throw std::logic_error("FITQ2 experts: unsupported grouped hot code");
             }
         }
-        run_code.template operator()<-1>(&counts_dev->narrow_gen);
+        // Always enqueue generic fallback: host hot_mask is an untrusted hint, and unused launches exit immediately
+        // when present_mask bit 0 is clear.
+        run_code.template operator()<-1>();
         extra_ws.release();
         act_ws.release();
         return;
