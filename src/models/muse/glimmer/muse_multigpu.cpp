@@ -3,6 +3,7 @@
 #include "device_code.hpp"
 #include "device_free_cuda.hpp"
 #include "env_flags.hpp"
+#include "kv_names.hpp"
 #include "muse_engine.hpp"
 
 #include <algorithm>
@@ -87,13 +88,14 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
         k_bits_ = 16;
         v_bits_ = 16;
     } else {
-        const size_t slash = kv_format_opt_.find('/');
+        const std::string norm = canonical_kv_name(KvNameEngine::Muse, kv_format_opt_);
+        const size_t slash = norm.find('/');
         if (slash == std::string::npos) {
-            k_bits_ = parse_single_kv_token(kv_format_opt_, kv_format_opt_);
+            k_bits_ = parse_single_kv_token(norm, kv_format_opt_);
             v_bits_ = k_bits_;
         } else {
-            k_bits_ = parse_single_kv_token(kv_format_opt_.substr(0, slash), kv_format_opt_);
-            v_bits_ = parse_single_kv_token(kv_format_opt_.substr(slash + 1), kv_format_opt_);
+            k_bits_ = parse_single_kv_token(norm.substr(0, slash), kv_format_opt_);
+            v_bits_ = parse_single_kv_token(norm.substr(slash + 1), kv_format_opt_);
         }
         if ((k_bits_ != 16 || v_bits_ != 16) && hp.n_embd_head_k != 128) {
             throw std::runtime_error("muse: KV format '" + kv_format_opt_ +

@@ -11,6 +11,7 @@
 #include "qwen4_draft_plan.hpp"
 #include "qwen4_turn_store.hpp"
 #include "tqllm/options.hpp"
+#include "kv_names.hpp"
 #include "tqllm/tokenizer.hpp"
 #include "../../spec/suffix_copy.hpp"
 #include <mlx/mlx.h>
@@ -262,7 +263,7 @@ public:
         if (exact_strict_ && tqllm::debug_on("q4_kv_int8"))
             throw std::invalid_argument("--exact strict refused TQLLM_DEBUG=q4_kv_int8 (lossy int8 KV cache)");
         const std::string kv_req = options.kv_format();
-        if (tqllm::debug_on("q4_kv_int8") || kv_req == "q8/q8" || kv_req == "q8" || kv_req == "int8" || kv_req == "qsa-q8") {
+        if (tqllm::debug_on("q4_kv_int8") || tqllm::canonical_kv_name(tqllm::KvNameEngine::MetalQwen4, kv_req) == "qsa-q8") {
             kv_forced_ = mlx_backend::KvTier::Int8;
             model_.kv_format(mlx_backend::KvTier::Int8);
         } else if (!options.kv.empty() || !options.cache_k.empty() || !options.cache_v.empty()) {

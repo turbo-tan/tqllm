@@ -3,6 +3,7 @@
 
 #include "env_flags.hpp"
 #include "flags_gen.hpp"
+#include "kv_names.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -14,22 +15,8 @@
 #include "platform/os_file.hpp"
 
 namespace tqllm {
-namespace {
-std::string codec(const std::string & t) {  // llama.cpp cache type names accepted as well
-    if (t == "q8_0") return "q8";
-    if (t == "q4_0") return "q4";
-    if (t == "tq3_0") return "tq3";
-    if (t == "f16") return "bf16";
-    return t;
-}
-}  // namespace
-
 std::string EngineOptions::kv_format() const {
-    if (!kv.empty()) return kv == "q8" ? "q8/q8" : kv;  // q8: the rotated int8 codec on K and V (QSA rows, tree verify)
-    if (cache_k.empty() && cache_v.empty()) return "bf16";
-    const std::string k = cache_k.empty() ? "tq3" : codec(cache_k);
-    const std::string v = cache_v.empty() ? k : codec(cache_v);
-    return k == "bf16" && v == "bf16" ? "bf16" : k + "/" + v;
+    return canonical_kv_pair(kv, cache_k, cache_v);
 }
 
 std::vector<std::string> exact_conflicts(const EngineOptions & o, bool flashnext, bool no_exact_path,
