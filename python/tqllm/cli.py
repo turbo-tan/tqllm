@@ -160,6 +160,8 @@ def hub_model(value, download, list_files=None):
         if len(ggufs) != 1:
             raise SystemExit(f"tqllm: {repo} has {len(ggufs)} model files; pick one: --model {repo}/FILE\n  " + "\n  ".join(ggufs))
         f = ggufs[0]
+    from .download import safe_name
+    safe_name(f)
     download([(repo, f)])
     return str(models_dir() / f)
 
@@ -369,14 +371,11 @@ def fetch(files):
     missing = [(r, f) for r, f in files if r and not (d / f).exists()]
     if not missing:
         return
-    try:
-        from huggingface_hub import hf_hub_download
-    except ImportError:
-        raise SystemExit('huggingface_hub is missing: pip install "huggingface_hub>=0.24"')
+    from .download import download
     d.mkdir(parents=True, exist_ok=True)
     for repo, f in missing:
         print(f"downloading {repo}/{f} -> {d} (first run only)", flush=True)
-        hf_hub_download(repo, f, local_dir=d)
+        download(repo, f, d)
 
 
 def serve_args(args, ram=None, download=fetch, exists=remote_exists):
