@@ -255,6 +255,7 @@ set(TQLLM_HIP_SOURCES
   $<TARGET_OBJECTS:tqllm-cpu-experts-host>
   $<TARGET_OBJECTS:tqllm-host-tier-exec-host>
   ${TQ_HIP_SRC}/blas_hip.cpp
+  ${TQ_HIP_SRC}/blas_sgemm_hip.hip
   ${TQ_HIP_SRC}/device_caps_hip.cpp
   ${TQ_HIP_SRC}/kv_memory_hip.cpp
   ${TQ_HIP_SRC}/kv_qsa_hip.hip

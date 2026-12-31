@@ -1,11 +1,12 @@
 // Native AMD ROCm/HIP BLAS handle implementation backing shim/cublas_v2.h.
 // Routes eligible FP16/BF16 GEMM and strided batched GEMM calls through hipBLASLt (native RDNA3/RDNA4
-// WMMA Tensile kernels) when available, with per-handle plan caching, zero global mutable state, and
-// safe fallback to hipBLAS.
+// WMMA Tensile kernels) and tall-skinny FP32 TN SGEMM calls through blas_sgemm_hip.hip, with per-handle
+// plan caching, zero global mutable state, and safe fallback to hipBLAS.
 #ifndef __HIP_PLATFORM_AMD__
 #define __HIP_PLATFORM_AMD__ 1
 #endif
 
+#include "blas_sgemm_hip.hpp"
 #include "formats/weight/dequant.hpp"
 
 #include <cublas_v2.h>
@@ -553,6 +554,9 @@ hipblasStatus_t sgemm(Handle * h, hipblasOperation_t transa, hipblasOperation_t 
     if (!h || !h->blas) return HIPBLAS_STATUS_NOT_INITIALIZED;
     ScopedDevice dev_guard(h->dev);
     if (!dev_guard.ok) return HIPBLAS_STATUS_EXECUTION_FAILED;
+    if (const auto st = try_tn_sgemm(h->stream, transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc)) {
+        return *st;
+    }
     return hipblasSgemm(h->blas, transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
 }
 

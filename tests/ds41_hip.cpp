@@ -1749,6 +1749,149 @@ void test_fitq2_end_to_end_parity() {
     std::fprintf(stderr, "ds41-hip: end-to-end FITQ2+Engram+DSpark(GPU+CPU)+prod-shape(D=512,nh=16) parity OK (chunk-vs-lm=%.5f)\n", diff_cl);
 }
 
+void test_cublas_sgemm_tn() {
+    cublasHandle_t h = nullptr;
+    CHK(cublasCreate(&h) == CUBLAS_STATUS_SUCCESS && h != nullptr);
+    struct HandleGuard {
+        cublasHandle_t h = nullptr;
+        ~HandleGuard() { if (h) (void) cublasDestroy(h); }
+    } hg{h};
+
+    std::mt19937 rng(0x5EED1234u);
+    auto make_vec = [&](size_t n, float amp) {
+        std::uniform_real_distribution<float> dist(-amp, amp);
+        std::vector<float> v(n);
+        for (float & x : v) x = dist(rng);
+        return v;
+    };
+    auto ref_tn = [](int m, int n, int k, float a_sc, const std::vector<float> & a, int lda,
+                     const std::vector<float> & b, int ldb, float b_sc, const std::vector<float> & c_in, int ldc) {
+        std::vector<float> out = c_in;
+        for (int j = 0; j < n; ++j) {
+            for (int i = 0; i < m; ++i) {
+                double acc = 0.0;
+                for (int p = 0; p < k; ++p)
+                    acc += double(a[size_t(i) * size_t(lda) + size_t(p)]) *
+                           double(b[size_t(j) * size_t(ldb) + size_t(p)]);
+                const size_t idx = size_t(j) * size_t(ldc) + size_t(i);
+                out[idx] = (b_sc == 0.f) ? float(double(a_sc) * acc)
+                                         : float(double(a_sc) * acc + double(b_sc) * double(c_in[idx]));
+            }
+        }
+        return out;
+    };
+    auto check_case = [&](int m, int n, int k, int lda, int ldb, int ldc, int a_off, int b_off,
+                          float a_sc, float b_sc, bool nan_c, bool alias_ab = false) {
+        constexpr float kCanary = -42.5f;
+        const auto ha = make_vec(size_t(m) * size_t(lda), 0.15f);
+        const auto hb = alias_ab ? ha : make_vec(size_t(n) * size_t(ldb), 0.15f);
+        std::vector<float> hc(size_t(n) * size_t(ldc), kCanary);
+        for (int j = 0; j < n; ++j)
+            for (int i = 0; i < m; ++i)
+                hc[size_t(j) * size_t(ldc) + size_t(i)] =
+                    nan_c ? std::numeric_limits<float>::quiet_NaN() : float((i + j) % 7 - 3) * 0.25f;
+        DevBuf<float> da{ha.size() + size_t(a_off)}, db{hb.size() + size_t(b_off)}, dc{hc.size()};
+        ck(cudaMemcpy(da.p + a_off, ha.data(), ha.size() * sizeof(float), cudaMemcpyHostToDevice), "cp a");
+        if (!alias_ab) ck(cudaMemcpy(db.p + b_off, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice), "cp b");
+        dc.put(hc);
+        const float * pb = alias_ab ? (da.p + a_off) : (db.p + b_off);
+        CHK(cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &a_sc, da.p + a_off, lda, pb, ldb, &b_sc, dc.p, ldc) ==
+            CUBLAS_STATUS_SUCCESS);
+        ck(cudaStreamSynchronize(cudaStreamPerThread), "sync sgemm");
+        const auto ref = ref_tn(m, n, k, a_sc, ha, lda, hb, ldb, b_sc, hc, ldc);
+        const auto got = dc.get(ref.size());
+        float md = 0.f;
+        for (int j = 0; j < n; ++j) {
+            for (int i = 0; i < m; ++i) {
+                const size_t idx = size_t(j) * size_t(ldc) + size_t(i);
+                CHK(std::isfinite(got[idx]));
+                md = std::max(md, std::fabs(got[idx] - ref[idx]));
+            }
+            for (int i = m; i < ldc; ++i) CHK(got[size_t(j) * size_t(ldc) + size_t(i)] == kCanary);
+        }
+        CHK(md < 2e-4f);
+    };
+
+    // 4x4_w8: DS4.1 hc_fn shape (beta=0 & -0.0f over NaN C, beta!=0), n<=4 with gx*gy>48 + k4<stride (warps 2..7
+    // skip p4), and odd m/n/k with k4%stride!=0 + k_tail + ldc canary.
+    check_case(24, 39, 2048, 2048, 2048, 24, 0, 0, 1.25f, 0.f, true);
+    check_case(24, 39, 2048, 2048, 2048, 24, 0, 0, 1.25f, -0.0f, true);
+    check_case(24, 39, 2048, 2048, 2048, 24, 0, 0, 1.25f, -0.5f, false);
+    check_case(257, 3, 256, 256, 256, 260, 0, 0, 0.75f, 0.25f, false);
+    check_case(25, 5, 263, 264, 264, 29, 0, 0, 0.75f, 0.f, true);
+
+    // 4x8_w4: aligned float4 + k_tail, single-clause vec_ok falsifiers (A+1 only, B+1 only, lda%4!=0 only,
+    // ldb%4!=0 only), A==B aliasing (kv_compact A^T A), and k=255 rocBLAS fallback.
+    check_case(131, 37, 515, 516, 516, 138, 0, 0, 0.75f, 0.25f, false);
+    check_case(131, 37, 515, 516, 516, 138, 1, 0, 0.75f, 0.25f, false);
+    check_case(131, 37, 515, 516, 516, 138, 0, 1, 0.75f, 0.25f, false);
+    check_case(131, 37, 515, 517, 516, 138, 0, 0, 0.75f, 0.25f, false);
+    check_case(131, 37, 515, 516, 517, 138, 0, 0, 0.75f, 0.25f, false);
+    check_case(64, 64, 512, 512, 512, 64, 0, 0, 1.f, 0.f, true, true);
+    check_case(24, 39, 255, 256, 256, 24, 0, 0, 1.f, 0.f, true);
+
+    // alpha=+/-0.0f with NaN A/B falls back cleanly to hipblasSgemm; sticky HIP error is preserved without consumption.
+    for (float a0 : {0.f, -0.0f}) {
+        const int m = 24, n = 16, k = 512;
+        DevBuf<float> da{size_t(m) * size_t(k)}, db{size_t(n) * size_t(k)}, dc{size_t(m) * size_t(n)};
+        da.put(std::vector<float>(size_t(m) * size_t(k), std::numeric_limits<float>::quiet_NaN()));
+        db.put(std::vector<float>(size_t(n) * size_t(k), std::numeric_limits<float>::quiet_NaN()));
+        dc.put(std::vector<float>(size_t(m) * size_t(n), 3.5f));
+        const float b_half = 0.5f;
+        CHK(cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &a0, da.p, k, db.p, k, &b_half, dc.p, m) ==
+            CUBLAS_STATUS_SUCCESS);
+        ck(cudaStreamSynchronize(cudaStreamPerThread), "sync alpha0");
+        for (float v : dc.get(size_t(m) * size_t(n))) CHK(std::isfinite(v) && std::fabs(v - 1.75f) < 1e-6f);
+    }
+    {
+        const int m = 24, n = 16, k = 512;
+        DevBuf<float> da{size_t(m) * size_t(k)}, db{size_t(n) * size_t(k)}, dc{size_t(m) * size_t(n)};
+        const float one = 1.f, zero = 0.f;
+        void * oom_ptr = nullptr;
+        CHK(cudaMalloc(&oom_ptr, size_t(1) << 62) == cudaErrorMemoryAllocation);
+        CHK(cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, da.p, k, db.p, k, &zero, dc.p, m) !=
+            CUBLAS_STATUS_SUCCESS);
+        CHK(cudaGetLastError() == cudaErrorMemoryAllocation);
+    }
+
+    // Explicit-stream capture for both 4x4_w8 and 4x8_w4, mutating host alpha/beta after capture, replayed elsewhere.
+    {
+        ScopedStream cap_s, replay_s;
+        CHK(cublasSetStream(h, cap_s.s) == CUBLAS_STATUS_SUCCESS);
+        for (auto [m, n, k] : std::vector<std::tuple<int, int, int>>{{24, 39, 512}, {131, 37, 515}}) {
+            const auto ha = make_vec(size_t(m) * size_t(k), 0.15f);
+            const auto hb = make_vec(size_t(n) * size_t(k), 0.15f);
+            const std::vector<float> hc_nan(size_t(m) * size_t(n), std::numeric_limits<float>::quiet_NaN());
+            DevBuf<float> da{ha.size()}, db{hb.size()}, dc{hc_nan.size()};
+            da.put(ha); db.put(hb);
+            float a_sc = 1.25f, b_sc = 0.f;
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t gx = nullptr;
+            ck(cudaStreamBeginCapture(cap_s.s, cudaStreamCaptureModeThreadLocal), "begin cap");
+            CHK(cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &a_sc, da.p, k, db.p, k, &b_sc, dc.p, m) ==
+                CUBLAS_STATUS_SUCCESS);
+            ck(cudaStreamEndCapture(cap_s.s, &gr), "end cap");
+            CHK(gr != nullptr);
+            a_sc = -99.f; b_sc = 77.f;  // Must not affect captured by-value kernel args.
+            ck(cudaGraphInstantiate(&gx, gr, 0), "instantiate");
+            dc.put(hc_nan);
+            ck(cudaGraphLaunch(gx, replay_s.s), "replay");
+            ck(cudaStreamSynchronize(replay_s.s), "sync replay");
+            const auto ref = ref_tn(m, n, k, 1.25f, ha, k, hb, k, 0.f, hc_nan, m);
+            const auto got = dc.get(ref.size());
+            float md = 0.f;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                CHK(std::isfinite(got[i]));
+                md = std::max(md, std::fabs(got[i] - ref[i]));
+            }
+            CHK(md < 2e-4f);
+            ck(cudaGraphExecDestroy(gx), "destroy gx");
+            ck(cudaGraphDestroy(gr), "destroy gr");
+        }
+    }
+    std::fprintf(stderr, "ds41-hip: tall-skinny FP32 TN SGEMM fast path (4x4_w8 + 4x8_w4 + capture) OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1758,6 +1901,7 @@ int main() {
     }
     try {
         test_ds41_stubs_and_caps();
+        test_cublas_sgemm_tn();
         test_moe_cpu_mailbox();
         test_hc_and_basic_kernels();
         test_indexer_and_mqa_and_dspark();
