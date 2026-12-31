@@ -25,6 +25,7 @@ hardware (1.7.0: Flash-Next and Inkling-2-Mini on RTX 3090 and DGX Spark / GB10,
 | Qwen3.5-architecture dense, CPU only (3.6.0) | GGUF (2B `Q8_0`) | x86-64 CPU without a GPU, Linux and Windows, source build with `-DTQLLM_CUDA=OFF -DTQLLM_CPU=ON` (Ryzen 5 3600 tested) | 40-prompt check matches the CUDA reference (40/40) |
 | Mistral NemoChonk on AMD ROCm (source build) | Nano 95B-A7B (BF16 + MXFP4 experts); Flash 422B-A24B (FITQ 2.0, 3.5 bpw) | RDNA4: Radeon AI PRO R9700 32 GiB (`gfx1201`), ROCm 7.1.1 | Coherence checks at 32K context: Nano 17/17; Flash 16/16 (repeat-seed check omitted with disk spill) |
 | DeepSeek-V4.1 on AMD ROCm (source build) | Flash FITQ 2.0 (2.60 bpw, 334 GiB) + Engram + embedded BF16 DSpark drafter (`-md`) | RDNA4: Radeon AI PRO R9700 32 GiB (`gfx1201`), ROCm 7.1.1; 3-GPU hybrid (`2x RTX 3090 CUDA + 1x R9700 HIP`, `--split layer`) | Full coherence gate at 32K context: 17/17 on single R9700; live DSpark drafting and 3-GPU hybrid verified |
+| Qwen4-35B-A3B / Flash-Next on AMD ROCm (source build) | Unsloth `UD-IQ4_XS`, `UD-Q4_K_XL`, `Q8_0` GGUFs + DFlash2 (`-md`), native MTP, `mmproj-BF16.gguf` (`--mmproj`), `qsa-q8q4` KV | RDNA4: Radeon AI PRO R9700 32 GiB (`gfx1201`), ROCm 7.1.1 | Full coherence gate at 32K context (`--np 4`, `--qsa-from 4096`): 17/17 on `UD-IQ4_XS`, `UD-Q4_K_XL`, and `Q8_0` (with host expert tier); live DFlash2, native MTP, and `--mmproj` vision verified |
 
 The same HIP backend builds for RDNA3 (`gfx1100`). It has not yet been run on RDNA3 hardware.
 

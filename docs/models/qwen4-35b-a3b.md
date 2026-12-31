@@ -28,6 +28,7 @@ For a file in several parts, keep all parts in one folder and pass the first one
   [source build](../guides/quickstart.md#native-build).
 - **RTX 5060 Ti 16 GB, GB10:** speeds are in [Benchmarks](../BENCHMARKS.md).
 - **Mac:** M5 Pro with 48 GB.
+- **AMD RDNA4 (ROCm, source build):** Radeon AI PRO R9700 32 GiB (`gfx1201`), ROCm 7.1.1, tested with a full coherence gate on `UD-IQ4_XS`, `UD-Q4_K_XL`, and `Q8_0` (host expert tier), DFlash2, native MTP, and `--mmproj` vision. RDNA3 (`gfx1100`) builds, not run yet.
 - **AMD RX 580 8 GB (Vulkan):** runs from a source build, with the experts in system RAM.
 - **Native Windows:** not supported yet; use WSL 2.
 
@@ -66,9 +67,9 @@ Mac: pass the MLX folder as `--model` ([Mac guide](../guides/mac.md)).
 |---|---|
 | Text, reasoning, tool calls, streaming | yes |
 | Drafting | `--drafter auto` (default, one user): greedy requests use DFlash2; sampled requests use coupled DFlash2 on full-resident Ampere+ single-slot text servers (MTP dropped after sizing) or keep MTP on partial-resident, Volta, `--mmproj`, `--self-spec`, or `TQFN_KEEP_MTP_WITH_DFLASH=1` servers; `--no-auto-draft` turns the default drafter off |
-| Several users (`--np N`) | yes on NVIDIA; the context is split evenly between them, or shared with `--kv-unified`. On a Mac: not tested |
-| Images (`--mmproj`) | yes on NVIDIA; not together with a DFlash2 drafter |
-| Prompt cache between turns | yes, on NVIDIA and on a Mac; on a Mac not with MTP drafts |
+| Several users (`--np N`) | yes on NVIDIA and AMD ROCm; the context is split evenly between them, or shared with `--kv-unified`. On a Mac: not tested |
+| Images (`--mmproj`) | yes on NVIDIA and AMD ROCm; not together with a DFlash2 drafter |
+| Prompt cache between turns | yes, on NVIDIA, AMD ROCm, and a Mac; on a Mac not with MTP drafts |
 | Two GPUs (`--split layer`) | yes ([guide](../guides/multi-gpu.md)); images there need two ranks and `--np 1` |
 
 ## Speed
