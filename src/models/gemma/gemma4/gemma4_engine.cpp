@@ -143,10 +143,12 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
     bool first_ok_ = false;  // logits_ holds the last spec_begin's final prompt position (first_logits)
     // MongrelKV sparse global-only injection & speculative rollback boundary state.
     MongrelKvSpecGuard mk_guard_;
+#if TQLLM_ENABLE_MONGRELKV
     uint32_t swa_skip_lo_ = 0;
     uint32_t swa_skip_hi_ = 0;
     std::vector<uint8_t> swa_skip_layer_;
-    bool graphs_disabled_by_mk_ = false;
+#endif
+    DevBuf d_swa_min_pos_;  // persistent [n_layer] int32 device table preserving CUDA decode graphs
 #if TQLLM_ENABLE_MONGRELKV
     StripedCopy mk_upload_;
 #endif
@@ -546,6 +548,8 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
         logits_ = DevBuf(static_cast<size_t>(hp_.vocab_size) * sizeof(float));
         amax_ = DevBuf(sizeof(uint32_t));
         dpos_ = DevBuf(sizeof(int));
+        d_swa_min_pos_ = DevBuf(static_cast<size_t>(hp_.n_layer) * sizeof(int));
+        ck(cudaMemsetAsync(d_swa_min_pos_.p, 0, static_cast<size_t>(hp_.n_layer) * sizeof(int), stream_));
         tokens_ = DevBuf(R * sizeof(uint32_t));
         inputs_.reserve(R, "gemma4: token staging");
         part_ = DevBuf(gk::attention_swa_split_floats(static_cast<int>(hp_.n_head), static_cast<int>(max_hd_),
@@ -675,7 +679,7 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
         }
     }
 
-    void forward_body(int n, int seq_hint, uint32_t pos, bool head) {
+    void forward_body(int n, int seq_hint, uint32_t pos, bool head, bool in_graph) {
         const int H = static_cast<int>(hp_.n_embd);
         const int NH = static_cast<int>(hp_.n_head);
         const float eps = hp_.f_norm_rms_eps;
@@ -762,18 +766,22 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
             const uint32_t donor = L.kv_source;
             const int swa_win = L.is_swa ? static_cast<int>(hp_.n_swa) : 0;
 #if TQLLM_ENABLE_MONGRELKV
-            // Sparse MongrelKV empty-SWA compaction: clamp k_min_pos to swa_skip_hi_ by donor
-            // (`L.kv_source`) so both chunked prefill (`rows > 1`) and decode (`rows == 1`)
-            // attend strictly to `[max(swa_start, swa_skip_hi_), q_pos]` with zero stale KV reads.
-            const int k_min_pos = gemma4_effective_swa_min_pos(
+            // Pass k_min_pos = 0 inside CUDA graph capture so launch topology (direct vs split-K)
+            // stays invariant across normal and sparse MKKV requests while d_swa_min_pos_ masks on
+            // device. In eager/prefill mode, pass the host bound as a span-sizing hint so short
+            // suffixes retain the reduced-span direct decode path.
+            const int k_min_hint = in_graph ? 0 : gemma4_effective_swa_min_pos(
                 L.is_swa, donor, swa_skip_layer_, swa_skip_lo_, swa_skip_hi_, pos);
 #else
             (void) pos;
-            constexpr int k_min_pos = 0;
+            (void) in_graph;
+            constexpr int k_min_hint = 0;
 #endif
+            const int * d_k_min = (L.is_swa && d_swa_min_pos_.p) ? (d_swa_min_pos_.as<int>() + donor) : nullptr;
             gk::attention_swa(q, kc_[donor].as<bf16>(), vc_[donor].as<bf16>(), at, n, NH, NKV, HD, dp,
                               static_cast<int>(kv_cap_[donor]), swa_win, hp_.f_attention_scale,
-                              (n == 1) ? part_.as<float>() : nullptr, kMaxAttnSplits, seq_hint, stream_, k_min_pos);
+                              (n == 1) ? part_.as<float>() : nullptr, kMaxAttnSplits, seq_hint, stream_,
+                              k_min_hint, d_k_min);
 
             linear(L.wo, H, QD, at, pr, n);
             gk::post_norm_residual_add(x, pr, L.attn_post_norm.as<float>(), n, H, eps, 1.0f, stream_);
@@ -867,11 +875,11 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
                                         (static_cast<int>(pos) / kGraphBucketStep + 1) * kGraphBucketStep);
             graph_runner_.run(
                 stream_, bucket, uint64_t(0),
-                [&] { forward_body(1, bucket, pos, true); },
-                [&] { forward_body(1, static_cast<int>(pos) + 1, pos, true); });
+                [&] { forward_body(1, bucket, pos, true, /*in_graph=*/true); },
+                [&] { forward_body(1, static_cast<int>(pos) + 1, pos, true, /*in_graph=*/false); });
             return;
         }
-        forward_body(n, static_cast<int>(pos) + n, pos, head);
+        forward_body(n, static_cast<int>(pos) + n, pos, head, /*in_graph=*/false);
     }
 
     void run_chunks(const uint32_t * ids, int n, uint32_t pos, bool head) {
@@ -1075,6 +1083,10 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
                 ck(cudaMemcpyAsync(v_dst, sl.v_bf16_raw(), v_bytes, cudaMemcpyHostToDevice, stream_));
             }
         }
+        const std::vector<int32_t> h_swa_min =
+            gemma4_build_swa_min_pos_table(hp_.n_layer, plan.skipped_swa_layers, plan.swa_skip_lo, plan.swa_skip_hi);
+        ck(cudaMemcpyAsync(d_swa_min_pos_.p, h_swa_min.data(),
+                           h_swa_min.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         ck(cudaStreamSynchronize(stream_));
 
         cached_.clear();
@@ -1088,11 +1100,6 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
             }
         }
         mk_guard_.arm(plan.new_position, page.pinned_sha256);
-        graph_runner_.clear();
-        if (!graph_runner_.disabled()) {
-            graph_runner_.set_disabled(true);
-            graphs_disabled_by_mk_ = true;
-        }
         return {};
 #endif
     }
@@ -1187,21 +1194,19 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
     void clear_mongrel_kv(int) noexcept override {
         (void) cudaStreamSynchronize(stream_);
         (void) cudaGetLastError();
+        if (d_swa_min_pos_.p) {
+            (void) cudaMemsetAsync(d_swa_min_pos_.p, 0, static_cast<size_t>(hp_.n_layer) * sizeof(int), stream_);
+            (void) cudaStreamSynchronize(stream_);
+            (void) cudaGetLastError();
+        }
         mk_guard_.disarm();
+#if TQLLM_ENABLE_MONGRELKV
         swa_skip_lo_ = 0;
         swa_skip_hi_ = 0;
         swa_skip_layer_.clear();
+#endif
         cached_.clear();
         first_ok_ = false;
-        try {
-            graph_runner_.clear();
-            if (graphs_disabled_by_mk_) {
-                graph_runner_.set_disabled(false);
-                graphs_disabled_by_mk_ = false;
-            }
-        } catch (...) {
-            graphs_disabled_by_mk_ = false;
-        }
     }
 
     uint32_t prefix_reuse(int, const std::vector<uint32_t> & p) const override {
@@ -1236,8 +1241,9 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
         if (mk_guard_.active()) {
             const uint32_t base_pos = mk_guard_.injected_prefix_end();
             cached_.clear();
-            // Chunked suffix prefill: skipped SWA donors enforce k_min_pos = swa_skip_hi_ inside
-            // attention_swa so every suffix token attends strictly to [max(swa_start, swa_skip_hi_), q_pos].
+            // Chunked suffix prefill: skipped SWA donors enforce d_swa_min_pos_[donor] on device
+            // (with host k_min_pos passed as a sizing hint outside CUDA graph capture) so every
+            // suffix token attends strictly to [max(swa_start, swa_skip_hi), q_pos].
             run_chunks(prompt.data(), static_cast<int>(prompt.size()), base_pos, true);
             first_ok_ = true;
             return;
@@ -1260,7 +1266,6 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
     }
     bool set_step_graphs(bool on) override {
         ck(cudaStreamSynchronize(stream_));
-        graphs_disabled_by_mk_ = false;
         graph_runner_.set_disabled(!on);
         return true;
     }

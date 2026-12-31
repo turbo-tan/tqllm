@@ -195,6 +195,24 @@ int main() {
         expect_throws([&]() { (void) gemma4_parse_hparams(bad_moe); });
     }
 
+    // 7. gemma4_build_swa_min_pos_table: hi <= lo, skipped vs non-skipped, out-of-range, zero-layer
+    {
+        const auto empty = gemma4_build_swa_min_pos_table(0, {0, 1}, 0, 12);
+        assert(empty.empty());
+
+        const auto eq = gemma4_build_swa_min_pos_table(4, {0, 2}, 12, 12);
+        assert(eq == (std::vector<int32_t>{0, 0, 0, 0}));
+
+        const auto rev = gemma4_build_swa_min_pos_table(4, {0, 2}, 16, 12);
+        assert(rev == (std::vector<int32_t>{0, 0, 0, 0}));
+
+        const auto mixed = gemma4_build_swa_min_pos_table(6, {0, 2, 2, 4, 99}, 0, 12);
+        assert(mixed == (std::vector<int32_t>{12, 0, 12, 0, 12, 0}));
+
+        const auto nonzero_lo = gemma4_build_swa_min_pos_table(4, {1, 3}, 4, 20);
+        assert(nonzero_lo == (std::vector<int32_t>{0, 20, 0, 20}));
+    }
+
     std::printf("test-gemma4-arch: ALL PASS\n");
     return 0;
 }
