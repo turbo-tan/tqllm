@@ -1019,7 +1019,7 @@ int main() {
         tqllm_cuda::dflash_chain_coupled(di, ds, want, dt, seed + 1, base, 1.f / T, cut, nullptr);
         verdict("dflash_chain_coupled_seed", host(dt, size_t(want)) != gotc || want < 3, "seed changes the draw");
         // degenerate score rows (all NaN or all below log_cut) must fall back to entry 0 without OOB
-        std::vector<uint32_t> fallback_ref(size_t(want));
+        std::vector<uint32_t> fallback_ref(want, 0u);
         for (int i = 0; i < want; ++i) fallback_ref[size_t(i)] = idx[size_t(i + 1) * 16];
         auto * d_nan = dev(std::vector<float>(score.size(), std::numeric_limits<float>::quiet_NaN()));
         cudaMemset(dt, 0xff, size_t(want) * sizeof(uint32_t));
