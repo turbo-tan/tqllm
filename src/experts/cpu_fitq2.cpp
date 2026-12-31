@@ -830,8 +830,9 @@ int fitq2_plan_prop_chunks(const int * nts, int ne, int n_units, int eff_threads
 }
 
 int fitq2_plan_lpt_kslice(const int * nts, int ne, int n_units, int eff_threads,
-                          int max_chunks, int * out_chunks) noexcept {
+                          int max_chunks, int * out_chunks, int * out_lpt_sims) noexcept {
     constexpr int kMats = 2;  // split SwiGLU gate + up matrices per expert
+    if (out_lpt_sims) *out_lpt_sims = 0;
     const PlanNtsRange r = validate_plan_nts(nts, ne, n_units, out_chunks);
     if (!r.ok) return 0;
     const int64_t base_tasks64 = int64_t(ne) * int64_t(kMats);
@@ -853,50 +854,89 @@ int fitq2_plan_lpt_kslice(const int * nts, int ne, int n_units, int eff_threads,
         std::fill_n(out_chunks, size_t(ne), c);
         return int(base_tasks64 * int64_t(c));
     }
+    if (base_tasks64 + int64_t(kMats) > task_cap64) return int(base_tasks64);
 
     int cand[kMaxLptTasks];
     double wts[kMaxLptTasks];
+    double cur_w[kMaxLptTasks];
     double base_slots = 0.0;
+    double total_work = 0.0;
     for (int i = 0; i < ne; ++i) {
         cand[i] = 1;
         wts[i] = fitq2_nt_weight(nts[i]);
+        cur_w[i] = wts[i] * double(n_units);
         base_slots += double(nts[i]);
+        total_work += double(kMats) * cur_w[i];
     }
-
-    auto eval_lpt = [&]() noexcept -> double {
-        double tw[kMaxLptTasks];
-        int nt_w = 0;
-        double tot_slots = 0.0;
-        for (int i = 0; i < ne; ++i) {
-            const int c = cand[i];
-            tot_slots += double(nts[i]) * double(c);
-            const int q = n_units / c, rem = n_units % c;
-            const double w_hi = wts[i] * (double(q) + 1.0);
-            const double w_lo = wts[i] * double(q);
-            for (int m = 0; m < kMats; ++m) {
-                for (int s = 0; s < rem; ++s) tw[nt_w++] = w_hi;
-                for (int s = rem; s < c; ++s) tw[nt_w++] = w_lo;
-            }
-        }
-        std::sort(tw, tw + nt_w, std::greater<double>());
-        double loads[kMaxLptTasks] = {};
-        for (int k = 0; k < nt_w; ++k) *std::min_element(loads, loads + th) += tw[k];
-        const double mk = *std::max_element(loads, loads + th);
+    // Exact monotonic lower bounds across all future splits: total_work is invariant, every expert is capped
+    // at c_lim slices (min task weight >= min_task_w), and both ceil(cur_tasks / th) and slot_pen only grow.
+    const double min_mk =
+        std::max(total_work / double(th), fitq2_nt_weight(r.max_nt) * double(1 + (n_units - 1) / c_lim)) * (1.0 - 1e-9);
+    const double min_task_w = fitq2_nt_weight(r.min_nt) * double(n_units / c_lim) * (1.0 - 1e-9);
+    auto slot_penalty = [base_slots](double tot_slots) noexcept -> double {
         // Penalize growth in partial reduction slots (sum(nt_i * c_i) / sum(nt_i)) to avoid over-splitting.
-        const double slot_ratio = tot_slots / base_slots;
-        return mk * (1.0 + 0.06 * (slot_ratio - 1.0));
+        return 1.0 + 0.06 * (tot_slots / base_slots - 1.0);
+    };
+
+    int lpt_sims = 0;
+    auto eval_lpt = [&](int cur_tasks, double max_single_w, double slot_pen) noexcept -> double {
+        double mk = max_single_w;
+        if (cur_tasks > th) {
+            ++lpt_sims;
+            struct Run { double w; int cnt; };
+            Run runs[kMaxLptTasks];
+            int n_runs = 0;
+            for (int i = 0; i < ne; ++i) {
+                const int c = cand[i];
+                if (c == 1) {
+                    runs[n_runs++] = {cur_w[i], kMats};
+                } else {
+                    const int q = n_units / c, rem = n_units % c;
+                    if (rem > 0) runs[n_runs++] = {wts[i] * (double(q) + 1.0), kMats * rem};
+                    runs[n_runs++] = {wts[i] * double(q), kMats * (c - rem)};
+                }
+            }
+            std::sort(runs, runs + n_runs, [](const Run & a, const Run & b) noexcept { return a.w > b.w; });
+            double tw[kMaxLptTasks];
+            int nt_w = 0;
+            for (int ri = 0; ri < n_runs; ++ri) {
+                for (int k = 0; k < runs[ri].cnt; ++k) tw[nt_w++] = runs[ri].w;
+            }
+            // First `th` largest tasks go 1-per-core; by pigeonhole, only the `m = min(th, nt_w - th)`
+            // lightest initial cores can ever become minimum during the remaining `nt_w - th` steps.
+            // Storing them in reverse yields an already-valid ascending min-heap in O(m).
+            const int m = std::min(th, nt_w - th);
+            double heap[kMaxLptTasks];
+            for (int k = 0; k < m; ++k) heap[k] = tw[th - 1 - k];
+            for (int k = th; k < nt_w; ++k) {
+                const double val = heap[0] + tw[k];
+                int p = 0;
+                while (true) {
+                    int ch = 2 * p + 1;
+                    if (ch >= m) break;
+                    if (ch + 1 < m && heap[ch + 1] < heap[ch]) ++ch;
+                    if (val <= heap[ch]) break;
+                    heap[p] = heap[ch];
+                    p = ch;
+                }
+                heap[p] = val;
+            }
+            mk = tw[0];
+            for (int k = 0; k < m; ++k) mk = std::max(mk, heap[k]);
+        }
+        return mk * slot_pen;
     };
 
     int total_exp_chunks = ne;
     int best_exp_chunks = ne;
-    double best_cost = eval_lpt();
+    double tot_slots = base_slots;
+    double best_cost = eval_lpt(int(base_tasks64), fitq2_nt_weight(r.max_nt) * double(n_units), 1.0);
     while ((int64_t(total_exp_chunks) + 1) * int64_t(kMats) <= task_cap64) {
         int worst = -1;
         double worst_w = -1.0;
         for (int i = 0; i < ne; ++i) {
             if (cand[i] >= c_lim) continue;
-            const int u = 1 + (n_units - 1) / cand[i];
-            const double w = wts[i] * double(u);
+            const double w = cur_w[i];
             if (worst < 0 || w > worst_w + 1e-9 || (std::fabs(w - worst_w) <= 1e-9 && nts[i] > nts[worst])) {
                 worst = i;
                 worst_w = w;
@@ -904,14 +944,27 @@ int fitq2_plan_lpt_kslice(const int * nts, int ne, int n_units, int eff_threads,
         }
         if (worst < 0) break;
         ++cand[worst];
+        cur_w[worst] = wts[worst] * double(1 + (n_units - 1) / cand[worst]);
         ++total_exp_chunks;
-        const double cost = eval_lpt();
+        tot_slots += double(nts[worst]);
+        const int cur_tasks = total_exp_chunks * kMats;
+        const double slot_pen = slot_penalty(tot_slots);
+        const double step_min_mk = std::max(min_mk, double((cur_tasks + th - 1) / th) * min_task_w);
+        if (step_min_mk * slot_pen >= best_cost) break;
+        const double cur_max_w = *std::max_element(cur_w, cur_w + ne);
+        if (cur_tasks > th) {
+            // Current candidate's makespan is at least cur_max_w; skip plateau steps without spending a sim.
+            if (cur_max_w * (1.0 - 1e-9) * slot_pen >= best_cost) continue;
+            if (lpt_sims >= kFitq2MaxLptSims) break;
+        }
+        const double cost = eval_lpt(cur_tasks, cur_max_w, slot_pen);
         if (cost < best_cost - 1e-6) {
             best_cost = cost;
             best_exp_chunks = total_exp_chunks;
             std::copy_n(cand, size_t(ne), out_chunks);
         }
     }
+    if (out_lpt_sims) *out_lpt_sims = lpt_sims;
     return best_exp_chunks * kMats;
 }
 

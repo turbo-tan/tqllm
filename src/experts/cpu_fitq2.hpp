@@ -118,12 +118,17 @@ int fitq2_pick_chunks(int n_units, int ne, int eff_threads, bool hetero = false,
 int fitq2_plan_prop_chunks(const int * nts, int ne, int n_units, int eff_threads,
                            int max_chunks, int * out_chunks) noexcept;
 
+// Maximum multi-wave LPT schedule simulations evaluated by fitq2_plan_lpt_kslice().
+inline constexpr int kFitq2MaxLptSims = 16;
+
 // Choose per-expert K-slice counts `out_chunks[0..ne-1]` for split SwiGLU gate+up (2 matrices/expert,
-// `n_units` K-blocks) by simulating LPT scheduling across `eff_threads` cores with a partial-slot
-// reduction penalty over a bounded search budget (`max(3*th/2, 2*ne + th/2)` tasks, capped at 256).
-// Returns total matrix-slice tasks (`2 * sum(out_chunks)`), or 0 on invalid/overflowing arguments.
+// `n_units` K-blocks) using a single-wave fast path for <= eff_threads tasks and bounded multi-wave
+// LPT scheduling (at most kFitq2MaxLptSims simulations) above eff_threads, with a partial-slot
+// reduction penalty. Returns total matrix-slice tasks (`2 * sum(out_chunks)`), or 0 on invalid /
+// overflowing arguments. Optional `out_lpt_sims` reports multi-wave simulations run (0 on invalid
+// or fallback paths).
 int fitq2_plan_lpt_kslice(const int * nts, int ne, int n_units, int eff_threads,
-                          int max_chunks, int * out_chunks) noexcept;
+                          int max_chunks, int * out_chunks, int * out_lpt_sims = nullptr) noexcept;
 
 // Pure planner helper returning how many experts (0, eff_threads, or ne) run in the 0-barrier
 // per-expert fused wave; the remaining (ne - fused) experts go to the K-sliced / band-parallel tail.

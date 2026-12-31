@@ -952,9 +952,163 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
             std::vector<int> many_nts(200, 1);
             many_nts[0] = 4;
             std::vector<int> many_ch(200, 0);
-            const int tm = cpu::fitq2_plan_lpt_kslice(many_nts.data(), 200, 40, 16, 16, many_ch.data());
-            check(tm >= 400 && many_ch[0] >= 1 && many_ch[199] == many_ch[0],
-                  "lpt_kslice base_tasks >= cap falls back cleanly");
+            int sims = 99;
+            const int tm = cpu::fitq2_plan_lpt_kslice(many_nts.data(), 200, 40, 16, 16, many_ch.data(), &sims);
+            check(tm >= 400 && many_ch[0] >= 1 && many_ch[199] == many_ch[0] && sims == 0,
+                  "lpt_kslice base_tasks >= cap falls back cleanly with 0 LPT sims");
+
+            // Early-return / fallback paths all report 0 multi-wave LPT simulations.
+            sims = 7;
+            check(cpu::fitq2_plan_lpt_kslice(bad_nt, 2, 40, 16, 16, ch.data(), &sims) == 0 && sims == 0,
+                  "lpt_kslice invalid input zeroes out_lpt_sims");
+            sims = 7;
+            check(cpu::fitq2_plan_lpt_kslice(h2, 2, 40, 1, 16, ch.data(), &sims) == 4 && sims == 0,
+                  "lpt_kslice eff_threads=1 reports 0 LPT sims");
+            sims = 7;
+            check(cpu::fitq2_plan_lpt_kslice(h2, 2, 40, 16, 1, ch.data(), &sims) == 4 && sims == 0,
+                  "lpt_kslice max_chunks=1 reports 0 LPT sims");
+            sims = 7;
+            check(cpu::fitq2_plan_lpt_kslice(u4, 4, 40, 16, 16, ch.data(), &sims) == 16 && sims == 0,
+                  "lpt_kslice uniform fallback reports 0 LPT sims");
+            sims = 7;
+            check(cpu::fitq2_plan_lpt_kslice(h2, 2, 40, 300, 10, ch.data(), &sims) == 40 &&
+                      ch[0] == 10 && ch[1] == 10 && sims == 0,
+                  "lpt_kslice eff_threads > 256 fallback reports 0 LPT sims");
+            sims = 7;
+            // th=2, ne=2: base_tasks=4, task_cap=5 -> no split fits (base_tasks + 2 > task_cap) -> 0 LPT sims.
+            check(cpu::fitq2_plan_lpt_kslice(h2, 2, 40, 2, 16, ch.data(), &sims) == 4 && sims == 0,
+                  "lpt_kslice base_tasks + 2 > task_cap skips wasted baseline sim");
+
+            // Independent brute-force min_element LPT oracle for exact plan parity on selected shapes.
+            auto brute_lpt_plan = [](const std::vector<int> & nts, int n_units, int th, int max_chunks,
+                                     std::vector<int> & out) {
+                const int ne = int(nts.size());
+                const int c_lim = (max_chunks > 0) ? std::min(n_units, max_chunks) : n_units;
+                out.assign(size_t(ne), 1);
+                const int cap = std::min(256, std::max((3 * th) / 2, ne * 2 + th / 2));
+                auto wt = [](int nt) {
+                    const int64_t full = int64_t(nt) / 6, rem = int64_t(nt) % 6;
+                    int64_t w = full * int64_t(25 + 7 * 5);
+                    if (rem > 0) w += int64_t(25) + int64_t(7) * (rem - 1);
+                    return double(w) * 0.04;
+                };
+                std::vector<int> cand(size_t(ne), 1);
+                double base_slots = 0.0;
+                for (int nt : nts) base_slots += double(nt);
+                auto eval = [&]() {
+                    std::vector<double> tw;
+                    double tot_slots = 0.0;
+                    for (int i = 0; i < ne; ++i) {
+                        const int c = cand[size_t(i)], q = n_units / c, rem = n_units % c;
+                        const double wi = wt(nts[size_t(i)]);
+                        tw.insert(tw.end(), size_t(2 * rem), wi * (double(q) + 1.0));
+                        tw.insert(tw.end(), size_t(2 * (c - rem)), wi * double(q));
+                        tot_slots += double(nts[size_t(i)]) * double(c);
+                    }
+                    std::sort(tw.begin(), tw.end(), std::greater<double>());
+                    std::vector<double> loads(size_t(th), 0.0);
+                    for (double w : tw) *std::min_element(loads.begin(), loads.end()) += w;
+                    return (*std::max_element(loads.begin(), loads.end())) *
+                           (1.0 + 0.06 * (tot_slots / base_slots - 1.0));
+                };
+                int tot = ne, best = ne;
+                double best_c = eval();
+                while ((tot + 1) * 2 <= cap) {
+                    int worst = -1;
+                    double worst_w = -1.0;
+                    for (int i = 0; i < ne; ++i) {
+                        if (cand[size_t(i)] >= c_lim) continue;
+                        const double w = wt(nts[size_t(i)]) * double(1 + (n_units - 1) / cand[size_t(i)]);
+                        if (worst < 0 || w > worst_w + 1e-9 ||
+                            (std::fabs(w - worst_w) <= 1e-9 && nts[size_t(i)] > nts[size_t(worst)])) {
+                            worst = i;
+                            worst_w = w;
+                        }
+                    }
+                    if (worst < 0) break;
+                    ++cand[size_t(worst)];
+                    ++tot;
+                    const double c = eval();
+                    if (c < best_c - 1e-6) {
+                        best_c = c;
+                        best = tot;
+                        out = cand;
+                    }
+                }
+                return best * 2;
+            };
+
+            auto check_plan_bounds = [&](const std::vector<int> & got_ch, int ne, int c_lim, int got_t) {
+                int sum_c = 0;
+                for (int i = 0; i < ne; ++i) {
+                    check(got_ch[size_t(i)] >= 1 && got_ch[size_t(i)] <= c_lim, "lpt_kslice chunk in [1, c_lim]");
+                    sum_c += got_ch[size_t(i)];
+                }
+                check(got_t == 2 * sum_c, "lpt_kslice returned task count matches 2 * sum(out_chunks)");
+            };
+
+            std::vector<int> heavy16(33, 1);
+            for (int i = 0; i < 16; ++i) heavy16[size_t(i)] = 7;
+            const std::vector<std::vector<int>> parity_shapes = {
+                {4, 1},
+                {5, 3, 2, 1, 1, 1, 1, 1},
+                {6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1},
+                {6, 6, 6, 6, 6, 6, 6, 6, 1, 1, 1, 1, 1, 1, 1, 1},
+                heavy16,
+            };
+            std::vector<int> got_ch(64, 0), ref_ch;
+            for (int th : {16, 32, 64, 128}) {
+                for (const auto & nts : parity_shapes) {
+                    const int ne = int(nts.size());
+                    int n_sims = -1;
+                    const int got_t = cpu::fitq2_plan_lpt_kslice(nts.data(), ne, 40, th, 0, got_ch.data(), &n_sims);
+                    check_plan_bounds(got_ch, ne, 40, got_t);
+                    check(n_sims >= 0 && n_sims <= cpu::kFitq2MaxLptSims, "lpt_kslice respects kFitq2MaxLptSims");
+                    const int ref_t = brute_lpt_plan(nts, 40, th, 0, ref_ch);
+                    check(got_t == ref_t && std::equal(ref_ch.begin(), ref_ch.end(), got_ch.begin()),
+                          "lpt_kslice matches brute-force LPT plan on selected shapes");
+                }
+            }
+
+            // Explicit sim-count checks: single-wave fast path (0 sims), plateau skip (<=2 sims on 16x7+17x1 @ 64t),
+            // multi-wave active count (>0), odd th (m=1 single-element heap), n_units%c!=0 (41), and c_lim<n_units (8).
+            int s0 = -1, s_mw = -1, s_plat = -1;
+            check(cpu::fitq2_plan_lpt_kslice(h2, 2, 40, 128, 0, got_ch.data(), &s0) == 120 && s0 == 0,
+                  "lpt_kslice single-wave + lower-bound pruning runs 0 multi-wave sims on [4,1] @ 128t");
+            check(cpu::fitq2_plan_lpt_kslice(h8, 8, 41, 16, 0, got_ch.data(), &s_mw) ==
+                      brute_lpt_plan({5, 3, 2, 1, 1, 1, 1, 1}, 41, 16, 0, ref_ch) &&
+                      std::equal(ref_ch.begin(), ref_ch.end(), got_ch.begin()) && s_mw > 0,
+                  "lpt_kslice non-zero remainder (n_units=41) matches brute-force and counts multi-wave sims");
+            check(cpu::fitq2_plan_lpt_kslice(heavy16.data(), 33, 40, 64, 0, got_ch.data(), &s_plat) == 98 &&
+                      s_plat > 0 && s_plat <= 4,
+                  "lpt_kslice plateau-skip finds exact 98-task plan on 16x7+17x1 @ 64t without burning cap");
+            for (int odd_th : {15, 17}) {
+                int s_odd = -1;
+                const int got_t = cpu::fitq2_plan_lpt_kslice(h8, 8, 40, odd_th, 8, got_ch.data(), &s_odd);
+                const int ref_t = brute_lpt_plan({5, 3, 2, 1, 1, 1, 1, 1}, 40, odd_th, 8, ref_ch);
+                check_plan_bounds(got_ch, 8, 8, got_t);
+                check(got_t == ref_t && std::equal(ref_ch.begin(), ref_ch.end(), got_ch.begin()) &&
+                          s_odd > 0 && s_odd <= cpu::kFitq2MaxLptSims,
+                      "lpt_kslice odd th (m=1 heap) + max_chunks<n_units matches brute-force LPT");
+            }
+            // Dedicated cap-saturating shape: 64 experts (8x6, 8x3, 48x1). Exact parity at th=16,32 where
+            // search finishes within cap; saturates kFitq2MaxLptSims cleanly at th=64,128.
+            std::vector<int> exp64(64, 1);
+            for (int i = 0; i < 8; ++i) exp64[size_t(i)] = 6;
+            for (int i = 8; i < 16; ++i) exp64[size_t(i)] = 3;
+            for (int th : {16, 32, 64, 128}) {
+                int s64 = -1;
+                const int got_t = cpu::fitq2_plan_lpt_kslice(exp64.data(), 64, 40, th, 0, got_ch.data(), &s64);
+                check_plan_bounds(got_ch, 64, 40, got_t);
+                check(s64 >= 1 && s64 <= cpu::kFitq2MaxLptSims, "lpt_kslice 64-expert cap respected");
+                if (th <= 32) {
+                    const int ref_t = brute_lpt_plan(exp64, 40, th, 0, ref_ch);
+                    check(got_t == ref_t && std::equal(ref_ch.begin(), ref_ch.end(), got_ch.begin()),
+                          "lpt_kslice 64-expert matches brute-force at th<=32");
+                } else {
+                    check(s64 == cpu::kFitq2MaxLptSims, "lpt_kslice 64-expert exercises kFitq2MaxLptSims cap");
+                }
+            }
         }
 
         // Exercise wrap-around prefetch and 4-tile (< 6) tail sub-blocks across M=1..6 for both
