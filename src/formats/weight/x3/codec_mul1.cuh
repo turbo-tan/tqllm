@@ -30,7 +30,7 @@ __device__ __forceinline__ half2 mul1_decode_2(uint32_t x0, uint32_t x1) {
 
 __host__ __device__ constexpr bool mul1_frac(int KH) { return (KH & 1) != 0; }          // 1.5, 2.5, 3.5
 __host__ __device__ constexpr int  mul1_ka(int KH)   { return (KH - 1) / 2; }            // 1, 2, 3
-__host__ __device__ constexpr int  mul1_bits(int KH) { return (KH & 1) ? 5 * KH : KH / 2; }  // 1..6 / 15,25,35
+__host__ __device__ constexpr int  mul1_bits(int KH) { return (KH & 1) ? 5 * KH : KH / 2; }  // 1..6, 8 / 15,25,35
 
 // Four consecutive windows whose last one ends at ring bit e (exclusive); they end at
 // e - P - KA - 1, e - P, e - KA - 1 and e. Ported from paw-x3.cu ext4_frac.
@@ -64,7 +64,7 @@ __device__ __forceinline__ int wrap_idx(int i) {
 }
 
 // Four consecutive windows (t_offset .. t_offset + 3) as one 64-bit pair: exl3_dq.cuh dq4. Eight
-// 5/6-bit windows do not fit one pair, so 5/6 bpw decode as two dq4 groups (dq_dispatch does the same).
+// 5/6/8-bit windows do not fit one pair, so those rates decode as two dq4 groups (dq_dispatch does the same).
 template <int bits>
 __device__ __forceinline__ void mul1_dq4(const uint32_t* ptr, int t_offset, uint32_t* w /*4*/) {
     constexpr int words = bits * 256 / 32;
@@ -109,7 +109,7 @@ __device__ __forceinline__ void mul1_extract8(const uint32_t* ptr, int t_offset,
     constexpr int bits = mul1_bits(KH);
     if constexpr (mul1_frac(KH)) {
         ext8w_frac<mul1_ka(KH)>(ptr, t_offset, w);
-    } else if constexpr (bits == 5 || bits == 6) {   // exl3_dq.cuh dq_dispatch
+    } else if constexpr (bits == 5 || bits == 6 || bits == 8) {   // exl3_dq.cuh dq_dispatch
         mul1_dq4<bits>(ptr, t_offset, w);
         mul1_dq4<bits>(ptr, t_offset + 4, w + 4);
     } else if constexpr (bits == 1) {
@@ -172,10 +172,10 @@ __device__ __forceinline__ void mul1_decode8(uint32_t w0, uint32_t w1, uint32_t 
     f1[1] = mul1_decode_2(w6 * 0x83DCD12Du, w7 * 0x83DCD12Du);
 }
 
-// The mul1 codec. K = KH/2 (KH in {2,3,...,12}); `words` and `lanes` are what the skeletons need.
+// The mul1 codec. K = KH/2 (KH in {2,3,...,12} and 16); `words` and `lanes` are what the skeletons need.
 template <int KH>
 struct Mul1Codec {
-    static_assert(KH >= 2 && KH <= 12, "mul1 K must be in {1,1.5,2,2.5,3,3.5,4,4.5,5,5.5,6}");
+    static_assert((KH >= 2 && KH <= 12) || KH == 16, "mul1 K must be in {1,1.5,2,2.5,3,3.5,4,4.5,5,5.5,6,8}");
     static constexpr int words = 8 * KH;   // uint16 per 16x16 tile
     static constexpr int lanes = 32;       // 8-weight groups per tile
 
@@ -190,15 +190,15 @@ struct Mul1Codec {
 
     // ---- register path (gemv_x3v) ----
     static constexpr bool is_mixed = false;
-    static constexpr int  bits     = mul1_bits(KH);   // 1..6 or 15/25/35
+    static constexpr int  bits     = mul1_bits(KH);   // 1..6, 8 or 15/25/35
     static constexpr bool frac     = mul1_frac(KH);
     static constexpr int  ka       = mul1_ka(KH);
     static constexpr int  u32words = words / 2;                       // uint32 per 16x16 tile
-    // 5/6 bpw: one tile is more than a warp of words, so it arrives as two half-tile loads.
+    // 5/6/8 bpw: one tile is more than a warp of words, so it arrives as two half-tile loads.
     static constexpr int  half_words = u32words / 2;
     static constexpr int  ld_stride = frac ? u32words : (bits == 3 ? 24 : (bits >= 5 ? half_words : 32));
     static constexpr int  ld_lanes  = ld_stride;
-    static constexpr bool supports_gemv_x3v = (bits == 2 || bits == 3 || bits == 4 || bits == 5 || bits == 6 || frac);
+    static constexpr bool supports_gemv_x3v = (bits == 2 || bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8 || frac);
 
     // A warp load is 32 lanes x 4 B. One tile at a time (ld_stride lanes) leaves 12 lanes idle at K5 (80 B per
     // warp instruction) and 8 at K3 / K6 (96 B), and the dense passes pay it: the K5 item's pattern reads
@@ -342,12 +342,12 @@ struct Mul1Codec {
             BFE16_IMM(w6, b, 2); BFE16_IMM(w5, b, 4); BFE16_IMM(w4, b, 6);
             BFE16_IMM(w3, b, 8); BFE16_IMM(w2, b, 10); BFE16_IMM(w1, b, 12); BFE16_IMM(w0, b, 14);
             mul1_decode8(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
-        } else if constexpr (bits == 5 || bits == 6) {
+        } else if constexpr (bits == 5 || bits == 6 || bits == 8) {
             // exl3_dq.cuh dq_dispatch: two dq4 groups over a <=58-bit span (at most 3 consecutive uint32 words).
             // Since b0(g=1) = b0(g=0) + 4*bits < b2(g=0) - 1, g=1's low word is always g=0's low or high word,
             // saving one word fetch (two warp shuffles) per tile with identical extracted windows.
             constexpr int S = half_words;
-            constexpr int RW = 2 * S;                 // uint32 words per tile (40 or 48)
+            constexpr int RW = 2 * S;                 // uint32 words per tile (40, 48 or 64)
             const int base = PACKED ? RW * t / 32 : 0, off = PACKED ? RW * t % 32 : 0;
             const int b0_0 = ((lane << 3) + 257) * bits - 16;
             const int b2_0 = b0_0 + 3 * bits + 16;

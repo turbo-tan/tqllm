@@ -37,7 +37,7 @@ void check(bool cond, const std::string & msg) {
 
 void test_body_parse() {
     constexpr int R = 256, C = 512;
-    for (int kh = 2; kh <= 12; ++kh) {
+    for (int kh : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16}) {
         const size_t tb = size_t(R / 16) * size_t(C / 16) * size_t(8 * kh) * 2u;
         const size_t body_bytes = tb + (size_t(R) + size_t(C)) * 2u;
         check(x3_body_kh(R, C, body_bytes) == kh, "x3_body_kh exact for kh=" + std::to_string(kh));
@@ -68,12 +68,12 @@ std::vector<uint16_t> make_random_x3_body(int rows, int cols, int kh) {
 // A padded slot (x3_record.hpp) of every width parses to the uniform body's view; a slot with no valid record does not.
 void test_padded_slot() {
     constexpr int R = 256, C = 512;
-    const size_t slot_b = tqllm::x3_padded_slot_bytes(R, C, 80);
+    const size_t slot_b = tqllm::x3_padded_slot_bytes(R, C, 128);
     check(x3_slot_size_ok(R, C, slot_b) && x3_body_kh(R, C, slot_b) == 0, "a padded size is a slot and not a uniform body");
     std::vector<char> slot(slot_b, char(0x77));
     X3BodyView v;
     check(!x3_body_parse(slot.data(), slot_b, R, C, v), "a slot without a record is refused");
-    for (int kh = 2; kh <= 10; ++kh) {
+    for (int kh : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16}) {
         const auto body = make_random_x3_body(R, C, kh);
         const size_t tb = tqllm::x3_trellis_bytes(R, C, uint32_t(8 * kh));
         const auto * b = reinterpret_cast<const char *>(body.data());
@@ -90,9 +90,12 @@ void test_padded_slot() {
         x3_dequant_f32(u, wu.data());
         check(wv == wu, "padded slot decodes to the uniform body's weights, kh=" + std::to_string(kh));
     }
-    auto rec = tqllm::x3_record_make(R, C, 88, tqllm::X3_CODEC_MUL1);  // wider than the slot
+    auto rec = tqllm::x3_record_make(R, C, 88, tqllm::X3_CODEC_MUL1);  // wider than a slot of 80 words
     std::memcpy(slot.data(), &rec, sizeof rec);
-    check(!x3_body_parse(slot.data(), slot_b, R, C, v), "a width beyond the slot is refused");
+    check(!x3_body_parse(slot.data(), tqllm::x3_padded_slot_bytes(R, C, 80), R, C, v), "a width beyond the slot is refused");
+    rec = tqllm::x3_record_make(R, C, 104, tqllm::X3_CODEC_MUL1);  // K 6.5: no such width
+    std::memcpy(slot.data(), &rec, sizeof rec);
+    check(!x3_body_parse(slot.data(), slot_b, R, C, v), "a width without a kernel is refused");
 }
 
 void test_kh_vs_scalar(int kh, int m) {
@@ -805,7 +808,7 @@ void test_pmoe_mix_coalesce() {
 int main() try {
     test_body_parse();
     test_padded_slot();
-    for (int kh : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}) {
+    for (int kh : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16}) {
         for (int m : {1, 2, 3, 4, 5, 6, 7}) test_kh_vs_scalar(kh, m);
         test_dequant_f32(kh);
     }

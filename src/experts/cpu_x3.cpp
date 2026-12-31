@@ -63,7 +63,7 @@ inline void had128_scalar(float * v) {
     for (int i = 0; i < 128; ++i) v[i] *= kHadRScale;
 }
 
-// Mirrors src/formats/weight/x3/codec_mul1.cuh mul1_extract8<KH> bit-for-bit for all KH in [2..12].
+// Mirrors src/formats/weight/x3/codec_mul1.cuh mul1_extract8<KH> bit-for-bit for all KH in [2..12] and 16.
 inline void ext4_frac(const uint32_t * ptr, int ka, int e, uint32_t & x0, uint32_t & x1, uint32_t & x2, uint32_t & x3) {
     const int p = 2 * ka + 1;
     const int nw = 8 * ka + 4;
@@ -101,7 +101,7 @@ inline void mul1_extract8_generic(const uint32_t * ptr, int kh, int t_offset, ui
         return;
     }
     const int bits = kh / 2;
-    if (bits == 5 || bits == 6) {
+    if (bits == 5 || bits == 6 || bits == 8) {
         dq4_int(ptr, bits, t_offset, w);
         dq4_int(ptr, bits, t_offset + 4, w + 4);
     } else if (bits == 1) {
@@ -481,7 +481,7 @@ inline void fma_4c_avx2(const uint32_t * tile, int kh, int c_base, const __m256 
 }
 
 // Fast AVX2 kernel for one 128-row output block across `M` tokens (1 <= M <= 5).
-// KH_SPEC: 2, 3, 4, 5, 6, 7, 8, 9, or 0 (generic KH in 2..12).
+// KH_SPEC: 2, 3, 4, 5, 6, 7, 8, 9, or 0 (generic KH in 2..12, 16).
 template <int KH_SPEC, int M>
 __attribute__((target("avx2,fma")))
 void x3_matmul_block_avx2_impl(const X3BodyView & w, const X3PackedInput & xp, int tok0,
@@ -1339,7 +1339,7 @@ void x3_dequant_records_f32(const void * raw, size_t raw_bytes, float * dst, int
         if (!x3_record_valid(rec) || rec.codec != X3_CODEC_MUL1 || rec.flags != 0u)
             throw std::runtime_error("cpu_x3: unsupported X3Record in " + name);
         if (int64_t(rec.cols) != cols || (rec.rows % 128u) != 0u || (rec.cols % 128u) != 0u ||
-            rec.rows > uint32_t(rows - row_off) || rec.words < 16u || rec.words > 96u || (rec.words % 8u) != 0u)
+            rec.rows > uint32_t(rows - row_off) || !x3_mul1_words_ok(rec.words))
             throw std::runtime_error("cpu_x3: X3Record shape mismatch in " + name);
         const size_t tb = size_t(rec.rows / 16u) * size_t(rec.cols / 16u) * size_t(rec.words) * 2u;
         const size_t body_bytes = tb + (size_t(rec.rows) + size_t(rec.cols)) * 2u;
