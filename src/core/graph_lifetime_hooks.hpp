@@ -7,34 +7,26 @@
 
 namespace tqllm {
 
-using GraphExecLifetimeHook = void (*)(cudaGraphExec_t);
-using GraphExecDestroyHook = void (*)(cudaGraphExec_t);
+enum class GraphExecEvent { Created, Updated, BeforeDestroy, AfterDestroy };
+using GraphExecHook = void (*)(cudaGraphExec_t, GraphExecEvent);
 
-inline std::atomic<GraphExecLifetimeHook> & graph_exec_lifetime_hook() {
-    static std::atomic<GraphExecLifetimeHook> hook{nullptr};
-    return hook;
-}
-inline std::atomic<GraphExecDestroyHook> & graph_exec_destroy_hook() {
-    static std::atomic<GraphExecDestroyHook> hook{nullptr};
+inline std::atomic<GraphExecHook> & graph_exec_hook() {
+    static std::atomic<GraphExecHook> hook{nullptr};
     return hook;
 }
 
-inline void register_graph_exec_hooks(GraphExecLifetimeHook attached, GraphExecDestroyHook destroyed) noexcept {
-    graph_exec_destroy_hook().store(destroyed, std::memory_order_release);
-    graph_exec_lifetime_hook().store(attached, std::memory_order_release);
+inline void register_graph_exec_hook(GraphExecHook hook) noexcept {
+    graph_exec_hook().store(hook, std::memory_order_release);
 }
 
-inline void notify_graph_exec_lifetime(cudaGraphExec_t exec) noexcept {
-    if (const auto hook = graph_exec_lifetime_hook().load(std::memory_order_acquire); hook && exec) hook(exec);
-}
-inline void notify_graph_exec_destroy(cudaGraphExec_t exec) noexcept {
-    if (const auto hook = graph_exec_destroy_hook().load(std::memory_order_acquire); hook && exec) hook(exec);
+inline void notify_graph_exec(cudaGraphExec_t exec, GraphExecEvent event) noexcept {
+    if (const auto hook = graph_exec_hook().load(std::memory_order_acquire); hook && exec) hook(exec, event);
 }
 
 inline cudaError_t graph_exec_instantiate(cudaGraphExec_t * out, cudaGraph_t graph,
                                           unsigned long long flags = 0) {
     const cudaError_t e = cudaGraphInstantiate(out, graph, flags);
-    if (e == cudaSuccess && out && *out) notify_graph_exec_lifetime(*out);
+    if (e == cudaSuccess && out && *out) notify_graph_exec(*out, GraphExecEvent::Created);
     return e;
 }
 
@@ -42,13 +34,14 @@ inline cudaError_t graph_exec_update(cudaGraphExec_t exec, cudaGraph_t graph,
                                      cudaGraphExecUpdateResultInfo * result_info) {
     const cudaError_t e = cudaGraphExecUpdate(exec, graph, result_info);
     if (e == cudaSuccess && (!result_info || result_info->result == cudaGraphExecUpdateSuccess))
-        notify_graph_exec_lifetime(exec);
+        notify_graph_exec(exec, GraphExecEvent::Updated);
     return e;
 }
 
 inline cudaError_t graph_exec_destroy(cudaGraphExec_t exec) {
+    if (exec) notify_graph_exec(exec, GraphExecEvent::BeforeDestroy);
     const cudaError_t e = cudaGraphExecDestroy(exec);
-    if (exec) notify_graph_exec_destroy(exec);
+    if (exec) notify_graph_exec(exec, GraphExecEvent::AfterDestroy);
     return e;
 }
 

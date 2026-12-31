@@ -1100,6 +1100,48 @@ void test_gdn() {
               "repeated connection threads must not accumulate pinned GDN workspaces");
     }
 
+    // Reusing one exec via graph update across threads must replace (not accumulate) its captured GDN buffer.
+    {
+        const size_t decode_bytes = (size_t(3) << 19) * sizeof(float);
+        tqllm_cuda::fn_gdn_release_workspaces();
+        const size_t before = tqllm_cuda::fn_gdn_workspace_bytes();
+        int cur = 0;
+        ck(cudaGetDevice(&cur), "gdn update-cycle getDevice");
+        const int dev = cur;
+        cudaGraphExec_t shared = nullptr;
+        for (int iter = 0; iter < 8; ++iter) {
+            std::thread t([&] {
+                if (cudaSetDevice(dev) != cudaSuccess) return;
+                tqllm_cuda::fn_gdn(d_qkv.p, d_a.p, d_b.p, d_na.p, d_bi.p, d_st.p, d_nx.p, d_out.p,
+                                   KH, VH, D, 4, 1e-6f, nullptr, false, true);
+                if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) return;
+                cudaGraph_t g = nullptr;
+                if (cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return;
+                tqllm_cuda::fn_gdn(d_qkv.p, d_a.p, d_b.p, d_na.p, d_bi.p, d_st.p, d_nx.p, d_out.p,
+                                   KH, VH, D, 4, 1e-6f, nullptr, false, true);
+                if (cudaStreamEndCapture(cudaStreamPerThread, &g) != cudaSuccess) return;
+                bool updated = false;
+                if (shared) {
+                    cudaGraphExecUpdateResultInfo info{};
+                    updated = tqllm::graph_exec_update(shared, g, &info) == cudaSuccess &&
+                              info.result == cudaGraphExecUpdateSuccess;
+                    if (!updated) {
+                        (void) tqllm::graph_exec_destroy(shared);
+                        shared = nullptr;
+                    }
+                }
+                if (!updated && tqllm::graph_exec_instantiate(&shared, g, 0) != cudaSuccess) shared = nullptr;
+                if (g) (void) cudaGraphDestroy(g);
+                if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) return;
+            });
+            t.join();
+        }
+        check(shared != nullptr, "shared GDN graph exec exists after update cycle");
+        check(tqllm_cuda::fn_gdn_workspace_bytes() <= before + decode_bytes,
+              "graph exec updates must replace rather than accumulate captured GDN workspaces");
+        if (shared) (void) tqllm::graph_exec_destroy(shared);
+    }
+
     tqllm_cuda::fn_gdn_release_workspaces();
     std::printf("ok: gdn (N=%d kh_err=%.4g, wy_err=%.4g, multi_bitexact=ok, fused=ok, streams=ok, tree=ok, release_iso=ok)\n",
                 N, kh_oerr, wy_oerr);

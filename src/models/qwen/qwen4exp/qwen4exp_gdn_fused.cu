@@ -671,9 +671,17 @@ struct GdnBuf {
     size_t cap = 0;
     bool captured = false;
 };
+struct CapturedBuf {
+    float * p = nullptr;
+    size_t cap = 0;
+    int dev = 0;
+    int refs = 0;             // live cudaGraphExec_t objects referencing p
+    GdnBuf * owner = nullptr; // slot buffer still owning p (null once detached/pinned)
+};
 
 thread_local std::vector<float *> g_gdn_capture_pending;
 thread_local bool g_gdn_capture_open = false;
+thread_local std::vector<CapturedBuf> g_gdn_ready_to_free;
 
 const std::thread::id g_gdn_main_thread = std::this_thread::get_id();
 uint64_t gdn_thread_id() noexcept;
@@ -709,13 +717,6 @@ struct GdnWsPool {
     };
     struct Slot {
         GdnBuf decode_work, work, wbuf;
-    };
-    struct CapturedBuf {
-        float * p = nullptr;
-        size_t cap = 0;
-        int dev = 0;
-        int refs = 0;             // live cudaGraphExec_t objects referencing p
-        GdnBuf * owner = nullptr; // slot buffer still owning p (null once detached/pinned)
     };
     std::mutex mu;
     std::map<Key, Slot> slots;
@@ -843,28 +844,65 @@ struct GdnWsPool {
         if (have_dev) (void) cudaSetDevice(cur_dev);
     }
 
-    void attach_pending(cudaGraphExec_t exec) noexcept {
+    void attach_pending(cudaGraphExec_t exec, bool replace) noexcept {
         if (!exec) return;
+        if (g_gdn_capture_pending.empty()) {
+            g_gdn_capture_open = false;
+            return;
+        }
+        std::vector<CapturedBuf> to_free;
         try {
             std::lock_guard<std::mutex> lk(mu);
-            auto & list = exec_bufs[exec];
+            std::vector<float *> fresh;
             for (float * p : g_gdn_capture_pending) {
-                auto it = captured_bufs.find(p);
-                if (it == captured_bufs.end()) continue;
-                if (std::find(list.begin(), list.end(), p) == list.end()) {
-                    list.push_back(p);
-                    ++it->second.refs;
+                if (captured_bufs.find(p) == captured_bufs.end()) continue;
+                if (std::find(fresh.begin(), fresh.end(), p) == fresh.end()) fresh.push_back(p);
+            }
+            if (!fresh.empty()) {
+                if (!replace) {
+                    auto & list = exec_bufs[exec];
+                    for (float * p : fresh) {
+                        if (std::find(list.begin(), list.end(), p) == list.end()) {
+                            list.push_back(p);
+                            ++captured_bufs[p].refs;
+                        }
+                    }
+                } else {
+                    auto ei = exec_bufs.find(exec);
+                    const std::vector<float *> old = ei != exec_bufs.end() ? ei->second : std::vector<float *>{};
+                    for (float * p : fresh)
+                        if (std::find(old.begin(), old.end(), p) == old.end()) ++captured_bufs[p].refs;
+                    for (float * p : old) {
+                        if (std::find(fresh.begin(), fresh.end(), p) != fresh.end()) continue;
+                        auto bi = captured_bufs.find(p);
+                        if (bi == captured_bufs.end()) continue;
+                        if (--bi->second.refs > 0) continue;
+                        if (bi->second.owner) {
+                            const bool pending =
+                                std::find(g_gdn_capture_pending.begin(), g_gdn_capture_pending.end(), p) !=
+                                g_gdn_capture_pending.end();
+                            if (!pending) {
+                                bi->second.owner->captured = false;
+                                captured_bufs.erase(bi);
+                            }
+                        } else {
+                            to_free.push_back(bi->second);
+                            captured_bufs.erase(bi);
+                        }
+                    }
+                    exec_bufs[exec] = std::move(fresh);
                 }
             }
         } catch (...) {
+            to_free.clear();
         }
         g_gdn_capture_pending.clear();
         g_gdn_capture_open = false;
+        if (!to_free.empty()) free_detached(to_free);
     }
 
-    void detach_exec(cudaGraphExec_t exec) noexcept {
+    void detach_exec_before(cudaGraphExec_t exec) noexcept {
         if (!exec) return;
-        std::vector<CapturedBuf> to_free;
         try {
             std::lock_guard<std::mutex> lk(mu);
             auto it = exec_bufs.find(exec);
@@ -882,15 +920,20 @@ struct GdnWsPool {
                         captured_bufs.erase(bi);
                     }
                 } else {
-                    to_free.push_back(bi->second);
+                    g_gdn_ready_to_free.push_back(bi->second);
                     captured_bufs.erase(bi);
                 }
             }
             exec_bufs.erase(it);
         } catch (...) {
-            return;
         }
-        free_detached(to_free);
+    }
+
+    void free_ready() noexcept {
+        if (g_gdn_ready_to_free.empty()) return;
+        std::vector<CapturedBuf> bufs;
+        bufs.swap(g_gdn_ready_to_free);
+        free_detached(bufs);
     }
 
     void ensure_decode_reserve(int dev, cudaStream_t s) {
@@ -1175,16 +1218,16 @@ struct GdnWsPool {
 
 GdnWsPool & gdn_ws_pool();
 
-void gdn_graph_exec_attached(cudaGraphExec_t exec) noexcept {
+void gdn_graph_exec_event(cudaGraphExec_t exec, tqllm::GraphExecEvent event) noexcept {
     try {
-        gdn_ws_pool().attach_pending(exec);
-    } catch (...) {
-    }
-}
-
-void gdn_graph_exec_destroyed(cudaGraphExec_t exec) noexcept {
-    try {
-        gdn_ws_pool().detach_exec(exec);
+        if (event == tqllm::GraphExecEvent::Created)
+            gdn_ws_pool().attach_pending(exec, false);
+        else if (event == tqllm::GraphExecEvent::Updated)
+            gdn_ws_pool().attach_pending(exec, true);
+        else if (event == tqllm::GraphExecEvent::BeforeDestroy)
+            gdn_ws_pool().detach_exec_before(exec);
+        else
+            gdn_ws_pool().free_ready();
     } catch (...) {
     }
 }
@@ -1193,7 +1236,7 @@ GdnWsPool & gdn_ws_pool() {
     // Intentionally leaked: freeing GPU allocations in a static destructor can run after the runtime is gone.
     static GdnWsPool * pool = [] {
         GdnWsPool * p = new GdnWsPool;
-        tqllm::register_graph_exec_hooks(&gdn_graph_exec_attached, &gdn_graph_exec_destroyed);
+        tqllm::register_graph_exec_hook(&gdn_graph_exec_event);
         return p;
     }();
     return *pool;

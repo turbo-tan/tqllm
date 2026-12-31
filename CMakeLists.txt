@@ -1652,7 +1652,7 @@ if(TQLLM_CUDA)
   target_link_libraries(test-expert-cache-split-stress PRIVATE tqllm CUDA::cudart)
   add_test(NAME expert_cache_split_stress COMMAND test-expert-cache-split-stress)
   add_executable(test-decode-graphs tests/decode_graphs.cu)
-  target_include_directories(test-decode-graphs PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp)
+  target_include_directories(test-decode-graphs PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp)
   target_link_libraries(test-decode-graphs PRIVATE CUDA::cudart)
   add_test(NAME decode_graphs COMMAND test-decode-graphs)
   set_tests_properties(decode_graphs PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)  # reads device-wide free memory
