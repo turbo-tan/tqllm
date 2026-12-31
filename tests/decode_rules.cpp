@@ -1326,11 +1326,14 @@ int main() {
     }
     {   check(resolve_fn_kv_name(nullptr) == "bf16" && resolve_fn_kv_name("") == "bf16" &&
               resolve_fn_kv_name("f16") == "bf16" && resolve_fn_kv_name("bf16") == "bf16" &&
+              resolve_fn_kv_name("bf16/bf16") == "bf16" && resolve_fn_kv_name("f16/bf16") == "bf16" &&
               resolve_fn_kv_name("q8") == "qsa-q8" && resolve_fn_kv_name("q8/q8") == "qsa-q8" &&
-              resolve_fn_kv_name("q8_0") == "qsa-q8" && resolve_fn_kv_name("qsa-q8") == "qsa-q8" &&
-              resolve_fn_kv_name("q8/q4") == "qsa-q8q4" && resolve_fn_kv_name("q8_0/q4_0") == "qsa-q8q4" &&
-              resolve_fn_kv_name("tq3") == "tq3",
-              "resolve_fn_kv_name maps Q8/Q4 aliases cleanly and preserves unknown/explicit names");
+              resolve_fn_kv_name("q8_0") == "qsa-q8" && resolve_fn_kv_name("q8_0/q8_0") == "qsa-q8" &&
+              resolve_fn_kv_name("qsa-q8") == "qsa-q8" && resolve_fn_kv_name("q8/q4") == "qsa-q8q4" &&
+              resolve_fn_kv_name("q8_0/q4_0") == "qsa-q8q4" && resolve_fn_kv_name("q8/q4_0") == "qsa-q8q4" &&
+              resolve_fn_kv_name("q8_0/q4") == "qsa-q8q4" && resolve_fn_kv_name("tq3") == "tq3" &&
+              resolve_fn_kv_name("a/b/c") == "a/b/c" && resolve_fn_kv_name("bogus") == "bogus",
+              "resolve_fn_kv_name maps Q8/Q4/BF16 aliases cleanly and preserves unknown/explicit names");
     }
     {   // Section 1: expert-path selection table per (format, cc, rows, dedup) across FullSlots, CacheSplit, Fallback, Waves
         const int ccs[] = {70, 86, 89, 120, 121};

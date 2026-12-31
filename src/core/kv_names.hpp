@@ -1,18 +1,11 @@
 #pragma once
-// Single pure C++ KV format name and alias translator (no CUDA headers).
-// Each engine keeps its historical alias meaning explicitly via KvNameEngine so
-// callers ask one helper instead of scattering string tables.
-#include <cstdint>
+// Pure C++ shared KV side and pair canonicalization (no CUDA headers).
+// Holds only the rules that are identical across engines; each engine keeps
+// its own format-mapping rules in its own file.
 #include <string>
 #include <string_view>
 
 namespace tqllm {
-
-enum class KvNameEngine : uint8_t {
-    FlashNext = 0,
-    Muse = 1,
-    MetalQwen4 = 2,
-};
 
 inline std::string canonical_kv_side(std::string_view tok) {
     if (tok == "q8_0") return "q8";
@@ -32,59 +25,16 @@ inline std::string canonical_kv_pair(std::string_view kv,
     return (k == "bf16" && v == "bf16") ? "bf16" : k + "/" + v;
 }
 
-inline bool is_muse_side(std::string_view s) noexcept {
-    return s == "bf16" || s == "q8" || s == "q4";
-}
-
-inline std::string canonical_kv_name(KvNameEngine engine, std::string_view raw) {
-    if (raw.empty()) return "bf16";
-
-    switch (engine) {
-        case KvNameEngine::FlashNext: {
-            const size_t slash = raw.find('/');
-            std::string norm;
-            if (slash == std::string_view::npos) {
-                norm = canonical_kv_side(raw);
-            } else if (raw.find('/', slash + 1) == std::string_view::npos) {
-                norm = canonical_kv_side(raw.substr(0, slash)) + "/" +
-                       canonical_kv_side(raw.substr(slash + 1));
-            } else {
-                return std::string(raw);
-            }
-            if (norm == "bf16" || norm == "bf16/bf16") return "bf16";
-            if (norm == "q8" || norm == "q8/q8") return "qsa-q8";
-            if (norm == "q8/q4") return "qsa-q8q4";
-            return std::string(raw);
-        }
-
-        case KvNameEngine::Muse: {
-            const size_t slash = raw.find('/');
-            std::string k, v;
-            if (slash == std::string_view::npos) {
-                k = canonical_kv_side(raw);
-                v = k;
-            } else if (raw.find('/', slash + 1) == std::string_view::npos) {
-                k = canonical_kv_side(raw.substr(0, slash));
-                v = canonical_kv_side(raw.substr(slash + 1));
-            } else {
-                return std::string(raw);
-            }
-            if (is_muse_side(k) && is_muse_side(v)) {
-                return (k == "bf16" && v == "bf16") ? "bf16" : k + "/" + v;
-            }
-            return std::string(raw);
-        }
-
-        case KvNameEngine::MetalQwen4:
-            if (raw == "q8" || raw == "q8/q8" || raw == "q8_0" || raw == "q8_0/q8_0" ||
-                raw == "int8" || raw == "qsa-q8") {
-                return "qsa-q8";
-            }
-            if (raw == "f16" || raw == "bf16" || raw == "bf16/bf16") return "bf16";
-            return std::string(raw);
+inline bool canonical_kv_is_bf16(std::string_view raw) noexcept {
+    if (raw.empty()) return true;
+    const size_t slash = raw.find('/');
+    if (slash == std::string_view::npos) {
+        return raw == "bf16" || raw == "f16";
     }
-
-    return std::string(raw);
+    if (raw.find('/', slash + 1) != std::string_view::npos) return false;
+    const std::string_view k = raw.substr(0, slash);
+    const std::string_view v = raw.substr(slash + 1);
+    return (k == "bf16" || k == "f16") && (v == "bf16" || v == "f16");
 }
 
 }  // namespace tqllm

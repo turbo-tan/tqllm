@@ -263,7 +263,20 @@ public:
         if (exact_strict_ && tqllm::debug_on("q4_kv_int8"))
             throw std::invalid_argument("--exact strict refused TQLLM_DEBUG=q4_kv_int8 (lossy int8 KV cache)");
         const std::string kv_req = options.kv_format();
-        if (tqllm::debug_on("q4_kv_int8") || tqllm::canonical_kv_name(tqllm::KvNameEngine::MetalQwen4, kv_req) == "qsa-q8") {
+        auto metal_is_int8 = [](std::string_view raw) {
+            const size_t slash = raw.find('/');
+            std::string norm;
+            if (slash == std::string_view::npos) {
+                norm = tqllm::canonical_kv_side(raw);
+            } else if (raw.find('/', slash + 1) == std::string_view::npos) {
+                norm = tqllm::canonical_kv_side(raw.substr(0, slash)) + "/" +
+                       tqllm::canonical_kv_side(raw.substr(slash + 1));
+            } else {
+                return false;
+            }
+            return norm == "q8" || norm == "q8/q8" || norm == "int8" || norm == "qsa-q8";
+        };
+        if (tqllm::debug_on("q4_kv_int8") || metal_is_int8(kv_req)) {
             kv_forced_ = mlx_backend::KvTier::Int8;
             model_.kv_format(mlx_backend::KvTier::Int8);
         } else if (!options.kv.empty() || !options.cache_k.empty() || !options.cache_v.empty()) {

@@ -1,4 +1,4 @@
-// Pure CPU unit tests for the single KV name / alias translator (no CUDA).
+// Pure CPU unit tests for shared KV side/pair canonicalization (no CUDA).
 #include "core/kv_names.hpp"
 
 #include <cstdio>
@@ -20,43 +20,31 @@ int fails = 0;
 }  // namespace
 
 int main() {
+    CHECK(canonical_kv_side("q8_0") == "q8", "side q8_0 -> q8");
+    CHECK(canonical_kv_side("q4_0") == "q4", "side q4_0 -> q4");
+    CHECK(canonical_kv_side("tq3_0") == "tq3", "side tq3_0 -> tq3");
+    CHECK(canonical_kv_side("f16") == "bf16", "side f16 -> bf16");
+    CHECK(canonical_kv_side("bf16") == "bf16", "side bf16 stays bf16");
+    CHECK(canonical_kv_side("toy-small") == "toy-small", "side keeps unknown");
+
     CHECK(canonical_kv_pair("", "", "") == "bf16", "empty pair -> bf16");
-    CHECK(canonical_kv_pair("q8", "", "") == "q8/q8", "Default --kv q8 -> q8/q8");
+    CHECK(canonical_kv_pair("q8", "", "") == "q8/q8", "--kv q8 -> q8/q8");
     CHECK(canonical_kv_pair("", "q8_0", "q8_0") == "q8/q8", "-ctk/-ctv q8_0 -> q8/q8");
     CHECK(canonical_kv_pair("", "f16", "f16") == "bf16", "-ctk/-ctv f16 -> bf16");
     CHECK(canonical_kv_pair("f16", "", "") == "f16", "--kv f16 stays f16");
     CHECK(canonical_kv_pair("", "", "q4_0") == "tq3/q4", "empty cache_k defaults to tq3");
 
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "") == "bf16", "FlashNext empty");
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "f16") == "bf16", "FlashNext f16");
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "bf16/bf16") == "bf16", "FlashNext bf16/bf16");
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "f16/bf16") == "bf16", "FlashNext f16/bf16");
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "q8") == "qsa-q8", "FlashNext q8 -> qsa-q8");
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "q8/q8") == "qsa-q8", "FlashNext q8/q8");
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "q8_0") == "qsa-q8", "FlashNext q8_0");
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "q8_0/q8_0") == "qsa-q8", "FlashNext q8_0/q8_0");
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "q8/q4") == "qsa-q8q4", "FlashNext q8/q4");
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "q8_0/q4_0") == "qsa-q8q4", "FlashNext q8_0/q4_0");
-    // Mixed spellings newly accepted by canonicalization.
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "q8/q4_0") == "qsa-q8q4", "FlashNext q8/q4_0");
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "q8_0/q4") == "qsa-q8q4", "FlashNext q8_0/q4");
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "tq3") == "tq3", "FlashNext keeps tq3 for refusal");
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "a/b/c") == "a/b/c", "FlashNext preserves multi-slash unknown");
-    CHECK(canonical_kv_name(KvNameEngine::FlashNext, "bogus") == "bogus", "FlashNext keeps bogus");
-
-    CHECK(canonical_kv_name(KvNameEngine::Muse, "q8") == "q8/q8", "Muse q8 -> q8/q8");
-    CHECK(canonical_kv_name(KvNameEngine::Muse, "q8_0/q4_0") == "q8/q4", "Muse q8_0/q4_0 -> q8/q4");
-    CHECK(canonical_kv_name(KvNameEngine::Muse, "f16/f16") == "bf16", "Muse f16/f16 -> bf16");
-    CHECK(canonical_kv_name(KvNameEngine::Muse, "tq3") == "tq3", "Muse keeps unsupported");
-
-    CHECK(canonical_kv_name(KvNameEngine::MetalQwen4, "q8") == "qsa-q8", "Metal q8");
-    CHECK(canonical_kv_name(KvNameEngine::MetalQwen4, "int8") == "qsa-q8", "Metal int8");
-    // Newly accepted Metal spellings for --kv q8_0 and q8_0/q8_0.
-    CHECK(canonical_kv_name(KvNameEngine::MetalQwen4, "q8_0") == "qsa-q8", "Metal q8_0 -> qsa-q8");
-    CHECK(canonical_kv_name(KvNameEngine::MetalQwen4, "q8_0/q8_0") == "qsa-q8", "Metal q8_0/q8_0 -> qsa-q8");
-    CHECK(canonical_kv_name(KvNameEngine::MetalQwen4, "f16") == "bf16", "Metal f16");
-    CHECK(canonical_kv_name(KvNameEngine::MetalQwen4, "bf16/bf16") == "bf16", "Metal bf16/bf16");
-    CHECK(canonical_kv_name(KvNameEngine::MetalQwen4, "qsa-q8q4") == "qsa-q8q4", "Metal preserves qsa-q8q4");
+    CHECK(canonical_kv_is_bf16(""), "empty is bf16");
+    CHECK(canonical_kv_is_bf16("bf16"), "bf16 is bf16");
+    CHECK(canonical_kv_is_bf16("f16"), "f16 is bf16");
+    CHECK(canonical_kv_is_bf16("bf16/bf16"), "bf16/bf16 is bf16");
+    CHECK(canonical_kv_is_bf16("f16/bf16"), "f16/bf16 is bf16");
+    CHECK(canonical_kv_is_bf16("bf16/f16"), "bf16/f16 is bf16");
+    CHECK(canonical_kv_is_bf16("f16/f16"), "f16/f16 is bf16");
+    CHECK(!canonical_kv_is_bf16("q8"), "q8 is not bf16");
+    CHECK(!canonical_kv_is_bf16("bf16/q8"), "bf16/q8 is not bf16");
+    CHECK(!canonical_kv_is_bf16("q8/bf16"), "q8/bf16 is not bf16");
+    CHECK(!canonical_kv_is_bf16("bf16/bf16/bf16"), "multi-slash is not bf16");
 
     if (fails) {
         std::printf("kv_names: %d failure(s)\n", fails);

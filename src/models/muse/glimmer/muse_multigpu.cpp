@@ -22,10 +22,11 @@ namespace tqllm {
 namespace muse_detail {
 namespace {
 
-int parse_single_kv_token(const std::string & tok, const std::string & full) {
-    if (tok == "bf16" || tok == "f16") return 16;
-    if (tok == "q8" || tok == "q8_0") return 8;
-    if (tok == "q4" || tok == "q4_0") return 4;
+int parse_single_kv_token(std::string_view tok, const std::string & full) {
+    const std::string c = canonical_kv_side(tok);
+    if (c == "bf16") return 16;
+    if (c == "q8") return 8;
+    if (c == "q4") return 4;
     throw std::runtime_error("muse: unsupported KV format '" + full +
                              "' (supported via -ctk/-ctv/--kv: bf16, q8 / q8_0, q4 / q4_0, and mixed e.g. q8/q4)");
 }
@@ -88,14 +89,13 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
         k_bits_ = 16;
         v_bits_ = 16;
     } else {
-        const std::string norm = canonical_kv_name(KvNameEngine::Muse, kv_format_opt_);
-        const size_t slash = norm.find('/');
+        const size_t slash = kv_format_opt_.find('/');
         if (slash == std::string::npos) {
-            k_bits_ = parse_single_kv_token(norm, kv_format_opt_);
+            k_bits_ = parse_single_kv_token(kv_format_opt_, kv_format_opt_);
             v_bits_ = k_bits_;
         } else {
-            k_bits_ = parse_single_kv_token(norm.substr(0, slash), kv_format_opt_);
-            v_bits_ = parse_single_kv_token(norm.substr(slash + 1), kv_format_opt_);
+            k_bits_ = parse_single_kv_token(kv_format_opt_.substr(0, slash), kv_format_opt_);
+            v_bits_ = parse_single_kv_token(kv_format_opt_.substr(slash + 1), kv_format_opt_);
         }
         if ((k_bits_ != 16 || v_bits_ != 16) && hp.n_embd_head_k != 128) {
             throw std::runtime_error("muse: KV format '" + kv_format_opt_ +
