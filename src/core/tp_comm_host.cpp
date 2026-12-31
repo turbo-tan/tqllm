@@ -292,10 +292,21 @@ public:
         ~RedBuf() { reset(); }
     };
 
+    static constexpr int kCleanBarrierTimeoutMs = 5000;
+
     ~HostTransport() override {
         const TpTeardownAction action = choose_nccl_teardown(
             aborted.load(), clean_stop_.load(), std::uncaught_exceptions(), uncaught_at_ctor_);
-        stop_threads(action == TpTeardownAction::Abort);
+        if (action == TpTeardownAction::Destroy) {
+            stop = true;
+            if (watchdog.joinable()) watchdog.join();
+            if (ctl && !aborted.load()) {
+                (void)ctl->wait_clean_barrier(1, kCleanBarrierTimeoutMs, &aborted);
+            }
+            for (auto & l : link) if (l) l->stop_reader();
+        } else {
+            stop_threads(/*abort_peers=*/true);
+        }
         link.clear();
         red_.reset();
         retired_red_.clear();
