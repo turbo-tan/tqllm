@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <random>
@@ -1470,51 +1471,189 @@ void test_dflash_and_attn_gen() {
     }
     check(conv_err < 2e-2f, "dflash_conv parity");
 
-    // attention_gen128 (non-causal DFlash block + sliding window)
-    const int H = 16, KVH = 2, D = 128, POS = 32, NQ = 8, MAX_SEQ = 64, WIN = 24;
-    auto qf = rand_vec(NQ * H * D, 805, 0.4f);
-    auto kf = rand_vec((POS + NQ) * KVH * D, 806, 0.4f);
-    auto vf = rand_vec((POS + NQ) * KVH * D, 807, 0.4f);
-    std::vector<__nv_bfloat16> qb(qf.size()), kb(kf.size()), vb(vf.size());
-    for (size_t i = 0; i < qf.size(); ++i) qb[i] = f_to_bf16(qf[i]);
-    for (size_t i = 0; i < kf.size(); ++i) kb[i] = f_to_bf16(kf[i]);
-    for (size_t i = 0; i < vf.size(); ++i) vb[i] = f_to_bf16(vf[i]);
-    const int pfloats = tqllm_cuda::attention_gen_partial_floats(H, MAX_SEQ, NQ);
-    DevBuf<__nv_bfloat16> dq(qb.size()), dk(kb.size()), dv(vb.size()), dyo(qb.size());
-    DevBuf<float> dpart(pfloats);
-    DevBuf<int> dpos(1);
-    dq.upload(qb); dk.upload(kb); dv.upload(vb); dpos.upload({POS});
-    const float scale = 1.0f / std::sqrt(float(D));
-    tqllm_cuda::attention_gen128(dq.p, dk.p, dv.p, dyo.p, dpart.p, dpos.p, NQ, MAX_SEQ, H, KVH, scale, false, WIN, nullptr);
-    ck(cudaDeviceSynchronize(), "attention_gen128 sync");
-    auto got_ag = dyo.download();
-    float ag_err = 0.0f;
-    for (int z = 0; z < NQ; ++z) {
-        const int p = POS + z;
-        const int lo = std::max(0, p - WIN + 1);
-        const int hi = POS + NQ;
-        for (int h = 0; h < H; ++h) {
-            const int kh = h / (H / KVH);
-            std::vector<float> sc(hi - lo);
-            float mx = -INFINITY;
-            for (int k = lo; k < hi; ++k) {
-                float dot = 0.0f;
-                for (int d = 0; d < D; ++d)
-                    dot += bf16_val(qb[(z * H + h) * D + d]) * bf16_val(kb[(k * KVH + kh) * D + d]);
-                sc[k - lo] = dot * scale;
-                mx = std::max(mx, sc[k - lo]);
-            }
-            float wsum = 0.0f;
-            for (float & s : sc) { s = std::exp(s - mx); wsum += s; }
-            for (int d = 0; d < D; ++d) {
-                float acc = 0.0f;
-                for (int k = lo; k < hi; ++k) acc += sc[k - lo] * bf16_val(vb[(k * KVH + kh) * D + d]);
-                const float ref = acc / wsum;
-                accum_err(ag_err, bf16_val(got_ag[(z * H + h) * D + d]), ref, "attention_gen128");
+    // CPU reference helper for non-causal block attention_gen128 (supports optional sliding window and ring buffer).
+    auto cpu_attn_gen_ref = [&](const __nv_bfloat16 * q_seq, const __nv_bfloat16 * k_seq, const __nv_bfloat16 * v_seq,
+                                const __nv_bfloat16 * got_seq, int H, int KVH, int POS, int NQ, int WIN, int RING,
+                                float scale, const char * tag) {
+        const int D = 128;
+        float err = 0.0f;
+        for (int z = 0; z < NQ; ++z) {
+            const int p = POS + z;
+            const int lo = (WIN > 0) ? std::max(0, p - WIN + 1) : 0;
+            const int hi = POS + NQ;
+            for (int h = 0; h < H; ++h) {
+                const int kh = h / (H / KVH);
+                std::vector<float> sc(size_t(hi - lo));
+                float mx = -INFINITY;
+                for (int k = lo; k < hi; ++k) {
+                    const int slot = (RING > 0) ? (k % RING) : k;
+                    float dot = 0.0f;
+                    for (int d = 0; d < D; ++d)
+                        dot += bf16_val(q_seq[(size_t(z) * H + h) * D + d]) * bf16_val(k_seq[(size_t(slot) * KVH + kh) * D + d]);
+                    sc[size_t(k - lo)] = dot * scale;
+                    mx = std::max(mx, sc[size_t(k - lo)]);
+                }
+                float wsum = 0.0f;
+                for (float & s : sc) { s = std::exp(s - mx); wsum += s; }
+                for (int d = 0; d < D; ++d) {
+                    float acc = 0.0f;
+                    for (int k = lo; k < hi; ++k) {
+                        const int slot = (RING > 0) ? (k % RING) : k;
+                        acc += sc[size_t(k - lo)] * bf16_val(v_seq[(size_t(slot) * KVH + kh) * D + d]);
+                    }
+                    accum_err(err, bf16_val(got_seq[(size_t(z) * H + h) * D + d]), acc / wsum, tag);
+                }
             }
         }
+        return err;
+    };
+
+    // attention_gen128 (non-causal DFlash block + sliding window + ring wrap + BM=32/64 + multi + graph)
+    auto verify_ag_single = [&](int H, int KVH, int POS, int NQ, int MAX_SEQ, int WIN, int RING, int seed) {
+        const int D = 128;
+        const int kv_slots = (RING > 0) ? RING : std::max(MAX_SEQ, POS + NQ);
+        auto qf = rand_vec(size_t(NQ) * H * D, seed, 0.4f);
+        auto kf = rand_vec(size_t(kv_slots) * KVH * D, seed + 1, 0.4f);
+        auto vf = rand_vec(size_t(kv_slots) * KVH * D, seed + 2, 0.4f);
+        std::vector<__nv_bfloat16> qb(qf.size()), kb(kf.size()), vb(vf.size());
+        for (size_t i = 0; i < qf.size(); ++i) qb[i] = f_to_bf16(qf[i]);
+        for (size_t i = 0; i < kf.size(); ++i) kb[i] = f_to_bf16(kf[i]);
+        for (size_t i = 0; i < vf.size(); ++i) vb[i] = f_to_bf16(vf[i]);
+        const int pfloats = tqllm_cuda::attention_gen_partial_floats(H, std::max(MAX_SEQ, RING > 0 ? RING : MAX_SEQ), NQ);
+        DevBuf<__nv_bfloat16> dq(qb.size()), dk(kb.size()), dv(vb.size()), dyo(qb.size());
+        DevBuf<float> dpart(pfloats);
+        DevBuf<int> dpos(1);
+        dq.upload(qb); dk.upload(kb); dv.upload(vb); dpos.upload({POS});
+        const float scale = 1.0f / std::sqrt(float(D));
+        tqllm_cuda::attention_gen128(dq.p, dk.p, dv.p, dyo.p, dpart.p, dpos.p, NQ, MAX_SEQ, H, KVH, scale, false, WIN, nullptr, RING);
+        ck(cudaDeviceSynchronize(), "attention_gen128 sync");
+        auto got_ag = dyo.download();
+        const float err = cpu_attn_gen_ref(qb.data(), kb.data(), vb.data(), got_ag.data(), H, KVH, POS, NQ, WIN, RING, scale, "attention_gen128");
+        check(err < 2e-2f, "attention_gen128 WMMA parity");
+        return err;
+    };
+    float ag_err = 0.0f;
+    ag_err = std::max(ag_err, verify_ag_single(16, 4, 32, 8, 64, 24, 0, 805));      // BM=32 exact (total_q=32, DFlash2 shape)
+    ag_err = std::max(ag_err, verify_ag_single(12, 4, 170, 7, 256, 40, 0, 830));    // BM=32 partial (total_q=21) + window boundary
+    ag_err = std::max(ag_err, verify_ag_single(16, 2, 170, 8, 256, 40, 0, 835));    // BM=64 exact (total_q=64) + window boundary
+    ag_err = std::max(ag_err, verify_ag_single(16, 1, 125, 5, 192, 48, 128, 840));  // BM=64 multi-block (total_q=80) + true 127->0 ring wrap
+    ag_err = std::max(ag_err, verify_ag_single(16, 4, 252, 8, 512, 48, 128, 845));  // BM=32 + true 255->0 ring wrap past ring size
+
+    // attention_gen128_multi (S=3, distinct dpos, sliding window + ring wrap) + HIP graph capture/replay + unaligned fallback
+    {
+        const int H = 16, KVH = 4, D = 128, NQ = 8, MAX_SEQ = 256, WIN = 48, RING = 128, S = 3;
+        const int q_stride = NQ * H * D;
+        const int p_stride = tqllm_cuda::attention_gen_partial_floats(H, MAX_SEQ, NQ);
+        const std::vector<int> h_dpos = {15, 122, 252};
+        auto qf = rand_vec(size_t(S) * q_stride, 850, 0.4f);
+        std::vector<__nv_bfloat16> qb(qf.size());
+        for (size_t i = 0; i < qf.size(); ++i) qb[i] = f_to_bf16(qf[i]);
+        std::vector<std::vector<__nv_bfloat16>> k_host(S), v_host(S);
+        std::deque<DevBuf<__nv_bfloat16>> dk_s, dv_s;
+        std::vector<const __nv_bfloat16 *> h_kp(S), h_vp(S);
+        for (int s = 0; s < S; ++s) {
+            auto kf = rand_vec(size_t(RING) * KVH * D, 851 + s * 2, 0.4f);
+            auto vf = rand_vec(size_t(RING) * KVH * D, 852 + s * 2, 0.4f);
+            k_host[s].resize(kf.size()); v_host[s].resize(vf.size());
+            for (size_t i = 0; i < kf.size(); ++i) { k_host[s][i] = f_to_bf16(kf[i]); v_host[s][i] = f_to_bf16(vf[i]); }
+            dk_s.emplace_back(k_host[s].size());
+            dv_s.emplace_back(v_host[s].size());
+            dk_s.back().upload(k_host[s]);
+            dv_s.back().upload(v_host[s]);
+            h_kp[s] = dk_s.back().p;
+            h_vp[s] = dv_s.back().p;
+        }
+        DevBuf<__nv_bfloat16> dq(qb.size()), dyo(qb.size());
+        DevBuf<float> dpart(size_t(S) * p_stride);
+        DevBuf<int> dpos(S);
+        DevBuf<const __nv_bfloat16 *> dkp(S), dvp(S);
+        dq.upload(qb); dpos.upload(h_dpos); dkp.upload(h_kp); dvp.upload(h_vp);
+        const float scale = 1.0f / std::sqrt(float(D));
+        // Verify TC path activates on aligned inputs and falls back cleanly (returns 0) on unaligned q.
+        check(tqllm_cuda::attention_gen128_noncausal_tc(dq.p, dk_s[0].p, dv_s[0].p, dpart.p, dpos.p, NQ, H, KVH, 4,
+                                                        scale, WIN, RING, nullptr) > 0,
+              "attention_gen128_noncausal_tc active on aligned inputs");
+        check(tqllm_cuda::attention_gen128_noncausal_tc(dq.p + 1, dk_s[0].p, dv_s[0].p, dpart.p, dpos.p, NQ, H, KVH, 4,
+                                                        scale, WIN, RING, nullptr) == 0,
+              "attention_gen128_noncausal_tc returns 0 on unaligned inputs");
+        ck(cudaStreamSynchronize(cudaStreamPerThread), "ag TC probe sync");
+
+        // Capture & replay multi-seq WMMA attention in a HIP graph with mutated dpos (verify BOTH replays).
+        cudaStream_t cap_s = nullptr;
+        ck(cudaStreamCreateWithFlags(&cap_s, cudaStreamNonBlocking), "ag cap stream");
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        ck(cudaStreamBeginCapture(cap_s, cudaStreamCaptureModeThreadLocal), "ag begin capture");
+        tqllm_cuda::attention_gen128_multi(dq.p, dkp.p, dvp.p, dyo.p, dpart.p, q_stride, p_stride,
+                                           dpos.p, NQ, MAX_SEQ, H, KVH, scale, false, WIN, S, cap_s, RING);
+        ck(cudaStreamEndCapture(cap_s, &g), "ag end capture");
+        ck(cudaGraphInstantiate(&ge, g, 0), "ag instantiate");
+        ck(cudaGraphLaunch(ge, cap_s), "ag launch 1");
+        ck(cudaStreamSynchronize(cap_s), "ag sync 1");
+        const auto got_m1 = dyo.download();
+        for (int s = 0; s < S; ++s) {
+            ag_err = std::max(ag_err, cpu_attn_gen_ref(qb.data() + size_t(s) * q_stride, k_host[s].data(), v_host[s].data(),
+                                                       got_m1.data() + size_t(s) * q_stride, H, KVH, h_dpos[s], NQ, WIN, RING,
+                                                       scale, "attention_gen128_multi replay 1"));
+        }
+        const std::vector<int> h_dpos2 = {195, 25, 124};
+        dpos.upload(h_dpos2);
+        ck(cudaGraphLaunch(ge, cap_s), "ag launch 2");
+        ck(cudaStreamSynchronize(cap_s), "ag sync 2");
+        ck(cudaGraphExecDestroy(ge), "ag exec destroy");
+        ck(cudaGraphDestroy(g), "ag graph destroy");
+        ck(cudaStreamDestroy(cap_s), "ag stream destroy");
+
+        const auto got_m2 = dyo.download();
+        for (int s = 0; s < S; ++s) {
+            ag_err = std::max(ag_err, cpu_attn_gen_ref(qb.data() + size_t(s) * q_stride, k_host[s].data(), v_host[s].data(),
+                                                       got_m2.data() + size_t(s) * q_stride, H, KVH, h_dpos2[s], NQ, WIN, RING,
+                                                       scale, "attention_gen128_multi replay 2"));
+        }
+        check(ag_err < 2e-2f, "attention_gen128_multi graph WMMA parity");
     }
-    check(ag_err < 2e-2f, "attention_gen128 parity");
+
+    // Batch-invariance: long-window single-seq vs multi-seq (S=4) must use identical splits and match bit-for-bit.
+    {
+        const int H = 16, KVH = 4, D = 128, NQ = 8, MAX_SEQ = 1216, WIN = 1024, RING = 1216, POS = 1016, S = 4;
+        const int q_stride = NQ * H * D;
+        const int p_stride = tqllm_cuda::attention_gen_partial_floats(H, MAX_SEQ, NQ);
+        auto qf = rand_vec(size_t(q_stride), 870, 0.3f);
+        auto kf = rand_vec(size_t(RING) * KVH * D, 871, 0.3f);
+        auto vf = rand_vec(size_t(RING) * KVH * D, 872, 0.3f);
+        // Plant two large near-equal competing keys at 0 and 512 so different split counts alter merge order.
+        for (int d = 0; d < D; ++d) {
+            qf[d] = 1.0f;
+            kf[(size_t(0) * KVH + 0) * D + d] = 1.0f;
+            kf[(size_t(512) * KVH + 0) * D + d] = 1.0f;
+            vf[(size_t(0) * KVH + 0) * D + d] = 10.0f;
+            vf[(size_t(512) * KVH + 0) * D + d] = -10.0f;
+        }
+        std::vector<__nv_bfloat16> qb1(q_stride), kb(kf.size()), vb(vf.size());
+        for (int i = 0; i < q_stride; ++i) qb1[i] = f_to_bf16(qf[i]);
+        for (size_t i = 0; i < kf.size(); ++i) kb[i] = f_to_bf16(kf[i]);
+        for (size_t i = 0; i < vf.size(); ++i) vb[i] = f_to_bf16(vf[i]);
+        std::vector<__nv_bfloat16> qb_m(size_t(S) * q_stride);
+        for (int s = 0; s < S; ++s) std::copy(qb1.begin(), qb1.end(), qb_m.begin() + size_t(s) * q_stride);
+        DevBuf<__nv_bfloat16> dq1(q_stride), dqm(qb_m.size()), dk(kb.size()), dv(vb.size()), dy1(q_stride), dym(qb_m.size());
+        DevBuf<float> dp1(p_stride), dpm(size_t(S) * p_stride);
+        DevBuf<int> dpos1(1), dposm(S);
+        DevBuf<const __nv_bfloat16 *> dkp(S), dvp(S);
+        dq1.upload(qb1); dqm.upload(qb_m); dk.upload(kb); dv.upload(vb);
+        dpos1.upload({POS}); dposm.upload(std::vector<int>(S, POS));
+        dkp.upload(std::vector<const __nv_bfloat16 *>(S, dk.p));
+        dvp.upload(std::vector<const __nv_bfloat16 *>(S, dv.p));
+        const float scale = 1.0f / std::sqrt(float(D));
+        tqllm_cuda::attention_gen128(dq1.p, dk.p, dv.p, dy1.p, dp1.p, dpos1.p, NQ, MAX_SEQ, H, KVH, scale, false, WIN, nullptr, RING);
+        tqllm_cuda::attention_gen128_multi(dqm.p, dkp.p, dvp.p, dym.p, dpm.p, q_stride, p_stride,
+                                           dposm.p, NQ, MAX_SEQ, H, KVH, scale, false, WIN, S, nullptr, RING);
+        ck(cudaDeviceSynchronize(), "attention_gen128 batch-invariance sync");
+        const auto y1 = dy1.download(), ym = dym.download();
+        for (int s = 0; s < S; ++s) {
+            check(std::memcmp(y1.data(), ym.data() + size_t(s) * q_stride, size_t(q_stride) * sizeof(__nv_bfloat16)) == 0,
+                  "attention_gen128 single-vs-multi bit-exact batch invariance");
+        }
+    }
 
     // dflash_tp_stage_bfp10 + dflash_tp_sum_bfp10 roundtrip
     const int TPN = 256;

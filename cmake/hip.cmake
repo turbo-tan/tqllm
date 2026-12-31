@@ -268,6 +268,7 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/iq4_hip.hip
   ${TQ_HIP_SRC}/kquant_experts_hip.hip
   ${TQ_HIP_SRC}/iq4_experts_hip.hip
+  ${TQ_HIP_SRC}/attention_gen_tc_hip.hip
   ${TQ_HIP_SRC}/fp8_gemm_hip.hip
   ${TQ_HIP_SRC}/mxfp4_hip.hip
   ${TQ_HIP_SRC}/mxfp4_experts_hip.hip
