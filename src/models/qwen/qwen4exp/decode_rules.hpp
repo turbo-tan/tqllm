@@ -1680,39 +1680,6 @@ inline std::vector<int> image_rope_positions(int P, const std::vector<tqllm::Ima
 // exist (sm_80+). Volta's expert kernels read plain rows: with tiled banks a V100 computed every routed expert of a prompt
 // from shuffled bytes (Qwen4-35B-A3B UD-IQ4_XS garbage, 2.0.0 - 2.1.0). Trellis files (TQ_XS) have no tiled form, so they ran.
 inline bool tile_expert_banks(bool mma_m16n8) { return mma_m16n8; }
-// Auto KV for one long sequence on a discrete card: the most exact format whose context state fits on the device beside
-// every expert bank. When none fits, BF16 with the K/V in host memory (2.1.2): a lossy device K/V that still borrows expert
-// banks halved decode after a 105K prompt on a 3090 (UD-IQ4_XS, qsa-q8q4: 196 -> 97 tok/s) and changed the output.
-enum class AutoKv { Bf16, Q8, Q8Q4, Bf16Host, Q8Borrow };  // Q8Borrow: device qsa-q8, long prompts borrow banks
-inline AutoKv pick_auto_kv(size_t headroom, size_t need_bf16, size_t need_q8, size_t need_q8q4) {
-    if (need_bf16 <= headroom) return AutoKv::Bf16;
-    if (need_q8 <= headroom) return AutoKv::Q8;
-    if (need_q8q4 <= headroom) return AutoKv::Q8Q4;
-    return AutoKv::Bf16Host;
-}
-// On 16 GB cards where all experts fit (e.g. REAP-128E: ~5.9 GiB banks) and context >= 256K, full-context K/V overflows
-// device VRAM onto host VMM pages: qsa-q8q4 + host_kv keeps all 128/128 banks resident while cutting 1M host-K/V RAM and
-// PCIe gather traffic by 2.46x (8.1 GiB vs 20.0 GiB BF16).
-// A discrete card that holds every bank plus the working room (decode reserve + MTP bank) but not a full context beside
-// them (a 3090 that also drives the display: ~1.5 GB less free): device qsa-q8 whose long prompts borrow banks beats
-// BF16 host K/V, whose host gather keeps decode graphs from capturing (.188 3090, UD-IQ4_XS + DFlash2, 140K context,
-// ad3767b30, 12-16: coding 334 -> 626 tok/s; 100K prompt 121 -> 187; short after it 108 -> 173; passkeys 3/3 both).
-// --exact off never falls back to BF16 host K/V: short of memory, the smaller format is the right trade (BF16 is twice
-// q8's host RAM and PCIe gather); only --exact on, where a lossy KV is a conflict, keeps BF16 host K/V.
-inline AutoKv pick_auto_kv_long(size_t headroom, size_t need_bf16, size_t need_q8, size_t need_q8q4,
-                                bool small_card, int context, bool all_experts_fit, bool banks_fit_working = false,
-                                bool exact = false, size_t host_cut = ~size_t(0)) {
-    const AutoKv base = pick_auto_kv(headroom, need_bf16, need_q8, need_q8q4);
-    // a q8 / q8q4 pick whose K/V would still live in host memory (need > host_cut) loses to device qsa-q8 with borrowed
-    // banks the same way BF16 host does (.188 3090, 12-16: the display moved 150 MB, auto chose q8q4 + host K/V, 410 tok/s)
-    const bool host_side = (base == AutoKv::Q8 && need_q8 > host_cut) || (base == AutoKv::Q8Q4 && need_q8q4 > host_cut);
-    if (host_side && !exact && !small_card && banks_fit_working && context <= 262144) return AutoKv::Q8Borrow;
-    if (base != AutoKv::Bf16Host) return base;
-    if (small_card && all_experts_fit && context >= 262144) return AutoKv::Q8Q4;
-    if (exact) return AutoKv::Bf16Host;
-    if (!small_card && banks_fit_working && context <= 262144) return AutoKv::Q8Borrow;
-    return AutoKv::Q8;  // q8 with its K/V in host memory (half BF16's)
-}
 // Map CLI / TQFN_KV names (including llama.cpp / --list-kv aliases) onto Flash-Next's QSA-capable KV formats.
 inline std::string resolve_fn_kv_name(const char * raw) {
     return tqllm::canonical_kv_name(tqllm::KvNameEngine::FlashNext, raw ? raw : "");
