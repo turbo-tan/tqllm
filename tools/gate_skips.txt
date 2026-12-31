@@ -43,6 +43,7 @@ hf_qwen4exp | - | ^no-model | needs a Hugging Face folder and the GGUF converted
 check_tree | - | tree hygiene: skipped \(not a git checkout\) | tests that check_tree.py says so
 mixed_expert_cache | - | prefetch on a full device: skipped, .* PASS | a check that the prefetch is left out
 tune_host_pointer | - | tuning on a host pointer is skipped, .* PASS | a check that the tuning is left out
+kv-host-two-talks | - | skipped: the card's memory is the host's memory | with one memory there is no split to test
 zero_copy_guard | - | guard checks skipped: PASS | coherent host memory needs no guard
 exact-invariance | - | ^NVFP4 .* SKIP \(not registered\) | the GGUF row layout, converted when a file loads; NVFP4G, the served layout, is tested
 moe_device | - | ^skip weights: zero | a check of skip weights

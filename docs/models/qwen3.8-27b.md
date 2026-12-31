@@ -68,7 +68,7 @@ DGX Spark / GB10: the 24 GB chat command with `--context 131072`. 32 GB cards, m
 | The model's own MTP head (`--mtp`) | yes, with `--np 1` and a file that has the head |
 | Several users (`--np N`) | yes; the context is split evenly between them |
 | Images (`--mmproj`) | yes on NVIDIA; image requests decode without MTP drafts; not with `--split layer` |
-| Prompt cache between turns | yes, with `--prompt-cache on` ([options](../reference/options.md)) |
+| Prompt cache between turns | yes, on by default; `--prompt-cache off` reads every prompt afresh ([options](../reference/options.md)) |
 | LoRA adapters at run time (`--lora`) | yes, dense GGUF files |
 | Two or more GPUs (`--split layer`) | yes, in one PC or over a network; more context and larger files, not a faster single request ([guide](../guides/multi-gpu.md)) |
 
