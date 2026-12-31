@@ -1,20 +1,26 @@
 #pragma once
-// Fast hybrid MHSP/CHSP metadata-only wire validation, TOCTOU-safe digest-keyed
-// verification cache, opt-in immutable path cache with filesystem identity validation,
-// and shared GPU cache key helpers for MongrelKV (compiled only when TQLLM_MONGRELKV=ON).
-// Strictly ASCII; zero process-global mutable state and zero model-specific helpers.
+// TOCTOU-safe digest-keyed verification cache, opt-in immutable path cache with
+// descriptor-pinned filesystem identity validation, and shared GPU cache key helpers
+// for MongrelKV (compiled only when TQLLM_MONGRELKV=ON).
+// Strictly ASCII, 100% self-contained (identical class layout in every TU regardless
+// of whether <mongrelkv.h> was included beforehand), zero process-global mutable state,
+// and zero model-specific helpers.
 
 #include "mongrelkv.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace tqllm {
+
+// Canonical SHA-256 digest length (verified against MK_SHA256_BYTES via static_assert in .cpp).
+inline constexpr size_t kMongrelKvSha256Bytes = 32u;
 
 // Bounded staging & GPU hydrated-source cache sizing constants (shared across engines).
 inline constexpr size_t kMongrelKvStripedUploadSlotBytes = 4u * 1024u * 1024u;
@@ -27,7 +33,7 @@ inline constexpr size_t kMongrelKvGpuCacheMaxBytes = 512u * 1024u * 1024u;
 inline constexpr size_t kMongrelKvGpuCacheMinFreeBytes = 1024u * 1024u * 1024u;
 
 // Platform filesystem identity snapshot for a single confined file
-// (POSIX: st_dev, st_ino, st_size, st_mtim; Windows: volume serial, file index, size, mtime).
+// (POSIX: st_dev, st_ino, st_size, st_mtim, st_ctim; Windows: volume serial, file index, size, mtime).
 struct MongrelKvFileIdentity {
     bool present = false;
     uint64_t dev = 0;
@@ -35,6 +41,8 @@ struct MongrelKvFileIdentity {
     uint64_t size = 0;
     int64_t mtime_sec = 0;
     int64_t mtime_nsec = 0;
+    int64_t ctime_sec = 0;
+    int64_t ctime_nsec = 0;
 
     bool operator==(const MongrelKvFileIdentity & o) const noexcept {
         if (!present && !o.present) return true;
@@ -43,50 +51,60 @@ struct MongrelKvFileIdentity {
                ino == o.ino &&
                size == o.size &&
                mtime_sec == o.mtime_sec &&
-               mtime_nsec == o.mtime_nsec;
+               mtime_nsec == o.mtime_nsec &&
+               ctime_sec == o.ctime_sec &&
+               ctime_nsec == o.ctime_nsec;
     }
 };
 
 struct MongrelKvBundleFileIdentity {
+    static constexpr size_t kNoDirIndex = std::numeric_limits<size_t>::max();
+
+    size_t page_dir_index = kNoDirIndex;
+    size_t manifest_dir_index = kNoDirIndex;
+    size_t raw_dir_index = kNoDirIndex;
     MongrelKvFileIdentity page;
     MongrelKvFileIdentity manifest;
     MongrelKvFileIdentity raw;
 
     bool operator==(const MongrelKvBundleFileIdentity & o) const noexcept {
-        return page == o.page && manifest == o.manifest && raw == o.raw;
+        return page_dir_index == o.page_dir_index &&
+               manifest_dir_index == o.manifest_dir_index &&
+               raw_dir_index == o.raw_dir_index &&
+               page == o.page &&
+               manifest == o.manifest &&
+               raw == o.raw;
     }
 };
 
-#ifdef MK_SHA256_BYTES
 struct MongrelKvVerifiedMetaEntry {
     MongrelKvFormat format = MongrelKvFormat::Unknown;
     uint32_t n_tokens = 0;
     bool is_hybrid = false;
-    mk_hybrid_envelope_t hybrid_env{};
     std::string manifest_sys;
     std::string manifest_vo;
     std::optional<uint32_t> manifest_origin;
 };
 
 struct MongrelKvDigestCacheKey {
-    std::array<uint8_t, MK_SHA256_BYTES> page_sha256{};
+    std::array<uint8_t, kMongrelKvSha256Bytes> page_sha256{};
     uint32_t page_crc32 = 0;
     size_t page_size = 0;
     bool has_manifest = false;
-    std::array<uint8_t, MK_SHA256_BYTES> manifest_sha256{};
+    std::array<uint8_t, kMongrelKvSha256Bytes> manifest_sha256{};
     bool has_raw = false;
-    std::array<uint8_t, MK_SHA256_BYTES> raw_sha256{};
-    std::array<uint8_t, MK_SHA256_BYTES> policy_sha256{};
+    std::array<uint8_t, kMongrelKvSha256Bytes> raw_sha256{};
+    std::array<uint8_t, kMongrelKvSha256Bytes> policy_sha256{};
 
     bool operator==(const MongrelKvDigestCacheKey & o) const noexcept;
 };
 
 struct MongrelKvImmutablePathKey {
-    std::array<uint8_t, MK_SHA256_BYTES> allowed_dirs_sha256{};
+    std::array<uint8_t, kMongrelKvSha256Bytes> allowed_dirs_sha256{};
     std::string page_path;
     std::string manifest_path;
     std::string raw_path;
-    std::array<uint8_t, MK_SHA256_BYTES> policy_sha256{};
+    std::array<uint8_t, kMongrelKvSha256Bytes> policy_sha256{};
 
     bool operator==(const MongrelKvImmutablePathKey & o) const noexcept;
 };
@@ -94,13 +112,12 @@ struct MongrelKvImmutablePathKey {
 struct MongrelKvImmutablePathEntry {
     std::shared_ptr<const std::vector<uint8_t>> shared_page;
     uint32_t pinned_crc32 = 0;
-    std::array<uint8_t, MK_SHA256_BYTES> pinned_sha256_bytes{};
+    std::array<uint8_t, kMongrelKvSha256Bytes> pinned_sha256_bytes{};
     std::string pinned_sha256_hex;
     MongrelKvVerifiedMetaEntry meta;
     MongrelKvBundleFileIdentity file_id;
     uint64_t generation = 0;
 };
-#endif  // MK_SHA256_BYTES
 
 // Tenant-isolated, policy-bound GPU hydrated source cache key shared across engines.
 struct MongrelKvGpuCacheKey {
@@ -171,7 +188,6 @@ public:
     void invalidate();
     MongrelKvCacheStats stats() const;
 
-#ifdef MK_SHA256_BYTES
     bool lookup_digest(const MongrelKvDigestCacheKey & key, MongrelKvVerifiedMetaEntry & out);
     void insert_digest(const MongrelKvDigestCacheKey & key, const MongrelKvVerifiedMetaEntry & entry);
 
@@ -184,46 +200,25 @@ public:
         const MongrelKvImmutablePathEntry & entry,
         uint64_t expected_generation);
     void evict_immutable_path(const MongrelKvImmutablePathKey & key);
-#endif  // MK_SHA256_BYTES
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 
-// Probe confined filesystem identity (page + sidecar/explicit manifest & raw) without following symlinks.
-// Returns true when the confined page exists as a regular file and all present sidecars are regular files.
+// Probe confined filesystem identity (page + sidecar/explicit manifest & raw) using the exact
+// same openat(O_RDONLY | O_NOFOLLOW) readability, S_ISREG, and max_page_bytes / manifest-size
+// checks as confined disk loading so lookup and load always select the same directory & descriptor.
 bool mongrelkv_stat_confined_bundle_identity(
     const std::vector<std::string> & allowed_dirs,
     const std::string & page_path,
     const std::string & manifest_path,
     const std::string & raw_path,
+    size_t max_page_bytes,
     MongrelKvBundleFileIdentity & out_id);
 
-#ifdef MK_SHA256_BYTES
 // Compute canonical SHA-256 digests of MongrelKvConfig security policy and allowlist dirs.
-std::array<uint8_t, MK_SHA256_BYTES> mongrelkv_policy_digest(const MongrelKvConfig & cfg);
-std::array<uint8_t, MK_SHA256_BYTES> mongrelkv_allowed_dirs_digest(const std::vector<std::string> & dirs);
-
-namespace mk_fast {
-
-// Zero-dequant MHSP v1/v2 framing, bounds, decompression-bomb, tok_hist SHA-256, and
-// in-place wire finiteness validator (zero FP32 state/KV allocation).
-mk_status_t mhsp_validate_metadata_only(
-    const uint8_t * data,
-    size_t len,
-    mk_hybrid_envelope_t & out_env,
-    uint32_t & out_n_pos);
-
-// Zero-dequant CHSP v1/v2 framing, bounds, decompression-bomb, position/pattern metadata,
-// and in-place wire finiteness validator (zero FP32 Mamba/KV allocation).
-mk_status_t chsp_validate_metadata_only(
-    const uint8_t * data,
-    size_t len,
-    mk_hybrid_envelope_t & out_env,
-    uint32_t & out_n_pos);
-
-}  // namespace mk_fast
-#endif  // MK_SHA256_BYTES
+std::array<uint8_t, kMongrelKvSha256Bytes> mongrelkv_policy_digest(const MongrelKvConfig & cfg);
+std::array<uint8_t, kMongrelKvSha256Bytes> mongrelkv_allowed_dirs_digest(const std::vector<std::string> & dirs);
 
 }  // namespace tqllm

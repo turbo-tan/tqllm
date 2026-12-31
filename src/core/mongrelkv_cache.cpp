@@ -29,6 +29,11 @@
 
 namespace tqllm {
 
+static_assert(kMongrelKvSha256Bytes == MK_SHA256_BYTES,
+              "kMongrelKvSha256Bytes must match MK_SHA256_BYTES");
+static_assert(kMongrelKvSha256Bytes == MK_FINGERPRINT_BYTES,
+              "kMongrelKvSha256Bytes must match MK_FINGERPRINT_BYTES");
+
 namespace {
 
 inline uint16_t read_u16_le(const uint8_t * p) noexcept {
@@ -83,34 +88,6 @@ inline mk_status_t validate_f32_wire_finite(const uint8_t * data, size_t n_elems
         if ((bits & 0x7F800000u) == 0x7F800000u) return MK_ERR_NON_FINITE;
     }
     return MK_OK;
-}
-
-inline mk_status_t validate_hybrid_kv_wire_finite(
-    const uint8_t * data, size_t data_len, uint8_t kv_type,
-    uint32_t n_pos, uint32_t n_kv_heads, uint32_t head_dim) noexcept {
-    uint64_t tmp = 0u, n_el = 0u;
-    if (!mul_u64(n_pos, n_kv_heads, tmp) || !mul_u64(tmp, head_dim, n_el) ||
-        n_el > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-        return MK_ERR_OVERFLOW;
-    }
-    const size_t elems = static_cast<size_t>(n_el);
-    if (kv_type == MK_HYBRID_KV_F16) {
-        if (data_len != elems * 2u) return MK_ERR_BAD_HEADER;
-        for (size_t i = 0; i < elems; ++i) {
-            if ((read_u16_le(data + i * 2u) & 0x7C00u) == 0x7C00u) return MK_ERR_NON_FINITE;
-        }
-        return MK_OK;
-    }
-    if (kv_type == MK_HYBRID_KV_Q8_0) {
-        if ((head_dim % 32u) != 0u) return MK_ERR_BAD_HEADER;
-        const size_t n_blocks = elems / 32u;
-        if (data_len != n_blocks * 34u) return MK_ERR_BAD_HEADER;
-        for (size_t b = 0; b < n_blocks; ++b) {
-            if ((read_u16_le(data + b * 34u) & 0x7C00u) == 0x7C00u) return MK_ERR_NON_FINITE;
-        }
-        return MK_OK;
-    }
-    return MK_ERR_BAD_QUANT;
 }
 
 inline mk_status_t validate_recurrent_wire_finite(
@@ -209,21 +186,21 @@ struct ImmutablePathKeyHash {
 };
 
 #if !defined(_WIN32)
-struct StatScopedFd {
+struct ScopedFd {
     int fd = -1;
-    StatScopedFd() noexcept = default;
-    explicit StatScopedFd(int f) noexcept : fd(f) {}
-    StatScopedFd(const StatScopedFd &) = delete;
-    StatScopedFd & operator=(const StatScopedFd &) = delete;
-    StatScopedFd(StatScopedFd && o) noexcept : fd(o.fd) { o.fd = -1; }
-    StatScopedFd & operator=(StatScopedFd && o) noexcept {
+    ScopedFd() noexcept = default;
+    explicit ScopedFd(int f) noexcept : fd(f) {}
+    ScopedFd(const ScopedFd &) = delete;
+    ScopedFd & operator=(const ScopedFd &) = delete;
+    ScopedFd(ScopedFd && o) noexcept : fd(o.fd) { o.fd = -1; }
+    ScopedFd & operator=(ScopedFd && o) noexcept {
         if (this != &o) {
             reset(o.fd);
             o.fd = -1;
         }
         return *this;
     }
-    ~StatScopedFd() noexcept { reset(); }
+    ~ScopedFd() noexcept { reset(); }
     int get() const noexcept { return fd; }
     explicit operator bool() const noexcept { return fd >= 0; }
     void reset(int next = -1) noexcept {
@@ -241,31 +218,43 @@ MongrelKvFileIdentity file_identity_from_stat(const struct stat & st) noexcept {
 #if defined(__APPLE__)
     id.mtime_sec = static_cast<int64_t>(st.st_mtimespec.tv_sec);
     id.mtime_nsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+    id.ctime_sec = static_cast<int64_t>(st.st_ctimespec.tv_sec);
+    id.ctime_nsec = static_cast<int64_t>(st.st_ctimespec.tv_nsec);
 #else
     id.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
     id.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+    id.ctime_sec = static_cast<int64_t>(st.st_ctim.tv_sec);
+    id.ctime_nsec = static_cast<int64_t>(st.st_ctim.tv_nsec);
 #endif
     return id;
 }
 
-bool open_confined_parent_for_stat(
+mk_status_t open_confined_parent_dirfd(
     const char * allowed_dir,
     const char * req_path,
-    StatScopedFd & out_dir_fd,
+    ScopedFd & out_dir_fd,
     char out_leaf[256]) noexcept {
     out_dir_fd.reset();
-    if (!allowed_dir || !req_path || allowed_dir[0] == '\0' || req_path[0] == '\0') return false;
+    if (!allowed_dir || !req_path || allowed_dir[0] == '\0' || req_path[0] == '\0') {
+        return MK_ERR_INVALID_ARG;
+    }
     const size_t req_len = std::strlen(req_path);
-    if (req_path[0] == '~' || std::strchr(req_path, '\\') != nullptr || req_path[req_len - 1u] == '/') return false;
+    if (req_path[0] == '~' || std::strchr(req_path, '\\') != nullptr || req_path[req_len - 1u] == '/') {
+        return MK_ERR_SECURITY;
+    }
 
     int dir_flags = O_RDONLY | O_DIRECTORY;
 #ifdef O_CLOEXEC
     dir_flags |= O_CLOEXEC;
 #endif
-    StatScopedFd dir_fd(::open(allowed_dir, dir_flags));
-    if (!dir_fd) return false;
+    ScopedFd dir_fd(::open(allowed_dir, dir_flags));
+    if (!dir_fd) {
+        return (errno == ENOTDIR || errno == EACCES || errno == ELOOP) ? MK_ERR_SECURITY : MK_ERR_IO;
+    }
     struct stat st_root{};
-    if (::fstat(dir_fd.get(), &st_root) != 0 || !S_ISDIR(st_root.st_mode)) return false;
+    if (::fstat(dir_fd.get(), &st_root) != 0 || !S_ISDIR(st_root.st_mode)) {
+        return MK_ERR_SECURITY;
+    }
 
     const char * rel = nullptr;
     if (req_path[0] == '/') {
@@ -279,7 +268,7 @@ bool open_confined_parent_for_stat(
             rel = req_path + raw_len + 1u;
         } else {
             char * canon = ::realpath(allowed_dir, nullptr);
-            if (canon) {
+            if (canon != nullptr) {
                 size_t canon_len = std::strlen(canon);
                 while (canon_len > 1u && canon[canon_len - 1u] == '/') canon[--canon_len] = '\0';
                 if (canon_len == 1u && canon[0] == '/') {
@@ -290,7 +279,9 @@ bool open_confined_parent_for_stat(
                 std::free(canon);
             }
         }
-        if (!rel || rel[0] == '\0') return false;
+        if (rel == nullptr || rel[0] == '\0') {
+            return MK_ERR_SECURITY;
+        }
     } else {
         rel = req_path;
     }
@@ -300,61 +291,228 @@ bool open_confined_parent_for_stat(
         const char * slash = std::strchr(p, '/');
         const size_t comp_len = slash ? static_cast<size_t>(slash - p) : std::strlen(p);
         char comp[256];
-        if (comp_len == 0u || comp_len >= sizeof(comp)) return false;
-        if ((comp_len == 1u && p[0] == '.') || (comp_len == 2u && p[0] == '.' && p[1] == '.')) return false;
+        if (comp_len == 0u || comp_len >= sizeof(comp)) return MK_ERR_SECURITY;
+        if ((comp_len == 1u && p[0] == '.') || (comp_len == 2u && p[0] == '.' && p[1] == '.')) {
+            return MK_ERR_SECURITY;
+        }
         std::memcpy(comp, p, comp_len);
         comp[comp_len] = '\0';
         if (slash != nullptr) {
-            StatScopedFd next_fd(::openat(dir_fd.get(), comp, dir_flags | O_NOFOLLOW));
-            if (!next_fd) return false;
+            ScopedFd next_fd(::openat(dir_fd.get(), comp, dir_flags | O_NOFOLLOW));
+            if (!next_fd) {
+                return (errno == ELOOP || errno == ENOTDIR || errno == EACCES) ? MK_ERR_SECURITY : MK_ERR_IO;
+            }
             dir_fd = std::move(next_fd);
             p = slash + 1u;
-            if (*p == '\0') return false;
+            if (*p == '\0') return MK_ERR_SECURITY;
         } else {
             std::memcpy(out_leaf, comp, comp_len + 1u);
             out_dir_fd = std::move(dir_fd);
+            return MK_OK;
+        }
+    }
+    return MK_ERR_SECURITY;
+}
+
+mk_status_t open_confined_leaf_fd(
+    int dir_fd,
+    const char * leaf_name,
+    size_t max_bytes,
+    bool optional,
+    ScopedFd & out_fd,
+    struct stat & out_st,
+    bool & out_found) noexcept {
+    out_fd.reset();
+    std::memset(&out_st, 0, sizeof(out_st));
+    out_found = false;
+    if (dir_fd < 0 || !leaf_name || leaf_name[0] == '\0' || max_bytes == 0u || max_bytes > MK_MAX_PAGE_BYTES) {
+        return MK_ERR_INVALID_ARG;
+    }
+
+    int leaf_flags = O_RDONLY | O_NOFOLLOW;
+#ifdef O_CLOEXEC
+    leaf_flags |= O_CLOEXEC;
+#endif
+#ifdef O_NONBLOCK
+    leaf_flags |= O_NONBLOCK;
+#endif
+    ScopedFd leaf_fd(::openat(dir_fd, leaf_name, leaf_flags));
+    if (!leaf_fd) {
+        if (optional && errno == ENOENT) return MK_OK;
+        return (errno == ELOOP || errno == EACCES || errno == EISDIR) ? MK_ERR_SECURITY : MK_ERR_IO;
+    }
+
+    struct stat st_buf{};
+    if (::fstat(leaf_fd.get(), &st_buf) != 0) return MK_ERR_IO;
+    if (!S_ISREG(st_buf.st_mode)) return MK_ERR_SECURITY;
+    if (st_buf.st_size < 0 || static_cast<uint64_t>(st_buf.st_size) > static_cast<uint64_t>(max_bytes)) {
+        return MK_ERR_SIZE_LIMIT;
+    }
+    out_fd = std::move(leaf_fd);
+    out_st = st_buf;
+    out_found = true;
+    return MK_OK;
+}
+
+mk_status_t read_confined_leaf_direct(
+    int dir_fd,
+    const char * leaf_name,
+    size_t max_bytes,
+    bool optional,
+    std::vector<uint8_t> & out_data,
+    bool & out_found,
+    bool compute_digests,
+    uint32_t & out_crc32,
+    uint8_t out_sha256[MK_SHA256_BYTES],
+    MongrelKvFileIdentity * out_id,
+    bool * out_id_stable) noexcept {
+    auto reset_outputs = [&]() noexcept {
+        out_data.clear();
+        out_found = false;
+        if (compute_digests) {
+            out_crc32 = 0u;
+            std::memset(out_sha256, 0, MK_SHA256_BYTES);
+        }
+        if (out_id != nullptr) *out_id = MongrelKvFileIdentity{};
+        if (out_id_stable != nullptr) *out_id_stable = false;
+    };
+    reset_outputs();
+
+    ScopedFd leaf_fd;
+    struct stat st_before{};
+    bool found = false;
+    const mk_status_t ost = open_confined_leaf_fd(dir_fd, leaf_name, max_bytes, optional, leaf_fd, st_before, found);
+    if (ost != MK_OK) return ost;
+    if (!found) {
+        if (out_id_stable != nullptr) *out_id_stable = true;
+        return MK_OK;
+    }
+
+    const MongrelKvFileIdentity id_before = file_identity_from_stat(st_before);
+
+    try {
+        const size_t initial_size = static_cast<size_t>(st_before.st_size);
+        static constexpr size_t kReadChunk = 4u * 1024u * 1024u;  // L3-resident chunk for fused read + hash
+        out_data.resize(initial_size);
+
+        uint32_t crc = 0u;
+        mk_fast::Sha256 sha;
+        size_t total = 0u;
+
+        for (;;) {
+            if (total == out_data.size()) {
+                // Probe for EOF or file growth past fstat st_size (still bounded by max_bytes).
+                uint8_t extra[4096];
+                const ssize_t n = ::read(leaf_fd.get(), extra, sizeof(extra));
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    reset_outputs();
+                    return MK_ERR_IO;
+                }
+                if (n == 0) break;
+                if (static_cast<size_t>(n) > max_bytes - total) {
+                    reset_outputs();
+                    return MK_ERR_SIZE_LIMIT;
+                }
+                const size_t grown = (out_data.size() <= max_bytes / 2u) ? (out_data.size() * 2u) : max_bytes;
+                const size_t next_cap = std::min(max_bytes, std::max(total + static_cast<size_t>(n), grown + 65536u));
+                out_data.resize(next_cap);
+                std::memcpy(out_data.data() + total, extra, static_cast<size_t>(n));
+                if (compute_digests) {
+                    crc = mk_fast::crc32_update(crc, out_data.data() + total, static_cast<size_t>(n));
+                    sha.update(out_data.data() + total, static_cast<size_t>(n));
+                }
+                total += static_cast<size_t>(n);
+                continue;
+            }
+            const size_t want = std::min(kReadChunk, out_data.size() - total);
+            const ssize_t n = ::read(leaf_fd.get(), out_data.data() + total, want);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                reset_outputs();
+                return MK_ERR_IO;
+            }
+            if (n == 0) break;
+            if (compute_digests) {
+                crc = mk_fast::crc32_update(crc, out_data.data() + total, static_cast<size_t>(n));
+                sha.update(out_data.data() + total, static_cast<size_t>(n));
+            }
+            total += static_cast<size_t>(n);
+        }
+
+        // Capture identity directly from the open descriptor after reading to EOF (eliminates ABA race).
+        struct stat st_after{};
+        const bool fstat_after_ok = (::fstat(leaf_fd.get(), &st_after) == 0 && S_ISREG(st_after.st_mode));
+        const MongrelKvFileIdentity id_after = fstat_after_ok ? file_identity_from_stat(st_after) : id_before;
+
+        out_data.resize(total);
+        if (compute_digests) {
+            out_crc32 = crc;
+            sha.final(out_sha256);
+        }
+        if (out_id != nullptr) *out_id = id_after;
+        if (out_id_stable != nullptr) {
+            *out_id_stable = fstat_after_ok &&
+                             (id_before == id_after) &&
+                             (static_cast<uint64_t>(total) == id_after.size);
+        }
+        out_found = true;
+        return MK_OK;
+    } catch (const std::bad_alloc &) {
+        reset_outputs();
+        return MK_ERR_ALLOC;
+    } catch (...) {
+        reset_outputs();
+        return MK_ERR_ALLOC;
+    }
+}
+
+bool probe_confined_leaf_posix(
+    int dir_fd,
+    const char * leaf,
+    size_t max_bytes,
+    bool optional,
+    MongrelKvFileIdentity & out_id) noexcept {
+    out_id = MongrelKvFileIdentity{};
+    ScopedFd leaf_fd;
+    struct stat st{};
+    bool found = false;
+    if (open_confined_leaf_fd(dir_fd, leaf, max_bytes, optional, leaf_fd, st, found) != MK_OK) {
+        return false;
+    }
+    if (found) out_id = file_identity_from_stat(st);
+    return true;
+}
+
+bool probe_confined_single_across_dirs_posix(
+    const std::vector<std::string> & allowed_dirs,
+    const std::string & req_path,
+    size_t max_bytes,
+    size_t & out_dir_index,
+    MongrelKvFileIdentity & out_id) noexcept {
+    out_dir_index = MongrelKvBundleFileIdentity::kNoDirIndex;
+    out_id = MongrelKvFileIdentity{};
+    if (req_path.empty() || req_path.find('\0') != std::string::npos) return false;
+    for (size_t i = 0; i < allowed_dirs.size(); ++i) {
+        const auto & dir = allowed_dirs[i];
+        if (dir.empty()) continue;
+        ScopedFd dir_fd;
+        char leaf[256];
+        if (open_confined_parent_dirfd(dir.c_str(), req_path.c_str(), dir_fd, leaf) != MK_OK) continue;
+        if (probe_confined_leaf_posix(dir_fd.get(), leaf, max_bytes, /*optional=*/false, out_id)) {
+            out_dir_index = i;
             return true;
         }
     }
     return false;
 }
-
-bool stat_confined_leaf_posix(
-    int dir_fd,
-    const char * leaf,
-    bool optional,
-    MongrelKvFileIdentity & out_id) noexcept {
-    out_id = MongrelKvFileIdentity{};
-    struct stat st{};
-    if (::fstatat(dir_fd, leaf, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-        return optional && errno == ENOENT;
-    }
-    if (!S_ISREG(st.st_mode)) return false;
-    out_id = file_identity_from_stat(st);
-    return true;
-}
-
-bool stat_confined_single_across_dirs_posix(
-    const std::vector<std::string> & allowed_dirs,
-    const std::string & req_path,
-    MongrelKvFileIdentity & out_id) noexcept {
-    out_id = MongrelKvFileIdentity{};
-    if (req_path.empty() || req_path.find('\0') != std::string::npos) return false;
-    for (const auto & dir : allowed_dirs) {
-        if (dir.empty()) continue;
-        StatScopedFd dir_fd;
-        char leaf[256];
-        if (!open_confined_parent_for_stat(dir.c_str(), req_path.c_str(), dir_fd, leaf)) continue;
-        if (stat_confined_leaf_posix(dir_fd.get(), leaf, /*optional=*/false, out_id)) return true;
-    }
-    return false;
-}
 #else
-bool stat_file_identity_windows(const std::filesystem::path & p, bool optional, MongrelKvFileIdentity & out_id) {
+bool stat_file_identity_windows(
+    const std::filesystem::path & p, size_t max_bytes, bool optional, MongrelKvFileIdentity & out_id) {
     out_id = MongrelKvFileIdentity{};
     const HANDLE h = ::CreateFileW(
         p.c_str(),
-        0,
+        GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
@@ -371,12 +529,17 @@ bool stat_file_identity_windows(const std::filesystem::path & p, bool optional, 
     if ((info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
         return false;
     }
+    const uint64_t fsize =
+        (static_cast<uint64_t>(info.nFileSizeHigh) << 32u) | static_cast<uint64_t>(info.nFileSizeLow);
+    if (fsize > static_cast<uint64_t>(max_bytes)) return false;
     out_id.present = true;
     out_id.dev = static_cast<uint64_t>(info.dwVolumeSerialNumber);
     out_id.ino = (static_cast<uint64_t>(info.nFileIndexHigh) << 32u) | static_cast<uint64_t>(info.nFileIndexLow);
-    out_id.size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32u) | static_cast<uint64_t>(info.nFileSizeLow);
+    out_id.size = fsize;
     out_id.mtime_sec = static_cast<int64_t>(info.ftLastWriteTime.dwHighDateTime);
     out_id.mtime_nsec = static_cast<int64_t>(info.ftLastWriteTime.dwLowDateTime);
+    out_id.ctime_sec = 0;
+    out_id.ctime_nsec = 0;
     return true;
 }
 #endif
@@ -572,57 +735,84 @@ bool mongrelkv_stat_confined_bundle_identity(
     const std::string & page_path,
     const std::string & manifest_path,
     const std::string & raw_path,
+    size_t max_page_bytes,
     MongrelKvBundleFileIdentity & out_id) {
     out_id = MongrelKvBundleFileIdentity{};
-    if (allowed_dirs.empty() || page_path.empty() || page_path.find('\0') != std::string::npos) return false;
+    if (allowed_dirs.empty() || page_path.empty() || page_path.find('\0') != std::string::npos ||
+        max_page_bytes == 0u || max_page_bytes > MK_MAX_PAGE_BYTES) {
+        return false;
+    }
 #if !defined(_WIN32)
     if (!mk_has_confined_posix_loader()) return false;
-    for (const auto & dir : allowed_dirs) {
+    MongrelKvBundleFileIdentity id{};
+    bool found_page = false;
+    for (size_t dir_idx = 0; dir_idx < allowed_dirs.size(); ++dir_idx) {
+        const auto & dir = allowed_dirs[dir_idx];
         if (dir.empty()) continue;
-        StatScopedFd dir_fd;
+        ScopedFd dir_fd;
         char leaf[256];
-        if (!open_confined_parent_for_stat(dir.c_str(), page_path.c_str(), dir_fd, leaf)) continue;
-        MongrelKvBundleFileIdentity id{};
-        if (!stat_confined_leaf_posix(dir_fd.get(), leaf, /*optional=*/false, id.page)) continue;
+        if (open_confined_parent_dirfd(dir.c_str(), page_path.c_str(), dir_fd, leaf) != MK_OK) continue;
+        MongrelKvBundleFileIdentity cand{};
+        if (!probe_confined_leaf_posix(dir_fd.get(), leaf, max_page_bytes, /*optional=*/false, cand.page)) {
+            continue;
+        }
 
         const size_t leaf_len = std::strlen(leaf);
         const char * dot = std::strrchr(leaf, '.');
         const size_t stem_len = (dot != nullptr && dot > leaf) ? static_cast<size_t>(dot - leaf) : leaf_len;
-        auto probe_sidecar = [&](size_t prefix_len, const char * suffix, MongrelKvFileIdentity & dst) noexcept -> bool {
+        auto probe_sidecar = [&](size_t prefix_len, const char * suffix, size_t max_b,
+                                 MongrelKvFileIdentity & dst) noexcept -> bool {
             const size_t suf_len = std::strlen(suffix);
             char sidecar[300];
             if (prefix_len + suf_len >= sizeof(sidecar)) return true;
             std::memcpy(sidecar, leaf, prefix_len);
             std::memcpy(sidecar + prefix_len, suffix, suf_len + 1u);
-            return stat_confined_leaf_posix(dir_fd.get(), sidecar, /*optional=*/true, dst);
+            return probe_confined_leaf_posix(dir_fd.get(), sidecar, max_b, /*optional=*/true, dst);
         };
 
-        if (!raw_path.empty()) {
-            if (!stat_confined_single_across_dirs_posix(allowed_dirs, raw_path, id.raw)) return false;
-        } else {
-            if (!probe_sidecar(stem_len, ".raw", id.raw)) return false;
+        // Always apply the exact same auto-sidecar readability & size checks as read_confined_bundle_streaming_with_id
+        // so a directory with an unreadable/symlink/oversized sidecar is skipped identically to loading.
+        if (!probe_sidecar(stem_len, ".raw", max_page_bytes, cand.raw)) continue;
+        if (!probe_sidecar(stem_len, ".manifest.json", MK_MAX_MANIFEST_BYTES, cand.manifest)) continue;
+        if (!cand.manifest.present) {
+            if (!probe_sidecar(leaf_len, ".manifest.json", MK_MAX_MANIFEST_BYTES, cand.manifest)) continue;
         }
 
-        if (!manifest_path.empty()) {
-            if (!stat_confined_single_across_dirs_posix(allowed_dirs, manifest_path, id.manifest)) return false;
-        } else {
-            if (!probe_sidecar(stem_len, ".manifest.json", id.manifest)) return false;
-            if (!id.manifest.present) {
-                if (!probe_sidecar(leaf_len, ".manifest.json", id.manifest)) return false;
-            }
-        }
-        out_id = id;
-        return true;
+        cand.page_dir_index = dir_idx;
+        cand.raw_dir_index = cand.raw.present ? dir_idx : MongrelKvBundleFileIdentity::kNoDirIndex;
+        cand.manifest_dir_index = cand.manifest.present ? dir_idx : MongrelKvBundleFileIdentity::kNoDirIndex;
+        id = cand;
+        found_page = true;
+        break;
     }
-    return false;
+    if (!found_page) return false;
+
+    if (!manifest_path.empty()) {
+        if (!probe_confined_single_across_dirs_posix(
+                allowed_dirs, manifest_path, MK_MAX_MANIFEST_BYTES, id.manifest_dir_index, id.manifest)) {
+            return false;
+        }
+    }
+    if (!raw_path.empty()) {
+        if (!probe_confined_single_across_dirs_posix(
+                allowed_dirs, raw_path, max_page_bytes, id.raw_dir_index, id.raw)) {
+            return false;
+        }
+    }
+    out_id = id;
+    return true;
 #else
-    auto resolve_win = [&](const std::string & req, std::filesystem::path & out_p) -> bool {
+    auto resolve_win = [&](const std::string & req, size_t max_b, size_t & out_dir_idx,
+                           std::filesystem::path & out_p, MongrelKvFileIdentity & out_fid) -> bool {
+        out_dir_idx = MongrelKvBundleFileIdentity::kNoDirIndex;
+        out_fid = MongrelKvFileIdentity{};
         if (req.empty() || req.find('\0') != std::string::npos) return false;
         const std::filesystem::path rp(req);
         for (const auto & part : rp) {
             if (part == "..") return false;
         }
-        for (const auto & dir : allowed_dirs) {
+        for (size_t i = 0; i < allowed_dirs.size(); ++i) {
+            const auto & dir = allowed_dirs[i];
             if (dir.empty()) continue;
             const std::filesystem::path root(dir);
             std::error_code ec;
@@ -630,44 +820,49 @@ bool mongrelkv_stat_confined_bundle_identity(
             const std::filesystem::path cand = rp.is_absolute() ? rp : (root / rp);
             const auto rel = cand.lexically_relative(root);
             if (rel.empty() || *rel.begin() == "..") continue;
-            MongrelKvFileIdentity tmp{};
-            if (stat_file_identity_windows(cand, /*optional=*/false, tmp)) {
+            if (stat_file_identity_windows(cand, max_b, /*optional=*/false, out_fid)) {
+                out_dir_idx = i;
                 out_p = cand;
                 return true;
             }
         }
         return false;
     };
-    std::filesystem::path page_p;
-    if (!resolve_win(page_path, page_p)) return false;
     MongrelKvBundleFileIdentity id{};
-    if (!stat_file_identity_windows(page_p, /*optional=*/false, id.page)) return false;
+    std::filesystem::path page_p;
+    if (!resolve_win(page_path, max_page_bytes, id.page_dir_index, page_p, id.page)) return false;
     if (!raw_path.empty()) {
         std::filesystem::path raw_p;
-        if (!resolve_win(raw_path, raw_p) || !stat_file_identity_windows(raw_p, /*optional=*/false, id.raw)) return false;
+        if (!resolve_win(raw_path, max_page_bytes, id.raw_dir_index, raw_p, id.raw)) return false;
     } else {
         auto raw_sc = page_p;
         raw_sc.replace_extension(".raw");
-        if (!stat_file_identity_windows(raw_sc, /*optional=*/true, id.raw)) return false;
+        if (!stat_file_identity_windows(raw_sc, max_page_bytes, /*optional=*/true, id.raw)) return false;
+        id.raw_dir_index = id.raw.present ? id.page_dir_index : MongrelKvBundleFileIdentity::kNoDirIndex;
     }
     if (!manifest_path.empty()) {
         std::filesystem::path man_p;
-        if (!resolve_win(manifest_path, man_p) || !stat_file_identity_windows(man_p, /*optional=*/false, id.manifest)) return false;
+        if (!resolve_win(manifest_path, MK_MAX_MANIFEST_BYTES, id.manifest_dir_index, man_p, id.manifest)) {
+            return false;
+        }
     } else {
         auto man_stem = page_p;
         man_stem.replace_extension(".manifest.json");
-        if (!stat_file_identity_windows(man_stem, /*optional=*/true, id.manifest)) return false;
+        if (!stat_file_identity_windows(man_stem, MK_MAX_MANIFEST_BYTES, /*optional=*/true, id.manifest)) return false;
         if (!id.manifest.present) {
             std::filesystem::path man_full(page_p.native() + L".manifest.json");
-            if (!stat_file_identity_windows(man_full, /*optional=*/true, id.manifest)) return false;
+            if (!stat_file_identity_windows(man_full, MK_MAX_MANIFEST_BYTES, /*optional=*/true, id.manifest)) {
+                return false;
+            }
         }
+        id.manifest_dir_index = id.manifest.present ? id.page_dir_index : MongrelKvBundleFileIdentity::kNoDirIndex;
     }
     out_id = id;
     return true;
 #endif
 }
 
-std::array<uint8_t, MK_SHA256_BYTES> mongrelkv_policy_digest(const MongrelKvConfig & cfg) {
+std::array<uint8_t, kMongrelKvSha256Bytes> mongrelkv_policy_digest(const MongrelKvConfig & cfg) {
     mk_fast::Sha256 h;
     static constexpr char kDomain[] = "tqllm.mongrelkv.policy.v1";
     h.update(reinterpret_cast<const uint8_t *>(kDomain), sizeof(kDomain) - 1u);
@@ -685,23 +880,204 @@ std::array<uint8_t, MK_SHA256_BYTES> mongrelkv_policy_digest(const MongrelKvConf
     hash_str(h, cfg.expected_tokenizer_fingerprint);
     hash_str(h, cfg.expected_adapter_fingerprint);
     hash_str(h, cfg.expected_prefix_token_sha256);
-    std::array<uint8_t, MK_SHA256_BYTES> out{};
+    std::array<uint8_t, kMongrelKvSha256Bytes> out{};
     h.final(out.data());
     return out;
 }
 
-std::array<uint8_t, MK_SHA256_BYTES> mongrelkv_allowed_dirs_digest(const std::vector<std::string> & dirs) {
+std::array<uint8_t, kMongrelKvSha256Bytes> mongrelkv_allowed_dirs_digest(const std::vector<std::string> & dirs) {
     mk_fast::Sha256 h;
     static constexpr char kDomain[] = "tqllm.mongrelkv.dirs.v1";
     h.update(reinterpret_cast<const uint8_t *>(kDomain), sizeof(kDomain) - 1u);
     hash_u64(h, dirs.size());
     for (const auto & d : dirs) hash_str(h, d);
-    std::array<uint8_t, MK_SHA256_BYTES> out{};
+    std::array<uint8_t, kMongrelKvSha256Bytes> out{};
     h.final(out.data());
     return out;
 }
 
 namespace mk_fast {
+
+mk_status_t read_confined_file_with_id(
+    const char * allowed_dir,
+    const char * req_path,
+    size_t max_bytes,
+    std::vector<uint8_t> & out_bytes,
+    MongrelKvFileIdentity * out_id,
+    bool * out_id_stable) {
+    out_bytes.clear();
+    if (out_id != nullptr) *out_id = MongrelKvFileIdentity{};
+    if (out_id_stable != nullptr) *out_id_stable = false;
+#if defined(_WIN32)
+    (void) allowed_dir; (void) req_path; (void) max_bytes;
+    return MK_ERR_UNSUPPORTED;
+#else
+    if (!mk_has_confined_posix_loader()) return MK_ERR_UNSUPPORTED;
+    if (max_bytes == 0u || max_bytes > MK_MAX_PAGE_BYTES) return MK_ERR_INVALID_ARG;
+    try {
+        ScopedFd dir_fd;
+        char leaf[256];
+        mk_status_t st = open_confined_parent_dirfd(allowed_dir, req_path, dir_fd, leaf);
+        if (st != MK_OK) return st;
+        bool found = false;
+        uint32_t ignored_crc = 0u;
+        uint8_t ignored_sha[MK_SHA256_BYTES];
+        return read_confined_leaf_direct(
+            dir_fd.get(), leaf, max_bytes, /*optional=*/false,
+            out_bytes, found, /*compute_digests=*/false, ignored_crc, ignored_sha,
+            out_id, out_id_stable);
+    } catch (const std::bad_alloc &) {
+        out_bytes.clear();
+        return MK_ERR_ALLOC;
+    } catch (...) {
+        out_bytes.clear();
+        return MK_ERR_ALLOC;
+    }
+#endif
+}
+
+mk_status_t read_confined_bundle_streaming_with_id(
+    const char * allowed_dir,
+    size_t dir_index,
+    const char * req_path,
+    size_t max_page_bytes,
+    std::vector<uint8_t> & out_page,
+    uint32_t & out_page_crc32,
+    uint8_t out_page_sha256[MK_SHA256_BYTES],
+    bool & out_has_manifest,
+    std::vector<uint8_t> & out_manifest,
+    bool & out_has_raw,
+    std::vector<uint8_t> & out_raw,
+    MongrelKvBundleFileIdentity * out_id,
+    bool * out_id_stable) {
+    auto clear_outputs = [&]() noexcept {
+        out_page.clear();
+        out_page_crc32 = 0u;
+        std::memset(out_page_sha256, 0, MK_SHA256_BYTES);
+        out_has_manifest = false;
+        out_manifest.clear();
+        out_has_raw = false;
+        out_raw.clear();
+        if (out_id != nullptr) *out_id = MongrelKvBundleFileIdentity{};
+        if (out_id_stable != nullptr) *out_id_stable = false;
+    };
+    clear_outputs();
+
+#if defined(_WIN32)
+    (void) allowed_dir; (void) dir_index; (void) req_path; (void) max_page_bytes;
+    return MK_ERR_UNSUPPORTED;
+#else
+    if (!mk_has_confined_posix_loader()) return MK_ERR_UNSUPPORTED;
+    if (max_page_bytes == 0u || max_page_bytes > MK_MAX_PAGE_BYTES) return MK_ERR_INVALID_ARG;
+
+    try {
+        ScopedFd dir_fd;
+        char leaf[256];
+        mk_status_t st = open_confined_parent_dirfd(allowed_dir, req_path, dir_fd, leaf);
+        if (st != MK_OK) return st;
+
+        MongrelKvBundleFileIdentity id{};
+        bool page_found = false;
+        bool page_stable = false;
+        st = read_confined_leaf_direct(
+            dir_fd.get(), leaf, max_page_bytes, /*optional=*/false,
+            out_page, page_found, /*compute_digests=*/true, out_page_crc32, out_page_sha256,
+            &id.page, &page_stable);
+        if (st != MK_OK) {
+            clear_outputs();
+            return st;
+        }
+        id.page_dir_index = dir_index;
+        bool all_stable = page_stable;
+
+        const size_t leaf_len = std::strlen(leaf);
+        const char * dot = std::strrchr(leaf, '.');
+        const size_t stem_len = (dot != nullptr && dot > leaf) ? static_cast<size_t>(dot - leaf) : leaf_len;
+        uint32_t ignored_crc = 0u;
+        uint8_t ignored_sha[MK_SHA256_BYTES];
+        auto try_sidecar = [&](size_t prefix_len, const char * suffix, size_t max_b,
+                               std::vector<uint8_t> & dst, bool & found,
+                               MongrelKvFileIdentity & fid, bool & stable) noexcept -> mk_status_t {
+            fid = MongrelKvFileIdentity{};
+            stable = true;
+            const size_t suf_len = std::strlen(suffix);
+            char sidecar[300];
+            if (prefix_len + suf_len >= sizeof(sidecar)) return MK_OK;
+            std::memcpy(sidecar, leaf, prefix_len);
+            std::memcpy(sidecar + prefix_len, suffix, suf_len + 1u);
+            return read_confined_leaf_direct(dir_fd.get(), sidecar, max_b, /*optional=*/true,
+                                             dst, found, /*compute_digests=*/false, ignored_crc, ignored_sha,
+                                             &fid, &stable);
+        };
+
+        bool raw_found = false;
+        bool raw_stable = true;
+        st = try_sidecar(stem_len, ".raw", max_page_bytes, out_raw, raw_found, id.raw, raw_stable);
+        if (st == MK_OK) {
+            all_stable = all_stable && raw_stable;
+            id.raw_dir_index = raw_found ? dir_index : MongrelKvBundleFileIdentity::kNoDirIndex;
+            // Match canonical mongrelkv.cpp semantics: only report sidecars with >0 bytes.
+            if (raw_found && !out_raw.empty()) {
+                out_has_raw = true;
+            } else {
+                out_has_raw = false;
+                out_raw.clear();
+            }
+        }
+        bool manifest_found = false;
+        bool manifest_stable = true;
+        if (st == MK_OK) {
+            st = try_sidecar(stem_len, ".manifest.json", MK_MAX_MANIFEST_BYTES,
+                             out_manifest, manifest_found, id.manifest, manifest_stable);
+        }
+        if (st == MK_OK && !manifest_found) {
+            st = try_sidecar(leaf_len, ".manifest.json", MK_MAX_MANIFEST_BYTES,
+                             out_manifest, manifest_found, id.manifest, manifest_stable);
+        }
+        if (st == MK_OK) {
+            all_stable = all_stable && manifest_stable;
+            id.manifest_dir_index = manifest_found ? dir_index : MongrelKvBundleFileIdentity::kNoDirIndex;
+            if (manifest_found && !out_manifest.empty()) {
+                out_has_manifest = true;
+            } else {
+                out_has_manifest = false;
+                out_manifest.clear();
+            }
+        }
+        if (st != MK_OK) {
+            clear_outputs();
+            return st;
+        }
+        if (out_id != nullptr) *out_id = id;
+        if (out_id_stable != nullptr) *out_id_stable = all_stable;
+        return MK_OK;
+    } catch (const std::bad_alloc &) {
+        clear_outputs();
+        return MK_ERR_ALLOC;
+    } catch (...) {
+        clear_outputs();
+        return MK_ERR_ALLOC;
+    }
+#endif
+}
+
+mk_status_t read_confined_bundle_streaming(
+    const char * allowed_dir,
+    const char * req_path,
+    size_t max_page_bytes,
+    std::vector<uint8_t> & out_page,
+    uint32_t & out_page_crc32,
+    uint8_t out_page_sha256[MK_SHA256_BYTES],
+    bool & out_has_manifest,
+    std::vector<uint8_t> & out_manifest,
+    bool & out_has_raw,
+    std::vector<uint8_t> & out_raw) {
+    return read_confined_bundle_streaming_with_id(
+        allowed_dir, 0u, req_path, max_page_bytes,
+        out_page, out_page_crc32, out_page_sha256,
+        out_has_manifest, out_manifest, out_has_raw, out_raw,
+        nullptr, nullptr);
+}
 
 mk_status_t hybrid_kv_tensor_bytes(
     uint8_t kv_type, uint32_t n_pos, uint32_t n_kv_heads, uint32_t head_dim, size_t & out) {
@@ -928,13 +1304,13 @@ mk_status_t mhsp_validate_metadata_only(
         !add_size(expanded_total, nextn_bytes, expanded_total)) return MK_ERR_OVERFLOW;
     if (expanded_total > MK_MAX_PAGE_BYTES) return MK_ERR_SIZE_LIMIT;
 
-    // Section 1: QSA / MTP KV in-place finiteness check (zero copies).
+    // Section 1: QSA / MTP KV in-place finiteness check (delegated to canonical <mongrelkv.h>, zero copies).
     for (size_t i = 0; i < expected_rows; ++i) {
         if ((rows[i].presence & MK_MHSP_PRESENCE_KV) != 0u) {
-            st = validate_hybrid_kv_wire_finite(payload + pos, kv_bytes, h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim);
+            st = mk_hybrid_kv_validate_finite(payload + pos, kv_bytes, h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim);
             if (st != MK_OK) return st;
             pos += kv_bytes;
-            st = validate_hybrid_kv_wire_finite(payload + pos, kv_bytes, h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim);
+            st = mk_hybrid_kv_validate_finite(payload + pos, kv_bytes, h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim);
             if (st != MK_OK) return st;
             pos += kv_bytes;
         }
@@ -1113,9 +1489,9 @@ mk_status_t chsp_validate_metadata_only(
         pos += ssm_bytes;
     }
     for (uint32_t i = 0; i < h.n_attn; ++i) {
-        if ((st = validate_hybrid_kv_wire_finite(payload + pos, attn_bytes, h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim)) != MK_OK) return st;
+        if ((st = mk_hybrid_kv_validate_finite(payload + pos, attn_bytes, h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim)) != MK_OK) return st;
         pos += attn_bytes;
-        if ((st = validate_hybrid_kv_wire_finite(payload + pos, attn_bytes, h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim)) != MK_OK) return st;
+        if ((st = mk_hybrid_kv_validate_finite(payload + pos, attn_bytes, h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim)) != MK_OK) return st;
         pos += attn_bytes;
     }
     if ((st = validate_f32_wire_finite(payload + pos, static_cast<size_t>(h.hidden))) != MK_OK) return st;
@@ -1227,18 +1603,26 @@ MongrelKvError encode_mhsp_page(
             cl.v_bytes = storage[i].v_wire.data();
             cl.kv_bytes_len = storage[i].k_wire.size();
             if (sl.has_indexer && contract.idx_head_dim > 0 && contract.idx_pool_stride > 0) {
-                storage[i].ring.assign(static_cast<size_t>(MK_MHSP_INDEXER_RING_ENTRIES) * contract.idx_head_dim, 0.0f);
-                const uint32_t take = std::min<uint32_t>(sl.idx_ring_len, MK_MHSP_INDEXER_RING_ENTRIES);
+                const size_t hd = static_cast<size_t>(contract.idx_head_dim);
+                const uint32_t take = std::min<uint32_t>(
+                    std::min<uint32_t>(sl.idx_ring_len, plan.n_pos),
+                    MK_MHSP_INDEXER_RING_ENTRIES);
+                if (static_cast<size_t>(take) > std::numeric_limits<size_t>::max() / hd ||
+                    sl.idx_ring_linearized.size() < static_cast<size_t>(take) * hd) {
+                    return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                                "MHSP indexer ring buffer shorter than idx_ring_len * idx_head_dim");
+                }
+                storage[i].ring.assign(static_cast<size_t>(MK_MHSP_INDEXER_RING_ENTRIES) * hd, 0.0f);
                 const uint32_t start_pos = plan.n_pos - take;
                 for (uint32_t r = 0; r < take; ++r) {
                     const uint32_t slot = (start_pos + r) % MK_MHSP_INDEXER_RING_ENTRIES;
                     std::memcpy(
-                        storage[i].ring.data() + static_cast<size_t>(slot) * contract.idx_head_dim,
-                        sl.idx_ring_linearized.data() + static_cast<size_t>(r) * contract.idx_head_dim,
-                        static_cast<size_t>(contract.idx_head_dim) * sizeof(float));
+                        storage[i].ring.data() + static_cast<size_t>(slot) * hd,
+                        sl.idx_ring_linearized.data() + static_cast<size_t>(r) * hd,
+                        hd * sizeof(float));
                 }
                 cl.row.presence |= MK_MHSP_PRESENCE_INDEXER;
-                cl.row.pool_stride = static_cast<uint8_t>(contract.idx_pool_stride);
+                cl.row.pool_stride = contract.idx_pool_stride;
                 cl.row.n_pool = sl.idx_n_pooled;
                 cl.indexer_ring = storage[i].ring.data();
                 cl.indexer_ring_len = storage[i].ring.size();

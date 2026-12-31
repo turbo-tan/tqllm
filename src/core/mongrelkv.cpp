@@ -28,6 +28,9 @@
 
 namespace tqllm {
 
+static_assert(kMongrelKvSha256Bytes == MK_SHA256_BYTES,
+              "kMongrelKvSha256Bytes must match MK_SHA256_BYTES");
+
 namespace {
 
 // RAII wrappers for canonical C11 allocations (zero leaks on early error return).
@@ -187,9 +190,10 @@ MongrelKvError try_confined_dirs(
     }
     bool saw_security = false;
     mk_status_t last_err = MK_ERR_IO;
-    for (const auto & dir : allowed_dirs) {
+    for (size_t dir_idx = 0; dir_idx < allowed_dirs.size(); ++dir_idx) {
+        const auto & dir = allowed_dirs[dir_idx];
         if (dir.empty()) continue;
-        const mk_status_t st = try_dir(dir);
+        const mk_status_t st = try_dir(dir_idx, dir);
         if (st == MK_OK) return MongrelKvError::success();
         last_err = st;
         if (st == MK_ERR_SECURITY || st == MK_ERR_SIZE_LIMIT || st == MK_ERR_OVERFLOW) saw_security = true;
@@ -203,17 +207,17 @@ MongrelKvError try_confined_dirs(
 
 MongrelKvError read_confined_across_dirs(
     const std::vector<std::string> & allowed_dirs, const std::string & req_path,
-    size_t max_bytes, std::vector<uint8_t> & out_bytes, std::string & matched_dir) {
+    size_t max_bytes, std::vector<uint8_t> & out_bytes,
+    size_t * out_dir_index, MongrelKvFileIdentity * out_id, bool * out_id_stable) {
     out_bytes.clear();
-    matched_dir.clear();
-    return try_confined_dirs(allowed_dirs, req_path, [&](const std::string & dir) {
-        uint8_t * raw = nullptr;
-        size_t len = 0;
-        const mk_status_t st = mk_read_file_confined(dir.c_str(), req_path.c_str(), max_bytes, &raw, &len);
-        std::unique_ptr<void, MkFreeDeleter> guard(raw);
-        if (st == MK_OK) {
-            out_bytes.assign(raw, raw + len);
-            matched_dir = dir;
+    if (out_dir_index != nullptr) *out_dir_index = MongrelKvBundleFileIdentity::kNoDirIndex;
+    if (out_id != nullptr) *out_id = MongrelKvFileIdentity{};
+    if (out_id_stable != nullptr) *out_id_stable = false;
+    return try_confined_dirs(allowed_dirs, req_path, [&](size_t dir_idx, const std::string & dir) {
+        const mk_status_t st = mk_fast::read_confined_file_with_id(
+            dir.c_str(), req_path.c_str(), max_bytes, out_bytes, out_id, out_id_stable);
+        if (st == MK_OK && out_dir_index != nullptr) {
+            *out_dir_index = dir_idx;
         }
         return st;
     });
@@ -223,7 +227,8 @@ MongrelKvError read_confined_bundle_across_dirs(
     const std::vector<std::string> & allowed_dirs, const std::string & req_path, size_t max_page_bytes,
     std::vector<uint8_t> & out_page, uint32_t & out_page_crc32, uint8_t out_page_sha256[MK_SHA256_BYTES],
     bool & out_has_manifest, std::vector<uint8_t> & out_manifest,
-    bool & out_has_raw, std::vector<uint8_t> & out_raw) {
+    bool & out_has_raw, std::vector<uint8_t> & out_raw,
+    MongrelKvBundleFileIdentity * out_id, bool * out_id_stable) {
     out_page.clear();
     out_page_crc32 = 0u;
     std::memset(out_page_sha256, 0, MK_SHA256_BYTES);
@@ -231,11 +236,14 @@ MongrelKvError read_confined_bundle_across_dirs(
     out_manifest.clear();
     out_has_raw = false;
     out_raw.clear();
-    return try_confined_dirs(allowed_dirs, req_path, [&](const std::string & dir) {
-        return mk_fast::read_confined_bundle_streaming(
-            dir.c_str(), req_path.c_str(), max_page_bytes,
+    if (out_id != nullptr) *out_id = MongrelKvBundleFileIdentity{};
+    if (out_id_stable != nullptr) *out_id_stable = false;
+    return try_confined_dirs(allowed_dirs, req_path, [&](size_t dir_idx, const std::string & dir) {
+        return mk_fast::read_confined_bundle_streaming_with_id(
+            dir.c_str(), dir_idx, req_path.c_str(), max_page_bytes,
             out_page, out_page_crc32, out_page_sha256,
-            out_has_manifest, out_manifest, out_has_raw, out_raw);
+            out_has_manifest, out_manifest, out_has_raw, out_raw,
+            out_id, out_id_stable);
     });
 }
 
@@ -622,7 +630,8 @@ MongrelKvError load_and_verify_mongrel_kv(
             path_cache_key.policy_sha256 = policy_sha;
             MongrelKvBundleFileIdentity current_id{};
             if (mongrelkv_stat_confined_bundle_identity(
-                    config.allowed_page_dirs, req.page_path, req.manifest_path, req.raw_path, current_id)) {
+                    config.allowed_page_dirs, req.page_path, req.manifest_path, req.raw_path,
+                    disk_limit, current_id)) {
                 MongrelKvImmutablePathEntry hit;
                 if (host_cache->lookup_immutable_path(path_cache_key, current_id, hit) && hit.shared_page) {
                     shared_page = std::move(hit.shared_page);
@@ -642,41 +651,50 @@ MongrelKvError load_and_verify_mongrel_kv(
         if (!from_path_cache) {
             disk_read_generation = host_cache ? host_cache->generation() : 0u;
             out_cache_generation = disk_read_generation;
-            MongrelKvBundleFileIdentity before_id{};
-            const bool have_before_id =
-                (config.immutable_path_cache && host_cache != nullptr) &&
-                mongrelkv_stat_confined_bundle_identity(
-                    config.allowed_page_dirs, req.page_path, req.manifest_path, req.raw_path, before_id);
+            const bool want_file_id = (config.immutable_path_cache && host_cache != nullptr);
             auto err = read_confined_bundle_across_dirs(
                 config.allowed_page_dirs, req.page_path, disk_limit,
                 page_bytes, pinned_crc, pinned_sha_bytes,
-                has_manifest, manifest_bytes, has_raw, raw_bytes);
+                has_manifest, manifest_bytes, has_raw, raw_bytes,
+                want_file_id ? &disk_file_id : nullptr,
+                want_file_id ? &disk_file_id_stable : nullptr);
             if (!err.ok()) return err;
             have_digests = true;
 
             if (!req.manifest_path.empty()) {
-                std::string ignored_dir;
+                size_t man_dir_idx = MongrelKvBundleFileIdentity::kNoDirIndex;
+                MongrelKvFileIdentity man_id{};
+                bool man_stable = false;
                 err = read_confined_across_dirs(
                     config.allowed_page_dirs, req.manifest_path, kMongrelKvMaxManifestBytes,
-                    manifest_bytes, ignored_dir);
+                    manifest_bytes,
+                    want_file_id ? &man_dir_idx : nullptr,
+                    want_file_id ? &man_id : nullptr,
+                    want_file_id ? &man_stable : nullptr);
                 if (!err.ok()) return err;
                 has_manifest = true;
+                if (want_file_id) {
+                    disk_file_id.manifest_dir_index = man_dir_idx;
+                    disk_file_id.manifest = man_id;
+                    disk_file_id_stable = disk_file_id_stable && man_stable;
+                }
             }
             if (!req.raw_path.empty()) {
-                std::string ignored_dir;
+                size_t raw_dir_idx = MongrelKvBundleFileIdentity::kNoDirIndex;
+                MongrelKvFileIdentity raw_id{};
+                bool raw_stable = false;
                 err = read_confined_across_dirs(
                     config.allowed_page_dirs, req.raw_path, disk_limit,
-                    raw_bytes, ignored_dir);
+                    raw_bytes,
+                    want_file_id ? &raw_dir_idx : nullptr,
+                    want_file_id ? &raw_id : nullptr,
+                    want_file_id ? &raw_stable : nullptr);
                 if (!err.ok()) return err;
                 has_raw = true;
-            }
-            if (have_before_id) {
-                MongrelKvBundleFileIdentity after_id{};
-                if (mongrelkv_stat_confined_bundle_identity(
-                        config.allowed_page_dirs, req.page_path, req.manifest_path, req.raw_path, after_id) &&
-                    before_id == after_id) {
-                    disk_file_id = after_id;
-                    disk_file_id_stable = true;
+                if (want_file_id) {
+                    disk_file_id.raw_dir_index = raw_dir_idx;
+                    disk_file_id.raw = raw_id;
+                    disk_file_id_stable = disk_file_id_stable && raw_stable;
                 }
             }
         }
@@ -773,7 +791,6 @@ MongrelKvError load_and_verify_mongrel_kv(
         cpp_fmt = cached_meta.format;
         n_tokens = cached_meta.n_tokens;
         is_hybrid = cached_meta.is_hybrid;
-        hybrid_env = cached_meta.hybrid_env;
         manifest_sys = std::move(cached_meta.manifest_sys);
         manifest_vo = std::move(cached_meta.manifest_vo);
         manifest_origin = cached_meta.manifest_origin;
@@ -801,7 +818,6 @@ MongrelKvError load_and_verify_mongrel_kv(
             cpp_fmt = cached_meta.format;
             n_tokens = cached_meta.n_tokens;
             is_hybrid = cached_meta.is_hybrid;
-            hybrid_env = cached_meta.hybrid_env;
             manifest_sys = cached_meta.manifest_sys;
             manifest_vo = cached_meta.manifest_vo;
             manifest_origin = cached_meta.manifest_origin;
@@ -977,7 +993,6 @@ MongrelKvError load_and_verify_mongrel_kv(
             meta_to_cache.format = cpp_fmt;
             meta_to_cache.n_tokens = n_tokens;
             meta_to_cache.is_hybrid = is_hybrid;
-            meta_to_cache.hybrid_env = hybrid_env;
             meta_to_cache.manifest_sys = manifest_sys;
             meta_to_cache.manifest_vo = manifest_vo;
             meta_to_cache.manifest_origin = manifest_origin;

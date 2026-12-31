@@ -685,7 +685,7 @@ MongrelKvError encode_chsp_page(
     const ChspHydrationPlan & plan,
     const ChspTargetContract & contract,
     uint32_t hidden_size,
-    uint32_t n_layers,
+    uint32_t n_heads,
     uint32_t ssm_n_groups,
     uint32_t ssm_inner_size,
     uint8_t kv_type,
