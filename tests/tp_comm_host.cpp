@@ -3,6 +3,7 @@
 // automatic NCCL / host-TCP fallback across mixed builds. Checks send / recv (small and larger than staging), broadcast,
 // all_gather and all_reduce_sum against host values, eagerly and replayed from a captured CUDA graph.
 #include "../src/core/tp_comm.hpp"
+#include "../src/core/tp_comm_rules.hpp"
 #include "test_port.hpp"
 
 #include <cuda_runtime.h>
@@ -11,10 +12,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static int failures = 0;
 static void check(bool ok, const char * what) { if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++failures; } }
@@ -611,13 +620,297 @@ static int run_pair(const char * bin0, const char * bin1, int port) {
     return rc[0] || rc[1] ? 1 : 0;
 }
 
+static int rank_abort_main(int rank, int port, bool clean_stop, int delay_ms = 0) {
+    if (cudaSetDevice(rank) != cudaSuccess) {
+        std::fprintf(stderr, "rank %d: cudaSetDevice(%d) failed\n", rank, rank);
+        return 1;
+    }
+    try {
+        tqllm::TpComm tp(rank, 2, "127.0.0.1", port);
+        if (clean_stop) {
+            uint32_t mine = uint32_t(rank);
+            uint32_t all[2] = {};
+            tp.ctl_all_gather(&mine, all, sizeof mine);
+            tp.mark_clean_stop();
+            if (rank == 1 && delay_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            }
+            return 0;
+        }
+        if (rank == 1) {
+            uint32_t mine = 1;
+            uint32_t all[2] = {};
+            try {
+                tp.ctl_all_gather(&mine, all, sizeof mine);
+            } catch (const std::exception &) {
+                return 0;
+            }
+            std::fprintf(stderr, "rank 1: expected ctl_all_gather to fail when rank 0 aborted\n");
+            return 1;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        throw std::runtime_error(tqllm::format_card_oom_error(0, 0, "abort-on-throw"));
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return rank == 0 && !clean_stop ? 0 : 1;
+    }
+}
+
+#ifndef _WIN32
+static std::string read_text_and_remove(const std::string & path) {
+    std::string out;
+    if (FILE * f = std::fopen(path.c_str(), "rb")) {
+        char buf[1024];
+        size_t n = 0;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+        std::fclose(f);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return out;
+}
+
+static bool has_abort_log(const std::string & s) {
+    return s.find("a rank went away") != std::string::npos || s.find("aborting") != std::string::npos;
+}
+
+static int run_abort_pair(const char * bin, int port, bool clean_stop, const char * flag, const char * label) {
+    const std::string base = (std::filesystem::temp_directory_path() /
+                              ("tp_comm_abort_" + std::to_string(::getpid()) + "_" + std::to_string(port))).string();
+    const std::string err0 = base + "_r0.err";
+    const std::string err1 = base + "_r1.err";
+    auto spawn = [&](int rank, const char * err_path) -> pid_t {
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            if (err_path) {
+                const int fd = ::open(err_path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+                if (fd >= 0) {
+                    ::dup2(fd, STDERR_FILENO);
+                    ::close(fd);
+                }
+            }
+            const std::string r_s = std::to_string(rank);
+            const std::string p_s = std::to_string(port);
+            char * const args[] = {const_cast<char *>(bin), const_cast<char *>(flag),
+                                   const_cast<char *>(r_s.c_str()), const_cast<char *>(p_s.c_str()), nullptr};
+            ::execv(bin, args);
+            ::_exit(127);
+        }
+        return pid;
+    };
+    const pid_t p0 = spawn(0, err0.c_str());
+    const pid_t p1 = spawn(1, err1.c_str());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    int st0 = -1, st1 = -1;
+    bool d0 = (p0 < 0), d1 = (p1 < 0), timed_out = false;
+    while (!d0 || !d1) {
+        if (!d0) {
+            const pid_t w = ::waitpid(p0, &st0, WNOHANG);
+            if (w == p0) d0 = true;
+        }
+        if (!d1) {
+            const pid_t w = ::waitpid(p1, &st1, WNOHANG);
+            if (w == p1) d1 = true;
+        }
+        if (d0 && d1) break;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+            if (!d0) ::kill(p0, SIGKILL);
+            if (!d1) ::kill(p1, SIGKILL);
+            if (!d0) ::waitpid(p0, &st0, 0);
+            if (!d1) ::waitpid(p1, &st1, 0);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    const std::string r0_err = read_text_and_remove(err0);
+    const std::string r1_err = read_text_and_remove(err1);
+    const bool ok0 = d0 && p0 > 0 && WIFEXITED(st0) && WEXITSTATUS(st0) == 0;
+    const bool ok1 = d1 && p1 > 0 && WIFEXITED(st1) && WEXITSTATUS(st1) == 0;
+    const bool msg_ok = clean_stop
+                            ? (!has_abort_log(r0_err) && !has_abort_log(r1_err))
+                            : (r0_err.find("out of memory") != std::string::npos &&
+                               r0_err.find("too little free memory") != std::string::npos);
+    std::printf("%s (port %d): %s (r0=%d r1=%d timeout=%d)\n", label, port,
+                (!timed_out && ok0 && ok1 && msg_ok) ? "ok" : "FAIL", ok0, ok1, timed_out);
+    if (!msg_ok) {
+        std::fprintf(stderr, "FAIL: %s stderr check failed (r0=%s | r1=%s)\n", label, r0_err.c_str(), r1_err.c_str());
+    }
+    return (!timed_out && ok0 && ok1 && msg_ok) ? 0 : 1;
+}
+
+static int inproc_slow_clean_main(int base_port) {
+    auto run_iter = [&](int port, int delay_ms) -> int {
+        int rc0 = 1, rc1 = 1;
+        auto run_rank = [&](int rank, int & rc) {
+            rc = rank_abort_main(rank, port, true, delay_ms);
+        };
+        std::thread t0(run_rank, 0, std::ref(rc0));
+        std::thread t1(run_rank, 1, std::ref(rc1));
+        t0.join();
+        t1.join();
+        return (rc0 || rc1) ? 1 : 0;
+    };
+    int port = tqllm::test_port_from(base_port);
+    if (run_iter(port, 3000) != 0) return 1;
+    for (int i = 0; i < 5; ++i) {
+        port = tqllm::test_port_from(port + 1);
+        if (run_iter(port, 5) != 0) return 1;
+    }
+    return 0;
+}
+
+static int run_inproc_slow_clean(const char * bin, int port) {
+    const std::string err_path = (std::filesystem::temp_directory_path() /
+                                  ("tp_comm_inproc_" + std::to_string(::getpid()) + "_" + std::to_string(port) + ".err")).string();
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        const int fd = ::open(err_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        if (fd >= 0) {
+            ::dup2(fd, STDERR_FILENO);
+            ::close(fd);
+        }
+        const std::string p_s = std::to_string(port);
+        char * const args[] = {const_cast<char *>(bin), const_cast<char *>("--inproc-slow-clean"),
+                               const_cast<char *>(p_s.c_str()), nullptr};
+        ::execv(bin, args);
+        ::_exit(127);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+    int st = -1;
+    bool done = (pid < 0), timed_out = false;
+    while (!done) {
+        const pid_t w = ::waitpid(pid, &st, WNOHANG);
+        if (w == pid) { done = true; break; }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, &st, 0);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    const std::string err = read_text_and_remove(err_path);
+    const bool ok = done && pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    const bool msg_ok = !has_abort_log(err);
+    std::printf("tp_comm_nccl_inproc_slow_clean (port %d): %s (ok=%d timeout=%d)\n", port,
+                (!timed_out && ok && msg_ok) ? "ok" : "FAIL", ok, timed_out);
+    if (!msg_ok) std::fprintf(stderr, "FAIL: inproc slow clean stderr: %s\n", err.c_str());
+    return (!timed_out && ok && msg_ok) ? 0 : 1;
+}
+
+static int inproc_seq_clean_main(int base_port) {
+    int port = base_port;
+    for (int first : {0, 1}) {
+        const int second = 1 - first;
+        port = tqllm::test_port_from(port + 1);
+        std::unique_ptr<tqllm::TpComm> tp[2];
+        std::string err[2];
+        auto init_rank = [&](int rank) {
+            try {
+                if (cudaSetDevice(rank) != cudaSuccess) throw std::runtime_error("cudaSetDevice failed");
+                tp[size_t(rank)] = std::make_unique<tqllm::TpComm>(rank, 2, "127.0.0.1", port);
+            } catch (const std::exception & e) {
+                err[size_t(rank)] = e.what();
+            }
+        };
+        std::thread t0(init_rank, 0);
+        std::thread t1(init_rank, 1);
+        t0.join();
+        t1.join();
+        if (!err[0].empty() || !err[1].empty()) {
+            std::fprintf(stderr, "FAIL: inproc seq clean init (%d -> %d): r0=%s r1=%s\n",
+                         first, second, err[0].c_str(), err[1].c_str());
+            return 1;
+        }
+        tp[0]->mark_clean_stop();
+        tp[1]->mark_clean_stop();
+        if (cudaSetDevice(first) != cudaSuccess) return 1;
+        tp[size_t(first)].reset();
+        if (cudaSetDevice(second) != cudaSuccess) return 1;
+        tp[size_t(second)].reset();
+    }
+    return 0;
+}
+
+static int run_inproc_seq_clean(const char * bin, int port) {
+    const std::string err_path = (std::filesystem::temp_directory_path() /
+                                  ("tp_comm_inproc_seq_" + std::to_string(::getpid()) + "_" + std::to_string(port) + ".err")).string();
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        const int fd = ::open(err_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        if (fd >= 0) {
+            ::dup2(fd, STDERR_FILENO);
+            ::close(fd);
+        }
+        const std::string p_s = std::to_string(port);
+        char * const args[] = {const_cast<char *>(bin), const_cast<char *>("--inproc-seq-clean"),
+                               const_cast<char *>(p_s.c_str()), nullptr};
+        ::execv(bin, args);
+        ::_exit(127);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    int st = -1;
+    bool done = (pid < 0), timed_out = false;
+    while (!done) {
+        const pid_t w = ::waitpid(pid, &st, WNOHANG);
+        if (w == pid) { done = true; break; }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, &st, 0);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    (void)read_text_and_remove(err_path);
+    const bool ok = done && pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    std::printf("tp_comm_nccl_inproc_seq_clean (port %d): %s (ok=%d timeout=%d)\n", port,
+                (!timed_out && ok) ? "ok" : "FAIL", ok, timed_out);
+    return (!timed_out && ok) ? 0 : 1;
+}
+#endif
+
 int main(int argc, char ** argv) {
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev < 1) { std::printf("no CUDA device: skipped\n"); return 77; }
+    if (argc == 4 && std::string_view(argv[1]) == "--abort-rank")
+        return rank_abort_main(std::atoi(argv[2]), std::atoi(argv[3]), false);
+    if (argc == 4 && std::string_view(argv[1]) == "--clean-rank")
+        return rank_abort_main(std::atoi(argv[2]), std::atoi(argv[3]), true);
+    if (argc == 4 && std::string_view(argv[1]) == "--slow-clean-rank")
+        return rank_abort_main(std::atoi(argv[2]), std::atoi(argv[3]), true, 3000);
+#ifndef _WIN32
+    if (argc == 3 && std::string_view(argv[1]) == "--inproc-slow-clean")
+        return inproc_slow_clean_main(std::atoi(argv[2]));
+    if (argc == 3 && std::string_view(argv[1]) == "--inproc-seq-clean")
+        return inproc_seq_clean_main(std::atoi(argv[2]));
+#endif
+    const bool abort_mode = argc == 2 && std::string_view(argv[1]) == "--abort-on-throw";
+    if (abort_mode) {
+#ifdef _WIN32
+        std::printf("abort-on-throw: skipped on Windows\n");
+        return 77;
+#else
+        if (dev < 2) { std::printf("abort-on-throw: fewer than 2 CUDA devices: skipped\n"); return 77; }
+        const int base_port = 20000 + int(std::chrono::steady_clock::now().time_since_epoch().count() % 11000);
+        const int p0 = tqllm::test_port_from(base_port);
+        const int r_abort = run_abort_pair(argv[0], p0, false, "--abort-rank", "tp_comm_nccl_abort");
+        const int p1 = tqllm::test_port_from(p0 + 1);
+        const int r_clean = run_abort_pair(argv[0], p1, true, "--clean-rank", "tp_comm_nccl_clean");
+        const int p2 = tqllm::test_port_from(p1 + 1);
+        const int r_slow = run_abort_pair(argv[0], p2, true, "--slow-clean-rank", "tp_comm_nccl_slow_clean");
+        const int p3 = tqllm::test_port_from(p2 + 1);
+        const int r_inproc = run_inproc_slow_clean(argv[0], p3);
+        const int p4 = tqllm::test_port_from(p3 + 10);
+        const int r_inproc_seq = run_inproc_seq_clean(argv[0], p4);
+        return (r_abort || r_clean || r_slow || r_inproc || r_inproc_seq) ? 1 : 0;
+#endif
+    }
     const bool mixed = argc == 3 && std::string_view(argv[1]) == "--peer-bin";
     if (argc == 3 && !mixed) return rank_main(std::atoi(argv[1]), std::atoi(argv[2]));
     if (argc != 1 && !mixed) {
-        std::fprintf(stderr, "usage: %s [--peer-bin PATH | RANK PORT]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [--peer-bin PATH | --abort-on-throw | RANK PORT]\n", argv[0]);
         return 2;
     }
     const int base_port = 20000 + int(std::chrono::steady_clock::now().time_since_epoch().count() % 11000);

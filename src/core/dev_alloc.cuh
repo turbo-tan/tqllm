@@ -1,5 +1,6 @@
 #pragma once
 // Counted device allocations: the memory fit reads dev_bytes() where the driver cannot report free memory (WSL / WDDM).
+#include "tp_comm_rules.hpp"
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -45,6 +46,14 @@ struct DevBuf {
         const cudaError_t e = dev_malloc(&p, n);
         if (e != cudaSuccess) {
             p = nullptr;
+            if (e == cudaErrorMemoryAllocation) {
+                size_t fr = 0, tot = 0;
+                if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    fr = tot = 0;
+                }
+                throw std::runtime_error(tqllm::format_card_oom_error(fr, tot));
+            }
             throw std::runtime_error(std::string("cuda: ") + cudaGetErrorString(e));
         }
         bytes = n;

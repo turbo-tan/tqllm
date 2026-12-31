@@ -598,6 +598,7 @@ void TpComm::group_begin() { tr_->group_begin(); }
 void TpComm::group_end() { tr_->group_end(); }
 bool TpComm::alive() const noexcept { return tr_ && tr_->alive(); }
 void TpComm::shutdown() noexcept { if (tr_) tr_->shutdown(); }
+void TpComm::mark_clean_stop() noexcept { if (tr_) tr_->mark_clean_stop(); }
 void TpComm::ctl_send(const void * buf, size_t bytes) { tr_->ctl_send(buf, bytes); }
 void TpComm::ctl_recv(void * buf, size_t bytes) { tr_->ctl_recv(buf, bytes); }
 void TpComm::ctl_all_gather(const void * mine, void * all, size_t bytes) { tr_->ctl_all_gather(mine, all, bytes); }

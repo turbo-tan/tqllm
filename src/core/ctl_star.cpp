@@ -142,6 +142,66 @@ void CtlStar::all_gather(const void * mine, void * all, size_t bytes) {
         recv(0, out, size_t(world_) * bytes);
     }
 }
+bool CtlStar::wait_clean_barrier(uint8_t byte, int timeout_ms, const std::atomic<bool> * cancel) {
+    if (world_ < 2) return false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms < 0 ? 0 : timeout_ms);
+    auto slice_ms = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return 0;
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        if (rem <= 0) return 1;
+        return rem > 50 ? 50 : int(rem);
+    };
+    uint8_t b = 0;
+    if (rank_ == 0) {
+        const size_t n_peers = size_t(world_ - 1);
+        std::vector<sock::fd_t> pfds;
+        pfds.reserve(n_peers);
+        for (int r = 1; r < world_; ++r) {
+            if (fd_[size_t(r)] == sock::kBad) return false;
+            pfds.push_back(fd_[size_t(r)]);
+        }
+        std::vector<int> states(n_peers, 0);
+        std::vector<uint8_t> got(n_peers, 0);
+        size_t remaining = n_peers;
+        while (remaining > 0) {
+            if (cancel && cancel->load()) return false;
+            const int wait_ms = slice_ms();
+            if (wait_ms <= 0) return false;
+            const int rc = sock::poll_readable(pfds.data(), pfds.size(), wait_ms, states.data());
+            if (rc < 0) return false;
+            if (rc == 0) continue;
+            for (size_t i = 0; i < n_peers; ++i) {
+                if (got[i]) {
+                    if (states[i] != 0) return false;
+                    continue;
+                }
+                if (states[i] < 0) return false;
+                if (states[i] > 0) {
+                    if (sock::recv_some(pfds[i], &b, 1) != 1 || b != byte) return false;
+                    got[i] = 1;
+                    --remaining;
+                }
+            }
+        }
+        // Reject if any peer already hung up (e.g. timed out after buffering its barrier byte).
+        if (sock::hung_up(pfds.data(), pfds.size(), 0)) return false;
+        for (int r = 1; r < world_; ++r) {
+            if (fd_[size_t(r)] == sock::kBad || sock::send_some(fd_[size_t(r)], &byte, 1) != 1) return false;
+        }
+        return true;
+    }
+    if (fd_[0] == sock::kBad || sock::send_some(fd_[0], &byte, 1) != 1) return false;
+    for (;;) {
+        if (cancel && cancel->load()) return false;
+        const int wait_ms = slice_ms();
+        if (wait_ms <= 0) return false;
+        const int r = sock::wait_readable(fd_[0], wait_ms);
+        if (r == 0) continue;
+        if (r < 0) return false;
+        return sock::recv_some(fd_[0], &b, 1) == 1 && b == byte;
+    }
+}
 std::vector<sock::fd_t> CtlStar::fds() const {
     std::vector<sock::fd_t> v;
     for (sock::fd_t fd : fd_) if (fd != sock::kBad) v.push_back(fd);

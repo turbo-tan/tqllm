@@ -21,6 +21,7 @@ struct ByteChannel {
     virtual void recv(void * p, size_t n) = 0;
     virtual bool alive() const noexcept { return true; }
     virtual void shutdown() noexcept {}
+    virtual void mark_clean_stop() noexcept {}
 };
 
 // What a loaded engine reports about its memory, in bytes; 0: does not apply or unknown. The context fit (--fit) reads it.

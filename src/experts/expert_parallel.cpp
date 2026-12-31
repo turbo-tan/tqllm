@@ -88,7 +88,14 @@ void ExpertParallel::exchange(int layer, const __half * x, int n, const int * ro
 }
 
 void ExpertParallel::after_layer(int layer) { ep_after_layer(fwd_, layer, shard_.layers); }
-void ExpertParallel::stop_peer() { if (holder_) { try { holder_->stop(); } catch (const std::exception &) {} } }
+void ExpertParallel::stop_peer() {
+    if (holder_) {
+        try {
+            holder_->stop();
+            link_->mark_clean_stop();
+        } catch (const std::exception &) {}
+    }
+}
 
 void ExpertParallel::reader_loop() {
     for (;;) {
@@ -124,7 +131,7 @@ void ExpertParallel::serve_loop() {
     for (;;) {
         EpMsg m;
         try { m = ctl_->recv(); } catch (const std::exception &) { break; }  // rank 0 went away
-        if (m.kind == kEpStop) break;
+        if (m.kind == kEpStop) { link_->mark_clean_stop(); break; }
         if (m.kind == kEpLeaseEnd) { giver_->lease_ended(); continue; }
         if (m.kind != kEpForward || m.n <= 0 || m.n > nmax) { std::fprintf(stderr, "tqllm: --split experts rank 1: bad forward header\n"); break; }
         const int n = m.n, A = n * shard_.topk, cap = ep_result_cap(A);
