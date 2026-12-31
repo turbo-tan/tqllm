@@ -227,41 +227,6 @@ bool u4h_dense_tiled_gemm_f32(int, const uint8_t *, const void *, const __half *
     return false;
 }
 void u4h_tune(const uint8_t *, const __half2 *, int, int, cudaStream_t) {}
-size_t u4h_topk16_scratch_bytes(int) { return 0; }
-void u4h_from_i8h(const int8_t *, const __half *, uint8_t *, __half2 *, int64_t, cudaStream_t) {
-    hip_unsupported("u4h_from_i8h");
-}
-void u4h_matvec(const uint8_t *, const __half2 *, const __half *, float *, int, int, int, cudaStream_t) {
-    hip_unsupported("u4h_matvec");
-}
-void u4h_topk16(const uint8_t *, const __half2 *, const __half *, int, int, int, float *, uint32_t *, void *,
-                cudaStream_t, bool) {
-    hip_unsupported("u4h_topk16");
-}
-int u4h_topk16_chunks(const uint8_t *, const __half2 *, const __half *, int, int, int, void *, cudaStream_t, bool) {
-    hip_unsupported("u4h_topk16_chunks");
-}
-void k3_from_i8h(const int8_t *, const __half *, uint8_t *, uint8_t *, int64_t, cudaStream_t) {
-    hip_unsupported("k3_from_i8h");
-}
-void k3_matvec(const uint8_t *, const uint8_t *, const __half *, float *, int, int, int, cudaStream_t) {
-    hip_unsupported("k3_matvec");
-}
-void k3_topk16(const uint8_t *, const uint8_t *, const __half *, int, int, int, float *, uint32_t *, void *,
-               cudaStream_t, bool) {
-    hip_unsupported("k3_topk16");
-}
-int k3_topk16_chunks(const uint8_t *, const uint8_t *, const __half *, int, int, int, void *, cudaStream_t, bool) {
-    hip_unsupported("k3_topk16_chunks");
-}
-void k6_rescore_argmax(const uint8_t *, const uint8_t *, bool, const __half *, const uint32_t *, int, int,
-                       uint32_t *, cudaStream_t, int) {
-    hip_unsupported("k6_rescore_argmax");
-}
-void k6_merge_rescore_argmax(const uint8_t *, const uint8_t *, bool, const __half *, const void *, int, int, int,
-                             uint32_t *, cudaStream_t, int) {
-    hip_unsupported("k6_merge_rescore_argmax");
-}
 void k6_mma_hc_up_mix(const uint8_t *, const uint8_t *, bool, const __half *, const float *, float *, __half *,
                       int, int, cudaStream_t) {
     hip_unsupported("k6_mma_hc_up_mix");
@@ -270,8 +235,6 @@ void k6_mma_hc_up_mix_rs(const uint8_t *, const uint8_t *, bool, const __half *,
                          const float *, float *, __half *, int, int, cudaStream_t) {
     hip_unsupported("k6_mma_hc_up_mix_rs");
 }
-void q5k_to_i8(const void *, int8_t *, __half *, int, int, cudaStream_t) { hip_unsupported("q5k_to_i8"); }
-void q6k_to_i8(const void *, int8_t *, __half *, int, int, cudaStream_t) { hip_unsupported("q6k_to_i8"); }
 
 void i8h_mma_pair(const int8_t *, const __half *, const int8_t *, const __half *, const __half *, float *, float *,
                   int, int, int, cudaStream_t) {

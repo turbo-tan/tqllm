@@ -268,6 +268,7 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/iq4_hip.hip
   ${TQ_HIP_SRC}/kquant_experts_hip.hip
   ${TQ_HIP_SRC}/iq4_experts_hip.hip
+  ${TQ_HIP_SRC}/head_fast_hip.hip
   ${TQ_HIP_SRC}/attention_gen_tc_hip.hip
   ${TQ_HIP_SRC}/fp8_gemm_hip.hip
   ${TQ_HIP_SRC}/mxfp4_hip.hip
@@ -445,6 +446,12 @@ if(BUILD_TESTING)
   target_link_libraries(test-flashnext-hip PRIVATE tqllm)
   add_test(NAME flashnext-hip COMMAND test-flashnext-hip)
 
+  add_executable(test-head-fast-hip tests/head_fast_hip.cpp)
+  target_include_directories(test-head-fast-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_include_directories(test-head-fast-hip PRIVATE ${TQ_HIP_SRC})
+  target_link_libraries(test-head-fast-hip PRIVATE tqllm)
+  add_test(NAME head-fast-hip COMMAND test-head-fast-hip)
+
   foreach(_vis IN ITEMS workspace ds41 nemochonk muse hip)
     add_executable(test-vision-${_vis} tests/vision_${_vis}.cpp)
     target_include_directories(test-vision-${_vis} BEFORE PRIVATE ${TQ_HIP_SHIM})
@@ -473,7 +480,7 @@ if(BUILD_TESTING)
 
   list(APPEND TQLLM_BACKEND_GPU_TESTS
     kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device kv-vmm-hip nemochonk-hip q8-hip mxfp8-hip nvfp4-hip
-    kquant-hip fitq2-hip ds41-hip kv-qsa-hip flashnext-hip
+    kquant-hip fitq2-hip ds41-hip kv-qsa-hip flashnext-hip head-fast-hip
     scheduler-vision-encode-failure scheduler-vision-embeddings-failure direct-vision-encode-failure
     direct-stream-vision-encode-failure direct-vision-attachment-failure direct-stream-vision-attachment-failure
     scheduler-vision-cache scheduler-vision-release)
