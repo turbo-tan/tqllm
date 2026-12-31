@@ -17,10 +17,15 @@ from tqllm import cli  # noqa: E402
 class Cli(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.saved = os.environ.get("TQLLM_HOME")
         os.environ["TQLLM_HOME"] = self.tmp.name
         self.asked = []
 
     def tearDown(self):
+        if self.saved is None:
+            os.environ.pop("TQLLM_HOME", None)
+        else:
+            os.environ["TQLLM_HOME"] = self.saved
         self.tmp.cleanup()
 
     def fake(self, files):
@@ -365,6 +370,14 @@ class Cli(unittest.TestCase):
         self.assertEqual(self.asked, [])
         self.assertEqual(c.count("--model"), 1)
 
+    def test_linux_model_flag_ignores_a_broken_settings_file(self):
+        # --model wins: settings.yaml is not read at all, so a file it names that is gone cannot stop the start
+        (cli.models_dir()).mkdir(parents=True, exist_ok=True)
+        (cli.models_dir() / "settings.yaml").write_text("model: /does/not/exist.gguf\n")
+        c = cli.linux_command(["--model", "/models/x.gguf"], vram=24, download=self.fake)
+        self.assertEqual(self.asked, [])
+        self.assertEqual(c[c.index("--model") + 1], "/models/x.gguf")
+
     def test_opencode_gets_a_generated_config_and_the_tqllm_model(self):
         e = cli.agent_env("opencode", 8099, env={})
         cfg = json.loads(Path(e["OPENCODE_CONFIG"]).read_text())
@@ -594,6 +607,125 @@ class Cli(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             self.assertEqual(cli.main(["--version"]), 0)
         self.assertIn(cli.package_version(), buf.getvalue())
+
+
+class CliSettings(unittest.TestCase):
+    """settings.yaml: the model, drafter and context it names reach the serve command."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved = os.environ.get("TQLLM_HOME")
+        os.environ["TQLLM_HOME"] = self.tmp.name
+        self.asked = []
+
+    def tearDown(self):
+        if self.saved is None:
+            os.environ.pop("TQLLM_HOME", None)
+        else:
+            os.environ["TQLLM_HOME"] = self.saved
+        self.tmp.cleanup()
+
+    def fake(self, files):
+        self.asked += files
+
+    def write_settings(self, text):
+        (Path(self.tmp.name) / "settings.yaml").write_text(text)
+
+    def test_linux_model_and_drafter_from_settings(self):
+        self.write_settings("model: YTan2000/Qwen3.8-27B-TQ3_4S/Qwen3.8-27B-TQ3_4S.gguf\n"
+                            "drafter: YTan2000/Qwen3.8-27B-TQ/drafters/Qwen3.8-27B-DFlash2-TQ3.gguf\n")
+        c = cli.linux_command([], vram=24, download=self.fake)
+        self.assertEqual(self.asked, [("YTan2000/Qwen3.8-27B-TQ3_4S", "Qwen3.8-27B-TQ3_4S.gguf"),
+                                      ("YTan2000/Qwen3.8-27B-TQ", "drafters/Qwen3.8-27B-DFlash2-TQ3.gguf")])
+        self.assertEqual(c[c.index("--model") + 1], "/models/Qwen3.8-27B-TQ3_4S.gguf")
+        self.assertEqual(c[c.index("-md") + 1], "/models/drafters/Qwen3.8-27B-DFlash2-TQ3.gguf")
+
+    def test_linux_model_alone_has_no_drafter(self):
+        self.write_settings("model: YTan2000/Qwen3.8-27B-TQ3_4S/Qwen3.8-27B-TQ3_4S.gguf\n")
+        c = cli.linux_command([], vram=24, download=self.fake)
+        self.assertNotIn("-md", c)
+        self.assertEqual(self.asked, [("YTan2000/Qwen3.8-27B-TQ3_4S", "Qwen3.8-27B-TQ3_4S.gguf")])
+
+    def test_linux_own_file_with_native(self):
+        f = Path(self.tmp.name) / "models" / "Qwen3.8-27B-TQ3_4S" / "Qwen3.8-27B-TQ3_4S.gguf"
+        f.parent.mkdir(parents=True)
+        f.write_bytes(b"x")
+        self.write_settings(f"model: {f}\n")
+        c = cli.linux_command([], vram=24, native="/opt/tqserve", download=self.fake)
+        self.assertEqual(c[0], "/opt/tqserve")
+        self.assertEqual(c[c.index("--model") + 1], str(f))
+
+    def test_docker_inside_models_folder(self):
+        f = Path(self.tmp.name) / "models" / "Qwen3.8-27B-TQ3_4S" / "Qwen3.8-27B-TQ3_4S.gguf"
+        f.parent.mkdir(parents=True)
+        f.write_bytes(b"x")
+        self.write_settings(f"model: {f}\n")
+        c = cli.linux_command([], vram=24, download=self.fake)
+        self.assertEqual(c[c.index("--model") + 1], "/models/Qwen3.8-27B-TQ3_4S/Qwen3.8-27B-TQ3_4S.gguf")
+
+    def test_docker_models_folder_is_a_symbolic_link(self):
+        # the models folder points at another folder: the resolved path is what Docker mounts, so the file is inside it
+        real = Path(self.tmp.name) / "elsewhere" / "models"
+        (real / "drafters").mkdir(parents=True)
+        f = real / "Qwen3.8-27B-TQ3_4S.gguf"
+        f.write_bytes(b"x")
+        d = cli.models_dir()
+        d.parent.mkdir(parents=True, exist_ok=True)
+        d.symlink_to(real, target_is_directory=True)
+        self.write_settings(f"model: {f}\n")
+        c = cli.linux_command([], vram=24, download=self.fake)
+        self.assertEqual(c[c.index("--model") + 1], "/models/Qwen3.8-27B-TQ3_4S.gguf")
+        self.assertIn(f"{d}:/models:ro", c)
+
+    def test_docker_outside_models_folder(self):
+        f = Path(self.tmp.name) / "Qwen3.8-27B-TQ3_4S.gguf"
+        f.write_bytes(b"x")
+        self.write_settings(f"model: {f}\n")
+        with self.assertRaises(SystemExit) as ctx:
+            cli.linux_command([], vram=24, download=self.fake)
+        self.assertIn("Docker sees only the files in", str(ctx.exception))
+        self.assertIn(f"move {f} there", str(ctx.exception))
+
+    def test_mac_model_and_drafter_from_settings(self):
+        self.write_settings("model: YTan2000/Qwen3.8-27B-TQ3_4S/Qwen3.8-27B-TQ3_4S.gguf\n"
+                            "drafter: YTan2000/Qwen3.8-27B-TQ/drafters/Qwen3.8-27B-DFlash2-TQ3.gguf\n")
+        a = cli.serve_args([], ram=48, download=self.fake, exists=lambda r, f: True)
+        self.assertEqual(self.asked, [("YTan2000/Qwen3.8-27B-TQ3_4S", "Qwen3.8-27B-TQ3_4S.gguf"),
+                                      ("YTan2000/Qwen3.8-27B-TQ", "drafters/Qwen3.8-27B-DFlash2-TQ3.gguf")])
+        self.assertEqual(a[a.index("--model") + 1], str(cli.models_dir() / "Qwen3.8-27B-TQ3_4S.gguf"))
+        self.assertEqual(a[a.index("-md") + 1], str(cli.models_dir() / "drafters/Qwen3.8-27B-DFlash2-TQ3.gguf"))
+
+    def test_model_flag_wins_over_settings(self):
+        self.write_settings("model: YTan2000/Qwen3.8-27B-TQ3_4S/Qwen3.8-27B-TQ3_4S.gguf\n")
+        a = cli.serve_args(["--model", "/my-model.gguf"], ram=48, download=self.fake, exists=lambda r, f: True)
+        self.assertEqual(a[a.index("--model") + 1], "/my-model.gguf")
+        self.assertEqual(self.asked, [])
+
+    def test_context_from_settings(self):
+        self.write_settings("context: 32768\n")
+        a = cli.serve_args([], ram=48, download=self.fake, exists=lambda r, f: True)
+        self.assertEqual(a[a.index("--context") + 1], "32768")
+        c = cli.linux_command([], vram=24, download=self.fake)
+        self.assertEqual(c[c.index("--context") + 1], "32768")
+
+    def test_settings_command_prints_path_and_model(self):
+        self.write_settings("model: YTan2000/Qwen3.8-27B-TQ3_4S/Qwen3.8-27B-TQ3_4S.gguf\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(cli.main(["settings"]), 0)
+        text = buf.getvalue()
+        self.assertIn("settings.yaml", text)
+        self.assertIn("default model: Qwen3.8-27B-TQ3_4S.gguf", text)
+        self.assertIn("(from settings.yaml)", text)
+
+    def test_without_settings_file_everything_is_as_today(self):
+        a = cli.serve_args([], ram=48, download=self.fake, exists=lambda r, f: True)
+        self.assertEqual(self.asked, [(cli.TQ_REPO, cli.TQ_L_QSA), (cli.MLX_REPO, cli.DRAFTER)])
+        self.assertEqual(a[a.index("--context") + 1], "65536")
+        c = cli.linux_command([], vram=24, download=self.fake)
+        self.assertEqual(c[c.index("--context") + 1], "65536")
+        self.assertIn("-md", c)
+
 
 if __name__ == "__main__":
     unittest.main()

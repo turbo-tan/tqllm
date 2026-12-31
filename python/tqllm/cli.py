@@ -8,6 +8,7 @@
     (with the drafter found beside each) and the default; the pick is remembered as the next default.
 tqllm pull [--qsa | --flash-next]       download them only
 tqllm models                             list the downloaded models (the same list the picker shows)
+tqllm settings                           show the settings file path and the default model
 tqllm claude | codex | opencode [--port N] [--native PATH] [args]
                                          start a coding agent pointed at the server; starts the server first when none
                                          answers on the port (it keeps running: tqllm stop); in a terminal it
@@ -28,6 +29,8 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+
+from . import settings
 
 MLX_REPO, TQ_REPO = "YTan2000/Qwen3.8-27B-MLX-tqLLM", "YTan2000/Qwen3.8-27B-TQ"
 DRAFTER = "Qwen3.8-27B-DFlash2-MLX-4bit.gguf"
@@ -289,6 +292,12 @@ def tqserve_main():
     os.execv(str(exe), [str(exe)] + sys.argv[1:])
 
 
+def chosen():
+    """[(key, (repo, file))] of the model files that settings.yaml names, the model first; empty without a model."""
+    s = settings.read()
+    return [(k, settings.pair(s[k])) for k in ("model", "drafter", "draft_vocab") if k in s]
+
+
 def linux_plan(vram, flash_next=False):
     """((repo, file) pairs, tqserve arguments with paths relative to the models folder) for a Linux / NVIDIA serve."""
     if flash_next:
@@ -296,6 +305,10 @@ def linux_plan(vram, flash_next=False):
         return files, ["--model", "flashnext-tqllm.tqfn", "--tokenizer", "flashnext-tokenizer.gguf"]
     model = (TQ34S_REPO, TQ34S) if vram >= LARGE_CARD_GB or not vram else (TQ_REPO, TQ_S)
     files = [model, (TQ_REPO, TQ_DRAFTER), (TQ_REPO, TQ_VOCAB)]
+    own = chosen()
+    if own:
+        flag = {"model": "--model", "drafter": "-md", "draft_vocab": "--draft-vocab"}
+        return [f for _, f in own], [a for k, f in own for a in (flag[k], f[1])]
     return files, ["--model", model[1], "-md", TQ_DRAFTER, "--draft-vocab", TQ_VOCAB]
 
 
@@ -305,18 +318,29 @@ def linux_command(args, vram=None, native=None, download=None):
     download = download or fetch
     flash_next = "--flash-next" in args
     out = [a for a in args if a != "--flash-next"]
-    files, model_args = linux_plan(vram_gb() if vram is None else vram, flash_next)
-    if has_option(out, "--model", "-m"):
+    if has_option(out, "--model", "-m"):  # the option wins: settings.yaml is not read at all
         files, model_args = [], []
+    else:
+        files, model_args = linux_plan(vram_gb() if vram is None else vram, flash_next)
     download(files)
     port = option(out, "--port", str(PORT))
     if not has_option(out, "--context", "-c"):
-        out += ["--context", "32768" if flash_next else "65536"]
+        out += ["--context", "32768" if flash_next else str(settings.read().get("context", 65536))]
     d = models_dir()
     if native:
         rel = [str(d / a) if i % 2 and not a.startswith("-") else a for i, a in enumerate(model_args)]
         return [native] + rel + out
-    rel = ["/models/" + a if i % 2 and not a.startswith("-") else a for i, a in enumerate(model_args)]
+    rel = []
+    for i, a in enumerate(model_args):
+        if i % 2 and not a.startswith("-"):
+            if Path(a).is_absolute():
+                try:
+                    a = str(Path(a).relative_to(d.resolve()))  # the models folder may be a symbolic link
+                except ValueError:
+                    raise SystemExit(f"tqllm: Docker sees only the files in {d}: move {a} there.")
+            rel.append("/models/" + a)
+        else:
+            rel.append(a)
     pre = str(d) + os.sep  # a model picked from the cache: its host path as the container sees it
     out = ["/models/" + a[len(pre):] if a.startswith(pre) else a for a in out]
     if not has_option(out, "--host"):
@@ -329,7 +353,7 @@ def linux_command(args, vram=None, native=None, download=None):
 
 def fetch(files):
     d = models_dir()
-    missing = [(r, f) for r, f in files if not (d / f).exists()]
+    missing = [(r, f) for r, f in files if r and not (d / f).exists()]
     if not missing:
         return
     try:
@@ -356,16 +380,19 @@ def serve_args(args, ram=None, download=fetch, exists=remote_exists):
         given = option(out, "--model") or option(out, "-m") or ""
         # the drafter is for Qwen3.8-27B GGUFs only; with another model tqserve ends
         need = [(MLX_REPO, DRAFTER)] if given.endswith(".gguf") and draft_base(DRAFTER).lower() in Path(given).name.lower() else []
+        drafter = DRAFTER
     else:
-        need = plan("--qsa" in args, ram, exists)
+        own = [] if "--qsa" in args else chosen()
+        need = [f for k, f in own if k != "draft_vocab"] or plan("--qsa" in args, ram, exists)
+        drafter = next((f[1] for k, f in own if k == "drafter"), None) if own else DRAFTER
     if has_option(out, "-md", "--model-draft"):
-        need = [x for x in need if x[1] != DRAFTER]
+        need = [x for x in need if x[1] != drafter]
     download(need)
     d = models_dir()
     for repo, f in need:
-        out = (["-md", str(d / f)] if f == DRAFTER else ["--model", str(d / f)]) + out
+        out = (["-md", str(d / f)] if f == drafter else ["--model", str(d / f)]) + out
     if not has_option(out, "--context", "-c"):
-        out += ["--context", "65536"]
+        out += ["--context", str(settings.read().get("context", 65536))]
     return out
 
 
@@ -445,6 +472,9 @@ def remember(choice):
 
 def default_name(mac, vram=None):
     """The file a plain serve would use, from local files only (no network): what the picker's last line offers."""
+    own = chosen()
+    if own:
+        return Path(own[0][1][1]).name
     if mac:
         cands = model_candidates()
         return next((f for _, f in cands if (models_dir() / f).exists()), cands[0][1])
@@ -772,6 +802,11 @@ def main(argv=None):
         return doctor()
     if cmd == "models":
         return list_models(mac)
+    if cmd == "settings":
+        p = settings.create()
+        print(p)
+        print(f"default model: {default_name(mac)}" + (" (from settings.yaml)" if chosen() else " (chosen for this computer)"))
+        return 0
     if cmd == "serve":
         native = None if mac else option(rest, "--native")
         args = without(rest, "--native")
@@ -796,7 +831,7 @@ def main(argv=None):
         model = tqllm_model(port, cmd)
         context = server_context(port) if cmd == "claude" else None
         os.execve(exe, [exe] + agent_args(cmd, args, model, port, context), agent_env(cmd, port, model=model))
-    raise SystemExit(f"unknown command {cmd!r}: tqllm serve | pull | models | stop | doctor | " + " | ".join(AGENTS))
+    raise SystemExit(f"unknown command {cmd!r}: tqllm serve | pull | models | settings | stop | doctor | " + " | ".join(AGENTS))
 
 
 if __name__ == "__main__":

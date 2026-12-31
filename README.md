@@ -72,6 +72,10 @@ tqllm                                            # starts the server; the first 
 tqllm models                                     # the downloaded models; tqllm asks which one to serve
 ```
 
+`tqllm settings` makes a file `settings.yaml` and prints where it is. Name another default model there (from Hugging
+Face or a file of yours), its drafter, and the context. Options on the command line come first, then this file, then the
+choice for your computer.
+
 More: [Mac guide](docs/guides/mac.md)
 
 </details>

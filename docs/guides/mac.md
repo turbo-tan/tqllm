@@ -47,6 +47,10 @@ download, and serves the one you pick with its drafter. The pick is remembered (
 preselected next time; Enter takes it. `tqllm models` prints the list. Scripts and pipes (no terminal), `--model`,
 `--qsa`, and a server already running on the port skip the question and behave as before.
 
+`tqllm settings` makes a file `settings.yaml` and prints where it is. Name another default model there (from Hugging
+Face or a file of yours), its drafter, and the context. Options on the command line come first, then this file, then the
+choice for your computer.
+
 ## What you need
 
 - macOS on Apple Silicon, Xcode command line tools, CMake 3.25 or newer.
