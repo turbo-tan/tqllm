@@ -332,14 +332,11 @@ def fetch(files):
     missing = [(r, f) for r, f in files if not (d / f).exists()]
     if not missing:
         return
-    try:
-        from huggingface_hub import hf_hub_download
-    except ImportError:
-        raise SystemExit('huggingface_hub is missing: pip install "huggingface_hub>=0.24"')
+    from .download import download
     d.mkdir(parents=True, exist_ok=True)
     for repo, f in missing:
         print(f"downloading {repo}/{f} -> {d} (first run only)", flush=True)
-        hf_hub_download(repo, f, local_dir=d)
+        download(repo, f, d)
 
 
 def serve_args(args, ram=None, download=fetch, exists=remote_exists):
