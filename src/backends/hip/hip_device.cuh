@@ -181,40 +181,114 @@ __device__ __forceinline__ float dot16_h2_scalar(const f16x2 (&wh)[8], const __h
     return dot;
 }
 
-// Dispatch column tiles of up to 16 columns (up to 65535 tiles per grid.y launch) + 1..15 tail tile.
-template <bool F32, class LaunchN>
-inline void dispatch_matvec_tiles(int n, int k, int ldy, const __half * x, void * y,
-                                  const char * tag, LaunchN && launch_n) {
-    auto run_tile = [&](int col_n, unsigned gy, const __half * xt, void * yt) {
+__device__ __forceinline__ float bf16_u16_to_f32(uint16_t raw) {
+    return __uint_as_float(uint32_t(raw) << 16);
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_u16(float v) {
+    return __bfloat16_as_ushort(__float2bfloat16_rn(v));
+}
+
+__device__ __forceinline__ uint16_t f32_to_f16_u16(float v) {
+    return __half_as_ushort(__float2half_rn(v));
+}
+
+__device__ __forceinline__ float4 load_bf16_4(const __nv_bfloat16 * ptr) {
+    const uint2 p = *reinterpret_cast<const uint2 *>(ptr);
+    return make_float4(bf16_u16_to_f32(uint16_t(p.x & 0xFFFFu)),
+                       bf16_u16_to_f32(uint16_t(p.x >> 16)),
+                       bf16_u16_to_f32(uint16_t(p.y & 0xFFFFu)),
+                       bf16_u16_to_f32(uint16_t(p.y >> 16)));
+}
+
+__device__ __forceinline__ void store_bf16_4(__nv_bfloat16 * ptr, float a0, float a1, float a2, float a3) {
+    const uint32_t w0 = uint32_t(f32_to_bf16_u16(a0)) | (uint32_t(f32_to_bf16_u16(a1)) << 16);
+    const uint32_t w1 = uint32_t(f32_to_bf16_u16(a2)) | (uint32_t(f32_to_bf16_u16(a3)) << 16);
+    *reinterpret_cast<uint2 *>(ptr) = make_uint2(w0, w1);
+}
+
+__device__ __forceinline__ void load_bf16_8(const __nv_bfloat16 * ptr, float out[8]) {
+    const uint4 v = *reinterpret_cast<const uint4 *>(ptr);
+    out[0] = bf16_u16_to_f32(uint16_t(v.x & 0xFFFFu));
+    out[1] = bf16_u16_to_f32(uint16_t(v.x >> 16));
+    out[2] = bf16_u16_to_f32(uint16_t(v.y & 0xFFFFu));
+    out[3] = bf16_u16_to_f32(uint16_t(v.y >> 16));
+    out[4] = bf16_u16_to_f32(uint16_t(v.z & 0xFFFFu));
+    out[5] = bf16_u16_to_f32(uint16_t(v.z >> 16));
+    out[6] = bf16_u16_to_f32(uint16_t(v.w & 0xFFFFu));
+    out[7] = bf16_u16_to_f32(uint16_t(v.w >> 16));
+}
+
+__device__ __forceinline__ uint4 pack_bf16_8(const float v[8]) {
+    return make_uint4(uint32_t(f32_to_bf16_u16(v[0])) | (uint32_t(f32_to_bf16_u16(v[1])) << 16),
+                      uint32_t(f32_to_bf16_u16(v[2])) | (uint32_t(f32_to_bf16_u16(v[3])) << 16),
+                      uint32_t(f32_to_bf16_u16(v[4])) | (uint32_t(f32_to_bf16_u16(v[5])) << 16),
+                      uint32_t(f32_to_bf16_u16(v[6])) | (uint32_t(f32_to_bf16_u16(v[7])) << 16));
+}
+
+__device__ __forceinline__ float4 load_f16_4(const __half * ptr) {
+    const uint2 p = *reinterpret_cast<const uint2 *>(ptr);
+    return make_float4(__half2float(__ushort_as_half(uint16_t(p.x & 0xFFFFu))),
+                       __half2float(__ushort_as_half(uint16_t(p.x >> 16))),
+                       __half2float(__ushort_as_half(uint16_t(p.y & 0xFFFFu))),
+                       __half2float(__ushort_as_half(uint16_t(p.y >> 16))));
+}
+
+__device__ __forceinline__ void store_f16_4(__half * ptr, float a0, float a1, float a2, float a3) {
+    const uint32_t w0 = uint32_t(f32_to_f16_u16(a0)) | (uint32_t(f32_to_f16_u16(a1)) << 16);
+    const uint32_t w1 = uint32_t(f32_to_f16_u16(a2)) | (uint32_t(f32_to_f16_u16(a3)) << 16);
+    *reinterpret_cast<uint2 *>(ptr) = make_uint2(w0, w1);
+}
+
+__device__ __forceinline__ void amax_merge(float & best_v, int & best_i, float cand_v, int cand_i) {
+    if (cand_v > best_v || (cand_v == best_v && cand_i < best_i)) {
+        best_v = cand_v;
+        best_i = cand_i;
+    }
+}
+
+// Generic 16-column tiled dispatcher (up to 65535 tiles per grid.y launch + 1..15 tail tile).
+template <class LaunchTile>
+inline void dispatch_col_tiles(int ncols, const char * tag, LaunchTile && launch_tile) {
+    auto run_tile = [&](int col_n, int col0, unsigned gy) {
         switch (col_n) {
-            case 1:  launch_n.template operator()<1>(xt, yt, gy); return;
-            case 2:  launch_n.template operator()<2>(xt, yt, gy); return;
-            case 3:  launch_n.template operator()<3>(xt, yt, gy); return;
-            case 4:  launch_n.template operator()<4>(xt, yt, gy); return;
-            case 5:  launch_n.template operator()<5>(xt, yt, gy); return;
-            case 6:  launch_n.template operator()<6>(xt, yt, gy); return;
-            case 7:  launch_n.template operator()<7>(xt, yt, gy); return;
-            case 8:  launch_n.template operator()<8>(xt, yt, gy); return;
-            case 9:  launch_n.template operator()<9>(xt, yt, gy); return;
-            case 10: launch_n.template operator()<10>(xt, yt, gy); return;
-            case 11: launch_n.template operator()<11>(xt, yt, gy); return;
-            case 12: launch_n.template operator()<12>(xt, yt, gy); return;
-            case 13: launch_n.template operator()<13>(xt, yt, gy); return;
-            case 14: launch_n.template operator()<14>(xt, yt, gy); return;
-            case 15: launch_n.template operator()<15>(xt, yt, gy); return;
-            case 16: launch_n.template operator()<16>(xt, yt, gy); return;
+            case 1:  launch_tile.template operator()<1>(col0, gy); return;
+            case 2:  launch_tile.template operator()<2>(col0, gy); return;
+            case 3:  launch_tile.template operator()<3>(col0, gy); return;
+            case 4:  launch_tile.template operator()<4>(col0, gy); return;
+            case 5:  launch_tile.template operator()<5>(col0, gy); return;
+            case 6:  launch_tile.template operator()<6>(col0, gy); return;
+            case 7:  launch_tile.template operator()<7>(col0, gy); return;
+            case 8:  launch_tile.template operator()<8>(col0, gy); return;
+            case 9:  launch_tile.template operator()<9>(col0, gy); return;
+            case 10: launch_tile.template operator()<10>(col0, gy); return;
+            case 11: launch_tile.template operator()<11>(col0, gy); return;
+            case 12: launch_tile.template operator()<12>(col0, gy); return;
+            case 13: launch_tile.template operator()<13>(col0, gy); return;
+            case 14: launch_tile.template operator()<14>(col0, gy); return;
+            case 15: launch_tile.template operator()<15>(col0, gy); return;
+            case 16: launch_tile.template operator()<16>(col0, gy); return;
             default: throw std::invalid_argument(std::string(tag) + ": invalid column tile");
         }
     };
     int c0 = 0;
-    while (n - c0 >= 16) {
-        const int tiles = std::min((n - c0) / 16, 65535);
-        run_tile(16, unsigned(tiles), x + size_t(c0) * size_t(k), out_col<F32>(y, c0, ldy));
+    while (ncols - c0 >= 16) {
+        const int tiles = std::min((ncols - c0) / 16, 65535);
+        run_tile(16, c0, unsigned(tiles));
         c0 += tiles * 16;
     }
-    if (c0 < n) {
-        run_tile(n - c0, 1u, x + size_t(c0) * size_t(k), out_col<F32>(y, c0, ldy));
+    if (c0 < ncols) {
+        run_tile(ncols - c0, c0, 1u);
     }
+}
+
+// Dispatch column tiles of up to 16 columns (up to 65535 tiles per grid.y launch) + 1..15 tail tile.
+template <bool F32, class LaunchN>
+inline void dispatch_matvec_tiles(int n, int k, int ldy, const __half * x, void * y,
+                                  const char * tag, LaunchN && launch_n) {
+    dispatch_col_tiles(n, tag, [&]<int N>(int c0, unsigned gy) {
+        launch_n.template operator()<N>(x + size_t(c0) * size_t(k), out_col<F32>(y, c0, ldy), gy);
+    });
 }
 
 // Avoid an RDNA4 (gfx1201, 4 SEs) hardware dispatch cliff when ceil(grid.x / 4) is a non-zero

@@ -69,6 +69,13 @@ static __host__ __device__ __forceinline__ __nv_bfloat162 __floats2bfloat162_rn(
     return __nv_bfloat162(__float2bfloat16_rn(a), __float2bfloat16_rn(b));
 }
 #else
+static inline float bf16_bits_to_f32(unsigned short bits) noexcept {
+    const uint32_t u = uint32_t(bits) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
 struct __attribute__((aligned(2))) __hip_bfloat16 {
   protected:
     unsigned short __x;
@@ -76,6 +83,7 @@ struct __attribute__((aligned(2))) __hip_bfloat16 {
   public:
     __hip_bfloat16() = default;
     __hip_bfloat16(double) = delete;  // avoid silent float double-rounding on host
+    explicit operator float() const noexcept { return bf16_bits_to_f32(__x); }
 };
 
 static_assert(sizeof(__hip_bfloat16) == 2 && alignof(__hip_bfloat16) == 2 &&
@@ -92,10 +100,7 @@ static inline __nv_bfloat16 __ushort_as_bfloat16(unsigned short u) noexcept {
 }
 
 static inline float __bfloat162float(__nv_bfloat16 v) noexcept {
-    const uint32_t u = uint32_t(__bfloat16_as_ushort(v)) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
+    return bf16_bits_to_f32(__bfloat16_as_ushort(v));
 }
 
 static inline __nv_bfloat16 __float2bfloat16_rn(float f) noexcept {

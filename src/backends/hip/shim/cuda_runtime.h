@@ -11,7 +11,9 @@
 #include <hip/hip_runtime_api.h>
 #endif
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -37,6 +39,13 @@ using cudaMemPool_t = hipMemPool_t;
 using cudaDeviceProp = hipDeviceProp_t;
 using cudaPointerAttributes = hipPointerAttribute_t;
 using cudaStreamCaptureStatus = hipStreamCaptureStatus;
+using cudaStreamCaptureMode = hipStreamCaptureMode;
+
+struct cudaGraphExecUpdateResultInfo {
+    hipGraphExecUpdateResult result = hipGraphExecUpdateSuccess;
+    hipGraphNode_t errorNode = nullptr;
+    hipGraphNode_t errorFromNode = nullptr;
+};
 
 // Status & error codes
 #define cudaSuccess hipSuccess
@@ -50,6 +59,7 @@ using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 #define cudaErrorStreamCaptureInvalidated hipErrorStreamCaptureInvalidated
 #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
 #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
+#define cudaErrorGraphExecUpdateFailure hipErrorGraphExecUpdateFailure
 
 // Flags, enums, and device attributes
 #define cudaStreamNonBlocking hipStreamNonBlocking
@@ -67,7 +77,12 @@ using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 #define cudaHostAllocPortable hipHostMallocPortable
 #define cudaHostAllocMapped hipHostMallocMapped
 #define cudaHostRegisterPortable hipHostRegisterPortable
+#define cudaHostRegisterMapped hipHostRegisterMapped
+#define cudaHostRegisterReadOnly hipHostRegisterReadOnly
 #define cudaMemoryTypeHost hipMemoryTypeHost
+#define cudaMemoryTypeDevice hipMemoryTypeDevice
+#define cudaMemoryTypeManaged hipMemoryTypeManaged
+#define cudaGraphExecUpdateSuccess hipGraphExecUpdateSuccess
 #define cudaMemcpyHostToHost hipMemcpyHostToHost
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
@@ -76,8 +91,11 @@ using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 #define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
 #define cudaDevAttrMemoryPoolsSupported hipDeviceAttributeMemoryPoolsSupported
 #define cudaDevAttrPageableMemoryAccessUsesHostPageTables hipDeviceAttributePageableMemoryAccessUsesHostPageTables
+#define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
+#define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
 #define cudaMemPoolAttrReservedMemCurrent hipMemPoolAttrReservedMemCurrent
 #define cudaMemPoolAttrUsedMemCurrent hipMemPoolAttrUsedMemCurrent
+#define cudaMemPoolAttrReleaseThreshold hipMemPoolAttrReleaseThreshold
 
 namespace tqllm_hip_shim {
 
@@ -322,12 +340,305 @@ struct ScopedStreamDevice {
     ScopedStreamDevice & operator=(const ScopedStreamDevice &) = delete;
 };
 
+// Monotonic per-thread generation ID (immune to OS TID / pthread_t reuse after a worker thread exits).
+TQLLM_HIP_SHIM_API inline uint64_t current_thread_epoch() noexcept {
+    static std::atomic<uint64_t> next_epoch{1};
+    thread_local const uint64_t epoch = next_epoch.fetch_add(1, std::memory_order_relaxed);
+    return epoch;
+}
+
+// Tracks the thread epoch that instantiated each live cudaGraphExec_t.
+// Heap-allocated singleton avoids static-destruction-order hazards when global graph caches tear down at exit.
+struct GraphExecTable {
+    std::mutex mu;
+    std::vector<std::pair<cudaGraphExec_t, uint64_t>> entries;
+
+    bool record(cudaGraphExec_t exec) noexcept {
+        const uint64_t epoch = current_thread_epoch();
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto & kv : entries) {
+            if (kv.first == exec) {
+                kv.second = epoch;
+                return true;
+            }
+        }
+        try {
+            entries.emplace_back(exec, epoch);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void erase(cudaGraphExec_t exec) noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].first == exec) {
+                entries[i] = entries.back();
+                entries.pop_back();
+                return;
+            }
+        }
+    }
+
+    bool same_thread_or_unknown(cudaGraphExec_t exec) noexcept {
+        const uint64_t epoch = current_thread_epoch();
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto & kv : entries) {
+            if (kv.first == exec) return kv.second == epoch;
+        }
+        return true;
+    }
+};
+
+TQLLM_HIP_SHIM_API inline GraphExecTable & graph_exec_table() noexcept {
+    static auto * tbl = new GraphExecTable();
+    return *tbl;
+}
+
+// ROCm 7.1.1 has two graph-stream issues when replaying graphs with parallel branches across worker threads:
+//  1) hipGraphLaunch(exec, hipStreamPerThread) caches the calling thread's raw thread_local hip::Stream*
+//     inside exec->parallel_streams_, causing a UAF (SIGSEGV / std::bad_variant_access) on replay after that
+//     worker thread exits (e.g. HTTP worker threads in tqserve).
+//  2) UpdateStreams appends to exec->streams_ without clearing, so launching the same exec on a different
+//     stream leaves parallel branches bound to the first launch stream.
+// Relaying non-capturing PTDS launches through one process-lifetime non-blocking stream per device keeps every
+// exec on one stable, never-destroyed stream across all worker threads. Each launch uses an owned (ev_in, ev_out)
+// fence pair recycled strictly after hipEventQuery(ev_out) == hipSuccess (ev_out is recorded only on the
+// persistent relay stream, never on PTDS, avoiding both hipEventQuery UAF on exited PTDS streams and HIP UB
+// from re-recording an in-flight event).
+struct DeviceGraphRelay {
+    struct Fence {
+        hipEvent_t ev_in = nullptr;
+        hipEvent_t ev_out = nullptr;
+    };
+
+    int dev = -1;
+    hipStream_t stream = nullptr;
+    std::mutex submit_mu;  // serializes WaitEvent(stream, ev_in) -> GraphLaunch -> EventRecord(ev_out, stream)
+    std::mutex fence_mu;   // protects free_fences and in_flight only; never held across HIP calls
+    std::vector<Fence> free_fences;
+    std::vector<Fence> in_flight;
+
+    static void destroy_fence(const Fence & f) noexcept {
+        ScopedRelaxedCapture relaxed;
+        if (f.ev_out) (void) hipEventDestroy(f.ev_out);
+        if (f.ev_in) (void) hipEventDestroy(f.ev_in);
+    }
+
+    bool acquire_fence(Fence & out, hipError_t & out_err) noexcept {
+        out_err = hipSuccess;
+        size_t to_check = 0;
+        {
+            std::lock_guard<std::mutex> lk(fence_mu);
+            if (!free_fences.empty()) {
+                out = free_fences.back();
+                free_fences.pop_back();
+                return true;
+            }
+            to_check = in_flight.size();
+        }
+        auto restore_or_destroy = [&](const Fence & item) noexcept {
+            bool failed = false;
+            {
+                std::lock_guard<std::mutex> lk(fence_mu);
+                try {
+                    in_flight.insert(in_flight.begin(), item);
+                } catch (...) {
+                    failed = true;
+                }
+            }
+            if (failed) destroy_fence(item);
+        };
+        ScopedRelaxedCapture relaxed;
+        const hipError_t prior = hipPeekAtLastError();
+        std::vector<Fence> busy;
+        bool found = false;
+        for (size_t i = 0; i < to_check; ++i) {
+            Fence f{};
+            {
+                std::lock_guard<std::mutex> lk(fence_mu);
+                if (in_flight.empty()) break;
+                f = in_flight.front();
+                in_flight.erase(in_flight.begin());
+            }
+            const hipError_t q = hipEventQuery(f.ev_out);
+            if (q == hipSuccess) {
+                out = f;
+                found = true;
+                break;
+            }
+            if (q == hipErrorNotReady) {
+                if (prior == hipSuccess && hipPeekAtLastError() == hipErrorNotReady) (void) hipGetLastError();
+                try {
+                    busy.push_back(f);
+                } catch (...) {
+                    release_in_flight(f);
+                }
+                continue;
+            }
+            restore_or_destroy(f);
+            for (auto it = busy.rbegin(); it != busy.rend(); ++it) restore_or_destroy(*it);
+            out_err = q;
+            return false;
+        }
+        for (auto it = busy.rbegin(); it != busy.rend(); ++it) restore_or_destroy(*it);
+        if (found) return true;
+
+        Fence fresh{};
+        hipError_t e = hipEventCreateWithFlags(&fresh.ev_in, hipEventDisableTiming);
+        if (e == hipSuccess) e = hipEventCreateWithFlags(&fresh.ev_out, hipEventDisableTiming);
+        if (e != hipSuccess) {
+            destroy_fence(fresh);
+            out_err = e;
+            return false;
+        }
+        out = fresh;
+        return true;
+    }
+
+    void release_free(const Fence & f) noexcept {
+        bool overflow = false;
+        {
+            std::lock_guard<std::mutex> lk(fence_mu);
+            try {
+                free_fences.push_back(f);
+            } catch (...) {
+                overflow = true;
+            }
+        }
+        if (overflow) destroy_fence(f);
+    }
+
+    void release_in_flight(const Fence & f) noexcept {
+        bool overflow = false;
+        {
+            std::lock_guard<std::mutex> lk(fence_mu);
+            try {
+                in_flight.push_back(f);
+            } catch (...) {
+                overflow = true;
+            }
+        }
+        if (overflow) destroy_fence(f);
+    }
+};
+
+struct GraphRelayRegistry {
+    std::mutex mu;
+    std::vector<DeviceGraphRelay *> by_dev;
+
+    DeviceGraphRelay * get(int dev, hipError_t & out_err) noexcept {
+        out_err = hipSuccess;
+        if (dev < 0) {
+            out_err = hipErrorInvalidDevice;
+            return nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (size_t(dev) < by_dev.size() && by_dev[size_t(dev)]) return by_dev[size_t(dev)];
+        }
+
+        DeviceGraphRelay * r = nullptr;
+        try {
+            r = new DeviceGraphRelay();
+        } catch (...) {
+            out_err = hipErrorMemoryAllocation;
+            return nullptr;
+        }
+        r->dev = dev;
+        {
+            ScopedRelaxedCapture relaxed;
+            const hipError_t e = hipStreamCreateWithFlags(&r->stream, hipStreamNonBlocking);
+            if (e != hipSuccess) {
+                delete r;
+                out_err = e;
+                return nullptr;
+            }
+        }
+
+        DeviceGraphRelay * winner = nullptr;
+        bool failed_insert = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (size_t(dev) < by_dev.size() && by_dev[size_t(dev)]) {
+                winner = by_dev[size_t(dev)];
+            } else {
+                try {
+                    if (size_t(dev) >= by_dev.size()) by_dev.resize(size_t(dev) + 1u, nullptr);
+                    by_dev[size_t(dev)] = r;
+                    winner = r;
+                } catch (...) {
+                    failed_insert = true;
+                }
+            }
+        }
+        if (winner == r) return r;
+        {
+            ScopedRelaxedCapture relaxed;
+            (void) hipStreamDestroy(r->stream);
+        }
+        delete r;
+        if (failed_insert) {
+            out_err = hipErrorMemoryAllocation;
+            return nullptr;
+        }
+        return winner;
+    }
+};
+
+TQLLM_HIP_SHIM_API inline GraphRelayRegistry * graph_relay_registry() noexcept {
+    try {
+        static auto * reg = new GraphRelayRegistry();
+        return reg;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 }  // namespace tqllm_hip_shim
 
 // Signature-adapted wrappers (CUDA 12.x -> ROCm/HIP 7.x)
 inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t * out, cudaGraph_t graph, unsigned long long flags = 0) {
-    (void) flags;
-    return hipGraphInstantiate(out, graph, nullptr, nullptr, 0);
+    const hipError_t e = flags ? hipGraphInstantiateWithFlags(out, graph, flags)
+                               : hipGraphInstantiate(out, graph, nullptr, nullptr, 0);
+    if (e == hipSuccess && out && *out) {
+        if (!tqllm_hip_shim::graph_exec_table().record(*out)) {
+            (void) hipGraphExecDestroy(*out);
+            *out = nullptr;
+            return hipErrorMemoryAllocation;
+        }
+    }
+    return e;
+}
+inline cudaError_t cudaGraphExecDestroy(cudaGraphExec_t exec) {
+    if (exec) tqllm_hip_shim::graph_exec_table().erase(exec);
+    return hipGraphExecDestroy(exec);
+}
+inline cudaError_t cudaGraphExecUpdate(cudaGraphExec_t hGraphExec, cudaGraph_t hGraph,
+                                       cudaGraphExecUpdateResultInfo * resultInfo) {
+    // ROCm 7.1.1 hipGraphExecUpdate can report hipSuccess when updating an exec instantiated on a
+    // different (or exited) thread, leaving stale per-thread stream state inside the exec that crashes
+    // on the next hipGraphLaunch_spt (SIGSEGV / std::bad_variant_access). Reject cross-thread updates
+    // so callers (e.g. DecodeGraphs::try_launch) destroy and re-instantiate once on the active thread.
+    if (hGraphExec && hGraph && !tqllm_hip_shim::graph_exec_table().same_thread_or_unknown(hGraphExec)) {
+        if (resultInfo) {
+            resultInfo->result = hipGraphExecUpdateErrorTopologyChanged;
+            resultInfo->errorNode = nullptr;
+            resultInfo->errorFromNode = nullptr;
+        }
+        return hipErrorGraphExecUpdateFailure;
+    }
+    hipGraphNode_t err_node = nullptr;
+    hipGraphExecUpdateResult res = hipGraphExecUpdateSuccess;
+    const hipError_t e = hipGraphExecUpdate(hGraphExec, hGraph, &err_node, &res);
+    if (resultInfo) {
+        resultInfo->result = res;
+        resultInfo->errorNode = err_node;
+        resultInfo->errorFromNode = nullptr;
+    }
+    if (e != hipSuccess) return e;
+    return (res == hipGraphExecUpdateSuccess) ? hipSuccess : hipErrorGraphExecUpdateFailure;
 }
 // hipEventRecordWithFlags is not remapped under HIP_API_PER_THREAD_DEFAULT_STREAM, so route null stream explicitly.
 inline cudaError_t cudaEventRecordWithFlags(cudaEvent_t ev, cudaStream_t s = nullptr, unsigned int flags = 0) {
@@ -473,6 +784,85 @@ inline cudaError_t cudaMemcpyPeerAsync(void * dst, int dst_dev, const void * src
     return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, s);
 }
 
+inline cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t s) {
+    const cudaStream_t ns = tqllm_hip_shim::normalize_stream(s);
+    if (!exec || ns != hipStreamPerThread) return hipGraphLaunch(exec, ns);
+
+    hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+    if (const hipError_t e = hipStreamIsCapturing(ns, &cs); e != hipSuccess) return e;
+    if (cs != hipStreamCaptureStatusNone) return hipGraphLaunch(exec, ns);
+
+    int dev = -1;
+    if (const hipError_t e = hipGetDevice(&dev); e != hipSuccess) return e;
+    if (dev < 0) return hipErrorInvalidDevice;
+
+    auto * reg = tqllm_hip_shim::graph_relay_registry();
+    if (!reg) return hipErrorMemoryAllocation;
+    hipError_t err = hipSuccess;
+    auto * r = reg->get(dev, err);
+    if (!r) return err;
+
+    tqllm_hip_shim::DeviceGraphRelay::Fence f{};
+    if (!r->acquire_fence(f, err)) return err;
+
+    if (const hipError_t e = hipEventRecord(f.ev_in, ns); e != hipSuccess) {
+        r->release_free(f);
+        return e;
+    }
+
+    hipError_t wait_in_err = hipSuccess;
+    hipError_t launch_err = hipSuccess;
+    hipError_t rec_out_err = hipSuccess;
+    {
+        std::lock_guard<std::mutex> lk(r->submit_mu);
+        wait_in_err = hipStreamWaitEvent(r->stream, f.ev_in, 0);
+        if (wait_in_err == hipSuccess) {
+            launch_err = hipGraphLaunch(exec, r->stream);
+            if (launch_err == hipSuccess) rec_out_err = hipEventRecord(f.ev_out, r->stream);
+        }
+    }
+
+    if (wait_in_err != hipSuccess) {
+        // f.ev_in was recorded on ns without a relay wait; HIP permits destroying pending events.
+        tqllm_hip_shim::DeviceGraphRelay::destroy_fence(f);
+        return wait_in_err;
+    }
+
+    if (launch_err != hipSuccess) {
+        // Drain the private relay stream before returning launch_err (avoid hipDeviceSynchronize here:
+        // ROCm 7.1.1's CHECK_SUPPORTED_DURING_CAPTURE invalidates unrelated captures even in Relaxed mode;
+        // callers with aux streams such as FullStepGraphRunner throw on launch failure and drain their own
+        // aux streams, while single-stream DecodeGraphs has no aux streams).
+        tqllm_hip_shim::ScopedRelaxedCapture relaxed;
+        const hipError_t se = hipStreamSynchronize(r->stream);
+        if (se == hipSuccess) {
+            r->release_free(f);
+            return launch_err;
+        }
+        tqllm_hip_shim::DeviceGraphRelay::destroy_fence(f);
+        return se;
+    }
+
+    if (rec_out_err == hipSuccess) {
+        const hipError_t wait_out_err = hipStreamWaitEvent(ns, f.ev_out, 0);
+        r->release_in_flight(f);
+        if (wait_out_err == hipSuccess) return hipSuccess;
+    }
+
+    // Outbound event record or wait failed after hipGraphLaunch already enqueued exec on r->stream:
+    // drain r->stream synchronously so exec completes before returning (avoiding async races or duplicate
+    // eager fallback execution). If sync succeeds, report success because exec completed in stream order.
+    tqllm_hip_shim::ScopedRelaxedCapture relaxed;
+    const hipError_t se = hipStreamSynchronize(r->stream);
+    if (rec_out_err != hipSuccess) {
+        if (se == hipSuccess) r->release_free(f);
+        else tqllm_hip_shim::DeviceGraphRelay::destroy_fence(f);
+    }
+    if (se != hipSuccess) return se;
+    (void) hipGetLastError();
+    return hipSuccess;
+}
+
 // 1:1 runtime API aliases (hipMalloc / hipHostMalloc provide C++ T** overloads and default flags = 0)
 #define cudaMalloc hipMalloc
 #define cudaFree hipFree
@@ -488,6 +878,7 @@ inline cudaError_t cudaMemcpyPeerAsync(void * dst, int dst_dev, const void * src
 #define cudaMemGetInfo hipMemGetInfo
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpy2DAsync hipMemcpy2DAsync
 #define cudaGetDevice hipGetDevice
 #define cudaSetDevice hipSetDevice
 #define cudaGetDeviceCount hipGetDeviceCount
@@ -500,7 +891,9 @@ inline cudaError_t cudaMemcpyPeerAsync(void * dst, int dst_dev, const void * src
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
 #define cudaDeviceGetDefaultMemPool hipDeviceGetDefaultMemPool
 #define cudaMemPoolGetAttribute hipMemPoolGetAttribute
+#define cudaMemPoolSetAttribute hipMemPoolSetAttribute
 #define cudaMemPoolTrimTo hipMemPoolTrimTo
+#define cudaThreadExchangeStreamCaptureMode hipThreadExchangeStreamCaptureMode
 #define cudaGetLastError hipGetLastError
 #define cudaPeekAtLastError hipPeekAtLastError
 #define cudaGetErrorString hipGetErrorString
@@ -519,9 +912,7 @@ inline cudaError_t cudaMemcpyPeerAsync(void * dst, int dst_dev, const void * src
 #define cudaEventSynchronize hipEventSynchronize
 #define cudaEventElapsedTime hipEventElapsedTime
 #define cudaGraphDestroy hipGraphDestroy
-#define cudaGraphExecDestroy hipGraphExecDestroy
 #define cudaGraphGetNodes hipGraphGetNodes
-#define cudaGraphLaunch hipGraphLaunch
 
 #if defined(__HIPCC__)
 #if defined(__HIP_DEVICE_COMPILE__)

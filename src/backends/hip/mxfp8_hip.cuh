@@ -114,6 +114,33 @@ __device__ __forceinline__ void e4m3_u32_to_f32x4(uint32_t u, float & f0, float 
 #endif
 }
 
+// Plain row-major MXFP8 block-32 quantize + store (8 consecutive wave32 lanes = 1 block of 32 elements).
+// Sanitizes non-finite inputs (NaN -> 0, +/-Inf -> +/-inf_clamp) so one overflow never poisons a block scale.
+__device__ __forceinline__ void mxfp8_quant_vec4_store(
+    float v0, float v1, float v2, float v3, int row, int kb, int cols, int lane8,
+    uint8_t * __restrict__ x8, uint8_t * __restrict__ sx, float inf_clamp = 65504.0f
+) {
+    auto san = [inf_clamp](float v) -> float {
+        if (isnan(v)) return 0.0f;
+        if (!isfinite(v)) return copysignf(inf_clamp, v);
+        return v;
+    };
+    v0 = san(v0);
+    v1 = san(v1);
+    v2 = san(v2);
+    v3 = san(v3);
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    amax = fmaxf(amax, shfl_xor(kWave32Mask, amax, 4));
+    amax = fmaxf(amax, shfl_xor(kWave32Mask, amax, 2));
+    amax = fmaxf(amax, shfl_xor(kWave32Mask, amax, 1));
+    uint8_t sc_u8 = 127u;
+    float inv = 1.0f;
+    mxfp8_ue8m0_from_amax(amax, sc_u8, inv);
+    const uint32_t pk = f32x4_to_e4m3x4(v0 * inv, v1 * inv, v2 * inv, v3 * inv);
+    reinterpret_cast<uint32_t *>(x8 + int64_t(row) * cols + int64_t(kb) * 32 + lane8 * 4)[0] = pk;
+    if (lane8 == 0) sx[int64_t(row) * (cols >> 5) + kb] = sc_u8;
+}
+
 // Internal hook invoked by q8_hip.hip's dense_requant_from_fp(dst_fmt == 1).
 void dense_requant_mxfp8_from_fp(bool src_bf16, const void * src_dev, uint8_t * dst_w, int rows, int k, cudaStream_t s);
 

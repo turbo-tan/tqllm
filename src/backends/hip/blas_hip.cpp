@@ -6,6 +6,8 @@
 #define __HIP_PLATFORM_AMD__ 1
 #endif
 
+#include "formats/weight/dequant.hpp"
+
 #include <cublas_v2.h>
 #include <hip/hip_version.h>
 
@@ -17,6 +19,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
@@ -24,6 +27,12 @@
 namespace tqllm_hip_blas {
 
 namespace {
+
+inline float load_f16_ptr(const void * p) noexcept {
+    uint16_t bits = 0u;
+    std::memcpy(&bits, p, sizeof(bits));
+    return tqllm::half_to_float(bits);
+}
 
 // Restores the caller's active HIP device on exit without clobbering pre-existing sticky errors.
 struct ScopedDevice {
@@ -263,7 +272,9 @@ struct LtState {
         const int min_lda = (transa == HIPBLAS_OP_N) ? m : k;
         const int min_ldb = (transb == HIPBLAS_OP_N) ? k : n;
         if (lda < min_lda || ldb < min_ldb || ldc < m) return false;
-        if (computeType != HIPBLAS_COMPUTE_32F) return false;
+        const bool f16_acc = (computeType == HIPBLAS_COMPUTE_16F && Atype == HIP_R_16F &&
+                              Btype == HIP_R_16F && Ctype == HIP_R_16F);
+        if (computeType != HIPBLAS_COMPUTE_32F && !f16_acc) return false;
         if (Atype != Btype || (Atype != HIP_R_16F && Atype != HIP_R_16BF)) return false;
         if (Ctype != Atype && Ctype != HIP_R_32F) return false;
         return true;
@@ -384,8 +395,17 @@ struct LtState {
 
         void * const exec_ws = (entry.ws_req > 0) ? ws : nullptr;
         const size_t exec_ws_bytes = (entry.ws_req > 0) ? ws_bytes : 0;
+        float alpha_f = 0.0f, beta_f = 0.0f;
+        const void * exec_alpha = alpha;
+        const void * exec_beta = beta;
+        if (computeType == HIPBLAS_COMPUTE_16F) {
+            alpha_f = load_f16_ptr(alpha);
+            beta_f = load_f16_ptr(beta);
+            exec_alpha = &alpha_f;
+            exec_beta = &beta_f;
+        }
         const hipblasStatus_t st = hipblasLtMatmul(
-            handle, entry.desc, alpha, A, entry.la, B, entry.lb, beta, C, entry.lc, C, entry.lc,
+            handle, entry.desc, exec_alpha, A, entry.la, B, entry.lb, exec_beta, C, entry.lc, C, entry.lc,
             &entry.algo, exec_ws, exec_ws_bytes, stream);
         if (st == HIPBLAS_STATUS_SUCCESS) {
             ++hits;

@@ -913,13 +913,19 @@ void test_raw_key_cache_and_indexer() {
         tqllm_cuda::QsaBatchScratch sc(nq, max_cells, ratio, top_k);
         verify_batch_vs_single(ix, dq, dqnorm, first_pos, nq, heads, dim, sc, "select_batch 4x128");
 
-        // Undersized scratch in select_batch_dpos must throw instead of reading past scored row
+        // FlashNext graph capture passes max_pos = context - 1 with tokens up to 16, so (max_pos + tokens) / ratio
+        // can exceed scratch.max_blocks; select_batch_dpos must clamp blocks to scratch.max_blocks (matching CUDA)
+        // without reading past the scored row.
         DevBuf<int> d_big_pos(1);
         d_big_pos.upload({200});
-        require(throws_any([&] {
-                    (void) ix.select_batch_dpos(dq.p, dqnorm.p, d_big_pos.p, sc.max_blocks * ratio + 8, 1, sc, nullptr);
-                }),
-                "select_batch_dpos must reject max_pos exceeding scratch.max_blocks");
+        const auto clamped = ix.select_batch_dpos(dq.p, dqnorm.p, d_big_pos.p, sc.max_blocks * ratio + 8, 1, sc, nullptr);
+        ck(cudaDeviceSynchronize(), "select_batch_dpos clamped");
+        const auto ref200 = ix.select(dq.p, dqnorm.p, 200, nullptr);
+        ck(cudaDeviceSynchronize(), "select ref200");
+        require(clamped.width == ref200.width &&
+                    download_vec(clamped.positions, size_t(clamped.width)) == download_vec(ref200.positions, size_t(ref200.width)) &&
+                    download_vec(clamped.valid, size_t(clamped.width)) == download_vec(ref200.valid, size_t(ref200.width)),
+                "select_batch_dpos clamped to scratch.max_blocks must match select()");
 
         // full() segmented radix sort path (top_k > 4096 -> need_cap > 1024 -> promotes lean -> full())
         const int big_cells = 4400, big_top_k = 4200, big_nq = 3, big_fp = big_cells - big_nq;

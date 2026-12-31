@@ -1,6 +1,6 @@
-// Native AMD RDNA4 (gfx12xx) wave32 FP8 WMMA implementation of tqllm_cuda::Fp8Gemm for packed MXFP8 dense prefill.
-// Reads packed row-major MXFP8 weights [rows, k + k/32] directly into LDS without unpacking w8 or allocating a
-// cuBLASLt/hipBLASLt workspace, and quantizes FP16 activations X [tok, k] into compact row-major E4M3 + UE8M0 buffers.
+// Native AMD RDNA4 (gfx12xx) wave32 FP8 WMMA implementation of tqllm_cuda::Fp8Gemm for MXFP8 prefill GEMMs.
+// Supports both direct packed MXFP8 weights [rows, k + k/32] (zero FP16 dequant) and FP16-quantized weights
+// cached in compact row-major E4M3 + plain UE8M0 buffers, outputting F32, FP16, or BF16 without cuBLASLt/hipBLASLt.
 // On RDNA3 (gfx11xx), Fp8Gemm::mxfp8_supported() returns false and callers fall back to dequant_h + hipBLASLt FP16.
 #include "dev_alloc.cuh"
 #include "fp8_gemm.cuh"
@@ -17,13 +17,12 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace tqllm_cuda {
 namespace {
 
 using tqllm_hip::e8m0_to_f32;
-using tqllm_hip::f32x4_to_e4m3x4;
-using tqllm_hip::mxfp8_ue8m0_from_amax;
 using tqllm_hip::wmma::F32Acc;
 using tqllm_hip::wmma::Fp8Frag;
 using tqllm_hip::wmma::mma_fp8;
@@ -36,15 +35,19 @@ void ck(cudaError_t e, const char * what) {
     throw std::runtime_error(std::string(what) + ": not supported on the HIP backend yet");
 }
 
-// Fail-closed capture guard: only an explicitly confirmed hipStreamCaptureStatusNone allows device alloc/free.
-void require_not_capturing(cudaStream_t s, const char * what) {
+// Fail-closed capture query: returns true if capturing or if the query fails.
+bool is_stream_capturing(cudaStream_t s, const char * what) {
     const hipStream_t hs = tqllm_hip_shim::normalize_stream(s);
     hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
     const hipError_t e = hipStreamIsCapturing(hs, &st);
     if (e != hipSuccess) {
         throw std::runtime_error(std::string("fp8 gemm: ") + what + " capture query failed: " + hipGetErrorString(e));
     }
-    if (st != hipStreamCaptureStatusNone) {
+    return st != hipStreamCaptureStatusNone;
+}
+
+void require_not_capturing(cudaStream_t s, const char * what) {
+    if (is_stream_capturing(s, what)) {
         throw std::runtime_error(std::string("fp8 gemm: ") + what + " forbidden during graph capture");
     }
 }
@@ -65,12 +68,64 @@ struct DevU8Guard {
     }
 };
 
-// Quantize row-major FP16 X [rows, cols] (stride ld_in, cols % 32 == 0) into row-major E4M3 + plain UE8M0 scales.
+void grow_u8_pair(uint8_t *& a, size_t & a_cap, size_t a_need, const char * a_tag,
+                  uint8_t *& b, size_t & b_cap, size_t b_need, const char * b_tag,
+                  cudaStream_t s, const char * what) {
+    const bool grow_a = a_need > a_cap;
+    const bool grow_b = b_need > b_cap;
+    if (!grow_a && !grow_b) return;
+    require_not_capturing(s, what);
+    DevU8Guard next_a, next_b;
+    if (grow_a) next_a.alloc(a_need, a_tag);
+    if (grow_b) next_b.alloc(b_need, b_tag);
+    ck(cudaDeviceSynchronize(), "grow sync");
+    if (grow_a) {
+        if (a) (void) tqllm_cuda::dev_free(a);
+        a = next_a.release();
+        a_cap = a_need;
+    }
+    if (grow_b) {
+        if (b) (void) tqllm_cuda::dev_free(b);
+        b = next_b.release();
+        b_cap = b_need;
+    }
+}
+
+template <class ResEntry>
+void free_res_entry(ResEntry & r) noexcept {
+    if (r.w8) (void) tqllm_cuda::dev_free(r.w8);
+    if (r.sw) (void) tqllm_cuda::dev_free(r.sw);
+    if (r.mx_sw) (void) tqllm_cuda::dev_free(r.mx_sw);
+}
+
+template <class ResMap>
+void free_all_residents(ResMap & res, size_t & res_used) noexcept {
+    for (auto & [k, r] : res) free_res_entry(r);
+    res.clear();
+    res_used = 0u;
+}
+
+void validate_mxfp8_gemm_args(bool mxfp8, const uint8_t * x8, const uint8_t * mx_sx,
+                              size_t x8_cap, size_t mx_sx_cap, const void * y,
+                              int rows, int k, int tok, int ldo, const char * op) {
+    if (!mxfp8) throw std::logic_error(std::string("fp8 gemm: ") + op + " requires MXFP8");
+    if (!x8 || !mx_sx || !y || rows <= 0 || k <= 0 || tok <= 0 || (k % 32) != 0 || ldo < rows)
+        throw std::invalid_argument(std::string("fp8 gemm: invalid ") + op + " geometry");
+    if (size_t(tok) * size_t(k) > x8_cap || Fp8Gemm::mxfp8_scale_bytes(tok, k) > mx_sx_cap)
+        throw std::invalid_argument("fp8 gemm: activation buffer smaller than requested tokens");
+}
+
+__global__ void fill_float_k(float * __restrict__ dst, int n, float v) {
+    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (i < n) dst[i] = v;
+}
+
+// Quantize row-major FP16 [rows, cols] (stride ld_in, cols % 32 == 0) into row-major E4M3 + plain UE8M0 scales.
 // 8 threads per 32-element block (4 elements/thread), 1 warp per row (4 k-blocks/warp), 8 rows per 256-thread CTA.
 template <bool Vec4>
-__global__ void __launch_bounds__(256) quant_mxfp8_x_k(
+__global__ void __launch_bounds__(256) quant_mxfp8_rows_k(
     const __half * __restrict__ in, int r0, int rows, int cols, int ld_in,
-    uint8_t * __restrict__ out, uint8_t * __restrict__ sx
+    uint8_t * __restrict__ out, uint8_t * __restrict__ sc
 ) {
     const int warp = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
@@ -83,51 +138,58 @@ __global__ void __launch_bounds__(256) quant_mxfp8_x_k(
     const __half * src = in + size_t(r) * size_t(ld_in) + size_t(kb) * 32u + size_t(lane8 << 2);
     float v0, v1, v2, v3;
     if constexpr (Vec4) {
-        const uint2 p = *reinterpret_cast<const uint2 *>(src);
-        __half2 h0, h1;
-        std::memcpy(&h0, &p.x, sizeof(h0));
-        std::memcpy(&h1, &p.y, sizeof(h1));
-        const float2 f0 = __half22float2(h0);
-        const float2 f1 = __half22float2(h1);
-        v0 = f0.x; v1 = f0.y; v2 = f1.x; v3 = f1.y;
+        const float4 f = tqllm_hip::load_f16_4(src);
+        v0 = f.x; v1 = f.y; v2 = f.z; v3 = f.w;
     } else {
         v0 = __half2float(src[0]);
         v1 = __half2float(src[1]);
         v2 = __half2float(src[2]);
         v3 = __half2float(src[3]);
     }
-    auto sanitize = [](float v) -> float {
-        return isfinite(v) ? v : (isnan(v) ? 0.0f : copysignf(65504.0f, v));
-    };
-    v0 = sanitize(v0); v1 = sanitize(v1); v2 = sanitize(v2); v3 = sanitize(v3);
-
-    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-#pragma unroll
-    for (int o = 4; o; o >>= 1) amax = fmaxf(amax, tqllm_hip::shfl_xor(tqllm_hip::kWave32Mask, amax, o));
-    uint8_t sc_u8 = 127u;
-    float inv = 1.0f;
-    mxfp8_ue8m0_from_amax(amax, sc_u8, inv);
-
-    const uint32_t pk = (amax > 0.0f) ? f32x4_to_e4m3x4(v0 * inv, v1 * inv, v2 * inv, v3 * inv) : 0u;
-    uint8_t * dst = out + size_t(r) * size_t(cols) + size_t(kb) * 32u + size_t(lane8 << 2);
-    if constexpr (Vec4) {
-        *reinterpret_cast<uint32_t *>(dst) = pk;
-    } else {
-        std::memcpy(dst, &pk, sizeof(pk));
-    }
-    if (lane8 == 0) sx[size_t(r) * size_t(k_blocks) + size_t(kb)] = sc_u8;
+    tqllm_hip::mxfp8_quant_vec4_store(v0, v1, v2, v3, r, kb, cols, lane8, out, sc);
 }
 
-// Native RDNA4 (gfx12xx) wave32 FP8 WMMA GEMM reading packed MXFP8 weights [M, K + K/32] directly.
-// Computes Y[n * ldy + m] = sum_k dequant(packed_w[m, k]) * dequant(x8[n, k], sx[n, k/32]) in FP32.
+void launch_quant_mxfp8_rows(const __half * in, int rows, int cols, int ld_in,
+                             uint8_t * out, uint8_t * sc, cudaStream_t s, const char * tag) {
+    if (!in || !out || !sc || rows <= 0 || cols <= 0 || (cols % 32) != 0 || ld_in < cols)
+        throw std::invalid_argument(std::string("fp8 gemm: invalid ") + tag + " geometry");
+    const unsigned gy = unsigned(((cols / 32) + 3) / 4);
+    if (gy > 65535u) throw std::invalid_argument(std::string("fp8 gemm: k exceeds ") + tag + " grid limit");
+    const bool vec4 = ((reinterpret_cast<uintptr_t>(in) & 7u) == 0u) && ((ld_in & 3) == 0) &&
+                      ((reinterpret_cast<uintptr_t>(out) & 3u) == 0u);
+    constexpr int kMaxRowsChunk = 65535 * 8;
+    for (int r0 = 0; r0 < rows; ) {
+        const int nr = std::min(kMaxRowsChunk, rows - r0);
+        const unsigned gx = unsigned((nr + 7) / 8);
+        if (vec4) {
+            quant_mxfp8_rows_k<true><<<dim3{gx, gy, 1u}, 256, 0, s>>>(in, r0, rows, cols, ld_in, out, sc);
+        } else {
+            quant_mxfp8_rows_k<false><<<dim3{gx, gy, 1u}, 256, 0, s>>>(in, r0, rows, cols, ld_in, out, sc);
+        }
+        tqllm_hip::check_launch(tag);
+        r0 += nr;
+    }
+}
+
+template <class OutT>
+__device__ __forceinline__ OutT convert_mxfp8_out(float v) {
+    if constexpr (std::is_same_v<OutT, float>) return v;
+    else if constexpr (std::is_same_v<OutT, __half>) return __float2half_rn(v);
+    else return __float2bfloat16_rn(v);
+}
+
+// Native RDNA4 (gfx12xx) wave32 FP8 WMMA GEMM.
+// Computes Y[n * ldy + m] = sum_k dequant(W[m, k]) * dequant(x8[n, k], sx[n, k/32]) with FP32 accumulation.
+// PACKED = true reads packed MXFP8 weights [M, K + K/32] (sw ignored); PACKED = false reads separate w8 [M, K] + sw [M, K/32].
 // LDS_STRIDE = BK + 16 eliminates LDS bank conflicts and enables ds_load_2addr_b64.
 // ALIGN16 = true uses BK = 64 (16B vector loads + 2-byte scale loads); ALIGN16 = false uses BK = 32 fallback.
-template <int W_M, int W_N, int WN_TILES, bool DOUBLE_BUF, bool ALIGN16>
+template <int W_M, int W_N, int WN_TILES, bool DOUBLE_BUF, bool ALIGN16, bool PACKED, class OutT>
 __global__ void __launch_bounds__(W_M * W_N * 32) mxfp8_wmma_k(
-    const uint8_t * __restrict__ packed_w,
+    const uint8_t * __restrict__ w_data,
+    const uint8_t * __restrict__ sw,
     const uint8_t * __restrict__ x8,
     const uint8_t * __restrict__ sx,
-    float * __restrict__ y,
+    OutT * __restrict__ y,
     int M, int N, int K, int ldy
 ) {
 #if defined(__GFX12__)
@@ -175,7 +237,7 @@ __global__ void __launch_bounds__(W_M * W_N * 32) mxfp8_wmma_k(
     const uint32_t lane16 = uint32_t(lane) & 15u;
     const uint32_t half16 = uint32_t(lane) >> 4;
     const int k_blocks = K >> 5;
-    const size_t w_stride = size_t(K) + size_t(k_blocks);
+    const size_t w_stride = PACKED ? (size_t(K) + size_t(k_blocks)) : size_t(K);
 
     const int r0 = tid / K_CHUNKS;
     const int c16 = (tid % K_CHUNKS) * 16;
@@ -187,7 +249,7 @@ __global__ void __launch_bounds__(W_M * W_N * 32) mxfp8_wmma_k(
         for (int t = 0; t < A_ITERS; ++t) {
             const int gm = m0 + r0 + t * ROW_STEP;
             const int cm = full_m ? gm : min(gm, M - 1);
-            const uint8_t * wp = packed_w + size_t(cm) * w_stride + size_t(k0) + size_t(c16);
+            const uint8_t * wp = w_data + size_t(cm) * w_stride + size_t(k0) + size_t(c16);
             if constexpr (ALIGN16) {
                 rA[t] = *reinterpret_cast<const uint4 *>(wp);
             } else {
@@ -209,7 +271,9 @@ __global__ void __launch_bounds__(W_M * W_N * 32) mxfp8_wmma_k(
         if (tid < BM) {
             const int gm = m0 + tid;
             const int cm = full_m ? gm : min(gm, M - 1);
-            const uint8_t * sp = packed_w + size_t(cm) * w_stride + size_t(K) + size_t(kb0);
+            const uint8_t * sp = PACKED
+                ? (w_data + size_t(cm) * w_stride + size_t(K) + size_t(kb0))
+                : (sw + size_t(cm) * size_t(k_blocks) + size_t(kb0));
             if constexpr (ALIGN16) {
                 rSA = *reinterpret_cast<const uint16_t *>(sp);
             } else {
@@ -303,7 +367,7 @@ __global__ void __launch_bounds__(W_M * W_N * 32) mxfp8_wmma_k(
                 const Fp8Frag fa1 = Fp8Frag{int(v1.x), int(v1.y)};
                 const float4 s0 = *reinterpret_cast<const float4 *>(&sSA[buf][ks][wm0 + im * 16 + int(half16 * 8u)]);
                 const float4 s1 = *reinterpret_cast<const float4 *>(&sSA[buf][ks][wm0 + im * 16 + int(half16 * 8u) + 4]);
-                const float sw[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+                const float swv[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
 #pragma unroll
                 for (int in0 = 0; in0 < WN_TILES; in0 += 2) {
                     F32Acc t0 = mma_fp8(fa0, fb0[in0], tqllm_hip::wmma::zero_f32());
@@ -313,8 +377,8 @@ __global__ void __launch_bounds__(W_M * W_N * 32) mxfp8_wmma_k(
                     const float sb0 = sb[in0], sb1 = sb[in0 + 1];
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
-                        acc[im][in0][i]     = fmaf(t0[i] * sb0, sw[i], acc[im][in0][i]);
-                        acc[im][in0 + 1][i] = fmaf(t1[i] * sb1, sw[i], acc[im][in0 + 1][i]);
+                        acc[im][in0][i]     = fmaf(t0[i] * sb0, swv[i], acc[im][in0][i]);
+                        acc[im][in0 + 1][i] = fmaf(t1[i] * sb1, swv[i], acc[im][in0 + 1][i]);
                     }
                 }
             }
@@ -337,13 +401,13 @@ __global__ void __launch_bounds__(W_M * W_N * 32) mxfp8_wmma_k(
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const int gm = m0 + wm0 + im * 16 + int(half16 * 8u) + i;
-                    if (gm < M) y[size_t(gn) * size_t(ldy) + size_t(gm)] = acc[im][in][i];
+                    if (gm < M) y[size_t(gn) * size_t(ldy) + size_t(gm)] = convert_mxfp8_out<OutT>(acc[im][in][i]);
                 }
             }
         }
     }
 #else
-    (void) packed_w; (void) x8; (void) sx; (void) y; (void) M; (void) N; (void) K; (void) ldy;
+    (void) w_data; (void) sw; (void) x8; (void) sx; (void) y; (void) M; (void) N; (void) K; (void) ldy;
     __builtin_trap();
 #endif
 }
@@ -356,6 +420,43 @@ unsigned checked_gemm_grid(int rows, int tok) {
     if (num_m == 0u || num_n == 0u || num_m > max_tiles / num_n)
         throw std::invalid_argument("fp8 gemm: grid size overflows uint32");
     return static_cast<unsigned>(num_m * num_n);
+}
+
+template <bool PACKED, class OutT>
+void launch_mxfp8_wmma(const uint8_t * w_data, const uint8_t * sw, const uint8_t * x8, const uint8_t * sx,
+                       OutT * y, int rows, int k, int tok, int ldo, cudaStream_t s, const char * tag) {
+    const int k_blocks = k >> 5;
+    bool aligned64 = false;
+    if constexpr (PACKED) {
+        const size_t w_stride = size_t(k) + size_t(k_blocks);
+        // Because w_stride = (k / 32) * 33 and gcd(33, 16) == 1, (w_stride & 15) == 0 implies k % 512 == 0.
+        aligned64 = ((reinterpret_cast<uintptr_t>(w_data) | reinterpret_cast<uintptr_t>(x8) |
+                      reinterpret_cast<uintptr_t>(sx) | w_stride) & 15u) == 0u;
+    } else {
+        aligned64 = ((k & 63) == 0) &&
+                    (((reinterpret_cast<uintptr_t>(w_data) | reinterpret_cast<uintptr_t>(x8)) & 15u) == 0u) &&
+                    (((reinterpret_cast<uintptr_t>(sw) | reinterpret_cast<uintptr_t>(sx)) & 1u) == 0u);
+    }
+    if (aligned64 && tok > 64) {
+        const unsigned grid = checked_gemm_grid<128, 128, 256>(rows, tok);
+        mxfp8_wmma_k<4, 2, 4, false, true, PACKED, OutT><<<grid, 256, 0, s>>>(
+            w_data, sw, x8, sx, y, rows, tok, k, ldo);
+    } else if (aligned64) {
+        const unsigned grid = checked_gemm_grid<128, 32, 128>(rows, tok);
+        mxfp8_wmma_k<4, 1, 2, true, true, PACKED, OutT><<<grid, 128, 0, s>>>(
+            w_data, sw, x8, sx, y, rows, tok, k, ldo);
+    } else {
+        const unsigned grid = checked_gemm_grid<64, 64, 128>(rows, tok);
+        mxfp8_wmma_k<2, 2, 2, false, false, PACKED, OutT><<<grid, 128, 0, s>>>(
+            w_data, sw, x8, sx, y, rows, tok, k, ldo);
+    }
+    tqllm_hip::check_launch(tag);
+}
+
+size_t target_buf_bytes(size_t elems) { return std::max<size_t>(elems, 32u); }
+
+size_t target_scale_bytes(size_t elems, int min_rows) {
+    return std::max<size_t>((elems / 32u) + ((elems % 32u) != 0u), size_t(std::max(1, min_rows)));
 }
 
 }  // namespace
@@ -402,58 +503,156 @@ size_t Fp8Gemm::mxfp8_scale_bytes(int rows, int k) {
 }
 
 void Fp8Gemm::init(size_t /*max_w*/, size_t max_x, int /*max_rows*/, int max_tok,
-                   size_t /*resident_bytes*/, size_t /*ws_bytes*/) {
+                   size_t resident_bytes, size_t /*ws_bytes*/) {
     if (!mxfp8_supported())
         throw std::runtime_error("fp8 gemm: native MXFP8 WMMA requires AMD RDNA4 (gfx12xx)");
     require_not_capturing(nullptr, "init");
-    const size_t x_bytes = std::max<size_t>(max_x, 32u);
-    const size_t sx_bytes = std::max<size_t>((x_bytes / 32u) + ((x_bytes % 32u) != 0u), size_t(std::max(1, max_tok)));
-    // Allocate both replacement buffers before releasing any prior allocations (transactional on OOM).
+    const size_t x_bytes = target_buf_bytes(max_x);
+    const size_t sx_bytes = target_scale_bytes(x_bytes, max_tok);
+    // Allocate activation buffers before releasing prior allocations (transactional on OOM).
+    // Weight scratch (w8_ / mx_sw_) stays lazy so packed-MXFP8 callers pay zero unpack VRAM.
     DevU8Guard next_x8, next_sx;
     next_x8.alloc(x_bytes, "x8 alloc");
     next_sx.alloc(sx_bytes, "mx_sx alloc");
-    if (x8_ || mx_sx_) ck(cudaDeviceSynchronize(), "init sync");
+    if (w8_ || mx_sw_ || x8_ || mx_sx_ || !res_.empty()) ck(cudaDeviceSynchronize(), "init sync");
+    free_all_residents(res_, res_used_);
+    res_budget_ = resident_bytes;
+    if (w8_) { (void) tqllm_cuda::dev_free(w8_); w8_ = nullptr; }
+    if (mx_sw_) { (void) tqllm_cuda::dev_free(mx_sw_); mx_sw_ = nullptr; }
     if (x8_) (void) tqllm_cuda::dev_free(x8_);
     if (mx_sx_) (void) tqllm_cuda::dev_free(mx_sx_);
     x8_ = next_x8.release();
     mx_sx_ = next_sx.release();
+    w8_cap_ = 0u;
+    mx_sw_cap_ = 0u;
     x8_cap_ = x8_init_ = x_bytes;
     mx_sx_cap_ = mx_sx_init_ = sx_bytes;
-    ws_bytes_ = 0;
+    ws_bytes_ = 0u;
     mxfp8_ = true;
 }
 
 Fp8Gemm::~Fp8Gemm() {
+    free_all_residents(res_, res_used_);
+    if (mx_sw_) (void) tqllm_cuda::dev_free(mx_sw_);
+    if (w8_) (void) tqllm_cuda::dev_free(w8_);
     if (mx_sx_) (void) tqllm_cuda::dev_free(mx_sx_);
     if (x8_) (void) tqllm_cuda::dev_free(x8_);
 }
 
 bool Fp8Gemm::prepare_prequant_x(int tok, int k, uint8_t ** out_x8, uint8_t ** out_sx) {
     if (!mxfp8_ || (k % 32) != 0 || tok <= 0 || k <= 0) return false;
-    const size_t xbytes = size_t(tok) * size_t(k);
-    const size_t sbytes = mxfp8_scale_bytes(tok, k);
-    const bool grow_x = xbytes > x8_cap_;
-    const bool grow_s = sbytes > mx_sx_cap_;
-    if (grow_x || grow_s) {
-        require_not_capturing(nullptr, "prepare_prequant_x grow");
-        DevU8Guard next_x8, next_sx;
-        if (grow_x) next_x8.alloc(xbytes, "x8 grow");
-        if (grow_s) next_sx.alloc(sbytes, "mx_sx grow");
-        ck(cudaDeviceSynchronize(), "grow sync");
-        if (grow_x) {
-            if (x8_) (void) tqllm_cuda::dev_free(x8_);
-            x8_ = next_x8.release();
-            x8_cap_ = xbytes;
-        }
-        if (grow_s) {
-            if (mx_sx_) (void) tqllm_cuda::dev_free(mx_sx_);
-            mx_sx_ = next_sx.release();
-            mx_sx_cap_ = sbytes;
-        }
-    }
+    grow_u8_pair(x8_, x8_cap_, size_t(tok) * size_t(k), "x8 grow",
+                 mx_sx_, mx_sx_cap_, mxfp8_scale_bytes(tok, k), "mx_sx grow",
+                 nullptr, "prepare_prequant_x grow");
     if (out_x8) *out_x8 = x8_;
     if (out_sx) *out_sx = mx_sx_;
     return true;
+}
+
+void Fp8Gemm::ensure_mxfp8_w(const void * key, const __half * w, int rows, int k, cudaStream_t s,
+                             const uint8_t *& w8_out, const uint8_t *& mx_sw_out) {
+    if (rows <= 0 || k <= 0 || (k % 32) != 0)
+        throw std::invalid_argument("fp8 gemm: invalid MXFP8 weight geometry");
+    const size_t wbytes = size_t(rows) * size_t(k);
+    const size_t sbytes = mxfp8_scale_bytes(rows, k);
+    auto it = key ? res_.find(key) : res_.end();
+    if (it == res_.end()) {
+        if (!w) throw std::invalid_argument("fp8 gemm: weights neither resident nor given");
+        if (key && res_budget_ >= wbytes + sbytes && res_used_ <= res_budget_ - (wbytes + sbytes) &&
+            !is_stream_capturing(s, "ensure_mxfp8_w resident")) {
+            DevU8Guard rw8, rsw;
+            rw8.alloc(wbytes, "resident w8");
+            rsw.alloc(sbytes, "resident mx_sw");
+            launch_quant_mxfp8_rows(w, rows, k, k, rw8.p, rsw.p, s, "fp8_gemm quant_w(res)");
+            try {
+                it = res_.emplace(key, Resident{rw8.p, nullptr, rsw.p, wbytes + sbytes}).first;
+            } catch (...) {
+                // Quantization kernel may still be writing rw8/rsw asynchronously on s; synchronize before freeing.
+                (void) cudaStreamSynchronize(s);
+                throw;
+            }
+            rw8.release();
+            rsw.release();
+            res_used_ += wbytes + sbytes;
+        }
+    }
+    if (it != res_.end()) {
+        w8_out = it->second.w8;
+        mx_sw_out = it->second.mx_sw;
+        return;
+    }
+    grow_u8_pair(w8_, w8_cap_, wbytes, "w8 grow",
+                 mx_sw_, mx_sw_cap_, sbytes, "mx_sw grow",
+                 s, "ensure_mxfp8_w grow");
+    launch_quant_mxfp8_rows(w, rows, k, k, w8_, mx_sw_, s, "fp8_gemm quant_w");
+    w8_out = w8_;
+    mx_sw_out = mx_sw_;
+}
+
+size_t Fp8Gemm::evict_res_to(size_t budget) {
+    res_budget_ = budget;
+    if (res_used_ <= res_budget_ || res_.empty()) return 0u;
+    require_not_capturing(nullptr, "evict_res_to");
+    ck(cudaDeviceSynchronize(), "evict res sync");
+    size_t freed = 0u;
+    for (auto it = res_.begin(); it != res_.end() && res_used_ > res_budget_;) {
+        Resident & r = it->second;
+        free_res_entry(r);
+        res_used_ -= r.bytes;
+        freed += r.bytes;
+        it = res_.erase(it);
+    }
+    return freed;
+}
+
+bool Fp8Gemm::needs_shrink(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t /*ws_bytes*/) const {
+    if (!mxfp8_) return false;
+    const size_t tw = target_buf_bytes(max_w);
+    const size_t tsw = target_scale_bytes(tw, max_rows);
+    const size_t tx = target_buf_bytes(max_x);
+    const size_t tsx = target_scale_bytes(tx, max_tok);
+    return (w8_ && w8_cap_ > tw) || (mx_sw_ && mx_sw_cap_ > tsw) ||
+           (x8_ && (x8_cap_ > tx || x8_init_ > tx)) || (mx_sx_ && (mx_sx_cap_ > tsx || mx_sx_init_ > tsx));
+}
+
+size_t Fp8Gemm::shrink_to(size_t max_w, size_t max_x, int max_rows, int max_tok,
+                          size_t resident_bytes, size_t ws_bytes) {
+    size_t freed = evict_res_to(resident_bytes);
+    if (!needs_shrink(max_w, max_x, max_rows, max_tok, ws_bytes)) return freed;
+    require_not_capturing(nullptr, "shrink_to");
+    ck(cudaDeviceSynchronize(), "shrink_to sync");
+    const size_t tw = target_buf_bytes(max_w);
+    const size_t tsw = target_scale_bytes(tw, max_rows);
+    const size_t tx = target_buf_bytes(max_x);
+    const size_t tsx = target_scale_bytes(tx, max_tok);
+    auto shrink_u8 = [&](uint8_t *& p, size_t & cap, size_t target, const char * tag) {
+        if (!p || cap <= target) return;
+        const size_t old = cap;
+        (void) tqllm_cuda::dev_free(p);
+        p = nullptr;
+        cap = 0u;
+        ck(tqllm_cuda::dev_malloc(&p, target), tag);
+        cap = target;
+        freed += old - target;
+    };
+    try {
+        shrink_u8(w8_, w8_cap_, tw, "w8 shrink");
+        shrink_u8(mx_sw_, mx_sw_cap_, tsw, "mx_sw shrink");
+        if (x8_init_ > tx) x8_init_ = tx;
+        shrink_u8(x8_, x8_cap_, tx, "x8 shrink");
+        if (mx_sx_init_ > tsx) mx_sx_init_ = tsx;
+        shrink_u8(mx_sx_, mx_sx_cap_, tsx, "mx_sx shrink");
+    } catch (...) {
+        free_all_residents(res_, res_used_);
+        if (w8_) { (void) tqllm_cuda::dev_free(w8_); w8_ = nullptr; }
+        if (mx_sw_) { (void) tqllm_cuda::dev_free(mx_sw_); mx_sw_ = nullptr; }
+        if (x8_) { (void) tqllm_cuda::dev_free(x8_); x8_ = nullptr; }
+        if (mx_sx_) { (void) tqllm_cuda::dev_free(mx_sx_); mx_sx_ = nullptr; }
+        w8_cap_ = mx_sw_cap_ = x8_cap_ = mx_sx_cap_ = x8_init_ = mx_sx_init_ = 0u;
+        mxfp8_ = false;
+        throw;
+    }
+    return freed;
 }
 
 size_t Fp8Gemm::shrink_x() {
@@ -497,79 +696,53 @@ void Fp8Gemm::quant_x(const __half * x, int ldx, int tok, int k, cudaStream_t s)
     if (!mxfp8_) throw std::logic_error("fp8 gemm: quant_x requires initialized MXFP8 state");
     if (!x || tok <= 0 || k <= 0 || (k % 32) != 0 || ldx < k)
         throw std::invalid_argument("fp8 gemm: invalid quant_x geometry");
-    const unsigned gy = unsigned(((k / 32) + 3) / 4);
-    if (gy > 65535u) throw std::invalid_argument("fp8 gemm: k exceeds quant_x grid limit");
-    const size_t xbytes = size_t(tok) * size_t(k);
-    const size_t sbytes = mxfp8_scale_bytes(tok, k);
-    if (xbytes > x8_cap_ || sbytes > mx_sx_cap_) {
-        require_not_capturing(s, "quant_x grow");
-        (void) prepare_prequant_x(tok, k, nullptr, nullptr);
-    }
-    const bool vec4 = ((reinterpret_cast<uintptr_t>(x) & 7u) == 0u) && ((ldx & 3) == 0) &&
-                      ((reinterpret_cast<uintptr_t>(x8_) & 3u) == 0u);
-    constexpr int kMaxRowsChunk = 65535 * 8;
-    for (int r0 = 0; r0 < tok; ) {
-        const int nr = std::min(kMaxRowsChunk, tok - r0);
-        const unsigned gx = unsigned((nr + 7) / 8);
-        if (vec4) {
-            quant_mxfp8_x_k<true><<<dim3{gx, gy, 1u}, 256, 0, s>>>(x, r0, tok, k, ldx, x8_, mx_sx_);
-        } else {
-            quant_mxfp8_x_k<false><<<dim3{gx, gy, 1u}, 256, 0, s>>>(x, r0, tok, k, ldx, x8_, mx_sx_);
-        }
-        tqllm_hip::check_launch("fp8_gemm quant_x");
-        r0 += nr;
-    }
+    grow_u8_pair(x8_, x8_cap_, size_t(tok) * size_t(k), "x8 grow",
+                 mx_sx_, mx_sx_cap_, mxfp8_scale_bytes(tok, k), "mx_sx grow",
+                 s, "quant_x grow");
+    launch_quant_mxfp8_rows(x, tok, k, ldx, x8_, mx_sx_, s, "fp8_gemm quant_x");
 }
 
 void Fp8Gemm::gemm_mxfp8_packed_f32(const uint8_t * packed_w, int rows, int k, int tok,
                                     float * y, int ldo, cudaStream_t s) {
-    if (!mxfp8_) throw std::logic_error("fp8 gemm: gemm_mxfp8_packed_f32 requires MXFP8");
-    if (!packed_w || !x8_ || !mx_sx_ || !y || rows <= 0 || k <= 0 || tok <= 0 || (k % 32) != 0 || ldo < rows)
-        throw std::invalid_argument("fp8 gemm: invalid packed MXFP8 geometry");
-    if (size_t(tok) * size_t(k) > x8_cap_ || mxfp8_scale_bytes(tok, k) > mx_sx_cap_)
-        throw std::invalid_argument("fp8 gemm: activation buffer smaller than requested tokens");
+    if (!packed_w) throw std::invalid_argument("fp8 gemm: invalid packed MXFP8 geometry");
+    validate_mxfp8_gemm_args(mxfp8_, x8_, mx_sx_, x8_cap_, mx_sx_cap_, y, rows, k, tok, ldo, "gemm_mxfp8_packed_f32");
+    launch_mxfp8_wmma<true, float>(packed_w, nullptr, x8_, mx_sx_, y, rows, k, tok, ldo, s,
+                                   "fp8_gemm gemm_mxfp8_packed_f32");
+}
 
-    const size_t w_stride = size_t(k) + size_t(k >> 5);
-    // Because w_stride = (k / 32) * 33 and gcd(33, 16) == 1, (w_stride & 15) == 0 implies k % 512 == 0.
-    const bool aligned_k512 =
-        ((reinterpret_cast<uintptr_t>(packed_w) | reinterpret_cast<uintptr_t>(x8_) |
-          reinterpret_cast<uintptr_t>(mx_sx_) | w_stride) & 15u) == 0u;
-    if (aligned_k512 && tok > 64) {
-        const unsigned grid = checked_gemm_grid<128, 128, 256>(rows, tok);
-        mxfp8_wmma_k<4, 2, 4, false, true><<<grid, 256, 0, s>>>(
-            packed_w, x8_, mx_sx_, y, rows, tok, k, ldo);
-    } else if (aligned_k512) {
-        const unsigned grid = checked_gemm_grid<128, 32, 128>(rows, tok);
-        mxfp8_wmma_k<4, 1, 2, true, true><<<grid, 128, 0, s>>>(
-            packed_w, x8_, mx_sx_, y, rows, tok, k, ldo);
-    } else {
-        const unsigned grid = checked_gemm_grid<64, 64, 128>(rows, tok);
-        mxfp8_wmma_k<2, 2, 2, false, false><<<grid, 128, 0, s>>>(
-            packed_w, x8_, mx_sx_, y, rows, tok, k, ldo);
+void Fp8Gemm::gemm(const void * key, const __half * w, int rows, int k, int tok,
+                   __half * y, int ldo, float * sw_out, cudaStream_t s) {
+    validate_mxfp8_gemm_args(mxfp8_, x8_, mx_sx_, x8_cap_, mx_sx_cap_, y, rows, k, tok, ldo, "gemm");
+    const uint8_t * w8 = nullptr, * mx_sw = nullptr;
+    ensure_mxfp8_w(key, w, rows, k, s, w8, mx_sw);
+    launch_mxfp8_wmma<false, __half>(w8, mx_sw, x8_, mx_sx_, y, rows, k, tok, ldo, s, "fp8_gemm gemm");
+    if (sw_out) {
+        const float unit = 1.0f / tqllm_hip::kMxfp8E4M3Max;
+        fill_float_k<<<unsigned((rows + 255) / 256), 256, 0, s>>>(sw_out, rows, unit);
+        tqllm_hip::check_launch("fp8_gemm compat scales");
     }
-    tqllm_hip::check_launch("fp8_gemm gemm_mxfp8_packed_f32");
 }
 
-// Fail-closed stubs for CUDA-only FP16-weight Fp8Gemm paths (HIP Fp8Gemm only accelerates packed MXFP8).
-size_t Fp8Gemm::evict_res_to(size_t) { return 0u; }
-bool Fp8Gemm::needs_shrink(size_t, size_t max_x, int, int max_tok, size_t) const {
-    return mxfp8_ && (x8_cap_ > std::max<size_t>(max_x, 32u) ||
-                      mx_sx_cap_ > std::max<size_t>((max_x / 32u) + ((max_x % 32u) != 0u), size_t(std::max(1, max_tok))));
+void Fp8Gemm::gemm_bf16(const void * key, const __half * w, int rows, int k, int tok,
+                        __nv_bfloat16 * y, int ldo, cudaStream_t s) {
+    validate_mxfp8_gemm_args(mxfp8_, x8_, mx_sx_, x8_cap_, mx_sx_cap_, y, rows, k, tok, ldo, "gemm_bf16");
+    const uint8_t * w8 = nullptr, * mx_sw = nullptr;
+    ensure_mxfp8_w(key, w, rows, k, s, w8, mx_sw);
+    launch_mxfp8_wmma<false, __nv_bfloat16>(w8, mx_sw, x8_, mx_sx_, y, rows, k, tok, ldo, s, "fp8_gemm gemm_bf16");
 }
-size_t Fp8Gemm::shrink_to(size_t, size_t, int, int, size_t, size_t) {
-    fp8_hip_unsupported("Fp8Gemm::shrink_to");
+
+void Fp8Gemm::gemm_f32(const void * key, const __half * w, int rows, int k, int tok,
+                       float * y, int ldo, cudaStream_t s) {
+    validate_mxfp8_gemm_args(mxfp8_, x8_, mx_sx_, x8_cap_, mx_sx_cap_, y, rows, k, tok, ldo, "gemm_f32");
+    const uint8_t * w8 = nullptr, * mx_sw = nullptr;
+    ensure_mxfp8_w(key, w, rows, k, s, w8, mx_sw);
+    launch_mxfp8_wmma<false, float>(w8, mx_sw, x8_, mx_sx_, y, rows, k, tok, ldo, s, "fp8_gemm gemm_f32");
 }
-void Fp8Gemm::run(const __half *, int, int, const __half *, int, int, __half *, int, cudaStream_t) {
-    fp8_hip_unsupported("Fp8Gemm::run");
-}
-void Fp8Gemm::gemm(const void *, const __half *, int, int, int, __half *, int, float *, cudaStream_t) {
-    fp8_hip_unsupported("Fp8Gemm::gemm");
-}
-void Fp8Gemm::gemm_bf16(const void *, const __half *, int, int, int, __nv_bfloat16 *, int, cudaStream_t) {
-    fp8_hip_unsupported("Fp8Gemm::gemm_bf16");
-}
-void Fp8Gemm::gemm_f32(const void *, const __half *, int, int, int, float *, int, cudaStream_t) {
-    fp8_hip_unsupported("Fp8Gemm::gemm_f32");
+
+void Fp8Gemm::run(const __half * w, int rows, int k, const __half * x, int ldx, int tok,
+                  __half * y, int ldo, cudaStream_t s) {
+    quant_x(x, ldx, tok, k, s);
+    gemm(nullptr, w, rows, k, tok, y, ldo, nullptr, s);
 }
 
 }  // namespace tqllm_cuda

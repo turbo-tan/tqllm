@@ -3,6 +3,9 @@
 // Every unported format stays unregistered (refuses cleanly at load); every unported accelerator reports
 // supported() == false (or returns false for optional fast paths) and throws if invoked directly.
 #include "ds41_kernels.cuh"
+#include "formats/weight/fnt.cuh"
+#include "formats/weight/volta_expert.hpp"
+#include "formats/weight/volta_gemv.hpp"
 #include "int8_gemm.cuh"
 #include "nvfp4_mma_experts.cuh"
 #include "quant_kernels.cuh"
@@ -10,6 +13,7 @@
 #include "udq_gpu_repack.cuh"
 #include "weight_format.hpp"
 
+#include <climits>
 #include <stdexcept>
 #include <string>
 
@@ -175,5 +179,166 @@ bool ds41_sparse_attn_mqa_pack4(const float *, const float *, const void *, cons
                                 float, bool, int, cudaStream_t, bool, bool) {
     return false;
 }
+
+// ---- Optional CUDA-only FlashNext / DFlash2 accelerators & legacy formats ----
+void nvfp4_build_slot_tiles(const int *, int, int, int *, int *, int *, cudaStream_t) {
+    hip_unsupported("nvfp4_build_slot_tiles");
+}
+void nvfp4_grouped_gateup_q(const uint8_t *, const void *, const uint8_t *, const void *, int, int, bool,
+                            const uint8_t *, const uint8_t *, const float *, int, const int *, const int *, int, int,
+                            const int *, const int *, int, const int *, uint8_t *, uint8_t *, cudaStream_t, int) {
+    hip_unsupported("nvfp4_grouped_gateup_q");
+}
+void nvfp4_grouped_down(const uint8_t *, const void *, int, int, bool, const uint8_t *, const uint8_t *, const float *,
+                        const int *, const int *, int, int, const int *, const int *, int, const int *,
+                        __nv_bfloat16 *, cudaStream_t, int) {
+    hip_unsupported("nvfp4_grouped_down");
+}
+void nvfp4_fp16_grouped(const uint8_t *, const void *, int, int, bool, const __half *, __nv_bfloat16 *,
+                        const int *, const int *, int, int, int, bool, cudaStream_t, int *, int *, int *) {
+    hip_unsupported("nvfp4_fp16_grouped");
+}
+
+int mmq_max_tiles(int, int) { return 0; }
+void mmq_quantize_act_rows(const __half *, int, int, const int *, const int *, int, int, void *, cudaStream_t, int) {
+    hip_unsupported("mmq_quantize_act_rows");
+}
+void mmq_build_staged_passes(const int *, int, int, int, int, int, int *, int *, int *, cudaStream_t) {
+    hip_unsupported("mmq_build_staged_passes");
+}
+bool mmq_expert_gemm_pair(int, const uint8_t *, const void *, const uint8_t *, const void *, bool, int, int,
+                          const int *, const int *, const int *, int, int, int, const void *, int, __half *,
+                          int2 *, int, cudaStream_t, int, float) {
+    return false;
+}
+void k_quant_act_rows(const __half *, const int *, const int *, int, int, int, int,
+                      int8_t *, float *, int16_t *, cudaStream_t, int) {
+    hip_unsupported("k_quant_act_rows");
+}
+void set_tiled_experts(bool) {}
+bool is_tiled_experts() { return false; }
+int calibrate_dedup_pf(int, const uint8_t *, const void *, const uint8_t *, const void *, int, int, int, cudaStream_t) {
+    return INT_MAX;
+}
+bool dedup_fast_enabled(int) { return false; }
+
+bool u4h_dense_tiled_gemm_f32(int, const uint8_t *, const void *, const __half *, float *, int, int, int,
+                              cudaStream_t, int) {
+    return false;
+}
+void u4h_tune(const uint8_t *, const __half2 *, int, int, cudaStream_t) {}
+size_t u4h_topk16_scratch_bytes(int) { return 0; }
+void u4h_from_i8h(const int8_t *, const __half *, uint8_t *, __half2 *, int64_t, cudaStream_t) {
+    hip_unsupported("u4h_from_i8h");
+}
+void u4h_matvec(const uint8_t *, const __half2 *, const __half *, float *, int, int, int, cudaStream_t) {
+    hip_unsupported("u4h_matvec");
+}
+void u4h_topk16(const uint8_t *, const __half2 *, const __half *, int, int, int, float *, uint32_t *, void *,
+                cudaStream_t, bool) {
+    hip_unsupported("u4h_topk16");
+}
+int u4h_topk16_chunks(const uint8_t *, const __half2 *, const __half *, int, int, int, void *, cudaStream_t, bool) {
+    hip_unsupported("u4h_topk16_chunks");
+}
+void k3_from_i8h(const int8_t *, const __half *, uint8_t *, uint8_t *, int64_t, cudaStream_t) {
+    hip_unsupported("k3_from_i8h");
+}
+void k3_matvec(const uint8_t *, const uint8_t *, const __half *, float *, int, int, int, cudaStream_t) {
+    hip_unsupported("k3_matvec");
+}
+void k3_topk16(const uint8_t *, const uint8_t *, const __half *, int, int, int, float *, uint32_t *, void *,
+               cudaStream_t, bool) {
+    hip_unsupported("k3_topk16");
+}
+int k3_topk16_chunks(const uint8_t *, const uint8_t *, const __half *, int, int, int, void *, cudaStream_t, bool) {
+    hip_unsupported("k3_topk16_chunks");
+}
+void k6_rescore_argmax(const uint8_t *, const uint8_t *, bool, const __half *, const uint32_t *, int, int,
+                       uint32_t *, cudaStream_t, int) {
+    hip_unsupported("k6_rescore_argmax");
+}
+void k6_merge_rescore_argmax(const uint8_t *, const uint8_t *, bool, const __half *, const void *, int, int, int,
+                             uint32_t *, cudaStream_t, int) {
+    hip_unsupported("k6_merge_rescore_argmax");
+}
+void k6_mma_hc_up_mix(const uint8_t *, const uint8_t *, bool, const __half *, const float *, float *, __half *,
+                      int, int, cudaStream_t) {
+    hip_unsupported("k6_mma_hc_up_mix");
+}
+void k6_mma_hc_up_mix_rs(const uint8_t *, const uint8_t *, bool, const __half *, const float *, const float *,
+                         const float *, float *, __half *, int, int, cudaStream_t) {
+    hip_unsupported("k6_mma_hc_up_mix_rs");
+}
+void q5k_to_i8(const void *, int8_t *, __half *, int, int, cudaStream_t) { hip_unsupported("q5k_to_i8"); }
+void q6k_to_i8(const void *, int8_t *, __half *, int, int, cudaStream_t) { hip_unsupported("q6k_to_i8"); }
+
+void i8h_mma_pair(const int8_t *, const __half *, const int8_t *, const __half *, const __half *, float *, float *,
+                  int, int, int, cudaStream_t) {
+    hip_unsupported("i8h_mma_pair");
+}
+void i8h_mma_swiglu(const int8_t *, const __half *, const int8_t *, const __half *, const __half *, float *, __half *,
+                    int, int, int, cudaStream_t) {
+    hip_unsupported("i8h_mma_swiglu");
+}
+void i8h_mma_split_k4(const int8_t *, const __half *, const __half *, __half *, float *, int, int, int, int,
+                      cudaStream_t) {
+    hip_unsupported("i8h_mma_split_k4");
+}
+void i8h_mma_hc_up_mix(const int8_t *, const __half *, const __half *, const float *, const float *, const float *,
+                       float *, __half *, int, int, cudaStream_t) {
+    hip_unsupported("i8h_mma_hc_up_mix");
+}
+void i8h_fast_matvec_1col_f32(const int8_t *, const __half *, const __half *, float *, int, int, cudaStream_t) {
+    hip_unsupported("i8h_fast_matvec_1col_f32");
+}
+
+void tq3_rotate_f32(const float *, float *, int, int, cudaStream_t) { hip_unsupported("tq3_rotate_f32"); }
+void tq3_matvec_f32_raw(const void *, const float *, float *, int, int, int, cudaStream_t) {
+    hip_unsupported("tq3_matvec_f32_raw");
+}
+bool fnt_volta_prefill_pass(void *, Trellis, const void *, const __half *, Trellis, const void *, const __half *,
+                            Trellis, const void *, const __half *, const __half *, __nv_bfloat16 *,
+                            int, int, int, const int *, const int *, int, int, cudaStream_t) {
+    return false;
+}
+
+void fq4_ensure_scratch(int, int, cudaStream_t) {}
+void fq4_matvec_bf16(const void *, const void *, const __nv_bfloat16 *, void *, bool, int, int, int, uint32_t,
+                     cudaStream_t, int) {
+    hip_unsupported("fq4_matvec_bf16");
+}
+void fq4_matvec_prequant(const void *, const void *, const void *, const Fq4ActGrp *, void *, bool, int, int, int,
+                         cudaStream_t, int) {
+    hip_unsupported("fq4_matvec_prequant");
+}
+
+namespace volta {
+
+bool kq_supported(int) { return false; }
+bool kq_k6_swiglu(const uint8_t *, const void *, const uint8_t *, const void *, const __half *, float *, __half *,
+                  int, int, int, cudaStream_t) {
+    return false;
+}
+bool kq_k6_pair(const uint8_t *, const void *, const uint8_t *, const void *, const __half *, float *, float *,
+                int, int, int, int, cudaStream_t) {
+    return false;
+}
+bool kq_k6_hc_up_mix_rs(const uint8_t *, const void *, const __half *, const float *, const float *, const float *,
+                        float *, __half *, int, int, cudaStream_t) {
+    return false;
+}
+bool kq_pair_f32(int, const uint8_t *, const void *, int, float *, const uint8_t *, const void *, int, float *,
+                 const __half *, int, int, cudaStream_t) {
+    return false;
+}
+bool ex_supported(int) { return false; }
+bool ex_volta_prefill_pass(void *, int, const uint8_t *, const void *, int, const uint8_t *, const void *,
+                           int, const uint8_t *, const void *, const __half *, __nv_bfloat16 *,
+                           int, int, int, const int *, const int *, int, int, cudaStream_t) {
+    return false;
+}
+
+}  // namespace volta
 
 }  // namespace tqllm_cuda
