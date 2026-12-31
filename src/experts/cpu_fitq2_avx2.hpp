@@ -13,16 +13,9 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <immintrin.h>
 
 namespace tqllm { namespace cpu { namespace fitq2_avx2 {
-
-inline uint32_t load_le32_u(const uint8_t * p) noexcept {
-    uint32_t v;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
-}
 
 alignas(32) constexpr int32_t kSplitLoTbl[8] = {
     int32_t(fitq_split_lo(0)), int32_t(fitq_split_lo(1)), int32_t(fitq_split_lo(2)), int32_t(fitq_split_lo(3)),
@@ -55,34 +48,21 @@ alignas(32) constexpr int8_t kStep8PermTbl[2][32] = {
 };
 
 // ---- Coarse step 10 (state_bits=32, 5 B per 4 steps, 2 word-aligned phases): fq1p25, fq2p5, fq4p5 ----
-alignas(32) constexpr int32_t kStep10LshTbl[8] = {2, 4, 6, 0, 2, 4, 6, 0};
-alignas(32) constexpr int32_t kStep10RshTbl[8] = {6, 4, 2, 8, 6, 4, 2, 8};
-alignas(32) constexpr int8_t kStep10PermLo[2][2][32] = {
+// All 4 consecutive states span 62 bits starting at bit offset 2 (exact 8 big-endian bytes in a 64-bit Q word).
+alignas(32) constexpr int64_t kStep10Q64Rsh[4] = {30, 10, 30, 10};
+alignas(32) constexpr int64_t kStep10Q64Lsh[4] = {12, 32, 12, 32};
+alignas(32) constexpr int8_t kStep10Q64Perm[2][2][32] = {
     {
-        { 7,  0,  1,  2,  6,  7,  0,  1,  5,  6,  7,  0, 11,  4,  5,  6,
-          7,  0,  1,  2,  6,  7,  0,  1,  5,  6,  7,  0, 11,  4,  5,  6},
-        {10, 11,  4,  5,  9, 10, 11,  4,  8,  9, 10, 11, 14, 15,  8,  9,
-         10, 11,  4,  5,  9, 10, 11,  4,  8,  9, 10, 11, 14, 15,  8,  9},
+        {11,  4,  5,  6,  7,  0,  1,  2, 11,  4,  5,  6,  7,  0,  1,  2,
+         11,  4,  5,  6,  7,  0,  1,  2, 11,  4,  5,  6,  7,  0,  1,  2},
+        {14, 15,  8,  9, 10, 11,  4,  5, 14, 15,  8,  9, 10, 11,  4,  5,
+         14, 15,  8,  9, 10, 11,  4,  5, 14, 15,  8,  9, 10, 11,  4,  5},
     },
     {
-        { 5,  6,  7,  0,  4,  5,  6,  7, 11,  4,  5,  6,  9, 10, 11,  4,
-          5,  6,  7,  0,  4,  5,  6,  7, 11,  4,  5,  6,  9, 10, 11,  4},
-        { 8,  9, 10, 11, 15,  8,  9, 10, 14, 15,  8,  9, 12, 13, 14, 15,
-          8,  9, 10, 11, 15,  8,  9, 10, 14, 15,  8,  9, 12, 13, 14, 15},
-    },
-};
-alignas(32) constexpr int8_t kStep10PermHi[2][2][32] = {
-    {
-        { 6, -1, -1, -1,  5, -1, -1, -1,  4, -1, -1, -1, -1, -1, -1, -1,
-          6, -1, -1, -1,  5, -1, -1, -1,  4, -1, -1, -1, -1, -1, -1, -1},
-        { 9, -1, -1, -1,  8, -1, -1, -1, 15, -1, -1, -1, -1, -1, -1, -1,
-          9, -1, -1, -1,  8, -1, -1, -1, 15, -1, -1, -1, -1, -1, -1, -1},
-    },
-    {
-        { 4, -1, -1, -1, 11, -1, -1, -1, 10, -1, -1, -1, -1, -1, -1, -1,
-          4, -1, -1, -1, 11, -1, -1, -1, 10, -1, -1, -1, -1, -1, -1, -1},
-        {15, -1, -1, -1, 14, -1, -1, -1, 13, -1, -1, -1, -1, -1, -1, -1,
-         15, -1, -1, -1, 14, -1, -1, -1, 13, -1, -1, -1, -1, -1, -1, -1},
+        { 9, 10, 11,  4,  5,  6,  7,  0,  9, 10, 11,  4,  5,  6,  7,  0,
+          9, 10, 11,  4,  5,  6,  7,  0,  9, 10, 11,  4,  5,  6,  7,  0},
+        {12, 13, 14, 15,  8,  9, 10, 11, 12, 13, 14, 15,  8,  9, 10, 11,
+         12, 13, 14, 15,  8,  9, 10, 11, 12, 13, 14, 15,  8,  9, 10, 11},
     },
 };
 
@@ -102,73 +82,45 @@ alignas(32) constexpr int8_t kStep12PermHi[2][32] = {
 };
 
 // ---- Coarse step 7 (state_bits=32, 7 B per 8 steps, 4 word-aligned phases): fq1p75 ----
-alignas(32) constexpr int32_t kStep7LshTbl[2][8] = {
-    {7, 6, 5, 4, 7, 6, 5, 4},
-    {3, 2, 1, 0, 3, 2, 1, 0},
+// All 4 states of one row span 53 bits (bit offset 7 for even rows -> 60b; offset 3 for odd rows -> 56b).
+alignas(32) constexpr int64_t kStep7Q64Rsh[2][4] = {
+    {25, 11, 25, 11},
+    {29, 15, 29, 15},
 };
-alignas(32) constexpr int32_t kStep7RshTbl[2][8] = {
-    {1, 2, 3, 4, 1, 2, 3, 4},
-    {5, 6, 7, 8, 5, 6, 7, 8},
+alignas(32) constexpr int64_t kStep7Q64Lsh[2][4] = {
+    {14, 28, 14, 28},
+    {10, 24, 10, 24},
 };
-alignas(32) constexpr int8_t kStep7PermLo[4][2][32] = {
+alignas(32) constexpr int8_t kStep7Q64Perm[4][2][32] = {
     {
-        { 0,  1,  2,  3,  7,  0,  1,  2,  6,  7,  0,  1,  5,  6,  7,  0,
-          0,  1,  2,  3,  7,  0,  1,  2,  6,  7,  0,  1,  5,  6,  7,  0},
-        { 4,  5,  6,  7, 11,  4,  5,  6, 10, 11,  4,  5,  9, 10, 11,  4,
-          4,  5,  6,  7, 11,  4,  5,  6, 10, 11,  4,  5,  9, 10, 11,  4},
+        { 4,  5,  6,  7,  0,  1,  2,  3,  4,  5,  6,  7,  0,  1,  2,  3,
+          4,  5,  6,  7,  0,  1,  2,  3,  4,  5,  6,  7,  0,  1,  2,  3},
+        {-1,  9, 10, 11,  4,  5,  6,  7, -1,  9, 10, 11,  4,  5,  6,  7,
+         -1,  9, 10, 11,  4,  5,  6,  7, -1,  9, 10, 11,  4,  5,  6,  7},
     },
     {
-        { 5,  6,  7,  0,  4,  5,  6,  7, 11,  4,  5,  6, 10, 11,  4,  5,
-          5,  6,  7,  0,  4,  5,  6,  7, 11,  4,  5,  6, 10, 11,  4,  5},
-        { 9, 10, 11,  4,  8,  9, 10, 11, 15,  8,  9, 10, 14, 15,  8,  9,
-          9, 10, 11,  4,  8,  9, 10, 11, 15,  8,  9, 10, 14, 15,  8,  9},
+        { 9, 10, 11,  4,  5,  6,  7,  0,  9, 10, 11,  4,  5,  6,  7,  0,
+          9, 10, 11,  4,  5,  6,  7,  0,  9, 10, 11,  4,  5,  6,  7,  0},
+        {-1, 14, 15,  8,  9, 10, 11,  4, -1, 14, 15,  8,  9, 10, 11,  4,
+         -1, 14, 15,  8,  9, 10, 11,  4, -1, 14, 15,  8,  9, 10, 11,  4},
     },
     {
-        { 6,  7,  0,  1,  5,  6,  7,  0,  4,  5,  6,  7, 11,  4,  5,  6,
-          6,  7,  0,  1,  5,  6,  7,  0,  4,  5,  6,  7, 11,  4,  5,  6},
-        {10, 11,  4,  5,  9, 10, 11,  4,  8,  9, 10, 11, 15,  8,  9, 10,
-         10, 11,  4,  5,  9, 10, 11,  4,  8,  9, 10, 11, 15,  8,  9, 10},
+        {10, 11,  4,  5,  6,  7,  0,  1, 10, 11,  4,  5,  6,  7,  0,  1,
+         10, 11,  4,  5,  6,  7,  0,  1, 10, 11,  4,  5,  6,  7,  0,  1},
+        {-1, 15,  8,  9, 10, 11,  4,  5, -1, 15,  8,  9, 10, 11,  4,  5,
+         -1, 15,  8,  9, 10, 11,  4,  5, -1, 15,  8,  9, 10, 11,  4,  5},
     },
     {
-        { 7,  0,  1,  2,  6,  7,  0,  1,  5,  6,  7,  0,  4,  5,  6,  7,
-          7,  0,  1,  2,  6,  7,  0,  1,  5,  6,  7,  0,  4,  5,  6,  7},
-        {11,  4,  5,  6, 10, 11,  4,  5,  9, 10, 11,  4,  8,  9, 10, 11,
-         11,  4,  5,  6, 10, 11,  4,  5,  9, 10, 11,  4,  8,  9, 10, 11},
-    },
-};
-alignas(32) constexpr int8_t kStep7PermHi[4][2][32] = {
-    {
-        { 7, -1, -1, -1,  6, -1, -1, -1,  5, -1, -1, -1,  4, -1, -1, -1,
-          7, -1, -1, -1,  6, -1, -1, -1,  5, -1, -1, -1,  4, -1, -1, -1},
-        {11, -1, -1, -1, 10, -1, -1, -1,  9, -1, -1, -1, -1, -1, -1, -1,
-         11, -1, -1, -1, 10, -1, -1, -1,  9, -1, -1, -1, -1, -1, -1, -1},
-    },
-    {
-        { 4, -1, -1, -1, 11, -1, -1, -1, 10, -1, -1, -1,  9, -1, -1, -1,
-          4, -1, -1, -1, 11, -1, -1, -1, 10, -1, -1, -1,  9, -1, -1, -1},
-        { 8, -1, -1, -1, 15, -1, -1, -1, 14, -1, -1, -1, -1, -1, -1, -1,
-          8, -1, -1, -1, 15, -1, -1, -1, 14, -1, -1, -1, -1, -1, -1, -1},
-    },
-    {
-        { 5, -1, -1, -1,  4, -1, -1, -1, 11, -1, -1, -1, 10, -1, -1, -1,
-          5, -1, -1, -1,  4, -1, -1, -1, 11, -1, -1, -1, 10, -1, -1, -1},
-        { 9, -1, -1, -1,  8, -1, -1, -1, 15, -1, -1, -1, -1, -1, -1, -1,
-          9, -1, -1, -1,  8, -1, -1, -1, 15, -1, -1, -1, -1, -1, -1, -1},
-    },
-    {
-        { 6, -1, -1, -1,  5, -1, -1, -1,  4, -1, -1, -1, 11, -1, -1, -1,
-          6, -1, -1, -1,  5, -1, -1, -1,  4, -1, -1, -1, 11, -1, -1, -1},
-        {10, -1, -1, -1,  9, -1, -1, -1,  8, -1, -1, -1, -1, -1, -1, -1,
-         10, -1, -1, -1,  9, -1, -1, -1,  8, -1, -1, -1, -1, -1, -1, -1},
+        {11,  4,  5,  6,  7,  0,  1,  2, 11,  4,  5,  6,  7,  0,  1,  2,
+         11,  4,  5,  6,  7,  0,  1,  2, 11,  4,  5,  6,  7,  0,  1,  2},
+        {-1,  8,  9, 10, 11,  4,  5,  6, -1,  8,  9, 10, 11,  4,  5,  6,
+         -1,  8,  9, 10, 11,  4,  5,  6, -1,  8,  9, 10, 11,  4,  5,  6},
     },
 };
 
 // ---- Fine bit-shift tables ----
-alignas(32) constexpr int32_t kFine1ShTbl[2][8] = {
-    {0, 1, 2, 3, 0, 1, 2, 3},
-    {4, 5, 6, 7, 4, 5, 6, 7},
-};
-alignas(32) constexpr int32_t kFine2ShTbl[8] = {0, 2, 4, 6, 0, 2, 4, 6};
+alignas(32) constexpr int32_t kFine1Lsh3Tbl[8] = {3, 2, 1, 0, 3, 2, 1, 0};
+alignas(32) constexpr int32_t kFine1Rsh3Tbl[8] = {1, 2, 3, 4, 1, 2, 3, 4};
 alignas(32) constexpr int32_t kFine3Sh0Tbl[8] = {0, 3, 0, 3, 0, 3, 0, 3};
 alignas(32) constexpr int32_t kFine3Sh1ATbl[8] = {0, 3, 6, 7, 0, 3, 6, 7};
 alignas(32) constexpr int32_t kFine3Sh1BTbl[8] = {0, 0, 4, 5, 0, 0, 4, 5};
@@ -209,11 +161,53 @@ inline __m256i pair_dot_u8_avx2(__m256i wa, __m256i wb, __m256i q, __m256i kLow7
     return _mm256_add_epi32(_mm256_unpacklo_epi32(da, db), _mm256_unpackhi_epi32(da, db));
 }
 
-template <int M, bool FirstKt, bool HighRange>
+// Accumulate 256-bit group dot vector [r0..3, r8..11] (ROff=0 -> slot +0) or [r4..7, r12..15]
+// (ROff=4 -> slot +8) into 32B-aligned `dot_base`, avoiding vextracti128 and halving L1d ops
+// inside the 8x kt loop (un-interleaved once per 128-col block by `fold_dot_groups_avx2`).
+template <bool FirstKt, int ROff>
+__attribute__((target("avx2"), always_inline))
+inline void store_dot_group_avx2(__m256i res, int32_t * __restrict__ dot_base,
+                                 size_t dot_stride, int t) noexcept {
+    static_assert(ROff == 0 || ROff == 4, "interleaved 256-bit tile dot group offset must be 0 or 4");
+    int32_t * d = dot_base + size_t(t) * dot_stride + (ROff << 1);
+    if constexpr (FirstKt) {
+        _mm256_store_si256(reinterpret_cast<__m256i *>(d), res);
+    } else {
+        _mm256_store_si256(reinterpret_cast<__m256i *>(d),
+                           _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i *>(d)), res));
+    }
+}
+
+// Un-interleave 256-bit tile dot groups ([r0..3, r8..11], [r4..7, r12..15]) -> [r0..7], [r8..15]
+// and fold exact int32 block dots into FP32 matching `fitq2_a8_block128_matvec`.
+template <bool FirstBlock>
+__attribute__((target("avx2"), always_inline))
+inline void fold_dot_groups_avx2(const int32_t * __restrict__ dp, float * __restrict__ yp,
+                                 int sub_rows, __m256i vqbias, __m256 vcterm, __m256 vstep) noexcept {
+    for (int r = 0; r < sub_rows; r += 16) {
+        const __m256i g0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(dp + r));
+        const __m256i g1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(dp + r + 8));
+        const __m256i du0 = _mm256_permute2x128_si256(g0, g1, 0x20);
+        const __m256i du1 = _mm256_permute2x128_si256(g0, g1, 0x31);
+        const __m256 ds0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(du0, vqbias));
+        const __m256 ds1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(du1, vqbias));
+        const __m256 add0 = _mm256_mul_ps(_mm256_sub_ps(ds0, vcterm), vstep);
+        const __m256 add1 = _mm256_mul_ps(_mm256_sub_ps(ds1, vcterm), vstep);
+        if constexpr (FirstBlock) {
+            _mm256_storeu_ps(yp + r, add0);
+            _mm256_storeu_ps(yp + r + 8, add1);
+        } else {
+            _mm256_storeu_ps(yp + r, _mm256_add_ps(_mm256_loadu_ps(yp + r), add0));
+            _mm256_storeu_ps(yp + r + 8, _mm256_add_ps(_mm256_loadu_ps(yp + r + 8), add1));
+        }
+    }
+}
+
+template <int M, bool FirstKt, bool HighRange, int ROff>
 __attribute__((target("avx2"), always_inline))
 inline void accum_4pairs_avx2(__m256i w0, __m256i w1, __m256i w2, __m256i w3,
                               const __m256i * __restrict__ qx,
-                              int32_t * __restrict__ dot_base, size_t dot_stride, int r_off) noexcept {
+                              int32_t * __restrict__ dot_base, size_t dot_stride) noexcept {
     const __m256i kOnes16 = _mm256_set1_epi16(1);
     const __m256i kLow7 = _mm256_set1_epi8(0x7f);
     for (int t = 0; t < M; ++t) {
@@ -224,27 +218,15 @@ inline void accum_4pairs_avx2(__m256i w0, __m256i w1, __m256i w2, __m256i w3,
                                       : pair_dot_small_avx2(w2, w3, q, kOnes16);
         const __m256i res = _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23),
                                              _mm256_unpackhi_epi64(s01, s23));
-        const __m128i lo = _mm256_castsi256_si128(res);
-        const __m128i hi = _mm256_extracti128_si256(res, 1);
-        int32_t * d_lo = dot_base + size_t(t) * dot_stride + r_off;
-        int32_t * d_hi = d_lo + 8;
-        if constexpr (FirstKt) {
-            _mm_store_si128(reinterpret_cast<__m128i *>(d_lo), lo);
-            _mm_store_si128(reinterpret_cast<__m128i *>(d_hi), hi);
-        } else {
-            _mm_store_si128(reinterpret_cast<__m128i *>(d_lo),
-                            _mm_add_epi32(_mm_load_si128(reinterpret_cast<const __m128i *>(d_lo)), lo));
-            _mm_store_si128(reinterpret_cast<__m128i *>(d_hi),
-                            _mm_add_epi32(_mm_load_si128(reinterpret_cast<const __m128i *>(d_hi)), hi));
-        }
+        store_dot_group_avx2<FirstKt, ROff>(res, dot_base, dot_stride, t);
     }
 }
 
-template <int M, bool FirstKt, bool HighRange>
+template <int M, bool FirstKt, bool HighRange, int ROff>
 __attribute__((target("avx2"), always_inline))
 inline void finish_4pairs_avx2(const __m256i (&s01)[M], __m256i w2, __m256i w3,
                                const __m256i * __restrict__ qx,
-                               int32_t * __restrict__ dot_base, size_t dot_stride, int r_off) noexcept {
+                               int32_t * __restrict__ dot_base, size_t dot_stride) noexcept {
     const __m256i kOnes16 = _mm256_set1_epi16(1);
     const __m256i kLow7 = _mm256_set1_epi8(0x7f);
     for (int t = 0; t < M; ++t) {
@@ -252,19 +234,7 @@ inline void finish_4pairs_avx2(const __m256i (&s01)[M], __m256i w2, __m256i w3,
                                       : pair_dot_small_avx2(w2, w3, qx[t], kOnes16);
         const __m256i res = _mm256_add_epi32(_mm256_unpacklo_epi64(s01[t], s23),
                                              _mm256_unpackhi_epi64(s01[t], s23));
-        const __m128i lo = _mm256_castsi256_si128(res);
-        const __m128i hi = _mm256_extracti128_si256(res, 1);
-        int32_t * d_lo = dot_base + size_t(t) * dot_stride + r_off;
-        int32_t * d_hi = d_lo + 8;
-        if constexpr (FirstKt) {
-            _mm_store_si128(reinterpret_cast<__m128i *>(d_lo), lo);
-            _mm_store_si128(reinterpret_cast<__m128i *>(d_hi), hi);
-        } else {
-            _mm_store_si128(reinterpret_cast<__m128i *>(d_lo),
-                            _mm_add_epi32(_mm_load_si128(reinterpret_cast<const __m128i *>(d_lo)), lo));
-            _mm_store_si128(reinterpret_cast<__m128i *>(d_hi),
-                            _mm_add_epi32(_mm_load_si128(reinterpret_cast<const __m128i *>(d_hi)), hi));
-        }
+        store_dot_group_avx2<FirstKt, ROff>(res, dot_base, dot_stride, t);
     }
 }
 
@@ -293,12 +263,10 @@ inline __m256i combine_coarse_fine_avx2(__m256i c, __m256i fw) noexcept {
     constexpr FitqCodeParams p = fitq_code_params(Code);
     if constexpr (p.fine_bits == 0u) {
         return c;
-    } else if constexpr (Code == kFitqCodeFq3) {
-        // coarse_scale=1, fine_scale=8; fw in [0..1]
-        return _mm256_add_epi8(c, _mm256_slli_epi16(fw, 3));
-    } else if constexpr (Code == kFitqCodeFq3p5 || Code == kFitqCodeFq4 || Code == kFitqCodeFq4p5) {
-        // coarse_scale=1, fine_scale=4; fw in [0..3]
-        return _mm256_add_epi8(c, _mm256_slli_epi16(fw, 2));
+    } else if constexpr (Code == kFitqCodeFq3 || Code == kFitqCodeFq3p5 ||
+                         Code == kFitqCodeFq4 || Code == kFitqCodeFq4p5) {
+        // Fine bits arrive pre-scaled by fine_scale (8 for fq3, 4 for fq3p5/fq4/fq4p5).
+        return _mm256_add_epi8(c, fw);
     } else if constexpr (Code == kFitqCodeFq5) {
         // coarse_scale=4 (c <= 45 -> top 2 bits 0), fine_scale=7 (fw <= 7 -> top 5 bits 0)
         const __m256i c4 = _mm256_slli_epi16(c, 2);
@@ -306,43 +274,59 @@ inline __m256i combine_coarse_fine_avx2(__m256i c, __m256i fw) noexcept {
         return _mm256_add_epi8(c4, f7);
     } else {
         // fq5p5, fq6: coarse_scale=3 (c <= 60 -> top 2 bits 0), fine_scale=4 (fw <= 15 -> top 4 bits 0)
+        static_assert(Code == kFitqCodeFq5p5 || Code == kFitqCodeFq6,
+                      "unexpected FITQ 2.0 code in combine_coarse_fine_avx2");
         const __m256i c3 = _mm256_add_epi8(_mm256_slli_epi16(c, 1), c);
         return _mm256_add_epi8(c3, _mm256_slli_epi16(fw, 2));
     }
 }
 
-// ---- Fine unpackers for pair of rows (r, r+1) in lo128 and (r+8, r+9) in hi128 ----
+// Pre-scaled 4-row-pair unpacker for 2-bit fine codes (fq3p5, fq4, fq4p5): 64 B fine = 16 U32s, fine_scale = 4.
+template <int ROff>
+__attribute__((target("avx2"), always_inline))
+inline void unpack_fine2_4rows_avx2(const uint8_t * __restrict__ fine, __m256i (&fw)[4]) noexcept {
+    static_assert(ROff == 0 || ROff == 4, "2-bit fine group offset must be 0 or 4");
+    const __m256i F = _mm256_set_m128i(
+        _mm_loadu_si128(reinterpret_cast<const __m128i *>(fine + size_t(ROff + 8) * 4u)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i *>(fine + size_t(ROff) * 4u)));
+    const __m256i kMaskC = _mm256_set1_epi32(0x0c0c0c0c);
+    const __m256i f0 = _mm256_and_si256(_mm256_slli_epi16(F, 2), kMaskC);
+    const __m256i f1 = _mm256_and_si256(F, kMaskC);
+    const __m256i f2 = _mm256_and_si256(_mm256_srli_epi16(F, 2), kMaskC);
+    const __m256i f3 = _mm256_and_si256(_mm256_srli_epi16(F, 4), kMaskC);
+    const __m256i t0 = _mm256_unpacklo_epi32(f0, f1);
+    const __m256i t1 = _mm256_unpackhi_epi32(f0, f1);
+    const __m256i t2 = _mm256_unpacklo_epi32(f2, f3);
+    const __m256i t3 = _mm256_unpackhi_epi32(f2, f3);
+    fw[0] = _mm256_unpacklo_epi64(t0, t2);
+    fw[1] = _mm256_unpackhi_epi64(t0, t2);
+    fw[2] = _mm256_unpacklo_epi64(t1, t3);
+    fw[3] = _mm256_unpackhi_epi64(t1, t3);
+}
+
+// Pre-scaled 2-row-pair unpacker for 1-bit fine code (fq3) from single 256-bit fine load `F` (fine_scale = 8).
+template <int PairIdx>
+__attribute__((target("avx2"), always_inline))
+inline void unpack_fine1_pair_avx2(__m256i F, __m256i & fw0, __m256i & fw1) noexcept {
+    static_assert(PairIdx >= 0 && PairIdx < 4, "fq3 fine PairIdx must be in [0, 3]");
+    constexpr int kImm = PairIdx * 0x55;
+    const __m256i w = _mm256_shuffle_epi32(F, kImm);
+    const __m256i m8 = _mm256_set1_epi32(0x08080808);
+    const __m256i lsh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kFine1Lsh3Tbl));
+    const __m256i rsh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kFine1Rsh3Tbl));
+    fw0 = _mm256_and_si256(_mm256_sllv_epi32(w, lsh), m8);
+    fw1 = _mm256_and_si256(_mm256_srlv_epi32(w, rsh), m8);
+}
+
+// ---- Fine unpackers for 3/4-bit fine codes: rows (r, r+1) in lo128 and (r+8, r+9) in hi128 ----
 
 template <uint8_t Code>
 __attribute__((target("avx2"), always_inline))
 inline void load_fine_pair_avx2(const uint8_t * __restrict__ fine, int r, __m256i & fw0, __m256i & fw1) noexcept {
     constexpr FitqCodeParams p = fitq_code_params(Code);
-    if constexpr (p.fine_bits == 0u) {
-        (void)fine; (void)r;
-        fw0 = _mm256_setzero_si256();
-        fw1 = _mm256_setzero_si256();
-    } else if constexpr (p.fine_bits == 1u) {
-        // fq3: 32 B = 8 U32s, 1 U32 per 2 rows.
-        const int idx = r >> 1;
-        const __m128i lo = _mm_set1_epi32(int(load_le32_u(fine + size_t(idx) * 4u)));
-        const __m128i hi = _mm_set1_epi32(int(load_le32_u(fine + size_t(idx + 4) * 4u)));
-        const __m256i w = _mm256_set_m128i(hi, lo);
-        const __m256i m1 = _mm256_set1_epi32(0x01010101);
-        const __m256i sh0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(kFine1ShTbl[0]));
-        const __m256i sh1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(kFine1ShTbl[1]));
-        fw0 = _mm256_and_si256(_mm256_srlv_epi32(w, sh0), m1);
-        fw1 = _mm256_and_si256(_mm256_srlv_epi32(w, sh1), m1);
-    } else if constexpr (p.fine_bits == 2u) {
-        // fq3p5, fq4, fq4p5: 64 B = 16 U32s, 1 U32 per row.
-        const __m256i sh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kFine2ShTbl));
-        const __m256i m3 = _mm256_set1_epi32(0x03030303);
-        const __m256i w0 = _mm256_set_m128i(_mm_set1_epi32(int(load_le32_u(fine + size_t(r + 8) * 4u))),
-                                            _mm_set1_epi32(int(load_le32_u(fine + size_t(r) * 4u))));
-        const __m256i w1 = _mm256_set_m128i(_mm_set1_epi32(int(load_le32_u(fine + size_t(r + 9) * 4u))),
-                                            _mm_set1_epi32(int(load_le32_u(fine + size_t(r + 1) * 4u))));
-        fw0 = _mm256_and_si256(_mm256_srlv_epi32(w0, sh), m3);
-        fw1 = _mm256_and_si256(_mm256_srlv_epi32(w1, sh), m3);
-    } else if constexpr (p.fine_bits == 3u) {
+    static_assert(p.fine_bits == 3u || p.fine_bits == 4u,
+                  "load_fine_pair_avx2 handles 3-bit and 4-bit fine codes only");
+    if constexpr (p.fine_bits == 3u) {
         // fq5: 96 B = 24 U32s, 3 U32s per 2 rows. Avoid 4B over-read at grp_hi == 21 (r == 6).
         const int g_lo = 3 * (r >> 1);
         const int g_hi = g_lo + 12;
@@ -386,16 +370,15 @@ inline __m256i extract_st_step8_avx2(__m256i G) noexcept {
     return _mm256_shuffle_epi8(G, perm);
 }
 
-// Extract 4 x uint32 (in each 128b lane) for coarse_step = 10, phase Sig in {0, 1}.
+// Extract 4 x uint32 (in each 128b lane) for coarse_step = 10 via single 64-bit Q window (1 vpshufb).
 template <int Sig, int Half>
 __attribute__((target("avx2"), always_inline))
 inline __m256i extract_st_step10_avx2(__m256i G) noexcept {
-    const __m256i plo = _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep10PermLo[Sig][Half]));
-    const __m256i phi = _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep10PermHi[Sig][Half]));
-    const __m256i lsh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep10LshTbl));
-    const __m256i rsh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep10RshTbl));
-    return _mm256_or_si256(_mm256_sllv_epi32(_mm256_shuffle_epi8(G, plo), lsh),
-                           _mm256_srlv_epi32(_mm256_shuffle_epi8(G, phi), rsh));
+    const __m256i Q = _mm256_shuffle_epi8(
+        G, _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep10Q64Perm[Sig][Half])));
+    const __m256i rsh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep10Q64Rsh));
+    const __m256i lsh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep10Q64Lsh));
+    return _mm256_blend_epi32(_mm256_srlv_epi64(Q, rsh), _mm256_sllv_epi64(Q, lsh), 0xAA);
 }
 
 // Extract 4 x uint32 (in each 128b lane) for coarse_step = 12.
@@ -409,38 +392,20 @@ inline __m256i extract_st_step12_avx2(__m256i G) noexcept {
                            _mm256_srli_epi32(_mm256_shuffle_epi8(G, phi), 4));
 }
 
-// Extract 4 x uint32 (in each 128b lane) for coarse_step = 7, phase Sig in {0..3}.
+// Extract 4 x uint32 (in each 128b lane) for coarse_step = 7 via single 64-bit Q window (1 vpshufb).
 template <int Sig, int Half>
 __attribute__((target("avx2"), always_inline))
 inline __m256i extract_st_step7_avx2(__m256i G) noexcept {
-    const __m256i plo = _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep7PermLo[Sig][Half]));
-    const __m256i phi = _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep7PermHi[Sig][Half]));
-    const __m256i lsh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep7LshTbl[Half]));
-    const __m256i rsh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep7RshTbl[Half]));
-    return _mm256_or_si256(_mm256_sllv_epi32(_mm256_shuffle_epi8(G, plo), lsh),
-                           _mm256_srlv_epi32(_mm256_shuffle_epi8(G, phi), rsh));
+    const __m256i Q = _mm256_shuffle_epi8(
+        G, _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep7Q64Perm[Sig][Half])));
+    const __m256i rsh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep7Q64Rsh[Half]));
+    const __m256i lsh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep7Q64Lsh[Half]));
+    return _mm256_blend_epi32(_mm256_srlv_epi64(Q, rsh), _mm256_sllv_epi64(Q, lsh), 0xAA);
 }
 
 // ---- Specialized tile_dot_code_avx2<Code, M, FirstKt> for all 15 FITQ 2.0 codes ----
 
-// 1) fq3p5 (code=3): dedicated pre-unpacked 4-row fine path (existing fast kernel).
-__attribute__((target("avx2"), always_inline))
-inline void unpack_fq3p5_fine4_avx2(__m256i F, __m256i (&fw)[4]) noexcept {
-    const __m256i kMaskC = _mm256_set1_epi32(0x0c0c0c0c);
-    const __m256i f0 = _mm256_and_si256(_mm256_slli_epi16(F, 2), kMaskC);
-    const __m256i f1 = _mm256_and_si256(F, kMaskC);
-    const __m256i f2 = _mm256_and_si256(_mm256_srli_epi16(F, 2), kMaskC);
-    const __m256i f3 = _mm256_and_si256(_mm256_srli_epi16(F, 4), kMaskC);
-    const __m256i t0 = _mm256_unpacklo_epi32(f0, f1);
-    const __m256i t1 = _mm256_unpackhi_epi32(f0, f1);
-    const __m256i t2 = _mm256_unpacklo_epi32(f2, f3);
-    const __m256i t3 = _mm256_unpackhi_epi32(f2, f3);
-    fw[0] = _mm256_unpacklo_epi64(t0, t2);
-    fw[1] = _mm256_unpackhi_epi64(t0, t2);
-    fw[2] = _mm256_unpacklo_epi64(t1, t3);
-    fw[3] = _mm256_unpackhi_epi64(t1, t3);
-}
-
+// 1) fq3p5 (code=3): coarse_step=6 (48 B) + Q2 + fine_bits=2 (64 B).
 template <int K>
 __attribute__((target("avx2"), always_inline))
 inline __m256i decode_step6_state_avx2(__m256i G, __m256i kLsh) noexcept {
@@ -448,52 +413,50 @@ inline __m256i decode_step6_state_avx2(__m256i G, __m256i kLsh) noexcept {
     return _mm256_srli_epi32(_mm256_sllv_epi32(_mm256_shuffle_epi8(G, perm), kLsh), 8);
 }
 
-template <int M, bool FirstKt>
+template <int M, bool FirstKt, int ROff>
 __attribute__((target("avx2"), always_inline))
-inline void fq3p5_group_dot_avx2(__m256i G, __m256i F, const __m256i * __restrict__ qx,
-                                 int32_t * __restrict__ dot_base, size_t dot_stride, int r_off) noexcept {
+inline void fq3p5_group_dot_avx2(__m256i G, const uint8_t * __restrict__ fine, const __m256i * __restrict__ qx,
+                                 int32_t * __restrict__ dot_base, size_t dot_stride) noexcept {
     const __m256i kOnes16 = _mm256_set1_epi16(1);
     const __m256i kLsh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep6LshTbl));
     const __m256i kNib = _mm256_set1_epi32(0x0f0f0f0f);
     __m256i fw[4];
-    unpack_fq3p5_fine4_avx2(F, fw);
+    unpack_fine2_4rows_avx2<ROff>(fine, fw);
     __m256i s01[M];
     {
-        const __m256i w0 = _mm256_add_epi8(eval_coarse_v4_avx2<FitqCodeFamily::Q2>(decode_step6_state_avx2<0>(G, kLsh), kNib), fw[0]);
-        const __m256i w1 = _mm256_add_epi8(eval_coarse_v4_avx2<FitqCodeFamily::Q2>(decode_step6_state_avx2<1>(G, kLsh), kNib), fw[1]);
+        const __m256i w0 = combine_coarse_fine_avx2<kFitqCodeFq3p5>(
+            eval_coarse_v4_avx2<FitqCodeFamily::Q2>(decode_step6_state_avx2<0>(G, kLsh), kNib), fw[0]);
+        const __m256i w1 = combine_coarse_fine_avx2<kFitqCodeFq3p5>(
+            eval_coarse_v4_avx2<FitqCodeFamily::Q2>(decode_step6_state_avx2<1>(G, kLsh), kNib), fw[1]);
         for (int t = 0; t < M; ++t) s01[t] = pair_dot_small_avx2(w0, w1, qx[t], kOnes16);
     }
-    {
-        const __m256i w2 = _mm256_add_epi8(eval_coarse_v4_avx2<FitqCodeFamily::Q2>(decode_step6_state_avx2<2>(G, kLsh), kNib), fw[2]);
-        const __m256i w3 = _mm256_add_epi8(eval_coarse_v4_avx2<FitqCodeFamily::Q2>(decode_step6_state_avx2<3>(G, kLsh), kNib), fw[3]);
-        finish_4pairs_avx2<M, FirstKt, false>(s01, w2, w3, qx, dot_base, dot_stride, r_off);
-    }
+    const __m256i w2 = combine_coarse_fine_avx2<kFitqCodeFq3p5>(
+        eval_coarse_v4_avx2<FitqCodeFamily::Q2>(decode_step6_state_avx2<2>(G, kLsh), kNib), fw[2]);
+    const __m256i w3 = combine_coarse_fine_avx2<kFitqCodeFq3p5>(
+        eval_coarse_v4_avx2<FitqCodeFamily::Q2>(decode_step6_state_avx2<3>(G, kLsh), kNib), fw[3]);
+    finish_4pairs_avx2<M, FirstKt, false, ROff>(s01, w2, w3, qx, dot_base, dot_stride);
 }
 
 template <int M, bool FirstKt>
 __attribute__((target("avx2"), always_inline))
 inline void tile_dot_fq3p5_avx2(const uint8_t * __restrict__ tile, const __m256i * __restrict__ qx,
                                 int32_t * __restrict__ dot_base, size_t dot_stride) noexcept {
+    const uint8_t * fine = tile + 48u;
     const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile));
     const __m128i g2 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 20));
     const __m128i g3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 32));
-    const __m128i g0 = _mm_alignr_epi8(q0, g3, 12);
-    const __m128i f0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 48));
-    const __m128i f2 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 80));
-    fq3p5_group_dot_avx2<M, FirstKt>(_mm256_set_m128i(g2, g0), _mm256_set_m128i(f2, f0), qx, dot_base, dot_stride, 0);
+    fq3p5_group_dot_avx2<M, FirstKt, 0>(_mm256_set_m128i(g2, _mm_alignr_epi8(q0, g3, 12)), fine, qx, dot_base, dot_stride);
 
     const __m128i g1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 8));
     const __m128i g3b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 32));
-    const __m128i f1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 64));
-    const __m128i f3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 96));
-    fq3p5_group_dot_avx2<M, FirstKt>(_mm256_set_m128i(g3b, g1), _mm256_set_m128i(f3, f1), qx, dot_base, dot_stride, 4);
+    fq3p5_group_dot_avx2<M, FirstKt, 4>(_mm256_set_m128i(g3b, g1), fine, qx, dot_base, dot_stride);
 }
 
 // 2) fq5p5 (code=19): coarse_step=6 (48 B) + Q3 + fine_bits=4 (128 B).
-template <int M, bool FirstKt>
+template <int M, bool FirstKt, int ROff>
 __attribute__((target("avx2"), always_inline))
 inline void fq5p5_group_dot_avx2(__m256i G, const uint8_t * __restrict__ fine, const __m256i * __restrict__ qx,
-                                 int32_t * __restrict__ dot_base, size_t dot_stride, int r_off) noexcept {
+                                 int32_t * __restrict__ dot_base, size_t dot_stride) noexcept {
     const __m256i kOnes16 = _mm256_set1_epi16(1);
     const __m256i kLow7 = _mm256_set1_epi8(0x7f);
     const __m256i kLsh = _mm256_load_si256(reinterpret_cast<const __m256i *>(kStep6LshTbl));
@@ -501,22 +464,20 @@ inline void fq5p5_group_dot_avx2(__m256i G, const uint8_t * __restrict__ fine, c
     __m256i s01[M];
     {
         __m256i fw0, fw1;
-        load_fine_pair_avx2<kFitqCodeFq5p5>(fine, r_off, fw0, fw1);
+        load_fine_pair_avx2<kFitqCodeFq5p5>(fine, ROff, fw0, fw1);
         const __m256i w0 = combine_coarse_fine_avx2<kFitqCodeFq5p5>(
             eval_coarse_v4_avx2<FitqCodeFamily::Q3>(decode_step6_state_avx2<0>(G, kLsh), kNib), fw0);
         const __m256i w1 = combine_coarse_fine_avx2<kFitqCodeFq5p5>(
             eval_coarse_v4_avx2<FitqCodeFamily::Q3>(decode_step6_state_avx2<1>(G, kLsh), kNib), fw1);
         for (int t = 0; t < M; ++t) s01[t] = pair_dot_u8_avx2(w0, w1, qx[t], kLow7, kOnes16);
     }
-    {
-        __m256i fw2, fw3;
-        load_fine_pair_avx2<kFitqCodeFq5p5>(fine, r_off + 2, fw2, fw3);
-        const __m256i w2 = combine_coarse_fine_avx2<kFitqCodeFq5p5>(
-            eval_coarse_v4_avx2<FitqCodeFamily::Q3>(decode_step6_state_avx2<2>(G, kLsh), kNib), fw2);
-        const __m256i w3 = combine_coarse_fine_avx2<kFitqCodeFq5p5>(
-            eval_coarse_v4_avx2<FitqCodeFamily::Q3>(decode_step6_state_avx2<3>(G, kLsh), kNib), fw3);
-        finish_4pairs_avx2<M, FirstKt, true>(s01, w2, w3, qx, dot_base, dot_stride, r_off);
-    }
+    __m256i fw2, fw3;
+    load_fine_pair_avx2<kFitqCodeFq5p5>(fine, ROff + 2, fw2, fw3);
+    const __m256i w2 = combine_coarse_fine_avx2<kFitqCodeFq5p5>(
+        eval_coarse_v4_avx2<FitqCodeFamily::Q3>(decode_step6_state_avx2<2>(G, kLsh), kNib), fw2);
+    const __m256i w3 = combine_coarse_fine_avx2<kFitqCodeFq5p5>(
+        eval_coarse_v4_avx2<FitqCodeFamily::Q3>(decode_step6_state_avx2<3>(G, kLsh), kNib), fw3);
+    finish_4pairs_avx2<M, FirstKt, true, ROff>(s01, w2, w3, qx, dot_base, dot_stride);
 }
 
 template <int M, bool FirstKt>
@@ -527,136 +488,132 @@ inline void tile_dot_fq5p5_avx2(const uint8_t * __restrict__ tile, const __m256i
     const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile));
     const __m128i g2 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 20));
     const __m128i g3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 32));
-    fq5p5_group_dot_avx2<M, FirstKt>(_mm256_set_m128i(g2, _mm_alignr_epi8(q0, g3, 12)), fine, qx, dot_base, dot_stride, 0);
+    fq5p5_group_dot_avx2<M, FirstKt, 0>(_mm256_set_m128i(g2, _mm_alignr_epi8(q0, g3, 12)), fine, qx, dot_base, dot_stride);
 
     const __m128i g1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 8));
     const __m128i g3b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 32));
-    fq5p5_group_dot_avx2<M, FirstKt>(_mm256_set_m128i(g3b, g1), fine, qx, dot_base, dot_stride, 4);
+    fq5p5_group_dot_avx2<M, FirstKt, 4>(_mm256_set_m128i(g3b, g1), fine, qx, dot_base, dot_stride);
 }
 
 // 3) V=4, coarse_step=8 (64 B): fq2, fq3, fq4, fq5, fq6.
-template <uint8_t Code>
+template <uint8_t Code, int M, bool FirstKt, int ROff>
 __attribute__((target("avx2"), always_inline))
-inline void decode_v4_step8_pair_avx2(__m256i G, const uint8_t * __restrict__ fine, int r,
-                                      __m256i kNib, __m256i & w0, __m256i & w1) noexcept {
+inline void v4_step8_group_dot_avx2(__m256i G0, __m256i G1, __m256i F1, const uint8_t * __restrict__ fine,
+                                    const __m256i * __restrict__ qx,
+                                    int32_t * __restrict__ dot_base, size_t dot_stride) noexcept {
+    static_assert(ROff == 0 || ROff == 4, "step8 group offset must be 0 or 4");
     constexpr FitqCodeParams p = fitq_code_params(Code);
-    __m256i fw0, fw1;
-    load_fine_pair_avx2<Code>(fine, r, fw0, fw1);
-    w0 = combine_coarse_fine_avx2<Code>(eval_coarse_v4_avx2<p.family>(extract_st_step8_avx2<0>(G), kNib), fw0);
-    w1 = combine_coarse_fine_avx2<Code>(eval_coarse_v4_avx2<p.family>(extract_st_step8_avx2<1>(G), kNib), fw1);
+    constexpr bool kHigh = fitq_v2_xor_sign(Code);
+    const __m256i kOnes16 = _mm256_set1_epi16(1);
+    const __m256i kLow7 = _mm256_set1_epi8(0x7f);
+    const __m256i kNib = _mm256_set1_epi32(0x0f0f0f0f);
+
+    __m256i fw[4]{};
+    if constexpr (p.fine_bits == 2u) {
+        unpack_fine2_4rows_avx2<ROff>(fine, fw);
+    } else if constexpr (p.fine_bits == 1u) {
+        unpack_fine1_pair_avx2<ROff / 2>(F1, fw[0], fw[1]);
+    } else if constexpr (p.fine_bits >= 3u) {
+        load_fine_pair_avx2<Code>(fine, ROff, fw[0], fw[1]);
+    }
+
+    __m256i s01[M];
+    {
+        const __m256i w0 = combine_coarse_fine_avx2<Code>(eval_coarse_v4_avx2<p.family>(extract_st_step8_avx2<0>(G0), kNib), fw[0]);
+        const __m256i w1 = combine_coarse_fine_avx2<Code>(eval_coarse_v4_avx2<p.family>(extract_st_step8_avx2<1>(G0), kNib), fw[1]);
+        for (int t = 0; t < M; ++t)
+            s01[t] = kHigh ? pair_dot_u8_avx2(w0, w1, qx[t], kLow7, kOnes16)
+                           : pair_dot_small_avx2(w0, w1, qx[t], kOnes16);
+    }
+    if constexpr (p.fine_bits == 1u) {
+        unpack_fine1_pair_avx2<ROff / 2 + 1>(F1, fw[2], fw[3]);
+    } else if constexpr (p.fine_bits >= 3u) {
+        load_fine_pair_avx2<Code>(fine, ROff + 2, fw[2], fw[3]);
+    }
+    const __m256i w2 = combine_coarse_fine_avx2<Code>(eval_coarse_v4_avx2<p.family>(extract_st_step8_avx2<0>(G1), kNib), fw[2]);
+    const __m256i w3 = combine_coarse_fine_avx2<Code>(eval_coarse_v4_avx2<p.family>(extract_st_step8_avx2<1>(G1), kNib), fw[3]);
+    finish_4pairs_avx2<M, FirstKt, kHigh, ROff>(s01, w2, w3, qx, dot_base, dot_stride);
 }
 
 template <uint8_t Code, int M, bool FirstKt>
 __attribute__((target("avx2"), always_inline))
 inline void tile_dot_v4_step8_avx2(const uint8_t * __restrict__ tile, const __m256i * __restrict__ qx,
                                    int32_t * __restrict__ dot_base, size_t dot_stride) noexcept {
-    constexpr bool kHigh = fitq_v2_xor_sign(Code);
-    const __m256i kOnes16 = _mm256_set1_epi16(1);
-    const __m256i kLow7 = _mm256_set1_epi8(0x7f);
-    const __m256i kNib = _mm256_set1_epi32(0x0f0f0f0f);
+    constexpr FitqCodeParams p = fitq_code_params(Code);
     const uint8_t * fine = tile + 64u;
+    const __m256i F1 = (p.fine_bits == 1u)
+        ? _mm256_loadu_si256(reinterpret_cast<const __m256i *>(fine))
+        : _mm256_setzero_si256();
 
     // Group 0: rows 0..3 (lo128) and 8..11 (hi128); w_starts = [15,1] / [7,9]
     {
-        __m256i s01[M];
-        {
-            const __m128i c0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile));
-            const __m128i c3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 48));
-            const __m128i lo = _mm_alignr_epi8(c0, c3, 12);  // [cw[15], cw[0..2]]
-            const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 28));
-            __m256i w0, w1;
-            decode_v4_step8_pair_avx2<Code>(_mm256_set_m128i(hi, lo), fine, 0, kNib, w0, w1);
-            for (int t = 0; t < M; ++t)
-                s01[t] = kHigh ? pair_dot_u8_avx2(w0, w1, qx[t], kLow7, kOnes16)
-                               : pair_dot_small_avx2(w0, w1, qx[t], kOnes16);
-        }
-        {
-            const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 4));
-            const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 36));
-            __m256i w2, w3;
-            decode_v4_step8_pair_avx2<Code>(_mm256_set_m128i(hi, lo), fine, 2, kNib, w2, w3);
-            finish_4pairs_avx2<M, FirstKt, kHigh>(s01, w2, w3, qx, dot_base, dot_stride, 0);
-        }
+        const __m128i c0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile));
+        const __m128i c3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 48));
+        const __m256i G0 = _mm256_set_m128i(_mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 28)),
+                                            _mm_alignr_epi8(c0, c3, 12));
+        const __m256i G1 = _mm256_set_m128i(_mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 36)),
+                                            _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 4)));
+        v4_step8_group_dot_avx2<Code, M, FirstKt, 0>(G0, G1, F1, fine, qx, dot_base, dot_stride);
     }
     // Group 1: rows 4..7 (lo128) and 12..15 (hi128); w_starts = [3,5] / [11,13]
     {
-        __m256i s01[M];
-        {
-            const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 12));
-            const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 44));
-            __m256i w0, w1;
-            decode_v4_step8_pair_avx2<Code>(_mm256_set_m128i(hi, lo), fine, 4, kNib, w0, w1);
-            for (int t = 0; t < M; ++t)
-                s01[t] = kHigh ? pair_dot_u8_avx2(w0, w1, qx[t], kLow7, kOnes16)
-                               : pair_dot_small_avx2(w0, w1, qx[t], kOnes16);
-        }
-        {
-            const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 20));
-            const __m128i hi = _mm_srli_si128(_mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 48)), 4);
-            __m256i w2, w3;
-            decode_v4_step8_pair_avx2<Code>(_mm256_set_m128i(hi, lo), fine, 6, kNib, w2, w3);
-            finish_4pairs_avx2<M, FirstKt, kHigh>(s01, w2, w3, qx, dot_base, dot_stride, 4);
-        }
+        const __m256i G0 = _mm256_set_m128i(_mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 44)),
+                                            _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 12)));
+        const __m256i G1 = _mm256_set_m128i(_mm_srli_si128(_mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 48)), 4),
+                                            _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 20)));
+        v4_step8_group_dot_avx2<Code, M, FirstKt, 4>(G0, G1, F1, fine, qx, dot_base, dot_stride);
     }
 }
 
 // 4) V=4, coarse_step=10 (80 B): fq2p5, fq4p5.
-template <uint8_t Code, int Sig>
+template <uint8_t Code, int M, bool FirstKt, int ROff>
 __attribute__((target("avx2"), always_inline))
-inline void decode_v4_step10_pair_avx2(__m256i G, const uint8_t * __restrict__ fine, int r,
-                                       __m256i kNib, __m256i & w0, __m256i & w1) noexcept {
+inline void v4_step10_group_dot_avx2(__m256i G0, __m256i G1, const uint8_t * __restrict__ fine,
+                                     const __m256i * __restrict__ qx,
+                                     int32_t * __restrict__ dot_base, size_t dot_stride) noexcept {
+    static_assert(ROff == 0 || ROff == 4, "step10 group offset must be 0 or 4");
     constexpr FitqCodeParams p = fitq_code_params(Code);
-    __m256i fw0, fw1;
-    load_fine_pair_avx2<Code>(fine, r, fw0, fw1);
-    w0 = combine_coarse_fine_avx2<Code>(eval_coarse_v4_avx2<p.family>(extract_st_step10_avx2<Sig, 0>(G), kNib), fw0);
-    w1 = combine_coarse_fine_avx2<Code>(eval_coarse_v4_avx2<p.family>(extract_st_step10_avx2<Sig, 1>(G), kNib), fw1);
+    static_assert(p.fine_bits == 0u || p.fine_bits == 2u,
+                  "v4_step10_group_dot_avx2 handles 0-bit and 2-bit fine codes only");
+    const __m256i kOnes16 = _mm256_set1_epi16(1);
+    const __m256i kNib = _mm256_set1_epi32(0x0f0f0f0f);
+    __m256i fw[4]{};
+    if constexpr (p.fine_bits == 2u) unpack_fine2_4rows_avx2<ROff>(fine, fw);
+
+    __m256i s01[M];
+    {
+        const __m256i w0 = combine_coarse_fine_avx2<Code>(eval_coarse_v4_avx2<p.family>(extract_st_step10_avx2<0, 0>(G0), kNib), fw[0]);
+        const __m256i w1 = combine_coarse_fine_avx2<Code>(eval_coarse_v4_avx2<p.family>(extract_st_step10_avx2<0, 1>(G0), kNib), fw[1]);
+        for (int t = 0; t < M; ++t) s01[t] = pair_dot_small_avx2(w0, w1, qx[t], kOnes16);
+    }
+    const __m256i w2 = combine_coarse_fine_avx2<Code>(eval_coarse_v4_avx2<p.family>(extract_st_step10_avx2<1, 0>(G1), kNib), fw[2]);
+    const __m256i w3 = combine_coarse_fine_avx2<Code>(eval_coarse_v4_avx2<p.family>(extract_st_step10_avx2<1, 1>(G1), kNib), fw[3]);
+    finish_4pairs_avx2<M, FirstKt, false, ROff>(s01, w2, w3, qx, dot_base, dot_stride);
 }
 
 template <uint8_t Code, int M, bool FirstKt>
 __attribute__((target("avx2"), always_inline))
 inline void tile_dot_v4_step10_avx2(const uint8_t * __restrict__ tile, const __m256i * __restrict__ qx,
                                     int32_t * __restrict__ dot_base, size_t dot_stride) noexcept {
-    const __m256i kOnes16 = _mm256_set1_epi16(1);
-    const __m256i kNib = _mm256_set1_epi32(0x0f0f0f0f);
     const uint8_t * fine = tile + 80u;
 
     // Group 0: rows 0..3 (lo128) and 8..11 (hi128); w_starts = [19,1] / [9,11]
     {
-        __m256i s01[M];
-        {
-            const __m128i c0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile));
-            const __m128i c4 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 64));
-            const __m128i lo = _mm_alignr_epi8(c0, c4, 12);  // [cw[19], cw[0..2]]
-            const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 36));
-            __m256i w0, w1;
-            decode_v4_step10_pair_avx2<Code, 0>(_mm256_set_m128i(hi, lo), fine, 0, kNib, w0, w1);
-            for (int t = 0; t < M; ++t) s01[t] = pair_dot_small_avx2(w0, w1, qx[t], kOnes16);
-        }
-        {
-            const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 4));
-            const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 44));
-            __m256i w2, w3;
-            decode_v4_step10_pair_avx2<Code, 1>(_mm256_set_m128i(hi, lo), fine, 2, kNib, w2, w3);
-            finish_4pairs_avx2<M, FirstKt, false>(s01, w2, w3, qx, dot_base, dot_stride, 0);
-        }
+        const __m128i c0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile));
+        const __m128i c4 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 64));
+        const __m256i G0 = _mm256_set_m128i(_mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 36)),
+                                            _mm_alignr_epi8(c0, c4, 12));
+        const __m256i G1 = _mm256_set_m128i(_mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 44)),
+                                            _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 4)));
+        v4_step10_group_dot_avx2<Code, M, FirstKt, 0>(G0, G1, fine, qx, dot_base, dot_stride);
     }
     // Group 1: rows 4..7 (lo128) and 12..15 (hi128); w_starts = [4,6] / [14,16]
     {
-        __m256i s01[M];
-        {
-            const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 16));
-            const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 56));
-            __m256i w0, w1;
-            decode_v4_step10_pair_avx2<Code, 0>(_mm256_set_m128i(hi, lo), fine, 4, kNib, w0, w1);
-            for (int t = 0; t < M; ++t) s01[t] = pair_dot_small_avx2(w0, w1, qx[t], kOnes16);
-        }
-        {
-            const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 24));
-            const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 64));
-            __m256i w2, w3;
-            decode_v4_step10_pair_avx2<Code, 1>(_mm256_set_m128i(hi, lo), fine, 6, kNib, w2, w3);
-            finish_4pairs_avx2<M, FirstKt, false>(s01, w2, w3, qx, dot_base, dot_stride, 4);
-        }
+        const __m256i G0 = _mm256_set_m128i(_mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 56)),
+                                            _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 16)));
+        const __m256i G1 = _mm256_set_m128i(_mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 64)),
+                                            _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 24)));
+        v4_step10_group_dot_avx2<Code, M, FirstKt, 4>(G0, G1, fine, qx, dot_base, dot_stride);
     }
 }
 
@@ -676,41 +633,29 @@ inline void tile_dot_fq1p75_avx2(const uint8_t * __restrict__ tile, const __m256
     const __m256i kNib = _mm256_set1_epi32(0x0f0f0f0f);
     // Group 0: w_starts = [13,0] / [6,7]
     {
-        __m256i s01[M];
-        {
-            const __m128i c0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile));
-            const __m128i c3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 40));
-            const __m128i lo = _mm_alignr_epi8(c0, c3, 12);  // [cw[13], cw[0..2]]
-            const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 24));
-            __m256i w0, w1;
-            decode_fq1p75_pair_avx2<0>(_mm256_set_m128i(hi, lo), kNib, w0, w1);
-            for (int t = 0; t < M; ++t) s01[t] = pair_dot_small_avx2(w0, w1, qx[t], kOnes16);
-        }
-        {
-            const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile));
-            const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 28));
-            __m256i w2, w3;
-            decode_fq1p75_pair_avx2<1>(_mm256_set_m128i(hi, lo), kNib, w2, w3);
-            finish_4pairs_avx2<M, FirstKt, false>(s01, w2, w3, qx, dot_base, dot_stride, 0);
-        }
+        const __m128i c0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile));
+        const __m128i c3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 40));
+        const __m256i G0 = _mm256_set_m128i(_mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 24)),
+                                            _mm_alignr_epi8(c0, c3, 12));
+        const __m256i G1 = _mm256_set_m128i(_mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 28)),
+                                            _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile)));
+        __m256i w0, w1, w2, w3, s01[M];
+        decode_fq1p75_pair_avx2<0>(G0, kNib, w0, w1);
+        for (int t = 0; t < M; ++t) s01[t] = pair_dot_small_avx2(w0, w1, qx[t], kOnes16);
+        decode_fq1p75_pair_avx2<1>(G1, kNib, w2, w3);
+        finish_4pairs_avx2<M, FirstKt, false, 0>(s01, w2, w3, qx, dot_base, dot_stride);
     }
     // Group 1: w_starts = [2,4] / [9,11]
     {
-        __m256i s01[M];
-        {
-            const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 8));
-            const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 36));
-            __m256i w0, w1;
-            decode_fq1p75_pair_avx2<2>(_mm256_set_m128i(hi, lo), kNib, w0, w1);
-            for (int t = 0; t < M; ++t) s01[t] = pair_dot_small_avx2(w0, w1, qx[t], kOnes16);
-        }
-        {
-            const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 16));
-            const __m128i hi = _mm_srli_si128(_mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 40)), 4);
-            __m256i w2, w3;
-            decode_fq1p75_pair_avx2<3>(_mm256_set_m128i(hi, lo), kNib, w2, w3);
-            finish_4pairs_avx2<M, FirstKt, false>(s01, w2, w3, qx, dot_base, dot_stride, 4);
-        }
+        const __m256i G0 = _mm256_set_m128i(_mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 36)),
+                                            _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 8)));
+        const __m256i G1 = _mm256_set_m128i(_mm_srli_si128(_mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 40)), 4),
+                                            _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 16)));
+        __m256i w0, w1, w2, w3, s01[M];
+        decode_fq1p75_pair_avx2<2>(G0, kNib, w0, w1);
+        for (int t = 0; t < M; ++t) s01[t] = pair_dot_small_avx2(w0, w1, qx[t], kOnes16);
+        decode_fq1p75_pair_avx2<3>(G1, kNib, w2, w3);
+        finish_4pairs_avx2<M, FirstKt, false, 4>(s01, w2, w3, qx, dot_base, dot_stride);
     }
 }
 
@@ -749,7 +694,7 @@ inline void tile_dot_fq1_avx2(const uint8_t * __restrict__ tile, const __m256i *
         __m256i w0, w1, w2, w3;
         eval_v8_pair_avx2<FitqCodeFamily::U4V8>(extract_st_step8_avx2<0>(G), kNib, w0, w1);
         eval_v8_pair_avx2<FitqCodeFamily::U4V8>(extract_st_step8_avx2<1>(G), kNib, w2, w3);
-        accum_4pairs_avx2<M, FirstKt, false>(w0, w1, w2, w3, qx, dot_base, dot_stride, 0);
+        accum_4pairs_avx2<M, FirstKt, false, 0>(w0, w1, w2, w3, qx, dot_base, dot_stride);
     }
     // Group 1: w_starts = [1, 5]
     {
@@ -759,7 +704,7 @@ inline void tile_dot_fq1_avx2(const uint8_t * __restrict__ tile, const __m256i *
         __m256i w0, w1, w2, w3;
         eval_v8_pair_avx2<FitqCodeFamily::U4V8>(extract_st_step8_avx2<0>(G), kNib, w0, w1);
         eval_v8_pair_avx2<FitqCodeFamily::U4V8>(extract_st_step8_avx2<1>(G), kNib, w2, w3);
-        accum_4pairs_avx2<M, FirstKt, false>(w0, w1, w2, w3, qx, dot_base, dot_stride, 4);
+        accum_4pairs_avx2<M, FirstKt, false, 4>(w0, w1, w2, w3, qx, dot_base, dot_stride);
     }
 }
 
@@ -778,7 +723,7 @@ inline void tile_dot_fq1p25_avx2(const uint8_t * __restrict__ tile, const __m256
         __m256i w0, w1, w2, w3;
         eval_v8_pair_avx2<FitqCodeFamily::Q2>(extract_st_step10_avx2<0, 0>(G), kNib, w0, w1);
         eval_v8_pair_avx2<FitqCodeFamily::Q2>(extract_st_step10_avx2<0, 1>(G), kNib, w2, w3);
-        accum_4pairs_avx2<M, FirstKt, false>(w0, w1, w2, w3, qx, dot_base, dot_stride, 0);
+        accum_4pairs_avx2<M, FirstKt, false, 0>(w0, w1, w2, w3, qx, dot_base, dot_stride);
     }
     {
         const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 4));
@@ -787,7 +732,7 @@ inline void tile_dot_fq1p25_avx2(const uint8_t * __restrict__ tile, const __m256
         __m256i w0, w1, w2, w3;
         eval_v8_pair_avx2<FitqCodeFamily::Q2>(extract_st_step10_avx2<1, 0>(G), kNib, w0, w1);
         eval_v8_pair_avx2<FitqCodeFamily::Q2>(extract_st_step10_avx2<1, 1>(G), kNib, w2, w3);
-        accum_4pairs_avx2<M, FirstKt, false>(w0, w1, w2, w3, qx, dot_base, dot_stride, 4);
+        accum_4pairs_avx2<M, FirstKt, false, 4>(w0, w1, w2, w3, qx, dot_base, dot_stride);
     }
 }
 
@@ -806,7 +751,7 @@ inline void tile_dot_fq1p5_avx2(const uint8_t * __restrict__ tile, const __m256i
         __m256i w0, w1, w2, w3;
         eval_v8_pair_avx2<FitqCodeFamily::Q2>(extract_st_step12_avx2<0>(G), kNib, w0, w1);
         eval_v8_pair_avx2<FitqCodeFamily::Q2>(extract_st_step12_avx2<1>(G), kNib, w2, w3);
-        accum_4pairs_avx2<M, FirstKt, false>(w0, w1, w2, w3, qx, dot_base, dot_stride, 0);
+        accum_4pairs_avx2<M, FirstKt, false, 0>(w0, w1, w2, w3, qx, dot_base, dot_stride);
     }
     {
         const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tile + 8));
@@ -815,7 +760,7 @@ inline void tile_dot_fq1p5_avx2(const uint8_t * __restrict__ tile, const __m256i
         __m256i w0, w1, w2, w3;
         eval_v8_pair_avx2<FitqCodeFamily::Q2>(extract_st_step12_avx2<0>(G), kNib, w0, w1);
         eval_v8_pair_avx2<FitqCodeFamily::Q2>(extract_st_step12_avx2<1>(G), kNib, w2, w3);
-        accum_4pairs_avx2<M, FirstKt, false>(w0, w1, w2, w3, qx, dot_base, dot_stride, 4);
+        accum_4pairs_avx2<M, FirstKt, false, 4>(w0, w1, w2, w3, qx, dot_base, dot_stride);
     }
 }
 
@@ -856,12 +801,12 @@ inline void tile_dot_fq0p5_avx2(const uint8_t * __restrict__ tile, const __m256i
     {
         __m256i w0, w1, w2, w3;
         eval_v16_quad_avx2<false>(extract_st_step8_avx2<0>(G), w0, w1, w2, w3);
-        accum_4pairs_avx2<M, FirstKt, false>(w0, w1, w2, w3, qx, dot_base, dot_stride, 0);
+        accum_4pairs_avx2<M, FirstKt, false, 0>(w0, w1, w2, w3, qx, dot_base, dot_stride);
     }
     {
         __m256i w0, w1, w2, w3;
         eval_v16_quad_avx2<false>(extract_st_step8_avx2<1>(G), w0, w1, w2, w3);
-        accum_4pairs_avx2<M, FirstKt, false>(w0, w1, w2, w3, qx, dot_base, dot_stride, 4);
+        accum_4pairs_avx2<M, FirstKt, false, 4>(w0, w1, w2, w3, qx, dot_base, dot_stride);
     }
 }
 
@@ -878,12 +823,12 @@ inline void tile_dot_fq0p75_avx2(const uint8_t * __restrict__ tile, const __m256
     {
         __m256i w0, w1, w2, w3;
         eval_v16_quad_avx2<true>(extract_st_step12_avx2<0>(G), w0, w1, w2, w3);
-        accum_4pairs_avx2<M, FirstKt, false>(w0, w1, w2, w3, qx, dot_base, dot_stride, 0);
+        accum_4pairs_avx2<M, FirstKt, false, 0>(w0, w1, w2, w3, qx, dot_base, dot_stride);
     }
     {
         __m256i w0, w1, w2, w3;
         eval_v16_quad_avx2<true>(extract_st_step12_avx2<1>(G), w0, w1, w2, w3);
-        accum_4pairs_avx2<M, FirstKt, false>(w0, w1, w2, w3, qx, dot_base, dot_stride, 4);
+        accum_4pairs_avx2<M, FirstKt, false, 4>(w0, w1, w2, w3, qx, dot_base, dot_stride);
     }
 }
 
